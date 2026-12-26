@@ -10,7 +10,8 @@
 //! - `calibrate`: Running activation statistics & damped Hessian `H = X^T X` Cholesky inverse
 //! - `gptq`: Block-wise Optimal Brain Quantization (GPTQ) with `act_order` & HINT WHT support
 //! - `awq`: Activation-Aware Weight Quantization (AWQ) scale grid search & SmoothQuant migration
-//! - `metrics`: Exact `KLD(P || Q)`, symmetric `JSD`, top-1/top-5 agreement, `Perplexity`, and `ErrorMetrics`
+//! - `metrics`: Weight-reconstruction `ErrorMetrics` & `repackRow`
+//! - `kld`: Standard `MSLGT001` KLD & perplexity scorer (`yaqa` and `llamacpp` methods)
 //! - `plans`: 9 built-in production mixed-precision quantization plans + glob matcher + JSON plan export
 //! - `bit_alloc`: Sensitivity-driven per-layer marginal-utility bit-budget allocator
 //! - `converter`: End-to-end Safetensors/GGUF model inspector, planner & converter
@@ -24,6 +25,7 @@ pub const calibrate = @import("calibrate.zig");
 pub const gptq = @import("gptq.zig");
 pub const awq = @import("awq.zig");
 pub const metrics = @import("metrics.zig");
+pub const kld = @import("kld.zig");
 pub const plans = @import("plans.zig");
 pub const bit_alloc = @import("bit_alloc.zig");
 pub const converter = @import("converter.zig");
@@ -123,11 +125,10 @@ pub const AwqScaleResult = awq.AwqScaleResult;
 pub const searchAwqScales = awq.searchAwqScales;
 pub const computeSmoothQuantScales = awq.computeSmoothQuantScales;
 
-pub const LogitEvalSummary = metrics.LogitEvalSummary;
-pub const PplResult = metrics.PplResult;
-pub const evalLogitKld = metrics.evalLogitKld;
-pub const evalLogitKldBf16 = metrics.evalLogitKldBf16;
-pub const evalPerplexity = metrics.evalPerplexity;
+pub const KldMethod = kld.Method;
+pub const KldReport = kld.Report;
+pub const evalKldSlices = kld.evalSlices;
+pub const evalKldFiles = kld.evalFiles;
 
 pub const QuantPlan = plans.QuantPlan;
 pub const PlanEntry = plans.PlanEntry;

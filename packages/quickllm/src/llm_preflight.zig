@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Registry- and `DeviceProfile`-driven LLM preflight (`quicksilver.llm`).
+//! Registry- and `DeviceProfile`-driven LLM preflight (`quickllm.llm`).
 //!
 //! Replaces hardcoded backend switches in `llm.preflight()` with frozen `ext.Registry`
 //! kernel-group capability lookups matched against `devmatch.MatchProfile` / `DeviceProfile`.
@@ -10,7 +10,7 @@
 
 const std = @import("std");
 const op_contract = @import("op_contract");
-const qs = @import("root.zig");
+const qs = @import("quicksilver");
 const llm = @import("llm.zig");
 const llm_linear = @import("llm_linear.zig");
 const kg = qs.kernel_groups;

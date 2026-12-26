@@ -154,7 +154,7 @@ test "MP-1 and MP-2 enforce single-caller timeline acquire and timeline CB begin
         try zc.rules.checkBytes(a, "src/lifecycle/hold.zig", "pub const ok = 1;\n", &mp2, NO_ALLOW, &st, &r);
         try zc.rules.checkBytes(a, "src/encoder.zig", enc_stub, &mp2, NO_ALLOW, &st, &r);
         try zc.rules.checkBytes(a, "src/mlx_compat/mlx.zig", mlx_stub, &mp2, NO_ALLOW, &st, &r);
-        try zc.rules.checkBytes(a, "src/llm.zig", bad_field_src, &mp2, NO_ALLOW, &st, &r);
+        try zc.rules.checkBytes(a, "packages/quickllm/src/llm.zig", bad_field_src, &mp2, NO_ALLOW, &st, &r);
         try st.finalize(a, &mp2, NO_ALLOW, &r);
         try expectSingleFinding(&r, "MP-2", 1, 28, "rogue");
     }

@@ -3,6 +3,7 @@
 
 const std = @import("std");
 const qs = @import("quicksilver");
+const quickllm = @import("quickllm");
 const test_operands = @import("qs_test_support").test_operands;
 const common = @import("qs_test_support").gpu_common;
 const requireResidencySets = common.requireResidencySets;
@@ -1559,7 +1560,7 @@ test "gpu: Readback(f32) over landed Hold with CommandBuffer producer and late G
     });
 
     // 1. Healthy CommandBuffer producer: GPU fills Readback(f32) + guarded output, commitAsync, read() awaits + returns 0-ULP slice.
-    var rb = try qs.Readback(f32, qs.llm.Step).init(&ctx, N);
+    var rb = try qs.Readback(f32, quickllm.llm.Step).init(&ctx, N);
     defer rb.deinit();
     const rb_t = try rb.tensor();
 
@@ -1580,7 +1581,7 @@ test "gpu: Readback(f32) over landed Hold with CommandBuffer producer and late G
     try case.finish();
 
     // 2. Dropping Readback while CB is in flight keeps GPU buffer alive until completion handler finishes.
-    var rb2 = try qs.Readback(f32, qs.llm.Step).init(&ctx, N);
+    var rb2 = try qs.Readback(f32, quickllm.llm.Step).init(&ctx, N);
     const rb2_t = try rb2.tensor();
     var cb2 = try ctx.beginCommandBuffer(true);
     errdefer cb2.release();

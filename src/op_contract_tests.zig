@@ -4,6 +4,7 @@
 
 const std = @import("std");
 const qs = @import("quicksilver");
+const quickllm = @import("quickllm");
 const op_contract = @import("op_contract");
 
 const Error = qs.Error;
@@ -546,22 +547,22 @@ test "op_contract: Tensor.facts() and llm.preflightOne index_limit integration" 
     try std.testing.expectEqual(@as(usize, 0), t_none.facts().buffer_id);
 
     // preflightOne uses op_contract.index_limit (2^32 - 1 accepted; 2^32 refused).
-    const ok_req: qs.llm.Requirement = .{
+    const ok_req: quickllm.llm.Requirement = .{
         .layer = 0,
         .op = .rms_norm,
         .dtype = .bfloat16,
-        .max_shape = try qs.llm.Shape.from(&.{ 65535, 65535 }),
+        .max_shape = try quickllm.llm.Shape.from(&.{ 65535, 65535 }),
     };
-    try std.testing.expectEqual(@as(?qs.llm.PreflightError, null), qs.llm.preflight(.metal, .fast_lossless, &.{ok_req}));
+    try std.testing.expectEqual(@as(?quickllm.llm.PreflightError, null), quickllm.llm.preflight(.metal, .fast_lossless, &.{ok_req}));
 
-    const over_req: qs.llm.Requirement = .{
+    const over_req: quickllm.llm.Requirement = .{
         .layer = 0,
         .op = .rms_norm,
         .dtype = .bfloat16,
-        .max_shape = try qs.llm.Shape.from(&.{ 65536, 65536 }),
+        .max_shape = try quickllm.llm.Shape.from(&.{ 65536, 65536 }),
     };
-    const err = qs.llm.preflight(.metal, .fast_lossless, &.{over_req}) orelse return error.TestUnexpectedResult;
-    try std.testing.expectEqual(qs.llm.PreflightReason.shape_exceeds_limit, err.reason);
+    const err = quickllm.llm.preflight(.metal, .fast_lossless, &.{over_req}) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(quickllm.llm.PreflightReason.shape_exceeds_limit, err.reason);
 }
 
 test "op_contract: Tensor.isRowContiguous agrees with op_contract.layoutOf across table" {
@@ -705,7 +706,7 @@ test "op_contract T1R: ext/llm ops refuse invalid args, forbidden overlaps, and 
             .enforce_owner_thread = true,
         });
         defer ledger.deinit();
-        var pool = try qs.kv.KvPool.init(alloc, &kv_ctx, &ledger, .{
+        var pool = try quickllm.kv_pool.KvPool.init(alloc, &kv_ctx, &ledger, .{
             .num_layers = 1,
             .num_kv_heads = 1,
             .head_dim = 8,
@@ -738,8 +739,8 @@ test "op_contract T1R: ext/llm ops refuse invalid args, forbidden overlaps, and 
         const v_in = try v_in_buf.asTensor(&.{ 2, 1, 8 }, .bfloat16);
         const v_strided = makeStridedTensor(0x15000, 0, &.{ 2, 1, 8 }, &.{ 16, 16, 2 }, .bfloat16);
         const q_attn = try q_attn_buf.asTensor(&.{ 1, 2, 2, 8 }, .bfloat16);
-        const rcfg: qs.kv.RopeAppendConfig = .{ .hq = 2, .rope_dims = 8 };
-        const acfg: qs.kv.PagedAttentionConfig = .{ .scale = 0.25 };
+        const rcfg: quickllm.kv_pool.RopeAppendConfig = .{ .hq = 2, .rope_dims = 8 };
+        const acfg: quickllm.kv_pool.PagedAttentionConfig = .{ .scale = 0.25 };
         const toks2 = [_]i32{ 1, 2 };
 
         // Contract refusals on Step.ropePagedAppend (non-finite config, strided inputs, bad dtype, overflow hq).
@@ -747,7 +748,7 @@ test "op_contract T1R: ext/llm ops refuse invalid args, forbidden overlaps, and 
             pos_t: Tensor,
             qnw_t: ?Tensor,
             knw_t: ?Tensor,
-            cfg: qs.kv.RopeAppendConfig,
+            cfg: quickllm.kv_pool.RopeAppendConfig,
             want: Error,
         }{
             .{ .pos_t = pos_strided, .qnw_t = qnw, .knw_t = knw, .cfg = rcfg, .want = Error.InvalidShape },
@@ -761,7 +762,7 @@ test "op_contract T1R: ext/llm ops refuse invalid args, forbidden overlaps, and 
         };
         CountingMock.resetCounts();
         for (rope_bad_cases) |bc| {
-            var st = try qs.llm.Step.begin(&kv_ctx, &kv_arena);
+            var st = try quickllm.llm.Step.begin(&kv_ctx, &kv_arena);
             defer st.deinit();
             const lease = try st.bindKv(&pool, &.{.{ .seq = seq, .append = 2, .tokens = &toks2 }}, .{});
             try std.testing.expectError(bc.want, st.ropePagedAppend(lease, 0, qkv, bc.qnw_t, bc.knw_t, bc.pos_t, bc.cfg));
@@ -769,19 +770,19 @@ test "op_contract T1R: ext/llm ops refuse invalid args, forbidden overlaps, and 
         }
         // Contract refusals on Step.pagedAppend (strided v, dtype mismatch, shape mismatch).
         {
-            var st = try qs.llm.Step.begin(&kv_ctx, &kv_arena);
+            var st = try quickllm.llm.Step.begin(&kv_ctx, &kv_arena);
             defer st.deinit();
             const lease = try st.bindKv(&pool, &.{.{ .seq = seq, .append = 2, .tokens = &toks2 }}, .{});
             try std.testing.expectError(Error.InvalidShape, st.pagedAppend(lease, 0, k_in, v_strided));
             try st.finish();
         }
         // Contract refusals on Step.pagedAttention (non-finite scale/softcap, negative softcap).
-        for ([_]qs.kv.PagedAttentionConfig{
+        for ([_]quickllm.kv_pool.PagedAttentionConfig{
             .{ .scale = std.math.nan(f32) },
             .{ .scale = 0.25, .softcap = std.math.inf(f32) },
             .{ .scale = 0.25, .softcap = -1.0 },
         }) |bad_acfg| {
-            var st = try qs.llm.Step.begin(&kv_ctx, &kv_arena);
+            var st = try quickllm.llm.Step.begin(&kv_ctx, &kv_arena);
             defer st.deinit();
             const lease = try st.bindKv(&pool, &.{.{ .seq = seq, .append = 2, .tokens = &toks2 }}, .{});
             try std.testing.expectError(Error.InvalidShape, st.pagedAttention(lease, 0, q_attn, bad_acfg));
@@ -792,7 +793,7 @@ test "op_contract T1R: ext/llm ops refuse invalid args, forbidden overlaps, and 
         // Valid dispatches through KvPool + Step emit exact single-owner kernels.
         CountingMock.resetCounts();
         {
-            var st = try qs.llm.Step.begin(&kv_ctx, &kv_arena);
+            var st = try quickllm.llm.Step.begin(&kv_ctx, &kv_arena);
             defer st.deinit();
             const lease = try st.bindKv(&pool, &.{.{ .seq = seq, .append = 2, .tokens = &toks2 }}, .{});
             _ = try st.ropePagedAppend(lease, 0, qkv, qnw, knw, pos, rcfg);
@@ -824,7 +825,7 @@ test "op_contract T1R: ext/llm ops refuse invalid args, forbidden overlaps, and 
         });
         defer cuda_ledger.deinit();
         CountingMock.resetCounts();
-        try std.testing.expectError(Error.UnsupportedOperation, qs.kv.KvPool.init(alloc, &cuda_ctx, &cuda_ledger, .{
+        try std.testing.expectError(Error.UnsupportedOperation, quickllm.kv_pool.KvPool.init(alloc, &cuda_ctx, &cuda_ledger, .{
             .num_layers = 1,
             .num_kv_heads = 1,
             .head_dim = 8,
@@ -4319,19 +4320,19 @@ test "#409 K11: Ledger refuses a second KvPool (live or after pool1.deinit)" {
     });
     defer ledger.deinit();
 
-    const pool_cfg: qs.kv.KvPoolConfig = .{
+    const pool_cfg: quickllm.kv_pool.KvPoolConfig = .{
         .num_layers = 1,
         .num_kv_heads = 1,
         .head_dim = 8,
     };
 
     // Failed init (bad shape / unsupported dtype) must leave the ledger cleanly unbound.
-    try std.testing.expectError(Error.InvalidShape, qs.kv.KvPool.init(alloc, &kv_ctx, &ledger, .{
+    try std.testing.expectError(Error.InvalidShape, quickllm.kv_pool.KvPool.init(alloc, &kv_ctx, &ledger, .{
         .num_layers = 0,
         .num_kv_heads = 1,
         .head_dim = 8,
     }));
-    try std.testing.expectError(Error.UnsupportedDType, qs.kv.KvPool.init(alloc, &kv_ctx, &ledger, .{
+    try std.testing.expectError(Error.UnsupportedDType, quickllm.kv_pool.KvPool.init(alloc, &kv_ctx, &ledger, .{
         .num_layers = 1,
         .num_kv_heads = 1,
         .head_dim = 8,
@@ -4339,10 +4340,10 @@ test "#409 K11: Ledger refuses a second KvPool (live or after pool1.deinit)" {
     }));
     try std.testing.expect(!ledger.pool_bound);
 
-    var pool1 = try qs.kv.KvPool.init(alloc, &kv_ctx, &ledger, pool_cfg);
+    var pool1 = try quickllm.kv_pool.KvPool.init(alloc, &kv_ctx, &ledger, pool_cfg);
     {
         // K11a: a second live KvPool on the same Ledger must be refused.
-        const res_live = qs.kv.KvPool.init(alloc, &kv_ctx, &ledger, pool_cfg);
+        const res_live = quickllm.kv_pool.KvPool.init(alloc, &kv_ctx, &ledger, pool_cfg);
         if (res_live) |*p2| {
             var tmp = p2.*;
             tmp.deinit();
@@ -4357,7 +4358,7 @@ test "#409 K11: Ledger refuses a second KvPool (live or after pool1.deinit)" {
 
     // K11b: after pool1.deinit(), a second KvPool on the same Ledger must still be refused
     // (pool1 owned the GPU page bytes for this ledger's lifetime).
-    const res_after = qs.kv.KvPool.init(alloc, &kv_ctx, &ledger, pool_cfg);
+    const res_after = quickllm.kv_pool.KvPool.init(alloc, &kv_ctx, &ledger, pool_cfg);
     if (res_after) |*p2| {
         var tmp = p2.*;
         tmp.deinit();
@@ -4414,7 +4415,7 @@ test "#409 K12: KvPool.close and deinitChecked refuse while live or capture Step
     });
     defer ledger.deinit();
 
-    var pool = try qs.kv.KvPool.init(alloc, &kv_ctx, &ledger, .{
+    var pool = try quickllm.kv_pool.KvPool.init(alloc, &kv_ctx, &ledger, .{
         .num_layers = 1,
         .num_kv_heads = 1,
         .head_dim = 8,
@@ -4425,7 +4426,7 @@ test "#409 K12: KvPool.close and deinitChecked refuse while live or capture Step
     var graph = qs.ReplayGraph.init(alloc);
     defer graph.deinit();
     {
-        var cap = try qs.llm.Step.beginCapture(&kv_ctx, &kv_arena, &graph);
+        var cap = try quickllm.llm.Step.beginCapture(&kv_ctx, &kv_arena, &graph);
         defer cap.deinit();
         _ = try cap.bindKvForCapture(&pool, .{
             .batch_size = 1,
@@ -4454,7 +4455,7 @@ test "#409 K12: KvPool.close and deinitChecked refuse while live or capture Step
 
     CountingMock.resetCounts();
     {
-        var st = try qs.llm.Step.begin(&kv_ctx, &kv_arena);
+        var st = try quickllm.llm.Step.begin(&kv_ctx, &kv_arena);
         defer st.deinit();
         const lease = try st.bindKv(&pool, &.{.{ .seq = seq, .append = 2, .tokens = &toks2 }}, .{});
         try std.testing.expectEqual(@as(u32, 1), pool.activeStepBindings());
@@ -4472,7 +4473,7 @@ test "#409 K12: KvPool.close and deinitChecked refuse while live or capture Step
 
     // 3. Moved Step (submitAndTakeForScheduler) keeps binding count == 1 across move, drops to 0 on wait().
     {
-        var st = try qs.llm.Step.begin(&kv_ctx, &kv_arena);
+        var st = try quickllm.llm.Step.begin(&kv_ctx, &kv_arena);
         defer st.deinit();
         _ = try st.bindKv(&pool, &.{.{ .seq = seq, .append = 2, .tokens = &toks2 }}, .{});
         var moved = try st.submitAndTakeForScheduler(null, 0);

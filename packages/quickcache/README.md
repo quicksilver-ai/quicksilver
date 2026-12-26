@@ -118,4 +118,4 @@ The [KV ownership rules](../../docs/specs/kv-ownership.md) describe the contract
 
 Run `zig build quickcache-test -Dprecompile-metal=false` in the repository root.
 
-quickcache needs [qslifecycle](../qslifecycle/README.md). [quickbatch](../quickbatch/README.md) and the Quicksilver runtime (`src/kv/`) use it.
+quickcache needs [qslifecycle](../qslifecycle/README.md). [quickbatch](../quickbatch/README.md), [quickllm](../quickllm/README.md) and the Quicksilver runtime (`src/kv/`) use it.

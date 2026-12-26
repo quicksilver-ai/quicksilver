@@ -1,7 +1,7 @@
-//! Backend-neutral CPU reference oracle for the native LLM interface (`qs.llm`).
+//! Backend-neutral CPU reference oracle for the native LLM interface (`quickllm.llm`).
 //!
 //! Pure CPU: no device, no allocator, no Metal or backend assumptions. Every operation mirrors the
-//! matching `qs.llm` / `ext.llm` / `ops` contract, validates shapes and dtypes the same way, and
+//! matching `quickllm.llm` / `ext.llm` / `ops` contract, validates shapes and dtypes the same way, and
 //! accumulates in `f32` in a fixed row-major order.
 //!
 //! BF16 values are raw `u16` bit patterns (`types.bf16ToF32` / `types.f32ToBf16`, round to nearest
@@ -513,7 +513,7 @@ pub const PagedAttnConfig = struct {
     softcap: f32 = 0.0,
 };
 
-/// Deterministic paged GQA attention matching `qs.llm.Step.pagedAttention`:
+/// Deterministic paged GQA attention matching `quickllm.llm.Step.pagedAttention`:
 /// `q [b, sq, hq, d]`, `k_cache/v_cache [num_pages, page_size, hkv, d]`,
 /// `block_tables [b, max_pages]`, `seq_lens [b]` -> `out [b, sq, hq, d]` (BF16).
 pub fn pagedGqaAttention(
@@ -610,7 +610,7 @@ pub const RopePagedKvConfig = struct {
     eps: f32 = 1e-6,
 };
 
-/// Fused QK-RMSNorm + RoPE + in-place paged KV append matching `qs.llm.Step.ropePagedAppend`:
+/// Fused QK-RMSNorm + RoPE + in-place paged KV append matching `quickllm.llm.Step.ropePagedAppend`:
 /// `qkv [m, (hq + 2*hkv) * d]` -> `q_out [m, hq, d]`, updates `k_cache`/`v_cache [total_slots, hkv, d]`.
 pub fn ropePagedKvAppend(
     qkv: []const u16,
