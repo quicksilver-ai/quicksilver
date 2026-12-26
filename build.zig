@@ -6011,6 +6011,13 @@ pub fn build(b: *std.Build) void {
         const inv_install = b.addInstallFile(inv_lp, "share/ci-test-inventory.tsv");
         b.step("ci-test-inventory", "Write configure-time CI build-graph test inventory to zig-out/share/ci-test-inventory.tsv").dependOn(&inv_install.step);
     }
+
+    // Last, when every step has its name: rule A2 looks the root steps up in this list and need not run `zig build -l` on this file again.
+    if (run_kg_check_opt) |run_kg_check| {
+        const names = std.mem.join(b.allocator, "\n", b.top_level_steps.keys()) catch @panic("OOM");
+        run_kg_check.addArg("--root-steps");
+        run_kg_check.addFileArg(b.addWriteFiles().add("root_steps.txt", names));
+    }
 }
 
 /// Embeds schema-2 serving recipes under top-level `recipes/<backend>/*.{yaml,yml}`
