@@ -2209,7 +2209,7 @@ def main():
         long_pkg_name = "p" * 115
         for pkg_dir_name, pkg_name, pkg_ver, expect_substr in [
             ("pkg-build-meta", "pkg-build-meta", "0.1.0+build.1", "SemVer +build metadata is not allowed"),
-            ("pkg-long-name", long_pkg_name, "0.1.0", "is not a safe release asset name"),
+            ("pkg-long-name", long_pkg_name, "0.1.0", "is too long (135 bytes; max 128 bytes)"),
         ]:
             pdir = os.path.join(repo_dir, "packages", pkg_dir_name)
             os.makedirs(pdir, exist_ok=True)

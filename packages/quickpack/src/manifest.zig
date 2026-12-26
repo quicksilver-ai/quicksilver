@@ -127,6 +127,9 @@ pub const SourceKind = enum {
     }
 };
 
+/// Maximum byte length of a safe single-component package, version, or release asset name.
+pub const MAX_SAFE_NAME_LEN: usize = 128;
+
 /// Human-readable summary of the `isSafeName` character and structure rules.
 pub const PACKAGE_NAME_RULES = "allowed: 1..128 ASCII [A-Za-z0-9._-], no leading '-', not '.' or '..', no '..', and not a .git metadata name";
 
@@ -134,7 +137,7 @@ pub const PACKAGE_NAME_RULES = "allowed: 1..128 ASCII [A-Za-z0-9._-], no leading
 /// non-empty, ASCII `[A-Za-z0-9._-]`, not `.`/`..`, no `..`, not starting with `-`,
 /// and not matching `isGitMetadataSegment`.
 pub fn isSafeName(s: []const u8) bool {
-    if (s.len == 0 or s.len > 128) return false;
+    if (s.len == 0 or s.len > MAX_SAFE_NAME_LEN) return false;
     if (s[0] == '-' or std.mem.eql(u8, s, ".") or std.mem.eql(u8, s, "..")) return false;
     if (std.mem.indexOf(u8, s, "..") != null) return false;
     if (isGitMetadataSegment(s)) return false;
@@ -175,10 +178,22 @@ pub fn validatePublishReleaseNames(
     supplied_source_archive: ?[]const u8,
 ) error{ InvalidVersion, InvalidAsset, OutOfMemory }!void {
     if (!isSafeReleaseVersion(canonical_ver)) {
-        std.debug.print(
-            "qpk publish: release version '{s}' for '{s}' is not a safe release version (SemVer +build metadata is not allowed; {s})\n",
-            .{ canonical_ver, pkg_name, PACKAGE_NAME_RULES },
-        );
+        if (canonical_ver.len > MAX_SAFE_NAME_LEN) {
+            std.debug.print(
+                "qpk publish: release version '{s}' for '{s}' is too long ({d} bytes; max {d} bytes)\n",
+                .{ canonical_ver, pkg_name, canonical_ver.len, MAX_SAFE_NAME_LEN },
+            );
+        } else if (std.mem.indexOfScalar(u8, canonical_ver, '+') != null) {
+            std.debug.print(
+                "qpk publish: release version '{s}' for '{s}' is not a safe release version (SemVer +build metadata is not allowed; {s})\n",
+                .{ canonical_ver, pkg_name, PACKAGE_NAME_RULES },
+            );
+        } else {
+            std.debug.print(
+                "qpk publish: release version '{s}' for '{s}' is not a safe release version ({s})\n",
+                .{ canonical_ver, pkg_name, PACKAGE_NAME_RULES },
+            );
+        }
         return error.InvalidVersion;
     }
     const src_name = if (supplied_source_archive) |supplied|
@@ -187,10 +202,18 @@ pub fn validatePublishReleaseNames(
         try std.fmt.allocPrint(a, "{s}-{s}-source.tar.gz", .{ pkg_name, canonical_ver });
     defer a.free(src_name);
     if (!isSafeReleaseAssetName(src_name) or !std.mem.endsWith(u8, src_name, ".tar.gz")) {
-        std.debug.print(
-            "qpk publish: derived source archive name '{s}' for '{s}' is not a safe release asset name ({s})\n",
-            .{ src_name, pkg_name, PACKAGE_NAME_RULES },
-        );
+        const src_label = if (supplied_source_archive != null) "source archive name" else "derived source archive name";
+        if (src_name.len > MAX_SAFE_NAME_LEN) {
+            std.debug.print(
+                "qpk publish: {s} '{s}' for '{s}' is too long ({d} bytes; max {d} bytes)\n",
+                .{ src_label, src_name, pkg_name, src_name.len, MAX_SAFE_NAME_LEN },
+            );
+        } else {
+            std.debug.print(
+                "qpk publish: {s} '{s}' for '{s}' is not a safe release asset name ({s})\n",
+                .{ src_label, src_name, pkg_name, PACKAGE_NAME_RULES },
+            );
+        }
         return error.InvalidAsset;
     }
 }
