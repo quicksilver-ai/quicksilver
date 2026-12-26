@@ -11,7 +11,7 @@
 //!   `fusions_applied`, `fusions_refused`, and `last_refusal`.
 
 const std = @import("std");
-const qs = @import("root.zig");
+const qs = @import("quicksilver");
 const llm = @import("llm.zig");
 const op_contract = qs.op_contract;
 const fused = qs.ext.llm;

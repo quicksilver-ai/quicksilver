@@ -1551,6 +1551,32 @@ fn quickweightsOptions(
     };
 }
 
+/// Module options of `packages/quickllm` on `quicksilver`, which must be a root of `core`: both
+/// share the leaf modules, because one file may belong to one module only.
+fn quickllmOptions(
+    b: *std.Build,
+    core: CoreModules,
+    quicksilver: *std.Build.Module,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+    sanitize_thread: ?bool,
+) std.Build.Module.CreateOptions {
+    return .{
+        .root_source_file = b.path("packages/quickllm/src/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .sanitize_thread = sanitize_thread,
+        .imports = b.allocator.dupe(std.Build.Module.Import, &.{
+            .{ .name = "quicksilver", .module = quicksilver },
+            .{ .name = "quickcache", .module = core.quickcache },
+            .{ .name = "quickgroup_llm", .module = core.quickgroup_llm },
+            .{ .name = "op_contract", .module = core.op_contract },
+            .{ .name = "metal_units", .module = if (quicksilver == core.test_root) core.test_metal_units else core.metal_units },
+        }) catch @panic("OOM"),
+    };
+}
+
 /// Native Zig compile-failure & positive-control checks for `packages/quickweights`:
 /// proves axis-order mixups, norm-convention mixups, and invalid `WeightSpec`/`TypedTensor`
 /// declarations fail at `zig build` time instead of silently producing wrong logits (#1365).
@@ -2348,6 +2374,8 @@ pub fn build(b: *std.Build) void {
     });
     const qw_mod = b.addModule("quickweights", quickweightsOptions(b, core, qs_mod, target, optimize, null));
     const qw_test_pkg_mod = b.createModule(quickweightsOptions(b, core, qs_test_mod, target, optimize, null));
+    const qllm_mod = b.addModule("quickllm", quickllmOptions(b, core, qs_mod, target, optimize, null));
+    const qllm_test_pkg_mod = b.createModule(quickllmOptions(b, core, qs_test_mod, target, optimize, null));
     const qq_mod = b.addModule("quickquant", .{
         .root_source_file = b.path("packages/quickquant/src/root.zig"),
         .target = target,
@@ -2507,6 +2535,7 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
         .imports = &.{
             .{ .name = "quicksilver", .module = qs_test_mod },
+            .{ .name = "quickllm", .module = qllm_test_pkg_mod },
             .{ .name = "quickweights", .module = qw_test_pkg_mod },
             .{ .name = "fsopen", .module = fsopen_mod },
             .{ .name = "precompiled_metallibs", .module = core.test_precompiled_metallibs },
@@ -2579,10 +2608,11 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
         .imports = &.{
             .{ .name = "quicksilver", .module = qs_test_mod },
+            .{ .name = "quickllm", .module = qllm_test_pkg_mod },
             .{ .name = "op_contract", .module = op_contract_mod },
         },
     });
-    const op_contract_tests = addQsTest(b, "op-contract-test", op_contract_test_mod, filters);
+    const op_contract_tests =addQsTest(b, "op-contract-test", op_contract_test_mod, filters);
     const run_op_contract = b.addRunArtifact(op_contract_tests);
     run_op_contract.has_side_effects = true;
     test_step.dependOn(&run_op_contract.step);
@@ -2617,6 +2647,20 @@ pub fn build(b: *std.Build) void {
     qw_step.dependOn(&run_qw.step);
     qw_step.dependOn(&run_qw_unit.step);
     qw_step.dependOn(qw_neg_step);
+
+    const qllm_suite_mod = b.createModule(.{
+        .root_source_file = b.path("packages/quickllm/src/tests.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "quickllm", .module = qllm_test_pkg_mod },
+            .{ .name = "quicksilver", .module = qs_test_mod },
+        },
+    });
+    const run_qllm = b.addRunArtifact(addQsTest(b, "quickllm-test", qllm_suite_mod, filters));
+    test_step.dependOn(&run_qllm.step);
+    b.step("quickllm-test", "Run quickllm (Step, preflight, fusion, KvPool) headless CPU unit tests").dependOn(&run_qllm.step);
 
     const objc_no_env_step = b.step("objc-no-env-neg-check", "Verify Objective-C poison header refuses direct env reads under shared OBJC_FLAGS");
     if (b.graph.host.result.os.tag == .macos) {
@@ -2687,6 +2731,7 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
         .imports = &.{
             .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "quickllm", .module = qllm_mod },
             .{ .name = "quickweights", .module = qw_mod },
         },
     });
@@ -2742,6 +2787,7 @@ pub fn build(b: *std.Build) void {
     qs_test_step.dependOn(&run_qw.step);
     qs_test_step.dependOn(&run_qw_unit.step);
     qs_test_step.dependOn(qw_neg_step);
+    qs_test_step.dependOn(&run_qllm.step);
     qs_test_step.dependOn(&run_slice_a.step);
     qs_test_step.dependOn(&run_residency_hold.step);
     qs_test_step.dependOn(zc_step);
@@ -2823,6 +2869,7 @@ pub fn build(b: *std.Build) void {
         .sanitize_thread = true,
         .imports = &.{
             .{ .name = "quicksilver", .module = qs_tsan_mod },
+            .{ .name = "quickllm", .module = b.createModule(quickllmOptions(b, core_tsan, qs_tsan_mod, target, optimize, true)) },
             .{ .name = "quickweights", .module = qw_tsan_mod },
         },
     });
@@ -4074,7 +4121,7 @@ pub fn build(b: *std.Build) void {
     kg_fusion_step.dependOn(&run_kg_fusion_zo.step);
     test_step.dependOn(kg_fusion_step);
 
-    // Portable .qk.hpp qs.llm kernel group host conformance tests (uses single-owner `qs.llm_ref`).
+    // Portable .qk.hpp LLM kernel group host conformance tests (uses single-owner `qs.llm_ref`).
     const kg_llm_test_mod = b.createModule(.{
         .root_source_file = b.path("packages/groups/llm/test/conformance_tests.zig"),
         .target = target,
@@ -4497,6 +4544,7 @@ pub fn build(b: *std.Build) void {
         .imports = &.{
             .{ .name = "quicksilver", .module = qs_test_mod },
             .{ .name = "qs_test_operands", .module = qs_test_operands_mod },
+            .{ .name = "quickllm", .module = qllm_test_pkg_mod },
             .{ .name = "quickweights", .module = qw_test_pkg_mod },
             .{ .name = "quickgroup_common", .module = kg_common_mod },
             .{ .name = "quickgroup_elem", .module = core.quickgroup_elem },

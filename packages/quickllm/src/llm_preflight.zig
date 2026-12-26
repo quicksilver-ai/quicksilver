@@ -10,7 +10,7 @@
 
 const std = @import("std");
 const op_contract = @import("op_contract");
-const qs = @import("root.zig");
+const qs = @import("quicksilver");
 const llm = @import("llm.zig");
 const llm_linear = @import("llm_linear.zig");
 const kg = qs.kernel_groups;

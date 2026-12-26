@@ -5,6 +5,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const qs = @import("quicksilver");
+const quickllm = @import("quickllm");
 const quickweights = @import("quickweights");
 const Hold = qs.Hold;
 const HoldContext = qs.HoldContext;
@@ -1610,14 +1611,14 @@ test "residency #528: llm.Step.begin and Step.finish refuse Busy without leaking
         var other_enc = try other_cb.beginCompute();
         try other_enc.setTensor(base_t, 0);
         other_enc.end();
-        try std.testing.expectError(Error.Busy, qs.llm.Step.begin(&ctx, &scratch));
+        try std.testing.expectError(Error.Busy, quickllm.llm.Step.begin(&ctx, &scratch));
         other_cb.release();
     }
 
     // 2. Step.finish refuses Error.Busy (preserving scratch.used() and step.mark) if a second
     //    uncommitted CB grabs `scratch`, and succeeds once that second CB is released.
     {
-        var step = try qs.llm.Step.begin(&ctx, &scratch);
+        var step = try quickllm.llm.Step.begin(&ctx, &scratch);
         const extra_t = try scratch.allocTensor(&.{8}, .float32);
         try std.testing.expect(scratch.used() > base_used);
 
@@ -1686,7 +1687,7 @@ test "residency #528: WrapCache.wrapExternal releases HoldContext ref on map.put
 
         var arena = try ctx.createArena(4096);
         defer arena.deinit();
-        var step = try qs.llm.Step.begin(&ctx, &arena);
+        var step = try quickllm.llm.Step.begin(&ctx, &arena);
         const t = try arena.allocTensor(&.{8}, .float32);
 
         // Bind `arena` into a CB whose completion reports NOT_TERMINAL: hold stays at gpu_holds=1 and hc faults.
@@ -2631,7 +2632,7 @@ test "residency rev3.0 T2 (G015, V-P05): foreign session CB, llm.Step, and forei
         const x_raw = pb_x.buf.raw;
         const t_x = try pb_x.buf.asTensor(&.{16}, .float32);
 
-        var step = try qs.llm.Step.begin(&ctx_step, &step_arena);
+        var step = try quickllm.llm.Step.begin(&ctx_step, &step_arena);
         const raw_step_cb = FakeBackend.g_last_cb.load(.acquire).?;
         defer std.heap.c_allocator.destroy(raw_step_cb);
         try step.enc.setTensor(t_x, 0);
@@ -4885,7 +4886,7 @@ test "residency #635: NOT_TERMINAL on Context A AlignedWeightArena, Arena, and D
     var arena_a = try ctx_a.createArena(16384);
     const t_arena_a = try arena_a.allocTensor(&.{16}, .float32);
 
-    var sched_a = try qs.ext.DoubleBufferedScheduler(qs.llm.Step).initWithContext(&ctx_a, 16384);
+    var sched_a = try qs.ext.DoubleBufferedScheduler(quickllm.llm.Step).initWithContext(&ctx_a, 16384);
     const t_sched_a0 = try sched_a.arenas[0].allocTensor(&.{16}, .float32);
     const t_sched_a1 = try sched_a.arenas[1].allocTensor(&.{16}, .float32);
 
@@ -4942,7 +4943,7 @@ test "residency #635: NOT_TERMINAL on Context A AlignedWeightArena, Arena, and D
     defer arena_b.deinit();
     const t_arena_b = try arena_b.allocTensor(&.{16}, .float32);
 
-    var sched_b = try qs.ext.DoubleBufferedScheduler(qs.llm.Step).initWithContext(&ctx_b, 16384);
+    var sched_b = try qs.ext.DoubleBufferedScheduler(quickllm.llm.Step).initWithContext(&ctx_b, 16384);
     defer sched_b.deinit();
     const t_sched_b0 = try sched_b.arenas[0].allocTensor(&.{16}, .float32);
     const t_sched_b1 = try sched_b.arenas[1].allocTensor(&.{16}, .float32);
@@ -5169,7 +5170,7 @@ test "encoder: commitAsync post-promotion failure retires CmdState so phase is n
         var arena = try ctx.createArena(16384);
         defer arena.deinit();
 
-        var step = try qs.llm.Step.begin(&ctx, &arena);
+        var step = try quickllm.llm.Step.begin(&ctx, &arena);
         const raw_cb = FakeBackend.g_last_cb.load(.acquire).?;
         defer std.heap.c_allocator.destroy(raw_cb);
 
@@ -5284,7 +5285,7 @@ test "#225 Part 3: Step KV lease normal submit+wait, finish-without-wait, duplic
     });
     defer ledger.deinit();
 
-    var pool = try qs.kv.KvPool.init(alloc, &env1.ctx, &ledger, .{
+    var pool = try quickllm.kv_pool.KvPool.init(alloc, &env1.ctx, &ledger, .{
         .num_layers = 2,
         .num_kv_heads = 2,
         .head_dim = 16,
@@ -5292,7 +5293,7 @@ test "#225 Part 3: Step KV lease normal submit+wait, finish-without-wait, duplic
     defer pool.deinit();
 
     // A second KvPool on a different Context/queue MUST fail closed at init with WrongQueue.
-    try std.testing.expectError(qs.kv.Error.WrongQueue, qs.kv.KvPool.init(alloc, &env2.ctx, &ledger, .{
+    try std.testing.expectError(qs.kv.Error.WrongQueue, quickllm.kv_pool.KvPool.init(alloc, &env2.ctx, &ledger, .{
         .num_layers = 2,
         .num_kv_heads = 2,
         .head_dim = 16,
@@ -5304,7 +5305,7 @@ test "#225 Part 3: Step KV lease normal submit+wait, finish-without-wait, duplic
 
     // Row 1: normal bindKv -> submit -> wait completes .ok, advances len, clears kv_lease.
     {
-        var step = try qs.llm.Step.begin(&env1.ctx, &arena1);
+        var step = try quickllm.llm.Step.begin(&env1.ctx, &arena1);
         const raw_cb = FakeBackend.g_last_cb.load(.acquire).?;
         defer std.heap.c_allocator.destroy(raw_cb);
         defer step.deinit();
@@ -5321,7 +5322,7 @@ test "#225 Part 3: Step KV lease normal submit+wait, finish-without-wait, duplic
 
         // Second Context with a distinct queueId refuses with WrongQueue.
         {
-            var other_step = try qs.llm.Step.begin(&env2.ctx, &arena2);
+            var other_step = try quickllm.llm.Step.begin(&env2.ctx, &arena2);
             const raw_cb2 = FakeBackend.g_last_cb.load(.acquire).?;
             defer std.heap.c_allocator.destroy(raw_cb2);
             defer other_step.deinit();
@@ -5345,7 +5346,7 @@ test "#225 Part 3: Step KV lease normal submit+wait, finish-without-wait, duplic
 
     // Row 2 (Ok via finish without wait): submit -> finish waits and completes .ok.
     {
-        var step = try qs.llm.Step.begin(&env1.ctx, &arena1);
+        var step = try quickllm.llm.Step.begin(&env1.ctx, &arena1);
         const raw_cb = FakeBackend.g_last_cb.load(.acquire).?;
         defer std.heap.c_allocator.destroy(raw_cb);
 
@@ -5385,7 +5386,7 @@ test "#225 Part 3: Step KV lease cancel on unsubmitted finish, failed submit (B1
     });
     defer ledger.deinit();
 
-    var pool = try qs.kv.KvPool.init(alloc, &env.ctx, &ledger, .{
+    var pool = try quickllm.kv_pool.KvPool.init(alloc, &env.ctx, &ledger, .{
         .num_layers = 2,
         .num_kv_heads = 2,
         .head_dim = 16,
@@ -5400,7 +5401,7 @@ test "#225 Part 3: Step KV lease cancel on unsubmitted finish, failed submit (B1
     const t2 = [_]i32{ 41, 42 };
     const t1 = [_]i32{51};
     {
-        var s0 = try qs.llm.Step.begin(&env.ctx, &arena);
+        var s0 = try quickllm.llm.Step.begin(&env.ctx, &arena);
         const raw_cb0 = FakeBackend.g_last_cb.load(.acquire).?;
         defer std.heap.c_allocator.destroy(raw_cb0);
         defer s0.deinit();
@@ -5421,7 +5422,7 @@ test "#225 Part 3: Step KV lease cancel on unsubmitted finish, failed submit (B1
 
     // Row 3a: Unsubmitted finish rolls back COW + tail pages and keeps seq_b live at len=2.
     {
-        var step = try qs.llm.Step.begin(&env.ctx, &arena);
+        var step = try quickllm.llm.Step.begin(&env.ctx, &arena);
         const raw_cb = FakeBackend.g_last_cb.load(.acquire).?;
         defer std.heap.c_allocator.destroy(raw_cb);
 
@@ -5442,7 +5443,7 @@ test "#225 Part 3: Step KV lease cancel on unsubmitted finish, failed submit (B1
         FakeBackend.g_fail_commit.store(true, .release);
         defer FakeBackend.g_fail_commit.store(false, .release);
 
-        var step = try qs.llm.Step.begin(&env.ctx, &arena);
+        var step = try quickllm.llm.Step.begin(&env.ctx, &arena);
         const raw_cb = FakeBackend.g_last_cb.load(.acquire).?;
         defer std.heap.c_allocator.destroy(raw_cb);
 
@@ -5459,7 +5460,7 @@ test "#225 Part 3: Step KV lease cancel on unsubmitted finish, failed submit (B1
 
     // Row 3b: abortRecording mid-step cancels lease immediately BEFORE deinit so a new Step can bind right away.
     {
-        var step1 = try qs.llm.Step.begin(&env.ctx, &arena);
+        var step1 = try quickllm.llm.Step.begin(&env.ctx, &arena);
         const raw_cb1 = FakeBackend.g_last_cb.load(.acquire).?;
         defer std.heap.c_allocator.destroy(raw_cb1);
         defer step1.deinit();
@@ -5489,7 +5490,7 @@ test "#225 Part 3: Step KV lease cancel on unsubmitted finish, failed submit (B1
         try std.testing.expectEqual(qs.kv.SeqState.live, try ledger.seqState(seq_b));
 
         // A second Step binding seq_b BEFORE step1.deinit() runs sees clean len=2 and commits cleanly.
-        var step2 = try qs.llm.Step.begin(&env.ctx, &arena);
+        var step2 = try quickllm.llm.Step.begin(&env.ctx, &arena);
         const raw_cb2 = FakeBackend.g_last_cb.load(.acquire).?;
         defer std.heap.c_allocator.destroy(raw_cb2);
         defer step2.deinit();
@@ -5504,7 +5505,7 @@ test "#225 Part 3: Step KV lease cancel on unsubmitted finish, failed submit (B1
 
     // Row 5: Stray pre-submit wait() while .encoding returns CommandBufferExecutionFailed and preserves kv_lease.
     {
-        var step = try qs.llm.Step.begin(&env.ctx, &arena);
+        var step = try quickllm.llm.Step.begin(&env.ctx, &arena);
         const raw_cb = FakeBackend.g_last_cb.load(.acquire).?;
         defer std.heap.c_allocator.destroy(raw_cb);
         defer step.deinit();
@@ -5551,7 +5552,7 @@ test "#225 Part 3: Step KV lease terminal GPU error (!isFaulted) vs Case B delay
         });
         defer ledger.deinit();
 
-        var pool = try qs.kv.KvPool.init(alloc, &env.ctx, &ledger, .{
+        var pool = try quickllm.kv_pool.KvPool.init(alloc, &env.ctx, &ledger, .{
             .num_layers = 2,
             .num_kv_heads = 2,
             .head_dim = 16,
@@ -5559,7 +5560,7 @@ test "#225 Part 3: Step KV lease terminal GPU error (!isFaulted) vs Case B delay
         defer pool.deinit();
 
         const seq = try pool.open();
-        var step = try qs.llm.Step.begin(&env.ctx, &arena);
+        var step = try quickllm.llm.Step.begin(&env.ctx, &arena);
         const raw_cb = FakeBackend.g_last_cb.load(.acquire).?;
         defer std.heap.c_allocator.destroy(raw_cb);
         defer step.deinit();
@@ -5607,7 +5608,7 @@ test "#225 Part 3: Step KV lease terminal GPU error (!isFaulted) vs Case B delay
         });
         defer ledger.deinit();
 
-        var pool = try qs.kv.KvPool.init(alloc, &env.ctx, &ledger, .{
+        var pool = try quickllm.kv_pool.KvPool.init(alloc, &env.ctx, &ledger, .{
             .num_layers = 2,
             .num_kv_heads = 2,
             .head_dim = 16,
@@ -5619,14 +5620,14 @@ test "#225 Part 3: Step KV lease terminal GPU error (!isFaulted) vs Case B delay
 
         const t4a = [_]i32{ 1, 2, 3, 4 };
         const t4b = [_]i32{ 5, 6, 7, 8 };
-        var step1 = try qs.llm.Step.begin(&env.ctx, &arena1);
+        var step1 = try quickllm.llm.Step.begin(&env.ctx, &arena1);
         const cb1 = FakeBackend.g_last_cb.load(.acquire).?;
         defer std.heap.c_allocator.destroy(cb1);
         defer step1.deinit();
         _ = try step1.bindKv(&pool, &.{.{ .seq = seq1, .append = 4, .tokens = &t4a }}, .{});
         try step1.submit();
 
-        var step2 = try qs.llm.Step.begin(&env.ctx, &arena2);
+        var step2 = try quickllm.llm.Step.begin(&env.ctx, &arena2);
         const cb2 = FakeBackend.g_last_cb.load(.acquire).?;
         defer std.heap.c_allocator.destroy(cb2);
         defer step2.deinit();
@@ -5688,7 +5689,7 @@ test "#225 Part 3: Step KV lease terminal GPU error (!isFaulted) vs Case B delay
         });
         defer ledger.deinit();
 
-        var pool = try qs.kv.KvPool.init(alloc, &env.ctx, &ledger, .{
+        var pool = try quickllm.kv_pool.KvPool.init(alloc, &env.ctx, &ledger, .{
             .num_layers = 2,
             .num_kv_heads = 2,
             .head_dim = 16,
@@ -5696,7 +5697,7 @@ test "#225 Part 3: Step KV lease terminal GPU error (!isFaulted) vs Case B delay
         defer pool.deinit();
 
         const seq = try pool.open();
-        var step = try qs.llm.Step.begin(&env.ctx, &arena);
+        var step = try quickllm.llm.Step.begin(&env.ctx, &arena);
         const cb = FakeBackend.g_last_cb.load(.acquire).?;
         defer std.heap.c_allocator.destroy(cb);
 
@@ -5736,7 +5737,7 @@ test "#225 Part 3: off-owner-thread Step.wait() and Step.finish() return Busy an
     });
     defer ledger.deinit();
 
-    var pool = try qs.kv.KvPool.init(alloc, &env.ctx, &ledger, .{
+    var pool = try quickllm.kv_pool.KvPool.init(alloc, &env.ctx, &ledger, .{
         .num_layers = 2,
         .num_kv_heads = 2,
         .head_dim = 16,
@@ -5744,7 +5745,7 @@ test "#225 Part 3: off-owner-thread Step.wait() and Step.finish() return Busy an
     defer pool.deinit();
 
     const seq = try pool.open();
-    var step = try qs.llm.Step.begin(&env.ctx, &arena);
+    var step = try quickllm.llm.Step.begin(&env.ctx, &arena);
     const cb = FakeBackend.g_last_cb.load(.acquire).?;
     defer std.heap.c_allocator.destroy(cb);
     defer step.deinit();
@@ -5754,7 +5755,7 @@ test "#225 Part 3: off-owner-thread Step.wait() and Step.finish() return Busy an
     try step.submit();
 
     const WrongThreadState = struct {
-        step: *qs.llm.Step,
+        step: *quickllm.llm.Step,
         wait_was_busy: bool = false,
         finish_was_busy: bool = false,
 
@@ -5804,7 +5805,7 @@ test "#225 Lane A: KvPool close (P08), Phase 1 table-alloc rollback, Phase 2 CoW
         .max_slots = 4,
         .num_pages = 8,
         .page_size = 4,
-        .bytes_per_page = try qs.kv.KvPool.bytesPerPage(.{
+        .bytes_per_page = try quickllm.kv_pool.KvPool.bytesPerPage(.{
             .num_layers = 2,
             .num_kv_heads = 2,
             .head_dim = 16,
@@ -5814,7 +5815,7 @@ test "#225 Lane A: KvPool close (P08), Phase 1 table-alloc rollback, Phase 2 CoW
     });
     defer ledger.deinit();
 
-    var pool = try qs.kv.KvPool.init(alloc, &env.ctx, &ledger, .{
+    var pool = try quickllm.kv_pool.KvPool.init(alloc, &env.ctx, &ledger, .{
         .num_layers = 2,
         .num_kv_heads = 2,
         .head_dim = 16,
@@ -5825,7 +5826,7 @@ test "#225 Lane A: KvPool close (P08), Phase 1 table-alloc rollback, Phase 2 CoW
     const seq_a = try pool.open();
     const pfx = [_]i32{ 10, 20, 30, 40 };
     {
-        var s0 = try qs.llm.Step.begin(&env.ctx, &arena);
+        var s0 = try quickllm.llm.Step.begin(&env.ctx, &arena);
         const cb0 = FakeBackend.g_last_cb.load(.acquire).?;
         defer std.heap.c_allocator.destroy(cb0);
         defer s0.deinit();
@@ -5849,7 +5850,7 @@ test "#225 Lane A: KvPool close (P08), Phase 1 table-alloc rollback, Phase 2 CoW
                 .enforce_owner_thread = true,
             });
             defer other_ledger.deinit();
-            var other_pool = try qs.kv.KvPool.init(alloc, &env.ctx, &other_ledger, .{
+            var other_pool = try quickllm.kv_pool.KvPool.init(alloc, &env.ctx, &other_ledger, .{
                 .num_layers = 2,
                 .num_kv_heads = 2,
                 .head_dim = 16,
@@ -5880,7 +5881,7 @@ test "#225 Lane A: KvPool close (P08), Phase 1 table-alloc rollback, Phase 2 CoW
 
     // Phase 1 rollback: table buffer allocation failure rolls back ledger lease cleanly & leaves Step .encoding.
     {
-        var step = try qs.llm.Step.begin(&env.ctx, &arena);
+        var step = try quickllm.llm.Step.begin(&env.ctx, &arena);
         const cb = FakeBackend.g_last_cb.load(.acquire).?;
         defer std.heap.c_allocator.destroy(cb);
         defer step.deinit();
@@ -5907,7 +5908,7 @@ test "#225 Lane A: KvPool close (P08), Phase 1 table-alloc rollback, Phase 2 CoW
         env.vt.kernelCompile = FailCompile.compile;
         defer env.vt.kernelCompile = saved_compile;
 
-        var step = try qs.llm.Step.begin(&env.ctx, &arena);
+        var step = try quickllm.llm.Step.begin(&env.ctx, &arena);
         const cb = FakeBackend.g_last_cb.load(.acquire).?;
         defer std.heap.c_allocator.destroy(cb);
         defer step.deinit();
@@ -5924,7 +5925,7 @@ test "#225 Lane A: KvPool close (P08), Phase 1 table-alloc rollback, Phase 2 CoW
 
     // Read-only lease refuses pagedAppend with M > 0.
     {
-        var step = try qs.llm.Step.begin(&env.ctx, &arena);
+        var step = try quickllm.llm.Step.begin(&env.ctx, &arena);
         const cb = FakeBackend.g_last_cb.load(.acquire).?;
         defer std.heap.c_allocator.destroy(cb);
         defer step.deinit();
@@ -5942,7 +5943,7 @@ test "#225 Lane A: KvPool close (P08), Phase 1 table-alloc rollback, Phase 2 CoW
     try pool.close();
     try std.testing.expectError(qs.kv.Error.InvalidState, pool.open());
     {
-        var step = try qs.llm.Step.begin(&env.ctx, &arena);
+        var step = try quickllm.llm.Step.begin(&env.ctx, &arena);
         const cb = FakeBackend.g_last_cb.load(.acquire).?;
         defer std.heap.c_allocator.destroy(cb);
         defer step.deinit();
@@ -5959,7 +5960,7 @@ test "#225 Lane A (D01): DoubleBufferedScheduler.submitAsync(*Step) completes KV
     try env.initInPlace(alloc);
     defer env.deinit(alloc);
 
-    var sched = try qs.ext.DoubleBufferedScheduler(qs.llm.Step).initWithContext(&env.ctx, 32768);
+    var sched = try qs.ext.DoubleBufferedScheduler(quickllm.llm.Step).initWithContext(&env.ctx, 32768);
     defer sched.deinit();
 
     var ledger = try qs.kv.Ledger.init(alloc, .{
@@ -5972,7 +5973,7 @@ test "#225 Lane A (D01): DoubleBufferedScheduler.submitAsync(*Step) completes KV
     });
     defer ledger.deinit();
 
-    var pool = try qs.kv.KvPool.init(alloc, &env.ctx, &ledger, .{
+    var pool = try quickllm.kv_pool.KvPool.init(alloc, &env.ctx, &ledger, .{
         .num_layers = 1,
         .num_kv_heads = 2,
         .head_dim = 16,
@@ -5985,7 +5986,7 @@ test "#225 Lane A (D01): DoubleBufferedScheduler.submitAsync(*Step) completes KV
     // 1. Overlapped ping-pong submitAsync(*Step) on two sequences; caller defer step.deinit() is a no-op;
     //    waitSlot completes each Step's KV lease cleanly.
     const t0 = try sched.beginRound();
-    var step0 = try qs.llm.Step.begin(&env.ctx, t0.arena);
+    var step0 = try quickllm.llm.Step.begin(&env.ctx, t0.arena);
     const cb0 = FakeBackend.g_last_cb.load(.acquire).?;
     defer std.heap.c_allocator.destroy(cb0);
     defer step0.deinit();
@@ -5997,7 +5998,7 @@ test "#225 Lane A (D01): DoubleBufferedScheduler.submitAsync(*Step) completes KV
     try std.testing.expectEqual(@as(u32, 1), ledger.stats().active_leases);
 
     const t1 = try sched.beginRound();
-    var step1 = try qs.llm.Step.beginWithWait(&env.ctx, t1.arena, t1.event, t1.wait_value);
+    var step1 = try quickllm.llm.Step.beginWithWait(&env.ctx, t1.arena, t1.event, t1.wait_value);
     const cb1 = FakeBackend.g_last_cb.load(.acquire).?;
     defer std.heap.c_allocator.destroy(cb1);
     defer step1.deinit();
@@ -6009,7 +6010,7 @@ test "#225 Lane A (D01): DoubleBufferedScheduler.submitAsync(*Step) completes KV
     // Off-owner-thread waitSlot(0) AND finish() MUST return Busy without popping inflight[0]
     // or freeing arenas/event under a live command buffer.
     const OffThread = struct {
-        sched: *qs.ext.DoubleBufferedScheduler(qs.llm.Step),
+        sched: *qs.ext.DoubleBufferedScheduler(quickllm.llm.Step),
         wait_busy: bool = false,
         finish_busy: bool = false,
         fn run(st: *@This()) void {
@@ -6066,14 +6067,14 @@ test "#225 Lane A (D01): DoubleBufferedScheduler.submitAsync(*Step) completes KV
         var rb_arena = try env.ctx.createArena(4096);
         defer rb_arena.deinit();
         const s_rb = try pool.open();
-        var st_rb = try qs.llm.Step.begin(&env.ctx, &rb_arena);
+        var st_rb = try quickllm.llm.Step.begin(&env.ctx, &rb_arena);
         defer st_rb.deinit();
         _ = try st_rb.bindKv(&pool, &.{.{ .seq = s_rb, .append = 1, .tokens = &.{9} }}, .{});
         try std.testing.expectError(qs.kv.Error.ActiveLease, pool.readLayerKv(0, kd, vd));
         try st_rb.finish();
 
         const OffRead = struct {
-            p: *const qs.kv.KvPool,
+            p: *const quickllm.kv_pool.KvPool,
             kd: []u8,
             vd: []u8,
             wrong_thread: bool = false,
@@ -6113,7 +6114,7 @@ test "#225 Lane B (R01/R02/R04): Step.beginCapture, KvPool.replay padding/CoW/re
     });
     defer ledger.deinit();
 
-    var pool = try qs.kv.KvPool.init(alloc, &env.ctx, &ledger, .{
+    var pool = try quickllm.kv_pool.KvPool.init(alloc, &env.ctx, &ledger, .{
         .num_layers = 1,
         .num_kv_heads = 2,
         .head_dim = 16,
@@ -6130,7 +6131,7 @@ test "#225 Lane B (R01/R02/R04): Step.beginCapture, KvPool.replay padding/CoW/re
     });
     defer ledger_other.deinit();
 
-    var pool_other = try qs.kv.KvPool.init(alloc, &env.ctx, &ledger_other, .{
+    var pool_other = try quickllm.kv_pool.KvPool.init(alloc, &env.ctx, &ledger_other, .{
         .num_layers = 1,
         .num_kv_heads = 2,
         .head_dim = 16,
@@ -6143,8 +6144,8 @@ test "#225 Lane B (R01/R02/R04): Step.beginCapture, KvPool.replay padding/CoW/re
     const CAP_B: u32 = 2;
     const CAP_S: u32 = 2;
     const CAP_MAX_PAGES: u32 = 2;
-    const rcfg: qs.kv.RopeAppendConfig = .{ .hq = HQ, .rope_dims = 8 };
-    const acfg: qs.kv.PagedAttentionConfig = .{ .scale = 0.25, .is_causal = true };
+    const rcfg: quickllm.kv_pool.RopeAppendConfig = .{ .hq = HQ, .rope_dims = 8 };
+    const acfg: quickllm.kv_pool.PagedAttentionConfig = .{ .scale = 0.25, .is_causal = true };
 
     var cap_arena = try env.ctx.createArena(65536);
     defer cap_arena.deinit();
@@ -6168,7 +6169,7 @@ test "#225 Lane B (R01/R02/R04): Step.beginCapture, KvPool.replay padding/CoW/re
     var o_cap_off: usize = 0;
     var o_cap_size: usize = 0;
     {
-        var cap_step = try qs.llm.Step.beginCapture(&env.ctx, &cap_arena, &graph);
+        var cap_step = try quickllm.llm.Step.beginCapture(&env.ctx, &cap_arena, &graph);
         defer cap_step.deinit();
         try std.testing.expect(cap_step.isCapture());
         try std.testing.expectEqual(@as(?qs.encoder.Phase, .encoding), cap_step.phase());
@@ -6266,7 +6267,7 @@ test "#225 Lane B (R01/R02/R04): Step.beginCapture, KvPool.replay padding/CoW/re
         var empty_graph = qs.ReplayGraph.init(alloc);
         defer empty_graph.deinit();
 
-        var st = try qs.llm.Step.begin(&env.ctx, &live_arena);
+        var st = try quickllm.llm.Step.begin(&env.ctx, &live_arena);
         const cb_rec = FakeBackend.g_last_cb.load(.acquire).?;
         defer std.heap.c_allocator.destroy(cb_rec);
         defer st.deinit();
@@ -6308,7 +6309,7 @@ test "#225 Lane B (R01/R02/R04): Step.beginCapture, KvPool.replay padding/CoW/re
     // Sequence exceeding captured `max_pages` (2 pages * 4 = 8 tokens -> 9th token refused with SequenceTooLong).
     {
         // Pre-populate seq0 with 8 tokens (2 pages) via normal eager bindKv.
-        var st_fill = try qs.llm.Step.begin(&env.ctx, &live_arena);
+        var st_fill = try quickllm.llm.Step.begin(&env.ctx, &live_arena);
         const cb_fill = FakeBackend.g_last_cb.load(.acquire).?;
         defer std.heap.c_allocator.destroy(cb_fill);
         defer st_fill.deinit();
@@ -6319,7 +6320,7 @@ test "#225 Lane B (R01/R02/R04): Step.beginCapture, KvPool.replay padding/CoW/re
         _ = try st_fill.wait();
         try std.testing.expectEqual(@as(u32, 8), try ledger.seqLen(seq0));
 
-        var st_ovf = try qs.llm.Step.begin(&env.ctx, &live_arena);
+        var st_ovf = try quickllm.llm.Step.begin(&env.ctx, &live_arena);
         const cb_ovf = FakeBackend.g_last_cb.load(.acquire).?;
         defer std.heap.c_allocator.destroy(cb_ovf);
         defer st_ovf.deinit();
@@ -6334,7 +6335,7 @@ test "#225 Lane B (R01/R02/R04): Step.beginCapture, KvPool.replay padding/CoW/re
     // Underfilled batch (`actual_B = 1 < CAP_B = 2`, `actual_S = 1 < CAP_S = 2`) succeeds via KvPool.replay,
     // binds a fresh lease, and completes cleanly on `step.wait()`.
     {
-        var st = try qs.llm.Step.begin(&env.ctx, &live_arena);
+        var st = try quickllm.llm.Step.begin(&env.ctx, &live_arena);
         const cb_rec = FakeBackend.g_last_cb.load(.acquire).?;
         defer std.heap.c_allocator.destroy(cb_rec);
         defer st.deinit();
@@ -6365,7 +6366,7 @@ test "#225 Lane B (R01/R02/R04): Step.beginCapture, KvPool.replay padding/CoW/re
         _ = try pool.rewind(seq2, 2);
         try std.testing.expectEqual(@as(u32, 2), (try ledger.pageRefs(p0)));
 
-        var st_cow = try qs.llm.Step.begin(&env.ctx, &live_arena);
+        var st_cow = try quickllm.llm.Step.begin(&env.ctx, &live_arena);
         const cb_cow = FakeBackend.g_last_cb.load(.acquire).?;
         defer std.heap.c_allocator.destroy(cb_cow);
         defer st_cow.deinit();
@@ -6389,7 +6390,7 @@ test "#225 Lane B (R01/R02/R04): Step.beginCapture, KvPool.replay padding/CoW/re
     {
         var bad_graph = qs.ReplayGraph.init(alloc);
         defer bad_graph.deinit();
-        var cap_bad = try qs.llm.Step.beginCapture(&env.ctx, &cap_arena, &bad_graph);
+        var cap_bad = try quickllm.llm.Step.beginCapture(&env.ctx, &cap_arena, &bad_graph);
         defer cap_bad.deinit();
         const cap_lease = try cap_bad.bindKvForCapture(&pool, .{
             .batch_size = CAP_B,
@@ -6405,7 +6406,7 @@ test "#225 Lane B (R01/R02/R04): Step.beginCapture, KvPool.replay padding/CoW/re
         try std.testing.expectEqual(@as(usize, 0), bad_graph.cmdCount());
         try std.testing.expectEqual(@as(u32, 0), ledger.stats().active_leases);
 
-        var st_bad = try qs.llm.Step.begin(&env.ctx, &live_arena);
+        var st_bad = try quickllm.llm.Step.begin(&env.ctx, &live_arena);
         const cb_bad = FakeBackend.g_last_cb.load(.acquire).?;
         defer std.heap.c_allocator.destroy(cb_bad);
         defer st_bad.deinit();
@@ -6422,7 +6423,7 @@ test "#225 Lane B (R01/R02/R04): Step.beginCapture, KvPool.replay padding/CoW/re
     {
         var pre_graph = qs.ReplayGraph.init(alloc);
         defer pre_graph.deinit();
-        var cap_pre = try qs.llm.Step.beginCapture(&env.ctx, &cap_arena, &pre_graph);
+        var cap_pre = try quickllm.llm.Step.beginCapture(&env.ctx, &cap_arena, &pre_graph);
         defer cap_pre.deinit();
         const a_patch = try (try cap_arena.allocTensor(&.{4}, .bfloat16)).withPatch(1);
         const b_raw = try cap_arena.allocTensor(&.{4}, .bfloat16);
@@ -6443,7 +6444,7 @@ test "#225 Lane B (R01/R02/R04): Step.beginCapture, KvPool.replay padding/CoW/re
     {
         var post_graph = qs.ReplayGraph.init(alloc);
         defer post_graph.deinit();
-        var cap_post = try qs.llm.Step.beginCapture(&env.ctx, &cap_arena, &post_graph);
+        var cap_post = try quickllm.llm.Step.beginCapture(&env.ctx, &cap_arena, &post_graph);
         defer cap_post.deinit();
         const cap_lease = try cap_post.bindKvForCapture(&pool, .{
             .batch_size = CAP_B,
@@ -6467,7 +6468,7 @@ test "#225 Lane B (R01/R02/R04): Step.beginCapture, KvPool.replay padding/CoW/re
         }
         const pb = pos_bind orelse return error.TestUnexpectedResult;
 
-        var st_post = try qs.llm.Step.begin(&env.ctx, &live_arena);
+        var st_post = try quickllm.llm.Step.begin(&env.ctx, &live_arena);
         const cb_post = FakeBackend.g_last_cb.load(.acquire).?;
         defer std.heap.c_allocator.destroy(cb_post);
         defer st_post.deinit();
@@ -6493,7 +6494,7 @@ test "#225 Lane B (R01/R02/R04): Step.beginCapture, KvPool.replay padding/CoW/re
     {
         var abort_graph = qs.ReplayGraph.init(alloc);
         defer abort_graph.deinit();
-        var cap_ab = try qs.llm.Step.beginCapture(&env.ctx, &cap_arena, &abort_graph);
+        var cap_ab = try quickllm.llm.Step.beginCapture(&env.ctx, &cap_arena, &abort_graph);
         defer cap_ab.deinit();
         const cap_lease = try cap_ab.bindKvForCapture(&pool, .{
             .batch_size = CAP_B,
