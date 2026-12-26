@@ -30,6 +30,7 @@ const tools = @import("tools.zig");
 const global_store = @import("global_store.zig");
 const receipt_mod = @import("receipt.zig");
 const release_fetch = @import("release_fetch.zig");
+const zig_preflight = @import("zig_preflight.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -63,6 +64,10 @@ pub const FetchError = error{
     ReservedEnvKey,
     HashMismatch,
     LockFlagConflict,
+    AmbiguousPrebuiltAsset,
+    InvalidReleaseSignature,
+    ZigToolchainMissing,
+    ZigVersionMismatch,
     UnpinnedDependency,
     UnpinnedLockEntry,
     UnboundEdge,
@@ -1177,6 +1182,8 @@ pub const InstallOptions = struct {
     github_api_url: ?[]const u8 = null,
     /// When true (`--from-source`), skip ready-built release archives and build from source (#1549).
     from_source: bool = false,
+    /// Optional host-match snapshot for `#1641` ready-built release selection & signature checks.
+    prebuilt_host: ?release_fetch.PrebuiltHost = null,
     /// Internal: tag bound during resolution (`bound.tag`) for release archive lookup (#1549).
     bound_tag: ?[]const u8 = null,
     /// Internal: locked release `tag` from snapshot (`LockEntry.tag`, #1549).
@@ -1714,16 +1721,28 @@ pub fn verifyLockedDigest(
         };
     } else blk_no_rec: {
         // Non-built entry (source-only or `no-build` section): `.qpk-receipt` MUST NOT override
-        // `prepared_sha256`. Any forged/unexpected receipt entry for this package fails closed.
+        // `prepared_sha256` for source builds. Only a valid `.prebuilt` receipt (whose
+        // `prepared_sha256` matches the lock's source `expected_prepared`) is accepted; any
+        // forged `.built` receipt or mismatched `prepared_sha256` fails closed (#1272 + #1641).
         if (receipt_opt) |rec| {
             if (rec.find(entry.kind, entry.name)) |re| {
-                return .{
-                    .mismatch = .{
-                        .expected = try manifest.formatTreeDigestV2(allocator, expected_prepared),
-                        .actual = re.built_tree_sha256,
-                        .section = section,
-                    },
-                };
+                const entry_allows_prebuilt = entry.archive_kind == .prebuilt or
+                    (entry.archive_kind == null and entry.archive_sha256 != null);
+                const valid_prebuilt_rec = entry_allows_prebuilt and
+                    re.build_mode == .prebuilt and
+                    std.ascii.eqlIgnoreCase(&re.prepared_sha256, expected_prepared) and
+                    re.prebuilt_asset != null and
+                    re.prebuilt_sha256 != null;
+                if (!valid_prebuilt_rec) {
+                    return .{
+                        .mismatch = .{
+                            .expected = try manifest.formatTreeDigestV2(allocator, expected_prepared),
+                            .actual = re.built_tree_sha256,
+                            .section = section,
+                        },
+                    };
+                }
+                break :blk_no_rec &re.built_tree_sha256;
             }
         }
         break :blk_no_rec expected_prepared;
@@ -2410,9 +2429,35 @@ fn mapReleaseFetchErr(err: release_fetch.Error) FetchError {
         release_fetch.Error.InsecureUrl => FetchError.InsecureUrl,
         release_fetch.Error.TagMoved => FetchError.RefMoved,
         release_fetch.Error.ArchiveDigestMismatch => FetchError.HashMismatch,
+        release_fetch.Error.AmbiguousPrebuiltAsset => FetchError.AmbiguousPrebuiltAsset,
+        release_fetch.Error.InvalidReleaseSignature => FetchError.InvalidReleaseSignature,
         release_fetch.Error.LockFlagConflict => FetchError.LockFlagConflict,
         release_fetch.Error.IoFailed => FetchError.IoFailed,
         release_fetch.Error.ReleasePageLimitExceeded, release_fetch.Error.InvalidReleaseMetadata, release_fetch.Error.CommandFailed => FetchError.CommandFailed,
+    };
+}
+
+fn effectivePrebuiltHost(options: InstallOptions, kind: manifest.DepKind) release_fetch.PrebuiltHost {
+    if (options.prebuilt_host) |ph| {
+        var next = ph.withPkgKind(kind);
+        if (next.os.len == 0) next.os = options.target_triple.os;
+        if (next.arch.len == 0) next.arch = options.target_triple.arch;
+        if (next.backend.len == 0) next.backend = options.target_triple.backend;
+        return next;
+    }
+    return .{
+        .os = options.target_triple.os,
+        .arch = options.target_triple.arch,
+        .backend = options.target_triple.backend,
+        .pkg_kind = kind,
+        .home_env = options.home_env,
+    };
+}
+
+fn buildCommandUsesZig(bcmd: manifest.BuildCommandView) bool {
+    return switch (bcmd) {
+        .shell => |s| zig_preflight.commandUsesZig(s),
+        .exec => |exec_parts| exec_parts.len > 0 and std.mem.eql(u8, std.fs.path.basename(exec_parts[0]), "zig"),
     };
 }
 
@@ -2423,8 +2468,7 @@ pub fn verifyFrozenSectionReleasePins(
     allocator: Allocator,
     io: std.Io,
     section: *const manifest.LockSection,
-    target_os: []const u8,
-    target_arch: []const u8,
+    prebuilt_host: release_fetch.PrebuiltHost,
     from_source: bool,
     api_base_opt: ?[]const u8,
     tool_env: tools.EnvLookup,
@@ -2439,6 +2483,7 @@ pub fn verifyFrozenSectionReleasePins(
         const git_url = try std.fmt.allocPrint(allocator, "https://github.com/{s}.git", .{slug});
         defer allocator.free(git_url);
         const ls_out = try listings.getOrFetch(allocator, io, git_url, tool_env);
+        const entry_from_source = from_source or entry.patches.items.len > 0 or entry.adapter != null;
         release_fetch.verifyFrozenEntryReleasePin(
             allocator,
             io,
@@ -2446,9 +2491,8 @@ pub fn verifyFrozenSectionReleasePins(
             slug,
             git_url,
             ls_out,
-            target_os,
-            target_arch,
-            from_source,
+            prebuilt_host,
+            entry_from_source,
             api_base_opt,
             tool_env,
         ) catch |err| return mapReleaseFetchErr(err);
@@ -2463,21 +2507,76 @@ fn extractArchiveRootInStagingWithLimits(
     dep_name: []const u8,
     staging_parent: []const u8,
     limits: ArchiveLimits,
+    skip_paranoid_scan: bool,
+) FetchError![64]u8 {
+    return extractArchiveRootInStagingWithLimitsAndEnv(
+        allocator,
+        io,
+        archive_path,
+        install_rel,
+        dep_name,
+        staging_parent,
+        limits,
+        skip_paranoid_scan,
+        false,
+        .{},
+    );
+}
+
+/// Single hardened archive validation + private-staging extraction owner shared by
+/// `qpk install` and `qpk publish --asset`/`--check` (#1641).
+/// Enforces entry limits, uncompressed byte limits, traversal/duplicate/malformed-line refusal,
+/// setuid/setgid refusal, optional strict symlink refusal (`strict_release`), `.git` stripping,
+/// and optional paranoid scan.
+pub fn extractVerifiedTarballToDir(
+    allocator: Allocator,
+    io: std.Io,
+    archive_path: []const u8,
+    dest_dir: []const u8,
+    pkg_label: []const u8,
+    staging_parent: []const u8,
+    tool_env: tools.EnvLookup,
+) FetchError![64]u8 {
+    return extractArchiveRootInStagingWithLimitsAndEnv(
+        allocator,
+        io,
+        archive_path,
+        dest_dir,
+        pkg_label,
+        staging_parent,
+        .{},
+        true,
+        true,
+        tool_env,
+    );
+}
+
+fn extractArchiveRootInStagingWithLimitsAndEnv(
+    allocator: Allocator,
+    io: std.Io,
+    archive_path: []const u8,
+    install_rel: []const u8,
+    dep_name: []const u8,
+    staging_parent: []const u8,
+    limits: ArchiveLimits,
+    skip_paranoid_scan: bool,
+    strict_release: bool,
+    tool_env: tools.EnvLookup,
 ) FetchError![64]u8 {
     const kind = detectArchiveKind(archive_path) orelse return FetchError.UnsupportedArchive;
 
-    try validateArchiveWithLimits(allocator, io, archive_path, kind == .zip, limits);
+    try validateArchiveWithLimitsAndPolicy(allocator, io, archive_path, kind == .zip, limits, strict_release, tool_env);
     defer pruneEmptyDir(allocator, staging_parent);
     const stage_dir = try makeUniqueStagingDirIn(allocator, io, staging_parent, "relarc", dep_name);
     defer allocator.free(stage_dir);
     defer fsopen.deleteRelTreeBestEffort(allocator, stage_dir);
 
     switch (kind) {
-        .tar_gz => try tools.runVoid(allocator, io, .tar_extract, .{ .archive_path = archive_path, .extract_dir = stage_dir, .tar_extract_kind = .tar_gz }),
-        .tar_xz => try tools.runVoid(allocator, io, .tar_extract, .{ .archive_path = archive_path, .extract_dir = stage_dir, .tar_extract_kind = .tar_xz }),
-        .tar_bz2 => try tools.runVoid(allocator, io, .tar_extract, .{ .archive_path = archive_path, .extract_dir = stage_dir, .tar_extract_kind = .tar_bz2 }),
-        .tar => try tools.runVoid(allocator, io, .tar_extract, .{ .archive_path = archive_path, .extract_dir = stage_dir, .tar_extract_kind = .tar }),
-        .zip => try tools.runVoid(allocator, io, .zip_extract, .{ .archive_path = archive_path, .extract_dir = stage_dir }),
+        .tar_gz => try tools.runVoid(allocator, io, .tar_extract, .{ .archive_path = archive_path, .extract_dir = stage_dir, .tar_extract_kind = .tar_gz, .env_lookup = tool_env }),
+        .tar_xz => try tools.runVoid(allocator, io, .tar_extract, .{ .archive_path = archive_path, .extract_dir = stage_dir, .tar_extract_kind = .tar_xz, .env_lookup = tool_env }),
+        .tar_bz2 => try tools.runVoid(allocator, io, .tar_extract, .{ .archive_path = archive_path, .extract_dir = stage_dir, .tar_extract_kind = .tar_bz2, .env_lookup = tool_env }),
+        .tar => try tools.runVoid(allocator, io, .tar_extract, .{ .archive_path = archive_path, .extract_dir = stage_dir, .tar_extract_kind = .tar, .env_lookup = tool_env }),
+        .zip => try tools.runVoid(allocator, io, .zip_extract, .{ .archive_path = archive_path, .extract_dir = stage_dir, .env_lookup = tool_env }),
     }
 
     try deleteRelTreeFsopen(allocator, install_rel);
@@ -2485,9 +2584,12 @@ fn extractArchiveRootInStagingWithLimits(
         .copy_mode = .recursive_no_deref,
         .copy_src = stage_dir,
         .copy_dst = install_rel,
+        .env_lookup = tool_env,
     });
     try admitTree(allocator, install_rel);
-    try runParanoidScan(allocator, install_rel, dep_name);
+    if (!skip_paranoid_scan) {
+        try runParanoidScan(allocator, install_rel, dep_name);
+    }
     return try sha256Path(allocator, install_rel);
 }
 
@@ -3697,6 +3799,10 @@ pub fn installDepWithOptions(
     var resolved_archive_sha256: ?[]u8 = null;
     errdefer if (resolved_archive_sha256) |h| allocator.free(h);
     var skip_build_prebuilt = false;
+    var prebuilt_asset_name: ?[]u8 = null;
+    defer if (prebuilt_asset_name) |s| allocator.free(s);
+    var prebuilt_asset_sha256: ?[64]u8 = null;
+    var prebuilt_tree_digest: ?[64]u8 = null;
 
     var url_dest_file: ?[]u8 = null;
     defer if (url_dest_file) |df| allocator.free(df);
@@ -3712,6 +3818,11 @@ pub fn installDepWithOptions(
     //   If absent from the shared store, fail closed immediately with `StoreMiss` (zero network).
     var cloned_from_src_store = false;
     var cloned_prepared_tree = false;
+    // Dependencies with local patches or an adapter overlay must always build from source so
+    // mutations are applied to the source tree and `prepared_sha256` is platform-independent
+    // across machines (never hashing a patched prebuilt tree).
+    const has_local_mutations = dep.patches.items.len > 0 or dep.effectiveAdapter() != .none;
+    const force_source = options.from_source or has_local_mutations;
     if (!options.allow_resolution and options.from_source and options.locked_archive_kind == .prebuilt) {
         const aname = options.locked_archive_name orelse "prebuilt archive";
         std.debug.print(
@@ -3724,12 +3835,24 @@ pub fn installDepWithOptions(
         if (options.locked_prepared_sha256) |locked_prep| {
             if (options.locked_source_sha256) |locked_src| {
                 const archive_mode_changed = options.allow_resolution and dep.source == .github and
-                    ((options.from_source and options.locked_archive_kind != .source) or
-                        (!options.from_source and options.locked_archive_kind == .source));
+                    ((force_source and options.locked_archive_kind != .source) or
+                        (!force_source and options.locked_archive_kind == .source));
+                // Under D3, `store/src/<prepared>` always holds the platform-independent source
+                // tree (`H_src`), so when a `github:` release may satisfy this machine with a
+                // ready-built archive (online, not forced to source, not locked `.source`, and
+                // `QPK_GITHUB_API_URL != "off"`), bypass `tryCloneSrc` and select from `release.json`.
+                const api_enabled = if (options.github_api_url) |u| !std.mem.eql(u8, u, "off") else true;
+                const may_use_prebuilt = !options.offline and
+                    !force_source and
+                    dep.source == .github and
+                    options.locked_tag != null and
+                    options.locked_archive_kind != .source and
+                    api_enabled;
                 const eligible = if (options.offline)
                     true
                 else
-                    (std.mem.eql(u8, &locked_src, &locked_prep) and
+                    (!may_use_prebuilt and
+                        std.mem.eql(u8, &locked_src, &locked_prep) and
                         options.locked_adapter == null and
                         dep.source != .path and
                         !options.allow_update and
@@ -3769,7 +3892,9 @@ pub fn installDepWithOptions(
                             if (options.locked_archive_name) |lan| resolved_archive_name = try allocator.dupe(u8, lan);
                             resolved_archive_kind = options.locked_archive_kind;
                             if (options.locked_archive_sha256) |la| resolved_archive_sha256 = try allocator.dupe(u8, la);
-                            if (options.locked_archive_kind == .prebuilt) skip_build_prebuilt = true;
+                            // Note: under D3, `store/src/<prepared>` always holds the platform-independent
+                            // source tree (`H_src`), never a prebuilt tree, so a source-store clone must
+                            // never set `skip_build_prebuilt = true`.
                         },
                         .miss => {
                             try deleteRelTreeFsopen(allocator, install_rel);
@@ -3887,6 +4012,7 @@ pub fn installDepWithOptions(
                 const candidate_tag = eff_bound_tag orelse options.locked_tag;
                 if (candidate_tag) |tag_s| {
                     if (dep.repo) |slug| {
+                        const eff_host = effectivePrebuiltHost(options, dep.kind);
                         var sel_opt: ?release_fetch.SelectedReleaseArchive = null;
                         // Locked / replay installs (`!allow_resolution` with a locked tag) resolve
                         // directly from GitHub's release asset download URL with 0 API listing calls (#1549).
@@ -3897,9 +4023,8 @@ pub fn installDepWithOptions(
                                 slug,
                                 tag_s,
                                 expected.slice(),
-                                options.target_triple.os,
-                                options.target_triple.arch,
-                                options.from_source,
+                                eff_host,
+                                force_source,
                                 options.locked_archive_name,
                                 dep.name,
                                 options.github_api_url,
@@ -3920,11 +4045,12 @@ pub fn installDepWithOptions(
                                     sel_opt = release_fetch.resolveVerifiedArchiveForRelease(
                                         allocator,
                                         io,
+                                        slug,
                                         rel,
                                         expected.slice(),
-                                        options.target_triple.os,
-                                        options.target_triple.arch,
-                                        options.from_source,
+                                        eff_host,
+                                        force_source,
+                                        options.github_api_url,
                                         options.tool_env,
                                     ) catch |err| return mapReleaseFetchErr(err);
                                     break;
@@ -3933,12 +4059,22 @@ pub fn installDepWithOptions(
                         }
                         if (sel_opt) |*sel| {
                             defer sel.deinit(allocator);
+                            if (sel.selection_note.len > 0) {
+                                std.debug.print("qpk: {s}: {s}\n", .{ dep.name, sel.selection_note });
+                            }
                             if (!options.allow_resolution) {
                                 if (options.locked_archive_sha256) |locked_ash| {
-                                    if (!std.ascii.eqlIgnoreCase(&sel.sha256, locked_ash)) {
+                                    // Under D3, `quickpack.lock` pins the source archive SHA-256;
+                                    // accept legacy pre-D3 locks that pinned the chosen asset's SHA-256
+                                    // only when `locked_archive_name` also matches `sel.asset_name`.
+                                    const matches_source = std.ascii.eqlIgnoreCase(&sel.source_sha256, locked_ash);
+                                    const matches_legacy_named = options.locked_archive_name != null and
+                                        std.mem.eql(u8, options.locked_archive_name.?, sel.asset_name) and
+                                        std.ascii.eqlIgnoreCase(&sel.sha256, locked_ash);
+                                    if (!matches_source and !matches_legacy_named) {
                                         std.debug.print(
-                                            "qpk: locked release archive digest mismatch for '{s}' (locked={s}, remote={s})\n",
-                                            .{ dep.name, locked_ash, sel.sha256 },
+                                            "qpk: locked release archive digest mismatch for '{s}' (locked={s}, remote_source={s})\n",
+                                            .{ dep.name, locked_ash, sel.source_sha256 },
                                         );
                                         return FetchError.HashMismatch;
                                     }
@@ -3950,7 +4086,7 @@ pub fn installDepWithOptions(
                             const archive_file = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ dl_stage, sel.asset_name });
                             defer allocator.free(archive_file);
                             try downloadVerified(allocator, io, sel.download_url, archive_file, &sel.sha256, options.tool_env);
-                            computed_pre_digest = try extractArchiveRootInStagingWithLimits(
+                            const extracted_digest = try extractArchiveRootInStagingWithLimitsAndEnv(
                                 allocator,
                                 io,
                                 archive_file,
@@ -3958,22 +4094,125 @@ pub fn installDepWithOptions(
                                 dep.name,
                                 staging_parent,
                                 archiveLimitsFor(dep),
+                                sel.is_prebuilt,
+                                sel.is_prebuilt,
+                                options.tool_env,
                             );
+                            if (sel.is_prebuilt) {
+                                // Gate 3 (#1641): manifest-bound binary allowlist + archive `package.kind`
+                                // ABI enforcement + per-binary SHA-256 + Mach-O/ELF header checks +
+                                // full qpk scan with NativeTrust restricted strictly to the declared set.
+                                // Any failure refuses (never falls back to source).
+                                var pb_m = (dep_manifest.loadDepManifestAt(allocator, io, install_rel) catch |err| switch (err) {
+                                    error.OutOfMemory => return FetchError.OutOfMemory,
+                                    else => {
+                                        std.debug.print("qpk: ready-built archive for '{s}' has invalid quickpack.yaml\n", .{dep.name});
+                                        return FetchError.SecurityScanFailed;
+                                    },
+                                }) orelse {
+                                    std.debug.print("qpk: ready-built archive for '{s}' is missing quickpack.yaml\n", .{dep.name});
+                                    return FetchError.SecurityScanFailed;
+                                };
+                                defer pb_m.deinit();
+                                if ((dep.kind == .backend or dep.kind == .model) and pb_m.package_kind != dep.kind) {
+                                    std.debug.print(
+                                        "qpk: ready-built archive for '{s}' has package.kind mismatch with consumer section '{s}'\n",
+                                        .{ dep.name, dep.kind.sectionPrefix() },
+                                    );
+                                    return FetchError.SecurityScanFailed;
+                                }
+                                const host_os_opt: ?[]const u8 = if (eff_host.os_version.len > 0) eff_host.os_version else null;
+                                const max_minos_opt = release_fetch.minVersionStr(host_os_opt, sel.min_os);
+                                release_fetch.verifyPrebuiltTreeAgainstManifest(
+                                    allocator,
+                                    install_rel,
+                                    &pb_m,
+                                    sel.os orelse options.target_triple.os,
+                                    sel.arch orelse options.target_triple.arch,
+                                    sel.backend,
+                                    sel.abi,
+                                    .{
+                                        .backend_abi = eff_host.host_backend_abi,
+                                        .engine_abi = eff_host.host_engine_abi,
+                                        .model_abi = eff_host.host_model_abi,
+                                    },
+                                    max_minos_opt,
+                                    sel.binaries,
+                                    dep.name,
+                                ) catch |err| return switch (err) {
+                                    release_fetch.Error.OutOfMemory => FetchError.OutOfMemory,
+                                    release_fetch.Error.ArchiveDigestMismatch => FetchError.HashMismatch,
+                                    release_fetch.Error.IoFailed => FetchError.IoFailed,
+                                    else => FetchError.SecurityScanFailed,
+                                };
+                                prebuilt_asset_name = try allocator.dupe(u8, sel.asset_name);
+                                prebuilt_asset_sha256 = sel.sha256;
+                                prebuilt_tree_digest = extracted_digest;
+
+                                // Under D3, lock `source_sha256`/`prepared_sha256` to the platform-independent
+                                // source archive tree digest (`H_src`), NEVER one machine's prebuilt tree digest.
+                                // - On locked replay (`!allow_resolution`), `locked_prepared_sha256` already
+                                //   holds `H_src` bound by `quickpack.lock` + verified `source_sha256`, so we
+                                //   never need to download the source tarball.
+                                // - On resolution (`qpk lock`/`update`), download & hash `source_archive`
+                                //   (zero Zig needed) once to compute `H_src`.
+                                if (!options.allow_resolution and options.locked_prepared_sha256 != null) {
+                                    computed_pre_digest = options.locked_prepared_sha256.?;
+                                } else {
+                                    const src_file = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ dl_stage, sel.source_asset_name });
+                                    defer allocator.free(src_file);
+                                    try downloadVerified(allocator, io, sel.source_download_url, src_file, &sel.source_sha256, options.tool_env);
+                                    const src_extract = try makeUniqueStagingDirIn(allocator, io, staging_parent, "relsrc", dep.name);
+                                    defer allocator.free(src_extract);
+                                    defer fsopen.deleteRelTreeBestEffort(allocator, src_extract);
+                                    computed_pre_digest = try extractArchiveRootInStagingWithLimitsAndEnv(
+                                        allocator,
+                                        io,
+                                        src_file,
+                                        src_extract,
+                                        dep.name,
+                                        staging_parent,
+                                        archiveLimitsFor(dep),
+                                        false,
+                                        false,
+                                        options.tool_env,
+                                    );
+                                }
+                            } else {
+                                computed_pre_digest = extracted_digest;
+                            }
                             resolved_commit = try lowerHexAlloc(allocator, expected.slice());
                             resolved = try depNormalizedLocationAlloc(allocator, dep);
-                            // Write new `tag`/`archive_*` fields only during resolution (`lock`/`update`)
-                            // or when already present in the lockfile (#1549, #1651). Preserving omitted
-                            // `archive_name`/`archive_kind` on locked replay keeps pre-#1651 v5 lockfiles
-                            // valid under `qpk install --frozen`.
+                            // Under D3, `quickpack.lock` records ONLY platform-independent source identity:
+                            // `tag`, `commit`, `archive_sha256 = source_sha256`, and:
+                            // - `--from-source`: `archive_kind = .source`, `archive_name = source_asset_name`
+                            // - default (prebuilt-capable): `archive_kind = .prebuilt`, `archive_name = null`
+                            //   (never pinning one machine's prebuilt filename into the lockfile).
+                            // On locked replay (`!allow_resolution`), preserve the lockfile's existing
+                            // `archive_name`/`archive_kind` fields so `--frozen` succeeds across machines
+                            // even when Machine B picks a different prebuilt or Machine C falls back to source.
                             if (options.allow_resolution or options.locked_tag != null or options.locked_archive_sha256 != null) {
                                 resolved_tag = try allocator.dupe(u8, sel.tag);
-                                if (options.allow_resolution or options.locked_archive_name != null) {
-                                    resolved_archive_name = try allocator.dupe(u8, sel.asset_name);
+                                if (options.allow_resolution) {
+                                    // Derive `archive_kind` purely from lock policy (`--from-source` or
+                                    // manifest patches/adapter), NEVER from whether this machine happened
+                                    // to match a prebuilt, so locks written on Device A and Device C are
+                                    // byte-identical (#1641 D3).
+                                    if (force_source) {
+                                        resolved_archive_name = try allocator.dupe(u8, sel.source_asset_name);
+                                        resolved_archive_kind = .source;
+                                    } else {
+                                        resolved_archive_name = null;
+                                        resolved_archive_kind = .prebuilt;
+                                    }
+                                    resolved_archive_sha256 = try allocator.dupe(u8, &sel.source_sha256);
+                                } else {
+                                    if (options.locked_archive_name) |lan| {
+                                        resolved_archive_name = try allocator.dupe(u8, lan);
+                                    }
+                                    resolved_archive_kind = options.locked_archive_kind;
+                                    resolved_archive_sha256 = try allocator.dupe(u8, if (options.locked_archive_sha256) |la| la else &sel.source_sha256);
                                 }
-                                if (options.allow_resolution or options.locked_archive_kind != null) {
-                                    resolved_archive_kind = if (sel.is_prebuilt) .prebuilt else .source;
-                                }
-                                resolved_archive_sha256 = try allocator.dupe(u8, &sel.sha256);
                             }
                             if (sel.is_prebuilt) skip_build_prebuilt = true;
                             fetched_from_release = true;
@@ -4231,7 +4470,7 @@ pub fn installDepWithOptions(
     const real_install = try realpathAlloc(allocator, install_rel);
     defer allocator.free(real_install);
     try checkNoEscapingSymlinksRec(allocator, install_rel, real_install, 0);
-    if (!cloned_from_src_store) {
+    if (!cloned_from_src_store and !skip_build_prebuilt) {
         try runParanoidScan(allocator, install_rel, dep.name);
     }
 
@@ -4456,7 +4695,7 @@ pub fn installDepWithOptions(
     // verified prepared tree. On hit for a non-built package, swap in a CoW clone from
     // `store/src/<prepared>` so disk extents are shared across projects.
     if (options.global_store) |gs| {
-        if (!cloned_from_src_store) {
+        if (!cloned_from_src_store and !skip_build_prebuilt) {
             const src_tmp = try makeUniqueStagingDirIn(allocator, io, staging_parent, "ssrc", dep.name);
             defer allocator.free(src_tmp);
             var keep_src_tmp = false;
@@ -4502,7 +4741,7 @@ pub fn installDepWithOptions(
     }
 
     const effective_section_mode: manifest.BuildMode = if (options.section_build_mode == .build or options.run_builds) .build else .no_build;
-    const derived_built = manifest.deriveEntryBuilt(effective_section_mode, effective_build != null, skip_build_prebuilt);
+    const derived_built = manifest.deriveEntryBuilt(effective_section_mode, effective_build != null, false);
     if (options.expected_fingerprint != null) {
         if (options.locked_built) |lb| {
             if (lb != derived_built) {
@@ -4614,6 +4853,15 @@ pub fn installDepWithOptions(
                         std.debug.print("qpk: unavailable object sha256={s} for {s}\n", .{ &token, slot_name });
                     }
                     return FetchError.StoreMiss;
+                }
+                if (buildCommandUsesZig(bcmd)) {
+                    const fb_bin = try home_env_mod.commandBinDirOptional(allocator, options.home_env);
+                    defer if (fb_bin) |b| allocator.free(b);
+                    _ = zig_preflight.ensurePinnedZig(allocator, io, options.tool_env, fb_bin) catch |err| return switch (err) {
+                        zig_preflight.Error.OutOfMemory => FetchError.OutOfMemory,
+                        zig_preflight.Error.ZigToolchainMissing => FetchError.ZigToolchainMissing,
+                        zig_preflight.Error.ZigVersionMismatch => FetchError.ZigVersionMismatch,
+                    };
                 }
                 // Isolated scratch build (#1315 item 3 Option A / #1272): run `build_cmd`
                 // inside a disposable `build_work` directory, admit it, copy admitted files
@@ -4785,6 +5033,13 @@ pub fn installDepWithOptions(
         };
         if (options.stage_receipt) |rec| {
             try rec.upsert(dep.kind, slot_name, bkey, prepared, built_digest);
+        }
+    } else if (skip_build_prebuilt and prebuilt_asset_name != null and prebuilt_asset_sha256 != null) {
+        if (options.stage_receipt) |rec| {
+            const slot_name = options.store_name orelse dep.name;
+            const pb_sha = prebuilt_asset_sha256.?;
+            const pb_tree = prebuilt_tree_digest orelse try sha256Path(allocator, install_rel);
+            try rec.upsertPrebuilt(dep.kind, slot_name, pb_sha, prepared, pb_tree, prebuilt_asset_name.?, pb_sha);
         }
     } else {
         if (options.stage_receipt) |rec| {
@@ -5200,6 +5455,8 @@ const GraphResolver = struct {
     /// Cache of staged trees keyed by `slot_key_hex`, reused across restart walks.
     staged_cache_root: ?[]u8 = null,
     staged_cache: std.StringHashMapUnmanaged(CachedSlot) = .empty,
+    /// Prebuilt receipt entries captured during walk-cache fetches and promoted on `materializeWinningWalk`.
+    walk_cache_receipt: ?receipt_mod.Receipt = null,
     walks_run: usize = 0,
 
     // Per-walk mutable state (cleared on each restart walk):
@@ -5288,6 +5545,7 @@ const GraphResolver = struct {
             }
             self.staged_cache.deinit(a);
         }
+        if (self.walk_cache_receipt) |*wrec| wrec.deinit();
         if (self.staged_cache_root) |dir| {
             std.Io.Dir.cwd().deleteTree(self.io, dir) catch {};
             a.free(dir);
@@ -6023,6 +6281,9 @@ const GraphResolver = struct {
                     }
                 }
             } else {
+                if (self.walk_cache_receipt == null) {
+                    self.walk_cache_receipt = receipt_mod.Receipt.init(a);
+                }
                 var staged = installDepWithOptions(a, self.io, dep, self.active_endpoint, .{
                     .store_name = slot_key_hex,
                     .bound_commit = bound.commit,
@@ -6053,12 +6314,14 @@ const GraphResolver = struct {
                     .release_listings = self.releaseListings(),
                     .global_store = self.options.global_store,
                     .offline = self.options.offline,
+                    .stage_receipt = &self.walk_cache_receipt.?,
                     .clone_mode_reported = self.options.clone_mode_reported,
                     .locked_prepared_sha256 = locked_prep,
                     .locked_source_sha256 = locked_src,
                     .locked_adapter = locked_adapter,
                     .github_api_url = self.options.github_api_url,
                     .from_source = self.options.from_source,
+                    .prebuilt_host = self.options.prebuilt_host,
                     .bound_tag = bound.tag,
                     .locked_tag = locked_tag,
                     .locked_archive_name = locked_archive_name,
@@ -6164,6 +6427,7 @@ const GraphResolver = struct {
                     .locked_adapter = locked_adapter,
                     .github_api_url = self.options.github_api_url,
                     .from_source = self.options.from_source,
+                    .prebuilt_host = self.options.prebuilt_host,
                     .bound_tag = bound.tag,
                     .locked_tag = locked_tag,
                     .locked_archive_name = locked_archive_name,
@@ -6567,6 +6831,23 @@ const GraphResolver = struct {
                 .copy_src = src_dir,
                 .copy_dst = dst_dir,
             });
+            if (self.options.stage_receipt) |dst_rec| {
+                if (self.walk_cache_receipt) |*wrec| {
+                    if (wrec.find(node.kind, &slot_key_hex_arr)) |re| {
+                        if (re.build_mode == .prebuilt and re.prebuilt_asset != null and re.prebuilt_sha256 != null) {
+                            try dst_rec.upsertPrebuilt(
+                                node.kind,
+                                slot_name,
+                                re.build_key,
+                                re.prepared_sha256,
+                                re.built_tree_sha256,
+                                re.prebuilt_asset.?,
+                                re.prebuilt_sha256.?,
+                            );
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -6924,6 +7205,18 @@ pub fn validateArchiveWithLimits(a: Allocator, io: std.Io, path: []const u8, zip
 }
 
 pub fn validateArchiveWithLimitsAndEnv(a: Allocator, io: std.Io, path: []const u8, zip: bool, limits: ArchiveLimits, tool_env: tools.EnvLookup) FetchError!void {
+    return validateArchiveWithLimitsAndPolicy(a, io, path, zip, limits, false, tool_env);
+}
+
+fn validateArchiveWithLimitsAndPolicy(
+    a: Allocator,
+    io: std.Io,
+    path: []const u8,
+    zip: bool,
+    limits: ArchiveLimits,
+    strict_release: bool,
+    tool_env: tools.EnvLookup,
+) FetchError!void {
     if (path.len == 0 or path[0] == '-') return error.PathEscape;
     const purpose: tools.Purpose = if (zip) .zip_list else .tar_list;
     var names_res = try tools.run(a, io, purpose, .{
@@ -6940,7 +7233,7 @@ pub fn validateArchiveWithLimitsAndEnv(a: Allocator, io: std.Io, path: []const u
         .env_lookup = tool_env,
     });
     defer listing_res.deinit(a);
-    try validateMembersWithLimits(a, names_res.stdout, listing_res.stdout, zip, limits);
+    try validateMembersWithLimitsAndPolicy(a, names_res.stdout, listing_res.stdout, zip, limits, strict_release);
 }
 
 fn validateMembers(a: Allocator, names: []const u8, listing: []const u8, zip: bool) FetchError!void {
@@ -7095,6 +7388,17 @@ fn parseZipSize(line: []const u8) ?u64 {
 }
 
 fn validateMembersWithLimits(a: Allocator, names: []const u8, listing: []const u8, zip: bool, limits: ArchiveLimits) FetchError!void {
+    return validateMembersWithLimitsAndPolicy(a, names, listing, zip, limits, false);
+}
+
+fn validateMembersWithLimitsAndPolicy(
+    a: Allocator,
+    names: []const u8,
+    listing: []const u8,
+    zip: bool,
+    limits: ArchiveLimits,
+    strict_release: bool,
+) FetchError!void {
     var entries: std.StringArrayHashMapUnmanaged(u8) = .empty;
     defer entries.deinit(a);
     var total_bytes: u64 = 0;
@@ -7106,7 +7410,13 @@ fn validateMembersWithLimits(a: Allocator, names: []const u8, listing: []const u
             std.mem.startsWith(u8, line, "Zip file size:") or std.ascii.isDigit(line[0]))) continue;
         const kind = line[0];
         if (kind != '-' and kind != 'd' and kind != 'l' and !(zip and kind == '?')) return error.PathEscape;
-        if (zip and kind == 'l') return error.PathEscape;
+        if ((zip or strict_release) and kind == 'l') return error.PathEscape;
+        // Refuse setuid / setgid / sticky mode bits on strict release tarballs.
+        if (strict_release and !zip and line.len >= 10) {
+            for (line[1..10]) |mc| {
+                if (mc == 's' or mc == 'S' or mc == 't' or mc == 'T') return error.PathEscape;
+            }
+        }
         const raw_name = paths.next() orelse return error.PathEscape;
         const size = if (zip)
             (parseZipSize(line) orelse return error.PathEscape)
@@ -7121,6 +7431,7 @@ fn validateMembersWithLimits(a: Allocator, names: []const u8, listing: []const u
         name = std.mem.trimEnd(u8, name, "/");
         if (kind == 'd' and (name.len == 0 or std.mem.eql(u8, name, "."))) continue;
         if (!manifest.isSafeRelPath(name) or entries.contains(name)) return error.PathEscape;
+        if (strict_release and manifest.hasGitMetadataSegment(name)) return error.PathEscape;
         try entries.put(a, name, kind);
     }
     if (paths.next() != null or entries.count() == 0) return error.PathEscape;
@@ -7144,6 +7455,66 @@ test "Q3 archive rejects traversal, link descendants, duplicate paths and oversi
     const tar_big = "drwxr-xr-x 0 0 0 2026-12-16 10:00 root\n-rw-r--r-- 0 0 40 2026-12-16 10:00 a\n-rw-r--r-- 0 0 40 2026-12-16 10:00 b\n";
     try std.testing.expectError(error.ArchiveTooLarge, validateMembersWithLimits(a, "root\na\nb\n", tar_big, false, .{ .max_entries = 2, .max_uncompressed_bytes = 100 }));
     try std.testing.expectError(error.ArchiveTooLarge, validateMembersWithLimits(a, "root\na\nb\n", tar_big, false, .{ .max_entries = 10, .max_uncompressed_bytes = 79 }));
+
+    // Strict release archive policy (#1641): refuse .git segments, symlinks, hardlinks,
+    // special files (block/char/fifo), setuid/setgid/sticky mode bits, and entry/byte limits,
+    // while non-strict tar installs still tolerate sticky-bit directories, .git, and safe symlinks.
+    // Every listing line ends with the exact member name (`tar -tvf` format) so each failure is
+    // proven by its own rule rather than a member-name mismatch.
+    try validateMembersWithLimitsAndPolicy(
+        a,
+        "root/\nroot/file\n",
+        "drwxrwxrwt 0 0 0 2026-12-16 10:00 root/\n-rw-r--r-- 0 0 4 2026-12-16 10:00 root/file\n",
+        false,
+        .{},
+        false,
+    );
+    try std.testing.expectError(
+        error.PathEscape,
+        validateMembersWithLimitsAndPolicy(a, "root/\nroot/file\n", "drwxrwxrwt 0 0 0 2026-12-16 10:00 root/\n-rw-r--r-- 0 0 4 2026-12-16 10:00 root/file\n", false, .{}, true),
+    );
+    try validateMembersWithLimitsAndPolicy(a, "root/bin\n", "-rwxr-xr-x 0 0 4 2026-12-16 10:00 root/bin\n", false, .{}, true);
+    try std.testing.expectError(
+        error.PathEscape,
+        validateMembersWithLimitsAndPolicy(a, "root/bin\n", "-rwsr-xr-x 0 0 4 2026-12-16 10:00 root/bin\n", false, .{}, true),
+    );
+    try std.testing.expectError(
+        error.PathEscape,
+        validateMembersWithLimitsAndPolicy(a, "root/bin\n", "-rwxr-sr-x 0 0 4 2026-12-16 10:00 root/bin\n", false, .{}, true),
+    );
+    try validateMembersWithLimitsAndPolicy(a, "pkg/.git/config\n", "-rw-r--r-- 0 0 4 2026-12-16 10:00 pkg/.git/config\n", false, .{}, false);
+    try std.testing.expectError(
+        error.PathEscape,
+        validateMembersWithLimitsAndPolicy(a, "pkg/.git/config\n", "-rw-r--r-- 0 0 4 2026-12-16 10:00 pkg/.git/config\n", false, .{}, true),
+    );
+    try validateMembersWithLimitsAndPolicy(a, "pkg/link\n", "lrwxr-xr-x 0 0 0 2026-12-16 10:00 pkg/link -> a\n", false, .{}, false);
+    try std.testing.expectError(
+        error.PathEscape,
+        validateMembersWithLimitsAndPolicy(a, "pkg/link\n", "lrwxr-xr-x 0 0 0 2026-12-16 10:00 pkg/link -> a\n", false, .{}, true),
+    );
+    try std.testing.expectError(
+        error.PathEscape,
+        validateMembersWithLimitsAndPolicy(a, "pkg/hard\n", "hrw-r--r-- 0 0 0 2026-12-16 10:00 pkg/hard link to a\n", false, .{}, true),
+    );
+    for ([_][]const u8{
+        "brw-r--r-- 0 0 0 2026-12-16 10:00 pkg/special\n",
+        "crw-r--r-- 0 0 0 2026-12-16 10:00 pkg/special\n",
+        "prw-r--r-- 0 0 0 2026-12-16 10:00 pkg/special\n",
+    }) |special_line| {
+        try std.testing.expectError(
+            error.PathEscape,
+            validateMembersWithLimitsAndPolicy(a, "pkg/special\n", special_line, false, .{}, true),
+        );
+    }
+    try validateMembersWithLimitsAndPolicy(a, "pkg/special\n", "-rw-r--r-- 0 0 0 2026-12-16 10:00 pkg/special\n", false, .{}, true);
+    try std.testing.expectError(
+        error.ArchiveTooLarge,
+        validateMembersWithLimitsAndPolicy(a, "root\na\nb\n", tar_big, false, .{ .max_entries = 2, .max_uncompressed_bytes = 100 }, true),
+    );
+    try std.testing.expectError(
+        error.ArchiveTooLarge,
+        validateMembersWithLimitsAndPolicy(a, "root\na\nb\n", tar_big, false, .{ .max_entries = 10, .max_uncompressed_bytes = 79 }, true),
+    );
     try validateMembersWithLimits(a, "root\na\nb\n", tar_big, false, .{ .max_entries = 3, .max_uncompressed_bytes = 80 });
 
     const zip_ok = "Archive:  x.zip\nZip file size: 100 bytes, number of entries: 2\n" ++
@@ -9076,7 +9447,17 @@ pub fn installTransactional(
         while (ri > 0) {
             ri -= 1;
             const re = &stage_receipt.entries.items[ri];
-            const still_built = blk_p: {
+            const still_valid = blk_p: {
+                if (re.build_mode == .prebuilt) {
+                    for (working_lock.entries.items) |*we| {
+                        const allows_pb = we.archive_kind == .prebuilt or
+                            (we.archive_kind == null and we.archive_sha256 != null);
+                        if (allows_pb and we.kind == re.kind and std.mem.eql(u8, we.name, re.name)) {
+                            break :blk_p true;
+                        }
+                    }
+                    break :blk_p false;
+                }
                 if (!section_mode.allowsBuilds()) break :blk_p false;
                 if (stage_started_clean and !opts.run_builds) break :blk_p false;
                 for (working_lock.entries.items) |*we| {
@@ -9084,7 +9465,7 @@ pub fn installTransactional(
                 }
                 break :blk_p false;
             };
-            if (!still_built) {
+            if (!still_valid) {
                 var removed = stage_receipt.entries.orderedRemove(ri);
                 removed.deinit(allocator);
             }
@@ -11290,7 +11671,7 @@ test "GraphResolver: Bug 4 companion — SemVer range edge whose group tier (a) 
     try std.testing.expectEqualStrings(c1, picked.commit.?);
 }
 
-test "error-path: openGenerationWrite, openGenerationRead, recoverProject, reconcileUserScopeFromLiveStore, publishGeneration, runPostPublishStoreMaintenance, extractArchiveRootInStagingWithLimits, verifyFrozenSectionReleasePins" {
+test "error-path: openGenerationWrite, openGenerationRead, recoverProject, reconcileUserScopeFromLiveStore, publishGeneration, runPostPublishStoreMaintenance, extractArchiveRootInStagingWithLimits, extractVerifiedTarballToDir, validateArchiveWithLimits, validateArchiveWithLimitsAndEnv, validateMembersWithLimits, verifyFrozenSectionReleasePins" {
     const qsgate = @import("qsgate");
     const gpa = std.testing.allocator;
     const io = std.testing.io;
@@ -11336,16 +11717,26 @@ test "error-path: openGenerationWrite, openGenerationRead, recoverProject, recon
             }
             _ = try recoverProject(a, io_h, .{}, null);
             _ = try reconcileUserScopeFromLiveStore(a, io_h, .{}, null, false);
-            if (extractArchiveRootInStagingWithLimits(a, io_h, "missing.unknown", "out", "demo", ".staging", .{})) |_| {} else |err| {
+            if (extractArchiveRootInStagingWithLimits(a, io_h, "missing.unknown", "out", "demo", ".staging", .{}, false)) |_| {} else |err| {
                 if (err == error.OutOfMemory) return error.OutOfMemory;
             }
+            if (extractVerifiedTarballToDir(a, io_h, "missing.unknown", "out", "demo", ".staging", .{})) |_| {} else |err| {
+                if (err == error.OutOfMemory) return error.OutOfMemory;
+            }
+            if (validateArchiveWithLimits(a, io_h, "-bad", false, .{})) |_| {} else |err| {
+                if (err == error.OutOfMemory) return error.OutOfMemory;
+            }
+            if (validateArchiveWithLimitsAndEnv(a, io_h, "-bad", false, .{}, .{})) |_| {} else |err| {
+                if (err == error.OutOfMemory) return error.OutOfMemory;
+            }
+            try validateMembersWithLimits(a, "pkg/f\n", "-rw-r--r-- 0 0 4 2026-12-16 10:00 f\n", false, .{});
             var empty_sec: manifest.LockSection = .{
                 .key = @constCast("cpu/macos/arm64"),
                 .backend = @constCast("cpu"),
                 .os = @constCast("macos"),
                 .arch = @constCast("arm64"),
             };
-            try verifyFrozenSectionReleasePins(a, io_h, &empty_sec, "macos", "arm64", false, null, .{});
+            try verifyFrozenSectionReleasePins(a, io_h, &empty_sec, .{ .os = "macos", .arch = "arm64", .backend = "cpu" }, false, null, .{});
         }
     }.runAll, .{io});
     try std.testing.expect(runs >= 2);
