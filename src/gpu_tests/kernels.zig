@@ -2194,6 +2194,69 @@ test "gpu: #562 D1 custom kernel compiles .mlx_safe under both fast_lossless and
     try case.finish();
 }
 
+test "gpu: a custom kernel's init_value fills every output dtype, with and without threads (#1484)" {
+    const m = qs.mlx;
+    const s = m.gpuStream();
+    const in_names = m.mlx_vector_string_new_data(&[_]?[*:0]const u8{"inp"}, 1);
+    defer _ = m.mlx_vector_string_free(in_names);
+    const out_names = m.mlx_vector_string_new_data(&[_]?[*:0]const u8{"out"}, 1);
+    defer _ = m.mlx_vector_string_free(out_names);
+    const k = m.mlx_fast_metal_kernel_new("qs_ck_init_value", in_names, out_names, "out[thread_position_in_grid.x + 1] = T(inp[0]);", "", true, false);
+    defer _ = m.mlx_fast_metal_kernel_free(k);
+    var one = m.mlx_array_new();
+    defer _ = m.mlx_array_free(one);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_ones(&one, &[_]c_int{1}, 1, .float32, s));
+    const inputs = m.mlx_vector_array_new_value(one);
+    defer _ = m.mlx_vector_array_free(inputs);
+
+    // `seven` is the bits of the cast init value (7 by default), `one` the bits of 1. Stock casts on the host: a value out
+    // of uint8's range keeps the low byte of its int32.
+    const Case = struct { dt: m.mlx_dtype, size: usize, init: f32 = 7, seven: u64, one: u64 };
+    const cases = [_]Case{
+        .{ .dt = .bool_, .size = 1, .seven = 1, .one = 1 },
+        .{ .dt = .uint8, .size = 1, .seven = 7, .one = 1 },
+        .{ .dt = .int8, .size = 1, .seven = 7, .one = 1 },
+        .{ .dt = .uint16, .size = 2, .seven = 7, .one = 1 },
+        .{ .dt = .int16, .size = 2, .seven = 7, .one = 1 },
+        .{ .dt = .uint32, .size = 4, .seven = 7, .one = 1 },
+        .{ .dt = .int32, .size = 4, .seven = 7, .one = 1 },
+        .{ .dt = .uint64, .size = 8, .seven = 7, .one = 1 },
+        .{ .dt = .int64, .size = 8, .seven = 7, .one = 1 },
+        .{ .dt = .float16, .size = 2, .seven = 0x4700, .one = 0x3c00 },
+        .{ .dt = .bfloat16, .size = 2, .seven = 0x40e0, .one = 0x3f80 },
+        .{ .dt = .float32, .size = 4, .seven = 0x40e0_0000, .one = 0x3f80_0000 },
+        .{ .dt = .float16, .size = 2, .init = std.math.nan(f32), .seven = 0x7e00, .one = 0x3c00 },
+        // Stock's host bfloat16 has one NaN; float32 keeps the bits.
+        .{ .dt = .bfloat16, .size = 2, .init = @bitCast(@as(u32, 0xffc0_0000)), .seven = 0x7fc0, .one = 0x3f80 },
+        .{ .dt = .bfloat16, .size = 2, .init = @bitCast(@as(u32, 0x7fa0_1234)), .seven = 0x7fc0, .one = 0x3f80 },
+        .{ .dt = .float32, .size = 4, .init = @bitCast(@as(u32, 0x7fa0_1234)), .seven = 0x7fa0_1234, .one = 0x3f80_0000 },
+        .{ .dt = .bool_, .size = 1, .init = 0.4, .seven = 1, .one = 1 },
+        .{ .dt = .uint8, .size = 1, .init = 300.5, .seven = 44, .one = 1 },
+    };
+    const len = 35;
+    for (cases) |c| for ([_]c_int{ 1, 0 }) |grid| {
+        const cfg = m.mlx_fast_metal_kernel_config_new();
+        defer _ = m.mlx_fast_metal_kernel_config_free(cfg);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{len}, 1, c.dt));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "T", c.dt));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_metal_kernel_config_set_grid(cfg, grid, 1, 1));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_metal_kernel_config_set_thread_group(cfg, 1, 1, 1));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_metal_kernel_config_set_init_value(cfg, c.init));
+        var outputs = m.mlx_vector_array_new();
+        defer _ = m.mlx_vector_array_free(outputs);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_metal_kernel_apply(&outputs, k, inputs, cfg, s));
+        var out = m.mlx_array_new();
+        defer _ = m.mlx_array_free(out);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_vector_array_get(&out, outputs, 0));
+        const bytes = m.mlx_array_data_uint8(out).?[0 .. len * c.size];
+        for (0..len) |i| {
+            var got: u64 = 0;
+            for (bytes[i * c.size ..][0..c.size], 0..) |b, j| got |= @as(u64, b) << @intCast(8 * j);
+            try std.testing.expectEqual(if (i == 1 and grid == 1) c.one else c.seven, got);
+        }
+    };
+}
+
 var g_shared_lib_test_buf: [131072]u8 = undefined;
 
 test "gpu: registerPrecompiledLibrary shares one MTLLibrary handle and tracks runtime JIT compiles by name" {

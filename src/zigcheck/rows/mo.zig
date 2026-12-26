@@ -35,14 +35,14 @@ pub const rows = [_]Row{
                 .remover = "none: public API",
             },
             .{
-                .site = .{ .path = "src/mlx_compat/c_abi.zig", .decl = "implSetMathOrder" },
+                .site = .{ .path = "src/c_abi.zig", .decl = "implSetMathOrder" },
                 .name = "setMathOrder",
                 .count = 2,
                 .reason = "qs_ext_set_math_order, the C knob for the native default",
                 .remover = "none: public C API",
             },
             .{
-                .site = .{ .path = "src/mlx_compat/c_abi.zig", .decl = "implGetMathOrder" },
+                .site = .{ .path = "src/c_abi.zig", .decl = "implGetMathOrder" },
                 .name = "defaultOrder",
                 .count = 1,
                 .reason = "qs_ext_get_math_order reports the native default",

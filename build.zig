@@ -2865,17 +2865,14 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
-    const abi_facts_cabi_opts = b.addOptions();
-    abi_facts_cabi_opts.addOption(bool, "export_mlx_abi", false);
-    const abi_facts_cabi_mod = b.createModule(.{
-        .root_source_file = b.path("src/mlx_compat/c_abi.zig"),
+    const core_c_abi_test_mod = b.createModule(.{
+        .root_source_file = b.path("src/c_abi.zig"),
         .target = target,
         .optimize = optimize,
         .link_libc = true,
         .imports = &.{
             .{ .name = "quicksilver", .module = qs_test_mod },
             .{ .name = "cabi_error", .module = cabi_error_mod },
-            .{ .name = "build_options", .module = abi_facts_cabi_opts.createModule() },
         },
     });
     const c_quickbatch_h = b.addTranslateC(.{
@@ -2940,7 +2937,7 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
         .imports = &.{
             .{ .name = "quicksilver", .module = qs_test_mod },
-            .{ .name = "c_abi", .module = abi_facts_cabi_mod },
+            .{ .name = "c_abi", .module = core_c_abi_test_mod },
             .{ .name = "quickbatch", .module = qb_test_pkg_mod },
             .{ .name = "quickdevice", .module = qdev_mod },
             .{ .name = "quickdraft", .module = qd_test_pkg_mod },
@@ -4845,6 +4842,16 @@ pub fn build(b: *std.Build) void {
         }
     };
 
+    const core_c_abi_mod = b.createModule(.{
+        .root_source_file = b.path("src/c_abi.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "cabi_error", .module = cabi_error_mod },
+        },
+    });
     const c_abi_mod = b.createModule(.{
         .root_source_file = b.path("src/mlx_compat/c_abi.zig"),
         .target = target,
@@ -4853,6 +4860,7 @@ pub fn build(b: *std.Build) void {
         .imports = &.{
             .{ .name = "quicksilver", .module = qs_mod },
             .{ .name = "cabi_error", .module = cabi_error_mod },
+            .{ .name = "core_c_abi", .module = core_c_abi_mod },
             .{ .name = "build_options", .module = opts.createModule() },
         },
     });
@@ -4873,6 +4881,7 @@ pub fn build(b: *std.Build) void {
         .imports = &.{
             .{ .name = "quicksilver", .module = qs_test_mod },
             .{ .name = "cabi_error", .module = cabi_error_mod },
+            .{ .name = "core_c_abi", .module = core_c_abi_test_mod },
             .{ .name = "build_options", .module = opts.createModule() },
         },
     });
@@ -4890,6 +4899,7 @@ pub fn build(b: *std.Build) void {
         .imports = &.{
             .{ .name = "quicksilver", .module = qs_mod },
             .{ .name = "cabi_error", .module = cabi_error_mod },
+            .{ .name = "core_c_abi", .module = core_c_abi_mod },
             .{ .name = "build_options", .module = ext_cabi_test_opts.createModule() },
         },
     });
@@ -4903,6 +4913,7 @@ pub fn build(b: *std.Build) void {
         .imports = &.{
             .{ .name = "quicksilver", .module = qs_mod },
             .{ .name = "cabi_error", .module = cabi_error_mod },
+            .{ .name = "core_c_abi", .module = core_c_abi_mod },
             .{ .name = "build_options", .module = mlx_cabi_audit_opts.createModule() },
         },
     });
@@ -4914,6 +4925,7 @@ pub fn build(b: *std.Build) void {
         .imports = &.{
             .{ .name = "quicksilver", .module = qs_test_mod },
             .{ .name = "cabi_error", .module = cabi_error_mod },
+            .{ .name = "core_c_abi", .module = core_c_abi_test_mod },
             .{ .name = "build_options", .module = ext_cabi_test_opts.createModule() },
         },
     });
@@ -4925,7 +4937,8 @@ pub fn build(b: *std.Build) void {
         .imports = &.{
             .{ .name = "quicksilver", .module = qs_test_mod },
             .{ .name = "cabi_error", .module = cabi_error_mod },
-            .{ .name = "c_abi", .module = ext_cabi_test_cabi_mod },
+            .{ .name = "c_abi", .module = core_c_abi_test_mod },
+            .{ .name = "mlx_c_abi", .module = ext_cabi_test_cabi_mod },
         },
     });
     const ext_cabi_tests = addQsTest(b, "ext-cabi-test", ext_cabi_tests_mod, filters);
@@ -4952,7 +4965,8 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
         .imports = &.{
             .{ .name = "cabi_error", .module = cabi_error_mod },
-            .{ .name = "c_abi", .module = ext_cabi_audit_mod },
+            .{ .name = "c_abi", .module = core_c_abi_mod },
+            .{ .name = "mlx_c_abi", .module = ext_cabi_audit_mod },
             .{ .name = "quicksilver", .module = qs_mod },
             .{ .name = "quicksilver_ext_c", .module = ext_h_tc.createModule() },
         },
@@ -4966,6 +4980,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_ext_cabi_audit_unit_tests.step);
     const run_ext_cabi_audit = b.addRunArtifact(ext_cabi_audit_exe);
     run_ext_cabi_audit.addFileArg(ext_audit_lib_path);
+    run_ext_cabi_audit.addFileArg(b.path("src/c_abi.zig"));
     run_ext_cabi_audit.addFileArg(b.path("src/mlx_compat/c_abi.zig"));
     run_ext_cabi_audit.addFileArg(b.path("include/quicksilver.h"));
     run_ext_cabi_audit.addFileArg(b.path("include/quicksilver_ext.h"));
@@ -4977,6 +4992,7 @@ pub fn build(b: *std.Build) void {
     // (text OR data, including `___dso_handle` / `__mh_dylib_header`) outside `qs_*` and `mlx_*`.
     const run_mlx_cabi_audit = b.addRunArtifact(ext_cabi_audit_exe);
     run_mlx_cabi_audit.addFileArg(mlx_audit_lib_path);
+    run_mlx_cabi_audit.addFileArg(b.path("src/c_abi.zig"));
     run_mlx_cabi_audit.addFileArg(b.path("src/mlx_compat/c_abi.zig"));
     run_mlx_cabi_audit.addFileArg(b.path("include/quicksilver.h"));
     run_mlx_cabi_audit.addFileArg(b.path("include/quicksilver_ext.h"));
@@ -5048,6 +5064,7 @@ pub fn build(b: *std.Build) void {
     );
     const run_ext_cabi_audit_neg = b.addRunArtifact(ext_cabi_audit_exe);
     run_ext_cabi_audit_neg.addFileArg(rogue_audit_lib_path);
+    run_ext_cabi_audit_neg.addFileArg(b.path("src/c_abi.zig"));
     run_ext_cabi_audit_neg.addFileArg(b.path("src/mlx_compat/c_abi.zig"));
     run_ext_cabi_audit_neg.addFileArg(b.path("include/quicksilver.h"));
     run_ext_cabi_audit_neg.addFileArg(b.path("include/quicksilver_ext.h"));
@@ -5073,6 +5090,7 @@ pub fn build(b: *std.Build) void {
     });
     const run_mlx_cabi_audit_neg = b.addRunArtifact(ext_cabi_audit_exe);
     run_mlx_cabi_audit_neg.addArtifactArg(rogue_data_lib);
+    run_mlx_cabi_audit_neg.addFileArg(b.path("src/c_abi.zig"));
     run_mlx_cabi_audit_neg.addFileArg(b.path("src/mlx_compat/c_abi.zig"));
     run_mlx_cabi_audit_neg.addFileArg(b.path("include/quicksilver.h"));
     run_mlx_cabi_audit_neg.addFileArg(b.path("include/quicksilver_ext.h"));
@@ -5154,6 +5172,7 @@ pub fn build(b: *std.Build) void {
     );
     const run_ext_hdr_stale_neg = b.addRunArtifact(ext_cabi_audit_exe);
     run_ext_hdr_stale_neg.addFileArg(ext_audit_lib_path);
+    run_ext_hdr_stale_neg.addFileArg(b.path("src/c_abi.zig"));
     run_ext_hdr_stale_neg.addFileArg(b.path("src/mlx_compat/c_abi.zig"));
     run_ext_hdr_stale_neg.addFileArg(b.path("include/quicksilver.h"));
     run_ext_hdr_stale_neg.addFileArg(stale_qs_mlx_h);
@@ -5192,6 +5211,7 @@ pub fn build(b: *std.Build) void {
     );
     const run_ext_hdr_missing_neg = b.addRunArtifact(ext_cabi_audit_exe);
     run_ext_hdr_missing_neg.addFileArg(ext_audit_lib_path);
+    run_ext_hdr_missing_neg.addFileArg(b.path("src/c_abi.zig"));
     run_ext_hdr_missing_neg.addFileArg(b.path("src/mlx_compat/c_abi.zig"));
     run_ext_hdr_missing_neg.addFileArg(b.path("include/quicksilver.h"));
     run_ext_hdr_missing_neg.addFileArg(missing_qs_mlx_h);

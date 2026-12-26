@@ -363,13 +363,13 @@ test "PLG-COPYIN (#896): bans direct field access and deref on plugin ABI pointe
         // Q3: V1SinkBridge.onEvent reads ev1.size in place
         .{ .path = "packages/quickserve/src/engine_host.zig", .src = "pub fn onEvent(ev1: *const qe.v1.Event) void { _ = ev1.size; }\n" },
         // Q4: implRegisterOp unwraps optional and dereferences d.*
-        .{ .path = "src/mlx_compat/c_abi.zig", .src = "pub fn implRegisterOp(desc: ?*const ext.QsOpDesc) void { const d = desc orelse return; _ = d.*; }\n" },
+        .{ .path = "src/c_abi.zig", .src = "pub fn implRegisterOp(desc: ?*const ext.QsOpDesc) void { const d = desc orelse return; _ = d.*; }\n" },
         // Nit 1: local typed pointer raw_v1.*
         .{ .path = "packages/quickserve/src/engine_host.zig", .src = "pub fn open(sym: *anyopaque) void { const raw_v1: *const qe.v1.Engine = @ptrCast(@alignCast(sym)); _ = raw_v1.*; }\n" },
         // Nit 6: ModelRegistry.register reads vt.validate() before copyIn
         .{ .path = "packages/quickengine/src/model_vtable.zig", .src = "pub const ModelRegistry = struct { pub fn register(vt: *const QsModelVtable) void { _ = vt.validate(); } };\n" },
         // Optional payload capture + @field bypasses
-        .{ .path = "src/mlx_compat/c_abi.zig", .src = "pub fn f(desc: ?*const ext.QsOpDesc) void { if (desc) |d| _ = d.struct_size; }\n" },
+        .{ .path = "src/c_abi.zig", .src = "pub fn f(desc: ?*const ext.QsOpDesc) void { if (desc) |d| _ = d.struct_size; }\n" },
         .{ .path = "packages/quickserve/src/stream_bridge.zig", .src = "pub fn f(ev: *const qe.Event) void { _ = @field(ev, \"kind\"); }\n" },
         // B3-B: @as / @ptrCast on untyped var decl and inline expression
         .{ .path = "packages/quickserve/src/stream_bridge.zig", .src = "pub fn f(raw_ev: *const anyopaque) void { const p = @as(*const qe.Event, @ptrCast(raw_ev)); _ = p.kind; }\n" },
