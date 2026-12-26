@@ -168,7 +168,7 @@ If a streamed request fails after it has started, the last event has the `finish
 
 `qsrv` cancels an in-flight request if the client closes or half-closes (`shutdown(SHUT_WR)`) its TCP connection while waiting for generation (matching nginx). `GET` and `HEAD` requests with a non-empty body or `Transfer-Encoding: chunked` are refused and close the connection. Pressing Ctrl-C once starts a graceful drain; a second `SIGINT` or `SIGTERM` exits immediately (`130` / `143`).
 
-`qsrv` passes `tools` to the chat template, parses tool calls from model replies into OpenAI `tool_calls` (streaming and non-streaming, including `parallel_tool_calls`), and supports `tool_choice: "auto" | "none" | "required"` and named functions (enforcing decode-time `tool_gate` and failing closed with `400 unsupported_capability` when the template dialect has no known tool-call opener or the engine lacks `Caps.tool_gate`).
+`qsrv` passes `tools` to the chat template, parses tool calls from recognized template dialects into OpenAI `tool_calls` (streaming and non-streaming, including `parallel_tool_calls`; Muse/Inkling channel-framed replies buffer until end-of-stream when `tools` are active), leaves unknown templates as plain text (reported in `qsrv: start tool_calls=off (unknown template)`), and supports `tool_choice: "auto" | "none" | "required"` and named functions (enforcing decode-time `tool_gate` and failing closed with `400 unsupported_capability` when the template dialect has no known tool-call opener or the engine lacks `Caps.tool_gate`).
 
 ## Test and dependents
 

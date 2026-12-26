@@ -13,7 +13,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const qs = @import("quicksilver");
-const test_operands = @import("qs_test_operands");
+const test_operands = @import("qs_test_support").test_operands;
 
 test "PG-V3 T8 (#531): real libquickmetal plugin executes compute, concurrent encoder, ReplayGraph batch replay, MemPool, and plugin lastError" {
     if (comptime builtin.os.tag != .macos) return error.SkipZigTest;

@@ -103,7 +103,6 @@ qs_llm_kv_cow_copy_bf16
 | [elem](elem/README.md) | Matrix multiply with a different weight matrix for each row. | The runtime |
 | [gather](gather/README.md) | Matrix multiply with quantized weights, from MLX. | The runtime, for `mlx_quantized_matmul` |
 | [formats](formats/README.md) | Convert 32-bit floats to `q8_1_f32`, an 8-bit format. | Tests, and a test program for AMD |
-| [attn](attn/README.md) | Attention on NAX, with several memory layouts. | Tests only |
 | [fusion](fusion/README.md) | Build one kernel from several parts. | Tests only |
 | [nax_bf16](nax_bf16/README.md) | Matrix multiply in BF16, built with fusion. | The runtime runs some of them, for `linear` of `Step` with options. |
 | [nax_int8](nax_int8/README.md) | Matrix multiply with 8-bit and 4-bit weights, built with fusion. | The runtime runs some of them, for `linear` of `Step` with weights in the formats `int8_b256f` and `hint4l_g16_h256`. |
@@ -114,7 +113,6 @@ qs_llm_kv_cow_copy_bf16
 | [rdna_moe](rdna_moe/README.md) | The experts of a model, for the prompt, in AMD assembly. | Nothing yet. CI only assembles and checks them. |
 | [rdna_drafter](rdna_drafter/README.md) | A small model that guesses the next tokens, in AMD assembly. | Nothing yet. CI only assembles and checks them. |
 | [common](common/README.md) | The shared header that lets one source run on several GPU types. | Most other groups |
-| [qwen4](qwen4/README.md) | Compares fusion kernels with the kernels of the Qwen4 model. | Tests only |
 
 Only the Metal kernels run through Quicksilver today. Sources for CUDA and AMD compile, but no operation of the runtime uses them yet. See [backends](../backends/README.md).
 

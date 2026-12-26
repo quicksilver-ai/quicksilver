@@ -13145,6 +13145,20 @@ test "stock_indexing (#1369): decideGather, decideGatherAxis, decideScatterAxis,
     try std.testing.expectEqual(@as(u32, 32), (try si.decideScatter(out, &.{makeStockIndexingTestMeta(.int32, &.{ 32, 20 }, true)}, makeStockIndexingTestMeta(.float32, &.{ 32, 20, 1, 5 }, true), &.{0}, .prod)).nwork);
     try std.testing.expectError(qs.Error.UnsupportedOperation, si.decideScatter(makeStockIndexingTestMeta(.uint64, &.{ 4, 5 }, true), &.{idx_1d}, makeStockIndexingTestMeta(.uint64, &.{ 100, 1, 5 }, true), &.{0}, .none));
 
+    // #1666: at most 2^32 index entries, and the refusal keeps the numbers.
+    const out_c64 = makeStockIndexingTestMeta(.uint64, &.{ 4, 5 }, true);
+    for ([_]i32{ 1 << 30, (1 << 30) + 16 }) |cols| {
+        const idx = makeStockIndexingTestMeta(.uint8, &.{ 4, cols }, true);
+        const plans = [_]qs.Error!si.ScatterPlan{
+            si.decideScatter(out, &.{idx}, makeStockIndexingTestMeta(.float32, &.{ 4, cols, 1, 1 }, true), &.{0}, .none),
+            si.decideScatterComplex64(out_c64, &.{idx}, makeStockIndexingTestMeta(.uint64, &.{ 4, cols, 1, 1 }, true), &.{0}, .sum),
+        };
+        for (plans) |plan| if (cols == 1 << 30) {
+            try std.testing.expectEqual(@as(u64, 1 << 32), (try plan).idx_size);
+        } else try std.testing.expectError(qs.Error.ElementLimitExceeded, plan);
+    }
+    try std.testing.expectEqual(qs.op_contract.LimitRefusal{ .count = (1 << 32) + 64, .limit = 1 << 32 }, qs.op_contract.takeLimitRefusal().?);
+
     // 4. decideMaskedScatter
     const m1 = try si.decideMaskedScatter(.bfloat16, 24, 1, makeStockIndexingTestMeta(.bfloat16, &.{ 1, 6, 4 }, true));
     try std.testing.expectEqualStrings("masked_assign_bfloat16_true", m1.kernel_name.slice());

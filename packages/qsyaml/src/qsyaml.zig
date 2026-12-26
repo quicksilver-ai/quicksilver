@@ -26,6 +26,8 @@
 
 const std = @import("std");
 
+pub const json = @import("json.zig");
+
 const Allocator = std.mem.Allocator;
 
 pub const MAX_DEPTH: usize = 32;
@@ -2234,4 +2236,8 @@ pub fn writeScalar(w: anytype, s: []const u8) !void {
     } else {
         try w.writeAll(s);
     }
+}
+
+test {
+    _ = @import("json.zig");
 }

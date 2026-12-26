@@ -3,8 +3,8 @@
 
 const std = @import("std");
 const qs = @import("quicksilver");
-const test_operands = @import("qs_test_operands");
-const common = @import("common.zig");
+const test_operands = @import("qs_test_support").test_operands;
+const common = @import("qs_test_support").gpu_common;
 const handleMissingDevice = common.handleMissingDevice;
 
 test "gpu: embedTake & fused embedTakeTile (Qwen4 Seg-0 hc=4) 0-ULP bit-exact" {
@@ -4222,6 +4222,54 @@ test "gpu: #1666 copy and fill are right around 2^32 elements" {
         _ = l.keep(full);
         try std.testing.expect(std.mem.allEqual(u8, try Large.bytes(full), 9));
     }
+}
+
+/// Writes 1 through 4 rows of `cols` index entries. Only the last entry of a row points to column 255.
+/// Null when the scatter is refused.
+fn scatterLastColumn(l: *Large, cols: c_int) !?[4]i32 {
+    const m = qs.mlx;
+    const host = try std.heap.page_allocator.alloc(u8, @intCast(cols));
+    defer std.heap.page_allocator.free(host);
+    for (host, 0..) |*v, i| v.* = @intCast(i % 251);
+    host[host.len - 1] = 255;
+    const index = [_]m.mlx_array{
+        l.keep(test_operands.mlxElements(u8, &.{ 0, 1, 2, 3 }, &.{ 4, 1 }, .uint8)),
+        l.keep(test_operands.mlxElements(u8, host, &.{ 1, cols }, .uint8)),
+    };
+    const vec = m.mlx_vector_array_new_data(&index, index.len);
+    defer _ = m.mlx_vector_array_free(vec);
+    var zeros: m.mlx_array = .{};
+    try std.testing.expectEqual(0, m.mlx_zeros(&zeros, &[_]c_int{ 4, 256 }, 2, .int32, l.s));
+    _ = l.keep(zeros);
+    var ones: m.mlx_array = .{};
+    const one = l.keep(test_operands.mlxElements(i32, &.{1}, &.{}, .int32));
+    try std.testing.expectEqual(0, m.mlx_broadcast_to(&ones, one, &[_]c_int{ 4, cols, 1, 1 }, 4, l.s));
+    _ = l.keep(ones);
+
+    var res: m.mlx_array = .{};
+    defer _ = m.mlx_array_free(res);
+    if (m.mlx_scatter(&res, zeros, vec, ones, &[_]c_int{ 0, 1 }, 2, l.s) != 0) return null;
+    try std.testing.expectEqual(0, m.mlx_array_eval(res));
+    const got = m.mlx_array_data_int32(res) orelse return error.NoData;
+    return .{ got[255], got[256 + 255], got[2 * 256 + 255], got[3 * 256 + 255] };
+}
+
+test "gpu: #1666 a scatter with more than 2^32 index entries is refused, not half done" {
+    const m = qs.mlx;
+    var l = try Large.init(4);
+    defer l.deinit();
+    // The last entry is number 2^32 - 1, the last one the kernel can count.
+    try std.testing.expectEqual([4]i32{ 1, 1, 1, 1 }, (try scatterLastColumn(&l, 1 << 30)) orelse return error.Refused);
+    // The first error stays until it is taken, so drop one that an earlier test left.
+    var buf: [1024]u8 = undefined;
+    _ = m.takeError(&buf);
+    if (try scatterLastColumn(&l, (1 << 30) + 16)) |got| {
+        std.debug.print("the last column of each row: {any}\n", .{got});
+        return error.NotRefused;
+    }
+    const text = m.takeError(&buf) orelse return error.NoMessage;
+    errdefer std.debug.print("{s}\n", .{text});
+    try std.testing.expect(std.mem.indexOf(u8, text, "4294967360 elements") != null);
 }
 
 test "gpu: #1666 a refusal names the size and the limit" {

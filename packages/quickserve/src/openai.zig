@@ -9,6 +9,7 @@
 //! - `POST /v1/completions` handler
 
 const std = @import("std");
+const qsyaml = @import("qsyaml");
 const fsopen = @import("fsopen");
 const qe = @import("quickengine");
 const quicktok = @import("quicktok");
@@ -201,19 +202,17 @@ pub const ParseRootResult = union(enum) {
 };
 
 pub fn parseJsonObject(arena: Allocator, body: []const u8) ParseRootResult {
-    if (!quicktok.checkJsonNestingDepth(body, quicktok.MAX_JSON_NESTING_DEPTH)) {
-        return .{ .err = .{
+    const parsed = qsyaml.json.parseFromSlice(std.json.Value, arena, body, .{}) catch |err| switch (err) {
+        error.NestingTooDeep => return .{ .err = .{
             .status = .bad_request,
             .message = "JSON request body exceeds maximum nesting depth (128)",
             .err_type = "invalid_request_error",
-        } };
-    }
-    const parsed = std.json.parseFromSlice(std.json.Value, arena, body, .{}) catch {
-        return .{ .err = .{
+        } },
+        else => return .{ .err = .{
             .status = .bad_request,
             .message = "malformed JSON request body",
             .err_type = "invalid_request_error",
-        } };
+        } },
     };
     return switch (parsed.value) {
         .object => |obj| .{ .ok = obj },
@@ -539,7 +538,7 @@ pub fn parseGenerationConfigPartialJson(
     bad_param_out: ?*?[]const u8,
 ) (GenConfigError || Allocator.Error)!PartialSamplingDefaults {
     if (bad_param_out) |p| p.* = null;
-    const parsed = std.json.parseFromSlice(std.json.Value, arena, json_bytes, .{}) catch |err| switch (err) {
+    const parsed = qsyaml.json.parseFromSlice(std.json.Value, arena, json_bytes, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.InvalidJson,
     };
@@ -1370,6 +1369,18 @@ pub fn collectNonStreaming(
     prefix_text: []const u8,
     think_split: ?reasoning_mod.ThinkSplitConfig,
 ) CollectResult {
+    return collectNonStreamingWithPassthrough(arena, gen, tok, stops, prefix_text, think_split, &.{});
+}
+
+pub fn collectNonStreamingWithPassthrough(
+    arena: Allocator,
+    gen: *ActiveGeneration,
+    tok: *const tokenizer.Tokenizer,
+    stops: []const []const u8,
+    prefix_text: []const u8,
+    think_split: ?reasoning_mod.ThinkSplitConfig,
+    passthrough_tokens: []const reasoning_mod.PassthroughToken,
+) CollectResult {
     // A non-streamed request cannot detect client disconnect during generation; every early
     // server-side error (decode init, stop-matcher init, OOM) logs `finish=failed`.
     gen.finish = .failed;
@@ -1380,7 +1391,7 @@ pub fn collectNonStreaming(
         .err_type = "server_error",
     };
 
-    var splitter = reasoning_mod.ChatReasoningSplitter.init(arena, tok, stops, think_split) catch |err| switch (err) {
+    var splitter = reasoning_mod.ChatReasoningSplitter.initWithPassthrough(arena, tok, stops, think_split, passthrough_tokens) catch |err| switch (err) {
         error.OutOfMemory => return .{ .err = oom_err },
         else => return .{ .err = .{
             .status = .internal_server_error,
@@ -1530,11 +1541,24 @@ pub fn drainStream(
     think_split: ?reasoning_mod.ThinkSplitConfig,
     emitter: anytype,
 ) !StreamSummary {
+    return drainStreamWithPassthrough(arena, gen, tok, stops, initial_emitted_bytes, think_split, &.{}, emitter);
+}
+
+pub fn drainStreamWithPassthrough(
+    arena: Allocator,
+    gen: *ActiveGeneration,
+    tok: *const tokenizer.Tokenizer,
+    stops: []const []const u8,
+    initial_emitted_bytes: usize,
+    think_split: ?reasoning_mod.ThinkSplitConfig,
+    passthrough_tokens: []const reasoning_mod.PassthroughToken,
+    emitter: anytype,
+) !StreamSummary {
     // Only failed client writes (`emitter.emitDelta`) log `finish=disconnected`; server-side errors
     // (decode failure, stop-matcher init, OOM) log `finish=failed`.
     gen.finish = .failed;
 
-    var splitter = try reasoning_mod.ChatReasoningSplitter.init(arena, tok, stops, think_split);
+    var splitter = try reasoning_mod.ChatReasoningSplitter.initWithPassthrough(arena, tok, stops, think_split, passthrough_tokens);
     defer splitter.deinit();
 
     var emitted_bytes = initial_emitted_bytes;

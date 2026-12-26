@@ -12,6 +12,7 @@
 //!   tensor view sub-slices the same page-aligned shard `MTLBuffer` in `WrapCache`.
 
 const std = @import("std");
+const qsyaml = @import("qsyaml");
 const builtin = @import("builtin");
 const fsopen = @import("fsopen");
 const qf = @import("quickformats");
@@ -761,7 +762,7 @@ pub const ShardedSafetensors = struct {
     ) Error!ShardedSafetensors {
         if (index_json.len == 0 or index_json.len > MAX_INDEX_BYTES) return Error.InvalidShape;
 
-        var parsed = std.json.parseFromSlice(std.json.Value, allocator, index_json, .{}) catch |err| switch (err) {
+        var parsed = qsyaml.json.parseFromSlice(std.json.Value, allocator, index_json, .{}) catch |err| switch (err) {
             error.OutOfMemory => return Error.OutOfMemory,
             else => return Error.InvalidShape,
         };
@@ -904,7 +905,7 @@ pub const ShardedSafetensors = struct {
     ) Error!ShardedSafetensors {
         if (index_json.len == 0 or index_json.len > MAX_INDEX_BYTES) return Error.InvalidShape;
 
-        var parsed = std.json.parseFromSlice(std.json.Value, allocator, index_json, .{}) catch |err| switch (err) {
+        var parsed = qsyaml.json.parseFromSlice(std.json.Value, allocator, index_json, .{}) catch |err| switch (err) {
             error.OutOfMemory => return Error.OutOfMemory,
             else => return Error.InvalidShape,
         };
