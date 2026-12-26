@@ -45,6 +45,37 @@ var g_reg_slots_full_logged: std.atomic.Value(u8) = .init(0);
 var g_miss_count: std.atomic.Value(u64) = .init(0);
 var g_miss_logged: std.atomic.Value(u8) = .init(0);
 
+const static_unit_precompiled_shas: [metal_units.units.len]?[32]u8 = blk: {
+    @setEvalBranchQuota(2_000_000);
+    var out: [metal_units.units.len]?[32]u8 = @splat(null);
+    if (precompiled_metallibs.precompile_enabled) {
+        for (metal_units.units, 0..) |u, idx| {
+            for (precompiled_metallibs.entries) |entry| {
+                if (entry.metallib.len == 0) continue;
+                if (std.mem.eql(u8, entry.name, u.name)) {
+                    out[idx] = entry.source_sha256;
+                    break;
+                }
+            }
+        }
+    }
+    break :blk out;
+};
+
+/// Returns the build-time SHA-256 digest for an immutable cataloged static unit matching `source`
+/// by exact `(ptr, len)` identity, or `null` for dynamic / heap-copied sources (and when
+/// precompile is disabled). Zero runtime hashing and zero locks (`#1644` D3).
+pub fn staticUnitSha256(source: []const u8) ?*const [32]u8 {
+    if (comptime !precompiled_metallibs.precompile_enabled) return null;
+    for (metal_units.units, 0..) |u, idx| {
+        if (source.ptr == u.source.ptr and source.len == u.source.len) {
+            if (static_unit_precompiled_shas[idx]) |*sha| return sha;
+            return null;
+        }
+    }
+    return null;
+}
+
 /// Number of AOT precompiled entries compatible with `api_version` (`entry.lang_ver <= api_version`).
 pub fn expectedRegisteredCountForApiVersion(api_version: u32) usize {
     if (api_version == 0) return 0;
@@ -105,9 +136,10 @@ pub fn ensureRegisteredVTable(vt: *const hal.VTable, raw_dev: *anyopaque, api_ve
     }
 }
 
-/// Ensures all compatible precompiled `.metallib` entries are registered on `dev`.
+/// Ensures all compatible precompiled `.metallib` entries are registered on `dev`,
+/// using the single latched effective Metal language version shared with `metal.zig`.
 pub fn ensureRegistered(dev: Device) Error!void {
-    return ensureRegisteredVTable(dev.vt, dev.raw, dev.info.api_version);
+    return ensureRegisteredVTable(dev.vt, dev.raw, hal.effectiveMetalLangVer(dev.info.api_version));
 }
 
 /// Process-wide count of cataloged AOT precompiled units that fell back to runtime JIT.
@@ -229,6 +261,9 @@ fn compileUnitFcSlow(
     if (check_aot) {
         try ensureRegistered(dev);
     }
+    const maybe_sha = if (check_aot) staticUnitSha256(source) else null;
+    const prev_sha_hint = if (maybe_sha) |sha| hal.pushSourceShaHint(source, sha.*) else null;
+    defer if (maybe_sha != null) hal.popSourceShaHint(prev_sha_hint);
     const rt_mark = if (check_aot) dev.markRuntimeCompiles() else undefined;
     const pso = if (comptime is_background)
         try cache.getOrCompileStaticFcBackground(dev, lang, source, fn_name_z, math_mode, fc)

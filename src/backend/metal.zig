@@ -283,10 +283,6 @@ else if (qs_image_opts.verify_readonly_inputs)
 else
     @compileError("backend.metal.c is test-only; route Metal calls through hal.VTable");
 
-// Cached host Metal language version from the first observed device. Assumes a single
-// Metal device per process (Apple Silicon Macs expose one integrated GPU).
-var g_metal_lang_ver: std.atomic.Value(u32) = .init(0);
-
 // ── Temporary #528 Legacy `pub` Allow-List ─────────────────────────────────────────────────────
 // No new `pub` free functions may be added here; new backend operations MUST be `hal.VTable` slots.
 // PG-V2a emptied `purgeBuffer`, `deviceArchName`, `registerPrecompiledLibraries`, and `latchEagerV2`.
@@ -323,11 +319,11 @@ fn observeForInfo(dev: *anyopaque) ?qd_observe.QdObservation {
 }
 
 fn resolveMetalLangVer(dev: *anyopaque) Error!u32 {
-    const cached = g_metal_lang_ver.load(.acquire);
+    const cached = hal.latchedMetalLangVer();
     if (cached != 0) return cached;
     const obs = qd_observe.observeDevice(dev) orelse return Error.DeviceInfoFailed;
     const lang_ver = capability.metalLanguageVersion(obs);
-    g_metal_lang_ver.store(lang_ver, .release);
+    hal.latchMetalLangVer(lang_ver);
     return lang_ver;
 }
 
@@ -341,7 +337,7 @@ fn deviceInitDefault(cfg: hal.BackendConfig, out_info: *hal.DeviceInfo) Error!*a
     };
     const info = deviceInfoFromObservation(obs);
     const effective_lang_ver = if (cfg.metal_language_version != 0) cfg.metal_language_version else info.api_version;
-    g_metal_lang_ver.store(effective_lang_ver, .release);
+    hal.latchMetalLangVer(effective_lang_ver);
     out_info.* = info;
     return raw;
 }
@@ -622,10 +618,12 @@ fn compileMslResolved(
 ) ?*anyopaque {
     const co = math_mode_mod.metalCompileOptions(math_mode, .metal3_2);
     const cs_ptr: ?[*]const hal.FnConstant = if (constants.len == 0) null else constants.ptr;
+    const pre_sha = hal.matchSourceShaHint(source);
     return compile_fn(
         dev,
         source.ptr,
         source.len,
+        pre_sha,
         fn_name_z.ptr,
         lang_ver,
         @intFromEnum(math_mode),
@@ -638,6 +636,7 @@ fn compileMslResolved(
         out_simd_w,
         out_written_slots,
         out_has_written_slots,
+        null,
     );
 }
 
@@ -687,10 +686,12 @@ fn compileWithConstants(
         .msl => blk: {
             const lang_ver = try resolveMetalLangVer(dev);
             const co = math_mode_mod.metalCompileOptions(math_mode, .metal3_2);
-            const compiled = C.call(.qs_pipeline_compile, .{
+            const pre_sha = hal.matchSourceShaHint(source);
+            const compiled = C.call(.qs_pipeline_compile_with_sha, .{
                 dev,
                 source.ptr,
                 source.len,
+                pre_sha,
                 fn_name_z.ptr,
                 lang_ver,
                 @intFromEnum(math_mode),
@@ -703,6 +704,7 @@ fn compileWithConstants(
                 &simd_w,
                 &written_slots,
                 &has_written_slots,
+                null,
             });
             break :blk compiled;
         },
@@ -1349,19 +1351,22 @@ test "metal.deviceInfoFromObservation: shares QdObservation and capability.zig r
     try std.testing.expect(!info_m4.supportsNax());
 }
 
-test "metal.compileMslWith: forwards latched device lang_ver and math_mode spec without catalog import" {
+test "metal.compileMslWith: forwards latched device lang_ver, math_mode spec, and scoped SHA hint without catalog import" {
     const Spy = struct {
         var captured_lang_ver: u32 = 0;
         var captured_math_mode: c_int = -1;
         var captured_mtl_math_mode: u32 = 99;
         var captured_mtl_fp_fn: u32 = 99;
         var captured_macro_mask: u32 = 99;
+        var captured_has_sha: bool = false;
+        var captured_sha: [32]u8 = @splat(0);
         var dummy_pso: u8 = 0;
 
         fn compile(
             _: ?*anyopaque,
             _: [*]const u8,
             _: usize,
+            pre_sha: ?*const [32]u8,
             _: [*:0]const u8,
             lang_ver: u32,
             math_mode: c_int,
@@ -1374,12 +1379,20 @@ test "metal.compileMslWith: forwards latched device lang_ver and math_mode spec 
             out_simd_w: ?*u32,
             out_written: ?*u32,
             out_has_written: ?*u8,
+            _: ?*u8,
         ) ?*anyopaque {
             captured_lang_ver = lang_ver;
             captured_math_mode = math_mode;
             captured_mtl_math_mode = mtl_math_mode;
             captured_mtl_fp_fn = mtl_fp_functions;
             captured_macro_mask = macro_mask;
+            if (pre_sha) |sha| {
+                captured_has_sha = true;
+                captured_sha = sha.*;
+            } else {
+                captured_has_sha = false;
+                captured_sha = @splat(0);
+            }
             if (out_max_tg) |p| p.* = 1024;
             if (out_simd_w) |p| p.* = 32;
             if (out_written) |p| p.* = 0;
@@ -1388,18 +1401,19 @@ test "metal.compileMslWith: forwards latched device lang_ver and math_mode spec 
         }
     };
 
-    const prev_lang_ver = g_metal_lang_ver.swap((4 << 16) | 1, .acq_rel);
-    defer g_metal_lang_ver.store(prev_lang_ver, .release);
+    const prev_lang_ver = hal.swapMetalLangVerForTest((4 << 16) | 1);
+    defer _ = hal.swapMetalLangVerForTest(prev_lang_ver);
 
     var dummy_dev: u8 = 0;
     var max_tg: u32 = 0;
     var simd_w: u32 = 0;
     var written: u32 = 0;
     var has_written: u8 = 0;
+    const src = "kernel void noop() {}";
     const pso = try compileMslWith(
         Spy.compile,
         @ptrCast(&dummy_dev),
-        "kernel void noop() {}",
+        src,
         "noop",
         .precise,
         &.{},
@@ -1409,6 +1423,7 @@ test "metal.compileMslWith: forwards latched device lang_ver and math_mode spec 
         &has_written,
     );
     try std.testing.expect(pso != null);
+    try std.testing.expect(!Spy.captured_has_sha);
     try std.testing.expectEqual(@as(u32, (4 << 16) | 1), Spy.captured_lang_ver);
     try std.testing.expectEqual(@as(c_int, @intFromEnum(MathMode.precise)), Spy.captured_math_mode);
     try std.testing.expectEqual(@as(u32, @intFromEnum(math_mode_mod.MetalApiMathMode.safe)), Spy.captured_mtl_math_mode);
@@ -1417,6 +1432,18 @@ test "metal.compileMslWith: forwards latched device lang_ver and math_mode spec 
     try std.testing.expectEqual(@as(u32, 1024), max_tg);
     try std.testing.expectEqual(@as(u32, 32), simd_w);
     try std.testing.expectEqual(@as(u8, 1), has_written);
+
+    // Scoped SHA hint matches exact (ptr, len) and ignores heap copies with distinct ptr.
+    const want_sha: [32]u8 = @splat(0x5A);
+    const prev_hint = hal.pushSourceShaHint(src, want_sha);
+    defer hal.popSourceShaHint(prev_hint);
+    _ = try compileMslWith(Spy.compile, @ptrCast(&dummy_dev), src, "noop", .precise, &.{}, &max_tg, &simd_w, &written, &has_written);
+    try std.testing.expect(Spy.captured_has_sha);
+    try std.testing.expectEqualSlices(u8, &want_sha, &Spy.captured_sha);
+    const dup = try std.testing.allocator.dupe(u8, src);
+    defer std.testing.allocator.free(dup);
+    _ = try compileMslWith(Spy.compile, @ptrCast(&dummy_dev), dup, "noop", .precise, &.{}, &max_tg, &simd_w, &written, &has_written);
+    try std.testing.expect(!Spy.captured_has_sha);
 
     _ = try compileMslWith(
         Spy.compile,
@@ -1471,7 +1498,7 @@ test "metal.compileMslWith: forwards latched device lang_ver and math_mode spec 
     try std.testing.expectEqual(math_mode_mod.MACRO_FAST_MATH, Spy.captured_macro_mask);
 
     // Also verify a distinct Metal 3.2 latched device version propagates cleanly.
-    g_metal_lang_ver.store((3 << 16) | 2, .release);
+    _ = hal.swapMetalLangVerForTest((3 << 16) | 2);
     _ = try compileMslWith(
         Spy.compile,
         @ptrCast(&dummy_dev),

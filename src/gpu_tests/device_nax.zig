@@ -108,6 +108,36 @@ fn hostRefQ4G64(
     }
 }
 
+test "gpu: fresh-process first plain PipelineCache.getOrCompileBundle hits AOT with zero runtime compiles (#1644)" {
+    if (comptime !qs.precompiled_catalog.precompile_enabled) return error.SkipZigTest;
+
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+
+    // Runs as Test #1 before any `precompiled_catalog.compileUnit*` call in this process,
+    // simulating an out-of-tree caller invoking `PipelineCache.getOrCompileBundle` directly.
+    const copy_src = qs.metal_units.get(.kg_ops_copy).source;
+    const rt_mark = ctx.dev.markRuntimeCompiles();
+    _ = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+        .fn_name_z = "qs_embed_take_bf16",
+        .msl_source = copy_src,
+        .math_mode = .precise,
+    });
+    try std.testing.expectEqual(
+        @as(u64, 0),
+        try ctx.dev.runtimeCompileCountForName(rt_mark, "qs_embed_take_bf16"),
+    );
+    const mc = qs.backend.metal.c;
+    const dev_lv = qs.backend.effectiveMetalLangVer(ctx.dev.info.api_version);
+    try std.testing.expectEqual(@as(c_int, 1), mc.C.call(.qs_library_is_precompiled, .{
+        ctx.dev.raw,
+        copy_src.ptr,
+        copy_src.len,
+        dev_lv,
+        @intFromEnum(qs.MathMode.precise),
+    }));
+}
+
 test "gpu: QS_REQUIRE_NAX policy fails closed on missing NAX or device and refuses invalid values" {
     try std.testing.expectEqual(RequireNaxMode.optional, try parseRequireNaxValue(null));
     try std.testing.expectEqual(RequireNaxMode.optional, try parseRequireNaxValue(""));

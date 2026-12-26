@@ -6941,6 +6941,52 @@ test "precompiled_catalog (#1644): compileUnit routes through PipelineCache and 
     const cnt_41 = pc.expectedRegisteredCountForApiVersion(0x00040001);
     try std.testing.expect(cnt_32 <= cnt_41);
     try std.testing.expectEqual(@as(usize, 0), pc.expectedRegisteredCountForApiVersion(0));
+
+    // Condition (2) (#1644): ensureRegisteredVTable is a strict no-op for non-Metal and mock vtables.
+    const NoopProbe = struct {
+        var reg_calls: usize = 0;
+        var last_lang_ver: u32 = 0;
+        fn reg(_: *anyopaque, _: []const u8, entries: []const qs.PrecompiledEntry) qs.Error!void {
+            reg_calls += 1;
+            if (entries.len > 0) last_lang_ver = entries[0].lang_ver;
+        }
+    };
+    var cuda_vt = Spy.vt;
+    cuda_vt.kind = .cuda;
+    cuda_vt.kernelRegisterPrecompiled = NoopProbe.reg;
+    var null_reg_vt = Spy.vt;
+    null_reg_vt.kernelRegisterPrecompiled = null;
+    var zero_api_vt = Spy.vt;
+    zero_api_vt.kernelRegisterPrecompiled = NoopProbe.reg;
+
+    NoopProbe.reg_calls = 0;
+    try pc.ensureRegisteredVTable(&cuda_vt, @ptrFromInt(0x1000), 0x00040001);
+    try pc.ensureRegisteredVTable(&null_reg_vt, @ptrFromInt(0x1000), 0x00040001);
+    try pc.ensureRegisteredVTable(&zero_api_vt, @ptrFromInt(0x1000), 0);
+    try std.testing.expectEqual(@as(usize, 0), NoopProbe.reg_calls);
+
+    // Point (a) (#1644): host effectiveMetalLangVer shares one latched value with metal.zig compiles.
+    const prev_lv = hal.swapMetalLangVerForTest(0x00030002);
+    defer _ = hal.swapMetalLangVerForTest(prev_lv);
+    try std.testing.expectEqual(@as(u32, 0x00030002), hal.effectiveMetalLangVer(0x00040001));
+    try std.testing.expectEqual(@as(u32, 0), hal.effectiveMetalLangVer(0));
+    _ = hal.swapMetalLangVerForTest(0);
+    try std.testing.expectEqual(@as(u32, 0x00040001), hal.effectiveMetalLangVer(0x00040001));
+
+    // D3 (#1644): staticUnitSha256 matches build-time digest for static units and returns null for heap copies;
+    // SourceShaHint matches exact (ptr, len) and ignores heap copies with identical bytes.
+    const copy_sha_expected = mu.sourceSha256(copy_src);
+    const copy_dup = try std.testing.allocator.dupe(u8, copy_src);
+    defer std.testing.allocator.free(copy_dup);
+    if (comptime pc.precompile_enabled) {
+        const static_sha = pc.staticUnitSha256(copy_src) orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqualSlices(u8, &copy_sha_expected, static_sha);
+    }
+    try std.testing.expect(pc.staticUnitSha256(copy_dup) == null);
+    const prev_hint = hal.pushSourceShaHint(copy_src, copy_sha_expected);
+    defer hal.popSourceShaHint(prev_hint);
+    try std.testing.expectEqualSlices(u8, &copy_sha_expected, hal.matchSourceShaHint(copy_src).?);
+    try std.testing.expect(hal.matchSourceShaHint(copy_dup) == null);
 }
 
 // Completeness invariant (#919 / #520 MM-2b): every `mlx_*`-reachable Metal PSO lookup site lives in

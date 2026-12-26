@@ -53,6 +53,13 @@ pub const rows = [_]Row{
                 .reason = "PipelineCache single-flight unit test on mock backend",
                 .remover = "none: PipelineCache self-test",
             },
+            .{
+                .site = .{ .path = "src/gpu_tests/device_nax.zig", .decl = "test:gpu: fresh-process first plain PipelineCache.getOrCompileBundle hits AOT with zero runtime compiles (#1644)" },
+                .name = "getOrCompileBundle",
+                .count = 1,
+                .reason = "red-first regression test verifying Device.init registers AOT before any precompiled_catalog call (#1644)",
+                .remover = "none: #1644 order-independence regression test",
+            },
         },
         .include_tests = true,
         .rule = .{ .names_only_in_owners = .{
@@ -65,6 +72,40 @@ pub const rows = [_]Row{
                 "getOrCompileBundleFc",
                 "getOrCompileBundleFcBackground",
             },
+        } },
+    },
+    .{
+        .id = "MU-4",
+        .added_by = "1644-pr2",
+        .scope = &.{"src/"},
+        .owners = &.{
+            .{ .path = "src/device.zig" },
+            .{ .path = "src/root.zig" },
+            .{ .path = "src/ops.zig" },
+            .{ .path = "src/mlx_nax_gemm.zig" },
+            .{ .path = "src/mlx_nax_qmm.zig" },
+            .{ .path = "src/mlx_nax_sdpa.zig" },
+            .{ .path = "src/mlx_sdpa_stock.zig" },
+            .{ .path = "src/ext/llm.zig" },
+            .{ .path = "src/kv/kernels.zig" },
+            .{ .path = "src/zigcheck/rows/mu.zig" },
+        },
+        .allow = &.{},
+        .include_tests = true,
+        .rule = .{ .strings_match_only_in_owners = .{
+            .suffixes = &.{"precompiled_catalog.zig"},
+        } },
+    },
+    .{
+        .id = "MU-5",
+        .added_by = "1644-pr2",
+        .scope = &.{"src/backend/"},
+        .owners = &.{},
+        .allow = &.{},
+        .include_tests = true,
+        .rule = .{ .strings_match_only_in_owners = .{
+            .exact = &.{ "metal_units", "precompiled_metallibs", "precompiled_catalog" },
+            .suffixes = &.{ "precompiled_catalog.zig", "metal_units.zig" },
         } },
     },
 };
@@ -127,6 +168,43 @@ test "live row MU-3: rejects direct static/bundle PipelineCache calls outside pr
     );
     try st.finalize(a, &single, NO_ALLOW, &r);
     try expectSingleFinding(&r, "MU-3", 1, 66, "bad");
+}
+
+test "live rows MU-4 and MU-5: pin precompiled_catalog imports to owners and forbid catalog imports in src/backend/" {
+    const std = @import("std");
+    const zc = @import("../root.zig");
+    const th = @import("../tests.zig");
+    const NO_ALLOW = th.NO_ALLOW;
+    const expectSingleFinding = th.expectSingleFinding;
+    const findLiveRow = th.findLiveRow;
+    const a = std.testing.allocator;
+
+    var mu4 = findLiveRow("MU-4") orelse return error.MissingMu4Row;
+    mu4.owners = &.{.{ .path = "src/device.zig" }};
+    const mu5 = findLiveRow("MU-5") orelse return error.MissingMu5Row;
+
+    {
+        const single = [_]zc.Row{mu4};
+        var st = try zc.rules.RunState.init(a, &single, NO_ALLOW);
+        defer st.deinit(a);
+        var r: zc.Report = .{};
+        defer r.deinit(a);
+        try zc.rules.checkBytes(a, "src/device.zig", "const pc = @import(\"precompiled_catalog.zig\");\n", &single, NO_ALLOW, &st, &r);
+        try zc.rules.checkBytes(a, "src/backend/metal.zig", "const pc = @import(\"../precompiled_catalog.zig\");\n", &single, NO_ALLOW, &st, &r);
+        try st.finalize(a, &single, NO_ALLOW, &r);
+        try expectSingleFinding(&r, "MU-4", 1, 20, "pc");
+    }
+
+    {
+        const single = [_]zc.Row{mu5};
+        var st = try zc.rules.RunState.init(a, &single, NO_ALLOW);
+        defer st.deinit(a);
+        var r: zc.Report = .{};
+        defer r.deinit(a);
+        try zc.rules.checkBytes(a, "src/backend/metal.zig", "const mu = @import(\"metal_units\");\n", &single, NO_ALLOW, &st, &r);
+        try st.finalize(a, &single, NO_ALLOW, &r);
+        try expectSingleFinding(&r, "MU-5", 1, 20, "mu");
+    }
 }
 
 test "live row MU-1: rejects Metal/kernel source embeds in src/ while allowing non-Metal .tsv/.cu embeds" {

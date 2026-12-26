@@ -12,7 +12,7 @@ const version = @import("version.zig");
 fn pluginDeviceInitDefault(cfg: qs.backend.BackendConfig, out_info: *qs.backend.DeviceInfo) qs.Error!*anyopaque {
     const raw = try qs.backend.metal.vtable.deviceInitDefault(cfg, out_info);
     errdefer qs.backend.metal.vtable.deviceRelease(raw);
-    const effective_lang_ver = if (cfg.metal_language_version != 0) cfg.metal_language_version else out_info.api_version;
+    const effective_lang_ver = qs.backend.effectiveMetalLangVer(out_info.api_version);
     try qs.precompiled_catalog.ensureRegisteredVTable(&qs.backend.metal.vtable, raw, effective_lang_ver);
     return raw;
 }
