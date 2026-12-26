@@ -21,7 +21,7 @@ Four paths in the `quicksilver` runtime select generated (KGDAG) kernels, each f
 - The GEMM routes in `src/ops.zig` run the generated `ops` and `nax` matmul kernels.
 - `src/mlx_nax_qmm.zig` runs two generated `nax` QMV kernels.
 
-The other generated kernels run only in GPU tests and in the Qwen4 parity and benchmark suites. [Gaps](#gaps) lists what is missing.
+The other generated kernels run only in GPU tests. [Gaps](#gaps) lists what is missing.
 
 ### Why generate fused kernels
 
@@ -61,7 +61,6 @@ The number of hand-written fused kernels grows with the product of weight format
 | ROCr | The ROCm runtime library, `libhsa-runtime64.so`. The parity harness loads code objects through it with `hsa_loader.zig`. The `rdna4_hsa` runtime backend has its own loader, `src/backend/hsa_api.zig`. |
 | `qs-kg-validate` | The kernel-group AOT artifact validator ([`validate_cli.zig`](../packages/groups/common/src/validate_cli.zig)). `zig build qs-kg-validate` builds it. |
 | Mutant | A deliberately changed copy of a kernel, used to show that a check can fail. |
-| Candidate, control | In the Qwen4 parity and benchmark suites, a candidate is a generated fused kernel. The control is the existing Qwen4 kernel that the candidate must match. |
 
 ## How this fits the rest of Quicksilver
 
@@ -183,7 +182,7 @@ Zig owns the launch parameters of the Metal and portable group kernels: the para
 
 A fusion graph is a Zig value that the compiler checks at `comptime`. It has three layers.
 
-1. A core is the main loop. Its kind is one of `GemvCore`, `MapCore`, `RopeCore` and `MatmulCore` (`tree.Root` in `fusion/src/tree.zig`). Many C++ implementations share one kind; for example, several Qwen4 MoE cores are `MapCore` kind.
+1. A core is the main loop. Its kind is one of `GemvCore`, `MapCore`, `RopeCore` and `MatmulCore` (`tree.Root` in `fusion/src/tree.zig`). Many C++ implementations share one kind.
 2. A core has named slots. GEMV and matmul cores have `act_prepass`, `act`, `weight`, `k_fold` and `store`, and of these `weight` and `store` are required. A map core has `in` and `store`. A rope core has one optional `epilogue` slot.
 3. A node fills a slot. A node can have its own `prologue` and `epilogue` nodes, so a slot can hold a chain.
 
@@ -271,7 +270,7 @@ flowchart TD
   verify["fusion_gen_verify.cpp and negative tests<br/>host C++14 compile, -Werror"]
   direct["air_proofs.zig and smoke proofs<br/>hand-written direct kernels"]
   zo["zero-overhead check<br/>LLVM IR and AIR, mutants"]
-  users["runtime: Step.linear, mlx_* layer, ops.zig GEMM routes<br/>GPU tests, Qwen4 suites"]
+  users["runtime: Step.linear, mlx_* layer, ops.zig GEMM routes<br/>GPU tests"]
   zc["zigcheck<br/>Zig source rules"]
   graphs --> gen
   gen --> all --> verify
@@ -460,7 +459,7 @@ Each group's `quickpack.yaml` names its test command under `scripts.test`. Count
 | Gap | What closes it |
 |---|---|
 | The zero-overhead check covers a fixed set of kernels and compares each hook only with itself. | Proofs for more graphs, and the IR proof tooling in #221 ("Proofs"). Its first tooling issue, [#215](https://github.com/quicksilver-ai/quicksilver/issues/215), is closed as not planned. |
-| Only the Qwen4 benchmark suite times fused kernels, against their Qwen4 controls. No CI job runs it, and nothing times the graphs tagged `nax_bf16` or `nax_int8`. | The paired A/B in #223 for the NAX graphs. |
+| Nothing times the generated fused kernels, including the graphs tagged `nax_bf16` or `nax_int8`. | The paired A/B in #223 for the NAX graphs. |
 | Rule 6 admits `mlx` only for graphs registered in `fusion/src/mlx_references.zig`; general Quicksilver-owned graphs still require `fast_lossless`. | Unfused output types in the operation contracts, and parity evidence (#223). |
 | The rules do not check cross-lane register reads or tail safety (correct results when a shape is not a multiple of the tile). | The maintainers plan to add these rules when an analysis of compiled AIR can compute those facts, as `fusion/src/tree.zig` says (#221 "Proofs"). |
 | The default `fast_lossless` to `fast` mapping lives in `src/backend/math_mode.zig` (`fromOrder`). | Remaining order-to-mode call sites and D5 mode flips in [#520](https://github.com/quicksilver-ai/quicksilver/issues/520) (MM-2). |
