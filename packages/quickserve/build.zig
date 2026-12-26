@@ -131,6 +131,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "fsopen", .module = fsopen_mod },
             .{ .name = "plugin_boundary", .module = plugin_boundary_mod },
             .{ .name = "qslifecycle", .module = qslifecycle_mod },
+            .{ .name = "qsyaml", .module = qsyaml_mod },
         },
     });
     const qst_mod = b.createModule(.{
@@ -149,6 +150,7 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
         .imports = &.{
             .{ .name = "fsopen", .module = fsopen_mod },
+            .{ .name = "qsyaml", .module = qsyaml_mod },
         },
     });
     const qt_mod = b.createModule(.{
@@ -158,6 +160,7 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
         .imports = &.{
             .{ .name = "fsopen", .module = fsopen_mod },
+            .{ .name = "qsyaml", .module = qsyaml_mod },
             .{ .name = "quickformats", .module = qf_mod },
             .{ .name = "mlx_serve_text", .module = mlx_serve_mod },
         },
@@ -247,6 +250,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "fsopen", .module = fsopen_mod },
             .{ .name = "plugin_boundary", .module = plugin_boundary_mod },
             .{ .name = "qslifecycle", .module = qslifecycle_mod },
+            .{ .name = "qsyaml", .module = qsyaml_mod },
         },
     });
     const tsan_qst_mod = b.createModule(.{
@@ -267,6 +271,7 @@ pub fn build(b: *std.Build) void {
         .sanitize_thread = true,
         .imports = &.{
             .{ .name = "fsopen", .module = fsopen_mod },
+            .{ .name = "qsyaml", .module = qsyaml_mod },
             .{ .name = "quickformats", .module = qf_mod },
             .{ .name = "mlx_serve_text", .module = mlx_serve_tsan_mod },
         },

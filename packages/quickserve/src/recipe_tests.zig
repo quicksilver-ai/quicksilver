@@ -3540,3 +3540,93 @@ test "quickserve (#1631): recipes/ in a folder without quickpack.yaml is ignored
         try std.testing.expectEqual(@as(usize, 0), log_buf.written().len);
     }
 }
+
+test "quickserve (#1708): --engine-options, --defaults, and HTTP JSON accept depth 128 and refuse depth 129 cleanly" {
+    const gpa = std.testing.allocator;
+
+    const makeNested = struct {
+        fn f(allocator: std.mem.Allocator, brackets: usize) ![]u8 {
+            var aw: std.Io.Writer.Allocating = .init(allocator);
+            errdefer aw.deinit();
+            try aw.writer.writeAll("{\"nested\":");
+            for (0..brackets) |_| try aw.writer.writeByte('[');
+            try aw.writer.writeByte('0');
+            for (0..brackets) |_| try aw.writer.writeByte(']');
+            try aw.writer.writeByte('}');
+            return aw.toOwnedSlice();
+        }
+    }.f;
+
+    const d128 = try makeNested(gpa, 127);
+    defer gpa.free(d128);
+    const d129 = try makeNested(gpa, 128);
+    defer gpa.free(d129);
+
+    var apple10 = try makeApple10Profile(gpa, false);
+    defer apple10.deinit(gpa);
+    var empty_set = try qs.recipes.loadServeRecipeSet(gpa, std.testing.io, null, null, null);
+    defer empty_set.deinit(gpa);
+
+    // 1. --engine-options at depth 128 parses, merges, and re-stringifies without panic.
+    {
+        var diag: qs.recipes.Diagnostic = .{};
+        var res = try qs.recipes.resolveServeConfig(gpa, .{
+            .device = &apple10,
+            .backend = "metal",
+            .set = &empty_set,
+            .flags = .{ .engine_options_json = d128 },
+        }, &diag);
+        defer res.deinit(gpa);
+        try std.testing.expectEqualStrings(d128, res.options_json);
+    }
+
+    // 2. --engine-options and base engine_options at depth 129 fail closed with a clear message.
+    {
+        var diag: qs.recipes.Diagnostic = .{};
+        try std.testing.expectError(
+            error.InvalidEngineOptions,
+            qs.recipes.resolveServeConfig(gpa, .{
+                .device = &apple10,
+                .backend = "metal",
+                .set = &empty_set,
+                .flags = .{ .engine_options_json = d129 },
+            }, &diag),
+        );
+        try std.testing.expect(std.mem.indexOf(u8, diag.message(), "maximum JSON nesting depth (128)") != null);
+
+        const merged_128 = try qs.recipes.mergeEngineOptionStringAlloc(gpa, d128, "extra", "ok");
+        defer gpa.free(merged_128);
+        try std.testing.expect(std.mem.indexOf(u8, merged_128, "\"extra\":\"ok\"") != null);
+        try std.testing.expectError(
+            error.InvalidEngineOptions,
+            qs.recipes.mergeEngineOptionStringAlloc(gpa, d129, "extra", "ok"),
+        );
+    }
+
+    // 3. --defaults at depth 129 fails closed with a clear message.
+    {
+        var diag: qs.recipes.Diagnostic = .{};
+        try std.testing.expectError(
+            error.InvalidDefaults,
+            qs.recipes.resolveServeConfig(gpa, .{
+                .device = &apple10,
+                .backend = "metal",
+                .set = &empty_set,
+                .flags = .{ .defaults_json = d129 },
+            }, &diag),
+        );
+        try std.testing.expect(std.mem.indexOf(u8, diag.message(), "maximum JSON nesting depth (128)") != null);
+    }
+
+    // 4. openai.parseJsonObject accepts depth 128 and refuses depth 129 with 400.
+    {
+        var arena = std.heap.ArenaAllocator.init(gpa);
+        defer arena.deinit();
+        const ok = qs.openai.parseJsonObject(arena.allocator(), d128);
+        try std.testing.expect(ok == .ok);
+        const bad = qs.openai.parseJsonObject(arena.allocator(), d129);
+        try std.testing.expect(bad == .err);
+        try std.testing.expectEqual(std.http.Status.bad_request, bad.err.status);
+        try std.testing.expect(std.mem.indexOf(u8, bad.err.message, "maximum nesting depth (128)") != null);
+    }
+}

@@ -391,6 +391,7 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
         .imports = &.{
             .{ .name = "fsopen", .module = fsopen_mod },
             .{ .name = "qsgate", .module = qsgate_mod },
+            .{ .name = "qsyaml", .module = qsyaml_mod },
         },
     };
     const qf_mod = if (opts.export_modules)
@@ -1547,6 +1548,7 @@ fn quickweightsOptions(
             .{ .name = "quicksilver", .module = quicksilver },
             .{ .name = "quickformats", .module = core.quickformats },
             .{ .name = "fsopen", .module = core.fsopen },
+            .{ .name = "qsyaml", .module = core.qsyaml },
         }) catch @panic("OOM"),
     };
 }
@@ -2437,6 +2439,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "fsopen", .module = fsopen_mod },
             .{ .name = "plugin_boundary", .module = core.plugin_boundary },
             .{ .name = "qslifecycle", .module = qslifecycle_mod },
+            .{ .name = "qsyaml", .module = core.qsyaml },
         },
     });
     const qw_host_mod = b.createModule(quickweightsOptions(b, core_host, core_host.root, b.graph.host, optimize, null));
@@ -2459,6 +2462,7 @@ pub fn build(b: *std.Build) void {
             .link_libc = true,
             .imports = &.{
                 .{ .name = "fsopen", .module = fsopen_mod },
+                .{ .name = "qsyaml", .module = core.qsyaml },
                 .{ .name = "quickformats", .module = core.quickformats },
                 .{ .name = "mlx_serve_text", .module = mst_mod },
             },
@@ -3334,6 +3338,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "fsopen", .module = core_tsan.fsopen },
             .{ .name = "plugin_boundary", .module = core_tsan.plugin_boundary },
             .{ .name = "qslifecycle", .module = core_tsan.qslifecycle },
+            .{ .name = "qsyaml", .module = core.qsyaml },
         },
     });
     const qe_tsan_test_mod = b.createModule(.{
@@ -3361,6 +3366,7 @@ pub fn build(b: *std.Build) void {
             .sanitize_thread = true,
             .imports = &.{
                 .{ .name = "fsopen", .module = core_tsan.fsopen },
+                .{ .name = "qsyaml", .module = core.qsyaml },
                 .{ .name = "quickformats", .module = core_tsan.quickformats },
                 .{ .name = "mlx_serve_text", .module = mst_tsan },
             },
@@ -3389,6 +3395,7 @@ pub fn build(b: *std.Build) void {
                 .{ .name = "quickdevice", .module = qdev_mod },
                 .{ .name = "quickpack_lookup", .module = qpl_mod },
                 .{ .name = "quickterm", .module = quickterm_mod },
+                .{ .name = "qsyaml", .module = core.qsyaml },
             },
         });
         const qs_serve_tests = addQsTest(b, "quickserve-test", qs_serve_test_mod, filters);
@@ -3447,6 +3454,7 @@ pub fn build(b: *std.Build) void {
                 .{ .name = "quickdevice", .module = qdev_mod },
                 .{ .name = "quickpack_lookup", .module = qpl_mod },
                 .{ .name = "quickterm", .module = quickterm_mod },
+                .{ .name = "qsyaml", .module = core.qsyaml },
             },
         });
         const qs_serve_tsan_tests = addQsTest(b, "quickserve-tsan-test", qs_serve_tsan_test_mod, filters);
@@ -3740,6 +3748,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "quickgroup_common_smoke_msl", .module = core_host.quickgroup_common_smoke_msl },
             .{ .name = "metal_verify_record", .module = core_host.metal_verify_record },
             .{ .name = "math_mode_args", .module = kg_mm_args_host_mod },
+            .{ .name = "qsyaml", .module = core_host.qsyaml },
         },
     });
     kg_val_cli_mod.addOptions("kg_val_opts", kg_val_opts);
@@ -3759,6 +3768,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "quickgroup_common_smoke_msl", .module = core.quickgroup_common_smoke_msl },
             .{ .name = "metal_verify_record", .module = core.metal_verify_record },
             .{ .name = "math_mode_args", .module = kg_mm_args_mod },
+            .{ .name = "qsyaml", .module = core.qsyaml },
         },
     });
     kg_common_mod.addAnonymousImport("qs_smoke_sm86.ptx", .{ .root_source_file = kg_ptx_out });
@@ -3848,6 +3858,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "quickgroup_common_header", .module = kg_hdr_host_mod },
             .{ .name = "quickgroup_common_smoke_msl", .module = core_host.quickgroup_common_smoke_msl },
             .{ .name = "metal_verify_record", .module = core_host.metal_verify_record },
+            .{ .name = "qsyaml", .module = core_host.qsyaml },
         },
     });
     kg_common_host_mod.addAnonymousImport("qs_smoke_sm86.ptx", .{ .root_source_file = kg_ptx_out });
@@ -5673,6 +5684,7 @@ pub fn build(b: *std.Build) void {
                 .optimize = optimize,
                 .imports = &.{
                     .{ .name = "fsopen", .module = fsopen_mod },
+                    .{ .name = "qsyaml", .module = core.qsyaml },
                     .{ .name = "quickformats", .module = core.quickformats },
                     .{ .name = "mlx_serve_text", .module = ext_stub },
                 },
