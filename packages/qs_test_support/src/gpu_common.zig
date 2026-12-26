@@ -519,3 +519,95 @@ test "classifyFp32SubnormalProbe accepts pure ftz/ieee and fails closed on mixed
     try std.testing.expect(argmaxBetterForMode(0.0, 1, neg_sub, 0, .ieee_subnormals));
     try std.testing.expect(argmaxBetterForMode(std.math.nan(f32), 1, pos_sub, 0, .ieee_subnormals));
 }
+
+/// Round-to-nearest-even matching Metal `rint(float)`.
+inline fn rintF32(v: f32) f32 {
+    const f = @floor(v);
+    const d = v - f;
+    if (d > 0.5) return f + 1.0;
+    if (d < 0.5) return f;
+    return if (@mod(f, 2.0) != 0.0) f + 1.0 else f;
+}
+
+/// Fast SIMD host Q4-G64 reference + analytical per-element Higham/quantization floors.
+/// - `quantize_int8 = false`: BF16-activation Q4-G64 (`qmm_nax_staged` stages dequantized weights in BF16,
+///   so weight rounding contributes ≤ `BF16_1ULP_REL · Σ|x·w|` and accumulation adds `2·γ_K · Σ|x·w|`).
+/// - `quantize_int8 = true`: group-64 symmetric INT8 activation quantization matching
+///   `qs_q4_g64_mlx_quantize_rows_bf16` (`rint(v * (127 / amax))`); fast-math reciprocal tie-breaks
+///   contribute at most 1 INT8 LSB (`(1/127) · Σ|x·w|`) plus `2·γ_K · Σ|x·w|`.
+pub fn hostRefQ4G64(
+    allocator: std.mem.Allocator,
+    x_bf16: []const u16,
+    w_q: []const u32,
+    scales: []const u16,
+    biases: []const u16,
+    out: []u16,
+    floors: []f32,
+    M: usize,
+    N: usize,
+    K: usize,
+    quantize_int8: bool,
+) !void {
+    @setRuntimeSafety(false);
+    const ng64 = K / 64;
+    const k_words = K / 8;
+    const Vec8 = @Vector(8, f32);
+    const floor_coeff: f64 = 2.0 * @as(f64, test_operands.fp32Gamma(K)) +
+        (if (quantize_int8) (1.0 / 127.0) else @as(f64, test_operands.BF16_1ULP_REL));
+
+    const x_f = try allocator.alloc(f32, M * K);
+    defer allocator.free(x_f);
+    for (0..M) |m| {
+        const x_row_in = x_bf16[m * K ..][0..K];
+        const x_row_out = x_f[m * K ..][0..K];
+        if (!quantize_int8) {
+            for (0..K) |k| x_row_out[k] = qs.bf16ToF32(x_row_in[k]);
+        } else {
+            for (0..ng64) |g| {
+                const base = g * 64;
+                var amax: f32 = 0.0;
+                for (0..64) |j| {
+                    const av = @abs(qs.bf16ToF32(x_row_in[base + j]));
+                    if (av > amax) amax = av;
+                }
+                const inv: f32 = if (amax > 0.0) 127.0 / amax else 0.0;
+                const deq_s: f32 = if (amax > 0.0) amax / 127.0 else 0.0;
+                for (0..64) |j| {
+                    const qv = rintF32(qs.bf16ToF32(x_row_in[base + j]) * inv);
+                    x_row_out[base + j] = qv * deq_s;
+                }
+            }
+        }
+    }
+
+    const w_row = try allocator.alloc(f32, K);
+    defer allocator.free(w_row);
+    for (0..N) |n| {
+        for (0..ng64) |g| {
+            const s_val = qs.bf16ToF32(scales[n * ng64 + g]);
+            const b_val = qs.bf16ToF32(biases[n * ng64 + g]);
+            const base_k = g * 64;
+            for (0..8) |w_off| {
+                const word = w_q[n * k_words + g * 8 + w_off];
+                inline for (0..8) |nib_i| {
+                    const q: f32 = @floatFromInt((word >> @as(u5, @intCast(nib_i * 4))) & 0xF);
+                    w_row[base_k + w_off * 8 + nib_i] = q * s_val + b_val;
+                }
+            }
+        }
+        for (0..M) |m| {
+            const xr = x_f[m * K ..][0..K];
+            var v_acc: Vec8 = @splat(0.0);
+            var v_abs: Vec8 = @splat(0.0);
+            var k: usize = 0;
+            while (k < K) : (k += 8) {
+                const xv: Vec8 = xr[k..][0..8].*;
+                const wv: Vec8 = w_row[k..][0..8].*;
+                v_acc = @mulAdd(Vec8, xv, wv, v_acc);
+                v_abs += @abs(xv * wv);
+            }
+            out[m * N + n] = qs.f32ToBf16(@reduce(.Add, v_acc));
+            floors[m * N + n] = @floatCast(floor_coeff * @as(f64, @reduce(.Add, v_abs)));
+        }
+    }
+}

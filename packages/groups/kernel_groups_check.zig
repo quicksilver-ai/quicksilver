@@ -18,6 +18,7 @@
 //!   - R4: Every `quickpack.yaml` `dependencies:` covers cross-package `@import`, `.cpp_header`
 //!         / composable header references (resolved via `KERNEL_UNITS`), and C/C++/MSL `#include`
 //!         references, is acyclic, and has zero stale waivers or allowlist entries (#905).
+//!         An `@import` that only a test uses (a `test` block, or a test file) needs no entry.
 //!   - R5: Quicksilver-owned kernels under `packages/groups/` must not call hardware
 //!         `sin`/`cos`/`sincos`/`sinpi`/`cospi`/`exp2` directly; they must use `qs_rope_math.h`
 //!         (#1123). Checked over the C/C++ line-spliced, comment-stripped, `#define`-aware token
@@ -841,6 +842,7 @@ pub fn scanZigSource(
     const tree = &parsed.tree;
 
     const n_toks = tree.tokens.len;
+    const file_is_test = pkg_deps.isTestRelPath(rel_file);
 
     var ti: usize = 0;
     while (ti < n_toks) : (ti += 1) {
@@ -851,9 +853,9 @@ pub fn scanZigSource(
             switch (resolveZigImportPackage(packages, kernel_groups, pkg.dir_name, mod_name, allowlist, hits)) {
                 .ignore => {},
                 // Match package_deps_check A1's asymmetric test-ness rule: unknown imports still
-                // fail closed inside `test { ... }`, while known test-only leaves without a
-                // quickpack.yaml (e.g. `qsgate` for EP-1-groups) do not require a manifest dep.
-                .package => |target_pkg| if (!parsed.inTest(ti)) {
+                // fail closed inside `test { ... }` and in a test file, while known
+                // test-only leaves (e.g. `qsgate` for EP-1-groups) do not require a manifest dep.
+                .package => |target_pkg| if (!file_is_test and !parsed.inTest(ti)) {
                     try pkg.addRef(a, target_pkg, .zig_import, rel_file, mod_name);
                 },
                 .unknown => {
@@ -3923,6 +3925,15 @@ test "kernel-groups-check: R4 enforces KERNEL_UNITS header ownership, qs_fusion_
                 \\test "bad-in-test" { _ = @import("unknown_test_mod"); }
             , cfg, null),
         );
+        // The same holds for every import of a file under `test/`.
+        const at_top = "const fg = @import(\"qs_fusion_generated\");\n";
+        try scanZigSource(a, &pkgs_t, &FIXTURE_GROUPS, &pkgs_t[1], "packages/groups/formats/test/gpu/formats.zig", at_top, cfg, null);
+        try validatePackages(a, &pkgs_t, &.{}, true);
+        try std.testing.expectError(error.UnknownZigImport, scanZigSource(a, &pkgs_t, &FIXTURE_GROUPS, &pkgs_t[1], "packages/groups/formats/test/gpu/formats.zig",
+            \\const u = @import("unknown_test_mod");
+        , cfg, null));
+        try scanZigSource(a, &pkgs_t, &FIXTURE_GROUPS, &pkgs_t[1], "packages/groups/formats/src/root.zig", at_top, cfg, null);
+        try std.testing.expectError(error.MissingManifestDependency, validatePackages(a, &pkgs_t, &.{}, true));
     }
 
     // 3. `.cpp_header` resolves via `KERNEL_UNITS` (rejects unlisted header or wrong group prefix).

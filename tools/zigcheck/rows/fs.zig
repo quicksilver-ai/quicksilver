@@ -1327,17 +1327,17 @@ pub const rows = [_]Row{
                 .remover = "none: audited typed source",
             },
             .{
-                .site = .{ .path = "packages/quicktok/src/root.zig", .decl = "Tokenizer.openModelDir" },
+                .site = .{ .path = "packages/quicktok/src/root.zig", .decl = "ModelDir.open" },
                 .name = "typed",
                 .count = 1,
-                .reason = "caller-supplied model directory anchor for tokenizer.json",
+                .reason = "caller-supplied model directory anchor for the tokenizer, the chat templates and the special tokens",
                 .remover = "none: audited typed source",
             },
             .{
-                .site = .{ .path = "packages/quicktok/src/root.zig", .decl = "Tokenizer.openModelDir" },
+                .site = .{ .path = "packages/quicktok/src/root.zig", .decl = "ModelDir.fillSpecialTokens" },
                 .name = "entry",
                 .count = 1,
-                .reason = "single-component tokenizer.json inside model directory (supports HF Hub snapshot blob symlinks)",
+                .reason = "whether a single-component tokenizer.json exists inside model directory",
                 .remover = "none: audited entry source",
             },
             .{
@@ -1350,15 +1350,8 @@ pub const rows = [_]Row{
             .{
                 .site = .{ .path = "packages/quicktok/src/root.zig", .decl = "Template.openFileForModelDir" },
                 .name = "typed",
-                .count = 2,
-                .reason = "caller-supplied --chat-template file and model directory anchor for special tokens (allowlist-verified at load)",
-                .remover = "none: audited typed source",
-            },
-            .{
-                .site = .{ .path = "packages/quicktok/src/root.zig", .decl = "Template.openModelDir" },
-                .name = "typed",
                 .count = 1,
-                .reason = "caller-supplied model directory anchor for chat template and tokenizer config",
+                .reason = "caller-supplied --chat-template file (allowlist-verified at load)",
                 .remover = "none: audited typed source",
             },
             .{
@@ -1372,7 +1365,7 @@ pub const rows = [_]Row{
                 .site = .{ .path = "packages/quicktok/src/root.zig", .decl = "readOptionalEntry" },
                 .name = "entry",
                 .count = 1,
-                .reason = "single-component chat_template.jinja / tokenizer_config.json / special_tokens_map.json inside model directory (supports HF Hub snapshot blob symlinks)",
+                .reason = "single-component tokenizer.json / chat_template.jinja / tokenizer_config.json / special_tokens_map.json inside model directory (supports HF Hub snapshot blob symlinks)",
                 .remover = "none: audited entry source",
             },
             .{

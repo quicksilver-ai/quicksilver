@@ -1,8 +1,9 @@
 //! Live Apple Silicon Metal + Metal 4.0 NAX GPU verification suite for Quicksilver.
 //! Run ONLY on Apple Silicon GPU target hosts (e.g., `qualification-host-1`).
 //!
-//! New tests go in the matching src/gpu_tests/<area>.zig file, or in packages/quickmlx/test/gpu/<area>.zig for the
-//! `mlx_*` functions. Shared helpers live in packages/qs_test_support.
+//! New tests go in the matching src/gpu_tests/<area>.zig file, in packages/quickmlx/test/gpu/<area>.zig for the `mlx_*`
+//! functions, or in packages/groups/<group>/test/gpu/<area>.zig for the kernels of a group. Shared helpers live in
+//! packages/qs_test_support.
 //!
 //! This root is at the top of the repository because a Zig test binary runs only the tests of its root module, and a
 //! module can import files only from its own folder down.
@@ -23,15 +24,20 @@ comptime {
     _ = @import("src/gpu_tests/llm_ext.zig");
     _ = @import("src/gpu_tests/llm_native.zig");
     _ = @import("src/gpu_tests/residency.zig");
+    _ = @import("packages/groups/common/test/gpu/smoke.zig");
+    _ = @import("packages/groups/formats/test/gpu/formats.zig");
+    _ = @import("packages/groups/llm/test/gpu/argmax_partials.zig");
+    _ = @import("packages/groups/nax/test/gpu/nax.zig");
+    _ = @import("packages/groups/fusion/test/gpu/standalone.zig");
     _ = @import("src/gpu_tests/kernels.zig");
-    _ = @import("src/gpu_tests/fusion.zig");
+    _ = @import("packages/groups/fusion/test/gpu/fusion.zig");
     _ = @import("packages/quickmlx/test/gpu/fusion_mlx.zig");
     _ = @import("packages/quickmlx/test/gpu/mlx_compile.zig");
-    _ = @import("src/gpu_tests/fusion_nax_bf16.zig");
-    _ = @import("src/gpu_tests/fusion_nax_int8.zig");
-    _ = @import("src/gpu_tests/fusion_x.zig");
+    _ = @import("packages/groups/nax_bf16/test/gpu/fusion_nax_bf16.zig");
+    _ = @import("packages/groups/nax_int8/test/gpu/fusion_nax_int8.zig");
+    _ = @import("packages/groups/fusion/test/gpu/fusion_x.zig");
     _ = @import("packages/quickmlx/test/gpu/codec_edge_red.zig");
-    _ = @import("src/gpu_tests/owners.zig");
+    _ = @import("packages/groups/common/test/gpu/owners.zig");
     _ = @import("packages/quickmlx/test/gpu/mxfp.zig");
     _ = @import("packages/quickmlx/test/gpu/nax_mxfp_codecs_parity.zig");
     _ = @import("src/gpu_tests/ops_matmul_mlx_parity.zig");
