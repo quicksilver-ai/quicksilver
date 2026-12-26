@@ -20,6 +20,7 @@ Single planner for `ci-plan`:
    - Fail-closed: any unknown path, any unmapped kernel file, any changed kernel whose
      family has no mapped parity rows, any edit to core runtime/encoder/ABI/harness/CI
      plumbing, or any hub-file hunk outside a recognized op declaration falls back to `full`.
+3. `linux_set` and the `run_linux_*` flags: how much of the Linux set a pull request runs (`linux_set_for`).
 """
 
 from __future__ import annotations
@@ -1781,6 +1782,24 @@ def _plan_linux_jobs(files: list[str]) -> tuple[bool, bool, bool, bool, str]:
     return qpk, fsopen, tsan, mg1, f"linux PR jobs: {','.join(active) if active else 'static-only'}"
 
 
+FULL_LINUX_LABEL = "full-linux"
+
+
+def linux_set_for(base_ref: str, draft: str, labels: list[str]) -> str:
+    """How much of the Linux set a pull request runs. Only the base branch can make it less than `complete`, never a label.
+
+    complete  into main, a merge batch included, or anything unclear: every Linux job
+    labeled   into batch/**, with the label full-linux, which asks for the merge: by changed paths, without the release dry run
+    quick     into batch/**, still in review: the same without the TSan, Quickpack project and MG-1 jobs
+    draft     a draft into batch/**: only the fast gate
+    """
+    if not base_ref.startswith("batch/") or draft not in ("true", "false"):
+        return "complete"
+    if draft == "true":
+        return "draft"
+    return "labeled" if FULL_LINUX_LABEL in labels else "quick"
+
+
 def decide(
     repo: pathlib.Path,
     event: str,
@@ -1792,6 +1811,7 @@ def decide(
     already_tested: bool = False,
     already_tested_reason: str = "",
     mac_ci: str = "",
+    linux_set: str = "complete",
 ) -> dict[str, object]:
     skip = bool(event == "schedule" and already_tested)
     run_linux_qpk = run_linux_fsopen = run_linux_tsan = run_linux_mg1 = False
@@ -1844,6 +1864,21 @@ def decide(
             )
             run_linux_qpk, run_linux_fsopen, run_linux_tsan, run_linux_mg1, linux_reason = _plan_linux_jobs(files)
 
+    run_linux_projects = run_linux_release = run_linux_qpk
+    if event == "pull_request" and run_builds:
+        linux_reason += f"; Linux set: {linux_set}"
+        if linux_set == "complete":
+            run_linux_qpk = run_linux_fsopen = run_linux_tsan = run_linux_mg1 = run_linux_projects = run_linux_release = True
+        elif linux_set == "labeled":
+            run_linux_release = False
+        elif linux_set == "quick":
+            run_linux_tsan = run_linux_mg1 = run_linux_projects = run_linux_release = False
+        elif linux_set == "draft":
+            run_builds, reason = False, "draft -> only the fast gate"
+            run_linux_qpk = run_linux_fsopen = run_linux_tsan = run_linux_mg1 = run_linux_projects = run_linux_release = False
+        else:
+            raise ValueError(f"unknown Linux set {linux_set!r}")
+
     # The Mac tests run on our own Macs and report the commit status `quicksilver/mac-tests`. GitHub starts them only while the
     # repository variable MAC_CI is `on`, and never for a pull request.
     run_macos = run_builds and event != "pull_request" and mac_ci == "on"
@@ -1861,6 +1896,9 @@ def decide(
         "run_linux_fsopen": "true" if run_linux_fsopen else "false",
         "run_linux_tsan": "true" if run_linux_tsan else "false",
         "run_linux_mg1": "true" if run_linux_mg1 else "false",
+        "run_linux_projects": "true" if run_linux_projects else "false",
+        "run_linux_release": "true" if run_linux_release else "false",
+        "linux_set": linux_set,
     }
     return {
         "event": event,
@@ -1877,6 +1915,9 @@ def decide(
         "run_linux_fsopen": run_linux_fsopen,
         "run_linux_tsan": run_linux_tsan,
         "run_linux_mg1": run_linux_mg1,
+        "run_linux_projects": run_linux_projects,
+        "run_linux_release": run_linux_release,
+        "linux_set": linux_set,
         "reason": reason,
         "scope_reason": scope_reason,
         "linux_reason": linux_reason,
@@ -1895,6 +1936,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--api-url", default=os.environ.get("GITHUB_API_URL", "https://api.github.com"))
     ap.add_argument("--check-schedule", action="store_true", help="Skip a scheduled run if an earlier one passed on this commit.")
     ap.add_argument("--mac-ci", default="", help="Repository variable MAC_CI. Only `on` lets GitHub start Mac jobs.")
+    ap.add_argument("--base-ref", default="", help="Branch that the pull request goes into. Without it the whole Linux set runs.")
+    ap.add_argument("--draft", default="", help="true or false, as in the pull request event.")
+    ap.add_argument("--labels", default="[]", help="Names of the pull request's labels, as a JSON list.")
     ap.add_argument("--changed-files-stdin", action="store_true")
     ap.add_argument("--github-output", default="")
     ap.add_argument("--json", action="store_true")
@@ -1914,6 +1958,9 @@ def main(argv: list[str] | None = None) -> int:
             unchanged, unchanged_reason = scheduled_run_is_unchanged(
                 args.repo, args.repo_name, args.api_url, os.environ.get("GITHUB_TOKEN", ""), args.ref
             )
+        labels = json.loads(args.labels or "null") or []
+        if not isinstance(labels, list):
+            raise ValueError("--labels is not a JSON list")
         plan = decide(
             args.repo,
             args.event,
@@ -1924,6 +1971,7 @@ def main(argv: list[str] | None = None) -> int:
             already_tested=unchanged,
             already_tested_reason=unchanged_reason,
             mac_ci=args.mac_ci,
+            linux_set=linux_set_for(args.base_ref, args.draft, labels) if args.event == "pull_request" else "complete",
         )
     except (ValueError, RuntimeError) as exc:
         sys.stderr.write(f"ci-path-router: ERROR: {exc}\n")
