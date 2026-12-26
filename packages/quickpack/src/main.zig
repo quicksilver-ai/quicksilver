@@ -3339,6 +3339,14 @@ fn cmdPublish(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
         return error.InvalidArgs;
     }
     if (extra_assets.len > 0 and (check_only or tag_only)) {
+        const remote_slug = try publish_release.resolveRemoteRepoSlugAlloc(
+            allocator,
+            io,
+            wt.top,
+            remote,
+            ctx.cli_env.toolEnv(),
+        );
+        defer if (remote_slug) |s| allocator.free(s);
         try publish_release.validatePublishExtraAssets(
             allocator,
             io,
@@ -3346,6 +3354,8 @@ fn cmdPublish(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
             packages.items[0].version,
             packages.items[0].package_kind,
             packages.items[0].tag_prefix,
+            inspect_root,
+            remote_slug,
             stage_dir,
             extra_assets,
             ctx.cli_env.toolEnv(),

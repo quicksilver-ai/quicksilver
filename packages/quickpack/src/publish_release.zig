@@ -1943,6 +1943,8 @@ fn stageAndValidateExtraAssets(
     expected_pkg_version: []const u8,
     expected_pkg_kind: ?manifest.DepKind,
     expected_tag_prefix: ?[]const u8,
+    repo_root_tree: ?[]const u8,
+    remote_repo_slug: ?[]const u8,
     dist_dir_path: []const u8,
     dist_dir_fd: fsopen.Fd,
     stage_dir: []const u8,
@@ -2123,6 +2125,39 @@ fn stageAndValidateExtraAssets(
                 else => error.InvalidAsset,
             };
 
+            // B2 (#1784 PR B): single-owner ready-built dependency validation using the real
+            // parsed manifest (`pkg_m`). Any non-`source_only` dependency that end users cannot
+            // resolve (path/unpinned input or same-repo sibling with `publish: false`) is refused.
+            for (pkg_m.deps.items) |*dep| {
+                if (dep.source_only) continue;
+                if (fetcher.releaseInputError(a, dep)) |why| {
+                    std.debug.print(
+                        "qpk publish: prebuilt archive '{s}' declares non-source_only dependency '{s}' that end users cannot resolve ({s}); mark '{s}' with `source_only: true` or replace it with a published dependency\n",
+                        .{ base, dep.name, why, dep.name },
+                    );
+                    return error.InvalidAsset;
+                }
+                if (dep.source == .github and repo_root_tree != null and remote_repo_slug != null and
+                    dep.repo != null and dep.subdir != null and
+                    std.ascii.eqlIgnoreCase(dep.repo.?, remote_repo_slug.?))
+                {
+                    var odb_root = try openTypedDir(a, repo_root_tree.?, false);
+                    defer odb_root.close();
+                    var sib_ident_opt = parseManifestIdentity(a, odb_root.fd, dep.subdir.?, true) catch |err| return switch (err) {
+                        error.OutOfMemory => error.OutOfMemory,
+                        else => error.InvalidAsset,
+                    };
+                    defer if (sib_ident_opt) |*si| si.deinit(a);
+                    if (sib_ident_opt == null or !sib_ident_opt.?.publishable) {
+                        std.debug.print(
+                            "qpk publish: prebuilt archive '{s}' declares same-repo dependency '{s}' ({s}) which is not published (publish: false); mark '{s}' with `source_only: true` in quickpack.yaml or publish it first\n",
+                            .{ base, dep.name, dep.subdir.?, dep.name },
+                        );
+                        return error.InvalidAsset;
+                    }
+                }
+            }
+
             const base_dup = try a.dupe(u8, base);
             errdefer a.free(base_dup);
             try assets.append(a, .{
@@ -2218,6 +2253,8 @@ pub fn validatePublishExtraAssets(
     expected_pkg_version: []const u8,
     expected_pkg_kind: ?manifest.DepKind,
     expected_tag_prefix: ?[]const u8,
+    repo_root_tree: ?[]const u8,
+    remote_repo_slug: ?[]const u8,
     stage_dir: []const u8,
     extra_assets: []const []const u8,
     tool_env: tools.EnvLookup,
@@ -2241,6 +2278,8 @@ pub fn validatePublishExtraAssets(
         expected_pkg_version,
         expected_pkg_kind,
         expected_tag_prefix,
+        repo_root_tree,
+        remote_repo_slug,
         dist_dir_path,
         dist_dir.fd,
         stage_dir,
@@ -2359,6 +2398,8 @@ pub fn publishPackageRelease(
         plan.version,
         plan.package_kind,
         plan.tag_prefix,
+        plan.repo_root_tree,
+        remote_repo_slug,
         dist_dir_path,
         dist_dir.fd,
         opts.stage_dir,
@@ -3451,11 +3492,11 @@ test "error-path: parsePrebuiltMetaJsonAlloc, validatePrebuiltAssetFilename, che
     const bad_extras = [_][]const u8{tgz_abs};
     try std.testing.expectError(
         error.InvalidAsset,
-        validatePublishExtraAssets(a, io, "demo", "0.1.0", null, null, stage_abs, &bad_extras, .{ .path_override = "/usr/bin:/bin" }),
+        validatePublishExtraAssets(a, io, "demo", "0.1.0", null, null, null, null, stage_abs, &bad_extras, .{ .path_override = "/usr/bin:/bin" }),
     );
 
     // Empty extra_assets passes validatePublishExtraAssets cleanly.
-    try validatePublishExtraAssets(a, io, "demo", "0.1.0", null, null, "/tmp", &.{}, .{});
+    try validatePublishExtraAssets(a, io, "demo", "0.1.0", null, null, null, null, "/tmp", &.{}, .{});
 
     const runs = try qsgate.run(struct {
         fn body(alloc: Allocator, io_arg: std.Io, sha: *const [64]u8, dj: []const AssetSpec, ef: []const []const u8) !void {
@@ -3463,7 +3504,7 @@ test "error-path: parsePrebuiltMetaJsonAlloc, validatePrebuiltAssetFilename, che
             pm.deinit(alloc);
             try validatePrebuiltAssetFilename(alloc, "quickmetal-0.1.0-darwin-arm64-metal.tar.gz", "quickmetal", "0.1.0", null, "macos", "arm64", "metal", ef);
             try checkNoOverlappingPrebuilts(dj);
-            try validatePublishExtraAssets(alloc, io_arg, "demo", "0.1.0", null, null, "/tmp", &.{}, .{});
+            try validatePublishExtraAssets(alloc, io_arg, "demo", "0.1.0", null, null, null, null, "/tmp", &.{}, .{});
         }
     }.body, .{ io, &dummy_sha, &disjoint, empty_fams });
     try std.testing.expect(runs >= 2);
