@@ -5,7 +5,6 @@
 Scope:
   packages/groups/*/kernels/**, packages/groups/*/include/** (except qs_kernel.h),
   src/metal/**, src/cuda/**.
-  - E1 (packages/groups/qwen4/reference/**) is out of scope.
   - E2 (MLX-verbatim files that do not include qs_kernel.h) are pinned by SHA-256 hash.
 
 Checks (name bans only — no formula-text or literal bans):
@@ -14,9 +13,8 @@ Checks (name bans only — no formula-text or literal bans):
      outside qs_kernel.h whose normalized name contains an enabled family substring fail.
      Kernel entries (`kernel`, `QS_KERNEL`, `__global__`) are exempt by attribute ONLY when
      their body calls a `qs_kernel.h` owner of that family (Design Section 7).
-  3. Policy check: calls to `*_turbonax` are permitted only in files that cite an
-     active CTRL ID parsed from `packages/groups/qwen4/reference/CTRL_FIDELITY.tsv`
-     (the strongest check the TSV schema supports until a CTRL-ID-to-kernel/file map exists).
+  3. Policy check: calls to `*_turbonax` are permitted only in explicitly allowlisted
+     shared headers (`TURBONAX_ALLOWED_FILES`).
 """
 from __future__ import annotations
 
@@ -33,8 +31,12 @@ OWNER_HEADER = "packages/groups/common/include/qs_kernel.h"
 SIBLING_OWNER_FAMILY_EXEMPTIONS: dict[str, frozenset[str]] = {
     "packages/groups/common/include/qs_rope_math.h": frozenset({"to_bf16"}),
 }
-CTRL_FIDELITY_PATH = "packages/groups/qwen4/reference/CTRL_FIDELITY.tsv"
-E1_PREFIX = "packages/groups/qwen4/reference/"
+# Explicit allowlist of kept shared KGDAG headers permitted to call `*_turbonax`
+# owners (`drf04_hooks.qkh.hpp` shared with turbonax, `fwht256_core.qkh.hpp` for X1 smoke test).
+TURBONAX_ALLOWED_FILES: frozenset[str] = frozenset({
+    "packages/groups/fusion/kernels/drf04_hooks.qkh.hpp",
+    "packages/groups/fusion/kernels/fwht256_core.qkh.hpp",
+})
 
 # E2: MLX-verbatim files that do not include qs_kernel.h, pinned by SHA-256.
 # Pin update (#1555): comment-only Apple Inc. MIT attribution headers added/standardized
@@ -163,8 +165,6 @@ def collect_scope_files(repo_root: pathlib.Path, e2_set: set[str]) -> list[str]:
             rel = p.relative_to(repo_root).as_posix()
             if rel == OWNER_HEADER:
                 continue
-            if rel.startswith(E1_PREFIX):
-                continue
             if rel in e2_set:
                 continue
             # Owner probe kernel is test-only scaffolding beside qs_smoke_kernel.qk.hpp.
@@ -218,24 +218,6 @@ def find_definitions(src: str) -> list[tuple[int, str, str]]:
     return defs
 
 
-def load_ctrl_fidelity_ids(repo_root: pathlib.Path) -> set[str]:
-    """Parse active CTRL IDs (e.g. `EPI-01`, `DRF-04`, `MOE-02`, `SMP-05`) from CTRL_FIDELITY.tsv."""
-    tsv = repo_root / CTRL_FIDELITY_PATH
-    if not tsv.is_file():
-        return set()
-    ids: set[str] = set()
-    for i, raw in enumerate(tsv.read_text(encoding="utf-8").splitlines()):
-        line = raw.strip()
-        if not line or line.startswith("#") or (i == 0 and line.startswith("family\t")):
-            continue
-        cols = line.split("\t")
-        if len(cols) >= 2 and "/" in cols[1]:
-            ctrl_id = cols[1].split("/", 1)[0].strip()
-            if ctrl_id:
-                ids.add(ctrl_id)
-    return ids
-
-
 def find_kernel_entries(src: str) -> list[tuple[int, str, str]]:
     """Return list of (1-based line, name, body) for `kernel` / `QS_KERNEL` / `__global__` entries."""
     clean = strip_comments(src)
@@ -278,7 +260,7 @@ def check_repo(
     enabled_families: tuple[str, ...] = ENABLED_FAMILIES,
     e2_hashes: dict[str, str] = E2_PINNED_HASHES,
     check_e2: bool = True,
-    require_ctrl_tsv: bool = True,
+    turbonax_allowed_files: frozenset[str] = TURBONAX_ALLOWED_FILES,
 ) -> list[str]:
     errors: list[str] = []
 
@@ -291,15 +273,6 @@ def check_repo(
             got_sha = hashlib.sha256(fpath.read_bytes()).hexdigest()
             if got_sha != want_sha:
                 errors.append(f"E2-HASH: {rel}: got {got_sha}, pinned {want_sha}")
-
-    ctrl_ids = load_ctrl_fidelity_ids(repo_root)
-    if require_ctrl_tsv and not ctrl_ids:
-        errors.append(f"CTRL-TSV-MISSING: {CTRL_FIDELITY_PATH} missing or contains 0 CTRL IDs")
-    ctrl_id_re = (
-        re.compile(r"\b(" + "|".join(re.escape(cid) for cid in sorted(ctrl_ids)) + r")\b")
-        if ctrl_ids
-        else None
-    )
 
     scope_files = collect_scope_files(repo_root, set(e2_hashes.keys()))
     for rel in scope_files:
@@ -331,13 +304,11 @@ def check_repo(
                             f"family '{fam}' but does not call any {OWNER_HEADER} owner {owners}"
                         )
 
-        has_ctrl_ref = bool(ctrl_id_re and ctrl_id_re.search(text))
-        if not has_ctrl_ref:
+        if rel not in turbonax_allowed_files:
             for m in TURBONAX_CALL_RE.finditer(clean):
                 line = clean.count("\n", 0, m.start()) + 1
                 errors.append(
-                    f"POLICY-TURBONAX: {rel}:{line}: call to '{m.group(1)}' in file without an active "
-                    f"CTRL_FIDELITY.tsv ID reference"
+                    f"POLICY-TURBONAX: {rel}:{line}: call to '{m.group(1)}' in non-allowlisted file"
                 )
 
     return errors

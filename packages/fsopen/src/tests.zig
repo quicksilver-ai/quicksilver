@@ -1579,3 +1579,127 @@ test "fsopen: minherit failure is reported once and does not stop mapAnonymous o
         try std.testing.expectEqual(@as(usize, 1), e2e_warn.warn_count.load(.acquire));
     }
 }
+
+test "isUnwritableFs, createAndOpenDirAt existing dir, and openAndLockAt AccessDenied fail-closed (#1628)" {
+    // 1. isUnwritableFs / classifyUnwritableFs / classifyStorageResult match ONLY ReadOnlyFs and NoSpace;
+    //    AccessDenied is NEVER classified as an unwritable filesystem.
+    try std.testing.expect(fsopen.isUnwritableFs(fsopen.Error.ReadOnlyFs));
+    try std.testing.expect(fsopen.isUnwritableFs(fsopen.Error.NoSpace));
+    try std.testing.expect(!fsopen.isUnwritableFs(fsopen.Error.AccessDenied));
+    try std.testing.expect(!fsopen.isUnwritableFs(fsopen.Error.Io));
+    try std.testing.expect(!fsopen.isUnwritableFs(fsopen.Error.NotFound));
+    try std.testing.expect(!fsopen.isUnwritableFs(fsopen.Error.OutOfMemory));
+    try std.testing.expectEqual(@as(?fsopen.StorageBlock, .read_only), fsopen.classifyUnwritableFs(fsopen.Error.ReadOnlyFs));
+    try std.testing.expectEqual(@as(?fsopen.StorageBlock, .no_space), fsopen.classifyUnwritableFs(fsopen.Error.NoSpace));
+    try std.testing.expectEqual(@as(?fsopen.StorageBlock, null), fsopen.classifyUnwritableFs(fsopen.Error.AccessDenied));
+    try std.testing.expectEqual(fsopen.StorageOutcome(u8){ .blocked = .read_only }, try fsopen.classifyStorageResult(u8, fsopen.Error.ReadOnlyFs));
+    try std.testing.expectEqual(fsopen.StorageOutcome(u8){ .blocked = .no_space }, try fsopen.classifyStorageResult(u8, fsopen.Error.NoSpace));
+    try std.testing.expectEqual(fsopen.StorageOutcome(u8){ .ok = 7 }, try fsopen.classifyStorageResult(u8, @as(fsopen.Error!u8, 7)));
+    try std.testing.expectError(fsopen.Error.AccessDenied, fsopen.classifyStorageResult(u8, fsopen.Error.AccessDenied));
+
+    // 2. createAndOpenDirAt opens an already-existing dir and rejects a regular file or symlink.
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root_rel = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer a.free(root_rel);
+    var root_dir = try fsopen.openDir(a, fsopen.CWD, root_rel, .{ .source = .typed, .max_bytes = 0 });
+    defer root_dir.close();
+
+    var d1 = try fsopen.createAndOpenDirAt(a, root_dir.fd, "sub", 0o700);
+    d1.close();
+    var d2 = try fsopen.createAndOpenDirAt(a, root_dir.fd, "sub", 0o700);
+    d2.close();
+    try fsopen.replaceFile(a, root_dir.fd, "reg", "hi", .{ .source = .project, .max_bytes = 0 });
+    try std.testing.expectError(fsopen.Error.NotDir, fsopen.createAndOpenDirAt(a, root_dir.fd, "reg", 0o700));
+    try fsopen.createSymlinkAtZ(root_dir.fd, "sub", "sym-sub");
+    try std.testing.expectError(fsopen.Error.IsSymlink, fsopen.createAndOpenDirAt(a, root_dir.fd, "sym-sub", 0o700));
+
+    // 3. openAndLockAt(.shared) MUST fail closed with AccessDenied when .lock is mode 0000
+    //    (unlocked shared open is permitted ONLY on EROFS, never EACCES).
+    if (std.c.geteuid() != 0) {
+        var lk = (try fsopen.openAndLockAt(a, root_dir.fd, ".lock", .exclusive)).?;
+        lk.release();
+        const rc = std.c.fchmodat(root_dir.fd, ".lock", 0o000, 0);
+        try std.testing.expectEqual(@as(c_int, 0), rc);
+        defer _ = std.c.fchmodat(root_dir.fd, ".lock", 0o600, 0);
+        try std.testing.expectError(fsopen.Error.AccessDenied, fsopen.openAndLockAt(a, root_dir.fd, ".lock", .shared));
+    }
+}
+
+test "fsopen: appendChunks creates 0600 regular file, appends across truncation, refuses symlink/dir" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmpRoot(a, &tmp);
+    defer a.free(root);
+
+    const dump_path = try std.fmt.allocPrint(a, "{s}/logits.bin", .{root});
+    defer a.free(dump_path);
+
+    const policy: fsopen.Policy = .{ .source = .output, .max_bytes = 0 };
+    try fsopen.appendChunks(a, fsopen.CWD, dump_path, &.{ "abc", "def" }, 0o600, policy);
+
+    var dir = try fsopen.openDir(a, fsopen.CWD, root, .{ .source = .typed, .max_bytes = 0 });
+    defer dir.close();
+    const st = try fsopen.statNoFollow(a, dir.fd, "logits.bin");
+    try std.testing.expectEqual(fsopen.Kind.file, st.kind);
+    try std.testing.expectEqual(@as(u32, 0o600), st.mode & 0o777);
+
+    // Second append extends file.
+    try fsopen.appendChunks(a, fsopen.CWD, dump_path, &.{"ghi"}, 0o600, policy);
+    const got1 = try fsopen.readAlloc(a, dir.fd, "logits.bin", .{ .source = .entry, .max_bytes = 64 });
+    defer a.free(got1);
+    try std.testing.expectEqualStrings("abcdefghi", got1);
+
+    // External truncation followed by append writes from offset 0 (no sparse hole).
+    try tmp.dir.writeFile(io, .{ .sub_path = "logits.bin", .data = "" });
+    try fsopen.appendChunks(a, fsopen.CWD, dump_path, &.{"xy"}, 0o600, policy);
+    const got2 = try fsopen.readAlloc(a, dir.fd, "logits.bin", .{ .source = .entry, .max_bytes = 64 });
+    defer a.free(got2);
+    try std.testing.expectEqualStrings("xy", got2);
+
+    // Symlink leaf is refused with Error.IsSymlink (target untouched).
+    try fsopen.createSymlinkAtZ(dir.fd, "logits.bin", "link.bin");
+    const link_path = try std.fmt.allocPrint(a, "{s}/link.bin", .{root});
+    defer a.free(link_path);
+    try std.testing.expectError(fsopen.Error.IsSymlink, fsopen.appendChunks(a, fsopen.CWD, link_path, &.{"bad"}, 0o600, policy));
+
+    // Directory target is refused with Error.NotRegular.
+    try tmp.dir.createDirPath(io, "subdir");
+    const sub_path = try std.fmt.allocPrint(a, "{s}/subdir", .{root});
+    defer a.free(sub_path);
+    try std.testing.expectError(fsopen.Error.NotRegular, fsopen.appendChunks(a, fsopen.CWD, sub_path, &.{"bad"}, 0o600, policy));
+
+    // openOutputEmptyOrCreate, statOutput, and truncateRegular honor O_NOFOLLOW and exact size.
+    const st_existing = try fsopen.statOutput(a, fsopen.CWD, dump_path, policy);
+    try std.testing.expectEqual(@as(u64, 2), st_existing.size);
+    try fsopen.truncateRegular(a, fsopen.CWD, dump_path, 1, policy);
+    const st_trunc = try fsopen.statOutput(a, fsopen.CWD, dump_path, policy);
+    try std.testing.expectEqual(@as(u64, 1), st_trunc.size);
+    const got3 = try fsopen.readAlloc(a, dir.fd, "logits.bin", .{ .source = .entry, .max_bytes = 64 });
+    defer a.free(got3);
+    try std.testing.expectEqualStrings("x", got3);
+
+    const new_path = try std.fmt.allocPrint(a, "{s}/fresh.bin", .{root});
+    defer a.free(new_path);
+    const st_new = try fsopen.openOutputEmptyOrCreate(a, fsopen.CWD, new_path, 0o600, policy);
+    try std.testing.expectEqual(@as(u64, 0), st_new.size);
+    try std.testing.expectEqual(@as(u32, 0o600), st_new.mode & 0o777);
+
+    // Symlink refused across openOutputEmptyOrCreate, statOutput, and truncateRegular.
+    try std.testing.expectError(fsopen.Error.IsSymlink, fsopen.openOutputEmptyOrCreate(a, fsopen.CWD, link_path, 0o600, policy));
+    try std.testing.expectError(fsopen.Error.IsSymlink, fsopen.statOutput(a, fsopen.CWD, link_path, policy));
+    try std.testing.expectError(fsopen.Error.IsSymlink, fsopen.truncateRegular(a, fsopen.CWD, link_path, 0, policy));
+
+    // Directory (non-regular) refused across openOutputEmptyOrCreate, statOutput, and truncateRegular.
+    try std.testing.expectError(fsopen.Error.NotRegular, fsopen.openOutputEmptyOrCreate(a, fsopen.CWD, sub_path, 0o600, policy));
+    try std.testing.expectError(fsopen.Error.NotRegular, fsopen.statOutput(a, fsopen.CWD, sub_path, policy));
+    try std.testing.expectError(fsopen.Error.NotRegular, fsopen.truncateRegular(a, fsopen.CWD, sub_path, 0, policy));
+
+    // truncateRegular clamps to min(current_size, length) and never zero-extends an already-shorter file.
+    try fsopen.truncateRegular(a, fsopen.CWD, dump_path, 128, policy);
+    const st_clamped = try fsopen.statOutput(a, fsopen.CWD, dump_path, policy);
+    try std.testing.expectEqual(@as(u64, 1), st_clamped.size);
+}

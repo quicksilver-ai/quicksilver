@@ -23,8 +23,8 @@ pub fn main() !void {
     const choice = try nax.selectGraph(.matmul_bm64, .mlx_q4_g64, .silu);
     std.debug.print("{s}\n", .{choice.kernel_symbol});
 
-    // There is no kernel for 8-bit weights with SiLU.
-    if (nax.selectGraph(.matmul_bm64, .mlx_q8_g64, .silu)) |_| unreachable else |err| std.debug.print("{s}\n", .{@errorName(err)});
+    // There is no kernel for dense BF16 weights with SiLU.
+    if (nax.selectGraph(.matmul_bm64, .dense_bf16_nt, .silu)) |_| unreachable else |err| std.debug.print("{s}\n", .{@errorName(err)});
 }
 ```
 
@@ -45,18 +45,18 @@ All of them are in [src/dispatch.zig](src/dispatch.zig).
 
 | Name | What it does |
 | --- | --- |
-| `CoreKind` | The main loop: for many rows, for few rows, or for a model with several experts. |
-| `WeightFormat` | The formats that the weights can have. |
-| `EpilogueKind` | What happens to the result: nothing, add a tensor, add a bias, SiLU, or a weighted sum over experts. |
+| `CoreKind` | The main loop: for many rows or for few rows. |
+| `WeightFormat` | The formats that the weights can have (`dense_bf16_nt` or `mlx_q4_g64`). |
+| `EpilogueKind` | What happens to the result: add a tensor, add a bias, or SiLU. |
 | `selectGraph` | Finds the kernel for a combination. |
-| `encode`, `encodeMoe` | Check the tensors and record the kernel. `encodeMoe` is for several experts. |
+| `encode` | Checks the tensors and records the kernel. |
 | `SUPPORTED_COMPOSITIONS` | The list of all combinations. |
 
 ## Errors
 
 | Error | What to do |
 | --- | --- |
-| `UnsupportedComposition` | There is no kernel for this combination. Do the last step in a separate operation, or use another main loop or weight format. For several experts, call `encodeMoe`. |
+| `UnsupportedComposition` | There is no kernel for this combination. Do the last step in a separate operation, or use another main loop or weight format. |
 | `UnsupportedOperation` | The GPU has no NAX. |
 | `InvalidShape`, `InvalidDType` | A tensor does not fit the kernel. Check the sizes and the number types. |
 | `OccupancyFloorFailed`, `ThreadgroupSramExceeded` | The compiled kernel does not fit this GPU. Use another kernel. |
@@ -72,8 +72,5 @@ It needs [common](../common/README.md), [fusion](../fusion/README.md) and the Qu
 
 - [nax_bf16_matmul_core](kernels/nax_bf16_matmul_core.md): main loop for many rows, dense BF16 loaders and plain store.
 - [nax_bf16_narrow_core](kernels/nax_bf16_narrow_core.md): main loop for few rows, with split-K inside the threadgroup.
-- [nax_bf16_moe_core](kernels/nax_bf16_moe_core.md): main loop for several experts, and the weighted scatter-add store.
 - [nax_bf16_mlx_affine_loaders](kernels/nax_bf16_mlx_affine_loaders.md): 4-, 8- and 2-bit MLX weight loaders.
-- [nax_bf16_formats_loaders](kernels/nax_bf16_formats_loaders.md): FP8, GGUF Q4_0 and Q8_0, and MXFP4 weight loaders.
-- [nax_bf16_fp8_block128_loader](kernels/nax_bf16_fp8_block128_loader.md): FP8 weight loader with 128 x 128 block scales.
 - [nax_bf16_epilogues](kernels/nax_bf16_epilogues.md): residual add, bias add and SiLU stores.

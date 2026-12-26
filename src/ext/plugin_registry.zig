@@ -659,7 +659,7 @@ const OpEntry = struct {
 
 // ── Thread-Local Registry Error Detail (Shared `cabi_error.Slot`) ────────────
 
-/// Opaque tag identifying the `ext` C-ABI last-error slot (shared with `src/mlx_compat/c_abi.zig`).
+/// Opaque tag identifying the `ext` C-ABI last-error slot (shared with `src/c_abi.zig`).
 pub const ExtCabiErrorTag = struct {};
 
 /// Shared thread-local last-error slot for `ext` and the custom-op registry.

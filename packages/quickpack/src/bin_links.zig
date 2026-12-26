@@ -28,7 +28,13 @@ const store = @import("store.zig");
 const Allocator = std.mem.Allocator;
 
 pub const LEDGER_FILE: []const u8 = ".qpk-bin-links.tsv";
+pub const DIRTY_MARKER_FILE: []const u8 = ".qpk-bins-dirty";
 const LEDGER_MAX_BYTES: usize = 2 * 1024 * 1024;
+
+pub const RootBinTarget = struct {
+    kind: manifest.DepKind,
+    name: []const u8,
+};
 
 pub const Error = error{
     OutOfMemory,
@@ -304,6 +310,7 @@ fn validatePackageBinsInRoot(
     a: Allocator,
     anchor_opt: ?*const BinAnchor,
     ledger: *const Ledger,
+    live_root_names: ?*const std.StringHashMapUnmanaged(void),
     store_prefix: []const u8,
     canon_store_prefix: ?[]const u8,
     pkg_root: []const u8,
@@ -346,22 +353,11 @@ fn validatePackageBinsInRoot(
             return error.BinTargetNotExecutable;
         }
 
-        if (batch_owners_opt) |batch_owners| {
-            if (batch_owners.get(cmd_name)) |prev_pkg| {
-                if (!std.mem.eql(u8, prev_pkg, pkg_name)) {
-                    std.debug.print(
-                        "qpk: refusing to link command '{s}' for package '{s}': also declared by package '{s}' in the same install\n",
-                        .{ cmd_name, pkg_name, prev_pkg },
-                    );
-                    return error.ForeignCommandExists;
-                }
-            }
-        }
-
         if (anchor_opt) |anchor| {
             const recorded_owner = ledger.ownerOf(anchor.canon_bin_path, cmd_name);
             if (recorded_owner) |owner| {
-                if (!std.mem.eql(u8, owner, pkg_name)) {
+                const owner_still_live = if (live_root_names) |roots| roots.contains(owner) else true;
+                if (!std.mem.eql(u8, owner, pkg_name) and owner_still_live) {
                     std.debug.print(
                         "qpk: refusing to link command '{s}' for package '{s}': already owned by package '{s}' at '{s}/{s}'\n",
                         .{ cmd_name, pkg_name, owner, anchor.bin_path, cmd_name },
@@ -395,6 +391,18 @@ fn validatePackageBinsInRoot(
                     std.debug.print(
                         "qpk: refusing to overwrite '{s}/{s}': symlink is not recorded as owned by package '{s}'\n",
                         .{ anchor.bin_path, cmd_name, pkg_name },
+                    );
+                    return error.ForeignCommandExists;
+                }
+            }
+        }
+
+        if (batch_owners_opt) |batch_owners| {
+            if (batch_owners.get(cmd_name)) |prev_pkg| {
+                if (!std.mem.eql(u8, prev_pkg, pkg_name)) {
+                    std.debug.print(
+                        "qpk: refusing to link command '{s}' for package '{s}': also declared by package '{s}' in the same install\n",
+                        .{ cmd_name, pkg_name, prev_pkg },
                     );
                     return error.ForeignCommandExists;
                 }
@@ -476,7 +484,7 @@ pub fn syncPackageBins(
     const pm = pkg_manifest_opt.?;
 
     // Phase 1: Validate every declared bin target, ownership record, and destination before mutating anything.
-    try validatePackageBinsInRoot(a, &anchor, &ledger, store_prefix, canon_store_prefix, pkg_root, pkg_name, pm, null);
+    try validatePackageBinsInRoot(a, &anchor, &ledger, null, store_prefix, canon_store_prefix, pkg_root, pkg_name, pm, null);
 
     // Phase 2: Pre-record union ownership (existing + new) in the ledger BEFORE mutating
     // symlinks so any mid-link crash or OOM leaves every created symlink owned by `pkg_name`
@@ -604,16 +612,82 @@ const RcUpdateStatus = enum {
     updated,
     unchanged,
     readonly,
+    no_space,
 };
 
-const RcError = Error || error{ReadOnlyRc};
+const RcError = Error || error{ ReadOnlyRc, NoSpaceRc };
 
+/// Single optional-PATH/rc error classifier (#1628): accepts `fsopen.isUnwritableFs`
+/// (`ReadOnlyFs | NoSpace`) plus `AccessDenied` (local to the optional shell-profile
+/// writer only — `fsopen.isUnwritableFs` itself never treats `AccessDenied` as ROFS).
 fn mapRcFsErr(err: fsopen.Error, path: []const u8) RcError {
-    return switch (err) {
-        fsopen.Error.OutOfMemory => error.OutOfMemory,
-        fsopen.Error.AccessDenied => error.ReadOnlyRc,
-        else => mapFsErr(err, path),
+    if (err == fsopen.Error.OutOfMemory) return error.OutOfMemory;
+    if (err == fsopen.Error.NoSpace) return error.NoSpaceRc;
+    if (err == fsopen.Error.ReadOnlyFs or err == fsopen.Error.AccessDenied) return error.ReadOnlyRc;
+    return mapFsErr(err, path);
+}
+
+/// Single owner converting `ReadOnlyRc` / `NoSpaceRc` into non-fatal `RcUpdateStatus`
+/// while propagating all other errors unchanged (#1628).
+fn unwrapOptionalRc(res: RcError!RcUpdateStatus) Error!RcUpdateStatus {
+    return res catch |err| switch (err) {
+        error.ReadOnlyRc => .readonly,
+        error.NoSpaceRc => .no_space,
+        error.OutOfMemory => error.OutOfMemory,
+        error.InvalidHome => error.InvalidHome,
+        error.InvalidBinEntry => error.InvalidBinEntry,
+        error.BinTargetNotFound => error.BinTargetNotFound,
+        error.BinTargetNotRegular => error.BinTargetNotRegular,
+        error.BinTargetNotExecutable => error.BinTargetNotExecutable,
+        error.ForeignCommandExists => error.ForeignCommandExists,
+        error.IoFailed => error.IoFailed,
     };
+}
+
+fn ensureOptionalEnvFileImpl(a: Allocator, dir_fd: fsopen.Fd, dir_path: []const u8, file_name: []const u8, contents: []const u8) RcError!RcUpdateStatus {
+    const existing = fsopen.statOptional(a, dir_fd, file_name, .{
+        .source = .project,
+        .max_bytes = 0,
+    }, .file) catch |err| return mapRcFsErr(err, dir_path);
+    if (existing != null) return .unchanged;
+    fsopen.replaceFile(a, dir_fd, file_name, contents, .{
+        .source = .project,
+        .max_bytes = 0,
+    }) catch |err| return mapRcFsErr(err, dir_path);
+    return .updated;
+}
+
+fn ensureOptionalEnvFile(a: Allocator, dir_fd: fsopen.Fd, dir_path: []const u8, file_name: []const u8, contents: []const u8) Error!RcUpdateStatus {
+    return unwrapOptionalRc(ensureOptionalEnvFileImpl(a, dir_fd, dir_path, file_name, contents));
+}
+
+fn ensureBashExtraRcFilesImpl(a: Allocator, home: []const u8, posix_cmd: []const u8) RcError!RcUpdateStatus {
+    const extra_bash = [_][]const u8{ ".bash_profile", ".bash_login", ".bashrc" };
+    const hdir_opt = fsopen.openDirOptional(a, fsopen.CWD, home, .{
+        .source = .typed,
+        .max_bytes = 0,
+    }) catch |err| return mapRcFsErr(err, home);
+    if (hdir_opt) |hd_val| {
+        var hdir = hd_val;
+        defer hdir.close();
+        for (extra_bash) |bname| {
+            const exists = fsopen.statOptional(a, hdir.fd, bname, .{ .source = .project, .max_bytes = 0 }, .file) catch |err| return mapRcFsErr(err, home);
+            if (exists == null) continue;
+            const bst = try ensureLineInRcFile(a, home, bname, posix_cmd);
+            reportRcStatus(home, bname, bst, posix_cmd);
+        }
+    }
+    return .unchanged;
+}
+
+fn reportRcStatus(dir_prefix: []const u8, file_name: []const u8, st: RcUpdateStatus, manual_cmd: []const u8) void {
+    const clean_dir = std.mem.trimEnd(u8, dir_prefix, "/");
+    switch (st) {
+        .updated => std.debug.print("qpk: updated shell profile: {s}/{s}\n", .{ clean_dir, file_name }),
+        .unchanged => {},
+        .readonly => std.debug.print("qpk: note: skipped read-only shell profile {s}/{s}; add manually: {s}\n", .{ clean_dir, file_name, manual_cmd }),
+        .no_space => std.debug.print("qpk: note: skipped shell profile {s}/{s} (no space left on device); add manually: {s}\n", .{ clean_dir, file_name, manual_cmd }),
+    }
 }
 
 fn ensureLineInRcFileImpl(a: Allocator, parent_dir_path: []const u8, file_name: []const u8, line: []const u8) RcError!RcUpdateStatus {
@@ -666,26 +740,12 @@ fn ensureLineInRcFileImpl(a: Allocator, parent_dir_path: []const u8, file_name: 
 }
 
 fn ensureLineInRcFile(a: Allocator, parent_dir_path: []const u8, file_name: []const u8, line: []const u8) Error!RcUpdateStatus {
-    const st: RcUpdateStatus = blk: {
-        const res = ensureLineInRcFileImpl(a, parent_dir_path, file_name, line) catch |err| switch (err) {
-            error.ReadOnlyRc => break :blk .readonly,
-            error.OutOfMemory => return error.OutOfMemory,
-            error.InvalidHome => return error.InvalidHome,
-            error.InvalidBinEntry => return error.InvalidBinEntry,
-            error.BinTargetNotFound => return error.BinTargetNotFound,
-            error.BinTargetNotRegular => return error.BinTargetNotRegular,
-            error.BinTargetNotExecutable => return error.BinTargetNotExecutable,
-            error.ForeignCommandExists => return error.ForeignCommandExists,
-            error.IoFailed => return error.IoFailed,
-        };
-        break :blk res;
-    };
-    return st;
+    return unwrapOptionalRc(ensureLineInRcFileImpl(a, parent_dir_path, file_name, line));
 }
 
 /// Ensures `QPK_INSTALL_DIR` / `$HOME/.local/bin` is wired into the user's shell PATH
 /// using the same env files (`env`, `env.fish`) and idempotent start-file convention as
-/// `scripts/install-qpk.sh` (#1550). Existing `env` / `env.fish` files (e.g. from `uv`)
+/// `scripts/install-qpk.sh` (#1550). Existing `env` / `env.fish` files (such as uv's)
 /// are preserved untouched. Honors `--no-modify-path` and `QPK_NO_MODIFY_PATH`.
 pub fn ensureBinDirOnPath(
     a: Allocator,
@@ -697,12 +757,9 @@ pub fn ensureBinDirOnPath(
     defer anchor.deinit(a);
 
     // Create `env` and `env.fish` only if absent so existing shared `~/.local/bin/env`
-    // files (such as uv's) are never overwritten.
-    const has_posix_env = fsopen.statOptional(a, anchor.dir.fd, "env", .{
-        .source = .project,
-        .max_bytes = 0,
-    }, .file) catch |err| return mapFsErr(err, anchor.bin_path);
-    if (has_posix_env == null) {
+    // files (such as uv's) are never overwritten. Optional PATH helper writes never abort
+    // a committed `qpk install -g` on EROFS/ENOSPC/EACCES (#1628).
+    {
         const sh_q = try shSingleQuoteAlloc(a, anchor.canon_bin_path);
         defer a.free(sh_q);
         const posix_env = try std.fmt.allocPrint(
@@ -721,17 +778,16 @@ pub fn ensureBinDirOnPath(
             .{ sh_q, sh_q },
         );
         defer a.free(posix_env);
-        fsopen.replaceFile(a, anchor.dir.fd, "env", posix_env, .{
-            .source = .project,
-            .max_bytes = 0,
-        }) catch |err| return mapFsErr(err, anchor.bin_path);
+        const env_st = try ensureOptionalEnvFile(a, anchor.dir.fd, anchor.bin_path, "env", posix_env);
+        if (env_st == .readonly or env_st == .no_space) {
+            std.debug.print(
+                "qpk: note: skipped writing {s}/env ({s})\n",
+                .{ anchor.bin_path, if (env_st == .readonly) "read-only" else "no space left on device" },
+            );
+        }
     }
 
-    const has_fish_env = fsopen.statOptional(a, anchor.dir.fd, "env.fish", .{
-        .source = .project,
-        .max_bytes = 0,
-    }, .file) catch |err| return mapFsErr(err, anchor.bin_path);
-    if (has_fish_env == null) {
+    {
         const fish_q = try fishSingleQuoteAlloc(a, anchor.canon_bin_path);
         defer a.free(fish_q);
         const fish_env = try std.fmt.allocPrint(
@@ -745,10 +801,13 @@ pub fn ensureBinDirOnPath(
             .{ fish_q, fish_q },
         );
         defer a.free(fish_env);
-        fsopen.replaceFile(a, anchor.dir.fd, "env.fish", fish_env, .{
-            .source = .project,
-            .max_bytes = 0,
-        }) catch |err| return mapFsErr(err, anchor.bin_path);
+        const fish_st = try ensureOptionalEnvFile(a, anchor.dir.fd, anchor.bin_path, "env.fish", fish_env);
+        if (fish_st == .readonly or fish_st == .no_space) {
+            std.debug.print(
+                "qpk: note: skipped writing {s}/env.fish ({s})\n",
+                .{ anchor.bin_path, if (fish_st == .readonly) "read-only" else "no space left on device" },
+            );
+        }
     }
 
     const already_in_path = try binDirIsOnPath(a, anchor.canon_bin_path, path_env);
@@ -795,35 +854,12 @@ pub fn ensureBinDirOnPath(
                 std.debug.print("qpk: note: skipped shell profile update because ZDOTDIR is not an absolute path ('{s}'); add manually: {s}\n", .{ zdot, posix_cmd });
             } else {
                 const st = try ensureLineInRcFile(a, zdot, ".zshenv", posix_cmd);
-                if (st == .updated) {
-                    std.debug.print("qpk: updated shell profile: {s}/.zshenv\n", .{std.mem.trimEnd(u8, zdot, "/")});
-                } else if (st == .readonly) {
-                    std.debug.print("qpk: note: skipped read-only shell profile {s}/.zshenv; add manually: {s}\n", .{ std.mem.trimEnd(u8, zdot, "/"), posix_cmd });
-                }
+                reportRcStatus(zdot, ".zshenv", st, posix_cmd);
             }
         } else if (std.mem.eql(u8, shell_name, "bash")) {
             const st_prof = try ensureLineInRcFile(a, home, ".profile", posix_cmd);
-            if (st_prof == .updated) {
-                std.debug.print("qpk: updated shell profile: {s}/.profile\n", .{std.mem.trimEnd(u8, home, "/")});
-            } else if (st_prof == .readonly) {
-                std.debug.print("qpk: note: skipped read-only shell profile {s}/.profile; add manually: {s}\n", .{ std.mem.trimEnd(u8, home, "/"), posix_cmd });
-            }
-            const extra_bash = [_][]const u8{ ".bash_profile", ".bash_login", ".bashrc" };
-            var hdir = store.Dir.openPath(a, home) catch |err| switch (err) {
-                error.PathEscape => return error.InvalidHome,
-                else => return error.IoFailed,
-            };
-            defer hdir.close();
-            for (extra_bash) |bname| {
-                const exists = fsopen.statOptional(a, hdir.fd, bname, .{ .source = .project, .max_bytes = 0 }, .file) catch |err| return mapFsErr(err, home);
-                if (exists == null) continue;
-                const bst = try ensureLineInRcFile(a, home, bname, posix_cmd);
-                if (bst == .updated) {
-                    std.debug.print("qpk: updated shell profile: {s}/{s}\n", .{ std.mem.trimEnd(u8, home, "/"), bname });
-                } else if (bst == .readonly) {
-                    std.debug.print("qpk: note: skipped read-only shell profile {s}/{s}; add manually: {s}\n", .{ std.mem.trimEnd(u8, home, "/"), bname, posix_cmd });
-                }
-            }
+            reportRcStatus(home, ".profile", st_prof, posix_cmd);
+            _ = try unwrapOptionalRc(ensureBashExtraRcFilesImpl(a, home, posix_cmd));
         } else if (std.mem.eql(u8, shell_name, "fish")) {
             const xdg_base = home_env.xdg_config_home orelse blk_xdg: {
                 break :blk_xdg try std.fmt.allocPrint(a, "{s}/.config", .{std.mem.trimEnd(u8, home, "/")});
@@ -834,41 +870,132 @@ pub fn ensureBinDirOnPath(
             } else {
                 const conf_d = try std.fmt.allocPrint(a, "{s}/fish/conf.d", .{std.mem.trimEnd(u8, xdg_base, "/")});
                 defer a.free(conf_d);
-                // Creates missing parent `conf.d` (matching `scripts/install-qpk.sh`), falling back to a read-only note on EACCES.
+                // Creates missing parent `conf.d` (matching `scripts/install-qpk.sh`), falling back to a note on EROFS/ENOSPC/EACCES.
                 const st_fish = try ensureLineInRcFile(a, conf_d, "qpk.fish", fish_cmd);
-                if (st_fish == .updated) {
-                    std.debug.print("qpk: updated shell profile: {s}/qpk.fish\n", .{conf_d});
-                } else if (st_fish == .readonly) {
-                    std.debug.print("qpk: note: skipped read-only shell profile {s}/qpk.fish; add manually: {s}\n", .{ conf_d, fish_cmd });
-                }
+                reportRcStatus(conf_d, "qpk.fish", st_fish, fish_cmd);
             }
         } else {
             const st_sh = try ensureLineInRcFile(a, home, ".profile", posix_cmd);
-            if (st_sh == .updated) {
-                std.debug.print("qpk: updated shell profile: {s}/.profile\n", .{std.mem.trimEnd(u8, home, "/")});
-            } else if (st_sh == .readonly) {
-                std.debug.print("qpk: note: skipped read-only shell profile {s}/.profile; add manually: {s}\n", .{ std.mem.trimEnd(u8, home, "/"), posix_cmd });
-            }
+            reportRcStatus(home, ".profile", st_sh, posix_cmd);
         }
     }
 
     std.debug.print("To use installed commands in this shell, run:\n  {s}\n", .{active_cmd});
 }
 
-/// Loads the installed package manifest from `<global_dir>/.quickpack/<kind>/<name>`
-/// (when installed) and syncs its `bin:` symlinks in `QPK_INSTALL_DIR` / `$HOME/.local/bin`.
-/// Pre-validates every staged user-global package's declared `bin:` targets and command-name
-/// ownership against `QPK_INSTALL_DIR` / `$HOME/.local/bin` BEFORE `.quickpack/` and
-/// `quickpack.lock` are published, so any refusal leaves manifest, lock, store, and links untouched.
-pub fn validateStagedGlobalDepBins(
+/// Detects whether the current working directory is a user-scope package directory (#1624 D2):
+/// true when `explicit_global_dir` is set, or when CWD resolves to `<QUICKPACK_HOME>/global`,
+/// or when CWD already holds `.qpk-bin-links.tsv` or `.qpk-bins-dirty`.
+pub fn detectUserScopeGlobalDir(
+    a: Allocator,
+    io: std.Io,
+    home_env: home_env_mod.HomeEnv,
+    explicit_global_dir: ?[]const u8,
+) anyerror!?[]u8 {
+    if (explicit_global_dir) |gd| {
+        return try canonicalPathOrDup(a, gd);
+    }
+    const cwd_raw = try std.process.currentPathAlloc(io, a);
+    defer a.free(cwd_raw);
+    const cwd_canon = try canonicalPathOrDup(a, cwd_raw);
+    errdefer a.free(cwd_canon);
+
+    if (try home_env_mod.quickpackHomeOptional(a, home_env)) |qhome| {
+        defer a.free(qhome);
+        const expected_raw = try std.fmt.allocPrint(a, "{s}/global", .{std.mem.trimEnd(u8, qhome, "/")});
+        defer a.free(expected_raw);
+        const expected_canon = try canonicalPathOrDup(a, expected_raw);
+        defer a.free(expected_canon);
+        if (std.mem.eql(u8, cwd_canon, expected_canon)) {
+            return cwd_canon;
+        }
+    }
+
+    const has_ledger = (fsopen.statOptional(a, fsopen.CWD, LEDGER_FILE, .{
+        .source = .project,
+        .max_bytes = 0,
+    }, .file) catch |err| switch (err) {
+        fsopen.Error.OutOfMemory => return error.OutOfMemory,
+        else => return error.IoFailed,
+    }) != null;
+    if (has_ledger) return cwd_canon;
+
+    const has_dirty = (fsopen.statOptional(a, fsopen.CWD, DIRTY_MARKER_FILE, .{
+        .source = .project,
+        .max_bytes = 0,
+    }, .file) catch |err| switch (err) {
+        fsopen.Error.OutOfMemory => return error.OutOfMemory,
+        else => return error.IoFailed,
+    }) != null;
+    if (has_dirty) return cwd_canon;
+
+    a.free(cwd_canon);
+    return null;
+}
+
+/// Durably writes `<global_dir>/.qpk-bins-dirty` BEFORE swapping `.quickpack/` so any
+/// crash or conflict between publish and link reconciliation is repaired by `qpk recover`
+/// or the next user-scope write command (#1624).
+pub fn markBinsDirty(a: Allocator, global_dir: []const u8) Error!void {
+    var gdir = store.Dir.openPath(a, global_dir) catch |err| {
+        std.debug.print("qpk: failed to open user package directory '{s}' ({s})\n", .{ global_dir, @errorName(err) });
+        return error.IoFailed;
+    };
+    defer gdir.close();
+    fsopen.replaceFile(a, gdir.fd, DIRTY_MARKER_FILE, "dirty\n", .{
+        .source = .project,
+        .max_bytes = 0,
+    }) catch |err| return mapFsErr(err, global_dir);
+    _ = fsopen.syncFd(gdir.fd) catch |err| return mapFsErr(err, global_dir);
+}
+
+/// Clears `<global_dir>/.qpk-bins-dirty` after link reconciliation succeeds (#1624).
+pub fn clearBinsDirty(a: Allocator, global_dir: []const u8) Error!void {
+    var gdir = store.Dir.openPath(a, global_dir) catch |err| {
+        std.debug.print("qpk: failed to open user package directory '{s}' ({s})\n", .{ global_dir, @errorName(err) });
+        return error.IoFailed;
+    };
+    defer gdir.close();
+    const name_z = try a.dupeSentinel(u8, DIRTY_MARKER_FILE, 0);
+    defer a.free(name_z);
+    _ = fsopen.unlinkOptionalAtZ(gdir.fd, name_z, false) catch |err| return mapFsErr(err, global_dir);
+    _ = fsopen.syncFd(gdir.fd) catch |err| return mapFsErr(err, global_dir);
+}
+
+pub fn hasBinsDirty(a: Allocator, global_dir: []const u8) Error!bool {
+    var gdir = store.Dir.openPath(a, global_dir) catch |err| {
+        std.debug.print("qpk: failed to open user package directory '{s}' ({s})\n", .{ global_dir, @errorName(err) });
+        return error.IoFailed;
+    };
+    defer gdir.close();
+    const st = fsopen.statOptional(a, gdir.fd, DIRTY_MARKER_FILE, .{
+        .source = .project,
+        .max_bytes = 0,
+    }, .file) catch |err| return mapFsErr(err, global_dir);
+    return st != null;
+}
+
+/// Extracts only root lock entries (`e.rootEdge() != null`) for user-scope command
+/// validation and reconciliation (#1624 D3: transitive dependencies never link commands).
+pub fn extractRootEntriesAlloc(a: Allocator, entries: []const manifest.LockEntry) Allocator.Error![]RootBinTarget {
+    var list: std.ArrayListUnmanaged(RootBinTarget) = .empty;
+    errdefer list.deinit(a);
+    for (entries) |*e| {
+        if (e.rootEdge() == null) continue;
+        try list.append(a, .{ .kind = e.kind, .name = e.name });
+    }
+    return list.toOwnedSlice(a);
+}
+
+/// Pre-validates ALL root packages in a staged user-global generation (`stage_root`) BEFORE
+/// `.quickpack/` and `quickpack.lock` are published (#1624). Never filters to a subset of roots.
+pub fn validateStagedGlobalBins(
     a: Allocator,
     io: std.Io,
     home_env: home_env_mod.HomeEnv,
     global_dir: []const u8,
     stage_root: []const u8,
-    m: *const manifest.Manifest,
-    filter: []const []const u8,
-    endpoint: []const u8,
+    root_entries: []const RootBinTarget,
 ) anyerror!void {
     const store_root = try store.storeRootPath(a, global_dir);
     defer a.free(store_root);
@@ -876,6 +1003,12 @@ pub fn validateStagedGlobalDepBins(
     defer a.free(store_prefix);
     const canon_store_prefix = try canonicalWithSlash(a, store_root);
     defer if (canon_store_prefix) |p| a.free(p);
+
+    var live_root_names: std.StringHashMapUnmanaged(void) = .empty;
+    defer live_root_names.deinit(a);
+    for (root_entries) |re| {
+        try live_root_names.put(a, re.name, {});
+    }
 
     var anchor_loaded = false;
     var anchor_opt: ?BinAnchor = null;
@@ -895,126 +1028,313 @@ pub fn validateStagedGlobalDepBins(
         batch_owners.deinit(a);
     }
 
-    const Checker = struct {
-        fn checkOne(
-            alloc: Allocator,
-            io_arg: std.Io,
-            he: home_env_mod.HomeEnv,
-            gdir: []const u8,
-            sroot: []const u8,
-            sprefix: []const u8,
-            csprefix: ?[]const u8,
-            dep: *const manifest.DepSpec,
-            anc_loaded: *bool,
-            anc_opt: *?BinAnchor,
-            ldg_loaded: *bool,
-            ldg: *Ledger,
-            bowners: *std.StringHashMapUnmanaged([]const u8),
-        ) anyerror!void {
-            const pkg_stage_path = try store.packagePath(alloc, sroot, dep.kind, dep.name);
-            defer alloc.free(pkg_stage_path);
-            const exists_opt = try fsopen.statOptional(alloc, fsopen.CWD, pkg_stage_path, .{
-                .source = .project,
-                .max_bytes = 0,
-            }, .directory);
-            if (exists_opt == null) return;
+    for (root_entries) |re| {
+        const pkg_stage_path = try store.packagePath(a, stage_root, re.kind, re.name);
+        defer a.free(pkg_stage_path);
+        const exists_opt = try fsopen.statOptional(a, fsopen.CWD, pkg_stage_path, .{
+            .source = .project,
+            .max_bytes = 0,
+        }, .directory);
+        if (exists_opt == null) continue;
 
-            var pm_opt = try dep_manifest.loadDepManifestAt(alloc, io_arg, pkg_stage_path);
-            defer if (pm_opt) |*pm| pm.deinit();
-            const pm = if (pm_opt) |*p| p else return;
-            if (pm.bin.count() == 0) return;
+        var pm_opt = try dep_manifest.loadDepManifestAt(a, io, pkg_stage_path);
+        defer if (pm_opt) |*pm| pm.deinit();
+        const pm = if (pm_opt) |*p| p else continue;
+        if (pm.bin.count() == 0) continue;
 
-            if (!anc_loaded.*) {
-                anc_opt.* = try openBinDir(alloc, he, false);
-                anc_loaded.* = true;
-            }
-            if (!ldg_loaded.*) {
-                ldg.* = try loadLedgerAlloc(alloc, gdir);
-                ldg_loaded.* = true;
-            }
-            try validatePackageBinsInRoot(
-                alloc,
-                if (anc_opt.*) |*anc| anc else null,
-                ldg,
-                sprefix,
-                csprefix,
-                pkg_stage_path,
-                dep.name,
-                pm,
-                bowners,
-            );
+        if (!anchor_loaded) {
+            anchor_opt = try openBinDir(a, home_env, false);
+            anchor_loaded = true;
         }
-    };
-
-    if (filter.len > 0) {
-        for (filter) |fname| {
-            if (m.findDepConst(fname)) |dep| {
-                if (!dep.matchesEndpoint(endpoint)) continue;
-                try Checker.checkOne(
-                    a,
-                    io,
-                    home_env,
-                    global_dir,
-                    stage_root,
-                    store_prefix,
-                    canon_store_prefix,
-                    dep,
-                    &anchor_loaded,
-                    &anchor_opt,
-                    &ledger_loaded,
-                    &ledger,
-                    &batch_owners,
-                );
-            }
+        if (!ledger_loaded) {
+            ledger = try loadLedgerAlloc(a, global_dir);
+            ledger_loaded = true;
         }
-    } else {
-        for (m.deps.items) |*dep| {
-            if (!dep.matchesEndpoint(endpoint)) continue;
-            try Checker.checkOne(
-                a,
-                io,
-                home_env,
-                global_dir,
-                stage_root,
-                store_prefix,
-                canon_store_prefix,
-                dep,
-                &anchor_loaded,
-                &anchor_opt,
-                &ledger_loaded,
-                &ledger,
-                &batch_owners,
-            );
-        }
+        try validatePackageBinsInRoot(
+            a,
+            if (anchor_opt) |*anc| anc else null,
+            &ledger,
+            &live_root_names,
+            store_prefix,
+            canon_store_prefix,
+            pkg_stage_path,
+            re.name,
+            pm,
+            &batch_owners,
+        );
     }
 }
 
-pub fn syncInstalledGlobalDepBins(
+const DesiredBinLink = struct {
+    pkg_name: []u8,
+    cmd_name: []u8,
+    target_path: []u8,
+
+    fn deinit(self: *DesiredBinLink, a: Allocator) void {
+        a.free(self.pkg_name);
+        a.free(self.cmd_name);
+        a.free(self.target_path);
+    }
+};
+
+/// Single pure post-publish reconciler for user-scope command links (#1624).
+/// Reconciles `QPK_INSTALL_DIR` / `$HOME/.local/bin` and `<global_dir>/.qpk-bin-links.tsv`
+/// to match the exact set of live root entries in `<global_dir>/.quickpack`.
+/// Passing `&.{}` (e.g. from `qpk clean` in user scope) unlinks every ledger-owned command
+/// symlink without touching user-owned files.
+pub fn reconcileGlobalBins(
     a: Allocator,
     io: std.Io,
     home_env: home_env_mod.HomeEnv,
     global_dir: []const u8,
-    pkg_kind: manifest.DepKind,
-    pkg_name: []const u8,
+    root_entries: []const RootBinTarget,
 ) anyerror!SyncResult {
-    const pkg_rel = try store.lockInstallPath(a, pkg_kind, pkg_name);
-    defer a.free(pkg_rel);
-    const exists_opt = try fsopen.statOptional(a, fsopen.CWD, pkg_rel, .{
-        .source = .project,
-        .max_bytes = 0,
-    }, .directory);
-    if (exists_opt == null) return .{};
+    const store_root = try store.storeRootPath(a, global_dir);
+    defer a.free(store_root);
+    const store_prefix = try std.fmt.allocPrint(a, "{s}/", .{store_root});
+    defer a.free(store_prefix);
+    const canon_store_prefix = try canonicalWithSlash(a, store_root);
+    defer if (canon_store_prefix) |p| a.free(p);
 
-    var pm_opt = try dep_manifest.loadDepManifestAt(a, io, pkg_rel);
-    defer if (pm_opt) |*pm| pm.deinit();
-    return try syncPackageBins(
-        a,
-        home_env,
-        global_dir,
-        pkg_kind,
-        pkg_name,
-        if (pm_opt) |*pm| pm else null,
-    );
+    var live_root_names: std.StringHashMapUnmanaged(void) = .empty;
+    defer live_root_names.deinit(a);
+    for (root_entries) |re| {
+        try live_root_names.put(a, re.name, {});
+    }
+
+    var desired: std.ArrayListUnmanaged(DesiredBinLink) = .empty;
+    defer {
+        for (desired.items) |*d| d.deinit(a);
+        desired.deinit(a);
+    }
+    var desired_cmds: std.StringHashMapUnmanaged([]const u8) = .empty;
+    defer desired_cmds.deinit(a);
+
+    var ledger = try loadLedgerAlloc(a, global_dir);
+    defer ledger.deinit(a);
+
+    var loaded_manifests: std.ArrayListUnmanaged(struct {
+        pkg_name: []const u8,
+        pkg_root: []u8,
+        pm: manifest.Manifest,
+    }) = .empty;
+    defer {
+        for (loaded_manifests.items) |*lm| {
+            a.free(lm.pkg_root);
+            lm.pm.deinit();
+        }
+        loaded_manifests.deinit(a);
+    }
+
+    for (root_entries) |re| {
+        const pkg_root = try store.packagePathInProject(a, global_dir, re.kind, re.name);
+        errdefer a.free(pkg_root);
+        const pkg_rel = try store.lockInstallPath(a, re.kind, re.name);
+        defer a.free(pkg_rel);
+        const exists_opt = try fsopen.statOptional(a, fsopen.CWD, pkg_rel, .{
+            .source = .project,
+            .max_bytes = 0,
+        }, .directory);
+        if (exists_opt == null) {
+            a.free(pkg_root);
+            continue;
+        }
+        var pm_opt = try dep_manifest.loadDepManifestAt(a, io, pkg_rel);
+        if (pm_opt) |*pm| {
+            if (pm.bin.count() == 0) {
+                pm.deinit();
+                a.free(pkg_root);
+                continue;
+            }
+            try loaded_manifests.append(a, .{
+                .pkg_name = re.name,
+                .pkg_root = pkg_root,
+                .pm = pm.*,
+            });
+        } else {
+            a.free(pkg_root);
+        }
+    }
+
+    const has_desired = loaded_manifests.items.len > 0;
+    var anchor_opt = try openBinDir(a, home_env, has_desired);
+    defer if (anchor_opt) |*anc| anc.deinit(a);
+
+    if (!has_desired) {
+        var unlinked: usize = 0;
+        var ledger_changed = false;
+        var next_ledger: Ledger = .{};
+        defer next_ledger.deinit(a);
+        if (anchor_opt) |*anchor| {
+            for (ledger.entries.items) |entry| {
+                if (!std.mem.eql(u8, entry.bin_dir, anchor.canon_bin_path)) {
+                    try next_ledger.addEntry(a, entry.pkg_name, entry.cmd_name, entry.bin_dir);
+                    continue;
+                }
+                ledger_changed = true;
+                const st_opt = fsopen.statAnyOptional(a, anchor.dir.fd, entry.cmd_name, .{
+                    .source = .entry,
+                    .max_bytes = 0,
+                }) catch |err| return mapFsErr(err, anchor.bin_path);
+                const st = st_opt orelse continue;
+                if (st.kind != .symlink) continue;
+                const link_target = fsopen.readLinkAt(a, anchor.dir.fd, entry.cmd_name) catch |err| return mapFsErr(err, anchor.bin_path);
+                defer a.free(link_target);
+                if (!targetBelongsToPrefix(link_target, store_prefix, canon_store_prefix)) continue;
+                const name_z = try a.dupeSentinel(u8, entry.cmd_name, 0);
+                defer a.free(name_z);
+                if (fsopen.unlinkOptionalAtZ(anchor.dir.fd, name_z, false) catch |err| return mapFsErr(err, anchor.bin_path)) {
+                    unlinked += 1;
+                }
+            }
+            if (ledger_changed) {
+                try saveLedger(a, global_dir, &next_ledger);
+            }
+            if (unlinked > 0) {
+                _ = fsopen.syncFd(anchor.dir.fd) catch |err| return mapFsErr(err, anchor.bin_path);
+            }
+        } else if (ledger.entries.items.len > 0) {
+            // Bin directory no longer exists on disk: clear stale entries for the current bin_dir if known.
+            const bin_opt = try home_env_mod.commandBinDirOptional(a, home_env);
+            defer if (bin_opt) |b| a.free(b);
+            if (bin_opt) |bp| {
+                const canon_bp = try canonicalPathOrDup(a, bp);
+                defer a.free(canon_bp);
+                for (ledger.entries.items) |entry| {
+                    if (std.mem.eql(u8, entry.bin_dir, canon_bp)) {
+                        ledger_changed = true;
+                        continue;
+                    }
+                    try next_ledger.addEntry(a, entry.pkg_name, entry.cmd_name, entry.bin_dir);
+                }
+                if (ledger_changed) {
+                    try saveLedger(a, global_dir, &next_ledger);
+                }
+            }
+        }
+        return .{ .linked = 0, .unlinked = unlinked };
+    }
+
+    const anchor = &anchor_opt.?;
+
+    // Phase 1: Validate every live root package's bins against the bin directory and ledger before mutating anything.
+    var batch_owners: std.StringHashMapUnmanaged([]const u8) = .empty;
+    defer {
+        var it = batch_owners.iterator();
+        while (it.next()) |kv| {
+            a.free(kv.key_ptr.*);
+            a.free(kv.value_ptr.*);
+        }
+        batch_owners.deinit(a);
+    }
+    for (loaded_manifests.items) |*lm| {
+        try validatePackageBinsInRoot(
+            a,
+            anchor,
+            &ledger,
+            &live_root_names,
+            store_prefix,
+            canon_store_prefix,
+            lm.pkg_root,
+            lm.pkg_name,
+            &lm.pm,
+            &batch_owners,
+        );
+        var bit = lm.pm.bin.iterator();
+        while (bit.next()) |kv| {
+            const p_dup = try a.dupe(u8, lm.pkg_name);
+            errdefer a.free(p_dup);
+            const c_dup = try a.dupe(u8, kv.key_ptr.*);
+            errdefer a.free(c_dup);
+            const t_dup = try std.fmt.allocPrint(a, "{s}/{s}", .{ lm.pkg_root, kv.value_ptr.* });
+            errdefer a.free(t_dup);
+            try desired.append(a, .{
+                .pkg_name = p_dup,
+                .cmd_name = c_dup,
+                .target_path = t_dup,
+            });
+            try desired_cmds.put(a, c_dup, p_dup);
+        }
+    }
+
+    std.mem.sort(DesiredBinLink, desired.items, {}, struct {
+        fn lessThan(_: void, x: DesiredBinLink, y: DesiredBinLink) bool {
+            return std.mem.lessThan(u8, x.cmd_name, y.cmd_name);
+        }
+    }.lessThan);
+
+    // Phase 2: Pre-record union ownership (existing + desired) in the ledger BEFORE mutating symlinks.
+    {
+        var pre_ledger: Ledger = .{};
+        defer pre_ledger.deinit(a);
+        for (ledger.entries.items) |e| {
+            if (std.mem.eql(u8, e.bin_dir, anchor.canon_bin_path)) {
+                if (desired_cmds.get(e.cmd_name)) |new_owner| {
+                    if (!std.mem.eql(u8, new_owner, e.pkg_name)) continue;
+                }
+            }
+            try pre_ledger.addEntry(a, e.pkg_name, e.cmd_name, e.bin_dir);
+        }
+        for (desired.items) |d| {
+            if (pre_ledger.ownerOf(anchor.canon_bin_path, d.cmd_name) == null) {
+                try pre_ledger.addEntry(a, d.pkg_name, d.cmd_name, anchor.canon_bin_path);
+            }
+        }
+        try saveLedger(a, global_dir, &pre_ledger);
+    }
+
+    // Phase 3: Atomically create/replace every desired command symlink.
+    var linked: usize = 0;
+    for (desired.items) |d| {
+        const tmp_link = fsopen.createUniqueSymlinkAt(a, anchor.dir.fd, ".qpk-bin-", d.target_path) catch |err| return mapFsErr(err, anchor.bin_path);
+        defer a.free(tmp_link);
+        const cmd_name_z = try a.dupeSentinel(u8, d.cmd_name, 0);
+        defer a.free(cmd_name_z);
+        fsopen.renameAtZ(anchor.dir.fd, tmp_link, anchor.dir.fd, cmd_name_z) catch |err| {
+            _ = fsopen.unlinkOptionalAtZ(anchor.dir.fd, tmp_link, false) catch return mapFsErr(err, anchor.bin_path);
+            return mapFsErr(err, anchor.bin_path);
+        };
+        linked += 1;
+        std.debug.print("qpk: linked command '{s}' -> {s}/{s}\n", .{ d.cmd_name, anchor.bin_path, d.cmd_name });
+    }
+
+    // Phase 4: Remove any stale ledger-owned symlinks at `anchor.canon_bin_path` not in `desired`.
+    var unlinked: usize = 0;
+    for (ledger.entries.items) |entry| {
+        if (!std.mem.eql(u8, entry.bin_dir, anchor.canon_bin_path)) continue;
+        if (desired_cmds.get(entry.cmd_name) != null) continue;
+        const st_opt = fsopen.statAnyOptional(a, anchor.dir.fd, entry.cmd_name, .{
+            .source = .entry,
+            .max_bytes = 0,
+        }) catch |err| return mapFsErr(err, anchor.bin_path);
+        const st = st_opt orelse continue;
+        if (st.kind != .symlink) continue;
+        const link_target = fsopen.readLinkAt(a, anchor.dir.fd, entry.cmd_name) catch |err| return mapFsErr(err, anchor.bin_path);
+        defer a.free(link_target);
+        if (!targetBelongsToPrefix(link_target, store_prefix, canon_store_prefix)) continue;
+        const name_z = try a.dupeSentinel(u8, entry.cmd_name, 0);
+        defer a.free(name_z);
+        if (fsopen.unlinkOptionalAtZ(anchor.dir.fd, name_z, false) catch |err| return mapFsErr(err, anchor.bin_path)) {
+            unlinked += 1;
+        }
+    }
+
+    // Phase 5: Persist exact final ledger atomically.
+    var next_ledger: Ledger = .{};
+    defer next_ledger.deinit(a);
+    for (ledger.entries.items) |e| {
+        if (std.mem.eql(u8, e.bin_dir, anchor.canon_bin_path)) continue;
+        try next_ledger.addEntry(a, e.pkg_name, e.cmd_name, e.bin_dir);
+    }
+    for (desired.items) |d| {
+        try next_ledger.addEntry(a, d.pkg_name, d.cmd_name, anchor.canon_bin_path);
+    }
+    try saveLedger(a, global_dir, &next_ledger);
+
+    if (linked > 0 or unlinked > 0) {
+        _ = fsopen.syncFd(anchor.dir.fd) catch |err| return mapFsErr(err, anchor.bin_path);
+    }
+    return .{ .linked = linked, .unlinked = unlinked };
 }
 
 /// Removes only symlinks in `QPK_INSTALL_DIR` / `$HOME/.local/bin` recorded for `pkg_name`
@@ -1120,7 +1440,7 @@ pub fn warnIfDualInstall(
     }
 }
 
-test "error-path: syncPackageBins, syncInstalledGlobalDepBins, validateStagedGlobalDepBins, removePackageBins, detectDualInstall, warnIfDualInstall, loadLedgerAlloc, saveLedger, openBinDir, removeRecordedStaleLinksForPackage, ensureBinDirOnPath, ensureLineInRcFile, binDirIsOnPath, shSingleQuoteAlloc, shDoubleQuoteInnerAlloc, fishSingleQuoteAlloc" {
+test "error-path: syncPackageBins, validateStagedGlobalBins, reconcileGlobalBins, detectUserScopeGlobalDir, markBinsDirty, clearBinsDirty, hasBinsDirty, extractRootEntriesAlloc, removePackageBins, detectDualInstall, warnIfDualInstall, loadLedgerAlloc, saveLedger, openBinDir, removeRecordedStaleLinksForPackage, ensureBinDirOnPath, ensureLineInRcFile, binDirIsOnPath, shSingleQuoteAlloc, shDoubleQuoteInnerAlloc, fishSingleQuoteAlloc" {
     const a = std.testing.allocator;
     const io = std.testing.io;
 
@@ -1275,9 +1595,19 @@ test "error-path: syncPackageBins, syncInstalledGlobalDepBins, validateStagedGlo
         syncPackageBins(a, .{ .install_dir = "rel/bin" }, global_dir, .lib, "pkg-a", &pm_a_v2),
     );
 
-    // 10. syncInstalledGlobalDepBins returns empty when not installed in CWD
-    const empty_sync = try syncInstalledGlobalDepBins(a, io, he, global_dir, .lib, "not-installed-here");
-    try std.testing.expectEqual(@as(usize, 0), empty_sync.linked);
+    // 10. Dirty marker round-trip and reconcileGlobalBins against empty roots
+    try std.testing.expect(!try hasBinsDirty(a, global_dir));
+    try markBinsDirty(a, global_dir);
+    try std.testing.expect(try hasBinsDirty(a, global_dir));
+    try clearBinsDirty(a, global_dir);
+    try std.testing.expect(!try hasBinsDirty(a, global_dir));
+    const empty_rec = try reconcileGlobalBins(a, io, he, global_dir, &.{});
+    try std.testing.expectEqual(@as(usize, 0), empty_rec.linked);
+    const det_explicit = try detectUserScopeGlobalDir(a, io, he, global_dir);
+    try std.testing.expect(det_explicit != null);
+    a.free(det_explicit.?);
+    const empty_roots = try extractRootEntriesAlloc(a, &.{});
+    a.free(empty_roots);
 
     // 11. Dual install detection (Homebrew Cellar symlink + script qpk)
     try tmp.dir.createDirPath(io, "homebrew/Cellar/qpk/0.7.0/bin");
@@ -1324,8 +1654,14 @@ test "error-path: syncPackageBins, syncInstalledGlobalDepBins, validateStagedGlo
             }
             _ = try syncPackageBins(alloc, env_arg, gdir, .lib, "pkg-a", pm_arg);
             _ = try removePackageBins(alloc, env_arg, gdir, .lib, "pkg-a");
-            _ = try syncInstalledGlobalDepBins(alloc, io_arg, env_arg, gdir, .lib, "not-installed-here");
-            try validateStagedGlobalDepBins(alloc, io_arg, env_arg, gdir, gdir, pm_arg, &.{}, "metal");
+            try markBinsDirty(alloc, gdir);
+            _ = try hasBinsDirty(alloc, gdir);
+            try clearBinsDirty(alloc, gdir);
+            if (try detectUserScopeGlobalDir(alloc, io_arg, env_arg, gdir)) |dg| alloc.free(dg);
+            const roots = try extractRootEntriesAlloc(alloc, &.{});
+            alloc.free(roots);
+            try validateStagedGlobalBins(alloc, io_arg, env_arg, gdir, gdir, &.{});
+            _ = try reconcileGlobalBins(alloc, io_arg, env_arg, gdir, &.{});
             if (try detectDualInstall(alloc, env_arg, p_env)) |*info| {
                 var mut = info.*;
                 mut.deinit(alloc);
@@ -1342,5 +1678,87 @@ test "error-path: syncPackageBins, syncInstalledGlobalDepBins, validateStagedGlo
             _ = try ensureLineInRcFile(alloc, env_arg.home.?, ".profile", ". \"$HOME/.local/bin/env\"");
         }
     }.body, .{ io, he, global_dir, &pm_a_v2, dual_path });
+    try std.testing.expect(runs >= 1);
+}
+
+test "error-path: ensureOptionalEnvFile, unwrapOptionalRc" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_abs = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(tmp_abs);
+
+    var d = try fsopen.openDir(a, fsopen.CWD, tmp_abs, .{ .source = .typed, .max_bytes = 0 });
+    defer d.close();
+
+    // First write -> .updated; second write -> .unchanged (never overwrites existing).
+    try std.testing.expectEqual(RcUpdateStatus.updated, try ensureOptionalEnvFile(a, d.fd, tmp_abs, "env", "export PATH=1\n"));
+    try std.testing.expectEqual(RcUpdateStatus.unchanged, try ensureOptionalEnvFile(a, d.fd, tmp_abs, "env", "export PATH=2\n"));
+    reportRcStatus(tmp_abs, ".profile", .updated, ". \"$HOME/.local/bin/env\"");
+    reportRcStatus(tmp_abs, ".profile", .unchanged, ". \"$HOME/.local/bin/env\"");
+    reportRcStatus(tmp_abs, ".profile", .readonly, ". \"$HOME/.local/bin/env\"");
+    reportRcStatus(tmp_abs, ".profile", .no_space, ". \"$HOME/.local/bin/env\"");
+
+    // Read-only directory -> .readonly (not fatal).
+    if (std.c.geteuid() != 0) {
+        var ro = try fsopen.createAndOpenDirAt(a, d.fd, "rodir", 0o700);
+        defer ro.close();
+        _ = std.c.fchmod(ro.fd, 0o500);
+        defer _ = std.c.fchmod(ro.fd, 0o700);
+        try std.testing.expectEqual(RcUpdateStatus.readonly, try ensureOptionalEnvFile(a, ro.fd, tmp_abs, "env", "x\n"));
+    }
+
+    // OOM coverage across ensureOptionalEnvFile, ensureOptionalEnvFileImpl, ensureBashExtraRcFilesImpl, unwrapOptionalRc.
+    try std.testing.expectEqual(RcUpdateStatus.readonly, try unwrapOptionalRc(error.ReadOnlyRc));
+    try std.testing.expectEqual(RcUpdateStatus.no_space, try unwrapOptionalRc(error.NoSpaceRc));
+    try std.testing.expectError(error.IoFailed, unwrapOptionalRc(error.IoFailed));
+    _ = try unwrapOptionalRc(ensureBashExtraRcFilesImpl(a, tmp_abs, ". \"$HOME/.local/bin/env\""));
+    const runs = try qsgate.run(struct {
+        fn body(alloc: Allocator, fd: fsopen.Fd, p: []const u8) !void {
+            _ = try ensureOptionalEnvFile(alloc, fd, p, "env", "x\n");
+            _ = try ensureOptionalEnvFile(alloc, fd, p, "env2", "y\n");
+            _ = try unwrapOptionalRc(ensureBashExtraRcFilesImpl(alloc, p, ". \"$HOME/.local/bin/env\""));
+        }
+    }.body, .{ d.fd, tmp_abs });
+    try std.testing.expect(runs >= 1);
+}
+
+test "unwrapOptionalRc error mapping (#1628)" {
+    try std.testing.expectEqual(RcUpdateStatus.readonly, try unwrapOptionalRc(error.ReadOnlyRc));
+    try std.testing.expectEqual(RcUpdateStatus.no_space, try unwrapOptionalRc(error.NoSpaceRc));
+    try std.testing.expectError(error.OutOfMemory, unwrapOptionalRc(error.OutOfMemory));
+    try std.testing.expectError(error.IoFailed, unwrapOptionalRc(error.IoFailed));
+}
+
+test "error-path: ensureOptionalEnvFileImpl" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_abs = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(tmp_abs);
+    var d = try fsopen.openDir(a, fsopen.CWD, tmp_abs, .{ .source = .typed, .max_bytes = 0 });
+    defer d.close();
+    const runs = try qsgate.run(struct {
+        fn body(alloc: Allocator, fd: fsopen.Fd, p: []const u8) !void {
+            _ = try ensureOptionalEnvFileImpl(alloc, fd, p, "env-impl", "x\n");
+        }
+    }.body, .{ d.fd, tmp_abs });
+    try std.testing.expect(runs >= 1);
+}
+
+test "error-path: ensureBashExtraRcFilesImpl" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_abs = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(tmp_abs);
+    const runs = try qsgate.run(struct {
+        fn body(alloc: Allocator, p: []const u8) !void {
+            _ = try ensureBashExtraRcFilesImpl(alloc, p, ". \"$HOME/.local/bin/env\"");
+        }
+    }.body, .{tmp_abs});
     try std.testing.expect(runs >= 1);
 }

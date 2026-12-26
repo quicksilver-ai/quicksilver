@@ -211,6 +211,7 @@ scripts:
   postci: 'printf "%s\n" "\${QUICKSILVER_ENDPOINT-unset}" > post.txt'
 YAML
 expect_ok "B01-lock" "$p" "$qpk" lock --endpoint cpu
+expect_ok "B01-install" "$p" "$qpk" install --frozen --endpoint cpu
 expect_ok "B01-run" "$p" "$qpk" run --endpoint cpu ci
 if [ "$(cat "$p/pre.txt" 2>/dev/null || true)" = "cpu" ] && [ "$(cat "$p/post.txt" 2>/dev/null || true)" = "cpu" ]; then
     note_pass
@@ -256,6 +257,7 @@ scripts:
   ci: 'qpk install --frozen'
 YAML
 expect_ok "B04-lock" "$p" "$qpk" lock --device "$work/spark.yaml"
+expect_ok "B04-install" "$p" "$qpk" install --frozen --device "$work/spark.yaml"
 expect_ok "B04-run" "$p" "$qpk" run --device "$work/spark.yaml" ci
 
 # ── B06: --endpoint cpu overrides inherited QPK_DEVICE with [metal, cpu] ─────
@@ -321,6 +323,7 @@ scripts:
   check: 'printf "DEV=%s ID=%s\n" "\${QPK_DEVICE-unset}" "\${QPK_DEVICE_ID-unset}" > env.txt && qpk install --frozen'
 YAML
 expect_ok "B10-lock" "$p" "$qpk" lock --device "$work/apple10.yaml"
+expect_ok "B10-install" "$p" "$qpk" install --frozen --device "$work/apple10.yaml"
 if clean_run "$p" "$qpk" run --device "$work/apple10.yaml" check \
     && grep -Fxq "DEV=$work/apple10.yaml ID=m5-box" "$p/env.txt"; then
     note_pass
@@ -345,6 +348,7 @@ scripts:
   ci: 'printf "DEV=%s ID=%s\n" "\${QPK_DEVICE-unset}" "\${QPK_DEVICE_ID-unset}" > env.txt && qpk install --frozen'
 YAML
 expect_ok "B11-lock" "$p" QPK_DEVICE="$work/spark.yaml" "$qpk" lock
+expect_ok "B11-install" "$p" QPK_DEVICE="$work/spark.yaml" "$qpk" install --frozen
 if clean_run "$p" QPK_DEVICE="$work/spark.yaml" "$qpk" run ci \
     && grep -Fxq "DEV=$work/spark.yaml ID=spark-1" "$p/env.txt"; then
     note_pass
@@ -386,6 +390,7 @@ scripts:
   ci: 'printf "DEV=%s ID=%s\n" "\${QPK_DEVICE-unset}" "\${QPK_DEVICE_ID-unset}" > env.txt && qpk install --frozen'
 YAML
 expect_ok "B14-lock" "$p" "$qpk" lock --device "$work/split-id.yaml"
+expect_ok "B14-install" "$p" "$qpk" install --frozen --device "$work/split-id.yaml"
 if clean_run "$p" "$qpk" run --device "$work/split-id.yaml" ci \
     && grep -Fxq "DEV=$work/split-id.yaml ID=bar-id" "$p/env.txt"; then
     note_pass
@@ -433,6 +438,7 @@ scripts:
   ci: 'printf "DEV=%s ID=%s\n" "\${QPK_DEVICE-unset}" "\${QPK_DEVICE_ID-unset}" > env.txt && qpk install'
 YAML
 expect_ok "B16-lock" "$p" "$qpk" lock --device "$work/acme.yaml"
+expect_ok "B16-install" "$p" "$qpk" install --frozen --device "$work/acme.yaml"
 if clean_run "$p" "$qpk" run --device "$work/acme.yaml" ci \
     && grep -Fxq "DEV=$work/acme.yaml ID=acme/gpu" "$p/env.txt"; then
     note_pass
@@ -572,6 +578,7 @@ scripts:
   inner: 'echo ok > inner.txt'
 YAML
 expect_ok "B32-lock" "$p" "$qpk" lock --device "$work/spark.yaml"
+expect_ok "B32-install" "$p" "$qpk" install --frozen --device "$work/spark.yaml"
 if clean_run "$p" "$qpk" run --device "$work/spark.yaml" outer \
     && grep -Fq "ok" "$p/inner.txt"; then
     note_pass
@@ -599,6 +606,7 @@ scripts:
   cleanup: 'qpk remove beta'
 YAML
 expect_ok "B33-lock" "$p" "$qpk" lock --device "$work/spark.yaml"
+expect_ok "B33-install" "$p" "$qpk" install --frozen --device "$work/spark.yaml"
 expect_ok "B33-nested-remove" "$p" "$qpk" run --device "$work/spark.yaml" cleanup
 expect_ok "B33-frozen-after" "$p" "$qpk" install --frozen --device "$work/spark.yaml"
 
@@ -642,6 +650,7 @@ scripts:
   nested_build: 'qpk approve builder && qpk install --allow-builds'
 YAML
 expect_ok "B35-lock" "$p" "$qpk" lock --device "$work/pref-ep.yaml"
+expect_ok "B35-install" "$p" "$qpk" install --frozen --device "$work/pref-ep.yaml"
 expect_ok "B34-36-nested-build" "$p" "$qpk" run --device "$work/pref-ep.yaml" nested_build
 if [ -f "$build_out" ] \
     && ! grep -Eq '^(QUICKSILVER_ENDPOINT|QPK_ENDPOINT|QPK_DEVICE|QPK_DEVICE_ID|QPK_OUTPUT_KEYS|BUILD_TAG)=' "$build_out"; then
@@ -756,6 +765,7 @@ scripts:
   inner: 'printf "%s\n" "${QPK_ENDPOINT-unset}" > child_ep.txt && printf "%s\n" "${QPK_DEVICE-unset}" > child_dev.txt'
 YAML
 if clean_run "$p" "$qpk" lock \
+    && clean_run "$p" "$qpk" install --frozen \
     && clean_run "$p" "$qpk" run outer \
     && test "$(cat "$p/parent_dev.txt")" = "unset" \
     && test "$(cat "$p/child_dev.txt")" = "unset" \

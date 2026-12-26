@@ -97,8 +97,26 @@ The two switches of `EncodeOptions`:
 
 quicktok refuses a `tokenizer.json` of more than 64 MiB and a template of more than 1 MiB. It ignores the settings for truncation and padding in `tokenizer.json`.
 
+### GGUF metadata loading
+
+When `tokenizer.json` or a chat template file is absent from `model_dir`, `Tokenizer.openModelDir` and `Template.openModelDir` fall back to reading `tokenizer.ggml.*` and `tokenizer.chat_template` (plus `tokenizer.chat_template.<variant>`) directly from the directory's `.gguf` file via `quickformats.GgufFile` (metadata-only parse capped at 64 MiB / 65,536 KV entries / 1,048,576 vocab tokens; synthesized JSON capped at 64 MiB). Direct single-file entrypoints (`openGgufBytes`, `openGgufFile`) are also provided. Hugging Face JSON/Jinja files always take precedence when present; `mmproj` files and hidden dotfiles are skipped; multi-shard sets (`<stem>-00001-of-0000N.gguf`) pick shard 1, while multiple unrelated `.gguf` files fail closed.
+
+Supported GGUF tokenizer pipelines (unknown `tokenizer.ggml.model` or `tokenizer.ggml.pre`, including `"default"` on `"gpt2"`, fail closed with `UnsupportedFeature`):
+- `gpt2` with `pre` in `{"qwen2", "qwen35", "smollm", "gpt-2"}` (uses `tokenizer.ggml.normalizer.nfc` when present, defaulting to NFC for `qwen2`/`qwen35`).
+- `llama` (SentencePiece BPE, using explicit `tokenizer.ggml.merges` or score-ranked merges derived from `tokenizer.ggml.scores`).
+
+**Known differences when loading from a GGUF file instead of `tokenizer.json`:**
+
+When both `tokenizer.json` and a `.gguf` file exist in `model_dir`, `tokenizer.json` always wins. If you need exact Hugging Face `tokenizer.json` behavior for the tokens below, place `tokenizer.json` next to the `.gguf` model file.
+
+| Tokens | Why they differ in GGUF | What a user notices |
+| --- | --- | --- |
+| Qwen3 / Qwen3.5 6 fill-in-the-middle tokens (`<\|fim_prefix\|>`, `<\|fim_middle\|>`, `<\|fim_suffix\|>`, `<\|fim_pad\|>`, `<\|repo_name\|>`, `<\|file_sep\|>`) | `convert_hf_to_gguf.py` marks `<\|...\|>` added tokens as GGUF `CONTROL` (type 3), whereas Hugging Face `tokenizer.json` marks them `special: false`. | Decoded text with `skip_special_tokens = true` omits them; typed text containing their names stays plain text (and `encodeSpansAlloc` blocks them in `.assistant` spans). Model tags `<think>`, `</think>`, `<tool_call>`, `</tool_call>`, `<tool_response>`, `</tool_response>` remain `USER_DEFINED` (type 4) and match `tokenizer.json`. |
+| Qwen3.5 7 audio/TTS tokens (`<\|audio_start\|>`, `<\|audio_end\|>`, `<tts_pad>`, `<tts_text_bos>`, `<tts_text_eod>`, `<tts_text_bos_single>`, `<\|audio_pad\|>`) | `convert_hf_to_gguf.py` imports them from `tokenizer_config.json` as GGUF `CONTROL` (type 3), whereas `tokenizer.json` omits them from `added_tokens`. | Treated as `CONTROL` (`special: true`): omitted when `skip_special_tokens = true`, and typed text with those names stays plain text. |
+| ByteLevel models duplicating specials in `model.vocab` (e.g. SmolLM2) | GGUF `CONTROL`/`USER_DEFINED` entries are emitted in `added_tokens` rather than base `model.vocab`. | `vocabSize(false)` excludes added tokens on the GGUF route; `vocabSize(true)` and all encoded/decoded token IDs match `tokenizer.json`. |
+
 ## Test and dependents
 
 Download the tokenizer code first. Then run `zig build quicktok-test -Dprecompile-metal=false` in the repository root.
 
-quicktok needs [fsopen](../fsopen/README.md) and the downloaded code. [quickserve](../quickserve/README.md) uses it.
+quicktok needs [fsopen](../fsopen/README.md), [quickformats](../quickformats/README.md), and the downloaded code. [quickserve](../quickserve/README.md) uses it.

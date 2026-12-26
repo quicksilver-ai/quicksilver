@@ -1443,3 +1443,42 @@ fn traceFunction(cache: *Cache, shapeless: bool, args: []const mlx_array, f: any
     try cache.programs.append(std.heap.c_allocator, p);
     return p;
 }
+
+test "compile_trace: a step runs before a large one if its result has at most 64 KiB and it cannot write (#1663)" {
+    const api = @import("api.zig"); // a trace records the calls that go through its wrappers
+    const F = struct {
+        /// Steps run from the last result to the first, before any of them moves.
+        fn call(_: @This(), res: *mlx_vector_array, input: mlx_vector_array) c_int {
+            const in = h.vectorItems(input);
+            const s = m.mlx_default_gpu_stream_new();
+            var out: [4]mlx_array = @splat(.{ .ctx = null });
+            defer for (out) |o| if (h.boxOf(o)) |b| b.release();
+            // No two of them read the same array: they would become one kernel.
+            var rc = api.mlx_slice_update(&out[0], in[0], in[1], &[_]c_int{0}, 1, &[_]c_int{2}, 1, &[_]c_int{1}, 1, s);
+            for (out[1..], in[2..]) |*o, x| if (rc == 0) {
+                rc = api.mlx_negative(o, x, s);
+            };
+            return if (rc == 0) h.setVector(res, &out) else rc;
+        }
+    };
+    // Arguments with a shape and no bytes: nothing here runs on a device.
+    const shapes = try Trace.create(false);
+    defer shapes.release();
+    var args: [5]mlx_array = undefined;
+    var n: usize = 0;
+    defer for (args[0..n]) |a| h.boxOf(a).?.release();
+    // Two bytes each, so that 64 KiB is not 64 Ki elements.
+    for ([_]i32{ 4, 2, 32769, 32768, 32769 }) |len| {
+        args[n] = h.handleOf(try h.makeTracedBox(shapes, @intCast(n), &.{len}, .int16));
+        n += 1;
+    }
+    var cache: Cache = .{};
+    defer cache.deinit();
+    var rc: c_int = 0;
+    const p = try traceFunction(&cache, false, &args, F{}, &rc);
+
+    try std.testing.expectEqual(@as(usize, 4), p.steps.len);
+    // The result of exactly 64 KiB moves in front. One element more stays, and so does the slice update, although it is small.
+    for ([_]usize{ 2, 3, 1, 0 }, p.steps) |result, step| try std.testing.expectEqual(p.outputs[result], step.outputs[0]);
+    for ([_]bool{ false, false, false, true }, p.steps) |want, step| try std.testing.expectEqual(want, step.can_write);
+}

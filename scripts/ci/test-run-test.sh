@@ -1535,5 +1535,90 @@ else
   fail "T8b qs_run_python_block works with relative TMPDIR + os.chdir" "rc=${rc_cd} out=${out_cd} leftover=${leftover_cd}"
 fi
 
+# T9: run-test reports the last failing command when a shell test aborts silently under set -e.
+cat > "$TMP/t9a_silent_top.sh" <<SH
+#!/usr/bin/env bash
+set -euo pipefail
+source "$TEST_LIB"
+test -d /nonexistent/t9a-sentinel
+SH
+rc_9a=0
+out_9a="$(/bin/bash "$RUN_TEST" "$TMP/t9a_silent_top.sh" 2>&1)" || rc_9a=$?
+if [ "$rc_9a" -eq 1 ] && grep -Eq 'run-test: last failing command \(line [34]\): test -d /nonexistent/t9a-sentinel' <<< "$out_9a"; then
+  pass "T9a silent top-level set -e failure reports exact line and command"
+else
+  fail "T9a silent top-level failure" "rc=${rc_9a} out=${out_9a}"
+fi
+
+cat > "$TMP/t9b_silent_subshell.sh" <<SH
+#!/usr/bin/env bash
+set -euo pipefail
+source "$TEST_LIB"
+(
+  true
+  test -d /nonexistent/t9b-inner
+)
+SH
+rc_9b=0
+out_9b="$(/bin/bash "$RUN_TEST" "$TMP/t9b_silent_subshell.sh" 2>&1)" || rc_9b=$?
+if [ "$rc_9b" -eq 1 ] && grep -Eq 'run-test: last failing command \(line [56]\): test -d /nonexistent/t9b-inner' <<< "$out_9b"; then
+  pass "T9b silent nested subshell failure reports exact inner line and command"
+else
+  fail "T9b silent subshell failure" "rc=${rc_9b} out=${out_9b}"
+fi
+
+cat > "$TMP/t9c_no_stale.sh" <<SH
+#!/usr/bin/env bash
+set -euo pipefail
+source "$TEST_LIB"
+if ( false ); then
+  echo no
+fi
+false || true
+set +e
+test -d /nonexistent/t9c-ignored
+set -e
+exit 7
+SH
+rc_9c=0
+out_9c="$(/bin/bash "$RUN_TEST" "$TMP/t9c_no_stale.sh" 2>&1)" || rc_9c=$?
+if [ "$rc_9c" -eq 7 ] && ! grep -Fq "t9c-ignored" <<< "$out_9c" && ! grep -Fq "last failing command" <<< "$out_9c"; then
+  pass "T9c tested branches and set +e failures do not emit stale command on explicit exit"
+else
+  fail "T9c no stale command" "rc=${rc_9c} out=${out_9c}"
+fi
+
+cat > "$TMP/t9d_func.sh" <<SH
+#!/usr/bin/env bash
+set -euo pipefail
+source "$TEST_LIB"
+helper_fn() {
+  test -f /nonexistent/t9d-func-target
+}
+(
+  helper_fn
+)
+SH
+rc_9d=0
+out_9d="$(TMPDIR="$TMP/dir with spaces" /bin/bash "$RUN_TEST" "$TMP/t9d_func.sh" 2>&1)" || rc_9d=$?
+leftover_9d="$(find "$TMP/dir with spaces" -maxdepth 1 -name 'qs-run-test.*' 2>/dev/null || true)"
+if [ "$rc_9d" -eq 1 ] && grep -Fq "run-test: last failing command" <<< "$out_9d" && grep -Fq "test -f /nonexistent/t9d-func-target" <<< "$out_9d" && [ -z "$leftover_9d" ]; then
+  pass "T9d function failure inside subshell with spaced TMPDIR reports inner command and cleans up"
+else
+  fail "T9d function failure" "rc=${rc_9d} out=${out_9d} leftover=${leftover_9d}"
+fi
+
+cat > "$TMP/t9e_py_fail.py" <<'PY'
+import sys
+sys.exit(3)
+PY
+rc_9e=0
+out_9e="$(/bin/bash "$RUN_TEST" "$TMP/t9e_py_fail.py" 2>&1)" || rc_9e=$?
+if [ "$rc_9e" -eq 3 ] && grep -Fq "run-test: FAIL" <<< "$out_9e" && ! grep -Fq "unbound variable" <<< "$out_9e"; then
+  pass "T9e failing Python gate exits with original code cleanly without err_file unbound"
+else
+  fail "T9e failing Python gate" "rc=${rc_9e} out=${out_9e}"
+fi
+
 echo "run-test suite: ${PASS} passed, ${FAIL} failed"
 [ "$FAIL" -eq 0 ]

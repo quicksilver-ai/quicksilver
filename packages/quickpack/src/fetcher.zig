@@ -61,6 +61,7 @@ pub const FetchError = error{
     InvalidSecret,
     ReservedEnvKey,
     HashMismatch,
+    LockFlagConflict,
     UnpinnedDependency,
     UnpinnedLockEntry,
     UnboundEdge,
@@ -77,6 +78,7 @@ pub const FetchError = error{
     StoreCorrupted,
     StoreMiss,
     InvalidReceipt,
+    ResolutionDrift,
     IoFailed,
     OutOfMemory,
 };
@@ -86,7 +88,7 @@ fn mapGlobalStoreErr(err: global_store.Error) FetchError {
         error.OutOfMemory => FetchError.OutOfMemory,
         error.PathEscape => FetchError.PathEscape,
         error.StoreCorrupted => FetchError.StoreCorrupted,
-        error.InvalidHome, error.IoFailed => FetchError.IoFailed,
+        error.InvalidHome, error.ReadOnlyStore, error.NoSpace, error.AccessDenied, error.IoFailed => FetchError.IoFailed,
     };
 }
 
@@ -1141,10 +1143,22 @@ pub const InstallOptions = struct {
     global_store: ?*const global_store.GlobalStore = null,
     /// Internal: staging receipt accumulator written to `stage/.qpk-receipt`.
     stage_receipt: ?*receipt_mod.Receipt = null,
-    /// When set (user-global `qpk install` / `qpk update`), pre-validates staged package
-    /// `bin:` targets and command-name ownership against `QPK_INSTALL_DIR` / `~/.local/bin`
-    /// BEFORE `gen.publishWithHooks` publishes `.quickpack/` and `quickpack.lock`.
-    pre_publish_bin_global_dir: ?[]const u8 = null,
+    /// When true (`qpk lock`), resolve and write only `quickpack.lock` under `LOCK_EX`,
+    /// delete staging, and never touch `.quickpack/` or user command links (#1624 row 8).
+    lock_only: bool = false,
+    /// When true (`--no-build`), print a notice for each dependency whose build was skipped (#1624 D5).
+    report_skipped_builds: bool = false,
+    /// Exact pasteable remedy command printed on `BuildApprovalRequired` (#1624 D4).
+    /// When set, prints this exact command. Otherwise formats using `approval_remedy_global`
+    /// and `approval_remedy_update`.
+    approval_remedy: ?[]const u8 = null,
+    approval_remedy_global: bool = false,
+    approval_remedy_update: bool = false,
+    /// Explicit user-global directory (when invoked with `-g` or auto-global). Even when null,
+    /// `publishGeneration` detects user scope from the working directory (#1624 D2).
+    explicit_global_dir: ?[]const u8 = null,
+    /// Suppress automatic shell profile edits after linking commands (`--no-modify-path`).
+    no_modify_path: bool = false,
     /// Internal: first clone mode observed during this install (reported once).
     clone_mode_reported: ?*?fsopen.CloneMode = null,
     /// Internal: built entries to refresh in `store/built/` after releasing `LOCK_SH` (`--rebuild`).
@@ -1163,8 +1177,16 @@ pub const InstallOptions = struct {
     bound_tag: ?[]const u8 = null,
     /// Internal: locked release `tag` from snapshot (`LockEntry.tag`, #1549).
     locked_tag: ?[]const u8 = null,
+    /// Internal: locked release `archive_name` from snapshot (`LockEntry.archive_name`, #1651).
+    locked_archive_name: ?[]const u8 = null,
+    /// Internal: locked release `archive_kind` from snapshot (`LockEntry.archive_kind`, #1651).
+    locked_archive_kind: ?manifest.ArchiveKind = null,
     /// Internal: locked release `archive_sha256` from snapshot (`LockEntry.archive_sha256`, #1549).
     locked_archive_sha256: ?[]const u8 = null,
+    /// Internal: active section build mode used by the single `manifest.deriveEntryBuilt` decider.
+    section_build_mode: manifest.BuildMode = .no_build,
+    /// Internal: locked `built` flag from snapshot for stale-lockfile detection on frozen replay.
+    locked_built: ?bool = null,
     /// Internal: optional out-slot populated with the missing 64-hex digest on offline `StoreMiss`
     /// so `GraphResolver` can emit the full forward dependency chain without truncation.
     offline_miss_digest: ?*[64]u8 = null,
@@ -1654,35 +1676,38 @@ pub fn verifyLockedDigest(
     entry: *const manifest.LockEntry,
     section: ?[]const u8,
     receipt_opt: ?*const receipt_mod.Receipt,
+    expect_receipts: bool,
 ) !DigestOutcome {
     const expected_prepared = try manifest.validateLockedPin(entry);
     const expected_tree_hex: []const u8 = if (entry.built) blk_rec: {
-        // Built entry in Lock v5: MUST verify against a matching `.quickpack/.qpk-receipt`
-        // entry whose `prepared_sha256` equals the lockfile's `prepared_sha256`.
-        const rec = receipt_opt orelse return .{
-            .mismatch = .{
-                .expected = try manifest.formatTreeDigestV2(allocator, expected_prepared),
-                .actual = @splat('0'),
-                .section = section,
-            },
-        };
-        const re = rec.find(entry.kind, entry.name) orelse return .{
-            .mismatch = .{
-                .expected = try manifest.formatTreeDigestV2(allocator, expected_prepared),
-                .actual = @splat('0'),
-                .section = section,
-            },
-        };
-        if (!std.ascii.eqlIgnoreCase(&re.prepared_sha256, expected_prepared)) {
-            return .{
-                .mismatch = .{
-                    .expected = try manifest.formatTreeDigestV2(allocator, expected_prepared),
-                    .actual = re.prepared_sha256,
-                    .section = section,
-                },
-            };
+        // Built entry in Lock v5: when a matching `.quickpack/.qpk-receipt` entry exists,
+        // ALWAYS verify against it (`receipt.prepared_sha256 == lock.prepared_sha256` and
+        // tree hash == `receipt.built_tree_sha256`). When no receipt exists and
+        // `expect_receipts == false` (unbuilt `--no-build`/`update`/`lock` staging or
+        // preflight unbuilt-tree check), verify against `prepared_sha256`.
+        const re_opt = if (receipt_opt) |rec| rec.find(entry.kind, entry.name) else null;
+        if (re_opt) |re| {
+            if (!std.ascii.eqlIgnoreCase(&re.prepared_sha256, expected_prepared)) {
+                return .{
+                    .mismatch = .{
+                        .expected = try manifest.formatTreeDigestV2(allocator, expected_prepared),
+                        .actual = re.prepared_sha256,
+                        .section = section,
+                    },
+                };
+            }
+            break :blk_rec &re.built_tree_sha256;
         }
-        break :blk_rec &re.built_tree_sha256;
+        if (!expect_receipts) {
+            break :blk_rec expected_prepared;
+        }
+        return .{
+            .mismatch = .{
+                .expected = try manifest.formatTreeDigestV2(allocator, expected_prepared),
+                .actual = @splat('0'),
+                .section = section,
+            },
+        };
     } else blk_no_rec: {
         // Non-built entry (source-only or `no-build` section): `.qpk-receipt` MUST NOT override
         // `prepared_sha256`. Any forged/unexpected receipt entry for this package fails closed.
@@ -2381,6 +2406,7 @@ fn mapReleaseFetchErr(err: release_fetch.Error) FetchError {
         release_fetch.Error.InsecureUrl => FetchError.InsecureUrl,
         release_fetch.Error.TagMoved => FetchError.RefMoved,
         release_fetch.Error.ArchiveDigestMismatch => FetchError.HashMismatch,
+        release_fetch.Error.LockFlagConflict => FetchError.LockFlagConflict,
         release_fetch.Error.IoFailed => FetchError.IoFailed,
         release_fetch.Error.ReleasePageLimitExceeded, release_fetch.Error.InvalidReleaseMetadata, release_fetch.Error.CommandFailed => FetchError.CommandFailed,
     };
@@ -2881,6 +2907,7 @@ pub fn bindEdge(
     var eff_scope_list: std.ArrayListUnmanaged([]const u8) = .empty;
     defer eff_scope_list.deinit(allocator);
     try eff_scope_list.appendSlice(allocator, scope_names);
+    const allow_unscoped = dep.subdir == null;
     if (dep.source == .github) {
         if (dep.repo) |slug| {
             var owned_pub_rels: ?[]release_fetch.PublicRelease = null;
@@ -2892,15 +2919,20 @@ pub fn bindEdge(
                 break :blk_rels owned_pub_rels;
             };
             if (pub_rels_opt) |rels| {
-                release_filtered_ls = try release_fetch.filterListingByPublicReleasesAlloc(allocator, raw_ls_out, rels);
                 extra_prefixes = try release_fetch.collectReleaseTagPrefixesForPackageAlloc(allocator, rels, scope_names);
                 for (extra_prefixes) |p| try eff_scope_list.append(allocator, p);
+                release_filtered_ls = try release_fetch.filterListingByPublicReleasesAlloc(
+                    allocator,
+                    raw_ls_out,
+                    rels,
+                    eff_scope_list.items,
+                    allow_unscoped,
+                );
             }
         }
     }
     const ls_out = release_filtered_ls orelse raw_ls_out;
     const eff_scopes = eff_scope_list.items;
-    const allow_unscoped = dep.subdir == null;
 
     // Tier (a): pinned commits of the group (snapshot rev/HEAD + restart-computed commits).
     if (tiers.tier_a.len > 0) {
@@ -3655,6 +3687,9 @@ pub fn installDepWithOptions(
     errdefer if (resolved_commit) |c| allocator.free(c);
     var resolved_tag: ?[]u8 = null;
     errdefer if (resolved_tag) |t| allocator.free(t);
+    var resolved_archive_name: ?[]u8 = null;
+    errdefer if (resolved_archive_name) |an| allocator.free(an);
+    var resolved_archive_kind: ?manifest.ArchiveKind = null;
     var resolved_archive_sha256: ?[]u8 = null;
     errdefer if (resolved_archive_sha256) |h| allocator.free(h);
     var skip_build_prebuilt = false;
@@ -3673,9 +3708,20 @@ pub fn installDepWithOptions(
     //   If absent from the shared store, fail closed immediately with `StoreMiss` (zero network).
     var cloned_from_src_store = false;
     var cloned_prepared_tree = false;
+    if (!options.allow_resolution and options.from_source and options.locked_archive_kind == .prebuilt) {
+        const aname = options.locked_archive_name orelse "prebuilt archive";
+        std.debug.print(
+            "qpk: --from-source contradicts locked archive '{s}' (prebuilt) for '{s}'; run `qpk lock --from-source` or `qpk update --from-source {s}` to relock from source\n",
+            .{ aname, dep.name, dep.name },
+        );
+        return FetchError.LockFlagConflict;
+    }
     if (options.global_store) |gs| {
         if (options.locked_prepared_sha256) |locked_prep| {
             if (options.locked_source_sha256) |locked_src| {
+                const archive_mode_changed = options.allow_resolution and dep.source == .github and
+                    ((options.from_source and options.locked_archive_kind != .source) or
+                        (!options.from_source and options.locked_archive_kind == .source));
                 const eligible = if (options.offline)
                     true
                 else
@@ -3683,6 +3729,7 @@ pub fn installDepWithOptions(
                         options.locked_adapter == null and
                         dep.source != .path and
                         !options.allow_update and
+                        !archive_mode_changed and
                         dep.patches.items.len == 0 and
                         dep.effectiveAdapter() == .none);
                 if (eligible) {
@@ -3715,7 +3762,10 @@ pub fn installDepWithOptions(
                             resolved = try depNormalizedLocationAlloc(allocator, dep);
                             if (eff_commit) |c| resolved_commit = try lowerHexAlloc(allocator, c);
                             if (options.locked_tag) |lt| resolved_tag = try allocator.dupe(u8, lt);
+                            if (options.locked_archive_name) |lan| resolved_archive_name = try allocator.dupe(u8, lan);
+                            resolved_archive_kind = options.locked_archive_kind;
                             if (options.locked_archive_sha256) |la| resolved_archive_sha256 = try allocator.dupe(u8, la);
+                            if (options.locked_archive_kind == .prebuilt) skip_build_prebuilt = true;
                         },
                         .miss => {
                             try deleteRelTreeFsopen(allocator, install_rel);
@@ -3846,6 +3896,8 @@ pub fn installDepWithOptions(
                                 options.target_triple.os,
                                 options.target_triple.arch,
                                 options.from_source,
+                                options.locked_archive_name,
+                                dep.name,
                                 options.github_api_url,
                                 options.tool_env,
                             ) catch |err| return mapReleaseFetchErr(err);
@@ -3905,10 +3957,18 @@ pub fn installDepWithOptions(
                             );
                             resolved_commit = try lowerHexAlloc(allocator, expected.slice());
                             resolved = try depNormalizedLocationAlloc(allocator, dep);
-                            // Write new `tag`/`archive_sha256` fields only during resolution (`lock`/`update`)
-                            // or when already present in the lockfile (#1549).
+                            // Write new `tag`/`archive_*` fields only during resolution (`lock`/`update`)
+                            // or when already present in the lockfile (#1549, #1651). Preserving omitted
+                            // `archive_name`/`archive_kind` on locked replay keeps pre-#1651 v5 lockfiles
+                            // valid under `qpk install --frozen`.
                             if (options.allow_resolution or options.locked_tag != null or options.locked_archive_sha256 != null) {
                                 resolved_tag = try allocator.dupe(u8, sel.tag);
+                                if (options.allow_resolution or options.locked_archive_name != null) {
+                                    resolved_archive_name = try allocator.dupe(u8, sel.asset_name);
+                                }
+                                if (options.allow_resolution or options.locked_archive_kind != null) {
+                                    resolved_archive_kind = if (sel.is_prebuilt) .prebuilt else .source;
+                                }
                                 resolved_archive_sha256 = try allocator.dupe(u8, &sel.sha256);
                             }
                             if (sel.is_prebuilt) skip_build_prebuilt = true;
@@ -3947,6 +4007,8 @@ pub fn installDepWithOptions(
                 resolved_commit = try lowerHexAlloc(allocator, verified.commit);
                 resolved = try depNormalizedLocationAlloc(allocator, dep);
                 if (options.locked_tag) |lt| resolved_tag = try allocator.dupe(u8, lt);
+                if (options.locked_archive_name) |lan| resolved_archive_name = try allocator.dupe(u8, lan);
+                resolved_archive_kind = options.locked_archive_kind;
                 if (options.locked_archive_sha256) |la| resolved_archive_sha256 = try allocator.dupe(u8, la);
             }
         },
@@ -4409,13 +4471,38 @@ pub fn installDepWithOptions(
                 .miss => {
                     var prep_dir = store.Dir.openPath(allocator, install_rel) catch |err| return hashMapErr(err);
                     defer prep_dir.close();
-                    gs.publishSrc(&prepared, prep_dir.fd) catch |err| {
+                    const pub_out = gs.tryPublishSrc(&prepared, prep_dir.fd) catch |err| {
                         if (err == error.StoreCorrupted) {
                             std.debug.print("qpk: shared store entry src/{s} is corrupted; run `qpk store gc`\n", .{&prepared});
                         }
                         return mapGlobalStoreErr(err);
                     };
+                    switch (pub_out) {
+                        .published => {},
+                        .blocked => |sb| {
+                            std.debug.print(
+                                "qpk: note: skipped shared-store source cache write for '{s}' ({s}); continuing with verified project install\n",
+                                .{ dep.name, if (sb == .read_only) "read-only store" else "no space left on device" },
+                            );
+                        },
+                    }
                 },
+            }
+        }
+    }
+
+    const effective_section_mode: manifest.BuildMode = if (options.section_build_mode == .build or options.run_builds) .build else .no_build;
+    const derived_built = manifest.deriveEntryBuilt(effective_section_mode, effective_build != null, skip_build_prebuilt);
+    if (options.expected_fingerprint != null) {
+        if (options.locked_built) |lb| {
+            if (lb != derived_built) {
+                const sec_disp = options.section_key orelse options.target_triple.backend;
+                const sname = options.store_name orelse dep.name;
+                std.debug.print(
+                    "qpk: lockfile section '{s}' is out of date for '{s}' (built={}, expected built={}); run `qpk lock` to refresh {s}\n",
+                    .{ sec_disp, sname, lb, derived_built, manifest.LOCK_FILE },
+                );
+                return FetchError.ResolutionDrift;
             }
         }
     }
@@ -4426,6 +4513,9 @@ pub fn installDepWithOptions(
     var built_hit_digest: ?[64]u8 = null;
     if (effective_build) |bcmd| {
         const slot_name = options.store_name orelse dep.name;
+        if (!effective_run_dep_build and !skip_build_prebuilt and options.report_skipped_builds and options.request == null) {
+            std.debug.print("qpk: note: skipped build for '{s}' (--no-build); run `qpk install` to build\n", .{dep.name});
+        }
         const id = manifest.slotKeyDigest(base_id, resolved_commit);
         const triple = options.target_triple;
         const fallback_sec = try manifest.formatSectionKeyAlloc(
@@ -4447,8 +4537,8 @@ pub fn installDepWithOptions(
 
         if (options.request != null or (options.enforce_approval and effective_run_dep_build)) {
             if (options.request) |request| {
-                if (std.mem.eql(u8, request.name, slot_name)) {
-                    request.digest = token;
+                if (request.include_transitive or std.mem.eql(u8, request.name, slot_name)) {
+                    try request.record(allocator, token);
                     std.debug.print("qpk: {s} build {s} ({s})\n", .{ slot_name, bcmd_display, &token });
                 }
             } else {
@@ -4461,7 +4551,15 @@ pub fn installDepWithOptions(
                 approval.ensureApproved(allocator, io, options.home_env, token, prompt_info) catch |err| switch (err) {
                     error.OutOfMemory => return FetchError.OutOfMemory,
                     else => {
-                        std.debug.print("qpk: unapproved build for {s}. Run interactively on a TTY or run `qpk approve {s}` with the same target.\n", .{ slot_name, slot_name });
+                        if (options.approval_remedy) |remedy| {
+                            std.debug.print("qpk: unapproved build for {s}. Run interactively on a TTY or run:\n  {s}\n", .{ slot_name, remedy });
+                        } else if (options.approval_remedy_update) {
+                            const gflag: []const u8 = if (options.approval_remedy_global) " -g" else "";
+                            std.debug.print("qpk: unapproved build for {s}. Run interactively on a TTY or run:\n  qpk approve{s} --update {s} && qpk update{s}\n", .{ slot_name, gflag, slot_name, gflag });
+                        } else {
+                            const gflag: []const u8 = if (options.approval_remedy_global) " -g" else "";
+                            std.debug.print("qpk: unapproved build for {s}. Run interactively on a TTY or run `qpk approve{s} {s}` with the same target.\n", .{ slot_name, gflag, slot_name });
+                        }
                         return FetchError.BuildApprovalRequired;
                     },
                 };
@@ -4621,11 +4719,21 @@ pub fn installDepWithOptions(
                 if (!options.rebuild) {
                     var built_dir = store.Dir.openPath(allocator, install_rel) catch |err| return hashMapErr(err);
                     defer built_dir.close();
-                    const winner_digest = gs.publishBuilt(&bkey, &prepared, built_dir.fd) catch |err| {
+                    const pub_out = gs.tryPublishBuilt(&bkey, &prepared, built_dir.fd) catch |err| {
                         if (err == error.StoreCorrupted) {
                             std.debug.print("qpk: shared store entry built/{s} is corrupted; run `qpk store gc`\n", .{&bkey});
                         }
                         return mapGlobalStoreErr(err);
+                    };
+                    const winner_digest: [64]u8 = switch (pub_out) {
+                        .published => |d| d,
+                        .blocked => |sb| blk_pb: {
+                            std.debug.print(
+                                "qpk: note: skipped shared-store build cache write for '{s}' ({s}); continuing with verified project install\n",
+                                .{ dep.name, if (sb == .read_only) "read-only store" else "no space left on device" },
+                            );
+                            break :blk_pb local_digest;
+                        },
                     };
                     if (!std.mem.eql(u8, &winner_digest, &local_digest)) {
                         // Another concurrent installer won the `EEXIST` race with a distinct
@@ -4668,6 +4776,10 @@ pub fn installDepWithOptions(
         if (options.stage_receipt) |rec| {
             try rec.upsert(dep.kind, slot_name, bkey, prepared, built_digest);
         }
+    } else {
+        if (options.stage_receipt) |rec| {
+            rec.remove(dep.kind, options.store_name orelse dep.name);
+        }
     }
 
     // Lock v5 (#1272): portable `quickpack.lock` records `prepared_sha256` (never post-build
@@ -4701,6 +4813,8 @@ pub fn installDepWithOptions(
         .base_identity_sha256 = base_id,
         .commit = resolved_commit,
         .tag = resolved_tag,
+        .archive_name = resolved_archive_name,
+        .archive_kind = resolved_archive_kind,
         .archive_sha256 = resolved_archive_sha256,
         .adapter = resolved_adapter,
         .patches = applied_patches,
@@ -4708,7 +4822,7 @@ pub fn installDepWithOptions(
         .sha256 = sha_dup,
         .source_sha256 = source_sha,
         .prepared_sha256 = prepared_sha,
-        .built = ran_build,
+        .built = derived_built,
     };
 }
 
@@ -5837,7 +5951,10 @@ const GraphResolver = struct {
         var locked_src: ?[64]u8 = null;
         var locked_adapter: ?[]const u8 = null;
         var locked_tag: ?[]const u8 = null;
+        var locked_archive_name: ?[]const u8 = null;
+        var locked_archive_kind: ?manifest.ArchiveKind = null;
         var locked_archive_sha: ?[]const u8 = null;
+        var locked_built: ?bool = null;
         if (!self.options.allow_update) {
             for (self.snapshot.entries.items) |*se| {
                 if (se.kind != dep.kind or se.source != dep.source) continue;
@@ -5859,7 +5976,10 @@ const GraphResolver = struct {
                 }
                 locked_adapter = se.adapter;
                 locked_tag = se.tag;
+                locked_archive_name = se.archive_name;
+                locked_archive_kind = se.archive_kind;
                 locked_archive_sha = se.archive_sha256;
+                locked_built = se.built;
                 break;
             }
         }
@@ -5905,6 +6025,10 @@ const GraphResolver = struct {
                     .lock_fd = self.options.lock_fd,
                     .store_root = cache_root,
                     .run_builds = false,
+                    .report_skipped_builds = self.options.report_skipped_builds,
+                    .approval_remedy = self.options.approval_remedy,
+                    .approval_remedy_global = self.options.approval_remedy_global,
+                    .approval_remedy_update = self.options.approval_remedy_update,
                     .enforce_approval = self.options.enforce_approval,
                     .request = null,
                     .target_triple = self.options.target_triple,
@@ -5927,7 +6051,11 @@ const GraphResolver = struct {
                     .from_source = self.options.from_source,
                     .bound_tag = bound.tag,
                     .locked_tag = locked_tag,
+                    .locked_archive_name = locked_archive_name,
+                    .locked_archive_kind = locked_archive_kind,
                     .locked_archive_sha256 = locked_archive_sha,
+                    .section_build_mode = self.options.section_build_mode,
+                    .locked_built = locked_built,
                     .offline_miss_digest = &offline_miss_digest,
                 }) catch |err| {
                     if (err == FetchError.StoreMiss) self.reportOfflineStoreMiss(&offline_miss_digest, requester_from, key);
@@ -5996,6 +6124,10 @@ const GraphResolver = struct {
                     .lock_fd = self.options.lock_fd,
                     .store_root = self.options.store_root,
                     .run_builds = self.options.run_builds,
+                    .report_skipped_builds = self.options.report_skipped_builds,
+                    .approval_remedy = self.options.approval_remedy,
+                    .approval_remedy_global = self.options.approval_remedy_global,
+                    .approval_remedy_update = self.options.approval_remedy_update,
                     .explicit_allow_builds = self.options.explicit_allow_builds,
                     .any_ran_build = self.options.any_ran_build,
                     .prompt_approval = self.options.prompt_approval,
@@ -6024,7 +6156,11 @@ const GraphResolver = struct {
                     .from_source = self.options.from_source,
                     .bound_tag = bound.tag,
                     .locked_tag = locked_tag,
+                    .locked_archive_name = locked_archive_name,
+                    .locked_archive_kind = locked_archive_kind,
                     .locked_archive_sha256 = locked_archive_sha,
+                    .section_build_mode = self.options.section_build_mode,
+                    .locked_built = locked_built,
                     .offline_miss_digest = &offline_miss_digest,
                 }) catch |err| {
                     if (err == FetchError.StoreMiss) self.reportOfflineStoreMiss(&offline_miss_digest, requester_from, key);
@@ -6051,6 +6187,11 @@ const GraphResolver = struct {
                         .non_git_declared_version = ngv_copy,
                     });
                 }
+            }
+        }
+        if (use_walk_cache) {
+            if (self.options.stage_receipt) |rec| {
+                rec.remove(dep.kind, key);
             }
         }
 
@@ -7364,7 +7505,7 @@ fn liveStoreMatchesTargetSection(
             .ok => |*d| d,
             .missing, .wrong_type, .unreadable => return false,
         };
-        var digest_out = try verifyLockedDigest(a, pkg, e, null, &rec);
+        var digest_out = try verifyLockedDigest(a, pkg, e, null, &rec, true);
         defer digest_out.deinit(a);
         switch (digest_out) {
             .match => {},
@@ -7384,7 +7525,7 @@ fn verifySectionAgainstStore(
     target_os: []const u8,
     report_unexpected: bool,
 ) !void {
-    try verifyGenerationEntries(a, root, entries, target_os, &manifest.DepKind.ALL);
+    try verifyGenerationEntries(a, root, entries, target_os, &manifest.DepKind.ALL, true);
     var opened_st = try store.Store.openRoot(a, root);
     defer opened_st.deinit(a);
     switch (opened_st) {
@@ -7441,10 +7582,89 @@ fn verifyPackagePayload(a: Allocator, _: std.Io, live_dir: []const u8, payload: 
 
 // The lock inside the directory is authoritative during publication. The
 // project lock is a regular file so it remains portable through source control.
+/// Reconciles user-scope command links from the live `.quickpack/` tree when in user
+/// scope and either transaction recovery ran or `.qpk-bins-dirty` is present (#1624).
+fn reconcileUserScopeFromLiveStore(
+    a: Allocator,
+    io: std.Io,
+    home_env: home_env_mod.HomeEnv,
+    explicit_global_dir: ?[]const u8,
+    force_reconcile: bool,
+) !bool {
+    const bin_links = @import("bin_links.zig");
+    const gdir_opt = try bin_links.detectUserScopeGlobalDir(a, io, home_env, explicit_global_dir);
+    const gdir = gdir_opt orelse return false;
+    defer a.free(gdir);
+
+    const had_dirty = try bin_links.hasBinsDirty(a, gdir);
+    if (!force_reconcile and !had_dirty) return false;
+
+    var opened_live = try store.Store.openOptional(a, ".", .live);
+    defer opened_live.deinit(a);
+    if (opened_live != .ok) {
+        _ = try bin_links.reconcileGlobalBins(a, io, home_env, gdir, &.{});
+        try bin_links.clearBinsDirty(a, gdir);
+        return true;
+    }
+
+    var live_read = try lock_reader.read(a, opened_live.ok.fd, ".qpk-lock", store.STORE_LOCK_DISPLAY_PATH, .{
+        .command = "recover",
+        .missing = .empty,
+        .legacy_v1 = .allow,
+        .v4 = .allow,
+        .earlier_v4 = .rewrite,
+    });
+    defer live_read.deinit(a);
+    if (!live_read.wasPresent()) {
+        _ = try bin_links.reconcileGlobalBins(a, io, home_env, gdir, &.{});
+        try bin_links.clearBinsDirty(a, gdir);
+        return true;
+    }
+
+    const lf = &live_read.lock;
+    var entries_slice: []const manifest.LockEntry = &.{};
+    if (lf.isLegacy()) {
+        entries_slice = lf.entries.items;
+    } else if (lf.sections.items.len == 1) {
+        entries_slice = lf.sections.items[0].entries.items;
+    } else {
+        for (lf.sections.items) |*sec| {
+            var all_present = true;
+            for (sec.entries.items) |*e| {
+                var opened_pkg = try opened_live.ok.openPackage(e.kind, e.name);
+                defer opened_pkg.deinit(a);
+                if (opened_pkg != .ok) {
+                    all_present = false;
+                    break;
+                }
+            }
+            if (all_present) {
+                entries_slice = sec.entries.items;
+                break;
+            }
+        }
+    }
+
+    const roots = try bin_links.extractRootEntriesAlloc(a, entries_slice);
+    defer a.free(roots);
+    _ = try bin_links.reconcileGlobalBins(a, io, home_env, gdir, roots);
+    try bin_links.clearBinsDirty(a, gdir);
+    return true;
+}
+
 /// Opens the project generation for writing: acquires exclusive `LOCK_EX` on
-/// `.qpk-history/.lock`, runs crash recovery if pending, then reads lock & manifest.
-pub fn openGenerationWrite(a: Allocator, io: std.Io) !activation.Generation {
-    return activation.Generation.openWrite(a, io, pkg_journal_cfg);
+/// `.qpk-history/.lock`, runs crash recovery if pending, reconciles user-scope
+/// command links when recovery ran or `.qpk-bins-dirty` is set, then reads lock & manifest.
+pub fn openGenerationWrite(
+    a: Allocator,
+    io: std.Io,
+    home_env: home_env_mod.HomeEnv,
+    explicit_global_dir: ?[]const u8,
+) !activation.Generation {
+    var gen = try activation.Generation.openWrite(a, io, pkg_journal_cfg);
+    errdefer gen.deinit();
+    _ = try reconcileUserScopeFromLiveStore(a, io, home_env, explicit_global_dir, gen.recovered);
+    return gen;
 }
 
 /// Opens the project generation read-only: acquires shared `LOCK_SH` on
@@ -7454,9 +7674,86 @@ pub fn openGenerationRead(a: Allocator, io: std.Io) !activation.Generation {
     return activation.Generation.openRead(a, io, pkg_journal_cfg);
 }
 
-/// Recovers any interrupted project transaction under exclusive `LOCK_EX` (`qpk recover`).
-pub fn recoverProject(a: Allocator, io: std.Io) !bool {
-    return activation.Generation.recover(a, io, pkg_journal_cfg);
+/// Recovers any interrupted project transaction under exclusive `LOCK_EX` (`qpk recover`),
+/// and in user scope reconciles command links whenever recovery ran or `.qpk-bins-dirty` is present.
+pub fn recoverProject(
+    a: Allocator,
+    io: std.Io,
+    home_env: home_env_mod.HomeEnv,
+    explicit_global_dir: ?[]const u8,
+) !bool {
+    var gen = try activation.Generation.openWrite(a, io, pkg_journal_cfg);
+    defer gen.deinit();
+    const bin_reconciled = try reconcileUserScopeFromLiveStore(a, io, home_env, explicit_global_dir, gen.recovered);
+    return gen.recovered or bin_reconciled;
+}
+
+pub const PublishGenerationResult = struct {
+    outcome: activation.Generation.Outcome,
+    linked_bins: usize = 0,
+    unlinked_bins: usize = 0,
+};
+
+/// Single publish-and-reconcile owner for `.quickpack/` generations (#1624).
+/// In user scope (detected from `explicit_global_dir`, `<QUICKPACK_HOME>/global`, or
+/// `.qpk-bin-links.tsv`):
+/// 1. Pre-validates ALL root packages in `stage` BEFORE publishing;
+/// 2. Durably marks `.qpk-bins-dirty` BEFORE swapping `.quickpack/`;
+/// 3. Publishes via `gen.publishWithHooks`;
+/// 4. Immediately reconciles `QPK_INSTALL_DIR` / `$HOME/.local/bin` and `.qpk-bin-links.tsv`
+///    against the live root entries and clears `.qpk-bins-dirty`.
+pub fn publishGeneration(
+    allocator: Allocator,
+    io: std.Io,
+    gen: *activation.Generation,
+    stage: [:0]const u8,
+    lock_change: activation.Generation.LockChange,
+    hooks: activation.PublishHooks,
+    home_env: home_env_mod.HomeEnv,
+    explicit_global_dir: ?[]const u8,
+    root_entries: []const @import("bin_links.zig").RootBinTarget,
+    no_modify_path: bool,
+    build_path: []const u8,
+    retain_out: ?*bool,
+) anyerror!PublishGenerationResult {
+    const bin_links = @import("bin_links.zig");
+    const gdir_opt = try bin_links.detectUserScopeGlobalDir(allocator, io, home_env, explicit_global_dir);
+    defer if (gdir_opt) |g| allocator.free(g);
+
+    var was_dirty = false;
+    if (gdir_opt) |gdir| {
+        try bin_links.validateStagedGlobalBins(allocator, io, home_env, gdir, stage, root_entries);
+        was_dirty = try bin_links.hasBinsDirty(allocator, gdir);
+        try bin_links.markBinsDirty(allocator, gdir);
+    }
+
+    try checkpoint("crash:staged");
+    const pub_res = gen.publishWithHooks(stage, lock_change, hooks);
+    if (retain_out) |ro| ro.* = pub_res.outcome != .not_started;
+    if (pub_res.outcome == .not_started) {
+        if (gdir_opt) |gdir| {
+            if (!was_dirty) {
+                try bin_links.clearBinsDirty(allocator, gdir);
+            }
+        }
+    }
+    if (pub_res.err) |err| return err;
+
+    if (gdir_opt) |gdir| {
+        try checkpoint("crash:after-publish-before-bins");
+        const sres = try bin_links.reconcileGlobalBins(allocator, io, home_env, gdir, root_entries);
+        try bin_links.clearBinsDirty(allocator, gdir);
+        if (sres.linked > 0 and build_path.len > 0) {
+            try bin_links.ensureBinDirOnPath(allocator, home_env, build_path, no_modify_path);
+        }
+        return .{
+            .outcome = pub_res.outcome,
+            .linked_bins = sres.linked,
+            .unlinked_bins = sres.unlinked,
+        };
+    }
+
+    return .{ .outcome = pub_res.outcome };
 }
 
 /// Opens a read-only `ScanView` for `qpk scan` (acquires `LOCK_SH` when present,
@@ -7826,7 +8123,7 @@ fn kindMatchesFilter(kind: manifest.DepKind, kinds: ?[]const manifest.DepKind) b
 }
 
 pub fn verifyGeneration(a: Allocator, root: []const u8, lf: *const manifest.Lockfile) !void {
-    return verifyGenerationKinds(a, root, lf, null);
+    return verifyGenerationKinds(a, root, lf, null, true);
 }
 
 pub fn verifyGenerationEntries(
@@ -7835,6 +8132,7 @@ pub fn verifyGenerationEntries(
     entries: []const manifest.LockEntry,
     target_os: []const u8,
     kinds: ?[]const manifest.DepKind,
+    expect_receipts: bool,
 ) !void {
     var sec_buf = [_]manifest.LockSection{.{
         .key = @constCast(""),
@@ -7849,7 +8147,7 @@ pub fn verifyGenerationEntries(
         .entries = borrowedEntryList(entries),
         .sections = sec_list,
     };
-    return verifyGenerationKinds(a, root, &view, kinds);
+    return verifyGenerationKinds(a, root, &view, kinds, expect_receipts);
 }
 
 pub fn verifyGenerationKinds(
@@ -7857,6 +8155,7 @@ pub fn verifyGenerationKinds(
     root: []const u8,
     lf: *const manifest.Lockfile,
     kinds: ?[]const manifest.DepKind,
+    expect_receipts: bool,
 ) !void {
     const entries = lf.defaultEntries();
     var opened_st = try store.Store.openRoot(a, root);
@@ -7897,7 +8196,7 @@ pub fn verifyGenerationKinds(
         defer a.free(real);
         try checkNoEscapingSymlinksDir(a, pkg, real, "", 0);
         try assertNoGitMetadataFd(a, pkg.fd);
-        var digest_out = try verifyLockedDigest(a, pkg, &e, null, &rec);
+        var digest_out = try verifyLockedDigest(a, pkg, &e, null, &rec, expect_receipts);
         defer digest_out.deinit(a);
         switch (digest_out) {
             .match => {},
@@ -8473,7 +8772,7 @@ pub fn installTransactional(
     endpoint: []const u8,
     options: InstallOptions,
 ) !usize {
-    var owned_gen: ?activation.Generation = if (options.gen == null) try openGenerationWrite(allocator, io) else null;
+    var owned_gen: ?activation.Generation = if (options.gen == null) try openGenerationWrite(allocator, io, options.home_env, options.explicit_global_dir) else null;
     defer if (owned_gen) |*og| og.deinit();
     const gen: *activation.Generation = options.gen orelse &owned_gen.?;
 
@@ -8561,6 +8860,7 @@ pub fn installTransactional(
     defer a.free(live_runtime);
     var stage_receipt = receipt_mod.Receipt.init(allocator);
     defer stage_receipt.deinit();
+    var stage_started_clean = false;
     if (is_partial or ((options.remove_root != null or is_weight_remove) and !use_clean_remove)) {
         if (is_weight_install or is_weight_remove) {
             try cloneStoreToStage(a, io, stage, options.remove_weight);
@@ -8580,6 +8880,7 @@ pub fn installTransactional(
             stage_receipt = prior_rec;
         }
     } else {
+        stage_started_clean = true;
         try resetStageClean(a, io, stage, live_runtime);
     }
 
@@ -8591,10 +8892,24 @@ pub fn installTransactional(
     defer shared_releases.deinit(allocator);
 
     // Open per-user shared store under a single `LOCK_SH` for the entire transaction (#1272).
-    var gs_opt: ?global_store.GlobalStore = if (options.use_shared_store and options.request == null)
-        global_store.GlobalStore.open(allocator, options.home_env, .shared) catch |err| return mapGlobalStoreErr(err)
-    else
-        null;
+    // On online installs where `$QUICKPACK_HOME` cannot be created due to EROFS/ENOSPC, warn
+    // and continue without the shared cache (always fail closed on `AccessDenied` or `--offline`).
+    var gs_opt: ?global_store.GlobalStore = if (options.use_shared_store and options.request == null) blk_gs: {
+        if (options.offline) {
+            break :blk_gs global_store.GlobalStore.open(allocator, options.home_env, .shared) catch |err| return mapGlobalStoreErr(err);
+        }
+        const open_out = global_store.GlobalStore.openOptionalOnStorageBlock(allocator, options.home_env, .shared) catch |err| return mapGlobalStoreErr(err);
+        break :blk_gs switch (open_out) {
+            .opened => |gs| gs,
+            .blocked => |sb| blk_blk: {
+                std.debug.print(
+                    "qpk: note: shared store unavailable ({s}); continuing without shared cache\n",
+                    .{if (sb == .read_only) "read-only filesystem" else "no space left on device"},
+                );
+                break :blk_blk null;
+            },
+        };
+    } else null;
     defer if (gs_opt) |*gs| gs.close();
 
     var clone_mode_reported: ?fsopen.CloneMode = null;
@@ -8604,17 +8919,17 @@ pub fn installTransactional(
         rebuilt_refreshes.deinit(allocator);
     }
 
-    // Single-owner section `build_mode` policy (#1355):
-    // - Filtered runs (`install <name>`, `add`, `update <name>`, `lock <name>`) and `qpk remove`
-    //   read `prior_sec.buildMode()` and keep it instead of guessing from current run flags.
-    // - Only a full install/lock/update (or v1-v4 migration) sets or changes `build_mode`.
+    // Single-owner section `build_mode` policy (#1355 + #1624 D5):
+    // - An existing `build_mode: build` section is NEVER downgraded to `no-build` by
+    //   filtered runs, `--no-build`, unfiltered `update`, or `lock`.
+    // - Filtered runs and `qpk remove` preserve `prior_sec.buildMode()`.
     // - If a filtered install runs a build in an existing `no-build` section, it escalates to a
     //   full install for that section in `build` mode with a one-line notice.
     const prior_mode_opt: ?manifest.BuildMode = if (!full_rewrite and prior_sec_opt != null)
         prior_sec_opt.?.buildMode()
     else
         null;
-    const preserve_mode = (is_partial or options.preserve_section_build_mode) and prior_mode_opt != null;
+    const preserve_mode = (is_partial or options.preserve_section_build_mode or options.lock_only or prior_mode_opt == .build) and prior_mode_opt != null;
     var section_mode: manifest.BuildMode = if (preserve_mode)
         prior_mode_opt.?
     else if (options.explicit_allow_builds)
@@ -8632,11 +8947,17 @@ pub fn installTransactional(
     opts.section_key = options.section_key orelse options.expected_section_key orelse section_key;
     opts.any_ran_build = &any_ran_build_flag;
     opts.explicit_allow_builds = section_mode.allowsBuilds();
+    opts.section_build_mode = section_mode;
     if (is_weight_install and !is_partial) {
         opts.install_weight_full_walk = true;
+        if (section_mode == .build) {
+            opts.run_builds = true;
+            opts.prompt_approval = false;
+        }
     }
-    if (use_clean_remove and preserve_mode and section_mode == .build) {
+    if (use_clean_remove and section_mode == .build) {
         opts.run_builds = true;
+        opts.prompt_approval = false;
     }
     opts.global_store = if (gs_opt) |*gs| gs else null;
     opts.stage_receipt = &stage_receipt;
@@ -8671,16 +8992,25 @@ pub fn installTransactional(
             );
             section_mode = .build;
             opts.explicit_allow_builds = true;
+            opts.section_build_mode = .build;
         } else if (section_mode == .no_build and any_ran_build_flag) {
             section_mode = .build;
             opts.explicit_allow_builds = true;
+            opts.section_build_mode = .build;
         }
         did_full_walk = true;
-        if (is_weight_install) opts.install_weight_full_walk = true;
+        if (is_weight_install) {
+            opts.install_weight_full_walk = true;
+            if (section_mode == .build) {
+                opts.run_builds = true;
+                opts.prompt_approval = false;
+            }
+        }
         stage_receipt.deinit();
         stage_receipt = receipt_mod.Receipt.init(allocator);
         for (rebuilt_refreshes.items) |*rr| rr.deinit(allocator);
         rebuilt_refreshes.clearRetainingCapacity();
+        stage_started_clean = true;
         try resetStageClean(a, io, stage, live_runtime);
         const full_res = try runGraphResolution(allocator, io, m, &working_lock, &.{}, upd_filter, endpoint, opts);
         break :blk_run full_res.installed_count;
@@ -8692,8 +9022,36 @@ pub fn installTransactional(
     }
 
     if (options.request) |request| {
-        try approval.check(allocator, io, options.home_env, request.digest orelse return error.NoMatchingBuild, true);
+        const tokens = request.recordedSlice();
+        if (tokens.len == 0) return error.NoMatchingBuild;
+        for (tokens) |tok| {
+            try approval.check(allocator, io, options.home_env, tok, true);
+        }
         return count;
+    }
+
+    // Promote `no_build` -> `build` BEFORE receipt pruning whenever a full default-build
+    // `qpk install` executed at least one build (#1271), and stamp root edges with `"build"`.
+    const root_from = try manifest.formatRootFromAlloc(a, m.name);
+    if (did_full_walk and !preserve_mode and section_mode == .no_build and any_ran_build_flag) {
+        if (filter.len != 0 and prior_mode_opt == .no_build) {
+            std.debug.print(
+                "qpk: switching section '{s}' from no-build to build mode (running full install for section)\n",
+                .{section_key},
+            );
+        }
+        section_mode = .build;
+        var stamp_opts = opts;
+        stamp_opts.explicit_allow_builds = true;
+        for (working_lock.entries.items) |*entry| {
+            for (entry.edges.items) |*edge| {
+                if (std.mem.eql(u8, edge.from, root_from)) {
+                    if (m.findDepConst(entry.name)) |d| {
+                        edge.request_sha256 = try requestDigest(a, m, d, endpoint, stamp_opts);
+                    }
+                }
+            }
+        }
     }
 
     // Fires with a populated staging slot after copy/extract/build work completes and
@@ -8709,6 +9067,8 @@ pub fn installTransactional(
             ri -= 1;
             const re = &stage_receipt.entries.items[ri];
             const still_built = blk_p: {
+                if (!section_mode.allowsBuilds()) break :blk_p false;
+                if (stage_started_clean and !opts.run_builds) break :blk_p false;
                 for (working_lock.entries.items) |*we| {
                     if (we.built and we.kind == re.kind and std.mem.eql(u8, we.name, re.name)) break :blk_p true;
                 }
@@ -8735,7 +9095,7 @@ pub fn installTransactional(
     }
 
     try runtimeLibrariesEntries(allocator, stage, working_lock.entries.items, triple.os, io, null);
-    try verifyGenerationEntries(allocator, stage, working_lock.entries.items, triple.os, null);
+    try verifyGenerationEntries(allocator, stage, working_lock.entries.items, triple.os, null, opts.run_builds);
 
     // Remove any stale `.quickpack/THIRD_PARTY_NOTICES.md` carried over from an older store
     // (notices are generated at `qpk notices` / `qpk publish`, never written during install).
@@ -8757,23 +9117,6 @@ pub fn installTransactional(
     }
 
     // A filtered operation can still cover the entire active project.
-    const root_from = try manifest.formatRootFromAlloc(a, m.name);
-    if (did_full_walk and !preserve_mode and section_mode == .no_build and any_ran_build_flag) {
-        // At least one dependency ran a build during a full default-build `qpk install` (#1271):
-        // promote the section to `build` mode and stamp every root edge with `"build"`.
-        section_mode = .build;
-        var stamp_opts = opts;
-        stamp_opts.explicit_allow_builds = true;
-        for (working_lock.entries.items) |*entry| {
-            for (entry.edges.items) |*edge| {
-                if (std.mem.eql(u8, edge.from, root_from)) {
-                    if (m.findDepConst(entry.name)) |d| {
-                        edge.request_sha256 = try requestDigest(a, m, d, endpoint, stamp_opts);
-                    }
-                }
-            }
-        }
-    }
     const no_extra_roots = for (working_lock.entries.items) |*entry| {
         if (!entry.hasRequester(root_from)) continue;
         const root = m.findDepConst(entry.name) orelse break false;
@@ -8821,6 +9164,21 @@ pub fn installTransactional(
             try new_section.fingerprintOrder(allocator, m, new_section.buildMode().allowsBuilds(), options.inputs_digest, options.sort_lists)
         else
             null;
+        if (options.expected_fingerprint != null) {
+            if (prior_sec_opt) |ps| {
+                for (new_section.entries.items) |*ne| {
+                    if (ps.findEntry(ne.name)) |oe| {
+                        if (oe.built != ne.built) {
+                            std.debug.print(
+                                "qpk: lockfile section '{s}' is out of date for '{s}' (built={}, expected built={}); run `qpk lock` to refresh {s}\n",
+                                .{ new_section.key, ne.name, oe.built, ne.built, manifest.LOCK_FILE },
+                            );
+                            return error.ResolutionDrift;
+                        }
+                    }
+                }
+            }
+        }
         if (options.expected_fingerprint) |expected| {
             if (new_section.resolution == null or !std.mem.eql(u8, &expected, &new_section.resolution.?))
                 return error.FrozenResolutionMismatch;
@@ -8844,6 +9202,27 @@ pub fn installTransactional(
     }
 
     const lock = try lf.serialize(a);
+    if (options.lock_only) {
+        // `qpk lock` writes `quickpack.lock` durably under `LOCK_EX` and deletes staging
+        // without touching `.quickpack/` or user command links (#1624 row 8).
+        try gen.writeLockOnly(lock);
+        if (was_v4_rewrite) {
+            if (old_read.lock.v4_lock) {
+                lock_reader.printV4MigrationNotice(&old_read.lock);
+            } else {
+                lf.v4_lock = true;
+                lock_reader.printV4MigrationNotice(lf);
+                lf.v4_lock = false;
+            }
+        }
+        if (lf.earlier_v4_dropped_sections > 0) {
+            lock_reader.printEarlierV4RewriteNotice(lf, section_key);
+        } else if (old_read.lock.earlier_v4_dropped_sections > 0) {
+            lock_reader.printEarlierV4RewriteNotice(&old_read.lock, section_key);
+        }
+        return count;
+    }
+
     try activation.writeFileDurable(a, io, try childPath(a, stage, ".qpk-lock"), lock);
     var prior_lock_path: ?[]const u8 = null;
     if (old) |bytes| {
@@ -8858,29 +9237,35 @@ pub fn installTransactional(
     } else {
         try activation.writeFileDurable(a, io, try childPath(a, stage, ".qpk-previous"), std.fs.path.basename(slot));
     }
-    if (options.pre_publish_bin_global_dir) |gdir| {
-        const bin_links = @import("bin_links.zig");
-        try bin_links.validateStagedGlobalDepBins(
-            allocator,
-            io,
-            options.home_env,
-            gdir,
-            stage,
-            m,
-            filter,
-            endpoint,
-        );
-    }
-    try checkpoint("crash:staged");
+
+    const bin_links = @import("bin_links.zig");
+    const active_entries: []const manifest.LockEntry = if (lf.sectionFor(triple)) |sec|
+        sec.entries.items
+    else
+        &.{};
+    const root_bin_targets = try bin_links.extractRootEntriesAlloc(a, active_entries);
+
     const lock_change: activation.Generation.LockChange = if (options.expected_fingerprint != null) blk: {
         // Frozen CI only publishes the verified store. Preserve the existing
         // lock bytes, metadata and inode, even for a cold installation.
         if (!std.mem.eql(u8, old orelse return error.MissingLock, lock)) return error.FrozenResolutionMismatch;
         break :blk .{ .keep = lock };
     } else .{ .replace = .{ .bytes = lock, .prior_payload_path = prior_lock_path } };
-    const pub_res = gen.publishWithHooks(stage, lock_change, pkgPublishHooks());
-    retain = pub_res.outcome != .not_started;
-    if (pub_res.err) |err| return err;
+
+    _ = try publishGeneration(
+        allocator,
+        io,
+        gen,
+        stage,
+        lock_change,
+        pkgPublishHooks(),
+        options.home_env,
+        options.explicit_global_dir,
+        root_bin_targets,
+        options.no_modify_path,
+        options.build_path,
+        &retain,
+    );
 
     // Release `LOCK_SH` before opportunistic `LOCK_EX | LOCK_NB` store refresh / staging sweep.
     if (gs_opt) |*gs| {
@@ -8895,28 +9280,13 @@ pub fn installTransactional(
         };
         std.debug.print("qpk: materialized from shared store ({s})\n", .{mode_str});
     }
-    if (rebuilt_refreshes.items.len > 0) {
-        var opened_live = try store.Store.openOptional(a, ".", .live);
-        defer opened_live.deinit(a);
-        if (opened_live == .ok) {
-            for (rebuilt_refreshes.items) |*rr| {
-                var opened_pkg = try opened_live.ok.openPackage(rr.kind, rr.slot_name);
-                defer opened_pkg.deinit(a);
-                if (opened_pkg == .ok) {
-                    try global_store.GlobalStore.tryRefreshBuiltOnRebuild(
-                        allocator,
-                        options.home_env,
-                        &rr.build_key,
-                        &rr.prepared_sha256,
-                        opened_pkg.ok.fd,
-                    );
-                }
-            }
-        }
-    }
-    if (options.use_shared_store) {
-        _ = try global_store.GlobalStore.trySweepStaging(allocator, options.home_env);
-    }
+    // Post-commit shared-store maintenance is strictly opportunistic (#1628 point 2):
+    // ENOSPC/EROFS after publish MUST NOT abort or skip `gen.writeManifest` (and command
+    // links were already reconciled above inside `publishGeneration`).
+    runPostPublishStoreMaintenance(allocator, a, options.home_env, options.use_shared_store, rebuilt_refreshes.items) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => std.debug.print("qpk: note: skipped optional shared-store maintenance ({s})\n", .{@errorName(err)}),
+    };
 
     if (was_v4_rewrite) {
         if (old_read.lock.v4_lock) {
@@ -8935,11 +9305,48 @@ pub fn installTransactional(
     return count;
 }
 
-pub fn rollback(allocator: Allocator, io: std.Io) !void {
+fn runPostPublishStoreMaintenance(
+    allocator: Allocator,
+    a: Allocator,
+    home_env: home_env_mod.HomeEnv,
+    use_shared_store: bool,
+    rebuilt_refreshes: []const RebuiltRefresh,
+) anyerror!void {
+    try checkpoint("enospc:post-publish-store");
+    if (rebuilt_refreshes.len > 0) {
+        var opened_live = try store.Store.openOptional(a, ".", .live);
+        defer opened_live.deinit(a);
+        if (opened_live == .ok) {
+            for (rebuilt_refreshes) |*rr| {
+                var opened_pkg = try opened_live.ok.openPackage(rr.kind, rr.slot_name);
+                defer opened_pkg.deinit(a);
+                if (opened_pkg == .ok) {
+                    try global_store.GlobalStore.tryRefreshBuiltOnRebuild(
+                        allocator,
+                        home_env,
+                        &rr.build_key,
+                        &rr.prepared_sha256,
+                        opened_pkg.ok.fd,
+                    );
+                }
+            }
+        }
+    }
+    if (use_shared_store) {
+        _ = try global_store.GlobalStore.trySweepStaging(allocator, home_env);
+    }
+}
+
+pub fn rollback(
+    allocator: Allocator,
+    io: std.Io,
+    home_env: home_env_mod.HomeEnv,
+    explicit_global_dir: ?[]const u8,
+) !void {
     var scratch = std.heap.ArenaAllocator.init(allocator);
     defer scratch.deinit();
     const a = scratch.allocator();
-    var gen = try openGenerationWrite(a, io);
+    var gen = try openGenerationWrite(a, io, home_env, explicit_global_dir);
     defer gen.deinit();
     var opened_live = try store.Store.open(a, ".", .live);
     defer opened_live.deinit(a);
@@ -8986,8 +9393,10 @@ pub fn rollback(allocator: Allocator, io: std.Io) !void {
     const expected_hex = try manifest.requireTreeDigestV2(std.mem.trim(u8, digest, " \t\r\n"), id);
     const actual = try sha256Path(allocator, stage);
     if (!std.ascii.eqlIgnoreCase(expected_hex, &actual)) return error.HashMismatch;
+    var matched_entries: []const manifest.LockEntry = &.{};
     if (slot_lock.lock.isLegacy()) {
         try verifySectionAgainstStore(allocator, stage, slot_lock.lock.entries.items, backend_catalog.osNameFromTag(builtin.os.tag), true);
+        matched_entries = slot_lock.lock.entries.items;
     } else {
         // #953 R2: a section passes only if every entry verifies AND the store holds no
         // package outside that section (so a zero-entry section passes only for an empty store).
@@ -8995,6 +9404,7 @@ pub fn rollback(allocator: Allocator, io: std.Io) !void {
         var matched = false;
         for (slot_lock.lock.sections.items) |*sec| {
             verifySectionAgainstStore(allocator, stage, sec.entries.items, sec.os, report_unexpected) catch continue;
+            matched_entries = sec.entries.items;
             matched = true;
             break;
         }
@@ -9006,12 +9416,22 @@ pub fn rollback(allocator: Allocator, io: std.Io) !void {
             return error.HashMismatch;
         }
     }
-    const pub_res = gen.publishWithHooks(
+    const bin_links = @import("bin_links.zig");
+    const root_bin_targets = try bin_links.extractRootEntriesAlloc(a, matched_entries);
+    _ = try publishGeneration(
+        allocator,
+        io,
+        &gen,
         stage,
         .{ .replace = .{ .bytes = bytes, .prior_payload_path = try childPath(a, stage, ".qpk-lock") } },
         pkgPublishHooks(),
+        home_env,
+        explicit_global_dir,
+        root_bin_targets,
+        true,
+        "",
+        null,
     );
-    if (pub_res.err) |err| return err;
 }
 
 test "#953 R2: verifyPackagePayload verifies single-section and multi-section v4 locks and refuses corrupt or zero-entry stores" {
@@ -9175,7 +9595,7 @@ test "#953 R1/R2: recovery (openGeneration) and rollback enforce section-exact s
     try tmp.dir.writeFile(io, .{ .sub_path = ".quickpack/.qpk-previous", .data = "qpk-0001" });
 
     // Rollback to legitimate no-deps history slot succeeds.
-    try rollback(a, io);
+    try rollback(a, io, .{}, null);
 
     // 2. Rollback to a zero-entry history slot whose store holds a planted package MUST fail
     //    with error.HashMismatch (even when slot/digest matches the forged store; kills M1).
@@ -9188,7 +9608,7 @@ test "#953 R1/R2: recovery (openGeneration) and rollback enforce section-exact s
     try tmp.dir.writeFile(io, .{ .sub_path = ".qpk-history/qpk-0002/lock", .data = empty_lock_bytes });
     try tmp.dir.writeFile(io, .{ .sub_path = ".qpk-history/qpk-0002/digest", .data = forged_empty_digest });
     try tmp.dir.writeFile(io, .{ .sub_path = ".quickpack/.qpk-previous", .data = "qpk-0002" });
-    try std.testing.expectError(error.HashMismatch, rollback(a, io));
+    try std.testing.expectError(error.HashMismatch, rollback(a, io, .{}, null));
 
     // 3. Rollback to an earlier-v4 history slot (gpu_family / '+' section key) MUST refuse
     //    with error.LockFromEarlierQpk (R1 owner ruling a; kills M2).
@@ -9211,7 +9631,7 @@ test "#953 R1/R2: recovery (openGeneration) and rollback enforce section-exact s
     try tmp.dir.writeFile(io, .{ .sub_path = ".qpk-history/qpk-0003/lock", .data = earlier_v4_lock });
     try tmp.dir.writeFile(io, .{ .sub_path = ".qpk-history/qpk-0003/digest", .data = old_v4_digest });
     try tmp.dir.writeFile(io, .{ .sub_path = ".quickpack/.qpk-previous", .data = "qpk-0003" });
-    try std.testing.expectError(error.LockFromEarlierQpk, rollback(a, io));
+    try std.testing.expectError(error.LockFromEarlierQpk, rollback(a, io, .{}, null));
 
     // 3b. Rollback to a non-empty section whose store also carries a planted extra package MUST
     //     fail closed with error.HashMismatch (even when slot/digest matches).
@@ -9226,7 +9646,7 @@ test "#953 R1/R2: recovery (openGeneration) and rollback enforce section-exact s
     try tmp.dir.writeFile(io, .{ .sub_path = ".qpk-history/qpk-0004/lock", .data = pkg_lock_bytes });
     try tmp.dir.writeFile(io, .{ .sub_path = ".qpk-history/qpk-0004/digest", .data = extra_stage_digest });
     try tmp.dir.writeFile(io, .{ .sub_path = ".quickpack/.qpk-previous", .data = "qpk-0004" });
-    try std.testing.expectError(error.HashMismatch, rollback(a, io));
+    try std.testing.expectError(error.HashMismatch, rollback(a, io, .{}, null));
 
     // 4. Recovery entry point (`openGeneration`) on a real interrupted publish exchange:
     //    (a) empty store + zero-entry lock commits cleanly;
@@ -9250,7 +9670,7 @@ test "#953 R1/R2: recovery (openGeneration) and rollback enforce section-exact s
         try tmp.dir.createDirPath(io, ".qpk-history/qpk-stage-empty/store");
         try tmp.dir.writeFile(io, .{ .sub_path = ".qpk-history/qpk-stage-empty/store/.qpk-lock", .data = empty_lock_bytes });
         {
-            var g = try openGenerationWrite(a, io);
+            var g = try openGenerationWrite(a, io, .{}, null);
             defer g.deinit();
             const res = g.publishWithHooks(
                 ".qpk-history/qpk-stage-empty/store",
@@ -9260,7 +9680,7 @@ test "#953 R1/R2: recovery (openGeneration) and rollback enforce section-exact s
             try std.testing.expectEqual(error.InjectedCrash, res.err.?);
         }
         // Empty live store + zero-entry lock is valid -> recovery commits it.
-        var gen_ok = try openGenerationWrite(a, io);
+        var gen_ok = try openGenerationWrite(a, io, .{}, null);
         defer gen_ok.deinit();
         const committed_lock = (try gen_ok.lock()).?;
         try std.testing.expectEqualStrings(empty_lock_bytes, committed_lock);
@@ -9278,7 +9698,7 @@ test "#953 R1/R2: recovery (openGeneration) and rollback enforce section-exact s
         try tmp.dir.writeFile(io, .{ .sub_path = ".qpk-history/qpk-stage-forged/store/libs/pkg_a/f.txt", .data = "ok\n" });
         try tmp.dir.writeFile(io, .{ .sub_path = ".qpk-history/qpk-stage-forged/store/.qpk-lock", .data = empty_lock_bytes });
         {
-            var g = try openGenerationWrite(a, io);
+            var g = try openGenerationWrite(a, io, .{}, null);
             defer g.deinit();
             const res = g.publishWithHooks(
                 ".qpk-history/qpk-stage-forged/store",
@@ -9287,7 +9707,7 @@ test "#953 R1/R2: recovery (openGeneration) and rollback enforce section-exact s
             );
             try std.testing.expectEqual(error.InjectedCrash, res.err.?);
         }
-        var gen_rb = try openGenerationWrite(a, io);
+        var gen_rb = try openGenerationWrite(a, io, .{}, null);
         defer gen_rb.deinit();
         const rolled_back_lock = (try gen_rb.lock()).?;
         try std.testing.expectEqualStrings(pkg_lock_bytes, rolled_back_lock);
@@ -10860,7 +11280,7 @@ test "GraphResolver: Bug 4 companion — SemVer range edge whose group tier (a) 
     try std.testing.expectEqualStrings(c1, picked.commit.?);
 }
 
-test "error-path: openGenerationWrite, openGenerationRead, recoverProject, extractArchiveRootInStagingWithLimits, verifyFrozenSectionReleasePins" {
+test "error-path: openGenerationWrite, openGenerationRead, recoverProject, reconcileUserScopeFromLiveStore, publishGeneration, runPostPublishStoreMaintenance, extractArchiveRootInStagingWithLimits, verifyFrozenSectionReleasePins" {
     const qsgate = @import("qsgate");
     const gpa = std.testing.allocator;
     const io = std.testing.io;
@@ -10877,14 +11297,35 @@ test "error-path: openGenerationWrite, openGenerationRead, recoverProject, extra
     const runs = try qsgate.run(struct {
         fn runAll(a: Allocator, io_h: std.Io) !void {
             {
-                var gw = try openGenerationWrite(a, io_h);
-                gw.deinit();
+                var gwe = try openGenerationWrite(a, io_h, .{}, null);
+                defer gwe.deinit();
+                try runPostPublishStoreMaintenance(a, a, .{}, false, &.{});
+                var stg_dir = try fsopen.makeDirBeneath(a, fsopen.CWD, ".qpk-history/ep1-stg", .{ .source = .project, .max_bytes = 0 });
+                stg_dir.close();
+                defer fsopen.deleteRelTreeBestEffort(a, ".qpk-history/ep1-stg");
+                const empty_lock = "version: 5\nsections: {}\n";
+                try activation.writeFileDurable(a, io_h, ".qpk-history/ep1-stg/.qpk-lock", empty_lock);
+                _ = try publishGeneration(
+                    a,
+                    io_h,
+                    &gwe,
+                    ".qpk-history/ep1-stg",
+                    .{ .replace = .{ .bytes = empty_lock, .prior_payload_path = null } },
+                    .{},
+                    .{},
+                    null,
+                    &.{},
+                    true,
+                    "",
+                    null,
+                );
             }
             {
                 var gr = try openGenerationRead(a, io_h);
                 gr.deinit();
             }
-            _ = try recoverProject(a, io_h);
+            _ = try recoverProject(a, io_h, .{}, null);
+            _ = try reconcileUserScopeFromLiveStore(a, io_h, .{}, null, false);
             if (extractArchiveRootInStagingWithLimits(a, io_h, "missing.unknown", "out", "demo", ".staging", .{})) |_| {} else |err| {
                 if (err == error.OutOfMemory) return error.OutOfMemory;
             }

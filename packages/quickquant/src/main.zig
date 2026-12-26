@@ -3,7 +3,6 @@
 //! Commands:
 //! - `qquant formats`                                         List all 29 supported formats & bit-rates
 //! - `qquant plans`                                           List all 9 built-in production quantization plans
-//! - `qquant bench`                                           Accuracy/SNR benchmark across all 29 formats
 //! - `qquant inspect <model.safetensors|model.gguf>`          Inspect tensors & estimate footprints
 //! - `qquant plan <model.safetensors> [--plan <name>]`        Print JSON mixed-precision quantization plan
 //! - `qquant convert <in.safetensors> <out.safetensors|out.gguf> [--format <f> | --plan <p> (.safetensors only)]`
@@ -22,7 +21,6 @@ const USAGE =
     \\Usage:
     \\  qquant formats                                           List all 29 quantization formats
     \\  qquant plans                                             List all 9 built-in mixed-precision quantization plans
-    \\  qquant bench                                             Benchmark all 29 formats on LLM weights
     \\  qquant inspect <model.safetensors|model.gguf>            Inspect tensors & estimate footprints
     \\  qquant plan <model.safetensors> [--plan <name>]          Emit JSON mixed-precision quantization plan
     \\  qquant convert <in.safetensors> <out.safetensors|.gguf>  Convert model (--format <fmt>; --plan <name> for .safetensors)
@@ -74,40 +72,6 @@ pub fn main(init: std.process.Init) !void {
         std.debug.print("  {s:<18} {s:<18} {s}\n", .{ "PLAN", "DEFAULT", "DESCRIPTION" });
         for (qq.plans.ALL_PLANS) |p| {
             std.debug.print("  {s:<18} {s:<18} {s}\n", .{ p.name, p.default_format.name(), p.description });
-        }
-        return;
-    }
-
-    if (std.mem.eql(u8, cmd, "bench")) {
-        var row: [1024]f32 = undefined;
-        var s: u64 = 0x5153_5155_414e_5431;
-        for (0..1024) |i| {
-            var acc: f32 = 0.0;
-            for (0..6) |_| {
-                s = s *% 6364136223846793005 +% 1442695040888963407;
-                const u: f32 = @as(f32, @floatFromInt((s >> 40) & 0xFFFFFF)) / 16777216.0;
-                acc += u - 0.5;
-            }
-            row[i] = acc * 0.5;
-        }
-        row[42] = 5.5;
-        row[777] = -4.8;
-
-        std.debug.print("  {s:<20} {s:>8} {s:>10} {s:>10} {s:>10} {s:>10}\n", .{ "FORMAT", "BPW", "SNR (dB)", "COS_SIM", "RMSE", "MAX_ABS" });
-        var scratch_out: [4096]u8 = undefined;
-        var deq: [1024]f32 = undefined;
-        for (qq.QuantFormat.ALL) |fmt| {
-            const written = try qq.quantizeRow(fmt, &row, &scratch_out);
-            try qq.dequantizeRow(fmt, scratch_out[0..written], &deq);
-            const m = qq.computeErrorMetrics(&row, &deq);
-            std.debug.print("  {s:<20} {d:>8.3} {d:>10.2} {d:>10.6} {d:>10.5} {d:>10.5}\n", .{
-                fmt.name(),
-                fmt.bitsPerWeight(),
-                m.snr_db,
-                m.cosine_sim,
-                m.rmse,
-                m.max_abs,
-            });
         }
         return;
     }

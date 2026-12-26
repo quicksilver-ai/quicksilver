@@ -1093,6 +1093,20 @@ pub const rows = [_]Row{
                 .remover = "none: audited typed source",
             },
             .{
+                .site = .{ .path = "packages/quickformats/src/containers/gguf.zig", .decl = "GgufFile.openMetadata" },
+                .name = "typed",
+                .count = 1,
+                .reason = "caller-supplied GGUF model file path for metadata-only read (#1661)",
+                .remover = "none: audited typed source",
+            },
+            .{
+                .site = .{ .path = "packages/quickformats/src/containers/gguf.zig", .decl = "GgufFile.openMetadataAt" },
+                .name = "entry",
+                .count = 1,
+                .reason = "single-component .gguf file inside anchored model directory for metadata-only read (supports HF Hub snapshot blob symlinks, #1661)",
+                .remover = "none: audited entry source",
+            },
+            .{
                 .site = .{ .path = "packages/quickpack/src/activation.zig", .decl = "setCurrent" },
                 .name = "typed",
                 .count = 1,
@@ -1463,6 +1477,41 @@ pub const rows = [_]Row{
                 .reason = "caller-supplied model index/config file path",
                 .remover = "none: audited typed source",
             },
+            .{
+                .site = .{ .path = "packages/quickengine/src/logits_dump.zig", .decl = "validatePath" },
+                .name = "output",
+                .count = 1,
+                .reason = "single-owner KLD diagnostic prompt-logits dump open validation (0600, O_NOFOLLOW, refuses symlink/non-empty/wide-mode)",
+                .remover = "none: audited output source",
+            },
+            .{
+                .site = .{ .path = "packages/quickengine/src/logits_dump.zig", .decl = "currentSize" },
+                .name = "output",
+                .count = 1,
+                .reason = "single-owner KLD diagnostic prompt-logits dump pre-request watermark stat (O_NOFOLLOW)",
+                .remover = "none: audited output source",
+            },
+            .{
+                .site = .{ .path = "packages/quickengine/src/logits_dump.zig", .decl = "truncateTo" },
+                .name = "output",
+                .count = 1,
+                .reason = "single-owner KLD diagnostic prompt-logits dump rollback truncate on error/cancel (O_NOFOLLOW)",
+                .remover = "none: audited output source",
+            },
+            .{
+                .site = .{ .path = "packages/quickengine/src/logits_dump.zig", .decl = "appendRows" },
+                .name = "output",
+                .count = 1,
+                .reason = "single-owner KLD diagnostic prompt-logits dump record append (0600, O_NOFOLLOW, refuses symlink leaf)",
+                .remover = "none: audited output source",
+            },
+            .{
+                .site = .{ .path = "packages/quickengine/src/logits_dump.zig", .decl = "readAllAlloc" },
+                .name = "output",
+                .count = 1,
+                .reason = "single-owner KLD diagnostic prompt-logits dump reader (refuses symlink leaf)",
+                .remover = "none: audited output source",
+            },
         },
         .include_tests = false,
         .rule = .{
@@ -1478,6 +1527,10 @@ pub const rows = [_]Row{
                     .{ .name = "checkLoadableInDir", .arg_index = 3 },
                     .{ .name = "replaceFile", .arg_index = 4 },
                     .{ .name = "replaceFileChunks", .arg_index = 4 },
+                    .{ .name = "appendChunks", .arg_index = 5 },
+                    .{ .name = "openOutputEmptyOrCreate", .arg_index = 4 },
+                    .{ .name = "statOutput", .arg_index = 3 },
+                    .{ .name = "truncateRegular", .arg_index = 4 },
                 },
                 .tag_field = "source",
                 .struct_type_name = "Policy",
@@ -1706,34 +1759,6 @@ pub const rows = [_]Row{
                 .count = 1,
                 .reason = "fusion compile-fail / zero-overhead verification harness",
                 .remover = "none: test harness tool",
-            },
-            .{
-                .site = .{ .path = "packages/groups/qwen4/src/rows.zig", .decl = "Rows.runEpi01.Ctx.runA.Self" },
-                .name = "@TypeOf",
-                .count = 1,
-                .reason = "comptime qwen4 benchmark row callback context reflection on non-Io struct",
-                .remover = "none: qwen4 benchmark harness reflection",
-            },
-            .{
-                .site = .{ .path = "packages/groups/qwen4/src/rows.zig", .decl = "Rows.runEpi01.Ctx.runB.Self" },
-                .name = "@TypeOf",
-                .count = 1,
-                .reason = "comptime qwen4 benchmark row callback context reflection on non-Io struct",
-                .remover = "none: qwen4 benchmark harness reflection",
-            },
-            .{
-                .site = .{ .path = "packages/groups/qwen4/src/rows.zig", .decl = "Rows.runQs01.Ctx.runB.P" },
-                .name = "@TypeOf",
-                .count = 8,
-                .reason = "comptime qwen4 benchmark row parameter struct reflection on non-Io struct",
-                .remover = "none: qwen4 benchmark harness reflection",
-            },
-            .{
-                .site = .{ .path = "packages/groups/qwen4/src/rows.zig", .decl = "Rows.runQs02.Ctx.runB.P" },
-                .name = "@TypeOf",
-                .count = 7,
-                .reason = "comptime qwen4 benchmark row parameter struct reflection on non-Io struct",
-                .remover = "none: qwen4 benchmark harness reflection",
             },
             .{
                 .site = .{ .path = "packages/qsenv/build.zig", .decl = "build" },
@@ -2828,13 +2853,6 @@ pub const rows = [_]Row{
                 .remover = "none: test file top-level extern decl",
             },
             .{
-                .site = .{ .path = "packages/groups/qwen4/src/harness.zig", .decl = "atexit" },
-                .name = "atexit",
-                .count = 1,
-                .reason = "process exit cleanup hook for qwen4 benchmark harness",
-                .remover = "none: non-filesystem libc process exit hook",
-            },
-            .{
                 .site = .{ .path = "src/device.zig", .decl = "darwin_qos.pthread_self" },
                 .name = "pthread_self",
                 .count = 1,
@@ -3137,7 +3155,7 @@ test "FS-1, FS-2, FS-D: live table invariants and FS-1 red/green fixtures" {
     // 6 OUT-W writer entries (#369); all 6 #909 FS-N raw path-op entries are now routed through fsopen.
     try std.testing.expectEqual(@as(usize, 6), temp_follow_up_count);
 
-    // FS-N5 whole-repo extern gate invariants (26 allow rows, 0 follow-up rows, 6 owner rows:
+    // FS-N5 whole-repo extern gate invariants (25 allow rows, 0 follow-up rows, 6 owner rows:
     // scattered libm allow rows consolidated into single host_libm.zig owner row, #1484;
     // +1 Darwin pthread_set_qos_class_self_np for #1477 QOS_CLASS_UTILITY pre-warm worker;
     // +4 Darwin pthread QoS override externs in PipelineCache for single-flight bg->fg promotion;
@@ -3146,7 +3164,7 @@ test "FS-1, FS-2, FS-D: live table invariants and FS-1 red/green fixtures" {
     try std.testing.expectEqualStrings("", fsn5_live.scope[0]);
     try std.testing.expect(!fsn5_live.include_tests);
     try std.testing.expectEqual(@as(usize, 6), fsn5_live.rule.extern_gate.owner_rows.len);
-    try std.testing.expectEqual(@as(usize, 26), fsn5_live.allow.len);
+    try std.testing.expectEqual(@as(usize, 25), fsn5_live.allow.len);
     var fsn5_follow_up_count: usize = 0;
     for (fsn5_live.allow) |al| {
         try std.testing.expect(al.name != null and al.name.?.len > 0);
@@ -3999,7 +4017,7 @@ test "FS-D literal_arg: enforces literal Policy, catches escapes/aliases/@field,
         .literal_arg => |s| s,
         else => return error.UnexpectedRuleKind,
     };
-    try std.testing.expectEqual(@as(usize, 9), live_spec.callees.len);
+    try std.testing.expectEqual(@as(usize, 13), live_spec.callees.len);
     try std.testing.expectEqual(@as(usize, 1), live_spec.audited_callees.len);
     try std.testing.expectEqualStrings("statFollow", live_spec.audited_callees[0]);
 
@@ -4024,6 +4042,10 @@ test "FS-D literal_arg: enforces literal Policy, catches escapes/aliases/@field,
             \\    try fsopen.checkLoadableInDir(a, d, "lib.so", .{ .source = .walk, .max_bytes = cap });
             \\    try fsopen.replaceFile(a, d, "out", "bytes", fsopen.Policy{ .source = .project, .max_bytes = 0 });
             \\    try fsopen.replaceFileChunks(a, d, "out2", &.{ "a", "b" }, .{ .source = .project, .max_bytes = 0 });
+            \\    try fsopen.appendChunks(a, d, "out3", &.{ "a", "b" }, 0o600, .{ .source = .project, .max_bytes = 0 });
+            \\    _ = try fsopen.openOutputEmptyOrCreate(a, d, "out4", 0o600, .{ .source = .project, .max_bytes = 0 });
+            \\    _ = try fsopen.statOutput(a, d, "out4", .{ .source = .project, .max_bytes = 0 });
+            \\    try fsopen.truncateRegular(a, d, "out4", 0, .{ .source = .project, .max_bytes = 0 });
             \\    _ = try fs.openFile(a, fs.CWD, "q", fs.Policy{ .source = .field, .max_bytes = cap });
             \\    _ = try @import("fsopen").openFile(a, d, "r", .{ .source = .walk, .max_bytes = cap });
             \\    _ = fsopen.iterate(a, d);

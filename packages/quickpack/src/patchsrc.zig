@@ -67,7 +67,7 @@ fn mapFsErr(err: fsopen.Error) Error {
         fsopen.Error.TooLarge => Error.TooLarge,
         fsopen.Error.IsSymlink, fsopen.Error.PathEscape => Error.PathEscape,
         fsopen.Error.NotRegular, fsopen.Error.NotDir => Error.NotRegular,
-        fsopen.Error.Changed, fsopen.Error.AccessDenied, fsopen.Error.Io => Error.IoFailed,
+        fsopen.Error.Changed, fsopen.Error.AccessDenied, fsopen.Error.ReadOnlyFs, fsopen.Error.NoSpace, fsopen.Error.Io => Error.IoFailed,
     };
 }
 

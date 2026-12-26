@@ -639,6 +639,25 @@ fn collectMatchingVariantsAlloc(
     return list.toOwnedSlice(allocator);
 }
 
+pub fn mergeEngineOptionStringAlloc(
+    allocator: Allocator,
+    base_options_json: []const u8,
+    key: []const u8,
+    val: []const u8,
+) ![]u8 {
+    var aw: std.Io.Writer.Allocating = .init(allocator);
+    defer aw.deinit();
+    const w = &aw.writer;
+    try w.writeByte('{');
+    try std.json.Stringify.encodeJsonString(key, .{}, w);
+    try w.writeByte(':');
+    try std.json.Stringify.encodeJsonString(val, .{}, w);
+    try w.writeByte('}');
+    const overlay = aw.written();
+    const base = if (base_options_json.len > 0) base_options_json else "{}";
+    return mergeJsonObjectsAlloc(allocator, base, overlay, null);
+}
+
 fn mergeJsonObjectsAlloc(
     allocator: Allocator,
     base_json: []const u8,
@@ -1682,6 +1701,21 @@ fn optionTraceName(t: *const ValueTrace) ?[]const u8 {
     return t.key[OPTION_TRACE_PREFIX.len..];
 }
 
+/// The refusal in `odiag` and where the refused option was set. A long refusal is cut to make room.
+fn setRefusalWithSource(diag: *Diagnostic, resolved: *const ResolvedServe, odiag: *const qe.OptionsDiagnostic) void {
+    const message = odiag.message();
+    const source = for (resolved.traces) |*t| {
+        const name = optionTraceName(t) orelse continue;
+        if (odiag.isAbout(name)) break optionSourceLabel(t.source);
+    } else return diag.set("{s}", .{message});
+
+    const room = diag.buf.len -| (" (set in )".len + source.len);
+    if (message.len <= room) return diag.set("{s} (set in {s})", .{ message, source });
+    const ellipsis = "...";
+    const body = std.mem.cutSuffix(u8, message, ellipsis) orelse message;
+    diag.set("{s}{s} (set in {s})", .{ body[0..@min(body.len, room -| ellipsis.len)], ellipsis, source });
+}
+
 fn findOptionTrace(resolved: *const ResolvedServe, name: []const u8) ?*const ValueTrace {
     for (resolved.traces) |*t| {
         const traced = optionTraceName(t) orelse continue;
@@ -1725,11 +1759,7 @@ pub fn checkEngineOptions(
     qe.validateOptionsJson(allocator, schema, resolved.options_json, &odiag) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.InvalidOptions => {
-            if (findOptionTrace(resolved, odiag.key())) |t| {
-                diag.set("{s} (set in {s})", .{ odiag.message(), optionSourceLabel(t.source) });
-            } else {
-                diag.set("{s}", .{odiag.message()});
-            }
+            setRefusalWithSource(diag, resolved, &odiag);
             return error.InvalidEngineOptions;
         },
     };
@@ -1741,16 +1771,34 @@ fn displayJsonValue(aa: Allocator, json: []const u8) Allocator.Error![]const u8 
         error.OutOfMemory => return error.OutOfMemory,
         else => return json,
     };
-    if (value != .string or value.string.len == 0) return json;
-    for (value.string) |c| {
-        if (std.ascii.isControl(c)) return json;
-    }
-    return value.string;
+    if (value == .string and qe.isOneLineText(value.string)) return value.string;
+    return escapeTerminalControls(aa, json);
 }
+
+/// Writes characters that can control a terminal as `\uXXXX`.
+fn escapeTerminalControls(aa: Allocator, text: []const u8) Allocator.Error![]const u8 {
+    if (qe.isOneLineText(text)) return text;
+    const view = std.unicode.Utf8View.init(text) catch return "(not valid UTF-8)";
+    var out: std.ArrayListUnmanaged(u8) = .empty;
+    var it = view.iterator();
+    var start: usize = 0;
+    while (it.nextCodepoint()) |cp| {
+        if (qe.isTerminalControl(cp)) {
+            try out.print(aa, "\\u{x:0>4}", .{cp});
+        } else {
+            try out.appendSlice(aa, text[start..it.i]);
+        }
+        start = it.i;
+    }
+    return out.items;
+}
+
+/// A longer cell moves the rest of its own row. It does not widen the column.
+const MAX_HELP_COLUMN: usize = 40;
 
 fn writePadded(w: *std.Io.Writer, text: []const u8, width: usize) std.Io.Writer.Error!void {
     try w.writeAll(text);
-    try w.splatByteAll(' ', width - text.len + 2);
+    try w.splatByteAll(' ', (width -| text.len) + 2);
 }
 
 fn writeJoined(w: *std.Io.Writer, list: []const []const u8) std.Io.Writer.Error!void {
@@ -1807,7 +1855,7 @@ pub fn formatRecipeHelp(
         const name = optionTraceName(t) orelse continue;
         if (findOptionSpec(specs, name) != null) continue;
         try rows.append(aa, .{
-            .name = name,
+            .name = try escapeTerminalControls(aa, name),
             .type = if (listed) "?" else "",
             .value = try displayJsonValue(aa, t.effective_value),
             .source = try std.fmt.allocPrint(aa, "from {s}{s}", .{
@@ -1823,9 +1871,9 @@ pub fn formatRecipeHelp(
     var type_w: usize = 0;
     var value_w: usize = 0;
     for (rows.items) |r| {
-        name_w = @max(name_w, r.name.len);
-        type_w = @max(type_w, r.type.len);
-        value_w = @max(value_w, r.value.len);
+        name_w = @min(@max(name_w, r.name.len), MAX_HELP_COLUMN);
+        type_w = @min(@max(type_w, r.type.len), MAX_HELP_COLUMN);
+        value_w = @min(@max(value_w, r.value.len), MAX_HELP_COLUMN);
     }
     for (rows.items) |r| {
         try writer.writeAll("  ");

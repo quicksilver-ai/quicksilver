@@ -7,3 +7,4 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 (cd packages/quickpack && zig build fault-cli --prefix "$tmp")
 scripts/ci/run-test scripts/test-qpk-recovery.sh "$tmp/bin/qpk-fault-cli"
+scripts/ci/run-test scripts/test-qpk-bin-and-user-install.sh "$tmp/bin/qpk-fault-cli" "$tmp/bin/qpk-fault-cli"

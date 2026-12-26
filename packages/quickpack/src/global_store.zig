@@ -28,6 +28,9 @@ pub const Error = error{
     InvalidHome,
     PathEscape,
     StoreCorrupted,
+    ReadOnlyStore,
+    NoSpace,
+    AccessDenied,
     IoFailed,
 };
 
@@ -62,6 +65,23 @@ pub const ReclaimOutcome = enum {
     still_referenced,
     absent,
     store_busy,
+    skipped_read_only,
+    skipped_no_space,
+};
+
+pub const OpenOutcome = union(enum) {
+    opened: GlobalStore,
+    blocked: fsopen.StorageBlock,
+};
+
+pub const PublishOutcome = union(enum) {
+    published,
+    blocked: fsopen.StorageBlock,
+};
+
+pub const PublishBuiltOutcome = union(enum) {
+    published: [64]u8,
+    blocked: fsopen.StorageBlock,
 };
 
 fn isLowerHex64(s: []const u8) bool {
@@ -76,7 +96,43 @@ fn mapFsErr(err: fsopen.Error) Error {
     return switch (err) {
         fsopen.Error.OutOfMemory => error.OutOfMemory,
         fsopen.Error.IsSymlink, fsopen.Error.PathEscape, fsopen.Error.NotRegular, fsopen.Error.Changed => error.PathEscape,
+        fsopen.Error.ReadOnlyFs => error.ReadOnlyStore,
+        fsopen.Error.NoSpace => error.NoSpace,
+        fsopen.Error.AccessDenied => error.AccessDenied,
         else => error.IoFailed,
+    };
+}
+
+fn openSubdirForLockMode(
+    a: Allocator,
+    store_dir_fd: fsopen.Fd,
+    name: []const u8,
+    lock_mode: fsopen.LockMode,
+    read_only: *bool,
+) Error!?fsopen.Dir {
+    if (lock_mode == .shared) {
+        const res = fsopen.classifyStorageResult(
+            fsopen.Dir,
+            fsopen.createAndOpenDirAt(a, store_dir_fd, name, 0o700),
+        ) catch |err| return mapFsErr(err);
+        return switch (res) {
+            .ok => |d| d,
+            .blocked => |sb| switch (sb) {
+                .read_only => {
+                    read_only.* = true;
+                    return null;
+                },
+                .no_space => error.NoSpace,
+            },
+        };
+    }
+    return fsopen.createAndOpenDirAt(a, store_dir_fd, name, 0o700) catch |err| return mapFsErr(err);
+}
+
+fn storageBlockToErr(sb: fsopen.StorageBlock) Error {
+    return switch (sb) {
+        .read_only => error.ReadOnlyStore,
+        .no_space => error.NoSpace,
     };
 }
 
@@ -90,8 +146,9 @@ const HomeAnchor = struct {
     }
 };
 
-/// Single-owner audited `.typed` anchor for `$QUICKPACK_HOME` (`0700`).
-fn openHomeDir(a: Allocator, home_env: home_env_mod.HomeEnv) Error!HomeAnchor {
+/// Single-owner audited `.typed` anchor for `$QUICKPACK_HOME` (`0700`), classifying
+/// `ReadOnlyFs` / `NoSpace` into `.blocked` via `fsopen.classifyStorageResult` (#1628).
+fn openHomeDir(a: Allocator, home_env: home_env_mod.HomeEnv) Error!fsopen.StorageOutcome(HomeAnchor) {
     const home = home_env_mod.quickpackHome(a, home_env) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.InvalidHome,
@@ -99,10 +156,29 @@ fn openHomeDir(a: Allocator, home_env: home_env_mod.HomeEnv) Error!HomeAnchor {
     errdefer a.free(home);
     if (!std.fs.path.isAbsolute(home)) return error.InvalidHome;
 
-    var home_dir = fsopen.makeDirBeneath(a, fsopen.CWD, home, .{ .source = .typed, .max_bytes = 0 }) catch |err| return mapFsErr(err);
-    errdefer home_dir.close();
-    fsopen.tryChmodFd(home_dir.fd, 0o700);
-    return .{ .home_path = home, .dir = home_dir };
+    const dir_res = fsopen.classifyStorageResult(
+        fsopen.Dir,
+        fsopen.makeDirBeneath(a, fsopen.CWD, home, .{ .source = .typed, .max_bytes = 0 }),
+    ) catch |err| return mapFsErr(err);
+    switch (dir_res) {
+        .ok => |dir_val| {
+            var home_dir = dir_val;
+            errdefer home_dir.close();
+            fsopen.tryChmodFd(home_dir.fd, 0o700);
+            return .{ .ok = .{ .home_path = home, .dir = home_dir } };
+        },
+        .blocked => |sb| {
+            a.free(home);
+            return .{ .blocked = sb };
+        },
+    }
+}
+
+fn openHomeDirStrict(a: Allocator, home_env: home_env_mod.HomeEnv) Error!HomeAnchor {
+    return switch (try openHomeDir(a, home_env)) {
+        .ok => |anc| anc,
+        .blocked => |sb| storageBlockToErr(sb),
+    };
 }
 
 fn parseMarker(bytes: []const u8) ?EntryMarker {
@@ -211,7 +287,7 @@ pub fn globalProjectPath(a: Allocator, home_env: home_env_mod.HomeEnv) Error![]u
 /// Ensures `$QUICKPACK_HOME` (`0700`) and `$QUICKPACK_HOME/global` (`0700`) exist via `fsopen`
 /// (optionally auto-initializing `quickpack.yaml` if absent) and returns `$QUICKPACK_HOME/global`.
 pub fn ensureGlobalProjectDir(a: Allocator, home_env: home_env_mod.HomeEnv, auto_init_manifest: bool) Error![]u8 {
-    var anchor = try openHomeDir(a, home_env);
+    var anchor = try openHomeDirStrict(a, home_env);
     defer anchor.deinit(a);
 
     var global_dir = fsopen.createAndOpenDirAt(a, anchor.dir.fd, "global", 0o700) catch |err| return mapFsErr(err);
@@ -232,47 +308,94 @@ pub fn ensureGlobalProjectDir(a: Allocator, home_env: home_env_mod.HomeEnv, auto
 pub const GlobalStore = struct {
     allocator: Allocator,
     store_dir: fsopen.Dir,
-    src_dir: fsopen.Dir,
-    built_dir: fsopen.Dir,
-    staging_dir: fsopen.Dir,
-    lock: fsopen.FileLock,
+    src_dir: ?fsopen.Dir = null,
+    built_dir: ?fsopen.Dir = null,
+    staging_dir: ?fsopen.Dir = null,
+    lock: ?fsopen.FileLock = null,
+    read_only: bool = false,
     clone_opts: fsopen.CloneOptions = .{ .preserve_relative_symlinks = true },
 
-    /// Opens `$QUICKPACK_HOME/store/` anchored via `fsopen` (`0700` owner-only) and acquires
-    /// `flock(LOCK_SH)` (for installs/clones) or `flock(LOCK_EX)` (for `gc` / `.staging/` sweep).
-    pub fn open(a: Allocator, home_env: home_env_mod.HomeEnv, lock_mode: fsopen.LockMode) Error!GlobalStore {
-        var anchor = try openHomeDir(a, home_env);
+    /// Opens `$QUICKPACK_HOME/store/` returning `.blocked` on `EROFS` / `ENOSPC` instead of
+    /// failing (never swallows `AccessDenied`, `PathEscape`, `OutOfMemory`, or `IoFailed`; #1628).
+    pub fn openOptionalOnStorageBlock(a: Allocator, home_env: home_env_mod.HomeEnv, lock_mode: fsopen.LockMode) Error!OpenOutcome {
+        const home_res = try openHomeDir(a, home_env);
+        var anchor = switch (home_res) {
+            .ok => |anc| anc,
+            .blocked => |sb| return .{ .blocked = sb },
+        };
         defer anchor.deinit(a);
 
-        var store_dir = fsopen.createAndOpenDirAt(a, anchor.dir.fd, "store", 0o700) catch |err| return mapFsErr(err);
+        const store_res = fsopen.classifyStorageResult(
+            fsopen.Dir,
+            fsopen.createAndOpenDirAt(a, anchor.dir.fd, "store", 0o700),
+        ) catch |err| return mapFsErr(err);
+        var store_dir = switch (store_res) {
+            .ok => |d| d,
+            .blocked => |sb| return .{ .blocked = sb },
+        };
         errdefer store_dir.close();
         fsopen.tryChmodFd(store_dir.fd, 0o700);
 
-        var lock = (fsopen.openAndLockAt(a, store_dir.fd, ".lock", lock_mode) catch |err| return mapFsErr(err)) orelse return error.IoFailed;
-        errdefer lock.release();
+        var read_only = false;
+        const lock_res = fsopen.classifyStorageResult(
+            ?fsopen.FileLock,
+            fsopen.openAndLockAt(a, store_dir.fd, ".lock", lock_mode),
+        ) catch |err| return mapFsErr(err);
+        var lock: ?fsopen.FileLock = switch (lock_res) {
+            .ok => |lk_opt| lk_opt,
+            .blocked => |sb| {
+                store_dir.close();
+                return .{ .blocked = sb };
+            },
+        };
+        if (lock == null) {
+            if (lock_mode == .shared) {
+                // `openAndLockAt(..., .shared)` returns `null` ONLY on `EROFS` when `.lock` is absent.
+                read_only = true;
+            } else {
+                store_dir.close();
+                return error.IoFailed;
+            }
+        }
+        errdefer if (lock) |*l| l.release();
 
-        var src_dir = fsopen.createAndOpenDirAt(a, store_dir.fd, "src", 0o700) catch |err| return mapFsErr(err);
-        errdefer src_dir.close();
-        var built_dir = fsopen.createAndOpenDirAt(a, store_dir.fd, "built", 0o700) catch |err| return mapFsErr(err);
-        errdefer built_dir.close();
-        var staging_dir = fsopen.createAndOpenDirAt(a, store_dir.fd, ".staging", 0o700) catch |err| return mapFsErr(err);
-        errdefer staging_dir.close();
+        var src_dir = try openSubdirForLockMode(a, store_dir.fd, "src", lock_mode, &read_only);
+        errdefer if (src_dir) |*d| d.close();
+        var built_dir = try openSubdirForLockMode(a, store_dir.fd, "built", lock_mode, &read_only);
+        errdefer if (built_dir) |*d| d.close();
+        var staging_dir = try openSubdirForLockMode(a, store_dir.fd, ".staging", lock_mode, &read_only);
+        errdefer if (staging_dir) |*d| d.close();
 
-        return .{
+        return .{ .opened = .{
             .allocator = a,
             .store_dir = store_dir,
             .src_dir = src_dir,
             .built_dir = built_dir,
             .staging_dir = staging_dir,
             .lock = lock,
+            .read_only = read_only,
+        } };
+    }
+
+    /// Opens `$QUICKPACK_HOME/store/` anchored via `fsopen` (`0700` owner-only) and acquires
+    /// `flock(LOCK_SH)` (for installs/clones) or `flock(LOCK_EX)` (for `gc` / `.staging/` sweep).
+    ///
+    /// On a read-only mount (`EROFS`), `.shared` opens read-only (with optional `.lock`, `src`,
+    /// `built`, `.staging` when absent) so `qpk install --offline` / `--frozen` and read-only
+    /// `qpk store gc --dry-run` succeed. On `EACCES`, ALWAYS fails closed with `error.AccessDenied`
+    /// because another process may still write (#1628).
+    pub fn open(a: Allocator, home_env: home_env_mod.HomeEnv, lock_mode: fsopen.LockMode) Error!GlobalStore {
+        return switch (try openOptionalOnStorageBlock(a, home_env, lock_mode)) {
+            .opened => |gs| gs,
+            .blocked => |sb| storageBlockToErr(sb),
         };
     }
 
     pub fn close(self: *GlobalStore) void {
-        self.staging_dir.close();
-        self.built_dir.close();
-        self.src_dir.close();
-        self.lock.release();
+        if (self.staging_dir) |*d| d.close();
+        if (self.built_dir) |*d| d.close();
+        if (self.src_dir) |*d| d.close();
+        if (self.lock) |*l| l.release();
         self.store_dir.close();
     }
 
@@ -442,7 +565,8 @@ pub const GlobalStore = struct {
 
     /// Returns true if `store/src/<prepared_sha256>/` exists and passes marker + full tree verification.
     pub fn hasValidSrc(self: *const GlobalStore, prepared_sha256: *const [64]u8) Error!bool {
-        const marker = try self.verifyEntryAt(self.src_dir.fd, "src", .src, prepared_sha256, prepared_sha256);
+        const src_dir = self.src_dir orelse return false;
+        const marker = try self.verifyEntryAt(src_dir.fd, "src", .src, prepared_sha256, prepared_sha256);
         return marker != null;
     }
 
@@ -453,8 +577,9 @@ pub const GlobalStore = struct {
         prepared_sha256: *const [64]u8,
         dst_dir_fd: fsopen.Fd,
     ) Error!LookupOutcome {
-        const marker = (try self.verifyEntryAt(self.src_dir.fd, "src", .src, prepared_sha256, prepared_sha256)) orelse return .miss;
-        const mode = try self.cloneVerifiedTree(self.src_dir.fd, prepared_sha256, dst_dir_fd);
+        const src_dir = self.src_dir orelse return .miss;
+        const marker = (try self.verifyEntryAt(src_dir.fd, "src", .src, prepared_sha256, prepared_sha256)) orelse return .miss;
+        const mode = try self.cloneVerifiedTree(src_dir.fd, prepared_sha256, dst_dir_fd);
         return .{ .hit = .{ .clone_mode = mode, .tree_sha256 = marker.prepared_sha256 } };
     }
 
@@ -466,9 +591,25 @@ pub const GlobalStore = struct {
         prepared_sha256: *const [64]u8,
         dst_dir_fd: fsopen.Fd,
     ) Error!LookupOutcome {
-        const marker = (try self.verifyEntryAt(self.built_dir.fd, "built", .built, build_key, prepared_sha256)) orelse return .miss;
-        const mode = try self.cloneVerifiedTree(self.built_dir.fd, build_key, dst_dir_fd);
+        const built_dir = self.built_dir orelse return .miss;
+        const marker = (try self.verifyEntryAt(built_dir.fd, "built", .built, build_key, prepared_sha256)) orelse return .miss;
+        const mode = try self.cloneVerifiedTree(built_dir.fd, build_key, dst_dir_fd);
         return .{ .hit = .{ .clone_mode = mode, .tree_sha256 = marker.built_tree_sha256.? } };
+    }
+
+    /// Like `publishSrc`, returning `.blocked` on `EROFS`/`ENOSPC` instead of aborting so
+    /// optional shared-store cache population degrades cleanly (#1628).
+    pub fn tryPublishSrc(
+        self: *const GlobalStore,
+        prepared_sha256: *const [64]u8,
+        src_tree_fd: fsopen.Fd,
+    ) Error!PublishOutcome {
+        if (self.read_only) return .{ .blocked = .read_only };
+        const src_dir = self.src_dir orelse return .{ .blocked = .read_only };
+        return switch (try self.tryPublishCommon(src_dir.fd, "src", .src, prepared_sha256, prepared_sha256, src_tree_fd)) {
+            .published => .published,
+            .blocked => |sb| .{ .blocked = sb },
+        };
     }
 
     /// Atomically publishes `src_tree_fd` into `store/src/<prepared_sha256>/` using the
@@ -481,7 +622,23 @@ pub const GlobalStore = struct {
         prepared_sha256: *const [64]u8,
         src_tree_fd: fsopen.Fd,
     ) Error!void {
-        _ = try self.publishCommon(self.src_dir.fd, "src", .src, prepared_sha256, prepared_sha256, src_tree_fd);
+        switch (try self.tryPublishSrc(prepared_sha256, src_tree_fd)) {
+            .published => {},
+            .blocked => |sb| return storageBlockToErr(sb),
+        }
+    }
+
+    /// Like `publishBuilt`, returning `.blocked` on `EROFS`/`ENOSPC` instead of aborting so
+    /// optional shared-store cache population degrades cleanly (#1628).
+    pub fn tryPublishBuilt(
+        self: *const GlobalStore,
+        build_key: *const [64]u8,
+        prepared_sha256: *const [64]u8,
+        built_tree_fd: fsopen.Fd,
+    ) Error!PublishBuiltOutcome {
+        if (self.read_only) return .{ .blocked = .read_only };
+        const built_dir = self.built_dir orelse return .{ .blocked = .read_only };
+        return self.tryPublishCommon(built_dir.fd, "built", .built, build_key, prepared_sha256, built_tree_fd);
     }
 
     /// Atomically publishes `built_tree_fd` into `store/built/<build_key>/` and returns the
@@ -492,10 +649,13 @@ pub const GlobalStore = struct {
         prepared_sha256: *const [64]u8,
         built_tree_fd: fsopen.Fd,
     ) Error![64]u8 {
-        return self.publishCommon(self.built_dir.fd, "built", .built, build_key, prepared_sha256, built_tree_fd);
+        return switch (try self.tryPublishBuilt(build_key, prepared_sha256, built_tree_fd)) {
+            .published => |d| d,
+            .blocked => |sb| storageBlockToErr(sb),
+        };
     }
 
-    fn publishCommon(
+    fn tryPublishCommon(
         self: *const GlobalStore,
         target_parent_fd: fsopen.Fd,
         bucket: []const u8,
@@ -503,29 +663,52 @@ pub const GlobalStore = struct {
         key_hex: *const [64]u8,
         prepared_sha256: *const [64]u8,
         input_tree_fd: fsopen.Fd,
-    ) Error![64]u8 {
+    ) Error!PublishBuiltOutcome {
         if (!isLowerHex64(key_hex) or !isLowerHex64(prepared_sha256)) return error.PathEscape;
+        const staging_dir = self.staging_dir orelse return .{ .blocked = .read_only };
 
-        const stg_name = fsopen.makeTempDirAt(self.allocator, self.staging_dir.fd, "s-") catch |err| return mapFsErr(err);
+        const stg_name_res = fsopen.classifyStorageResult(
+            [:0]u8,
+            fsopen.makeTempDirAt(self.allocator, staging_dir.fd, "s-"),
+        ) catch |err| return mapFsErr(err);
+        const stg_name = switch (stg_name_res) {
+            .ok => |n| n,
+            .blocked => |sb| return .{ .blocked = sb },
+        };
         defer self.allocator.free(stg_name);
         var keep_staging = false;
         defer if (!keep_staging) {
-            fsopen.deleteTreeBestEffortAt(self.allocator, self.staging_dir.fd, stg_name);
+            fsopen.deleteTreeBestEffortAt(self.allocator, staging_dir.fd, stg_name);
         };
 
-        var stg_entry = fsopen.openDirBeneath(self.allocator, self.staging_dir.fd, stg_name) catch |err| return mapFsErr(err);
+        var stg_entry = fsopen.openDirBeneath(self.allocator, staging_dir.fd, stg_name) catch |err| return mapFsErr(err);
         defer stg_entry.close();
 
-        var stg_tree = fsopen.createAndOpenDirAt(self.allocator, stg_entry.fd, "tree", 0o755) catch |err| return mapFsErr(err);
+        const stg_tree_res = fsopen.classifyStorageResult(
+            fsopen.Dir,
+            fsopen.createAndOpenDirAt(self.allocator, stg_entry.fd, "tree", 0o755),
+        ) catch |err| return mapFsErr(err);
+        var stg_tree = switch (stg_tree_res) {
+            .ok => |d| d,
+            .blocked => |sb| return .{ .blocked = sb },
+        };
         var stg_tree_open = true;
         errdefer if (stg_tree_open) stg_tree.close();
 
-        _ = fsopen.cloneOrCopyTreeAt(self.allocator, input_tree_fd, stg_tree.fd, self.clone_opts) catch |err| return mapFsErr(err);
+        const clone_res = fsopen.classifyStorageResult(
+            fsopen.CloneMode,
+            fsopen.cloneOrCopyTreeAt(self.allocator, input_tree_fd, stg_tree.fd, self.clone_opts),
+        ) catch |err| return mapFsErr(err);
+        switch (clone_res) {
+            .ok => {},
+            .blocked => |sb| {
+                stg_tree.close();
+                stg_tree_open = false;
+                return .{ .blocked = sb };
+            },
+        }
         const tree_digest = try hashTreeFd(self.allocator, stg_tree.fd);
         if (kind == .src and !std.mem.eql(u8, &tree_digest, prepared_sha256)) {
-            // If the source tree legitimately contains a non-owner-writable file (e.g. 0444),
-            // its raw `sha256-tree-v2` matches `prepared_sha256` while the store's owner-writable
-            // clone round-trip would alter its mode bit. Skip caching cleanly instead of corrupting.
             const fetcher = @import("fetcher.zig");
             const raw_digest = fetcher.hashTreeFd(self.allocator, input_tree_fd) catch |err| return switch (err) {
                 fetcher.FetchError.OutOfMemory => error.OutOfMemory,
@@ -534,7 +717,7 @@ pub const GlobalStore = struct {
             if (std.mem.eql(u8, &raw_digest, prepared_sha256)) {
                 stg_tree.close();
                 stg_tree_open = false;
-                return prepared_sha256.*;
+                return .{ .published = prepared_sha256.* };
             }
             return error.StoreCorrupted;
         }
@@ -546,47 +729,85 @@ pub const GlobalStore = struct {
             .built => try formatBuiltMarker(self.allocator, key_hex, prepared_sha256, &tree_digest),
         };
         defer self.allocator.free(marker_bytes);
-        fsopen.replaceFile(self.allocator, stg_entry.fd, "marker", marker_bytes, .{
-            .source = .project,
-            .max_bytes = 0,
-        }) catch |err| return mapFsErr(err);
+        const mk_res = fsopen.classifyStorageResult(
+            void,
+            fsopen.replaceFile(self.allocator, stg_entry.fd, "marker", marker_bytes, .{
+                .source = .project,
+                .max_bytes = 0,
+            }),
+        ) catch |err| return mapFsErr(err);
+        switch (mk_res) {
+            .ok => {},
+            .blocked => |sb| return .{ .blocked = sb },
+        }
 
         // Chmod all files/subdirs inside staging read-only, then recursively fsync before rename.
-        fsopen.chmodTreeChildrenReadOnlyAt(self.allocator, stg_entry.fd) catch |err| return mapFsErr(err);
-        fsopen.syncTreeAt(self.allocator, stg_entry.fd) catch |err| return mapFsErr(err);
+        const ch_res = fsopen.classifyStorageResult(
+            void,
+            fsopen.chmodTreeChildrenReadOnlyAt(self.allocator, stg_entry.fd),
+        ) catch |err| return mapFsErr(err);
+        switch (ch_res) {
+            .ok => {},
+            .blocked => |sb| return .{ .blocked = sb },
+        }
+        const sy_res = fsopen.classifyStorageResult(
+            void,
+            fsopen.syncTreeAt(self.allocator, stg_entry.fd),
+        ) catch |err| return mapFsErr(err);
+        switch (sy_res) {
+            .ok => {},
+            .blocked => |sb| return .{ .blocked = sb },
+        }
 
         const key_z = try self.allocator.dupeSentinel(u8, key_hex, 0);
         defer self.allocator.free(key_z);
-        const outcome = fsopen.renameExclusiveAtZ(self.staging_dir.fd, stg_name, target_parent_fd, key_z) catch |err| return mapFsErr(err);
+        const ren_res = fsopen.classifyStorageResult(
+            fsopen.RenameExclOutcome,
+            fsopen.renameExclusiveAtZ(staging_dir.fd, stg_name, target_parent_fd, key_z),
+        ) catch |err| return mapFsErr(err);
+        const outcome = switch (ren_res) {
+            .ok => |o| o,
+            .blocked => |sb| return .{ .blocked = sb },
+        };
         switch (outcome) {
             .renamed => {
                 keep_staging = true;
                 fsopen.chmodDirNoFollowAtZ(target_parent_fd, key_z, 0o555) catch |err| return mapFsErr(err);
                 _ = fsopen.syncFd(target_parent_fd) catch |err| return mapFsErr(err);
-                return tree_digest;
+                return .{ .published = tree_digest };
             },
             .already_exists => {
-                // Another concurrent installer won: discard our staging dir (via defer) and
-                // verify the winner's entry before trusting it.
                 const winner = (try self.verifyEntryAt(target_parent_fd, bucket, kind, key_hex, prepared_sha256)) orelse return error.StoreCorrupted;
-                return switch (kind) {
+                return .{ .published = switch (kind) {
                     .src => winner.prepared_sha256,
                     .built => winner.built_tree_sha256.?,
-                };
+                } };
             },
         }
     }
 
     /// Opportunistically sweeps orphaned `.staging/` directories ONLY if a non-blocking
     /// `flock(LOCK_EX | LOCK_NB)` succeeds (never while any other install holds `LOCK_SH`).
+    /// Returns 0 cleanly when `$QUICKPACK_HOME/store` is on a read-only or full filesystem (#1628).
     pub fn trySweepStaging(a: Allocator, home_env: home_env_mod.HomeEnv) Error!usize {
-        var anchor = try openHomeDir(a, home_env);
+        const home_res = try openHomeDir(a, home_env);
+        var anchor = switch (home_res) {
+            .ok => |anc| anc,
+            .blocked => return 0,
+        };
         defer anchor.deinit(a);
         const st_opt = fsopen.statOptional(a, anchor.dir.fd, "store", .{ .source = .walk, .max_bytes = 0 }, .directory) catch |err| return mapFsErr(err);
         if (st_opt == null) return 0;
         var store_dir = fsopen.openDirBeneath(a, anchor.dir.fd, "store") catch |err| return mapFsErr(err);
         defer store_dir.close();
-        var lock = (fsopen.openAndLockAt(a, store_dir.fd, ".lock", .try_exclusive) catch |err| return mapFsErr(err)) orelse return 0;
+        const lock_res = fsopen.classifyStorageResult(
+            ?fsopen.FileLock,
+            fsopen.openAndLockAt(a, store_dir.fd, ".lock", .try_exclusive),
+        ) catch |err| return mapFsErr(err);
+        var lock = switch (lock_res) {
+            .ok => |lk_opt| lk_opt orelse return 0,
+            .blocked => return 0,
+        };
         defer lock.release();
         const stg_opt = fsopen.statOptional(a, store_dir.fd, ".staging", .{ .source = .walk, .max_bytes = 0 }, .directory) catch |err| return mapFsErr(err);
         if (stg_opt == null) return 0;
@@ -597,7 +818,7 @@ pub const GlobalStore = struct {
 
     /// Refreshes an existing `store/built/<build_key>/` entry after `qpk install --rebuild`
     /// ONLY if a non-blocking `flock(LOCK_EX | LOCK_NB)` can be acquired (so concurrent
-    /// installers holding `LOCK_SH` are never disrupted).
+    /// installers holding `LOCK_SH` are never disrupted). Skips with a note on `EROFS`/`ENOSPC`.
     pub fn tryRefreshBuiltOnRebuild(
         a: Allocator,
         home_env: home_env_mod.HomeEnv,
@@ -605,33 +826,208 @@ pub const GlobalStore = struct {
         prepared_sha256: *const [64]u8,
         built_tree_fd: fsopen.Fd,
     ) Error!void {
-        var anchor = try openHomeDir(a, home_env);
+        const home_res = try openHomeDir(a, home_env);
+        var anchor = switch (home_res) {
+            .ok => |anc| anc,
+            .blocked => |sb| {
+                std.debug.print(
+                    "qpk: note: skipped shared-store build refresh ({s}); project install already committed\n",
+                    .{if (sb == .read_only) "read-only store" else "no space left on device"},
+                );
+                return;
+            },
+        };
         defer anchor.deinit(a);
         const st_opt = fsopen.statOptional(a, anchor.dir.fd, "store", .{ .source = .walk, .max_bytes = 0 }, .directory) catch |err| return mapFsErr(err);
         if (st_opt == null) return;
         var store_dir = fsopen.openDirBeneath(a, anchor.dir.fd, "store") catch |err| return mapFsErr(err);
         defer store_dir.close();
-        var lock = (fsopen.openAndLockAt(a, store_dir.fd, ".lock", .try_exclusive) catch |err| return mapFsErr(err)) orelse {
-            std.debug.print("qpk: shared store is busy; refreshed project build only (shared store entry kept until next --rebuild)\n", .{});
-            return;
+        const lock_res = fsopen.classifyStorageResult(
+            ?fsopen.FileLock,
+            fsopen.openAndLockAt(a, store_dir.fd, ".lock", .try_exclusive),
+        ) catch |err| return mapFsErr(err);
+        var lock = switch (lock_res) {
+            .ok => |lk_opt| lk_opt orelse {
+                std.debug.print("qpk: shared store is busy; refreshed project build only (shared store entry kept until next --rebuild)\n", .{});
+                return;
+            },
+            .blocked => |sb| {
+                std.debug.print(
+                    "qpk: note: skipped shared-store build refresh ({s}); project install already committed\n",
+                    .{if (sb == .read_only) "read-only store" else "no space left on device"},
+                );
+                return;
+            },
         };
         defer lock.release();
-        var src_dir = fsopen.createAndOpenDirAt(a, store_dir.fd, "src", 0o700) catch |err| return mapFsErr(err);
-        defer src_dir.close();
-        var built_dir = fsopen.createAndOpenDirAt(a, store_dir.fd, "built", 0o700) catch |err| return mapFsErr(err);
-        defer built_dir.close();
-        var staging_dir = fsopen.createAndOpenDirAt(a, store_dir.fd, ".staging", 0o700) catch |err| return mapFsErr(err);
-        defer staging_dir.close();
-        _ = fsopen.removeTreeAt(a, built_dir.fd, build_key) catch |err| return mapFsErr(err);
-        const gs: GlobalStore = .{
-            .allocator = a,
-            .store_dir = store_dir,
-            .src_dir = src_dir,
-            .built_dir = built_dir,
-            .staging_dir = staging_dir,
-            .lock = lock,
+        var src_dir = switch (fsopen.classifyStorageResult(
+            fsopen.Dir,
+            fsopen.createAndOpenDirAt(a, store_dir.fd, "src", 0o700),
+        ) catch |err| return mapFsErr(err)) {
+            .ok => |d| d,
+            .blocked => |sb| {
+                logSkipRebuildRefresh(sb);
+                return;
+            },
         };
-        _ = try gs.publishBuilt(build_key, prepared_sha256, built_tree_fd);
+        defer src_dir.close();
+        var built_dir = switch (fsopen.classifyStorageResult(
+            fsopen.Dir,
+            fsopen.createAndOpenDirAt(a, store_dir.fd, "built", 0o700),
+        ) catch |err| return mapFsErr(err)) {
+            .ok => |d| d,
+            .blocked => |sb| {
+                logSkipRebuildRefresh(sb);
+                return;
+            },
+        };
+        defer built_dir.close();
+        var staging_dir = switch (fsopen.classifyStorageResult(
+            fsopen.Dir,
+            fsopen.createAndOpenDirAt(a, store_dir.fd, ".staging", 0o700),
+        ) catch |err| return mapFsErr(err)) {
+            .ok => |d| d,
+            .blocked => |sb| {
+                logSkipRebuildRefresh(sb);
+                return;
+            },
+        };
+        defer staging_dir.close();
+        // Stage the replacement tree in `.staging/` BEFORE removing the existing `built/<key>`
+        // entry so an ENOSPC/EROFS error during copy/marker/fsync leaves the prior cached build
+        // intact (#1628 point 2).
+        const stg_name = switch (fsopen.classifyStorageResult(
+            [:0]u8,
+            fsopen.makeTempDirAt(a, staging_dir.fd, "refresh-"),
+        ) catch |err| return mapFsErr(err)) {
+            .ok => |n| n,
+            .blocked => |sb| {
+                logSkipRebuildRefresh(sb);
+                return;
+            },
+        };
+        defer a.free(stg_name);
+        var keep_staging = false;
+        defer if (!keep_staging) {
+            fsopen.deleteTreeBestEffortAt(a, staging_dir.fd, stg_name);
+        };
+        var stg_entry = fsopen.openDirBeneath(a, staging_dir.fd, stg_name) catch |err| return mapFsErr(err);
+        defer stg_entry.close();
+        var stg_tree = switch (fsopen.classifyStorageResult(
+            fsopen.Dir,
+            fsopen.createAndOpenDirAt(a, stg_entry.fd, "tree", 0o755),
+        ) catch |err| return mapFsErr(err)) {
+            .ok => |d| d,
+            .blocked => |sb| {
+                logSkipRebuildRefresh(sb);
+                return;
+            },
+        };
+        var stg_tree_open = true;
+        errdefer if (stg_tree_open) stg_tree.close();
+
+        switch (fsopen.classifyStorageResult(
+            fsopen.CloneMode,
+            fsopen.cloneOrCopyTreeAt(a, built_tree_fd, stg_tree.fd, .{}),
+        ) catch |err| return mapFsErr(err)) {
+            .ok => {},
+            .blocked => |sb| {
+                logSkipRebuildRefresh(sb);
+                return;
+            },
+        }
+        const tree_digest = try hashTreeFd(a, stg_tree.fd);
+        stg_tree.close();
+        stg_tree_open = false;
+
+        const marker_bytes = try formatBuiltMarker(a, build_key, prepared_sha256, &tree_digest);
+        defer a.free(marker_bytes);
+        switch (fsopen.classifyStorageResult(
+            void,
+            fsopen.replaceFile(a, stg_entry.fd, "marker", marker_bytes, .{
+                .source = .project,
+                .max_bytes = 0,
+            }),
+        ) catch |err| return mapFsErr(err)) {
+            .ok => {},
+            .blocked => |sb| {
+                logSkipRebuildRefresh(sb);
+                return;
+            },
+        }
+        switch (fsopen.classifyStorageResult(
+            void,
+            fsopen.chmodTreeChildrenReadOnlyAt(a, stg_entry.fd),
+        ) catch |err| return mapFsErr(err)) {
+            .ok => {},
+            .blocked => |sb| {
+                logSkipRebuildRefresh(sb);
+                return;
+            },
+        }
+        switch (fsopen.classifyStorageResult(
+            void,
+            fsopen.syncTreeAt(a, stg_entry.fd),
+        ) catch |err| return mapFsErr(err)) {
+            .ok => {},
+            .blocked => |sb| {
+                logSkipRebuildRefresh(sb);
+                return;
+            },
+        }
+
+        const key_z = try a.dupeSentinel(u8, build_key, 0);
+        defer a.free(key_z);
+        switch (fsopen.classifyStorageResult(
+            bool,
+            fsopen.removeTreeAt(a, built_dir.fd, build_key),
+        ) catch |err| return mapFsErr(err)) {
+            .ok => {},
+            .blocked => |sb| {
+                logSkipRebuildRefresh(sb);
+                return;
+            },
+        }
+        const outcome = switch (fsopen.classifyStorageResult(
+            fsopen.RenameExclOutcome,
+            fsopen.renameExclusiveAtZ(staging_dir.fd, stg_name, built_dir.fd, key_z),
+        ) catch |err| return mapFsErr(err)) {
+            .ok => |o| o,
+            .blocked => |sb| {
+                logSkipRebuildRefresh(sb);
+                return;
+            },
+        };
+        if (outcome == .renamed) {
+            keep_staging = true;
+            switch (fsopen.classifyStorageResult(
+                void,
+                fsopen.chmodDirNoFollowAtZ(built_dir.fd, key_z, 0o555),
+            ) catch |err| return mapFsErr(err)) {
+                .ok => {},
+                .blocked => |sb| {
+                    logSkipRebuildRefresh(sb);
+                    return;
+                },
+            }
+            switch (fsopen.classifyStorageResult(
+                fsopen.SyncMethod,
+                fsopen.syncFd(built_dir.fd),
+            ) catch |err| return mapFsErr(err)) {
+                .ok => {},
+                .blocked => |sb| {
+                    logSkipRebuildRefresh(sb);
+                    return;
+                },
+            }
+        }
+    }
+
+    fn logSkipRebuildRefresh(sb: fsopen.StorageBlock) void {
+        std.debug.print(
+            "qpk: note: skipped shared-store build refresh ({s}); project install already committed\n",
+            .{if (sb == .read_only) "read-only store" else "no space left on device"},
+        );
     }
 };
 
@@ -727,11 +1123,22 @@ pub fn gcStore(
     dry_run: bool,
     remove_all: bool,
 ) Error!GcReport {
-    var gs = try GlobalStore.open(a, home_env, .exclusive);
+    // Keep `.exclusive` when the store is writable so dry-run counts are snapshot-consistent;
+    // fall back to `.shared` ONLY when `dry_run` hits a read-only mount (`EROFS`, where no
+    // writer can mutate the store anyway; #1628).
+    var gs = switch (try GlobalStore.openOptionalOnStorageBlock(a, home_env, .exclusive)) {
+        .opened => |s| s,
+        .blocked => |sb| if (dry_run and sb == .read_only)
+            try GlobalStore.open(a, home_env, .shared)
+        else
+            return storageBlockToErr(sb),
+    };
     defer gs.close();
 
     var report: GcReport = .{};
-    report.staging_removed = try sweepDirEntries(a, gs.staging_dir.fd, dry_run);
+    if (gs.staging_dir) |stg| {
+        report.staging_removed = try sweepDirEntries(a, stg.fd, dry_run);
+    }
 
     var keep_src: std.StringHashMapUnmanaged(void) = .empty;
     defer {
@@ -748,7 +1155,7 @@ pub fn gcStore(
 
     if (!remove_all) {
         try collectKeepKeysFromProjectDir(a, ".", fsopen.CWD, &keep_src, &keep_built);
-        var anchor = try openHomeDir(a, home_env);
+        var anchor = try openHomeDirStrict(a, home_env);
         defer anchor.deinit(a);
         const gstat = fsopen.statOptional(a, anchor.dir.fd, "global", .{
             .source = .walk,
@@ -763,13 +1170,17 @@ pub fn gcStore(
         }
     }
 
-    try gcBucket(a, &gs, gs.src_dir.fd, .src, &keep_src, dry_run, remove_all, &report.src_removed, &report.src_kept, &report.corrupted_removed);
-    try gcBucket(a, &gs, gs.built_dir.fd, .built, &keep_built, dry_run, remove_all, &report.built_removed, &report.built_kept, &report.corrupted_removed);
+    if (gs.src_dir) |sd| {
+        try gcBucket(a, &gs, sd.fd, .src, &keep_src, dry_run, remove_all, &report.src_removed, &report.src_kept, &report.corrupted_removed);
+    }
+    if (gs.built_dir) |bd| {
+        try gcBucket(a, &gs, bd.fd, .built, &keep_built, dry_run, remove_all, &report.built_removed, &report.built_kept, &report.corrupted_removed);
+    }
 
     if (!dry_run) {
-        _ = fsopen.syncFd(gs.src_dir.fd) catch |err| return mapFsErr(err);
-        _ = fsopen.syncFd(gs.built_dir.fd) catch |err| return mapFsErr(err);
-        _ = fsopen.syncFd(gs.staging_dir.fd) catch |err| return mapFsErr(err);
+        if (gs.src_dir) |sd| _ = fsopen.syncFd(sd.fd) catch |err| return mapFsErr(err);
+        if (gs.built_dir) |bd| _ = fsopen.syncFd(bd.fd) catch |err| return mapFsErr(err);
+        if (gs.staging_dir) |stg| _ = fsopen.syncFd(stg.fd) catch |err| return mapFsErr(err);
     }
     return report;
 }
@@ -785,7 +1196,14 @@ pub fn tryReclaimSrcIfUnreferenced(
     prepared_sha256: *const [64]u8,
 ) Error!ReclaimOutcome {
     if (!isLowerHex64(prepared_sha256)) return error.PathEscape;
-    var anchor = try openHomeDir(a, home_env);
+    const home_res = try openHomeDir(a, home_env);
+    var anchor = switch (home_res) {
+        .ok => |anc| anc,
+        .blocked => |sb| return switch (sb) {
+            .read_only => .skipped_read_only,
+            .no_space => .skipped_no_space,
+        },
+    };
     defer anchor.deinit(a);
     const st_opt = fsopen.statOptional(a, anchor.dir.fd, "store", .{
         .source = .walk,
@@ -795,7 +1213,17 @@ pub fn tryReclaimSrcIfUnreferenced(
 
     var store_dir = fsopen.openDirBeneath(a, anchor.dir.fd, "store") catch |err| return mapFsErr(err);
     defer store_dir.close();
-    var lock = (fsopen.openAndLockAt(a, store_dir.fd, ".lock", .try_exclusive) catch |err| return mapFsErr(err)) orelse return .store_busy;
+    const lock_res = fsopen.classifyStorageResult(
+        ?fsopen.FileLock,
+        fsopen.openAndLockAt(a, store_dir.fd, ".lock", .try_exclusive),
+    ) catch |err| return mapFsErr(err);
+    var lock = switch (lock_res) {
+        .ok => |lk_opt| lk_opt orelse return .store_busy,
+        .blocked => |sb| return switch (sb) {
+            .read_only => .skipped_read_only,
+            .no_space => .skipped_no_space,
+        },
+    };
     defer lock.release();
 
     const src_opt = fsopen.statOptional(a, store_dir.fd, "src", .{
@@ -976,7 +1404,7 @@ test "global_store: publish, CoW clone, tamper detection, EEXIST winner, and gc"
         try std.testing.expectEqualStrings(&built_sha, &(try hashTreeFd(a, dst_b.fd)));
 
         // Tamper a file inside store/built/<build_key>/tree/ -> tryCloneBuilt MUST fail closed with StoreCorrupted!
-        var built_entry = try fsopen.openDirBeneath(a, gs.built_dir.fd, &build_key);
+        var built_entry = try fsopen.openDirBeneath(a, gs.built_dir.?.fd, &build_key);
         defer built_entry.close();
         try fsopen.chmodTreeWritableAt(a, built_entry.fd);
         var built_tree_sub = try fsopen.openDirBeneath(a, built_entry.fd, "tree");
@@ -988,7 +1416,7 @@ test "global_store: publish, CoW clone, tamper detection, EEXIST winner, and gc"
         try std.testing.expectError(error.StoreCorrupted, gs.tryCloneBuilt(&build_key, &prep_sha, dst_corrupt.fd));
 
         // Leave an orphan staging dir for gc to sweep.
-        const orphan = try fsopen.makeTempDirAt(a, gs.staging_dir.fd, "s-");
+        const orphan = try fsopen.makeTempDirAt(a, gs.staging_dir.?.fd, "s-");
         a.free(orphan);
     }
 
@@ -1364,7 +1792,7 @@ test "quickpack.global_store: moved built/src entries fail StoreCorrupted on mar
     defer a.free(key_b_z);
     try std.testing.expectEqual(
         fsopen.RenameExclOutcome.renamed,
-        try fsopen.renameExclusiveAtZ(gs.built_dir.fd, key_a_z, gs.built_dir.fd, key_b_z),
+        try fsopen.renameExclusiveAtZ(gs.built_dir.?.fd, key_a_z, gs.built_dir.?.fd, key_b_z),
     );
     const dst_name = try fsopen.makeTempDirAt(a, tmp_dir.fd, "dst-");
     defer a.free(dst_name);
@@ -1379,7 +1807,185 @@ test "quickpack.global_store: moved built/src entries fail StoreCorrupted on mar
     defer a.free(src_z);
     try std.testing.expectEqual(
         fsopen.RenameExclOutcome.renamed,
-        try fsopen.renameExclusiveAtZ(gs.src_dir.fd, src_z, gs.src_dir.fd, key_b_z),
+        try fsopen.renameExclusiveAtZ(gs.src_dir.?.fd, src_z, gs.src_dir.?.fd, key_b_z),
     );
     try std.testing.expectError(error.StoreCorrupted, gs.tryCloneSrc(&key_b, dst_dir.fd));
+}
+
+test "error-path: openSubdirForLockMode" {
+    const qsgate = @import("qsgate");
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_abs = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(tmp_abs);
+
+    const qpk_home = try std.fmt.allocPrint(a, "{s}/qpk-home", .{tmp_abs});
+    defer a.free(qpk_home);
+    const home_env: home_env_mod.HomeEnv = .{ .quickpack_home = qpk_home };
+
+    {
+        var gs0 = try GlobalStore.open(a, home_env, .shared);
+        defer gs0.close();
+        try std.testing.expect(!gs0.read_only);
+        try std.testing.expect(gs0.lock != null);
+    }
+
+    var anchor = try openHomeDirStrict(a, home_env);
+    defer anchor.deinit(a);
+    var store_dir = try fsopen.openDirBeneath(a, anchor.dir.fd, "store");
+    defer store_dir.close();
+    const runs = try qsgate.run(struct {
+        fn body(alloc: Allocator, sfd: fsopen.Fd) !void {
+            var ro = false;
+            if (try openSubdirForLockMode(alloc, sfd, "src", .shared, &ro)) |*d| {
+                var md = d.*;
+                md.close();
+            }
+        }
+    }.body, .{store_dir.fd});
+    try std.testing.expect(runs >= 1);
+
+    // Chmod 0000 on `.lock` on a writable disk MUST fail closed with AccessDenied
+    // (never silently run unlocked on EACCES; unlocked shared read is EROFS-only).
+    if (std.c.geteuid() != 0) {
+        const rc = std.c.fchmodat(store_dir.fd, ".lock", 0o000, 0);
+        try std.testing.expectEqual(@as(c_int, 0), rc);
+        defer _ = std.c.fchmodat(store_dir.fd, ".lock", 0o600, 0);
+        try std.testing.expectError(error.AccessDenied, GlobalStore.open(a, home_env, .shared));
+        try std.testing.expectError(error.AccessDenied, gcStore(a, home_env, true, false));
+    }
+}
+
+test "error-path: GlobalStore.openOptionalOnStorageBlock" {
+    const qsgate = @import("qsgate");
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_abs = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(tmp_abs);
+    const qpk_home = try std.fmt.allocPrint(a, "{s}/qpk-opt", .{tmp_abs});
+    defer a.free(qpk_home);
+    const he: home_env_mod.HomeEnv = .{ .quickpack_home = qpk_home };
+    const runs = try qsgate.run(struct {
+        fn body(alloc: Allocator, env: home_env_mod.HomeEnv) !void {
+            var out = try GlobalStore.openOptionalOnStorageBlock(alloc, env, .shared);
+            switch (out) {
+                .opened => |*gs| gs.close(),
+                .blocked => {},
+            }
+        }
+    }.body, .{he});
+    try std.testing.expect(runs >= 1);
+}
+
+test "error-path: GlobalStore.tryPublishSrc" {
+    const qsgate = @import("qsgate");
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "pkg");
+    try tmp.dir.writeFile(io, .{ .sub_path = "pkg/a.txt", .data = "hi\n" });
+    const tmp_abs = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(tmp_abs);
+    var tmp_dir = try fsopen.openDir(a, fsopen.CWD, tmp_abs, .{ .source = .typed, .max_bytes = 0 });
+    defer tmp_dir.close();
+    var pdir = try fsopen.openDirBeneath(a, tmp_dir.fd, "pkg");
+    defer pdir.close();
+    const dig = try hashTreeFd(a, pdir.fd);
+    const qpk_home = try std.fmt.allocPrint(a, "{s}/qpk-tps", .{tmp_abs});
+    defer a.free(qpk_home);
+    var gs = try GlobalStore.open(a, .{ .quickpack_home = qpk_home }, .shared);
+    defer gs.close();
+    const runs = try qsgate.run(struct {
+        fn body(alloc: Allocator, store_ptr: *const GlobalStore, d: *const [64]u8, pfd: fsopen.Fd) !void {
+            var gs_copy = store_ptr.*;
+            gs_copy.allocator = alloc;
+            _ = try gs_copy.tryPublishSrc(d, pfd);
+        }
+    }.body, .{ &gs, &dig, pdir.fd });
+    try std.testing.expect(runs >= 1);
+}
+
+test "error-path: GlobalStore.tryPublishBuilt" {
+    const qsgate = @import("qsgate");
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "pkg");
+    try tmp.dir.writeFile(io, .{ .sub_path = "pkg/b.txt", .data = "built\n" });
+    const tmp_abs = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(tmp_abs);
+    var tmp_dir = try fsopen.openDir(a, fsopen.CWD, tmp_abs, .{ .source = .typed, .max_bytes = 0 });
+    defer tmp_dir.close();
+    var pdir = try fsopen.openDirBeneath(a, tmp_dir.fd, "pkg");
+    defer pdir.close();
+    const bk: [64]u8 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".*;
+    const pr: [64]u8 = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".*;
+    const qpk_home = try std.fmt.allocPrint(a, "{s}/qpk-tpb", .{tmp_abs});
+    defer a.free(qpk_home);
+    var gs = try GlobalStore.open(a, .{ .quickpack_home = qpk_home }, .shared);
+    defer gs.close();
+    const runs = try qsgate.run(struct {
+        fn body(alloc: Allocator, store_ptr: *const GlobalStore, bkey: *const [64]u8, prep: *const [64]u8, pfd: fsopen.Fd) !void {
+            var gs_copy = store_ptr.*;
+            gs_copy.allocator = alloc;
+            _ = try gs_copy.tryPublishBuilt(bkey, prep, pfd);
+        }
+    }.body, .{ &gs, &bk, &pr, pdir.fd });
+    try std.testing.expect(runs >= 1);
+}
+
+test "error-path: openHomeDirStrict" {
+    const qsgate = @import("qsgate");
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_abs = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(tmp_abs);
+    const qpk_home = try std.fmt.allocPrint(a, "{s}/qpk-hdo", .{tmp_abs});
+    defer a.free(qpk_home);
+    const he: home_env_mod.HomeEnv = .{ .quickpack_home = qpk_home };
+    try std.testing.expectError(error.InvalidHome, openHomeDirStrict(a, .{}));
+    const runs = try qsgate.run(struct {
+        fn body(alloc: Allocator, env: home_env_mod.HomeEnv) !void {
+            var anc = try openHomeDirStrict(alloc, env);
+            anc.deinit(alloc);
+        }
+    }.body, .{he});
+    try std.testing.expect(runs >= 1);
+}
+
+test "error-path: GlobalStore.tryPublishCommon" {
+    const qsgate = @import("qsgate");
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "pkg");
+    try tmp.dir.writeFile(io, .{ .sub_path = "pkg/c.txt", .data = "common\n" });
+    const tmp_abs = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(tmp_abs);
+    var tmp_dir = try fsopen.openDir(a, fsopen.CWD, tmp_abs, .{ .source = .typed, .max_bytes = 0 });
+    defer tmp_dir.close();
+    var pdir = try fsopen.openDirBeneath(a, tmp_dir.fd, "pkg");
+    defer pdir.close();
+    const dig = try hashTreeFd(a, pdir.fd);
+    const qpk_home = try std.fmt.allocPrint(a, "{s}/qpk-tpc", .{tmp_abs});
+    defer a.free(qpk_home);
+    var gs = try GlobalStore.open(a, .{ .quickpack_home = qpk_home }, .shared);
+    defer gs.close();
+    const runs = try qsgate.run(struct {
+        fn body(alloc: Allocator, store_ptr: *const GlobalStore, d: *const [64]u8, pfd: fsopen.Fd) !void {
+            var gs_copy = store_ptr.*;
+            gs_copy.allocator = alloc;
+            _ = try gs_copy.tryPublishCommon(gs_copy.src_dir.?.fd, "src", .src, d, d, pfd);
+        }
+    }.body, .{ &gs, &dig, pdir.fd });
+    try std.testing.expect(runs >= 1);
 }

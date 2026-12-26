@@ -120,12 +120,22 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .link_libc = true,
         .imports = &.{
+            .{ .name = "fsopen", .module = fsopen_mod },
             .{ .name = "plugin_boundary", .module = plugin_boundary_mod },
             .{ .name = "qslifecycle", .module = qslifecycle_mod },
         },
     });
     const qst_mod = b.createModule(.{
         .root_source_file = b.path("../quickstream/src/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "fsopen", .module = fsopen_mod },
+        },
+    });
+    const qf_mod = b.createModule(.{
+        .root_source_file = b.path("../quickformats/src/root.zig"),
         .target = target,
         .optimize = optimize,
         .link_libc = true,
@@ -140,6 +150,7 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
         .imports = &.{
             .{ .name = "fsopen", .module = fsopen_mod },
+            .{ .name = "quickformats", .module = qf_mod },
             .{ .name = "mlx_serve_text", .module = mlx_serve_mod },
         },
     });
@@ -225,6 +236,7 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
         .sanitize_thread = true,
         .imports = &.{
+            .{ .name = "fsopen", .module = fsopen_mod },
             .{ .name = "plugin_boundary", .module = plugin_boundary_mod },
             .{ .name = "qslifecycle", .module = qslifecycle_mod },
         },
@@ -247,6 +259,7 @@ pub fn build(b: *std.Build) void {
         .sanitize_thread = true,
         .imports = &.{
             .{ .name = "fsopen", .module = fsopen_mod },
+            .{ .name = "quickformats", .module = qf_mod },
             .{ .name = "mlx_serve_text", .module = mlx_serve_tsan_mod },
         },
     });

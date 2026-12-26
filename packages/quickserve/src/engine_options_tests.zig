@@ -181,6 +181,52 @@ test "#1656: a refused engine option names its recipe or flag" {
     try std.testing.expectEqualStrings("unknown engine option \"draft_model\"; the engine accepts: prefill_chunk (set in metal/default)", diag.message());
 }
 
+test "#1709: a long name or value does not hide where the option was set" {
+    var schema = try parseSpecs(&SPECS);
+    defer schema.deinit();
+    var notes: std.Io.Writer.Allocating = .init(gpa);
+    defer notes.deinit();
+    const long: [2000]u8 = @splat('k');
+    const cases = [_]struct { flag: []const u8, start: []const u8 }{
+        .{ .flag = "{\"" ++ long[0..129] ++ "\":1}", .start = "unknown engine option \"kkk" },
+        .{ .flag = "{\"" ++ long ++ "\":1}", .start = "unknown engine option \"kkk" },
+        .{ .flag = "{\"route\":\"" ++ long ++ "\"}", .start = "engine option \"route\" must be one of: auto, hint8, got \"kkk" },
+    };
+    for (cases) |c| {
+        var resolved = try resolveWithFlag(c.flag);
+        defer resolved.deinit(gpa);
+        var diag: qs.recipes.Diagnostic = .{};
+        try std.testing.expectError(error.InvalidEngineOptions, qs.recipes.checkEngineOptions(gpa, &schema, &resolved, &notes.writer, &diag));
+        errdefer std.debug.print("{s}\n", .{diag.message()});
+        try std.testing.expect(std.mem.startsWith(u8, diag.message(), c.start));
+        try std.testing.expect(std.mem.endsWith(u8, diag.message(), " (set in --engine-options)"));
+    }
+}
+
+test "#1709: recipe help prints number bounds, escapes control characters and does not pad to a huge name" {
+    const long_name: [3000]u8 = @splat('n');
+    var schema = try parseSpecs(&.{
+        .{ .name = "ratio", .kind = .number, .default_json = "1.5", .min_num = 0.5, .max_num = 2, .help = "A ratio." },
+        .{ .name = "tag", .kind = .string, .default_json = "\"\u{9b}31m\"", .help = "Any text." },
+        .{ .name = &long_name, .kind = .boolean, .default_json = "true", .help = "Long name." },
+    });
+    defer schema.deinit();
+    var resolved = try resolveWithFlag("{\"tag\":\"a\u{2028}b\"}");
+    defer resolved.deinit(gpa);
+
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    try qs.recipes.formatRecipeHelp(gpa, &out.writer, &resolved, .{ .listed = &schema }, false);
+    try expectContains(out.written(), "Default: 1.5 (min: 0.5) (max: 2)\n");
+    try std.testing.expect(out.written().len < 2 * long_name.len);
+    try expectContains(out.written(), " \"a\\u2028b\" ");
+    try expectContains(out.written(), "Default: \"\\u009b31m\"\n");
+
+    out.clearRetainingCapacity();
+    try qs.recipes.formatRecipeHelp(gpa, &out.writer, &resolved, .{ .listed = &schema }, true);
+    try expectContains(out.written(), "\"default\":1.5,\"min\":0.5,\"max\":2,");
+}
+
 test "#1656: a list or option type newer than qsrv is left to the engine, with a note" {
     var resolved = try resolveWithFlag(null);
     defer resolved.deinit(gpa);
@@ -274,6 +320,19 @@ test "#1656: the option list is read through the library handle that then opens 
 
     var old = try loadCompiled(&tmp, "old", "int qs_engine_plugin_init_v2(void) { return -1; }\n");
     try std.testing.expect((try old.readOptionsSchema(gpa, &diag)) == null);
+
+    var full = try loadCompiled(&tmp, "full",
+        \\#include <string.h>
+        \\size_t qs_engine_options_schema_v1(char* out, size_t cap) {
+        \\    static const char list[] = "{\"schema\":1,\"options\":[]}";
+        \\    if (out && cap == 65536) { memset(out, ' ', cap); memcpy(out, list, sizeof(list) - 1); }
+        \\    return 65536;
+        \\}
+        \\
+    );
+    var full_schema = (try full.readOptionsSchema(gpa, &diag)).?;
+    defer full_schema.deinit();
+    try std.testing.expectEqual(@as(usize, 0), full_schema.options.len);
 
     const signature = "unsigned long qs_engine_options_schema_v1(char* out, unsigned long cap) { (void)out; (void)cap; ";
     const cases = [_]struct { name: []const u8, src: []const u8, want: []const u8 }{

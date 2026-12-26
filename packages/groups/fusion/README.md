@@ -46,7 +46,6 @@ This writes the source of every Metal unit to `zig-out/metal_units_dump/`. The f
 | [src/tree.zig](src/tree.zig) | Cores, slots, nodes and graphs, and the rules that check them. |
 | [src/graphs.zig](src/graphs.zig) | The graphs of this group, and the lists of graphs to build. |
 | [src/codegen.zig](src/codegen.zig) | Writes the C++ and Metal source. |
-| [src/wave2_ops.zig](src/wave2_ops.zig), [src/wave2b_ops.zig](src/wave2b_ops.zig) | Functions that run some of the kernels, and CPU versions to compare with. |
 | [kernels/](kernels/) | The cores and nodes in C++. |
 
 ## Limits
@@ -58,4 +57,4 @@ This writes the source of every Metal unit to `zig-out/metal_units_dump/`. The f
 
 Run `zig build quickgroup-fusion-test -Dprecompile-metal=false` in the repository root. For some kernels, it also checks that the generator adds no instructions of its own. Without the Metal compiler that the repository names, it skips the Metal part of this check. `zig build gpu-test -Dprecompile-metal=false` runs the kernels.
 
-It needs [common](../common/README.md), [attn](../attn/README.md), [quickformats](../../quickformats/README.md) and the Quicksilver runtime. [nax_bf16](../nax_bf16/README.md) and [nax_int8](../nax_int8/README.md) are built with it.
+It needs [common](../common/README.md), [quickformats](../../quickformats/README.md) and the Quicksilver runtime. [nax_bf16](../nax_bf16/README.md) and [nax_int8](../nax_int8/README.md) are built with it.

@@ -789,11 +789,18 @@ pub const rows = [_]Row{
                 .remover = "none: P16 atomic permit replacement",
             },
             .{
-                .site = .{ .path = "packages/quickpack/src/bin_links.zig", .decl = "ensureLineInRcFile" },
+                .site = .{ .path = "packages/quickpack/src/bin_links.zig", .decl = "unwrapOptionalRc" },
+                .name = "switch_arm",
+                .count = 2,
+                .reason = "single optional PATH/rc owner mapping ReadOnlyRc (EROFS/EACCES) and NoSpaceRc (ENOSPC/EDQUOT) to non-fatal notes while propagating all other errors (#1628)",
+                .remover = "none: best-effort shell rc update owner",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "installTransactional" },
                 .name = "switch_arm",
                 .count = 1,
-                .reason = "maps read-only shell profile AccessDenied (ReadOnlyRc) to .readonly note while propagating all other errors",
-                .remover = "none: best-effort shell rc update owner",
+                .reason = "post-publish shared-store maintenance is opportunistic after publish+reconcile (#1628 point 2); logs non-OOM ENOSPC/EROFS and continues so manifest write is not skipped",
+                .remover = "none: post-commit opportunistic shared-store maintenance",
             },
             .{
                 .site = .{ .path = "packages/quickpack/src/cli_args.zig", .decl = "formatCmdPrefix" },

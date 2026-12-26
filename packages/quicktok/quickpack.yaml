@@ -7,6 +7,11 @@ package:
   description: "Pure-Zig HuggingFace BPE tokenizer and Jinja2 chat template engine for Quicksilver"
 
 libs:
+  quickformats:
+    source: github
+    repo: quicksilver-ai/quicksilver
+    subdir: packages/quickformats
+    version: "^0.1.0"
   mlx_serve_text:
     source: github
     repo: ddalcu/mlx-serve

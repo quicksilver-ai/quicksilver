@@ -782,6 +782,12 @@ fn allowedInDTypes(comptime op: ReduceOp, comptime in_dt: ext.DType) op_contract
     };
 }
 
+/// `init_reduce_*`, `all_reduce_*`, `row_reduce_simple_*` and every `*_large_*` index with 64 bits, the others with `int`
+/// (`reduce.metal:50-122`, `reduction/reduce_init.h`).
+fn indexRule(comptime large: bool) op_contract.IndexRule {
+    return .{ .width = if (large) .i64 else .i32, .counts = .elements };
+}
+
 fn comptimeReduceKernelListForType(comptime op: ReduceOp, comptime tn: []const u8, comptime large_only: bool) []const [:0]const u8 {
     comptime {
         @setEvalBranchQuota(100_000);
@@ -808,44 +814,24 @@ fn comptimeReduceKernelListForType(comptime op: ReduceOp, comptime tn: []const u
             "col_reduce_2pass_large_2_32_32_reduce_",
             "col_reduce_2pass_large_5_32_32_reduce_",
         } else [_][]const u8{
-            "all_reduce_",
-            "row_reduce_simple_",
             "row_reduce_small_1_reduce_",
-            "row_reduce_small_large_1_reduce_",
             "row_reduce_small_2_reduce_",
-            "row_reduce_small_large_2_reduce_",
             "row_reduce_small_5_reduce_",
-            "row_reduce_small_large_5_reduce_",
             "row_reduce_looped_1_reduce_",
-            "row_reduce_looped_large_1_reduce_",
             "row_reduce_looped_2_reduce_",
-            "row_reduce_looped_large_2_reduce_",
             "row_reduce_looped_5_reduce_",
-            "row_reduce_looped_large_5_reduce_",
             "col_reduce_small_1_reduce_",
-            "col_reduce_small_large_1_reduce_",
             "col_reduce_small_2_reduce_",
-            "col_reduce_small_large_2_reduce_",
             "col_reduce_small_5_reduce_",
-            "col_reduce_small_large_5_reduce_",
             "col_reduce_longcolumn_1_reduce_",
-            "col_reduce_longcolumn_large_1_reduce_",
             "col_reduce_longcolumn_2_reduce_",
-            "col_reduce_longcolumn_large_2_reduce_",
             "col_reduce_longcolumn_5_reduce_",
-            "col_reduce_longcolumn_large_5_reduce_",
             "col_reduce_looped_1_32_32_reduce_",
-            "col_reduce_looped_large_1_32_32_reduce_",
             "col_reduce_looped_2_32_32_reduce_",
-            "col_reduce_looped_large_2_32_32_reduce_",
             "col_reduce_looped_5_32_32_reduce_",
-            "col_reduce_looped_large_5_32_32_reduce_",
             "col_reduce_2pass_1_32_32_reduce_",
-            "col_reduce_2pass_large_1_32_32_reduce_",
             "col_reduce_2pass_2_32_32_reduce_",
-            "col_reduce_2pass_large_2_32_32_reduce_",
             "col_reduce_2pass_5_32_32_reduce_",
-            "col_reduce_2pass_large_5_32_32_reduce_",
         };
         var list: []const [:0]const u8 = &.{};
         for (prefixes) |pfx| {
@@ -853,6 +839,38 @@ fn comptimeReduceKernelListForType(comptime op: ReduceOp, comptime tn: []const u
         }
         return list;
     }
+}
+
+test "stock_reduce: each contract has the index type that reduce.metal gives its kernels (#1666)" {
+    const source = metal_units.get(.kg_ops_mlx_all_reduce).source;
+    inline for (.{ false, true }) |large| for (comptime comptimeReduceKernelListForType(.sum, "int32", large)) |name| {
+        errdefer std.debug.print("{s} is in the list of large={}\n", .{ name, large });
+        // These have no index parameter: `size_t` and `int64_t` in the kernel.
+        if (std.mem.startsWith(u8, name, "all_reduce_") or std.mem.startsWith(u8, name, "row_reduce_simple_")) {
+            try std.testing.expect(large);
+            continue;
+        }
+        // "col_reduce_looped_large_1_32_32_reduce_sumint32" is made from "col_reduce_looped_large_" #dim.
+        const base = for ([_][]const u8{ "_1_", "_2_", "_5_" }) |dim| {
+            if (std.mem.indexOf(u8, name, dim)) |i| break name[0 .. i + 1];
+        } else return error.NoDimension;
+        var base_buf: [64]u8 = undefined;
+        const at = std.mem.indexOf(u8, source, try std.fmt.bufPrint(&base_buf, "\"{s}\" #dim", .{base})) orelse return error.KernelNotFound;
+        const args = std.mem.indexOfPos(u8, source, at, "otype, op, ").? + "otype, op, ".len;
+        const index_type = source[args..std.mem.indexOfScalarPos(u8, source, args, ',').?];
+        try std.testing.expectEqualStrings(if (large) "int64_t" else "int", index_type);
+    };
+    // The contracts state these types too: without `.index` they would say `unread`.
+    const small: op_contract.IndexRule = .{ .width = .i32, .counts = .elements };
+    const large: op_contract.IndexRule = .{ .width = .i64, .counts = .elements };
+    try std.testing.expectEqual(small, (comptime stockReduceContract(.sum, .int32, false)).index.get(.stock));
+    try std.testing.expectEqual(large, (comptime stockReduceContract(.sum, .int32, true)).index.get(.stock));
+    try std.testing.expectEqual(small, (comptime stockComplexReduceContract(.sum, false)).index.get(.stock));
+    try std.testing.expectEqual(large, (comptime stockComplexReduceContract(.sum, true)).index.get(.stock));
+    // `init_reduce` computes its index with `int64_t`.
+    try std.testing.expect(std.mem.indexOf(u8, source, "out[index.x + grid_dim.x * int64_t(index.y)] = Op::init;") != null);
+    try std.testing.expectEqual(large, (comptime stockInitContract(.sum, .int32)).index.get(.stock));
+    try std.testing.expectEqual(large, (comptime stockComplexInitContract(.sum)).index.get(.stock));
 }
 
 fn comptimeReduceKernelList(comptime op: ReduceOp, comptime in_dt: ext.DType, comptime large_only: bool) []const [:0]const u8 {
@@ -879,6 +897,7 @@ fn stockComplexInitContract(comptime op: ReduceOp) op_contract.OpContract(
                 .in_place_with = null,
             },
         }),
+        .index = .initFill(indexRule(true)),
         .kernels = .init(.{ .stock = &.{kn} }),
         .dims = initDims,
     };
@@ -914,6 +933,7 @@ fn stockComplexReduceContract(comptime op: ReduceOp, comptime large_only: bool) 
                 .in_place_with = null,
             },
         }),
+        .index = .initFill(indexRule(large_only)),
         .kernels = .init(.{ .stock = comptimeReduceKernelListForType(op, "complex64", large_only) }),
         .dims = reduceDims,
     };
@@ -939,6 +959,7 @@ fn stockInitContract(comptime op: ReduceOp, comptime out_dt: ext.DType) op_contr
                 .in_place_with = null,
             },
         }),
+        .index = .initFill(indexRule(true)),
         .kernels = .init(.{ .stock = &.{kn} }),
         .dims = initDims,
     };
@@ -974,6 +995,7 @@ fn stockReduceContract(comptime op: ReduceOp, comptime in_dt: ext.DType, comptim
                 .in_place_with = null,
             },
         }),
+        .index = .initFill(indexRule(large_only)),
         .kernels = .init(.{ .stock = comptimeReduceKernelList(op, in_dt, large_only) }),
         .dims = reduceDims,
     };
@@ -1067,7 +1089,7 @@ fn encodeInitWithContract(
 ) ext.Error!void {
     const contract = comptime stockInitContract(op, out_dt);
     const facts: op_contract.Facts(InitArg) = .init(.{ .out = out_t.facts() });
-    const v = try op_contract.validateWithLimit(&contract, .stock, &facts, .{ .out_elems = out_size }, std.math.maxInt(i64));
+    const v = try op_contract.validate(&contract, .stock, &facts, .{ .out_elems = out_size });
     const ticket = v.ticket();
 
     var name_buf: [96]u8 = undefined;
@@ -1133,7 +1155,7 @@ fn encodePassWithContract(
     });
     const v = if (large_idx) blk_l: {
         const contract = comptime stockReduceContract(op, in_dt, true);
-        break :blk_l try op_contract.validateWithLimit(&contract, .stock, &facts, .{ .out_elems = out_elems }, std.math.maxInt(i64));
+        break :blk_l try op_contract.validate(&contract, .stock, &facts, .{ .out_elems = out_elems });
     } else blk_s: {
         const contract = comptime stockReduceContract(op, in_dt, false);
         break :blk_s try op_contract.validate(&contract, .stock, &facts, .{ .out_elems = out_elems });
@@ -1169,7 +1191,7 @@ pub fn encodeInitComplex64Reduce(
         inline .sum, .prod, .min, .max => |comptime_op| {
             const contract = comptime stockComplexInitContract(comptime_op);
             const facts: op_contract.Facts(InitArg) = .init(.{ .out = out_t.facts() });
-            const v = try op_contract.validateWithLimit(&contract, .stock, &facts, .{ .out_elems = out_size }, std.math.maxInt(i64));
+            const v = try op_contract.validate(&contract, .stock, &facts, .{ .out_elems = out_size });
             const ticket = v.ticket();
 
             var name_buf: [96]u8 = undefined;
@@ -1213,7 +1235,7 @@ fn bindAndPrepare(
                 });
                 const v = if (large_idx) blk_l: {
                     const contract = comptime stockComplexReduceContract(comptime_op, true);
-                    break :blk_l try op_contract.validateWithLimit(&contract, .stock, &facts, .{ .out_elems = out_elems }, std.math.maxInt(i64));
+                    break :blk_l try op_contract.validate(&contract, .stock, &facts, .{ .out_elems = out_elems });
                 } else blk_s: {
                     const contract = comptime stockComplexReduceContract(comptime_op, false);
                     break :blk_s try op_contract.validate(&contract, .stock, &facts, .{ .out_elems = out_elems });

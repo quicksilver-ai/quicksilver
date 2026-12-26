@@ -17,8 +17,13 @@ const lifecycle = @import("qslifecycle");
 const abi = @import("engine_abi.zig");
 const mv = @import("model_vtable.zig");
 const sampler = @import("sampler.zig");
+const ModelSlot = @import("model_slot.zig").ModelSlot;
+const logits_dump = @import("logits_dump.zig");
 
 const Allocator = std.mem.Allocator;
+
+/// Held from an open until the end of its close.
+var g_model_slot: ModelSlot = .{};
 
 pub const io = std.Io.Threaded.global_single_threaded.io();
 pub const max_draft_cap: usize = 64;
@@ -111,8 +116,17 @@ const WorkerBuffers = struct {
     finish_reason_buf: []abi.Reason,
     finish_verdict_buf: []abi.Verdict,
     verify_logits_flat: []f32,
+    /// Allocated only when `prompt_logits_dump` is enabled at open (`chunk_sz * vocab` f32s;
+    /// empty slice and zero cost when disabled).
+    prefill_logits_flat: []f32,
 
-    fn init(gpa: Allocator, vocab: usize, max_conc: usize, max_draft_tokens: u32) !WorkerBuffers {
+    fn init(
+        gpa: Allocator,
+        vocab: usize,
+        max_conc: usize,
+        max_draft_tokens: u32,
+        prefill_dump_chunk_size: u32,
+    ) !WorkerBuffers {
         const logits_work = try gpa.alloc(f32, vocab);
         errdefer gpa.free(logits_work);
 
@@ -148,6 +162,12 @@ const WorkerBuffers = struct {
             try gpa.alloc(f32, std.math.mul(usize, verify_rows_cap, vocab) catch return error.OutOfMemory)
         else
             &[_]f32{};
+        errdefer if (verify_logits_flat.len > 0) gpa.free(verify_logits_flat);
+
+        const prefill_logits_flat: []f32 = if (prefill_dump_chunk_size > 0)
+            try gpa.alloc(f32, std.math.mul(usize, @as(usize, prefill_dump_chunk_size), vocab) catch return error.OutOfMemory)
+        else
+            &[_]f32{};
 
         return .{
             .logits_work = logits_work,
@@ -160,10 +180,12 @@ const WorkerBuffers = struct {
             .finish_reason_buf = finish_reason_buf,
             .finish_verdict_buf = finish_verdict_buf,
             .verify_logits_flat = verify_logits_flat,
+            .prefill_logits_flat = prefill_logits_flat,
         };
     }
 
     fn deinit(self: *WorkerBuffers, gpa: Allocator) void {
+        if (self.prefill_logits_flat.len > 0) gpa.free(self.prefill_logits_flat);
         if (self.verify_logits_flat.len > 0) gpa.free(self.verify_logits_flat);
         gpa.free(self.finish_verdict_buf);
         gpa.free(self.finish_reason_buf);
@@ -188,6 +210,7 @@ const Req = struct {
     cache: abi.CacheHint,
     max_tokens: u32,
     logprobs: u8,
+    prompt_logprobs: bool = false,
     no_drafts: bool,
     background: bool,
     loop_cfg: sampler.LoopDetectorConfig,
@@ -393,6 +416,7 @@ const RequestInbox = struct {
             .cache = r.cache,
             .max_tokens = r.max_tokens,
             .logprobs = r.logprobs,
+            .prompt_logprobs = r.prompt_logprobs,
             .no_drafts = r.no_drafts,
             .background = r.background,
             .loop_cfg = .{
@@ -517,6 +541,9 @@ const ActiveLane = struct {
     top_buf: []abi.Bias = &.{},
     progress_todo: u32 = 0,
     progress_done: u32 = 0,
+    dump_active: bool = false,
+    dump_start_size: u64 = 0,
+    dump_complete: bool = false,
 
     fn deinit(self: *ActiveLane, gpa: Allocator) void {
         self.history.deinit(gpa);
@@ -539,6 +566,10 @@ pub const EngineRuntime = struct {
     memory_budget: u64 = 0,
     /// Post-weight remaining KV/transient memory budget (`memory_budget -| post_open_active`, `#1028`).
     kv_memory_budget_bytes: u64 = 0,
+    /// Optional diagnostic KLD prompt-logits dump path (`null` = off, zero cost).
+    prompt_logits_dump_path: ?[]u8 = null,
+    /// Set if a rollback truncate fails so subsequent dump requests refuse rather than write to an untrusted file.
+    dump_poisoned: bool = false,
 
     eos_owned: []u32 = &.{},
     name_buf: [64]u8 = undefined,
@@ -554,23 +585,66 @@ pub const EngineRuntime = struct {
     worker_tid: std.Thread.Id = undefined,
     worker: std.Thread = undefined,
 
-    pub fn validateOpenJsonFields(o: *const abi.Open) abi.Verdict {
+    const ParsedOpenOptions = struct {
+        prompt_logits_dump: ?[]u8 = null,
+    };
+
+    const ParseOpenOptionsResult = union(enum) {
+        ok: ParsedOpenOptions,
+        err: abi.Verdict,
+    };
+
+    fn parseOpenOptions(gpa: Allocator, o: *const abi.Open) ParseOpenOptionsResult {
         if (o.settings_json.len > 0) {
-            return abi.Verdict.refuse(.unsupported, "qs_engine_v2: Open.settings_json is reserved and must be empty");
+            return .{ .err = abi.Verdict.refuse(.unsupported, "qs_engine_v2: Open.settings_json is reserved and must be empty") };
         }
-        if (o.options_json.len > 0) {
-            const raw = abi.items(u8, o.options_json);
-            if (std.json.parseFromSlice(std.json.Value, std.heap.c_allocator, raw, .{})) |parsed| {
-                defer parsed.deinit();
-                if (parsed.value == .object and parsed.value.object.contains("cuda_rms_threads")) {
-                    return abi.Verdict.refuse(.unsupported, "qs_engine_v2: Open.options_json option 'cuda_rms_threads' is not supported");
+        if (o.options_json.len == 0) {
+            return .{ .ok = .{} };
+        }
+        const raw = abi.items(u8, o.options_json);
+        var parsed = std.json.parseFromSlice(std.json.Value, gpa, raw, .{}) catch {
+            return .{ .err = abi.Verdict.refuse(.unsupported, "qs_engine_v2: Open.options_json must be a valid JSON object") };
+        };
+        defer parsed.deinit();
+        if (parsed.value != .object) {
+            return .{ .err = abi.Verdict.refuse(.unsupported, "qs_engine_v2: Open.options_json must be a JSON object") };
+        }
+        var out: ParsedOpenOptions = .{};
+
+        var it = parsed.value.object.iterator();
+        while (it.next()) |entry| {
+            const key = entry.key_ptr.*;
+            if (std.mem.eql(u8, key, "prompt_logits_dump")) {
+                if (entry.value_ptr.* != .string or entry.value_ptr.string.len == 0) {
+                    if (out.prompt_logits_dump) |p| gpa.free(p);
+                    return .{ .err = abi.Verdict.refuse(.unsupported, "qs_engine_v2: Open.options_json 'prompt_logits_dump' must be a non-empty string") };
                 }
-            } else |_| {}
-            return abi.Verdict.refuse(.unsupported, "qs_engine_v2: no Open.options_json keys are supported");
+                if (out.prompt_logits_dump) |p| gpa.free(p);
+                out.prompt_logits_dump = gpa.dupe(u8, entry.value_ptr.string) catch {
+                    return .{ .err = abi.Verdict.refuse(.failed, "out of memory") };
+                };
+            } else if (std.mem.eql(u8, key, "cuda_rms_threads")) {
+                if (out.prompt_logits_dump) |p| gpa.free(p);
+                return .{ .err = abi.Verdict.refuse(.unsupported, "qs_engine_v2: Open.options_json option 'cuda_rms_threads' is not supported") };
+            } else {
+                if (out.prompt_logits_dump) |p| gpa.free(p);
+                return .{ .err = abi.Verdict.refuse(.unsupported, "qs_engine_v2: unsupported Open.options_json key") };
+            }
         }
-        return abi.Verdict.ok;
+        return .{ .ok = out };
     }
 
+    pub fn validateOpenJsonFields(o: *const abi.Open) abi.Verdict {
+        return switch (parseOpenOptions(std.heap.c_allocator, o)) {
+            .ok => |opts| blk: {
+                if (opts.prompt_logits_dump) |p| std.heap.c_allocator.free(p);
+                break :blk abi.Verdict.ok;
+            },
+            .err => |v| v,
+        };
+    }
+
+    /// Refused while another model of this engine library is open (#1627).
     pub fn openWithVtable(
         gpa: Allocator,
         vtable: mv.QsModelVtable,
@@ -578,12 +652,50 @@ pub const EngineRuntime = struct {
         out_info: *abi.Info,
         out_verdict: *abi.Verdict,
     ) ?*EngineRuntime {
-        const json_v = validateOpenJsonFields(o);
-        if (!json_v.isOk()) {
-            out_verdict.* = json_v;
+        if (!g_model_slot.claim()) {
+            out_verdict.* = abi.Verdict.refuse(.failed, ModelSlot.refusal);
             return null;
         }
+        return openInSlot(gpa, vtable, o, out_info, out_verdict) orelse {
+            g_model_slot.release();
+            return null;
+        };
+    }
+
+    fn openInSlot(
+        gpa: Allocator,
+        vtable: mv.QsModelVtable,
+        o: *const abi.Open,
+        out_info: *abi.Info,
+        out_verdict: *abi.Verdict,
+    ) ?*EngineRuntime {
+        const open_opts = switch (parseOpenOptions(gpa, o)) {
+            .ok => |opts| opts,
+            .err => |v| {
+                out_verdict.* = v;
+                return null;
+            },
+        };
+        var dump_path_opt = open_opts.prompt_logits_dump;
+
+        if (dump_path_opt) |dump_path| {
+            logits_dump.validatePath(gpa, dump_path) catch |err| {
+                gpa.free(dump_path);
+                dump_path_opt = null;
+                out_verdict.* = switch (err) {
+                    error.IsSymlink => abi.Verdict.refuse(.failed, "prompt_logits_dump refuses symlink target"),
+                    error.NotRegular => abi.Verdict.refuse(.failed, "prompt_logits_dump target is not a regular file"),
+                    error.FileNotEmpty => abi.Verdict.refuse(.failed, "prompt_logits_dump refuses existing non-empty file"),
+                    error.ModeTooWide => abi.Verdict.refuse(.failed, "prompt_logits_dump refuses existing file with permissions wider than 0600"),
+                    error.AccessDenied => abi.Verdict.refuse(.failed, "prompt_logits_dump access denied"),
+                    else => abi.Verdict.refuse(.failed, "failed to open prompt_logits_dump path"),
+                };
+                return null;
+            };
+        }
+
         if (!vtable.validate()) {
+            if (dump_path_opt) |p| gpa.free(p);
             out_verdict.* = abi.Verdict.refuse(.failed, "invalid QsModelVtable");
             return null;
         }
@@ -594,12 +706,14 @@ pub const EngineRuntime = struct {
             var est_bytes: u64 = 0;
             const lbv = abi.Verdict.accept(vtable.load_bytes.?(o, &est_bytes));
             if (lbv.isOk() and est_bytes > o.memory_budget) {
+                if (dump_path_opt) |p| gpa.free(p);
                 out_verdict.* = abi.Verdict.refuse(.failed, "model load_bytes exceeds memory_budget");
                 return null;
             }
         }
 
         const rt = gpa.create(EngineRuntime) catch {
+            if (dump_path_opt) |p| gpa.free(p);
             out_verdict.* = abi.Verdict.refuse(.failed, "out of memory");
             return null;
         };
@@ -607,14 +721,17 @@ pub const EngineRuntime = struct {
             .gpa = gpa,
             .vtable = vtable,
             .host = o.host.*,
+            .prompt_logits_dump_path = dump_path_opt,
             .inbox = .{
                 .gpa = gpa,
                 .max_waiting = 16,
             },
         };
+        dump_path_opt = null;
 
         var handshake: OpenHandshake = .{ .open_args = o };
         rt.worker = std.Thread.spawn(.{}, workerEntry, .{ rt, &handshake }) catch {
+            if (rt.prompt_logits_dump_path) |p| gpa.free(p);
             rt.inbox.deinit();
             gpa.destroy(rt);
             out_verdict.* = abi.Verdict.refuse(.failed, "failed to spawn quickengine worker thread");
@@ -633,6 +750,7 @@ pub const EngineRuntime = struct {
             rt.worker.join();
             rt.inbox.deinit();
             if (rt.eos_owned.len > 0) gpa.free(rt.eos_owned);
+            if (rt.prompt_logits_dump_path) |p| gpa.free(p);
             gpa.destroy(rt);
             out_verdict.* = open_verdict;
             return null;
@@ -706,7 +824,10 @@ pub const EngineRuntime = struct {
             default_context_window;
 
         const model_conc: u32 = @max(m_info.max_concurrent, 1);
-        const eff_conc: u32 = if (o.max_concurrent > 0) @min(o.max_concurrent, model_conc) else model_conc;
+        const requested_conc: u32 = if (o.max_concurrent > 0) @min(o.max_concurrent, model_conc) else model_conc;
+        // Diagnostic prompt-logits dump forces one active request at a time so prefill chunks
+        // from concurrent requests never interleave in the dump file.
+        const eff_conc: u32 = if (self.prompt_logits_dump_path != null) 1 else requested_conc;
         const chunk_sz: u32 = @max(m_info.prefill_chunk_size, 1);
         const can_draft = self.vtable.draft_step != null and self.vtable.verify_step != null and m_info.max_draft_tokens > 0;
         const draft_cap: u32 = if (can_draft) @min(m_info.max_draft_tokens, @as(u32, max_draft_cap)) else 0;
@@ -720,6 +841,7 @@ pub const EngineRuntime = struct {
             .batches = eff_conc > 1,
             .drafts = can_draft,
             .prefix_cache = m_info.hasPrefixCache(),
+            .prompt_logprobs = self.prompt_logits_dump_path != null,
         };
 
         const eos_owned = self.gpa.dupe(u32, m_info.eosSlice()) catch {
@@ -731,7 +853,8 @@ pub const EngineRuntime = struct {
         // Allocate all worker scratch workspaces BEFORE completing the open handshake so the
         // worker can never exit early and close `model_handle` while an `EngineRuntime` handle
         // is live.
-        var bufs = WorkerBuffers.init(self.gpa, m_info.vocab_size, eff_conc, draft_cap) catch {
+        const dump_chunk_sz: u32 = if (self.prompt_logits_dump_path != null) chunk_sz else 0;
+        var bufs = WorkerBuffers.init(self.gpa, m_info.vocab_size, eff_conc, draft_cap, dump_chunk_sz) catch {
             self.gpa.free(eos_owned);
             self.vtable.close.?(model_handle);
             self.finishOpenHandshake(handshake, false, abi.Verdict.refuse(.failed, "out of memory allocating worker workspace"));
@@ -814,9 +937,15 @@ pub const EngineRuntime = struct {
         self.inbox.markClosing();
         self.worker.join();
         self.gate.waitDrained(io);
+        self.destroyOwned();
+    }
+
+    fn destroyOwned(self: *EngineRuntime) void {
         self.inbox.deinit();
         if (self.eos_owned.len > 0) self.gpa.free(self.eos_owned);
+        if (self.prompt_logits_dump_path) |p| self.gpa.free(p);
         self.gpa.destroy(self);
+        g_model_slot.release();
     }
 
     pub fn submit(self: *EngineRuntime, id: u64, r: *const abi.Request, sink: abi.Sink) abi.Verdict {
@@ -946,6 +1075,21 @@ pub const EngineRuntime = struct {
     ) void {
         var lane = lanes.orderedRemove(idx);
         self.clearLaneProgress(&lane);
+        if (lane.dump_active and !lane.dump_complete) {
+            if (self.prompt_logits_dump_path) |dp| {
+                logits_dump.truncateTo(self.gpa, dp, lane.dump_start_size) catch |err| {
+                    self.dump_poisoned = true;
+                    var msg_buf: [256]u8 = undefined;
+                    const msg = std.fmt.bufPrint(
+                        &msg_buf,
+                        "prompt_logits_dump rollback truncate failed ({s}); refusing further dump requests",
+                        .{@errorName(err)},
+                    ) catch "prompt_logits_dump rollback truncate failed; refusing further dump requests";
+                    const lm = abi.LogMsg.from(2, msg);
+                    self.host.log(self.host.ctx, &lm);
+                };
+            }
+        }
         const keep_prefix = lane.req.cache.keep and reason != .cancelled and reason != .failed;
         const keep_len: u32 = if (keep_prefix) blk: {
             const prompt_len: u32 = @intCast(lane.req.prompt.len);
@@ -1101,7 +1245,7 @@ pub const EngineRuntime = struct {
                     pi += 1;
                     continue;
                 }
-                const ended = self.stepPrefillLane(&lanes, pi, bufs.logits_work, bufs.raw_logits_work, &scratch);
+                const ended = self.stepPrefillLane(&lanes, pi, bufs.logits_work, bufs.raw_logits_work, bufs.prefill_logits_flat, &scratch);
                 if (!ended) pi += 1;
             }
             if (lanes.items.len == 0) continue;
@@ -1131,16 +1275,27 @@ pub const EngineRuntime = struct {
 
         var slot: u64 = 0;
         var cached: u32 = 0;
+        var cache_hint = req.cache;
+        if (req.prompt_logprobs) {
+            cache_hint.cold = true;
+            cache_hint.keep = false;
+        }
         const alloc_v = abi.Verdict.accept(self.vtable.alloc_slot.?(
             self.model_handle,
             req.id,
             abi.span(u32, req.prompt),
-            &req.cache,
+            &cache_hint,
             &slot,
             &cached,
         ));
         if (!alloc_v.isOk()) {
             self.inbox.complete(req, .failed, alloc_v);
+            return;
+        }
+        if (req.prompt_logprobs and cached != 0) {
+            self.vtable.free_slot.?(self.model_handle, slot, 0, req.cache.key);
+            self.refreshMemorySnapshot();
+            self.inbox.complete(req, .failed, abi.Verdict.refuse(.failed, "prompt_logprobs requires uncached prefill"));
             return;
         }
 
@@ -1156,6 +1311,23 @@ pub const EngineRuntime = struct {
                 self.inbox.complete(req, .failed, rw_v);
                 return;
             }
+        }
+
+        const dump_active = (self.prompt_logits_dump_path != null and req.prompt_logprobs);
+        var dump_start_size: u64 = 0;
+        if (dump_active) {
+            if (self.dump_poisoned) {
+                self.vtable.free_slot.?(self.model_handle, slot, 0, req.cache.key);
+                self.refreshMemorySnapshot();
+                self.inbox.complete(req, .failed, abi.Verdict.refuse(.failed, "prompt_logits_dump poisoned by prior rollback failure"));
+                return;
+            }
+            dump_start_size = logits_dump.currentSize(self.gpa, self.prompt_logits_dump_path.?) catch {
+                self.vtable.free_slot.?(self.model_handle, slot, 0, req.cache.key);
+                self.refreshMemorySnapshot();
+                self.inbox.complete(req, .failed, abi.Verdict.refuse(.failed, "failed inspecting prompt logits dump file"));
+                return;
+            };
         }
 
         const top_buf: []abi.Bias = if (req.logprobs > 0)
@@ -1179,6 +1351,8 @@ pub const EngineRuntime = struct {
             .rng = sampler.Philox4x32.init(req.effectiveSeed()),
             .top_buf = top_buf,
             .progress_todo = todo,
+            .dump_active = dump_active,
+            .dump_start_size = dump_start_size,
         };
         if (todo > 0) {
             self.reportProgress(.prefill_todo, @intCast(todo));
@@ -1202,6 +1376,7 @@ pub const EngineRuntime = struct {
         idx: usize,
         logits_work: []f32,
         raw_logits_work: []f32,
+        prefill_logits_flat: []f32,
         scratch: *sampler.SamplerScratch,
     ) bool {
         const lane = &lanes.items[idx];
@@ -1218,20 +1393,82 @@ pub const EngineRuntime = struct {
         const is_last = (start + step_len) >= prompt_len;
         const chunk = req.prompt[start .. start + step_len];
 
+        const dump_active = (self.prompt_logits_dump_path != null and req.prompt_logprobs);
         var logits_written: usize = 0;
-        const pv = abi.Verdict.accept(self.vtable.prefill.?(
-            self.model_handle,
-            lane.slot,
-            abi.span(u32, chunk),
-            start,
-            is_last,
-            if (is_last) logits_work.ptr else null,
-            if (is_last) logits_work.len else 0,
-            &logits_written,
-        ));
-        if (!pv.isOk()) {
-            self.finishLane(lanes, idx, .failed, pv);
-            return true;
+        if (dump_active) {
+            const want_elems = std.math.mul(usize, @as(usize, step_len), @as(usize, self.vocab_size)) catch {
+                self.finishLane(lanes, idx, .failed, abi.Verdict.refuse(.failed, "prefill logits buffer overflow"));
+                return true;
+            };
+            if (want_elems > prefill_logits_flat.len) {
+                self.finishLane(lanes, idx, .failed, abi.Verdict.refuse(.failed, "prefill logits buffer too small"));
+                return true;
+            }
+            const pv = abi.Verdict.accept(self.vtable.prefill.?(
+                self.model_handle,
+                lane.slot,
+                abi.span(u32, chunk),
+                start,
+                is_last,
+                prefill_logits_flat.ptr,
+                want_elems,
+                &logits_written,
+            ));
+            if (!pv.isOk()) {
+                self.finishLane(lanes, idx, .failed, pv);
+                return true;
+            }
+            if (logits_written != want_elems) {
+                var msg_buf: [256]u8 = undefined;
+                const eng_name = self.name_buf[0..self.name_len];
+                const msg = if (logits_written == self.vocab_size or logits_written == 0)
+                    std.fmt.bufPrint(
+                        &msg_buf,
+                        "engine '{s}' prefill returns only the last row (got {d} floats, need {d} for {d} chunk tokens); prompt_logits_dump requires all-rows prefill",
+                        .{ eng_name, logits_written, want_elems, step_len },
+                    ) catch "engine prefill returns only the last row; prompt_logits_dump requires all-rows prefill"
+                else
+                    std.fmt.bufPrint(
+                        &msg_buf,
+                        "engine '{s}' prefill returned {d} floats (need {d} for {d} chunk tokens); prompt_logits_dump requires all-rows prefill",
+                        .{ eng_name, logits_written, want_elems, step_len },
+                    ) catch "engine prefill did not return all chunk logit rows";
+                self.finishLane(lanes, idx, .failed, abi.Verdict.named(.failed, msg));
+                return true;
+            }
+            _ = logits_dump.appendPrefillChunk(
+                self.gpa,
+                self.prompt_logits_dump_path.?,
+                prompt_len,
+                start,
+                step_len,
+                self.vocab_size,
+                prefill_logits_flat[0..want_elems],
+            ) catch {
+                self.finishLane(lanes, idx, .failed, abi.Verdict.refuse(.failed, "failed writing prompt logits dump"));
+                return true;
+            };
+            if (is_last) {
+                lane.dump_complete = true;
+                const last_off = (@as(usize, step_len) - 1) * @as(usize, self.vocab_size);
+                @memcpy(logits_work[0..self.vocab_size], prefill_logits_flat[last_off .. last_off + self.vocab_size]);
+                logits_written = self.vocab_size;
+            }
+        } else {
+            const pv = abi.Verdict.accept(self.vtable.prefill.?(
+                self.model_handle,
+                lane.slot,
+                abi.span(u32, chunk),
+                start,
+                is_last,
+                if (is_last) logits_work.ptr else null,
+                if (is_last) logits_work.len else 0,
+                &logits_written,
+            ));
+            if (!pv.isOk()) {
+                self.finishLane(lanes, idx, .failed, pv);
+                return true;
+            }
         }
 
         lane.prefill_pos = start + step_len;
@@ -1598,9 +1835,7 @@ const EngineHandles = struct {
         rt.worker.join();
         rt.gate.waitDrained(io);
         _ = table.retire(h);
-        rt.inbox.deinit();
-        if (rt.eos_owned.len > 0) rt.gpa.free(rt.eos_owned);
-        rt.gpa.destroy(rt);
+        rt.destroyOwned();
     }
 };
 
@@ -1725,4 +1960,107 @@ pub fn makeEngineTable() abi.Engine {
         .render = null,
         .context_for = cContextFor,
     };
+}
+
+test "quickengine: EngineHandles.closeHandle frees prompt_logits_dump_path and eos_owned without leak" {
+    const DummyModel = struct {
+        var instance: u8 = 0;
+
+        fn probe(_: abi.Str, _: abi.Str, out: *abi.Verdict) callconv(.c) bool {
+            out.* = abi.Verdict.ok;
+            return true;
+        }
+        fn loadBytes(_: *const abi.Open, bytes: *u64) callconv(.c) abi.Verdict {
+            bytes.* = 4096;
+            return abi.Verdict.ok;
+        }
+        fn open(_: *const abi.Open, out_info: *mv.QsModelInfo, out_v: *abi.Verdict) callconv(.c) ?*anyopaque {
+            out_info.* = .{
+                .vocab_size = 8,
+                .context_window = 64,
+                .max_concurrent = 1,
+                .prefill_chunk_size = 4,
+                .name = mv.QsModelVtable.encodeName("close-handle-leak-dummy"),
+                .version = mv.QsModelVtable.encodeVersion("1.0.0"),
+            };
+            out_info.setEos(&[_]u32{7});
+            out_v.* = abi.Verdict.ok;
+            return &instance;
+        }
+        fn close(_: *anyopaque) callconv(.c) void {}
+        fn allocSlot(_: *anyopaque, _: u64, _: abi.Span(u32), _: *const abi.CacheHint, out_slot: *u64, out_cached: *u32) callconv(.c) abi.Verdict {
+            out_slot.* = 1;
+            out_cached.* = 0;
+            return abi.Verdict.ok;
+        }
+        fn freeSlot(_: *anyopaque, _: u64, _: u32, _: u64) callconv(.c) void {}
+        fn rewindSlot(_: *anyopaque, _: u64, _: u32) callconv(.c) abi.Verdict {
+            return abi.Verdict.ok;
+        }
+        fn prefill(_: *anyopaque, _: u64, _: abi.Span(u32), _: u32, _: bool, _: ?[*]f32, _: usize, out_len: *usize) callconv(.c) abi.Verdict {
+            out_len.* = 0;
+            return abi.Verdict.ok;
+        }
+        fn decodeStep(_: *anyopaque, _: abi.Span(u64), _: abi.Span(u32), _: [*]f32, _: usize, out_len: *usize) callconv(.c) abi.Verdict {
+            out_len.* = 0;
+            return abi.Verdict.ok;
+        }
+        fn memoryStats(_: *anyopaque, out: *abi.Memory) callconv(.c) void {
+            out.* = .{};
+        }
+        fn vtable() mv.QsModelVtable {
+            return .{
+                .name = mv.QsModelVtable.encodeName("close-handle-leak-dummy"),
+                .model_version = mv.QsModelVtable.encodeVersion("1.0.0"),
+                .probe = probe,
+                .load_bytes = loadBytes,
+                .open = open,
+                .close = close,
+                .alloc_slot = allocSlot,
+                .free_slot = freeSlot,
+                .rewind_slot = rewindSlot,
+                .prefill = prefill,
+                .decode_step = decodeStep,
+                .memory_stats = memoryStats,
+            };
+        }
+    };
+
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const dump_path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/close_handle_dump.bin", .{&tmp.sub_path});
+    defer a.free(dump_path);
+    const opts_json = try std.fmt.allocPrint(a, "{{\"prompt_logits_dump\":\"{s}\"}}", .{dump_path});
+    defer a.free(opts_json);
+
+    const NoopHost = struct {
+        fn log(_: *anyopaque, _: *const abi.LogMsg) callconv(.c) void {}
+        fn wake(_: *anyopaque) callconv(.c) void {}
+    };
+    var host_ctx: u8 = 0;
+    const host: abi.Host = .{
+        .ctx = &host_ctx,
+        .log = NoopHost.log,
+        .wake = NoopHost.wake,
+    };
+    const o: abi.Open = .{
+        .model_dir = abi.Str.of("dummy://close-handle-leak"),
+        .model_type = .{},
+        .config_json = .{},
+        .context = 64,
+        .max_concurrent = 1,
+        .memory_budget = 0,
+        .settings_json = .{},
+        .options_json = abi.Str.of(opts_json),
+        .host = &host,
+    };
+    var info: abi.Info = undefined;
+    var v: abi.Verdict = .{};
+    const rt = EngineRuntime.openWithVtable(a, DummyModel.vtable(), &o, &info, &v) orelse return error.OpenFailed;
+    const h = try EngineHandles.register(rt);
+    // Closing via the C-ABI handle path (`cClose` -> `EngineHandles.closeHandle`) must release
+    // `prompt_logits_dump_path` and `eos_owned` allocated with `std.testing.allocator`.
+    cClose(h);
 }
