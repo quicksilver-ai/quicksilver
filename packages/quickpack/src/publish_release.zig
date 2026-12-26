@@ -25,6 +25,7 @@ const publish_gate = @import("publish_gate.zig");
 const release_fetch = @import("release_fetch.zig");
 const semver = @import("semver.zig");
 const tools = @import("tools.zig");
+const trust = @import("trust.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -1930,6 +1931,7 @@ fn splitAssetArg(raw_arg: []const u8) struct { archive: []const u8, explicit_met
 
 fn isAuxiliaryAssetName(base: []const u8) bool {
     return std.mem.eql(u8, base, "release.pem") or
+        std.mem.eql(u8, base, "release.pub") or
         std.mem.eql(u8, base, "provenance.json") or
         std.mem.eql(u8, base, "install-qpk.sh");
 }
@@ -2391,6 +2393,61 @@ pub fn publishPackageRelease(
         });
     }
 
+    // If signing with an OpenSSH key, derive and attach `release.pub` BEFORE computing
+    // SHA256SUMS so `release.pub` is automatically covered by the signed checksum manifest
+    // (#1550). OpenSSL PEM keys keep the existing official release-qpk.yml path.
+    var sign_fmt_opt: ?trust.SigningKeyFormat = null;
+    var ssh_pub_info_opt: ?trust.SshPublicKeyInfo = null;
+    defer if (ssh_pub_info_opt) |*info| info.deinit(a);
+    if (opts.sign_key) |key_path| {
+        const key_fmt = trust.detectSigningKeyFormat(a, key_path) catch |err| switch (err) {
+            trust.Error.OutOfMemory => return error.OutOfMemory,
+            else => {
+                std.debug.print("qpk publish: cannot read or recognize signing key '{s}' ({s})\n", .{ key_path, @errorName(err) });
+                return error.CommandFailed;
+            },
+        };
+        sign_fmt_opt = key_fmt;
+        if (key_fmt == .ssh) {
+            for (assets.items) |prev| {
+                if (std.mem.eql(u8, prev.name, "release.pub")) {
+                    std.debug.print("qpk publish: do not pass --asset release.pub manually when signing with an SSH key; qpk attaches release.pub automatically\n", .{});
+                    return error.InvalidAsset;
+                }
+            }
+            var pub_info = trust.deriveSshPublicKeyFromSigningKeyAlloc(a, io, key_path, opts.tool_env) catch |err| switch (err) {
+                trust.Error.OutOfMemory => return error.OutOfMemory,
+                trust.Error.SshKeygenNotFound => {
+                    std.debug.print("qpk publish: ssh-keygen (OpenSSH >= 8.2) is required to sign releases with an SSH key; install openssh-client or pass --no-sign\n", .{});
+                    return error.CommandFailed;
+                },
+                else => {
+                    std.debug.print("qpk publish: failed to derive SSH public key from '{s}' ({s})\n", .{ key_path, @errorName(err) });
+                    return error.CommandFailed;
+                },
+            };
+            errdefer pub_info.deinit(a);
+            const pub_contents = try std.fmt.allocPrint(a, "{s}\n", .{pub_info.canonical_line});
+            defer a.free(pub_contents);
+            fsopen.replaceFile(a, dist_dir.fd, "release.pub", pub_contents, .{
+                .source = .project,
+                .max_bytes = 0,
+            }) catch |err| return mapFsErr(err);
+            const pub_sha = fsopen.sha256BytesHex(pub_contents);
+            const pub_name = try a.dupe(u8, "release.pub");
+            errdefer a.free(pub_name);
+            const pub_path = try std.fmt.allocPrint(a, "{s}/release.pub", .{dist_dir_path});
+            errdefer a.free(pub_path);
+            try assets.append(a, .{
+                .name = pub_name,
+                .path = pub_path,
+                .sha256 = pub_sha,
+                .kind = .auxiliary,
+            });
+            ssh_pub_info_opt = pub_info;
+        }
+    }
+
     // Write SHA256SUMS
     const sums_txt = try formatSha256SumsAlloc(a, assets.items);
     defer a.free(sums_txt);
@@ -2413,32 +2470,52 @@ pub fn publishPackageRelease(
         break :blk_sums spath;
     };
 
-    // Optional SHA256SUMS.sig (OpenSSL SHA-256 signature matching install-qpk.sh)
+    // Optional SHA256SUMS.sig (OpenSSH `ssh-keygen -Y sign` for SSH keys; OpenSSL SHA-256 for PEM keys)
     if (opts.sign_key) |key_path| {
         const sig_path = try std.fmt.allocPrint(a, "{s}/SHA256SUMS.sig", .{dist_dir_path});
         errdefer a.free(sig_path);
-        var sign_res = tools.run(a, io, .openssl_sign, .{
-            .tool_args = &.{ "dgst", "-sha256", "-sign", key_path, "-out", sig_path, sums_path_ref },
-            .env_lookup = opts.tool_env,
-        }) catch |err| return mapToolsErr(err);
-        defer sign_res.deinit(a);
-        if (!runOk(sign_res)) {
-            std.debug.print("qpk publish: failed to sign SHA256SUMS: {s}\n", .{std.mem.trim(u8, sign_res.stderr, " \t\r\n")});
-            return error.CommandFailed;
-        }
-        // If release.pem is among the shipped assets, verify the signature against it before uploading.
-        for (assets.items) |as| {
-            if (std.mem.eql(u8, as.name, "release.pem")) {
-                var ver_res = tools.run(a, io, .openssl_sign, .{
-                    .tool_args = &.{ "dgst", "-sha256", "-verify", as.path, "-signature", sig_path, sums_path_ref },
-                    .env_lookup = opts.tool_env,
-                }) catch |err| return mapToolsErr(err);
-                defer ver_res.deinit(a);
-                if (!runOk(ver_res)) {
-                    std.debug.print("qpk publish: SHA256SUMS.sig failed verification against release.pem\n", .{});
+        if (sign_fmt_opt == .ssh) {
+            trust.signAndSelfVerifySumsSsh(
+                a,
+                io,
+                key_path,
+                &ssh_pub_info_opt.?,
+                sums_path_ref,
+                sums_txt,
+                sig_path,
+                opts.tool_env,
+            ) catch |err| switch (err) {
+                trust.Error.OutOfMemory => return error.OutOfMemory,
+                trust.Error.SshKeygenNotFound => {
+                    std.debug.print("qpk publish: ssh-keygen (OpenSSH >= 8.2) is required to sign releases; install openssh-client or pass --no-sign\n", .{});
                     return error.CommandFailed;
+                },
+                else => return error.CommandFailed,
+            };
+        } else {
+            var sign_res = tools.run(a, io, .openssl_sign, .{
+                .tool_args = &.{ "dgst", "-sha256", "-sign", key_path, "-out", sig_path, sums_path_ref },
+                .env_lookup = opts.tool_env,
+            }) catch |err| return mapToolsErr(err);
+            defer sign_res.deinit(a);
+            if (!runOk(sign_res)) {
+                std.debug.print("qpk publish: failed to sign SHA256SUMS: {s}\n", .{std.mem.trim(u8, sign_res.stderr, " \t\r\n")});
+                return error.CommandFailed;
+            }
+            // If release.pem is among the shipped assets, verify the signature against it before uploading.
+            for (assets.items) |as| {
+                if (std.mem.eql(u8, as.name, "release.pem")) {
+                    var ver_res = tools.run(a, io, .openssl_sign, .{
+                        .tool_args = &.{ "dgst", "-sha256", "-verify", as.path, "-signature", sig_path, sums_path_ref },
+                        .env_lookup = opts.tool_env,
+                    }) catch |err| return mapToolsErr(err);
+                    defer ver_res.deinit(a);
+                    if (!runOk(ver_res)) {
+                        std.debug.print("qpk publish: SHA256SUMS.sig failed verification against release.pem\n", .{});
+                        return error.CommandFailed;
+                    }
+                    break;
                 }
-                break;
             }
         }
         const sig_sha = try hashFileInDir(a, dist_dir.fd, "SHA256SUMS.sig");

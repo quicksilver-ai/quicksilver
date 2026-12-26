@@ -2437,8 +2437,14 @@ pub fn resolveProjectBackend(
 
     var res = opts.resolve_device_fn(allocator, io, base_resolve_opts, &prompt_out) catch |err| switch (err) {
         error.BackendChoiceNeeded => blk: {
-            const pk = opts.picker orelse return error.BackendChoiceNeeded;
-            if (!pk.is_tty) return error.BackendChoiceNeeded;
+            const pk = opts.picker orelse {
+                if (prompt_out.message.len > 0) setDiag(opts.diag, "{s}", .{prompt_out.message});
+                return error.BackendChoiceNeeded;
+            };
+            if (!pk.is_tty) {
+                if (prompt_out.message.len > 0) setDiag(opts.diag, "{s}", .{prompt_out.message});
+                return error.BackendChoiceNeeded;
+            }
 
             var arena = std.heap.ArenaAllocator.init(allocator);
             defer arena.deinit();
@@ -2462,7 +2468,10 @@ pub fn resolveProjectBackend(
                     try pairs.append(aa, .{ .device_id = dc.device_id, .backend = b });
                 }
             }
-            if (items.items.len == 0) return error.BackendChoiceNeeded;
+            if (items.items.len == 0) {
+                if (prompt_out.message.len > 0) setDiag(opts.diag, "{s}", .{prompt_out.message});
+                return error.BackendChoiceNeeded;
+            }
 
             const sections = [_]qterm.ChoiceSection{
                 .{ .heading = "Available backends", .items = items.items },
@@ -2482,9 +2491,15 @@ pub fn resolveProjectBackend(
             var retry_opts = base_resolve_opts;
             retry_opts.warn_malformed_choice = false;
             retry_opts.selected_choice = .{ .device_id = chosen.device_id, .backend = chosen.backend };
-            break :blk try opts.resolve_device_fn(allocator, io, retry_opts, &retry_prompt);
+            break :blk opts.resolve_device_fn(allocator, io, retry_opts, &retry_prompt) catch |retry_err| {
+                if (retry_prompt.message.len > 0) setDiag(opts.diag, "{s}", .{retry_prompt.message});
+                return retry_err;
+            };
         },
-        else => return err,
+        else => {
+            if (prompt_out.message.len > 0) setDiag(opts.diag, "{s}", .{prompt_out.message});
+            return err;
+        },
     };
     errdefer res.deinit(allocator);
 

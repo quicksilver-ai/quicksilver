@@ -39,6 +39,8 @@ pub const ProbeOptions = struct {
     overlay_path: ?[]const u8 = null,
     /// Optional explicit declared YAML path overlaid last (highest priority).
     explicit_overlay_path: ?[]const u8 = null,
+    /// Optional out-parameter recording the failing overlay origin and path on probe error.
+    failed_overlay: ?*FailedOverlay = null,
 };
 
 // ── Built-In Hardware Catalog ────────────────────────────────────────────────
@@ -2103,11 +2105,28 @@ pub fn buildMacOsHostProbeWithTotal(
     };
 }
 
+pub const FailedOverlay = struct {
+    source: prof.Origin = .host,
+    path: []const u8 = "",
+
+    pub fn deinit(self: *FailedOverlay, allocator: Allocator) void {
+        prof.freeStr(allocator, self.path);
+        self.* = .{};
+    }
+
+    fn record(self: *FailedOverlay, allocator: Allocator, source: prof.Origin, path: []const u8) void {
+        prof.freeStr(allocator, self.path);
+        self.source = source;
+        self.path = prof.dupStr(allocator, path) catch "";
+    }
+};
+
 fn applyOverlaysToProfile(
     allocator: Allocator,
     profile: *DeviceProfile,
     options: ProbeOptions,
     note_out: ?*std.ArrayListUnmanaged(u8),
+    failed_out: ?*FailedOverlay,
 ) !void {
     if (options.load_overlays) {
         // Check `QUICKDEVICE_FILE` leaf name BEFORE loading any overlay (#366/#687 Nit 3) so
@@ -2115,25 +2134,38 @@ fn applyOverlaysToProfile(
         if (options.overlay_path) |env_path| {
             const trimmed = std.mem.trim(u8, env_path, " \t\r\n");
             if (trimmed.len > 0 and isProjectOverlayName(trimmed)) {
+                if (failed_out) |fo| fo.record(allocator, .environment, trimmed);
                 return error.ProjectOverlayNotCompleteProfile;
             }
         }
         if (try userOverlayPath(allocator, options.home)) |user_path| {
             defer allocator.free(user_path);
-            try applyOverlayPathIfExists(allocator, profile, user_path, .user, note_out);
+            applyOverlayPathIfExists(allocator, profile, user_path, .user, note_out) catch |err| {
+                if (failed_out) |fo| fo.record(allocator, .user, user_path);
+                return err;
+            };
         }
-        try applyOverlayPathIfExists(allocator, profile, project_overlay_name, .project, note_out);
+        applyOverlayPathIfExists(allocator, profile, project_overlay_name, .project, note_out) catch |err| {
+            if (failed_out) |fo| fo.record(allocator, .project, "./" ++ project_overlay_name);
+            return err;
+        };
 
         if (options.overlay_path) |env_path| {
             const trimmed = std.mem.trim(u8, env_path, " \t\r\n");
             if (trimmed.len > 0) {
-                try applyOverlayPathIfExists(allocator, profile, trimmed, .environment, note_out);
+                applyOverlayPathIfExists(allocator, profile, trimmed, .environment, note_out) catch |err| {
+                    if (failed_out) |fo| fo.record(allocator, .environment, trimmed);
+                    return err;
+                };
             }
         }
     }
 
     if (options.explicit_overlay_path) |exp_path| {
-        try applyOverlayPathIfExists(allocator, profile, exp_path, .explicit, note_out);
+        applyOverlayPathIfExists(allocator, profile, exp_path, .explicit, note_out) catch |err| {
+            if (failed_out) |fo| fo.record(allocator, .explicit, exp_path);
+            return err;
+        };
     }
     try profile.checkPresence();
 }
@@ -2188,12 +2220,12 @@ pub fn probeHostDevices(allocator: Allocator, options: ProbeOptions) !HostProbe 
 
     var overlay_notes: std.ArrayListUnmanaged(u8) = .empty;
     defer overlay_notes.deinit(allocator);
-    try applyOverlaysToProfile(allocator, &result.host_profile, options, &overlay_notes);
+    try applyOverlaysToProfile(allocator, &result.host_profile, options, &overlay_notes, options.failed_overlay);
     if (overlay_notes.items.len > 0) {
         result.overlay_note = try prof.dupStr(allocator, overlay_notes.items);
     }
     for (result.gpus) |*g| {
-        try applyOverlaysToProfile(allocator, &g.profile, options, null);
+        try applyOverlaysToProfile(allocator, &g.profile, options, null, options.failed_overlay);
         const updated_eps = try gpuEndpointsFromProfile(allocator, &g.profile);
         prof.freeStrList(allocator, g.endpoints);
         g.endpoints = updated_eps;
