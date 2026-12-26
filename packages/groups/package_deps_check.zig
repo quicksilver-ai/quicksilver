@@ -21,6 +21,9 @@
 //!       (`.root_source_file = b.path("../x/src/root.zig")`) gives that module exactly the named
 //!       imports of the files that its root reaches. The sources decide, so there is no list to
 //!       keep, and a package without its own `build.zig` is covered too.
+//! - A4: The GPU test root `gpu_tests.zig` imports only modules, `src/gpu_tests/**` and
+//!       `packages/**/test/gpu/**`. A file under `packages/**/test/gpu/` imports only modules, and the
+//!       root imports it (otherwise its tests never run).
 
 const std = @import("std");
 const fsopen = @import("fsopen");
@@ -1286,6 +1289,94 @@ fn checkForeignModules(a: std.mem.Allocator, repo_fd: fsopen.Fd, quiet: bool, fi
     }
 }
 
+const GPU_TEST_ROOT = "gpu_tests.zig";
+
+/// `packages/<package>/test/gpu/...`
+fn isPackageGpuTest(path: []const u8) bool {
+    return std.mem.startsWith(u8, path, "packages/") and std.mem.indexOf(u8, path, "/test/gpu/") != null;
+}
+
+/// A4: the folder of the GPU test root is the whole repository, so Zig itself lets it, and every file that it imports, reach any file.
+fn checkGpuTestImports(a: std.mem.Allocator, repo_fd: fsopen.Fd, quiet: bool, first_err: *?anyerror) !void {
+    var listed: std.StringHashMapUnmanaged(void) = .empty;
+    defer freeNames(a, &listed);
+    if (fileExistsBeneath(a, repo_fd, ".", GPU_TEST_ROOT)) {
+        var paths: std.ArrayListUnmanaged([]u8) = .empty;
+        defer {
+            for (paths.items) |p| a.free(p);
+            paths.deinit(a);
+        }
+        try collectPathImports(a, repo_fd, GPU_TEST_ROOT, &paths);
+        for (paths.items) |p| {
+            const plain = try joinRel(a, "", p);
+            defer if (plain) |x| a.free(x);
+            const allowed = plain != null and std.mem.eql(u8, plain.?, p) and
+                (std.mem.startsWith(u8, p, "src/gpu_tests/") or isPackageGpuTest(p));
+            if (!allowed) {
+                logFail(quiet, "[package-deps-check] A4 FAIL {s}: @import(\"{s}\"); it may import modules, src/gpu_tests/ and packages/*/test/gpu/ only\n", .{ GPU_TEST_ROOT, p });
+                recordErr(first_err, error.ForbiddenGpuTestImport);
+            }
+            try putName(a, &listed, p);
+        }
+    }
+    if (!isDirBeneath(a, repo_fd, "packages")) return;
+    var packages = try fsopen.openDirBeneath(a, repo_fd, "packages");
+    defer packages.close();
+    try checkPackageGpuTests(a, repo_fd, packages.fd, "packages", &listed, quiet, first_err);
+}
+
+fn checkPackageGpuTests(
+    a: std.mem.Allocator,
+    repo_fd: fsopen.Fd,
+    dir_fd: fsopen.Fd,
+    prefix: []const u8,
+    listed: *const std.StringHashMapUnmanaged(void),
+    quiet: bool,
+    first_err: *?anyerror,
+) !void {
+    var it = try fsopen.iterate(a, dir_fd);
+    defer it.deinit();
+    while (try it.next()) |ent| {
+        if (shouldSkipWalkDir(ent.name)) continue;
+        const rel = try std.fmt.allocPrint(a, "{s}/{s}", .{ prefix, ent.name });
+        defer a.free(rel);
+        if (ent.kind == .directory) {
+            var sub = try fsopen.openDirBeneath(a, dir_fd, ent.name);
+            defer sub.close();
+            try checkPackageGpuTests(a, repo_fd, sub.fd, rel, listed, quiet, first_err);
+            continue;
+        }
+        if (ent.kind != .file or !std.mem.endsWith(u8, rel, ".zig") or !isPackageGpuTest(rel)) continue;
+        if (!listed.contains(rel)) {
+            logFail(quiet, "[package-deps-check] A4 FAIL {s}: {s} does not import it, so its tests never run\n", .{ rel, GPU_TEST_ROOT });
+            recordErr(first_err, error.UnlistedGpuTest);
+        }
+        var paths: std.ArrayListUnmanaged([]u8) = .empty;
+        defer {
+            for (paths.items) |p| a.free(p);
+            paths.deinit(a);
+        }
+        try collectPathImports(a, repo_fd, rel, &paths);
+        for (paths.items) |p| {
+            logFail(quiet, "[package-deps-check] A4 FAIL {s}: @import(\"{s}\"); a GPU test of a package may import modules only\n", .{ rel, p });
+            recordErr(first_err, error.ForbiddenGpuTestImport);
+        }
+    }
+}
+
+/// The imports of `file` that name a file, not a module.
+fn collectPathImports(a: std.mem.Allocator, repo_fd: fsopen.Fd, file: []const u8, out: *std.ArrayListUnmanaged([]u8)) !void {
+    const bytes = try fsopen.readAlloc(a, repo_fd, file, .{ .source = .project, .max_bytes = 16 * 1024 * 1024 });
+    defer a.free(bytes);
+    var parsed = try ParsedZig.parse(a, bytes);
+    defer parsed.deinit(a);
+    for (0..parsed.tree.tokens.len) |ti| {
+        const name = try parsed.importAt(a, ti) orelse continue;
+        errdefer a.free(name);
+        if (std.mem.endsWith(u8, name, ".zig") or std.mem.endsWith(u8, name, ".zon")) try out.append(a, name) else a.free(name);
+    }
+}
+
 /// Extract step names from a `zig build ...` command string.
 /// Returns `null` if `cmd` does not invoke `zig build`.
 /// Returns an empty slice when `zig build` targets only the default `install` step.
@@ -1858,7 +1949,10 @@ pub fn checkRepoPackageDeps(
     // 7. A3: modules that a package builds from another package's source.
     try checkForeignModules(a, repo_fd, opts.quiet, &first_err);
 
-    // 8. Stale allowlist checks (Cases 11b & 11c).
+    // 8. A4: what the GPU test root and the GPU tests of the packages import.
+    try checkGpuTestImports(a, repo_fd, opts.quiet, &first_err);
+
+    // 9. Stale allowlist checks (Cases 11b & 11c).
     if (opts.check_stale) {
         for (opts.owned_aux_modules, 0..) |aux, i| {
             if (aux_hits[i] == 0) {
@@ -2216,6 +2310,41 @@ test "package-deps-check: A1 a package with a build.zig.zon declares the neighbo
             .owned_aux_modules = &.{},
             .d8_allowlist = &.{},
             .outside_reads = c.allow,
+            .step_override = FIXTURE_STEPS,
+            .quiet = true,
+        });
+        if (c.want) |e| try std.testing.expectError(e, got) else try got;
+    }
+}
+
+test "package-deps-check: A4 the GPU test root and the GPU tests of packages import only what they may" {
+    const a = std.testing.allocator;
+    const lists = "comptime { _ = @import(\"src/gpu_tests/a.zig\"); _ = @import(\"packages/quickterm/test/gpu/b.zig\"); }\n";
+    const modules = "const std = @import(\"std\");\nconst qs = @import(\"quicksilver\");\n";
+    const cases = [_]struct { root: ?[]const u8 = lists, gpu_test: ?[]const u8 = modules, want: ?anyerror = null }{
+        .{},
+        .{ .root = null, .gpu_test = null },
+        .{ .root = "comptime { _ = @import(\"src/root.zig\"); }\n", .gpu_test = null, .want = error.ForbiddenGpuTestImport },
+        .{ .root = "comptime { _ = @import(\"src/gpu_tests/../root.zig\"); }\n", .gpu_test = null, .want = error.ForbiddenGpuTestImport },
+        .{ .root = "comptime { _ = @import(\"packages/quickterm/src/root.zig\"); }\n", .gpu_test = null, .want = error.ForbiddenGpuTestImport },
+        .{ .gpu_test = "const core = @import(\"../../../../src/root.zig\");\n", .want = error.ForbiddenGpuTestImport },
+        .{ .gpu_test = "test \"x\" { _ = @import(\"../../src/root.zig\"); }\n", .want = error.ForbiddenGpuTestImport },
+        .{ .root = "comptime { _ = @import(\"src/gpu_tests/a.zig\"); }\n", .want = error.UnlistedGpuTest },
+        .{ .root = null, .want = error.UnlistedGpuTest },
+    };
+    for (cases, 0..) |c, n| {
+        errdefer std.debug.print("case {d}\n", .{n});
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try seedA1A2Fixture(a, tmp.dir.handle);
+        if (c.root) |text| try writeFixture(a, tmp.dir.handle, "repo/gpu_tests.zig", text);
+        if (c.gpu_test) |text| try writeFixture(a, tmp.dir.handle, "repo/packages/quickterm/test/gpu/b.zig", text);
+        var repo = try fsopen.openDirBeneath(a, tmp.dir.handle, "repo");
+        defer repo.close();
+        const got = checkRepoPackageDeps(a, std.testing.io, repo.fd, FIXTURE_IMPORTS_TSV, .{
+            .owned_aux_modules = &.{},
+            .d8_allowlist = &.{},
+            .outside_reads = &.{},
             .step_override = FIXTURE_STEPS,
             .quiet = true,
         });
