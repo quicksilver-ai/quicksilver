@@ -54,7 +54,7 @@ def main() -> int:
         with tempfile.TemporaryDirectory() as td:
             root = pathlib.Path(td)
             make_fixture(root, rel, code)
-            errs = mod.check_repo(root, enabled_families=(fam,), e2_hashes={}, check_e2=False, require_ctrl_tsv=False)
+            errs = mod.check_repo(root, enabled_families=(fam,), e2_hashes={}, check_e2=False)
             assert any(f"NAME-BAN[{fam}]" in e for e in errs), f"missed planted {fam} in {rel}: {errs}"
 
     # 2a. Exempt kernel entry that DOES call its qs_kernel.h owner passes.
@@ -66,7 +66,7 @@ def main() -> int:
             "kernel void qs_sigmoid_mlx_bf16(device float* x [[buffer(0)]]) { x[0] = qs_sigmoid_mlx_f32(x[0]); }\n"
             "QS_KERNEL qs_argmax_axis_f32(QS_BUF_OUT(float, y, 0)) { QS_GREEDY_ARGMAX_REDUCE_TG256(a, b, c, d, e, f); }\n",
         )
-        errs = mod.check_repo(root, enabled_families=mod.ALL_FAMILIES, e2_hashes={}, check_e2=False, require_ctrl_tsv=False)
+        errs = mod.check_repo(root, enabled_families=mod.ALL_FAMILIES, e2_hashes={}, check_e2=False)
         assert not errs, f"exempt kernel entries calling K owners should pass: {errs}"
 
     # 2b. Exempt kernel entry that does NOT call a K owner of its family fails (Design §7).
@@ -78,29 +78,28 @@ def main() -> int:
             "kernel void qs_sigmoid_mlx_bf16(device float* x [[buffer(0)]]) { x[0] = 1.0f / (1.0f + exp(-x[0])); }\n"
             "QS_KERNEL qs_argmax_axis_f32(QS_BUF_OUT(float, y, 0)) { y[0] = 0.0f; }\n",
         )
-        errs = mod.check_repo(root, enabled_families=("sigmoid", "argmax"), e2_hashes={}, check_e2=False, require_ctrl_tsv=False)
+        errs = mod.check_repo(root, enabled_families=("sigmoid", "argmax"), e2_hashes={}, check_e2=False)
         assert any("EXEMPT-ENTRY-NO-K-OWNER[sigmoid]" in e for e in errs), f"missing sigmoid K-owner failure: {errs}"
         assert any("EXEMPT-ENTRY-NO-K-OWNER[argmax]" in e for e in errs), f"missing argmax K-owner failure: {errs}"
 
-    # 3. Owner header (`qs_kernel.h`) and E1 reference tree are exempt; `qs_rope_math.h` is exempt
+    # 3. Owner header (`qs_kernel.h`) is exempt; `qs_rope_math.h` is exempt
     #    ONLY for `to_bf16` (other families inside `qs_rope_math.h` and all other headers under
     #    `packages/groups/common/include/` still fail).
     with tempfile.TemporaryDirectory() as td:
         root = pathlib.Path(td)
         make_fixture(root, mod.OWNER_HEADER, "inline float qs_safe_sigmoid(float x) { return x; }\n")
         make_fixture(root, "packages/groups/common/include/qs_rope_math.h", "inline bfloat qs_rope_df_to_bf16(float x) { return bfloat(x); }\n")
-        make_fixture(root, "packages/groups/qwen4/reference/ref.metal", "inline float qs_safe_sigmoid(float x) { return x; }\n")
-        errs = mod.check_repo(root, enabled_families=mod.ALL_FAMILIES, e2_hashes={}, check_e2=False, require_ctrl_tsv=False)
-        assert not errs, f"owner headers and E1 must be exempt: {errs}"
+        errs = mod.check_repo(root, enabled_families=mod.ALL_FAMILIES, e2_hashes={}, check_e2=False)
+        assert not errs, f"owner headers must be exempt: {errs}"
     with tempfile.TemporaryDirectory() as td:
         root = pathlib.Path(td)
         make_fixture(root, "packages/groups/common/include/qs_rope_math.h", "inline float rogue_sigmoid(float x) { return x; }\n")
-        errs = mod.check_repo(root, enabled_families=mod.ALL_FAMILIES, e2_hashes={}, check_e2=False, require_ctrl_tsv=False)
+        errs = mod.check_repo(root, enabled_families=mod.ALL_FAMILIES, e2_hashes={}, check_e2=False)
         assert any("NAME-BAN[sigmoid]" in e for e in errs), f"qs_rope_math.h must still be checked for non-to_bf16 families: {errs}"
     with tempfile.TemporaryDirectory() as td:
         root = pathlib.Path(td)
         make_fixture(root, "packages/groups/common/include/other_helper.h", "inline bfloat rogue_to_bf16(float x) { return bfloat(x); }\n")
-        errs = mod.check_repo(root, enabled_families=("to_bf16",), e2_hashes={}, check_e2=False, require_ctrl_tsv=False)
+        errs = mod.check_repo(root, enabled_families=("to_bf16",), e2_hashes={}, check_e2=False)
         assert any("NAME-BAN[to_bf16]" in e for e in errs), f"non-owner header under common/include must be checked: {errs}"
 
     # 4. E2 hash tampering fails.
@@ -112,38 +111,30 @@ def main() -> int:
             enabled_families=(),
             e2_hashes={"packages/groups/nax/kernels/qs_mlx_nax_qmm.metal": "0" * 64},
             check_e2=True,
-            require_ctrl_tsv=False,
         )
         assert any("E2-HASH" in e for e in errs), f"E2 tamper not caught: {errs}"
 
-    # 5. `_turbonax` policy parses CTRL_FIDELITY.tsv: missing TSV fails closed, unreferenced
-    #    files (even under fusion/) fail, bogus IDs fail, active CTRL IDs pass.
-    ctrl_tsv_sample = (
-        "family\tkey\tbytes\tctrl_sha\n"
-        "Apple M5 Max;macos=27\tDRF-04/test_norm\t64\t" + ("0" * 64) + "\n"
-    )
+    # 5. `_turbonax` policy permits calls ONLY in explicitly allowlisted headers.
     with tempfile.TemporaryDirectory() as td:
         root = pathlib.Path(td)
         make_fixture(root, "packages/groups/elem/kernels/bad.qk.hpp", "kernel void k() { float y = qs_silu_turbonax(1.0f); }\n")
-        errs = mod.check_repo(root, enabled_families=(), e2_hashes={}, check_e2=False, require_ctrl_tsv=True)
-        assert any("CTRL-TSV-MISSING" in e for e in errs), f"missing CTRL TSV did not fail closed: {errs}"
+        errs = mod.check_repo(root, enabled_families=(), e2_hashes={}, check_e2=False)
         assert any("POLICY-TURBONAX" in e for e in errs), f"_turbonax policy leak not caught: {errs}"
 
     with tempfile.TemporaryDirectory() as td:
         root = pathlib.Path(td)
-        make_fixture(root, mod.CTRL_FIDELITY_PATH, ctrl_tsv_sample)
-        make_fixture(root, "packages/groups/fusion/kernels/no_ctrl.qkh.hpp", "// FAKE-99\nkernel void k() { float y = qs_silu_turbonax(1.0f); }\n")
-        errs = mod.check_repo(root, enabled_families=(), e2_hashes={}, check_e2=False, require_ctrl_tsv=True)
-        assert any("POLICY-TURBONAX" in e for e in errs), f"_turbonax without real CTRL ID should fail even in fusion/: {errs}"
+        make_fixture(root, "packages/groups/fusion/kernels/not_allowed.qkh.hpp", "kernel void k() { float y = qs_silu_turbonax(1.0f); }\n")
+        errs = mod.check_repo(root, enabled_families=(), e2_hashes={}, check_e2=False)
+        assert any("POLICY-TURBONAX" in e for e in errs), f"_turbonax in non-allowlisted fusion header should fail: {errs}"
 
     with tempfile.TemporaryDirectory() as td:
         root = pathlib.Path(td)
-        make_fixture(root, mod.CTRL_FIDELITY_PATH, ctrl_tsv_sample)
-        make_fixture(root, "packages/groups/fusion/kernels/ok.qkh.hpp", "// DRF-04 epilogue\nkernel void k() { float y = qs_silu_turbonax(1.0f); }\n")
-        errs = mod.check_repo(root, enabled_families=(), e2_hashes={}, check_e2=False, require_ctrl_tsv=True)
-        assert not errs, f"_turbonax with active CTRL_FIDELITY.tsv ID should pass: {errs}"
+        allowed = next(iter(sorted(mod.TURBONAX_ALLOWED_FILES)))
+        make_fixture(root, allowed, "kernel void k() { float y = qs_silu_turbonax(1.0f); }\n")
+        errs = mod.check_repo(root, enabled_families=(), e2_hashes={}, check_e2=False)
+        assert not errs, f"_turbonax in allowlisted header should pass: {errs}"
 
-    # 6. All 19 families are enabled, and live repository passes with pinned E2 hashes and live CTRL_FIDELITY.tsv.
+    # 6. All 19 families are enabled, and live repository passes with pinned E2 hashes.
     assert set(mod.ENABLED_FAMILIES) == set(mod.ALL_FAMILIES), (
         f"expected all families enabled: missing {set(mod.ALL_FAMILIES) - set(mod.ENABLED_FAMILIES)}"
     )

@@ -1,9 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Single test-only owner for GPU kernel test operands, seeding, layouts, and checks (`qs_test_support.test_operands`).
 //!
-//! Built ONLY into test artifacts (`qs-test-support-test`, `quicksilver-gpu-test`,
-//! `qwen4-fus-parity`, `qwen4-fus-bench`); never imported by `src/root.zig`
-//! or served builds.
+//! Built ONLY into test artifacts (`qs-test-support-test`, `quicksilver-gpu-test`);
+//! never imported by `src/root.zig` or served builds.
 //!
 //! Design invariants (PD1–PD3):
 //! - PD1: Default operands have padded outer strides (distinct per dim), non-zero 16B-aligned
@@ -17,8 +16,8 @@
 //!   `expectSameAs` (self-parity/determinism) does not mark an operand as checked.
 //!   `try case.finish()` fails on any unchecked output/inout or corrupted pad, and frees the
 //!   allocation token created by `Case.init` so omitting `finish()` triggers a leak error.
-//! - PD3: Owns the SplitMix64 generator (`Rng`, `Dist`) and raw builders previously housed in
-//!   `packages/groups/qwen4/src/harness.zig`, keeping pinned `#16` golden values byte-identical.
+//! - PD3: Owns the deterministic SplitMix64 generator (`Rng`, `Dist`) and raw operand builders,
+//!   keeping pinned `#16` golden values byte-identical.
 
 const std = @import("std");
 const qs = @import("quicksilver");
@@ -27,7 +26,7 @@ const op_contract = @import("op_contract");
 pub const MAX_DIMS: usize = op_contract.MAX_DIMS;
 pub const OUTPUT_PAD_BYTE: u8 = 0xA5;
 
-// ── PD3: Deterministic SplitMix64 RNG & operand builders (moved from qwen4 harness) ────────
+// ── PD3: Deterministic SplitMix64 RNG & operand builders ───────────────────────────────────
 
 pub const Dist = enum {
     normal,

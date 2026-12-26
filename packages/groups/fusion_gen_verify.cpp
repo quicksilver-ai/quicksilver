@@ -73,7 +73,6 @@ struct AppendKvEpilogue {
 // Include the build-generated per-group umbrella headers derived from each group's `units.zig`
 // `KERNEL_UNITS` (zero hand-copied lists): `CheckSig` and `VerifyHooks` verify the exact shipped
 // definitions across every matrix row in this TU.
-#include "attn_all_units.h"
 #include "fusion_all_units.h"
 #include "nax_int8_all_units.h"
 #include "nax_bf16_all_units.h"

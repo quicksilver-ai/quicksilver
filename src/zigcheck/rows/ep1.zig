@@ -584,7 +584,7 @@ test "EP-1 live rows: shrink-only exact uncovered length pins" {
     try std.testing.expectEqual(@as(usize, 375), ep1_uncovered.quickpack.len);
     try std.testing.expectEqual(@as(usize, 31), ep1_uncovered.qsyaml.len);
     try std.testing.expectEqual(@as(usize, 120), ep1_uncovered.quickdevice.len);
-    try std.testing.expectEqual(@as(usize, 53), ep1_uncovered.quickformats.len);
-    try std.testing.expectEqual(@as(usize, 31), ep1_uncovered.groups_codegen.len);
+    try std.testing.expectEqual(@as(usize, 52), ep1_uncovered.quickformats.len);
+    try std.testing.expectEqual(@as(usize, 30), ep1_uncovered.groups_codegen.len);
     try std.testing.expectEqual(@as(usize, 60), ep1_uncovered.zigcheck.len);
 }
