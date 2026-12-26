@@ -2112,6 +2112,7 @@ fn createMlxServeTextModule(
         \\pub const stream_gate = @import("mlx_serve/src/host/chat/reasoning/stream_gate.zig");
         \\pub const think_tags = @import("mlx_serve/src/host/chat/reasoning/think_tags.zig");
         \\pub const muse = @import("mlx_serve/src/host/chat/reasoning/muse.zig");
+        \\pub const inkling = @import("mlx_serve/src/host/chat/reasoning/inkling.zig");
         \\
     );
     return b.createModule(.{
@@ -4527,22 +4528,25 @@ pub fn build(b: *std.Build) void {
     kg_nax_bf16_step.dependOn(&run_kg_nax_bf16.step);
     test_step.dependOn(kg_nax_bf16_step);
 
-    // Test-only single owner for GPU kernel test operands, SplitMix seeding, layouts, and checks.
+    // Test-only helpers (GPU kernel test operands, GPU test helpers, counting mock backend).
     // Wired ONLY into test artifacts (never imported by `src/root.zig` or served builds).
-    const qs_test_operands_mod = b.createModule(.{
-        .root_source_file = b.path("src/test_operands.zig"),
+    const qs_test_support_mod = b.createModule(.{
+        .root_source_file = b.path("packages/qs_test_support/src/root.zig"),
         .target = target,
         .optimize = optimize,
         .imports = &.{
             .{ .name = "quicksilver", .module = qs_test_mod },
             .{ .name = "op_contract", .module = op_contract_mod },
+            .{ .name = "quickgroup_fusion", .module = kg_fusion_test_pkg_mod },
         },
     });
-    const qs_test_operands_tests = addQsTest(b, "test-operands-test", qs_test_operands_mod, filters);
-    const run_qs_test_operands = b.addRunArtifact(qs_test_operands_tests);
-    const qs_test_operands_step = b.step("test-operands-test", "Run qs_test_operands headless CPU self-tests (PD1/PD2/PD3)");
-    qs_test_operands_step.dependOn(&run_qs_test_operands.step);
-    test_step.dependOn(qs_test_operands_step);
+    qs_test_support_mod.addAnonymousImport("parity_host_dependent.tsv", .{ .root_source_file = b.path("scripts/abi/parity-host-dependent.tsv") });
+    op_contract_test_mod.addImport("qs_test_support", qs_test_support_mod);
+    const qs_test_support_tests = addQsTest(b, "qs-test-support-test", qs_test_support_mod, filters);
+    const run_qs_test_support = b.addRunArtifact(qs_test_support_tests);
+    const qs_test_support_step = b.step("qs-test-support-test", "Run qs_test_support headless CPU self-tests (PD1/PD2/PD3)");
+    qs_test_support_step.dependOn(&run_qs_test_support.step);
+    test_step.dependOn(qs_test_support_step);
 
     // Test-only precompiled `.metallib` fixture for fc-specialize GPU tests (T3-T5),
     // built through the existing `qs-aot --test-unit` pipeline (never linked into production).
@@ -4571,7 +4575,7 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
         .imports = &.{
             .{ .name = "quicksilver", .module = qs_test_mod },
-            .{ .name = "qs_test_operands", .module = qs_test_operands_mod },
+            .{ .name = "qs_test_support", .module = qs_test_support_mod },
             .{ .name = "quickllm", .module = qllm_test_pkg_mod },
             .{ .name = "quickweights", .module = qw_test_pkg_mod },
             .{ .name = "quickgroup_common", .module = kg_common_mod },
@@ -4590,7 +4594,6 @@ pub fn build(b: *std.Build) void {
             .{ .name = "fc_probe_metallib", .module = fc_probe_metallib_mod },
         },
     });
-    gpu_test_mod.addAnonymousImport("parity_host_dependent.tsv", .{ .root_source_file = b.path("scripts/abi/parity-host-dependent.tsv") });
     gpu_test_mod.addAnonymousImport("fusion_map_core_qkh", .{ .root_source_file = b.path("packages/groups/fusion/kernels/map_core.qkh.hpp") });
     gpu_test_mod.addAnonymousImport("fusion_smoke_bf16_hooks_qkh", .{ .root_source_file = b.path("packages/groups/fusion/kernels/smoke_bf16_hooks.qkh.hpp") });
     const gpu_tests = addQsTest(b, "quicksilver-gpu-test", gpu_test_mod, filters);
@@ -5552,8 +5555,8 @@ pub fn build(b: *std.Build) void {
     // PG-V3 T8 (#531): isolated live Metal GPU test that discovers & loads the freshly-built
     // `libquickmetal.dylib` directly from its emitted directory via `QUICKSILVER_BACKEND_PATH`
     // (prefix-independent and isolated from any stale libraries in `zig-out/lib`).
-    const qs_test_operands_prod_mod = b.createModule(.{
-        .root_source_file = b.path("src/test_operands.zig"),
+    const qs_test_support_prod_mod = b.createModule(.{
+        .root_source_file = b.path("packages/qs_test_support/src/root.zig"),
         .target = target,
         .optimize = optimize,
         .imports = &.{
@@ -5568,7 +5571,7 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
         .imports = &.{
             .{ .name = "quicksilver", .module = qs_mod },
-            .{ .name = "qs_test_operands", .module = qs_test_operands_prod_mod },
+            .{ .name = "qs_test_support", .module = qs_test_support_prod_mod },
         },
     });
     const metal_plugin_e2e_tests = addQsTest(b, "metal-plugin-e2e-test", metal_plugin_e2e_mod, filters);

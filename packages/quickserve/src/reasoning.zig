@@ -93,6 +93,15 @@ pub fn configForPrompt(
     };
 }
 
+pub const MAX_PASSTHROUGH_TOKENS: usize = 8;
+
+/// Special token that should pass through verbatim as its literal marker text even when
+/// `DecodeStream` runs with `skip_special_tokens = true` (used only for active tool dialects).
+pub const PassthroughToken = struct {
+    id: u32,
+    text: []const u8,
+};
+
 /// Single-owner per-request token decoder + reasoning splitter + UTF-8 framer + stop matcher.
 /// All scratch/output slices are arena-allocated; `deinit` releases only the `DecodeStream`.
 pub const ChatReasoningSplitter = struct {
@@ -109,12 +118,24 @@ pub const ChatReasoningSplitter = struct {
     stopped_by_seq: bool = false,
     trail_ws_buf: std.ArrayList(u8) = .empty,
     lead_ws_buf: std.ArrayList(u8) = .empty,
+    passthrough_buf: [MAX_PASSTHROUGH_TOKENS]PassthroughToken = undefined,
+    passthrough_len: u8 = 0,
 
     pub fn init(
         arena: Allocator,
         tok: *const tokenizer.Tokenizer,
         stops: []const []const u8,
         think_split: ?ThinkSplitConfig,
+    ) InitError!ChatReasoningSplitter {
+        return initWithPassthrough(arena, tok, stops, think_split, &.{});
+    }
+
+    pub fn initWithPassthrough(
+        arena: Allocator,
+        tok: *const tokenizer.Tokenizer,
+        stops: []const []const u8,
+        think_split: ?ThinkSplitConfig,
+        passthrough_tokens: []const PassthroughToken,
     ) InitError!ChatReasoningSplitter {
         var decode_stream = try tok.newDecodeStream(true);
         errdefer decode_stream.deinit();
@@ -125,7 +146,7 @@ pub const ChatReasoningSplitter = struct {
         else
             .content;
 
-        return .{
+        var self: ChatReasoningSplitter = .{
             .arena = arena,
             .decode_stream = decode_stream,
             .utf8_buf = qst.Utf8StreamBuffer.init(arena),
@@ -133,6 +154,19 @@ pub const ChatReasoningSplitter = struct {
             .pair = if (think_split) |cfg| cfg.pair else null,
             .phase = phase,
         };
+        const n = @min(passthrough_tokens.len, MAX_PASSTHROUGH_TOKENS);
+        if (n > 0) {
+            @memcpy(self.passthrough_buf[0..n], passthrough_tokens[0..n]);
+            self.passthrough_len = @intCast(n);
+        }
+        return self;
+    }
+
+    fn findPassthrough(self: *const ChatReasoningSplitter, token_id: u32) ?[]const u8 {
+        for (self.passthrough_buf[0..self.passthrough_len]) |pt| {
+            if (pt.id == token_id) return pt.text;
+        }
+        return null;
     }
 
     pub fn deinit(self: *ChatReasoningSplitter) void {
@@ -246,8 +280,24 @@ pub const ChatReasoningSplitter = struct {
             }
         }
 
-        const raw = (try self.decode_stream.step(token_id)) orelse "";
-        const valid_utf8: []const u8 = if (raw.len > 0) try self.utf8_buf.push(raw) else "";
+        const valid_utf8: []const u8 = if (self.passthrough_len > 0 and self.phase != .reasoning) blk: {
+            if (self.findPassthrough(token_id)) |marker_text| {
+                const flushed = try self.flushDecoders();
+                self.decode_stream.reset();
+                self.utf8_buf.reset();
+                if (flushed.len == 0) break :blk marker_text;
+                var joined: std.ArrayList(u8) = .empty;
+                try joined.ensureTotalCapacity(self.arena, flushed.len + marker_text.len);
+                joined.appendSliceAssumeCapacity(flushed);
+                joined.appendSliceAssumeCapacity(marker_text);
+                break :blk joined.items;
+            }
+            const raw = (try self.decode_stream.step(token_id)) orelse "";
+            break :blk if (raw.len > 0) try self.utf8_buf.push(raw) else "";
+        } else blk: {
+            const raw = (try self.decode_stream.step(token_id)) orelse "";
+            break :blk if (raw.len > 0) try self.utf8_buf.push(raw) else "";
+        };
 
         switch (self.phase) {
             .reasoning => {
