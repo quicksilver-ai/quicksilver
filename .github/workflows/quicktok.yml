@@ -5,6 +5,7 @@ name: Quicktok
   pull_request:
     paths:
       - 'packages/quicktok/**'
+      - 'packages/quickformats/**'
       - 'packages/quickserve/**'
       - 'packages/quickpack/**'
       - 'packages/quickdevice/**'
@@ -17,6 +18,7 @@ name: Quicktok
     branches: [main]
     paths:
       - 'packages/quicktok/**'
+      - 'packages/quickformats/**'
       - 'packages/quickserve/**'
       - 'packages/quickpack/**'
       - 'packages/quickdevice/**'
