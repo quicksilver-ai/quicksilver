@@ -607,6 +607,9 @@ pub const PreparedChat = struct {
     chat_req: ChatRequest,
     created: i64,
     prompt_tokens: []const u32,
+    /// How many of them the next turn repeats, for `CacheHint.history_len`. 0 if unknown, or if the
+    /// engine has no prefix cache.
+    history_len: u32,
     max_tokens: u32,
     parse_ms: f64 = 0.0,
     template_ms: f64 = 0.0,
@@ -660,7 +663,9 @@ pub fn prepareChatWithClock(
     const created: i64 = @intCast(@divTrunc(std.Io.Clock.real.now(io).nanoseconds, std.time.ns_per_s));
 
     // Single-owner D10 normalization + Origin-preserving Jinja2 template render (#1617).
-    const rendered_chat = chat_template.renderSpansAlloc(arena, body, created, chat_req.has_tools) catch |err| {
+    const rendered_chat = chat_template.renderSpansAlloc(arena, body, created, chat_req.has_tools, .{
+        .find_generation_prompt = host.info.caps.prefix_cache,
+    }) catch |err| {
         const detail = (chat_template.lastErrorAlloc(arena) catch null);
         return .{ .err = switch (err) {
             error.OutOfMemory => .{
@@ -722,6 +727,13 @@ pub fn prepareChatWithClock(
             },
         } };
     };
+    const history_len = tok.historyLen(arena, &rendered_chat, prompt_tokens) catch {
+        return .{ .err = .{
+            .status = .internal_server_error,
+            .message = "out of memory encoding chat prompt",
+            .err_type = "server_error",
+        } };
+    };
     const t_after_tok = clock.nowNs(io);
 
     if (prompt_tokens.len == 0) {
@@ -752,6 +764,7 @@ pub fn prepareChatWithClock(
         .chat_req = chat_req,
         .created = created,
         .prompt_tokens = prompt_tokens,
+        .history_len = history_len,
         .max_tokens = max_tokens,
         .parse_ms = diag.elapsedMsNs(t0, t_after_parse),
         .template_ms = diag.elapsedMsNs(t_after_parse, t_after_template),
@@ -913,6 +926,7 @@ pub fn handleChatCompletions(
         max_tokens,
         chat_req.sampling,
         req_logprobs,
+        .{ .history_len = prepared.history_len },
         tool_gate_ptr,
         req_diag,
     )) {
@@ -1001,47 +1015,43 @@ pub fn handleChatCompletions(
             else
                 null;
 
+            var forced_tool_unfulfilled = false;
             if (!engine_aborted) {
                 if (chat_req.forced_tool) |ft| {
                     if (!std.mem.eql(u8, summary.finish_reason, "length") and !forcedToolSatisfied(ft, calls_opt)) {
                         // Follow quickserve's single stream-failure contract (README):
-                        // emit final chunk with `finish_reason: "error"` and close connection without [DONE].
+                        // fall through to the shared `finish_reason: "error"` closing sequence below.
                         gen.finish = .failed;
-                        writeChatSseChunk(arena, &bw, tok, chat_id, created, chat_req.model, null, null, null, null, chat_req.top_logprobs, "error") catch {
-                            gen.finish = .disconnected;
-                            return;
-                        };
-                        bw.end() catch {
-                            gen.finish = .disconnected;
-                            return;
-                        };
-                        return;
+                        final_finish_reason = "error";
+                        forced_tool_unfulfilled = true;
                     }
                 }
             }
 
-            if (calls_opt) |calls| {
-                const preamble = tokenizer.visibleToolPreamble(tool_emitter.pending.items);
-                if (preamble.len > 0) {
-                    writeChatSseChunk(arena, &bw, tok, chat_id, created, chat_req.model, null, null, preamble, null, chat_req.top_logprobs, null) catch {
+            if (!forced_tool_unfulfilled) {
+                if (calls_opt) |calls| {
+                    const preamble = tokenizer.visibleToolPreamble(tool_emitter.pending.items);
+                    if (preamble.len > 0) {
+                        writeChatSseChunk(arena, &bw, tok, chat_id, created, chat_req.model, null, null, preamble, null, chat_req.top_logprobs, null) catch {
+                            gen.finish = .disconnected;
+                            return;
+                        };
+                    }
+                    for (calls, 0..) |tc, idx| {
+                        var call_id_buf: [48]u8 = undefined;
+                        const call_id = std.fmt.bufPrint(&call_id_buf, "call_{d}_{d}", .{ gen.req_id, idx }) catch "call_0_0";
+                        writeChatToolCallSseChunk(&bw, chat_id, created, chat_req.model, idx, call_id, tc) catch {
+                            gen.finish = .disconnected;
+                            return;
+                        };
+                    }
+                    final_finish_reason = tokenizer.toolCallFinishReason(summary.finish_reason);
+                } else if (!engine_aborted and tool_emitter.held.items.len > 0) {
+                    tool_emitter.flushHeldAtEof() catch {
                         gen.finish = .disconnected;
                         return;
                     };
                 }
-                for (calls, 0..) |tc, idx| {
-                    var call_id_buf: [48]u8 = undefined;
-                    const call_id = std.fmt.bufPrint(&call_id_buf, "call_{d}_{d}", .{ gen.req_id, idx }) catch "call_0_0";
-                    writeChatToolCallSseChunk(&bw, chat_id, created, chat_req.model, idx, call_id, tc) catch {
-                        gen.finish = .disconnected;
-                        return;
-                    };
-                }
-                final_finish_reason = tokenizer.toolCallFinishReason(summary.finish_reason);
-            } else if (!engine_aborted and tool_emitter.held.items.len > 0) {
-                tool_emitter.flushHeldAtEof() catch {
-                    gen.finish = .disconnected;
-                    return;
-                };
             }
         }
 
@@ -1049,6 +1059,10 @@ pub fn handleChatCompletions(
             gen.finish = .disconnected;
             return;
         };
+        if (std.mem.eql(u8, final_finish_reason, "error")) {
+            openai.endFailedSseStream(req, &bw, &gen);
+            return;
+        }
         if (chat_req.include_usage) {
             writeChatUsageSseChunk(&bw, chat_id, created, chat_req.model, summary.prompt_tokens, summary.completion_tokens) catch {
                 gen.finish = .disconnected;

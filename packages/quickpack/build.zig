@@ -11,6 +11,7 @@
 //! - `zig build test`            -> runs `quickpack-test`
 
 const std = @import("std");
+const quickdevice_build = @import("quickdevice");
 
 /// Creates the `qpk_build_opts` module supplying `host_metal_backend_rev: []const u8` (R5).
 /// - When `-Dhost-rev=<rev>` is supplied, passes it directly into `qpk_build_opts` where
@@ -33,26 +34,7 @@ fn createHostRevModule(
         opts.addOption([]const u8, "required_zig_version", req_zig);
         return opts.createModule();
     }
-    const gen = b.addSystemCommand(&.{
-        "/bin/sh",
-        "-c",
-        \\unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES
-        \\prefix=$(git -C "$1" rev-parse --show-prefix 2>/dev/null || true)
-        \\top=$(git -C "$1" rev-parse --show-toplevel 2>/dev/null || true)
-        \\if [ "$prefix" = "packages/quickpack/" ] && [ -f "$top/packages/backends/quickmetal/quickpack.yaml" ]; then
-        \\  rev=$(git -C "$1" rev-parse HEAD 2>/dev/null || true)
-        \\else
-        \\  rev=main
-        \\fi
-        \\case "$rev" in
-        \\  [0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F]) ;;
-        \\  [0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F]) ;;
-        \\  *) rev=main ;;
-        \\esac
-        \\printf 'pub const host_metal_backend_rev: []const u8 = "%s";\npub const required_zig_version: []const u8 = "%s";\n' "$rev" "$3" > "$2"
-        ,
-        "qpk-host-rev",
-    });
+    const gen = b.addSystemCommand(&.{ "/bin/sh", "-c", quickdevice_build.RESOLVE_GIT_REV_SH, "resolve-git-rev.sh", "qpk" });
     gen.setName("qpk-host-rev");
     gen.has_side_effects = true;
     gen.addDirectoryArg(b.path("."));

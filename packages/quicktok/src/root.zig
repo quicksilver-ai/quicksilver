@@ -1490,6 +1490,9 @@ pub const RenderedSpans = struct {
     bytes: []u8,
     origin: Origin = .template,
     runs: []SpanRun = &.{},
+    /// Where the generation prompt starts in `bytes`. The part before it is what the next turn of
+    /// the conversation repeats. 0 means unknown, see `RenderOptions.find_generation_prompt`.
+    generation_prompt_at: usize = 0,
 
     pub fn deinit(self: *RenderedSpans, allocator: Allocator) void {
         allocator.free(self.bytes);
@@ -1504,6 +1507,12 @@ pub const RenderedSpans = struct {
             .runs = self.runs,
         };
     }
+};
+
+pub const RenderOptions = struct {
+    /// Renders the template a second time, without the generation prompt, to fill in
+    /// `RenderedSpans.generation_prompt_at`. It stays 0 if the two texts differ earlier.
+    find_generation_prompt: bool = false,
 };
 
 fn isAllAsciiWhitespace(bytes: []const u8) bool {
@@ -1954,6 +1963,31 @@ pub const Tokenizer = struct {
         }
 
         return out.toOwnedSlice(allocator);
+    }
+
+    /// Number of `tokens` before the generation prompt of `spans`, where `tokens` is the result of
+    /// `encodeSpansAlloc` for `spans`. Encodes only the generation prompt. Returns 0 if its start is
+    /// unknown or not the start of a token.
+    pub fn tokensBeforeGenerationPrompt(
+        self: *const Tokenizer,
+        allocator: Allocator,
+        spans: *const RenderedSpans,
+        tokens: []const u32,
+    ) (Error || Allocator.Error)!usize {
+        const at = spans.generation_prompt_at;
+        if (at == 0 or at >= spans.bytes.len) return 0;
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        defer arena.deinit();
+        const aa = arena.allocator();
+        const tail = try spans.asUpstreamStr().slice(aa, at, spans.bytes.len);
+        const tail_spans: RenderedSpans = .{
+            .bytes = try aa.dupe(u8, tail.bytes),
+            .origin = tail.origin,
+            .runs = try aa.dupe(SpanRun, tail.runs),
+        };
+        const tail_tokens = try self.encodeSpansAlloc(aa, &tail_spans, .{ .add_special_tokens = false, .encode_special_tokens = false });
+        if (tail_tokens.len == 0 or !std.mem.endsWith(u32, tokens, tail_tokens)) return 0;
+        return tokens.len - tail_tokens.len;
     }
 
     fn appendByteLevelToken(self: *const Tokenizer, allocator: Allocator, out: *std.ArrayList(u8), raw: []const u8) Allocator.Error!void {
@@ -2698,6 +2732,17 @@ pub const Template = struct {
         raw_or_normalized_json: []const u8,
         now_unix_secs: ?i64,
     ) (Error || Allocator.Error)!RenderedSpans {
+        return self.renderSpansOptionsAlloc(allocator, raw_or_normalized_json, now_unix_secs, .{});
+    }
+
+    /// `renderSpansAlloc` with options.
+    pub fn renderSpansOptionsAlloc(
+        self: *const Template,
+        allocator: Allocator,
+        raw_or_normalized_json: []const u8,
+        now_unix_secs: ?i64,
+        options: RenderOptions,
+    ) (Error || Allocator.Error)!RenderedSpans {
         diag.clear();
 
         // Mandatory D10 normalization (idempotent on already-normalized JSON).
@@ -2796,6 +2841,23 @@ pub const Template = struct {
             },
         };
 
+        var generation_prompt_at: usize = 0;
+        if (options.find_generation_prompt and add_generation_prompt) {
+            var second_diag: UpstreamTemplate.Diagnostic = .{};
+            const without = self.compiled.renderSpans(aa, .{
+                .context = origin_ctx.context(),
+                .add_generation_prompt = false,
+                .now_unix = now_unix_secs,
+            }, &second_diag) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                // The template needs a generation prompt. The prompt itself is good.
+                else => null,
+            };
+            if (without) |w| {
+                if (std.mem.startsWith(u8, rendered.bytes, w.bytes)) generation_prompt_at = w.bytes.len;
+            }
+        }
+
         const out_bytes = try allocator.dupe(u8, rendered.bytes);
         errdefer allocator.free(out_bytes);
         const out_runs: []SpanRun = if (rendered.runs.len > 0)
@@ -2807,6 +2869,7 @@ pub const Template = struct {
             .bytes = out_bytes,
             .origin = rendered.origin,
             .runs = out_runs,
+            .generation_prompt_at = generation_prompt_at,
         };
     }
 

@@ -528,7 +528,7 @@ jobs:
         env:
           QS_GATE_RECEIPT_FILE: ${{ env.QS_GATE_RECEIPT_FILE }}.gpu
         run: |
-          zig test scripts/ci/gpu-test-runner-fixture.zig --test-no-exec -femit-bin="$RUNNER_TEMP/gpu-runner-fixture"
+          zig test scripts/ci/gpu-test-runner-fixture.zig --test-runner scripts/ci/gpu_test_runner.zig --test-no-exec -femit-bin="$RUNNER_TEMP/gpu-runner-fixture"
           QS_GPU_RUNNER_FIXTURE_BIN="$RUNNER_TEMP/gpu-runner-fixture" scripts/ci/run-test --isolated scripts/ci/test-run-gpu-tests.py -v
           python3 -I scripts/ci/run-gpu-tests.py \
             --binary ./zig-out/bin/quicksilver-gpu-test \
@@ -638,6 +638,8 @@ jobs:
           scripts/ci/run-test scripts/test-package-qpk.sh --native
           scripts/ci/run-test scripts/test-package-quickmetal.sh
           scripts/ci/run-test scripts/test-package-quickmetal.sh --native
+          scripts/ci/run-test scripts/test-package-qsrv.sh
+          scripts/ci/run-test scripts/test-package-qsrv.sh --native
           (cd packages/quickdevice && zig build test cli --cache-dir "$RUNNER_TEMP/quickdevice-zig-cache" --test-timeout 30m && python3 test-selection.py)
           scripts/ci/run-test scripts/test-qpk-device-profile.sh
           scripts/ci/run-test packages/quickpack/src/transaction_test.sh "$PWD/zig-out/bin/qpk"

@@ -17,5 +17,6 @@
         .quickdevice = .{ .path = "../quickdevice" },
         .quickpack = .{ .path = "../quickpack" },
         .quickterm = .{ .path = "../quickterm" },
+        .quicktok = .{ .path = "../quicktok" },
     },
 }

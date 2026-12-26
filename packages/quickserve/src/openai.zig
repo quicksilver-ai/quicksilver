@@ -1105,7 +1105,7 @@ pub const ActiveGeneration = struct {
         req_logprobs: u8,
         diag_ctx: DiagContext,
     ) StartResult {
-        return startWithToolGate(io, gpa, host, tracker, prompt_tokens, max_tokens, sampling, req_logprobs, null, diag_ctx);
+        return startWithToolGate(io, gpa, host, tracker, prompt_tokens, max_tokens, sampling, req_logprobs, .{}, null, diag_ctx);
     }
 
     pub fn startWithToolGate(
@@ -1117,10 +1117,11 @@ pub const ActiveGeneration = struct {
         max_tokens: u32,
         sampling: SamplingParams,
         req_logprobs: u8,
+        cache: qe.CacheHint,
         tool_gate: ?*const qe.ToolGate,
         diag_ctx: DiagContext,
     ) StartResult {
-        return startFull(io, gpa, host, tracker, prompt_tokens, max_tokens, sampling, req_logprobs, false, .{}, tool_gate, diag_ctx);
+        return startFull(io, gpa, host, tracker, prompt_tokens, max_tokens, sampling, req_logprobs, false, cache, tool_gate, diag_ctx);
     }
 
     pub fn startWithCache(
@@ -1528,6 +1529,20 @@ pub const StreamSummary = struct {
     finish_reason: []const u8,
     finish_details: ?[]const u8 = null,
 };
+
+/// Close a streamed SSE response after emitting its final `finish_reason: "error"` chunk,
+/// matching the README stream-failure contract: no usage chunk, no `data: [DONE]`, clean
+/// chunked terminator, and `keep_alive = false` so the connection closes.
+pub fn endFailedSseStream(
+    req: *std.http.Server.Request,
+    bw: *std.http.BodyWriter,
+    gen: *ActiveGeneration,
+) void {
+    req.head.keep_alive = false;
+    bw.end() catch {
+        gen.finish = .disconnected;
+    };
+}
 
 /// Single-owner SSE streaming drain loop driven by the same `ChatReasoningSplitter` as
 /// `collectNonStreaming`. `emitter` must expose
@@ -2140,6 +2155,10 @@ pub fn handleCompletions(
             gen.finish = .disconnected;
             return;
         };
+        if (std.mem.eql(u8, summary.finish_reason, "error")) {
+            endFailedSseStream(req, &bw, &gen);
+            return;
+        }
         if (comp_req.include_usage) {
             writeCompletionUsageSseChunk(&bw, cmpl_id, created, comp_req.model, summary.prompt_tokens, summary.completion_tokens) catch {
                 gen.finish = .disconnected;

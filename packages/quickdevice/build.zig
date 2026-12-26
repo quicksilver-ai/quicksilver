@@ -12,6 +12,10 @@ const std = @import("std");
 /// Build-script-time access to the single-owner backend extension catalog (#787).
 pub const backend_catalog = @import("src/backend_catalog.zig");
 
+/// Single-owner POSIX shell script for repo-root-verified git HEAD resolution
+/// (shared by `packages/quickpack/build.zig`, `packages/quickserve/build.zig`, and root `build.zig`).
+pub const RESOLVE_GIT_REV_SH = @embedFile("src/resolve-git-rev.sh");
+
 pub const CollectTrackedDirFilesOptions = struct {
     /// Descend recursively into subdirectories and register `b.dependOnDirectoryContents`
     /// on the root directory and every visited subdirectory (Zig's
