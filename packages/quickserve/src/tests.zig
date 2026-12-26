@@ -79,6 +79,7 @@ const FakeEngineState = struct {
     model_name: []const u8 = "fake-llm",
 
     // Stress-test-only delay hooks (0 = disabled, used by #1413 slow-engine / slow-reader tests).
+    prefill_delay_ns: u64 = 0,
     burst_write_delay_ns: u64 = 0,
     reader_delay_ns: u64 = 0,
     reader_delay_calls: std.atomic.Value(u32) = .init(0),
@@ -354,6 +355,10 @@ const FakeEngineState = struct {
             };
             self.deliverFinished(job, &fin);
             return;
+        }
+
+        if (self.prefill_delay_ns > 0) {
+            self.io.sleep(std.Io.Duration.fromNanoseconds(@intCast(self.prefill_delay_ns)), .awake) catch {};
         }
 
         const pre: qe.Event = .{
@@ -6842,4 +6847,151 @@ test "http (#1824): 401 auth refusal with chunked request closes safely" {
     var health = try sendRawHttp(gpa, io, port, "GET", "/health", null, null);
     defer health.deinit(gpa);
     try std.testing.expectEqual(@as(u16, 200), health.status);
+}
+
+test "http (#1839): read timeouts enforce head total, body pause, silent idle keep-alive, and unlimited replies" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    // Verify default timeout constants match the contract (30 s head, 60 s body pause, 60 s keep-alive).
+    try std.testing.expectEqual(@as(u32, 30_000), qs.http_server.DEFAULT_HEAD_READ_TIMEOUT_MS);
+    try std.testing.expectEqual(@as(u32, 60_000), qs.http_server.DEFAULT_BODY_IDLE_TIMEOUT_MS);
+    try std.testing.expectEqual(@as(u32, 60_000), qs.http_server.DEFAULT_KEEP_ALIVE_IDLE_TIMEOUT_MS);
+
+    var fake: FakeEngineState = .{ .gpa = gpa, .io = io, .initial_mode = .normal };
+    g_fake_state = &fake;
+    defer g_fake_state = null;
+    var host = try qs.EngineHost.open(gpa, &fake_engine_table, .{
+        .model_dir = "synthetic-model",
+        .served_model_name = "test-model",
+    }, 1700000000, null);
+    defer host.close();
+    var tok = makeMockTokenizerFor(&fake);
+    defer tok.deinit();
+
+    var srv = try qs.HttpServer.bind(gpa, io, &host, &tok, .{
+        .host = "127.0.0.1",
+        .port = 0,
+        .head_read_timeout_ms = 100,
+        .body_idle_timeout_ms = 100,
+        .keep_alive_idle_timeout_ms = 100,
+        .diag_sink = &g_quiet_sink,
+    });
+    const port = srv.boundPort();
+    const srv_thread = try std.Thread.spawn(.{}, qs.HttpServer.serve, .{&srv});
+    defer {
+        srv.stop();
+        srv_thread.join();
+        srv.deinit();
+    }
+
+    // 1. Fresh connection that sends 0 bytes closes silently after head timeout (no 408).
+    {
+        const addr = std.Io.net.IpAddress{ .ip4 = .loopback(port) };
+        const stream = try addr.connect(io, .{ .mode = .stream });
+        defer stream.close(io);
+        const raw = try readWithPollTimeout(gpa, stream.socket.handle, 1500);
+        defer gpa.free(raw);
+        try std.testing.expectEqual(@as(usize, 0), raw.len);
+    }
+
+    // 2. Slow partial head (trickling bytes every 50 ms < 100 ms limit across the 100 ms total deadline) gets 408 and closes.
+    {
+        const addr = std.Io.net.IpAddress{ .ip4 = .loopback(port) };
+        const stream = try addr.connect(io, .{ .mode = .stream });
+        defer stream.close(io);
+        var wbuf: [256]u8 = undefined;
+        var sw = stream.writer(io, &wbuf);
+        try sw.interface.writeAll("GET /health HTTP/1.1\r\n");
+        try sw.interface.flush();
+        for (0..3) |_| {
+            io.sleep(std.Io.Duration.fromMilliseconds(50), .awake) catch {};
+            sw.interface.writeAll("X-Slow: 1\r\n") catch break;
+            sw.interface.flush() catch break;
+        }
+        const raw = try readWithPollTimeout(gpa, stream.socket.handle, 1500);
+        defer gpa.free(raw);
+        try std.testing.expect(std.mem.startsWith(u8, raw, "HTTP/1.1 408"));
+        try std.testing.expect(std.mem.indexOf(u8, raw, "\"error\"") != null);
+    }
+
+    // 3. Slow Content-Length body stalling mid-body gets 408 and closes.
+    {
+        const addr = std.Io.net.IpAddress{ .ip4 = .loopback(port) };
+        const stream = try addr.connect(io, .{ .mode = .stream });
+        defer stream.close(io);
+        var wbuf: [256]u8 = undefined;
+        var sw = stream.writer(io, &wbuf);
+        try sw.interface.writeAll(
+            "POST /v1/completions HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: 64\r\n\r\n{\"model\":",
+        );
+        try sw.interface.flush();
+        const raw = try readWithPollTimeout(gpa, stream.socket.handle, 1500);
+        defer gpa.free(raw);
+        try std.testing.expect(std.mem.startsWith(u8, raw, "HTTP/1.1 408"));
+        try std.testing.expect(std.mem.indexOf(u8, raw, "\"error\"") != null);
+    }
+
+    // 4. Slow chunked body stalling mid-body gets 408 and closes.
+    {
+        const addr = std.Io.net.IpAddress{ .ip4 = .loopback(port) };
+        const stream = try addr.connect(io, .{ .mode = .stream });
+        defer stream.close(io);
+        var wbuf: [256]u8 = undefined;
+        var sw = stream.writer(io, &wbuf);
+        try sw.interface.writeAll(
+            "POST /v1/completions HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n9\r\n{\"model\":\r\n",
+        );
+        try sw.interface.flush();
+        const raw = try readWithPollTimeout(gpa, stream.socket.handle, 1500);
+        defer gpa.free(raw);
+        try std.testing.expect(std.mem.startsWith(u8, raw, "HTTP/1.1 408"));
+        try std.testing.expect(std.mem.indexOf(u8, raw, "\"error\"") != null);
+    }
+
+    // 5. Idle keep-alive connection closes silently after keep_alive_idle_timeout_ms (no 408).
+    {
+        const addr = std.Io.net.IpAddress{ .ip4 = .loopback(port) };
+        const stream = try addr.connect(io, .{ .mode = .stream });
+        defer stream.close(io);
+        var wbuf: [256]u8 = undefined;
+        var sw = stream.writer(io, &wbuf);
+        try sw.interface.writeAll("GET /health HTTP/1.1\r\nHost: x\r\n\r\n");
+        try sw.interface.flush();
+        const raw = try readWithPollTimeout(gpa, stream.socket.handle, 1500);
+        defer gpa.free(raw);
+        try std.testing.expect(std.mem.startsWith(u8, raw, "HTTP/1.1 200"));
+        try std.testing.expect(std.mem.indexOf(u8, raw, "408") == null);
+    }
+
+    // 6. Request whose engine answer takes longer than every read limit (260 ms > 100 ms) succeeds 200.
+    fake.prefill_delay_ns = 260 * std.time.ns_per_ms;
+    defer fake.prefill_delay_ns = 0;
+    {
+        var slow_resp = try sendRawHttp(
+            gpa,
+            io,
+            port,
+            "POST",
+            "/v1/completions",
+            "{\"model\":\"test-model\",\"prompt\":\"hi\",\"max_tokens\":2}",
+            null,
+        );
+        defer slow_resp.deinit(gpa);
+        try std.testing.expectEqual(@as(u16, 200), slow_resp.status);
+    }
+    {
+        var slow_stream = try sendRawHttp(
+            gpa,
+            io,
+            port,
+            "POST",
+            "/v1/completions",
+            "{\"model\":\"test-model\",\"prompt\":\"hi\",\"max_tokens\":2,\"stream\":true}",
+            null,
+        );
+        defer slow_stream.deinit(gpa);
+        try std.testing.expectEqual(@as(u16, 200), slow_stream.status);
+        try std.testing.expect(std.mem.indexOf(u8, slow_stream.body, "[DONE]") != null);
+    }
 }
