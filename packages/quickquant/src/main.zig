@@ -363,8 +363,16 @@ pub fn main(init: std.process.Init) !void {
             text_label = text_path.?;
         }
 
-        const report = qq.evalKldFiles(gpa, method, n_ctx, ids_raw, open_files[0].?, open_files[1].?) catch |err| {
-            std.debug.print("qquant eval-kld: {s}\n", .{@errorName(err)});
+        var err_detail: qq.kld.ErrorDetail = .{};
+        const report = qq.kld.evalFilesWithDiag(gpa, method, n_ctx, ids_raw, open_files[0].?, open_files[1].?, &err_detail) catch |err| {
+            if (err == error.WindowRecordMisaligned) {
+                std.debug.print(
+                    "qquant eval-kld: {s}: {s} dump window {d} records hold {d} rows, expected {d} (n_ctx - 1)\n",
+                    .{ @errorName(err), @tagName(err_detail.side), err_detail.window, err_detail.got_rows, err_detail.expected_rows },
+                );
+            } else {
+                std.debug.print("qquant eval-kld: {s}\n", .{@errorName(err)});
+            }
             std.process.exit(1);
         };
         const formatted = try report.formatReport(gpa, text_label, text_sha);

@@ -44,10 +44,20 @@ pub const Error = error{
     TruncatedDump,
     VocabMismatch,
     RowCountMismatch,
+    WindowRecordMisaligned,
     TargetOutOfBounds,
     NonFiniteLogit,
     OutOfMemory,
 } || fsopen.Error;
+
+pub const DumpSide = enum { ref, arm };
+
+pub const ErrorDetail = struct {
+    side: DumpSide = .ref,
+    window: usize = 0,
+    got_rows: usize = 0,
+    expected_rows: usize = 0,
+};
 
 pub const MeanSe = struct {
     mean: f64,
@@ -685,6 +695,7 @@ const MslgtReader = struct {
     src: ByteSource,
     vocab: usize = 0,
     rows_left_in_record: usize = 0,
+    window_record_rows: usize = 0,
     raw_row_buf: []u8 = &.{},
 
     fn init(src: ByteSource) Error!MslgtReader {
@@ -697,6 +708,21 @@ const MslgtReader = struct {
 
     fn deinit(self: *MslgtReader, allocator: Allocator) void {
         if (self.raw_row_buf.len > 0) allocator.free(self.raw_row_buf);
+    }
+
+    fn beginWindow(self: *MslgtReader, window_idx: usize) Error!void {
+        if (window_idx == 0) {
+            // `init()` opened record 0 at byte 0 with 0 rows consumed yet.
+            return;
+        }
+        if (self.rows_left_in_record != 0) return error.WindowRecordMisaligned;
+        self.window_record_rows = 0;
+    }
+
+    fn endWindow(self: *const MslgtReader, expected_rows: usize) Error!void {
+        if (self.rows_left_in_record != 0 or self.window_record_rows != expected_rows) {
+            return error.WindowRecordMisaligned;
+        }
     }
 
     fn openNextRecord(self: *MslgtReader) Error!bool {
@@ -723,6 +749,7 @@ const MslgtReader = struct {
         if (self.src.remaining() < payload_bytes) return error.TruncatedDump;
 
         self.rows_left_in_record = rows;
+        self.window_record_rows = std.math.add(usize, self.window_record_rows, rows) catch return error.BadDumpHeader;
         return true;
     }
 
@@ -762,6 +789,7 @@ fn evalSources(
     ids_bytes: []const u8,
     ref_src: ByteSource,
     arm_src: ByteSource,
+    detail: ?*ErrorDetail,
 ) Error!Report {
     if (n_ctx < 3) return error.InvalidContextSize;
     if (ids_bytes.len == 0 or (ids_bytes.len % 4) != 0) return error.InvalidIdsFile;
@@ -792,6 +820,15 @@ fn evalSources(
     defer half_acc.deinit(allocator);
 
     for (0..n_win) |w| {
+        ref_reader.beginWindow(w) catch |err| {
+            if (detail) |d| d.* = .{ .side = .ref, .window = w, .got_rows = ref_reader.window_record_rows, .expected_rows = rows_per_dump_win };
+            return err;
+        };
+        arm_reader.beginWindow(w) catch |err| {
+            if (detail) |d| d.* = .{ .side = .arm, .window = w, .got_rows = arm_reader.window_record_rows, .expected_rows = rows_per_dump_win };
+            return err;
+        };
+
         for (0..rows_per_dump_win) |j| {
             const got_ref = try ref_reader.nextRow(allocator, ref_row);
             const got_arm = try arm_reader.nextRow(allocator, arm_row);
@@ -813,6 +850,16 @@ fn evalSources(
                 },
             }
         }
+
+        ref_reader.endWindow(rows_per_dump_win) catch |err| {
+            if (detail) |d| d.* = .{ .side = .ref, .window = w, .got_rows = ref_reader.window_record_rows, .expected_rows = rows_per_dump_win };
+            return err;
+        };
+        arm_reader.endWindow(rows_per_dump_win) catch |err| {
+            if (detail) |d| d.* = .{ .side = .arm, .window = w, .got_rows = arm_reader.window_record_rows, .expected_rows = rows_per_dump_win };
+            return err;
+        };
+
         try main_acc.finishWindow(allocator);
         if (method == .yaqa) {
             try half_acc.finishWindow(allocator);
@@ -843,6 +890,19 @@ pub fn evalSlices(
     ref_dump: []const u8,
     arm_dump: []const u8,
 ) Error!Report {
+    return evalSlicesWithDiag(allocator, method, n_ctx, ids_bytes, ref_dump, arm_dump, null);
+}
+
+/// Same as `evalSlices`, populating `detail` on `error.WindowRecordMisaligned`.
+pub fn evalSlicesWithDiag(
+    allocator: Allocator,
+    method: Method,
+    n_ctx: usize,
+    ids_bytes: []const u8,
+    ref_dump: []const u8,
+    arm_dump: []const u8,
+    detail: ?*ErrorDetail,
+) Error!Report {
     return evalSources(
         allocator,
         method,
@@ -850,6 +910,7 @@ pub fn evalSlices(
         ids_bytes,
         .{ .slice = .{ .data = ref_dump } },
         .{ .slice = .{ .data = arm_dump } },
+        detail,
     );
 }
 
@@ -862,6 +923,19 @@ pub fn evalFiles(
     ref_file: fsopen.File,
     arm_file: fsopen.File,
 ) Error!Report {
+    return evalFilesWithDiag(allocator, method, n_ctx, ids_bytes, ref_file, arm_file, null);
+}
+
+/// Same as `evalFiles`, populating `detail` on `error.WindowRecordMisaligned`.
+pub fn evalFilesWithDiag(
+    allocator: Allocator,
+    method: Method,
+    n_ctx: usize,
+    ids_bytes: []const u8,
+    ref_file: fsopen.File,
+    arm_file: fsopen.File,
+    detail: ?*ErrorDetail,
+) Error!Report {
     return evalSources(
         allocator,
         method,
@@ -869,6 +943,7 @@ pub fn evalFiles(
         ids_bytes,
         .{ .file = .{ .fd = ref_file.fd, .size = ref_file.size } },
         .{ .file = .{ .fd = arm_file.fd, .size = arm_file.size } },
+        detail,
     );
 }
 

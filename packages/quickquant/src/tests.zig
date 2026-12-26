@@ -198,7 +198,7 @@ test "quickquant.kld: hand-built yaqa & llamacpp known KLD, NLL, same-top, 1-TV,
     var arm_rows: [6 * 4]f32 = @splat(0.0);
     for (0..6) |r| arm_rows[r * 4] = ln2_f32;
 
-    // Split ref into chunked records (2 + 1 + 3 rows) while arm is one 6-row record.
+    // Split ref into window-aligned chunked records (window 0: 2+1, window 1: 3) while arm has one record per window (3+3).
     var ref_dump: std.ArrayListUnmanaged(u8) = .empty;
     defer ref_dump.deinit(a);
     try qq.kld.appendMslgtRecord(a, &ref_dump, 2, 4, ref_rows[0 .. 2 * 4]);
@@ -207,7 +207,8 @@ test "quickquant.kld: hand-built yaqa & llamacpp known KLD, NLL, same-top, 1-TV,
 
     var arm_dump: std.ArrayListUnmanaged(u8) = .empty;
     defer arm_dump.deinit(a);
-    try qq.kld.appendMslgtRecord(a, &arm_dump, 6, 4, &arm_rows);
+    try qq.kld.appendMslgtRecord(a, &arm_dump, 3, 4, arm_rows[0 .. 3 * 4]);
+    try qq.kld.appendMslgtRecord(a, &arm_dump, 3, 4, arm_rows[3 * 4 .. 6 * 4]);
 
     const expected_kld = 0.25 * (@log(5.0 / 8.0) + 3.0 * @log(5.0 / 4.0));
     const rep_y = try qq.evalKldSlices(a, .yaqa, n_ctx, ids_bytes, ref_dump.items, arm_dump.items);
@@ -383,6 +384,79 @@ test "quickquant.kld: error-path refusals (bad header, row count, vocab mismatch
     try qq.kld.appendMslgtRecord(a, &dump_nan, 2, 3, &logits_nan);
     try std.testing.expectError(error.NonFiniteLogit, qq.evalKldSlices(a, .yaqa, 3, ids_ok_bytes, dump_nan.items, dump_ok.items));
     try std.testing.expectError(error.NonFiniteLogit, qq.evalKldSlices(a, .llamacpp, 3, ids_ok_bytes, dump_nan.items, dump_ok.items));
+}
+
+test "quickquant.kld: window-to-record boundary alignment refuses records crossing windows (#1704)" {
+    const a = std.testing.allocator;
+    // Two windows of n_ctx = 4 => 3 rows per window, 6 total rows.
+    const n_ctx: usize = 4;
+    const ids = [_]u32{ 0, 1, 2, 0, 0, 2, 1, 0 };
+    const ids_bytes = try makeIdsBytes(a, &ids);
+    defer a.free(ids_bytes);
+
+    var rows6: [6 * 3]f32 = undefined;
+    for (0..rows6.len) |i| rows6[i] = @as(f32, @floatFromInt(i % 5)) * 0.25;
+
+    // Valid aligned baseline: two windows of (n_ctx - 1) = 3 rows each (window 1 split 2+1).
+    var aligned: std.ArrayListUnmanaged(u8) = .empty;
+    defer aligned.deinit(a);
+    try qq.kld.appendMslgtRecord(a, &aligned, 3, 3, rows6[0 .. 3 * 3]);
+    try qq.kld.appendMslgtRecord(a, &aligned, 2, 3, rows6[3 * 3 .. 5 * 3]);
+    try qq.kld.appendMslgtRecord(a, &aligned, 1, 3, rows6[5 * 3 .. 6 * 3]);
+
+    // Sanity: aligned multi-record windows pass for both methods.
+    const ok_y = try qq.evalKldSlices(a, .yaqa, n_ctx, ids_bytes, aligned.items, aligned.items);
+    try std.testing.expectEqual(@as(usize, 6), ok_y.main.positions);
+    const ok_l = try qq.evalKldSlices(a, .llamacpp, n_ctx, ids_bytes, aligned.items, aligned.items);
+    try std.testing.expectEqual(@as(usize, 2), ok_l.main.positions);
+
+    // 1. Misaligned: record 0 has n_ctx (= 4) rows and record 1 has n_ctx - 2 (= 2) rows.
+    //    Total rows still equals 2 * (n_ctx - 1) = 6, so a total-only check would silently misalign window 1.
+    var misaligned_4_2: std.ArrayListUnmanaged(u8) = .empty;
+    defer misaligned_4_2.deinit(a);
+    try qq.kld.appendMslgtRecord(a, &misaligned_4_2, 4, 3, rows6[0 .. 4 * 3]);
+    try qq.kld.appendMslgtRecord(a, &misaligned_4_2, 2, 3, rows6[4 * 3 .. 6 * 3]);
+
+    var d_ref: qq.kld.ErrorDetail = .{};
+    try std.testing.expectError(
+        error.WindowRecordMisaligned,
+        qq.kld.evalSlicesWithDiag(a, .yaqa, n_ctx, ids_bytes, misaligned_4_2.items, aligned.items, &d_ref),
+    );
+    try std.testing.expectEqual(qq.kld.DumpSide.ref, d_ref.side);
+    try std.testing.expectEqual(@as(usize, 0), d_ref.window);
+    try std.testing.expectEqual(@as(usize, 4), d_ref.got_rows);
+    try std.testing.expectEqual(@as(usize, 3), d_ref.expected_rows);
+
+    var d_arm: qq.kld.ErrorDetail = .{};
+    try std.testing.expectError(
+        error.WindowRecordMisaligned,
+        qq.kld.evalSlicesWithDiag(a, .llamacpp, n_ctx, ids_bytes, aligned.items, misaligned_4_2.items, &d_arm),
+    );
+    try std.testing.expectEqual(qq.kld.DumpSide.arm, d_arm.side);
+    try std.testing.expectEqual(@as(usize, 0), d_arm.window);
+    try std.testing.expectEqual(@as(usize, 4), d_arm.got_rows);
+    try std.testing.expectEqual(@as(usize, 3), d_arm.expected_rows);
+
+    // 2. Single merged record of 2 * (n_ctx - 1) = 6 rows spanning both windows must be refused.
+    var merged_6: std.ArrayListUnmanaged(u8) = .empty;
+    defer merged_6.deinit(a);
+    try qq.kld.appendMslgtRecord(a, &merged_6, 6, 3, &rows6);
+    try std.testing.expectError(error.WindowRecordMisaligned, qq.evalKldSlices(a, .yaqa, n_ctx, ids_bytes, merged_6.items, aligned.items));
+
+    // 3. Chunked records crossing window boundary (2 + 2 + 2 = 6 total) must be refused at window 0 (got 4, expected 3).
+    var cross_2_2_2: std.ArrayListUnmanaged(u8) = .empty;
+    defer cross_2_2_2.deinit(a);
+    try qq.kld.appendMslgtRecord(a, &cross_2_2_2, 2, 3, rows6[0 .. 2 * 3]);
+    try qq.kld.appendMslgtRecord(a, &cross_2_2_2, 2, 3, rows6[2 * 3 .. 4 * 3]);
+    try qq.kld.appendMslgtRecord(a, &cross_2_2_2, 2, 3, rows6[4 * 3 .. 6 * 3]);
+    var d_cross: qq.kld.ErrorDetail = .{};
+    try std.testing.expectError(
+        error.WindowRecordMisaligned,
+        qq.kld.evalSlicesWithDiag(a, .yaqa, n_ctx, ids_bytes, cross_2_2_2.items, aligned.items, &d_cross),
+    );
+    try std.testing.expectEqual(@as(usize, 0), d_cross.window);
+    try std.testing.expectEqual(@as(usize, 4), d_cross.got_rows);
+    try std.testing.expectEqual(@as(usize, 3), d_cross.expected_rows);
 }
 
 test "quickquant.bit_alloc: upgrades highest marginal loss/byte layer within budget" {
