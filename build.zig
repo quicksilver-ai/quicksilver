@@ -3420,6 +3420,7 @@ pub fn build(b: *std.Build) void {
     const qpk_test_step = b.step("quickpack-test", "Run Quickpack headless tests");
     const qpk_lookup_test_step = b.step("quickpack-lookup-test", "Run isolated quickpack_lookup read-only unit tests");
     const qpk_e4_stage_step = b.step("quickpack-e4-stage-test", "Run E4 staged files: backend build verification (#905)");
+    const qpk_short_names_scan_step = b.step("qpk-short-names-scan", "Run qpk paranoid security scan on every package in short_names.TABLE (#1783)");
     if (qpk_dep_opt) |qpk_dep| {
         const qpk_lookup_tests = addQsTest(b, "quickpack-lookup-test", qpk_dep.module("quickpack_lookup"), filters);
         const run_qpk_lookup = b.addRunArtifact(qpk_lookup_tests);
@@ -3439,10 +3440,17 @@ pub fn build(b: *std.Build) void {
         const run_qpk_e4 = b.addRunArtifact(qpk_e4_tests);
         run_qpk_e4.has_side_effects = true;
         qpk_e4_stage_step.dependOn(&run_qpk_e4.step);
+
+        const run_short_names_scan = std.Build.Step.Run.create(b, "run qpk-short-names-scan");
+        run_short_names_scan.addFileArg(qpk_dep.namedLazyPath("qpk-short-names-scan"));
+        run_short_names_scan.setCwd(b.path("."));
+        run_short_names_scan.has_side_effects = true;
+        qpk_short_names_scan_step.dependOn(&run_short_names_scan.step);
     } else {
         qpk_lookup_test_step.dependOn(&b.addFail("packages/quickpack is not in this tree").step);
         qpk_test_step.dependOn(&b.addFail("packages/quickpack is not in this tree").step);
         qpk_e4_stage_step.dependOn(&b.addFail("packages/quickpack is not in this tree").step);
+        qpk_short_names_scan_step.dependOn(&b.addFail("packages/quickpack is not in this tree").step);
     }
 
     const qst_test_mod = b.createModule(.{
