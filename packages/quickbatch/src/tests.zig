@@ -1685,6 +1685,75 @@ test "quickbatch.scheduler: a budget that is used up admits nothing, and narrowi
     try std.testing.expectEqual(@as(usize, 0), bad);
 }
 
+/// Request 1 (13 pages) runs and request 2 (14 pages) waits for its memory until it counts as old. The budget is 20 pages.
+fn schedulerWithOldHeldRequest() !qb.Scheduler {
+    var sched = try qb.Scheduler.init(std.testing.allocator, .{
+        .max_batch_size = 4,
+        .total_kv_pages = 40,
+        .page_size = 4,
+        .bytes_per_page = 1024,
+        .memory_budget_bytes = 20 * 1024,
+        .max_prefill_chunk_tokens = 64,
+        .interleave_prefill_chunk_tokens = 64,
+        .state_kinds = .attention_only,
+    });
+    errdefer sched.deinit();
+    sched.held_drain_steps = 2;
+    const a: [32]i32 = @splat(7);
+    const b: [48]i32 = @splat(9);
+    try sched.submit(.{ .request_id = 1, .prompt_tokens = &a, .max_new_tokens = 20, .skip_prefix_cache = true });
+    const first = try sched.planNextStep();
+    try sched.commitPrefill(first.items[0].slot_handle, 32, 0);
+    try sched.submit(.{ .request_id = 2, .prompt_tokens = &b, .max_new_tokens = 8, .skip_prefix_cache = true });
+    for (0..3) |_| {
+        const plan = try sched.planNextStep();
+        for (plan.slice()) |item| _ = try sched.commitDecode(item.slot_handle, &.{1}, false, 0);
+    }
+    try std.testing.expect(sched.slotForRequest(2) == null);
+    return sched;
+}
+
+test "quickbatch.scheduler (#1858): requests pass an old large one only while all fit together" {
+    var sched = try schedulerWithOldHeldRequest();
+    defer sched.deinit();
+    const c: [8]i32 = @splat(3);
+    // 2 pages each: 14 + 2 + 2 pages fit into the budget.
+    try sched.submit(.{ .request_id = 3, .prompt_tokens = c[0..4], .max_new_tokens = 4, .skip_prefix_cache = true });
+    try sched.submit(.{ .request_id = 4, .prompt_tokens = c[0..4], .max_new_tokens = 4, .skip_prefix_cache = true });
+    _ = try sched.planNextStep();
+    try std.testing.expect(sched.slotForRequest(3) != null);
+    try std.testing.expect(sched.slotForRequest(4) != null);
+    // 3 pages: they fit now (13 + 2 + 2 + 3), but not beside the old one (14 + 2 + 2 + 3).
+    try sched.submit(.{ .request_id = 5, .prompt_tokens = &c, .max_new_tokens = 4, .skip_prefix_cache = true });
+    _ = try sched.planNextStep();
+    try std.testing.expect(sched.slotForRequest(5) == null);
+    // The old one waited only for request 1.
+    try std.testing.expect(try sched.cancel(1));
+    _ = try sched.planNextStep();
+    try std.testing.expect(sched.slotForRequest(2) != null);
+    try std.testing.expect(sched.slotForRequest(5) == null);
+}
+
+test "quickbatch.scheduler (#1858): a request that would keep an old large one waiting stays behind it" {
+    var sched = try schedulerWithOldHeldRequest();
+    defer sched.deinit();
+    const c: [20]i32 = @splat(3);
+    try sched.submit(.{ .request_id = 3, .prompt_tokens = &c, .max_new_tokens = 8, .skip_prefix_cache = true }); // 7 pages
+    for (0..4) |_| _ = try sched.planNextStep(); // Request 3 is old now too, but behind request 2.
+    try std.testing.expect(sched.slotForRequest(3) == null);
+    try std.testing.expect(try sched.cancel(1));
+    _ = try sched.planNextStep();
+    try std.testing.expect(sched.slotForRequest(2) != null);
+    try std.testing.expect(sched.slotForRequest(3) == null);
+    // Request 3 goes before a newcomer that does not fit beside it (7 + 14 pages).
+    const d: [48]i32 = @splat(5);
+    try sched.submit(.{ .request_id = 4, .prompt_tokens = &d, .max_new_tokens = 8, .skip_prefix_cache = true });
+    try std.testing.expect(try sched.cancel(2));
+    _ = try sched.planNextStep();
+    try std.testing.expect(sched.slotForRequest(3) != null);
+    try std.testing.expect(sched.slotForRequest(4) == null);
+}
+
 test "#1028: SchedulerConfig.withPostWeightBudget narrows KV budget by weights + scratch" {
     const base: qb.SchedulerConfig = .{
         .total_kv_pages = 16,

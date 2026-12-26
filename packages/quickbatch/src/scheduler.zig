@@ -675,22 +675,53 @@ pub const Scheduler = struct {
         return req.priority == .high and tail <= self.cfg.priority_max_tail;
     }
 
+    /// The memory of a whole request, without credit for cached pages.
+    fn fullBytes(self: *const Scheduler, req: *const PendingRequest) u64 {
+        const tokens: u32 = @intCast(@min(req.prompt_tokens.len + @as(usize, req.max_new_tokens), std.math.maxInt(u32)));
+        return (@as(u64, self.slot_pool.pagesForTokens(tokens)) *| self.cfg.bytes_per_page) +| req.transient_extra_bytes;
+    }
+
+    /// The step from which a held request counts as old, or null if it is not old yet.
+    fn oldSince(self: *const Scheduler, req: *const PendingRequest) ?u64 {
+        const since = (req.held_since_step orelse return null) +| self.held_drain_steps;
+        return if (since <= self.step_counter) since else null;
+    }
+
+    /// The memory that an old request needs together with the requests that already passed it (#1858). An old request
+    /// may wait for the requests that ran before it became old, never for newcomers. So another request may pass it
+    /// only if all of them fit into the budget together. The old request gets the slot of an earlier one: it waits
+    /// only while an earlier one runs.
+    const OldDemand = struct {
+        /// 0: there is no old request.
+        bytes: u64 = 0,
+        exclusive: bool = false,
+
+        fn add(self: *OldDemand, sched: *const Scheduler, req: *const PendingRequest) void {
+            const since = sched.oldSince(req) orelse return;
+            var bytes = sched.fullBytes(req);
+            for (sched.slot_pool.activeSlots()) |sh| {
+                const s = sched.slot_pool.getConst(sh) catch continue;
+                if (s.admitted_step >= since) bytes +|= s.full_bytes;
+            }
+            self.bytes = @max(self.bytes, bytes);
+            if ((req.flags & SUBMIT_FLAG_EXCLUSIVE) != 0) self.exclusive = true;
+        }
+
+        fn allows(self: OldDemand, sched: *const Scheduler, req: *const PendingRequest) bool {
+            if (self.bytes == 0) return true;
+            if (self.exclusive and (req.flags & SUBMIT_FLAG_EXCLUSIVE) != 0) return false;
+            return self.bytes +| sched.fullBytes(req) <= sched.effectiveMemoryBudget();
+        }
+    };
+
     /// Admit eligible pending requests into free slots, respecting priority, anti-starvation,
     /// exclusive single-flight, and memory admission (`Bill.fitsAfterEviction`).
     fn admitPending(self: *Scheduler, evicted_pages: *u32, evicted_bytes: *u64) Error!void {
         while (self.pending.items.len > 0 and self.slot_pool.freeSlotCount() > 0) {
-            // Anti-starvation memory-hold drain guard: if a previously held request has waited
-            // past `held_drain_steps`, only admit THAT request once it fits; don't let newcomers
-            // keep the pool occupied forever.
-            var drain_idx: ?usize = null;
-            for (self.pending.items, 0..) |*req, idx| {
-                if (req.held_since_step) |hs| {
-                    if (self.step_counter -| hs >= self.held_drain_steps) {
-                        drain_idx = idx;
-                        break;
-                    }
-                }
-            }
+            // A request that is not old respects every old one. An old one respects the old ones before it in the queue.
+            var all_old: OldDemand = .{};
+            for (self.pending.items) |*req| all_old.add(self, req);
+            var old_before: OldDemand = .{};
 
             const active_excl = self.hasActiveExclusive();
             var best_idx: ?usize = null;
@@ -699,10 +730,11 @@ pub const Scheduler = struct {
             var best_enq: u64 = std.math.maxInt(u64);
             var best_bill: Bill = .{};
 
-            const scan_start: usize = if (drain_idx) |di| di else 0;
-            const scan_end: usize = if (drain_idx) |di| di + 1 else self.pending.items.len;
+            for (self.pending.items, 0..) |*req, idx| {
+                const is_old = self.oldSince(req) != null;
+                const demand = if (is_old) old_before else all_old;
+                if (is_old) old_before.add(self, req);
 
-            for (self.pending.items[scan_start..scan_end], scan_start..) |*req, idx| {
                 const is_excl = (req.flags & SUBMIT_FLAG_EXCLUSIVE) != 0;
                 if (is_excl and active_excl) continue;
 
@@ -729,6 +761,21 @@ pub const Scheduler = struct {
                         req.held_since_step = self.step_counter;
                     }
                     continue;
+                }
+
+                // Behind an old request. It counts as held too, so it becomes old itself and cannot wait forever.
+                if (!demand.allows(self, req)) {
+                    if (req.held_since_step == null) {
+                        req.held_since_step = self.step_counter;
+                    }
+                    continue;
+                }
+
+                // An old request that fits goes first.
+                if (is_old) {
+                    best_idx = idx;
+                    best_bill = bill;
+                    break;
                 }
 
                 const score = self.effectivePriorityScore(req);
@@ -797,7 +844,7 @@ pub const Scheduler = struct {
                         self.radix_cache.unpinChain(prefix_pin) catch {};
                         prefix_pin = Handle.invalid;
                     }
-                    self.pending.items[chosen_idx].held_since_step = self.step_counter;
+                    if (req.held_since_step == null) self.pending.items[chosen_idx].held_since_step = self.step_counter;
                     break;
                 }
             }
@@ -813,7 +860,7 @@ pub const Scheduler = struct {
                         self.radix_cache.unpinChain(prefix_pin) catch {};
                         prefix_pin = Handle.invalid;
                     }
-                    self.pending.items[chosen_idx].held_since_step = self.step_counter;
+                    if (req.held_since_step == null) self.pending.items[chosen_idx].held_since_step = self.step_counter;
                     break;
                 }
             }
@@ -852,6 +899,8 @@ pub const Scheduler = struct {
             // prompts straight to `.decoding`.
             const s = self.slot_pool.get(slot_handle) catch unreachable;
             s.enqueued_step = req.enqueued_step;
+            s.admitted_step = self.step_counter;
+            s.full_bytes = self.fullBytes(&req);
             s.reserved_bytes = best_bill.needed;
             self.live_reserved_bytes += best_bill.needed;
 

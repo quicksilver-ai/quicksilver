@@ -109,6 +109,9 @@ pub const Slot = struct {
     prefix_pin: Handle = Handle.invalid,
     reserved_bytes: u64 = 0,
     enqueued_step: u64 = 0,
+    /// When `Scheduler` admitted the request, and the memory of the whole request without credit for cached pages.
+    admitted_step: u64 = 0,
+    full_bytes: u64 = 0,
     /// Dense indices into `SlotPool`'s O(1) compacted arrays.
     active_pos: u16 = INVALID_POS,
     phase_pos: u16 = INVALID_POS,
