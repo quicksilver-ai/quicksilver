@@ -120,6 +120,7 @@
 .endm
 
 k_qsa_topk:
+    s_mov_b32       s2, ttmp9
     s_load_b256     s[4:11], s[0:1], 0x0        // s[4:5] scores, s[6:7] sel, s8 pos0, s9 nrows, s10 stride, s11 ncols
     v_and_b32       v1, 31, v0                  // lane
     v_lshrrev_b32   v2, 5, v0
@@ -275,7 +276,7 @@ k_qsa_topk:
     s_and_b32       s30, s30, s31
     v_cmp_ne_u32    s31, 0, v31                 // bin >= 1
     s_and_b32       vcc_lo, s30, s31
-    s_wait_alu      0xfffe                     // gfx11 VALU mask-write hazard: SALU wrote a mask VALU reads
+    s_wait_alu      depctr_sa_sdst(0)           // VALU mask-write hazard: SALU wrote a mask VALU reads
     v_cndmask_b32   v27, v27, v31, vcc_lo
     v_cndmask_b32   v28, v28, v25, vcc_lo
     v_cndmask_b32   v29, v29, v[40 + \b], vcc_lo
@@ -414,7 +415,7 @@ k_qsa_topk:
       v_cmp_eq_u32  s[36 + \k], s20, v[8 + \k]
       s_and_b32     s[36 + \k], s[36 + \k], s30
     .endr
-    s_wait_alu      0xfffe                     // gfx11 VALU mask-write hazard (masks read by mbcnt/cndmask)
+    s_wait_alu      depctr_sa_sdst(0)           // VALU mask-write hazard (masks read by mbcnt/cndmask)
     v_mbcnt_lo_u32_b32 v24, s32, s40            // greater before this lane in the tile + before the tile
     v_mbcnt_lo_u32_b32 v24, s33, v24
     v_mbcnt_lo_u32_b32 v24, s34, v24
