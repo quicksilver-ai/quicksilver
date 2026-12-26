@@ -2074,6 +2074,14 @@ fn createMlxServeTextModule(
         \\pub const unicode_cat = @import("mlx_serve/src/sdk/tokenizer/unicode_cat.zig");
         \\pub const log = @import("mlx_serve/src/sdk/util/log.zig");
         \\pub const template = @import("mlx_serve/src/host/chat/template/template.zig");
+        \\pub const tools_parse = @import("mlx_serve/src/host/chat/tools/parse.zig");
+        \\pub const tools_schema = @import("mlx_serve/src/host/chat/tools/schema.zig");
+        \\pub const tools_choice = @import("mlx_serve/src/host/chat/tools/tool_choice.zig");
+        \\pub const tools_json_infer = @import("mlx_serve/src/host/chat/tools/json_infer.zig");
+        \\pub const tools_markup_trim = @import("mlx_serve/src/host/chat/tools/markup_trim.zig");
+        \\pub const stream_gate = @import("mlx_serve/src/host/chat/reasoning/stream_gate.zig");
+        \\pub const think_tags = @import("mlx_serve/src/host/chat/reasoning/think_tags.zig");
+        \\pub const muse = @import("mlx_serve/src/host/chat/reasoning/muse.zig");
         \\
     );
     return b.createModule(.{
