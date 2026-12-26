@@ -238,9 +238,9 @@ class MlxAbiGatesTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="test-930-unexp.") as td:
             root = Path(td)
             shutil.copytree(REPO_ROOT / "bindings" / "mlx", root / "bindings" / "mlx")
-            exp_dst = root / "src" / "mlx_compat" / "exports.zig"
+            exp_dst = root / "packages" / "quickmlx" / "src" / "exports.zig"
             exp_dst.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(REPO_ROOT / "src" / "mlx_compat" / "exports.zig", exp_dst)
+            shutil.copy2(REPO_ROOT / "packages" / "quickmlx" / "src" / "exports.zig", exp_dst)
             tsv = root / "bindings" / "mlx" / "unexported.tsv"
             tsv.write_text(tsv.read_text(encoding="utf-8") + "mlx_fake_drift\tfake\n", encoding="utf-8")
             res = subprocess.run(
@@ -269,9 +269,9 @@ class MlxAbiGatesTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="test-112-dlsym.") as td:
             root = Path(td)
             shutil.copytree(REPO_ROOT / "bindings" / "mlx", root / "bindings" / "mlx")
-            exp_dst = root / "src" / "mlx_compat" / "exports.zig"
+            exp_dst = root / "packages" / "quickmlx" / "src" / "exports.zig"
             exp_dst.parent.mkdir(parents=True, exist_ok=True)
-            exp_text = (REPO_ROOT / "src" / "mlx_compat" / "exports.zig").read_text(encoding="utf-8")
+            exp_text = (REPO_ROOT / "packages" / "quickmlx" / "src" / "exports.zig").read_text(encoding="utf-8")
             mutated = exp_text.replace('    "mlx_set_error_handler",\n', "")
             self.assertNotEqual(exp_text, mutated)
             exp_dst.write_text(mutated, encoding="utf-8")
@@ -311,7 +311,7 @@ class MlxAbiGatesTests(unittest.TestCase):
                 "--dep",
                 "abi_types",
                 f"-Mroot={REPO_ROOT / 'scripts' / 'abi' / 'mlx_layout_probe.zig'}",
-                f"-Mabi_types={REPO_ROOT / 'src' / 'mlx_compat' / 'abi_types.zig'}",
+                f"-Mabi_types={REPO_ROOT / 'packages' / 'quickmlx' / 'src' / 'abi_types.zig'}",
             ],
             cwd=REPO_ROOT,
             capture_output=True,
@@ -323,7 +323,7 @@ class MlxAbiGatesTests(unittest.TestCase):
         self.assertEqual(len(zig_lines), 29)
 
         # Verify mlx.zig defines no public mlx_* struct/enum outside abi_types.zig.
-        mlx_src = (REPO_ROOT / "src" / "mlx_compat" / "mlx.zig").read_text(encoding="utf-8")
+        mlx_src = (REPO_ROOT / "packages" / "quickmlx" / "src" / "mlx.zig").read_text(encoding="utf-8")
         rogue = re.findall(r"^\s*pub\s+const\s+(mlx_\w+)\s*=\s*(?:extern\s+struct|enum\s*\()", mlx_src, re.M)
         self.assertEqual(rogue, [])
 

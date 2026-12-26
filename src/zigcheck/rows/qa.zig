@@ -9,11 +9,11 @@ pub const rows = [_]Row{
         // Quantized kernel params come only from quantAdmit's QuantDims, built in one place.
         .id = "QA-1",
         .added_by = "quantAdmit (#579)",
-        .scope = &.{"src/mlx_compat/mlx.zig"},
+        .scope = &.{"packages/quickmlx/src/mlx.zig"},
         .owners = &.{
-            .{ .path = "src/mlx_compat/mlx.zig", .decl = "QuantKernel" },
+            .{ .path = "packages/quickmlx/src/mlx.zig", .decl = "QuantKernel" },
             // Unquantized gather_mm shares the gather kernel's param struct with group_size and bits 0.
-            .{ .path = "src/mlx_compat/mlx.zig", .decl = "mlx_gather_mm" },
+            .{ .path = "packages/quickmlx/src/mlx.zig", .decl = "mlx_gather_mm" },
         },
         .include_tests = false,
         .rule = .{
@@ -30,11 +30,11 @@ pub const rows = [_]Row{
         // use, so no QuantDims dim is cast (builtin argument) or derived (arithmetic) anywhere else.
         .id = "QA-2",
         .added_by = "quantAdmit (#580 review L1)",
-        .scope = &.{"src/mlx_compat/mlx.zig"},
+        .scope = &.{"packages/quickmlx/src/mlx.zig"},
         .owners = &.{
-            .{ .path = "src/mlx_compat/mlx.zig", .decl = "quantAdmit" },
-            .{ .path = "src/mlx_compat/mlx.zig", .decl = "fpGatherAdmit" },
-            .{ .path = "src/mlx_compat/mlx.zig", .decl = "QuantDims" },
+            .{ .path = "packages/quickmlx/src/mlx.zig", .decl = "quantAdmit" },
+            .{ .path = "packages/quickmlx/src/mlx.zig", .decl = "fpGatherAdmit" },
+            .{ .path = "packages/quickmlx/src/mlx.zig", .decl = "QuantDims" },
         },
         .include_tests = false,
         .rule = .{

@@ -50,7 +50,7 @@ None. The file compiles each kernel for the group sizes 32, 64 and 128 and for 2
 
 ## Dispatch
 
-`chooseQmm` in `src/mlx_compat/stock_route.zig` picks the kernel, and `encodeQmm` starts it.
+`chooseQmm` in `packages/quickmlx/src/stock_route.zig` picks the kernel, and `encodeQmm` starts it.
 
 | Kernel | Used for | Threadgroups | Threads in one |
 |---|---|---|---|

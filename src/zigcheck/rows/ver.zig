@@ -44,7 +44,7 @@ pub const rows = [_]Row{
                 .remover = "none: public C ABI getter",
             },
             .{
-                .site = .{ .path = "src/mlx_compat/mlx.zig", .decl = "mlx_version" },
+                .site = .{ .path = "packages/quickmlx/src/mlx.zig", .decl = "mlx_version" },
                 .name = "VERSION",
                 .count = 1,
                 .reason = "reads root version.VERSION from single src/version.zig owner",

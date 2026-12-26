@@ -13,6 +13,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const qs = @import("quicksilver");
+const quickmlx = @import("quickmlx");
 const test_operands = @import("qs_test_support").test_operands;
 
 test "PG-V3 T8 (#531): real libquickmetal plugin executes compute, concurrent encoder, ReplayGraph batch replay, MemPool, and plugin lastError" {
@@ -191,26 +192,26 @@ test "PG-V3 T8 (#531): real libquickmetal plugin executes compute, concurrent en
         const ck_out_t = ck_out_op.tensor;
 
         // 6a. Read-only input (`write_inputs = null`): `written_slots` reflects output slot only.
-        const ro_desc: qs.custom_kernel.KernelDesc = .{
+        const ro_desc: quickmlx.custom_kernel.KernelDesc = .{
             .name = "plugin_e2e_ro_add",
             .input_names = &.{"x"},
             .output_names = &.{"y"},
             .source = "uint i = thread_position_in_grid.x; if (i < 64u) y[i] = x[i] + 10.0f;",
             .write_inputs = 0,
         };
-        var ro_gen = try qs.custom_kernel.generateSource(std.testing.allocator, ro_desc, &.{in_t}, &.{ck_out_t}, &.{});
+        var ro_gen = try quickmlx.custom_kernel.generateSource(std.testing.allocator, ro_desc, &.{in_t}, &.{ck_out_t}, &.{});
         defer ro_gen.deinit(std.testing.allocator);
-        const ro_pso = try qs.custom_kernel.compileGenerated(ctx.dev, &ctx.pipelines, &ro_gen, .fast);
+        const ro_pso = try quickmlx.custom_kernel.compileGenerated(ctx.dev, &ctx.pipelines, &ro_gen, .fast);
         try std.testing.expect(ro_pso.written_slots != null);
         try std.testing.expectEqual(
             @as(u32, 0),
-            try qs.custom_kernel.writtenInputsFromPipeline(ro_pso, &.{in_t}, ro_gen.shape_infos),
+            try quickmlx.custom_kernel.writtenInputsFromPipeline(ro_pso, &.{in_t}, ro_gen.shape_infos),
         );
         {
             var cb = try ctx.beginCommandBuffer(false);
             errdefer cb.release();
             var enc = try cb.beginComputeConcurrent();
-            try qs.custom_kernel.dispatchWithInit(
+            try quickmlx.custom_kernel.dispatchWithInit(
                 std.testing.allocator,
                 ctx.dev,
                 &ctx.pipelines,
@@ -229,26 +230,26 @@ test "PG-V3 T8 (#531): real libquickmetal plugin executes compute, concurrent en
         try ck_out_op.expectEqual(f32, &want_ro);
 
         // 6b. Declared-write input (`write_inputs = 0b1`): `written_slots` reflects input slot 0.
-        const rw_desc: qs.custom_kernel.KernelDesc = .{
+        const rw_desc: quickmlx.custom_kernel.KernelDesc = .{
             .name = "plugin_e2e_rw_inplace",
             .input_names = &.{"x"},
             .output_names = &.{"y"},
             .source = "uint i = thread_position_in_grid.x; if (i < 64u) { x[i] += 5.0f; y[i] = x[i]; }",
             .write_inputs = 0b1,
         };
-        var rw_gen = try qs.custom_kernel.generateSource(std.testing.allocator, rw_desc, &.{in_t}, &.{ck_out_t}, &.{});
+        var rw_gen = try quickmlx.custom_kernel.generateSource(std.testing.allocator, rw_desc, &.{in_t}, &.{ck_out_t}, &.{});
         defer rw_gen.deinit(std.testing.allocator);
-        const rw_pso = try qs.custom_kernel.compileGenerated(ctx.dev, &ctx.pipelines, &rw_gen, .fast);
+        const rw_pso = try quickmlx.custom_kernel.compileGenerated(ctx.dev, &ctx.pipelines, &rw_gen, .fast);
         try std.testing.expect(rw_pso.written_slots != null);
         try std.testing.expectEqual(
             @as(u32, 0b1),
-            try qs.custom_kernel.writtenInputsFromPipeline(rw_pso, &.{in_t}, rw_gen.shape_infos),
+            try quickmlx.custom_kernel.writtenInputsFromPipeline(rw_pso, &.{in_t}, rw_gen.shape_infos),
         );
         {
             var cb = try ctx.beginCommandBuffer(false);
             errdefer cb.release();
             var enc = try cb.beginComputeConcurrent();
-            try qs.custom_kernel.dispatchWithInit(
+            try quickmlx.custom_kernel.dispatchWithInit(
                 std.testing.allocator,
                 ctx.dev,
                 &ctx.pipelines,

@@ -2,7 +2,7 @@
 //! MXFP8 / MXFP4 / NVFP4 codec parity tests against Stock MLX 0.33.0.
 //!
 //! Covers all 6 stock FP codec routes (`quant`/`dequant` via `kg_ops_fp_quantize_mlx`
-//! and `kg_ops_fp_dequantize_mlx` in `src/mlx_mxfp.zig`):
+//! and `kg_ops_fp_dequantize_mlx` in `packages/quickmlx/src/mlx_mxfp.zig`):
 //!   - `mxfp8`, `mxfp4`, `nvfp4` quantize (`f32`, `bf16`, `f16` inputs)
 //!   - `mxfp8`, `mxfp4`, `nvfp4` dequantize (`f32`, `bf16`, `f16` outputs,
 //!     both `uint32` and `uint8` weight inputs, plus `nvfp4` `global_scale`)
@@ -11,6 +11,7 @@
 
 const std = @import("std");
 const qs = @import("quicksilver");
+const quickmlx = @import("quickmlx");
 const test_operands = @import("qs_test_support").test_operands;
 const common = @import("qs_test_support").gpu_common;
 
@@ -397,7 +398,7 @@ const mlx_q_nvfp4_f16_sc = [_]u8{
 fn runQuantCase(
     ctx: *qs.Context,
     case: *test_operands.Case,
-    mode: qs.mlx_mxfp.Mode,
+    mode: quickmlx.mlx_mxfp.Mode,
     in_dt: qs.DType,
     exp_wq: []const u32,
     exp_sc: []const u8,
@@ -435,7 +436,7 @@ fn runQuantCase(
 
     var cb = try ctx.beginCommandBuffer(true);
     var enc = try cb.beginCompute();
-    try qs.mlx_mxfp.quant(
+    try quickmlx.mlx_mxfp.quant(
         ctx.dev,
         &ctx.pipelines,
         &enc,
@@ -458,7 +459,7 @@ fn runQuantCase(
 fn runDequantCase(
     ctx: *qs.Context,
     case: *test_operands.Case,
-    mode: qs.mlx_mxfp.Mode,
+    mode: quickmlx.mlx_mxfp.Mode,
     w_u32: []const u32,
     sc_u8: []const u8,
     use_u8_weights: bool,
@@ -518,7 +519,7 @@ fn runDequantCase(
 
     var cb = try ctx.beginCommandBuffer(true);
     var enc = try cb.beginCompute();
-    try qs.mlx_mxfp.dequant(
+    try quickmlx.mlx_mxfp.dequant(
         ctx.dev,
         &ctx.pipelines,
         &enc,

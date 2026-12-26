@@ -2,7 +2,7 @@
 
 [Quickpack epic](QUICKPACK-EPIC.md) · [Support and layout](QUICKPACK-SUPPORT.md)
 
-**Status:** reference page for quicksilver-ai/quicksilver main, checked against cc360cf3 on 2026-12-21. We checked the patcher differential suite sentence against bfe67641 on 2026-12-23, and its skip rule against #1516 (139d0e54) on 2026-12-24.
+**Status:** reference page for quicksilver-ai/quicksilver main, checked against cc360cf3 on 2026-12-21. We checked when the CI jobs run against f89d10e0 on 2026-12-26.
 
 This page names the main commands that check Quickpack and Quickdevice behavior. The workflow files are the full record of what runs: [ci.yml](../.github/workflows/ci.yml) and [release-qpk.yml](../.github/workflows/release-qpk.yml). Each entry point names the suites it runs, so this page does not list them.
 
@@ -13,11 +13,11 @@ This page names the main commands that check Quickpack and Quickdevice behavior.
 - `zig build test` runs the Zig unit tests, which include `packages/quickpack/src/tests.zig` and `packages/quickdevice/src/tests.zig`.
 - In `packages/quickdevice`, `zig build test cli` runs the package's own tests and builds its CLI. `test-selection.py` then checks recipe selection through that CLI. It uses paths relative to `packages/quickdevice`.
 - `scripts/test-qpk-projects.sh` runs the shell and Python fixture suites against the built `qpk`.
-- `scripts/test-qpk-release-dry-run.sh` runs the release steps against the built `qpk` and `quickdevice` without publishing anything. It runs in its own job, `quickpack-release-linux`, under the same conditions as the Linux Quickpack project suites.
+- `scripts/test-qpk-release-dry-run.sh` runs the release steps against the built `qpk` and `quickdevice` without publishing anything. It runs in its own job, `quickpack-release-linux`, wherever the `quickpack-linux` job (patcher differential suite, below) runs, except on pull requests into a `batch/**` branch.
 - `scripts/check-qpk-recovery.sh` builds the fault-injection binary `qpk-fault-cli`. It then runs `scripts/test-qpk-recovery.sh` with it.
 - `scripts/test-package-qpk.sh --native` checks the native Quickpack package.
 - `scripts/test-qpk-acceptance.sh` runs the acceptance flow and writes the receipt that [QUICKPACK-SUPPORT.md](QUICKPACK-SUPPORT.md) describes.
-- The patcher differential suite, `scripts/test-qpk-patch-differential.py`, runs in the `quickpack-linux` CI job. That job runs on pushes to `main` and `ci-batch/**`, in the merge queue, on the daily schedule, and on pull requests that touch Quickpack paths. A push to `main` whose tree a green merge batch tested skips it, and so does a scheduled run on a commit that an earlier scheduled run passed. It compares each generated case with strict `git apply -p1`. It drives the patcher through `zig build qpk-patch-probe`, an executable that the release does not ship.
+- The patcher differential suite, `scripts/test-qpk-patch-differential.py`, runs in the `quickpack-linux` CI job. That job runs on pushes to `main` and `ci-batch/**`, in the merge queue, on the daily schedule, and on every pull request into `main`, except one that changes only documentation that no other file refers to. A pull request into a `batch/**` branch runs it when its paths call for it: Quickpack and `fsopen` paths, any `quickpack.yaml`, core and CI paths such as `build.zig`, `.github/**` and `scripts/ci/**`, documentation that another file refers to, and any path that the router does not know. A draft pull request into a batch does not run it. A push to `main` skips it when the merge commit has the same tree as the head of the one pull request it merged, that pull request contained `main`, and the first attempt of one of its runs passed the whole Linux set. This skip applies only while the Mac jobs are off (repository variable `MAC_CI` is not `on`). A scheduled run skips it on a commit that an earlier scheduled run passed. `scripts/ci/ci-path-router.py` makes these decisions. It compares each generated case with strict `git apply -p1`. It drives the patcher through `zig build qpk-patch-probe`, an executable that the release does not ship.
 
 ## Release workflow
 

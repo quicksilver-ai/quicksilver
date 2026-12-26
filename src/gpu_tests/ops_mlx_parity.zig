@@ -5,6 +5,7 @@
 
 const std = @import("std");
 const qs = @import("quicksilver");
+const quickmlx = @import("quickmlx");
 const test_operands = @import("qs_test_support").test_operands;
 const common = @import("qs_test_support").gpu_common;
 
@@ -751,7 +752,7 @@ test "gpu: #667 qs_ops_mlx12 rope_mlx + rope_dynamic_mlx (bf16 + f32, NeoX + tra
 }
 
 test "gpu: #667 qs_ops_mlx12 reduce_axis_mlx (small_bf16 + row_bf16, sum + mean) bit-exact vs Stock MLX 0.33.0" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const s = m.mlx_default_gpu_stream_new();
     defer _ = m.mlx_stream_free(s);
     const ctx = try m.getContext();

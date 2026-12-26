@@ -8,7 +8,7 @@ The Qwen4 serving plugin (`qwen4_hint8`) runs inside stock mlx-serve. The plugin
 
 The drafter is [DFlash2](DESIGN.md#terms), a small model that proposes candidate tokens. The target model is the 40-layer Qwen4 model that verifies them. A slot is mlx-serve's cache entry for one request. The drafter, the target model and the per-slot state can move to Quicksilver at different times.
 
-Three execution paths exist: reference, bridge and native. In native mode, the plugin maps the target weights with Quicksilver, except small unaligned tensors, which it copies. It also copies the drafter weights into Quicksilver arrays (`mlx_array` values of `quicksilver.mlx`). It keeps the per-slot state and graph replay ([NativeGraph](#terms)) on Quicksilver. The native path is under development, and this repository holds no end-to-end receipt for it. Automatic fallback to upstream MLX is not implemented.
+Three execution paths exist: reference, bridge and native. In native mode, the plugin maps the target weights with Quicksilver, except small unaligned tensors, which it copies. It also copies the drafter weights into Quicksilver arrays (`mlx_array` values of `quickmlx.mlx`). It keeps the per-slot state and graph replay ([NativeGraph](#terms)) on Quicksilver. The native path is under development, and this repository holds no end-to-end receipt for it. Automatic fallback to upstream MLX is not implemented.
 
 ![Host, plugin, shared SDK wrapper, three execution paths and native state ownership](diagrams/qwen4-port.svg)
 
@@ -22,9 +22,9 @@ The plugin's `build.zig` wires `src/sdk_mlx_wrap.zig` into both the Qwen4 plugin
 |---|---|---|
 | Reference | The plugin kit's MLX owns the arrays and runs the model. The plugin can also call a patched mlx-serve `mlx_precompiled_graph_*` API. Quicksilver does not export that API. | Default. Without `-Dquicksilver=true` the bridge is a stub |
 | Bridge | The plugin can capture selected DFlash2 or target segments into Quicksilver replay graphs while retaining host arrays. | `MLX_SERVE_QWEN4_QUICKSILVER_DF2`, `_TRUNK` or the combined `MLX_SERVE_QWEN4_QUICKSILVER` |
-| Native | The wrapper selects `qs.mlx`, native blocks, mapped target weights, per-slot state and native graph replay. The host still owns its external arrays. The code calls this zero-MLX mode. | Build with Quicksilver and set `MLX_SERVE_QWEN4_ZERO_MLX=1` or its alias `QWEN4_ZERO_MLX=1`. The native branch takes precedence over the bridge |
+| Native | The wrapper selects `quickmlx.mlx`, native blocks, mapped target weights, per-slot state and native graph replay. The host still owns its external arrays. The code calls this zero-MLX mode. | Build with Quicksilver and set `MLX_SERVE_QWEN4_ZERO_MLX=1` or its alias `QWEN4_ZERO_MLX=1`. The native branch takes precedence over the bridge |
 
-The plugin imports Quicksilver as a Zig module, not through the `mlx_*` C API. The [ABI check](../scripts/check-mlx-abi.sh) compares the exports in [exports.zig](../src/mlx_compat/exports.zig) with the whole pinned MLX-C API. That check says nothing about this plugin. To see which names the plugin calls, and which of them the wrapper delegates or refuses, run the `scope.py` scan in [METAL-API.md](METAL-API.md#evidence-and-limits).
+The plugin imports Quicksilver as a Zig module, not through the `mlx_*` C API. The [ABI check](../scripts/check-mlx-abi.sh) compares the exports in [exports.zig](../packages/quickmlx/src/exports.zig) with the whole pinned MLX-C API. That check says nothing about this plugin. To see which names the plugin calls, and which of them the wrapper delegates or refuses, run the `scope.py` scan in [METAL-API.md](METAL-API.md#evidence-and-limits).
 
 ## One request, from prompt to accepted tokens
 
@@ -73,7 +73,7 @@ No automatic fallback to upstream MLX runs today. A future adapter must use an e
 | `precompiled_graph.zig`, `quicksilver_bridge.zig` | Graph selection, compilation and `runIntoBuf` |
 | `mtp.zig`, `draft_overlap.zig` | Solo and grouped segment builders, verdict, commit and reuse checks |
 
-Within Quicksilver, follow [NativeGraph](../src/mlx_compat/mlx.zig), [dispatch replay](../src/replay.zig), [Metal backend](../src/backend/metal.zig) and the [qualification gates](METAL-EPIC.md).
+Within Quicksilver, follow [NativeGraph](../packages/quickmlx/src/mlx.zig), [dispatch replay](../src/replay.zig), [Metal backend](../src/backend/metal.zig) and the [qualification gates](METAL-EPIC.md).
 
 ## Rechecking the native path
 
@@ -93,4 +93,4 @@ A local run on 2026-12-15 compared a stock arm and a native arm. Its stock and n
 
 | Term | Meaning |
 |---|---|
-| NativeGraph | Quicksilver's record-once, replay-many graph of `mlx_*` dispatches ([mlx.zig](../src/mlx_compat/mlx.zig)). |
+| NativeGraph | Quicksilver's record-once, replay-many graph of `mlx_*` dispatches ([mlx.zig](../packages/quickmlx/src/mlx.zig)). |

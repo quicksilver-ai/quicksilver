@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Prints the C layout (size, alignment, field offsets/sizes, and enum values) of every public
-// mlx-c type implemented in src/mlx_compat/abi_types.zig, compiled directly against the pinned
+// mlx-c type implemented in packages/quickmlx/src/abi_types.zig, compiled directly against the pinned
 // upstream mlx-c headers. scripts/check-mlx-abi.sh compares this output line-for-line against
 // scripts/abi/mlx_layout_probe.zig.
 #include <mlx/c/mlx.h>

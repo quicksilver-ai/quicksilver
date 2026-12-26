@@ -1,4 +1,4 @@
-"""Generate or check src/mlx_compat/dtype_rules.tsv, stock MLX's dtype facts, from the oracle.
+"""Generate or check packages/quickmlx/src/dtype_rules.tsv, stock MLX's dtype facts, from the oracle.
 
   dtype-rules.py <oracle stage>           check the committed table against the oracle
   dtype-rules.py <oracle stage> --write   rewrite it
@@ -17,7 +17,7 @@ import sys
 import tempfile
 
 here = Path(__file__).resolve().parent
-TABLE = here.parents[1]/'src/mlx_compat/dtype_rules.tsv'
+TABLE = here.parents[1]/'packages/quickmlx/src/dtype_rules.tsv'
 # mlx_dtype in enum order (mlx/c/array.h).
 DTYPES = ['bool', 'uint8', 'uint16', 'uint32', 'uint64', 'int8', 'int16', 'int32', 'int64',
           'float16', 'float32', 'float64', 'bfloat16', 'complex64']

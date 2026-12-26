@@ -1,0 +1,32 @@
+package:
+  name: quickmlx
+  version: 0.1.0
+  publish: false
+  kind: lib
+  license: Apache-2.0 AND MIT
+  description: "MLX 0.33.0 compatible mlx_* runtime on Quicksilver, with the custom kernel and MXFP dispatchers (adapts MLX code, MIT, see NOTICE)"
+
+scripts:
+  test: zig build quickmlx-test
+
+dependencies:
+  mlx-stock-metal:
+    source: github
+    repo: quicksilver-ai/quicksilver
+    subdir: packages/mlx_stock_metal
+    version: "^0.1.0"
+  quickdevice:
+    source: github
+    repo: quicksilver-ai/quicksilver
+    subdir: packages/quickdevice
+    version: "^0.1.0"
+  quickformats:
+    source: github
+    repo: quicksilver-ai/quicksilver
+    subdir: packages/quickformats
+    version: "^0.1.0"
+  quickgroup-elem:
+    source: github
+    repo: quicksilver-ai/quicksilver
+    subdir: packages/groups/elem
+    version: "^0.1.0"

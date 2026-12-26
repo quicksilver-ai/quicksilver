@@ -4,12 +4,13 @@
 
 const std = @import("std");
 const qs = @import("quicksilver");
+const quickmlx = @import("quickmlx");
 const test_operands = @import("qs_test_support").test_operands;
 const f32ToBf16 = qs.f32ToBf16;
 const bf16ToF32 = qs.bf16ToF32;
 
 test "gpu: mxfp8/mxfp4/nvfp4 quantize, dequantize, QMV, NAX QMM (transpose=true and false) parity" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const gs = m.gpuStream();
     defer m.shutdown();
 
@@ -195,7 +196,7 @@ test "gpu: mxfp8/mxfp4/nvfp4 quantize, dequantize, QMV, NAX QMM (transpose=true 
 }
 
 test "gpu: mxfp4 gather_qmm and uninit alloc parity" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const gs = m.gpuStream();
     defer m.shutdown();
 

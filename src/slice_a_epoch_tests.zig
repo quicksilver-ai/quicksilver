@@ -5,9 +5,10 @@
 
 const std = @import("std");
 const qs = @import("quicksilver");
+const quickmlx = @import("quickmlx");
 const hal = qs.backend;
 const ext = qs.ext;
-const sa = qs.mlx.slice_a_test;
+const sa = quickmlx.mlx.slice_a_test;
 
 const c_time = struct {
     extern "c" fn usleep(usec: u32) c_int;
@@ -1535,7 +1536,7 @@ test "slice A (#1309): async completion handler alone captures backend cause wit
     // 1. Async-only fault: complete epoch 1 via handler BEFORE syncing; sync reaps the already-
     //    terminal inflight CB without ever calling cmdWait (fake.wait_calls == 0), so
     //    onCmdBufCompleted is the ONLY path that can capture the backend diagnostic.
-    qs.mlx.dropLatchedErrorUnless(false);
+    quickmlx.mlx.dropLatchedErrorUnless(false);
     const ep1 = try sa.openEager(&st);
     try std.testing.expectEqual(@as(u64, 1), ep1);
     try sa.flushAsync(&st);
@@ -1544,24 +1545,24 @@ test "slice A (#1309): async completion handler alone captures backend cause wit
     try std.testing.expectError(error.CommandBufferExecutionFailed, sa.sync(&st));
     try std.testing.expectEqual(@as(u32, 0), fake.wait_calls);
     var err_buf: [1024]u8 = undefined;
-    const msg1 = qs.mlx.takeError(&err_buf) orelse return error.TestExpectedEqual;
+    const msg1 = quickmlx.mlx.takeError(&err_buf) orelse return error.TestExpectedEqual;
     try std.testing.expect(std.mem.indexOf(u8, msg1, "CommandBufferExecutionFailed") != null);
     try std.testing.expect(std.mem.indexOf(u8, msg1, "fake gpu error") != null);
 
     // Subsequent waitForEpoch on the already-reaped failed epoch also sees the exact handler cause
     // with zero cmdWait calls.
-    qs.mlx.dropLatchedErrorUnless(false);
+    quickmlx.mlx.dropLatchedErrorUnless(false);
     try std.testing.expectError(error.CommandBufferExecutionFailed, sa.waitForEpoch(&st, 1));
     try std.testing.expectEqual(@as(u32, 0), fake.wait_calls);
-    const msg1b = qs.mlx.takeError(&err_buf) orelse return error.TestExpectedEqual;
+    const msg1b = quickmlx.mlx.takeError(&err_buf) orelse return error.TestExpectedEqual;
     try std.testing.expect(std.mem.indexOf(u8, msg1b, "fake gpu error") != null);
 
     // 2. Subsequent aborted epoch with no backend error MUST NOT inherit epoch 1's cause.
-    qs.mlx.dropLatchedErrorUnless(false);
+    quickmlx.mlx.dropLatchedErrorUnless(false);
     const ext_open = try sa.openExternal(&st, .session, 0);
     try sa.abortExternal(&st, ext_open.token);
     fake.finishEpoch(ext_open.epoch, true);
     try std.testing.expectError(error.CommandBufferExecutionFailed, sa.waitForEpoch(&st, ext_open.epoch));
-    const msg2 = qs.mlx.takeError(&err_buf) orelse return error.TestExpectedEqual;
+    const msg2 = quickmlx.mlx.takeError(&err_buf) orelse return error.TestExpectedEqual;
     try std.testing.expectEqualStrings("CommandBufferExecutionFailed", msg2);
 }

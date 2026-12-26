@@ -8,6 +8,7 @@
 
 const std = @import("std");
 const qs = @import("quicksilver");
+const quickmlx = @import("quickmlx");
 const test_operands = @import("qs_test_support").test_operands;
 const common = @import("qs_test_support").gpu_common;
 const requireNax = common.requireNax;
@@ -20,7 +21,7 @@ test "gpu: #922 PR 1a D02: mlx_from_fp8(0x7F, 0xFF) returns stock MLX 0.33.0 +qN
     defer dev.deinit();
     const native_bf16 = dev.info.supportsNax();
 
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const s = m.mlx_default_gpu_stream_new();
     defer _ = m.mlx_stream_free(s);
 
@@ -88,7 +89,7 @@ test "gpu: #922 PR R P1/D14/D16 red-first: mlx_qqmm MXFP4 e8m0=0,1,2 FTZ and cho
     // Stock MLX 0.33.0 qqmm(mxfp4) flushes e8m0=0 (all codes) and e8m0=1 (code +-0.5) to 0x0000,
     // keeps e8m0=1 (+-1.0, +-1.5, +-6.0) and e8m0=2 (all codes), and chooses e8m0=138 at
     // amax = 6 * nextafter(1024, +inf).
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const s = m.mlx_default_gpu_stream_new();
     defer _ = m.mlx_stream_free(s);
 
@@ -185,7 +186,7 @@ test "gpu: #922 PR R P1/D14/D16 red-first: mlx_qqmm MXFP4 e8m0=0,1,2 FTZ and cho
 }
 
 test "gpu: #922 PR R K02/K03/K06/K05 exact: argsort +-0/subnormals and argmax NaN order" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const s = m.mlx_default_gpu_stream_new();
     defer _ = m.mlx_stream_free(s);
 
@@ -292,7 +293,7 @@ test "gpu: #922 PR R A04/A01/A02/A11 red-first: sigmoid f16/strided-f32, SwiGLU,
         );
     }
 
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const s = m.mlx_default_gpu_stream_new();
     defer _ = m.mlx_stream_free(s);
 
@@ -460,7 +461,7 @@ test "gpu: #922 PR R A04/A01/A02/A11 red-first: sigmoid f16/strided-f32, SwiGLU,
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
         try qs.ext.llm.fusedGeglu(ctx.dev, &ctx.pipelines, &enc, gu_op.tensor, qs_out.tensor);
-        try qs.mlx.kgdag_compiled.encodeBinaryContig(&ctx, &enc, .geglu, .bfloat16, g_op.tensor, u_op.tensor, stock_out.tensor, N, .{});
+        try quickmlx.mlx.kgdag_compiled.encodeBinaryContig(&ctx, &enc, .geglu, .bfloat16, g_op.tensor, u_op.tensor, stock_out.tensor, N, .{});
         enc.end();
         _ = try cb.commitAndWait();
 

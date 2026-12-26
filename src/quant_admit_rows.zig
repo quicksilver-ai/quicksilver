@@ -8,7 +8,7 @@
 
 const std = @import("std");
 const qs = @import("quicksilver");
-const m = qs.mlx;
+const m = @import("quickmlx").mlx;
 
 const alloc = std.heap.page_allocator;
 
