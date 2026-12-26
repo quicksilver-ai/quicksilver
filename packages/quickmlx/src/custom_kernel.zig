@@ -36,6 +36,7 @@ pub const TemplateArg = union(enum) {
     int: i32,
     bool_: bool,
     dtype: DType,
+    complex64: void,
 };
 
 pub const TemplateBinding = struct {
@@ -94,6 +95,9 @@ pub const KernelDesc = struct {
     /// declared-written inputs are emitted as `device T*`/`device T&` (never `const`, never
     /// `constant`), and every other input stays `const`.
     write_inputs: u32 = 0,
+    /// Bitmask of outputs whose logical MSL type is `complex64_t` (backed by a `.uint64`
+    /// 8-byte carrier `Tensor`; bit `i` corresponds to `outputs[i]`, `i < 16`).
+    output_complex64_mask: u16 = 0,
 };
 
 /// Validate a caller-supplied writable-input bitmask against `num_inputs` (refusing bit 31
@@ -164,6 +168,13 @@ fn containsIdentifier(haystack: []const u8, needle: []const u8) bool {
     return false;
 }
 
+fn outputMslName(out_t: Tensor, output_complex64_mask: u16, idx: usize) []const u8 {
+    if (idx < 16 and (output_complex64_mask & (@as(u16, 1) << @as(u4, @intCast(idx)))) != 0) {
+        return "complex64_t";
+    }
+    return out_t.dtype.mslName();
+}
+
 /// Write the deterministic mangled kernel variant name for `(kernel_name, inputs, outputs, template_args, write_inputs)`.
 /// Single source of truth shared by `generateSource` and callers keying compiled PSO caches so
 /// variant rules (`ndim == 0` scalar `"s"`, non-written `isConstantInput(in_t)` `constant` `"c"`,
@@ -176,6 +187,18 @@ pub fn writeVariantName(
     outputs: []const Tensor,
     template_args: []const TemplateBinding,
     write_inputs: u32,
+) std.Io.Writer.Error!void {
+    return writeVariantNameWithComplex(writer, kernel_name, inputs, outputs, template_args, write_inputs, 0);
+}
+
+pub fn writeVariantNameWithComplex(
+    writer: *std.Io.Writer,
+    kernel_name: []const u8,
+    inputs: []const Tensor,
+    outputs: []const Tensor,
+    template_args: []const TemplateBinding,
+    write_inputs: u32,
+    output_complex64_mask: u16,
 ) std.Io.Writer.Error!void {
     try writer.print("{s}{s}", .{ op_contract.CUSTOM_KERNEL_PREFIX, kernel_name });
     for (template_args) |ta| {
@@ -193,6 +216,9 @@ pub fn writeVariantName(
             .dtype => |dt| {
                 try writer.print("_{s}", .{dt.mslName()});
             },
+            .complex64 => {
+                try writer.writeAll("_complex64_t");
+            },
         }
     }
     for (inputs, 0..) |in_t, i| {
@@ -204,8 +230,8 @@ pub fn writeVariantName(
             try writer.writeAll("c");
         }
     }
-    for (outputs) |out_t| {
-        try writer.print("_{s}", .{out_t.dtype.mslName()});
+    for (outputs, 0..) |out_t, i| {
+        try writer.print("_{s}", .{outputMslName(out_t, output_complex64_mask, i)});
     }
     if (write_inputs != 0) {
         try writer.print("_w{x}", .{write_inputs});
@@ -237,7 +263,7 @@ pub fn generateSource(
     // Build deterministic mangled kernel name using Zig 0.17.1 `std.Io.Writer.Allocating`.
     var name_aw: std.Io.Writer.Allocating = .init(allocator);
     defer name_aw.deinit();
-    writeVariantName(&name_aw.writer, desc.name, inputs, outputs, template_args, desc.write_inputs) catch return Error.OutOfMemory;
+    writeVariantNameWithComplex(&name_aw.writer, desc.name, inputs, outputs, template_args, desc.write_inputs, desc.output_complex64_mask) catch return Error.OutOfMemory;
 
     // Build full MSL source.
     var src_aw: std.Io.Writer.Allocating = .init(allocator);
@@ -324,20 +350,21 @@ pub fn generateSource(
 
     for (outputs, 0..) |out_t, i| {
         const oname = desc.output_names[i];
+        const omsl = outputMslName(out_t, desc.output_complex64_mask, i);
         if (desc.atomic_outputs) {
             pw.print("  device atomic<{s}>* {s} [[buffer({d})]]", .{
-                out_t.dtype.mslName(),
+                omsl,
                 oname,
                 buf_idx,
             }) catch return Error.OutOfMemory;
-            ipw.print("  device atomic<{s}>*", .{out_t.dtype.mslName()}) catch return Error.OutOfMemory;
+            ipw.print("  device atomic<{s}>*", .{omsl}) catch return Error.OutOfMemory;
         } else {
             pw.print("  device {s}* {s} [[buffer({d})]]", .{
-                out_t.dtype.mslName(),
+                omsl,
                 oname,
                 buf_idx,
             }) catch return Error.OutOfMemory;
-            ipw.print("  device {s}*", .{out_t.dtype.mslName()}) catch return Error.OutOfMemory;
+            ipw.print("  device {s}*", .{omsl}) catch return Error.OutOfMemory;
         }
         buf_idx += 1;
         if (i + 1 < outputs.len or n_attrs > 0) {
@@ -369,7 +396,7 @@ pub fn generateSource(
             switch (ta.value) {
                 .int => sw.print("int {s}", .{ta.name}) catch return Error.OutOfMemory,
                 .bool_ => sw.print("bool {s}", .{ta.name}) catch return Error.OutOfMemory,
-                .dtype => sw.print("typename {s}", .{ta.name}) catch return Error.OutOfMemory,
+                .dtype, .complex64 => sw.print("typename {s}", .{ta.name}) catch return Error.OutOfMemory,
             }
         }
         sw.print(">\n[[kernel]] void {s}_impl(\n", .{fn_name}) catch return Error.OutOfMemory;
@@ -385,6 +412,7 @@ pub fn generateSource(
                 .int => |v| sw.print("{d}", .{v}) catch return Error.OutOfMemory,
                 .bool_ => |b| sw.writeAll(if (b) "true" else "false") catch return Error.OutOfMemory,
                 .dtype => |dt| sw.writeAll(dt.mslName()) catch return Error.OutOfMemory,
+                .complex64 => sw.writeAll("complex64_t") catch return Error.OutOfMemory,
             }
         }
         sw.writeAll(">(\n") catch return Error.OutOfMemory;
@@ -1249,9 +1277,7 @@ fn customKernelRoute(dev: Device) Error!CustomKernelRoute {
     };
 }
 
-fn dispatchPsoRwMetal(
-    dev: Device,
-    cache: *PipelineCache,
+fn dispatchPsoRwMetalWithInit(
     enc: *Encoder,
     pso: Pipeline,
     shape_infos: []const ShapeInfo,
@@ -1259,29 +1285,54 @@ fn dispatchPsoRwMetal(
     outputs: []const Tensor,
     grid_threads: [3]u32,
     tg_threads: [3]u32,
-    init_value: ?f32,
     input_names: ?[]const []const u8,
     v: op_contract.Validated(CustomKernelRoute, CustomKernelDims),
+    allow_empty_grid: bool,
+    init_ctx: anytype,
+    comptime encodeInit: anytype,
 ) Error!void {
     if (v.dims.slot_count > types.MAX_METAL_BUFFERS) return Error.BufferSlotOverflow;
     const ticket = v.ticket();
-    // Verify family kernel ID before any optional fillAny dispatches so a non-family pipeline
-    // is refused with zero backend calls even when `init_value != null`.
+    // Verify family kernel ID and specialization constraints before any optional init fills so
+    // a refused pipeline makes zero backend calls even when `init_value != null`.
     op_contract.checkBind(ticket, pso.kernel_id) catch return Error.UnvalidatedDispatch;
+    if (pso.has_fn_consts or pso.fn_consts != null) return Error.UnvalidatedDispatch;
     // Ordering reads compiled Metal reflection (`written_slots`); refuse pipelines without it.
     const written_slots = pso.written_slots orelse return Error.UnsupportedOperation;
     // In `-Dverify-readonly-inputs` mode, refuse unauthorized live encoders before any optional
-    // `fillAny` dispatch; `Encoder.checkCustomKernelDispatchAllowed` also enforces this at launch.
+    // init fill; `Encoder.checkCustomKernelDispatchAllowed` also enforces this at launch.
     if (comptime verify_readonly.VERIFY_READONLY_INPUTS) {
         if (enc.raw != null and !enc.isVerifyIsolatedCustomAllowed()) return Error.UnsupportedOperation;
     }
-    if (init_value) |iv| {
-        for (outputs) |out_t| {
-            try ops_mod.fillAny(dev, cache, enc, out_t, iv);
+    const empty_grid = (grid_threads[0] == 0 or grid_threads[1] == 0 or grid_threads[2] == 0);
+    if (!empty_grid) {
+        const req_tg_total: u64 = @as(u64, tg_threads[0]) *| @as(u64, tg_threads[1]) *| @as(u64, tg_threads[2]);
+        if (req_tg_total == 0 or req_tg_total > pso.max_tg_threads) return Error.ThreadgroupSizeExceeded;
+        // Pre-validate inline metadata slots (`shape`, `strides`, `ndim`) against `written_slots`
+        // (matching `Encoder.checkInlineSlotAllowed`) before encoding any init fills.
+        var check_slot: u32 = 0;
+        for (inputs, 0..) |in_t, i| {
+            check_slot += 1;
+            if (in_t.ndim > 0) {
+                if (shape_infos[i].has_shape) {
+                    if ((written_slots & (@as(u32, 1) << @as(u5, @intCast(check_slot)))) != 0) return Error.UnsupportedOperation;
+                    check_slot += 1;
+                }
+                if (shape_infos[i].has_strides) {
+                    if ((written_slots & (@as(u32, 1) << @as(u5, @intCast(check_slot)))) != 0) return Error.UnsupportedOperation;
+                    check_slot += 1;
+                }
+                if (shape_infos[i].has_ndim) {
+                    if ((written_slots & (@as(u32, 1) << @as(u5, @intCast(check_slot)))) != 0) return Error.UnsupportedOperation;
+                    check_slot += 1;
+                }
+            }
         }
-        // Under `live XOR recording`, `enc.raw != null` iff `enc.recorder == null`.
-        if (enc.raw != null) enc.memoryBarrierBuffers();
     }
+    const ran_init = try encodeInit(init_ctx, enc, outputs);
+    if (allow_empty_grid and empty_grid) return;
+    // Under `live XOR recording`, `enc.raw != null` iff `enc.recorder == null`.
+    if (ran_init and enc.raw != null) enc.memoryBarrierBuffers();
     try enc.bindPipeline(ticket, pso);
     var slot: u32 = 0;
     for (inputs, 0..) |in_t, i| {
@@ -1319,6 +1370,55 @@ fn dispatchPsoRwMetal(
     try enc.launchThreads(ticket, grid_threads, tg_threads);
 }
 
+/// Single-owner custom-kernel PSO dispatch that runs all route, contract, slot-budget,
+/// family-ID, reflection, and verify-mode checks BEFORE invoking `encodeInit` so a refused
+/// dispatch makes zero backend calls.
+pub fn dispatchPsoRwWithInit(
+    dev: Device,
+    enc: *Encoder,
+    pso: Pipeline,
+    shape_infos: []const ShapeInfo,
+    inputs: []const Tensor,
+    outputs: []const Tensor,
+    grid_threads: [3]u32,
+    tg_threads: [3]u32,
+    input_names: []const []const u8,
+    allow_empty_grid: bool,
+    init_ctx: anytype,
+    comptime encodeInit: anytype,
+) Error!void {
+    const r = try customKernelRoute(dev);
+    const facts: op_contract.Facts(CustomKernelArg) = .init(.{
+        .output0 = if (outputs.len > 0) outputs[0].facts() else null,
+    });
+    const empty_grid = (grid_threads[0] == 0 or grid_threads[1] == 0 or grid_threads[2] == 0);
+    const scalars: CustomKernelScalars = .{
+        .inputs = inputs,
+        .outputs = outputs,
+        .shape_infos = shape_infos,
+        .expected_in_names = null,
+        .expected_out_names = null,
+        .grid_threads = if (allow_empty_grid and empty_grid) .{ 1, 1, 1 } else grid_threads,
+    };
+    const v = try op_contract.validate(&custom_kernel_contract, r, &facts, scalars);
+    switch (v.route) {
+        .metal => try dispatchPsoRwMetalWithInit(
+            enc,
+            pso,
+            shape_infos,
+            inputs,
+            outputs,
+            grid_threads,
+            tg_threads,
+            if (input_names.len > 0) input_names else null,
+            v,
+            allow_empty_grid,
+            init_ctx,
+            encodeInit,
+        ),
+    }
+}
+
 /// Fast-path dispatch for a pre-cached `Pipeline` and precomputed `shape_infos` (zero allocations),
 /// reading written slots from the pipeline's Metal reflection (`pso.written_slots`).
 /// Under `-Dverify-readonly-inputs`, refuses caller-owned live encoders (`enc.raw != null`).
@@ -1337,6 +1437,20 @@ pub fn dispatchPsoRw(
     return dispatchPsoRwNamed(dev, cache, enc, pso, shape_infos, inputs, outputs, grid_threads, tg_threads, init_value, &.{});
 }
 
+const FillAnyCtx = struct {
+    dev: Device,
+    cache: *PipelineCache,
+    init_value: ?f32,
+};
+
+fn fillAnyInit(fc: FillAnyCtx, e: *Encoder, outs: []const Tensor) Error!bool {
+    const iv = fc.init_value orelse return false;
+    for (outs) |out_t| {
+        try ops_mod.fillAny(fc.dev, fc.cache, e, out_t, iv);
+    }
+    return true;
+}
+
 /// Same as `dispatchPsoRw`, carrying input names for `-Dverify-readonly-inputs` diagnostics on
 /// recorder-only encoders (`ReplayGraph`) and isolated verify encoders (`CommandBuffer.beginIsolatedForVerify`).
 pub fn dispatchPsoRwNamed(
@@ -1352,35 +1466,20 @@ pub fn dispatchPsoRwNamed(
     init_value: ?f32,
     input_names: []const []const u8,
 ) Error!void {
-    const r = try customKernelRoute(dev);
-    const facts: op_contract.Facts(CustomKernelArg) = .init(.{
-        .output0 = if (outputs.len > 0) outputs[0].facts() else null,
-    });
-    const scalars: CustomKernelScalars = .{
-        .inputs = inputs,
-        .outputs = outputs,
-        .shape_infos = shape_infos,
-        .expected_in_names = null,
-        .expected_out_names = null,
-        .grid_threads = grid_threads,
-    };
-    const v = try op_contract.validate(&custom_kernel_contract, r, &facts, scalars);
-    switch (v.route) {
-        .metal => try dispatchPsoRwMetal(
-            dev,
-            cache,
-            enc,
-            pso,
-            shape_infos,
-            inputs,
-            outputs,
-            grid_threads,
-            tg_threads,
-            init_value,
-            if (input_names.len > 0) input_names else null,
-            v,
-        ),
-    }
+    return dispatchPsoRwWithInit(
+        dev,
+        enc,
+        pso,
+        shape_infos,
+        inputs,
+        outputs,
+        grid_threads,
+        tg_threads,
+        input_names,
+        false,
+        FillAnyCtx{ .dev = dev, .cache = cache, .init_value = init_value },
+        fillAnyInit,
+    );
 }
 
 var g_ck_fail_log_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER;
@@ -1474,9 +1573,7 @@ fn dispatchWithInitMetal(
     defer gen.deinit(allocator);
 
     const pso: Pipeline = try compileGenerated(dev, cache, &gen, desc.math_mode);
-    return dispatchPsoRwMetal(
-        dev,
-        cache,
+    return dispatchPsoRwMetalWithInit(
         enc,
         pso,
         gen.shape_infos,
@@ -1484,9 +1581,11 @@ fn dispatchWithInitMetal(
         outputs,
         grid_threads,
         tg_threads,
-        init_value,
         desc.input_names,
         v,
+        false,
+        FillAnyCtx{ .dev = dev, .cache = cache, .init_value = init_value },
+        fillAnyInit,
     );
 }
 
@@ -1678,4 +1777,244 @@ test "custom_kernel #1060: PRELUDE_MSL is verbatim Stock MLX utils() and seedPre
     try std.testing.expect(macros.lookup("METAL_FUNC") != null);
     try std.testing.expect(macros.lookup("MLX_MTL_PRAGMA_UNROLL") != null);
     try std.testing.expect(macros.lookup("MTL_CONST") != null);
+}
+
+test "custom_kernel #1703: complex64 output and template arg emit complex64_t MSL and variant name" {
+    const a = std.testing.allocator;
+    const in_t = try Tensor.initContiguous(@ptrFromInt(0x10000), 0, null, &.{1}, .float32);
+    const out_c64_carrier = try Tensor.initContiguous(@ptrFromInt(0x20000), 0, null, &.{4}, .uint64);
+    const desc: KernelDesc = .{
+        .name = "c64_out",
+        .input_names = &.{"src"},
+        .output_names = &.{"dst"},
+        .source = "dst[thread_position_in_grid.x] = T(src[0]);",
+        .output_complex64_mask = 1,
+    };
+    const targs = [_]TemplateBinding{.{ .name = "T", .value = .complex64 }};
+    var gen = try generateSource(a, desc, &.{in_t}, &.{out_c64_carrier}, &targs);
+    defer gen.deinit(a);
+
+    try std.testing.expectEqualStrings("qs_ck_c64_out_complex64_t_floatc_complex64_t", gen.fn_name_z);
+    try std.testing.expect(std.mem.indexOf(u8, gen.source, "device complex64_t* dst [[buffer(1)]]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, gen.source, "template <typename T>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, gen.source, "_impl<complex64_t>(") != null);
+}
+
+test "custom_kernel #1703: refused dispatchPsoRwWithInit runs zero init fills and zero backend calls" {
+    const qs_root = @import("quicksilver");
+    const VTable = qs_root.backend.VTable;
+    var metal_vt: VTable = undefined;
+    @memset(std.mem.asBytes(&metal_vt), 0);
+    metal_vt.kind = .metal;
+    var cuda_vt: VTable = undefined;
+    @memset(std.mem.asBytes(&cuda_vt), 0);
+    cuda_vt.kind = .cuda;
+    var metal_dev: Device = undefined;
+    @memset(std.mem.asBytes(&metal_dev), 0);
+    metal_dev.vt = &metal_vt;
+    metal_dev.raw = @ptrFromInt(0x1000);
+    var cuda_dev: Device = undefined;
+    @memset(std.mem.asBytes(&cuda_dev), 0);
+    cuda_dev.vt = &cuda_vt;
+    cuda_dev.raw = @ptrFromInt(0x1000);
+    var enc: Encoder = .{ .vt = &metal_vt, .raw = null };
+    const out_t = try Tensor.initContiguous(@ptrFromInt(0x20000), 0, null, &.{4}, .float32);
+    const valid_kid = op_contract.kernelId(op_contract.CUSTOM_KERNEL_FAMILY_NAME);
+
+    var init_calls: usize = 0;
+    const countInit = struct {
+        fn run(cnt: *usize, _: *Encoder, _: []const Tensor) Error!bool {
+            cnt.* += 1;
+            return true;
+        }
+    }.run;
+
+    // 1. Non-Metal route refused before init.
+    const good_pso: Pipeline = .{
+        .vt = &metal_vt,
+        .raw = @ptrFromInt(0x3000),
+        .max_tg_threads = 256,
+        .simd_width = 32,
+        .static_tg_memory_bytes = null,
+        .math_mode = .fast,
+        .kernel_id = valid_kid,
+        .written_slots = 0,
+    };
+    try std.testing.expectError(Error.UnsupportedOperation, dispatchPsoRwWithInit(
+        cuda_dev,
+        &enc,
+        good_pso,
+        &.{},
+        &.{},
+        &.{out_t},
+        .{ 1, 1, 1 },
+        .{ 1, 1, 1 },
+        &.{},
+        true,
+        &init_calls,
+        countInit,
+    ));
+    try std.testing.expectEqual(@as(usize, 0), init_calls);
+
+    // 2. Empty outputs refused by contract before init.
+    try std.testing.expectError(Error.InvalidShape, dispatchPsoRwWithInit(
+        metal_dev,
+        &enc,
+        good_pso,
+        &.{},
+        &.{},
+        &.{},
+        .{ 1, 1, 1 },
+        .{ 1, 1, 1 },
+        &.{},
+        true,
+        &init_calls,
+        countInit,
+    ));
+    try std.testing.expectEqual(@as(usize, 0), init_calls);
+
+    // 3. Zero grid with allow_empty_grid=false refused before init.
+    try std.testing.expectError(Error.InvalidShape, dispatchPsoRwWithInit(
+        metal_dev,
+        &enc,
+        good_pso,
+        &.{},
+        &.{},
+        &.{out_t},
+        .{ 0, 1, 1 },
+        .{ 1, 1, 1 },
+        &.{},
+        false,
+        &init_calls,
+        countInit,
+    ));
+    try std.testing.expectEqual(@as(usize, 0), init_calls);
+
+    // 4. Non-family kernel_id refused before init (even on allow_empty_grid=true + empty grid).
+    const bad_kid_pso: Pipeline = .{
+        .vt = &metal_vt,
+        .raw = @ptrFromInt(0x3000),
+        .max_tg_threads = 256,
+        .simd_width = 32,
+        .static_tg_memory_bytes = null,
+        .math_mode = .fast,
+        .kernel_id = 0,
+        .written_slots = 0,
+    };
+    try std.testing.expectError(Error.UnvalidatedDispatch, dispatchPsoRwWithInit(
+        metal_dev,
+        &enc,
+        bad_kid_pso,
+        &.{},
+        &.{},
+        &.{out_t},
+        .{ 0, 1, 1 },
+        .{ 1, 1, 1 },
+        &.{},
+        true,
+        &init_calls,
+        countInit,
+    ));
+    try std.testing.expectEqual(@as(usize, 0), init_calls);
+
+    // 5. Missing reflection written_slots refused before init.
+    const no_refl_pso: Pipeline = .{
+        .vt = &metal_vt,
+        .raw = @ptrFromInt(0x3000),
+        .max_tg_threads = 256,
+        .simd_width = 32,
+        .static_tg_memory_bytes = null,
+        .math_mode = .fast,
+        .kernel_id = valid_kid,
+        .written_slots = null,
+    };
+    try std.testing.expectError(Error.UnsupportedOperation, dispatchPsoRwWithInit(
+        metal_dev,
+        &enc,
+        no_refl_pso,
+        &.{},
+        &.{},
+        &.{out_t},
+        .{ 0, 1, 1 },
+        .{ 1, 1, 1 },
+        &.{},
+        true,
+        &init_calls,
+        countInit,
+    ));
+    try std.testing.expectEqual(@as(usize, 0), init_calls);
+
+    // 6. Pipeline with function constants refused before init.
+    var fc_pso = good_pso;
+    fc_pso.has_fn_consts = true;
+    try std.testing.expectError(Error.UnvalidatedDispatch, dispatchPsoRwWithInit(
+        metal_dev,
+        &enc,
+        fc_pso,
+        &.{},
+        &.{},
+        &.{out_t},
+        .{ 1, 1, 1 },
+        .{ 1, 1, 1 },
+        &.{},
+        true,
+        &init_calls,
+        countInit,
+    ));
+    try std.testing.expectEqual(@as(usize, 0), init_calls);
+
+    // 7. Threadgroup size exceeding pso.max_tg_threads (or zero) refused before init.
+    try std.testing.expectError(Error.ThreadgroupSizeExceeded, dispatchPsoRwWithInit(
+        metal_dev,
+        &enc,
+        good_pso,
+        &.{},
+        &.{},
+        &.{out_t},
+        .{ 1, 1, 1 },
+        .{ 512, 1, 1 },
+        &.{},
+        true,
+        &init_calls,
+        countInit,
+    ));
+    try std.testing.expectEqual(@as(usize, 0), init_calls);
+
+    // 8. Inline metadata slot (`shape` at slot 1) marked written in reflection refused before init.
+    var bad_inline_pso = good_pso;
+    bad_inline_pso.written_slots = @as(u32, 1) << 1;
+    const shape_info_with_shape = [_]ShapeInfo{.{ .has_shape = true }};
+    try std.testing.expectError(Error.UnsupportedOperation, dispatchPsoRwWithInit(
+        metal_dev,
+        &enc,
+        bad_inline_pso,
+        &shape_info_with_shape,
+        &.{out_t},
+        &.{out_t},
+        .{ 1, 1, 1 },
+        .{ 1, 1, 1 },
+        &.{},
+        true,
+        &init_calls,
+        countInit,
+    ));
+    try std.testing.expectEqual(@as(usize, 0), init_calls);
+
+    // 9. Valid empty grid with allow_empty_grid=true runs init once and returns with zero launch dispatches.
+    try dispatchPsoRwWithInit(
+        metal_dev,
+        &enc,
+        good_pso,
+        &.{},
+        &.{},
+        &.{out_t},
+        .{ 0, 1, 1 },
+        .{ 1, 1, 1 },
+        &.{},
+        true,
+        &init_calls,
+        countInit,
+    );
+    try std.testing.expectEqual(@as(usize, 1), init_calls);
+    try std.testing.expectEqual(@as(u32, 0), enc.dispatch_count);
 }

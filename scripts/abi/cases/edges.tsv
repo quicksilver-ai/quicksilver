@@ -102,10 +102,12 @@ bf16_edge.fill.scalar.ord	mlx_array_new_float+mlx_full	bf16_edge_fill	0	bfloat16
 bf16_edge.fill.scalar.neg0	mlx_array_new_float+mlx_full	bf16_edge_fill	1	bfloat16	5	-
 bf16_edge.fill.scalar.pos0	mlx_array_new_float+mlx_full	bf16_edge_fill	2	bfloat16	5	-
 bf16_edge.fill.scalar.qnan	mlx_array_new_float+mlx_full	bf16_edge_fill	3	bfloat16	5	-
+bf16_edge.fill.scalar.neg_qnan	mlx_array_new_float+mlx_full	bf16_edge_fill	4	bfloat16	5	-
 bf16_edge.fill.vec8.ord	mlx_array_new_float+mlx_full	bf16_edge_fill	0	bfloat16	16	-
 bf16_edge.fill.vec8.neg0	mlx_array_new_float+mlx_full	bf16_edge_fill	1	bfloat16	16	-
 bf16_edge.fill.vec8.pos0	mlx_array_new_float+mlx_full	bf16_edge_fill	2	bfloat16	16	-
 bf16_edge.fill.vec8.qnan	mlx_array_new_float+mlx_full	bf16_edge_fill	3	bfloat16	16	-
+bf16_edge.fill.vec8.neg_qnan	mlx_array_new_float+mlx_full	bf16_edge_fill	4	bfloat16	16	-
 bf16_edge.cast.i32_to_bf16	mlx_astype	bf16_edge_cast_i32	-	int32	20	-
 bf16_edge.contig_v8.add	mlx_add	bf16_edge_binary	0	bfloat16	256	-
 bf16_edge.contig_v8.multiply	mlx_multiply	bf16_edge_binary	2	bfloat16	256	-

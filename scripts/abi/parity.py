@@ -215,7 +215,7 @@ def load_table(path=CASES_DIR):
                 ffail(f'{rid}: no form {form} (generic, or f_{form} in scripts/abi/forms/*.c)')
             if not all(DECIMAL.fullmatch(n) for n in seeds + dims) or any(int(s) > MAX_SEED for s in seeds):
                 ffail(f'{rid}: seeds and dims are decimal integers, seeds at most {MAX_SEED}')
-            built = BUILT + ['complex64'] if form == 'fft_1369' else BUILT  # make_fft_input builds complex64 itself
+            built = BUILT + ['complex64'] if form in ('fft_1369', 'custom_init_value', 'custom_complex64') else BUILT  # these forms do not call make() on r->dt
             if row['dtype'] != '-' and row['dtype'] not in built or (row['dtype'] == '-') != (not dims):
                 ffail(f'{rid}: dtype is one of {BUILT}, and dtype and shape are both - or both set')
             if 0 in map(int, dims) or math.prod(map(int, dims)) > MAX_ELEMENTS:

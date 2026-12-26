@@ -315,6 +315,29 @@ static void f_custom_init_value(const row *r) {
     release(x);
 }
 
+// Custom Metal kernel with complex64 output and no init_value (#1703).
+// FORM: custom_complex64 seeds=0 rank=1..1 param=-
+static void f_custom_complex64(const row *r) {
+    note_input(r,r->dt);
+    float src_vals[8]={-2.5f,-1.0f,-0.0f,0.0f,0.5f,1.25f,3.0f,7.5f};
+    mlx_array x=mlx_array_new_data(src_vals,(int[]){8},1,MLX_FLOAT32);
+    mlx_vector_array inputs=mlx_vector_array_new_value(x),outputs=mlx_vector_array_new();
+    mlx_vector_string in=mlx_vector_string_new_data((const char*[]){"src"},1);
+    mlx_vector_string out=mlx_vector_string_new_data((const char*[]){"dst"},1);
+    mlx_fast_metal_kernel kernel=mlx_fast_metal_kernel_new("qs_c64_noinit",in,out,
+        "uint i=thread_position_in_grid.x; dst[i]=complex64_t(src[i],-src[i]);","",true,false);
+    mlx_fast_metal_kernel_config cfg=mlx_fast_metal_kernel_config_new();
+    OK(mlx_fast_metal_kernel_config_add_output_arg(cfg,r->dims,1,r->dt));
+    OK(mlx_fast_metal_kernel_config_set_grid(cfg,r->dims[0],1,1));
+    OK(mlx_fast_metal_kernel_config_set_thread_group(cfg,r->dims[0],1,1));
+    OK(mlx_fast_metal_kernel_apply(&outputs,kernel,inputs,cfg,s));
+    RUN(mlx_vector_array_get(&y,outputs,0));
+    mlx_fast_metal_kernel_config_free(cfg);mlx_fast_metal_kernel_free(kernel);
+    OK(mlx_vector_string_free(in));OK(mlx_vector_string_free(out));
+    OK(mlx_vector_array_free(inputs));OK(mlx_vector_array_free(outputs));
+    release(x);
+}
+
 // FORM: custom_bf16_precise_exp seeds=0 rank=1..1 param=-
 static void f_custom_bf16_precise_exp(const row *r) {
     uint16_t raw[]={0xC000,0xBF80,0xBF00,0x0000,0x3F00,0x3F80,0x4000,0x4080}; // -2,-1,-0.5,0,0.5,1,2,4
