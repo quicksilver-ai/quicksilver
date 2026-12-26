@@ -1,18 +1,29 @@
 // SPDX-License-Identifier: Apache-2.0
-//! GPU check of the bounds guards in the paged KV kernels. llm_native.zig calls it.
+//! GPU check of the bounds guards in the paged KV kernels.
+//! gpu_tests.zig imports this file.
 
 const std = @import("std");
 const qs = @import("quicksilver");
 const kv = @import("quickgroup_llm_host").kv;
 const llm_ref = @import("qs_test_support").llm_ref;
+const handleMissingDevice = @import("qs_test_support").gpu_common.handleMissingDevice;
 const types = qs.types;
+
+test "gpu: #225 kv kernel bounds guards (negative/OOB slot_mapping skip and negative/OOB physical page skip)" {
+    const alloc = std.testing.allocator;
+    var ctx = qs.Context.init(alloc) catch |err| {
+        return handleMissingDevice(err);
+    };
+    defer ctx.deinit();
+    try verifyBoundsGuardsOnGpuForTest(&ctx, alloc);
+}
 
 /// GPU verification of the Metal kernel defensive bounds guards of `packages/groups/llm/src/kv.zig`:
 /// 1. `qs_llm_rope_paged_kv_bf16` skips negative and out-of-range `slot_mapping` entries (0-ULP exact).
 /// 2. `qs_llm_paged_kv_append_bf16` skips negative and out-of-range `slot_mapping` entries (0-ULP exact).
 /// 3. `qs_llm_paged_gqa_attn_bf16` skips negative and out-of-range physical page IDs without faulting.
 /// `Ledger` never emits invalid slot/page indices, so this check calls the dispatchers directly.
-pub fn verifyBoundsGuardsOnGpuForTest(ctx: *qs.Context, alloc: std.mem.Allocator) !void {
+fn verifyBoundsGuardsOnGpuForTest(ctx: *qs.Context, alloc: std.mem.Allocator) !void {
     const sentinel = types.f32ToBf16(7.0);
 
     var prng = std.Random.DefaultPrng.init(0x225A_9001);

@@ -23,6 +23,7 @@ comptime {
     _ = @import("packages/quickmlx/test/gpu/mlx_compat.zig");
     _ = @import("packages/groups/llm/test/gpu/llm_ext.zig");
     _ = @import("packages/groups/llm/test/gpu/llm_native.zig");
+    _ = @import("packages/groups/llm/test/gpu/kv_bounds.zig");
     _ = @import("src/gpu_tests/residency.zig");
     _ = @import("packages/groups/common/test/gpu/smoke.zig");
     _ = @import("packages/groups/formats/test/gpu/formats.zig");

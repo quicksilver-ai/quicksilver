@@ -3636,15 +3636,6 @@ test "gpu: #225 Lane A KvPool contiguous_mode bit-exact vs ops.kvAppendPairBf16 
     try case.finish();
 }
 
-test "gpu: #225 kv kernel bounds guards (negative/OOB slot_mapping skip and negative/OOB physical page skip)" {
-    const alloc = std.testing.allocator;
-    var ctx = qs.Context.init(alloc) catch |err| {
-        return handleMissingDevice(err);
-    };
-    defer ctx.deinit();
-    try @import("kv_bounds.zig").verifyBoundsGuardsOnGpuForTest(&ctx, alloc);
-}
-
 test "gpu: #225 Lane B KvPool.replay (full batch, padded B/S inert rows, live GPU CoW, and compactGraphArena)" {
     const alloc = std.testing.allocator;
     var ctx = qs.Context.init(alloc) catch |err| {
