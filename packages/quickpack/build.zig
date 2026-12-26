@@ -148,6 +148,12 @@ pub fn build(b: *std.Build) void {
         .root_module = qpk_patch_probe_mod,
     });
 
+    const qpk_short_names_scan_mod = createQpkModule(b, b.path("src/short_names_scan.zig"), target, optimize, quickdevice_mod, backend_catalog_mod, qsyaml_mod, fsopen_mod, qsenv_mod, qsgate_mod, quickterm_mod, build_opts_mod, false);
+    const qpk_short_names_scan_exe = b.addExecutable(.{
+        .name = "qpk-short-names-scan",
+        .root_module = qpk_short_names_scan_mod,
+    });
+
     const qpk_fault_mod = createQpkModule(b, b.path("src/fault_cli.zig"), target, optimize, quickdevice_mod, backend_catalog_mod, qsyaml_mod, fsopen_mod, qsenv_mod, qsgate_mod, quickterm_mod, build_opts_mod, true);
     const qpk_fault_exe = b.addExecutable(.{
         .name = "qpk-fault-cli",
@@ -252,6 +258,7 @@ pub fn build(b: *std.Build) void {
     // Named lazy paths for root forwarding without duplicating the module graph.
     b.addNamedLazyPath("qpk-cli", qpk_exe.getEmittedBin());
     b.addNamedLazyPath("qpk-patch-probe", qpk_patch_probe_exe.getEmittedBin());
+    b.addNamedLazyPath("qpk-short-names-scan", qpk_short_names_scan_exe.getEmittedBin());
     b.addNamedLazyPath("quickdevice-cli", qd_dep.namedLazyPath("quickdevice-cli"));
 
     const qd_bin_name = b.fmt("quickdevice{s}", .{target.result.exeFileExt()});

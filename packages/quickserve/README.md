@@ -18,7 +18,7 @@ Do not use it in these cases:
 
 ## Install with qpk
 
-The command for this is `qpk install qsrv`. It fails today, because the security scan of `qpk` stops at a comment in the source ([#1783](https://github.com/quicksilver-ai/quicksilver/issues/1783)), and the packages that it needs have no published versions ([#1784](https://github.com/quicksilver-ai/quicksilver/issues/1784)). Until both are fixed, [build `qsrv`](#build-it) from the repository.
+The command for this is `qpk install qsrv`. It fails today because the packages that it needs have no published versions ([#1784](https://github.com/quicksilver-ai/quicksilver/issues/1784)). Until that is fixed, [build `qsrv`](#build-it) from the repository.
 
 To install an engine and weights for `qsrv` with `qpk`, see [With a real model](#with-a-real-model).
 

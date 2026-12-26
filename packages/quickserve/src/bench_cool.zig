@@ -3,7 +3,7 @@
 //! The shared harness's cool gate, ported: before a measured request, wait until the hottest SoC die sensor reads
 //! at most the target (40 C), checking every `interval_s` for at most `max_wait_s`.
 //!
-//! macOS reads the IOHIDEventSystem temperature sensors without sudo (usage page 0xff00, usage 5). Sensors whose
+//! macOS reads the IOHIDEventSystem temperature sensors unprivileged (usage page 0xff00, usage 5). Sensors whose
 //! name holds "tdie" are used when any exist, else every sensor. A reading outside (0, 150) C is dropped.
 //! Outcomes: `pass` (the run is measured), `timeout` (the run is measured and flagged), `noread` (no sensor ever gave a
 //! reading: the gate did not run, so the run stops). Other systems have no reader yet and refuse.
