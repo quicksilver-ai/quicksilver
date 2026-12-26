@@ -946,7 +946,7 @@ test "gpu: #667 qs_elem_slice5b layer_norm (qs_ln_f32, qs_ln_f16, qs_ln_bf16, af
         defer dev.deinit();
         try common.requireRecordedHostFamily(
             dev.info,
-            "gpu_tests.sdpa.test.gpu: #667 qs_elem_slice5b layer_norm (qs_ln_f32, qs_ln_f16, qs_ln_bf16, affine + null weight/bias) bit-exact vs Stock MLX 0.33.0",
+            "src.gpu_tests.sdpa.test.gpu: #667 qs_elem_slice5b layer_norm (qs_ln_f32, qs_ln_f16, qs_ln_bf16, affine + null weight/bias) bit-exact vs Stock MLX 0.33.0",
         );
     }
     const m = quickmlx.mlx;
@@ -1057,7 +1057,7 @@ test "gpu: #667 qs_elem_slice5b masked SDPA (bf16, mlx_bf16, mlx_f32, mlx_2pass_
         defer dev.deinit();
         try common.requireRecordedHostFamily(
             dev.info,
-            "gpu_tests.sdpa.test.gpu: #667 qs_elem_slice5b masked SDPA (bf16, mlx_bf16, mlx_f32, mlx_2pass_{1,2}_bf16) bit-exact vs Stock MLX 0.33.0",
+            "src.gpu_tests.sdpa.test.gpu: #667 qs_elem_slice5b masked SDPA (bf16, mlx_bf16, mlx_f32, mlx_2pass_{1,2}_bf16) bit-exact vs Stock MLX 0.33.0",
         );
     }
     const m = quickmlx.mlx;
@@ -2210,7 +2210,7 @@ test "gpu: #1358 masked BF16 NAX SDPA (D=256 bool/bf16 + D=128/96/64) bit-exact 
     defer ctx.deinit();
     try common.requireRecordedHostFamily(
         ctx.dev.info,
-        "gpu_tests.sdpa.test.gpu: #1358 masked BF16 NAX SDPA (D=256 bool/bf16 + D=128/96/64) bit-exact vs Stock MLX 0.33.0",
+        "src.gpu_tests.sdpa.test.gpu: #1358 masked BF16 NAX SDPA (D=256 bool/bf16 + D=128/96/64) bit-exact vs Stock MLX 0.33.0",
     );
     if (!ctx.dev.info.supportsNax()) return error.SkipZigTest;
 
@@ -2807,7 +2807,7 @@ test "gpu: #1395 NAX D=512 steel_attention_dsplit bit-exact vs Stock MLX 0.33.0"
     defer ctx.deinit();
     try common.requireRecordedHostFamily(
         ctx.dev.info,
-        "gpu_tests.sdpa.test.gpu: #1395 NAX D=512 steel_attention_dsplit bit-exact vs Stock MLX 0.33.0",
+        "src.gpu_tests.sdpa.test.gpu: #1395 NAX D=512 steel_attention_dsplit bit-exact vs Stock MLX 0.33.0",
     );
     if (!ctx.dev.info.supportsNax()) return error.SkipZigTest;
 
@@ -3118,7 +3118,7 @@ test "gpu: #1345 gpt-oss 20B D=64 64x8 prefill sinks/window + L1 masked NAX SDPA
     defer ctx.deinit();
     try common.requireRecordedHostFamily(
         ctx.dev.info,
-        "gpu_tests.sdpa.test.gpu: #1345 gpt-oss 20B D=64 64x8 prefill sinks/window + L1 masked NAX SDPA bit-exact vs Stock MLX 0.33.0",
+        "src.gpu_tests.sdpa.test.gpu: #1345 gpt-oss 20B D=64 64x8 prefill sinks/window + L1 masked NAX SDPA bit-exact vs Stock MLX 0.33.0",
     );
     if (!ctx.dev.info.supportsNax()) return error.SkipZigTest;
 
@@ -3264,7 +3264,7 @@ test "gpu: #1369 gated_delta_fused_chunk C=8 (non-NAX) bit-exact vs Stock MLX 0.
     defer ctx.deinit();
     try common.requireRecordedHostFamily(
         ctx.dev.info,
-        "gpu_tests.sdpa.test.gpu: #1369 gated_delta_fused_chunk C=8 (non-NAX) bit-exact vs Stock MLX 0.33.0",
+        "src.gpu_tests.sdpa.test.gpu: #1369 gated_delta_fused_chunk C=8 (non-NAX) bit-exact vs Stock MLX 0.33.0",
     );
 
     const m = quickmlx.mlx;

@@ -36551,7 +36551,7 @@ pub fn mlx_gather_qqmm(out: *mlx_array, a: mlx_array, b: mlx_array, scales: mlx_
 }
 
 /// Test-only harness exposing `ActiveStream`'s open-slot, wait-table, and completion-handler
-/// state machine for unit and TSan tests in `src/slice_a_epoch_tests.zig`.
+/// state machine for unit and TSan tests in `packages/quickmlx/test/slice_a_epoch_tests.zig`.
 pub const slice_a_test = struct {
     pub fn activeErrFrameForTest() bool {
         return tls_err_frame != null;

@@ -10,7 +10,9 @@ pub const rows = [_]Row{
         .id = "TO-1",
         .added_by = "#856",
         .scope = &.{
+            "gpu_tests.zig",
             "src/gpu_tests/",
+            "packages/quickmlx/test/gpu/",
             "packages/qs_test_support/src/gpu_common.zig",
             "src/metal_plugin_e2e_test.zig",
         },
@@ -194,12 +196,12 @@ test "live row TO-1: bans raw operand constructors, aliases, and ad-hoc RNGs in 
         .{ .path = "src/gpu_tests/sample.zig", .name = "mlx_array_new_float", .src = "test \"k\" { _ = m.mlx_array_new_float(1.0); }\n" },
         .{ .path = "src/gpu_tests/sdpa.zig", .name = "mlx_array_new_float32", .src = "test \"k\" { _ = m.mlx_array_new_float32(1.0); }\n" },
         .{ .path = "src/metal_plugin_e2e_test.zig", .name = "mlx_array_new_int", .src = "test \"k\" { _ = m.mlx_array_new_int(1); }\n" },
-        .{ .path = "src/gpu_tests/sample.zig", .name = "mlx_array_new_bool", .src = "test \"k\" { _ = m.mlx_array_new_bool(true); }\n" },
+        .{ .path = "packages/quickmlx/test/gpu/mlx_compat.zig", .name = "mlx_array_new_bool", .src = "test \"k\" { _ = m.mlx_array_new_bool(true); }\n" },
         .{ .path = "src/gpu_tests/sample.zig", .name = "mlx_array_set_data", .src = "test \"k\" { _ = m.mlx_array_set_data(); }\n" },
         .{ .path = "src/gpu_tests/sample.zig", .name = "mlx_array_set_float", .src = "test \"k\" { _ = m.mlx_array_set_float(); }\n" },
         .{ .path = "src/gpu_tests/sample.zig", .name = "mlx_array_set_float32", .src = "test \"k\" { _ = m.mlx_array_set_float32(); }\n" },
         .{ .path = "src/gpu_tests/sample.zig", .name = "mlx_array_set_int", .src = "test \"k\" { _ = m.mlx_array_set_int(); }\n" },
-        .{ .path = "src/gpu_tests/sample.zig", .name = "mlx_array_set_bool", .src = "test \"k\" { _ = m.mlx_array_set_bool(); }\n" },
+        .{ .path = "gpu_tests.zig", .name = "mlx_array_set_bool", .src = "test \"k\" { _ = m.mlx_array_set_bool(); }\n" },
     };
     try std.testing.expectEqual(to.rule.names_only_in_owners.names.len, bad_cases.len);
 
