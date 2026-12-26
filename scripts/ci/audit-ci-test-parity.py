@@ -93,6 +93,7 @@ def resolve_qsyaml_bin(repo: pathlib.Path, zig_bin: str) -> pathlib.Path:
     default_bin = repo / "zig-out" / "bin" / "qsyaml-to-json"
     qsyaml_sources = (
         "packages/qsyaml/src/qsyaml.zig",
+        "packages/qsyaml/src/json.zig",
         "packages/qsyaml/src/json_cli.zig",
         "packages/qsyaml/build.zig",
     )
