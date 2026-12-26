@@ -4,6 +4,9 @@
 const root = @import("../root.zig");
 const Row = root.Row;
 
+const BENCH_COOL_REASON = "qsrv bench's cool gate reads the SoC temperature sensors through IOHIDEventSystem, as the shared harness does";
+const BENCH_COOL_REMOVER = "none: macOS sensor read without sudo";
+
 /// Single deny-by-default table of allowed `std.*` paths outside `packages/fsopen` (`FS-N`, #755).
 /// Longest matching prefix wins. Every `std.*` path not covered here requires a per-site allow row
 /// (callee-only unless `allow_type = true`). Classified against pinned Zig 0.17.1 `lib/std/`.
@@ -898,11 +901,11 @@ pub const rows = [_]Row{
                 .remover = "none: build.zig configure-time adapter presence guard",
             },
             .{
-                .site = .{ .path = "packages/quickserve/build.zig", .decl = "createMlxServeTextModule" },
-                .name = "statFile",
-                .count = 1,
-                .reason = "configure-time presence check for qpk-materialized mlx_serve_text vendor adapter in build.zig",
-                .remover = "none: build.zig configure-time adapter presence guard",
+                .site = .{ .path = "packages/quicktok/build.zig", .decl = "createMlxServeTextModule" },
+                .name = "readFileAlloc",
+                .count = 2,
+                .reason = "configure-time lockfile stamp comparison for qpk-materialized mlx_serve_text vendor adapter in build.zig",
+                .remover = "none: build.zig configure-time adapter freshness guard",
             },
         },
         .include_tests = false,
@@ -1029,6 +1032,27 @@ pub const rows = [_]Row{
             .{ .path = "packages/fsopen/src/fsopen.zig" },
         },
         .allow = &.{
+            .{
+                .site = .{ .path = "packages/quickserve/src/bench.zig", .decl = "writeRecord" },
+                .name = "output",
+                .count = 1,
+                .reason = "qsrv bench writes its run record to the explicit --json output file",
+                .remover = "none: audited output source",
+            },
+            .{
+                .site = .{ .path = "packages/quickserve/src/bench.zig", .decl = "makeRunDir" },
+                .name = "output",
+                .count = 1,
+                .reason = "qsrv bench makes each run's folder (its server's HOME) below the explicit --runs output folder",
+                .remover = "none: audited output source",
+            },
+            .{
+                .site = .{ .path = "packages/quickserve/src/bench.zig", .decl = "writeRunFile" },
+                .name = "output",
+                .count = 1,
+                .reason = "qsrv bench keeps each run's server log and memory timeline in its run folder below --runs",
+                .remover = "none: audited output source",
+            },
             .{
                 .site = .{ .path = "packages/quickdevice/src/main.zig", .decl = "cmdDeclare" },
                 .name = "output",
@@ -1299,7 +1323,7 @@ pub const rows = [_]Row{
                 .site = .{ .path = "packages/quickserve/src/bench.zig", .decl = "loadWorkloads" },
                 .name = "typed",
                 .count = 1,
-                .reason = "CLI --workloads directory anchor for qsrv bench",
+                .reason = "CLI --prompts directory anchor for qsrv bench",
                 .remover = "none: audited typed source",
             },
             .{
@@ -2453,45 +2477,6 @@ pub const rows = [_]Row{
                 .remover = "none: build.zig build graph",
             },
             .{
-                .site = .{ .path = "packages/quickserve/build.zig", .decl = "createMlxServeTextModule" },
-                .name = "std.Build",
-                .count = 1,
-                .allow_type = true,
-                .reason = "Zig build script type signature",
-                .remover = "none: build.zig build graph",
-            },
-            .{
-                .site = .{ .path = "packages/quickserve/build.zig", .decl = "createMlxServeTextModule" },
-                .name = "std.Build.ResolvedTarget",
-                .count = 1,
-                .allow_type = true,
-                .reason = "Zig build script type signature",
-                .remover = "none: build.zig build graph",
-            },
-            .{
-                .site = .{ .path = "packages/quickserve/build.zig", .decl = "createMlxServeTextModule" },
-                .name = "std.Build.Module",
-                .count = 1,
-                .allow_type = true,
-                .reason = "Zig build script type signature",
-                .remover = "none: build.zig build graph",
-            },
-            .{
-                .site = .{ .path = "packages/quickserve/build.zig", .decl = "createMlxServeTextModule" },
-                .name = "std.Build.LazyPath",
-                .count = 1,
-                .allow_type = true,
-                .reason = "Zig build script type signature",
-                .remover = "none: build.zig build graph",
-            },
-            .{
-                .site = .{ .path = "packages/quickserve/build.zig", .decl = "createMlxServeTextModule" },
-                .name = "std.Io.Dir.accessAbsolute",
-                .count = 1,
-                .reason = "configure-time presence check for absolute -Dquicktok-mlx-serve-dir path in build.zig",
-                .remover = "none: build.zig configure-time adapter presence guard",
-            },
-            .{
                 .site = .{ .path = "packages/quickserve/src/diag.zig", .decl = "readFootprint" },
                 .name = "std.c.getpid",
                 .count = 1,
@@ -2520,6 +2505,104 @@ pub const rows = [_]Row{
                 .count = 1,
                 .allow_type = true,
                 .reason = "quickserve HTTP server TCP listener and stream transport",
+                .remover = "none: network socket transport",
+            },
+            .{
+                .site = .{ .path = "packages/quickserve/src/main.zig", .decl = "main" },
+                .name = "std.process.executablePathAlloc",
+                .count = 1,
+                .reason = "qsrv bench starts each run's server child from this same qsrv executable",
+                .remover = "none: child process lifecycle",
+            },
+            .{
+                .site = .{ .path = "packages/quickserve/src/bench_run.zig", .decl = "healthOk" },
+                .name = "std.Io.net.IpAddress",
+                .count = 1,
+                .allow_type = true,
+                .reason = "qsrv bench polls its own server child's /health on loopback (the harness's ready rule)",
+                .remover = "none: network socket transport",
+            },
+            .{
+                .site = .{ .path = "packages/quickserve/src/bench_run.zig", .decl = "sendChat" },
+                .name = "std.Io.net.IpAddress",
+                .count = 1,
+                .allow_type = true,
+                .reason = "qsrv bench sends the measured request to its own server child on loopback",
+                .remover = "none: network socket transport",
+            },
+            .{
+                .site = .{ .path = "packages/quickserve/src/bench_run.zig", .decl = "drainPipe" },
+                .name = "std.Io.File",
+                .count = 1,
+                .allow_type = true,
+                .reason = "qsrv bench reads its server child's stderr pipe (no file path)",
+                .remover = "none: child process pipe",
+            },
+            .{
+                .site = .{ .path = "packages/quickserve/src/bench_run.zig", .decl = "finishRun" },
+                .name = "std.posix.kill",
+                .count = 2,
+                .reason = "qsrv bench stops its own server child with SIGTERM so the server drains and logs its request line, and SIGKILL after 60 s as run1 does",
+                .remover = "none: child process lifecycle",
+            },
+            .{
+                .site = .{ .path = "packages/quickserve/src/bench_run.zig", .decl = "Guard.run" },
+                .name = "std.posix.kill",
+                .count = 1,
+                .reason = "qsrv bench's memory guard stops its own server child with SIGTERM past the limit (the harness's GUARD_GIB)",
+                .remover = "none: child process lifecycle",
+            },
+            .{
+                .site = .{ .path = "packages/quickserve/src/bench_run.zig", .decl = "Watchdog" },
+                .name = "std.Io.net.Stream",
+                .count = 2,
+                .allow_type = true,
+                .reason = "qsrv bench's watchdog shuts down its own loopback socket to its server child at the deadline",
+                .remover = "none: network socket transport",
+            },
+            .{
+                .site = .{ .path = "packages/quickserve/src/bench_run.zig", .decl = "runOne" },
+                .name = "std.Io.File",
+                .count = 1,
+                .allow_type = true,
+                .reason = "qsrv bench hands its server child's two log pipes to the drain threads (no file path)",
+                .remover = "none: child process pipe",
+            },
+            .{
+                .site = .{ .path = "packages/quickserve/src/bench_run.zig", .decl = "runOne" },
+                .name = "std.c.getpid",
+                .count = 1,
+                .reason = "qsrv bench's empty-box wait leaves its own process out of the qsrv processes it counts",
+                .remover = "none: process identity",
+            },
+            .{
+                .site = .{ .path = "packages/quickserve/src/bench_box.zig", .decl = "othersRunning" },
+                .name = "std.c.getuid",
+                .count = 1,
+                .reason = "qsrv bench's empty-box wait counts this user's servers (the harness's pgrep -u)",
+                .remover = "none: process identity",
+            },
+            .{
+                .site = .{ .path = "packages/quickserve/src/bench_tests.zig", .decl = "Stub" },
+                .name = "std.Io.net.Server",
+                .count = 1,
+                .allow_type = true,
+                .reason = "test: the loopback stub server that stands in for a qsrv child's HTTP side",
+                .remover = "none: network socket transport",
+            },
+            .{
+                .site = .{ .path = "packages/quickserve/src/bench_tests.zig", .decl = "stubRun" },
+                .name = "std.Io.net.IpAddress",
+                .count = 2,
+                .allow_type = true,
+                .reason = "test: the loopback stub server that stands in for a qsrv child's HTTP side",
+                .remover = "none: network socket transport",
+            },
+            .{
+                .site = .{ .path = "packages/quickserve/src/bench_tests.zig", .decl = "stubRun" },
+                .name = "std.Io.net.IpAddress.connect",
+                .count = 1,
+                .reason = "test: one loopback connection that ends the stub server's wait",
                 .remover = "none: network socket transport",
             },
             .{
@@ -2689,6 +2772,13 @@ pub const rows = [_]Row{
                 .remover = "none: build.zig configure-time adapter presence guard",
             },
             .{
+                .site = .{ .path = "packages/quicktok/build.zig", .decl = "createMlxServeTextModule" },
+                .name = "std.Io.Dir.cwd",
+                .count = 1,
+                .reason = "configure-time lockfile stamp read for absolute -Dquicktok-mlx-serve-dir path in build.zig",
+                .remover = "none: build.zig configure-time adapter freshness guard",
+            },
+            .{
                 .site = .{ .path = "src/abi_facts_tests.zig", .decl = "collectManifests" },
                 .name = "std.Io.Dir",
                 .count = 1,
@@ -2787,14 +2877,14 @@ pub const rows = [_]Row{
                 .remover = "none: test-only helper",
             },
             .{
-                .site = .{ .path = "src/test_operands.zig", .decl = "Case.dimsAllow" },
+                .site = .{ .path = "packages/qs_test_support/src/test_operands.zig", .decl = "Case.dimsAllow" },
                 .name = "@TypeOf",
                 .count = 1,
                 .reason = "comptime named-dim reflection over caller anonymous dim struct (non-Io)",
                 .remover = "none: test-only named-dim owner reflection",
             },
             .{
-                .site = .{ .path = "src/test_operands.zig", .decl = "LayoutSpec.fromContract" },
+                .site = .{ .path = "packages/qs_test_support/src/test_operands.zig", .decl = "LayoutSpec.fromContract" },
                 .name = "@TypeOf",
                 .count = 2,
                 .reason = "comptime op_contract ArgType/RouteType reflection (non-Io)",
@@ -2852,6 +2942,21 @@ pub const rows = [_]Row{
             .{ .path = "packages/fsopen/src/fsopen.zig" },
         },
         .allow = &.{
+            .{ .site = .{ .path = "packages/quickserve/src/bench_cool.zig", .decl = "CFStringCreateWithCString" }, .name = "CFStringCreateWithCString", .count = 1, .reason = BENCH_COOL_REASON, .remover = BENCH_COOL_REMOVER },
+            .{ .site = .{ .path = "packages/quickserve/src/bench_cool.zig", .decl = "CFNumberCreate" }, .name = "CFNumberCreate", .count = 1, .reason = BENCH_COOL_REASON, .remover = BENCH_COOL_REMOVER },
+            .{ .site = .{ .path = "packages/quickserve/src/bench_cool.zig", .decl = "CFDictionarySetValue" }, .name = "CFDictionarySetValue", .count = 1, .reason = BENCH_COOL_REASON, .remover = BENCH_COOL_REMOVER },
+            .{ .site = .{ .path = "packages/quickserve/src/bench_cool.zig", .decl = "CFArrayGetCount" }, .name = "CFArrayGetCount", .count = 1, .reason = BENCH_COOL_REASON, .remover = BENCH_COOL_REMOVER },
+            .{ .site = .{ .path = "packages/quickserve/src/bench_cool.zig", .decl = "CFArrayGetValueAtIndex" }, .name = "CFArrayGetValueAtIndex", .count = 1, .reason = BENCH_COOL_REASON, .remover = BENCH_COOL_REMOVER },
+            .{ .site = .{ .path = "packages/quickserve/src/bench_cool.zig", .decl = "CFStringGetCString" }, .name = "CFStringGetCString", .count = 1, .reason = BENCH_COOL_REASON, .remover = BENCH_COOL_REMOVER },
+            .{ .site = .{ .path = "packages/quickserve/src/bench_cool.zig", .decl = "CFRelease" }, .name = "CFRelease", .count = 1, .reason = BENCH_COOL_REASON, .remover = BENCH_COOL_REMOVER },
+            .{ .site = .{ .path = "packages/quickserve/src/bench_cool.zig", .decl = "IOServiceMatching" }, .name = "IOServiceMatching", .count = 1, .reason = BENCH_COOL_REASON, .remover = BENCH_COOL_REMOVER },
+            .{ .site = .{ .path = "packages/quickserve/src/bench_cool.zig", .decl = "CFDictionaryRemoveAllValues" }, .name = "CFDictionaryRemoveAllValues", .count = 1, .reason = BENCH_COOL_REASON, .remover = BENCH_COOL_REMOVER },
+            .{ .site = .{ .path = "packages/quickserve/src/bench_cool.zig", .decl = "IOHIDEventSystemClientCreate" }, .name = "IOHIDEventSystemClientCreate", .count = 1, .reason = BENCH_COOL_REASON, .remover = BENCH_COOL_REMOVER },
+            .{ .site = .{ .path = "packages/quickserve/src/bench_cool.zig", .decl = "IOHIDEventSystemClientSetMatching" }, .name = "IOHIDEventSystemClientSetMatching", .count = 1, .reason = BENCH_COOL_REASON, .remover = BENCH_COOL_REMOVER },
+            .{ .site = .{ .path = "packages/quickserve/src/bench_cool.zig", .decl = "IOHIDEventSystemClientCopyServices" }, .name = "IOHIDEventSystemClientCopyServices", .count = 1, .reason = BENCH_COOL_REASON, .remover = BENCH_COOL_REMOVER },
+            .{ .site = .{ .path = "packages/quickserve/src/bench_cool.zig", .decl = "IOHIDServiceClientCopyProperty" }, .name = "IOHIDServiceClientCopyProperty", .count = 1, .reason = BENCH_COOL_REASON, .remover = BENCH_COOL_REMOVER },
+            .{ .site = .{ .path = "packages/quickserve/src/bench_cool.zig", .decl = "IOHIDServiceClientCopyEvent" }, .name = "IOHIDServiceClientCopyEvent", .count = 1, .reason = BENCH_COOL_REASON, .remover = BENCH_COOL_REMOVER },
+            .{ .site = .{ .path = "packages/quickserve/src/bench_cool.zig", .decl = "IOHIDEventGetFloatValue" }, .name = "IOHIDEventGetFloatValue", .count = 1, .reason = BENCH_COOL_REASON, .remover = BENCH_COOL_REMOVER },
             .{
                 .site = .{ .path = "src/mlx_compat/compile_groups_test.zig", .decl = "mlx_oracle_primitive" },
                 .name = "mlx_oracle_primitive",
@@ -2865,6 +2970,13 @@ pub const rows = [_]Row{
                 .count = 1,
                 .reason = "test-only C entry point of MLX's own compile passes, built into the same test",
                 .remover = "none: test file top-level extern decl",
+            },
+            .{
+                .site = .{ .path = "scripts/ci/gpu_test_runner.zig", .decl = "qs_gpu_test_before_each" },
+                .name = "qs_gpu_test_before_each",
+                .count = 1,
+                .reason = "a test runner is the root module and cannot import the tests, which export this hook",
+                .remover = "none: test runner top-level extern decl",
             },
             .{
                 .site = .{ .path = "src/device.zig", .decl = "darwin_qos.pthread_self" },
@@ -3173,12 +3285,13 @@ test "FS-1, FS-2, FS-D: live table invariants and FS-1 red/green fixtures" {
     // scattered libm allow rows consolidated into single host_libm.zig owner row, #1484;
     // +1 Darwin pthread_set_qos_class_self_np for #1477 QOS_CLASS_UTILITY pre-warm worker;
     // +4 Darwin pthread QoS override externs in PipelineCache for single-flight bg->fg promotion;
-    // mlx_oracle_{primitive,plan} are the entry points of the mx.compile grouping test, #1351).
+    // mlx_oracle_{primitive,plan} are the entry points of the mx.compile grouping test, #1351;
+    // +1 qs_gpu_test_before_each, the hook of the GPU test runner).
     try std.testing.expectEqual(@as(usize, 1), fsn5_live.scope.len);
     try std.testing.expectEqualStrings("", fsn5_live.scope[0]);
     try std.testing.expect(!fsn5_live.include_tests);
     try std.testing.expectEqual(@as(usize, 6), fsn5_live.rule.extern_gate.owner_rows.len);
-    try std.testing.expectEqual(@as(usize, 25), fsn5_live.allow.len);
+    try std.testing.expectEqual(@as(usize, 41), fsn5_live.allow.len);
     var fsn5_follow_up_count: usize = 0;
     for (fsn5_live.allow) |al| {
         try std.testing.expect(al.name != null and al.name.?.len > 0);

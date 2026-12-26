@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Single test-only owner for GPU kernel test operands, seeding, layouts, and checks (`qs_test_operands`).
+//! Single test-only owner for GPU kernel test operands, seeding, layouts, and checks (`qs_test_support.test_operands`).
 //!
-//! Built ONLY into test artifacts (`test-operands-test`, `quicksilver-gpu-test`);
+//! Built ONLY into test artifacts (`qs-test-support-test`, `quicksilver-gpu-test`);
 //! never imported by `src/root.zig` or served builds.
 //!
 //! Design invariants (PD1–PD3):

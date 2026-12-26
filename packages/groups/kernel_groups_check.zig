@@ -625,59 +625,11 @@ pub fn resolveKernelHeaderPackage(
     return resolveHeaderPrefixPackage(packages, prefix);
 }
 
-const TokenSpan = struct {
-    start: u32,
-    end: u32,
-};
-
-fn inSpans(spans: []const TokenSpan, tok: u32) bool {
-    for (spans) |sp| {
-        if (tok >= sp.start and tok <= sp.end) return true;
-    }
-    return false;
-}
-
 fn isKernelHeaderLiteral(s: []const u8) bool {
     return std.mem.endsWith(u8, s, ".qk.hpp") or std.mem.endsWith(u8, s, ".qkh.hpp");
 }
 
-const ParsedZig = struct {
-    src_z: [:0]u8,
-    tree: std.zig.Ast,
-
-    fn parse(a: std.mem.Allocator, bytes: []const u8) !ParsedZig {
-        const src_z = try a.allocSentinel(u8, bytes.len, 0);
-        errdefer a.free(src_z);
-        @memcpy(src_z, bytes);
-        var tree = try std.zig.Ast.parse(a, src_z, .{ .mode = .zig });
-        errdefer tree.deinit(a);
-        if (tree.errors.len != 0) return error.InvalidZigSource;
-        return .{ .src_z = src_z, .tree = tree };
-    }
-
-    fn deinit(self: *ParsedZig, a: std.mem.Allocator) void {
-        self.tree.deinit(a);
-        a.free(self.src_z);
-    }
-};
-
-/// Match `@import("...")` starting at token index `ti` and return the parsed module string
-/// (caller frees), or `null` if `ti` does not start an `@import` literal call.
-fn matchImportToken(a: std.mem.Allocator, tree: *const std.zig.Ast, ti: usize) !?[]u8 {
-    const n_toks = tree.tokens.len;
-    const tok: u32 = @intCast(ti);
-    if (tree.tokenTag(tok) == .builtin and std.mem.eql(u8, tree.tokenSlice(tok), "@import") and
-        ti + 3 < n_toks and
-        tree.tokenTag(tok + 1) == .l_paren and
-        tree.tokenTag(tok + 2) == .string_literal and
-        (tree.tokenTag(tok + 3) == .r_paren or
-            (ti + 4 < n_toks and tree.tokenTag(tok + 3) == .comma and tree.tokenTag(tok + 4) == .r_paren)))
-    {
-        const raw = tree.tokenSlice(tok + 2);
-        return std.zig.string_literal.parseAlloc(a, raw) catch return error.InvalidZigSource;
-    }
-    return null;
-}
+const ParsedZig = pkg_deps.ParsedZig;
 
 /// Scan a Zig source file using `std.zig.Ast` for `@import("...")`, `.cpp_header = "..."`,
 /// and non-test `"<prefix>/*.qk[h].hpp"` kernel header literals.
@@ -695,44 +647,20 @@ pub fn scanZigSource(
     defer parsed.deinit(a);
     const tree = &parsed.tree;
 
-    var test_spans: std.ArrayListUnmanaged(TokenSpan) = .empty;
-    defer test_spans.deinit(a);
-
     const n_toks = tree.tokens.len;
-
-    // Locate `test { ... }` spans.
-    {
-        var ti: usize = 0;
-        while (ti < n_toks) : (ti += 1) {
-            const tok: u32 = @intCast(ti);
-            if (tree.tokenTag(tok) != .keyword_test) continue;
-            var j: usize = ti + 1;
-            while (j < n_toks and tree.tokenTag(@intCast(j)) != .l_brace) : (j += 1) {}
-            if (j >= n_toks) break;
-            var depth: usize = 1;
-            j += 1;
-            while (j < n_toks and depth > 0) : (j += 1) {
-                const jt = tree.tokenTag(@intCast(j));
-                if (jt == .l_brace) depth += 1 else if (jt == .r_brace) depth -= 1;
-            }
-            const end_tok: u32 = @intCast(if (j > 0) j - 1 else ti);
-            try test_spans.append(a, .{ .start = tok, .end = end_tok });
-            ti = end_tok;
-        }
-    }
 
     var ti: usize = 0;
     while (ti < n_toks) : (ti += 1) {
         const tok: u32 = @intCast(ti);
         const ttag = tree.tokenTag(tok);
-        if (try matchImportToken(a, tree, ti)) |mod_name| {
+        if (try parsed.importAt(a, ti)) |mod_name| {
             defer a.free(mod_name);
             switch (resolveZigImportPackage(packages, kernel_groups, pkg.dir_name, mod_name, allowlist, hits)) {
                 .ignore => {},
                 // Match package_deps_check A1's asymmetric test-ness rule: unknown imports still
                 // fail closed inside `test { ... }`, while known test-only leaves without a
                 // quickpack.yaml (e.g. `qsgate` for EP-1-groups) do not require a manifest dep.
-                .package => |target_pkg| if (!inSpans(test_spans.items, tok)) {
+                .package => |target_pkg| if (!parsed.inTest(ti)) {
                     try pkg.addRef(a, target_pkg, .zig_import, rel_file, mod_name);
                 },
                 .unknown => {
@@ -771,7 +699,7 @@ pub fn scanZigSource(
             ti += 3;
             continue;
         }
-        if (ttag == .string_literal and !inSpans(test_spans.items, tok)) {
+        if (ttag == .string_literal and !parsed.inTest(ti)) {
             const raw = tree.tokenSlice(tok);
             const lit = std.zig.string_literal.parseAlloc(a, raw) catch continue;
             defer a.free(lit);
@@ -810,7 +738,7 @@ pub fn scanZigSource(
 }
 
 /// Scan a non-package group's Zig source strictly to track `OWNED_AUX_MODULES` liveness
-/// (shares `ParsedZig` + `matchImportToken` and fails closed on parse error).
+/// (shares `ParsedZig` + `importAt` and fails closed on parse error).
 fn scanNonPackageZigAuxLiveness(
     a: std.mem.Allocator,
     bytes: []const u8,
@@ -824,7 +752,7 @@ fn scanNonPackageZigAuxLiveness(
     const n_toks = tree.tokens.len;
     var ti: usize = 0;
     while (ti < n_toks) : (ti += 1) {
-        if (try matchImportToken(a, tree, ti)) |mod_name| {
+        if (try parsed.importAt(a, ti)) |mod_name| {
             defer a.free(mod_name);
             for (allowlist.owned_aux_modules, 0..) |aux, idx| {
                 if (std.mem.eql(u8, mod_name, aux.mod)) {
@@ -2706,7 +2634,7 @@ fn buildRuntimeMetalUnitSpecs(a: std.mem.Allocator) ![]MetalUnitSpec {
 
 fn usage() noreturn {
     std.debug.print(
-        "usage: kernel-groups-check --repo <repo_root> --gen-dev <gen_dev_dir> [--imports <imports.tsv>] [--zig <zig_exe>] [--group <name> <u1,u2,...>]...\n",
+        "usage: kernel-groups-check --repo <repo_root> --gen-dev <gen_dev_dir> [--imports <imports.tsv>] [--zig <zig_exe>] [--root-steps <file>] [--group <name> <u1,u2,...>]...\n",
         .{},
     );
     std.process.exit(2);
@@ -2724,6 +2652,7 @@ pub fn main(init: std.process.Init) !void {
     var imports_path: ?[]const u8 = null;
     var zig_exe_path: ?[]const u8 = null;
     var zig_cache_path: ?[]const u8 = null;
+    var root_steps_path: ?[]const u8 = null;
     var groups: std.ArrayList(GroupUnitList) = .empty;
     defer {
         for (groups.items) |g| a.free(g.units);
@@ -2759,6 +2688,10 @@ pub fn main(init: std.process.Init) !void {
         } else if (std.mem.eql(u8, args[i], "--zig-cache")) {
             if (i + 1 >= args.len) usage();
             zig_cache_path = args[i + 1];
+            i += 2;
+        } else if (std.mem.eql(u8, args[i], "--root-steps")) {
+            if (i + 1 >= args.len) usage();
+            root_steps_path = args[i + 1];
             i += 2;
         } else if (std.mem.eql(u8, args[i], "--group")) {
             if (i + 2 >= args.len) usage();
@@ -2826,6 +2759,11 @@ pub fn main(init: std.process.Init) !void {
     };
 
     if (imports_bytes_opt) |ibytes| {
+        const root_steps: ?[]u8 = if (root_steps_path) |p|
+            try fsopen.readAlloc(a, fsopen.CWD, p, .{ .source = .project, .max_bytes = 1024 * 1024 })
+        else
+            null;
+        defer if (root_steps) |b| a.free(b);
         var extra_refs: std.ArrayListUnmanaged(pkg_deps.GroupExtraRef) = .empty;
         defer extra_refs.deinit(a);
         var owned_strs: std.ArrayListUnmanaged([]u8) = .empty;
@@ -2840,10 +2778,12 @@ pub fn main(init: std.process.Init) !void {
         for (groups.items) |g| try tabled_dirs.append(a, g.group);
 
         pkg_deps.checkRepoPackageDeps(a, init.io, repo_dir.fd, ibytes, .{
+            .import_map = if (import_map_opt) |*im| im else null,
             .extra_used_refs = extra_refs.items,
             .tabled_group_dirs = tabled_dirs.items,
             .zig_exe = zig_exe_path,
             .zig_cache_dir = zig_cache_path,
+            .root_steps = root_steps,
             .repo_abs_path = repo_abs_path orelse rpath,
         }) catch |err| {
             std.debug.print("[package-deps-check] FAILED: {s}\n", .{@errorName(err)});

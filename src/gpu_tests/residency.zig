@@ -3,10 +3,10 @@
 
 const std = @import("std");
 const qs = @import("quicksilver");
-const test_operands = @import("qs_test_operands");
+const test_operands = @import("qs_test_support").test_operands;
 const fsopen = @import("fsopen");
 const quickweights = @import("quickweights");
-const common = @import("common.zig");
+const common = @import("qs_test_support").gpu_common;
 const requireResidencySets = common.requireResidencySets;
 
 /// Fail-closed residency membership assertion (#392, #528):
@@ -1906,14 +1906,6 @@ test "gpu: managed_payload residency is lazy on CPU use and registers > 8 GiB on
 test "gpu: custom_kernel declared write_in_mask enforces immutable-storage and QUICKSILVER_STRICT_COW guards (#813)" {
     const m = qs.mlx;
     const gs = m.gpuStream();
-    {
-        var clear_eb: [256]u8 = undefined;
-        _ = m.takeError(&clear_eb);
-    }
-    defer {
-        var eb: [256]u8 = undefined;
-        _ = m.takeError(&eb);
-    }
     defer m.shutdown();
     defer qs.types.setStrictCowForCustomWrites(null);
 

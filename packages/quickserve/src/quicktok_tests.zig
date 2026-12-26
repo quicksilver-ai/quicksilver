@@ -676,8 +676,10 @@ const ThinkEngineState = struct {
     finish_reason: qe.Reason = .stop,
     finish_details: ?[]const u8 = null,
     caps_tool_gate: bool = false,
+    caps_prefix_cache: bool = false,
     mu: std.Io.Mutex = .init,
     last_prompt: ?[]u32 = null,
+    last_history_len: u32 = 0,
     saw_tool_gate: bool = false,
     last_tool_gate_opener: ?[]u32 = null,
     last_tool_gate_think_end: u32 = qe.no_token,
@@ -699,7 +701,7 @@ fn thinkOpen(_: *const qe.Open, info: *qe.Info, out: *qe.Verdict) callconv(.c) ?
     info.* = .{
         .name = qe.encodeStrTrunc(qe.MAX_INFO_NAME_BYTES, "qwen4-test"),
         .version = qe.encodeStrTrunc(qe.MAX_INFO_VERSION_BYTES, "0.1"),
-        .caps = .{ .logprobs = true, .tool_gate = st.caps_tool_gate },
+        .caps = .{ .logprobs = true, .tool_gate = st.caps_tool_gate, .prefix_cache = st.caps_prefix_cache },
         .threading = .own_thread,
         .context_window = 512,
         .max_concurrent = 4,
@@ -722,6 +724,7 @@ fn thinkSubmit(e: *anyopaque, id: u64, req: *const qe.Request, sink: qe.Sink) ca
     st.mu.lockUncancelable(st.io);
     if (st.last_prompt) |prev| st.gpa.free(prev);
     st.last_prompt = st.gpa.dupe(u32, prompt) catch null;
+    st.last_history_len = req.cache.history_len;
     if (st.last_tool_gate_opener) |prev| st.gpa.free(prev);
     st.last_tool_gate_opener = null;
     st.last_tool_gate_think_end = qe.no_token;
@@ -1199,35 +1202,6 @@ test "quickserve+quicktok: #1163 reasoning_content split on special </think> tok
             try std.testing.expectEqual(@as(usize, 1), std.mem.count(u32, prompt, &.{3}));
             try std.testing.expectEqual(@as(usize, 1), std.mem.count(u32, prompt, &.{4}));
         }
-    }
-
-    // 9. `bench.runBench` uses the same splitter and hashes `sha256(reasoning + "\x00" + content)`.
-    {
-        const bench_batch = [_]u32{ 10, 5, 6, 10, 4, 11, 7, 8, 9 };
-        const one = [_][]const u32{&bench_batch};
-        st.emit_batches = &one;
-
-        const body_json =
-            \\{"model":"qwen4-test","messages":[{"role":"user","content":"Hi"}],"temperature":0}
-        ;
-        var item: qs.bench.WorkloadItem = .{
-            .filename = try gpa.dupe(u8, "p01.json"),
-            .prompt_id = try gpa.dupe(u8, "p01"),
-            .body = try gpa.dupe(u8, body_json),
-            .body_sha256 = @splat('0'),
-        };
-        defer item.deinit(gpa);
-        const wset: qs.bench.WorkloadSet = .{ .items = (&item)[0..1] };
-
-        var bdiag: qs.bench.LoadDiagnostic = .{};
-        var report = try qs.bench.runBench(io, gpa, &host, &tok, &chat_tpl, &wset, .{
-            .warmup = .none,
-            .diag_sink = &quiet_sink,
-        }, &bdiag);
-        defer report.deinit(gpa);
-
-        const want_hash = qs.bench.outputTextSha256Hex("plan first", "Paris is nice");
-        try std.testing.expectEqualStrings(&want_hash, &report.rows[0].text_sha256);
     }
 
     // 10. Model opens `<think>` itself when prompt did NOT open thinking (plain template):
@@ -2290,6 +2264,138 @@ fn collectToolChatSse(gpa: Allocator, sse_body: []const u8) !CollectedToolSse {
     };
 }
 
+const HistoryServer = struct {
+    st: ThinkEngineState,
+    qt_tok: qt.Tokenizer,
+    qt_tpl: qt.Template,
+    host: qs.EngineHost,
+    tok: qs.Tokenizer,
+    chat_tpl: qs.ChatTemplate,
+    quiet_sink: qs.diag.LogSink,
+    srv: qs.HttpServer,
+    thread: std.Thread,
+
+    /// The test starts `thread` itself.
+    fn open(self: *HistoryServer, gpa: Allocator, io: std.Io, template: []const u8, prefix_cache: bool) !void {
+        self.qt_tok = try qt.Tokenizer.openJsonBytes(io, gpa, TOOL_CALLS_TOKENIZER_JSON);
+        errdefer self.qt_tok.deinit();
+        self.qt_tpl = try qt.Template.open(gpa, template, null);
+        errdefer self.qt_tpl.deinit();
+        // </think> then "H"
+        self.st = .{ .gpa = gpa, .io = io, .emit_batches = &.{&.{ 4, 48 }}, .caps_prefix_cache = prefix_cache };
+        g_think_state = &self.st;
+        errdefer g_think_state = null;
+        self.host = try qs.EngineHost.open(gpa, &think_engine_table, .{ .model_dir = "m", .served_model_name = "qwen4-test" }, 1700000000, null);
+        errdefer self.host.close();
+        self.tok = qs.Tokenizer.initQuicktok(&self.qt_tok);
+        errdefer self.tok.deinit();
+        self.chat_tpl = qs.ChatTemplate.initQuicktok(&self.qt_tpl, null);
+        self.quiet_sink = qs.diag.LogSink.discard();
+        self.srv = try qs.HttpServer.bind(gpa, io, &self.host, &self.tok, .{
+            .host = "127.0.0.1",
+            .port = 0,
+            .chat_template = .{ .available = &self.chat_tpl },
+            .diag_sink = &self.quiet_sink,
+        });
+    }
+
+    fn stop(self: *HistoryServer) void {
+        self.srv.stop();
+        self.thread.join();
+        self.srv.deinit();
+        self.tok.deinit();
+        self.host.close();
+        g_think_state = null;
+        self.st.deinit();
+        self.qt_tpl.deinit();
+        self.qt_tok.deinit();
+    }
+
+    const Seen = struct { prompt: []u32, history_len: u32 };
+
+    /// Posts `body` and returns what the engine received. The caller frees `prompt`.
+    fn post(self: *HistoryServer, path: []const u8, body: []const u8) !Seen {
+        var r = try postJson(self.st.gpa, self.st.io, self.srv.boundPort(), path, body);
+        defer r.deinit(self.st.gpa);
+        try std.testing.expectEqual(@as(u16, 200), r.status);
+        self.st.mu.lockUncancelable(self.st.io);
+        defer self.st.mu.unlock(self.st.io);
+        return .{
+            .prompt = try self.st.gpa.dupe(u32, self.st.last_prompt orelse return error.TestUnexpectedResult),
+            .history_len = self.st.last_history_len,
+        };
+    }
+};
+
+test "quickserve+quicktok: chat sends the part of the prompt that the next turn repeats as history_len" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    // The generation prompt opens <think>. The next turn shows the reply without its thinking.
+    var s: HistoryServer = undefined;
+    try s.open(gpa, io, QWEN_XML_TOOL_TEMPLATE, true);
+    s.thread = try std.Thread.spawn(.{}, qs.HttpServer.serve, .{&s.srv});
+    defer s.stop();
+
+    const tools = ",\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"get\",\"parameters\":{\"type\":\"object\"}}}]";
+    // <|im_start|> a s s i s t a n t \n <think> (`{%- endif` removes the last \n)
+    const generation_prompt_tokens = 12;
+
+    for ([_][]const u8{ "", tools }) |extra| {
+        const b1 = try std.fmt.allocPrint(gpa, "{{\"model\":\"qwen4-test\",\"messages\":[{{\"role\":\"user\",\"content\":\"Hi\"}}]{s}}}", .{extra});
+        defer gpa.free(b1);
+        const t1 = try s.post("/v1/chat/completions", b1);
+        defer gpa.free(t1.prompt);
+        try std.testing.expectEqual(t1.prompt.len - generation_prompt_tokens, t1.history_len);
+
+        const b2 = try std.fmt.allocPrint(gpa, "{{\"model\":\"qwen4-test\",\"messages\":[{{\"role\":\"user\",\"content\":\"Hi\"}}," ++
+            "{{\"role\":\"assistant\",\"reasoning_content\":\"hm\",\"content\":\"H\"}},{{\"role\":\"user\",\"content\":\"more\"}}]{s}}}", .{extra});
+        defer gpa.free(b2);
+        const t2 = try s.post("/v1/chat/completions", b2);
+        defer gpa.free(t2.prompt);
+        try std.testing.expect(std.mem.startsWith(u32, t2.prompt, t1.prompt[0..t1.history_len]));
+        // The whole first prompt is not repeated: the thinking is gone.
+        try std.testing.expect(!std.mem.startsWith(u32, t2.prompt, t1.prompt));
+        try std.testing.expectEqual(t2.prompt.len - generation_prompt_tokens, t2.history_len);
+    }
+
+    // The client turned the generation prompt off, so there is no second text to compare with.
+    const off = try s.post("/v1/chat/completions", "{\"model\":\"qwen4-test\",\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}],\"add_generation_prompt\":false}");
+    defer gpa.free(off.prompt);
+    try std.testing.expectEqual(@as(u32, 0), off.history_len);
+
+    const plain = try s.post("/v1/completions", "{\"model\":\"qwen4-test\",\"prompt\":\"Hi\"}");
+    defer gpa.free(plain.prompt);
+    try std.testing.expectEqual(@as(u32, 0), plain.history_len);
+}
+
+test "quickserve+quicktok: history_len stays 0 when the template or the engine gives no shared start" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const body = "{\"model\":\"qwen4-test\",\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}]}";
+
+    const cases = [_]struct { template: []const u8, prefix_cache: bool }{
+        // The two texts differ before the last message.
+        .{ .template = "{% if add_generation_prompt %}A{% else %}B{% endif %}" ++ QWEN_XML_TOOL_TEMPLATE, .prefix_cache = true },
+        // The template refuses to run without a generation prompt. The request still works.
+        .{ .template = "{% if not add_generation_prompt %}{{ raise_exception('no') }}{% endif %}" ++ QWEN_XML_TOOL_TEMPLATE, .prefix_cache = true },
+        // The template has no generation prompt.
+        .{ .template = "{% for m in messages %}{{ m.content }}{% endfor %}", .prefix_cache = true },
+        // The engine has no prefix cache.
+        .{ .template = QWEN_XML_TOOL_TEMPLATE, .prefix_cache = false },
+    };
+    for (cases) |c| {
+        var s: HistoryServer = undefined;
+        try s.open(gpa, io, c.template, c.prefix_cache);
+        s.thread = try std.Thread.spawn(.{}, qs.HttpServer.serve, .{&s.srv});
+        defer s.stop();
+        const seen = try s.post("/v1/chat/completions", body);
+        defer gpa.free(seen.prompt);
+        try std.testing.expect(seen.prompt.len > 0);
+        try std.testing.expectEqual(@as(u32, 0), seen.history_len);
+    }
+}
+
 test "quickserve+quicktok (#1668): structured tool_calls (non-stream + SSE parity), schema coercion, parallel_tool_calls, finish_reason, and zero-overhead no-tools fast path" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
@@ -3008,6 +3114,30 @@ test "quickserve+quicktok (#1668): tool_choice required and named function fail-
         defer r_auto.deinit(gpa);
         try std.testing.expectEqual(@as(u16, 200), r_auto.status);
         try std.testing.expect(!st.saw_tool_gate);
+        // Unknown template leaves tool markup as plain text (`tool_calls` absent, `finish_reason: "stop"`).
+        const p_auto = try std.json.parseFromSlice(std.json.Value, gpa, r_auto.body, .{});
+        defer p_auto.deinit();
+        const c0_auto = p_auto.value.object.get("choices").?.array.items[0].object;
+        try std.testing.expectEqualStrings("stop", c0_auto.get("finish_reason").?.string);
+        try std.testing.expect(c0_auto.get("message").?.object.get("tool_calls") == null);
+        try std.testing.expect(std.mem.indexOf(u8, c0_auto.get("message").?.object.get("content").?.string, "<tool_call>") != null);
+
+        // Streaming on unknown template also stays plain text with zero tool_call chunks.
+        const body_auto_s = try std.fmt.allocPrint(
+            gpa,
+            "{{\"model\":\"qwen4-test\",\"stream\":true,\"messages\":[{{\"role\":\"user\",\"content\":\"weather\"}}],\"tools\":{s},\"tool_choice\":\"auto\"}}",
+            .{weather_tools},
+        );
+        defer gpa.free(body_auto_s);
+        var r_auto_s = try postJson(gpa, io, port, "/v1/chat/completions", body_auto_s);
+        defer r_auto_s.deinit(gpa);
+        try std.testing.expectEqual(@as(u16, 200), r_auto_s.status);
+        var sse_auto = try collectToolChatSse(gpa, r_auto_s.body);
+        defer sse_auto.deinit(gpa);
+        try std.testing.expect(sse_auto.saw_done);
+        try std.testing.expectEqualStrings("stop", sse_auto.finish_reason);
+        try std.testing.expectEqual(@as(usize, 0), sse_auto.tool_call_chunks);
+        try std.testing.expect(std.mem.indexOf(u8, sse_auto.content, "<tool_call>") != null);
     }
 
     // Part D: No-think template (`think_end == qe.no_token`) forwards opener at token 0 with `think_end = no_token`.
@@ -3073,5 +3203,839 @@ test "quickserve+quicktok (#1668): tool_choice required and named function fail-
         try std.testing.expect(st.saw_tool_gate);
         try std.testing.expectEqual(qe.no_token, st.last_tool_gate_think_end);
         st.mu.unlock(io);
+    }
+}
+
+/// Self-contained ByteLevel tokenizer where ALL Muse, Inkling, and Qwen tool/channel
+/// delimiter tokens are flagged `special: true` (matching real production checkpoints where
+/// `DecodeStream(skip_special_tokens=true)` drops them unless passed through).
+const MULTI_DIALECT_SPECIAL_TOKENIZER_JSON =
+    \\{
+    \\  "version": "1.0",
+    \\  "added_tokens": [
+    \\    {"id": 1, "content": "<|im_start|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+    \\    {"id": 2, "content": "<|im_end|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+    \\    {"id": 3, "content": "<tool_call>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+    \\    {"id": 4, "content": "</tool_call>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+    \\    {"id": 5, "content": "<|start|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+    \\    {"id": 6, "content": "<|message|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+    \\    {"id": 7, "content": "<|eom|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+    \\    {"id": 8, "content": "<|eot|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+    \\    {"id": 9, "content": "<|message_model|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+    \\    {"id": 10, "content": "<|content_thinking|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+    \\    {"id": 11, "content": "<|content_text|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+    \\    {"id": 12, "content": "<|content_invoke_tool_json|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+    \\    {"id": 13, "content": "<|end_message|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true}
+    \\  ],
+    \\  "normalizer": null,
+    \\  "pre_tokenizer": {"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": true, "use_regex": true},
+    \\  "post_processor": null,
+    \\  "decoder": {"type": "ByteLevel", "add_prefix_space": true, "trim_offsets": true, "use_regex": true},
+    \\  "model": {
+    \\    "type": "BPE",
+    \\    "dropout": null,
+    \\    "unk_token": "<unk>",
+    \\    "vocab": {
+    \\      "<unk>": 0, "<|im_start|>": 1, "<|im_end|>": 2,
+    \\      "<tool_call>": 3, "</tool_call>": 4,
+    \\      "<|start|>": 5, "<|message|>": 6, "<|eom|>": 7, "<|eot|>": 8,
+    \\      "<|message_model|>": 9, "<|content_thinking|>": 10, "<|content_text|>": 11,
+    \\      "<|content_invoke_tool_json|>": 12, "<|end_message|>": 13,
+    \\      "Ċ": 14, "Ġ": 15, "!": 16, "\"": 17, "#": 18, "$": 19, "%": 20, "&": 21, "'": 22,
+    \\      "(": 23, ")": 24, "*": 25, "+": 26, ",": 27, "-": 28, ".": 29, "/": 30,
+    \\      "0": 31, "1": 32, "2": 33, "3": 34, "4": 35, "5": 36, "6": 37, "7": 38, "8": 39, "9": 40,
+    \\      ":": 41, ";": 42, "<": 43, "=": 44, ">": 45, "?": 46, "@": 47,
+    \\      "A": 48, "B": 49, "C": 50, "D": 51, "E": 52, "F": 53, "G": 54, "H": 55, "I": 56, "J": 57,
+    \\      "K": 58, "L": 59, "M": 60, "N": 61, "O": 62, "P": 63, "Q": 64, "R": 65, "S": 66, "T": 67,
+    \\      "U": 68, "V": 69, "W": 70, "X": 71, "Y": 72, "Z": 73,
+    \\      "[": 74, "\\": 75, "]": 76, "^": 77, "_": 78, "`": 79,
+    \\      "a": 80, "b": 81, "c": 82, "d": 83, "e": 84, "f": 85, "g": 86, "h": 87, "i": 88, "j": 89,
+    \\      "k": 90, "l": 91, "m": 92, "n": 93, "o": 94, "p": 95, "q": 96, "r": 97, "s": 98, "t": 99,
+    \\      "u": 100, "v": 101, "w": 102, "x": 103, "y": 104, "z": 105,
+    \\      "{": 106, "|": 107, "}": 108, "~": 109
+    \\    },
+    \\    "merges": []
+    \\  }
+    \\}
+;
+
+const MUSE_ATEM_TOOL_TEMPLATE =
+    "{%- if tools is defined and tools -%}" ++
+    "<|start|>system<|message|>Use <atem:function_calls><atem:invoke name=\"NAME\"></atem:invoke></atem:function_calls>\n" ++
+    "{% for t in tools %}{{ t | tojson }}{% endfor %}<|eom|>" ++
+    "{%- endif -%}" ++
+    "{%- for message in messages -%}<|start|>{{ message.role }}<|message|>{{ message.content }}<|eom|>{%- endfor -%}" ++
+    "{%- if add_generation_prompt -%}<|start|>assistant{%- endif -%}";
+
+const INKLING_TOOL_TEMPLATE =
+    "{%- if tools is defined and tools -%}" ++
+    "<|message_model|>Use <|content_invoke_tool_json|>{% for t in tools %}{{ t | tojson }}{% endfor %}<|end_message|>" ++
+    "{%- endif -%}" ++
+    "{%- for message in messages -%}{{ message.role }}:{{ message.content }}<|end_message|>{%- endfor -%}";
+
+const QWEN_NOTHINK_TOOL_TEMPLATE =
+    "{%- if tools is defined and tools -%}" ++
+    "<|im_start|>system\nUse <tool_call>\n<function=NAME>\n</function>\n</tool_call>\n" ++
+    "{% for t in tools %}{{ t | tojson }}{% endfor %}<|im_end|>\n" ++
+    "{%- endif -%}" ++
+    "{%- for message in messages -%}<|im_start|>{{ message.role }}\n{{ message.content }}<|im_end|>\n{%- endfor -%}" ++
+    "{%- if add_generation_prompt -%}<|im_start|>assistant\n{%- endif -%}";
+
+test "quickserve+quicktok (#1668): Muse ATEM and Inkling special-token passthrough, Qwen XML edge cases, and streaming holdback" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var qt_tok = try qt.Tokenizer.openJsonBytes(io, gpa, MULTI_DIALECT_SPECIAL_TOKENIZER_JSON);
+    defer qt_tok.deinit();
+    try std.testing.expect(qt_tok.isSpecialToken(3)); // <tool_call>
+    try std.testing.expect(qt_tok.isSpecialToken(6)); // <|message|>
+    try std.testing.expect(qt_tok.isSpecialToken(12)); // <|content_invoke_tool_json|>
+    try std.testing.expect(!qt_tok.isSpecialToken(80)); // 'a'
+
+    const weather_tools =
+        \\[{"type":"function","function":{"name":"get_weather","parameters":{"type":"object","properties":{"city":{"type":"string"},"days":{"type":"integer"}},"required":["city"]}}}]
+    ;
+    const edit_tools =
+        \\[{"type":"function","function":{"name":"edit_file","parameters":{"type":"object","properties":{"path":{"type":"string"},"edits":{"type":"array","items":{"type":"object"}}},"required":["path","edits"]}}}]
+    ;
+    // `encode_special_tokens = false` encodes `<|start|>`, `<|message|>`, `<|content_invoke_tool_json|>`,
+    // `<tool_call>`, etc. as their real `special: true` token IDs (not literal ASCII characters).
+    const enc_sp: qt.EncodeOptions = .{ .add_special_tokens = false, .encode_special_tokens = false };
+
+    // A. Muse ATEM over real quicktok HTTP (special:true <|start|>/<|message|>/<|eom|>/<|eot|>).
+    {
+        var muse_tpl = try qt.Template.open(gpa, MUSE_ATEM_TOOL_TEMPLATE, null);
+        defer muse_tpl.deinit();
+
+        var st: ThinkEngineState = .{ .gpa = gpa, .io = io, .emit_batches = &.{}, .caps_tool_gate = false };
+        defer st.deinit();
+        g_think_state = &st;
+        defer g_think_state = null;
+
+        var host = try qs.EngineHost.open(gpa, &think_engine_table, .{
+            .model_dir = "m",
+            .served_model_name = "muse-test",
+        }, 1700000000, null);
+        defer host.close();
+        var tok = qs.Tokenizer.initQuicktok(&qt_tok);
+        defer tok.deinit();
+        const chat_tpl = qs.ChatTemplate.initQuicktok(&muse_tpl, null);
+        try std.testing.expectEqual(qs.tokenizer.ToolDialect.muse, chat_tpl.toolDialect(true));
+
+        var quiet_sink = qs.diag.LogSink.discard();
+        var srv = try qs.HttpServer.bind(gpa, io, &host, &tok, .{
+            .host = "127.0.0.1",
+            .port = 0,
+            .chat_template = .{ .available = &chat_tpl },
+            .diag_sink = &quiet_sink,
+        });
+        const port = srv.boundPort();
+        const srv_thread = try std.Thread.spawn(.{}, qs.HttpServer.serve, .{&srv});
+        defer {
+            srv.stop();
+            srv_thread.join();
+            srv.deinit();
+        }
+
+        // A1: `to=self` with draft ATEM invoke is stripped; real `to=get_weather` call parses cleanly with content=null (no header leak).
+        const muse_call_ids = try qt_tok.encodeAlloc(
+            gpa,
+            " to=self<|message|>Plan <atem:function_calls><atem:invoke name=\"get_weather\"><atem:parameter name=\"city\">Wrong</atem:parameter></atem:invoke></atem:function_calls><|eom|>" ++
+                "<|start|>assistant to=get_weather<|message|><atem:function_calls><atem:invoke name=\"get_weather\"><atem:parameter name=\"city\">Paris</atem:parameter><atem:parameter name=\"days\">2</atem:parameter></atem:invoke></atem:function_calls><|eot|>",
+            enc_sp,
+        );
+        defer gpa.free(muse_call_ids);
+        // Verify real special:true token IDs (<|start|>=5, <|message|>=6, <|eom|>=7, <|eot|>=8) were emitted.
+        try std.testing.expect(std.mem.indexOfScalar(u32, muse_call_ids, 5) != null);
+        try std.testing.expect(std.mem.indexOfScalar(u32, muse_call_ids, 6) != null);
+        try std.testing.expect(std.mem.indexOfScalar(u32, muse_call_ids, 7) != null);
+        try std.testing.expect(std.mem.indexOfScalar(u32, muse_call_ids, 8) != null);
+        const muse_call_batches = try singleTokenBatchesAlloc(gpa, muse_call_ids);
+        defer gpa.free(muse_call_batches);
+        st.emit_batches = muse_call_batches;
+        st.finish_reason = .stop;
+
+        const body_ns = try std.fmt.allocPrint(
+            gpa,
+            "{{\"model\":\"muse-test\",\"messages\":[{{\"role\":\"user\",\"content\":\"weather\"}}],\"tools\":{s}}}",
+            .{weather_tools},
+        );
+        defer gpa.free(body_ns);
+        var r_ns = try postJson(gpa, io, port, "/v1/chat/completions", body_ns);
+        defer r_ns.deinit(gpa);
+        try std.testing.expectEqual(@as(u16, 200), r_ns.status);
+        const p_ns = try std.json.parseFromSlice(std.json.Value, gpa, r_ns.body, .{});
+        defer p_ns.deinit();
+        const c0 = p_ns.value.object.get("choices").?.array.items[0].object;
+        try std.testing.expectEqualStrings("tool_calls", c0.get("finish_reason").?.string);
+        const msg = c0.get("message").?.object;
+        try std.testing.expect(msg.get("content").? == .null);
+        const tcs = msg.get("tool_calls").?.array.items;
+        try std.testing.expectEqual(@as(usize, 1), tcs.len);
+        try std.testing.expectEqualStrings("get_weather", tcs[0].object.get("function").?.object.get("name").?.string);
+        const args_str = tcs[0].object.get("function").?.object.get("arguments").?.string;
+        const args_v = try std.json.parseFromSlice(std.json.Value, gpa, args_str, .{});
+        defer args_v.deinit();
+        try std.testing.expectEqualStrings("Paris", args_v.value.object.get("city").?.string);
+        try std.testing.expectEqual(@as(i64, 2), args_v.value.object.get("days").?.integer);
+
+        const body_s = try std.fmt.allocPrint(
+            gpa,
+            "{{\"model\":\"muse-test\",\"stream\":true,\"messages\":[{{\"role\":\"user\",\"content\":\"weather\"}}],\"tools\":{s}}}",
+            .{weather_tools},
+        );
+        defer gpa.free(body_s);
+        var r_s = try postJson(gpa, io, port, "/v1/chat/completions", body_s);
+        defer r_s.deinit(gpa);
+        try std.testing.expectEqual(@as(u16, 200), r_s.status);
+        var sse = try collectToolChatSse(gpa, r_s.body);
+        defer sse.deinit(gpa);
+        try std.testing.expect(sse.saw_done);
+        try std.testing.expectEqualStrings("tool_calls", sse.finish_reason);
+        try std.testing.expectEqualStrings("", sse.content);
+        try std.testing.expectEqual(@as(usize, 1), sse.tool_call_chunks);
+        try std.testing.expectEqualStrings("get_weather", sse.first_tool_name);
+        try std.testing.expectEqualStrings(args_str, sse.first_tool_args);
+
+        // A2: Reasoning-first red test (Muse): draft ATEM call inside `to=self` followed by `to=user` plain text NEVER runs.
+        const muse_think_only_ids = try qt_tok.encodeAlloc(
+            gpa,
+            " to=self<|message|>Draft: <atem:function_calls><atem:invoke name=\"get_weather\"><atem:parameter name=\"city\">Wrong</atem:parameter></atem:invoke></atem:function_calls><|eom|>" ++
+                "<|start|>assistant to=user<|message|>No call needed.<|eot|>",
+            enc_sp,
+        );
+        defer gpa.free(muse_think_only_ids);
+        const muse_think_only_batches = try singleTokenBatchesAlloc(gpa, muse_think_only_ids);
+        defer gpa.free(muse_think_only_batches);
+        st.emit_batches = muse_think_only_batches;
+
+        var r_p_ns = try postJson(gpa, io, port, "/v1/chat/completions", body_ns);
+        defer r_p_ns.deinit(gpa);
+        const pp = try std.json.parseFromSlice(std.json.Value, gpa, r_p_ns.body, .{});
+        defer pp.deinit();
+        const pc0 = pp.value.object.get("choices").?.array.items[0].object;
+        try std.testing.expectEqualStrings("stop", pc0.get("finish_reason").?.string);
+        try std.testing.expect(pc0.get("message").?.object.get("tool_calls") == null);
+        try std.testing.expectEqualStrings("No call needed.", pc0.get("message").?.object.get("content").?.string);
+
+        var r_p_s = try postJson(gpa, io, port, "/v1/chat/completions", body_s);
+        defer r_p_s.deinit(gpa);
+        var sse_p = try collectToolChatSse(gpa, r_p_s.body);
+        defer sse_p.deinit(gpa);
+        try std.testing.expect(sse_p.saw_done);
+        try std.testing.expectEqualStrings("stop", sse_p.finish_reason);
+        try std.testing.expectEqual(@as(usize, 0), sse_p.tool_call_chunks);
+        try std.testing.expectEqualStrings("No call needed.", sse_p.content);
+
+        // A3: Requests WITHOUT tools on Muse stay byte-identical (special:true markers skipped, zero tool calls).
+        const muse_no_tools_ids = try qt_tok.encodeAlloc(gpa, "<|start|>Hello<|eot|>", enc_sp);
+        defer gpa.free(muse_no_tools_ids);
+        try std.testing.expect(std.mem.indexOfScalar(u32, muse_no_tools_ids, 5) != null);
+        try std.testing.expect(std.mem.indexOfScalar(u32, muse_no_tools_ids, 8) != null);
+        const muse_no_tools_batches = try singleTokenBatchesAlloc(gpa, muse_no_tools_ids);
+        defer gpa.free(muse_no_tools_batches);
+        st.emit_batches = muse_no_tools_batches;
+
+        var r_nt_ns = try postJson(gpa, io, port, "/v1/chat/completions",
+            \\{"model":"muse-test","messages":[{"role":"user","content":"hi"}]}
+        );
+        defer r_nt_ns.deinit(gpa);
+        const p_nt = try std.json.parseFromSlice(std.json.Value, gpa, r_nt_ns.body, .{});
+        defer p_nt.deinit();
+        try std.testing.expectEqualStrings("Hello", p_nt.value.object.get("choices").?.array.items[0].object.get("message").?.object.get("content").?.string);
+        try std.testing.expect(p_nt.value.object.get("choices").?.array.items[0].object.get("message").?.object.get("tool_calls") == null);
+
+        var r_nt_s = try postJson(gpa, io, port, "/v1/chat/completions",
+            \\{"model":"muse-test","stream":true,"messages":[{"role":"user","content":"hi"}]}
+        );
+        defer r_nt_s.deinit(gpa);
+        var sse_nt = try collectToolChatSse(gpa, r_nt_s.body);
+        defer sse_nt.deinit(gpa);
+        try std.testing.expect(sse_nt.saw_done);
+        try std.testing.expectEqualStrings("Hello", sse_nt.content);
+        try std.testing.expectEqual(@as(usize, 0), sse_nt.tool_call_chunks);
+    }
+
+    // B. Inkling over real quicktok HTTP (special:true <|content_invoke_tool_json|>/<|end_message|>/...).
+    {
+        var ink_tpl = try qt.Template.open(gpa, INKLING_TOOL_TEMPLATE, null);
+        defer ink_tpl.deinit();
+
+        var st: ThinkEngineState = .{ .gpa = gpa, .io = io, .emit_batches = &.{}, .caps_tool_gate = false };
+        defer st.deinit();
+        g_think_state = &st;
+        defer g_think_state = null;
+
+        var host = try qs.EngineHost.open(gpa, &think_engine_table, .{
+            .model_dir = "m",
+            .served_model_name = "inkling-test",
+        }, 1700000000, null);
+        defer host.close();
+        var tok = qs.Tokenizer.initQuicktok(&qt_tok);
+        defer tok.deinit();
+        const chat_tpl = qs.ChatTemplate.initQuicktok(&ink_tpl, null);
+        try std.testing.expectEqual(qs.tokenizer.ToolDialect.inkling, chat_tpl.toolDialect(true));
+
+        var quiet_sink = qs.diag.LogSink.discard();
+        var srv = try qs.HttpServer.bind(gpa, io, &host, &tok, .{
+            .host = "127.0.0.1",
+            .port = 0,
+            .chat_template = .{ .available = &chat_tpl },
+            .diag_sink = &quiet_sink,
+        });
+        const port = srv.boundPort();
+        const srv_thread = try std.Thread.spawn(.{}, qs.HttpServer.serve, .{&srv});
+        defer {
+            srv.stop();
+            srv_thread.join();
+            srv.deinit();
+        }
+
+        const body_ns = try std.fmt.allocPrint(
+            gpa,
+            "{{\"model\":\"inkling-test\",\"messages\":[{{\"role\":\"user\",\"content\":\"weather\"}}],\"tools\":{s}}}",
+            .{weather_tools},
+        );
+        defer gpa.free(body_ns);
+        const body_s = try std.fmt.allocPrint(
+            gpa,
+            "{{\"model\":\"inkling-test\",\"stream\":true,\"messages\":[{{\"role\":\"user\",\"content\":\"weather\"}}],\"tools\":{s}}}",
+            .{weather_tools},
+        );
+        defer gpa.free(body_s);
+
+        // B1: Inkling thinking + tool call -> non-stream & stream parity, content=null.
+        const ink_call_ids = try qt_tok.encodeAlloc(
+            gpa,
+            "<|message_model|><|content_thinking|>Need weather.<|end_message|>" ++
+                "<|message_model|>get_weather<|content_invoke_tool_json|>{\"name\":\"get_weather\",\"args\":{\"city\":\"Tokyo\",\"days\":4}}<|end_message|>",
+            enc_sp,
+        );
+        defer gpa.free(ink_call_ids);
+        // Verify real special:true token IDs (<|message_model|>=9, <|content_thinking|>=10, <|content_invoke_tool_json|>=12, <|end_message|>=13).
+        try std.testing.expect(std.mem.indexOfScalar(u32, ink_call_ids, 9) != null);
+        try std.testing.expect(std.mem.indexOfScalar(u32, ink_call_ids, 10) != null);
+        try std.testing.expect(std.mem.indexOfScalar(u32, ink_call_ids, 12) != null);
+        try std.testing.expect(std.mem.indexOfScalar(u32, ink_call_ids, 13) != null);
+        const ink_call_batches = try singleTokenBatchesAlloc(gpa, ink_call_ids);
+        defer gpa.free(ink_call_batches);
+        st.emit_batches = ink_call_batches;
+        st.finish_reason = .stop;
+
+        var r_ns = try postJson(gpa, io, port, "/v1/chat/completions", body_ns);
+        defer r_ns.deinit(gpa);
+        try std.testing.expectEqual(@as(u16, 200), r_ns.status);
+        const p_ns = try std.json.parseFromSlice(std.json.Value, gpa, r_ns.body, .{});
+        defer p_ns.deinit();
+        const c0 = p_ns.value.object.get("choices").?.array.items[0].object;
+        try std.testing.expectEqualStrings("tool_calls", c0.get("finish_reason").?.string);
+        const msg = c0.get("message").?.object;
+        try std.testing.expect(msg.get("content").? == .null);
+        const tcs = msg.get("tool_calls").?.array.items;
+        try std.testing.expectEqual(@as(usize, 1), tcs.len);
+        const fn_obj = tcs[0].object.get("function").?.object;
+        try std.testing.expectEqualStrings("get_weather", fn_obj.get("name").?.string);
+        const args_str = fn_obj.get("arguments").?.string;
+        const args_v = try std.json.parseFromSlice(std.json.Value, gpa, args_str, .{});
+        defer args_v.deinit();
+        try std.testing.expectEqualStrings("Tokyo", args_v.value.object.get("city").?.string);
+        try std.testing.expectEqual(@as(i64, 4), args_v.value.object.get("days").?.integer);
+
+        var r_s = try postJson(gpa, io, port, "/v1/chat/completions", body_s);
+        defer r_s.deinit(gpa);
+        var sse = try collectToolChatSse(gpa, r_s.body);
+        defer sse.deinit(gpa);
+        try std.testing.expect(sse.saw_done);
+        try std.testing.expectEqualStrings("tool_calls", sse.finish_reason);
+        try std.testing.expectEqualStrings("", sse.content);
+        try std.testing.expectEqual(@as(usize, 1), sse.tool_call_chunks);
+        try std.testing.expectEqualStrings("get_weather", sse.first_tool_name);
+        try std.testing.expectEqualStrings(args_str, sse.first_tool_args);
+
+        // B2: Truncated Inkling mid-args with finish_reason=.length salvages call and preserves "length".
+        const ink_cut_ids = try qt_tok.encodeAlloc(
+            gpa,
+            "<|message_model|>get_weather<|content_invoke_tool_json|>{\"name\":\"get_weather\",\"args\":{\"city\":\"Tok",
+            enc_sp,
+        );
+        defer gpa.free(ink_cut_ids);
+        const ink_cut_batches = try singleTokenBatchesAlloc(gpa, ink_cut_ids);
+        defer gpa.free(ink_cut_batches);
+        st.emit_batches = ink_cut_batches;
+        st.finish_reason = .length;
+
+        var r_cut = try postJson(gpa, io, port, "/v1/chat/completions", body_ns);
+        defer r_cut.deinit(gpa);
+        const p_cut = try std.json.parseFromSlice(std.json.Value, gpa, r_cut.body, .{});
+        defer p_cut.deinit();
+        const cc0 = p_cut.value.object.get("choices").?.array.items[0].object;
+        try std.testing.expectEqualStrings("length", cc0.get("finish_reason").?.string);
+        try std.testing.expectEqualStrings("get_weather", cc0.get("message").?.object.get("tool_calls").?.array.items[0].object.get("function").?.object.get("name").?.string);
+
+        // B3: Reasoning-first red test (Inkling): draft call inside `<|content_thinking|>` followed by `<|content_text|>`
+        //     NEVER runs in non-streaming or streaming, and no special tokens leak into content.
+        const ink_plain_ids = try qt_tok.encodeAlloc(
+            gpa,
+            "<|message_model|><|content_thinking|>Draft get_weather<|content_invoke_tool_json|>{\"name\":\"get_weather\",\"args\":{\"city\":\"Wrong\"}}<|end_message|>" ++
+                "<|message_model|><|content_text|>Hello from Inkling.<|end_message|>",
+            enc_sp,
+        );
+        defer gpa.free(ink_plain_ids);
+        const ink_plain_batches = try singleTokenBatchesAlloc(gpa, ink_plain_ids);
+        defer gpa.free(ink_plain_batches);
+        st.emit_batches = ink_plain_batches;
+        st.finish_reason = .stop;
+
+        var r_ip_ns = try postJson(gpa, io, port, "/v1/chat/completions", body_ns);
+        defer r_ip_ns.deinit(gpa);
+        const pip = try std.json.parseFromSlice(std.json.Value, gpa, r_ip_ns.body, .{});
+        defer pip.deinit();
+        const ipc0 = pip.value.object.get("choices").?.array.items[0].object;
+        try std.testing.expectEqualStrings("stop", ipc0.get("finish_reason").?.string);
+        try std.testing.expect(ipc0.get("message").?.object.get("tool_calls") == null);
+        try std.testing.expectEqualStrings("Hello from Inkling.", ipc0.get("message").?.object.get("content").?.string);
+
+        var r_ip_s = try postJson(gpa, io, port, "/v1/chat/completions", body_s);
+        defer r_ip_s.deinit(gpa);
+        var sse_ip = try collectToolChatSse(gpa, r_ip_s.body);
+        defer sse_ip.deinit(gpa);
+        try std.testing.expect(sse_ip.saw_done);
+        try std.testing.expectEqualStrings("stop", sse_ip.finish_reason);
+        try std.testing.expectEqual(@as(usize, 0), sse_ip.tool_call_chunks);
+        try std.testing.expectEqualStrings("Hello from Inkling.", sse_ip.content);
+
+        // B4: Requests WITHOUT tools on Inkling stay byte-identical (special:true markers skipped).
+        const ink_nt_ids = try qt_tok.encodeAlloc(gpa, "<|message_model|><|content_text|>Plain<|end_message|>", enc_sp);
+        defer gpa.free(ink_nt_ids);
+        try std.testing.expect(std.mem.indexOfScalar(u32, ink_nt_ids, 9) != null);
+        try std.testing.expect(std.mem.indexOfScalar(u32, ink_nt_ids, 11) != null);
+        try std.testing.expect(std.mem.indexOfScalar(u32, ink_nt_ids, 13) != null);
+        const ink_nt_batches = try singleTokenBatchesAlloc(gpa, ink_nt_ids);
+        defer gpa.free(ink_nt_batches);
+        st.emit_batches = ink_nt_batches;
+
+        var r_int_ns = try postJson(gpa, io, port, "/v1/chat/completions",
+            \\{"model":"inkling-test","messages":[{"role":"user","content":"hi"}]}
+        );
+        defer r_int_ns.deinit(gpa);
+        const pint = try std.json.parseFromSlice(std.json.Value, gpa, r_int_ns.body, .{});
+        defer pint.deinit();
+        try std.testing.expectEqualStrings("Plain", pint.value.object.get("choices").?.array.items[0].object.get("message").?.object.get("content").?.string);
+    }
+
+    // C. Qwen edge cases with `special:true` `<tool_call>`/`</tool_call>` on a no-think template:
+    //    leading `\n` before call, Hermes buried-param hoist, invalid args -> "{}", unparseable fallback (zero special tokens in content), and `<`/`[` holdback bound.
+    {
+        var qwen_nt_tpl = try qt.Template.open(gpa, QWEN_NOTHINK_TOOL_TEMPLATE, null);
+        defer qwen_nt_tpl.deinit();
+
+        var st: ThinkEngineState = .{ .gpa = gpa, .io = io, .emit_batches = &.{}, .caps_tool_gate = false };
+        defer st.deinit();
+        g_think_state = &st;
+        defer g_think_state = null;
+
+        var host = try qs.EngineHost.open(gpa, &think_engine_table, .{
+            .model_dir = "m",
+            .served_model_name = "qwen-sp-test",
+        }, 1700000000, null);
+        defer host.close();
+        var tok = qs.Tokenizer.initQuicktok(&qt_tok);
+        defer tok.deinit();
+        const chat_tpl = qs.ChatTemplate.initQuicktok(&qwen_nt_tpl, null);
+
+        var quiet_sink = qs.diag.LogSink.discard();
+        var srv = try qs.HttpServer.bind(gpa, io, &host, &tok, .{
+            .host = "127.0.0.1",
+            .port = 0,
+            .chat_template = .{ .available = &chat_tpl },
+            .diag_sink = &quiet_sink,
+        });
+        const port = srv.boundPort();
+        const srv_thread = try std.Thread.spawn(.{}, qs.HttpServer.serve, .{&srv});
+        defer {
+            srv.stop();
+            srv_thread.join();
+            srv.deinit();
+        }
+
+        // C1: Leading `\n` + special:true `<tool_call>` + Hermes JSON buried required `path` inside `edits`.
+        const buried_ids = try qt_tok.encodeAlloc(
+            gpa,
+            "\n<tool_call>\n{\"name\":\"edit_file\",\"arguments\":{\"edits\":[{\"oldText\":\"a\",\"newText\":\"b\",\"path\":\"src/x.zig\"}]}}\n</tool_call>",
+            enc_sp,
+        );
+        defer gpa.free(buried_ids);
+        // Verify real special:true token IDs (<tool_call>=3, </tool_call>=4).
+        try std.testing.expect(std.mem.indexOfScalar(u32, buried_ids, 3) != null);
+        try std.testing.expect(std.mem.indexOfScalar(u32, buried_ids, 4) != null);
+        const buried_batches = try singleTokenBatchesAlloc(gpa, buried_ids);
+        defer gpa.free(buried_batches);
+        st.emit_batches = buried_batches;
+        st.finish_reason = .stop;
+
+        const body_ns = try std.fmt.allocPrint(
+            gpa,
+            "{{\"model\":\"qwen-sp-test\",\"messages\":[{{\"role\":\"user\",\"content\":\"edit\"}}],\"tools\":{s}}}",
+            .{edit_tools},
+        );
+        defer gpa.free(body_ns);
+        var r_ns = try postJson(gpa, io, port, "/v1/chat/completions", body_ns);
+        defer r_ns.deinit(gpa);
+        const p_ns = try std.json.parseFromSlice(std.json.Value, gpa, r_ns.body, .{});
+        defer p_ns.deinit();
+        const c0 = p_ns.value.object.get("choices").?.array.items[0].object;
+        try std.testing.expectEqualStrings("tool_calls", c0.get("finish_reason").?.string);
+        try std.testing.expect(c0.get("message").?.object.get("content").? == .null);
+        const args_str = c0.get("message").?.object.get("tool_calls").?.array.items[0].object.get("function").?.object.get("arguments").?.string;
+        const args_v = try std.json.parseFromSlice(std.json.Value, gpa, args_str, .{});
+        defer args_v.deinit();
+        try std.testing.expectEqualStrings("src/x.zig", args_v.value.object.get("path").?.string);
+        try std.testing.expect(args_v.value.object.get("edits").? == .array);
+
+        const body_s = try std.fmt.allocPrint(
+            gpa,
+            "{{\"model\":\"qwen-sp-test\",\"stream\":true,\"messages\":[{{\"role\":\"user\",\"content\":\"edit\"}}],\"tools\":{s}}}",
+            .{edit_tools},
+        );
+        defer gpa.free(body_s);
+        var r_s = try postJson(gpa, io, port, "/v1/chat/completions", body_s);
+        defer r_s.deinit(gpa);
+        var sse = try collectToolChatSse(gpa, r_s.body);
+        defer sse.deinit(gpa);
+        try std.testing.expect(sse.saw_done);
+        try std.testing.expectEqualStrings("tool_calls", sse.finish_reason);
+        // Leading `\n` was held and never leaked into delta.content (matches non-streaming content=null).
+        try std.testing.expectEqualStrings("", sse.content);
+        try std.testing.expectEqualStrings("edit_file", sse.first_tool_name);
+        try std.testing.expectEqualStrings(args_str, sse.first_tool_args);
+
+        // C2: Invalid arguments string ("oops") -> "{}" (mlx-serve never ships invalid JSON arguments).
+        const bad_args_ids = try qt_tok.encodeAlloc(gpa, "<tool_call>{\"name\":\"edit_file\",\"arguments\":\"oops\"}</tool_call>", enc_sp);
+        defer gpa.free(bad_args_ids);
+        const bad_args_batches = try singleTokenBatchesAlloc(gpa, bad_args_ids);
+        defer gpa.free(bad_args_batches);
+        st.emit_batches = bad_args_batches;
+
+        var r_ba_ns = try postJson(gpa, io, port, "/v1/chat/completions", body_ns);
+        defer r_ba_ns.deinit(gpa);
+        const pba = try std.json.parseFromSlice(std.json.Value, gpa, r_ba_ns.body, .{});
+        defer pba.deinit();
+        try std.testing.expectEqualStrings("{}", pba.value.object.get("choices").?.array.items[0].object.get("message").?.object.get("tool_calls").?.array.items[0].object.get("function").?.object.get("arguments").?.string);
+
+        var r_ba_s = try postJson(gpa, io, port, "/v1/chat/completions", body_s);
+        defer r_ba_s.deinit(gpa);
+        var sse_ba = try collectToolChatSse(gpa, r_ba_s.body);
+        defer sse_ba.deinit(gpa);
+        try std.testing.expectEqualStrings("{}", sse_ba.first_tool_args);
+
+        // C3: Unparseable `<tool_call>not json</tool_call>` with special:true delimiters keeps text visible
+        //     and strips the special tokens so special tokens never appear in content.
+        const broken_ids = try qt_tok.encodeAlloc(gpa, "<tool_call>not json</tool_call>", enc_sp);
+        defer gpa.free(broken_ids);
+        const broken_batches = try singleTokenBatchesAlloc(gpa, broken_ids);
+        defer gpa.free(broken_batches);
+        st.emit_batches = broken_batches;
+
+        var r_b_ns = try postJson(gpa, io, port, "/v1/chat/completions", body_ns);
+        defer r_b_ns.deinit(gpa);
+        const pb = try std.json.parseFromSlice(std.json.Value, gpa, r_b_ns.body, .{});
+        defer pb.deinit();
+        const bc0 = pb.value.object.get("choices").?.array.items[0].object;
+        try std.testing.expectEqualStrings("stop", bc0.get("finish_reason").?.string);
+        try std.testing.expect(bc0.get("message").?.object.get("tool_calls") == null);
+        try std.testing.expectEqualStrings("not json", bc0.get("message").?.object.get("content").?.string);
+
+        var r_b_s = try postJson(gpa, io, port, "/v1/chat/completions", body_s);
+        defer r_b_s.deinit(gpa);
+        var sse_b = try collectToolChatSse(gpa, r_b_s.body);
+        defer sse_b.deinit(gpa);
+        try std.testing.expect(sse_b.saw_done);
+        try std.testing.expectEqualStrings("stop", sse_b.finish_reason);
+        try std.testing.expectEqual(@as(usize, 0), sse_b.tool_call_chunks);
+        try std.testing.expectEqualStrings("not json", sse_b.content);
+
+        // C3b: Stray closing `special:true` marker (`</tool_call>`) before any opener never leaks
+        //      into streamed or non-streamed content and produces byte-identical output.
+        for ([_]struct { raw: []const u8, want: []const u8 }{
+            .{ .raw = "hello </tool_call> world", .want = "hello  world" },
+            .{ .raw = "</tool_call> after", .want = " after" },
+        }) |sc| {
+            const stray_ids = try qt_tok.encodeAlloc(gpa, sc.raw, enc_sp);
+            defer gpa.free(stray_ids);
+            try std.testing.expect(std.mem.indexOfScalar(u32, stray_ids, 4) != null); // </tool_call>
+            const stray_batches = try singleTokenBatchesAlloc(gpa, stray_ids);
+            defer gpa.free(stray_batches);
+            st.emit_batches = stray_batches;
+
+            var r_st_ns = try postJson(gpa, io, port, "/v1/chat/completions", body_ns);
+            defer r_st_ns.deinit(gpa);
+            const pst = try std.json.parseFromSlice(std.json.Value, gpa, r_st_ns.body, .{});
+            defer pst.deinit();
+            const stc0 = pst.value.object.get("choices").?.array.items[0].object;
+            try std.testing.expectEqualStrings("stop", stc0.get("finish_reason").?.string);
+            try std.testing.expect(stc0.get("message").?.object.get("tool_calls") == null);
+            try std.testing.expectEqualStrings(sc.want, stc0.get("message").?.object.get("content").?.string);
+
+            var r_st_s = try postJson(gpa, io, port, "/v1/chat/completions", body_s);
+            defer r_st_s.deinit(gpa);
+            var sse_st = try collectToolChatSse(gpa, r_st_s.body);
+            defer sse_st.deinit(gpa);
+            try std.testing.expect(sse_st.saw_done);
+            try std.testing.expectEqualStrings("stop", sse_st.finish_reason);
+            try std.testing.expectEqual(@as(usize, 0), sse_st.tool_call_chunks);
+            try std.testing.expectEqualStrings(sc.want, sse_st.content);
+        }
+
+        // C4: Streaming `<` / `[` prose streams incrementally (never buffered to EOF).
+        const prose = "a < b && arr[0] < c + <toolkit> ok";
+        const prose_ids = try qt_tok.encodeAlloc(gpa, prose, .{ .add_special_tokens = false, .encode_special_tokens = false });
+        defer gpa.free(prose_ids);
+        const prose_batches = try singleTokenBatchesAlloc(gpa, prose_ids);
+        defer gpa.free(prose_batches);
+        st.emit_batches = prose_batches;
+
+        var r_pr_s = try postJson(gpa, io, port, "/v1/chat/completions", body_s);
+        defer r_pr_s.deinit(gpa);
+        var sse_pr = try collectToolChatSse(gpa, r_pr_s.body);
+        defer sse_pr.deinit(gpa);
+        try std.testing.expect(sse_pr.saw_done);
+        try std.testing.expectEqualStrings("stop", sse_pr.finish_reason);
+        try std.testing.expectEqualStrings(prose, sse_pr.content);
+        try std.testing.expect(sse_pr.content_chunks >= 20);
+    }
+
+    // D. 300-level nested JSON arguments across Qwen XML, Hermes JSON, Muse ATEM, and Inkling
+    //    (streaming and non-streaming): never crashes, no tool call emitted, text stays visible,
+    //    and no special tokens leak into content.
+    {
+        var deep_buf: std.ArrayList(u8) = .empty;
+        defer deep_buf.deinit(gpa);
+        try deep_buf.appendNTimes(gpa, '[', 300);
+        try deep_buf.append(gpa, '1');
+        try deep_buf.appendNTimes(gpa, ']', 300);
+        const deep300 = deep_buf.items;
+
+        const DeepCase = struct {
+            tpl_src: []const u8,
+            model: []const u8,
+            reply: []u8,
+        };
+        const cases = [_]DeepCase{
+            .{
+                .tpl_src = QWEN_NOTHINK_TOOL_TEMPLATE,
+                .model = "deep-qwen-xml",
+                .reply = try std.fmt.allocPrint(gpa, "<tool_call>\n<function=edit_file>\n<parameter=edits>{s}</parameter>\n</function>\n</tool_call>", .{deep300}),
+            },
+            .{
+                .tpl_src = QWEN_NOTHINK_TOOL_TEMPLATE,
+                .model = "deep-hermes",
+                .reply = try std.fmt.allocPrint(gpa, "<tool_call>{{\"name\":\"edit_file\",\"arguments\":{{\"edits\":{s}}}}}</tool_call>", .{deep300}),
+            },
+            .{
+                .tpl_src = MUSE_ATEM_TOOL_TEMPLATE,
+                .model = "deep-muse",
+                .reply = try std.fmt.allocPrint(gpa, "<|start|>assistant to=edit_file<|message|><atem:function_calls><atem:invoke name=\"edit_file\"><atem:parameter name=\"edits\">{s}</atem:parameter></atem:invoke></atem:function_calls><|eot|>", .{deep300}),
+            },
+            .{
+                .tpl_src = INKLING_TOOL_TEMPLATE,
+                .model = "deep-inkling",
+                .reply = try std.fmt.allocPrint(gpa, "<|message_model|>edit_file<|content_invoke_tool_json|>{{\"name\":\"edit_file\",\"args\":{{\"edits\":{s}}}}}<|end_message|>", .{deep300}),
+            },
+        };
+        defer for (cases) |dc| gpa.free(dc.reply);
+
+        for (cases) |dc| {
+            var tpl = try qt.Template.open(gpa, dc.tpl_src, null);
+            defer tpl.deinit();
+            const ids = try qt_tok.encodeAlloc(gpa, dc.reply, enc_sp);
+            defer gpa.free(ids);
+            // Emit in 32-token chunks so the 300-level test runs fast over HTTP.
+            var batch_list: std.ArrayList([]const u32) = .empty;
+            defer batch_list.deinit(gpa);
+            var off: usize = 0;
+            while (off < ids.len) {
+                const end = @min(off + 32, ids.len);
+                try batch_list.append(gpa, ids[off..end]);
+                off = end;
+            }
+
+            var st: ThinkEngineState = .{ .gpa = gpa, .io = io, .emit_batches = batch_list.items, .caps_tool_gate = false };
+            defer st.deinit();
+            g_think_state = &st;
+            defer g_think_state = null;
+
+            var host = try qs.EngineHost.open(gpa, &think_engine_table, .{
+                .model_dir = "m",
+                .served_model_name = dc.model,
+            }, 1700000000, null);
+            defer host.close();
+            var tok = qs.Tokenizer.initQuicktok(&qt_tok);
+            defer tok.deinit();
+            const chat_tpl = qs.ChatTemplate.initQuicktok(&tpl, null);
+
+            var quiet_sink = qs.diag.LogSink.discard();
+            var srv = try qs.HttpServer.bind(gpa, io, &host, &tok, .{
+                .host = "127.0.0.1",
+                .port = 0,
+                .chat_template = .{ .available = &chat_tpl },
+                .diag_sink = &quiet_sink,
+            });
+            const port = srv.boundPort();
+            const srv_thread = try std.Thread.spawn(.{}, qs.HttpServer.serve, .{&srv});
+            defer {
+                srv.stop();
+                srv_thread.join();
+                srv.deinit();
+            }
+
+            const b_ns = try std.fmt.allocPrint(gpa, "{{\"model\":\"{s}\",\"messages\":[{{\"role\":\"user\",\"content\":\"edit\"}}],\"tools\":{s}}}", .{ dc.model, edit_tools });
+            defer gpa.free(b_ns);
+            var r_ns = try postJson(gpa, io, port, "/v1/chat/completions", b_ns);
+            defer r_ns.deinit(gpa);
+            try std.testing.expectEqual(@as(u16, 200), r_ns.status);
+            const p = try std.json.parseFromSlice(std.json.Value, gpa, r_ns.body, .{});
+            defer p.deinit();
+            const c0 = p.value.object.get("choices").?.array.items[0].object;
+            try std.testing.expectEqualStrings("stop", c0.get("finish_reason").?.string);
+            try std.testing.expect(c0.get("message").?.object.get("tool_calls") == null);
+            const ns_content = c0.get("message").?.object.get("content").?.string;
+            try std.testing.expect(std.mem.indexOf(u8, ns_content, deep300) != null);
+            try std.testing.expect(std.mem.indexOf(u8, ns_content, "<tool_call>") == null);
+            try std.testing.expect(std.mem.indexOf(u8, ns_content, "<|message|>") == null);
+            try std.testing.expect(std.mem.indexOf(u8, ns_content, "<|content_invoke_tool_json|>") == null);
+
+            const b_s = try std.fmt.allocPrint(gpa, "{{\"model\":\"{s}\",\"stream\":true,\"messages\":[{{\"role\":\"user\",\"content\":\"edit\"}}],\"tools\":{s}}}", .{ dc.model, edit_tools });
+            defer gpa.free(b_s);
+            var r_s = try postJson(gpa, io, port, "/v1/chat/completions", b_s);
+            defer r_s.deinit(gpa);
+            try std.testing.expectEqual(@as(u16, 200), r_s.status);
+            var sse = try collectToolChatSse(gpa, r_s.body);
+            defer sse.deinit(gpa);
+            try std.testing.expect(sse.saw_done);
+            try std.testing.expectEqualStrings("stop", sse.finish_reason);
+            try std.testing.expectEqual(@as(usize, 0), sse.tool_call_chunks);
+            try std.testing.expectEqualStrings(ns_content, sse.content);
+        }
+    }
+
+    // E. Recorded multi-dialect fixture parity vs mlx-serve reference output (non-stream + stream).
+    {
+        const Fixture = struct {
+            tpl_src: []const u8,
+            model: []const u8,
+            reply: []const u8,
+            expected_content: []const u8,
+            expected_tool_name: []const u8,
+            expected_finish: []const u8,
+        };
+        const fixtures = [_]Fixture{
+            .{
+                .tpl_src = QWEN_NOTHINK_TOOL_TEMPLATE,
+                .model = "fx-qwen-xml-bare",
+                .reply = "\n<tool_call>\n<function=get_weather>\n<parameter=city>Zurich</parameter>\n<parameter=days>1</parameter>\n</function>\n</tool_call>",
+                .expected_content = "",
+                .expected_tool_name = "get_weather",
+                .expected_finish = "tool_calls",
+            },
+            .{
+                .tpl_src = QWEN_NOTHINK_TOOL_TEMPLATE,
+                .model = "fx-qwen-xml-prose",
+                .reply = "Checking weather.\n<tool_call>\n<function=get_weather>\n<parameter=city>Zurich</parameter>\n<parameter=days>1</parameter>\n</function>\n</tool_call>",
+                .expected_content = "Checking weather.",
+                .expected_tool_name = "get_weather",
+                .expected_finish = "tool_calls",
+            },
+            .{
+                .tpl_src = MUSE_ATEM_TOOL_TEMPLATE,
+                .model = "fx-muse",
+                .reply = " to=self<|message|>Need Zurich weather.<|eom|><|start|>assistant to=user<|message|>Checking Zurich.<|eom|><|start|>assistant to=get_weather<|message|><atem:function_calls><atem:invoke name=\"get_weather\"><atem:parameter name=\"city\">Zurich</atem:parameter><atem:parameter name=\"days\">1</atem:parameter></atem:invoke></atem:function_calls><|eot|>",
+                .expected_content = "Checking Zurich.",
+                .expected_tool_name = "get_weather",
+                .expected_finish = "tool_calls",
+            },
+            .{
+                .tpl_src = INKLING_TOOL_TEMPLATE,
+                .model = "fx-inkling",
+                .reply = "<|message_model|><|content_thinking|>Need Zurich weather.<|end_message|><|message_model|><|content_text|>Checking Zurich.<|end_message|><|message_model|>get_weather<|content_invoke_tool_json|>{\"name\":\"get_weather\",\"args\":{\"city\":\"Zurich\",\"days\":1}}<|end_message|>",
+                .expected_content = "Checking Zurich.",
+                .expected_tool_name = "get_weather",
+                .expected_finish = "tool_calls",
+            },
+        };
+
+        for (fixtures) |fx| {
+            // Direct mlx-serve adapter reference output.
+            const ref_calls = (try qt.parseToolCallsFromContentAlloc(gpa, fx.reply, weather_tools, true)) orelse return error.TestUnexpectedResult;
+            defer qt.freeParsedToolCalls(gpa, ref_calls);
+            try std.testing.expectEqual(@as(usize, 1), ref_calls.len);
+            try std.testing.expectEqualStrings(fx.expected_tool_name, ref_calls[0].name);
+            const ref_preamble = qt.visibleToolPreamble(fx.reply);
+            try std.testing.expectEqualStrings(fx.expected_content, ref_preamble);
+
+            var tpl = try qt.Template.open(gpa, fx.tpl_src, null);
+            defer tpl.deinit();
+            const ids = try qt_tok.encodeAlloc(gpa, fx.reply, enc_sp);
+            defer gpa.free(ids);
+            const batches = try singleTokenBatchesAlloc(gpa, ids);
+            defer gpa.free(batches);
+
+            var st: ThinkEngineState = .{ .gpa = gpa, .io = io, .emit_batches = batches, .caps_tool_gate = false };
+            defer st.deinit();
+            g_think_state = &st;
+            defer g_think_state = null;
+
+            var host = try qs.EngineHost.open(gpa, &think_engine_table, .{
+                .model_dir = "m",
+                .served_model_name = fx.model,
+            }, 1700000000, null);
+            defer host.close();
+            var tok = qs.Tokenizer.initQuicktok(&qt_tok);
+            defer tok.deinit();
+            const chat_tpl = qs.ChatTemplate.initQuicktok(&tpl, null);
+
+            var quiet_sink = qs.diag.LogSink.discard();
+            var srv = try qs.HttpServer.bind(gpa, io, &host, &tok, .{
+                .host = "127.0.0.1",
+                .port = 0,
+                .chat_template = .{ .available = &chat_tpl },
+                .diag_sink = &quiet_sink,
+            });
+            const port = srv.boundPort();
+            const srv_thread = try std.Thread.spawn(.{}, qs.HttpServer.serve, .{&srv});
+            defer {
+                srv.stop();
+                srv_thread.join();
+                srv.deinit();
+            }
+
+            const b_ns = try std.fmt.allocPrint(gpa, "{{\"model\":\"{s}\",\"messages\":[{{\"role\":\"user\",\"content\":\"weather\"}}],\"tools\":{s}}}", .{ fx.model, weather_tools });
+            defer gpa.free(b_ns);
+            var r_ns = try postJson(gpa, io, port, "/v1/chat/completions", b_ns);
+            defer r_ns.deinit(gpa);
+            const p = try std.json.parseFromSlice(std.json.Value, gpa, r_ns.body, .{});
+            defer p.deinit();
+            const c0 = p.value.object.get("choices").?.array.items[0].object;
+            try std.testing.expectEqualStrings(fx.expected_finish, c0.get("finish_reason").?.string);
+            if (ref_preamble.len == 0) {
+                try std.testing.expect(c0.get("message").?.object.get("content").? == .null);
+            } else {
+                try std.testing.expectEqualStrings(ref_preamble, c0.get("message").?.object.get("content").?.string);
+            }
+            const tc0 = c0.get("message").?.object.get("tool_calls").?.array.items[0].object.get("function").?.object;
+            try std.testing.expectEqualStrings(ref_calls[0].name, tc0.get("name").?.string);
+            try std.testing.expectEqualStrings(ref_calls[0].arguments, tc0.get("arguments").?.string);
+
+            const b_s = try std.fmt.allocPrint(gpa, "{{\"model\":\"{s}\",\"stream\":true,\"messages\":[{{\"role\":\"user\",\"content\":\"weather\"}}],\"tools\":{s}}}", .{ fx.model, weather_tools });
+            defer gpa.free(b_s);
+            var r_s = try postJson(gpa, io, port, "/v1/chat/completions", b_s);
+            defer r_s.deinit(gpa);
+            var sse = try collectToolChatSse(gpa, r_s.body);
+            defer sse.deinit(gpa);
+            try std.testing.expect(sse.saw_done);
+            try std.testing.expectEqualStrings(fx.expected_finish, sse.finish_reason);
+            try std.testing.expectEqualStrings(ref_preamble, std.mem.trimEnd(u8, sse.content, " \t\r\n"));
+            try std.testing.expectEqualStrings(ref_calls[0].name, sse.first_tool_name);
+            try std.testing.expectEqualStrings(ref_calls[0].arguments, sse.first_tool_args);
+        }
     }
 }

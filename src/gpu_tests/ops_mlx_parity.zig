@@ -1,12 +1,12 @@
 //! #667 quickgroup-ops MLX-order kernel tests (12 non-matmul kernels across
 //! qs_ops_layout, ops_norm_reduce_core, and qs_ops_sdpa).
-//! Built directly on `qs_test_operands` with contract-derived layouts, sentinel pads,
+//! Built directly on `qs_test_support.test_operands` with contract-derived layouts, sentinel pads,
 //! deterministic non-dyadic SplitMix64 inputs, and 0-ULP bit-exact Stock MLX 0.33.0 checks.
 
 const std = @import("std");
 const qs = @import("quicksilver");
-const test_operands = @import("qs_test_operands");
-const common = @import("common.zig");
+const test_operands = @import("qs_test_support").test_operands;
+const common = @import("qs_test_support").gpu_common;
 
 fn sm64(x_in: u64) u64 {
     var x = x_in +% 0x9E3779B97F4A7C15;

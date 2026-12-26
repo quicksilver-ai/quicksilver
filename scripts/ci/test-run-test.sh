@@ -895,6 +895,7 @@ expect_fail "T6b check-mlx-abi.sh fails closed on dirty mlx/c tree under /bin/ba
 
 mkdir -p "$TMP/pkg-repo/scripts" "$TMP/pkg-repo/packages/quickpack"
 cp "$ROOT/scripts/package-qpk.sh" "$TMP/pkg-repo/scripts/package-qpk.sh"
+cp "$ROOT/scripts/package-lib.sh" "$TMP/pkg-repo/scripts/package-lib.sh"
 printf 'package:\n  name: quickpack\n  version: not-a-semver\n' > "$TMP/pkg-repo/packages/quickpack/quickpack.yaml"
 target_arg="linux-x86_64"
 if [ "$(uname -s)-$(uname -m)" = "Darwin-arm64" ]; then

@@ -14,6 +14,7 @@ const qsgate = @import("qsgate");
 const binary_inspect = @import("binary_inspect.zig");
 
 pub const INSPECT_FORMAT_ID = "quickpack.inspect.v1";
+pub const OPTIONS_SCHEMA_SYMBOL = "qs_engine_options_schema_v1";
 
 pub const MAX_HEADER_BYTES: usize = 2 * 1024 * 1024;
 pub const MAX_HEADER_FILES: usize = 32;
@@ -200,6 +201,7 @@ pub const Report = struct {
     binary_arch: []const u8 = "unknown",
     entrypoint_symbol: ?[]u8 = null,
     shutdown_symbol: ?[]u8 = null,
+    options_schema_symbol: ?[]u8 = null,
     headers: std.ArrayListUnmanaged([]u8) = .empty,
     symbols: std.ArrayListUnmanaged(InspectedSymbol) = .empty,
     header_only: std.ArrayListUnmanaged(InspectedSymbol) = .empty,
@@ -214,6 +216,7 @@ pub const Report = struct {
         if (self.binary_path) |s| a.free(s);
         if (self.entrypoint_symbol) |s| a.free(s);
         if (self.shutdown_symbol) |s| a.free(s);
+        if (self.options_schema_symbol) |s| a.free(s);
         for (self.headers.items) |h| a.free(h);
         self.headers.deinit(a);
         for (self.symbols.items) |*s| s.deinit(a);
@@ -254,6 +257,14 @@ const BUILTIN_CONTRACTS = [_]BuiltinContract{
         .return_type = "int",
         .params = "QsEngine* out_table, uint32_t cap, uint32_t* out_written",
         .doc = "Quicksilver copy-out model engine entrypoint (packages/quickengine/include/quickengine.h, QS_ENGINE_ABI_VERSION = 2). Copies QsEngine into the host buffer and returns 0 on success.",
+    },
+    .{
+        .name = OPTIONS_SCHEMA_SYMBOL,
+        .kind = .function,
+        .signature = "size_t qs_engine_options_schema_v1(uint8_t* out_buf, size_t cap)",
+        .return_type = "size_t",
+        .params = "uint8_t* out_buf, size_t cap",
+        .doc = "Optional copy-out engine option schema symbol (packages/quickengine/include/quickengine.h, QS_MAX_OPTIONS_SCHEMA_BYTES = 65536). Returns the UTF-8 JSON byte length and copies it into out_buf without NUL when cap is sufficient; loads no model or GPU resources. Consumed by `qsrv recipe help` and pre-load validation.",
     },
     .{
         .name = "qs_engine_register_model",
@@ -1510,6 +1521,15 @@ pub fn buildReport(a: Allocator, opts: BuildReportOptions) Allocator.Error!Repor
         }
     }
 
+    // Surface `qs_engine_options_schema_v1` at the top level when exported (or declared in header-only mode)
+    // so callers and agents can tell at a glance that `qsrv recipe help` / pre-load validation is supported (#1656).
+    for (r.symbols.items) |sym| {
+        if (std.mem.eql(u8, sym.name, OPTIONS_SCHEMA_SYMBOL)) {
+            r.options_schema_symbol = try a.dupe(u8, OPTIONS_SCHEMA_SYMBOL);
+            break;
+        }
+    }
+
     // Sort symbols deterministically: entrypoint -> shutdown -> alphabetical.
     const sortFn = struct {
         fn rank(role: SymbolRole) u8 {
@@ -1650,6 +1670,8 @@ pub fn formatJsonAlloc(a: Allocator, r: *const Report) error{ OutOfMemory, Write
     try writeJsonOptString(w, r.entrypoint_symbol);
     try w.writeAll(",\n    \"shutdown_symbol\": ");
     try writeJsonOptString(w, r.shutdown_symbol);
+    try w.writeAll(",\n    \"options_schema_symbol\": ");
+    try writeJsonOptString(w, r.options_schema_symbol);
     try w.writeAll("\n  },\n  \"headers\": [");
     for (r.headers.items, 0..) |h, idx| {
         if (idx > 0) try w.writeAll(", ");
@@ -1769,6 +1791,11 @@ pub fn formatMarkdownAlloc(a: Allocator, r: *const Report) error{ OutOfMemory, W
         try w.writeAll("- **Shutdown Symbol**: ");
         try writeMdCodeSpan(w, sh, false);
         try w.writeByte('\n');
+    }
+    if (r.options_schema_symbol) |os| {
+        try w.writeAll("- **Options Schema Symbol**: ");
+        try writeMdCodeSpan(w, os, false);
+        try w.writeAll(" (run `qsrv recipe help` to inspect declared engine options)\n");
     }
     if (r.headers.items.len > 0) {
         try w.writeAll("- **Headers**: ");
@@ -2229,6 +2256,7 @@ test "error-path: appendDocLine, takeDocString, collapseWhitespace, joinRelHeade
 
             var bi = try parseBinaryExports(alloc, bin);
             defer bi.deinit(alloc);
+            try bi.exports.append(alloc, .{ .name = try alloc.dupe(u8, OPTIONS_SCHEMA_SYMBOL), .kind = .function });
             var rep = try buildReport(alloc, .{
                 .target = "demo",
                 .endpoint = "metal",
@@ -2397,4 +2425,79 @@ test "inspect: parseHeaderTyped pins includes to root header dir (blocks symlink
         if (std.mem.eql(u8, d.name, "sibling_ok_fn")) saw_sibling = true;
     }
     try std.testing.expect(saw_sibling);
+}
+
+test "inspect (#1656): surfaces qs_engine_options_schema_v1 builtin contract in JSON and Markdown" {
+    const a = std.testing.allocator;
+
+    var bi: BinaryInfo = .{
+        .format = .macho64,
+        .arch = "arm64",
+    };
+    defer bi.deinit(a);
+    try bi.exports.append(a, .{ .name = try a.dupe(u8, "qs_engine_plugin_init_v2"), .kind = .function });
+    try bi.exports.append(a, .{ .name = try a.dupe(u8, OPTIONS_SCHEMA_SYMBOL), .kind = .function });
+
+    var rep = try buildReport(a, .{
+        .target = "qwen4",
+        .endpoint = "metal",
+        .package = .{ .name = "qwen4", .version = "0.1.0", .kind = "model" },
+        .binary_path = "zig-out/lib/libqwen4.dylib",
+        .binary_present = true,
+        .binary_info = &bi,
+        .entrypoint_symbol = "qs_engine_plugin_init_v2",
+    });
+    defer rep.deinit(a);
+
+    try std.testing.expect(rep.options_schema_symbol != null);
+    try std.testing.expectEqualStrings(OPTIONS_SCHEMA_SYMBOL, rep.options_schema_symbol.?);
+
+    var found_schema: ?*const InspectedSymbol = null;
+    for (rep.symbols.items) |*sym| {
+        if (std.mem.eql(u8, sym.name, OPTIONS_SCHEMA_SYMBOL)) {
+            found_schema = sym;
+            break;
+        }
+    }
+    const schema_sym = found_schema orelse return error.TestUnexpectedResult;
+    try std.testing.expect(schema_sym.in_binary);
+    try std.testing.expect(schema_sym.documented);
+    try std.testing.expectEqual(DocSource.builtin_contract, schema_sym.doc_source);
+    try std.testing.expectEqual(SymbolKind.function, schema_sym.kind);
+    try std.testing.expectEqualStrings("size_t qs_engine_options_schema_v1(uint8_t* out_buf, size_t cap)", schema_sym.signature.?);
+    try std.testing.expectEqualStrings("size_t", schema_sym.return_type.?);
+    try std.testing.expectEqualStrings("uint8_t* out_buf, size_t cap", schema_sym.params.?);
+
+    const js = try formatJsonAlloc(a, &rep);
+    defer a.free(js);
+    var parsed = try std.json.parseFromSlice(std.json.Value, a, js, .{});
+    defer parsed.deinit();
+    const ep_obj = parsed.value.object.get("entrypoint").?.object;
+    try std.testing.expectEqualStrings(OPTIONS_SCHEMA_SYMBOL, ep_obj.get("options_schema_symbol").?.string);
+
+    const md = try formatMarkdownAlloc(a, &rep);
+    defer a.free(md);
+    try std.testing.expect(std.mem.indexOf(u8, md, "- **Options Schema Symbol**: `qs_engine_options_schema_v1`") != null);
+    try std.testing.expect(std.mem.indexOf(u8, md, "size_t qs_engine_options_schema_v1(uint8_t* out_buf, size_t cap)") != null);
+
+    // Absent case: binary without qs_engine_options_schema_v1 emits JSON null and no Markdown line.
+    var bi_plain: BinaryInfo = .{ .format = .elf64, .arch = "x86_64" };
+    defer bi_plain.deinit(a);
+    try bi_plain.exports.append(a, .{ .name = try a.dupe(u8, "qs_engine_plugin_init_v2"), .kind = .function });
+    var rep_plain = try buildReport(a, .{
+        .target = "plain-engine",
+        .binary_present = true,
+        .binary_info = &bi_plain,
+        .entrypoint_symbol = "qs_engine_plugin_init_v2",
+    });
+    defer rep_plain.deinit(a);
+    try std.testing.expect(rep_plain.options_schema_symbol == null);
+    const js_plain = try formatJsonAlloc(a, &rep_plain);
+    defer a.free(js_plain);
+    var parsed_plain = try std.json.parseFromSlice(std.json.Value, a, js_plain, .{});
+    defer parsed_plain.deinit();
+    try std.testing.expect(parsed_plain.value.object.get("entrypoint").?.object.get("options_schema_symbol").? == .null);
+    const md_plain = try formatMarkdownAlloc(a, &rep_plain);
+    defer a.free(md_plain);
+    try std.testing.expect(std.mem.indexOf(u8, md_plain, "Options Schema Symbol") == null);
 }

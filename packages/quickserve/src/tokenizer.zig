@@ -63,6 +63,8 @@ pub const MockTokenizer = struct {
     decode_step_fn: ?*const fn (ctx: ?*anyopaque, token_id: u32) TokenizerError!?[]const u8 = null,
     decode_flush_fn: ?*const fn (ctx: ?*anyopaque) TokenizerError!?[]const u8 = null,
     decode_reset_fn: ?*const fn (ctx: ?*anyopaque) void = null,
+    token_to_id_fn: ?*const fn (ctx: ?*anyopaque, text: []const u8) ?u32 = null,
+    is_special_token_fn: ?*const fn (ctx: ?*anyopaque, token_id: u32) bool = null,
     new_decode_stream_err: ?TokenizerError = null,
     think_tokens: ?ThinkTokenPair = null,
 };
@@ -177,6 +179,22 @@ pub const Tokenizer = union(enum) {
         };
     }
 
+    /// Look up the exact token ID for a vocabulary or added/special token string.
+    pub fn tokenToId(self: *const Tokenizer, text: []const u8) ?u32 {
+        return switch (self.*) {
+            .quicktok => |q| q.tok.tokenToId(text),
+            .mock => |m| if (m.token_to_id_fn) |f| f(m.ctx, text) else null,
+        };
+    }
+
+    /// Return `true` iff `token_id` is flagged `special: true` (skipped by `skip_special_tokens`).
+    pub fn isSpecialToken(self: *const Tokenizer, token_id: u32) bool {
+        return switch (self.*) {
+            .quicktok => |q| q.tok.isSpecialToken(token_id),
+            .mock => |m| if (m.is_special_token_fn) |f| f(m.ctx, token_id) else false,
+        };
+    }
+
     pub fn encodeAlloc(
         self: *const Tokenizer,
         allocator: Allocator,
@@ -214,6 +232,22 @@ pub const Tokenizer = union(enum) {
         };
     }
 
+    /// Number of `prompt_tokens` that the next turn of the chat repeats: those before the generation
+    /// prompt. 0 if that point is unknown. `prompt_tokens` is `encodeChatAlloc` of `rendered`.
+    pub fn historyLen(
+        self: *const Tokenizer,
+        allocator: Allocator,
+        rendered: *const RenderedChat,
+        prompt_tokens: []const u32,
+    ) Allocator.Error!u32 {
+        if (self.* != .quicktok or rendered.* != .spans) return 0;
+        const n = self.quicktok.tok.tokensBeforeGenerationPrompt(allocator, &rendered.spans, prompt_tokens) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return 0,
+        };
+        return std.math.cast(u32, n) orelse 0;
+    }
+
     pub fn newDecodeStream(self: *const Tokenizer, skip_special_tokens: bool) TokenizerError!DecodeStream {
         return switch (self.*) {
             .quicktok => |q| .{
@@ -247,9 +281,14 @@ pub const Tokenizer = union(enum) {
 };
 
 pub const ToolChoice = qt.ToolChoice;
+pub const ToolDialect = qt.ToolDialect;
 pub const ParsedToolCall = qt.ParsedToolCall;
 pub const ForcedTool = qt.ForcedTool;
 pub const ToolScan = qt.ToolScan;
+pub const detectToolDialect = qt.detectToolDialect;
+pub const dialectPassthroughMarkers = qt.dialectPassthroughMarkers;
+pub const stripMarkersAlloc = qt.stripMarkersAlloc;
+pub const cleanNonToolTextAlloc = qt.cleanNonToolTextAlloc;
 pub const freeParsedToolCalls = qt.freeParsedToolCalls;
 pub const parseToolCallsFromContentAlloc = qt.parseToolCallsFromContentAlloc;
 pub const visibleToolPreamble = qt.visibleToolPreamble;
@@ -372,11 +411,12 @@ pub const ChatTemplate = union(enum) {
         raw_req_json: []const u8,
         now_unix_secs: ?i64,
         has_tools: bool,
+        options: qt.RenderOptions,
     ) TemplateRenderError!RenderedChat {
         return switch (self.*) {
             .quicktok => |set| blk: {
                 const tpl = if (has_tools and set.tool_use_tpl != null) set.tool_use_tpl.? else set.default_tpl;
-                const sp = tpl.renderSpansAlloc(allocator, raw_req_json, now_unix_secs) catch |err| return switch (err) {
+                const sp = tpl.renderSpansOptionsAlloc(allocator, raw_req_json, now_unix_secs, options) catch |err| return switch (err) {
                     error.OutOfMemory => error.OutOfMemory,
                     error.InvalidArg => error.InvalidArg,
                     error.InvalidUtf8 => error.InvalidUtf8,
@@ -399,6 +439,12 @@ pub const ChatTemplate = union(enum) {
             },
             .mock => |m| m.source_bytes,
         };
+    }
+
+    /// Detect the tool-call dialect of the active chat template (`.none` for unknown templates).
+    /// Single owner shared by tool parsing, forced `tool_choice` openers, and startup diagnostics.
+    pub fn toolDialect(self: *const ChatTemplate, has_tools: bool) ToolDialect {
+        return detectToolDialect(self.sourceBytes(has_tools));
     }
 
     /// Return the last diagnostic message for the current thread (if backed by `quicktok`).

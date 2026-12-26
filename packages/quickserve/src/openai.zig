@@ -1105,7 +1105,7 @@ pub const ActiveGeneration = struct {
         req_logprobs: u8,
         diag_ctx: DiagContext,
     ) StartResult {
-        return startWithToolGate(io, gpa, host, tracker, prompt_tokens, max_tokens, sampling, req_logprobs, null, diag_ctx);
+        return startWithToolGate(io, gpa, host, tracker, prompt_tokens, max_tokens, sampling, req_logprobs, .{}, null, diag_ctx);
     }
 
     pub fn startWithToolGate(
@@ -1117,10 +1117,11 @@ pub const ActiveGeneration = struct {
         max_tokens: u32,
         sampling: SamplingParams,
         req_logprobs: u8,
+        cache: qe.CacheHint,
         tool_gate: ?*const qe.ToolGate,
         diag_ctx: DiagContext,
     ) StartResult {
-        return startFull(io, gpa, host, tracker, prompt_tokens, max_tokens, sampling, req_logprobs, false, .{}, tool_gate, diag_ctx);
+        return startFull(io, gpa, host, tracker, prompt_tokens, max_tokens, sampling, req_logprobs, false, cache, tool_gate, diag_ctx);
     }
 
     pub fn startWithCache(
@@ -1369,6 +1370,18 @@ pub fn collectNonStreaming(
     prefix_text: []const u8,
     think_split: ?reasoning_mod.ThinkSplitConfig,
 ) CollectResult {
+    return collectNonStreamingWithPassthrough(arena, gen, tok, stops, prefix_text, think_split, &.{});
+}
+
+pub fn collectNonStreamingWithPassthrough(
+    arena: Allocator,
+    gen: *ActiveGeneration,
+    tok: *const tokenizer.Tokenizer,
+    stops: []const []const u8,
+    prefix_text: []const u8,
+    think_split: ?reasoning_mod.ThinkSplitConfig,
+    passthrough_tokens: []const reasoning_mod.PassthroughToken,
+) CollectResult {
     // A non-streamed request cannot detect client disconnect during generation; every early
     // server-side error (decode init, stop-matcher init, OOM) logs `finish=failed`.
     gen.finish = .failed;
@@ -1379,7 +1392,7 @@ pub fn collectNonStreaming(
         .err_type = "server_error",
     };
 
-    var splitter = reasoning_mod.ChatReasoningSplitter.init(arena, tok, stops, think_split) catch |err| switch (err) {
+    var splitter = reasoning_mod.ChatReasoningSplitter.initWithPassthrough(arena, tok, stops, think_split, passthrough_tokens) catch |err| switch (err) {
         error.OutOfMemory => return .{ .err = oom_err },
         else => return .{ .err = .{
             .status = .internal_server_error,
@@ -1517,6 +1530,20 @@ pub const StreamSummary = struct {
     finish_details: ?[]const u8 = null,
 };
 
+/// Close a streamed SSE response after emitting its final `finish_reason: "error"` chunk,
+/// matching the README stream-failure contract: no usage chunk, no `data: [DONE]`, clean
+/// chunked terminator, and `keep_alive = false` so the connection closes.
+pub fn endFailedSseStream(
+    req: *std.http.Server.Request,
+    bw: *std.http.BodyWriter,
+    gen: *ActiveGeneration,
+) void {
+    req.head.keep_alive = false;
+    bw.end() catch {
+        gen.finish = .disconnected;
+    };
+}
+
 /// Single-owner SSE streaming drain loop driven by the same `ChatReasoningSplitter` as
 /// `collectNonStreaming`. `emitter` must expose
 /// `emitDelta(self, reasoning: []const u8, content: []const u8, logprob: ?stream_bridge.LogprobSnapshot, text_offset: usize) !void`.
@@ -1529,11 +1556,24 @@ pub fn drainStream(
     think_split: ?reasoning_mod.ThinkSplitConfig,
     emitter: anytype,
 ) !StreamSummary {
+    return drainStreamWithPassthrough(arena, gen, tok, stops, initial_emitted_bytes, think_split, &.{}, emitter);
+}
+
+pub fn drainStreamWithPassthrough(
+    arena: Allocator,
+    gen: *ActiveGeneration,
+    tok: *const tokenizer.Tokenizer,
+    stops: []const []const u8,
+    initial_emitted_bytes: usize,
+    think_split: ?reasoning_mod.ThinkSplitConfig,
+    passthrough_tokens: []const reasoning_mod.PassthroughToken,
+    emitter: anytype,
+) !StreamSummary {
     // Only failed client writes (`emitter.emitDelta`) log `finish=disconnected`; server-side errors
     // (decode failure, stop-matcher init, OOM) log `finish=failed`.
     gen.finish = .failed;
 
-    var splitter = try reasoning_mod.ChatReasoningSplitter.init(arena, tok, stops, think_split);
+    var splitter = try reasoning_mod.ChatReasoningSplitter.initWithPassthrough(arena, tok, stops, think_split, passthrough_tokens);
     defer splitter.deinit();
 
     var emitted_bytes = initial_emitted_bytes;
@@ -2115,6 +2155,10 @@ pub fn handleCompletions(
             gen.finish = .disconnected;
             return;
         };
+        if (std.mem.eql(u8, summary.finish_reason, "error")) {
+            endFailedSseStream(req, &bw, &gen);
+            return;
+        }
         if (comp_req.include_usage) {
             writeCompletionUsageSseChunk(&bw, cmpl_id, created, comp_req.model, summary.prompt_tokens, summary.completion_tokens) catch {
                 gen.finish = .disconnected;
