@@ -1997,7 +1997,7 @@ fn addZigCheckHandles(
     }
     test_step.dependOn(&run_check.step);
 
-    const zc_step = b.step("zigcheck", "Run std.zig.Ast source owner-rule checker and unit tests");
+    const zc_step = b.step("zigcheck", "Run std.zig.Ast source owner-rule checker and unit tests, and the package and kernel-group checks");
     zc_step.dependOn(&run_unit.step);
     zc_step.dependOn(&run_check.step);
     return .{ .step = zc_step, .exe = exe, .skip_root_dir = detected_skip_root_dir };
@@ -3796,7 +3796,7 @@ pub fn build(b: *std.Build) void {
             .target = b.graph.host,
             .optimize = optimize,
         });
-        const kg_check_mod = b.createModule(.{
+        const kg_check_opts: std.Build.Module.CreateOptions = .{
             .root_source_file = b.path("packages/groups/kernel_groups_check.zig"),
             .target = b.graph.host,
             .optimize = optimize,
@@ -3809,10 +3809,15 @@ pub fn build(b: *std.Build) void {
                 .{ .name = "quickgroup_common_header", .module = core.quickgroup_common_header_host.? },
                 .{ .name = "metal_units", .module = core.test_metal_units_host.? },
             },
-        });
+        };
+        const kg_check_mod = b.createModule(kg_check_opts);
+        // The program that checks the tree is always ReleaseSafe, as zigcheck is: every `zig build zigcheck` runs it, and in Debug it
+        // takes several times as long.
+        var kg_check_exe_opts = kg_check_opts;
+        kg_check_exe_opts.optimize = .ReleaseSafe;
         const kg_check_exe = b.addExecutable(.{
             .name = "kernel-groups-check",
-            .root_module = kg_check_mod,
+            .root_module = b.createModule(kg_check_exe_opts),
         });
         const run_kg_check = b.addRunArtifact(kg_check_exe);
         run_kg_check_opt = run_kg_check;
@@ -3845,16 +3850,18 @@ pub fn build(b: *std.Build) void {
 
         const pkg_deps_step = b.step(
             "package-deps-check",
-            "Verify repo-wide package-graph invariants (A1, A2) and kernel-group invariants (R1-R5) (#905)",
+            "Verify repo-wide package-graph invariants (A1-A3) and kernel-group invariants (R1-R5) (#905)",
         );
         pkg_deps_step.dependOn(&run_kg_check.step);
         pkg_deps_step.dependOn(&run_kg_check_tests.step);
 
         const kg_check_step = b.step(
             "kernel-groups-check",
-            "Verify kernel-group unit lists (R1), backends.tsv (R2), metal_units modes (R2b), endpoints (R3), manifest deps/cycles (R4), and package graph (A1/A2)",
+            "Verify kernel-group unit lists (R1), backends.tsv (R2), metal_units modes (R2b), endpoints (R3), manifest deps/cycles (R4), and package graph (A1-A3)",
         );
         kg_check_step.dependOn(pkg_deps_step);
+        // The rules that a new file breaks most often are these and zigcheck's: one command before a push runs both.
+        zc_handles.step.dependOn(&run_kg_check.step);
         test_step.dependOn(pkg_deps_step);
     }
     const kg_fusion_generated_test_mod = b.createModule(.{
