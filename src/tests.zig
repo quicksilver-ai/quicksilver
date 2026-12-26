@@ -15869,6 +15869,49 @@ test "stock_fft: planFft covers Stockham, Rader, Bluestein, four-step pow2, and 
     try std.testing.expectEqual(@as(i32, 16384), p4099.bluestein_n);
 
     try std.testing.expectError(qs.Error.UnsupportedOperation, sf.planFft(4096 * 4096 * 2));
+
+    // #1681: 2048 rows of 2^20 are the most a four-step transform takes. Bluestein counts the padded row.
+    const p1m = try sf.planFft(1 << 20);
+    try std.testing.expectEqual(sf.MAX_FOUR_STEP_ELEMENTS, sf.fourStepElements(p1m, &.{ 2048, 1 << 20 }, 1));
+    try std.testing.expectEqual(sf.MAX_FOUR_STEP_ELEMENTS, sf.fourStepElements(p1m, &.{ 1 << 20, 2, 1024 }, 0));
+    try std.testing.expectEqual(3 * 16384, sf.fourStepElements(p4099, &.{ 3, 4099 }, 1));
+}
+
+test "stock_route: #1681 only quantized kernels with 64-bit offsets take a transposed weight of any size" {
+    const sr = quickmlx.mlx.stock_route;
+    const none = std.math.maxInt(u64);
+    const base: sr.QmmCall = .{
+        .mode = .affine,
+        .dtype = .bfloat16,
+        .bits = 4,
+        .group_size = 64,
+        .transpose = true,
+        .m = 1,
+        .n = 4096,
+        .k = 2048,
+        .x_offset = 0,
+        .w_offset = 0,
+        .supports_nax = true,
+        .arch_gen = 17,
+        .arch_size = 's',
+        .gpu_cores = 40,
+    };
+    var call = base;
+    for ([_]struct { m: u32, k: u32, nax: bool, choice: std.meta.Tag(sr.MlxQmmChoice), limit: u64 }{
+        .{ .m = 1, .k = 2048, .nax = true, .choice = .qmv_fast, .limit = 1 << 31 },
+        .{ .m = 1, .k = 2112, .nax = true, .choice = .qmv, .limit = 1 << 31 },
+        .{ .m = 1, .k = 128, .nax = true, .choice = .qmv_quad, .limit = 1 << 33 },
+        .{ .m = 2, .k = 2048, .nax = true, .choice = .qmv_wide, .limit = 1 << 31 },
+        .{ .m = 12, .k = 2048, .nax = true, .choice = .qmv_nax, .limit = none },
+        .{ .m = 12, .k = 2048, .nax = false, .choice = .qmv_mma, .limit = none },
+    }) |c| {
+        call.m = c.m;
+        call.k = c.k;
+        call.supports_nax = c.nax;
+        errdefer std.debug.print("{t}\n", .{c.choice});
+        try std.testing.expectEqual(c.choice, std.meta.activeTag(sr.chooseQmm(call)));
+        try std.testing.expectEqual(c.limit, sr.routeQmm(call).stock.max_weight_bytes);
+    }
 }
 
 test "stock_fft: complex64 GPU array is refused by uint64/generic GPU ops (never runs uint64 kernel)" {

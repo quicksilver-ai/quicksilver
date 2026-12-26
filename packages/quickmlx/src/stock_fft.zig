@@ -2245,6 +2245,18 @@ fn multiUploadBluesteinFft(
     }
 }
 
+/// The four-step kernels keep the position of an element in `int` (`fft/readwrite.h:261-265`, #1681).
+pub const MAX_FOUR_STEP_ELEMENTS: u64 = 1 << 31;
+
+/// The elements a four-step transform goes through. Bluestein pads each row to `bluestein_n`.
+pub fn fourStepElements(plan: FFTPlan, shape: []const i32, axis: usize) u64 {
+    var count: u64 = @intCast(if (plan.bluestein_n > 0) plan.bluestein_n else plan.n);
+    for (shape, 0..) |d, i| {
+        if (i != axis) count *|= @intCast(d);
+    }
+    return count;
+}
+
 /// Stock `four_step_fft` (`mlx/backend/metal/fft.cpp:498-529`).
 fn fourStepFft(
     in_box: *LogicalBox,
@@ -2256,6 +2268,8 @@ fn fourStepFft(
     plan: FFTPlan,
     reuse_out: ?*LogicalBox,
 ) ext.Error!*LogicalBox {
+    // Before the passes, because each one allocates an array of this size.
+    try op_contract.checkCount(fourStepElements(plan, out_shape, axis), MAX_FOUR_STEP_ELEMENTS);
     if (plan.bluestein_n == -1) {
         const temp_shape = if (real and inverse) out_shape else in_box.meta().shapeSlice();
         const step0 = FourStepParams{ .required = true, .first_step = true, .n1 = plan.n1, .n2 = plan.n2 };
