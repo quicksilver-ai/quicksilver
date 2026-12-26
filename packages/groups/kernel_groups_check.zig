@@ -147,8 +147,8 @@ pub const NONFINITE_ALLOWLIST = [_]NonfiniteAllowlistEntry{
         .reason = "existing qs_clamp_f32 / qs_simd_max_fast calls pending qs_nonfinite.h migration",
     },
     .{
-        .rel_path = "packages/groups/llm/kernels/qs_llm_transcendental.qk.hpp",
-        .max_calls = 9,
+        .rel_path = "packages/groups/llm/kernels/llm_transcendental_core.qkh.hpp",
+        .max_calls = 7,
         .reason = "existing qs_max_f32 / qs_clamp_f32 / qs_simd_max_fast calls pending qs_nonfinite.h migration",
     },
     .{

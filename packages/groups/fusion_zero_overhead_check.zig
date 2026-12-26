@@ -590,7 +590,7 @@ fn checkMetalFpContractPolicy(
     }) |tc| {
         const ll_nf = try std.fs.path.join(allocator, &.{ work_dir, tc.ll_name });
         defer allocator.free(ll_nf);
-        try compileMetalAir(allocator, io, metal_bin, sdk_path, "metal4.0", tc.mode, true, p_nf, ll_nf);
+        try compileMetalAir(allocator, io, metal_bin, sdk_path, "metal4.0", tc.mode, true, false, p_nf, ll_nf);
         const ir_nf = try cwd.readFileAlloc(io, ll_nf, allocator, .limited(4 * 1024 * 1024));
         defer allocator.free(ir_nf);
         try verifyNonfiniteAirIr(ir_nf, tc.label);
