@@ -204,17 +204,15 @@ pub const Device = struct {
             .written_slots = ck.written_slots,
             .math_mode = math_mode,
             .kernel_id = op_contract.pipelineKernelId(fn_name_z),
+            .has_fn_consts = (fc.len > 0),
+            .fn_consts_hash = if (fc.len > 0) PipelineCache.hashFnConstants(fc) else 0,
         };
     }
 
     pub fn compileBundle(self: Device, bundle: KernelBundle) Error!Pipeline {
-        return self.compileBundleFc(bundle, &.none);
-    }
-
-    pub fn compileBundleFc(self: Device, bundle: KernelBundle, fc: *const FnConstants) Error!Pipeline {
         try bundle.preflight(self.vt.kind);
         const target = bundle.sourceFor(self.vt.kind) orelse return Error.UnsupportedOperation;
-        return self.compileKernelFc(target.lang, target.src, bundle.fn_name_z, bundle.math_mode, fc);
+        return self.compileKernel(target.lang, target.src, bundle.fn_name_z, bundle.math_mode);
     }
 
     /// Metal convenience wrapper compiling an MSL source string directly.
@@ -341,6 +339,13 @@ pub const Pipeline = struct {
     verify_name: []const u8 = "",
     math_mode: MathMode,
     kernel_id: u64 = 0,
+    /// True whenever this pipeline was compiled with one or more Metal function constants,
+    /// regardless of whether it was created via `PipelineCache` or `Device.compileKernelFc`.
+    /// `Encoder.bindPipeline` refuses any pipeline with `has_fn_consts == true`; callers must
+    /// go through `quickgroup_fusion.params.bindSpecialized` / `Encoder.bindSpecializedPipeline`.
+    has_fn_consts: bool = false,
+    /// Wyhash digest of canonical `FnConstants.slice()` bytes when `has_fn_consts == true`.
+    fn_consts_hash: u64 = 0,
     /// Non-null when compiled with one or more Metal function constants via `PipelineCache`.
     /// Points to the cache entry's immutable `FnConstants` snapshot so host bind checks can
     /// verify every specialized constant against runtime `Params` in all build modes.
@@ -465,6 +470,12 @@ pub const PipelineCache = struct {
         self.in_flight.deinit(self.allocator);
         _ = std.c.pthread_mutex_unlock(&self.mu);
         _ = std.c.pthread_mutex_destroy(&self.mu);
+    }
+
+    pub fn hashFnConstants(fc: *const FnConstants) u64 {
+        var h = std.hash.Wyhash.init(0xFC1695_0001);
+        h.update(std.mem.sliceAsBytes(fc.slice()));
+        return h.final();
     }
 
     pub fn hashKey(kind: BackendKind, lang: KernelLanguage, source: []const u8, fn_name: []const u8, math_mode: MathMode) u64 {

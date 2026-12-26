@@ -667,6 +667,96 @@ pub fn collectUniqueHeaders(allocator: std.mem.Allocator, root: tree.Root) ![][]
     return allocator.dupe([]const u8, v.seen[0..v.seen_count]);
 }
 
+/// Idempotent Metal macro guard switching `QS_PARAM_REF(T)` from `constant const T&` to
+/// `const thread T&` so `.qkh.hpp` cores and hooks accept the thread-space `qs__p_eff`
+/// struct synthesized from `[[function_constant]]` values. Emitted right after `qs_kernel.h`
+/// by `assembleMetalShader` (for generators that inline `.qkh.hpp` before `abi_hdr`) and at
+/// the top of `writeRootHeader` (for generators that emit `abi_hdr` before `.qkh.hpp`); the
+/// `QS__FC_PARAM_REF_PUSHED` guard makes a second occurrence a no-op.
+pub const METAL_FN_CONST_PARAM_REF_PUSH: []const u8 =
+    "#if defined(__METAL_VERSION__) && !defined(QS__FC_PARAM_REF_PUSHED)\n" ++
+    "#define QS__FC_PARAM_REF_PUSHED 1\n" ++
+    "#pragma push_macro(\"QS_PARAM_REF\")\n" ++
+    "#undef QS_PARAM_REF\n" ++
+    "#define QS_PARAM_REF(T) const thread T&\n" ++
+    "#endif\n";
+
+/// Matching restore guard emitted at the end of `emitDeviceKernelBody` when `fn_consts.len > 0`.
+pub const METAL_FN_CONST_PARAM_REF_POP: []const u8 =
+    "#if defined(__METAL_VERSION__) && defined(QS__FC_PARAM_REF_PUSHED)\n" ++
+    "#pragma pop_macro(\"QS_PARAM_REF\")\n" ++
+    "#undef QS__FC_PARAM_REF_PUSHED\n" ++
+    "#endif\n";
+
+/// Returns `METAL_FN_CONST_PARAM_REF_PUSH` when `abi.fn_consts.len > 0`, else `""`.
+/// Generators that inline `.qkh.hpp` headers before `emitRootHeaderBody` can either call
+/// `assembleMetalShader` or emit this slice immediately after `qs_kernel.h`.
+pub fn metalFnConstParamRefPush(abi: params.RootAbiLayout) []const u8 {
+    return if (abi.fn_consts.len > 0) METAL_FN_CONST_PARAM_REF_PUSH else "";
+}
+
+/// Ordered sections for `assembleMetalShader`. No default field values (verified by
+/// `assertTypeZeroDefaults`); pass `""` for unused optional sections.
+pub const MetalShaderParts = struct {
+    prefix: []const u8,
+    qs_kernel_h: []const u8,
+    extra_headers: []const u8,
+    core_headers: []const u8,
+    abi_hdr: []const u8,
+    dev_body: []const u8,
+};
+
+/// Assemble a complete Metal shader unit, inserting `METAL_FN_CONST_PARAM_REF_PUSH` right
+/// after `qs_kernel.h` (before `extra_headers` and `core_headers`) when `abi.fn_consts.len > 0`.
+/// Graphs with `abi.fn_consts.len == 0` emit zero extra bytes.
+pub fn assembleMetalShader(
+    allocator: std.mem.Allocator,
+    abi: params.RootAbiLayout,
+    parts: MetalShaderParts,
+) ![]u8 {
+    const fc_push = metalFnConstParamRefPush(abi);
+    var total_len: usize = parts.prefix.len + parts.qs_kernel_h.len + 1 +
+        parts.abi_hdr.len + 1 + parts.dev_body.len + 1;
+    if (fc_push.len > 0) total_len += fc_push.len + 1;
+    if (parts.extra_headers.len > 0) total_len += parts.extra_headers.len + 1;
+    if (parts.core_headers.len > 0) total_len += parts.core_headers.len + 1;
+
+    const out = try allocator.alloc(u8, total_len);
+    var pos: usize = 0;
+    const append = struct {
+        inline fn slice(dst: []u8, cursor: *usize, src: []const u8) void {
+            @memcpy(dst[cursor.* .. cursor.* + src.len], src);
+            cursor.* += src.len;
+        }
+        inline fn byte(dst: []u8, cursor: *usize, b: u8) void {
+            dst[cursor.*] = b;
+            cursor.* += 1;
+        }
+    };
+
+    if (parts.prefix.len > 0) append.slice(out, &pos, parts.prefix);
+    append.slice(out, &pos, parts.qs_kernel_h);
+    append.byte(out, &pos, '\n');
+    if (fc_push.len > 0) {
+        append.slice(out, &pos, fc_push);
+        append.byte(out, &pos, '\n');
+    }
+    if (parts.extra_headers.len > 0) {
+        append.slice(out, &pos, parts.extra_headers);
+        append.byte(out, &pos, '\n');
+    }
+    if (parts.core_headers.len > 0) {
+        append.slice(out, &pos, parts.core_headers);
+        append.byte(out, &pos, '\n');
+    }
+    append.slice(out, &pos, parts.abi_hdr);
+    append.byte(out, &pos, '\n');
+    append.slice(out, &pos, parts.dev_body);
+    append.byte(out, &pos, '\n');
+    std.debug.assert(pos == total_len);
+    return out;
+}
+
 fn writeRootHeader(
     w: *std.Io.Writer,
     root: tree.Root,
@@ -694,13 +784,8 @@ fn writeRootHeader(
     }
 
     if (backend == .metal and abi.fn_consts.len > 0) {
-        try w.writeAll(
-            "#if defined(__METAL_VERSION__)\n" ++
-                "#pragma push_macro(\"QS_PARAM_REF\")\n" ++
-                "#undef QS_PARAM_REF\n" ++
-                "#define QS_PARAM_REF(T) const thread T&\n" ++
-                "#endif\n\n",
-        );
+        try w.writeAll(METAL_FN_CONST_PARAM_REF_PUSH);
+        try w.writeByte('\n');
     }
 
     // Forward-declare compute hook structs and guarded narrowed Ctx structs via tree.walk.
@@ -1120,11 +1205,7 @@ pub fn emitDeviceKernelBody(
     }
     try w.writeAll("}\n");
     if (use_fn_consts) {
-        try w.writeAll(
-            "#if defined(__METAL_VERSION__)\n" ++
-                "#pragma pop_macro(\"QS_PARAM_REF\")\n" ++
-                "#endif\n",
-        );
+        try w.writeAll(METAL_FN_CONST_PARAM_REF_POP);
     }
 
     return aw.toOwnedSlice();
@@ -1599,14 +1680,48 @@ test "codegen: opt-in fn_const_params emits Metal function constants while leavi
     defer std.testing.allocator.free(fc_hdr);
     const fc_dev = try emitDeviceKernelBody(std.testing.allocator, fc_root, fc_abi, .fast_lossless, .metal);
     defer std.testing.allocator.free(fc_dev);
-    try std.testing.expect(std.mem.indexOf(u8, fc_hdr, "#pragma push_macro(\"QS_PARAM_REF\")\n#undef QS_PARAM_REF\n#define QS_PARAM_REF(T) const thread T&") != null);
+    try std.testing.expect(std.mem.indexOf(u8, fc_hdr, METAL_FN_CONST_PARAM_REF_PUSH) != null);
     try std.testing.expect(std.mem.indexOf(u8, fc_hdr, "QS_STATIC_CONSTEXPR qs_u32 fc__total_elems = 0u;") != null);
     try std.testing.expect(std.mem.indexOf(u8, fc_hdr, "fc__scale") == null);
     try std.testing.expect(std.mem.indexOf(u8, fc_dev, "constant qs_u32 qs__fc__smoke_map_scaled__total_elems [[function_constant(0)]];") != null);
     try std.testing.expect(std.mem.indexOf(u8, fc_dev, "is_function_constant_defined(qs__fc__smoke_map_scaled__total_elems) ? qs__fc__smoke_map_scaled__total_elems : qs__params.qs__op_total_elems,") != null);
     try std.testing.expect(std.mem.indexOf(u8, fc_dev, "        qs__params.qs__op_scale\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, fc_dev, "(qs__b, qs__p_eff QS_METAL_PASS_ATTRS);") != null);
-    try std.testing.expect(std.mem.indexOf(u8, fc_dev, "#pragma pop_macro(\"QS_PARAM_REF\")") != null);
+    try std.testing.expect(std.mem.indexOf(u8, fc_dev, METAL_FN_CONST_PARAM_REF_POP) != null);
+
+    // 2b. assembleMetalShader places METAL_FN_CONST_PARAM_REF_PUSH right after qs_kernel.h
+    //     (BEFORE core_headers that use QS_PARAM_REF), and emits zero override bytes when
+    //     fn_consts is empty.
+    const fake_qkh = "struct DummyCore { template <typename B> static void run(QS_PARAM_REF(typename B::Params) p); };";
+    const fc_assembled = try assembleMetalShader(std.testing.allocator, fc_abi, .{
+        .prefix = "// prefix\n",
+        .qs_kernel_h = "#define QS_PARAM_REF(T) constant const T&",
+        .extra_headers = "// extra",
+        .core_headers = fake_qkh,
+        .abi_hdr = fc_hdr,
+        .dev_body = fc_dev,
+    });
+    defer std.testing.allocator.free(fc_assembled);
+    const qsk_pos = std.mem.indexOf(u8, fc_assembled, "#define QS_PARAM_REF(T) constant const T&").?;
+    const push_pos = std.mem.indexOf(u8, fc_assembled, METAL_FN_CONST_PARAM_REF_PUSH).?;
+    const core_pos = std.mem.indexOf(u8, fc_assembled, fake_qkh).?;
+    const pop_pos = std.mem.indexOf(u8, fc_assembled, METAL_FN_CONST_PARAM_REF_POP).?;
+    try std.testing.expect(qsk_pos < push_pos);
+    try std.testing.expect(push_pos < core_pos);
+    try std.testing.expect(core_pos < pop_pos);
+
+    const base_assembled = try assembleMetalShader(std.testing.allocator, base_abi, .{
+        .prefix = "// prefix\n",
+        .qs_kernel_h = "#define QS_PARAM_REF(T) constant const T&",
+        .extra_headers = "",
+        .core_headers = fake_qkh,
+        .abi_hdr = base_hdr,
+        .dev_body = base_dev,
+    });
+    defer std.testing.allocator.free(base_assembled);
+    try std.testing.expect(std.mem.indexOf(u8, base_assembled, "QS__FC_PARAM_REF_PUSHED") == null);
+    try std.testing.expectEqualStrings("", metalFnConstParamRefPush(base_abi));
+    try std.testing.expectEqualStrings(METAL_FN_CONST_PARAM_REF_PUSH, metalFnConstParamRefPush(fc_abi));
 
     // 3. Non-Metal backend (.cuda) is byte-identical with or without fn_const_params.
     const cuda_base_hdr = try emitRootHeaderBody(std.testing.allocator, base_root, comptime params.deriveRootAbiLayout(base_root, .cuda), .fast_lossless, .cuda);
@@ -1636,4 +1751,27 @@ test "codegen: emitDeviceKernelBody refuses fn_consts when hasParamsBinding is f
         error.FnConstRequiresParams,
         emitDeviceKernelBody(std.testing.allocator, root, bad_abi, .fast_lossless, .metal),
     );
+}
+
+test "error-path: assembleMetalShader" {
+    const graphs = @import("graphs.zig");
+    const qsgate = @import("qsgate");
+    const fc_root = comptime graphs.graph_smoke_map_scaled.single.withFnConstParams(&.{"total_elems"});
+    const fc_abi = comptime params.deriveRootAbiLayout(fc_root, .metal);
+    const parts: MetalShaderParts = .{
+        .prefix = "// pfx\n",
+        .qs_kernel_h = "// qs_kernel.h",
+        .extra_headers = "// extra",
+        .core_headers = "// core",
+        .abi_hdr = "// abi",
+        .dev_body = "// dev",
+    };
+    const runs = try qsgate.run(struct {
+        fn run(alloc: std.mem.Allocator, abi: params.RootAbiLayout, p: MetalShaderParts) !void {
+            const out = try assembleMetalShader(alloc, abi, p);
+            defer alloc.free(out);
+            try std.testing.expect(std.mem.indexOf(u8, out, METAL_FN_CONST_PARAM_REF_PUSH) != null);
+        }
+    }.run, .{ fc_abi, parts });
+    try std.testing.expect(runs >= 2);
 }

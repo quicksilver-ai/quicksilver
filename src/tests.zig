@@ -11923,10 +11923,26 @@ test "PipelineCache: getOrCompileBundleFc isolates distinct model constants and 
     try std.testing.expect(static_fc_a != static_fc_b);
     try std.testing.expect(static_fc_a != static_none);
 
-    // 6. Device.compileBundleFc forwards fc directly and returns distinct handles.
-    const direct_a = try dev.compileBundleFc(bundle, &fc_a);
-    const direct_b = try dev.compileBundleFc(bundle, &fc_b);
-    try std.testing.expect(direct_a.raw != direct_b.raw);
+    // 6. Encoder.bindPipeline MUST refuse any specialized pipeline (cached or direct compileKernelFc)
+    //    so callers cannot skip constant-vs-Params verification; bindSpecializedPipeline enforces
+    //    exact constant-set matching and accepts matching sets, while unspecialized p_none keeps
+    //    working with bindPipeline.
+    var graph = qs.ReplayGraph.init(std.testing.allocator);
+    defer graph.deinit();
+    const tt = qs.op_contract.mintTestTicket();
+    var rec_enc: qs.Encoder = .{ .vt = dev.vt, .raw = null };
+    try rec_enc.attachRecorder(&graph);
+    try std.testing.expectError(qs.Error.UnvalidatedDispatch, rec_enc.bindPipeline(tt, p_a));
+    try std.testing.expectError(qs.Error.UnvalidatedDispatch, rec_enc.bindPipeline(tt, p_b));
+    const direct_a = try dev.compileKernelFc(.msl, bundle.msl_source.?, bundle.fn_name_z, .mlx_safe, &fc_a);
+    try std.testing.expect(direct_a.has_fn_consts);
+    try std.testing.expectError(qs.Error.UnvalidatedDispatch, rec_enc.bindPipeline(tt, direct_a));
+    try std.testing.expectError(qs.Error.FnConstParamMismatch, rec_enc.bindSpecializedPipeline(tt, p_a, &fc_b));
+    try std.testing.expectError(qs.Error.FnConstParamMismatch, rec_enc.bindSpecializedPipeline(tt, direct_a, &fc_b));
+    try rec_enc.bindSpecializedPipeline(tt, p_a, &fc_a);
+    try rec_enc.bindSpecializedPipeline(tt, direct_a, &fc_a);
+    try rec_enc.bindPipeline(tt, p_none);
+    rec_enc.end();
 }
 
 test "plugin_boundary: acceptStruct, acceptStr, acceptLen, selfImage, and acceptCode" {

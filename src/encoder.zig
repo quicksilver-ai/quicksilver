@@ -1082,9 +1082,40 @@ pub const Encoder = struct {
         self.staged_slots = @splat(.{});
     }
 
-    /// Binds `pso` after verifying its comptime-hashed `kernel_id` against `ticket`.
-    /// Fails closed with `Error.UnvalidatedDispatch` before touching the backend vtable.
+    /// Bind an unspecialized compute pipeline after verifying its comptime-hashed `kernel_id`
+    /// against `ticket`. Refuses pipelines compiled with Metal function constants
+    /// (`Error.UnvalidatedDispatch`) so dispatchers cannot accidentally bypass constant-vs-`Params`
+    /// verification; specialized pipelines must bind via `quickgroup_fusion.params.bindSpecialized`
+    /// or `Encoder.bindSpecializedPipeline`.
     pub fn bindPipeline(self: *Encoder, ticket: op_contract.DispatchTicket, pso: Pipeline) Error!void {
+        if (pso.has_fn_consts or pso.fn_consts != null) return Error.UnvalidatedDispatch;
+        return self.bindPipelineInner(ticket, pso);
+    }
+
+    /// Bind a pipeline whose Metal function constants have been checked against `expected_fc`.
+    /// Enforces exact constant-set equality against `pso` in all build modes (including
+    /// `ReleaseFast`) and returns `Error.FnConstParamMismatch` on any discrepancy.
+    pub fn bindSpecializedPipeline(
+        self: *Encoder,
+        ticket: op_contract.DispatchTicket,
+        pso: Pipeline,
+        expected_fc: *const device.FnConstants,
+    ) Error!void {
+        if (pso.fn_consts) |actual| {
+            if (!std.mem.eql(u8, std.mem.sliceAsBytes(actual.slice()), std.mem.sliceAsBytes(expected_fc.slice()))) {
+                return Error.FnConstParamMismatch;
+            }
+        } else if (pso.has_fn_consts) {
+            if (expected_fc.len == 0 or pso.fn_consts_hash != device.PipelineCache.hashFnConstants(expected_fc)) {
+                return Error.FnConstParamMismatch;
+            }
+        } else if (expected_fc.len != 0) {
+            return Error.FnConstParamMismatch;
+        }
+        return self.bindPipelineInner(ticket, pso);
+    }
+
+    fn bindPipelineInner(self: *Encoder, ticket: op_contract.DispatchTicket, pso: Pipeline) Error!void {
         op_contract.checkBind(ticket, pso.kernel_id) catch return Error.UnvalidatedDispatch;
         if (self.raw) |raw| {
             const switched = self.last_pso_raw != pso.raw;

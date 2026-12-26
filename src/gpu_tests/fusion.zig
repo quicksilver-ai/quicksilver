@@ -1917,6 +1917,21 @@ test "gpu: quickgroup-fusion fn_const_params specialization, fallback, cache iso
     try std.testing.expect(pso_64.raw != pso_none.raw);
     try std.testing.expect(pso_128.raw != pso_none.raw);
 
+    // Core-headers-before-ABI-header assembly (used by downstream fusion generators) must
+    // also compile cleanly on Metal via `codegen.assembleMetalShader` without downstream
+    // `#undef QS_PARAM_REF` workarounds.
+    const msl_core_first = try kg_fusion.codegen.assembleMetalShader(std.testing.allocator, fc_abi, .{
+        .prefix = "",
+        .qs_kernel_h = kg_common.QS_KERNEL_HEADER,
+        .extra_headers = @embedFile("fusion_smoke_bf16_hooks_qkh"),
+        .core_headers = @embedFile("fusion_map_core_qkh"),
+        .abi_hdr = abi_body,
+        .dev_body = dev_body,
+    });
+    defer std.testing.allocator.free(msl_core_first);
+    const pso_cf_64 = try ctx.pipelines.getOrCompileFc(ctx.dev, msl_core_first, "qs_fus__smoke_map_scaled", .fast, &fc_64);
+    try std.testing.expect(pso_cf_64.has_fn_consts);
+
     // Unknown function constant index must fail closed.
     var fc_bad: qs.FnConstants = .{};
     try fc_bad.putUint32(7, 42);
@@ -1974,7 +1989,9 @@ test "gpu: quickgroup-fusion fn_const_params specialization, fallback, cache iso
     {
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
-        // 1a. Mismatched M=128 against pso_64 (compiled for M=64) MUST fail closed.
+        // 1a. Plain enc.bindPipeline MUST refuse specialized pso_64; mismatched M=128 against
+        //     pso_64 (compiled for M=64) MUST fail closed via bindSpecialized & requireAndBindSpecialized.
+        try std.testing.expectError(qs.Error.UnvalidatedDispatch, enc.bindPipeline(tt, pso_64));
         try std.testing.expectError(
             qs.Error.FnConstParamMismatch,
             kg_fusion.params.bindSpecialized(fc_root, &enc, tt, pso_64, &p_128),
@@ -2063,10 +2080,11 @@ test "gpu: quickgroup-fusion fn_const_params specialization, fallback, cache iso
         const out_0_op = try case.output("fc_out_0", .uint32, &.{1}, .{ .layout = .packed_no_contract });
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
-        try enc.bindPipeline(tt, pa);
+        try std.testing.expectError(qs.Error.UnvalidatedDispatch, enc.bindPipeline(tt, pa));
+        try enc.bindSpecializedPipeline(tt, pa, &fc_a);
         try enc.setTensor(out_a_op.tensor, 0);
         try enc.launchThreadgroups(tt, .{ 1, 1, 1 }, .{ 1, 1, 1 });
-        try enc.bindPipeline(tt, pb);
+        try enc.bindSpecializedPipeline(tt, pb, &fc_b);
         try enc.setTensor(out_b_op.tensor, 0);
         try enc.launchThreadgroups(tt, .{ 1, 1, 1 }, .{ 1, 1, 1 });
         try enc.bindPipeline(tt, p0);

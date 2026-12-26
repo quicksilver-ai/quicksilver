@@ -417,10 +417,13 @@ pub fn bindSpecialized(
     pso: qs.Pipeline,
     host_params: *const HostParamsType(root),
 ) c.Error!void {
-    if (pso.fn_consts) |pfc| {
+    if (pso.has_fn_consts or pso.fn_consts != null) {
+        const pfc = pso.fn_consts orelse return c.Error.FnConstParamMismatch;
         try verifyFnConstsMatchParams(root, pfc, host_params.*);
+        try enc.bindSpecializedPipeline(ticket, pso, pfc);
+    } else {
+        try enc.bindPipeline(ticket, pso);
     }
-    try enc.bindPipeline(ticket, pso);
     try enc.setValue(HostParamsType(root), host_params, comptime paramsSlot(root));
 }
 
