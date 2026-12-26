@@ -19,7 +19,7 @@ libs:
     source: github
     repo: quicksilver-ai/quicksilver
     subdir: packages/quickdevice
-    version: "^0.1.0"
+    version: "^0.1.1"
   quickengine:
     source: github
     repo: quicksilver-ai/quicksilver

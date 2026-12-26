@@ -122,12 +122,12 @@ pub const ParseError = error{
     UnknownSubcommand,
 };
 
-/// Dispatch `qsrv recipe show`, `qsrv recipe help` and `qsrv bench` BEFORE regular serve flag parsing (#824).
 /// Formats the `qsrv --version` output line (single owner shared by `main.zig` and unit tests).
 pub fn formatVersionLine(buf: []u8, version: []const u8, git_commit: []const u8) ![]const u8 {
     return std.fmt.bufPrint(buf, "qsrv {s} ({s})\n", .{ version, git_commit });
 }
 
+/// Dispatch `qsrv --version`, `qsrv recipe show`, `qsrv recipe help` and `qsrv bench` BEFORE regular serve flag parsing (#824).
 pub fn parseCommand(args: []const []const u8) ParseError!Command {
     if (args.len >= 1 and (std.mem.eql(u8, args[0], "--version") or std.mem.eql(u8, args[0], "-V") or std.mem.eql(u8, args[0], "version"))) {
         if (args.len != 1) return error.UnexpectedPositional;

@@ -4,6 +4,8 @@
 #
 # Single owner of repo-root-verified git HEAD resolution for build-time metadata
 # (shared by packages/quickpack/build.zig, packages/quickserve/build.zig, and root build.zig).
+# Note: records the checked-out HEAD commit (clean or dirty tree); pass -Dqsrv-commit=<id>
+# if a build needs an explicit custom identifier.
 #
 # Usage:
 #   resolve-git-rev.sh qpk  <pkg_dir> <out_zig> <required_zig_version>

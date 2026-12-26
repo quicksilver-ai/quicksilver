@@ -691,7 +691,8 @@ grep -Fq "unused waiver packages/quickpack/src/nonexistent_unused.zig" <<<"$unus
 echo "PASS 5: all 23 negative/security checks passed (archive traversal/links/dups/modes/closure/build, foreign libs, --package dup/bad/non-UTF-8, stale/unused waivers)"
 
 # 6. Rehearse qsrv (`packages/quickserve`) with its monorepo closure archive to verify
-#    `qpk publish --check --package quickserve --source-archive` passes with `publish: true`.
+#    `publish: true` clears and isolated `qpk publish --check` surfaces the expected
+#    `mlx_serve_text` out-of-band adapter blocker (update once that blocker is resolved).
 qsrv_dir="$work/qsrv-closure"
 mkdir -p "$qsrv_dir"
 qsrv_paths=(

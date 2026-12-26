@@ -11,6 +11,7 @@
 //! - `zig build test`            -> runs `quickpack-test`
 
 const std = @import("std");
+const quickdevice_build = @import("quickdevice");
 
 /// Creates the `qpk_build_opts` module supplying `host_metal_backend_rev: []const u8` (R5).
 /// - When `-Dhost-rev=<rev>` is supplied, passes it directly into `qpk_build_opts` where
@@ -33,11 +34,9 @@ fn createHostRevModule(
         opts.addOption([]const u8, "required_zig_version", req_zig);
         return opts.createModule();
     }
-    const gen = b.addSystemCommand(&.{"/bin/sh"});
+    const gen = b.addSystemCommand(&.{ "/bin/sh", "-c", quickdevice_build.RESOLVE_GIT_REV_SH, "resolve-git-rev.sh", "qpk" });
     gen.setName("qpk-host-rev");
     gen.has_side_effects = true;
-    gen.addFileArg(b.path("src/resolve-git-rev.sh"));
-    gen.addArg("qpk");
     gen.addDirectoryArg(b.path("."));
     const out_file = gen.addOutputFileArg("qpk_host_rev.zig");
     gen.addArg(req_zig);
@@ -240,7 +239,6 @@ pub fn build(b: *std.Build) void {
     b.addNamedLazyPath("qpk-cli", qpk_exe.getEmittedBin());
     b.addNamedLazyPath("qpk-patch-probe", qpk_patch_probe_exe.getEmittedBin());
     b.addNamedLazyPath("quickdevice-cli", qd_dep.namedLazyPath("quickdevice-cli"));
-    b.addNamedLazyPath("resolve-git-rev-sh", b.path("src/resolve-git-rev.sh"));
 
     const qd_bin_name = b.fmt("quickdevice{s}", .{target.result.exeFileExt()});
     const install_qpk = b.addInstallArtifact(qpk_exe, .{});

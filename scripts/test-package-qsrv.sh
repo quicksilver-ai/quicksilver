@@ -244,7 +244,7 @@ PY
 
   # U7: single-owner resolve-git-rev.sh verifies repo root and falls back to `unknown`
   #     when unpacked inside a user's unrelated git repo or outside git.
-  rev_script="$ROOT/packages/quickpack/src/resolve-git-rev.sh"
+  rev_script="$ROOT/packages/quickdevice/src/resolve-git-rev.sh"
   real_short="$(git -C "$ROOT" rev-parse --short=12 HEAD)"
   /bin/sh "$rev_script" qsrv "$ROOT/packages/quickserve" "$TMP/opts-repo.zig" "$ROOT/packages/quickserve/quickpack.yaml"
   if grep -Fq "pub const version: []const u8 = \"${VERSION}\";" "$TMP/opts-repo.zig" \

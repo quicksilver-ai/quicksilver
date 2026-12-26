@@ -187,11 +187,9 @@ pub fn build(b: *std.Build) void {
     });
 
     const qsrv_build_opts_mod = blk_opts: {
-        const gen = b.addSystemCommand(&.{"/bin/sh"});
+        const gen = b.addSystemCommand(&.{ "/bin/sh", "-c", quickdevice_build.RESOLVE_GIT_REV_SH, "resolve-git-rev.sh", "qsrv" });
         gen.setName("qsrv-build-opts");
         gen.has_side_effects = true;
-        gen.addFileArg(qpk_dep.namedLazyPath("resolve-git-rev-sh"));
-        gen.addArg("qsrv");
         gen.addDirectoryArg(b.path("."));
         const out_file = gen.addOutputFileArg("qsrv_build_opts.zig");
         gen.addFileArg(b.path("quickpack.yaml"));
