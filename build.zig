@@ -25,6 +25,7 @@ const nax_bf16_units = @import("packages/groups/nax_bf16/units.zig");
 const nax_int8_units = @import("packages/groups/nax_int8/units.zig");
 const nax_units = @import("packages/groups/nax/units.zig");
 const ops_units = @import("packages/groups/ops/units.zig");
+const nonfinite_splice = @import("packages/groups/common/nonfinite_splice.zig");
 
 const KernelGroupUnits = struct {
     name: []const u8,
@@ -2112,22 +2113,13 @@ pub fn build(b: *std.Build) void {
         null;
     if (has_quickpack and qpk_dep_opt == null) return;
 
-    // Export single-owner flattened `qs_kernel.h` (`QS_SPLICE_NONFINITE_BEGIN..END` spliced from
-    // `src/metal/qs_nonfinite.h`) for downstream fusion generators (`turbonax`, `qwen4`) via
-    // `qs_dep.namedLazyPath("qs_kernel_h")` and for AOT scripts via `zig build qs-kernel-h`.
-    const qs_kernel_h_flat: []const u8 = comptime blk: {
-        @setEvalBranchQuota(1_000_000);
-        const raw = @embedFile("packages/groups/common/include/qs_kernel.h");
-        const nf = @embedFile("src/metal/qs_nonfinite.h");
-        const begin_marker = "// QS_SPLICE_NONFINITE_BEGIN";
-        const end_marker = "// QS_SPLICE_NONFINITE_END";
-        const begin = std.mem.indexOf(u8, raw, begin_marker) orelse
-            @compileError("qs_kernel.h missing expected marker: " ++ begin_marker);
-        const end_rel = std.mem.indexOf(u8, raw[begin..], end_marker) orelse
-            @compileError("qs_kernel.h missing expected marker: " ++ end_marker);
-        const end = begin + end_rel + end_marker.len;
-        break :blk raw[0..begin] ++ nf ++ "\n" ++ raw[end..];
-    };
+    // Export single-owner flattened `qs_kernel.h` (via shared `nonfinite_splice.flattenComptime`)
+    // for downstream fusion generators (`turbonax`, `qwen4`) via `qs_dep.namedLazyPath("qs_kernel_h")`
+    // and for AOT scripts via `zig build qs-kernel-h`.
+    const qs_kernel_h_flat: []const u8 = nonfinite_splice.flattenComptime(
+        @embedFile("packages/groups/common/include/qs_kernel.h"),
+        @embedFile("src/metal/qs_nonfinite.h"),
+    );
     const qs_kernel_h_wf = b.addWriteFiles();
     const qs_kernel_h_lp = qs_kernel_h_wf.add("qs_kernel.h", qs_kernel_h_flat);
     b.addNamedLazyPath("qs_kernel_h", qs_kernel_h_lp);
@@ -3835,9 +3827,19 @@ pub fn build(b: *std.Build) void {
         .root_module = w64_fast_mod,
     }));
 
+    const qs_kernel_h_id_mod = b.createModule(.{
+        .root_source_file = b.path("packages/groups/common/test/qs_kernel_h_identity_test.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "quickgroup_common_header", .module = kg_common_hdr_mod }},
+    });
+    qs_kernel_h_id_mod.addAnonymousImport("exported_qs_kernel_h", .{ .root_source_file = qs_kernel_h_lp });
+    const run_qs_kernel_h_id = b.addRunArtifact(addQsTest(b, "qs-kernel-h-identity-test", qs_kernel_h_id_mod, filters));
+
     const kg_common_step = b.step("quickgroup-common-test", "Run quickgroup-common header, PTX emit, and Wave64 harness tests");
     kg_common_step.dependOn(&run_kg_common.step);
     kg_common_step.dependOn(&run_kg_common_hdr.step);
+    kg_common_step.dependOn(&run_qs_kernel_h_id.step);
     kg_common_step.dependOn(&run_metal_verify.step);
     kg_common_step.dependOn(&run_w64_precise.step);
     kg_common_step.dependOn(&run_w64_fast.step);
