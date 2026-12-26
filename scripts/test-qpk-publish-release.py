@@ -1893,6 +1893,161 @@ def main():
         assert r_tp_key.returncode != 0 and "QPK_RELEASE_KEY is disabled in release builds" in r_tp_key.stderr, r_tp_key.stderr
         print("PASS T15i (#1641 item 1): released qpk refuses official key bypasses, publishers/quicksilver-ai.pem, and env overrides")
 
+        # ── T18 (#1784 PR B): `source_only: true` skipped on ready-built install, walked on --from-source ──
+        pdir_so = os.path.join(repo_dir, "packages/pkg-so-pb")
+        os.makedirs(pdir_so, exist_ok=True)
+        so_manifest = (
+            "package:\n"
+            "  name: pkg-so-pb\n"
+            "  version: 0.1.0\n"
+            "  kind: lib\n"
+            "  license: Apache-2.0\n"
+            "bin:\n"
+            "  so-tool: bin/so-tool\n"
+            "libs:\n"
+            "  untagged-build-lib:\n"
+            "    source: github\n"
+            "    repo: demo/monorepo\n"
+            "    subdir: packages/untagged-build-lib\n"
+            "    version: \"^9.9.9\"\n"
+            "    source_only: true\n"
+            "  pkg-a:\n"
+            "    source: github\n"
+            "    repo: demo/monorepo\n"
+            "    subdir: packages/pkg-a\n"
+            "    version: \"^0.1.0\"\n"
+        )
+        with open(os.path.join(pdir_so, "quickpack.yaml"), "w") as f:
+            f.write(so_manifest)
+        os.makedirs(os.path.join(pdir_so, "bin"), exist_ok=True)
+        with open(os.path.join(pdir_so, "bin/so-tool"), "w") as f:
+            f.write("#!/bin/sh\necho ok\n")
+        os.chmod(os.path.join(pdir_so, "bin/so-tool"), 0o755)
+        pdir_untagged = os.path.join(repo_dir, "packages/untagged-build-lib")
+        os.makedirs(pdir_untagged, exist_ok=True)
+        with open(os.path.join(pdir_untagged, "quickpack.yaml"), "w") as f:
+            f.write(
+                "package:\n"
+                "  name: untagged-build-lib\n"
+                "  version: 0.1.0\n"
+                "  publish: false\n"
+                "  kind: lib\n"
+                "  license: Apache-2.0\n"
+            )
+        run_cmd(["git", "add", "-A"], cwd=repo_dir)
+        run_cmd(["git", "commit", "-m", "add pkg-so-pb for #1784 PR B"], cwd=repo_dir)
+        run_cmd(["git", "push", "origin", "main"], cwd=repo_dir)
+        so_src_tar = os.path.join(work, "pkg-so-pb-0.1.0-src.tar.gz")
+        run_cmd(["git", "archive", "--format=tar.gz", "-o", so_src_tar, "HEAD"], cwd=repo_dir)
+
+        so_pb_stage = os.path.join(work, "so-pb-stage")
+        os.makedirs(os.path.join(so_pb_stage, "bin"), exist_ok=True)
+        with open(os.path.join(so_pb_stage, "quickpack.yaml"), "w") as f:
+            f.write(so_manifest)
+        with open(os.path.join(so_pb_stage, "LICENSE"), "w") as f:
+            f.write(APACHE_TEXT)
+        so_bin_path = os.path.join(so_pb_stage, "bin/so-tool")
+        shutil.copyfile(os.path.join(pb_stage, "zig-out/bin/pkg-prebuilt-cli"), so_bin_path)
+        os.chmod(so_bin_path, 0o755)
+        so_bin_sha = hashlib.sha256(open(so_bin_path, "rb").read()).hexdigest()
+        so_pb_name = f"pkg-so-pb-0.1.0-{host_plat}.tar.gz"
+        so_pb_tar = os.path.join(work, so_pb_name)
+        run_cmd(["tar", "-C", so_pb_stage, "-czf", so_pb_tar, "LICENSE", "quickpack.yaml", "bin/so-tool"])
+        so_pb_sha = hashlib.sha256(open(so_pb_tar, "rb").read()).hexdigest()
+        so_meta_obj = {
+            "schema": 1,
+            "kind": "prebuilt",
+            "name": so_pb_name,
+            "sha256": so_pb_sha,
+            "os": host_os,
+            "arch": host_arch,
+            "binaries": [{"path": "bin/so-tool", "sha256": so_bin_sha}],
+            "toolchain": {"zig": "0.17.1"},
+        }
+        if host_os == "macos":
+            so_meta_obj["min_os"] = "15.0"
+        so_meta_path = os.path.join(work, f"{so_pb_name}.meta.json")
+        with open(so_meta_path, "w") as f:
+            json.dump(so_meta_obj, f)
+
+        r_pub_so = run_cmd(
+            [
+                qpk, "publish", "--apply", "--yes", "--package", "pkg-so-pb",
+                "--source-archive", so_src_tar,
+                "--asset", f"{so_pb_tar}={so_meta_path}",
+                "--asset", rel_pem_t14_path,
+                "--sign-key", sign_priv,
+            ],
+            cwd=repo_dir,
+            env=base_env,
+        )
+        assert "published pkg-so-pb-v0.1.0" in r_pub_so.stdout, r_pub_so.stdout
+
+        # Ready-built consumer: skips untagged `source_only: true` dep AND still fetches non-source_only `pkg-a`!
+        c_so_pb = os.path.join(work, "consumer-t18-pb")
+        os.makedirs(c_so_pb, exist_ok=True)
+        with open(os.path.join(c_so_pb, "quickpack.yaml"), "w") as f:
+            f.write(
+                "package:\n"
+                "  name: consumer-t18-pb\n"
+                "  version: 0.1.0\n"
+                "  license: Apache-2.0\n"
+                "libs:\n"
+                "  pkg-so-pb:\n"
+                "    source: github\n"
+                "    repo: demo/monorepo\n"
+                "    subdir: packages/pkg-so-pb\n"
+                "    version: \"^0.1.0\"\n"
+            )
+        r_so_pb = run_cmd([qpk, "lock", "--local", "--endpoint", "cpu"], cwd=c_so_pb, env=t14_env)
+        lock_so_pb = open(os.path.join(c_so_pb, "quickpack.lock")).read()
+        assert "pkg-so-pb:" in lock_so_pb, lock_so_pb
+        assert "pkg-a:" in lock_so_pb, f"non-source_only runtime dep pkg-a must still be walked:\n{lock_so_pb}"
+        assert "untagged-build-lib:" not in lock_so_pb, f"source_only dep must be skipped on ready-built install:\n{lock_so_pb}"
+        assert not os.path.exists(os.path.join(c_so_pb, ".quickpack/libs/untagged-build-lib"))
+
+        # Non-prebuilt (source) consumer: MUST walk `source_only: true` dep and fail VersionResolutionFailed!
+        c_so_src = os.path.join(work, "consumer-t18-src")
+        os.makedirs(c_so_src, exist_ok=True)
+        with open(os.path.join(c_so_src, "quickpack.yaml"), "w") as f:
+            f.write(
+                "package:\n"
+                "  name: consumer-t18-src\n"
+                "  version: 0.1.0\n"
+                "  license: Apache-2.0\n"
+                "libs:\n"
+                "  pkg-so-pb:\n"
+                "    source: path\n"
+                f"    path: {pdir_so}\n"
+            )
+        r_so_src = run_cmd([qpk, "lock", "--local", "--endpoint", "cpu", "--from-source"], cwd=c_so_src, env=t14_env, check=False)
+        assert r_so_src.returncode != 0 and "untagged-build-lib" in r_so_src.stderr, (
+            f"source install must walk source_only dep: rc={r_so_src.returncode}\n{r_so_src.stderr}"
+        )
+
+        # Package-script helper check: passes on repo manifests, refuses non-source_only path/unreleased sibling.
+        run_cmd([
+            "bash", "-c",
+            f'source "{os.path.join(repo_root, "scripts/package-lib.sh")}" && '
+            f'qs_pkg_verify_prebuilt_manifest_deps test "{os.path.join(repo_root, "packages/quickserve/quickpack.yaml")}" "{repo_root}" && '
+            f'qs_pkg_verify_prebuilt_manifest_deps test "{os.path.join(repo_root, "packages/quickpack/quickpack.yaml")}" "{repo_root}" && '
+            f'qs_pkg_verify_prebuilt_manifest_deps test "{os.path.join(repo_root, "packages/backends/quickmetal/quickpack.yaml")}" "{repo_root}"'
+        ])
+        bad_so_manifest = os.path.join(work, "bad-prebuilt-quickpack.yaml")
+        with open(bad_so_manifest, "w") as f:
+            f.write(
+                "package:\n  name: bad\n  version: 0.1.0\n  license: Apache-2.0\n"
+                "libs:\n  quickdevice:\n    source: github\n    repo: quicksilver-ai/quicksilver\n"
+                "    subdir: packages/quickdevice\n    version: \"^0.1.1\"\n"
+            )
+        r_bad_pkg = run_cmd([
+            "bash", "-c",
+            f'source "{os.path.join(repo_root, "scripts/package-lib.sh")}" && '
+            f'qs_pkg_verify_prebuilt_manifest_deps test "{bad_so_manifest}" "{repo_root}"'
+        ], check=False)
+        assert r_bad_pkg.returncode != 0 and "source_only: true" in r_bad_pkg.stderr, r_bad_pkg.stderr
+        print("PASS T18 (#1784 PR B): source_only deps skipped on ready-built install, walked on --from-source, and enforced by package scripts")
+
         srv.shutdown()
         print("test-qpk-publish-release: ALL CHECKS PASSED")
     finally:

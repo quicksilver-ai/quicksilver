@@ -305,3 +305,114 @@ for rel in expected:
         sys.exit(1)
 PY
 }
+
+# Verifies that every dependency declared in a ready-built package's `quickpack.yaml`
+# is either marked `source_only: true` (build-time only; skipped on ready-built install)
+# or resolvable by an end user (#1784 PR B):
+#   - Refuses `source_only: true` outside `libs:` / `kernels:`
+#   - Refuses non-`source_only` `source: path` dependencies
+#   - Refuses non-`source_only` `github:quicksilver-ai/quicksilver` monorepo `subdir:` deps
+#     whose target manifest does not declare `publish: true`
+#   - Refuses non-`source_only` `github`/`git` dependencies missing both `version:` and `rev:`
+qs_pkg_verify_prebuilt_manifest_deps() {
+  local caller="$1" manifest_path="$2" repo_root="${3:-.}"
+  python3 - "$caller" "$manifest_path" "$repo_root" <<'PY'
+import os, re, sys
+
+caller, manifest_path, repo_root = sys.argv[1], sys.argv[2], sys.argv[3]
+dep_sections = {"libs", "kernels", "backends", "models", "weights", "dependencies"}
+
+with open(manifest_path, "r", encoding="utf-8") as f:
+    lines = f.readlines()
+
+deps = []  # (section, name, fields_dict)
+cur_sec = None
+cur_dep = None
+cur_fields = {}
+
+def flush():
+    global cur_dep, cur_fields
+    if cur_sec is not None and cur_dep is not None:
+        deps.append((cur_sec, cur_dep, cur_fields))
+    cur_dep = None
+    cur_fields = {}
+
+for raw in lines:
+    stripped = raw.split("#", 1)[0].rstrip("\r\n")
+    if not stripped.strip():
+        continue
+    indent = len(stripped) - len(stripped.lstrip(" "))
+    content = stripped.strip()
+    if indent == 0:
+        flush()
+        if content.endswith(":"):
+            sec = content[:-1].strip()
+            cur_sec = sec if sec in dep_sections else None
+        else:
+            cur_sec = None
+    elif cur_sec is not None and indent == 2 and content.endswith(":"):
+        flush()
+        cur_dep = content[:-1].strip().strip('"').strip("'")
+        cur_fields = {}
+    elif cur_sec is not None and cur_dep is not None and indent == 4 and ":" in content:
+        k, v = content.split(":", 1)
+        cur_fields[k.strip()] = v.strip().strip('"').strip("'")
+flush()
+
+def target_declares_publish_true(subdir: str) -> bool:
+    target_manifest = os.path.join(repo_root, subdir, "quickpack.yaml")
+    if not os.path.isfile(target_manifest):
+        return False
+    in_pkg = False
+    with open(target_manifest, "r", encoding="utf-8") as tf:
+        for r in tf:
+            s = r.split("#", 1)[0].rstrip("\r\n")
+            if not s.strip():
+                continue
+            ind = len(s) - len(s.lstrip(" "))
+            c = s.strip()
+            if ind == 0:
+                in_pkg = (c == "package:")
+            elif in_pkg and ind == 2 and c.startswith("publish:"):
+                val = c.split(":", 1)[1].strip().lower()
+                return val == "true"
+    return False
+
+errors = []
+for sec, name, fields in deps:
+    so_raw = fields.get("source_only", "false").lower()
+    is_source_only = (so_raw == "true")
+    if is_source_only:
+        if sec not in ("libs", "kernels"):
+            errors.append(f"{sec}.{name}: source_only: true is only valid under libs: or kernels:")
+        continue
+
+    src = fields.get("source", "")
+    if src == "path" or src.startswith("path:"):
+        errors.append(f"{sec}.{name}: local path dependency in ready-built manifest must be marked source_only: true or published")
+        continue
+    if src in ("github", "git") or src.startswith(("github:", "git+")):
+        has_pin = bool(fields.get("version") or fields.get("rev") or ("@" in src))
+        if not has_pin:
+            errors.append(f"{sec}.{name}: unpinned {src} dependency in ready-built manifest is not user-resolvable")
+        repo = fields.get("repo", "")
+        subdir = fields.get("subdir", "")
+        if src.startswith("github:"):
+            rest = src[len("github:"):].split("@", 1)[0]
+            if "//" in rest:
+                repo, subdir = rest.split("//", 1)
+            else:
+                repo = rest
+        if repo == "quicksilver-ai/quicksilver" and subdir:
+            if not target_declares_publish_true(subdir):
+                errors.append(
+                    f"{sec}.{name}: monorepo subdir '{subdir}' does not declare publish: true; "
+                    f"mark source_only: true if build-time only or publish it independently"
+                )
+
+if errors:
+    for e in errors:
+        print(f"{caller}: {manifest_path}: {e}", file=sys.stderr)
+    sys.exit(1)
+PY
+}

@@ -32,11 +32,11 @@ pub const PACKAGE_KEYS = [_][]const u8{
 };
 pub const ENTRYPOINT_KEYS = [_][]const u8{ "library", "symbol", "shutdown_symbol", "build", "target", "arch" };
 pub const DEP_KEYS = [_][]const u8{
-    "kind",               "source",  "repo",     "url",   "path",
-    "subdir",             "version", "tag",      "rev",   "sha256",
-    "build",              "limits",  "optional", "size",  "endpoints",
-    "target",             "adapter", "patches",  "files", "entrypoints",
-    "endpoint_overrides",
+    "kind",        "source",             "repo",     "url",         "path",
+    "subdir",      "version",            "tag",      "rev",         "sha256",
+    "build",       "limits",             "optional", "source_only", "size",
+    "endpoints",   "target",             "adapter",  "patches",     "files",
+    "entrypoints", "endpoint_overrides",
 };
 pub const PATCH_MAP_KEYS = [_][]const u8{ "path", "src", "replace" };
 pub const LIMITS_KEYS = [_][]const u8{ "entries", "bytes" };
@@ -78,10 +78,10 @@ pub const LOCK_V4_ENTRY_KEYS = [_][]const u8{
 /// machine-local post-build `sha256:` (built outputs are verified via `.quickpack/.qpk-receipt`),
 /// requiring `prepared_sha256` on every entry, and recording `built: true` when a build ran.
 pub const LOCK_V5_ENTRY_KEYS = [_][]const u8{
-    "kind",                 "source",          "resolved",      "subdir",
-    "base_identity_sha256", "commit",          "tag",           "archive_name",
-    "archive_kind",         "archive_sha256",  "adapter",       "patches",
-    "limits",               "install_path",    "source_sha256", "prepared_sha256",
+    "kind",                 "source",         "resolved",      "subdir",
+    "base_identity_sha256", "commit",         "tag",           "archive_name",
+    "archive_kind",         "archive_sha256", "adapter",       "patches",
+    "limits",               "install_path",   "source_sha256", "prepared_sha256",
     "built",                "edges",
 };
 pub const LOCK_EDGE_KEYS = [_][]const u8{ "from", "want", "tag", "request_sha256" };
@@ -1216,6 +1216,9 @@ pub const DepSpec = struct {
     build_cmd: ?BuildSpec = null,
     archive_limits: ?DepLimits = null,
     optional: bool = false,
+    /// Build-time dependency needed only when building the declaring package from source (#1784).
+    /// Skipped (not fetched, built, or locked) when the parent package is satisfied by a ready-built archive.
+    source_only: bool = false,
     size: ?[]u8 = null,
     endpoints: std.ArrayListUnmanaged([]u8) = .empty,
     adapter_recipe: ?[]u8 = null,
@@ -1257,6 +1260,7 @@ pub const DepSpec = struct {
             .ref_from_default = self.ref_from_default,
             .archive_limits = self.archive_limits,
             .optional = self.optional,
+            .source_only = self.source_only,
         };
         errdefer out.deinit(a);
         if (self.size) |s| out.size = try a.dupe(u8, s);
@@ -1941,6 +1945,9 @@ pub const Manifest = struct {
                 if (d.optional) {
                     try w.writeAll("    optional: true\n");
                 }
+                if (d.source_only) {
+                    try w.writeAll("    source_only: true\n");
+                }
                 if (d.size) |sz| {
                     try w.writeAll("    size: ");
                     try qsyaml.writeScalar(w, sz);
@@ -2137,6 +2144,16 @@ fn parseDepFromMap(
             return error.InvalidManifest;
         }
         dep.optional = opt_v;
+    }
+    if (entries.getOptionalBool("source_only", null) catch return error.InvalidManifest) |so_v| {
+        if (so_v and dep.kind != .lib and dep.kind != .kernel) {
+            std.debug.print("qpk: 'source_only: true' is only supported on libs and kernels dependencies (got '{s}' on '{s}')\n", .{
+                dep.kind.sectionPrefix(),
+                name,
+            });
+            return error.InvalidManifest;
+        }
+        dep.source_only = so_v;
     }
     if (entries.get("size")) |sz_node| {
         if (!sz_node.isNull()) {
@@ -5156,6 +5173,41 @@ test "error-path: formatHumanSizeAlloc, DepSpec.formatSourceDisplayAlloc" {
         \\    optional: true
         \\
     ));
+    // #1784 PR B: source_only: true round-trips on libs and kernels, and fails closed on runtime sections.
+    {
+        var sm = try Manifest.parseFromYaml(gpa,
+            \\package:
+            \\  name: so-demo
+            \\  version: 0.1.0
+            \\libs:
+            \\  build_lib:
+            \\    source: path:./lib
+            \\    source_only: true
+            \\  rt_lib:
+            \\    source: path:./rt
+            \\kernels:
+            \\  k_src:
+            \\    source: path:./k
+            \\    source_only: true
+            \\
+        );
+        defer sm.deinit();
+        try std.testing.expect(sm.findDepConst("build_lib").?.source_only);
+        try std.testing.expect(!sm.findDepConst("rt_lib").?.source_only);
+        try std.testing.expect(sm.findDepConst("k_src").?.source_only);
+        const ser = try sm.serialize(gpa);
+        defer gpa.free(ser);
+        var sm2 = try Manifest.parseFromYaml(gpa, ser);
+        defer sm2.deinit();
+        try std.testing.expect(sm2.findDepConst("build_lib").?.source_only);
+        try std.testing.expect(!sm2.findDepConst("rt_lib").?.source_only);
+        try std.testing.expect(sm2.findDepConst("k_src").?.source_only);
+    }
+    for ([_][]const u8{ "weights", "backends", "models" }) |sec| {
+        const bad_so = try std.fmt.allocPrint(gpa, "{s}:\n  bad:\n    source: path:./x\n    source_only: true\n", .{sec});
+        defer gpa.free(bad_so);
+        try std.testing.expectError(error.InvalidManifest, Manifest.parseFromYaml(gpa, bad_so));
+    }
     // Zero / empty / control-char sizes are rejected.
     try std.testing.expectError(error.InvalidManifest, Manifest.parseFromYaml(gpa,
         \\weights:

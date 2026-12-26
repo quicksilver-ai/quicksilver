@@ -95,6 +95,7 @@ manifest_path="packages/quickserve/quickpack.yaml"
 notices_path="packages/quicktok/THIRD_PARTY_NOTICES.md"
 quicktok_lock="packages/quicktok/quickpack.lock"
 [[ -f "$manifest_path" ]] || { echo "package-qsrv: missing $manifest_path" >&2; exit 1; }
+qs_pkg_verify_prebuilt_manifest_deps package-qsrv "$manifest_path" "$repo_root"
 [[ -f LICENSE ]] || { echo "package-qsrv: missing root LICENSE" >&2; exit 1; }
 [[ -f "$notices_path" ]] || { echo "package-qsrv: missing $notices_path (required for compiled-in mlx-serve code)" >&2; exit 1; }
 [[ -f "$quicktok_lock" ]] || { echo "package-qsrv: missing $quicktok_lock" >&2; exit 1; }

@@ -1201,6 +1201,9 @@ pub const InstallOptions = struct {
     /// Internal: optional out-slot populated with the missing 64-hex digest on offline `StoreMiss`
     /// so `GraphResolver` can emit the full forward dependency chain without truncation.
     offline_miss_digest: ?*[64]u8 = null,
+    /// Internal: optional out-slot set to `true` when the dependency was satisfied by a ready-built
+    /// release archive (`skip_build_prebuilt`), so `GraphResolver` skips its `source_only` children (#1784).
+    installed_prebuilt_out: ?*bool = null,
 };
 
 fn parentDirOf(path: []const u8) []const u8 {
@@ -5112,6 +5115,7 @@ pub fn installDepWithOptions(
     if (commit_outcome == .moved) {
         keep_staged_dir = true;
     }
+    if (options.installed_prebuilt_out) |out| out.* = skip_build_prebuilt;
 
     return .{
         .name = name_dup,
@@ -5447,6 +5451,7 @@ const ConflictRecord = struct {
 const CachedSlot = struct {
     entry: manifest.LockEntry,
     non_git_declared_version: ?[]u8 = null,
+    installed_prebuilt: bool = false,
 
     fn deinit(self: *CachedSlot, a: Allocator) void {
         self.entry.deinit(a);
@@ -5466,6 +5471,7 @@ const GraphResolver = struct {
         project: manifest.Manifest,
         parent: []const u8,
         parent_slot_key: [32]u8,
+        parent_is_prebuilt: bool = false,
         next: usize = 0,
     };
 
@@ -6061,6 +6067,7 @@ const GraphResolver = struct {
         if (dep.version == null or (dep.source != .git and dep.source != .github)) return peers;
         for (self.frames.items) |frame| {
             for (frame.project.deps.items[frame.next..]) |*other| {
+                if (frame.parent_is_prebuilt and other.source_only) continue;
                 if (!std.mem.eql(u8, dep.name, other.name) or !other.matchesEndpoint(self.active_endpoint)) continue;
                 const range = other.version orelse continue;
                 const other_base = try manifest.baseIdentitySha256(a, other);
@@ -6100,7 +6107,9 @@ const GraphResolver = struct {
             const child = &frame.project.deps.items[frame.next];
             const parent = frame.parent;
             const parent_sk = frame.parent_slot_key;
+            const parent_is_prebuilt = frame.parent_is_prebuilt;
             frame.next += 1;
+            if (parent_is_prebuilt and child.source_only) continue;
             if (child.optional) {
                 const explicitly_selected = if (self.options.install_weight) |sw|
                     sw.is_transitive and std.mem.eql(u8, sw.requester_from, parent) and std.mem.eql(u8, sw.dep.name, child.name)
@@ -6304,6 +6313,7 @@ const GraphResolver = struct {
         var manifest_store_root: []const u8 = self.options.store_root;
         var manifest_pkg_name: []const u8 = key;
         var offline_miss_digest: [64]u8 = @splat('0');
+        var installed_prebuilt = false;
 
         if (use_walk_cache) {
             const cache_root = try self.ensureStagedCacheRoot();
@@ -6313,6 +6323,7 @@ const GraphResolver = struct {
                 // Reuse staged tree across restart walks (0 extra fetches/scans/hashes)!
                 lock_ent = try cached.entry.clone(a);
                 lock_owned = true;
+                installed_prebuilt = cached.installed_prebuilt;
                 const new_name = try a.dupe(u8, key);
                 a.free(lock_ent.name);
                 lock_ent.name = new_name;
@@ -6374,6 +6385,7 @@ const GraphResolver = struct {
                     .section_build_mode = self.options.section_build_mode,
                     .locked_built = locked_built,
                     .offline_miss_digest = &offline_miss_digest,
+                    .installed_prebuilt_out = &installed_prebuilt,
                 }) catch |err| {
                     if (err == FetchError.StoreMiss) self.reportOfflineStoreMiss(&offline_miss_digest, requester_from, key);
                     return err;
@@ -6403,6 +6415,7 @@ const GraphResolver = struct {
                 try self.staged_cache.put(a, ck, .{
                     .entry = staged,
                     .non_git_declared_version = ngv,
+                    .installed_prebuilt = installed_prebuilt,
                 });
             }
         } else {
@@ -6421,6 +6434,7 @@ const GraphResolver = struct {
                 const cached = self.staged_cache.getPtr(direct_cache_key.?).?;
                 lock_ent = try cached.entry.clone(a);
                 lock_owned = true;
+                installed_prebuilt = cached.installed_prebuilt;
                 if (cached.non_git_declared_version) |v| non_git_ver = try a.dupe(u8, v);
                 if (dep.version != null and dep.source != .github and dep.source != .git) {
                     const got_ver = non_git_ver orelse return FetchError.VersionResolutionFailed;
@@ -6480,6 +6494,7 @@ const GraphResolver = struct {
                     .section_build_mode = self.options.section_build_mode,
                     .locked_built = locked_built,
                     .offline_miss_digest = &offline_miss_digest,
+                    .installed_prebuilt_out = &installed_prebuilt,
                 }) catch |err| {
                     if (err == FetchError.StoreMiss) self.reportOfflineStoreMiss(&offline_miss_digest, requester_from, key);
                     return err;
@@ -6503,6 +6518,7 @@ const GraphResolver = struct {
                     try self.staged_cache.put(a, ck, .{
                         .entry = ent_copy,
                         .non_git_declared_version = ngv_copy,
+                        .installed_prebuilt = installed_prebuilt,
                     });
                 }
             }
@@ -6612,6 +6628,7 @@ const GraphResolver = struct {
                 .project = child_m.*,
                 .parent = key_owned,
                 .parent_slot_key = slot_key,
+                .parent_is_prebuilt = installed_prebuilt,
             });
         }
     }
