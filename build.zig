@@ -2063,66 +2063,7 @@ fn hasLocalFile(b: *std.Build, rel_path: []const u8) bool {
     return true;
 }
 
-const MISSING_QUICKTOK_ADAPTER_MSG = "mlx_serve_text adapter not fetched; run scripts/quicktok/fetch-adapter.sh";
-
-fn createMlxServeTextModule(
-    b: *std.Build,
-    dir_path: []const u8,
-    target: std.Build.ResolvedTarget,
-    optimize: std.builtin.OptimizeMode,
-    sanitize_thread: bool,
-) ?*std.Build.Module {
-    const sentinel = std.fs.path.join(b.allocator, &.{ dir_path, "src/sdk/tokenizer/load.zig" }) catch return null;
-    const exists = if (std.fs.path.isAbsolute(sentinel)) blk: {
-        std.Io.Dir.accessAbsolute(b.graph.io, sentinel, .{}) catch break :blk false;
-        break :blk true;
-    } else hasLocalFile(b, sentinel);
-    if (!exists) {
-        b.graph.poisonCache();
-        return null;
-    }
-    b.dependOnFileMetadata(if (std.fs.path.isAbsolute(sentinel)) .{ .cwd_relative = sentinel } else b.path(sentinel));
-    const wf = b.addWriteFiles();
-    const lp: std.Build.LazyPath = if (std.fs.path.isAbsolute(dir_path))
-        .{ .cwd_relative = dir_path }
-    else
-        b.path(dir_path);
-    _ = wf.addCopyDirectory(lp, "mlx_serve", .{});
-    _ = wf.add(
-        "mlx_serve/src/sdk/quant/gguf/claim.zig",
-        "// Unused GGUF stub for mlx-serve parseTokenizerContent.\npub fn sidecar(_: anytype, _: anytype, _: []const u8, _: anytype) !?[]u8 { return null; }\n",
-    );
-    _ = wf.add(
-        "mlx_serve/src/sdk/util/err_name.zig",
-        "// Unused test-only stub for mlx-serve shared.zig.\n",
-    );
-    const entry = wf.add(
-        "mlx_serve_text.zig",
-        \\pub const tokenizer = @import("mlx_serve/src/sdk/tokenizer/tokenizer.zig");
-        \\pub const load = @import("mlx_serve/src/sdk/tokenizer/load.zig");
-        \\pub const nfc = @import("mlx_serve/src/sdk/tokenizer/nfc.zig");
-        \\pub const unicode_cat = @import("mlx_serve/src/sdk/tokenizer/unicode_cat.zig");
-        \\pub const log = @import("mlx_serve/src/sdk/util/log.zig");
-        \\pub const template = @import("mlx_serve/src/host/chat/template/template.zig");
-        \\pub const tools_parse = @import("mlx_serve/src/host/chat/tools/parse.zig");
-        \\pub const tools_schema = @import("mlx_serve/src/host/chat/tools/schema.zig");
-        \\pub const tools_choice = @import("mlx_serve/src/host/chat/tools/tool_choice.zig");
-        \\pub const tools_json_infer = @import("mlx_serve/src/host/chat/tools/json_infer.zig");
-        \\pub const tools_markup_trim = @import("mlx_serve/src/host/chat/tools/markup_trim.zig");
-        \\pub const stream_gate = @import("mlx_serve/src/host/chat/reasoning/stream_gate.zig");
-        \\pub const think_tags = @import("mlx_serve/src/host/chat/reasoning/think_tags.zig");
-        \\pub const muse = @import("mlx_serve/src/host/chat/reasoning/muse.zig");
-        \\pub const inkling = @import("mlx_serve/src/host/chat/reasoning/inkling.zig");
-        \\
-    );
-    return b.createModule(.{
-        .root_source_file = entry,
-        .target = target,
-        .optimize = optimize,
-        .link_libc = true,
-        .sanitize_thread = sanitize_thread,
-    });
-}
+const quicktok_build = @import("packages/quicktok/build.zig");
 
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
@@ -2449,9 +2390,26 @@ pub fn build(b: *std.Build) void {
         "quicktok-mlx-serve-dir",
         "Path to materialized mlx_serve_text adapter directory for packages/quicktok",
     ) orelse ".quickpack/quicktok/.quickpack/libs/mlx_serve_text";
-    const mlx_serve_text_mod_opt = createMlxServeTextModule(b, quicktok_mlx_serve_dir, target, optimize, false);
-    const mlx_serve_text_tsan_mod_opt = if (mlx_serve_text_mod_opt != null)
-        createMlxServeTextModule(b, quicktok_mlx_serve_dir, target, optimize, true)
+    var mlx_serve_text_err_msg: []const u8 = quicktok_build.MISSING_ADAPTER_MSG;
+    const mlx_serve_text_mod_opt = quicktok_build.createMlxServeTextModule(
+        b,
+        quicktok_mlx_serve_dir,
+        "packages/quicktok/quickpack.lock",
+        target,
+        optimize,
+        false,
+        &mlx_serve_text_err_msg,
+    );
+    const mlx_serve_text_tsan_mod_opt: ?*std.Build.Module = if (mlx_serve_text_mod_opt != null)
+        quicktok_build.createMlxServeTextModule(
+            b,
+            quicktok_mlx_serve_dir,
+            "packages/quicktok/quickpack.lock",
+            target,
+            optimize,
+            true,
+            null,
+        )
     else
         null;
 
@@ -2479,9 +2437,27 @@ pub fn build(b: *std.Build) void {
     const quickserve_step = b.step("quickserve", "Build and install the qsrv (quickserve) OpenAI-compatible HTTP server binary");
 
     var qsrv_exe_opt: ?*std.Build.Step.Compile = null;
-    const quickserve_mod_opt: ?*std.Build.Module = if (qpk_lookup_mod_opt != null and quicktok_mod_opt != null) blk: {
+    const has_quickserve = hasLocalFile(b, "packages/quickserve/quickpack.yaml");
+    const qsrv_build_opts_mod_opt: ?*std.Build.Module = if (has_quickserve) blk_opts: {
+        const gen = b.addSystemCommand(&.{ "/bin/sh", "-c", quickdevice_build.RESOLVE_GIT_REV_SH, "resolve-git-rev.sh", "qsrv" });
+        gen.setName("qsrv-build-opts");
+        gen.has_side_effects = true;
+        gen.addDirectoryArg(b.path("packages/quickserve"));
+        const out_file = gen.addOutputFileArg("qsrv_build_opts.zig");
+        gen.addFileArg(b.path("packages/quickserve/quickpack.yaml"));
+        if (b.option([]const u8, "qsrv-commit", "Override git commit recorded in `qsrv --version`")) |explicit| {
+            gen.addArg(explicit);
+        }
+        break :blk_opts b.createModule(.{
+            .root_source_file = out_file,
+            .target = target,
+            .optimize = optimize,
+        });
+    } else null;
+    const quickserve_mod_opt: ?*std.Build.Module = if (has_quickserve and qsrv_build_opts_mod_opt != null and qpk_lookup_mod_opt != null and quicktok_mod_opt != null) blk: {
         const qpl_mod = qpk_lookup_mod_opt.?;
         const quicktok_mod = quicktok_mod_opt.?;
+        const qsrv_build_opts_mod = qsrv_build_opts_mod_opt.?;
         const m = b.addModule("quickserve", .{
             .root_source_file = b.path("packages/quickserve/src/root.zig"),
             .target = target,
@@ -2515,6 +2491,7 @@ pub fn build(b: *std.Build) void {
                 .{ .name = "quickpack_lookup", .module = qpl_mod },
                 .{ .name = "quickterm", .module = quickterm_mod },
                 .{ .name = "qsenv", .module = core.qsenv },
+                .{ .name = "qsrv_build_opts", .module = qsrv_build_opts_mod },
             },
         });
         const exe = b.addExecutable(.{
@@ -2528,7 +2505,7 @@ pub fn build(b: *std.Build) void {
         break :blk m;
     } else blk: {
         if (quicktok_mod_opt == null) {
-            const fail = b.addFail(MISSING_QUICKTOK_ADAPTER_MSG);
+            const fail = b.addFail(mlx_serve_text_err_msg);
             qsrv_step.dependOn(&fail.step);
             quickserve_step.dependOn(&fail.step);
         }
@@ -3461,7 +3438,7 @@ pub fn build(b: *std.Build) void {
         const qs_serve_tsan_tests = addQsTest(b, "quickserve-tsan-test", qs_serve_tsan_test_mod, filters);
         qs_serve_tsan_step.dependOn(&b.addRunArtifact(qs_serve_tsan_tests).step);
     } else if (quicktok_mod_opt == null) {
-        const fail = b.addFail(MISSING_QUICKTOK_ADAPTER_MSG);
+        const fail = b.addFail(mlx_serve_text_err_msg);
         qs_serve_test_step.dependOn(&fail.step);
         qs_serve_tsan_step.dependOn(&fail.step);
     }
@@ -3581,7 +3558,7 @@ pub fn build(b: *std.Build) void {
             quicktok_golden_step.dependOn(&b.addFail("-Dquicktok-golden-manifest=<path> is required for quicktok-golden-test").step);
         }
     } else {
-        const fail = b.addFail(MISSING_QUICKTOK_ADAPTER_MSG);
+        const fail = b.addFail(mlx_serve_text_err_msg);
         quicktok_test_step.dependOn(&fail.step);
         quicktok_tsan_step.dependOn(&fail.step);
         quicktok_driver_step.dependOn(&fail.step);
@@ -4597,6 +4574,8 @@ pub fn build(b: *std.Build) void {
     gpu_test_mod.addAnonymousImport("fusion_map_core_qkh", .{ .root_source_file = b.path("packages/groups/fusion/kernels/map_core.qkh.hpp") });
     gpu_test_mod.addAnonymousImport("fusion_smoke_bf16_hooks_qkh", .{ .root_source_file = b.path("packages/groups/fusion/kernels/smoke_bf16_hooks.qkh.hpp") });
     const gpu_tests = addQsTest(b, "quicksilver-gpu-test", gpu_test_mod, filters);
+    // All tests share one process: this runner drops the stored `mlx_*` error before each of them.
+    gpu_tests.test_runner = .{ .path = b.path("scripts/ci/gpu_test_runner.zig"), .mode = .server };
     const gpu_build_step = b.step("gpu-test-build", "Build the Apple Silicon Metal GPU test binary");
     const install_gpu = b.addInstallArtifact(gpu_tests, .{});
     gpu_build_step.dependOn(&install_gpu.step);
@@ -5714,6 +5693,9 @@ pub fn build(b: *std.Build) void {
                 });
                 pg_extra_named.append(b.allocator, .{ .name = "quickserve", .mod = qs_audit_mod }) catch @panic("OOM");
             }
+            if (qsrv_build_opts_mod_opt) |qbo| {
+                pg_extra_named.append(b.allocator, .{ .name = "qsrv_build_opts", .mod = qbo }) catch @panic("OOM");
+            }
             const qt_gold_opts = b.addOptions();
             qt_gold_opts.addOption([]const u8, "golden_manifest_path", "/nonexistent");
             pg_extra_named.append(b.allocator, .{ .name = "quicktok_golden_opts", .mod = qt_gold_opts.createModule() }) catch @panic("OOM");
@@ -5813,61 +5795,6 @@ pub fn build(b: *std.Build) void {
             }
             return false;
         }
-
-        fn relRootSource(b_root: *std.Build, lp: std.Build.LazyPath) []const u8 {
-            return switch (lp) {
-                .src_path => |sp| blk: {
-                    if (sp.owner == b_root) break :blk sp.sub_path;
-                    if (sp.owner.root.root_dir.path) |owner_root| {
-                        if (b_root.root.root_dir.path) |root_path| {
-                            if (std.mem.startsWith(u8, owner_root, root_path) and owner_root.len > root_path.len and owner_root[root_path.len] == '/') {
-                                break :blk b_root.fmt("{s}/{s}", .{ owner_root[root_path.len + 1 ..], sp.sub_path });
-                            }
-                        }
-                    }
-                    break :blk sp.sub_path;
-                },
-                else => "<generated>",
-            };
-        }
-
-        fn collectImports(
-            alloc: std.mem.Allocator,
-            mod: *std.Build.Module,
-            seen_mods: *std.AutoHashMapUnmanaged(*std.Build.Module, void),
-            names: *std.StringHashMapUnmanaged(void),
-        ) void {
-            const gop = seen_mods.getOrPut(alloc, mod) catch @panic("OOM");
-            if (gop.found_existing) return;
-            var it = mod.import_table.iterator();
-            while (it.next()) |ent| {
-                names.put(alloc, ent.key_ptr.*, {}) catch @panic("OOM");
-                collectImports(alloc, ent.value_ptr.*, seen_mods, names);
-            }
-        }
-
-        fn formatTransitiveImports(alloc: std.mem.Allocator, mod: *std.Build.Module) []const u8 {
-            var seen_mods: std.AutoHashMapUnmanaged(*std.Build.Module, void) = .empty;
-            var names: std.StringHashMapUnmanaged(void) = .empty;
-            collectImports(alloc, mod, &seen_mods, &names);
-            if (names.count() == 0) return "-";
-            var list: std.ArrayListUnmanaged([]const u8) = .empty;
-            var nit = names.keyIterator();
-            while (nit.next()) |kp| {
-                list.append(alloc, kp.*) catch @panic("OOM");
-            }
-            std.mem.sort([]const u8, list.items, {}, struct {
-                fn less(_: void, a: []const u8, c: []const u8) bool {
-                    return std.mem.lessThan(u8, a, c);
-                }
-            }.less);
-            var out: std.ArrayListUnmanaged(u8) = .empty;
-            for (list.items, 0..) |nm, ni| {
-                if (ni > 0) out.append(alloc, ',') catch @panic("OOM");
-                out.appendSlice(alloc, nm) catch @panic("OOM");
-            }
-            return out.items;
-        }
     };
 
     var qs_step_memo: std.AutoHashMapUnmanaged(*std.Build.Step, bool) = .empty;
@@ -5897,119 +5824,11 @@ pub fn build(b: *std.Build) void {
         }
     }
 
-    // Configure-time CI test inventory (`zig build ci-test-inventory -Dprecompile-metal=false [-Dverify-readonly-inputs=true]`):
-    // writes every reachable execution step from CI top-level build targets into
-    // `zig-out/share/ci-test-inventory.tsv` without compiling any test binaries.
-    {
-        const inv_steps = [_][]const u8{
-            "test",
-            "test-portable",
-            "test-macos",
-            "zigcheck",
-            "verify-readonly-headless-test",
-            "qs-test",
-            "qsenv-test",
-            "registry-test",
-            "env-load-order-test",
-            "gpu-test-build",
-            "metal-plugin-gpu-test-build",
-        };
-        var inv_buf: std.ArrayListUnmanaged(u8) = .empty;
-        inv_buf.appendSlice(b.allocator, "top_step\tstep_name\tstep_kind\tcompile_name\troot_source\tfilter_mode\tfilters\timports_quicksilver\ttransitive_imports\n") catch @panic("OOM");
-        for (inv_steps) |top_name| {
-            const tls = b.top_level_steps.get(top_name) orelse continue;
-            var vis: std.AutoHashMapUnmanaged(*std.Build.Step, void) = .empty;
-            var q: std.ArrayListUnmanaged(*std.Build.Step) = .empty;
-            vis.put(b.allocator, &tls.step, {}) catch @panic("OOM");
-            q.append(b.allocator, &tls.step) catch @panic("OOM");
-            var idx: usize = 0;
-            while (idx < q.items.len) : (idx += 1) {
-                const st = q.items[idx];
-                const record = GraphQuery.isLeafExecStep(st) or
-                    ((std.mem.eql(u8, top_name, "gpu-test-build") or std.mem.eql(u8, top_name, "metal-plugin-gpu-test-build")) and st.tag == .compile);
-                if (record) {
-                    var cname: []const u8 = "-";
-                    var rsrc: []const u8 = "-";
-                    var fmode: []const u8 = "none";
-                    var timps: []const u8 = "-";
-                    var fbuf: std.ArrayListUnmanaged(u8) = .empty;
-                    if (st.tag == .compile) {
-                        const c: *std.Build.Step.Compile = @fieldParentPtr("step", st);
-                        cname = c.name;
-                        timps = GraphQuery.formatTransitiveImports(b.allocator, c.root_module);
-                        if (c.root_module.root_source_file) |lp| {
-                            rsrc = GraphQuery.relRootSource(b, lp);
-                        }
-                        if (c.filters.len > 0) {
-                            fmode = "compile";
-                            for (c.filters, 0..) |flt, fi| {
-                                if (fi > 0) fbuf.append(b.allocator, ';') catch @panic("OOM");
-                                fbuf.appendSlice(b.allocator, flt) catch @panic("OOM");
-                            }
-                        } else if (c.kind.isTest()) {
-                            fmode = "unfiltered";
-                        }
-                    } else if (st.tag == .run) {
-                        const run: *std.Build.Step.Run = @fieldParentPtr("step", st);
-                        for (run.argv.items) |arg| {
-                            if (arg == .artifact) {
-                                const c = arg.artifact.artifact;
-                                cname = c.name;
-                                timps = GraphQuery.formatTransitiveImports(b.allocator, c.root_module);
-                                if (c.root_module.root_source_file) |lp| {
-                                    rsrc = GraphQuery.relRootSource(b, lp);
-                                }
-                                if (c.filters.len > 0) {
-                                    fmode = "compile";
-                                    for (c.filters, 0..) |flt, fi| {
-                                        if (fi > 0) fbuf.append(b.allocator, ';') catch @panic("OOM");
-                                        fbuf.appendSlice(b.allocator, flt) catch @panic("OOM");
-                                    }
-                                } else if (c.kind.isTest()) {
-                                    fmode = "unfiltered";
-                                }
-                                break;
-                            }
-                        }
-                        var ri: usize = 0;
-                        while (ri + 1 < run.argv.items.len) : (ri += 1) {
-                            const a = run.argv.items[ri];
-                            const ba = run.argv.items[ri + 1];
-                            if (a == .bytes and std.mem.eql(u8, a.bytes, "--qs-test-filter") and ba == .bytes) {
-                                fmode = "runtime";
-                                if (fbuf.items.len > 0) fbuf.append(b.allocator, ';') catch @panic("OOM");
-                                fbuf.appendSlice(b.allocator, ba.bytes) catch @panic("OOM");
-                                ri += 1;
-                            }
-                        }
-                    }
-                    const uses_qs = GraphQuery.stepUsesQuicksilver(b.allocator, st, &qs_flag_roots, &qs_step_memo, &qs_step_stack);
-                    const fstr = if (fbuf.items.len > 0) fbuf.items else "-";
-                    const row = b.fmt("{s}\t{s}\t{s}\t{s}\t{s}\t{s}\t{s}\t{s}\t{s}\n", .{
-                        top_name,
-                        st.name,
-                        @tagName(st.tag),
-                        cname,
-                        rsrc,
-                        fmode,
-                        fstr,
-                        if (uses_qs) "true" else "false",
-                        timps,
-                    });
-                    inv_buf.appendSlice(b.allocator, row) catch @panic("OOM");
-                }
-                for (st.dependencies.items) |dep| {
-                    const gop = vis.getOrPut(b.allocator, dep) catch @panic("OOM");
-                    if (!gop.found_existing) {
-                        q.append(b.allocator, dep) catch @panic("OOM");
-                    }
-                }
-            }
-        }
-        const inv_wf = b.addWriteFiles();
-        const inv_lp = inv_wf.add("ci-test-inventory.tsv", inv_buf.items);
-        const inv_install = b.addInstallFile(inv_lp, "share/ci-test-inventory.tsv");
-        b.step("ci-test-inventory", "Write configure-time CI build-graph test inventory to zig-out/share/ci-test-inventory.tsv").dependOn(&inv_install.step);
+    // Last, when every step has its name: rule A2 looks the root steps up in this list and need not run `zig build -l` on this file again.
+    if (run_kg_check_opt) |run_kg_check| {
+        const names = std.mem.join(b.allocator, "\n", b.top_level_steps.keys()) catch @panic("OOM");
+        run_kg_check.addArg("--root-steps");
+        run_kg_check.addFileArg(b.addWriteFiles().add("root_steps.txt", names));
     }
 }
 

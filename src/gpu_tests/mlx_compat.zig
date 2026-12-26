@@ -202,7 +202,6 @@ test "gpu: binary ops' result dtype is stock's rule on every pair of stored dtyp
     var case = try test_operands.Case.init(ctx, std.testing.allocator, .{ .seed = 0x5d9a_4105 });
     defer case.deinit();
     var err_buf: [512]u8 = undefined;
-    defer _ = m.takeError(&err_buf);
     // Stock mlx/ops.cpp: add .. power and the bitwise ops keep promote_types; divide and logaddexp
     // take at_least_float of it; bitwise ops refuse floats; shifts also turn bool into uint8.
     const Rule = enum { promote, at_least_float, bitwise, shift };
@@ -281,7 +280,6 @@ test "gpu: #579 quantized_matmul refuses x whose last dim is not w.shape[-1] * 3
     var case = try test_operands.Case.init(ctx, std.testing.allocator, .{ .seed = 0x5d9a_4106 });
     defer case.deinit();
     var err_buf: [512]u8 = undefined;
-    defer _ = m.takeError(&err_buf);
 
     const K: i32 = 128;
     const N: i32 = 8;
@@ -799,8 +797,6 @@ test "gpu: #505 mlx bitwise and shift ops refuse float dtypes before dispatch" {
     defer case.deinit();
 
     var err_buf: [512]u8 = undefined;
-    _ = m.takeError(&err_buf);
-    defer _ = m.takeError(&err_buf);
 
     const d = try case.dims(.{ .N = 2 });
     const f32_a = (try case.mlxInput("f32_a", .float32, &.{d.N}, .{ .set = .{ .literal_f32 = &.{ 3.0, 5.0 } } })).mlx_arr.?;
@@ -4155,14 +4151,6 @@ test "gpu: #1484 two threads that work on one stream at once both get right valu
 
 test "gpu: mlx_save_safetensors + mlx_map_string_to_string roundtrip, key sort, padding, overwrite, and empty/zero-byte refusal" {
     const m = qs.mlx;
-    {
-        var clear_eb: [256]u8 = undefined;
-        _ = m.takeError(&clear_eb);
-    }
-    defer {
-        var clear_eb: [256]u8 = undefined;
-        _ = m.takeError(&clear_eb);
-    }
     defer m.shutdown();
 
     var tmp = std.testing.tmpDir(.{});
@@ -9111,11 +9099,7 @@ test "gpu: MLX's own error text reaches the handler as MLX writes it" {
     };
     var cap: Cap = .{};
     m.mlx_set_error_handler(&Cap.onErr, &cap, null);
-    defer {
-        m.mlx_set_error_handler(null, null, null);
-        var drain: [1024]u8 = undefined;
-        _ = m.takeError(&drain);
-    }
+    defer m.mlx_set_error_handler(null, null, null);
 
     const s = m.gpuStream();
     const a = test_operands.mlxValues(&[_]f32{ 4, 1, 1, 5 }, &[_]c_int{ 2, 2 }, .float32);

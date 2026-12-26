@@ -28,10 +28,31 @@ tar -C "$ROOT" \
   --exclude='.quickpack' \
   -cf - build.zig build.zig.zon LICENSE README.md THIRD-PARTY-MLX.txt docs/ENVIRONMENT.md include scripts src packages recipes tests | tar -xf - -C "$WORK"
 
-# Create the quicktok adapter sentinel so `createMlxServeTextModule` does not call
-# `b.graph.poisonCache()`; this exercises the real cached-configure path.
-mkdir -p "$WORK/.quickpack/quicktok/.quickpack/libs/mlx_serve_text/src/sdk/tokenizer"
-printf 'pub const sentinel = true;\n' > "$WORK/.quickpack/quicktok/.quickpack/libs/mlx_serve_text/src/sdk/tokenizer/load.zig"
+# Create the quicktok adapter sentinel files and verified lock stamp so
+# `createMlxServeTextModule` does not call `b.graph.poisonCache()`; this exercises
+# the real cached-configure path.
+adapter_root="$WORK/.quickpack/quicktok/.quickpack/libs/mlx_serve_text"
+for rel in \
+  src/sdk/tokenizer/load.zig \
+  src/sdk/tokenizer/tokenizer.zig \
+  src/sdk/tokenizer/nfc.zig \
+  src/sdk/tokenizer/unicode_cat.zig \
+  src/sdk/util/log.zig \
+  src/host/chat/template/template.zig \
+  src/host/chat/tools/parse.zig \
+  src/host/chat/tools/schema.zig \
+  src/host/chat/tools/tool_choice.zig \
+  src/host/chat/tools/json_infer.zig \
+  src/host/chat/tools/markup_trim.zig \
+  src/host/chat/reasoning/stream_gate.zig \
+  src/host/chat/reasoning/think_tags.zig \
+  src/host/chat/reasoning/muse.zig \
+  src/host/chat/reasoning/inkling.zig
+do
+  mkdir -p "$adapter_root/$(dirname "$rel")"
+  printf 'pub const sentinel = true;\n' > "$adapter_root/$rel"
+done
+cp "$WORK/packages/quicktok/quickpack.lock" "$WORK/.quickpack/quicktok/.verified.lock"
 
 cd "$WORK"
 
@@ -148,4 +169,31 @@ if grep -Fq "probe_1591_qs" "$TMP_REAL/cfg_qs_del.zon"; then
   exit 1
 fi
 echo "PASS T5: quickserve build.zig invalidated configure cache on recipes add/delete"
+
+# ── T6: Adapter lockfile freshness across root, quicktok, and quickserve ─────
+printf '\n# stale-lock-probe\n' >> "$WORK/packages/quicktok/quickpack.lock"
+out_root="$(cd "$WORK" && zig build quicktok-test -Dprecompile-metal=false 2>&1 || true)"
+if ! grep -Fq "mlx_serve_text adapter is out of date; run scripts/quicktok/fetch-adapter.sh" <<< "$out_root"; then
+  echo "FAIL T6: expected out-of-date adapter message in root build.zig, got: $out_root" >&2
+  exit 1
+fi
+for pair in \
+  "$WORK/packages/quicktok:test" \
+  "$WORK/packages/quickserve:test"
+do
+  dir="${pair%%:*}"
+  step="${pair##*:}"
+  out="$(cd "$dir" && zig build "$step" 2>&1 || true)"
+  if ! grep -Fq "mlx_serve_text adapter is out of date; run scripts/quicktok/fetch-adapter.sh" <<< "$out"; then
+    echo "FAIL T6: expected out-of-date adapter message in $dir ($step), got: $out" >&2
+    exit 1
+  fi
+done
+rm -rf "$WORK/.quickpack/quicktok"
+out_missing="$(cd "$WORK/packages/quicktok" && zig build test 2>&1 || true)"
+if ! grep -Fq "mlx_serve_text adapter not fetched; run scripts/quicktok/fetch-adapter.sh" <<< "$out_missing"; then
+  echo "FAIL T6: expected not-fetched adapter message, got: $out_missing" >&2
+  exit 1
+fi
+echo "PASS T6: root, quicktok, and quickserve build.zig all detect stale and missing adapters"
 echo "test-build-dir-watch: ALL CHECKS PASSED"

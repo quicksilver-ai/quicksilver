@@ -1638,13 +1638,14 @@ test "http: ring overflow fails closed (500 non-streaming, error finish_reason o
         try std.testing.expect(std.mem.indexOf(u8, r.body, "stream_overflow") != null);
     }
 
-    // Streaming SSE must emit finish_reason:"error" (never finish_reason:"stop").
+    // Streaming SSE must emit finish_reason:"error" (never finish_reason:"stop") without [DONE].
     {
         var r = try sendRawHttp(gpa, io, port, "POST", "/v1/completions", "{\"model\":\"ovf-model\",\"prompt\":\"go\",\"max_tokens\":2000,\"stream\":true}", null);
         defer r.deinit(gpa);
         try std.testing.expectEqual(@as(u16, 200), r.status);
         try std.testing.expect(std.mem.indexOf(u8, r.body, "\"finish_reason\":\"error\"") != null);
         try std.testing.expect(std.mem.indexOf(u8, r.body, "\"finish_reason\":\"stop\"") == null);
+        try std.testing.expect(std.mem.indexOf(u8, r.body, "data: [DONE]") == null);
     }
     try fake.expectNoWaitTimeout();
 }
@@ -2273,7 +2274,7 @@ test "http: /v1/chat/completions host-owned ChatTemplate (sampling, SSE, non-str
         try std.testing.expectEqual(@as(u16, 200), r_ovf_sse.status);
         try std.testing.expect(std.mem.indexOf(u8, r_ovf_sse.body, "\"finish_reason\":\"error\"") != null);
         try std.testing.expect(std.mem.indexOf(u8, r_ovf_sse.body, "\"finish_reason\":\"stop\"") == null);
-        try std.testing.expect(std.mem.indexOf(u8, r_ovf_sse.body, "data: [DONE]\n\n") != null);
+        try std.testing.expect(std.mem.indexOf(u8, r_ovf_sse.body, "data: [DONE]") == null);
     }
 
     // 2e. Midstream engine failure fails closed: non-streaming -> 500 engine_failed
@@ -5763,6 +5764,101 @@ test "http (#1618 point 1): early SSE stream error closes keep-alive connection 
     }
 }
 
+test "http (#1729): mid-stream engine error emits finish_reason error without usage or [DONE] and closes keep-alive connection" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var fake: FakeEngineState = .{
+        .gpa = gpa,
+        .io = io,
+        .initial_mode = .fail_midstream,
+        .context_window = 4096,
+    };
+    g_fake_state = &fake;
+    defer g_fake_state = null;
+
+    var host = try qs.EngineHost.open(gpa, &fake_engine_table, .{
+        .model_dir = "m",
+        .served_model_name = "err-close-model",
+    }, 1700000000, null);
+    defer host.close();
+
+    var tok = makeMockTokenizerFor(&fake);
+    defer tok.deinit();
+    const chat_tpl = makeMockChatTemplate(&fake);
+
+    var srv = try qs.HttpServer.bind(gpa, io, &host, &tok, .{
+        .host = "127.0.0.1",
+        .port = 0,
+        .chat_template = .{ .available = &chat_tpl },
+        .diag_sink = &g_quiet_sink,
+    });
+    const port = srv.boundPort();
+    const srv_thread = try std.Thread.spawn(.{}, qs.HttpServer.serve, .{&srv});
+    defer {
+        srv.stop();
+        srv_thread.join();
+        srv.deinit();
+    }
+
+    const modes = [_]FakeEngineMode{ .fail_midstream, .overflow_burst };
+    const cases = [_]struct { path: []const u8, body: []const u8 }{
+        .{
+            .path = "/v1/completions",
+            .body = "{\"model\":\"err-close-model\",\"prompt\":\"hi\",\"stream\":true,\"stream_options\":{\"include_usage\":true},\"max_tokens\":2000}",
+        },
+        .{
+            .path = "/v1/chat/completions",
+            .body = "{\"model\":\"err-close-model\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"stream\":true,\"stream_options\":{\"include_usage\":true},\"max_tokens\":2000}",
+        },
+    };
+
+    for (modes) |mode| {
+        try fake.setMode(mode);
+        for (cases) |tc| {
+            const addr = std.Io.net.IpAddress{ .ip4 = .loopback(port) };
+            const stream = try addr.connect(io, .{ .mode = .stream });
+            defer stream.close(io);
+
+            var wbuf: [4096]u8 = undefined;
+            var sw = stream.writer(io, &wbuf);
+            // Send HTTP/1.1 keep-alive streaming request followed by a pipelined GET /health.
+            try sw.interface.print(
+                "POST {s} HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nConnection: keep-alive\r\nContent-Type: application/json\r\nContent-Length: {d}\r\n\r\n{s}" ++
+                    "GET /health HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nConnection: close\r\n\r\n",
+                .{ tc.path, port, tc.body.len, tc.body, port },
+            );
+            try sw.interface.flush();
+
+            const raw = try readWithPollTimeout(gpa, stream.socket.handle, 1500);
+            defer gpa.free(raw);
+
+            try std.testing.expect(std.mem.startsWith(u8, raw, "HTTP/1.1 200"));
+            const sep = std.mem.indexOf(u8, raw, "\r\n\r\n") orelse return error.MalformedResponse;
+            const raw_body = raw[sep + 4 ..];
+            // Chunked framing must end cleanly before EOF, followed by connection close.
+            try std.testing.expect(std.mem.endsWith(u8, raw_body, "0\r\n\r\n"));
+            const decoded = try decodeChunkedBody(gpa, raw_body);
+            defer gpa.free(decoded);
+
+            // Last SSE event must carry finish_reason:"error" with no error message payload.
+            const trimmed = std.mem.trimEnd(u8, decoded, "\r\n");
+            const last_data = std.mem.lastIndexOf(u8, trimmed, "data: ") orelse return error.MissingSseEvent;
+            const last_event = trimmed[last_data..];
+            try std.testing.expect(std.mem.indexOf(u8, last_event, "\"finish_reason\":\"error\"") != null);
+            try std.testing.expect(std.mem.indexOf(u8, last_event, "\"error\":") == null);
+
+            // No usage chunk (despite include_usage:true) and no data: [DONE].
+            try std.testing.expect(std.mem.indexOf(u8, decoded, "\"usage\"") == null);
+            try std.testing.expect(std.mem.indexOf(u8, decoded, "data: [DONE]") == null);
+
+            // Connection must close after the error chunk rather than serving pipelined GET /health.
+            try std.testing.expect(std.mem.indexOf(u8, raw, "\"status\":\"ok\"") == null);
+        }
+    }
+    try fake.expectNoWaitTimeout();
+}
+
 test "http (#1618 point 2): unauthenticated GET /health with huge Content-Length or chunked body never starves connection slots" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
@@ -6514,4 +6610,15 @@ test "http: end-to-end /v1/completions echo+logprobs writes MSLGT001 prompt logi
     const ba_ok = std.mem.eql(u8, std.mem.sliceAsBytes(conc_loaded.logits[0..want_b.len]), std.mem.sliceAsBytes(&want_b)) and
         std.mem.eql(u8, std.mem.sliceAsBytes(conc_loaded.logits[want_b.len..]), std.mem.sliceAsBytes(&want_a));
     try std.testing.expect(ab_ok or ba_ok);
+}
+
+test "cli: --version / -V / version subcommand and output formatting" {
+    try std.testing.expectEqual(qs.cli.Command.version, try qs.cli.parseCommand(&.{"--version"}));
+    try std.testing.expectEqual(qs.cli.Command.version, try qs.cli.parseCommand(&.{"-V"}));
+    try std.testing.expectEqual(qs.cli.Command.version, try qs.cli.parseCommand(&.{"version"}));
+    try std.testing.expectError(error.UnexpectedPositional, qs.cli.parseCommand(&.{ "--version", "--extra" }));
+
+    var buf: [160]u8 = undefined;
+    try std.testing.expectEqualStrings("qsrv 0.1.0 (0123456789ab)\n", try qs.cli.formatVersionLine(&buf, "0.1.0", "0123456789ab"));
+    try std.testing.expectEqualStrings("qsrv 0.1.0 (unknown)\n", try qs.cli.formatVersionLine(&buf, "0.1.0", "unknown"));
 }

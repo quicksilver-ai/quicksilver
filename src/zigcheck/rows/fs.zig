@@ -901,11 +901,11 @@ pub const rows = [_]Row{
                 .remover = "none: build.zig configure-time adapter presence guard",
             },
             .{
-                .site = .{ .path = "packages/quickserve/build.zig", .decl = "createMlxServeTextModule" },
-                .name = "statFile",
-                .count = 1,
-                .reason = "configure-time presence check for qpk-materialized mlx_serve_text vendor adapter in build.zig",
-                .remover = "none: build.zig configure-time adapter presence guard",
+                .site = .{ .path = "packages/quicktok/build.zig", .decl = "createMlxServeTextModule" },
+                .name = "readFileAlloc",
+                .count = 2,
+                .reason = "configure-time lockfile stamp comparison for qpk-materialized mlx_serve_text vendor adapter in build.zig",
+                .remover = "none: build.zig configure-time adapter freshness guard",
             },
         },
         .include_tests = false,
@@ -2477,45 +2477,6 @@ pub const rows = [_]Row{
                 .remover = "none: build.zig build graph",
             },
             .{
-                .site = .{ .path = "packages/quickserve/build.zig", .decl = "createMlxServeTextModule" },
-                .name = "std.Build",
-                .count = 1,
-                .allow_type = true,
-                .reason = "Zig build script type signature",
-                .remover = "none: build.zig build graph",
-            },
-            .{
-                .site = .{ .path = "packages/quickserve/build.zig", .decl = "createMlxServeTextModule" },
-                .name = "std.Build.ResolvedTarget",
-                .count = 1,
-                .allow_type = true,
-                .reason = "Zig build script type signature",
-                .remover = "none: build.zig build graph",
-            },
-            .{
-                .site = .{ .path = "packages/quickserve/build.zig", .decl = "createMlxServeTextModule" },
-                .name = "std.Build.Module",
-                .count = 1,
-                .allow_type = true,
-                .reason = "Zig build script type signature",
-                .remover = "none: build.zig build graph",
-            },
-            .{
-                .site = .{ .path = "packages/quickserve/build.zig", .decl = "createMlxServeTextModule" },
-                .name = "std.Build.LazyPath",
-                .count = 1,
-                .allow_type = true,
-                .reason = "Zig build script type signature",
-                .remover = "none: build.zig build graph",
-            },
-            .{
-                .site = .{ .path = "packages/quickserve/build.zig", .decl = "createMlxServeTextModule" },
-                .name = "std.Io.Dir.accessAbsolute",
-                .count = 1,
-                .reason = "configure-time presence check for absolute -Dquicktok-mlx-serve-dir path in build.zig",
-                .remover = "none: build.zig configure-time adapter presence guard",
-            },
-            .{
                 .site = .{ .path = "packages/quickserve/src/diag.zig", .decl = "readFootprint" },
                 .name = "std.c.getpid",
                 .count = 1,
@@ -2811,6 +2772,13 @@ pub const rows = [_]Row{
                 .remover = "none: build.zig configure-time adapter presence guard",
             },
             .{
+                .site = .{ .path = "packages/quicktok/build.zig", .decl = "createMlxServeTextModule" },
+                .name = "std.Io.Dir.cwd",
+                .count = 1,
+                .reason = "configure-time lockfile stamp read for absolute -Dquicktok-mlx-serve-dir path in build.zig",
+                .remover = "none: build.zig configure-time adapter freshness guard",
+            },
+            .{
                 .site = .{ .path = "src/abi_facts_tests.zig", .decl = "collectManifests" },
                 .name = "std.Io.Dir",
                 .count = 1,
@@ -3002,6 +2970,13 @@ pub const rows = [_]Row{
                 .count = 1,
                 .reason = "test-only C entry point of MLX's own compile passes, built into the same test",
                 .remover = "none: test file top-level extern decl",
+            },
+            .{
+                .site = .{ .path = "scripts/ci/gpu_test_runner.zig", .decl = "qs_gpu_test_before_each" },
+                .name = "qs_gpu_test_before_each",
+                .count = 1,
+                .reason = "a test runner is the root module and cannot import the tests, which export this hook",
+                .remover = "none: test runner top-level extern decl",
             },
             .{
                 .site = .{ .path = "src/device.zig", .decl = "darwin_qos.pthread_self" },
@@ -3310,12 +3285,13 @@ test "FS-1, FS-2, FS-D: live table invariants and FS-1 red/green fixtures" {
     // scattered libm allow rows consolidated into single host_libm.zig owner row, #1484;
     // +1 Darwin pthread_set_qos_class_self_np for #1477 QOS_CLASS_UTILITY pre-warm worker;
     // +4 Darwin pthread QoS override externs in PipelineCache for single-flight bg->fg promotion;
-    // mlx_oracle_{primitive,plan} are the entry points of the mx.compile grouping test, #1351).
+    // mlx_oracle_{primitive,plan} are the entry points of the mx.compile grouping test, #1351;
+    // +1 qs_gpu_test_before_each, the hook of the GPU test runner).
     try std.testing.expectEqual(@as(usize, 1), fsn5_live.scope.len);
     try std.testing.expectEqualStrings("", fsn5_live.scope[0]);
     try std.testing.expect(!fsn5_live.include_tests);
     try std.testing.expectEqual(@as(usize, 6), fsn5_live.rule.extern_gate.owner_rows.len);
-    try std.testing.expectEqual(@as(usize, 40), fsn5_live.allow.len);
+    try std.testing.expectEqual(@as(usize, 41), fsn5_live.allow.len);
     var fsn5_follow_up_count: usize = 0;
     for (fsn5_live.allow) |al| {
         try std.testing.expect(al.name != null and al.name.?.len > 0);

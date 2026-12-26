@@ -5,6 +5,7 @@
 //! same templates it can ask for.
 
 const std = @import("std");
+const op_contract = @import("op_contract");
 const ext = @import("../ext/root.zig");
 const root = @import("../root.zig");
 const stock_contract = @import("stock_contract.zig");
@@ -14,6 +15,9 @@ pub const FloatDType = stock_route.FloatDType;
 const KernelName = stock_route.KernelName;
 
 const MAX_HADAMARD_THREADS_PER_GROUP = 256;
+/// Both kernels keep the first element of a row in `int` (kernels/hadamard.h:49, :127). Past this it
+/// is negative, so the kernel reads and writes in front of the array (#1666).
+const MAX_ELEMENTS: u64 = 1 << 31;
 
 pub const Plan = struct {
     m: u32,
@@ -85,6 +89,7 @@ const Stage = struct {
 /// `hadamard_mn_contiguous` (hadamard.cpp:58-163). `x` is row contiguous; stages after the first
 /// work in place on `y`.
 pub fn encode(ctx: *root.Context, enc: *ext.Encoder, dt: FloatDType, plan: Plan, size: u64, scale: f32, x: ext.Tensor, y: ext.Tensor) ext.Error!void {
+    try op_contract.checkCount(size, MAX_ELEMENTS);
     const n = plan.n1 * plan.n2;
     const m = plan.m;
     const tn = @tagName(dt);
