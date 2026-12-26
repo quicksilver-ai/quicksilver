@@ -187,6 +187,22 @@ pub fn build(b: *std.Build) void {
         },
     });
 
+    const qsrv_build_opts_mod = blk_opts: {
+        const gen = b.addSystemCommand(&.{ "/bin/sh", "-c", quickdevice_build.RESOLVE_GIT_REV_SH, "resolve-git-rev.sh", "qsrv" });
+        gen.setName("qsrv-build-opts");
+        gen.has_side_effects = true;
+        gen.addDirectoryArg(b.path("."));
+        const out_file = gen.addOutputFileArg("qsrv_build_opts.zig");
+        gen.addFileArg(b.path("quickpack.yaml"));
+        if (b.option([]const u8, "qsrv-commit", "Override git commit recorded in `qsrv --version`")) |explicit| {
+            gen.addArg(explicit);
+        }
+        break :blk_opts b.createModule(.{
+            .root_source_file = out_file,
+            .target = target,
+            .optimize = optimize,
+        });
+    };
     const exe_mod = b.createModule(.{
         .root_source_file = b.path("src/main.zig"),
         .target = target,
@@ -201,6 +217,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "quickpack_lookup", .module = qpl_mod },
             .{ .name = "quickterm", .module = qterm_mod },
             .{ .name = "qsenv", .module = qsenv_mod },
+            .{ .name = "qsrv_build_opts", .module = qsrv_build_opts_mod },
         },
     });
     const exe = b.addExecutable(.{

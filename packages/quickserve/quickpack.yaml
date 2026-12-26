@@ -1,10 +1,14 @@
 package:
   name: quickserve
+  tag_prefix: qsrv
   version: 0.1.0
-  publish: false
+  publish: true
   kind: lib
   license: Apache-2.0
   description: "Minimalistic OpenAI-Compatible HTTP Serving Package & CLI for Quicksilver"
+
+bin:
+  qsrv: zig-out/bin/qsrv
 
 scripts:
   build: zig build -Doptimize=ReleaseFast
@@ -15,7 +19,7 @@ libs:
     source: github
     repo: quicksilver-ai/quicksilver
     subdir: packages/quickdevice
-    version: "^0.1.0"
+    version: "^0.1.1"
   quickengine:
     source: github
     repo: quicksilver-ai/quicksilver
