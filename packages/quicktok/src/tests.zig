@@ -2586,6 +2586,116 @@ test "quicktok (#1661): SentencePiece (llama) scores-only GGUF matches tokenizer
     try std.testing.expectEqualStrings("<s>abc</s>", rendered);
 }
 
+/// A model directory for the tests of #1799 and #1800.
+const TestModelDir = struct {
+    tmp: std.testing.TmpDir,
+    path: [:0]u8,
+
+    const File = struct { []const u8, []const u8 };
+    const BAD_GGUF = "NOTGGUF01234567890123456789";
+    /// GGUF files that must do no harm beside a complete Hugging Face directory.
+    const BAD_GGUF_SETS = [_][]const File{
+        &.{ .{ "a-Q4.gguf", BAD_GGUF }, .{ "b-Q8.gguf", BAD_GGUF } },
+        &.{.{ "broken.gguf", BAD_GGUF }},
+        &.{.{ "m-00002-of-00002.gguf", BAD_GGUF }},
+    };
+
+    fn init(files: []const File) !TestModelDir {
+        var tmp = std.testing.tmpDir(.{});
+        errdefer tmp.cleanup();
+        for (files) |f| try tmp.dir.writeFile(std.testing.io, .{ .sub_path = f[0], .data = f[1] });
+        return .{ .path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator), .tmp = tmp };
+    }
+    fn deinit(self: *TestModelDir) void {
+        std.testing.allocator.free(self.path);
+        self.tmp.cleanup();
+    }
+    fn add(self: *TestModelDir, files: []const File) !void {
+        for (files) |f| try self.tmp.dir.writeFile(std.testing.io, .{ .sub_path = f[0], .data = f[1] });
+    }
+    /// A GGUF with an eos token and only a `tool_use` template.
+    fn toolGguf() ![]u8 {
+        var w = quickformats.GgufWriter.init(std.testing.allocator);
+        defer w.deinit();
+        try w.addMetadataStringArray("tokenizer.ggml.tokens", &.{ "g", "<eos>" });
+        try w.addMetadataU32("tokenizer.ggml.eos_token_id", 1);
+        try w.addMetadataString("tokenizer.chat_template.tool_use", "GGUF-TOOLS");
+        return w.toBytes(std.testing.allocator);
+    }
+    fn expectRender(tpl: *const qt.Template, want: []const u8) !void {
+        const r = try tpl.renderAlloc(std.testing.allocator, "{\"messages\":[{\"role\":\"user\",\"content\":\"ok\"}],\"add_generation_prompt\":false}", 0);
+        defer std.testing.allocator.free(r);
+        try std.testing.expectEqualStrings(want, r);
+    }
+};
+
+test "quicktok (#1799): a directory with its own template ignores the GGUF files beside it" {
+    const gpa = std.testing.allocator;
+    for (TestModelDir.BAD_GGUF_SETS) |bad| {
+        errdefer std.debug.print("beside {s}\n", .{bad[0][0]});
+        var d = try TestModelDir.init(bad);
+        defer d.deinit();
+        try d.add(&.{
+            .{ "tokenizer.json", SYNTHETIC_BPE_SPECIAL_JSON },
+            .{ "tokenizer_config.json", "{\"eos_token\":\"</s>\"}" },
+            .{ "chat_template.jinja", "HF:{{ messages[0].content + eos_token }}" },
+        });
+        var tpl = try qt.Template.openModelDir(gpa, d.path, null);
+        defer tpl.deinit();
+        try TestModelDir.expectRender(&tpl, "HF:ok</s>");
+        try std.testing.expectError(error.TemplateNotFound, qt.Template.openModelDir(gpa, d.path, "tool_use"));
+    }
+    // A good GGUF does not give a `tool_use` template either.
+    const gguf = try TestModelDir.toolGguf();
+    defer gpa.free(gguf);
+    var d = try TestModelDir.init(&.{ .{ "model.gguf", gguf }, .{ "chat_template.jinja", "HF" } });
+    defer d.deinit();
+    try std.testing.expectError(error.TemplateNotFound, qt.Template.openModelDir(gpa, d.path, "tool_use"));
+}
+
+test "quicktok (#1799): --chat-template starts although the GGUF files beside tokenizer.json are bad" {
+    const gpa = std.testing.allocator;
+    for (TestModelDir.BAD_GGUF_SETS) |bad| {
+        errdefer std.debug.print("beside {s}\n", .{bad[0][0]});
+        var d = try TestModelDir.init(bad);
+        defer d.deinit();
+        try d.add(&.{ .{ "tokenizer.json", SYNTHETIC_BPE_SPECIAL_JSON }, .{ "custom.jinja", "CUSTOM:{{ messages[0].content }}" } });
+        const custom_path = try std.fmt.allocPrint(gpa, "{s}/custom.jinja", .{d.path});
+        defer gpa.free(custom_path);
+        var tpl = try qt.Template.openFileForModelDir(gpa, custom_path, d.path);
+        defer tpl.deinit();
+        try TestModelDir.expectRender(&tpl, "CUSTOM:ok");
+    }
+}
+
+test "quicktok (#1799): a template file beside a GGUF gets the special tokens of the GGUF" {
+    const gpa = std.testing.allocator;
+    const gguf = try TestModelDir.toolGguf();
+    defer gpa.free(gguf);
+    var d = try TestModelDir.init(&.{ .{ "model.gguf", gguf }, .{ "chat_template.jinja", "HF:{{ messages[0].content + eos_token }}" } });
+    defer d.deinit();
+    var tpl = try qt.Template.openModelDir(gpa, d.path, null);
+    defer tpl.deinit();
+    try TestModelDir.expectRender(&tpl, "HF:ok<eos>");
+}
+
+test "quicktok (#1800): a split GGUF without its first shard names that file" {
+    const gpa = std.testing.allocator;
+    for ([_]struct { files: []const TestModelDir.File, text: []const u8 }{
+        .{ .files = &.{ .{ "m-00003-of-00003.gguf", "x" }, .{ "m-00002-of-00003.gguf", "x" } }, .text = "'m-00001-of-00003.gguf' is missing" },
+        // Two splits of one name.
+        .{ .files = &.{ .{ "m-00001-of-00002.gguf", "x" }, .{ "m-00001-of-00004.gguf", "x" } }, .text = "ambiguous model directory" },
+    }) |c| {
+        var d = try TestModelDir.init(c.files);
+        defer d.deinit();
+        try std.testing.expectError(error.LoadFailed, qt.Tokenizer.openModelDir(std.testing.io, gpa, d.path));
+        const text = try qt.lastErrorAlloc(gpa);
+        defer gpa.free(text);
+        errdefer std.debug.print("{s}\n", .{text});
+        try std.testing.expect(std.mem.indexOf(u8, text, c.text) != null);
+    }
+}
+
 test "quicktok (#1661): openModelDir GGUF discovery, HF precedence, and fail-closed errors" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
