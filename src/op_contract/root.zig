@@ -116,14 +116,14 @@ pub const LedgerGovernedKernel = struct {
 /// `src/kv/kernels.zig` owns these kernels and checks at compile time that its contracts match this
 /// table; the table only marks them as governed.
 pub const LEDGER_GOVERNED_KERNELS = [_]LedgerGovernedKernel{
-    .{ .name = "qs_llm_kv_cow_copy_bf16", .reserved = &.{} },
-    .{ .name = "qs_llm_paged_kv_append_bf16", .reserved = &.{
+    .{ .name = "qs_fus__llm_kv_cow_copy_bf16", .reserved = &.{} },
+    .{ .name = "qs_fus__llm_paged_kv_append_bf16", .reserved = &.{
         .{ .slot = 2, .role = .slot_mapping },
     } },
-    .{ .name = "qs_llm_rope_paged_kv_bf16", .reserved = &.{
+    .{ .name = "qs_fus__llm_rope_paged_kv_bf16", .reserved = &.{
         .{ .slot = 4, .role = .slot_mapping },
     } },
-    .{ .name = "qs_llm_paged_gqa_attn_bf16", .reserved = &.{
+    .{ .name = "qs_fus__llm_paged_gqa_attn_bf16", .reserved = &.{
         .{ .slot = 3, .role = .block_tables },
         .{ .slot = 4, .role = .seq_lens },
     } },
@@ -477,7 +477,11 @@ pub const IndexRule = struct {
 };
 
 /// The sizes behind the last `ElementLimitExceeded` on this thread, for the message.
-pub const LimitRefusal = struct { count: u64, limit: u64 };
+pub const LimitRefusal = struct {
+    count: u64,
+    limit: u64,
+    unit: enum { elements, weight_bytes } = .elements,
+};
 threadlocal var last_limit_refusal: ?LimitRefusal = null;
 
 pub fn takeLimitRefusal() ?LimitRefusal {
@@ -487,8 +491,12 @@ pub fn takeLimitRefusal() ?LimitRefusal {
 
 /// Refuses a count that the kernel cannot index, and keeps both numbers for the message.
 pub fn checkCount(count: u64, limit: u64) error{ElementLimitExceeded}!void {
-    if (count <= limit) return;
-    last_limit_refusal = .{ .count = count, .limit = limit };
+    return checkLimit(.{ .count = count, .limit = limit });
+}
+
+pub fn checkLimit(r: LimitRefusal) error{ElementLimitExceeded}!void {
+    if (r.count <= r.limit) return;
+    last_limit_refusal = r;
     return error.ElementLimitExceeded;
 }
 

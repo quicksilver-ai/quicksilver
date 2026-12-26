@@ -426,8 +426,8 @@ KERNEL_PATH_EXACT: dict[str, tuple[str, ...]] = {
     # Index / Sort / Scan / Random / Quant
     "packages/groups/elem/kernels/qs_elem_index_sort_quant.qk.hpp": ("index_sort_scan_rand", "quant"),
     # LLM / Conv1d / Transcendental
-    "packages/groups/llm/kernels/qs_llm_core.qk.hpp": ("llm_conv",),
-    "packages/groups/llm/kernels/qs_llm_transcendental.qk.hpp": ("llm_conv", "elem_unary_binary"),
+    "packages/groups/llm/kernels/llm_core.qkh.hpp": ("llm_conv",),
+    "packages/groups/llm/kernels/llm_transcendental_core.qkh.hpp": ("llm_conv", "elem_unary_binary"),
 }
 
 # Family-prefix rules for generated/stock-ported `qs_mlx_*.metal` wrappers (#1369/#1427).

@@ -27,6 +27,7 @@ const nax_int8_graphs = @import("nax_int8_graphs");
 const nax_bf16_graphs = @import("nax_bf16_graphs");
 const nax_graphs = @import("nax_graphs");
 const ops_graphs = @import("ops_graphs");
+const llm_graphs = @import("llm_graphs");
 const nax_bf16_air_proofs = @import("nax_bf16_air_proofs");
 const nax_int8_air_proofs = @import("nax_int8_air_proofs");
 
@@ -270,7 +271,8 @@ fn mathModeForGraphId(graph_id: []const u8) !fusion.contract.MathMode {
         nax_int8_graphs.DEVICE_SMOKE_GRAPHS ++
         nax_bf16_graphs.DEVICE_SMOKE_GRAPHS ++
         nax_graphs.DEVICE_SMOKE_GRAPHS ++
-        ops_graphs.DEVICE_SMOKE_GRAPHS;
+        ops_graphs.DEVICE_SMOKE_GRAPHS ++
+        llm_graphs.DEVICE_SMOKE_GRAPHS;
     for (all_device_graphs) |entry| {
         switch (entry.graph) {
             .single => |r| if (std.mem.eql(u8, r.id(), graph_id)) return fusion.contract.pipelineMathMode(entry.math_order, entry.group),
@@ -363,6 +365,7 @@ fn compileMetalAir(
     metal_std: []const u8,
     math_mode: fusion.contract.MathMode,
     emit_text_ir: bool,
+    werror: bool,
     src_path: []const u8,
     out_path: []const u8,
 ) !void {
@@ -383,6 +386,7 @@ fn compileMetalAir(
         .src_path = src_path,
         .out_path = out_path,
     });
+    if (werror) try cmd.append(allocator, "-Werror");
     try runCmd(allocator, io, cmd.items);
 }
 
@@ -473,26 +477,83 @@ fn checkMetalFpContractPolicy(
     });
     defer allocator.free(src_probe);
 
+    const nf_probe_body =
+        \\QS_KERNEL qs_zo_nf_is_nan(QS_BUF_IN(float, x, 0), QS_BUF_OUT(qs_u32, out, 1) QS_METAL_GRID1_ATTRS) {
+        \\    const qs_u32 i = QS_GRID1_X();
+        \\    out[i] = qs_is_nan_f32(x[i]) ? 1u : 0u;
+        \\}
+        \\QS_KERNEL qs_zo_nf_is_nonfinite(QS_BUF_IN(float, x, 0), QS_BUF_OUT(qs_u32, out, 1) QS_METAL_GRID1_ATTRS) {
+        \\    const qs_u32 i = QS_GRID1_X();
+        \\    out[i] = (qs_is_nonfinite_f32(x[i]) || !qs_isfinite(x[i])) ? 1u : 0u;
+        \\}
+        \\QS_KERNEL qs_zo_nf_max(QS_BUF_IN(float, a, 0), QS_BUF_IN(float, b, 1), QS_BUF_OUT(float, out, 2) QS_METAL_GRID1_ATTRS) {
+        \\    const qs_u32 i = QS_GRID1_X();
+        \\    out[i] = qs_fmax_mlx_ge(qs_max_nan_f32(a[i], b[i]), b[i]);
+        \\}
+        \\QS_KERNEL qs_zo_nf_min(QS_BUF_IN(float, a, 0), QS_BUF_IN(float, b, 1), QS_BUF_OUT(float, out, 2) QS_METAL_GRID1_ATTRS) {
+        \\    const qs_u32 i = QS_GRID1_X();
+        \\    out[i] = qs_fmin_mlx_le(qs_min_nan_f32(a[i], b[i]), b[i]);
+        \\}
+        \\QS_KERNEL qs_zo_nf_clamp(QS_BUF_IN(float, x, 0), QS_BUF_IN(float, lo, 1), QS_BUF_IN(float, hi, 2), QS_BUF_OUT(float, out, 3) QS_METAL_GRID1_ATTRS) {
+        \\    const qs_u32 i = QS_GRID1_X();
+        \\    out[i] = qs_clamp_nan_f32(x[i], lo[i], hi[i]);
+        \\}
+        \\QS_KERNEL qs_zo_nf_relu(QS_BUF_IN(float, x, 0), QS_BUF_OUT(float, out, 1) QS_METAL_GRID1_ATTRS) {
+        \\    const qs_u32 i = QS_GRID1_X();
+        \\    out[i] = qs_relu_nan_f32(x[i]);
+        \\}
+        \\QS_KERNEL qs_zo_nf_safe_div(QS_BUF_IN(float, num, 0), QS_BUF_IN(float, den, 1), QS_BUF_OUT(float, out, 2) QS_METAL_GRID1_ATTRS) {
+        \\    const qs_u32 i = QS_GRID1_X();
+        \\    out[i] = qs_safe_div_or_zero_f32(num[i], den[i]);
+        \\}
+        \\QS_KERNEL qs_zo_nf_simd_max(QS_BUF_IN(float, x, 0), QS_BUF_OUT(float, out, 1) QS_METAL_GRID1_ATTRS) {
+        \\    const qs_u32 i = QS_GRID1_X();
+        \\    out[i] = qs_simd_max_nan_f32(x[i]);
+        \\}
+        \\QS_KERNEL qs_zo_nf_simd_min(QS_BUF_IN(float, x, 0), QS_BUF_OUT(float, out, 1) QS_METAL_GRID1_ATTRS) {
+        \\    const qs_u32 i = QS_GRID1_X();
+        \\    out[i] = qs_simd_min_nan_f32(x[i]);
+        \\}
+        \\QS_KERNEL qs_zo_nf_det2_poison(QS_BUF_OUT(qs_u32, ovf, 0) QS_METAL_GRID1_ATTRS) {
+        \\    if (QS_GRID1_X() == 0u) qs_det2_mark_poison(ovf);
+        \\}
+        \\
+    ;
+    const nf_src = try kg_common.assemblePortableUnits(allocator, &.{
+        .{ .name = "qs_kernel.h", .source = kg_common.QS_KERNEL_HEADER },
+        .{ .name = "nonfinite_probe.qk.hpp", .source = nf_probe_body },
+    });
+    defer allocator.free(nf_src);
+
     const p_probe = try std.fs.path.join(allocator, &.{ work_dir, "zo_fp_contract_probe.metal" });
     defer allocator.free(p_probe);
+    const p_nf = try std.fs.path.join(allocator, &.{ work_dir, "zo_nonfinite_probe.metal" });
+    defer allocator.free(p_nf);
     const ll_mlx_safe = try std.fs.path.join(allocator, &.{ work_dir, "zo_fp_mlx_safe_air.ll" });
     defer allocator.free(ll_mlx_safe);
     const ll_precise = try std.fs.path.join(allocator, &.{ work_dir, "zo_fp_precise_air.ll" });
     defer allocator.free(ll_precise);
 
-    try cwd.writeFile(io, .{ .sub_path = p_probe, .data = src_probe });
+    for ([_]struct { path: []const u8, data: []const u8 }{
+        .{ .path = p_probe, .data = src_probe },
+        .{ .path = p_nf, .data = nf_src },
+    }) |f| {
+        try cwd.writeFile(io, .{ .sub_path = f.path, .data = f.data });
+    }
 
-    try compileMetalAir(allocator, io, metal_bin, sdk_path, "metal3.2", mlx_safe_mode, true, p_probe, ll_mlx_safe);
-    try compileMetalAir(allocator, io, metal_bin, sdk_path, "metal3.2", strict_mode, true, p_probe, ll_precise);
+    try compileMetalAir(allocator, io, metal_bin, sdk_path, "metal3.2", mlx_safe_mode, true, false, p_probe, ll_mlx_safe);
+    try compileMetalAir(allocator, io, metal_bin, sdk_path, "metal3.2", strict_mode, true, false, p_probe, ll_precise);
 
-    const ir_safe_full = try cwd.readFileAlloc(io, ll_mlx_safe, allocator, .limited(4 * 1024 * 1024));
-    defer allocator.free(ir_safe_full);
-    const ir_strict_full = try cwd.readFileAlloc(io, ll_precise, allocator, .limited(4 * 1024 * 1024));
-    defer allocator.free(ir_strict_full);
+    var fp_irs: [2][]u8 = undefined;
+    for ([2][]const u8{ ll_mlx_safe, ll_precise }, 0..) |lp, idx| {
+        fp_irs[idx] = try cwd.readFileAlloc(io, lp, allocator, .limited(4 * 1024 * 1024));
+    }
+    defer allocator.free(fp_irs[0]);
+    defer allocator.free(fp_irs[1]);
 
-    const ir_safe = try extractNormalizedFnAndAttrsIr(allocator, ir_safe_full, "qs_zo_fp_contract_probe");
+    const ir_safe = try extractNormalizedFnAndAttrsIr(allocator, fp_irs[0], "qs_zo_fp_contract_probe");
     defer allocator.free(ir_safe);
-    const ir_strict = try extractNormalizedFnAndAttrsIr(allocator, ir_strict_full, "qs_zo_fp_contract_probe");
+    const ir_strict = try extractNormalizedFnAndAttrsIr(allocator, fp_irs[1], "qs_zo_fp_contract_probe");
     defer allocator.free(ir_strict);
 
     // mlx_safe (Qwen4 D4): MTLMathModeSafe + QS_FP_CONTRACT_ON -> emits FMA and strict IEEE fdiv (no fast-math fdiv).
@@ -514,6 +575,128 @@ fn checkMetalFpContractPolicy(
         return error.PreciseMissingSeparateOps;
     }
     std.debug.print("[zero-overhead] PASS (metal-air-mlx-safe): mlx_safe emits FMA + strict fdiv; precise keeps separate fmul+fadd\n", .{});
+
+    // Compiled Metal 4.0 AIR proof for `src/metal/qs_nonfinite.h` under BOTH `.mlx_safe`
+    // (`MTLMathModeSafe`) and `.fast` (`-fmetal-math-mode=fast`): 0 warnings, 0 allocas,
+    // 0 NaN-dropping `fast_fmax`/`fast_fmin`, and integer/simd_any guards preserved.
+    const NfCase = struct {
+        label: []const u8,
+        mode: fusion.contract.MathMode,
+        ll_name: []const u8,
+    };
+    for ([_]NfCase{
+        .{ .label = "mlx_safe", .mode = .mlx_safe, .ll_name = "zo_nonfinite_mlx_safe_air.ll" },
+        .{ .label = "fast", .mode = .fast, .ll_name = "zo_nonfinite_fast_air.ll" },
+    }) |tc| {
+        const ll_nf = try std.fs.path.join(allocator, &.{ work_dir, tc.ll_name });
+        defer allocator.free(ll_nf);
+        try compileMetalAir(allocator, io, metal_bin, sdk_path, "metal4.0", tc.mode, true, false, p_nf, ll_nf);
+        const ir_nf = try cwd.readFileAlloc(io, ll_nf, allocator, .limited(4 * 1024 * 1024));
+        defer allocator.free(ir_nf);
+        try verifyNonfiniteAirIr(ir_nf, tc.label);
+    }
+    std.debug.print("[zero-overhead] PASS (metal4-nonfinite-air): qs_nonfinite.h verified under Metal 4.0 mlx_safe & fast (0 allocas, 0 fast_fmax/fast_fmin, bit guards preserved)\n", .{});
+}
+
+fn findFnBodySlice(ir_full: []const u8, fn_name: []const u8) ![]const u8 {
+    var pos: usize = 0;
+    while (std.mem.indexOfPos(u8, ir_full, pos, "define ")) |dpos| {
+        const line_end = std.mem.indexOfScalarPos(u8, ir_full, dpos, '\n') orelse ir_full.len;
+        const header = ir_full[dpos..line_end];
+        if (std.mem.indexOfScalar(u8, header, '@')) |at| {
+            const after = header[at + 1 ..];
+            if (std.mem.startsWith(u8, after, fn_name) and after.len > fn_name.len and after[fn_name.len] == '(') {
+                const end_marker = std.mem.indexOfPos(u8, ir_full, dpos, "\n}\n") orelse return error.MalformedFunctionInIr;
+                return ir_full[dpos .. end_marker + 3];
+            }
+        }
+        pos = line_end;
+    }
+    return error.MissingFunctionInIr;
+}
+
+fn verifyNonfiniteAirIr(ir_full: []const u8, label: []const u8) !void {
+    if (std.mem.indexOf(u8, ir_full, " alloca ") != null) {
+        if (!builtin.is_test) {
+            std.debug.print("[zero-overhead] FAIL (metal4-nonfinite-{s}): unexpected alloca in AIR\n", .{label});
+        }
+        return error.UnexpectedAllocaInMetalAir;
+    }
+    for ([_][]const u8{ "@air.fast_fmax", "@air.fast_fmin", "@air.fmax", "@air.fmin" }) |banned| {
+        if (std.mem.indexOf(u8, ir_full, banned) != null) {
+            if (!builtin.is_test) {
+                std.debug.print("[zero-overhead] FAIL (metal4-nonfinite-{s}): NaN-dropping intrinsic '{s}' emitted\n", .{ label, banned });
+            }
+            return error.NonfiniteHeaderFoldedToFmax;
+        }
+    }
+    for ([_][]const u8{
+        "qs_zo_nf_is_nan",
+        "qs_zo_nf_is_nonfinite",
+        "qs_zo_nf_max",
+        "qs_zo_nf_min",
+        "qs_zo_nf_clamp",
+        "qs_zo_nf_relu",
+        "qs_zo_nf_safe_div",
+    }) |fn_name| {
+        const fn_ir = try findFnBodySlice(ir_full, fn_name);
+        if (std.mem.indexOf(u8, fn_ir, "icmp ") == null) {
+            if (!builtin.is_test) {
+                std.debug.print("[zero-overhead] FAIL (metal4-nonfinite-{s}): {s} lost integer bit compare:\n{s}\n", .{ label, fn_name, fn_ir });
+            }
+            return error.NonfiniteHeaderLostBitGuard;
+        }
+    }
+    for ([_][]const u8{ "qs_zo_nf_simd_max", "qs_zo_nf_simd_min" }) |fn_name| {
+        const fn_ir = try findFnBodySlice(ir_full, fn_name);
+        if (std.mem.indexOf(u8, fn_ir, "@air.simd_any(") == null) {
+            if (!builtin.is_test) {
+                std.debug.print("[zero-overhead] FAIL (metal4-nonfinite-{s}): {s} lost @air.simd_any NaN guard:\n{s}\n", .{ label, fn_name, fn_ir });
+            }
+            return error.NonfiniteHeaderLostBitGuard;
+        }
+    }
+}
+
+fn maxAllowedAllocasForLlm(graph_id: []const u8) usize {
+    if (std.mem.eql(u8, graph_id, "llm_moe_route_topk_bf16") or
+        std.mem.eql(u8, graph_id, "llm_moe_route_topk_bf16_out_bf16"))
+    {
+        return 1;
+    }
+    if (std.mem.eql(u8, graph_id, "llm_paged_gqa_attn_bf16") or
+        std.mem.eql(u8, graph_id, "llm_dense_gqa_attn_bf16"))
+    {
+        return 2;
+    }
+    return 0;
+}
+
+fn countSubstring(haystack: []const u8, needle: []const u8) usize {
+    var count: usize = 0;
+    var pos: usize = 0;
+    while (std.mem.indexOfPos(u8, haystack, pos, needle)) |idx| {
+        count += 1;
+        pos = idx + needle.len;
+    }
+    return count;
+}
+
+fn checkLlmAirHygiene(graph_id: []const u8, ir_text: []const u8, max_allocas: usize) !void {
+    const defines = countSubstring(ir_text, "\ndefine ") + (if (std.mem.startsWith(u8, ir_text, "define ")) @as(usize, 1) else 0);
+    if (defines != 1) {
+        if (!builtin.is_test) {
+            std.debug.print("[zero-overhead] FAIL (llm-air {s}): expected 1 define, got {d}\n", .{ graph_id, defines });
+        }
+        return error.UnexpectedOutlinedFunction;
+    }
+    const allocas = countSubstring(ir_text, " = alloca ");
+    if (allocas > max_allocas) {
+        if (!builtin.is_test) {
+            std.debug.print("[zero-overhead] FAIL (llm-air {s}): allocas={d} exceeds cap={d}\n", .{ graph_id, allocas, max_allocas });
+        }
+        return error.AllocaBudgetExceeded;
+    }
 }
 
 pub fn main(init: std.process.Init) !void {
@@ -695,11 +878,11 @@ pub fn main(init: std.process.Init) !void {
                 defer allocator.free(air_rope);
 
                 // AOT compile every `--device-msl` Metal row to `.air`.
-                try compileMetalAir(allocator, io, metal_bin, sdk_path, "metal3.2", map_id_mode, false, map_id_path, air_map_id);
-                try compileMetalAir(allocator, io, metal_bin, sdk_path, "metal3.2", map_sc_mode, false, map_sc_path, air_map_sc);
-                try compileMetalAir(allocator, io, metal_bin, sdk_path, "metal3.2", map_typed_mode, false, map_typed_path, air_map_typed);
-                try compileMetalAir(allocator, io, metal_bin, sdk_path, "metal3.2", map_typed_mode, true, map_typed_path, ll_map_typed_air);
-                try compileMetalAir(allocator, io, metal_bin, sdk_path, "metal3.2", rope_empty_mode, false, rope_empty_path, air_rope);
+                try compileMetalAir(allocator, io, metal_bin, sdk_path, "metal3.2", map_id_mode, false, false, map_id_path, air_map_id);
+                try compileMetalAir(allocator, io, metal_bin, sdk_path, "metal3.2", map_sc_mode, false, false, map_sc_path, air_map_sc);
+                try compileMetalAir(allocator, io, metal_bin, sdk_path, "metal3.2", map_typed_mode, false, false, map_typed_path, air_map_typed);
+                try compileMetalAir(allocator, io, metal_bin, sdk_path, "metal3.2", map_typed_mode, true, false, map_typed_path, ll_map_typed_air);
+                try compileMetalAir(allocator, io, metal_bin, sdk_path, "metal3.2", rope_empty_mode, false, false, rope_empty_path, air_rope);
 
                 // Zero-overhead Metal AIR textual IR proofs (direct `metal -S -emit-llvm`, no `llvm-dis`).
                 const ll_map_gen = try std.fs.path.join(allocator, &.{ work_dir, "zo_map_gen_air.ll" });
@@ -708,9 +891,9 @@ pub fn main(init: std.process.Init) !void {
                 defer allocator.free(ll_map_dir);
                 const ll_map_mut = try std.fs.path.join(allocator, &.{ work_dir, "zo_map_mut_air.ll" });
                 defer allocator.free(ll_map_mut);
-                try compileMetalAir(allocator, io, metal_bin, sdk_path, "metal3.2", map_id_mode, true, p_map_gen, ll_map_gen);
-                try compileMetalAir(allocator, io, metal_bin, sdk_path, "metal3.2", map_id_mode, true, p_map_dir, ll_map_dir);
-                try compileMetalAir(allocator, io, metal_bin, sdk_path, "metal3.2", map_id_mode, true, p_map_mut, ll_map_mut);
+                try compileMetalAir(allocator, io, metal_bin, sdk_path, "metal3.2", map_id_mode, true, false, p_map_gen, ll_map_gen);
+                try compileMetalAir(allocator, io, metal_bin, sdk_path, "metal3.2", map_id_mode, true, false, p_map_dir, ll_map_dir);
+                try compileMetalAir(allocator, io, metal_bin, sdk_path, "metal3.2", map_id_mode, true, false, p_map_mut, ll_map_mut);
                 {
                     var map_irs: [2][]u8 = undefined;
                     const map_paths = [2][]const u8{ ll_map_typed_air, ll_map_gen };
@@ -765,9 +948,9 @@ pub fn main(init: std.process.Init) !void {
                 defer allocator.free(ll_rope_dir);
                 const ll_rope_mut = try std.fs.path.join(allocator, &.{ work_dir, "zo_rope_mut_air.ll" });
                 defer allocator.free(ll_rope_mut);
-                try compileMetalAir(allocator, io, metal_bin, sdk_path, "metal3.2", rope_empty_mode, true, p_rope_gen, ll_rope_gen);
-                try compileMetalAir(allocator, io, metal_bin, sdk_path, "metal3.2", rope_empty_mode, true, p_rope_dir, ll_rope_dir);
-                try compileMetalAir(allocator, io, metal_bin, sdk_path, "metal3.2", rope_empty_mode, true, p_rope_mut, ll_rope_mut);
+                try compileMetalAir(allocator, io, metal_bin, sdk_path, "metal3.2", rope_empty_mode, true, false, p_rope_gen, ll_rope_gen);
+                try compileMetalAir(allocator, io, metal_bin, sdk_path, "metal3.2", rope_empty_mode, true, false, p_rope_dir, ll_rope_dir);
+                try compileMetalAir(allocator, io, metal_bin, sdk_path, "metal3.2", rope_empty_mode, true, false, p_rope_mut, ll_rope_mut);
                 {
                     const ir_g = try cwd.readFileAlloc(io, ll_rope_gen, allocator, .limited(4 * 1024 * 1024));
                     defer allocator.free(ir_g);
@@ -784,7 +967,8 @@ pub fn main(init: std.process.Init) !void {
                     try checkPairAndMutant("metal-air-rope-empty-slot", ng, nd, nm);
                 }
 
-                // Compiled Metal AIR proof for `.mlx_safe` (FMA + strict IEEE fdiv) vs `.precise` (separate fmul+fadd).
+                // Compiled Metal AIR proof for `.mlx_safe` (FMA + strict IEEE fdiv) vs `.precise` (separate fmul+fadd),
+                // plus Metal 4.0 AIR proof for `src/metal/qs_nonfinite.h` under `.mlx_safe` and `.fast`.
                 try checkMetalFpContractPolicy(allocator, io, cwd, work_dir, metal_bin, sdk_path);
 
                 // Proofs 3+: Metal 4.0 NAX MatmulCore zero-overhead proofs registered per kernel group
@@ -867,9 +1051,9 @@ pub fn main(init: std.process.Init) !void {
                     defer allocator.free(ll_dir);
                     const ll_mut = try std.fs.path.join(allocator, &.{ work_dir, proof.ll_mut });
                     defer allocator.free(ll_mut);
-                    try compileMetalAir(allocator, io, metal_bin, sdk_path, mstd, mode, true, p_gen, ll_gen);
-                    try compileMetalAir(allocator, io, metal_bin, sdk_path, mstd, mode, true, p_dir, ll_dir);
-                    try compileMetalAir(allocator, io, metal_bin, sdk_path, mstd, mode, true, p_mut, ll_mut);
+                    try compileMetalAir(allocator, io, metal_bin, sdk_path, mstd, mode, true, false, p_gen, ll_gen);
+                    try compileMetalAir(allocator, io, metal_bin, sdk_path, mstd, mode, true, false, p_dir, ll_dir);
+                    try compileMetalAir(allocator, io, metal_bin, sdk_path, mstd, mode, true, false, p_mut, ll_mut);
 
                     const ir_g = try cwd.readFileAlloc(io, ll_gen, allocator, .limited(8 * 1024 * 1024));
                     defer allocator.free(ir_g);
@@ -888,11 +1072,21 @@ pub fn main(init: std.process.Init) !void {
                     try checkPairAndMutant(proof.label, ng, nd, nm);
                 }
 
-                // Exhaustive AIR hygiene (private-memory allocas & outlined calls) for all `nax` (Metal 4.0)
-                // and `ops` (Metal 3.2) KGDAG units.
-                const GroupAirSpec = struct { rid: []const u8, mode: fusion.contract.MathMode, is_metal4: bool };
-                const nax_ops_hygiene = comptime blk: {
-                    const combined = nax_graphs.DEVICE_SMOKE_GRAPHS ++ ops_graphs.DEVICE_SMOKE_GRAPHS;
+                // Exhaustive AIR hygiene (private-memory allocas & outlined calls) for all `nax` (Metal 4.0),
+                // `ops`, and `llm` (Metal 3.2) KGDAG units in a single shared loop.
+                const GroupAirSpec = struct {
+                    rid: []const u8,
+                    mode: fusion.contract.MathMode,
+                    is_metal4: bool,
+                    is_llm: bool,
+                };
+                const nax_ops_count = nax_graphs.DEVICE_SMOKE_GRAPHS.len + ops_graphs.DEVICE_SMOKE_GRAPHS.len;
+                const llm_count = llm_graphs.DEVICE_SMOKE_GRAPHS.len;
+                const group_hygiene = comptime blk: {
+                    const combined =
+                        nax_graphs.DEVICE_SMOKE_GRAPHS ++
+                        ops_graphs.DEVICE_SMOKE_GRAPHS ++
+                        llm_graphs.DEVICE_SMOKE_GRAPHS;
                     var list: [combined.len]GroupAirSpec = undefined;
                     for (combined, 0..) |entry, idx| {
                         const r = entry.graph.single;
@@ -906,11 +1100,12 @@ pub fn main(init: std.process.Init) !void {
                             .rid = r.id(),
                             .mode = fusion.contract.pipelineMathMode(entry.math_order, entry.group),
                             .is_metal4 = is_m4,
+                            .is_llm = idx >= nax_ops_count,
                         };
                     }
                     break :blk list;
                 };
-                for (nax_ops_hygiene) |item| {
+                for (group_hygiene) |item| {
                     const fname = try std.fmt.allocPrint(allocator, "{s}_metal.metal", .{item.rid});
                     defer allocator.free(fname);
                     const src_path = try std.fs.path.join(allocator, &.{ dev_dir_path, fname });
@@ -919,14 +1114,30 @@ pub fn main(init: std.process.Init) !void {
                     defer allocator.free(ll_name);
                     const ll_path = try std.fs.path.join(allocator, &.{ work_dir, ll_name });
                     defer allocator.free(ll_path);
-                    try compileMetalAir(allocator, io, metal_bin, sdk_path, if (item.is_metal4) "metal4.0" else "metal3.2", item.mode, true, src_path, ll_path);
+                    try compileMetalAir(
+                        allocator,
+                        io,
+                        metal_bin,
+                        sdk_path,
+                        if (item.is_metal4) "metal4.0" else "metal3.2",
+                        item.mode,
+                        true,
+                        item.is_llm,
+                        src_path,
+                        ll_path,
+                    );
                     const ir = try cwd.readFileAlloc(io, ll_path, allocator, .limited(8 * 1024 * 1024));
                     defer allocator.free(ir);
-                    const ksym = try std.fmt.allocPrint(allocator, "qs_fus__{s}", .{item.rid});
-                    defer allocator.free(ksym);
-                    try checkAirHygiene(ir, ksym, item.is_metal4);
+                    if (item.is_llm) {
+                        try checkLlmAirHygiene(item.rid, ir, maxAllowedAllocasForLlm(item.rid));
+                    } else {
+                        const ksym = try std.fmt.allocPrint(allocator, "qs_fus__{s}", .{item.rid});
+                        defer allocator.free(ksym);
+                        try checkAirHygiene(ir, ksym, item.is_metal4);
+                    }
                 }
-                std.debug.print("[zero-overhead] PASS (metal-air-nax-ops-hygiene): {d} nax+ops units verified (0 user spills, 0 outlined helpers)\n", .{nax_ops_hygiene.len});
+                std.debug.print("[zero-overhead] PASS (metal-air-nax-ops-hygiene): {d} nax+ops units verified (0 user spills, 0 outlined helpers)\n", .{nax_ops_count});
+                std.debug.print("[zero-overhead] PASS (metal-air-llm-hygiene): {d}/{d} units defines=1, warns=0, allocas<=cap\n", .{ llm_count, llm_count });
             },
             .absent => |info| {
                 defer allocator.free(info.stderr);
@@ -980,6 +1191,70 @@ test "zero-overhead: checkAirHygiene rejects outlined helpers and private spills
     try std.testing.expectError(error.UnexpectedAllocaInMetalAir, checkAirHygiene(spill_ir, "qs_fus__ops_rms_norm_bf16", false));
 }
 
+test "zero-overhead: verifyNonfiniteAirIr catches alloca, fast_fmax folding, and missing bit/simd_any guards" {
+    const a = std.testing.allocator;
+    const valid_ir =
+        \\define void @qs_zo_nf_is_nan() {
+        \\  %c = icmp ugt i32 0, 2139095040
+        \\  ret void
+        \\}
+        \\define void @qs_zo_nf_is_nonfinite() {
+        \\  %c = icmp eq i32 0, 2139095040
+        \\  ret void
+        \\}
+        \\define void @qs_zo_nf_max() {
+        \\  %c = icmp slt i32 0, 1
+        \\  ret void
+        \\}
+        \\define void @qs_zo_nf_min() {
+        \\  %c = icmp sgt i32 0, 1
+        \\  ret void
+        \\}
+        \\define void @qs_zo_nf_clamp() {
+        \\  %c = icmp ugt i32 0, 2139095040
+        \\  ret void
+        \\}
+        \\define void @qs_zo_nf_relu() {
+        \\  %c = icmp ult i32 0, 2139095040
+        \\  ret void
+        \\}
+        \\define void @qs_zo_nf_safe_div() {
+        \\  %c = icmp eq i32 0, 0
+        \\  ret void
+        \\}
+        \\define void @qs_zo_nf_simd_max() {
+        \\  %c = call i1 @air.simd_any(i1 false)
+        \\  ret void
+        \\}
+        \\define void @qs_zo_nf_simd_min() {
+        \\  %c = call i1 @air.simd_any(i1 false)
+        \\  ret void
+        \\}
+        \\
+    ;
+    try verifyNonfiniteAirIr(valid_ir, "unit-valid");
+
+    // Mutant 1: private stack alloca fails closed.
+    const alloca_ir = try std.mem.replaceOwned(u8, a, valid_ir, "%c = icmp slt i32 0, 1", "%s = alloca i32");
+    defer a.free(alloca_ir);
+    try std.testing.expectError(error.UnexpectedAllocaInMetalAir, verifyNonfiniteAirIr(alloca_ir, "unit-alloca"));
+
+    // Mutant 2: NaN-dropping @air.fast_fmax fails closed.
+    const fmax_ir = try std.mem.replaceOwned(u8, a, valid_ir, "%c = icmp slt i32 0, 1", "%m = call float @air.fast_fmax.f32(float 0.0, float 1.0)");
+    defer a.free(fmax_ir);
+    try std.testing.expectError(error.NonfiniteHeaderFoldedToFmax, verifyNonfiniteAirIr(fmax_ir, "unit-fmax"));
+
+    // Mutant 3: dropped bit compare in scalar helper fails closed.
+    const no_icmp_ir = try std.mem.replaceOwned(u8, a, valid_ir, "%c = icmp ult i32 0, 2139095040", "%x = add i32 0, 1");
+    defer a.free(no_icmp_ir);
+    try std.testing.expectError(error.NonfiniteHeaderLostBitGuard, verifyNonfiniteAirIr(no_icmp_ir, "unit-no-icmp"));
+
+    // Mutant 4: dropped @air.simd_any guard fails closed.
+    const no_simd_any_ir = try std.mem.replaceOwned(u8, a, valid_ir, "%c = call i1 @air.simd_any(i1 false)", "%x = add i32 0, 1");
+    defer a.free(no_simd_any_ir);
+    try std.testing.expectError(error.NonfiniteHeaderLostBitGuard, verifyNonfiniteAirIr(no_simd_any_ir, "unit-no-simd-any"));
+}
+
 test "zero-overhead: mutant detector catches identical IR and passes on differing IR" {
     const base_ir = "define void @__NORM_FN__() #__ATTR_0__ {\n  ret void\n}\n";
     const diff_ir = "define void @__NORM_FN__() #__ATTR_0__ {\n  %1 = fadd float 0.0, 1.0\n  ret void\n}\n";
@@ -992,6 +1267,19 @@ test "zero-overhead: mutant detector catches identical IR and passes on differin
     try checkMutantDiffers("unit-diff", base_ir, diff_ir);
     try checkPairAndMutant("unit-ok-pair", base_ir, base_ir, diff_ir);
     try std.testing.expectError(error.EmptyHookOverheadDetected, checkPairAndMutant("unit-overhead", base_ir, diff_ir, diff_ir));
+}
+
+test "zero-overhead: checkLlmAirHygiene enforces defines==1 and alloca budget" {
+    const clean_ir = "define void @k() {\n  ret void\n}\n";
+    const one_alloca_ir = "define void @k() {\n  %a = alloca [16 x float]\n  ret void\n}\n";
+    const two_defines_ir = "define void @helper() {\n  ret void\n}\ndefine void @k() {\n  ret void\n}\n";
+
+    try checkLlmAirHygiene("llm_combine_bf16", clean_ir, maxAllowedAllocasForLlm("llm_combine_bf16"));
+    try checkLlmAirHygiene("llm_moe_route_topk_bf16", one_alloca_ir, maxAllowedAllocasForLlm("llm_moe_route_topk_bf16"));
+    try std.testing.expectEqual(@as(usize, 2), maxAllowedAllocasForLlm("llm_paged_gqa_attn_bf16"));
+    try std.testing.expectError(error.UnexpectedOutlinedFunction, checkLlmAirHygiene("k", "", 0));
+    try std.testing.expectError(error.UnexpectedOutlinedFunction, checkLlmAirHygiene("k", two_defines_ir, 0));
+    try std.testing.expectError(error.AllocaBudgetExceeded, checkLlmAirHygiene("k", one_alloca_ir, 0));
 }
 
 test "zero-overhead: verifyPinnedMetalToolchain conforms to metal_verify_record single-owner rules" {

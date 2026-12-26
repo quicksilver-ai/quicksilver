@@ -657,7 +657,7 @@ test "op_contract T1R: ext/llm ops refuse invalid args, forbidden overlaps, and 
         try qs.ext.llm.fusedSwiglu(dev, &cache, &enc, gu, out);
         try qs.ext.llm.fusedGeglu(cuda_dev, &cache, &enc, gu, out);
         try std.testing.expectEqual(@as(usize, 2), CountingMock.dispatch_calls);
-        try std.testing.expectEqualStrings("qs_llm_fused_gate_up_bf16", CountingMock.boundPipelines()[0]);
+        try std.testing.expectEqualStrings("qs_fus__llm_fused_gate_up_bf16", CountingMock.boundPipelines()[0]);
         try std.testing.expectEqualStrings("qs_llm_fused_gate_up_bf16", CountingMock.boundPipelines()[1]);
     }
 
@@ -803,9 +803,9 @@ test "op_contract T1R: ext/llm ops refuse invalid args, forbidden overlaps, and 
             _ = try st.wait();
         }
         try std.testing.expectEqual(@as(usize, 3), CountingMock.dispatch_calls);
-        try std.testing.expectEqualStrings("qs_llm_rope_paged_kv_bf16", CountingMock.boundPipelines()[0]);
-        try std.testing.expectEqualStrings("qs_llm_paged_kv_append_bf16", CountingMock.boundPipelines()[1]);
-        try std.testing.expectEqualStrings("qs_llm_paged_gqa_attn_bf16", CountingMock.boundPipelines()[2]);
+        try std.testing.expectEqualStrings("qs_fus__llm_rope_paged_kv_bf16", CountingMock.boundPipelines()[0]);
+        try std.testing.expectEqualStrings("qs_fus__llm_paged_kv_append_bf16", CountingMock.boundPipelines()[1]);
+        try std.testing.expectEqualStrings("qs_fus__llm_paged_gqa_attn_bf16", CountingMock.boundPipelines()[2]);
 
         _ = try pool.end(seq, 0, null);
         try pool.close();
@@ -904,8 +904,8 @@ test "op_contract T1R: ext/llm ops refuse invalid args, forbidden overlaps, and 
         try qs.ext.llm.moeRouteTopK(dev, &cache, &enc, logits, bias, ids, w_f32, cfg);
         try qs.ext.llm.moeRouteTopK(dev, &cache, &enc, logits, null, ids, w_bf16, cfg);
         try std.testing.expectEqual(@as(usize, 2), CountingMock.dispatch_calls);
-        try std.testing.expectEqualStrings("qs_llm_moe_route_topk_bf16", CountingMock.boundPipelines()[0]);
-        try std.testing.expectEqualStrings("qs_llm_moe_route_topk_bf16_out_bf16", CountingMock.boundPipelines()[1]);
+        try std.testing.expectEqualStrings("qs_fus__llm_moe_route_topk_bf16", CountingMock.boundPipelines()[0]);
+        try std.testing.expectEqualStrings("qs_fus__llm_moe_route_topk_bf16_out_bf16", CountingMock.boundPipelines()[1]);
     }
 
     // 5. greedyArgmax
@@ -927,8 +927,8 @@ test "op_contract T1R: ext/llm ops refuse invalid args, forbidden overlaps, and 
         try qs.ext.llm.greedyArgmax(dev, &cache, &enc, logits_bf, ids, vals);
         try qs.ext.llm.greedyArgmax(dev, &cache, &enc, logits_f32, ids, vals);
         try std.testing.expectEqual(@as(usize, 2), CountingMock.dispatch_calls);
-        try std.testing.expectEqualStrings("qs_llm_greedy_argmax_bf16", CountingMock.boundPipelines()[0]);
-        try std.testing.expectEqualStrings("qs_llm_greedy_argmax_f32", CountingMock.boundPipelines()[1]);
+        try std.testing.expectEqualStrings("qs_fus__llm_greedy_argmax_bf16", CountingMock.boundPipelines()[0]);
+        try std.testing.expectEqualStrings("qs_fus__llm_greedy_argmax_f32", CountingMock.boundPipelines()[1]);
     }
 
     // 6. gdnStep
@@ -953,7 +953,7 @@ test "op_contract T1R: ext/llm ops refuse invalid args, forbidden overlaps, and 
         CountingMock.resetCounts();
         try qs.ext.llm.gdnStep(dev, &cache, &enc, q, k, v, decay, beta, state, out);
         try std.testing.expectEqual(@as(usize, 1), CountingMock.dispatch_calls);
-        try std.testing.expectEqualStrings("qs_llm_gdn_step_bf16", CountingMock.boundPipelines()[0]);
+        try std.testing.expectEqualStrings("qs_fus__llm_gdn_step_bf16", CountingMock.boundPipelines()[0]);
     }
 
     // 7. dispatchGrouped
@@ -1014,7 +1014,7 @@ test "op_contract T1R: ext/llm ops refuse invalid args, forbidden overlaps, and 
         CountingMock.resetCounts();
         try qs.ext.llm.dispatchCombine(dev, &cache, &enc, x, w, out);
         try std.testing.expectEqual(@as(usize, 1), CountingMock.dispatch_calls);
-        try std.testing.expectEqualStrings("qs_llm_combine_bf16", CountingMock.boundPipelines()[0]);
+        try std.testing.expectEqualStrings("qs_fus__llm_combine_bf16", CountingMock.boundPipelines()[0]);
     }
 
     // 9. ropePositions
@@ -1045,14 +1045,14 @@ test "op_contract T1R: ext/llm ops refuse invalid args, forbidden overlaps, and 
         try qs.ext.llm.ropePositions(dev, &cache, &enc, x_f32, pos, out_f32, cfg);
         try std.testing.expectEqual(@as(usize, 3), CountingMock.dispatch_calls);
         try std.testing.expectEqual(@as(usize, 3), CountingMock.dispatchedPipelines().len);
-        try std.testing.expectEqualStrings("qs_llm_rope_positions_bf16", CountingMock.dispatchedPipelines()[0]);
-        try std.testing.expectEqualStrings("qs_llm_rope_positions_bf16", CountingMock.dispatchedPipelines()[1]);
-        try std.testing.expectEqualStrings("qs_llm_rope_positions_f32", CountingMock.dispatchedPipelines()[2]);
+        try std.testing.expectEqualStrings("qs_fus__llm_rope_positions_bf16", CountingMock.dispatchedPipelines()[0]);
+        try std.testing.expectEqualStrings("qs_fus__llm_rope_positions_bf16", CountingMock.dispatchedPipelines()[1]);
+        try std.testing.expectEqualStrings("qs_fus__llm_rope_positions_f32", CountingMock.dispatchedPipelines()[2]);
         // Consecutive identical BF16 PSO binds are deduplicated.
         const rope_binds = CountingMock.boundPipelines();
         try std.testing.expectEqual(@as(usize, 2), rope_binds.len);
-        try std.testing.expectEqualStrings("qs_llm_rope_positions_bf16", rope_binds[0]);
-        try std.testing.expectEqualStrings("qs_llm_rope_positions_f32", rope_binds[1]);
+        try std.testing.expectEqualStrings("qs_fus__llm_rope_positions_bf16", rope_binds[0]);
+        try std.testing.expectEqualStrings("qs_fus__llm_rope_positions_f32", rope_binds[1]);
     }
 
     // 10. denseGqaAttention
@@ -1081,11 +1081,11 @@ test "op_contract T1R: ext/llm ops refuse invalid args, forbidden overlaps, and 
         try qs.ext.llm.denseGqaAttention(dev, &cache, &enc, q_sq1, k, v, out_sq1, .{ .scale = 0.25, .is_causal = false, .window_size = 2 });
         try std.testing.expectEqual(@as(usize, 2), CountingMock.dispatch_calls);
         try std.testing.expectEqual(@as(usize, 2), CountingMock.dispatchedPipelines().len);
-        try std.testing.expectEqualStrings("qs_llm_dense_gqa_attn_bf16", CountingMock.dispatchedPipelines()[0]);
-        try std.testing.expectEqualStrings("qs_llm_dense_gqa_attn_bf16", CountingMock.dispatchedPipelines()[1]);
+        try std.testing.expectEqualStrings("qs_fus__llm_dense_gqa_attn_bf16", CountingMock.dispatchedPipelines()[0]);
+        try std.testing.expectEqualStrings("qs_fus__llm_dense_gqa_attn_bf16", CountingMock.dispatchedPipelines()[1]);
         const dense_binds = CountingMock.boundPipelines();
         try std.testing.expectEqual(@as(usize, 1), dense_binds.len);
-        try std.testing.expectEqualStrings("qs_llm_dense_gqa_attn_bf16", dense_binds[0]);
+        try std.testing.expectEqualStrings("qs_fus__llm_dense_gqa_attn_bf16", dense_binds[0]);
     }
 }
 
@@ -1351,10 +1351,10 @@ test "#225 Lane B (R01/R02): ReplayGraph.replay and replayWithMode refuse KV gra
 
     const pso_normal = try dev.compileKernel(.msl, "", "replay_k0", .precise);
     const kv_names = [_][:0]const u8{
-        "qs_llm_kv_cow_copy_bf16",
-        "qs_llm_paged_kv_append_bf16",
-        "qs_llm_rope_paged_kv_bf16",
-        "qs_llm_paged_gqa_attn_bf16",
+        "qs_fus__llm_kv_cow_copy_bf16",
+        "qs_fus__llm_paged_kv_append_bf16",
+        "qs_fus__llm_rope_paged_kv_bf16",
+        "qs_fus__llm_paged_gqa_attn_bf16",
     };
 
     const t0 = try qs.Tensor.initContiguous(@ptrFromInt(0x10000), 0, null, &.{4}, .float32);

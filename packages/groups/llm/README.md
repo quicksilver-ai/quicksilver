@@ -18,13 +18,13 @@ To read the source, import the module `quickgroup_llm`. The overview has a [comp
 
 ## Kernels
 
-There are three files with kernels. Each has a page with the shapes, the parameters and the limits:
+There are three kernel source files. Each has a page with the shapes, the parameters and the limits:
 
 | File | What it does |
 | --- | --- |
-| [`qs_llm_core.qk.hpp`](kernels/qs_llm_core.md) | Most likely token, expert results, recurrent state and cache pages. |
+| [`llm_core.qkh.hpp`](kernels/llm_core.md) | Composable KGDAG cores for most likely token, expert results, recurrent state and cache pages. |
 | [`qs_llm_argmax_partials.qk.hpp`](kernels/qs_llm_argmax_partials.md) | The most likely token, when the choice is split into parts. Only tests run it. |
-| [`qs_llm_transcendental.qk.hpp`](kernels/qs_llm_transcendental.md) | Operations that need functions such as `exp`, `sin` and `cos`. |
+| [`llm_transcendental_core.qkh.hpp`](kernels/llm_transcendental_core.md) | Composable KGDAG cores for operations that need functions such as `exp`, `sin` and `cos`. |
 
 [qs_llm_abi.zig](qs_llm_abi.zig) defines the parameters of the kernels. The header [kernels/qs_llm_abi.h](kernels/qs_llm_abi.h) holds the same definitions for the kernels, and a test compares the two.
 

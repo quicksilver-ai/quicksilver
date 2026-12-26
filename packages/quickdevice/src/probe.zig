@@ -101,6 +101,7 @@ const FEAT_AMD_RDNA4 = [_][]const u8{
     "rdna4",
     "wmma_bf16",
     "wmma_fp8",
+    "wmma_int8",
     "fp8",
     "bf16",
     "fp16",
@@ -1852,6 +1853,7 @@ pub fn buildLinuxHostProbeWithMem(
                     try p.addFeature(allocator, "rdna4");
                     try p.addFeature(allocator, "wmma_bf16");
                     try p.addFeature(allocator, "wmma_fp8");
+                    try p.addFeature(allocator, "wmma_int8");
                     try p.addFeature(allocator, "wave32");
                 } else if (std.mem.eql(u8, fam, "gfx1151")) {
                     try p.addEndpoint(allocator, "rdna4");

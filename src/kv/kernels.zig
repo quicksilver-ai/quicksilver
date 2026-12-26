@@ -9,6 +9,7 @@ const std = @import("std");
 const op_contract = @import("op_contract");
 const kg_llm = @import("quickgroup_llm");
 const metal_units = @import("metal_units");
+const kv_kernels = metal_units.kv_kernels;
 const quickcache = @import("quickcache");
 const types = @import("../types.zig");
 const device = @import("../device.zig");
@@ -52,24 +53,22 @@ fn metalOnlyRoute(dev: Device) Error!MetalOnlyRoute {
     };
 }
 
-fn resolveGroupMathMode(kind: device.BackendKind, declared: kg_llm.UnitMathMode) types.MathMode {
-    return metal_units.llmUnitMathMode(kind == .metal, declared);
-}
-
 fn getGroupLlmCorePso(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8) Error!Pipeline {
+    const u = metal_units.findDeclared(&kv_kernels.KV_CORE, fn_name_z) orelse return Error.FunctionNotFound;
     const bundle: KernelBundle = .{
         .fn_name_z = fn_name_z,
-        .msl_source = kg_llm.CORE_MSL,
-        .math_mode = resolveGroupMathMode(dev.vt.kind, kg_llm.CORE_MATH_MODE),
+        .msl_source = u.source,
+        .math_mode = if (dev.vt.kind == .metal) u.modes[0] else .precise,
     };
     return cache.getOrCompileBundle(dev, bundle);
 }
 
 fn getGroupLlmTranscendentalPso(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8) Error!Pipeline {
+    const u = metal_units.findDeclared(&kv_kernels.KV_TRANSCENDENTAL, fn_name_z) orelse return Error.FunctionNotFound;
     const bundle: KernelBundle = .{
         .fn_name_z = fn_name_z,
-        .msl_source = kg_llm.TRANSCENDENTAL_MSL,
-        .math_mode = resolveGroupMathMode(dev.vt.kind, kg_llm.TRANSCENDENTAL_MATH_MODE),
+        .msl_source = u.source,
+        .math_mode = if (dev.vt.kind == .metal) u.modes[0] else .precise,
     };
     return cache.getOrCompileBundle(dev, bundle);
 }
@@ -156,7 +155,7 @@ const kv_cow_copy_contract: op_contract.OpContract(
         },
     }),
     .kernels = .init(.{
-        .metal = &.{"qs_llm_kv_cow_copy_bf16"},
+        .metal = &.{"qs_fus__llm_kv_cow_copy_bf16"},
     }),
     .dims = kvCowCopyDims,
 };
@@ -184,22 +183,21 @@ pub fn dispatchCowCopy(
     const v = try op_contract.validate(&kv_cow_copy_contract, r, &facts, cfg);
     if (cow.copy_tokens == 0) return;
 
-    const params: kg_llm.KvCowCopyParams = .{
+    const params: metal_units.LlmKvCowCopyParams = .{
+        .hkv_dim = v.dims.hkv,
+        .head_dim = v.dims.head_dim,
         .src_page = cow.src_page,
         .dst_page = cow.dst_page,
         .copy_tokens = cow.copy_tokens,
         .page_size = page_size,
-        .HKV = v.dims.hkv,
-        .D = v.dims.head_dim,
         .num_pages = v.dims.num_pages,
-        ._pad = 0,
     };
     const pso = try getGroupLlmCorePso(dev, cache, kv_cow_copy_contract.kernels.get(v.route)[0]);
     const ticket = v.ticket();
     try enc.bindPipeline(ticket, pso);
     try enc.setTensor(k_cache, 0);
     try enc.setTensor(v_cache, 1);
-    try enc.setValue(kg_llm.KvCowCopyParams, &params, 2);
+    try enc.setValue(metal_units.LlmKvCowCopyParams, &params, 2);
     try enc.launchThreadgroups(ticket, .{ v.dims.hkv, cow.copy_tokens, 1 }, .{ 32, 1, 1 });
 }
 
@@ -329,7 +327,7 @@ const paged_append_contract: op_contract.OpContract(
         },
     }),
     .kernels = .init(.{
-        .metal = &.{"qs_llm_paged_kv_append_bf16"},
+        .metal = &.{"qs_fus__llm_paged_kv_append_bf16"},
     }),
     .dims = pagedAppendDims,
 };
@@ -355,21 +353,21 @@ pub fn dispatchPagedAppend(
     const v = try op_contract.validate(&paged_append_contract, r, &facts, {});
     if (v.dims.M == 0) return;
 
-    const params: kg_llm.PagedAppendParams = .{
-        .M = v.dims.M,
-        .HKV = v.dims.hkv,
-        .D = v.dims.head_dim,
+    const params: metal_units.LlmPagedAppendParams = .{
+        .hkv_dim = v.dims.hkv,
+        .head_dim = v.dims.head_dim,
+        .m_dim = v.dims.M,
         .total_slots = v.dims.total_slots,
     };
     const pso = try getGroupLlmCorePso(dev, cache, paged_append_contract.kernels.get(v.route)[0]);
     const ticket = v.ticket();
     try enc.bindPipeline(ticket, pso);
-    try enc.setTensor(k_in, 0);
-    try enc.setTensor(v_in, 1);
-    try enc.setTensor(slot_mapping, 2);
+    try enc.setTensor(slot_mapping, 0);
+    try enc.setTensor(k_in, 1);
+    try enc.setTensor(v_in, 2);
     try enc.setTensor(k_cache, 3);
     try enc.setTensor(v_cache, 4);
-    try enc.setValue(kg_llm.PagedAppendParams, &params, 5);
+    try enc.setValue(metal_units.LlmPagedAppendParams, &params, 5);
     try enc.launchThreadgroups(ticket, .{ v.dims.hkv, v.dims.M, 1 }, .{ 32, 1, 1 });
 }
 
@@ -542,7 +540,7 @@ const rope_paged_kv_contract: op_contract.OpContract(
         },
     }),
     .kernels = .init(.{
-        .metal = &.{"qs_llm_rope_paged_kv_bf16"},
+        .metal = &.{"qs_fus__llm_rope_paged_kv_bf16"},
     }),
     .dims = ropePagedKvDims,
 };
@@ -581,11 +579,11 @@ pub fn dispatchRopePagedAppend(
         0.0;
     const inv_freq_scale: f32 = @floatCast(inv_freq_scale_f64);
     const inv_freq_scale_lo: f32 = @floatCast(inv_freq_scale_f64 - @as(f64, inv_freq_scale));
-    const params: kg_llm.RopeKvParams = .{
-        .M = v.dims.M,
-        .HQ = cfg.hq,
-        .HKV = cfg.hkv,
-        .D = cfg.head_dim,
+    const params: metal_units.LlmRopePagedKvParams = .{
+        .m_dim = v.dims.M,
+        .hq_dim = cfg.hq,
+        .hkv_dim = cfg.hkv,
+        .head_dim = cfg.head_dim,
         .rope_dims = cfg.rope_dims,
         .traditional = if (cfg.traditional) 1 else 0,
         .has_qk_norm = if (v.dims.has_norm) 1 else 0,
@@ -606,7 +604,7 @@ pub fn dispatchRopePagedAppend(
     try enc.setTensor(q_out, 5);
     try enc.setTensor(k_cache, 6);
     try enc.setTensor(v_cache, 7);
-    try enc.setValue(kg_llm.RopeKvParams, &params, 8);
+    try enc.setValue(metal_units.LlmRopePagedKvParams, &params, 8);
     try enc.launchThreadgroups(ticket, .{ v.dims.total_qk_heads, v.dims.M, 1 }, .{ 32, 1, 1 });
 }
 
@@ -755,7 +753,7 @@ const paged_gqa_attn_contract: op_contract.OpContract(
         },
     }),
     .kernels = .init(.{
-        .metal = &.{"qs_llm_paged_gqa_attn_bf16"},
+        .metal = &.{"qs_fus__llm_paged_gqa_attn_bf16"},
     }),
     .dims = pagedGqaAttnDims,
 };
@@ -784,18 +782,18 @@ pub fn dispatchPagedGqaAttention(
     const v = try op_contract.validate(&paged_gqa_attn_contract, r, &facts, cfg);
     if (v.dims.B == 0 or v.dims.SQ == 0) return;
 
-    const params: kg_llm.PagedAttnParams = .{
-        .B = v.dims.B,
-        .SQ = v.dims.SQ,
-        .HQ = v.dims.HQ,
-        .HKV = v.dims.HKV,
-        .D = v.dims.D,
-        .page_size = cfg.page_size,
-        .max_pages = v.dims.max_pages,
+    const params: metal_units.LlmPagedGqaAttnParams = .{
+        .batch_size = v.dims.B,
+        .sq_dim = v.dims.SQ,
+        .hq_dim = v.dims.HQ,
+        .hkv_dim = v.dims.HKV,
+        .head_dim = v.dims.D,
         .is_causal = if (cfg.is_causal) 1 else 0,
         .window_size = cfg.window_size,
         .scale = cfg.scale,
         .softcap = cfg.softcap,
+        .page_size = cfg.page_size,
+        .max_pages = v.dims.max_pages,
         .num_pages = v.dims.num_pages,
     };
     const pso = try getGroupLlmTranscendentalPso(dev, cache, paged_gqa_attn_contract.kernels.get(v.route)[0]);
@@ -807,7 +805,7 @@ pub fn dispatchPagedGqaAttention(
     try enc.setTensor(block_tables, 3);
     try enc.setTensor(seq_lens, 4);
     try enc.setTensor(out, 5);
-    try enc.setValue(kg_llm.PagedAttnParams, &params, 6);
+    try enc.setValue(metal_units.LlmPagedGqaAttnParams, &params, 6);
     try enc.launchThreadgroups(ticket, .{ v.dims.SQ, v.dims.HQ, v.dims.B }, .{ 32, 1, 1 });
 }
 
