@@ -1,10 +1,11 @@
-//! ext.llm and qs.llm.Step parity against llm_ref (L1.3, L1.4).
+//! ext.llm and quickllm.llm.Step parity against llm_ref (L1.3, L1.4).
 //! New tests go in the matching src/gpu_tests/<area>.zig file.
 
 const std = @import("std");
 const qs = @import("quicksilver");
-const test_operands = @import("qs_test_operands");
-const common = @import("common.zig");
+const quickllm = @import("quickllm");
+const test_operands = @import("qs_test_support").test_operands;
+const common = @import("qs_test_support").gpu_common;
 
 test "gpu: ext.llm fused primitives (rmsNormResidual, swiglu, ropePagedKv + pagedGqa, moeRouteTopK, greedyArgmax, gdnStep, DoubleBufferedScheduler)" {
     const ext = qs.ext;
@@ -12,7 +13,7 @@ test "gpu: ext.llm fused primitives (rmsNormResidual, swiglu, ropePagedKv + page
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
 
-    var sched = try ext.DoubleBufferedScheduler(qs.llm.Step).initWithContext(&ctx, 16 * 1024 * 1024);
+    var sched = try ext.DoubleBufferedScheduler(quickllm.llm.Step).initWithContext(&ctx, 16 * 1024 * 1024);
     defer sched.deinit();
 
     var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x5d9a_2101 });
@@ -74,12 +75,12 @@ test "gpu: ext.llm fused primitives (rmsNormResidual, swiglu, ropePagedKv + page
         .max_slots = 4,
         .num_pages = @intCast(kv_NP),
         .page_size = @intCast(kv_PS),
-        .bytes_per_page = try qs.kv.KvPool.bytesPerPage(.{ .num_layers = 1, .num_kv_heads = @intCast(kv_HKV), .head_dim = @intCast(kv_D) }, @intCast(kv_PS)),
+        .bytes_per_page = try quickllm.kv_pool.KvPool.bytesPerPage(.{ .num_layers = 1, .num_kv_heads = @intCast(kv_HKV), .head_dim = @intCast(kv_D) }, @intCast(kv_PS)),
         .state_kinds = .attention_only,
         .enforce_owner_thread = true,
     });
     defer kv_ledger.deinit();
-    var kv_pool = try qs.kv.KvPool.init(std.testing.allocator, &ctx, &kv_ledger, .{
+    var kv_pool = try quickllm.kv_pool.KvPool.init(std.testing.allocator, &ctx, &kv_ledger, .{
         .num_layers = 1,
         .num_kv_heads = @intCast(kv_HKV),
         .head_dim = @intCast(kv_D),
@@ -89,7 +90,7 @@ test "gpu: ext.llm fused primitives (rmsNormResidual, swiglu, ropePagedKv + page
     // Open a dummy sequence holding page 0 so batch 0/1 receive non-zero physical pages.
     const dummy_seq = try kv_pool.open();
     {
-        var prep = try qs.llm.Step.begin(&ctx, ticket.arena);
+        var prep = try quickllm.llm.Step.begin(&ctx, ticket.arena);
         defer prep.deinit();
         const dt = [_]i32{ 901, 902, 903 };
         _ = try prep.bindKv(&kv_pool, &.{.{ .seq = dummy_seq, .append = 3, .tokens = &dt }}, .{});
@@ -144,7 +145,7 @@ test "gpu: ext.llm fused primitives (rmsNormResidual, swiglu, ropePagedKv + page
     }
 
     // Submit KvPool Step through DoubleBufferedScheduler.submitAsync(*Step) + waitSlot(ticket.slot).
-    var step = try qs.llm.Step.begin(&ctx, ticket.arena);
+    var step = try quickllm.llm.Step.begin(&ctx, ticket.arena);
     defer step.deinit();
     const toks0 = [_]i32{ 1, 2, 3 };
     const toks1 = [_]i32{ 11, 12, 13 };
@@ -755,12 +756,12 @@ test "gpu: L1.3 ropePagedKvAppend and pagedGqaAttention parity vs llm_ref" {
         .max_slots = 4,
         .num_pages = @intCast(num_pages),
         .page_size = @intCast(page_size),
-        .bytes_per_page = try qs.kv.KvPool.bytesPerPage(.{ .num_layers = 1, .num_kv_heads = @intCast(HKV), .head_dim = @intCast(D) }, @intCast(page_size)),
+        .bytes_per_page = try quickllm.kv_pool.KvPool.bytesPerPage(.{ .num_layers = 1, .num_kv_heads = @intCast(HKV), .head_dim = @intCast(D) }, @intCast(page_size)),
         .state_kinds = .attention_only,
         .enforce_owner_thread = true,
     });
     defer led1.deinit();
-    var pool1 = try qs.kv.KvPool.init(alloc, &ctx, &led1, .{
+    var pool1 = try quickllm.kv_pool.KvPool.init(alloc, &ctx, &led1, .{
         .num_layers = 1,
         .num_kv_heads = @intCast(HKV),
         .head_dim = @intCast(D),
@@ -797,7 +798,7 @@ test "gpu: L1.3 ropePagedKvAppend and pagedGqaAttention parity vs llm_ref" {
         const seq_seed = try pool1.open();
         var seed_toks: [28]i32 = undefined;
         for (&seed_toks, 0..) |*t, i| t.* = @intCast(1000 + i);
-        var st = try qs.llm.Step.begin(&ctx, &arena);
+        var st = try quickllm.llm.Step.begin(&ctx, &arena);
         defer st.deinit();
         const l = try st.bindKv(&pool1, &.{.{ .seq = seq_seed, .append = @intCast(total_slots), .tokens = &seed_toks }}, .{});
         try st.pagedAppend(l, 0, k_seed_op.tensor, v_seed_op.tensor);
@@ -807,7 +808,7 @@ test "gpu: L1.3 ropePagedKvAppend and pagedGqaAttention parity vs llm_ref" {
     }
 
     {
-        var st = try qs.llm.Step.begin(&ctx, &arena);
+        var st = try quickllm.llm.Step.begin(&ctx, &arena);
         defer st.deinit();
         const l = try st.bindKv(&pool1, &.{.{ .seq = seq_r, .append = @intCast(M), .tokens = &toks_r }}, .{});
         @memcpy(&slots_r, l.view.slot_mapping);
@@ -926,12 +927,12 @@ test "gpu: L1.3 ropePagedKvAppend and pagedGqaAttention parity vs llm_ref" {
         .max_slots = 4,
         .num_pages = @intCast(pa_num_pages),
         .page_size = @intCast(page_size),
-        .bytes_per_page = try qs.kv.KvPool.bytesPerPage(.{ .num_layers = 1, .num_kv_heads = @intCast(HKV), .head_dim = @intCast(D) }, @intCast(page_size)),
+        .bytes_per_page = try quickllm.kv_pool.KvPool.bytesPerPage(.{ .num_layers = 1, .num_kv_heads = @intCast(HKV), .head_dim = @intCast(D) }, @intCast(page_size)),
         .state_kinds = .attention_only,
         .enforce_owner_thread = true,
     });
     defer led2.deinit();
-    var pool2 = try qs.kv.KvPool.init(alloc, &ctx, &led2, .{
+    var pool2 = try quickllm.kv_pool.KvPool.init(alloc, &ctx, &led2, .{
         .num_layers = 1,
         .num_kv_heads = @intCast(HKV),
         .head_dim = @intCast(D),
@@ -965,15 +966,15 @@ test "gpu: L1.3 ropePagedKvAppend and pagedGqaAttention parity vs llm_ref" {
         start: usize,
         len: u32,
     }{
-        .{ .seq = pa_s0, .k_t = try qs.llm.slice(k_s0.tensor, 0, 4), .v_t = try qs.llm.slice(v_s0.tensor, 0, 4), .k_src = k0_l, .v_src = v0_l, .start = 0, .len = 4 },
+        .{ .seq = pa_s0, .k_t = try quickllm.llm.slice(k_s0.tensor, 0, 4), .v_t = try quickllm.llm.slice(v_s0.tensor, 0, 4), .k_src = k0_l, .v_src = v0_l, .start = 0, .len = 4 },
         .{ .seq = pa_pad, .k_t = null, .v_t = null, .k_src = null, .v_src = null, .start = 0, .len = 4 },
-        .{ .seq = pa_s1, .k_t = try qs.llm.slice(k_s1.tensor, 0, 4), .v_t = try qs.llm.slice(v_s1.tensor, 0, 4), .k_src = k1_l, .v_src = v1_l, .start = 0, .len = 4 },
-        .{ .seq = pa_s0, .k_t = try qs.llm.slice(k_s0.tensor, 4, 5), .v_t = try qs.llm.slice(v_s0.tensor, 4, 5), .k_src = k0_l, .v_src = v0_l, .start = 4, .len = 5 },
-        .{ .seq = pa_s1, .k_t = try qs.llm.slice(k_s1.tensor, 4, 3), .v_t = try qs.llm.slice(v_s1.tensor, 4, 3), .k_src = k1_l, .v_src = v1_l, .start = 4, .len = 3 },
+        .{ .seq = pa_s1, .k_t = try quickllm.llm.slice(k_s1.tensor, 0, 4), .v_t = try quickllm.llm.slice(v_s1.tensor, 0, 4), .k_src = k1_l, .v_src = v1_l, .start = 0, .len = 4 },
+        .{ .seq = pa_s0, .k_t = try quickllm.llm.slice(k_s0.tensor, 4, 5), .v_t = try quickllm.llm.slice(v_s0.tensor, 4, 5), .k_src = k0_l, .v_src = v0_l, .start = 4, .len = 5 },
+        .{ .seq = pa_s1, .k_t = try quickllm.llm.slice(k_s1.tensor, 4, 3), .v_t = try quickllm.llm.slice(v_s1.tensor, 4, 3), .k_src = k1_l, .v_src = v1_l, .start = 4, .len = 3 },
     };
     const dummy_toks = [_]i32{ 1, 2, 3, 4, 5 };
     for (chunks) |ch| {
-        var st = try qs.llm.Step.begin(&ctx, &arena);
+        var st = try quickllm.llm.Step.begin(&ctx, &arena);
         defer st.deinit();
         const l = try st.bindKv(&pool2, &.{.{ .seq = ch.seq, .append = ch.len, .tokens = dummy_toks[0..ch.len] }}, .{});
         if (ch.k_t) |kt| {
@@ -989,7 +990,7 @@ test "gpu: L1.3 ropePagedKvAppend and pagedGqaAttention parity vs llm_ref" {
         _ = try st.wait();
     }
 
-    const configs = [3]qs.kv.PagedAttentionConfig{
+    const configs = [3]quickllm.kv_pool.PagedAttentionConfig{
         .{ .scale = 1.0 / 8.0, .is_causal = true, .window_size = 3, .softcap = 1.0 },
         .{ .scale = 1.0 / 8.0, .is_causal = true, .window_size = 3, .softcap = 0.0 },
         .{ .scale = 1.0 / 8.0, .is_causal = false },
@@ -1003,7 +1004,7 @@ test "gpu: L1.3 ropePagedKvAppend and pagedGqaAttention parity vs llm_ref" {
     defer alloc.free(pa_floors);
 
     for (configs, 0..) |cfg, ci| {
-        var st = try qs.llm.Step.begin(&ctx, &arena);
+        var st = try quickllm.llm.Step.begin(&ctx, &arena);
         defer st.deinit();
         const l = try st.bindKv(&pool2, &.{
             .{ .seq = pa_s0, .append = 0 },
@@ -1160,7 +1161,7 @@ test "gpu: L1.3 gdnStep multi-step parity vs llm_ref" {
     }
 }
 
-test "gpu: L1.3 qs.llm.Step.linear Q4-G64, weight handle rebind and failed-step recovery" {
+test "gpu: L1.3 quickllm.llm.Step.linear Q4-G64, weight handle rebind and failed-step recovery" {
     const ref = qs.llm_ref;
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
@@ -1212,8 +1213,8 @@ test "gpu: L1.3 qs.llm.Step.linear Q4-G64, weight handle rebind and failed-step 
         const scales_b = try case.input("scales_b", .bfloat16, &.{ d.N, @intCast(K / 64) }, .{ .layout = step_pack, .set = .{ .literal_u16 = scales_b_h } });
         const biases_b = try case.input("biases_b", .bfloat16, &.{ d.N, @intCast(K / 64) }, .{ .layout = step_pack, .set = .{ .literal_u16 = biases_b_h } });
 
-        const wa: qs.llm.Weight = .{ .format = .q4_g64_affine, .weight = codes_a.tensor, .scales = scales_a.tensor, .biases = biases_a.tensor };
-        const wb: qs.llm.Weight = .{ .format = .q4_g64_affine, .weight = codes_b.tensor, .scales = scales_b.tensor, .biases = biases_b.tensor };
+        const wa: quickllm.llm.Weight = .{ .format = .q4_g64_affine, .weight = codes_a.tensor, .scales = scales_a.tensor, .biases = biases_a.tensor };
+        const wb: quickllm.llm.Weight = .{ .format = .q4_g64_affine, .weight = codes_b.tensor, .scales = scales_b.tensor, .biases = biases_b.tensor };
 
         const x_s = try x.logical(u16);
         const ref_a = try std.testing.allocator.alloc(u16, M * N);
@@ -1225,7 +1226,7 @@ test "gpu: L1.3 qs.llm.Step.linear Q4-G64, weight handle rebind and failed-step 
         try std.testing.expect(!std.mem.eql(u16, ref_a, ref_b));
 
         // Step 1 uses weight handle A.
-        var step = try qs.llm.Step.begin(&ctx, &scratch);
+        var step = try quickllm.llm.Step.begin(&ctx, &scratch);
         const y_a = try step.linear(x.tensor, wa, .{});
         try step.submit();
         _ = try step.wait();
@@ -1252,7 +1253,7 @@ test "gpu: L1.3 qs.llm.Step.linear Q4-G64, weight handle rebind and failed-step 
         }
 
         // Rebinding a weight handle between steps: the same step path given handle B yields B's result.
-        var step2 = try qs.llm.Step.begin(&ctx, &scratch);
+        var step2 = try quickllm.llm.Step.begin(&ctx, &scratch);
         const y_b = try step2.linear(x.tensor, wb, .{});
         try step2.submit();
         _ = try step2.wait();
@@ -1276,7 +1277,7 @@ test "gpu: L1.3 qs.llm.Step.linear Q4-G64, weight handle rebind and failed-step 
 
         // Failed-step recovery: double submit rejected on a submitted step, scratch released on deinit,
         // and the next step still matches the oracle.
-        var bad = try qs.llm.Step.begin(&ctx, &scratch);
+        var bad = try quickllm.llm.Step.begin(&ctx, &scratch);
         const mark_before = scratch.mark();
         _ = try bad.linear(x.tensor, wa, .{});
         try bad.submit();
@@ -1286,7 +1287,7 @@ test "gpu: L1.3 qs.llm.Step.linear Q4-G64, weight handle rebind and failed-step 
         bad.deinit();
         try std.testing.expectEqual(mark_before.offset, scratch.mark().offset);
 
-        var step3 = try qs.llm.Step.begin(&ctx, &scratch);
+        var step3 = try quickllm.llm.Step.begin(&ctx, &scratch);
         const y_a2 = try step3.linear(x.tensor, wa, .{});
         try step3.submit();
         _ = try step3.wait();
@@ -1522,7 +1523,7 @@ test "gpu: L1.4 ext.llm quantLinear parity vs llm_ref (bf16_nt, bf16_nn, q4_g64)
     }
 }
 
-test "gpu: L1.4 qs.llm.Step.rmsNorm, gated, add, gather, cast parity vs llm_ref" {
+test "gpu: L1.4 quickllm.llm.Step.rmsNorm, gated, add, gather, cast parity vs llm_ref" {
     const ref = qs.llm_ref;
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
@@ -1540,7 +1541,7 @@ test "gpu: L1.4 qs.llm.Step.rmsNorm, gated, add, gather, cast parity vs llm_ref"
 
         const x = try case.input("x", .bfloat16, &.{ d.M, d.H }, .{ .layout = step_pack });
         const w = try case.input("w", .bfloat16, &.{d.H}, .{ .layout = step_pack });
-        var step = try qs.llm.Step.begin(&ctx, &scratch);
+        var step = try quickllm.llm.Step.begin(&ctx, &scratch);
         const y_w = try step.rmsNorm(x.tensor, w.tensor, 1e-5);
         const y_u = try step.rmsNorm(x.tensor, null, 1e-5);
         try step.submit();
@@ -1560,7 +1561,7 @@ test "gpu: L1.4 qs.llm.Step.rmsNorm, gated, add, gather, cast parity vs llm_ref"
         // f32 rmsNorm (H=257 tail too). Relative error ≤ γ_H + 2u (rsqrt); H ≤ 257 so γ_H ≤
         // 1.6e-5 and the bound 8u = 4.8e-7 is below that — use 2·γ_H + 4u relative, floor 0.
         const xf = try case.input("xf", .float32, &.{ d.M, d.H }, .{ .layout = step_pack });
-        var stepf = try qs.llm.Step.begin(&ctx, &scratch);
+        var stepf = try quickllm.llm.Step.begin(&ctx, &scratch);
         const yf = try stepf.rmsNorm(xf.tensor, null, 1e-5);
         try stepf.submit();
         _ = try stepf.wait();
@@ -1584,8 +1585,8 @@ test "gpu: L1.4 qs.llm.Step.rmsNorm, gated, add, gather, cast parity vs llm_ref"
 
         const pair = try case.input("pair", .bfloat16, &.{ d.M, d.I2 }, .{ .layout = step_pack });
         const pair_s = try pair.logical(u16);
-        for ([_]qs.llm.Activation{ .silu, .gelu }) |act| {
-            var step = try qs.llm.Step.begin(&ctx, &scratch);
+        for ([_]quickllm.llm.Activation{ .silu, .gelu }) |act| {
+            var step = try quickllm.llm.Step.begin(&ctx, &scratch);
             const y = try step.gated(pair.tensor, act);
             try step.submit();
             _ = try step.wait();
@@ -1622,7 +1623,7 @@ test "gpu: L1.4 qs.llm.Step.rmsNorm, gated, add, gather, cast parity vs llm_ref"
         const d = try case.dims(.{ .R = 2, .C = 5, .H = 3, .N = 4 });
         const ax = try case.input("ax", .bfloat16, &.{ d.R, d.C }, .{ .layout = step_pack });
         const bx = try case.input("bx", .bfloat16, &.{ d.R, d.C }, .{ .layout = step_pack });
-        var step = try qs.llm.Step.begin(&ctx, &scratch);
+        var step = try quickllm.llm.Step.begin(&ctx, &scratch);
         const add_y = try step.add(ax.tensor, bx.tensor);
         try step.submit();
         _ = try step.wait();
@@ -1640,7 +1641,7 @@ test "gpu: L1.4 qs.llm.Step.rmsNorm, gated, add, gather, cast parity vs llm_ref"
             .layout = step_pack,
             .map = .{ .literal = &ids_vals },
         });
-        var sg = try qs.llm.Step.begin(&ctx, &scratch);
+        var sg = try quickllm.llm.Step.begin(&ctx, &scratch);
         const g_y = try sg.gather(table.tensor, ids.tensor);
         try sg.submit();
         _ = try sg.wait();
@@ -1651,7 +1652,7 @@ test "gpu: L1.4 qs.llm.Step.rmsNorm, gated, add, gather, cast parity vs llm_ref"
 
         // gather f32: exercises qs_embed_take_f32 (H=3, tail) with the same id contract.
         const table_f = try case.input("table_f", .float32, &.{ d.C, d.H }, .{ .layout = step_pack });
-        var sgf = try qs.llm.Step.begin(&ctx, &scratch);
+        var sgf = try quickllm.llm.Step.begin(&ctx, &scratch);
         const g_yf = try sgf.gather(table_f.tensor, ids.tensor);
         try sgf.submit();
         _ = try sgf.wait();
@@ -1666,7 +1667,7 @@ test "gpu: L1.4 qs.llm.Step.rmsNorm, gated, add, gather, cast parity vs llm_ref"
             .layout = step_pack,
             .set = .{ .literal_f32 = &cf_vals },
         });
-        var sc = try qs.llm.Step.begin(&ctx, &scratch);
+        var sc = try quickllm.llm.Step.begin(&ctx, &scratch);
         const c_bf = try sc.cast(cf.tensor, .bfloat16);
         try sc.submit();
         _ = try sc.wait();
@@ -1674,7 +1675,7 @@ test "gpu: L1.4 qs.llm.Step.rmsNorm, gated, add, gather, cast parity vs llm_ref"
         defer std.testing.allocator.free(ref_bf);
         try ref.cast(f32, u16, &cf_vals, ref_bf);
         try std.testing.expectEqualSlices(u16, ref_bf, c_bf.hostSlice(u16).?);
-        var sc2 = try qs.llm.Step.begin(&ctx, &scratch);
+        var sc2 = try quickllm.llm.Step.begin(&ctx, &scratch);
         const c_f32 = try sc2.cast(c_bf, .float32);
         try sc2.submit();
         _ = try sc2.wait();
@@ -1686,7 +1687,7 @@ test "gpu: L1.4 qs.llm.Step.rmsNorm, gated, add, gather, cast parity vs llm_ref"
     }
 }
 
-test "gpu: L1.4 qs.llm.Step.linear bf16_nt/bf16_nn parity vs llm_ref" {
+test "gpu: L1.4 quickllm.llm.Step.linear bf16_nt/bf16_nn parity vs llm_ref" {
     const ref = qs.llm_ref;
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
@@ -1705,11 +1706,11 @@ test "gpu: L1.4 qs.llm.Step.linear bf16_nt/bf16_nn parity vs llm_ref" {
         const w_nt = try case.input("w_nt", .bfloat16, &.{ d.N, d.K }, .{ .layout = step_pack });
         const w_nn = try case.input("w_nn", .bfloat16, &.{ d.K, d.N }, .{ .layout = step_pack });
 
-        var s1 = try qs.llm.Step.begin(&ctx, &scratch);
+        var s1 = try quickllm.llm.Step.begin(&ctx, &scratch);
         const y_nt = try s1.linear(x.tensor, .{ .format = .bf16_nt, .weight = w_nt.tensor }, .{});
         try s1.submit();
         _ = try s1.wait();
-        var s2 = try qs.llm.Step.begin(&ctx, &scratch);
+        var s2 = try quickllm.llm.Step.begin(&ctx, &scratch);
         const y_nn = try s2.linear(x.tensor, .{ .format = .bf16_nn, .weight = w_nn.tensor }, .{});
         try s2.submit();
         _ = try s2.wait();
@@ -1744,7 +1745,7 @@ test "gpu: L1.4 qs.llm.Step.linear bf16_nt/bf16_nn parity vs llm_ref" {
     }
 }
 
-test "gpu: L1.4 qs.llm.Step.rope parity vs llm_ref (bf16/f32, neox/traditional, partial dims)" {
+test "gpu: L1.4 quickllm.llm.Step.rope parity vs llm_ref (bf16/f32, neox/traditional, partial dims)" {
     const ref = qs.llm_ref;
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
@@ -1772,7 +1773,7 @@ test "gpu: L1.4 qs.llm.Step.rope parity vs llm_ref (bf16/f32, neox/traditional, 
         for ([_]u32{ 64, 32 }) |dims| {
             // 1. Dense Step.rope path.
             const x = try case.input("x_bf", .bfloat16, &.{ d.B, d.H, d.S, d.D }, .{ .layout = .packed_no_contract });
-            var step = try qs.llm.Step.begin(&ctx, &scratch);
+            var step = try quickllm.llm.Step.begin(&ctx, &scratch);
             const y = try step.rope(x.tensor, .{ .dims = dims, .offset = 5, .traditional = traditional });
             try step.submit();
             _ = try step.wait();
@@ -1825,7 +1826,7 @@ test "gpu: L1.4 qs.llm.Step.rope parity vs llm_ref (bf16/f32, neox/traditional, 
 
     // f32 rope: both dense Step.rope and direct padded ops.rope (`ops_norm_reduce_core.qkh.hpp`).
     const xf = try case.input("x_f32", .float32, &.{ d.B, d.H, d.S, d.D }, .{ .layout = .packed_no_contract });
-    var sf = try qs.llm.Step.begin(&ctx, &scratch);
+    var sf = try quickllm.llm.Step.begin(&ctx, &scratch);
     const yf = try sf.rope(xf.tensor, .{ .dims = 32, .offset = 7, .traditional = false });
     try sf.submit();
     _ = try sf.wait();
@@ -1873,7 +1874,7 @@ test "gpu: L1.4 qs.llm.Step.rope parity vs llm_ref (bf16/f32, neox/traditional, 
     try case.finish();
 }
 
-test "gpu: L1.4 ops.kvAppendPairBf16 and qs.llm.Step.attention parity vs llm_ref" {
+test "gpu: L1.4 ops.kvAppendPairBf16 and quickllm.llm.Step.attention parity vs llm_ref" {
     const ref = qs.llm_ref;
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
@@ -1893,7 +1894,7 @@ test "gpu: L1.4 ops.kvAppendPairBf16 and qs.llm.Step.attention parity vs llm_ref
     const SQ: usize = @intCast(d.SQ);
     const D: usize = @intCast(d.D);
 
-    // `qs.llm.Step` enforces dense tensors via `Step.check` (no op_contract), so inputs use `.packed_no_contract`.
+    // `quickllm.llm.Step` enforces dense tensors via `Step.check` (no op_contract), so inputs use `.packed_no_contract`.
     const ck = try case.inout("ck", .bfloat16, &.{ d.B, d.HKV, d.CAP, d.D }, .{
         .layout = .packed_no_contract,
     });
@@ -1953,7 +1954,7 @@ test "gpu: L1.4 ops.kvAppendPairBf16 and qs.llm.Step.attention parity vs llm_ref
         const q = try case.input(cfg.qn, .bfloat16, &.{ d.B, d.HQ, d.SQ, d.D }, .{
             .layout = .packed_no_contract,
         });
-        var step = try qs.llm.Step.begin(&ctx, &scratch);
+        var step = try quickllm.llm.Step.begin(&ctx, &scratch);
         defer step.deinit();
         const y = try step.attention(q.tensor, kv_k_view, kv_v_view, .{ .scale = 1.0 / 8.0, .causal = cfg.causal });
         try step.submit();
@@ -2003,7 +2004,7 @@ test "gpu: L1.4 ops.kvAppendPairBf16 and qs.llm.Step.attention parity vs llm_ref
     var fv_view = fv.tensor;
     fk_view.shape[2] = @intCast(len_f);
     fv_view.shape[2] = @intCast(len_f);
-    var fstep = try qs.llm.Step.begin(&ctx, &scratch);
+    var fstep = try quickllm.llm.Step.begin(&ctx, &scratch);
     defer fstep.deinit();
     const fy = try fstep.attention(fq.tensor, fk_view, fv_view, .{ .scale = 1.0 / 8.0, .causal = true });
     try fstep.submit();
@@ -2049,7 +2050,7 @@ test "gpu: L1.4 ops.kvAppendPairBf16 and qs.llm.Step.attention parity vs llm_ref
     try case.finish();
 }
 
-test "gpu: L1.4 qs.llm.Step.groupedLinear, combine, topK, recurrent parity vs llm_ref" {
+test "gpu: L1.4 quickllm.llm.Step.groupedLinear, combine, topK, recurrent parity vs llm_ref" {
     const ref = qs.llm_ref;
     const LS = test_operands.LayoutSpec;
     const step_pack: test_operands.LayoutSpec = .packed_no_contract;
@@ -2100,7 +2101,7 @@ test "gpu: L1.4 qs.llm.Step.groupedLinear, combine, topK, recurrent parity vs ll
         .set = .{ .literal_f32 = &wts_vals },
     });
 
-    var sg = try qs.llm.Step.begin(&ctx, &scratch);
+    var sg = try quickllm.llm.Step.begin(&ctx, &scratch);
     const gy_bf = try sg.groupedLinear(x.tensor, .{ .format = .bf16_nt, .weight = wb.tensor }, ids.tensor);
     const gy_q4 = try sg.groupedLinear(x.tensor, .{ .format = .q4_g64_affine, .weight = codes.tensor, .scales = scales.tensor, .biases = biases.tensor }, ids.tensor);
     const cy = try sg.combine(gy_bf, wts.tensor);
@@ -2190,7 +2191,7 @@ test "gpu: L1.4 qs.llm.Step.groupedLinear, combine, topK, recurrent parity vs ll
     const KT: u32 = @intCast(dt.KT);
     const logits = try case.input("logits", .bfloat16, &.{ dt.M, dt.ET }, .{ .layout = step_pack });
     const bias = try case.input("bias", .float32, &.{dt.ET}, .{ .layout = step_pack });
-    var st = try qs.llm.Step.begin(&ctx, &scratch);
+    var st = try quickllm.llm.Step.begin(&ctx, &scratch);
     const routes_soft = try st.topK(logits.tensor, null, .{ .top_k = KT });
     const routes_sig = try st.topK(logits.tensor, bias.tensor, .{ .top_k = KT, .use_sigmoid = true, .renorm = false, .route_scale = 1.25 });
     try st.submit();
@@ -2261,7 +2262,7 @@ test "gpu: L1.4 qs.llm.Step.groupedLinear, combine, topK, recurrent parity vs ll
                 .layout = step_pack,
                 .set = .{ .literal_f32 = &beta_vals },
             });
-            var sr = try qs.llm.Step.begin(&ctx, &rscratch);
+            var sr = try quickllm.llm.Step.begin(&ctx, &rscratch);
             defer sr.deinit();
             const yr = try sr.recurrent(q.tensor, k.tensor, v.tensor, decay.tensor, beta.tensor, state.tensor);
             try sr.submit();

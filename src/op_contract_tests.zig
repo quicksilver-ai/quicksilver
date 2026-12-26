@@ -4,6 +4,7 @@
 
 const std = @import("std");
 const qs = @import("quicksilver");
+const quickllm = @import("quickllm");
 const op_contract = @import("op_contract");
 
 const Error = qs.Error;
@@ -11,293 +12,10 @@ const Tensor = qs.Tensor;
 const DType = qs.DType;
 const hal = qs.backend;
 
-/// Counting mock HAL backend that records kernel compilations, bound pipeline names,
-/// and dispatch counts across all backends without touching GPU hardware.
-const CountingMock = struct {
-    const MAX_KERNELS = 256;
-    const MAX_BOUND = 64;
-    const KERNEL_TAG_BASE: usize = 0x100000;
-
-    var compile_calls: usize = 0;
-    var last_compile_math_mode: ?qs.types.MathMode = null;
-    var set_kernel_calls: usize = 0;
-    var dispatch_calls: usize = 0;
-    var mock_max_threads_per_block: u32 = 1024;
-    var mock_cap_kernel_name: ?[]const u8 = null;
-    var mock_cap_max_tg: u32 = 1024;
-    var last_block_dims: [3]u32 = .{ 0, 0, 0 };
-    var last_bytes_slot2: [64]u8 = @splat(0);
-    var last_bytes_slot2_len: usize = 0;
-
-    var kernel_names: [MAX_KERNELS][]const u8 = @splat("");
-    var kernel_count: usize = 0;
-
-    var bound_names: [MAX_BOUND][]const u8 = @splat("");
-    var bound_count: usize = 0;
-
-    var last_bound_name: []const u8 = "";
-    var dispatched_names: [MAX_BOUND][]const u8 = @splat("");
-    var dispatched_count: usize = 0;
-
-    const MAX_SLOTS = 16;
-    var bound_bufs: [MAX_SLOTS]?*anyopaque = @splat(null);
-    var bound_buf_offsets: [MAX_SLOTS]usize = @splat(0);
-    var next_buf_addr: usize = 0x3000_0000;
-    var pending_cb_fn: ?hal.CmdCompletedFn = null;
-    var pending_cb_ctx: ?*anyopaque = null;
-
-    fn resetAll() void {
-        compile_calls = 0;
-        last_compile_math_mode = null;
-        set_kernel_calls = 0;
-        dispatch_calls = 0;
-        mock_max_threads_per_block = 1024;
-        mock_cap_kernel_name = null;
-        mock_cap_max_tg = 1024;
-        last_block_dims = .{ 0, 0, 0 };
-        last_bytes_slot2 = @splat(0);
-        last_bytes_slot2_len = 0;
-        kernel_count = 0;
-        bound_count = 0;
-        last_bound_name = "";
-        dispatched_count = 0;
-        bound_bufs = @splat(null);
-        bound_buf_offsets = @splat(0);
-        next_buf_addr = 0x3000_0000;
-        pending_cb_fn = null;
-        pending_cb_ctx = null;
-    }
-
-    fn resetCounts() void {
-        compile_calls = 0;
-        last_compile_math_mode = null;
-        set_kernel_calls = 0;
-        dispatch_calls = 0;
-        last_block_dims = .{ 0, 0, 0 };
-        last_bytes_slot2 = @splat(0);
-        last_bytes_slot2_len = 0;
-        bound_count = 0;
-        dispatched_count = 0;
-        bound_bufs = @splat(null);
-        bound_buf_offsets = @splat(0);
-    }
-
-    fn boundPipelines() []const []const u8 {
-        return bound_names[0..bound_count];
-    }
-
-    fn dispatchedPipelines() []const []const u8 {
-        return dispatched_names[0..dispatched_count];
-    }
-
-    fn deviceInitDefault(_: hal.BackendConfig, _: *hal.DeviceInfo) Error!*anyopaque {
-        return @ptrFromInt(0x1000);
-    }
-    fn deviceRelease(_: *anyopaque) void {}
-    fn streamCreate(_: *anyopaque) Error!*anyopaque {
-        return @ptrFromInt(0x2000);
-    }
-    fn streamRelease(_: *anyopaque) void {}
-    fn bufferAlloc(_: *anyopaque, len: usize, domain: hal.MemoryDomain) Error!hal.RawBuffer {
-        const addr = next_buf_addr;
-        next_buf_addr += std.mem.alignForward(usize, @max(len, 4096), 4096);
-        return .{ .raw = @ptrFromInt(addr), .host_ptr = null, .len = len, .domain = domain };
-    }
-    fn bufferWrapHostNoCopy(_: *anyopaque, _: *anyopaque, _: usize) Error!*anyopaque {
-        return @ptrFromInt(0x3100);
-    }
-    fn bufferRetain(buf: *anyopaque) ?*anyopaque {
-        return buf;
-    }
-    fn bufferRelease(_: *anyopaque) void {}
-    fn copyH2D(_: *anyopaque, _: *anyopaque, _: ?[*]u8, _: usize, _: usize, _: []const u8) Error!void {}
-    fn copyD2H(_: *anyopaque, _: []u8, _: *anyopaque, _: ?[*]const u8, _: usize, _: usize) Error!void {}
-
-    fn kernelCompile(
-        dev: *anyopaque,
-        lang: hal.KernelLanguage,
-        src: []const u8,
-        fn_name_z: [:0]const u8,
-        math_mode: qs.types.MathMode,
-    ) Error!hal.CompiledKernel {
-        _ = dev;
-        _ = lang;
-        _ = src;
-        compile_calls += 1;
-        last_compile_math_mode = math_mode;
-        if (kernel_count >= MAX_KERNELS) return Error.OutOfMemory;
-        const idx = kernel_count;
-        kernel_names[idx] = fn_name_z;
-        kernel_count += 1;
-        const max_tg: u32 = if (mock_cap_kernel_name) |cap_nm|
-            (if (std.mem.eql(u8, fn_name_z, cap_nm)) mock_cap_max_tg else mock_max_threads_per_block)
-        else
-            mock_max_threads_per_block;
-        return .{
-            .raw = @ptrFromInt(KERNEL_TAG_BASE + idx),
-            .max_threads_per_block = max_tg,
-            .warp_size = 32,
-            .static_tg_memory_bytes = null,
-            .written_slots = 0,
-        };
-    }
-
-    fn kernelCompileFc(
-        dev: *anyopaque,
-        lang: hal.KernelLanguage,
-        src: []const u8,
-        fn_name_z: [:0]const u8,
-        math_mode: qs.types.MathMode,
-        _: *const hal.FnConstants,
-    ) Error!hal.CompiledKernel {
-        return kernelCompile(dev, lang, src, fn_name_z, math_mode);
-    }
-
-    fn kernelRelease(_: *anyopaque) void {}
-    fn eventCreate(_: *anyopaque) Error!*anyopaque {
-        return @ptrFromInt(0x4000);
-    }
-    fn eventRelease(_: *anyopaque) void {}
-    fn eventValue(_: *anyopaque) u64 {
-        return 0;
-    }
-    fn eventSignalCpu(_: *anyopaque, _: u64) void {}
-    fn cmdBegin(_: *anyopaque, _: bool) Error!*anyopaque {
-        return @ptrFromInt(0x5000);
-    }
-    fn cmdWaitEvent(_: *anyopaque, _: *anyopaque, _: u64) Error!void {}
-    fn cmdSignalEvent(_: *anyopaque, _: *anyopaque, _: u64) Error!void {}
-    fn cmdBeginCompute(_: *anyopaque) Error!*anyopaque {
-        return @ptrFromInt(0x6000);
-    }
-
-    fn encSetKernel(_: *anyopaque, kernel: *anyopaque) void {
-        set_kernel_calls += 1;
-        const addr = @intFromPtr(kernel);
-        if (addr >= KERNEL_TAG_BASE) {
-            const idx = addr - KERNEL_TAG_BASE;
-            if (idx < kernel_count) {
-                last_bound_name = kernel_names[idx];
-                if (bound_count < MAX_BOUND) {
-                    bound_names[bound_count] = kernel_names[idx];
-                    bound_count += 1;
-                }
-            }
-        }
-    }
-
-    fn encSetBuffer(_: *anyopaque, buf: *anyopaque, offset: usize, index: u32) void {
-        if (index < MAX_SLOTS) {
-            bound_bufs[index] = buf;
-            bound_buf_offsets[index] = offset;
-        }
-    }
-    fn encSetBytes(_: *anyopaque, ptr: *const anyopaque, len: usize, index: u32) void {
-        if (index == 2 and len <= last_bytes_slot2.len) {
-            const src: [*]const u8 = @ptrCast(ptr);
-            @memcpy(last_bytes_slot2[0..len], src[0..len]);
-            last_bytes_slot2_len = len;
-        }
-    }
-    fn lastReduceParamsOp() u32 {
-        std.debug.assert(last_bytes_slot2_len >= 16);
-        return std.mem.readInt(u32, last_bytes_slot2[12..16], .little);
-    }
-    fn encSetSharedMem(_: *anyopaque, _: usize, _: u32) void {}
-    fn encBarrier(_: *anyopaque) void {}
-    fn encLaunchBlocks(_: *anyopaque, _: [3]u32, block_dims: [3]u32) void {
-        if (dispatched_count < MAX_BOUND) {
-            dispatched_names[dispatched_count] = last_bound_name;
-            dispatched_count += 1;
-        }
-        last_block_dims = block_dims;
-        dispatch_calls += 1;
-    }
-    fn encLaunchThreads(_: *anyopaque, _: [3]u32, _: [3]u32) void {
-        if (dispatched_count < MAX_BOUND) {
-            dispatched_names[dispatched_count] = last_bound_name;
-            dispatched_count += 1;
-        }
-        dispatch_calls += 1;
-    }
-    fn encEnd(_: *anyopaque) void {}
-    fn cmdCommitAsync(_: *anyopaque) Error!void {}
-    fn cmdWait(_: *anyopaque, _: u64) Error!hal.Timing {
-        return .{};
-    }
-    fn cmdAddCompletedHandler(_: *anyopaque, _: hal.CmdCompletedFn, _: ?*anyopaque) Error!void {
-        return Error.UnsupportedOperation;
-    }
-    fn cmdCommitAndWait(_: *anyopaque, _: u64) Error!hal.Timing {
-        return .{};
-    }
-    fn cmdRelease(_: *anyopaque) void {}
-    fn lastError() []const u8 {
-        return "";
-    }
-
-    fn makeVTable(kind: hal.BackendKind) hal.VTable {
-        return .{
-            .kind = kind,
-            .deviceInitDefault = deviceInitDefault,
-            .deviceRelease = deviceRelease,
-            .deviceArchName = null,
-            .captureStart = null,
-            .captureStop = null,
-            .streamCreate = streamCreate,
-            .streamRelease = streamRelease,
-            .residencyAdd = null,
-            .residencyRemove = null,
-            .residencyCommit = null,
-            .bufferAlloc = bufferAlloc,
-            .bufferWrapHostNoCopy = bufferWrapHostNoCopy,
-            .bufferRetain = bufferRetain,
-            .bufferRelease = bufferRelease,
-            .copyH2D = copyH2D,
-            .copyD2H = copyD2H,
-            .kernelCompile = kernelCompile,
-            .kernelCompileFc = kernelCompileFc,
-            .kernelRegisterPrecompiled = null,
-            .kernelRuntimeCompileEntry = null,
-            .kernelRelease = kernelRelease,
-            .eventCreate = eventCreate,
-            .eventRelease = eventRelease,
-            .eventValue = eventValue,
-            .eventSignalCpu = eventSignalCpu,
-            .cmdBegin = cmdBegin,
-            .cmdWaitEvent = cmdWaitEvent,
-            .cmdSignalEvent = cmdSignalEvent,
-            .cmdBeginCompute = cmdBeginCompute,
-            .cmdBeginComputeConcurrent = null,
-            .encSetKernel = encSetKernel,
-            .encSetBuffer = encSetBuffer,
-            .encSetBuffers = null,
-            .encReplayBatch = null,
-            .encSetBytes = encSetBytes,
-            .encSetSharedMem = encSetSharedMem,
-            .encBarrier = encBarrier,
-            .encLaunchBlocks = encLaunchBlocks,
-            .encLaunchThreads = encLaunchThreads,
-            .encEnd = encEnd,
-            .cmdAddCompletedHandler = cmdAddCompletedHandler,
-            .cmdCommitAsync = cmdCommitAsync,
-            .cmdWait = cmdWait,
-            .cmdCommitAndWait = cmdCommitAndWait,
-            .cmdRelease = cmdRelease,
-            .lastError = lastError,
-        };
-    }
-};
-
-fn makeBufTensor(buf_addr: usize, offset: usize, dims: []const i32, dtype: DType) Tensor {
-    return Tensor.initContiguous(@ptrFromInt(buf_addr), offset, null, dims, dtype) catch unreachable;
-}
-
-fn makeStridedTensor(buf_addr: usize, offset: usize, dims: []const i32, strides: []const i64, dtype: DType) Tensor {
-    var t = makeBufTensor(buf_addr, offset, dims, dtype);
-    for (strides, 0..) |s, i| t.strides[i] = s;
-    return t;
-}
+const counting_mock = @import("qs_test_support").counting_mock;
+const CountingMock = counting_mock.CountingMock;
+const makeBufTensor = counting_mock.makeBufTensor;
+const makeStridedTensor = counting_mock.makeStridedTensor;
 
 test "op_contract E01 (A5): rmsNormResidual refuses strided weight and forbidden aliases with zero dispatches" {
     CountingMock.resetAll();
@@ -829,22 +547,22 @@ test "op_contract: Tensor.facts() and llm.preflightOne index_limit integration" 
     try std.testing.expectEqual(@as(usize, 0), t_none.facts().buffer_id);
 
     // preflightOne uses op_contract.index_limit (2^32 - 1 accepted; 2^32 refused).
-    const ok_req: qs.llm.Requirement = .{
+    const ok_req: quickllm.llm.Requirement = .{
         .layer = 0,
         .op = .rms_norm,
         .dtype = .bfloat16,
-        .max_shape = try qs.llm.Shape.from(&.{ 65535, 65535 }),
+        .max_shape = try quickllm.llm.Shape.from(&.{ 65535, 65535 }),
     };
-    try std.testing.expectEqual(@as(?qs.llm.PreflightError, null), qs.llm.preflight(.metal, .fast_lossless, &.{ok_req}));
+    try std.testing.expectEqual(@as(?quickllm.llm.PreflightError, null), quickllm.llm.preflight(.metal, .fast_lossless, &.{ok_req}));
 
-    const over_req: qs.llm.Requirement = .{
+    const over_req: quickllm.llm.Requirement = .{
         .layer = 0,
         .op = .rms_norm,
         .dtype = .bfloat16,
-        .max_shape = try qs.llm.Shape.from(&.{ 65536, 65536 }),
+        .max_shape = try quickllm.llm.Shape.from(&.{ 65536, 65536 }),
     };
-    const err = qs.llm.preflight(.metal, .fast_lossless, &.{over_req}) orelse return error.TestUnexpectedResult;
-    try std.testing.expectEqual(qs.llm.PreflightReason.shape_exceeds_limit, err.reason);
+    const err = quickllm.llm.preflight(.metal, .fast_lossless, &.{over_req}) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(quickllm.llm.PreflightReason.shape_exceeds_limit, err.reason);
 }
 
 test "op_contract: Tensor.isRowContiguous agrees with op_contract.layoutOf across table" {
@@ -988,7 +706,7 @@ test "op_contract T1R: ext/llm ops refuse invalid args, forbidden overlaps, and 
             .enforce_owner_thread = true,
         });
         defer ledger.deinit();
-        var pool = try qs.kv.KvPool.init(alloc, &kv_ctx, &ledger, .{
+        var pool = try quickllm.kv_pool.KvPool.init(alloc, &kv_ctx, &ledger, .{
             .num_layers = 1,
             .num_kv_heads = 1,
             .head_dim = 8,
@@ -1021,8 +739,8 @@ test "op_contract T1R: ext/llm ops refuse invalid args, forbidden overlaps, and 
         const v_in = try v_in_buf.asTensor(&.{ 2, 1, 8 }, .bfloat16);
         const v_strided = makeStridedTensor(0x15000, 0, &.{ 2, 1, 8 }, &.{ 16, 16, 2 }, .bfloat16);
         const q_attn = try q_attn_buf.asTensor(&.{ 1, 2, 2, 8 }, .bfloat16);
-        const rcfg: qs.kv.RopeAppendConfig = .{ .hq = 2, .rope_dims = 8 };
-        const acfg: qs.kv.PagedAttentionConfig = .{ .scale = 0.25 };
+        const rcfg: quickllm.kv_pool.RopeAppendConfig = .{ .hq = 2, .rope_dims = 8 };
+        const acfg: quickllm.kv_pool.PagedAttentionConfig = .{ .scale = 0.25 };
         const toks2 = [_]i32{ 1, 2 };
 
         // Contract refusals on Step.ropePagedAppend (non-finite config, strided inputs, bad dtype, overflow hq).
@@ -1030,7 +748,7 @@ test "op_contract T1R: ext/llm ops refuse invalid args, forbidden overlaps, and 
             pos_t: Tensor,
             qnw_t: ?Tensor,
             knw_t: ?Tensor,
-            cfg: qs.kv.RopeAppendConfig,
+            cfg: quickllm.kv_pool.RopeAppendConfig,
             want: Error,
         }{
             .{ .pos_t = pos_strided, .qnw_t = qnw, .knw_t = knw, .cfg = rcfg, .want = Error.InvalidShape },
@@ -1044,7 +762,7 @@ test "op_contract T1R: ext/llm ops refuse invalid args, forbidden overlaps, and 
         };
         CountingMock.resetCounts();
         for (rope_bad_cases) |bc| {
-            var st = try qs.llm.Step.begin(&kv_ctx, &kv_arena);
+            var st = try quickllm.llm.Step.begin(&kv_ctx, &kv_arena);
             defer st.deinit();
             const lease = try st.bindKv(&pool, &.{.{ .seq = seq, .append = 2, .tokens = &toks2 }}, .{});
             try std.testing.expectError(bc.want, st.ropePagedAppend(lease, 0, qkv, bc.qnw_t, bc.knw_t, bc.pos_t, bc.cfg));
@@ -1052,19 +770,19 @@ test "op_contract T1R: ext/llm ops refuse invalid args, forbidden overlaps, and 
         }
         // Contract refusals on Step.pagedAppend (strided v, dtype mismatch, shape mismatch).
         {
-            var st = try qs.llm.Step.begin(&kv_ctx, &kv_arena);
+            var st = try quickllm.llm.Step.begin(&kv_ctx, &kv_arena);
             defer st.deinit();
             const lease = try st.bindKv(&pool, &.{.{ .seq = seq, .append = 2, .tokens = &toks2 }}, .{});
             try std.testing.expectError(Error.InvalidShape, st.pagedAppend(lease, 0, k_in, v_strided));
             try st.finish();
         }
         // Contract refusals on Step.pagedAttention (non-finite scale/softcap, negative softcap).
-        for ([_]qs.kv.PagedAttentionConfig{
+        for ([_]quickllm.kv_pool.PagedAttentionConfig{
             .{ .scale = std.math.nan(f32) },
             .{ .scale = 0.25, .softcap = std.math.inf(f32) },
             .{ .scale = 0.25, .softcap = -1.0 },
         }) |bad_acfg| {
-            var st = try qs.llm.Step.begin(&kv_ctx, &kv_arena);
+            var st = try quickllm.llm.Step.begin(&kv_ctx, &kv_arena);
             defer st.deinit();
             const lease = try st.bindKv(&pool, &.{.{ .seq = seq, .append = 2, .tokens = &toks2 }}, .{});
             try std.testing.expectError(Error.InvalidShape, st.pagedAttention(lease, 0, q_attn, bad_acfg));
@@ -1075,7 +793,7 @@ test "op_contract T1R: ext/llm ops refuse invalid args, forbidden overlaps, and 
         // Valid dispatches through KvPool + Step emit exact single-owner kernels.
         CountingMock.resetCounts();
         {
-            var st = try qs.llm.Step.begin(&kv_ctx, &kv_arena);
+            var st = try quickllm.llm.Step.begin(&kv_ctx, &kv_arena);
             defer st.deinit();
             const lease = try st.bindKv(&pool, &.{.{ .seq = seq, .append = 2, .tokens = &toks2 }}, .{});
             _ = try st.ropePagedAppend(lease, 0, qkv, qnw, knw, pos, rcfg);
@@ -1107,7 +825,7 @@ test "op_contract T1R: ext/llm ops refuse invalid args, forbidden overlaps, and 
         });
         defer cuda_ledger.deinit();
         CountingMock.resetCounts();
-        try std.testing.expectError(Error.UnsupportedOperation, qs.kv.KvPool.init(alloc, &cuda_ctx, &cuda_ledger, .{
+        try std.testing.expectError(Error.UnsupportedOperation, quickllm.kv_pool.KvPool.init(alloc, &cuda_ctx, &cuda_ledger, .{
             .num_layers = 1,
             .num_kv_heads = 1,
             .head_dim = 8,
@@ -1884,10 +1602,23 @@ test "op_contract T1K: mlx_nax_sdpa route ticket enforces its kernel list and re
             const resolved = try qs.mlx_sdpa_stock.resolveVector1PassPso(dev, &fresh_cache, .bfloat16, 128, 128, false, false, false, false, -1, .mlx_abi);
             try std.testing.expect(resolved.fits_1024);
             try std.testing.expectEqual(@as(usize, 1), CountingMock.compile_calls);
-            try qs.mlx_sdpa_stock.dispatchVector1PassWithPso(dev, &enc, resolved.pso, q, k, v, null, null, o, 0.125, .{});
+            try qs.mlx_sdpa_stock.dispatchVector1PassWithPso(dev, &enc, resolved, q, k, v, null, null, o, 0.125, .{});
             try std.testing.expectEqual(@as(usize, 1), CountingMock.compile_calls);
             try std.testing.expectEqual(@as(usize, 1), CountingMock.dispatch_calls);
             try std.testing.expectEqualStrings("sdpa_vector_bfloat16_t_128_128", CountingMock.dispatchedPipelines()[0]);
+            // Mismatched FC (compiled for has_mask=true, dispatched with mask_opt=null) MUST fail closed.
+            const resolved_masked = try qs.mlx_sdpa_stock.resolveVector1PassPso(dev, &fresh_cache, .bfloat16, 128, 128, false, true, true, false, -1, .mlx_abi);
+            try std.testing.expectError(
+                qs.Error.FnConstParamMismatch,
+                qs.mlx_sdpa_stock.dispatchVector1PassWithPso(dev, &enc, resolved_masked, q, k, v, null, null, o, 0.125, .{}),
+            );
+            // Tampered resolved.fc (mismatching resolved.pso's compiled constants) MUST fail closed in bindSpecializedPipeline.
+            var tampered = resolved;
+            tampered.fc = qs.mlx_sdpa_stock.buildVectorFc(false, false, true, false, null, -1);
+            try std.testing.expectError(
+                qs.Error.FnConstParamMismatch,
+                qs.mlx_sdpa_stock.dispatchVector1PassWithPso(dev, &enc, tampered, q, k, v, null, null, o, 0.125, .{}),
+            );
         }
 
         // Stock MLX 2-pass head sizes 64, 96, 128, 256 + gqa8/gqa12/gqa16 (including SK=8191 vs 8192 boundary).
@@ -4602,19 +4333,19 @@ test "#409 K11: Ledger refuses a second KvPool (live or after pool1.deinit)" {
     });
     defer ledger.deinit();
 
-    const pool_cfg: qs.kv.KvPoolConfig = .{
+    const pool_cfg: quickllm.kv_pool.KvPoolConfig = .{
         .num_layers = 1,
         .num_kv_heads = 1,
         .head_dim = 8,
     };
 
     // Failed init (bad shape / unsupported dtype) must leave the ledger cleanly unbound.
-    try std.testing.expectError(Error.InvalidShape, qs.kv.KvPool.init(alloc, &kv_ctx, &ledger, .{
+    try std.testing.expectError(Error.InvalidShape, quickllm.kv_pool.KvPool.init(alloc, &kv_ctx, &ledger, .{
         .num_layers = 0,
         .num_kv_heads = 1,
         .head_dim = 8,
     }));
-    try std.testing.expectError(Error.UnsupportedDType, qs.kv.KvPool.init(alloc, &kv_ctx, &ledger, .{
+    try std.testing.expectError(Error.UnsupportedDType, quickllm.kv_pool.KvPool.init(alloc, &kv_ctx, &ledger, .{
         .num_layers = 1,
         .num_kv_heads = 1,
         .head_dim = 8,
@@ -4622,10 +4353,10 @@ test "#409 K11: Ledger refuses a second KvPool (live or after pool1.deinit)" {
     }));
     try std.testing.expect(!ledger.pool_bound);
 
-    var pool1 = try qs.kv.KvPool.init(alloc, &kv_ctx, &ledger, pool_cfg);
+    var pool1 = try quickllm.kv_pool.KvPool.init(alloc, &kv_ctx, &ledger, pool_cfg);
     {
         // K11a: a second live KvPool on the same Ledger must be refused.
-        const res_live = qs.kv.KvPool.init(alloc, &kv_ctx, &ledger, pool_cfg);
+        const res_live = quickllm.kv_pool.KvPool.init(alloc, &kv_ctx, &ledger, pool_cfg);
         if (res_live) |*p2| {
             var tmp = p2.*;
             tmp.deinit();
@@ -4640,7 +4371,7 @@ test "#409 K11: Ledger refuses a second KvPool (live or after pool1.deinit)" {
 
     // K11b: after pool1.deinit(), a second KvPool on the same Ledger must still be refused
     // (pool1 owned the GPU page bytes for this ledger's lifetime).
-    const res_after = qs.kv.KvPool.init(alloc, &kv_ctx, &ledger, pool_cfg);
+    const res_after = quickllm.kv_pool.KvPool.init(alloc, &kv_ctx, &ledger, pool_cfg);
     if (res_after) |*p2| {
         var tmp = p2.*;
         tmp.deinit();
@@ -4697,7 +4428,7 @@ test "#409 K12: KvPool.close and deinitChecked refuse while live or capture Step
     });
     defer ledger.deinit();
 
-    var pool = try qs.kv.KvPool.init(alloc, &kv_ctx, &ledger, .{
+    var pool = try quickllm.kv_pool.KvPool.init(alloc, &kv_ctx, &ledger, .{
         .num_layers = 1,
         .num_kv_heads = 1,
         .head_dim = 8,
@@ -4708,7 +4439,7 @@ test "#409 K12: KvPool.close and deinitChecked refuse while live or capture Step
     var graph = qs.ReplayGraph.init(alloc);
     defer graph.deinit();
     {
-        var cap = try qs.llm.Step.beginCapture(&kv_ctx, &kv_arena, &graph);
+        var cap = try quickllm.llm.Step.beginCapture(&kv_ctx, &kv_arena, &graph);
         defer cap.deinit();
         _ = try cap.bindKvForCapture(&pool, .{
             .batch_size = 1,
@@ -4737,7 +4468,7 @@ test "#409 K12: KvPool.close and deinitChecked refuse while live or capture Step
 
     CountingMock.resetCounts();
     {
-        var st = try qs.llm.Step.begin(&kv_ctx, &kv_arena);
+        var st = try quickllm.llm.Step.begin(&kv_ctx, &kv_arena);
         defer st.deinit();
         const lease = try st.bindKv(&pool, &.{.{ .seq = seq, .append = 2, .tokens = &toks2 }}, .{});
         try std.testing.expectEqual(@as(u32, 1), pool.activeStepBindings());
@@ -4755,7 +4486,7 @@ test "#409 K12: KvPool.close and deinitChecked refuse while live or capture Step
 
     // 3. Moved Step (submitAndTakeForScheduler) keeps binding count == 1 across move, drops to 0 on wait().
     {
-        var st = try qs.llm.Step.begin(&kv_ctx, &kv_arena);
+        var st = try quickllm.llm.Step.begin(&kv_ctx, &kv_arena);
         defer st.deinit();
         _ = try st.bindKv(&pool, &.{.{ .seq = seq, .append = 2, .tokens = &toks2 }}, .{});
         var moved = try st.submitAndTakeForScheduler(null, 0);

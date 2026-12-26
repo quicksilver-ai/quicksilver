@@ -8,7 +8,7 @@ You do not call it directly. The function `mlx_quantized_matmul` runs the `qmm` 
 
 Most other cases, and `mlx_gather_qmm`, run kernels of [ops](../ops/README.md) or [elem](../elem/README.md).
 
-For native Quicksilver code, use the operations in `quicksilver.llm`. They run the kernels of [elem](../elem/README.md), [ops](../ops/README.md) and, on GPUs with NAX, [nax](../nax/README.md).
+For native Quicksilver code, use the operations in [`quickllm.llm`](../../quickllm/README.md). They run the kernels of [elem](../elem/README.md), [ops](../ops/README.md) and, on GPUs with NAX, [nax](../nax/README.md).
 
 This group has no Zig module. Its files are in [kernels/](kernels/).
 

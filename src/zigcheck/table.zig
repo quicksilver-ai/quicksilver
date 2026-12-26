@@ -25,6 +25,7 @@ pub const families = [_]Family{
     .{ .name = "fs", .mod = @import("rows/fs.zig") },
     .{ .name = "fus", .mod = @import("rows/fus.zig") },
     .{ .name = "hv", .mod = @import("rows/hv.zig") },
+    .{ .name = "json", .mod = @import("rows/json.zig") },
     .{ .name = "kv", .mod = @import("rows/kv.zig") },
     .{ .name = "lg", .mod = @import("rows/lg.zig") },
     .{ .name = "llm_ref", .mod = @import("rows/llm_ref.zig") },
@@ -404,7 +405,7 @@ pub const computed_allow = [_]Allow{
         .remover = "none: backend vtable single-source SLOT_MAP reflection",
     },
     .{
-        .site = .{ .path = "src/llm.zig", .decl = "Step.groupedLinear" },
+        .site = .{ .path = "packages/quickllm/src/llm.zig", .decl = "Step.groupedLinear" },
         .name = "@field",
         .count = 2,
         .reason = "comptime tensor bank field slicing",
@@ -453,7 +454,7 @@ pub const computed_allow = [_]Allow{
         .remover = "none: one lookup of a function by its C API name",
     },
     .{
-        .site = .{ .path = "src/test_operands.zig", .decl = "Case.dimsAllow" },
+        .site = .{ .path = "packages/qs_test_support/src/test_operands.zig", .decl = "Case.dimsAllow" },
         .name = "@field",
         .count = 1,
         .reason = "comptime named-dim anti-degeneracy validation over caller anonymous dim struct",
@@ -508,6 +509,7 @@ test {
     _ = @import("rows/fs.zig");
     _ = @import("rows/fus.zig");
     _ = @import("rows/hv.zig");
+    _ = @import("rows/json.zig");
     _ = @import("rows/kv.zig");
     _ = @import("rows/lg.zig");
     _ = @import("rows/llm_ref.zig");

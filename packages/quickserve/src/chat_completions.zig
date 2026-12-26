@@ -25,6 +25,9 @@ pub const MAX_CHAT_TOP_LOGPROBS: u8 = 20;
 pub const ChatRequest = struct {
     model: []const u8,
     has_tools: bool = false,
+    tools_json: ?[]const u8 = null,
+    forced_tool: ?tokenizer.ForcedTool = null,
+    allow_parallel_tools: bool = true,
     stream: bool = false,
     include_usage: bool = false,
     max_tokens: ?u32 = null,
@@ -81,7 +84,8 @@ pub fn parseChatRequest(
         .include_usage = stream_opts.include_usage,
     };
 
-    if (root.get("tools")) |tv| {
+    const tools_opt = root.get("tools");
+    if (tools_opt) |tv| {
         switch (tv) {
             .null => {},
             .array => |arr| out.has_tools = arr.items.len > 0,
@@ -113,7 +117,40 @@ pub fn parseChatRequest(
                 },
             } };
         };
-        if (choice == .none) out.has_tools = false;
+        if (choice == .none) {
+            out.has_tools = false;
+        } else {
+            out.forced_tool = tokenizer.resolveForcedTool(choice, tools_opt) catch {
+                const detail = try tokenizer.lastQuicktokErrorAlloc(arena);
+                return .{ .err = .{
+                    .status = .bad_request,
+                    .message = detail orelse "invalid 'tool_choice'",
+                    .err_type = "invalid_request_error",
+                    .param = "tool_choice",
+                } };
+            };
+        }
+    }
+
+    if (root.get("parallel_tool_calls")) |ptc| {
+        switch (ptc) {
+            .null => {},
+            .bool => |b| out.allow_parallel_tools = b,
+            else => return .{ .err = .{
+                .status = .bad_request,
+                .message = "'parallel_tool_calls' must be a boolean",
+                .err_type = "invalid_request_error",
+                .param = "parallel_tool_calls",
+            } },
+        }
+    }
+
+    if (out.has_tools) {
+        if (tools_opt) |tv| {
+            if (tv == .array) {
+                out.tools_json = try std.json.Stringify.valueAlloc(arena, tv, .{});
+            }
+        }
     }
 
     if (root.get("chat_template_kwargs")) |kv| {
@@ -330,6 +367,46 @@ fn writeChatUsageSseChunk(
     try bw.flush();
 }
 
+fn writeToolCallObject(
+    w: *std.Io.Writer,
+    index: ?usize,
+    call_id: []const u8,
+    tc: tokenizer.ParsedToolCall,
+) !void {
+    try w.writeByte('{');
+    if (index) |idx| {
+        try w.print("\"index\":{d},", .{idx});
+    }
+    try w.writeAll("\"id\":");
+    try std.json.Stringify.encodeJsonString(call_id, .{}, w);
+    try w.writeAll(",\"type\":\"function\",\"function\":{\"name\":");
+    try std.json.Stringify.encodeJsonString(tc.name, .{}, w);
+    try w.writeAll(",\"arguments\":");
+    try std.json.Stringify.encodeJsonString(tc.arguments, .{}, w);
+    try w.writeAll("}}");
+}
+
+fn writeChatToolCallSseChunk(
+    bw: *std.http.BodyWriter,
+    id: []const u8,
+    created: i64,
+    model: []const u8,
+    index: usize,
+    call_id: []const u8,
+    tc: tokenizer.ParsedToolCall,
+) !void {
+    const w = &bw.writer;
+    try w.writeAll("data: {\"id\":");
+    try std.json.Stringify.encodeJsonString(id, .{}, w);
+    try w.print(",\"object\":\"chat.completion.chunk\",\"created\":{d},\"model\":", .{created});
+    try std.json.Stringify.encodeJsonString(model, .{}, w);
+    try w.writeAll(",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[");
+    try writeToolCallObject(w, index, call_id, tc);
+    try w.writeAll("]},\"logprobs\":null,\"finish_reason\":null}]}\n\n");
+    try bw.writer.flush();
+    try bw.flush();
+}
+
 const ChatSseEmitter = struct {
     arena: Allocator,
     bw: *std.http.BodyWriter,
@@ -358,6 +435,171 @@ const ChatSseEmitter = struct {
         else
             null;
         try writeChatSseChunk(self.arena, self.bw, self.tok, self.id, self.created, self.model, null, rc_opt, c_opt, logprob, self.top_logprobs_limit, null);
+    }
+};
+
+fn forcedToolSatisfied(forced: tokenizer.ForcedTool, calls_opt: ?[]const tokenizer.ParsedToolCall) bool {
+    const calls = calls_opt orelse return false;
+    if (calls.len == 0) return false;
+    return switch (forced) {
+        .any => true,
+        .name => |want| std.mem.eql(u8, calls[0].name, want),
+    };
+}
+
+fn resolveDialectPassthrough(
+    tok: *const tokenizer.Tokenizer,
+    dialect: tokenizer.ToolDialect,
+    out_buf: *[reasoning.MAX_PASSTHROUGH_TOKENS]reasoning.PassthroughToken,
+) []const reasoning.PassthroughToken {
+    if (dialect == .none) return &.{};
+    var count: usize = 0;
+    for (tokenizer.dialectPassthroughMarkers(dialect)) |marker| {
+        if (count >= out_buf.len) break;
+        const id = tok.tokenToId(marker) orelse continue;
+        if (!tok.isSpecialToken(id)) continue;
+        out_buf[count] = .{ .id = id, .text = marker };
+        count += 1;
+    }
+    return out_buf[0..count];
+}
+
+fn cleanNonToolFallbackAlloc(
+    arena: Allocator,
+    dialect: tokenizer.ToolDialect,
+    text: []const u8,
+    passthrough: []const reasoning.PassthroughToken,
+) Allocator.Error![]const u8 {
+    const channel_cleaned: []const u8 = if (dialect == .muse or dialect == .inkling)
+        try tokenizer.cleanNonToolTextAlloc(arena, dialect, text)
+    else
+        text;
+    if (passthrough.len == 0 or channel_cleaned.len == 0) return channel_cleaned;
+    var marker_buf: [reasoning.MAX_PASSTHROUGH_TOKENS][]const u8 = undefined;
+    const count = @min(passthrough.len, marker_buf.len);
+    for (passthrough[0..count], 0..) |pt, i| marker_buf[i] = pt.text;
+    return tokenizer.stripMarkersAlloc(arena, channel_cleaned, marker_buf[0..count]);
+}
+
+const HeldToolDelta = struct {
+    text: []const u8,
+    logprob: ?stream_bridge.LogprobSnapshot,
+    offset: usize,
+};
+
+/// Tool-aware SSE emitter used strictly when `chat_req.has_tools == true` and the active
+/// chat template supports a recognized tool dialect (`dialect != .none`).
+/// Streams `reasoning_content` incrementally with zero delay and forwards safe content prefixes
+/// immediately while holding back potential tool-call markup via incremental `ToolScan.holds`
+/// (O(n) total scan). Also holds pure leading whitespace before any content is emitted so
+/// `\n<tool_call>...` matches non-streaming (`content: null`), and holds Muse `<|message|>` /
+/// Inkling `<|content_thinking|>` channel blocks so channel headers/thinking never leak.
+const ToolChatSseEmitter = struct {
+    base: ChatSseEmitter,
+    dialect: tokenizer.ToolDialect = .qwen,
+    passthrough: []const reasoning.PassthroughToken = &.{},
+    pending: std.ArrayList(u8) = .empty,
+    held: std.ArrayList(HeldToolDelta) = .empty,
+    scan: tokenizer.ToolScan = .{},
+    holding: bool = false,
+    emitted_any_content: bool = false,
+
+    pub fn flushHeldAsContent(self: *@This()) !void {
+        for (self.held.items) |h| {
+            if (h.text.len > 0) self.emitted_any_content = true;
+            try self.base.emitDelta("", h.text, h.logprob, h.offset);
+        }
+        self.held.clearRetainingCapacity();
+        self.pending.clearRetainingCapacity();
+        self.scan.reset();
+        self.holding = false;
+    }
+
+    /// Flush held deltas at end-of-stream when no tool calls parsed, stripping any
+    /// passed-through special tokens and Muse/Inkling channel framing so special tokens
+    /// never leak into `content`.
+    pub fn flushHeldAtEof(self: *@This()) !void {
+        if (self.dialect == .muse or self.dialect == .inkling or self.passthrough.len > 0) {
+            const cleaned = try cleanNonToolFallbackAlloc(self.base.arena, self.dialect, self.pending.items, self.passthrough);
+            if (std.mem.eql(u8, cleaned, self.pending.items)) {
+                try self.flushHeldAsContent();
+                return;
+            }
+            if (cleaned.len > 0) {
+                self.emitted_any_content = true;
+                try self.base.emitDelta("", cleaned, null, 0);
+            }
+            self.held.clearRetainingCapacity();
+            self.pending.clearRetainingCapacity();
+            self.scan.reset();
+            self.holding = false;
+            return;
+        }
+        try self.flushHeldAsContent();
+    }
+
+    fn isInklingBareNamePrefix(buf: []const u8) bool {
+        const t = std.mem.trimStart(u8, buf, " \t\r\n");
+        if (t.len == 0 or t.len > 64) return false;
+        for (t) |c| {
+            const ok = (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or
+                (c >= '0' and c <= '9') or c == '_' or c == '-' or c == '.';
+            if (!ok) return false;
+        }
+        return true;
+    }
+
+    fn channelForcesHold(self: *const @This()) bool {
+        // Hold whenever any passed-through special token appears (including stray closing
+        // markers such as `</tool_call>` or `[ARGS]` before any opener) so `flushHeldAtEof`
+        // strips it cleanly and streamed content never leaks special tokens.
+        for (self.passthrough) |pt| {
+            if (std.mem.indexOf(u8, self.pending.items, pt.text) != null) return true;
+        }
+        return switch (self.dialect) {
+            .muse => std.mem.indexOf(u8, self.pending.items, "<|message|>") != null or
+                std.mem.indexOf(u8, self.pending.items, "<|start|>") != null or
+                std.mem.indexOf(u8, self.pending.items, "<|eom|>") != null or
+                std.mem.indexOf(u8, self.pending.items, "<|eot|>") != null,
+            .inkling => std.mem.indexOf(u8, self.pending.items, "<|content_thinking|>") != null or
+                std.mem.indexOf(u8, self.pending.items, "<|message_model|>") != null or
+                std.mem.indexOf(u8, self.pending.items, "<|content_text|>") != null or
+                std.mem.indexOf(u8, self.pending.items, "<|end_message|>") != null or
+                (!self.emitted_any_content and isInklingBareNamePrefix(self.pending.items)),
+            else => false,
+        };
+    }
+
+    pub fn emitDelta(
+        self: *@This(),
+        reasoning_text: []const u8,
+        content_text: []const u8,
+        logprob: ?stream_bridge.LogprobSnapshot,
+        offset: usize,
+    ) !void {
+        if (content_text.len == 0) {
+            if (reasoning_text.len > 0 or (!self.holding and logprob != null)) {
+                try self.base.emitDelta(reasoning_text, "", logprob, offset);
+            } else if (self.holding and logprob != null) {
+                try self.held.append(self.base.arena, .{ .text = "", .logprob = logprob, .offset = offset });
+            }
+            return;
+        }
+        if (reasoning_text.len > 0) {
+            try self.base.emitDelta(reasoning_text, "", null, offset);
+        }
+        const copy = try self.base.arena.dupe(u8, content_text);
+        try self.pending.appendSlice(self.base.arena, copy);
+        try self.held.append(self.base.arena, .{ .text = copy, .logprob = logprob, .offset = offset });
+        if (!self.emitted_any_content and std.mem.trim(u8, self.pending.items, " \t\r\n").len == 0) {
+            self.holding = true;
+            return;
+        }
+        if (self.channelForcesHold() or self.scan.holds(self.pending.items)) {
+            self.holding = true;
+        } else {
+            try self.flushHeldAsContent();
+        }
     }
 };
 
@@ -553,6 +795,102 @@ pub fn handleChatCompletions(
         return;
     };
 
+    // Single dialect owner for this request: shared by forced tool_choice, passthrough
+    // special-token selection, SSE holdback, and post-generation tool-call parsing.
+    // Unknown templates resolve to `.none` so tool-call parsing stays off (plain text).
+    const active_dialect: tokenizer.ToolDialect = if (chat_req.has_tools)
+        chat_template.toolDialect(true)
+    else
+        .none;
+
+    // Decode-time tool opener enforcement for `tool_choice: "required"` / named function (#1668).
+    // Only required/named choices ever request `tool_gate`; `tool_choice: "auto"` works on every
+    // engine without `tool_gate`. Fail closed with 400 `unsupported_capability` whenever the active
+    // chat template has no known tool-call opener, the opener cannot be encoded, or the loaded
+    // engine does not advertise `Caps.tool_gate`.
+    var tool_gate_val: qe.ToolGate = undefined;
+    var tool_gate_ptr: ?*const qe.ToolGate = null;
+    if (chat_req.forced_tool) |ft| {
+        const tpl_src = if (active_dialect != .none) chat_template.sourceBytes(chat_req.has_tools) else null;
+        const src_bytes = tpl_src orelse {
+            openai.respondError(req, arena, .{
+                .status = .bad_request,
+                .message = "active chat template has no known tool-call opener to enforce 'tool_choice'; tool_choice=\"auto\" works",
+                .err_type = "invalid_request_error",
+                .param = "tool_choice",
+                .code = "unsupported_capability",
+            });
+            return;
+        };
+        const opener_text = (tokenizer.forcedToolOpenerAlloc(arena, src_bytes, ft) catch {
+            openai.respondError(req, arena, .{
+                .status = .internal_server_error,
+                .message = "out of memory building forced tool opener",
+                .err_type = "server_error",
+            });
+            return;
+        }) orelse {
+            openai.respondError(req, arena, .{
+                .status = .bad_request,
+                .message = "active chat template has no known tool-call opener to enforce 'tool_choice'; tool_choice=\"auto\" works",
+                .err_type = "invalid_request_error",
+                .param = "tool_choice",
+                .code = "unsupported_capability",
+            });
+            return;
+        };
+        if (!host.info.caps.tool_gate) {
+            openai.respondError(req, arena, .{
+                .status = .bad_request,
+                .message = "loaded engine does not support decode-time 'tool_gate' required to enforce 'tool_choice'",
+                .err_type = "invalid_request_error",
+                .param = "tool_choice",
+                .code = "unsupported_capability",
+            });
+            return;
+        }
+        const opener_ids = tok.encodeAlloc(arena, opener_text, tokenizer.CHAT_ENCODE_OPTS) catch |err| {
+            if (err == error.OutOfMemory) {
+                openai.respondError(req, arena, .{
+                    .status = .internal_server_error,
+                    .message = "out of memory tokenizing forced tool opener",
+                    .err_type = "server_error",
+                });
+            } else {
+                openai.respondError(req, arena, .{
+                    .status = .bad_request,
+                    .message = "active chat template has no known tool-call opener that could be tokenized to enforce 'tool_choice'; tool_choice=\"auto\" works",
+                    .err_type = "invalid_request_error",
+                    .param = "tool_choice",
+                    .code = "unsupported_capability",
+                });
+            }
+            return;
+        };
+        if (opener_ids.len == 0) {
+            openai.respondError(req, arena, .{
+                .status = .bad_request,
+                .message = "active chat template has no known tool-call opener that tokenized to non-empty IDs to enforce 'tool_choice'; tool_choice=\"auto\" works",
+                .err_type = "invalid_request_error",
+                .param = "tool_choice",
+                .code = "unsupported_capability",
+            });
+            return;
+        }
+        // Host passes `no_token` whenever thinking is disabled or `</think>` is already closed
+        // in the prompt (`!ts.prompt_opened_think`), so the engine forces the opener at token 0.
+        const think_end: u32 = if (think_split) |ts|
+            (if (ts.prompt_opened_think) ts.pair.close_id else qe.no_token)
+        else
+            qe.no_token;
+        tool_gate_val = .{
+            .opener = qe.span(u32, opener_ids),
+            .names = .{},
+            .think_end = think_end,
+        };
+        tool_gate_ptr = &tool_gate_val;
+    }
+
     const req_logprobs: u8 = if (chat_req.logprobs) @max(chat_req.top_logprobs, 1) else 0;
     var req_diag = diag_ctx;
     req_diag.route = .chat;
@@ -566,7 +904,7 @@ pub fn handleChatCompletions(
         .template_ms = prepared.template_ms,
         .tok_ms = prepared.tok_ms,
     };
-    var gen = switch (openai.ActiveGeneration.start(
+    var gen = switch (openai.ActiveGeneration.startWithToolGate(
         io,
         gpa,
         host,
@@ -575,6 +913,7 @@ pub fn handleChatCompletions(
         max_tokens,
         chat_req.sampling,
         req_logprobs,
+        tool_gate_ptr,
         req_diag,
     )) {
         .ok => |g| g,
@@ -587,6 +926,10 @@ pub fn handleChatCompletions(
 
     var id_buf: [40]u8 = undefined;
     const chat_id = std.fmt.bufPrint(&id_buf, "chatcmpl-{d}", .{gen.req_id}) catch "chatcmpl-0";
+
+    const parse_tools_active = active_dialect != .none;
+    var pt_buf: [reasoning.MAX_PASSTHROUGH_TOKENS]reasoning.PassthroughToken = undefined;
+    const passthrough = resolveDialectPassthrough(tok, active_dialect, &pt_buf);
 
     if (chat_req.stream) {
         var stream_completed = false;
@@ -605,12 +948,18 @@ pub fn handleChatCompletions(
                     .{ .name = "x-accel-buffering", .value = "no" },
                 },
             },
-        }) catch return;
+        }) catch {
+            gen.finish = .disconnected;
+            return;
+        };
 
         // OpenAI chat SSE begins with an assistant role delta chunk.
-        writeChatSseChunk(arena, &bw, tok, chat_id, created, chat_req.model, "assistant", null, "", null, chat_req.top_logprobs, null) catch return;
+        writeChatSseChunk(arena, &bw, tok, chat_id, created, chat_req.model, "assistant", null, "", null, chat_req.top_logprobs, null) catch {
+            gen.finish = .disconnected;
+            return;
+        };
 
-        const emitter: ChatSseEmitter = .{
+        const base_emitter: ChatSseEmitter = .{
             .arena = arena,
             .bw = &bw,
             .tok = tok,
@@ -620,9 +969,83 @@ pub fn handleChatCompletions(
             .has_think_split = think_split != null,
             .top_logprobs_limit = chat_req.top_logprobs,
         };
-        const summary = openai.drainStream(arena, &gen, tok, chat_req.sampling.stops, 0, think_split, emitter) catch return;
 
-        writeChatSseChunk(arena, &bw, tok, chat_id, created, chat_req.model, null, null, null, null, chat_req.top_logprobs, summary.finish_reason) catch {
+        var summary: openai.StreamSummary = undefined;
+        var final_finish_reason: []const u8 = "stop";
+        if (!parse_tools_active) {
+            // Zero-overhead fast path when no tools are active (or template dialect is unknown):
+            // no buffering, no text scanning, byte-identical output.
+            summary = openai.drainStream(arena, &gen, tok, chat_req.sampling.stops, 0, think_split, base_emitter) catch return;
+            final_finish_reason = summary.finish_reason;
+        } else {
+            var tool_emitter: ToolChatSseEmitter = .{
+                .base = base_emitter,
+                .dialect = active_dialect,
+                .passthrough = passthrough,
+            };
+            summary = openai.drainStreamWithPassthrough(arena, &gen, tok, chat_req.sampling.stops, 0, think_split, passthrough, &tool_emitter) catch return;
+            final_finish_reason = summary.finish_reason;
+
+            // Preserve engine failure or cancellation before inspecting tool calls.
+            const engine_aborted = std.mem.eql(u8, summary.finish_reason, "error") or
+                std.mem.eql(u8, summary.finish_reason, "cancelled");
+            const calls_opt: ?[]tokenizer.ParsedToolCall = if (!engine_aborted and
+                tool_emitter.pending.items.len > 0 and
+                tokenizer.shouldParseToolCalls(summary.finish_details))
+                tokenizer.parseToolCallsFromContentAlloc(
+                    arena,
+                    tool_emitter.pending.items,
+                    chat_req.tools_json,
+                    chat_req.allow_parallel_tools,
+                ) catch return
+            else
+                null;
+
+            if (!engine_aborted) {
+                if (chat_req.forced_tool) |ft| {
+                    if (!std.mem.eql(u8, summary.finish_reason, "length") and !forcedToolSatisfied(ft, calls_opt)) {
+                        // Follow quickserve's single stream-failure contract (README):
+                        // emit final chunk with `finish_reason: "error"` and close connection without [DONE].
+                        gen.finish = .failed;
+                        writeChatSseChunk(arena, &bw, tok, chat_id, created, chat_req.model, null, null, null, null, chat_req.top_logprobs, "error") catch {
+                            gen.finish = .disconnected;
+                            return;
+                        };
+                        bw.end() catch {
+                            gen.finish = .disconnected;
+                            return;
+                        };
+                        return;
+                    }
+                }
+            }
+
+            if (calls_opt) |calls| {
+                const preamble = tokenizer.visibleToolPreamble(tool_emitter.pending.items);
+                if (preamble.len > 0) {
+                    writeChatSseChunk(arena, &bw, tok, chat_id, created, chat_req.model, null, null, preamble, null, chat_req.top_logprobs, null) catch {
+                        gen.finish = .disconnected;
+                        return;
+                    };
+                }
+                for (calls, 0..) |tc, idx| {
+                    var call_id_buf: [48]u8 = undefined;
+                    const call_id = std.fmt.bufPrint(&call_id_buf, "call_{d}_{d}", .{ gen.req_id, idx }) catch "call_0_0";
+                    writeChatToolCallSseChunk(&bw, chat_id, created, chat_req.model, idx, call_id, tc) catch {
+                        gen.finish = .disconnected;
+                        return;
+                    };
+                }
+                final_finish_reason = tokenizer.toolCallFinishReason(summary.finish_reason);
+            } else if (!engine_aborted and tool_emitter.held.items.len > 0) {
+                tool_emitter.flushHeldAtEof() catch {
+                    gen.finish = .disconnected;
+                    return;
+                };
+            }
+        }
+
+        writeChatSseChunk(arena, &bw, tok, chat_id, created, chat_req.model, null, null, null, null, chat_req.top_logprobs, final_finish_reason) catch {
             gen.finish = .disconnected;
             return;
         };
@@ -644,7 +1067,11 @@ pub fn handleChatCompletions(
         return;
     }
 
-    const collected = switch (openai.collectNonStreaming(arena, &gen, tok, chat_req.sampling.stops, "", think_split)) {
+    const collected = switch (if (!parse_tools_active)
+        openai.collectNonStreaming(arena, &gen, tok, chat_req.sampling.stops, "", think_split)
+    else
+        openai.collectNonStreamingWithPassthrough(arena, &gen, tok, chat_req.sampling.stops, "", think_split, passthrough))
+    {
         .ok => |c| c,
         .err => |e| {
             openai.respondError(req, arena, e);
@@ -656,6 +1083,39 @@ pub fn handleChatCompletions(
         },
     };
 
+    const parsed_tool_calls: ?[]tokenizer.ParsedToolCall = if (parse_tools_active and
+        collected.text.len > 0 and
+        tokenizer.shouldParseToolCalls(collected.finish_details))
+        tokenizer.parseToolCallsFromContentAlloc(
+            arena,
+            collected.text,
+            chat_req.tools_json,
+            chat_req.allow_parallel_tools,
+        ) catch {
+            openai.respondError(req, arena, .{ .status = .internal_server_error, .message = "out of memory parsing tool calls", .err_type = "server_error" });
+            return;
+        }
+    else
+        null;
+
+    if (chat_req.forced_tool) |ft| {
+        const is_normal_stop = std.mem.eql(u8, collected.finish_reason, "stop");
+        if (is_normal_stop and !forcedToolSatisfied(ft, parsed_tool_calls)) {
+            openai.respondError(req, arena, .{
+                .status = .internal_server_error,
+                .message = "model did not produce the required tool call for 'tool_choice'",
+                .err_type = "server_error",
+                .code = "tool_choice_unfulfilled",
+            });
+            return;
+        }
+    }
+
+    const final_finish_reason: []const u8 = if (parsed_tool_calls != null)
+        tokenizer.toolCallFinishReason(collected.finish_reason)
+    else
+        collected.finish_reason;
+
     var aw: std.Io.Writer.Allocating = .init(arena);
     const w = &aw.writer;
     const ok = blk: {
@@ -664,10 +1124,32 @@ pub fn handleChatCompletions(
         w.print(",\"object\":\"chat.completion\",\"created\":{d},\"model\":", .{created}) catch break :blk false;
         std.json.Stringify.encodeJsonString(chat_req.model, .{}, w) catch break :blk false;
         w.writeAll(",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":") catch break :blk false;
-        std.json.Stringify.encodeJsonString(collected.text, .{}, w) catch break :blk false;
-        if (collected.reasoning.len > 0) {
-            w.writeAll(",\"reasoning_content\":") catch break :blk false;
-            std.json.Stringify.encodeJsonString(collected.reasoning, .{}, w) catch break :blk false;
+        if (parsed_tool_calls) |calls| {
+            const preamble = tokenizer.visibleToolPreamble(collected.text);
+            if (preamble.len > 0) {
+                std.json.Stringify.encodeJsonString(preamble, .{}, w) catch break :blk false;
+            } else {
+                w.writeAll("null") catch break :blk false;
+            }
+            if (collected.reasoning.len > 0) {
+                w.writeAll(",\"reasoning_content\":") catch break :blk false;
+                std.json.Stringify.encodeJsonString(collected.reasoning, .{}, w) catch break :blk false;
+            }
+            w.writeAll(",\"tool_calls\":[") catch break :blk false;
+            for (calls, 0..) |tc, idx| {
+                if (idx > 0) w.writeByte(',') catch break :blk false;
+                var call_id_buf: [48]u8 = undefined;
+                const call_id = std.fmt.bufPrint(&call_id_buf, "call_{d}_{d}", .{ gen.req_id, idx }) catch "call_0_0";
+                writeToolCallObject(w, null, call_id, tc) catch break :blk false;
+            }
+            w.writeByte(']') catch break :blk false;
+        } else {
+            const plain_text = cleanNonToolFallbackAlloc(arena, active_dialect, collected.text, passthrough) catch break :blk false;
+            std.json.Stringify.encodeJsonString(plain_text, .{}, w) catch break :blk false;
+            if (collected.reasoning.len > 0) {
+                w.writeAll(",\"reasoning_content\":") catch break :blk false;
+                std.json.Stringify.encodeJsonString(collected.reasoning, .{}, w) catch break :blk false;
+            }
         }
         w.writeAll("},\"logprobs\":") catch break :blk false;
         if (chat_req.logprobs) {
@@ -676,7 +1158,7 @@ pub fn handleChatCompletions(
             w.writeAll("null") catch break :blk false;
         }
         w.writeAll(",\"finish_reason\":") catch break :blk false;
-        std.json.Stringify.encodeJsonString(collected.finish_reason, .{}, w) catch break :blk false;
+        std.json.Stringify.encodeJsonString(final_finish_reason, .{}, w) catch break :blk false;
         w.print(
             "}}],\"usage\":{{\"prompt_tokens\":{d},\"completion_tokens\":{d},\"total_tokens\":{d}}}}}\n",
             .{ collected.prompt_tokens, collected.completion_tokens, @as(u64, collected.prompt_tokens) + collected.completion_tokens },

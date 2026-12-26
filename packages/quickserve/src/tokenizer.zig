@@ -63,6 +63,8 @@ pub const MockTokenizer = struct {
     decode_step_fn: ?*const fn (ctx: ?*anyopaque, token_id: u32) TokenizerError!?[]const u8 = null,
     decode_flush_fn: ?*const fn (ctx: ?*anyopaque) TokenizerError!?[]const u8 = null,
     decode_reset_fn: ?*const fn (ctx: ?*anyopaque) void = null,
+    token_to_id_fn: ?*const fn (ctx: ?*anyopaque, text: []const u8) ?u32 = null,
+    is_special_token_fn: ?*const fn (ctx: ?*anyopaque, token_id: u32) bool = null,
     new_decode_stream_err: ?TokenizerError = null,
     think_tokens: ?ThinkTokenPair = null,
 };
@@ -177,6 +179,22 @@ pub const Tokenizer = union(enum) {
         };
     }
 
+    /// Look up the exact token ID for a vocabulary or added/special token string.
+    pub fn tokenToId(self: *const Tokenizer, text: []const u8) ?u32 {
+        return switch (self.*) {
+            .quicktok => |q| q.tok.tokenToId(text),
+            .mock => |m| if (m.token_to_id_fn) |f| f(m.ctx, text) else null,
+        };
+    }
+
+    /// Return `true` iff `token_id` is flagged `special: true` (skipped by `skip_special_tokens`).
+    pub fn isSpecialToken(self: *const Tokenizer, token_id: u32) bool {
+        return switch (self.*) {
+            .quicktok => |q| q.tok.isSpecialToken(token_id),
+            .mock => |m| if (m.is_special_token_fn) |f| f(m.ctx, token_id) else false,
+        };
+    }
+
     pub fn encodeAlloc(
         self: *const Tokenizer,
         allocator: Allocator,
@@ -247,9 +265,33 @@ pub const Tokenizer = union(enum) {
 };
 
 pub const ToolChoice = qt.ToolChoice;
+pub const ToolDialect = qt.ToolDialect;
+pub const ParsedToolCall = qt.ParsedToolCall;
+pub const ForcedTool = qt.ForcedTool;
+pub const ToolScan = qt.ToolScan;
+pub const detectToolDialect = qt.detectToolDialect;
+pub const dialectPassthroughMarkers = qt.dialectPassthroughMarkers;
+pub const stripMarkersAlloc = qt.stripMarkersAlloc;
+pub const cleanNonToolTextAlloc = qt.cleanNonToolTextAlloc;
+pub const freeParsedToolCalls = qt.freeParsedToolCalls;
+pub const parseToolCallsFromContentAlloc = qt.parseToolCallsFromContentAlloc;
+pub const visibleToolPreamble = qt.visibleToolPreamble;
+pub const streamShouldBufferForTools = qt.streamShouldBufferForTools;
+pub const toolCallFinishReason = qt.toolCallFinishReason;
+pub const shouldParseToolCalls = qt.shouldParseToolCalls;
+pub const forcedToolOpenerAlloc = qt.forcedToolOpenerAlloc;
 
 pub fn validateToolChoice(val: std.json.Value) TemplateRenderError!ToolChoice {
     return qt.validateToolChoice(val) catch |err| switch (err) {
+        error.UnsupportedFeature => error.UnsupportedFeature,
+        error.UnsupportedContentPart => error.UnsupportedContentPart,
+        error.InvalidUtf8 => error.InvalidUtf8,
+        else => error.InvalidArg,
+    };
+}
+
+pub fn resolveForcedTool(choice: ToolChoice, tools_val: ?std.json.Value) TemplateRenderError!?ForcedTool {
+    return qt.resolveForcedTool(choice, tools_val) catch |err| switch (err) {
         error.UnsupportedFeature => error.UnsupportedFeature,
         error.UnsupportedContentPart => error.UnsupportedContentPart,
         error.InvalidUtf8 => error.InvalidUtf8,
@@ -301,6 +343,8 @@ pub const MockChatTemplate = struct {
     ctx: ?*anyopaque = null,
     /// Render normalized or raw chat request JSON into prompt text (encoded with `CHAT_ENCODE_OPTS`).
     render_fn: *const fn (ctx: ?*anyopaque, allocator: Allocator, raw_json: []const u8, has_tools: bool) TemplateRenderError![]u8,
+    /// Optional raw Jinja2 source for `forcedToolOpenerAlloc` in mock HTTP tests.
+    source_bytes: ?[]const u8 = null,
 };
 
 pub const QuicktokTemplateSet = struct {
@@ -367,6 +411,23 @@ pub const ChatTemplate = union(enum) {
             },
             .mock => |m| .{ .text = try m.render_fn(m.ctx, allocator, raw_req_json, has_tools) },
         };
+    }
+
+    /// Return the active template's raw Jinja2 source (used by `forcedToolOpenerAlloc`).
+    pub fn sourceBytes(self: *const ChatTemplate, has_tools: bool) ?[]const u8 {
+        return switch (self.*) {
+            .quicktok => |set| blk: {
+                const tpl = if (has_tools and set.tool_use_tpl != null) set.tool_use_tpl.? else set.default_tpl;
+                break :blk tpl.sourceBytes();
+            },
+            .mock => |m| m.source_bytes,
+        };
+    }
+
+    /// Detect the tool-call dialect of the active chat template (`.none` for unknown templates).
+    /// Single owner shared by tool parsing, forced `tool_choice` openers, and startup diagnostics.
+    pub fn toolDialect(self: *const ChatTemplate, has_tools: bool) ToolDialect {
+        return detectToolDialect(self.sourceBytes(has_tools));
     }
 
     /// Return the last diagnostic message for the current thread (if backed by `quicktok`).

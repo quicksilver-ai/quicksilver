@@ -18,6 +18,7 @@
 //! and the cell goes on (the reply rule, the VALID_REQUIRE / VALID_FORBID log-line rule).
 
 const std = @import("std");
+const qsyaml = @import("qsyaml");
 const bench_stream = @import("bench_stream.zig");
 const bench_cool = @import("bench_cool.zig");
 const bench_box = @import("bench_box.zig");
@@ -165,7 +166,7 @@ pub fn parseListenPort(log: []const u8) ?u16 {
 
 /// outcome.health_ok: the /health body is a JSON object whose "status" is "ok". Anything else is not ready.
 pub fn healthBodyOk(gpa: Allocator, body: []const u8) bool {
-    const parsed = std.json.parseFromSlice(std.json.Value, gpa, body, .{}) catch return false;
+    const parsed = qsyaml.json.parseFromSlice(std.json.Value, gpa, body, .{}) catch return false;
     defer parsed.deinit();
     if (parsed.value != .object) return false;
     const s = parsed.value.object.get("status") orelse return false;

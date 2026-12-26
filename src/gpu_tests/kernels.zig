@@ -3,8 +3,8 @@
 
 const std = @import("std");
 const qs = @import("quicksilver");
-const test_operands = @import("qs_test_operands");
-const common = @import("common.zig");
+const test_operands = @import("qs_test_support").test_operands;
+const common = @import("qs_test_support").gpu_common;
 const checkOptionalNaxSection = common.checkOptionalNaxSection;
 
 test "gpu: KernelBundle preflight and metallib loader reject missing/empty/precise/corrupt binaries cleanly" {
@@ -1710,6 +1710,14 @@ test "gpu: fc-specialize T1-T5 and function-constant specialization across MSL, 
 
     const RunOne = struct {
         fn exec(c: *qs.Context, pso: qs.Pipeline, op: *test_operands.Operand, ticket: qs.op_contract.DispatchTicket) !u32 {
+            return execWithFc(c, pso, null, op, ticket);
+        }
+
+        fn execFc(c: *qs.Context, pso: qs.Pipeline, fc: *const qs.FnConstants, op: *test_operands.Operand, ticket: qs.op_contract.DispatchTicket) !u32 {
+            return execWithFc(c, pso, fc, op, ticket);
+        }
+
+        fn execWithFc(c: *qs.Context, pso: qs.Pipeline, fc: ?*const qs.FnConstants, op: *test_operands.Operand, ticket: qs.op_contract.DispatchTicket) !u32 {
             const raw_u32: []u32 = @alignCast(std.mem.bytesAsSlice(
                 u32,
                 op.rawBytes()[op.layout.byte_offset .. op.layout.byte_offset + 16 * @sizeOf(u32)],
@@ -1719,7 +1727,11 @@ test "gpu: fc-specialize T1-T5 and function-constant specialization across MSL, 
             var cb = try c.beginCommandBuffer(false);
             defer cb.release();
             var enc = try cb.beginCompute();
-            try enc.bindPipeline(ticket, pso);
+            if (fc) |expected_fc| {
+                try enc.bindSpecializedPipeline(ticket, pso, expected_fc);
+            } else {
+                try enc.bindPipeline(ticket, pso);
+            }
             try enc.setBufferHeld(buf.raw, buf.ownerHold().?, op.tensor.byteOffset(), 0);
             try enc.launchThreadgroups(ticket, .{ 1, 1, 1 }, .{ 1, 1, 1 });
             enc.end();
@@ -1747,14 +1759,14 @@ test "gpu: fc-specialize T1-T5 and function-constant specialization across MSL, 
     try std.testing.expect(pa.raw != pb.raw);
     try std.testing.expectEqual(pa.raw, pa_again.raw);
     try std.testing.expectEqual(before_cnt + 2, ctx.pipelines.count());
-    try std.testing.expectEqual(@as(u32, 22), try RunOne.exec(&ctx, pa, out_op, tt));
-    try std.testing.expectEqual(@as(u32, 13), try RunOne.exec(&ctx, pb, out_op, tt));
+    try std.testing.expectEqual(@as(u32, 22), try RunOne.execFc(&ctx, pa, &fc_a, out_op, tt));
+    try std.testing.expectEqual(@as(u32, 13), try RunOne.execFc(&ctx, pb, &fc_b, out_op, tt));
 
     // Signed int32 function constant (`fc_signed_k`, MTLDataTypeInt bitcast check).
     var fc_signed: qs.FnConstants = .{};
     try fc_signed.putInt32(3, -7);
     const p_signed = try ctx.pipelines.getOrCompileStaticFc(ctx.dev, .msl, fc_probe_msl, "fc_signed_k", .precise, &fc_signed);
-    try std.testing.expectEqual(@as(u32, 0xFFFF_FFF9), try RunOne.exec(&ctx, p_signed, out_op, tt));
+    try std.testing.expectEqual(@as(u32, 0xFFFF_FFF9), try RunOne.execFc(&ctx, p_signed, &fc_signed, out_op, tt));
 
     // Required constant missing on MSL -> PipelineCompileFailed naming the missing constant.
     try std.testing.expectError(
@@ -1782,7 +1794,7 @@ test "gpu: fc-specialize T1-T5 and function-constant specialization across MSL, 
     var fc_opt100: qs.FnConstants = .{};
     try fc_opt100.putUint32(5, 100);
     const p_t2 = try ctx.pipelines.getOrCompileStaticFc(ctx.dev, .msl, fc_probe_msl, "fc_opt_k", .precise, &fc_opt100);
-    try std.testing.expectEqual(@as(u32, 115), try RunOne.exec(&ctx, p_t2, out_op, tt));
+    try std.testing.expectEqual(@as(u32, 115), try RunOne.execFc(&ctx, p_t2, &fc_opt100, out_op, tt));
 
     // T3-T5 require the precompiled `.metallib` fixture built via `qs-aot --test-unit`.
     // Guard with `comptime` so `-Dprecompile-metal=false` builds still compile other filtered
@@ -1801,7 +1813,7 @@ test "gpu: fc-specialize T1-T5 and function-constant specialization across MSL, 
 
     var p_t3_val = try ctx.dev.compileKernelFc(.metallib, probe_entry.metallib, "fc_opt_k", .fast, &fc_opt100);
     defer p_t3_val.deinit();
-    try std.testing.expectEqual(@as(u32, 115), try RunOne.exec(&ctx, p_t3_val, out_op, tt));
+    try std.testing.expectEqual(@as(u32, 115), try RunOne.execFc(&ctx, p_t3_val, &fc_opt100, out_op, tt));
 
     // `.metallib` with `.precise`, `.mlx_safe`, or `.mlx_stock` stays refused even through `compileKernelFc`.
     try std.testing.expectError(

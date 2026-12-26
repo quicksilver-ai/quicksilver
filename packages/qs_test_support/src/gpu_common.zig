@@ -3,7 +3,7 @@
 
 const std = @import("std");
 const qs = @import("quicksilver");
-const test_operands = @import("qs_test_operands");
+const test_operands = @import("test_operands.zig");
 
 pub const Fp32SubnormalMode = enum {
     ftz,

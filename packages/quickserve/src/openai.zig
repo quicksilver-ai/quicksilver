@@ -9,6 +9,7 @@
 //! - `POST /v1/completions` handler
 
 const std = @import("std");
+const qsyaml = @import("qsyaml");
 const fsopen = @import("fsopen");
 const qe = @import("quickengine");
 const quicktok = @import("quicktok");
@@ -201,19 +202,17 @@ pub const ParseRootResult = union(enum) {
 };
 
 pub fn parseJsonObject(arena: Allocator, body: []const u8) ParseRootResult {
-    if (!quicktok.checkJsonNestingDepth(body, quicktok.MAX_JSON_NESTING_DEPTH)) {
-        return .{ .err = .{
+    const parsed = qsyaml.json.parseFromSlice(std.json.Value, arena, body, .{}) catch |err| switch (err) {
+        error.NestingTooDeep => return .{ .err = .{
             .status = .bad_request,
             .message = "JSON request body exceeds maximum nesting depth (128)",
             .err_type = "invalid_request_error",
-        } };
-    }
-    const parsed = std.json.parseFromSlice(std.json.Value, arena, body, .{}) catch {
-        return .{ .err = .{
+        } },
+        else => return .{ .err = .{
             .status = .bad_request,
             .message = "malformed JSON request body",
             .err_type = "invalid_request_error",
-        } };
+        } },
     };
     return switch (parsed.value) {
         .object => |obj| .{ .ok = obj },
@@ -539,7 +538,7 @@ pub fn parseGenerationConfigPartialJson(
     bad_param_out: ?*?[]const u8,
 ) (GenConfigError || Allocator.Error)!PartialSamplingDefaults {
     if (bad_param_out) |p| p.* = null;
-    const parsed = std.json.parseFromSlice(std.json.Value, arena, json_bytes, .{}) catch |err| switch (err) {
+    const parsed = qsyaml.json.parseFromSlice(std.json.Value, arena, json_bytes, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.InvalidJson,
     };
@@ -1106,7 +1105,22 @@ pub const ActiveGeneration = struct {
         req_logprobs: u8,
         diag_ctx: DiagContext,
     ) StartResult {
-        return startWithCache(io, gpa, host, tracker, prompt_tokens, max_tokens, sampling, req_logprobs, .{}, diag_ctx);
+        return startWithToolGate(io, gpa, host, tracker, prompt_tokens, max_tokens, sampling, req_logprobs, null, diag_ctx);
+    }
+
+    pub fn startWithToolGate(
+        io: std.Io,
+        gpa: Allocator,
+        host: *engine_host.EngineHost,
+        tracker: ?InflightTracker,
+        prompt_tokens: []const u32,
+        max_tokens: u32,
+        sampling: SamplingParams,
+        req_logprobs: u8,
+        tool_gate: ?*const qe.ToolGate,
+        diag_ctx: DiagContext,
+    ) StartResult {
+        return startFull(io, gpa, host, tracker, prompt_tokens, max_tokens, sampling, req_logprobs, false, .{}, tool_gate, diag_ctx);
     }
 
     pub fn startWithCache(
@@ -1121,19 +1135,7 @@ pub const ActiveGeneration = struct {
         cache: qe.CacheHint,
         diag_ctx: DiagContext,
     ) StartResult {
-        return startWithCacheAndPromptLogprobs(
-            io,
-            gpa,
-            host,
-            tracker,
-            prompt_tokens,
-            max_tokens,
-            sampling,
-            req_logprobs,
-            false,
-            cache,
-            diag_ctx,
-        );
+        return startFull(io, gpa, host, tracker, prompt_tokens, max_tokens, sampling, req_logprobs, false, cache, null, diag_ctx);
     }
 
     pub fn startWithCacheAndPromptLogprobs(
@@ -1147,6 +1149,23 @@ pub const ActiveGeneration = struct {
         req_logprobs: u8,
         prompt_logprobs: bool,
         cache: qe.CacheHint,
+        diag_ctx: DiagContext,
+    ) StartResult {
+        return startFull(io, gpa, host, tracker, prompt_tokens, max_tokens, sampling, req_logprobs, prompt_logprobs, cache, null, diag_ctx);
+    }
+
+    fn startFull(
+        io: std.Io,
+        gpa: Allocator,
+        host: *engine_host.EngineHost,
+        tracker: ?InflightTracker,
+        prompt_tokens: []const u32,
+        max_tokens: u32,
+        sampling: SamplingParams,
+        req_logprobs: u8,
+        prompt_logprobs: bool,
+        cache: qe.CacheHint,
+        tool_gate: ?*const qe.ToolGate,
         diag_ctx: DiagContext,
     ) StartResult {
         const prompt_len: u32 = std.math.cast(u32, prompt_tokens.len) orelse return .{ .err = .{
@@ -1167,6 +1186,7 @@ pub const ActiveGeneration = struct {
             .sampling = qe_sampling,
             .eos = qe.span(u32, host.info.eosSlice()),
             .logprobs = req_logprobs,
+            .tool_gate = tool_gate,
             .cache = cache,
             .prompt_logprobs = prompt_logprobs,
         };
@@ -1328,6 +1348,7 @@ pub const CollectedGeneration = struct {
     prompt_tokens: u32,
     completion_tokens: u32,
     finish_reason: []const u8,
+    finish_details: ?[]const u8 = null,
 };
 
 pub const CollectResult = union(enum) {
@@ -1348,6 +1369,18 @@ pub fn collectNonStreaming(
     prefix_text: []const u8,
     think_split: ?reasoning_mod.ThinkSplitConfig,
 ) CollectResult {
+    return collectNonStreamingWithPassthrough(arena, gen, tok, stops, prefix_text, think_split, &.{});
+}
+
+pub fn collectNonStreamingWithPassthrough(
+    arena: Allocator,
+    gen: *ActiveGeneration,
+    tok: *const tokenizer.Tokenizer,
+    stops: []const []const u8,
+    prefix_text: []const u8,
+    think_split: ?reasoning_mod.ThinkSplitConfig,
+    passthrough_tokens: []const reasoning_mod.PassthroughToken,
+) CollectResult {
     // A non-streamed request cannot detect client disconnect during generation; every early
     // server-side error (decode init, stop-matcher init, OOM) logs `finish=failed`.
     gen.finish = .failed;
@@ -1358,7 +1391,7 @@ pub fn collectNonStreaming(
         .err_type = "server_error",
     };
 
-    var splitter = reasoning_mod.ChatReasoningSplitter.init(arena, tok, stops, think_split) catch |err| switch (err) {
+    var splitter = reasoning_mod.ChatReasoningSplitter.initWithPassthrough(arena, tok, stops, think_split, passthrough_tokens) catch |err| switch (err) {
         error.OutOfMemory => return .{ .err = oom_err },
         else => return .{ .err = .{
             .status = .internal_server_error,
@@ -1472,6 +1505,10 @@ pub fn collectNonStreaming(
     gen.setFinish(finishKindFromTerminal(terminal, stopped_by_seq), terminal);
     const pt = if (terminal.prompt_tokens > 0) terminal.prompt_tokens else gen.prompt_len;
     const fr = finishReasonToString(terminal.reason, stopped_by_seq, terminal.overflowed);
+    const fd: ?[]const u8 = if (terminal.finishDetailsSlice()) |s|
+        (arena.dupe(u8, s) catch return .{ .err = oom_err })
+    else
+        null;
     return .{ .ok = .{
         .reasoning = out_reasoning.items,
         .text = out_text.items,
@@ -1480,6 +1517,7 @@ pub fn collectNonStreaming(
         .prompt_tokens = pt,
         .completion_tokens = completion_tokens,
         .finish_reason = fr,
+        .finish_details = fd,
     } };
 }
 
@@ -1488,6 +1526,7 @@ pub const StreamSummary = struct {
     completion_tokens: u32,
     emitted_bytes: usize,
     finish_reason: []const u8,
+    finish_details: ?[]const u8 = null,
 };
 
 /// Single-owner SSE streaming drain loop driven by the same `ChatReasoningSplitter` as
@@ -1502,11 +1541,24 @@ pub fn drainStream(
     think_split: ?reasoning_mod.ThinkSplitConfig,
     emitter: anytype,
 ) !StreamSummary {
+    return drainStreamWithPassthrough(arena, gen, tok, stops, initial_emitted_bytes, think_split, &.{}, emitter);
+}
+
+pub fn drainStreamWithPassthrough(
+    arena: Allocator,
+    gen: *ActiveGeneration,
+    tok: *const tokenizer.Tokenizer,
+    stops: []const []const u8,
+    initial_emitted_bytes: usize,
+    think_split: ?reasoning_mod.ThinkSplitConfig,
+    passthrough_tokens: []const reasoning_mod.PassthroughToken,
+    emitter: anytype,
+) !StreamSummary {
     // Only failed client writes (`emitter.emitDelta`) log `finish=disconnected`; server-side errors
     // (decode failure, stop-matcher init, OOM) log `finish=failed`.
     gen.finish = .failed;
 
-    var splitter = try reasoning_mod.ChatReasoningSplitter.init(arena, tok, stops, think_split);
+    var splitter = try reasoning_mod.ChatReasoningSplitter.initWithPassthrough(arena, tok, stops, think_split, passthrough_tokens);
     defer splitter.deinit();
 
     var emitted_bytes = initial_emitted_bytes;
@@ -1560,11 +1612,16 @@ pub fn drainStream(
     gen.setFinish(finishKindFromTerminal(terminal, stopped_by_seq), terminal);
     const pt = if (terminal.prompt_tokens > 0) terminal.prompt_tokens else gen.prompt_len;
     const fr = finishReasonToString(terminal.reason, stopped_by_seq, terminal.overflowed);
+    const fd: ?[]const u8 = if (terminal.finishDetailsSlice()) |s|
+        try arena.dupe(u8, s)
+    else
+        null;
     return .{
         .prompt_tokens = pt,
         .completion_tokens = completion_tokens,
         .emitted_bytes = emitted_bytes,
         .finish_reason = fr,
+        .finish_details = fd,
     };
 }
 
@@ -2055,11 +2112,17 @@ pub fn handleCompletions(
                     .{ .name = "x-accel-buffering", .value = "no" },
                 },
             },
-        }) catch return;
+        }) catch {
+            gen.finish = .disconnected;
+            return;
+        };
 
         var initial_emitted: usize = 0;
         if (comp_req.echo) {
-            writeCompletionSseChunk(arena, &bw, tok, cmpl_id, created, comp_req.model, echo_text, null, 0, null) catch return;
+            writeCompletionSseChunk(arena, &bw, tok, cmpl_id, created, comp_req.model, echo_text, null, 0, null) catch {
+                gen.finish = .disconnected;
+                return;
+            };
             initial_emitted += echo_text.len;
         }
 

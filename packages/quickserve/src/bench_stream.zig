@@ -13,6 +13,7 @@
 //! finish reason of `stop`, `length` or `tool_calls`, and at least one completion token.
 
 const std = @import("std");
+const qsyaml = @import("qsyaml");
 
 const Allocator = std.mem.Allocator;
 
@@ -73,7 +74,7 @@ pub const Stream = struct {
         var arena_state = std.heap.ArenaAllocator.init(self.gpa);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
-        const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, data, .{}) catch {
+        const parsed = qsyaml.json.parseFromSliceLeaky(std.json.Value, arena, data, .{}) catch {
             if (self.bad_event == null) self.bad_event = try self.gpa.dupe(u8, data[0..@min(data.len, 80)]);
             return;
         };
@@ -235,7 +236,7 @@ fn intField(o: std.json.ObjectMap, key: []const u8) ?u64 {
 /// `enable_thinking`, a `chat_template_kwargs` object is merged as it is, and any other key is refused, so that no
 /// engine setting is dropped without a word.
 pub fn mapSettings(arena: Allocator, settings_json: []const u8) !std.json.ObjectMap {
-    const v = std.json.parseFromSliceLeaky(std.json.Value, arena, settings_json, .{}) catch return error.InvalidSettings;
+    const v = qsyaml.json.parseFromSliceLeaky(std.json.Value, arena, settings_json, .{}) catch return error.InvalidSettings;
     if (v != .object) return error.InvalidSettings;
     var out: std.json.ObjectMap = .empty;
     var it = v.object.iterator();
@@ -266,10 +267,10 @@ pub fn buildRequestBody(gpa: Allocator, workload: []const u8, sampling_json: []c
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var body = try std.json.parseFromSliceLeaky(std.json.Value, arena, workload, .{});
+    var body = qsyaml.json.parseFromSliceLeaky(std.json.Value, arena, workload, .{}) catch return error.InvalidWorkloadJson;
     if (body != .object) return error.InvalidWorkloadJson;
     for ([_][]const u8{ "temperature", "top_p", "top_k", "min_p" }) |k| _ = body.object.orderedRemove(k);
-    const sampling = try std.json.parseFromSliceLeaky(std.json.Value, arena, sampling_json, .{});
+    const sampling = qsyaml.json.parseFromSliceLeaky(std.json.Value, arena, sampling_json, .{}) catch return error.InvalidSampling;
     if (sampling != .object) return error.InvalidSampling;
     var it = sampling.object.iterator();
     while (it.next()) |kv| try body.object.put(arena, kv.key_ptr.*, kv.value_ptr.*);

@@ -3,7 +3,7 @@
 
 const std = @import("std");
 const qs = @import("quicksilver");
-const test_operands = @import("qs_test_operands");
+const test_operands = @import("qs_test_support").test_operands;
 
 fn rneClampI8(x: f32) i8 {
     const lower = @floor(x);

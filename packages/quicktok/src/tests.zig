@@ -1535,14 +1535,325 @@ test "quicktok (#1619): normalizeChatRequestAlloc validates tool_choice and stri
         error.InvalidArg,
         qt.normalizeChatRequestAlloc(gpa, "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"tool_choice\":{\"type\":\"function\",\"function\":{\"name\":\"\"}}}"),
     );
+    // Missing/empty tools with forced tool_choice -> InvalidArg.
     try std.testing.expectError(
-        error.UnsupportedFeature,
+        error.InvalidArg,
         qt.normalizeChatRequestAlloc(gpa, "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"tool_choice\":\"required\"}"),
     );
     try std.testing.expectError(
-        error.UnsupportedFeature,
-        qt.normalizeChatRequestAlloc(gpa, "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"tool_choice\":{\"type\":\"function\",\"function\":{\"name\":\"f\"}}}"),
+        error.InvalidArg,
+        qt.normalizeChatRequestAlloc(gpa, "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"tools\":[],\"tool_choice\":\"required\"}"),
     );
+    try std.testing.expectError(
+        error.InvalidArg,
+        qt.normalizeChatRequestAlloc(gpa, "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"other\"}}],\"tool_choice\":{\"type\":\"function\",\"function\":{\"name\":\"f\"}}}"),
+    );
+
+    // Forced tool_choice with declared tools injects toolChoiceInstruction into system prompt
+    // and narrows 1-tool "required" to that tool's name (#1668).
+    {
+        const req_one =
+            \\{"messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"lookup"}}],"tool_choice":"required"}
+        ;
+        const norm_one = try qt.normalizeChatRequestAlloc(gpa, req_one);
+        defer gpa.free(norm_one);
+        try std.testing.expect(std.mem.indexOf(u8, norm_one, "\"role\":\"system\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, norm_one, "You MUST call the function \\\"lookup\\\"") != null);
+
+        const req_two =
+            \\{"messages":[{"role":"system","content":"Be brief."},{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"a"}},{"type":"function","function":{"name":"b"}}],"tool_choice":"required"}
+        ;
+        const norm_two = try qt.normalizeChatRequestAlloc(gpa, req_two);
+        defer gpa.free(norm_two);
+        try std.testing.expect(std.mem.indexOf(u8, norm_two, "Be brief.\\nYou MUST call one of the available functions.") != null);
+
+        const req_named =
+            \\{"messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"a"}},{"type":"function","function":{"name":"b"}}],"tool_choice":{"type":"function","function":{"name":"b"}}}
+        ;
+        const norm_named = try qt.normalizeChatRequestAlloc(gpa, req_named);
+        defer gpa.free(norm_named);
+        try std.testing.expect(std.mem.indexOf(u8, norm_named, "You MUST call the function \\\"b\\\"") != null);
+    }
+}
+
+test "quicktok (#1668): vendored mlx-serve tool parsing, schema coercion, parallel clamp, stream gate, and forced opener" {
+    const gpa = std.testing.allocator;
+    const tools_json =
+        \\[{"type":"function","function":{"name":"get_weather","parameters":{"type":"object","properties":{"city":{"type":"string"},"days":{"type":"integer"},"metric":{"type":"boolean"}},"required":["city"]}}},{"type":"function","function":{"name":"ping","parameters":{"type":"object","properties":{}}}}]
+    ;
+
+    // 1. Qwen3.5 / Qwen4 XML dialect + schema type coercion ("3" -> 3, "true" -> true).
+    {
+        const xml_reply =
+            "Checking now.\n<tool_call>\n<function=get_weather>\n<parameter=city>Boston</parameter>\n<parameter=days>3</parameter>\n<parameter=metric>true</parameter>\n</function>\n</tool_call>";
+        const calls = (try qt.parseToolCallsFromContentAlloc(gpa, xml_reply, tools_json, true)) orelse return error.TestUnexpectedResult;
+        defer qt.freeParsedToolCalls(gpa, calls);
+        try std.testing.expectEqual(@as(usize, 1), calls.len);
+        try std.testing.expectEqualStrings("get_weather", calls[0].name);
+        var parsed_args = try std.json.parseFromSlice(std.json.Value, gpa, calls[0].arguments, .{});
+        defer parsed_args.deinit();
+        try std.testing.expectEqualStrings("Boston", parsed_args.value.object.get("city").?.string);
+        try std.testing.expectEqual(@as(i64, 3), parsed_args.value.object.get("days").?.integer);
+        try std.testing.expectEqual(true, parsed_args.value.object.get("metric").?.bool);
+        try std.testing.expectEqualStrings("Checking now.", qt.visibleToolPreamble(xml_reply));
+    }
+
+    // 2. Hermes JSON multi-call + parallel_tool_calls=false clamp to 1.
+    {
+        const hermes_multi =
+            "<tool_call>\n{\"name\":\"get_weather\",\"arguments\":{\"city\":\"NYC\"}}\n</tool_call>\n" ++
+            "<tool_call>\n{\"name\":\"ping\",\"arguments\":{}}\n</tool_call>";
+        const all_calls = (try qt.parseToolCallsFromContentAlloc(gpa, hermes_multi, tools_json, true)) orelse return error.TestUnexpectedResult;
+        defer qt.freeParsedToolCalls(gpa, all_calls);
+        try std.testing.expectEqual(@as(usize, 2), all_calls.len);
+        try std.testing.expectEqualStrings("get_weather", all_calls[0].name);
+        try std.testing.expectEqualStrings("ping", all_calls[1].name);
+
+        const one_call = (try qt.parseToolCallsFromContentAlloc(gpa, hermes_multi, tools_json, false)) orelse return error.TestUnexpectedResult;
+        defer qt.freeParsedToolCalls(gpa, one_call);
+        try std.testing.expectEqual(@as(usize, 1), one_call.len);
+        try std.testing.expectEqualStrings("get_weather", one_call[0].name);
+    }
+
+    // 3. Mistral [TOOL_CALLS]...[ARGS] dialect.
+    {
+        const mistral_reply = "[TOOL_CALLS]get_weather[ARGS]{\"city\":\"Paris\",\"days\":2}";
+        const calls = (try qt.parseToolCallsFromContentAlloc(gpa, mistral_reply, tools_json, true)) orelse return error.TestUnexpectedResult;
+        defer qt.freeParsedToolCalls(gpa, calls);
+        try std.testing.expectEqual(@as(usize, 1), calls.len);
+        try std.testing.expectEqualStrings("get_weather", calls[0].name);
+    }
+
+    // 4. Gemma 4 call:name{...} dialect.
+    {
+        const gemma_reply = "<|tool_call>call:get_weather{city:<|\"|>Tokyo<|\"|>,days:5}<tool_call|>";
+        const calls = (try qt.parseToolCallsFromContentAlloc(gpa, gemma_reply, tools_json, true)) orelse return error.TestUnexpectedResult;
+        defer qt.freeParsedToolCalls(gpa, calls);
+        try std.testing.expectEqual(@as(usize, 1), calls.len);
+        try std.testing.expectEqualStrings("get_weather", calls[0].name);
+    }
+
+    // 5. Truncated call opener salvage + finish_reason length preservation.
+    {
+        const cut_reply = "<tool_call>\n{\"name\":\"get_weather\",\"arguments\":{\"city\":\"Lon";
+        const calls = (try qt.parseToolCallsFromContentAlloc(gpa, cut_reply, tools_json, true)) orelse return error.TestUnexpectedResult;
+        defer qt.freeParsedToolCalls(gpa, calls);
+        try std.testing.expectEqual(@as(usize, 1), calls.len);
+        try std.testing.expectEqualStrings("get_weather", calls[0].name);
+        try std.testing.expectEqualStrings("{}", calls[0].arguments);
+        try std.testing.expectEqualStrings("length", qt.toolCallFinishReason("length"));
+        try std.testing.expectEqualStrings("tool_calls", qt.toolCallFinishReason("stop"));
+    }
+
+    // 6. Streaming hold-back gate & forcedToolOpenerAlloc.
+    try std.testing.expect(!qt.streamShouldBufferForTools("Just plain prose."));
+    try std.testing.expect(qt.streamShouldBufferForTools("<tool"));
+    try std.testing.expect(qt.streamShouldBufferForTools("<tool_call>\n"));
+    try std.testing.expect(qt.streamShouldBufferForTools("[TOOL_CALLS]"));
+
+    const qwen_tpl = "{% if tools %}<tool_call>\n<function={{ fn.name }}></function>\n</tool_call>{% endif %}";
+    const opener_any = (try qt.forcedToolOpenerAlloc(gpa, qwen_tpl, .any)).?;
+    defer gpa.free(opener_any);
+    try std.testing.expectEqualStrings("<tool_call>\n<function", opener_any);
+    const opener_named = (try qt.forcedToolOpenerAlloc(gpa, qwen_tpl, .{ .name = "get_weather" })).?;
+    defer gpa.free(opener_named);
+    try std.testing.expectEqualStrings("<tool_call>\n<function=get_weather>\n", opener_named);
+    try std.testing.expect((try qt.forcedToolOpenerAlloc(gpa, "{{ messages[0].content }}", .any)) == null);
+}
+
+test "quicktok (#1668): Muse ATEM, Inkling, dialect detection, XML post-coercion hoist, and non-tool channel cleanup" {
+    const gpa = std.testing.allocator;
+
+    // 1. Dialect detection and startup labels.
+    try std.testing.expectEqual(qt.ToolDialect.qwen, qt.detectToolDialect("{% if tools %}<tool_call>{% endif %}"));
+    try std.testing.expectEqual(qt.ToolDialect.muse, qt.detectToolDialect("{% if tools %}<atem:function_calls><atem:invoke>{% endif %}"));
+    try std.testing.expectEqual(qt.ToolDialect.inkling, qt.detectToolDialect("{% if tools %}<|content_invoke_tool_json|>{% endif %}"));
+    try std.testing.expectEqual(qt.ToolDialect.none, qt.detectToolDialect("{{ messages[0].content }}"));
+    try std.testing.expectEqual(qt.ToolDialect.none, qt.detectToolDialect(null));
+    try std.testing.expectEqualStrings("qwen", qt.ToolDialect.qwen.startupLabel(true));
+    try std.testing.expectEqualStrings("muse", qt.ToolDialect.muse.startupLabel(true));
+    try std.testing.expectEqualStrings("inkling", qt.ToolDialect.inkling.startupLabel(true));
+    try std.testing.expectEqualStrings("off (unknown template)", qt.ToolDialect.none.startupLabel(true));
+    try std.testing.expectEqualStrings("off (no template)", qt.ToolDialect.none.startupLabel(false));
+
+    const tools_json =
+        \\[{"type":"function","function":{"name":"get_weather","parameters":{"type":"object","properties":{"city":{"type":"string"},"days":{"type":"integer"}},"required":["city"]}}},{"type":"function","function":{"name":"edit_file","parameters":{"type":"object","properties":{"path":{"type":"string"},"edits":{"type":"array","items":{"type":"object"}}},"required":["path","edits"]}}}]
+    ;
+
+    // 2. Muse ATEM: `to=self` draft call is stripped, real tool segment parses, and channel header never leaks into preamble.
+    {
+        const muse_reply =
+            " to=self<|message|>Plan: <atem:function_calls><atem:invoke name=\"get_weather\"><atem:parameter name=\"city\">Wrong</atem:parameter></atem:invoke></atem:function_calls><|eom|>" ++
+            "<|start|>assistant to=get_weather<|message|><atem:function_calls><atem:invoke name=\"get_weather\"><atem:parameter name=\"city\">Paris</atem:parameter><atem:parameter name=\"days\">2</atem:parameter></atem:invoke></atem:function_calls><|eot|>";
+        const calls = (try qt.parseToolCallsFromContentAlloc(gpa, muse_reply, tools_json, true)) orelse return error.TestUnexpectedResult;
+        defer qt.freeParsedToolCalls(gpa, calls);
+        try std.testing.expectEqual(@as(usize, 1), calls.len);
+        try std.testing.expectEqualStrings("get_weather", calls[0].name);
+        var args = try std.json.parseFromSlice(std.json.Value, gpa, calls[0].arguments, .{});
+        defer args.deinit();
+        try std.testing.expectEqualStrings("Paris", args.value.object.get("city").?.string);
+        try std.testing.expectEqual(@as(i64, 2), args.value.object.get("days").?.integer);
+        try std.testing.expectEqualStrings("", qt.visibleToolPreamble(muse_reply));
+
+        // Muse reply with explicit `to=user` prose before tool call keeps only user prose in preamble.
+        const muse_with_prose =
+            " to=user<|message|>Checking Paris.<|eom|>" ++
+            "<|start|>assistant to=get_weather<|message|><atem:function_calls><atem:invoke name=\"get_weather\"><atem:parameter name=\"city\">Paris</atem:parameter></atem:invoke></atem:function_calls><|eot|>";
+        try std.testing.expectEqualStrings("Checking Paris.", qt.visibleToolPreamble(muse_with_prose));
+    }
+
+    // 3. Inkling: `<|content_thinking|>` stripped, unclosed thinking produces 0 calls, back-to-back calls parse, and preamble strips channel framing.
+    {
+        const ink_reply =
+            "<|message_model|><|content_thinking|>Draft: get_weather<|content_invoke_tool_json|>{\"name\":\"get_weather\",\"args\":{\"city\":\"Wrong\"}}<|end_message|>" ++
+            "<|message_model|>get_weather<|content_invoke_tool_json|>{\"name\":\"get_weather\",\"args\":{\"city\":\"Tokyo\",\"days\":4}}<|end_message|>";
+        const calls = (try qt.parseToolCallsFromContentAlloc(gpa, ink_reply, tools_json, true)) orelse return error.TestUnexpectedResult;
+        defer qt.freeParsedToolCalls(gpa, calls);
+        try std.testing.expectEqual(@as(usize, 1), calls.len);
+        try std.testing.expectEqualStrings("get_weather", calls[0].name);
+        var args = try std.json.parseFromSlice(std.json.Value, gpa, calls[0].arguments, .{});
+        defer args.deinit();
+        try std.testing.expectEqualStrings("Tokyo", args.value.object.get("city").?.string);
+        try std.testing.expectEqual(@as(i64, 4), args.value.object.get("days").?.integer);
+        try std.testing.expectEqualStrings("", qt.visibleToolPreamble(ink_reply));
+
+        // Inkling with explicit `<|content_text|>` prose before tool call keeps only prose.
+        const ink_with_prose =
+            "<|message_model|><|content_text|>Checking Tokyo.<|end_message|>" ++
+            "<|message_model|>get_weather<|content_invoke_tool_json|>{\"name\":\"get_weather\",\"args\":{\"city\":\"Tokyo\"}}<|end_message|>";
+        try std.testing.expectEqualStrings("Checking Tokyo.", qt.visibleToolPreamble(ink_with_prose));
+
+        // Unclosed `<|content_thinking|>` must not execute calls inside unfinished thought.
+        const ink_unclosed =
+            "<|message_model|><|content_thinking|>get_weather<|content_invoke_tool_json|>{\"name\":\"get_weather\",\"args\":{\"city\":\"Nope\"}}";
+        try std.testing.expect((try qt.parseToolCallsFromContentAlloc(gpa, ink_unclosed, tools_json, true)) == null);
+
+        // Back-to-back Inkling calls with dropped `<|end_message|>`.
+        const ink_back_to_back =
+            "<|message_model|>get_weather<|content_invoke_tool_json|>{\"name\":\"get_weather\",\"args\":{\"city\":\"A\"}}" ++
+            "<|message_model|>get_weather<|content_invoke_tool_json|>{\"name\":\"get_weather\",\"args\":{\"city\":\"B\"}}<|end_message|>";
+        const b2b_calls = (try qt.parseToolCallsFromContentAlloc(gpa, ink_back_to_back, tools_json, true)) orelse return error.TestUnexpectedResult;
+        defer qt.freeParsedToolCalls(gpa, b2b_calls);
+        try std.testing.expectEqual(@as(usize, 2), b2b_calls.len);
+    }
+
+    // 4. Hoist-before-coerce (matches mlx-serve pipeline order) + invalid arguments -> "{}".
+    {
+        const hermes_buried =
+            "<tool_call>\n{\"name\":\"edit_file\",\"arguments\":{\"edits\":[{\"oldText\":\"a\",\"newText\":\"b\",\"path\":\"src/x.zig\"}]}}\n</tool_call>";
+        const calls = (try qt.parseToolCallsFromContentAlloc(gpa, hermes_buried, tools_json, true)) orelse return error.TestUnexpectedResult;
+        defer qt.freeParsedToolCalls(gpa, calls);
+        try std.testing.expectEqual(@as(usize, 1), calls.len);
+        try std.testing.expectEqualStrings("edit_file", calls[0].name);
+        var args = try std.json.parseFromSlice(std.json.Value, gpa, calls[0].arguments, .{});
+        defer args.deinit();
+        try std.testing.expectEqualStrings("src/x.zig", args.value.object.get("path").?.string);
+        try std.testing.expect(args.value.object.get("edits").? == .array);
+        try std.testing.expectEqual(@as(usize, 1), args.value.object.get("edits").?.array.items.len);
+
+        // Invalid non-JSON arguments string falls back to "{}" (mlx-serve parse.zig:648-662).
+        const invalid_args = "<tool_call>\n{\"name\":\"get_weather\",\"arguments\":\"oops\"}\n</tool_call>";
+        const bad_calls = (try qt.parseToolCallsFromContentAlloc(gpa, invalid_args, tools_json, true)) orelse return error.TestUnexpectedResult;
+        defer qt.freeParsedToolCalls(gpa, bad_calls);
+        try std.testing.expectEqual(@as(usize, 1), bad_calls.len);
+        try std.testing.expectEqualStrings("get_weather", bad_calls[0].name);
+        try std.testing.expectEqualStrings("{}", bad_calls[0].arguments);
+    }
+
+    // 4b. JSON nesting depth guard (prevents std.json.Stringify panic past 256 levels):
+    //     128 total levels parse cleanly; 129 and 300 levels return null across all 4 dialects.
+    {
+        const makeNested = struct {
+            fn build(a: Allocator, depth: usize) ![]u8 {
+                var buf: std.ArrayList(u8) = .empty;
+                errdefer buf.deinit(a);
+                try buf.appendNTimes(a, '[', depth);
+                try buf.append(a, '1');
+                try buf.appendNTimes(a, ']', depth);
+                return buf.toOwnedSlice(a);
+            }
+        }.build;
+
+        // Outer `{` (1) + `arguments {` (2) + 126 `[` = 128 total depth -> accepted.
+        const ok126 = try makeNested(gpa, 126);
+        defer gpa.free(ok126);
+        const hermes_128 = try std.fmt.allocPrint(gpa, "<tool_call>{{\"name\":\"get_weather\",\"arguments\":{{\"city\":{s}}}}}</tool_call>", .{ok126});
+        defer gpa.free(hermes_128);
+        const ok_calls = (try qt.parseToolCallsFromContentAlloc(gpa, hermes_128, tools_json, true)) orelse return error.TestUnexpectedResult;
+        defer qt.freeParsedToolCalls(gpa, ok_calls);
+        try std.testing.expectEqual(@as(usize, 1), ok_calls.len);
+
+        // 127 `[` -> 129 total depth -> rejected (null, no panic).
+        const bad127 = try makeNested(gpa, 127);
+        defer gpa.free(bad127);
+        const hermes_129 = try std.fmt.allocPrint(gpa, "<tool_call>{{\"name\":\"get_weather\",\"arguments\":{{\"city\":{s}}}}}</tool_call>", .{bad127});
+        defer gpa.free(hermes_129);
+        try std.testing.expect((try qt.parseToolCallsFromContentAlloc(gpa, hermes_129, tools_json, true)) == null);
+
+        // 300 nested arrays across Qwen XML, Hermes JSON (object + string-encoded), Muse ATEM, and Inkling (object + string-encoded).
+        const deep300 = try makeNested(gpa, 300);
+        defer gpa.free(deep300);
+        const deep_cases = [_][]u8{
+            try std.fmt.allocPrint(gpa, "<tool_call>\n<function=edit_file>\n<parameter=edits>{s}</parameter>\n</function>\n</tool_call>", .{deep300}),
+            try std.fmt.allocPrint(gpa, "<tool_call>{{\"name\":\"edit_file\",\"arguments\":{{\"edits\":{s}}}}}</tool_call>", .{deep300}),
+            try std.fmt.allocPrint(gpa, "<tool_call>{{\"name\":\"edit_file\",\"arguments\":\"{{\\\"edits\\\":{s}}}\"}}</tool_call>", .{deep300}),
+            try std.fmt.allocPrint(gpa, "<|start|>assistant to=edit_file<|message|><atem:function_calls><atem:invoke name=\"edit_file\"><atem:parameter name=\"edits\">{s}</atem:parameter></atem:invoke></atem:function_calls><|eot|>", .{deep300}),
+            try std.fmt.allocPrint(gpa, "<|message_model|>edit_file<|content_invoke_tool_json|>{{\"name\":\"edit_file\",\"args\":{{\"edits\":{s}}}}}<|end_message|>", .{deep300}),
+            try std.fmt.allocPrint(gpa, "<|message_model|>edit_file<|content_invoke_tool_json|>{{\"name\":\"edit_file\",\"args\":\"{{\\\"edits\\\":{s}}}\"}}<|end_message|>", .{deep300}),
+        };
+        defer for (deep_cases) |c| gpa.free(c);
+        for (deep_cases) |c| {
+            try std.testing.expect((try qt.parseToolCallsFromContentAlloc(gpa, c, tools_json, true)) == null);
+        }
+    }
+
+    // 5. cleanNonToolTextAlloc strips Muse/Inkling channel & special tokens, preserves broken non-special tool markup.
+    {
+        const muse_plain = try qt.cleanNonToolTextAlloc(gpa, .muse, " to=self<|message|>plan<|eom|><|start|>assistant to=user<|message|>Hello!<|eot|>");
+        defer gpa.free(muse_plain);
+        try std.testing.expectEqualStrings("Hello!", muse_plain);
+
+        const ink_plain = try qt.cleanNonToolTextAlloc(gpa, .inkling, "<|message_model|><|content_thinking|>plan<|end_message|><|message_model|><|content_text|>Hi!<|end_message|>");
+        defer gpa.free(ink_plain);
+        try std.testing.expectEqualStrings("Hi!", ink_plain);
+
+        const ink_broken = try qt.cleanNonToolTextAlloc(gpa, .inkling, "<|message_model|>get_weather<|content_invoke_tool_json|>bad<|end_message|>");
+        defer gpa.free(ink_broken);
+        try std.testing.expectEqualStrings("get_weatherbad", ink_broken);
+
+        const qwen_broken = try qt.cleanNonToolTextAlloc(gpa, .qwen, "<tool_call>not json</tool_call>");
+        defer gpa.free(qwen_broken);
+        try std.testing.expectEqualStrings("<tool_call>not json</tool_call>", qwen_broken);
+    }
+
+    // 6. Streaming holdback bound: normal prose with `<`, `[`, `<toolkit>`, `[0]` never holds longer than opener length.
+    {
+        const prose = "a < b && arr[0] < c + <toolkit> done";
+        var scan: qt.ToolScan = .{};
+        var pending: std.ArrayList(u8) = .empty;
+        defer pending.deinit(gpa);
+        var max_held: usize = 0;
+        var emitted: std.ArrayList(u8) = .empty;
+        defer emitted.deinit(gpa);
+        for (prose) |b| {
+            try pending.append(gpa, b);
+            if (scan.holds(pending.items)) {
+                max_held = @max(max_held, pending.items.len);
+            } else {
+                try emitted.appendSlice(gpa, pending.items);
+                pending.clearRetainingCapacity();
+                scan.reset();
+            }
+        }
+        try emitted.appendSlice(gpa, pending.items);
+        try std.testing.expectEqualStrings(prose, emitted.items);
+        // Longest partial opener in prose is `<tool` (5 bytes, released on `k` in `<toolkit>`).
+        try std.testing.expect(max_held <= 5);
+        // `[` alone never holds.
+        var bracket_scan: qt.ToolScan = .{};
+        try std.testing.expect(!bracket_scan.holds("["));
+        try std.testing.expect(!bracket_scan.holds("[0]"));
+    }
 }
 
 test "quicktok (#1619): DecodeStream.flush and decodeTokenRawBytesAlloc on ByteLevel and SentencePiece" {

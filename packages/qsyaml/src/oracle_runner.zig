@@ -154,7 +154,7 @@ fn checkCase(
     const resp_bytes = try queryOracle(a, io, in_file, out_file, bytes);
     defer a.free(resp_bytes);
 
-    var parsed = try std.json.parseFromSlice(std.json.Value, a, resp_bytes, .{});
+    var parsed = try qsyaml.json.parseFromSlice(std.json.Value, a, resp_bytes, .{});
     defer parsed.deinit();
 
     const root_obj = parsed.value.object;

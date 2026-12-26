@@ -3,8 +3,8 @@
 
 const std = @import("std");
 const qs = @import("quicksilver");
-const test_operands = @import("qs_test_operands");
-const common = @import("common.zig");
+const test_operands = @import("qs_test_support").test_operands;
+const common = @import("qs_test_support").gpu_common;
 const requireNax = common.requireNax;
 const fusionBufSlot = common.fusionBufSlot;
 const fusionParamsSlot = common.fusionParamsSlot;
@@ -375,3 +375,242 @@ test "gpu: #667 quickgroup-fusion qs_fus__smoke_map_typed_smem_tidx 0-ULP vs CPU
     try case.finish();
 }
 
+var g_bundle_fc_metallib_buf: [131072]u8 = undefined;
+
+test "gpu: quickgroup-fusion fn_const_params specialization, fallback, cache isolation, and AOT metallib rt_jit=0" {
+    const kg_common = @import("quickgroup_common");
+    const kg_fusion = @import("quickgroup_fusion");
+    const fc_probe_metallib = @import("fc_probe_metallib");
+    const g = kg_fusion.graphs;
+
+    var ctx = qs.Context.initBackend(std.testing.allocator, .metal) catch |err| return common.handleMissingDevice(err);
+    defer ctx.deinit();
+
+    // 1. Assemble an opt-in fn_const_params KGDAG unit from `smoke_map_scaled` with ONLY
+    //    `total_elems` promoted to a Metal function constant (`scale` stays a runtime param).
+    const fc_root = comptime g.graph_smoke_map_scaled.single.withFnConstParams(&.{"total_elems"});
+    const fc_abi = comptime kg_fusion.params.deriveRootAbiLayout(fc_root, .metal);
+    const abi_body = try kg_fusion.codegen.emitRootHeaderBody(std.testing.allocator, fc_root, fc_abi, .fast_lossless, .metal);
+    defer std.testing.allocator.free(abi_body);
+    const dev_body = try kg_fusion.codegen.emitDeviceKernelBody(std.testing.allocator, fc_root, fc_abi, .fast_lossless, .metal);
+    defer std.testing.allocator.free(dev_body);
+    const msl_src = try kg_common.assemblePortableUnits(std.testing.allocator, &.{
+        .{ .name = "qs_kernel.h", .source = kg_common.QS_KERNEL_HEADER },
+        .{ .name = "smoke_map_scaled_fc_metal.hpp", .source = abi_body },
+        .{ .name = "fusion/map_core.qkh.hpp", .source = @embedFile("fusion_map_core_qkh") },
+        .{ .name = "fusion/smoke_bf16_hooks.qkh.hpp", .source = @embedFile("fusion_smoke_bf16_hooks_qkh") },
+        .{ .name = "smoke_map_scaled_fc_metal.qk.hpp", .source = dev_body },
+    });
+    defer std.testing.allocator.free(msl_src);
+
+    var fc_64: qs.FnConstants = .{};
+    try kg_fusion.params.putFnConst(fc_root, "total_elems", &fc_64, @as(u32, 64));
+    var fc_128: qs.FnConstants = .{};
+    try kg_fusion.params.putFnConst(fc_root, "total_elems", &fc_128, @as(u32, 128));
+
+    const pso_64 = try ctx.pipelines.getOrCompileFc(ctx.dev, msl_src, "qs_fus__smoke_map_scaled", .fast, &fc_64);
+    const pso_128 = try ctx.pipelines.getOrCompileFc(ctx.dev, msl_src, "qs_fus__smoke_map_scaled", .fast, &fc_128);
+    const pso_none = try ctx.pipelines.getOrCompileFc(ctx.dev, msl_src, "qs_fus__smoke_map_scaled", .fast, &.none);
+    try std.testing.expect(pso_64.raw != pso_128.raw);
+    try std.testing.expect(pso_64.raw != pso_none.raw);
+    try std.testing.expect(pso_128.raw != pso_none.raw);
+
+    // Core-headers-before-ABI-header assembly (used by downstream fusion generators) must
+    // also compile cleanly on Metal via `codegen.assembleMetalShader` without downstream
+    // `#undef QS_PARAM_REF` workarounds.
+    const msl_core_first = try kg_fusion.codegen.assembleMetalShader(std.testing.allocator, fc_abi, .{
+        .prefix = "",
+        .qs_kernel_h = kg_common.QS_KERNEL_HEADER,
+        .extra_headers = @embedFile("fusion_smoke_bf16_hooks_qkh"),
+        .core_headers = @embedFile("fusion_map_core_qkh"),
+        .abi_hdr = abi_body,
+        .dev_body = dev_body,
+    });
+    defer std.testing.allocator.free(msl_core_first);
+    const pso_cf_64 = try ctx.pipelines.getOrCompileFc(ctx.dev, msl_core_first, "qs_fus__smoke_map_scaled", .fast, &fc_64);
+    try std.testing.expect(pso_cf_64.has_fn_consts);
+
+    // Unknown function constant index must fail closed.
+    var fc_bad: qs.FnConstants = .{};
+    try fc_bad.putUint32(7, 42);
+    try std.testing.expectError(
+        qs.Error.PipelineCompileFailed,
+        ctx.pipelines.getOrCompileFc(ctx.dev, msl_src, "qs_fus__smoke_map_scaled", .fast, &fc_bad),
+    );
+
+    const n_max: usize = 128;
+    const scale: f32 = 2.0;
+    const sentinel: u16 = 0x5A5A;
+    var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x1695_FC01 });
+    defer case.deinit();
+
+    var x_host: [n_max]u16 = undefined;
+    for (&x_host, 0..) |*v, i| {
+        v.* = qs.f32ToBf16(@as(f32, @floatFromInt(i + 1)) * 0.25);
+    }
+    const sentinel_buf: [n_max]u16 = @splat(sentinel);
+    const x_op = try case.input("fc_x_in", .bfloat16, &.{@intCast(n_max)}, .{
+        .layout = .packed_no_contract,
+        .set = .{ .literal_u16 = &x_host },
+    });
+    const y_64_op = try case.inout("fc_y_64", .bfloat16, &.{@intCast(n_max)}, .{
+        .layout = .packed_no_contract,
+        .set = .{ .literal_u16 = &sentinel_buf },
+    });
+    const y_128_op = try case.inout("fc_y_128", .bfloat16, &.{@intCast(n_max)}, .{
+        .layout = .packed_no_contract,
+        .set = .{ .literal_u16 = &sentinel_buf },
+    });
+    const y_none_op = try case.inout("fc_y_none", .bfloat16, &.{@intCast(n_max)}, .{
+        .layout = .packed_no_contract,
+        .set = .{ .literal_u16 = &sentinel_buf },
+    });
+
+    const tt = qs.op_contract.mintTestTicket();
+    const slot_x = fusionBufSlot(fc_root, "x_in");
+    const slot_out = fusionBufSlot(fc_root, "out_buf");
+
+    // Host bind guard: if a token/element count (total_elems) is promoted to a function constant
+    // at load time (pso_64 -> 64), binding a request whose Params carries a different total_elems
+    // (128) MUST be refused with Error.FnConstParamMismatch instead of silently running on 64.
+    const p_64: g.SmokeMapScaledParams = .{ .total_elems = 64, .scale = scale };
+    const p_128: g.SmokeMapScaledParams = .{ .total_elems = 128, .scale = scale };
+    const p_96: g.SmokeMapScaledParams = .{ .total_elems = 96, .scale = scale };
+    const bundle_fc: qs.KernelBundle = .{
+        .fn_name_z = "qs_fus__smoke_map_scaled",
+        .msl_source = msl_src,
+        .math_mode = .fast,
+    };
+    const pso_b64 = try ctx.pipelines.getOrCompileBundleFc(ctx.dev, bundle_fc, &fc_64);
+    var fc_unprepared: qs.FnConstants = .{};
+    try kg_fusion.params.putFnConst(fc_root, "total_elems", &fc_unprepared, @as(u32, 32));
+    {
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        // 1a. Plain enc.bindPipeline MUST refuse specialized pso_64; mismatched M=128 against
+        //     pso_64 (compiled for M=64) MUST fail closed via bindSpecialized & requireAndBindSpecialized.
+        try std.testing.expectError(qs.Error.UnvalidatedDispatch, enc.bindPipeline(tt, pso_64));
+        try std.testing.expectError(
+            qs.Error.FnConstParamMismatch,
+            kg_fusion.params.bindSpecialized(fc_root, &enc, tt, pso_64, &p_128),
+        );
+        try std.testing.expectError(
+            qs.Error.FnConstParamMismatch,
+            kg_fusion.params.requireAndBindSpecialized(fc_root, ctx.dev, &ctx.pipelines, &enc, tt, bundle_fc, &fc_64, &p_128),
+        );
+        // 1b. Request-path requireAndBindSpecialized MUST refuse unprepared M=32 with zero compiles.
+        const rt_mark_req = ctx.dev.markRuntimeCompiles();
+        try std.testing.expectError(
+            qs.Error.PipelineNotPrepared,
+            kg_fusion.params.requireAndBindSpecialized(fc_root, ctx.dev, &ctx.pipelines, &enc, tt, bundle_fc, &fc_unprepared, &p_64),
+        );
+        try std.testing.expectEqual(@as(u64, 0), try ctx.dev.runtimeCompileCountForName(rt_mark_req, "qs_fus__smoke_map_scaled"));
+
+        // 1c. Matching M=64 via requireAndBindSpecialized succeeds and writes only elements 0..63.
+        const bound_b64 = try kg_fusion.params.requireAndBindSpecialized(fc_root, ctx.dev, &ctx.pipelines, &enc, tt, bundle_fc, &fc_64, &p_64);
+        try std.testing.expectEqual(pso_b64.raw, bound_b64.raw);
+        try enc.setTensorReadOnly(x_op.tensor, slot_x);
+        try enc.setTensor(y_64_op.tensor, slot_out);
+        try enc.launchThreadgroups(tt, .{ 2, 1, 1 }, .{ 64, 1, 1 });
+
+        // 1d. Matching M=128 via bindSpecialized succeeds.
+        try kg_fusion.params.bindSpecialized(fc_root, &enc, tt, pso_128, &p_128);
+        try enc.setTensorReadOnly(x_op.tensor, slot_x);
+        try enc.setTensor(y_128_op.tensor, slot_out);
+        try enc.launchThreadgroups(tt, .{ 2, 1, 1 }, .{ 64, 1, 1 });
+
+        // 1e. Unspecialized fallback (pso_none) accepts any runtime M=96 via bindSpecialized.
+        try kg_fusion.params.bindSpecialized(fc_root, &enc, tt, pso_none, &p_96);
+        try enc.setTensorReadOnly(x_op.tensor, slot_x);
+        try enc.setTensor(y_none_op.tensor, slot_out);
+        try enc.launchThreadgroups(tt, .{ 2, 1, 1 }, .{ 64, 1, 1 });
+        enc.end();
+        _ = try cb.commitAndWait();
+    }
+
+    var want_128: [n_max]u16 = undefined;
+    var want_64: [n_max]u16 = undefined;
+    var want_none: [n_max]u16 = undefined;
+    for (0..n_max) |i| {
+        const w = qs.f32ToBf16(qs.bf16ToF32(x_host[i]) * scale);
+        want_128[i] = w;
+        want_64[i] = if (i < 64) w else sentinel;
+        want_none[i] = if (i < 96) w else sentinel;
+    }
+    try y_128_op.expectEqual(u16, &want_128);
+    try y_64_op.expectEqual(u16, &want_64);
+    try y_none_op.expectEqual(u16, &want_none);
+
+    // 2. AOT prebuilt .metallib specialization via getOrCompileBundleFc with zero runtime JIT (rt_jit == 0).
+    if (comptime fc_probe_metallib.precompile_enabled and fc_probe_metallib.entries.len >= 1) {
+        const probe_bytes = fc_probe_metallib.entries[0].metallib;
+        try std.testing.expect(probe_bytes.len <= g_bundle_fc_metallib_buf.len);
+        @memcpy(g_bundle_fc_metallib_buf[0..probe_bytes.len], probe_bytes);
+        const owned = g_bundle_fc_metallib_buf[0..probe_bytes.len];
+        const fake_src = "// qs-aot-bundle-fc-test-unit\n";
+        const lv = ctx.dev.info.api_version;
+        const manifest = [_]qs.PrecompiledEntry{
+            qs.PrecompiledEntry.init(qs.metal_units.sourceSha256(fake_src), lv, .fast),
+        };
+        try ctx.dev.registerPrecompiledLibrary(owned, &manifest);
+
+        const bundle: qs.KernelBundle = .{
+            .fn_name_z = "fc_opt_k",
+            .msl_source = fake_src,
+            .math_mode = .fast,
+        };
+        var fc_a: qs.FnConstants = .{};
+        try fc_a.putUint32(5, 10);
+        var fc_b: qs.FnConstants = .{};
+        try fc_b.putUint32(5, 42);
+
+        const rt_mark = ctx.dev.markRuntimeCompiles();
+        const pa = try ctx.pipelines.getOrCompileBundleFc(ctx.dev, bundle, &fc_a);
+        const pb = try ctx.pipelines.getOrCompileBundleFc(ctx.dev, bundle, &fc_b);
+        const p0 = try ctx.pipelines.getOrCompileBundleFc(ctx.dev, bundle, &.none);
+        try std.testing.expectEqual(@as(u64, 0), try ctx.dev.runtimeCompileCountForName(rt_mark, "fc_opt_k"));
+        try std.testing.expect(pa.raw != pb.raw and pa.raw != p0.raw and pb.raw != p0.raw);
+        try std.testing.expectEqual(pa.raw, ctx.pipelines.findBundleFc(ctx.dev, bundle, &fc_a).?.raw);
+        try std.testing.expectEqual(pb.raw, ctx.pipelines.findBundleFc(ctx.dev, bundle, &fc_b).?.raw);
+
+        const out_n: usize = 16;
+        const out_sentinel: u32 = 0xDEAD_BEEF;
+        const out_init: [out_n]u32 = @splat(out_sentinel);
+        const out_a_op = try case.inout("fc_out_a", .uint32, &.{@intCast(out_n)}, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_u32 = &out_init },
+        });
+        const out_b_op = try case.inout("fc_out_b", .uint32, &.{@intCast(out_n)}, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_u32 = &out_init },
+        });
+        const out_0_op = try case.inout("fc_out_0", .uint32, &.{@intCast(out_n)}, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_u32 = &out_init },
+        });
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        try std.testing.expectError(qs.Error.UnvalidatedDispatch, enc.bindPipeline(tt, pa));
+        try enc.bindSpecializedPipeline(tt, pa, &fc_a);
+        try enc.setTensor(out_a_op.tensor, 0);
+        try enc.launchThreadgroups(tt, .{ 1, 1, 1 }, .{ 1, 1, 1 });
+        try enc.bindSpecializedPipeline(tt, pb, &fc_b);
+        try enc.setTensor(out_b_op.tensor, 0);
+        try enc.launchThreadgroups(tt, .{ 1, 1, 1 }, .{ 1, 1, 1 });
+        try enc.bindPipeline(tt, p0);
+        try enc.setTensor(out_0_op.tensor, 0);
+        try enc.launchThreadgroups(tt, .{ 1, 1, 1 }, .{ 1, 1, 1 });
+        enc.end();
+        _ = try cb.commitAndWait();
+        var want_a: [out_n]u32 = @splat(out_sentinel);
+        var want_b: [out_n]u32 = @splat(out_sentinel);
+        var want_0: [out_n]u32 = @splat(out_sentinel);
+        want_a[0] = 25;
+        want_b[0] = 57;
+        want_0[0] = 15;
+        try out_a_op.expectEqual(u32, &want_a);
+        try out_b_op.expectEqual(u32, &want_b);
+        try out_0_op.expectEqual(u32, &want_0);
+    }
+    try case.finish();
+}
