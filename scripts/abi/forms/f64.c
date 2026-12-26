@@ -882,6 +882,40 @@ static void f_f64_astype5_int_edge(const row *r) {
     release(a);
 }
 
+// 7 elements with out-of-range values at offsets 4, 5, 6 to distinguish NEON width 4 (8/16-bit) vs width 2 (32-bit).
+// FORM: f64_astype7_int_edge seeds=0 rank=1..1 param=dtype
+static void f_f64_astype7_int_edge(const row *r) {
+    note_input(r,MLX_FLOAT64);
+    const double vals[7]={1e10,-1e10,2147483648.0,(double)NAN,1e10,-1e10,2147483648.0};
+    mlx_array a=mlx_array_new_data(vals,(int[]){7},1,MLX_FLOAT64);
+    RUN(mlx_astype(&y,a,(mlx_dtype)r->param,cpu_s));
+    release(a);
+}
+
+// Broadcast 1-element f64 to (4,): contiguous with data_size=1 -> stock uses scalar cast for all 4 elements.
+// FORM: f64_astype_bcast_int_edge seeds=0 rank=1..1 param=dtype
+static void f_f64_astype_bcast_int_edge(const row *r) {
+    note_input(r,MLX_FLOAT64);
+    const double v[1]={1e10};
+    mlx_array a=mlx_array_new_data(v,(int[]){1},1,MLX_FLOAT64);
+    mlx_array b=mlx_array_new();
+    OK(mlx_broadcast_to(&b,a,(int[]){4},1,cpu_s));
+    RUN(mlx_astype(&y,b,(mlx_dtype)r->param,cpu_s));
+    release(b); release(a);
+}
+
+// Transposed (3,2) -> (2,3): col-contiguous with data_size=6; 1e10 at [2,0] is memory offset 4 (scalar tail for 8/16-bit, NEON for 32-bit).
+// FORM: f64_astype_transpose_int_edge seeds=0 rank=2..2 param=dtype
+static void f_f64_astype_transpose_int_edge(const row *r) {
+    note_input(r,MLX_FLOAT64);
+    const double vals[6]={0.0,1.0,2.0,3.0,1e10,-1e10};
+    mlx_array a=mlx_array_new_data(vals,(int[]){3,2},2,MLX_FLOAT64);
+    mlx_array at=mlx_array_new();
+    OK(mlx_transpose_axes(&at,a,(int[]){1,0},2,cpu_s));
+    RUN(mlx_astype(&y,at,(mlx_dtype)r->param,cpu_s));
+    release(at); release(a);
+}
+
 // FORM: f64_astype1_int_edge seeds=0 rank=1..1 param=dtype
 static void f_f64_astype1_int_edge(const row *r) {
     note_input(r,MLX_FLOAT64);

@@ -17543,7 +17543,7 @@ fn readScalarBitsAsDType(vb: *LogicalBox, target_dt: ext.DType) ext.Error!u64 {
     if (vb.meta().dtype == .float64) {
         const v: f64 = @bitCast(std.mem.readInt(u64, p[0..8], .little));
         var out_buf: [8]u8 = @splat(0);
-        writeElemFromF64(&out_buf, 0, target_dt, v, .scalar);
+        writeElemFromF64(&out_buf, 0, target_dt, v, stockIntCastMode(target_dt, false, 1, 0));
         return std.mem.readInt(u64, &out_buf, .little);
     }
     const src_dt = try toQsDType(vb.meta().dtype);
@@ -17886,8 +17886,9 @@ fn arangeScalars(dt: ext.DType, start: f64, step: f64) [2]u64 {
         // The integer kernels read the low bytes, so wrapping in 64 bits matches the
         // subtraction in the output dtype.
         else => blk: {
-            const s = stockIntCast(dt, start, .scalar);
-            break :blk .{ s, stockIntCast(dt, next, .scalar) -% s };
+            const mode = stockIntCastMode(dt, false, 1, 0);
+            const s = stockIntCast(dt, start, mode);
+            break :blk .{ s, stockIntCast(dt, next, mode) -% s };
         },
     };
 }
@@ -17918,6 +17919,23 @@ fn stockHostBf16(v: f32) u16 {
 ///   Converts in 64 bits (`i64` for signed/narrower, `u64` for `uint32`) and keeps low bytes.
 /// `int64` and `uint64` saturate in 64 bits in both modes.
 const StockIntCastMode = enum { scalar, neon_vector };
+
+/// Single owner of the `StockIntCastMode` decision (#1703).
+/// In stock MLX 0.33.0 (`mlx/backend/cpu/primitives.cpp` `AsType::eval_cpu` + `copy.cpp`
+/// `copy_vector`), contiguous inputs iterate `src.data_size()` elements in memory order, so NEON
+/// vectorization covers memory offsets `[0, (data_size / vec_width) * vec_width)` and the scalar
+/// tail covers offsets `>= vec_end`; non-contiguous (`copy_general`) and scalar (`copy_single`)
+/// paths are always `.scalar`.
+fn stockIntCastMode(dt: ext.DType, contiguous: bool, data_size: usize, mem_elem_offset: usize) StockIntCastMode {
+    if (!contiguous) return .scalar;
+    const vec_width: usize = switch (dt) {
+        .int32, .uint32 => 2,
+        .int8, .uint8, .int16, .uint16 => 4,
+        else => return .scalar,
+    };
+    const vec_end = (data_size / vec_width) * vec_width;
+    return if (mem_elem_offset < vec_end) .neon_vector else .scalar;
+}
 
 /// Single owner of stock MLX 0.33.0's arm64 host `double -> integer` cast (#1703).
 /// Returns the target bits in the low bytes of a `u64`.
@@ -18394,17 +18412,17 @@ pub fn mlx_astype(res: *mlx_array, a: mlx_array, dtype: mlx_dtype, s: mlx_stream
                 out.release();
                 return failOpErr("mlx_astype", err_val, &.{a});
             };
-            const vec_width: usize = if (ab.layout().flags.contiguous) switch (dt) {
-                .int32, .uint32 => 2,
-                .int8, .uint8, .int16, .uint16 => 4,
-                else => 0,
-            } else 0;
-            const vec_end: usize = if (vec_width > 0) (ab.meta().elemCount() / vec_width) * vec_width else 0;
+            const layout = ab.layout();
+            const base_addr = @intFromPtr(src_view.base);
             var it = src_view.iter();
             var i: usize = 0;
             while (it.next()) |p| : (i += 1) {
-                const mode: StockIntCastMode = if (i < vec_end) .neon_vector else .scalar;
-                writeElemFromF64(dst_ptr, i, dt, readElemAsF64(p, .float64), mode);
+                const p_addr = @intFromPtr(p);
+                const mem_off: usize = if (layout.flags.contiguous and p_addr >= base_addr)
+                    (p_addr - base_addr) / @sizeOf(f64)
+                else
+                    layout.data_size;
+                writeElemFromF64(dst_ptr, i, dt, readElemAsF64(p, .float64), stockIntCastMode(dt, layout.flags.contiguous, layout.data_size, mem_off));
             }
         }
         assignResult(res, out);
