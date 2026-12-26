@@ -81,7 +81,7 @@ The recipe fits if every value in `target` is equal to the value of the computer
 | `unified_memory` | `true` |
 | `required_features` | `[metal4, nax_int8]` |
 
-Rare fields are `device_id`, `shared_mem_kb`, `runtime_abi`, `driver_version` and `required_tags`. The backend folder already sets `endpoint`, so you can leave it out.
+Rare fields are `device_id`, `shared_mem_kb`, `runtime_abi`, `driver_version` and `required_tags`. A `target` can also have `endpoint`, the name of the backend. The backend folder already sets it, so leave it out.
 
 `required_features` lists what the GPU must support. Leave it out unless a setting needs a feature.
 
