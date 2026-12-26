@@ -125,6 +125,7 @@ pub const MemSample = struct {
     mlx_gb: f64 = 0,
     physical_gb: f64 = 0,
     file_gb: f64 = 0,
+    wired_gb: f64 = 0,
 
     pub fn fromStats(st: MemStats, pageouts0: f64) MemSample {
         const g = st.page_size / 1e9;
@@ -147,6 +148,7 @@ pub const MemSample = struct {
             .mlx_gb = st.gpu_in_use_bytes / 1e9,
             .physical_gb = (st.wired + st.active + st.inactive + st.compressor) * g,
             .file_gb = st.file_backed * g,
+            .wired_gb = st.wired * g,
         };
     }
 };

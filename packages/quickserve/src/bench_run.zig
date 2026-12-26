@@ -32,8 +32,11 @@ pub const COOL_MAX_WAIT_S: f64 = 900;
 pub const COOL_INTERVAL_S: f64 = 10;
 pub const GUARD_INTERVAL_MS: i64 = 2000;
 pub const MEM_INTERVAL_MS: i64 = 5000;
-pub const MEM_FREE_MIN_WARN_GB: f64 = 5.0;
-pub const MEM_TSV_HEADER = "time\tphase\tused_gb\ttarget_gb\tfree_gb\tinactive_gb\tcompressor_gb\tswap_gb\tpageouts\tmlx_gb\tphysical_gb\tfile_gb\n";
+pub const GIB_F64: f64 = 1073741824.0;
+pub const MEM_FREE_MIN_WARN_GIB: f64 = 5.0;
+pub const MLX_COLD_JUMP_WARN_GIB: f64 = 20.0;
+pub const MLX_PROMPT_DIP_WARN_GIB: f64 = 50.0;
+pub const MEM_TSV_HEADER = "time\tphase\tused_gb\ttarget_gb\tfree_gb\tinactive_gb\tcompressor_gb\tswap_gb\tpageouts\tmlx_gb\tphysical_gb\tfile_gb\twired_gb\n";
 
 /// run1's limits. Tests shorten them.
 pub const Timing = struct {
@@ -186,24 +189,63 @@ pub const MemPhase = enum(u8) {
     end = 3,
 };
 
+fn round3(v: f64) f64 {
+    return @round(v * 1000.0) / 1000.0;
+}
+
+fn gbToGib3(gb: f64) f64 {
+    return round3(gb * 1e9 / GIB_F64);
+}
+
 /// Summary of `memory.tsv` over the request (`prompt` and `decode` rows), matching the harness's `parse_run.py`.
 pub const MemSummary = struct {
     free_min_gb: ?f64 = null,
+    free_min_gib: ?f64 = null,
     pageouts: ?i64 = null,
     physical_max_gb: ?f64 = null,
+    physical_max_gib: ?f64 = null,
+    mlx_prompt_start_gb: ?f64 = null,
+    mlx_prompt_start_gib: ?f64 = null,
+    mlx_prompt_min_gb: ?f64 = null,
+    mlx_prompt_min_gib: ?f64 = null,
+    mlx_decode_max_gb: ?f64 = null,
+    mlx_decode_max_gib: ?f64 = null,
+    mlx_cold_jump_gb: ?f64 = null,
+    mlx_cold_jump_gib: ?f64 = null,
+    mlx_prompt_dip_gb: ?f64 = null,
+    mlx_prompt_dip_gib: ?f64 = null,
 
-    /// The harness's distrust rule (`abba_summary.py`): any pageouts or free RAM below 5 GB during the request.
-    pub fn distrusted(self: MemSummary) bool {
-        if (self.pageouts) |po| if (po > 0) return true;
-        if (self.free_min_gb) |fg| if (fg < MEM_FREE_MIN_WARN_GB) return true;
+    /// Free-RAM / pageout distrust rule (`abba_summary.py`): any nonzero pageouts or free RAM below 5 GiB during the request.
+    pub fn freeRamDistrusted(self: MemSummary) bool {
+        if (self.pageouts) |po| if (po != 0) return true;
+        const fmin = self.free_min_gib orelse self.free_min_gb;
+        if (fmin) |fg| if (fg < MEM_FREE_MIN_WARN_GIB) return true;
         return false;
+    }
+
+    /// Model-memory cold jump rule (`abba_summary.py`): GPU memory jumped >= 20 GiB during the prompt (weights not resident at load).
+    pub fn mlxColdJumpDistrusted(self: MemSummary) bool {
+        const jump = self.mlx_cold_jump_gib orelse self.mlx_cold_jump_gb;
+        return if (jump) |j| j >= MLX_COLD_JUMP_WARN_GIB else false;
+    }
+
+    /// Model-memory prompt dip rule (`abba_summary.py`): GPU memory dipped >= 50 GiB during the prompt (residency churn),
+    /// checked only when `mlxColdJumpDistrusted` does not fire (matching `abba_summary.py`'s `elif`).
+    pub fn mlxPromptDipDistrusted(self: MemSummary) bool {
+        if (self.mlxColdJumpDistrusted()) return false;
+        const dip = self.mlx_prompt_dip_gib orelse self.mlx_prompt_dip_gb;
+        return if (dip) |d| d >= MLX_PROMPT_DIP_WARN_GIB else false;
+    }
+
+    pub fn distrusted(self: MemSummary) bool {
+        return self.freeRamDistrusted() or self.mlxColdJumpDistrusted() or self.mlxPromptDipDistrusted();
     }
 };
 
 pub fn formatMemRow(buf: []u8, time_hms: []const u8, phase: MemPhase, s: bench_box.MemSample) ![]const u8 {
     return std.fmt.bufPrint(
         buf,
-        "{s}\t{s}\t{d:.3}\t\t{d:.3}\t{d:.3}\t{d:.3}\t{d:.3}\t{d}\t{d:.3}\t{d:.3}\t{d:.3}\n",
+        "{s}\t{s}\t{d:.3}\t\t{d:.3}\t{d:.3}\t{d:.3}\t{d:.3}\t{d}\t{d:.3}\t{d:.3}\t{d:.3}\t{d:.3}\n",
         .{
             time_hms,
             @tagName(phase),
@@ -216,12 +258,13 @@ pub fn formatMemRow(buf: []u8, time_hms: []const u8, phase: MemPhase, s: bench_b
             s.mlx_gb,
             s.physical_gb,
             s.file_gb,
+            s.wired_gb,
         },
     );
 }
 
-/// Parses `memory.tsv` over `prompt` and `decode` rows, matching `parse_run.py`'s `free_min_gb`, `pageouts`, and
-/// `physical_max_gb`.
+/// Parses `memory.tsv` over `prompt` and `decode` rows (after the last `warm` row, if any), matching `parse_run.py`'s
+/// `free_min_gb`/`free_min_gib`, `pageouts`, `physical_max_gb`/`physical_max_gib`, `mlx_cold_jump_*`, and `mlx_prompt_dip_*`.
 pub fn summarizeMemoryTsv(tsv: []const u8) MemSummary {
     var lines = std.mem.splitScalar(u8, tsv, '\n');
     const header_raw = lines.next() orelse return .{};
@@ -232,21 +275,31 @@ pub fn summarizeMemoryTsv(tsv: []const u8) MemSummary {
     var phase_col: ?usize = null;
     var free_col: ?usize = null;
     var pageouts_col: ?usize = null;
+    var mlx_col: ?usize = null;
     var physical_col: ?usize = null;
     var h_it = std.mem.splitScalar(u8, header, '\t');
     while (h_it.next()) |col| : (n_cols += 1) {
         if (std.mem.eql(u8, col, "phase")) phase_col = n_cols;
         if (std.mem.eql(u8, col, "free_gb")) free_col = n_cols;
         if (std.mem.eql(u8, col, "pageouts")) pageouts_col = n_cols;
+        if (std.mem.eql(u8, col, "mlx_gb")) mlx_col = n_cols;
         if (std.mem.eql(u8, col, "physical_gb")) physical_col = n_cols;
     }
     const p_idx = phase_col orelse return .{};
     const f_idx = free_col orelse return .{};
     const po_idx = pageouts_col orelse return .{};
 
-    var out: MemSummary = .{};
     var fields: [16][]const u8 = undefined;
     if (n_cols == 0 or n_cols > fields.len) return .{};
+
+    var out: MemSummary = .{};
+    var p_count: usize = 0;
+    var p_start: f64 = 0;
+    var p_min: f64 = 0;
+    var p_max: f64 = 0;
+    var d_count: usize = 0;
+    var d_max_decode: f64 = 0;
+    var mlx_bad = false;
 
     while (lines.next()) |raw| {
         const line = std.mem.trimEnd(u8, raw, "\r");
@@ -260,7 +313,17 @@ pub fn summarizeMemoryTsv(tsv: []const u8) MemSummary {
         }
         if (c != n_cols) continue;
         const ph = fields[p_idx];
-        if (!std.mem.eql(u8, ph, "prompt") and !std.mem.eql(u8, ph, "decode")) continue;
+        if (std.mem.eql(u8, ph, "warm")) {
+            // Matching parse_run.py: only rows after the last `warm` row count for the measured request.
+            out = .{};
+            p_count = 0;
+            d_count = 0;
+            mlx_bad = false;
+            continue;
+        }
+        const is_prompt = std.mem.eql(u8, ph, "prompt");
+        const is_decode = std.mem.eql(u8, ph, "decode");
+        if (!is_prompt and !is_decode) continue;
         const fg = std.fmt.parseFloat(f64, fields[f_idx]) catch continue;
         const po = std.fmt.parseInt(i64, fields[po_idx], 10) catch continue;
         out.free_min_gb = if (out.free_min_gb) |cur| @min(cur, fg) else fg;
@@ -270,6 +333,48 @@ pub fn summarizeMemoryTsv(tsv: []const u8) MemSummary {
                 out.physical_max_gb = if (out.physical_max_gb) |cur| @max(cur, pg) else pg;
             }
         }
+        if (mlx_col) |m_idx| {
+            const raw_m = fields[m_idx];
+            if (raw_m.len > 0 and !mlx_bad) {
+                if (std.fmt.parseFloat(f64, raw_m)) |mv| {
+                    if (std.math.isFinite(mv)) {
+                        if (is_prompt) {
+                            if (p_count == 0) {
+                                p_start = mv;
+                                p_min = mv;
+                                p_max = mv;
+                            } else {
+                                p_min = @min(p_min, mv);
+                                p_max = @max(p_max, mv);
+                            }
+                            p_count += 1;
+                        } else {
+                            d_max_decode = if (d_count == 0) mv else @max(d_max_decode, mv);
+                            d_count += 1;
+                        }
+                    }
+                } else |_| {
+                    mlx_bad = true;
+                }
+            }
+        }
+    }
+    if (out.free_min_gb) |fg| out.free_min_gib = gbToGib3(fg);
+    if (out.physical_max_gb) |pg| out.physical_max_gib = gbToGib3(pg);
+    if (!mlx_bad and p_count > 0 and (d_count > 0 or p_count >= 2)) {
+        const d_max = if (d_count > 0) d_max_decode else p_max;
+        const jump_gb = round3(d_max - p_start);
+        const dip_gb = round3(d_max - p_min);
+        out.mlx_prompt_start_gb = p_start;
+        out.mlx_prompt_start_gib = gbToGib3(p_start);
+        out.mlx_prompt_min_gb = p_min;
+        out.mlx_prompt_min_gib = gbToGib3(p_min);
+        out.mlx_decode_max_gb = d_max;
+        out.mlx_decode_max_gib = gbToGib3(d_max);
+        out.mlx_cold_jump_gb = jump_gb;
+        out.mlx_cold_jump_gib = gbToGib3(jump_gb);
+        out.mlx_prompt_dip_gb = dip_gb;
+        out.mlx_prompt_dip_gib = gbToGib3(dip_gb);
     }
     return out;
 }
@@ -577,7 +682,10 @@ pub fn runOne(io: std.Io, gpa: Allocator, spec: RunSpec, progress: anytype) !Run
         const m = try gpa.create(MemSampler);
         m.* = .{ .io = io, .gpa = gpa, .sink = sink, .phase = &mem_phase, .interval_ms = t.mem_interval_ms };
         run.mem = m;
-        run.mem_thread = std.Thread.spawn(.{}, MemSampler.run, .{m}) catch null;
+        run.mem_thread = std.Thread.spawn(.{}, MemSampler.run, .{m}) catch |err| {
+            out.stop = try fail(gpa, "the memory timeline sampler could not start ({s})", .{@errorName(err)});
+            return finishRun(io, gpa, &run, t, out);
+        };
     }
     if (spec.guard_gib) |limit| {
         const g = try gpa.create(Guard);

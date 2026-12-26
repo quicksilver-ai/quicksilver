@@ -360,30 +360,98 @@ test "bench memory timeline: swapusage, vm_stat, ioreg parsing, formulas, TSV fo
     try std.testing.expectApproxEqAbs(@as(f64, 38.5), s.mlx_gb, 1e-9);
     try std.testing.expectApproxEqAbs((300000.0 + 500000.0 + 250000.0 + 100000.0) * g, s.physical_gb, 1e-9);
     try std.testing.expectApproxEqAbs(400000.0 * g, s.file_gb, 1e-9);
+    try std.testing.expectApproxEqAbs(300000.0 * g, s.wired_gb, 1e-9);
 
-    // Row format matches run1.py's 12-column TSV (target_gb stays empty).
+    // Row format matches run1.py's 13-column TSV (target_gb stays empty, wired_gb last).
     var row_buf: [256]u8 = undefined;
     const row = try br.formatMemRow(&row_buf, "12:34:56", .decode, s);
     try std.testing.expect(std.mem.startsWith(u8, row, "12:34:56\tdecode\t"));
     try std.testing.expect(std.mem.indexOf(u8, row, "\t\t") != null);
+    var col_count: usize = 0;
+    var cit = std.mem.splitScalar(u8, std.mem.trimEnd(u8, row, "\n"), '\t');
+    while (cit.next()) |_| col_count += 1;
+    try std.testing.expectEqual(@as(usize, 13), col_count);
 
     // summarizeMemoryTsv: considers only prompt and decode rows (ignores load and end), matching parse_run.py.
     const tsv = br.MEM_TSV_HEADER ++
-        "00:00:00\tload\t10.000\t\t1.000\t1.000\t0.100\t0.000\t9\t0.000\t99.000\t2.000\n" ++
-        "00:00:05\tprompt\t40.000\t\t12.500\t1.000\t0.100\t0.000\t0\t36.000\t45.250\t2.000\n" ++
-        "00:00:10\tdecode\t42.000\t\t8.250\t1.000\t0.100\t0.000\t0\t37.000\t47.750\t2.000\n" ++
-        "00:00:15\tend\t5.000\t\t0.500\t1.000\t0.100\t0.000\t4\t0.000\t120.000\t2.000\n";
+        "00:00:00\tload\t10.000\t\t1.000\t1.000\t0.100\t0.000\t9\t0.000\t99.000\t2.000\t5.000\n" ++
+        "00:00:05\tprompt\t40.000\t\t12.500\t1.000\t0.100\t0.000\t0\t36.000\t45.250\t2.000\t35.000\n" ++
+        "00:00:10\tdecode\t42.000\t\t8.250\t1.000\t0.100\t0.000\t0\t37.000\t47.750\t2.000\t36.000\n" ++
+        "00:00:15\tend\t5.000\t\t0.500\t1.000\t0.100\t0.000\t4\t0.000\t120.000\t2.000\t5.000\n";
     const clean = br.summarizeMemoryTsv(tsv);
     try std.testing.expectApproxEqAbs(@as(f64, 8.25), clean.free_min_gb.?, 1e-9);
+    try std.testing.expectApproxEqAbs(@as(f64, 7.683), clean.free_min_gib.?, 1e-3);
     try std.testing.expectEqual(@as(?i64, 0), clean.pageouts);
     try std.testing.expectApproxEqAbs(@as(f64, 47.75), clean.physical_max_gb.?, 1e-9);
+    try std.testing.expectApproxEqAbs(@as(f64, 44.471), clean.physical_max_gib.?, 1e-3);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.931), clean.mlx_cold_jump_gib.?, 1e-3);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.931), clean.mlx_prompt_dip_gib.?, 1e-3);
     try std.testing.expect(!clean.distrusted());
 
-    // Distrust rules: free_min_gb < 5 GB or pageouts != 0 during prompt/decode.
-    try std.testing.expect((br.MemSummary{ .free_min_gb = 4.999, .pageouts = 0, .physical_max_gb = 40.0 }).distrusted());
-    try std.testing.expect((br.MemSummary{ .free_min_gb = 50.0, .pageouts = 1, .physical_max_gb = 40.0 }).distrusted());
-    try std.testing.expect(!(br.MemSummary{ .free_min_gb = 5.0, .pageouts = 0, .physical_max_gb = 40.0 }).distrusted());
+    // Free-RAM GiB boundary & nonzero pageouts (matching abba_summary.py: free_min_gib < 5 or pageouts != 0):
+    // 5.2 GB = 4.843 GiB (< 5 GiB -> distrusted), 5.0 GB = 4.657 GiB (distrusted), 5.5 GB = 5.122 GiB (clean).
+    const tsv_52 = br.MEM_TSV_HEADER ++ "00:00:05\tprompt\t40.000\t\t5.200\t1.000\t0.100\t0.000\t0\t36.000\t45.000\t2.000\t35.000\n";
+    const s52 = br.summarizeMemoryTsv(tsv_52);
+    try std.testing.expect(s52.free_min_gib.? < 5.0);
+    try std.testing.expect(s52.freeRamDistrusted());
+    try std.testing.expect(s52.distrusted());
+
+    const tsv_50 = br.MEM_TSV_HEADER ++ "00:00:05\tprompt\t40.000\t\t5.000\t1.000\t0.100\t0.000\t0\t36.000\t45.000\t2.000\t35.000\n";
+    const s50 = br.summarizeMemoryTsv(tsv_50);
+    try std.testing.expect(s50.freeRamDistrusted());
+
+    const tsv_55 = br.MEM_TSV_HEADER ++ "00:00:05\tprompt\t40.000\t\t5.500\t1.000\t0.100\t0.000\t0\t36.000\t45.000\t2.000\t35.000\n";
+    const s55 = br.summarizeMemoryTsv(tsv_55);
+    try std.testing.expect(s55.free_min_gib.? > 5.0);
+    try std.testing.expect(!s55.freeRamDistrusted());
+    try std.testing.expect(!s55.distrusted());
+    // Single prompt row with no decode rows: model-memory jump/dip do not apply.
+    try std.testing.expect(s55.mlx_cold_jump_gib == null);
+    try std.testing.expect(s55.mlx_prompt_dip_gib == null);
+
+    // Nonzero pageouts (positive or negative from a failed vm_stat read) -> distrusted.
+    try std.testing.expect((br.MemSummary{ .free_min_gib = 50.0, .pageouts = 1 }).freeRamDistrusted());
+    try std.testing.expect((br.MemSummary{ .free_min_gib = 50.0, .pageouts = -3 }).freeRamDistrusted());
     try std.testing.expect(!(br.MemSummary{}).distrusted());
+
+    // Model-memory cold jump >= 20 GiB ("weights not resident at load").
+    const tsv_jump = br.MEM_TSV_HEADER ++
+        "00:00:05\tprompt\t12.000\t\t50.000\t1.000\t0.100\t0.000\t0\t10.000\t20.000\t2.000\t10.000\n" ++
+        "00:00:10\tdecode\t42.000\t\t40.000\t1.000\t0.100\t0.000\t0\t35.000\t45.000\t2.000\t35.000\n";
+    const s_jump = br.summarizeMemoryTsv(tsv_jump);
+    try std.testing.expect(s_jump.mlx_cold_jump_gib.? >= 20.0);
+    try std.testing.expect(s_jump.mlxColdJumpDistrusted());
+    try std.testing.expect(!s_jump.mlxPromptDipDistrusted());
+    try std.testing.expect(s_jump.distrusted());
+
+    // Model-memory prompt dip >= 50 GiB without >= 20 GiB cold jump ("residency churn").
+    const tsv_dip = br.MEM_TSV_HEADER ++
+        "00:00:05\tprompt\t110.000\t\t50.000\t1.000\t0.100\t0.000\t0\t100.000\t120.000\t2.000\t100.000\n" ++
+        "00:00:10\tprompt\t50.000\t\t50.000\t1.000\t0.100\t0.000\t0\t40.000\t60.000\t2.000\t40.000\n" ++
+        "00:00:15\tdecode\t115.000\t\t50.000\t1.000\t0.100\t0.000\t0\t105.000\t125.000\t2.000\t105.000\n";
+    const s_dip = br.summarizeMemoryTsv(tsv_dip);
+    try std.testing.expect(!s_dip.mlxColdJumpDistrusted());
+    try std.testing.expect(s_dip.mlx_prompt_dip_gib.? >= 50.0);
+    try std.testing.expect(s_dip.mlxPromptDipDistrusted());
+    try std.testing.expect(s_dip.distrusted());
+
+    // Prompt rows only (len >= 2, no decode rows): uses max(p_vals) as d_max.
+    const tsv_ponly = br.MEM_TSV_HEADER ++
+        "00:00:05\tprompt\t12.000\t\t50.000\t1.000\t0.100\t0.000\t0\t10.000\t20.000\t2.000\t10.000\n" ++
+        "00:00:10\tprompt\t42.000\t\t50.000\t1.000\t0.100\t0.000\t0\t40.000\t45.000\t2.000\t35.000\n";
+    const s_ponly = br.summarizeMemoryTsv(tsv_ponly);
+    try std.testing.expectApproxEqAbs(@as(f64, 40.0), s_ponly.mlx_decode_max_gb.?, 1e-9);
+    try std.testing.expect(s_ponly.mlxColdJumpDistrusted());
+
+    // Decode rows only (no prompt rows): model-memory jump/dip do not apply.
+    const tsv_donly = br.MEM_TSV_HEADER ++
+        "00:00:05\tdecode\t42.000\t\t50.000\t1.000\t0.100\t0.000\t0\t35.000\t45.000\t2.000\t35.000\n" ++
+        "00:00:10\tdecode\t42.000\t\t50.000\t1.000\t0.100\t0.000\t0\t80.000\t85.000\t2.000\t80.000\n";
+    const s_donly = br.summarizeMemoryTsv(tsv_donly);
+    try std.testing.expect(s_donly.mlx_cold_jump_gib == null);
+    try std.testing.expect(s_donly.mlx_prompt_dip_gib == null);
+    try std.testing.expect(!s_donly.distrusted());
+
     for (qs.bench.NOT_PORTED) |np| {
         try std.testing.expect(!std.mem.startsWith(u8, np, "MEM:"));
     }

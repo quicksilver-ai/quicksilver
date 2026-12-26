@@ -768,18 +768,43 @@ fn report(gpa: Allocator, cell: *Cell, workloads: *const WorkloadSet, opts: Opti
         if (r.n > 0 and r.m != null) present += 1;
         if (r.n > 0 and r.m != null and r.invalid == null) valid += 1;
         if (r.invalid) |why| try whys.append(gpa, try std.fmt.allocPrint(gpa, "{s} ({s}): not valid: {s}", .{ r.tag, workloads.items[r.prompt].prompt_id, why }));
-        if (r.n > 0 and r.mem.distrusted()) {
-            if (r.mem.free_min_gb) |fg| {
+        if (r.n > 0) {
+            if (r.mem.freeRamDistrusted()) {
+                if (r.mem.free_min_gib orelse r.mem.free_min_gb) |fg| {
+                    const unit: []const u8 = if (r.mem.free_min_gib != null) "GiB" else "GB";
+                    try flags.append(gpa, try std.fmt.allocPrint(
+                        gpa,
+                        "{s}: the box's free RAM went down to {d:.3} {s} ({d} pageouts) during the request: other memory on the box; distrust this run",
+                        .{ r.tag, fg, unit, r.mem.pageouts orelse 0 },
+                    ));
+                } else {
+                    try flags.append(gpa, try std.fmt.allocPrint(
+                        gpa,
+                        "{s}: {d} pageouts during the request: other memory on the box; distrust this run",
+                        .{ r.tag, r.mem.pageouts orelse 0 },
+                    ));
+                }
+            }
+            if (r.mem.mlxColdJumpDistrusted()) {
+                const use_gib = r.mem.mlx_cold_jump_gib != null;
+                const unit: []const u8 = if (use_gib) "GiB" else "GB";
+                const p_start = (if (use_gib) r.mem.mlx_prompt_start_gib else r.mem.mlx_prompt_start_gb) orelse 0;
+                const d_max = (if (use_gib) r.mem.mlx_decode_max_gib else r.mem.mlx_decode_max_gb) orelse 0;
+                const jump = (if (use_gib) r.mem.mlx_cold_jump_gib else r.mem.mlx_cold_jump_gb) orelse 0;
                 try flags.append(gpa, try std.fmt.allocPrint(
                     gpa,
-                    "{s}: the box's free RAM went down to {d:.3} GB ({d} pageouts) during the request: other memory on the box; distrust this run",
-                    .{ r.tag, fg, r.mem.pageouts orelse 0 },
+                    "{s}: model GPU memory jumped from {d:.3} to {d:.3} {s} (+{d:.3} {s}) during the prompt: weights not resident at load; distrust this run",
+                    .{ r.tag, p_start, d_max, unit, jump, unit },
                 ));
-            } else {
+            } else if (r.mem.mlxPromptDipDistrusted()) {
+                const use_gib = r.mem.mlx_prompt_dip_gib != null;
+                const unit: []const u8 = if (use_gib) "GiB" else "GB";
+                const p_min = (if (use_gib) r.mem.mlx_prompt_min_gib else r.mem.mlx_prompt_min_gb) orelse 0;
+                const d_max = (if (use_gib) r.mem.mlx_decode_max_gib else r.mem.mlx_decode_max_gb) orelse 0;
                 try flags.append(gpa, try std.fmt.allocPrint(
                     gpa,
-                    "{s}: {d} pageouts during the request: other memory on the box; distrust this run",
-                    .{ r.tag, r.mem.pageouts orelse 0 },
+                    "{s}: model GPU memory dipped to {d:.3} {s} (vs {d:.3} {s} in decode) during the prompt: residency churn; distrust this run",
+                    .{ r.tag, p_min, unit, d_max, unit },
                 ));
             }
         }
@@ -816,18 +841,18 @@ fn report(gpa: Allocator, cell: *Cell, workloads: *const WorkloadSet, opts: Opti
     const verdict: []const u8 = if (whys.items.len == 0) "ran" else "incomplete";
 
     // stdout
-    w.writeAll("\nRuns:\n| Run | Prompt | Valid | Cool gate | Prefill tok/s | Decode tok/s | TTFT (s) | Wall time (s) | Spec-decode hit rate (%) | Peak memory (GiB) | Free min (GB) | Pageouts | Physical max (GB) | text_sha256 |\n|---|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|\n") catch return error.WriteFailed;
+    w.writeAll("\nRuns:\n| Run | Prompt | Valid | Cool gate | Prefill tok/s | Decode tok/s | TTFT (s) | Wall time (s) | Spec-decode hit rate (%) | Peak memory (GiB) | Free min (GiB) | Pageouts | Physical max (GiB) | text_sha256 |\n|---|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|\n") catch return error.WriteFailed;
     for (cell.runs.items) |r| {
         if (r.n == 0) continue;
         const m = r.m orelse continue;
         w.print("| {d} | {s} | {s} | {s} | ", .{ r.n, workloads.items[r.prompt].prompt_id, if (r.invalid == null) "yes" else "no", coolName(r.cool) }) catch return error.WriteFailed;
         writeCols(w, columnsOf(m)) catch return error.WriteFailed;
         w.writeAll(" | ") catch return error.WriteFailed;
-        writeOpt(w, r.mem.free_min_gb, "{d:.2}") catch return error.WriteFailed;
+        writeOpt(w, r.mem.free_min_gib orelse r.mem.free_min_gb, "{d:.2}") catch return error.WriteFailed;
         w.writeAll(" | ") catch return error.WriteFailed;
         if (r.mem.pageouts) |po| w.print("{d}", .{po}) catch return error.WriteFailed else w.writeByte('-') catch return error.WriteFailed;
         w.writeAll(" | ") catch return error.WriteFailed;
-        writeOpt(w, r.mem.physical_max_gb, "{d:.2}") catch return error.WriteFailed;
+        writeOpt(w, r.mem.physical_max_gib orelse r.mem.physical_max_gb, "{d:.2}") catch return error.WriteFailed;
         w.print(" | {s} |\n", .{m.result.text_sha256[0..16]}) catch return error.WriteFailed;
     }
     w.print("\nPer prompt (the mean of its {d} runs) and the average of {d}:\n| Prompt | Prefill tok/s | Decode tok/s | TTFT (s) | Wall time (s) | Spec-decode hit rate (%) | Peak memory (GiB) | Texts |\n|---|---:|---:|---:|---:|---:|---:|---|\n", .{ MEASURED_PER_PROMPT, prompt_cols.items.len }) catch return error.WriteFailed;
@@ -938,8 +963,22 @@ fn appendRunJson(gpa: Allocator, j: *std.ArrayList(u8), item: WorkloadItem, r: R
     } else try j.appendSlice(gpa, ",\"cool\":null");
     try j.append(gpa, ',');
     try appendOptJson(gpa, j, "free_min_gb", r.mem.free_min_gb);
+    try j.append(gpa, ',');
+    try appendOptJson(gpa, j, "free_min_gib", r.mem.free_min_gib);
     try j.print(gpa, ",\"pageouts\":{?d},", .{r.mem.pageouts});
     try appendOptJson(gpa, j, "physical_max_gb", r.mem.physical_max_gb);
+    try j.append(gpa, ',');
+    try appendOptJson(gpa, j, "physical_max_gib", r.mem.physical_max_gib);
+    try j.append(gpa, ',');
+    try appendOptJson(gpa, j, "mlx_prompt_start_gib", r.mem.mlx_prompt_start_gib);
+    try j.append(gpa, ',');
+    try appendOptJson(gpa, j, "mlx_prompt_min_gib", r.mem.mlx_prompt_min_gib);
+    try j.append(gpa, ',');
+    try appendOptJson(gpa, j, "mlx_decode_max_gib", r.mem.mlx_decode_max_gib);
+    try j.append(gpa, ',');
+    try appendOptJson(gpa, j, "mlx_cold_jump_gib", r.mem.mlx_cold_jump_gib);
+    try j.append(gpa, ',');
+    try appendOptJson(gpa, j, "mlx_prompt_dip_gib", r.mem.mlx_prompt_dip_gib);
     if (r.m) |m| {
         try j.print(gpa, ",\"load_s\":{d},\"prompt_tokens\":{?d},\"completion_tokens\":{d},\"text_sha256\":\"{s}\",\"spec_mode\":{f},\"rounds\":{?d},\"drafted\":{?d},\"accepted\":{?d},\"peak_bytes\":{?d},\"thinking\":{?},\"render_key\":{f},\"columns\":", .{
             m.load_s,                         m.result.prompt_tokens, m.result.completion_tokens,          m.result.text_sha256[0..],
