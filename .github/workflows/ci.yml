@@ -770,6 +770,7 @@ jobs:
           scripts/ci/run-test scripts/test-build-dir-watch.sh
           zig build zigcheck -Dprecompile-metal=false
           zig build qsenv-test -Dprecompile-metal=false   # also scripts/check-env-names.py: every variable name in scripts, bindings and workflows is registered
+          zig build qpk-short-names-scan -Dprecompile-metal=false   # qpk paranoid scan on every package in packages/quickpack/src/short_names.zig (#1783)
 
       - name: Verify gate-runner receipts
         run: python3 scripts/check-gate-runners.py --verify-receipts "$QS_GATE_RECEIPT_FILE" --runner ci:ci.yml:static-checks-linux --event "${{ github.event_name }}"

@@ -1,0 +1,188 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Runs the `qpk` paranoid security scanner (`scanner.scanPath(..., .package)`) over every
+//! package directory referenced in `short_names.TABLE` (#1783).
+//!
+//! Single owner: reads the package list directly from `short_names.TABLE` (no second list)
+//! and invokes the same `.package`-mode scan that `qpk add` / `qpk install` enforces.
+
+const std = @import("std");
+const qsgate = @import("qsgate");
+const short_names = @import("short_names.zig");
+const scanner = @import("scanner.zig");
+const Allocator = std.mem.Allocator;
+
+pub const ScanSummary = struct {
+    short_names_checked: usize = 0,
+    unique_packages_scanned: usize = 0,
+    files_scanned: usize = 0,
+    high_findings: usize = 0,
+    failed_packages: usize = 0,
+};
+
+pub const ScanShortNamesError = error{
+    EmptyShortNamesTable,
+    InvalidShortNameSubdir,
+    ShortNameScanFailed,
+    OutOfMemory,
+};
+
+fn isSafeRelativeSubdir(subdir: []const u8) bool {
+    if (subdir.len == 0 or subdir[0] == '/') return false;
+    var it = std.mem.splitScalar(u8, subdir, '/');
+    while (it.next()) |seg| {
+        if (seg.len == 0 or std.mem.eql(u8, seg, ".") or std.mem.eql(u8, seg, "..")) return false;
+    }
+    return true;
+}
+
+/// Scans every unique `entry.subdir` in `entries` under `repo_root` with `scanner.scanPath(..., .package)`.
+/// Fails closed if `entries` is empty, any `subdir` is invalid/unreadable, or any package has HIGH findings.
+pub fn scanEntries(allocator: Allocator, repo_root: []const u8, entries: []const short_names.Entry) ScanShortNamesError!ScanSummary {
+    if (entries.len == 0) return ScanShortNamesError.EmptyShortNamesTable;
+    var summary: ScanSummary = .{};
+    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    defer seen.deinit(allocator);
+
+    for (entries) |entry| {
+        summary.short_names_checked += 1;
+        if (!isSafeRelativeSubdir(entry.subdir)) {
+            std.debug.print(
+                "qpk-short-names-scan: invalid subdir '{s}' for short name '{s}'\n",
+                .{ entry.subdir, entry.short_name },
+            );
+            return ScanShortNamesError.InvalidShortNameSubdir;
+        }
+        const gop = try seen.getOrPut(allocator, entry.subdir);
+        if (gop.found_existing) continue;
+
+        summary.unique_packages_scanned += 1;
+        const target_path = if (std.mem.eql(u8, repo_root, ".") or std.mem.eql(u8, repo_root, "./."))
+            try allocator.dupe(u8, entry.subdir)
+        else
+            try std.fs.path.join(allocator, &.{ repo_root, entry.subdir });
+        defer allocator.free(target_path);
+
+        var rep = scanner.scanPath(allocator, target_path, .package) catch |err| switch (err) {
+            error.OutOfMemory => return ScanShortNamesError.OutOfMemory,
+            else => {
+                std.debug.print(
+                    "qpk-short-names-scan: failed to scan '{s}' ({s}) at '{s}': {s}\n",
+                    .{ entry.short_name, entry.package_name, target_path, @errorName(err) },
+                );
+                return ScanShortNamesError.ShortNameScanFailed;
+            },
+        };
+        defer rep.deinit();
+
+        summary.files_scanned += rep.files_scanned;
+        if (rep.high_count > 0) {
+            summary.failed_packages += 1;
+            summary.high_findings += rep.high_count;
+            for (rep.findings.items) |f| {
+                if (f.severity != .high) continue;
+                if (f.line > 0) {
+                    std.debug.print("qpk-short-names-scan: [HIGH] {s}:{d} ({s}): {s}\n", .{ f.path, f.line, f.rule, f.detail });
+                } else {
+                    std.debug.print("qpk-short-names-scan: [HIGH] {s} ({s}): {s}\n", .{ f.path, f.rule, f.detail });
+                }
+            }
+            std.debug.print(
+                "qpk-short-names-scan: paranoid security scan blocked '{s}' ({s}, {d} HIGH finding(s))\n",
+                .{ entry.package_name, entry.subdir, rep.high_count },
+            );
+        }
+    }
+
+    if (summary.failed_packages > 0 or summary.high_findings > 0) {
+        return ScanShortNamesError.ShortNameScanFailed;
+    }
+    return summary;
+}
+
+pub fn main(init: std.process.Init) !void {
+    const summary = try scanEntries(init.gpa, ".", &short_names.TABLE);
+    std.debug.print(
+        "qpk-short-names-scan: PASS ({d} packages from {d} short names, {d} files scanned, 0 HIGH findings)\n",
+        .{ summary.unique_packages_scanned, summary.short_names_checked, summary.files_scanned },
+    );
+}
+
+test "error-path: scanEntries" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+
+    // 1. Empty table fails closed.
+    try std.testing.expectError(
+        ScanShortNamesError.EmptyShortNamesTable,
+        scanEntries(a, ".", &.{}),
+    );
+
+    // 2. Invalid / escaping subdirs fail closed.
+    const bad_subdirs = [_][]const u8{ "", "/etc", "../outside", "packages/../quickserve", "packages/./quickserve" };
+    for (bad_subdirs) |bad| {
+        const bad_entries = [_]short_names.Entry{.{
+            .short_name = "bad",
+            .package_name = "bad",
+            .subdir = bad,
+            .kind = .lib,
+            .requires_zig = false,
+            .description = "bad",
+        }};
+        try std.testing.expectError(
+            ScanShortNamesError.InvalidShortNameSubdir,
+            scanEntries(a, ".", &bad_entries),
+        );
+    }
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer a.free(tmp_root);
+
+    // 3. Missing subdir fails closed.
+    const missing_entries = [_]short_names.Entry{.{
+        .short_name = "missing",
+        .package_name = "missing",
+        .subdir = "packages/does_not_exist",
+        .kind = .lib,
+        .requires_zig = false,
+        .description = "missing",
+    }};
+    try std.testing.expectError(
+        ScanShortNamesError.ShortNameScanFailed,
+        scanEntries(a, tmp_root, &missing_entries),
+    );
+
+    // 4. Clean package with two short names sharing one subdir passes and deduplicates.
+    try tmp.dir.createDirPath(io, "packages/clean_pkg/src");
+    try tmp.dir.writeFile(io, .{ .sub_path = "packages/clean_pkg/src/main.zig", .data = "//! clean package\npub fn ok() void {}\n" });
+    const clean_entries = [_]short_names.Entry{
+        .{ .short_name = "c1", .package_name = "clean_pkg", .subdir = "packages/clean_pkg", .kind = .lib, .requires_zig = true, .description = "c1" },
+        .{ .short_name = "c2", .package_name = "clean_pkg", .subdir = "packages/clean_pkg", .kind = .lib, .requires_zig = true, .description = "c2" },
+    };
+    const ok_summary = try scanEntries(a, tmp_root, &clean_entries);
+    try std.testing.expectEqual(@as(usize, 2), ok_summary.short_names_checked);
+    try std.testing.expectEqual(@as(usize, 1), ok_summary.unique_packages_scanned);
+    try std.testing.expectEqual(@as(usize, 1), ok_summary.files_scanned);
+    try std.testing.expectEqual(@as(usize, 0), ok_summary.high_findings);
+
+    // 5. Package containing a HIGH finding fails closed (same rule as qpk install).
+    try tmp.dir.createDirPath(io, "packages/dirty_pkg/src");
+    try tmp.dir.writeFile(io, .{ .sub_path = "packages/dirty_pkg/src/main.zig", .data = "//! runs without sudo here\n" });
+    const dirty_entries = [_]short_names.Entry{
+        .{ .short_name = "c1", .package_name = "clean_pkg", .subdir = "packages/clean_pkg", .kind = .lib, .requires_zig = true, .description = "c1" },
+        .{ .short_name = "d1", .package_name = "dirty_pkg", .subdir = "packages/dirty_pkg", .kind = .lib, .requires_zig = true, .description = "d1" },
+    };
+    try std.testing.expectError(
+        ScanShortNamesError.ShortNameScanFailed,
+        scanEntries(a, tmp_root, &dirty_entries),
+    );
+
+    // 6. Allocation failure injection (`qsgate`): zero leaks on every OOM point.
+    const runs = try qsgate.run(struct {
+        fn body(alloc: Allocator, root: []const u8, entries: []const short_names.Entry) !void {
+            _ = try scanEntries(alloc, root, entries);
+        }
+    }.body, .{ tmp_root, @as([]const short_names.Entry, &clean_entries) });
+    try std.testing.expect(runs >= 1);
+}

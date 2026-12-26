@@ -41,7 +41,7 @@ Quickpack 0.6.0 accepts the `backend:<name>` shorthands that the [backend status
 
 ## Quickstart (`qpk`, `quickdevice`, and `qsrv`)
 
-`qpk install qsrv` and `qpk install quickdevice` fail today ([#1783](https://github.com/quicksilver-ai/quicksilver/issues/1783), [#1784](https://github.com/quicksilver-ai/quicksilver/issues/1784)). Build the three commands from this repository with Zig 0.17.1. Run these commands in the repository root. The second one downloads the tokenizer code from GitHub.
+`qpk install qsrv` and `qpk install quickdevice` fail today ([#1784](https://github.com/quicksilver-ai/quicksilver/issues/1784)). Build the three commands from this repository with Zig 0.17.1. Run these commands in the repository root. The second one downloads the tokenizer code from GitHub.
 
 ```sh
 zig build qpk quickdevice -Doptimize=ReleaseSafe -Dprecompile-metal=false
