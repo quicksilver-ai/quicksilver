@@ -126,12 +126,14 @@ typedef atomic_uint        qs_atomic_u32;
 #define QS_METAL_GRID1_PASS_ATTRS , qs_gid1
 #define QS_METAL_GRID2_ATTRS \
     , uint2 qs_gid2 [[thread_position_in_grid]]
+#define QS_METAL_GRID2_PASS_ATTRS , qs_gid2
 #define QS_METAL_GRID3_ATTRS \
     , uint3 qs_gid3 [[thread_position_in_grid]]
 #define QS_METAL_GRID3_PASS_ATTRS , qs_gid3
 #define QS_METAL_TG1_TID_ATTRS \
     , uint qs_tg1 [[threadgroup_position_in_grid]] \
     , uint qs_tflat [[thread_index_in_threadgroup]]
+#define QS_METAL_TG1_TID_PASS_ATTRS , qs_tg1, qs_tflat
 #define QS_METAL_TG1_TID_LANE_SG_ATTRS \
     , uint qs_tg1 [[threadgroup_position_in_grid]] \
     , uint qs_tflat [[thread_index_in_threadgroup]] \
@@ -143,9 +145,11 @@ typedef atomic_uint        qs_atomic_u32;
 #define QS_METAL_TG2_LANE_ATTRS \
     , uint2 qs_tg2 [[threadgroup_position_in_grid]] \
     , uint qs_lane [[thread_index_in_simdgroup]]
+#define QS_METAL_TG2_LANE_PASS_ATTRS , qs_tg2, qs_lane
 #define QS_METAL_TG3_LANE_ATTRS \
     , uint3 qs_tg3 [[threadgroup_position_in_grid]] \
     , uint qs_lane [[thread_index_in_simdgroup]]
+#define QS_METAL_TG3_LANE_PASS_ATTRS , qs_tg3, qs_lane
 
 #define QS_HW_WARP_SIZE       32u
 #define QS_BLOCK_IDX_X()      (qs_tgid3.x)
@@ -272,13 +276,17 @@ typedef qs_u32             qs_atomic_u32;
 #define QS_METAL_GRID1_ATTRS
 #define QS_METAL_GRID1_PASS_ATTRS
 #define QS_METAL_GRID2_ATTRS
+#define QS_METAL_GRID2_PASS_ATTRS
 #define QS_METAL_GRID3_ATTRS
 #define QS_METAL_GRID3_PASS_ATTRS
 #define QS_METAL_TG1_TID_ATTRS
+#define QS_METAL_TG1_TID_PASS_ATTRS
 #define QS_METAL_TG1_TID_LANE_SG_ATTRS
 #define QS_METAL_TG1_LANE_ATTRS
 #define QS_METAL_TG2_LANE_ATTRS
+#define QS_METAL_TG2_LANE_PASS_ATTRS
 #define QS_METAL_TG3_LANE_ATTRS
+#define QS_METAL_TG3_LANE_PASS_ATTRS
 #define QS_GRID1_X()          (QS_BLOCK_IDX_X() * QS_BLOCK_DIM_X() + QS_THREAD_IDX_X())
 #define QS_GRID2_X()          (QS_BLOCK_IDX_X() * QS_BLOCK_DIM_X() + QS_THREAD_IDX_X())
 #define QS_GRID2_Y()          (QS_BLOCK_IDX_Y() * QS_BLOCK_DIM_Y() + QS_THREAD_IDX_Y())

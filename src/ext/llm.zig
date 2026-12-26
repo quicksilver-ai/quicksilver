@@ -16,6 +16,7 @@ const op_contract = @import("op_contract");
 const kg_llm = @import("quickgroup_llm");
 const kg_elem = @import("quickgroup_elem");
 const metal_units = @import("metal_units");
+const ext_llm_kernels = metal_units.ext_llm_kernels;
 const types = @import("../types.zig");
 const device = @import("../device.zig");
 const encoder = @import("../encoder.zig");
@@ -28,17 +29,19 @@ const PipelineCache = device.PipelineCache;
 const Encoder = encoder.Encoder;
 const KernelBundle = device.KernelBundle;
 
-const gate_up_entry = "qs_llm_fused_gate_up_bf16";
+const gate_up_metal_entry: [:0]const u8 = "qs_fus__llm_fused_gate_up_bf16";
+const gate_up_cuda_entry: [:0]const u8 = "qs_llm_fused_gate_up_bf16";
 
 fn resolveGroupMathMode(kind: device.BackendKind, declared: kg_llm.UnitMathMode) types.MathMode {
     return metal_units.llmUnitMathMode(kind == .metal, declared);
 }
 
-pub fn groupLlmCoreBundle(kind: device.BackendKind, fn_name_z: [:0]const u8) KernelBundle {
+pub fn groupLlmCoreBundle(kind: device.BackendKind, fn_name_z: [:0]const u8) Error!KernelBundle {
+    const u = metal_units.findDeclared(&ext_llm_kernels.LLM_CORE, fn_name_z) orelse return Error.FunctionNotFound;
     return .{
         .fn_name_z = fn_name_z,
-        .msl_source = kg_llm.CORE_MSL,
-        .math_mode = resolveGroupMathMode(kind, kg_llm.CORE_MATH_MODE),
+        .msl_source = u.source,
+        .math_mode = if (kind == .metal) u.modes[0] else .precise,
     };
 }
 
@@ -51,21 +54,28 @@ pub fn groupLlmArgmaxPartialsBundle(kind: device.BackendKind, fn_name_z: [:0]con
 }
 
 fn getGroupLlmPso(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8) Error!Pipeline {
-    const bundle = groupLlmCoreBundle(dev.vt.kind, fn_name_z);
+    const bundle = try groupLlmCoreBundle(dev.vt.kind, fn_name_z);
     return cache.getOrCompileBundle(dev, bundle);
 }
 
-pub fn groupLlmTranscendentalBundle(kind: device.BackendKind, fn_name_z: [:0]const u8) KernelBundle {
+pub fn groupLlmTranscendentalBundle(kind: device.BackendKind, fn_name_z: [:0]const u8) Error!KernelBundle {
+    if (kind == .cuda and std.mem.eql(u8, fn_name_z, gate_up_cuda_entry)) {
+        return .{
+            .fn_name_z = fn_name_z,
+            .cuda_source = @embedFile("../cuda/fused_gate_up.cu"),
+            .math_mode = .precise,
+        };
+    }
+    const u = metal_units.findDeclared(&ext_llm_kernels.LLM_TRANSCENDENTAL, fn_name_z) orelse return Error.FunctionNotFound;
     return .{
         .fn_name_z = fn_name_z,
-        .msl_source = kg_llm.TRANSCENDENTAL_MSL,
-        .cuda_source = if (std.mem.eql(u8, fn_name_z, gate_up_entry)) @embedFile("../cuda/fused_gate_up.cu") else null,
-        .math_mode = resolveGroupMathMode(kind, kg_llm.TRANSCENDENTAL_MATH_MODE),
+        .msl_source = u.source,
+        .math_mode = if (kind == .metal) u.modes[0] else .precise,
     };
 }
 
 fn getGroupLlmTranscendentalPso(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8) Error!Pipeline {
-    const bundle = groupLlmTranscendentalBundle(dev.vt.kind, fn_name_z);
+    const bundle = try groupLlmTranscendentalBundle(dev.vt.kind, fn_name_z);
     return cache.getOrCompileBundle(dev, bundle);
 }
 
@@ -108,7 +118,7 @@ fn rmsNormResidualDims(
     };
 }
 
-/// Argument contract for `rmsNormResidual` (`packages/groups/llm/kernels/qs_llm_core.qk.hpp`):
+/// Argument contract for `rmsNormResidual` (`packages/groups/llm/kernels/llm_transcendental_core.qkh.hpp`):
 /// - `x_out` is `buffer_rw` (stores `xo[h]` then loads `xo[h]`) with `in_place_with = .x`.
 /// - `normed` is `buffer_wo` (stores `no[h]` only, never loads it).
 /// - `weight` is optional, `row_contiguous` on `.metal` (reads `w[h]`), with `extent = .at_least`.
@@ -171,7 +181,7 @@ pub const rms_norm_residual_contract: op_contract.OpContract(
         },
     }),
     .kernels = .init(.{
-        .metal = &.{"qs_llm_rmsnorm_residual_bf16"},
+        .metal = &.{"qs_fus__llm_rmsnorm_residual_bf16"},
     }),
     .dims = rmsNormResidualDims,
 };
@@ -196,9 +206,9 @@ fn dispatchRmsNormResidualMetal(
     v: op_contract.Validated(RmsNormResidualRoute, RmsNormResidualDims),
 ) Error!void {
     if (v.dims.M == 0) return;
-    const params: kg_llm.RmsResParams = .{
-        .M = v.dims.M,
-        .H = v.dims.H,
+    const params: metal_units.LlmRmsNormResidualParams = .{
+        .m_dim = v.dims.M,
+        .hidden_dim = v.dims.H,
         .eps = eps,
         .has_weight = if (weight != null) 1 else 0,
     };
@@ -210,7 +220,7 @@ fn dispatchRmsNormResidualMetal(
     try enc.setTensorReadOnly(weight orelse x, 2);
     try enc.setTensor(x_out, 3);
     try enc.setTensor(normed, 4);
-    try enc.setValue(kg_llm.RmsResParams, &params, 5);
+    try enc.setValue(metal_units.LlmRmsNormResidualParams, &params, 5);
     try enc.launchThreadgroups(ticket, .{ v.dims.M, 1, 1 }, .{ kg_llm.TG_WIDTH, 1, 1 });
 }
 
@@ -334,8 +344,8 @@ pub const fused_gate_up_contract: op_contract.OpContract(
         },
     }),
     .kernels = .init(.{
-        .metal = &.{gate_up_entry},
-        .cuda = &.{gate_up_entry},
+        .metal = &.{gate_up_metal_entry},
+        .cuda = &.{gate_up_cuda_entry},
     }),
     .dims = fusedGateUpDims,
 };
@@ -363,14 +373,23 @@ fn dispatchFusedGateUpImpl(
         // The shared dispatch maps flattened rows to CUDA grid.y.
         if (v.dims.M > 65535) return Error.UnsupportedOperation;
         if (gate_up.mtlBuf() == null or out.mtlBuf() == null) return Error.UnsupportedOperation;
+        const pso = try getGroupLlmTranscendentalPso(dev, cache, fused_gate_up_contract.kernels.get(v.route)[0]);
+        const ticket = v.ticket();
+        const params: kg_llm.GateUpParams = .{ .M = v.dims.M, .I = v.dims.I, .mode = @backingInt(kind), ._pad = 0 };
+        try enc.bindPipeline(ticket, pso);
+        try enc.setTensorReadOnly(gate_up, 0);
+        try enc.setTensor(out, 1);
+        try enc.setValue(kg_llm.GateUpParams, &params, 2);
+        try enc.launchThreads(ticket, .{ v.dims.I, v.dims.M, 1 }, .{ @min(v.dims.I, 256), 1, 1 });
+        return;
     }
-    const params: kg_llm.GateUpParams = .{ .M = v.dims.M, .I = v.dims.I, .mode = @backingInt(kind), ._pad = 0 };
     const pso = try getGroupLlmTranscendentalPso(dev, cache, fused_gate_up_contract.kernels.get(v.route)[0]);
     const ticket = v.ticket();
+    const params: metal_units.LlmGateUpParams = .{ .m_dim = v.dims.M, .inter_dim = v.dims.I, .mode = @backingInt(kind) };
     try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(gate_up, 0);
     try enc.setTensor(out, 1);
-    try enc.setValue(kg_llm.GateUpParams, &params, 2);
+    try enc.setValue(metal_units.LlmGateUpParams, &params, 2);
     try enc.launchThreads(ticket, .{ v.dims.I, v.dims.M, 1 }, .{ @min(v.dims.I, 256), 1, 1 });
 }
 
@@ -499,8 +518,8 @@ pub const moe_route_topk_contract: op_contract.OpContract(
         },
     }),
     .kernels = .init(.{
-        .metal_f32 = &.{"qs_llm_moe_route_topk_bf16"},
-        .metal_bf16 = &.{"qs_llm_moe_route_topk_bf16_out_bf16"},
+        .metal_f32 = &.{"qs_fus__llm_moe_route_topk_bf16"},
+        .metal_bf16 = &.{"qs_fus__llm_moe_route_topk_bf16_out_bf16"},
     }),
     .dims = moeRouteTopKDims,
 };
@@ -528,16 +547,6 @@ fn dispatchMoeRouteTopKMetal(
     v: op_contract.Validated(MoeRouteTopKRoute, MoeRouteTopKDims),
 ) Error!void {
     if (v.dims.M == 0) return;
-    const params: kg_llm.MoeRouteParams = .{
-        .M = v.dims.M,
-        .E = v.dims.E,
-        .K = cfg.top_k,
-        .use_sigmoid = if (cfg.use_sigmoid) 1 else 0,
-        .has_bias = if (bias != null) 1 else 0,
-        .renorm = if (cfg.renorm) 1 else 0,
-        .route_scale = cfg.route_scale,
-        ._pad = 0,
-    };
     const pso = try getGroupLlmTranscendentalPso(dev, cache, moe_route_topk_contract.kernels.get(v.route)[0]);
     const ticket = v.ticket();
     try enc.bindPipeline(ticket, pso);
@@ -545,7 +554,28 @@ fn dispatchMoeRouteTopKMetal(
     try enc.setTensorReadOnly(bias orelse logits, 1);
     try enc.setTensor(out_ids, 2);
     try enc.setTensor(out_weights, 3);
-    try enc.setValue(kg_llm.MoeRouteParams, &params, 4);
+    if (v.route == .metal_f32) {
+        const params: metal_units.LlmMoeRouteF32Params = .{
+            .m_dim = v.dims.M,
+            .num_experts = v.dims.E,
+            .top_k = cfg.top_k,
+            .has_bias = if (bias != null) 1 else 0,
+            .renorm = if (cfg.renorm) 1 else 0,
+            .route_scale = cfg.route_scale,
+            .use_sigmoid = if (cfg.use_sigmoid) 1 else 0,
+        };
+        try enc.setValue(metal_units.LlmMoeRouteF32Params, &params, 4);
+    } else {
+        const params: metal_units.LlmMoeRouteBf16Params = .{
+            .m_dim = v.dims.M,
+            .num_experts = v.dims.E,
+            .top_k = cfg.top_k,
+            .has_bias = if (bias != null) 1 else 0,
+            .renorm = if (cfg.renorm) 1 else 0,
+            .route_scale = cfg.route_scale,
+        };
+        try enc.setValue(metal_units.LlmMoeRouteBf16Params, &params, 4);
+    }
     try enc.launchThreadgroups(ticket, .{ v.dims.M, 1, 1 }, .{ 32, 1, 1 });
 }
 
@@ -647,8 +677,8 @@ pub const greedy_argmax_contract: op_contract.OpContract(
         },
     }),
     .kernels = .init(.{
-        .metal_bf16 = &.{"qs_llm_greedy_argmax_bf16"},
-        .metal_f32 = &.{"qs_llm_greedy_argmax_f32"},
+        .metal_bf16 = &.{"qs_fus__llm_greedy_argmax_bf16"},
+        .metal_f32 = &.{"qs_fus__llm_greedy_argmax_f32"},
     }),
     .dims = greedyArgmaxDims,
 };
@@ -674,14 +704,14 @@ fn dispatchGreedyArgmaxMetal(
     v: op_contract.Validated(GreedyArgmaxRoute, GreedyArgmaxDims),
 ) Error!void {
     if (v.dims.B == 0) return;
-    const params: kg_llm.ArgmaxParams = .{ .B = v.dims.B, .V = v.dims.V };
+    const params: metal_units.LlmArgmaxParams = .{ .batch_size = v.dims.B, .vocab_size = v.dims.V };
     const pso = try getGroupLlmPso(dev, cache, greedy_argmax_contract.kernels.get(v.route)[0]);
     const ticket = v.ticket();
     try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(logits, 0);
     try enc.setTensor(out_ids, 1);
     try enc.setTensor(out_vals, 2);
-    try enc.setValue(kg_llm.ArgmaxParams, &params, 3);
+    try enc.setValue(metal_units.LlmArgmaxParams, &params, 3);
     try enc.launchThreadgroups(ticket, .{ v.dims.B, 1, 1 }, .{ kg_llm.TG_WIDTH, 1, 1 });
 }
 
@@ -843,7 +873,7 @@ pub const gdn_step_contract: op_contract.OpContract(
         },
     }),
     .kernels = .init(.{
-        .metal = &.{"qs_llm_gdn_step_bf16"},
+        .metal = &.{"qs_fus__llm_gdn_step_bf16"},
     }),
     .dims = gdnStepDims,
 };
@@ -862,7 +892,7 @@ fn dispatchGdnStepMetal(
     v: op_contract.Validated(MetalOnlyRoute, GdnStepDims),
 ) Error!void {
     if (v.dims.B == 0 or v.dims.H == 0 or v.dims.DK == 0 or v.dims.DV == 0) return;
-    const params: kg_llm.GdnStepParams = .{ .B = v.dims.B, .H = v.dims.H, .DK = v.dims.DK, .DV = v.dims.DV };
+    const params: metal_units.LlmGdnStepParams = .{ .batch_size = v.dims.B, .num_heads = v.dims.H, .dk_dim = v.dims.DK, .dv_dim = v.dims.DV };
     const pso = try getGroupLlmPso(dev, cache, gdn_step_contract.kernels.get(v.route)[0]);
     const ticket = v.ticket();
     try enc.bindPipeline(ticket, pso);
@@ -873,7 +903,7 @@ fn dispatchGdnStepMetal(
     try enc.setTensor(beta, 4);
     try enc.setTensor(state, 5);
     try enc.setTensor(out, 6);
-    try enc.setValue(kg_llm.GdnStepParams, &params, 7);
+    try enc.setValue(metal_units.LlmGdnStepParams, &params, 7);
     try enc.launchThreadgroups(ticket, .{ v.dims.DV, v.dims.H, v.dims.B }, .{ 32, 1, 1 });
 }
 
@@ -1431,7 +1461,7 @@ pub const combine_contract: op_contract.OpContract(
         },
     }),
     .kernels = .init(.{
-        .metal = &.{"qs_llm_combine_bf16"},
+        .metal = &.{"qs_fus__llm_combine_bf16"},
     }),
     .dims = combineDims,
 };
@@ -1446,15 +1476,19 @@ fn dispatchCombineMetal(
     v: op_contract.Validated(MetalOnlyRoute, CombineDims),
 ) Error!void {
     if (v.dims.tokens == 0 or v.dims.width == 0) return;
-    const dims = [_]u32{ v.dims.tokens, v.dims.routes, v.dims.width };
+    const params: metal_units.LlmCombineParams = .{
+        .tokens_dim = v.dims.tokens,
+        .routes_dim = v.dims.routes,
+        .width_dim = v.dims.width,
+    };
     const pso = try getGroupLlmPso(dev, cache, combine_contract.kernels.get(v.route)[0]);
     const ticket = v.ticket();
     try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(x, 0);
     try enc.setTensorReadOnly(weights, 1);
     try enc.setTensor(out, 2);
-    try enc.setValue([3]u32, &dims, 3);
-    try enc.launchThreads(ticket, .{ dims[2], dims[0], 1 }, .{ @min(256, dims[2]), 1, 1 });
+    try enc.setValue(metal_units.LlmCombineParams, &params, 3);
+    try enc.launchThreads(ticket, .{ v.dims.width, v.dims.tokens, 1 }, .{ @min(256, v.dims.width), 1, 1 });
 }
 
 pub fn dispatchCombine(dev: Device, cache: *PipelineCache, enc: *Encoder, x: Tensor, weights: Tensor, out: Tensor) Error!void {
@@ -1590,6 +1624,12 @@ fn ropePositionsDims(
         else => return error.InvalidShape,
     }
     if (x_sb < 0 or x_sh < 0 or x_ss < 0 or o_sb < 0 or o_sh < 0 or o_ss < 0) return error.InvalidShape;
+    const u32_max_i64: i64 = std.math.maxInt(u32);
+    if (x_sb > u32_max_i64 or x_sh > u32_max_i64 or x_ss > u32_max_i64 or
+        o_sb > u32_max_i64 or o_sh > u32_max_i64 or o_ss > u32_max_i64)
+    {
+        return error.InvalidShape;
+    }
     if (cfg.dims > D or (cfg.dims & 1) != 0) return error.InvalidShape;
 
     const pos_sb: u64 = if (pf.ndim == 1) blk: {
@@ -1668,8 +1708,8 @@ pub const rope_positions_contract: op_contract.OpContract(
         },
     }),
     .kernels = .init(.{
-        .metal_bf16 = &.{"qs_llm_rope_positions_bf16"},
-        .metal_f32 = &.{"qs_llm_rope_positions_f32"},
+        .metal_bf16 = &.{"qs_fus__llm_rope_positions_bf16"},
+        .metal_f32 = &.{"qs_fus__llm_rope_positions_f32"},
     }),
     .dims = ropePositionsDims,
 };
@@ -1702,24 +1742,23 @@ fn dispatchRopePositionsMetal(
         0.0;
     const inv_freq_scale: f32 = @floatCast(inv_freq_scale_f64);
     const inv_freq_scale_lo: f32 = @floatCast(inv_freq_scale_f64 - @as(f64, inv_freq_scale));
-    const params: kg_llm.RopePositionsParams = .{
-        .B = v.dims.B,
-        .H = v.dims.H,
-        .S = v.dims.S,
-        .D = v.dims.D,
-        .dims = cfg.dims,
+    const params: metal_units.LlmRopePositionsParams = .{
+        .batch_size = v.dims.B,
+        .num_heads = v.dims.H,
+        .seq_len = v.dims.S,
+        .head_dim = v.dims.D,
+        .rope_dims = cfg.dims,
         .traditional = if (cfg.traditional) 1 else 0,
         .scale = cfg.scale,
         .inv_freq_scale = inv_freq_scale,
-        .x_sb = v.dims.x_sb,
-        .x_sh = v.dims.x_sh,
-        .x_ss = v.dims.x_ss,
-        .o_sb = v.dims.o_sb,
-        .o_sh = v.dims.o_sh,
-        .o_ss = v.dims.o_ss,
-        .pos_sb = v.dims.pos_sb,
         .inv_freq_scale_lo = inv_freq_scale_lo,
-        ._pad = 0,
+        .x_sb = @intCast(v.dims.x_sb),
+        .x_sh = @intCast(v.dims.x_sh),
+        .x_ss = @intCast(v.dims.x_ss),
+        .o_sb = @intCast(v.dims.o_sb),
+        .o_sh = @intCast(v.dims.o_sh),
+        .o_ss = @intCast(v.dims.o_ss),
+        .pos_sb = @intCast(v.dims.pos_sb),
     };
     const pso = try getGroupLlmTranscendentalPso(dev, cache, rope_positions_contract.kernels.get(v.route)[0]);
     const ticket = v.ticket();
@@ -1727,7 +1766,7 @@ fn dispatchRopePositionsMetal(
     try enc.setTensorReadOnly(x, 0);
     try enc.setTensorReadOnly(positions, 1);
     try enc.setTensor(out, 2);
-    try enc.setValue(kg_llm.RopePositionsParams, &params, 3);
+    try enc.setValue(metal_units.LlmRopePositionsParams, &params, 3);
     const tg_x: u32 = @min(v.dims.total_work, 64);
     const tg_y: u32 = @min(v.dims.S, 256 / tg_x);
     try enc.launchThreads(ticket, .{ v.dims.total_work, v.dims.S, v.dims.total_bh }, .{ tg_x, tg_y, 1 });
@@ -1800,6 +1839,12 @@ fn denseGqaAttnDims(
     if (kf.strides[3] != 1 or vf.strides[3] != 1) return error.InvalidShape;
     if (kf.strides[0] < 0 or kf.strides[1] < 0 or kf.strides[2] < 0) return error.InvalidShape;
     if (vf.strides[0] < 0 or vf.strides[1] < 0 or vf.strides[2] < 0) return error.InvalidShape;
+    const u32_max_i64: i64 = std.math.maxInt(u32);
+    if (kf.strides[0] > u32_max_i64 or kf.strides[1] > u32_max_i64 or kf.strides[2] > u32_max_i64 or
+        vf.strides[0] > u32_max_i64 or vf.strides[1] > u32_max_i64 or vf.strides[2] > u32_max_i64)
+    {
+        return error.InvalidShape;
+    }
     if (sd.HQ == 0 or sd.D == 0 or sd.D > kg_llm.MAX_HEAD_DIM) return error.InvalidShape;
     if (!cfg.is_causal and cfg.window_size > 0 and sd.SQ > 1) return error.InvalidShape;
 
@@ -1876,7 +1921,7 @@ pub const dense_gqa_attn_contract: op_contract.OpContract(
         },
     }),
     .kernels = .init(.{
-        .metal = &.{"qs_llm_dense_gqa_attn_bf16"},
+        .metal = &.{"qs_fus__llm_dense_gqa_attn_bf16"},
     }),
     .dims = denseGqaAttnDims,
 };
@@ -1893,25 +1938,24 @@ fn dispatchDenseGqaAttnMetal(
     val: op_contract.Validated(MetalOnlyRoute, DenseGqaAttnDims),
 ) Error!void {
     if (val.dims.B == 0 or val.dims.SQ == 0 or val.dims.SK == 0) return;
-    const params: kg_llm.DenseAttnParams = .{
-        .B = val.dims.B,
-        .HQ = val.dims.HQ,
-        .HKV = val.dims.HKV,
-        .SQ = val.dims.SQ,
-        .SK = val.dims.SK,
-        .D = val.dims.D,
-        .causal_offset = cfg.causal_offset,
+    const params: metal_units.LlmDenseGqaAttnParams = .{
+        .batch_size = val.dims.B,
+        .sq_dim = val.dims.SQ,
+        .hq_dim = val.dims.HQ,
+        .hkv_dim = val.dims.HKV,
+        .head_dim = val.dims.D,
         .is_causal = if (cfg.is_causal) 1 else 0,
         .window_size = cfg.window_size,
         .scale = cfg.scale,
         .softcap = cfg.softcap,
-        ._pad = 0,
-        .k_sb = val.dims.k_sb,
-        .k_sh = val.dims.k_sh,
-        .k_ss = val.dims.k_ss,
-        .v_sb = val.dims.v_sb,
-        .v_sh = val.dims.v_sh,
-        .v_ss = val.dims.v_ss,
+        .sk_dim = val.dims.SK,
+        .causal_offset = cfg.causal_offset,
+        .k_sb = @intCast(val.dims.k_sb),
+        .k_sh = @intCast(val.dims.k_sh),
+        .k_ss = @intCast(val.dims.k_ss),
+        .v_sb = @intCast(val.dims.v_sb),
+        .v_sh = @intCast(val.dims.v_sh),
+        .v_ss = @intCast(val.dims.v_ss),
     };
     const pso = try getGroupLlmTranscendentalPso(dev, cache, dense_gqa_attn_contract.kernels.get(val.route)[0]);
     const ticket = val.ticket();
@@ -1920,7 +1964,7 @@ fn dispatchDenseGqaAttnMetal(
     try enc.setTensorReadOnly(k, 1);
     try enc.setTensorReadOnly(v_t, 2);
     try enc.setTensor(out, 3);
-    try enc.setValue(kg_llm.DenseAttnParams, &params, 4);
+    try enc.setValue(metal_units.LlmDenseGqaAttnParams, &params, 4);
     try enc.launchThreadgroups(ticket, .{ val.dims.SQ, val.dims.HQ, val.dims.B }, .{ 32, 1, 1 });
 }
 
@@ -1969,6 +2013,7 @@ test "ext.llm: every dispatched kernel literal matches quickgroup-llm or quickgr
     for (kg_llm.CORE_ENTRIES) |e| try known.put(e, {});
     for (kg_llm.TRANSCENDENTAL_ENTRIES) |e| try known.put(e, {});
     for (kg_elem.INDEX_SORT_QUANT_ENTRIES) |e| try known.put(e, {});
+    try known.put(gate_up_cuda_entry, {});
 
     var dispatched = std.StringHashMap(void).init(std.testing.allocator);
     defer dispatched.deinit();

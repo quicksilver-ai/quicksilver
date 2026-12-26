@@ -178,7 +178,7 @@ class CheckLlmAirEquivTests(unittest.TestCase):
     @staticmethod
     def _find_unit(data: dict, unit_id: str) -> dict:
         for u in data["units"]:
-            if isinstance(u, dict) and u.get("id") == unit_id:
+            if isinstance(u, dict) and (u.get("id") == unit_id or (u.get("id") is None and u.get("name") == unit_id)):
                 return u
         raise AssertionError(f"unit {unit_id!r} not found in shared dump")
 
@@ -251,14 +251,14 @@ class CheckLlmAirEquivTests(unittest.TestCase):
                 str(self._shared_dump),
                 "--skip-negative",
                 "--kernels",
-                "core:qs_llm_greedy_argmax_bf16",
+                "llm_greedy_argmax_bf16:qs_fus__llm_greedy_argmax_bf16",
             ],
             mock_bin=self.mock_bin,
         )
         self.assertEqual(res.returncode, 0, f"stdout:\n{res.stdout}\nstderr:\n{res.stderr}")
         self.assertNotIn("Traceback", res.stderr)
-        self.assertIn("[PASS] core:qs_llm_greedy_argmax_bf16", res.stdout)
-        self.assertIn("unit=qs_llm_core.qk.hpp", res.stdout)
+        self.assertIn("[PASS] llm_greedy_argmax_bf16:qs_fus__llm_greedy_argmax_bf16", res.stdout)
+        self.assertIn("unit=llm_greedy_argmax_bf16_metal.metal", res.stdout)
 
     def test_default_transcendental_invocation_succeeds_from_build_dump(self) -> None:
         res = _run_checker(
@@ -269,15 +269,15 @@ class CheckLlmAirEquivTests(unittest.TestCase):
                 str(self._shared_dump),
                 "--skip-negative",
                 "--kernels",
-                "transcendental:qs_llm_fused_gate_up_bf16",
+                "llm_fused_gate_up_bf16:qs_fus__llm_fused_gate_up_bf16",
             ],
             mock_bin=self.mock_bin,
         )
         self.assertEqual(res.returncode, 0, f"stdout:\n{res.stdout}\nstderr:\n{res.stderr}")
         self.assertNotIn("Traceback", res.stderr)
-        self.assertIn("[PASS] transcendental:qs_llm_fused_gate_up_bf16", res.stdout)
+        self.assertIn("[PASS] llm_fused_gate_up_bf16:qs_fus__llm_fused_gate_up_bf16", res.stdout)
         self.assertIn("mode=mlx_safe", res.stdout)
-        self.assertIn("unit=qs_llm_transcendental.qk.hpp", res.stdout)
+        self.assertIn("unit=llm_fused_gate_up_bf16_metal.metal", res.stdout)
 
     def test_old_baseline_commit_refused_without_fallback(self) -> None:
         repo = self.tmp / "old-baseline-repo"
@@ -322,7 +322,7 @@ class CheckLlmAirEquivTests(unittest.TestCase):
                 str(self._shared_dump),
                 "--skip-negative",
                 "--kernels",
-                "core:qs_llm_greedy_argmax_bf16",
+                "llm_greedy_argmax_bf16:qs_fus__llm_greedy_argmax_bf16",
             ],
             mock_bin=self.mock_bin,
         )
@@ -345,7 +345,7 @@ class CheckLlmAirEquivTests(unittest.TestCase):
                 str(self._shared_dump),
                 "--skip-negative",
                 "--kernels",
-                "core:qs_llm_greedy_argmax_bf16",
+                "llm_greedy_argmax_bf16:qs_fus__llm_greedy_argmax_bf16",
             ],
             mock_bin=self.mock_bin,
         )
@@ -362,7 +362,7 @@ class CheckLlmAirEquivTests(unittest.TestCase):
                 str(self._shared_dump),
                 "--skip-negative",
                 "--kernels",
-                "core:qs_llm_greedy_argmax_bf16",
+                "llm_greedy_argmax_bf16:qs_fus__llm_greedy_argmax_bf16",
             ],
             mock_bin=self.mock_bin,
         )
@@ -382,7 +382,7 @@ class CheckLlmAirEquivTests(unittest.TestCase):
                 str(self._shared_dump),
                 "--skip-negative",
                 "--kernels",
-                "core:qs_llm_greedy_argmax_bf16",
+                "llm_greedy_argmax_bf16:qs_fus__llm_greedy_argmax_bf16",
             ],
             mock_bin=self.mock_bin,
         )
@@ -399,7 +399,7 @@ class CheckLlmAirEquivTests(unittest.TestCase):
                 str(self._shared_dump),
                 "--skip-negative",
                 "--kernels",
-                "nonexistent_unit:qs_llm_greedy_argmax_bf16",
+                "nonexistent_unit:qs_fus__llm_greedy_argmax_bf16",
             ],
             mock_bin=self.mock_bin,
         )
@@ -455,7 +455,7 @@ class CheckLlmAirEquivTests(unittest.TestCase):
                 str(self._shared_dump),
                 "--skip-negative",
                 "--kernels",
-                "core:qs_llm_greedy_argmax_bf16",
+                "llm_greedy_argmax_bf16:qs_fus__llm_greedy_argmax_bf16",
             ],
             mock_bin=self.mock_bin,
         )
@@ -467,21 +467,20 @@ class CheckLlmAirEquivTests(unittest.TestCase):
     def test_kernels_flag_enforces_emitted_entries_parity_and_non_empty(self) -> None:
         """#1319 item 2: --kernels still enforces non-empty equal emitted entry lists."""
         # Case A: one sibling entry dropped while selected kernel remains present.
-        cand_drop, m_drop, data_drop = self._copy_shared_dump("cand-drop-sibling")
-        core_u = self._find_unit(data_drop, "kg_llm_core")
-        self.assertGreater(len(core_u["entries"]), 1)
-        core_u["entries"] = ["qs_llm_greedy_argmax_bf16"]
-        m_drop.write_text(json.dumps(data_drop), encoding="utf-8")
+        base_extra, m_base, data_base = self._copy_shared_dump("base-extra-sibling")
+        base_u = self._find_unit(data_base, "llm_greedy_argmax_bf16_metal.metal")
+        base_u["entries"] = ["qs_fus__llm_greedy_argmax_bf16", "qs_fus__llm_greedy_argmax_sibling"]
+        m_base.write_text(json.dumps(data_base), encoding="utf-8")
 
         res = _run_checker(
             [
                 "--baseline-dump",
-                str(self._shared_dump),
+                str(base_extra),
                 "--candidate-dump",
-                str(cand_drop),
+                str(self._shared_dump),
                 "--skip-negative",
                 "--kernels",
-                "core:qs_llm_greedy_argmax_bf16",
+                "llm_greedy_argmax_bf16:qs_fus__llm_greedy_argmax_bf16",
             ],
             mock_bin=self.mock_bin,
         )
@@ -491,7 +490,7 @@ class CheckLlmAirEquivTests(unittest.TestCase):
 
         # Case B: empty entries list.
         cand_empty, m_empty, data_empty = self._copy_shared_dump("cand-empty-entries")
-        self._find_unit(data_empty, "kg_llm_core")["entries"] = []
+        self._find_unit(data_empty, "llm_greedy_argmax_bf16_metal.metal")["entries"] = []
         m_empty.write_text(json.dumps(data_empty), encoding="utf-8")
 
         res_empty = _run_checker(
@@ -502,7 +501,7 @@ class CheckLlmAirEquivTests(unittest.TestCase):
                 str(cand_empty),
                 "--skip-negative",
                 "--kernels",
-                "core:qs_llm_greedy_argmax_bf16",
+                "llm_greedy_argmax_bf16:qs_fus__llm_greedy_argmax_bf16",
             ],
             mock_bin=self.mock_bin,
         )
@@ -512,7 +511,7 @@ class CheckLlmAirEquivTests(unittest.TestCase):
 
         # Case C: missing entries key altogether.
         cand_missing, m_missing, data_missing = self._copy_shared_dump("cand-missing-entries")
-        del self._find_unit(data_missing, "kg_llm_core")["entries"]
+        del self._find_unit(data_missing, "llm_greedy_argmax_bf16_metal.metal")["entries"]
         m_missing.write_text(json.dumps(data_missing), encoding="utf-8")
 
         res_missing = _run_checker(
@@ -523,7 +522,7 @@ class CheckLlmAirEquivTests(unittest.TestCase):
                 str(cand_missing),
                 "--skip-negative",
                 "--kernels",
-                "core:qs_llm_greedy_argmax_bf16",
+                "llm_greedy_argmax_bf16:qs_fus__llm_greedy_argmax_bf16",
             ],
             mock_bin=self.mock_bin,
         )
@@ -534,7 +533,7 @@ class CheckLlmAirEquivTests(unittest.TestCase):
     def test_metal_std_override_still_enforces_emitted_std_flag(self) -> None:
         """#1319 item 3: --metal-std both|metal3.2|metal4.0 still compares emitted std_flag."""
         cand_std, m_std, data_std = self._copy_shared_dump("cand-std-drift")
-        core_u = self._find_unit(data_std, "kg_llm_core")
+        core_u = self._find_unit(data_std, "llm_greedy_argmax_bf16_metal.metal")
         orig_std = core_u["std_flag"]
         core_u["std_flag"] = "-std=metal4.0" if orig_std != "-std=metal4.0" else "-std=metal3.2"
         m_std.write_text(json.dumps(data_std), encoding="utf-8")
@@ -551,7 +550,7 @@ class CheckLlmAirEquivTests(unittest.TestCase):
                         "--metal-std",
                         opt,
                         "--kernels",
-                        "core:qs_llm_greedy_argmax_bf16",
+                        "llm_greedy_argmax_bf16:qs_fus__llm_greedy_argmax_bf16",
                     ],
                     mock_bin=self.mock_bin,
                 )
@@ -562,11 +561,11 @@ class CheckLlmAirEquivTests(unittest.TestCase):
     def test_malformed_unit_records_fail_cleanly_without_traceback(self) -> None:
         """#1319 item 4: malformed unit records and empty units list report [FAIL] with no traceback."""
         cases = [
-            ("missing_std_flag", lambda d: self._find_unit(d, "kg_llm_core").pop("std_flag")),
-            ("missing_source_file", lambda d: self._find_unit(d, "kg_llm_core").pop("source_file")),
-            ("missing_cli_flags", lambda d: self._find_unit(d, "kg_llm_core")["modes"][0].pop("cli_flags")),
+            ("missing_std_flag", lambda d: self._find_unit(d, "llm_greedy_argmax_bf16_metal.metal").pop("std_flag")),
+            ("missing_source_file", lambda d: self._find_unit(d, "llm_greedy_argmax_bf16_metal.metal").pop("source_file")),
+            ("missing_cli_flags", lambda d: self._find_unit(d, "llm_greedy_argmax_bf16_metal.metal")["modes"][0].pop("cli_flags")),
             ("non_dict_unit", lambda d: d["units"].insert(0, "not-an-object")),
-            ("empty_modes", lambda d: self._find_unit(d, "kg_llm_core").__setitem__("modes", [])),
+            ("empty_modes", lambda d: self._find_unit(d, "llm_greedy_argmax_bf16_metal.metal").__setitem__("modes", [])),
             ("empty_units", lambda d: d.__setitem__("units", [])),
         ]
         for case_name, mutate in cases:
@@ -585,7 +584,7 @@ class CheckLlmAirEquivTests(unittest.TestCase):
                         str(cand_dir),
                         *extra,
                         "--kernels",
-                        "core:qs_llm_greedy_argmax_bf16",
+                        "llm_greedy_argmax_bf16:qs_fus__llm_greedy_argmax_bf16",
                     ],
                     mock_bin=self.mock_bin,
                 )
@@ -597,7 +596,7 @@ class CheckLlmAirEquivTests(unittest.TestCase):
         """#1319 item 5: mismatched source_sha256 or tampered .metal file fails closed."""
         # Case A: manifest source_sha256 disagrees with identical .metal bytes (would pass AIR on main).
         cand_hash, m_hash, data_hash = self._copy_shared_dump("cand-sha-wrong")
-        core_u = self._find_unit(data_hash, "kg_llm_core")
+        core_u = self._find_unit(data_hash, "llm_greedy_argmax_bf16_metal.metal")
         core_u["source_sha256"] = "0" * 64 if core_u["source_sha256"] != "0" * 64 else "1" * 64
         m_hash.write_text(json.dumps(data_hash), encoding="utf-8")
 
@@ -609,7 +608,7 @@ class CheckLlmAirEquivTests(unittest.TestCase):
                 str(cand_hash),
                 "--skip-negative",
                 "--kernels",
-                "core:qs_llm_greedy_argmax_bf16",
+                "llm_greedy_argmax_bf16:qs_fus__llm_greedy_argmax_bf16",
             ],
             mock_bin=self.mock_bin,
         )
@@ -620,7 +619,7 @@ class CheckLlmAirEquivTests(unittest.TestCase):
 
         # Case B: .metal file tampered on disk without updating manifest source_sha256.
         cand_dir, _m_path, data = self._copy_shared_dump("cand-sha-tamper")
-        core_u2 = self._find_unit(data, "kg_llm_core")
+        core_u2 = self._find_unit(data, "llm_greedy_argmax_bf16_metal.metal")
         src_path = cand_dir / core_u2["source_file"]
         src_path.write_text(src_path.read_text(encoding="utf-8") + "\n// tampered\n", encoding="utf-8")
 
@@ -632,7 +631,7 @@ class CheckLlmAirEquivTests(unittest.TestCase):
                 str(cand_dir),
                 "--skip-negative",
                 "--kernels",
-                "core:qs_llm_greedy_argmax_bf16",
+                "llm_greedy_argmax_bf16:qs_fus__llm_greedy_argmax_bf16",
             ],
             mock_bin=self.mock_bin,
         )
@@ -643,9 +642,9 @@ class CheckLlmAirEquivTests(unittest.TestCase):
 
     def test_source_file_escape_refused(self) -> None:
         """#1319 item 5: source_file paths escaping dump_dir (../, absolute, symlink) are refused."""
-        # Copy the real kg_llm_core source outside dump_dir so AIR compilation would pass if confinement were missing.
+        # Copy the real llm_greedy_argmax_bf16_metal.metal source outside dump_dir so AIR compilation would pass if confinement were missing.
         shared_manifest = json.loads((self._shared_dump / "manifest.json").read_text(encoding="utf-8"))
-        shared_core = self._find_unit(shared_manifest, "kg_llm_core")
+        shared_core = self._find_unit(shared_manifest, "llm_greedy_argmax_bf16_metal.metal")
         outside = self.tmp / "outside.metal"
         outside_bytes = (self._shared_dump / shared_core["source_file"]).read_bytes()
         outside.write_bytes(outside_bytes)
@@ -654,7 +653,7 @@ class CheckLlmAirEquivTests(unittest.TestCase):
         for kind in ("dotdot", "absolute", "symlink"):
             with self.subTest(kind=kind):
                 cand_dir, m_path, data = self._copy_shared_dump(f"cand-escape-{kind}")
-                core_u = self._find_unit(data, "kg_llm_core")
+                core_u = self._find_unit(data, "llm_greedy_argmax_bf16_metal.metal")
                 if kind == "dotdot":
                     core_u["source_file"] = "../outside.metal"
                 elif kind == "absolute":
@@ -674,7 +673,7 @@ class CheckLlmAirEquivTests(unittest.TestCase):
                         str(cand_dir),
                         "--skip-negative",
                         "--kernels",
-                        "core:qs_llm_greedy_argmax_bf16",
+                        "llm_greedy_argmax_bf16:qs_fus__llm_greedy_argmax_bf16",
                     ],
                     mock_bin=self.mock_bin,
                 )
@@ -699,24 +698,29 @@ class CheckLlmAirEquivTests(unittest.TestCase):
                 str(self._shared_dump),
                 "--skip-negative",
                 "--kernels",
-                "transcendental:qs_llm_rope_positions_bf16",
+                "llm_rope_positions_bf16:qs_fus__llm_rope_positions_bf16",
             ],
             mock_bin=self._active_mock_bin(),
         )
         self.assertNotEqual(res.returncode, 0, f"expected header mutant to fail AIR diff:\n{res.stdout}")
         self.assertNotIn("Traceback", res.stderr)
-        self.assertIn("[FAIL] transcendental:qs_llm_rope_positions_bf16", res.stdout)
+        self.assertIn("[FAIL] llm_rope_positions_bf16:qs_fus__llm_rope_positions_bf16", res.stdout)
         self.assertIn("diff=", res.stdout)
 
     def test_mutant_changed_math_mode_reaches_air_comparison(self) -> None:
-        """Mutating a .unit sidecar math mode flows through build dump into AIR comparison with zero script edits."""
+        """Mutating a KGDAG graph math group flows through build dump into AIR comparison with zero script edits."""
         mut_repo = _copy_worktree_for_mutant(self.tmp, "mut-math-mode")
-        ufile = mut_repo / "packages/groups/llm/kernels/qs_llm_transcendental.qk.hpp.unit"
-        orig = ufile.read_text(encoding="utf-8")
-        needle = "modes = mlx_safe"
+        gfile = mut_repo / "packages/groups/llm/src/graphs.zig"
+        orig = gfile.read_text(encoding="utf-8")
+        needle = "const GROUP_DEFAULTS: fusion.gen_table.GroupDefaults = .{"
         self.assertIn(needle, orig)
-        ufile.write_text(
-            orig.replace(needle, "modes = precise", 1),
+        gfile.write_text(
+            orig.replace(
+                needle,
+                "pub const meta_llm_fused_gate_up_bf16: fusion.gen_table.GraphMeta = .{ .group = .native_precise };\n"
+                + needle,
+                1,
+            ),
             encoding="utf-8",
         )
 
@@ -728,31 +732,31 @@ class CheckLlmAirEquivTests(unittest.TestCase):
                 str(self._shared_dump),
                 "--skip-negative",
                 "--kernels",
-                "transcendental:qs_llm_fused_gate_up_bf16",
+                "llm_fused_gate_up_bf16:qs_fus__llm_fused_gate_up_bf16",
             ],
             mock_bin=self._active_mock_bin(),
         )
         self.assertNotEqual(res.returncode, 0, f"expected math-mode mutant to fail:\n{res.stdout}")
         self.assertNotIn("Traceback", res.stderr)
         self.assertIn("emitted compile-option mismatch", res.stdout)
-        self.assertIn("[FAIL] transcendental:qs_llm_fused_gate_up_bf16", res.stdout)
+        self.assertIn("[FAIL] llm_fused_gate_up_bf16:qs_fus__llm_fused_gate_up_bf16", res.stdout)
         self.assertIn("diff=", res.stdout)
 
     def test_mutant_changed_entry_point_reaches_air_comparison(self) -> None:
         """Renaming an entry point in quickgroup-llm flows through build dump into AIR comparison with zero script edits."""
         mut_repo = _copy_worktree_for_mutant(self.tmp, "mut-entry-point")
         root_zig = mut_repo / "packages/groups/llm/root.zig"
-        core_qk = mut_repo / "packages/groups/llm/kernels/qs_llm_core.qk.hpp"
+        part_qk = mut_repo / "packages/groups/llm/kernels/qs_llm_argmax_partials.qk.hpp"
         orig_root = root_zig.read_text(encoding="utf-8")
-        orig_core = core_qk.read_text(encoding="utf-8")
-        self.assertIn('"qs_llm_combine_bf16"', orig_root)
-        self.assertIn("qs_llm_combine_bf16", orig_core)
+        orig_part = part_qk.read_text(encoding="utf-8")
+        self.assertIn('"qs_llm_argmax_partials_f32"', orig_root)
+        self.assertIn("qs_llm_argmax_partials_f32", orig_part)
         root_zig.write_text(
-            orig_root.replace('"qs_llm_combine_bf16"', '"qs_llm_combine_bf16_mut"', 1),
+            orig_root.replace('"qs_llm_argmax_partials_f32"', '"qs_llm_argmax_partials_f32_mut"', 1),
             encoding="utf-8",
         )
-        core_qk.write_text(
-            orig_core.replace("qs_llm_combine_bf16", "qs_llm_combine_bf16_mut", 1),
+        part_qk.write_text(
+            orig_part.replace("qs_llm_argmax_partials_f32", "qs_llm_argmax_partials_f32_mut", 1),
             encoding="utf-8",
         )
 
@@ -764,16 +768,16 @@ class CheckLlmAirEquivTests(unittest.TestCase):
                 str(self._shared_dump),
                 "--skip-negative",
                 "--unit",
-                "core",
+                "argmax_partials",
             ],
             mock_bin=self._active_mock_bin(),
         )
         self.assertNotEqual(res.returncode, 0, f"expected entry-point mutant to fail:\n{res.stdout}")
         self.assertNotIn("Traceback", res.stderr)
         self.assertIn("emitted entry-point list mismatch", res.stdout)
-        self.assertIn("qs_llm_combine_bf16_mut", res.stdout)
-        self.assertIn("[FAIL] core:qs_llm_combine_bf16", res.stdout)
-        self.assertIn("[FAIL] core:qs_llm_combine_bf16_mut", res.stdout)
+        self.assertIn("qs_llm_argmax_partials_f32_mut", res.stdout)
+        self.assertIn("[FAIL] argmax_partials:qs_llm_argmax_partials_f32", res.stdout)
+        self.assertIn("[FAIL] argmax_partials:qs_llm_argmax_partials_f32_mut", res.stdout)
 
     @unittest.skipUnless(_has_real_metal(), "real xcrun metal compiler unavailable")
     def test_real_metal_default_invocation_passes(self) -> None:
@@ -784,14 +788,14 @@ class CheckLlmAirEquivTests(unittest.TestCase):
                 "--candidate-dump",
                 str(self._shared_dump),
                 "--kernels",
-                "core:qs_llm_greedy_argmax_bf16",
-                "transcendental:qs_llm_fused_gate_up_bf16",
+                "llm_greedy_argmax_bf16:qs_fus__llm_greedy_argmax_bf16",
+                "llm_fused_gate_up_bf16:qs_fus__llm_fused_gate_up_bf16",
             ]
         )
         self.assertEqual(res.returncode, 0, f"stdout:\n{res.stdout}\nstderr:\n{res.stderr}")
         self.assertNotIn("Traceback", res.stderr)
-        self.assertIn("[PASS] core:qs_llm_greedy_argmax_bf16", res.stdout)
-        self.assertIn("[PASS] transcendental:qs_llm_fused_gate_up_bf16", res.stdout)
+        self.assertIn("[PASS] llm_greedy_argmax_bf16:qs_fus__llm_greedy_argmax_bf16", res.stdout)
+        self.assertIn("[PASS] llm_fused_gate_up_bf16:qs_fus__llm_fused_gate_up_bf16", res.stdout)
 
     @unittest.skipUnless(_has_real_metal(), "real xcrun metal compiler unavailable")
     def test_real_metal_all_llm_units_pass(self) -> None:
@@ -799,11 +803,16 @@ class CheckLlmAirEquivTests(unittest.TestCase):
         expected_entries = []
         for u in manifest["units"]:
             uid = u.get("id") or ""
+            name = u.get("name") or ""
             if uid.startswith("kg_llm_"):
                 disp = uid[len("kg_llm_") :]
                 for entry in u["entries"]:
                     expected_entries.append(f"{disp}:{entry}")
-        self.assertGreaterEqual(len(expected_entries), 14)
+            elif u.get("is_generated") and name.startswith("llm_") and name.endswith("_metal.metal"):
+                disp = name.removesuffix("_metal.metal")
+                for entry in u["entries"]:
+                    expected_entries.append(f"{disp}:{entry}")
+        self.assertGreaterEqual(len(expected_entries), 16)
 
         res = _run_checker(
             [
@@ -821,7 +830,7 @@ class CheckLlmAirEquivTests(unittest.TestCase):
     def test_undeclared_kernel_change_prints_exact_trailer_hint(self) -> None:
         """#1340: undeclared kernel AIR change fails and prints the exact AIR-Change trailer to add."""
         cand_dir, m_path, data = self._copy_shared_dump("cand-1340-undeclared")
-        self._mutate_unit_source(cand_dir, data, "kg_llm_core", "\n// air mutation\n")
+        self._mutate_unit_source(cand_dir, data, "llm_greedy_argmax_bf16_metal.metal", "\n// air mutation\n")
         m_path.write_text(json.dumps(data), encoding="utf-8")
 
         res = _run_checker(
@@ -836,16 +845,16 @@ class CheckLlmAirEquivTests(unittest.TestCase):
         )
         self.assertNotEqual(res.returncode, 0, f"expected undeclared change to fail:\n{res.stdout}")
         self.assertNotIn("Traceback", res.stderr)
-        self.assertIn("AIR-Change: kg_llm_core #<issue>", res.stdout)
+        self.assertIn("AIR-Change: llm_greedy_argmax_bf16_metal.metal #<issue>", res.stdout)
 
     def test_declared_unit_trailer_passes_and_prints_declared_summary(self) -> None:
         """#1340: adding AIR-Change: <unit_id> #<issue> passes and lists the unit as [DECLARED] with diff summary."""
         cand_dir, m_path, data = self._copy_shared_dump("cand-1340-declared")
-        self._mutate_unit_source(cand_dir, data, "kg_llm_core", "\n// intentional air change\n")
+        self._mutate_unit_source(cand_dir, data, "llm_greedy_argmax_bf16_metal.metal", "\n// intentional air change\n")
         m_path.write_text(json.dumps(data), encoding="utf-8")
         repo, rev_range = self._make_trailer_repo(
             "repo-1340-declared",
-            ["feat(llm): intentional core kernel update\n\nAIR-Change: kg_llm_core #1340\nCloses #1340"],
+            ["feat(llm): intentional core kernel update\n\nAIR-Change: llm_greedy_argmax_bf16_metal.metal #1340\nCloses #1340"],
         )
 
         res = _run_checker(
@@ -864,7 +873,7 @@ class CheckLlmAirEquivTests(unittest.TestCase):
         )
         self.assertEqual(res.returncode, 0, f"stdout:\n{res.stdout}\nstderr:\n{res.stderr}")
         self.assertNotIn("Traceback", res.stderr)
-        self.assertIn("[DECLARED] kg_llm_core", res.stdout)
+        self.assertIn("[DECLARED] llm_greedy_argmax_bf16_metal.metal", res.stdout)
         self.assertIn("#1340", res.stdout)
         self.assertIn("Declared AIR changes", res.stdout)
         self.assertIn("diff=", res.stdout)
@@ -873,7 +882,7 @@ class CheckLlmAirEquivTests(unittest.TestCase):
         """#1340: declaring AIR-Change for a unit with no AIR/flag/entry change fails."""
         repo, rev_range = self._make_trailer_repo(
             "repo-1340-unchanged",
-            ["chore(llm): stale declaration\n\nAIR-Change: kg_llm_core #1340"],
+            ["chore(llm): stale declaration\n\nAIR-Change: llm_greedy_argmax_bf16_metal.metal #1340"],
         )
 
         res = _run_checker(
@@ -898,14 +907,14 @@ class CheckLlmAirEquivTests(unittest.TestCase):
     def test_trailer_without_issue_number_or_wildcard_fails(self) -> None:
         """#1340: missing/invalid issue number, wildcards, and unknown unit IDs all fail closed."""
         cand_dir, m_path, data = self._copy_shared_dump("cand-1340-bad-trailers")
-        self._mutate_unit_source(cand_dir, data, "kg_llm_core", "\n// mutation\n")
+        self._mutate_unit_source(cand_dir, data, "llm_greedy_argmax_bf16_metal.metal", "\n// mutation\n")
         m_path.write_text(json.dumps(data), encoding="utf-8")
 
         bad_trailers = [
-            ("missing_issue", "AIR-Change: kg_llm_core"),
-            ("no_hash_issue", "AIR-Change: kg_llm_core 1340"),
-            ("zero_issue", "AIR-Change: kg_llm_core #0"),
-            ("extra_tokens", "AIR-Change: kg_llm_core #1340 extra"),
+            ("missing_issue", "AIR-Change: llm_greedy_argmax_bf16_metal.metal"),
+            ("no_hash_issue", "AIR-Change: llm_greedy_argmax_bf16_metal.metal 1340"),
+            ("zero_issue", "AIR-Change: llm_greedy_argmax_bf16_metal.metal #0"),
+            ("extra_tokens", "AIR-Change: llm_greedy_argmax_bf16_metal.metal #1340 extra"),
             ("wildcard_star", "AIR-Change: * #1340"),
             ("wildcard_all", "AIR-Change: all #1340"),
             ("header_wildcard", "AIR-Change: header:packages/groups/* #1340"),
@@ -938,7 +947,7 @@ class CheckLlmAirEquivTests(unittest.TestCase):
     def test_flag_only_change_requires_declaration_and_passes_when_declared(self) -> None:
         """#1340: compile-flag-only change (math_mode.zig) fails without trailer and passes with trailer."""
         cand_dir, m_path, data = self._copy_shared_dump("cand-1340-flag-only")
-        trans_u = self._find_unit(data, "kg_llm_transcendental")
+        trans_u = self._find_unit(data, "llm_fused_gate_up_bf16_metal.metal")
         trans_u["modes"][0]["mode"] = "precise"
         trans_u["modes"][0]["cli_flags"] = [
             "-fmetal-math-mode=safe",
@@ -958,11 +967,11 @@ class CheckLlmAirEquivTests(unittest.TestCase):
             mock_bin=self.mock_bin,
         )
         self.assertNotEqual(res_undeclared.returncode, 0, f"expected undeclared flag change to fail:\n{res_undeclared.stdout}")
-        self.assertIn("AIR-Change: kg_llm_transcendental #<issue>", res_undeclared.stdout)
+        self.assertIn("AIR-Change: llm_fused_gate_up_bf16_metal.metal #<issue>", res_undeclared.stdout)
 
         repo, rev_range = self._make_trailer_repo(
             "repo-1340-flag-declared",
-            ["feat(metal): switch transcendental math mode\n\nAIR-Change: kg_llm_transcendental #1340"],
+            ["feat(metal): switch transcendental math mode\n\nAIR-Change: llm_fused_gate_up_bf16_metal.metal #1340"],
         )
         res_declared = _run_checker(
             [
@@ -979,23 +988,23 @@ class CheckLlmAirEquivTests(unittest.TestCase):
             mock_bin=self.mock_bin,
         )
         self.assertEqual(res_declared.returncode, 0, f"stdout:\n{res_declared.stdout}\nstderr:\n{res_declared.stderr}")
-        self.assertIn("[DECLARED] kg_llm_transcendental", res_declared.stdout)
+        self.assertIn("[DECLARED] llm_fused_gate_up_bf16_metal.metal", res_declared.stdout)
 
     def test_header_trailer_scope_and_anti_wildcard_enforcement(self) -> None:
         """#1340: AIR-Change: header:<path> #<issue> covers only including units when the header actually changed."""
-        rope_hdr = "packages/groups/common/include/qs_rope_math.h"
+        abi_hdr = "packages/groups/llm/kernels/qs_llm_abi.h"
         kernel_hdr = "packages/groups/common/include/qs_kernel.h"
 
-        # Case A: qs_rope_math.h changed + kg_llm_transcendental AIR changed -> PASS with header trailer.
+        # Case A: qs_llm_abi.h changed + kg_llm_argmax_partials AIR changed -> PASS with header trailer.
         cand_ok, m_ok, data_ok = self._copy_shared_dump("cand-1340-hdr-ok")
-        self._mutate_unit_source(cand_ok, data_ok, "kg_llm_transcendental", "\n// rope math change\n")
-        for hdr in self._find_unit(data_ok, "kg_llm_transcendental")["headers"]:
-            if hdr["path"] == rope_hdr:
+        self._mutate_unit_source(cand_ok, data_ok, "kg_llm_argmax_partials", "\n// abi header change\n")
+        for hdr in self._find_unit(data_ok, "kg_llm_argmax_partials")["headers"]:
+            if hdr["path"] == abi_hdr:
                 hdr["sha256"] = "a" * 64
         m_ok.write_text(json.dumps(data_ok), encoding="utf-8")
         repo_ok, range_ok = self._make_trailer_repo(
             "repo-1340-hdr-ok",
-            [f"feat(llm): update rope math header\n\nAIR-Change: header:{rope_hdr} #1340"],
+            [f"feat(llm): update llm abi header\n\nAIR-Change: header:{abi_hdr} #1340"],
         )
         res_ok = _run_checker(
             [
@@ -1012,15 +1021,15 @@ class CheckLlmAirEquivTests(unittest.TestCase):
             mock_bin=self.mock_bin,
         )
         self.assertEqual(res_ok.returncode, 0, f"stdout:\n{res_ok.stdout}\nstderr:\n{res_ok.stderr}")
-        self.assertIn("[DECLARED] kg_llm_transcendental", res_ok.stdout)
-        self.assertIn(f"header:{rope_hdr}", res_ok.stdout)
+        self.assertIn("[DECLARED] kg_llm_argmax_partials", res_ok.stdout)
+        self.assertIn(f"header:{abi_hdr}", res_ok.stdout)
 
-        # Case B: qs_rope_math.h changed, but kg_llm_core ALSO changed (core does not include qs_rope_math.h) -> FAIL.
+        # Case B: qs_llm_abi.h changed, but llm_greedy_argmax_bf16_metal.metal ALSO changed (does not include qs_llm_abi.h) -> FAIL.
         cand_leak, m_leak, data_leak = self._copy_shared_dump("cand-1340-hdr-leak")
-        self._mutate_unit_source(cand_leak, data_leak, "kg_llm_transcendental", "\n// rope math change\n")
-        self._mutate_unit_source(cand_leak, data_leak, "kg_llm_core", "\n// unrelated core change\n")
-        for hdr in self._find_unit(data_leak, "kg_llm_transcendental")["headers"]:
-            if hdr["path"] == rope_hdr:
+        self._mutate_unit_source(cand_leak, data_leak, "kg_llm_argmax_partials", "\n// abi header change\n")
+        self._mutate_unit_source(cand_leak, data_leak, "llm_greedy_argmax_bf16_metal.metal", "\n// unrelated core change\n")
+        for hdr in self._find_unit(data_leak, "kg_llm_argmax_partials")["headers"]:
+            if hdr["path"] == abi_hdr:
                 hdr["sha256"] = "b" * 64
         m_leak.write_text(json.dumps(data_leak), encoding="utf-8")
         res_leak = _run_checker(
@@ -1037,12 +1046,12 @@ class CheckLlmAirEquivTests(unittest.TestCase):
             ],
             mock_bin=self.mock_bin,
         )
-        self.assertNotEqual(res_leak.returncode, 0, f"header:qs_rope_math.h must not cover kg_llm_core:\n{res_leak.stdout}")
-        self.assertIn("AIR-Change: kg_llm_core #<issue>", res_leak.stdout)
+        self.assertNotEqual(res_leak.returncode, 0, f"header:qs_llm_abi.h must not cover llm_greedy_argmax_bf16_metal.metal:\n{res_leak.stdout}")
+        self.assertIn("AIR-Change: llm_greedy_argmax_bf16_metal.metal #<issue>", res_leak.stdout)
 
-        # Case C: anti-wildcard — kg_llm_core changed, qs_kernel.h NOT modified, header:qs_kernel.h declared -> FAIL.
+        # Case C: anti-wildcard — kg_llm_argmax_partials changed, qs_kernel.h NOT modified, header:qs_kernel.h declared -> FAIL.
         cand_wild, m_wild, data_wild = self._copy_shared_dump("cand-1340-hdr-wild")
-        self._mutate_unit_source(cand_wild, data_wild, "kg_llm_core", "\n// direct core change\n")
+        self._mutate_unit_source(cand_wild, data_wild, "kg_llm_argmax_partials", "\n// direct partials change\n")
         m_wild.write_text(json.dumps(data_wild), encoding="utf-8")
         repo_wild, range_wild = self._make_trailer_repo(
             "repo-1340-hdr-wild",
@@ -1067,8 +1076,8 @@ class CheckLlmAirEquivTests(unittest.TestCase):
 
         # Case D: header sha changed (comment-only), but 0 units changed AIR/flags/entries -> FAIL.
         cand_noop, m_noop, data_noop = self._copy_shared_dump("cand-1340-hdr-noop")
-        for hdr in self._find_unit(data_noop, "kg_llm_transcendental")["headers"]:
-            if hdr["path"] == rope_hdr:
+        for hdr in self._find_unit(data_noop, "kg_llm_argmax_partials")["headers"]:
+            if hdr["path"] == abi_hdr:
                 hdr["sha256"] = "c" * 64
         m_noop.write_text(json.dumps(data_noop), encoding="utf-8")
         res_noop = _run_checker(
@@ -1095,7 +1104,7 @@ class CheckLlmAirEquivTests(unittest.TestCase):
             [
                 "docs(ci): describe trailer format\n\n"
                 "Prose paragraph mentioning:\n"
-                "AIR-Change: kg_llm_core #1340\n"
+                "AIR-Change: llm_greedy_argmax_bf16_metal.metal #1340\n"
                 "is not a commit trailer block.\n\n"
                 "Closes #1340"
             ],
@@ -1119,7 +1128,7 @@ class CheckLlmAirEquivTests(unittest.TestCase):
 
         # Changed dump + prose mention only -> FAIL (prose cannot declare a change).
         cand_dir, m_path, data = self._copy_shared_dump("cand-1340-prose-change")
-        self._mutate_unit_source(cand_dir, data, "kg_llm_core", "\n// real change\n")
+        self._mutate_unit_source(cand_dir, data, "llm_greedy_argmax_bf16_metal.metal", "\n// real change\n")
         m_path.write_text(json.dumps(data), encoding="utf-8")
         res_diff = _run_checker(
             [
@@ -1141,7 +1150,7 @@ class CheckLlmAirEquivTests(unittest.TestCase):
     def test_real_metal_comment_only_change_passes_without_declaration_and_fails_if_declared(self) -> None:
         """#1340: comment-only source change with identical real-Metal AIR passes undeclared and fails if declared."""
         cand_dir, m_path, data = self._copy_shared_dump("cand-1340-comment-only")
-        self._mutate_unit_source(cand_dir, data, "kg_llm_core", "\n// comment-only edit with identical AIR\n")
+        self._mutate_unit_source(cand_dir, data, "llm_greedy_argmax_bf16_metal.metal", "\n// comment-only edit with identical AIR\n")
         m_path.write_text(json.dumps(data), encoding="utf-8")
 
         # Undeclared: PASS!
@@ -1153,7 +1162,7 @@ class CheckLlmAirEquivTests(unittest.TestCase):
                 str(cand_dir),
                 "--skip-negative",
                 "--unit",
-                "core",
+                "llm_greedy_argmax_bf16",
             ]
         )
         self.assertEqual(res_pass.returncode, 0, f"stdout:\n{res_pass.stdout}\nstderr:\n{res_pass.stderr}")
@@ -1162,7 +1171,7 @@ class CheckLlmAirEquivTests(unittest.TestCase):
         # Declared despite identical AIR: FAIL!
         repo, rev_range = self._make_trailer_repo(
             "repo-1340-comment-declared",
-            ["style(llm): comment edit\n\nAIR-Change: kg_llm_core #1340"],
+            ["style(llm): comment edit\n\nAIR-Change: llm_greedy_argmax_bf16_metal.metal #1340"],
         )
         res_fail = _run_checker(
             [
@@ -1176,7 +1185,7 @@ class CheckLlmAirEquivTests(unittest.TestCase):
                 rev_range,
                 "--skip-negative",
                 "--unit",
-                "core",
+                "llm_greedy_argmax_bf16",
             ]
         )
         self.assertNotEqual(res_fail.returncode, 0, f"comment-only change with AIR-Change trailer must fail:\n{res_fail.stdout}")
