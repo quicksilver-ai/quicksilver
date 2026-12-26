@@ -41,8 +41,20 @@ Quickpack 0.6.0 accepts the `backend:<name>` shorthands that the [backend status
 
 ## Quickstart (`qpk`, `quickdevice`, and `qsrv`)
 
+`qpk install qsrv` and `qpk install quickdevice` fail today ([#1783](https://github.com/quicksilver-ai/quicksilver/issues/1783), [#1784](https://github.com/quicksilver-ai/quicksilver/issues/1784)). Build the three commands from this repository with Zig 0.17.1. Run these commands in the repository root. The second one downloads the tokenizer code from GitHub.
+
+```sh
+zig build qpk quickdevice -Doptimize=ReleaseSafe -Dprecompile-metal=false
+./scripts/quicktok/fetch-adapter.sh
+zig build qsrv -Doptimize=ReleaseSafe -Dprecompile-metal=false
+export PATH="$PWD/zig-out/bin:$PATH"
+```
+
+Then set up a project in a new folder outside the repository, because the repository root has its own `quickpack.yaml`. The example engine is [TurboNAX](https://github.com/davidtai/turbonax), pinned to one commit:
+
 ```sh
 quickdevice init                           # Probe this machine -> ~/.quickdevice/device.yaml (re-run with --force after OS/driver upgrades)
+mkdir ../my-llm-app && cd ../my-llm-app
 qpk init my-llm-app
 qpk add backend:metal                      # Stage quickmetal at the revision qpk was built from (no build)
 qpk add github:davidtai/turbonax@f509461016512ab5a7fcf97e78a4c15b1a700819
