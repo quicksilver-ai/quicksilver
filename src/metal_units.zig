@@ -74,8 +74,6 @@ pub const OpsRmsNormParams = kg_fusion_msl.OpsRmsNormParams;
 pub const OpsRopeStaticParams = kg_fusion_msl.OpsRopeStaticParams;
 pub const OpsRopeDynamicParams = kg_fusion_msl.OpsRopeDynamicParams;
 pub const OpsReduceParams = kg_fusion_msl.OpsReduceParams;
-pub const ElemGatherMmParams = kg_fusion_msl.ElemGatherMmParams;
-pub const ElemGatherQmmAffineParams = kg_fusion_msl.ElemGatherQmmAffineParams;
 pub const LlmArgmaxParams = kg_fusion_msl.LlmArgmaxParams;
 pub const LlmGdnStepParams = kg_fusion_msl.LlmGdnStepParams;
 pub const LlmCombineParams = kg_fusion_msl.LlmCombineParams;
@@ -558,13 +556,14 @@ pub fn logUntestedDeclaredKernels() void {
 }
 
 /// Single-owner lookup from a `quickgroup-elem` kernel entry name to its `metal_units.Unit`
-/// (carrying both generated MSL source and declared math modes).
+/// (carrying both assembled MSL source and declared math mode).
 pub fn elemUnitFor(fn_name: []const u8) ?Unit {
-    if (!kg_elem.isEntry(fn_name)) return null;
-    for (units[static_units.len..]) |u| {
-        if (u.fn_name) |f| {
-            if (std.mem.eql(u8, f, fn_name)) return u;
-        }
+    const src = kg_elem.sourceFor(fn_name) orelse return null;
+    for ([_]UnitId{
+        .kg_elem_index_sort_quant,
+    }) |id| {
+        const u = get(id);
+        if (u.source.ptr == src.ptr and u.source.len == src.len) return u;
     }
     return null;
 }

@@ -205,7 +205,6 @@ pub const GemvCore = struct {
     contract: c.NodeContract,
     operand_constraints: c.OperandConstraints,
     smem_bytes: u32,
-    metal_attrs: c.MetalAttrProfile,
     metal_std: c.MetalStd,
     fn_const_params: []const []const u8,
     consumed_slots: GemvConsumedSlots,
@@ -230,7 +229,6 @@ pub const GemvCore = struct {
             .contract = contract,
             .operand_constraints = operand_constraints,
             .smem_bytes = 0,
-            .metal_attrs = .full,
             .metal_std = .metal3_2,
             .fn_const_params = &.{},
             .consumed_slots = GemvConsumedSlots.standard,
@@ -260,7 +258,6 @@ pub const GemvCore = struct {
             .contract = contract,
             .operand_constraints = operand_constraints,
             .smem_bytes = smem_bytes,
-            .metal_attrs = .full,
             .metal_std = metal_std,
             .fn_const_params = &.{},
             .consumed_slots = consumed_slots,
@@ -291,7 +288,6 @@ pub const GemvCore = struct {
             .contract = contract,
             .operand_constraints = operand_constraints,
             .smem_bytes = 0,
-            .metal_attrs = .full,
             .metal_std = metal_std,
             .fn_const_params = &.{},
             .consumed_slots = consumed_slots,
@@ -302,12 +298,6 @@ pub const GemvCore = struct {
             .slots = gemv_slots,
             .slot_contracts = gemv_slot_contracts,
         };
-    }
-
-    pub fn withMetalAttrs(self: GemvCore, attrs: c.MetalAttrProfile) GemvCore {
-        var copy = self;
-        copy.metal_attrs = attrs;
-        return copy;
     }
 
     pub fn withFnConstParams(self: GemvCore, fields: []const []const u8) GemvCore {

@@ -989,8 +989,8 @@ test "op_contract T1R: ext/llm ops refuse invalid args, forbidden overlaps, and 
         try qs.ext.llm.dispatchGrouped(dev, &cache, &enc, x, .{ .format = .bf16_nt, .weight = w_bf }, ids, out);
         try qs.ext.llm.dispatchGrouped(dev, &cache, &enc, x, .{ .format = .q4_g64_affine, .weight = w_q4, .scales = scales, .biases = biases }, ids, out);
         try std.testing.expectEqual(@as(usize, 2), CountingMock.dispatch_calls);
-        try std.testing.expectEqualStrings("qs_fus__elem_gather_mm_bf16", CountingMock.boundPipelines()[0]);
-        try std.testing.expectEqualStrings("qs_fus__elem_gather_qmm_affine_bf16", CountingMock.boundPipelines()[1]);
+        try std.testing.expectEqualStrings("qs_gather_mm_bf16", CountingMock.boundPipelines()[0]);
+        try std.testing.expectEqualStrings("qs_gather_qmm_affine_bf16", CountingMock.boundPipelines()[1]);
     }
 
     // 8. dispatchCombine

@@ -27,7 +27,6 @@ const nax_int8_graphs = @import("nax_int8_graphs");
 const nax_bf16_graphs = @import("nax_bf16_graphs");
 const nax_graphs = @import("nax_graphs");
 const ops_graphs = @import("ops_graphs");
-const elem_graphs = @import("elem_graphs");
 const llm_graphs = @import("llm_graphs");
 const nax_bf16_air_proofs = @import("nax_bf16_air_proofs");
 const nax_int8_air_proofs = @import("nax_int8_air_proofs");
@@ -273,7 +272,6 @@ fn mathModeForGraphId(graph_id: []const u8) !fusion.contract.MathMode {
         nax_bf16_graphs.DEVICE_SMOKE_GRAPHS ++
         nax_graphs.DEVICE_SMOKE_GRAPHS ++
         ops_graphs.DEVICE_SMOKE_GRAPHS ++
-        elem_graphs.DEVICE_SMOKE_GRAPHS ++
         llm_graphs.DEVICE_SMOKE_GRAPHS;
     for (all_device_graphs) |entry| {
         switch (entry.graph) {
@@ -522,7 +520,7 @@ fn checkMetalFpContractPolicy(
     std.debug.print("[zero-overhead] PASS (metal-air-mlx-safe): mlx_safe emits FMA + strict fdiv; precise keeps separate fmul+fadd\n", .{});
 }
 
-fn maxAllowedAllocasForElemLlm(graph_id: []const u8) usize {
+fn maxAllowedAllocasForLlm(graph_id: []const u8) usize {
     if (std.mem.eql(u8, graph_id, "llm_moe_route_topk_bf16") or
         std.mem.eql(u8, graph_id, "llm_moe_route_topk_bf16_out_bf16"))
     {
@@ -546,18 +544,18 @@ fn countSubstring(haystack: []const u8, needle: []const u8) usize {
     return count;
 }
 
-fn checkElemLlmAirHygiene(graph_id: []const u8, ir_text: []const u8, max_allocas: usize) !void {
+fn checkLlmAirHygiene(graph_id: []const u8, ir_text: []const u8, max_allocas: usize) !void {
     const defines = countSubstring(ir_text, "\ndefine ") + (if (std.mem.startsWith(u8, ir_text, "define ")) @as(usize, 1) else 0);
     if (defines != 1) {
         if (!builtin.is_test) {
-            std.debug.print("[zero-overhead] FAIL (elem-llm-air {s}): expected 1 define, got {d}\n", .{ graph_id, defines });
+            std.debug.print("[zero-overhead] FAIL (llm-air {s}): expected 1 define, got {d}\n", .{ graph_id, defines });
         }
         return error.UnexpectedOutlinedFunction;
     }
     const allocas = countSubstring(ir_text, " = alloca ");
     if (allocas > max_allocas) {
         if (!builtin.is_test) {
-            std.debug.print("[zero-overhead] FAIL (elem-llm-air {s}): allocas={d} exceeds cap={d}\n", .{ graph_id, allocas, max_allocas });
+            std.debug.print("[zero-overhead] FAIL (llm-air {s}): allocas={d} exceeds cap={d}\n", .{ graph_id, allocas, max_allocas });
         }
         return error.AllocaBudgetExceeded;
     }
@@ -936,20 +934,19 @@ pub fn main(init: std.process.Init) !void {
                 }
 
                 // Exhaustive AIR hygiene (private-memory allocas & outlined calls) for all `nax` (Metal 4.0),
-                // `ops`, `elem`, and `llm` (Metal 3.2) KGDAG units in a single shared loop.
+                // `ops`, and `llm` (Metal 3.2) KGDAG units in a single shared loop.
                 const GroupAirSpec = struct {
                     rid: []const u8,
                     mode: fusion.contract.MathMode,
                     is_metal4: bool,
-                    is_elem_llm: bool,
+                    is_llm: bool,
                 };
                 const nax_ops_count = nax_graphs.DEVICE_SMOKE_GRAPHS.len + ops_graphs.DEVICE_SMOKE_GRAPHS.len;
-                const elem_llm_count = elem_graphs.DEVICE_SMOKE_GRAPHS.len + llm_graphs.DEVICE_SMOKE_GRAPHS.len;
+                const llm_count = llm_graphs.DEVICE_SMOKE_GRAPHS.len;
                 const group_hygiene = comptime blk: {
                     const combined =
                         nax_graphs.DEVICE_SMOKE_GRAPHS ++
                         ops_graphs.DEVICE_SMOKE_GRAPHS ++
-                        elem_graphs.DEVICE_SMOKE_GRAPHS ++
                         llm_graphs.DEVICE_SMOKE_GRAPHS;
                     var list: [combined.len]GroupAirSpec = undefined;
                     for (combined, 0..) |entry, idx| {
@@ -964,7 +961,7 @@ pub fn main(init: std.process.Init) !void {
                             .rid = r.id(),
                             .mode = fusion.contract.pipelineMathMode(entry.math_order, entry.group),
                             .is_metal4 = is_m4,
-                            .is_elem_llm = idx >= nax_ops_count,
+                            .is_llm = idx >= nax_ops_count,
                         };
                     }
                     break :blk list;
@@ -986,14 +983,14 @@ pub fn main(init: std.process.Init) !void {
                         if (item.is_metal4) "metal4.0" else "metal3.2",
                         item.mode,
                         true,
-                        item.is_elem_llm,
+                        item.is_llm,
                         src_path,
                         ll_path,
                     );
                     const ir = try cwd.readFileAlloc(io, ll_path, allocator, .limited(8 * 1024 * 1024));
                     defer allocator.free(ir);
-                    if (item.is_elem_llm) {
-                        try checkElemLlmAirHygiene(item.rid, ir, maxAllowedAllocasForElemLlm(item.rid));
+                    if (item.is_llm) {
+                        try checkLlmAirHygiene(item.rid, ir, maxAllowedAllocasForLlm(item.rid));
                     } else {
                         const ksym = try std.fmt.allocPrint(allocator, "qs_fus__{s}", .{item.rid});
                         defer allocator.free(ksym);
@@ -1001,7 +998,7 @@ pub fn main(init: std.process.Init) !void {
                     }
                 }
                 std.debug.print("[zero-overhead] PASS (metal-air-nax-ops-hygiene): {d} nax+ops units verified (0 user spills, 0 outlined helpers)\n", .{nax_ops_count});
-                std.debug.print("[zero-overhead] PASS (metal-air-elem-llm-hygiene): {d}/{d} units defines=1, warns=0, allocas<=cap\n", .{ elem_llm_count, elem_llm_count });
+                std.debug.print("[zero-overhead] PASS (metal-air-llm-hygiene): {d}/{d} units defines=1, warns=0, allocas<=cap\n", .{ llm_count, llm_count });
             },
             .absent => |info| {
                 defer allocator.free(info.stderr);
@@ -1069,17 +1066,17 @@ test "zero-overhead: mutant detector catches identical IR and passes on differin
     try std.testing.expectError(error.EmptyHookOverheadDetected, checkPairAndMutant("unit-overhead", base_ir, diff_ir, diff_ir));
 }
 
-test "zero-overhead: checkElemLlmAirHygiene enforces defines==1 and alloca budget" {
+test "zero-overhead: checkLlmAirHygiene enforces defines==1 and alloca budget" {
     const clean_ir = "define void @k() {\n  ret void\n}\n";
     const one_alloca_ir = "define void @k() {\n  %a = alloca [16 x float]\n  ret void\n}\n";
     const two_defines_ir = "define void @helper() {\n  ret void\n}\ndefine void @k() {\n  ret void\n}\n";
 
-    try checkElemLlmAirHygiene("elem_gather_mm_bf16", clean_ir, maxAllowedAllocasForElemLlm("elem_gather_mm_bf16"));
-    try checkElemLlmAirHygiene("llm_moe_route_topk_bf16", one_alloca_ir, maxAllowedAllocasForElemLlm("llm_moe_route_topk_bf16"));
-    try std.testing.expectEqual(@as(usize, 2), maxAllowedAllocasForElemLlm("llm_paged_gqa_attn_bf16"));
-    try std.testing.expectError(error.UnexpectedOutlinedFunction, checkElemLlmAirHygiene("k", "", 0));
-    try std.testing.expectError(error.UnexpectedOutlinedFunction, checkElemLlmAirHygiene("k", two_defines_ir, 0));
-    try std.testing.expectError(error.AllocaBudgetExceeded, checkElemLlmAirHygiene("k", one_alloca_ir, 0));
+    try checkLlmAirHygiene("llm_combine_bf16", clean_ir, maxAllowedAllocasForLlm("llm_combine_bf16"));
+    try checkLlmAirHygiene("llm_moe_route_topk_bf16", one_alloca_ir, maxAllowedAllocasForLlm("llm_moe_route_topk_bf16"));
+    try std.testing.expectEqual(@as(usize, 2), maxAllowedAllocasForLlm("llm_paged_gqa_attn_bf16"));
+    try std.testing.expectError(error.UnexpectedOutlinedFunction, checkLlmAirHygiene("k", "", 0));
+    try std.testing.expectError(error.UnexpectedOutlinedFunction, checkLlmAirHygiene("k", two_defines_ir, 0));
+    try std.testing.expectError(error.AllocaBudgetExceeded, checkLlmAirHygiene("k", one_alloca_ir, 0));
 }
 
 test "zero-overhead: verifyPinnedMetalToolchain conforms to metal_verify_record single-owner rules" {

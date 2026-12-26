@@ -146,11 +146,6 @@ typedef atomic_uint        qs_atomic_u32;
     , uint2 qs_tg2 [[threadgroup_position_in_grid]] \
     , uint qs_lane [[thread_index_in_simdgroup]]
 #define QS_METAL_TG2_LANE_PASS_ATTRS , qs_tg2, qs_lane
-#define QS_METAL_TG2_LANE_SG_ATTRS \
-    , uint2 qs_tg2 [[threadgroup_position_in_grid]] \
-    , uint qs_sgi [[simdgroup_index_in_threadgroup]] \
-    , uint qs_lane [[thread_index_in_simdgroup]]
-#define QS_METAL_TG2_LANE_SG_PASS_ATTRS , qs_tg2, qs_sgi, qs_lane
 #define QS_METAL_TG3_LANE_ATTRS \
     , uint3 qs_tg3 [[threadgroup_position_in_grid]] \
     , uint qs_lane [[thread_index_in_simdgroup]]
@@ -291,8 +286,6 @@ typedef qs_u32             qs_atomic_u32;
 #define QS_METAL_TG1_LANE_ATTRS
 #define QS_METAL_TG2_LANE_ATTRS
 #define QS_METAL_TG2_LANE_PASS_ATTRS
-#define QS_METAL_TG2_LANE_SG_ATTRS
-#define QS_METAL_TG2_LANE_SG_PASS_ATTRS
 #define QS_METAL_TG3_LANE_ATTRS
 #define QS_METAL_TG3_LANE_PASS_ATTRS
 #define QS_GRID1_X()          (QS_BLOCK_IDX_X() * QS_BLOCK_DIM_X() + QS_THREAD_IDX_X())

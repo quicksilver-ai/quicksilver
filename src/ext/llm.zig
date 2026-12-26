@@ -1303,8 +1303,8 @@ pub const grouped_contract: op_contract.OpContract(
         },
     }),
     .kernels = .init(.{
-        .metal_bf16 = &.{"qs_fus__elem_gather_mm_bf16"},
-        .metal_q4 = &.{"qs_fus__elem_gather_qmm_affine_bf16"},
+        .metal_bf16 = &.{"qs_gather_mm_bf16"},
+        .metal_q4 = &.{"qs_gather_qmm_affine_bf16"},
     }),
     .dims = groupedDims,
 };
@@ -1332,54 +1332,39 @@ fn dispatchGroupedMetal(
 ) Error!void {
     if (v.dims.M == 0 or v.dims.N == 0) return;
     const q4 = v.route == .metal_q4;
-    const fn_name_z = grouped_contract.kernels.get(v.route)[0];
-    const u = metal_units.findDeclared(&ext_llm_kernels.ELEM_GATHER, fn_name_z) orelse return Error.FunctionNotFound;
+    const p: QsGatherMmParams = .{
+        .M = v.dims.M,
+        .N = v.dims.N,
+        .K = v.dims.K,
+        .E = v.dims.E,
+        .lhs_rows = v.dims.lhs_rows,
+        .has_lhs_idx = v.dims.has_lhs_idx,
+        .has_rhs_idx = 1,
+        .transpose_w = v.dims.transpose_w,
+        .group_size = 64,
+        .bits = 4,
+        .lhs_is_u32 = 0,
+        .rhs_is_u32 = 0,
+    };
     const pipe = try cache.getOrCompileBundle(dev, .{
-        .msl_source = u.source,
-        .fn_name_z = fn_name_z,
-        .math_mode = u.modes[0],
+        .msl_source = kg_elem.INDEX_SORT_QUANT_MSL,
+        .fn_name_z = grouped_contract.kernels.get(v.route)[0],
+        .math_mode = metal_units.primaryMode(.kg_elem_index_sort_quant),
     });
     const ticket = v.ticket();
     try enc.bindPipeline(ticket, pipe);
-    try enc.setTensorReadOnly(ids, 0);
-    try enc.setTensorReadOnly(ids, 1);
-    try enc.setTensorReadOnly(x, 2);
-    try enc.setTensorReadOnly(bank.weight, 3);
+    try enc.setTensorReadOnly(x, 0);
+    try enc.setTensorReadOnly(bank.weight, 1);
     if (q4) {
-        const p: metal_units.ElemGatherQmmAffineParams = .{
-            .m_dim = v.dims.M,
-            .n_dim = v.dims.N,
-            .k_dim = v.dims.K,
-            .lhs_rows = v.dims.lhs_rows,
-            .has_lhs_idx = v.dims.has_lhs_idx,
-            .lhs_is_u32 = 0,
-            .num_experts = v.dims.E,
-            .has_rhs_idx = 1,
-            .rhs_is_u32 = 0,
-            .group_size = 64,
-            .bits = 4,
-        };
-        try enc.setTensorReadOnly(bank.scales.?, 4);
-        try enc.setTensorReadOnly(bank.biases.?, 5);
-        try enc.setTensor(out, 6);
-        try enc.setValue(metal_units.ElemGatherQmmAffineParams, &p, 7);
-    } else {
-        const p: metal_units.ElemGatherMmParams = .{
-            .m_dim = v.dims.M,
-            .n_dim = v.dims.N,
-            .k_dim = v.dims.K,
-            .lhs_rows = v.dims.lhs_rows,
-            .has_lhs_idx = v.dims.has_lhs_idx,
-            .lhs_is_u32 = 0,
-            .num_experts = v.dims.E,
-            .has_rhs_idx = 1,
-            .rhs_is_u32 = 0,
-            .transpose_w = v.dims.transpose_w,
-        };
-        try enc.setTensor(out, 4);
-        try enc.setValue(metal_units.ElemGatherMmParams, &p, 5);
+        try enc.setTensorReadOnly(bank.scales.?, 2);
+        try enc.setTensorReadOnly(bank.biases.?, 3);
     }
-    try enc.launchThreadgroups(ticket, .{ v.dims.M, (v.dims.N + 7) / 8, 1 }, .{ 64, 1, 1 });
+    const base: u32 = if (q4) 4 else 2;
+    try enc.setTensorReadOnly(ids, base);
+    try enc.setTensorReadOnly(ids, base + 1);
+    try enc.setTensor(out, base + 2);
+    try enc.setValue(QsGatherMmParams, &p, base + 3);
+    try enc.launchThreadgroups(ticket, .{ p.M, (p.N + 7) / 8, 1 }, .{ 64, 1, 1 });
 }
 
 /// Token-major grouped expert projection reusing the MLX gather kernel ABI.
@@ -2027,7 +2012,7 @@ test "ext.llm: every dispatched kernel literal matches quickgroup-llm or quickgr
     defer known.deinit();
     for (kg_llm.CORE_ENTRIES) |e| try known.put(e, {});
     for (kg_llm.TRANSCENDENTAL_ENTRIES) |e| try known.put(e, {});
-    for (kg_elem.GATHER_MM_ENTRIES) |e| try known.put(e, {});
+    for (kg_elem.INDEX_SORT_QUANT_ENTRIES) |e| try known.put(e, {});
     try known.put(gate_up_cuda_entry, {});
 
     var dispatched = std.StringHashMap(void).init(std.testing.allocator);

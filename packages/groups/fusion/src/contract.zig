@@ -141,8 +141,6 @@ pub const MetalAttrProfile = enum {
     tg1_tid,
     /// 2D threadgroup index + simd lane index (`QS_METAL_TG2_LANE_ATTRS`: `uint2 qs_tg2, uint qs_lane`).
     tg2_lane,
-    /// 2D threadgroup index + simdgroup + simd lane index (`QS_METAL_TG2_LANE_SG_ATTRS`: `uint2 qs_tg2, uint qs_sgi, uint qs_lane`).
-    tg2_lane_sg,
     /// 3D threadgroup index + simd lane index (`QS_METAL_TG3_LANE_ATTRS`: `uint3 qs_tg3, uint qs_lane`).
     tg3_lane,
 };

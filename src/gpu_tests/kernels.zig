@@ -1266,6 +1266,7 @@ test "gpu: quickgroup-llm qs_llm_argmax_partials_f32 bit-exact parity vs llm_ref
 test "gpu: metal_units precompiled metallibs hit on Metal for all declared units and modes (B-T2)" {
     const allocator = std.testing.allocator;
     const kg_common = @import("quickgroup_common");
+    const kg_elem = @import("quickgroup_elem");
     const kg_formats = @import("quickgroup_formats");
     const kg_ops = @import("quickgroup_ops");
     const fusion_gen = @import("qs_fusion_generated");
@@ -1287,8 +1288,9 @@ test "gpu: metal_units precompiled metallibs hit on Metal for all declared units
     const misses_before = mc.C.call(.qs_library_precompiled_miss_count, .{});
     var checks_run: usize = 0;
 
-    // 1. quickgroup-ops static units across all declared modes (including .mlx_stock).
+    // 1. quickgroup-elem + quickgroup-ops units across all declared modes (including .mlx_stock).
     const ops_checks = [_]struct { id: qs.metal_units.UnitId, src: []const u8, fn_z: [:0]const u8 }{
+        .{ .id = .kg_elem_index_sort_quant, .src = kg_elem.INDEX_SORT_QUANT_MSL, .fn_z = "qs_gather_mm_bf16" },
         .{ .id = .kg_ops_copy, .src = kg_ops.COPY_MSL, .fn_z = "qs_embed_take_bf16" },
         .{ .id = .kg_ops_layout, .src = kg_ops.LAYOUT_MSL, .fn_z = "qs_elemwise_bf16" },
         .{ .id = .kg_ops_matmul_mlx, .src = kg_ops.MATMUL_MLX_MSL, .fn_z = "qs_bf16_mlx_gemv_nt_m1_bf16" },
@@ -1310,26 +1312,6 @@ test "gpu: metal_units precompiled metallibs hit on Metal for all declared units
                 ctx.dev.raw,
                 chk.src.ptr,
                 chk.src.len,
-                m32_lv,
-                @intFromEnum(mode),
-            }));
-            checks_run += 1;
-        }
-    }
-    // 1b. KGDAG quickgroup-elem entry across all declared modes (.mlx_safe + .mlx_stock).
-    {
-        const elem_u = qs.metal_units.getFusion("qs_fus__elem_gather_mm_bf16");
-        expected_checks += elem_u.modes.len;
-        for (elem_u.modes) |mode| {
-            _ = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
-                .fn_name_z = "qs_fus__elem_gather_mm_bf16",
-                .msl_source = elem_u.source,
-                .math_mode = mode,
-            });
-            try std.testing.expectEqual(@as(c_int, 1), mc.C.call(.qs_library_is_precompiled, .{
-                ctx.dev.raw,
-                elem_u.source.ptr,
-                elem_u.source.len,
                 m32_lv,
                 @intFromEnum(mode),
             }));
@@ -3532,7 +3514,7 @@ test "gpu: rdna_qwen4_aux (all 16 portable Qwen4 Form A ops) parity" {
 
 test "gpu: report declared runtime kernels not dispatched during GPU suite" {
     const summary = qs.metal_units.declaredDispatchSummary();
-    try std.testing.expectEqual(@as(usize, 79), summary.declared_core);
+    try std.testing.expectEqual(@as(usize, 77), summary.declared_core);
     try std.testing.expectEqual(@as(usize, 13), summary.declared_mlx);
     qs.metal_units.logUntestedDeclaredKernels();
 }
