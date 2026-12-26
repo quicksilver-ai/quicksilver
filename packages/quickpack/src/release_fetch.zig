@@ -17,6 +17,8 @@ const scanner = @import("scanner.zig");
 const semver = @import("semver.zig");
 const store = @import("store.zig");
 const tools = @import("tools.zig");
+const tree_walk = @import("tree_walk.zig");
+const trust = @import("trust.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -156,6 +158,8 @@ pub const PrebuiltHost = struct {
     release_key_sha256: ?[]const u8 = null,
     /// Unit-test-only official pin override (honored solely when `comptime builtin.is_test`).
     unit_test_official_pin: ?[]const u8 = null,
+    trust_publishers: []const trust.TrustPublisherOverride = &.{},
+    allow_tty_trust_prompt: bool = false,
     home_env: home_env_mod.HomeEnv = .{},
     host_backend_abi: u32 = HOST_BACKEND_ABI,
     host_engine_abi: u32 = HOST_ENGINE_ABI,
@@ -166,6 +170,8 @@ pub const PrebuiltHost = struct {
         profile: *const quickdevice.DeviceProfile,
         release_key_path: ?[]const u8,
         release_key_sha256: ?[]const u8,
+        trust_publishers: []const trust.TrustPublisherOverride,
+        allow_tty_trust_prompt: bool,
         home_env: home_env_mod.HomeEnv,
     ) PrebuiltHost {
         return .{
@@ -177,6 +183,8 @@ pub const PrebuiltHost = struct {
             .device_profile = profile,
             .release_key_path = release_key_path,
             .release_key_sha256 = release_key_sha256,
+            .trust_publishers = trust_publishers,
+            .allow_tty_trust_prompt = allow_tty_trust_prompt,
             .home_env = home_env,
         };
     }
@@ -417,7 +425,7 @@ pub const ReleaseMetadata = struct {
 
     pub fn findSourceArchive(self: *const ReleaseMetadata) ?*const MetadataAsset {
         for (self.assets.items) |*as| {
-            if (std.mem.eql(u8, as.name, self.source_archive)) return as;
+            if (!as.is_prebuilt and std.mem.eql(u8, as.name, self.source_archive)) return as;
         }
         return null;
     }
@@ -481,6 +489,13 @@ pub const ReleaseMetadata = struct {
         if (locked_archive_name) |lname| {
             for (self.assets.items) |*as| {
                 if (!std.mem.eql(u8, as.name, lname)) continue;
+                if (!as.is_prebuilt and !std.mem.eql(u8, as.name, self.source_archive)) {
+                    std.debug.print(
+                        "qpk: locked source archive '{s}' for '{s}' does not match release.json source_archive '{s}'\n",
+                        .{ lname, pkg_name, self.source_archive },
+                    );
+                    return error.InvalidReleaseMetadata;
+                }
                 if (from_source and as.is_prebuilt) {
                     std.debug.print(
                         "qpk: --from-source contradicts locked archive '{s}' (prebuilt) for '{s}'; run `qpk lock --from-source` or `qpk update --from-source {s}` to relock from source\n",
@@ -538,6 +553,7 @@ pub const SelectedReleaseArchive = struct {
     source_download_url: []u8,
     source_sha256: [64]u8,
     is_prebuilt: bool,
+    signature_verified: bool = false,
     os: ?[]u8 = null,
     arch: ?[]u8 = null,
     min_os: ?[]u8 = null,
@@ -920,23 +936,6 @@ fn slugOwner(slug: []const u8) ?[]const u8 {
     return owner;
 }
 
-fn thirdPartyPublisherKeyPathAlloc(a: Allocator, home_env: home_env_mod.HomeEnv, slug: []const u8) Allocator.Error!?[]u8 {
-    const owner = slugOwner(slug) orelse return null;
-    if (home_env.xdg_config_home) |xdg| {
-        const t = std.mem.trimEnd(u8, xdg, "/");
-        if (t.len > 0 and std.fs.path.isAbsolute(t)) {
-            return try std.fmt.allocPrint(a, "{s}/qpk/publishers/{s}.pem", .{ t, owner });
-        }
-    }
-    if (home_env.home) |h| {
-        const t = std.mem.trimEnd(u8, h, "/");
-        if (t.len > 0) {
-            return try std.fmt.allocPrint(a, "{s}/.config/qpk/publishers/{s}.pem", .{ t, owner });
-        }
-    }
-    return null;
-}
-
 const SignatureVerdict = enum {
     verified,
     untrusted_third_party_fallback,
@@ -956,27 +955,32 @@ fn readOptionalRegularFileAlloc(a: Allocator, abs_path: []const u8, max_bytes: u
     };
 }
 
-/// Verifies `SHA256SUMS.sig` against a pinned publisher public key for a candidate
-/// prebuilt archive (#1641, D2):
+/// Verifies `SHA256SUMS.sig` against a pinned publisher public key for a release
+/// (#1641 + #1550):
+/// - The signature authenticates `SHA256SUMS`, so whenever a key is known (official
+///   `quicksilver-ai/*` compiled-in key, test-build override, publisher in
+///   `~/.config/qpk/allowed_signers`, or `--trust-publisher`), verification runs BEFORE
+///   any archive (ready-built OR source) is used and missing/invalid signatures FAIL CLOSED.
 /// - Official `quicksilver-ai/*` releases ALWAYS verify against the compiled-in
 ///   `OFFICIAL_RELEASE_KEY_SHA256` fingerprint (embedded from `packages/quickpack/release-key.sha256`).
 ///   In all normal/release builds (`ALLOW_TEST_RELEASE_KEY == false`), both `QPK_RELEASE_KEY_SHA256`
-///   and `QPK_RELEASE_KEY` are hard-refused regardless of API URL, and `~/.config/qpk/publishers/`
-///   is never consulted for `quicksilver-ai/*`. Missing or invalid signatures FAIL CLOSED.
-/// - Third-party repos verify against `~/.config/qpk/publishers/<owner>.pem` (or
-///   `$XDG_CONFIG_HOME/qpk/publishers/<owner>.pem`); when no pinned key exists locally, returns
-///   `.untrusted_third_party_fallback` so the caller builds from source per D2.
+///   and `QPK_RELEASE_KEY` are hard-refused regardless of API URL, and `allowed_signers`
+///   is never consulted for `quicksilver-ai/*`.
+/// - Third-party repos verify Git-style SSH signatures (`SHA256SUMS.sig` + `release.pub`,
+///   namespace `qpk-release`) via `trust.verifyThirdPartySshRelease`.
 /// - Only dedicated `-Dallow-test-release-key=true` test builds honor `QPK_RELEASE_KEY_SHA256`
 ///   and `QPK_RELEASE_KEY`.
-pub fn verifyReleaseSignatureForPrebuilt(
+pub fn verifyReleaseSignature(
     a: Allocator,
     io: std.Io,
     repo_slug: []const u8,
     host: PrebuiltHost,
+    wants_prebuilt: bool,
     sums_body: []const u8,
     sums_map: *const std.StringArrayHashMapUnmanaged([64]u8),
     sig_bytes_opt: ?[]const u8,
     rel_pem_bytes_opt: ?[]const u8,
+    rel_pub_bytes_opt: ?[]const u8,
     tool_env: tools.EnvLookup,
 ) Error!SignatureVerdict {
     const is_official = isOfficialRepoSlug(repo_slug);
@@ -999,7 +1003,7 @@ pub fn verifyReleaseSignatureForPrebuilt(
         }
         if (host.release_key_path != null) {
             std.debug.print(
-                "qpk: QPK_RELEASE_KEY is disabled in release builds; official quicksilver-ai/* releases use the compiled-in fingerprint and third-party publishers use ~/.config/qpk/publishers/<owner>.pem\n",
+                "qpk: QPK_RELEASE_KEY is disabled in release builds; official quicksilver-ai/* releases use the compiled-in fingerprint and third-party publishers use ~/.config/qpk/allowed_signers (`qpk trust add`)\n",
                 .{},
             );
             return error.InvalidReleaseSignature;
@@ -1026,44 +1030,42 @@ pub fn verifyReleaseSignatureForPrebuilt(
     }
 
     if (!is_official and explicit_pem_bytes == null and pinned_fp == null) {
-        // Third-party repo: look up `~/.config/qpk/publishers/<owner>.pem`.
-        const key_path_opt = try thirdPartyPublisherKeyPathAlloc(a, host.home_env, repo_slug);
-        defer if (key_path_opt) |p| a.free(p);
-        if (key_path_opt) |kp| {
-            const parent = std.fs.path.dirname(kp) orelse ".";
-            const base = std.fs.path.basename(kp);
-            const real_parent_opt = fsopen.canonicalPathOptional(a, parent) catch |err| switch (err) {
-                fsopen.Error.OutOfMemory => return error.OutOfMemory,
-                else => return error.InvalidReleaseSignature,
-            };
-            defer if (real_parent_opt) |rp| a.free(rp);
-            if (real_parent_opt) |real_parent| {
-                var pdir = store.Dir.openPath(a, real_parent) catch return error.InvalidReleaseSignature;
-                defer pdir.close();
-                explicit_pem_bytes = fsopen.readOptional(a, pdir.fd, base, .{
-                    .source = .project,
-                    .max_bytes = 64 * 1024,
-                }) catch |err| switch (err) {
-                    fsopen.Error.OutOfMemory => return error.OutOfMemory,
-                    else => return error.InvalidReleaseSignature,
-                };
-            }
-        }
-        if (explicit_pem_bytes == null) {
-            return .untrusted_third_party_fallback;
-        }
+        const owner = slugOwner(repo_slug) orelse return error.InvalidReleaseSignature;
+        const outcome = trust.verifyThirdPartySshRelease(
+            a,
+            io,
+            owner,
+            repo_slug,
+            host.home_env,
+            host.trust_publishers,
+            wants_prebuilt,
+            wants_prebuilt and host.allow_tty_trust_prompt,
+            sums_body,
+            sums_map,
+            sig_bytes_opt,
+            rel_pub_bytes_opt,
+            tool_env,
+        ) catch |err| switch (err) {
+            trust.Error.OutOfMemory => return error.OutOfMemory,
+            else => return error.InvalidReleaseSignature,
+        };
+        return switch (outcome) {
+            .verified => .verified,
+            .untrusted_fallback => .untrusted_third_party_fallback,
+            .failed_closed => error.InvalidReleaseSignature,
+        };
     }
 
     const sig_bytes = sig_bytes_opt orelse {
         std.debug.print(
-            "qpk: refusing ready-built release for '{s}': missing SHA256SUMS.sig\n",
+            "qpk: refusing release for '{s}': missing SHA256SUMS.sig\n",
             .{repo_slug},
         );
         return error.InvalidReleaseSignature;
     };
     const pem_bytes: []const u8 = explicit_pem_bytes orelse (rel_pem_bytes_opt orelse {
         std.debug.print(
-            "qpk: refusing ready-built release for '{s}': missing release.pem public key\n",
+            "qpk: refusing release for '{s}': missing release.pem public key\n",
             .{repo_slug},
         );
         return error.InvalidReleaseSignature;
@@ -1110,7 +1112,7 @@ pub fn verifyReleaseSignatureForPrebuilt(
     if (pinned_fp) |want_fp| {
         if (!std.ascii.eqlIgnoreCase(&got_fp, want_fp)) {
             std.debug.print(
-                "qpk: refusing ready-built release for '{s}': publisher key fingerprint {s} does not match pinned {s}\n",
+                "qpk: refusing release for '{s}': publisher key fingerprint {s} does not match pinned {s}\n",
                 .{ repo_slug, got_fp, want_fp },
             );
             return error.InvalidReleaseSignature;
@@ -1122,7 +1124,7 @@ pub fn verifyReleaseSignatureForPrebuilt(
         if (sums_map.get("release.pem")) |want_pem_sha| {
             const got_pem_sha = fsopen.sha256BytesHex(pem_bytes);
             if (!std.ascii.eqlIgnoreCase(&got_pem_sha, &want_pem_sha)) {
-                std.debug.print("qpk: refusing ready-built release for '{s}': signed release.pem digest mismatch\n", .{repo_slug});
+                std.debug.print("qpk: refusing release for '{s}': signed release.pem digest mismatch\n", .{repo_slug});
                 return error.InvalidReleaseSignature;
             }
         }
@@ -1142,12 +1144,96 @@ pub fn verifyReleaseSignatureForPrebuilt(
     defer ver_res.deinit(a);
     if (ver_res.status != .exited or ver_res.status.exited != 0) {
         std.debug.print(
-            "qpk: refusing ready-built release for '{s}': SHA256SUMS.sig verification failed\n",
+            "qpk: refusing release for '{s}': SHA256SUMS.sig verification failed\n",
             .{repo_slug},
         );
         return error.InvalidReleaseSignature;
     }
     return .verified;
+}
+
+pub const AuthorizedArchive = struct {
+    asset: *const MetadataAsset,
+    selection_note: []const u8,
+    signature_verified: bool,
+};
+
+/// Single owner answering "may this release archive be used?" (#1550).
+/// Enforces all three release-authorization invariants before any archive is downloaded:
+/// 1. Asset `kind` and its intended use MUST agree (`source_archive` must be `kind: "source"`).
+/// 2. Whenever a publisher key is known (official `quicksilver-ai/*` compiled-in key, test
+///    override, `~/.config/qpk/allowed_signers`, or `--trust-publisher`), `SHA256SUMS.sig`
+///    MUST verify BEFORE any archive (ready-built OR source) is authorized.
+/// 3. Without a known key, a ready-built archive is never authorized (unless interactive TTY
+///    TOFU verifies and records the key); only the `kind: "source"` archive (`meta.source_archive`)
+///    is authorized, and post-extract verification refuses any ready-built binaries inside it.
+pub fn authorizeReleaseArchive(
+    a: Allocator,
+    io: std.Io,
+    meta: *const ReleaseMetadata,
+    initial_choice: *const ArchiveChoice,
+    locked_archive_name: ?[]const u8,
+    pkg_name: []const u8,
+    repo_slug: []const u8,
+    host: PrebuiltHost,
+    sums_body: []const u8,
+    sums_map: *const std.StringArrayHashMapUnmanaged([64]u8),
+    sig_bytes_opt: ?[]const u8,
+    rel_pem_bytes_opt: ?[]const u8,
+    rel_pub_bytes_opt: ?[]const u8,
+    tool_env: tools.EnvLookup,
+) Error!AuthorizedArchive {
+    const src_asset = meta.findSourceArchive() orelse return error.InvalidReleaseMetadata;
+    const candidate = initial_choice.asset;
+    if (!candidate.is_prebuilt and !std.mem.eql(u8, candidate.name, meta.source_archive)) {
+        return error.InvalidReleaseMetadata;
+    }
+
+    const sig_verdict = try verifyReleaseSignature(
+        a,
+        io,
+        repo_slug,
+        host,
+        candidate.is_prebuilt,
+        sums_body,
+        sums_map,
+        sig_bytes_opt,
+        rel_pem_bytes_opt,
+        rel_pub_bytes_opt,
+        tool_env,
+    );
+
+    if (sig_verdict == .verified) {
+        return .{
+            .asset = candidate,
+            .selection_note = initial_choice.selection_note,
+            .signature_verified = true,
+        };
+    }
+
+    // `.untrusted_third_party_fallback`: no known key for this third-party publisher.
+    // Ready-built archives are never allowed without a verified signature.
+    if (candidate.is_prebuilt) {
+        if (locked_archive_name != null) {
+            const owner = slugOwner(repo_slug) orelse repo_slug;
+            std.debug.print(
+                "qpk: refusing locked ready-built archive '{s}' for '{s}': no trusted publisher key (run `qpk trust add {s} <key>`, pass `--trust-publisher`, or relock with `qpk lock --from-source`)\n",
+                .{ candidate.name, pkg_name, owner },
+            );
+            return error.InvalidReleaseSignature;
+        }
+        return .{
+            .asset = src_asset,
+            .selection_note = SOURCE_FALLBACK_UNSIGNED_THIRD_PARTY_NOTE,
+            .signature_verified = false,
+        };
+    }
+
+    return .{
+        .asset = src_asset,
+        .selection_note = initial_choice.selection_note,
+        .signature_verified = false,
+    };
 }
 
 /// Single Zig owner for listing a `github:<owner>/<repo>` repository's public releases (#1549).
@@ -1509,6 +1595,20 @@ pub fn parseReleaseMetadataJsonAlloc(a: Allocator, raw_json: []const u8) Error!R
         if (!manifest.isSafeName(name_s) or !isLowerHex64(sha_s)) return error.InvalidReleaseMetadata;
         const is_prebuilt = std.mem.eql(u8, kind_s, "prebuilt");
         if (!is_prebuilt and !std.mem.eql(u8, kind_s, "source")) return error.InvalidReleaseMetadata;
+        for (meta.assets.items) |prev| {
+            if (std.mem.eql(u8, prev.name, name_s)) return error.InvalidReleaseMetadata;
+        }
+        if (!is_prebuilt) {
+            // `kind: "source"` assets may only carry `name`, `sha256`, `kind` (never prebuilt
+            // metadata like `os`, `arch`, `backend`, `abi`, or `binaries`).
+            var skit = ao.iterator();
+            while (skit.next()) |skv| {
+                const sk = skv.key_ptr.*;
+                if (!std.mem.eql(u8, sk, "name") and !std.mem.eql(u8, sk, "sha256") and !std.mem.eql(u8, sk, "kind")) {
+                    return error.InvalidReleaseMetadata;
+                }
+            }
+        }
 
         var ma: MetadataAsset = .{
             .name = try a.dupe(u8, name_s),
@@ -1742,6 +1842,16 @@ pub fn parseReleaseMetadataJsonAlloc(a: Allocator, raw_json: []const u8) Error!R
         try meta.assets.append(a, ma);
     }
 
+    // Asset kind and use MUST agree: `source_archive` must name an asset in `assets` with
+    // `kind == "source"` (never a `kind == "prebuilt"` archive or an undeclared name).
+    if (meta.findSourceArchive() == null) {
+        std.debug.print(
+            "qpk: invalid release.json for '{s}': source_archive '{s}' does not name a kind=\"source\" asset\n",
+            .{ meta.tag, meta.source_archive },
+        );
+        return error.InvalidReleaseMetadata;
+    }
+
     return meta;
 }
 
@@ -1753,6 +1863,7 @@ fn buildSelectedArchiveAlloc(
     src_asset: *const MetadataAsset,
     src_download_url: []const u8,
     selection_note: []const u8,
+    signature_verified: bool,
 ) Allocator.Error!SelectedReleaseArchive {
     const tag_d = try a.dupe(u8, meta.tag);
     errdefer a.free(tag_d);
@@ -1787,6 +1898,7 @@ fn buildSelectedArchiveAlloc(
         .source_download_url = src_url_d,
         .source_sha256 = src_asset.sha256,
         .is_prebuilt = chosen.is_prebuilt,
+        .signature_verified = signature_verified,
         .os = os_d,
         .arch = arch_d,
         .min_os = min_os_d,
@@ -1880,36 +1992,39 @@ pub fn resolveVerifiedArchiveForRelease(
 
     var choice = (try meta.selectArchiveForHost(a, host, from_source)) orelse return error.InvalidReleaseMetadata;
     defer choice.deinit(a);
-    var chosen = choice.asset;
-    var effective_note: []const u8 = choice.selection_note;
 
-    if (chosen.is_prebuilt) {
-        var sig_bytes: ?[]u8 = null;
-        defer if (sig_bytes) |b| a.free(b);
-        if (release.findAsset("SHA256SUMS.sig")) |sig_as| {
-            sig_bytes = try fetchOptionalReleaseFileAlloc(a, io, "GitHub SHA256SUMS.sig fetch", sig_as.download_url, tool_env);
-        }
-        var pem_bytes: ?[]u8 = null;
-        defer if (pem_bytes) |b| a.free(b);
-        if (release.findAsset("release.pem")) |pem_as| {
-            pem_bytes = try fetchOptionalReleaseFileAlloc(a, io, "GitHub release.pem fetch", pem_as.download_url, tool_env);
-        }
-        const sig_verdict = try verifyReleaseSignatureForPrebuilt(
-            a,
-            io,
-            repo_slug,
-            host,
-            sums_http.body,
-            &sums,
-            sig_bytes,
-            pem_bytes,
-            tool_env,
-        );
-        if (sig_verdict == .untrusted_third_party_fallback) {
-            chosen = meta.findSourceArchive() orelse return error.InvalidReleaseMetadata;
-            effective_note = SOURCE_FALLBACK_UNSIGNED_THIRD_PARTY_NOTE;
-        }
+    var sig_bytes: ?[]u8 = null;
+    defer if (sig_bytes) |b| a.free(b);
+    if (release.findAsset("SHA256SUMS.sig")) |sig_as| {
+        sig_bytes = try fetchOptionalReleaseFileAlloc(a, io, "GitHub SHA256SUMS.sig fetch", sig_as.download_url, tool_env);
     }
+    var pem_bytes: ?[]u8 = null;
+    defer if (pem_bytes) |b| a.free(b);
+    if (release.findAsset("release.pem")) |pem_as| {
+        pem_bytes = try fetchOptionalReleaseFileAlloc(a, io, "GitHub release.pem fetch", pem_as.download_url, tool_env);
+    }
+    var pub_bytes: ?[]u8 = null;
+    defer if (pub_bytes) |b| a.free(b);
+    if (release.findAsset("release.pub")) |pub_as| {
+        pub_bytes = try fetchOptionalReleaseFileAlloc(a, io, "GitHub release.pub fetch", pub_as.download_url, tool_env);
+    }
+    const auth = try authorizeReleaseArchive(
+        a,
+        io,
+        &meta,
+        &choice,
+        null,
+        meta.package,
+        repo_slug,
+        host,
+        sums_http.body,
+        &sums,
+        sig_bytes,
+        pem_bytes,
+        pub_bytes,
+        tool_env,
+    );
+    const chosen = auth.asset;
 
     const src_asset = meta.findSourceArchive() orelse return error.InvalidReleaseMetadata;
     const sums_src_sha = sums.get(src_asset.name) orelse return error.InvalidReleaseMetadata;
@@ -1926,7 +2041,7 @@ pub fn resolveVerifiedArchiveForRelease(
 
     const dl_asset = release.findAsset(chosen.name) orelse return error.InvalidReleaseMetadata;
     try validateGithubApiBase(dl_asset.download_url);
-    return try buildSelectedArchiveAlloc(a, &meta, chosen, dl_asset.download_url, src_asset, src_dl_asset.download_url, effective_note);
+    return try buildSelectedArchiveAlloc(a, &meta, chosen, dl_asset.download_url, src_asset, src_dl_asset.download_url, auth.selection_note, auth.signature_verified);
 }
 
 fn directReleaseDownloadBaseAlloc(a: Allocator, slug: []const u8, api_base: []const u8) Allocator.Error![]u8 {
@@ -2015,43 +2130,44 @@ pub fn resolveVerifiedArchiveDirect(
         from_source,
     )) orelse return error.InvalidReleaseMetadata;
     defer choice.deinit(a);
-    var chosen = choice.asset;
-    var effective_note: []const u8 = choice.selection_note;
 
-    if (chosen.is_prebuilt) {
-        const sig_url = try std.fmt.allocPrint(a, "{s}/{s}/SHA256SUMS.sig", .{ dl_base, tag });
-        defer a.free(sig_url);
-        const sig_bytes = try fetchOptionalReleaseFileAlloc(a, io, "GitHub SHA256SUMS.sig fetch", sig_url, tool_env);
-        defer if (sig_bytes) |b| a.free(b);
+    const sig_url = try std.fmt.allocPrint(a, "{s}/{s}/SHA256SUMS.sig", .{ dl_base, tag });
+    defer a.free(sig_url);
+    const sig_bytes = try fetchOptionalReleaseFileAlloc(a, io, "GitHub SHA256SUMS.sig fetch", sig_url, tool_env);
+    defer if (sig_bytes) |b| a.free(b);
 
+    var pem_bytes: ?[]u8 = null;
+    defer if (pem_bytes) |b| a.free(b);
+    var pub_bytes: ?[]u8 = null;
+    defer if (pub_bytes) |b| a.free(b);
+    if (isOfficialRepoSlug(slug) or (comptime ALLOW_TEST_RELEASE_KEY)) {
         const pem_url = try std.fmt.allocPrint(a, "{s}/{s}/release.pem", .{ dl_base, tag });
         defer a.free(pem_url);
-        const pem_bytes = try fetchOptionalReleaseFileAlloc(a, io, "GitHub release.pem fetch", pem_url, tool_env);
-        defer if (pem_bytes) |b| a.free(b);
-
-        const sig_verdict = try verifyReleaseSignatureForPrebuilt(
-            a,
-            io,
-            slug,
-            host,
-            sums_http.body,
-            &sums,
-            sig_bytes,
-            pem_bytes,
-            tool_env,
-        );
-        if (sig_verdict == .untrusted_third_party_fallback) {
-            if (locked_archive_name != null) {
-                std.debug.print(
-                    "qpk: refusing locked ready-built archive '{s}' for '{s}': no trusted publisher key\n",
-                    .{ chosen.name, pkg_name },
-                );
-                return error.InvalidReleaseSignature;
-            }
-            chosen = meta.findSourceArchive() orelse return error.InvalidReleaseMetadata;
-            effective_note = SOURCE_FALLBACK_UNSIGNED_THIRD_PARTY_NOTE;
-        }
+        pem_bytes = try fetchOptionalReleaseFileAlloc(a, io, "GitHub release.pem fetch", pem_url, tool_env);
     }
+    if (!isOfficialRepoSlug(slug)) {
+        const pub_url = try std.fmt.allocPrint(a, "{s}/{s}/release.pub", .{ dl_base, tag });
+        defer a.free(pub_url);
+        pub_bytes = try fetchOptionalReleaseFileAlloc(a, io, "GitHub release.pub fetch", pub_url, tool_env);
+    }
+
+    const auth = try authorizeReleaseArchive(
+        a,
+        io,
+        &meta,
+        &choice,
+        locked_archive_name,
+        pkg_name,
+        slug,
+        host,
+        sums_http.body,
+        &sums,
+        sig_bytes,
+        pem_bytes,
+        pub_bytes,
+        tool_env,
+    );
+    const chosen = auth.asset;
 
     const src_asset = meta.findSourceArchive() orelse return error.InvalidReleaseMetadata;
     const sums_src_sha = sums.get(src_asset.name) orelse return error.InvalidReleaseMetadata;
@@ -2070,7 +2186,7 @@ pub fn resolveVerifiedArchiveDirect(
     const arch_url = try std.fmt.allocPrint(a, "{s}/{s}/{s}", .{ dl_base, tag, chosen.name });
     defer a.free(arch_url);
     try validateGithubApiBase(arch_url);
-    return try buildSelectedArchiveAlloc(a, &meta, chosen, arch_url, src_asset, src_url, effective_note);
+    return try buildSelectedArchiveAlloc(a, &meta, chosen, arch_url, src_asset, src_url, auth.selection_note, auth.signature_verified);
 }
 
 /// Verifies a downloaded release archive against its expected 64-hex SHA-256 digest.
@@ -2449,7 +2565,153 @@ pub fn verifyPrebuiltTreeAgainstManifest(
     }
 }
 
-test "error-path: validateGithubApiBase, resolveGithubApiBase, validateNextPageUrl, parseHttpResponse, parsePublicReleasesPageJsonAlloc, parsePublicReleasesJsonAlloc, collectReleaseTagPrefixesForPackageAlloc, filterListingByPublicReleasesAlloc, parseReleaseMetadataJsonAlloc, BinaryEntry.clone, cloneBinaryEntries, formatPrebuiltSelectionNoteAlloc, ReleaseMetadata.selectArchiveForHost, ReleaseMetadata.selectLockedArchiveForHost, checkSectionArchiveFlags, verifyReleaseSignatureForPrebuilt, fetchPublicReleasesAlloc, ReleaseListingCache.getOrFetch, parseGithubTagVerificationJsonAlloc, fetchGithubTagVerificationAlloc, resolveVerifiedArchiveForRelease, resolveVerifiedArchiveDirect, verifyDownloadedArchive, verifyFrozenEntryReleasePin, collectDeclaredPrebuiltBinariesAlloc, validateAbiForPackageKind, minVersionStr, verifyPrebuiltTreeAgainstManifest" {
+fn isMetalLibMagic(hdr: []const u8) bool {
+    return hdr.len >= 4 and std.mem.eql(u8, hdr[0..4], "MTLB");
+}
+
+/// Post-extract enforcement for `kind: "source"` release archives (#1550) covering what
+/// `scanner.zig` (`unexpected-native-binary`, sole owner for Mach-O/ELF/PE/ar/Wasm) does not:
+/// refuses compiled Metal `.metallib` (`MTLB`) files, symlinks/special files, and
+/// pre-populated `entrypoints:` native libraries / `zig-out/{bin,lib}/*` build outputs.
+pub fn verifySourceReleaseTreeHasNoBinaries(
+    a: Allocator,
+    tree_path: []const u8,
+    label: []const u8,
+) Error!void {
+    var dir = store.Dir.openPath(a, tree_path) catch return error.IoFailed;
+    defer dir.close();
+
+    const FileEntry = struct {
+        rel_path: []u8,
+        size: u64,
+    };
+
+    const SourceBinaryVisitor = struct {
+        alloc: Allocator,
+        label: []const u8,
+        found_disallowed: bool = false,
+        files: std.ArrayListUnmanaged(FileEntry) = .empty,
+
+        pub fn visit(self: *@This(), entry: tree_walk.Entry) Allocator.Error!tree_walk.Action {
+            switch (entry.kind) {
+                .directory => return .descend,
+                .sym_link, .special, .unreadable => {
+                    std.debug.print(
+                        "qpk: {s}: source release archive contains disallowed non-regular entry '{s}' (no waiver exists; remove it from the source archive)\n",
+                        .{ self.label, entry.rel_path },
+                    );
+                    self.found_disallowed = true;
+                    return .skip_children;
+                },
+                .file => {
+                    const rel_copy = try self.alloc.dupe(u8, entry.rel_path);
+                    errdefer self.alloc.free(rel_copy);
+                    try self.files.append(self.alloc, .{
+                        .rel_path = rel_copy,
+                        .size = if (entry.stat) |st| st.size else 0,
+                    });
+                    return .descend;
+                },
+            }
+        }
+    };
+
+    var visitor: SourceBinaryVisitor = .{ .alloc = a, .label = label };
+    defer {
+        for (visitor.files.items) |fe| a.free(fe.rel_path);
+        visitor.files.deinit(a);
+    }
+    _ = try tree_walk.walk(a, dir.fd, &visitor);
+    if (visitor.found_disallowed) return error.InvalidReleaseMetadata;
+
+    for (visitor.files.items) |fe| {
+        const read_len: usize = @intCast(@min(fe.size, 16));
+        if (read_len < 4) continue;
+        var f = fsopen.openFile(a, dir.fd, fe.rel_path, .{
+            .source = .project,
+            .max_bytes = std.math.maxInt(usize),
+        }) catch |err| switch (err) {
+            fsopen.Error.OutOfMemory => return error.OutOfMemory,
+            else => return error.IoFailed,
+        };
+        defer f.close();
+        var hdr: [16]u8 = undefined;
+        fsopen.preadExact(f.fd, 0, hdr[0..read_len]) catch return error.IoFailed;
+        if (isMetalLibMagic(hdr[0..read_len])) {
+            std.debug.print(
+                "qpk: {s}: refusing source release archive containing compiled Metal library '{s}' (no waiver exists; remove '{s}' from the source archive and ship ready-built binaries only in a kind:\"prebuilt\" release asset)\n",
+                .{ label, fe.rel_path, fe.rel_path },
+            );
+            return error.InvalidReleaseMetadata;
+        }
+    }
+
+    const yaml_opt = fsopen.readOptional(a, dir.fd, "quickpack.yaml", .{
+        .source = .project,
+        .max_bytes = 256 * 1024,
+    }) catch |err| switch (err) {
+        fsopen.Error.OutOfMemory => return error.OutOfMemory,
+        else => return error.IoFailed,
+    };
+    if (yaml_opt) |yaml_bytes| {
+        defer a.free(yaml_bytes);
+        var pkg_m = manifest.Manifest.parseFromYaml(a, yaml_bytes) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.InvalidReleaseMetadata,
+        };
+        defer pkg_m.deinit();
+
+        var bit = pkg_m.bin.iterator();
+        while (bit.next()) |kv| {
+            const rel = kv.value_ptr.*;
+            if (std.mem.startsWith(u8, rel, "zig-out/bin/") or std.mem.startsWith(u8, rel, "zig-out/lib/")) {
+                const st_opt = fsopen.statOptional(a, dir.fd, rel, .{
+                    .source = .project,
+                    .max_bytes = 0,
+                }, .file) catch |err| switch (err) {
+                    fsopen.Error.OutOfMemory => return error.OutOfMemory,
+                    else => return error.IoFailed,
+                };
+                if (st_opt != null) {
+                    std.debug.print(
+                        "qpk: {s}: refusing source release archive with pre-populated build output '{s}' (no waiver exists; remove '{s}' from the source archive and ship ready-built binaries only in a kind:\"prebuilt\" release asset)\n",
+                        .{ label, rel, rel },
+                    );
+                    return error.InvalidReleaseMetadata;
+                }
+            }
+        }
+
+        var eit = pkg_m.entrypoints.iterator();
+        while (eit.next()) |kv| {
+            const ep = kv.value_ptr.*;
+            for ([_][]const u8{ "macos", "linux", "windows" }) |target_os| {
+                const lib_rel = manifest.resolveLibraryPathAlloc(a, ep.library, target_os) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => return error.InvalidReleaseMetadata,
+                };
+                defer a.free(lib_rel);
+                if (!manifest.isSafeRelPath(lib_rel)) return error.InvalidReleaseMetadata;
+                const st_opt = fsopen.statOptional(a, dir.fd, lib_rel, .{
+                    .source = .project,
+                    .max_bytes = 0,
+                }, .file) catch |err| switch (err) {
+                    fsopen.Error.OutOfMemory => return error.OutOfMemory,
+                    else => return error.IoFailed,
+                };
+                if (st_opt != null) {
+                    std.debug.print(
+                        "qpk: {s}: refusing source release archive with pre-populated entrypoint library '{s}' (no waiver exists; remove '{s}' from the source archive and ship ready-built binaries only in a kind:\"prebuilt\" release asset)\n",
+                        .{ label, lib_rel, lib_rel },
+                    );
+                    return error.InvalidReleaseMetadata;
+                }
+            }
+        }
+    }
+}
+
+test "error-path: validateGithubApiBase, resolveGithubApiBase, validateNextPageUrl, parseHttpResponse, parsePublicReleasesPageJsonAlloc, parsePublicReleasesJsonAlloc, collectReleaseTagPrefixesForPackageAlloc, filterListingByPublicReleasesAlloc, parseReleaseMetadataJsonAlloc, BinaryEntry.clone, cloneBinaryEntries, formatPrebuiltSelectionNoteAlloc, ReleaseMetadata.selectArchiveForHost, ReleaseMetadata.selectLockedArchiveForHost, checkSectionArchiveFlags, verifyReleaseSignature, authorizeReleaseArchive, fetchPublicReleasesAlloc, ReleaseListingCache.getOrFetch, parseGithubTagVerificationJsonAlloc, fetchGithubTagVerificationAlloc, resolveVerifiedArchiveForRelease, resolveVerifiedArchiveDirect, verifyDownloadedArchive, verifyFrozenEntryReleasePin, collectDeclaredPrebuiltBinariesAlloc, validateAbiForPackageKind, minVersionStr, verifyPrebuiltTreeAgainstManifest, verifySourceReleaseTreeHasNoBinaries" {
     const a = std.testing.allocator;
     const io = std.testing.io;
 
@@ -2693,12 +2955,52 @@ test "error-path: validateGithubApiBase, resolveGithubApiBase, validateNextPageU
     defer empty_sums.deinit(a);
     try std.testing.expectEqual(
         SignatureVerdict.untrusted_third_party_fallback,
-        try verifyReleaseSignatureForPrebuilt(a, io, "thirdparty/repo", mac_host, "", &empty_sums, null, null, .{}),
+        try verifyReleaseSignature(a, io, "thirdparty/repo", mac_host, true, "", &empty_sums, null, null, null, .{}),
     );
     try std.testing.expectError(
         error.InvalidReleaseSignature,
-        verifyReleaseSignatureForPrebuilt(a, io, "quicksilver-ai/quicksilver", mac_host, "", &empty_sums, null, null, .{}),
+        verifyReleaseSignature(a, io, "quicksilver-ai/quicksilver", mac_host, true, "", &empty_sums, null, null, null, .{}),
     );
+    try std.testing.expectError(
+        error.InvalidReleaseSignature,
+        verifyReleaseSignature(a, io, "quicksilver-ai/quicksilver", mac_host, false, "", &empty_sums, null, null, null, .{}),
+    );
+
+    // #1550: release.json MUST reject source_archive pointing to kind:prebuilt, duplicate asset
+    // names, and kind:source carrying prebuilt metadata keys.
+    try std.testing.expectError(error.InvalidReleaseMetadata, parseReleaseMetadataJsonAlloc(a,
+        \\{"schema":1,"package":"demo","version":"0.1.0","tag":"demo-v0.1.0","commit":"0123456789abcdef0123456789abcdef01234567","source_archive":"demo-pb.tar.gz","assets":[{"name":"demo-pb.tar.gz","sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","kind":"prebuilt","os":"macos","arch":"arm64"}]}
+    ));
+    try std.testing.expectError(error.InvalidReleaseMetadata, parseReleaseMetadataJsonAlloc(a,
+        \\{"schema":1,"package":"demo","version":"0.1.0","tag":"demo-v0.1.0","commit":"0123456789abcdef0123456789abcdef01234567","source_archive":"demo-src.tar.gz","assets":[{"name":"demo-src.tar.gz","sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","kind":"source","os":"macos"}]}
+    ));
+    try std.testing.expectError(error.InvalidReleaseMetadata, parseReleaseMetadataJsonAlloc(a,
+        \\{"schema":1,"package":"demo","version":"0.1.0","tag":"demo-v0.1.0","commit":"0123456789abcdef0123456789abcdef01234567","source_archive":"demo-src.tar.gz","assets":[{"name":"demo-src.tar.gz","sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","kind":"source"},{"name":"demo-src.tar.gz","sha256":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","kind":"prebuilt"}]}
+    ));
+
+    // #1550: verifySourceReleaseTreeHasNoBinaries accepts clean source and refuses MTLB/pre-populated zig-out bin.
+    try verifySourceReleaseTreeHasNoBinaries(a, root_abs, "demo");
+    {
+        var bad_mtlb = std.testing.tmpDir(.{});
+        defer bad_mtlb.cleanup();
+        const bad_root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{bad_mtlb.sub_path});
+        defer a.free(bad_root);
+        try bad_mtlb.dir.writeFile(io, .{ .sub_path = "kernels.metallib", .data = "MTLB\x00\x00\x00\x00" });
+        try std.testing.expectError(error.InvalidReleaseMetadata, verifySourceReleaseTreeHasNoBinaries(a, bad_root, "demo"));
+    }
+    {
+        var bad_zout = std.testing.tmpDir(.{});
+        defer bad_zout.cleanup();
+        const bad_root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{bad_zout.sub_path});
+        defer a.free(bad_root);
+        try bad_zout.dir.createDirPath(io, "zig-out/bin");
+        try bad_zout.dir.writeFile(io, .{
+            .sub_path = "quickpack.yaml",
+            .data = "package:\n  name: demo\n  version: 0.1.0\nbin:\n  demo-cli: zig-out/bin/demo-cli\n",
+        });
+        try bad_zout.dir.writeFile(io, .{ .sub_path = "zig-out/bin/demo-cli", .data = "#!/bin/sh\necho prebuilt\n" });
+        try std.testing.expectError(error.InvalidReleaseMetadata, verifySourceReleaseTreeHasNoBinaries(a, bad_root, "demo"));
+    }
 
     const runs = try qsgate.run(struct {
         fn body(
@@ -2753,7 +3055,12 @@ test "error-path: validateGithubApiBase, resolveGithubApiBase, validateNextPageU
             verifyPrebuiltTreeAgainstManifest(alloc, root_path, pm, "macos", "arm64", null, null, null, "15.0", m.assets.items[1].binaries, "demo") catch |err| {
                 if (err == error.OutOfMemory) return error.OutOfMemory;
             };
-            _ = try verifyReleaseSignatureForPrebuilt(alloc, io_arg, "thirdparty/repo", mh, "", es, null, null, .{});
+            try verifySourceReleaseTreeHasNoBinaries(alloc, root_path, "demo");
+            _ = try verifyReleaseSignature(alloc, io_arg, "thirdparty/repo", mh, true, "", es, null, null, null, .{});
+            var auth_choice = (try m.selectArchiveForHost(alloc, mh, false)).?;
+            defer auth_choice.deinit(alloc);
+            const auth_res = try authorizeReleaseArchive(alloc, io_arg, &m, &auth_choice, null, "demo", "thirdparty/repo", mh, "", es, null, null, null, .{});
+            std.debug.assert(!auth_res.asset.is_prebuilt and !auth_res.signature_verified);
             var empty_sec: manifest.LockSection = .{
                 .key = @constCast("cpu/macos/arm64"),
                 .backend = @constCast("cpu"),
@@ -3196,21 +3503,40 @@ test "release_fetch (#1641): immutable official fingerprint pin and release-buil
     var empty_sums: std.StringArrayHashMapUnmanaged([64]u8) = .empty;
     defer empty_sums.deinit(a);
 
-    // Control 1: third-party publisher key at ~/.config/qpk/publishers/thirdparty.pem verifies.
-    try tmp.dir.createDirPath(io, "home/.config/qpk/publishers");
-    try tmp.dir.writeFile(io, .{ .sub_path = "home/.config/qpk/publishers/thirdparty.pem", .data = pub_bytes });
-    // Also place a decoy quicksilver-ai.pem in publishers/ to prove official slugs ignore it.
-    try tmp.dir.writeFile(io, .{ .sub_path = "home/.config/qpk/publishers/quicksilver-ai.pem", .data = pub_bytes });
+    // Control 1: third-party publisher SSH key registered via `allowed_signers` verifies.
+    const ssh_priv_path = try std.fmt.allocPrint(a, "{s}/id_thirdparty", .{tmp_abs});
+    defer a.free(ssh_priv_path);
+    var gs = try tools.run(a, io, .ssh_keygen_sign, .{
+        .tool_args = &.{ "-t", "ed25519", "-N", "", "-f", ssh_priv_path },
+        .env_lookup = tool_env,
+    });
+    defer gs.deinit(a);
+    try std.testing.expect(gs.status == .exited and gs.status.exited == 0);
+    var ssh_pub = try trust.deriveSshPublicKeyFromSigningKeyAlloc(a, io, ssh_priv_path, tool_env);
+    defer ssh_pub.deinit(a);
+    try tmp.dir.writeFile(io, .{ .sub_path = "SSH_SUMS", .data = sums_body });
+    const ssh_sums_path = try std.fmt.allocPrint(a, "{s}/SSH_SUMS", .{tmp_abs});
+    defer a.free(ssh_sums_path);
+    const ssh_sig_path = try std.fmt.allocPrint(a, "{s}/SSH_SUMS.sig", .{tmp_abs});
+    defer a.free(ssh_sig_path);
+    try trust.signAndSelfVerifySumsSsh(a, io, ssh_priv_path, &ssh_pub, ssh_sums_path, sums_body, ssh_sig_path, tool_env);
+    const ssh_sig_bytes = try tmp.dir.readFileAlloc(io, "SSH_SUMS.sig", a, .limited(64 * 1024));
+    defer a.free(ssh_sig_bytes);
+
+    try tmp.dir.createDirPath(io, "home");
     const home_abs = try std.fmt.allocPrint(a, "{s}/home", .{tmp_abs});
     defer a.free(home_abs);
+    const tp_home_env: home_env_mod.HomeEnv = .{ .home = home_abs };
+    var add_tp = try trust.addTrustedPublisher(a, io, tp_home_env, "thirdparty", ssh_pub.canonical_line, tool_env);
+    defer add_tp.deinit(a);
     const h_tp_pinned: PrebuiltHost = .{
         .os = "macos",
         .arch = "arm64",
-        .home_env = .{ .home = home_abs },
+        .home_env = tp_home_env,
     };
     try std.testing.expectEqual(
         SignatureVerdict.verified,
-        try verifyReleaseSignatureForPrebuilt(a, io, "thirdparty/repo", h_tp_pinned, sums_body, &empty_sums, sig_bytes, pub_bytes, tool_env),
+        try verifyReleaseSignature(a, io, "thirdparty/repo", h_tp_pinned, true, sums_body, &empty_sums, ssh_sig_bytes, null, ssh_pub.canonical_line, tool_env),
     );
 
     // Control 2: official repo happy path when the compiled-in pin matches release.pem.
@@ -3221,20 +3547,28 @@ test "release_fetch (#1641): immutable official fingerprint pin and release-buil
     };
     try std.testing.expectEqual(
         SignatureVerdict.verified,
-        try verifyReleaseSignatureForPrebuilt(a, io, "quicksilver-ai/quicksilver", h_official_match, sums_body, &empty_sums, sig_bytes, pub_bytes, tool_env),
+        try verifyReleaseSignature(a, io, "quicksilver-ai/quicksilver", h_official_match, true, sums_body, &empty_sums, sig_bytes, pub_bytes, null, tool_env),
+    );
+    try std.testing.expectEqual(
+        SignatureVerdict.verified,
+        try verifyReleaseSignature(a, io, "quicksilver-ai/quicksilver", h_official_match, false, sums_body, &empty_sums, sig_bytes, pub_bytes, null, tool_env),
     );
 
-    // 1. Official repo + valid non-official key/sig via release.pem -> refused by OFFICIAL_RELEASE_KEY_SHA256 pin.
+    // 1. Official repo + valid non-official key/sig via release.pem -> refused by OFFICIAL_RELEASE_KEY_SHA256 pin (prebuilt AND source!).
     const h_none: PrebuiltHost = .{ .os = "macos", .arch = "arm64" };
     try std.testing.expectError(
         error.InvalidReleaseSignature,
-        verifyReleaseSignatureForPrebuilt(a, io, "quicksilver-ai/quicksilver", h_none, sums_body, &empty_sums, sig_bytes, pub_bytes, tool_env),
+        verifyReleaseSignature(a, io, "quicksilver-ai/quicksilver", h_none, true, sums_body, &empty_sums, sig_bytes, pub_bytes, null, tool_env),
     );
-
-    // 2. Official repo + ~/.config/qpk/publishers/quicksilver-ai.pem -> ignored, still refused.
     try std.testing.expectError(
         error.InvalidReleaseSignature,
-        verifyReleaseSignatureForPrebuilt(a, io, "quicksilver-ai/quicksilver", h_tp_pinned, sums_body, &empty_sums, sig_bytes, pub_bytes, tool_env),
+        verifyReleaseSignature(a, io, "quicksilver-ai/quicksilver", h_none, false, sums_body, &empty_sums, sig_bytes, pub_bytes, null, tool_env),
+    );
+
+    // 2. Official repo ignores allowed_signers and still refuses non-official key.
+    try std.testing.expectError(
+        error.InvalidReleaseSignature,
+        verifyReleaseSignature(a, io, "quicksilver-ai/quicksilver", h_tp_pinned, true, sums_body, &empty_sums, sig_bytes, pub_bytes, null, tool_env),
     );
 
     // 3. Official repo + QPK_RELEASE_KEY -> hard-refused in release builds.
@@ -3245,7 +3579,7 @@ test "release_fetch (#1641): immutable official fingerprint pin and release-buil
     };
     try std.testing.expectError(
         error.InvalidReleaseSignature,
-        verifyReleaseSignatureForPrebuilt(a, io, "quicksilver-ai/quicksilver", h_key, sums_body, &empty_sums, sig_bytes, pub_bytes, tool_env),
+        verifyReleaseSignature(a, io, "quicksilver-ai/quicksilver", h_key, true, sums_body, &empty_sums, sig_bytes, pub_bytes, null, tool_env),
     );
 
     // 4. Official repo + QPK_RELEASE_KEY_SHA256 (even matching the valid key!) -> hard-refused in release builds.
@@ -3256,23 +3590,23 @@ test "release_fetch (#1641): immutable official fingerprint pin and release-buil
     };
     try std.testing.expectError(
         error.InvalidReleaseSignature,
-        verifyReleaseSignatureForPrebuilt(a, io, "quicksilver-ai/quicksilver", h_sha, sums_body, &empty_sums, sig_bytes, pub_bytes, tool_env),
+        verifyReleaseSignature(a, io, "quicksilver-ai/quicksilver", h_sha, true, sums_body, &empty_sums, sig_bytes, pub_bytes, null, tool_env),
     );
 
     // 5. Third-party repo + QPK_RELEASE_KEY or QPK_RELEASE_KEY_SHA256 -> hard-refused in release builds.
     try std.testing.expectError(
         error.InvalidReleaseSignature,
-        verifyReleaseSignatureForPrebuilt(a, io, "thirdparty/repo", h_key, sums_body, &empty_sums, sig_bytes, pub_bytes, tool_env),
+        verifyReleaseSignature(a, io, "thirdparty/repo", h_key, true, sums_body, &empty_sums, ssh_sig_bytes, null, ssh_pub.canonical_line, tool_env),
     );
     try std.testing.expectError(
         error.InvalidReleaseSignature,
-        verifyReleaseSignatureForPrebuilt(a, io, "thirdparty/repo", h_sha, sums_body, &empty_sums, sig_bytes, pub_bytes, tool_env),
+        verifyReleaseSignature(a, io, "thirdparty/repo", h_sha, true, sums_body, &empty_sums, ssh_sig_bytes, null, ssh_pub.canonical_line, tool_env),
     );
 
-    // 6. Third-party repo without pinned key -> D2 source fallback.
+    // 6. Third-party repo without trusted key -> D2 source fallback.
     try std.testing.expectEqual(
         SignatureVerdict.untrusted_third_party_fallback,
-        try verifyReleaseSignatureForPrebuilt(a, io, "thirdparty/repo", h_none, sums_body, &empty_sums, sig_bytes, pub_bytes, tool_env),
+        try verifyReleaseSignature(a, io, "thirdparty/repo", h_none, true, sums_body, &empty_sums, ssh_sig_bytes, null, ssh_pub.canonical_line, tool_env),
     );
 }
 
