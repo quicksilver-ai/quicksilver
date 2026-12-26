@@ -583,6 +583,20 @@ pub const HttpServer = struct {
         const content_length = req.head.content_length;
         const transfer_encoding = req.head.transfer_encoding;
 
+        // Reject unsupported Expect values across all methods/routes before responding so
+        // bodyless GET/HEAD routes return 417 instead of dropping the connection in
+        // `std.http.Server.Request.respond`.
+        if (req.head.expect) |exp| {
+            if (!std.mem.eql(u8, exp, "100-continue")) {
+                openai.respondError(req, arena, .{
+                    .status = .expectation_failed,
+                    .message = "unsupported Expect header",
+                    .err_type = "invalid_request_error",
+                });
+                return;
+            }
+        }
+
         // Fail closed on GET/HEAD requests carrying a body (non-zero Content-Length or chunked
         // Transfer-Encoding) BEFORE routing (including unauthenticated GET /health) so
         // `std.http.Server.Request.discardBody` never blocks draining an arbitrary unread body
@@ -605,6 +619,19 @@ pub const HttpServer = struct {
                 .err_type = "invalid_request_error",
             });
             return;
+        }
+
+        // Normalize zero-length bodyless requests in one place before routing:
+        // - `Content-Length: 0` with no Transfer-Encoding carries zero body bytes on the wire;
+        //   clearing `req.head.content_length` avoids the `std.http.Server.Request.discardBody`
+        //   HEAD path that returns `.ending` without advancing `reader.state` to `.ready`.
+        // - Bodyless GET/HEAD requests have no body to continue, so clear `Expect: 100-continue`
+        //   to avoid emitting a spurious `100 Continue` ahead of the final response.
+        if (transfer_encoding == .none and content_length != null and content_length.? == 0) {
+            req.head.content_length = null;
+        }
+        if (method == .GET or method == .HEAD) {
+            req.head.expect = null;
         }
 
         var auth_header: ?[]const u8 = null;
