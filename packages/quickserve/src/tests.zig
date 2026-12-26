@@ -7006,3 +7006,14 @@ test "http: end-to-end /v1/completions echo+logprobs writes MSLGT001 prompt logi
         std.mem.eql(u8, std.mem.sliceAsBytes(conc_loaded.logits[want_b.len..]), std.mem.sliceAsBytes(&want_a));
     try std.testing.expect(ab_ok or ba_ok);
 }
+
+test "cli: --version / -V / version subcommand and output formatting" {
+    try std.testing.expectEqual(qs.cli.Command.version, try qs.cli.parseCommand(&.{"--version"}));
+    try std.testing.expectEqual(qs.cli.Command.version, try qs.cli.parseCommand(&.{"-V"}));
+    try std.testing.expectEqual(qs.cli.Command.version, try qs.cli.parseCommand(&.{"version"}));
+    try std.testing.expectError(error.UnexpectedPositional, qs.cli.parseCommand(&.{ "--version", "--extra" }));
+
+    var buf: [160]u8 = undefined;
+    try std.testing.expectEqualStrings("qsrv 0.1.0 (0123456789ab)\n", try qs.cli.formatVersionLine(&buf, "0.1.0", "0123456789ab"));
+    try std.testing.expectEqualStrings("qsrv 0.1.0 (unknown)\n", try qs.cli.formatVersionLine(&buf, "0.1.0", "unknown"));
+}

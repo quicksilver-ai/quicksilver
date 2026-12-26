@@ -10,6 +10,7 @@ const qpl = @import("quickpack_lookup");
 const qterm = @import("quickterm");
 const qsenv = @import("qsenv");
 const qs = @import("quickserve");
+const qsrv_build_opts = @import("qsrv_build_opts");
 
 var g_sig_write_fd: std.atomic.Value(std.posix.fd_t) = .init(-1);
 var g_sig_count: std.atomic.Value(u32) = .init(0);
@@ -150,6 +151,13 @@ pub fn main(init: std.process.Init) !void {
     };
 
     switch (cmd) {
+        .version => {
+            var vbuf: [160]u8 = undefined;
+            const vline = try qs.cli.formatVersionLine(&vbuf, qsrv_build_opts.version, qsrv_build_opts.git_commit);
+            try stdout_writer.interface.writeAll(vline);
+            try stdout_writer.interface.flush();
+            return;
+        },
         .recipe_show, .recipe_help => |show_args| {
             if (show_args.help) {
                 std.debug.print("{s}", .{qs.cli.USAGE});
@@ -313,7 +321,7 @@ pub fn main(init: std.process.Init) !void {
             const parsed: qs.cli.CliArgs = switch (cmd) {
                 .serve => |s| s,
                 .bench => |b| b.serve,
-                .recipe_show, .recipe_help => unreachable,
+                .recipe_show, .recipe_help, .version => unreachable,
             };
             const bench_workloads_dir: ?[]const u8 = switch (cmd) {
                 .bench => |b| b.workloads_dir,
@@ -326,7 +334,7 @@ pub fn main(init: std.process.Init) !void {
             const show_help: bool = switch (cmd) {
                 .serve => |s| s.help,
                 .bench => |b| b.help,
-                .recipe_show, .recipe_help => unreachable,
+                .recipe_show, .recipe_help, .version => unreachable,
             };
             if (show_help) {
                 std.debug.print("{s}", .{qs.cli.USAGE});

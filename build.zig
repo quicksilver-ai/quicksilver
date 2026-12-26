@@ -2479,9 +2479,27 @@ pub fn build(b: *std.Build) void {
     const quickserve_step = b.step("quickserve", "Build and install the qsrv (quickserve) OpenAI-compatible HTTP server binary");
 
     var qsrv_exe_opt: ?*std.Build.Step.Compile = null;
-    const quickserve_mod_opt: ?*std.Build.Module = if (qpk_lookup_mod_opt != null and quicktok_mod_opt != null) blk: {
+    const has_quickserve = hasLocalFile(b, "packages/quickserve/quickpack.yaml");
+    const qsrv_build_opts_mod_opt: ?*std.Build.Module = if (has_quickserve) blk_opts: {
+        const gen = b.addSystemCommand(&.{ "/bin/sh", "-c", quickdevice_build.RESOLVE_GIT_REV_SH, "resolve-git-rev.sh", "qsrv" });
+        gen.setName("qsrv-build-opts");
+        gen.has_side_effects = true;
+        gen.addDirectoryArg(b.path("packages/quickserve"));
+        const out_file = gen.addOutputFileArg("qsrv_build_opts.zig");
+        gen.addFileArg(b.path("packages/quickserve/quickpack.yaml"));
+        if (b.option([]const u8, "qsrv-commit", "Override git commit recorded in `qsrv --version`")) |explicit| {
+            gen.addArg(explicit);
+        }
+        break :blk_opts b.createModule(.{
+            .root_source_file = out_file,
+            .target = target,
+            .optimize = optimize,
+        });
+    } else null;
+    const quickserve_mod_opt: ?*std.Build.Module = if (has_quickserve and qsrv_build_opts_mod_opt != null and qpk_lookup_mod_opt != null and quicktok_mod_opt != null) blk: {
         const qpl_mod = qpk_lookup_mod_opt.?;
         const quicktok_mod = quicktok_mod_opt.?;
+        const qsrv_build_opts_mod = qsrv_build_opts_mod_opt.?;
         const m = b.addModule("quickserve", .{
             .root_source_file = b.path("packages/quickserve/src/root.zig"),
             .target = target,
@@ -2515,6 +2533,7 @@ pub fn build(b: *std.Build) void {
                 .{ .name = "quickpack_lookup", .module = qpl_mod },
                 .{ .name = "quickterm", .module = quickterm_mod },
                 .{ .name = "qsenv", .module = core.qsenv },
+                .{ .name = "qsrv_build_opts", .module = qsrv_build_opts_mod },
             },
         });
         const exe = b.addExecutable(.{
@@ -5713,6 +5732,9 @@ pub fn build(b: *std.Build) void {
                     },
                 });
                 pg_extra_named.append(b.allocator, .{ .name = "quickserve", .mod = qs_audit_mod }) catch @panic("OOM");
+            }
+            if (qsrv_build_opts_mod_opt) |qbo| {
+                pg_extra_named.append(b.allocator, .{ .name = "qsrv_build_opts", .mod = qbo }) catch @panic("OOM");
             }
             const qt_gold_opts = b.addOptions();
             qt_gold_opts.addOption([]const u8, "golden_manifest_path", "/nonexistent");
