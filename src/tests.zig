@@ -4773,9 +4773,9 @@ test "metal_units: single-owner table invariants, compileOptions JIT macro parit
     }
 
     // expectsPrecompiled recognizes static .rodata slices for declared modes and rejects undeclared modes / inline MSL.
-    try std.testing.expect(mu.expectsPrecompiled(mu.get(.kg_elem_index_sort_quant).source, .mlx_safe));
-    try std.testing.expect(!mu.expectsPrecompiled(mu.get(.kg_elem_index_sort_quant).source, .precise));
-    try std.testing.expect(!mu.expectsPrecompiled(mu.get(.kg_elem_index_sort_quant).source, .fast));
+    try std.testing.expect(mu.expectsPrecompiled(mu.getFusion("qs_fus__elem_gather_mm_bf16").source, .mlx_safe));
+    try std.testing.expect(!mu.expectsPrecompiled(mu.getFusion("qs_fus__elem_gather_mm_bf16").source, .precise));
+    try std.testing.expect(!mu.expectsPrecompiled(mu.getFusion("qs_fus__elem_gather_mm_bf16").source, .fast));
     try std.testing.expect(mu.expectsPrecompiled(mu.get(.kg_ops_copy).source, .precise));
     try std.testing.expect(mu.expectsPrecompiled(mu.get(.kg_ops_layout).source, .precise));
     try std.testing.expect(mu.expectsPrecompiled(mu.get(.kg_ops_matmul_mlx).source, .mlx_safe));
@@ -4794,7 +4794,6 @@ test "metal_units: single-owner table invariants, compileOptions JIT macro parit
     // PR 0b (#922): every migrated Metal unit inlines qs_kernel.h with no unexpanded include marker,
     // and elemUnitFor resolves every quickgroup-elem entry to its single-owner Unit.
     for ([_]mu.UnitId{
-        .kg_elem_index_sort_quant,
         .kg_ops_copy,
         .kg_ops_layout,
         .kg_ops_matmul_mlx,
@@ -4805,8 +4804,8 @@ test "metal_units: single-owner table invariants, compileOptions JIT macro parit
         try std.testing.expect(std.mem.indexOf(u8, src, "QS_KERNEL_H") != null);
         try std.testing.expect(std.mem.indexOf(u8, src, "#include \"qs_kernel.h\"") == null);
     }
-    try std.testing.expectEqual(mu.MathMode.mlx_safe, mu.elemUnitFor("qs_gather_mm_bf16").?.modes[0]);
-    try std.testing.expectEqual(mu.MathMode.mlx_safe, mu.elemUnitFor("qs_gather_qmm_affine_bf16").?.modes[0]);
+    try std.testing.expectEqual(mu.MathMode.mlx_safe, mu.elemUnitFor("qs_fus__elem_gather_mm_bf16").?.modes[0]);
+    try std.testing.expectEqual(mu.MathMode.mlx_safe, mu.elemUnitFor("qs_fus__elem_gather_qmm_affine_bf16").?.modes[0]);
     try std.testing.expect(mu.elemUnitFor("qs_nonexistent_elem_entry") == null);
 
     // Getter mode enforcement (#922 PR 1a / #1210 / #919 / #520 MM-2a): ops SDPA forwards its
@@ -9075,10 +9074,10 @@ test "metal_units declared subset: getDeclared/findDeclared enforce owner manife
     try std.testing.expectEqual(@as(usize, 47), ops_kernels.USED_KERNELS.len);
     try std.testing.expectEqual(@as(usize, 2), mlx_nax_qmm_kernels.USED_KERNELS.len);
     try std.testing.expectEqual(@as(usize, 13), llm_linear_kernels.USED_KERNELS.len);
-    try std.testing.expectEqual(@as(usize, 11), ext_llm_kernels.USED_KERNELS.len);
+    try std.testing.expectEqual(@as(usize, 13), ext_llm_kernels.USED_KERNELS.len);
     try std.testing.expectEqual(@as(usize, 4), kv_kernels.USED_KERNELS.len);
     try std.testing.expectEqual(@as(usize, 13), compiled_kernels.USED_KERNELS.len);
-    try std.testing.expectEqual(@as(usize, 77), qs.metal_units.CORE_RUNTIME_DECLARED_KERNELS.len);
+    try std.testing.expectEqual(@as(usize, 79), qs.metal_units.CORE_RUNTIME_DECLARED_KERNELS.len);
     try std.testing.expect(compiled_kernels.isDeclared("qs_fus__mlx_b2_swiglu_vv_bf16"));
     try std.testing.expect(compiled_kernels.isDeclared("qs_fus__mlx_q4_swiglu_nax_bf16"));
     try std.testing.expect(!compiled_kernels.isDeclared("qs_fus__mlx_u1_celu1_v_f32"));
@@ -9093,7 +9092,7 @@ test "metal_units declared subset: getDeclared/findDeclared enforce owner manife
     try std.testing.expectEqualStrings("qs_fus__nax_bf16_gemm_nt_nax", u_nax.fn_name.?);
 
     const summary = qs.metal_units.declaredDispatchSummary();
-    try std.testing.expectEqual(@as(usize, 77), summary.declared_core);
+    try std.testing.expectEqual(@as(usize, 79), summary.declared_core);
     try std.testing.expect(summary.dispatched_core >= 2);
 }
 

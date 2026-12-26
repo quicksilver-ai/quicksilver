@@ -25,6 +25,7 @@ comptime {
     _ = @import("src/gpu_tests/llm_native.zig");
     _ = @import("src/gpu_tests/residency.zig");
     _ = @import("packages/groups/common/test/gpu/smoke.zig");
+    _ = @import("packages/groups/elem/test/gpu/gather_mm.zig");
     _ = @import("packages/groups/formats/test/gpu/formats.zig");
     _ = @import("packages/groups/llm/test/gpu/argmax_partials.zig");
     _ = @import("packages/groups/nax/test/gpu/nax.zig");

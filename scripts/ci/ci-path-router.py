@@ -433,7 +433,7 @@ KERNEL_PATH_EXACT: dict[str, tuple[str, ...]] = {
     "packages/groups/ops/kernels/qs_ops_copy.qk.hpp": ("movement",),
     "packages/groups/ops/kernels/qs_ops_layout.qk.hpp": ("movement",),
     # Index / Sort / Scan / Random / Quant
-    "packages/groups/elem/kernels/qs_elem_index_sort_quant.qk.hpp": ("index_sort_scan_rand", "quant"),
+    "packages/groups/elem/kernels/elem_gather_mm_core.qkh.hpp": ("index_sort_scan_rand", "quant"),
     # LLM / Conv1d / Transcendental
     "packages/groups/llm/kernels/llm_core.qkh.hpp": ("llm_conv",),
     "packages/groups/llm/kernels/llm_transcendental_core.qkh.hpp": ("llm_conv", "elem_unary_binary"),
@@ -499,6 +499,7 @@ GPU_TEST_FILE_MAP: dict[str, str] = {
     "src/gpu_tests/device_nax.zig": "src.gpu_tests.device_nax.test.",
     "packages/groups/common/test/gpu/owners.zig": "packages.groups.common.test.gpu.owners.test.",
     "packages/groups/common/test/gpu/smoke.zig": "packages.groups.common.test.gpu.smoke.test.",
+    "packages/groups/elem/test/gpu/gather_mm.zig": "packages.groups.elem.test.gpu.gather_mm.test.",
     "packages/groups/formats/test/gpu/formats.zig": "packages.groups.formats.test.gpu.formats.test.",
     "packages/groups/fusion/test/gpu/fusion.zig": "packages.groups.fusion.test.gpu.fusion.test.",
     "packages/groups/fusion/test/gpu/fusion_x.zig": "packages.groups.fusion.test.gpu.fusion_x.test.",
