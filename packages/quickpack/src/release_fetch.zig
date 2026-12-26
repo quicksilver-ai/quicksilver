@@ -1152,6 +1152,99 @@ pub fn verifyReleaseSignature(
     return .verified;
 }
 
+pub const MissingReleaseReason = enum {
+    no_release,
+    missing_release_json,
+    missing_sha256sums,
+    api_disabled,
+
+    pub fn describe(self: MissingReleaseReason) []const u8 {
+        return switch (self) {
+            .no_release => "no public GitHub release",
+            .missing_release_json => "release is missing release.json",
+            .missing_sha256sums => "release is missing SHA256SUMS",
+            .api_disabled => "GitHub Releases API is disabled (QPK_GITHUB_API_URL=off)",
+        };
+    }
+};
+
+pub const ReleaseArchiveOutcome = union(enum) {
+    selected: SelectedReleaseArchive,
+    missing: MissingReleaseReason,
+};
+
+fn hasKnownPublisherKey(
+    a: Allocator,
+    repo_slug: []const u8,
+    host: PrebuiltHost,
+) Error!bool {
+    const is_official = isOfficialRepoSlug(repo_slug);
+    if (comptime !ALLOW_TEST_RELEASE_KEY) {
+        if (host.release_key_sha256 != null) {
+            std.debug.print(
+                "qpk: QPK_RELEASE_KEY_SHA256 is disabled in release builds; official quicksilver-ai/* releases verify only against the compiled-in publisher fingerprint\n",
+                .{},
+            );
+            return error.InvalidReleaseSignature;
+        }
+        if (host.release_key_path != null) {
+            std.debug.print(
+                "qpk: QPK_RELEASE_KEY is disabled in release builds; official quicksilver-ai/* releases use the compiled-in fingerprint and third-party publishers use ~/.config/qpk/allowed_signers (`qpk trust add`)\n",
+                .{},
+            );
+            return error.InvalidReleaseSignature;
+        }
+        if (is_official) return true;
+    } else {
+        if (is_official or host.release_key_sha256 != null or host.release_key_path != null) {
+            return true;
+        }
+    }
+
+    const owner = slugOwner(repo_slug) orelse return error.InvalidReleaseSignature;
+    return trust.isPublisherKeyKnown(a, owner, host.home_env, host.trust_publishers) catch |err| switch (err) {
+        trust.Error.OutOfMemory => return error.OutOfMemory,
+        else => return error.InvalidReleaseSignature,
+    };
+}
+
+/// Single owner answering "may `qpk` fall back to unsigned git source when a resolved
+/// GitHub tag has no complete signed release (`release.json` + `SHA256SUMS`)?" (#1550).
+///
+/// Shares the exact publisher-key definition of `authorizeReleaseArchive` / `verifyReleaseSignature`:
+/// - Known publisher (official `quicksilver-ai/*`, `~/.config/qpk/allowed_signers`,
+///   `--trust-publisher`, or test-build key override): FAILS CLOSED, naming the tag,
+///   what is missing, and the way out (pin a full 40-hex commit SHA).
+/// - Unknown third-party publisher: prints one line noting unsigned source from git and
+///   permits git checkout fallback.
+pub fn authorizeUnsignedGitFallbackForTag(
+    a: Allocator,
+    repo_slug: []const u8,
+    tag: []const u8,
+    pkg_name: []const u8,
+    host: PrebuiltHost,
+    reason: MissingReleaseReason,
+) Error!void {
+    if (try hasKnownPublisherKey(a, repo_slug, host)) {
+        if (reason == .api_disabled) {
+            std.debug.print(
+                "qpk: refusing unsigned git fallback for '{s}' ({s}) tag '{s}': {s} (known publisher requires a signed SHA256SUMS release; unset QPK_GITHUB_API_URL or pin a full commit SHA with rev: <40-hex-commit>)\n",
+                .{ pkg_name, repo_slug, tag, reason.describe() },
+            );
+        } else {
+            std.debug.print(
+                "qpk: refusing unsigned git fallback for '{s}' ({s}) tag '{s}': {s} (known publisher requires a signed SHA256SUMS release; to use unsigned git source, pin a full commit SHA with rev: <40-hex-commit>)\n",
+                .{ pkg_name, repo_slug, tag, reason.describe() },
+            );
+        }
+        return error.InvalidReleaseSignature;
+    }
+    std.debug.print(
+        "qpk: {s}: taking unsigned source from git for tag '{s}' ({s}; no trusted publisher key)\n",
+        .{ pkg_name, tag, reason.describe() },
+    );
+}
+
 pub const AuthorizedArchive = struct {
     asset: *const MetadataAsset,
     selection_note: []const u8,
@@ -1940,9 +2033,9 @@ pub fn resolveVerifiedArchiveForRelease(
     host: PrebuiltHost,
     from_source: bool,
     tool_env: tools.EnvLookup,
-) Error!?SelectedReleaseArchive {
-    const meta_asset = release.findAsset("release.json") orelse return null;
-    const sums_asset = release.findAsset("SHA256SUMS") orelse return null;
+) Error!ReleaseArchiveOutcome {
+    const meta_asset = release.findAsset("release.json") orelse return .{ .missing = .missing_release_json };
+    const sums_asset = release.findAsset("SHA256SUMS") orelse return .{ .missing = .missing_sha256sums };
     try validateGithubApiBase(meta_asset.download_url);
     try validateGithubApiBase(sums_asset.download_url);
 
@@ -2041,7 +2134,7 @@ pub fn resolveVerifiedArchiveForRelease(
 
     const dl_asset = release.findAsset(chosen.name) orelse return error.InvalidReleaseMetadata;
     try validateGithubApiBase(dl_asset.download_url);
-    return try buildSelectedArchiveAlloc(a, &meta, chosen, dl_asset.download_url, src_asset, src_dl_asset.download_url, auth.selection_note, auth.signature_verified);
+    return .{ .selected = try buildSelectedArchiveAlloc(a, &meta, chosen, dl_asset.download_url, src_asset, src_dl_asset.download_url, auth.selection_note, auth.signature_verified) };
 }
 
 fn directReleaseDownloadBaseAlloc(a: Allocator, slug: []const u8, api_base: []const u8) Allocator.Error![]u8 {
@@ -2711,7 +2804,7 @@ pub fn verifySourceReleaseTreeHasNoBinaries(
     }
 }
 
-test "error-path: validateGithubApiBase, resolveGithubApiBase, validateNextPageUrl, parseHttpResponse, parsePublicReleasesPageJsonAlloc, parsePublicReleasesJsonAlloc, collectReleaseTagPrefixesForPackageAlloc, filterListingByPublicReleasesAlloc, parseReleaseMetadataJsonAlloc, BinaryEntry.clone, cloneBinaryEntries, formatPrebuiltSelectionNoteAlloc, ReleaseMetadata.selectArchiveForHost, ReleaseMetadata.selectLockedArchiveForHost, checkSectionArchiveFlags, verifyReleaseSignature, authorizeReleaseArchive, fetchPublicReleasesAlloc, ReleaseListingCache.getOrFetch, parseGithubTagVerificationJsonAlloc, fetchGithubTagVerificationAlloc, resolveVerifiedArchiveForRelease, resolveVerifiedArchiveDirect, verifyDownloadedArchive, verifyFrozenEntryReleasePin, collectDeclaredPrebuiltBinariesAlloc, validateAbiForPackageKind, minVersionStr, verifyPrebuiltTreeAgainstManifest, verifySourceReleaseTreeHasNoBinaries" {
+test "error-path: validateGithubApiBase, resolveGithubApiBase, validateNextPageUrl, parseHttpResponse, parsePublicReleasesPageJsonAlloc, parsePublicReleasesJsonAlloc, collectReleaseTagPrefixesForPackageAlloc, filterListingByPublicReleasesAlloc, parseReleaseMetadataJsonAlloc, BinaryEntry.clone, cloneBinaryEntries, formatPrebuiltSelectionNoteAlloc, ReleaseMetadata.selectArchiveForHost, ReleaseMetadata.selectLockedArchiveForHost, checkSectionArchiveFlags, verifyReleaseSignature, authorizeReleaseArchive, authorizeUnsignedGitFallbackForTag, fetchPublicReleasesAlloc, ReleaseListingCache.getOrFetch, parseGithubTagVerificationJsonAlloc, fetchGithubTagVerificationAlloc, resolveVerifiedArchiveForRelease, resolveVerifiedArchiveDirect, verifyDownloadedArchive, verifyFrozenEntryReleasePin, collectDeclaredPrebuiltBinariesAlloc, validateAbiForPackageKind, minVersionStr, verifyPrebuiltTreeAgainstManifest, verifySourceReleaseTreeHasNoBinaries" {
     const a = std.testing.allocator;
     const io = std.testing.io;
 
@@ -3092,12 +3185,21 @@ test "error-path: validateGithubApiBase, resolveGithubApiBase, validateNextPageU
             } else |err| {
                 if (err == error.OutOfMemory) return error.OutOfMemory;
             }
-            if (resolveVerifiedArchiveForRelease(alloc, io_arg, "demo/repo", r0, "0123456789abcdef0123456789abcdef01234567", mh, false, .{ .path_override = "/nonexistent" })) |opt| {
-                if (opt) |s| {
-                    var sc = s;
-                    sc.deinit(alloc);
+            if (resolveVerifiedArchiveForRelease(alloc, io_arg, "demo/repo", r0, "0123456789abcdef0123456789abcdef01234567", mh, false, .{ .path_override = "/nonexistent" })) |outcome| {
+                switch (outcome) {
+                    .selected => |s| {
+                        var sc = s;
+                        sc.deinit(alloc);
+                    },
+                    .missing => {},
                 }
             } else |err| {
+                if (err == error.OutOfMemory) return error.OutOfMemory;
+            }
+            if (authorizeUnsignedGitFallbackForTag(alloc, "demo/repo", "demo-v0.1.0", "demo", mh, .no_release)) {} else |err| {
+                if (err == error.OutOfMemory) return error.OutOfMemory;
+            }
+            if (authorizeUnsignedGitFallbackForTag(alloc, "quicksilver-ai/quicksilver", "qpk-v0.7.0", "quickpack", mh, .missing_release_json)) {} else |err| {
                 if (err == error.OutOfMemory) return error.OutOfMemory;
             }
             try verifyFrozenEntryReleasePin(alloc, io_arg, pe, "demo/repo", "https://github.com/demo/repo.git", sample_ls, mh, false, "off", .{ .path_override = "/nonexistent" });
@@ -3747,4 +3849,83 @@ test "release_fetch (#1641): install Gate 3 verifyPrebuiltTreeAgainstManifest di
     );
     // Exact matching model ABI -> passes.
     try verifyPrebuiltTreeAgainstManifest(a, root_abs, &pkg_model, "macos", "arm64", "metal", .{ .engine_abi = 2, .model_abi = 3 }, .{ .engine_abi = 2, .model_abi = 3 }, "15.0", &mod_bins, "qwen4");
+}
+
+test "authorizeUnsignedGitFallbackForTag: refuses known publishers and allows unknown publishers" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_abs = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(tmp_abs);
+    const xdg_dir = try std.fmt.allocPrint(a, "{s}/xdg", .{tmp_abs});
+    defer a.free(xdg_dir);
+    const home_env: home_env_mod.HomeEnv = .{ .home = tmp_abs, .xdg_config_home = xdg_dir };
+
+    const unknown_host: PrebuiltHost = .{
+        .os = "macos",
+        .arch = "arm64",
+        .home_env = home_env,
+    };
+
+    // 1. Official quicksilver-ai/* is always known -> fails closed for every missing reason.
+    for ([_]MissingReleaseReason{ .no_release, .missing_release_json, .missing_sha256sums, .api_disabled }) |reason| {
+        try std.testing.expectError(
+            error.InvalidReleaseSignature,
+            authorizeUnsignedGitFallbackForTag(a, "quicksilver-ai/quicksilver", "qsrv-v0.1.0", "quickserve", unknown_host, reason),
+        );
+    }
+
+    // 2. Unknown third-party publisher -> allowed for every missing reason (prints one-line note).
+    for ([_]MissingReleaseReason{ .no_release, .missing_release_json, .missing_sha256sums, .api_disabled }) |reason| {
+        try authorizeUnsignedGitFallbackForTag(a, "stranger/pkg", "v1.0.0", "pkg", unknown_host, reason);
+    }
+
+    // 3. Explicit --trust-publisher makes the publisher known -> fails closed.
+    const cli_overrides = [_]trust.TrustPublisherOverride{.{
+        .owner = @constCast("stranger"),
+        .fingerprint = @constCast("SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"),
+    }};
+    var tp_host = unknown_host;
+    tp_host.trust_publishers = &cli_overrides;
+    try std.testing.expectError(
+        error.InvalidReleaseSignature,
+        authorizeUnsignedGitFallbackForTag(a, "stranger/pkg", "v1.0.0", "pkg", tp_host, .missing_release_json),
+    );
+
+    // 4. Publisher registered in allowed_signers -> fails closed.
+    const entries = [_]trust.AllowedSignerEntry{.{
+        .owner = @constCast("trustedpub"),
+        .key_type = @constCast("ssh-ed25519"),
+        .key_blob = @constCast("AAAAC3NzaC1lZDI1NTE5AAAAIMockKeyDataForFallbackTest00000000000000"),
+    }};
+    try trust.saveAllowedSigners(a, home_env, &entries);
+    for ([_]MissingReleaseReason{ .no_release, .missing_release_json, .missing_sha256sums, .api_disabled }) |reason| {
+        try std.testing.expectError(
+            error.InvalidReleaseSignature,
+            authorizeUnsignedGitFallbackForTag(a, "trustedpub/pkg", "v2.0.0", "pkg", unknown_host, reason),
+        );
+    }
+
+    // 5. resolveVerifiedArchiveForRelease classifies missing release.json and missing SHA256SUMS distinctly.
+    var bare_no_meta = PublicRelease{
+        .tag = try a.dupe(u8, "v1.0.0"),
+    };
+    defer bare_no_meta.deinit(a);
+    const out_no_meta = try resolveVerifiedArchiveForRelease(a, io, "trustedpub/pkg", &bare_no_meta, "0123456789abcdef0123456789abcdef01234567", unknown_host, false, .{ .path_override = "/nonexistent" });
+    try std.testing.expect(out_no_meta == .missing);
+    try std.testing.expectEqual(MissingReleaseReason.missing_release_json, out_no_meta.missing);
+
+    var bare_no_sums = PublicRelease{
+        .tag = try a.dupe(u8, "v1.0.0"),
+    };
+    defer bare_no_sums.deinit(a);
+    try bare_no_sums.assets.append(a, .{
+        .name = try a.dupe(u8, "release.json"),
+        .download_url = try a.dupe(u8, "https://github.com/trustedpub/pkg/releases/download/v1.0.0/release.json"),
+    });
+    const out_no_sums = try resolveVerifiedArchiveForRelease(a, io, "trustedpub/pkg", &bare_no_sums, "0123456789abcdef0123456789abcdef01234567", unknown_host, false, .{ .path_override = "/nonexistent" });
+    try std.testing.expect(out_no_sums == .missing);
+    try std.testing.expectEqual(MissingReleaseReason.missing_sha256sums, out_no_sums.missing);
 }

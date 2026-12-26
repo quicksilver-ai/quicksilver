@@ -872,6 +872,28 @@ fn lookupCliTrustOverride(overrides: []const TrustPublisherOverride, owner: []co
     return null;
 }
 
+/// Returns true iff `owner_raw` has a known signing key in `~/.config/qpk/allowed_signers`
+/// or an explicit `--trust-publisher <owner>=SHA256:...` CLI override (same definition as
+/// `verifyThirdPartySshRelease` Branch A + B1). Fails closed on malformed `allowed_signers`.
+pub fn isPublisherKeyKnown(
+    a: Allocator,
+    owner_raw: []const u8,
+    home_env: home_env_mod.HomeEnv,
+    trust_overrides: []const TrustPublisherOverride,
+) Error!bool {
+    const owner = try normalizePublisherAlloc(a, owner_raw);
+    defer a.free(owner);
+
+    if (lookupCliTrustOverride(trust_overrides, owner) != null) return true;
+
+    const all_entries = try loadAllowedSigners(a, home_env);
+    defer freeEntries(a, all_entries);
+    for (all_entries) |e| {
+        if (std.mem.eql(u8, e.owner, owner)) return true;
+    }
+    return false;
+}
+
 /// Verifies a third-party GitHub release using Git-style SSH signing (`allowed_signers` +
 /// `release.pub` + `SSHSIG` `SHA256SUMS.sig`, namespace `qpk-release`).
 ///
@@ -1089,7 +1111,7 @@ pub fn verifyThirdPartySshRelease(
     return .untrusted_fallback;
 }
 
-test "error-path: AllowedSignerEntry.canonicalKeyAlloc, normalizePublisherAlloc, parseTrustPublisherOverrideAlloc, parseTrustPublisherOverridesAlloc, allowedSignersPathAlloc, parseAllowedSigners, loadAllowedSigners, saveAllowedSigners, tryParseAndFingerprintSshPubKeyAlloc, canonicalizeAndFingerprintSshPubKeyAlloc, readRegularFileAlloc, detectSigningKeyFormat, deriveSshPublicKeyFromSigningKeyAlloc, signAndSelfVerifySumsSsh, addTrustedPublisher, listTrustedPublishers, removeTrustedPublisher, verifyWithSingleOwnerAllowedSigners, checkNovalidateFingerprintAlloc, formatTrustedFingerprintsAlloc, verifyThirdPartySshRelease" {
+test "error-path: AllowedSignerEntry.canonicalKeyAlloc, normalizePublisherAlloc, parseTrustPublisherOverrideAlloc, parseTrustPublisherOverridesAlloc, allowedSignersPathAlloc, parseAllowedSigners, loadAllowedSigners, saveAllowedSigners, isPublisherKeyKnown, tryParseAndFingerprintSshPubKeyAlloc, canonicalizeAndFingerprintSshPubKeyAlloc, readRegularFileAlloc, detectSigningKeyFormat, deriveSshPublicKeyFromSigningKeyAlloc, signAndSelfVerifySumsSsh, addTrustedPublisher, listTrustedPublishers, removeTrustedPublisher, verifyWithSingleOwnerAllowedSigners, checkNovalidateFingerprintAlloc, formatTrustedFingerprintsAlloc, verifyThirdPartySshRelease" {
     const a = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -1318,6 +1340,8 @@ test "error-path: AllowedSignerEntry.canonicalKeyAlloc, normalizePublisherAlloc,
             try saveAllowedSigners(alloc, he, parsed);
             const loaded = try loadAllowedSigners(alloc, he);
             freeEntries(alloc, loaded);
+            _ = try isPublisherKeyKnown(alloc, "acme", he, &.{});
+            _ = try isPublisherKeyKnown(alloc, "unknown-owner", he, &.{});
             const raw_key = try readRegularFileAlloc(alloc, key_path, 64 * 1024);
             alloc.free(raw_key);
             _ = try detectSigningKeyFormat(alloc, key_path);

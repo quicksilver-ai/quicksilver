@@ -3003,8 +3003,14 @@ pub fn bindEdge(
         var resolved_ref = try resolveGitRefFromListing(allocator, ls_out, want_ref, dep.name, git_url);
         errdefer resolved_ref.deinit(allocator);
         const commit_l = try allocator.dupe(u8, resolved_ref.expected.slice());
+        errdefer allocator.free(commit_l);
+        const tag_d: ?[]u8 = if (dep.source == .github and std.mem.startsWith(u8, resolved_ref.ref, "refs/tags/"))
+            try allocator.dupe(u8, resolved_ref.ref["refs/tags/".len..])
+        else
+            null;
         return .{
             .commit = commit_l,
+            .tag = tag_d,
             .fetch_ref = resolved_ref.ref,
             .from_record = false,
         };
@@ -4074,29 +4080,52 @@ pub fn installDepWithOptions(
                                 options.tool_env,
                             ) catch |err| return mapReleaseFetchErr(err);
                         } else {
-                            var owned_rels: ?[]release_fetch.PublicRelease = null;
-                            defer if (owned_rels) |rs| release_fetch.freePublicReleases(allocator, rs);
-                            const pub_rels_opt: ?[]const release_fetch.PublicRelease = if (options.release_listings) |rc|
-                                (rc.getOrFetch(allocator, io, slug, options.github_api_url, options.tool_env) catch |err| return mapReleaseFetchErr(err))
-                            else blk_rs: {
-                                owned_rels = release_fetch.fetchPublicReleasesAlloc(allocator, io, slug, options.github_api_url, options.tool_env) catch |err| return mapReleaseFetchErr(err);
-                                break :blk_rs owned_rels;
-                            };
-                            if (pub_rels_opt) |rels| {
-                                for (rels) |*rel| {
-                                    if (!std.mem.eql(u8, rel.tag, tag_s)) continue;
-                                    sel_opt = release_fetch.resolveVerifiedArchiveForRelease(
-                                        allocator,
-                                        io,
-                                        slug,
-                                        rel,
-                                        expected.slice(),
-                                        eff_host,
-                                        force_source,
-                                        options.tool_env,
-                                    ) catch |err| return mapReleaseFetchErr(err);
-                                    break;
+                            const api_base_opt = release_fetch.resolveGithubApiBase(options.github_api_url) catch |err| return mapReleaseFetchErr(err);
+                            var missing_reason: ?release_fetch.MissingReleaseReason = if (api_base_opt == null) .api_disabled else .no_release;
+                            if (api_base_opt != null) {
+                                var owned_rels: ?[]release_fetch.PublicRelease = null;
+                                defer if (owned_rels) |rs| release_fetch.freePublicReleases(allocator, rs);
+                                const pub_rels_opt: ?[]const release_fetch.PublicRelease = if (options.release_listings) |rc|
+                                    (rc.getOrFetch(allocator, io, slug, options.github_api_url, options.tool_env) catch |err| return mapReleaseFetchErr(err))
+                                else blk_rs: {
+                                    owned_rels = release_fetch.fetchPublicReleasesAlloc(allocator, io, slug, options.github_api_url, options.tool_env) catch |err| return mapReleaseFetchErr(err);
+                                    break :blk_rs owned_rels;
+                                };
+                                if (pub_rels_opt) |rels| {
+                                    for (rels) |*rel| {
+                                        if (!std.mem.eql(u8, rel.tag, tag_s)) continue;
+                                        const outcome = release_fetch.resolveVerifiedArchiveForRelease(
+                                            allocator,
+                                            io,
+                                            slug,
+                                            rel,
+                                            expected.slice(),
+                                            eff_host,
+                                            force_source,
+                                            options.tool_env,
+                                        ) catch |err| return mapReleaseFetchErr(err);
+                                        switch (outcome) {
+                                            .selected => |s| {
+                                                sel_opt = s;
+                                                missing_reason = null;
+                                            },
+                                            .missing => |r| {
+                                                missing_reason = r;
+                                            },
+                                        }
+                                        break;
+                                    }
                                 }
+                            }
+                            if (sel_opt == null and options.allow_resolution) {
+                                release_fetch.authorizeUnsignedGitFallbackForTag(
+                                    allocator,
+                                    slug,
+                                    tag_s,
+                                    dep.name,
+                                    eff_host,
+                                    missing_reason orelse .no_release,
+                                ) catch |err| return mapReleaseFetchErr(err);
                             }
                         }
                         if (sel_opt) |*sel| {

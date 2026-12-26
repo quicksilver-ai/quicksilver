@@ -1066,7 +1066,8 @@ def main():
                 "    subdir: packages/pkg-tagonly\n"
                 "    version: \"^0.1.0\"\n"
             )
-        run_cmd([qpk, "lock", "--endpoint", "cpu"], cwd=consumer_t13, env=c_env)
+        r_t13_lock = run_cmd([qpk, "lock", "--endpoint", "cpu"], cwd=consumer_t13, env=c_env)
+        assert "taking unsigned source from git for tag 'pkg-tagonly-v0.1.0'" in r_t13_lock.stderr, r_t13_lock.stderr
         run_cmd([qpk, "install", "--endpoint", "cpu"], cwd=consumer_t13, env=c_env)
         t13_lock = open(os.path.join(consumer_t13, "quickpack.lock")).read()
         assert "tag: pkg-b-v0.2.0" in t13_lock, t13_lock
@@ -2149,6 +2150,195 @@ def main():
                 f.write(orig_sig)
 
         print("PASS T15i (#1641 item 1 + #1550): official pin immutability, SSH config/trust lifecycle, --trust-publisher, dual-fingerprint mismatch, missing ssh-keygen, --from-source signature enforcement, and source-archive kind/binary refusal")
+
+        # ── T15k: Known publisher refuses missing/bare release git fallback; commit pin & locked replay stay allowed; unknown publisher prints 1-line note ──
+        t15k_home = os.path.join(work, "t15k-home")
+        t15k_xdg = os.path.join(work, "t15k-xdg")
+        t15k_known_env = c_env.copy()
+        t15k_known_env["HOME"] = t15k_home
+        t15k_known_env["XDG_CONFIG_HOME"] = t15k_xdg
+        t15k_known_env["QUICKPACK_HOME"] = os.path.join(work, "t15k-qpk-home")
+        run_cmd([qpk, "trust", "add", "demo", ssh_sign_pub], env=t15k_known_env)
+
+        consumer_t15k_tagonly = os.path.join(work, "consumer-t15k-tagonly")
+        os.makedirs(consumer_t15k_tagonly, exist_ok=True)
+        with open(os.path.join(consumer_t15k_tagonly, "quickpack.yaml"), "w") as f:
+            f.write(
+                "package:\n"
+                "  name: consumer-t15k-tagonly\n"
+                "  version: 0.1.0\n"
+                "  license: Apache-2.0\n"
+                "libs:\n"
+                "  pkg-tagonly:\n"
+                "    source: github\n"
+                "    repo: demo/monorepo\n"
+                "    subdir: packages/pkg-tagonly\n"
+                "    version: \"^0.1.0\"\n"
+            )
+
+        # (a) Known publisher (`allowed_signers`) + tag with NO public release -> MUST fail closed.
+        r_k_norel = run_cmd([qpk, "lock", "--endpoint", "cpu"], cwd=consumer_t15k_tagonly, env=t15k_known_env, check=False)
+        assert r_k_norel.returncode != 0, f"known publisher missing release MUST fail closed:\n{r_k_norel.stdout}\n{r_k_norel.stderr}"
+        assert "pkg-tagonly-v0.1.0" in r_k_norel.stderr and "no public GitHub release" in r_k_norel.stderr and "rev:" in r_k_norel.stderr, r_k_norel.stderr
+
+        # (a2) Known publisher + explicit tag in `rev: pkg-tagonly-v0.1.0` (not a full commit SHA) -> MUST fail closed.
+        consumer_t15k_revtag = os.path.join(work, "consumer-t15k-revtag")
+        os.makedirs(consumer_t15k_revtag, exist_ok=True)
+        with open(os.path.join(consumer_t15k_revtag, "quickpack.yaml"), "w") as f:
+            f.write(
+                "package:\n"
+                "  name: consumer-t15k-revtag\n"
+                "  version: 0.1.0\n"
+                "  license: Apache-2.0\n"
+                "libs:\n"
+                "  pkg-tagonly:\n"
+                "    source: github\n"
+                "    repo: demo/monorepo\n"
+                "    subdir: packages/pkg-tagonly\n"
+                "    rev: pkg-tagonly-v0.1.0\n"
+            )
+        r_k_revtag = run_cmd([qpk, "lock", "--endpoint", "cpu"], cwd=consumer_t15k_revtag, env=t15k_known_env, check=False)
+        assert r_k_revtag.returncode != 0, f"known publisher rev:<tag> with no release MUST fail closed:\n{r_k_revtag.stdout}\n{r_k_revtag.stderr}"
+        assert "pkg-tagonly-v0.1.0" in r_k_revtag.stderr and "no public GitHub release" in r_k_revtag.stderr and "rev:" in r_k_revtag.stderr, r_k_revtag.stderr
+
+        # (a3) Known publisher + `QPK_GITHUB_API_URL=off` -> MUST still fail closed (env var cannot bypass).
+        t15k_off_env = t15k_known_env.copy()
+        t15k_off_env["QPK_GITHUB_API_URL"] = "off"
+        r_k_off = run_cmd([qpk, "lock", "--endpoint", "cpu"], cwd=consumer_t15k_tagonly, env=t15k_off_env, check=False)
+        assert r_k_off.returncode != 0, f"known publisher with QPK_GITHUB_API_URL=off MUST fail closed:\n{r_k_off.stdout}\n{r_k_off.stderr}"
+        assert "pkg-tagonly-v0.1.0" in r_k_off.stderr and "QPK_GITHUB_API_URL=off" in r_k_off.stderr and "rev:" in r_k_off.stderr, r_k_off.stderr
+
+        # (b) Known publisher + bare public release missing release.json -> MUST fail closed.
+        try:
+            state.releases["pkg-tagonly-v0.1.0"] = {
+                "isDraft": False,
+                "prerelease": False,
+                "targetCommitish": tagonly_head,
+                "assets": {},
+            }
+            r_k_nometa = run_cmd([qpk, "lock", "--endpoint", "cpu"], cwd=consumer_t15k_tagonly, env=t15k_known_env, check=False)
+            assert r_k_nometa.returncode != 0, f"known publisher bare release missing release.json MUST fail closed:\n{r_k_nometa.stdout}\n{r_k_nometa.stderr}"
+            assert "pkg-tagonly-v0.1.0" in r_k_nometa.stderr and "release.json" in r_k_nometa.stderr and "rev:" in r_k_nometa.stderr, r_k_nometa.stderr
+
+            # Unknown publisher + bare public release missing release.json -> succeeds with 1-line note.
+            consumer_t15k_unk = os.path.join(work, "consumer-t15k-unk")
+            os.makedirs(consumer_t15k_unk, exist_ok=True)
+            shutil.copyfile(os.path.join(consumer_t15k_tagonly, "quickpack.yaml"), os.path.join(consumer_t15k_unk, "quickpack.yaml"))
+            t15k_unk_env = c_env.copy()
+            t15k_unk_env["HOME"] = os.path.join(work, "t15k-unk-home")
+            t15k_unk_env["XDG_CONFIG_HOME"] = os.path.join(work, "t15k-unk-xdg")
+            t15k_unk_env["QUICKPACK_HOME"] = os.path.join(work, "t15k-unk-qpk-home")
+            r_u_nometa = run_cmd([qpk, "lock", "--endpoint", "cpu"], cwd=consumer_t15k_unk, env=t15k_unk_env)
+            assert "taking unsigned source from git for tag 'pkg-tagonly-v0.1.0'" in r_u_nometa.stderr and "release.json" in r_u_nometa.stderr, r_u_nometa.stderr
+
+            # (c) Known publisher + bare public release with release.json but missing SHA256SUMS -> MUST fail closed.
+            dummy_meta_path = os.path.join(work, "t15k-dummy-release.json")
+            with open(dummy_meta_path, "w") as f:
+                f.write("{}\n")
+            state.releases["pkg-tagonly-v0.1.0"]["assets"]["release.json"] = dummy_meta_path
+            r_k_nosums = run_cmd([qpk, "lock", "--endpoint", "cpu"], cwd=consumer_t15k_tagonly, env=t15k_known_env, check=False)
+            assert r_k_nosums.returncode != 0, f"known publisher bare release missing SHA256SUMS MUST fail closed:\n{r_k_nosums.stdout}\n{r_k_nosums.stderr}"
+            assert "pkg-tagonly-v0.1.0" in r_k_nosums.stderr and "SHA256SUMS" in r_k_nosums.stderr and "rev:" in r_k_nosums.stderr, r_k_nosums.stderr
+        finally:
+            state.releases.pop("pkg-tagonly-v0.1.0", None)
+
+        # (d) Explicit full commit SHA on known publisher -> SUCCEEDS (user chose exact content).
+        consumer_t15k_commit = os.path.join(work, "consumer-t15k-commit")
+        os.makedirs(consumer_t15k_commit, exist_ok=True)
+        with open(os.path.join(consumer_t15k_commit, "quickpack.yaml"), "w") as f:
+            f.write(
+                "package:\n"
+                "  name: consumer-t15k-commit\n"
+                "  version: 0.1.0\n"
+                "  license: Apache-2.0\n"
+                "libs:\n"
+                "  pkg-tagonly:\n"
+                "    source: github\n"
+                "    repo: demo/monorepo\n"
+                "    subdir: packages/pkg-tagonly\n"
+                f"    rev: {tagonly_head}\n"
+            )
+        run_cmd([qpk, "lock", "--endpoint", "cpu"], cwd=consumer_t15k_commit, env=t15k_known_env)
+        run_cmd([qpk, "install", "--endpoint", "cpu"], cwd=consumer_t15k_commit, env=t15k_known_env)
+        assert os.path.isfile(os.path.join(consumer_t15k_commit, ".quickpack/libs/pkg-tagonly/tagonly.txt"))
+
+        # (e) Locked replay (`qpk install` without re-resolving) on an already-locked project
+        #     whose publisher is now in `allowed_signers` -> SUCCEEDS unchanged.
+        consumer_t15k_replay = os.path.join(work, "consumer-t15k-replay")
+        os.makedirs(consumer_t15k_replay, exist_ok=True)
+        shutil.copyfile(os.path.join(consumer_t15k_unk, "quickpack.yaml"), os.path.join(consumer_t15k_replay, "quickpack.yaml"))
+        shutil.copyfile(os.path.join(consumer_t15k_unk, "quickpack.lock"), os.path.join(consumer_t15k_replay, "quickpack.lock"))
+        run_cmd([qpk, "install", "--endpoint", "cpu"], cwd=consumer_t15k_replay, env=t15k_known_env)
+        assert os.path.isfile(os.path.join(consumer_t15k_replay, ".quickpack/libs/pkg-tagonly/tagonly.txt"))
+
+        # (e2) `qpk update` on an already-locked known-publisher project when a newer bare release
+        #      is published -> MUST fail closed instead of silently stepping back to unsigned git.
+        try:
+            state.releases["pkg-tagonly-v0.1.0"] = {
+                "isDraft": False,
+                "prerelease": False,
+                "targetCommitish": tagonly_head,
+                "assets": {},
+            }
+            r_k_update = run_cmd([qpk, "update", "--endpoint", "cpu"], cwd=consumer_t15k_replay, env=t15k_known_env, check=False)
+            assert r_k_update.returncode != 0, f"known publisher qpk update onto bare release MUST fail closed:\n{r_k_update.stdout}\n{r_k_update.stderr}"
+            assert "pkg-tagonly-v0.1.0" in r_k_update.stderr and "release.json" in r_k_update.stderr and "rev:" in r_k_update.stderr, r_k_update.stderr
+        finally:
+            state.releases.pop("pkg-tagonly-v0.1.0", None)
+
+        # (f) & (g) Official `quicksilver-ai/*` publisher:
+        #     - version range resolving to a tag with no release -> FAILS CLOSED naming tag + remedy.
+        #     - repo-internal development flow (full 40-hex commit pin `rev: <sha>`) -> SUCCEEDS.
+        orig_slug_k = state.repo_slug
+        try:
+            state.repo_slug = "quicksilver-ai/monorepo"
+            off_k_env = t15k_unk_env.copy()
+            off_k_env["GIT_CONFIG_COUNT"] = "1"
+            off_k_env["GIT_CONFIG_KEY_0"] = f"url.file://{remote_dir}.insteadOf"
+            off_k_env["GIT_CONFIG_VALUE_0"] = "https://github.com/quicksilver-ai/monorepo.git"
+
+            consumer_t15k_off_ver = os.path.join(work, "consumer-t15k-off-ver")
+            os.makedirs(consumer_t15k_off_ver, exist_ok=True)
+            with open(os.path.join(consumer_t15k_off_ver, "quickpack.yaml"), "w") as f:
+                f.write(
+                    "package:\n"
+                    "  name: consumer-t15k-off-ver\n"
+                    "  version: 0.1.0\n"
+                    "  license: Apache-2.0\n"
+                    "libs:\n"
+                    "  pkg-tagonly:\n"
+                    "    source: github\n"
+                    "    repo: quicksilver-ai/monorepo\n"
+                    "    subdir: packages/pkg-tagonly\n"
+                    "    version: \"^0.1.0\"\n"
+                )
+            r_off_norel = run_cmd([qpk, "lock", "--endpoint", "cpu"], cwd=consumer_t15k_off_ver, env=off_k_env, check=False)
+            assert r_off_norel.returncode != 0, f"official quicksilver-ai/* missing release MUST fail closed:\n{r_off_norel.stdout}\n{r_off_norel.stderr}"
+            assert "pkg-tagonly-v0.1.0" in r_off_norel.stderr and "no public GitHub release" in r_off_norel.stderr and "rev:" in r_off_norel.stderr, r_off_norel.stderr
+
+            # (g) Repo-internal development flow: official repo pinned by explicit full commit SHA -> SUCCEEDS.
+            consumer_t15k_off_sha = os.path.join(work, "consumer-t15k-off-sha")
+            os.makedirs(consumer_t15k_off_sha, exist_ok=True)
+            with open(os.path.join(consumer_t15k_off_sha, "quickpack.yaml"), "w") as f:
+                f.write(
+                    "package:\n"
+                    "  name: consumer-t15k-off-sha\n"
+                    "  version: 0.1.0\n"
+                    "  license: Apache-2.0\n"
+                    "libs:\n"
+                    "  pkg-tagonly:\n"
+                    "    source: github\n"
+                    "    repo: quicksilver-ai/monorepo\n"
+                    "    subdir: packages/pkg-tagonly\n"
+                    f"    rev: {tagonly_head}\n"
+                )
+            run_cmd([qpk, "lock", "--endpoint", "cpu"], cwd=consumer_t15k_off_sha, env=off_k_env)
+            run_cmd([qpk, "install", "--endpoint", "cpu"], cwd=consumer_t15k_off_sha, env=off_k_env)
+            assert os.path.isfile(os.path.join(consumer_t15k_off_sha, ".quickpack/libs/pkg-tagonly/tagonly.txt"))
+        finally:
+            state.repo_slug = orig_slug_k
+
+        print("PASS T15k (#1550 follow-up): known publisher refuses missing/bare release git fallback; commit pin & locked replay succeed; unknown publisher prints unsigned git note")
 
         srv.shutdown()
         print("test-qpk-publish-release: ALL CHECKS PASSED")
