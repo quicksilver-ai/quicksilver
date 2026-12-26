@@ -263,13 +263,16 @@ for rel in LICENSE NOTICE THIRD-PARTY-MLX.txt quickpack.yaml zig-out/lib/libquic
 done
 
 # 6. Zero-Zig, zero-Xcode dlopen + qs_backend_plugin_init_v3 smoke test.
+# Resolve the real Python binary so macOS's `/usr/bin/python3` xcrun shim is bypassed
+# when `DEVELOPER_DIR=/nonexistent` is enforced.
+real_python="$(python3 -c 'import os, sys; print(os.path.realpath(sys.executable))')"
 empty_home="$stage/empty-home"
 mkdir -p "$empty_home"
 env -i \
   PATH=/usr/bin:/bin \
   HOME="$empty_home" \
   DEVELOPER_DIR=/nonexistent \
-  /usr/bin/python3 - "$extracted/zig-out/lib/libquickmetal.dylib" "$backend_abi" <<'PY'
+  "$real_python" - "$extracted/zig-out/lib/libquickmetal.dylib" "$backend_abi" <<'PY'
 import ctypes, sys
 
 dylib_path = sys.argv[1]
