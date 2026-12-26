@@ -1998,8 +1998,10 @@ fn addZigCheckHandles(
     test_step.dependOn(&run_check.step);
 
     const zc_step = b.step("zigcheck", "Run std.zig.Ast source owner-rule checker and unit tests, and the package and kernel-group checks");
-    zc_step.dependOn(&run_unit.step);
-    zc_step.dependOn(&run_check.step);
+    const zc_sources_step = b.step("zigcheck-sources", "Only the std.zig.Ast source owner-rule checker and its unit tests; also works on a part of the tree");
+    zc_sources_step.dependOn(&run_unit.step);
+    zc_sources_step.dependOn(&run_check.step);
+    zc_step.dependOn(zc_sources_step);
     return .{ .step = zc_step, .exe = exe, .skip_root_dir = detected_skip_root_dir };
 }
 

@@ -10,7 +10,7 @@
 #   C5: `WriteFiles.addCopyFile(b.path("src/root.zig"), ...)` fails (`MG-1:`).
 #   C6: duplicate `addTranslateC("src/c/qs_metal.h")` outside `quicksilverModules` fails (`MG-1:`).
 #   C7: `b.createModule("src/root.zig")` reached only via a `b.addTest` top-level step fails (`MG-1:`).
-#   C8: PG-Q control — `packages/quickpack/src/manifest.zig` listing `"scripts/qs_aot.zig"` passes `zig build zigcheck`.
+#   C8: PG-Q control — `packages/quickpack/src/manifest.zig` listing `"scripts/qs_aot.zig"` passes `zig build zigcheck-sources`.
 #   C9 (macOS): dropping `-include qs_no_env.h` from `quicksilverModules` `qs_metal.m` flags fails (`MG-1:`).
 #   C10: unresolved `src_path` (`b.path("src/does_not_exist_mg1.zig")`) fails closed (`INCOMPLETE:`).
 #   C11: unsupported `.generated` producer (`addConfigHeader`) fails closed (`INCOMPLETE:`).
@@ -56,7 +56,7 @@ TMP_REAL="$(cd "$TMP" && pwd -P)"
 WORK="$TMP_REAL/repo"
 mkdir -p "$WORK" "$TMP_REAL/gc" "$TMP_REAL/cache" "$TMP_REAL/out"
 
-# Copy working tree sources needed to configure `build.zig` and run `zigcheck` without mutating `$ROOT`.
+# Copy working tree sources needed to configure `build.zig` and run `zigcheck-sources` without mutating `$ROOT`.
 tar -C "$ROOT" \
   --exclude='.zig-cache' \
   --exclude='zig-out' \
@@ -172,7 +172,8 @@ run_case "C7: createModule reached only through b.addTest step" fail "MG-1:" mg1
 # C8: PG-Q control — non-build source literal "scripts/qs_aot.zig" in manifest.zig MUST NOT be flagged.
 restore_work
 printf '\npub const mg1_pg_q_probe = [_][]const u8{"scripts/qs_aot.zig"};\n' >> "$WORK/packages/quickpack/src/manifest.zig"
-run_case "C8: PG-Q manifest.zig listing scripts/qs_aot.zig passes zigcheck" pass "" zigcheck -Dprecompile-metal=false
+# $WORK is only a part of the tree, so this names the source rules (zigcheck-sources): zigcheck also checks the whole package graph.
+run_case "C8: PG-Q manifest.zig listing scripts/qs_aot.zig passes zigcheck-sources" pass "" zigcheck-sources -Dprecompile-metal=false
 fi
 
 # C9 (macOS): dropping `-include qs_no_env.h` from `quicksilverModules` `qs_metal.m` flags fails (`MG-1:`).
