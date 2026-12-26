@@ -56,7 +56,7 @@ fn compileSyntheticCppExpectFail(
     allocator: std.mem.Allocator,
     io: std.Io,
     zig_exe: []const u8,
-    common_inc: []const u8,
+    common_inc: [2][]const u8,
     extra_inc: []const u8,
     work_dir: []const u8,
     name: []const u8,
@@ -85,7 +85,9 @@ fn compileSyntheticCppExpectFail(
             "-Wextra",
             "-Werror",
             "-I",
-            common_inc,
+            common_inc[0],
+            "-I",
+            common_inc[1],
             "-I",
             extra_inc,
             cpp_path,
@@ -103,7 +105,7 @@ fn emitMutatedHeaderExpectFail(
     allocator: std.mem.Allocator,
     io: std.Io,
     zig_exe: []const u8,
-    common_inc: []const u8,
+    common_inc: [2][]const u8,
     work_dir: []const u8,
     name: []const u8,
     root: fusion.tree.Root,
@@ -145,20 +147,21 @@ pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(allocator);
     defer allocator.free(args);
 
-    if (args.len != 7) {
+    if (args.len != 8) {
         std.debug.print(
-            "usage: qs-fusion-neg-check <zig_exe> <common_inc> <gen_dir> <neg_cpp> <neg_matrix_cpp> <stamp_out>\n",
+            "usage: qs-fusion-neg-check <zig_exe> <flat_qs_kernel_inc> <raw_common_inc> <gen_dir> <neg_cpp> <neg_matrix_cpp> <stamp_out>\n",
             .{},
         );
         std.process.exit(2);
     }
 
     const zig_exe = args[1];
-    const common_inc = args[2];
-    const gen_dir = args[3];
-    const neg_cpp = args[4];
-    const neg_matrix_cpp = args[5];
-    const stamp_out = args[6];
+    const common_inc: [2][]const u8 = .{ args[2], args[3] };
+    const raw_common_inc = args[3];
+    const gen_dir = args[4];
+    const neg_cpp = args[5];
+    const neg_matrix_cpp = args[6];
+    const stamp_out = args[7];
 
     const work_dir = try std.fmt.allocPrint(allocator, "{s}.work", .{stamp_out});
     defer allocator.free(work_dir);
@@ -186,7 +189,9 @@ pub fn main(init: std.process.Init) !void {
             "-Wextra",
             "-Werror",
             "-I",
-            common_inc,
+            common_inc[0],
+            "-I",
+            common_inc[1],
             "-I",
             gen_dir,
             neg_cpp,
@@ -210,7 +215,9 @@ pub fn main(init: std.process.Init) !void {
             "-Wextra",
             "-Werror",
             "-I",
-            common_inc,
+            common_inc[0],
+            "-I",
+            common_inc[1],
             "-I",
             gen_dir,
             neg_matrix_cpp,
@@ -484,7 +491,9 @@ pub fn main(init: std.process.Init) !void {
                 "-Wextra",
                 "-Werror",
                 "-I",
-                common_inc,
+                common_inc[0],
+                "-I",
+                common_inc[1],
                 "-I",
                 gen_dir,
                 "-I",
@@ -609,6 +618,21 @@ pub fn main(init: std.process.Init) !void {
             &.{"bf16_elem_loader: HookT::apply signature mismatch"},
         );
     }
+
+    // 7. Fail-closed guard on raw disk `packages/groups/common/include/qs_kernel.h`:
+    //    compiling against raw `common/include` WITHOUT the flattened `qs_kernel_h`
+    //    artifact or `src/metal` must fail immediately with the explicit `#error` message.
+    try compileSyntheticCppExpectFail(
+        allocator,
+        init.io,
+        zig_exe,
+        .{ raw_common_inc, raw_common_inc },
+        raw_common_inc,
+        work_dir,
+        "neg_raw_qs_kernel_h",
+        "#define QS_HOST_ABI_CHECK 1\n#include \"qs_kernel.h\"\n",
+        &.{"use quicksilver's exported flattened qs_kernel_h artifact"},
+    );
 
     try cwd.writeFile(init.io, .{ .sub_path = stamp_out, .data = "ok\n" });
 }

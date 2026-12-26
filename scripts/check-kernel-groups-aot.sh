@@ -20,6 +20,7 @@ source "${ROOT_DIR}/scripts/ci/test-lib.sh"
 MODE="clang"
 FUSION_DIR=""
 VALIDATOR_BIN=""
+kernel_h_path=""
 while [ "$#" -gt 0 ]; do
     case "$1" in
         --zig-cuda|--metal)
@@ -58,6 +59,22 @@ while [ "$#" -gt 0 ]; do
             fi
             shift
             ;;
+        --qs-kernel-h)
+            if [ "$#" -lt 2 ] || [ -z "$2" ]; then
+                echo "ERROR: --qs-kernel-h requires a file path argument" >&2
+                exit 2
+            fi
+            kernel_h_path="$2"
+            shift 2
+            ;;
+        --qs-kernel-h=*)
+            kernel_h_path="${1#--qs-kernel-h=}"
+            if [ -z "$kernel_h_path" ]; then
+                echo "ERROR: --qs-kernel-h requires a file path argument" >&2
+                exit 2
+            fi
+            shift
+            ;;
         --)
             shift
             break
@@ -68,7 +85,7 @@ while [ "$#" -gt 0 ]; do
     esac
 done
 
-INC_DIR="${ROOT_DIR}/packages/groups/common/include"
+RAW_COMMON_INC_DIR="${ROOT_DIR}/packages/groups/common/include"
 FUSION_HDR_INC_DIR="${ROOT_DIR}/packages/groups/fusion/kernels"
 ZIG_BIN="${ZIG_BIN:-zig}"
 CLANG_BIN="${CLANG_BIN:-clang++}"
@@ -459,6 +476,46 @@ fi
 
 TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/qs_kg_aot.XXXXXX")"
 trap 'rm -rf "$TMP_DIR"' EXIT
+
+# Resolve the single-owner flattened `qs_kernel.h` artifact (never read raw disk
+# `packages/groups/common/include/qs_kernel.h`, which carries `#include "qs_nonfinite.h"`).
+if [ -n "$kernel_h_path" ]; then
+    if [ ! -r "$kernel_h_path" ]; then
+        echo "ERROR: --qs-kernel-h file missing or unreadable: ${kernel_h_path}" >&2
+        exit 1
+    fi
+elif [ -n "$FUSION_DIR" ] && [ -r "${FUSION_DIR}/qs_kernel.h" ]; then
+    kernel_h_path="${FUSION_DIR}/qs_kernel.h"
+elif [ -r "${ROOT_DIR}/zig-out/include/qs_kernel.h" ]; then
+    kernel_h_path="${ROOT_DIR}/zig-out/include/qs_kernel.h"
+elif [ -f "${ROOT_DIR}/build.zig" ] && command -v "$ZIG_BIN" >/dev/null 2>&1; then
+    (cd "$ROOT_DIR" && "$ZIG_BIN" build qs-kernel-h -Dprecompile-metal=false)
+    kernel_h_path="${ROOT_DIR}/zig-out/include/qs_kernel.h"
+else
+    echo "ERROR: flattened qs_kernel.h artifact missing; pass --qs-kernel-h <path>, run qs-fusion-gen --device-msl, or run 'zig build qs-kernel-h'" >&2
+    exit 1
+fi
+if grep -Fq '#include "qs_nonfinite.h"' "$kernel_h_path"; then
+    echo "ERROR: qs_kernel.h artifact is unflattened (contains raw #include \"qs_nonfinite.h\"): ${kernel_h_path}" >&2
+    exit 1
+fi
+
+INC_DIR="${TMP_DIR}/common_inc"
+mkdir -p "$INC_DIR"
+for aux in "${RAW_COMMON_INC_DIR}"/*; do
+    [ -f "$aux" ] || continue
+    aux_base="$(basename "$aux")"
+    if [ "$aux_base" = "qs_kernel.h" ]; then
+        continue
+    fi
+    cp "$aux" "${INC_DIR}/${aux_base}"
+done
+cp "$kernel_h_path" "${INC_DIR}/qs_kernel.h"
+for i in "${!KERNEL_SRCS[@]}"; do
+    if [ "$(dirname "${KERNEL_SRCS[i]}")" = "$RAW_COMMON_INC_DIR" ]; then
+        KERNEL_SRCS[i]="${INC_DIR}/$(basename "${KERNEL_SRCS[i]}")"
+    fi
+done
 
 make_qkh_wrapper() {
     local qsrc="$1"
