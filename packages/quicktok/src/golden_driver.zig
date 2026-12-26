@@ -287,6 +287,53 @@ fn handleLine(
         try obj.put(aa, "ok", .{ .bool = true });
         try obj.put(aa, "rendered", .{ .string = rendered });
         try writeResponse(writer, gpa, .{ .object = obj });
+    } else if (std.mem.eql(u8, op, "render_encode_spans")) {
+        const tok = &(tok_slot.* orelse {
+            try writeError(writer, gpa, error.InvalidArg);
+            return;
+        });
+        const tpl = &(tpl_slot.* orelse {
+            try writeError(writer, gpa, error.InvalidArg);
+            return;
+        });
+        const req_v = req.get("normalized_request") orelse {
+            try writeError(writer, gpa, error.InvalidArg);
+            return;
+        };
+        if (req_v != .string) {
+            try writeError(writer, gpa, error.InvalidArg);
+            return;
+        }
+        const now_unix: ?i64 = if (req.get("now_unix")) |nv| switch (nv) {
+            .null => null,
+            .integer => |n| n,
+            else => {
+                try writeError(writer, gpa, error.InvalidArg);
+                return;
+            },
+        } else null;
+        const add_sp = if (req.get("add_special_tokens")) |v| (v == .bool and v.bool) else false;
+        var spans = tpl.renderSpansAlloc(gpa, req_v.string, now_unix) catch |err| {
+            try writeError(writer, gpa, err);
+            return;
+        };
+        defer spans.deinit(gpa);
+        const ids = tok.encodeSpansAlloc(gpa, &spans, .{
+            .add_special_tokens = add_sp,
+            .encode_special_tokens = false,
+        }) catch |err| {
+            try writeError(writer, gpa, err);
+            return;
+        };
+        defer gpa.free(ids);
+        var id_arr = std.json.Array.init(aa);
+        try id_arr.ensureTotalCapacity(ids.len);
+        for (ids) |id| id_arr.appendAssumeCapacity(.{ .integer = id });
+        var obj: std.json.ObjectMap = .empty;
+        try obj.put(aa, "ok", .{ .bool = true });
+        try obj.put(aa, "rendered", .{ .string = spans.bytes });
+        try obj.put(aa, "ids", .{ .array = id_arr });
+        try writeResponse(writer, gpa, .{ .object = obj });
     } else {
         try writeError(writer, gpa, error.InvalidArg);
     }

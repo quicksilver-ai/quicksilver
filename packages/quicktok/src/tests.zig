@@ -2244,7 +2244,7 @@ test "quicktok (#1661): openModelDir GGUF discovery, HF precedence, and fail-clo
             var w = quickformats.GgufWriter.init(a);
             defer w.deinit();
             try w.addMetadataString("tokenizer.ggml.model", "gpt2");
-            try w.addMetadataString("tokenizer.ggml.pre", "default");
+            try w.addMetadataString("tokenizer.ggml.pre", "gpt-2");
             try w.addMetadataStringArray("tokenizer.ggml.tokens", &.{ tok0, "<eos>" });
             try w.addMetadataI32Array("tokenizer.ggml.token_type", &.{ 1, 3 });
             try w.addMetadataStringArray("tokenizer.ggml.merges", &.{});
@@ -2268,6 +2268,7 @@ test "quicktok (#1661): openModelDir GGUF discovery, HF precedence, and fail-clo
 
         try tmp.dir.writeFile(io, .{ .sub_path = ".hidden.gguf", .data = "not a gguf" });
         try tmp.dir.writeFile(io, .{ .sub_path = "mmproj-f16.gguf", .data = mmproj });
+        try tmp.dir.writeFile(io, .{ .sub_path = "model-mmproj-bf16.gguf", .data = mmproj });
         try tmp.dir.writeFile(io, .{ .sub_path = "model-00002-of-00002.gguf", .data = shard2 });
         try tmp.dir.writeFile(io, .{ .sub_path = "model-00001-of-00002.gguf", .data = shard1 });
         try tmp.dir.writeFile(io, .{ .sub_path = "custom.jinja", .data = "CUSTOM:{{ eos_token }}" });
@@ -2309,6 +2310,34 @@ test "quicktok (#1661): openModelDir GGUF discovery, HF precedence, and fail-clo
         const r3 = try tpl_file.renderAlloc(gpa, "{\"messages\":[{\"role\":\"user\",\"content\":\"ok\"}],\"add_generation_prompt\":false}", 0);
         defer gpa.free(r3);
         try std.testing.expectEqualStrings("GGUF:ok<eos>", r3);
+    }
+
+    // 1b. Ambiguous directory with two unrelated .gguf files fails closed, and corrupt GGUF
+    //     propagates LoadFailed through Template.openFileForModelDir (never silently ignored).
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const g1 = try makeGguf(gpa, "a", "A:{{ messages[0].content }}");
+        defer gpa.free(g1);
+        const g2 = try makeGguf(gpa, "b", "B:{{ messages[0].content }}");
+        defer gpa.free(g2);
+        try tmp.dir.writeFile(io, .{ .sub_path = "alpha.gguf", .data = g1 });
+        try tmp.dir.writeFile(io, .{ .sub_path = "beta.gguf", .data = g2 });
+        const dir_path = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+        defer gpa.free(dir_path);
+        try std.testing.expectError(error.LoadFailed, qt.Tokenizer.openModelDir(io, gpa, dir_path));
+        try std.testing.expectError(error.LoadFailed, qt.Template.openModelDir(gpa, dir_path, null));
+    }
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try tmp.dir.writeFile(io, .{ .sub_path = "broken.gguf", .data = "NOTGGUF01234567890123456789" });
+        try tmp.dir.writeFile(io, .{ .sub_path = "custom.jinja", .data = "{{ eos_token }}" });
+        const dir_path = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+        defer gpa.free(dir_path);
+        const custom_path = try std.fmt.allocPrint(gpa, "{s}/custom.jinja", .{dir_path});
+        defer gpa.free(custom_path);
+        try std.testing.expectError(error.LoadFailed, qt.Template.openFileForModelDir(gpa, custom_path, dir_path));
     }
 
     // 2. HF files keep strict precedence over co-located GGUF.
@@ -2363,16 +2392,21 @@ test "quicktok (#1661): openModelDir GGUF discovery, HF precedence, and fail-clo
         try std.testing.expectError(error.UnsupportedFeature, qt.Tokenizer.openGgufBytes(io, gpa, bert_bytes));
         try std.testing.expectError(error.TemplateNotFound, qt.Template.openGgufBytes(gpa, bert_bytes, null));
 
-        // Unsupported pre-tokenizer on gpt2.
-        var wp = quickformats.GgufWriter.init(gpa);
-        defer wp.deinit();
-        try wp.addMetadataString("tokenizer.ggml.model", "gpt2");
-        try wp.addMetadataString("tokenizer.ggml.pre", "unknown-future-pre");
-        try wp.addMetadataStringArray("tokenizer.ggml.tokens", &.{"a"});
-        try wp.addMetadataStringArray("tokenizer.ggml.merges", &.{});
-        const bad_pre = try wp.toBytes(gpa);
-        defer gpa.free(bad_pre);
-        try std.testing.expectError(error.UnsupportedFeature, qt.Tokenizer.openGgufBytes(io, gpa, bad_pre));
+        // Unsupported pre-tokenizer on gpt2 (including `"default"`, which means unrecognized in llama.cpp).
+        for ([_][]const u8{ "default", "unknown-future-pre" }) |bad_pre_name| {
+            var wp = quickformats.GgufWriter.init(gpa);
+            defer wp.deinit();
+            try wp.addMetadataString("tokenizer.ggml.model", "gpt2");
+            try wp.addMetadataString("tokenizer.ggml.pre", bad_pre_name);
+            try wp.addMetadataStringArray("tokenizer.ggml.tokens", &.{"a"});
+            try wp.addMetadataStringArray("tokenizer.ggml.merges", &.{});
+            const bad_pre = try wp.toBytes(gpa);
+            defer gpa.free(bad_pre);
+            try std.testing.expectError(error.UnsupportedFeature, qt.Tokenizer.openGgufBytes(io, gpa, bad_pre));
+            const err_msg = try qt.lastErrorAlloc(gpa);
+            defer gpa.free(err_msg);
+            try std.testing.expect(std.mem.indexOf(u8, err_msg, bad_pre_name) != null);
+        }
 
         // SentencePiece with add_space_prefix=false fails closed.
         var wa = quickformats.GgufWriter.init(gpa);
@@ -2389,7 +2423,7 @@ test "quicktok (#1661): openModelDir GGUF discovery, HF precedence, and fail-clo
         var wm = quickformats.GgufWriter.init(gpa);
         defer wm.deinit();
         try wm.addMetadataString("tokenizer.ggml.model", "gpt2");
-        try wm.addMetadataString("tokenizer.ggml.pre", "default");
+        try wm.addMetadataString("tokenizer.ggml.pre", "gpt-2");
         try wm.addMetadataStringArray("tokenizer.ggml.tokens", &.{"a"});
         const no_merges = try wm.toBytes(gpa);
         defer gpa.free(no_merges);
@@ -2399,12 +2433,134 @@ test "quicktok (#1661): openModelDir GGUF discovery, HF precedence, and fail-clo
         var wo = quickformats.GgufWriter.init(gpa);
         defer wo.deinit();
         try wo.addMetadataString("tokenizer.ggml.model", "gpt2");
-        try wo.addMetadataString("tokenizer.ggml.pre", "default");
+        try wo.addMetadataString("tokenizer.ggml.pre", "gpt-2");
         try wo.addMetadataStringArray("tokenizer.ggml.tokens", &.{"a"});
         try wo.addMetadataStringArray("tokenizer.ggml.merges", &.{});
         try wo.addMetadataU32("tokenizer.ggml.bos_token_id", 99);
         const bad_bos = try wo.toBytes(gpa);
         defer gpa.free(bad_bos);
         try std.testing.expectError(error.LoadFailed, qt.Tokenizer.openGgufBytes(io, gpa, bad_bos));
+
+        // 5. [size-cap] Bounded metadata & allocation limits refuse huge kv_count, oversized
+        //    tokens array, and synthesized JSON over the cap before any large allocation.
+        {
+            // (a) Header claiming huge kv_count = 1_000_000_000 refused immediately.
+            var huge_kv: [64]u8 = @splat(0);
+            @memcpy(huge_kv[0..4], "GGUF");
+            std.mem.writeInt(u32, huge_kv[4..8], 3, .little);
+            std.mem.writeInt(u64, huge_kv[8..16], 0, .little);
+            std.mem.writeInt(u64, huge_kv[16..24], 1_000_000_000, .little);
+            try std.testing.expectError(error.LoadFailed, qt.Tokenizer.openGgufBytes(io, gpa, &huge_kv));
+            const kv_diag = try qt.lastErrorAlloc(gpa);
+            defer gpa.free(kv_diag);
+            try std.testing.expect(std.mem.indexOf(u8, kv_diag, "MetadataLimitExceeded") != null);
+
+            // (b) Valid GGUF whose `tokenizer.ggml.tokens` array exceeds MAX_GGUF_VOCAB_SIZE
+            //     (8 MiB of empty strings < 64 MiB metadata cap) is refused by readTokensArray
+            //     before allocating the tokens slice.
+            const over_vocab: usize = qt.MAX_GGUF_VOCAB_SIZE + 1;
+            var huge_toks: std.ArrayList(u8) = .empty;
+            defer huge_toks.deinit(gpa);
+            try huge_toks.ensureTotalCapacity(gpa, 256 + over_vocab * 8);
+            try huge_toks.appendSlice(gpa, "GGUF");
+            var u32b: [4]u8 = undefined;
+            var u64b: [8]u8 = undefined;
+            std.mem.writeInt(u32, &u32b, 3, .little);
+            try huge_toks.appendSlice(gpa, &u32b);
+            std.mem.writeInt(u64, &u64b, 0, .little);
+            try huge_toks.appendSlice(gpa, &u64b); // tensor_count=0
+            std.mem.writeInt(u64, &u64b, 3, .little);
+            try huge_toks.appendSlice(gpa, &u64b); // kv_count=3
+            inline for (.{
+                .{ "tokenizer.ggml.model", "gpt2" },
+                .{ "tokenizer.ggml.pre", "gpt-2" },
+            }) |pair| {
+                std.mem.writeInt(u64, &u64b, pair[0].len, .little);
+                try huge_toks.appendSlice(gpa, &u64b);
+                try huge_toks.appendSlice(gpa, pair[0]);
+                std.mem.writeInt(u32, &u32b, @intFromEnum(quickformats.GgufType.string), .little);
+                try huge_toks.appendSlice(gpa, &u32b);
+                std.mem.writeInt(u64, &u64b, pair[1].len, .little);
+                try huge_toks.appendSlice(gpa, &u64b);
+                try huge_toks.appendSlice(gpa, pair[1]);
+            }
+            const tkey = "tokenizer.ggml.tokens";
+            std.mem.writeInt(u64, &u64b, tkey.len, .little);
+            try huge_toks.appendSlice(gpa, &u64b);
+            try huge_toks.appendSlice(gpa, tkey);
+            std.mem.writeInt(u32, &u32b, @intFromEnum(quickformats.GgufType.array), .little);
+            try huge_toks.appendSlice(gpa, &u32b);
+            std.mem.writeInt(u32, &u32b, @intFromEnum(quickformats.GgufType.string), .little);
+            try huge_toks.appendSlice(gpa, &u32b);
+            std.mem.writeInt(u64, &u64b, @as(u64, over_vocab), .little);
+            try huge_toks.appendSlice(gpa, &u64b);
+            try huge_toks.appendNTimes(gpa, 0, over_vocab * 8); // over_vocab empty strings
+            try std.testing.expectError(error.LoadFailed, qt.Tokenizer.openGgufBytes(io, gpa, huge_toks.items));
+            const tok_cap_diag = try qt.lastErrorAlloc(gpa);
+            defer gpa.free(tok_cap_diag);
+            try std.testing.expect(std.mem.indexOf(u8, tok_cap_diag, "exceeds limit") != null);
+
+            // (c) Synthesized JSON exceeding the cap refused cleanly before unbounded allocation.
+            const sample = try makeGguf(gpa, "alpha_token_name", null);
+            defer gpa.free(sample);
+            var gf_sample = try quickformats.GgufFile.parseMetadataBuffer(gpa, sample);
+            defer gf_sample.deinit();
+            try std.testing.expectError(
+                error.LoadFailed,
+                qt.synthesizeTokenizerJsonFromGgufWithCapForTest(gpa, &gf_sample, 64),
+            );
+            const cap_diag = try qt.lastErrorAlloc(gpa);
+            defer gpa.free(cap_diag);
+            try std.testing.expect(std.mem.indexOf(u8, cap_diag, "64 MiB") != null);
+        }
+
+        // 6. Known GGUF converter behavior: CONTROL (3) tokens (such as Qwen FIM tokens upgraded by
+        //    convert_hf_to_gguf.py) map to special=true (blocked in .assistant spans and omitted by
+        //    skip_special_tokens=true), while USER_DEFINED (4) tokens (e.g. <think>) stay special=false.
+        //    Also verify explicit `tokenizer.ggml.normalizer.nfc = false` is honored.
+        {
+            var wf = quickformats.GgufWriter.init(gpa);
+            defer wf.deinit();
+            try wf.addMetadataString("tokenizer.ggml.model", "gpt2");
+            try wf.addMetadataString("tokenizer.ggml.pre", "qwen2");
+            try wf.addMetadataBool("tokenizer.ggml.normalizer.nfc", false);
+            try wf.addMetadataStringArray("tokenizer.ggml.tokens", &.{
+                "<", "|", "f", "i", "m", ">", "h", "e",
+                "<|fim_prefix|>", "<think>",
+            });
+            try wf.addMetadataI32Array("tokenizer.ggml.token_type", &.{
+                1, 1, 1, 1, 1, 1, 1, 1,
+                3, 4,
+            });
+            try wf.addMetadataStringArray("tokenizer.ggml.merges", &.{});
+            try wf.addMetadataString("tokenizer.chat_template", "{% for m in messages %}{{ m.content }}{% endfor %}");
+            const fim_bytes = try wf.toBytes(gpa);
+            defer gpa.free(fim_bytes);
+
+            var tok_f = try qt.Tokenizer.openGgufBytes(io, gpa, fim_bytes);
+            defer tok_f.deinit();
+            var tpl_f = try qt.Template.openGgufBytes(gpa, fim_bytes, null);
+            defer tpl_f.deinit();
+
+            const asst_req = "{\"messages\":[{\"role\":\"assistant\",\"content\":\"<think>hi<|fim_prefix|>\"}],\"add_generation_prompt\":false}";
+            var spans_f = try tpl_f.renderSpansAlloc(gpa, asst_req, 0);
+            defer spans_f.deinit(gpa);
+            const ids_f = try tok_f.encodeSpansAlloc(gpa, &spans_f, .{
+                .add_special_tokens = false,
+                .encode_special_tokens = false,
+            });
+            defer gpa.free(ids_f);
+            // USER_DEFINED `<think>` (id=9) kept in .assistant span; CONTROL `<|fim_prefix|>` (id=8) blocked.
+            try std.testing.expectEqual(@as(usize, 1), std.mem.count(u32, ids_f, &.{9}));
+            try std.testing.expectEqual(@as(usize, 0), std.mem.count(u32, ids_f, &.{8}));
+
+            // decode with skip_special_tokens=true drops CONTROL (id=8) and retains USER_DEFINED (id=9).
+            const dec_skip = try tok_f.decodeAlloc(gpa, &.{ 9, 6, 3, 8 }, true);
+            defer gpa.free(dec_skip);
+            try std.testing.expectEqualStrings("<think>hi", dec_skip);
+            const dec_keep = try tok_f.decodeAlloc(gpa, &.{ 9, 6, 3, 8 }, false);
+            defer gpa.free(dec_keep);
+            try std.testing.expectEqualStrings("<think>hi<|fim_prefix|>", dec_keep);
+        }
     }
 }

@@ -33,6 +33,10 @@ const UpstreamTemplate = mlx_serve_text.template;
 pub const MAX_TOKENIZER_JSON_BYTES: usize = 64 * 1024 * 1024;
 pub const MAX_CONFIG_JSON_BYTES: usize = 32 * 1024 * 1024;
 pub const MAX_TEMPLATE_BYTES: usize = 1 * 1024 * 1024;
+pub const MAX_GGUF_METADATA_BYTES = gguf_loader.MAX_GGUF_METADATA_BYTES;
+pub const MAX_GGUF_KV_COUNT = gguf_loader.MAX_GGUF_KV_COUNT;
+pub const MAX_GGUF_VOCAB_SIZE = gguf_loader.MAX_GGUF_VOCAB_SIZE;
+pub const synthesizeTokenizerJsonFromGgufWithCapForTest = gguf_loader.synthesizeTokenizerJsonAllocWithCap;
 
 const SPECIAL_TOKEN_KEYS = [_][]const u8{
     "bos_token",
@@ -1585,11 +1589,11 @@ pub const Tokenizer = struct {
     }
 
     /// Open a tokenizer directly from an in-memory GGUF v2/v3 binary image using
-    /// `quickformats.GgufFile` (metadata-only parse, no second GGUF parser).
+    /// `quickformats.GgufFile` (metadata-only parse with bounded KV/byte caps, no second GGUF parser).
     pub fn openGgufBytes(io: std.Io, allocator: Allocator, gguf_bytes: []const u8) (Error || Allocator.Error)!Tokenizer {
         diag.clear();
         ensureUpstreamLogSilenced(io);
-        var gf = quickformats.GgufFile.parseMetadataBuffer(allocator, gguf_bytes) catch |err| switch (err) {
+        var gf = quickformats.GgufFile.parseMetadataBufferWithOptions(allocator, gguf_bytes, gguf_loader.GGUF_METADATA_PARSE_OPTS) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => {
                 diag.setFmt("failed to parse GGUF metadata ({s})", .{@errorName(err)});
@@ -1604,7 +1608,7 @@ pub const Tokenizer = struct {
     pub fn openGgufFile(io: std.Io, allocator: Allocator, gguf_path: []const u8) !Tokenizer {
         diag.clear();
         ensureUpstreamLogSilenced(io);
-        var gf = quickformats.GgufFile.openMetadata(allocator, gguf_path, .{}) catch |err| switch (err) {
+        var gf = quickformats.GgufFile.openMetadata(allocator, gguf_path, gguf_loader.GGUF_METADATA_PARSE_OPTS) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => {
                 diag.setFmt("failed to open GGUF metadata ({s})", .{@errorName(err)});
@@ -1624,7 +1628,7 @@ pub const Tokenizer = struct {
     /// Open `<model_dir>/tokenizer.json` via `fsopen` (`.typed` dir anchor + `.entry` read,
     /// supporting HF Hub snapshot blob symlinks while enforcing `MAX_TOKENIZER_JSON_BYTES`).
     /// When `tokenizer.json` is absent, falls back to loading tokenizer metadata directly from
-    /// the first `.gguf` file in `<model_dir>` via `quickformats.GgufFile` (#1661).
+    /// the `.gguf` file in `<model_dir>` via `quickformats.GgufFile` (#1661).
     pub fn openModelDir(io: std.Io, allocator: Allocator, model_dir: []const u8) !Tokenizer {
         var dir = try fsopen.openDir(allocator, fsopen.CWD, model_dir, .{
             .source = .typed,
@@ -1648,7 +1652,7 @@ pub const Tokenizer = struct {
             return error.NotFound;
         defer allocator.free(gguf_name);
 
-        var gf = quickformats.GgufFile.openMetadataAt(allocator, dir.fd, gguf_name, .{}) catch |err| switch (err) {
+        var gf = quickformats.GgufFile.openMetadataAt(allocator, dir.fd, gguf_name, gguf_loader.GGUF_METADATA_PARSE_OPTS) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => {
                 diag.setFmt("failed to open GGUF metadata '{s}' ({s})", .{ gguf_name, @errorName(err) });
@@ -2306,7 +2310,7 @@ pub const Template = struct {
     }
 
     /// Open a chat template directly from an in-memory GGUF v2/v3 binary image using
-    /// `quickformats.GgufFile` (metadata-only parse, no second GGUF parser).
+    /// `quickformats.GgufFile` (metadata-only parse with bounded KV/byte caps, no second GGUF parser).
     pub fn openGgufBytes(
         allocator: Allocator,
         gguf_bytes: []const u8,
@@ -2316,7 +2320,7 @@ pub const Template = struct {
         if (variant_name) |v| {
             if (!isSafeVariantName(v)) return error.InvalidArg;
         }
-        var gf = quickformats.GgufFile.parseMetadataBuffer(allocator, gguf_bytes) catch |err| switch (err) {
+        var gf = quickformats.GgufFile.parseMetadataBufferWithOptions(allocator, gguf_bytes, gguf_loader.GGUF_METADATA_PARSE_OPTS) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => {
                 diag.setFmt("failed to parse GGUF metadata ({s})", .{@errorName(err)});
@@ -2337,7 +2341,7 @@ pub const Template = struct {
         if (variant_name) |v| {
             if (!isSafeVariantName(v)) return error.InvalidArg;
         }
-        var gf = quickformats.GgufFile.openMetadata(allocator, gguf_path, .{}) catch |err| switch (err) {
+        var gf = quickformats.GgufFile.openMetadata(allocator, gguf_path, gguf_loader.GGUF_METADATA_PARSE_OPTS) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => {
                 diag.setFmt("failed to open GGUF metadata ({s})", .{@errorName(err)});
@@ -2407,11 +2411,15 @@ pub const Template = struct {
         if (cfg_bytes == null and sp_bytes == null) {
             if (try gguf_loader.findGgufEntryAlloc(allocator, dir.fd)) |gguf_name| {
                 defer allocator.free(gguf_name);
-                if (quickformats.GgufFile.openMetadataAt(allocator, dir.fd, gguf_name, .{})) |gf_val| {
-                    var gf = gf_val;
-                    defer gf.deinit();
-                    try gguf_loader.fillSpecialTokensFromGguf(aa, &gf, &specials);
-                } else |_| {}
+                var gf = quickformats.GgufFile.openMetadataAt(allocator, dir.fd, gguf_name, gguf_loader.GGUF_METADATA_PARSE_OPTS) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => {
+                        diag.setFmt("failed to open GGUF metadata '{s}' ({s})", .{ gguf_name, @errorName(err) });
+                        return error.LoadFailed;
+                    },
+                };
+                defer gf.deinit();
+                try gguf_loader.fillSpecialTokensFromGguf(aa, &gf, &specials);
             }
         }
 
@@ -2511,7 +2519,7 @@ pub const Template = struct {
                 return error.TemplateNotFound;
             defer allocator.free(gguf_name);
 
-            gguf_file = quickformats.GgufFile.openMetadataAt(allocator, dir.fd, gguf_name, .{}) catch |err| switch (err) {
+            gguf_file = quickformats.GgufFile.openMetadataAt(allocator, dir.fd, gguf_name, gguf_loader.GGUF_METADATA_PARSE_OPTS) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => {
                     diag.setFmt("failed to open GGUF metadata '{s}' ({s})", .{ gguf_name, @errorName(err) });

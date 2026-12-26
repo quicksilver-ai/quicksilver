@@ -16,6 +16,18 @@ const diag = @import("diag.zig");
 const Allocator = std.mem.Allocator;
 const GgufFile = quickformats.GgufFile;
 
+/// Hard bounds on GGUF metadata loading so a multi-gigabyte or malformed GGUF file cannot
+/// exhaust memory before validation (`[size-cap]`).
+pub const MAX_GGUF_METADATA_BYTES: usize = 64 * 1024 * 1024;
+pub const MAX_GGUF_KV_COUNT: u64 = 65_536;
+pub const MAX_GGUF_VOCAB_SIZE: usize = 1_048_576;
+pub const MAX_SYNTH_TOKENIZER_JSON_BYTES: usize = 64 * 1024 * 1024;
+
+pub const GGUF_METADATA_PARSE_OPTS: quickformats.ParseOptions = .{
+    .max_metadata_bytes = MAX_GGUF_METADATA_BYTES,
+    .max_kv_count = MAX_GGUF_KV_COUNT,
+};
+
 pub const QWEN2_SPLIT_REGEX =
     "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
 
@@ -53,16 +65,43 @@ pub const SynthError = error{
     OutOfMemory,
 };
 
-/// Deterministically locate the first `.gguf` entry in an anchored model directory.
-/// Skips directories, hidden dotfiles, and `mmproj*` multimodal projector files, and picks
-/// the lexicographically smallest filename (so sharded `*-00001-of-*.gguf` wins).
-/// Accepts `.file`, `.sym_link`, and `.unknown` entries so HF Hub snapshot blob symlinks work.
+fn containsIgnoreCase(haystack: []const u8, needle: []const u8) bool {
+    if (needle.len == 0) return true;
+    if (haystack.len < needle.len) return false;
+    var i: usize = 0;
+    while (i + needle.len <= haystack.len) : (i += 1) {
+        if (std.ascii.eqlIgnoreCase(haystack[i .. i + needle.len], needle)) return true;
+    }
+    return false;
+}
+
+/// If `name` matches `<stem>-<5 digits>-of-<5 digits>.gguf` (case-insensitive `.gguf`),
+/// returns the `<stem>` slice; otherwise returns `null`.
+fn ggufShardStem(name: []const u8) ?[]const u8 {
+    // Suffix format: "-00001-of-00004.gguf" -> 20 bytes
+    if (name.len <= 20) return null;
+    const suf = name[name.len - 20 ..];
+    if (suf[0] != '-' or !std.mem.eql(u8, suf[6..10], "-of-")) return null;
+    if (!std.ascii.eqlIgnoreCase(suf[15..20], ".gguf")) return null;
+    for (suf[1..6]) |c| if (!std.ascii.isDigit(c)) return null;
+    for (suf[10..15]) |c| if (!std.ascii.isDigit(c)) return null;
+    return name[0 .. name.len - 20];
+}
+
+/// Deterministically locate the GGUF entry in an anchored model directory.
+/// - Skips directories, hidden dotfiles, and multimodal projector files containing `mmproj`
+///   anywhere in the name (case-insensitive, e.g. `mmproj-f16.gguf` or `<model>-mmproj-f16.gguf`).
+/// - Accepts `.file`, `.symlink`, and `.other` entries so HF Hub snapshot blob symlinks work.
+/// - When multiple `.gguf` files exist: if they are shards of one split (`<stem>-NNNNN-of-MMMMM.gguf`),
+///   deterministically picks the lexicographically first shard (shard `00001`); otherwise fails closed
+///   with `error.LoadFailed` rather than silently guessing among unrelated `.gguf` files.
 pub fn findGgufEntryAlloc(allocator: Allocator, dir_fd: fsopen.Fd) !?[]u8 {
     var it = try fsopen.iterate(allocator, dir_fd);
     defer it.deinit();
 
     var best: ?[]u8 = null;
     errdefer if (best) |b| allocator.free(b);
+    var best_stem: ?[]const u8 = null;
 
     while (try it.next()) |ent| {
         switch (ent.kind) {
@@ -72,16 +111,25 @@ pub fn findGgufEntryAlloc(allocator: Allocator, dir_fd: fsopen.Fd) !?[]u8 {
         const name = ent.name;
         if (name.len <= 5 or name[0] == '.') continue;
         if (!std.ascii.eqlIgnoreCase(name[name.len - 5 ..], ".gguf")) continue;
-        if (std.ascii.startsWithIgnoreCase(name, "mmproj")) continue;
+        if (containsIgnoreCase(name, "mmproj")) continue;
 
+        const stem = ggufShardStem(name);
         if (best) |cur| {
+            const same_shard_set = best_stem != null and stem != null and std.mem.eql(u8, best_stem.?, stem.?);
+            if (!same_shard_set) {
+                diag.setFmt("ambiguous model directory: multiple unrelated .gguf files found ('{s}' and '{s}')", .{ cur, name });
+                return error.LoadFailed;
+            }
             if (std.mem.order(u8, name, cur) == .lt) {
                 const dup = try allocator.dupe(u8, name);
                 allocator.free(cur);
                 best = dup;
+                best_stem = ggufShardStem(dup);
             }
         } else {
-            best = try allocator.dupe(u8, name);
+            const dup = try allocator.dupe(u8, name);
+            best = dup;
+            best_stem = ggufShardStem(dup);
         }
     }
     return best;
@@ -143,10 +191,13 @@ fn parseGpt2PreKind(gf: *const GgufFile) SynthError!Gpt2PreKind {
         diag.set("GGUF tokenizer.ggml.model='gpt2' missing required 'tokenizer.ggml.pre'");
         return error.UnsupportedFeature;
     };
+    // Note: `"qwen2"` and `"qwen35"` assume NFC normalization (matching Qwen3 / Qwen3.5 HF `tokenizer.json`).
     if (std.mem.eql(u8, pre, "qwen2")) return .qwen2;
     if (std.mem.eql(u8, pre, "qwen35")) return .qwen35;
     if (std.mem.eql(u8, pre, "smollm")) return .smollm;
-    if (std.mem.eql(u8, pre, "default") or std.mem.eql(u8, pre, "gpt-2")) return .classic;
+    if (std.mem.eql(u8, pre, "gpt-2")) return .classic;
+    // Refuse `"default"` explicitly: in llama.cpp `"default"` means the converter did not
+    // recognize the pre-tokenizer, so mapping it to GPT-2 would silently guess.
     diag.setFmt("unsupported GGUF tokenizer.ggml.pre '{s}'", .{pre});
     return error.UnsupportedFeature;
 }
@@ -163,8 +214,8 @@ fn readTokensArray(allocator: Allocator, gf: *const GgufFile) SynthError![][]con
             return error.LoadFailed;
         },
     };
-    if (arr.len == 0 or arr.len > std.math.maxInt(u32)) {
-        diag.set("GGUF metadata 'tokenizer.ggml.tokens' length is zero or exceeds u32");
+    if (arr.len == 0 or arr.len > MAX_GGUF_VOCAB_SIZE) {
+        diag.setFmt("GGUF metadata 'tokenizer.ggml.tokens' length {d} is zero or exceeds limit ({d})", .{ arr.len, MAX_GGUF_VOCAB_SIZE });
         return error.LoadFailed;
     }
     var it = arr.stringIterator() catch {
@@ -333,11 +384,26 @@ fn appendPostProcessorJson(
     try out.appendSlice(allocator, "}}");
 }
 
+fn checkJsonCap(out: *const std.ArrayList(u8), max_json_bytes: usize) SynthError!void {
+    if (out.items.len > max_json_bytes) {
+        diag.set("synthesized tokenizer.json exceeds 64 MiB limit");
+        return error.LoadFailed;
+    }
+}
+
 /// Synthesize a canonical HF `tokenizer.json` byte buffer from a parsed `GgufFile`'s
-/// `tokenizer.ggml.*` metadata so `Tokenizer.openJsonBytes` executes the exact same
+/// `tokenizer.ggml.*` metadata so `Tokenizer.openJsonBytes` executes the same
 /// golden-covered validation, pre-tokenization, BPE merge, special-token, and decoding
-/// pipeline as the `tokenizer.json` route.
+/// pipeline as the `tokenizer.json` route, bounded by `MAX_SYNTH_TOKENIZER_JSON_BYTES`.
 pub fn synthesizeTokenizerJsonAlloc(allocator: Allocator, gf: *const GgufFile) SynthError![]u8 {
+    return synthesizeTokenizerJsonAllocWithCap(allocator, gf, MAX_SYNTH_TOKENIZER_JSON_BYTES);
+}
+
+pub fn synthesizeTokenizerJsonAllocWithCap(
+    allocator: Allocator,
+    gf: *const GgufFile,
+    max_json_bytes: usize,
+) SynthError![]u8 {
     const model_str = gf.getMetadataString("tokenizer.ggml.model") orelse {
         diag.set("GGUF metadata missing required 'tokenizer.ggml.model'");
         return error.LoadFailed;
@@ -405,14 +471,25 @@ pub fn synthesizeTokenizerJsonAlloc(allocator: Allocator, gf: *const GgufFile) S
 
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
-    try out.ensureTotalCapacity(allocator, tokens.len * 20 + 1024);
+    const est_cap = @min(tokens.len *| 20 +| 1024, max_json_bytes);
+    try out.ensureTotalCapacity(allocator, est_cap);
 
     // 1. normalizer / pre_tokenizer / decoder / post_processor
     try out.appendSlice(allocator, "{\"normalizer\":");
     switch (model) {
-        .gpt2 => switch (pre_kind.?) {
-            .qwen2, .qwen35 => try out.appendSlice(allocator, "{\"type\":\"NFC\"}"),
-            .smollm, .classic => try out.appendSlice(allocator, "null"),
+        .gpt2 => {
+            // Honor explicit `tokenizer.ggml.normalizer.nfc` when present (modern llama.cpp
+            // emits it for Qwen3/Qwen3.5); otherwise assume NFC for `qwen2`/`qwen35` and none
+            // for `smollm`/`gpt-2`.
+            const use_nfc = gf.getMetadataBool("tokenizer.ggml.normalizer.nfc") orelse switch (pre_kind.?) {
+                .qwen2, .qwen35 => true,
+                .smollm, .classic => false,
+            };
+            if (use_nfc) {
+                try out.appendSlice(allocator, "{\"type\":\"NFC\"}");
+            } else {
+                try out.appendSlice(allocator, "null");
+            }
         },
         .llama => {
             try out.appendSlice(allocator, "{\"type\":\"Sequence\",\"normalizers\":[{\"type\":\"Prepend\",\"prepend\":");
@@ -500,6 +577,7 @@ pub fn synthesizeTokenizerJsonAlloc(allocator: Allocator, gf: *const GgufFile) S
             } else if (model == .llama and t == TOKEN_TYPE_UNKNOWN and unk_id != null and unk_id.? == id and tok.len > 0) {
                 try emitAdded(allocator, &out, &emitted_added_ids, &first_added, id, tok, true);
             }
+            try checkJsonCap(&out, max_json_bytes);
         }
     } else {
         // No `token_type` array: register declared special IDs as `special: true` added tokens.
@@ -543,6 +621,7 @@ pub fn synthesizeTokenizerJsonAlloc(allocator: Allocator, gf: *const GgufFile) S
         first_vocab = false;
         try appendJsonString(allocator, &out, tok);
         try out.print(allocator, ":{d}", .{id});
+        try checkJsonCap(&out, max_json_bytes);
     }
 
     // 4. merges: explicit `tokenizer.ggml.merges` when present, else score-ranked SentencePiece BPE merges.
@@ -571,6 +650,7 @@ pub fn synthesizeTokenizerJsonAlloc(allocator: Allocator, gf: *const GgufFile) S
             if (!first_merge) try out.append(allocator, ',');
             first_merge = false;
             try appendJsonString(allocator, &out, m_str);
+            try checkJsonCap(&out, max_json_bytes);
         }
     } else {
         // SentencePiece BPE (`model == .llama`) without explicit merges: derive exact score-ranked
@@ -631,6 +711,7 @@ pub fn synthesizeTokenizerJsonAlloc(allocator: Allocator, gf: *const GgufFile) S
                     try out.append(allocator, ',');
                     try appendJsonString(allocator, &out, right);
                     try out.append(allocator, ']');
+                    try checkJsonCap(&out, max_json_bytes);
                 }
                 const cp_len = std.unicode.utf8ByteSequenceLength(tok[pos]) catch break;
                 if (cp_len == 0 or pos + cp_len > tok.len) break;
@@ -640,6 +721,7 @@ pub fn synthesizeTokenizerJsonAlloc(allocator: Allocator, gf: *const GgufFile) S
     }
 
     try out.appendSlice(allocator, "]}}");
+    try checkJsonCap(&out, max_json_bytes);
     return out.toOwnedSlice(allocator);
 }
 
@@ -647,22 +729,43 @@ pub fn synthesizeTokenizerJsonAlloc(allocator: Allocator, gf: *const GgufFile) S
 /// `pad_token`, `cls_token`, `mask_token`, `additional_special_tokens`) into `dst` from a
 /// parsed `GgufFile`'s `tokenizer.ggml.*` metadata. Never overwrites keys already present in
 /// `dst` so HF JSON files keep precedence when co-located with a GGUF file.
+/// Fails closed if `tokenizer.ggml.tokens` is present but malformed or exceeds `MAX_GGUF_VOCAB_SIZE`.
 pub fn fillSpecialTokensFromGguf(
     arena: Allocator,
     gf: *const GgufFile,
     dst: *std.json.ObjectMap,
-) Allocator.Error!void {
+) SynthError!void {
     const val = gf.getMetadata("tokenizer.ggml.tokens") orelse return;
     const arr = switch (val) {
         .array => |a| a,
-        else => return,
+        else => {
+            diag.set("GGUF metadata 'tokenizer.ggml.tokens' must be a string array");
+            return error.LoadFailed;
+        },
     };
-    if (arr.len == 0 or arr.len > std.math.maxInt(u32)) return;
-    var it = arr.stringIterator() catch return;
+    if (arr.len == 0 or arr.len > MAX_GGUF_VOCAB_SIZE) {
+        diag.setFmt("GGUF metadata 'tokenizer.ggml.tokens' length {d} is zero or exceeds limit ({d})", .{ arr.len, MAX_GGUF_VOCAB_SIZE });
+        return error.LoadFailed;
+    }
+    var it = arr.stringIterator() catch {
+        diag.set("GGUF metadata 'tokenizer.ggml.tokens' must have string element type");
+        return error.LoadFailed;
+    };
     const count: usize = @intCast(arr.len);
     const tokens = try arena.alloc([]const u8, count);
     for (0..count) |i| {
-        tokens[i] = (it.next() catch return) orelse return;
+        const s = (it.next() catch {
+            diag.set("GGUF metadata 'tokenizer.ggml.tokens' truncated or malformed");
+            return error.LoadFailed;
+        }) orelse {
+            diag.set("GGUF metadata 'tokenizer.ggml.tokens' ended early");
+            return error.LoadFailed;
+        };
+        if (!std.unicode.utf8ValidateSlice(s)) {
+            diag.set("GGUF metadata 'tokenizer.ggml.tokens' contains invalid UTF-8");
+            return error.InvalidUtf8;
+        }
+        tokens[i] = s;
     }
 
     const Slot = struct {
@@ -682,11 +785,11 @@ pub fn fillSpecialTokensFromGguf(
 
     var primary_ids: std.AutoHashMapUnmanaged(u32, void) = .empty;
     for (slots) |slot| {
-        const raw_id = (parseOptionalTokenId(gf, slot.gguf_key, count) catch null) orelse
-            (if (slot.alt_gguf_key) |ak| (parseOptionalTokenId(gf, ak, count) catch null) else null);
+        const raw_id = (try parseOptionalTokenId(gf, slot.gguf_key, count)) orelse
+            (if (slot.alt_gguf_key) |ak| try parseOptionalTokenId(gf, ak, count) else null);
         if (raw_id) |id| {
             try primary_ids.put(arena, id, {});
-            if (!dst.contains(slot.json_key) and tokens[id].len > 0 and std.unicode.utf8ValidateSlice(tokens[id])) {
+            if (!dst.contains(slot.json_key) and tokens[id].len > 0) {
                 try dst.put(arena, slot.json_key, .{ .string = try arena.dupe(u8, tokens[id]) });
             }
         }
@@ -694,21 +797,30 @@ pub fn fillSpecialTokensFromGguf(
 
     if (!dst.contains("additional_special_tokens")) {
         if (gf.getMetadata("tokenizer.ggml.token_type")) |tt_val| {
-            if (tt_val == .array and tt_val.array.len == count) {
-                if (tt_val.array.i32Iterator()) |tt_it_init| {
-                    var tt_it = tt_it_init;
-                    var extras = std.json.Array.init(arena);
-                    for (0..count) |i| {
-                        const t = (tt_it.next() catch break) orelse break;
-                        const id: u32 = @intCast(i);
-                        if (t == TOKEN_TYPE_CONTROL and !primary_ids.contains(id) and tokens[i].len > 0 and std.unicode.utf8ValidateSlice(tokens[i])) {
-                            try extras.append(.{ .string = try arena.dupe(u8, tokens[i]) });
-                        }
-                    }
-                    if (extras.items.len > 0) {
-                        try dst.put(arena, "additional_special_tokens", .{ .array = extras });
-                    }
-                } else |_| {}
+            if (tt_val != .array or tt_val.array.len != count) {
+                diag.set("GGUF metadata 'tokenizer.ggml.token_type' is malformed or length mismatches 'tokenizer.ggml.tokens'");
+                return error.LoadFailed;
+            }
+            var tt_it = tt_val.array.i32Iterator() catch {
+                diag.set("GGUF metadata 'tokenizer.ggml.token_type' must have int32 element type");
+                return error.LoadFailed;
+            };
+            var extras = std.json.Array.init(arena);
+            for (0..count) |i| {
+                const t = (tt_it.next() catch {
+                    diag.set("GGUF metadata 'tokenizer.ggml.token_type' truncated");
+                    return error.LoadFailed;
+                }) orelse {
+                    diag.set("GGUF metadata 'tokenizer.ggml.token_type' ended early");
+                    return error.LoadFailed;
+                };
+                const id: u32 = @intCast(i);
+                if (t == TOKEN_TYPE_CONTROL and !primary_ids.contains(id) and tokens[i].len > 0) {
+                    try extras.append(.{ .string = try arena.dupe(u8, tokens[i]) });
+                }
+            }
+            if (extras.items.len > 0) {
+                try dst.put(arena, "additional_special_tokens", .{ .array = extras });
             }
         }
     }

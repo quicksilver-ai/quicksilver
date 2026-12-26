@@ -29,6 +29,10 @@ pub const ParseOptions = struct {
     max_array_depth: u8 = MAX_ARRAY_DEPTH,
     strict_bool: bool = true,
     reject_nul_in_names: bool = false,
+    /// Optional byte cap on header + metadata KV section (enforced before walking past the cap).
+    max_metadata_bytes: ?usize = null,
+    /// Optional cap on `kv_count` (enforced before reserving `metadata` hash map capacity).
+    max_kv_count: ?u64 = null,
 };
 
 pub const GgufError = error{
@@ -39,6 +43,7 @@ pub const GgufError = error{
     InvalidMetadataType,
     InvalidMetadata,
     InvalidAlignment,
+    MetadataLimitExceeded,
     InvalidTensorDims,
     InvalidTensorShape,
     InvalidTensorType,
@@ -461,6 +466,15 @@ pub const GgufFile = struct {
     ) GgufError!ParsedHeaderMeta {
         if (buf.len < HEADER_BYTES) return error.InvalidHeader;
 
+        const capped_by_limit = if (opts.max_metadata_bytes) |lim| blk: {
+            if (lim < HEADER_BYTES) return error.MetadataLimitExceeded;
+            if (buf.len > lim) {
+                reader.buf = buf[0..lim];
+                break :blk true;
+            }
+            break :blk false;
+        } else false;
+
         const magic = try reader.readInt(u32);
         if (magic != GGUF_MAGIC) return error.InvalidMagic;
 
@@ -470,9 +484,15 @@ pub const GgufFile = struct {
         const tensor_count_u64 = try reader.readInt(u64);
         const kv_count_u64 = try reader.readInt(u64);
 
+        if (opts.max_kv_count) |max_kv| {
+            if (kv_count_u64 > max_kv) return error.MetadataLimitExceeded;
+        }
+
         // Quick feasibility checks before looping/allocating.
-        if (kv_count_u64 > reader.remaining() / 12) return error.TruncatedFile;
-        if (check_tensors and tensor_count_u64 > reader.remaining() / 24) return error.TruncatedFile;
+        if (kv_count_u64 > reader.remaining() / 12) {
+            return if (capped_by_limit) error.MetadataLimitExceeded else error.TruncatedFile;
+        }
+        if (check_tensors and tensor_count_u64 > buf.len / 24) return error.TruncatedFile;
         const tensor_count: usize = if (check_tensors) @intCast(tensor_count_u64) else 0;
         const kv_count: usize = @intCast(kv_count_u64);
 
@@ -488,13 +508,22 @@ pub const GgufFile = struct {
             self.metadata.ensureTotalCapacity(allocator, kv_cap) catch return error.OutOfMemory;
         }
 
-        // 1. Parse metadata KV table.
+        // 1. Parse metadata KV table strictly inside `reader.buf` (capped to `max_metadata_bytes` when set).
         for (0..kv_count) |_| {
-            const key = try reader.readString();
+            const key = reader.readString() catch |err| {
+                if (err == error.TruncatedFile and capped_by_limit) return error.MetadataLimitExceeded;
+                return err;
+            };
             if (opts.reject_nul_in_names and std.mem.indexOfScalar(u8, key, 0) != null) return error.InvalidHeader;
-            const val_type_raw = try reader.readInt(u32);
+            const val_type_raw = reader.readInt(u32) catch |err| {
+                if (err == error.TruncatedFile and capped_by_limit) return error.MetadataLimitExceeded;
+                return err;
+            };
             const val_type = std.enums.fromInt(GgufType, val_type_raw) orelse return error.InvalidMetadataType;
-            const val = try parseValue(reader, val_type, opts);
+            const val = parseValue(reader, val_type, opts) catch |err| {
+                if (err == error.TruncatedFile and capped_by_limit) return error.MetadataLimitExceeded;
+                return err;
+            };
 
             if (std.mem.eql(u8, key, "general.alignment")) {
                 switch (val) {
@@ -515,6 +544,8 @@ pub const GgufFile = struct {
             self.metadata.put(allocator, key, val) catch return error.OutOfMemory;
         }
 
+        // Restore full buffer slice for subsequent tensor table parsing (if any).
+        reader.buf = buf;
         return .{ .file = self, .tensor_count = tensor_count };
     }
 
@@ -1260,6 +1291,22 @@ test "error-path: GgufFile.parseMetadataBufferWithOptions" {
     }.go, .{ bytes, opts });
     try std.testing.expect(runs >= 2);
     try std.testing.expectError(error.InvalidMagic, GgufFile.parseMetadataBufferWithOptions(std.testing.allocator, "BAD!00000000000000000000", opts));
+
+    // Huge kv_count rejected by max_kv_count before any map capacity allocation.
+    var huge_hdr: [64]u8 = @splat(0);
+    @memcpy(huge_hdr[0..4], "GGUF");
+    std.mem.writeInt(u32, huge_hdr[4..8], 3, .little);
+    std.mem.writeInt(u64, huge_hdr[8..16], 0, .little);
+    std.mem.writeInt(u64, huge_hdr[16..24], 1_000_000_000, .little);
+    try std.testing.expectError(
+        error.MetadataLimitExceeded,
+        GgufFile.parseMetadataBufferWithOptions(std.testing.allocator, &huge_hdr, .{ .max_kv_count = 65_536 }),
+    );
+    // Metadata block exceeding max_metadata_bytes rejected with MetadataLimitExceeded.
+    try std.testing.expectError(
+        error.MetadataLimitExceeded,
+        GgufFile.parseMetadataBufferWithOptions(std.testing.allocator, bytes, .{ .max_metadata_bytes = HEADER_BYTES + 4 }),
+    );
 }
 
 test "error-path: GgufFile.openMetadata" {
