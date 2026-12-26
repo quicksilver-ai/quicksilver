@@ -8,6 +8,7 @@
 //! - Duplicate tensor name rejection
 
 const std = @import("std");
+const fsopen = @import("fsopen");
 const qf = @import("quickformats");
 
 const Allocator = std.mem.Allocator;
@@ -221,10 +222,14 @@ pub const SafetensorsWriter = struct {
         return out;
     }
 
-    /// Serialize and write a Safetensors v1 file to disk via `std.Io`.
+    /// Serialize and atomically write a Safetensors v1 file to disk via `fsopen.replaceFile`.
     pub fn writeToFile(self: *const SafetensorsWriter, allocator: Allocator, io: std.Io, path: []const u8) !void {
+        _ = io;
         const bytes = try self.toBytes(allocator);
         defer allocator.free(bytes);
-        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = bytes });
+        try fsopen.replaceFile(allocator, fsopen.CWD, path, bytes, .{
+            .source = .output,
+            .max_bytes = 0,
+        });
     }
 };
