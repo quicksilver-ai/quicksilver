@@ -6,7 +6,7 @@ Generated automatically by `quickpack` (`qpk`) for **quicktok@0.1.0**.
 
 | Package | Version | SPDX License | Scope | Source | SHA-256 |
 | --- | --- | --- | --- | --- | --- |
-| `mlx_serve_text` | `-` | `MIT AND Apache-2.0` | direct | `git+https://github.com/ddalcu/mlx-serve.git` | `97670a41c0e79275` |
+| `mlx_serve_text` | `-` | `MIT AND Apache-2.0` | direct | `git+https://github.com/ddalcu/mlx-serve.git` | `865550d8af59b87d` |
 
 ---
 
@@ -15,8 +15,8 @@ Generated automatically by `quickpack` (`qpk`) for **quicktok@0.1.0**.
 - Kind: `libs` (direct)
 - SPDX License: `MIT AND Apache-2.0`
 - Source: `git+https://github.com/ddalcu/mlx-serve.git`
-- Commit: `7b4bd099f562e6b35332092d5441f385da0b3f57`
-- Content SHA-256: `sha256-tree-v2:97670a41c0e79275eb1374cca54d97862d3502ec7e4ee4567eab67778ad8d64e`
+- Commit: `22aff56d1b93977a0e9df19c7b7681f4598f1280`
+- Content SHA-256: `sha256-tree-v2:865550d8af59b87de752e1c6267fae1013f4479b98a68f45d8471f0134b6ebcc`
 - Attribution:
   - Copyright (c) 2026 David Dalcu
   - Copyright (c) 2026 NVIDIA CORPORATION. All rights reserved.
@@ -125,6 +125,15 @@ gate branch and the SIMD-group block-sparse Metal kernel) is ported from
 `fastvideo/mlx_runtime/minimax_h3_vsa.py` and `minimax_h3_vsa_simd.py`, and
 the PDD sampler in src/plugins/minimax_h3/h3.zig follows `fastvideo/layers/pdd.py`.
 tests/dump_h3_vsa_fixtures.py executes the reference to validate the port.
+
+--------------------------------------------------------------------------------
+SenseNova-Realita
+https://github.com/OpenSenseNova/SenseNova-Realita
+Licensed under the Apache License, Version 2.0.
+
+The RefA2V path in src/plugins/minimax_h3 adapts the streaming plan, cache eviction,
+causal audio conditioning, decoder overlap and four-step sampler to Zig and MLX.
+Model weights are separate and subject to the MiniMax H3 Community License Agreement.
 
 --------------------------------------------------------------------------------
 HyperFlow H3 Flash
@@ -425,6 +434,10 @@ and `src/sdk/blocks/moe/gather_qmm_int8_nax.zig` (with its kernels under `src/ke
 are adapted from Sushi's `affine_int8_nax` and `sushi_hc_mix_nax` under the MIT License.
 The pure-Zig WebP decoder under `src/sdk/media/webp/` is ported from Sushi's `src/webp/` (commit
 d0f43cebd44fa2959d40ff488e9e54686ba2ad2b, test helper from 23df72355c23b47d494887734765d447cd2cb2b0).
+The symmetric INT8 group-16 (`sym_i8`, `sym8gs16`) KV cache quantization format, quantize/dequantize/append
+kernels (`src/kernels/attention/sym8_kv_{quant,dequant,append}.metal`), and Qwen4 QSA `sym_i8` sparse-attention
+kernels (`src/plugins/qwen4_exp/kernels/{qsa_nax_sym8*,attn_qsa256_sym8*,qsa_decode_*sym8*,qsa_attn_sym8_*}.metal`)
+and routing/probe logic are ported from Sushi commits f80aa4ff0, 28daacddf, and 5892cf76f.
 The macOS app ships Sushi's prebuilt `libsushi_engine.dylib` and `sushi.metallib`
 (the release tarball pinned in `scripts/fetch-sushi.sh`) under the MIT License.
 
@@ -890,6 +903,27 @@ and they are listed because they made that work possible.
     `audio_output.py`. Written in Zig here, not shipped as their source; the
     ACE-Music-V1-Flash weights carry the ACE Music v1 Flash Community License
     and are downloaded at runtime, not redistributed.
+  * apple/ml-flito (Apple Machine Learning Research Model License for weights,
+    https://huggingface.co/apple/FLiTo), the reference for `src/plugins/flito/`:
+    SpatialDINOv2 conditioning, `dit_imf` / `dit` generators, `SSLatentDecoder`,
+    `GaussianDecoderXv`, `MeshDecoder_v2`, and FlexiCubes dual contouring (using
+    Meta DINOv2 Apache-2.0 and TRELLIS v1 `ss_dec` MIT weights). Written in Zig
+    here; weights are downloaded separately and not redistributed.
+  * NVIDIA FlexiCubes (Apache-2.0), via microsoft/TRELLIS, the source of the
+    lookup tables in `src/plugins/flito/flexicubes_tables.zig` and the reference
+    for the dual contouring in `flexicubes.zig`. Ported to Zig here.
+
+  * Gradium Phonon / xn-ptts (Apache-2.0 or MIT, https://github.com/gradium-ai/xn-ptts)
+    and Kyutai Pocket TTS with its Mimi codec (MIT,
+    https://github.com/kyutai-labs/pocket-tts), the reference for
+    `src/plugins/phonon/`: the flow LM, the Mimi decoder, the sentence chunking and
+    the voice catalog layout in `PhononVoiceCatalog.swift`. Written in Zig and Swift
+    here; weights and voices are downloaded at runtime, not redistributed.
+  * Supertonic 3 (code MIT, Copyright (c) 2025 Supertone Inc.,
+    https://github.com/supertone-inc/supertonic; weights BigScience Open RAIL-M), the
+    reference for `src/plugins/supertonic/` and
+    `tests/convert_supertonic_weights.py`. Written in Zig here; weights are not
+    redistributed.
 
 Model weights downloaded at runtime carry their own licenses from their
 publishers. mlx-serve does not redistribute them.

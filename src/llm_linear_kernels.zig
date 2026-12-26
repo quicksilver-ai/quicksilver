@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Zero-import manifest of generated KGDAG linear kernels dispatched by `src/llm_linear.zig`
-//! (`qs.llm.Step.linear`). Imported directly by both `build.zig` and `src/llm_linear.zig`.
+//! Zero-import manifest of generated KGDAG linear kernels dispatched by
+//! `packages/quickllm/src/llm_linear.zig` (`quickllm.llm.Step.linear`). Imported directly by both
+//! `build.zig` and `src/metal_units.zig`.
 
 pub const USED_KERNELS = [_][:0]const u8{
     "qs_fus__nax_bf16_gemm_nt_residual_bf16",

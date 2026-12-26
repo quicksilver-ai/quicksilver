@@ -2560,7 +2560,7 @@ fn fftOpAlloc(
                     .mlx_stock,
                     &fc_v,
                 );
-                try enc.bindPipeline(v.ticket(), pso);
+                try enc.bindSpecializedPipeline(v.ticket(), pso, &fc_v);
                 try enc.setTensorReadOnly(in_t, 0);
                 try enc.setTensor(out_t, 1);
                 try enc.setTensorReadOnly(wq_t, 2);
@@ -2657,7 +2657,7 @@ fn fftOpAlloc(
                     .mlx_stock,
                     &fc_v,
                 );
-                try enc.bindPipeline(v.ticket(), pso);
+                try enc.bindSpecializedPipeline(v.ticket(), pso, &fc_v);
                 try enc.setTensorReadOnly(in_t, 0);
                 try enc.setTensor(out_t, 1);
                 try enc.setTensorReadOnly(bq_t, 2);
@@ -2734,7 +2734,7 @@ fn fftOpAlloc(
                     .mlx_stock,
                     &fc_v,
                 );
-                try enc.bindPipeline(v.ticket(), pso);
+                try enc.bindSpecializedPipeline(v.ticket(), pso, &fc_v);
                 try enc.setTensorReadOnly(in_t, 0);
                 try enc.setTensor(out_t, 1);
                 var n1v = n1_v;
@@ -2796,7 +2796,7 @@ fn fftOpAlloc(
                     .mlx_stock,
                     &fc_v,
                 );
-                try enc.bindPipeline(v.ticket(), pso);
+                try enc.bindSpecializedPipeline(v.ticket(), pso, &fc_v);
                 try enc.setTensorReadOnly(in_t, 0);
                 try enc.setTensor(out_t, 1);
                 var nv = n_v;

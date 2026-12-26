@@ -160,7 +160,7 @@ When a request fails, the body contains an `error` object with a message:
 | 405 | The route does not accept this HTTP method. |
 | 413 | The body is larger than `--max-body-bytes`, by default 4 MiB. |
 | 429 | The queue of the engine is full. Send the request again later. |
-| 500 | The engine failed. |
+| 500 | The engine failed, or a forced `tool_choice` was not fulfilled (`tool_choice_unfulfilled`). |
 | 501 | The weight pack has no chat template. Pass `--chat-template <file>` or use `/v1/completions`. |
 | 503 | The server is stopping, or more than `--max-connections` clients are connected, by default 32. |
 
@@ -168,7 +168,7 @@ If a streamed request fails after it has started, the last event has the `finish
 
 `qsrv` cancels an in-flight request if the client closes or half-closes (`shutdown(SHUT_WR)`) its TCP connection while waiting for generation (matching nginx). `GET` and `HEAD` requests with a non-empty body or `Transfer-Encoding: chunked` are refused and close the connection. Pressing Ctrl-C once starts a graceful drain; a second `SIGINT` or `SIGTERM` exits immediately (`130` / `143`).
 
-`qsrv` gives `tools` to the chat template, but it does not turn the answer of the model into tool calls.
+`qsrv` passes `tools` to the chat template, parses tool calls from model replies into OpenAI `tool_calls` (streaming and non-streaming, including `parallel_tool_calls`), and supports `tool_choice: "auto" | "none" | "required"` and named functions (enforcing decode-time `tool_gate` and failing closed with `400 unsupported_capability` when the template dialect has no known tool-call opener or the engine lacks `Caps.tool_gate`).
 
 ## Test and dependents
 

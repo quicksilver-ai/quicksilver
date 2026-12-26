@@ -11,6 +11,7 @@ const op_contract = @import("op_contract");
 const lifecycle_handle = @import("lifecycle_handle");
 const qsenv = @import("qsenv");
 const quickformats = @import("quickformats");
+const quickllm = @import("quickllm");
 const quickweights = @import("quickweights");
 const quickgroup_elem = @import("quickgroup_elem");
 const quickgroup_llm = @import("quickgroup_llm");
@@ -45,6 +46,10 @@ export fn consumerSurfaceCheck() usize {
 
     // quickweights -> quicksilver, quickformats and fsopen (nested leaf import)
     _ = &quickweights.SafetensorsFile.open;
+
+    // quickllm -> quicksilver, quickcache, quickgroup_llm, op_contract and metal_units (nested leaf import)
+    _ = &quickllm.llm.Step.begin;
+    _ = &quickllm.kv_pool.KvPool.init;
 
     // ext + cabi_error
     _ = &qs.ext.Registry.registerKernel;

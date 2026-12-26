@@ -13,7 +13,7 @@ pub const rows = [_]Row{
         .added_by = "kv-ownership-lane-a",
         .scope = &.{ "src/", "packages/" },
         .owners = &.{
-            .{ .path = "src/llm.zig" },
+            .{ .path = "packages/quickllm/src/llm.zig" },
         },
         .allow = &.{},
         .include_tests = true,
@@ -32,13 +32,13 @@ pub const rows = [_]Row{
         // #225 Lane A: `KvPool`'s per-layer K/V device buffers (`k_layers`, `v_layers`),
         // lease GPU table storage (`LeaseGpuTables`), and Step-only encode helpers
         // (`prepareLeaseTables`, `encodeCowCopies`, `encodePagedAppend`, `encodeRopePagedAppend`,
-        // `encodePagedAttention`) are confined to `src/llm.zig` and `src/kv/pool.zig`.
+        // `encodePagedAttention`) are confined to `packages/quickllm/src/llm.zig` and `packages/quickllm/src/kv_pool.zig`.
         .id = "KV-2",
         .added_by = "kv-ownership-lane-a",
         .scope = &.{ "src/", "packages/" },
         .owners = &.{
-            .{ .path = "src/llm.zig" },
-            .{ .path = "src/kv/pool.zig" },
+            .{ .path = "packages/quickllm/src/llm.zig" },
+            .{ .path = "packages/quickllm/src/kv_pool.zig" },
         },
         .allow = &.{},
         .include_tests = true,
@@ -67,13 +67,13 @@ pub const rows = [_]Row{
     .{
         // #225 Lane B: `ReplayGraph.replayWithModeForKvPool` bypasses the public KV-graph refusal
         // only after `KvPool.replay` binds a fresh KV lease and fills reserved table patch slots,
-        // and only `src/llm.zig` sets the capture data, through `ReplayGraph.setReservedPatchMeta`.
+        // and only `packages/quickllm/src/llm.zig` sets the capture data, through `ReplayGraph.setReservedPatchMeta`.
         .id = "KV-3",
         .added_by = "kv-ownership-lane-b",
         .scope = &.{ "src/", "packages/" },
         .owners = &.{
             .{ .path = "src/replay.zig" },
-            .{ .path = "src/llm.zig" },
+            .{ .path = "packages/quickllm/src/llm.zig" },
         },
         .allow = &.{},
         .include_tests = true,
@@ -99,7 +99,7 @@ test "KV-1/KV-2: Step.step_cmd and KvPool internal privacy boundaries (#225 Lane
     const findLiveRow = th.findLiveRow;
     const a = std.testing.allocator;
 
-    // 1. KV-1: `step_cmd` is forbidden outside `src/llm.zig` (including in tests).
+    // 1. KV-1: `step_cmd` is forbidden outside `packages/quickllm/src/llm.zig` (including in tests).
     {
         const row = findLiveRow("KV-1") orelse return error.MissingKv1Row;
         try std.testing.expect(row.include_tests);
@@ -120,12 +120,12 @@ test "KV-1/KV-2: Step.step_cmd and KvPool internal privacy boundaries (#225 Lane
 
         const green = "pub fn phase(self: anytype) void { _ = self.step_cmd.phase(); _ = self.step_kv_lease; }\n";
         try expectCleanParse(a, green);
-        var rep = try zc.checkSource(a, "src/llm.zig", green, &single, NO_ALLOW);
+        var rep = try zc.checkSource(a, "packages/quickllm/src/llm.zig", green, &single, NO_ALLOW);
         defer rep.deinit(a);
         try std.testing.expectEqual(@as(usize, 0), rep.findings.items.len);
     }
 
-    // 2. KV-2: `KvPool` internals are forbidden outside `src/llm.zig` and `src/kv/pool.zig` (including tests).
+    // 2. KV-2: `KvPool` internals are forbidden outside `packages/quickllm/src/llm.zig` and `packages/quickllm/src/kv_pool.zig` (including tests).
     {
         const row = findLiveRow("KV-2") orelse return error.MissingKv2Row;
         try std.testing.expect(row.include_tests);
@@ -169,13 +169,13 @@ test "KV-1/KV-2: Step.step_cmd and KvPool internal privacy boundaries (#225 Lane
         defer rep.deinit(a);
         var st = try zc.rules.RunState.init(a, &single, NO_ALLOW);
         defer st.deinit(a);
-        try zc.rules.checkBytes(a, "src/llm.zig", green, &single, NO_ALLOW, &st, &rep);
-        try zc.rules.checkBytes(a, "src/kv/pool.zig", green, &single, NO_ALLOW, &st, &rep);
+        try zc.rules.checkBytes(a, "packages/quickllm/src/llm.zig", green, &single, NO_ALLOW, &st, &rep);
+        try zc.rules.checkBytes(a, "packages/quickllm/src/kv_pool.zig", green, &single, NO_ALLOW, &st, &rep);
         try st.finalize(a, &single, NO_ALLOW, &rep);
         try std.testing.expectEqual(@as(usize, 0), rep.findings.items.len);
     }
 
-    // 3. KV-3: `replayWithModeForKvPool`, `setReservedPatchMeta` and `kv_capture` are forbidden outside `src/replay.zig` and `src/llm.zig` (including tests).
+    // 3. KV-3: `replayWithModeForKvPool`, `setReservedPatchMeta` and `kv_capture` are forbidden outside `src/replay.zig` and `packages/quickllm/src/llm.zig` (including tests).
     {
         const row = findLiveRow("KV-3") orelse return error.MissingKv3Row;
         try std.testing.expect(row.include_tests);
@@ -200,7 +200,7 @@ test "KV-1/KV-2: Step.step_cmd and KvPool internal privacy boundaries (#225 Lane
         var st = try zc.rules.RunState.init(a, &single, NO_ALLOW);
         defer st.deinit(a);
         try zc.rules.checkBytes(a, "src/replay.zig", green, &single, NO_ALLOW, &st, &rep);
-        try zc.rules.checkBytes(a, "src/llm.zig", green, &single, NO_ALLOW, &st, &rep);
+        try zc.rules.checkBytes(a, "packages/quickllm/src/llm.zig", green, &single, NO_ALLOW, &st, &rep);
         try st.finalize(a, &single, NO_ALLOW, &rep);
         try std.testing.expectEqual(@as(usize, 0), rep.findings.items.len);
     }
