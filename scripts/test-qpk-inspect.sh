@@ -97,6 +97,7 @@ assert d["binary"]["present"] is True, d["binary"]
 syms = {s["name"]: s for s in d["symbols"]}
 assert "mylib_init" in syms and syms["mylib_init"]["role"] == "entrypoint" and syms["mylib_init"]["documented"], syms
 assert "mylib_add" in syms and syms["mylib_add"]["documented"], syms
+assert d["entrypoint"]["options_schema_symbol"] is None, d["entrypoint"]
 ho = {s["name"] for s in d["header_only"]}
 assert "mylib_header_only_fn" in ho, ho
 PY
@@ -164,4 +165,50 @@ if [ -s "$work/miss.out" ]; then
 fi
 grep -Fq "InspectTargetMissing" "$work/miss.err"
 
-echo "PASS test-qpk-inspect (direct, dep, root header-only/built, md, unknown refusal)"
+# 5. Builtin engine contract inspection (#1656): qs_engine_plugin_init_v2 + qs_engine_options_schema_v1
+#    without any custom C header surfaces both via builtin_contract and entrypoint.options_schema_symbol.
+eng_dir="$work/engine-schema"
+mkdir -p "$eng_dir"
+cat > "$eng_dir/engine.c" <<'EOF'
+#include <stddef.h>
+#include <stdint.h>
+#include <string.h>
+
+static const char SCHEMA[] = "{\"schema\":1,\"options\":[]}";
+
+int qs_engine_plugin_init_v2(void* out_table, uint32_t cap, uint32_t* out_written) {
+    (void)out_table; (void)cap;
+    if (out_written) *out_written = 0;
+    return 0;
+}
+
+size_t qs_engine_options_schema_v1(uint8_t* out_buf, size_t cap) {
+    size_t n = sizeof(SCHEMA) - 1;
+    if (out_buf && cap >= n) memcpy(out_buf, SCHEMA, n);
+    return n;
+}
+EOF
+"$CC" -shared -fPIC "$eng_dir/engine.c" -o "$eng_dir/libschema_engine$dylib_ext"
+(cd "$standalone" && "$qpk" inspect "$eng_dir/libschema_engine$dylib_ext" > "$work/eng_schema.json" 2> "$work/eng_schema.err")
+qs_run_python_block python3 - "$work/eng_schema.json" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+assert d["schema"] == "quickpack.inspect.v1", d["schema"]
+assert d["binary"]["present"] is True, d["binary"]
+assert d["entrypoint"]["options_schema_symbol"] == "qs_engine_options_schema_v1", d["entrypoint"]
+syms = {s["name"]: s for s in d["symbols"]}
+assert "qs_engine_plugin_init_v2" in syms, syms
+assert syms["qs_engine_plugin_init_v2"]["doc_source"] == "builtin_contract", syms["qs_engine_plugin_init_v2"]
+assert "qs_engine_options_schema_v1" in syms, syms
+s = syms["qs_engine_options_schema_v1"]
+assert s["documented"] is True, s
+assert s["doc_source"] == "builtin_contract", s
+assert s["kind"] == "function", s
+assert s["signature"] == "size_t qs_engine_options_schema_v1(uint8_t* out_buf, size_t cap)", s
+PY
+
+(cd "$standalone" && "$qpk" inspect "$eng_dir/libschema_engine$dylib_ext" --format md > "$work/eng_schema.md" 2> "$work/eng_schema_md.err")
+grep -Fq -- "- **Options Schema Symbol**: \`qs_engine_options_schema_v1\`" "$work/eng_schema.md"
+grep -Fq "size_t qs_engine_options_schema_v1(uint8_t* out_buf, size_t cap)" "$work/eng_schema.md"
+
+echo "PASS test-qpk-inspect (direct, dep, root header-only/built, md, unknown refusal, options schema contract)"
