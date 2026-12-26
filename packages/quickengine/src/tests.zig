@@ -2047,6 +2047,44 @@ test "quickengine R12: open, load_bytes, and context_for fail closed on non-empt
             try std.testing.expect(std.mem.indexOf(u8, cv.whySlice(), "cuda_rms_threads") != null);
         }
     }
+
+    // 5. #1708: Open.options_json at depth 128 parses cleanly (reaches unknown-key check),
+    //    while depth 129 fails closed with an explicit nesting-depth verdict.
+    {
+        const gpa = std.testing.allocator;
+        const makeNested = struct {
+            fn f(allocator: std.mem.Allocator, brackets: usize) ![]u8 {
+                var aw: std.Io.Writer.Allocating = .init(allocator);
+                errdefer aw.deinit();
+                try aw.writer.writeAll("{\"x\":");
+                for (0..brackets) |_| try aw.writer.writeByte('[');
+                try aw.writer.writeByte('0');
+                for (0..brackets) |_| try aw.writer.writeByte(']');
+                try aw.writer.writeByte('}');
+                return aw.toOwnedSlice();
+            }
+        }.f;
+
+        const d128 = try makeNested(gpa, 127);
+        defer gpa.free(d128);
+        var o128 = base_open;
+        o128.options_json = abi.Str.of(d128);
+        var info128: abi.Info = undefined;
+        var v128: abi.Verdict = .{};
+        try std.testing.expect(eng.open.?(&o128, &info128, &v128) == null);
+        try std.testing.expectEqual(abi.Verdict.Code.unsupported, v128.code);
+        try std.testing.expect(std.mem.indexOf(u8, v128.whySlice(), "maximum JSON nesting depth") == null);
+
+        const d129 = try makeNested(gpa, 128);
+        defer gpa.free(d129);
+        var o129 = base_open;
+        o129.options_json = abi.Str.of(d129);
+        var info129: abi.Info = undefined;
+        var v129: abi.Verdict = .{};
+        try std.testing.expect(eng.open.?(&o129, &info129, &v129) == null);
+        try std.testing.expectEqual(abi.Verdict.Code.unsupported, v129.code);
+        try std.testing.expect(std.mem.indexOf(u8, v129.whySlice(), "maximum JSON nesting depth (128)") != null);
+    }
 }
 
 test "quickengine e2e (#471): submit refuses invalid Sampling at request boundary with zero events" {

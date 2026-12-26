@@ -106,6 +106,11 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .link_libc = true,
     });
+    const qsyaml_mod = b.createModule(.{
+        .root_source_file = b.path("../qsyaml/src/qsyaml.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
     const quickformats_mod = b.createModule(.{
         .root_source_file = b.path("../quickformats/src/root.zig"),
         .target = target,
@@ -113,6 +118,7 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
         .imports = &.{
             .{ .name = "fsopen", .module = fsopen_mod },
+            .{ .name = "qsyaml", .module = qsyaml_mod },
         },
     });
 
@@ -123,6 +129,7 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
         .imports = &.{
             .{ .name = "fsopen", .module = fsopen_mod },
+            .{ .name = "qsyaml", .module = qsyaml_mod },
             .{ .name = "quickformats", .module = quickformats_mod },
             .{ .name = "mlx_serve_text", .module = mlx_serve_mod },
         },
@@ -151,6 +158,12 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
         .sanitize_thread = true,
     });
+    const tsan_qsyaml_mod = b.createModule(.{
+        .root_source_file = b.path("../qsyaml/src/qsyaml.zig"),
+        .target = target,
+        .optimize = optimize,
+        .sanitize_thread = true,
+    });
     const tsan_quickformats_mod = b.createModule(.{
         .root_source_file = b.path("../quickformats/src/root.zig"),
         .target = target,
@@ -159,6 +172,7 @@ pub fn build(b: *std.Build) void {
         .sanitize_thread = true,
         .imports = &.{
             .{ .name = "fsopen", .module = tsan_fsopen_mod },
+            .{ .name = "qsyaml", .module = tsan_qsyaml_mod },
         },
     });
     const tsan_quicktok_mod = b.createModule(.{
@@ -169,6 +183,7 @@ pub fn build(b: *std.Build) void {
         .sanitize_thread = true,
         .imports = &.{
             .{ .name = "fsopen", .module = tsan_fsopen_mod },
+            .{ .name = "qsyaml", .module = tsan_qsyaml_mod },
             .{ .name = "quickformats", .module = tsan_quickformats_mod },
             .{ .name = "mlx_serve_text", .module = mlx_serve_tsan_mod },
         },

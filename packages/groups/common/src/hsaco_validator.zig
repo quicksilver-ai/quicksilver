@@ -15,6 +15,7 @@
 //!     and metadata record must be `DERIVED` equal to that validated standalone object.
 
 const std = @import("std");
+const qsyaml = @import("qsyaml");
 pub const claims = @import("hsaco_claims.zig");
 pub const metadata = @import("hsaco_metadata.zig");
 
@@ -561,7 +562,7 @@ fn parseRootObject(allocator: std.mem.Allocator, raw_json: []const u8) HsacoErro
     root: std.json.ObjectMap,
 } {
     if (raw_json.len == 0) return HsacoError.EmptyInput;
-    const parsed = std.json.parseFromSlice(std.json.Value, allocator, raw_json, .{}) catch |err| switch (err) {
+    const parsed = qsyaml.json.parseFromSlice(std.json.Value, allocator, raw_json, .{}) catch |err| switch (err) {
         error.OutOfMemory => return HsacoError.OutOfMemory,
         else => return HsacoError.MalformedJson,
     };

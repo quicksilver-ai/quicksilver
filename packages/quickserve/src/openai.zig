@@ -9,6 +9,7 @@
 //! - `POST /v1/completions` handler
 
 const std = @import("std");
+const qsyaml = @import("qsyaml");
 const fsopen = @import("fsopen");
 const qe = @import("quickengine");
 const quicktok = @import("quicktok");
@@ -201,19 +202,17 @@ pub const ParseRootResult = union(enum) {
 };
 
 pub fn parseJsonObject(arena: Allocator, body: []const u8) ParseRootResult {
-    if (!quicktok.checkJsonNestingDepth(body, quicktok.MAX_JSON_NESTING_DEPTH)) {
-        return .{ .err = .{
+    const parsed = qsyaml.json.parseFromSlice(std.json.Value, arena, body, .{}) catch |err| switch (err) {
+        error.NestingTooDeep => return .{ .err = .{
             .status = .bad_request,
             .message = "JSON request body exceeds maximum nesting depth (128)",
             .err_type = "invalid_request_error",
-        } };
-    }
-    const parsed = std.json.parseFromSlice(std.json.Value, arena, body, .{}) catch {
-        return .{ .err = .{
+        } },
+        else => return .{ .err = .{
             .status = .bad_request,
             .message = "malformed JSON request body",
             .err_type = "invalid_request_error",
-        } };
+        } },
     };
     return switch (parsed.value) {
         .object => |obj| .{ .ok = obj },
@@ -539,7 +538,7 @@ pub fn parseGenerationConfigPartialJson(
     bad_param_out: ?*?[]const u8,
 ) (GenConfigError || Allocator.Error)!PartialSamplingDefaults {
     if (bad_param_out) |p| p.* = null;
-    const parsed = std.json.parseFromSlice(std.json.Value, arena, json_bytes, .{}) catch |err| switch (err) {
+    const parsed = qsyaml.json.parseFromSlice(std.json.Value, arena, json_bytes, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.InvalidJson,
     };

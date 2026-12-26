@@ -26,6 +26,10 @@ fn addValidateCli(
         .target = b.graph.host,
         .optimize = optimize,
     });
+    const qsyaml_host_mod = b.dependency("qsyaml", .{
+        .target = b.graph.host,
+        .optimize = optimize,
+    }).module("qsyaml");
     const cli_mod = b.createModule(.{
         .root_source_file = root_source,
         .target = b.graph.host,
@@ -34,6 +38,7 @@ fn addValidateCli(
             .{ .name = "quickgroup_common_smoke_msl", .module = cli_smoke_msl_mod },
             .{ .name = "metal_verify_record", .module = metal_verify_mod },
             .{ .name = "math_mode_args", .module = math_mode_args_host_mod },
+            .{ .name = "qsyaml", .module = qsyaml_host_mod },
         },
     });
     cli_mod.addOptions("kg_val_opts", val_opts);
@@ -78,6 +83,11 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
+    const qsyaml_dep = b.dependency("qsyaml", .{
+        .target = target,
+        .optimize = optimize,
+    });
+    const qsyaml_mod = qsyaml_dep.module("qsyaml");
     const hdr_mod = b.addModule("quickgroup_common_header", .{
         .root_source_file = b.path("header.zig"),
         .target = target,
@@ -102,6 +112,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "quickgroup_common_smoke_msl", .module = smoke_msl_mod },
             .{ .name = "metal_verify_record", .module = metal_verify_mod },
             .{ .name = "math_mode_args", .module = math_mode_args_mod },
+            .{ .name = "qsyaml", .module = qsyaml_mod },
         },
     });
     mod.addAnonymousImport("qs_smoke_sm86.ptx", .{ .root_source_file = ptx_out });
