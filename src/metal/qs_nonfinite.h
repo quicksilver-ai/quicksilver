@@ -19,6 +19,7 @@
 //         -> MLX binary_ops.h Maximum / Minimum
 //       * `qs_clamp_nan_f32` -> MLX clip(x, lo, hi) = Minimum(Maximum(x, lo), hi)
 //       * `qs_relu_nan_f32`  -> MLX nn.relu(x) = Maximum(x, 0.0f)
+//       * `qs_floor_nonfinite_f32` -> positive-floor clamp letting NaN and -Inf pass through
 //   - Safe masked-empty division (`qs_safe_div_or_zero_f32`) preserving non-finite
 //     numerators (including NaN from `V` on fully masked rows where `denom == +/-0.0f`).
 //   - Metal simdgroup NaN-propagating reductions (`qs_simd_max_nan_f32`,
@@ -231,8 +232,38 @@ QS_NF_FUNC float qs_clamp_nan_f32(float x, float lo, float hi) {
 // NaN-propagating ReLU matching MLX 0.33.0 `nn.relu(x)` = `Maximum(x, 0.0f)`:
 //   - NaN payload: preserves `x`'s exact NaN bit pattern verbatim.
 //   - +/-0, subnormals, ties: -0.0, all f32 subnormals (DAZ/FTZ), and values < 0 map to +0.0f.
+//   - On Apple Metal safe math (`precise`, `mlx_safe`, `mlx_stock` — all define
+//     `QS_REQUIRE_PRECISE=1` with `-fmetal-math-mode=safe` and no fast-math), `fcmp ole` +
+//     `select` is bit-identical (Apple GPU hardware DAZ/FTZ flushes positive subnormals to
+//     `+0.0f` before the compare) while avoiding bitcast/integer overhead; `.fast` and host
+//     targets keep the bitwise order-key path.
 QS_NF_FUNC float qs_relu_nan_f32(float x) {
+#if defined(__METAL_VERSION__) && defined(QS_REQUIRE_PRECISE) && !defined(__FAST_MATH__) && !defined(QS_FAST_MATH)
+    return (!(x <= 0.0f)) ? x : 0.0f;
+#else
     return qs_fmax_mlx_gt(x, 0.0f);
+#endif
+}
+
+// Non-finite-preserving floor (e.g. `max(v, 1e-20f)` on positive scale/variance denominators):
+//   - Unlike MLX `Maximum(x, lo)` (`qs_max_nan_f32`), which maps `-Inf` to `lo`, this helper
+//     lets BOTH `NaN` and `-Inf` (as well as `+Inf`) pass through verbatim so negative-infinity
+//     scale inputs are never silently clamped to a finite floor.
+//   - NaN payload: preserves `x`'s exact NaN bits if `x` is NaN, else `lo`'s if `lo` is NaN.
+//   - Finite `x` with non-NaN `lo`: matches `qs_fmax_mlx_gt(x, lo)`.
+QS_NF_FUNC float qs_floor_nonfinite_f32(float x, float lo) {
+#if defined(__METAL_VERSION__) && defined(QS_REQUIRE_PRECISE) && !defined(__FAST_MATH__) && !defined(QS_FAST_MATH)
+    const bool x_nan_or_ninf = !(x >= -3.402823466e+38f);
+    if (qs_isnan_f32(lo)) return qs_isnan_f32(x) ? x : lo;
+    return ((x > lo) || x_nan_or_ninf) ? x : lo;
+#else
+    const qs_nf_u32 ux = qs_nf_f32_to_bits(x);
+    const qs_nf_u32 ulo = qs_nf_f32_to_bits(lo);
+    if (qs_isnan_f32_bits(ux)) return qs_nf_bits_to_f32(ux);
+    if (qs_isnan_f32_bits(ulo)) return qs_nf_bits_to_f32(ulo);
+    if (qs_is_inf_f32(x)) return qs_nf_bits_to_f32(ux);
+    return qs_fmax_mlx_gt(x, lo);
+#endif
 }
 
 // Safe division for masked-empty attention/softmax rows where `denom` may be exact +/-0.0f:
