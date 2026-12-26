@@ -50,6 +50,8 @@ values:
 
 `chain` lists the recipes that apply, in order. The number before the arrow is the value without recipes.
 
+This folder has no engine yet, so `qsrv` cannot serve a model from it. Until you add one, `chain` can also list recipes that are built into `qsrv`. To add an engine and weights, see [With a real model](README.md#with-a-real-model).
+
 ## File names
 
 The path gives the recipe its name. Do not write a `name` in the file.
@@ -92,11 +94,11 @@ To see all values and features of your computer, [build `quickdevice`](../quickd
 | `context` | The context length, in tokens. An engine with its own context length ignores this value. `qsrv` prints the length in use when it starts. |
 | `max_concurrent` | How many requests run at the same time. |
 | `memory_budget_mb` | The memory limit, in MiB. If the limit of the device is known, `qsrv` lowers a higher value to it. |
-| `weight` | The name of the weight pack to load. |
+| `weight` | The name of an installed weight pack. `qsrv` loads it if you do not pass `--model`. |
 | `engine_options` | Options of the engine itself. `qsrv recipe help` lists them. |
 | `defaults` | Sampling values for requests that do not send their own: `temperature`, `top_p`, `top_k`, `min_p`, `presence_penalty`, `frequency_penalty` and `repetition_penalty`. |
 
-`qsrv` refuses every other key. The host, the port, the API key, the model and the engine are not recipe settings. Pass them as command options.
+`qsrv` refuses every other key. The host, the port, the API key and the engine are not recipe settings. Pass them as command options.
 
 A value that starts with `./` or `../` in `engine_options` is a path relative to the recipe file. The path must exist.
 
@@ -151,7 +153,7 @@ A variant uses its own settings and those of its `extends` chain: here `metal/ap
 
 ## Which recipe is used
 
-`qsrv` uses the recipes of the engine package and those of your project. If both have a recipe with the same name, yours replaces the other one completely. The settings of the two files are not merged. To change one setting and keep the rest, copy the file into your project and change the copy.
+`qsrv` uses the recipes of the engine package and those of your project. If both have a recipe with the same name, yours replaces the other one completely. The settings of the two files are not merged. To change one setting and keep the rest, run `qsrv recipe show`. The last recipe in `chain` is the most specific one, and its path is in parentheses. Copy that file to `recipes/<backend>/` in your project, with the same file name. Then change the copy.
 
 Then `qsrv` picks the most specific recipe that fits: the one at the end of the longest `extends` chain. It does not matter where the recipe comes from. For example, `metal/apple10` from the engine package wins over `metal/default` from your project.
 
@@ -164,7 +166,7 @@ On a terminal, `qsrv` then shows a list, if there is more than one recipe. The l
 | Pick a variant | `--variant long` |
 | Pick a recipe by name, even if it is for another device | `--recipe metal/default`, or the environment variable `QSRV_RECIPE` |
 
-You cannot use `--variant` and `--recipe` together. `--recipe` still refuses a recipe that needs `metal4`, `nax_int8` or `nax_bf16` if the computer does not report that feature.
+`--recipe` also applies the recipes that the named recipe extends. The name can be a variant, for example `--recipe metal/apple10@long`. You cannot use `--variant` and `--recipe` together. `--recipe` still refuses a recipe that needs `metal4`, `nax_int8` or `nax_bf16` if the computer does not report that feature.
 
 ## Change one value for one start
 
