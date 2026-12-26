@@ -4,7 +4,7 @@
 
 ## Summary
 
-Quicksilver is a GPU compute runtime for large language model (LLM) inference, written in Zig. It encodes GPU dispatches directly instead of building a lazy operation graph, as MLX does. Engines reach it through a Zig module (`quicksilver.mlx`, `quicksilver.llm`, `quicksilver.ext`) and through the C ABI of `libquicksilver`, which includes a partial `mlx-c` compatible API. All of them call the same operations, which call a backend through one vtable. Apple Metal is the live backend. CUDA is partial. The direct AMD HSA backend opens a device but runs no operation, and the HIP backend is a stub ([backend status](#backend-status)). The `quick*` packages add a package manager, a device prober and a serving stack around the runtime. The main gaps are the missing non-Metal operations, the partial MLX C ABI and the AMD backends.
+Quicksilver is a GPU compute runtime for large language model (LLM) inference, written in Zig. It encodes GPU dispatches directly instead of building a lazy operation graph, as MLX does. Engines reach it through a Zig module (`quicksilver.mlx`, `quicksilver.ext`, and `quickllm.llm` of `packages/quickllm`) and through the C ABI of `libquicksilver`, which includes a partial `mlx-c` compatible API. All of them call the same operations, which call a backend through one vtable. Apple Metal is the live backend. CUDA is partial. The direct AMD HSA backend opens a device but runs no operation, and the HIP backend is a stub ([backend status](#backend-status)). The `quick*` packages add a package manager, a device prober and a serving stack around the runtime. The main gaps are the missing non-Metal operations, the partial MLX C ABI and the AMD backends.
 
 ## 1. Runtime Layers and Abstractions
 
@@ -13,7 +13,7 @@ Quicksilver separates portable LLM code from hardware APIs with three layers und
 ```mermaid
 flowchart TD
     APP["Model engine or plugin<br/>(Zig, C, Swift, Python, quickengine)"]
-    API["Public APIs<br/>quicksilver.mlx | quicksilver.llm | quicksilver.ext | libquicksilver C ABI"]
+    API["Public APIs<br/>quicksilver.mlx | quickllm.llm | quicksilver.ext | libquicksilver C ABI"]
     OPS["Layer 3: compute operations<br/>src/ops.zig | src/ext/llm.zig"]
     RT["Layer 2: core execution runtime<br/>Context, Device, Stream, Buffer, MemPool, Arena, Encoder, ReplayGraph"]
     HAL["Layer 1: backend HAL<br/>VTable (src/backend/backend.zig)"]
@@ -126,9 +126,9 @@ The core runtime avoids per-step heap allocation and lazy graph construction.
 
 ### Layer 3: High-Level Compute and Fused LLM Operations
 
-`src/ops.zig` holds the general tensor operations, such as GEMM, attention, normalization, rotary position embedding (RoPE), indexing, fills and elementwise operations. `src/ext/llm.zig` holds fused LLM operations, such as RMSNorm with residual add, fused gate and up activation, dense grouped-query attention and mixture-of-experts (MoE) routing. Paged KV append and paged attention are not in that file. They run through `qs.kv.KvPool` and `qs.llm.Step` (`pagedAppend`, `ropePagedAppend` and `pagedAttention` in `src/llm.zig`, with kernels in `src/kv/kernels.zig`). Read the `pub fn` declarations in each file for the current set. Most operations ship MSL sources only. The [QuickCUDA README](../packages/backends/quickcuda/README.md) lists the operations that also ship CUDA C sources.
+`src/ops.zig` holds the general tensor operations, such as GEMM, attention, normalization, rotary position embedding (RoPE), indexing, fills and elementwise operations. `src/ext/llm.zig` holds fused LLM operations, such as RMSNorm with residual add, fused gate and up activation, dense grouped-query attention and mixture-of-experts (MoE) routing. Paged KV append and paged attention are not in that file. They run through `quickllm.kv_pool.KvPool` and `quickllm.llm.Step` (`pagedAppend`, `ropePagedAppend` and `pagedAttention` in `packages/quickllm/src/llm.zig`, with kernels in `src/kv/kernels.zig`). Read the `pub fn` declarations in each file for the current set. Most operations ship MSL sources only. The [QuickCUDA README](../packages/backends/quickcuda/README.md) lists the operations that also ship CUDA C sources.
 
-`quicksilver.llm` (`src/llm.zig`) is the native LLM interface. A `Step` records several operations into one command buffer. The [README](../README.md#native-llm-operations) shows its use, the comment at the top of `src/llm.zig` gives its contract, and [LLM-INTERFACE-EPIC.md](LLM-INTERFACE-EPIC.md) gives its status.
+`quickllm.llm` (`packages/quickllm/src/llm.zig`) is the native LLM interface. A `Step` records several operations into one command buffer. The [README](../README.md#native-llm-operations) shows its use, the comment at the top of `packages/quickllm/src/llm.zig` gives its contract, and [LLM-INTERFACE-EPIC.md](LLM-INTERFACE-EPIC.md) gives its status.
 
 `src/ext/` also holds the serving extensions. `DoubleBufferedScheduler` (`src/ext/scheduler.zig`) overlaps CPU and GPU decode steps. `Registry` (`src/ext/plugin_registry.zig`) is the custom-op registry. It accepts registrations while it builds, then freezes, and its `shutdown` and `deinit` methods end it. The registry has no unregister, override or unload call.
 

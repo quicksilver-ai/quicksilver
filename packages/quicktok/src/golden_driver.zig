@@ -55,7 +55,7 @@ fn handleLine(
     defer arena.deinit();
     const aa = arena.allocator();
 
-    const parsed = std.json.parseFromSliceLeaky(std.json.Value, aa, line, .{}) catch |err| {
+    const parsed = qt.json.parseFromSliceLeaky(std.json.Value, aa, line, .{}) catch |err| {
         try writeError(writer, gpa, err);
         return;
     };

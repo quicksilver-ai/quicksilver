@@ -1535,14 +1535,130 @@ test "quicktok (#1619): normalizeChatRequestAlloc validates tool_choice and stri
         error.InvalidArg,
         qt.normalizeChatRequestAlloc(gpa, "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"tool_choice\":{\"type\":\"function\",\"function\":{\"name\":\"\"}}}"),
     );
+    // Missing/empty tools with forced tool_choice -> InvalidArg.
     try std.testing.expectError(
-        error.UnsupportedFeature,
+        error.InvalidArg,
         qt.normalizeChatRequestAlloc(gpa, "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"tool_choice\":\"required\"}"),
     );
     try std.testing.expectError(
-        error.UnsupportedFeature,
-        qt.normalizeChatRequestAlloc(gpa, "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"tool_choice\":{\"type\":\"function\",\"function\":{\"name\":\"f\"}}}"),
+        error.InvalidArg,
+        qt.normalizeChatRequestAlloc(gpa, "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"tools\":[],\"tool_choice\":\"required\"}"),
     );
+    try std.testing.expectError(
+        error.InvalidArg,
+        qt.normalizeChatRequestAlloc(gpa, "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"other\"}}],\"tool_choice\":{\"type\":\"function\",\"function\":{\"name\":\"f\"}}}"),
+    );
+
+    // Forced tool_choice with declared tools injects toolChoiceInstruction into system prompt
+    // and narrows 1-tool "required" to that tool's name (#1668).
+    {
+        const req_one =
+            \\{"messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"lookup"}}],"tool_choice":"required"}
+        ;
+        const norm_one = try qt.normalizeChatRequestAlloc(gpa, req_one);
+        defer gpa.free(norm_one);
+        try std.testing.expect(std.mem.indexOf(u8, norm_one, "\"role\":\"system\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, norm_one, "You MUST call the function \\\"lookup\\\"") != null);
+
+        const req_two =
+            \\{"messages":[{"role":"system","content":"Be brief."},{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"a"}},{"type":"function","function":{"name":"b"}}],"tool_choice":"required"}
+        ;
+        const norm_two = try qt.normalizeChatRequestAlloc(gpa, req_two);
+        defer gpa.free(norm_two);
+        try std.testing.expect(std.mem.indexOf(u8, norm_two, "Be brief.\\nYou MUST call one of the available functions.") != null);
+
+        const req_named =
+            \\{"messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"a"}},{"type":"function","function":{"name":"b"}}],"tool_choice":{"type":"function","function":{"name":"b"}}}
+        ;
+        const norm_named = try qt.normalizeChatRequestAlloc(gpa, req_named);
+        defer gpa.free(norm_named);
+        try std.testing.expect(std.mem.indexOf(u8, norm_named, "You MUST call the function \\\"b\\\"") != null);
+    }
+}
+
+test "quicktok (#1668): vendored mlx-serve tool parsing, schema coercion, parallel clamp, stream gate, and forced opener" {
+    const gpa = std.testing.allocator;
+    const tools_json =
+        \\[{"type":"function","function":{"name":"get_weather","parameters":{"type":"object","properties":{"city":{"type":"string"},"days":{"type":"integer"},"metric":{"type":"boolean"}},"required":["city"]}}},{"type":"function","function":{"name":"ping","parameters":{"type":"object","properties":{}}}}]
+    ;
+
+    // 1. Qwen3.5 / Qwen4 XML dialect + schema type coercion ("3" -> 3, "true" -> true).
+    {
+        const xml_reply =
+            "Checking now.\n<tool_call>\n<function=get_weather>\n<parameter=city>Boston</parameter>\n<parameter=days>3</parameter>\n<parameter=metric>true</parameter>\n</function>\n</tool_call>";
+        const calls = (try qt.parseToolCallsFromContentAlloc(gpa, xml_reply, tools_json, true)) orelse return error.TestUnexpectedResult;
+        defer qt.freeParsedToolCalls(gpa, calls);
+        try std.testing.expectEqual(@as(usize, 1), calls.len);
+        try std.testing.expectEqualStrings("get_weather", calls[0].name);
+        var parsed_args = try std.json.parseFromSlice(std.json.Value, gpa, calls[0].arguments, .{});
+        defer parsed_args.deinit();
+        try std.testing.expectEqualStrings("Boston", parsed_args.value.object.get("city").?.string);
+        try std.testing.expectEqual(@as(i64, 3), parsed_args.value.object.get("days").?.integer);
+        try std.testing.expectEqual(true, parsed_args.value.object.get("metric").?.bool);
+        try std.testing.expectEqualStrings("Checking now.", qt.visibleToolPreamble(xml_reply));
+    }
+
+    // 2. Hermes JSON multi-call + parallel_tool_calls=false clamp to 1.
+    {
+        const hermes_multi =
+            "<tool_call>\n{\"name\":\"get_weather\",\"arguments\":{\"city\":\"NYC\"}}\n</tool_call>\n" ++
+            "<tool_call>\n{\"name\":\"ping\",\"arguments\":{}}\n</tool_call>";
+        const all_calls = (try qt.parseToolCallsFromContentAlloc(gpa, hermes_multi, tools_json, true)) orelse return error.TestUnexpectedResult;
+        defer qt.freeParsedToolCalls(gpa, all_calls);
+        try std.testing.expectEqual(@as(usize, 2), all_calls.len);
+        try std.testing.expectEqualStrings("get_weather", all_calls[0].name);
+        try std.testing.expectEqualStrings("ping", all_calls[1].name);
+
+        const one_call = (try qt.parseToolCallsFromContentAlloc(gpa, hermes_multi, tools_json, false)) orelse return error.TestUnexpectedResult;
+        defer qt.freeParsedToolCalls(gpa, one_call);
+        try std.testing.expectEqual(@as(usize, 1), one_call.len);
+        try std.testing.expectEqualStrings("get_weather", one_call[0].name);
+    }
+
+    // 3. Mistral [TOOL_CALLS]...[ARGS] dialect.
+    {
+        const mistral_reply = "[TOOL_CALLS]get_weather[ARGS]{\"city\":\"Paris\",\"days\":2}";
+        const calls = (try qt.parseToolCallsFromContentAlloc(gpa, mistral_reply, tools_json, true)) orelse return error.TestUnexpectedResult;
+        defer qt.freeParsedToolCalls(gpa, calls);
+        try std.testing.expectEqual(@as(usize, 1), calls.len);
+        try std.testing.expectEqualStrings("get_weather", calls[0].name);
+    }
+
+    // 4. Gemma 4 call:name{...} dialect.
+    {
+        const gemma_reply = "<|tool_call>call:get_weather{city:<|\"|>Tokyo<|\"|>,days:5}<tool_call|>";
+        const calls = (try qt.parseToolCallsFromContentAlloc(gpa, gemma_reply, tools_json, true)) orelse return error.TestUnexpectedResult;
+        defer qt.freeParsedToolCalls(gpa, calls);
+        try std.testing.expectEqual(@as(usize, 1), calls.len);
+        try std.testing.expectEqualStrings("get_weather", calls[0].name);
+    }
+
+    // 5. Truncated call opener salvage + finish_reason length preservation.
+    {
+        const cut_reply = "<tool_call>\n{\"name\":\"get_weather\",\"arguments\":{\"city\":\"Lon";
+        const calls = (try qt.parseToolCallsFromContentAlloc(gpa, cut_reply, tools_json, true)) orelse return error.TestUnexpectedResult;
+        defer qt.freeParsedToolCalls(gpa, calls);
+        try std.testing.expectEqual(@as(usize, 1), calls.len);
+        try std.testing.expectEqualStrings("get_weather", calls[0].name);
+        try std.testing.expectEqualStrings("{}", calls[0].arguments);
+        try std.testing.expectEqualStrings("length", qt.toolCallFinishReason("length"));
+        try std.testing.expectEqualStrings("tool_calls", qt.toolCallFinishReason("stop"));
+    }
+
+    // 6. Streaming hold-back gate & forcedToolOpenerAlloc.
+    try std.testing.expect(!qt.streamShouldBufferForTools("Just plain prose."));
+    try std.testing.expect(qt.streamShouldBufferForTools("<tool"));
+    try std.testing.expect(qt.streamShouldBufferForTools("<tool_call>\n"));
+    try std.testing.expect(qt.streamShouldBufferForTools("[TOOL_CALLS]"));
+
+    const qwen_tpl = "{% if tools %}<tool_call>\n<function={{ fn.name }}></function>\n</tool_call>{% endif %}";
+    const opener_any = (try qt.forcedToolOpenerAlloc(gpa, qwen_tpl, .any)).?;
+    defer gpa.free(opener_any);
+    try std.testing.expectEqualStrings("<tool_call>\n<function", opener_any);
+    const opener_named = (try qt.forcedToolOpenerAlloc(gpa, qwen_tpl, .{ .name = "get_weather" })).?;
+    defer gpa.free(opener_named);
+    try std.testing.expectEqualStrings("<tool_call>\n<function=get_weather>\n", opener_named);
+    try std.testing.expect((try qt.forcedToolOpenerAlloc(gpa, "{{ messages[0].content }}", .any)) == null);
 }
 
 test "quicktok (#1619): DecodeStream.flush and decodeTokenRawBytesAlloc on ByteLevel and SentencePiece" {

@@ -3,6 +3,7 @@
 
 const std = @import("std");
 const qs = @import("quicksilver");
+const quickllm = @import("quickllm");
 const test_operands = @import("qs_test_operands");
 const common = @import("common.zig");
 const handleMissingDevice = common.handleMissingDevice;
@@ -59,7 +60,7 @@ test "native llm: feed-forward prefill and decode match direct dispatch" {
     var scratch = try case.stepScratch(256 * 1024);
     defer scratch.deinit();
     _ = try scratch.allocBytes(17);
-    // `qs.llm.Step` enforces dense tensors via `Step.check` (no op_contract), so Step inputs use `.packed_no_contract`.
+    // `quickllm.llm.Step` enforces dense tensors via `Step.check` (no op_contract), so Step inputs use `.packed_no_contract`.
     const step_pack: test_operands.LayoutSpec = .packed_no_contract;
 
     const d = try case.dims(.{ .H = 64, .I2 = 128 });
@@ -97,7 +98,7 @@ test "native llm: feed-forward prefill and decode match direct dispatch" {
         enc.end();
         _ = try cb.commitAndWait();
 
-        var step = try qs.llm.Step.begin(&ctx, &scratch);
+        var step = try quickllm.llm.Step.begin(&ctx, &scratch);
         defer step.deinit();
         const normalized = try step.rmsNorm(x.tensor, n.tensor, 1e-5);
         const gate_up = try step.linear(normalized, .{ .format = .bf16_nt, .weight = up.tensor }, .{});
@@ -188,7 +189,7 @@ test "native llm: feed-forward prefill and decode match direct dispatch" {
         try expected.expectBf16Floors(ref_out, out_floors, test_operands.BF16_1ULP_REL);
     }
     try std.testing.expectEqual(17, scratch.used());
-    var cancelled = try qs.llm.Step.begin(&ctx, &scratch);
+    var cancelled = try quickllm.llm.Step.begin(&ctx, &scratch);
     _ = try cancelled.add(n.tensor, n.tensor);
     cancelled.deinit();
     try std.testing.expectEqual(17, scratch.used());
@@ -212,7 +213,7 @@ test "native llm: append, cancel and attend over a bounded KV prefix" {
     const CAP: usize = @intCast(d.CAP);
     const D: usize = @intCast(d.D);
 
-    // `qs.llm.Step` enforces dense tensors via `Step.check` (no op_contract), so inputs use `.packed_no_contract`.
+    // `quickllm.llm.Step` enforces dense tensors via `Step.check` (no op_contract), so inputs use `.packed_no_contract`.
     const cache_k = try case.inout("cache_k", .bfloat16, &.{ d.B, d.HKV, d.CAP, d.D }, .{
         .layout = .packed_no_contract,
     });
@@ -275,7 +276,7 @@ test "native llm: append, cancel and attend over a bounded KV prefix" {
         k_view.shape[2] = @intCast(ref_len + S_new);
         v_view.shape[2] = @intCast(ref_len + S_new);
 
-        var step = try qs.llm.Step.begin(&ctx, &scratch);
+        var step = try quickllm.llm.Step.begin(&ctx, &scratch);
         defer step.deinit();
         const q = try step.rope(k_step.tensor, .{ .dims = @intCast(D), .offset = rope_off });
         const y = try step.attention(q, k_view, v_view, .{ .scale = attn_scale });
@@ -354,7 +355,7 @@ test "native llm: append, cancel and attend over a bounded KV prefix" {
     try cache_v.expectEqual(u16, ref_v);
 
     // Aliased K/V refusal on Step.attention must emit zero dispatches.
-    var step = try qs.llm.Step.begin(&ctx, &scratch);
+    var step = try quickllm.llm.Step.begin(&ctx, &scratch);
     defer step.deinit();
     var aliased_kv = cache_k.tensor;
     aliased_kv.shape[2] = @intCast(ref_len);
@@ -402,7 +403,7 @@ test "native llm: gather, cast, route and update caller-owned recurrent state" {
     const ref_state = try std.testing.allocator.dupe(f32, try state.logical(f32));
     defer std.testing.allocator.free(ref_state);
 
-    var step = try qs.llm.Step.begin(&ctx, &arena);
+    var step = try quickllm.llm.Step.begin(&ctx, &arena);
     defer step.deinit();
     const row = try step.gather(table.tensor, ids.tensor);
     const raw = try step.cast(row, .float32);
@@ -502,7 +503,7 @@ test "native llm: grouped projections preserve token-major route order" {
     const ids = try case.indices("ids", &.{ d.T, d.R }, .{ .lo = 0, .hi = d.E, .layout = step_pack });
     const weights = try case.input("weights", .float32, &.{ d.T, d.R }, .{ .layout = step_pack });
 
-    var step = try qs.llm.Step.begin(&ctx, &arena);
+    var step = try quickllm.llm.Step.begin(&ctx, &arena);
     defer step.deinit();
     const dense = try step.groupedLinear(x.tensor, .{ .format = .bf16_nt, .weight = w.tensor }, ids.tensor);
     const q4 = try step.groupedLinear(x.tensor, .{
@@ -645,7 +646,7 @@ test "native llm: per-token ropePositions matches CPU ref and static rope (BF16/
             .layout = .bshd,
         };
 
-        var step = try qs.llm.Step.begin(&ctx, &scratch);
+        var step = try quickllm.llm.Step.begin(&ctx, &scratch);
         defer step.deinit();
         const y_bf = try step.ropePositions(x_bf_bhsd.tensor, pos_t.tensor, cfg_bhsd);
         const y_f32 = try step.ropePositions(x_f32_bshd.tensor, pos_t.tensor, cfg_bshd);
@@ -733,7 +734,7 @@ test "native llm: per-token ropePositions matches CPU ref and static rope (BF16/
         .layout = step_pack,
         .map = .{ .literal = &[_]i32{ 5, 6, 7, 8, 9 } },
     });
-    var step = try qs.llm.Step.begin(&ctx, &scratch);
+    var step = try quickllm.llm.Step.begin(&ctx, &scratch);
     defer step.deinit();
     const ref_static = try step.rope(x_bf_bhsd.tensor, .{ .dims = dims, .offset = 5, .traditional = false, .base = base, .scale = 1.0 });
     const got_pos = try step.ropePositions(x_bf_bhsd.tensor, seq_pos.tensor, .{ .dims = dims, .traditional = false, .base = base, .scale = 1.0, .layout = .bhsd });
@@ -789,7 +790,7 @@ test "native llm: sliding-window and soft-capped dense attention match CPU ref (
 
     // Reject negative softcap, NaN softcap, and non-causal sliding window with SQ > 1 before dispatching.
     {
-        var bad = try qs.llm.Step.begin(&ctx, &scratch);
+        var bad = try quickllm.llm.Step.begin(&ctx, &scratch);
         defer bad.deinit();
         try std.testing.expectError(error.InvalidShape, bad.attention(q.tensor, k_view, v_view, .{ .scale = scale, .softcap = -1.0 }));
         try std.testing.expectError(error.InvalidShape, bad.attention(q.tensor, k_view, v_view, .{ .scale = scale, .softcap = std.math.nan(f32) }));
@@ -806,7 +807,7 @@ test "native llm: sliding-window and soft-capped dense attention match CPU ref (
     const ks_s = try cache_k.logical(u16);
     const vs_s = try cache_v.logical(u16);
     for (cases) |c| {
-        var step = try qs.llm.Step.begin(&ctx, &scratch);
+        var step = try quickllm.llm.Step.begin(&ctx, &scratch);
         defer step.deinit();
         const out = try step.attention(c.q_op.tensor, k_view, v_view, .{
             .scale = scale,
@@ -1319,7 +1320,7 @@ test "gpu: quickgroup-llm Slice 3 single-owner parity (ropePagedKvAppend, ropePo
         const attn1 = try case.output("attn1", .bfloat16, &.{ d.M, d.HQ, d.D }, .{ .layout = .packed_no_contract });
         const attn2 = try case.output("attn2", .bfloat16, &.{ d.M, d.HQ, d.D }, .{ .layout = .packed_no_contract });
 
-        const cfg_rk: qs.kv.RopeAppendConfig = .{
+        const cfg_rk: quickllm.kv_pool.RopeAppendConfig = .{
             .hq = @intCast(HQ),
             .rope_dims = 64,
             .rope_theta = 10000.0,
@@ -1344,12 +1345,12 @@ test "gpu: quickgroup-llm Slice 3 single-owner parity (ropePagedKvAppend, ropePo
                 .max_slots = 2,
                 .num_pages = num_pages,
                 .page_size = page_size,
-                .bytes_per_page = try qs.kv.KvPool.bytesPerPage(.{ .num_layers = 1, .num_kv_heads = @intCast(HKV), .head_dim = @intCast(D) }, page_size),
+                .bytes_per_page = try quickllm.kv_pool.KvPool.bytesPerPage(.{ .num_layers = 1, .num_kv_heads = @intCast(HKV), .head_dim = @intCast(D) }, page_size),
                 .state_kinds = .attention_only,
                 .enforce_owner_thread = true,
             });
             defer ledger.deinit();
-            var pool = try qs.kv.KvPool.init(alloc, &ctx, &ledger, .{
+            var pool = try quickllm.kv_pool.KvPool.init(alloc, &ctx, &ledger, .{
                 .num_layers = 1,
                 .num_kv_heads = @intCast(HKV),
                 .head_dim = @intCast(D),
@@ -1359,7 +1360,7 @@ test "gpu: quickgroup-llm Slice 3 single-owner parity (ropePagedKvAppend, ropePo
             // Seed all physical slots with known non-zero values so untouched-slot preservation is checked.
             {
                 const s_seed = try pool.open();
-                var st = try qs.llm.Step.begin(&ctx, &arena);
+                var st = try quickllm.llm.Step.begin(&ctx, &arena);
                 defer st.deinit();
                 const l = try st.bindKv(&pool, &.{.{ .seq = s_seed, .append = @intCast(total_slots), .tokens = &seed_toks }}, .{});
                 try st.pagedAppend(l, 0, k_seed.tensor, v_seed.tensor);
@@ -1372,7 +1373,7 @@ test "gpu: quickgroup-llm Slice 3 single-owner parity (ropePagedKvAppend, ropePo
             }
 
             const seq = try pool.open();
-            var step = try qs.llm.Step.begin(&ctx, &arena);
+            var step = try quickllm.llm.Step.begin(&ctx, &arena);
             defer step.deinit();
             const lease = try step.bindKv(&pool, &.{.{ .seq = seq, .append = @intCast(M), .tokens = &toks }}, .{});
             if (rep == 0) {
@@ -1530,7 +1531,7 @@ test "gpu: quickgroup-llm Slice 3 single-owner parity (ropePagedKvAppend, ropePo
         const attn1 = try case.output("attn1", .bfloat16, &.{ d.M, d.HQ, d.D }, .{ .layout = .packed_no_contract });
         const attn2 = try case.output("attn2", .bfloat16, &.{ d.M, d.HQ, d.D }, .{ .layout = .packed_no_contract });
 
-        const cfg_rk: qs.kv.RopeAppendConfig = .{
+        const cfg_rk: quickllm.kv_pool.RopeAppendConfig = .{
             .hq = @intCast(HQ),
             .rope_dims = @intCast(D),
             .rope_theta = 10000.0,
@@ -1551,12 +1552,12 @@ test "gpu: quickgroup-llm Slice 3 single-owner parity (ropePagedKvAppend, ropePo
                 .max_slots = 2,
                 .num_pages = num_pages,
                 .page_size = page_size,
-                .bytes_per_page = try qs.kv.KvPool.bytesPerPage(.{ .num_layers = 1, .num_kv_heads = @intCast(HKV), .head_dim = @intCast(D) }, page_size),
+                .bytes_per_page = try quickllm.kv_pool.KvPool.bytesPerPage(.{ .num_layers = 1, .num_kv_heads = @intCast(HKV), .head_dim = @intCast(D) }, page_size),
                 .state_kinds = .attention_only,
                 .enforce_owner_thread = true,
             });
             defer ledger.deinit();
-            var pool = try qs.kv.KvPool.init(alloc, &ctx, &ledger, .{
+            var pool = try quickllm.kv_pool.KvPool.init(alloc, &ctx, &ledger, .{
                 .num_layers = 1,
                 .num_kv_heads = @intCast(HKV),
                 .head_dim = @intCast(D),
@@ -1566,7 +1567,7 @@ test "gpu: quickgroup-llm Slice 3 single-owner parity (ropePagedKvAppend, ropePo
             // Seed all physical slots with known non-zero values so untouched-slot preservation is checked.
             {
                 const s_seed = try pool.open();
-                var st = try qs.llm.Step.begin(&ctx, &arena);
+                var st = try quickllm.llm.Step.begin(&ctx, &arena);
                 defer st.deinit();
                 const l = try st.bindKv(&pool, &.{.{ .seq = s_seed, .append = @intCast(total_slots), .tokens = &seed_toks }}, .{});
                 try st.pagedAppend(l, 0, k_seed.tensor, v_seed.tensor);
@@ -1579,7 +1580,7 @@ test "gpu: quickgroup-llm Slice 3 single-owner parity (ropePagedKvAppend, ropePo
             }
 
             const seq = try pool.open();
-            var step = try qs.llm.Step.begin(&ctx, &arena);
+            var step = try quickllm.llm.Step.begin(&ctx, &arena);
             defer step.deinit();
             const lease = try step.bindKv(&pool, &.{.{ .seq = seq, .append = @intCast(M), .tokens = &toks }}, .{});
             if (rep == 0) {
@@ -1936,12 +1937,12 @@ test "gpu: quickgroup-llm Slice 4 single-owner parity (rmsNormResidual, pagedGqa
             .max_slots = 4,
             .num_pages = @intCast(num_pages),
             .page_size = @intCast(page_size),
-            .bytes_per_page = try qs.kv.KvPool.bytesPerPage(.{ .num_layers = 1, .num_kv_heads = @intCast(HKV), .head_dim = @intCast(D) }, @intCast(page_size)),
+            .bytes_per_page = try quickllm.kv_pool.KvPool.bytesPerPage(.{ .num_layers = 1, .num_kv_heads = @intCast(HKV), .head_dim = @intCast(D) }, @intCast(page_size)),
             .state_kinds = .attention_only,
             .enforce_owner_thread = true,
         });
         defer ledger.deinit();
-        var pool = try qs.kv.KvPool.init(alloc, &ctx, &ledger, .{
+        var pool = try quickllm.kv_pool.KvPool.init(alloc, &ctx, &ledger, .{
             .num_layers = 1,
             .num_kv_heads = @intCast(HKV),
             .head_dim = @intCast(D),
@@ -1977,7 +1978,7 @@ test "gpu: quickgroup-llm Slice 4 single-owner parity (rmsNormResidual, pagedGqa
         const td1 = [_]i32{ 101, 102, 103, 104 };
         const td2 = [_]i32{ 105, 106, 107, 108 };
         {
-            var st = try qs.llm.Step.begin(&ctx, &arena);
+            var st = try quickllm.llm.Step.begin(&ctx, &arena);
             defer st.deinit();
             const l = try st.bindKv(&pool, &.{.{ .seq = seq0, .append = 4, .tokens = &t4a }}, .{});
             copySlots.go(l.view.slot_mapping, try k0_a.logical(u16), try v0_a.logical(u16), kc_ref, vc_ref, tok_stride);
@@ -1986,7 +1987,7 @@ test "gpu: quickgroup-llm Slice 4 single-owner parity (rmsNormResidual, pagedGqa
             _ = try st.wait();
         }
         {
-            var st = try qs.llm.Step.begin(&ctx, &arena);
+            var st = try quickllm.llm.Step.begin(&ctx, &arena);
             defer st.deinit();
             const l = try st.bindKv(&pool, &.{.{ .seq = seq_dum, .append = 4, .tokens = &td1 }}, .{});
             try st.pagedAppend(l, 0, k_dum.tensor, v_dum.tensor);
@@ -1994,7 +1995,7 @@ test "gpu: quickgroup-llm Slice 4 single-owner parity (rmsNormResidual, pagedGqa
             _ = try st.wait();
         }
         {
-            var st = try qs.llm.Step.begin(&ctx, &arena);
+            var st = try quickllm.llm.Step.begin(&ctx, &arena);
             defer st.deinit();
             const l = try st.bindKv(&pool, &.{.{ .seq = seq0, .append = 4, .tokens = &t4b }}, .{});
             copySlots.go(l.view.slot_mapping, try k0_b.logical(u16), try v0_b.logical(u16), kc_ref, vc_ref, tok_stride);
@@ -2003,7 +2004,7 @@ test "gpu: quickgroup-llm Slice 4 single-owner parity (rmsNormResidual, pagedGqa
             _ = try st.wait();
         }
         {
-            var st = try qs.llm.Step.begin(&ctx, &arena);
+            var st = try quickllm.llm.Step.begin(&ctx, &arena);
             defer st.deinit();
             const l = try st.bindKv(&pool, &.{.{ .seq = seq_dum, .append = 4, .tokens = &td2 }}, .{});
             try st.pagedAppend(l, 0, k_dum.tensor, v_dum.tensor);
@@ -2011,7 +2012,7 @@ test "gpu: quickgroup-llm Slice 4 single-owner parity (rmsNormResidual, pagedGqa
             _ = try st.wait();
         }
         {
-            var st = try qs.llm.Step.begin(&ctx, &arena);
+            var st = try quickllm.llm.Step.begin(&ctx, &arena);
             defer st.deinit();
             const l = try st.bindKv(&pool, &.{.{ .seq = seq0, .append = 2, .tokens = &t2c }}, .{});
             copySlots.go(l.view.slot_mapping, try k0_c.logical(u16), try v0_c.logical(u16), kc_ref, vc_ref, tok_stride);
@@ -2021,7 +2022,7 @@ test "gpu: quickgroup-llm Slice 4 single-owner parity (rmsNormResidual, pagedGqa
         }
         _ = try pool.end(seq_dum, 0, null);
 
-        const cfg_pa: qs.kv.PagedAttentionConfig = .{
+        const cfg_pa: quickllm.kv_pool.PagedAttentionConfig = .{
             .scale = 0.5,
             .is_causal = true,
             .window_size = 5,
@@ -2032,7 +2033,7 @@ test "gpu: quickgroup-llm Slice 4 single-owner parity (rmsNormResidual, pagedGqa
         var max_pages: usize = 0;
 
         for (0..2) |rep| {
-            var st = try qs.llm.Step.begin(&ctx, &arena);
+            var st = try quickllm.llm.Step.begin(&ctx, &arena);
             defer st.deinit();
             const l = try st.bindKv(&pool, &.{
                 .{ .seq = seq0, .append = 0 },
@@ -2283,12 +2284,12 @@ test "gpu: quickgroup-llm Slice 4 single-owner parity (rmsNormResidual, pagedGqa
             .max_slots = 4,
             .num_pages = @intCast(num_pages),
             .page_size = @intCast(page_size),
-            .bytes_per_page = try qs.kv.KvPool.bytesPerPage(.{ .num_layers = 1, .num_kv_heads = @intCast(HKV), .head_dim = @intCast(D) }, @intCast(page_size)),
+            .bytes_per_page = try quickllm.kv_pool.KvPool.bytesPerPage(.{ .num_layers = 1, .num_kv_heads = @intCast(HKV), .head_dim = @intCast(D) }, @intCast(page_size)),
             .state_kinds = .attention_only,
             .enforce_owner_thread = true,
         });
         defer ledger.deinit();
-        var pool = try qs.kv.KvPool.init(alloc, &ctx, &ledger, .{
+        var pool = try quickllm.kv_pool.KvPool.init(alloc, &ctx, &ledger, .{
             .num_layers = 1,
             .num_kv_heads = @intCast(HKV),
             .head_dim = @intCast(D),
@@ -2324,7 +2325,7 @@ test "gpu: quickgroup-llm Slice 4 single-owner parity (rmsNormResidual, pagedGqa
             const k_sub = offsetContiguousView(k_all.tensor, cursor * tok_stride * 2, &.{ @intCast(ch.count), d.HKV, d.D });
             const v_sub = offsetContiguousView(v_all.tensor, cursor * tok_stride * 2, &.{ @intCast(ch.count), d.HKV, d.D });
 
-            var st = try qs.llm.Step.begin(&ctx, &arena);
+            var st = try quickllm.llm.Step.begin(&ctx, &arena);
             defer st.deinit();
             const l = try st.bindKv(&pool, &.{.{ .seq = seqs[ch.seq_idx], .append = @intCast(ch.count), .tokens = toks_buf[0..ch.count] }}, .{});
             for (l.view.slot_mapping, 0..) |sl_i, ti| {
@@ -2344,7 +2345,7 @@ test "gpu: quickgroup-llm Slice 4 single-owner parity (rmsNormResidual, pagedGqa
         var sl_saved: [B]i32 = undefined;
         var max_pages: usize = 0;
         {
-            var st = try qs.llm.Step.begin(&ctx, &arena);
+            var st = try quickllm.llm.Step.begin(&ctx, &arena);
             defer st.deinit();
             const l = try st.bindKv(&pool, &.{
                 .{ .seq = seqs[0], .append = 0 },
@@ -2513,7 +2514,7 @@ test "gpu: llm Layer 1 explicit fusion and Layer 2 step-recording auto-fusion bi
             for ([_]?qs.Tensor{ w, null }) |maybe_w| {
                 // Ground truth: UNFUSED `Step.begin` (`add`, then `rmsNorm`).
                 {
-                    var sa = try qs.llm.Step.begin(&ctx, &arena_unfused);
+                    var sa = try quickllm.llm.Step.begin(&ctx, &arena_unfused);
                     defer sa.deinit();
                     const s = try sa.add(x, r);
                     const n = try sa.rmsNorm(s, maybe_w, 1e-6);
@@ -2527,7 +2528,7 @@ test "gpu: llm Layer 1 explicit fusion and Layer 2 step-recording auto-fusion bi
 
                 // Layer 2 `beginFused` (`add -> rmsNorm` auto-fused): MUST match unfused 0-ULP bit-for-bit.
                 {
-                    var sb = try qs.llm.Step.beginFused(&ctx, &arena_fused);
+                    var sb = try quickllm.llm.Step.beginFused(&ctx, &arena_fused);
                     defer sb.deinit();
                     const s = try sb.add(x, r);
                     const n = try sb.rmsNorm(s, maybe_w, 1e-6);
@@ -2543,7 +2544,7 @@ test "gpu: llm Layer 1 explicit fusion and Layer 2 step-recording auto-fusion bi
 
                 // Layer 1 explicit `Step.map([add, rms_norm])`: MUST match unfused 0-ULP bit-for-bit.
                 {
-                    var sm = try qs.llm.Step.begin(&ctx, &arena_map);
+                    var sm = try quickllm.llm.Step.begin(&ctx, &arena_map);
                     defer sm.deinit();
                     const n = try sm.map(x, &.{ .{ .add = r }, .{ .rms_norm = .{ .weight = maybe_w, .eps = 1e-6 } } });
                     try sm.submit();
@@ -2639,7 +2640,7 @@ test "gpu: llm Layer 1 explicit fusion and Layer 2 step-recording auto-fusion bi
         defer std.testing.allocator.free(ref_norm);
 
         {
-            var sa = try qs.llm.Step.begin(&ctx, &arena_unfused);
+            var sa = try quickllm.llm.Step.begin(&ctx, &arena_unfused);
             defer sa.deinit();
             const s = try sa.add(x.tensor, r.tensor);
             const n = try sa.rmsNorm(s, w.tensor, 1e-6);
@@ -2649,7 +2650,7 @@ test "gpu: llm Layer 1 explicit fusion and Layer 2 step-recording auto-fusion bi
             @memcpy(ref_norm, n.hostSlice(u16).?);
         }
         {
-            var sb = try qs.llm.Step.beginFused(&ctx, &arena_fused);
+            var sb = try quickllm.llm.Step.beginFused(&ctx, &arena_fused);
             defer sb.deinit();
             const s = try sb.add(x.tensor, r.tensor);
             const n = try sb.rmsNorm(s, w.tensor, 1e-6);
@@ -2667,7 +2668,7 @@ test "gpu: llm Layer 1 explicit fusion and Layer 2 step-recording auto-fusion bi
             }
         }
         {
-            var sm = try qs.llm.Step.begin(&ctx, &arena_map);
+            var sm = try quickllm.llm.Step.begin(&ctx, &arena_map);
             defer sm.deinit();
             const n = try sm.map(x.tensor, &.{ .{ .add = r.tensor }, .{ .rms_norm = .{ .weight = w.tensor, .eps = 1e-6 } } });
             try sm.submit();
@@ -2747,12 +2748,12 @@ test "gpu: #1123 qs_llm_rope_paged_kv_bf16 exact 0-ULP parity vs f64 llm_ref" {
             .max_slots = 2,
             .num_pages = num_pages,
             .page_size = page_size,
-            .bytes_per_page = try qs.kv.KvPool.bytesPerPage(.{ .num_layers = 1, .num_kv_heads = @intCast(HKV), .head_dim = @intCast(D) }, page_size),
+            .bytes_per_page = try quickllm.kv_pool.KvPool.bytesPerPage(.{ .num_layers = 1, .num_kv_heads = @intCast(HKV), .head_dim = @intCast(D) }, page_size),
             .state_kinds = .attention_only,
             .enforce_owner_thread = true,
         });
         defer ledger.deinit();
-        var pool = try qs.kv.KvPool.init(alloc, &ctx, &ledger, .{
+        var pool = try quickllm.kv_pool.KvPool.init(alloc, &ctx, &ledger, .{
             .num_layers = 1,
             .num_kv_heads = @intCast(HKV),
             .head_dim = @intCast(D),
@@ -2764,7 +2765,7 @@ test "gpu: #1123 qs_llm_rope_paged_kv_bf16 exact 0-ULP parity vs f64 llm_ref" {
             const s_seed = try pool.open();
             var seed_toks: [16]i32 = undefined;
             for (&seed_toks, 0..) |*t, i| t.* = @intCast(500 + i);
-            var st = try qs.llm.Step.begin(&ctx, &arena);
+            var st = try quickllm.llm.Step.begin(&ctx, &arena);
             defer st.deinit();
             const l = try st.bindKv(&pool, &.{.{ .seq = s_seed, .append = @intCast(total_slots), .tokens = &seed_toks }}, .{});
             try st.pagedAppend(l, 0, seed_k.tensor, seed_v.tensor);
@@ -2779,7 +2780,7 @@ test "gpu: #1123 qs_llm_rope_paged_kv_bf16 exact 0-ULP parity vs f64 llm_ref" {
         var sl_vals: [1]i32 = undefined;
 
         {
-            var step = try qs.llm.Step.begin(&ctx, &arena);
+            var step = try quickllm.llm.Step.begin(&ctx, &arena);
             defer step.deinit();
             const lease = try step.bindKv(&pool, &.{.{ .seq = seq, .append = @intCast(M), .tokens = &toks }}, .{});
             @memcpy(&slot_vals, lease.view.slot_mapping);
@@ -2998,13 +2999,13 @@ test "gpu: #225 Lane A KvPool ropePagedAppend + pagedAppend + pagedAttention par
         .max_slots = 4,
         .num_pages = NUM_PAGES,
         .page_size = PAGE_SIZE,
-        .bytes_per_page = try qs.kv.KvPool.bytesPerPage(.{ .num_layers = 1, .num_kv_heads = HKV, .head_dim = D }, PAGE_SIZE),
+        .bytes_per_page = try quickllm.kv_pool.KvPool.bytesPerPage(.{ .num_layers = 1, .num_kv_heads = HKV, .head_dim = D }, PAGE_SIZE),
         .state_kinds = .attention_only,
         .enforce_owner_thread = true,
     });
     defer ledger.deinit();
 
-    var pool = try qs.kv.KvPool.init(alloc, &ctx, &ledger, .{
+    var pool = try quickllm.kv_pool.KvPool.init(alloc, &ctx, &ledger, .{
         .num_layers = 1,
         .num_kv_heads = HKV,
         .head_dim = D,
@@ -3027,7 +3028,7 @@ test "gpu: #225 Lane A KvPool ropePagedAppend + pagedAppend + pagedAttention par
         const s_seed = try pool.open();
         var seed_toks: [TOTAL_SLOTS]i32 = undefined;
         for (&seed_toks, 0..) |*t, i| t.* = @intCast(900 + i);
-        var st = try qs.llm.Step.begin(&ctx, &arena);
+        var st = try quickllm.llm.Step.begin(&ctx, &arena);
         defer st.deinit();
         const l = try st.bindKv(&pool, &.{.{ .seq = s_seed, .append = @intCast(TOTAL_SLOTS), .tokens = &seed_toks }}, .{});
         try st.pagedAppend(l, 0, seed_k_op.tensor, seed_v_op.tensor);
@@ -3048,7 +3049,7 @@ test "gpu: #225 Lane A KvPool ropePagedAppend + pagedAppend + pagedAttention par
     var bt_saved: [B * 2]i32 = undefined;
     var sl_saved: [B]i32 = undefined;
 
-    const rope_cfg: qs.kv.RopeAppendConfig = .{
+    const rope_cfg: quickllm.kv_pool.RopeAppendConfig = .{
         .hq = HQ,
         .rope_dims = 32,
         .rope_theta = 10000.0,
@@ -3059,7 +3060,7 @@ test "gpu: #225 Lane A KvPool ropePagedAppend + pagedAppend + pagedAttention par
 
     // Prefill step
     {
-        var step = try qs.llm.Step.begin(&ctx, &arena);
+        var step = try quickllm.llm.Step.begin(&ctx, &arena);
         defer step.deinit();
         const lease = try step.bindKv(&pool, &.{
             .{ .seq = seq0, .append = S_PFX, .tokens = &t_pfx0 },
@@ -3077,7 +3078,7 @@ test "gpu: #225 Lane A KvPool ropePagedAppend + pagedAppend + pagedAttention par
     const v_dec_cache = try case.output("v_dec_cache", .bfloat16, &.{ @intCast(TOTAL_SLOTS), @intCast(HKV), @intCast(D) }, .{ .layout = .packed_no_contract });
     const o_dec_out = try case.output("o_dec_out", .bfloat16, &.{ @intCast(B), @intCast(S_DEC), @intCast(HQ), @intCast(D) }, .{ .layout = .packed_no_contract });
     {
-        var step = try qs.llm.Step.begin(&ctx, &arena);
+        var step = try quickllm.llm.Step.begin(&ctx, &arena);
         defer step.deinit();
         const lease = try step.bindKv(&pool, &.{
             .{ .seq = seq0, .append = S_DEC, .tokens = &t_dec0 },
@@ -3168,7 +3169,7 @@ test "gpu: #225 Lane A KvPool ropePagedAppend + pagedAppend + pagedAttention par
         const tok_stride = @as(usize, HKV) * @as(usize, D);
 
         {
-            var step = try qs.llm.Step.begin(&ctx, &arena);
+            var step = try quickllm.llm.Step.begin(&ctx, &arena);
             defer step.deinit();
             const lease = try step.bindKv(&pool, &.{
                 .{ .seq = sa, .append = S_PFX, .tokens = &t_pfx0 },
@@ -3186,7 +3187,7 @@ test "gpu: #225 Lane A KvPool ropePagedAppend + pagedAppend + pagedAttention par
             _ = try step.wait();
         }
         {
-            var step = try qs.llm.Step.begin(&ctx, &arena);
+            var step = try quickllm.llm.Step.begin(&ctx, &arena);
             defer step.deinit();
             const lease = try step.bindKv(&pool, &.{
                 .{ .seq = sa, .append = S_DEC, .tokens = &t_dec0 },
@@ -3314,13 +3315,13 @@ test "gpu: #225 Lane A KvPool GPU copy-on-write bit-exact across layers and shar
             .max_slots = 4,
             .num_pages = NUM_PAGES,
             .page_size = PAGE_SIZE,
-            .bytes_per_page = try qs.kv.KvPool.bytesPerPage(.{ .num_layers = LAYERS, .num_kv_heads = HKV, .head_dim = D }, PAGE_SIZE),
+            .bytes_per_page = try quickllm.kv_pool.KvPool.bytesPerPage(.{ .num_layers = LAYERS, .num_kv_heads = HKV, .head_dim = D }, PAGE_SIZE),
             .state_kinds = .attention_only,
             .enforce_owner_thread = true,
         });
         defer led.deinit();
 
-        var pool = try qs.kv.KvPool.init(alloc, &ctx, &led, .{
+        var pool = try quickllm.kv_pool.KvPool.init(alloc, &ctx, &led, .{
             .num_layers = LAYERS,
             .num_kv_heads = HKV,
             .head_dim = D,
@@ -3335,7 +3336,7 @@ test "gpu: #225 Lane A KvPool GPU copy-on-write bit-exact across layers and shar
         // Pre-dirty free pages with poison values so any skipped CoW copy reads stale K/V data rather than zeros.
         {
             const sp = try pool.open();
-            var st = try qs.llm.Step.begin(&ctx, &arena);
+            var st = try quickllm.llm.Step.begin(&ctx, &arena);
             defer st.deinit();
             const l = try st.bindKv(&pool, &.{.{ .seq = sp, .append = 8, .tokens = &toks_p }}, .{});
             for (0..LAYERS) |li| try st.pagedAppend(l, @intCast(li), k_poison[li].tensor, v_poison[li].tensor);
@@ -3348,7 +3349,7 @@ test "gpu: #225 Lane A KvPool GPU copy-on-write bit-exact across layers and shar
         const seq_a = try pool.open();
         const seq_ref = try pool.open();
         {
-            var st = try qs.llm.Step.begin(&ctx, &arena);
+            var st = try quickllm.llm.Step.begin(&ctx, &arena);
             defer st.deinit();
             const l = try st.bindKv(&pool, &.{.{ .seq = seq_a, .append = 8, .tokens = &toks_a }}, .{});
             for (0..LAYERS) |li| try st.pagedAppend(l, @intCast(li), k_a[li].tensor, v_a[li].tensor);
@@ -3356,7 +3357,7 @@ test "gpu: #225 Lane A KvPool GPU copy-on-write bit-exact across layers and shar
             _ = try st.wait();
         }
         {
-            var st = try qs.llm.Step.begin(&ctx, &arena);
+            var st = try quickllm.llm.Step.begin(&ctx, &arena);
             defer st.deinit();
             const l = try st.bindKv(&pool, &.{.{ .seq = seq_ref, .append = 8, .tokens = &toks_b_full }}, .{});
             for (0..LAYERS) |li| try st.pagedAppend(l, @intCast(li), k_b_full[li].tensor, v_b_full[li].tensor);
@@ -3364,7 +3365,7 @@ test "gpu: #225 Lane A KvPool GPU copy-on-write bit-exact across layers and shar
             _ = try st.wait();
         }
         {
-            var st = try qs.llm.Step.begin(&ctx, &arena);
+            var st = try quickllm.llm.Step.begin(&ctx, &arena);
             defer st.deinit();
             const l = try st.bindKv(&pool, &.{
                 .{ .seq = seq_a, .append = 0 },
@@ -3391,7 +3392,7 @@ test "gpu: #225 Lane A KvPool GPU copy-on-write bit-exact across layers and shar
         // Dirty the next free page that CoW will allocate so skipped CoW is guaranteed to read poison.
         {
             const sp2 = try pool.open();
-            var st = try qs.llm.Step.begin(&ctx, &arena);
+            var st = try quickllm.llm.Step.begin(&ctx, &arena);
             defer st.deinit();
             const l = try st.bindKv(&pool, &.{.{ .seq = sp2, .append = 8, .tokens = &toks_p }}, .{});
             for (0..LAYERS) |li| try st.pagedAppend(l, @intCast(li), k_poison[li].tensor, v_poison[li].tensor);
@@ -3406,7 +3407,7 @@ test "gpu: #225 Lane A KvPool GPU copy-on-write bit-exact across layers and shar
         _ = try pool.rewind(seq_b, 4);
 
         {
-            var st = try qs.llm.Step.begin(&ctx, &arena);
+            var st = try quickllm.llm.Step.begin(&ctx, &arena);
             defer st.deinit();
             const l = try st.bindKv(&pool, &.{.{ .seq = seq_b, .append = 4, .tokens = &toks_b_suf }}, .{});
             try std.testing.expectEqual(@as(usize, 1), l.view.cow_copies.len);
@@ -3421,7 +3422,7 @@ test "gpu: #225 Lane A KvPool GPU copy-on-write bit-exact across layers and shar
         try std.testing.expectEqual(@as(u32, 8), try pool.attachPrefix(seq_c, &.{shared_pid}, &toks_a));
 
         {
-            var st = try qs.llm.Step.begin(&ctx, &arena);
+            var st = try quickllm.llm.Step.begin(&ctx, &arena);
             defer st.deinit();
             const l = try st.bindKv(&pool, &.{
                 .{ .seq = seq_c, .append = 0 },
@@ -3550,14 +3551,14 @@ test "gpu: #225 Lane A KvPool contiguous_mode bit-exact vs ops.kvAppendPairBf16 
         .max_slots = @intCast(B),
         .num_pages = @intCast(B),
         .page_size = CAP,
-        .bytes_per_page = try qs.kv.KvPool.bytesPerPage(.{ .num_layers = 1, .num_kv_heads = HKV, .head_dim = D }, CAP),
+        .bytes_per_page = try quickllm.kv_pool.KvPool.bytesPerPage(.{ .num_layers = 1, .num_kv_heads = HKV, .head_dim = D }, CAP),
         .state_kinds = .attention_only,
         .contiguous_mode = true,
         .enforce_owner_thread = true,
     });
     defer led.deinit();
 
-    var pool = try qs.kv.KvPool.init(alloc, &ctx, &led, .{
+    var pool = try quickllm.kv_pool.KvPool.init(alloc, &ctx, &led, .{
         .num_layers = 1,
         .num_kv_heads = HKV,
         .head_dim = D,
@@ -3578,7 +3579,7 @@ test "gpu: #225 Lane A KvPool contiguous_mode bit-exact vs ops.kvAppendPairBf16 
 
     // Step 1: prefill 12 tokens per sequence
     {
-        var st = try qs.llm.Step.begin(&ctx, &arena);
+        var st = try quickllm.llm.Step.begin(&ctx, &arena);
         defer st.deinit();
         const l = try st.bindKv(&pool, &.{
             .{ .seq = s0, .append = S_PFX, .tokens = &t_pfx0 },
@@ -3594,7 +3595,7 @@ test "gpu: #225 Lane A KvPool contiguous_mode bit-exact vs ops.kvAppendPairBf16 
     const out_bshd = try alloc.alloc(u16, B * S_DEC * HQ * D);
     defer alloc.free(out_bshd);
     {
-        var st = try qs.llm.Step.begin(&ctx, &arena);
+        var st = try quickllm.llm.Step.begin(&ctx, &arena);
         defer st.deinit();
         const l = try st.bindKv(&pool, &.{
             .{ .seq = s0, .append = S_DEC, .tokens = &t_dec0 },
@@ -3610,7 +3611,7 @@ test "gpu: #225 Lane A KvPool contiguous_mode bit-exact vs ops.kvAppendPairBf16 
 
     // Contiguous capacity guard: appending past CAP (16 + 17 = 33 > 32) refuses SequenceTooLong.
     {
-        var st = try qs.llm.Step.begin(&ctx, &arena);
+        var st = try quickllm.llm.Step.begin(&ctx, &arena);
         defer st.deinit();
         const too_many: [17]i32 = @splat(1);
         try std.testing.expectError(
@@ -3638,7 +3639,7 @@ test "gpu: #225 kv kernel bounds guards (negative/OOB slot_mapping skip and nega
         return handleMissingDevice(err);
     };
     defer ctx.deinit();
-    try qs.kv.KvPool.verifyKernelBoundsGuardsOnGpuForTest(&ctx, alloc);
+    try quickllm.kv_pool.KvPool.verifyKernelBoundsGuardsOnGpuForTest(&ctx, alloc);
 }
 
 test "gpu: #225 Lane B KvPool.replay (full batch, padded B/S inert rows, live GPU CoW, and compactGraphArena)" {
@@ -3662,10 +3663,10 @@ test "gpu: #225 Lane B KvPool.replay (full batch, padded B/S inert rows, live GP
     const CAP_S: u32 = 2;
     const CAP_MAX_PAGES: u32 = 4;
     const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(D)));
-    const rcfg: qs.kv.RopeAppendConfig = .{ .hq = HQ, .rope_dims = rope_dims, .rope_theta = 10000.0, .eps = 1e-6 };
-    const acfg: qs.kv.PagedAttentionConfig = .{ .scale = scale, .is_causal = true };
+    const rcfg: quickllm.kv_pool.RopeAppendConfig = .{ .hq = HQ, .rope_dims = rope_dims, .rope_theta = 10000.0, .eps = 1e-6 };
+    const acfg: quickllm.kv_pool.PagedAttentionConfig = .{ .scale = scale, .is_causal = true };
 
-    const bpp = try qs.kv.KvPool.bytesPerPage(.{ .num_layers = 1, .num_kv_heads = HKV, .head_dim = D }, page_size);
+    const bpp = try quickllm.kv_pool.KvPool.bytesPerPage(.{ .num_layers = 1, .num_kv_heads = HKV, .head_dim = D }, page_size);
     var led = try qs.kv.Ledger.init(alloc, .{
         .max_slots = 4,
         .num_pages = num_pages,
@@ -3675,7 +3676,7 @@ test "gpu: #225 Lane B KvPool.replay (full batch, padded B/S inert rows, live GP
         .enforce_owner_thread = true,
     });
     defer led.deinit();
-    var pool = try qs.kv.KvPool.init(alloc, &ctx, &led, .{
+    var pool = try quickllm.kv_pool.KvPool.init(alloc, &ctx, &led, .{
         .num_layers = 1,
         .num_kv_heads = HKV,
         .head_dim = D,
@@ -3704,7 +3705,7 @@ test "gpu: #225 Lane B KvPool.replay (full batch, padded B/S inert rows, live GP
     var q_rot_size: usize = 0;
     var o_cap_size: usize = 0;
     {
-        var cap_step = try qs.llm.Step.beginCapture(&ctx, &cap_arena, &graph);
+        var cap_step = try quickllm.llm.Step.beginCapture(&ctx, &cap_arena, &graph);
         defer cap_step.deinit();
         const cap_lease = try cap_step.bindKvForCapture(&pool, .{
             .batch_size = CAP_B,
@@ -3738,7 +3739,7 @@ test "gpu: #225 Lane B KvPool.replay (full batch, padded B/S inert rows, live GP
     const k_seed = try case.input("k_seed", .bfloat16, &.{ 8, HKV, D }, .{ .layout = .packed_no_contract });
     const v_seed = try case.input("v_seed", .bfloat16, &.{ 8, HKV, D }, .{ .layout = .packed_no_contract });
     {
-        var st = try qs.llm.Step.begin(&ctx, &live_arena);
+        var st = try quickllm.llm.Step.begin(&ctx, &live_arena);
         defer st.deinit();
         const l = try st.bindKv(&pool, &.{
             .{ .seq = seq0, .append = 3, .tokens = &.{ 101, 102, 103 } },
@@ -3767,7 +3768,7 @@ test "gpu: #225 Lane B KvPool.replay (full batch, padded B/S inert rows, live GP
     var r1_bt: [CAP_B * CAP_MAX_PAGES]i32 = undefined;
     var r1_sl: [CAP_B]i32 = undefined;
     {
-        var st = try qs.llm.Step.begin(&ctx, &live_arena);
+        var st = try quickllm.llm.Step.begin(&ctx, &live_arena);
         defer st.deinit();
         if (exec_arena.ownerHold()) |own| try st.addGraphHold(own);
         try pool.replay(&st, &graph, &.{
@@ -3831,7 +3832,7 @@ test "gpu: #225 Lane B KvPool.replay (full batch, padded B/S inert rows, live GP
     var r2_bt = [_]i32{ -1, -1, -1, -1, -1, -1, -1, -1 };
     var r2_sl = [_]i32{ 0, 0 };
     {
-        var st = try qs.llm.Step.begin(&ctx, &live_arena);
+        var st = try quickllm.llm.Step.begin(&ctx, &live_arena);
         defer st.deinit();
         if (exec_arena.ownerHold()) |own| try st.addGraphHold(own);
         try pool.replay(&st, &graph, &.{
@@ -3909,7 +3910,7 @@ test "gpu: #225 Lane B KvPool.replay (full batch, padded B/S inert rows, live GP
     const pos3 = try case.input("pos3", .int32, &.{CAP_S}, .{ .layout = .packed_no_contract, .set = .{ .literal_i32 = &.{ 2, 0 } } });
     var cow_dst_page: u32 = 0;
     {
-        var st = try qs.llm.Step.begin(&ctx, &live_arena);
+        var st = try quickllm.llm.Step.begin(&ctx, &live_arena);
         defer st.deinit();
         if (exec_arena.ownerHold()) |own| try st.addGraphHold(own);
         try pool.replay(&st, &graph, &.{
@@ -3943,10 +3944,10 @@ test "gpu: Step.linear KGDAG prologue/epilogue dispatch (nax_bf16 & nax_int8) bi
     const nax_bf16 = @import("quickgroup_nax_bf16");
     const nax_int8 = @import("quickgroup_nax_int8");
 
-    // 0. Bind every row of `qs.llm.KGDAG_LINEAR_KERNELS` (all 13 reachable rows) directly to the
+    // 0. Bind every row of `quickllm.llm.KGDAG_LINEAR_KERNELS` (all 13 reachable rows) directly to the
     //    owning kernel groups' `planDispatch` / `planGemvDispatch` tile geometry (B2c).
-    try std.testing.expectEqual(@as(usize, 13), qs.llm.KGDAG_LINEAR_KERNELS.len);
-    for (qs.llm.KGDAG_LINEAR_KERNELS) |row| {
+    try std.testing.expectEqual(@as(usize, 13), quickllm.llm.KGDAG_LINEAR_KERNELS.len);
+    for (quickllm.llm.KGDAG_LINEAR_KERNELS) |row| {
         switch (row.group) {
             .nax_bf16 => {
                 const core: nax_bf16.dispatch.CoreKind = if (row.narrow) .narrow_bm16 else .matmul_bm64;
@@ -4030,15 +4031,15 @@ test "gpu: Step.linear KGDAG prologue/epilogue dispatch (nax_bf16 & nax_int8) bi
     const w_h4_p = try case.input("w_h4_p", .uint8, &.{ d.N, d.KH }, .{ .layout = pack });
     const w_h4_m = try case.input("w_h4_m", .uint64, &.{ d.N, NB }, .{ .layout = pack });
 
-    const w_nt_desc: qs.llm.Weight = .{ .format = .bf16_nt, .weight = w_nt.tensor };
-    const w_nn_desc: qs.llm.Weight = .{ .format = .bf16_nn, .weight = w_nn.tensor };
-    const w_q4_desc: qs.llm.Weight = .{ .format = .q4_g64_affine, .weight = q4_c.tensor, .scales = q4_s.tensor, .biases = q4_b.tensor };
-    const w_i8_desc: qs.llm.Weight = .{ .format = .int8_b256f, .weight = w_i8_q.tensor, .scales = w_i8_s.tensor };
-    const w_h4_desc: qs.llm.Weight = .{ .format = .hint4l_g16_h256, .weight = w_h4_p.tensor, .mscales = w_h4_m.tensor, .scales = w_i8_s.tensor };
+    const w_nt_desc: quickllm.llm.Weight = .{ .format = .bf16_nt, .weight = w_nt.tensor };
+    const w_nn_desc: quickllm.llm.Weight = .{ .format = .bf16_nn, .weight = w_nn.tensor };
+    const w_q4_desc: quickllm.llm.Weight = .{ .format = .q4_g64_affine, .weight = q4_c.tensor, .scales = q4_s.tensor, .biases = q4_b.tensor };
+    const w_i8_desc: quickllm.llm.Weight = .{ .format = .int8_b256f, .weight = w_i8_q.tensor, .scales = w_i8_s.tensor };
+    const w_h4_desc: quickllm.llm.Weight = .{ .format = .hint4l_g16_h256, .weight = w_h4_p.tensor, .mscales = w_h4_m.tensor, .scales = w_i8_s.tensor };
 
     // On non-NAX hosts (or QS_TEST_HIDE_NAX=1), fused KGDAG linear MUST fail closed with 0 dispatches & 0 scratch used.
     if (!ctx.dev.info.supportsNax()) {
-        var st = try qs.llm.Step.begin(&ctx, &scratch);
+        var st = try quickllm.llm.Step.begin(&ctx, &scratch);
         defer st.deinit();
         const used0 = scratch.used();
         try std.testing.expectError(qs.Error.UnsupportedOperation, st.linear(x_sm.tensor, w_nt_desc, .{ .epilogue = .{ .residual_add = res_sm.tensor } }));
@@ -4051,7 +4052,7 @@ test "gpu: Step.linear KGDAG prologue/epilogue dispatch (nax_bf16 & nax_int8) bi
 
     // 1. Fail-closed refusals on live NAX GPU: 0 dispatches, 0 scratch bytes consumed.
     {
-        var st = try qs.llm.Step.begin(&ctx, &scratch);
+        var st = try quickllm.llm.Step.begin(&ctx, &scratch);
         defer st.deinit();
         const used0 = scratch.used();
         try std.testing.expectError(qs.Error.UnsupportedOperation, st.linear(x_sm.tensor, w_nt_desc, .{ .prologue = .{ .rms_norm = .{ .eps = 1e-5 } } }));
@@ -4100,11 +4101,11 @@ test "gpu: Step.linear KGDAG prologue/epilogue dispatch (nax_bf16 & nax_int8) bi
         _ = try cb.commitAndWait();
     }
 
-    // 3. Execute all 13 reachable KGDAG compositions through `qs.llm.Step.linear` and prove 0-ULP bit-exact parity
+    // 3. Execute all 13 reachable KGDAG compositions through `quickllm.llm.Step.linear` and prove 0-ULP bit-exact parity
     //    and zero runtime Metal JIT compiles (hits AOT precompiled `.metallib` entries).
     const precompiled_metallibs = @import("precompiled_metallibs");
     const rt_mark = ctx.dev.markRuntimeCompiles();
-    var st = try qs.llm.Step.begin(&ctx, &scratch);
+    var st = try quickllm.llm.Step.begin(&ctx, &scratch);
     defer st.deinit();
     const y_nt_res_sm = try st.linear(x_sm.tensor, w_nt_desc, .{ .epilogue = .{ .residual_add = res_sm.tensor } });
     const y_nt_res_bg = try st.linear(x_bg.tensor, w_nt_desc, .{ .epilogue = .{ .residual_add = res_bg.tensor } });
@@ -4148,7 +4149,7 @@ test "gpu: Step.linear KGDAG prologue/epilogue dispatch (nax_bf16 & nax_int8) bi
 
 test "gpu: minimal native LLM engine fixture — same source on generic vs tuned recipe produces identical logits and greedy tokens" {
     const alloc = std.testing.allocator;
-    const llm = qs.llm;
+    const llm = quickllm.llm;
 
     var ctx = qs.Context.init(alloc) catch |err| return handleMissingDevice(err);
     defer ctx.deinit();
@@ -4156,7 +4157,7 @@ test "gpu: minimal native LLM engine fixture — same source on generic vs tuned
     defer case.deinit();
     const pack: test_operands.LayoutSpec = .packed_no_contract;
 
-    // Tiny portable 2-layer dense transformer decoder written purely against `qs.llm` (zero backend branches).
+    // Tiny portable 2-layer dense transformer decoder written purely against `quickllm.llm` (zero backend branches).
     const Config = struct {
         vocab: i32 = 32,
         hidden: i32 = 64,
@@ -4194,7 +4195,7 @@ test "gpu: minimal native LLM engine fixture — same source on generic vs tuned
         final_norm: qs.Tensor,
         lm_head: llm.Weight,
         ledger: qs.kv.Ledger,
-        kv_pool: qs.kv.KvPool,
+        kv_pool: quickllm.kv_pool.KvPool,
         scratch: qs.Arena,
 
         fn requirements() [10]llm.Requirement {
@@ -4227,7 +4228,7 @@ test "gpu: minimal native LLM engine fixture — same source on generic vs tuned
             if (llm.preflight(c.dev.vt.kind, c.dev.defaultOrder(), &reqs) != null) {
                 return qs.Error.UnsupportedOperation;
             }
-            const bpp = try qs.kv.KvPool.bytesPerPage(.{
+            const bpp = try quickllm.kv_pool.KvPool.bytesPerPage(.{
                 .num_layers = cfg.layers,
                 .num_kv_heads = cfg.hkv,
                 .head_dim = cfg.head_dim,
@@ -4257,7 +4258,7 @@ test "gpu: minimal native LLM engine fixture — same source on generic vs tuned
         }
 
         fn bindPool(self: *@This(), a: std.mem.Allocator) !void {
-            self.kv_pool = try qs.kv.KvPool.init(a, self.ctx, &self.ledger, .{
+            self.kv_pool = try quickllm.kv_pool.KvPool.init(a, self.ctx, &self.ledger, .{
                 .num_layers = cfg.layers,
                 .num_kv_heads = cfg.hkv,
                 .head_dim = cfg.head_dim,

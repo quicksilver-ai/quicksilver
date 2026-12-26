@@ -28,9 +28,33 @@ pub const EXP_SMALL_EXP_COUNT: usize = EXP_SMALL_MAX_E - EXP_SMALL_MIN_E + 1; //
 pub const EXP_SMALL_DELTA_BYTES: usize = (2 * EXP_SMALL_EXP_COUNT * MANTISSA_COUNT) / 4;
 
 pub const CANONICAL_QNAN_BITS: u32 = 0x7FC0_0000;
+pub const NEG_QNAN_BITS: u32 = 0xFFC0_0000;
 pub const POS_INF_BITS: u32 = 0x7F80_0000;
 pub const NEG_INF_BITS: u32 = 0xFF80_0000;
 pub const POS_ONE_BITS: u32 = 0x3F80_0000;
+
+/// Exact IEEE-754 sum `k + f32(base_bits)` rounded toward `-Inf` (floor / RD) to `f32`.
+/// Matches RDNA `v_log_f32_e32`'s internal exponent-plus-mantissa addition (`k + log2(1.m)`),
+/// which truncates magnitude for `k > 0` and rounds toward `-Inf` for `k < 0`
+/// (`fe in [103..134]` for all normal `k != 0`, `base in [0, 1)`).
+pub fn logAddFloorF32(k: i32, base_bits: u32) u32 {
+    if (k == 0) return base_bits;
+    const base_f: f32 = @bitCast(base_bits);
+    const sum_d: f64 = @as(f64, @floatFromInt(k)) + @as(f64, @floatCast(base_f));
+    if (sum_d == 0.0) return 0x0000_0000;
+    const d_bits: u64 = @bitCast(sum_d);
+    const sign: u32 = @intCast(d_bits >> 63);
+    const de: i32 = @as(i32, @intCast((d_bits >> 52) & 0x7FF)) - 1023;
+    const fe: i32 = de + 127;
+    if (fe <= 0) return sign << 31;
+    if (fe >= 255) return (sign << 31) | POS_INF_BITS;
+    const frac_mask: u64 = (@as(u64, 1) << 29) - 1;
+    const rem: u64 = d_bits & frac_mask;
+    const fm: u32 = @intCast((d_bits & ((@as(u64, 1) << 52) - 1)) >> 29);
+    const mag: u32 = (@as(u32, @intCast(fe)) << 23) | fm;
+    const out_mag: u32 = if (sign == 1 and rem != 0) mag +% 1 else mag;
+    return (sign << 31) | out_mag;
+}
 
 pub const UnaryOp = enum(u8) {
     rcp = 0,
@@ -267,13 +291,22 @@ pub fn predict(
             return ieeeF64Ref(.exp, x_u32);
         },
         .log => {
+            // Under `.amdhsa_ieee_mode 0`:
+            // - NaNs (`e == 255, m != 0`) pass through verbatim.
+            // - `+Inf` -> `+Inf`; `-Inf` and negative normals (`sign == 1, e >= 1`) -> `-qNaN (0xFFC00000)`.
+            // - `+/-0` -> `-Inf`.
+            // - Positive normals (`sign == 0, e in 1..254`): `v_log_f32_e32` computes `k + log2(1.m)`
+            //   rounded toward `-Inf` (floor / RD) rather than RNE.
+            if (e == 255) {
+                if (m != 0) return x_u32;
+                return if (sign == 0) POS_INF_BITS else NEG_QNAN_BITS;
+            }
             if (x_u32 == 0x0000_0000 or x_u32 == 0x8000_0000) return NEG_INF_BITS;
-            if (sign == 1) return CANONICAL_QNAN_BITS;
-            if (e == 255) return if (m == 0) POS_INF_BITS else CANONICAL_QNAN_BITS;
-            if (lut.len == MANTISSA_COUNT and e >= 1 and e <= 254) {
-                const base_f: f32 = @bitCast(lut[m]);
-                const k_f: f32 = @floatFromInt(@as(i32, @intCast(e)) - 127);
-                return @bitCast(k_f + base_f);
+            if (sign == 1) return if (e == 0) NEG_INF_BITS else NEG_QNAN_BITS;
+            if (e == 0) return NEG_INF_BITS;
+            if (lut.len == MANTISSA_COUNT) {
+                const k: i32 = @as(i32, @intCast(e)) - 127;
+                return logAddFloorF32(k, lut[m]);
             }
             return ieeeF64Ref(.log, x_u32);
         },
@@ -556,6 +589,7 @@ pub const TableBuilder = struct {
     hasher: std.crypto.hash.sha2.Sha256 = std.crypto.hash.sha2.Sha256.init(.{}),
     next_expected_x: u64 = 0,
     exp_mismatches: [256]u64 = @splat(0),
+    exp_first_mm: [256]?SampleMismatch = @splat(null),
     patch_limit_hit: bool = false,
 
     // Active pending constant-run state (flushed when broken or on `finish`).
@@ -563,6 +597,12 @@ pub const TableBuilder = struct {
     pending_start: u32 = 0,
     pending_len: u32 = 0,
     pending_val: u32 = 0,
+
+    pub const SampleMismatch = struct {
+        x: u32,
+        got: u32,
+        pred: u32,
+    };
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -633,9 +673,12 @@ pub const TableBuilder = struct {
         }
     }
 
-    fn recordMismatch(self: *TableBuilder, x_u32: u32, got_u32: u32) !void {
+    fn recordMismatch(self: *TableBuilder, x_u32: u32, got_u32: u32, pred_u32: u32) !void {
         const e: usize = @intCast((x_u32 >> 23) & 0xFF);
         self.exp_mismatches[e] += 1;
+        if (self.exp_first_mm[e] == null) {
+            self.exp_first_mm[e] = .{ .x = x_u32, .got = got_u32, .pred = pred_u32 };
+        }
         if (self.patch_limit_hit) return;
 
         if (self.pending_active and
@@ -689,7 +732,7 @@ pub const TableBuilder = struct {
                         continue;
                     } else {
                         setTwoBit(self.small_delta, idx, 3);
-                        try self.recordMismatch(x_u32, got);
+                        try self.recordMismatch(x_u32, got, ref);
                         continue;
                     }
                 }
@@ -699,7 +742,7 @@ pub const TableBuilder = struct {
             if (got == pred) {
                 try self.flushPending();
             } else {
-                try self.recordMismatch(x_u32, got);
+                try self.recordMismatch(x_u32, got, pred);
             }
         }
         self.next_expected_x += outputs.len;
@@ -763,7 +806,7 @@ test "transcendental_table: roundtrip serialize/deserialize, selfVerify, run coa
         defer a.free(outputs);
         for (0..count) |i| {
             const x: u32 = @intCast(i);
-            var y = ieeeF64Ref(op, x);
+            var y = predict(op, &.{}, &.{}, x).?;
             // Plant a 10-element constant run and two 1-ULP single patches.
             if (i >= 100 and i < 110) {
                 y = 0x3F80_0007;
@@ -948,24 +991,37 @@ test "transcendental_table: full-domain LUT predict/lookup across exponent bands
         }
     }
 
-    // 3. `.log` LUT branch: plant 1-ULP quirk in `lut[m]` at e=127, verify `k_f + base_f`.
+    // 3. `.log` LUT branch: plant 1-ULP quirk in `lut[m]` at e=127, verify floor `logAddFloorF32(k, lut[m])`,
+    //    negative -> `-qNaN (0xFFC00000)`, NaN passthrough, and denorms -> `-Inf`.
     {
         const lut = try a.alloc(u32, MANTISSA_COUNT);
         defer a.free(lut);
         @memset(lut, 0);
         for (sampled_mants) |m| {
-            // Pick non-zero mantissa so `base_f` is non-zero and quirk survives small integer adds.
             lut[m] = ieeeF64Ref(.log, 0x3F80_0000 | m) ^ 1;
         }
         for ([_]u32{ 1, 50, 126, 127, 128, 200, 254 }) |e| {
-            const k_f: f32 = @floatFromInt(@as(i32, @intCast(e)) - 127);
+            const k: i32 = @as(i32, @intCast(e)) - 127;
             for (sampled_mants) |m| {
                 const x: u32 = (e << 23) | m;
-                const base_f: f32 = @bitCast(lut[m]);
-                const want: u32 = @bitCast(k_f + base_f);
+                const want: u32 = logAddFloorF32(k, lut[m]);
                 try std.testing.expectEqual(@as(?u32, want), predict(.log, lut, &.{}, x));
             }
         }
+        // Negative normal and `-Inf` return `-qNaN (0xFFC00000)`; `+Inf` returns `+Inf`; NaNs pass through.
+        try std.testing.expectEqual(@as(?u32, NEG_QNAN_BITS), predict(.log, lut, &.{}, 0xBF80_0000));
+        try std.testing.expectEqual(@as(?u32, NEG_QNAN_BITS), predict(.log, lut, &.{}, NEG_INF_BITS));
+        try std.testing.expectEqual(@as(?u32, POS_INF_BITS), predict(.log, lut, &.{}, POS_INF_BITS));
+        try std.testing.expectEqual(@as(?u32, 0x7F80_0001), predict(.log, lut, &.{}, 0x7F80_0001));
+        try std.testing.expectEqual(@as(?u32, 0xFFC0_0007), predict(.log, lut, &.{}, 0xFFC0_0007));
+        try std.testing.expectEqual(@as(?u32, NEG_INF_BITS), predict(.log, lut, &.{}, 0x0000_0001));
+        try std.testing.expectEqual(@as(?u32, NEG_INF_BITS), predict(.log, lut, &.{}, 0x8000_0001));
+        // Positive witness (k = 1): floor truncates toward 0 (`0x3FC0_0001`), whereas RNE rounds up (`0x3FC0_0002`).
+        const base_pos_witness: u32 = 0x3F00_0003; // 0.5 + 3 * 2^-24
+        try std.testing.expectEqual(@as(u32, 0x3FC0_0001), logAddFloorF32(1, base_pos_witness));
+        // Negative witness (k = -126, tiny positive base_f): floor rounds toward `-Inf` (`0xC2FC_0000` = -126.0),
+        // carrying across the mantissa boundary from RTZ (`0xC2FB_FFFF`).
+        try std.testing.expectEqual(@as(u32, 0xC2FC_0000), logAddFloorF32(-126, 0x3438_AA3B));
     }
 
     // 4. `.exp` LUT branch (`e >= 127`) AND `small_delta` 2-bit encode/decode/escape (`e in 103..126`).

@@ -3,7 +3,7 @@
 //! - Safetensors v1 streaming writer round-trip & conversion to GGUF / Safetensors
 //! - `WeightPlan.fromSafetensors` integration with `quickweights.SafetensorsFile`
 //! - `ActivationStats`, `HessianAccumulator`, Cholesky inverse, GPTQ vs RTN, AWQ & SmoothQuant
-//! - Logit KLD/JSD/top-1/top-5 & Perplexity evaluators
+//! - Standard `MSLGT001` KLD & perplexity scorer (`yaqa` and `llamacpp` methods)
 //! - All 9 built-in production quantization plans, glob matching, JSON plan export & end-to-end converters
 //! - Sensitivity-driven mixed-precision bit-budget allocation
 //!
@@ -130,26 +130,7 @@ test "quickquant.gptq_awq: Hessian Cholesky GPTQ and AWQ scale search improve ou
     for (sq_s) |sv| try std.testing.expect(std.math.isFinite(sv) and sv > 0.0);
 }
 
-test "quickquant.metrics_plans: KLD/JSD/Perplexity evaluators and all 9 plans" {
-    const ref = [_]f32{ 1.0, 4.0, 2.0, -1.0, 0.5, 3.0, 0.1, -2.0, 5.0, 1.5, 0.0, -0.5 };
-    const identical = try qq.evalLogitKld(std.testing.allocator, &ref, &ref, 6);
-    try std.testing.expectEqual(@as(usize, 2), identical.num_tokens);
-    try std.testing.expectApproxEqAbs(@as(f64, 0.0), identical.mean_kld, 1e-12);
-    try std.testing.expectApproxEqAbs(@as(f64, 0.0), identical.mean_jsd, 1e-12);
-    try std.testing.expectApproxEqAbs(@as(f64, 1.0), identical.top1_agree, 1e-12);
-
-    var pert = ref;
-    pert[0] += 0.3;
-    pert[7] -= 0.4;
-    const diff = try qq.evalLogitKld(std.testing.allocator, &ref, &pert, 6);
-    try std.testing.expect(diff.mean_kld > 0.0 and diff.mean_kld < 0.1);
-    try std.testing.expectApproxEqAbs(@as(f64, 1.0), diff.top1_agree, 1e-12);
-
-    const targets = [_]u32{ 1, 2 };
-    const ppl = try qq.evalPerplexity(&ref, &targets, 6);
-    try std.testing.expectEqual(@as(usize, 2), ppl.num_tokens);
-    try std.testing.expect(ppl.perplexity >= 1.0 and ppl.perplexity < 4.0);
-
+test "quickquant.plans: all 9 built-in plans, glob resolution, and JSON serialization" {
     for (qq.plans.ALL_PLANS) |p| {
         try std.testing.expect(qq.builtinPlan(p.name) != null);
         const norm_d = qq.resolveTensorFormat(p, "model.layers.0.input_layernorm.weight", 1, 2048);
@@ -173,6 +154,310 @@ test "quickquant.metrics_plans: KLD/JSD/Perplexity evaluators and all 9 plans" {
     defer std.testing.allocator.free(json);
     try std.testing.expect(std.mem.indexOf(u8, json, "\"plan\": \"hint4l-rp\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, json, "\"hint4l_g16_h256\"") != null);
+}
+
+fn makeIdsBytes(a: std.mem.Allocator, ids: []const u32) ![]u8 {
+    const buf = try a.alloc(u8, ids.len * 4);
+    for (ids, 0..) |id, i| {
+        std.mem.writeInt(u32, buf[i * 4 ..][0..4], id, .little);
+    }
+    return buf;
+}
+
+test "quickquant.kld: hand-built yaqa & llamacpp known KLD, NLL, same-top, 1-TV, percentiles (odd/even), and round-half-to-even" {
+    const a = std.testing.allocator;
+
+    // 1. IEEE-754 round-half-to-even checks.
+    try std.testing.expectEqual(@as(f32, 0.0), qq.kld.roundHalfToEvenF32(0.5));
+    try std.testing.expectEqual(@as(f32, 2.0), qq.kld.roundHalfToEvenF32(1.5));
+    try std.testing.expectEqual(@as(f32, 2.0), qq.kld.roundHalfToEvenF32(2.5));
+    try std.testing.expectEqual(@as(f32, 4.0), qq.kld.roundHalfToEvenF32(3.5));
+    try std.testing.expectEqual(@as(f32, -2.0), qq.kld.roundHalfToEvenF32(-1.5));
+
+    // 2. Percentiles and median on odd (5) and even (6) counts.
+    const odd_vals = [_]f64{ 1.0, 2.0, 4.0, 8.0, 16.0 };
+    try std.testing.expectEqual(@as(f64, 4.0), qq.kld.median(&odd_vals));
+    try std.testing.expectApproxEqAbs(@as(f64, 14.4), qq.kld.percentile(&odd_vals, 0.95), 1e-6);
+
+    const even_vals = [_]f64{ 1.0, 2.0, 4.0, 8.0, 16.0, 32.0 };
+    try std.testing.expectEqual(@as(f64, 6.0), qq.kld.median(&even_vals));
+    try std.testing.expectApproxEqAbs(@as(f64, 1.0 + 0.5 * 1.0), qq.kld.percentile(&even_vals, 0.10), 1e-6);
+
+    // 3. Hand-calculated yaqa & llamacpp on constant rows:
+    //    ref = [0, 0, 0, 0] -> p_ref = [0.25, 0.25, 0.25, 0.25]
+    //    arm = [ln 2, 0, 0, 0] -> p_arm = [0.4, 0.2, 0.2, 0.2]
+    //    KL = 0.25 * (ln(5/8) + 3 * ln(5/4)) = 0.04985675620...
+    //    1-TV = 0.25 + 3 * 0.2 = 0.85
+    const n_ctx: usize = 4; // 3 rows/window; half = row 2 (1 row/window)
+    const n_win: usize = 2;
+    const ids = [_]u32{ 0, 0, 1, 0, 0, 1, 2, 0 }; // every scored row in half predicts tok 0
+    const ids_bytes = try makeIdsBytes(a, &ids);
+    defer a.free(ids_bytes);
+
+    const ln2_f32: f32 = @floatCast(@log(@as(f64, 2.0)));
+    var ref_rows: [6 * 4]f32 = @splat(0.0);
+    var arm_rows: [6 * 4]f32 = @splat(0.0);
+    for (0..6) |r| arm_rows[r * 4] = ln2_f32;
+
+    // Split ref into window-aligned chunked records (window 0: 2+1, window 1: 3) while arm has one record per window (3+3).
+    var ref_dump: std.ArrayListUnmanaged(u8) = .empty;
+    defer ref_dump.deinit(a);
+    try qq.kld.appendMslgtRecord(a, &ref_dump, 2, 4, ref_rows[0 .. 2 * 4]);
+    try qq.kld.appendMslgtRecord(a, &ref_dump, 1, 4, ref_rows[2 * 4 .. 3 * 4]);
+    try qq.kld.appendMslgtRecord(a, &ref_dump, 3, 4, ref_rows[3 * 4 .. 6 * 4]);
+
+    var arm_dump: std.ArrayListUnmanaged(u8) = .empty;
+    defer arm_dump.deinit(a);
+    try qq.kld.appendMslgtRecord(a, &arm_dump, 3, 4, arm_rows[0 .. 3 * 4]);
+    try qq.kld.appendMslgtRecord(a, &arm_dump, 3, 4, arm_rows[3 * 4 .. 6 * 4]);
+
+    const expected_kld = 0.25 * (@log(5.0 / 8.0) + 3.0 * @log(5.0 / 4.0));
+    const rep_y = try qq.evalKldSlices(a, .yaqa, n_ctx, ids_bytes, ref_dump.items, arm_dump.items);
+    try std.testing.expectEqual(@as(usize, 6), rep_y.main.positions);
+    try std.testing.expectEqual(n_win, rep_y.windows);
+    try std.testing.expectEqual(@as(usize, 3), rep_y.rows_per_window);
+    try std.testing.expectApproxEqAbs(expected_kld, rep_y.main.kld.mean, 1e-7);
+    try std.testing.expectApproxEqAbs(@as(f64, 1.0), rep_y.main.same_top.mean, 1e-12);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.85), rep_y.main.spec_acc.mean, 1e-7);
+    try std.testing.expectApproxEqAbs(@as(f64, 4.0), rep_y.main.ppl_base.mean, 1e-7);
+    // Half block has 2 rows (row 2 of each window), both predicting tok 0 -> p_arm(0)=0.4 -> PPL(Q)=2.5.
+    const half = rep_y.half.?;
+    try std.testing.expectEqual(@as(usize, 2), half.positions);
+    try std.testing.expectApproxEqAbs(@as(f64, 2.5), half.ppl_q.mean, 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f64, 4.0), half.ppl_base.mean, 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f64, 2.5 / 4.0), half.ppl_ratio.mean, 1e-6);
+
+    const rep_l = try qq.evalKldSlices(a, .llamacpp, n_ctx, ids_bytes, ref_dump.items, arm_dump.items);
+    try std.testing.expectEqual(@as(usize, 2), rep_l.main.positions);
+    try std.testing.expect(rep_l.half == null);
+    try std.testing.expectApproxEqAbs(expected_kld, rep_l.main.kld.mean, 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f64, 1.0), rep_l.main.same_top.mean, 1e-12);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.85), rep_l.main.spec_acc.mean, 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f64, 2.5), rep_l.main.ppl_q.mean, 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f64, 4.0), rep_l.main.ppl_base.mean, 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.15), rep_l.main.dp.mean, 1e-6);
+
+    // Report formatting contains standard section headers for both methods.
+    const zero_sha: [64]u8 = @splat('0');
+    const txt_y = try rep_y.formatReport(a, "ids.u32", zero_sha);
+    defer a.free(txt_y);
+    try std.testing.expect(std.mem.indexOf(u8, txt_y, "Method: yaqa") != null);
+    try std.testing.expect(std.mem.indexOf(u8, txt_y, "Half Mean KLD") != null);
+    const txt_l = try rep_l.formatReport(a, "ids.u32", zero_sha);
+    defer a.free(txt_l);
+    try std.testing.expect(std.mem.indexOf(u8, txt_l, "Method: yaqa") == null);
+    try std.testing.expect(std.mem.indexOf(u8, txt_l, "75.0%   Δp:") != null);
+}
+
+test "quickquant.kld: 16-nat floor boundary (llamacpp) and argmax tie-breaking" {
+    const a = std.testing.allocator;
+    // 1. Exact 16-nat floor in llamacpp:
+    //    ref = [0.0, -16.0, -25.0] -> max = 0.0, min_logit = -16.0, log_sum_exp > 0 ->
+    //    p_log_base[1] = -16.0 - log_sum_exp <= -16.0, p_log_base[2] <= -16.0.
+    //    Perturbing arm[1] and arm[2] to -500.0 must NOT change KLD in llamacpp (terms excluded),
+    //    while perturbing a token at -15.0 (above floor) MUST change KLD.
+    const ids_floor = [_]u32{ 0, 0, 0 }; // n_ctx = 3 -> 2 rows; half = row 1 (tok 0)
+    const ids_floor_bytes = try makeIdsBytes(a, &ids_floor);
+    defer a.free(ids_floor_bytes);
+
+    const ref_floor_logits = [_]f32{
+        0.0, -16.0, -25.0,
+        0.0, -16.0, -25.0,
+    };
+    const arm_floor_a = [_]f32{
+        0.0, -16.0, -25.0,
+        0.0, -16.0, -25.0,
+    };
+    const arm_floor_b = [_]f32{
+        0.0, -500.0, -500.0,
+        0.0, -500.0, -500.0,
+    };
+    var d_ref: std.ArrayListUnmanaged(u8) = .empty;
+    defer d_ref.deinit(a);
+    var d_a: std.ArrayListUnmanaged(u8) = .empty;
+    defer d_a.deinit(a);
+    var d_b: std.ArrayListUnmanaged(u8) = .empty;
+    defer d_b.deinit(a);
+    try qq.kld.appendMslgtRecord(a, &d_ref, 2, 3, &ref_floor_logits);
+    try qq.kld.appendMslgtRecord(a, &d_a, 2, 3, &arm_floor_a);
+    try qq.kld.appendMslgtRecord(a, &d_b, 2, 3, &arm_floor_b);
+
+    const ra = try qq.evalKldSlices(a, .llamacpp, 3, ids_floor_bytes, d_ref.items, d_a.items);
+    const rb = try qq.evalKldSlices(a, .llamacpp, 3, ids_floor_bytes, d_ref.items, d_b.items);
+    // Token 1 and 2 are at/below the 16-nat floor so their KLD contribution is exactly 0 (only tiny sum_exp diff on token 0).
+    try std.testing.expect(@abs(ra.main.kld.mean - rb.main.kld.mean) < 1e-6);
+
+    // Above floor (-10.0 > -16.0): moving arm[1] to -500.0 increases KLD substantially (~exp(-10) * 490 > 0.02).
+    const ref_above = [_]f32{ 0.0, -10.0, -25.0, 0.0, -10.0, -25.0 };
+    var d_ref2: std.ArrayListUnmanaged(u8) = .empty;
+    defer d_ref2.deinit(a);
+    try qq.kld.appendMslgtRecord(a, &d_ref2, 2, 3, &ref_above);
+    const rc = try qq.evalKldSlices(a, .llamacpp, 3, ids_floor_bytes, d_ref2.items, d_b.items);
+    try std.testing.expect(rc.main.kld.mean > 0.01);
+
+    // 2. Argmax tie-breaking (first index wins):
+    //    Row 0: ref=[2,2,0], arm=[2,2,0] -> both first argmax = 0 (match)
+    //    Row 1: ref=[2,2,0], arm=[1,2,2] -> ref first argmax = 0, arm first argmax = 1 (mismatch)
+    const ref_tie = [_]f32{ 2.0, 2.0, 0.0, 2.0, 2.0, 0.0 };
+    const arm_tie = [_]f32{ 2.0, 2.0, 0.0, 1.0, 2.0, 2.0 };
+    var dt_ref: std.ArrayListUnmanaged(u8) = .empty;
+    defer dt_ref.deinit(a);
+    var dt_arm: std.ArrayListUnmanaged(u8) = .empty;
+    defer dt_arm.deinit(a);
+    try qq.kld.appendMslgtRecord(a, &dt_ref, 2, 3, &ref_tie);
+    try qq.kld.appendMslgtRecord(a, &dt_arm, 2, 3, &arm_tie);
+
+    const ty = try qq.evalKldSlices(a, .yaqa, 3, ids_floor_bytes, dt_ref.items, dt_arm.items);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.5), ty.main.same_top.mean, 1e-12);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.0), ty.half.?.same_top.mean, 1e-12);
+    const tl = try qq.evalKldSlices(a, .llamacpp, 3, ids_floor_bytes, dt_ref.items, dt_arm.items);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.0), tl.main.same_top.mean, 1e-12);
+}
+
+test "quickquant.kld: error-path refusals (bad header, row count, vocab mismatch, ids multiple, OOB, NaN)" {
+    const a = std.testing.allocator;
+    const ids_ok = [_]u32{ 0, 1, 2 };
+    const ids_ok_bytes = try makeIdsBytes(a, &ids_ok);
+    defer a.free(ids_ok_bytes);
+
+    const logits_2x3 = [_]f32{ 1.0, 2.0, 0.0, 0.5, -0.5, 1.5 };
+    var dump_ok: std.ArrayListUnmanaged(u8) = .empty;
+    defer dump_ok.deinit(a);
+    try qq.kld.appendMslgtRecord(a, &dump_ok, 2, 3, &logits_2x3);
+
+    // 1. Bad header (magic, truncated header, zero rows, zero vocab).
+    try std.testing.expectError(error.BadDumpHeader, qq.evalKldSlices(a, .yaqa, 3, ids_ok_bytes, "BADMAGIC12345678", dump_ok.items));
+    try std.testing.expectError(error.BadDumpHeader, qq.evalKldSlices(a, .yaqa, 3, ids_ok_bytes, "MSLGT", dump_ok.items));
+    var zero_rows_hdr: [16]u8 = undefined;
+    @memcpy(zero_rows_hdr[0..8], qq.kld.MSLGT_MAGIC);
+    std.mem.writeInt(u32, zero_rows_hdr[8..12], 0, .little);
+    std.mem.writeInt(u32, zero_rows_hdr[12..16], 3, .little);
+    try std.testing.expectError(error.BadDumpHeader, qq.evalKldSlices(a, .yaqa, 3, ids_ok_bytes, &zero_rows_hdr, dump_ok.items));
+
+    // 2. Empty dump & truncated payload.
+    try std.testing.expectError(error.EmptyDump, qq.evalKldSlices(a, .yaqa, 3, ids_ok_bytes, "", dump_ok.items));
+    try std.testing.expectError(error.TruncatedDump, qq.evalKldSlices(a, .yaqa, 3, ids_ok_bytes, dump_ok.items[0 .. dump_ok.items.len - 4], dump_ok.items));
+
+    // 3. Row-count mismatch (too few rows and too many rows).
+    var dump_1row: std.ArrayListUnmanaged(u8) = .empty;
+    defer dump_1row.deinit(a);
+    try qq.kld.appendMslgtRecord(a, &dump_1row, 1, 3, logits_2x3[0..3]);
+    try std.testing.expectError(error.RowCountMismatch, qq.evalKldSlices(a, .yaqa, 3, ids_ok_bytes, dump_1row.items, dump_ok.items));
+    try std.testing.expectError(error.RowCountMismatch, qq.evalKldSlices(a, .llamacpp, 3, ids_ok_bytes, dump_ok.items, dump_1row.items));
+
+    var dump_3rows: std.ArrayListUnmanaged(u8) = .empty;
+    defer dump_3rows.deinit(a);
+    try dump_3rows.appendSlice(a, dump_ok.items);
+    try qq.kld.appendMslgtRecord(a, &dump_3rows, 1, 3, logits_2x3[0..3]);
+    try std.testing.expectError(error.RowCountMismatch, qq.evalKldSlices(a, .yaqa, 3, ids_ok_bytes, dump_3rows.items, dump_ok.items));
+
+    // 4. Vocab mismatch (ref vs arm, and mid-file record vocab change).
+    const logits_2x4 = [_]f32{ 1, 2, 0, 0, 0.5, -0.5, 1.5, 0 };
+    var dump_v4: std.ArrayListUnmanaged(u8) = .empty;
+    defer dump_v4.deinit(a);
+    try qq.kld.appendMslgtRecord(a, &dump_v4, 2, 4, &logits_2x4);
+    try std.testing.expectError(error.VocabMismatch, qq.evalKldSlices(a, .yaqa, 3, ids_ok_bytes, dump_ok.items, dump_v4.items));
+    try std.testing.expectError(error.VocabMismatch, qq.evalKldSlices(a, .llamacpp, 3, ids_ok_bytes, dump_ok.items, dump_v4.items));
+
+    var dump_mixed_v: std.ArrayListUnmanaged(u8) = .empty;
+    defer dump_mixed_v.deinit(a);
+    try qq.kld.appendMslgtRecord(a, &dump_mixed_v, 1, 3, logits_2x3[0..3]);
+    try qq.kld.appendMslgtRecord(a, &dump_mixed_v, 1, 4, logits_2x4[0..4]);
+    try std.testing.expectError(error.VocabMismatch, qq.evalKldSlices(a, .yaqa, 3, ids_ok_bytes, dump_mixed_v.items, dump_ok.items));
+
+    // 5. Ids count not a multiple of n_ctx, bad ids byte length, and invalid n_ctx.
+    const ids_bad = [_]u32{ 0, 1, 2, 0 };
+    const ids_bad_bytes = try makeIdsBytes(a, &ids_bad);
+    defer a.free(ids_bad_bytes);
+    try std.testing.expectError(error.IdsNotMultipleOfCtx, qq.evalKldSlices(a, .yaqa, 3, ids_bad_bytes, dump_ok.items, dump_ok.items));
+    try std.testing.expectError(error.InvalidIdsFile, qq.evalKldSlices(a, .yaqa, 3, ids_ok_bytes[0..3], dump_ok.items, dump_ok.items));
+    try std.testing.expectError(error.InvalidContextSize, qq.evalKldSlices(a, .yaqa, 2, ids_ok_bytes, dump_ok.items, dump_ok.items));
+
+    // 6. Target token id out of vocab range & NaN logit.
+    const ids_oob = [_]u32{ 0, 3, 0 };
+    const ids_oob_bytes = try makeIdsBytes(a, &ids_oob);
+    defer a.free(ids_oob_bytes);
+    try std.testing.expectError(error.TargetOutOfBounds, qq.evalKldSlices(a, .yaqa, 3, ids_oob_bytes, dump_ok.items, dump_ok.items));
+
+    const logits_nan = [_]f32{ 1.0, 2.0, 0.0, 0.5, std.math.nan(f32), 1.5 };
+    var dump_nan: std.ArrayListUnmanaged(u8) = .empty;
+    defer dump_nan.deinit(a);
+    try qq.kld.appendMslgtRecord(a, &dump_nan, 2, 3, &logits_nan);
+    try std.testing.expectError(error.NonFiniteLogit, qq.evalKldSlices(a, .yaqa, 3, ids_ok_bytes, dump_nan.items, dump_ok.items));
+    try std.testing.expectError(error.NonFiniteLogit, qq.evalKldSlices(a, .llamacpp, 3, ids_ok_bytes, dump_nan.items, dump_ok.items));
+}
+
+test "quickquant.kld: window-to-record boundary alignment refuses records crossing windows (#1704)" {
+    const a = std.testing.allocator;
+    // Two windows of n_ctx = 4 => 3 rows per window, 6 total rows.
+    const n_ctx: usize = 4;
+    const ids = [_]u32{ 0, 1, 2, 0, 0, 2, 1, 0 };
+    const ids_bytes = try makeIdsBytes(a, &ids);
+    defer a.free(ids_bytes);
+
+    var rows6: [6 * 3]f32 = undefined;
+    for (0..rows6.len) |i| rows6[i] = @as(f32, @floatFromInt(i % 5)) * 0.25;
+
+    // Valid aligned baseline: two windows of (n_ctx - 1) = 3 rows each (window 1 split 2+1).
+    var aligned: std.ArrayListUnmanaged(u8) = .empty;
+    defer aligned.deinit(a);
+    try qq.kld.appendMslgtRecord(a, &aligned, 3, 3, rows6[0 .. 3 * 3]);
+    try qq.kld.appendMslgtRecord(a, &aligned, 2, 3, rows6[3 * 3 .. 5 * 3]);
+    try qq.kld.appendMslgtRecord(a, &aligned, 1, 3, rows6[5 * 3 .. 6 * 3]);
+
+    // Sanity: aligned multi-record windows pass for both methods.
+    const ok_y = try qq.evalKldSlices(a, .yaqa, n_ctx, ids_bytes, aligned.items, aligned.items);
+    try std.testing.expectEqual(@as(usize, 6), ok_y.main.positions);
+    const ok_l = try qq.evalKldSlices(a, .llamacpp, n_ctx, ids_bytes, aligned.items, aligned.items);
+    try std.testing.expectEqual(@as(usize, 2), ok_l.main.positions);
+
+    // 1. Misaligned: record 0 has n_ctx (= 4) rows and record 1 has n_ctx - 2 (= 2) rows.
+    //    Total rows still equals 2 * (n_ctx - 1) = 6, so a total-only check would silently misalign window 1.
+    var misaligned_4_2: std.ArrayListUnmanaged(u8) = .empty;
+    defer misaligned_4_2.deinit(a);
+    try qq.kld.appendMslgtRecord(a, &misaligned_4_2, 4, 3, rows6[0 .. 4 * 3]);
+    try qq.kld.appendMslgtRecord(a, &misaligned_4_2, 2, 3, rows6[4 * 3 .. 6 * 3]);
+
+    var d_ref: qq.kld.ErrorDetail = .{};
+    try std.testing.expectError(
+        error.WindowRecordMisaligned,
+        qq.kld.evalSlicesWithDiag(a, .yaqa, n_ctx, ids_bytes, misaligned_4_2.items, aligned.items, &d_ref),
+    );
+    try std.testing.expectEqual(qq.kld.DumpSide.ref, d_ref.side);
+    try std.testing.expectEqual(@as(usize, 0), d_ref.window);
+    try std.testing.expectEqual(@as(usize, 4), d_ref.got_rows);
+    try std.testing.expectEqual(@as(usize, 3), d_ref.expected_rows);
+
+    var d_arm: qq.kld.ErrorDetail = .{};
+    try std.testing.expectError(
+        error.WindowRecordMisaligned,
+        qq.kld.evalSlicesWithDiag(a, .llamacpp, n_ctx, ids_bytes, aligned.items, misaligned_4_2.items, &d_arm),
+    );
+    try std.testing.expectEqual(qq.kld.DumpSide.arm, d_arm.side);
+    try std.testing.expectEqual(@as(usize, 0), d_arm.window);
+    try std.testing.expectEqual(@as(usize, 4), d_arm.got_rows);
+    try std.testing.expectEqual(@as(usize, 3), d_arm.expected_rows);
+
+    // 2. Single merged record of 2 * (n_ctx - 1) = 6 rows spanning both windows must be refused.
+    var merged_6: std.ArrayListUnmanaged(u8) = .empty;
+    defer merged_6.deinit(a);
+    try qq.kld.appendMslgtRecord(a, &merged_6, 6, 3, &rows6);
+    try std.testing.expectError(error.WindowRecordMisaligned, qq.evalKldSlices(a, .yaqa, n_ctx, ids_bytes, merged_6.items, aligned.items));
+
+    // 3. Chunked records crossing window boundary (2 + 2 + 2 = 6 total) must be refused at window 0 (got 4, expected 3).
+    var cross_2_2_2: std.ArrayListUnmanaged(u8) = .empty;
+    defer cross_2_2_2.deinit(a);
+    try qq.kld.appendMslgtRecord(a, &cross_2_2_2, 2, 3, rows6[0 .. 2 * 3]);
+    try qq.kld.appendMslgtRecord(a, &cross_2_2_2, 2, 3, rows6[2 * 3 .. 4 * 3]);
+    try qq.kld.appendMslgtRecord(a, &cross_2_2_2, 2, 3, rows6[4 * 3 .. 6 * 3]);
+    var d_cross: qq.kld.ErrorDetail = .{};
+    try std.testing.expectError(
+        error.WindowRecordMisaligned,
+        qq.kld.evalSlicesWithDiag(a, .yaqa, n_ctx, ids_bytes, cross_2_2_2.items, aligned.items, &d_cross),
+    );
+    try std.testing.expectEqual(@as(usize, 0), d_cross.window);
+    try std.testing.expectEqual(@as(usize, 4), d_cross.got_rows);
+    try std.testing.expectEqual(@as(usize, 3), d_cross.expected_rows);
 }
 
 test "quickquant.bit_alloc: upgrades highest marginal loss/byte layer within budget" {

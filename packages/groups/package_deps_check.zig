@@ -17,6 +17,10 @@
 //!       `scripts:` resolves against the nearest upward `build.zig`;
 //!       `entrypoints.*.build` and dep `build:` resolve against the package's own `build.zig`
 //!       (or root `build.zig` when a dep has `files:`), with a stale-checked D8 allow table.
+//! - A3: A `packages/**/build.zig` that builds a module from another package's source
+//!       (`.root_source_file = b.path("../x/src/root.zig")`) gives that module exactly the named
+//!       imports of the files that its root reaches. The sources decide, so there is no list to
+//!       keep, and a package without its own `build.zig` is covered too.
 
 const std = @import("std");
 const fsopen = @import("fsopen");
@@ -54,6 +58,8 @@ pub const PackageDepsError = error{
     UnknownZigImport,
     MissingManifestDependency,
     UnusedManifestDependency,
+    MissingModuleImport,
+    UnusedModuleImport,
     DepTargetMissingManifest,
     DepVersionRangeMismatch,
     RootInTreeDep,
@@ -930,6 +936,261 @@ pub fn collectBuildZigUsedDeps(a: std.mem.Allocator, build_bytes: []const u8) !s
     return used;
 }
 
+/// A module that a `build.zig` makes from a source file of another package.
+pub const ForeignModule = struct {
+    /// The path as written, for example `../quickengine/src/root.zig`.
+    root: []u8,
+    imports: std.StringHashMapUnmanaged(void) = .empty,
+
+    fn deinit(self: *ForeignModule, a: std.mem.Allocator) void {
+        a.free(self.root);
+        freeNames(a, &self.imports);
+    }
+};
+
+fn freeNames(a: std.mem.Allocator, names: *std.StringHashMapUnmanaged(void)) void {
+    var it = names.keyIterator();
+    while (it.next()) |k| a.free(k.*);
+    names.deinit(a);
+}
+
+fn putName(a: std.mem.Allocator, names: *std.StringHashMapUnmanaged(void), name: []const u8) !void {
+    const gop = try names.getOrPut(a, name);
+    if (gop.found_existing) return;
+    gop.key_ptr.* = a.dupe(u8, name) catch |err| {
+        _ = names.remove(name);
+        return err;
+    };
+}
+
+/// True if the tokens from `first` on spell `want`, for example `&.{ ".", "imports", "=" }`.
+fn tokensAre(tree: *const std.zig.Ast, first: usize, want: []const []const u8) bool {
+    if (first + want.len > tree.tokens.len) return false;
+    for (want, first..) |w, i| {
+        if (!std.mem.eql(u8, tree.tokenSlice(@intCast(i)), w)) return false;
+    }
+    return true;
+}
+
+/// A3: every module options literal whose root is `b.path("../<package>/....zig")`, with the names of its `.imports` literal and
+/// of later `<module>.addImport("name", ...)` calls in the same block. What cannot be read from the file is refused: a root or an
+/// `.imports` that is no literal, and a module name that the block declares twice.
+pub fn collectForeignModules(a: std.mem.Allocator, build_bytes: []const u8) !std.ArrayListUnmanaged(ForeignModule) {
+    var parsed = try parseZigAst(a, build_bytes);
+    defer {
+        parsed.tree.deinit(a);
+        a.free(parsed.src_z);
+    }
+    const tree = &parsed.tree;
+    const n = tree.tokens.len;
+    var out: std.ArrayListUnmanaged(ForeignModule) = .empty;
+    errdefer {
+        for (out.items) |*m| m.deinit(a);
+        out.deinit(a);
+    }
+    var ti: usize = 0;
+    while (ti < n) : (ti += 1) {
+        if (!tokensAre(tree, ti, &.{ ".", "root_source_file", "=", "b", ".", "path", "(" })) continue;
+        if (!tokensAre(tree, ti + 8, &.{")"}) or tree.tokenTag(@intCast(ti + 7)) != .string_literal) return error.InvalidZigSource;
+        const root = std.zig.string_literal.parseAlloc(a, tree.tokenSlice(@intCast(ti + 7))) catch return error.InvalidZigSource;
+        if (!std.mem.startsWith(u8, root, "../") or !std.mem.endsWith(u8, root, ".zig")) {
+            a.free(root);
+            continue;
+        }
+        var m: ForeignModule = .{ .root = root };
+        errdefer m.deinit(a);
+
+        var open = ti; // the brace of this literal
+        var depth: usize = 1;
+        while (depth > 0) {
+            if (open == 0) return error.InvalidZigSource;
+            open -= 1;
+            switch (tree.tokenTag(@intCast(open))) {
+                .r_brace => depth += 1,
+                .l_brace => depth -= 1,
+                else => {},
+            }
+        }
+        depth = 1;
+        var j = open + 1;
+        var in_imports = false;
+        while (j < n and depth > 0) : (j += 1) {
+            switch (tree.tokenTag(@intCast(j))) {
+                .l_brace => depth += 1,
+                .r_brace => {
+                    depth -= 1;
+                    if (depth == 1) in_imports = false;
+                },
+                .period => if (depth == 1 and tokensAre(tree, j, &.{ ".", "imports", "=" })) {
+                    if (!tokensAre(tree, j + 3, &.{ "&", ".", "{" })) return error.InvalidZigSource;
+                    in_imports = true;
+                } else if (in_imports and tokensAre(tree, j, &.{ ".", "name", "=" })) {
+                    if (j + 3 >= n or tree.tokenTag(@intCast(j + 3)) != .string_literal) return error.InvalidZigSource;
+                    const name = std.zig.string_literal.parseAlloc(a, tree.tokenSlice(@intCast(j + 3))) catch return error.InvalidZigSource;
+                    defer a.free(name);
+                    try putName(a, &m.imports, name);
+                },
+                else => {},
+            }
+        }
+        // `const v = b.createModule(.{` or `const v = b.addModule("name", .{`: v's own block, for v.addImport().
+        const call = open - @min(open, @as(usize, if (tokensAre(tree, open - @min(open, 2), &.{ ",", "." })) 5 else 3));
+        const makes = tokensAre(tree, call, &.{ "createModule", "(" }) or tokensAre(tree, call, &.{ "addModule", "(" });
+        if (makes and call >= 4 and tokensAre(tree, call - 3, &.{ "=", "b", "." }) and tree.tokenTag(@intCast(call - 4)) == .identifier) {
+            const v = tree.tokenSlice(@intCast(call - 4));
+            const block = blockAround(tree, call - 4);
+            var declared: usize = 0;
+            var k = block.start;
+            while (k < block.end) : (k += 1) {
+                if (tokensAre(tree, k, &.{ "const", v }) or tokensAre(tree, k, &.{ "var", v })) declared += 1;
+                if (k < j or !tokensAre(tree, k, &.{ v, ".", "addImport", "(" })) continue;
+                if (tree.tokenTag(@intCast(k + 4)) != .string_literal) return error.InvalidZigSource;
+                const name = std.zig.string_literal.parseAlloc(a, tree.tokenSlice(@intCast(k + 4))) catch return error.InvalidZigSource;
+                defer a.free(name);
+                try putName(a, &m.imports, name);
+            }
+            if (declared != 1) return error.InvalidZigSource;
+        }
+        try out.append(a, m);
+    }
+    return out;
+}
+
+/// The tokens of the innermost `{ ... }` around token `at`.
+fn blockAround(tree: *const std.zig.Ast, at: usize) struct { start: usize, end: usize } {
+    var start = at;
+    var depth: usize = 1;
+    while (start > 0 and depth > 0) {
+        start -= 1;
+        switch (tree.tokenTag(@intCast(start))) {
+            .r_brace => depth += 1,
+            .l_brace => depth -= 1,
+            else => {},
+        }
+    }
+    var end = at;
+    depth = 1;
+    while (end < tree.tokens.len and depth > 0) : (end += 1) {
+        switch (tree.tokenTag(@intCast(end))) {
+            .l_brace => depth += 1,
+            .r_brace => depth -= 1,
+            else => {},
+        }
+    }
+    return .{ .start = start, .end = end };
+}
+
+/// `<dir>/<rel>` without `.` and `..`. Null if it leaves the repository.
+fn joinRel(a: std.mem.Allocator, dir: []const u8, rel: []const u8) !?[]u8 {
+    var parts: std.ArrayListUnmanaged([]const u8) = .empty;
+    defer parts.deinit(a);
+    for ([_][]const u8{ dir, rel }) |p| {
+        var it = std.mem.tokenizeScalar(u8, p, '/');
+        while (it.next()) |x| {
+            if (std.mem.eql(u8, x, ".")) continue;
+            if (std.mem.eql(u8, x, "..")) {
+                if (parts.pop() == null) return null;
+            } else try parts.append(a, x);
+        }
+    }
+    return try std.mem.join(a, "/", parts.items);
+}
+
+/// The named imports of a module: of `file` and of every file that it reaches by `@import("x.zig")`. `needed`: used outside `test`
+/// blocks. `known`: used anywhere, also in tests. A file that only a test reaches adds to `known` only.
+fn collectModuleImports(
+    a: std.mem.Allocator,
+    repo_fd: fsopen.Fd,
+    file: []const u8,
+    from_test: bool,
+    seen: *[2]std.StringHashMapUnmanaged(void),
+    needed: *std.StringHashMapUnmanaged(void),
+    known: *std.StringHashMapUnmanaged(void),
+) !void {
+    const mine = &seen[@intFromBool(from_test)];
+    if (mine.contains(file)) return;
+    try putName(a, mine, file);
+    const bytes = try fsopen.readAlloc(a, repo_fd, file, .{ .source = .project, .max_bytes = 16 * 1024 * 1024 });
+    defer a.free(bytes);
+    var parsed = try parseZigAst(a, bytes);
+    defer {
+        parsed.tree.deinit(a);
+        a.free(parsed.src_z);
+    }
+    const tree = &parsed.tree;
+    var spans = try collectTestSpans(a, tree);
+    defer spans.deinit(a);
+    var ti: usize = 0;
+    while (ti + 2 < tree.tokens.len) : (ti += 1) {
+        const tok: u32 = @intCast(ti);
+        if (!tokensAre(tree, ti, &.{ "@import", "(" }) or tree.tokenTag(tok + 2) != .string_literal) continue;
+        const name = std.zig.string_literal.parseAlloc(a, tree.tokenSlice(tok + 2)) catch return error.InvalidZigSource;
+        defer a.free(name);
+        const in_test = from_test or inSpans(spans.items, tok);
+        if (std.mem.endsWith(u8, name, ".zig")) {
+            const next = try joinRel(a, std.fs.path.dirname(file) orelse "", name) orelse return error.InvalidZigSource;
+            defer a.free(next);
+            try collectModuleImports(a, repo_fd, next, in_test, seen, needed, known);
+        } else if (!std.mem.endsWith(u8, name, ".zon") and !std.mem.eql(u8, name, "std") and !std.mem.eql(u8, name, "builtin") and !std.mem.eql(u8, name, "root")) {
+            try putName(a, known, name);
+            if (!in_test) try putName(a, needed, name);
+        }
+    }
+}
+
+/// A3 for every `packages/**/build.zig`.
+fn checkForeignModules(a: std.mem.Allocator, repo_fd: fsopen.Fd, quiet: bool, first_err: *?anyerror) !void {
+    if (!isDirBeneath(a, repo_fd, "packages")) return;
+    var dirs: std.ArrayListUnmanaged([]u8) = .empty;
+    defer {
+        for (dirs.items) |d| a.free(d);
+        dirs.deinit(a);
+    }
+    {
+        var packages = try fsopen.openDirBeneath(a, repo_fd, "packages");
+        defer packages.close();
+        try discoverFiles(a, packages.fd, "packages", "build.zig", &dirs);
+    }
+    for (dirs.items) |dir| {
+        const build_rel = try std.fmt.allocPrint(a, "{s}/build.zig", .{dir});
+        defer a.free(build_rel);
+        const bytes = try fsopen.readAlloc(a, repo_fd, build_rel, .{ .source = .project, .max_bytes = 4 * 1024 * 1024 });
+        defer a.free(bytes);
+        var mods = collectForeignModules(a, bytes) catch |err| {
+            logFail(quiet, "[package-deps-check] A3 FAIL {s}: cannot read its modules ({s}); write .imports and names as literals\n", .{ build_rel, @errorName(err) });
+            return err;
+        };
+        defer {
+            for (mods.items) |*m| m.deinit(a);
+            mods.deinit(a);
+        }
+        for (mods.items) |*m| {
+            var seen: [2]std.StringHashMapUnmanaged(void) = .{ .empty, .empty };
+            defer for (&seen) |*x| freeNames(a, x);
+            var needed: std.StringHashMapUnmanaged(void) = .empty;
+            defer freeNames(a, &needed);
+            var known: std.StringHashMapUnmanaged(void) = .empty;
+            defer freeNames(a, &known);
+            const file = try joinRel(a, dir, m.root) orelse return error.InvalidZigSource;
+            defer a.free(file);
+            collectModuleImports(a, repo_fd, file, false, &seen, &needed, &known) catch |err| {
+                logFail(quiet, "[package-deps-check] A3 FAIL {s}: cannot read the sources of '{s}' ({s})\n", .{ build_rel, m.root, @errorName(err) });
+                return err;
+            };
+            var it = needed.keyIterator();
+            while (it.next()) |k| if (!m.imports.contains(k.*)) {
+                logFail(quiet, "[package-deps-check] A3 FAIL {s}: the module of '{s}' lacks the import '{s}', which its source uses\n", .{ build_rel, m.root, k.* });
+                recordErr(first_err, error.MissingModuleImport);
+            };
+            it = m.imports.keyIterator();
+            while (it.next()) |k| if (!known.contains(k.*)) {
+                logFail(quiet, "[package-deps-check] A3 FAIL {s}: the module of '{s}' has the import '{s}', which its source does not use\n", .{ build_rel, m.root, k.* });
+                recordErr(first_err, error.UnusedModuleImport);
+            };
+        }
+    }
+}
+
 /// Extract step names from a `zig build ...` command string.
 /// Returns `null` if `cmd` does not invoke `zig build`.
 /// Returns an empty slice when `zig build` targets only the default `install` step.
@@ -1479,7 +1740,10 @@ pub fn checkRepoPackageDeps(
         }
     }
 
-    // 7. Stale allowlist checks (Cases 11b & 11c).
+    // 7. A3: modules that a package builds from another package's source.
+    try checkForeignModules(a, repo_fd, opts.quiet, &first_err);
+
+    // 8. Stale allowlist checks (Cases 11b & 11c).
     if (opts.check_stale) {
         for (opts.owned_aux_modules, 0..) |aux, i| {
             if (aux_hits[i] == 0) {
@@ -2080,3 +2344,64 @@ test "package-deps-check: qpk schema sections, https repo normalization, and mul
         try std.testing.expectError(error.UnknownZigImport, checkRepoPackageDeps(a, std.testing.io, repo.fd, multi_gen_tsv, base_opts));
     }
 }
+
+test "package-deps-check: A3 a module built from another package's source has exactly the imports of that source" {
+    const a = std.testing.allocator;
+    const Case = struct { imports: []const u8, more: []const u8 = "", root: []const u8 = A3_ROOT, want: ?anyerror = null };
+    const cases = [_]Case{
+        .{ .imports = ".{ .name = \"fsopen\", .module = f }, .{ .name = \"qsyaml\", .module = y }" },
+        .{ .imports = ".{ .name = \"qsyaml\", .module = y }", .want = error.MissingModuleImport }, // batch 20 (#1684): a new file imports fsopen
+        .{ .imports = ".{ .name = \"qsyaml\", .module = y }", .more = "    m.addImport(\"fsopen\", f);\n" },
+        .{ .imports = ".{ .name = \"fsopen\", .module = f }, .{ .name = \"qsyaml\", .module = y }, .{ .name = \"qsenv\", .module = f }", .want = error.UnusedModuleImport },
+        .{ .imports = ".{ .name = \"fsopen\", .module = f }, .{ .name = \"qsyaml\", .module = y }, .{ .name = \"qsgate\", .module = f }" }, // only its test uses it: allowed
+        .{ .imports = ".{ .name = \"fsopen\", .module = f }", .root = "const std = @import(\"std\");\n" ++ A3_ROOT, .want = error.MissingModuleImport },
+    };
+    for (cases) |c| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const root = tmp.dir.handle;
+        try writeFixture(a, root, "repo/packages/x/src/root.zig", c.root);
+        try writeFixture(a, root, "repo/packages/x/src/deep/dump.zig", "const fsopen = @import(\"fsopen\");\nconst up = @import(\"../root.zig\");\n");
+        try writeFixture(a, root, "repo/packages/x/src/only_test.zig", "const qsgate = @import(\"qsgate\");\n");
+        const build = try std.mem.concat(a, u8, &.{
+            "pub fn build(b: *std.Build) void {\n    const m = b.createModule(.{\n        .root_source_file = b.path(\"../x/src/root.zig\"),\n        .imports = &.{ ", c.imports,
+            " },\n    });\n",                                                                                                                                           c.more,
+            "    const own = b.createModule(.{ .root_source_file = b.path(\"src/root.zig\") });\n}\n",
+        });
+        defer a.free(build);
+        try writeFixture(a, root, "repo/packages/y/build.zig", build);
+        var repo = try fsopen.openDirBeneath(a, root, "repo");
+        defer repo.close();
+        var first: ?anyerror = null;
+        try checkForeignModules(a, repo.fd, true, &first);
+        try std.testing.expectEqual(c.want, first);
+    }
+    // What nobody can read from the file is refused: a list or a root that is no literal, and a name declared twice in one block.
+    const open = "pub fn build(b: *std.Build) void {\n";
+    const lit = "const mod = b.createModule(.{ .root_source_file = b.path(\"../x/src/root.zig\") });\n";
+    for ([_][]const u8{
+        open ++ "const m = b.createModule(.{ .root_source_file = b.path(\"../x/src/root.zig\"), .imports = list });\n}\n",
+        open ++ "const m = b.createModule(.{ .root_source_file = b.path(dir ++ \"/root.zig\") });\n}\n",
+        open ++ "const m = b.createModule(.{ .root_source_file = b.path(root) });\n}\n",
+        open ++ lit ++ "{\nconst mod = b.createModule(.{});\nmod.addImport(\"fsopen\", f);\n}\n}\n",
+    }) |text| try std.testing.expectError(error.InvalidZigSource, collectForeignModules(a, text));
+
+    // Two functions that both call their module `mod`: the second one's addImport does not count for the first.
+    var mods = try collectForeignModules(a, open ++ lit ++ "}\nfn other(b: *std.Build) void {\nconst mod = b.addModule(\"y\", .{ .root_source_file = b.path(\"../y/src/root.zig\") });\nmod.addImport(\"fsopen\", f);\n}\n");
+    defer {
+        for (mods.items) |*m| m.deinit(a);
+        mods.deinit(a);
+    }
+    try std.testing.expectEqual(@as(usize, 2), mods.items.len);
+    try std.testing.expectEqual(@as(u32, 0), mods.items[0].imports.count());
+    try std.testing.expect(mods.items[1].imports.contains("fsopen"));
+}
+
+const A3_ROOT =
+    \\const y = @import("qsyaml");
+    \\pub const dump = @import("deep/dump.zig");
+    \\test {
+    \\    _ = @import("only_test.zig");
+    \\}
+    \\
+;

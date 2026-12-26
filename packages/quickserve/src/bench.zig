@@ -10,6 +10,7 @@
 //! path, printing a Markdown table and final peak footprint to stdout.
 
 const std = @import("std");
+const qsyaml = @import("qsyaml");
 const fsopen = @import("fsopen");
 const qe = @import("quickengine");
 const diag = @import("diag.zig");
@@ -136,9 +137,16 @@ pub fn validateGreedyBody(allocator: Allocator, body: []const u8, diag_out: ?*Lo
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    const parsed = std.json.parseFromSlice(std.json.Value, arena, body, .{}) catch {
-        if (diag_out) |d| d.set("workload body is not valid JSON", .{});
-        return error.InvalidWorkloadJson;
+    const parsed = qsyaml.json.parseFromSlice(std.json.Value, arena, body, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.NestingTooDeep => {
+            if (diag_out) |d| d.set("workload body exceeds maximum JSON nesting depth ({d})", .{qsyaml.json.MAX_NESTING_DEPTH});
+            return error.InvalidWorkloadJson;
+        },
+        else => {
+            if (diag_out) |d| d.set("workload body is not valid JSON", .{});
+            return error.InvalidWorkloadJson;
+        },
     };
     if (parsed.value != .object) {
         if (diag_out) |d| d.set("workload body must be a JSON object", .{});

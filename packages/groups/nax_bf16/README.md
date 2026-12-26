@@ -6,7 +6,7 @@ The kernels are built with [fusion](../fusion/README.md).
 
 ## When to use it
 
-Most programs do not need it: the operations of the runtime already multiply matrices. Use it when you want a multiplication and the next step in one kernel. An example is 4-bit MLX weights followed by SiLU, the function x / (1 + e⁻ˣ). In the runtime, only `qs.llm.Step.linear` uses this group: its options select 6 of the generated kernels (`src/llm_linear.zig`).
+Most programs do not need it: the operations of the runtime already multiply matrices. Use it when you want a multiplication and the next step in one kernel. An example is 4-bit MLX weights followed by SiLU, the function x / (1 + e⁻ˣ). Outside tests, only `quickllm.llm.Step.linear` uses this group: its options select 6 of the generated kernels (`packages/quickllm/src/llm_linear.zig`).
 
 For 8-bit calculation, see [nax_int8](../nax_int8/README.md). It calculates with fewer bits, so its results differ.
 
@@ -66,7 +66,7 @@ All of them are in [src/dispatch.zig](src/dispatch.zig).
 
 Run `zig build quickgroup-nax-bf16-test -Dprecompile-metal=false` in the repository root. It needs no GPU. `zig build gpu-test -Dprecompile-metal=false` runs the kernels if the GPU has NAX.
 
-It needs [common](../common/README.md), [fusion](../fusion/README.md) and the Quicksilver runtime. `qs.llm.Step.linear` and tests use it.
+It needs [common](../common/README.md), [fusion](../fusion/README.md) and the Quicksilver runtime. `quickllm.llm.Step.linear` and tests use it.
 
 ## Kernel pages
 

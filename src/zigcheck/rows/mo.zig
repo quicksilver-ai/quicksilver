@@ -10,14 +10,14 @@ pub const rows = [_]Row{
     .{
         .id = "MO-1",
         .added_by = "mlx-order-pin",
-        .scope = &.{"src/"},
+        .scope = &.{ "src/", "packages/quickllm/" },
         .owners = &.{
             .{ .path = "src/types.zig" },
             .{ .path = "src/config.zig" },
             .{ .path = "src/device.zig", .decl = "Device.defaultOrder" },
-            .{ .path = "src/llm.zig", .decl = "Step.begin" },
-            .{ .path = "src/llm.zig", .decl = "Step.beginWithWait" },
-            .{ .path = "src/llm.zig", .decl = "Step.beginCapture" },
+            .{ .path = "packages/quickllm/src/llm.zig", .decl = "Step.begin" },
+            .{ .path = "packages/quickllm/src/llm.zig", .decl = "Step.beginWithWait" },
+            .{ .path = "packages/quickllm/src/llm.zig", .decl = "Step.beginCapture" },
         },
         .allow = &.{
             .{
@@ -82,7 +82,7 @@ pub const rows = [_]Row{
     .{
         .id = "TG-1",
         .added_by = "mlx-tg-owner",
-        .scope = &.{"src/"},
+        .scope = &.{ "src/", "packages/quickllm/" },
         .owners = &.{
             .{ .path = "src/ops.zig", .decl = "mlxThreadgroupThreads" },
             .{ .path = "src/ops.zig", .decl = "mlxThreadgroupThreadsWithMax" },
@@ -193,7 +193,7 @@ test "live rows MO-1 and MO-2 (#562): ops and mlx_* cannot read the default orde
             \\};
             \\
         ;
-        var r_ok = try zc.checkSource(a, "src/llm.zig", begin, &single1, NO_ALLOW);
+        var r_ok = try zc.checkSource(a, "packages/quickllm/src/llm.zig", begin, &single1, NO_ALLOW);
         defer r_ok.deinit(a);
         try std.testing.expect(!hasFindingId(&r_ok, "MO-1"));
         const per_op =
@@ -204,7 +204,7 @@ test "live rows MO-1 and MO-2 (#562): ops and mlx_* cannot read the default orde
             \\};
             \\
         ;
-        var r_bad = try zc.checkSource(a, "src/llm.zig", per_op, &single1, NO_ALLOW);
+        var r_bad = try zc.checkSource(a, "packages/quickllm/src/llm.zig", per_op, &single1, NO_ALLOW);
         defer r_bad.deinit(a);
         try std.testing.expect(hasFindingId(&r_bad, "MO-1"));
     }

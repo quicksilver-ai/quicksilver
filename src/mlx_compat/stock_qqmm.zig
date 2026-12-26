@@ -1229,7 +1229,7 @@ pub fn encodeGatherQqmm(ctx: *root.Context, enc: *ext.Encoder, p: *const GatherQ
         try enc.launchThreads(off_v.ticket(), .{ c.e, 1, 1 }, .{ @min(c.e, off_pso.max_tg_threads), 1, 1 });
         enc.memoryBarrierBuffers();
 
-        try enc.bindPipeline(v.ticket(), pso);
+        try enc.bindSpecializedPipeline(v.ticket(), pso, &fc);
         try enc.setTensorReadOnly(o.x, 0);
         try enc.setTensorReadOnly(o.w, 1);
         try enc.setTensorReadOnly(o.scales, 2);
@@ -1243,7 +1243,7 @@ pub fn encodeGatherQqmm(ctx: *root.Context, enc: *ext.Encoder, p: *const GatherQ
         return enc.launchThreadgroups(v.ticket(), p.grid, p.group_dims);
     }
 
-    try enc.bindPipeline(v.ticket(), pso);
+    try enc.bindSpecializedPipeline(v.ticket(), pso, &fc);
     try enc.setTensorReadOnly(o.w, 0);
     try enc.setTensorReadOnly(o.scales, 1);
     if (o.global_scale) |g| try enc.setTensorReadOnly(g, 2);

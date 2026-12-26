@@ -204,6 +204,8 @@ pub const Device = struct {
             .written_slots = ck.written_slots,
             .math_mode = math_mode,
             .kernel_id = op_contract.pipelineKernelId(fn_name_z),
+            .has_fn_consts = (fc.len > 0),
+            .fn_consts_hash = if (fc.len > 0) PipelineCache.hashFnConstants(fc) else 0,
         };
     }
 
@@ -397,6 +399,17 @@ pub const Pipeline = struct {
     verify_name: []const u8 = "",
     math_mode: MathMode,
     kernel_id: u64 = 0,
+    /// True whenever this pipeline was compiled with one or more Metal function constants,
+    /// regardless of whether it was created via `PipelineCache` or `Device.compileKernelFc`.
+    /// `Encoder.bindPipeline` refuses any pipeline with `has_fn_consts == true`; callers must
+    /// go through `quickgroup_fusion.params.bindSpecialized` / `Encoder.bindSpecializedPipeline`.
+    has_fn_consts: bool = false,
+    /// Wyhash digest of canonical `FnConstants.slice()` bytes when `has_fn_consts == true`.
+    fn_consts_hash: u64 = 0,
+    /// Non-null when compiled with one or more Metal function constants via `PipelineCache`.
+    /// Points to the cache entry's immutable `FnConstants` snapshot so host bind checks can
+    /// verify every specialized constant against runtime `Params` in all build modes.
+    fn_consts: ?*const FnConstants = null,
 
     pub fn maxTotalThreadsPerThreadgroup(self: Pipeline) u32 {
         return self.max_tg_threads;
@@ -443,6 +456,7 @@ pub const PipelineCache = struct {
         key: u64,
         pipe: Pipeline,
         verify_name_owned: ?[]u8 = null,
+        fn_consts_owned: FnConstants = .{},
     };
 
     /// Single-flight coordinator for one in-progress backend compile of `key`.
@@ -518,7 +532,25 @@ pub const PipelineCache = struct {
         _ = std.c.pthread_mutex_destroy(&self.mu);
     }
 
+    pub fn hashFnConstants(fc: *const FnConstants) u64 {
+        var h = std.hash.Wyhash.init(0xFC1695_0001);
+        h.update(std.mem.sliceAsBytes(fc.slice()));
+        return h.final();
+    }
+
     pub fn hashKey(kind: BackendKind, lang: KernelLanguage, source: []const u8, fn_name: []const u8, math_mode: MathMode) u64 {
+        return hashKeyFc(kind, lang, source, fn_name, math_mode, &.none);
+    }
+
+    /// `hashKey` plus the function-constant values; the empty set gives `hashKey`.
+    pub fn hashKeyFc(
+        kind: BackendKind,
+        lang: KernelLanguage,
+        source: []const u8,
+        fn_name: []const u8,
+        math_mode: MathMode,
+        fc: *const FnConstants,
+    ) u64 {
         var h = std.hash.Wyhash.init(0x5153_5053_4f32_0001); // "QSPSO2"
         h.update(&.{ @intFromEnum(kind), @intFromEnum(lang), @intCast(@intFromEnum(math_mode)) });
         const src_len: u64 = source.len;
@@ -527,6 +559,7 @@ pub const PipelineCache = struct {
         const fn_len: u64 = fn_name.len;
         h.update(std.mem.asBytes(&fn_len));
         h.update(fn_name);
+        h.update(std.mem.sliceAsBytes(fc.slice()));
         return h.final();
     }
 
@@ -714,7 +747,12 @@ pub const PipelineCache = struct {
                 .key = key,
                 .pipe = compiled,
                 .verify_name_owned = owned_name,
+                .fn_consts_owned = fc.*,
             };
+            if (fc.len > 0) {
+                entry.pipe.fn_consts = &entry.fn_consts_owned;
+                compiled.fn_consts = &entry.fn_consts_owned;
+            }
             self.map.put(self.allocator, key, entry) catch {
                 if (owned_name) |nm| self.allocator.free(nm);
                 self.allocator.destroy(entry);
@@ -786,8 +824,20 @@ pub const PipelineCache = struct {
         fn_name_z: [:0]const u8,
         math_mode: MathMode,
     ) Error!Pipeline {
-        const key = hashKey(dev.vt.kind, lang, source, fn_name_z, math_mode);
-        return self.getOrCompileByKey(dev, key, lang, source, fn_name_z, math_mode, &.none);
+        return self.getOrCompileLangFc(dev, lang, source, fn_name_z, math_mode, &.none);
+    }
+
+    pub fn getOrCompileLangFc(
+        self: *PipelineCache,
+        dev: Device,
+        lang: KernelLanguage,
+        source: []const u8,
+        fn_name_z: [:0]const u8,
+        math_mode: MathMode,
+        fc: *const FnConstants,
+    ) Error!Pipeline {
+        const key = hashKeyFc(dev.vt.kind, lang, source, fn_name_z, math_mode, fc);
+        return self.getOrCompileByKey(dev, key, lang, source, fn_name_z, math_mode, fc);
     }
 
     /// Zero-full-source-hash lookup/compile for immutable static / `@embedFile` shader sources.
@@ -823,7 +873,46 @@ pub const PipelineCache = struct {
 
     /// The pipeline if it was compiled before.
     pub fn findStatic(self: *PipelineCache, dev: Device, lang: KernelLanguage, k: StaticKey) ?Pipeline {
-        return self.find(hashStaticKey(dev.vt.kind, lang, k.source, k.name, k.math_mode));
+        return self.findStaticFc(dev, lang, k, &.none);
+    }
+
+    /// The specialized pipeline if it was compiled before with exact constant set `fc`.
+    pub fn findStaticFc(
+        self: *PipelineCache,
+        dev: Device,
+        lang: KernelLanguage,
+        k: StaticKey,
+        fc: *const FnConstants,
+    ) ?Pipeline {
+        return self.find(hashStaticKeyFc(dev.vt.kind, lang, k.source, k.name, k.math_mode, fc));
+    }
+
+    /// The specialized bundle pipeline if it was compiled before with exact constant set `fc`.
+    pub fn findBundleFc(
+        self: *PipelineCache,
+        dev: Device,
+        bundle: KernelBundle,
+        fc: *const FnConstants,
+    ) ?Pipeline {
+        const target = bundle.sourceFor(dev.vt.kind) orelse return null;
+        return self.findStaticFc(dev, target.lang, .{
+            .source = target.src,
+            .name = bundle.fn_name_z,
+            .math_mode = bundle.math_mode,
+        }, fc);
+    }
+
+    /// Request-path lookup for a specialized bundle pipeline that MUST have been compiled
+    /// at model load via `getOrCompileBundleFc`. Never compiles; returns
+    /// `Error.PipelineNotPrepared` on a miss so dispatch paths cannot build pipelines
+    /// inside a request.
+    pub fn requireBundleFc(
+        self: *PipelineCache,
+        dev: Device,
+        bundle: KernelBundle,
+        fc: *const FnConstants,
+    ) Error!Pipeline {
+        return self.findBundleFc(dev, bundle, fc) orelse Error.PipelineNotPrepared;
     }
 
     /// The pipeline of a key from `hashKey` or `hashStaticKey` if it was compiled before.
@@ -841,8 +930,36 @@ pub const PipelineCache = struct {
         dev: Device,
         bundle: KernelBundle,
     ) Error!Pipeline {
+        return self.getOrCompileBundleFc(dev, bundle, &.none);
+    }
+
+    /// Model-load entry point: `getOrCompileBundle` specialized with Metal function constants
+    /// `fc`; each distinct constant set hashes to its own cache entry.
+    ///
+    /// Callers MUST compile specialized pipelines at model load from the prebuilt `.metallib`
+    /// (`rt_jit == 0`), never on a request/dispatch path. Request paths must use
+    /// `requireBundleFc` (or `quickgroup_fusion.params.requireAndBindSpecialized`), which
+    /// cannot compile and fails closed with `Error.PipelineNotPrepared` on a miss.
+    pub fn getOrCompileBundleFc(
+        self: *PipelineCache,
+        dev: Device,
+        bundle: KernelBundle,
+        fc: *const FnConstants,
+    ) Error!Pipeline {
         const target = bundle.sourceFor(dev.vt.kind) orelse return Error.UnsupportedOperation;
-        return self.getOrCompileStatic(dev, target.lang, target.src, bundle.fn_name_z, bundle.math_mode);
+        return self.getOrCompileStaticFc(dev, target.lang, target.src, bundle.fn_name_z, bundle.math_mode, fc);
+    }
+
+    /// Background model-load pre-warm variant of `getOrCompileBundleFc` (`#1477`).
+    /// Never call on a request/dispatch path; use `requireBundleFc` there instead.
+    pub fn getOrCompileBundleFcBackground(
+        self: *PipelineCache,
+        dev: Device,
+        bundle: KernelBundle,
+        fc: *const FnConstants,
+    ) Error!Pipeline {
+        const target = bundle.sourceFor(dev.vt.kind) orelse return Error.UnsupportedOperation;
+        return self.getOrCompileStaticFcBackground(dev, target.lang, target.src, bundle.fn_name_z, bundle.math_mode, fc);
     }
 
     /// MSL convenience entry point (Metal backend).
@@ -854,6 +971,18 @@ pub const PipelineCache = struct {
         math_mode: MathMode,
     ) Error!Pipeline {
         return self.getOrCompileLang(dev, .msl, source, fn_name_z, math_mode);
+    }
+
+    /// MSL convenience entry point with function constants (Metal backend).
+    pub fn getOrCompileFc(
+        self: *PipelineCache,
+        dev: Device,
+        source: []const u8,
+        fn_name_z: [:0]const u8,
+        math_mode: MathMode,
+        fc: *const FnConstants,
+    ) Error!Pipeline {
+        return self.getOrCompileLangFc(dev, .msl, source, fn_name_z, math_mode, fc);
     }
 
     pub fn count(self: *PipelineCache) usize {

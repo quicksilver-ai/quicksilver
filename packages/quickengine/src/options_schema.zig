@@ -7,6 +7,7 @@
 //! `parseOptionsSchemaJson` and checks values with `validateOptionsJson`, which runs the same code.
 
 const std = @import("std");
+const qsyaml = @import("qsyaml");
 
 const Allocator = std.mem.Allocator;
 const Value = std.json.Value;
@@ -269,8 +270,12 @@ pub fn parseOptionsSchemaJson(
     errdefer arena.deinit();
     const aa = arena.allocator();
 
-    const root = std.json.parseFromSliceLeaky(Value, aa, json, .{ .allocate = .alloc_always }) catch |err| switch (err) {
+    const root = qsyaml.json.parseFromSliceLeaky(Value, aa, json, .{ .allocate = .alloc_always }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
+        error.NestingTooDeep => {
+            diag.set("the option list exceeds maximum JSON nesting depth ({d})", .{qsyaml.json.MAX_NESTING_DEPTH});
+            return error.InvalidOptionsSchema;
+        },
         else => {
             diag.set("the option list is not valid JSON ({s})", .{@errorName(err)});
             return error.InvalidOptionsSchema;
@@ -436,8 +441,12 @@ pub fn validateOptionsJsonSpecs(
     if (options_json.len == 0) return;
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
-    const root = std.json.parseFromSliceLeaky(Value, arena.allocator(), options_json, .{}) catch |err| switch (err) {
+    const root = qsyaml.json.parseFromSliceLeaky(Value, arena.allocator(), options_json, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
+        error.NestingTooDeep => {
+            diag.set("the engine options exceed maximum JSON nesting depth ({d})", .{qsyaml.json.MAX_NESTING_DEPTH});
+            return error.InvalidOptions;
+        },
         else => {
             diag.set("the engine options are not valid JSON ({s})", .{@errorName(err)});
             return error.InvalidOptions;
@@ -682,6 +691,50 @@ test "#1656: parsing and checking free everything when memory runs out" {
         }
     }.f;
     try std.testing.checkAllAllocationFailures(std.testing.allocator, run, .{});
+}
+
+test "#1708: option list and engine options accept depth 128 and refuse depth 129 cleanly" {
+    const a = std.testing.allocator;
+    const max_depth = qsyaml.json.MAX_NESTING_DEPTH;
+
+    const buildNested = struct {
+        fn make(allocator: Allocator, prefix: []const u8, brackets: usize, suffix: []const u8) ![]u8 {
+            var aw: std.Io.Writer.Allocating = .init(allocator);
+            errdefer aw.deinit();
+            try aw.writer.writeAll(prefix);
+            for (0..brackets) |_| try aw.writer.writeByte('[');
+            try aw.writer.writeByte('0');
+            for (0..brackets) |_| try aw.writer.writeByte(']');
+            try aw.writer.writeAll(suffix);
+            return aw.toOwnedSlice();
+        }
+    }.make;
+
+    // 1. parseOptionsSchemaJson: outer envelope is 3 levels deep ({, [, {).
+    const schema_prefix = "{\"schema\":1,\"options\":[{\"name\":\"nested\",\"type\":\"custom\",\"default\":";
+    const schema_suffix = ",\"help\":\"Nested default.\"}]}";
+    const schema_128 = try buildNested(a, schema_prefix, max_depth - 3, schema_suffix);
+    defer a.free(schema_128);
+    const schema_129 = try buildNested(a, schema_prefix, max_depth - 2, schema_suffix);
+    defer a.free(schema_129);
+
+    var diag: OptionsDiagnostic = .{};
+    var parsed_schema = try parseOptionsSchemaJson(a, schema_128, &diag);
+    defer parsed_schema.deinit();
+    try std.testing.expectEqual(OptionKind.unknown, parsed_schema.find("nested").?.kind);
+
+    try std.testing.expectError(error.InvalidOptionsSchema, parseOptionsSchemaJson(a, schema_129, &diag));
+    try std.testing.expect(std.mem.indexOf(u8, diag.message(), "maximum JSON nesting depth (128)") != null);
+
+    // 2. validateOptionsJson / validateOptionsJsonSpecs: outer object is 1 level deep ({).
+    const opts_128 = try buildNested(a, "{\"nested\":", max_depth - 1, "}");
+    defer a.free(opts_128);
+    const opts_129 = try buildNested(a, "{\"nested\":", max_depth, "}");
+    defer a.free(opts_129);
+
+    try validateOptionsJson(a, &parsed_schema, opts_128, &diag);
+    try std.testing.expectError(error.InvalidOptions, validateOptionsJson(a, &parsed_schema, opts_129, &diag));
+    try std.testing.expect(std.mem.indexOf(u8, diag.message(), "maximum JSON nesting depth (128)") != null);
 }
 
 test "#1656: a long refusal is cut, not lost" {
