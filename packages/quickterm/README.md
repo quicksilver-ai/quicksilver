@@ -8,6 +8,22 @@ Use it when a command must ask the user to pick one item, and must still work in
 
 It is not a full terminal library. It has no colors, no cursor control and no progress bars.
 
+## Install with qpk
+
+Run this in a [`qpk` project](../quickpack/README.md#example):
+
+```sh
+qpk add --kind lib github:quicksilver-ai/quicksilver//packages/quickterm
+```
+
+Then use the installed folder in your `build.zig.zon`:
+
+```zig
+.quickterm = .{ .path = ".quickpack/libs/quickterm" },
+```
+
+The [package overview](../README.md#install-a-package-with-qpk) shows how to choose a version, and how to install on another computer.
+
 ## Example
 
 Add the package to `build.zig.zon`, then import its module in `build.zig`. The [package overview](../README.md) shows both files in full.

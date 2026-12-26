@@ -8,6 +8,22 @@ Use it in the tests of any function that allocates memory and can fail. Normal t
 
 Do not use it outside tests: it needs `std.testing.allocator`. It does not simulate failures of files or networks.
 
+## Install with qpk
+
+Run this in a [`qpk` project](../quickpack/README.md#example):
+
+```sh
+qpk add --kind lib github:quicksilver-ai/quicksilver//packages/qsgate
+```
+
+Then use the installed folder in your `build.zig.zon`:
+
+```zig
+.qsgate = .{ .path = ".quickpack/libs/qsgate" },
+```
+
+The [package overview](../README.md#install-a-package-with-qpk) shows how to choose a version, and how to install on another computer.
+
 ## Example
 
 Add the package to `build.zig.zon`, then import its module in `build.zig`. The [package overview](../README.md) shows both files in full.

@@ -8,6 +8,10 @@ It also has math functions that several groups share, and tools that check compi
 
 Use it when you write a kernel for more than one type of GPU. For a kernel that runs only on Apple GPUs, you can write plain Metal instead.
 
+## Install with qpk
+
+`qpk add` downloads this package, but its build needs files outside its folder, so you cannot use it alone. Use a copy of the repository. The [package overview](../../README.md#install-a-package-with-qpk) lists the packages that `qpk` can install.
+
 ## Example
 
 A portable kernel uses names from the header in place of the keywords of one GPU language. This kernel doubles each number. Save it as `double_all.qk.hpp`, next to a copy of this repository:
