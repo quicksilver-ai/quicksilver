@@ -764,12 +764,15 @@ fn cmdApprove(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
             .positionals = &specs,
         });
     }
-    if (short_names.lookup(arg) != null) {
+    if (short_names.lookupWithRef(arg)) |sm| {
         var gen = try fetcher.openGenerationWrite(ctx.gpa, ctx.io, ctx.cli_env.homeEnv(), ctx.global_dir);
         defer gen.deinit();
         var m_opt = try parseOptionalManifest(ctx.gpa, &gen);
         defer if (m_opt) |*m| m.deinit();
-        const declared_name: ?[]const u8 = if (m_opt) |*m| findDeclaredDepOrAlias(m, arg) else null;
+        const declared_name: ?[]const u8 = if (sm.explicit_ref == null and m_opt != null)
+            findDeclaredDepOrAlias(&m_opt.?, arg)
+        else
+            null;
         if (declared_name == null) {
             const specs = [_][]const u8{arg};
             return runInstallWithGen(ctx, &gen, if (m_opt) |*m| m else null, null, .{
