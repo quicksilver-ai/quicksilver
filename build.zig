@@ -2103,6 +2103,14 @@ fn addZigCheckHandles(
     zc_sources_step.dependOn(&run_unit.step);
     zc_sources_step.dependOn(&run_check.step);
     zc_step.dependOn(zc_sources_step);
+
+    const run_vendored_json = b.addRunArtifact(exe);
+    run_vendored_json.addDirectoryArg(b.path("."));
+    run_vendored_json.addArg("--vendored-json");
+    run_vendored_json.has_side_effects = true;
+    const zc_vendored_json_step = b.step("zigcheck-vendored-json", "Verify materialized vendored mlx_serve_text obeys JSON-1-VENDOR (fails closed if missing)");
+    zc_vendored_json_step.dependOn(&run_vendored_json.step);
+
     return .{ .step = zc_step, .exe = exe, .skip_root_dir = detected_skip_root_dir };
 }
 

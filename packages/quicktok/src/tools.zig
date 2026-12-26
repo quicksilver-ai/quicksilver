@@ -5,13 +5,40 @@
 
 const std = @import("std");
 const mlx_serve_text = @import("mlx_serve_text");
-const normalize = @import("normalize.zig");
 
 const Allocator = std.mem.Allocator;
 
 pub const ParsedToolCall = mlx_serve_text.tools_parse.ParsedToolCall;
+pub const ReadStatus = mlx_serve_text.tools_parse.ReadStatus;
+pub const CallSpan = mlx_serve_text.tools_parse.CallSpan;
 pub const ForcedTool = mlx_serve_text.tools_choice.ForcedTool;
 pub const ToolScan = mlx_serve_text.stream_gate.ToolScan;
+
+/// How the model reply text ended, used by the single post-parser owner to decide
+/// whether an `.open` parameter-list call (every parameter complete, closing tag absent)
+/// may execute.
+pub const TextEnd = enum {
+    /// Model ended generation naturally (EOS or its own generation-config stop token).
+    model_stop,
+    /// Generation stopped due to `max_tokens` (`finish_reason == "length"`).
+    length,
+    /// Generation was stopped by a client-supplied `stop` string.
+    stop_string,
+};
+
+/// Result of `parseToolCallsFromContentAlloc`: accepted calls plus any visible text that
+/// must still be delivered to the client in `content` (leading prose and any cut or
+/// unreadable calls preserved in order).
+pub const ParsedToolResult = struct {
+    calls: []ParsedToolCall,
+    content: []u8,
+
+    pub fn deinit(self: *ParsedToolResult, allocator: Allocator) void {
+        freeParsedToolCalls(allocator, self.calls);
+        allocator.free(self.content);
+        self.* = undefined;
+    }
+};
 
 const muse_mod = mlx_serve_text.muse;
 const inkling_mod = mlx_serve_text.inkling;
@@ -130,35 +157,74 @@ fn withoutInklingThinking(allocator: Allocator, text: []const u8) Allocator.Erro
     return try out.toOwnedSlice(allocator);
 }
 
-fn withinRawBracketDepth(text: []const u8, max_depth: usize) bool {
-    var depth: usize = 0;
-    for (text) |b| {
-        switch (b) {
-            '{', '[' => {
-                depth += 1;
-                if (depth > max_depth) return false;
-            },
-            '}', ']' => depth -|= 1,
-            else => {},
-        }
-    }
-    return true;
+/// Single completeness decision rule (#1796): `.whole` and `.repaired` calls always
+/// execute; `.open` executes only when the model ended generation naturally; `.cut` and
+/// `.unreadable` never execute.
+fn isAcceptedRead(read: ReadStatus, text_end: TextEnd) bool {
+    return switch (read) {
+        .whole, .repaired => true,
+        .open => text_end == .model_stop,
+        .cut, .unreadable => false,
+    };
 }
 
-/// Single extraction chokepoint for both non-streaming and streaming `/v1/chat/completions`:
-/// strips Muse `to=self` reasoning (`withoutMuseReasoning`) and Inkling `<|content_thinking|>`,
-/// enforces the JSON nesting-depth guard before any parser runs (preventing `std.json.Stringify`
-/// panics past 256 levels), runs dialect dispatch (`parseToolCallsFromContent`), filters
-/// inferred raw-JSON calls, falls back to bare-JSON inference against declared `tools_json`,
-/// enforces `parallel_tool_calls: false`, hoists misplaced required params, and coerces
-/// argument types (matching `mlx-serve` pipeline order).
-/// Caller owns returned slice and each call's `name` and `arguments` (`freeParsedToolCalls`).
+/// Remove the byte spans of accepted calls from `src`, preserving prose and any rejected
+/// (cut/unreadable) calls in exact source order. Handles identical/overlapping spans
+/// (such as bare JSON arrays whose elements share one span) by removing each span once.
+fn buildRemainingContentAlloc(
+    allocator: Allocator,
+    src: []const u8,
+    accepted_spans: []CallSpan,
+) Allocator.Error![]u8 {
+    // Insertion-sort spans by start offset (typically 1..8 calls).
+    var i: usize = 1;
+    while (i < accepted_spans.len) : (i += 1) {
+        const key = accepted_spans[i];
+        var j: usize = i;
+        while (j > 0 and accepted_spans[j - 1].start > key.start) : (j -= 1) {
+            accepted_spans[j] = accepted_spans[j - 1];
+        }
+        accepted_spans[j] = key;
+    }
+
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    var cursor: usize = 0;
+    for (accepted_spans) |sp| {
+        const s = @min(sp.start, src.len);
+        const e = @min(sp.end, src.len);
+        if (s > cursor) {
+            try out.appendSlice(allocator, src[cursor..s]);
+        }
+        if (e > cursor) cursor = e;
+    }
+    if (cursor < src.len) {
+        try out.appendSlice(allocator, src[cursor..]);
+    }
+    const trimmed = std.mem.trim(u8, out.items, " \t\r\n");
+    const copy = try allocator.dupe(u8, trimmed);
+    out.deinit(allocator);
+    return copy;
+}
+
+/// Single extraction and completeness chokepoint for both non-streaming and streaming
+/// `/v1/chat/completions` (#1668, #1742, #1796):
+/// 1. Strips Muse `to=self` reasoning (`withoutMuseReasoning`) and Inkling `<|content_thinking|>`.
+/// 2. Runs dialect dispatch (`parseToolCallsFromContent`), filters inferred raw-JSON calls,
+///    and falls back to bare-JSON inference when no structured calls were proposed.
+/// 3. Applies the single `ReadStatus` + `TextEnd` completeness gate BEFORE `parallel_tool_calls`,
+///    forced `tool_choice`, hoisting, or schema coercion.
+/// 4. Returns `null` when zero calls pass (so the caller delivers the text and true finish_reason),
+///    or `ParsedToolResult{ .calls, .content }` keeping good calls and placing any rejected calls'
+///    text into `content` in order.
+/// Caller owns returned `ParsedToolResult` (`deinit`).
 pub fn parseToolCallsFromContentAlloc(
     allocator: Allocator,
     content_text: []const u8,
     tools_json: ?[]const u8,
     allow_parallel: bool,
-) Allocator.Error!?[]ParsedToolCall {
+    text_end: TextEnd,
+) Allocator.Error!?ParsedToolResult {
     if (content_text.len == 0) return null;
 
     const no_muse = try muse_mod.withoutMuseReasoning(allocator, content_text);
@@ -170,48 +236,84 @@ pub fn parseToolCallsFromContentAlloc(
     const src = no_inkling orelse after_muse;
     if (src.len == 0) return null;
 
-    // Fail-closed JSON nesting guard before any model-output parser runs (#1616/#1668):
-    // guards raw nesting, lone-quote XML preambles, and string-encoded JSON arguments.
-    // Too-deep replies return `null` (stay visible as text, no call made, never panic).
-    if (!normalize.checkJsonNestingDepth(src, normalize.MAX_JSON_NESTING_DEPTH) or
-        !withinRawBracketDepth(src, normalize.MAX_JSON_NESTING_DEPTH))
-    {
-        return null;
-    }
-    if (tools_json) |tj| {
-        if (!normalize.checkJsonNestingDepth(tj, normalize.MAX_JSON_NESTING_DEPTH)) return null;
-    }
-
     var parsed_calls = try mlx_serve_text.tools_parse.parseToolCallsFromContent(allocator, src);
     if (parsed_calls) |c| {
         if (tools_json) |tj| {
             parsed_calls = try mlx_serve_text.tools_schema.filterInferredBySchema(allocator, c, tj);
         }
     }
-    var calls = parsed_calls orelse
+    const raw_calls = parsed_calls orelse
         (if (tools_json) |tj|
             try mlx_serve_text.tools_json_infer.inferBareJsonToolCallsFromContent(allocator, src, tj)
         else
             null) orelse
         return null;
 
-    if (!allow_parallel and calls.len > 1) {
-        for (calls[1..]) |tc| {
+    // Partition proposals via the single completeness rule before any downstream mutation.
+    var good: std.ArrayList(ParsedToolCall) = .empty;
+    errdefer {
+        for (good.items) |tc| {
             allocator.free(tc.name);
             allocator.free(tc.arguments);
         }
-        const kept = calls[0];
-        allocator.free(calls);
-        const one = try allocator.alloc(ParsedToolCall, 1);
-        one[0] = kept;
-        calls = one;
+        good.deinit(allocator);
     }
+    var accepted_spans: std.ArrayList(CallSpan) = .empty;
+    defer accepted_spans.deinit(allocator);
+    var rejected_count: usize = 0;
+
+    // Transfer ownership of each item from `raw_calls` to `good` or free immediately.
+    var consumed: usize = 0;
+    errdefer {
+        for (raw_calls[consumed..]) |tc| {
+            allocator.free(tc.name);
+            allocator.free(tc.arguments);
+        }
+        allocator.free(raw_calls);
+    }
+    for (raw_calls) |tc| {
+        consumed += 1;
+        if (isAcceptedRead(tc.read, text_end)) {
+            try good.append(allocator, tc);
+            try accepted_spans.append(allocator, tc.span);
+        } else {
+            allocator.free(tc.name);
+            allocator.free(tc.arguments);
+            rejected_count += 1;
+        }
+    }
+    allocator.free(raw_calls);
+
+    if (good.items.len == 0) {
+        good.deinit(allocator);
+        return null;
+    }
+
+    const remaining_content = if (rejected_count == 0)
+        try allocator.dupe(u8, visibleToolPreamble(content_text))
+    else
+        try buildRemainingContentAlloc(allocator, src, accepted_spans.items);
+    errdefer allocator.free(remaining_content);
+
+    if (!allow_parallel and good.items.len > 1) {
+        for (good.items[1..]) |tc| {
+            allocator.free(tc.name);
+            allocator.free(tc.arguments);
+        }
+        good.shrinkRetainingCapacity(1);
+    }
+
+    const calls = try good.toOwnedSlice(allocator);
+    errdefer freeParsedToolCalls(allocator, calls);
 
     if (tools_json) |tj| {
         try mlx_serve_text.tools_schema.hoistMisplacedRequiredParams(allocator, calls, tj);
         try mlx_serve_text.tools_schema.coerceToolArgsToSchema(allocator, calls, tj);
     }
-    return calls;
+    return .{
+        .calls = calls,
+        .content = remaining_content,
+    };
 }
 
 /// Leading visible prose before the first tool-call markup opener (empty slice when the
