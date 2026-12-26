@@ -2456,9 +2456,6 @@ test "gpu: #1060 stock utils() prelude (bf16 precise::exp/down_silu, fast::exp, 
         const msg = cap.buf[0..cap.len];
         try std.testing.expect(std.mem.indexOf(u8, msg, "PipelineCompileFailed:") != null);
         try std.testing.expect(std.mem.indexOf(u8, msg, "definitely_undeclared_ident_1060") != null);
-        // Clear latched error so subsequent tests start clean.
-        var drain: [512]u8 = undefined;
-        _ = m.takeError(&drain);
     }
     try case.finish();
 }

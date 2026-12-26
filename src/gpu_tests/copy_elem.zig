@@ -4260,9 +4260,7 @@ test "gpu: #1666 a scatter with more than 2^32 index entries is refused, not hal
     defer l.deinit();
     // The last entry is number 2^32 - 1, the last one the kernel can count.
     try std.testing.expectEqual([4]i32{ 1, 1, 1, 1 }, (try scatterLastColumn(&l, 1 << 30)) orelse return error.Refused);
-    // The first error stays until it is taken, so drop one that an earlier test left.
     var buf: [1024]u8 = undefined;
-    _ = m.takeError(&buf);
     if (try scatterLastColumn(&l, (1 << 30) + 16)) |got| {
         std.debug.print("the last column of each row: {any}\n", .{got});
         return error.NotRefused;
@@ -4282,7 +4280,6 @@ test "gpu: #1666 a refusal names the size and the limit" {
     defer _ = m.mlx_array_free(wide);
     try std.testing.expectEqual(0, m.mlx_broadcast_to(&wide, one, &[_]c_int{ 65536, 65536 }, 2, s));
     var buf: [1024]u8 = undefined;
-    _ = m.takeError(&buf);
     var res: m.mlx_array = .{};
     defer _ = m.mlx_array_free(res);
     // The unary kernels are `unread`. The array itself has one element in memory.

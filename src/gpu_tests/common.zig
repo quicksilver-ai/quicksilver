@@ -5,6 +5,27 @@ const std = @import("std");
 const qs = @import("quicksilver");
 const test_operands = @import("qs_test_operands");
 
+/// `scripts/ci/gpu_test_runner.zig` calls this before each test. The first `mlx_*` error of the process
+/// stays until it is taken, so without this a test can read the message of an earlier one.
+export fn qs_gpu_test_before_each() void {
+    qs.mlx.dropLatchedErrorUnless(false);
+}
+
+fn leaveAnError() !void {
+    try std.testing.expect(!qs.mlx.errorPending());
+    qs.mlx.latchErrorForTest("left by an earlier test");
+    try std.testing.expect(qs.mlx.errorPending());
+}
+
+// Each of the two leaves an error, so the second one that runs fails if the runner does not drop it.
+test "gpu: a stored error does not reach the next test (1 of 2)" {
+    try leaveAnError();
+}
+
+test "gpu: a stored error does not reach the next test (2 of 2)" {
+    try leaveAnError();
+}
+
 pub const Fp32SubnormalMode = enum {
     ftz,
     ieee_subnormals,
