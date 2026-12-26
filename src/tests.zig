@@ -192,7 +192,7 @@ test "replay: command recording, inline bytes pool, and patch slot bounds" {
     try b.bindBytes(1, std.mem.asBytes(&param));
     try b.bindPatchSlot(2, 0);
     b.setSharedMem(1024, 0);
-    try b.finish(dummy_pso, .{ 16, 1, 1 }, .{ 64, 1, 1 }, true, false);
+    try b.finish(qs.op_contract.mintTestTicket(), dummy_pso, .{ 16, 1, 1 }, .{ 64, 1, 1 }, true, false);
 
     try std.testing.expectEqual(@as(usize, 1), g.cmdCount());
     try std.testing.expectEqual(@as(usize, 3), g.bindings.items.len);
@@ -4558,7 +4558,7 @@ test "Area 4 Slice C (#392 F01-F04, F11): translated qs_metal.h facts & qs_encod
         var cmd_b = graph.beginCmd();
         const fake_t = try qs.Tensor.initContiguous(@ptrCast(&fake_buf_val), 0, null, &.{4}, .float32);
         try cmd_b.bindTensor(0, fake_t);
-        try cmd_b.finish(pso, .{ 1, 1, 1 }, .{ 1, 1, 1 }, false, false);
+        try cmd_b.finish(qs.op_contract.mintTestTicket(), pso, .{ 1, 1, 1 }, .{ 1, 1, 1 }, false, false);
 
         const stream: qs.Stream = .{ .vt = &vt, .raw = @ptrCast(&fake_stream_val) };
         var cb = try qs.CommandBuffer.begin(stream, false);
@@ -8122,7 +8122,7 @@ test "ReplayGraph: K3 host-address-range overlap orders distinct handles on non-
         .{ .old_off = 768, .size = 256 },
     };
 
-    const ticket = qs.op_contract.mintReplayTicket();
+    const ticket = qs.op_contract.mintTestTicket();
 
     // Direction A (non-Metal): writer on whole cache (`h_whole`, [0, 4096)) -> reader on sub-slice (`h_slice`, [1024, 2048)),
     // plus independent reader on adjacent non-overlapping span (`h_disjoint`, [4096, 5120)) and RO weight.
@@ -9184,7 +9184,7 @@ test "#1155 TensorLoc owner: nested replay buffer+inline patch, bounds/N3, slice
         defer inner.deinit();
         var cb = inner.beginCmd();
         try cb.bindPatchSlotOffset(0, 0, 8); // span_len == 0!
-        try cb.finish(pso, .{ 1, 1, 1 }, .{ 1, 1, 1 }, true, false);
+        try cb.finish(qs.op_contract.mintTestTicket(), pso, .{ 1, 1, 1 }, .{ 1, 1, 1 }, true, false);
 
         var sink = qs.ReplayGraph.init(std.testing.allocator);
         defer sink.deinit();
@@ -9267,7 +9267,7 @@ test "#1155 TensorLoc owner: nested replay buffer+inline patch, bounds/N3, slice
         defer inner_w.deinit();
         var rec_in_w: qs.Encoder = .{ .vt = &StubVt.vt, .raw = null };
         try rec_in_w.attachRecorder(&inner_w);
-        const custom_ticket = qs.op_contract.mintReplayTicket();
+        const custom_ticket = qs.op_contract.mintTestTicket();
         try rec_in_w.bindPipeline(custom_ticket, pso_write_slot0);
         try rec_in_w.setTensor(neg_t, 0);
         try rec_in_w.launchThreadgroups(custom_ticket, .{ 1, 1, 1 }, .{ 1, 1, 1 });
@@ -10322,21 +10322,22 @@ test "#484 ReplayGraph: bakeReplayBatch promotes divisible dispatchThreads and p
     const cap_inline = try (try qs.Tensor.initInline(&cap_scalar_bytes, &.{1}, .float32)).withPatch(1);
     const cap_buf = try (try qs.Tensor.initContiguous(@ptrCast(&fake_buf_obj), 0, null, &.{16}, .float32)).withPatch(0);
 
+    const tt = qs.op_contract.mintTestTicket();
     {
         var b0 = graph.beginCmd();
         try b0.bindTensor(0, cap_buf);
         try b0.bindTensorReadOnly(1, cap_inline);
-        try b0.finish(pso, .{ 1024, 8, 1 }, .{ 256, 4, 1 }, false, false);
+        try b0.finish(tt, pso, .{ 1024, 8, 1 }, .{ 256, 4, 1 }, false, false);
     }
     {
         var b1 = graph.beginCmd();
         try b1.bindTensor(0, cap_buf);
-        try b1.finish(pso, .{ 1000, 1, 1 }, .{ 256, 1, 1 }, false, true);
+        try b1.finish(tt, pso, .{ 1000, 1, 1 }, .{ 256, 1, 1 }, false, true);
     }
     {
         var b2 = graph.beginCmd();
         try b2.bindTensor(0, cap_buf);
-        try b2.finish(pso, .{ 16, 1, 1 }, .{ 256, 1, 1 }, false, false);
+        try b2.finish(tt, pso, .{ 16, 1, 1 }, .{ 256, 1, 1 }, false, false);
     }
 
     try graph.bakeReplayBatch();

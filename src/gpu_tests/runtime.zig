@@ -57,17 +57,18 @@ test "gpu: Wave 19 baked ReplayGraph cached-IMP batch replay 0-ULP parity (sched
     var graph = qs.ReplayGraph.init(std.testing.allocator);
     defer graph.deinit();
     {
+        const tt = qs.op_contract.mintTestTicket();
         var b0 = graph.beginCmd();
         try b0.bindPatchSlotOffset(0, 0, slice_bytes);
         try b0.bindTensor(1, mid_t);
         try b0.bindBytes(2, std.mem.asBytes(&p0));
-        try b0.finish(pso, .{ @intCast(n_elems), 1, 1 }, .{ 64, 1, 1 }, false, false);
+        try b0.finish(tt, pso, .{ @intCast(n_elems), 1, 1 }, .{ 64, 1, 1 }, false, false);
 
         var b1 = graph.beginCmd();
         try b1.bindTensor(0, mid_t);
         try b1.bindPatchSlotOffset(1, 1, slice_bytes);
         try b1.bindBytes(2, std.mem.asBytes(&p1));
-        try b1.finish(pso, .{ @intCast(n_elems), 1, 1 }, .{ 64, 1, 1 }, false, true);
+        try b1.finish(tt, pso, .{ @intCast(n_elems), 1, 1 }, .{ 64, 1, 1 }, false, true);
     }
 
     const modes = [_]qs.ReplayGraph.BarrierMode{ .scheduled, .every_cmd, .none };
@@ -278,12 +279,12 @@ test "gpu: T-P0-TGMEM (#481) sticky setThreadgroupMemoryLength resets across dis
             var c0 = graph.beginCmd();
             try c0.bindTensor(0, out_t);
             c0.setSharedMem(24 * 1024, 0);
-            try c0.finish(pso_dyn, .{ 1, 1, 1 }, .{ 32, 1, 1 }, true, false);
+            try c0.finish(tt, pso_dyn, .{ 1, 1, 1 }, .{ 32, 1, 1 }, true, false);
         }
         {
             var c1 = graph.beginCmd();
             try c1.bindTensor(0, out_t);
-            try c1.finish(pso_static, .{ 1, 1, 1 }, .{ 32, 1, 1 }, true, true);
+            try c1.finish(tt, pso_static, .{ 1, 1, 1 }, .{ 32, 1, 1 }, true, true);
         }
         var cb = try ctx.beginCommandBuffer(false);
         defer cb.release();
@@ -608,7 +609,7 @@ test "gpu: #1022 WrapCache overlapping unequal spans (whole<->slice, reverse con
     var exec_arena = try ctx.createArena(2 * 1024 * 1024);
     defer exec_arena.deinit();
 
-    const ticket = qs.op_contract.mintReplayTicket();
+    const ticket = qs.op_contract.mintTestTicket();
 
     // Case (a1): write WHOLE (42.5) -> read SLICE in one concurrent ReplayGraph.
     {

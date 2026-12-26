@@ -516,18 +516,32 @@ pub fn OpContract(comptime Arg: type, comptime Route: type, comptime Scalars: ty
     };
 }
 
+/// Private in-process provenance sentinels for `DispatchTicket` (#1747).
+/// Each distinct `var` has a unique non-null address known only inside `src/op_contract/root.zig`.
+/// Zeroed (`std.mem.zeroes`), uninitialized, or caller-forged tickets cannot match any sentinel
+/// and fail closed in `checkBind` in all build modes (including `ReleaseFast`).
+var ticket_origin_validated: u8 = 0;
+var ticket_origin_exempt_mlx: u8 = 0;
+var ticket_origin_exempt_replay: u8 = 0;
+var ticket_origin_exempt_test: u8 = 0;
+
 const ValidateWitness = struct {
     _route_kernels: []const u64,
+    _origin: ?*const u8,
 };
 
 /// Type-level dispatch authorization token passed to `Encoder.bindPipeline`,
-/// `Encoder.launchThreadgroups`, and `Encoder.launchThreads`.
+/// `Encoder.bindSpecializedPipeline`, `Encoder.launchThreadgroups`, `Encoder.launchThreads`,
+/// and `ReplayGraph.CmdBuilder.finish`.
 ///
-/// The single required field has no default value so `.{}` literals fail to compile.
-/// `zigcheck` confines the field name (`OA-V1-W`), the type name (`OA-V1-T`), and
-/// exemption mints (`OA-V1-TM`, `OA-V1-TR`, `OA-V1-TU`, `OA-V1-W`) to their declared owners.
+/// Required fields have no default values so `.{}` literals fail to compile. Runtime provenance
+/// (`dispatch_ticket_origin`) refuses zeroed (`std.mem.zeroes`) or caller-forged tickets in all
+/// build modes (`#1747`). `zigcheck` confines the field names (`OA-V1-W`), the type name
+/// (`OA-V1-T`), and exemption mints (`OA-V1-TM`, `OA-V1-TR`, `OA-V1-TU`, `OA-V1-W`) to their
+/// declared owners.
 pub const DispatchTicket = struct {
     dispatch_ticket_kernels: ?[]const u64,
+    dispatch_ticket_origin: ?*const u8,
 };
 
 /// Result returned by `validate`, carrying the checked route, dims, and route kernel IDs.
@@ -541,41 +555,64 @@ pub fn Validated(comptime Route: type, comptime Dims: type) type {
 
         /// Mints a `DispatchTicket` authorized exclusively for the validated route's kernel list.
         pub fn ticket(self: @This()) DispatchTicket {
-            return .{ .dispatch_ticket_kernels = self._witness._route_kernels };
+            return .{
+                .dispatch_ticket_kernels = self._witness._route_kernels,
+                .dispatch_ticket_origin = self._witness._origin,
+            };
         }
     };
 }
 
-/// Verifies `kernel_id` against `ticket`'s authorized sorted kernel-ID slice.
-/// Exempt tickets (`null`) pass; validated tickets fail closed with `UnvalidatedDispatch`
-/// on `kernel_id == 0` or any kernel outside the validated route's list.
+/// Verifies `ticket` provenance and `kernel_id` against `ticket`'s authorized sorted kernel-ID
+/// slice in all build modes (including `ReleaseFast`).
+/// Zeroed, caller-forged, or tampered tickets always fail closed with `UnvalidatedDispatch`.
 pub fn checkBind(t: DispatchTicket, kernel_id: u64) DispatchError!void {
-    const allowed = t.dispatch_ticket_kernels orelse return;
-    if (kernel_id == 0) return DispatchError.UnvalidatedDispatch;
-    var lo: usize = 0;
-    var hi: usize = allowed.len;
-    while (lo < hi) {
-        const mid = lo + (hi - lo) / 2;
-        const v = allowed[mid];
-        if (v == kernel_id) return;
-        if (v < kernel_id) {
-            lo = mid + 1;
-        } else {
-            hi = mid;
+    if (t.dispatch_ticket_origin == &ticket_origin_validated) {
+        const allowed = t.dispatch_ticket_kernels orelse return DispatchError.UnvalidatedDispatch;
+        if (kernel_id == 0) return DispatchError.UnvalidatedDispatch;
+        var lo: usize = 0;
+        var hi: usize = allowed.len;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            const v = allowed[mid];
+            if (v == kernel_id) return;
+            if (v < kernel_id) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        return DispatchError.UnvalidatedDispatch;
+    }
+    if (t.dispatch_ticket_kernels == null) {
+        if (t.dispatch_ticket_origin == &ticket_origin_exempt_mlx or
+            t.dispatch_ticket_origin == &ticket_origin_exempt_replay)
+        {
+            return;
+        }
+        if (comptime @import("builtin").is_test) {
+            if (t.dispatch_ticket_origin == &ticket_origin_exempt_test) return;
         }
     }
     return DispatchError.UnvalidatedDispatch;
 }
 
-/// Exempt dispatch ticket for `packages/quickmlx/src/mlx.zig` (confined by `zigcheck` row `OA-V1-TM`).
+/// Exempt dispatch ticket for `packages/quickmlx/src/mlx.zig` (confined to `op_contract_internal`
+/// and `zigcheck` row `OA-V1-TM`; never exposed on public `op_contract`).
 pub fn mintMlxCompatTicket() DispatchTicket {
-    return .{ .dispatch_ticket_kernels = null };
+    return .{
+        .dispatch_ticket_kernels = null,
+        .dispatch_ticket_origin = &ticket_origin_exempt_mlx,
+    };
 }
 
-/// Exempt dispatch ticket for `src/replay.zig` (replays commands recorded under tickets;
-/// confined by `zigcheck` row `OA-V1-TR`).
+/// Exempt dispatch ticket for `src/replay.zig` (confined to `op_contract_internal` and `zigcheck`
+/// row `OA-V1-TR`; never exposed on public `op_contract`).
 pub fn mintReplayTicket() DispatchTicket {
-    return .{ .dispatch_ticket_kernels = null };
+    return .{
+        .dispatch_ticket_kernels = null,
+        .dispatch_ticket_origin = &ticket_origin_exempt_replay,
+    };
 }
 
 /// Exempt dispatch ticket for unit and integration tests only (compile error outside `zig test`;
@@ -586,7 +623,10 @@ pub fn mintTestTicket() DispatchTicket {
             @compileError("op_contract.mintTestTicket is test-only");
         }
     }
-    return .{ .dispatch_ticket_kernels = null };
+    return .{
+        .dispatch_ticket_kernels = null,
+        .dispatch_ticket_origin = &ticket_origin_exempt_test,
+    };
 }
 
 /// Checked element count and half-open byte interval `[byte_lo, byte_hi)` touched by a strided view.
@@ -1062,7 +1102,10 @@ pub fn validate(
     return .{
         .route = route,
         .dims = need.dims,
-        ._witness = .{ ._route_kernels = route_kernel_ids.get(route) },
+        ._witness = .{
+            ._route_kernels = route_kernel_ids.get(route),
+            ._origin = &ticket_origin_validated,
+        },
     };
 }
 
@@ -1510,7 +1553,10 @@ test "op_contract: kernelId, comptimeKernelIds sorting, checkBind binary search,
     for (1..ids.len) |i| {
         try std.testing.expect(ids[i - 1] < ids[i]);
     }
-    const t: DispatchTicket = .{ .dispatch_ticket_kernels = ids };
+    const t: DispatchTicket = .{
+        .dispatch_ticket_kernels = ids,
+        .dispatch_ticket_origin = &ticket_origin_validated,
+    };
     for (names) |name| {
         try checkBind(t, kernelId(name));
     }
@@ -1520,7 +1566,10 @@ test "op_contract: kernelId, comptimeKernelIds sorting, checkBind binary search,
     try std.testing.expectError(DispatchError.UnvalidatedDispatch, checkBind(t, ids[ids.len - 1] + 1));
 
     // Empty slice in ticket fails closed.
-    const empty_t: DispatchTicket = .{ .dispatch_ticket_kernels = &.{} };
+    const empty_t: DispatchTicket = .{
+        .dispatch_ticket_kernels = &.{},
+        .dispatch_ticket_origin = &ticket_origin_validated,
+    };
     try std.testing.expectError(DispatchError.UnvalidatedDispatch, checkBind(empty_t, kernelId("gemm_v0")));
 
     // Exempt mints accept any kernel ID (including 0 for synthetic pipelines).
@@ -1528,6 +1577,50 @@ test "op_contract: kernelId, comptimeKernelIds sorting, checkBind binary search,
     try checkBind(mintTestTicket(), 0);
     try checkBind(mintMlxCompatTicket(), kernelId("mlx_k"));
     try checkBind(mintReplayTicket(), kernelId("replay_k"));
+}
+
+test "op_contract (#1747): zeroed, forged, and tampered DispatchTicket and Validated are refused" {
+    const zero_ticket = std.mem.zeroes(DispatchTicket);
+    try std.testing.expectError(DispatchError.UnvalidatedDispatch, checkBind(zero_ticket, kernelId("any_kernel")));
+    try std.testing.expectError(DispatchError.UnvalidatedDispatch, checkBind(zero_ticket, 0));
+
+    // Caller-forged origin pointing to an unrelated variable is refused even with null kernels.
+    var fake_origin: u8 = 0;
+    const forged_exempt: DispatchTicket = .{
+        .dispatch_ticket_kernels = null,
+        .dispatch_ticket_origin = &fake_origin,
+    };
+    try std.testing.expectError(DispatchError.UnvalidatedDispatch, checkBind(forged_exempt, kernelId("any_kernel")));
+
+    const fake_ids = [_]u64{kernelId("any_kernel")};
+    const forged_validated: DispatchTicket = .{
+        .dispatch_ticket_kernels = &fake_ids,
+        .dispatch_ticket_origin = &fake_origin,
+    };
+    try std.testing.expectError(DispatchError.UnvalidatedDispatch, checkBind(forged_validated, kernelId("any_kernel")));
+
+    // Tampered validated origin with null kernels is refused.
+    const tampered_validated: DispatchTicket = .{
+        .dispatch_ticket_kernels = null,
+        .dispatch_ticket_origin = &ticket_origin_validated,
+    };
+    try std.testing.expectError(DispatchError.UnvalidatedDispatch, checkBind(tampered_validated, kernelId("any_kernel")));
+
+    // Tampered exempt origin with non-null kernels is refused.
+    const tampered_exempt: DispatchTicket = .{
+        .dispatch_ticket_kernels = &fake_ids,
+        .dispatch_ticket_origin = &ticket_origin_exempt_mlx,
+    };
+    try std.testing.expectError(DispatchError.UnvalidatedDispatch, checkBind(tampered_exempt, kernelId("any_kernel")));
+
+    // Zeroed Validated(Route, Dims).ticket() has null origin and is refused.
+    const DummyRoute = enum(u8) { r0 = 0 };
+    const zero_validated = std.mem.zeroes(Validated(DummyRoute, void));
+    try std.testing.expectError(DispatchError.UnvalidatedDispatch, checkBind(zero_validated.ticket(), kernelId("any_kernel")));
+    try std.testing.expectError(DispatchError.UnvalidatedDispatch, checkBind(zero_validated.ticket(), 0));
+}
+
+test "op_contract: pipelineKernelId and isByteOffsetAligned" {
 
     // Family-level pipelineKernelId maps runtime-generated `qs_ck_*` names to CUSTOM_KERNEL_FAMILY_NAME,
     // leaving static names, bare `qs_ck_`, and empty names distinct.

@@ -320,6 +320,7 @@ pub const AliasConflict = struct {
 };
 
 pub const DispatchCmd = struct {
+    ticket: op_contract.DispatchTicket,
     pso: Pipeline,
     binding_start: u32,
     binding_count: u8,
@@ -435,6 +436,7 @@ pub const ReplayGraph = struct {
         self.baked_binds.ensureTotalCapacity(self.allocator, self.bindings.items.len) catch return Error.OutOfMemory;
 
         for (self.cmds.items) |cmd| {
+            op_contract.checkBind(cmd.ticket, cmd.pso.kernel_id) catch return Error.UnvalidatedDispatch;
             if (cmd.pso.vt != vt) return;
             if (@as(u64, cmd.binding_start) + @as(u64, cmd.binding_count) > self.bindings.items.len) return;
             if (cmd.grid[0] == 0 or cmd.grid[1] == 0 or cmd.grid[2] == 0) return;
@@ -625,13 +627,16 @@ pub const ReplayGraph = struct {
 
         pub fn finish(
             self: *CmdBuilder,
+            ticket: op_contract.DispatchTicket,
             pso: Pipeline,
             grid: [3]u32,
             tg: [3]u32,
             use_threadgroups: bool,
             barrier_before: bool,
         ) Error!void {
+            op_contract.checkBind(ticket, pso.kernel_id) catch return Error.UnvalidatedDispatch;
             self.graph.cmds.append(self.graph.allocator, .{
+                .ticket = ticket,
                 .pso = pso,
                 .binding_start = self.binding_start,
                 .binding_count = self.binding_count,
@@ -858,6 +863,9 @@ pub const ReplayGraph = struct {
     ) Error!void {
         try enc.checkLive();
         try self.checkLive(patch_tensors, barrier_mode, enc.vt.kind);
+        for (self.cmds.items) |cmd| {
+            op_contract.checkBind(cmd.ticket, cmd.pso.kernel_id) catch return Error.UnvalidatedDispatch;
+        }
         if (enc.raw != null) {
             for (patch_tensors) |pt| {
                 if (pt.owner) |own| {
@@ -936,14 +944,15 @@ pub const ReplayGraph = struct {
             }
         }
 
-        const replay_ticket = op_contract.mintReplayTicket();
         var last_pso_raw: ?*anyopaque = null;
+        var last_kernel_id: u64 = 0;
         for (self.cmds.items, 0..) |cmd, ci| {
             if (cmd.pso.vt != enc.vt) return Error.UnsupportedOperation;
             if (comptime VERIFY_READONLY_INPUTS) {
                 if (enc.raw != null and enc.recorder == null and cmd.pso.kernel_id == CUSTOM_KERNEL_ID) {
                     try self.replayVerifiedCustomCmd(enc, cmd, patch_tensors);
                     last_pso_raw = null;
+                    last_kernel_id = 0;
                     continue;
                 }
             }
@@ -953,9 +962,10 @@ pub const ReplayGraph = struct {
                 .every_cmd => ci > 0,
             };
             if (do_barrier) enc.memoryBarrierBuffers();
-            if (last_pso_raw != cmd.pso.raw) {
-                try enc.bindPipeline(replay_ticket, cmd.pso);
+            if (last_pso_raw != cmd.pso.raw or last_kernel_id != cmd.pso.kernel_id) {
+                try enc.bindPipeline(cmd.ticket, cmd.pso);
                 last_pso_raw = cmd.pso.raw;
+                last_kernel_id = cmd.pso.kernel_id;
             }
             if (cmd.tgmem_len > 0) {
                 try enc.setThreadgroupMemory(cmd.tgmem_len, cmd.tgmem_idx);
@@ -1076,9 +1086,9 @@ pub const ReplayGraph = struct {
                 }
             }
             if (cmd.use_threadgroups) {
-                try enc.launchThreadgroups(replay_ticket, cmd.grid, cmd.tg);
+                try enc.launchThreadgroups(cmd.ticket, cmd.grid, cmd.tg);
             } else {
-                try enc.launchThreads(replay_ticket, cmd.grid, cmd.tg);
+                try enc.launchThreads(cmd.ticket, cmd.grid, cmd.tg);
             }
         }
     }
@@ -1592,8 +1602,7 @@ pub const ReplayGraph = struct {
         var iso_cb = try encoder.CommandBuffer.beginIsolatedForVerify(enc.vt, vctx.queue_raw, vctx.hold_ctx);
         defer iso_cb.release();
         var iso_enc = try iso_cb.beginCompute();
-        const replay_ticket = op_contract.mintReplayTicket();
-        try iso_enc.bindPipeline(replay_ticket, cmd.pso);
+        try iso_enc.bindPipeline(cmd.ticket, cmd.pso);
         if (cmd.tgmem_len > 0) {
             try iso_enc.setThreadgroupMemory(cmd.tgmem_len, cmd.tgmem_idx);
         }
@@ -1617,9 +1626,9 @@ pub const ReplayGraph = struct {
             }
         }
         if (cmd.use_threadgroups) {
-            try iso_enc.launchThreadgroups(replay_ticket, cmd.grid, cmd.tg);
+            try iso_enc.launchThreadgroups(cmd.ticket, cmd.grid, cmd.tg);
         } else {
-            try iso_enc.launchThreads(replay_ticket, cmd.grid, cmd.tg);
+            try iso_enc.launchThreads(cmd.ticket, cmd.grid, cmd.tg);
         }
         iso_enc.end();
         _ = try iso_cb.commitAndWait();

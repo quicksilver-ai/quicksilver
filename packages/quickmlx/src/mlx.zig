@@ -23,6 +23,7 @@ const builtin = @import("builtin");
 const fsopen = @import("fsopen");
 const ext = @import("quicksilver").ext;
 const root = @import("quicksilver");
+const op_contract_internal = @import("op_contract_internal");
 const custom_kernel = @import("custom_kernel.zig");
 const mlx_mxfp = @import("mlx_mxfp.zig");
 const qf = @import("quickformats");
@@ -10188,7 +10189,7 @@ pub const compile_host = struct {
 
     fn encodeGenerated(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, k: *const compile_kernel.Kernel, in: []const *ArrayBox, d: *const compile_kernel.Kernel.Dispatch) ext.Error!void {
         _ = ctx;
-        const ticket = root.op_contract.mintMlxCompatTicket();
+        const ticket = op_contract_internal.mintMlxCompatTicket();
         try enc.bindPipeline(ticket, d.pipe);
         var slot: u32 = 0;
         for (in, k.inputs) |x, spec| if (spec.constant == null) {
@@ -14426,7 +14427,7 @@ fn runSliceUpdateOp(
     }
     const Runner = struct {
         fn run(ctx: *root.Context, enc: *ext.Encoder, ut: ext.Tensor, ot: ext.Tensor, off: i64, pl: stock_indexing.SliceUpdateOpPlan) ext.Error!void {
-            return stock_indexing.encodeSliceUpdateOp(ctx, enc, root.op_contract.mintMlxCompatTicket(), ut, ot, off, &pl);
+            return stock_indexing.encodeSliceUpdateOp(ctx, enc, op_contract_internal.mintMlxCompatTicket(), ut, ot, off, &pl);
         }
     };
     encodeOp(&.{upd}, &.{out}, Runner.run, .{ (upd.gpuTensor() catch |err_val| return failOpErr(op_name, err_val, &.{ src_arr, update_arr })), out.outputTensor(), out_offset, plan }) catch |e| {
@@ -14864,7 +14865,7 @@ fn runSliceUpdateOpComplex64(
         const ob = out.asGpuComplexOrDevice() catch |e| return failOpErr(op_name, e, &.{ src_arr, update_arr });
         const Runner = struct {
             fn run(ctx: *root.Context, enc: *ext.Encoder, ut: ext.Tensor, ot: ext.Tensor, off: i64, pl: stock_indexing.SliceUpdateOpPlan) ext.Error!void {
-                return stock_indexing.encodeSliceUpdateOp(ctx, enc, root.op_contract.mintMlxCompatTicket(), ut, ot, off, &pl);
+                return stock_indexing.encodeSliceUpdateOp(ctx, enc, op_contract_internal.mintMlxCompatTicket(), ut, ot, off, &pl);
             }
         };
         encodeComplexOp(&.{ub}, &.{ob}, Runner.run, .{
@@ -22747,7 +22748,7 @@ fn runGatherComplex64(
             return stock_indexing.encodeGather(
                 ctx,
                 enc,
-                root.op_contract.mintMlxCompatTicket(),
+                op_contract_internal.mintMlxCompatTicket(),
                 tensors[0],
                 tensors[1..],
                 ot,
@@ -23076,7 +23077,7 @@ pub fn mlx_gather(res: *mlx_array, a: mlx_array, indices: mlx_vector_array, axes
             return stock_indexing.encodeGather(
                 ctx,
                 enc,
-                root.op_contract.mintMlxCompatTicket(),
+                op_contract_internal.mintMlxCompatTicket(),
                 tensors[0],
                 tensors[1..],
                 outs[0].outputTensor(),
@@ -23253,7 +23254,7 @@ fn runTakeAlongAxisComplex64(res: *mlx_array, a: mlx_array, indices: mlx_array, 
             im: stock_indexing.ArrayMeta,
             pl: stock_indexing.GatherAxisPlan,
         ) ext.Error!void {
-            return stock_indexing.encodeGatherAxis(ctx, enc, root.op_contract.mintMlxCompatTicket(), st, it, ot, sm, im, &pl);
+            return stock_indexing.encodeGatherAxis(ctx, enc, op_contract_internal.mintMlxCompatTicket(), st, it, ot, sm, im, &pl);
         }
     };
     const src_gpu_b = src_gpu.asGpuComplexOrDevice() catch |err_val| return failOpErr("mlx_take_along_axis", err_val, &.{ a, indices });
@@ -23338,7 +23339,7 @@ pub fn mlx_take_along_axis(res: *mlx_array, a: mlx_array, indices: mlx_array, ax
             return stock_indexing.encodeGatherAxis(
                 ctx,
                 enc,
-                root.op_contract.mintMlxCompatTicket(),
+                op_contract_internal.mintMlxCompatTicket(),
                 st,
                 it,
                 outs[0].outputTensor(),
@@ -23491,7 +23492,7 @@ fn runScatterAxisComplex64(res: *mlx_array, a: mlx_array, indices: mlx_array, va
             out_ax_sz: i32,
             pl: stock_indexing.ScatterAxisPlan,
         ) ext.Error!void {
-            return stock_indexing.encodeScatterAxis(ctx, enc, root.op_contract.mintMlxCompatTicket(), ut, it, ot, um, im, out_ax_sz, &pl);
+            return stock_indexing.encodeScatterAxis(ctx, enc, op_contract_internal.mintMlxCompatTicket(), ut, it, ot, um, im, out_ax_sz, &pl);
         }
     };
     const upd_gpu_b = upd_gpu.asGpuComplexOrDevice() catch |err_val| return failOpErr("runStockScatterAxis", err_val, &.{ a, indices, values });
@@ -23850,7 +23851,7 @@ fn runStockScatterAxis(comptime op_name: []const u8, res: *mlx_array, a: mlx_arr
             return stock_indexing.encodeScatterAxis(
                 ctx,
                 enc,
-                root.op_contract.mintMlxCompatTicket(),
+                op_contract_internal.mintMlxCompatTicket(),
                 ut,
                 it,
                 ot,
@@ -24051,7 +24052,7 @@ fn runScatterComplex64(
             axs: []const i32,
             pl: stock_indexing.ScatterPlan,
         ) ext.Error!void {
-            return stock_indexing.encodeScatter(ctx, enc, root.op_contract.mintMlxCompatTicket(), tensors[0], tensors[1..], ot, um, om, ims, axs, &pl);
+            return stock_indexing.encodeScatter(ctx, enc, op_contract_internal.mintMlxCompatTicket(), tensors[0], tensors[1..], ot, um, om, ims, axs, &pl);
         }
     };
     encodeComplexOp(
@@ -24374,7 +24375,7 @@ fn runStockScatter(
             return stock_indexing.encodeScatter(
                 ctx,
                 enc,
-                root.op_contract.mintMlxCompatTicket(),
+                op_contract_internal.mintMlxCompatTicket(),
                 tensors[0],
                 tensors[1..],
                 ot,
@@ -25554,7 +25555,7 @@ const QuantKernel = struct {
                     .msl_source = root.metal_units.get(uid).source,
                     .math_mode = .mlx_stock,
                 });
-                const ticket = root.op_contract.mintMlxCompatTicket();
+                const ticket = op_contract_internal.mintMlxCompatTicket();
                 try enc.bindPipeline(ticket, pso);
                 try enc.setTensorReadOnly(wt, 0);
                 try enc.setTensor(os[0].outputTensor(), 1);
@@ -25598,7 +25599,7 @@ const QuantKernel = struct {
                     .msl_source = root.metal_units.get(uid).source,
                     .math_mode = .mlx_stock,
                 });
-                const ticket = root.op_contract.mintMlxCompatTicket();
+                const ticket = op_contract_internal.mintMlxCompatTicket();
                 try enc.bindPipeline(ticket, pso);
                 try enc.setTensorReadOnly(qt, 0);
                 try enc.setTensorReadOnly(st, 1);
@@ -30031,7 +30032,7 @@ pub fn mlx_fast_rms_norm(res: *mlx_array, x: mlx_array, weight: mlx_array, eps: 
                 &.none,
             );
             const plan = try chooseStockRmsNorm(out_dt, ax, pso.max_tg_threads);
-            const ticket = root.op_contract.mintMlxCompatTicket();
+            const ticket = op_contract_internal.mintMlxCompatTicket();
             try enc.bindPipeline(ticket, pso);
             const yt = outs[0].outputTensor();
             const row_bytes = std.math.mul(usize, @as(usize, ax), out_dt.byteSize()) catch return ext.Error.InvalidShape;
@@ -30472,7 +30473,7 @@ fn runRopeImpl(
                 .mlx_stock,
                 &d.fc,
             );
-            const ticket = root.op_contract.mintMlxCompatTicket();
+            const ticket = op_contract_internal.mintMlxCompatTicket();
             try enc.bindSpecializedPipeline(ticket, pso, &d.fc);
             try enc.setTensorReadOnly(d.xt, 0);
             try enc.setTensor(out_t, 1);
@@ -34582,7 +34583,7 @@ pub fn mlx_fast_layer_norm(out: *mlx_array, a: mlx_array, weight: mlx_array, bia
                 &.none,
             );
             const plan = try chooseStockLayerNorm(out_dt, ax, pso.max_tg_threads);
-            const ticket = root.op_contract.mintMlxCompatTicket();
+            const ticket = op_contract_internal.mintMlxCompatTicket();
             try enc.bindPipeline(ticket, pso);
             const yt = outs[0].outputTensor();
             const row_bytes = std.math.mul(usize, @as(usize, ax), out_dt.byteSize()) catch return ext.Error.InvalidShape;

@@ -198,6 +198,7 @@ const CoreModules = struct {
     qd_observe: *std.Build.Module,
     capability: *std.Build.Module,
     op_contract: *std.Build.Module,
+    op_contract_internal: *std.Build.Module,
     qslifecycle: *std.Build.Module,
     lifecycle_handle: *std.Build.Module,
     quickcache: *std.Build.Module,
@@ -264,6 +265,7 @@ const CoreModules = struct {
             self.qd_observe,
             self.capability,
             self.op_contract,
+            self.op_contract_internal,
             self.qslifecycle,
             self.lifecycle_handle,
             self.quickcache,
@@ -348,6 +350,7 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
         .optimize = opts.optimize,
     });
     const op_contract_mod = op_contract_dep.module("op_contract");
+    const op_contract_internal_mod = op_contract_dep.module("op_contract_internal");
     if (opts.export_modules) {
         b.modules.put(b.allocator, b.dupe("op_contract"), op_contract_mod) catch @panic("OOM");
     }
@@ -1082,6 +1085,7 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
         .qd_observe = qd_observe_mod,
         .capability = capability_mod,
         .op_contract = op_contract_mod,
+        .op_contract_internal = op_contract_internal_mod,
         .qslifecycle = qslifecycle_mod,
         .lifecycle_handle = lifecycle_handle_mod,
         .quickcache = quickcache_mod,
@@ -1324,6 +1328,68 @@ fn addOpContractNegChecks(
             \\pub export fn trigger() void {
             \\    _ = oc.mintTestTicket();
             \\}
+            \\
+            ,
+        },
+        .{
+            .name = "public_op_contract_hides_mlx_mint",
+            .with_core = false,
+            .expected = "has no member named 'mintMlxCompatTicket'",
+            .src =
+            \\const oc = @import("op_contract");
+            \\pub export fn trigger() void {
+            \\    _ = oc.mintMlxCompatTicket();
+            \\}
+            \\
+            ,
+        },
+        .{
+            .name = "public_op_contract_hides_replay_mint",
+            .with_core = false,
+            .expected = "has no member named 'mintReplayTicket'",
+            .src =
+            \\const oc = @import("op_contract");
+            \\pub export fn trigger() void {
+            \\    _ = oc.mintReplayTicket();
+            \\}
+            \\
+            ,
+        },
+        .{
+            .name = "quicksilver_op_contract_hides_mlx_mint",
+            .with_core = true,
+            .expected = "has no member named 'mintMlxCompatTicket'",
+            .src =
+            \\const qs = @import("quicksilver");
+            \\pub export fn trigger() void {
+            \\    _ = qs.op_contract.mintMlxCompatTicket();
+            \\}
+            \\
+            ,
+        },
+        .{
+            .name = "quicksilver_op_contract_hides_replay_mint",
+            .with_core = true,
+            .expected = "has no member named 'mintReplayTicket'",
+            .src =
+            \\const qs = @import("quicksilver");
+            \\pub export fn trigger() void {
+            \\    _ = qs.op_contract.mintReplayTicket();
+            \\}
+            \\
+            ,
+        },
+        .{
+            .name = "replay_cmd_builder_finish_no_ticket",
+            .with_core = true,
+            .expected = "expected 6 argument(s), found 5",
+            .src =
+            \\const qs = @import("quicksilver");
+            \\fn runBad(g: *qs.ReplayGraph, pso: qs.Pipeline) qs.Error!void {
+            \\    var cmd = g.beginCmd();
+            \\    try cmd.finish(pso, .{ 1, 1, 1 }, .{ 1, 1, 1 }, true, false);
+            \\}
+            \\comptime { _ = &runBad; }
             \\
             ,
         },
@@ -1621,6 +1687,7 @@ fn quickmlxOptions(
             .{ .name = "quickgroup_elem", .module = core.quickgroup_elem },
             .{ .name = "mlx_stock_metal", .module = core.mlx_stock_metal },
             .{ .name = "op_contract", .module = core.op_contract },
+            .{ .name = "op_contract_internal", .module = core.op_contract_internal },
             .{ .name = "metal_units", .module = if (on_test_root) core.test_metal_units else core.metal_units },
             .{ .name = "qs_image_opts", .module = if (on_test_root) core.test_qs_image_opts else core.qs_image_opts },
             .{ .name = "precompiled_metallibs", .module = if (on_test_root) core.test_precompiled_metallibs else core.precompiled_metallibs },
@@ -2668,9 +2735,13 @@ pub fn build(b: *std.Build) void {
     test_portable_step.dependOn(&run_quickcache.step);
     b.step("quickcache-test", "Run quickcache (Ledger, RecurrentStateSlot, restorePoint) unit tests").dependOn(&run_quickcache.step);
 
-    const op_contract_unit_tests = addQsTest(b, "op-contract-unit-test", op_contract_mod, filters);
+    const op_contract_unit_tests = addQsTest(b, "op-contract-unit-test", core.op_contract_internal, filters);
     const run_op_contract_unit = b.addRunArtifact(op_contract_unit_tests);
     test_portable_step.dependOn(&run_op_contract_unit.step);
+
+    const op_contract_public_tests = addQsTest(b, "op-contract-public-test", op_contract_mod, filters);
+    const run_op_contract_public = b.addRunArtifact(op_contract_public_tests);
+    test_portable_step.dependOn(&run_op_contract_public.step);
 
     const math_mode_unit_tests = addQsTest(b, "math-mode-unit-test", core.math_mode, filters);
     const run_math_mode_unit = b.addRunArtifact(math_mode_unit_tests);
@@ -2702,6 +2773,7 @@ pub fn build(b: *std.Build) void {
 
     const op_contract_step = b.step("op-contract-test", "Run op_contract unit tests, comptime-refusal checks, and counting-mock op contract table tests");
     op_contract_step.dependOn(&run_op_contract_unit.step);
+    op_contract_step.dependOn(&run_op_contract_public.step);
     op_contract_step.dependOn(&run_op_contract.step);
     op_contract_step.dependOn(op_contract_neg_step);
 
