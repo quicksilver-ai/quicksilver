@@ -1,4 +1,4 @@
-//! Native composable LLM interface (`quicksilver.llm`).
+//! Native composable LLM interface (`quickllm.llm`).
 //!
 //! ## Contract Summary
 //! - **Tensor strides & layout**: Every `Step` compute operation expects positive-dimension,
@@ -8,7 +8,7 @@
 //!   `view` / `slice` (and `Step.view` / `Step.slice`) are zero-copy strided views and return
 //!   `Error.InvalidShape` if a copy would be required.
 //! - **Ownership & lifetimes**: `Tensor` values are non-owning views. Callers own immutable model
-//!   weights and persistent KV (`qs.kv.KvPool` + `qs.kv.Ledger`) or recurrent state buffers, and
+//!   weights and persistent KV (`kv_pool.KvPool` + `qs.kv.Ledger`) or recurrent state buffers, and
 //!   must keep `Context`, inputs, weights, and persistent state alive until GPU completion.
 //!   A `Step` borrows `*qs.Context` and an exclusive `*qs.Arena` scratch allocator; every returned
 //!   tensor borrows step scratch and becomes invalid once `Step.finish()` or `Step.deinit()`
@@ -33,7 +33,8 @@
 //!   combinations fail closed with `Error.UnsupportedOperation` (never a silent slow path) and
 //!   allocate zero persistent or scratch state.
 const std = @import("std");
-const qs = @import("root.zig");
+const qs = @import("quicksilver");
+const kv_pool = @import("kv_pool.zig");
 const kv = qs.kv;
 const ops = qs.ops;
 const fused = qs.ext.llm;
@@ -249,18 +250,18 @@ pub const RmsNormResidualOut = struct {
 };
 
 const StepKvLease = struct {
-    pool: *kv.KvPool,
+    pool: *kv_pool.KvPool,
     ledger: *kv.Ledger,
     /// `null` only for capture-mode dummy table bindings (no live ledger lease to complete).
     token: ?kv.LeaseToken,
-    tables: kv.pool.LeaseGpuTables,
+    tables: kv_pool.LeaseGpuTables,
 };
 
 pub const Step = struct {
     ctx: *qs.Context,
     scratch: *qs.Arena,
     mark: ?qs.ArenaMark,
-    /// Owned command buffer (private to `src/llm.zig`, enforced by `zigcheck` `KV-1`).
+    /// Owned command buffer (private to `llm.zig`, enforced by `zigcheck` `KV-1`).
     step_cmd: qs.CommandBuffer,
     enc: qs.Encoder,
     /// The process default order (`QUICKSILVER_MATH_ORDER` / `qs_ext_set_math_order`), read once
@@ -269,7 +270,7 @@ pub const Step = struct {
     fusion_enabled: bool,
     pending: PendingOp,
     stats: FusionStats,
-    /// Owned KV lease (private to `src/llm.zig`, enforced by `zigcheck` `KV-1`).
+    /// Owned KV lease (private to `llm.zig`, enforced by `zigcheck` `KV-1`).
     step_kv_lease: ?StepKvLease = null,
     /// Attached capture graph for `Step.beginCapture` (`null` for live steps; private via `KV-1`).
     capture_graph: ?*qs.ReplayGraph = null,
@@ -371,9 +372,9 @@ pub const Step = struct {
     /// mutating `pool.ledger`.
     pub fn bindKvForCapture(
         self: *Step,
-        pool: *kv.KvPool,
-        shape: kv.CaptureShape,
-    ) (Error || kv.Error)!kv.KvLease {
+        pool: *kv_pool.KvPool,
+        shape: kv_pool.CaptureShape,
+    ) (Error || kv.Error)!kv_pool.KvLease {
         const graph = self.capture_graph orelse return error.UnsupportedOperation;
         if (!self.capture_active) return error.EncoderBeginFailed;
         if (self.step_kv_lease != null) return kv.Error.ActiveLease;
@@ -384,7 +385,7 @@ pub const Step = struct {
         try self.flushPending();
         if (graph.hasPatchIdAtOrAbove(shape.reserved_patch_base)) return error.InvalidShape;
 
-        const tables = try kv.pool.KvPool.prepareCaptureTables(self.ctx, shape);
+        const tables = try kv_pool.KvPool.prepareCaptureTables(self.ctx, shape);
         pool.retainStepBinding();
         self.step_kv_lease = .{
             .pool = pool,
@@ -424,11 +425,11 @@ pub const Step = struct {
 
     fn bindKvInternal(
         self: *Step,
-        pool: *kv.KvPool,
+        pool: *kv_pool.KvPool,
         items: []const kv.BindItem,
         opts: kv.BindOptions,
         padded: ?PaddedReplayTarget,
-    ) (Error || kv.Error)!kv.KvLease {
+    ) (Error || kv.Error)!kv_pool.KvLease {
         if (self.capture_graph != null) return error.UnsupportedOperation;
         if (self.step_cmd.phase() != .encoding) return error.EncoderBeginFailed;
         if (self.step_kv_lease != null) return kv.Error.ActiveLease;
@@ -444,7 +445,7 @@ pub const Step = struct {
             };
             const lv = pool.ledger.leaseView(token.id).?;
             var tables = if (padded) |p|
-                try kv.pool.KvPool.preparePaddedLeaseTables(
+                try kv_pool.KvPool.preparePaddedLeaseTables(
                     self.ctx,
                     pool.allocator,
                     lv,
@@ -453,7 +454,7 @@ pub const Step = struct {
                     opts.pad_max_pages,
                 )
             else
-                try kv.pool.KvPool.prepareLeaseTables(self.ctx, lv);
+                try kv_pool.KvPool.prepareLeaseTables(self.ctx, lv);
             errdefer tables.deinit();
             break :blk .{ .token = token, .view = lv, .tables = tables };
         };
@@ -482,23 +483,23 @@ pub const Step = struct {
     /// this `Step`, cancels the lease, and frees the lease-owned table buffers.
     pub fn bindKv(
         self: *Step,
-        pool: *kv.KvPool,
+        pool: *kv_pool.KvPool,
         items: []const kv.BindItem,
         opts: kv.BindOptions,
-    ) (Error || kv.Error)!kv.KvLease {
+    ) (Error || kv.Error)!kv_pool.KvLease {
         return self.bindKvInternal(pool, items, opts, null);
     }
 
     /// `KvPool.replay`-only Phase 1/2 bind helper allocating padded replay tables (`#225` Lane B).
-    /// Confined to `src/llm.zig` and `src/kv/pool.zig` by `zigcheck` `KV-2`.
+    /// Confined to `llm.zig` and `kv_pool.zig` by `zigcheck` `KV-2`.
     pub fn bindKvPaddedForReplay(
         self: *Step,
-        pool: *kv.KvPool,
+        pool: *kv_pool.KvPool,
         items: []const kv.BindItem,
         opts: kv.BindOptions,
         target_batch_size: u32,
         target_slot_mapping_len: u32,
-    ) (Error || kv.Error)!*const kv.pool.LeaseGpuTables {
+    ) (Error || kv.Error)!*const kv_pool.LeaseGpuTables {
         _ = try self.bindKvInternal(pool, items, opts, .{
             .target_batch_size = target_batch_size,
             .target_slot_mapping_len = target_slot_mapping_len,
@@ -507,10 +508,10 @@ pub const Step = struct {
     }
 
     /// `KvPool.replay`-only replay execution helper (`#225` Lane B).
-    /// Confined to `src/llm.zig` and `src/kv/pool.zig` by `zigcheck` `KV-2`.
+    /// Confined to `llm.zig` and `kv_pool.zig` by `zigcheck` `KV-2`.
     pub fn replayEncodedKvGraph(
         self: *Step,
-        pool: *const kv.KvPool,
+        pool: *const kv_pool.KvPool,
         graph: *const qs.ReplayGraph,
         all_patches: []const Tensor,
         barrier_mode: qs.ReplayGraph.BarrierMode,
@@ -541,7 +542,7 @@ pub const Step = struct {
         return kl.token != null;
     }
 
-    fn activeKvLease(self: *const Step, lease: kv.KvLease) Error!*const StepKvLease {
+    fn activeKvLease(self: *const Step, lease: kv_pool.KvLease) Error!*const StepKvLease {
         if (!self.isEncoding()) return error.EncoderBeginFailed;
         const kl = &(self.step_kv_lease orelse return error.InvalidShape);
         if (kl.pool != lease.pool) return error.InvalidShape;
@@ -1150,7 +1151,7 @@ pub const Step = struct {
 
     /// Direct paged KV append into `layer` using `lease`'s ledger-owned slot mapping (`#225` Lane A).
     /// `k` and `v` are `[M, HKV, D]` row-contiguous BF16 tensors where `M == lease.view.slot_mapping.len`.
-    pub fn pagedAppend(self: *Step, lease: kv.KvLease, layer: u32, k: Tensor, v: Tensor) Error!void {
+    pub fn pagedAppend(self: *Step, lease: kv_pool.KvLease, layer: u32, k: Tensor, v: Tensor) Error!void {
         const kl = try self.activeKvLease(lease);
         try self.flushPending();
         try self.check(.append_kv, k);
@@ -1167,13 +1168,13 @@ pub const Step = struct {
     /// Returns `[M, cfg.hq, pool.head_dim]` BF16 rotated query tensor allocated from `self.scratch`.
     pub fn ropePagedAppend(
         self: *Step,
-        lease: kv.KvLease,
+        lease: kv_pool.KvLease,
         layer: u32,
         qkv: Tensor,
         q_norm_w: ?Tensor,
         k_norm_w: ?Tensor,
         positions: Tensor,
-        cfg: kv.RopeAppendConfig,
+        cfg: kv_pool.RopeAppendConfig,
     ) Error!Tensor {
         const kl = try self.activeKvLease(lease);
         try self.flushPending();
@@ -1196,10 +1197,10 @@ pub const Step = struct {
     /// `q` is `[B, SQ, HQ, D]` row-contiguous BF16 where `B == lease.view.entries.len`.
     pub fn pagedAttention(
         self: *Step,
-        lease: kv.KvLease,
+        lease: kv_pool.KvLease,
         layer: u32,
         q: Tensor,
-        cfg: kv.PagedAttentionConfig,
+        cfg: kv_pool.PagedAttentionConfig,
     ) Error!Tensor {
         const kl = try self.activeKvLease(lease);
         try self.flushPending();

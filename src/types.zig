@@ -60,6 +60,8 @@ pub const Error = error{
     DeviceProfileMismatch,
     MemoryBudgetExceeded,
     NotAdmitted,
+    FnConstParamMismatch,
+    PipelineNotPrepared,
     OutOfMemory,
 };
 

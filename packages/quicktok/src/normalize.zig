@@ -16,7 +16,9 @@
 //! - Strips non-template OpenAI fields (`model`, `temperature`, `max_tokens`, `stream`, ...).
 
 const std = @import("std");
+const qsyaml = @import("qsyaml");
 const diag = @import("diag.zig");
+const mlx_serve_text = @import("mlx_serve_text");
 
 const Allocator = std.mem.Allocator;
 
@@ -29,60 +31,31 @@ pub const NormalizeError = error{
 };
 
 /// Maximum JSON container (`{}` / `[]`) nesting depth accepted across `quicktok` and
-/// `quickserve` (#1616). Kept strictly below Zig 0.17.1 `std.json.Stringify`'s fixed
-/// 256-level `BitStack` (`nesting_stack: [32]u8`) so neither `normalizeChatRequestAlloc`
-/// nor `Template.renderAlloc` can ever panic or overflow `BitStack` / the thread stack.
-pub const MAX_JSON_NESTING_DEPTH: usize = 128;
+/// `quickserve` (#1616). Owned by `qsyaml.json` (`JSON-1`, #1708).
+pub const MAX_JSON_NESTING_DEPTH: usize = qsyaml.json.MAX_NESTING_DEPTH;
 
 /// Nesting limit for string-encoded `tool_calls[].function.arguments` JSON parsed and
 /// embedded inside `messages[i].tool_calls[j].function.arguments` (depth 7 after
 /// normalization), keeping the serialized output strictly within `MAX_JSON_NESTING_DEPTH`.
 pub const MAX_TOOL_ARGS_NESTING_DEPTH: usize = MAX_JSON_NESTING_DEPTH - 8;
 
-/// Single-owner O(n), O(1)-stack JSON nesting depth guard over raw JSON bytes.
-/// Tracks `{` / `[` nesting outside string literals (honoring `\"` and `\\` escapes)
-/// and returns `false` if nesting ever exceeds `max_depth`.
-pub fn checkJsonNestingDepth(raw_json: []const u8, max_depth: usize) bool {
-    var depth: usize = 0;
-    var in_string = false;
-    var escape = false;
-    for (raw_json) |b| {
-        if (in_string) {
-            if (escape) {
-                escape = false;
-            } else if (b == '\\') {
-                escape = true;
-            } else if (b == '"') {
-                in_string = false;
-            }
-            continue;
-        }
-        switch (b) {
-            '"' => in_string = true,
-            '{', '[' => {
-                depth += 1;
-                if (depth > max_depth) return false;
-            },
-            '}', ']' => {
-                depth -|= 1;
-            },
-            else => {},
-        }
-    }
-    return true;
-}
+/// Re-export of the single-owner JSON nesting depth guard in `qsyaml.json` (`JSON-1`).
+pub const checkJsonNestingDepth = qsyaml.json.checkNestingDepth;
 
 fn normalizeArguments(aa: Allocator, v: std.json.Value) NormalizeError!std.json.Value {
     return switch (v) {
         .object => v,
         .string => |s| {
-            if (!checkJsonNestingDepth(s, MAX_TOOL_ARGS_NESTING_DEPTH)) {
-                diag.set("tool_call 'arguments' JSON exceeds maximum nesting depth (120)");
-                return error.InvalidArg;
-            }
-            const parsed = std.json.parseFromSliceLeaky(std.json.Value, aa, s, .{}) catch {
-                diag.set("tool_call 'arguments' string is not valid JSON");
-                return error.InvalidArg;
+            const parsed = qsyaml.json.parseFromSliceLeakyMaxDepth(std.json.Value, aa, s, .{}, MAX_TOOL_ARGS_NESTING_DEPTH) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.NestingTooDeep => {
+                    diag.set("tool_call 'arguments' JSON exceeds maximum nesting depth (120)");
+                    return error.InvalidArg;
+                },
+                else => {
+                    diag.set("tool_call 'arguments' string is not valid JSON");
+                    return error.InvalidArg;
+                },
             };
             if (parsed != .object) {
                 diag.set("tool_call 'arguments' JSON must be an object");
@@ -265,15 +238,18 @@ fn checkContinueFinalMessage(val: std.json.Value) NormalizeError!void {
     }
 }
 
-pub const ToolChoice = enum {
+pub const ToolChoice = union(enum) {
     auto,
     none,
+    required,
+    function: []const u8,
 };
 
-/// Single-owner OpenAI `tool_choice` validator shared by `quicktok` and `quickserve` (#1619).
+/// Single-owner OpenAI `tool_choice` validator shared by `quicktok` and `quickserve` (#1619, #1668).
 /// - `null` or `"auto"` -> `.auto` (keep `tools`)
 /// - `"none"` -> `.none` (suppress `tools` from template rendering)
-/// - `"required"` or `{"type":"function","function":{"name":"..."}}` -> `error.UnsupportedFeature`
+/// - `"required"` -> `.required` (require calling one of the declared tools)
+/// - `{"type":"function","function":{"name":"..."}}` -> `.function` (require calling that named tool)
 /// - any other type, string, or malformed object -> `error.InvalidArg`
 pub fn validateToolChoice(val: std.json.Value) NormalizeError!ToolChoice {
     switch (val) {
@@ -281,10 +257,7 @@ pub fn validateToolChoice(val: std.json.Value) NormalizeError!ToolChoice {
         .string => |s| {
             if (std.mem.eql(u8, s, "auto")) return .auto;
             if (std.mem.eql(u8, s, "none")) return .none;
-            if (std.mem.eql(u8, s, "required")) {
-                diag.set("'tool_choice': \"required\" is not supported");
-                return error.UnsupportedFeature;
-            }
+            if (std.mem.eql(u8, s, "required")) return .required;
             diag.set("'tool_choice' must be \"auto\", \"none\", \"required\", or a function object");
             return error.InvalidArg;
         },
@@ -313,8 +286,7 @@ pub fn validateToolChoice(val: std.json.Value) NormalizeError!ToolChoice {
                 diag.set("'tool_choice.function.name' must be a non-empty string");
                 return error.InvalidArg;
             }
-            diag.set("forced function 'tool_choice' is not supported");
-            return error.UnsupportedFeature;
+            return .{ .function = nv.string };
         },
         else => {
             diag.set("'tool_choice' must be a string or object");
@@ -323,24 +295,46 @@ pub fn validateToolChoice(val: std.json.Value) NormalizeError!ToolChoice {
     }
 }
 
+/// Validates a parsed `ToolChoice` against the request's optional `tools` JSON value and returns
+/// the narrowed `ForcedTool` (or `null` for `.auto` / `.none`).
+pub fn resolveForcedTool(choice: ToolChoice, tools_val: ?std.json.Value) NormalizeError!?mlx_serve_text.tools_choice.ForcedTool {
+    const raw_forced: mlx_serve_text.tools_choice.ForcedTool = switch (choice) {
+        .auto, .none => return null,
+        .required => .any,
+        .function => |name| .{ .name = name },
+    };
+    if (!mlx_serve_text.tools_choice.declaresTools(tools_val)) {
+        diag.set("'tool_choice' requires a non-empty 'tools' array");
+        return error.InvalidArg;
+    }
+    const forced = mlx_serve_text.tools_choice.narrowForced(raw_forced, tools_val);
+    if (forced == .name and !mlx_serve_text.tools_choice.toolsDeclare(tools_val, forced.name)) {
+        diag.setFmt("tool_choice names function \"{s}\", which is not in tools", .{forced.name});
+        return error.InvalidArg;
+    }
+    return forced;
+}
+
 pub fn normalizeChatRequestAlloc(allocator: Allocator, raw_json: []const u8) NormalizeError![]u8 {
     diag.clear();
     if (!std.unicode.utf8ValidateSlice(raw_json)) {
         diag.set("request JSON is not valid UTF-8");
         return error.InvalidUtf8;
     }
-    if (!checkJsonNestingDepth(raw_json, MAX_JSON_NESTING_DEPTH)) {
-        diag.set("request JSON exceeds maximum nesting depth (128)");
-        return error.InvalidArg;
-    }
-
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
     const aa = arena.allocator();
 
-    const parsed = std.json.parseFromSliceLeaky(std.json.Value, aa, raw_json, .{}) catch {
-        diag.set("malformed JSON request");
-        return error.InvalidArg;
+    const parsed = qsyaml.json.parseFromSliceLeaky(std.json.Value, aa, raw_json, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.NestingTooDeep => {
+            diag.set("request JSON exceeds maximum nesting depth (128)");
+            return error.InvalidArg;
+        },
+        else => {
+            diag.set("malformed JSON request");
+            return error.InvalidArg;
+        },
     };
     if (parsed != .object) {
         diag.set("request body must be a JSON object");
@@ -362,6 +356,19 @@ pub fn normalizeChatRequestAlloc(allocator: Allocator, raw_json: []const u8) Nor
     else
         .auto;
 
+    const tools_opt = root.get("tools");
+    if (tools_opt) |tools| {
+        switch (tools) {
+            .null, .array => {},
+            else => {
+                diag.set("'tools' must be an array");
+                return error.InvalidArg;
+            },
+        }
+    }
+
+    const forced_tool = try resolveForcedTool(tool_choice, tools_opt);
+
     const msgs_val = root.get("messages") orelse {
         diag.set("'messages' must be a non-empty array");
         return error.InvalidArg;
@@ -376,9 +383,37 @@ pub fn normalizeChatRequestAlloc(allocator: Allocator, raw_json: []const u8) Nor
     }
 
     var norm_msgs = std.json.Array.init(aa);
-    try norm_msgs.ensureTotalCapacity(msgs_val.array.items.len);
+    try norm_msgs.ensureTotalCapacity(msgs_val.array.items.len + 1);
     for (msgs_val.array.items) |m| {
         norm_msgs.appendAssumeCapacity(try normalizeMessage(aa, m));
+    }
+
+    if (forced_tool) |ft| {
+        const instr = try mlx_serve_text.tools_choice.toolChoiceInstruction(aa, ft);
+        const first_is_system = norm_msgs.items.len > 0 and
+            norm_msgs.items[0] == .object and
+            if (norm_msgs.items[0].object.get("role")) |rv|
+                (rv == .string and std.mem.eql(u8, rv.string, "system"))
+            else
+                false;
+        if (first_is_system) {
+            var sys_obj = &norm_msgs.items[0].object;
+            if (sys_obj.get("content")) |cv| {
+                if (cv == .string and cv.string.len > 0) {
+                    const merged = try std.mem.concat(aa, u8, &.{ cv.string, instr });
+                    try sys_obj.put(aa, "content", .{ .string = merged });
+                } else {
+                    try sys_obj.put(aa, "content", .{ .string = std.mem.trimStart(u8, instr, "\n") });
+                }
+            } else {
+                try sys_obj.put(aa, "content", .{ .string = std.mem.trimStart(u8, instr, "\n") });
+            }
+        } else {
+            var sys_obj: std.json.ObjectMap = .empty;
+            try sys_obj.put(aa, "role", .{ .string = "system" });
+            try sys_obj.put(aa, "content", .{ .string = std.mem.trimStart(u8, instr, "\n") });
+            try norm_msgs.insert(0, .{ .object = sys_obj });
+        }
     }
 
     const add_generation_prompt: bool = if (root.get("add_generation_prompt")) |agp| switch (agp) {
@@ -394,14 +429,9 @@ pub fn normalizeChatRequestAlloc(allocator: Allocator, raw_json: []const u8) Nor
     try out.put(aa, "messages", .{ .array = norm_msgs });
     try out.put(aa, "add_generation_prompt", .{ .bool = add_generation_prompt });
 
-    if (root.get("tools")) |tools| {
-        switch (tools) {
-            .null => {},
-            .array => if (tool_choice != .none) try out.put(aa, "tools", tools),
-            else => {
-                diag.set("'tools' must be an array");
-                return error.InvalidArg;
-            },
+    if (tools_opt) |tools| {
+        if (tools == .array and tool_choice != .none) {
+            try out.put(aa, "tools", tools);
         }
     }
 
