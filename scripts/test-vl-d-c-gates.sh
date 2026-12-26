@@ -117,7 +117,25 @@ while [ "\$#" -gt 0 ]; do
     *) shift ;;
   esac
 done
-[ -n "\$out" ] && printf 'MTLBmock' > "\$out"
+if [ -n "\$out" ]; then
+  /usr/bin/python3 - "\$out" "\$STATE" <<'PY'
+import pathlib, struct, sys
+out_path, state_dir = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
+ver_file = state_dir / "metallib_plat_ver"
+plat_str = ver_file.read_text().strip() if ver_file.exists() else "27.2"
+parts = [int(x) for x in plat_str.split(".")]
+pmaj, pmin, ppat = parts[0], parts[1], (parts[2] if len(parts) > 2 else 0)
+rec = struct.pack("<I4sHHHHH4s", 22, b"VERS", 8, 2, 9, 4, 0, b"ENDT")
+hdr = bytearray(88)
+hdr[0:4] = b"MTLB"
+struct.pack_into("<HHH", hdr, 4, 0x8001, 2, 9)
+hdr[11] = 0x81
+struct.pack_into("<HBB", hdr, 12, pmaj, pmin, ppat)
+total = 88 + 4 + len(rec)
+struct.pack_into("<QQQ", hdr, 16, total, 88, len(rec))
+out_path.write_bytes(bytes(hdr) + struct.pack("<I", 1) + rec)
+PY
+fi
 exit 0
 SH
 

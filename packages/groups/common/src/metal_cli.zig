@@ -20,6 +20,8 @@ pub const MetalCliError = error{
     XcrunQueryFailed,
     MetalSpawnFailed,
     MetalProbeFailed,
+    MetalProbeUnadmittedReject,
+    MetalProbeLinkFailed,
     InvalidSdkVersion,
     InvalidMetallib,
     UnsupportedMetallibPlatform,
@@ -277,6 +279,53 @@ pub fn resolveMinOsFlag(needs_min_os: bool, fallback_min_os_flag: []const u8) ?[
     return if (needs_min_os) fallback_min_os_flag else null;
 }
 
+pub const KnownReject = struct {
+    exit_code: u8,
+    diag_class: []const u8,
+};
+
+/// Default admitted reject class for bare `-std=<std>` min-OS probes when a caller does not
+/// supply a custom `pins.tsv` reject list: only explicit min-OS / deployment-target rejections
+/// may fall back to `-mmacosx-version-min=...`; crashes, syntax errors, and unknown diagnostics
+/// fail closed.
+pub const DEFAULT_MIN_OS_REJECTS = [_]KnownReject{
+    .{ .exit_code = 1, .diag_class = "min_os_required" },
+};
+
+/// Single-owner classifier for `metal` compiler probe diagnostics (used by both `qs-aot` and
+/// downstream AOT tools via `probeMinOsFlag`).
+pub fn classifyProbeDiagnostic(stderr: []const u8) []const u8 {
+    if (std.mem.indexOf(u8, stderr, "unknown argument:") != null or
+        std.mem.indexOf(u8, stderr, "unsupported option") != null or
+        std.mem.indexOf(u8, stderr, "unrecognized command-line option") != null or
+        std.mem.indexOf(u8, stderr, "unknown option") != null)
+    {
+        return "unknown_flag";
+    }
+    if (std.mem.indexOf(u8, stderr, "version-min") != null or
+        std.mem.indexOf(u8, stderr, "deployment target") != null or
+        std.mem.indexOf(u8, stderr, "requires macOS") != null or
+        std.mem.indexOf(u8, stderr, "is only available on") != null)
+    {
+        return "min_os_required";
+    }
+    if (std.mem.indexOf(u8, stderr, "invalid value 'metal4") != null or
+        std.mem.indexOf(u8, stderr, "unsupported metal4") != null or
+        (std.mem.indexOf(u8, stderr, "metal4") != null and
+            (std.mem.indexOf(u8, stderr, "not supported") != null or std.mem.indexOf(u8, stderr, "unsupported") != null)))
+    {
+        return "unsupported_std";
+    }
+    return "unknown_diagnostic";
+}
+
+pub fn isKnownReject(rejects: []const KnownReject, exit_code: u8, diag_class: []const u8) bool {
+    for (rejects) |r| {
+        if (r.exit_code == exit_code and std.mem.eql(u8, r.diag_class, diag_class)) return true;
+    }
+    return false;
+}
+
 pub const MinOsProbeSpec = struct {
     metal_bin: []const u8,
     sdk_path: []const u8,
@@ -291,22 +340,40 @@ pub const MinOsProbeSpec = struct {
     src_path: []const u8,
     /// Output `.air` path written by the probe compile.
     out_path: []const u8,
+    /// Admitted `(exit_code, diag_class)` reject table permitting fallback to `fallback_min_os_flag`.
+    /// Defaults to `DEFAULT_MIN_OS_REJECTS` (`1:min_os_required`); unadmitted rejects fail closed.
+    admitted_rejects: []const KnownReject = &DEFAULT_MIN_OS_REJECTS,
 };
 
 pub const MinOsProbeResult = struct {
     /// `null` when bare `-std=<std>` + `-isysroot <sdk>` succeeded; `fallback_min_os_flag` only
-    /// when bare compilation failed and retrying with `fallback_min_os_flag` succeeded.
+    /// when bare compilation failed with an admitted reject and retrying with `fallback_min_os_flag` succeeded.
     min_os_flag: ?[]const u8,
     bare_accepted: bool,
+    bare_tag: []u8,
+    minos_tag: []u8,
+
+    pub fn deinit(self: MinOsProbeResult, allocator: std.mem.Allocator) void {
+        allocator.free(self.bare_tag);
+        allocator.free(self.minos_tag);
+    }
 };
 
-/// Single-owner probe implementing the canonical `-mmacosx-version-min` rule:
-/// tries `-isysroot <sdk> <std_flag> -c <src> -o <out>` FIRST and omits `-mmacosx-version-min`
-/// whenever accepted; falls back to `fallback_min_os_flag` only when the bare compile fails.
-pub fn probeMinOsFlag(
+fn formatRejectTag(allocator: std.mem.Allocator, code: u8, diag_class: []const u8) MetalCliError![]u8 {
+    return std.fmt.allocPrint(allocator, "reject:{d}:{s}", .{ code, diag_class }) catch
+        return MetalCliError.OutOfMemory;
+}
+
+/// Single-owner min-OS probe with an optional post-compile hook (e.g. `qs-aot` verifying
+/// `metallib` linking on the probe `.air`). Both `scripts/qs_aot.zig` and downstream tools
+/// (`probeMinOsFlag`) execute this exact body so the min-OS decision and fail-closed reject
+/// classification cannot drift.
+pub fn probeMinOsFlagWithHook(
     allocator: std.mem.Allocator,
     io: std.Io,
     spec: MinOsProbeSpec,
+    hook_ctx: anytype,
+    comptime after_compile_ok: fn (@TypeOf(hook_ctx)) bool,
 ) MetalCliError!MinOsProbeResult {
     if (!std.mem.startsWith(u8, spec.std_flag, "-std=") or spec.std_flag.len <= "-std=".len) {
         return MetalCliError.InvalidStdFlag;
@@ -337,9 +404,27 @@ pub fn probeMinOsFlag(
         .out_path = spec.out_path,
     }, env_ptr);
     defer bare.deinit(allocator);
-    if (bare.exit_code != null and bare.exit_code.? == 0) {
-        return .{ .min_os_flag = null, .bare_accepted = true };
+
+    const bare_code = bare.exit_code orelse return MetalCliError.MetalProbeUnadmittedReject;
+    if (bare_code == 0) {
+        if (!after_compile_ok(hook_ctx)) return MetalCliError.MetalProbeLinkFailed;
+        const bare_tag = allocator.dupe(u8, "ok:0") catch return MetalCliError.OutOfMemory;
+        errdefer allocator.free(bare_tag);
+        const minos_tag = allocator.dupe(u8, "skipped") catch return MetalCliError.OutOfMemory;
+        return .{
+            .min_os_flag = null,
+            .bare_accepted = true,
+            .bare_tag = bare_tag,
+            .minos_tag = minos_tag,
+        };
     }
+
+    const bare_class = classifyProbeDiagnostic(bare.stderr);
+    if (!isKnownReject(spec.admitted_rejects, bare_code, bare_class)) {
+        return MetalCliError.MetalProbeUnadmittedReject;
+    }
+    const bare_tag = try formatRejectTag(allocator, bare_code, bare_class);
+    errdefer allocator.free(bare_tag);
 
     const with_min_os = try runMetalCompile(allocator, io, .{
         .metal_bin = spec.metal_bin,
@@ -354,11 +439,37 @@ pub fn probeMinOsFlag(
         .out_path = spec.out_path,
     }, env_ptr);
     defer with_min_os.deinit(allocator);
-    if (with_min_os.exit_code != null and with_min_os.exit_code.? == 0) {
-        return .{ .min_os_flag = spec.fallback_min_os_flag, .bare_accepted = false };
+
+    const fb_code = with_min_os.exit_code orelse return MetalCliError.MetalProbeUnadmittedReject;
+    if (fb_code == 0) {
+        if (!after_compile_ok(hook_ctx)) return MetalCliError.MetalProbeLinkFailed;
+        const minos_tag = allocator.dupe(u8, "ok:0") catch return MetalCliError.OutOfMemory;
+        return .{
+            .min_os_flag = spec.fallback_min_os_flag,
+            .bare_accepted = false,
+            .bare_tag = bare_tag,
+            .minos_tag = minos_tag,
+        };
     }
 
+    const fb_class = classifyProbeDiagnostic(with_min_os.stderr);
+    if (!isKnownReject(spec.admitted_rejects, fb_code, fb_class)) {
+        return MetalCliError.MetalProbeUnadmittedReject;
+    }
     return MetalCliError.MetalProbeFailed;
+}
+
+fn noopProbeHook(_: void) bool {
+    return true;
+}
+
+/// Convenience wrapper over `probeMinOsFlagWithHook` for callers without a custom post-compile hook.
+pub fn probeMinOsFlag(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    spec: MinOsProbeSpec,
+) MetalCliError!MinOsProbeResult {
+    return probeMinOsFlagWithHook(allocator, io, spec, {}, noopProbeHook);
 }
 
 pub const METALLIB_MAGIC = "MTLB";
@@ -758,13 +869,16 @@ test "metal_cli: probeMinOsFlag omits -mmacosx-version-min when bare -std succee
         .src_path = probe_src,
         .out_path = probe_air,
     });
+    defer r_bare.deinit(a);
     try std.testing.expect(r_bare.bare_accepted);
     try std.testing.expectEqual(@as(?[]const u8, null), r_bare.min_os_flag);
+    try std.testing.expectEqualStrings("ok:0", r_bare.bare_tag);
+    try std.testing.expectEqualStrings("skipped", r_bare.minos_tag);
 
-    // 2. Compiler rejects bare -std=metal4.0 and requires fallback min-os flag.
+    // 2. Compiler rejects bare -std=metal4.0 with an admitted min_os_required diagnostic and accepts fallback.
     try tmp.dir.writeFile(io, .{
         .sub_path = "metal_needs_minos",
-        .data = "#!/bin/sh\nfor arg in \"$@\"; do\n  if [ \"$arg\" = \"-mmacosx-version-min=26.0\" ]; then exit 0; fi\ndone\nexit 1\n",
+        .data = "#!/bin/sh\nfor arg in \"$@\"; do\n  if [ \"$arg\" = \"-mmacosx-version-min=26.0\" ]; then exit 0; fi\ndone\necho 'error: metal4.0 requires macOS 26.0 deployment target' >&2\nexit 1\n",
         .flags = .{ .permissions = .executable_file },
     });
     const metal_needs_minos = try std.fs.path.join(a, &.{ tmp_abs, "metal_needs_minos" });
@@ -777,13 +891,33 @@ test "metal_cli: probeMinOsFlag omits -mmacosx-version-min when bare -std succee
         .src_path = probe_src,
         .out_path = probe_air,
     });
+    defer r_fb.deinit(a);
     try std.testing.expect(!r_fb.bare_accepted);
     try std.testing.expectEqualStrings("-mmacosx-version-min=26.0", r_fb.min_os_flag.?);
+    try std.testing.expectEqualStrings("reject:1:min_os_required", r_fb.bare_tag);
+    try std.testing.expectEqualStrings("ok:0", r_fb.minos_tag);
 
-    // 3. Compiler rejects both -> fails closed with MetalProbeFailed.
+    // 3. Unadmitted diagnostic on bare compile fails closed WITHOUT falling back.
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "metal_unadmitted",
+        .data = "#!/bin/sh\nfor arg in \"$@\"; do\n  if [ \"$arg\" = \"-mmacosx-version-min=26.0\" ]; then exit 0; fi\ndone\necho 'internal compiler error: backend crash' >&2\nexit 1\n",
+        .flags = .{ .permissions = .executable_file },
+    });
+    const metal_unadmitted = try std.fs.path.join(a, &.{ tmp_abs, "metal_unadmitted" });
+    defer a.free(metal_unadmitted);
+    try std.testing.expectError(MetalCliError.MetalProbeUnadmittedReject, probeMinOsFlag(a, io, .{
+        .metal_bin = metal_unadmitted,
+        .sdk_path = "/mock/MacOSX.sdk",
+        .std_flag = "-std=metal4.0",
+        .fallback_min_os_flag = "-mmacosx-version-min=26.0",
+        .src_path = probe_src,
+        .out_path = probe_air,
+    }));
+
+    // 4. Admitted reject on both bare and fallback fails closed with MetalProbeFailed.
     try tmp.dir.writeFile(io, .{
         .sub_path = "metal_fail",
-        .data = "#!/bin/sh\nexit 1\n",
+        .data = "#!/bin/sh\necho 'error: metal4.0 requires macOS 26.0' >&2\nexit 1\n",
         .flags = .{ .permissions = .executable_file },
     });
     const metal_fail = try std.fs.path.join(a, &.{ tmp_abs, "metal_fail" });

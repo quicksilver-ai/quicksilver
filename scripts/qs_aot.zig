@@ -90,10 +90,7 @@ const ProbeRecord = struct {
     }
 };
 
-const KnownReject = struct {
-    exit_code: u8,
-    diag_class: []const u8,
-};
+const KnownReject = metal_verify_record.cli.KnownReject;
 
 const HashCacheKey = struct {
     dev: u64,
@@ -1172,37 +1169,8 @@ fn loadKnownRejectsFromFetchPinned(
     return out;
 }
 
-fn classifyProbeDiagnostic(stderr: []const u8) []const u8 {
-    if (std.mem.indexOf(u8, stderr, "unknown argument:") != null or
-        std.mem.indexOf(u8, stderr, "unsupported option") != null or
-        std.mem.indexOf(u8, stderr, "unrecognized command-line option") != null or
-        std.mem.indexOf(u8, stderr, "unknown option") != null)
-    {
-        return "unknown_flag";
-    }
-    if (std.mem.indexOf(u8, stderr, "version-min") != null or
-        std.mem.indexOf(u8, stderr, "deployment target") != null or
-        std.mem.indexOf(u8, stderr, "requires macOS") != null or
-        std.mem.indexOf(u8, stderr, "is only available on") != null)
-    {
-        return "min_os_required";
-    }
-    if (std.mem.indexOf(u8, stderr, "invalid value 'metal4") != null or
-        std.mem.indexOf(u8, stderr, "unsupported metal4") != null or
-        (std.mem.indexOf(u8, stderr, "metal4") != null and
-            (std.mem.indexOf(u8, stderr, "not supported") != null or std.mem.indexOf(u8, stderr, "unsupported") != null)))
-    {
-        return "unsupported_std";
-    }
-    return "unknown_diagnostic";
-}
-
-fn isKnownReject(rejects: []const KnownReject, exit_code: u8, diag_class: []const u8) bool {
-    for (rejects) |r| {
-        if (r.exit_code == exit_code and std.mem.eql(u8, r.diag_class, diag_class)) return true;
-    }
-    return false;
-}
+const classifyProbeDiagnostic = metal_verify_record.cli.classifyProbeDiagnostic;
+const isKnownReject = metal_verify_record.cli.isKnownReject;
 
 const ProbeOutcome = struct {
     accepted: bool,
@@ -1449,49 +1417,61 @@ fn runProbeMode(
     const p32_lib = try std.fs.path.join(gpa, &.{ tmp_abs, "probe32.metallib" });
     defer gpa.free(p32_lib);
 
-    // Probe 1: metal3.2 — probe bare `-std=metal3.2` (with `-isysroot <sdk>`) FIRST and omit
-    // `-mmacosx-version-min=15.0` whenever accepted so every precompiled unit's AIR target triple
-    // matches `xcrun -sdk macosx` and runtime Metal JIT (no silent AIR version downgrade).
-    // Fall back to `m32_min_os` only if rejected with an admitted pins.tsv class.
-    const r_m32_base = try runClassifiedProbe(
-        gpa,
-        io,
-        &clean_env,
-        id,
-        rejects.items,
-        "metal32_base",
-        p32_src,
-        p32_air,
-        p32_lib,
-        &.{m32_std},
-    );
-    const p32_base_tag: []u8 = r_m32_base.tag;
-    defer gpa.free(p32_base_tag);
-    var p32_minos_tag: []u8 = try gpa.dupe(u8, "skipped");
-    defer gpa.free(p32_minos_tag);
+    const ProbeLinkCtx = struct {
+        allocator: std.mem.Allocator,
+        io: std.Io,
+        clean_env: *const std.process.Environ.Map,
+        metallib_bin: []const u8,
+        probe_name: []const u8,
+        air_path: []const u8,
+        lib_path: []const u8,
 
-    var metal32_needs_min_os = false;
-    if (!r_m32_base.accepted) {
-        const r_m32_min = try runClassifiedProbe(
-            gpa,
-            io,
-            &clean_env,
-            id,
-            rejects.items,
-            "metal32_minos",
-            p32_src,
-            p32_air,
-            p32_lib,
-            &.{ m32_std, m32_min_os },
-        );
-        gpa.free(p32_minos_tag);
-        p32_minos_tag = r_m32_min.tag;
-        if (!r_m32_min.accepted) {
-            std.debug.print("[qs-aot] ERROR: Metal 3.2 probe rejected with and without {s} ({s})\n", .{ m32_min_os, p32_minos_tag });
-            return error.ReportedFailure;
+        fn link(c: @This()) bool {
+            const r2 = runProcess(c.allocator, c.io, &.{ c.metallib_bin, c.air_path, "-o", c.lib_path }, c.clean_env) catch |err| {
+                std.debug.print("[qs-aot] ERROR: probe '{s}' failed to spawn metallib '{s}': {}\n", .{ c.probe_name, c.metallib_bin, err });
+                return false;
+            };
+            defer c.allocator.free(r2.stdout);
+            defer c.allocator.free(r2.stderr);
+            const link_ok = switch (r2.term) {
+                .exited => |lc| lc == 0,
+                else => false,
+            };
+            if (!link_ok) {
+                std.debug.print("[qs-aot] ERROR: probe '{s}' metallib link failed:\n{s}\n", .{ c.probe_name, r2.stderr });
+                return false;
+            }
+            return true;
         }
-        metal32_needs_min_os = true;
-    }
+    };
+
+    // Probe 1: metal3.2 via single-owner `metal_cli.probeMinOsFlagWithHook`.
+    const m32_probe = metal_verify_record.cli.probeMinOsFlagWithHook(gpa, io, .{
+        .metal_bin = id.metal_bin,
+        .sdk_path = id.sdk_path,
+        .std_flag = m32_std,
+        .fallback_min_os_flag = m32_min_os,
+        .developer_dir = id.developer_dir,
+        .tmp_dir = tmp_abs,
+        .src_path = p32_src,
+        .out_path = p32_air,
+        .admitted_rejects = rejects.items,
+    }, ProbeLinkCtx{
+        .allocator = gpa,
+        .io = io,
+        .clean_env = &clean_env,
+        .metallib_bin = id.metallib_bin,
+        .probe_name = "metal32",
+        .air_path = p32_air,
+        .lib_path = p32_lib,
+    }, ProbeLinkCtx.link) catch |err| {
+        std.debug.print("[qs-aot] ERROR: Metal 3.2 min-OS probe failed ({s})\n", .{@errorName(err)});
+        return error.ReportedFailure;
+    };
+    defer m32_probe.deinit(gpa);
+    const p32_base_tag: []const u8 = m32_probe.bare_tag;
+    const p32_minos_tag: []const u8 = m32_probe.minos_tag;
+    const metal32_needs_min_os = (m32_probe.min_os_flag != null);
 
     // Probe 2: math mode + fp32-functions flags from `math_mode.zig` (-fmetal-math-mode=safe -fmetal-math-fp32-functions=precise -> -fmath-mode=safe -> -fno-fast-math)
     const prec_opts = metal_units.compileOptions(.precise, .metal3_2);
@@ -1586,57 +1566,40 @@ fn runProbeMode(
         const p40_lib = try std.fs.path.join(gpa, &.{ tmp_abs, "probe40.metallib" });
         defer gpa.free(p40_lib);
 
-        // Probe bare `-std=metal4.0` (with `-isysroot <sdk>`) FIRST and omit `-mmacosx-version-min=26.0`
-        // whenever accepted. Pinning `-mmacosx-version-min=26.0` downgrades Metal 4.0 NAX
-        // `mpp::tensor_ops::matmul2d` AIR from `air64_v29-apple-macosx27.2.0` to
-        // `air64_v28-apple-macosx26.0.0`, which causes silent numerical corruption (e.g. half-scale
-        // Q4-G64 NAX accumulation and SDPA drift) on Metal 4.1 / M5 NAX hardware.
-        // Fall back to `m40_min_os` only if the toolchain rejects bare `-std=metal4.0` with an
-        // admitted pins.tsv reject class.
-        const r_m4_base = try runClassifiedProbe(
-            gpa,
-            io,
-            &clean_env,
-            id,
-            rejects.items,
-            "metal40_base",
-            p40_src,
-            p40_air,
-            p40_lib,
-            &.{m40_std},
-        );
-        gpa.free(p4_base_tag);
-        p4_base_tag = r_m4_base.tag;
-
-        if (r_m4_base.accepted) {
-            has_metal4 = true;
-            metal4_needs_min_os = false;
-        } else {
-            const r_m4_min = try runClassifiedProbe(
-                gpa,
-                io,
-                &clean_env,
-                id,
-                rejects.items,
-                "metal40_minos",
-                p40_src,
-                p40_air,
-                p40_lib,
-                &.{ m40_std, m40_min_os },
+        // Probe 3 & 4: metal4.0 via single-owner `metal_cli.probeMinOsFlagWithHook`
+        // (no silent 4.1 override, no silent Metal 3.2 fallback, no silent min-OS downgrade).
+        const m40_probe = metal_verify_record.cli.probeMinOsFlagWithHook(gpa, io, .{
+            .metal_bin = id.metal_bin,
+            .sdk_path = id.sdk_path,
+            .std_flag = m40_std,
+            .fallback_min_os_flag = m40_min_os,
+            .developer_dir = id.developer_dir,
+            .tmp_dir = tmp_abs,
+            .src_path = p40_src,
+            .out_path = p40_air,
+            .admitted_rejects = rejects.items,
+        }, ProbeLinkCtx{
+            .allocator = gpa,
+            .io = io,
+            .clean_env = &clean_env,
+            .metallib_bin = id.metallib_bin,
+            .probe_name = "metal40",
+            .air_path = p40_air,
+            .lib_path = p40_lib,
+        }, ProbeLinkCtx.link) catch |err| {
+            std.debug.print(
+                "[qs-aot] ERROR: declared metal4.0 units require a Metal 4 SDK, but '{s}' rejected {s} ({s}; refusing silent Metal 3.2 fallback)\n",
+                .{ id.metal_bin, m40_std, @errorName(err) },
             );
-            gpa.free(p4_minos_tag);
-            p4_minos_tag = r_m4_min.tag;
-            if (r_m4_min.accepted) {
-                has_metal4 = true;
-                metal4_needs_min_os = true;
-            } else {
-                std.debug.print(
-                    "[qs-aot] ERROR: declared metal4.0 units require a Metal 4 SDK, but '{s}' rejected {s} (refusing silent Metal 3.2 fallback)\n",
-                    .{ id.metal_bin, m40_std },
-                );
-                return error.ReportedFailure;
-            }
-        }
+            return error.ReportedFailure;
+        };
+        defer m40_probe.deinit(gpa);
+        has_metal4 = true;
+        metal4_needs_min_os = (m40_probe.min_os_flag != null);
+        gpa.free(p4_base_tag);
+        p4_base_tag = try gpa.dupe(u8, m40_probe.bare_tag);
+        gpa.free(p4_minos_tag);
+        p4_minos_tag = try gpa.dupe(u8, m40_probe.minos_tag);
     }
 
     const pr: ProbeRecord = .{
@@ -2104,6 +2067,15 @@ fn compileOneJob(ctx: *WorkerCtx, idx: usize) void {
         &job.err_msg,
     )) return;
 
+    const min_os_flag_opt = metal_verify_record.cli.resolveMinOsFlag(switch (job.metal_std) {
+        .metal3_2 => ctx.probe.metal32_needs_min_os,
+        .metal4_0 => ctx.probe.metal4_needs_min_os,
+    }, opts.min_os_flag);
+    const expected_min_ver: []const u8 = if (min_os_flag_opt) |mf|
+        mf["-mmacosx-version-min=".len..]
+    else
+        ctx.id.sdk_version;
+
     var cache_key_opt: ?[32]u8 = null;
     if (ctx.cache_dir) |cdir| {
         const key = computeMetallibCacheKey(
@@ -2122,19 +2094,23 @@ fn compileOneJob(ctx: *WorkerCtx, idx: usize) void {
         switch (readVerifiedCacheEntry(ctx.allocator, ctx.io, cdir, key)) {
             .hit => |payload| {
                 defer ctx.allocator.free(payload);
-                var out_f = ctx.out_dir.createFile(ctx.io, job.lib_filename, .{}) catch {
-                    job.err_msg = "failed to write cached metallib output";
+                if (metal_verify_record.cli.verifyMetallibMatchesSdk(payload, expected_min_ver)) |_| {
+                    var out_f = ctx.out_dir.createFile(ctx.io, job.lib_filename, .{}) catch {
+                        job.err_msg = "failed to write cached metallib output";
+                        return;
+                    };
+                    defer out_f.close(ctx.io);
+                    out_f.writeStreamingAll(ctx.io, payload) catch {
+                        job.err_msg = "failed to write cached metallib output";
+                        return;
+                    };
+                    job.cache_hit = true;
+                    job.ok = true;
+                    _ = ctx.cache_hits.fetchAdd(1, .monotonic);
                     return;
-                };
-                defer out_f.close(ctx.io);
-                out_f.writeStreamingAll(ctx.io, payload) catch {
-                    job.err_msg = "failed to write cached metallib output";
-                    return;
-                };
-                job.cache_hit = true;
-                job.ok = true;
-                _ = ctx.cache_hits.fetchAdd(1, .monotonic);
-                return;
+                } else |_| {
+                    _ = ctx.cache_rebuilt_bad.fetchAdd(1, .monotonic);
+                }
             },
             .miss => {},
             .damaged, .foreign => {
@@ -2232,14 +2208,23 @@ fn compileOneJob(ctx: *WorkerCtx, idx: usize) void {
         return;
     }
 
+    const fresh_bytes = ctx.out_dir.readFileAlloc(ctx.io, job.lib_filename, ctx.allocator, .limited(MAX_CACHED_METALLIB_BYTES)) catch {
+        job.err_msg = "failed to read linked metallib output for MTLB version check";
+        return;
+    };
+    defer ctx.allocator.free(fresh_bytes);
+    _ = metal_verify_record.cli.verifyMetallibMatchesSdk(fresh_bytes, expected_min_ver) catch |err| {
+        job.err_msg = std.fmt.allocPrint(
+            ctx.allocator,
+            "linked metallib failed MTLB SDK version check against '{s}' ({s})",
+            .{ expected_min_ver, @errorName(err) },
+        ) catch "linked metallib failed MTLB SDK version check";
+        return;
+    };
+
     if (ctx.cache_dir) |cdir| {
         if (cache_key_opt) |key| {
-            if (ctx.out_dir.readFileAlloc(ctx.io, job.lib_filename, ctx.allocator, .limited(MAX_CACHED_METALLIB_BYTES))) |fresh_bytes| {
-                defer ctx.allocator.free(fresh_bytes);
-                if (isValidMetallibBytes(fresh_bytes)) {
-                    writeCacheEntryAtomic(ctx.allocator, ctx.io, cdir, key, fresh_bytes, idx);
-                }
-            } else |_| {}
+            writeCacheEntryAtomic(ctx.allocator, ctx.io, cdir, key, fresh_bytes, idx);
         }
     }
 
