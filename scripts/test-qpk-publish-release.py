@@ -1401,12 +1401,25 @@ def main():
             r_bt = run_cmd([qpk, "publish", "--check", "--package", "pkg-prebuilt", "--asset", f"{bt_tar}={pb_tar}.meta.json"], cwd=repo_dir, env=base_env, check=False)
             assert r_bt.returncode != 0 and "rejected by archive validator" in r_bt.stderr, f"{bad_case}: {r_bt.stderr}"
 
-        # 4d. Filename mismatch vs metadata, archive manifest version/kind mismatch, unexpected abi, and unchecked .tgz refused.
+        # 4d. Filename mismatch vs metadata (including gpu_families), archive manifest version/kind
+        #     mismatch, unexpected abi, unchecked .tgz, and rogue non-qpk- bin/qpk tarball refused.
         other_plat = "linux-x86_64" if host_os == "macos" else "darwin-arm64"
         bad_fname_tar = os.path.join(bad_meta_dir, f"pkg-prebuilt-0.1.0-{other_plat}.tar.gz")
         shutil.copyfile(pb_tar, bad_fname_tar)
         r_bfn = run_cmd([qpk, "publish", "--check", "--package", "pkg-prebuilt", "--asset", f"{bad_fname_tar}={pb_tar}.meta.json"], cwd=repo_dir, env=base_env, check=False)
-        assert r_bfn.returncode != 0 and "does not match expected prefix" in r_bfn.stderr, r_bfn.stderr
+        assert r_bfn.returncode != 0 and "does not match expected" in r_bfn.stderr, r_bfn.stderr
+
+        # gpu_families mismatch: filename carries -metal-apple10 while receipt declares apple9 (or no families).
+        bad_gpu_meta = os.path.join(bad_meta_dir, "bad-gpu.meta.json")
+        m_bad_gpu = dict(pb_meta)
+        m_bad_gpu["backend"] = "metal"
+        m_bad_gpu["gpu_families"] = ["apple9"]
+        with open(bad_gpu_meta, "w") as f:
+            json.dump(m_bad_gpu, f)
+        bad_gpu_tar = os.path.join(bad_meta_dir, f"pkg-prebuilt-0.1.0-{host_plat}-metal-apple10.tar.gz")
+        shutil.copyfile(pb_tar, bad_gpu_tar)
+        r_bgpu = run_cmd([qpk, "publish", "--check", "--package", "pkg-prebuilt", "--asset", f"{bad_gpu_tar}={bad_gpu_meta}"], cwd=repo_dir, env=base_env, check=False)
+        assert r_bgpu.returncode != 0 and "does not match expected" in r_bgpu.stderr, r_bgpu.stderr
 
         bad_ver_dir = os.path.join(bad_meta_dir, "badver")
         bad_ver_stage = os.path.join(bad_ver_dir, "stage")
@@ -1434,13 +1447,23 @@ def main():
         with open(bad_abi_meta, "w") as f:
             json.dump(m_bad_abi, f)
         r_babi = run_cmd([qpk, "publish", "--check", "--package", "pkg-prebuilt", "--asset", f"{pb_tar}={bad_abi_meta}"], cwd=repo_dir, env=base_env, check=False)
-        assert r_babi.returncode != 0 and "abi" in r_babi.stderr, r_babi.stderr
+        assert r_babi.returncode != 0 and "without backend/model package.kind must omit 'abi'" in r_babi.stderr, r_babi.stderr
 
         bad_tgz = os.path.join(bad_meta_dir, "rogue.tgz")
         with open(bad_tgz, "wb") as f:
             f.write(b"not-an-allowlisted-auxiliary")
         r_tgz = run_cmd([qpk, "publish", "--check", "--package", "pkg-prebuilt", "--asset", bad_tgz], cwd=repo_dir, env=base_env, check=False)
         assert r_tgz.returncode != 0 and "unsupported extra asset" in r_tgz.stderr, r_tgz.stderr
+
+        # Rogue tarball containing bin/qpk without a qpk- prefix (and on a non-qpk package) must NOT bypass receipt validation.
+        rogue_aux_stage = os.path.join(bad_meta_dir, "rogue-aux-stage")
+        os.makedirs(os.path.join(rogue_aux_stage, "bin"), exist_ok=True)
+        with open(os.path.join(rogue_aux_stage, "bin/qpk"), "wb") as f:
+            f.write(b"fake-qpk")
+        rogue_aux_tar = os.path.join(bad_meta_dir, "rogue-0.1.0.tar.gz")
+        run_cmd(["tar", "-C", rogue_aux_stage, "-czf", rogue_aux_tar, "bin/qpk"])
+        r_raux = run_cmd([qpk, "publish", "--check", "--package", "pkg-prebuilt", "--asset", rogue_aux_tar], cwd=repo_dir, env=base_env, check=False)
+        assert r_raux.returncode != 0 and "requires a build receipt" in r_raux.stderr, r_raux.stderr
 
         # 5. Valid publish --check --asset passes cleanly.
         run_cmd([qpk, "publish", "--check", "--package", "pkg-prebuilt", "--asset", pb_tar], cwd=repo_dir, env=base_env)
@@ -1620,6 +1643,14 @@ def main():
             nm_env["QUICKPACK_HOME"] = os.path.join(work, "t15-nomatch-qpk-home")
             r_nm = run_cmd([qpk, "lock", "--endpoint", "cpu"], cwd=consumer_nomatch, env=nm_env)
             assert "no ready-built package for this machine: building from source" in r_nm.stderr, r_nm.stderr
+            # Cross-machine lock identity (D3): Device C's lock (no matching prebuilt) MUST be
+            # byte-identical to Device A's lock (prebuilt selected), including `archive_kind: prebuilt`
+            # and `resolution:` digest, and BOTH must refuse `--from-source` identically!
+            lock_device_a = open(os.path.join(consumer_t14, "quickpack.lock")).read()
+            lock_device_c = open(os.path.join(consumer_nomatch, "quickpack.lock")).read()
+            assert lock_device_c == lock_device_a, f"Device A vs Device C lockfiles diverged:\n--- A ---\n{lock_device_a}\n--- C ---\n{lock_device_c}"
+            r_c_fs = run_cmd([qpk, "install", "--from-source", "--endpoint", "cpu"], cwd=consumer_nomatch, env=nm_env, check=False)
+            assert r_c_fs.returncode != 0 and "--from-source contradicts locked archive" in r_c_fs.stderr, r_c_fs.stderr
             run_cmd([qpk, "install", "--endpoint", "cpu"], cwd=consumer_nomatch, env=nm_env)
             assert open(os.path.join(consumer_nomatch, ".quickpack/libs/pkg-prebuilt/origin.txt")).read().strip() == "from-source-archive"
 
@@ -1637,6 +1668,64 @@ def main():
             assert "no ready-built package for this machine: building from source" in r_d3c.stderr, r_d3c.stderr
             assert open(os.path.join(consumer_d3_c, ".quickpack/libs/pkg-prebuilt/origin.txt")).read().strip() == "from-source-archive"
             run_cmd([qpk, "verify", "--endpoint", "cpu"], cwd=consumer_d3_c, env=d3_c_env)
+
+            # T15h (patches on a prebuilt-capable github dep): locking on Device A (with matching
+            # prebuilt restored) MUST force source, write identical lock to Device C (no prebuilt),
+            # and replay cleanly with `--frozen` on Device C with the patch applied to source!
+            with open(rel_json_file, "wb") as f:
+                f.write(orig_rel_json)
+            with open(sums_file, "wb") as f:
+                f.write(orig_sums)
+            with open(sig_file, "wb") as f:
+                f.write(orig_sig)
+            patch_a = os.path.join(work, "consumer-t15-patch-a")
+            os.makedirs(os.path.join(patch_a, "patches"), exist_ok=True)
+            with open(os.path.join(patch_a, "patches/origin.patch"), "w") as f:
+                f.write(
+                    "--- a/origin.txt\n"
+                    "+++ b/origin.txt\n"
+                    "@@ -1 +1 @@\n"
+                    "-from-source-archive\n"
+                    "+from-patched-source\n"
+                )
+            with open(os.path.join(patch_a, "quickpack.yaml"), "w") as f:
+                f.write(
+                    "package:\n"
+                    "  name: consumer-patch\n"
+                    "  version: 0.1.0\n"
+                    "  license: Apache-2.0\n"
+                    "libs:\n"
+                    "  pkg-prebuilt:\n"
+                    "    source: github\n"
+                    "    repo: demo/monorepo\n"
+                    "    subdir: packages/pkg-prebuilt\n"
+                    "    version: \"^0.1.0\"\n"
+                    "    patches:\n"
+                    "      - patches/origin.patch\n"
+                )
+            pa_env = t14_env.copy()
+            pa_env["QUICKPACK_HOME"] = os.path.join(work, "t15-patch-a-home")
+            run_cmd([qpk, "lock", "--endpoint", "cpu"], cwd=patch_a, env=pa_env)
+            lock_patch_a = open(os.path.join(patch_a, "quickpack.lock")).read()
+            assert "archive_kind: source" in lock_patch_a, lock_patch_a
+            run_cmd([qpk, "install", "--frozen", "--endpoint", "cpu"], cwd=patch_a, env=pa_env)
+            assert open(os.path.join(patch_a, ".quickpack/libs/pkg-prebuilt/origin.txt")).read().strip() == "from-patched-source"
+
+            # Now switch release.json to Device C (no matching prebuilt): replay Device A's lock
+            # with `--frozen` AND lock fresh on Device C to confirm byte-identical locks!
+            resign_release_json(rel_obj2)
+            patch_c = os.path.join(work, "consumer-t15-patch-c")
+            shutil.copytree(patch_a, patch_c)
+            shutil.rmtree(os.path.join(patch_c, ".quickpack"), ignore_errors=True)
+            pc_env = t14_env.copy()
+            pc_env["QUICKPACK_HOME"] = os.path.join(work, "t15-patch-c-home")
+            run_cmd([qpk, "install", "--frozen", "--endpoint", "cpu"], cwd=patch_c, env=pc_env)
+            assert open(os.path.join(patch_c, ".quickpack/libs/pkg-prebuilt/origin.txt")).read().strip() == "from-patched-source"
+            run_cmd([qpk, "verify", "--endpoint", "cpu"], cwd=patch_c, env=pc_env)
+            os.remove(os.path.join(patch_c, "quickpack.lock"))
+            run_cmd([qpk, "lock", "--endpoint", "cpu"], cwd=patch_c, env=pc_env)
+            lock_patch_c = open(os.path.join(patch_c, "quickpack.lock")).read()
+            assert lock_patch_c == lock_patch_a, f"Patched Device A vs Device C locks diverged:\n--- A ---\n{lock_patch_a}\n--- C ---\n{lock_patch_c}"
 
             # Device B: validly signed release.json serves Prebuilt B (distinct content + filename).
             pb_b_stage = os.path.join(work, "t15-d3-pb-b-stage")

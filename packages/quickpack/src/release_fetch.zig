@@ -268,26 +268,11 @@ pub const MetadataAsset = struct {
             }
         }
 
-        // abi: required by package kind (kind=backend -> backend_abi only; kind=model -> engine_abi+model_abi only;
-        // other kinds -> abi omitted).
+        // abi: required by package kind via the single-owner kind-to-abi rule, plus host version equality.
         if (host.pkg_kind) |pk| {
-            switch (pk) {
-                .backend => {
-                    const ab = self.abi orelse return false;
-                    if (ab.backend_abi == null or ab.backend_abi.? != host.host_backend_abi) return false;
-                    if (ab.engine_abi != null or ab.model_abi != null) return false;
-                },
-                .model => {
-                    const ab = self.abi orelse return false;
-                    if (ab.engine_abi == null or ab.engine_abi.? != host.host_engine_abi) return false;
-                    if (ab.model_abi == null or ab.model_abi.? != host.host_model_abi) return false;
-                    if (ab.backend_abi != null) return false;
-                },
-                else => {
-                    if (self.abi != null) return false;
-                },
-            }
-        } else if (self.abi) |ab| {
+            if (!abiShapeMatchesKind(pk, self.abi)) return false;
+        }
+        if (self.abi) |ab| {
             if (ab.backend_abi) |v| if (v != host.host_backend_abi) return false;
             if (ab.engine_abi) |v| if (v != host.host_engine_abi) return false;
             if (ab.model_abi) |v| if (v != host.host_model_abi) return false;
@@ -338,6 +323,26 @@ pub const HostAbiExpectation = struct {
     model_abi: u32 = HOST_MODEL_ABI,
 };
 
+/// Single-owner predicate: checks whether `abi_opt` has the exact fields required/permitted
+/// for `pkg_kind` (`backend` -> `backend_abi` only, `model` -> `engine_abi` + `model_abi`
+/// only, other/omitted kinds -> `abi` omitted).
+pub fn abiShapeMatchesKind(pkg_kind: ?manifest.DepKind, abi_opt: ?AbiSpec) bool {
+    if (pkg_kind) |pk| {
+        return switch (pk) {
+            .backend => blk_b: {
+                const ab = abi_opt orelse break :blk_b false;
+                break :blk_b ab.backend_abi != null and ab.engine_abi == null and ab.model_abi == null;
+            },
+            .model => blk_m: {
+                const ab = abi_opt orelse break :blk_m false;
+                break :blk_m ab.engine_abi != null and ab.model_abi != null and ab.backend_abi == null;
+            },
+            else => abi_opt == null,
+        };
+    }
+    return abi_opt == null;
+}
+
 /// Single owner for validating `abi` against a package's own `package.kind` (#1641).
 /// Used by both `qpk publish --asset`/`--check` and `qpk install` Gate 3.
 pub fn validateAbiForPackageKind(
@@ -345,39 +350,17 @@ pub fn validateAbiForPackageKind(
     abi_opt: ?AbiSpec,
     label: []const u8,
 ) Error!void {
+    if (abiShapeMatchesKind(pkg_kind, abi_opt)) return;
     if (pkg_kind) |pk| {
         switch (pk) {
-            .backend => {
-                const ab = abi_opt orelse {
-                    std.debug.print("qpk: prebuilt backend asset '{s}' requires abi.backend_abi\n", .{label});
-                    return error.InvalidReleaseMetadata;
-                };
-                if (ab.backend_abi == null or ab.engine_abi != null or ab.model_abi != null) {
-                    std.debug.print("qpk: prebuilt backend asset '{s}' must set only abi.backend_abi\n", .{label});
-                    return error.InvalidReleaseMetadata;
-                }
-            },
-            .model => {
-                const ab = abi_opt orelse {
-                    std.debug.print("qpk: prebuilt model asset '{s}' requires abi.engine_abi and abi.model_abi\n", .{label});
-                    return error.InvalidReleaseMetadata;
-                };
-                if (ab.engine_abi == null or ab.model_abi == null or ab.backend_abi != null) {
-                    std.debug.print("qpk: prebuilt model asset '{s}' must set only abi.engine_abi and abi.model_abi\n", .{label});
-                    return error.InvalidReleaseMetadata;
-                }
-            },
-            else => {
-                if (abi_opt != null) {
-                    std.debug.print("qpk: prebuilt asset '{s}' (kind={s}) must omit 'abi'\n", .{ label, pk.sectionPrefix() });
-                    return error.InvalidReleaseMetadata;
-                }
-            },
+            .backend => std.debug.print("qpk: prebuilt backend asset '{s}' must set only abi.backend_abi\n", .{label}),
+            .model => std.debug.print("qpk: prebuilt model asset '{s}' must set only abi.engine_abi and abi.model_abi\n", .{label}),
+            else => std.debug.print("qpk: prebuilt asset '{s}' (kind={s}) must omit 'abi'\n", .{ label, pk.sectionPrefix() }),
         }
-    } else if (abi_opt != null) {
+    } else {
         std.debug.print("qpk: prebuilt asset '{s}' without backend/model package.kind must omit 'abi'\n", .{label});
-        return error.InvalidReleaseMetadata;
     }
+    return error.InvalidReleaseMetadata;
 }
 
 /// Returns the lower of two dotted numeric version strings (or whichever is non-null/valid).
@@ -3147,25 +3130,87 @@ test "release_fetch (#1641): official QPK_RELEASE_KEY pin and non-loopback key o
     defer tmp.cleanup();
     const tmp_abs = try tmp.dir.realPathFileAlloc(io, ".", a);
     defer a.free(tmp_abs);
-    try tmp.dir.writeFile(io, .{ .sub_path = "wrong.pem", .data = "-----BEGIN PUBLIC KEY-----\nAAAA\n-----END PUBLIC KEY-----\n" });
-    const wrong_pem = try std.fmt.allocPrint(a, "{s}/wrong.pem", .{tmp_abs});
-    defer a.free(wrong_pem);
+
+    // Generate a REAL valid RSA keypair + valid OpenSSL SHA256SUMS signature so this test
+    // genuinely proves the official fingerprint pin rejects a valid non-official key (and
+    // does not merely pass due to an unparseable PEM or missing signature).
+    const priv_path = try std.fmt.allocPrint(a, "{s}/priv.pem", .{tmp_abs});
+    defer a.free(priv_path);
+    const pub_path = try std.fmt.allocPrint(a, "{s}/pub.pem", .{tmp_abs});
+    defer a.free(pub_path);
+    const sums_path = try std.fmt.allocPrint(a, "{s}/SHA256SUMS", .{tmp_abs});
+    defer a.free(sums_path);
+    const sig_path = try std.fmt.allocPrint(a, "{s}/SHA256SUMS.sig", .{tmp_abs});
+    defer a.free(sig_path);
+
+    const tool_env: tools.EnvLookup = .{ .path_override = "/usr/bin:/bin:/opt/homebrew/bin:/usr/local/bin" };
+    var g1 = try tools.run(a, io, .openssl_sign, .{
+        .tool_args = &.{ "genrsa", "-out", priv_path, "2048" },
+        .env_lookup = tool_env,
+    });
+    defer g1.deinit(a);
+    try std.testing.expect(g1.status == .exited and g1.status.exited == 0);
+
+    var g2 = try tools.run(a, io, .openssl_sign, .{
+        .tool_args = &.{ "rsa", "-in", priv_path, "-pubout", "-out", pub_path },
+        .env_lookup = tool_env,
+    });
+    defer g2.deinit(a);
+    try std.testing.expect(g2.status == .exited and g2.status.exited == 0);
+
+    const sums_body = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  demo.tar.gz\n";
+    try tmp.dir.writeFile(io, .{ .sub_path = "SHA256SUMS", .data = sums_body });
+
+    var g3 = try tools.run(a, io, .openssl_sign, .{
+        .tool_args = &.{ "dgst", "-sha256", "-sign", priv_path, "-out", sig_path, sums_path },
+        .env_lookup = tool_env,
+    });
+    defer g3.deinit(a);
+    try std.testing.expect(g3.status == .exited and g3.status.exited == 0);
+
+    const pub_bytes = try tmp.dir.readFileAlloc(io, "pub.pem", a, .limited(64 * 1024));
+    defer a.free(pub_bytes);
+    const sig_bytes = try tmp.dir.readFileAlloc(io, "SHA256SUMS.sig", a, .limited(64 * 1024));
+    defer a.free(sig_bytes);
 
     var empty_sums: std.StringArrayHashMapUnmanaged([64]u8) = .empty;
     defer empty_sums.deinit(a);
 
-    // 1. Official repo + QPK_RELEASE_KEY on real API -> refused (cannot bypass OFFICIAL_RELEASE_KEY_SHA256).
+    // Control: the generated key + signature is cryptographically valid when pinned as a
+    // third-party publisher key at ~/.config/qpk/publishers/thirdparty.pem.
+    try tmp.dir.createDirPath(io, "home/.config/qpk/publishers");
+    try tmp.dir.writeFile(io, .{ .sub_path = "home/.config/qpk/publishers/thirdparty.pem", .data = pub_bytes });
+    const home_abs = try std.fmt.allocPrint(a, "{s}/home", .{tmp_abs});
+    defer a.free(home_abs);
+    const h_tp_pinned: PrebuiltHost = .{
+        .os = "macos",
+        .arch = "arm64",
+        .home_env = .{ .home = home_abs },
+    };
+    try std.testing.expectEqual(
+        SignatureVerdict.verified,
+        try verifyReleaseSignatureForPrebuilt(a, io, "thirdparty/repo", "https://api.github.com", h_tp_pinned, sums_body, &empty_sums, sig_bytes, pub_bytes, tool_env),
+    );
+
+    // 1. Official repo + valid non-official key/sig via release.pem -> refused by OFFICIAL_RELEASE_KEY_SHA256 pin.
+    const h_none: PrebuiltHost = .{ .os = "macos", .arch = "arm64" };
+    try std.testing.expectError(
+        error.InvalidReleaseSignature,
+        verifyReleaseSignatureForPrebuilt(a, io, "quicksilver-ai/quicksilver", "https://api.github.com", h_none, sums_body, &empty_sums, sig_bytes, pub_bytes, tool_env),
+    );
+
+    // 2. Official repo + QPK_RELEASE_KEY pointing to valid non-official key on real API -> refused by OFFICIAL_RELEASE_KEY_SHA256 pin.
     const h_key: PrebuiltHost = .{
         .os = "macos",
         .arch = "arm64",
-        .release_key_path = wrong_pem,
+        .release_key_path = pub_path,
     };
     try std.testing.expectError(
         error.InvalidReleaseSignature,
-        verifyReleaseSignatureForPrebuilt(a, io, "quicksilver-ai/quicksilver", "https://api.github.com", h_key, "sig", &empty_sums, null, null, .{}),
+        verifyReleaseSignatureForPrebuilt(a, io, "quicksilver-ai/quicksilver", "https://api.github.com", h_key, sums_body, &empty_sums, sig_bytes, pub_bytes, tool_env),
     );
 
-    // 2. Official repo + QPK_RELEASE_KEY_SHA256 on real API -> refused (loopback-only override).
+    // 3. Official repo + QPK_RELEASE_KEY_SHA256 on real API -> refused.
     const h_sha: PrebuiltHost = .{
         .os = "macos",
         .arch = "arm64",
@@ -3173,20 +3218,19 @@ test "release_fetch (#1641): official QPK_RELEASE_KEY pin and non-loopback key o
     };
     try std.testing.expectError(
         error.InvalidReleaseSignature,
-        verifyReleaseSignatureForPrebuilt(a, io, "quicksilver-ai/quicksilver", "https://api.github.com", h_sha, "sig", &empty_sums, null, null, .{}),
+        verifyReleaseSignatureForPrebuilt(a, io, "quicksilver-ai/quicksilver", "https://api.github.com", h_sha, sums_body, &empty_sums, sig_bytes, pub_bytes, tool_env),
     );
 
-    // 3. Third-party repo + QPK_RELEASE_KEY on real API -> refused (must use ~/.config/qpk/publishers/<owner>.pem).
+    // 4. Third-party repo + QPK_RELEASE_KEY on real API -> refused (must use ~/.config/qpk/publishers/<owner>.pem).
     try std.testing.expectError(
         error.InvalidReleaseSignature,
-        verifyReleaseSignatureForPrebuilt(a, io, "thirdparty/repo", "https://api.github.com", h_key, "sig", &empty_sums, null, null, .{}),
+        verifyReleaseSignatureForPrebuilt(a, io, "thirdparty/repo", "https://api.github.com", h_key, sums_body, &empty_sums, sig_bytes, pub_bytes, tool_env),
     );
 
-    // 4. Third-party repo without pinned key on real API -> D2 source fallback.
-    const h_none: PrebuiltHost = .{ .os = "macos", .arch = "arm64" };
+    // 5. Third-party repo without pinned key on real API -> D2 source fallback.
     try std.testing.expectEqual(
         SignatureVerdict.untrusted_third_party_fallback,
-        try verifyReleaseSignatureForPrebuilt(a, io, "thirdparty/repo", "https://api.github.com", h_none, "sig", &empty_sums, null, null, .{}),
+        try verifyReleaseSignatureForPrebuilt(a, io, "thirdparty/repo", "https://api.github.com", h_none, sums_body, &empty_sums, sig_bytes, pub_bytes, tool_env),
     );
 }
 

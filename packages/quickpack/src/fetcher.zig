@@ -2483,6 +2483,7 @@ pub fn verifyFrozenSectionReleasePins(
         const git_url = try std.fmt.allocPrint(allocator, "https://github.com/{s}.git", .{slug});
         defer allocator.free(git_url);
         const ls_out = try listings.getOrFetch(allocator, io, git_url, tool_env);
+        const entry_from_source = from_source or entry.patches.items.len > 0 or entry.adapter != null;
         release_fetch.verifyFrozenEntryReleasePin(
             allocator,
             io,
@@ -2491,7 +2492,7 @@ pub fn verifyFrozenSectionReleasePins(
             git_url,
             ls_out,
             prebuilt_host,
-            from_source,
+            entry_from_source,
             api_base_opt,
             tool_env,
         ) catch |err| return mapReleaseFetchErr(err);
@@ -3817,6 +3818,11 @@ pub fn installDepWithOptions(
     //   If absent from the shared store, fail closed immediately with `StoreMiss` (zero network).
     var cloned_from_src_store = false;
     var cloned_prepared_tree = false;
+    // Dependencies with local patches or an adapter overlay must always build from source so
+    // mutations are applied to the source tree and `prepared_sha256` is platform-independent
+    // across machines (never hashing a patched prebuilt tree).
+    const has_local_mutations = dep.patches.items.len > 0 or dep.effectiveAdapter() != .none;
+    const force_source = options.from_source or has_local_mutations;
     if (!options.allow_resolution and options.from_source and options.locked_archive_kind == .prebuilt) {
         const aname = options.locked_archive_name orelse "prebuilt archive";
         std.debug.print(
@@ -3829,15 +3835,15 @@ pub fn installDepWithOptions(
         if (options.locked_prepared_sha256) |locked_prep| {
             if (options.locked_source_sha256) |locked_src| {
                 const archive_mode_changed = options.allow_resolution and dep.source == .github and
-                    ((options.from_source and options.locked_archive_kind != .source) or
-                        (!options.from_source and options.locked_archive_kind == .source));
+                    ((force_source and options.locked_archive_kind != .source) or
+                        (!force_source and options.locked_archive_kind == .source));
                 // Under D3, `store/src/<prepared>` always holds the platform-independent source
                 // tree (`H_src`), so when a `github:` release may satisfy this machine with a
-                // ready-built archive (online, not `--from-source`, not locked `.source`, and
+                // ready-built archive (online, not forced to source, not locked `.source`, and
                 // `QPK_GITHUB_API_URL != "off"`), bypass `tryCloneSrc` and select from `release.json`.
                 const api_enabled = if (options.github_api_url) |u| !std.mem.eql(u8, u, "off") else true;
                 const may_use_prebuilt = !options.offline and
-                    !options.from_source and
+                    !force_source and
                     dep.source == .github and
                     options.locked_tag != null and
                     options.locked_archive_kind != .source and
@@ -4018,7 +4024,7 @@ pub fn installDepWithOptions(
                                 tag_s,
                                 expected.slice(),
                                 eff_host,
-                                options.from_source,
+                                force_source,
                                 options.locked_archive_name,
                                 dep.name,
                                 options.github_api_url,
@@ -4043,7 +4049,7 @@ pub fn installDepWithOptions(
                                         rel,
                                         expected.slice(),
                                         eff_host,
-                                        options.from_source,
+                                        force_source,
                                         options.github_api_url,
                                         options.tool_env,
                                     ) catch |err| return mapReleaseFetchErr(err);
@@ -4188,15 +4194,16 @@ pub fn installDepWithOptions(
                             if (options.allow_resolution or options.locked_tag != null or options.locked_archive_sha256 != null) {
                                 resolved_tag = try allocator.dupe(u8, sel.tag);
                                 if (options.allow_resolution) {
-                                    if (options.from_source) {
+                                    // Derive `archive_kind` purely from lock policy (`--from-source` or
+                                    // manifest patches/adapter), NEVER from whether this machine happened
+                                    // to match a prebuilt, so locks written on Device A and Device C are
+                                    // byte-identical (#1641 D3).
+                                    if (force_source) {
                                         resolved_archive_name = try allocator.dupe(u8, sel.source_asset_name);
                                         resolved_archive_kind = .source;
-                                    } else if (sel.is_prebuilt) {
-                                        resolved_archive_name = null;
-                                        resolved_archive_kind = .prebuilt;
                                     } else {
                                         resolved_archive_name = null;
-                                        resolved_archive_kind = null;
+                                        resolved_archive_kind = .prebuilt;
                                     }
                                     resolved_archive_sha256 = try allocator.dupe(u8, &sel.source_sha256);
                                 } else {
@@ -7404,8 +7411,8 @@ fn validateMembersWithLimitsAndPolicy(
         const kind = line[0];
         if (kind != '-' and kind != 'd' and kind != 'l' and !(zip and kind == '?')) return error.PathEscape;
         if ((zip or strict_release) and kind == 'l') return error.PathEscape;
-        // Refuse setuid / setgid / sticky mode bits on tar members.
-        if (!zip and line.len >= 10) {
+        // Refuse setuid / setgid / sticky mode bits on strict release tarballs.
+        if (strict_release and !zip and line.len >= 10) {
             for (line[1..10]) |mc| {
                 if (mc == 's' or mc == 'S' or mc == 't' or mc == 'T') return error.PathEscape;
             }
@@ -7448,6 +7455,60 @@ test "Q3 archive rejects traversal, link descendants, duplicate paths and oversi
     const tar_big = "drwxr-xr-x 0 0 0 2026-12-16 10:00 root\n-rw-r--r-- 0 0 40 2026-12-16 10:00 a\n-rw-r--r-- 0 0 40 2026-12-16 10:00 b\n";
     try std.testing.expectError(error.ArchiveTooLarge, validateMembersWithLimits(a, "root\na\nb\n", tar_big, false, .{ .max_entries = 2, .max_uncompressed_bytes = 100 }));
     try std.testing.expectError(error.ArchiveTooLarge, validateMembersWithLimits(a, "root\na\nb\n", tar_big, false, .{ .max_entries = 10, .max_uncompressed_bytes = 79 }));
+
+    // Strict release archive policy (#1641): refuse .git segments, symlinks, hardlinks,
+    // special files (block/char/fifo), setuid/setgid/sticky mode bits, and entry/byte limits,
+    // while non-strict tar installs still tolerate sticky-bit directories (e.g. drwxrwxrwt).
+    try validateMembersWithLimitsAndPolicy(
+        a,
+        "root/\nroot/file\n",
+        "drwxrwxrwt 0 0 0 2026-12-16 10:00 root\n-rw-r--r-- 0 0 4 2026-12-16 10:00 file\n",
+        false,
+        .{},
+        false,
+    );
+    try std.testing.expectError(
+        error.PathEscape,
+        validateMembersWithLimitsAndPolicy(a, "root/\nroot/file\n", "drwxrwxrwt 0 0 0 2026-12-16 10:00 root\n-rw-r--r-- 0 0 4 2026-12-16 10:00 file\n", false, .{}, true),
+    );
+    try std.testing.expectError(
+        error.PathEscape,
+        validateMembersWithLimitsAndPolicy(a, "root/bin\n", "-rwsr-xr-x 0 0 4 2026-12-16 10:00 bin\n", false, .{}, true),
+    );
+    try std.testing.expectError(
+        error.PathEscape,
+        validateMembersWithLimitsAndPolicy(a, "root/bin\n", "-rwxr-sr-x 0 0 4 2026-12-16 10:00 bin\n", false, .{}, true),
+    );
+    try std.testing.expectError(
+        error.PathEscape,
+        validateMembersWithLimitsAndPolicy(a, "pkg/.git/config\n", "-rw-r--r-- 0 0 4 2026-12-16 10:00 config\n", false, .{}, true),
+    );
+    try std.testing.expectError(
+        error.PathEscape,
+        validateMembersWithLimitsAndPolicy(a, "pkg/link\n", "lrwxr-xr-x 0 0 0 2026-12-16 10:00 link -> a\n", false, .{}, true),
+    );
+    try std.testing.expectError(
+        error.PathEscape,
+        validateMembersWithLimitsAndPolicy(a, "pkg/hard\n", "hrw-r--r-- 0 0 0 2026-12-16 10:00 hard link to a\n", false, .{}, true),
+    );
+    for ([_][]const u8{
+        "brw-r--r-- 0 0 0 2026-12-16 10:00 dev\n",
+        "crw-r--r-- 0 0 0 2026-12-16 10:00 dev\n",
+        "prw-r--r-- 0 0 0 2026-12-16 10:00 fifo\n",
+    }) |special_line| {
+        try std.testing.expectError(
+            error.PathEscape,
+            validateMembersWithLimitsAndPolicy(a, "pkg/special\n", special_line, false, .{}, true),
+        );
+    }
+    try std.testing.expectError(
+        error.ArchiveTooLarge,
+        validateMembersWithLimitsAndPolicy(a, "root\na\nb\n", tar_big, false, .{ .max_entries = 2, .max_uncompressed_bytes = 100 }, true),
+    );
+    try std.testing.expectError(
+        error.ArchiveTooLarge,
+        validateMembersWithLimitsAndPolicy(a, "root\na\nb\n", tar_big, false, .{ .max_entries = 10, .max_uncompressed_bytes = 79 }, true),
+    );
     try validateMembersWithLimits(a, "root\na\nb\n", tar_big, false, .{ .max_entries = 3, .max_uncompressed_bytes = 80 });
 
     const zip_ok = "Archive:  x.zip\nZip file size: 100 bytes, number of entries: 2\n" ++

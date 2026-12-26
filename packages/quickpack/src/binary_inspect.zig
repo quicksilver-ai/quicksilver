@@ -730,6 +730,7 @@ fn inspectElfSource(a: Allocator, src: Source, policy: InspectPolicy) Error!Insp
 
         var strtab_vaddr: ?u64 = null;
         var strsz: ?u64 = null;
+        var has_strtab_dependent = false;
         const dcount = @min(dyn_buf.len / 16, MAX_ELF_DYN_ENTRIES);
         var di: usize = 0;
         while (di < dcount) : (di += 1) {
@@ -738,6 +739,7 @@ fn inspectElfSource(a: Allocator, src: Source, policy: InspectPolicy) Error!Insp
             if (tag == DT_NULL) break;
             if (tag == DT_STRTAB) strtab_vaddr = val;
             if (tag == DT_STRSZ) strsz = val;
+            if (tag == DT_NEEDED or tag == DT_RPATH or tag == DT_RUNPATH) has_strtab_dependent = true;
         }
         if (strtab_vaddr != null and strsz != null) {
             const sv = strtab_vaddr.?;
@@ -750,6 +752,9 @@ fn inspectElfSource(a: Allocator, src: Source, policy: InspectPolicy) Error!Insp
             defer a.free(str_buf);
             try src.readExact(soff, str_buf);
             try validateElfDynamicSection(dyn_buf, str_buf);
+        } else if (has_strtab_dependent) {
+            // DT_NEEDED / DT_RPATH / DT_RUNPATH present without DT_STRTAB/DT_STRSZ: fail closed.
+            return error.InvalidBinaryHeader;
         }
     }
 
@@ -1208,6 +1213,13 @@ test "binary_inspect: Fat Mach-O checks every slice (accepts clean multi-slice, 
     _ = try TestBuilders.writeAndInspect(a, tmp.dir.handle, "fat_ok.dylib", fat_ok, pol);
     try std.testing.expectError(error.DisallowedDynamicLibPath, TestBuilders.writeAndInspect(a, tmp.dir.handle, "fat_poison.dylib", fat_poison, pol));
 
+    // Fat binary with NO slice matching the host arch must fail closed with WrongOsOrArch.
+    const fat_x64_only = try TestBuilders.buildSyntheticFatAlloc(a, &.{
+        .{ .cpu = CPU_TYPE_X86_64, .data = x64_ok },
+    });
+    defer a.free(fat_x64_only);
+    try std.testing.expectError(error.WrongOsOrArch, TestBuilders.writeAndInspect(a, tmp.dir.handle, "fat_x64_only.dylib", fat_x64_only, pol));
+
     // Malformed / truncated fat and Mach-O inputs
     try std.testing.expectError(error.InvalidBinaryHeader, TestBuilders.writeAndInspect(a, tmp.dir.handle, "trunc", "short", pol));
     var bad_fat: [32]u8 = @splat(0);
@@ -1272,6 +1284,26 @@ test "binary_inspect: inspectBinaryFile validates ELF64 role, DT_NEEDED, DT_RUNP
     const empty_seg_rp = try TestBuilders.buildSyntheticElfAlloc(a, ET_DYN, EM_X86_64, false, &.{"libc.so.6"}, "$ORIGIN:");
     defer a.free(empty_seg_rp);
     try std.testing.expectError(error.DisallowedRpath, TestBuilders.writeAndInspect(a, tmp.dir.handle, "empty_rp.so", empty_seg_rp, .{
+        .expected_os = "linux",
+        .expected_arch = "x86_64",
+        .role = .shared_library,
+    }));
+
+    // DT_NEEDED present with DT_STRTAB omitted must fail closed (cannot bypass dynamic-link checks).
+    const no_strtab = try a.dupe(u8, good_elf);
+    defer a.free(no_strtab);
+    // Zero out DT_STRTAB (tag 5) in PT_DYNAMIC by replacing it with DT_DEBUG (tag 21) so DT_NEEDED remains.
+    const dyn_p_off = std.mem.readInt(u64, no_strtab[64 + 56 + 8 ..][0..8], .little);
+    const dyn_p_sz = std.mem.readInt(u64, no_strtab[64 + 56 + 32 ..][0..8], .little);
+    var di_m: usize = 0;
+    while (di_m < dyn_p_sz / 16) : (di_m += 1) {
+        const off: usize = @intCast(dyn_p_off + di_m * 16);
+        const tag = std.mem.readInt(i64, no_strtab[off..][0..8], .little);
+        if (tag == DT_STRTAB) {
+            std.mem.writeInt(i64, no_strtab[off..][0..8], 21, .little);
+        }
+    }
+    try std.testing.expectError(error.InvalidBinaryHeader, TestBuilders.writeAndInspect(a, tmp.dir.handle, "no_strtab.so", no_strtab, .{
         .expected_os = "linux",
         .expected_arch = "x86_64",
         .role = .shared_library,

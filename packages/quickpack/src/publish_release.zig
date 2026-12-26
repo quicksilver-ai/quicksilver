@@ -1793,9 +1793,12 @@ pub fn parsePrebuiltMetaJsonAlloc(
     };
 }
 
-/// Verifies that a prebuilt archive filename matches `<prefix>-<version>-<os_label>-<arch>[-<backend>[-<qual>...]].tar.gz`
-/// where `<prefix>` is `tag_prefix` (when set) or `pkg_name`, and `<os_label>` is `"darwin"` for macOS
-/// or `"linux"` for Linux (#1641).
+/// Verifies that a prebuilt archive filename matches the exact canonical form
+/// `<prefix>-<version>-<os_label>-<arch>[-<backend>][-<gpu_family_1>[-<gpu_family_2>...]].tar.gz`,
+/// where `<prefix>` is `tag_prefix` (when set) or `pkg_name`, `<os_label>` is `"darwin"` for
+/// macOS or `"linux"` for Linux, `-<backend>` appears iff `meta_backend` is set, and each
+/// declared `gpu_families` entry appears as `-<family>` in order (no extra or mismatched
+/// suffix permitted) (#1641).
 pub fn validatePrebuiltAssetFilename(
     a: Allocator,
     base: []const u8,
@@ -1814,45 +1817,22 @@ pub fn validatePrebuiltAssetFilename(
     const stem = base[0 .. base.len - ".tar.gz".len];
     const prefix = if (expected_tag_prefix) |tp| (if (tp.len > 0) tp else expected_pkg_name) else expected_pkg_name;
     const os_label: []const u8 = if (std.mem.eql(u8, meta_os, "macos")) "darwin" else meta_os;
-    const want_head = try std.fmt.allocPrint(a, "{s}-{s}-{s}-{s}", .{ prefix, expected_pkg_version, os_label, meta_arch });
-    defer a.free(want_head);
-    if (!std.mem.startsWith(u8, stem, want_head)) {
+
+    var expected: std.ArrayListUnmanaged(u8) = .empty;
+    defer expected.deinit(a);
+    try expected.print(a, "{s}-{s}-{s}-{s}", .{ prefix, expected_pkg_version, os_label, meta_arch });
+    if (meta_backend) |b| {
+        try expected.print(a, "-{s}", .{b});
+    }
+    for (meta_gpu_families) |fam| {
+        try expected.print(a, "-{s}", .{fam});
+    }
+    if (!std.mem.eql(u8, stem, expected.items)) {
         std.debug.print(
-            "qpk publish: prebuilt filename '{s}' does not match expected prefix '{s}' (from package/version/os/arch)\n",
-            .{ base, want_head },
+            "qpk publish: prebuilt filename '{s}' does not match expected '{s}.tar.gz' (from package/version/os/arch/backend/gpu_families)\n",
+            .{ base, expected.items },
         );
         return error.InvalidAsset;
-    }
-    const rest = stem[want_head.len..];
-    if (meta_backend) |b| {
-        const want_b = try std.fmt.allocPrint(a, "-{s}", .{b});
-        defer a.free(want_b);
-        if (std.mem.eql(u8, rest, want_b)) return;
-        const want_b_dash = try std.fmt.allocPrint(a, "-{s}-", .{b});
-        defer a.free(want_b_dash);
-        if (!std.mem.startsWith(u8, rest, want_b_dash) or rest.len <= want_b_dash.len) {
-            std.debug.print(
-                "qpk publish: prebuilt filename '{s}' suffix '{s}' does not match declared backend '{s}'\n",
-                .{ base, rest, b },
-            );
-            return error.InvalidAsset;
-        }
-    } else if (meta_gpu_families.len == 0) {
-        if (rest.len != 0) {
-            std.debug.print(
-                "qpk publish: prebuilt filename '{s}' has unexpected suffix '{s}' (receipt sets no backend or gpu_families)\n",
-                .{ base, rest },
-            );
-            return error.InvalidAsset;
-        }
-    } else {
-        if (rest.len < 2 or rest[0] != '-') {
-            std.debug.print(
-                "qpk publish: prebuilt filename '{s}' has invalid gpu suffix '{s}'\n",
-                .{ base, rest },
-            );
-            return error.InvalidAsset;
-        }
     }
 }
 
@@ -2146,9 +2126,13 @@ fn stageAndValidateExtraAssets(
             };
             var pdir = try openTypedDir(a, probe_dir, false);
             defer pdir.close();
+            const is_qpk_pkg = std.mem.eql(u8, expected_pkg_name, "quickpack") or
+                (expected_tag_prefix != null and std.mem.eql(u8, expected_tag_prefix.?, "qpk"));
+            const is_qpk_named_tar = is_qpk_pkg and std.mem.startsWith(u8, base, "qpk-");
             const has_manifest = (fsopen.statOptional(a, pdir.fd, manifest.MANIFEST_FILE, .{ .source = .project, .max_bytes = 0 }, .file) catch |err| return mapFsErr(err)) != null;
-            const has_qpk_bin_sub = (fsopen.statOptional(a, pdir.fd, "bin/qpk", .{ .source = .project, .max_bytes = 0 }, .file) catch |err| return mapFsErr(err)) != null;
-            const has_qpk_bin_root = std.mem.startsWith(u8, base, "qpk-") and
+            const has_qpk_bin_sub = is_qpk_named_tar and
+                (fsopen.statOptional(a, pdir.fd, "bin/qpk", .{ .source = .project, .max_bytes = 0 }, .file) catch |err| return mapFsErr(err)) != null;
+            const has_qpk_bin_root = is_qpk_named_tar and
                 (fsopen.statOptional(a, pdir.fd, "qpk", .{ .source = .project, .max_bytes = 0 }, .file) catch |err| return mapFsErr(err)) != null;
             if (!has_manifest and (has_qpk_bin_sub or has_qpk_bin_root)) {
                 const base_dup = try a.dupe(u8, base);
@@ -3046,16 +3030,23 @@ test "error-path: parsePrebuiltMetaJsonAlloc, validatePrebuiltAssetFilename, che
     ;
     try std.testing.expectError(error.InvalidAsset, parsePrebuiltMetaJsonAlloc(a, bad_key, "qsrv-0.1.0-linux-x86_64.tar.gz", &dummy_sha));
 
-    // Filename vs metadata validation: valid forms + mismatches.
+    // Filename vs metadata validation: exact match on os/arch/backend/gpu_families.
     const empty_fams: []const []const u8 = &.{};
     const apple10_fams = [_][]const u8{"apple10"};
+    const apple9_fams = [_][]const u8{"apple9"};
+    const multi_fams = [_][]const u8{ "apple9", "apple10" };
     try validatePrebuiltAssetFilename(a, "qsrv-0.1.0-darwin-arm64.tar.gz", "quickserve", "0.1.0", "qsrv", "macos", "arm64", null, empty_fams);
     try validatePrebuiltAssetFilename(a, "quickmetal-0.1.0-darwin-arm64-metal.tar.gz", "quickmetal", "0.1.0", null, "macos", "arm64", "metal", empty_fams);
     try validatePrebuiltAssetFilename(a, "qwen4-0.1.0-darwin-arm64-metal-apple10.tar.gz", "qwen4", "0.1.0", null, "macos", "arm64", "metal", &apple10_fams);
+    try validatePrebuiltAssetFilename(a, "qwen4-0.1.0-darwin-arm64-metal-apple9-apple10.tar.gz", "qwen4", "0.1.0", null, "macos", "arm64", "metal", &multi_fams);
     try std.testing.expectError(error.InvalidAsset, validatePrebuiltAssetFilename(a, "qsrv-0.1.0-linux-arm64.tar.gz", "quickserve", "0.1.0", "qsrv", "macos", "arm64", null, empty_fams));
     try std.testing.expectError(error.InvalidAsset, validatePrebuiltAssetFilename(a, "qsrv-0.2.0-darwin-arm64.tar.gz", "quickserve", "0.1.0", "qsrv", "macos", "arm64", null, empty_fams));
     try std.testing.expectError(error.InvalidAsset, validatePrebuiltAssetFilename(a, "qsrv-0.1.0-darwin-arm64-sneaky.tar.gz", "quickserve", "0.1.0", "qsrv", "macos", "arm64", null, empty_fams));
     try std.testing.expectError(error.InvalidAsset, validatePrebuiltAssetFilename(a, "quickmetal-0.1.0-darwin-arm64-cuda.tar.gz", "quickmetal", "0.1.0", null, "macos", "arm64", "metal", empty_fams));
+    // gpu_families mismatch and unrequested extra suffix after backend must fail closed.
+    try std.testing.expectError(error.InvalidAsset, validatePrebuiltAssetFilename(a, "qwen4-0.1.0-darwin-arm64-metal-apple10.tar.gz", "qwen4", "0.1.0", null, "macos", "arm64", "metal", &apple9_fams));
+    try std.testing.expectError(error.InvalidAsset, validatePrebuiltAssetFilename(a, "qwen4-0.1.0-darwin-arm64-metal-sneaky.tar.gz", "qwen4", "0.1.0", null, "macos", "arm64", "metal", empty_fams));
+    try std.testing.expectError(error.InvalidAsset, validatePrebuiltAssetFilename(a, "qwen4-0.1.0-darwin-arm64-metal.tar.gz", "qwen4", "0.1.0", null, "macos", "arm64", "metal", &apple10_fams));
 
     // Toolchain is accepted in .meta.json and stripped from emitted release.json.
     {
