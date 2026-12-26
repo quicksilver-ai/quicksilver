@@ -396,7 +396,7 @@ fn makeElemGatherGraph(
                     .store = &node_elem_bf16_store,
                 },
                 ELEM_GATHER_SLOT_CONTRACTS,
-            ),
+            ).withMetalAttrs(.tg2_lane_sg),
         },
     };
 }

@@ -15,12 +15,6 @@
 #define QS_LLM_CORE_TG_WIDTH 256u
 #endif
 
-#if defined(__METAL_VERSION__)
-#define QS_LLM_CORE_REF(T) thread T&
-#else
-#define QS_LLM_CORE_REF(T) T&
-#endif
-
 namespace qs_hooks {
 
 // ---------------------------------------------------------------------------
@@ -184,71 +178,81 @@ struct LlmBf16OutStore {
 // ---------------------------------------------------------------------------
 
 /// Slot-mapping destination index hook (`.dst_index` slot, `role = .index_map`, `u32 -> i32`).
-/// Returns physical slot index in `[0, total_slots)` or `-1` when OOB/skip.
+/// Reads physical slot index from `slot_mapping[row_idx]`; bounds are checked directly by the caller
+/// so OOB threads branch straight to `ret void` with zero sentinel select/phi overhead.
 struct LlmSlotMappingIndex {
     template <typename CtxT>
     static QS_DEVICE QS_FORCEINLINE qs_i32 apply(QS_CONST_REF(CtxT) ctx) {
-        const qs_u32 m = ctx.row_idx;
-        if (m >= ctx.qs__op_m_dim) return -1;
-        const qs_i32 slot = ctx.qs__op_slot_mapping[m];
-        if (slot < 0 || (qs_u32)slot >= ctx.qs__op_total_slots) return -1;
-        return slot;
+        return ctx.qs__op_slot_mapping[ctx.row_idx];
     }
 };
 
 /// External pre-rotated K/V pair source loader for `llm_paged_kv_append_bf16`.
 struct LlmKvPairLoader {
-    template <typename Bindings, typename Params>
-    static QS_DEVICE QS_FORCEINLINE bool resolve_copy(
+    template <typename CoreT, typename Binding, typename Bindings, typename Params>
+    static QS_DEVICE QS_FORCEINLINE void copy_from(
         QS_CONST_REF(Bindings) b,
-        QS_PARAM_REF(Params) /*unused_p*/,
+        QS_PARAM_REF(Params) p,
         qs_u32 hkv,
         qs_u32 hkv_dim,
-        qs_u32 head_dim,
         qs_u32 row,
-        qs_i32 dst_slot,
-        QS_LLM_CORE_REF(QS_GLOBAL_CONST_PTR(qs_native_bf16)) ks_out,
-        QS_LLM_CORE_REF(QS_GLOBAL_CONST_PTR(qs_native_bf16)) vs_out,
-        QS_LLM_CORE_REF(qs_u64) dst_off_out
+        qs_u32 lane
     ) {
-        const qs_u64 src_off = ((qs_u64)row * (qs_u64)hkv_dim + (qs_u64)hkv) * (qs_u64)head_dim;
-        dst_off_out = ((qs_u64)(qs_u32)dst_slot * (qs_u64)hkv_dim + (qs_u64)hkv) * (qs_u64)head_dim;
-        ks_out = reinterpret_cast<QS_GLOBAL_CONST_PTR(qs_native_bf16)>(b.qs__op_k_in) + src_off;
-        vs_out = reinterpret_cast<QS_GLOBAL_CONST_PTR(qs_native_bf16)>(b.qs__op_v_in) + src_off;
-        return true;
+        if (row >= p.qs__op_m_dim) return;
+        typename Binding::Coord coord;
+        coord.row_idx = row;
+        coord.col_idx = 0u;
+        coord.k_idx = 0u;
+        coord.batch_idx = 0u;
+        coord.group_idx = 0u;
+        coord.lane_idx = lane;
+        coord.warp_idx = 0u;
+        coord.row_len = 0u;
+        coord.head_idx = hkv;
+
+        const qs_i32 dst_slot = Binding::eval_dst_index((qs_i32)0, b, p, coord);
+        if (dst_slot < 0 || (qs_u32)dst_slot >= p.qs__op_total_slots) return;
+
+        const qs_u32 D = p.qs__op_head_dim;
+        const qs_u64 src_off = ((qs_u64)row * (qs_u64)hkv_dim + (qs_u64)hkv) * (qs_u64)D;
+        const qs_u64 dst_off = ((qs_u64)(qs_u32)dst_slot * (qs_u64)hkv_dim + (qs_u64)hkv) * (qs_u64)D;
+        QS_GLOBAL_CONST_PTR(qs_native_bf16) ks =
+            reinterpret_cast<QS_GLOBAL_CONST_PTR(qs_native_bf16)>(b.qs__op_k_in) + src_off;
+        QS_GLOBAL_CONST_PTR(qs_native_bf16) vs =
+            reinterpret_cast<QS_GLOBAL_CONST_PTR(qs_native_bf16)>(b.qs__op_v_in) + src_off;
+        CoreT::template copy_row<typename Binding::store_t>(b, ks, vs, dst_off, lane, D);
     }
 };
 
 /// In-cache page prefix source loader for `llm_kv_cow_copy_bf16`.
 struct LlmKvCowSrcLoader {
-    template <typename Bindings, typename Params>
-    static QS_DEVICE QS_FORCEINLINE bool resolve_copy(
+    template <typename CoreT, typename Binding, typename Bindings, typename Params>
+    static QS_DEVICE QS_FORCEINLINE void copy_from(
         QS_CONST_REF(Bindings) b,
         QS_PARAM_REF(Params) p,
         qs_u32 hkv,
         qs_u32 hkv_dim,
-        qs_u32 head_dim,
         qs_u32 tok,
-        qs_i32 /*unused_dst_slot*/,
-        QS_LLM_CORE_REF(QS_GLOBAL_CONST_PTR(qs_native_bf16)) ks_out,
-        QS_LLM_CORE_REF(QS_GLOBAL_CONST_PTR(qs_native_bf16)) vs_out,
-        QS_LLM_CORE_REF(qs_u64) dst_off_out
+        qs_u32 lane
     ) {
-        if (tok >= p.qs__op_copy_tokens) return false;
+        if (tok >= p.qs__op_copy_tokens) return;
         if (p.qs__op_src_page >= p.qs__op_num_pages ||
             p.qs__op_dst_page >= p.qs__op_num_pages ||
             p.qs__op_src_page == p.qs__op_dst_page ||
             p.qs__op_copy_tokens > p.qs__op_page_size)
         {
-            return false;
+            return;
         }
+        const qs_u32 D = p.qs__op_head_dim;
         const qs_u64 src_slot = (qs_u64)p.qs__op_src_page * (qs_u64)p.qs__op_page_size + (qs_u64)tok;
         const qs_u64 dst_slot = (qs_u64)p.qs__op_dst_page * (qs_u64)p.qs__op_page_size + (qs_u64)tok;
-        const qs_u64 src_off = (src_slot * (qs_u64)hkv_dim + (qs_u64)hkv) * (qs_u64)head_dim;
-        dst_off_out = (dst_slot * (qs_u64)hkv_dim + (qs_u64)hkv) * (qs_u64)head_dim;
-        ks_out = reinterpret_cast<QS_GLOBAL_CONST_PTR(qs_native_bf16)>(b.qs__op_k_cache) + src_off;
-        vs_out = reinterpret_cast<QS_GLOBAL_CONST_PTR(qs_native_bf16)>(b.qs__op_v_cache) + src_off;
-        return true;
+        const qs_u64 src_off = (src_slot * (qs_u64)hkv_dim + (qs_u64)hkv) * (qs_u64)D;
+        const qs_u64 dst_off = (dst_slot * (qs_u64)hkv_dim + (qs_u64)hkv) * (qs_u64)D;
+        QS_GLOBAL_CONST_PTR(qs_native_bf16) ks =
+            reinterpret_cast<QS_GLOBAL_CONST_PTR(qs_native_bf16)>(b.qs__op_k_cache) + src_off;
+        QS_GLOBAL_CONST_PTR(qs_native_bf16) vs =
+            reinterpret_cast<QS_GLOBAL_CONST_PTR(qs_native_bf16)>(b.qs__op_v_cache) + src_off;
+        CoreT::template copy_row<typename Binding::store_t>(b, ks, vs, dst_off, lane, D);
     }
 };
 
@@ -394,10 +398,10 @@ struct LlmCombineCore {
     static QS_DEVICE QS_FORCEINLINE void run(
         QS_CONST_REF(Bindings) b,
         QS_PARAM_REF(Params) p
-        QS_METAL_ATTRS
+        QS_METAL_GRID2_ATTRS
     ) {
-        const qs_u32 col = QS_BLOCK_IDX_X() * QS_BLOCK_DIM_X() + QS_THREAD_IDX_X();
-        const qs_u32 row = QS_BLOCK_IDX_Y() * QS_BLOCK_DIM_Y() + QS_THREAD_IDX_Y();
+        const qs_u32 col = QS_GRID2_X();
+        const qs_u32 row = QS_GRID2_Y();
         if (col >= p.qs__op_width_dim || row >= p.qs__op_tokens_dim) return;
         float sum = 0.0f;
         for (qs_u32 i = 0u; i < p.qs__op_routes_dim; ++i) {
@@ -418,6 +422,23 @@ struct LlmCombineCore {
 //    `.dst_index` (`LlmSlotMappingIndex` vs identity).
 // ---------------------------------------------------------------------------
 struct LlmPagedKvCopyCore {
+    template <typename StoreT, typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE void copy_row(
+        QS_CONST_REF(Bindings) b,
+        QS_GLOBAL_CONST_PTR(qs_native_bf16) ks,
+        QS_GLOBAL_CONST_PTR(qs_native_bf16) vs,
+        qs_u64 dst_off,
+        qs_u32 lane,
+        qs_u32 D
+    ) {
+        QS_GLOBAL_PTR(qs_native_bf16) kd = StoreT::k_dst(b, dst_off);
+        QS_GLOBAL_PTR(qs_native_bf16) vd = StoreT::v_dst(b, dst_off);
+        for (qs_u32 d = lane; d < D; d += 32u) {
+            kd[d] = ks[d];
+            vd[d] = vs[d];
+        }
+    }
+
     template <typename Binding, typename Bindings, typename Params>
     static QS_DEVICE QS_FORCEINLINE void run(
         QS_CONST_REF(Bindings) b,
@@ -429,32 +450,7 @@ struct LlmPagedKvCopyCore {
         const qs_u32 lane = QS_HW_LANE_ID();
         const qs_u32 hkv_dim = p.qs__op_hkv_dim;
         if (lane >= 32u || hkv >= hkv_dim) return;
-        const qs_u32 D = p.qs__op_head_dim;
-
-        typename Binding::Coord coord;
-        coord.row_idx = row;
-        coord.col_idx = 0u;
-        coord.k_idx = 0u;
-        coord.batch_idx = 0u;
-        coord.group_idx = 0u;
-        coord.lane_idx = lane;
-        coord.warp_idx = 0u;
-        coord.row_len = D;
-        coord.head_idx = hkv;
-
-        const qs_i32 dst_slot = Binding::eval_dst_index((qs_i32)0, b, p, coord);
-        if (dst_slot < 0) return;
-        QS_GLOBAL_CONST_PTR(qs_native_bf16) ks = 0;
-        QS_GLOBAL_CONST_PTR(qs_native_bf16) vs = 0;
-        qs_u64 dst_off = 0ull;
-        if (!Binding::in_t::resolve_copy(b, p, hkv, hkv_dim, D, row, dst_slot, ks, vs, dst_off)) return;
-
-        QS_GLOBAL_PTR(qs_native_bf16) kd = Binding::store_t::k_dst(b, dst_off);
-        QS_GLOBAL_PTR(qs_native_bf16) vd = Binding::store_t::v_dst(b, dst_off);
-        for (qs_u32 d = lane; d < D; d += 32u) {
-            kd[d] = ks[d];
-            vd[d] = vs[d];
-        }
+        Binding::in_t::template copy_from<LlmPagedKvCopyCore, Binding>(b, p, hkv, hkv_dim, row, lane);
     }
 };
 

@@ -482,26 +482,36 @@ struct LlmPagedKvAttnLoader {
         return true;
     }
 
-    template <typename Bindings, typename Params>
-    static QS_DEVICE QS_FORCEINLINE qs_i32 resolve_kv(
+    template <typename CoreT, typename Bindings, typename Params>
+    static QS_DEVICE QS_FORCEINLINE void for_each_kv(
         QS_CONST_REF(Bindings) b,
         QS_PARAM_REF(Params) p,
         qs_u32 b_idx,
         qs_u32 hkv,
-        qs_u32 k,
-        QS_LLM_TRANS_REF(QS_GLOBAL_CONST_PTR(qs_native_bf16)) kp_out,
-        QS_LLM_TRANS_REF(QS_GLOBAL_CONST_PTR(qs_native_bf16)) vp_out
+        qs_u32 min_k,
+        qs_u32 max_k,
+        qs_u32 D,
+        qs_u32 n_elem,
+        qs_u32 lane,
+        QS_LLM_TRANS_PTR(float) q_reg,
+        QS_LLM_TRANS_PTR(float) acc,
+        QS_LLM_TRANS_REF(float) m_max,
+        QS_LLM_TRANS_REF(float) l_sum,
+        QS_LLM_TRANS_REF(bool) first
     ) {
-        const qs_u32 page_idx = k / p.qs__op_page_size;
-        if (page_idx >= p.qs__op_max_pages) return -1; // break
-        const qs_u32 page_off = k - page_idx * p.qs__op_page_size;
-        const qs_i32 phys_page = b.qs__op_block_tables[(qs_u64)b_idx * (qs_u64)p.qs__op_max_pages + (qs_u64)page_idx];
-        if (phys_page < 0 || (qs_u32)phys_page >= p.qs__op_num_pages) return 0; // continue
-        const qs_u64 kv_slot = (qs_u64)(qs_u32)phys_page * (qs_u64)p.qs__op_page_size + (qs_u64)page_off;
-        const qs_u64 kv_off = (kv_slot * (qs_u64)p.qs__op_hkv_dim + (qs_u64)hkv) * (qs_u64)p.qs__op_head_dim;
-        kp_out = reinterpret_cast<QS_GLOBAL_CONST_PTR(qs_native_bf16)>(b.qs__op_k_cache) + kv_off;
-        vp_out = reinterpret_cast<QS_GLOBAL_CONST_PTR(qs_native_bf16)>(b.qs__op_v_cache) + kv_off;
-        return 1; // ok
+        QS_GLOBAL_CONST_PTR(qs_i32) bt = b.qs__op_block_tables + (qs_u64)b_idx * (qs_u64)p.qs__op_max_pages;
+        QS_GLOBAL_CONST_PTR(qs_native_bf16) kc = reinterpret_cast<QS_GLOBAL_CONST_PTR(qs_native_bf16)>(b.qs__op_k_cache);
+        QS_GLOBAL_CONST_PTR(qs_native_bf16) vc = reinterpret_cast<QS_GLOBAL_CONST_PTR(qs_native_bf16)>(b.qs__op_v_cache);
+        for (qs_u32 k = min_k; k < max_k; ++k) {
+            const qs_u32 page_idx = k / p.qs__op_page_size;
+            if (page_idx >= p.qs__op_max_pages) break;
+            const qs_u32 page_off = k - page_idx * p.qs__op_page_size;
+            const qs_i32 phys_page = bt[page_idx];
+            if (phys_page < 0 || (qs_u32)phys_page >= p.qs__op_num_pages) continue;
+            const qs_u64 kv_slot = (qs_u64)(qs_u32)phys_page * (qs_u64)p.qs__op_page_size + (qs_u64)page_off;
+            const qs_u64 kv_off = (kv_slot * (qs_u64)p.qs__op_hkv_dim + (qs_u64)hkv) * (qs_u64)D;
+            CoreT::attend_step(p, kc + kv_off, vc + kv_off, D, n_elem, lane, q_reg, acc, m_max, l_sum, first);
+        }
     }
 };
 
@@ -535,25 +545,39 @@ struct LlmDenseKvAttnLoader {
         return true;
     }
 
-    template <typename Bindings, typename Params>
-    static QS_DEVICE QS_FORCEINLINE qs_i32 resolve_kv(
+    template <typename CoreT, typename Bindings, typename Params>
+    static QS_DEVICE QS_FORCEINLINE void for_each_kv(
         QS_CONST_REF(Bindings) b,
         QS_PARAM_REF(Params) p,
         qs_u32 b_idx,
         qs_u32 hkv,
-        qs_u32 k,
-        QS_LLM_TRANS_REF(QS_GLOBAL_CONST_PTR(qs_native_bf16)) kp_out,
-        QS_LLM_TRANS_REF(QS_GLOBAL_CONST_PTR(qs_native_bf16)) vp_out
+        qs_u32 min_k,
+        qs_u32 max_k,
+        qs_u32 D,
+        qs_u32 n_elem,
+        qs_u32 lane,
+        QS_LLM_TRANS_PTR(float) q_reg,
+        QS_LLM_TRANS_PTR(float) acc,
+        QS_LLM_TRANS_REF(float) m_max,
+        QS_LLM_TRANS_REF(float) l_sum,
+        QS_LLM_TRANS_REF(bool) first
     ) {
-        const qs_u64 k_off = (qs_u64)b_idx * (qs_u64)p.qs__op_k_sb
-            + (qs_u64)hkv * (qs_u64)p.qs__op_k_sh
-            + (qs_u64)k * (qs_u64)p.qs__op_k_ss;
-        const qs_u64 v_off = (qs_u64)b_idx * (qs_u64)p.qs__op_v_sb
-            + (qs_u64)hkv * (qs_u64)p.qs__op_v_sh
-            + (qs_u64)k * (qs_u64)p.qs__op_v_ss;
-        kp_out = reinterpret_cast<QS_GLOBAL_CONST_PTR(qs_native_bf16)>(b.qs__op_k_in) + k_off;
-        vp_out = reinterpret_cast<QS_GLOBAL_CONST_PTR(qs_native_bf16)>(b.qs__op_v_in) + v_off;
-        return 1;
+        QS_GLOBAL_CONST_PTR(qs_native_bf16) k_base =
+            reinterpret_cast<QS_GLOBAL_CONST_PTR(qs_native_bf16)>(b.qs__op_k_in)
+            + (qs_u64)b_idx * (qs_u64)p.qs__op_k_sb
+            + (qs_u64)hkv * (qs_u64)p.qs__op_k_sh;
+        QS_GLOBAL_CONST_PTR(qs_native_bf16) v_base =
+            reinterpret_cast<QS_GLOBAL_CONST_PTR(qs_native_bf16)>(b.qs__op_v_in)
+            + (qs_u64)b_idx * (qs_u64)p.qs__op_v_sb
+            + (qs_u64)hkv * (qs_u64)p.qs__op_v_sh;
+        for (qs_u32 k = min_k; k < max_k; ++k) {
+            CoreT::attend_step(
+                p,
+                k_base + (qs_u64)k * (qs_u64)p.qs__op_k_ss,
+                v_base + (qs_u64)k * (qs_u64)p.qs__op_v_ss,
+                D, n_elem, lane, q_reg, acc, m_max, l_sum, first
+            );
+        }
     }
 };
 
@@ -632,10 +656,10 @@ struct LlmFusedGateUpCore {
     static QS_DEVICE QS_FORCEINLINE void run(
         QS_CONST_REF(Bindings) b,
         QS_PARAM_REF(Params) p
-        QS_METAL_ATTRS
+        QS_METAL_GRID2_ATTRS
     ) {
-        const qs_u32 col = QS_BLOCK_IDX_X() * QS_BLOCK_DIM_X() + QS_THREAD_IDX_X();
-        const qs_u32 m = QS_BLOCK_IDX_Y() * QS_BLOCK_DIM_Y() + QS_THREAD_IDX_Y();
+        const qs_u32 col = QS_GRID2_X();
+        const qs_u32 m = QS_GRID2_Y();
         if (m >= p.qs__op_m_dim || col >= p.qs__op_inter_dim) return;
         const qs_native_bf16 val = Binding::in_t::eval_pair(b, m, col, p.qs__op_inter_dim, p.qs__op_mode);
         Binding::store_t::store_raw(b, (qs_u64)m * (qs_u64)p.qs__op_inter_dim + (qs_u64)col, val);
@@ -825,15 +849,53 @@ struct LlmRopePositionsCore {
 // 5. Shared Paged & Dense GQA FlashAttention Core (1 simdgroup / (sq, hq, b))
 // ---------------------------------------------------------------------------
 struct LlmGqaFlashAttnCore {
+    template <typename Params>
+    static QS_DEVICE QS_FORCEINLINE void attend_step(
+        QS_PARAM_REF(Params) p,
+        QS_GLOBAL_CONST_PTR(qs_native_bf16) kp,
+        QS_GLOBAL_CONST_PTR(qs_native_bf16) vp,
+        qs_u32 D,
+        qs_u32 n_elem,
+        qs_u32 lane,
+        QS_LLM_TRANS_PTR(float) q_reg,
+        QS_LLM_TRANS_PTR(float) acc,
+        QS_LLM_TRANS_REF(float) m_max,
+        QS_LLM_TRANS_REF(float) l_sum,
+        QS_LLM_TRANS_REF(bool) first
+    ) {
+        float dot = 0.0f;
+        for (qs_u32 i = 0u; i < n_elem; ++i) {
+            const qs_u32 d = i * 32u + lane;
+            const float kv = (d < D) ? qs_nbf16_to_f32(kp[d]) : 0.0f;
+            dot = qs_fma(q_reg[i], kv, dot);
+        }
+        dot = qs_simd_sum_fast(dot) * p.qs__op_scale;
+        if (p.qs__op_softcap > 0.0f) {
+            dot = p.qs__op_softcap * qs_tanh_f32(qs_clamp_f32(dot / p.qs__op_softcap, -15.0f, 15.0f));
+        }
+
+        const float m_new = first ? dot : qs_max_f32(m_max, dot);
+        const float alpha = first ? 0.0f : qs_exp_f32(m_max - m_new);
+        const float w_k = qs_exp_f32(dot - m_new);
+        l_sum = l_sum * alpha + w_k;
+        for (qs_u32 i = 0u; i < n_elem; ++i) {
+            const qs_u32 d = i * 32u + lane;
+            const float vv = (d < D) ? qs_nbf16_to_f32(vp[d]) : 0.0f;
+            acc[i] = qs_fma(w_k, vv, acc[i] * alpha);
+        }
+        m_max = m_new;
+        first = false;
+    }
+
     template <typename Binding, typename Bindings, typename Params>
     static QS_DEVICE QS_FORCEINLINE void run(
         QS_CONST_REF(Bindings) b,
         QS_PARAM_REF(Params) p
-        QS_METAL_MIN_ATTRS
+        QS_METAL_TG3_LANE_ATTRS
     ) {
-        const qs_u32 sq = QS_BLOCK_IDX_X();
-        const qs_u32 hq = QS_BLOCK_IDX_Y();
-        const qs_u32 batch = QS_BLOCK_IDX_Z();
+        const qs_u32 sq = QS_TG3_X();
+        const qs_u32 hq = QS_TG3_Y();
+        const qs_u32 batch = QS_TG3_Z();
         const qs_u32 lane = QS_HW_LANE_ID();
         if (sq >= p.qs__op_sq_dim || hq >= p.qs__op_hq_dim || batch >= p.qs__op_batch_size) return;
 
@@ -870,36 +932,9 @@ struct LlmGqaFlashAttnCore {
         float l_sum = 0.0f;
         bool first = true;
 
-        for (qs_u32 k = min_k; k < max_k; ++k) {
-            QS_GLOBAL_CONST_PTR(qs_native_bf16) kp = 0;
-            QS_GLOBAL_CONST_PTR(qs_native_bf16) vp = 0;
-            const qs_i32 st = Binding::in_t::resolve_kv(b, p, batch, hkv, k, kp, vp);
-            if (st < 0) break;
-            if (st == 0) continue;
-
-            float dot = 0.0f;
-            for (qs_u32 i = 0u; i < n_elem; ++i) {
-                const qs_u32 d = i * 32u + lane;
-                const float kv = (d < D) ? qs_nbf16_to_f32(kp[d]) : 0.0f;
-                dot = qs_fma(q_reg[i], kv, dot);
-            }
-            dot = qs_simd_sum_fast(dot) * p.qs__op_scale;
-            if (p.qs__op_softcap > 0.0f) {
-                dot = p.qs__op_softcap * qs_tanh_f32(qs_clamp_f32(dot / p.qs__op_softcap, -15.0f, 15.0f));
-            }
-
-            const float m_new = first ? dot : qs_max_f32(m_max, dot);
-            const float alpha = first ? 0.0f : qs_exp_f32(m_max - m_new);
-            const float w_k = qs_exp_f32(dot - m_new);
-            l_sum = l_sum * alpha + w_k;
-            for (qs_u32 i = 0u; i < n_elem; ++i) {
-                const qs_u32 d = i * 32u + lane;
-                const float vv = (d < D) ? qs_nbf16_to_f32(vp[d]) : 0.0f;
-                acc[i] = qs_fma(w_k, vv, acc[i] * alpha);
-            }
-            m_max = m_new;
-            first = false;
-        }
+        Binding::in_t::template for_each_kv<LlmGqaFlashAttnCore>(
+            b, p, batch, hkv, min_k, max_k, D, n_elem, lane, q_reg, acc, m_max, l_sum, first
+        );
 
         const float inv_l = (l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f;
         for (qs_u32 i = 0u; i < n_elem; ++i) {

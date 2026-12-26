@@ -390,8 +390,7 @@ fn dispatchFusedGateUpImpl(
     try enc.setTensorReadOnly(gate_up, 0);
     try enc.setTensor(out, 1);
     try enc.setValue(metal_units.LlmGateUpParams, &params, 2);
-    const tg_x: u32 = @min(v.dims.I, 256);
-    try enc.launchThreadgroups(ticket, .{ (v.dims.I + tg_x - 1) / tg_x, v.dims.M, 1 }, .{ tg_x, 1, 1 });
+    try enc.launchThreads(ticket, .{ v.dims.I, v.dims.M, 1 }, .{ @min(v.dims.I, 256), 1, 1 });
 }
 
 /// Fused split Gate+Up activation (`gate_up [..., 2*I]` -> `out [..., I]`).
@@ -1504,8 +1503,7 @@ fn dispatchCombineMetal(
     try enc.setTensorReadOnly(weights, 1);
     try enc.setTensor(out, 2);
     try enc.setValue(metal_units.LlmCombineParams, &params, 3);
-    const tg_x: u32 = @min(256, v.dims.width);
-    try enc.launchThreadgroups(ticket, .{ (v.dims.width + tg_x - 1) / tg_x, v.dims.tokens, 1 }, .{ tg_x, 1, 1 });
+    try enc.launchThreads(ticket, .{ v.dims.width, v.dims.tokens, 1 }, .{ @min(256, v.dims.width), 1, 1 });
 }
 
 pub fn dispatchCombine(dev: Device, cache: *PipelineCache, enc: *Encoder, x: Tensor, weights: Tensor, out: Tensor) Error!void {
@@ -1786,11 +1784,7 @@ fn dispatchRopePositionsMetal(
     try enc.setValue(metal_units.LlmRopePositionsParams, &params, 3);
     const tg_x: u32 = @min(v.dims.total_work, 64);
     const tg_y: u32 = @min(v.dims.S, 256 / tg_x);
-    try enc.launchThreadgroups(
-        ticket,
-        .{ (v.dims.total_work + tg_x - 1) / tg_x, (v.dims.S + tg_y - 1) / tg_y, v.dims.total_bh },
-        .{ tg_x, tg_y, 1 },
-    );
+    try enc.launchThreads(ticket, .{ v.dims.total_work, v.dims.S, v.dims.total_bh }, .{ tg_x, tg_y, 1 });
 }
 
 /// Deterministic RoPE with explicit per-token `positions` (`[B, S]` or `[S]` int32).

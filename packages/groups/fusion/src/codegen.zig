@@ -1091,8 +1091,9 @@ pub fn emitDeviceKernelBody(
 
     const metal_attr_profile: c.MetalAttrProfile = switch (root) {
         .matmul => .minimal,
+        .gemv => |g| g.metal_attrs,
         .map => |m| m.metal_attrs,
-        else => .full,
+        .rope => .full,
     };
     const metal_attrs = switch (metal_attr_profile) {
         .full => "QS_METAL_ATTRS",
@@ -1100,9 +1101,12 @@ pub fn emitDeviceKernelBody(
         .minimal_u16 => "QS_METAL_MIN_U16_ATTRS",
         .minimal_tidx => "QS_METAL_MIN_TIDX_ATTRS",
         .grid_1d => "QS_METAL_GRID1_ATTRS",
+        .grid_2d => "QS_METAL_GRID2_ATTRS",
         .grid_3d => "QS_METAL_GRID3_ATTRS",
         .tg1_tid => "QS_METAL_TG1_TID_ATTRS",
         .tg2_lane => "QS_METAL_TG2_LANE_ATTRS",
+        .tg2_lane_sg => "QS_METAL_TG2_LANE_SG_ATTRS",
+        .tg3_lane => "QS_METAL_TG3_LANE_ATTRS",
     };
     const metal_pass_attrs = switch (metal_attr_profile) {
         .full => "QS_METAL_PASS_ATTRS",
@@ -1110,9 +1114,12 @@ pub fn emitDeviceKernelBody(
         .minimal_u16 => "QS_METAL_MIN_U16_PASS_ATTRS",
         .minimal_tidx => "QS_METAL_MIN_TIDX_PASS_ATTRS",
         .grid_1d => "QS_METAL_GRID1_PASS_ATTRS",
+        .grid_2d => "QS_METAL_GRID2_PASS_ATTRS",
         .grid_3d => "QS_METAL_GRID3_PASS_ATTRS",
         .tg1_tid => "QS_METAL_TG1_TID_PASS_ATTRS",
         .tg2_lane => "QS_METAL_TG2_LANE_PASS_ATTRS",
+        .tg2_lane_sg => "QS_METAL_TG2_LANE_SG_PASS_ATTRS",
+        .tg3_lane => "QS_METAL_TG3_LANE_PASS_ATTRS",
     };
     try w.print("QS_KERNEL qs_fus__{s}(\n    QS_ARGS__{s}__{s}\n    {s}\n) {{\n", .{
         rid,
@@ -1560,6 +1567,27 @@ test "zero-scalar Params elision follows RootAbiLayout.hasParamsBinding" {
         defer std.testing.allocator.free(tg2_body);
         try std.testing.expect(std.mem.indexOf(u8, tg2_body, "QS_METAL_TG2_LANE_ATTRS") != null);
         try std.testing.expect(std.mem.indexOf(u8, tg2_body, "QS_METAL_TG2_LANE_PASS_ATTRS") != null);
+
+        var grid2_root = graphs.graph_smoke_map_identity.single;
+        grid2_root.map.metal_attrs = .grid_2d;
+        const grid2_body = try emitDeviceKernelBody(std.testing.allocator, grid2_root, full_abi, .fast_lossless, .metal);
+        defer std.testing.allocator.free(grid2_body);
+        try std.testing.expect(std.mem.indexOf(u8, grid2_body, "QS_METAL_GRID2_ATTRS") != null);
+        try std.testing.expect(std.mem.indexOf(u8, grid2_body, "QS_METAL_GRID2_PASS_ATTRS") != null);
+
+        var tg2sg_root = graphs.graph_smoke_map_identity.single;
+        tg2sg_root.map.metal_attrs = .tg2_lane_sg;
+        const tg2sg_body = try emitDeviceKernelBody(std.testing.allocator, tg2sg_root, full_abi, .fast_lossless, .metal);
+        defer std.testing.allocator.free(tg2sg_body);
+        try std.testing.expect(std.mem.indexOf(u8, tg2sg_body, "QS_METAL_TG2_LANE_SG_ATTRS") != null);
+        try std.testing.expect(std.mem.indexOf(u8, tg2sg_body, "QS_METAL_TG2_LANE_SG_PASS_ATTRS") != null);
+
+        var tg3_root = graphs.graph_smoke_map_identity.single;
+        tg3_root.map.metal_attrs = .tg3_lane;
+        const tg3_body = try emitDeviceKernelBody(std.testing.allocator, tg3_root, full_abi, .fast_lossless, .metal);
+        defer std.testing.allocator.free(tg3_body);
+        try std.testing.expect(std.mem.indexOf(u8, tg3_body, "QS_METAL_TG3_LANE_ATTRS") != null);
+        try std.testing.expect(std.mem.indexOf(u8, tg3_body, "QS_METAL_TG3_LANE_PASS_ATTRS") != null);
 
         // Conflicting smem_bytes + smem_decls fails closed in codegen as well as tree.validateGraph.
         var bad_conflict = tidx_root;

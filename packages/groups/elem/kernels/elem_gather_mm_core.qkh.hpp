@@ -171,13 +171,13 @@ struct ElemGatherMmCore {
     static QS_DEVICE QS_FORCEINLINE void run(
         QS_CONST_REF(Bindings) b,
         QS_PARAM_REF(Params) p
-        QS_METAL_ATTRS
+        QS_METAL_TG2_LANE_SG_ATTRS
     ) {
 #if defined(__METAL_VERSION__)
-        const qs_u32 m = QS_BLOCK_IDX_X();
+        const qs_u32 m = QS_TG2_X();
         const qs_u32 sgi = QS_HW_WARP_ID();
         const qs_u32 lane = QS_HW_LANE_ID();
-        const qs_u32 n = QS_BLOCK_IDX_Y() * 8u + sgi * 4u + (lane >> 3);
+        const qs_u32 n = QS_TG2_Y() * 8u + sgi * 4u + (lane >> 3);
         const qs_u32 lk = lane & 7u;
         if (m >= p.qs__op_m_dim || n >= p.qs__op_n_dim) return;
 
