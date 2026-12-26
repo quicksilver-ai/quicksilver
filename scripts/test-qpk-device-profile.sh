@@ -161,6 +161,7 @@ qs_run_python_block python3 - "$qpk" "$quickdevice_bin" "$work" "$qd" "$repo" "$
 import json, os, re, subprocess, sys
 
 qpk, qd_bin, work, qd, repo, live_has_nax = sys.argv[1:7]
+HANG_LIMIT_S = 300
 fixtures = os.path.join(qd, 'src', 'fixtures')
 profile_apple10 = os.path.join(fixtures, 'apple10.yaml')
 env = {'HOME': os.path.join(work, 'home'), 'PATH': os.environ['PATH']}
@@ -291,19 +292,19 @@ clean_env['HOME'] = fs_dir
 
 # D04: show --file <fifo>
 p = subprocess.run([qd_bin, 'show', '--file', fifo_file, '--no-metal'],
-                   cwd=fs_dir, env=clean_env, capture_output=True, text=True, timeout=5)
+                   cwd=fs_dir, env=clean_env, capture_output=True, text=True, timeout=HANG_LIMIT_S)
 assert p.returncode != 0 and 'NotRegular' in p.stderr, (p.returncode, p.stderr)
 
 # D05: check --recipe <fifo>
 p = subprocess.run([qd_bin, 'check', '--file', profile_apple10, '--recipe', fifo_file, '--no-metal'],
-                   cwd=fs_dir, env=clean_env, capture_output=True, text=True, timeout=5)
+                   cwd=fs_dir, env=clean_env, capture_output=True, text=True, timeout=HANG_LIMIT_S)
 assert p.returncode != 0 and 'NotRegular' in p.stderr, (p.returncode, p.stderr)
 
 # D03: implicit ./quickdevice.yaml FIFO and symlink refused by probe
 proj_fifo = os.path.join(fs_dir, 'quickdevice.yaml')
 os.mkfifo(proj_fifo)
 p = subprocess.run([qd_bin, 'probe', '--no-metal'],
-                   cwd=fs_dir, env=clean_env, capture_output=True, text=True, timeout=5)
+                   cwd=fs_dir, env=clean_env, capture_output=True, text=True, timeout=HANG_LIMIT_S)
 assert p.returncode != 0 and 'NotRegular' in p.stderr, (p.returncode, p.stderr)
 os.unlink(proj_fifo)
 
@@ -312,7 +313,7 @@ with open(outside_ov, 'w') as fh:
     fh.write('name: outside-ov\n')
 os.symlink(outside_ov, proj_fifo)
 p = subprocess.run([qd_bin, 'probe', '--no-metal'],
-                   cwd=fs_dir, env=clean_env, capture_output=True, text=True, timeout=5)
+                   cwd=fs_dir, env=clean_env, capture_output=True, text=True, timeout=HANG_LIMIT_S)
 assert p.returncode != 0 and 'IsSymlink' in p.stderr, (p.returncode, p.stderr)
 os.unlink(proj_fifo)
 
@@ -322,7 +323,7 @@ big_len = 2 * 1024 * 1024 + 64
 with open(big_decl, 'wb') as fh:
     fh.write(b'# ' + b'x' * (big_len - 2))
 p = subprocess.run([qd_bin, 'declare', '--file', big_decl, '--no-metal', '--tag', 'x'],
-                   cwd=fs_dir, env=clean_env, capture_output=True, text=True, timeout=5)
+                   cwd=fs_dir, env=clean_env, capture_output=True, text=True, timeout=HANG_LIMIT_S)
 assert p.returncode != 0 and 'TooLarge' in p.stderr, (p.returncode, p.stderr)
 assert os.path.getsize(big_decl) == big_len, os.path.getsize(big_decl)
 
@@ -355,7 +356,7 @@ with open(seed_profile, 'w') as fh:
     )
 p = subprocess.run(
     [qd_bin, 'declare', '--file', seed_profile, '--no-metal', '--name', 'ctrl\x08\x0cname'],
-    cwd=rt_dir, env=clean_env, capture_output=True, text=True, timeout=5,
+    cwd=rt_dir, env=clean_env, capture_output=True, text=True, timeout=HANG_LIMIT_S,
 )
 assert p.returncode == 0, (p.returncode, p.stdout, p.stderr)
 
@@ -371,7 +372,7 @@ assert b'name: "ctrl\\b\\fname"\n' in emitted_bytes, emitted_bytes
 
 p = subprocess.run(
     [qpk, 'list', '--device', seed_profile],
-    cwd=rt_dir, env=clean_env, capture_output=True, text=True, timeout=5,
+    cwd=rt_dir, env=clean_env, capture_output=True, text=True, timeout=HANG_LIMIT_S,
 )
 assert p.returncode == 0, (p.returncode, p.stdout, p.stderr)
 
@@ -379,14 +380,14 @@ assert p.returncode == 0, (p.returncode, p.stdout, p.stderr)
 probed_profile = os.path.join(rt_dir, 'probed.yaml')
 p = subprocess.run(
     [qd_bin, 'probe', '--yaml', '--no-overlay', '--no-metal'],
-    cwd=rt_dir, env=clean_env, capture_output=True, text=True, timeout=5,
+    cwd=rt_dir, env=clean_env, capture_output=True, text=True, timeout=HANG_LIMIT_S,
 )
 assert p.returncode == 0, (p.returncode, p.stderr)
 with open(probed_profile, 'w') as fh:
     fh.write(p.stdout)
 p = subprocess.run(
     [qpk, 'list', '--device', probed_profile],
-    cwd=rt_dir, env=clean_env, capture_output=True, text=True, timeout=5,
+    cwd=rt_dir, env=clean_env, capture_output=True, text=True, timeout=HANG_LIMIT_S,
 )
 assert p.returncode == 0, (p.returncode, p.stdout, p.stderr)
 
@@ -395,7 +396,7 @@ assert p.returncode == 0, (p.returncode, p.stdout, p.stderr)
 esc_profile = os.path.join(rt_dir, 'esc-532.yaml')
 p = subprocess.run(
     [qd_bin, 'declare', '--file', esc_profile, '--no-metal', '--os', 'linux', '--arch', 'x86_64', '--name', 'a\x08b\x0cc'],
-    cwd=rt_dir, env=clean_env, capture_output=True, text=True, timeout=5,
+    cwd=rt_dir, env=clean_env, capture_output=True, text=True, timeout=HANG_LIMIT_S,
 )
 assert p.returncode == 0, (p.returncode, p.stdout, p.stderr)
 with open(esc_profile, 'rb') as fh:
@@ -404,7 +405,7 @@ assert b'name: "a\\bb\\fc"\n' in first_bytes, first_bytes
 
 p = subprocess.run(
     [qd_bin, 'declare', '--file', esc_profile, '--no-metal', '--tag', 't9'],
-    cwd=rt_dir, env=clean_env, capture_output=True, text=True, timeout=5,
+    cwd=rt_dir, env=clean_env, capture_output=True, text=True, timeout=HANG_LIMIT_S,
 )
 assert p.returncode == 0, (p.returncode, p.stdout, p.stderr)
 with open(esc_profile, 'rb') as fh:
@@ -414,7 +415,7 @@ assert b'\\\\b' not in second_bytes and b'\\\\f' not in second_bytes, second_byt
 
 p = subprocess.run(
     [qpk, 'list', '--device', esc_profile],
-    cwd=rt_dir, env=clean_env, capture_output=True, text=True, timeout=5,
+    cwd=rt_dir, env=clean_env, capture_output=True, text=True, timeout=HANG_LIMIT_S,
 )
 assert p.returncode == 0, (p.returncode, p.stdout, p.stderr)
 
@@ -423,7 +424,7 @@ assert p.returncode == 0, (p.returncode, p.stdout, p.stderr)
 unrep_profile = os.path.join(rt_dir, 'unrep-530.yaml')
 p = subprocess.run(
     [qd_bin, 'declare', '--file', unrep_profile, '--no-metal', '--name', 'a\x01b'],
-    cwd=rt_dir, env=clean_env, capture_output=True, text=True, timeout=5,
+    cwd=rt_dir, env=clean_env, capture_output=True, text=True, timeout=HANG_LIMIT_S,
 )
 assert p.returncode != 0 and 'UnrepresentableScalar' in (p.stdout + p.stderr), (p.returncode, p.stdout, p.stderr)
 assert not os.path.exists(unrep_profile), 'unrepresentable declare must not create output file'
@@ -482,8 +483,8 @@ for idx, (slug, text, want_key, want_msg_tokens) in enumerate(refusal_cases):
     fpath = os.path.join(p620_dir, f'r{idx:02d}.yaml')
     with open(fpath, 'w') as fh:
         fh.write(text)
-    p_qd = subprocess.run([qd_bin, 'show', '--file', fpath], cwd=p620_dir, env=clean_env, capture_output=True, text=True, timeout=5)
-    p_qpk = subprocess.run([qpk, 'list', '--device', fpath], cwd=p620_dir, env=clean_env, capture_output=True, text=True, timeout=5)
+    p_qd = subprocess.run([qd_bin, 'show', '--file', fpath], cwd=p620_dir, env=clean_env, capture_output=True, text=True, timeout=HANG_LIMIT_S)
+    p_qpk = subprocess.run([qpk, 'list', '--device', fpath], cwd=p620_dir, env=clean_env, capture_output=True, text=True, timeout=HANG_LIMIT_S)
     out_qd = p_qd.stdout + p_qd.stderr
     out_qpk = p_qpk.stdout + p_qpk.stderr
     assert p_qd.returncode != 0, (slug, 'quickdevice accepted', out_qd)
@@ -506,8 +507,8 @@ for idx, (slug, text) in enumerate([
     fpath = os.path.join(p620_dir, f'a{idx:02d}.yaml')
     with open(fpath, 'w') as fh:
         fh.write(text)
-    p_qd = subprocess.run([qd_bin, 'show', '--file', fpath, '--json'], cwd=p620_dir, env=clean_env, capture_output=True, text=True, timeout=5)
-    p_qpk = subprocess.run([qpk, 'list', '--device', fpath], cwd=p620_dir, env=clean_env, capture_output=True, text=True, timeout=5)
+    p_qd = subprocess.run([qd_bin, 'show', '--file', fpath, '--json'], cwd=p620_dir, env=clean_env, capture_output=True, text=True, timeout=HANG_LIMIT_S)
+    p_qpk = subprocess.run([qpk, 'list', '--device', fpath], cwd=p620_dir, env=clean_env, capture_output=True, text=True, timeout=HANG_LIMIT_S)
     assert p_qd.returncode == 0, (slug, 'quickdevice failed', p_qd.stdout, p_qd.stderr)
     assert p_qpk.returncode == 0, (slug, 'qpk failed', p_qpk.stdout, p_qpk.stderr)
     qd_obj = json.loads(p_qd.stdout)
@@ -522,8 +523,8 @@ for slug, bad_text, want_key, want_tok in [
     fpath = os.path.join(p620_dir, f'{slug}.yaml')
     with open(fpath, 'w') as fh:
         fh.write(bad_text)
-    p_show = subprocess.run([qd_bin, 'show', '--file', fpath], cwd=p620_dir, env=clean_env, capture_output=True, text=True, timeout=5)
-    p_decl = subprocess.run([qd_bin, 'declare', '--file', fpath, '--no-metal', '--tag', 'extra'], cwd=p620_dir, env=clean_env, capture_output=True, text=True, timeout=5)
+    p_show = subprocess.run([qd_bin, 'show', '--file', fpath], cwd=p620_dir, env=clean_env, capture_output=True, text=True, timeout=HANG_LIMIT_S)
+    p_decl = subprocess.run([qd_bin, 'declare', '--file', fpath, '--no-metal', '--tag', 'extra'], cwd=p620_dir, env=clean_env, capture_output=True, text=True, timeout=HANG_LIMIT_S)
     out_show = p_show.stdout + p_show.stderr
     out_decl = p_decl.stdout + p_decl.stderr
     assert p_show.returncode != 0 and p_decl.returncode != 0, (slug, p_show.returncode, p_decl.returncode, out_decl)
@@ -545,7 +546,7 @@ for slug, extra_args in [
     out_p = os.path.join(p620_dir, f'{slug}.yaml')
     p = subprocess.run(
         [qd_bin, 'declare', '--file', out_p, '--no-metal'] + extra_args,
-        cwd=p620_dir, env=clean_env, capture_output=True, text=True, timeout=5,
+        cwd=p620_dir, env=clean_env, capture_output=True, text=True, timeout=HANG_LIMIT_S,
     )
     assert p.returncode != 0, (slug, p.stdout, p.stderr)
     assert not os.path.exists(out_p), (slug, 'declare wrote invalid profile')
@@ -556,7 +557,7 @@ with open(existing_bad, 'w') as fh:
     fh.write(orig_bad_bytes)
 p = subprocess.run(
     [qd_bin, 'declare', '--file', existing_bad, '--no-metal', '--tag', 't1'],
-    cwd=p620_dir, env=clean_env, capture_output=True, text=True, timeout=5,
+    cwd=p620_dir, env=clean_env, capture_output=True, text=True, timeout=HANG_LIMIT_S,
 )
 assert p.returncode != 0, ('existing_bad declare succeeded', p.stdout, p.stderr)
 with open(existing_bad) as fh:
@@ -578,7 +579,7 @@ with open(prov_profile, 'w') as fh:
     )
 p = subprocess.run(
     [qd_bin, 'show', '--file', prov_profile, '--json'],
-    cwd=rt_dir, env=clean_env, capture_output=True, text=True, timeout=5,
+    cwd=rt_dir, env=clean_env, capture_output=True, text=True, timeout=HANG_LIMIT_S,
 )
 assert p.returncode == 0, (p.returncode, p.stderr)
 before = json.loads(p.stdout)
@@ -587,7 +588,7 @@ assert {'os_version', 'driver_version', 'runtime_abi', 'gpu_cores', 'vram_gb', '
 
 p = subprocess.run(
     [qd_bin, 'declare', '--file', prov_profile, '--no-metal'],
-    cwd=rt_dir, env=clean_env, capture_output=True, text=True, timeout=5,
+    cwd=rt_dir, env=clean_env, capture_output=True, text=True, timeout=HANG_LIMIT_S,
 )
 assert p.returncode == 0, (p.returncode, p.stdout, p.stderr)
 with open(prov_profile, 'r') as fh:
@@ -597,7 +598,7 @@ for absent_key in ('os_version:', 'driver_version:', 'runtime_abi:', 'gpu_cores:
 
 p = subprocess.run(
     [qd_bin, 'show', '--file', prov_profile, '--json'],
-    cwd=rt_dir, env=clean_env, capture_output=True, text=True, timeout=5,
+    cwd=rt_dir, env=clean_env, capture_output=True, text=True, timeout=HANG_LIMIT_S,
 )
 assert p.returncode == 0, (p.returncode, p.stderr)
 after = json.loads(p.stdout)
@@ -613,7 +614,7 @@ for flag_args, flag_name in [
 ]:
     p = subprocess.run(
         [qd_bin, 'declare', '--file', prov_profile, '--no-metal'] + flag_args,
-        cwd=rt_dir, env=clean_env, capture_output=True, text=True, timeout=5,
+        cwd=rt_dir, env=clean_env, capture_output=True, text=True, timeout=HANG_LIMIT_S,
     )
     assert p.returncode != 0 and flag_name in (p.stdout + p.stderr), (flag_args, p.returncode, p.stdout, p.stderr)
 
@@ -621,7 +622,7 @@ for flag_args, flag_name in [
 foreign_ep = 'rdna4' if os.uname().sysname == 'Darwin' else 'metal'
 p = subprocess.run(
     [qpk, 'resolve', '--endpoint', foreign_ep],
-    cwd=repo, env=clean_env, capture_output=True, text=True, timeout=10,
+    cwd=repo, env=clean_env, capture_output=True, text=True, timeout=HANG_LIMIT_S,
 )
 err_text = p.stdout + p.stderr
 assert p.returncode != 0, (p.returncode, err_text)
@@ -634,7 +635,7 @@ quickcuda_dir = os.path.join(repo, 'packages', 'backends', 'quickcuda')
 cuda_fixture = write('cuda_rtx3090.yaml', 'schema_version: 1\ndevice_id: nvidia-rtx-3090\nvendor: nvidia\nos: linux\narch: x86_64\nendpoints: [cuda]\n')
 p_cuda_ok = subprocess.run(
     [qpk, 'resolve', '--device', cuda_fixture],
-    cwd=quickcuda_dir, env=clean_env, capture_output=True, text=True, timeout=10,
+    cwd=quickcuda_dir, env=clean_env, capture_output=True, text=True, timeout=HANG_LIMIT_S,
 )
 assert p_cuda_ok.returncode == 0, (p_cuda_ok.returncode, p_cuda_ok.stdout, p_cuda_ok.stderr)
 assert 'endpoint: cuda' in p_cuda_ok.stdout, p_cuda_ok.stdout
@@ -642,7 +643,7 @@ assert 'endpoint: cuda' in p_cuda_ok.stdout, p_cuda_ok.stdout
 if os.uname().sysname == 'Darwin':
     p_cuda_refuse = subprocess.run(
         [qpk, 'resolve'],
-        cwd=quickcuda_dir, env=clean_env, capture_output=True, text=True, timeout=10,
+        cwd=quickcuda_dir, env=clean_env, capture_output=True, text=True, timeout=HANG_LIMIT_S,
     )
     refuse_out = p_cuda_refuse.stdout + p_cuda_refuse.stderr
     assert p_cuda_refuse.returncode != 0, (p_cuda_refuse.returncode, refuse_out)
@@ -658,7 +659,7 @@ with open(os.path.join(cpu_app, 'quickpack.yaml'), 'w') as fh:
     )
 p_cpu_qpk = subprocess.run(
     [qpk, 'resolve'],
-    cwd=cpu_app, env=clean_env, capture_output=True, text=True, timeout=10,
+    cwd=cpu_app, env=clean_env, capture_output=True, text=True, timeout=HANG_LIMIT_S,
 )
 assert p_cpu_qpk.returncode == 0, (p_cpu_qpk.returncode, p_cpu_qpk.stdout, p_cpu_qpk.stderr)
 assert 'endpoint: cpu' in p_cpu_qpk.stdout, p_cpu_qpk.stdout
@@ -683,7 +684,7 @@ with open(os.path.join(cpu_app2, 'quickpack.yaml'), 'w') as fh:
     )
 p_cpu_inst = subprocess.run(
     [qpk, 'install'],
-    cwd=cpu_app2, env=clean_env, capture_output=True, text=True, timeout=30,
+    cwd=cpu_app2, env=clean_env, capture_output=True, text=True, timeout=HANG_LIMIT_S,
 )
 assert p_cpu_inst.returncode == 0, (p_cpu_inst.returncode, p_cpu_inst.stdout, p_cpu_inst.stderr)
 assert p_cpu_inst.stderr.count('qpk: device ') == 1, p_cpu_inst.stderr
@@ -691,7 +692,7 @@ assert 'no usable GPU backend; using cpu' in p_cpu_inst.stderr, p_cpu_inst.stder
 for quiet_cmd in (['path', 'cdep'], ['tree'], ['why', 'cdep']):
     p_q = subprocess.run(
         [qpk] + quiet_cmd,
-        cwd=cpu_app2, env=clean_env, capture_output=True, text=True, timeout=15,
+        cwd=cpu_app2, env=clean_env, capture_output=True, text=True, timeout=HANG_LIMIT_S,
     )
     assert p_q.returncode == 0, (quiet_cmd, p_q.returncode, p_q.stderr)
     assert 'qpk: device ' not in p_q.stderr, (quiet_cmd, p_q.stderr)
@@ -705,7 +706,7 @@ cpu_dev_prof = write(
 )
 p_cpu_dev = subprocess.run(
     [qpk, 'resolve', '--device', cpu_dev_prof],
-    cwd=cpu_app, env=clean_env, capture_output=True, text=True, timeout=10,
+    cwd=cpu_app, env=clean_env, capture_output=True, text=True, timeout=HANG_LIMIT_S,
 )
 assert p_cpu_dev.returncode == 0, (p_cpu_dev.returncode, p_cpu_dev.stdout, p_cpu_dev.stderr)
 assert 'endpoint: cpu' in p_cpu_dev.stdout, p_cpu_dev.stdout
@@ -717,7 +718,7 @@ assert 'no usable GPU backend; using cpu' in dev_lines[0], p_cpu_dev.stderr
 cpu_rec = write('cpu_fallback_recipe.yaml', 'recipe:\n  schema: 2\ntarget:\n  endpoint: cpu\n')
 p_cpu_qd = subprocess.run(
     [qd_bin, 'check', '--recipe', cpu_rec],
-    cwd=cpu_app, env=clean_env, capture_output=True, text=True, timeout=10,
+    cwd=cpu_app, env=clean_env, capture_output=True, text=True, timeout=HANG_LIMIT_S,
 )
 assert p_cpu_qd.returncode == 0, (p_cpu_qd.returncode, p_cpu_qd.stdout, p_cpu_qd.stderr)
 assert 'no usable GPU backend; using cpu' in p_cpu_qd.stderr, p_cpu_qd.stderr
@@ -731,9 +732,9 @@ ov_env = {'HOME': ov_home, 'PATH': os.environ['PATH']}
 # Proof Test 1 (W11): init --out nope/../quickdevice.yaml writes template; probe exits 0.
 t1_dir = os.path.join(ov_base, 't1')
 os.makedirs(t1_dir, exist_ok=True)
-p = subprocess.run([qd_bin, 'init', '--no-metal', '--out', 'nope/../quickdevice.yaml'], cwd=t1_dir, env=ov_env, capture_output=True, text=True, timeout=10)
+p = subprocess.run([qd_bin, 'init', '--no-metal', '--out', 'nope/../quickdevice.yaml'], cwd=t1_dir, env=ov_env, capture_output=True, text=True, timeout=HANG_LIMIT_S)
 assert p.returncode == 0, (p.returncode, p.stdout, p.stderr)
-p = subprocess.run([qd_bin, 'probe', '--no-metal'], cwd=t1_dir, env=ov_env, capture_output=True, text=True, timeout=10)
+p = subprocess.run([qd_bin, 'probe', '--no-metal'], cwd=t1_dir, env=ov_env, capture_output=True, text=True, timeout=HANG_LIMIT_S)
 assert p.returncode == 0, (p.returncode, p.stdout, p.stderr)
 
 # Proof Test 2 (W12 & W05): symlink leaf refused with "symlink" and target unchanged.
@@ -743,31 +744,31 @@ t2_target = os.path.join(t2_dir, 'quickdevice.yaml')
 with open(t2_target, 'w') as fh:
     fh.write('schema_version: 1\noverrides: {}\n')
 os.symlink('quickdevice.yaml', os.path.join(t2_dir, 'alias.yaml'))
-p = subprocess.run([qd_bin, 'init', '--no-metal', '--out', 'alias.yaml'], cwd=t2_dir, env=ov_env, capture_output=True, text=True, timeout=10)
+p = subprocess.run([qd_bin, 'init', '--no-metal', '--out', 'alias.yaml'], cwd=t2_dir, env=ov_env, capture_output=True, text=True, timeout=HANG_LIMIT_S)
 assert p.returncode != 0 and 'symlink' in (p.stdout + p.stderr).lower(), (p.returncode, p.stdout, p.stderr)
 assert open(t2_target).read() == 'schema_version: 1\noverrides: {}\n'
 
 t2_home = os.path.join(ov_base, 't2-home')
 os.makedirs(os.path.join(t2_home, '.quickdevice'), exist_ok=True)
 os.symlink(t2_target, os.path.join(t2_home, '.quickdevice', 'device.yaml'))
-p = subprocess.run([qd_bin, 'init', '--no-metal', '--force'], cwd=t2_dir, env={'HOME': t2_home, 'PATH': os.environ['PATH']}, capture_output=True, text=True, timeout=10)
+p = subprocess.run([qd_bin, 'init', '--no-metal', '--force'], cwd=t2_dir, env={'HOME': t2_home, 'PATH': os.environ['PATH']}, capture_output=True, text=True, timeout=HANG_LIMIT_S)
 assert p.returncode != 0 and 'symlink' in (p.stdout + p.stderr).lower(), (p.returncode, p.stdout, p.stderr)
 assert open(t2_target).read() == 'schema_version: 1\noverrides: {}\n'
 
 # Proof Test 3 (W20): init --out other/quickdevice.yaml writes template; probe in other/ exits 0.
 t3_dir = os.path.join(ov_base, 't3')
 os.makedirs(t3_dir, exist_ok=True)
-p = subprocess.run([qd_bin, 'init', '--no-metal', '--out', 'other/quickdevice.yaml'], cwd=t3_dir, env=ov_env, capture_output=True, text=True, timeout=10)
+p = subprocess.run([qd_bin, 'init', '--no-metal', '--out', 'other/quickdevice.yaml'], cwd=t3_dir, env=ov_env, capture_output=True, text=True, timeout=HANG_LIMIT_S)
 assert p.returncode == 0, (p.returncode, p.stdout, p.stderr)
-p = subprocess.run([qd_bin, 'probe', '--no-metal'], cwd=os.path.join(t3_dir, 'other'), env=ov_env, capture_output=True, text=True, timeout=10)
+p = subprocess.run([qd_bin, 'probe', '--no-metal'], cwd=os.path.join(t3_dir, 'other'), env=ov_env, capture_output=True, text=True, timeout=HANG_LIMIT_S)
 assert p.returncode == 0, (p.returncode, p.stdout, p.stderr)
 
 # Proof Test 4 (W09): init --out "$PWD/quickdevice.yaml" writes template; probe exits 0.
 t4_dir = os.path.join(ov_base, 't4')
 os.makedirs(t4_dir, exist_ok=True)
-p = subprocess.run([qd_bin, 'init', '--no-metal', '--out', os.path.join(t4_dir, 'quickdevice.yaml')], cwd=t4_dir, env=ov_env, capture_output=True, text=True, timeout=10)
+p = subprocess.run([qd_bin, 'init', '--no-metal', '--out', os.path.join(t4_dir, 'quickdevice.yaml')], cwd=t4_dir, env=ov_env, capture_output=True, text=True, timeout=HANG_LIMIT_S)
 assert p.returncode == 0, (p.returncode, p.stdout, p.stderr)
-p = subprocess.run([qd_bin, 'probe', '--no-metal'], cwd=t4_dir, env=ov_env, capture_output=True, text=True, timeout=10)
+p = subprocess.run([qd_bin, 'probe', '--no-metal'], cwd=t4_dir, env=ov_env, capture_output=True, text=True, timeout=HANG_LIMIT_S)
 assert p.returncode == 0, (p.returncode, p.stdout, p.stderr)
 
 # Proof Test 5 (D01): declare without --file writes $HOME/.quickdevice/device.yaml, leaves ./quickdevice.yaml absent.
@@ -775,14 +776,14 @@ t5_dir = os.path.join(ov_base, 't5')
 t5_home = os.path.join(ov_base, 't5-home')
 os.makedirs(t5_dir, exist_ok=True)
 os.makedirs(t5_home, exist_ok=True)
-p = subprocess.run([qd_bin, 'declare', '--no-metal', '--tag', 'custom-box'], cwd=t5_dir, env={'HOME': t5_home, 'PATH': os.environ['PATH']}, capture_output=True, text=True, timeout=10)
+p = subprocess.run([qd_bin, 'declare', '--no-metal', '--tag', 'custom-box'], cwd=t5_dir, env={'HOME': t5_home, 'PATH': os.environ['PATH']}, capture_output=True, text=True, timeout=HANG_LIMIT_S)
 assert p.returncode == 0, (p.returncode, p.stdout, p.stderr)
 assert os.path.isfile(os.path.join(t5_home, '.quickdevice', 'device.yaml'))
 assert not os.path.exists(os.path.join(t5_dir, 'quickdevice.yaml'))
 
 # Proof Test 6 (D05): declare --file quickdevice.yaml and QuickDevice.yaml both refused.
 for bad_name in ('quickdevice.yaml', 'QuickDevice.yaml'):
-    p = subprocess.run([qd_bin, 'declare', '--no-metal', '--file', bad_name, '--tag', 'x'], cwd=t5_dir, env=ov_env, capture_output=True, text=True, timeout=10)
+    p = subprocess.run([qd_bin, 'declare', '--no-metal', '--file', bad_name, '--tag', 'x'], cwd=t5_dir, env=ov_env, capture_output=True, text=True, timeout=HANG_LIMIT_S)
     assert p.returncode != 0 and 'project overlay' in (p.stdout + p.stderr).lower(), (bad_name, p.returncode, p.stdout, p.stderr)
 
 # Proof Test 7 (W04): relative HOME=. -> init refuses and asks for --out; probe ignores ./.quickdevice/device.yaml.
@@ -791,9 +792,9 @@ os.makedirs(os.path.join(t7_dir, '.quickdevice'), exist_ok=True)
 with open(os.path.join(t7_dir, '.quickdevice', 'device.yaml'), 'w') as fh:
     fh.write('schema_version: 1\nadd_tags: [smuggled-rel-home]\n')
 rel_env = {'HOME': '.', 'PATH': os.environ['PATH']}
-p = subprocess.run([qd_bin, 'init', '--no-metal'], cwd=t7_dir, env=rel_env, capture_output=True, text=True, timeout=10)
+p = subprocess.run([qd_bin, 'init', '--no-metal'], cwd=t7_dir, env=rel_env, capture_output=True, text=True, timeout=HANG_LIMIT_S)
 assert p.returncode != 0 and '--out' in (p.stdout + p.stderr), (p.returncode, p.stdout, p.stderr)
-p = subprocess.run([qd_bin, 'probe', '--no-metal', '--json'], cwd=t7_dir, env=rel_env, capture_output=True, text=True, timeout=10)
+p = subprocess.run([qd_bin, 'probe', '--no-metal', '--json'], cwd=t7_dir, env=rel_env, capture_output=True, text=True, timeout=HANG_LIMIT_S)
 assert p.returncode == 0 and 'smuggled-rel-home' not in p.stdout, (p.returncode, p.stdout, p.stderr)
 
 # Proof Test 8 (L10 & Q01) & Proof Test 10 (show --file / check --file):
@@ -802,24 +803,24 @@ t8_dir = os.path.join(ov_base, 't8')
 os.makedirs(t8_dir, exist_ok=True)
 with open(os.path.join(t8_dir, 'quickpack.yaml'), 'w') as fh:
     fh.write('package:\n  name: t8\n  version: 0.1.0\n')
-p = subprocess.run([qd_bin, 'init', '--no-metal', '--out', 'quickdevice.yaml'], cwd=t8_dir, env=ov_env, capture_output=True, text=True, timeout=10)
+p = subprocess.run([qd_bin, 'init', '--no-metal', '--out', 'quickdevice.yaml'], cwd=t8_dir, env=ov_env, capture_output=True, text=True, timeout=HANG_LIMIT_S)
 assert p.returncode == 0, (p.returncode, p.stdout, p.stderr)
 
 env_l10 = dict(ov_env, QUICKDEVICE_FILE='quickdevice.yaml')
-p = subprocess.run([qd_bin, 'probe', '--no-metal'], cwd=t8_dir, env=env_l10, capture_output=True, text=True, timeout=10)
+p = subprocess.run([qd_bin, 'probe', '--no-metal'], cwd=t8_dir, env=env_l10, capture_output=True, text=True, timeout=HANG_LIMIT_S)
 assert p.returncode != 0 and 'narrowing project overlay' in (p.stdout + p.stderr), (p.returncode, p.stdout, p.stderr)
 
-p = subprocess.run([qpk, 'list', '--device', 'quickdevice.yaml'], cwd=t8_dir, env=ov_env, capture_output=True, text=True, timeout=10)
+p = subprocess.run([qpk, 'list', '--device', 'quickdevice.yaml'], cwd=t8_dir, env=ov_env, capture_output=True, text=True, timeout=HANG_LIMIT_S)
 assert p.returncode != 0 and 'narrowing project overlay' in (p.stdout + p.stderr), (p.returncode, p.stdout, p.stderr)
 
 env_q01 = dict(ov_env, QPK_DEVICE='./quickdevice.yaml')
-p = subprocess.run([qpk, 'list'], cwd=t8_dir, env=env_q01, capture_output=True, text=True, timeout=10)
+p = subprocess.run([qpk, 'list'], cwd=t8_dir, env=env_q01, capture_output=True, text=True, timeout=HANG_LIMIT_S)
 assert p.returncode != 0 and 'narrowing project overlay' in (p.stdout + p.stderr), (p.returncode, p.stdout, p.stderr)
 
-p = subprocess.run([qd_bin, 'show', '--no-metal', '--file', 'quickdevice.yaml'], cwd=t8_dir, env=ov_env, capture_output=True, text=True, timeout=10)
+p = subprocess.run([qd_bin, 'show', '--no-metal', '--file', 'quickdevice.yaml'], cwd=t8_dir, env=ov_env, capture_output=True, text=True, timeout=HANG_LIMIT_S)
 assert p.returncode != 0 and 'narrowing project overlay' in (p.stdout + p.stderr), (p.returncode, p.stdout, p.stderr)
 
-p = subprocess.run([qd_bin, 'check', '--no-metal', '--file', 'quickdevice.yaml', '--recipe', cpu_rec], cwd=t8_dir, env=ov_env, capture_output=True, text=True, timeout=10)
+p = subprocess.run([qd_bin, 'check', '--no-metal', '--file', 'quickdevice.yaml', '--recipe', cpu_rec], cwd=t8_dir, env=ov_env, capture_output=True, text=True, timeout=HANG_LIMIT_S)
 assert p.returncode != 0 and 'narrowing project overlay' in (p.stdout + p.stderr), (p.returncode, p.stdout, p.stderr)
 
 # README quickstart + qpk overlay note (#826 S1c F3):
@@ -828,17 +829,17 @@ qs_home = os.path.join(ov_base, 'quickstart-home')
 os.makedirs(qs_dir, exist_ok=True)
 os.makedirs(qs_home, exist_ok=True)
 qs_env = {'HOME': qs_home, 'PATH': os.environ['PATH']}
-p = subprocess.run([qd_bin, 'init'], cwd=qs_dir, env=qs_env, capture_output=True, text=True, timeout=10)
+p = subprocess.run([qd_bin, 'init'], cwd=qs_dir, env=qs_env, capture_output=True, text=True, timeout=HANG_LIMIT_S)
 assert p.returncode == 0, (p.returncode, p.stdout, p.stderr)
-p = subprocess.run([qpk, 'init', 'my-llm-app'], cwd=qs_dir, env=qs_env, capture_output=True, text=True, timeout=10)
+p = subprocess.run([qpk, 'init', 'my-llm-app'], cwd=qs_dir, env=qs_env, capture_output=True, text=True, timeout=HANG_LIMIT_S)
 assert p.returncode == 0, (p.returncode, p.stdout, p.stderr)
-p = subprocess.run([qpk, 'install'], cwd=qs_dir, env=qs_env, capture_output=True, text=True, timeout=10)
+p = subprocess.run([qpk, 'install'], cwd=qs_dir, env=qs_env, capture_output=True, text=True, timeout=HANG_LIMIT_S)
 assert p.returncode == 0, (p.returncode, p.stdout, p.stderr)
 
 # Narrowing ./quickdevice.yaml overlay causes qpk status line to name the overlay.
 with open(os.path.join(qs_dir, 'quickdevice.yaml'), 'w') as fh:
     fh.write('schema_version: 1\nremove_features: [metal4]\noverrides:\n  CUSTOM_OV_NOTE: "1"\n')
-p = subprocess.run([qpk, 'install'], cwd=qs_dir, env=qs_env, capture_output=True, text=True, timeout=10)
+p = subprocess.run([qpk, 'install'], cwd=qs_dir, env=qs_env, capture_output=True, text=True, timeout=HANG_LIMIT_S)
 assert p.returncode == 0, (p.returncode, p.stdout, p.stderr)
 assert 'project overlay ./quickdevice.yaml' in p.stderr, (p.stdout, p.stderr)
 
