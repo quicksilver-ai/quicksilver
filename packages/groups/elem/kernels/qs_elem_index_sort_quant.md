@@ -84,11 +84,10 @@ None. `INDEX_SORT_QUANT_ENTRIES` in `packages/groups/elem/root.zig` lists the tw
 - Grid: `.{ p.M, (p.N + 7) / 8, 1 }` threadgroups of `.{ 64, 1, 1 }` threads. With `M == 0` or `N == 0` nothing is launched.
 - Threads: one threadgroup computes 8 output columns of one row. 8 threads share a column: each adds up every eighth `k`, and three `simd_shuffle_xor` steps (4, 2, 1) join the 8 partial sums.
 - Threadgroup memory: none. Function constants: none.
-- Chips: any Apple GPU with Metal 3.2.
 
 ## Exactness
 
-- Math mode: `mlx_safe`, the first mode in `qs_elem_index_sort_quant.qk.hpp.unit`. The unit is also compiled for `mlx_stock`.
+- Math mode: `mlx_safe`, the first mode in `qs_elem_index_sort_quant.qk.hpp.unit`.
 - The sum is fp32. It is rounded to BF16 once, at the store.
 - A quantized weight is decoded in fp32 with `qs_affine_dequant_f32`.
 
