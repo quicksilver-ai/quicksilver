@@ -30,13 +30,24 @@ elif args.version and not re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+', args.version):
 target = platform.system().lower() + '-' + {'aarch64':'arm64'}.get(platform.machine(), platform.machine())
 if target not in ('darwin-arm64', 'linux-arm64', 'linux-x86_64'):
     parser.error('unsupported platform ' + target)
+def parse_abs_env_dir(raw_value):
+    if not raw_value or not os.path.isabs(raw_value):
+        return None
+    return Path(raw_value)
+
 raw_install_dir = os.getenv('QPK_INSTALL_DIR')
+raw_home = os.getenv('HOME')
 if raw_install_dir:
-    if not os.path.isabs(raw_install_dir):
+    raw_dest = parse_abs_env_dir(raw_install_dir)
+    if raw_dest is None:
         parser.error(f"QPK_INSTALL_DIR must be an absolute path (got '{raw_install_dir}')")
-    raw_dest = Path(raw_install_dir)
 else:
-    raw_dest = Path.home() / '.local/bin'
+    home_dir = parse_abs_env_dir(raw_home)
+    if home_dir is None:
+        parser.error(
+            f"HOME must be an absolute path when QPK_INSTALL_DIR is unset (got '{raw_home or ''}')"
+        )
+    raw_dest = home_dir / '.local/bin'
 try:
     dest = raw_dest.resolve()
 except OSError as exc:
@@ -238,9 +249,11 @@ if not args.recover:
         if not explicit_key.is_file():
             parser.error('QPK_RELEASE_KEY does not point to an existing file: ' + env_key)
     else:
-        default_key = Path.home()/'.config/qpk/release.pem'
-        if default_key.is_file():
-            explicit_key = default_key
+        home_for_key = parse_abs_env_dir(os.getenv('HOME'))
+        if home_for_key is not None:
+            default_key = home_for_key/'.config/qpk/release.pem'
+            if default_key.is_file():
+                explicit_key = default_key
     version = args.version or resolve_latest_version()
     tag = 'qpk-v' + version
 
@@ -546,15 +559,20 @@ def activate():
             path = dest/tool
             if os.path.lexists(path) and not path.is_symlink() and not path.is_file():
                 raise SystemExit('invalid destination ' + str(path))
-        gens_dir.mkdir(mode=0o755, exist_ok=True)
-        gen_id = f'{os.getpid()}-{secrets.token_hex(8)}'
-        gen_name = 'gen-' + gen_id
-        gen_dir = gens_dir/gen_name
-        gen_dir.mkdir(mode=0o755)
-        for tool in tools:
-            copy_file_durable(binaries/tool, gen_dir/tool)
-        fsync_path(gen_dir, is_dir=True)
-        fsync_path(gens_dir, is_dir=True)
+        try:
+            gens_dir.mkdir(mode=0o755, exist_ok=True)
+            gen_id = f'{os.getpid()}-{secrets.token_hex(8)}'
+            gen_name = 'gen-' + gen_id
+            gen_dir = gens_dir/gen_name
+            gen_dir.mkdir(mode=0o755)
+            for tool in tools:
+                copy_file_durable(binaries/tool, gen_dir/tool)
+            fsync_path(gen_dir, is_dir=True)
+            fsync_path(gens_dir, is_dir=True)
+        except OSError as exc:
+            if exc.errno in (errno.EACCES, errno.EPERM, errno.EROFS):
+                raise dest_write_error(exc) from None
+            raise
 
         prev_current = read_current_target()
         prev_entries = {}
@@ -630,7 +648,7 @@ def activate():
 
 def write_text_atomic_if_absent(path, text, mode=0o644):
     if os.path.lexists(path):
-        return False
+        return 'existing'
     tmp = path.with_name(f'.{path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp')
     try:
         with open(tmp, 'w', encoding='utf-8') as out:
@@ -643,19 +661,29 @@ def write_text_atomic_if_absent(path, text, mode=0o644):
             os.unlink(tmp)
         except FileExistsError:
             os.unlink(tmp)
-            return False
-        except OSError as exc:
-            if exc.errno not in (errno.EPERM, errno.EOPNOTSUPP, errno.EXDEV):
-                raise
+            return 'existing'
+        except OSError:
+            # macOS ENOTSUP (45) differs from EOPNOTSUPP (102), and FUSE/NFS may return
+            # ENOSYS/EPERM/EXDEV; fall back to stat-then-replace without failing after activate().
             if os.path.lexists(path):
                 os.unlink(tmp)
-                return False
+                return 'existing'
             os.replace(tmp, path)
         fsync_path(path.parent, is_dir=True)
-        return True
+        return 'created'
+    except OSError:
+        if os.path.lexists(tmp):
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+        return 'readonly'
     except BaseException:
         if os.path.lexists(tmp):
-            os.unlink(tmp)
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
         raise
 
 def sh_single_quote(value):
@@ -672,9 +700,61 @@ def sh_double_quote_inner(value):
         .replace('`', '\\`')
     )
 
+def is_default_install_dir():
+    home = parse_abs_env_dir(os.getenv('HOME'))
+    if home is None:
+        return False
+    try:
+        return dest == (home/'.local/bin').resolve()
+    except OSError:
+        return False
+
+def env_file_adds_dest(path, is_default_bin):
+    if path.is_symlink() or not path.is_file():
+        return False
+    try:
+        with open(path, 'r', encoding='utf-8') as fin:
+            contents = fin.read(64 * 1024 + 1)
+    except (OSError, UnicodeDecodeError):
+        return False
+    if len(contents) > 64 * 1024:
+        return False
+    dest_str = str(dest)
+    has_path = False
+    has_dir = False
+    for raw in contents.splitlines():
+        line = raw.strip()
+        if not line or line.startswith('#'):
+            continue
+        if 'PATH' in line:
+            has_path = True
+        if dest_str in line:
+            has_dir = True
+        if is_default_bin and (
+            '$HOME/.local/bin' in line
+            or '${HOME}/.local/bin' in line
+            or '~/.local/bin' in line
+        ):
+            has_dir = True
+        if has_path and has_dir:
+            return True
+    return False
+
+def manual_path_commands():
+    dest_str = str(dest)
+    sh_q = sh_single_quote(dest_str)
+    fish_q = fish_single_quote(dest_str)
+    return (
+        f'export PATH={sh_q}${{PATH:+:$PATH}}',
+        f'set -gx PATH {fish_q} $PATH',
+    )
+
 def write_env_files():
     dest_str = str(dest)
     sh_q = sh_single_quote(dest_str)
+    fish_q = fish_single_quote(dest_str)
+    posix_manual_cmd, fish_manual_cmd = manual_path_commands()
+    is_default_bin = is_default_install_dir()
     posix_env = (
         '#!/bin/sh\n'
         '# Add Quickpack bin directory to PATH if not already present.\n'
@@ -686,15 +766,41 @@ def write_env_files():
         '        ;;\n'
         'esac\n'
     )
-    fish_q = fish_single_quote(dest_str)
     fish_env = (
         '# Add Quickpack bin directory to PATH if not already present.\n'
         f'if not contains -- {fish_q} $PATH\n'
         f'    set -gx PATH {fish_q} $PATH\n'
         'end\n'
     )
-    write_text_atomic_if_absent(dest/'env', posix_env, 0o644)
-    write_text_atomic_if_absent(dest/'env.fish', fish_env, 0o644)
+    notes = []
+    posix_path = dest/'env'
+    posix_st = write_text_atomic_if_absent(posix_path, posix_env, 0o644)
+    if posix_st == 'created':
+        posix_ok = True
+    elif posix_st == 'existing':
+        posix_ok = env_file_adds_dest(posix_path, is_default_bin)
+        if not posix_ok:
+            notes.append(
+                f'Note: kept existing {posix_path} which does not add {dest_str} to PATH; add manually: {posix_manual_cmd}'
+            )
+    else:
+        posix_ok = False
+        notes.append(f'Note: skipped writing {posix_path} (not writable)')
+
+    fish_path = dest/'env.fish'
+    fish_st = write_text_atomic_if_absent(fish_path, fish_env, 0o644)
+    if fish_st == 'created':
+        fish_ok = True
+    elif fish_st == 'existing':
+        fish_ok = env_file_adds_dest(fish_path, is_default_bin)
+        if not fish_ok:
+            notes.append(
+                f'Note: kept existing {fish_path} which does not add {dest_str} to PATH; add manually: {fish_manual_cmd}'
+            )
+    else:
+        fish_ok = False
+        notes.append(f'Note: skipped writing {fish_path} (not writable)')
+    return posix_ok, fish_ok, notes
 
 def dest_in_path():
     raw_path = os.environ.get('PATH', '')
@@ -710,8 +816,7 @@ def dest_in_path():
     return False
 
 def shell_source_commands():
-    default_dest = (Path.home()/'.local/bin').resolve()
-    if dest == default_dest:
+    if is_default_install_dir():
         posix_cmd = '. "$HOME/.local/bin/env"'
         fish_cmd = 'source "$HOME/.local/bin/env.fish"'
     else:
@@ -720,7 +825,7 @@ def shell_source_commands():
     return posix_cmd, fish_cmd
 
 def ensure_line_in_rc(rc_path, line):
-    if not rc_path.is_absolute():
+    if parse_abs_env_dir(str(rc_path)) is None:
         return 'readonly'
     if rc_path.exists():
         if not rc_path.is_file():
@@ -758,31 +863,39 @@ def ensure_line_in_rc(rc_path, line):
     except OSError:
         return 'readonly'
 
-def configure_shell_path():
+def configure_shell_path(posix_env_ok=True, fish_env_ok=True):
     posix_cmd, fish_cmd = shell_source_commands()
+    posix_manual_cmd, fish_manual_cmd = manual_path_commands()
     shell_name = Path(os.getenv('SHELL', '')).name
-    active_cmd = fish_cmd if shell_name == 'fish' else posix_cmd
+    active_is_fish = (shell_name == 'fish')
+    active_env_ok = fish_env_ok if active_is_fish else posix_env_ok
+    if active_is_fish:
+        active_cmd = fish_cmd if fish_env_ok else fish_manual_cmd
+    else:
+        active_cmd = posix_cmd if posix_env_ok else posix_manual_cmd
     already_in_path = dest_in_path()
     updated = []
     notes = []
-    if not modify_path or already_in_path:
+    if not active_env_ok or not modify_path or already_in_path:
         return already_in_path, active_cmd, updated, notes
-    home = Path.home()
-    if not home.is_absolute():
+    raw_home = os.getenv('HOME')
+    home = parse_abs_env_dir(raw_home)
+    if home is None:
         notes.append(
-            f"Note: skipped shell profile update because HOME is not an absolute path ('{home}'); add manually: {active_cmd}"
+            f"Note: skipped shell profile update because HOME is not an absolute path ('{raw_home or ''}'); add manually: {active_cmd}"
         )
         return already_in_path, active_cmd, updated, notes
     if shell_name == 'zsh':
         raw_zdotdir = os.getenv('ZDOTDIR')
         if raw_zdotdir:
-            if not os.path.isabs(raw_zdotdir):
+            zdotdir = parse_abs_env_dir(raw_zdotdir)
+            if zdotdir is None:
                 notes.append(
                     f"Note: skipped shell profile update because ZDOTDIR is not an absolute path ('{raw_zdotdir}'); add manually: {posix_cmd}"
                 )
                 targets = []
             else:
-                targets = [(Path(raw_zdotdir)/'.zshenv', posix_cmd)]
+                targets = [(zdotdir/'.zshenv', posix_cmd)]
         else:
             targets = [(home/'.zshenv', posix_cmd)]
     elif shell_name == 'bash':
@@ -791,16 +904,17 @@ def configure_shell_path():
             candidate = home/name
             if candidate.exists():
                 targets.append((candidate, posix_cmd))
-    elif shell_name == 'fish':
+    elif active_is_fish:
         raw_xdg = os.getenv('XDG_CONFIG_HOME')
         if raw_xdg:
-            if not os.path.isabs(raw_xdg):
+            xdg_cfg = parse_abs_env_dir(raw_xdg)
+            if xdg_cfg is None:
                 notes.append(
                     f"Note: skipped shell profile update because XDG_CONFIG_HOME is not an absolute path ('{raw_xdg}'); add manually: {fish_cmd}"
                 )
                 targets = []
             else:
-                targets = [(Path(raw_xdg)/'fish'/'conf.d'/'qpk.fish', fish_cmd)]
+                targets = [(xdg_cfg/'fish'/'conf.d'/'qpk.fish', fish_cmd)]
         else:
             targets = [(home/'.config'/'fish'/'conf.d'/'qpk.fish', fish_cmd)]
     else:
@@ -943,12 +1057,12 @@ with create_stage_dir() as tmp:
             data.get('arch') != arch or data.get('provenance', {}).get('arch') != 'host'):
         raise SystemExit('invalid device profile')
     activate()
-write_env_files()
-already_in_path, active_cmd, updated_files, profile_notes = configure_shell_path()
+posix_env_ok, fish_env_ok, env_notes = write_env_files()
+already_in_path, active_cmd, updated_files, profile_notes = configure_shell_path(posix_env_ok, fish_env_ok)
 print(f'Installed qpk {version} and quickdevice in {dest}')
 if updated_files:
     print('Updated shell profile: ' + ', '.join(str(p) for p in updated_files))
-for note in profile_notes:
+for note in env_notes + profile_notes:
     print(note)
 if not already_in_path:
     print('To use qpk in this shell, run:')

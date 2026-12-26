@@ -592,8 +592,10 @@ fi
 
 # 20. Byte-identical parity between scripts/install-qpk.sh and qpk for env, env.fish, and
 #     shell start-file lines across zsh, bash, fish, and sh (default ~/.local/bin), plus
-#     shared edge rules (#1819): preserving pre-existing env/env.fish (with and without
-#     --no-modify-path) and skipping relative ZDOTDIR / XDG_CONFIG_HOME without writing to CWD.
+#     shared edge rules (#1819): preserving valid uv-style env/env.fish, keeping stale/foreign/
+#     empty/dangling env files with a manual-PATH note (without wiring the broken file into the
+#     start file), skipping relative ZDOTDIR / XDG_CONFIG_HOME without writing to CWD, and
+#     falling back cleanly if os.link returns ENOTSUP / ENOSYS after activate().
 parity_root="$work/parity"
 mkdir -p "$parity_root"
 parity_ok=1
@@ -617,10 +619,12 @@ shell_path = sys.argv[3]
 m = re.search(r"exec python3 -I - \"\$@\" <<'PY'\n(.*)\nPY\n?$", inst_src, re.S)
 assert m, "could not extract python body from install-qpk.sh"
 py_body = m.group(1)
+m_abs = re.search(r"(?m)^def parse_abs_env_dir\(.*?\n(?=\S)", py_body, re.S)
+assert m_abs, "could not locate parse_abs_env_dir in install-qpk.sh"
 end_idx = py_body.index("\ndef check_homebrew_conflict")
 m_start = re.search(r"(?m)^def write_text_atomic_if_(?:absent|changed)\(", py_body)
 assert m_start, "could not locate env helper in install-qpk.sh"
-helpers_src = py_body[m_start.start():end_idx]
+helpers_src = m_abs.group(0) + "\n" + py_body[m_start.start():end_idx]
 
 d = (home_dir / ".local" / "bin").resolve()
 d.mkdir(parents=True, exist_ok=True)
@@ -640,8 +644,9 @@ os.environ["PATH"] = "/usr/bin:/bin"
 for k in ("QPK_INSTALL_DIR", "ZDOTDIR", "XDG_CONFIG_HOME", "QPK_NO_MODIFY_PATH"):
     os.environ.pop(k, None)
 exec(helpers_src, ns)
-ns["write_env_files"]()
-ns["configure_shell_path"]()
+posix_ok, fish_ok, env_notes = ns["write_env_files"]()
+assert posix_ok and fish_ok and env_notes == [], f"unexpected env status: {posix_ok}, {fish_ok}, {env_notes}"
+ns["configure_shell_path"](posix_ok, fish_ok)
 PY
     then
         parity_ok=0
@@ -666,8 +671,8 @@ PY
     fi
 done
 
-# 20b. Parity on #1819 edge rules: pre-existing env/env.fish preserved (with and without
-#      --no-modify-path), and relative ZDOTDIR / XDG_CONFIG_HOME leave CWD empty on both.
+# 20b. Parity on valid foreign uv-style env/env.fish (preserved with and without --no-modify-path,
+#      wired into .zshenv when modify_path is enabled, no stale-env warning on either side).
 if [ "$parity_ok" -eq 1 ]; then
     for mode in "modify" "nomodify"; do
         inst_home="$parity_root/keep-inst-$mode"
@@ -675,8 +680,8 @@ if [ "$parity_ok" -eq 1 ]; then
         qpk_qh="$parity_root/keep-qh-$mode"
         rm -rf "$inst_home" "$qpk_home" "$qpk_qh"
         mkdir -p "$inst_home/.local/bin" "$qpk_home/.local/bin" "$qpk_qh"
-        printf '# foreign env %s\n' "$mode" >"$inst_home/.local/bin/env"
-        printf '# foreign fish %s\n' "$mode" >"$inst_home/.local/bin/env.fish"
+        printf '#!/bin/sh\n# uv env %s\nexport PATH="$HOME/.local/bin:$PATH"\n' "$mode" >"$inst_home/.local/bin/env"
+        printf '# uv fish %s\nset -x PATH "$HOME/.local/bin" $PATH\n' "$mode" >"$inst_home/.local/bin/env.fish"
         cp "$inst_home/.local/bin/env" "$qpk_home/.local/bin/env"
         cp "$inst_home/.local/bin/env.fish" "$qpk_home/.local/bin/env.fish"
         if ! qs_run_python_block python3 - "$repo_root/scripts/install-qpk.sh" "$inst_home" "$mode" <<'PY'
@@ -688,9 +693,10 @@ home_dir = Path(sys.argv[2]).resolve()
 modify = (sys.argv[3] == "modify")
 m = re.search(r"exec python3 -I - \"\$@\" <<'PY'\n(.*)\nPY\n?$", inst_src, re.S)
 py_body = m.group(1)
+m_abs = re.search(r"(?m)^def parse_abs_env_dir\(.*?\n(?=\S)", py_body, re.S)
 end_idx = py_body.index("\ndef check_homebrew_conflict")
 m_start = re.search(r"(?m)^def write_text_atomic_if_(?:absent|changed)\(", py_body)
-helpers_src = py_body[m_start.start():end_idx]
+helpers_src = m_abs.group(0) + "\n" + py_body[m_start.start():end_idx]
 
 d = (home_dir / ".local" / "bin").resolve()
 ns = {
@@ -709,8 +715,9 @@ os.environ["PATH"] = "/usr/bin:/bin"
 for k in ("QPK_INSTALL_DIR", "ZDOTDIR", "XDG_CONFIG_HOME", "QPK_NO_MODIFY_PATH"):
     os.environ.pop(k, None)
 exec(helpers_src, ns)
-ns["write_env_files"]()
-ns["configure_shell_path"]()
+posix_ok, fish_ok, env_notes = ns["write_env_files"]()
+assert posix_ok and fish_ok and env_notes == [], f"unexpected stale note for uv env: {env_notes}"
+ns["configure_shell_path"](posix_ok, fish_ok)
 PY
         then
             parity_ok=0
@@ -731,15 +738,119 @@ PY
                 break
             fi
         fi
-        if [ "$(cat "$inst_home/.local/bin/env")" != "# foreign env $mode" ] \
-            || [ "$(cat "$inst_home/.local/bin/env.fish")" != "# foreign fish $mode" ] \
+        if grep -Fq "which does not add" "$work/out.log" \
             || ! cmp -s "$inst_home/.local/bin/env" "$qpk_home/.local/bin/env" \
             || ! cmp -s "$inst_home/.local/bin/env.fish" "$qpk_home/.local/bin/env.fish"; then
             parity_ok=0
             break
         fi
+        if [ "$mode" = "modify" ]; then
+            if ! cmp -s "$inst_home/.zshenv" "$qpk_home/.zshenv"; then
+                parity_ok=0
+                break
+            fi
+        elif [ -e "$inst_home/.zshenv" ] || [ -e "$qpk_home/.zshenv" ]; then
+            parity_ok=0
+            break
+        fi
     done
 fi
+
+# 20c. Parity on stale/foreign/empty/dangling env files that do NOT add the install folder:
+#      both install-qpk.sh and qpk keep the file untouched, do not add a broken source line
+#      to ~/.zshenv, and print one note naming the file and the manual export PATH line.
+if [ "$parity_ok" -eq 1 ]; then
+    for kind in "foreign" "moved" "empty" "dangling"; do
+        inst_home="$parity_root/stale-inst-$kind"
+        qpk_home="$parity_root/stale-qpk-$kind"
+        qpk_qh="$parity_root/stale-qh-$kind"
+        rm -rf "$inst_home" "$qpk_home" "$qpk_qh"
+        mkdir -p "$inst_home/.local/bin" "$qpk_home/.local/bin" "$qpk_qh"
+        case "$kind" in
+            foreign)
+                printf '# other tool\nexport FOO=1\n' >"$inst_home/.local/bin/env"
+                cp "$inst_home/.local/bin/env" "$qpk_home/.local/bin/env"
+                ;;
+            moved)
+                printf '#!/bin/sh\nexport PATH="/old/moved/home/.local/bin:$PATH"\n' >"$inst_home/.local/bin/env"
+                cp "$inst_home/.local/bin/env" "$qpk_home/.local/bin/env"
+                ;;
+            empty)
+                : >"$inst_home/.local/bin/env"
+                : >"$qpk_home/.local/bin/env"
+                ;;
+            dangling)
+                ln -s "$parity_root/no-such-target" "$inst_home/.local/bin/env"
+                ln -s "$parity_root/no-such-target" "$qpk_home/.local/bin/env"
+                ;;
+        esac
+        if ! qs_run_python_block python3 - "$repo_root/scripts/install-qpk.sh" "$inst_home" <<'PY'
+import errno, os, re, secrets, sys
+from pathlib import Path
+
+inst_src = Path(sys.argv[1]).read_text(encoding="utf-8")
+home_dir = Path(sys.argv[2]).resolve()
+m = re.search(r"exec python3 -I - \"\$@\" <<'PY'\n(.*)\nPY\n?$", inst_src, re.S)
+py_body = m.group(1)
+m_abs = re.search(r"(?m)^def parse_abs_env_dir\(.*?\n(?=\S)", py_body, re.S)
+end_idx = py_body.index("\ndef check_homebrew_conflict")
+m_start = re.search(r"(?m)^def write_text_atomic_if_(?:absent|changed)\(", py_body)
+helpers_src = m_abs.group(0) + "\n" + py_body[m_start.start():end_idx]
+
+d = (home_dir / ".local" / "bin").resolve()
+ns = {
+    "errno": errno,
+    "os": os,
+    "secrets": secrets,
+    "Path": Path,
+    "dest": d,
+    "modify_path": True,
+    "sync_fd": lambda fd: None,
+    "fsync_path": lambda p, is_dir=False: None,
+}
+os.environ["HOME"] = str(home_dir)
+os.environ["SHELL"] = "/bin/zsh"
+os.environ["PATH"] = "/usr/bin:/bin"
+for k in ("QPK_INSTALL_DIR", "ZDOTDIR", "XDG_CONFIG_HOME", "QPK_NO_MODIFY_PATH"):
+    os.environ.pop(k, None)
+exec(helpers_src, ns)
+posix_ok, fish_ok, env_notes = ns["write_env_files"]()
+assert not posix_ok, "expected stale/foreign env to be flagged"
+assert any(str(d / "env") in n and "export PATH=" in n for n in env_notes), f"missing stale-env note: {env_notes!r}"
+_, active_cmd, updated, _ = ns["configure_shell_path"](posix_ok, fish_ok)
+assert updated == [], f"unexpected start-file update on broken env: {updated}"
+assert "export PATH=" in active_cmd, f"expected manual export PATH cmd, got: {active_cmd!r}"
+PY
+        then
+            parity_ok=0
+            break
+        fi
+        if ! (cd "$empty_cwd" && env -u QPK_INSTALL_DIR -u QPK_NO_MODIFY_PATH -u ZDOTDIR -u XDG_CONFIG_HOME \
+            HOME="$qpk_home" QUICKPACK_HOME="$qpk_qh" SHELL="/bin/zsh" PATH="/usr/bin:/bin" \
+            "$qpk" install "path:$pkg_dir" >"$work/out.log" 2>&1); then
+            parity_ok=0
+            break
+        fi
+        if [ -e "$inst_home/.zshenv" ] || [ -e "$qpk_home/.zshenv" ] \
+            || ! grep -Fq "which does not add" "$work/out.log" \
+            || ! grep -Fq "$qpk_home/.local/bin/env" "$work/out.log" \
+            || ! grep -Fq "export PATH=" "$work/out.log"; then
+            parity_ok=0
+            break
+        fi
+        if [ "$kind" = "dangling" ]; then
+            if [ ! -L "$inst_home/.local/bin/env" ] || [ ! -L "$qpk_home/.local/bin/env" ]; then
+                parity_ok=0
+                break
+            fi
+        elif ! cmp -s "$inst_home/.local/bin/env" "$qpk_home/.local/bin/env"; then
+            parity_ok=0
+            break
+        fi
+    done
+fi
+
+# 20d. Parity on relative ZDOTDIR / XDG_CONFIG_HOME: leave CWD empty on both.
 if [ "$parity_ok" -eq 1 ]; then
     for relspec in "ZDOTDIR:/bin/zsh:.zshenv:$env_line" "XDG_CONFIG_HOME:/usr/bin/fish:.config/fish/conf.d/qpk.fish:$fish_env_line"; do
         rvar="${relspec%%:*}"
@@ -764,9 +875,10 @@ home_dir = Path(sys.argv[2]).resolve()
 env_var, shell_path, expected_line = sys.argv[3], sys.argv[4], sys.argv[5]
 m = re.search(r"exec python3 -I - \"\$@\" <<'PY'\n(.*)\nPY\n?$", inst_src, re.S)
 py_body = m.group(1)
+m_abs = re.search(r"(?m)^def parse_abs_env_dir\(.*?\n(?=\S)", py_body, re.S)
 end_idx = py_body.index("\ndef check_homebrew_conflict")
 m_start = re.search(r"(?m)^def write_text_atomic_if_(?:absent|changed)\(", py_body)
-helpers_src = py_body[m_start.start():end_idx]
+helpers_src = m_abs.group(0) + "\n" + py_body[m_start.start():end_idx]
 
 d = (home_dir / ".local" / "bin").resolve()
 ns = {
@@ -786,8 +898,8 @@ for k in ("QPK_INSTALL_DIR", "ZDOTDIR", "XDG_CONFIG_HOME", "QPK_NO_MODIFY_PATH")
     os.environ.pop(k, None)
 os.environ[env_var] = "rel"
 exec(helpers_src, ns)
-ns["write_env_files"]()
-_, active_cmd, updated, notes = ns["configure_shell_path"]()
+posix_ok, fish_ok, _ = ns["write_env_files"]()
+_, active_cmd, updated, notes = ns["configure_shell_path"](posix_ok, fish_ok)
 assert updated == [], f"unexpected updated profiles: {updated}"
 assert active_cmd == expected_line, f"active_cmd mismatch: {active_cmd!r} != {expected_line!r}"
 assert any(env_var in str(n) and expected_line in str(n) for n in notes), f"missing skip note: {notes!r}"
@@ -810,6 +922,67 @@ PY
             break
         fi
     done
+fi
+
+# 20e. install-qpk.sh post-activate os.link fallback: ENOTSUP (45 on macOS) and ENOSYS
+#      fall back cleanly without crashing and still preserve pre-existing env files.
+if [ "$parity_ok" -eq 1 ]; then
+    link_home="$parity_root/link-fallback-home"
+    rm -rf "$link_home"
+    mkdir -p "$link_home/.local/bin"
+    if ! qs_run_python_block python3 - "$repo_root/scripts/install-qpk.sh" "$link_home" <<'PY'
+import errno, os, re, secrets, sys
+from pathlib import Path
+
+inst_src = Path(sys.argv[1]).read_text(encoding="utf-8")
+home_dir = Path(sys.argv[2]).resolve()
+m = re.search(r"exec python3 -I - \"\$@\" <<'PY'\n(.*)\nPY\n?$", inst_src, re.S)
+py_body = m.group(1)
+m_abs = re.search(r"(?m)^def parse_abs_env_dir\(.*?\n(?=\S)", py_body, re.S)
+end_idx = py_body.index("\ndef check_homebrew_conflict")
+m_start = re.search(r"(?m)^def write_text_atomic_if_(?:absent|changed)\(", py_body)
+helpers_src = m_abs.group(0) + "\n" + py_body[m_start.start():end_idx]
+
+d = (home_dir / ".local" / "bin").resolve()
+class FakeOs:
+    def __init__(self, real_os, err_num):
+        self._real = real_os
+        self._err_num = err_num
+    def __getattr__(self, name):
+        return getattr(self._real, name)
+    def link(self, src, dst):
+        raise OSError(self._err_num, "link unsupported")
+
+for err_num in (getattr(errno, "ENOTSUP", 45), errno.ENOSYS):
+    for p in (d / "env", d / "env.fish"):
+        if p.exists():
+            p.unlink()
+    ns = {
+        "errno": errno,
+        "os": FakeOs(os, err_num),
+        "secrets": secrets,
+        "Path": Path,
+        "dest": d,
+        "modify_path": True,
+        "sync_fd": lambda fd: None,
+        "fsync_path": lambda p, is_dir=False: None,
+    }
+    os.environ["HOME"] = str(home_dir)
+    os.environ["SHELL"] = "/bin/zsh"
+    os.environ["PATH"] = "/usr/bin:/bin"
+    exec(helpers_src, ns)
+    posix_ok, fish_ok, notes = ns["write_env_files"]()
+    assert posix_ok and fish_ok and notes == [], f"fallback failed for errno {err_num}: {notes}"
+    assert (d / "env").is_file() and (d / "env.fish").is_file()
+    # Second run with pre-existing file still preserves it without raising.
+    (d / "env").write_text("# keep me\n", encoding="utf-8")
+    posix_ok2, _, notes2 = ns["write_env_files"]()
+    assert not posix_ok2 and (d / "env").read_text(encoding="utf-8") == "# keep me\n"
+    assert any("export PATH=" in n for n in notes2)
+PY
+    then
+        parity_ok=0
+    fi
 fi
 if [ "$parity_ok" -eq 1 ]; then
     note_pass
