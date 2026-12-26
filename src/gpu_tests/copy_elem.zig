@@ -4272,6 +4272,46 @@ test "gpu: #1666 a scatter with more than 2^32 index entries is refused, not hal
     try std.testing.expect(std.mem.indexOf(u8, text, "4294967360 elements") != null);
 }
 
+/// Transforms `rows` rows of 1024 that hold a 1 and then zeros, so every result is 1.
+/// The first wrong element, or null when all are right.
+fn hadamardFirstWrong(s: qs.mlx.mlx_stream, rows: c_int) !?usize {
+    const m = qs.mlx;
+    const n: usize = @as(usize, @intCast(rows)) * 1024;
+    var x: m.mlx_array = .{};
+    {
+        const host = try std.heap.page_allocator.alloc(f16, n);
+        defer std.heap.page_allocator.free(host);
+        @memset(host, 0);
+        var i: usize = 0;
+        while (i < n) : (i += 1024) host[i] = 1;
+        x = test_operands.mlxElements(f16, host, &.{ rows, 1024 }, .float16);
+    }
+    defer _ = m.mlx_array_free(x);
+    var y: m.mlx_array = .{};
+    defer _ = m.mlx_array_free(y);
+    if (m.mlx_hadamard_transform(&y, x, .{ .value = 1, .has_value = true }, s) != 0) return error.Refused;
+    try std.testing.expectEqual(0, m.mlx_array_eval(y));
+    const got = (m.mlx_array_data_uint16(y) orelse return error.NoData)[0..n];
+    return std.mem.indexOfNone(u16, got, &.{@as(u16, @bitCast(@as(f16, 1)))});
+}
+
+test "gpu: #1666 a hadamard transform of more than 2^31 elements is refused, not half done" {
+    const m = qs.mlx;
+    var l = try Large.init(13);
+    defer l.deinit();
+    try std.testing.expectEqual(null, try hadamardFirstWrong(l.s, 1 << 21));
+    // The first error stays until it is taken, so drop one that an earlier test left.
+    var buf: [1024]u8 = undefined;
+    _ = m.takeError(&buf);
+    if (hadamardFirstWrong(l.s, (1 << 21) + 8)) |wrong| {
+        std.debug.print("first wrong element: {any}\n", .{wrong});
+        return error.NotRefused;
+    } else |err| try std.testing.expectEqual(error.Refused, err);
+    const text = m.takeError(&buf) orelse return error.NoMessage;
+    errdefer std.debug.print("{s}\n", .{text});
+    try std.testing.expect(std.mem.indexOf(u8, text, "2147491840 elements") != null);
+}
+
 test "gpu: #1666 a refusal names the size and the limit" {
     const m = qs.mlx;
     const s = m.mlx_default_gpu_stream_new();
