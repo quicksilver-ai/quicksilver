@@ -11,5 +11,9 @@
         "src",
         "THIRD_PARTY_NOTICES.md",
     },
-    .dependencies = .{},
+    .dependencies = .{
+        .fsopen = .{ .path = "../fsopen" },
+        .qsyaml = .{ .path = "../qsyaml" },
+        .quickformats = .{ .path = "../quickformats" },
+    },
 }
