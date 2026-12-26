@@ -616,6 +616,7 @@ pub fn main(init: std.process.Init) !void {
             }
 
             if (default_tpl) |t| if (t.notice.len > 0) std.debug.print("qsrv: {s}\n", .{t.notice});
+            if (tool_use_tpl) |t| if (t.notice.len > 0) std.debug.print("qsrv: tool_use template: {s}\n", .{t.notice});
 
             const t_after_tpl = diag_clock.nowNs(io);
 

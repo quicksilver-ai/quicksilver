@@ -2310,6 +2310,7 @@ const ModelDir = struct {
     config: ?std.json.ObjectMap = null,
     specials: std.json.ObjectMap = .empty,
     gguf: ?quickformats.GgufFile = null,
+    template_from_gguf: bool = false,
     notice: []const u8 = "",
 
     fn open(allocator: Allocator, model_dir: []const u8) !ModelDir {
@@ -2403,21 +2404,26 @@ const ModelDir = struct {
             return error.TemplateNotFound;
         }
         const gf = (try self.openGguf()) orelse return error.TemplateNotFound;
+        self.template_from_gguf = true;
         return gguf_loader.extractChatTemplateFromGguf(self.allocator, gf, name);
     }
 
     fn fillSpecialTokens(self: *ModelDir, tpl: []const u8) !void {
-        const from_gguf = self.gguf != null;
-        if (!from_gguf and self.specials.count() > 0) return;
+        if (!self.template_from_gguf and self.specials.count() > 0) return;
         self.fillFromGguf() catch |err| {
-            if (err == error.OutOfMemory or from_gguf) return err;
+            if (err == error.OutOfMemory or self.template_from_gguf) return err;
             // Without `tokenizer.json` the GGUF is the model, so a bad one is an error.
             var f = fsopen.openFile(self.allocator, self.dir.fd, "tokenizer.json", .{ .source = .entry, .max_bytes = MAX_TOKENIZER_JSON_BYTES }) catch return err;
             f.close();
+            const aa = self.arena.allocator();
+            var missing: std.ArrayList(u8) = .empty;
             for ([_][]const u8{ "bos_token", "eos_token" }) |key| {
-                if (std.mem.indexOf(u8, tpl, key) == null) continue;
-                self.notice = try std.fmt.allocPrint(self.arena.allocator(), "no {s}: chat requests with this template can fail ({s})", .{ key, diag.slice() });
+                // The GGUF can fail after it gave a token.
+                if (self.specials.contains(key) or std.mem.indexOf(u8, tpl, key) == null) continue;
+                try missing.print(aa, "{s}{s}", .{ if (missing.items.len > 0) ", " else "", key });
             }
+            if (missing.items.len == 0) return;
+            self.notice = try std.fmt.allocPrint(aa, "no {s}: chat requests with this template can fail ({s})", .{ missing.items, diag.slice() });
         };
     }
 

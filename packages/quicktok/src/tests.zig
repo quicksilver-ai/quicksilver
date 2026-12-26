@@ -2327,9 +2327,9 @@ test "quicktok (#1661): GGUF ByteLevel (qwen2/qwen35/smollm/gpt-2) matches token
         "<|im_start|>", "<|im_end|>", "<think>", "[PAD_UNUSED]",
     });
     try w.addMetadataI32Array("tokenizer.ggml.token_type", &.{
+        1, 1, 1, 1, 1, 1,
         1, 1, 1, 1, 1, 1, 1, 1,
         1, 1, 1, 1,
-        1, 1, 1, 1, 1, 1,
         3, 3, 4, 5,
     });
     try w.addMetadataStringArray("tokenizer.ggml.merges", &.{ "h i", "Ġ h", "Ġh i" });
@@ -2663,6 +2663,7 @@ test "quicktok (#1799): --chat-template starts although the GGUF files beside to
             .{ .tpl = "CUSTOM:{{ messages[0].content }}", .notice = "" },
             // The user hears of the missing token only if the template uses it.
             .{ .tpl = "CUSTOM:{{ messages[0].content }}{% if false %}{{ eos_token }}{% endif %}", .notice = "no eos_token: chat requests with this template can fail (" },
+            .{ .tpl = "CUSTOM:{{ messages[0].content }}{% if false %}{{ bos_token + eos_token }}{% endif %}", .notice = "no bos_token, eos_token: chat requests with this template can fail (" },
         }) |c| {
             try tmp.dir.writeFile(io, .{ .sub_path = "custom.jinja", .data = c.tpl });
             var tpl = try qt.Template.openFileForModelDir(gpa, custom_path, path);
@@ -2672,6 +2673,27 @@ test "quicktok (#1799): --chat-template starts although the GGUF files beside to
             try std.testing.expectEqual(c.notice.len == 0, tpl.notice.len == 0);
         }
     }
+    // This GGUF gives the eos token before it fails, so only the bos token is missing.
+    var w = quickformats.GgufWriter.init(gpa);
+    defer w.deinit();
+    try w.addMetadataStringArray("tokenizer.ggml.tokens", &.{ "g", "<eos>" });
+    try w.addMetadataU32("tokenizer.ggml.eos_token_id", 1);
+    try w.addMetadataI32Array("tokenizer.ggml.token_type", &.{1});
+    const gguf = try w.toBytes(gpa);
+    defer gpa.free(gguf);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "model.gguf", .data = gguf });
+    try tmp.dir.writeFile(io, .{ .sub_path = "tokenizer.json", .data = SYNTHETIC_BPE_SPECIAL_JSON });
+    try tmp.dir.writeFile(io, .{ .sub_path = "custom.jinja", .data = "CUSTOM:{{ messages[0].content + eos_token }}{% if false %}{{ bos_token }}{% endif %}" });
+    const path = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(path);
+    const custom_path = try std.fmt.allocPrint(gpa, "{s}/custom.jinja", .{path});
+    defer gpa.free(custom_path);
+    var tpl = try qt.Template.openFileForModelDir(gpa, custom_path, path);
+    defer tpl.deinit();
+    try expectRender(&tpl, "CUSTOM:ok<eos>");
+    try std.testing.expect(std.mem.startsWith(u8, tpl.notice, "no bos_token: "));
 }
 
 test "quicktok (#1799): a template file beside a GGUF gets the special tokens of the GGUF" {

@@ -110,7 +110,7 @@ If the directory holds both kinds of files, one rule decides for each fact:
 - **Chat templates:** if there is any Hugging Face template, all of them come from there, named ones such as `tool_use` too. Else all come from the GGUF.
 - **Special tokens for the template:** `tokenizer_config.json` and `special_tokens_map.json`. If they give none, or if the template came from the GGUF, the GGUF fills in the missing ones.
 
-A GGUF that none of these needs is not opened, so a broken one does no harm. If it would only fill in special tokens beside a `tokenizer.json` and cannot be read, `Template.notice` says which token the template will miss.
+A GGUF that none of these needs is not opened, so a broken one does no harm. If it would only fill in special tokens beside a `tokenizer.json` and cannot be read, `Template.notice` says which tokens the template will miss.
 
 Supported GGUF tokenizer pipelines (unknown `tokenizer.ggml.model` or `tokenizer.ggml.pre`, including `"default"` on `"gpt2"`, fail closed with `UnsupportedFeature`):
 - `gpt2` with `pre` in `{"qwen2", "qwen35", "smollm", "gpt-2"}` (uses `tokenizer.ggml.normalizer.nfc` when present, defaulting to NFC for `qwen2`/`qwen35`).
