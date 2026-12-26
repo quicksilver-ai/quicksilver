@@ -212,6 +212,88 @@ fn readSshWireString(buf: []const u8, pos: *usize) ?[]const u8 {
     return out;
 }
 
+const B64_ALPHA = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+fn b64Val(c: u8) ?u6 {
+    return switch (c) {
+        'A'...'Z' => @intCast(c - 'A'),
+        'a'...'z' => @intCast(c - 'a' + 26),
+        '0'...'9' => @intCast(c - '0' + 52),
+        '+' => 62,
+        '/' => 63,
+        else => null,
+    };
+}
+
+/// Strict RFC 4648 standard Base64 decoder (checks multiple-of-4 length, canonical zero
+/// padding bits, and bounds without invoking `std.base64`).
+fn base64DecodeStandardAlloc(a: Allocator, src: []const u8) Error![]u8 {
+    if (src.len < 4 or src.len % 4 != 0) return error.InvalidSshKey;
+    const pad: usize = if (src[src.len - 1] == '=')
+        (if (src[src.len - 2] == '=') @as(usize, 2) else @as(usize, 1))
+    else
+        0;
+    const out_len = (src.len / 4) * 3 - pad;
+    if (out_len < 12 or out_len > 16384) return error.InvalidSshKey;
+    const out = try a.alloc(u8, out_len);
+    errdefer a.free(out);
+
+    var si: usize = 0;
+    var di: usize = 0;
+    while (si < src.len) : (si += 4) {
+        const is_last = (si + 4 == src.len);
+        const c0 = src[si];
+        const c1 = src[si + 1];
+        const c2 = src[si + 2];
+        const c3 = src[si + 3];
+        const v0: u32 = b64Val(c0) orelse return error.InvalidSshKey;
+        const v1: u32 = b64Val(c1) orelse return error.InvalidSshKey;
+        if (is_last and pad == 2) {
+            if (c2 != '=' or c3 != '=') return error.InvalidSshKey;
+            if ((v1 & 0x0f) != 0) return error.InvalidSshKey;
+            out[di] = @intCast((v0 << 2) | (v1 >> 4));
+            di += 1;
+        } else if (is_last and pad == 1) {
+            const v2: u32 = b64Val(c2) orelse return error.InvalidSshKey;
+            if (c3 != '=') return error.InvalidSshKey;
+            if ((v2 & 0x03) != 0) return error.InvalidSshKey;
+            out[di] = @intCast((v0 << 2) | (v1 >> 4));
+            out[di + 1] = @intCast(((v1 & 0x0f) << 4) | (v2 >> 2));
+            di += 2;
+        } else {
+            const v2: u32 = b64Val(c2) orelse return error.InvalidSshKey;
+            const v3: u32 = b64Val(c3) orelse return error.InvalidSshKey;
+            out[di] = @intCast((v0 << 2) | (v1 >> 4));
+            out[di + 1] = @intCast(((v1 & 0x0f) << 4) | (v2 >> 2));
+            out[di + 2] = @intCast(((v2 & 0x03) << 6) | v3);
+            di += 3;
+        }
+    }
+    return out;
+}
+
+fn base64EncodeStandardNoPad32(digest: *const [32]u8) [43]u8 {
+    var out: [43]u8 = undefined;
+    var si: usize = 0;
+    var di: usize = 0;
+    while (si < 30) : (si += 3) {
+        const b0: u32 = digest[si];
+        const b1: u32 = digest[si + 1];
+        const b2: u32 = digest[si + 2];
+        out[di] = B64_ALPHA[(b0 >> 2) & 0x3f];
+        out[di + 1] = B64_ALPHA[((b0 & 0x03) << 4) | (b1 >> 4)];
+        out[di + 2] = B64_ALPHA[((b1 & 0x0f) << 2) | (b2 >> 6)];
+        out[di + 3] = B64_ALPHA[b2 & 0x3f];
+        di += 4;
+    }
+    const r0: u32 = digest[30];
+    const r1: u32 = digest[31];
+    out[40] = B64_ALPHA[(r0 >> 2) & 0x3f];
+    out[41] = B64_ALPHA[((r0 & 0x03) << 4) | (r1 >> 4)];
+    out[42] = B64_ALPHA[(r1 & 0x0f) << 2];
+    return out;
+}
+
 /// Base64-decodes an OpenSSH public-key blob and validates its RFC 4253 / PROTOCOL.u2f
 /// wire structure against `key_type` (rejecting invalid base64, mismatched wire type,
 /// truncated fields, wrong Ed25519 key length, and trailing garbage).
@@ -223,11 +305,8 @@ fn decodeAndValidateSshPubKeyWireAlloc(
     if (!isSupportedSshKeyType(key_type) or !isBase64Blob(key_blob_b64)) {
         return error.InvalidSshKey;
     }
-    const dec_len = std.base64.standard.Decoder.calcSizeForSlice(key_blob_b64) catch return error.InvalidSshKey;
-    if (dec_len < 12 or dec_len > 16384) return error.InvalidSshKey;
-    const decoded = try a.alloc(u8, dec_len);
+    const decoded = try base64DecodeStandardAlloc(a, key_blob_b64);
     errdefer a.free(decoded);
-    std.base64.standard.Decoder.decode(decoded, key_blob_b64) catch return error.InvalidSshKey;
 
     var pos: usize = 0;
     const wire_type = readSshWireString(decoded, &pos) orelse return error.InvalidSshKey;
@@ -283,10 +362,10 @@ pub fn computeSshKeyFingerprintAlloc(
     defer a.free(decoded);
     var digest: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(decoded, &digest, .{});
-    const b64_len = comptime std.base64.standard_no_pad.Encoder.calcSize(32);
-    const out = try a.alloc(u8, "SHA256:".len + b64_len);
+    const b64 = base64EncodeStandardNoPad32(&digest);
+    const out = try a.alloc(u8, "SHA256:".len + b64.len);
     @memcpy(out[0.."SHA256:".len], "SHA256:");
-    _ = std.base64.standard_no_pad.Encoder.encode(out["SHA256:".len..], &digest);
+    @memcpy(out["SHA256:".len..], &b64);
     return out;
 }
 
@@ -728,7 +807,7 @@ pub fn addTrustedPublisher(
     defer info.deinit(a);
 
     var write_lock = try acquireAllowedSignersWriteLock(a, home_env);
-    defer write_lock.deinit();
+    defer write_lock.release();
 
     const existing = try loadAllowedSigners(a, home_env);
     defer freeEntries(a, existing);
@@ -817,7 +896,7 @@ pub fn removeTrustedPublisher(
     }
 
     var write_lock = try acquireAllowedSignersWriteLock(a, home_env);
-    defer write_lock.deinit();
+    defer write_lock.release();
 
     const existing = try loadAllowedSigners(a, home_env);
     defer freeEntries(a, existing);
@@ -982,13 +1061,7 @@ fn formatTrustedFingerprintsAlloc(
     errdefer buf.deinit(a);
     for (owner_entries, 0..) |e, idx| {
         if (idx > 0) try buf.appendSlice(a, ", ");
-        const fp = computeSshKeyFingerprintAlloc(a, e.key_type, e.key_blob) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => {
-                try buf.appendSlice(a, e.key_type);
-                continue;
-            },
-        };
+        const fp = try computeSshKeyFingerprintAlloc(a, e.key_type, e.key_blob);
         defer a.free(fp);
         try buf.appendSlice(a, fp);
     }
