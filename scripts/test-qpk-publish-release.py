@@ -1918,6 +1918,103 @@ def main():
 
         print("PASS T15 (#1641): publish --check negative matrix, zero-Zig empty-HOME ready-built install, D2 third-party fallback, tampered-sig & ambiguous fail-closed, and no-match source fallback")
 
+        # ── T18 (#1836): a ready-built package whose entrypoint also has a build command ──
+        # No build runs for it, so the lock section stays no-build and `install` must not mark it as built.
+        ep_manifest = (
+            "package:\n"
+            "  name: pkg-ep\n"
+            "  version: 0.1.0\n"
+            "  license: Apache-2.0\n"
+            "bin:\n"
+            "  pkg-ep-cli: zig-out/bin/pkg-ep-cli\n"
+            "entrypoints:\n"
+            "  default:\n"
+            "    library: zig-out/lib/libpkgep{ext}\n"
+            "    symbol: pkg_ep\n"
+            "    build: zig build -Doptimize=ReleaseFast\n"
+        )
+        ep_repo = os.path.join(repo_dir, "packages/pkg-ep")
+        ep_stage = os.path.join(work, "t18-stage")
+        for d in (ep_repo, ep_stage):
+            os.makedirs(d)
+            with open(os.path.join(d, "quickpack.yaml"), "w") as f:
+                f.write(ep_manifest)
+            with open(os.path.join(d, "LICENSE"), "w") as f:
+                f.write("Apache License, Version 2.0\n")
+        with open(os.path.join(ep_repo, "build.zig"), "w") as f:
+            f.write("const std = @import(\"std\");\npub fn build(_: *std.Build) void {}\n")
+        run_cmd(["git", "add", "-A"], cwd=repo_dir)
+        run_cmd(["git", "commit", "-m", "add pkg-ep 0.1.0"], cwd=repo_dir)
+        run_cmd(["git", "push", "origin", "main"], cwd=repo_dir)
+        ep_bin_sha = compile_tiny_host_bin(os.path.join(ep_stage, "zig-out/bin/pkg-ep-cli"))
+        ep_tar = os.path.join(work, f"pkg-ep-0.1.0-{host_plat}.tar.gz")
+        run_cmd(["tar", "-C", ep_stage, "-czf", ep_tar, "quickpack.yaml", "LICENSE", "zig-out/bin/pkg-ep-cli"])
+        ep_meta = {
+            "schema": 1,
+            "kind": "prebuilt",
+            "os": host_os,
+            "arch": host_arch,
+            "binaries": [{"path": "zig-out/bin/pkg-ep-cli", "sha256": ep_bin_sha}],
+        }
+        if host_os == "macos":
+            ep_meta["min_os"] = "15.0"
+        with open(ep_tar + ".meta.json", "w") as f:
+            json.dump(ep_meta, f)
+        run_cmd([
+            qpk, "publish", "--apply", "--yes", "--package", "pkg-ep",
+            "--asset", ep_tar,
+        ], cwd=repo_dir, env=base_env)
+
+        ep_yaml = open(os.path.join(consumer_t14, "quickpack.yaml")).read().replace("pkg-prebuilt", "pkg-ep")
+        ep_failures = []
+
+        def ep_run(case, project, env, steps):
+            for step in steps:
+                r = run_cmd([qpk, *step, "--endpoint", "cpu"], cwd=project, env=env, check=False)
+                if r.returncode != 0:
+                    ep_failures.append(f"{case}: qpk {' '.join(step)}: rc {r.returncode}: {r.stderr.strip()[-300:]}")
+
+        def ep_project(case, yaml):
+            project = os.path.join(work, f"consumer-t18-{case}")
+            os.makedirs(project)
+            with open(os.path.join(project, "quickpack.yaml"), "w") as f:
+                f.write(yaml)
+            env = t14_env.copy()
+            env["QUICKPACK_HOME"] = os.path.join(work, f"t18-{case}-home")
+            return project, env
+
+        for case, yaml, steps in (
+            ("lock", ep_yaml, (["lock"], ["install"], ["verify"], ["install", "--frozen"], ["update"], ["verify"])),
+            ("add", ep_yaml.split("libs:")[0], (
+                ["add", "github:demo/monorepo//packages/pkg-ep@^0.1.0"], ["verify"], ["install"], ["verify"],
+            )),
+        ):
+            project, env = ep_project(case, yaml)
+            ep_run(case, project, env, steps)
+            lock_text = open(os.path.join(project, "quickpack.lock")).read()
+            if "build_mode: no-build" not in lock_text or "built: true" in lock_text:
+                ep_failures.append(f"{case}: a ready-built package is marked as built:\n{lock_text}")
+
+        # A build of another package puts the whole section into build mode. Then both entries are marked.
+        local_pkg = os.path.join(work, "t18-local")
+        os.makedirs(local_pkg)
+        with open(os.path.join(local_pkg, "quickpack.yaml"), "w") as f:
+            f.write("package:\n  name: local\n  version: 0.1.0\n  license: Apache-2.0\n")
+        with open(os.path.join(local_pkg, "LICENSE"), "w") as f:
+            f.write("Apache License, Version 2.0\n")
+        project, env = ep_project(
+            "mixed",
+            ep_yaml + f"  local:\n    source: path\n    path: {local_pkg}\n    build: \"echo built > marker\"\n",
+        )
+        ep_run("mixed", project, env, (["lock"], ["approve", "local"], ["install"], ["verify"], ["install", "--frozen"]))
+        lock_text = open(os.path.join(project, "quickpack.lock")).read()
+        if "build_mode: build\n" not in lock_text or lock_text.count("built: true") != 2:
+            ep_failures.append(f"mixed: expected a build section with two marked entries:\n{lock_text}")
+        if not os.path.isfile(os.path.join(project, ".quickpack/libs/local/marker")):
+            ep_failures.append("mixed: the local package was not built")
+        assert not ep_failures, "\n".join(ep_failures)
+        print("PASS T18 (#1836): install of a ready-built package with a build command, alone and beside a built package")
+
         # ── T15i (#1641 item 1 + #1550): Official pin immutability & missing ssh-keygen behavior ──
         # Serve an official `quicksilver-ai/monorepo` release signed with ephemeral OpenSSL PEM
         # and prove released `qpk` refuses it under EVERY attempted override (bare,

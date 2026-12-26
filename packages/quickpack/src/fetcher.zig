@@ -9580,6 +9580,13 @@ pub fn installTransactional(
         }
     }
 
+    // The walk marks entries before it knows if any build runs. The section mode is final here,
+    // so derive the marks from it, as `verify` does. Without a build the section stays
+    // `no-build`, also when a ready-built package has a build command (#1836).
+    for (working_lock.entries.items) |*entry| {
+        entry.built = manifest.deriveEntryBuilt(section_mode, entry.built, false);
+    }
+
     // Fires with a populated staging slot after copy/extract/build work completes and
     // before receipt/verify/publish, complementing `enospc:stage` on an empty slot.
     try checkpoint("enospc:copy-extract");

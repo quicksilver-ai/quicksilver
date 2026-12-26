@@ -4224,7 +4224,12 @@ pub const LockSection = struct {
         try validateLockEntries(a, self.entries.items, true);
         if (self.build_mode == .no_build) {
             for (self.entries.items) |*e| {
-                if (e.built) return error.InvalidLockfile;
+                if (!e.built) continue;
+                std.debug.print(
+                    "qpk: invalid lock section '{s}': '{s}' is marked built: true, but the section has build_mode: no-build\n",
+                    .{ self.key, e.name },
+                );
+                return error.InvalidLockfile;
             }
         }
     }
