@@ -937,6 +937,10 @@ pub const EngineRuntime = struct {
         self.inbox.markClosing();
         self.worker.join();
         self.gate.waitDrained(io);
+        self.destroyOwned();
+    }
+
+    fn destroyOwned(self: *EngineRuntime) void {
         self.inbox.deinit();
         if (self.eos_owned.len > 0) self.gpa.free(self.eos_owned);
         if (self.prompt_logits_dump_path) |p| self.gpa.free(p);
@@ -1831,10 +1835,7 @@ const EngineHandles = struct {
         rt.worker.join();
         rt.gate.waitDrained(io);
         _ = table.retire(h);
-        rt.inbox.deinit();
-        if (rt.eos_owned.len > 0) rt.gpa.free(rt.eos_owned);
-        rt.gpa.destroy(rt);
-        g_model_slot.release();
+        rt.destroyOwned();
     }
 };
 
@@ -1959,4 +1960,107 @@ pub fn makeEngineTable() abi.Engine {
         .render = null,
         .context_for = cContextFor,
     };
+}
+
+test "quickengine: EngineHandles.closeHandle frees prompt_logits_dump_path and eos_owned without leak" {
+    const DummyModel = struct {
+        var instance: u8 = 0;
+
+        fn probe(_: abi.Str, _: abi.Str, out: *abi.Verdict) callconv(.c) bool {
+            out.* = abi.Verdict.ok;
+            return true;
+        }
+        fn loadBytes(_: *const abi.Open, bytes: *u64) callconv(.c) abi.Verdict {
+            bytes.* = 4096;
+            return abi.Verdict.ok;
+        }
+        fn open(_: *const abi.Open, out_info: *mv.QsModelInfo, out_v: *abi.Verdict) callconv(.c) ?*anyopaque {
+            out_info.* = .{
+                .vocab_size = 8,
+                .context_window = 64,
+                .max_concurrent = 1,
+                .prefill_chunk_size = 4,
+                .name = mv.QsModelVtable.encodeName("close-handle-leak-dummy"),
+                .version = mv.QsModelVtable.encodeVersion("1.0.0"),
+            };
+            out_info.setEos(&[_]u32{7});
+            out_v.* = abi.Verdict.ok;
+            return &instance;
+        }
+        fn close(_: *anyopaque) callconv(.c) void {}
+        fn allocSlot(_: *anyopaque, _: u64, _: abi.Span(u32), _: *const abi.CacheHint, out_slot: *u64, out_cached: *u32) callconv(.c) abi.Verdict {
+            out_slot.* = 1;
+            out_cached.* = 0;
+            return abi.Verdict.ok;
+        }
+        fn freeSlot(_: *anyopaque, _: u64, _: u32, _: u64) callconv(.c) void {}
+        fn rewindSlot(_: *anyopaque, _: u64, _: u32) callconv(.c) abi.Verdict {
+            return abi.Verdict.ok;
+        }
+        fn prefill(_: *anyopaque, _: u64, _: abi.Span(u32), _: u32, _: bool, _: ?[*]f32, _: usize, out_len: *usize) callconv(.c) abi.Verdict {
+            out_len.* = 0;
+            return abi.Verdict.ok;
+        }
+        fn decodeStep(_: *anyopaque, _: abi.Span(u64), _: abi.Span(u32), _: [*]f32, _: usize, out_len: *usize) callconv(.c) abi.Verdict {
+            out_len.* = 0;
+            return abi.Verdict.ok;
+        }
+        fn memoryStats(_: *anyopaque, out: *abi.Memory) callconv(.c) void {
+            out.* = .{};
+        }
+        fn vtable() mv.QsModelVtable {
+            return .{
+                .name = mv.QsModelVtable.encodeName("close-handle-leak-dummy"),
+                .model_version = mv.QsModelVtable.encodeVersion("1.0.0"),
+                .probe = probe,
+                .load_bytes = loadBytes,
+                .open = open,
+                .close = close,
+                .alloc_slot = allocSlot,
+                .free_slot = freeSlot,
+                .rewind_slot = rewindSlot,
+                .prefill = prefill,
+                .decode_step = decodeStep,
+                .memory_stats = memoryStats,
+            };
+        }
+    };
+
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const dump_path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/close_handle_dump.bin", .{&tmp.sub_path});
+    defer a.free(dump_path);
+    const opts_json = try std.fmt.allocPrint(a, "{{\"prompt_logits_dump\":\"{s}\"}}", .{dump_path});
+    defer a.free(opts_json);
+
+    const NoopHost = struct {
+        fn log(_: *anyopaque, _: *const abi.LogMsg) callconv(.c) void {}
+        fn wake(_: *anyopaque) callconv(.c) void {}
+    };
+    var host_ctx: u8 = 0;
+    const host: abi.Host = .{
+        .ctx = &host_ctx,
+        .log = NoopHost.log,
+        .wake = NoopHost.wake,
+    };
+    const o: abi.Open = .{
+        .model_dir = abi.Str.of("dummy://close-handle-leak"),
+        .model_type = .{},
+        .config_json = .{},
+        .context = 64,
+        .max_concurrent = 1,
+        .memory_budget = 0,
+        .settings_json = .{},
+        .options_json = abi.Str.of(opts_json),
+        .host = &host,
+    };
+    var info: abi.Info = undefined;
+    var v: abi.Verdict = .{};
+    const rt = EngineRuntime.openWithVtable(a, DummyModel.vtable(), &o, &info, &v) orelse return error.OpenFailed;
+    const h = try EngineHandles.register(rt);
+    // Closing via the C-ABI handle path (`cClose` -> `EngineHandles.closeHandle`) must release
+    // `prompt_logits_dump_path` and `eos_owned` allocated with `std.testing.allocator`.
+    cClose(h);
 }
