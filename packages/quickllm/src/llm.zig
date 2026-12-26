@@ -261,7 +261,7 @@ pub const Step = struct {
     ctx: *qs.Context,
     scratch: *qs.Arena,
     mark: ?qs.ArenaMark,
-    /// Owned command buffer (private to `src/llm.zig`, enforced by `zigcheck` `KV-1`).
+    /// Owned command buffer (private to `llm.zig`, enforced by `zigcheck` `KV-1`).
     step_cmd: qs.CommandBuffer,
     enc: qs.Encoder,
     /// The process default order (`QUICKSILVER_MATH_ORDER` / `qs_ext_set_math_order`), read once
@@ -270,7 +270,7 @@ pub const Step = struct {
     fusion_enabled: bool,
     pending: PendingOp,
     stats: FusionStats,
-    /// Owned KV lease (private to `src/llm.zig`, enforced by `zigcheck` `KV-1`).
+    /// Owned KV lease (private to `llm.zig`, enforced by `zigcheck` `KV-1`).
     step_kv_lease: ?StepKvLease = null,
     /// Attached capture graph for `Step.beginCapture` (`null` for live steps; private via `KV-1`).
     capture_graph: ?*qs.ReplayGraph = null,

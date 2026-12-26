@@ -2612,7 +2612,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "op_contract", .module = op_contract_mod },
         },
     });
-    const op_contract_tests =addQsTest(b, "op-contract-test", op_contract_test_mod, filters);
+    const op_contract_tests = addQsTest(b, "op-contract-test", op_contract_test_mod, filters);
     const run_op_contract = b.addRunArtifact(op_contract_tests);
     run_op_contract.has_side_effects = true;
     test_step.dependOn(&run_op_contract.step);
