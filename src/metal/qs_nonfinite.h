@@ -246,6 +246,8 @@ QS_NF_FUNC float qs_relu_nan_f32(float x) {
 //   - If `num` and `denom` are both +/-Inf, returns canonical `0x7FC00000u` qNaN.
 //   - If `num` is +/-Inf and `denom` is finite (including +/-0.0f), returns +/-Inf with XOR sign.
 //   - If `num` is finite and `denom` is +/-Inf, returns +/-0.0f with XOR sign.
+//   - Note: under `-ffast-math` (`arcp`), the final `num / denom` may lower to a reciprocal
+//     multiply (fine for `mlx_safe`, which keeps precise division).
 QS_NF_FUNC float qs_safe_div_or_zero_f32(float num, float denom) {
     const qs_nf_u32 un = qs_nf_f32_to_bits(num);
     const qs_nf_u32 ud = qs_nf_f32_to_bits(denom);

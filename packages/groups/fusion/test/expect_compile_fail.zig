@@ -149,7 +149,7 @@ pub fn main(init: std.process.Init) !void {
 
     if (args.len != 8) {
         std.debug.print(
-            "usage: qs-fusion-neg-check <zig_exe> <common_inc> <metal_inc> <gen_dir> <neg_cpp> <neg_matrix_cpp> <stamp_out>\n",
+            "usage: qs-fusion-neg-check <zig_exe> <flat_qs_kernel_inc> <raw_common_inc> <gen_dir> <neg_cpp> <neg_matrix_cpp> <stamp_out>\n",
             .{},
         );
         std.process.exit(2);
@@ -157,6 +157,7 @@ pub fn main(init: std.process.Init) !void {
 
     const zig_exe = args[1];
     const common_inc: [2][]const u8 = .{ args[2], args[3] };
+    const raw_common_inc = args[3];
     const gen_dir = args[4];
     const neg_cpp = args[5];
     const neg_matrix_cpp = args[6];
@@ -617,6 +618,21 @@ pub fn main(init: std.process.Init) !void {
             &.{"bf16_elem_loader: HookT::apply signature mismatch"},
         );
     }
+
+    // 7. Fail-closed guard on raw disk `packages/groups/common/include/qs_kernel.h`:
+    //    compiling against raw `common/include` WITHOUT the flattened `qs_kernel_h`
+    //    artifact or `src/metal` must fail immediately with the explicit `#error` message.
+    try compileSyntheticCppExpectFail(
+        allocator,
+        init.io,
+        zig_exe,
+        .{ raw_common_inc, raw_common_inc },
+        raw_common_inc,
+        work_dir,
+        "neg_raw_qs_kernel_h",
+        "#define QS_HOST_ABI_CHECK 1\n#include \"qs_kernel.h\"\n",
+        &.{"use quicksilver's exported flattened qs_kernel_h artifact"},
+    );
 
     try cwd.writeFile(init.io, .{ .sub_path = stamp_out, .data = "ok\n" });
 }

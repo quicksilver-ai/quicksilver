@@ -2112,6 +2112,28 @@ pub fn build(b: *std.Build) void {
         null;
     if (has_quickpack and qpk_dep_opt == null) return;
 
+    // Export single-owner flattened `qs_kernel.h` (`QS_SPLICE_NONFINITE_BEGIN..END` spliced from
+    // `src/metal/qs_nonfinite.h`) for downstream fusion generators (`turbonax`, `qwen4`) via
+    // `qs_dep.namedLazyPath("qs_kernel_h")` and for AOT scripts via `zig build qs-kernel-h`.
+    const qs_kernel_h_flat: []const u8 = comptime blk: {
+        @setEvalBranchQuota(1_000_000);
+        const raw = @embedFile("packages/groups/common/include/qs_kernel.h");
+        const nf = @embedFile("src/metal/qs_nonfinite.h");
+        const begin_marker = "// QS_SPLICE_NONFINITE_BEGIN";
+        const end_marker = "// QS_SPLICE_NONFINITE_END";
+        const begin = std.mem.indexOf(u8, raw, begin_marker) orelse
+            @compileError("qs_kernel.h missing expected marker: " ++ begin_marker);
+        const end_rel = std.mem.indexOf(u8, raw[begin..], end_marker) orelse
+            @compileError("qs_kernel.h missing expected marker: " ++ end_marker);
+        const end = begin + end_rel + end_marker.len;
+        break :blk raw[0..begin] ++ nf ++ "\n" ++ raw[end..];
+    };
+    const qs_kernel_h_wf = b.addWriteFiles();
+    const qs_kernel_h_lp = qs_kernel_h_wf.add("qs_kernel.h", qs_kernel_h_flat);
+    b.addNamedLazyPath("qs_kernel_h", qs_kernel_h_lp);
+    const install_qs_kernel_h = b.addInstallFile(qs_kernel_h_lp, "include/qs_kernel.h");
+    b.step("qs-kernel-h", "Install the single-owner flattened qs_kernel.h artifact to zig-out/include/qs_kernel.h").dependOn(&install_qs_kernel_h.step);
+
     // Single-owner build-time kernel-unit catalog & Stock MLX include flattener (#1424).
     const kernel_units_gen = addKernelUnitsGen(b);
     const gen_units_dir = kernel_units_gen.out_dir;
@@ -3705,15 +3727,17 @@ pub fn build(b: *std.Build) void {
     // Kernel Groups (#221) & Zero-Overhead Fusion (#223) shared portable C++14 kernel header.
     const mm_nvptx_prec = math_mode.spec(.precise, .zig_nvptx) catch unreachable;
     const mm_nvptx_fast = math_mode.spec(.fast, .zig_nvptx) catch unreachable;
+    const kg_smoke_wf = b.addWriteFiles();
+    _ = kg_smoke_wf.add("qs_kernel.h", qs_kernel_h_flat);
+    _ = kg_smoke_wf.addCopyFile(b.path("packages/groups/common/include/qs_smoke_abi.h"), "qs_smoke_abi.h");
+    const kg_smoke_src = kg_smoke_wf.addCopyFile(b.path("packages/groups/common/include/qs_smoke_kernel.qk.hpp"), "qs_smoke_kernel.qk.hpp");
     const kg_ptx_cmd = b.addSystemCommand(&.{ b.graph.zig_exe, "c++" });
     kg_ptx_cmd.setName("quickgroup-common-smoke-ptx");
     kg_ptx_cmd.addArgs(&.{ "-x", "c++", "-target", "nvptx64-cuda", "-mcpu=sm_86", "-O2" });
     kg_ptx_cmd.addArgs(mm_nvptx_prec.cli_flags);
     kg_ptx_cmd.addArgs(&.{ "-Wno-unused-command-line-argument", "-S", "-I" });
-    kg_ptx_cmd.addDirectoryArg(b.path("packages/groups/common/include"));
-    kg_ptx_cmd.addArg("-I");
-    kg_ptx_cmd.addDirectoryArg(b.path("src/metal"));
-    kg_ptx_cmd.addFileArg(b.path("packages/groups/common/include/qs_smoke_kernel.qk.hpp"));
+    kg_ptx_cmd.addDirectoryArg(kg_smoke_wf.getDirectory());
+    kg_ptx_cmd.addFileArg(kg_smoke_src);
     kg_ptx_cmd.addArg("-o");
     const kg_ptx_out = kg_ptx_cmd.addOutputFileArg("qs_smoke_sm86.ptx");
 
@@ -3784,8 +3808,8 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .link_libcpp = true,
     });
+    w64_precise_mod.addIncludePath(qs_kernel_h_wf.getDirectory());
     w64_precise_mod.addIncludePath(b.path("packages/groups/common/include"));
-    w64_precise_mod.addIncludePath(b.path("src/metal"));
     w64_precise_mod.addCSourceFile(.{
         .file = b.path("packages/groups/common/test/wave64_harness.cpp"),
         .flags = &.{ "-std=c++14", mm_nvptx_prec.macros[0] },
@@ -3800,8 +3824,8 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .link_libcpp = true,
     });
+    w64_fast_mod.addIncludePath(qs_kernel_h_wf.getDirectory());
     w64_fast_mod.addIncludePath(b.path("packages/groups/common/include"));
-    w64_fast_mod.addIncludePath(b.path("src/metal"));
     w64_fast_mod.addCSourceFile(.{
         .file = b.path("packages/groups/common/test/wave64_harness.cpp"),
         .flags = &.{ "-std=c++14", mm_nvptx_fast.macros[0] },
@@ -4064,8 +4088,8 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .link_libcpp = true,
     });
+    kg_fusion_cpp_mod.addIncludePath(qs_kernel_h_wf.getDirectory());
     kg_fusion_cpp_mod.addIncludePath(b.path("packages/groups/common/include"));
-    kg_fusion_cpp_mod.addIncludePath(b.path("src/metal"));
     kg_fusion_cpp_mod.addIncludePath(gen_hdr_dir);
     inline for (KERNEL_GROUPS) |kg| {
         comptime var umbrella_src: []const u8 = "// SPDX-License-Identifier: Apache-2.0\n// AUTO-GENERATED umbrella header for " ++ kg.name ++ ".\n#pragma once\n";
@@ -4166,8 +4190,8 @@ pub fn build(b: *std.Build) void {
     const run_kg_fusion_neg = b.addRunArtifact(kg_fusion_neg_exe);
     run_kg_fusion_neg.has_side_effects = true;
     run_kg_fusion_neg.addArg(b.graph.zig_exe);
+    run_kg_fusion_neg.addDirectoryArg(qs_kernel_h_wf.getDirectory());
     run_kg_fusion_neg.addDirectoryArg(b.path("packages/groups/common/include"));
-    run_kg_fusion_neg.addDirectoryArg(b.path("src/metal"));
     run_kg_fusion_neg.addDirectoryArg(gen_hdr_dir);
     run_kg_fusion_neg.addFileArg(b.path("packages/groups/fusion/test/neg_sig_mismatch.cpp"));
     run_kg_fusion_neg.addFileArg(b.path("packages/groups/fusion_neg_matrix_hook_mismatch.cpp"));

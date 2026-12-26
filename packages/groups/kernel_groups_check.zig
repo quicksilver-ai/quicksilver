@@ -31,6 +31,12 @@
 //!         `fmin`/`clamp`/`isnan`/`isfinite`/`simd_max`/`simd_min` outside an explicit,
 //!         monotonically shrinking allowlist (`NONFINITE_ALLOWLIST`), enforced via the shared
 //!         `qs_nonfinite_lint` scanner (`src/metal/nonfinite_lint.zig`).
+//!   - R7: No build file, script, or Zig source may read or copy raw disk
+//!         `packages/groups/common/include/qs_kernel.h` outside the single-owner splice sites
+//!         (`packages/groups/common/header.zig`, `build.zig`) and read-only path-identity
+//!         metadata/tests (`RAW_QS_KERNEL_H_ALLOWLIST`). Consumers must use the exported
+//!         flattened `qs_kernel_h` artifact (`qs_dep.namedLazyPath("qs_kernel_h")` or
+//!         `zig build qs-kernel-h`).
 
 const std = @import("std");
 const fsopen = @import("fsopen");
@@ -452,7 +458,66 @@ pub const CheckError = error{
     ForbiddenHardwareTrigCall,
     // R6
     ForbiddenNonfiniteUnsafeCall,
+    // R7
+    ForbiddenRawQsKernelHeaderRead,
     OutOfMemory,
+};
+
+pub const RawQsKernelHAllowEntry = struct {
+    rel_path: []const u8,
+    max_refs: ?usize,
+    reason: []const u8,
+};
+
+/// Single-owner splice sites + read-only path-identity metadata/test files permitted to
+/// mention `include/qs_kernel.h`. No other script, tool, build file, or Zig source may
+/// read or copy raw `packages/groups/common/include/qs_kernel.h`.
+pub const RAW_QS_KERNEL_H_ALLOWLIST = [_]RawQsKernelHAllowEntry{
+    .{
+        .rel_path = "build.zig",
+        .max_refs = 1,
+        .reason = "single-owner comptime splice exporting named LazyPath `qs_kernel_h` and `qs-kernel-h` install step",
+    },
+    .{
+        .rel_path = "packages/groups/common/header.zig",
+        .max_refs = 3,
+        .reason = "single-owner comptime splice `QS_KERNEL_HEADER`, `QS_KERNEL_HEADER_PATH`, and negative #error guard assertion",
+    },
+    .{
+        .rel_path = "packages/groups/kernel_groups_check.zig",
+        .max_refs = null,
+        .reason = "R5/R6/R7 allowlist path constants and unit tests (never reads raw header as C/Metal)",
+    },
+    .{
+        .rel_path = "packages/groups/elem/test/conformance_tests.zig",
+        .max_refs = null,
+        .reason = "header identity path string assertion only",
+    },
+    .{
+        .rel_path = "packages/groups/llm/test/conformance_tests.zig",
+        .max_refs = null,
+        .reason = "header identity path string assertion only",
+    },
+    .{
+        .rel_path = "scripts/check-kernel-owners.py",
+        .max_refs = null,
+        .reason = "static owner-header path constant for symbol ownership audit",
+    },
+    .{
+        .rel_path = "scripts/ci/test-ci-path-router.py",
+        .max_refs = null,
+        .reason = "CI path-router unit-test path string only",
+    },
+    .{
+        .rel_path = "scripts/qs_aot.zig",
+        .max_refs = null,
+        .reason = "AOT metadata header path unit-test assertions only",
+    },
+    .{
+        .rel_path = "scripts/test-check-llm-air-equiv.py",
+        .max_refs = null,
+        .reason = "LLM AIR equivalence unit-test path string only",
+    },
 };
 
 pub const ImportResolution = union(enum) {
@@ -1909,6 +1974,128 @@ const SrcMetalScanVisitor = struct {
     }
 };
 
+fn isR7ScannedFile(name: []const u8) bool {
+    return std.mem.endsWith(u8, name, ".zig") or
+        std.mem.endsWith(u8, name, ".sh") or
+        std.mem.endsWith(u8, name, ".py") or
+        std.mem.endsWith(u8, name, ".rb");
+}
+
+fn isShellFile(name: []const u8) bool {
+    return std.mem.endsWith(u8, name, ".sh");
+}
+
+fn findRawQsKernelHAllowEntry(rel_path: []const u8) ?RawQsKernelHAllowEntry {
+    for (RAW_QS_KERNEL_H_ALLOWLIST) |entry| {
+        if (std.mem.eql(u8, entry.rel_path, rel_path)) return entry;
+    }
+    return null;
+}
+
+fn lineHasRawCommonIncludeCopy(line: []const u8) bool {
+    const has_recursive_cp = std.mem.indexOf(u8, line, "cp -R") != null or
+        std.mem.indexOf(u8, line, "cp -r") != null or
+        std.mem.indexOf(u8, line, "cp -a") != null;
+    return has_recursive_cp and std.mem.indexOf(u8, line, "common/include") != null;
+}
+
+fn checkRawQsKernelHeaderFile(rel_path: []const u8, bytes: []const u8, quiet: bool) CheckError!void {
+    const is_zig = std.mem.endsWith(u8, rel_path, ".zig");
+    const is_sh = isShellFile(rel_path);
+    const allow = findRawQsKernelHAllowEntry(rel_path);
+
+    var ref_count: usize = 0;
+    var first_line: usize = 0;
+    var line_no: usize = 0;
+    var lines = std.mem.splitScalar(u8, bytes, '\n');
+    while (lines.next()) |raw_line| {
+        line_no += 1;
+        const trimmed = std.mem.trim(u8, raw_line, " \t\r");
+        if (trimmed.len == 0) continue;
+        if (is_zig) {
+            if (std.mem.startsWith(u8, trimmed, "//")) continue;
+        } else {
+            if (std.mem.startsWith(u8, trimmed, "#")) continue;
+        }
+        const effective = if (is_zig) blk: {
+            if (std.mem.indexOf(u8, trimmed, " //")) |cpos| break :blk trimmed[0..cpos];
+            break :blk trimmed;
+        } else trimmed;
+
+        if (is_sh and lineHasRawCommonIncludeCopy(effective)) {
+            logFail(
+                quiet,
+                "[kernel-groups-check] R7 FAIL {s}:{d}: raw recursive copy of `common/include` copies unflattened `qs_kernel.h`; stage auxiliary files and copy the exported flattened `qs_kernel_h` artifact\n",
+                .{ rel_path, line_no },
+            );
+            return error.ForbiddenRawQsKernelHeaderRead;
+        }
+        const is_raw_ref = std.mem.indexOf(u8, effective, "common/include/qs_kernel.h") != null or
+            (std.mem.startsWith(u8, rel_path, "packages/groups/common/") and
+            std.mem.indexOf(u8, effective, "include/qs_kernel.h") != null);
+        if (is_raw_ref) {
+            if (first_line == 0) first_line = line_no;
+            ref_count += 1;
+        }
+    }
+
+    if (ref_count == 0) return;
+    if (allow) |entry| {
+        if (entry.max_refs) |cap| {
+            if (ref_count > cap) {
+                logFail(
+                    quiet,
+                    "[kernel-groups-check] R7 FAIL {s}:{d}: found {d} raw `include/qs_kernel.h` reference(s), max allowed is {d} ({s})\n",
+                    .{ rel_path, first_line, ref_count, cap, entry.reason },
+                );
+                return error.ForbiddenRawQsKernelHeaderRead;
+            }
+        }
+        return;
+    }
+    logFail(
+        quiet,
+        "[kernel-groups-check] R7 FAIL {s}:{d}: forbidden direct reference to raw `include/qs_kernel.h`; use the exported flattened `qs_kernel_h` artifact (`qs_dep.namedLazyPath(\"qs_kernel_h\")` or `zig build qs-kernel-h`)\n",
+        .{ rel_path, first_line },
+    );
+    return error.ForbiddenRawQsKernelHeaderRead;
+}
+
+const RawQsKernelHVisitor = struct {
+    quiet: bool,
+    first_err: *?anyerror,
+
+    fn onFile(self: *const RawQsKernelHVisitor, a: std.mem.Allocator, dir_fd: fsopen.Fd, name: []const u8, rel: []const u8) !void {
+        if (!isR7ScannedFile(name)) return;
+        const bytes = try fsopen.readAlloc(a, dir_fd, name, .{ .source = .project, .max_bytes = 4 * 1024 * 1024 });
+        defer a.free(bytes);
+        checkRawQsKernelHeaderFile(rel, bytes, self.quiet) catch |err| {
+            recordErr(self.first_err, err);
+        };
+    }
+};
+
+fn checkNoRawQsKernelHeaderReads(a: std.mem.Allocator, repo_root_fd: fsopen.Fd, quiet: bool, first_err: *?anyerror) !void {
+    if (fsopen.readAlloc(a, repo_root_fd, "build.zig", .{ .source = .project, .max_bytes = 4 * 1024 * 1024 })) |bytes| {
+        defer a.free(bytes);
+        checkRawQsKernelHeaderFile("build.zig", bytes, quiet) catch |err| {
+            recordErr(first_err, err);
+        };
+    } else |err| switch (err) {
+        error.NotFound => {},
+        else => return err,
+    }
+
+    const r7_v: RawQsKernelHVisitor = .{ .quiet = quiet, .first_err = first_err };
+    inline for ([_][]const u8{ "scripts", "packages/groups", "src" }) |sub_path| {
+        if (fsopen.openDirBeneath(a, repo_root_fd, sub_path)) |sub_dir_val| {
+            var sub_dir = sub_dir_val;
+            defer sub_dir.close();
+            try walkGroupTree(a, sub_dir.fd, sub_path, &r7_v);
+        } else |_| {}
+    }
+}
+
 const ManifestGroupMask = struct {
     group: []const u8,
     backends: btsv.BackendMask,
@@ -2737,6 +2924,9 @@ pub fn checkTree(
 
     if (hits.hw_trig_err) |err| recordErr(&first_err, err);
     if (hits.nonfinite_err) |err| recordErr(&first_err, err);
+
+    // ── R7: enforce nobody reads or copies raw disk `packages/groups/common/include/qs_kernel.h` ──
+    try checkNoRawQsKernelHeaderReads(a, repo_root_fd, q, &first_err);
 
     validatePackages(a, packages.items, exceptions, q) catch |err| {
         recordErr(&first_err, err);
@@ -4227,4 +4417,79 @@ test "kernel-groups-check (#1708): R4 ignores Zig-only internal packages without
     try std.testing.expect(r_qsyaml == .ignore);
     const r_qf = resolveZigImportPackage(&.{}, &.{}, "common", "quickformats", cfg, null);
     try std.testing.expectEqualStrings("quickformats", r_qf.package);
+}
+
+test "kernel-groups-check: R7 refuses raw disk packages/groups/common/include/qs_kernel.h reads" {
+    const a = std.testing.allocator;
+
+    // 1. Rogue script reading raw `packages/groups/common/include/qs_kernel.h` fails closed.
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try seedValidFixtureTree(a, tmp.dir.handle);
+        try writeTmpFile(a, tmp.dir.handle, "repo/scripts/rogue_aot.sh", "cat packages/groups/common/include/qs_kernel.h\n");
+        try std.testing.expectError(
+            error.ForbiddenRawQsKernelHeaderRead,
+            runFixtureCheck(a, tmp.dir.handle, &FIXTURE_GROUPS, &FIXTURE_METAL_UNITS, FIXTURE_ALLOWLIST),
+        );
+    }
+
+    // 2. Rogue script doing `cp -R ... common/include` fails closed.
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try seedValidFixtureTree(a, tmp.dir.handle);
+        try writeTmpFile(a, tmp.dir.handle, "repo/scripts/rogue_cp.sh", "cp -R \"$ROOT/packages/groups/common/include\" \"$DST\"\n");
+        try std.testing.expectError(
+            error.ForbiddenRawQsKernelHeaderRead,
+            runFixtureCheck(a, tmp.dir.handle, &FIXTURE_GROUPS, &FIXTURE_METAL_UNITS, FIXTURE_ALLOWLIST),
+        );
+    }
+
+    // 3. Rogue `build.zig` adding a second raw `include/qs_kernel.h` reference fails closed,
+    //    while the single-owner splice (1 reference) + comment passes cleanly.
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try seedValidFixtureTree(a, tmp.dir.handle);
+        try writeTmpFile(
+            a,
+            tmp.dir.handle,
+            "repo/build.zig",
+            \\// comment mentioning packages/groups/common/include/qs_kernel.h
+            \\const raw = @embedFile("packages/groups/common/include/qs_kernel.h");
+            \\
+        );
+        try runFixtureCheck(a, tmp.dir.handle, &FIXTURE_GROUPS, &FIXTURE_METAL_UNITS, FIXTURE_ALLOWLIST);
+
+        try writeTmpFile(
+            a,
+            tmp.dir.handle,
+            "repo/build.zig",
+            \\const raw = @embedFile("packages/groups/common/include/qs_kernel.h");
+            \\const extra = b.path("packages/groups/common/include/qs_kernel.h");
+            \\
+        );
+        try std.testing.expectError(
+            error.ForbiddenRawQsKernelHeaderRead,
+            runFixtureCheck(a, tmp.dir.handle, &FIXTURE_GROUPS, &FIXTURE_METAL_UNITS, FIXTURE_ALLOWLIST),
+        );
+    }
+
+    // 4. Rogue Zig file under `packages/groups/` or `src/` reading raw `include/qs_kernel.h` fails closed.
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try seedValidFixtureTree(a, tmp.dir.handle);
+        try writeTmpFile(
+            a,
+            tmp.dir.handle,
+            "repo/src/rogue_reader.zig",
+            "const bad = @embedFile(\"../packages/groups/common/include/qs_kernel.h\");\n",
+        );
+        try std.testing.expectError(
+            error.ForbiddenRawQsKernelHeaderRead,
+            runFixtureCheck(a, tmp.dir.handle, &FIXTURE_GROUPS, &FIXTURE_METAL_UNITS, FIXTURE_ALLOWLIST),
+        );
+    }
 }

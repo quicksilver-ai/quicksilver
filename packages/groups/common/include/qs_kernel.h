@@ -741,7 +741,14 @@ QS_FUNC QS_FORCEINLINE float qs_softplus_thresh20_precise_f32(float x) { return 
 // `qs_isfinite`, `qs_qnan_f32`), MLX float order key (`qs_f32_bits_to_order_key`),
 // MLX scalar max/min (`qs_fmax_mlx_{ge,gt}`, `qs_fmin_mlx_{le,lt}`), and non-finite
 // propagation helpers live in `src/metal/qs_nonfinite.h` (zero duplicate definitions).
+// QS_SPLICE_NONFINITE_BEGIN
+#if defined(__has_include)
+#if !__has_include("qs_nonfinite.h")
+#error "raw packages/groups/common/include/qs_kernel.h requires qs_nonfinite.h; use quicksilver's exported flattened qs_kernel_h artifact"
+#endif
+#endif
 #include "qs_nonfinite.h"
+// QS_SPLICE_NONFINITE_END
 
 QS_FUNC QS_FORCEINLINE float qs_neg_inf_f32() {
     return qs_bits_to_f32(0xFF800000u);
