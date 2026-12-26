@@ -21,6 +21,7 @@ const PipelineCache = device.PipelineCache;
 const Encoder = encoder.Encoder;
 const KernelBundle = device.KernelBundle;
 const metal_units = @import("metal_units");
+const precompiled_catalog = @import("precompiled_catalog.zig");
 const ops_kernels = metal_units.ops_kernels;
 
 pub const CUDA_RMS_NORM = @embedFile("cuda/rmsnorm.cu");
@@ -65,7 +66,7 @@ pub fn groupOpsCopyBundle(fn_name_z: [:0]const u8, caller: MathCaller) KernelBun
 }
 
 fn getGroupOpsCopyPso(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8, caller: MathCaller) Error!Pipeline {
-    return cache.getOrCompileBundle(dev, groupOpsCopyBundle(fn_name_z, caller));
+    return precompiled_catalog.compileUnitBundle(cache, dev, groupOpsCopyBundle(fn_name_z, caller));
 }
 
 pub fn groupOpsLayoutBundle(fn_name_z: [:0]const u8, caller: MathCaller) KernelBundle {
@@ -78,7 +79,7 @@ pub fn groupOpsLayoutBundle(fn_name_z: [:0]const u8, caller: MathCaller) KernelB
 }
 
 fn getGroupOpsLayoutPso(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8, caller: MathCaller) Error!Pipeline {
-    return cache.getOrCompileBundle(dev, groupOpsLayoutBundle(fn_name_z, caller));
+    return precompiled_catalog.compileUnitBundle(cache, dev, groupOpsLayoutBundle(fn_name_z, caller));
 }
 
 /// Build-generated KGDAG `ops_norm_reduce` HostParams layouts (emitted by `qs-fusion-gen`).
@@ -98,7 +99,7 @@ pub fn groupOpsNormReduceBundle(fn_name_z: [:0]const u8, caller: MathCaller) Err
 }
 
 fn getGroupOpsNormReducePso(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8, caller: MathCaller) Error!Pipeline {
-    return cache.getOrCompileBundle(dev, try groupOpsNormReduceBundle(fn_name_z, caller));
+    return precompiled_catalog.compileUnitBundle(cache, dev, try groupOpsNormReduceBundle(fn_name_z, caller));
 }
 
 pub fn groupOpsSoftmaxMlxBundle(fn_name_z: [:0]const u8, caller: MathCaller) KernelBundle {
@@ -111,7 +112,7 @@ pub fn groupOpsSoftmaxMlxBundle(fn_name_z: [:0]const u8, caller: MathCaller) Ker
 }
 
 fn getGroupOpsSoftmaxMlxPso(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8, caller: MathCaller) Error!Pipeline {
-    return cache.getOrCompileBundle(dev, groupOpsSoftmaxMlxBundle(fn_name_z, caller));
+    return precompiled_catalog.compileUnitBundle(cache, dev, groupOpsSoftmaxMlxBundle(fn_name_z, caller));
 }
 
 pub fn groupOpsArgReduceMlxBundle(fn_name_z: [:0]const u8, caller: MathCaller) KernelBundle {
@@ -124,7 +125,7 @@ pub fn groupOpsArgReduceMlxBundle(fn_name_z: [:0]const u8, caller: MathCaller) K
 }
 
 fn getGroupOpsArgReduceMlxPso(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8, caller: MathCaller) Error!Pipeline {
-    return cache.getOrCompileBundle(dev, groupOpsArgReduceMlxBundle(fn_name_z, caller));
+    return precompiled_catalog.compileUnitBundle(cache, dev, groupOpsArgReduceMlxBundle(fn_name_z, caller));
 }
 
 pub fn groupOpsMatmulMlxBundle(fn_name_z: [:0]const u8, caller: MathCaller) KernelBundle {
@@ -137,7 +138,7 @@ pub fn groupOpsMatmulMlxBundle(fn_name_z: [:0]const u8, caller: MathCaller) Kern
 }
 
 fn getGroupOpsMatmulMlxPso(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8, caller: MathCaller) Error!Pipeline {
-    return cache.getOrCompileBundle(dev, groupOpsMatmulMlxBundle(fn_name_z, caller));
+    return precompiled_catalog.compileUnitBundle(cache, dev, groupOpsMatmulMlxBundle(fn_name_z, caller));
 }
 
 /// Build-generated KGDAG `ops_matmul` HostParams layout (emitted by `qs-fusion-gen`, 12 bytes).
@@ -156,7 +157,7 @@ pub fn groupOpsMatmulFastBundle(fn_name_z: [:0]const u8, order: MathOrder, calle
 }
 
 fn getGroupOpsMatmulFastPso(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8, order: MathOrder, caller: MathCaller) Error!Pipeline {
-    return cache.getOrCompileBundle(dev, try groupOpsMatmulFastBundle(fn_name_z, order, caller));
+    return precompiled_catalog.compileUnitBundle(cache, dev, try groupOpsMatmulFastBundle(fn_name_z, order, caller));
 }
 
 pub fn getGroupOpsMatmulFastPsoForTest(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8, order: MathOrder) Error!Pipeline {
@@ -179,7 +180,7 @@ pub fn groupOpsSdpaBundleForTest(fn_name_z: [:0]const u8) KernelBundle {
 }
 
 fn getGroupOpsSdpaPso(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8, caller: MathCaller) Error!Pipeline {
-    return cache.getOrCompileBundle(dev, groupOpsSdpaBundle(fn_name_z, caller));
+    return precompiled_catalog.compileUnitBundle(cache, dev, groupOpsSdpaBundle(fn_name_z, caller));
 }
 
 /// Site 2 (#520 MM-2b): compiles KGDAG-generated `nax_ops` units in their primary mode (`.mlx_safe`)
@@ -195,7 +196,7 @@ pub fn naxOpBundle(fn_name_z: [:0]const u8, order: MathOrder, caller: MathCaller
 }
 
 fn getNaxOpPso(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8, order: MathOrder, caller: MathCaller) Error!Pipeline {
-    return cache.getOrCompileBundle(dev, try naxOpBundle(fn_name_z, order, caller));
+    return precompiled_catalog.compileUnitBundle(cache, dev, try naxOpBundle(fn_name_z, order, caller));
 }
 
 pub fn getNaxOpPsoForTest(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8, order: MathOrder) Error!Pipeline {
@@ -863,7 +864,7 @@ fn dispatchRmsNormCuda(
         .eps = eps,
         .has_weight = if (weight != null) 1 else 0,
     };
-    const pso = try cache.getOrCompileBundle(dev, .{
+    const pso = try precompiled_catalog.compileUnitBundle(cache, dev, .{
         .fn_name_z = fn_name,
         .cuda_source = CUDA_RMS_NORM,
         .math_mode = .precise,
@@ -6452,7 +6453,6 @@ pub const StockMlxReducePlan = struct {
     blocks: u32,
     extra: u32,
     tg2: u32,
-
     pub fn scratchElems(self: StockMlxReducePlan, dims: ReduceAxisDims) u32 {
         return switch (self.kind) {
             .all_2pass => self.outer_blocks,

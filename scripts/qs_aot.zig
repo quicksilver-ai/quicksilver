@@ -2672,6 +2672,13 @@ fn runMain(init: std.process.Init) !void {
         }
     } else {
         for (metal_units.units) |u| {
+            if (u.metal_std == .metal3_2 and metal_units.hasMetalVersionGuardAbove320(u.source)) {
+                std.debug.print(
+                    "[qs-aot] ERROR: metal3_2 unit '{s}' contains a __METAL_VERSION__ guard above 320 (D1a)\n",
+                    .{u.name},
+                );
+                return error.ReportedFailure;
+            }
             if (u.aot != .precompiled) continue;
             if (u.metal_std == .metal4_0) need_metal4 = true;
             const sha = metal_units.sourceSha256(u.source);

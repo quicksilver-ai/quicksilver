@@ -17,7 +17,6 @@ const g = fusion.graphs.mlx;
 pub const Dt = enum {
     bf16,
     f16,
-
     fn dtype(self: Dt) qs.DType {
         return if (self == .bf16) .bfloat16 else .float16;
     }
@@ -203,7 +202,7 @@ fn encodeElems(enc: *qs.Encoder, dt: Dt, pso: qs.Pipeline, ins: []const qs.Tenso
 }
 
 fn compile(ctx: *qs.Context, source: []const u8, name: [:0]const u8) !qs.Pipeline {
-    return ctx.pipelines.getOrCompileStaticFc(ctx.dev, .msl, source, name, .mlx_safe, &.none) catch |err| {
+    return qs.precompiled_catalog.compileUnitFc(&ctx.pipelines, ctx.dev, .msl, source, name, .mlx_safe, &.none) catch |err| {
         std.debug.print("[quicksilver] {s}: {s}\n", .{ name, qs.lastError() });
         return err;
     };
@@ -341,7 +340,6 @@ const Use = enum {
     rows_256,
     /// One row of `up` for all rows.
     broadcast,
-
     fn rows(self: Use) i32 {
         return switch (self) {
             .freed_512, .gate_kept_512, .broadcast => 512,
@@ -366,7 +364,6 @@ const Program = struct {
     up_in: abi.mlx_array,
     gelu: abi.mlx_closure,
     st: abi.mlx_stream,
-
     /// Copies stand for the two matmuls.
     fn run(self: *const Program, use: Use, apart: bool, act_bits: []u16, kept_bits: []u16) !void {
         var gate = abi.mlx_array_new();
@@ -951,7 +948,6 @@ const Q4Case = struct {
     ref: qs.Tensor = undefined,
     out: []u16 = undefined,
     out_t: qs.Tensor = undefined,
-
     fn init(self: *Q4Case, ctx: *qs.Context, dt: Dt, s: Q4Shape) !void {
         self.* = .{ .ctx = ctx, .dt = dt, .s = s };
         errdefer self.deinit();
@@ -1262,7 +1258,6 @@ const SwigluMlp = struct {
     up: [3]abi.mlx_array,
     swiglu: abi.mlx_closure,
     st: abi.mlx_stream,
-
     fn matmul(self: *const SwigluMlp, x: abi.mlx_array, w: [3]abi.mlx_array) !abi.mlx_array {
         var y = abi.mlx_array_new();
         errdefer _ = abi.mlx_array_free(y);

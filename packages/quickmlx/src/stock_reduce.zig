@@ -34,7 +34,6 @@ pub const ReduceOp = enum {
     max,
     and_,
     or_,
-
     pub fn opName(self: ReduceOp) []const u8 {
         return switch (self) {
             .sum => "sum",
@@ -104,7 +103,6 @@ pub const ShapeVec = struct {
     len: usize = 0,
     shape: [MAX_DIMS]i32 = @splat(0),
     strides: [MAX_DIMS]i64 = @splat(0),
-
     pub fn push(self: *ShapeVec, s: i32, st: i64) void {
         self.shape[self.len] = s;
         self.strides[self.len] = st;
@@ -376,7 +374,6 @@ pub const RowReduceArgs = struct {
     red: ShapeVec = .{},
     non_row_reductions: u64 = 1,
     row_size: u64 = 1,
-
     pub fn init(in: ArrayMeta, plan: ReductionPlan, axes: []const usize) RowReduceArgs {
         var args: RowReduceArgs = .{};
         args.row_size = @intCast(plan.dims.shape[plan.dims.len - 1]);
@@ -399,7 +396,6 @@ pub const ColReduceArgs = struct {
     non_col_reductions: u64 = 1,
     reduction_size: u64 = 1,
     reduction_stride: i64 = 1,
-
     pub fn init(in: ArrayMeta, plan: ReductionPlan, axes: []const usize) ColReduceArgs {
         var args: ColReduceArgs = .{};
         args.reduction_size = @intCast(plan.dims.shape[plan.dims.len - 1]);
@@ -1094,7 +1090,7 @@ fn encodeInitWithContract(
 
     var name_buf: [96]u8 = undefined;
     const kn = formatKernelName(&name_buf, .init_only, op, out_dt, false, 1);
-    const pso = try ctx.pipelines.getOrCompileStaticFc(
+    const pso = try root.precompiled_catalog.compileUnitFc(&ctx.pipelines,
         ctx.dev,
         .msl,
         metal_units.get(.kg_ops_mlx_all_reduce).source,
@@ -1160,7 +1156,7 @@ fn encodePassWithContract(
         const contract = comptime stockReduceContract(op, in_dt, false);
         break :blk_s try op_contract.validate(&contract, .stock, &facts, .{ .out_elems = out_elems });
     };
-    const pso = try ctx.pipelines.getOrCompileStaticFc(
+    const pso = try root.precompiled_catalog.compileUnitFc(&ctx.pipelines,
         ctx.dev,
         .msl,
         metal_units.get(.kg_ops_mlx_all_reduce).source,
@@ -1196,7 +1192,7 @@ pub fn encodeInitComplex64Reduce(
 
             var name_buf: [96]u8 = undefined;
             const kn = formatKernelNameStr(&name_buf, .init_only, comptime_op, "complex64", false, 1);
-            const pso = try ctx.pipelines.getOrCompileStaticFc(
+            const pso = try root.precompiled_catalog.compileUnitFc(&ctx.pipelines,
                 ctx.dev,
                 .msl,
                 metal_units.get(.kg_ops_mlx_all_reduce).source,
@@ -1240,7 +1236,7 @@ fn bindAndPrepare(
                     const contract = comptime stockComplexReduceContract(comptime_op, false);
                     break :blk_s try op_contract.validate(&contract, .stock, &facts, .{ .out_elems = out_elems });
                 };
-                const pso = try ctx.pipelines.getOrCompileStaticFc(
+                const pso = try root.precompiled_catalog.compileUnitFc(&ctx.pipelines,
                     ctx.dev,
                     .msl,
                     metal_units.get(.kg_ops_mlx_all_reduce).source,

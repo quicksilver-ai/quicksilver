@@ -148,7 +148,7 @@ pub fn encode(
         .nax_f16, .qmv_f16 => try op_contract.validate(&f16_contract, kernel.route, &facts, d),
     };
     const key = pipelineKey(kernel) orelse return ext.Error.FunctionNotFound;
-    const pso = try ctx.pipelines.getOrCompileStatic(ctx.dev, .msl, key.source, key.name, key.math_mode);
+    const pso = try root.precompiled_catalog.compileUnit(&ctx.pipelines, ctx.dev, .msl, key.source, key.name, key.math_mode);
     try enc.bindPipeline(v.ticket(), pso);
     for (std.enums.values(Arg)) |a| {
         const slot: u32 = @backingInt(a);

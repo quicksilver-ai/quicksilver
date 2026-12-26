@@ -16,7 +16,6 @@ const stock_binary = @import("stock_binary.zig");
 pub const BlockedDType = enum {
     bfloat16,
     float16,
-
     pub fn fromDType(dt: ext.DType) ?BlockedDType {
         return switch (dt) {
             .bfloat16 => .bfloat16,
@@ -145,7 +144,7 @@ pub fn encodeScaleCopy(
                 .q_offset = q_offset,
             });
             const ticket = v.ticket();
-            const pso = try ctx.pipelines.getOrCompileStaticFc(
+            const pso = try root.precompiled_catalog.compileUnitFc(&ctx.pipelines,
                 ctx.dev,
                 .msl,
                 metal_units.get(.kg_ops_mlx_scaled_dot_product_attention).source,
@@ -238,7 +237,7 @@ pub fn encodeCausalMask(
                 .columns = columns,
             });
             const ticket = v.ticket();
-            const pso = try ctx.pipelines.getOrCompileStaticFc(
+            const pso = try root.precompiled_catalog.compileUnitFc(&ctx.pipelines,
                 ctx.dev,
                 .msl,
                 metal_units.get(.kg_ops_mlx_scaled_dot_product_attention).source,

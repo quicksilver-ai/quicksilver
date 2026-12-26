@@ -11,6 +11,7 @@ const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const fsopen = @import("fsopen");
 const qsgate = @import("qsgate");
+const binary_inspect = @import("binary_inspect.zig");
 
 pub const INSPECT_FORMAT_ID = "quickpack.inspect.v1";
 pub const OPTIONS_SCHEMA_SYMBOL = "qs_engine_options_schema_v1";
@@ -322,17 +323,17 @@ fn findBuiltinContract(name: []const u8) ?BuiltinContract {
     return null;
 }
 
-// ── Binary Export Parsers (Pure Zig Mach-O 64 + Fat + ELF 64) ───────────────
+// ── Binary Export Parsers (Pure Zig Mach-O 64 + Fat + ELF 64 via binary_inspect) ──
 
-const MH_MAGIC_64: u32 = 0xFEEDFACF;
-const FAT_MAGIC_BE: u32 = 0xCAFEBABE;
-const FAT_MAGIC_64_BE: u32 = 0xCAFEBABF;
+const MH_MAGIC_64 = binary_inspect.MH_MAGIC_64;
+const FAT_MAGIC_BE = binary_inspect.FAT_MAGIC;
+const FAT_MAGIC_64_BE = binary_inspect.FAT_MAGIC_64;
 
-const CPU_TYPE_X86_64: u32 = 0x01000007;
-const CPU_TYPE_ARM64: u32 = 0x0100000C;
+const CPU_TYPE_X86_64 = binary_inspect.CPU_TYPE_X86_64;
+const CPU_TYPE_ARM64 = binary_inspect.CPU_TYPE_ARM64;
 
-const LC_SYMTAB: u32 = 0x02;
-const LC_SEGMENT_64: u32 = 0x19;
+const LC_SYMTAB = binary_inspect.LC_SYMTAB;
+const LC_SEGMENT_64 = binary_inspect.LC_SEGMENT_64;
 
 const S_ATTR_PURE_INSTRUCTIONS: u32 = 0x80000000;
 const S_ATTR_SOME_INSTRUCTIONS: u32 = 0x00000400;
@@ -343,11 +344,11 @@ const N_TYPE: u8 = 0x0E;
 const N_EXT: u8 = 0x01;
 const N_SECT: u8 = 0x0E;
 
-const ELF_MAGIC = "\x7fELF";
-const ELFCLASS64: u8 = 2;
-const ELFDATA2LSB: u8 = 1;
-const EM_X86_64: u16 = 62;
-const EM_AARCH64: u16 = 183;
+const ELF_MAGIC = binary_inspect.ELF_MAGIC;
+const ELFCLASS64 = binary_inspect.ELFCLASS64;
+const ELFDATA2LSB = binary_inspect.ELFDATA2LSB;
+const EM_X86_64 = binary_inspect.EM_X86_64;
+const EM_AARCH64 = binary_inspect.EM_AARCH64;
 const SHT_SYMTAB: u32 = 2;
 const SHT_STRTAB: u32 = 3;
 const SHT_DYNSYM: u32 = 11;
@@ -383,12 +384,6 @@ fn readU32Be(bytes: []const u8, off: usize) InspectError!u32 {
     const end = std.math.add(usize, off, 4) catch return error.InvalidBinary;
     if (end > bytes.len) return error.InvalidBinary;
     return std.mem.readInt(u32, bytes[off..end][0..4], .big);
-}
-
-fn readU64Be(bytes: []const u8, off: usize) InspectError!u64 {
-    const end = std.math.add(usize, off, 8) catch return error.InvalidBinary;
-    if (end > bytes.len) return error.InvalidBinary;
-    return std.mem.readInt(u64, bytes[off..end][0..8], .big);
 }
 
 fn machoArchName(cputype: u32) []const u8 {
@@ -452,14 +447,8 @@ fn readCStringAt(strtab: []const u8, off: usize) ?[]const u8 {
 }
 
 fn parseMachO64(a: Allocator, bytes: []const u8) InspectError!BinaryInfo {
-    if (bytes.len < 32) return error.InvalidBinary;
-    const magic = try readU32Le(bytes, 0);
-    if (magic != MH_MAGIC_64) return error.InvalidBinary;
-    const cputype = try readU32Le(bytes, 4);
-    const ncmds = try readU32Le(bytes, 16);
-    const sizeofcmds = try readU32Le(bytes, 20);
-    const cmds_end = std.math.add(usize, 32, sizeofcmds) catch return error.InvalidBinary;
-    if (cmds_end > bytes.len) return error.InvalidBinary;
+    const hdr = binary_inspect.parseMacho64Header(bytes, bytes.len) catch return error.InvalidBinary;
+    if (hdr.endian != .little) return error.InvalidBinary;
 
     var section_kinds: std.ArrayListUnmanaged(SymbolKind) = .empty;
     defer section_kinds.deinit(a);
@@ -470,17 +459,13 @@ fn parseMachO64(a: Allocator, bytes: []const u8) InspectError!BinaryInfo {
     var strsize: u32 = 0;
     var has_symtab = false;
 
-    var off: usize = 32;
-    var cmd_i: u32 = 0;
-    while (cmd_i < ncmds) : (cmd_i += 1) {
-        if (off + 8 > cmds_end) return error.InvalidBinary;
-        const cmd = try readU32Le(bytes, off);
-        const cmdsize = try readU32Le(bytes, off + 4);
-        if (cmdsize < 8) return error.InvalidBinary;
-        const next_off = std.math.add(usize, off, cmdsize) catch return error.InvalidBinary;
-        if (next_off > cmds_end) return error.InvalidBinary;
+    var iter = binary_inspect.MachoLoadCmdIter.init(bytes, hdr) catch return error.InvalidBinary;
+    while (iter.next() catch return error.InvalidBinary) |lc| {
+        const off = lc.offset;
+        const cmdsize = lc.size;
+        const next_off = off + cmdsize;
 
-        if (cmd == LC_SEGMENT_64) {
+        if (lc.cmd == LC_SEGMENT_64) {
             if (cmdsize < 72) return error.InvalidBinary;
             const nsects = try readU32Le(bytes, off + 64);
             const sects_bytes = std.math.mul(usize, nsects, 80) catch return error.InvalidBinary;
@@ -496,7 +481,7 @@ fn parseMachO64(a: Allocator, bytes: []const u8) InspectError!BinaryInfo {
                     std.mem.eql(u8, sectname, "__text");
                 try section_kinds.append(a, if (is_code) .function else .data);
             }
-        } else if (cmd == LC_SYMTAB) {
+        } else if (lc.cmd == LC_SYMTAB) {
             if (cmdsize < 24) return error.InvalidBinary;
             symoff = try readU32Le(bytes, off + 8);
             nsyms = try readU32Le(bytes, off + 12);
@@ -504,12 +489,11 @@ fn parseMachO64(a: Allocator, bytes: []const u8) InspectError!BinaryInfo {
             strsize = try readU32Le(bytes, off + 20);
             has_symtab = true;
         }
-        off = next_off;
     }
 
     var info: BinaryInfo = .{
         .format = .macho64,
-        .arch = machoArchName(cputype),
+        .arch = machoArchName(hdr.cputype),
     };
     errdefer info.deinit(a);
 
@@ -557,10 +541,12 @@ fn parseMachO64(a: Allocator, bytes: []const u8) InspectError!BinaryInfo {
     return info;
 }
 
-fn parseMachOFat(a: Allocator, bytes: []const u8, is_64: bool) InspectError!BinaryInfo {
-    if (bytes.len < 8) return error.InvalidBinary;
-    const nfat = try readU32Be(bytes, 4);
-    if (nfat == 0 or nfat > 64) return error.InvalidBinary;
+fn parseMachOFat(a: Allocator, bytes: []const u8, _: bool) InspectError!BinaryInfo {
+    const slices = binary_inspect.decodeFatTableAlloc(a, .{ .bytes = bytes }, 64) catch |err| return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => error.InvalidBinary,
+    };
+    defer a.free(slices);
 
     const preferred_cpu: u32 = switch (builtin.cpu.arch) {
         .aarch64 => CPU_TYPE_ARM64,
@@ -568,28 +554,14 @@ fn parseMachOFat(a: Allocator, bytes: []const u8, is_64: bool) InspectError!Bina
         else => 0,
     };
 
-    const entry_size: usize = if (is_64) 32 else 20;
-    const table_bytes = std.math.mul(usize, nfat, entry_size) catch return error.InvalidBinary;
-    const table_end = std.math.add(usize, 8, table_bytes) catch return error.InvalidBinary;
-    if (table_end > bytes.len) {
-        return error.InvalidBinary;
-    }
-
     var fallback_slice: ?[]const u8 = null;
-    var i: u32 = 0;
-    while (i < nfat) : (i += 1) {
-        const off = 8 + @as(usize, i) * entry_size;
-        const cputype = try readU32Be(bytes, off);
-        const slice_off_u64: u64 = if (is_64) try readU64Be(bytes, off + 8) else try readU32Be(bytes, off + 8);
-        const slice_len_u64: u64 = if (is_64) try readU64Be(bytes, off + 16) else try readU32Be(bytes, off + 12);
-        const slice_off: usize = std.math.cast(usize, slice_off_u64) orelse return error.InvalidBinary;
-        const slice_len: usize = std.math.cast(usize, slice_len_u64) orelse return error.InvalidBinary;
-        const slice_end = std.math.add(usize, slice_off, slice_len) catch return error.InvalidBinary;
-        if (slice_end > bytes.len or slice_len < 32) return error.InvalidBinary;
-
-        const slice = bytes[slice_off..slice_end];
+    for (slices) |sl| {
+        const slice_off: usize = std.math.cast(usize, sl.offset) orelse return error.InvalidBinary;
+        const slice_len: usize = std.math.cast(usize, sl.size) orelse return error.InvalidBinary;
+        if (slice_len < 32) return error.InvalidBinary;
+        const slice = bytes[slice_off .. slice_off + slice_len];
         if ((try readU32Le(slice, 0)) != MH_MAGIC_64) continue;
-        if (cputype == preferred_cpu) return parseMachO64(a, slice);
+        if (sl.cputype == preferred_cpu) return parseMachO64(a, slice);
         if (fallback_slice == null) fallback_slice = slice;
     }
 

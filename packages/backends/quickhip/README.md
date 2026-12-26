@@ -6,7 +6,9 @@ quickhip is a placeholder for an AMD backend that uses HIP, the GPU interface of
 
 Do not use it to run a model. It is only useful to a contributor who wants to write this backend. It builds, loads as a plugin and returns an error when a program opens the GPU.
 
-`qpk` does not accept `backend:hip`.
+## Install with qpk
+
+`qpk` does not accept `backend:hip`. [Build it](#build-and-load-it) from the repository.
 
 ## Build and load it
 

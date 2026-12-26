@@ -83,7 +83,7 @@ pub const rows = [_]Row{
                 .remover = "none: test harness mock",
             },
             .{
-                .site = .{ .path = "src/residency_hold_tests.zig", .decl = "FakeBackend.vt_with_handler" },
+                .site = .{ .path = "packages/qs_test_support/src/fake_backend.zig", .decl = "FakeBackend.vt_with_handler" },
                 .name = "bufferWrapHostNoCopy",
                 .count = 1,
                 .reason = "headless test mock VTable wiring",
@@ -142,14 +142,14 @@ pub const rows = [_]Row{
                 .remover = "none: test harness mock",
             },
             .{
-                .site = .{ .path = "src/residency_hold_tests.zig", .decl = "FakeBackend.bufferAlloc" },
+                .site = .{ .path = "packages/qs_test_support/src/fake_backend.zig", .decl = "FakeBackend.bufferAlloc" },
                 .name = "bufferAlloc",
                 .count = 1,
                 .reason = "headless test mock VTable definition",
                 .remover = "none: test harness mock",
             },
             .{
-                .site = .{ .path = "src/residency_hold_tests.zig", .decl = "FakeBackend.vt_with_handler" },
+                .site = .{ .path = "packages/qs_test_support/src/fake_backend.zig", .decl = "FakeBackend.vt_with_handler" },
                 .name = "bufferAlloc",
                 .count = 2,
                 .reason = "headless test mock VTable wiring",

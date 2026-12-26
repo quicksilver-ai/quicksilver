@@ -5,6 +5,7 @@
 const std = @import("std");
 const types = @import("quicksilver").types;
 const device = @import("quicksilver").device;
+const precompiled_catalog = @import("quicksilver").precompiled_catalog;
 const encoder = @import("quicksilver").encoder;
 const op_contract = @import("op_contract");
 
@@ -24,7 +25,6 @@ pub const Mode = enum {
     mxfp8,
     mxfp4,
     nvfp4,
-
     pub fn parse(name: []const u8) ?Mode {
         if (std.mem.eql(u8, name, "mxfp8")) return .mxfp8;
         if (std.mem.eql(u8, name, "mxfp4")) return .mxfp4;
@@ -71,7 +71,7 @@ fn fpDequantBundle(fn_name_z: [:0]const u8) KernelBundle {
 }
 
 fn getFpDequantPso(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8) Error!Pipeline {
-    return cache.getOrCompileBundle(dev, fpDequantBundle(fn_name_z));
+    return precompiled_catalog.compileUnitBundle(cache, dev, fpDequantBundle(fn_name_z));
 }
 
 fn fpQuantBundle(fn_name_z: [:0]const u8) KernelBundle {
@@ -83,7 +83,7 @@ fn fpQuantBundle(fn_name_z: [:0]const u8) KernelBundle {
 }
 
 fn getFpQuantPso(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8) Error!Pipeline {
-    return cache.getOrCompileBundle(dev, fpQuantBundle(fn_name_z));
+    return precompiled_catalog.compileUnitBundle(cache, dev, fpQuantBundle(fn_name_z));
 }
 
 /// Stage 1 decision function matching Stock MLX 0.33.0 `get_quantize_kernel_dims`

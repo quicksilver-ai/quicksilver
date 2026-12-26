@@ -23,6 +23,7 @@ const device = @import("device.zig");
 const encoder = @import("encoder.zig");
 const ops = @import("ops.zig");
 const metal_units = @import("metal_units");
+const precompiled_catalog = @import("precompiled_catalog.zig");
 
 const Error = types.Error;
 const Tensor = types.Tensor;
@@ -61,7 +62,6 @@ pub const StockSdpaChoice = enum(u8) {
     full_steel = 6,
     full_blocked_d512 = 7,
     full_nax_pad96 = 8,
-
     pub fn unavailableMessage(self: StockSdpaChoice) []const u8 {
         return switch (self) {
             .unfused => "MLX chose unfused, not available",
@@ -942,7 +942,6 @@ pub const ScratchSpec = struct {
     dims: [5]i32,
     ndim: usize,
     dtype: types.DType,
-
     pub fn shape(self: *const ScratchSpec) []const i32 {
         return self.dims[0..self.ndim];
     }
@@ -1045,7 +1044,7 @@ fn getUnitPso(
     fc: *const device.FnConstants,
 ) Error!Pipeline {
     const mm = types.resolvePrimaryMode(caller, metal_units.primaryMode(unit_id));
-    return cache.getOrCompileStaticFc(dev, .msl, metal_units.get(unit_id).source, fn_name_z, mm, fc);
+    return precompiled_catalog.compileUnitFc(cache, dev, .msl, metal_units.get(unit_id).source, fn_name_z, mm, fc);
 }
 
 fn vector1PassName(dt: types.DType, D: u32, V_D: u32) Error![:0]const u8 {

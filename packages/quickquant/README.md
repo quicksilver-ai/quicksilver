@@ -11,6 +11,10 @@ Read the limits first if you want a file that another program loads:
 - A GGUF file from `qquant` contains the weights but no tokenizer and no model settings.
 - In a Safetensors file from `qquant`, a quantized matrix is stored as raw bytes. Only a program that knows the format can read it. With `--plan`, the file names the plan, but not the format of each matrix.
 
+## Install with qpk
+
+`qpk` cannot install this package yet: its `quickpack.yaml` asks for versions of other packages, and none are published ([#1784](https://github.com/quicksilver-ai/quicksilver/issues/1784)). Use a copy of the repository, as this page shows.
+
 ## Use it from Zig
 
 quickquant has no `build.zig.zon`, so depend on the whole repository. The [package overview](../README.md#use-a-package-that-has-no-buildzigzon) shows how. The module name is `quickquant`.

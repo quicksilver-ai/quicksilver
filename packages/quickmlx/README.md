@@ -10,6 +10,10 @@ quickmlx has most of the functions of `mlx-c`, but not all. [MLX-COVERAGE.tsv](.
 
 To write a new model in Zig, use [quickllm](../quickllm/README.md). See the [two routes for an engine](../../docs/ENGINE-WORKFLOWS.md).
 
+## Install with qpk
+
+`qpk` cannot install this package yet: its `quickpack.yaml` asks for versions of other packages, and none are published ([#1784](https://github.com/quicksilver-ai/quicksilver/issues/1784)). Use a copy of the repository, as this page shows.
+
 ## Use it from Zig
 
 quickmlx has no `build.zig.zon`, so depend on the whole repository. The [package overview](../README.md#use-a-package-that-has-no-buildzigzon) shows how. Import the module `quickmlx`, and `quicksilver` for the types of the runtime.

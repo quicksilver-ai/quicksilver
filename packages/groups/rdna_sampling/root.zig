@@ -660,3 +660,10 @@ test "rdna_sampling: qsaSampTopkRef matches naive sort oracle across ties, +/-0,
         }
     }
 }
+
+test "rdna_sampling: gfx1201 kernel loads workgroup_id_x from ttmp9 and uses symbolic s_wait_alu" {
+    try std.testing.expect(std.mem.indexOf(u8, QSA_SAMP_TOPK_GFX1201_ASM, ".amdhsa_system_sgpr_workgroup_id_x 1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, QSA_SAMP_TOPK_GFX1201_ASM, "ttmp9") != null);
+    try std.testing.expect(std.mem.indexOf(u8, QSA_SAMP_TOPK_GFX1201_ASM, "s_wait_alu 0x") == null);
+    try std.testing.expect(std.mem.indexOf(u8, QSA_SAMP_TOPK_GFX1201_ASM, "s_wait_alu      0x") == null);
+}

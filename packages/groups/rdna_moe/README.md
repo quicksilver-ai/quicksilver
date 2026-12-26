@@ -10,6 +10,10 @@ Use it to study or to test the kernels. The runtime of Quicksilver cannot run th
 
 The group has no public Zig module. Only its own tests import it.
 
+## Install with qpk
+
+`qpk` cannot install this package yet: its `quickpack.yaml` asks for versions of other packages, and none are published ([#1784](https://github.com/quicksilver-ai/quicksilver/issues/1784)). Use a copy of the repository. The [kernel groups page](../README.md) shows how to run a kernel.
+
 ## Kernels
 
 Each kernel has two source files: one in [kernels/gfx1151/](kernels/gfx1151/) for `gfx1151` (Strix Halo), and one in [kernels/gfx1201/](kernels/gfx1201/) for `gfx1201` (RDNA 4).

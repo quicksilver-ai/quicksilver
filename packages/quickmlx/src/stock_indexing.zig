@@ -63,7 +63,6 @@ fn recordJitTail(kernel_name: []const u8) void {
 pub const KernelName = struct {
     buf: [96]u8 = @splat(0),
     len: usize = 0,
-
     pub fn slice(self: *const KernelName) []const u8 {
         return self.buf[0..self.len];
     }
@@ -118,7 +117,6 @@ pub const ArrayMeta = struct {
     data_size: u64,
     dtype: ext.DType,
     row_contiguous: bool,
-
     pub fn fromTensor(t: ext.Tensor, data_size: u64) ArrayMeta {
         var shape: [MAX_DIMS]i32 = @splat(0);
         var strides: [MAX_DIMS]i64 = @splat(0);
@@ -150,7 +148,6 @@ pub const ScatterOp = enum {
     prod,
     max,
     min,
-
     pub fn opName(self: ScatterOp) []const u8 {
         return switch (self) {
             .none => "none",
@@ -1393,7 +1390,7 @@ pub fn encodeGather(
     }
 
     const unit_id = plan.backing.precompiled;
-    const pso = try ctx.pipelines.getOrCompileStatic(
+    const pso = try root.precompiled_catalog.compileUnit(&ctx.pipelines,
         ctx.dev,
         .msl,
         metal_units.get(unit_id).source,
@@ -1492,7 +1489,7 @@ pub fn encodeGatherAxis(
         return bindAndLaunchGatherAxisWithTicket(enc, jit_ticket, pso, src_t, idx_t, out_t, src_meta, idx_meta, plan);
     }
 
-    const pso = try ctx.pipelines.getOrCompileStatic(
+    const pso = try root.precompiled_catalog.compileUnit(&ctx.pipelines,
         ctx.dev,
         .msl,
         metal_units.get(plan.backing.precompiled).source,
@@ -1605,7 +1602,7 @@ pub fn encodeScatterAxis(
         return bindAndLaunchScatterAxisWithTicket(enc, jit_ticket, pso, upd_t, idx_t, out_t, upd_meta, idx_meta, out_axis_size, plan);
     }
 
-    const pso = try ctx.pipelines.getOrCompileStatic(
+    const pso = try root.precompiled_catalog.compileUnit(&ctx.pipelines,
         ctx.dev,
         .msl,
         metal_units.get(plan.backing.precompiled).source,
@@ -1743,7 +1740,7 @@ pub fn encodeScatter(
         return bindAndLaunchScatterWithTicket(enc, jit_ticket, pso, upd_t, idx_tensors, out_t, upd_meta, out_meta, idx_metas, axes, plan);
     }
 
-    const pso = try ctx.pipelines.getOrCompileStatic(
+    const pso = try root.precompiled_catalog.compileUnit(&ctx.pipelines,
         ctx.dev,
         .msl,
         metal_units.get(plan.backing.precompiled).source,
@@ -1783,7 +1780,7 @@ pub fn encodeMaskedScatter(
     src_meta: ArrayMeta,
     plan: *const MaskedScatterPlan,
 ) ext.Error!void {
-    const pso = try ctx.pipelines.getOrCompileStatic(
+    const pso = try root.precompiled_catalog.compileUnit(&ctx.pipelines,
         ctx.dev,
         .msl,
         metal_units.get(plan.unit).source,
@@ -1865,7 +1862,7 @@ pub fn encodeSliceUpdateOp(
         const pso = try ctx.pipelines.getOrCompileLang(ctx.dev, .msl, src_msl, plan.kernel_name.sliceZ(), .mlx_stock);
         return bindAndLaunchSliceUpdateOp(enc, jit_ticket, pso, upd_t, out_t, out_offset, plan);
     }
-    const pso = try ctx.pipelines.getOrCompileStatic(
+    const pso = try root.precompiled_catalog.compileUnit(&ctx.pipelines,
         ctx.dev,
         .msl,
         metal_units.get(plan.backing.precompiled).source,

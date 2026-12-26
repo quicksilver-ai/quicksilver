@@ -41,7 +41,6 @@ pub const CopyPlan = struct {
     collapsed: stock_binary.CollapsedBinary = .{},
     fn_buf: [64]u8 = @splat(0),
     fn_len: u8 = 0,
-
     pub fn fnNameZ(self: *const CopyPlan) [:0]const u8 {
         return self.fn_buf[0..self.fn_len :0];
     }
@@ -206,7 +205,6 @@ const StockCopyRoute = enum {
     int,
     uint,
     int64,
-
     fn of(plan: *const CopyPlan) StockCopyRoute {
         if (plan.large) return .int64;
         return switch (plan.ctype) {
@@ -405,7 +403,7 @@ fn dispatchCopyAuthorized(
     dynamic_o_off: ?ext.Tensor,
     ticket: anytype,
 ) ext.Error!void {
-    const pso = try ctx.pipelines.getOrCompileStaticFc(
+    const pso = try root.precompiled_catalog.compileUnitFc(&ctx.pipelines,
         ctx.dev,
         .msl,
         metal_units.get(.kg_ops_mlx_copy).source,

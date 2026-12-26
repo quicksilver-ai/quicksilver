@@ -6,6 +6,10 @@ This group holds five Query-Sparse Attention (QSA) kernels for AMD GPUs (`gfx115
 
 These kernels are not wired into the Quicksilver runtime yet, and none of them have been verified on AMD hardware yet ([PROVENANCE.tsv](PROVENANCE.tsv)). The `hip` and `rdna4` endpoints in [quickpack.yaml](quickpack.yaml) are labels only.
 
+## Install with qpk
+
+`qpk` cannot install this package yet: its `quickpack.yaml` asks for versions of other packages, and none are published ([#1784](https://github.com/quicksilver-ai/quicksilver/issues/1784)). Use a copy of the repository. The [kernel groups page](../README.md) shows how to run a kernel.
+
 ## Kernels
 
 | Entry | Chips | LDS (`gfx1151`) | Kernarg | Wave | What it does |

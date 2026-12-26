@@ -16,6 +16,10 @@ The [group overview](../README.md#run-a-kernel-through-the-runtime) shows how to
 
 To read the source, import the module `quickgroup_llm`. The overview has a [complete program](../README.md#read-the-source-of-a-kernel).
 
+## Install with qpk
+
+`qpk` cannot install this package yet: its `quickpack.yaml` asks for versions of other packages, and none are published ([#1784](https://github.com/quicksilver-ai/quicksilver/issues/1784)). Use a copy of the repository. The [kernel groups page](../README.md) shows how to run a kernel.
+
 ## Kernels
 
 There are three kernel source files. Each has a page with the shapes, the parameters and the limits:

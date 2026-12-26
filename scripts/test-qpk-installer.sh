@@ -7,6 +7,22 @@ cd "$(dirname "$0")/.."
 # shellcheck source=scripts/ci/test-lib.sh
 source "$PWD/scripts/ci/test-lib.sh"
 
+make_stamped_installer() {
+  local out_path="$1"
+  local pub_sha="$2"
+  qs_run_python_block python3 - "$PWD/scripts/install-qpk.sh" "$out_path" "$pub_sha" <<'PY'
+import os, re, sys
+from pathlib import Path
+src = Path(sys.argv[1]).read_text(encoding='utf-8')
+dst = Path(sys.argv[2])
+sha = sys.argv[3]
+out, n = re.subn(r"(?m)^pinned_key_sha256 = '[0-9a-f]{64}'$", f"pinned_key_sha256 = '{sha}'", src, count=1)
+assert n == 1, 'failed to patch pinned_key_sha256'
+dst.write_text(out, encoding='utf-8')
+os.chmod(dst, 0o755)
+PY
+}
+
 run_from_source_rehearsal() {
   local work_dir="$1"
   local rel_dir="$2"
@@ -30,8 +46,21 @@ run_from_source_rehearsal() {
     openssl dgst -sha256 -verify release.pem -signature SHA256SUMS.sig SHA256SUMS >/dev/null
     shasum -a 256 -c SHA256SUMS >/dev/null
   )
-  QPK_INSTALL_DIR="$install_dir" QPK_RELEASE_KEY="$pub_key" QPK_RELEASE_KEY_SHA256="$pub_sha" \
-    scripts/install-qpk.sh --release-dir "$rel_dir" --version "$ver" --from-source
+  # Unmodified scripts/install-qpk.sh MUST refuse the ephemeral key (even with QPK_RELEASE_KEY_SHA256).
+  if env -u QPK_RELEASE_KEY_SHA256 QPK_INSTALL_DIR="$install_dir" QPK_RELEASE_KEY="$pub_key" \
+      scripts/install-qpk.sh --release-dir "$rel_dir" --version "$ver" --from-source >/dev/null 2>&1; then
+    echo "unexpected success: unmodified install-qpk.sh accepted ephemeral key" >&2
+    exit 1
+  fi
+  if QPK_INSTALL_DIR="$install_dir" QPK_RELEASE_KEY="$pub_key" QPK_RELEASE_KEY_SHA256="$pub_sha" \
+      scripts/install-qpk.sh --release-dir "$rel_dir" --version "$ver" --from-source >/dev/null 2>&1; then
+    echo "unexpected success: unmodified install-qpk.sh accepted QPK_RELEASE_KEY_SHA256 override" >&2
+    exit 1
+  fi
+  local stamped_inst="$work_dir/install-qpk-from-source-test.sh"
+  make_stamped_installer "$stamped_inst" "$pub_sha"
+  env -u QPK_RELEASE_KEY_SHA256 QPK_INSTALL_DIR="$install_dir" QPK_RELEASE_KEY="$pub_key" \
+    "$stamped_inst" --release-dir "$rel_dir" --version "$ver" --from-source
   local qpk_out dev_out
   qpk_out="$("$install_dir/qpk" --version 2>&1)"
   dev_out="$("$install_dir/quickdevice" --version 2>&1)"
@@ -96,8 +125,10 @@ openssl rsa -in "$work/private.pem" -pubout -out "$work/raw-public.pem"
 openssl pkey -pubin -in "$work/raw-public.pem" -outform PEM -out "$QPK_RELEASE_KEY"
 cp scripts/install-qpk.sh "$release/install-qpk.sh"
 cp "$QPK_RELEASE_KEY" "$release/release.pem"
-export QPK_RELEASE_KEY_SHA256
-QPK_RELEASE_KEY_SHA256=$(openssl pkey -pubin -in "$QPK_RELEASE_KEY" -outform DER | shasum -a 256 | awk '{print $1}')
+TEST_KEY_SHA256=$(openssl pkey -pubin -in "$QPK_RELEASE_KEY" -outform DER | shasum -a 256 | awk '{print $1}')
+TEST_INSTALLER="$work/install-qpk-test.sh"
+make_stamped_installer "$TEST_INSTALLER" "$TEST_KEY_SHA256"
+unset QPK_RELEASE_KEY_SHA256 || true
 sign_release() (
   cd "$release"
   shasum -a 256 -- *.tar.gz provenance.json install-qpk.sh release.pem > SHA256SUMS
@@ -106,7 +137,7 @@ sign_release() (
   shasum -a 256 -c SHA256SUMS >/dev/null
 )
 install_staged() {
-  scripts/install-qpk.sh --release-dir "$release" --version "$version" "$@"
+  "$TEST_INSTALLER" --release-dir "$release" --version "$version" "$@"
 }
 check_tool_versions() {
   local dir="$1" qpk_out dev_out
@@ -141,16 +172,29 @@ printf bad > "$release/SHA256SUMS.sig"
 expect_failure
 sign_release
 case_name=unpinned-throwaway-key
-if (unset QPK_RELEASE_KEY_SHA256; install_staged); then
+if env -u QPK_RELEASE_KEY_SHA256 scripts/install-qpk.sh --release-dir "$release" --version "$version"; then
+  echo "unexpected success: $case_name" >&2; exit 1
+fi
+for tool in qpk quickdevice; do cmp "$work/$tool" "$QPK_INSTALL_DIR/$tool"; done
+case_name=override-env-refused-with-release-dir
+if QPK_RELEASE_KEY_SHA256="$TEST_KEY_SHA256" scripts/install-qpk.sh --release-dir "$release" --version "$version"; then
+  echo "unexpected success: $case_name" >&2; exit 1
+fi
+for tool in qpk quickdevice; do cmp "$work/$tool" "$QPK_INSTALL_DIR/$tool"; done
+case_name=override-env-refused-even-on-stamped-installer
+if QPK_RELEASE_KEY_SHA256="$TEST_KEY_SHA256" install_staged; then
   echo "unexpected success: $case_name" >&2; exit 1
 fi
 for tool in qpk quickdevice; do cmp "$work/$tool" "$QPK_INSTALL_DIR/$tool"; done
 case_name=mismatched-key-fingerprint
-QPK_RELEASE_KEY_SHA256=0000000000000000000000000000000000000000000000000000000000000000 expect_failure
-case_name=malformed-key-fingerprint
-QPK_RELEASE_KEY_SHA256=not-a-sha256 expect_failure
+BAD_PIN_INSTALLER="$work/install-qpk-bad-pin.sh"
+make_stamped_installer "$BAD_PIN_INSTALLER" "0000000000000000000000000000000000000000000000000000000000000000"
+if "$BAD_PIN_INSTALLER" --release-dir "$release" --version "$version"; then
+  echo "unexpected success: $case_name" >&2; exit 1
+fi
+for tool in qpk quickdevice; do cmp "$work/$tool" "$QPK_INSTALL_DIR/$tool"; done
 case_name=override-without-release-dir
-if scripts/install-qpk.sh --version "$version"; then
+if QPK_RELEASE_KEY_SHA256="$TEST_KEY_SHA256" scripts/install-qpk.sh --version "$version"; then
   echo "unexpected success: $case_name" >&2; exit 1
 fi
 for tool in qpk quickdevice; do cmp "$work/$tool" "$QPK_INSTALL_DIR/$tool"; done
@@ -203,7 +247,7 @@ case_name=malformed-provenance-commit
 printf '{"repository":"quicksilver-ai/quicksilver","tag":"qpk-v%s","commit":"main","zig":"0.17.1","quickdevice":"%s"}\n' "$version" "$device" > "$release/provenance.json"
 sign_release
 expect_failure --from-source
-run_from_source_rehearsal "$work" "$release" "$version" "$device" "$QPK_INSTALL_DIR" "$work/private.pem" "$QPK_RELEASE_KEY" "$QPK_RELEASE_KEY_SHA256" "$commit"
+run_from_source_rehearsal "$work" "$release" "$version" "$device" "$QPK_INSTALL_DIR" "$work/private.pem" "$QPK_RELEASE_KEY" "$TEST_KEY_SHA256" "$commit"
 
 # Restore the valid binary archive (unsafe-archive test above replaced it) before crash tests.
 cp "zig-out/packages/$name" "$release/$name"
@@ -329,10 +373,9 @@ expected_fish_line="source \"\$HOME/.local/bin/env.fish\""
 pipe_home="$work/pipe-home"
 mkdir -p "$pipe_home"
 pipe_out=$(
-  env -u QPK_INSTALL_DIR -u QPK_RELEASE_KEY -u ZDOTDIR -u XDG_CONFIG_HOME -u QPK_NO_MODIFY_PATH \
+  env -u QPK_INSTALL_DIR -u QPK_RELEASE_KEY -u QPK_RELEASE_KEY_SHA256 -u ZDOTDIR -u XDG_CONFIG_HOME -u QPK_NO_MODIFY_PATH \
     HOME="$pipe_home" SHELL="/bin/sh" PATH="/usr/bin:/bin" \
-    QPK_RELEASE_KEY_SHA256="$QPK_RELEASE_KEY_SHA256" \
-    sh -s -- --release-dir "$release" < scripts/install-qpk.sh
+    sh -s -- --release-dir "$release" < "$TEST_INSTALLER"
 )
 grep -Fq "Installed qpk $version and quickdevice in $pipe_home/.local/bin" <<< "$pipe_out"
 grep -Fq "$expected_posix_line" <<< "$pipe_out"
@@ -352,9 +395,8 @@ bad_home="$work/bad-pem-home"
 mkdir -p "$bad_home"
 bad_pem_rc=0
 bad_pem_err=$(
-  env -u QPK_INSTALL_DIR -u QPK_RELEASE_KEY HOME="$bad_home" SHELL="/bin/sh" PATH="/usr/bin:/bin" \
-    QPK_RELEASE_KEY_SHA256="$QPK_RELEASE_KEY_SHA256" \
-    sh -s -- --release-dir "$bad_pem_dir" < scripts/install-qpk.sh 2>&1
+  env -u QPK_INSTALL_DIR -u QPK_RELEASE_KEY -u QPK_RELEASE_KEY_SHA256 HOME="$bad_home" SHELL="/bin/sh" PATH="/usr/bin:/bin" \
+    sh -s -- --release-dir "$bad_pem_dir" < "$TEST_INSTALLER" 2>&1
 ) || bad_pem_rc=$?
 if [[ "$bad_pem_rc" -eq 0 ]]; then
   echo "unexpected success: tampered release.pem without QPK_RELEASE_KEY" >&2
@@ -397,10 +439,10 @@ PY
 paged_home="$work/paged-home"
 mkdir -p "$paged_home"
 paged_out=$(
-  env -u QPK_INSTALL_DIR -u QPK_RELEASE_KEY -u ZDOTDIR -u XDG_CONFIG_HOME -u QPK_NO_MODIFY_PATH \
+  env -u QPK_INSTALL_DIR -u QPK_RELEASE_KEY -u QPK_RELEASE_KEY_SHA256 -u ZDOTDIR -u XDG_CONFIG_HOME -u QPK_NO_MODIFY_PATH \
     HOME="$paged_home" SHELL="/bin/sh" PATH="/usr/bin:/bin" \
-    QPK_RELEASES_JSON_DIR="$pages_dir" QPK_RELEASE_KEY_SHA256="$QPK_RELEASE_KEY_SHA256" \
-    sh -s -- --release-dir "$release" --no-modify-path < scripts/install-qpk.sh
+    QPK_RELEASES_JSON_DIR="$pages_dir" \
+    sh -s -- --release-dir "$release" --no-modify-path < "$TEST_INSTALLER"
 )
 grep -Fq "Installed qpk $version and quickdevice in $paged_home/.local/bin" <<< "$paged_out"
 check_tool_versions "$paged_home/.local/bin"
@@ -411,9 +453,9 @@ mkdir -p "$foreign_pages"
 printf 'HTTP/1.1 200 OK\r\nLink: <https://evil.example/repos/x/y/releases?page=2>; rel="next"\r\n\r\n[]' > "$foreign_pages/page-1.http"
 foreign_rc=0
 foreign_err=$(
-  env -u QPK_INSTALL_DIR -u QPK_RELEASE_KEY HOME="$paged_home" SHELL="/bin/sh" PATH="/usr/bin:/bin" \
-    QPK_RELEASES_JSON_DIR="$foreign_pages" QPK_RELEASE_KEY_SHA256="$QPK_RELEASE_KEY_SHA256" \
-    sh -s -- --release-dir "$release" --no-modify-path < scripts/install-qpk.sh 2>&1
+  env -u QPK_INSTALL_DIR -u QPK_RELEASE_KEY -u QPK_RELEASE_KEY_SHA256 HOME="$paged_home" SHELL="/bin/sh" PATH="/usr/bin:/bin" \
+    QPK_RELEASES_JSON_DIR="$foreign_pages" \
+    sh -s -- --release-dir "$release" --no-modify-path < "$TEST_INSTALLER" 2>&1
 ) || foreign_rc=$?
 if [[ "$foreign_rc" -eq 0 ]]; then
   echo "unexpected success: foreign-origin Link rel=next accepted" >&2
@@ -427,9 +469,9 @@ mkdir -p "$loop_pages"
 printf 'HTTP/1.1 200 OK\r\nLink: <https://api.github.com/repos/quicksilver-ai/quicksilver/releases?per_page=100&page=2>; rel="next"\r\n\r\n[{"tag_name":"other-v0.1.0","draft":false,"prerelease":false}]' > "$loop_pages/loop.http"
 loop_rc=0
 loop_err=$(
-  env -u QPK_INSTALL_DIR -u QPK_RELEASE_KEY HOME="$paged_home" SHELL="/bin/sh" PATH="/usr/bin:/bin" \
-    QPK_RELEASES_JSON_DIR="$loop_pages" QPK_RELEASE_KEY_SHA256="$QPK_RELEASE_KEY_SHA256" \
-    sh -s -- --release-dir "$release" --no-modify-path < scripts/install-qpk.sh 2>&1
+  env -u QPK_INSTALL_DIR -u QPK_RELEASE_KEY -u QPK_RELEASE_KEY_SHA256 HOME="$paged_home" SHELL="/bin/sh" PATH="/usr/bin:/bin" \
+    QPK_RELEASES_JSON_DIR="$loop_pages" \
+    sh -s -- --release-dir "$release" --no-modify-path < "$TEST_INSTALLER" 2>&1
 ) || loop_rc=$?
 if [[ "$loop_rc" -eq 0 ]]; then
   echo "unexpected success: infinite Link pagination accepted" >&2
@@ -450,9 +492,9 @@ python3 scripts/test_releases_fixture.py "$empty_qpk_pages" "$version"
 rm -f "$empty_qpk_pages/page-2.json"
 none_rc=0
 none_err=$(
-  env -u QPK_INSTALL_DIR -u QPK_RELEASE_KEY HOME="$paged_home" SHELL="/bin/sh" PATH="/usr/bin:/bin" \
-    QPK_RELEASES_JSON_DIR="$empty_qpk_pages" QPK_RELEASE_KEY_SHA256="$QPK_RELEASE_KEY_SHA256" \
-    sh -s -- --release-dir "$release" --no-modify-path < scripts/install-qpk.sh 2>&1
+  env -u QPK_INSTALL_DIR -u QPK_RELEASE_KEY -u QPK_RELEASE_KEY_SHA256 HOME="$paged_home" SHELL="/bin/sh" PATH="/usr/bin:/bin" \
+    QPK_RELEASES_JSON_DIR="$empty_qpk_pages" \
+    sh -s -- --release-dir "$release" --no-modify-path < "$TEST_INSTALLER" 2>&1
 ) || none_rc=$?
 if [[ "$none_rc" -eq 0 ]]; then
   echo "unexpected success: no published qpk-v* release in fixture pages" >&2
@@ -464,10 +506,9 @@ grep -Fq "no published qpk-v* release found" <<< "$none_err"
 if command -v dash >/dev/null 2>&1; then
   dash_home="$work/dash-home"
   mkdir -p "$dash_home"
-  env -u QPK_INSTALL_DIR -u QPK_RELEASE_KEY -u ZDOTDIR -u XDG_CONFIG_HOME -u QPK_NO_MODIFY_PATH \
+  env -u QPK_INSTALL_DIR -u QPK_RELEASE_KEY -u QPK_RELEASE_KEY_SHA256 -u ZDOTDIR -u XDG_CONFIG_HOME -u QPK_NO_MODIFY_PATH \
     HOME="$dash_home" SHELL="/bin/sh" PATH="/usr/bin:/bin" \
-    QPK_RELEASE_KEY_SHA256="$QPK_RELEASE_KEY_SHA256" \
-    dash -s -- --release-dir "$release" < scripts/install-qpk.sh >/dev/null
+    dash -s -- --release-dir "$release" < "$TEST_INSTALLER" >/dev/null
   check_tool_versions "$dash_home/.local/bin"
 fi
 
@@ -477,10 +518,9 @@ fi
 zsh_home="$work/zsh-home"
 mkdir -p "$zsh_home"
 zsh_out1=$(
-  env -u QPK_INSTALL_DIR -u QPK_RELEASE_KEY -u ZDOTDIR -u XDG_CONFIG_HOME -u QPK_NO_MODIFY_PATH \
+  env -u QPK_INSTALL_DIR -u QPK_RELEASE_KEY -u QPK_RELEASE_KEY_SHA256 -u ZDOTDIR -u XDG_CONFIG_HOME -u QPK_NO_MODIFY_PATH \
     HOME="$zsh_home" SHELL="/bin/zsh" PATH="/usr/bin:/bin" \
-    QPK_RELEASE_KEY_SHA256="$QPK_RELEASE_KEY_SHA256" \
-    sh -s -- --release-dir "$release" < scripts/install-qpk.sh
+    sh -s -- --release-dir "$release" < "$TEST_INSTALLER"
 )
 grep -Fq "Updated shell profile: $zsh_home/.zshenv" <<< "$zsh_out1"
 grep -Fq "$expected_posix_line" <<< "$zsh_out1"
@@ -491,10 +531,9 @@ if command -v zsh >/dev/null 2>&1; then
 fi
 # Second run leaves ~/.zshenv unchanged (still 1 line, no "Updated shell profile").
 zsh_out2=$(
-  env -u QPK_INSTALL_DIR -u QPK_RELEASE_KEY -u ZDOTDIR -u XDG_CONFIG_HOME -u QPK_NO_MODIFY_PATH \
+  env -u QPK_INSTALL_DIR -u QPK_RELEASE_KEY -u QPK_RELEASE_KEY_SHA256 -u ZDOTDIR -u XDG_CONFIG_HOME -u QPK_NO_MODIFY_PATH \
     HOME="$zsh_home" SHELL="/bin/zsh" PATH="/usr/bin:/bin" \
-    QPK_RELEASE_KEY_SHA256="$QPK_RELEASE_KEY_SHA256" \
-    sh -s -- --release-dir "$release" < scripts/install-qpk.sh
+    sh -s -- --release-dir "$release" < "$TEST_INSTALLER"
 )
 test "$(grep -Fxc "$expected_posix_line" "$zsh_home/.zshenv")" = 1
 if grep -Fq "Updated shell profile:" <<< "$zsh_out2"; then
@@ -506,10 +545,9 @@ fi
 zdot_home="$work/zdot-home"
 zdot_dir="$work/zdot-cfg"
 mkdir -p "$zdot_home" "$zdot_dir"
-env -u QPK_INSTALL_DIR -u QPK_RELEASE_KEY -u XDG_CONFIG_HOME -u QPK_NO_MODIFY_PATH \
+env -u QPK_INSTALL_DIR -u QPK_RELEASE_KEY -u QPK_RELEASE_KEY_SHA256 -u XDG_CONFIG_HOME -u QPK_NO_MODIFY_PATH \
   HOME="$zdot_home" ZDOTDIR="$zdot_dir" SHELL="/bin/zsh" PATH="/usr/bin:/bin" \
-  QPK_RELEASE_KEY_SHA256="$QPK_RELEASE_KEY_SHA256" \
-  sh -s -- --release-dir "$release" < scripts/install-qpk.sh >/dev/null
+  sh -s -- --release-dir "$release" < "$TEST_INSTALLER" >/dev/null
 grep -Fxq "$expected_posix_line" "$zdot_dir/.zshenv"
 test ! -e "$zdot_home/.zshenv"
 
@@ -517,10 +555,9 @@ test ! -e "$zdot_home/.zshenv"
 bash_home="$work/bash-home"
 mkdir -p "$bash_home"
 printf '# existing bashrc\n' > "$bash_home/.bashrc"
-env -u QPK_INSTALL_DIR -u QPK_RELEASE_KEY -u ZDOTDIR -u XDG_CONFIG_HOME -u QPK_NO_MODIFY_PATH \
+env -u QPK_INSTALL_DIR -u QPK_RELEASE_KEY -u QPK_RELEASE_KEY_SHA256 -u ZDOTDIR -u XDG_CONFIG_HOME -u QPK_NO_MODIFY_PATH \
   HOME="$bash_home" SHELL="/bin/bash" PATH="/usr/bin:/bin" \
-  QPK_RELEASE_KEY_SHA256="$QPK_RELEASE_KEY_SHA256" \
-  sh -s -- --release-dir "$release" < scripts/install-qpk.sh >/dev/null
+  sh -s -- --release-dir "$release" < "$TEST_INSTALLER" >/dev/null
 grep -Fxq "$expected_posix_line" "$bash_home/.profile"
 grep -Fxq "$expected_posix_line" "$bash_home/.bashrc"
 test ! -e "$bash_home/.bash_profile"
@@ -531,10 +568,9 @@ grep -Fq "qpk $version" <<< "$bash_ver"
 fish_home="$work/fish-home"
 mkdir -p "$fish_home"
 fish_out=$(
-  env -u QPK_INSTALL_DIR -u QPK_RELEASE_KEY -u ZDOTDIR -u XDG_CONFIG_HOME -u QPK_NO_MODIFY_PATH \
+  env -u QPK_INSTALL_DIR -u QPK_RELEASE_KEY -u QPK_RELEASE_KEY_SHA256 -u ZDOTDIR -u XDG_CONFIG_HOME -u QPK_NO_MODIFY_PATH \
     HOME="$fish_home" SHELL="/usr/bin/fish" PATH="/usr/bin:/bin" \
-    QPK_RELEASE_KEY_SHA256="$QPK_RELEASE_KEY_SHA256" \
-    sh -s -- --release-dir "$release" < scripts/install-qpk.sh
+    sh -s -- --release-dir "$release" < "$TEST_INSTALLER"
 )
 grep -Fq "$expected_fish_line" <<< "$fish_out"
 grep -Fxq "$expected_fish_line" "$fish_home/.config/fish/conf.d/qpk.fish"
@@ -544,10 +580,9 @@ grep -Fq "set -gx PATH" "$fish_home/.local/bin/env.fish"
 inpath_home="$work/inpath-home"
 mkdir -p "$inpath_home/.local/bin"
 inpath_out=$(
-  env -u QPK_INSTALL_DIR -u QPK_RELEASE_KEY -u ZDOTDIR -u XDG_CONFIG_HOME -u QPK_NO_MODIFY_PATH \
+  env -u QPK_INSTALL_DIR -u QPK_RELEASE_KEY -u QPK_RELEASE_KEY_SHA256 -u ZDOTDIR -u XDG_CONFIG_HOME -u QPK_NO_MODIFY_PATH \
     HOME="$inpath_home" SHELL="/bin/zsh" PATH="$inpath_home/.local/bin:/usr/bin:/bin" \
-    QPK_RELEASE_KEY_SHA256="$QPK_RELEASE_KEY_SHA256" \
-    sh -s -- --release-dir "$release" < scripts/install-qpk.sh
+    sh -s -- --release-dir "$release" < "$TEST_INSTALLER"
 )
 test ! -e "$inpath_home/.zshenv"
 if grep -Fq "Updated shell profile:" <<< "$inpath_out"; then
@@ -558,18 +593,17 @@ fi
 # 6f. --no-modify-path and QPK_NO_MODIFY_PATH=1 leave start files untouched.
 nomod_home="$work/nomod-home"
 mkdir -p "$nomod_home"
-env -u QPK_INSTALL_DIR -u QPK_RELEASE_KEY -u ZDOTDIR -u XDG_CONFIG_HOME -u QPK_NO_MODIFY_PATH \
+env -u QPK_INSTALL_DIR -u QPK_RELEASE_KEY -u QPK_RELEASE_KEY_SHA256 -u ZDOTDIR -u XDG_CONFIG_HOME -u QPK_NO_MODIFY_PATH \
   HOME="$nomod_home" SHELL="/bin/zsh" PATH="/usr/bin:/bin" \
-  QPK_RELEASE_KEY_SHA256="$QPK_RELEASE_KEY_SHA256" \
-  sh -s -- --release-dir "$release" --no-modify-path < scripts/install-qpk.sh >/dev/null
+  sh -s -- --release-dir "$release" --no-modify-path < "$TEST_INSTALLER" >/dev/null
 test ! -e "$nomod_home/.zshenv"
 
 nomod_env_home="$work/nomod-env-home"
 mkdir -p "$nomod_env_home"
-env -u QPK_INSTALL_DIR -u QPK_RELEASE_KEY -u ZDOTDIR -u XDG_CONFIG_HOME \
+env -u QPK_INSTALL_DIR -u QPK_RELEASE_KEY -u QPK_RELEASE_KEY_SHA256 -u ZDOTDIR -u XDG_CONFIG_HOME \
   HOME="$nomod_env_home" SHELL="/bin/zsh" PATH="/usr/bin:/bin" \
-  QPK_NO_MODIFY_PATH=1 QPK_RELEASE_KEY_SHA256="$QPK_RELEASE_KEY_SHA256" \
-  sh -s -- --release-dir "$release" < scripts/install-qpk.sh >/dev/null
+  QPK_NO_MODIFY_PATH=1 \
+  sh -s -- --release-dir "$release" < "$TEST_INSTALLER" >/dev/null
 test ! -e "$nomod_env_home/.zshenv"
 
 # 6g. Read-only start file: install succeeds, file untouched, note printed.
@@ -578,10 +612,9 @@ mkdir -p "$ro_home"
 printf '# locked profile\n' > "$ro_home/.zshenv"
 chmod 444 "$ro_home/.zshenv"
 ro_out=$(
-  env -u QPK_INSTALL_DIR -u QPK_RELEASE_KEY -u ZDOTDIR -u XDG_CONFIG_HOME -u QPK_NO_MODIFY_PATH \
+  env -u QPK_INSTALL_DIR -u QPK_RELEASE_KEY -u QPK_RELEASE_KEY_SHA256 -u ZDOTDIR -u XDG_CONFIG_HOME -u QPK_NO_MODIFY_PATH \
     HOME="$ro_home" SHELL="/bin/zsh" PATH="/usr/bin:/bin" \
-    QPK_RELEASE_KEY_SHA256="$QPK_RELEASE_KEY_SHA256" \
-    sh -s -- --release-dir "$release" < scripts/install-qpk.sh
+    sh -s -- --release-dir "$release" < "$TEST_INSTALLER"
 )
 chmod 644 "$ro_home/.zshenv"
 test "$(cat "$ro_home/.zshenv")" = "# locked profile"
@@ -598,10 +631,9 @@ chmod +x "$brew_cellar/qpk"
 ln -s "$brew_cellar/qpk" "$brew_bin/qpk"
 brew_rc=0
 brew_err=$(
-  env -u QPK_INSTALL_DIR -u QPK_RELEASE_KEY -u ZDOTDIR -u XDG_CONFIG_HOME -u QPK_NO_MODIFY_PATH \
+  env -u QPK_INSTALL_DIR -u QPK_RELEASE_KEY -u QPK_RELEASE_KEY_SHA256 -u ZDOTDIR -u XDG_CONFIG_HOME -u QPK_NO_MODIFY_PATH \
     HOME="$brew_home" SHELL="/bin/sh" PATH="$brew_bin:/usr/bin:/bin" \
-    QPK_RELEASE_KEY_SHA256="$QPK_RELEASE_KEY_SHA256" \
-    sh -s -- --release-dir "$release" < scripts/install-qpk.sh 2>&1
+    sh -s -- --release-dir "$release" < "$TEST_INSTALLER" 2>&1
 ) || brew_rc=$?
 if [[ "$brew_rc" -eq 0 ]]; then
   echo "expected refusal when Homebrew qpk is on PATH" >&2
@@ -613,10 +645,10 @@ test ! -e "$brew_home/.local/bin/qpk"
 # 6i. Relative QPK_INSTALL_DIR is rejected with the shared rule naming QPK_INSTALL_DIR.
 rel_rc=0
 rel_err=$(
-  env -u QPK_RELEASE_KEY -u ZDOTDIR -u XDG_CONFIG_HOME -u QPK_NO_MODIFY_PATH \
+  env -u QPK_RELEASE_KEY -u QPK_RELEASE_KEY_SHA256 -u ZDOTDIR -u XDG_CONFIG_HOME -u QPK_NO_MODIFY_PATH \
     HOME="$brew_home" SHELL="/bin/sh" PATH="/usr/bin:/bin" \
-    QPK_INSTALL_DIR="rel/bin" QPK_RELEASE_KEY_SHA256="$QPK_RELEASE_KEY_SHA256" \
-    sh -s -- --release-dir "$release" --no-modify-path < scripts/install-qpk.sh 2>&1
+    QPK_INSTALL_DIR="rel/bin" \
+    sh -s -- --release-dir "$release" --no-modify-path < "$TEST_INSTALLER" 2>&1
 ) || rel_rc=$?
 if [[ "$rel_rc" -eq 0 ]]; then
   echo "expected refusal for relative QPK_INSTALL_DIR" >&2

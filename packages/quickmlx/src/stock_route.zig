@@ -23,7 +23,6 @@ pub const QuantMode = enum {
     mxfp8,
     mxfp4,
     nvfp4,
-
     pub fn prefix(self: QuantMode) []const u8 {
         return switch (self) {
             .affine => "affine",
@@ -42,7 +41,6 @@ pub const FloatDType = enum {
     float16,
     bfloat16,
     float32,
-
     pub fn fromDType(dt: ext.DType) ?FloatDType {
         return switch (dt) {
             .float16 => .float16,
@@ -80,7 +78,6 @@ pub const FloatDType = enum {
 pub const KernelName = struct {
     buf: [160]u8 = undefined,
     len: usize = 0,
-
     pub fn slice(self: *const KernelName) []const u8 {
         return self.buf[0..self.len];
     }
@@ -170,7 +167,6 @@ pub const BatchDims = struct {
     a: Strides,
     b: Strides,
     c: Strides,
-
     /// One matrix: shape {1}, strides {0}.
     pub const one: BatchDims = .{
         .ndim = 1,
@@ -385,7 +381,6 @@ pub const SteelFusedPlan = struct {
     grid: [3]u32,
     group_dims: [3]u32,
     kernel_name: KernelName,
-
     pub fn fnConstants(self: SteelFusedPlan) root.FnConstants {
         var fc: root.FnConstants = .{};
         if (self.has_batch) |hb| fc.putBool(10, hb) catch unreachable;
@@ -424,7 +419,6 @@ pub const SteelSplitKPlan = struct {
     grid: [3]u32,
     group_dims: [3]u32,
     kernel_name: KernelName,
-
     pub fn scratchElems(self: SteelSplitKPlan) ?i32 {
         return std.math.mul(i32, self.split_k_partitions, self.split_k_partition_stride) catch null;
     }
@@ -1134,7 +1128,6 @@ pub const MatmulEncodeArgs = struct {
     transpose_a: bool,
     transpose_b: bool,
     bias: ?AddMMBias = null,
-
     fn dims(self: MatmulEncodeArgs, split_k: u32, uses_c: bool) MatmulDims {
         return .{
             .batch = self.batch,
@@ -1184,7 +1177,7 @@ pub fn encodeMatmul(
                 inline else => |dt| (try op_contract.validate(&MatmulContracts(dt).steel_fused_contract, if (route == .fused_nax) .fused_nax else .fused, &facts, dims)).ticket(),
             };
             const fc = plan.fnConstants();
-            const pso = try ctx.pipelines.getOrCompileStaticFc(ctx.dev, .msl, metal_units.get(plan.unit).source, plan.kernel_name.sliceZ(), plan.math_mode, &fc);
+            const pso = try root.precompiled_catalog.compileUnitFc(&ctx.pipelines, ctx.dev, .msl, metal_units.get(plan.unit).source, plan.kernel_name.sliceZ(), plan.math_mode, &fc);
             // The thin route leaves its batch fields zero (`matmul.cpp:1077`).
             const thin = plan.has_batch == null;
             const params: GemmParams = .{
@@ -1271,8 +1264,8 @@ pub fn encodeMatmul(
                 },
             };
             const fc = plan.fnConstants();
-            const pso = try ctx.pipelines.getOrCompileStaticFc(ctx.dev, .msl, metal_units.get(plan.unit).source, plan.kernel_name.sliceZ(), plan.math_mode, &fc);
-            const accum_pso = try ctx.pipelines.getOrCompileStaticFc(ctx.dev, .msl, metal_units.get(plan.accum_unit).source, accum_kname, plan.math_mode, &.none);
+            const pso = try root.precompiled_catalog.compileUnitFc(&ctx.pipelines, ctx.dev, .msl, metal_units.get(plan.unit).source, plan.kernel_name.sliceZ(), plan.math_mode, &fc);
+            const accum_pso = try root.precompiled_catalog.compileUnitFc(&ctx.pipelines, ctx.dev, .msl, metal_units.get(plan.accum_unit).source, accum_kname, plan.math_mode, &.none);
             const params: GemmSplitKParams = .{
                 .M = args.m,
                 .N = args.n,
@@ -1352,7 +1345,6 @@ pub const GemvWidePlan = struct {
     grid: [3]u32,
     group_dims: [3]u32,
     kernel_name: KernelName,
-
     pub fn fnConstants(self: GemvWidePlan) root.FnConstants {
         var fc: root.FnConstants = .{};
         fc.putBool(0, self.has_batch) catch unreachable;
@@ -1419,7 +1411,7 @@ pub fn encodeGemvWide(
     const v = try validateGemv(plan.dtype, .gemv_wide, a, b, c_opt, y_out, plan.do_axpby, args);
     const ticket = v.ticket();
     const fc = plan.fnConstants();
-    const pso = try ctx.pipelines.getOrCompileStaticFc(ctx.dev, .msl, metal_units.get(plan.unit).source, plan.kernel_name.sliceZ(), plan.math_mode, &fc);
+    const pso = try root.precompiled_catalog.compileUnitFc(&ctx.pipelines, ctx.dev, .msl, metal_units.get(plan.unit).source, plan.kernel_name.sliceZ(), plan.math_mode, &fc);
     const batch_ndim: i32 = @intCast(args.batch.ndim);
     try enc.bindSpecializedPipeline(ticket, pso, &fc);
     try enc.setTensorReadOnly(b, 0);
@@ -1569,7 +1561,7 @@ pub fn encodeGemv(
         });
         break :blk (try op_contract.validate(&Complex64MatmulContracts.gemv_contract, .gemv, &facts, args.dims(1, plan.do_axpby))).ticket();
     } else (try validateGemv(plan.dtype, .gemv, a, b, c_opt, y_out, plan.do_axpby, args)).ticket();
-    const pso = try ctx.pipelines.getOrCompileStaticFc(ctx.dev, .msl, metal_units.get(plan.unit).source, plan.kernel_name.sliceZ(), plan.math_mode, &.none);
+    const pso = try root.precompiled_catalog.compileUnitFc(&ctx.pipelines, ctx.dev, .msl, metal_units.get(plan.unit).source, plan.kernel_name.sliceZ(), plan.math_mode, &.none);
     const batch_ndim: i32 = @intCast(args.batch.ndim);
     const out_vec_len: i32 = if (plan.is_b_matrix) args.n else args.m;
     try enc.bindPipeline(ticket, pso);
@@ -1631,7 +1623,7 @@ pub fn encodeDot(ctx: *root.Context, enc: *ext.Encoder, dtype: FloatDType, a: ex
             @as([:0]const u8, "dot_product_" ++ comptime typeName(dt) ++ "_it32_tg512_sg16"),
         },
     };
-    const pso = try ctx.pipelines.getOrCompileStaticFc(ctx.dev, .msl, metal_units.get(.kg_ops_dot).source, kname, .mlx_safe, &.none);
+    const pso = try root.precompiled_catalog.compileUnitFc(&ctx.pipelines, ctx.dev, .msl, metal_units.get(.kg_ops_dot).source, kname, .mlx_safe, &.none);
     const n: i32 = @intCast(k);
     try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(a, 0);
@@ -1710,7 +1702,6 @@ pub const QmmPlan = struct {
     kernel_name: KernelName,
     /// The largest weight matrix the kernel can use (`maxWeightBytes`).
     max_weight_bytes: u64 = std.math.maxInt(u64),
-
     fn checkWeight(self: QmmPlan, n: i32, k: i32) ext.Error!void {
         const bytes = @as(u64, @intCast(n)) * @as(u64, @intCast(k)) * self.bits / 8;
         return op_contract.checkLimit(.{ .count = bytes, .limit = self.max_weight_bytes, .unit = .weight_bytes });
@@ -3874,10 +3865,10 @@ pub fn encodeQmmIntNax(
     // Pre-compile all pipelines before encoding Pass 1 so failures leave the encoder clean.
     const unit_src = metal_units.get(plan.unit).source;
     const q_name = plan.quantizeRowsKernelName();
-    const q_pso = try ctx.pipelines.getOrCompileStaticFc(ctx.dev, .msl, unit_src, q_name.sliceZ(), plan.math_mode, &.none);
-    const gemm_pso = try ctx.pipelines.getOrCompileStaticFc(ctx.dev, .msl, unit_src, plan.kernel_name.sliceZ(), plan.math_mode, &.none);
+    const q_pso = try root.precompiled_catalog.compileUnitFc(&ctx.pipelines, ctx.dev, .msl, unit_src, q_name.sliceZ(), plan.math_mode, &.none);
+    const gemm_pso = try root.precompiled_catalog.compileUnitFc(&ctx.pipelines, ctx.dev, .msl, unit_src, plan.kernel_name.sliceZ(), plan.math_mode, &.none);
     const accum_pso = if (needs_accum)
-        try ctx.pipelines.getOrCompileStaticFc(ctx.dev, .msl, metal_units.get(plan.accum_unit).source, plan.accumKernelName(), metal_units.get(plan.accum_unit).modes[0], &.none)
+        try root.precompiled_catalog.compileUnitFc(&ctx.pipelines, ctx.dev, .msl, metal_units.get(plan.accum_unit).source, plan.accumKernelName(), metal_units.get(plan.accum_unit).modes[0], &.none)
     else
         null;
 
@@ -4021,7 +4012,7 @@ pub fn encodeQmm(
         .kg_ops_mlx_all_fp_quantized_nax => (try op_contract.validate(&qmm_fp_nax_contract, fp_nax_route, &facts, dims)).ticket(),
         else => return ext.Error.InvalidShape,
     };
-    const pso = try ctx.pipelines.getOrCompileStaticFc(ctx.dev, .msl, metal_units.get(plan.unit).source, plan.kernel_name.sliceZ(), plan.math_mode, &.none);
+    const pso = try root.precompiled_catalog.compileUnitFc(&ctx.pipelines, ctx.dev, .msl, metal_units.get(plan.unit).source, plan.kernel_name.sliceZ(), plan.math_mode, &.none);
 
     // Pre-validate and pre-compile pass 2 for transposed split-K before encoding pass 1.
     const needs_accum = plan.transpose and plan.split_k > 1;
@@ -4041,7 +4032,7 @@ pub fn encodeQmm(
         });
     } else null;
     const accum_pso = if (needs_accum)
-        try ctx.pipelines.getOrCompileStaticFc(ctx.dev, .msl, metal_units.get(plan.accum_unit).source, plan.accumKernelName(), metal_units.get(plan.accum_unit).modes[0], &.none)
+        try root.precompiled_catalog.compileUnitFc(&ctx.pipelines, ctx.dev, .msl, metal_units.get(plan.accum_unit).source, plan.accumKernelName(), metal_units.get(plan.accum_unit).modes[0], &.none)
     else
         null;
 

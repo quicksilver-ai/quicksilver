@@ -6,6 +6,10 @@ This group holds dense matrix-multiply kernels for AMD GPUs (`gfx1151` Strix Hal
 
 These kernels are not wired into the Quicksilver runtime yet, and none of them have been verified on AMD hardware yet ([PROVENANCE.tsv](PROVENANCE.tsv)). The `hip` and `rdna4` endpoints in [quickpack.yaml](quickpack.yaml) are labels only.
 
+## Install with qpk
+
+`qpk` cannot install this package yet: its `quickpack.yaml` asks for versions of other packages, and none are published ([#1784](https://github.com/quicksilver-ai/quicksilver/issues/1784)). Use a copy of the repository. The [kernel groups page](../README.md) shows how to run a kernel.
+
 ## Kernels
 
 Covers 23 dual-chip chunked prefill GEMMs (`C <= 512`) and 13 decode GEMVs over native GGUF weights (`Q4_0`, `Q8_0`, `Q5_K`, `BF16`):

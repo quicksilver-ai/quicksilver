@@ -1701,3 +1701,20 @@ test "quickgroup-rdna-attn: qsaAttn+qsaCombine == qsaAttnPf == independent f64 o
     try std.testing.expectError(AttnDispatchError.OutTooSmall, validateCombineDispatch(0, 1, 0, ATTN_Q_ROW_ELEMS, ATTN_Q_HEADS * ATTN_MAX_CHUNKS * ATTN_HEAD_DIM, ATTN_Q_HEADS * ATTN_MAX_CHUNKS * 2));
     try std.testing.expectError(AttnDispatchError.GateTooSmall, validateAttnPfDispatch(0, 1, ATTN_Q_ROW_ELEMS, ATTN_Q_ROW_ELEMS, ATTN_KV_ROW_ELEMS, ATTN_KV_ROW_ELEMS, 0, ROW_SEL_STRIDE_U32));
 }
+
+test "quickgroup-rdna-attn: every gfx1201 kernel loads workgroup_id_x from ttmp9 and uses symbolic s_wait_alu" {
+    const sources = [_][]const u8{
+        QSA_TOPK_GFX1201_ASM,
+        QSA_SCORE_GFX1201_ASM,
+        QSA_ATTN_GFX1201_ASM,
+        QSA_COMBINE_GFX1201_ASM,
+        QSA_ATTN_PF_GFX1201_ASM,
+    };
+    for (sources) |src| {
+        if (std.mem.indexOf(u8, src, ".amdhsa_system_sgpr_workgroup_id_x 1") != null) {
+            try std.testing.expect(std.mem.indexOf(u8, src, "ttmp9") != null);
+        }
+        try std.testing.expect(std.mem.indexOf(u8, src, "s_wait_alu 0x") == null);
+        try std.testing.expect(std.mem.indexOf(u8, src, "s_wait_alu      0x") == null);
+    }
+}

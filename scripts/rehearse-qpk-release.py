@@ -15,6 +15,7 @@ import hashlib
 import http.server
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -488,6 +489,8 @@ def main():
         print(f"rehearse-qpk-release: PASS loopback publish ({len(got_uploaded)} assets, SHA256SUMS + sig verified)")
 
         # 5. Install from the staged stand-in release directory with install-qpk.sh --release-dir.
+        # First verify the unmodified installer refuses the ephemeral rehearsal key (both bare and
+        # with QPK_RELEASE_KEY_SHA256 set), then run a temp copy stamped with pub_sha.
         rel_dir = os.path.join(storage, tag)
         inst_home = os.path.join(work, "inst-home")
         inst_dest = os.path.join(work, "inst-dest")
@@ -496,12 +499,41 @@ def main():
         inst_env = os.environ.copy()
         inst_env["HOME"] = inst_home
         inst_env["QPK_INSTALL_DIR"] = inst_dest
-        inst_env["QPK_RELEASE_KEY_SHA256"] = pub_sha
         inst_env.pop("QPK_RELEASE_KEY", None)
+        inst_env.pop("QPK_RELEASE_KEY_SHA256", None)
+
+        unmod_inst = os.path.join(dist, "install-qpk.sh")
+        r_unmod_bare = run_cmd(
+            ["sh", unmod_inst, "--release-dir", rel_dir, "--no-modify-path"],
+            env=inst_env,
+            check=False,
+        )
+        assert r_unmod_bare.returncode != 0, "unmodified install-qpk.sh must refuse ephemeral rehearsal key"
+        unmod_override_env = inst_env.copy()
+        unmod_override_env["QPK_RELEASE_KEY_SHA256"] = pub_sha
+        r_unmod_ov = run_cmd(
+            ["sh", unmod_inst, "--release-dir", rel_dir, "--no-modify-path"],
+            env=unmod_override_env,
+            check=False,
+        )
+        assert r_unmod_ov.returncode != 0, "unmodified install-qpk.sh must refuse QPK_RELEASE_KEY_SHA256 override"
+
+        inst_src = open(unmod_inst, "r", encoding="utf-8").read()
+        stamped_inst = os.path.join(work, "install-qpk-rehearsal.sh")
+        stamped_src, n_sub = re.subn(
+            r"(?m)^pinned_key_sha256 = '[0-9a-f]{64}'$",
+            f"pinned_key_sha256 = '{pub_sha}'",
+            inst_src,
+            count=1,
+        )
+        assert n_sub == 1, "failed to stamp pinned_key_sha256 in rehearsal copy of install-qpk.sh"
+        with open(stamped_inst, "w", encoding="utf-8") as sf:
+            sf.write(stamped_src)
+        os.chmod(stamped_inst, 0o755)
         run_cmd(
             [
                 "sh",
-                os.path.join(dist, "install-qpk.sh"),
+                stamped_inst,
                 "--release-dir",
                 rel_dir,
                 "--no-modify-path",

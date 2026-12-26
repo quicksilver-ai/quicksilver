@@ -10,6 +10,10 @@ To see whether your GPU has NAX, run `quickdevice probe` and look for `nax_bf16`
 
 To read the source, import the module `quickgroup_nax`. [root.zig](root.zig) has the names.
 
+## Install with qpk
+
+`qpk` cannot install this package yet: its `quickpack.yaml` asks for versions of other packages, and none are published ([#1784](https://github.com/quicksilver-ai/quicksilver/issues/1784)). Use a copy of the repository. The [kernel groups page](../README.md) shows how to run a kernel.
+
 ## Kernels
 
 | Files in [kernels/](kernels/) | What they do |

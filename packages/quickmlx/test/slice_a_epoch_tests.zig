@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Headless and ThreadSanitizer tests for Area 4 Slice A (`ActiveStream` open-slot state machine,
 //! wait table, completed-handler ordering, R2-1/R2-2/R2-3 invariants, S01/S05, and injected wait
-//! failures).
+//! failures), and for the default device of the `mlx_*` API.
 
 const std = @import("std");
 const qs = @import("quicksilver");
@@ -1565,4 +1565,25 @@ test "slice A (#1309): async completion handler alone captures backend cause wit
     try std.testing.expectError(error.CommandBufferExecutionFailed, sa.waitForEpoch(&st, ext_open.epoch));
     const msg2 = quickmlx.mlx.takeError(&err_buf) orelse return error.TestExpectedEqual;
     try std.testing.expectEqualStrings("CommandBufferExecutionFailed", msg2);
+}
+
+test "mlx default device: one thread can set it while another reads it (#1627)" {
+    const m = quickmlx.mlx;
+    const Reader = struct {
+        fn run(stop: *std.atomic.Value(bool)) void {
+            while (!stop.load(.acquire)) {
+                var dev: m.mlx_device = .{ .ctx = null };
+                if (m.mlx_get_default_device(&dev) != 0) @panic("mlx_get_default_device failed");
+            }
+        }
+    };
+    var stop: std.atomic.Value(bool) = .init(false);
+    const t = try std.Thread.spawn(.{}, Reader.run, .{&stop});
+    defer _ = m.mlx_set_default_device(m.mlx_device_new_type(.gpu, 0));
+    defer t.join();
+    defer stop.store(true, .release);
+    for (0..1000) |i| {
+        const kind: m.mlx_device_type = if (i % 2 == 0) .cpu else .gpu;
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_set_default_device(m.mlx_device_new_type(kind, 0)));
+    }
 }
