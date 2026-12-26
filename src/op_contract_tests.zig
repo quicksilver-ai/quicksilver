@@ -3825,6 +3825,7 @@ test "stockMlxReducePlan: single-owner Stock MLX 0.33.0 boundary splits (#1209, 
                     groups[axis] -= 1;
                     try enc_lim.launchThreadgroups(ticket_512, groups, threads);
                 }
+                try enc_lim.launchThreadgroups(ticket_512, .{ std.math.maxInt(u32), 1, 1 }, .{ 1, 1, 1 });
                 try enc_lim.launchThreadgroups(ticket_512, .{ 1 << 20, 1 << 20, 1 }, .{ 256, 1, 1 });
                 enc_lim.invalidateCachedState();
                 // After invalidateCachedState(), current_max_tg == 0 fails closed.
