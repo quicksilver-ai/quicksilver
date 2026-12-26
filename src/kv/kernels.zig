@@ -9,6 +9,7 @@ const std = @import("std");
 const op_contract = @import("op_contract");
 const kg_llm = @import("quickgroup_llm");
 const metal_units = @import("metal_units");
+const precompiled_catalog = @import("../precompiled_catalog.zig");
 const kv_kernels = metal_units.kv_kernels;
 const quickcache = @import("quickcache");
 const types = @import("../types.zig");
@@ -60,7 +61,7 @@ fn getGroupLlmCorePso(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u
         .msl_source = u.source,
         .math_mode = if (dev.vt.kind == .metal) u.modes[0] else .precise,
     };
-    return cache.getOrCompileBundle(dev, bundle);
+    return precompiled_catalog.compileUnitBundle(cache, dev, bundle);
 }
 
 fn getGroupLlmTranscendentalPso(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8) Error!Pipeline {
@@ -70,7 +71,7 @@ fn getGroupLlmTranscendentalPso(dev: Device, cache: *PipelineCache, fn_name_z: [
         .msl_source = u.source,
         .math_mode = if (dev.vt.kind == .metal) u.modes[0] else .precise,
     };
-    return cache.getOrCompileBundle(dev, bundle);
+    return precompiled_catalog.compileUnitBundle(cache, dev, bundle);
 }
 
 // ============================================================================

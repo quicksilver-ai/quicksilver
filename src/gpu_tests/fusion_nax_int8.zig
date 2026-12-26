@@ -97,7 +97,7 @@ test "gpu: nax_int8 swappable in-TGP HINT4L_G16 loader bit-exact vs unpacked INT
     defer ctx.deinit();
     if (!try checkOptionalNaxSection(ctx.dev.info, "nax_int8 HINT4L_G16 GPU parity")) return;
 
-    const pso_ref_gemm = ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+    const pso_ref_gemm = qs.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, .{
         .fn_name_z = fusion_gen.nax_gemm_i8_b256f_bf16_metal_fn,
         .msl_source = fusion_gen.nax_gemm_i8_b256f_bf16_metal_msl,
         .math_mode = fusion_gen.nax_gemm_i8_b256f_bf16_metal_math_mode,
@@ -105,7 +105,7 @@ test "gpu: nax_int8 swappable in-TGP HINT4L_G16 loader bit-exact vs unpacked INT
         std.debug.print("[quicksilver] NAX b256f ref compile error: {s}\n", .{qs.lastError()});
         return err;
     };
-    const pso_hint4l = ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+    const pso_hint4l = qs.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, .{
         .fn_name_z = fusion_gen.nax_int8_gemm_hint4l_g16_bf16_metal_fn,
         .msl_source = fusion_gen.nax_int8_gemm_hint4l_g16_bf16_metal_msl,
         .math_mode = fusion_gen.nax_int8_gemm_hint4l_g16_bf16_metal_math_mode,
@@ -291,7 +291,7 @@ test "gpu: nax_int8 swappable residual-add epilogue on HINT4L_G16 vs f64 referen
     defer ctx.deinit();
     if (!try checkOptionalNaxSection(ctx.dev.info, "nax_int8 HINT4L_G16 residual GPU parity")) return;
 
-    const pso_res = ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+    const pso_res = qs.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, .{
         .fn_name_z = fusion_gen.nax_int8_gemm_hint4l_g16_residual_bf16_metal_fn,
         .msl_source = fusion_gen.nax_int8_gemm_hint4l_g16_residual_bf16_metal_msl,
         .math_mode = fusion_gen.nax_int8_gemm_hint4l_g16_residual_bf16_metal_math_mode,
@@ -438,7 +438,7 @@ test "gpu: nax_int8 swappable bias-add epilogue on direct B256f vs f64 reference
     defer ctx.deinit();
     if (!try checkOptionalNaxSection(ctx.dev.info, "nax_int8 B256f bias GPU parity")) return;
 
-    const pso_bias = ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+    const pso_bias = qs.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, .{
         .fn_name_z = fusion_gen.nax_int8_gemm_b256f_bias_bf16_metal_fn,
         .msl_source = fusion_gen.nax_int8_gemm_b256f_bias_bf16_metal_msl,
         .math_mode = fusion_gen.nax_int8_gemm_b256f_bias_bf16_metal_math_mode,
@@ -669,12 +669,12 @@ test "gpu: nax_int8 Wave-31B 0-ULP ping-pong NaxInt8GemvCore HINT4L_G16 M=1 (+ r
     const op_y_plain = try case.output("y_plain", .bfloat16, &.{@intCast(N)}, .{ .layout = .packed_no_contract });
     const op_y_res = try case.output("y_res", .bfloat16, &.{@intCast(N)}, .{ .layout = .packed_no_contract });
 
-    const pso_p = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+    const pso_p = try qs.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, .{
         .fn_name_z = fusion_gen.nax_int8_gemv_hint4l_g16_m1_bf16_metal_fn,
         .msl_source = fusion_gen.nax_int8_gemv_hint4l_g16_m1_bf16_metal_msl,
         .math_mode = fusion_gen.nax_int8_gemv_hint4l_g16_m1_bf16_metal_math_mode,
     });
-    const pso_r = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+    const pso_r = try qs.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, .{
         .fn_name_z = fusion_gen.nax_int8_gemv_hint4l_g16_m1_residual_bf16_metal_fn,
         .msl_source = fusion_gen.nax_int8_gemv_hint4l_g16_m1_residual_bf16_metal_msl,
         .math_mode = fusion_gen.nax_int8_gemv_hint4l_g16_m1_residual_bf16_metal_math_mode,

@@ -16,6 +16,7 @@ const op_contract = @import("op_contract");
 const kg_llm = @import("quickgroup_llm");
 const kg_elem = @import("quickgroup_elem");
 const metal_units = @import("metal_units");
+const precompiled_catalog = @import("../precompiled_catalog.zig");
 const ext_llm_kernels = metal_units.ext_llm_kernels;
 const types = @import("../types.zig");
 const device = @import("../device.zig");
@@ -55,7 +56,7 @@ pub fn groupLlmArgmaxPartialsBundle(kind: device.BackendKind, fn_name_z: [:0]con
 
 fn getGroupLlmPso(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8) Error!Pipeline {
     const bundle = try groupLlmCoreBundle(dev.vt.kind, fn_name_z);
-    return cache.getOrCompileBundle(dev, bundle);
+    return precompiled_catalog.compileUnitBundle(cache, dev, bundle);
 }
 
 pub fn groupLlmTranscendentalBundle(kind: device.BackendKind, fn_name_z: [:0]const u8) Error!KernelBundle {
@@ -76,7 +77,7 @@ pub fn groupLlmTranscendentalBundle(kind: device.BackendKind, fn_name_z: [:0]con
 
 fn getGroupLlmTranscendentalPso(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8) Error!Pipeline {
     const bundle = try groupLlmTranscendentalBundle(dev.vt.kind, fn_name_z);
-    return cache.getOrCompileBundle(dev, bundle);
+    return precompiled_catalog.compileUnitBundle(cache, dev, bundle);
 }
 
 pub const RmsNormResidualArg = enum(u8) {
@@ -1346,7 +1347,7 @@ fn dispatchGroupedMetal(
         .lhs_is_u32 = 0,
         .rhs_is_u32 = 0,
     };
-    const pipe = try cache.getOrCompileBundle(dev, .{
+    const pipe = try precompiled_catalog.compileUnitBundle(cache, dev, .{
         .msl_source = kg_elem.INDEX_SORT_QUANT_MSL,
         .fn_name_z = grouped_contract.kernels.get(v.route)[0],
         .math_mode = metal_units.primaryMode(.kg_elem_index_sort_quant),

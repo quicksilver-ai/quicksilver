@@ -72,7 +72,6 @@ pub const KernelPlan = struct {
     grid: [3]u32,
     threads: [3]u32,
     kernel_name: KernelName,
-
     pub fn fnNameZ(self: *const KernelPlan) [:0]const u8 {
         return self.kernel_name.sliceZ();
     }
@@ -533,7 +532,7 @@ fn encodeGatedDeltaWithContract(
         },
     }
 
-    const pso = try ctx.pipelines.getOrCompileStaticFc(
+    const pso = try root.precompiled_catalog.compileUnitFc(&ctx.pipelines,
         ctx.dev,
         .msl,
         metal_units.get(plan.unit).source,

@@ -20,6 +20,7 @@ const PipelineCache = device.PipelineCache;
 const Encoder = encoder.Encoder;
 const KernelBundle = device.KernelBundle;
 const metal_units = @import("metal_units");
+const precompiled_catalog = @import("precompiled_catalog.zig");
 const kg_nax = @import("quickgroup_nax");
 const mlx_sdpa_stock = @import("mlx_sdpa_stock.zig");
 
@@ -45,7 +46,7 @@ pub fn bundle(fn_name_z: [:0]const u8, order: MathOrder, caller: MathCaller) Ker
 }
 
 fn getPso(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8, order: MathOrder, caller: MathCaller) Error!Pipeline {
-    return cache.getOrCompileBundle(dev, bundle(fn_name_z, order, caller));
+    return precompiled_catalog.compileUnitBundle(cache, dev, bundle(fn_name_z, order, caller));
 }
 
 pub fn getPsoForTest(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8, order: MathOrder) Error!Pipeline {

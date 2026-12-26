@@ -137,52 +137,52 @@ test "gpu: #922 PR 0 owners.zig: qs_kernel.h device owners bit-exact across prec
         var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x9220_0100 + @as(u64, mi) });
         defer case.deinit();
 
-        const pso_fp8 = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+        const pso_fp8 = try qs.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, .{
             .fn_name_z = "qs_probe_fp8_e4m3_decode",
             .msl_source = kg_common.OWNER_PROBE_MSL,
             .math_mode = mode,
         });
-        const pso_f16 = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+        const pso_f16 = try qs.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, .{
             .fn_name_z = "qs_probe_f16_to_f32",
             .msl_source = kg_common.OWNER_PROBE_MSL,
             .math_mode = mode,
         });
-        const pso_f16_hw = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+        const pso_f16_hw = try qs.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, .{
             .fn_name_z = "qs_probe_f16_bits_to_f32_hw",
             .msl_source = kg_common.OWNER_PROBE_MSL,
             .math_mode = mode,
         });
-        const pso_bf_rne = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+        const pso_bf_rne = try qs.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, .{
             .fn_name_z = "qs_probe_f32_to_bf16_rne",
             .msl_source = kg_common.OWNER_PROBE_MSL,
             .math_mode = mode,
         });
-        const pso_ord = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+        const pso_ord = try qs.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, .{
             .fn_name_z = "qs_probe_f32_to_ord",
             .msl_source = kg_common.OWNER_PROBE_MSL,
             .math_mode = mode,
         });
-        const pso_i8r = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+        const pso_i8r = try qs.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, .{
             .fn_name_z = "qs_probe_round_rne_clamp_i8",
             .msl_source = kg_common.OWNER_PROBE_MSL,
             .math_mode = mode,
         });
-        const pso_i8t = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+        const pso_i8t = try qs.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, .{
             .fn_name_z = "qs_probe_round_rne_clamp_i8_turbonax",
             .msl_source = kg_common.OWNER_PROBE_MSL,
             .math_mode = mode,
         });
-        const pso_u2 = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+        const pso_u2 = try qs.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, .{
             .fn_name_z = "qs_probe_quant_rne_u2",
             .msl_source = kg_common.OWNER_PROBE_MSL,
             .math_mode = mode,
         });
-        const pso_s4 = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+        const pso_s4 = try qs.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, .{
             .fn_name_z = "qs_probe_quant_rne_s4_bias8",
             .msl_source = kg_common.OWNER_PROBE_MSL,
             .math_mode = mode,
         });
-        const pso_i32_bf = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+        const pso_i32_bf = try qs.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, .{
             .fn_name_z = "qs_probe_i32_to_nbf16",
             .msl_source = kg_common.OWNER_PROBE_MSL,
             .math_mode = mode,
@@ -411,12 +411,12 @@ test "gpu: #1190 / #922 owners.zig: qs_kernel.h float ordering and simd32 minmax
         var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x1190_0100 + @as(u64, mi) });
         defer case.deinit();
 
-        const pso_ord = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+        const pso_ord = try qs.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, .{
             .fn_name_z = "qs_probe_float_order_f32",
             .msl_source = kg_common.OWNER_PROBE_MSL,
             .math_mode = mode,
         });
-        const pso_simd = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+        const pso_simd = try qs.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, .{
             .fn_name_z = "qs_probe_simd32_minmax_mlx_f32",
             .msl_source = kg_common.OWNER_PROBE_MSL,
             .math_mode = mode,
@@ -490,7 +490,7 @@ test "gpu: #922 PR 0 owners.zig: qs_bf16_from_f32_hw native bfloat hardware bit-
         var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x9220_0200 + @as(u64, mi) });
         defer case.deinit();
 
-        const pso_bf_hw = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+        const pso_bf_hw = try qs.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, .{
             .fn_name_z = "qs_probe_f32_to_bf16_hw",
             .msl_source = kg_common.OWNER_PROBE_MSL,
             .math_mode = mode,
@@ -633,42 +633,42 @@ test "gpu: #922 PR 1a owners.zig: FP8/E5M2/E2M1/E8M0/MXFP4 device owners bit-exa
         var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x9220_0200 + @as(u64, mi) });
         defer case.deinit();
 
-        const pso_fp8_enc = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+        const pso_fp8_enc = try qs.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, .{
             .fn_name_z = "qs_probe_fp8_e4m3_encode",
             .msl_source = kg_common.OWNER_PROBE_MSL,
             .math_mode = mode,
         });
-        const pso_e5m2 = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+        const pso_e5m2 = try qs.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, .{
             .fn_name_z = "qs_probe_fp8_e5m2_decode",
             .msl_source = kg_common.OWNER_PROBE_MSL,
             .math_mode = mode,
         });
-        const pso_e2m1_dec = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+        const pso_e2m1_dec = try qs.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, .{
             .fn_name_z = "qs_probe_e2m1_decode",
             .msl_source = kg_common.OWNER_PROBE_MSL,
             .math_mode = mode,
         });
-        const pso_e2m1_enc = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+        const pso_e2m1_enc = try qs.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, .{
             .fn_name_z = "qs_probe_e2m1_encode",
             .msl_source = kg_common.OWNER_PROBE_MSL,
             .math_mode = mode,
         });
-        const pso_e8m0 = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+        const pso_e8m0 = try qs.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, .{
             .fn_name_z = "qs_probe_e8m0_decode",
             .msl_source = kg_common.OWNER_PROBE_MSL,
             .math_mode = mode,
         });
-        const pso_choose = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+        const pso_choose = try qs.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, .{
             .fn_name_z = "qs_probe_choose_e8m0",
             .msl_source = kg_common.OWNER_PROBE_MSL,
             .math_mode = mode,
         });
-        const pso_mxfp4 = if (run_mxfp4_ftz) try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+        const pso_mxfp4 = if (run_mxfp4_ftz) try qs.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, .{
             .fn_name_z = "qs_probe_mxfp4_scale_nib",
             .msl_source = kg_common.OWNER_PROBE_MSL,
             .math_mode = mode,
         }) else null;
-        const pso_sw_x4 = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+        const pso_sw_x4 = try qs.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, .{
             .fn_name_z = "qs_probe_mxfp4_e8m0_sw_x4",
             .msl_source = kg_common.OWNER_PROBE_MSL,
             .math_mode = mode,
@@ -849,12 +849,12 @@ test "gpu: #1190 PR B / #922 K01-K06 owners.zig: qs_f32_sort_key_mlx and qs_argm
         var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x1190_0200 + @as(u64, mi) });
         defer case.deinit();
 
-        const pso_sk = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+        const pso_sk = try qs.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, .{
             .fn_name_z = "qs_probe_f32_sort_key_mlx",
             .msl_source = kg_common.OWNER_PROBE_MSL,
             .math_mode = mode,
         });
-        const pso_am = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+        const pso_am = try qs.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, .{
             .fn_name_z = "qs_probe_argmax_better_mlx",
             .msl_source = kg_common.OWNER_PROBE_MSL,
             .math_mode = mode,

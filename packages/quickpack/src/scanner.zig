@@ -42,6 +42,7 @@ const fsopen = @import("fsopen");
 const qsyaml = @import("qsyaml");
 const declaration = @import("declaration.zig");
 const manifest = @import("manifest.zig");
+const binary_inspect = @import("binary_inspect.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -527,132 +528,22 @@ pub fn detectNativeBinaryMagic(header: []const u8) ?[]const u8 {
     return null;
 }
 
-const MACHO_MH_DYLIB: u32 = 6;
-const MACHO_MAX_FAT_ARCHS: u32 = 16;
-const ELF_ET_DYN: u16 = 3;
-const ELF_PT_INTERP: u32 = 3;
+const MACHO_MAX_FAT_ARCHS = binary_inspect.MAX_FAT_ARCHES;
 const ELF_MAX_PHNUM: u16 = 128;
 
 pub const SharedLibFormat = manifest.SharedLibFormat;
 
-/// Checks thin Mach-O 32/64 header magic and `filetype == MH_DYLIB`.
-/// This is a file-kind check (magic + `filetype` only, not full structural Mach-O validation).
-fn isThinMachoDylib(hdr: []const u8) bool {
-    if (hdr.len < 16) return false;
-    const magic_be = std.mem.readInt(u32, hdr[0..4], .big);
-    return switch (magic_be) {
-        0xFEEDFACE, 0xFEEDFACF => std.mem.readInt(u32, hdr[12..16], .big) == MACHO_MH_DYLIB,
-        0xCEFAEDFE, 0xCFFAEDFE => std.mem.readInt(u32, hdr[12..16], .little) == MACHO_MH_DYLIB,
-        else => false,
-    };
-}
-
-const ElfPhdrInfo = struct {
-    endian: std.builtin.Endian,
-    phoff: u64,
-    phentsize: u16,
-    phnum: u16,
-};
-
-/// Validates ELF32/ELF64 `e_type == ET_DYN` with in-bounds program headers and no `PT_INTERP`.
-/// File-kind check only (not full ELF structural validation): `e_phnum == 0` passes because it
-/// has no `PT_INTERP` segment.
-fn parseElfSharedHeader(hdr: []const u8, file_size: u64) ?ElfPhdrInfo {
-    if (hdr.len < 52) return null;
-    if (!(hdr[0] == 0x7f and hdr[1] == 'E' and hdr[2] == 'L' and hdr[3] == 'F')) return null;
-    const ei_class = hdr[4];
-    const endian: std.builtin.Endian = switch (hdr[5]) {
-        1 => .little,
-        2 => .big,
-        else => return null,
-    };
-    const e_type = std.mem.readInt(u16, hdr[16..18], endian);
-    if (e_type != ELF_ET_DYN) return null;
-
-    var phoff: u64 = 0;
-    var phentsize: u16 = 0;
-    var phnum: u16 = 0;
-    var min_phent: u16 = 0;
-    switch (ei_class) {
-        1 => {
-            phoff = std.mem.readInt(u32, hdr[28..32], endian);
-            phentsize = std.mem.readInt(u16, hdr[42..44], endian);
-            phnum = std.mem.readInt(u16, hdr[44..46], endian);
-            min_phent = 32;
-        },
-        2 => {
-            if (hdr.len < 64) return null;
-            phoff = std.mem.readInt(u64, hdr[32..40], endian);
-            phentsize = std.mem.readInt(u16, hdr[54..56], endian);
-            phnum = std.mem.readInt(u16, hdr[56..58], endian);
-            min_phent = 56;
-        },
-        else => return null,
-    }
-    if (phnum > 0) {
-        if (phnum > ELF_MAX_PHNUM or phentsize < min_phent) return null;
-        const mul_res = @mulWithOverflow(@as(u64, phnum), @as(u64, phentsize));
-        if (mul_res[1] != 0) return null;
-        const end_res = @addWithOverflow(phoff, mul_res[0]);
-        if (end_res[1] != 0 or end_res[0] > file_size) return null;
-    }
-    return .{
-        .endian = endian,
-        .phoff = phoff,
-        .phentsize = phentsize,
-        .phnum = phnum,
-    };
-}
-
-/// Validates that `bytes` holds a genuine shared library for `format` (#1315):
+/// Validates that `bytes` holds a genuine shared library for `format` (#1315) using the
+/// single-owner Mach-O/Fat/ELF header walkers in `binary_inspect.zig`:
 /// - `.macho`: thin Mach-O `MH_DYLIB` (32/64-bit) or universal Fat32/Fat64 where every arch slice
 ///   is an in-bounds `MH_DYLIB`.
 /// - `.elf`: ELF32/ELF64 `ET_DYN` with no `PT_INTERP` program header (rejecting both `ET_EXEC`
 ///   and PIE `ET_DYN` executables).
 pub fn isValidSharedLibraryBytes(bytes: []const u8, format: SharedLibFormat) bool {
-    switch (format) {
-        .macho => {
-            if (isThinMachoDylib(bytes)) return true;
-            if (bytes.len < 8) return false;
-            const magic_be = std.mem.readInt(u32, bytes[0..4], .big);
-            const is_fat64 = switch (magic_be) {
-                0xCAFEBABE => false,
-                0xCAFEBABF => true,
-                else => return false,
-            };
-            const nfat = std.mem.readInt(u32, bytes[4..8], .big);
-            if (nfat == 0 or nfat > MACHO_MAX_FAT_ARCHS) return false;
-            const entry_size: usize = if (is_fat64) 32 else 20;
-            const table_end = 8 + @as(usize, nfat) * entry_size;
-            if (bytes.len < table_end) return false;
-            for (0..nfat) |i| {
-                const off = 8 + i * entry_size;
-                const slice_off: u64 = if (is_fat64)
-                    std.mem.readInt(u64, bytes[off + 8 ..][0..8], .big)
-                else
-                    std.mem.readInt(u32, bytes[off + 8 ..][0..4], .big);
-                const slice_size: u64 = if (is_fat64)
-                    std.mem.readInt(u64, bytes[off + 16 ..][0..8], .big)
-                else
-                    std.mem.readInt(u32, bytes[off + 12 ..][0..4], .big);
-                if (slice_size < 16) return false;
-                const end_res = @addWithOverflow(slice_off, slice_size);
-                if (end_res[1] != 0 or end_res[0] > bytes.len) return false;
-                const start: usize = @intCast(slice_off);
-                if (!isThinMachoDylib(bytes[start .. start + 16])) return false;
-            }
-            return true;
-        },
-        .elf => {
-            const info = parseElfSharedHeader(bytes, bytes.len) orelse return false;
-            for (0..info.phnum) |i| {
-                const off: usize = @intCast(info.phoff + @as(u64, i) * info.phentsize);
-                const p_type = std.mem.readInt(u32, bytes[off..][0..4], info.endian);
-                if (p_type == ELF_PT_INTERP) return false;
-            }
-            return true;
-        },
-    }
+    return switch (format) {
+        .macho => binary_inspect.isValidMachoSharedLib(bytes, MACHO_MAX_FAT_ARCHS),
+        .elf => binary_inspect.isValidElfSharedLib(bytes, ELF_MAX_PHNUM),
+    };
 }
 
 /// Validate a GGUF file header: 4-byte magic `"GGUF"` and little-endian `u32` version `2` or `3`.

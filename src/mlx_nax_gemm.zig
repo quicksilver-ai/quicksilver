@@ -26,6 +26,7 @@ const PipelineCache = device.PipelineCache;
 const Encoder = encoder.Encoder;
 const KernelBundle = device.KernelBundle;
 const metal_units = @import("metal_units");
+const precompiled_catalog = @import("precompiled_catalog.zig");
 const kg_nax = @import("quickgroup_nax");
 
 pub const THIN_SOURCE: []const u8 = metal_units.get(.qs_mlx_nax_gemm_thin).source;
@@ -313,7 +314,7 @@ pub fn bundle(src: []const u8, fn_name_z: [:0]const u8, order: MathOrder, caller
 }
 
 fn getPsoFrom(dev: Device, cache: *PipelineCache, src: []const u8, fn_name_z: [:0]const u8, order: MathOrder, caller: MathCaller) Error!Pipeline {
-    return cache.getOrCompileBundle(dev, bundle(src, fn_name_z, order, caller));
+    return precompiled_catalog.compileUnitBundle(cache, dev, bundle(src, fn_name_z, order, caller));
 }
 
 pub fn getThinPsoForTest(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8, order: MathOrder) Error!Pipeline {

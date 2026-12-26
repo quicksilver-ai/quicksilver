@@ -47,7 +47,6 @@ pub const UnaryKind = enum {
     hardswish,
     hard_tanh,
     celu1,
-
     pub fn fromChainKind(kind: compile_fuse.ChainKind) ?UnaryKind {
         return switch (kind) {
             .silu => .silu,
@@ -83,7 +82,6 @@ pub const BinaryKind = enum {
     geglu_fast,
     swiglu_f32,
     swiglu_oai,
-
     pub fn fromChainKind(kind: compile_fuse.ChainKind) ?BinaryKind {
         return switch (kind) {
             .swiglu => .swiglu,
@@ -460,7 +458,7 @@ fn encodeUnaryContigTyped(
     const ticket = v.ticket();
 
     const unit = lookupDeclaredUnit(fn_name) orelse return ext.Error.UnsupportedOperation;
-    const pso = try ctx.pipelines.getOrCompileStatic(ctx.dev, .msl, unit.source, fn_name, .mlx_safe);
+    const pso = try root.precompiled_catalog.compileUnit(&ctx.pipelines, ctx.dev, .msl, unit.source, fn_name, .mlx_safe);
     try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(in_t, 0);
     try enc.setTensor(out_t, 1);
@@ -513,7 +511,7 @@ fn encodeUnaryStridedTyped(
     const ticket = v.ticket();
 
     const unit = lookupDeclaredUnit(fn_name) orelse return ext.Error.UnsupportedOperation;
-    const pso = try ctx.pipelines.getOrCompileStatic(ctx.dev, .msl, unit.source, fn_name, .mlx_safe);
+    const pso = try root.precompiled_catalog.compileUnit(&ctx.pipelines, ctx.dev, .msl, unit.source, fn_name, .mlx_safe);
     try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(in_t, 0);
     try enc.setTensor(out_t, 1);
@@ -615,7 +613,7 @@ fn encodeBinaryContigTyped(
     const ticket = v.ticket();
 
     const unit = lookupDeclaredUnit(fn_name) orelse return ext.Error.UnsupportedOperation;
-    const pso = try ctx.pipelines.getOrCompileStatic(ctx.dev, .msl, unit.source, fn_name, .mlx_safe);
+    const pso = try root.precompiled_catalog.compileUnit(&ctx.pipelines, ctx.dev, .msl, unit.source, fn_name, .mlx_safe);
     try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(a_t, 0);
     try enc.setTensorReadOnly(b_t, 1);
@@ -684,7 +682,7 @@ fn encodeBinaryStridedTyped(
     const ticket = v.ticket();
 
     const unit = lookupDeclaredUnit(fn_name) orelse return ext.Error.UnsupportedOperation;
-    const pso = try ctx.pipelines.getOrCompileStatic(ctx.dev, .msl, unit.source, fn_name, .mlx_safe);
+    const pso = try root.precompiled_catalog.compileUnit(&ctx.pipelines, ctx.dev, .msl, unit.source, fn_name, .mlx_safe);
     try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(a_t, 0);
     try enc.setTensorReadOnly(b_t, 1);
@@ -867,7 +865,7 @@ fn encodeGdnGTyped(
 
     const fn_name = comptime gdnGFnName(a_dt, a_log_dt);
     const unit = lookupDeclaredUnit(fn_name) orelse return ext.Error.UnsupportedOperation;
-    const pso = try ctx.pipelines.getOrCompileStatic(ctx.dev, .msl, unit.source, fn_name, .mlx_safe);
+    const pso = try root.precompiled_catalog.compileUnit(&ctx.pipelines, ctx.dev, .msl, unit.source, fn_name, .mlx_safe);
     try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(a_log_t, 0);
     try enc.setTensorReadOnly(a_t, 1);
@@ -988,7 +986,7 @@ fn encodeGdnGBetaTyped(
 
     const fn_name = comptime gdnGBetaFnName(a_dt, a_log_dt);
     const unit = lookupDeclaredUnit(fn_name) orelse return ext.Error.UnsupportedOperation;
-    const pso = try ctx.pipelines.getOrCompileStatic(ctx.dev, .msl, unit.source, fn_name, .mlx_safe);
+    const pso = try root.precompiled_catalog.compileUnit(&ctx.pipelines, ctx.dev, .msl, unit.source, fn_name, .mlx_safe);
     try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(a_log_t, 0);
     try enc.setTensorReadOnly(a_t, 1);

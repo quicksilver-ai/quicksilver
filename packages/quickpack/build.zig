@@ -127,6 +127,14 @@ pub fn build(b: *std.Build) void {
     const quickterm_mod = quickterm_dep.module("quickterm");
 
     const build_opts_mod = createHostRevModule(b, target, optimize);
+    const allow_test_release_key = b.option(
+        bool,
+        "allow-test-release-key",
+        "Allow QPK_RELEASE_KEY_SHA256/QPK_RELEASE_KEY test overrides (test builds only; default: false)",
+    ) orelse false;
+    const trust_opts = b.addOptions();
+    trust_opts.addOption(bool, "allow_test_release_key", allow_test_release_key);
+    const trust_opts_mod = trust_opts.createModule();
 
     const qpk_mod = createQpkModule(b, b.path("src/main.zig"), target, optimize, quickdevice_mod, backend_catalog_mod, qsyaml_mod, fsopen_mod, qsenv_mod, qsgate_mod, quickterm_mod, build_opts_mod, true);
     const qpk_exe = b.addExecutable(.{
@@ -138,6 +146,12 @@ pub fn build(b: *std.Build) void {
     const qpk_patch_probe_exe = b.addExecutable(.{
         .name = "qpk-patch-probe",
         .root_module = qpk_patch_probe_mod,
+    });
+
+    const qpk_short_names_scan_mod = createQpkModule(b, b.path("src/short_names_scan.zig"), target, optimize, quickdevice_mod, backend_catalog_mod, qsyaml_mod, fsopen_mod, qsenv_mod, qsgate_mod, quickterm_mod, build_opts_mod, false);
+    const qpk_short_names_scan_exe = b.addExecutable(.{
+        .name = "qpk-short-names-scan",
+        .root_module = qpk_short_names_scan_mod,
     });
 
     const qpk_fault_mod = createQpkModule(b, b.path("src/fault_cli.zig"), target, optimize, quickdevice_mod, backend_catalog_mod, qsyaml_mod, fsopen_mod, qsenv_mod, qsgate_mod, quickterm_mod, build_opts_mod, true);
@@ -213,6 +227,12 @@ pub fn build(b: *std.Build) void {
     qpk_e4_api_mod.addAnonymousImport("qpk_paths_tsv", .{
         .root_source_file = b.path("../../scripts/qpk-paths.tsv"),
     });
+    inline for (.{ qpk_mod, qpk_patch_probe_mod, qpk_fault_mod, qpk_lookup_mod, qpk_test_mod, qpk_e4_api_mod }) |m| {
+        m.addImport("qpk_trust_opts", trust_opts_mod);
+        m.addAnonymousImport("official_release_key_sha256", .{
+            .root_source_file = b.path("release-key.sha256"),
+        });
+    }
     const qpk_e4_opts = b.addOptions();
     qpk_e4_opts.addOptionPath("qpk_paths_file", b.path("../../scripts/qpk-paths.tsv"));
     const qpk_e4_mod = b.addModule("quickpack_e4_stage_tests", .{
@@ -238,6 +258,7 @@ pub fn build(b: *std.Build) void {
     // Named lazy paths for root forwarding without duplicating the module graph.
     b.addNamedLazyPath("qpk-cli", qpk_exe.getEmittedBin());
     b.addNamedLazyPath("qpk-patch-probe", qpk_patch_probe_exe.getEmittedBin());
+    b.addNamedLazyPath("qpk-short-names-scan", qpk_short_names_scan_exe.getEmittedBin());
     b.addNamedLazyPath("quickdevice-cli", qd_dep.namedLazyPath("quickdevice-cli"));
 
     const qd_bin_name = b.fmt("quickdevice{s}", .{target.result.exeFileExt()});

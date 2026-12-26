@@ -18,7 +18,6 @@ pub var unavailable: std.atomic.Value(u64) = .init(0);
 pub const KernelName = struct {
     buf: [64]u8 = undefined,
     len: usize = 0,
-
     pub fn print(comptime fmt: []const u8, args: anytype) KernelName {
         var k: KernelName = .{};
         k.len = (std.fmt.bufPrintSentinel(&k.buf, fmt, args, 0) catch unreachable).len;
@@ -201,7 +200,7 @@ pub fn Kernels(
             inline for (.{ .in0, .in1, .in2 }, 0..) |arg, i| if (i < ins.len) facts.set(arg, in_t[i].facts());
             inline for (.{ .out0, .out1 }, 0..) |arg, i| if (i < outs.len) facts.set(arg, out_t[i].facts());
             const v = try op_contract.validate(&contract, .stock, &facts, .{ .out = out_elems });
-            const pso = try ctx.pipelines.getOrCompileStaticFc(ctx.dev, .msl, metal_units.get(unit).source, name, .mlx_stock, &.none);
+            const pso = try root.precompiled_catalog.compileUnitFc(&ctx.pipelines, ctx.dev, .msl, metal_units.get(unit).source, name, .mlx_stock, &.none);
             try enc.bindPipeline(v.ticket(), pso);
             return .{ .v = v, .max_threads = pso.maxTotalThreadsPerThreadgroup() };
         }

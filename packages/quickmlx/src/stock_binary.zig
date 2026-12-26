@@ -48,7 +48,6 @@ pub const BinaryOp = enum {
     /// Two outputs: planned and encoded by `stock_binary_two.zig`.
     divmod,
     arctan2,
-
     pub fn stockName(self: BinaryOp) []const u8 {
         return switch (self) {
             .add => "Add",
@@ -375,7 +374,6 @@ pub const BinaryPlan = struct {
     fn_buf: [64]u8 = undefined,
     fn_len: usize = 0,
     collapsed: CollapsedBinary = .{},
-
     pub fn fnNameZ(self: *const BinaryPlan) [:0]const u8 {
         return self.fn_buf[0..self.fn_len :0];
     }
@@ -623,7 +621,7 @@ fn encodeBinaryWithContract(
     const ticket = v.ticket();
 
     const key = pipelineKey(op, &plan);
-    const pso = try ctx.pipelines.getOrCompileStatic(ctx.dev, .msl, key.source, key.name, key.math_mode);
+    const pso = try root.precompiled_catalog.compileUnit(&ctx.pipelines, ctx.dev, .msl, key.source, key.name, key.math_mode);
     try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(at, 0);
     try enc.setTensorReadOnly(bt, 1);

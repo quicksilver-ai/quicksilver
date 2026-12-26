@@ -167,9 +167,11 @@ jobs:
         run: python3 scripts/verify-qpk-receipts.py "$RUNNER_TEMP/qpk-dist" "$RUNNER_TEMP/qpk-evidence" > "$RUNNER_TEMP/native.json"
       - name: Verify pinned publisher fingerprint consistency
         run: |
+          key_file=$(tr -d '[:space:]' < packages/quickpack/release-key.sha256)
+          [[ "$key_file" =~ ^[0-9a-f]{64}$ ]]
           pinned=$(awk -F"'" '/^pinned_key_sha256 = / {print $2; exit}' scripts/install-qpk.sh)
-          [[ "$pinned" =~ ^[0-9a-f]{64}$ ]]
-          grep -Fq "$pinned" docs/QUICKPACK-SUPPORT.md
+          [[ "$pinned" == "$key_file" ]]
+          grep -Fq "$key_file" docs/QUICKPACK-SUPPORT.md
 
   rehearse-publish:
     needs: [qualify]

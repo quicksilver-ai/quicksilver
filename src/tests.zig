@@ -6224,14 +6224,14 @@ test "metal_units: single-owner table invariants, compileOptions JIT macro parit
         try std.testing.expectEqual(@as(c_int, -1), mc.C.call(.qs_library_register_precompiled, .{ &zero_sha, 0, 1, zero_lv_lib.ptr, zero_lv_lib.len }));
 
         // Positive loud-miss test: a cataloged precompiled (source, mode) with hit=false increments
-        // miss_count by exactly 1; hit=true, uncataloged source, or undeclared mode must not fire.
-        const before_misses = mc.C.call(.qs_library_precompiled_miss_count, .{});
-        try std.testing.expect(!mc.checkPrecompiledHitOrMissForTest(true, mu.get(.kg_ops_copy).source, .precise, true, "qs_hit", false));
-        try std.testing.expect(!mc.checkPrecompiledHitOrMissForTest(true, "kernel void inline_only() {}", .precise, false, "qs_inline", false));
-        try std.testing.expect(!mc.checkPrecompiledHitOrMissForTest(true, mu.get(.kg_ops_copy).source, .fast, false, "qs_undeclared_mode", false));
-        try std.testing.expectEqual(before_misses, mc.C.call(.qs_library_precompiled_miss_count, .{}));
-        try std.testing.expect(mc.checkPrecompiledHitOrMissForTest(true, mu.get(.kg_ops_copy).source, .precise, false, "qs_miss_positive", false));
-        try std.testing.expectEqual(before_misses + 1, mc.C.call(.qs_library_precompiled_miss_count, .{}));
+        // missCount() by exactly 1; hit=true, uncataloged source, or undeclared mode must not fire.
+        const before_misses = qs.precompiled_catalog.missCount();
+        try std.testing.expect(!qs.precompiled_catalog.checkPrecompiledHitOrMissForTest(true, mu.get(.kg_ops_copy).source, .precise, true, "qs_hit", false));
+        try std.testing.expect(!qs.precompiled_catalog.checkPrecompiledHitOrMissForTest(true, "kernel void inline_only() {}", .precise, false, "qs_inline", false));
+        try std.testing.expect(!qs.precompiled_catalog.checkPrecompiledHitOrMissForTest(true, mu.get(.kg_ops_copy).source, .fast, false, "qs_undeclared_mode", false));
+        try std.testing.expectEqual(before_misses, qs.precompiled_catalog.missCount());
+        try std.testing.expect(qs.precompiled_catalog.checkPrecompiledHitOrMissForTest(true, mu.get(.kg_ops_copy).source, .precise, false, "qs_miss_positive", false));
+        try std.testing.expectEqual(before_misses + 1, qs.precompiled_catalog.missCount());
 
         // B-T7 (X05): dynamic registry grows cleanly beyond the old 128-entry cap.
         // Note: dummy entries remain in the process-wide registry (no subsequent test in this binary counts entries).
@@ -6245,6 +6245,226 @@ test "metal_units: single-owner table invariants, compileOptions JIT macro parit
         }
         try std.testing.expect(mc.C.call(.qs_library_precompiled_count, .{}) >= 140);
     }
+}
+
+test "metal_units D1a (#1644): no metal3_2 catalog unit contains a __METAL_VERSION__ guard above 320, and planted guards fail red" {
+    const mu = qs.metal_units;
+    var checked: usize = 0;
+    for (mu.units) |u| {
+        if (u.metal_std != .metal3_2) continue;
+        checked += 1;
+        if (mu.hasMetalVersionGuardAbove320(u.source)) {
+            std.debug.print("D1a failure: metal3_2 unit '{s}' has __METAL_VERSION__ guard > 320\n", .{u.name});
+            return error.TestUnexpectedResult;
+        }
+    }
+    try std.testing.expect(checked > 0);
+
+    // Safe guards (identical for 320 and 400+) pass.
+    try std.testing.expect(!mu.hasMetalVersionGuardAbove320("#if defined(__METAL_VERSION__)\n#endif\n"));
+    try std.testing.expect(!mu.hasMetalVersionGuardAbove320("#if defined(__METAL_VERSION__) && (__METAL_VERSION__ >= 320)\n#endif\n"));
+    try std.testing.expect(!mu.hasMetalVersionGuardAbove320("#if __METAL_VERSION__ >= 310\n#endif\n"));
+    try std.testing.expect(!mu.hasMetalVersionGuardAbove320("#if 320 <= __METAL_VERSION__\n#endif\n"));
+    try std.testing.expect(!mu.hasMetalVersionGuardAbove320("// #if __METAL_VERSION__ >= 400\n"));
+
+    // Red-first negative tests: guards that branch differently between 3.2 (320) and 4.x (400+) fail.
+    try std.testing.expect(mu.hasMetalVersionGuardAbove320("#if __METAL_VERSION__ >= 400\n#endif\n"));
+    try std.testing.expect(mu.hasMetalVersionGuardAbove320("#if defined(__METAL_VERSION__) && (__METAL_VERSION__ >= 400)\n#endif\n"));
+    try std.testing.expect(mu.hasMetalVersionGuardAbove320("#elif __METAL_VERSION__ > 320\n"));
+    try std.testing.expect(mu.hasMetalVersionGuardAbove320("#if __METAL_VERSION__ == 320\n"));
+    try std.testing.expect(mu.hasMetalVersionGuardAbove320("#if __METAL_VERSION__ < 400\n"));
+    try std.testing.expect(mu.hasMetalVersionGuardAbove320("#if 400 <= __METAL_VERSION__\n"));
+    try std.testing.expect(mu.hasMetalVersionGuardAbove320("#if defined(__METAL_VERSION__) && \\\n    (__METAL_VERSION__ >= 400)\n"));
+}
+
+test "precompiled_catalog (#1644): compileUnit routes through PipelineCache and expectedRegisteredCountForApiVersion is monotonic" {
+    const pc = qs.precompiled_catalog;
+    const mu = qs.metal_units;
+    const hal = qs.backend;
+
+    const Spy = struct {
+        var compile_calls: usize = 0;
+        var dummy_pso: u8 = 0;
+
+        fn devInit(_: hal.BackendConfig, _: *hal.DeviceInfo) qs.Error!*anyopaque {
+            return @ptrFromInt(0x1000);
+        }
+        fn noop1(_: *anyopaque) void {}
+        fn noop2(_: *anyopaque, _: *anyopaque) void {}
+        fn streamCreate(_: *anyopaque) qs.Error!*anyopaque {
+            return @ptrFromInt(0x2000);
+        }
+        fn bufAlloc(_: *anyopaque, _: usize, _: qs.MemoryDomain) qs.Error!hal.RawBuffer {
+            return qs.Error.UnsupportedOperation;
+        }
+        fn bufWrap(_: *anyopaque, _: *anyopaque, _: usize) qs.Error!*anyopaque {
+            return qs.Error.UnsupportedOperation;
+        }
+        fn bufRetain(_: *anyopaque) ?*anyopaque {
+            return null;
+        }
+        fn copyH2D(_: *anyopaque, _: *anyopaque, _: ?[*]u8, _: usize, _: usize, _: []const u8) qs.Error!void {}
+        fn copyD2H(_: *anyopaque, _: []u8, _: *anyopaque, _: ?[*]const u8, _: usize, _: usize) qs.Error!void {}
+        fn compile(_: *anyopaque, _: qs.KernelLanguage, _: []const u8, _: [:0]const u8, _: qs.MathMode) qs.Error!hal.CompiledKernel {
+            compile_calls += 1;
+            return .{ .raw = @ptrCast(&dummy_pso), .max_threads_per_block = 256, .warp_size = 32, .static_tg_memory_bytes = 0 };
+        }
+        fn regA(_: *anyopaque, _: []const u8, _: []const qs.PrecompiledEntry) qs.Error!void {}
+        fn evCreate(_: *anyopaque) qs.Error!*anyopaque {
+            return @ptrFromInt(0x3000);
+        }
+        fn evVal(_: *anyopaque) u64 {
+            return 0;
+        }
+        fn evSig(_: *anyopaque, _: u64) void {}
+        fn cmdBegin(_: *anyopaque, _: bool) qs.Error!*anyopaque {
+            return @ptrFromInt(0x4000);
+        }
+        fn cmdEv(_: *anyopaque, _: *anyopaque, _: u64) qs.Error!void {}
+        fn cmdEnc(_: *anyopaque) qs.Error!*anyopaque {
+            return @ptrFromInt(0x5000);
+        }
+        fn setBuf(_: *anyopaque, _: *anyopaque, _: usize, _: u32) void {}
+        fn setBytes(_: *anyopaque, _: *const anyopaque, _: usize, _: u32) void {}
+        fn setShm(_: *anyopaque, _: usize, _: u32) void {}
+        fn launch(_: *anyopaque, _: [3]u32, _: [3]u32) void {}
+        fn addHandler(_: *anyopaque, _: hal.CmdCompletedFn, _: ?*anyopaque) qs.Error!void {}
+        fn commit(_: *anyopaque) qs.Error!void {}
+        fn wait(_: *anyopaque, _: u64) qs.Error!hal.Timing {
+            return .{};
+        }
+        fn lastErr() []const u8 {
+            return "";
+        }
+
+        const vt: hal.VTable = .{
+            .kind = .metal,
+            .deviceInitDefault = devInit,
+            .deviceRelease = noop1,
+            .deviceArchName = null,
+            .captureStart = null,
+            .captureStop = null,
+            .streamCreate = streamCreate,
+            .streamRelease = noop1,
+            .residencyAdd = null,
+            .residencyRemove = null,
+            .residencyCommit = null,
+            .bufferAlloc = bufAlloc,
+            .bufferWrapHostNoCopy = bufWrap,
+            .bufferRetain = bufRetain,
+            .bufferRelease = noop1,
+            .copyH2D = copyH2D,
+            .copyD2H = copyD2H,
+            .kernelCompile = compile,
+            .kernelCompileFc = null,
+            .kernelRegisterPrecompiled = regA,
+            .kernelRuntimeCompileEntry = null,
+            .kernelRelease = noop1,
+            .eventCreate = evCreate,
+            .eventRelease = noop1,
+            .eventValue = evVal,
+            .eventSignalCpu = evSig,
+            .cmdBegin = cmdBegin,
+            .cmdWaitEvent = cmdEv,
+            .cmdSignalEvent = cmdEv,
+            .cmdBeginCompute = cmdEnc,
+            .cmdBeginComputeConcurrent = null,
+            .encSetKernel = noop2,
+            .encSetBuffer = setBuf,
+            .encSetBuffers = null,
+            .encReplayBatch = null,
+            .encSetBytes = setBytes,
+            .encSetSharedMem = setShm,
+            .encBarrier = noop1,
+            .encLaunchBlocks = launch,
+            .encLaunchThreads = launch,
+            .encEnd = noop1,
+            .cmdAddCompletedHandler = addHandler,
+            .cmdCommitAsync = commit,
+            .cmdWait = wait,
+            .cmdCommitAndWait = wait,
+            .cmdRelease = noop1,
+            .lastError = lastErr,
+        };
+    };
+
+    const copy_src = mu.get(.kg_ops_copy).source;
+    var cache = qs.PipelineCache.init(std.testing.allocator);
+    defer cache.deinit();
+    const env_snap = try qs.config.snapshot();
+    const dev: qs.Device = .{
+        .vt = &Spy.vt,
+        .raw = @ptrFromInt(0x1000),
+        .info = .{ .backend = .metal, .api_version = 0x00040001 },
+        .env = env_snap,
+    };
+
+    // First call compiles once; second call hits PipelineCache fast path without re-calling backend.
+    Spy.compile_calls = 0;
+    const p1 = try pc.compileUnit(&cache, dev, .msl, copy_src, "qs_embed_take_bf16", .precise);
+    const p2 = try pc.compileUnit(&cache, dev, .msl, copy_src, "qs_embed_take_bf16", .precise);
+    try std.testing.expectEqual(@as(usize, 1), Spy.compile_calls);
+    try std.testing.expectEqual(p1.raw, p2.raw);
+
+    // Monotonic registration counts across Metal 3.2 and Metal 4.1.
+    const cnt_32 = pc.expectedRegisteredCountForApiVersion(0x00030002);
+    const cnt_41 = pc.expectedRegisteredCountForApiVersion(0x00040001);
+    try std.testing.expect(cnt_32 <= cnt_41);
+    try std.testing.expectEqual(@as(usize, 0), pc.expectedRegisteredCountForApiVersion(0));
+
+    // Condition (2) (#1644): ensureRegisteredVTable is a strict no-op for non-Metal and mock vtables.
+    const NoopProbe = struct {
+        var reg_calls: usize = 0;
+        var last_lang_ver: u32 = 0;
+        fn reg(_: *anyopaque, _: []const u8, entries: []const qs.PrecompiledEntry) qs.Error!void {
+            reg_calls += 1;
+            if (entries.len > 0) last_lang_ver = entries[0].lang_ver;
+        }
+    };
+    var cuda_vt = Spy.vt;
+    cuda_vt.kind = .cuda;
+    cuda_vt.kernelRegisterPrecompiled = NoopProbe.reg;
+    var null_reg_vt = Spy.vt;
+    null_reg_vt.kernelRegisterPrecompiled = null;
+    var zero_api_vt = Spy.vt;
+    zero_api_vt.kernelRegisterPrecompiled = NoopProbe.reg;
+
+    NoopProbe.reg_calls = 0;
+    try pc.ensureRegisteredVTable(&cuda_vt, @ptrFromInt(0x1000), 0x00040001);
+    try pc.ensureRegisteredVTable(&null_reg_vt, @ptrFromInt(0x1000), 0x00040001);
+    try pc.ensureRegisteredVTable(&zero_api_vt, @ptrFromInt(0x1000), 0);
+    try std.testing.expectEqual(@as(usize, 0), NoopProbe.reg_calls);
+
+    // Point (a) (#1644): host effectiveMetalLangVer shares one latched value with metal.zig compiles.
+    const prev_lv = hal.swapMetalLangVerForTest(0x00030002);
+    defer _ = hal.swapMetalLangVerForTest(prev_lv);
+    try std.testing.expectEqual(@as(u32, 0x00030002), hal.effectiveMetalLangVer(0x00040001));
+    try std.testing.expectEqual(@as(u32, 0), hal.effectiveMetalLangVer(0));
+    _ = hal.swapMetalLangVerForTest(0);
+    try std.testing.expectEqual(@as(u32, 0x00040001), hal.effectiveMetalLangVer(0x00040001));
+
+    // D3 (#1644): staticUnitSha256 matches build-time digest for static units and returns null for heap copies;
+    // SourceShaHint matches exact (ptr, len) and ignores heap copies with identical bytes.
+    const copy_sha_expected = mu.sourceSha256(copy_src);
+    const copy_dup = try std.testing.allocator.dupe(u8, copy_src);
+    defer std.testing.allocator.free(copy_dup);
+    if (comptime pc.precompile_enabled) {
+        var sha_checked: usize = 0;
+        for (mu.units) |u| {
+            const hint = pc.staticUnitSha256(u.source) orelse continue;
+            const actual = mu.sourceSha256(u.source);
+            try std.testing.expectEqualSlices(u8, &actual, hint);
+            sha_checked += 1;
+        }
+        try std.testing.expect(sha_checked > 0);
+        const static_sha = pc.staticUnitSha256(copy_src) orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqualSlices(u8, &copy_sha_expected, static_sha);
+    }
+    try std.testing.expect(pc.staticUnitSha256(copy_dup) == null);
+    const prev_hint = hal.pushSourceShaHint(copy_src, copy_sha_expected);
+    defer hal.popSourceShaHint(prev_hint);
+    try std.testing.expectEqualSlices(u8, &copy_sha_expected, hal.matchSourceShaHint(copy_src).?);
+    try std.testing.expect(hal.matchSourceShaHint(copy_dup) == null);
 }
 
 test "flush_policy: defaults, validate boundaries, withDecodeOverride, limitFor, and shouldFlush" {

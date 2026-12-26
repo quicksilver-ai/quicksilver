@@ -2834,9 +2834,9 @@ test "gpu: #667 quickgroup-nax qs_q4_g64_gemm_nax_smallm_bf16 and qs_q4_g64_mlx_
     // 3. Production quickgroup-nax kernels (`qs_fus__nax_bf16_gemm_nt_nax`,
     //    `qs_fus__nax_bf16_gemm_nn_nax`, `qs_fus__nax_q4_g64_gemm_nax_bf16`) vs CPU f64 + 0-ULP determinism.
     {
-        const pso_nt = try ctx.pipelines.getOrCompileBundle(ctx.dev, try qs.ops.naxOpBundle("qs_fus__nax_bf16_gemm_nt_nax", .fast_lossless, .native));
-        const pso_nn = try ctx.pipelines.getOrCompileBundle(ctx.dev, try qs.ops.naxOpBundle("qs_fus__nax_bf16_gemm_nn_nax", .fast_lossless, .native));
-        const pso_q4 = try ctx.pipelines.getOrCompileBundle(ctx.dev, try qs.ops.naxOpBundle("qs_fus__nax_q4_g64_gemm_nax_bf16", .fast_lossless, .native));
+        const pso_nt = try qs.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, try qs.ops.naxOpBundle("qs_fus__nax_bf16_gemm_nt_nax", .fast_lossless, .native));
+        const pso_nn = try qs.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, try qs.ops.naxOpBundle("qs_fus__nax_bf16_gemm_nn_nax", .fast_lossless, .native));
+        const pso_q4 = try qs.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, try qs.ops.naxOpBundle("qs_fus__nax_q4_g64_gemm_nax_bf16", .fast_lossless, .native));
         const tt = qs.op_contract.mintTestTicket();
 
         var case = try test_operands.Case.init(&ctx, alloc, .{ .seed = 0x0667_4202 });

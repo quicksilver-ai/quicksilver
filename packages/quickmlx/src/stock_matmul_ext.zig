@@ -34,7 +34,6 @@ pub const MaskKind = enum {
     float16,
     bfloat16,
     float32,
-
     pub fn fromOptDType(dt: ?ext.DType) ?MaskKind {
         const d = dt orelse return .nomask;
         return switch (d) {
@@ -238,7 +237,6 @@ pub const SegmentedMmPlan = struct {
     grid: [3]u32,
     group_dims: [3]u32,
     kernel_name: KernelName,
-
     pub fn fnConstants(self: SegmentedMmPlan) root.FnConstants {
         var fc: root.FnConstants = .{};
         fc.putBool(199, self.segments_contiguous) catch unreachable;
@@ -417,7 +415,7 @@ pub fn encodeSegmentedMm(
         .dtype = dtype,
     });
     const fc = plan.fnConstants();
-    const pso = try ctx.pipelines.getOrCompileStaticFc(
+    const pso = try root.precompiled_catalog.compileUnitFc(&ctx.pipelines,
         ctx.dev,
         .msl,
         metal_units.get(plan.unit).source,
@@ -832,7 +830,7 @@ pub fn encodeBlockMaskedMm(
 
     switch (plan) {
         .gemv_masked => |gp| {
-            const pso = try ctx.pipelines.getOrCompileStaticFc(
+            const pso = try root.precompiled_catalog.compileUnitFc(&ctx.pipelines,
                 ctx.dev,
                 .msl,
                 metal_units.get(.kg_ops_mlx_gemv_masked).source,
@@ -889,7 +887,7 @@ pub fn encodeBlockMaskedMm(
             try enc.launchThreadgroups(v.ticket(), gp.grid, gp.group_dims);
         },
         .steel_masked => |sp| {
-            const pso = try ctx.pipelines.getOrCompileStaticFc(
+            const pso = try root.precompiled_catalog.compileUnitFc(&ctx.pipelines,
                 ctx.dev,
                 .msl,
                 metal_units.get(.kg_ops_mlx_steel_gemm_masked).source,
@@ -977,7 +975,6 @@ pub const GatherMmRhsPlan = struct {
     grid: [3]u32,
     group_dims: [3]u32,
     kernel_name: KernelName,
-
     pub fn fnConstants(self: GatherMmRhsPlan) root.FnConstants {
         var fc: root.FnConstants = .{};
         fc.putBool(201, self.align_n) catch unreachable;
@@ -1008,7 +1005,6 @@ pub const GatherMmWidePlan = struct {
     grid: [3]u32,
     group_dims: [3]u32,
     kernel_name: KernelName,
-
     pub fn fnConstants(self: GatherMmWidePlan) root.FnConstants {
         _ = self;
         var fc: root.FnConstants = .{};
@@ -1073,7 +1069,6 @@ pub const GatherMmSteelPlan = struct {
     grid: [3]u32,
     group_dims: [3]u32,
     kernel_name: KernelName,
-
     pub fn fnConstants(self: GatherMmSteelPlan) root.FnConstants {
         var fc: root.FnConstants = .{};
         fc.putBool(10, self.has_batch) catch unreachable;
@@ -1450,7 +1445,7 @@ const gather_gen_contract: op_contract.OpContract(GatherGenArg, GatherGenRoute, 
 pub fn encodeGatherMmOffsets(ctx: *root.Context, enc: *ext.Encoder, indices_u32: ext.Tensor, offsets_i32: ext.Tensor, m: u32, e: u32) ext.Error!void {
     const facts: op_contract.Facts(OffsetsArg) = .init(.{ .indices = indices_u32.facts(), .offsets = offsets_i32.facts() });
     const v = try op_contract.validate(&offsets_contract, .offsets, &facts, .{ .m = m, .e = e });
-    const pso = try ctx.pipelines.getOrCompileStaticFc(ctx.dev, .msl, metal_units.get(.kg_ops_mlx_gather_mm_offsets).source, "gather_mm_offsets", .mlx_stock, &.none);
+    const pso = try root.precompiled_catalog.compileUnitFc(&ctx.pipelines, ctx.dev, .msl, metal_units.get(.kg_ops_mlx_gather_mm_offsets).source, "gather_mm_offsets", .mlx_stock, &.none);
     const m_i32: i32 = @intCast(m);
     try enc.bindPipeline(v.ticket(), pso);
     try enc.setTensorReadOnly(indices_u32, 0);
@@ -1492,7 +1487,7 @@ pub fn encodeGatherMmRhs(
     });
 
     const fc = plan.fnConstants();
-    const rhs_pso = try ctx.pipelines.getOrCompileStaticFc(
+    const rhs_pso = try root.precompiled_catalog.compileUnitFc(&ctx.pipelines,
         ctx.dev,
         .msl,
         metal_units.get(plan.unit).source,
@@ -1572,7 +1567,7 @@ pub fn encodeGatherMv(
         .out_elems = out_elems,
         .dtype = dtype,
     });
-    const pso = try ctx.pipelines.getOrCompileStaticFc(
+    const pso = try root.precompiled_catalog.compileUnitFc(&ctx.pipelines,
         ctx.dev,
         .msl,
         metal_units.get(.kg_ops_mlx_all_gemv).source,
@@ -1661,7 +1656,7 @@ pub fn encodeGatherMmSteel(
         .dtype = dtype,
     });
     const fc = plan.fnConstants();
-    const pso = try ctx.pipelines.getOrCompileStaticFc(
+    const pso = try root.precompiled_catalog.compileUnitFc(&ctx.pipelines,
         ctx.dev,
         .msl,
         metal_units.get(.kg_ops_mlx_steel_gemm_gather).source,
@@ -1738,7 +1733,7 @@ pub fn encodeGatherMmWide(
         .dtype = dtype,
     });
     const fc = plan.fnConstants();
-    const pso = try ctx.pipelines.getOrCompileStaticFc(
+    const pso = try root.precompiled_catalog.compileUnitFc(&ctx.pipelines,
         ctx.dev,
         .msl,
         metal_units.get(.kg_ops_mlx_all_gemv).source,

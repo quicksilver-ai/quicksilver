@@ -48,6 +48,10 @@ if [[ "$(uname -s)-$(uname -m)" == Darwin-arm64 && "$target" == darwin-arm64 ]] 
     echo "qpk --version mismatch: got '$qpk_ver', expected prefix 'qpk $version '" >&2
     exit 1
   }
+  if [[ "$qpk_ver" == *"[test-key]"* ]]; then
+    echo "package-qpk: refusing test-key qpk build: '$qpk_ver'" >&2
+    exit 1
+  fi
   "$stage/extracted/quickdevice" --version
   "$stage/extracted/quickdevice" probe --no-overlay --no-metal --json | python3 -m json.tool >/dev/null
 fi

@@ -878,7 +878,7 @@ fn encodeKernel(
     const c = comptime kgdagLinearContract(id);
     const v = try op_contract.validate(&c, .metal, &facts, meta);
 
-    const pso = try cache.getOrCompileBundle(dev, .{
+    const pso = try qs.precompiled_catalog.compileUnitBundle(cache, dev, .{
         .fn_name_z = meta.fn_name,
         .msl_source = unit.source,
         .math_mode = unit.modes[0],

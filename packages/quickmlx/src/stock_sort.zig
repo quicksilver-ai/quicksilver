@@ -47,7 +47,6 @@ pub const SortPlan = struct {
     part_len: u8 = 0,
     merge_buf: [64]u8 = @splat(0),
     merge_len: u8 = 0,
-
     pub fn fnNameZ(self: *const SortPlan) [:0]const u8 {
         return self.fn_buf[0..self.fn_len :0];
     }
@@ -504,7 +503,7 @@ fn dispatchSingleBlockAuthorized(
     plan: *const SortPlan,
     ticket: anytype,
 ) ext.Error!void {
-    const pso = try ctx.pipelines.getOrCompileStaticFc(
+    const pso = try root.precompiled_catalog.compileUnitFc(&ctx.pipelines,
         ctx.dev,
         .msl,
         metal_units.get(.kg_ops_mlx_sort).source,
@@ -624,9 +623,9 @@ fn dispatchMultiBlockAuthorized(
     ticket: anytype,
 ) ext.Error!void {
     const unit_src = metal_units.get(.kg_ops_mlx_sort).source;
-    const pso_sort = try ctx.pipelines.getOrCompileStaticFc(ctx.dev, .msl, unit_src, plan.fnNameZ(), .mlx_stock, &.none);
-    const pso_part = try ctx.pipelines.getOrCompileStaticFc(ctx.dev, .msl, unit_src, plan.partNameZ(), .mlx_stock, &.none);
-    const pso_merge = try ctx.pipelines.getOrCompileStaticFc(ctx.dev, .msl, unit_src, plan.mergeNameZ(), .mlx_stock, &.none);
+    const pso_sort = try root.precompiled_catalog.compileUnitFc(&ctx.pipelines, ctx.dev, .msl, unit_src, plan.fnNameZ(), .mlx_stock, &.none);
+    const pso_part = try root.precompiled_catalog.compileUnitFc(&ctx.pipelines, ctx.dev, .msl, unit_src, plan.partNameZ(), .mlx_stock, &.none);
+    const pso_merge = try root.precompiled_catalog.compileUnitFc(&ctx.pipelines, ctx.dev, .msl, unit_src, plan.mergeNameZ(), .mlx_stock, &.none);
 
     var sz_ax: i32 = plan.size_sorted_axis;
     var in_st: i32 = plan.in_stride_sorted_axis;

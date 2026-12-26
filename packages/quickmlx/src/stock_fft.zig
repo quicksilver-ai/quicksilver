@@ -96,7 +96,6 @@ fn isSupportedRadix(factor: i32) bool {
 const FactorList = struct {
     items: [64]i32 = undefined,
     len: usize = 0,
-
     fn push(self: *FactorList, f: i32) void {
         self.items[self.len] = f;
         self.len += 1;
@@ -162,6 +161,8 @@ pub fn planFft(n: i32) ext.Error!FFTPlan {
         }
         return plan;
     } else if (n > MAX_STOCKHAM_FFT_SIZE) {
+        // The padded length would be a power of two that the branch above refuses.
+        if (n > MAX_STOCKHAM_FFT_SIZE * MAX_STOCKHAM_FFT_SIZE / 2) return ext.Error.UnsupportedOperation;
         plan.four_step = true;
         plan.bluestein_n = nextFastN(2 * n - 1);
         return plan;
@@ -408,7 +409,6 @@ const ComplexCopyPlan = struct {
     collapsed: stock_binary.CollapsedBinary = .{},
     fn_buf: [64]u8 = @splat(0),
     fn_len: u8 = 0,
-
     fn fnNameZ(self: *const ComplexCopyPlan) [:0]const u8 {
         return self.fn_buf[0..self.fn_len :0];
     }
@@ -555,7 +555,7 @@ fn dispatchComplexCopyValidated(
     dynamic_o_off: ?ext.Tensor,
     ticket: anytype,
 ) ext.Error!void {
-    const pso = try ctx.pipelines.getOrCompileStaticFc(
+    const pso = try root.precompiled_catalog.compileUnitFc(&ctx.pipelines,
         ctx.dev,
         .msl,
         metal_units.get(.kg_ops_mlx_copy).source,
@@ -1123,7 +1123,6 @@ pub const ComplexUnaryOp = enum {
     Round,
     Real,
     Imag,
-
     fn keepsComplex(op: ComplexUnaryOp) bool {
         return op != .Real and op != .Imag;
     }
@@ -1277,7 +1276,7 @@ fn gpuUnaryComplex64(src_in: *LogicalBox, comptime op: ComplexUnaryOp) ext.Error
             const facts: op_contract.Facts(UnaryComplexArg) = .init(.{ .in = in_t.facts(), .out = out_t.facts() });
             const v = try op_contract.validate(&contract, .stock, &facts, .{ .total = tot });
             const fname: [:0]const u8 = fname_buf[0..fname_len :0];
-            const pso = try ctx.pipelines.getOrCompileStaticFc(
+            const pso = try root.precompiled_catalog.compileUnitFc(&ctx.pipelines,
                 ctx.dev,
                 .msl,
                 metal_units.get(.kg_ops_mlx_all_unary).source,
@@ -1411,7 +1410,6 @@ pub const ComplexBinaryOp = enum {
     Greater,
     GreaterEqual,
     NaNEqual,
-
     pub fn returnsBool(op: ComplexBinaryOp) bool {
         return switch (op) {
             .Equal, .NotEqual, .Less, .LessEqual, .Greater, .GreaterEqual, .NaNEqual => true,
@@ -1714,7 +1712,7 @@ fn gpuBinaryComplex64Inplace(comptime op: ComplexBinaryOp, a_in: *LogicalBox, b_
             });
             const v = try op_contract.validate(&contract, .stock, &facts, .{ .total = tot });
             const fname: [:0]const u8 = fname_buf[0..fname_len :0];
-            const pso = try ctx.pipelines.getOrCompileStaticFc(
+            const pso = try root.precompiled_catalog.compileUnitFc(&ctx.pipelines,
                 ctx.dev,
                 .msl,
                 metal_units.get(.kg_ops_mlx_all_binary).source,
@@ -2245,6 +2243,18 @@ fn multiUploadBluesteinFft(
     }
 }
 
+/// The four-step kernels keep the position of an element in `int` (`fft/readwrite.h:261-265`, #1681).
+pub const MAX_FOUR_STEP_ELEMENTS: u64 = 1 << 31;
+
+/// The elements a four-step transform goes through. Bluestein pads each row to `bluestein_n`.
+pub fn fourStepElements(plan: FFTPlan, shape: []const i32, axis: usize) u64 {
+    var count: u64 = @intCast(if (plan.bluestein_n > 0) plan.bluestein_n else plan.n);
+    for (shape, 0..) |d, i| {
+        if (i != axis) count *|= @intCast(d);
+    }
+    return count;
+}
+
 /// Stock `four_step_fft` (`mlx/backend/metal/fft.cpp:498-529`).
 fn fourStepFft(
     in_box: *LogicalBox,
@@ -2256,6 +2266,8 @@ fn fourStepFft(
     plan: FFTPlan,
     reuse_out: ?*LogicalBox,
 ) ext.Error!*LogicalBox {
+    // Before the passes, because each one allocates an array of this size.
+    try op_contract.checkCount(fourStepElements(plan, out_shape, axis), MAX_FOUR_STEP_ELEMENTS);
     if (plan.bluestein_n == -1) {
         const temp_shape = if (real and inverse) out_shape else in_box.meta().shapeSlice();
         const step0 = FourStepParams{ .required = true, .first_step = true, .n1 = plan.n1, .n2 = plan.n2 };
@@ -2449,7 +2461,7 @@ fn fftOpAlloc(
     const threadgroup_mem_size: i32 = nextPowerOf2(threadgroup_batch_size * fft_size);
     std.debug.assert(threadgroup_mem_size <= MAX_STOCKHAM_FFT_SIZE);
 
-    var batch_size: i32 = @divTrunc(total_batch_size + threadgroup_batch_size - 1, threadgroup_batch_size);
+    var batch_size = std.math.divCeil(i32, total_batch_size, threadgroup_batch_size) catch unreachable;
     if (real and !four_step_params.required) {
         batch_size = @divTrunc(batch_size + 1, 2);
     }
@@ -2536,7 +2548,7 @@ fn fftOpAlloc(
                 });
                 const v = try op_contract.validate(&FFT_CONTRACT, .stock, &facts, .{ .n_transforms = nt });
                 if (use_tw) {
-                    const tw_pso = try ctx.pipelines.getOrCompileStaticFc(
+                    const tw_pso = try root.precompiled_catalog.compileUnitFc(&ctx.pipelines,
                         ctx.dev,
                         .msl,
                         metal_units.get(.kg_ops_mlx_fft).source,
@@ -2552,7 +2564,7 @@ fn fftOpAlloc(
                     enc.memoryBarrierBuffers();
                 }
                 const kn: [:0]const u8 = kn_buf[0..kn_len :0];
-                const pso = try ctx.pipelines.getOrCompileStaticFc(
+                const pso = try root.precompiled_catalog.compileUnitFc(&ctx.pipelines,
                     ctx.dev,
                     .msl,
                     metal_units.get(.kg_ops_mlx_fft).source,
@@ -2649,7 +2661,7 @@ fn fftOpAlloc(
                 });
                 const v = try op_contract.validate(&FFT_CONTRACT, .stock, &facts, .{ .n_transforms = nt });
                 const kn: [:0]const u8 = kn_buf[0..kn_len :0];
-                const pso = try ctx.pipelines.getOrCompileStaticFc(
+                const pso = try root.precompiled_catalog.compileUnitFc(&ctx.pipelines,
                     ctx.dev,
                     .msl,
                     metal_units.get(.kg_ops_mlx_fft).source,
@@ -2726,7 +2738,7 @@ fn fftOpAlloc(
                 });
                 const v = try op_contract.validate(&FFT_CONTRACT, .stock, &facts, .{ .n_transforms = nt });
                 const kn: [:0]const u8 = kn_buf[0..kn_len :0];
-                const pso = try ctx.pipelines.getOrCompileStaticFc(
+                const pso = try root.precompiled_catalog.compileUnitFc(&ctx.pipelines,
                     ctx.dev,
                     .msl,
                     metal_units.get(.kg_ops_mlx_fft).source,
@@ -2788,7 +2800,7 @@ fn fftOpAlloc(
                 });
                 const v = try op_contract.validate(&FFT_CONTRACT, .stock, &facts, .{ .n_transforms = nt });
                 const kn: [:0]const u8 = kn_buf[0..kn_len :0];
-                const pso = try ctx.pipelines.getOrCompileStaticFc(
+                const pso = try root.precompiled_catalog.compileUnitFc(&ctx.pipelines,
                     ctx.dev,
                     .msl,
                     metal_units.get(.kg_ops_mlx_fft).source,

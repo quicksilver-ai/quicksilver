@@ -41,6 +41,7 @@ pub const QS_NONFINITE_HEADER = metal_units.QS_NONFINITE_HEADER;
 pub const QS_NONFINITE_HEADER_PATH = nonfinite_lint.QS_NONFINITE_HEADER_PATH;
 pub const kernel_abi = @import("quickgroup_common_header").kernel_abi;
 pub const metal_units = @import("metal_units");
+pub const precompiled_catalog = @import("precompiled_catalog.zig");
 pub const op_contract = @import("op_contract");
 pub const plugin_boundary = @import("plugin_boundary.zig");
 pub const types = @import("types.zig");
