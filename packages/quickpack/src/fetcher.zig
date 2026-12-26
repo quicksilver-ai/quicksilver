@@ -2026,7 +2026,7 @@ pub fn validateSubdirContained(
 /// Runs the paranoid static supply-chain security scanner in package mode (skips nothing)
 /// over `target_path` and fails closed on any HIGH finding.
 pub fn runParanoidScan(allocator: Allocator, target_path: []const u8, dep_name: []const u8) FetchError!void {
-    return scanPackage(allocator, target_path, dep_name, null, null);
+    return scanPackage(allocator, target_path, dep_name, &.{}, null);
 }
 
 /// Runs the paranoid security scanner for `qpk publish` on the root package tree, applying
@@ -2039,7 +2039,7 @@ pub fn runParanoidScanWithWaivers(
     pkg_name: []const u8,
     security_policy: ?*const scanner.SecurityPolicy,
 ) FetchError!void {
-    return scanPackage(allocator, target_path, pkg_name, null, security_policy);
+    return scanPackage(allocator, target_path, pkg_name, &.{}, security_policy);
 }
 
 // At most the single declared entrypoint shared library produced by an approved build
@@ -2133,6 +2133,104 @@ fn verifyBuiltSharedLibrary(
     return true;
 }
 
+/// Verifies a declared `bin:` target produced by an approved build:
+/// - must exist as a non-empty executable regular file (no symlinks),
+/// - if it has native binary magic, its header must identify a valid executable for `format`
+///   (`MH_EXECUTE` on macOS, `ET_EXEC` or PIE `ET_DYN` with `PT_INTERP` on Linux), returning `true`
+///   so `scanPackage` exempts that exact declared output from `unexpected-native-binary`,
+/// - if it is a non-binary executable script, returns `false` (no native-binary exemption needed;
+///   the text scanner still inspects it).
+fn verifyBuiltExecutable(
+    allocator: Allocator,
+    install_rel: []const u8,
+    bin_rel: []const u8,
+    dep_name: []const u8,
+    format: ?scanner.SharedLibFormat,
+) FetchError!bool {
+    var pkg = store.Dir.openPath(allocator, install_rel) catch |err| return hashMapErr(err);
+    defer pkg.close();
+    const st_opt = fsopen.statOptional(allocator, pkg.fd, bin_rel, .{
+        .source = .project,
+        .max_bytes = 0,
+    }, .file) catch |err| switch (err) {
+        fsopen.Error.OutOfMemory => return FetchError.OutOfMemory,
+        fsopen.Error.IsSymlink => {
+            std.debug.print(
+                "qpk: declared bin '{s}' for '{s}' is a symlink (symlink-detected)\n",
+                .{ bin_rel, dep_name },
+            );
+            return FetchError.SecurityScanFailed;
+        },
+        fsopen.Error.NotRegular => {
+            std.debug.print(
+                "qpk: declared bin '{s}' for '{s}' is not a regular file\n",
+                .{ bin_rel, dep_name },
+            );
+            return FetchError.SecurityScanFailed;
+        },
+        else => {
+            std.debug.print(
+                "qpk: failed to inspect declared bin '{s}' for '{s}' ({s})\n",
+                .{ bin_rel, dep_name, @errorName(err) },
+            );
+            return FetchError.SecurityScanFailed;
+        },
+    };
+    const st = st_opt orelse {
+        std.debug.print(
+            "qpk: approved build for '{s}' did not produce declared bin '{s}'\n",
+            .{ dep_name, bin_rel },
+        );
+        return FetchError.SecurityScanFailed;
+    };
+    if (st.size == 0 or (st.mode & 0o111) == 0) {
+        std.debug.print(
+            "qpk: built bin '{s}' for '{s}' is empty or not executable\n",
+            .{ bin_rel, dep_name },
+        );
+        return FetchError.SecurityScanFailed;
+    }
+    var mapped = fsopen.mapReadOnly(allocator, pkg.fd, bin_rel, .{
+        .source = .project,
+        .max_bytes = std.math.maxInt(usize),
+    }) catch |err| switch (err) {
+        fsopen.Error.OutOfMemory => return FetchError.OutOfMemory,
+        fsopen.Error.IsSymlink => {
+            std.debug.print(
+                "qpk: declared bin '{s}' for '{s}' is a symlink (symlink-detected)\n",
+                .{ bin_rel, dep_name },
+            );
+            return FetchError.SecurityScanFailed;
+        },
+        else => {
+            std.debug.print(
+                "qpk: failed to map declared bin '{s}' for '{s}' ({s})\n",
+                .{ bin_rel, dep_name, @errorName(err) },
+            );
+            return FetchError.SecurityScanFailed;
+        },
+    };
+    defer mapped.close();
+    if (scanner.detectNativeBinaryMagic(mapped.data) == null) {
+        return false;
+    }
+    const fmt = format orelse {
+        std.debug.print(
+            "qpk: target OS has no supported executable format verifier; refusing built bin '{s}' for '{s}'\n",
+            .{ bin_rel, dep_name },
+        );
+        return FetchError.SecurityScanFailed;
+    };
+    if (!scanner.isValidExecutableBytes(mapped.data, fmt)) {
+        std.debug.print(
+            "qpk: built bin '{s}' for '{s}' is not a valid executable\n",
+            .{ bin_rel, dep_name },
+        );
+        return FetchError.SecurityScanFailed;
+    }
+    return true;
+}
+
 fn relativeScanPath(target_path: []const u8, finding_path: []const u8) ?[]const u8 {
     const trimmed_root = std.mem.trimEnd(u8, target_path, "/");
     if (trimmed_root.len == 0) return null;
@@ -2146,7 +2244,7 @@ fn scanPackage(
     allocator: Allocator,
     target_path: []const u8,
     dep_name: []const u8,
-    built_library: ?[]const u8,
+    built_outputs: []const []const u8,
     security_policy: ?*const scanner.SecurityPolicy,
 ) FetchError!void {
     var rep = scanner.scanPath(allocator, target_path, .package) catch |err| switch (err) {
@@ -2159,9 +2257,10 @@ fn scanPackage(
     defer allocator.free(waived_flags);
     @memset(waived_flags, false);
 
-    if (built_library) |expected| {
+    for (built_outputs) |expected| {
         for (rep.findings.items, 0..) |f, i| {
-            if (f.severity == .high and std.mem.eql(u8, f.rule, "unexpected-native-binary") and
+            if (!waived_flags[i] and f.severity == .high and
+                std.mem.eql(u8, f.rule, "unexpected-native-binary") and
                 std.mem.eql(u8, f.path, expected))
             {
                 rep.high_count -= 1;
@@ -4816,7 +4915,7 @@ pub fn installDepWithOptions(
     if (wrote_adapter_files) {
         try checkNoEscapingSymlinksRec(allocator, install_rel, real_install, 0);
         try runParanoidScan(allocator, install_rel, dep.name);
-        try scanPackage(allocator, install_rel, dep.name, null, null);
+        try scanPackage(allocator, install_rel, dep.name, &.{}, null);
     }
 
     const effective_build = manifest.resolveBuildCommand(.{
@@ -5100,8 +5199,11 @@ pub fn installDepWithOptions(
     }
     if (ran_build) {
         try checkNoEscapingSymlinksRec(allocator, install_rel, real_install, 0);
-        var built_library: ?[]u8 = null;
-        defer if (built_library) |path| allocator.free(path);
+        var built_outputs: std.ArrayListUnmanaged([]u8) = .empty;
+        defer {
+            for (built_outputs.items) |p| allocator.free(p);
+            built_outputs.deinit(allocator);
+        }
         if (options.enforce_approval) {
             if (try selectExpectedBuiltLibraryAlloc(allocator, dep, effective_pkg_manifest, active_endpoint, options.target_triple.os)) |sel_val| {
                 var sel = sel_val;
@@ -5116,11 +5218,28 @@ pub fn installDepWithOptions(
                 const is_adapted_manifest = (adapted_opt != null and adapted_opt.?.manifest != null) or (cloned_prepared_tree and resolved_adapter != null);
                 const has_explicit_entrypoint = isExplicitBuiltEntrypoint(sel.source, is_adapted_manifest, overlay_ptr);
                 if (try verifyBuiltSharedLibrary(allocator, install_rel, sel.rel_path, dep.name, has_explicit_entrypoint, fmt)) {
-                    built_library = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ install_rel, sel.rel_path });
+                    try built_outputs.ensureUnusedCapacity(allocator, 1);
+                    const lib_path = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ install_rel, sel.rel_path });
+                    built_outputs.appendAssumeCapacity(lib_path);
+                }
+            }
+            if (effective_pkg_manifest) |pm| {
+                const bin_fmt: ?scanner.SharedLibFormat = if (manifest.sharedLibTargetForOs(options.target_triple.os)) |t|
+                    t.format
+                else
+                    null;
+                var bit = pm.bin.iterator();
+                while (bit.next()) |kv| {
+                    const bin_rel = kv.value_ptr.*;
+                    if (try verifyBuiltExecutable(allocator, install_rel, bin_rel, dep.name, bin_fmt)) {
+                        try built_outputs.ensureUnusedCapacity(allocator, 1);
+                        const bin_path = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ install_rel, bin_rel });
+                        built_outputs.appendAssumeCapacity(bin_path);
+                    }
                 }
             }
         }
-        try scanPackage(allocator, install_rel, dep.name, built_library, null);
+        try scanPackage(allocator, install_rel, dep.name, built_outputs.items, null);
     }
     if (dep.kind == .backend) {
         try validateBackendLibraries(allocator, install_rel, dep, effective_pkg_manifest, active_endpoint, options.target_triple.os);
@@ -12338,5 +12457,74 @@ test "error-path: GraphResolver.runDeferredBuilds" {
             }
         }
     }.body, .{ io, &root_m, store_rel });
+    try std.testing.expect(runs >= 2);
+}
+
+test "error-path: verifyBuiltExecutable" {
+    const qsgate = @import("qsgate");
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const pkg_rel = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer a.free(pkg_rel);
+
+    const chmodExec = struct {
+        fn run(alloc: Allocator, dir_rel: []const u8, sub: []const u8) !void {
+            const p = try std.fmt.allocPrintSentinel(alloc, "{s}/{s}", .{ dir_rel, sub }, 0);
+            defer alloc.free(p);
+            try std.testing.expectEqual(@as(c_int, 0), std.c.chmod(p.ptr, 0o755));
+        }
+    }.run;
+
+    try tmp.dir.createDirPath(io, "bin");
+    // Valid thin Mach-O 64-bit MH_EXECUTE (filetype = 2, little-endian magic 0xfeedfacf).
+    var macho_exec: [32]u8 = @splat(0);
+    std.mem.writeInt(u32, macho_exec[0..4], 0xfeedfacf, .little);
+    std.mem.writeInt(u32, macho_exec[12..16], 2, .little);
+    try tmp.dir.writeFile(io, .{ .sub_path = "bin/tool-macho", .data = &macho_exec });
+    try chmodExec(a, pkg_rel, "bin/tool-macho");
+    try std.testing.expect(try verifyBuiltExecutable(a, pkg_rel, "bin/tool-macho", "demo", .macho));
+    // Wrong format (ELF requested for Mach-O binary) -> refused.
+    try std.testing.expectError(FetchError.SecurityScanFailed, verifyBuiltExecutable(a, pkg_rel, "bin/tool-macho", "demo", .elf));
+    try std.testing.expectError(FetchError.SecurityScanFailed, verifyBuiltExecutable(a, pkg_rel, "bin/tool-macho", "demo", null));
+
+    // Mach-O MH_DYLIB (filetype = 6) at a `bin:` path -> refused.
+    var macho_dylib: [32]u8 = @splat(0);
+    std.mem.writeInt(u32, macho_dylib[0..4], 0xfeedfacf, .little);
+    std.mem.writeInt(u32, macho_dylib[12..16], 6, .little);
+    try tmp.dir.writeFile(io, .{ .sub_path = "bin/bad-dylib", .data = &macho_dylib });
+    try chmodExec(a, pkg_rel, "bin/bad-dylib");
+    try std.testing.expectError(FetchError.SecurityScanFailed, verifyBuiltExecutable(a, pkg_rel, "bin/bad-dylib", "demo", .macho));
+
+    // Valid ELF64 ET_EXEC (e_type = 2).
+    var elf_exec: [64]u8 = @splat(0);
+    @memcpy(elf_exec[0..4], "\x7fELF");
+    elf_exec[4] = 2; // ELFCLASS64
+    elf_exec[5] = 1; // ELFDATA2LSB
+    std.mem.writeInt(u16, elf_exec[16..18], 2, .little); // ET_EXEC
+    try tmp.dir.writeFile(io, .{ .sub_path = "bin/tool-elf", .data = &elf_exec });
+    try chmodExec(a, pkg_rel, "bin/tool-elf");
+    try std.testing.expect(try verifyBuiltExecutable(a, pkg_rel, "bin/tool-elf", "demo", .elf));
+    try std.testing.expectError(FetchError.SecurityScanFailed, verifyBuiltExecutable(a, pkg_rel, "bin/tool-elf", "demo", .macho));
+
+    // Non-binary executable shell script -> returns false (not exempted from native scan, still text-scanned).
+    try tmp.dir.writeFile(io, .{ .sub_path = "bin/wrapper", .data = "#!/bin/sh\nexec qsrv \"$@\"\n" });
+    try chmodExec(a, pkg_rel, "bin/wrapper");
+    try std.testing.expect(!(try verifyBuiltExecutable(a, pkg_rel, "bin/wrapper", "demo", .macho)));
+
+    // Missing, non-executable, and symlink bin targets -> refused.
+    try std.testing.expectError(FetchError.SecurityScanFailed, verifyBuiltExecutable(a, pkg_rel, "bin/missing", "demo", .macho));
+    try tmp.dir.writeFile(io, .{ .sub_path = "bin/noexec", .data = &macho_exec });
+    try std.testing.expectError(FetchError.SecurityScanFailed, verifyBuiltExecutable(a, pkg_rel, "bin/noexec", "demo", .macho));
+    try tmp.dir.symLink(io, "tool-macho", "bin/link-bin", .{});
+    try std.testing.expectError(FetchError.SecurityScanFailed, verifyBuiltExecutable(a, pkg_rel, "bin/link-bin", "demo", .macho));
+
+    const runs = try qsgate.run(struct {
+        fn body(alloc: Allocator, dir_rel: []const u8) !void {
+            _ = try verifyBuiltExecutable(alloc, dir_rel, "bin/tool-macho", "demo", .macho);
+        }
+    }.body, .{pkg_rel});
     try std.testing.expect(runs >= 2);
 }

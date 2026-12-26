@@ -432,6 +432,17 @@ pub fn isValidSharedLibraryBytes(bytes: []const u8, format: SharedLibFormat) boo
     };
 }
 
+/// Validates that `bytes` holds a genuine executable for `format` using the single-owner
+/// Mach-O/Fat/ELF header walkers in `binary_inspect.zig`:
+/// - `.macho`: thin Mach-O `MH_EXECUTE` or universal Fat32/Fat64 where every arch slice is `MH_EXECUTE`.
+/// - `.elf`: ELF32/ELF64 `ET_EXEC` or PIE `ET_DYN` with `PT_INTERP`.
+pub fn isValidExecutableBytes(bytes: []const u8, format: SharedLibFormat) bool {
+    return switch (format) {
+        .macho => binary_inspect.isValidMachoExecutable(bytes, MACHO_MAX_FAT_ARCHS),
+        .elf => binary_inspect.isValidElfExecutable(bytes, ELF_MAX_PHNUM),
+    };
+}
+
 /// Validate a GGUF file header: 4-byte magic `"GGUF"` and little-endian `u32` version `2` or `3`.
 pub fn isValidGgufHeader(header: []const u8) bool {
     if (header.len < 8) return false;

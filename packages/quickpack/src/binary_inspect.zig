@@ -213,21 +213,19 @@ pub fn decodeFatTableAlloc(a: Allocator, src: Source, max_arches: u32) Error![]F
     return out;
 }
 
-/// Checks thin Mach-O 32/64 header magic and `filetype == MH_DYLIB`.
-pub fn isThinMachoDylib(hdr: []const u8) bool {
+/// Checks thin Mach-O 32/64 header magic and `filetype == expected_filetype`.
+fn isThinMachoFiletype(hdr: []const u8, expected_filetype: u32) bool {
     if (hdr.len < 16) return false;
     const magic_be = std.mem.readInt(u32, hdr[0..4], .big);
     return switch (magic_be) {
-        MH_MAGIC_32, MH_MAGIC_64 => std.mem.readInt(u32, hdr[12..16], .big) == MH_DYLIB,
-        MH_CIGAM_32, MH_CIGAM_64 => std.mem.readInt(u32, hdr[12..16], .little) == MH_DYLIB,
+        MH_MAGIC_32, MH_MAGIC_64 => std.mem.readInt(u32, hdr[12..16], .big) == expected_filetype,
+        MH_CIGAM_32, MH_CIGAM_64 => std.mem.readInt(u32, hdr[12..16], .little) == expected_filetype,
         else => false,
     };
 }
 
-/// Checks whether `bytes` is a thin Mach-O `MH_DYLIB` or a Universal/Fat32/Fat64 Mach-O
-/// whose every arch slice is an in-bounds `MH_DYLIB`.
-pub fn isValidMachoSharedLib(bytes: []const u8, max_arches: u32) bool {
-    if (isThinMachoDylib(bytes)) return true;
+fn isValidMachoFiletype(bytes: []const u8, max_arches: u32, expected_filetype: u32) bool {
+    if (isThinMachoFiletype(bytes, expected_filetype)) return true;
     const fh = parseFatHeader(bytes) orelse return false;
     if (fh.nfat == 0 or fh.nfat > max_arches) return false;
     const entry_sz: usize = if (fh.is_fat64) 32 else 20;
@@ -241,9 +239,26 @@ pub fn isValidMachoSharedLib(bytes: []const u8, max_arches: u32) bool {
         if (sl.size < 16) return false;
         const start: usize = std.math.cast(usize, sl.offset) orelse return false;
         if (start + 16 > bytes.len) return false;
-        if (!isThinMachoDylib(bytes[start .. start + 16])) return false;
+        if (!isThinMachoFiletype(bytes[start .. start + 16], expected_filetype)) return false;
     }
     return true;
+}
+
+/// Checks thin Mach-O 32/64 header magic and `filetype == MH_DYLIB`.
+pub fn isThinMachoDylib(hdr: []const u8) bool {
+    return isThinMachoFiletype(hdr, MH_DYLIB);
+}
+
+/// Checks whether `bytes` is a thin Mach-O `MH_DYLIB` or a Universal/Fat32/Fat64 Mach-O
+/// whose every arch slice is an in-bounds `MH_DYLIB`.
+pub fn isValidMachoSharedLib(bytes: []const u8, max_arches: u32) bool {
+    return isValidMachoFiletype(bytes, max_arches, MH_DYLIB);
+}
+
+/// Checks whether `bytes` is a thin Mach-O `MH_EXECUTE` or a Universal/Fat32/Fat64 Mach-O
+/// whose every arch slice is an in-bounds `MH_EXECUTE`.
+pub fn isValidMachoExecutable(bytes: []const u8, max_arches: u32) bool {
+    return isValidMachoFiletype(bytes, max_arches, MH_EXECUTE);
 }
 
 pub const Macho64Header = struct {
@@ -397,6 +412,19 @@ pub fn isValidElfSharedLib(bytes: []const u8, max_phnum: u16) bool {
         if (p_type == PT_INTERP) return false;
     }
     return true;
+}
+
+/// Checks whether `bytes` is an ELF32/ELF64 executable (`ET_EXEC` or PIE `ET_DYN` with `PT_INTERP`).
+pub fn isValidElfExecutable(bytes: []const u8, max_phnum: u16) bool {
+    const info = parseElfHeaderOpt(bytes, bytes.len, max_phnum) orelse return false;
+    if (info.e_type == ET_EXEC) return true;
+    if (info.e_type != ET_DYN) return false;
+    for (0..info.phnum) |i| {
+        const off: usize = @intCast(info.phoff + @as(u64, i) * info.phentsize);
+        const p_type = std.mem.readInt(u32, bytes[off..][0..4], info.endian);
+        if (p_type == PT_INTERP) return true;
+    }
+    return false;
 }
 
 // =============================================================================

@@ -16,9 +16,9 @@ entrypoints:
   default:
     library: zig-out/lib/libquickdevice{ext}
     symbol: qs_device_probe
-    build: zig build -Doptimize=ReleaseFast
+    build: zig build shared cli -Doptimize=ReleaseFast
 
 scripts:
-  build: zig build -Doptimize=ReleaseFast
+  build: zig build shared cli -Doptimize=ReleaseFast
   cli: zig build cli -Doptimize=ReleaseFast
   test: zig build test
