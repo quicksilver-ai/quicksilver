@@ -4,7 +4,7 @@
 //!
 //! Pure decision module: knows nothing about GPU buffers, encoders, or Metal pipelines.
 //! Matches recorded elementwise tapes against the fixed prebuilt activation table
-//! (`packages/groups/fusion/src/mlx_compiled_graphs.zig`, `src/mlx_compat/kgdag_compiled.zig`).
+//! (`packages/groups/fusion/src/mlx_compiled_graphs.zig`, `packages/quickmlx/src/kgdag_compiled.zig`).
 
 const std = @import("std");
 const ext = @import("quicksilver").ext;

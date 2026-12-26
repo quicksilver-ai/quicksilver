@@ -1,15 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Single owner of host `libSystem` / `libm` transcendental, SIMD math, and complex
-//! arithmetic calls for `src/mlx_compat/` (`#1484`).
+//! arithmetic calls for `packages/quickmlx/src/` (`#1484`).
 //!
 //! Invariant: on macOS, `libquicksilver.dylib` and test binaries build with
 //! `bundle_compiler_rt = false`, so every `extern "c"` math symbol declared here binds
 //! directly to Apple `libSystem` (never Zig's private `compiler_rt` implementations).
 //! Enforced by:
-//!   - `FS-N5` (`src/zigcheck/rows/fs.zig`): sole `src/mlx_compat/` owner of `libm` / `_simd_*` / `__mulsc3` externs.
+//!   - `FS-N5` (`src/zigcheck/rows/fs.zig`): sole `packages/quickmlx/src/` owner of `libm` / `_simd_*` / `__mulsc3` externs.
 //!   - `MLX-MATH-1` / `MLX-MATH-2` (`src/zigcheck/rows/tns.zig`): forbids `@sin`/`@cos`/`@exp`/`@log`/etc.
-//!     and `std.math` transcendental calls elsewhere in `src/mlx_compat/`.
-//!   - `ext-cabi-audit` (`src/mlx_compat/cabi_audit_tool.zig`): runs `nm` on `libquicksilver.dylib`
+//!     and `std.math` transcendental calls elsewhere in `packages/quickmlx/src/`.
+//!   - `ext-cabi-audit` (`packages/quickmlx/src/cabi_audit_tool.zig`): runs `nm` on `libquicksilver.dylib`
 //!     and fails closed if any forbidden math symbol is defined inside the dylib.
 
 const std = @import("std");

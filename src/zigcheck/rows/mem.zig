@@ -84,7 +84,7 @@ pub const rows = [_]Row{
             "src/ext/",
             "src/pool.zig",
             "src/arena.zig",
-            "src/mlx_compat/",
+            "packages/quickmlx/src/",
         },
         .owners = &.{},
         .allow = &.{},
@@ -241,7 +241,7 @@ pub const rows = [_]Row{
             "src/buffer.zig",
             "src/pool.zig",
             "packages/quickweights/src/weights.zig",
-            "src/mlx_compat/mlx.zig",
+            "packages/quickmlx/src/mlx.zig",
         },
         .owners = &.{},
         .allow = &.{},
@@ -400,7 +400,7 @@ test "MEM-P3/P3a/P3b (#1121 P3): retired compat shims, initFallback, charged, an
         };
         for (bad_cases) |src| {
             try expectCleanParse(a, src);
-            var rep = try zc.checkSource(a, "src/mlx_compat/mlx.zig", src, &single, NO_ALLOW);
+            var rep = try zc.checkSource(a, "packages/quickmlx/src/mlx.zig", src, &single, NO_ALLOW);
             defer rep.deinit(a);
             try std.testing.expect(hasFindingId(&rep, "MEM-P3"));
         }
@@ -415,7 +415,7 @@ test "MEM-P3/P3a/P3b (#1121 P3): retired compat shims, initFallback, charged, an
             \\
         ;
         try expectCleanParse(a, ok_src);
-        var rep_ok = try zc.checkSource(a, "src/mlx_compat/mlx.zig", ok_src, &single, NO_ALLOW);
+        var rep_ok = try zc.checkSource(a, "packages/quickmlx/src/mlx.zig", ok_src, &single, NO_ALLOW);
         defer rep_ok.deinit(a);
         try std.testing.expectEqual(@as(usize, 0), rep_ok.findings.items.len);
     }
@@ -428,7 +428,7 @@ test "MEM-P3/P3a/P3b (#1121 P3): retired compat shims, initFallback, charged, an
 
         const bad = "pub fn f(h: anytype) void { _ = h.initFallback(); }\n";
         try expectCleanParse(a, bad);
-        var rep_bad = try zc.checkSource(a, "src/mlx_compat/mlx.zig", bad, &single, NO_ALLOW);
+        var rep_bad = try zc.checkSource(a, "packages/quickmlx/src/mlx.zig", bad, &single, NO_ALLOW);
         defer rep_bad.deinit(a);
         try std.testing.expect(hasFindingId(&rep_bad, "MEM-P3a"));
 
@@ -458,7 +458,7 @@ test "MEM-P3/P3a/P3b (#1121 P3): retired compat shims, initFallback, charged, an
 
         const bad_res = "pub fn f(slot: anytype) bool { return slot.resident; }\n";
         try expectCleanParse(a, bad_res);
-        var rep_r = try zc.checkSource(a, "src/mlx_compat/mlx.zig", bad_res, &single, NO_ALLOW);
+        var rep_r = try zc.checkSource(a, "packages/quickmlx/src/mlx.zig", bad_res, &single, NO_ALLOW);
         defer rep_r.deinit(a);
         try std.testing.expect(hasFindingId(&rep_r, "MEM-P3b"));
 

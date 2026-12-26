@@ -1,5 +1,5 @@
 //! Per-export C-ABI last-error tests for every exported symbol in `src/c_abi.zig` and
-//! `src/mlx_compat/c_abi.zig`.
+//! `packages/quickmlx/src/c_abi.zig`.
 //!
 //! Enforces the C-ABI last-error contract (#379, errno/GetLastError pattern) via the shared
 //! `cabi_error.Slot` module:

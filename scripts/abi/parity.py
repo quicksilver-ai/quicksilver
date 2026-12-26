@@ -35,7 +35,7 @@ import tempfile
 
 here = Path(__file__).resolve().parent
 root = here.parents[1]
-native = set(re.findall(r'"(mlx_\w+)"',(root/'src/mlx_compat/exports.zig').read_text()))
+native = set(re.findall(r'"(mlx_\w+)"',(root/'packages/quickmlx/src/exports.zig').read_text()))
 CASES_DIR = here/'cases'
 FORMS_DIR = here/'forms'
 TABLE = CASES_DIR
@@ -593,7 +593,7 @@ def _extract_zig_fn_body(src, start):
 
 
 def _mlx_zig_exported_bodies(mlx_zig_path=None):
-    src = (Path(mlx_zig_path) if mlx_zig_path is not None else (root/'src/mlx_compat/mlx.zig')).read_text()
+    src = (Path(mlx_zig_path) if mlx_zig_path is not None else (root/'packages/quickmlx/src/mlx.zig')).read_text()
     bodies = {}
     for m in re.finditer(r'(?m)^pub fn (mlx_\w+)\(', src):
         bodies[m.group(1)] = _extract_zig_fn_body(src, m.start())
@@ -630,8 +630,8 @@ _COMPUTE_MARKERS = (
 
 
 def check_host_f64_ops(table_rows, tsv_path=None, mlx_zig_path=None, check_class_completeness=True):
-    """Cross-check `src/mlx_compat/host_f64_ops.tsv` against exports, view/meta/io classes, and `f64.*` parity rows."""
-    tsv_path = Path(tsv_path) if tsv_path is not None else (root/'src/mlx_compat/host_f64_ops.tsv')
+    """Cross-check `packages/quickmlx/src/host_f64_ops.tsv` against exports, view/meta/io classes, and `f64.*` parity rows."""
+    tsv_path = Path(tsv_path) if tsv_path is not None else (root/'packages/quickmlx/src/host_f64_ops.tsv')
     if tsv_path.is_symlink() or not tsv_path.is_file():
         sys.exit(f'{tsv_path}: must exist as a regular file')
     raw = tsv_path.read_bytes()
@@ -657,7 +657,7 @@ def check_host_f64_ops(table_rows, tsv_path=None, mlx_zig_path=None, check_class
         seen.add(op)
         categories[op] = cat
         if op not in native and op not in internal_non_exports:
-            sys.exit(f'{tsv_path}: op {op} is not a native export in src/mlx_compat/exports.zig')
+            sys.exit(f'{tsv_path}: op {op} is not a native export in packages/quickmlx/src/exports.zig')
         if gate not in {'host', 'f64', 'f64_stream'}:
             sys.exit(f'{tsv_path}: unknown parity_gate {gate!r} for {op}')
         if gate == 'host':
@@ -1538,7 +1538,7 @@ def selftest():
                 sys.exit(f'selftest parser {label}: accepted {label}')
 
         # Negative checks for host_f64_ops.tsv parity & class-completeness cross-checks.
-        real_f64_tsv = (root/'src/mlx_compat/host_f64_ops.tsv').read_text()
+        real_f64_tsv = (root/'packages/quickmlx/src/host_f64_ops.tsv').read_text()
         dropped_moveaxis = '\n'.join(l for l in real_f64_tsv.splitlines() if not l.startswith('mlx_moveaxis\t')) + '\n'
         dropped_zeros = '\n'.join(l for l in real_f64_tsv.splitlines() if not l.startswith('mlx_zeros\t')) + '\n'
         for label, body, expect in [

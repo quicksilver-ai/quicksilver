@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Bit tests of the fusion in the eager `mlx_*` stream (`src/mlx_compat/fusion_match.zig`). The reference is what MLX 0.33.0
+//! Bit tests of the fusion in the eager `mlx_*` stream (`packages/quickmlx/src/fusion_match.zig`). The reference is what MLX 0.33.0
 //! runs for `gelu_approx(gate) * up`: the three kernels it compiles for the gelu, and its multiply. No tolerance anywhere.
 
 const std = @import("std");

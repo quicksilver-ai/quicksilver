@@ -278,7 +278,7 @@ test "PS-1..PS-6 (#306 Slice B): page-size, align-only page_size_min, wrap/alloc
     {
         const ps4 = findLiveRow("PS-4") orelse return error.MissingPs4Row;
         for (ps4.allow) |entry| {
-            try std.testing.expect(!std.mem.eql(u8, entry.site.path, "src/mlx_compat/mlx.zig"));
+            try std.testing.expect(!std.mem.eql(u8, entry.site.path, "packages/quickmlx/src/mlx.zig"));
         }
     }
 
@@ -312,7 +312,7 @@ test "PS-1..PS-6 (#306 Slice B): page-size, align-only page_size_min, wrap/alloc
             if (std.mem.eql(u8, own.path, "src/root.zig")) {
                 try std.testing.expect(own.decl != null);
             }
-            if (std.mem.eql(u8, own.path, "src/mlx_compat/mlx.zig") and own.decl != null) {
+            if (std.mem.eql(u8, own.path, "packages/quickmlx/src/mlx.zig") and own.decl != null) {
                 try std.testing.expect(!std.mem.eql(u8, own.decl.?, "ConstRingCore.create"));
             }
         }
@@ -329,7 +329,7 @@ test "PS-1..PS-6 (#306 Slice B): page-size, align-only page_size_min, wrap/alloc
         const single_mem2 = [_]zc.Row{mem2};
         const bad_ws = "pub fn f(info: anytype) u64 { return info.recommended_working_set_bytes; }\n";
         try expectCleanParse(a, bad_ws);
-        var r_mem2_bad = try zc.checkSource(a, "src/mlx_compat/mlx.zig", bad_ws, &single_mem2, NO_ALLOW);
+        var r_mem2_bad = try zc.checkSource(a, "packages/quickmlx/src/mlx.zig", bad_ws, &single_mem2, NO_ALLOW);
         defer r_mem2_bad.deinit(a);
         try std.testing.expect(hasFindingId(&r_mem2_bad, "MEM-2"));
 

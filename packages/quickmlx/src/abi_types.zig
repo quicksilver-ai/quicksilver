@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Public `mlx-c` ABI structs, enums, and callback typedefs matching pinned `mlx/c/*.h`.
 //!
-//! Single owner of the C-ABI type layouts for `src/mlx_compat/mlx.zig`. Every `pub const mlx_*`
+//! Single owner of the C-ABI type layouts for `packages/quickmlx/src/mlx.zig`. Every `pub const mlx_*`
 //! declaration here is reflected by `scripts/abi/mlx_layout_probe.zig` and compared against
 //! `scripts/abi/mlx-c-layout.c` (compiled with the pinned `mlx-c` headers) in
 //! `scripts/check-mlx-abi.sh`.

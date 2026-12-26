@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Comptime `ErrFrame` entry facade for `quicksilver.mlx` (#1231).
+//! Comptime `ErrFrame` entry facade for `quickmlx.mlx` (#1231).
 //!
 //! Every fallible `mlx_*` / `qs*` entry point opens one stack-owned `ErrFrame` here,
 //! covering both C ABI `@export` (`c_abi.zig`) and direct Zig callers (`root.mlx`)
@@ -1189,7 +1189,7 @@ comptime {
     for (raw_decls) |dname| {
         if (inList(&internal_helper_decls, dname)) continue;
         if (!@hasDecl(@This(), dname)) {
-            @compileError("src/mlx_compat/api.zig missing re-export for raw." ++ dname);
+            @compileError("packages/quickmlx/src/api.zig missing re-export for raw." ++ dname);
         }
         switch (@typeInfo(@TypeOf(@field(raw, dname)))) {
             .@"fn" => |finfo| {

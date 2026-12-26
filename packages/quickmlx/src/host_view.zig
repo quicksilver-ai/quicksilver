@@ -6,7 +6,7 @@
 //! `HostView`: element offsets stay signed, the pointer shift happens only here, and `init` proves
 //! once that every element the view can reach lies inside the backing, so the accessors need no
 //! per-element bounds arithmetic in the callers. zigcheck row HV-1 refuses casts of offsets or
-//! strides to unsigned indices anywhere else in `src/mlx_compat`.
+//! strides to unsigned indices anywhere else in `packages/quickmlx/src`.
 
 const std = @import("std");
 const op_contract = @import("op_contract");

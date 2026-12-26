@@ -468,12 +468,12 @@ OP_ZIG_EXACT: dict[str, tuple[str, ...]] = {
     "src/mlx_sdpa_stock.zig": ("sdpa",),
     "src/mlx_nax_gemm.zig": ("matmul",),
     "src/mlx_nax_qmm.zig": ("quant",),
-    "src/mlx_mxfp.zig": ("quant",),
+    "packages/quickmlx/src/mlx_mxfp.zig": ("quant",),
     "src/quant_admit_rows.zig": ("quant",),
     "src/rms_reference.zig": ("norm",),
-    "src/mlx_compat/host_f64_ops.zig": ("host_f64_io",),
-    "src/mlx_compat/host_f64_ops.tsv": ("host_f64_io",),
-    "src/mlx_compat/array_format.zig": ("host_f64_io",),
+    "packages/quickmlx/src/host_f64_ops.zig": ("host_f64_io",),
+    "packages/quickmlx/src/host_f64_ops.tsv": ("host_f64_io",),
+    "packages/quickmlx/src/array_format.zig": ("host_f64_io",),
     "packages/quickweights/src/weights.zig": ("host_f64_io",),
     "packages/quickllm/src/llm.zig": ("llm_conv",),
     "src/llm_ref.zig": ("llm_conv",),
@@ -544,6 +544,8 @@ NON_GPU_GLOBS: tuple[str, ...] = (
     "packages/quickkv/**",
     "packages/quickllm/quickpack.yaml",
     "packages/quickllm/src/tests.zig",
+    "packages/quickmlx/NOTICE",
+    "packages/quickmlx/quickpack.yaml",
     "packages/backends/quickcuda/**",
     "packages/backends/quickrdna4/**",
     "packages/backends/quickhip/**",
@@ -585,14 +587,14 @@ HUB_FILES = frozenset({
     "scripts/abi/parity.c",
     "scripts/abi/parity.py",
     "src/ops.zig",
-    "src/mlx_compat/mlx.zig",
-    "src/mlx_compat/stock_route.zig",
-    "src/mlx_compat/exports.zig",
+    "packages/quickmlx/src/mlx.zig",
+    "packages/quickmlx/src/stock_route.zig",
+    "packages/quickmlx/src/exports.zig",
     "src/metal_units.zig",
     "build.zig",
 })
 
-# Symbol-name classifier for diff hunks in src/ops.zig, src/mlx_compat/mlx.zig, src/mlx_compat/stock_route.zig.
+# Symbol-name classifier for diff hunks in src/ops.zig, packages/quickmlx/src/mlx.zig, packages/quickmlx/src/stock_route.zig.
 # Ordered specifically; any shared/infrastructure declaration not matching fails closed to `full`.
 ZIG_SYMBOL_RULES: tuple[tuple[re.Pattern[str], tuple[str, ...]], ...] = (
     (re.compile(r"(?:sdpa|attn|attention|scaled_dot_product)", re.I), ("sdpa",)),
@@ -833,9 +835,9 @@ def _load_parity_table_info(repo: pathlib.Path, rev: str | None) -> tuple[dict[s
 
 
 def _load_native_exports(repo: pathlib.Path, rev: str | None) -> set[str]:
-    text = _git_show(repo, rev, "src/mlx_compat/exports.zig") if rev else None
+    text = _git_show(repo, rev, "packages/quickmlx/src/exports.zig") if rev else None
     if text is None:
-        p = repo / "src/mlx_compat/exports.zig"
+        p = repo / "packages/quickmlx/src/exports.zig"
         if not p.is_file():
             return set()
         text = p.read_text(encoding="utf-8", errors="replace")
@@ -986,9 +988,9 @@ def _analyze_zig_hub(
 def _analyze_exports_zig(
     repo: pathlib.Path, base_sha: str, head_sha: str
 ) -> tuple[bool, set[str], set[str], str]:
-    diff_text = _git_diff_u0(repo, base_sha, head_sha, "src/mlx_compat/exports.zig")
+    diff_text = _git_diff_u0(repo, base_sha, head_sha, "packages/quickmlx/src/exports.zig")
     if diff_text is None:
-        return False, set(), set(), "src/mlx_compat/exports.zig: diff unavailable"
+        return False, set(), set(), "packages/quickmlx/src/exports.zig: diff unavailable"
     exps: set[str] = set()
     fams: set[str] = set()
     sym_line_re = re.compile(r'^\s*(?:\.\{\s*)?"(mlx_\w+)"')
@@ -999,7 +1001,7 @@ def _analyze_exports_zig(
                 continue
             m = sym_line_re.match(s)
             if not m:
-                return False, set(), set(), f"src/mlx_compat/exports.zig: structural edit {s[:40]!r}"
+                return False, set(), set(), f"packages/quickmlx/src/exports.zig: structural edit {s[:40]!r}"
             sym = m.group(1)
             exps.add(sym)
             fams.update(EXPORT_TO_FAMILIES.get(sym, ()))
@@ -1508,7 +1510,7 @@ def _plan_pr_scopes(
                 if not ok:
                     return full(why)
                 parity_rows.update(rids)
-            elif hp == "src/mlx_compat/exports.zig":
+            elif hp == "packages/quickmlx/src/exports.zig":
                 ok, exps, fams, why = _analyze_exports_zig(repo, left_sha, head_sha)
                 if not ok:
                     return full(why)
@@ -1523,7 +1525,7 @@ def _plan_pr_scopes(
                 ok, why = _analyze_build_zig(repo, left_sha, head_sha, has_mapped_kernel)
                 if not ok:
                     return full(why)
-            elif hp in ("src/ops.zig", "src/mlx_compat/mlx.zig", "src/mlx_compat/stock_route.zig"):
+            elif hp in ("src/ops.zig", "packages/quickmlx/src/mlx.zig", "packages/quickmlx/src/stock_route.zig"):
                 ok, fams, direct_exps, direct_gpu, why = _analyze_zig_hub(
                     repo, hp, left_sha, head_sha, OP_ZIG_EXACT, native_exports, all_table_exports
                 )
@@ -1647,7 +1649,7 @@ LINUX_GPU_OP_ONLY_GLOBS: tuple[str, ...] = (
     "src/ops.zig",
     "src/mlx_nax_*.zig",
     "src/mlx_sdpa_*.zig",
-    "src/mlx_mxfp.zig",
+    "packages/quickmlx/src/mlx_mxfp.zig",
     "src/quant_admit_rows.zig",
     "src/rms_reference.zig",
     "src/llm_*.zig",
@@ -1656,10 +1658,10 @@ LINUX_GPU_OP_ONLY_GLOBS: tuple[str, ...] = (
     "packages/quickweights/src/weights.zig",
     "src/metal_units.zig",
     "src/gpu_tests/**",
-    "src/mlx_compat/stock_*.zig",
-    "src/mlx_compat/host_f64_ops.*",
-    "src/mlx_compat/array_format.zig",
-    "src/mlx_compat/exports.zig",
+    "packages/quickmlx/src/stock_*.zig",
+    "packages/quickmlx/src/host_f64_ops.*",
+    "packages/quickmlx/src/array_format.zig",
+    "packages/quickmlx/src/exports.zig",
     "scripts/abi/parity*",
     "scripts/abi/cases/*.tsv",
     "scripts/abi/known-red/*.tsv",
@@ -1680,7 +1682,8 @@ LINUX_TSAN_GLOBS: tuple[str, ...] = (
     "include/**",
     "src/backend/**",
     "src/c/**",
-    "src/mlx_compat/**",
+    "packages/quickmlx/**",
+    "src/compiled_kernels.zig",
     "src/buffer*.zig",
     "src/encoder*.zig",
     "src/registry*.zig",
@@ -1688,7 +1691,6 @@ LINUX_TSAN_GLOBS: tuple[str, ...] = (
     "src/hold*.zig",
     "src/slice_a*.zig",
     "src/device*.zig",
-    "src/custom_kernel*.zig",
     "src/memory*.zig",
     "src/root.zig",
     "src/types.zig",

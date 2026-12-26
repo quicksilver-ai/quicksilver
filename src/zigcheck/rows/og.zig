@@ -64,11 +64,11 @@ pub const rows = [_]Row{
             .{ .path = "src/root.zig", .decl = "Context.commitResidency" },
             .{ .path = "src/lifecycle/hold.zig" },
             .{ .path = "src/encoder.zig", .decl = "CommandBuffer.begin" },
-            .{ .path = "src/mlx_compat/api.zig", .decl = "commitResidency" },
-            .{ .path = "src/mlx_compat/mlx.zig", .decl = "ActiveStream.commitAndTrackLocked" },
-            .{ .path = "src/mlx_compat/mlx.zig", .decl = "commitResidency" },
-            .{ .path = "src/mlx_compat/mlx.zig", .decl = "qs_mlx_commit_residency" },
-            .{ .path = "src/mlx_compat/mlx.zig", .decl = "slice_a_test" },
+            .{ .path = "packages/quickmlx/src/api.zig", .decl = "commitResidency" },
+            .{ .path = "packages/quickmlx/src/mlx.zig", .decl = "ActiveStream.commitAndTrackLocked" },
+            .{ .path = "packages/quickmlx/src/mlx.zig", .decl = "commitResidency" },
+            .{ .path = "packages/quickmlx/src/mlx.zig", .decl = "qs_mlx_commit_residency" },
+            .{ .path = "packages/quickmlx/src/mlx.zig", .decl = "slice_a_test" },
             .{ .path = "src/op_contract_tests.zig" },
             .{ .path = "src/residency_hold_tests.zig" },
             .{ .path = "src/slice_a_epoch_tests.zig" },
@@ -88,7 +88,7 @@ pub const rows = [_]Row{
     .{
         .id = "OG-2b",
         .added_by = "teardown-rev3",
-        .scope = &.{ "src/mlx_compat/mlx.zig", "src/buffer.zig" },
+        .scope = &.{ "packages/quickmlx/src/mlx.zig", "src/buffer.zig" },
         .include_tests = false,
         .rule = .{ .forbid_names_in_decls = .{
             .decls = &.{
@@ -253,7 +253,7 @@ test "OG-1..OG-4 enforce owner gate, residency ownership, commit path, and Hold 
             \\const MappedBacking = struct { x: u32 };
             \\
         ;
-        try zc.rules.checkBytes(a, "src/mlx_compat/mlx.zig", bad_mlx, &test_rows, NO_ALLOW, &st, &r);
+        try zc.rules.checkBytes(a, "packages/quickmlx/src/mlx.zig", bad_mlx, &test_rows, NO_ALLOW, &st, &r);
         try zc.rules.checkBytes(a, "src/buffer.zig", ok_buf, &test_rows, NO_ALLOW, &st, &r);
         try st.finalize(a, &test_rows, NO_ALLOW, &r);
         try expectSingleFinding(&r, "OG-2b", 4, 10, "GraphResources");
@@ -279,7 +279,7 @@ test "OG-1..OG-4 enforce owner gate, residency ownership, commit path, and Hold 
             \\const MappedBacking = struct { x: u32 };
             \\
         ;
-        try zc.rules.checkBytes(a, "src/mlx_compat/mlx.zig", renamed_mlx, &test_rows, NO_ALLOW, &st, &r);
+        try zc.rules.checkBytes(a, "packages/quickmlx/src/mlx.zig", renamed_mlx, &test_rows, NO_ALLOW, &st, &r);
         try zc.rules.checkBytes(a, "src/buffer.zig", ok_buf, &test_rows, NO_ALLOW, &st, &r);
         try st.finalize(a, &test_rows, NO_ALLOW, &r);
         try expectSingleFinding(&r, "ZC-SCOPE", 1, 1, "GraphResources");
@@ -466,7 +466,7 @@ test "OG-2b MappedBacking: bans completion-thread Runtime refs (#1121)" {
             \\};
             \\
         ;
-        try zc.rules.checkBytes(a, "src/mlx_compat/mlx.zig", ok_mlx, &test_rows, NO_ALLOW, &st, &rep);
+        try zc.rules.checkBytes(a, "packages/quickmlx/src/mlx.zig", ok_mlx, &test_rows, NO_ALLOW, &st, &rep);
         try zc.rules.checkBytes(a, "src/buffer.zig", bad_buf, &test_rows, NO_ALLOW, &st, &rep);
         try st.finalize(a, &test_rows, NO_ALLOW, &rep);
         try expectSingleFinding(&rep, "OG-2b", 3, 44, "MappedBacking.release");
@@ -495,7 +495,7 @@ test "OG-2b MappedBacking: bans completion-thread Runtime refs (#1121)" {
             \\const MappedBacking = struct { x: u32 };
             \\
         ;
-        try zc.rules.checkBytes(a, "src/mlx_compat/mlx.zig", bad_mlx, &test_rows, NO_ALLOW, &st, &rep);
+        try zc.rules.checkBytes(a, "packages/quickmlx/src/mlx.zig", bad_mlx, &test_rows, NO_ALLOW, &st, &rep);
         try zc.rules.checkBytes(a, "src/buffer.zig", ok_buf, &test_rows, NO_ALLOW, &st, &rep);
         try st.finalize(a, &test_rows, NO_ALLOW, &rep);
         try std.testing.expectEqual(@as(usize, 5), rep.findings.items.len);

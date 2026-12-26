@@ -1,4 +1,4 @@
-//! `quicksilver.mlx` — Production-Speed, 100% Native Metal (Zero-MLX) `mlx-c` ABI Runtime.
+//! `quickmlx.mlx` — Production-Speed, 100% Native Metal (Zero-MLX) `mlx-c` ABI Runtime.
 //!
 //! Runs directly on Quicksilver's HAL + epoch-fenced `MemPool` + auto-pipelined single-queue
 //! command stream with ZERO dependency on Apple's `libmlx` or `libmlxc`.
@@ -137,7 +137,7 @@ pub const abi_order: root.MathOrder = .mlx;
 /// their `main` math modes in both `.fast_lossless` and `.mlx`.
 pub const abi_caller: root.types.MathCaller = .mlx_abi;
 
-// ── Exact `mlx-c` ABI Types (single owner: `src/mlx_compat/abi_types.zig`) ──
+// ── Exact `mlx-c` ABI Types (single owner: `packages/quickmlx/src/abi_types.zig`) ──
 
 pub const mlx_array = abi_types.mlx_array;
 pub const mlx_stream = abi_types.mlx_stream;
@@ -244,7 +244,7 @@ fn isThreadInHandler(state: *const ErrorHandlerState) bool {
     return false;
 }
 
-/// Stack-allocated error frame opened by `src/mlx_compat/api.zig` for every fallible
+/// Stack-allocated error frame opened by `packages/quickmlx/src/api.zig` for every fallible
 /// entry point (#1231). Leaving the frame restores `tls_err_frame = frame.prev` and destroys
 /// the buffer unconditionally; only the outermost frame commits to `g_err_buf` / `g_err_handler`.
 pub const ErrFrame = struct {
@@ -8502,7 +8502,7 @@ pub fn mlx_reset_peak_memory() callconv(.c) c_int {
 }
 
 /// Pre-allocate, page-fault, and register residency for the default balanced slab ladder
-/// (`64 KiB .. 64 MiB`) in the active `quicksilver.mlx` runtime's `MemPool`.
+/// (`64 KiB .. 64 MiB`) in the active `quickmlx.mlx` runtime's `MemPool`.
 /// Initializes the runtime lazily if needed; returns total bytes warmed (or `0` on error).
 pub fn prewarmPool(budget_bytes: usize) usize {
     if (budget_bytes == 0) return 0;
@@ -8550,7 +8550,7 @@ pub fn qsWideReserveStats(out: ?[*]usize, n: usize) callconv(.c) void {
 }
 
 /// Pre-allocate, page-fault, and register residency for custom `WarmSpec` slab classes in
-/// the active `quicksilver.mlx` runtime's `MemPool`.
+/// the active `quickmlx.mlx` runtime's `MemPool`.
 /// Initializes the runtime lazily if needed; returns total bytes warmed (or `0` on error).
 pub fn prewarmPoolSpecs(specs: []const root.pool.WarmSpec, budget_bytes: usize) usize {
     if (budget_bytes == 0 or specs.len == 0) return 0;
@@ -8568,7 +8568,7 @@ pub fn topUpPoolSpecs(specs: []const root.pool.WarmSpec, budget_bytes: usize) ro
     return lease.rt.pool.topUpSpecs(specs, budget_bytes);
 }
 
-/// Inner implementation for the `qs_mlx_prewarm_pool` C-ABI export in `src/mlx_compat/c_abi.zig`.
+/// Inner implementation for the `qs_mlx_prewarm_pool` C-ABI export in `packages/quickmlx/src/c_abi.zig`.
 /// Initializes the runtime lazily if needed; returns total bytes warmed (`0` when
 /// `budget_bytes == 0`), or an `ext.Error` with a specific `ext.Err` diagnostic explaining
 /// why zero bytes were warmed.
@@ -8644,7 +8644,7 @@ pub fn commitResidency() void {
     }
 }
 
-/// Inner implementation for the `qs_mlx_commit_residency` C-ABI export in `src/mlx_compat/c_abi.zig`.
+/// Inner implementation for the `qs_mlx_commit_residency` C-ABI export in `packages/quickmlx/src/c_abi.zig`.
 pub fn qs_mlx_commit_residency() void {
     commitResidency();
 }
@@ -8666,7 +8666,7 @@ pub fn setStreamCbDispatches(max_dispatches: u32) u32 {
 }
 
 /// Inner implementation for the `qs_mlx_set_stream_cb_dispatches` C-ABI export in
-/// `src/mlx_compat/c_abi.zig`. Returns `ext.Error.BackendUnavailable` when called before
+/// `packages/quickmlx/src/c_abi.zig`. Returns `ext.Error.BackendUnavailable` when called before
 /// runtime init so the C-ABI wrapper returns default `48` with a diagnostic.
 pub fn qs_mlx_set_stream_cb_dispatches(max_dispatches: u32) ext.Error!u32 {
     const lease = RuntimeOwner.tryAcquireExistingNoWait() orelse return ext.Error.BackendUnavailable;

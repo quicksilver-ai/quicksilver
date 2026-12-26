@@ -559,7 +559,7 @@ pub fn checkBind(t: DispatchTicket, kernel_id: u64) DispatchError!void {
     return DispatchError.UnvalidatedDispatch;
 }
 
-/// Exempt dispatch ticket for `src/mlx_compat/mlx.zig` (confined by `zigcheck` row `OA-V1-TM`).
+/// Exempt dispatch ticket for `packages/quickmlx/src/mlx.zig` (confined by `zigcheck` row `OA-V1-TM`).
 pub fn mintMlxCompatTicket() DispatchTicket {
     return .{ .dispatch_ticket_kernels = null };
 }

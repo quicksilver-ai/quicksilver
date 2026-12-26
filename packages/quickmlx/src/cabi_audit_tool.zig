@@ -3,7 +3,7 @@
 //! last-error contract.
 //!
 //! Runs as part of `zig build test`:
-//!   1. Audits `src/c_abi.zig` and `src/mlx_compat/c_abi.zig` with `cabi_error.auditExports()`
+//!   1. Audits `src/c_abi.zig` and `packages/quickmlx/src/c_abi.zig` with `cabi_error.auditExports()`
 //!      (enforcing each file's symbol list and infallible list, `Err` Slot binding, and zero local
 //!      `threadlocal`).
 //!   2. Audits every `.zig` file in `src/ext/` with `cabi_error.auditNonExportModule()` so no
@@ -263,7 +263,7 @@ pub fn main(init: std.process.Init) !void {
         const backend_h = args[6];
         const ext_src_dir = args[7];
 
-    // 1. Audit the exports and the infallible allowlist of `src/c_abi.zig` and `src/mlx_compat/c_abi.zig`.
+    // 1. Audit the exports and the infallible allowlist of `src/c_abi.zig` and `packages/quickmlx/src/c_abi.zig`.
     // Audit contract for the optional `-Dexport-mlx-abi=true` `mlx_*` table (#396):
     // `forbid_at_export` is false for the MLX file solely so it can conditionally `@export` the drop-in
     // `mlx_*` table (which preserves upstream `mlx-c` error-handler semantics rather than

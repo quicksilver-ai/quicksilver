@@ -6776,8 +6776,8 @@ test "metal_units: single-owner table invariants, compileOptions JIT macro parit
 }
 
 // Completeness invariant (#919 / #520 MM-2b): every `mlx_*`-reachable Metal PSO lookup site lives in
-// one of six files (`src/ops.zig`, `src/mlx_mxfp.zig`, `src/mlx_nax_gemm.zig`, `src/mlx_nax_qmm.zig`,
-// `src/mlx_nax_sdpa.zig`, `src/mlx_compat/mlx.zig`), and each `get*Pso` helper delegates to an
+// one of six files (`src/ops.zig`, `packages/quickmlx/src/mlx_mxfp.zig`, `src/mlx_nax_gemm.zig`, `src/mlx_nax_qmm.zig`,
+// `src/mlx_nax_sdpa.zig`, `packages/quickmlx/src/mlx.zig`), and each `get*Pso` helper delegates to an
 // exported `*Bundle` function that calls the single owner in `src/backend/math_mode.zig`
 // (`resolveMode` / `resolvePrimaryMode` / `resolveOrderMode` / `resolveFromOrder`).
 // When adding a new `mlx_*`-reachable unit or `get*Pso` helper, add its `.mlx_stock` mode in

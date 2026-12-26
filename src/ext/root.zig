@@ -1,6 +1,6 @@
 //! `quicksilver.ext` — Modern LLM Serving Extensions beyond the `mlx-c` ABI.
 //!
-//! While `quicksilver.mlx` provides drop-in ABI compatibility with MLX so existing model code
+//! While `quickmlx.mlx` provides drop-in ABI compatibility with MLX so existing model code
 //! swaps in cleanly, `quicksilver.ext` exposes the zero-overhead primitives MLX lacks:
 //!   - Multi-backend GPU selection (`BackendKind`: `.metal`, `.cuda`, `.hip`, `.rdna4_hsa`)
 //!   - Static 256-byte-aligned bump scratch `Arena` (`mark` / `restore` / `reset`)

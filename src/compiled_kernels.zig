@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Zero-import manifest of prebuilt `mlx_*` KGDAG fusions dispatched by
-//! `src/mlx_compat/kgdag_compiled.zig` and `src/mlx_compat/stock_fused_qmm.zig`
+//! `packages/quickmlx/src/kgdag_compiled.zig` and `packages/quickmlx/src/stock_fused_qmm.zig`
 //! when `-Dexport-mlx-abi=true`.
 //!
 //! Imported directly by both `build.zig` and `src/metal_units.zig`.

@@ -353,7 +353,7 @@ pub const KvCaptureMeta = struct {
 /// `clear()` or `deinit()`. Any standalone `ReplayGraph` that recorded a plugin op (via
 /// `Registry.invokeTensors`, `ctx.replay_graph_raw`, or an attached `Encoder` recorder) must be
 /// cleared or destroyed before `Registry.shutdown()` / `qs_ext_shutdown()`. (`NativeGraph` under
-/// `mlx_compat` enforces shutdown refusal via `RuntimeOwner`.)
+/// `quickmlx` enforces shutdown refusal via `RuntimeOwner`.)
 pub const ReplayGraph = struct {
     allocator: std.mem.Allocator,
     cmds: std.ArrayListUnmanaged(DispatchCmd) = .empty,

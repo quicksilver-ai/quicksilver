@@ -12,7 +12,7 @@ const op_args_scope = [_][]const u8{
     "src/mlx_nax_gemm.zig",
     "src/mlx_nax_qmm.zig",
     "src/mlx_nax_sdpa.zig",
-    "src/custom_kernel.zig",
+    "packages/quickmlx/src/custom_kernel.zig",
     "src/ext/plugin_registry.zig",
 };
 
@@ -222,7 +222,7 @@ pub const rows = [_]Row{
         .scope = &.{""},
         .owners = &.{
             .{ .path = "src/encoder.zig" },
-            .{ .path = "src/mlx_compat/mlx.zig" },
+            .{ .path = "packages/quickmlx/src/mlx.zig" },
             .{ .path = "src/op_contract/root.zig" },
             .{ .path = "src/replay.zig" },
         },
@@ -240,7 +240,7 @@ pub const rows = [_]Row{
         .added_by = "op-args-t0",
         .scope = &.{""},
         .owners = &.{
-            .{ .path = "src/mlx_compat/mlx.zig" },
+            .{ .path = "packages/quickmlx/src/mlx.zig" },
             .{ .path = "src/op_contract/root.zig" },
         },
         .include_tests = false,
@@ -315,7 +315,7 @@ pub const rows = [_]Row{
             .{ .path = "src/replay.zig", .decl = "ReplayGraph.bakeReplayBatch" },
             .{ .path = "src/replay.zig", .decl = "ReplayGraph.replayWithModeForKvPool" },
             // Holds back and reorders commands that `Encoder` has already validated (#579).
-            .{ .path = "src/mlx_compat/order_window.zig" },
+            .{ .path = "packages/quickmlx/src/order_window.zig" },
             .{ .path = "src/backend/backend.zig" },
             .{ .path = "src/backend/metal.zig" },
             .{ .path = "src/backend/cuda.zig" },
@@ -633,7 +633,7 @@ test "OA-V1, OA-V1-W, OA-V1-Z2: validate* camel_prefix semantics, witness refusa
             defer st_t.deinit(a);
             var r_t: zc.Report = .{};
             defer r_t.deinit(a);
-            for ([_][]const u8{ "src/encoder.zig", "src/mlx_compat/mlx.zig", "src/op_contract/root.zig", "src/replay.zig" }) |owner_p| {
+            for ([_][]const u8{ "src/encoder.zig", "packages/quickmlx/src/mlx.zig", "src/op_contract/root.zig", "src/replay.zig" }) |owner_p| {
                 try zc.rules.checkBytes(a, owner_p, dt_src, &single_t, NO_ALLOW, &st_t, &r_t);
             }
             try st_t.finalize(a, &single_t, NO_ALLOW, &r_t);
@@ -644,7 +644,7 @@ test "OA-V1, OA-V1-W, OA-V1-Z2: validate* camel_prefix semantics, witness refusa
             defer st_t.deinit(a);
             var r_bad_t: zc.Report = .{};
             defer r_bad_t.deinit(a);
-            for ([_][]const u8{ "src/encoder.zig", "src/mlx_compat/mlx.zig", "src/op_contract/root.zig", "src/replay.zig" }) |owner_p| {
+            for ([_][]const u8{ "src/encoder.zig", "packages/quickmlx/src/mlx.zig", "src/op_contract/root.zig", "src/replay.zig" }) |owner_p| {
                 try zc.rules.checkBytes(a, owner_p, "pub const ok = 1;\n", &single_t, NO_ALLOW, &st_t, &r_bad_t);
             }
             try zc.rules.checkBytes(a, "src/ops.zig", dt_src, &single_t, NO_ALLOW, &st_t, &r_bad_t);
@@ -661,7 +661,7 @@ test "OA-V1, OA-V1-W, OA-V1-Z2: validate* camel_prefix semantics, witness refusa
             var r_tm: zc.Report = .{};
             defer r_tm.deinit(a);
             try zc.rules.checkBytes(a, "src/op_contract/root.zig", "pub const ok = 1;\n", &single_tm, NO_ALLOW, &st_tm, &r_tm);
-            try zc.rules.checkBytes(a, "src/mlx_compat/mlx.zig", tm_src, &single_tm, NO_ALLOW, &st_tm, &r_tm);
+            try zc.rules.checkBytes(a, "packages/quickmlx/src/mlx.zig", tm_src, &single_tm, NO_ALLOW, &st_tm, &r_tm);
             try st_tm.finalize(a, &single_tm, NO_ALLOW, &r_tm);
             try std.testing.expectEqual(@as(usize, 0), r_tm.findings.items.len);
         }
@@ -671,7 +671,7 @@ test "OA-V1, OA-V1-W, OA-V1-Z2: validate* camel_prefix semantics, witness refusa
             var r_tm_bad: zc.Report = .{};
             defer r_tm_bad.deinit(a);
             try zc.rules.checkBytes(a, "src/op_contract/root.zig", "pub const ok = 1;\n", &single_tm, NO_ALLOW, &st_tm, &r_tm_bad);
-            try zc.rules.checkBytes(a, "src/mlx_compat/mlx.zig", "pub const ok = 1;\n", &single_tm, NO_ALLOW, &st_tm, &r_tm_bad);
+            try zc.rules.checkBytes(a, "packages/quickmlx/src/mlx.zig", "pub const ok = 1;\n", &single_tm, NO_ALLOW, &st_tm, &r_tm_bad);
             try zc.rules.checkBytes(a, "src/replay.zig", tm_src, &single_tm, NO_ALLOW, &st_tm, &r_tm_bad);
             try st_tm.finalize(a, &single_tm, NO_ALLOW, &r_tm_bad);
             try expectSingleFinding(&r_tm_bad, "OA-V1-TM", 1, 26, "f");
@@ -697,7 +697,7 @@ test "OA-V1, OA-V1-W, OA-V1-Z2: validate* camel_prefix semantics, witness refusa
             defer r_tr_bad.deinit(a);
             try zc.rules.checkBytes(a, "src/op_contract/root.zig", "pub const ok = 1;\n", &single_tr, NO_ALLOW, &st_tr, &r_tr_bad);
             try zc.rules.checkBytes(a, "src/replay.zig", "pub const ok = 1;\n", &single_tr, NO_ALLOW, &st_tr, &r_tr_bad);
-            try zc.rules.checkBytes(a, "src/mlx_compat/mlx.zig", tr_src, &single_tr, NO_ALLOW, &st_tr, &r_tr_bad);
+            try zc.rules.checkBytes(a, "packages/quickmlx/src/mlx.zig", tr_src, &single_tr, NO_ALLOW, &st_tr, &r_tr_bad);
             try st_tr.finalize(a, &single_tr, NO_ALLOW, &r_tr_bad);
             try expectSingleFinding(&r_tr_bad, "OA-V1-TR", 1, 26, "f");
         }
@@ -721,7 +721,7 @@ test "OA-V1, OA-V1-W, OA-V1-Z2: validate* camel_prefix semantics, witness refusa
             "src/backend/cuda.zig",
             "src/backend/hip.zig",
             "src/backend/rdna4_hsa.zig",
-            "src/mlx_compat/order_window.zig",
+            "packages/quickmlx/src/order_window.zig",
             "src/backend/registry.zig",
         };
         const bad_z2_cases = [_]struct { src: []const u8, col: u32 }{

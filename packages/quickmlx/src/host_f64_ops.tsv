@@ -1,5 +1,5 @@
 # Single authoritative list of mlx_compat operations that handle logical `mlx_dtype`
-# (including CPU-only host `float64`). Embedded at comptime by `src/mlx_compat/host_f64_ops.zig`
+# (including CPU-only host `float64`). Embedded at comptime by `packages/quickmlx/src/host_f64_ops.zig`
 # (enforced by `logicalBoxFromArr(comptime op, ...)`) and cross-checked by `scripts/abi/parity.py`
 # (every exported op listed here must be covered by an `f64.*` parity row, and every `f64_stream`
 # op must also be covered in `f64.gpu_refusals`).

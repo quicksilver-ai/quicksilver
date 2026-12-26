@@ -594,7 +594,7 @@ pub const PrewarmEntry = struct {
 
 /// Build-generated list of static Metal `(UnitId, MathMode)` entries marked `prewarm = ...`
 /// in their `.unit` sidecars (`#1477`). Single owner shared by `scripts/qs_aot.zig` and
-/// `src/mlx_compat/prewarm.zig`.
+/// `packages/quickmlx/src/prewarm.zig`.
 pub const prewarm_units: []const PrewarmEntry = blk: {
     @setEvalBranchQuota(2_000_000);
     var count: usize = 0;

@@ -32,7 +32,7 @@ None. The file compiles the kernels for the group sizes 32, 64 and 128 and for 2
 
 ## Dispatch
 
-`chooseQmm` in `src/mlx_compat/stock_route.zig` picks the kernel, and `encodeQmm` starts it. The unit is `kg_gather_quantized_qmm_nax`.
+`chooseQmm` in `packages/quickmlx/src/stock_route.zig` picks the kernel, and `encodeQmm` starts it. The unit is `kg_gather_quantized_qmm_nax`.
 
 | Kernel | Used for | Threadgroups | Threads in one |
 |---|---|---|---|
@@ -41,7 +41,7 @@ None. The file compiles the kernels for the group sizes 32, 64 and 128 and for 2
 | `affine_qmm_n_nax` | weights as stored, 4 rows or more, `K` and `N` multiples of 64 | `(N/64, M/64, 1)` | 128 |
 | `affine_qmv_nax` | transposed weights, few rows, when `useQmvMma` allows it | `(N/32, 1, 1)` | 256 |
 
-Divisions are rounded up. `bm` is 32 or 64 rows. `useQmvMma` is in `src/mlx_compat/stock_route.zig`. The number of rows it needs depends on the number of bits.
+Divisions are rounded up. `bm` is 32 or 64 rows. `useQmvMma` is in `packages/quickmlx/src/stock_route.zig`. The number of rows it needs depends on the number of bits.
 
 - Other shapes go to `qs_mlx_quantized_qmm.metal` and `qs_mlx_quantized_qmv_bf16.metal`, also on GPUs with NAX.
 - The unit needs Metal 4.0.
