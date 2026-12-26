@@ -1031,8 +1031,14 @@ test "binary_inspect: parseVersion and compareVersion numeric dotted tuples" {
 
 test "binary_inspect: inspectBinaryFile accepts clean Mach-O dylib/exec and rejects every violation" {
     const a = std.testing.allocator;
+    const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
+    const root_abs = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root_abs);
+    var root_dir = try fsopen.openDir(a, fsopen.CWD, root_abs, .{ .source = .typed, .max_bytes = 0 });
+    defer root_dir.close();
+    const dir_fd = root_dir.fd;
 
     const good_dylib = try TestBuilders.buildSyntheticMachoAlloc(
         a,
@@ -1052,12 +1058,12 @@ test "binary_inspect: inspectBinaryFile accepts clean Mach-O dylib/exec and reje
         .role = .shared_library,
         .max_minos = .{ .major = 15, .minor = 0, .patch = 0 },
     };
-    const r = try TestBuilders.writeAndInspect(a, tmp.dir.handle, "good.dylib", good_dylib, dylib_pol);
+    const r = try TestBuilders.writeAndInspect(a, dir_fd, "good.dylib", good_dylib, dylib_pol);
     try std.testing.expect(r.has_code_signature);
     try std.testing.expectEqual(@as(u32, 15), r.minos.?.major);
 
     // Wrong role (executable policy against MH_DYLIB)
-    try std.testing.expectError(error.WrongBinaryRole, TestBuilders.writeAndInspect(a, tmp.dir.handle, "role.dylib", good_dylib, .{
+    try std.testing.expectError(error.WrongBinaryRole, TestBuilders.writeAndInspect(a, dir_fd, "role.dylib", good_dylib, .{
         .expected_os = "macos",
         .expected_arch = "arm64",
         .role = .executable,
@@ -1065,7 +1071,7 @@ test "binary_inspect: inspectBinaryFile accepts clean Mach-O dylib/exec and reje
     }));
 
     // Wrong arch (x86_64 policy against arm64 binary)
-    try std.testing.expectError(error.WrongOsOrArch, TestBuilders.writeAndInspect(a, tmp.dir.handle, "arch.dylib", good_dylib, .{
+    try std.testing.expectError(error.WrongOsOrArch, TestBuilders.writeAndInspect(a, dir_fd, "arch.dylib", good_dylib, .{
         .expected_os = "macos",
         .expected_arch = "x86_64",
         .role = .shared_library,
@@ -1084,7 +1090,7 @@ test "binary_inspect: inspectBinaryFile accepts clean Mach-O dylib/exec and reje
         &.{},
     );
     defer a.free(high_minos);
-    try std.testing.expectError(error.MinOsExceeded, TestBuilders.writeAndInspect(a, tmp.dir.handle, "himinos.dylib", high_minos, dylib_pol));
+    try std.testing.expectError(error.MinOsExceeded, TestBuilders.writeAndInspect(a, dir_fd, "himinos.dylib", high_minos, dylib_pol));
 
     // Missing LC_CODE_SIGNATURE on macOS arm64
     const unsigned = try TestBuilders.buildSyntheticMachoAlloc(
@@ -1098,7 +1104,7 @@ test "binary_inspect: inspectBinaryFile accepts clean Mach-O dylib/exec and reje
         &.{},
     );
     defer a.free(unsigned);
-    try std.testing.expectError(error.MissingCodeSignature, TestBuilders.writeAndInspect(a, tmp.dir.handle, "unsigned", unsigned, .{
+    try std.testing.expectError(error.MissingCodeSignature, TestBuilders.writeAndInspect(a, dir_fd, "unsigned", unsigned, .{
         .expected_os = "macos",
         .expected_arch = "arm64",
         .role = .executable,
@@ -1117,7 +1123,7 @@ test "binary_inspect: inspectBinaryFile accepts clean Mach-O dylib/exec and reje
         &.{},
     );
     defer a.free(bad_dep);
-    try std.testing.expectError(error.DisallowedDynamicLibPath, TestBuilders.writeAndInspect(a, tmp.dir.handle, "baddep.dylib", bad_dep, dylib_pol));
+    try std.testing.expectError(error.DisallowedDynamicLibPath, TestBuilders.writeAndInspect(a, dir_fd, "baddep.dylib", bad_dep, dylib_pol));
 
     // Forbidden absolute LC_ID_DYLIB
     const bad_id = try TestBuilders.buildSyntheticMachoAlloc(
@@ -1131,7 +1137,7 @@ test "binary_inspect: inspectBinaryFile accepts clean Mach-O dylib/exec and reje
         &.{},
     );
     defer a.free(bad_id);
-    try std.testing.expectError(error.DisallowedDynamicLibPath, TestBuilders.writeAndInspect(a, tmp.dir.handle, "badid.dylib", bad_id, dylib_pol));
+    try std.testing.expectError(error.DisallowedDynamicLibPath, TestBuilders.writeAndInspect(a, dir_fd, "badid.dylib", bad_id, dylib_pol));
 
     // Forbidden absolute LC_RPATH
     const bad_rpath = try TestBuilders.buildSyntheticMachoAlloc(
@@ -1145,7 +1151,7 @@ test "binary_inspect: inspectBinaryFile accepts clean Mach-O dylib/exec and reje
         &.{"/opt/homebrew/lib"},
     );
     defer a.free(bad_rpath);
-    try std.testing.expectError(error.DisallowedRpath, TestBuilders.writeAndInspect(a, tmp.dir.handle, "badrpath", bad_rpath, .{
+    try std.testing.expectError(error.DisallowedRpath, TestBuilders.writeAndInspect(a, dir_fd, "badrpath", bad_rpath, .{
         .expected_os = "macos",
         .expected_arch = "arm64",
         .role = .executable,
@@ -1155,8 +1161,14 @@ test "binary_inspect: inspectBinaryFile accepts clean Mach-O dylib/exec and reje
 
 test "binary_inspect: Fat Mach-O checks every slice (accepts clean multi-slice, rejects poisoned non-host slice)" {
     const a = std.testing.allocator;
+    const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
+    const root_abs = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root_abs);
+    var root_dir = try fsopen.openDir(a, fsopen.CWD, root_abs, .{ .source = .typed, .max_bytes = 0 });
+    defer root_dir.close();
+    const dir_fd = root_dir.fd;
 
     const arm64_ok = try TestBuilders.buildSyntheticMachoAlloc(
         a,
@@ -1210,32 +1222,38 @@ test "binary_inspect: Fat Mach-O checks every slice (accepts clean multi-slice, 
         .role = .shared_library,
         .max_minos = .{ .major = 15, .minor = 0, .patch = 0 },
     };
-    _ = try TestBuilders.writeAndInspect(a, tmp.dir.handle, "fat_ok.dylib", fat_ok, pol);
-    try std.testing.expectError(error.DisallowedDynamicLibPath, TestBuilders.writeAndInspect(a, tmp.dir.handle, "fat_poison.dylib", fat_poison, pol));
+    _ = try TestBuilders.writeAndInspect(a, dir_fd, "fat_ok.dylib", fat_ok, pol);
+    try std.testing.expectError(error.DisallowedDynamicLibPath, TestBuilders.writeAndInspect(a, dir_fd, "fat_poison.dylib", fat_poison, pol));
 
     // Fat binary with NO slice matching the host arch must fail closed with WrongOsOrArch.
     const fat_x64_only = try TestBuilders.buildSyntheticFatAlloc(a, &.{
         .{ .cpu = CPU_TYPE_X86_64, .data = x64_ok },
     });
     defer a.free(fat_x64_only);
-    try std.testing.expectError(error.WrongOsOrArch, TestBuilders.writeAndInspect(a, tmp.dir.handle, "fat_x64_only.dylib", fat_x64_only, pol));
+    try std.testing.expectError(error.WrongOsOrArch, TestBuilders.writeAndInspect(a, dir_fd, "fat_x64_only.dylib", fat_x64_only, pol));
 
     // Malformed / truncated fat and Mach-O inputs
-    try std.testing.expectError(error.InvalidBinaryHeader, TestBuilders.writeAndInspect(a, tmp.dir.handle, "trunc", "short", pol));
+    try std.testing.expectError(error.InvalidBinaryHeader, TestBuilders.writeAndInspect(a, dir_fd, "trunc", "short", pol));
     var bad_fat: [32]u8 = @splat(0);
     std.mem.writeInt(u32, bad_fat[0..4], FAT_MAGIC, .big);
     std.mem.writeInt(u32, bad_fat[4..8], 99, .big); // > MAX_FAT_ARCHES
-    try std.testing.expectError(error.InvalidBinaryHeader, TestBuilders.writeAndInspect(a, tmp.dir.handle, "badfat", &bad_fat, pol));
+    try std.testing.expectError(error.InvalidBinaryHeader, TestBuilders.writeAndInspect(a, dir_fd, "badfat", &bad_fat, pol));
 }
 
 test "binary_inspect: inspectBinaryFile validates ELF64 role, DT_NEEDED, DT_RUNPATH (including empty segment), and rejects malformed" {
     const a = std.testing.allocator;
+    const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
+    const root_abs = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root_abs);
+    var root_dir = try fsopen.openDir(a, fsopen.CWD, root_abs, .{ .source = .typed, .max_bytes = 0 });
+    defer root_dir.close();
+    const dir_fd = root_dir.fd;
 
     const good_elf = try TestBuilders.buildSyntheticElfAlloc(a, ET_DYN, EM_X86_64, false, &.{ "libc.so.6", "libm.so.6" }, "$ORIGIN");
     defer a.free(good_elf);
-    _ = try TestBuilders.writeAndInspect(a, tmp.dir.handle, "good.so", good_elf, .{
+    _ = try TestBuilders.writeAndInspect(a, dir_fd, "good.so", good_elf, .{
         .expected_os = "linux",
         .expected_arch = "x86_64",
         .role = .shared_library,
@@ -1244,19 +1262,19 @@ test "binary_inspect: inspectBinaryFile validates ELF64 role, DT_NEEDED, DT_RUNP
     // PIE executable (ET_DYN + PT_INTERP) rejected as shared_library, accepted as executable
     const pie_exec = try TestBuilders.buildSyntheticElfAlloc(a, ET_DYN, EM_AARCH64, true, &.{"libc.so.6"}, null);
     defer a.free(pie_exec);
-    _ = try TestBuilders.writeAndInspect(a, tmp.dir.handle, "pie_ok", pie_exec, .{
+    _ = try TestBuilders.writeAndInspect(a, dir_fd, "pie_ok", pie_exec, .{
         .expected_os = "linux",
         .expected_arch = "arm64",
         .role = .executable,
     });
-    try std.testing.expectError(error.WrongBinaryRole, TestBuilders.writeAndInspect(a, tmp.dir.handle, "pie_as_so", pie_exec, .{
+    try std.testing.expectError(error.WrongBinaryRole, TestBuilders.writeAndInspect(a, dir_fd, "pie_as_so", pie_exec, .{
         .expected_os = "linux",
         .expected_arch = "arm64",
         .role = .shared_library,
     }));
 
     // Wrong arch (arm64 policy vs x86_64 binary)
-    try std.testing.expectError(error.WrongOsOrArch, TestBuilders.writeAndInspect(a, tmp.dir.handle, "elf_wrong_arch", good_elf, .{
+    try std.testing.expectError(error.WrongOsOrArch, TestBuilders.writeAndInspect(a, dir_fd, "elf_wrong_arch", good_elf, .{
         .expected_os = "linux",
         .expected_arch = "arm64",
         .role = .shared_library,
@@ -1265,7 +1283,7 @@ test "binary_inspect: inspectBinaryFile validates ELF64 role, DT_NEEDED, DT_RUNP
     // Forbidden DT_NEEDED absolute path
     const bad_needed = try TestBuilders.buildSyntheticElfAlloc(a, ET_DYN, EM_X86_64, false, &.{"/home/builder/libfoo.so"}, null);
     defer a.free(bad_needed);
-    try std.testing.expectError(error.DisallowedDynamicLibPath, TestBuilders.writeAndInspect(a, tmp.dir.handle, "bad_needed.so", bad_needed, .{
+    try std.testing.expectError(error.DisallowedDynamicLibPath, TestBuilders.writeAndInspect(a, dir_fd, "bad_needed.so", bad_needed, .{
         .expected_os = "linux",
         .expected_arch = "x86_64",
         .role = .shared_library,
@@ -1274,7 +1292,7 @@ test "binary_inspect: inspectBinaryFile validates ELF64 role, DT_NEEDED, DT_RUNP
     // Forbidden DT_RUNPATH absolute path
     const bad_runpath = try TestBuilders.buildSyntheticElfAlloc(a, ET_DYN, EM_X86_64, false, &.{"libc.so.6"}, "/opt/custom/lib");
     defer a.free(bad_runpath);
-    try std.testing.expectError(error.DisallowedRpath, TestBuilders.writeAndInspect(a, tmp.dir.handle, "bad_rp.so", bad_runpath, .{
+    try std.testing.expectError(error.DisallowedRpath, TestBuilders.writeAndInspect(a, dir_fd, "bad_rp.so", bad_runpath, .{
         .expected_os = "linux",
         .expected_arch = "x86_64",
         .role = .shared_library,
@@ -1283,7 +1301,7 @@ test "binary_inspect: inspectBinaryFile validates ELF64 role, DT_NEEDED, DT_RUNP
     // Empty rpath entry (`$ORIGIN:` -> POSIX CWD `.`) must be refused!
     const empty_seg_rp = try TestBuilders.buildSyntheticElfAlloc(a, ET_DYN, EM_X86_64, false, &.{"libc.so.6"}, "$ORIGIN:");
     defer a.free(empty_seg_rp);
-    try std.testing.expectError(error.DisallowedRpath, TestBuilders.writeAndInspect(a, tmp.dir.handle, "empty_rp.so", empty_seg_rp, .{
+    try std.testing.expectError(error.DisallowedRpath, TestBuilders.writeAndInspect(a, dir_fd, "empty_rp.so", empty_seg_rp, .{
         .expected_os = "linux",
         .expected_arch = "x86_64",
         .role = .shared_library,
@@ -1303,7 +1321,7 @@ test "binary_inspect: inspectBinaryFile validates ELF64 role, DT_NEEDED, DT_RUNP
             std.mem.writeInt(i64, no_strtab[off..][0..8], 21, .little);
         }
     }
-    try std.testing.expectError(error.InvalidBinaryHeader, TestBuilders.writeAndInspect(a, tmp.dir.handle, "no_strtab.so", no_strtab, .{
+    try std.testing.expectError(error.InvalidBinaryHeader, TestBuilders.writeAndInspect(a, dir_fd, "no_strtab.so", no_strtab, .{
         .expected_os = "linux",
         .expected_arch = "x86_64",
         .role = .shared_library,
@@ -1311,8 +1329,14 @@ test "binary_inspect: inspectBinaryFile validates ELF64 role, DT_NEEDED, DT_RUNP
 }
 
 test "error-path: decodeFatTableAlloc, parseMacho64Header, parseElfHeader, inspectBinarySource, inspectBinaryBytes, inspectBinaryFile, TestBuilders.buildSyntheticMachoAlloc, TestBuilders.buildSyntheticFatAlloc, TestBuilders.buildSyntheticElfAlloc, TestBuilders.writeAndInspect" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
+    const root_abs = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root_abs);
+    var root_dir = try fsopen.openDir(a, fsopen.CWD, root_abs, .{ .source = .typed, .max_bytes = 0 });
+    defer root_dir.close();
 
     const runs = try qsgate.run(struct {
         fn body(alloc: Allocator, dir_fd: fsopen.Fd) !void {
@@ -1376,6 +1400,6 @@ test "error-path: decodeFatTableAlloc, parseMacho64Header, parseElfHeader, inspe
                 .max_minos = .{ .major = 15, .minor = 0, .patch = 0 },
             });
         }
-    }.body, .{tmp.dir.handle});
+    }.body, .{root_dir.fd});
     try std.testing.expect(runs >= 4);
 }

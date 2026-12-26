@@ -7458,49 +7458,55 @@ test "Q3 archive rejects traversal, link descendants, duplicate paths and oversi
 
     // Strict release archive policy (#1641): refuse .git segments, symlinks, hardlinks,
     // special files (block/char/fifo), setuid/setgid/sticky mode bits, and entry/byte limits,
-    // while non-strict tar installs still tolerate sticky-bit directories (e.g. drwxrwxrwt).
+    // while non-strict tar installs still tolerate sticky-bit directories, .git, and safe symlinks.
+    // Every listing line ends with the exact member name (`tar -tvf` format) so each failure is
+    // proven by its own rule rather than a member-name mismatch.
     try validateMembersWithLimitsAndPolicy(
         a,
         "root/\nroot/file\n",
-        "drwxrwxrwt 0 0 0 2026-12-16 10:00 root\n-rw-r--r-- 0 0 4 2026-12-16 10:00 file\n",
+        "drwxrwxrwt 0 0 0 2026-12-16 10:00 root/\n-rw-r--r-- 0 0 4 2026-12-16 10:00 root/file\n",
         false,
         .{},
         false,
     );
     try std.testing.expectError(
         error.PathEscape,
-        validateMembersWithLimitsAndPolicy(a, "root/\nroot/file\n", "drwxrwxrwt 0 0 0 2026-12-16 10:00 root\n-rw-r--r-- 0 0 4 2026-12-16 10:00 file\n", false, .{}, true),
+        validateMembersWithLimitsAndPolicy(a, "root/\nroot/file\n", "drwxrwxrwt 0 0 0 2026-12-16 10:00 root/\n-rw-r--r-- 0 0 4 2026-12-16 10:00 root/file\n", false, .{}, true),
+    );
+    try validateMembersWithLimitsAndPolicy(a, "root/bin\n", "-rwxr-xr-x 0 0 4 2026-12-16 10:00 root/bin\n", false, .{}, true);
+    try std.testing.expectError(
+        error.PathEscape,
+        validateMembersWithLimitsAndPolicy(a, "root/bin\n", "-rwsr-xr-x 0 0 4 2026-12-16 10:00 root/bin\n", false, .{}, true),
     );
     try std.testing.expectError(
         error.PathEscape,
-        validateMembersWithLimitsAndPolicy(a, "root/bin\n", "-rwsr-xr-x 0 0 4 2026-12-16 10:00 bin\n", false, .{}, true),
+        validateMembersWithLimitsAndPolicy(a, "root/bin\n", "-rwxr-sr-x 0 0 4 2026-12-16 10:00 root/bin\n", false, .{}, true),
+    );
+    try validateMembersWithLimitsAndPolicy(a, "pkg/.git/config\n", "-rw-r--r-- 0 0 4 2026-12-16 10:00 pkg/.git/config\n", false, .{}, false);
+    try std.testing.expectError(
+        error.PathEscape,
+        validateMembersWithLimitsAndPolicy(a, "pkg/.git/config\n", "-rw-r--r-- 0 0 4 2026-12-16 10:00 pkg/.git/config\n", false, .{}, true),
+    );
+    try validateMembersWithLimitsAndPolicy(a, "pkg/link\n", "lrwxr-xr-x 0 0 0 2026-12-16 10:00 pkg/link -> a\n", false, .{}, false);
+    try std.testing.expectError(
+        error.PathEscape,
+        validateMembersWithLimitsAndPolicy(a, "pkg/link\n", "lrwxr-xr-x 0 0 0 2026-12-16 10:00 pkg/link -> a\n", false, .{}, true),
     );
     try std.testing.expectError(
         error.PathEscape,
-        validateMembersWithLimitsAndPolicy(a, "root/bin\n", "-rwxr-sr-x 0 0 4 2026-12-16 10:00 bin\n", false, .{}, true),
-    );
-    try std.testing.expectError(
-        error.PathEscape,
-        validateMembersWithLimitsAndPolicy(a, "pkg/.git/config\n", "-rw-r--r-- 0 0 4 2026-12-16 10:00 config\n", false, .{}, true),
-    );
-    try std.testing.expectError(
-        error.PathEscape,
-        validateMembersWithLimitsAndPolicy(a, "pkg/link\n", "lrwxr-xr-x 0 0 0 2026-12-16 10:00 link -> a\n", false, .{}, true),
-    );
-    try std.testing.expectError(
-        error.PathEscape,
-        validateMembersWithLimitsAndPolicy(a, "pkg/hard\n", "hrw-r--r-- 0 0 0 2026-12-16 10:00 hard link to a\n", false, .{}, true),
+        validateMembersWithLimitsAndPolicy(a, "pkg/hard\n", "hrw-r--r-- 0 0 0 2026-12-16 10:00 pkg/hard link to a\n", false, .{}, true),
     );
     for ([_][]const u8{
-        "brw-r--r-- 0 0 0 2026-12-16 10:00 dev\n",
-        "crw-r--r-- 0 0 0 2026-12-16 10:00 dev\n",
-        "prw-r--r-- 0 0 0 2026-12-16 10:00 fifo\n",
+        "brw-r--r-- 0 0 0 2026-12-16 10:00 pkg/special\n",
+        "crw-r--r-- 0 0 0 2026-12-16 10:00 pkg/special\n",
+        "prw-r--r-- 0 0 0 2026-12-16 10:00 pkg/special\n",
     }) |special_line| {
         try std.testing.expectError(
             error.PathEscape,
             validateMembersWithLimitsAndPolicy(a, "pkg/special\n", special_line, false, .{}, true),
         );
     }
+    try validateMembersWithLimitsAndPolicy(a, "pkg/special\n", "-rw-r--r-- 0 0 0 2026-12-16 10:00 pkg/special\n", false, .{}, true);
     try std.testing.expectError(
         error.ArchiveTooLarge,
         validateMembersWithLimitsAndPolicy(a, "root\na\nb\n", tar_big, false, .{ .max_entries = 2, .max_uncompressed_bytes = 100 }, true),
