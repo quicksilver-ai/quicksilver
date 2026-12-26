@@ -592,7 +592,7 @@ NON_GPU_GLOBS: tuple[str, ...] = (
     "scripts/abi/test-check-model.py",
     "src/op_contract_tests.zig",
     "src/tests.zig",
-    "src/abi_facts_tests.zig",
+    "tests/abi_facts_tests.zig",
     "src/ext_cabi_tests.zig",
     "src/env_load_order_test.zig",
     "src/memory_budget_owner_tests.zig",
@@ -1783,6 +1783,7 @@ LINUX_TSAN_GLOBS: tuple[str, ...] = (
     "src/types.zig",
     "src/tests.zig",
     "src/*_test*.zig",
+    "tests/abi_facts_tests.zig",
     "gpu_tests.zig",
     "packages/quickserve/**",
     "packages/quickengine/**",
@@ -1823,7 +1824,7 @@ LINUX_FSOPEN_GLOBS: tuple[str, ...] = (
 )
 
 LINUX_MG1_GLOBS: tuple[str, ...] = (
-    "src/zigcheck/**",
+    "tools/zigcheck/**",
     "scripts/test-mg1-*",
     "scripts/check-package-graph*",
     "packages/groups/**/*.unit",

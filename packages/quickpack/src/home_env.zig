@@ -62,7 +62,26 @@ pub fn commandBinDir(allocator: Allocator, env: HomeEnv) error{ HomeNotSet, OutO
     return (try commandBinDirOptional(allocator, env)) orelse return error.HomeNotSet;
 }
 
-test "error-path: quickpackHomeOptional, quickpackHome, commandBinDirOptional, commandBinDir" {
+/// Single owner for the per-user Quickpack config directory (`$XDG_CONFIG_HOME/qpk` when
+/// `XDG_CONFIG_HOME` is an absolute non-empty path, otherwise `$HOME/.config/qpk`).
+pub fn qpkConfigDirOptional(allocator: Allocator, env: HomeEnv) Allocator.Error!?[]u8 {
+    if (env.xdg_config_home) |xdg| {
+        const t = std.mem.trimEnd(u8, xdg, "/");
+        if (t.len > 0 and std.fs.path.isAbsolute(t)) {
+            return try std.fmt.allocPrint(allocator, "{s}/qpk", .{t});
+        }
+    }
+    const home = env.home orelse return null;
+    const trimmed_home = std.mem.trimEnd(u8, home, "/");
+    if (trimmed_home.len == 0) return null;
+    return try std.fmt.allocPrint(allocator, "{s}/.config/qpk", .{trimmed_home});
+}
+
+pub fn qpkConfigDir(allocator: Allocator, env: HomeEnv) error{ HomeNotSet, OutOfMemory }![]u8 {
+    return (try qpkConfigDirOptional(allocator, env)) orelse return error.HomeNotSet;
+}
+
+test "error-path: quickpackHomeOptional, quickpackHome, commandBinDirOptional, commandBinDir, qpkConfigDirOptional, qpkConfigDir" {
     const a = std.testing.allocator;
     {
         const p = try quickpackHome(a, .{ .quickpack_home = "/tmp/qp", .home = "/tmp/h" });
@@ -93,6 +112,18 @@ test "error-path: quickpackHomeOptional, quickpackHome, commandBinDirOptional, c
     try std.testing.expectError(error.HomeNotSet, quickpackHome(a, .{}));
     try std.testing.expectEqual(@as(?[]u8, null), try commandBinDirOptional(a, .{}));
     try std.testing.expectError(error.HomeNotSet, commandBinDir(a, .{}));
+    {
+        const c = try qpkConfigDir(a, .{ .xdg_config_home = "/tmp/xdg/", .home = "/tmp/h" });
+        defer a.free(c);
+        try std.testing.expectEqualStrings("/tmp/xdg/qpk", c);
+    }
+    {
+        const c = try qpkConfigDir(a, .{ .xdg_config_home = "relative/xdg", .home = "/tmp/h/" });
+        defer a.free(c);
+        try std.testing.expectEqualStrings("/tmp/h/.config/qpk", c);
+    }
+    try std.testing.expectEqual(@as(?[]u8, null), try qpkConfigDirOptional(a, .{}));
+    try std.testing.expectError(error.HomeNotSet, qpkConfigDir(a, .{}));
 
     const runs = try qsgate.run(struct {
         fn body(alloc: Allocator) !void {
@@ -102,6 +133,9 @@ test "error-path: quickpackHomeOptional, quickpackHome, commandBinDirOptional, c
             if (try commandBinDirOptional(alloc, .{ .install_dir = "/tmp/bin" })) |b| alloc.free(b);
             const b2 = try commandBinDir(alloc, .{ .home = "/tmp/h" });
             alloc.free(b2);
+            if (try qpkConfigDirOptional(alloc, .{ .xdg_config_home = "/tmp/xdg" })) |c| alloc.free(c);
+            const c2 = try qpkConfigDir(alloc, .{ .home = "/tmp/h" });
+            alloc.free(c2);
         }
     }.body, .{});
     try std.testing.expect(runs >= 4);

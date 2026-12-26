@@ -25,6 +25,9 @@ pub const DEFAULT_HOST: []const u8 = "127.0.0.1";
 pub const DEFAULT_PORT: u16 = 8080;
 pub const DEFAULT_MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
 pub const DEFAULT_MAX_CONNECTIONS: u32 = 32;
+pub const DEFAULT_HEAD_READ_TIMEOUT_MS: u32 = 30_000;
+pub const DEFAULT_BODY_IDLE_TIMEOUT_MS: u32 = 60_000;
+pub const DEFAULT_KEEP_ALIVE_IDLE_TIMEOUT_MS: u32 = 60_000;
 pub const READ_HEADER_BUF_BYTES: usize = 16 * 1024;
 const MAX_CHUNK_LINE_BYTES: usize = 4096;
 const MAX_CHUNK_TRAILER_BYTES: usize = READ_HEADER_BUF_BYTES;
@@ -34,6 +37,9 @@ pub const ServerConfig = struct {
     port: u16 = DEFAULT_PORT,
     max_connections: u32 = DEFAULT_MAX_CONNECTIONS,
     max_body_bytes: usize = DEFAULT_MAX_BODY_BYTES,
+    head_read_timeout_ms: u32 = DEFAULT_HEAD_READ_TIMEOUT_MS,
+    body_idle_timeout_ms: u32 = DEFAULT_BODY_IDLE_TIMEOUT_MS,
+    keep_alive_idle_timeout_ms: u32 = DEFAULT_KEEP_ALIVE_IDLE_TIMEOUT_MS,
     api_key: ?[]const u8 = null,
     sampling_defaults: qe.Sampling = .{},
     chat_template: tokenizer.TemplateStatus = .unavailable,
@@ -510,30 +516,56 @@ pub const HttpServer = struct {
 
         var read_buf: [READ_HEADER_BUF_BYTES]u8 = undefined;
         var write_buf: [16 * 1024]u8 = undefined;
-        var sr = stream.reader(self.io, &read_buf);
+        var deadline_reader = ConnectionReadDeadline.init(
+            fd,
+            self.io,
+            &read_buf,
+            self.config.head_read_timeout_ms,
+            self.config.body_idle_timeout_ms,
+            self.config.keep_alive_idle_timeout_ms,
+        );
         var sw = stream.writer(self.io, &write_buf);
-        var http_srv = std.http.Server.init(&sr.interface, &sw.interface);
+        var http_srv = std.http.Server.init(&deadline_reader.interface, &sw.interface);
 
+        var is_keep_alive = false;
         while (!self.shutting_down.load(.acquire)) {
-            var req = http_srv.receiveHead() catch |err| switch (err) {
-                error.HttpConnectionClosing => return,
-                error.HttpHeadersOversize => {
-                    sendHeadErrorAndClose(&sw.interface, fd, "431 Request Header Fields Too Large", "headers too large");
-                    return;
-                },
-                error.HttpHeadersInvalid => {
-                    sendHeadErrorAndClose(&sw.interface, fd, "400 Bad Request", "malformed HTTP request");
-                    return;
-                },
-                else => return,
+            deadline_reader.beginRequestHead(is_keep_alive);
+            var req = http_srv.receiveHead() catch |err| {
+                deadline_reader.endRequestRead();
+                switch (err) {
+                    error.HttpConnectionClosing => return,
+                    error.HttpHeadersOversize => {
+                        sendHeadErrorAndClose(&sw.interface, fd, "431 Request Header Fields Too Large", "headers too large");
+                        return;
+                    },
+                    error.HttpHeadersInvalid => {
+                        sendHeadErrorAndClose(&sw.interface, fd, "400 Bad Request", "malformed HTTP request");
+                        return;
+                    },
+                    else => {
+                        if (deadline_reader.timeout_kind == .head) {
+                            sendHeadErrorAndClose(&sw.interface, fd, "408 Request Timeout", "request header read timed out");
+                        }
+                        return;
+                    },
+                }
             };
+            // Head complete: disarm the head deadline immediately so bodyless requests
+            // and downstream prefill/decode/streaming run without a read timeout.
+            deadline_reader.endRequestRead();
 
-            self.handleRequest(&req, fd);
+            self.handleRequest(&req, &deadline_reader, fd);
             if (!req.head.keep_alive) return;
+            is_keep_alive = true;
         }
     }
 
-    fn handleRequest(self: *HttpServer, req: *std.http.Server.Request, client_fd: std.posix.fd_t) void {
+    fn handleRequest(
+        self: *HttpServer,
+        req: *std.http.Server.Request,
+        deadline_reader: *ConnectionReadDeadline,
+        client_fd: std.posix.fd_t,
+    ) void {
         const t_start_ns = self.config.diag_clock.nowNs(self.io);
         const t_start_wall_ns = std.Io.Clock.awake.now(self.io).nanoseconds;
         var arena_impl = std.heap.ArenaAllocator.init(self.allocator);
@@ -691,7 +723,7 @@ pub const HttpServer = struct {
                 });
                 return;
             }
-            const body = readBodyOrRespond(req, arena, content_length, self.config.max_body_bytes, client_fd) orelse return;
+            const body = readBodyOrRespond(req, deadline_reader, arena, content_length, self.config.max_body_bytes, client_fd) orelse return;
             openai.handleTokenize(req, arena, self.tok, body);
             return;
         }
@@ -706,7 +738,7 @@ pub const HttpServer = struct {
                 });
                 return;
             }
-            const body = readBodyOrRespond(req, arena, content_length, self.config.max_body_bytes, client_fd) orelse return;
+            const body = readBodyOrRespond(req, deadline_reader, arena, content_length, self.config.max_body_bytes, client_fd) orelse return;
             var comp_diag = diag_ctx;
             comp_diag.t_after_body_wall_ns = std.Io.Clock.awake.now(self.io).nanoseconds;
             openai.handleCompletions(req, self.io, arena, self.allocator, self.host, self.tok, body, self.config.sampling_defaults, self.tracker(client_fd), comp_diag, self.config.prompt_logits_dump_enabled);
@@ -735,7 +767,7 @@ pub const HttpServer = struct {
                     return;
                 },
             };
-            const body = readBodyOrRespond(req, arena, content_length, self.config.max_body_bytes, client_fd) orelse return;
+            const body = readBodyOrRespond(req, deadline_reader, arena, content_length, self.config.max_body_bytes, client_fd) orelse return;
             var chat_diag = diag_ctx;
             chat_diag.t_after_body_wall_ns = std.Io.Clock.awake.now(self.io).nanoseconds;
             chat_completions.handleChatCompletions(req, self.io, arena, self.allocator, self.host, self.tok, chat_tpl, body, self.config.sampling_defaults, self.tracker(client_fd), chat_diag);
@@ -798,14 +830,154 @@ fn sendHeadErrorAndClose(w: *std.Io.Writer, fd: std.posix.fd_t, status_line: []c
     gracefulHalfClose(fd);
 }
 
+const ReaderLimit = @FieldType(std.Io.Reader.Limited, "remaining");
+
+/// Single owner for per-connection HTTP read time limits (#1839):
+/// - `awaiting_first_byte`: waits for the first byte of a fresh or idle keep-alive request;
+///   timing out before any byte arrives closes silently (`timeout_kind = .idle`).
+/// - `head_total`: once >= 1 byte of a request arrives, bounds total time to finish the
+///   request head (`DEFAULT_HEAD_READ_TIMEOUT_MS`); timing out sends `408` and closes.
+/// - `body_idle`: bounds idle pauses between body bytes (`DEFAULT_BODY_IDLE_TIMEOUT_MS`)
+///   for both chunked and `Content-Length` bodies; timing out sends `408` and closes.
+/// - `unlimited`: active once the request is completely read so long prefills or slow
+///   streaming responses are never interrupted.
+const ConnectionReadDeadline = struct {
+    const Phase = union(enum) {
+        awaiting_first_byte: u32,
+        head_total: i128,
+        body_idle: u32,
+        unlimited,
+    };
+
+    const TimeoutKind = enum { none, idle, head, body };
+
+    fd: std.posix.fd_t,
+    io: std.Io,
+    head_timeout_ms: u32,
+    body_idle_timeout_ms: u32,
+    keep_alive_idle_timeout_ms: u32,
+    phase: Phase = .unlimited,
+    timeout_kind: TimeoutKind = .none,
+    interface: std.Io.Reader,
+
+    fn init(
+        fd: std.posix.fd_t,
+        io: std.Io,
+        buffer: []u8,
+        head_timeout_ms: u32,
+        body_idle_timeout_ms: u32,
+        keep_alive_idle_timeout_ms: u32,
+    ) ConnectionReadDeadline {
+        return .{
+            .fd = fd,
+            .io = io,
+            .head_timeout_ms = head_timeout_ms,
+            .body_idle_timeout_ms = body_idle_timeout_ms,
+            .keep_alive_idle_timeout_ms = keep_alive_idle_timeout_ms,
+            .phase = .unlimited,
+            .timeout_kind = .none,
+            .interface = .{
+                .vtable = &.{ .stream = stream },
+                .buffer = buffer,
+                .seek = 0,
+                .end = 0,
+            },
+        };
+    }
+
+    fn nowNs(self: *const ConnectionReadDeadline) i128 {
+        return std.Io.Clock.awake.now(self.io).nanoseconds;
+    }
+
+    fn beginRequestHead(self: *ConnectionReadDeadline, is_keep_alive: bool) void {
+        self.timeout_kind = .none;
+        if (self.interface.bufferedLen() > 0) {
+            self.phase = .{ .head_total = self.nowNs() + @as(i128, self.head_timeout_ms) * std.time.ns_per_ms };
+        } else {
+            self.phase = .{ .awaiting_first_byte = if (is_keep_alive) self.keep_alive_idle_timeout_ms else self.head_timeout_ms };
+        }
+    }
+
+    fn beginRequestBody(self: *ConnectionReadDeadline) void {
+        self.timeout_kind = .none;
+        self.phase = .{ .body_idle = self.body_idle_timeout_ms };
+    }
+
+    fn endRequestRead(self: *ConnectionReadDeadline) void {
+        self.phase = .unlimited;
+    }
+
+    fn stream(r: *std.Io.Reader, w: *std.Io.Writer, limit: ReaderLimit) std.Io.Reader.StreamError!usize {
+        const self: *ConnectionReadDeadline = @alignCast(@fieldParentPtr("interface", r));
+        const dst = limit.slice(try w.writableSliceGreedy(1));
+        if (dst.len == 0) return 0;
+
+        while (true) {
+            const poll_ms: i32 = switch (self.phase) {
+                .unlimited => -1,
+                .awaiting_first_byte => |ms| @intCast(@min(ms, @as(u32, std.math.maxInt(i32)))),
+                .body_idle => |ms| @intCast(@min(ms, @as(u32, std.math.maxInt(i32)))),
+                .head_total => |deadline_ns| blk: {
+                    const rem_ns = deadline_ns - self.nowNs();
+                    if (rem_ns <= 0) {
+                        self.timeout_kind = .head;
+                        return error.ReadFailed;
+                    }
+                    const rem_ms = @divFloor(rem_ns + std.time.ns_per_ms - 1, std.time.ns_per_ms);
+                    break :blk @intCast(@min(rem_ms, @as(i128, std.math.maxInt(i32))));
+                },
+            };
+
+            var pfd = [_]std.posix.pollfd{
+                .{ .fd = self.fd, .events = std.posix.POLL.IN, .revents = 0 },
+            };
+            const ready = std.posix.poll(&pfd, poll_ms) catch return error.ReadFailed;
+            if (ready == 0) {
+                self.timeout_kind = switch (self.phase) {
+                    .awaiting_first_byte => .idle,
+                    .head_total => .head,
+                    .body_idle => .body,
+                    .unlimited => continue,
+                };
+                return error.ReadFailed;
+            }
+
+            const rc = std.c.read(self.fd, dst.ptr, dst.len);
+            if (rc > 0) {
+                const n: usize = @intCast(rc);
+                w.advance(n);
+                if (self.phase == .awaiting_first_byte) {
+                    self.phase = .{ .head_total = self.nowNs() + @as(i128, self.head_timeout_ms) * std.time.ns_per_ms };
+                }
+                return n;
+            }
+            if (rc == 0) return error.EndOfStream;
+            if (std.posix.errno(rc) == .INTR) continue;
+            return error.ReadFailed;
+        }
+    }
+};
+
 fn readBodyOrRespond(
     req: *std.http.Server.Request,
+    deadline_reader: *ConnectionReadDeadline,
     arena: Allocator,
     content_length: ?u64,
     max_body_bytes: usize,
     client_fd: std.posix.fd_t,
 ) ?[]u8 {
+    deadline_reader.beginRequestBody();
+    defer deadline_reader.endRequestRead();
     return readBodyBounded(req, arena, content_length, max_body_bytes) catch |err| {
+        if (err == error.ReadFailed and deadline_reader.timeout_kind == .body) {
+            openai.respondError(req, arena, .{
+                .status = .request_timeout,
+                .message = "request body read timed out",
+                .err_type = "invalid_request_error",
+            });
+            gracefulHalfClose(client_fd);
+            return null;
+        }
         switch (err) {
             error.PayloadTooLarge => openai.respondError(req, arena, .{
                 .status = .payload_too_large,
