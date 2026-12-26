@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-//! KGDAG fused linear dispatch for `qs.llm.Step.linear`.
+//! KGDAG fused linear dispatch for `llm.Step.linear`.
 //!
 //! Validates option schemas at compile time (`parseLinearOptions`, `comptimeOptionTags`) and
 //! resolves `(QuantFormat, LinearPrologueKind, LinearEpilogueKind, narrow)` against the static

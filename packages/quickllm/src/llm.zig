@@ -1,4 +1,4 @@
-//! Native composable LLM interface (`quicksilver.llm`).
+//! Native composable LLM interface (`quickllm.llm`).
 //!
 //! ## Contract Summary
 //! - **Tensor strides & layout**: Every `Step` compute operation expects positive-dimension,
@@ -491,7 +491,7 @@ pub const Step = struct {
     }
 
     /// `KvPool.replay`-only Phase 1/2 bind helper allocating padded replay tables (`#225` Lane B).
-    /// Confined to `src/llm.zig` and `src/kv/pool.zig` by `zigcheck` `KV-2`.
+    /// Confined to `llm.zig` and `kv_pool.zig` by `zigcheck` `KV-2`.
     pub fn bindKvPaddedForReplay(
         self: *Step,
         pool: *kv_pool.KvPool,
@@ -508,7 +508,7 @@ pub const Step = struct {
     }
 
     /// `KvPool.replay`-only replay execution helper (`#225` Lane B).
-    /// Confined to `src/llm.zig` and `src/kv/pool.zig` by `zigcheck` `KV-2`.
+    /// Confined to `llm.zig` and `kv_pool.zig` by `zigcheck` `KV-2`.
     pub fn replayEncodedKvGraph(
         self: *Step,
         pool: *const kv_pool.KvPool,

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Registry- and `DeviceProfile`-driven LLM preflight (`quicksilver.llm`).
+//! Registry- and `DeviceProfile`-driven LLM preflight (`quickllm.llm`).
 //!
 //! Replaces hardcoded backend switches in `llm.preflight()` with frozen `ext.Registry`
 //! kernel-group capability lookups matched against `devmatch.MatchProfile` / `DeviceProfile`.

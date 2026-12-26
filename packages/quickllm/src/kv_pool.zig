@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! `quicksilver.kv.KvPool` — Single GPU Owner of K/V Device Buffers & Lease-Bound Encode Path (`#225` Lane A).
+//! `quickllm.kv_pool.KvPool` — Single GPU Owner of K/V Device Buffers & Lease-Bound Encode Path (`#225` Lane A).
 //!
 //! Borrows a single `*quickcache.Ledger` (pure host state machine), binds it to one `Context`
 //! queue (`Context.queueId()`), allocates per-layer K and V device buffers via `Context.allocBuffer`
@@ -105,7 +105,7 @@ pub const KvPool = struct {
     k_layers: []Buffer,
     v_layers: []Buffer,
     /// Number of live `llm.Step` instances holding a `StepKvLease` (live lease or capture binding)
-    /// pointing at this `KvPool` (`#409` K12; confined to `src/llm.zig` and `src/kv/pool.zig` by `KV-2`).
+    /// pointing at this `KvPool` (`#409` K12; confined to `llm.zig` and `kv_pool.zig` by `KV-2`).
     active_step_bindings: u32 = 0,
     closed: bool = false,
     freed: bool = false,

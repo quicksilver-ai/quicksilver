@@ -59,7 +59,7 @@ None. `TRANSCENDENTAL_ENTRIES` in `packages/groups/llm/root.zig` lists the kerne
 | `qs_llm_dense_gqa_attn_bf16` | `dispatchDenseGqaAttnMetal` | `(SQ, HQ, B)` threadgroups | 32 |
 | `qs_llm_rmsnorm_residual_bf16` | `dispatchRmsNormResidualMetal` | `M` threadgroups | 256 |
 
-- `dispatchRopePagedAppend` and `dispatchPagedGqaAttention` are in `src/kv/kernels.zig`, and `src/kv/pool.zig` calls them. The others are in `src/ext/llm.zig`.
+- `dispatchRopePagedAppend` and `dispatchPagedGqaAttention` are in `src/kv/kernels.zig`, and `packages/quickllm/src/kv_pool.zig` calls them. The others are in `src/ext/llm.zig`.
 - With fusion on, `Step.rmsNorm` right after `Step.add` also runs `qs_llm_rmsnorm_residual_bf16`.
 - The router uses threadgroup memory for 512 floats and 16 ids, `qs_llm_rope_paged_kv_bf16` for 256 floats, and `qs_llm_rmsnorm_residual_bf16` for 8 floats. The others use none.
 - The unit declares `metal` only. `dispatchFusedGateUpImpl` also has a route for CUDA, with its own source in `src/cuda/fused_gate_up.cu`.

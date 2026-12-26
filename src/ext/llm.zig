@@ -9,7 +9,7 @@
 //!   - `gdnStep`: fused DeltaNet / GDN in-place recurrent state step
 //!   - `QuantWeight` + `quantLinear`: unified multi-format quantized linear dispatch
 //!
-//! Paged KV append and attention live behind `qs.kv.KvPool` + `qs.llm.Step` (`src/kv/kernels.zig`).
+//! Paged KV append and attention live behind `quickllm.kv_pool.KvPool` + `quickllm.llm.Step` (`src/kv/kernels.zig`).
 
 const std = @import("std");
 const op_contract = @import("op_contract");

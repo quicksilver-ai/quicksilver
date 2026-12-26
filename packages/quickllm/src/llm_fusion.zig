@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Single-owner fusion contract matcher and accounting for `qs.llm.Step`.
+//! Single-owner fusion contract matcher and accounting for `llm.Step`.
 //!
 //! Design invariants:
 //! - Zero heap allocations and zero shader compilation on the step-recording path.
@@ -48,7 +48,7 @@ pub const FusionDiagnostic = struct {
     detail: []const u8,
 };
 
-/// Observational launch and fusion accounting for a `qs.llm.Step`.
+/// Observational launch and fusion accounting for a `llm.Step`.
 pub const FusionStats = struct {
     launches_before: u32,
     launches_after: u32,

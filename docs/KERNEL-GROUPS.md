@@ -16,7 +16,7 @@ Two precision tiers use this design for matmul. The Standard BF16 tier uses the 
 
 Four paths in the `quicksilver` runtime select generated (KGDAG) kernels, each from a static table:
 
-- `qs.llm.Step.linear` picks one of 13 linear kernels of the two NAX groups (`src/llm_linear.zig`). In this repository, only tests call it with those kernels.
+- `quickllm.llm.Step.linear` picks one of 13 linear kernels of the two NAX groups (`packages/quickllm/src/llm_linear.zig`). In this repository, only tests call it with those kernels.
 - The `mlx_*` layer runs the generated compiled elementwise and GDN fusions (`src/mlx_compat/kgdag_compiled.zig`).
 - The GEMM routes in `src/ops.zig` run the generated `ops` and `nax` matmul kernels.
 - `src/mlx_nax_qmm.zig` runs two generated `nax` QMV kernels.
@@ -71,7 +71,7 @@ The number of hand-written fused kernels grows with the product of weight format
 
 Each directory under `packages/groups/` is one group. Each group's `quickpack.yaml` states its purpose in `description` and its backends in `endpoints`. The last column says how far each group reaches today.
 
-"Imported by the runtime" means the `quicksilver` module's `imports` list in `build.zig` names the group. "Precompiled" means `src/metal_units.zig` lists its sources. "Dispatch API" means the group's `src/dispatch.zig` selects and dispatches its generated kernels, and `build.zig` exports the group as a public module. Only the GPU tests call the dispatch APIs. `qs.llm.Step.linear` does not use them: it binds its 13 linear kernels through `src/metal_units.zig`.
+"Imported by the runtime" means the `quicksilver` module's `imports` list in `build.zig` names the group. "Precompiled" means `src/metal_units.zig` lists its sources. "Dispatch API" means the group's `src/dispatch.zig` selects and dispatches its generated kernels, and `build.zig` exports the group as a public module. Only the GPU tests call the dispatch APIs. `quickllm.llm.Step.linear` does not use them: it binds its 13 linear kernels through `src/metal_units.zig`.
 
 | Group | Package name | What it holds | `endpoints` | Status on main |
 |---|---|---|---|---|
@@ -80,7 +80,7 @@ Each directory under `packages/groups/` is one group. Each group's `quickpack.ya
 | `nax_bf16` | `quickgroup-nax-bf16` | The Standard BF16 cores, loaders and store hooks, their 6 `Step.linear` graphs, zero-overhead proofs, and dispatch API. | metal | Dispatch API; GPU tests; `Step.linear` runs all 6 of its kernels |
 | `nax_int8` | `quickgroup-nax-int8` | The Fast 8-bit cores, loaders, scale folds and store hooks, their 7 `Step.linear` graphs, zero-overhead proofs, and dispatch API. | metal | Dispatch API; GPU tests; `Step.linear` runs all 7 of its kernels |
 | `formats` | `quickgroup-formats` | A quantize kernel that writes F32 activations as Q8_1 F32 blocks (`kernels/qs_formats_quant.qk.hpp`). | metal, cuda, rdna4, hip | Precompiled; GPU tests only |
-| `llm` | `quickgroup-llm` | The portable `qs.llm` kernels and their ABI. | metal, cuda, rdna4, hip | Imported by the runtime; precompiled |
+| `llm` | `quickgroup-llm` | The portable `quickllm.llm` kernels and their ABI. | metal, cuda, rdna4, hip | Imported by the runtime; precompiled |
 | `ops` | `quickgroup-ops` | Foundation compute kernels, originally moved without change from `src/metal/qs_ops.metal`. Also stock MLX 0.33.0 kernels (`kernels/qs_mlx_*.metal`). Most are instantiation wrappers: files that instantiate the stock MLX templates in `packages/mlx_stock_metal`. A few, such as the split-K NAX GEMM files, adapt a stock kernel. Each file's header says which kind it is. The BF16, Q4 and Q2 matmul kernels are generated from the core `kernels/ops_matmul_core.qkh.hpp` and the graphs in `src/graphs.zig`. | metal | Imported by the runtime; precompiled; the `mlx_*` ABI dispatches the MLX kernels (`src/mlx_compat/stock_*.zig`); `src/ops.zig` dispatches the generated matmul kernels |
 | `gather` | `quickgroup-gather` | Stock MLX 0.33.0 quantized gather matmul kernels in `kernels/*.metal`, wrapping headers in `packages/mlx_stock_metal`. | metal | Precompiled; the `mlx_*` ABI dispatches them through `src/mlx_compat/stock_route.zig` |
 | `nax` | `quickgroup-nax` | Metal 4.0 NAX GEMM, SDPA and QMM kernels, originally moved without change from `src/metal/`. Six GEMM and QMV kernels are generated from the core `kernels/nax_ops_core.qkh.hpp` and the graphs in `src/graphs.zig`, whose entries carry the `nax_bf16` tag. | metal | Imported by the runtime; precompiled; `src/ops.zig` and `src/mlx_nax_qmm.zig` dispatch the generated kernels |
@@ -411,7 +411,7 @@ A pinned entry that fails a check in step 3 fails selection. Without a pin, sele
 
 </details>
 
-On main, only tests run the resolve and dispatch steps. Outside tests, only `registerBuiltinKernels` in `src/llm_preflight.zig` registers entries. They are `capability_only` records for the built-in `qs.llm` operations, with no kernel attached, and `llm.preflight` reads them with `probeKernel`. They include one record for each of the 13 fused linear kernels of `Step.linear`, named `llm.linear.kgdag.<id>`. Each record needs the device feature `nax_bf16` or `nax_int8`, which a device profile reports (not the kernel group of the same name). `Step.linear` picks its kernel from a static table in `src/llm_linear.zig`, not through the registry.
+On main, only tests run the resolve and dispatch steps. Outside tests, only `registerBuiltinKernels` in `packages/quickllm/src/llm_preflight.zig` registers entries. They are `capability_only` records for the built-in `quickllm.llm` operations, with no kernel attached, and `llm.preflight` reads them with `probeKernel`. They include one record for each of the 13 fused linear kernels of `Step.linear`, named `llm.linear.kgdag.<id>`. Each record needs the device feature `nax_bf16` or `nax_int8`, which a device profile reports (not the kernel group of the same name). `Step.linear` picks its kernel from a static table in `packages/quickllm/src/llm_linear.zig`, not through the registry.
 
 ### How a model will get one tier or the other
 
