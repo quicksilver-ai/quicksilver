@@ -2128,10 +2128,10 @@ fn collapsePackageClosureEntry(col: *QpkPathsCollector, rel: []const u8) ?[]cons
     return null;
 }
 
-/// Recursively collects the non-test `.zig` file import closure starting at `entry_rel`
-/// (skipping tokens inside any `test_decl` AST subtree so self-hosted test suites and
-/// test-only imports are excluded from runtime package closures).
-fn collectNonTestZigImportClosure(
+/// Recursively collects every `.zig` file `@import("...")` reachable from `entry_rel`
+/// (including imports inside `test` blocks, because Zig's ZIR loader resolves file-level
+/// `@import` targets across the whole parsed file even for non-test builds).
+fn collectZigImportClosure(
     col: *QpkPathsCollector,
     pkg_dir_rel: []const u8,
     entry_rel: []const u8,
@@ -2164,20 +2164,10 @@ fn collectNonTestZigImportClosure(
     }
 
     const tok_tags = ast.tokens.items(.tag);
-    const in_test = col.arena.alloc(bool, tok_tags.len) catch @panic("OOM");
-    @memset(in_test, false);
-    for (ast.rootDecls()) |node| {
-        if (ast.nodeTag(node) != .test_decl) continue;
-        const first: usize = @intCast(ast.firstToken(node));
-        const last: usize = @intCast(ast.lastToken(node));
-        const end = @min(last + 1, in_test.len);
-        if (first < end) @memset(in_test[first..end], true);
-    }
-
     const base_dir = std.fs.path.dirname(real_file) orelse return;
     var ti: usize = 0;
     while (ti + 3 < tok_tags.len) : (ti += 1) {
-        if (in_test[ti] or tok_tags[ti] != .builtin) continue;
+        if (tok_tags[ti] != .builtin) continue;
         const bname = ast.tokenSlice(@intCast(ti));
         if (!std.mem.eql(u8, bname, "@import")) continue;
         if (tok_tags[ti + 1] != .l_paren or tok_tags[ti + 2] != .string_literal) continue;
@@ -2198,7 +2188,7 @@ fn collectNonTestZigImportClosure(
             col.failf("qpk-paths: {s}: @import(\"{s}\") leaves '{s}'", .{ rel_file, parsed, pkg_dir_rel });
             continue;
         }
-        collectNonTestZigImportClosure(col, pkg_dir_rel, target_rel, visited, out_set);
+        collectZigImportClosure(col, pkg_dir_rel, target_rel, visited, out_set);
     }
 }
 
@@ -2288,7 +2278,7 @@ fn collectPackageClosureFiles(
             set.put(col.arena, qpk_meta, {}) catch @panic("OOM");
         }
         var visited_qpk: std.StringHashMapUnmanaged(void) = .empty;
-        collectNonTestZigImportClosure(
+        collectZigImportClosure(
             col,
             "packages/quickpack",
             "packages/quickpack/src/lookup.zig",

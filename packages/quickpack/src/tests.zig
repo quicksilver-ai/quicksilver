@@ -15461,6 +15461,133 @@ test "standalone (#1784): package.standalone: false and manifest-less standalone
     try std.testing.expect(!std.mem.eql(u8, &d_dep1, &d_dep2));
 }
 
+test "declaration: round-trip property across endpoint x device x recipes with stale env" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd_root = try std.process.currentPathAlloc(io, alloc);
+    defer alloc.free(cwd_root);
+    const dir_abs = try std.fmt.allocPrint(alloc, "{s}/.zig-cache/tmp/{s}", .{ cwd_root, &tmp.sub_path });
+    defer alloc.free(dir_abs);
+
+    // Create fixture profiles on disk so profile load and resolution.prepare fingerprint
+    // inputs are exercised end-to-end across parent -> child process boundaries.
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "plain.yaml",
+        .data = "schema_version: 1\ndevice_id: spark-1\nvendor: nvidia\nendpoints: [cuda, cpu]\n",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "split.yaml",
+        .data = "schema_version: 1\nname: foo-box\nchip: foo-chip\ndevice_id: bar-id\nvendor: nvidia\nendpoints: [cuda, cpu]\n",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "slash.yaml",
+        .data = "schema_version: 1\ndevice_id: acme/gpu\nvendor: nvidia\nendpoints: [cuda, cpu]\n",
+    });
+
+    const plain_rel = "plain.yaml";
+    const split_rel = "split.yaml";
+    const slash_rel = "slash.yaml";
+
+    const EpCase = enum { none, explicit };
+    const DevCase = enum { none, id, file_plain, file_split, file_slash };
+
+    var m = try manifest.Manifest.parseFromYaml(alloc, "package:\n  name: rt-prop\n  version: 0.1.0\n");
+    defer m.deinit();
+
+    for ([_]EpCase{ .none, .explicit }) |ep_case| {
+        for ([_]DevCase{ .none, .id, .file_plain, .file_split, .file_slash }) |dev_case| {
+            var parent_env: declaration.EnvInput = .{};
+            // Seed stale values for flags that should override them.
+            if (ep_case == .explicit) parent_env.endpoint = "stale-ep";
+            if (dev_case != .none) parent_env.device = "/nonexistent/stale.yaml";
+
+            var flags: declaration.Flags = .{};
+            if (ep_case == .explicit) flags.endpoint = "cpu";
+            switch (dev_case) {
+                .none => {},
+                .id => flags.device = "apple-m4",
+                .file_plain => flags.device = plain_rel,
+                .file_split => flags.device = split_rel,
+                .file_slash => flags.device = slash_rel,
+            }
+
+            var parent_decl = try declaration.classify(alloc, flags, parent_env, dir_abs);
+            defer parent_decl.deinit(alloc);
+
+            var parent_probe = try recipe.resolveDeclarationWithIoAlloc(alloc, io, &parent_decl);
+            defer parent_probe.deinit(alloc);
+            const parent_inputs = try resolution_mod.prepare(&m);
+
+            // Export into a child env pre-populated with stale values of EVERY target var.
+            var child_env = std.process.Environ.Map.init(alloc);
+            defer child_env.deinit();
+            try child_env.put(declaration.ENDPOINT_VAR, "stale-child-ep");
+            try child_env.put(declaration.DEVICE_VAR, "stale-child-dev");
+            try child_env.put(declaration.DEVICE_ID_VAR, "stale-child-id");
+
+            try parent_decl.exportTo(alloc, &child_env, parent_probe.device_id orelse parent_probe.device, null);
+
+            // Verify no stale values survived.
+            if (ep_case == .none) {
+                try std.testing.expect(child_env.get(declaration.ENDPOINT_VAR) == null);
+            } else {
+                try std.testing.expectEqualStrings("cpu", child_env.get(declaration.ENDPOINT_VAR).?);
+            }
+            switch (dev_case) {
+                .none => {
+                    try std.testing.expect(child_env.get(declaration.DEVICE_VAR) == null);
+                    try std.testing.expect(child_env.get(declaration.DEVICE_ID_VAR) == null);
+                },
+                .id => {
+                    try std.testing.expectEqualStrings("apple-m4", child_env.get(declaration.DEVICE_VAR).?);
+                    try std.testing.expectEqualStrings("apple-m4", child_env.get(declaration.DEVICE_ID_VAR).?);
+                },
+                .file_plain, .file_split, .file_slash => {
+                    try std.testing.expectEqualStrings(parent_decl.device.file, child_env.get(declaration.DEVICE_VAR).?);
+                    try std.testing.expectEqualStrings(
+                        (parent_probe.device_id orelse parent_probe.device).?,
+                        child_env.get(declaration.DEVICE_ID_VAR).?,
+                    );
+                },
+            }
+
+            // Child classifies from a DIFFERENT cwd with NO flags and must recover identical state.
+            const child_input: declaration.EnvInput = .{
+                .endpoint = child_env.get(declaration.ENDPOINT_VAR),
+                .device = child_env.get(declaration.DEVICE_VAR),
+            };
+            var child_decl = try declaration.classify(alloc, .{}, child_input, "/some/other/cwd");
+            defer child_decl.deinit(alloc);
+            try std.testing.expect(parent_decl.eql(&child_decl));
+
+            var child_probe = try recipe.resolveDeclarationWithIoAlloc(alloc, io, &child_decl);
+            defer child_probe.deinit(alloc);
+            try std.testing.expectEqualStrings(parent_probe.endpoint, child_probe.endpoint);
+            if (parent_probe.device) |pd| {
+                try std.testing.expectEqualStrings(pd, child_probe.device.?);
+            } else {
+                try std.testing.expect(child_probe.device == null);
+            }
+            if (parent_probe.device_id) |pid| {
+                try std.testing.expectEqualStrings(pid, child_probe.device_id.?);
+            } else {
+                try std.testing.expect(child_probe.device_id == null);
+            }
+            if (parent_probe.chip) |pchip| {
+                try std.testing.expectEqualStrings(pchip, child_probe.chip.?);
+            } else {
+                try std.testing.expect(child_probe.chip == null);
+            }
+
+            const child_inputs = try resolution_mod.prepare(&m);
+            try std.testing.expectEqualSlices(u8, &parent_inputs, &child_inputs);
+        }
+    }
+}
+
 test {
     _ = short_names_scan;
 }
