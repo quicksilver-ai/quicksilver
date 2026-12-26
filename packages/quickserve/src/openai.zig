@@ -2055,11 +2055,17 @@ pub fn handleCompletions(
                     .{ .name = "x-accel-buffering", .value = "no" },
                 },
             },
-        }) catch return;
+        }) catch {
+            gen.finish = .disconnected;
+            return;
+        };
 
         var initial_emitted: usize = 0;
         if (comp_req.echo) {
-            writeCompletionSseChunk(arena, &bw, tok, cmpl_id, created, comp_req.model, echo_text, null, 0, null) catch return;
+            writeCompletionSseChunk(arena, &bw, tok, cmpl_id, created, comp_req.model, echo_text, null, 0, null) catch {
+                gen.finish = .disconnected;
+                return;
+            };
             initial_emitted += echo_text.len;
         }
 
