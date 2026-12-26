@@ -126,6 +126,13 @@ test "quickformats.gguf: invalid inputs and tensor sizing are rejected fail-clos
     try std.testing.expect(qf.GgmlType.fromQuantFormat(.q8_1_f32) == null);
     try std.testing.expect(qf.GgmlType.q4_1.toQuantFormat() == null);
     try std.testing.expect(qf.GgmlType.fromQuantFormat(.nvfp4) == null);
+    // IQ4_NL (ggml-org/llama.cpp@3a4d30417d94 ggml/include/ggml.h:239, ggml-common.h:447-452).
+    try std.testing.expectEqual(@as(u32, 20), @intFromEnum(qf.GgmlType.iq4_nl));
+    try std.testing.expectEqual(@as(usize, 32), qf.GgmlType.iq4_nl.blockSize());
+    try std.testing.expectEqual(@as(usize, 18), qf.GgmlType.iq4_nl.blockBytes());
+    try std.testing.expect(qf.GgmlType.iq4_nl.toQuantFormat() == null);
+    try std.testing.expectEqual(@as(usize, 36), try qf.tensorByteLen(.iq4_nl, &.{ 32, 2 }));
+    try std.testing.expectError(error.InvalidTensorShape, qf.tensorByteLen(.iq4_nl, &.{ 30, 1 }));
 
     // Exhaustive cross-check across all GgmlType and QuantFormat tags.
     var mapped_count: usize = 0;
@@ -1337,8 +1344,11 @@ test "quickformats.detect: GGUF reverses dims, preserves GgmlType, and refuses u
     var q4_0_data: [32 * 18]u8 = @splat(0);
     // Q4_1: 32 elems/block, 20B/block -> 1 block = 20B.
     var q4_1_data: [20]u8 = @splat(0);
+    // IQ4_NL: 32 elems/block, 18B/block -> 1 block = 18B (recognized GgmlType, no QuantFormat yet).
+    var iq4_nl_data: [18]u8 = @splat(0);
     try gw.addTensor(.{ .name = "blk.0.ffn_down.weight", .dims = &.{ 256, 4 }, .ggml_type = .q4_0, .data = &q4_0_data });
     try gw.addTensor(.{ .name = "blk.0.legacy.weight", .dims = &.{ 32, 1 }, .ggml_type = .q4_1, .data = &q4_1_data });
+    try gw.addTensor(.{ .name = "blk.0.iq4nl.weight", .dims = &.{ 32, 1 }, .ggml_type = .iq4_nl, .data = &iq4_nl_data });
 
     const raw = try gw.toBytes(a);
     defer a.free(raw);
@@ -1350,6 +1360,7 @@ test "quickformats.detect: GGUF reverses dims, preserves GgmlType, and refuses u
 
     try std.testing.expect(!res.isOk());
     try std.testing.expect(hasDiag(res.diagnostics, "blk.0.legacy.weight", "ggml_type"));
+    try std.testing.expect(hasDiag(res.diagnostics, "blk.0.iq4nl.weight", "ggml_type"));
 
     const wd = res.findWeight("blk.0.ffn_down.weight") orelse return error.MissingWeight;
     try std.testing.expectEqualSlices(u64, &.{ 4, 256 }, wd.shapeSlice());

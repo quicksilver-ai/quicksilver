@@ -186,8 +186,32 @@ fn parseOptionalTokenId(gf: *const GgufFile, key: []const u8, vocab_len: usize) 
     return id;
 }
 
+fn readStrictString(gf: *const GgufFile, key: []const u8) SynthError!?[]const u8 {
+    var md: quickformats.MetadataDiag = .{};
+    return gf.getMetadataStringStrict(key, &md) catch |err| switch (err) {
+        error.InvalidMetadataType => {
+            var buf: [384]u8 = undefined;
+            diag.set(md.formatMessage(&buf));
+            return error.LoadFailed;
+        },
+        else => return error.LoadFailed,
+    };
+}
+
+fn readStrictBool(gf: *const GgufFile, key: []const u8) SynthError!?bool {
+    var md: quickformats.MetadataDiag = .{};
+    return gf.getMetadataBoolStrict(key, &md) catch |err| switch (err) {
+        error.InvalidMetadataType => {
+            var buf: [384]u8 = undefined;
+            diag.set(md.formatMessage(&buf));
+            return error.LoadFailed;
+        },
+        else => return error.LoadFailed,
+    };
+}
+
 fn parseGpt2PreKind(gf: *const GgufFile) SynthError!Gpt2PreKind {
-    const pre = gf.getMetadataString("tokenizer.ggml.pre") orelse {
+    const pre = (try readStrictString(gf, "tokenizer.ggml.pre")) orelse {
         diag.set("GGUF tokenizer.ggml.model='gpt2' missing required 'tokenizer.ggml.pre'");
         return error.UnsupportedFeature;
     };
@@ -404,7 +428,7 @@ pub fn synthesizeTokenizerJsonAllocWithCap(
     gf: *const GgufFile,
     max_json_bytes: usize,
 ) SynthError![]u8 {
-    const model_str = gf.getMetadataString("tokenizer.ggml.model") orelse {
+    const model_str = (try readStrictString(gf, "tokenizer.ggml.model")) orelse {
         diag.set("GGUF metadata missing required 'tokenizer.ggml.model'");
         return error.LoadFailed;
     };
@@ -421,13 +445,13 @@ pub fn synthesizeTokenizerJsonAllocWithCap(
     if (model == .gpt2) {
         pre_kind = try parseGpt2PreKind(gf);
     } else {
-        if (gf.getMetadataBool("tokenizer.ggml.add_space_prefix")) |asp| {
+        if (try readStrictBool(gf, "tokenizer.ggml.add_space_prefix")) |asp| {
             if (!asp) {
                 diag.set("unsupported GGUF SentencePiece tokenizer with add_space_prefix=false");
                 return error.UnsupportedFeature;
             }
         }
-        if (gf.getMetadataString("tokenizer.ggml.pre")) |pre| {
+        if (try readStrictString(gf, "tokenizer.ggml.pre")) |pre| {
             if (!std.mem.eql(u8, pre, "default")) {
                 diag.setFmt("unsupported GGUF SentencePiece tokenizer.ggml.pre '{s}'", .{pre});
                 return error.UnsupportedFeature;
@@ -450,8 +474,8 @@ pub fn synthesizeTokenizerJsonAllocWithCap(
     const cls_id = try parseOptionalTokenId(gf, "tokenizer.ggml.cls_token_id", tokens.len);
     const mask_id = try parseOptionalTokenId(gf, "tokenizer.ggml.mask_token_id", tokens.len);
 
-    const add_bos_opt = gf.getMetadataBool("tokenizer.ggml.add_bos_token");
-    const add_eos_opt = gf.getMetadataBool("tokenizer.ggml.add_eos_token");
+    const add_bos_opt = try readStrictBool(gf, "tokenizer.ggml.add_bos_token");
+    const add_eos_opt = try readStrictBool(gf, "tokenizer.ggml.add_eos_token");
     if (add_bos_opt != null and add_bos_opt.? and bos_id == null) {
         diag.set("GGUF tokenizer.ggml.add_bos_token=true without 'tokenizer.ggml.bos_token_id'");
         return error.LoadFailed;
@@ -481,7 +505,7 @@ pub fn synthesizeTokenizerJsonAllocWithCap(
             // Honor explicit `tokenizer.ggml.normalizer.nfc` when present (modern llama.cpp
             // emits it for Qwen3/Qwen3.5); otherwise assume NFC for `qwen2`/`qwen35` and none
             // for `smollm`/`gpt-2`.
-            const use_nfc = gf.getMetadataBool("tokenizer.ggml.normalizer.nfc") orelse switch (pre_kind.?) {
+            const use_nfc = (try readStrictBool(gf, "tokenizer.ggml.normalizer.nfc")) orelse switch (pre_kind.?) {
                 .qwen2, .qwen35 => true,
                 .smollm, .classic => false,
             };
