@@ -260,6 +260,7 @@ def main() -> int:
             p1_lock.write_text(orig_lock.replace("    build_mode: build\n", "    build_mode: no-build\n", 1))
             r_fv = run_qpk(qpk, ["verify", "--endpoint", "cpu"], p1, env, expect_ok=False)
             assert "LockfileMalformed" in (r_fv.stdout + r_fv.stderr), r_fv.stdout + r_fv.stderr
+            assert "'a' is marked built: true, but the section has build_mode: no-build" in r_fv.stderr, r_fv.stderr
             p1_lock.write_text(orig_lock)
 
             # Flipping `build_mode: build` -> `build_mode: no-build` on p8 (empty section, no
