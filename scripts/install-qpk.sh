@@ -12,7 +12,7 @@ if ! command -v python3 >/dev/null 2>&1 || { [ "$(uname -s)" = "Darwin" ] && [ "
   exit 1
 fi
 exec python3 -I - "$@" <<'PY'
-import argparse, errno, fcntl, hashlib, json, os, platform, re, secrets, shutil, subprocess, tarfile, tempfile, time
+import argparse, errno, fcntl, hashlib, json, os, platform, re, secrets, shutil, stat, subprocess, tarfile, tempfile, time
 from pathlib import Path
 
 parser = argparse.ArgumentParser(allow_abbrev=False)
@@ -363,9 +363,8 @@ def fsync_path(path, is_dir=False):
         return
     try:
         sync_fd(fd)
-    except OSError as exc:
-        if exc.errno not in (errno.EINVAL, errno.EROFS, errno.EOPNOTSUPP, errno.EBADF):
-            raise
+    except OSError:
+        return
     finally:
         os.close(fd)
 
@@ -646,9 +645,17 @@ def activate():
             recover_journal()
             raise
 
-def write_text_atomic_if_absent(path, text, mode=0o644):
+def write_owned_env_file(path, text, mode=0o644):
+    if os.path.islink(path):
+        return 'nonregular'
     if os.path.lexists(path):
-        return 'existing'
+        if not path.is_file():
+            return 'nonregular'
+        try:
+            if path.read_text(encoding='utf-8') == text:
+                return 'unchanged'
+        except (OSError, UnicodeDecodeError):
+            pass
     tmp = path.with_name(f'.{path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp')
     try:
         with open(tmp, 'w', encoding='utf-8') as out:
@@ -656,21 +663,12 @@ def write_text_atomic_if_absent(path, text, mode=0o644):
             out.flush()
             sync_fd(out.fileno())
         os.chmod(tmp, mode)
-        try:
-            os.link(tmp, path)
+        if os.path.islink(path):
             os.unlink(tmp)
-        except FileExistsError:
-            os.unlink(tmp)
-            return 'existing'
-        except OSError:
-            # macOS ENOTSUP (45) differs from EOPNOTSUPP (102), and FUSE/NFS may return
-            # ENOSYS/EPERM/EXDEV; fall back to stat-then-replace without failing after activate().
-            if os.path.lexists(path):
-                os.unlink(tmp)
-                return 'existing'
-            os.replace(tmp, path)
+            return 'nonregular'
+        os.replace(tmp, path)
         fsync_path(path.parent, is_dir=True)
-        return 'created'
+        return 'updated'
     except OSError:
         if os.path.lexists(tmp):
             try:
@@ -709,37 +707,6 @@ def is_default_install_dir():
     except OSError:
         return False
 
-def env_file_adds_dest(path, is_default_bin):
-    if path.is_symlink() or not path.is_file():
-        return False
-    try:
-        with open(path, 'r', encoding='utf-8') as fin:
-            contents = fin.read(64 * 1024 + 1)
-    except (OSError, UnicodeDecodeError):
-        return False
-    if len(contents) > 64 * 1024:
-        return False
-    dest_str = str(dest)
-    has_path = False
-    has_dir = False
-    for raw in contents.splitlines():
-        line = raw.strip()
-        if not line or line.startswith('#'):
-            continue
-        if 'PATH' in line:
-            has_path = True
-        if dest_str in line:
-            has_dir = True
-        if is_default_bin and (
-            '$HOME/.local/bin' in line
-            or '${HOME}/.local/bin' in line
-            or '~/.local/bin' in line
-        ):
-            has_dir = True
-        if has_path and has_dir:
-            return True
-    return False
-
 def manual_path_commands():
     dest_str = str(dest)
     sh_q = sh_single_quote(dest_str)
@@ -754,7 +721,6 @@ def write_env_files():
     sh_q = sh_single_quote(dest_str)
     fish_q = fish_single_quote(dest_str)
     posix_manual_cmd, fish_manual_cmd = manual_path_commands()
-    is_default_bin = is_default_install_dir()
     posix_env = (
         '#!/bin/sh\n'
         '# Add Quickpack bin directory to PATH if not already present.\n'
@@ -773,33 +739,35 @@ def write_env_files():
         'end\n'
     )
     notes = []
-    posix_path = dest/'env'
-    posix_st = write_text_atomic_if_absent(posix_path, posix_env, 0o644)
-    if posix_st == 'created':
+    posix_path = dest/'qpk-env'
+    posix_st = write_owned_env_file(posix_path, posix_env, 0o644)
+    if posix_st in ('updated', 'unchanged'):
         posix_ok = True
-    elif posix_st == 'existing':
-        posix_ok = env_file_adds_dest(posix_path, is_default_bin)
-        if not posix_ok:
-            notes.append(
-                f'Note: kept existing {posix_path} which does not add {dest_str} to PATH; add manually: {posix_manual_cmd}'
-            )
+    elif posix_st == 'nonregular':
+        posix_ok = False
+        notes.append(
+            f'Note: refused to overwrite non-regular file {posix_path}; add manually: {posix_manual_cmd}'
+        )
     else:
         posix_ok = False
-        notes.append(f'Note: skipped writing {posix_path} (not writable)')
+        notes.append(
+            f'Note: skipped writing {posix_path} (not writable); add manually: {posix_manual_cmd}'
+        )
 
-    fish_path = dest/'env.fish'
-    fish_st = write_text_atomic_if_absent(fish_path, fish_env, 0o644)
-    if fish_st == 'created':
+    fish_path = dest/'qpk-env.fish'
+    fish_st = write_owned_env_file(fish_path, fish_env, 0o644)
+    if fish_st in ('updated', 'unchanged'):
         fish_ok = True
-    elif fish_st == 'existing':
-        fish_ok = env_file_adds_dest(fish_path, is_default_bin)
-        if not fish_ok:
-            notes.append(
-                f'Note: kept existing {fish_path} which does not add {dest_str} to PATH; add manually: {fish_manual_cmd}'
-            )
+    elif fish_st == 'nonregular':
+        fish_ok = False
+        notes.append(
+            f'Note: refused to overwrite non-regular file {fish_path}; add manually: {fish_manual_cmd}'
+        )
     else:
         fish_ok = False
-        notes.append(f'Note: skipped writing {fish_path} (not writable)')
+        notes.append(
+            f'Note: skipped writing {fish_path} (not writable); add manually: {fish_manual_cmd}'
+        )
     return posix_ok, fish_ok, notes
 
 def dest_in_path():
@@ -810,58 +778,69 @@ def dest_in_path():
         try:
             if Path(entry).expanduser().resolve() == dest:
                 return True
-        except OSError:
+        except (OSError, RuntimeError):
             if os.path.normpath(entry) == str(dest):
                 return True
     return False
 
 def shell_source_commands():
     if is_default_install_dir():
-        posix_cmd = '. "$HOME/.local/bin/env"'
-        fish_cmd = 'source "$HOME/.local/bin/env.fish"'
+        posix_cmd = '. "$HOME/.local/bin/qpk-env"'
+        fish_cmd = 'source "$HOME/.local/bin/qpk-env.fish"'
     else:
-        posix_cmd = f'. "{sh_double_quote_inner(str(dest / "env"))}"'
-        fish_cmd = f'source {fish_single_quote(str(dest / "env.fish"))}'
+        posix_cmd = f'. "{sh_double_quote_inner(str(dest / "qpk-env"))}"'
+        fish_cmd = f'source {fish_single_quote(str(dest / "qpk-env.fish"))}'
     return posix_cmd, fish_cmd
 
 def ensure_line_in_rc(rc_path, line):
     if parse_abs_env_dir(str(rc_path)) is None:
-        return 'readonly'
-    if rc_path.exists():
-        if not rc_path.is_file():
-            return 'readonly'
+        return 'readonly', rc_path
+    target = rc_path
+    caller_uid = os.geteuid()
+    if os.path.islink(rc_path):
         try:
-            existing = rc_path.read_text(encoding='utf-8')
+            target = rc_path.resolve(strict=True)
+            st = os.stat(target)
+        except (OSError, RuntimeError):
+            return 'readonly', rc_path
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != caller_uid:
+            return 'readonly', rc_path
+    if os.path.lexists(target):
+        try:
+            st = os.stat(target)
+            if not stat.S_ISREG(st.st_mode) or st.st_uid != caller_uid:
+                return 'readonly', rc_path
+            existing = target.read_text(encoding='utf-8')
         except OSError:
-            return 'readonly'
+            return 'readonly', rc_path
         if any(existing_line.strip() == line for existing_line in existing.splitlines()):
-            return 'unchanged'
-        if not os.access(rc_path, os.W_OK):
-            return 'readonly'
+            return 'unchanged', target
+        if not os.access(target, os.W_OK):
+            return 'readonly', rc_path
         prefix = '' if (not existing or existing.endswith('\n')) else '\n'
         try:
-            with open(rc_path, 'a', encoding='utf-8') as out:
+            with open(target, 'a', encoding='utf-8') as out:
                 out.write(prefix + line + '\n')
                 out.flush()
                 sync_fd(out.fileno())
-            return 'updated'
+            return 'updated', target
         except OSError:
-            return 'readonly'
+            return 'readonly', rc_path
     try:
-        rc_path.parent.mkdir(parents=True, exist_ok=True)
+        target.parent.mkdir(parents=True, exist_ok=True)
     except OSError:
-        return 'readonly'
-    if not os.access(rc_path.parent, os.W_OK):
-        return 'readonly'
+        return 'readonly', rc_path
+    if not os.access(target.parent, os.W_OK):
+        return 'readonly', rc_path
     try:
-        with open(rc_path, 'w', encoding='utf-8') as out:
+        with open(target, 'w', encoding='utf-8') as out:
             out.write(line + '\n')
             out.flush()
             sync_fd(out.fileno())
-        fsync_path(rc_path.parent, is_dir=True)
-        return 'updated'
+        fsync_path(target.parent, is_dir=True)
+        return 'updated', target
     except OSError:
-        return 'readonly'
+        return 'readonly', rc_path
 
 def configure_shell_path(posix_env_ok=True, fish_env_ok=True):
     posix_cmd, fish_cmd = shell_source_commands()
@@ -902,7 +881,7 @@ def configure_shell_path(posix_env_ok=True, fish_env_ok=True):
         targets = [(home/'.profile', posix_cmd)]
         for name in ('.bash_profile', '.bash_login', '.bashrc'):
             candidate = home/name
-            if candidate.exists():
+            if os.path.lexists(candidate):
                 targets.append((candidate, posix_cmd))
     elif active_is_fish:
         raw_xdg = os.getenv('XDG_CONFIG_HOME')
@@ -920,9 +899,9 @@ def configure_shell_path(posix_env_ok=True, fish_env_ok=True):
     else:
         targets = [(home/'.profile', posix_cmd)]
     for rc_path, cmd in targets:
-        status = ensure_line_in_rc(rc_path, cmd)
+        status, actual_path = ensure_line_in_rc(rc_path, cmd)
         if status == 'updated':
-            updated.append(rc_path)
+            updated.append(actual_path)
         elif status == 'readonly':
             notes.append(f'Note: skipped read-only shell profile {rc_path}; add manually: {cmd}')
     return already_in_path, active_cmd, updated, notes
@@ -1057,9 +1036,18 @@ with create_stage_dir() as tmp:
             data.get('arch') != arch or data.get('provenance', {}).get('arch') != 'host'):
         raise SystemExit('invalid device profile')
     activate()
-posix_env_ok, fish_env_ok, env_notes = write_env_files()
-already_in_path, active_cmd, updated_files, profile_notes = configure_shell_path(posix_env_ok, fish_env_ok)
 print(f'Installed qpk {version} and quickdevice in {dest}')
+try:
+    posix_env_ok, fish_env_ok, env_notes = write_env_files()
+    already_in_path, active_cmd, updated_files, profile_notes = configure_shell_path(posix_env_ok, fish_env_ok)
+except (OSError, RuntimeError) as exc:
+    posix_manual_cmd, fish_manual_cmd = manual_path_commands()
+    shell_name = Path(os.getenv('SHELL', '')).name
+    already_in_path = False
+    active_cmd = fish_manual_cmd if shell_name == 'fish' else posix_manual_cmd
+    updated_files = []
+    env_notes = []
+    profile_notes = [f'Note: skipped shell PATH setup ({exc}); add manually: {active_cmd}']
 if updated_files:
     print('Updated shell profile: ' + ', '.join(str(p) for p in updated_files))
 for note in env_notes + profile_notes:

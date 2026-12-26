@@ -181,7 +181,7 @@ qpk: installed hello-tool -> .quickpack/libs/hello-tool (sha256=d8176f1c671673a1
 qpk: linked command 'hello-tool' -> ~/.local/bin/hello-tool
 qpk: updated shell profile: ~/.zshenv
 To use installed commands in this shell, run:
-  . "$HOME/.local/bin/env"
+  . "$HOME/.local/bin/qpk-env"
 qpk: no project here: installed for your user
 qpk: done (1 package(s) installed, wrote quickpack.lock)
 

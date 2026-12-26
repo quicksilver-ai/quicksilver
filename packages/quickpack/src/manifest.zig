@@ -78,10 +78,10 @@ pub const LOCK_V4_ENTRY_KEYS = [_][]const u8{
 /// machine-local post-build `sha256:` (built outputs are verified via `.quickpack/.qpk-receipt`),
 /// requiring `prepared_sha256` on every entry, and recording `built: true` when a build ran.
 pub const LOCK_V5_ENTRY_KEYS = [_][]const u8{
-    "kind",                 "source",          "resolved",      "subdir",
-    "base_identity_sha256", "commit",          "tag",           "archive_name",
-    "archive_kind",         "archive_sha256",  "adapter",       "patches",
-    "limits",               "install_path",    "source_sha256", "prepared_sha256",
+    "kind",                 "source",         "resolved",      "subdir",
+    "base_identity_sha256", "commit",         "tag",           "archive_name",
+    "archive_kind",         "archive_sha256", "adapter",       "patches",
+    "limits",               "install_path",   "source_sha256", "prepared_sha256",
     "built",                "edges",
 };
 pub const LOCK_EDGE_KEYS = [_][]const u8{ "from", "want", "tag", "request_sha256" };
@@ -126,6 +126,14 @@ pub const SourceKind = enum {
         };
     }
 };
+
+/// Reserved command names owned by Quickpack's PATH setup (plus legacy `env`/`env.fish`).
+pub fn isReservedBinName(s: []const u8) bool {
+    return std.mem.eql(u8, s, "qpk-env") or
+        std.mem.eql(u8, s, "qpk-env.fish") or
+        std.mem.eql(u8, s, "env") or
+        std.mem.eql(u8, s, "env.fish");
+}
 
 /// Human-readable summary of the `isSafeName` character and structure rules.
 pub const PACKAGE_NAME_RULES = "allowed: 1..128 ASCII [A-Za-z0-9._-], no leading '-', not '.' or '..', no '..', and not a .git metadata name";
@@ -1697,7 +1705,7 @@ pub const Manifest = struct {
             var bit = bin_map.entries.iterator();
             while (bit.next()) |kv| {
                 const cmd_name = kv.key_ptr.*;
-                if (!isSafeName(cmd_name)) return error.InvalidManifest;
+                if (!isSafeName(cmd_name) or isReservedBinName(cmd_name)) return error.InvalidManifest;
                 if (m.bin.contains(cmd_name)) return error.InvalidManifest;
                 const rel_path = kv.value_ptr.asString(cmd_name, null) catch return error.InvalidManifest;
                 if (!isSafeRelPath(rel_path)) return error.InvalidManifest;
