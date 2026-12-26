@@ -924,10 +924,6 @@ fn runGithubApiAlloc(
     return res;
 }
 
-fn isOfficialRepoSlug(slug: []const u8) bool {
-    return std.ascii.startsWithIgnoreCase(slug, "quicksilver-ai/");
-}
-
 fn slugOwner(slug: []const u8) ?[]const u8 {
     const slash = std.mem.indexOfScalar(u8, slug, '/') orelse return null;
     if (slash == 0) return null;
@@ -983,7 +979,7 @@ pub fn verifyReleaseSignature(
     rel_pub_bytes_opt: ?[]const u8,
     tool_env: tools.EnvLookup,
 ) Error!SignatureVerdict {
-    const is_official = isOfficialRepoSlug(repo_slug);
+    const is_official = trust.isOfficialRepoSlug(repo_slug);
     const official_pin: []const u8 = if (comptime builtin.is_test)
         (host.unit_test_official_pin orelse OFFICIAL_RELEASE_KEY_SHA256)
     else
@@ -2140,12 +2136,12 @@ pub fn resolveVerifiedArchiveDirect(
     defer if (pem_bytes) |b| a.free(b);
     var pub_bytes: ?[]u8 = null;
     defer if (pub_bytes) |b| a.free(b);
-    if (isOfficialRepoSlug(slug) or (comptime ALLOW_TEST_RELEASE_KEY)) {
+    if (trust.isOfficialRepoSlug(slug) or (comptime ALLOW_TEST_RELEASE_KEY)) {
         const pem_url = try std.fmt.allocPrint(a, "{s}/{s}/release.pem", .{ dl_base, tag });
         defer a.free(pem_url);
         pem_bytes = try fetchOptionalReleaseFileAlloc(a, io, "GitHub release.pem fetch", pem_url, tool_env);
     }
-    if (!isOfficialRepoSlug(slug)) {
+    if (!trust.isOfficialRepoSlug(slug)) {
         const pub_url = try std.fmt.allocPrint(a, "{s}/{s}/release.pub", .{ dl_base, tag });
         defer a.free(pub_url);
         pub_bytes = try fetchOptionalReleaseFileAlloc(a, io, "GitHub release.pub fetch", pub_url, tool_env);

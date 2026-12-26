@@ -31,6 +31,7 @@ pub const Error = error{
     HomeNotSet,
     InvalidPublisherName,
     OfficialPublisherReserved,
+    TrustedKeyNotFound,
     InvalidSshKey,
     InvalidAllowedSigners,
     InvalidTrustOverride,
@@ -128,6 +129,11 @@ pub fn freeListedEntries(a: Allocator, entries: []ListedTrustEntry) void {
 pub fn freeTrustOverrides(a: Allocator, items: []TrustPublisherOverride) void {
     for (items) |*it| it.deinit(a);
     if (items.len > 0) a.free(items);
+}
+
+/// Returns true iff `slug` (`owner/repo`) belongs to the official `quicksilver-ai` org.
+pub fn isOfficialRepoSlug(slug: []const u8) bool {
+    return std.ascii.startsWithIgnoreCase(slug, "quicksilver-ai/");
 }
 
 /// Validates and normalizes a third-party publisher owner name to lowercase ASCII.
@@ -718,6 +724,9 @@ pub fn removeTrustedPublisher(
             try kept.append(a, e);
         }
     }
+    if (fingerprint_opt != null and removed == 0) {
+        return error.TrustedKeyNotFound;
+    }
     if (removed > 0) {
         try saveAllowedSigners(a, home_env, kept.items);
     }
@@ -876,8 +885,10 @@ fn lookupCliTrustOverride(overrides: []const TrustPublisherOverride, owner: []co
 /// `release.pub` + `SSHSIG` `SHA256SUMS.sig`, namespace `qpk-release`).
 ///
 /// Follows review rules 1–5 strictly:
-/// - Known publisher (in `allowed_signers`): ALWAYS fails closed, naming both trusted and
-///   incoming fingerprints plus recovery paths (`--from-source` or `qpk trust remove/add`).
+/// - Known publisher (in `allowed_signers` or `--trust-publisher`): ALWAYS fails closed,
+///   naming both trusted and incoming fingerprints plus safe key-rotation commands
+///   (`qpk trust add <publisher> <key>`, or `qpk trust remove <publisher> --fingerprint <SHA256:...>`
+///   if revoking a compromised key).
 /// - Unknown publisher:
 ///   - Unsigned or unverifiable signature -> notice + `.untrusted_fallback` (no prompt;
 ///     fails closed only if `--trust-publisher` was explicitly passed for this owner).
@@ -931,15 +942,15 @@ pub fn verifyThirdPartySshRelease(
 
         const sig_bytes = sig_bytes_opt orelse {
             std.debug.print(
-                "qpk: refusing release for '{s}': missing SHA256SUMS.sig (trusted publisher '{s}' expects {s}; verify out-of-band or run `qpk trust remove {s}`)\n",
-                .{ repo_slug, owner, trusted_fps, owner },
+                "qpk: refusing release for '{s}': missing SHA256SUMS.sig (trusted publisher '{s}' expects {s}; verify out-of-band, or revoke a key with `qpk trust remove {s} --fingerprint <SHA256:...>`, or untrust all keys with `qpk trust remove {s}`)\n",
+                .{ repo_slug, owner, trusted_fps, owner, owner },
             );
             return .failed_closed;
         };
         if (!isSshSignatureArmored(sig_bytes)) {
             std.debug.print(
-                "qpk: refusing release for '{s}': SHA256SUMS.sig is not an SSH signature (trusted publisher '{s}' expects {s}; verify out-of-band or run `qpk trust remove {s}`)\n",
-                .{ repo_slug, owner, trusted_fps, owner },
+                "qpk: refusing release for '{s}': SHA256SUMS.sig is not an SSH signature (trusted publisher '{s}' expects {s}; verify out-of-band, or revoke a key with `qpk trust remove {s} --fingerprint <SHA256:...>`, or untrust all keys with `qpk trust remove {s}`)\n",
+                .{ repo_slug, owner, trusted_fps, owner, owner },
             );
             return .failed_closed;
         }
@@ -950,7 +961,7 @@ pub fn verifyThirdPartySshRelease(
                     const got_sha = fsopen.sha256BytesHex(rpub);
                     if (!std.ascii.eqlIgnoreCase(&got_sha, &want_sha)) {
                         std.debug.print(
-                            "qpk: refusing release for '{s}': signed release.pub digest mismatch (verify out-of-band or run `qpk trust remove {s}`)\n",
+                            "qpk: refusing release for '{s}': signed release.pub digest mismatch (verify out-of-band, or revoke a key with `qpk trust remove {s} --fingerprint <SHA256:...>`)\n",
                             .{ repo_slug, owner },
                         );
                         return .failed_closed;
@@ -961,18 +972,18 @@ pub fn verifyThirdPartySshRelease(
         }
 
         // Verification failed for a known publisher: extract incoming fingerprint if possible
-        // and print both fingerprints plus key-rotation recovery commands.
+        // and print both fingerprints plus safe key-rotation recovery commands.
         const incoming_fp_opt = try checkNovalidateFingerprintAlloc(a, io, sums_body, sig_bytes, tool_env);
         defer if (incoming_fp_opt) |fp| a.free(fp);
 
         if (incoming_fp_opt) |inc_fp| {
             std.debug.print(
-                "qpk: refusing release for '{s}': publisher '{s}' signed with unrecognized key {s} (trusted: {s}). After verifying a key rotation out-of-band, run `qpk trust remove {s}` and `qpk trust add {s} <key>`\n",
+                "qpk: refusing release for '{s}': publisher '{s}' signed with unrecognized key {s} (trusted: {s}). After verifying a key rotation out-of-band, run `qpk trust add {s} <key>` (keeps earlier keys for older releases; revoke a compromised key with `qpk trust remove {s} --fingerprint <SHA256:...>`)\n",
                 .{ repo_slug, owner, inc_fp, trusted_fps, owner, owner },
             );
         } else {
             std.debug.print(
-                "qpk: refusing release for '{s}': SHA256SUMS.sig verification failed for trusted publisher '{s}' (trusted: {s}). After verifying a key rotation out-of-band, run `qpk trust remove {s}` and `qpk trust add {s} <key>`\n",
+                "qpk: refusing release for '{s}': SHA256SUMS.sig verification failed for trusted publisher '{s}' (trusted: {s}). After verifying a key rotation out-of-band, run `qpk trust add {s} <key>` (keeps earlier keys for older releases; revoke a compromised key with `qpk trust remove {s} --fingerprint <SHA256:...>`)\n",
                 .{ repo_slug, owner, trusted_fps, owner, owner },
             );
         }
@@ -1286,8 +1297,16 @@ test "error-path: AllowedSignerEntry.canonicalKeyAlloc, normalizePublisherAlloc,
         try std.testing.expectEqual(@as(usize, 0), w.end);
     }
 
-    // Remove trusted publisher.
+    // Remove trusted publisher: non-matching --fingerprint fails closed (#1867 item 4) without mutating.
+    try std.testing.expectError(
+        error.TrustedKeyNotFound,
+        removeTrustedPublisher(a, io, home_env, "AliceOrg", pub2.fingerprint, tool_env),
+    );
     try std.testing.expectEqual(@as(usize, 1), try removeTrustedPublisher(a, io, home_env, "AliceOrg", pub1.fingerprint, tool_env));
+    try std.testing.expectError(
+        error.TrustedKeyNotFound,
+        removeTrustedPublisher(a, io, home_env, "AliceOrg", pub1.fingerprint, tool_env),
+    );
     try std.testing.expectEqual(@as(usize, 0), try removeTrustedPublisher(a, io, home_env, "AliceOrg", null, tool_env));
 
     // OOM gate across every error-returning API in trust.zig (EP-1-quickpack).
