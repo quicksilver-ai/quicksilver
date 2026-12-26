@@ -50,10 +50,11 @@ zig build qsrv -Doptimize=ReleaseSafe -Dprecompile-metal=false
 export PATH="$PWD/zig-out/bin:$PATH"
 ```
 
-Then set up a project. The example engine is [TurboNAX](https://github.com/davidtai/turbonax), pinned to one commit:
+Then set up a project in a new folder outside the repository, because the repository root has its own `quickpack.yaml`. The example engine is [TurboNAX](https://github.com/davidtai/turbonax), pinned to one commit:
 
 ```sh
 quickdevice init                           # Probe this machine -> ~/.quickdevice/device.yaml (re-run with --force after OS/driver upgrades)
+mkdir ../my-llm-app && cd ../my-llm-app
 qpk init my-llm-app
 qpk add backend:metal                      # Stage quickmetal at the revision qpk was built from (no build)
 qpk add github:davidtai/turbonax@f509461016512ab5a7fcf97e78a4c15b1a700819
