@@ -5,6 +5,8 @@ const std = @import("std");
 const qs = @import("quicksilver");
 const quickllm = @import("quickllm");
 const quickmlx = @import("quickmlx");
+const llm = @import("quickgroup_llm_host").llm;
+const llm_ref = @import("qs_test_support").llm_ref;
 const test_operands = @import("qs_test_support").test_operands;
 const common = @import("qs_test_support").gpu_common;
 const handleMissingDevice = common.handleMissingDevice;
@@ -415,8 +417,8 @@ test "gpu: #667 ops_norm_reduce ropeDynamic fast_lossless (bf16/f32)" {
 
                             const xa_bf: f64 = qs.bf16ToF32(x_bf_l[row_off + ia]);
                             const xb_bf: f64 = qs.bf16ToF32(x_bf_l[row_off + ib]);
-                            md.wbf[row_off + ia] = qs.llm_ref.f64ToBf16(xa_bf * c - xb_bf * sn);
-                            md.wbf[row_off + ib] = qs.llm_ref.f64ToBf16(xa_bf * sn + xb_bf * c);
+                            md.wbf[row_off + ia] = llm_ref.f64ToBf16(xa_bf * c - xb_bf * sn);
+                            md.wbf[row_off + ib] = llm_ref.f64ToBf16(xa_bf * sn + xb_bf * c);
 
                             const xa_f: f64 = x_f32_l[row_off + ia];
                             const xb_f: f64 = x_f32_l[row_off + ib];
@@ -3280,7 +3282,7 @@ test "gpu: #1190 PR B / #922 K01-K06 argmax, greedyArgmax, argsort/sort/topk, an
         try std.testing.expectEqualSlices(u32, &want, gbf);
     }
 
-    // 2. qs.ext.llm.greedyArgmax (K05 / PD7): bf16 + f32 at V=300 (>256) vs CPU twin qs.llm_ref.greedyArgmax.
+    // 2. llm.greedyArgmax (K05 / PD7): bf16 + f32 at V=300 (>256) vs CPU twin llm_ref.greedyArgmax.
     {
         var case = try test_operands.Case.init(mlx_ctx, std.testing.allocator, .{ .seed = 0x1190_0b02 });
         defer case.deinit();
@@ -3308,10 +3310,10 @@ test "gpu: #1190 PR B / #922 K01-K06 argmax, greedyArgmax, argsort/sort/topk, an
 
         var ref_ids_f: [B]i32 = undefined;
         var ref_vals_f: [B]f32 = undefined;
-        try qs.llm_ref.greedyArgmax(f32, lg_f32, &ref_ids_f, &ref_vals_f, B, V);
+        try llm_ref.greedyArgmax(f32, lg_f32, &ref_ids_f, &ref_vals_f, B, V);
         var ref_ids_b: [B]i32 = undefined;
         var ref_vals_b: [B]f32 = undefined;
-        try qs.llm_ref.greedyArgmax(u16, lg_bf, &ref_ids_b, &ref_vals_b, B, V);
+        try llm_ref.greedyArgmax(u16, lg_bf, &ref_ids_b, &ref_vals_b, B, V);
         try std.testing.expectEqualSlices(i32, &.{ 2, 299, 1, 1 }, &ref_ids_f);
         try std.testing.expectEqualSlices(i32, &.{ 2, 299, 1, 1 }, &ref_ids_b);
 
@@ -3330,8 +3332,8 @@ test "gpu: #1190 PR B / #922 K01-K06 argmax, greedyArgmax, argsort/sort/topk, an
 
         var cb = try mlx_ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
-        try qs.ext.llm.greedyArgmax(mlx_ctx.dev, &mlx_ctx.pipelines, &enc, in_f32.tensor, out_id_f.tensor, out_vl_f.tensor);
-        try qs.ext.llm.greedyArgmax(mlx_ctx.dev, &mlx_ctx.pipelines, &enc, in_bf.tensor, out_id_b.tensor, out_vl_b.tensor);
+        try llm.greedyArgmax(mlx_ctx.dev, &mlx_ctx.pipelines, &enc, in_f32.tensor, out_id_f.tensor, out_vl_f.tensor);
+        try llm.greedyArgmax(mlx_ctx.dev, &mlx_ctx.pipelines, &enc, in_bf.tensor, out_id_b.tensor, out_vl_b.tensor);
         enc.end();
         _ = try cb.commitAndWait();
 

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Zero-import manifest of generated KGDAG `quickgroup-llm` kernels dispatched
-//! by `src/ext/llm.zig`. Imported directly by both `build.zig` (for `--only-file`
-//! subset generation) and `src/ext/llm.zig` (`metal_units.findDeclared`).
+//! by `src/llm.zig`. Imported directly by `build.zig` (for `--only-file` subset generation)
+//! and by `src/metal_units.zig` through `quickgroup_llm` (`metal_units.findDeclared`).
 
 pub const LLM_CORE = [_][:0]const u8{
     "qs_fus__llm_greedy_argmax_bf16",

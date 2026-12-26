@@ -5,6 +5,8 @@
 const std = @import("std");
 const qs = @import("quicksilver");
 const quickllm = @import("quickllm");
+const quickcache = @import("quickcache");
+const ext_llm = @import("quickgroup_llm_host").llm;
 
 test {
     _ = @import("op_contract_tests.zig");
@@ -806,7 +808,7 @@ test "llm preflight: exhaustive 19,968-tuple comparison against legacy preflight
     const orders = std.enums.values(qs.MathOrder);
     const ops = std.enums.values(llm.Op);
     const dtypes = std.enums.values(qs.DType);
-    const wfs = [_]?qs.ext.llm.QuantFormat{ null, .bf16_nt, .bf16_nn, .q4_g64_affine };
+    const wfs = [_]?ext_llm.QuantFormat{ null, .bf16_nt, .bf16_nn, .q4_g64_affine };
     const sms = std.enums.values(llm.StateMode);
 
     var total: usize = 0;
@@ -885,7 +887,6 @@ test "llm preflight: exhaustive 19,968-tuple comparison against legacy preflight
 
 test "llm preflight: every capability_only built-in is a subset of its launcher OpContract (or named unmigrated ops.* exception)" {
     const llm = quickllm.llm;
-    const ext_llm = qs.ext.llm;
     const ops_mod = qs.ops;
     const DTypeSet = qs.op_contract.DTypeSet;
 
@@ -962,7 +963,7 @@ test "llm preflight: every capability_only built-in is a subset of its launcher 
                         // Public Metal attention paths (#225 Lane A):
                         // 1. Dense GQA launcher `ext.llm.denseGqaAttention` (`dense_gqa_attn_contract`).
                         // 2. Named unmigrated launcher exception: `ops.sdpa` (bfloat16).
-                        // 3. Ledger-backed paged GQA attention via `quickllm.kv_pool.KvPool` + `Step.pagedAttention` (`src/kv/kernels.zig`).
+                        // 3. Ledger-backed paged GQA attention via `quickllm.kv_pool.KvPool` + `Step.pagedAttention` (`packages/groups/llm/src/kv.zig`).
                         try std.testing.expect(ext_llm.dense_gqa_attn_contract.kernels.get(.metal).len > 0);
                         try expectSubset(caps.dtypes, ext_llm.dense_gqa_attn_contract.args.get(.q).dtypes);
                         // State modes: dense, contiguous KV, and Ledger-backed paged KV; recurrent is forbidden.
@@ -972,7 +973,7 @@ test "llm preflight: every capability_only built-in is a subset of its launcher 
                     .append_kv => {
                         // Public Metal KV append paths (#225 Lane A):
                         // 1. Contiguous KV launcher `ops.kvAppendPairBf16` (`kv_append_pair_contract`).
-                        // 2. Ledger-backed paged KV append via `quickllm.kv_pool.KvPool` + `Step.{pagedAppend,ropePagedAppend}` (`src/kv/kernels.zig`).
+                        // 2. Ledger-backed paged KV append via `quickllm.kv_pool.KvPool` + `Step.{pagedAppend,ropePagedAppend}` (`packages/groups/llm/src/kv.zig`).
                         try std.testing.expect(ops_mod.kv_append_pair_contract.kernels.get(.fused).len > 0);
                         try std.testing.expect(ops_mod.kv_append_pair_contract.kernels.get(.split).len > 0);
                         try expectSubset(caps.dtypes, ops_mod.kv_append_pair_contract.args.get(.k_src).dtypes);
@@ -1420,7 +1421,7 @@ test "native llm: Step.linear comptime KGDAG resolution, metal_units ABI slots, 
     {
         var mctx_cuda = try Mock.makeCtx(&vt_cuda, .cuda, false);
         defer mctx_cuda.deinit();
-        var led_cuda = try qs.kv.Ledger.init(std.testing.allocator, .{
+        var led_cuda = try quickcache.Ledger.init(std.testing.allocator, .{
             .max_slots = 2,
             .num_pages = 4,
             .page_size = 4,
@@ -3131,8 +3132,8 @@ test "#409 step 1: K02 (llm.KV/appendKV) and K03 (ext.KvPool) deleted; K04 raw p
     try std.testing.expect(!@hasDecl(qs.ext, "kv_pool"));
     try std.testing.expect(!@hasDecl(qs.ext, "KvPool"));
     try std.testing.expect(!@hasDecl(qs.ext, "KvPoolConfig"));
-    try std.testing.expect(!@hasDecl(qs.ext.llm, "ropePagedKvAppend"));
-    try std.testing.expect(!@hasDecl(qs.ext.llm, "pagedGqaAttention"));
+    try std.testing.expect(!@hasDecl(ext_llm, "ropePagedKvAppend"));
+    try std.testing.expect(!@hasDecl(ext_llm, "pagedGqaAttention"));
 }
 
 test "#1155 TensorLoc owner: nested replay buffer+inline patch, bounds/N3, sliceDim0(.none), withPatch(.host), resolvePatchView, C-ABI reconcile" {
@@ -3353,4 +3354,32 @@ test "#1155 TensorLoc owner: nested replay buffer+inline patch, bounds/N3, slice
         try std.testing.expectError(qs.Error.InvalidShape, qs.Tensor.reconcileExternalOp(prev_buf, bad_next));
         try std.testing.expectError(qs.Error.InvalidShape, qs.Tensor.reconcileExternalOp(prev_patched, bad_next));
     }
+}
+
+test "RecurrentStateSlot: single copy callback idempotency, unbacked/offset guards, and unseeded accept refusal" {
+    const a = std.testing.allocator;
+    const RecurrentStateSlot = quickcache.RecurrentStateSlot;
+    const StateBuffer = quickcache.StateBuffer;
+    const unbacked: StateBuffer = .{ .nbytes = 64 };
+    try std.testing.expectError(quickcache.Error.InvalidArgument, unbacked.validate());
+
+    var slab: [128]u8 = @splat(0x7A);
+    const raw_buf: *anyopaque = @ptrFromInt(0x9000);
+    const t_c = try qs.types.Tensor.initContiguous(raw_buf, 0, slab[0..64].ptr, &.{16}, .float32);
+    const t_p_ok = try qs.types.Tensor.initContiguous(raw_buf, 64, slab[64..128].ptr, &.{16}, .float32);
+    const t_p_bad = try qs.types.Tensor.initContiguous(raw_buf, 32, slab[32..96].ptr, &.{16}, .float32);
+
+    const sb_c = try StateBuffer.fromTensor(t_c, .{ .slot = 1, .generation = 1 }, 500);
+    const sb_p_ok = try StateBuffer.fromTensor(t_p_ok, .{ .slot = 1, .generation = 1 }, 500);
+    const sb_p_bad = try StateBuffer.fromTensor(t_p_bad, .{ .slot = 1, .generation = 1 }, 500);
+    try std.testing.expect(!StateBuffer.aliases(sb_c, sb_p_ok));
+    try std.testing.expect(StateBuffer.aliases(sb_c, sb_p_bad));
+    try std.testing.expectError(quickcache.Error.InvalidArgument, RecurrentStateSlot.init(a, &.{.{ sb_c, sb_p_bad }}));
+
+    var slot = try RecurrentStateSlot.init(a, &.{.{ sb_c, sb_p_ok }});
+    defer slot.deinit();
+    try slot.beginRound(0, 1);
+    try std.testing.expectError(quickcache.Error.InvalidState, slot.applyVerdict(0, 1, true));
+    try slot.abortRound(0, 1);
+    try std.testing.expect(!slot.hasAnyPendingRound());
 }

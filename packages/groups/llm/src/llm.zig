@@ -1,4 +1,4 @@
-//! `quicksilver.ext.llm` — High-Level Deterministic LLM Inference Primitives.
+//! `quickgroup_llm_host.llm` — High-Level Deterministic LLM Inference Primitives.
 //!
 //! Portable across Metal, CUDA, Direct RDNA 4 HSA-AQL, and HIP via `KernelBundle`.
 //! Covers the exact fused operations every modern LLM engine needs (and MLX lacks):
@@ -9,19 +9,20 @@
 //!   - `gdnStep`: fused DeltaNet / GDN in-place recurrent state step
 //!   - `QuantWeight` + `quantLinear`: unified multi-format quantized linear dispatch
 //!
-//! Paged KV append and attention live behind `quickllm.kv_pool.KvPool` + `quickllm.llm.Step` (`src/kv/kernels.zig`).
+//! Paged KV append and attention live behind `quickllm.kv_pool.KvPool` + `quickllm.llm.Step` (`kv.zig`).
 
 const std = @import("std");
 const op_contract = @import("op_contract");
 const kg_llm = @import("quickgroup_llm");
 const kg_elem = @import("quickgroup_elem");
 const metal_units = @import("metal_units");
-const precompiled_catalog = @import("../precompiled_catalog.zig");
+const qs = @import("quicksilver");
+const precompiled_catalog = qs.precompiled_catalog;
 const ext_llm_kernels = metal_units.ext_llm_kernels;
-const types = @import("../types.zig");
-const device = @import("../device.zig");
-const encoder = @import("../encoder.zig");
-const ops = @import("../ops.zig");
+const types = qs.types;
+const device = qs.device;
+const encoder = qs.encoder;
+const ops = qs.ops;
 const Error = types.Error;
 const Tensor = types.Tensor;
 const Device = device.Device;
@@ -63,7 +64,7 @@ pub fn groupLlmTranscendentalBundle(kind: device.BackendKind, fn_name_z: [:0]con
     if (kind == .cuda and std.mem.eql(u8, fn_name_z, gate_up_cuda_entry)) {
         return .{
             .fn_name_z = fn_name_z,
-            .cuda_source = @embedFile("../cuda/fused_gate_up.cu"),
+            .cuda_source = @embedFile("fused_gate_up.cu"),
             .math_mode = .precise,
         };
     }
@@ -2006,8 +2007,8 @@ test "ext.llm: resolveGroupMathMode delegates to metal_units.llmUnitMathMode" {
 
 test "ext.llm: every dispatched kernel literal matches quickgroup-llm or quickgroup-elem entries" {
     const sources = [_]struct { label: []const u8, src: [:0]const u8 }{
-        .{ .label = "ext/llm.zig", .src = @embedFile("llm.zig") },
-        .{ .label = "kv/kernels.zig", .src = @embedFile("../kv/kernels.zig") },
+        .{ .label = "llm.zig", .src = @embedFile("llm.zig") },
+        .{ .label = "kv.zig", .src = @embedFile("kv.zig") },
     };
     var known = std.StringHashMap(void).init(std.testing.allocator);
     defer known.deinit();
@@ -2038,13 +2039,13 @@ test "ext.llm: every dispatched kernel literal matches quickgroup-llm or quickgr
     }
     for (kg_llm.CORE_ENTRIES) |e| {
         if (!dispatched.contains(e)) {
-            std.debug.print("ext/llm.zig+kv/kernels.zig: unused quickgroup-llm core entry '{s}'\n", .{e});
+            std.debug.print("llm.zig+kv.zig: unused quickgroup-llm core entry '{s}'\n", .{e});
             return error.UnusedKernelEntry;
         }
     }
     for (kg_llm.TRANSCENDENTAL_ENTRIES) |e| {
         if (!dispatched.contains(e)) {
-            std.debug.print("ext/llm.zig+kv/kernels.zig: unused quickgroup-llm transcendental entry '{s}'\n", .{e});
+            std.debug.print("llm.zig+kv.zig: unused quickgroup-llm transcendental entry '{s}'\n", .{e});
             return error.UnusedKernelEntry;
         }
     }

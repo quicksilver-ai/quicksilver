@@ -4,7 +4,7 @@
 //! Design invariants:
 //! - Zero heap allocations and zero shader compilation on the step-recording path.
 //! - Single fusability owner: all tensor rank, dtype, layout, extent, and overlap checks
-//!   delegate to `op_contract.validate(&qs.ext.llm.rms_norm_residual_contract, ...)`.
+//!   delegate to `op_contract.validate(&quickgroup_llm_host.llm.rms_norm_residual_contract, ...)`.
 //! - Fail-closed matching: unmatched multi-op chains return an explicit `FusionDiagnostic`
 //!   with zero silent runtime fallback.
 //! - Exact launch accounting: `FusionStats` records `launches_before`, `launches_after`,
@@ -14,7 +14,7 @@ const std = @import("std");
 const qs = @import("quicksilver");
 const llm = @import("llm.zig");
 const op_contract = qs.op_contract;
-const fused = qs.ext.llm;
+const fused = @import("quickgroup_llm_host").llm;
 const Tensor = qs.Tensor;
 
 pub const FusionRuleId = enum {
@@ -135,7 +135,7 @@ pub fn isSameView(a: Tensor, b: Tensor) bool {
 /// dispatch the prebuilt `qs_llm_rmsnorm_residual_bf16` kernel with 0-ULP bit-exact parity.
 ///
 /// Delegates all tensor layout, dtype, rank, extent, and overlap checks to
-/// `op_contract.validate(&qs.ext.llm.rms_norm_residual_contract, ...)`.
+/// `op_contract.validate(&quickgroup_llm_host.llm.rms_norm_residual_contract, ...)`.
 pub fn matchAddRmsNormResidual(
     backend: qs.BackendKind,
     order: qs.MathOrder,
