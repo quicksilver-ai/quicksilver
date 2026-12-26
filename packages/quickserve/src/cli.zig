@@ -1,7 +1,6 @@
 //! Strict CLI argument parser for `quickserve` (`qsrv`).
 
 const std = @import("std");
-const bench = @import("bench.zig");
 const http_server = @import("http_server.zig");
 
 pub const DEFAULT_ENGINE: []const u8 = "builtin";
@@ -11,14 +10,29 @@ pub const USAGE = std.fmt.comptimePrint(
     \\
     \\Usage:
     \\  qsrv [--model <dir|pkg>] [options]
-    \\  qsrv bench [--model <dir|pkg>] --workloads <dir> [options]
+    \\  qsrv bench [--model <dir|pkg>] [--prompts <dir>] [--json <file>] [--runs <dir>] [--sampling <json>] [--settings <json>] [server options]
     \\  qsrv recipe show [--json] [--recipe <name>] [--variant <name>] [--engine <{s}|pkg|path>]
     \\  qsrv recipe help [same options as recipe show]   (lists the engine's own options)
     \\
+    \\qsrv bench runs the standard benchmark cell (macOS): a fresh server per run, one unmeasured pre-warm per prompt,
+    \\then each prompt twice, measured, after the machine cools to 40 C. It prints the six columns per run, per prompt
+    \\and their average, and the verdict (ran or incomplete) with its reasons.
+    \\  --prompts <dir>             Prompt folder (order.txt, SHA256SUMS, one JSON body each; default: the built-in three)
+    \\  --json <file>               File for every run's record (default: bench.json)
+    \\  --runs <dir>                New folder for the run folders: each is its server's HOME and keeps its serve.log and memory.tsv (default: bench-runs)
+    \\  --sampling <json>           Sampling merged into each request (default: {{"temperature":0}}, greedy)
+    \\  --settings <json>           Template settings, e.g. {{"enable_thinking":true}} (into chat_template_kwargs)
+    \\  --guard-gib <n>             Stop a server once the box uses more than n GiB (vm_stat; default: off)
+    \\  --valid-require <regexes>   Lines the server log must have, one regular expression a line (a run without them is not valid)
+    \\  --valid-forbid <regexes>    Lines the server log must not have, one regular expression a line
+    \\  --drafter <none|mtp|dflash2> The drafter the server must use (default: none): with none a run that drafted is
+    \\                              not valid; with a drafter, a run that drafted no token is not valid
+    \\  bench takes every option below but --host, --port, --served-model-name, --api-key, --max-connections and
+    \\  --prompt-logits-dump:
+    \\  each run's server listens on 127.0.0.1 and serves the model as "qsrv", the name each request gives.
+    \\
     \\Options:
     \\  --model <dir|pkg>           Model directory or installed qpk weight pack (auto-resolved from .quickpack/weights/ if omitted)
-    \\  --workloads <dir>           Workload directory (order.txt, SHA256SUMS, bodies; required for bench)
-    \\  --warmup <full|short|none>  Bench warm-up mode: full (default), short ({d}-tok first prompt), or none
     \\  --engine <{s}|pkg|path> Engine source: package name, .dylib/.so path, or '{s}' (default) when no qpk model is installed
     \\  --host <addr>               Bind address (default: {s})
     \\  --port <u16>                Bind port (default: {d})
@@ -37,11 +51,11 @@ pub const USAGE = std.fmt.comptimePrint(
     \\  --use-generation-config     Load default sampling params from <model>/generation_config.json
     \\  --api-key <secret>          Optional Bearer API key required on /v1/* routes
     \\  --prompt-logits-dump <path> diagnostic: writes the logits of every echoed prompt (non-streaming echo+logprobs) to disk; forces max_concurrent=1; engines without Caps.prompt_logprobs are refused at startup and last-row-only engines on first request (default: off)
+    \\  -V, --version               Show qsrv version and git commit and exit 0
     \\  -h, --help                  Show this help and exit 0
     \\
 , .{
     DEFAULT_ENGINE,
-    bench.SHORT_WARMUP_MAX_TOKENS,
     DEFAULT_ENGINE,
     DEFAULT_ENGINE,
     http_server.DEFAULT_HOST,
@@ -96,16 +110,55 @@ pub const CliArgs = struct {
 
 pub const BenchArgs = struct {
     serve: CliArgs = .{},
-    workloads_dir: []const u8 = "",
-    warmup: bench.WarmupMode = .full,
+    /// `--prompts <dir>`; null = the built-in prompts.
+    prompts_dir: ?[]const u8 = null,
+    /// `--json <file>`; null = `bench.json` in the current folder.
+    json_path: ?[]const u8 = null,
+    /// `--sampling <json>`; null = greedy (`{"temperature":0}`).
+    sampling: ?[]const u8 = null,
+    /// `--settings <json>`: the harness's SETTINGS (e.g. `{"enable_thinking":true}`).
+    settings: ?[]const u8 = null,
+    /// `--runs <dir>`: a new folder for the run folders; null = `bench-runs`.
+    runs_dir: ?[]const u8 = null,
+    /// `--guard-gib <n>`: the harness's GUARD_GIB memory guard; null = off, as in the harness.
+    guard_gib: ?u64 = null,
+    /// `--valid-require <regexes>` / `--valid-forbid <regexes>`: the harness's VALID_REQUIRE / VALID_FORBID, one
+    /// regular expression a line.
+    valid_require: ?[]const u8 = null,
+    valid_forbid: ?[]const u8 = null,
+    /// `--drafter none|mtp|dflash2`: what the arm declares (the harness's Q4_DRAFTER); null = none.
+    drafter: ?[]const u8 = null,
     help: bool = false,
 };
+
+pub const DRAFTERS = [_][]const u8{ "none", "mtp", "dflash2" };
+
+/// The bench-only flags; every other flag goes to each run's `qsrv` server child unchanged.
+pub const BENCH_ONLY_FLAGS = [_][]const u8{ "--prompts", "--json", "--sampling", "--settings", "--runs", "--guard-gib", "--valid-require", "--valid-forbid", "--drafter" };
+
+/// The server flags for `qsrv bench`'s children: `args` (after `bench`) less the bench-only flags and their values.
+pub fn benchServerFlags(gpa: std.mem.Allocator, args: []const []const u8) std.mem.Allocator.Error![]const []const u8 {
+    var out: std.ArrayList([]const u8) = .empty;
+    errdefer out.deinit(gpa);
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        var bench_only = false;
+        for (BENCH_ONLY_FLAGS) |f| bench_only = bench_only or std.mem.eql(u8, args[i], f);
+        if (bench_only) {
+            i += 1;
+            continue;
+        }
+        try out.append(gpa, args[i]);
+    }
+    return out.toOwnedSlice(gpa);
+}
 
 pub const Command = union(enum) {
     serve: CliArgs,
     bench: BenchArgs,
     recipe_show: RecipeShowArgs,
     recipe_help: RecipeShowArgs,
+    version,
 };
 
 pub const ParseError = error{
@@ -113,15 +166,23 @@ pub const ParseError = error{
     MissingValue,
     InvalidValue,
     MissingModel,
-    MissingWorkloads,
     UnexpectedPositional,
     DuplicateFlag,
     ConflictingFlags,
     UnknownSubcommand,
 };
 
-/// Dispatch `qsrv recipe show`, `qsrv recipe help` and `qsrv bench` BEFORE regular serve flag parsing (#824).
+/// Formats the `qsrv --version` output line (single owner shared by `main.zig` and unit tests).
+pub fn formatVersionLine(buf: []u8, version: []const u8, git_commit: []const u8) ![]const u8 {
+    return std.fmt.bufPrint(buf, "qsrv {s} ({s})\n", .{ version, git_commit });
+}
+
+/// Dispatch `qsrv --version`, `qsrv recipe show`, `qsrv recipe help` and `qsrv bench` BEFORE regular serve flag parsing (#824).
 pub fn parseCommand(args: []const []const u8) ParseError!Command {
+    if (args.len >= 1 and (std.mem.eql(u8, args[0], "--version") or std.mem.eql(u8, args[0], "-V") or std.mem.eql(u8, args[0], "version"))) {
+        if (args.len != 1) return error.UnexpectedPositional;
+        return .version;
+    }
     if (args.len >= 1 and std.mem.eql(u8, args[0], "recipe")) {
         if (args.len < 2) return error.UnknownSubcommand;
         if (std.mem.eql(u8, args[1], "-h") or std.mem.eql(u8, args[1], "--help")) {
@@ -243,8 +304,6 @@ const ServeParseMode = enum { serve, bench };
 fn parseServeOrBench(args: []const []const u8, mode: ServeParseMode) ParseError!BenchArgs {
     var out: BenchArgs = .{};
     var seen_model = false;
-    var seen_workloads = false;
-    var seen_warmup = false;
     var seen_engine = false;
     var seen_host = false;
     var seen_port = false;
@@ -294,15 +353,45 @@ fn parseServeOrBench(args: []const []const u8, mode: ServeParseMode) ParseError!
             seen_model = true;
             out.serve.model_dir = next_val;
             out.serve.model_set = true;
-        } else if (mode == .bench and std.mem.eql(u8, arg, "--workloads")) {
-            if (seen_workloads) return error.DuplicateFlag;
+        } else if (mode == .bench and std.mem.eql(u8, arg, "--prompts")) {
+            if (out.prompts_dir != null) return error.DuplicateFlag;
             if (next_val.len == 0) return error.InvalidValue;
-            seen_workloads = true;
-            out.workloads_dir = next_val;
-        } else if (mode == .bench and std.mem.eql(u8, arg, "--warmup")) {
-            if (seen_warmup) return error.DuplicateFlag;
-            seen_warmup = true;
-            out.warmup = bench.WarmupMode.parse(next_val) orelse return error.InvalidValue;
+            out.prompts_dir = next_val;
+        } else if (mode == .bench and std.mem.eql(u8, arg, "--json")) {
+            if (out.json_path != null) return error.DuplicateFlag;
+            if (next_val.len == 0) return error.InvalidValue;
+            out.json_path = next_val;
+        } else if (mode == .bench and std.mem.eql(u8, arg, "--sampling")) {
+            if (out.sampling != null) return error.DuplicateFlag;
+            if (next_val.len == 0) return error.InvalidValue;
+            out.sampling = next_val;
+        } else if (mode == .bench and std.mem.eql(u8, arg, "--settings")) {
+            if (out.settings != null) return error.DuplicateFlag;
+            if (next_val.len == 0) return error.InvalidValue;
+            out.settings = next_val;
+        } else if (mode == .bench and std.mem.eql(u8, arg, "--runs")) {
+            if (out.runs_dir != null) return error.DuplicateFlag;
+            if (next_val.len == 0) return error.InvalidValue;
+            out.runs_dir = next_val;
+        } else if (mode == .bench and std.mem.eql(u8, arg, "--guard-gib")) {
+            if (out.guard_gib != null) return error.DuplicateFlag;
+            const g = std.fmt.parseInt(u64, next_val, 10) catch return error.InvalidValue;
+            if (g == 0) return error.InvalidValue;
+            out.guard_gib = g;
+        } else if (mode == .bench and std.mem.eql(u8, arg, "--valid-require")) {
+            if (out.valid_require != null) return error.DuplicateFlag;
+            if (next_val.len == 0) return error.InvalidValue;
+            out.valid_require = next_val;
+        } else if (mode == .bench and std.mem.eql(u8, arg, "--valid-forbid")) {
+            if (out.valid_forbid != null) return error.DuplicateFlag;
+            if (next_val.len == 0) return error.InvalidValue;
+            out.valid_forbid = next_val;
+        } else if (mode == .bench and std.mem.eql(u8, arg, "--drafter")) {
+            if (out.drafter != null) return error.DuplicateFlag;
+            var known = false;
+            for (DRAFTERS) |d| known = known or std.mem.eql(u8, next_val, d);
+            if (!known) return error.InvalidValue;
+            out.drafter = next_val;
         } else if (std.mem.eql(u8, arg, "--engine")) {
             if (seen_engine) return error.DuplicateFlag;
             if (next_val.len == 0) return error.InvalidValue;
@@ -318,7 +407,8 @@ fn parseServeOrBench(args: []const []const u8, mode: ServeParseMode) ParseError!
             if (seen_port) return error.DuplicateFlag;
             seen_port = true;
             out.serve.port = std.fmt.parseInt(u16, next_val, 10) catch return error.InvalidValue;
-        } else if (std.mem.eql(u8, arg, "--served-model-name")) {
+        } else if (mode == .serve and std.mem.eql(u8, arg, "--served-model-name")) {
+            // `qsrv bench` serves under bench_stream.SERVED_MODEL, as the harness does; it takes no name of its own.
             if (seen_name) return error.DuplicateFlag;
             if (next_val.len == 0) return error.InvalidValue;
             seen_name = true;
@@ -394,7 +484,6 @@ fn parseServeOrBench(args: []const []const u8, mode: ServeParseMode) ParseError!
         }
     }
 
-    if (mode == .bench and !seen_workloads) return error.MissingWorkloads;
     if (seen_template and seen_template_variant) return error.ConflictingFlags;
     return out;
 }

@@ -1,6 +1,6 @@
 .{
     .name = .quickdevice,
-    .version = "0.1.0",
+    .version = "0.1.1",
     .fingerprint = 0xdbb3ed96aebec171,
     .minimum_zig_version = "0.17.1",
     .paths = .{

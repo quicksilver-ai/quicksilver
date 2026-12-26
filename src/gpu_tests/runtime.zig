@@ -8,6 +8,27 @@ const test_operands = @import("qs_test_support").test_operands;
 const common = @import("qs_test_support").gpu_common;
 const requireResidencySets = common.requireResidencySets;
 
+/// `scripts/ci/gpu_test_runner.zig` calls this before each test. The first `mlx_*` error of the process
+/// stays until it is taken, so without this a test can read the message of an earlier one.
+export fn qs_gpu_test_before_each() void {
+    qs.mlx.dropLatchedErrorUnless(false);
+}
+
+fn leaveAnError() !void {
+    try std.testing.expect(!qs.mlx.errorPending());
+    qs.mlx.latchErrorForTest("left by an earlier test");
+    try std.testing.expect(qs.mlx.errorPending());
+}
+
+// Each of the two leaves an error, so the second one that runs fails if the runner does not drop it.
+test "gpu: a stored error does not reach the next test (1 of 2)" {
+    try leaveAnError();
+}
+
+test "gpu: a stored error does not reach the next test (2 of 2)" {
+    try leaveAnError();
+}
+
 test "gpu: CustomKernel (MLX-compatible body + template + shape_infos) & ReplayGraph + SharedEvent" {
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
@@ -2456,9 +2477,6 @@ test "gpu: #1060 stock utils() prelude (bf16 precise::exp/down_silu, fast::exp, 
         const msg = cap.buf[0..cap.len];
         try std.testing.expect(std.mem.indexOf(u8, msg, "PipelineCompileFailed:") != null);
         try std.testing.expect(std.mem.indexOf(u8, msg, "definitely_undeclared_ident_1060") != null);
-        // Clear latched error so subsequent tests start clean.
-        var drain: [512]u8 = undefined;
-        _ = m.takeError(&drain);
     }
     try case.finish();
 }
