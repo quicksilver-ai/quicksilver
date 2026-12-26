@@ -2087,7 +2087,8 @@ fn checkNoRawQsKernelHeaderReads(a: std.mem.Allocator, repo_root_fd: fsopen.Fd, 
     }
 
     const r7_v: RawQsKernelHVisitor = .{ .quiet = quiet, .first_err = first_err };
-    inline for ([_][]const u8{ "scripts", "packages/groups", "packages/quickllm", "packages/quickmlx", "src" }) |sub_path| {
+    // All of `packages/`, so a new package needs no entry here.
+    inline for ([_][]const u8{ "scripts", "packages", "src" }) |sub_path| {
         if (fsopen.openDirBeneath(a, repo_root_fd, sub_path)) |sub_dir_val| {
             var sub_dir = sub_dir_val;
             defer sub_dir.close();
@@ -4476,11 +4477,10 @@ test "kernel-groups-check: R7 refuses raw disk packages/groups/common/include/qs
         );
     }
 
-    // 4. Rogue Zig file under `src/` or a package moved out of it reading raw `include/qs_kernel.h` fails closed.
+    // 4. Rogue Zig file under `src/` or in a package that no list names reading raw `include/qs_kernel.h` fails closed.
     for ([_][]const u8{
         "repo/src/rogue_reader.zig",
-        "repo/packages/quickllm/src/rogue_reader.zig",
-        "repo/packages/quickmlx/src/rogue_reader.zig",
+        "repo/packages/unlisted/src/rogue_reader.zig",
     }) |rogue_path| {
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();

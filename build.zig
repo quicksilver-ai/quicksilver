@@ -2795,7 +2795,7 @@ pub fn build(b: *std.Build) void {
     const zc_step = zc_handles.step;
 
     const slice_a_test_mod = b.createModule(.{
-        .root_source_file = b.path("src/slice_a_epoch_tests.zig"),
+        .root_source_file = b.path("packages/quickmlx/test/slice_a_epoch_tests.zig"),
         .target = target,
         .optimize = optimize,
         .link_libc = true,
@@ -2939,7 +2939,7 @@ pub fn build(b: *std.Build) void {
     b.step("registry-tsan-test", "Run Registry lifecycle tests under ThreadSanitizer").dependOn(&run_registry_tsan.step);
 
     const slice_a_tsan_mod = b.createModule(.{
-        .root_source_file = b.path("src/slice_a_epoch_tests.zig"),
+        .root_source_file = b.path("packages/quickmlx/test/slice_a_epoch_tests.zig"),
         .target = target,
         .optimize = optimize,
         .link_libc = true,
@@ -4716,7 +4716,7 @@ pub fn build(b: *std.Build) void {
 
     // Remote Apple Silicon GPU verification suite (Metal + Metal 4.0 NAX MPP).
     const gpu_test_mod = b.createModule(.{
-        .root_source_file = b.path("src/gpu_tests.zig"),
+        .root_source_file = b.path("gpu_tests.zig"),
         .target = target,
         .optimize = optimize,
         .link_libc = true,
@@ -4809,7 +4809,7 @@ pub fn build(b: *std.Build) void {
     const quant_rows_exe = b.addExecutable(.{
         .name = "qs-quant-admit-rows",
         .root_module = b.createModule(.{
-            .root_source_file = b.path("src/quant_admit_rows.zig"),
+            .root_source_file = b.path("packages/quickmlx/test/quant_admit_rows.zig"),
             .target = target,
             .optimize = optimize,
             .link_libc = true,

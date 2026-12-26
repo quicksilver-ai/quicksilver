@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Final-order `#667` MU-2 live GPU dispatch coverage gate.
 //!
-//! Imported LAST in `src/gpu_tests.zig` so every GPU test in `quicksilver-gpu-test` runs first
+//! Imported LAST in `gpu_tests.zig` so every GPU test in `quicksilver-gpu-test` runs first
 //! and records every live dispatched `Pipeline.kernel_id` into `qs.encoder`'s zero-product-cost
 //! test hook. Verifies that every `gpu-test` kernel listed in `src/zigcheck/kernel_gpu_coverage.tsv`
 //! whose host capability requirement (`any`, `nax`, `m5`) is met by the current GPU was genuinely

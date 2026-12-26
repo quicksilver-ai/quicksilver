@@ -82,7 +82,7 @@ test "gpu: #922 PR R P1/D14/D16 red-first: mlx_qqmm MXFP4 e8m0=0,1,2 FTZ and cho
         defer dev.deinit();
         try common.requireRecordedHostFamily(
             dev.info,
-            "gpu_tests.codec_edge_red.test.gpu: #922 PR R P1/D14/D16 red-first: mlx_qqmm MXFP4 e8m0=0,1,2 FTZ and chooseE8M0 round-up",
+            "src.gpu_tests.codec_edge_red.test.gpu: #922 PR R P1/D14/D16 red-first: mlx_qqmm MXFP4 e8m0=0,1,2 FTZ and chooseE8M0 round-up",
         );
     }
 
@@ -289,7 +289,7 @@ test "gpu: #922 PR R A04/A01/A02/A11 red-first: sigmoid f16/strided-f32, SwiGLU,
         defer dev.deinit();
         try common.requireRecordedHostFamily(
             dev.info,
-            "gpu_tests.codec_edge_red.test.gpu: #922 PR R A04/A01/A02/A11 red-first: sigmoid f16/strided-f32, SwiGLU, and GeGLU vs stock MLX 0.33.0",
+            "src.gpu_tests.codec_edge_red.test.gpu: #922 PR R A04/A01/A02/A11 red-first: sigmoid f16/strided-f32, SwiGLU, and GeGLU vs stock MLX 0.33.0",
         );
     }
 

@@ -44,6 +44,9 @@ COLUMNS = ['id','exports','form','param','dtype','shape','seeds']
 HOST_DEPENDENT = here/'parity-host-dependent.tsv'
 HOST_DEPENDENT_COLUMNS = ['kind','id','device','remover']
 ALLOWED_GPU_TEST_FAMILIES = frozenset({'M1', 'M2', 'M3', 'M4', 'M5'})
+# Zig names a test by the path of its file below the test root, gpu_tests.zig. scripts/ci/test-run-gpu-tests.py has the same
+# pattern and checks that the two are equal.
+GPU_TEST_NAME_RE = re.compile(r'(src\.gpu_tests\.\w+|packages\.(?:\w+\.)+test\.gpu\.\w+)\.test\.(.+)')
 # mlx_dtype in enum order (mlx/c/array.h) and the bytes per element of each.
 DTYPES = ['bool','uint8','uint16','uint32','uint64','int8','int16','int32','int64',
           'float16','float32','float64','bfloat16','complex64']
@@ -286,8 +289,8 @@ def inventory(rows):
 
 def load_host_dependent(path=HOST_DEPENDENT):
     """Validate the single-owner host-dependent table (`scripts/abi/parity-host-dependent.tsv`) and return its GPU test ids.
-    A row names an explicit chip family (M1..M5), an issue remover (#N), and an exact `test "..."` in src/gpu_tests/. Parity
-    rows have no host-dependent allowance."""
+    A row names an explicit chip family (M1..M5), an issue remover (#N), and an exact `test "..."` in the file its id names.
+    Parity rows have no host-dependent allowance."""
     fail = lambda msg: sys.exit(f'{path.name}: {msg}')
     if path.is_symlink() or not path.is_file():
         fail('must be a regular file, not a symlink or missing')
@@ -313,11 +316,11 @@ def load_host_dependent(path=HOST_DEPENDENT):
             fail(f'{rid}: gpu_test remover must be an issue #N, got {remover!r}')
         if rid in gpu_test_ids:
             fail(f'{rid}: duplicate gpu_test entry')
-        module, sep, test_name = rid.partition('.test.')
-        mod_parts = module.split('.')
-        if not sep or mod_parts[0] != 'gpu_tests' or len(mod_parts) > 2:
-            fail(f'{rid}: gpu_test id must start with gpu_tests[.<area>].test.')
-        src_path = root / 'src' / ('/'.join(mod_parts) + '.zig')
+        named = GPU_TEST_NAME_RE.fullmatch(rid)
+        if not named:
+            fail(f'{rid}: gpu_test id must start with src.gpu_tests.<area>.test. or packages.<package>.test.gpu.<area>.test.')
+        module, test_name = named.groups()
+        src_path = root / (module.replace('.', '/') + '.zig')
         if not src_path.is_file() or f'test "{test_name}"' not in src_path.read_text(encoding='utf-8'):
             fail(f'{rid}: gpu_test id does not match a test in {src_path.relative_to(root)}')
         gpu_test_ids.add(rid)
@@ -1485,7 +1488,7 @@ def selftest():
     with tempfile.TemporaryDirectory() as tmpdir:
         td = Path(tmpdir)
         hdr = '# Host-dependent allowances.\nkind\tid\tdevice\tremover\n'
-        valid_gpu_test = 'gpu_tests.sdpa.test.gpu: #667 qs_elem_slice5b layer_norm (qs_ln_f32, qs_ln_f16, qs_ln_bf16, affine + null weight/bias) bit-exact vs Stock MLX 0.33.0'
+        valid_gpu_test = 'src.gpu_tests.sdpa.test.gpu: #667 qs_elem_slice5b layer_norm (qs_ln_f32, qs_ln_f16, qs_ln_bf16, affine + null weight/bias) bit-exact vs Stock MLX 0.33.0'
         empty_p = td/'empty.tsv'
         empty_p.write_bytes(hdr.encode())
         if load_host_dependent(empty_p) != set():
@@ -1506,7 +1509,7 @@ def selftest():
             ('gpu_test non-family device', hdr + f'gpu_test\t{valid_gpu_test}\tnot-paravirtual\t#667\n', 'gpu_test device must name a chip family'),
             ('gpu_test paravirtual device', hdr + f'gpu_test\t{valid_gpu_test}\tApple Paravirtual device\t#667\n', 'gpu_test device must name a chip family'),
             ('gpu_test bad remover', hdr + f'gpu_test\t{valid_gpu_test}\tM5\t667\n', 'gpu_test remover must be an issue #N'),
-            ('gpu_test unknown test', hdr + 'gpu_test\tgpu_tests.sdpa.test.does_not_exist\tM5\t#667\n', 'does not match a test'),
+            ('gpu_test unknown test', hdr + 'gpu_test\tsrc.gpu_tests.sdpa.test.does_not_exist\tM5\t#667\n', 'does not match a test'),
             ('gpu_test duplicate', hdr + f'gpu_test\t{valid_gpu_test}\tM5\t#667\ngpu_test\t{valid_gpu_test}\tM5\t#667\n', 'duplicate gpu_test entry'),
             ('crlf', (hdr + f'gpu_test\t{valid_gpu_test}\tM5\t#667\n').replace('\n', '\r\n'), 'no \\r'),
             ('wrong header', 'id\tdevice\tremover\n', 'the header must be'),

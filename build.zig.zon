@@ -6,6 +6,7 @@
     .paths = .{
         "build.zig",
         "build.zig.zon",
+        "gpu_tests.zig",
         "include",
         "src",
         "packages/backends",

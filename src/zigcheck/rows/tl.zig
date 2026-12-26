@@ -105,14 +105,14 @@ pub const rows = [_]Row{
                 .remover = "none: zigcheck std-only walker",
             },
             .{
-                .site = .{ .path = "src/quant_admit_rows.zig", .decl = "main" },
+                .site = .{ .path = "packages/quickmlx/test/quant_admit_rows.zig", .decl = "main" },
                 .name = "spawn",
                 .count = 1,
                 .reason = "the quantized admission row runner runs each row in its own process, so a row that aborts on an older build fails alone",
                 .remover = "none: test harness tool outside quickpack",
             },
             .{
-                .site = .{ .path = "src/quant_admit_rows.zig", .decl = "main" },
+                .site = .{ .path = "packages/quickmlx/test/quant_admit_rows.zig", .decl = "main" },
                 .name = "argv",
                 .count = 1,
                 .reason = "the quantized admission row runner re-runs itself with --row <id>",
