@@ -1323,9 +1323,9 @@ test "gpu: metal_units precompiled metallibs hit on Metal for all declared units
     const reg_count = mc.C.call(.qs_library_precompiled_count, .{});
     try std.testing.expectEqual(@as(c_int, @intCast(qs.metal_units.expectedPrecompiledEntryCount())), reg_count);
 
-    // 2. Kernel-group LLM units through production bundle helpers (G01 precise, G02 mlx_safe) and argmax_partials.
+    // 2. Kernel-group LLM units through production bundle helpers (KGDAG core precise, transcendental mlx_safe) and argmax_partials.
     const kg_llm = @import("quickgroup_llm");
-    const core_b = qs.ext.llm.groupLlmCoreBundle(.metal, "qs_llm_greedy_argmax_bf16");
+    const core_b = try qs.ext.llm.groupLlmCoreBundle(.metal, "qs_fus__llm_greedy_argmax_bf16");
     _ = try ctx.pipelines.getOrCompileBundle(ctx.dev, core_b);
     try std.testing.expectEqual(@as(c_int, 1), mc.C.call(.qs_library_is_precompiled, .{
         ctx.dev.raw,
@@ -1350,7 +1350,7 @@ test "gpu: metal_units precompiled metallibs hit on Metal for all declared units
     }));
     checks_run += 1;
 
-    const tr_b = qs.ext.llm.groupLlmTranscendentalBundle(.metal, "qs_llm_fused_gate_up_bf16");
+    const tr_b = try qs.ext.llm.groupLlmTranscendentalBundle(.metal, "qs_fus__llm_fused_gate_up_bf16");
     _ = try ctx.pipelines.getOrCompileBundle(ctx.dev, tr_b);
     try std.testing.expectEqual(@as(c_int, 1), mc.C.call(.qs_library_is_precompiled, .{
         ctx.dev.raw,
@@ -3515,7 +3515,7 @@ test "gpu: rdna_qwen4_aux (all 16 portable Qwen4 Form A ops) parity" {
 
 test "gpu: report declared runtime kernels not dispatched during GPU suite" {
     const summary = qs.metal_units.declaredDispatchSummary();
-    try std.testing.expectEqual(@as(usize, 62), summary.declared_core);
+    try std.testing.expectEqual(@as(usize, 77), summary.declared_core);
     try std.testing.expectEqual(@as(usize, 13), summary.declared_mlx);
     qs.metal_units.logUntestedDeclaredKernels();
 }

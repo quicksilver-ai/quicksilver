@@ -607,6 +607,9 @@ pub const PreparedChat = struct {
     chat_req: ChatRequest,
     created: i64,
     prompt_tokens: []const u32,
+    /// How many of them the next turn repeats, for `CacheHint.history_len`. 0 if unknown, or if the
+    /// engine has no prefix cache.
+    history_len: u32,
     max_tokens: u32,
     parse_ms: f64 = 0.0,
     template_ms: f64 = 0.0,
@@ -660,7 +663,9 @@ pub fn prepareChatWithClock(
     const created: i64 = @intCast(@divTrunc(std.Io.Clock.real.now(io).nanoseconds, std.time.ns_per_s));
 
     // Single-owner D10 normalization + Origin-preserving Jinja2 template render (#1617).
-    const rendered_chat = chat_template.renderSpansAlloc(arena, body, created, chat_req.has_tools) catch |err| {
+    const rendered_chat = chat_template.renderSpansAlloc(arena, body, created, chat_req.has_tools, .{
+        .find_generation_prompt = host.info.caps.prefix_cache,
+    }) catch |err| {
         const detail = (chat_template.lastErrorAlloc(arena) catch null);
         return .{ .err = switch (err) {
             error.OutOfMemory => .{
@@ -722,6 +727,13 @@ pub fn prepareChatWithClock(
             },
         } };
     };
+    const history_len = tok.historyLen(arena, &rendered_chat, prompt_tokens) catch {
+        return .{ .err = .{
+            .status = .internal_server_error,
+            .message = "out of memory encoding chat prompt",
+            .err_type = "server_error",
+        } };
+    };
     const t_after_tok = clock.nowNs(io);
 
     if (prompt_tokens.len == 0) {
@@ -752,6 +764,7 @@ pub fn prepareChatWithClock(
         .chat_req = chat_req,
         .created = created,
         .prompt_tokens = prompt_tokens,
+        .history_len = history_len,
         .max_tokens = max_tokens,
         .parse_ms = diag.elapsedMsNs(t0, t_after_parse),
         .template_ms = diag.elapsedMsNs(t_after_parse, t_after_template),
@@ -913,6 +926,7 @@ pub fn handleChatCompletions(
         max_tokens,
         chat_req.sampling,
         req_logprobs,
+        .{ .history_len = prepared.history_len },
         tool_gate_ptr,
         req_diag,
     )) {

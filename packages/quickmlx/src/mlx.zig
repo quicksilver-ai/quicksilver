@@ -686,8 +686,10 @@ pub fn failOpErr(op: []const u8, err: anyerror, arrs: []const mlx_array) c_int {
         }
         return failOp(op, cause, arrs);
     }
-    if (err == error.ElementLimitExceeded) if (root.op_contract.takeLimitRefusal()) |r|
-        return failOpFmt(op, arrs, "an array has {d} elements or reaches that far, but the kernel can index only {d}", .{ r.count, r.limit });
+    if (err == error.ElementLimitExceeded) if (root.op_contract.takeLimitRefusal()) |r| return switch (r.unit) {
+        .elements => failOpFmt(op, arrs, "an array has {d} elements or reaches that far, but the kernel can index only {d}", .{ r.count, r.limit }),
+        .weight_bytes => failOpFmt(op, arrs, "the weight matrix has {d} bytes, but the kernel can index only {d}", .{ r.count, r.limit }),
+    };
     return failOp(op, @errorName(err), arrs);
 }
 

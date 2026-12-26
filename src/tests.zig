@@ -329,17 +329,19 @@ test "backend: HAL VTable selection and KernelBundle multi-target routing" {
     try std.testing.expect(ks_safe != ks_fast and ks_safe != ks_prec and ks_prec != ks_fast);
     try std.testing.expect(ks_stock != ks_fast and ks_stock != ks_prec and ks_stock != ks_safe);
 
-    // `ext.llm` bundles derive their Metal math mode directly from `backends.tsv` via `quickgroup_llm`,
-    // and fall back to `.precise` on non-Metal backends where `.mlx_safe` is refused.
-    const core_metal = qs.ext.llm.groupLlmCoreBundle(.metal, "qs_llm_combine_bf16");
+    // `ext.llm` bundles resolve generated KGDAG Metal units in their declared math modes,
+    // and fall back to `.precise` on non-Metal backends (with CUDA `fused_gate_up` keeping its `.cu` entry).
+    const core_metal = try qs.ext.llm.groupLlmCoreBundle(.metal, "qs_fus__llm_combine_bf16");
     try std.testing.expectEqual(qs.types.MathMode.precise, core_metal.math_mode);
     try core_metal.preflight(.metal);
-    const trans_metal = qs.ext.llm.groupLlmTranscendentalBundle(.metal, "qs_llm_fused_gate_up_bf16");
+    const trans_metal = try qs.ext.llm.groupLlmTranscendentalBundle(.metal, "qs_fus__llm_fused_gate_up_bf16");
     try std.testing.expectEqual(qs.types.MathMode.mlx_safe, trans_metal.math_mode);
     try trans_metal.preflight(.metal);
-    const trans_cuda = qs.ext.llm.groupLlmTranscendentalBundle(.cuda, "qs_llm_fused_gate_up_bf16");
+    const trans_cuda = try qs.ext.llm.groupLlmTranscendentalBundle(.cuda, "qs_llm_fused_gate_up_bf16");
     try std.testing.expectEqual(qs.types.MathMode.precise, trans_cuda.math_mode);
     try trans_cuda.preflight(.cuda);
+    try std.testing.expectError(qs.Error.FunctionNotFound, qs.ext.llm.groupLlmCoreBundle(.metal, "qs_nonexistent_llm_core"));
+    try std.testing.expectError(qs.Error.FunctionNotFound, qs.ext.llm.groupLlmTranscendentalBundle(.metal, "qs_nonexistent_llm_trans"));
 
     // HIP runtime source compilation is unsupported and refused at preflight (AOT HSACO only).
     try std.testing.expectError(qs.Error.UnsupportedOperation, qs.backend.hip.preflightCompile(.hip_c));
@@ -6548,13 +6550,13 @@ test "metal_units: single-owner table invariants, compileOptions JIT macro parit
         try std.testing.expectEqualStrings(expected.items, on_disk);
     }
 
-    // Runtime kernel-group bundle bytes match the table byte-for-byte (G01, G02, argmax_partials, fusion standalone).
-    const llm_core_b = qs.ext.llm.groupLlmCoreBundle(.metal, "qs_llm_greedy_argmax_bf16");
-    try std.testing.expectEqualStrings(mu.get(.kg_llm_core).source, llm_core_b.msl_source.?);
+    // Runtime kernel-group bundle bytes match the table byte-for-byte (KGDAG llm core/transcendental, argmax_partials, fusion standalone).
+    const llm_core_b = try qs.ext.llm.groupLlmCoreBundle(.metal, "qs_fus__llm_greedy_argmax_bf16");
+    try std.testing.expectEqualStrings(mu.getFusion("qs_fus__llm_greedy_argmax_bf16").source, llm_core_b.msl_source.?);
     const llm_ap_b = qs.ext.llm.groupLlmArgmaxPartialsBundle(.metal, "qs_llm_argmax_partials_f32");
     try std.testing.expectEqualStrings(mu.get(.kg_llm_argmax_partials).source, llm_ap_b.msl_source.?);
-    const llm_tr_b = qs.ext.llm.groupLlmTranscendentalBundle(.metal, "qs_llm_fused_gate_up_bf16");
-    try std.testing.expectEqualStrings(mu.get(.kg_llm_transcendental).source, llm_tr_b.msl_source.?);
+    const llm_tr_b = try qs.ext.llm.groupLlmTranscendentalBundle(.metal, "qs_fus__llm_fused_gate_up_bf16");
+    try std.testing.expectEqualStrings(mu.getFusion("qs_fus__llm_fused_gate_up_bf16").source, llm_tr_b.msl_source.?);
     const kg_fusion_standalone = @import("quickgroup_fusion_standalone_msl");
     try std.testing.expectEqualStrings(mu.get(.kg_fusion_moe_group_dedup).source, kg_fusion_standalone.MOE_GROUP_DEDUP_MSL);
     try std.testing.expectEqualStrings(mu.get(.kg_fusion_head_pick).source, kg_fusion_standalone.HEAD_PICK_MSL);
@@ -6658,7 +6660,7 @@ test "metal_units: single-owner table invariants, compileOptions JIT macro parit
         try std.testing.expectEqual(mu.get(id).modes[0], mu.primaryMode(id));
     }
     try std.testing.expect(mu.elemUnitFor("qs_nonexistent_elem_kernel") == null);
-    try std.testing.expect(mu.expectsPrecompiled(mu.get(.kg_llm_transcendental).source, .mlx_safe));
+    try std.testing.expect(mu.expectsPrecompiled(mu.getFusion("qs_fus__llm_fused_gate_up_bf16").source, .mlx_safe));
 
     // PR 0b (#922): every migrated Metal unit inlines qs_kernel.h with no unexpanded include marker,
     // and elemUnitFor resolves every quickgroup-elem entry to its single-owner Unit.
@@ -6697,7 +6699,7 @@ test "metal_units: single-owner table invariants, compileOptions JIT macro parit
         (try quickmlx.mlx.elemBundleForTest("qs_gather_qmm_affine_bf16")).math_mode,
     );
     try std.testing.expectError(error.FunctionNotFound, quickmlx.mlx.elemBundleForTest("qs_nonexistent_elem_entry"));
-    try std.testing.expect(!mu.expectsPrecompiled(mu.get(.kg_llm_transcendental).source, .precise));
+    try std.testing.expect(!mu.expectsPrecompiled(mu.getFusion("qs_fus__llm_fused_gate_up_bf16").source, .precise));
     // #520 MM-2b: Sites 1, 2, 4, 5, 6 dropped `.fast` AOT variants (compile primaryMode + `.mlx_stock` only).
     {
         const fu = mu.getFusion("qs_fus__ops_bf16_gemm_nt");
@@ -6727,7 +6729,7 @@ test "metal_units: single-owner table invariants, compileOptions JIT macro parit
         try std.testing.expect(mu.expectsPrecompiled(mu.get(uid).source, .fast));
         try std.testing.expect(mu.expectsPrecompiled(mu.get(uid).source, .mlx_stock));
     }
-    try std.testing.expect(!mu.expectsPrecompiled(mu.get(.kg_llm_core).source, .mlx_stock));
+    try std.testing.expect(!mu.expectsPrecompiled(mu.getFusion("qs_fus__llm_greedy_argmax_bf16").source, .mlx_stock));
     try std.testing.expect(!mu.expectsPrecompiled("kernel void inline_only() {}", .precise));
 
     // T5 (exact lang_ver matching, no 0/<= wildcard), positive loud-miss telemetry, and B-T7 dynamic registry growth.
@@ -18373,13 +18375,17 @@ test "metal_units declared subset: getDeclared/findDeclared enforce owner manife
     const ops_kernels = qs.metal_units.ops_kernels;
     const mlx_nax_qmm_kernels = qs.metal_units.mlx_nax_qmm_kernels;
     const llm_linear_kernels = qs.metal_units.llm_linear_kernels;
+    const ext_llm_kernels = qs.metal_units.ext_llm_kernels;
+    const kv_kernels = qs.metal_units.kv_kernels;
     const compiled_kernels = qs.metal_units.compiled_kernels;
 
     try std.testing.expectEqual(@as(usize, 47), ops_kernels.USED_KERNELS.len);
     try std.testing.expectEqual(@as(usize, 2), mlx_nax_qmm_kernels.USED_KERNELS.len);
     try std.testing.expectEqual(@as(usize, 13), llm_linear_kernels.USED_KERNELS.len);
+    try std.testing.expectEqual(@as(usize, 11), ext_llm_kernels.USED_KERNELS.len);
+    try std.testing.expectEqual(@as(usize, 4), kv_kernels.USED_KERNELS.len);
     try std.testing.expectEqual(@as(usize, 13), compiled_kernels.USED_KERNELS.len);
-    try std.testing.expectEqual(@as(usize, 62), qs.metal_units.CORE_RUNTIME_DECLARED_KERNELS.len);
+    try std.testing.expectEqual(@as(usize, 77), qs.metal_units.CORE_RUNTIME_DECLARED_KERNELS.len);
     try std.testing.expect(compiled_kernels.isDeclared("qs_fus__mlx_b2_swiglu_vv_bf16"));
     try std.testing.expect(compiled_kernels.isDeclared("qs_fus__mlx_q4_swiglu_nax_bf16"));
     try std.testing.expect(!compiled_kernels.isDeclared("qs_fus__mlx_u1_celu1_v_f32"));
@@ -18394,7 +18400,7 @@ test "metal_units declared subset: getDeclared/findDeclared enforce owner manife
     try std.testing.expectEqualStrings("qs_fus__nax_bf16_gemm_nt_nax", u_nax.fn_name.?);
 
     const summary = qs.metal_units.declaredDispatchSummary();
-    try std.testing.expectEqual(@as(usize, 62), summary.declared_core);
+    try std.testing.expectEqual(@as(usize, 77), summary.declared_core);
     try std.testing.expect(summary.dispatched_core >= 2);
 }
 

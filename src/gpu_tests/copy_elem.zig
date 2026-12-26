@@ -4309,6 +4309,106 @@ test "gpu: #1666 a hadamard transform of more than 2^31 elements is refused, not
     try std.testing.expect(std.mem.indexOf(u8, text, "2147491840 elements") != null);
 }
 
+/// A quantized weight of `n` rows x 4096. Element 0 of row i is 1, 2 or 3, and the others are 0.
+const QmmWeight = struct {
+    mode: [:0]const u8,
+    bits: c_int,
+    group_size: c_int,
+    codes: [3]u32,
+
+    const all = [_]QmmWeight{
+        .{ .mode = "affine", .bits = 8, .group_size = 64, .codes = .{ 1, 2, 3 } },
+        .{ .mode = "affine", .bits = 4, .group_size = 64, .codes = .{ 1, 2, 3 } },
+        .{ .mode = "mxfp8", .bits = 8, .group_size = 32, .codes = .{ 0x38, 0x40, 0x44 } },
+        .{ .mode = "mxfp4", .bits = 4, .group_size = 32, .codes = .{ 2, 4, 5 } },
+    };
+    /// The rows that take 2^31 bytes.
+    fn limitRows(q: QmmWeight) usize {
+        return (1 << 31) / (4096 * @as(usize, @intCast(q.bits)) / 8);
+    }
+    fn make(q: QmmWeight, n: usize) !quickmlx.mlx.mlx_array {
+        const words: usize = 4096 / 32 * @as(usize, @intCast(q.bits));
+        const host = try std.heap.page_allocator.alloc(u32, n * words);
+        defer std.heap.page_allocator.free(host);
+        @memset(host, 0);
+        for (0..n) |i| host[i * words] = q.codes[i % 3];
+        return test_operands.mlxElements(u32, host, &.{ @intCast(n), @intCast(words) }, .uint32);
+    }
+};
+
+/// `x @ w.T` for a `QmmWeight`, with every row of x one-hot at 0. Looks at the first and the last 128 columns
+/// of each row. The first wrong column, or null when they are right.
+fn qmmFirstWrong(s: quickmlx.mlx.mlx_stream, q: QmmWeight, w: quickmlx.mlx.mlx_array, n: usize, m_rows: c_int, dt: quickmlx.mlx.mlx_dtype) !?usize {
+    const m = quickmlx.mlx;
+    const K = 4096;
+    const affine = std.mem.eql(u8, q.mode, "affine");
+    var made: [6]m.mlx_array = @splat(.{});
+    defer for (made) |a| {
+        _ = m.mlx_array_free(a);
+    };
+    const host = try std.testing.allocator.alloc(f32, @as(usize, @intCast(m_rows)) * K);
+    defer std.testing.allocator.free(host);
+    for (host, 0..) |*v, i| v.* = @floatFromInt(@intFromBool(i % K == 0));
+    made[0] = test_operands.mlxElements(f32, host, &.{ m_rows, K }, .float32);
+    const groups = [_]c_int{ @intCast(n), @divExact(K, q.group_size) };
+    try std.testing.expectEqual(0, m.mlx_astype(&made[1], made[0], dt, s));
+    if (affine) {
+        try std.testing.expectEqual(0, m.mlx_ones(&made[2], &groups, 2, dt, s));
+        try std.testing.expectEqual(0, m.mlx_zeros(&made[3], &groups, 2, dt, s));
+    } else {
+        // The scale is a power of two with a bias of 127.
+        const one = test_operands.mlxElements(u8, &.{127}, &.{}, .uint8);
+        defer _ = m.mlx_array_free(one);
+        try std.testing.expectEqual(0, m.mlx_full(&made[2], &groups, 2, one, .uint8, s));
+    }
+    if (m.mlx_quantized_matmul(&made[4], made[1], w, made[2], made[3], true, .some(q.group_size), .some(q.bits), q.mode, s) != 0) return error.Refused;
+    try std.testing.expectEqual(0, m.mlx_astype(&made[5], made[4], .float32, s));
+    try std.testing.expectEqual(0, m.mlx_array_eval(made[5]));
+    const got = m.mlx_array_data_float32(made[5]) orelse return error.NoData;
+    for (0..@intCast(m_rows)) |row| for (0..256) |c| {
+        const i = if (c < 128) c else n - 256 + c;
+        if (got[row * n + i] != @as(f32, @floatFromInt(1 + i % 3))) return i;
+    };
+    return null;
+}
+
+test "gpu: #1666 a transposed quantized weight of more than 2^31 bytes gives the right result or is refused" {
+    const m = quickmlx.mlx;
+    var l = try Large.init(5);
+    defer l.deinit();
+    var buf: [1024]u8 = undefined;
+    var want_buf: [128]u8 = undefined;
+    for (QmmWeight.all, 0..) |q, k| {
+        // Exactly 2^31 bytes, and 64 rows more.
+        for ([_]usize{ q.limitRows(), q.limitRows() + 64 }) |n| {
+            const w = try q.make(n);
+            defer _ = m.mlx_array_free(w);
+            for ([_]m.mlx_dtype{ .bfloat16, .float16, .float32 }) |dt| for ([_]c_int{ 1, 4, 12, 64, 300 }) |rows| {
+                // The first weight in all three types, the others in one.
+                if (k > 0 and dt != .bfloat16) continue;
+                errdefer std.debug.print("{s} {d} bits, {t}, {d} rows of x, {d} rows of w\n", .{ q.mode, q.bits, dt, rows, n });
+                const over = n > q.limitRows();
+                if (qmmFirstWrong(l.s, q, w, n, rows, dt)) |wrong| {
+                    try std.testing.expectEqual(null, wrong);
+                    // From 64 rows on every chip takes a qmm_t kernel.
+                    try std.testing.expect(!over or rows < 64);
+                } else |err| {
+                    try std.testing.expectEqual(error.Refused, err);
+                    // qmv_fast takes the single row, and qmv_nax or qmv_mma the 12 rows of a 16-bit type.
+                    try std.testing.expect(over and rows != 1 and (rows != 12 or dt == .float32));
+                    const text = m.takeError(&buf) orelse return error.NoMessage;
+                    const bytes = n * 4096 * @as(usize, @intCast(q.bits)) / 8;
+                    const want = try std.fmt.bufPrint(&want_buf, "the weight matrix has {d} bytes, but the kernel can index only 2147483648", .{bytes});
+                    if (std.mem.indexOf(u8, text, want) == null) {
+                        std.debug.print("{s}\n", .{text});
+                        return error.WrongMessage;
+                    }
+                }
+            };
+        }
+    }
+}
+
 test "gpu: #1666 a refusal names the size and the limit" {
     const m = quickmlx.mlx;
     const s = m.mlx_default_gpu_stream_new();

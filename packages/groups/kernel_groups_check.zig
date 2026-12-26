@@ -26,11 +26,24 @@
 //!         (`packages/mlx_stock_metal/jit/utils_preamble.metal` is pinned verbatim by SHA-256
 //!         by per-file `*.sha256` sidecars under `packages/mlx_stock_metal/` and verified by `scripts/check-mlx-stock-metal.py`.)
 
+//!   - R6: Kernel sources under `packages/groups/` and `src/metal/` (excluding the single-owner
+//!         `src/metal/qs_nonfinite.h`) must not call raw non-finite-unsafe `max`/`min`/`fmax`/
+//!         `fmin`/`clamp`/`isnan`/`isfinite`/`simd_max`/`simd_min` outside an explicit,
+//!         monotonically shrinking allowlist (`NONFINITE_ALLOWLIST`), enforced via the shared
+//!         `qs_nonfinite_lint` scanner (`src/metal/nonfinite_lint.zig`).
+//!   - R7: No build file, script, or Zig source may read or copy raw disk
+//!         `packages/groups/common/include/qs_kernel.h` outside the single-owner splice sites
+//!         (`packages/groups/common/header.zig`, `build.zig`) and read-only path-identity
+//!         metadata/tests (`RAW_QS_KERNEL_H_ALLOWLIST`). Consumers must use the exported
+//!         flattened `qs_kernel_h` artifact (`qs_dep.namedLazyPath("qs_kernel_h")` or
+//!         `zig build qs-kernel-h`).
+
 const std = @import("std");
 const fsopen = @import("fsopen");
 const qsyaml = @import("qsyaml");
 const kg_common_hdr = @import("quickgroup_common_header");
 const metal_units_mod = @import("metal_units");
+const nonfinite_lint = @import("qs_nonfinite_lint");
 const pkg_deps = @import("package_deps_check.zig");
 
 const btsv = kg_common_hdr.backends_tsv;
@@ -105,6 +118,116 @@ pub const HW_TRIG_ALLOWLIST = [_]HwTrigAllowlistEntry{
     },
 };
 
+/// Explicit, monotonically shrinking R6 allowlist of existing kernel files containing raw
+/// `max`/`min`/`fmax`/`fmin`/`clamp`/`isnan`/`isfinite`/`simd_max`/`simd_min` calls.
+/// Adding a new call in any file (`observed > max_calls`) fails closed; removing calls
+/// without shrinking this table (`observed < max_calls`) also fails closed as stale so
+/// the allowlist can only shrink toward 0.
+pub const NonfiniteAllowlistEntry = nonfinite_lint.AllowlistEntry;
+
+pub const NONFINITE_ALLOWLIST = [_]NonfiniteAllowlistEntry{
+    .{
+        .rel_path = "packages/groups/common/include/qs_kernel.h",
+        .max_calls = 32,
+        .reason = "portable backend wrapper definitions (qs_fmax/max/min/clamp/simd_max/isfinite_f32) pending migration",
+    },
+    .{
+        .rel_path = "packages/groups/common/include/qs_smoke_kernel.qk.hpp",
+        .max_calls = 3,
+        .reason = "existing smoke kernel qs_fmax / QS_SIMD_MAX calls pending qs_nonfinite.h migration",
+    },
+    .{
+        .rel_path = "packages/groups/fusion/kernels/fwht256_core.qkh.hpp",
+        .max_calls = 1,
+        .reason = "existing qs_fwht::isfinite_f32 call pending qs_isfinite migration",
+    },
+    .{
+        .rel_path = "packages/groups/fusion/kernels/x8_x17_extensions.qkh.hpp",
+        .max_calls = 2,
+        .reason = "existing qs_clamp_f32 / qs_simd_max_fast calls pending qs_nonfinite.h migration",
+    },
+    .{
+        .rel_path = "packages/groups/llm/kernels/llm_transcendental_core.qkh.hpp",
+        .max_calls = 7,
+        .reason = "existing qs_max_f32 / qs_clamp_f32 / qs_simd_max_fast calls pending qs_nonfinite.h migration",
+    },
+    .{
+        .rel_path = "packages/groups/nax/kernels/nax_ops_core.qkh.hpp",
+        .max_calls = 6,
+        .reason = "integer tile-extent min() bounds pending qs_min_i32 migration",
+    },
+    .{
+        .rel_path = "packages/groups/nax/kernels/qs_mlx_nax_gemm.metal",
+        .max_calls = 1,
+        .reason = "stock-MLX NAX GEMM baseline",
+    },
+    .{
+        .rel_path = "packages/groups/nax/kernels/qs_mlx_nax_gemm_fused.metal",
+        .max_calls = 2,
+        .reason = "stock-MLX NAX fused GEMM baseline",
+    },
+    .{
+        .rel_path = "packages/groups/nax/kernels/qs_mlx_nax_gemm_splitk.metal",
+        .max_calls = 4,
+        .reason = "stock-MLX NAX split-K GEMM baseline",
+    },
+    .{
+        .rel_path = "packages/groups/nax/kernels/qs_mlx_nax_gemm_thin.metal",
+        .max_calls = 1,
+        .reason = "stock-MLX NAX thin GEMM baseline",
+    },
+    .{
+        .rel_path = "packages/groups/nax/kernels/qs_mlx_nax_qmm.metal",
+        .max_calls = 23,
+        .reason = "stock-MLX NAX QMM baseline",
+    },
+    .{
+        .rel_path = "packages/groups/nax/kernels/qs_mlx_nax_sdpa.metal",
+        .max_calls = 9,
+        .reason = "stock-MLX NAX SDPA baseline",
+    },
+    .{
+        .rel_path = "packages/groups/nax_int8/kernels/nax_int8_epilogues.qkh.hpp",
+        .max_calls = 2,
+        .reason = "integer column-clamp metal::min() bounds pending migration",
+    },
+    .{
+        .rel_path = "packages/groups/nax_int8/kernels/nax_int8_hint_loaders.qkh.hpp",
+        .max_calls = 3,
+        .reason = "integer tile-clamp metal::min() bounds pending migration",
+    },
+    .{
+        .rel_path = "packages/groups/nax_int8/kernels/nax_int8_k_fold_hooks.qkh.hpp",
+        .max_calls = 8,
+        .reason = "integer tile-clamp metal::min() bounds pending migration",
+    },
+    .{
+        .rel_path = "packages/groups/ops/kernels/ops_matmul_core.qkh.hpp",
+        .max_calls = 12,
+        .reason = "integer tile-extent min() bounds pending migration",
+    },
+    .{
+        .rel_path = "packages/groups/ops/kernels/ops_norm_reduce_core.qkh.hpp",
+        .max_calls = 50,
+        .reason = "existing reduction/softmax max/min/fmax/fmin/simd_max sites pending qs_nonfinite.h migration",
+    },
+    .{
+        .rel_path = "packages/groups/ops/kernels/qs_ops_copy.qk.hpp",
+        .max_calls = 4,
+        .reason = "integer copy-tile min() bounds pending migration",
+    },
+    .{
+        .rel_path = "packages/groups/ops/kernels/qs_ops_matmul_mlx.qk.hpp",
+        .max_calls = 9,
+        .reason = "stock-MLX matmul integer bounds pending migration",
+    },
+    .{
+        .rel_path = "packages/groups/ops/kernels/qs_ops_sdpa.qk.hpp",
+        .max_calls = 13,
+        .reason = "existing SDPA max/min/simd_max sites pending qs_nonfinite.h migration",
+    },
+};
+
 pub const RefKind = enum {
     zig_import,
     cpp_header,
@@ -144,6 +267,7 @@ pub const AllowlistConfig = struct {
     build_option_modules: []const []const u8 = &BUILD_OPTION_MODULES,
     generated_local_headers: []const GeneratedLocalHeader = &GENERATED_LOCAL_HEADERS,
     hw_trig_allowlist: []const HwTrigAllowlistEntry = &HW_TRIG_ALLOWLIST,
+    nonfinite_allowlist: []const NonfiniteAllowlistEntry = &NONFINITE_ALLOWLIST,
     import_map: ?*const pkg_deps.ImportMap = null,
     top_pkg_manifests: ?*const std.StringHashMapUnmanaged(void) = null,
     backends_dir_fd: ?fsopen.Fd = null,
@@ -163,6 +287,9 @@ const AllowlistHits = struct {
     hw_trig_allowlist: []usize,
     /// The first R5 finding. The scan goes on after it: a file that was never read would make its allowlist entry look stale.
     hw_trig_err: ?CheckError = null,
+    nonfinite_allowlist: []usize,
+    /// The first R6 finding. The scan goes on after it so remaining allowlist entries are still visited.
+    nonfinite_err: ?CheckError = null,
 
     fn init(a: std.mem.Allocator, cfg: AllowlistConfig) !AllowlistHits {
         const np = try a.alloc(usize, cfg.non_package_dirs.len);
@@ -180,12 +307,16 @@ const AllowlistHits = struct {
         const ht = try a.alloc(usize, cfg.hw_trig_allowlist.len);
         errdefer a.free(ht);
         @memset(ht, 0);
+        const nf = try a.alloc(usize, cfg.nonfinite_allowlist.len);
+        errdefer a.free(nf);
+        @memset(nf, 0);
         return .{
             .non_package_dirs = np,
             .owned_aux_modules = oa,
             .build_option_modules = bo,
             .generated_local_headers = gl,
             .hw_trig_allowlist = ht,
+            .nonfinite_allowlist = nf,
         };
     }
 
@@ -195,6 +326,7 @@ const AllowlistHits = struct {
         a.free(self.build_option_modules);
         a.free(self.generated_local_headers);
         a.free(self.hw_trig_allowlist);
+        a.free(self.nonfinite_allowlist);
     }
 };
 
@@ -324,7 +456,68 @@ pub const CheckError = error{
     StaleAllowlistEntry,
     // R5
     ForbiddenHardwareTrigCall,
+    // R6
+    ForbiddenNonfiniteUnsafeCall,
+    // R7
+    ForbiddenRawQsKernelHeaderRead,
     OutOfMemory,
+};
+
+pub const RawQsKernelHAllowEntry = struct {
+    rel_path: []const u8,
+    max_refs: ?usize,
+    reason: []const u8,
+};
+
+/// Single-owner splice sites + read-only path-identity metadata/test files permitted to
+/// mention `include/qs_kernel.h`. No other script, tool, build file, or Zig source may
+/// read or copy raw `packages/groups/common/include/qs_kernel.h`.
+pub const RAW_QS_KERNEL_H_ALLOWLIST = [_]RawQsKernelHAllowEntry{
+    .{
+        .rel_path = "build.zig",
+        .max_refs = 1,
+        .reason = "single-owner comptime splice exporting named LazyPath `qs_kernel_h` and `qs-kernel-h` install step",
+    },
+    .{
+        .rel_path = "packages/groups/common/header.zig",
+        .max_refs = 3,
+        .reason = "single-owner comptime splice `QS_KERNEL_HEADER`, `QS_KERNEL_HEADER_PATH`, and negative #error guard assertion",
+    },
+    .{
+        .rel_path = "packages/groups/kernel_groups_check.zig",
+        .max_refs = null,
+        .reason = "R5/R6/R7 allowlist path constants and unit tests (never reads raw header as C/Metal)",
+    },
+    .{
+        .rel_path = "packages/groups/elem/test/conformance_tests.zig",
+        .max_refs = null,
+        .reason = "header identity path string assertion only",
+    },
+    .{
+        .rel_path = "packages/groups/llm/test/conformance_tests.zig",
+        .max_refs = null,
+        .reason = "header identity path string assertion only",
+    },
+    .{
+        .rel_path = "scripts/check-kernel-owners.py",
+        .max_refs = null,
+        .reason = "static owner-header path constant for symbol ownership audit",
+    },
+    .{
+        .rel_path = "scripts/ci/test-ci-path-router.py",
+        .max_refs = null,
+        .reason = "CI path-router unit-test path string only",
+    },
+    .{
+        .rel_path = "scripts/qs_aot.zig",
+        .max_refs = null,
+        .reason = "AOT metadata header path unit-test assertions only",
+    },
+    .{
+        .rel_path = "scripts/test-check-llm-air-equiv.py",
+        .max_refs = null,
+        .reason = "LLM AIR equivalence unit-test path string only",
+    },
 };
 
 pub const ImportResolution = union(enum) {
@@ -910,6 +1103,11 @@ pub fn scanCppIncludes(
             continue;
         }
 
+        if (std.mem.eql(u8, inc, "qs_nonfinite.h")) {
+            // Root-owned single-owner non-finite header (`src/metal/qs_nonfinite.h`).
+            continue;
+        }
+
         if (std.mem.startsWith(u8, inc, "mlx/") and std.mem.indexOf(u8, inc, "..") == null) {
             try pkg.addRef(a, "mlx-stock-metal", .c_include, rel_file, inc);
             continue;
@@ -1109,6 +1307,12 @@ fn checkStaleAllowlists(allowlist: AllowlistConfig, hits: *const AllowlistHits) 
     for (allowlist.hw_trig_allowlist, 0..) |ht, i| {
         if (hits.hw_trig_allowlist[i] == 0) {
             logFail(allowlist.quiet, "[kernel-groups-check] R5 FAIL stale HW_TRIG_ALLOWLIST entry '{s}'\n", .{ht.rel_path});
+            if (first_err == null) first_err = error.StaleAllowlistEntry;
+        }
+    }
+    for (allowlist.nonfinite_allowlist, 0..) |nf, i| {
+        if (hits.nonfinite_allowlist[i] == 0) {
+            logFail(allowlist.quiet, "[kernel-groups-check] R6 FAIL stale NONFINITE_ALLOWLIST entry '{s}'\n", .{nf.rel_path});
             if (first_err == null) first_err = error.StaleAllowlistEntry;
         }
     }
@@ -1544,6 +1748,54 @@ fn checkHwTrigCalls(
     }
 }
 
+fn checkNonfiniteCalls(
+    a: std.mem.Allocator,
+    rel: []const u8,
+    bytes: []const u8,
+    allowlist: AllowlistConfig,
+    hits: *AllowlistHits,
+) !void {
+    const verdict = try nonfinite_lint.checkFile(
+        a,
+        rel,
+        bytes,
+        allowlist.nonfinite_allowlist,
+        allowlist.check_stale,
+    );
+    switch (verdict) {
+        .skipped_owner_header => {},
+        .ok => |ok| {
+            if (ok.allowlist_idx) |idx| hits.nonfinite_allowlist[idx] += 1;
+        },
+        .exceeded_allowlist => |ex| {
+            hits.nonfinite_allowlist[ex.allowlist_idx] += 1;
+            logFail(
+                allowlist.quiet,
+                "[kernel-groups-check] R6 FAIL {s}:{d}: non-finite-unsafe calls={d} exceeds allowlist ({d}); first '{s}'; use src/metal/qs_nonfinite.h helpers\n",
+                .{ rel, ex.scan.first_line, ex.observed, ex.allowed, ex.scan.firstIdent() },
+            );
+            if (hits.nonfinite_err == null) hits.nonfinite_err = error.ForbiddenNonfiniteUnsafeCall;
+        },
+        .stale_allowlist => |st| {
+            hits.nonfinite_allowlist[st.allowlist_idx] += 1;
+            logFail(
+                allowlist.quiet,
+                "[kernel-groups-check] R6 FAIL stale NONFINITE_ALLOWLIST '{s}': observed={d} < allowlist ({d}); shrink the allowlist\n",
+                .{ rel, st.observed, st.allowed },
+            );
+            if (hits.nonfinite_err == null) hits.nonfinite_err = error.StaleAllowlistEntry;
+        },
+        .unallowlisted => |u| {
+            logFail(
+                allowlist.quiet,
+                "[kernel-groups-check] R6 FAIL {s}:{d}: forbidden non-finite-unsafe {s} call '{s}' (count={d}); use src/metal/qs_nonfinite.h helpers\n",
+                .{ rel, u.scan.first_line, @tagName(u.scan.first_kind), u.scan.firstIdent(), u.scan.total },
+            );
+            if (hits.nonfinite_err == null) hits.nonfinite_err = error.ForbiddenNonfiniteUnsafeCall;
+        },
+    }
+}
+
 fn isCppLike(name: []const u8) bool {
     return std.mem.endsWith(u8, name, ".h") or
         std.mem.endsWith(u8, name, ".hpp") or
@@ -1703,9 +1955,146 @@ const PackageScanVisitor = struct {
             defer a.free(bytes);
             try scanCppIncludes(a, self.packages, self.kernel_groups, self.pkg, rel, bytes, self.allowlist, self.hits);
             try checkHwTrigCalls(a, rel, bytes, self.allowlist, self.hits);
+            if (isHeaderLike(name)) {
+                try checkNonfiniteCalls(a, rel, bytes, self.allowlist, self.hits);
+            }
         }
     }
 };
+
+const SrcMetalScanVisitor = struct {
+    allowlist: AllowlistConfig,
+    hits: *AllowlistHits,
+
+    fn onFile(self: *const SrcMetalScanVisitor, a: std.mem.Allocator, dir_fd: fsopen.Fd, name: []const u8, rel: []const u8) !void {
+        if (!isHeaderLike(name)) return;
+        const bytes = try fsopen.readAlloc(a, dir_fd, name, .{ .source = .project, .max_bytes = 4 * 1024 * 1024 });
+        defer a.free(bytes);
+        try checkNonfiniteCalls(a, rel, bytes, self.allowlist, self.hits);
+    }
+};
+
+fn isR7ScannedFile(name: []const u8) bool {
+    return std.mem.endsWith(u8, name, ".zig") or
+        std.mem.endsWith(u8, name, ".sh") or
+        std.mem.endsWith(u8, name, ".py") or
+        std.mem.endsWith(u8, name, ".rb");
+}
+
+fn isShellFile(name: []const u8) bool {
+    return std.mem.endsWith(u8, name, ".sh");
+}
+
+fn findRawQsKernelHAllowEntry(rel_path: []const u8) ?RawQsKernelHAllowEntry {
+    for (RAW_QS_KERNEL_H_ALLOWLIST) |entry| {
+        if (std.mem.eql(u8, entry.rel_path, rel_path)) return entry;
+    }
+    return null;
+}
+
+fn lineHasRawCommonIncludeCopy(line: []const u8) bool {
+    const has_recursive_cp = std.mem.indexOf(u8, line, "cp -R") != null or
+        std.mem.indexOf(u8, line, "cp -r") != null or
+        std.mem.indexOf(u8, line, "cp -a") != null;
+    return has_recursive_cp and std.mem.indexOf(u8, line, "common/include") != null;
+}
+
+fn checkRawQsKernelHeaderFile(rel_path: []const u8, bytes: []const u8, quiet: bool) CheckError!void {
+    const is_zig = std.mem.endsWith(u8, rel_path, ".zig");
+    const is_sh = isShellFile(rel_path);
+    const allow = findRawQsKernelHAllowEntry(rel_path);
+
+    var ref_count: usize = 0;
+    var first_line: usize = 0;
+    var line_no: usize = 0;
+    var lines = std.mem.splitScalar(u8, bytes, '\n');
+    while (lines.next()) |raw_line| {
+        line_no += 1;
+        const trimmed = std.mem.trim(u8, raw_line, " \t\r");
+        if (trimmed.len == 0) continue;
+        if (is_zig) {
+            if (std.mem.startsWith(u8, trimmed, "//")) continue;
+        } else {
+            if (std.mem.startsWith(u8, trimmed, "#")) continue;
+        }
+        const effective = if (is_zig) blk: {
+            if (std.mem.indexOf(u8, trimmed, " //")) |cpos| break :blk trimmed[0..cpos];
+            break :blk trimmed;
+        } else trimmed;
+
+        if (is_sh and lineHasRawCommonIncludeCopy(effective)) {
+            logFail(
+                quiet,
+                "[kernel-groups-check] R7 FAIL {s}:{d}: raw recursive copy of `common/include` copies unflattened `qs_kernel.h`; stage auxiliary files and copy the exported flattened `qs_kernel_h` artifact\n",
+                .{ rel_path, line_no },
+            );
+            return error.ForbiddenRawQsKernelHeaderRead;
+        }
+        const is_raw_ref = std.mem.indexOf(u8, effective, "common/include/qs_kernel.h") != null or
+            (std.mem.startsWith(u8, rel_path, "packages/groups/common/") and
+            std.mem.indexOf(u8, effective, "include/qs_kernel.h") != null);
+        if (is_raw_ref) {
+            if (first_line == 0) first_line = line_no;
+            ref_count += 1;
+        }
+    }
+
+    if (ref_count == 0) return;
+    if (allow) |entry| {
+        if (entry.max_refs) |cap| {
+            if (ref_count > cap) {
+                logFail(
+                    quiet,
+                    "[kernel-groups-check] R7 FAIL {s}:{d}: found {d} raw `include/qs_kernel.h` reference(s), max allowed is {d} ({s})\n",
+                    .{ rel_path, first_line, ref_count, cap, entry.reason },
+                );
+                return error.ForbiddenRawQsKernelHeaderRead;
+            }
+        }
+        return;
+    }
+    logFail(
+        quiet,
+        "[kernel-groups-check] R7 FAIL {s}:{d}: forbidden direct reference to raw `include/qs_kernel.h`; use the exported flattened `qs_kernel_h` artifact (`qs_dep.namedLazyPath(\"qs_kernel_h\")` or `zig build qs-kernel-h`)\n",
+        .{ rel_path, first_line },
+    );
+    return error.ForbiddenRawQsKernelHeaderRead;
+}
+
+const RawQsKernelHVisitor = struct {
+    quiet: bool,
+    first_err: *?anyerror,
+
+    fn onFile(self: *const RawQsKernelHVisitor, a: std.mem.Allocator, dir_fd: fsopen.Fd, name: []const u8, rel: []const u8) !void {
+        if (!isR7ScannedFile(name)) return;
+        const bytes = try fsopen.readAlloc(a, dir_fd, name, .{ .source = .project, .max_bytes = 4 * 1024 * 1024 });
+        defer a.free(bytes);
+        checkRawQsKernelHeaderFile(rel, bytes, self.quiet) catch |err| {
+            recordErr(self.first_err, err);
+        };
+    }
+};
+
+fn checkNoRawQsKernelHeaderReads(a: std.mem.Allocator, repo_root_fd: fsopen.Fd, quiet: bool, first_err: *?anyerror) !void {
+    if (fsopen.readAlloc(a, repo_root_fd, "build.zig", .{ .source = .project, .max_bytes = 4 * 1024 * 1024 })) |bytes| {
+        defer a.free(bytes);
+        checkRawQsKernelHeaderFile("build.zig", bytes, quiet) catch |err| {
+            recordErr(first_err, err);
+        };
+    } else |err| switch (err) {
+        error.NotFound => {},
+        else => return err,
+    }
+
+    const r7_v: RawQsKernelHVisitor = .{ .quiet = quiet, .first_err = first_err };
+    inline for ([_][]const u8{ "scripts", "packages/groups", "packages/quickllm", "packages/quickmlx", "src" }) |sub_path| {
+        if (fsopen.openDirBeneath(a, repo_root_fd, sub_path)) |sub_dir_val| {
+            var sub_dir = sub_dir_val;
+            defer sub_dir.close();
+            try walkGroupTree(a, sub_dir.fd, sub_path, &r7_v);
+        } else |_| {}
+    }
+}
 
 const ManifestGroupMask = struct {
     group: []const u8,
@@ -2520,7 +2909,24 @@ pub fn checkTree(
         };
     }
 
+    // ── R6: also scan `src/metal/` kernel headers/shaders (skipping `src/metal/qs_nonfinite.h`) ──
+    if (fsopen.openDirBeneath(a, repo_root_fd, "src/metal")) |src_metal_dir_val| {
+        var src_metal_dir = src_metal_dir_val;
+        defer src_metal_dir.close();
+        const sm_v: SrcMetalScanVisitor = .{
+            .allowlist = effective_allowlist,
+            .hits = &hits,
+        };
+        walkGroupTree(a, src_metal_dir.fd, "src/metal", &sm_v) catch |err| {
+            recordErr(&first_err, err);
+        };
+    } else |_| {}
+
     if (hits.hw_trig_err) |err| recordErr(&first_err, err);
+    if (hits.nonfinite_err) |err| recordErr(&first_err, err);
+
+    // ── R7: enforce nobody reads or copies raw disk `packages/groups/common/include/qs_kernel.h` ──
+    try checkNoRawQsKernelHeaderReads(a, repo_root_fd, q, &first_err);
 
     validatePackages(a, packages.items, exceptions, q) catch |err| {
         recordErr(&first_err, err);
@@ -3648,7 +4054,7 @@ test "kernel-groups-check: R4 enforces KERNEL_UNITS header ownership, qs_fusion_
         try std.testing.expectError(error.StaleTrackedException, validatePackages(a, &pkgs, &partial_stale, true));
     }
 
-    // 8. Stale allowlist entries fail closed for all 4 allowlists.
+    // 8. Stale allowlist entries fail closed for all 6 allowlists.
     {
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
@@ -3659,6 +4065,7 @@ test "kernel-groups-check: R4 enforces KERNEL_UNITS header ownership, qs_fusion_
             .build_option_modules = &.{},
             .generated_local_headers = &.{},
             .hw_trig_allowlist = &.{},
+            .nonfinite_allowlist = &.{},
             .check_stale = true,
             .quiet = true,
         };
@@ -3673,6 +4080,7 @@ test "kernel-groups-check: R4 enforces KERNEL_UNITS header ownership, qs_fusion_
             .build_option_modules = &.{},
             .generated_local_headers = &.{},
             .hw_trig_allowlist = &.{},
+            .nonfinite_allowlist = &.{},
             .check_stale = true,
             .quiet = true,
         };
@@ -3687,6 +4095,7 @@ test "kernel-groups-check: R4 enforces KERNEL_UNITS header ownership, qs_fusion_
             .build_option_modules = &.{"unused_opts"},
             .generated_local_headers = &.{},
             .hw_trig_allowlist = &.{},
+            .nonfinite_allowlist = &.{},
             .check_stale = true,
             .quiet = true,
         };
@@ -3701,6 +4110,7 @@ test "kernel-groups-check: R4 enforces KERNEL_UNITS header ownership, qs_fusion_
             .build_option_modules = &.{},
             .generated_local_headers = &.{.{ .pkg = "quickgroup-fusion", .header = "unused_gen.hpp" }},
             .hw_trig_allowlist = &.{},
+            .nonfinite_allowlist = &.{},
             .check_stale = true,
             .quiet = true,
         };
@@ -3787,6 +4197,7 @@ test "kernel-groups-check: R5 rejects direct hardware sin/cos/exp2 in Quicksilve
                 .exp2_calls = 0,
                 .reason = "test cap",
             }},
+            .nonfinite_allowlist = &.{},
             .check_stale = true,
             .quiet = true,
         };
@@ -3804,6 +4215,130 @@ test "kernel-groups-check: R5 rejects direct hardware sin/cos/exp2 in Quicksilve
                 .rel_path = "packages/groups/llm/kernels/qs_llm_core.qk.hpp",
                 .sincos_calls = 3,
                 .exp2_calls = 0,
+                .reason = "test stale",
+            }},
+            .nonfinite_allowlist = &.{},
+            .check_stale = true,
+            .quiet = true,
+        };
+        try std.testing.expectError(
+            error.StaleAllowlistEntry,
+            runFixtureCheck(a, tmp.dir.handle, &FIXTURE_GROUPS, &FIXTURE_METAL_UNITS, cap_three),
+        );
+    }
+}
+
+test "kernel-groups-check: R6 rejects unsafe non-finite calls and enforces shrinking allowlist" {
+    const a = std.testing.allocator;
+
+    // 1. Every banned primitive fails closed in packages/groups/ and src/metal/ when unallowlisted.
+    for ([_][]const u8{
+        "kernel void k() { float y = metal::max(a, b); }\n",
+        "kernel void k() { float y = metal::min(a, b); }\n",
+        "kernel void k() { float y = metal::fmax(a, b); }\n",
+        "kernel void k() { float y = metal::fmin(a, b); }\n",
+        "kernel void k() { float y = metal::fast::max(a, b); }\n",
+        "kernel void k() { float y = metal::fast::min(a, b); }\n",
+        "kernel void k() { float y = metal::clamp(x, 0.0f, 1.0f); }\n",
+        "kernel void k() { bool b = metal::isnan(x); }\n",
+        "kernel void k() { bool b = metal::isfinite(x); }\n",
+        "kernel void k() { float y = metal::simd_max(x); }\n",
+        "kernel void k() { float y = metal::simd_min(x); }\n",
+        "kernel void k() { float y = max(a, b); }\n",
+        "kernel void k() { float y = min(a, b); }\n",
+        "kernel void k() { float y = clamp(x, 0.0f, 1.0f); }\n",
+        "kernel void k() { bool b = isnan(x); }\n",
+        "kernel void k() { bool b = isfinite(x); }\n",
+        "kernel void k() { float y = qs_fmax(a, b); }\n",
+        "kernel void k() { float y = qs_max_f32(a, b); }\n",
+        "kernel void k() { float y = qs_min_f32(a, b); }\n",
+        "kernel void k() { float y = qs_clamp_f32(x, 0.0f, 1.0f); }\n",
+        "kernel void k() { float y = qs_simd_max_fast(x); }\n",
+        "kernel void k() { float y = QS_SIMD_MAX(x); }\n",
+        "kernel void k() { float y = qs_simd32_max_precise(x); }\n",
+        "kernel void k() { bool b = qs_fwht::isfinite_f32(x); }\n",
+    }) |bad_src| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try seedValidFixtureTree(a, tmp.dir.handle);
+        try writeTmpFile(a, tmp.dir.handle, "repo/packages/groups/llm/kernels/qs_llm_core.qk.hpp", bad_src);
+        try std.testing.expectError(
+            error.ForbiddenNonfiniteUnsafeCall,
+            runFixtureCheck(a, tmp.dir.handle, &FIXTURE_GROUPS, &FIXTURE_METAL_UNITS, FIXTURE_ALLOWLIST),
+        );
+    }
+
+    // 2. Unallowlisted file under `src/metal/` also fails closed, while `src/metal/qs_nonfinite.h` is skipped.
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try seedValidFixtureTree(a, tmp.dir.handle);
+        try writeTmpFile(a, tmp.dir.handle, "repo/src/metal/qs_nonfinite.h", metal_units_mod.QS_NONFINITE_HEADER);
+        try runFixtureCheck(a, tmp.dir.handle, &FIXTURE_GROUPS, &FIXTURE_METAL_UNITS, FIXTURE_ALLOWLIST);
+
+        try writeTmpFile(a, tmp.dir.handle, "repo/src/metal/extra_bad.metal", "kernel void k() { float y = metal::max(a, b); }\n");
+        try std.testing.expectError(
+            error.ForbiddenNonfiniteUnsafeCall,
+            runFixtureCheck(a, tmp.dir.handle, &FIXTURE_GROUPS, &FIXTURE_METAL_UNITS, FIXTURE_ALLOWLIST),
+        );
+    }
+
+    // 3. Shrinking allowlist: exact passes, growth fails, stale over-count fails.
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try seedValidFixtureTree(a, tmp.dir.handle);
+        try writeTmpFile(
+            a,
+            tmp.dir.handle,
+            "repo/packages/groups/llm/kernels/qs_llm_core.qk.hpp",
+            "kernel void k() { float y = metal::max(a, b) + metal::min(a, b); }\n",
+        );
+
+        const cap_exact = AllowlistConfig{
+            .non_package_dirs = &.{"qwen4"},
+            .owned_aux_modules = &.{},
+            .build_option_modules = &.{},
+            .generated_local_headers = &.{},
+            .hw_trig_allowlist = &.{},
+            .nonfinite_allowlist = &.{.{
+                .rel_path = "packages/groups/llm/kernels/qs_llm_core.qk.hpp",
+                .max_calls = 2,
+                .reason = "test exact",
+            }},
+            .check_stale = true,
+            .quiet = true,
+        };
+        try runFixtureCheck(a, tmp.dir.handle, &FIXTURE_GROUPS, &FIXTURE_METAL_UNITS, cap_exact);
+
+        const cap_one = AllowlistConfig{
+            .non_package_dirs = &.{"qwen4"},
+            .owned_aux_modules = &.{},
+            .build_option_modules = &.{},
+            .generated_local_headers = &.{},
+            .hw_trig_allowlist = &.{},
+            .nonfinite_allowlist = &.{.{
+                .rel_path = "packages/groups/llm/kernels/qs_llm_core.qk.hpp",
+                .max_calls = 1,
+                .reason = "test cap",
+            }},
+            .check_stale = true,
+            .quiet = true,
+        };
+        try std.testing.expectError(
+            error.ForbiddenNonfiniteUnsafeCall,
+            runFixtureCheck(a, tmp.dir.handle, &FIXTURE_GROUPS, &FIXTURE_METAL_UNITS, cap_one),
+        );
+
+        const cap_three = AllowlistConfig{
+            .non_package_dirs = &.{"qwen4"},
+            .owned_aux_modules = &.{},
+            .build_option_modules = &.{},
+            .generated_local_headers = &.{},
+            .hw_trig_allowlist = &.{},
+            .nonfinite_allowlist = &.{.{
+                .rel_path = "packages/groups/llm/kernels/qs_llm_core.qk.hpp",
+                .max_calls = 3,
                 .reason = "test stale",
             }},
             .check_stale = true,
@@ -3882,4 +4417,83 @@ test "kernel-groups-check (#1708): R4 ignores Zig-only internal packages without
     try std.testing.expect(r_qsyaml == .ignore);
     const r_qf = resolveZigImportPackage(&.{}, &.{}, "common", "quickformats", cfg, null);
     try std.testing.expectEqualStrings("quickformats", r_qf.package);
+}
+
+test "kernel-groups-check: R7 refuses raw disk packages/groups/common/include/qs_kernel.h reads" {
+    const a = std.testing.allocator;
+
+    // 1. Rogue script reading raw `packages/groups/common/include/qs_kernel.h` fails closed.
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try seedValidFixtureTree(a, tmp.dir.handle);
+        try writeTmpFile(a, tmp.dir.handle, "repo/scripts/rogue_aot.sh", "cat packages/groups/common/include/qs_kernel.h\n");
+        try std.testing.expectError(
+            error.ForbiddenRawQsKernelHeaderRead,
+            runFixtureCheck(a, tmp.dir.handle, &FIXTURE_GROUPS, &FIXTURE_METAL_UNITS, FIXTURE_ALLOWLIST),
+        );
+    }
+
+    // 2. Rogue script doing `cp -R ... common/include` fails closed.
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try seedValidFixtureTree(a, tmp.dir.handle);
+        try writeTmpFile(a, tmp.dir.handle, "repo/scripts/rogue_cp.sh", "cp -R \"$ROOT/packages/groups/common/include\" \"$DST\"\n");
+        try std.testing.expectError(
+            error.ForbiddenRawQsKernelHeaderRead,
+            runFixtureCheck(a, tmp.dir.handle, &FIXTURE_GROUPS, &FIXTURE_METAL_UNITS, FIXTURE_ALLOWLIST),
+        );
+    }
+
+    // 3. Rogue `build.zig` adding a second raw `include/qs_kernel.h` reference fails closed,
+    //    while the single-owner splice (1 reference) + comment passes cleanly.
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try seedValidFixtureTree(a, tmp.dir.handle);
+        try writeTmpFile(
+            a,
+            tmp.dir.handle,
+            "repo/build.zig",
+            \\// comment mentioning packages/groups/common/include/qs_kernel.h
+            \\const raw = @embedFile("packages/groups/common/include/qs_kernel.h");
+            \\
+        );
+        try runFixtureCheck(a, tmp.dir.handle, &FIXTURE_GROUPS, &FIXTURE_METAL_UNITS, FIXTURE_ALLOWLIST);
+
+        try writeTmpFile(
+            a,
+            tmp.dir.handle,
+            "repo/build.zig",
+            \\const raw = @embedFile("packages/groups/common/include/qs_kernel.h");
+            \\const extra = b.path("packages/groups/common/include/qs_kernel.h");
+            \\
+        );
+        try std.testing.expectError(
+            error.ForbiddenRawQsKernelHeaderRead,
+            runFixtureCheck(a, tmp.dir.handle, &FIXTURE_GROUPS, &FIXTURE_METAL_UNITS, FIXTURE_ALLOWLIST),
+        );
+    }
+
+    // 4. Rogue Zig file under `src/` or a package moved out of it reading raw `include/qs_kernel.h` fails closed.
+    for ([_][]const u8{
+        "repo/src/rogue_reader.zig",
+        "repo/packages/quickllm/src/rogue_reader.zig",
+        "repo/packages/quickmlx/src/rogue_reader.zig",
+    }) |rogue_path| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try seedValidFixtureTree(a, tmp.dir.handle);
+        try writeTmpFile(
+            a,
+            tmp.dir.handle,
+            rogue_path,
+            "const bad = @embedFile(\"../packages/groups/common/include/qs_kernel.h\");\n",
+        );
+        try std.testing.expectError(
+            error.ForbiddenRawQsKernelHeaderRead,
+            runFixtureCheck(a, tmp.dir.handle, &FIXTURE_GROUPS, &FIXTURE_METAL_UNITS, FIXTURE_ALLOWLIST),
+        );
+    }
 }

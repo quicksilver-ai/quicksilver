@@ -232,6 +232,22 @@ pub const Tokenizer = union(enum) {
         };
     }
 
+    /// Number of `prompt_tokens` that the next turn of the chat repeats: those before the generation
+    /// prompt. 0 if that point is unknown. `prompt_tokens` is `encodeChatAlloc` of `rendered`.
+    pub fn historyLen(
+        self: *const Tokenizer,
+        allocator: Allocator,
+        rendered: *const RenderedChat,
+        prompt_tokens: []const u32,
+    ) Allocator.Error!u32 {
+        if (self.* != .quicktok or rendered.* != .spans) return 0;
+        const n = self.quicktok.tok.tokensBeforeGenerationPrompt(allocator, &rendered.spans, prompt_tokens) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return 0,
+        };
+        return std.math.cast(u32, n) orelse 0;
+    }
+
     pub fn newDecodeStream(self: *const Tokenizer, skip_special_tokens: bool) TokenizerError!DecodeStream {
         return switch (self.*) {
             .quicktok => |q| .{
@@ -395,11 +411,12 @@ pub const ChatTemplate = union(enum) {
         raw_req_json: []const u8,
         now_unix_secs: ?i64,
         has_tools: bool,
+        options: qt.RenderOptions,
     ) TemplateRenderError!RenderedChat {
         return switch (self.*) {
             .quicktok => |set| blk: {
                 const tpl = if (has_tools and set.tool_use_tpl != null) set.tool_use_tpl.? else set.default_tpl;
-                const sp = tpl.renderSpansAlloc(allocator, raw_req_json, now_unix_secs) catch |err| return switch (err) {
+                const sp = tpl.renderSpansOptionsAlloc(allocator, raw_req_json, now_unix_secs, options) catch |err| return switch (err) {
                     error.OutOfMemory => error.OutOfMemory,
                     error.InvalidArg => error.InvalidArg,
                     error.InvalidUtf8 => error.InvalidUtf8,

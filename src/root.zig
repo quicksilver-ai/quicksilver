@@ -36,6 +36,9 @@ pub const kernel_groups = struct {
     pub const DispatchTable = kg_impl.DispatchTable;
 };
 pub const math_mode = @import("math_mode");
+pub const nonfinite_lint = @import("qs_nonfinite_lint");
+pub const QS_NONFINITE_HEADER = metal_units.QS_NONFINITE_HEADER;
+pub const QS_NONFINITE_HEADER_PATH = nonfinite_lint.QS_NONFINITE_HEADER_PATH;
 pub const kernel_abi = @import("quickgroup_common_header").kernel_abi;
 pub const metal_units = @import("metal_units");
 pub const op_contract = @import("op_contract");

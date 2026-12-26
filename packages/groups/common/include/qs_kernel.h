@@ -126,12 +126,14 @@ typedef atomic_uint        qs_atomic_u32;
 #define QS_METAL_GRID1_PASS_ATTRS , qs_gid1
 #define QS_METAL_GRID2_ATTRS \
     , uint2 qs_gid2 [[thread_position_in_grid]]
+#define QS_METAL_GRID2_PASS_ATTRS , qs_gid2
 #define QS_METAL_GRID3_ATTRS \
     , uint3 qs_gid3 [[thread_position_in_grid]]
 #define QS_METAL_GRID3_PASS_ATTRS , qs_gid3
 #define QS_METAL_TG1_TID_ATTRS \
     , uint qs_tg1 [[threadgroup_position_in_grid]] \
     , uint qs_tflat [[thread_index_in_threadgroup]]
+#define QS_METAL_TG1_TID_PASS_ATTRS , qs_tg1, qs_tflat
 #define QS_METAL_TG1_TID_LANE_SG_ATTRS \
     , uint qs_tg1 [[threadgroup_position_in_grid]] \
     , uint qs_tflat [[thread_index_in_threadgroup]] \
@@ -143,9 +145,11 @@ typedef atomic_uint        qs_atomic_u32;
 #define QS_METAL_TG2_LANE_ATTRS \
     , uint2 qs_tg2 [[threadgroup_position_in_grid]] \
     , uint qs_lane [[thread_index_in_simdgroup]]
+#define QS_METAL_TG2_LANE_PASS_ATTRS , qs_tg2, qs_lane
 #define QS_METAL_TG3_LANE_ATTRS \
     , uint3 qs_tg3 [[threadgroup_position_in_grid]] \
     , uint qs_lane [[thread_index_in_simdgroup]]
+#define QS_METAL_TG3_LANE_PASS_ATTRS , qs_tg3, qs_lane
 
 #define QS_HW_WARP_SIZE       32u
 #define QS_BLOCK_IDX_X()      (qs_tgid3.x)
@@ -193,7 +197,6 @@ QS_FUNC QS_FORCEINLINE qs_u32 qs_f32_to_bits(float x) { return as_type<qs_u32>(x
 QS_FUNC QS_FORCEINLINE float  qs_bits_to_f32(qs_u32 b) { return as_type<float>(b); }
 QS_FUNC QS_FORCEINLINE float  qs_fabs(float x) { return metal::fabs(x); }
 QS_FUNC QS_FORCEINLINE float  qs_fmax(float a, float b) { return metal::fmax(a, b); }
-QS_FUNC QS_FORCEINLINE bool   qs_isfinite(float x) { return metal::isfinite(x); }
 QS_FUNC QS_FORCEINLINE float  qs_rint_rne(float x) { return metal::rint(x); }
 QS_FUNC QS_FORCEINLINE float  qs_fma(float a, float b, float c) { return metal::fma(a, b, c); }
 // Exact 1.0f / precise::sqrt(x) on Metal and non-Metal.
@@ -273,13 +276,17 @@ typedef qs_u32             qs_atomic_u32;
 #define QS_METAL_GRID1_ATTRS
 #define QS_METAL_GRID1_PASS_ATTRS
 #define QS_METAL_GRID2_ATTRS
+#define QS_METAL_GRID2_PASS_ATTRS
 #define QS_METAL_GRID3_ATTRS
 #define QS_METAL_GRID3_PASS_ATTRS
 #define QS_METAL_TG1_TID_ATTRS
+#define QS_METAL_TG1_TID_PASS_ATTRS
 #define QS_METAL_TG1_TID_LANE_SG_ATTRS
 #define QS_METAL_TG1_LANE_ATTRS
 #define QS_METAL_TG2_LANE_ATTRS
+#define QS_METAL_TG2_LANE_PASS_ATTRS
 #define QS_METAL_TG3_LANE_ATTRS
+#define QS_METAL_TG3_LANE_PASS_ATTRS
 #define QS_GRID1_X()          (QS_BLOCK_IDX_X() * QS_BLOCK_DIM_X() + QS_THREAD_IDX_X())
 #define QS_GRID2_X()          (QS_BLOCK_IDX_X() * QS_BLOCK_DIM_X() + QS_THREAD_IDX_X())
 #define QS_GRID2_Y()          (QS_BLOCK_IDX_Y() * QS_BLOCK_DIM_Y() + QS_THREAD_IDX_Y())
@@ -565,9 +572,6 @@ QS_FUNC QS_FORCEINLINE float qs_bits_to_f32(qs_u32 b) {
 QS_FUNC QS_FORCEINLINE float qs_fabs(float x) {
     return qs_bits_to_f32(qs_f32_to_bits(x) & 0x7fffffffu);
 }
-QS_FUNC QS_FORCEINLINE bool qs_isfinite(float x) {
-    return (qs_f32_to_bits(x) & 0x7f800000u) != 0x7f800000u;
-}
 QS_FUNC QS_FORCEINLINE float qs_fmax(float a, float b) {
     if (a != a) return b;
     if (b != b) return a;
@@ -741,16 +745,19 @@ QS_FUNC QS_FORCEINLINE float qs_softplus_thresh20_precise_f32(float x) { return 
 #define QS_FP8_BLOCK128_N            128u
 #define QS_FP8_BLOCK128_K            128u
 
-// Portable bitwise IEEE-754 helpers (NaN check, -Inf constant, unaligned LE f32 read).
-QS_FUNC QS_FORCEINLINE bool qs_isnan_f32_bits(qs_u32 b) {
-    return (b & 0x7FFFFFFFu) > 0x7F800000u;
-}
-QS_FUNC QS_FORCEINLINE bool qs_isnan_f32(float x) {
-    return qs_isnan_f32_bits(qs_f32_to_bits(x));
-}
-QS_FUNC QS_FORCEINLINE float qs_qnan_f32() {
-    return qs_bits_to_f32(0x7FC00000u);
-}
+// Single-owner bitwise IEEE-754 predicates (`qs_isnan_f32_bits`, `qs_isnan_f32`,
+// `qs_isfinite`, `qs_qnan_f32`), MLX float order key (`qs_f32_bits_to_order_key`),
+// MLX scalar max/min (`qs_fmax_mlx_{ge,gt}`, `qs_fmin_mlx_{le,lt}`), and non-finite
+// propagation helpers live in `src/metal/qs_nonfinite.h` (zero duplicate definitions).
+// QS_SPLICE_NONFINITE_BEGIN
+#if defined(__has_include)
+#if !__has_include("qs_nonfinite.h")
+#error "raw packages/groups/common/include/qs_kernel.h requires qs_nonfinite.h; use quicksilver's exported flattened qs_kernel_h artifact"
+#endif
+#endif
+#include "qs_nonfinite.h"
+// QS_SPLICE_NONFINITE_END
+
 QS_FUNC QS_FORCEINLINE float qs_neg_inf_f32() {
     return qs_bits_to_f32(0xFF800000u);
 }
@@ -897,49 +904,8 @@ QS_FUNC QS_FORCEINLINE float qs_simd32_max_precise(float v) {
     return v;
 }
 
-// Single-owner MLX 0.33.0 float ordering helpers (#922, #1190).
-// Bit-level NaN detection (`qs_isnan_f32_bits`) and integer order-key comparison
-// (`qs_f32_bits_to_order_key`) keep semantics identical across `precise`, `mlx_safe`,
-// and `fast` and independent of hardware DAZ:
-//   - -0.0, +0.0, and all f32 subnormals (`(u & 0x7F800000u) == 0u`) collapse to `0x80000000u`.
-//   - Normal and infinite values preserve exact IEEE-754 ascending order.
-QS_FUNC QS_FORCEINLINE qs_u32 qs_f32_bits_to_order_key(qs_u32 u) {
-    if ((u & 0x7F800000u) == 0u) return 0x80000000u;
-    return ((u & 0x80000000u) != 0u) ? (~u) : (u ^ 0x80000000u);
-}
-// Maximum matching MLX CumMax::combine(cur, prev) and Reduce Max::operator()(acc, val):
-// propagates canonical quiet NaN; selects first arg `a` on == ties (including -0/+0/subnormals).
-QS_FUNC QS_FORCEINLINE float qs_fmax_mlx_ge(float a, float b) {
-    const qs_u32 ua = qs_f32_to_bits(a);
-    const qs_u32 ub = qs_f32_to_bits(b);
-    if (qs_isnan_f32_bits(ua) || qs_isnan_f32_bits(ub)) return qs_qnan_f32();
-    return qs_bits_to_f32((qs_f32_bits_to_order_key(ua) >= qs_f32_bits_to_order_key(ub)) ? ua : ub);
-}
-// Minimum matching MLX CumMin::combine(cur, prev) and Reduce Min::operator()(acc, val):
-// propagates canonical quiet NaN; selects first arg `a` on == ties (including -0/+0/subnormals).
-QS_FUNC QS_FORCEINLINE float qs_fmin_mlx_le(float a, float b) {
-    const qs_u32 ua = qs_f32_to_bits(a);
-    const qs_u32 ub = qs_f32_to_bits(b);
-    if (qs_isnan_f32_bits(ua) || qs_isnan_f32_bits(ub)) return qs_qnan_f32();
-    return qs_bits_to_f32((qs_f32_bits_to_order_key(ua) <= qs_f32_bits_to_order_key(ub)) ? ua : ub);
-}
-// Binary elementwise max/min matching MLX binary_ops.h Maximum(a, b) / Minimum(a, b) and clip:
-// preserves `a`'s NaN bits if `a` is NaN, else `b`'s NaN bits if `b` is NaN;
-// selects second arg `b` on == ties (including -0/+0/subnormals).
-QS_FUNC QS_FORCEINLINE float qs_fmax_mlx_gt(float a, float b) {
-    const qs_u32 ua = qs_f32_to_bits(a);
-    const qs_u32 ub = qs_f32_to_bits(b);
-    if (qs_isnan_f32_bits(ua)) return qs_bits_to_f32(ua);
-    if (qs_isnan_f32_bits(ub)) return qs_bits_to_f32(ub);
-    return qs_bits_to_f32((qs_f32_bits_to_order_key(ua) > qs_f32_bits_to_order_key(ub)) ? ua : ub);
-}
-QS_FUNC QS_FORCEINLINE float qs_fmin_mlx_lt(float a, float b) {
-    const qs_u32 ua = qs_f32_to_bits(a);
-    const qs_u32 ub = qs_f32_to_bits(b);
-    if (qs_isnan_f32_bits(ua)) return qs_bits_to_f32(ua);
-    if (qs_isnan_f32_bits(ub)) return qs_bits_to_f32(ub);
-    return qs_bits_to_f32((qs_f32_bits_to_order_key(ua) < qs_f32_bits_to_order_key(ub)) ? ua : ub);
-}
+// Single-owner MLX 0.33.0 f32 ordering helpers (`qs_f32_bits_to_order_key`,
+// `qs_fmax_mlx_{ge,gt}`, `qs_fmin_mlx_{le,lt}`) are included above from `qs_nonfinite.h`.
 // Native f16 bitwise max/min matching MLX binary_ops.h Maximum<half> / Minimum<half>:
 // preserves f16 NaN sign and payload without hardware half<->float canonicalization.
 QS_FUNC QS_FORCEINLINE bool qs_isnan_f16_bits(qs_u16 u) {

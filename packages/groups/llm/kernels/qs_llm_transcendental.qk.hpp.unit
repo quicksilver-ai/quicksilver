@@ -1,8 +1,0 @@
-id = kg_llm_transcendental
-backends = metal
-modes = mlx_safe
-metal_std = metal3_2
-source = kg_llm.TRANSCENDENTAL_MSL
-entries = &kg_llm.TRANSCENDENTAL_ENTRIES
-headers = kg_llm.TRANSCENDENTAL_HEADERS
-bf16_allow = *	native_only	-
