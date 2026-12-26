@@ -6843,3 +6843,18 @@ test "http (#1824): 401 auth refusal with chunked request closes safely" {
     defer health.deinit(gpa);
     try std.testing.expectEqual(@as(u16, 200), health.status);
 }
+
+test "diag (#1821): hashBinaryFileSha256Hex hashes OS executablePathAlloc directly" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    const self_exe = try std.process.executablePathAlloc(io, gpa);
+    defer gpa.free(self_exe);
+
+    const h1 = qs.diag.hashBinaryFileSha256Hex(gpa, self_exe) orelse return error.TestUnexpectedResult;
+    const h2 = qs.diag.hashBinaryFileSha256Hex(gpa, self_exe) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings(&h1, &h2);
+    for (h1) |c| {
+        try std.testing.expect((c >= '0' and c <= '9') or (c >= 'a' and c <= 'f'));
+    }
+}
