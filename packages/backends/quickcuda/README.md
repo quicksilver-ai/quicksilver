@@ -6,6 +6,10 @@ quickcuda is the backend for NVIDIA GPUs, on 64-bit Linux. It can open the GPU, 
 
 Use it only to work on the backend itself. The project does not plan new work on CUDA at the moment ([scope](../../../docs/EPIC.md#scope)).
 
+## Install with qpk
+
+`qpk add backend:cuda` adds the package to a [`qpk`](../../quickpack/README.md) project. Without a version, it takes the newest one from the branch `main`. On a computer without an NVIDIA GPU, it stops with `NoUsableBackend`.
+
 ## Check one kernel on your GPU
 
 The script [smoke.py](smoke.py) compiles one kernel and runs it with CUDA directly, without Quicksilver. It compares the result with the CPU. You need Python 3, the NVIDIA driver, the CUDA Toolkit and a GPU with compute capability 8.6 or newer, such as an RTX 3090. On an older GPU, the script stops with `Unexpected device on ordinal 0`.
@@ -32,8 +36,6 @@ This writes the plugin `libquickcuda` to `zig-out/lib`. The [backend overview](.
 ```text
 cuda (plugin): UnsupportedOperation
 ```
-
-`qpk add backend:cuda` adds the package to a [`qpk`](../../quickpack/README.md) project. Without a version, it takes the newest one from the branch `main`.
 
 ## What works
 

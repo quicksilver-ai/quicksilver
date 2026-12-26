@@ -6,7 +6,9 @@ quickrdna4 is a backend for some AMD GPUs. It uses HSA, a low-level interface of
 
 Do not use it to run a model. It is useful to a contributor who connects AMD kernels to the runtime.
 
-`qpk` does not accept `backend:rdna4`.
+## Install with qpk
+
+`qpk` does not accept `backend:rdna4`. [Build it](#build-and-load-it) from the repository.
 
 ## Build and load it
 

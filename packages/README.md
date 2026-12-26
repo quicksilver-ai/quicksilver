@@ -41,9 +41,40 @@ These small packages support the others:
 | [quickterm](quickterm/README.md) | Asks the user to pick an item from a list. |
 | [qsgate](qsgate/README.md) | Finds memory bugs on error paths, in tests. |
 
+## Install a package with qpk
+
+[`qpk`](quickpack/README.md) downloads a package into your project and records the exact version, so you need no copy of this repository. Run this in the folder with your `quickpack.yaml`. It installs qsyaml and qsgate, which qsyaml needs:
+
+```sh
+qpk add --kind lib github:quicksilver-ai/quicksilver//packages/qsgate
+qpk add --kind lib github:quicksilver-ai/quicksilver//packages/qsyaml
+```
+
+The packages are now in `.quickpack/libs/`. Keep `--kind lib`: it puts all of them in this folder, where they find each other.
+
+`qpk` does not change your build files. Use the two files from [the next section](#use-a-package-from-your-project), but with the installed folder as the path:
+
+```zig
+.qsyaml = .{ .path = ".quickpack/libs/qsyaml" },
+```
+
+Without a version, `qpk` takes the newest commit of the branch `main`. To choose one, add `@` and the full commit at the end, as in `…//packages/qsyaml@<commit>`. On another computer, run `qpk install --no-build`. `zig build` compiles the packages as part of your program, so `qpk` must not build them.
+
+| Package | With `qpk` today |
+| --- | --- |
+| fsopen, qsenv, qsgate, qslifecycle, qsyaml, quickcache, quickdevice, quickengine, quickstream, quickterm | Works. Each README lists the commands. |
+| quickmetal | Run `qpk add backend:metal`, then `qpk install` to build it. |
+| quickcuda | Run `qpk add backend:cuda` on a computer with an NVIDIA GPU, then `qpk install`. We have not tested this. |
+| qsrv, from quickserve | Fails ([#1783](https://github.com/quicksilver-ai/quicksilver/issues/1783), [#1784](https://github.com/quicksilver-ai/quicksilver/issues/1784)). |
+| quickbatch, quickdraft, quickllm, quickmlx, quickquant, quicktok, quickweights, mlx_stock_metal and the kernel groups except `common` | Fails ([#1784](https://github.com/quicksilver-ai/quicksilver/issues/1784)). |
+| quickformats, and the kernel group `common` | Downloads the source, but you cannot use it alone. |
+| quickhip, quickrdna4 | Not accepted as a backend. |
+
+For the packages that fail, clone the repository. To get `qsrv`, [build it](quickserve/README.md#build-it). To use a library, continue with the next section.
+
 ## Use a package from your project
 
-You need Zig 0.17.1 and a copy of this repository. The example assumes that the copy is in `../quicksilver`.
+You need Zig 0.17.1. You also need a copy of this repository, unless you installed the package with `qpk`. The example assumes that the copy is in `../quicksilver`.
 
 A package with its own `build.zig.zon` can be a dependency on its own. This is the case for qsyaml:
 

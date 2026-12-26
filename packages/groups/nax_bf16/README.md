@@ -10,6 +10,10 @@ Most programs do not need it: the operations of the runtime already multiply mat
 
 For 8-bit calculation, see [nax_int8](../nax_int8/README.md). It calculates with fewer bits, so its results differ.
 
+## Install with qpk
+
+`qpk` cannot install this package yet: its `quickpack.yaml` asks for versions of other packages, and none are published ([#1784](https://github.com/quicksilver-ai/quicksilver/issues/1784)). Use a copy of the repository. The [kernel groups page](../README.md) shows how to run a kernel.
+
 ## Example
 
 This program asks which kernel fits a combination. It needs no GPU. Make `build.zig.zon` and `build.zig` as the [package overview](../../README.md#use-a-package-that-has-no-buildzigzon) shows. Write `quickgroup_nax_bf16` in place of `quickformats`, in both places.

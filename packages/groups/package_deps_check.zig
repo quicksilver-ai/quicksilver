@@ -23,7 +23,8 @@
 //!       keep, and a package without its own `build.zig` is covered too.
 //! - A4: The GPU test root `gpu_tests.zig` imports only modules, `src/gpu_tests/**` and
 //!       `packages/**/test/gpu/**`. A file under `packages/**/test/gpu/` imports only modules, and the
-//!       root imports it (otherwise its tests never run).
+//!       root imports it (otherwise its tests never run). A file under `src/gpu_tests/` imports by path
+//!       only inside `src/`, and the root reaches it, or `build.zig` makes it the root of its own binary.
 
 const std = @import("std");
 const fsopen = @import("fsopen");
@@ -1290,6 +1291,7 @@ fn checkForeignModules(a: std.mem.Allocator, repo_fd: fsopen.Fd, quiet: bool, fi
 }
 
 const GPU_TEST_ROOT = "gpu_tests.zig";
+const CORE_GPU_TESTS = "src/gpu_tests";
 
 /// `packages/<package>/test/gpu/...`
 fn isPackageGpuTest(path: []const u8) bool {
@@ -1318,11 +1320,90 @@ fn checkGpuTestImports(a: std.mem.Allocator, repo_fd: fsopen.Fd, quiet: bool, fi
             }
             try putName(a, &listed, p);
         }
+        for (paths.items) |p| try addReachedGpuTests(a, repo_fd, p, &listed);
+    }
+    if (isDirBeneath(a, repo_fd, CORE_GPU_TESTS)) {
+        const build_bytes = if (fileExistsBeneath(a, repo_fd, ".", "build.zig"))
+            try fsopen.readAlloc(a, repo_fd, "build.zig", .{ .source = .project, .max_bytes = 4 * 1024 * 1024 })
+        else
+            try a.dupe(u8, "");
+        defer a.free(build_bytes);
+        var core = try fsopen.openDirBeneath(a, repo_fd, CORE_GPU_TESTS);
+        defer core.close();
+        try checkCoreGpuTests(a, repo_fd, core.fd, CORE_GPU_TESTS, build_bytes, &listed, quiet, first_err);
     }
     if (!isDirBeneath(a, repo_fd, "packages")) return;
     var packages = try fsopen.openDirBeneath(a, repo_fd, "packages");
     defer packages.close();
     try checkPackageGpuTests(a, repo_fd, packages.fd, "packages", &listed, quiet, first_err);
+}
+
+/// Adds to `reached` the files under `src/gpu_tests/` that `file` imports by path, and what those import.
+fn addReachedGpuTests(a: std.mem.Allocator, repo_fd: fsopen.Fd, file: []const u8, reached: *std.StringHashMapUnmanaged(void)) !void {
+    if (!std.mem.startsWith(u8, file, CORE_GPU_TESTS ++ "/")) return;
+    // A missing file is a compile error of the test binary.
+    if (!fileExistsBeneath(a, repo_fd, std.fs.path.dirname(file).?, std.fs.path.basename(file))) return;
+    var paths: std.ArrayListUnmanaged([]u8) = .empty;
+    defer {
+        for (paths.items) |p| a.free(p);
+        paths.deinit(a);
+    }
+    try collectPathImports(a, repo_fd, file, &paths);
+    for (paths.items) |p| {
+        const next = try joinRel(a, std.fs.path.dirname(file).?, p) orelse continue;
+        defer a.free(next);
+        if (reached.contains(next)) continue;
+        try putName(a, reached, next);
+        try addReachedGpuTests(a, repo_fd, next, reached);
+    }
+}
+
+fn checkCoreGpuTests(
+    a: std.mem.Allocator,
+    repo_fd: fsopen.Fd,
+    dir_fd: fsopen.Fd,
+    prefix: []const u8,
+    build_bytes: []const u8,
+    reached: *const std.StringHashMapUnmanaged(void),
+    quiet: bool,
+    first_err: *?anyerror,
+) !void {
+    var it = try fsopen.iterate(a, dir_fd);
+    defer it.deinit();
+    while (try it.next()) |ent| {
+        const rel = try std.fmt.allocPrint(a, "{s}/{s}", .{ prefix, ent.name });
+        defer a.free(rel);
+        if (ent.kind == .directory) {
+            var sub = try fsopen.openDirBeneath(a, dir_fd, ent.name);
+            defer sub.close();
+            try checkCoreGpuTests(a, repo_fd, sub.fd, rel, build_bytes, reached, quiet, first_err);
+            continue;
+        }
+        if (ent.kind != .file or !std.mem.endsWith(u8, rel, ".zig")) continue;
+        if (!reached.contains(rel)) {
+            // A file that build.zig names is the root of its own test binary.
+            const as_root = try std.fmt.allocPrint(a, ".root_source_file = b.path(\"{s}\")", .{rel});
+            defer a.free(as_root);
+            if (std.mem.indexOf(u8, build_bytes, as_root) == null) {
+                logFail(quiet, "[package-deps-check] A4 FAIL {s}: {s} does not reach it, so its tests never run\n", .{ rel, GPU_TEST_ROOT });
+                recordErr(first_err, error.UnlistedGpuTest);
+            }
+        }
+        var paths: std.ArrayListUnmanaged([]u8) = .empty;
+        defer {
+            for (paths.items) |p| a.free(p);
+            paths.deinit(a);
+        }
+        try collectPathImports(a, repo_fd, rel, &paths);
+        for (paths.items) |p| {
+            const target = try joinRel(a, prefix, p);
+            defer if (target) |t| a.free(t);
+            if (target == null or !std.mem.startsWith(u8, target.?, "src/")) {
+                logFail(quiet, "[package-deps-check] A4 FAIL {s}: @import(\"{s}\"); a path import of a core GPU test stays inside src/\n", .{ rel, p });
+                recordErr(first_err, error.ForbiddenGpuTestImport);
+            }
+        }
+    }
 }
 
 fn checkPackageGpuTests(
@@ -2339,6 +2420,44 @@ test "package-deps-check: A4 the GPU test root and the GPU tests of packages imp
         try seedA1A2Fixture(a, tmp.dir.handle);
         if (c.root) |text| try writeFixture(a, tmp.dir.handle, "repo/gpu_tests.zig", text);
         if (c.gpu_test) |text| try writeFixture(a, tmp.dir.handle, "repo/packages/quickterm/test/gpu/b.zig", text);
+        var repo = try fsopen.openDirBeneath(a, tmp.dir.handle, "repo");
+        defer repo.close();
+        const got = checkRepoPackageDeps(a, std.testing.io, repo.fd, FIXTURE_IMPORTS_TSV, .{
+            .owned_aux_modules = &.{},
+            .d8_allowlist = &.{},
+            .outside_reads = &.{},
+            .step_override = FIXTURE_STEPS,
+            .quiet = true,
+        });
+        if (c.want) |e| try std.testing.expectError(e, got) else try got;
+    }
+}
+
+test "package-deps-check: A4 a core GPU test stays inside src/ and the GPU test root reaches it" {
+    const a = std.testing.allocator;
+    const modules = "const qs = @import(\"quicksilver\");\n";
+    const own_binary =
+        "pub fn build(b: *@import(\"std\").Build) void { _ = b.dependency(\"fsopen\", .{}); " ++
+        "_ = b.createModule(.{ .root_source_file = b.path(\"src/gpu_tests/b.zig\") }); }\n";
+    // `a.zig` is the file that the root imports.
+    const cases = [_]struct { a_zig: []const u8 = modules, b_zig: ?[]const u8 = null, build: ?[]const u8 = null, want: ?anyerror = null }{
+        .{},
+        .{ .a_zig = "test \"x\" { _ = @import(\"../reference.zig\"); }\n" },
+        .{ .a_zig = "const x = @import(\"../../packages/quickterm/src/root.zig\");\n", .want = error.ForbiddenGpuTestImport },
+        .{ .a_zig = "const x = @import(\"../../../x.zig\");\n", .want = error.ForbiddenGpuTestImport },
+        .{ .b_zig = modules, .want = error.UnlistedGpuTest },
+        .{ .a_zig = "comptime { _ = @import(\"b.zig\"); }\n", .b_zig = modules },
+        .{ .b_zig = modules, .build = own_binary },
+    };
+    for (cases, 0..) |c, n| {
+        errdefer std.debug.print("case {d}\n", .{n});
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try seedA1A2Fixture(a, tmp.dir.handle);
+        try writeFixture(a, tmp.dir.handle, "repo/gpu_tests.zig", "comptime { _ = @import(\"src/gpu_tests/a.zig\"); }\n");
+        try writeFixture(a, tmp.dir.handle, "repo/src/gpu_tests/a.zig", c.a_zig);
+        if (c.b_zig) |text| try writeFixture(a, tmp.dir.handle, "repo/src/gpu_tests/b.zig", text);
+        if (c.build) |text| try writeFixture(a, tmp.dir.handle, "repo/build.zig", text);
         var repo = try fsopen.openDirBeneath(a, tmp.dir.handle, "repo");
         defer repo.close();
         const got = checkRepoPackageDeps(a, std.testing.io, repo.fd, FIXTURE_IMPORTS_TSV, .{

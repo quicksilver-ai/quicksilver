@@ -117,10 +117,11 @@ static void f_inf_preds(const row *r) {
     }
 }
 
-// FORM: nan_to_num_op seeds=1 rank=2..2 param=0..3
+// FORM: nan_to_num_op seeds=1 rank=2..2 param=0..4
 static void f_nan_to_num_op(const row *r) {
     // param: 0=default (nan=0, posinf=none, neginf=none), 1=custom all,
-    // 2=nan=+inf (posinf must NOT overwrite replaced nan), 3=non-float passthrough.
+    // 2=nan=+inf (posinf must NOT overwrite replaced nan), 3=non-float passthrough,
+    // 4=nan=-NaN (host bfloat16 cast must produce stock's 0x7FC0).
     if(r->param==3){
         mlx_array x=in(r,0);
         RUN(mlx_nan_to_num(&y,x,0.0f,(mlx_optional_float){0},(mlx_optional_float){0},s));
@@ -134,8 +135,13 @@ static void f_nan_to_num_op(const row *r) {
         RUN(mlx_nan_to_num(&y,x,0.0f,(mlx_optional_float){0},(mlx_optional_float){0},s));
     }else if(r->param==1){
         RUN(mlx_nan_to_num(&y,x,-1.5f,(mlx_optional_float){.value=100.0f,.has_value=true},(mlx_optional_float){.value=-100.0f,.has_value=true},s));
-    }else{
+    }else if(r->param==2){
         RUN(mlx_nan_to_num(&y,x,INFINITY,(mlx_optional_float){.value=42.0f,.has_value=true},(mlx_optional_float){.value=-42.0f,.has_value=true},s));
+    }else{
+        uint32_t neg_nan_u=0xffc00000u;
+        float neg_nan;
+        memcpy(&neg_nan,&neg_nan_u,4);
+        RUN(mlx_nan_to_num(&y,x,neg_nan,(mlx_optional_float){0},(mlx_optional_float){0},s));
     }
     release(x);
 }

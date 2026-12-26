@@ -10,6 +10,28 @@ Use it when a program must behave differently on different GPUs, for example on 
 
 `qpk` and `qsrv` already call it. You need the command only to see what they see, or to describe a computer that it does not detect correctly. quickdevice only reports and picks. It does not run anything on the GPU.
 
+## Install with qpk
+
+This package needs [fsopen](../fsopen/README.md), [qsgate](../qsgate/README.md), [qsyaml](../qsyaml/README.md) and [qsenv](../qsenv/README.md). Add them first. Run this in a [`qpk` project](../quickpack/README.md#example):
+
+```sh
+qpk add --kind lib github:quicksilver-ai/quicksilver//packages/fsopen
+qpk add --kind lib github:quicksilver-ai/quicksilver//packages/qsgate
+qpk add --kind lib github:quicksilver-ai/quicksilver//packages/qsyaml
+qpk add --kind lib github:quicksilver-ai/quicksilver//packages/qsenv
+qpk add --kind lib github:quicksilver-ai/quicksilver//packages/quickdevice
+```
+
+Then use the installed folder in your `build.zig.zon`:
+
+```zig
+.quickdevice = .{ .path = ".quickpack/libs/quickdevice" },
+```
+
+The [package overview](../README.md#install-a-package-with-qpk) shows how to choose a version, and how to install on another computer.
+
+This gives you the Zig package. To get the command `quickdevice`, build it as [Commands](#commands) shows: `qpk install quickdevice` fails today ([#1784](https://github.com/quicksilver-ai/quicksilver/issues/1784)).
+
 ## Commands
 
 You need Zig 0.17.1. Run this in the repository root:
@@ -133,9 +155,9 @@ GPU cores: 40, memory: 128 GB, Metal: 1
 
 ## How a recipe is picked
 
-A recipe is a YAML file with settings for one kind of device. Its `target` section lists the values that the device must have. Every listed value must be equal, and every listed feature must be present. There are no ranges and no wildcards.
+A recipe is a YAML file with settings for one kind of device. Its `target` section lists the values that the device must have. The most specific recipe that fits wins. [RECIPES.md](../quickserve/RECIPES.md) explains the file and its rules.
 
-A recipe can extend a more general one with `extends`. It must repeat all `target` values of that recipe. The most specific recipe that fits wins, and the settings of its parents apply first. Run this example in the repository root:
+`quickdevice check` shows which recipe wins. Run this example in the repository root:
 
 ```sh
 $ quickdevice check --file packages/quickdevice/src/fixtures/apple10.yaml \
