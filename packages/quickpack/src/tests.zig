@@ -39,6 +39,8 @@ const bin_links_mod = @import("bin_links.zig");
 const binary_inspect_mod = @import("binary_inspect.zig");
 const publish_release_mod = @import("publish_release.zig");
 const release_fetch_mod = @import("release_fetch.zig");
+const config_mod = @import("config.zig");
+const trust_mod = @import("trust.zig");
 
 comptime {
     _ = store_mod;
@@ -55,6 +57,8 @@ comptime {
     _ = binary_inspect_mod;
     _ = publish_release_mod;
     _ = release_fetch_mod;
+    _ = config_mod;
+    _ = trust_mod;
 }
 
 test "manifest bin: parse, round-trip, and fail-closed validation" {
