@@ -5,7 +5,6 @@
 
 const std = @import("std");
 const mlx_serve_text = @import("mlx_serve_text");
-const normalize = @import("normalize.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -130,28 +129,12 @@ fn withoutInklingThinking(allocator: Allocator, text: []const u8) Allocator.Erro
     return try out.toOwnedSlice(allocator);
 }
 
-fn withinRawBracketDepth(text: []const u8, max_depth: usize) bool {
-    var depth: usize = 0;
-    for (text) |b| {
-        switch (b) {
-            '{', '[' => {
-                depth += 1;
-                if (depth > max_depth) return false;
-            },
-            '}', ']' => depth -|= 1,
-            else => {},
-        }
-    }
-    return true;
-}
-
 /// Single extraction chokepoint for both non-streaming and streaming `/v1/chat/completions`:
 /// strips Muse `to=self` reasoning (`withoutMuseReasoning`) and Inkling `<|content_thinking|>`,
-/// enforces the JSON nesting-depth guard before any parser runs (preventing `std.json.Stringify`
-/// panics past 256 levels), runs dialect dispatch (`parseToolCallsFromContent`), filters
-/// inferred raw-JSON calls, falls back to bare-JSON inference against declared `tools_json`,
-/// enforces `parallel_tool_calls: false`, hoists misplaced required params, and coerces
-/// argument types (matching `mlx-serve` pipeline order).
+/// runs dialect dispatch (`parseToolCallsFromContent`), filters inferred raw-JSON calls, falls
+/// back to bare-JSON inference against declared `tools_json`, enforces `parallel_tool_calls: false`,
+/// hoists misplaced required params, and coerces argument types (matching `mlx-serve` pipeline
+/// order). Nesting depth is bounded at every parse inside `mlx_serve_text` (`json_text`).
 /// Caller owns returned slice and each call's `name` and `arguments` (`freeParsedToolCalls`).
 pub fn parseToolCallsFromContentAlloc(
     allocator: Allocator,
@@ -169,18 +152,6 @@ pub fn parseToolCallsFromContentAlloc(
     defer if (no_inkling) |s| allocator.free(s);
     const src = no_inkling orelse after_muse;
     if (src.len == 0) return null;
-
-    // Fail-closed JSON nesting guard before any model-output parser runs (#1616/#1668):
-    // guards raw nesting, lone-quote XML preambles, and string-encoded JSON arguments.
-    // Too-deep replies return `null` (stay visible as text, no call made, never panic).
-    if (!normalize.checkJsonNestingDepth(src, normalize.MAX_JSON_NESTING_DEPTH) or
-        !withinRawBracketDepth(src, normalize.MAX_JSON_NESTING_DEPTH))
-    {
-        return null;
-    }
-    if (tools_json) |tj| {
-        if (!normalize.checkJsonNestingDepth(tj, normalize.MAX_JSON_NESTING_DEPTH)) return null;
-    }
 
     var parsed_calls = try mlx_serve_text.tools_parse.parseToolCallsFromContent(allocator, src);
     if (parsed_calls) |c| {

@@ -19,6 +19,7 @@ pub const resolved_graph = @import("resolved_graph.zig");
 pub const kernel_coverage = @import("kernel_coverage.zig");
 pub const zon_paths = @import("zon_paths.zig");
 pub const mlx_attribution = @import("mlx_attribution.zig");
+pub const vendored_json = @import("vendored_json.zig");
 
 /// Identifies a file and optional dotted declaration path (e.g. `"Ledger.complete"`).
 pub const Site = struct {
@@ -471,6 +472,7 @@ pub fn checkTreeWithOptions(
     try kernel_coverage.checkRepoFiles(allocator, tree.files.items, &report);
     try zon_paths.checkTreeMetadata(allocator, &tree, &report);
     try mlx_attribution.checkRepoTree(allocator, tree.files.items, tree.attr_files.items, tree.mlx_kernel_names.items, tree.all_dirs.items, &report);
+    try vendored_json.checkMaterializedMlxServe(allocator, io, root_dir, &report);
     return report;
 }
 

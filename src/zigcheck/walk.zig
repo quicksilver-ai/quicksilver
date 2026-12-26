@@ -62,6 +62,10 @@ pub const WalkOptions = struct {
     /// Optional single root-level directory name to skip (used by `build.zig` when the active
     /// Zig toolchain itself is unpacked directly inside the repo root in CI).
     extra_skip_root_dir: ?[]const u8 = null,
+    /// When true, a missing `root_dir` (`error.FileNotFound`) yields an empty tree instead of `ZC-READ`.
+    allow_missing_root: bool = false,
+    /// When false, walk the filesystem directly without querying `git` (for gitignored vendored dirs).
+    use_git_sources: bool = true,
 };
 
 pub const WalkedFile = struct {
@@ -234,6 +238,7 @@ fn walkDir(
     defer allocator.free(fs_dir);
 
     var dir = std.Io.Dir.cwd().openDir(io, fs_dir, .{ .iterate = true }) catch |err| {
+        if (rel_prefix.len == 0 and opts.allow_missing_root and err == error.FileNotFound) return;
         const msg = try std.fmt.allocPrint(allocator, "cannot open directory: {s}", .{@errorName(err)});
         defer allocator.free(msg);
         try report.addFinding(allocator, if (rel_prefix.len == 0) "." else rel_prefix, 1, 1, "ZC-READ", msg, "");
@@ -425,7 +430,7 @@ pub fn collectTree(
     var out: WalkResult = .{};
     errdefer out.deinit(allocator);
 
-    var sources = try listGitSources(allocator, io, root_dir, report);
+    var sources = if (opts.use_git_sources) try listGitSources(allocator, io, root_dir, report) else null;
     defer if (sources) |*src| src.deinit();
     try walkDir(allocator, io, root_dir, "", opts, if (sources) |*src| src else null, &out, report);
     std.mem.sort(WalkedFile, out.files.items, {}, lessThanWalkedFile);

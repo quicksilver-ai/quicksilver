@@ -1760,8 +1760,9 @@ test "quicktok (#1668): Muse ATEM, Inkling, dialect detection, XML post-coercion
         try std.testing.expectEqualStrings("{}", bad_calls[0].arguments);
     }
 
-    // 4b. JSON nesting depth guard (prevents std.json.Stringify panic past 256 levels):
-    //     128 total levels parse cleanly; 129 and 300 levels return null across all 4 dialects.
+    // 4b. JSON nesting depth limit enforced at every parse inside mlx_serve_text:
+    //     128 total levels parse cleanly; direct JSON and string-encoded arguments past 128
+    //     return null; tag-format parameter values past 127 stay uncoerced strings.
     {
         const makeNested = struct {
             fn build(a: Allocator, depth: usize) ![]u8 {
@@ -1783,27 +1784,64 @@ test "quicktok (#1668): Muse ATEM, Inkling, dialect detection, XML post-coercion
         defer qt.freeParsedToolCalls(gpa, ok_calls);
         try std.testing.expectEqual(@as(usize, 1), ok_calls.len);
 
-        // 127 `[` -> 129 total depth -> rejected (null, no panic).
+        // 127 `[` -> 129 total depth -> rejected (null).
         const bad127 = try makeNested(gpa, 127);
         defer gpa.free(bad127);
         const hermes_129 = try std.fmt.allocPrint(gpa, "<tool_call>{{\"name\":\"get_weather\",\"arguments\":{{\"city\":{s}}}}}</tool_call>", .{bad127});
         defer gpa.free(hermes_129);
         try std.testing.expect((try qt.parseToolCallsFromContentAlloc(gpa, hermes_129, tools_json, true)) == null);
 
-        // 300 nested arrays across Qwen XML, Hermes JSON (object + string-encoded), Muse ATEM, and Inkling (object + string-encoded).
+        // 130 unmatched `[` inside a JSON string argument (`[0m` x 130) must stay a valid tool call.
+        var ansi130: std.ArrayList(u8) = .empty;
+        defer ansi130.deinit(gpa);
+        for (0..130) |_| try ansi130.appendSlice(gpa, "[0m");
+        const hermes_ansi = try std.fmt.allocPrint(gpa, "<tool_call>{{\"name\":\"get_weather\",\"arguments\":{{\"city\":\"{s}\"}}}}</tool_call>", .{ansi130.items});
+        defer gpa.free(hermes_ansi);
+        const ansi_calls = (try qt.parseToolCallsFromContentAlloc(gpa, hermes_ansi, tools_json, true)) orelse return error.TestUnexpectedResult;
+        defer qt.freeParsedToolCalls(gpa, ansi_calls);
+        try std.testing.expectEqual(@as(usize, 1), ansi_calls.len);
+        try std.testing.expectEqualStrings("get_weather", ansi_calls[0].name);
+        var ansi_args = try std.json.parseFromSlice(std.json.Value, gpa, ansi_calls[0].arguments, .{});
+        defer ansi_args.deinit();
+        try std.testing.expectEqualStrings(ansi130.items, ansi_args.value.object.get("city").?.string);
+
+        // 300 nested arrays: direct JSON (object + string-encoded) in Hermes, Inkling,
+        // Mistral, Gemma 4, and unclosed JSON calls drop to null (never salvage `{}`).
         const deep300 = try makeNested(gpa, 300);
         defer gpa.free(deep300);
-        const deep_cases = [_][]u8{
-            try std.fmt.allocPrint(gpa, "<tool_call>\n<function=edit_file>\n<parameter=edits>{s}</parameter>\n</function>\n</tool_call>", .{deep300}),
+        const open300: [300]u8 = @splat('[');
+        const drop_cases = [_][]u8{
             try std.fmt.allocPrint(gpa, "<tool_call>{{\"name\":\"edit_file\",\"arguments\":{{\"edits\":{s}}}}}</tool_call>", .{deep300}),
             try std.fmt.allocPrint(gpa, "<tool_call>{{\"name\":\"edit_file\",\"arguments\":\"{{\\\"edits\\\":{s}}}\"}}</tool_call>", .{deep300}),
-            try std.fmt.allocPrint(gpa, "<|start|>assistant to=edit_file<|message|><atem:function_calls><atem:invoke name=\"edit_file\"><atem:parameter name=\"edits\">{s}</atem:parameter></atem:invoke></atem:function_calls><|eot|>", .{deep300}),
             try std.fmt.allocPrint(gpa, "<|message_model|>edit_file<|content_invoke_tool_json|>{{\"name\":\"edit_file\",\"args\":{{\"edits\":{s}}}}}<|end_message|>", .{deep300}),
             try std.fmt.allocPrint(gpa, "<|message_model|>edit_file<|content_invoke_tool_json|>{{\"name\":\"edit_file\",\"args\":\"{{\\\"edits\\\":{s}}}\"}}<|end_message|>", .{deep300}),
+            try std.fmt.allocPrint(gpa, "[TOOL_CALLS]edit_file[ARGS]{{\"edits\":{s}}}", .{deep300}),
+            try std.fmt.allocPrint(gpa, "[TOOL_CALLS]edit_file[ARGS]{{\"edits\":{s}", .{&open300}),
+            try std.fmt.allocPrint(gpa, "<tool_call>{{\"name\":\"edit_file\",\"arguments\":{{\"edits\":{s}", .{&open300}),
+            try std.fmt.allocPrint(gpa, "<ctrl3>{{\"name\":\"edit_file\",\"arguments\":{{\"edits\":{s}", .{&open300}),
+            try std.fmt.allocPrint(gpa, "<|tool_call>call:edit_file{{\"edits\":{s}}}<tool_call|>", .{deep300}),
         };
-        defer for (deep_cases) |c| gpa.free(c);
-        for (deep_cases) |c| {
+        defer for (drop_cases) |c| gpa.free(c);
+        for (drop_cases) |c| {
             try std.testing.expect((try qt.parseToolCallsFromContentAlloc(gpa, c, tools_json, true)) == null);
+        }
+
+        // Tag-format parameter values past 127 stay uncoerced strings (never coerced past limit).
+        const edit_tools =
+            \\[{"type":"function","function":{"name":"edit_file","parameters":{"type":"object","properties":{"edits":{"type":"array"}}}}}]
+        ;
+        const string_param_cases = [_][]u8{
+            try std.fmt.allocPrint(gpa, "<tool_call>\n<function=edit_file>\n<parameter=edits>{s}</parameter>\n</function>\n</tool_call>", .{deep300}),
+            try std.fmt.allocPrint(gpa, "<|start|>assistant to=edit_file<|message|><atem:function_calls><atem:invoke name=\"edit_file\"><atem:parameter name=\"edits\">{s}</atem:parameter></atem:invoke></atem:function_calls><|eot|>", .{deep300}),
+        };
+        defer for (string_param_cases) |c| gpa.free(c);
+        for (string_param_cases) |c| {
+            const calls = (try qt.parseToolCallsFromContentAlloc(gpa, c, edit_tools, true)) orelse return error.TestUnexpectedResult;
+            defer qt.freeParsedToolCalls(gpa, calls);
+            try std.testing.expectEqual(@as(usize, 1), calls.len);
+            const parsed = try std.json.parseFromSlice(std.json.Value, gpa, calls[0].arguments, .{});
+            defer parsed.deinit();
+            try std.testing.expect(parsed.value.object.get("edits").? == .string);
         }
     }
 
