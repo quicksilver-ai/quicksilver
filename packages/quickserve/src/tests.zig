@@ -7041,3 +7041,80 @@ test "http (#1839): read timeouts enforce head total, body pause, silent idle ke
         try std.testing.expect(std.mem.indexOf(u8, slow_stream.body, "[DONE]") != null);
     }
 }
+
+test "http (#1822): server keeps accepting connections after transient EMFILE on accept" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var fake: FakeEngineState = .{ .gpa = gpa, .io = io, .initial_mode = .normal };
+    g_fake_state = &fake;
+    defer g_fake_state = null;
+    var host = try qs.EngineHost.open(gpa, &fake_engine_table, .{
+        .model_dir = "synthetic-model",
+        .served_model_name = "test-model",
+    }, 1700000000, null);
+    defer host.close();
+    var tok = makeMockTokenizerFor(&fake);
+    defer tok.deinit();
+    var srv = try qs.HttpServer.bind(gpa, io, &host, &tok, .{ .host = "127.0.0.1", .port = 0, .diag_sink = &g_quiet_sink });
+    const port = srv.boundPort();
+    const srv_thread = try std.Thread.spawn(.{}, qs.HttpServer.serve, .{&srv});
+    defer {
+        srv.stop();
+        srv_thread.join();
+        srv.deinit();
+    }
+
+    var before = try sendRawHttp(gpa, io, port, "GET", "/health", null, null);
+    defer before.deinit(gpa);
+    try std.testing.expectEqual(@as(u16, 200), before.status);
+
+    const client = std.c.socket(std.c.AF.INET, std.c.SOCK.STREAM, 0);
+    try std.testing.expect(client >= 0);
+    defer _ = std.c.close(client);
+
+    const old_limit = try std.posix.getrlimit(.NOFILE);
+    const target_cur = @min(@as(@TypeOf(old_limit.cur), 256), old_limit.max);
+    try std.posix.setrlimit(.NOFILE, .{ .cur = target_cur, .max = old_limit.max });
+    defer std.posix.setrlimit(.NOFILE, old_limit) catch {};
+
+    {
+        var fillers: [256]std.c.fd_t = undefined;
+        var n: usize = 0;
+        defer for (fillers[0..n]) |fd| {
+            _ = std.c.close(fd);
+        };
+        while (n < fillers.len) : (n += 1) {
+            const fd = std.c.dup(client);
+            if (fd < 0) break;
+            fillers[n] = fd;
+        }
+        // Confirm process FD table is actually exhausted before connecting.
+        try std.testing.expect(n < fillers.len);
+
+        const addr: std.c.sockaddr.in = .{
+            .port = std.mem.nativeToBig(u16, port),
+            .addr = std.mem.nativeToBig(u32, 0x7f000001),
+        };
+        try std.testing.expectEqual(@as(c_int, 0), std.c.connect(client, @ptrCast(&addr), @sizeOf(std.c.sockaddr.in)));
+        var pfd = [_]std.posix.pollfd{.{ .fd = client, .events = std.posix.POLL.IN, .revents = 0 }};
+        _ = try std.posix.poll(&pfd, 300);
+    }
+
+    var after = try sendRawHttp(gpa, io, port, "GET", "/health", null, null);
+    defer after.deinit(gpa);
+    try std.testing.expectEqual(@as(u16, 200), after.status);
+}
+
+test "http (#1822): classifyAcceptErrno keeps listener alive on transient resource errors" {
+    try std.testing.expectEqual(qs.HttpServer.AcceptAction.retry_immediate, qs.HttpServer.classifyAcceptErrno(.INTR));
+    try std.testing.expectEqual(qs.HttpServer.AcceptAction.ignore_connection, qs.HttpServer.classifyAcceptErrno(.AGAIN));
+    try std.testing.expectEqual(qs.HttpServer.AcceptAction.ignore_connection, qs.HttpServer.classifyAcceptErrno(.CONNABORTED));
+    try std.testing.expectEqual(qs.HttpServer.AcceptAction.ignore_connection, qs.HttpServer.classifyAcceptErrno(.PROTO));
+    try std.testing.expectEqual(qs.HttpServer.AcceptAction.backoff_transient, qs.HttpServer.classifyAcceptErrno(.MFILE));
+    try std.testing.expectEqual(qs.HttpServer.AcceptAction.backoff_transient, qs.HttpServer.classifyAcceptErrno(.NFILE));
+    try std.testing.expectEqual(qs.HttpServer.AcceptAction.backoff_transient, qs.HttpServer.classifyAcceptErrno(.NOBUFS));
+    try std.testing.expectEqual(qs.HttpServer.AcceptAction.backoff_transient, qs.HttpServer.classifyAcceptErrno(.NOMEM));
+    try std.testing.expectEqual(qs.HttpServer.AcceptAction.fatal_listener, qs.HttpServer.classifyAcceptErrno(.BADF));
+    try std.testing.expectEqual(qs.HttpServer.AcceptAction.fatal_listener, qs.HttpServer.classifyAcceptErrno(.INVAL));
+}
