@@ -370,7 +370,7 @@ test "gpu: metal_units precompiled metallibs hit on Metal for all declared units
 
     // 2. Kernel-group LLM units through production bundle helpers (KGDAG core precise, transcendental mlx_safe) and argmax_partials.
     const kg_llm = @import("quickgroup_llm");
-    const core_b = try qs.ext.llm.groupLlmCoreBundle(.metal, "qs_fus__llm_greedy_argmax_bf16");
+    const core_b = try @import("quickgroup_llm_host").llm.groupLlmCoreBundle(.metal, "qs_fus__llm_greedy_argmax_bf16");
     _ = try qs.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, core_b);
     try std.testing.expectEqual(@as(c_int, 1), mc.C.call(.qs_library_is_precompiled, .{
         ctx.dev.raw,
@@ -395,7 +395,7 @@ test "gpu: metal_units precompiled metallibs hit on Metal for all declared units
     }));
     checks_run += 1;
 
-    const tr_b = try qs.ext.llm.groupLlmTranscendentalBundle(.metal, "qs_fus__llm_fused_gate_up_bf16");
+    const tr_b = try @import("quickgroup_llm_host").llm.groupLlmTranscendentalBundle(.metal, "qs_fus__llm_fused_gate_up_bf16");
     _ = try qs.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, tr_b);
     try std.testing.expectEqual(@as(c_int, 1), mc.C.call(.qs_library_is_precompiled, .{
         ctx.dev.raw,

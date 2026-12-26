@@ -146,7 +146,7 @@ test "KV-1/KV-2: Step.step_cmd and KvPool internal privacy boundaries (#225 Lane
         };
         for (red_srcs) |src| {
             try expectCleanParse(a, src);
-            var rep = try zc.checkSource(a, "src/gpu_tests/llm_native.zig", src, &single, NO_ALLOW);
+            var rep = try zc.checkSource(a, "packages/groups/llm/test/gpu/llm_native.zig", src, &single, NO_ALLOW);
             defer rep.deinit(a);
             try std.testing.expect(hasFindingId(&rep, "KV-2"));
         }
@@ -188,7 +188,7 @@ test "KV-1/KV-2: Step.step_cmd and KvPool internal privacy boundaries (#225 Lane
         };
         for (red_srcs) |red| {
             try expectCleanParse(a, red);
-            var red_rep = try zc.checkSource(a, "src/gpu_tests/llm_native.zig", red, &single, NO_ALLOW);
+            var red_rep = try zc.checkSource(a, "packages/groups/llm/test/gpu/llm_native.zig", red, &single, NO_ALLOW);
             defer red_rep.deinit(a);
             try std.testing.expect(hasFindingId(&red_rep, "KV-3"));
         }

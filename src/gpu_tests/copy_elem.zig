@@ -3542,7 +3542,7 @@ test "gpu: ops.elemwiseBf16 v8 tail and scalar parity (#856 PD5)" {
             want_add[i] = qs.f32ToBf16(fa + fb);
             want_mul[i] = qs.f32ToBf16(fa * fb);
         }
-        try qs.llm_ref.elemwise(u16, as, bs, want_silu, .silu_mul);
+        try @import("qs_test_support").llm_ref.elemwise(u16, as, bs, want_silu, .silu_mul);
         try o_add.expectEqual(u16, want_add);
         try o_mul.expectEqual(u16, want_mul);
         try o_silu.expectUlp(u16, want_silu, 1);

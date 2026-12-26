@@ -10,11 +10,11 @@ You do not call it directly. Call the operations of the runtime. They run these 
 
 - `quickllm.llm.Step` records the steps of a model ([src/llm.zig](../../quickllm/src/llm.zig)).
 - `quickllm.kv_pool.KvPool` keeps the cache of a model and copies its pages ([src/kv_pool.zig](../../quickllm/src/kv_pool.zig)).
-- `quicksilver.ext.llm.greedyArgmax` picks the most likely token ([src/ext/llm.zig](../../../src/ext/llm.zig)).
+- `quickgroup_llm_host.llm.greedyArgmax` picks the most likely token ([src/llm.zig](src/llm.zig)).
 
 The [group overview](../README.md#run-a-kernel-through-the-runtime) shows how to run a `Step`.
 
-To read the source, import the module `quickgroup_llm`. The overview has a [complete program](../README.md#read-the-source-of-a-kernel).
+The module `quickgroup_llm_host` ([src/host.zig](src/host.zig)) holds the Zig code that dispatches the kernels. To read the source of the kernels, import the module `quickgroup_llm`. The overview has a [complete program](../README.md#read-the-source-of-a-kernel).
 
 ## Install with qpk
 
@@ -40,4 +40,4 @@ On CUDA and AMD, the operations of this group return `UnsupportedOperation`.
 
 Run `zig build quickgroup-llm-test -Dprecompile-metal=false` in the repository root. It needs no GPU. `zig build gpu-test -Dprecompile-metal=false` runs the kernels and compares them with a CPU version.
 
-It needs [common](../common/README.md). The Quicksilver runtime and [quickllm](../../quickllm/README.md) use it.
+The kernels need [common](../common/README.md). The host code also needs the kernel group [elem](../elem/README.md), the Quicksilver runtime and [quickcache](../../quickcache/README.md). [quickllm](../../quickllm/README.md) uses this group.

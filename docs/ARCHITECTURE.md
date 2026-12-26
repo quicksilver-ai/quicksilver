@@ -14,7 +14,7 @@ Quicksilver separates portable LLM code from hardware APIs with three layers und
 flowchart TD
     APP["Model engine or plugin<br/>(Zig, C, Swift, Python, quickengine)"]
     API["Public APIs<br/>quickmlx.mlx | quickllm.llm | quicksilver.ext | libquicksilver C ABI"]
-    OPS["Layer 3: compute operations<br/>src/ops.zig | src/ext/llm.zig"]
+    OPS["Layer 3: compute operations<br/>src/ops.zig | packages/groups/llm/src/llm.zig"]
     RT["Layer 2: core execution runtime<br/>Context, Device, Stream, Buffer, MemPool, Arena, Encoder, ReplayGraph"]
     HAL["Layer 1: backend HAL<br/>VTable (src/backend/backend.zig)"]
     BK["Backend implementations<br/>built in or loaded as plugins"]
@@ -35,7 +35,7 @@ This table owns the "Status on main" column. The [project scope](EPIC.md#scope) 
 | --- | --- | --- | --- |
 | `metal` | `quickmetal` | Live. Apple Metal 3.2 and Metal 4.x, including the Neural Accelerator (NAX) matrix units. Built into `libquicksilver`, and also builds as the plugin `libquickmetal.dylib` ([QuickMetal README](../packages/backends/quickmetal/README.md)). | `backend:metal`: Yes |
 | `cuda` | `quickcuda` | Partial, on 64-bit Linux and WSL (`src/backend/cuda.zig`). Device setup, streams, device and managed buffers, host and device copies, NVRTC compile and event creation work. Host-pinned buffers, zero-copy host wrap, function-constant compiles and the Metal-only math modes (`mlx_safe`, `mlx_stock`; see [Precision Rules](#precision-rules)) return `UnsupportedOperation`. Command buffers cannot commit. `commitAsync` registers a completion handler first, and CUDA has none. So no kernel launch runs through the runtime (`src/encoder.zig`, `src/cuda_driver_test.zig`). The [QuickCUDA README](../packages/backends/quickcuda/README.md) lists the operations that select a CUDA kernel. | `backend:cuda`: Yes |
-| `rdna4_hsa` | `quickrdna4` | Device layer only, on 64-bit Linux (`src/backend/rdna4_hsa.zig`). It opens the ROCr library `libhsa-runtime64.so` with `dlopen` from fixed paths (`src/backend/hsa_api.zig`). It uses the first GPU agent that is `gfx1151` (RDNA 3.5) or `gfx12*` (RDNA 4). It implements streams, buffers, host wrap, copies, events, command encoding and HSACO code objects. Capture, residency, function-constant compiles and the runtime compile entry are not implemented. `kernelCompile` refuses every math mode except `fast`, and every RDNA group kernel declares `precise`. No operation selects this backend: the operation routes return `UnsupportedOperation` (`src/ops.zig`, `src/ext/llm.zig`). Only unit tests with a mock ROCr cover it. This repository has no receipt of a run on hardware. | `backend:rdna4`: No |
+| `rdna4_hsa` | `quickrdna4` | Device layer only, on 64-bit Linux (`src/backend/rdna4_hsa.zig`). It opens the ROCr library `libhsa-runtime64.so` with `dlopen` from fixed paths (`src/backend/hsa_api.zig`). It uses the first GPU agent that is `gfx1151` (RDNA 3.5) or `gfx12*` (RDNA 4). It implements streams, buffers, host wrap, copies, events, command encoding and HSACO code objects. Capture, residency, function-constant compiles and the runtime compile entry are not implemented. `kernelCompile` refuses every math mode except `fast`, and every RDNA group kernel declares `precise`. No operation selects this backend: the operation routes return `UnsupportedOperation` (`src/ops.zig`, `packages/groups/llm/src/llm.zig`). Only unit tests with a mock ROCr cover it. This repository has no receipt of a run on hardware. | `backend:rdna4`: No |
 | `hip` | `quickhip` | Stub for AMD ROCm/HIP (`src/backend/hip.zig`). Device creation returns `UnsupportedOperation`. | `backend:hip`: No |
 
 #### Backend plugins
@@ -126,13 +126,13 @@ The core runtime avoids per-step heap allocation and lazy graph construction.
 
 ### Layer 3: High-Level Compute and Fused LLM Operations
 
-`src/ops.zig` holds the general tensor operations, such as GEMM, attention, normalization, rotary position embedding (RoPE), indexing, fills and elementwise operations. `src/ext/llm.zig` holds fused LLM operations, such as RMSNorm with residual add, fused gate and up activation, dense grouped-query attention and mixture-of-experts (MoE) routing. Paged KV append and paged attention are not in that file. They run through `quickllm.kv_pool.KvPool` and `quickllm.llm.Step` (`pagedAppend`, `ropePagedAppend` and `pagedAttention` in `packages/quickllm/src/llm.zig`, with kernels in `src/kv/kernels.zig`). Read the `pub fn` declarations in each file for the current set. Most operations ship MSL sources only. The [QuickCUDA README](../packages/backends/quickcuda/README.md) lists the operations that also ship CUDA C sources.
+`src/ops.zig` holds the general tensor operations, such as GEMM, attention, normalization, rotary position embedding (RoPE), indexing, fills and elementwise operations. `packages/groups/llm/src/llm.zig` holds fused LLM operations, such as RMSNorm with residual add, fused gate and up activation, dense grouped-query attention and mixture-of-experts (MoE) routing. Paged KV append and paged attention are not in that file. They run through `quickllm.kv_pool.KvPool` and `quickllm.llm.Step` (`pagedAppend`, `ropePagedAppend` and `pagedAttention` in `packages/quickllm/src/llm.zig`, with kernels in `packages/groups/llm/src/kv.zig`). Read the `pub fn` declarations in each file for the current set. Most operations ship MSL sources only. The [QuickCUDA README](../packages/backends/quickcuda/README.md) lists the operations that also ship CUDA C sources.
 
 `quickllm.llm` (`packages/quickllm/src/llm.zig`) is the native LLM interface. A `Step` records several operations into one command buffer. The [README](../README.md#native-llm-operations) shows its use, the comment at the top of `packages/quickllm/src/llm.zig` gives its contract, and [LLM-INTERFACE-EPIC.md](LLM-INTERFACE-EPIC.md) gives its status.
 
 `src/ext/` also holds the serving extensions. `DoubleBufferedScheduler` (`src/ext/scheduler.zig`) overlaps CPU and GPU decode steps. `Registry` (`src/ext/plugin_registry.zig`) is the custom-op registry. It accepts registrations while it builds, then freezes, and its `shutdown` and `deinit` methods end it. The registry has no unregister, override or unload call.
 
-`packages/quickcache` owns the validity of the KV cache and the recurrent state through a ledger with no GPU dependency (`quickcache.Ledger`, re-exported as `quicksilver.kv.Ledger`). The KV data itself stays in GPU buffers. The [KV ownership spec](specs/kv-ownership.md) gives the rules.
+`packages/quickcache` owns the validity of the KV cache and the recurrent state through a ledger with no GPU dependency (`quickcache.Ledger`). The KV data itself stays in GPU buffers. The [KV ownership spec](specs/kv-ownership.md) gives the rules.
 
 ---
 

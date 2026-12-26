@@ -8,7 +8,8 @@
 //! even, NaN preserved). F32 values are `f32`; indices and positions are `i32`.
 
 const std = @import("std");
-const types = @import("types.zig");
+const f32BitsToOrderKeyMlx = @import("quickmlx").mlx.f32BitsToOrderKeyMlx;
+const types = @import("quicksilver").types;
 const Error = types.Error;
 
 /// Single owner for checked `usize` shape-element products in `llm_ref`.
@@ -702,14 +703,6 @@ pub fn ropePagedKvAppend(
 // ---------------------------------------------------------------------------
 // Routing, argmax, combine, recurrent
 // ---------------------------------------------------------------------------
-
-/// Single-owner CPU twin for `qs_f32_bits_to_order_key` (#922, #1190):
-/// maps `-0.0`, `+0.0`, and all f32 subnormals (`(u & 0x7F80_0000) == 0`) to `0x8000_0000`,
-/// and preserves exact IEEE-754 ascending order for all normal and infinite values.
-pub fn f32BitsToOrderKeyMlx(u: u32) u32 {
-    if ((u & 0x7F80_0000) == 0) return 0x8000_0000;
-    return if ((u & 0x8000_0000) != 0) ~u else (u ^ 0x8000_0000);
-}
 
 /// Greedy argmax over `[b, v]` logits (`bf16` or `f32`), lowest index wins ties.
 /// Single-owner CPU twin for `qs_argmax_better_mlx` (#922 K05/K06, PD7, #1190):

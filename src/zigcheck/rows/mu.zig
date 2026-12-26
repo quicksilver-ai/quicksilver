@@ -86,8 +86,6 @@ pub const rows = [_]Row{
             .{ .path = "src/mlx_nax_qmm.zig" },
             .{ .path = "src/mlx_nax_sdpa.zig" },
             .{ .path = "src/mlx_sdpa_stock.zig" },
-            .{ .path = "src/ext/llm.zig" },
-            .{ .path = "src/kv/kernels.zig" },
             .{ .path = "src/zigcheck/rows/mu.zig" },
         },
         .allow = &.{},
