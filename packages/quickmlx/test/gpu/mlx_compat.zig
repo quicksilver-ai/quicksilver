@@ -1,5 +1,5 @@
-//! quicksilver.mlx drop-in ABI parity (eval/async_eval, reshape views, remainder/bitwise, gather_mm/gather_qmm, result dtypes).
-//! New tests go in the matching src/gpu_tests/<area>.zig file.
+//! quickmlx.mlx drop-in ABI parity (eval/async_eval, reshape views, remainder/bitwise, gather_mm/gather_qmm, result dtypes).
+//! New tests go in the matching packages/quickmlx/test/gpu/<area>.zig file. gpu_tests.zig imports each of them.
 
 const std = @import("std");
 const qs = @import("quicksilver");
@@ -2959,7 +2959,7 @@ test "gpu: #667 qs_elem_slice4b threefry_gen normal (mlx_random_normal) exact vs
         defer dev.deinit();
         try common.requireRecordedHostFamily(
             dev.info,
-            "src.gpu_tests.mlx_compat.test.gpu: #667 qs_elem_slice4b threefry_gen normal (mlx_random_normal) exact vs Stock MLX 0.33.0",
+            "packages.quickmlx.test.gpu.mlx_compat.test.gpu: #667 qs_elem_slice4b threefry_gen normal (mlx_random_normal) exact vs Stock MLX 0.33.0",
         );
     }
 

@@ -6,7 +6,7 @@
 kind	id	device	remover
 gpu_test	src.gpu_tests.sdpa.test.gpu: #667 qs_elem_slice5b layer_norm (qs_ln_f32, qs_ln_f16, qs_ln_bf16, affine + null weight/bias) bit-exact vs Stock MLX 0.33.0	M5	#667
 gpu_test	src.gpu_tests.sdpa.test.gpu: #667 qs_elem_slice5b masked SDPA (bf16, mlx_bf16, mlx_f32, mlx_2pass_{1,2}_bf16) bit-exact vs Stock MLX 0.33.0	M5	#667
-gpu_test	src.gpu_tests.mlx_compat.test.gpu: #667 qs_elem_slice4b threefry_gen normal (mlx_random_normal) exact vs Stock MLX 0.33.0	M5	#667
+gpu_test	packages.quickmlx.test.gpu.mlx_compat.test.gpu: #667 qs_elem_slice4b threefry_gen normal (mlx_random_normal) exact vs Stock MLX 0.33.0	M5	#667
 gpu_test	src.gpu_tests.ops_mlx_parity.test.gpu: #667 qs_ops_mlx12 sigmoid_mlx_f32 bit-exact vs Stock MLX 0.33.0	M5	#667
 gpu_test	src.gpu_tests.ops_mlx_parity.test.gpu: #667 qs_ops_mlx12 rope_mlx + rope_dynamic_mlx (bf16 + f32, NeoX + traditional + large offset) bit-exact vs Stock MLX 0.33.0	M5	#667
 gpu_test	src.gpu_tests.ops_mlx_parity.test.gpu: #667 qs_ops_mlx12 softmax_mlx (bf16 fast, bf16 precise, f32 precise) bit-exact vs Stock MLX 0.33.0	M5	#667

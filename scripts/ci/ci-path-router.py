@@ -80,11 +80,11 @@ FAMILIES: dict[str, dict[str, tuple[str, ...]]] = {
             "mlx_to_fp8",
         ),
         "gpu_filters": (
-            "src.gpu_tests.mxfp.test.",
-            "src.gpu_tests.nax_mxfp_codecs_parity.test.",
+            "packages.quickmlx.test.gpu.mxfp.test.",
+            "packages.quickmlx.test.gpu.nax_mxfp_codecs_parity.test.",
             "src.gpu_tests.codec_edge_red.test.",
             "src.gpu_tests.matmul.test.",
-            "src.gpu_tests.mlx_compat.test.",
+            "packages.quickmlx.test.gpu.mlx_compat.test.",
         ),
     },
     "norm": {
@@ -153,7 +153,7 @@ FAMILIES: dict[str, dict[str, tuple[str, ...]]] = {
         ),
         "gpu_filters": (
             "src.gpu_tests.ops_mlx_parity.test.",
-            "src.gpu_tests.mlx_compat.test.",
+            "packages.quickmlx.test.gpu.mlx_compat.test.",
             "src.gpu_tests.llm_ext.test.",
         ),
     },
@@ -279,7 +279,7 @@ FAMILIES: dict[str, dict[str, tuple[str, ...]]] = {
         ),
         "gpu_filters": (
             "src.gpu_tests.copy_elem.test.",
-            "src.gpu_tests.mlx_compat.test.",
+            "packages.quickmlx.test.gpu.mlx_compat.test.",
         ),
     },
     "index_sort_scan_rand": {
@@ -310,7 +310,7 @@ FAMILIES: dict[str, dict[str, tuple[str, ...]]] = {
         ),
         "gpu_filters": (
             "src.gpu_tests.copy_elem.test.",
-            "src.gpu_tests.mlx_compat.test.",
+            "packages.quickmlx.test.gpu.mlx_compat.test.",
             "src.gpu_tests.ops_mlx_parity.test.",
         ),
     },
@@ -326,7 +326,7 @@ FAMILIES: dict[str, dict[str, tuple[str, ...]]] = {
         "gpu_filters": (
             "src.gpu_tests.llm_ext.test.",
             "src.gpu_tests.llm_native.test.",
-            "src.gpu_tests.mlx_compat.test.",
+            "packages.quickmlx.test.gpu.mlx_compat.test.",
         ),
     },
     "fusion": {
@@ -350,7 +350,7 @@ FAMILIES: dict[str, dict[str, tuple[str, ...]]] = {
             "mlx_array_tostring",
         ),
         "gpu_filters": (
-            "src.gpu_tests.mlx_compat.test.",
+            "packages.quickmlx.test.gpu.mlx_compat.test.",
         ),
     },
 }
@@ -470,7 +470,7 @@ OP_ZIG_EXACT: dict[str, tuple[str, ...]] = {
     "src/mlx_nax_gemm.zig": ("matmul",),
     "src/mlx_nax_qmm.zig": ("quant",),
     "packages/quickmlx/src/mlx_mxfp.zig": ("quant",),
-    "src/quant_admit_rows.zig": ("quant",),
+    "packages/quickmlx/test/quant_admit_rows.zig": ("quant",),
     "src/rms_reference.zig": ("norm",),
     "packages/quickmlx/src/host_f64_ops.zig": ("host_f64_io",),
     "packages/quickmlx/src/host_f64_ops.tsv": ("host_f64_io",),
@@ -489,7 +489,7 @@ GPU_TEST_FILE_MAP: dict[str, str] = {
     "src/gpu_tests/copy_elem.zig": "src.gpu_tests.copy_elem.test.",
     "src/gpu_tests/device_nax.zig": "src.gpu_tests.device_nax.test.",
     "src/gpu_tests/fusion.zig": "src.gpu_tests.fusion.test.",
-    "src/gpu_tests/fusion_mlx.zig": "src.gpu_tests.fusion_mlx.test.",
+    "packages/quickmlx/test/gpu/fusion_mlx.zig": "packages.quickmlx.test.gpu.fusion_mlx.test.",
     "src/gpu_tests/fusion_nax_bf16.zig": "src.gpu_tests.fusion_nax_bf16.test.",
     "src/gpu_tests/fusion_nax_int8.zig": "src.gpu_tests.fusion_nax_int8.test.",
     "src/gpu_tests/fusion_x.zig": "src.gpu_tests.fusion_x.test.",
@@ -497,9 +497,9 @@ GPU_TEST_FILE_MAP: dict[str, str] = {
     "src/gpu_tests/llm_ext.zig": "src.gpu_tests.llm_ext.test.",
     "src/gpu_tests/llm_native.zig": "src.gpu_tests.llm_native.test.",
     "src/gpu_tests/matmul.zig": "src.gpu_tests.matmul.test.",
-    "src/gpu_tests/mlx_compat.zig": "src.gpu_tests.mlx_compat.test.",
-    "src/gpu_tests/mxfp.zig": "src.gpu_tests.mxfp.test.",
-    "src/gpu_tests/nax_mxfp_codecs_parity.zig": "src.gpu_tests.nax_mxfp_codecs_parity.test.",
+    "packages/quickmlx/test/gpu/mlx_compat.zig": "packages.quickmlx.test.gpu.mlx_compat.test.",
+    "packages/quickmlx/test/gpu/mxfp.zig": "packages.quickmlx.test.gpu.mxfp.test.",
+    "packages/quickmlx/test/gpu/nax_mxfp_codecs_parity.zig": "packages.quickmlx.test.gpu.nax_mxfp_codecs_parity.test.",
     "src/gpu_tests/norm_reduce.zig": "src.gpu_tests.norm_reduce.test.",
     "src/gpu_tests/ops_matmul_mlx_parity.zig": "src.gpu_tests.ops_matmul_mlx_parity.test.",
     "src/gpu_tests/ops_mlx_parity.zig": "src.gpu_tests.ops_mlx_parity.test.",
@@ -578,7 +578,7 @@ NON_GPU_GLOBS: tuple[str, ...] = (
     "src/pagesize_slice_b_tests.zig",
     "src/registry_lifecycle_tests.zig",
     "src/residency_hold_tests.zig",
-    "src/slice_a_epoch_tests.zig",
+    "packages/quickmlx/test/slice_a_epoch_tests.zig",
 )
 
 HUB_FILES = frozenset({
@@ -959,7 +959,7 @@ def _analyze_zig_hub(
                         for ef in exp_fams:
                             direct_gpu.update(FAMILIES[ef]["gpu_filters"])
                     else:
-                        direct_gpu.add("src.gpu_tests.mlx_compat.test.")
+                        direct_gpu.add("packages.quickmlx.test.gpu.mlx_compat.test.")
                     continue
                 # Internal `mlx_*` helper (e.g. `mlx_linspace_endpoint`, `mlx_fast_gated_delta_update`):
                 # fail closed unless a unique native export prefix matches with parity rows or a rule maps it cleanly.
@@ -972,7 +972,7 @@ def _analyze_zig_hub(
                         direct_exps.add(best_exp)
                         for ef in EXPORT_TO_FAMILIES.get(best_exp, set()):
                             direct_gpu.update(FAMILIES[ef]["gpu_filters"])
-                        direct_gpu.add("src.gpu_tests.mlx_compat.test.")
+                        direct_gpu.add("packages.quickmlx.test.gpu.mlx_compat.test.")
                         continue
                     return False, set(), set(), set(), f"{rel_path}:{ln_no} unmapped mlx helper '{syms[0]}' (fail-closed)"
                 mapped = None
@@ -1712,7 +1712,7 @@ LINUX_GPU_OP_ONLY_GLOBS: tuple[str, ...] = (
     "src/mlx_nax_*.zig",
     "src/mlx_sdpa_*.zig",
     "packages/quickmlx/src/mlx_mxfp.zig",
-    "src/quant_admit_rows.zig",
+    "packages/quickmlx/test/quant_admit_rows.zig",
     "src/rms_reference.zig",
     "src/llm_*.zig",
     "packages/quickllm/src/llm.zig",
@@ -1720,6 +1720,7 @@ LINUX_GPU_OP_ONLY_GLOBS: tuple[str, ...] = (
     "packages/quickweights/src/weights.zig",
     "src/metal_units.zig",
     "src/gpu_tests/**",
+    "packages/quickmlx/test/gpu/**",
     "packages/quickmlx/src/stock_*.zig",
     "packages/quickmlx/src/host_f64_ops.*",
     "packages/quickmlx/src/array_format.zig",
@@ -1752,7 +1753,6 @@ LINUX_TSAN_GLOBS: tuple[str, ...] = (
     "src/registry*.zig",
     "src/residency*.zig",
     "src/hold*.zig",
-    "src/slice_a*.zig",
     "src/device*.zig",
     "src/memory*.zig",
     "src/root.zig",

@@ -71,7 +71,7 @@ pub const rows = [_]Row{
             .{ .path = "packages/quickmlx/src/mlx.zig", .decl = "slice_a_test" },
             .{ .path = "packages/qs_test_support/src/counting_mock.zig" },
             .{ .path = "src/residency_hold_tests.zig" },
-            .{ .path = "src/slice_a_epoch_tests.zig" },
+            .{ .path = "packages/quickmlx/test/slice_a_epoch_tests.zig" },
         },
         .include_tests = false,
         .rule = .{ .names_only_in_owners = .{
@@ -123,7 +123,7 @@ pub const rows = [_]Row{
             .{ .path = "src/encoder.zig", .decl = "CommandBuffer.commitAsync" },
             .{ .path = "packages/qs_test_support/src/counting_mock.zig" },
             .{ .path = "src/residency_hold_tests.zig" },
-            .{ .path = "src/slice_a_epoch_tests.zig" },
+            .{ .path = "packages/quickmlx/test/slice_a_epoch_tests.zig" },
         },
         .allow = &.{},
         .include_tests = false,

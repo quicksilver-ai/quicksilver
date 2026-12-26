@@ -337,7 +337,7 @@ test "requireRecordedHostFamily runs only on recorded chip family and skips all 
     const listed_tests = [_][]const u8{
         "src.gpu_tests.sdpa.test.gpu: #667 qs_elem_slice5b layer_norm (qs_ln_f32, qs_ln_f16, qs_ln_bf16, affine + null weight/bias) bit-exact vs Stock MLX 0.33.0",
         "src.gpu_tests.sdpa.test.gpu: #667 qs_elem_slice5b masked SDPA (bf16, mlx_bf16, mlx_f32, mlx_2pass_{1,2}_bf16) bit-exact vs Stock MLX 0.33.0",
-        "src.gpu_tests.mlx_compat.test.gpu: #667 qs_elem_slice4b threefry_gen normal (mlx_random_normal) exact vs Stock MLX 0.33.0",
+        "packages.quickmlx.test.gpu.mlx_compat.test.gpu: #667 qs_elem_slice4b threefry_gen normal (mlx_random_normal) exact vs Stock MLX 0.33.0",
     };
     const m5_max = makeInfo("Apple M5 Max", "applegpu_g17s");
     const m5_base = makeInfo("Apple M5", "applegpu_g17g");

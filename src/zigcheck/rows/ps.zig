@@ -90,14 +90,14 @@ pub const rows = [_]Row{
                 .remover = "none: test harness mock",
             },
             .{
-                .site = .{ .path = "src/slice_a_epoch_tests.zig", .decl = "FakeGpuBackend.bufferWrapHostNoCopy" },
+                .site = .{ .path = "packages/quickmlx/test/slice_a_epoch_tests.zig", .decl = "FakeGpuBackend.bufferWrapHostNoCopy" },
                 .name = "bufferWrapHostNoCopy",
                 .count = 1,
                 .reason = "headless test mock VTable definition",
                 .remover = "none: test harness mock",
             },
             .{
-                .site = .{ .path = "src/slice_a_epoch_tests.zig", .decl = "FakeGpuBackend.VTABLE_WITH_HANDLER" },
+                .site = .{ .path = "packages/quickmlx/test/slice_a_epoch_tests.zig", .decl = "FakeGpuBackend.VTABLE_WITH_HANDLER" },
                 .name = "bufferWrapHostNoCopy",
                 .count = 2,
                 .reason = "headless test mock VTable wiring",
@@ -156,14 +156,14 @@ pub const rows = [_]Row{
                 .remover = "none: test harness mock",
             },
             .{
-                .site = .{ .path = "src/slice_a_epoch_tests.zig", .decl = "FakeGpuBackend.bufferAlloc" },
+                .site = .{ .path = "packages/quickmlx/test/slice_a_epoch_tests.zig", .decl = "FakeGpuBackend.bufferAlloc" },
                 .name = "bufferAlloc",
                 .count = 1,
                 .reason = "headless test mock VTable definition",
                 .remover = "none: test harness mock",
             },
             .{
-                .site = .{ .path = "src/slice_a_epoch_tests.zig", .decl = "FakeGpuBackend.VTABLE_WITH_HANDLER" },
+                .site = .{ .path = "packages/quickmlx/test/slice_a_epoch_tests.zig", .decl = "FakeGpuBackend.VTABLE_WITH_HANDLER" },
                 .name = "bufferAlloc",
                 .count = 2,
                 .reason = "headless test mock VTable wiring",
