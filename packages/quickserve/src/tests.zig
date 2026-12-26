@@ -42,7 +42,7 @@ const FakeJob = struct {
 const FakeEngineState = struct {
     /// Generous deadline for every condition wait in tests: never decides a passing
     /// result, only turns a broken cancel or lost wake into a loud failure naming the wait (#1413).
-    const WAIT_TIMEOUT_MS: i64 = 3_000;
+    const WAIT_TIMEOUT_MS: i64 = 15_000;
     /// Hard upper bound on lockstep tokens emitted during a client-disconnect test (#1413).
     const MAX_DISCONNECT_LOCKSTEP_TOKENS: u32 = 4096;
 
@@ -2458,6 +2458,7 @@ test "http: SSE client disconnect cancels active generation on /v1/completions a
 
     for (cases) |c| {
         const before_cancel = fake.running_cancel_observed.load(.acquire);
+        const before_cancel_calls = fake.cancel_count.load(.acquire);
         const before_fin = fake.finished_count.load(.acquire);
 
         const addr = std.Io.net.IpAddress{ .ip4 = .loopback(port) };
@@ -2470,18 +2471,28 @@ test "http: SSE client disconnect cancels active generation on /v1/completions a
         );
         try sw.interface.flush();
 
-        // Read headers + initial SSE chunk, then abruptly drop the client connection mid-stream.
+        // Read until the first generated token ("Hello", token 200) arrives on the SSE stream.
+        // A single `readSliceShort` can return after only HTTP headers or `/v1/chat/completions`'s
+        // initial `"role":"assistant"` chunk, closing the socket before `FakeEngineState` enters
+        // `.disconnect_stream` (cancelling the job while queued or before `prefilled`).
         var rbuf: [1024]u8 = undefined;
         var sr = st.reader(io, &rbuf);
-        var chunk: [256]u8 = undefined;
-        const n = try sr.interface.readSliceShort(&chunk);
-        try std.testing.expect(n > 0);
+        var seen: std.ArrayList(u8) = .empty;
+        defer seen.deinit(gpa);
+        while (std.mem.indexOf(u8, seen.items, "Hello") == null) {
+            const avail = try sr.interface.peekGreedy(1);
+            try std.testing.expect(avail.len > 0);
+            try seen.appendSlice(gpa, avail);
+            sr.interface.toss(avail.len);
+            try std.testing.expect(seen.items.len < 16384);
+        }
         st.close(io);
         fake.releaseDisconnect();
 
         // Wait deterministically on `FakeEngineState.cond` (bounded) for the server to detect
         // disconnect, cancel the engine, and drain `finished` (#1413).
         try fake.waitFinishedCount(before_fin + 1);
+        try std.testing.expect(fake.cancel_count.load(.acquire) > before_cancel_calls);
         try std.testing.expect(fake.running_cancel_observed.load(.acquire) > before_cancel);
         try fake.expectNoWaitTimeout();
     }
