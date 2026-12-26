@@ -10,8 +10,8 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const math_mode = @import("math_mode");
-pub const ops_kernels = @import("ops_kernels.zig");
-pub const mlx_nax_qmm_kernels = @import("mlx_nax_qmm_kernels.zig");
+pub const ops_kernels = kg_ops.ops_kernels;
+pub const mlx_nax_qmm_kernels = kg_ops.mlx_nax_qmm_kernels;
 pub const llm_linear_kernels = @import("llm_linear_kernels.zig");
 pub const ext_llm_kernels = kg_llm.llm_kernels;
 pub const kv_kernels = kg_llm.kv_kernels;
@@ -121,7 +121,7 @@ pub fn llmUnitMathMode(is_metal: bool, declared: kg_llm.UnitMathMode) MathMode {
 }
 
 /// Single-owner tile geometry for NAX BF16 split-K and fused GEMM specializations
-/// (shared with `src/mlx_nax_gemm.zig` so AOT unit instantiation and runtime dispatch cannot drift).
+/// (shared with `packages/groups/ops/src/mlx_nax_gemm.zig` so AOT unit instantiation and runtime dispatch cannot drift).
 pub const NaxGemmTile = struct {
     bm: u32,
     bn: u32,
