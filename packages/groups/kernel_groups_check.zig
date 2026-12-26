@@ -660,7 +660,7 @@ pub fn scanZigSource(
                 // Match package_deps_check A1's asymmetric test-ness rule: unknown imports still
                 // fail closed inside `test { ... }`, while known test-only leaves without a
                 // quickpack.yaml (e.g. `qsgate` for EP-1-groups) do not require a manifest dep.
-                .package => |target_pkg| if (!inSpans(test_spans.items, tok)) {
+                .package => |target_pkg| if (!parsed.inTest(ti)) {
                     try pkg.addRef(a, target_pkg, .zig_import, rel_file, mod_name);
                 },
                 .unknown => {

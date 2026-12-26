@@ -1297,85 +1297,6 @@ const StepCache = struct {
         self.map.deinit(a);
     }
 
-    /// Takes over `steps`, also when it fails.
-    fn put(self: *StepCache, a: std.mem.Allocator, dir_rel: []const u8, steps: [][]u8) !void {
-        errdefer {
-            for (steps) |s| a.free(s);
-            a.free(steps);
-        }
-        const k = try a.dupe(u8, dir_rel);
-        errdefer a.free(k);
-        try self.map.put(a, k, steps);
-    }
-
-    /// Asks the builds of all these packages at the same time. It decides nothing: a build that gives no list here is asked again by
-    /// hasStep, which reports why.
-    fn askAhead(self: *StepCache, a: std.mem.Allocator, io: std.Io, repo_fd: fsopen.Fd, dirs: []const []u8, opts: CheckOptions) !void {
-        if (opts.step_override != null) return;
-        var quiet = opts;
-        quiet.quiet = true;
-        const lists = try a.alloc(?[][]u8, dirs.len);
-        defer a.free(lists);
-        @memset(lists, null);
-        const one = struct {
-            fn run(out: *?[][]u8, a_: std.mem.Allocator, io_: std.Io, dir_rel: []const u8, o: CheckOptions) void {
-                out.* = listSteps(a_, io_, dir_rel, o) catch null;
-            }
-        };
-        var group: std.Io.Group = .init;
-        for (dirs, lists) |dir_rel, *list| {
-            if (std.mem.eql(u8, dir_rel, ".") or !fileExistsBeneath(a, repo_fd, dir_rel, "build.zig")) continue;
-            group.async(io, one.run, .{ list, a, io, dir_rel, quiet });
-        }
-        try group.await(io);
-        for (dirs, lists) |dir_rel, list| {
-            if (list) |steps| try self.put(a, dir_rel, steps);
-        }
-    }
-
-    /// The step names that `zig build -l` prints for the `build.zig` in `dir_rel`.
-    fn listSteps(a: std.mem.Allocator, io: std.Io, dir_rel: []const u8, opts: CheckOptions) ![][]u8 {
-        const zig_exe = opts.zig_exe orelse "zig";
-        const repo_abs = opts.repo_abs_path orelse ".";
-        const target_dir = if (std.mem.eql(u8, dir_rel, "."))
-            try a.dupe(u8, repo_abs)
-        else
-            try std.fmt.allocPrint(a, "{s}/{s}", .{ repo_abs, dir_rel });
-        defer a.free(target_dir);
-
-        const build_file = try std.fmt.allocPrint(a, "{s}/build.zig", .{target_dir});
-        defer a.free(build_file);
-
-        var cmd_args: std.ArrayListUnmanaged([]const u8) = .empty;
-        defer cmd_args.deinit(a);
-        try cmd_args.appendSlice(a, &.{ zig_exe, "build", "--build-file", build_file });
-        if (opts.zig_cache_dir) |cdir| {
-            try cmd_args.appendSlice(a, &.{ "--cache-dir", cdir });
-        }
-        try cmd_args.append(a, "-l");
-        if (std.mem.eql(u8, dir_rel, ".")) {
-            try cmd_args.append(a, "-Dprecompile-metal=false");
-        }
-
-        const res = std.process.run(a, io, .{
-            .argv = cmd_args.items,
-            .stdout_limit = .limited(2 * 1024 * 1024),
-            .stderr_limit = .limited(1024 * 1024),
-        }) catch return error.BuildListFailed;
-        defer a.free(res.stdout);
-        defer a.free(res.stderr);
-
-        if (res.term != .exited or res.term.exited != 0) {
-            logFail(
-                opts.quiet,
-                "[package-deps-check] A2 FAIL `zig build -l` in '{s}' failed:\n{s}\n",
-                .{ dir_rel, res.stderr },
-            );
-            return error.BuildListFailed;
-        }
-        return parseZigBuildListOutput(a, res.stdout);
-    }
-
     fn hasStep(
         self: *StepCache,
         a: std.mem.Allocator,
@@ -1401,8 +1322,52 @@ const StepCache = struct {
         };
 
         const cached = self.map.get(dir_rel) orelse blk: {
-            const parsed = try listSteps(a, io, dir_rel, opts);
-            try self.put(a, dir_rel, parsed);
+            const zig_exe = opts.zig_exe orelse "zig";
+            const repo_abs = opts.repo_abs_path orelse ".";
+            const target_dir = if (std.mem.eql(u8, dir_rel, "."))
+                try a.dupe(u8, repo_abs)
+            else
+                try std.fmt.allocPrint(a, "{s}/{s}", .{ repo_abs, dir_rel });
+            defer a.free(target_dir);
+
+            const build_file = try std.fmt.allocPrint(a, "{s}/build.zig", .{target_dir});
+            defer a.free(build_file);
+
+            var cmd_args: std.ArrayListUnmanaged([]const u8) = .empty;
+            defer cmd_args.deinit(a);
+            try cmd_args.appendSlice(a, &.{ zig_exe, "build", "--build-file", build_file });
+            if (opts.zig_cache_dir) |cdir| {
+                try cmd_args.appendSlice(a, &.{ "--cache-dir", cdir });
+            }
+            try cmd_args.append(a, "-l");
+            if (std.mem.eql(u8, dir_rel, ".")) {
+                try cmd_args.append(a, "-Dprecompile-metal=false");
+            }
+
+            const res = std.process.run(a, io, .{
+                .argv = cmd_args.items,
+                .stdout_limit = .limited(2 * 1024 * 1024),
+                .stderr_limit = .limited(1024 * 1024),
+            }) catch return error.BuildListFailed;
+            defer a.free(res.stdout);
+            defer a.free(res.stderr);
+
+            if (res.term != .exited or res.term.exited != 0) {
+                logFail(
+                    opts.quiet,
+                    "[package-deps-check] A2 FAIL `zig build -l` in '{s}' failed:\n{s}\n",
+                    .{ dir_rel, res.stderr },
+                );
+                return error.BuildListFailed;
+            }
+            const parsed = try parseZigBuildListOutput(a, res.stdout);
+            errdefer {
+                for (parsed) |s| a.free(s);
+                a.free(parsed);
+            }
+            const k = try a.dupe(u8, dir_rel);
+            errdefer a.free(k);
+            try self.map.put(a, k, parsed);
             break :blk parsed;
         };
 
@@ -1679,7 +1644,6 @@ pub fn checkRepoPackageDeps(
     {
         var step_cache: StepCache = .{};
         defer step_cache.deinit(a);
-        try step_cache.askAhead(a, io, repo_fd, manifest_dirs.items, opts);
 
         for (manifests.items) |*rec| {
             // 6a. `scripts:` -> nearest upward `build.zig`.
