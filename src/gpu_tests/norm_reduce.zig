@@ -4,6 +4,7 @@
 const std = @import("std");
 const qs = @import("quicksilver");
 const quickllm = @import("quickllm");
+const quickmlx = @import("quickmlx");
 const test_operands = @import("qs_test_operands");
 const common = @import("common.zig");
 const handleMissingDevice = common.handleMissingDevice;
@@ -124,7 +125,7 @@ test "gpu: Wave 6 vectorized rmsNorm (H=2048, M=8) & strided concat u16x4 parity
 
     // 2. Strided BF16 concat via `qs_copy_into_slice_u16x4` (both non-inner & inner axis,
     //    plus mixed u16x4 + scalar tail) — exact 0-ULP parity & repeat determinism.
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const s = m.mlx_default_gpu_stream_new();
     defer _ = m.mlx_stream_free(s);
     const ctx_m = try m.getContext();
@@ -893,14 +894,14 @@ test "gpu: op_contract rmsNorm refuses strided views on contiguous-only routes" 
 fn expectMlxOk(rc: c_int) !void {
     if (rc != 0) {
         var buf: [1024]u8 = undefined;
-        const msg = qs.mlx.takeError(&buf) orelse "(no error text latched)";
+        const msg = quickmlx.mlx.takeError(&buf) orelse "(no error text latched)";
         std.debug.print("mlx call failed rc={d}: {s}\n", .{ rc, msg });
     }
     try std.testing.expectEqual(@as(c_int, 0), rc);
 }
 
-fn elemSlice3EvalAndRead(comptime T: type, arr: qs.mlx.mlx_array, n: usize) ![]const T {
-    const m = qs.mlx;
+fn elemSlice3EvalAndRead(comptime T: type, arr: quickmlx.mlx.mlx_array, n: usize) ![]const T {
+    const m = quickmlx.mlx;
     try expectMlxOk(m.mlx_array_eval(arr));
     try std.testing.expectEqual(n, m.mlx_array_size(arr));
     const ptr: ?[*]const T = switch (T) {
@@ -915,8 +916,8 @@ fn elemSlice3EvalAndRead(comptime T: type, arr: qs.mlx.mlx_array, n: usize) ![]c
     return ptr.?[0..n];
 }
 
-fn elemSlice3ExpectShape(arr: qs.mlx.mlx_array, expected: []const c_int) !void {
-    const m = qs.mlx;
+fn elemSlice3ExpectShape(arr: quickmlx.mlx.mlx_array, expected: []const c_int) !void {
+    const m = quickmlx.mlx;
     try std.testing.expectEqual(expected.len, m.mlx_array_ndim(arr));
     for (expected, 0..) |dim, d| {
         try std.testing.expectEqual(dim, m.mlx_array_dim(arr, @intCast(d)));
@@ -924,7 +925,7 @@ fn elemSlice3ExpectShape(arr: qs.mlx.mlx_array, expected: []const c_int) !void {
 }
 
 test "gpu: #667 qs_elem_slice3 reduce_axis (u32, i64, u64) multi-pass sum/max/min exact" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const s = m.mlx_default_gpu_stream_new();
     defer _ = m.mlx_stream_free(s);
     const ctx = try m.getContext();
@@ -1126,7 +1127,7 @@ test "gpu: #667 qs_elem_slice3 reduce_axis (u32, i64, u64) multi-pass sum/max/mi
 }
 
 test "gpu: #667 qs_elem_slice3 argmax_axis (bf16, i32) multi-pass + tie-break + negative exact" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const s = m.mlx_default_gpu_stream_new();
     defer _ = m.mlx_stream_free(s);
     const ctx = try m.getContext();
@@ -1243,7 +1244,7 @@ test "gpu: #667 qs_elem_slice3 argmax_axis (bf16, i32) multi-pass + tie-break + 
 }
 
 test "gpu: #667 qs_elem_slice3 cum_axis (bf16, i32) multi-block cumsum (i32) + cummax exact" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const s = m.mlx_default_gpu_stream_new();
     defer _ = m.mlx_stream_free(s);
     const ctx = try m.getContext();
@@ -1444,7 +1445,7 @@ test "gpu: #318 rmsNorm contract, float16, large H, empty input & weight=None" {
     var ctx = qs.Context.init(std.testing.allocator) catch |err| return handleMissingDevice(err);
     defer ctx.deinit();
     const LS = test_operands.LayoutSpec;
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const s = m.mlx_default_gpu_stream_new();
     defer _ = m.mlx_stream_free(s);
     const empty_opt = m.mlx_array_new();
@@ -1973,8 +1974,8 @@ fn f32BitsToBf16Bits(bits: u32) u16 {
     return qs.f32ToBf16(@bitCast(bits));
 }
 
-fn evalAndReadU32(arr: qs.mlx.mlx_array, n: usize) ![]u32 {
-    const m = qs.mlx;
+fn evalAndReadU32(arr: quickmlx.mlx.mlx_array, n: usize) ![]u32 {
+    const m = quickmlx.mlx;
     const s = m.mlx_default_gpu_stream_new();
     defer _ = m.mlx_stream_free(s);
     var dense = m.mlx_array_new();
@@ -1987,8 +1988,8 @@ fn evalAndReadU32(arr: qs.mlx.mlx_array, n: usize) ![]u32 {
     return out;
 }
 
-fn evalAndReadU16(arr: qs.mlx.mlx_array, n: usize, is_bf16: bool) ![]u16 {
-    const m = qs.mlx;
+fn evalAndReadU16(arr: quickmlx.mlx.mlx_array, n: usize, is_bf16: bool) ![]u16 {
+    const m = quickmlx.mlx;
     try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(arr));
     const raw: ?*const anyopaque = if (is_bf16) @ptrCast(m.mlx_array_data_bfloat16(arr)) else @ptrCast(m.mlx_array_data_float16(arr));
     const ptr: [*]const u16 = @ptrCast(@alignCast(raw orelse return error.NullData));
@@ -1998,7 +1999,7 @@ fn evalAndReadU16(arr: qs.mlx.mlx_array, n: usize, is_bf16: bool) ![]u16 {
 }
 
 test "gpu: #1190 PR A float ordering exact (cummax, reduce max/min, binary max/min, clip on NaN, +-0, +-inf)" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const s = m.mlx_default_gpu_stream_new();
     defer _ = m.mlx_stream_free(s);
     const ctx = try m.getContext();
@@ -2481,7 +2482,7 @@ fn mlx1209NdF32(seed: u64, i: usize) f32 {
 }
 
 test "gpu: #1209 #1235 #1362 stock MLX reduce (bf16 + f32, col/row/all, sum + mean) 0-ULP bit-exact vs Stock MLX 0.33.0" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const s = m.mlx_default_gpu_stream_new();
     defer _ = m.mlx_stream_free(s);
     const ctx = m.getContext() catch |err| return handleMissingDevice(err);
@@ -2764,7 +2765,7 @@ test "gpu: #1209 #1235 #1362 stock MLX reduce (bf16 + f32, col/row/all, sum + me
 }
 
 test "gpu: reduce follow-up bool all/any (1pass/2pass/col_2pass) and argmax (1pass/2pass 248320/ties/strided)" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const s = m.mlx_default_gpu_stream_new();
     defer _ = m.mlx_stream_free(s);
     const mlx_ctx = m.getContext() catch |err| return handleMissingDevice(err);
@@ -3109,8 +3110,8 @@ test "gpu: #667 ops_norm_reduce softmaxAxis mlx looped fallback at 512-thread li
     }
 }
 
-fn evalAndReadIdxU32(arr: qs.mlx.mlx_array, n: usize) ![]u32 {
-    const m = qs.mlx;
+fn evalAndReadIdxU32(arr: quickmlx.mlx.mlx_array, n: usize) ![]u32 {
+    const m = quickmlx.mlx;
     try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(arr));
     const ptr = m.mlx_array_data_uint32(arr) orelse return error.NullData;
     const out = try std.testing.allocator.alloc(u32, n);
@@ -3119,7 +3120,7 @@ fn evalAndReadIdxU32(arr: qs.mlx.mlx_array, n: usize) ![]u32 {
 }
 
 test "gpu: #1190 PR B / #922 K01-K06 argmax, greedyArgmax, argsort/sort/topk, and categorical exact on NaN, +-0, subnormals, +-inf" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const s = m.mlx_default_gpu_stream_new();
     defer _ = m.mlx_stream_free(s);
     const mlx_ctx = try m.getContext();
@@ -3510,7 +3511,7 @@ test "gpu: #1190 PR B / #922 K01-K06 argmax, greedyArgmax, argsort/sort/topk, an
 }
 
 test "gpu: #1190 PR C softmax NaN and +-inf exact (ops.softmaxAxis small/tree and mlx_softmax_axis axis=0, f32/bf16/f16)" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const ctx = try m.getContext();
     const LS = test_operands.LayoutSpec;
 
@@ -3817,7 +3818,7 @@ test "gpu: #1666 a reduce with more than 2^32 threads on one axis is refused, no
 
 test "gpu: #1356 f16 mlx_fast_rope zero-cast single-dispatch (stock MLX rope.metal)" {
     if (comptime @import("builtin").os.tag != .macos) return error.SkipZigTest;
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const s = m.mlx_default_gpu_stream_new();
     defer _ = m.mlx_stream_free(s);
 
@@ -3885,7 +3886,7 @@ test "gpu: #1356 f16 mlx_fast_rope zero-cast single-dispatch (stock MLX rope.met
 
 test "gpu: #1356 f16 mlx_fast_rms_norm and mlx_fast_layer_norm zero-cast single-dispatch (stock MLX rms_norm.metal + layer_norm.metal)" {
     if (comptime @import("builtin").os.tag != .macos) return error.SkipZigTest;
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const s = m.mlx_default_gpu_stream_new();
     defer _ = m.mlx_stream_free(s);
 

@@ -3,13 +3,14 @@
 
 const std = @import("std");
 const qs = @import("quicksilver");
+const quickmlx = @import("quickmlx");
 const test_operands = @import("qs_test_operands");
 const fsopen = @import("fsopen");
 const quickweights = @import("quickweights");
 const common = @import("common.zig");
 
 test "gpu: drop-in quicksilver.mlx ABI + ext.Arena + ext.ReplayGraph auto-capture" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const ext = qs.ext;
 
     const s = m.mlx_default_gpu_stream_new();
@@ -125,7 +126,7 @@ test "gpu: drop-in quicksilver.mlx ABI + ext.Arena + ext.ReplayGraph auto-captur
 
 /// Runs `call` and checks that it fails closed: rc `MLX_ERR` (1) and a recorded diagnostic.
 fn expectQuantRefused(err_buf: []u8, call: anytype, args: anytype) !void {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     _ = m.takeError(err_buf);
     try std.testing.expectEqual(m.MLX_ERR, @call(.auto, call, args));
     const msg = m.takeError(err_buf) orelse return error.MissingDiagnostic;
@@ -133,7 +134,7 @@ fn expectQuantRefused(err_buf: []u8, call: anytype, args: anytype) !void {
 }
 
 test "gpu: negative refuses bool and bitwise_invert refuses floats, as stock's ops.cpp does" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const s = m.mlx_default_gpu_stream_new();
     defer _ = m.mlx_stream_free(s);
     const ctx = try m.getContext();
@@ -153,7 +154,7 @@ test "gpu: negative refuses bool and bitwise_invert refuses floats, as stock's o
 }
 
 test "gpu: concatenate's result dtype is stock's promote_types on every pair of stored dtypes" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const s = m.mlx_default_gpu_stream_new();
     defer _ = m.mlx_stream_free(s);
     const ctx = try m.getContext();
@@ -178,7 +179,7 @@ test "gpu: concatenate's result dtype is stock's promote_types on every pair of 
 }
 
 test "gpu: rms_norm returns result_type(x, weight), as stock's fast.cpp does" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const s = m.mlx_default_gpu_stream_new();
     defer _ = m.mlx_stream_free(s);
     const ctx = try m.getContext();
@@ -195,7 +196,7 @@ test "gpu: rms_norm returns result_type(x, weight), as stock's fast.cpp does" {
 }
 
 test "gpu: binary ops' result dtype is stock's rule on every pair of stored dtypes" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const s = m.mlx_default_gpu_stream_new();
     defer _ = m.mlx_stream_free(s);
     const ctx = try m.getContext();
@@ -274,7 +275,7 @@ test "gpu: binary ops' result dtype is stock's rule on every pair of stored dtyp
 }
 
 test "gpu: #579 quantized_matmul refuses x whose last dim is not w.shape[-1] * 32 / bits" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const s = m.mlx_default_gpu_stream_new();
     defer _ = m.mlx_stream_free(s);
     const ctx = try m.getContext();
@@ -308,7 +309,7 @@ test "gpu: #579 quantized_matmul refuses x whose last dim is not w.shape[-1] * 3
 }
 
 test "gpu: #579 quantized_matmul 2/4/8-bit known answers on the gs64 fast path and the generic path" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const s = m.mlx_default_gpu_stream_new();
     defer _ = m.mlx_stream_free(s);
     const ctx = try m.getContext();
@@ -385,7 +386,7 @@ test "gpu: #579 quantized_matmul 2/4/8-bit known answers on the gs64 fast path a
 }
 
 test "gpu: mlx_async_eval coalescing preserves exact host readback flush semantics" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const s = m.mlx_default_gpu_stream_new();
     defer _ = m.mlx_stream_free(s);
     const ctx = try m.getContext();
@@ -425,7 +426,7 @@ test "gpu: mlx_eval returns after its arrays are computed, as stock MLX eval doe
     // Stock MLX `eval` blocks until its outputs are computed; `async_eval` does not. Before this
     // test, `mlx_eval` only committed the command buffer and returned, the same as `mlx_async_eval`.
     // The chain below is large enough that it cannot finish between the commit and the return.
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const s = m.mlx_default_gpu_stream_new();
     defer _ = m.mlx_stream_free(s);
     const sh = [_]c_int{ 4096, 4096 };
@@ -450,7 +451,7 @@ test "gpu: mlx_eval returns after its arrays are computed, as stock MLX eval doe
 }
 
 test "gpu: Wave 5 Lane C mlx_eval epoch-aware flush + scalar zeros/ones + vectorized fill + strided concat + full-overwrite slice_update" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const s = m.mlx_default_gpu_stream_new();
     defer _ = m.mlx_stream_free(s);
 
@@ -615,7 +616,7 @@ test "gpu: Wave 5 Lane C mlx_eval epoch-aware flush + scalar zeros/ones + vector
 }
 
 test "gpu: Wave 16 zero-copy strided mlx_reshape view + cross-boundary fallback 0-ULP exact" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const s = m.mlx_default_gpu_stream_new();
     defer _ = m.mlx_stream_free(s);
     const ctx = try m.getContext();
@@ -675,7 +676,7 @@ test "gpu: Wave 16 zero-copy strided mlx_reshape view + cross-boundary fallback 
 }
 
 test "gpu: #505 mlx_remainder int64 and uint64 floor-mod semantics" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const s = m.mlx_default_gpu_stream_new();
     defer _ = m.mlx_stream_free(s);
     const ctx = try m.getContext();
@@ -790,7 +791,7 @@ test "gpu: #505 mlx_remainder int64 and uint64 floor-mod semantics" {
 }
 
 test "gpu: #505 mlx bitwise and shift ops refuse float dtypes before dispatch" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const ext = qs.ext;
     const s = m.mlx_default_gpu_stream_new();
     defer _ = m.mlx_stream_free(s);
@@ -877,10 +878,10 @@ const GatherCase = struct {
     a_shape: []const c_int,
     lhs: ?[]const u32 = null,
     lhs_shape: []const c_int = &.{},
-    lhs_dtype: qs.mlx.mlx_dtype = .int32,
+    lhs_dtype: quickmlx.mlx.mlx_dtype = .int32,
     rhs: ?[]const u32 = null,
     rhs_shape: []const c_int = &.{},
-    rhs_dtype: qs.mlx.mlx_dtype = .int32,
+    rhs_dtype: quickmlx.mlx.mlx_dtype = .int32,
     // Flattened broadcast indices and output shape stock produces; null when stock refuses the call.
     want_lhs: ?[]const u32 = null,
     want_rhs: []const u32 = &.{},
@@ -899,13 +900,13 @@ fn gatherIndexArray(
     name: []const u8,
     vals: ?[]const u32,
     shape: []const c_int,
-    dt: qs.mlx.mlx_dtype,
-) !?qs.mlx.mlx_array {
+    dt: quickmlx.mlx.mlx_dtype,
+) !?quickmlx.mlx.mlx_array {
     const v = vals orelse return null;
     var i_shape: [8]i32 = undefined;
     for (shape, 0..) |dim, idx| i_shape[idx] = @intCast(dim);
     const sh = i_shape[0..shape.len];
-    const qs_dt = try qs.mlx.toQsDType(dt);
+    const qs_dt = try quickmlx.mlx.toQsDType(dt);
     const op = switch (dt) {
         .bool_ => blk: {
             var tmp: [16]bool = undefined;
@@ -959,7 +960,7 @@ fn gatherIndexArray(
 }
 
 test "gpu: mlx gather_mm and gather_qmm broadcast lhs and rhs indices as stock does" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const s = m.mlx_default_gpu_stream_new();
     defer _ = m.mlx_stream_free(s);
     const ctx = try m.getContext();
@@ -1114,7 +1115,7 @@ test "gpu: mlx gather_mm and gather_qmm broadcast lhs and rhs indices as stock d
 }
 
 test "gpu: #1484 clip and random apply or refuse a float64 operand, never drop it" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const cpu = m.mlx_default_cpu_stream_new();
     const gpu = m.mlx_default_gpu_stream_new();
     const f = test_operands.mlxValues(&.{ 1, 0.25 }, &.{2}, .float32);
@@ -1144,7 +1145,7 @@ test "gpu: #1484 clip and random apply or refuse a float64 operand, never drop i
 }
 
 test "gpu: #1484 quantized calls refuse a float64 biases or global_scale instead of ignoring it" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const ok = std.testing.expectEqual;
     const gpu = m.mlx_default_gpu_stream_new();
     const cpu = m.mlx_default_cpu_stream_new();
@@ -1184,7 +1185,7 @@ test "gpu: #1484 quantized calls refuse a float64 biases or global_scale instead
 }
 
 test "gpu: #1484 a shapeless compiled function returns constants of the shape it is called with" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const ok = std.testing.expectEqual;
     var stream = m.mlx_default_gpu_stream_new();
     // Outputs: zeros_like(x), and x + ones_like(x).
@@ -1232,7 +1233,7 @@ test "gpu: #1484 a shapeless compiled function returns constants of the shape it
 }
 
 test "gpu: #1484 a view at an unaligned byte offset, bf16 prod on the CPU stream, and complex64 text match stock" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const ok = std.testing.expectEqual;
     const gpu = m.mlx_default_gpu_stream_new();
     const cpu = m.mlx_default_cpu_stream_new();
@@ -1322,7 +1323,7 @@ test "gpu: #1484 a view at an unaligned byte offset, bf16 prod on the CPU stream
 }
 
 test "gpu: #1484 a slice update writes in place into an array made lazily, unless something else holds it" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const ok = std.testing.expectEqual;
     const s = m.mlx_default_gpu_stream_new();
     const ones = test_operands.mlxValues(&.{ 7, 7, 7, 7 }, &.{ 1, 4 }, .float32);
@@ -1365,7 +1366,7 @@ test "gpu: #1484 a slice update writes in place into an array made lazily, unles
 }
 
 test "gpu: #1484 slice updates of a held array make one copy at the eval, or none when the holder is gone" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const ok = std.testing.expectEqual;
     const s = m.mlx_default_gpu_stream_new();
     const sh = [_]c_int{ 1024, 1024 };
@@ -1409,7 +1410,7 @@ test "gpu: #1484 slice updates of a held array make one copy at the eval, or non
 }
 
 test "gpu: #1484 joining loaded weights keeps an exact buffer when one of them is small" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const ok = std.testing.expectEqual;
     const s = m.mlx_default_gpu_stream_new();
     const alloc = std.testing.allocator;
@@ -1449,7 +1450,7 @@ test "gpu: #1484 joining loaded weights keeps an exact buffer when one of them i
 }
 
 test "gpu: #1484 an operation with nothing to do returns its input, float64 on a GPU stream included" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const ok = std.testing.expectEqual;
     const s = m.mlx_default_gpu_stream_new();
     const vals = [_]f64{ 1, 2, 3, 4, 5, 6 };
@@ -1492,7 +1493,7 @@ test "gpu: #1484 an operation with nothing to do returns its input, float64 on a
 }
 
 test "gpu: #1484 einsum contracts through a scalar intermediate" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const ok = std.testing.expectEqual;
     const s = m.mlx_default_gpu_stream_new();
     const two = test_operands.mlxValues(&.{2}, &.{}, .float32);
@@ -1519,7 +1520,7 @@ test "gpu: #1484 einsum contracts through a scalar intermediate" {
 }
 
 test "gpu: #1468 gather_mm takes 1-D operands and drops the dimension it adds" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const ok = std.testing.expectEqual;
     const s = m.mlx_default_gpu_stream_new();
     defer _ = m.mlx_stream_free(s);
@@ -1554,7 +1555,7 @@ test "gpu: #1468 gather_mm takes 1-D operands and drops the dimension it adds" {
 }
 
 test "gpu: #579 gather_mm and quantized_matmul compute in stock's result dtype, not bf16" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const s = m.mlx_default_gpu_stream_new();
     defer _ = m.mlx_stream_free(s);
     const ctx = try m.getContext();
@@ -1742,16 +1743,16 @@ test "gpu: #579 gather_mm and quantized_matmul compute in stock's result dtype, 
 // precompiled hot-set zero-JIT + counted JIT-tail verification)
 // ============================================================================
 
-fn elemSlice4aExpectShape(arr: qs.mlx.mlx_array, expected: []const c_int) !void {
-    const m = qs.mlx;
+fn elemSlice4aExpectShape(arr: quickmlx.mlx.mlx_array, expected: []const c_int) !void {
+    const m = quickmlx.mlx;
     try std.testing.expectEqual(expected.len, m.mlx_array_ndim(arr));
     for (expected, 0..) |dim, d| {
         try std.testing.expectEqual(dim, m.mlx_array_dim(arr, @intCast(d)));
     }
 }
 
-fn elemSlice4aEvalAndRead(comptime T: type, arr: qs.mlx.mlx_array, n: usize) ![]const T {
-    const m = qs.mlx;
+fn elemSlice4aEvalAndRead(comptime T: type, arr: quickmlx.mlx.mlx_array, n: usize) ![]const T {
+    const m = quickmlx.mlx;
     try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(arr));
     try std.testing.expectEqual(n, m.mlx_array_size(arr));
     const ptr: ?[*]const T = switch (T) {
@@ -1774,7 +1775,7 @@ fn elemSlice4aRefIdxI32(raw: i32, axis_len: usize) usize {
 }
 
 test "gpu: #1369 stock take_axis (u8, u16, u32, u64) i32 neg-wrap + u32 exact with zero JIT" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const s = m.mlx_default_gpu_stream_new();
     defer _ = m.mlx_stream_free(s);
     const ctx = try m.getContext();
@@ -1846,7 +1847,7 @@ test "gpu: #1369 stock take_axis (u8, u16, u32, u64) i32 neg-wrap + u32 exact wi
 }
 
 test "gpu: #1369 stock take_along_axis (u8, u16, u32, u64) i32 neg-wrap + u32 exact with zero JIT" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const s = m.mlx_default_gpu_stream_new();
     defer _ = m.mlx_stream_free(s);
     const ctx = try m.getContext();
@@ -1934,7 +1935,7 @@ test "gpu: #1369 stock take_along_axis (u8, u16, u32, u64) i32 neg-wrap + u32 ex
 }
 
 test "gpu: #1369 stock put_along_axis (u8, u16, u32) unique-per-lane + scalar + neg-wrap exact" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const s = m.mlx_default_gpu_stream_new();
     defer _ = m.mlx_stream_free(s);
     const ctx = try m.getContext();
@@ -2039,7 +2040,7 @@ test "gpu: #1369 stock put_along_axis (u8, u16, u32) unique-per-lane + scalar + 
 }
 
 test "gpu: #1369 stock scatter_add_axis (f32, bf16, i32) + scatter* + masked_scatter + JIT tail counter" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const s = m.mlx_default_gpu_stream_new();
     defer _ = m.mlx_stream_free(s);
     const ctx = try m.getContext();
@@ -2189,8 +2190,8 @@ test "gpu: #1369 stock scatter_add_axis (f32, bf16, i32) + scatter* + masked_sca
 //  qs_dequantize_affine_{bf16,f16}) and the random ops
 // ============================================================================
 
-fn elemSlice4bEvalAndReadF16(arr: qs.mlx.mlx_array, n: usize) ![]const f16 {
-    const m = qs.mlx;
+fn elemSlice4bEvalAndReadF16(arr: quickmlx.mlx.mlx_array, n: usize) ![]const f16 {
+    const m = quickmlx.mlx;
     try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(arr));
     try std.testing.expectEqual(n, m.mlx_array_size(arr));
     const ptr = m.mlx_array_data_float16(arr);
@@ -2198,8 +2199,8 @@ fn elemSlice4bEvalAndReadF16(arr: qs.mlx.mlx_array, n: usize) ![]const f16 {
     return ptr.?[0..n];
 }
 
-fn elemSlice4bEvalAndReadBf16(arr: qs.mlx.mlx_array, n: usize) ![]const u16 {
-    const m = qs.mlx;
+fn elemSlice4bEvalAndReadBf16(arr: quickmlx.mlx.mlx_array, n: usize) ![]const u16 {
+    const m = quickmlx.mlx;
     try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(arr));
     try std.testing.expectEqual(n, m.mlx_array_size(arr));
     const ptr = m.mlx_array_data_bfloat16(arr);
@@ -2232,7 +2233,7 @@ fn elemSlice4bThreefryUnit(k0: u32, k1: u32, index: u32, count: u32) f32 {
 }
 
 test "gpu: #667 qs_elem_slice4b bitonic large argsort (init, local_block, step_global, extract) f32/bf16/f16/i32/u32 exact" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const s = m.mlx_default_gpu_stream_new();
     defer _ = m.mlx_stream_free(s);
     const ctx = try m.getContext();
@@ -2419,7 +2420,7 @@ test "gpu: #667 qs_elem_slice4b bitonic large argsort (init, local_block, step_g
 }
 
 test "gpu: #667 qs_elem_slice4b affine quantize_f32 and dequantize_{bf16,f16} all bit-widths (2,3,4,5,6,8) exact" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const s = m.mlx_default_gpu_stream_new();
     defer _ = m.mlx_stream_free(s);
     const ctx = try m.getContext();
@@ -2662,7 +2663,7 @@ test "gpu: #667 qs_elem_slice4b affine quantize_f32 and dequantize_{bf16,f16} al
 }
 
 test "gpu: #667 qs_elem_slice4b threefry_gen (bits, uniform, normal finite, randint) exact vs CPU Threefry2x32-20" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const s = m.mlx_default_gpu_stream_new();
     defer _ = m.mlx_stream_free(s);
     const ctx = try m.getContext();
@@ -2873,7 +2874,7 @@ test "gpu: #667 qs_elem_slice4b threefry_gen (bits, uniform, normal finite, rand
 }
 
 test "gpu: #1187 random uniform bf16/f16 all forms exact vs stock MLX 0.33.0" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const s = m.mlx_default_gpu_stream_new();
     defer _ = m.mlx_stream_free(s);
     const ctx = try m.getContext();
@@ -2966,7 +2967,7 @@ test "gpu: #667 qs_elem_slice4b threefry_gen normal (mlx_random_normal) exact vs
         );
     }
 
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const s = m.mlx_default_gpu_stream_new();
     defer _ = m.mlx_stream_free(s);
 
@@ -3145,7 +3146,7 @@ test "gpu: #667 qs_elem_slice4b threefry_gen normal (mlx_random_normal) exact vs
 }
 
 test "gpu: #667 qs_elem_slice4b random_categorical (f32 + bf16, axis_len > 256 + 3D stride) exact vs CPU Gumbel-max" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const s = m.mlx_default_gpu_stream_new();
     defer _ = m.mlx_stream_free(s);
     const ctx = try m.getContext();
@@ -3241,7 +3242,7 @@ test "gpu: #667 qs_elem_slice4b random_categorical (f32 + bf16, axis_len > 256 +
 }
 
 test "gpu: mlx_clear_cache in the middle of work leaves at most its floor cached, and after a synchronize nothing" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const gs = m.gpuStream();
     defer m.shutdown();
     const cached = struct {
@@ -3299,7 +3300,7 @@ test "gpu: mlx_clear_cache in the middle of work leaves at most its floor cached
 }
 
 test "gpu: calls after a mlx_clear_cache keep their arrays, results and later clears" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const gs = m.gpuStream();
     defer m.shutdown();
     const ctx = try m.getContext();
@@ -3337,7 +3338,7 @@ test "gpu: calls after a mlx_clear_cache keep their arrays, results and later cl
 }
 
 test "gpu: Option 0 host-writable staging (mlx_empty + mlx_array_data_raw parallel scatter, warm reuse, R1 active memory)" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const gs = m.gpuStream();
     defer m.shutdown();
     const ctx = try m.getContext();
@@ -3415,15 +3416,15 @@ test "gpu: Option 0 host-writable staging (mlx_empty + mlx_array_data_raw parall
     try case.finish();
 }
 
-fn expectLayout(arr: qs.mlx.mlx_array, shape: []const c_int, strides: []const usize) !void {
-    const m = qs.mlx;
+fn expectLayout(arr: quickmlx.mlx.mlx_array, shape: []const c_int, strides: []const usize) !void {
+    const m = quickmlx.mlx;
     try std.testing.expectEqual(shape.len, m.mlx_array_ndim(arr));
     try std.testing.expectEqualSlices(c_int, shape, m.mlx_array_shape(arr)[0..shape.len]);
     try std.testing.expectEqualSlices(usize, strides, m.mlx_array_strides(arr)[0..strides.len]);
 }
 
 test "gpu: expand_dims_axes and squeeze_axes refuse what stock refuses and give stock's view strides" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const s = m.mlx_default_gpu_stream_new();
     defer _ = m.mlx_stream_free(s);
     const ctx = try m.getContext();
@@ -3470,13 +3471,13 @@ test "gpu: expand_dims_axes and squeeze_axes refuse what stock refuses and give 
 // cleared first, so a bare -1 leaves no message and fails this check.
 fn expectReported(call: anytype, args: anytype) !void {
     var buf: [512]u8 = undefined;
-    _ = qs.mlx.takeError(&buf);
+    _ = quickmlx.mlx.takeError(&buf);
     try std.testing.expect(@call(.auto, call, args) != 0);
-    try std.testing.expect(qs.mlx.takeError(&buf) != null);
+    try std.testing.expect(quickmlx.mlx.takeError(&buf) != null);
 }
 
 test "gpu: broadcast_arrays refuses shapes that do not broadcast and gives stock's view strides" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const s = m.mlx_default_gpu_stream_new();
     defer _ = m.mlx_stream_free(s);
     const ctx = try m.getContext();
@@ -3544,7 +3545,7 @@ test "gpu: broadcast_arrays refuses shapes that do not broadcast and gives stock
 }
 
 test "gpu: mlx_array_tostring prints as stock's formatter does and refuses an empty handle" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const ctx = try m.getContext();
     var case = try test_operands.Case.init(ctx, std.testing.allocator, .{ .seed = 0x5d9a_4b09 });
     defer case.deinit();
@@ -3595,7 +3596,7 @@ test "gpu: mlx_array_tostring prints as stock's formatter does and refuses an em
 }
 
 test "gpu: mlx_set_default_stream sets the default stream of the stream's device" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const cpu_dev = m.mlx_device_new_type(.cpu, 0);
     const gpu_dev = m.mlx_device_new_type(.gpu, 0);
     const cpu = m.mlx_default_cpu_stream_new();
@@ -3616,7 +3617,7 @@ test "gpu: mlx_set_default_stream sets the default stream of the stream's device
 }
 
 test "gpu: #1468 a new stream and each thread's default stream have their own identity" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const ok = std.testing.expectEqual;
     const dev = m.mlx_device_new_type(.gpu, 0);
     const main_default = m.mlx_default_gpu_stream_new();
@@ -3665,7 +3666,7 @@ test "gpu: #1468 a new stream and each thread's default stream have their own id
 }
 
 test "gpu: #1514 KV caches get page-exact buffers through start, growth, leave, and pad; other arrays stay in the pool" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const s = m.gpuStream();
     const ok = std.testing.expectEqual;
     const page = 16 * 1024;
@@ -3802,7 +3803,7 @@ test "gpu: #1514 KV caches get page-exact buffers through start, growth, leave, 
 }
 
 test "gpu: #1514 a compiled function starts and grows a KV cache in page-exact buffers, a captured zero array included" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const ok = std.testing.expectEqual;
     const s = m.gpuStream();
     const chunk = [_]c_int{ 1, 8, 2048, 128 };
@@ -3874,7 +3875,7 @@ test "gpu: #1514 a compiled function starts and grows a KV cache in page-exact b
 }
 
 test "gpu: #1514 exact owner (1) empty slice update keeps KV array exact" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const s = m.gpuStream();
     const ok = std.testing.expectEqual;
     const shape = [_]c_int{ 1, 8, 1024, 128 }; // 2 MiB in f16 (>= 1 MiB)
@@ -3908,7 +3909,7 @@ test "gpu: #1514 exact owner (1) empty slice update keeps KV array exact" {
 }
 
 test "gpu: #1514 exact owner (2) slice_update add/max/min/prod and dynamic keep KV array exact" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const s = m.gpuStream();
     const ok = std.testing.expectEqual;
     const shape = [_]c_int{ 1, 8, 1024, 128 }; // 2 MiB in f16 (>= 1 MiB)
@@ -3968,7 +3969,7 @@ test "gpu: #1514 exact owner (2) slice_update add/max/min/prod and dynamic keep 
 }
 
 test "gpu: #1514 exact owner (3) mixed-dtype concatenate keeps KV array exact" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const s = m.gpuStream();
     const ok = std.testing.expectEqual;
     var kv = m.mlx_array_new();
@@ -3995,7 +3996,7 @@ test "gpu: #1514 exact owner (3) mixed-dtype concatenate keeps KV array exact" {
 }
 
 test "gpu: #1514 exact owner (4) concatenate of >256 inputs keeps KV array exact" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const s = m.gpuStream();
     const ok = std.testing.expectEqual;
     var kv = m.mlx_array_new();
@@ -4026,7 +4027,7 @@ test "gpu: #1514 exact owner (4) concatenate of >256 inputs keeps KV array exact
 }
 
 test "gpu: #1514 exact owner (5) pad with large non-scalar pad_value does not leak exactness to temp cast" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const s = m.gpuStream();
     const ok = std.testing.expectEqual;
     var kv = m.mlx_array_new();
@@ -4053,7 +4054,7 @@ test "gpu: #1514 exact owner (5) pad with large non-scalar pad_value does not le
 }
 
 test "gpu: #1514 an operation that writes a whole KV cache again gives it an exact buffer, custom kernels too" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const s = m.gpuStream();
     const ok = std.testing.expectEqual;
     // 1.06 MiB, for which the pool takes 1.5 MiB.
@@ -4120,7 +4121,7 @@ test "gpu: #1514 an operation that writes a whole KV cache again gives it an exa
 
 // Stock refuses this at the eval ("There is no Stream(gpu, N) in current thread."). Our streams accept every thread.
 test "gpu: #1484 two threads that work on one stream at once both get right values" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const Worker = struct {
         fn run(s: m.mlx_stream, seed: f32, right: *usize) void {
             for (0..200) |i| {
@@ -4154,7 +4155,7 @@ test "gpu: #1484 two threads that work on one stream at once both get right valu
 }
 
 test "gpu: mlx_save_safetensors + mlx_map_string_to_string roundtrip, key sort, padding, overwrite, and empty/zero-byte refusal" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     {
         var clear_eb: [256]u8 = undefined;
         _ = m.takeError(&clear_eb);
@@ -4298,7 +4299,7 @@ test "gpu: mlx_save_safetensors + mlx_map_string_to_string roundtrip, key sort, 
 }
 
 test "gpu: #397 mlx_fast_* optional array shape and bounds validation" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const s = m.mlx_default_gpu_stream_new();
     defer _ = m.mlx_stream_free(s);
     const ctx = try m.getContext();
@@ -4534,7 +4535,7 @@ test "gpu: #397 mlx_fast_* optional array shape and bounds validation" {
 }
 
 test "gpu: every gather_qmm path of MLX 0.33.0 gives the exact answer, with and without NAX" {
-    const g = qs.mlx.stock_gather_qmm;
+    const g = quickmlx.mlx.stock_gather_qmm;
     const a = std.testing.allocator;
     var ctx = try qs.Context.init(a);
     defer ctx.deinit();
@@ -4718,22 +4719,22 @@ fn writeNpy(tmp: anytype, name: []const u8, version: u8, dict: []const u8, data:
 }
 
 /// The row-major bytes of `arr` (contiguous copy into `dense`, evaluated).
-fn denseBytes(arr: qs.mlx.mlx_array, dense: *qs.mlx.mlx_array) ![]const u8 {
-    const m = qs.mlx;
+fn denseBytes(arr: quickmlx.mlx.mlx_array, dense: *quickmlx.mlx.mlx_array) ![]const u8 {
+    const m = quickmlx.mlx;
     try std.testing.expectEqual(@as(c_int, 0), m.mlx_contiguous(dense, arr, false, m.gpuStream()));
     try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(dense.*));
     const p = m.mlx_array_data_uint8(dense.*) orelse return error.NoData;
     return p[0..m.mlx_array_nbytes(dense.*)];
 }
 
-fn expectDims(arr: qs.mlx.mlx_array, dims: []const c_int) !void {
-    const m = qs.mlx;
+fn expectDims(arr: quickmlx.mlx.mlx_array, dims: []const c_int) !void {
+    const m = quickmlx.mlx;
     try std.testing.expectEqual(dims.len, m.mlx_array_ndim(arr));
     for (dims, 0..) |d, i| try std.testing.expectEqual(d, m.mlx_array_dim(arr, @intCast(i)));
 }
 
 test "gpu: mlx_load_safetensors refusals and map set semantics" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     defer m.shutdown();
     const alloc = std.testing.allocator;
     const s = m.gpuStream();
@@ -4834,7 +4835,7 @@ test "gpu: mlx_load_safetensors refusals and map set semantics" {
 }
 
 test "gpu: mlx_load npy refusals with byte swap and fortran order" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     defer m.shutdown();
     const alloc = std.testing.allocator;
     const s = m.gpuStream();
@@ -4845,7 +4846,7 @@ test "gpu: mlx_load npy refusals with byte swap and fortran order" {
     var dense = m.mlx_array_new();
     defer _ = m.mlx_array_free(dense);
 
-    const Good = struct { name: []const u8, version: u8 = 1, dict: []const u8, data: []const u8, dtype: qs.mlx.mlx_dtype, dims: []const c_int, want: []const u8 };
+    const Good = struct { name: []const u8, version: u8 = 1, dict: []const u8, data: []const u8, dtype: quickmlx.mlx.mlx_dtype, dims: []const c_int, want: []const u8 };
     // '>' data is stored big-endian and swapped to native; fortran_order reads column-major data.
     const be_i32 = [_]u8{ 0, 0, 0, 1, 0xff, 0xff, 0xff, 0xfe, 1, 2, 3, 4 };
     const le_i32 = std.mem.sliceAsBytes(&[_]i32{ 1, -2, 0x01020304 });
@@ -4912,7 +4913,7 @@ test "gpu: mlx_load npy refusals with byte swap and fortran order" {
 }
 
 test "gpu: mlx_moveaxis refusals and transpose view" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     defer m.shutdown();
     const s = m.gpuStream();
     const ctx = try m.getContext();
@@ -4961,7 +4962,7 @@ test "gpu: mlx_moveaxis refusals and transpose view" {
 }
 
 test "gpu: map iterators return 0 per entry and 2 at the end" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     defer m.shutdown();
     const ctx = try m.getContext();
     var case = try test_operands.Case.init(ctx, std.testing.allocator, .{ .seed = 0x9160_0005 });
@@ -5047,7 +5048,7 @@ test "gpu: map iterators return 0 per entry and 2 at the end" {
 }
 
 test "gpu: #1422 lazy parallel-pread file load across all byte-touching paths, errors, and save-over-same-path" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     defer m.shutdown();
     const alloc = std.testing.allocator;
     const s = m.gpuStream();
@@ -5682,18 +5683,18 @@ fn writeMappedW(tmp: anytype, name: []const u8, w_vals: *const [4]f32) !void {
 }
 
 /// Checks that two f32[4] arrays hold the same bits.
-fn expectSameBits4(want: qs.mlx.mlx_array, got: qs.mlx.mlx_array) !void {
-    const m = qs.mlx;
+fn expectSameBits4(want: quickmlx.mlx.mlx_array, got: quickmlx.mlx.mlx_array) !void {
+    const m = quickmlx.mlx;
     const a = m.mlx_array_data_float32(want) orelse return error.NoData;
     const b = m.mlx_array_data_float32(got) orelse return error.NoData;
     try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(a[0..4]), std.mem.sliceAsBytes(b[0..4]));
 }
 
 /// out = w * x + 1, where `w` and the scalar 1 come from the payload.
-const AffinePayload = struct { w: qs.mlx.mlx_array, one: qs.mlx.mlx_array };
+const AffinePayload = struct { w: quickmlx.mlx.mlx_array, one: quickmlx.mlx.mlx_array };
 
-fn affineClosure(res: *qs.mlx.mlx_vector_array, input: qs.mlx.mlx_vector_array, payload: ?*anyopaque) callconv(.c) c_int {
-    const m = qs.mlx;
+fn affineClosure(res: *quickmlx.mlx.mlx_vector_array, input: quickmlx.mlx.mlx_vector_array, payload: ?*anyopaque) callconv(.c) c_int {
+    const m = quickmlx.mlx;
     const p: *const AffinePayload = @ptrCast(@alignCast(payload orelse return -1));
     const s = m.gpuStream();
     var x = m.mlx_array_new();
@@ -5713,8 +5714,8 @@ fn affineClosure(res: *qs.mlx.mlx_vector_array, input: qs.mlx.mlx_vector_array, 
 }
 
 /// Applies `cls` to `x` and returns its one output, owned by the caller.
-fn applyOne(cls: qs.mlx.mlx_closure, x: qs.mlx.mlx_array) !qs.mlx.mlx_array {
-    const m = qs.mlx;
+fn applyOne(cls: quickmlx.mlx.mlx_closure, x: quickmlx.mlx.mlx_array) !quickmlx.mlx.mlx_array {
+    const m = quickmlx.mlx;
     const ins = m.mlx_vector_array_new_value(x);
     defer _ = m.mlx_vector_array_free(ins);
     var outs = m.mlx_vector_array_new();
@@ -5727,7 +5728,7 @@ fn applyOne(cls: qs.mlx.mlx_closure, x: qs.mlx.mlx_array) !qs.mlx.mlx_array {
 }
 
 test "gpu: compiled calls and graph replays that only read a loaded array match the uncompiled call bit for bit" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     defer m.shutdown();
     const alloc = std.testing.allocator;
     const s = m.gpuStream();
@@ -5839,7 +5840,7 @@ test "gpu: compiled calls and graph replays that only read a loaded array match 
 }
 
 test "gpu: #1666 a replay of a norm or softmax that runs in two slices matches the direct call" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     defer m.shutdown();
     const s = m.gpuStream();
     // One element per row takes 32 threads, and one launch takes 2^27 - 16 rows of those.
@@ -5907,7 +5908,7 @@ test "gpu: #1666 a replay of a norm or softmax that runs in two slices matches t
 }
 
 test "gpu: zero-byte tensors saved by mlx_save_safetensors load back with their shapes" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     defer m.shutdown();
     const alloc = std.testing.allocator;
     const s = m.gpuStream();
@@ -5955,7 +5956,7 @@ test "gpu: zero-byte tensors saved by mlx_save_safetensors load back with their 
 }
 
 test "gpu: mlx_load_safetensors refuses a header with a duplicate key" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     defer m.shutdown();
     const alloc = std.testing.allocator;
     const s = m.gpuStream();
@@ -6000,7 +6001,7 @@ test "gpu: mlx_load_safetensors refuses a header with a duplicate key" {
 }
 
 test "gpu: #1059 PR B lazy init ops allocate zero active memory until read and preserve exact bits" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const gs = m.gpuStream();
     defer m.shutdown();
 
@@ -6422,7 +6423,7 @@ test "gpu: #1059 PR B lazy init ops allocate zero active memory until read and p
 }
 
 test "gpu: #1059 PR B slice and as_strided of a pre-materialization view after root eval" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const gs = m.gpuStream();
     defer m.shutdown();
 
@@ -6465,7 +6466,7 @@ test "gpu: #1059 PR B slice and as_strided of a pre-materialization view after r
 }
 
 test "gpu: #1059 PR B mlx_full scalar from a pre-materialization view after root eval" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const gs = m.gpuStream();
     defer m.shutdown();
 
@@ -6485,7 +6486,7 @@ test "gpu: #1059 PR B mlx_full scalar from a pre-materialization view after root
 }
 
 test "gpu: #1059 PR B mlx_pad and slice_update with a pre-materialization view after root eval" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const gs = m.gpuStream();
     defer m.shutdown();
 
@@ -6565,7 +6566,7 @@ test "gpu: #1059 PR B mlx_pad and slice_update with a pre-materialization view a
 }
 
 test "gpu: #1059 PR B lazy mlx_random_normal_broadcast and mlx_stop_gradient" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const gs = m.gpuStream();
     defer m.shutdown();
     const ctx = try m.getContext();
@@ -6633,7 +6634,7 @@ test "gpu: #1059 PR B lazy mlx_random_normal_broadcast and mlx_stop_gradient" {
 }
 
 test "#1259 mlx_gather: single dispatch for 3-index int64/narrow/strided gathers, and the mixed-index refusal" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const s = m.mlx_default_gpu_stream_new();
     const ctx = try m.getContext();
     var case = try test_operands.Case.init(ctx, std.testing.allocator, .{ .seed = 0x1259_0001 });
@@ -6686,8 +6687,8 @@ test "#1259 mlx_gather: single dispatch for 3-index int64/narrow/strided gathers
 
 /// Command buffers committed by `ops` chained `mlx_add` calls, before the synchronize that ends them.
 /// With `replay_first`, a captured graph is replayed into the first command buffer.
-fn commitsOfChainedAdds(ops: usize, dtype: qs.mlx.mlx_dtype, elems: c_int, replay_first: bool) !u64 {
-    const m = qs.mlx;
+fn commitsOfChainedAdds(ops: usize, dtype: quickmlx.mlx.mlx_dtype, elems: c_int, replay_first: bool) !u64 {
+    const m = quickmlx.mlx;
     const s = m.gpuStream();
     var x = m.mlx_array_new();
     defer _ = m.mlx_array_free(x);
@@ -6731,7 +6732,7 @@ fn commitsOfChainedAdds(ops: usize, dtype: qs.mlx.mlx_dtype, elems: c_int, repla
 }
 
 test "gpu: MLX operations commit by stock MLX's rule, and a dispatch override replaces it (#1251)" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const big_chip = switch ((try m.getContext()).dev.info.skuTier()) {
         .max, .ultra => true,
         .base, .pro => false,
@@ -6761,7 +6762,7 @@ test "gpu: MLX operations commit by stock MLX's rule, and a dispatch override re
 }
 
 test "gpu: #1313 mlx_quantize reads bf16/f16/f32 directly (exact 2/4/6/8-bit and peak memory near stock)" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const s = m.mlx_default_gpu_stream_new();
     defer _ = m.mlx_stream_free(s);
     const null_arr = m.mlx_array_new();
@@ -6976,7 +6977,7 @@ test "gpu: #1313 mlx_quantize reads bf16/f16/f32 directly (exact 2/4/6/8-bit and
 }
 
 test "gpu: #1378 mlx_slice_update / inplace / donate refuse higher-rank and non-broadcastable empty-slice updates" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const s = m.mlx_default_gpu_stream_new();
     defer _ = m.mlx_stream_free(s);
     const ctx = try m.getContext();
@@ -7051,7 +7052,7 @@ test "gpu: #1378 mlx_slice_update / inplace / donate refuse higher-rank and non-
 }
 
 test "gpu: #1351 mlx_compile fuses swiglu/silu/gelu/geglu with bit-exact parity, nested compile, and unfused counter" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     // It compares with eager calls, and a kernel that is built at the call rounds differently from separate ones.
     m.compile_kernel.setWhenMissingForTest(.separate);
     defer m.compile_kernel.setWhenMissingForTest(null);
@@ -7708,7 +7709,7 @@ test "gpu: #1351 mlx_compile fuses swiglu/silu/gelu/geglu with bit-exact parity,
 }
 
 test "mlx_slice_update_{add,prod,max}: one in-place kernel after the copy, source layout kept" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const s = m.mlx_default_gpu_stream_new();
     defer _ = m.mlx_stream_free(s);
     const B = 2;
@@ -7772,7 +7773,7 @@ test "mlx_slice_update_{add,prod,max}: one in-place kernel after the copy, sourc
 }
 
 test "gpu: #1351 PR 2 mlx_compile fuses extra nn activations, hc_act, gdn_g, and gdn_g_beta" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     // It compares with eager calls, and a kernel that is built at the call rounds differently from separate ones.
     m.compile_kernel.setWhenMissingForTest(.separate);
     defer m.compile_kernel.setWhenMissingForTest(null);
@@ -8815,7 +8816,7 @@ test "gpu: #1351 PR 2 mlx_compile fuses extra nn activations, hc_act, gdn_g, and
 }
 
 test "gpu: #1231 mlx_take_along_axis and GPU op failures record op, error, shapes, and dtypes" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const ErrCap = struct {
         calls: usize = 0,
         len: usize = 0,
@@ -9013,7 +9014,7 @@ test "gpu: #1231 mlx_take_along_axis and GPU op failures record op, error, shape
 }
 
 test "gpu: #1231 Row 1 & Row 2 refuse-then-recover across calls and within same call" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const ErrCap = struct {
         calls: usize = 0,
         len: usize = 0,
@@ -9093,7 +9094,7 @@ test "gpu: #1231 Row 1 & Row 2 refuse-then-recover across calls and within same 
 }
 
 test "gpu: MLX's own error text reaches the handler as MLX writes it" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const Cap = struct {
         calls: usize = 0,
         buf: [1024]u8 = undefined,
@@ -9138,7 +9139,7 @@ test "gpu: MLX's own error text reaches the handler as MLX writes it" {
 }
 
 test "gpu: a slice update writes one row of a broadcast, never the memory its rows share" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const s = m.gpuStream();
     const one = test_operands.mlxValues(&[_]f32{ 1, 2, 3, 4 }, &[_]c_int{ 1, 4 }, .float32);
     defer _ = m.mlx_array_free(one);
@@ -9168,7 +9169,7 @@ test "gpu: a slice update writes one row of a broadcast, never the memory its ro
 }
 
 test "gpu: complex64 reversed slice, abs and norm, and no -0.0 in L" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const s = m.gpuStream();
     const cpu = m.mlx_default_cpu_stream_new();
     const c = test_operands.mlxValues(&[_]f32{ 3, -4, 0, 1, 6, 8, -2, 0 }, &[_]c_int{4}, .complex64);
@@ -9203,7 +9204,7 @@ test "gpu: complex64 reversed slice, abs and norm, and no -0.0 in L" {
 }
 
 test "gpu: abs of 70,000 complex64 elements runs MLX's kernel" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const s = m.gpuStream();
     const vals = try std.testing.allocator.alloc(f32, 2 * 70_000);
     defer std.testing.allocator.free(vals);
@@ -9217,7 +9218,7 @@ test "gpu: abs of 70,000 complex64 elements runs MLX's kernel" {
 }
 
 test "gpu: #1351 mlx_compile fuses SwigluOAI with captured alpha/limit, edge matrix, broadcasts, and mutants" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const cf = m.compile_fuse;
     const s = m.mlx_default_gpu_stream_new();
     const ctx = try m.getContext();
@@ -9495,7 +9496,7 @@ test "gpu: #1351 mlx_compile fuses SwigluOAI with captured alpha/limit, edge mat
 }
 
 test "gpu: port-1369-part2 #6/#7/#8/#11 match MLX kernels and views" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const s = m.mlx_default_gpu_stream_new();
     defer _ = m.mlx_stream_free(s);
     const ctx = try m.getContext();
@@ -9662,7 +9663,7 @@ test "gpu: port-1369-part2 #6/#7/#8/#11 match MLX kernels and views" {
 }
 
 test "gpu: #1369 MLX_ENABLE_TF32=0 switches f32 matmul, qmm, and sdpa from NAX TF32 to full IEEE-754 f32" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     defer {
         m.setEnableTf32Override(null);
         m.shutdown();
@@ -9801,7 +9802,7 @@ test "gpu: #1369 MLX_ENABLE_TF32=0 switches f32 matmul, qmm, and sdpa from NAX T
 }
 
 test "gpu: strided gather_qmm and gather_mm pass lhs/rhs indices without copy dispatches" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const s = m.mlx_default_gpu_stream_new();
     defer _ = m.mlx_stream_free(s);
     const ctx = try m.getContext();
@@ -10024,7 +10025,7 @@ test "gpu: strided gather_qmm and gather_mm pass lhs/rhs indices without copy di
 }
 
 test "gpu: #1478 a lazy fill first materialized inside a compile trace stays off the tape" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const ok = std.testing.expectEqual;
     const s = m.mlx_default_gpu_stream_new();
     defer _ = m.mlx_stream_free(s);
@@ -10128,7 +10129,7 @@ test "gpu: #1478 a lazy fill first materialized inside a compile trace stays off
 }
 
 test "gpu: #1478 compiled astype, stop_gradient, identity, and duplicate output on sliced/transposed/broadcast/reversed inputs" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const s = m.mlx_default_gpu_stream_new();
     defer _ = m.mlx_stream_free(s);
     const ctx = try m.getContext();
@@ -10432,7 +10433,7 @@ test "gpu: #1478 compiled astype, stop_gradient, identity, and duplicate output 
 }
 
 test "gpu: mlx_fast_rope partial rotary 0.75 and 0.5 runs out-of-place and copies only tail [dims..D)" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const s = m.mlx_default_gpu_stream_new();
     defer _ = m.mlx_stream_free(s);
     const ctx = try m.getContext();
@@ -10554,7 +10555,7 @@ test "gpu: mlx_fast_rope partial rotary 0.75 and 0.5 runs out-of-place and copie
 }
 
 test "gpu: #1468 nvfp4 quantized_matmul global_scale across bf16/f16/f32, routes, and refusals" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const alloc = std.testing.allocator;
     const ctx = try m.getContext();
     const s = m.mlx_default_gpu_stream_new();
@@ -10774,7 +10775,7 @@ test "gpu: #1468 nvfp4 quantized_matmul global_scale across bf16/f16/f32, routes
 }
 
 test "gpu: #1468 complex64 vecdot, sum, and flip across GPU and CPU" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const alloc = std.testing.allocator;
     const ctx = try m.getContext();
     const gpu_s = m.mlx_default_gpu_stream_new();
@@ -10963,7 +10964,7 @@ test "gpu: #1468 complex64 vecdot, sum, and flip across GPU and CPU" {
 }
 
 test "gpu: #1468 mlx_pad reflect/symmetric and mlx_take_along_axis bool/float indices" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const alloc = std.testing.allocator;
     const ctx = try m.getContext();
     const s = m.mlx_default_gpu_stream_new();
@@ -11105,7 +11106,7 @@ test "gpu: #1468 mlx_pad reflect/symmetric and mlx_take_along_axis bool/float in
 }
 
 test "gpu: #1484 signed shiftBytes reversed views, lazy/loaded/f64 slices, and compiled non-contiguous layouts" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const s = m.mlx_default_gpu_stream_new();
     defer _ = m.mlx_stream_free(s);
     const cpu_s = m.mlx_default_cpu_stream_new();
@@ -11788,7 +11789,7 @@ test "gpu: #1484 signed shiftBytes reversed views, lazy/loaded/f64 slices, and c
 }
 
 test "gpu: #1494 compiled multi-op elementwise layout matches Stock MLX compiled_check_contiguity" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const s = m.mlx_default_gpu_stream_new();
     defer _ = m.mlx_stream_free(s);
 
@@ -11947,7 +11948,7 @@ test "gpu: #1494 compiled multi-op elementwise layout matches Stock MLX compiled
 }
 
 test "gpu: #1441 copy, compare, logical, and reduce preserve Stock MLX layout on transposed/broadcast/reversed inputs" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const s = m.gpuStream();
 
     // 1. Transposed [4, 6] from [6, 4]: mlx_copy keeps strides [1, 4], mlx_sum matches contiguous sum.
@@ -12077,7 +12078,7 @@ test "gpu: #1441 copy, compare, logical, and reduce preserve Stock MLX layout on
 }
 
 test "gpu: complex64 sign on a CPU stream divides as stock's x / simd::abs(x) does (#1484)" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const cpu = m.mlx_default_cpu_stream_new();
     defer _ = m.mlx_stream_free(cpu);
     const in = [_]f32{ 0.5, -0.25, -0.4, 0.3, 0.6, 0.2, -0.25, -0.5, 1.25, -0.75, -0.75, 0.5, 0.0, 0.0 };
@@ -12097,7 +12098,7 @@ test "gpu: complex64 sign on a CPU stream divides as stock's x / simd::abs(x) do
 }
 
 test "gpu: an operation with nothing to do gives its input, with the input's strides (#1484)" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const gpu = m.gpuStream();
     const cpu = m.mlx_default_cpu_stream_new();
     defer _ = m.mlx_stream_free(cpu);
@@ -12189,7 +12190,7 @@ test "gpu: an operation with nothing to do gives its input, with the input's str
 }
 
 test "gpu: #1441 where keeps a transposed layout; slice_update over the whole array is the update itself (ops.cpp:910-913)" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const s = m.gpuStream();
 
     var raw_vals: [24]f32 = undefined;
@@ -12333,7 +12334,7 @@ test "gpu: #1441 where keeps a transposed layout; slice_update over the whole ar
 }
 
 test "gpu: #1369 part3 Class A compiled same-dtype astype/stop_gradient on lazy inputs and empty views" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const s = m.gpuStream();
 
     const Helpers = struct {
@@ -12433,7 +12434,7 @@ test "gpu: #1369 part3 Class A compiled same-dtype astype/stop_gradient on lazy 
 }
 
 test "gpu: #1369 part3 Class B3 take_along_axis and put_along_axis zero-dim broadcast" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const s = m.gpuStream();
 
     var a_zero = m.mlx_array_new();
@@ -12475,7 +12476,7 @@ test "gpu: #1369 part3 Class B3 take_along_axis and put_along_axis zero-dim broa
 }
 
 test "gpu: #1484 batched qvm_splitk quantized_matmul sums each batch entry on its own" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const s = m.gpuStream();
     const alloc = std.testing.allocator;
     const gs = m.mlx_optional_int.some(64);
@@ -12523,7 +12524,7 @@ test "gpu: #1484 batched qvm_splitk quantized_matmul sums each batch entry on it
 }
 
 test "gpu: #1369 part3 Class B2 quantized_matmul N-D batch broadcast and 1-bit affine" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const s = m.gpuStream();
 
     // 1. 1-bit affine quantize + dequantize + quantized_matmul (`float16[1,128] x uint32[32,4]`)
@@ -12744,7 +12745,7 @@ test "gpu: #1369 part3 Class B2 quantized_matmul N-D batch broadcast and 1-bit a
     }
 }
 test "gpu: #1468 class C mlx_compile binds lazy same-dtype astype, broadcast ones_like, and argpartition" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const s = m.gpuStream();
 
     const Closures = struct {
@@ -12946,7 +12947,7 @@ test "gpu: #1468 class C mlx_compile binds lazy same-dtype astype, broadcast one
 }
 
 test "gpu: #1468 class D1 nvfp4 quantize/dequantize global_scale and FP qmm refusals" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const s = m.gpuStream();
     const none = m.mlx_array_new();
     defer _ = m.mlx_array_free(none);
@@ -13067,7 +13068,7 @@ test "gpu: #1468 class D1 nvfp4 quantize/dequantize global_scale and FP qmm refu
 }
 
 test "gpu: #1468 class D2 complex64 binary ops and unary negative (GPU and CPU)" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const gpu = m.gpuStream();
     const cpu = m.mlx_default_cpu_stream_new();
     defer _ = m.mlx_stream_free(cpu);
@@ -13136,8 +13137,8 @@ test "gpu: #1468 class D2 complex64 binary ops and unary negative (GPU and CPU)"
         try std.testing.expect(m.mlx_array_data_bool(aeq).?[0]);
     }
 }
-fn readC64F32(arr: qs.mlx.mlx_array, n_c64: usize, out_buf: []f32) !void {
-    const m = qs.mlx;
+fn readC64F32(arr: quickmlx.mlx.mlx_array, n_c64: usize, out_buf: []f32) !void {
+    const m = quickmlx.mlx;
     try std.testing.expectEqual(m.mlx_dtype.complex64, m.mlx_array_dtype(arr));
     var c = m.mlx_array_new();
     defer _ = m.mlx_array_free(c);
@@ -13148,7 +13149,7 @@ fn readC64F32(arr: qs.mlx.mlx_array, n_c64: usize, out_buf: []f32) !void {
 }
 
 test "gpu: complex64 shape, view, creation, negative, and stop_gradient ops (#1468)" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const gpu = m.gpuStream();
     const cpu = m.mlx_default_cpu_stream_new();
     defer _ = m.mlx_stream_free(cpu);
@@ -13479,7 +13480,7 @@ test "gpu: complex64 shape, view, creation, negative, and stop_gradient ops (#14
 }
 
 test "gpu: #1468 nvfp4 quantized_matmul odd scales byte offset declines qmv_mma/qmv_nax" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const alloc = std.testing.allocator;
     const ctx = try m.getContext();
     const s = m.mlx_default_gpu_stream_new();
@@ -13584,7 +13585,7 @@ test "gpu: #1468 nvfp4 quantized_matmul odd scales byte offset declines qmv_mma/
 }
 
 test "gpu: #1484 fast metal_kernel math_mode (safe vs fast with reused name)" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const s = m.mlx_default_gpu_stream_new();
     defer _ = m.mlx_stream_free(s);
 
@@ -13646,7 +13647,7 @@ test "gpu: #1484 fast metal_kernel math_mode (safe vs fast with reused name)" {
 }
 
 test "gpu: #1484 fast gated_delta_update intermediate_states and state_at" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const s = m.mlx_default_gpu_stream_new();
     defer _ = m.mlx_stream_free(s);
     const ctx = try m.getContext();
@@ -13778,7 +13779,7 @@ test "gpu: #1484 fast gated_delta_update intermediate_states and state_at" {
 }
 
 test "gpu: #1484 complex64 unary math, predicates, where, reductions, scans, sort, random, io, indexing, matmul (GPU + CPU)" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const gpu = m.gpuStream();
     const cpu = m.mlx_default_cpu_stream_new();
     const C64 = extern struct { re: f32, im: f32 };
@@ -14395,7 +14396,7 @@ test "gpu: #1484 complex64 unary math, predicates, where, reductions, scans, sor
 }
 
 test "gpu: #1484 hadamard CPU f32 accumulation, put_along empty/i64, f64 CPU ops + GPU refusals" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const s = m.mlx_default_gpu_stream_new();
     defer _ = m.mlx_stream_free(s);
     const cpu_s = m.mlx_default_cpu_stream_new();
@@ -14672,7 +14673,7 @@ test "gpu: #1484 hadamard CPU f32 accumulation, put_along empty/i64, f64 CPU ops
 }
 
 test "gpu: #547 complex64 floor_divide, logsumexp, softmax, 27 astype pairs, and dtype refusals" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
     var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x5470_0001 });
@@ -14831,7 +14832,7 @@ test "gpu: #547 complex64 floor_divide, logsumexp, softmax, 27 astype pairs, and
 }
 
 test "gpu: #1295 float64 CPU reductions, scans, sort, logsumexp, and non-last-axis softmax" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const s = m.mlx_default_gpu_stream_new();
     defer _ = m.mlx_stream_free(s);
     const cpu_s = m.mlx_default_cpu_stream_new();
@@ -15178,7 +15179,7 @@ test "gpu: #1295 float64 CPU reductions, scans, sort, logsumexp, and non-last-ax
 }
 
 test "gpu: #1457 MLX port follow-ups (copy isolation, unary bool/int, slice, slice_update, reduce, slogdet, numel)" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const s = m.mlx_default_gpu_stream_new();
     const cpu = m.mlx_default_cpu_stream_new();
 
@@ -15621,8 +15622,8 @@ fn hvOk(rc: c_int) !void {
 }
 
 /// A [3, 4] array of `dt` holding `vals` (two floats per complex64 element).
-fn hvArray(dt: HvDt, vals: []const f32) !qs.mlx.mlx_array {
-    const m = qs.mlx;
+fn hvArray(dt: HvDt, vals: []const f32) !quickmlx.mlx.mlx_array {
+    const m = quickmlx.mlx;
     const cpu = m.mlx_default_cpu_stream_new();
     return switch (dt) {
         .f32 => test_operands.mlxValues(vals, &hv_shape, .float32),
@@ -15646,8 +15647,8 @@ fn hvArray(dt: HvDt, vals: []const f32) !qs.mlx.mlx_array {
 }
 
 /// `x` reversed along `axis` by a step -1 slice (a negative-stride view).
-fn hvReverse(x: qs.mlx.mlx_array, axis: usize) !qs.mlx.mlx_array {
-    const m = qs.mlx;
+fn hvReverse(x: quickmlx.mlx.mlx_array, axis: usize) !quickmlx.mlx.mlx_array {
+    const m = quickmlx.mlx;
     var start: [2]c_int = .{ 0, 0 };
     var stop: [2]c_int = hv_shape;
     var step: [2]c_int = .{ 1, 1 };
@@ -15660,8 +15661,8 @@ fn hvReverse(x: qs.mlx.mlx_array, axis: usize) !qs.mlx.mlx_array {
 }
 
 /// Runs `op` on `x` into `out`, or writes `x`'s text into `text` for `.tostring`.
-fn hvRun(comptime op: HvOp, comptime dt: HvDt, x: qs.mlx.mlx_array, out: *qs.mlx.mlx_array, text: *std.ArrayListUnmanaged(u8)) !void {
-    const m = qs.mlx;
+fn hvRun(comptime op: HvOp, comptime dt: HvDt, x: quickmlx.mlx.mlx_array, out: *quickmlx.mlx.mlx_array, text: *std.ArrayListUnmanaged(u8)) !void {
+    const m = quickmlx.mlx;
     const cpu = m.mlx_default_cpu_stream_new();
     const gpu = m.mlx_default_gpu_stream_new();
     const both = [_]c_int{ 0, 1 };
@@ -15676,7 +15677,7 @@ fn hvRun(comptime op: HvOp, comptime dt: HvDt, x: qs.mlx.mlx_array, out: *qs.mlx
             try hvOk(m.mlx_pad(out, x, &both, 2, &lo, 2, &hi, 2, pv, mode, if (op == .pad_constant_gpu) gpu else cpu));
         },
         .concatenate => {
-            const vec = m.mlx_vector_array_new_data(&[_]qs.mlx.mlx_array{ x, x }, 2);
+            const vec = m.mlx_vector_array_new_data(&[_]quickmlx.mlx.mlx_array{ x, x }, 2);
             defer _ = m.mlx_vector_array_free(vec);
             try hvOk(m.mlx_concatenate_axis(out, vec, 1, cpu));
         },
@@ -15886,8 +15887,8 @@ fn hvRun(comptime op: HvOp, comptime dt: HvDt, x: qs.mlx.mlx_array, out: *qs.mlx
 }
 
 /// Requires `a` and `b` to have the same dtype, shape and row-major bytes.
-fn hvExpectSame(a: qs.mlx.mlx_array, b: qs.mlx.mlx_array) !void {
-    const m = qs.mlx;
+fn hvExpectSame(a: quickmlx.mlx.mlx_array, b: quickmlx.mlx.mlx_array) !void {
+    const m = quickmlx.mlx;
     const cpu = m.mlx_default_cpu_stream_new();
     try std.testing.expectEqual(m.mlx_array_dtype(b), m.mlx_array_dtype(a));
     try std.testing.expectEqualSlices(c_int, m.getShape(b), m.getShape(a));
@@ -15906,7 +15907,7 @@ fn hvExpectSame(a: qs.mlx.mlx_array, b: qs.mlx.mlx_array) !void {
 }
 
 fn hvCheck(comptime c: HvCase, comptime rev: HvRev) !void {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const per: usize = if (c.dt == .c64) 2 else 1;
     var vals: [24]f32 = @splat(0);
     switch (c.dt) {
@@ -15989,7 +15990,7 @@ test "gpu: #1457 HostView reversed-view matrix: every migrated host path matches
 
     // 3-D batched matmul & addmm with reversed batch dim 0 (and rev-of-rev along dims 0 & 2)
     // for both float64 (`runMatmulHostF64`) and complex64 (`matmulCpuComplex64` incl. `c_opt`).
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const cpu = m.mlx_default_cpu_stream_new();
     const sh3 = [_]c_int{ 3, 2, 2 };
     inline for (.{ HvDt.f64, HvDt.c64 }) |dt| {
@@ -16064,7 +16065,7 @@ test "gpu: #1457 HostView reversed-view matrix: every migrated host path matches
 }
 
 test "gpu: #1457 repro: f64 [1, 2, 3, 4] reversed by a step -1 slice, then mlx_pad 1 + 1" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const cpu = m.mlx_default_cpu_stream_new();
     const f = test_operands.mlxValues(&[_]f32{ 1, 2, 3, 4 }, &[_]c_int{4}, .float32);
     defer _ = m.mlx_array_free(f);
@@ -16093,7 +16094,7 @@ test "gpu: 0-D slice_update and slice_update_add/prod/max/min return the update 
     defer case.deinit();
     _ = try case.dimsAllow(.{ .ONE = 1 }, .{ .one = &.{.ONE} });
 
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const s = m.mlx_default_gpu_stream_new();
     defer _ = m.mlx_stream_free(s);
 
@@ -16151,7 +16152,7 @@ test "gpu: take/put_along_axis and scatter_add_axis take float indices on the GP
     defer case.deinit();
     _ = try case.dimsAllow(.{ .ONE = 1 }, .{ .one = &.{.ONE} });
 
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const gpu = m.mlx_default_gpu_stream_new();
     defer _ = m.mlx_stream_free(gpu);
     const cpu = m.mlx_default_cpu_stream_new();
@@ -16212,7 +16213,7 @@ test "gpu: linalg cholesky of a non positive definite matrix returns rc 0 and so
     var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0xc401_501e_0001 });
     defer case.deinit();
 
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const cpu = m.mlx_default_cpu_stream_new();
     defer _ = m.mlx_stream_free(cpu);
 
@@ -16277,7 +16278,7 @@ test "gpu: #1457 linalg solve and solve_triangular f32 a + f64 b factor in a.dty
     defer ctx.deinit();
     var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x1457_0019 });
     defer case.deinit();
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const cpu = m.mlx_default_cpu_stream_new();
     defer _ = m.mlx_stream_free(cpu);
 
@@ -16402,7 +16403,7 @@ test "gpu: #1457 linalg solve and solve_triangular f32 a + f64 b factor in a.dty
 }
 
 test "gpu: #1295 float64 Bucket A ops and #1263 view/full probes" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const cpu = m.mlx_default_cpu_stream_new();
     defer _ = m.mlx_stream_free(cpu);
     const gpu = m.mlx_default_gpu_stream_new();
@@ -16628,7 +16629,7 @@ test "gpu: #1295 float64 Bucket A ops and #1263 view/full probes" {
 }
 
 test "gpu: #547 remaining f64 mlx_empty and complex64 ops (diff, tri, searchsorted, slice_update*, dynamic slice, CPU inverse hyp/arange/argreduce)" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const gpu = m.mlx_default_gpu_stream_new();
     const cpu = m.mlx_default_cpu_stream_new();
     const noop = struct {
@@ -16938,7 +16939,7 @@ test "gpu: #547 remaining f64 mlx_empty and complex64 ops (diff, tri, searchsort
 }
 
 test "gpu: #1263 host readers sync in-flight GPU writes on shared views" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     defer m.shutdown();
     const cpu = m.mlx_default_cpu_stream_new();
     defer _ = m.mlx_stream_free(cpu);
@@ -17209,7 +17210,7 @@ test "gpu: #1263 host readers sync in-flight GPU writes on shared views" {
 }
 
 test "gpu: #1506 shapeless compile scan, unflatten, reduce, reshape" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const s = m.mlx_default_gpu_stream_new();
     defer _ = m.mlx_stream_free(s);
 
@@ -17399,7 +17400,7 @@ test "gpu: #1506 shapeless compile scan, unflatten, reduce, reshape" {
 }
 
 test "gpu: #1506 compile uncaptured unevaluated refusal and transitive eval detach" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const s = m.mlx_default_gpu_stream_new();
     defer _ = m.mlx_stream_free(s);
 
@@ -17451,7 +17452,7 @@ test "gpu: #1506 compile uncaptured unevaluated refusal and transitive eval deta
 }
 
 test "gpu: #1506 shapeless compile mean, var, flatten+cumsum, same-shape reshape, double_const" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const s = m.mlx_default_gpu_stream_new();
     defer _ = m.mlx_stream_free(s);
     const cpu_s = m.mlx_default_cpu_stream_new();
@@ -17691,7 +17692,7 @@ test "gpu: #1506 shapeless compile mean, var, flatten+cumsum, same-shape reshape
 }
 
 test "gpu: #1295 float64 Bucket B ops (scatter, slice updates, conv_transpose, segmented_mm, random, fast, dequantize)" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const cpu = m.mlx_default_cpu_stream_new();
     defer _ = m.mlx_stream_free(cpu);
     const gpu = m.mlx_default_gpu_stream_new();
@@ -18112,7 +18113,7 @@ test "gpu: #1295 float64 Bucket B ops (scatter, slice updates, conv_transpose, s
 }
 
 test "gpu: #1501 MLX_ENABLE_INT8_QMM dispatches stock qmm_int_nax (split_k=1 and split_k>1) off by default" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const sr = m.stock_route;
     defer {
         m.setEnableInt8QmmOverride(null);
@@ -18248,7 +18249,7 @@ test "gpu: #1501 MLX_ENABLE_INT8_QMM dispatches stock qmm_int_nax (split_k=1 and
 }
 
 test "gpu: slice write owner (1) deferred update on row-contiguous view of transposed parent" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const s = m.gpuStream();
     const ok = std.testing.expectEqual;
 
@@ -18305,7 +18306,7 @@ test "gpu: slice write owner (1) deferred update on row-contiguous view of trans
 }
 
 test "gpu: slice write owner (2) several deferred updates on row-contiguous view of transposed parent" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const s = m.gpuStream();
     const ok = std.testing.expectEqual;
 
@@ -18360,7 +18361,7 @@ test "gpu: slice write owner (2) several deferred updates on row-contiguous view
 }
 
 test "gpu: slice write owner (3) qsSliceUpdateDonate full overwrite with broadcast update preserves broadcast layout" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const s = m.gpuStream();
     const ok = std.testing.expectEqual;
 
@@ -18410,7 +18411,7 @@ test "gpu: slice write owner (3) qsSliceUpdateDonate full overwrite with broadca
 }
 
 test "gpu: slice write owner (4) lazy 1 MiB mlx_zeros via qsSliceUpdateDonate and mx.compile stays page-exact" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const s = m.gpuStream();
     const ok = std.testing.expectEqual;
 
@@ -18509,7 +18510,7 @@ test "gpu: slice write owner (4) lazy 1 MiB mlx_zeros via qsSliceUpdateDonate an
 }
 
 test "gpu: #112 deferred evaluation proves zero CB/buffer on lazy-init chains and zero commit before eval/readback" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const s = m.mlx_default_gpu_stream_new();
     defer _ = m.mlx_stream_free(s);
     const ctx = try m.getContext();

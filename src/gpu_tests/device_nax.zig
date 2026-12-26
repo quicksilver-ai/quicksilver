@@ -3,6 +3,7 @@
 
 const std = @import("std");
 const qs = @import("quicksilver");
+const quickmlx = @import("quickmlx");
 const test_operands = @import("qs_test_operands");
 const common = @import("common.zig");
 const RequireNaxMode = common.RequireNaxMode;
@@ -1100,7 +1101,7 @@ test "gpu: mlx_device_info matches quickdevice observation and raw OS sysctls (#
     var ctx = qs.Context.init(std.testing.allocator) catch |err| return handleMissingDevice(err);
     defer ctx.deinit();
 
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const dev_gpu = m.mlx_device_new_type(.gpu, 0);
     defer _ = m.mlx_device_free(dev_gpu);
     var dev_info = m.mlx_device_info_new();

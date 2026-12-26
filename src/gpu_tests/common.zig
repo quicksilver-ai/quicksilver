@@ -3,6 +3,7 @@
 
 const std = @import("std");
 const qs = @import("quicksilver");
+const quickmlx = @import("quickmlx");
 const test_operands = @import("qs_test_operands");
 
 pub const Fp32SubnormalMode = enum {
@@ -120,7 +121,7 @@ pub fn probeFp32SubnormalMode(ctx: *qs.Context, tt: anytype) !Fp32SubnormalMode 
 /// subnormals either flushed to ±0 on `.ftz` or preserving strict IEEE order on `.ieee_subnormals`).
 pub fn floatToSortKeyForMode(bits: u32, mode: Fp32SubnormalMode) u32 {
     return switch (mode) {
-        .ftz => qs.mlx.floatToSortKey(@bitCast(bits)),
+        .ftz => quickmlx.mlx.floatToSortKey(@bitCast(bits)),
         .ieee_subnormals => blk: {
             if ((bits & 0x7FFF_FFFF) > 0x7F80_0000) break :blk 0xFFFF_FFFF;
             if ((bits & 0x7FFF_FFFF) == 0) break :blk 0x8000_0000;

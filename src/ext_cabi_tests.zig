@@ -13,6 +13,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const cabi_error = @import("cabi_error");
 const qs = @import("quicksilver");
+const quickmlx = @import("quickmlx");
 const ext = qs.ext;
 const c_abi = @import("c_abi");
 const mlx_c_abi = @import("mlx_c_abi");
@@ -544,7 +545,7 @@ test "ext_cabi: Busy qs_ext_shutdown leaves active mlx runtime untouched (kills 
     var queue_before: ?*anyopaque = null;
     var cache_count_before: usize = 0;
     if (has_metal) {
-        const ctx = try qs.mlx.getContext();
+        const ctx = try quickmlx.mlx.getContext();
         _ = try ctx.pipelines.getOrCompile(
             ctx.dev,
             "kernel void qs_busy_runtime_probe() {}",
@@ -555,7 +556,7 @@ test "ext_cabi: Busy qs_ext_shutdown leaves active mlx runtime untouched (kills 
         queue_before = ctx.queue.raw;
         // Runtime init + direct pipeline compile without GPU stream commit must never start
         // `#1477` background pre-warm, keeping `ctx.pipelines.count()` deterministic.
-        try std.testing.expectEqual(@as(u32, 0), qs.mlx.prewarm.activeWorkerCount());
+        try std.testing.expectEqual(@as(u32, 0), quickmlx.mlx.prewarm.activeWorkerCount());
         cache_count_before = ctx.pipelines.count();
         try std.testing.expect(cache_count_before >= 1);
     }
@@ -573,7 +574,7 @@ test "ext_cabi: Busy qs_ext_shutdown leaves active mlx runtime untouched (kills 
             self.busy_rc = runtime_exports.qs_ext_shutdown();
             self.saw_busy_err = std.mem.indexOf(u8, lastErrSlice(), "busy") != null;
             if (self.ctx_before) |cb| {
-                const ctx_after = qs.mlx.getContext() catch return -1;
+                const ctx_after = quickmlx.mlx.getContext() catch return -1;
                 self.runtime_intact = (ctx_after == cb) and
                     (ctx_after.queue.raw == self.queue_before.?) and
                     (ctx_after.pipelines.count() == self.cache_count_before);
@@ -646,7 +647,7 @@ test "ext_cabi: static cabi_error.auditExports covers all 25 exports" {
         .forbid_at_export = true,
     });
     try std.testing.expect(core_report.getter_found);
-    const mlx_report = try cabi_error.auditExports(std.testing.allocator, @embedFile("mlx_compat/c_abi.zig"), .{
+    const mlx_report = try cabi_error.auditExports(std.testing.allocator, @embedFile("mlx_c_abi"), .{
         .slot_ident = "Err",
         .getter_name = null,
         .expected_exports = &mlx_c_abi.mlx_exported_symbols,
@@ -860,7 +861,7 @@ test "ext_cabi: mixed discovery dir loads valid CUDA plugin and isolates incompl
 }
 
 test "ext_cabi: 26 qs_mlx_fast_metal_kernel_set_write_mask validates handle/mask and clears stale error" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     seedStale();
     try std.testing.expectEqual(@as(c_int, -1), mlx_c_abi.qs_mlx_fast_metal_kernel_set_write_mask(null, 0));
     try expectFreshError();
@@ -1030,7 +1031,7 @@ const HeadlessMlxFixture = struct {
         pool: *qs.pool.MemPool,
 
         fn deinit(_: Installed) void {
-            qs.mlx.shutdown();
+            quickmlx.mlx.shutdown();
         }
     };
 
@@ -1068,15 +1069,15 @@ const HeadlessMlxFixture = struct {
             .wraps = qs.WrapCache.initWithVTableAndHoldContext(std.testing.allocator, v, hc),
             .hold_ctx = hc,
         };
-        const rt = try qs.mlx.slice_a_test.installGlobalHeadlessRuntimeForTest(ctx_val);
-        return .{ .hc = hc, .pool = qs.mlx.slice_a_test.runtimePoolForTest(rt) };
+        const rt = try quickmlx.mlx.slice_a_test.installGlobalHeadlessRuntimeForTest(ctx_val);
+        return .{ .hc = hc, .pool = quickmlx.mlx.slice_a_test.runtimePoolForTest(rt) };
     }
 };
 
 test "ext_cabi: qs_ext_init_backend, qs_ext_arena_create and qs_ext_shutdown reach the process runtime" {
     ensureGlobalBuilding();
     defer ensureGlobalBuilding();
-    qs.mlx.shutdown();
+    quickmlx.mlx.shutdown();
 
     // An arena needs the page size and the buffer limit of the device.
     var prof: qs.quickdevice.DeviceProfile = .{};
@@ -1121,7 +1122,7 @@ test "ext_cabi: qs_ext_init_backend, qs_ext_arena_create and qs_ext_shutdown rea
 }
 
 test "ext_cabi: 28 qs_mlx_prewarm_pool clears stale error on budget 0 and explains every 0-byte failure (#396)" {
-    qs.mlx.shutdown();
+    quickmlx.mlx.shutdown();
 
     // 1. budget_bytes == 0 is a strict no-op: returns 0 and clears stale last error.
     seedStale();
@@ -1179,7 +1180,7 @@ test "ext_cabi: 28 qs_mlx_prewarm_pool clears stale error on budget 0 and explai
 }
 
 test "ext_cabi: 29 qs_mlx_commit_residency clears stale error pre-init and commits when runtime is active (#396)" {
-    qs.mlx.shutdown();
+    quickmlx.mlx.shutdown();
 
     // Pre-init: strictly infallible no-op that clears stale error.
     seedStale();
@@ -1205,7 +1206,7 @@ test "ext_cabi: 29 qs_mlx_commit_residency clears stale error pre-init and commi
 }
 
 test "ext_cabi: 30 qs_mlx_set_stream_cb_dispatches reports error pre-init and clears stale error when active (#396)" {
-    qs.mlx.shutdown();
+    quickmlx.mlx.shutdown();
 
     // Pre-init: returns default 48 without persisting and sets fresh error explaining why.
     seedStale();
@@ -1366,14 +1367,14 @@ test "ext_cabi: 36 qs_mlx_io_gguf_get_metadata_keys null and happy-path contract
     try std.testing.expectEqual(@as(c_int, -1), mlx_c_abi.qs_mlx_io_gguf_get_metadata_keys(&keys_ctx, null));
     try expectFreshError();
 
-    const g = qs.mlx.mlx_io_gguf_new();
-    defer _ = qs.mlx.mlx_io_gguf_free(g);
-    try std.testing.expectEqual(@as(c_int, 0), qs.mlx.mlx_io_gguf_set_metadata_string(g, "arch", "llama"));
+    const g = quickmlx.mlx.mlx_io_gguf_new();
+    defer _ = quickmlx.mlx.mlx_io_gguf_free(g);
+    try std.testing.expectEqual(@as(c_int, 0), quickmlx.mlx.mlx_io_gguf_set_metadata_string(g, "arch", "llama"));
     try std.testing.expectEqual(@as(c_int, 0), mlx_c_abi.qs_mlx_io_gguf_get_metadata_keys(&keys_ctx, g.ctx));
-    const keys: qs.mlx.mlx_vector_string = .{ .ctx = keys_ctx };
-    defer _ = qs.mlx.mlx_vector_string_free(keys);
-    try std.testing.expectEqual(@as(usize, 1), qs.mlx.mlx_vector_string_size(keys));
+    const keys: quickmlx.mlx.mlx_vector_string = .{ .ctx = keys_ctx };
+    defer _ = quickmlx.mlx.mlx_vector_string_free(keys);
+    try std.testing.expectEqual(@as(usize, 1), quickmlx.mlx.mlx_vector_string_size(keys));
     var got: [*:0]const u8 = "";
-    try std.testing.expectEqual(@as(c_int, 0), qs.mlx.mlx_vector_string_get(&got, keys, 0));
+    try std.testing.expectEqual(@as(c_int, 0), quickmlx.mlx.mlx_vector_string_get(&got, keys, 0));
     try std.testing.expectEqualStrings("arch", std.mem.span(got));
 }

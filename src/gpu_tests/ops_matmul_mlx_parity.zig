@@ -8,6 +8,7 @@
 
 const std = @import("std");
 const qs = @import("quicksilver");
+const quickmlx = @import("quickmlx");
 const test_operands = @import("qs_test_operands");
 
 const spike_pos_bf16: u16 = 0x4600; // +8192.0 (+2^13)
@@ -453,7 +454,7 @@ test "gpu: #667 qs_ops_matmul_mlx15 gemvt_bm1_bn16_sm4 bit-exact vs Stock MLX 0.
 }
 
 test "gpu: #667 quickgroup-ops gemvt_bm1_bn2_tn4 and f32 gemv_wide (nv2..4 kl16/32) vs Stock MLX & CPU f64" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
     const s = m.mlx_default_gpu_stream_new();

@@ -10,6 +10,7 @@
 
 const std = @import("std");
 const qs = @import("quicksilver");
+const quickmlx = @import("quickmlx");
 const c_abi = @import("c_abi");
 const qb = @import("quickbatch");
 const qdev = @import("quickdevice");
@@ -1047,12 +1048,12 @@ test "abi-facts (#337 C7 #4): root quickpack.yaml owns version across Zig, C hea
     try std.testing.expectEqualStrings(root_ver, c_umbrella.QUICKSILVER_VERSION_STRING);
 
     // 2. `mlx_version` derives `"quicksilver-" ++ version` from `src/version.zig`.
-    var mstr = qs.mlx.mlx_string_new();
-    defer _ = qs.mlx.mlx_string_free(mstr);
-    try std.testing.expectEqual(@as(c_int, 0), qs.mlx.mlx_version(&mstr));
+    var mstr = quickmlx.mlx.mlx_string_new();
+    defer _ = quickmlx.mlx.mlx_string_free(mstr);
+    try std.testing.expectEqual(@as(c_int, 0), quickmlx.mlx.mlx_version(&mstr));
     const expected_mlx = try std.fmt.allocPrint(a, "quicksilver-{s}", .{root_ver});
     defer a.free(expected_mlx);
-    try std.testing.expectEqualStrings(expected_mlx, std.mem.span(qs.mlx.mlx_string_data(mstr)));
+    try std.testing.expectEqualStrings(expected_mlx, std.mem.span(quickmlx.mlx.mlx_string_data(mstr)));
 
     // 3. `bindings/python/pyproject.toml` version matches `quickpack.yaml`.
     const pyproj = try cwd.readFileAlloc(io, "bindings/python/pyproject.toml", a, .limited(256 * 1024));

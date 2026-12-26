@@ -20,7 +20,6 @@ pub const device = @import("../device.zig");
 pub const buffer = @import("../buffer.zig");
 pub const arena = @import("../arena.zig");
 pub const encoder = @import("../encoder.zig");
-pub const custom_kernel = @import("../custom_kernel.zig");
 pub const verify_readonly = @import("../verify_readonly.zig");
 pub const ops = @import("../ops.zig");
 pub const mlx_nax_gemm = @import("../mlx_nax_gemm.zig");

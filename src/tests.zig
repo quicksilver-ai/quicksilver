@@ -3,6 +3,7 @@
 const std = @import("std");
 const qs = @import("quicksilver");
 const quickllm = @import("quickllm");
+const quickmlx = @import("quickmlx");
 
 test "mlx_nax_gemm & mlx_nax_sdpa: headless dispatch tests" {
     _ = qs.mlx_nax_gemm;
@@ -178,7 +179,7 @@ test "custom_kernel: MLX-compatible signature, shape_infos, attributes, and 31-s
     const meta = try qs.Tensor.initContiguous(null, 0, null, &.{4}, .int32);
     const y = try qs.Tensor.initContiguous(null, 0, null, &.{ 4, 2048 }, .bfloat16);
 
-    const desc: qs.custom_kernel.KernelDesc = .{
+    const desc: quickmlx.custom_kernel.KernelDesc = .{
         .name = "unit_test_kern",
         .input_names = &.{ "x", "meta" },
         .output_names = &.{"y"},
@@ -190,7 +191,7 @@ test "custom_kernel: MLX-compatible signature, shape_infos, attributes, and 31-s
         ,
     };
 
-    var gen = try qs.custom_kernel.generateSource(
+    var gen = try quickmlx.custom_kernel.generateSource(
         allocator,
         desc,
         &.{ x, meta },
@@ -716,10 +717,10 @@ test "ext.Registry: op arity caps (31 inputs, 16 outputs) enforced at registerOp
 }
 
 test "mlx_compat: exact mlx-c enum values and optional struct ABI layout" {
-    try std.testing.expectEqual(@as(c_int, 11), @backingInt(qs.mlx.mlx_dtype.float64));
-    try std.testing.expectEqual(@as(c_int, 12), @backingInt(qs.mlx.mlx_dtype.bfloat16));
-    try std.testing.expectEqual(@as(c_int, 13), @backingInt(qs.mlx.mlx_dtype.complex64));
-    try std.testing.expectEqual(@as(usize, 8), @sizeOf(qs.mlx.mlx_optional_int));
+    try std.testing.expectEqual(@as(c_int, 11), @backingInt(quickmlx.mlx.mlx_dtype.float64));
+    try std.testing.expectEqual(@as(c_int, 12), @backingInt(quickmlx.mlx.mlx_dtype.bfloat16));
+    try std.testing.expectEqual(@as(c_int, 13), @backingInt(quickmlx.mlx.mlx_dtype.complex64));
+    try std.testing.expectEqual(@as(usize, 8), @sizeOf(quickmlx.mlx.mlx_optional_int));
 }
 
 test "backend.registry: QsBackendVTable C ABI exporter and dynamic registration" {
@@ -2192,7 +2193,7 @@ test "PG-V2b (#531): ConstRing routes residency add/remove/commit through ctx.qu
             .hold_ctx = hc1,
         };
         defer ctx.deinit();
-        try std.testing.expect(qs.mlx.slice_a_test.exerciseConstRingForTest(&ctx));
+        try std.testing.expect(quickmlx.mlx.slice_a_test.exerciseConstRingForTest(&ctx));
         try std.testing.expectEqual(@as(usize, 1), Rec.add_calls);
         try std.testing.expectEqual(@as(usize, 1), Rec.rem_calls);
         try std.testing.expectEqual(@as(usize, 2), Rec.commit_calls);
@@ -2226,7 +2227,7 @@ test "PG-V2b (#531): ConstRing routes residency add/remove/commit through ctx.qu
             .hold_ctx = hc_nores,
         };
         defer ctx.deinit();
-        try std.testing.expect(qs.mlx.slice_a_test.exerciseConstRingForTest(&ctx));
+        try std.testing.expect(quickmlx.mlx.slice_a_test.exerciseConstRingForTest(&ctx));
         try std.testing.expectEqual(@as(usize, 0), Rec.add_calls);
         try std.testing.expectEqual(@as(usize, 0), Rec.rem_calls);
         try std.testing.expectEqual(@as(usize, 0), Rec.commit_calls);
@@ -2255,7 +2256,7 @@ test "PG-V2b (#531): ConstRing routes residency add/remove/commit through ctx.qu
             .hold_ctx = hc2,
         };
         defer ctx.deinit();
-        try std.testing.expect(qs.mlx.slice_a_test.exerciseConstRingForTest(&ctx));
+        try std.testing.expect(quickmlx.mlx.slice_a_test.exerciseConstRingForTest(&ctx));
         try std.testing.expectEqual(@as(usize, 1), Rec.add_calls);
         try std.testing.expectEqual(@as(usize, 1), Rec.rem_calls);
         try std.testing.expectEqual(@as(usize, 2), Rec.commit_calls);
@@ -2285,7 +2286,7 @@ test "PG-V2b (#531): ConstRing routes residency add/remove/commit through ctx.qu
             .hold_ctx = hc3,
         };
         defer ctx.deinit();
-        try std.testing.expect(qs.mlx.slice_a_test.exerciseConstRingForTest(&ctx));
+        try std.testing.expect(quickmlx.mlx.slice_a_test.exerciseConstRingForTest(&ctx));
         try std.testing.expectEqual(@as(usize, 0), Rec.add_calls);
         try std.testing.expectEqual(@as(usize, 0), Rec.rem_calls);
         try std.testing.expectEqual(@as(usize, 0), Rec.commit_calls);
@@ -2313,7 +2314,7 @@ test "PG-V2b (#531): ConstRing routes residency add/remove/commit through ctx.qu
             .wraps = qs.WrapCache.initWithVTableAndHoldContext(std.testing.allocator, vt, hc_rt),
             .hold_ctx = hc_rt,
         };
-        const wired_opt = try qs.mlx.slice_a_test.exerciseRuntimeInitResidencyForTest(ctx);
+        const wired_opt = try quickmlx.mlx.slice_a_test.exerciseRuntimeInitResidencyForTest(ctx);
         const wired = wired_opt orelse return error.TestUnexpectedResult;
         try std.testing.expectEqual(vt, wired.vt);
         try std.testing.expectEqual(STREAM_RAW, wired.raw);
@@ -2817,8 +2818,8 @@ test "custom_kernel: computeShapeInfosWithHeader ignores inactive #if branches &
         \\  #endif
         \\#endif
     ;
-    var infos: [in_names.len]qs.custom_kernel.ShapeInfo = undefined;
-    qs.custom_kernel.computeShapeInfosWithHeader("", src, &in_names, &infos);
+    var infos: [in_names.len]quickmlx.custom_kernel.ShapeInfo = undefined;
+    quickmlx.custom_kernel.computeShapeInfosWithHeader("", src, &in_names, &infos);
     for (infos) |si| {
         try std.testing.expect(!si.has_shape);
         try std.testing.expect(!si.has_strides);
@@ -2834,7 +2835,7 @@ test "custom_kernel: computeShapeInfosWithHeader ignores inactive #if branches &
         \\  #endif
         \\#endif
     ;
-    qs.custom_kernel.computeShapeInfosWithHeader("", src_with_strides, &in_names, &infos);
+    quickmlx.custom_kernel.computeShapeInfosWithHeader("", src_with_strides, &in_names, &infos);
     try std.testing.expect(infos[5].has_strides); // tk0
     try std.testing.expect(infos[17].has_strides); // tv0
     try std.testing.expect(!infos[0].has_shape); // qb
@@ -2848,7 +2849,7 @@ test "custom_kernel: computeShapeInfosWithHeader ignores inactive #if branches &
     for (&outs) |*t| {
         t.* = .{ .dtype = .float32, .ndim = 2, .shape = .{ 4, 16, 0, 0, 0, 0, 0, 0 }, .strides = .{ 16, 1, 0, 0, 0, 0, 0, 0 } };
     }
-    var gen = try qs.custom_kernel.generateSource(std.testing.allocator, .{
+    var gen = try quickmlx.custom_kernel.generateSource(std.testing.allocator, .{
         .name = "test_qsa_k37_ns",
         .input_names = &in_names,
         .output_names = &.{ "pacc", "pml" },
@@ -2871,8 +2872,8 @@ test "custom_kernel: computeShapeInfosWithHeader ignores inactive #if branches &
         \\  int lim = TNX_M2_ROW_LIM;
         \\#endif
     ;
-    var minfos: [2]qs.custom_kernel.ShapeInfo = undefined;
-    qs.custom_kernel.computeShapeInfosWithHeader("", macro_src, &macro_ins, &minfos);
+    var minfos: [2]quickmlx.custom_kernel.ShapeInfo = undefined;
+    quickmlx.custom_kernel.computeShapeInfosWithHeader("", macro_src, &macro_ins, &minfos);
     try std.testing.expect(minfos[0].has_shape);
     try std.testing.expect(!minfos[1].has_shape);
 
@@ -2909,8 +2910,8 @@ test "custom_kernel: computeShapeInfosWithHeader ignores inactive #if branches &
         \\int after_str = F_ndim;
     ;
     const edge_ins = [_][]const u8{ "A", "B", "C", "D", "E", "F", "Q" };
-    var einfos: [edge_ins.len]qs.custom_kernel.ShapeInfo = undefined;
-    qs.custom_kernel.computeShapeInfosWithHeader(hdr_helper, edge_src, &edge_ins, &einfos);
+    var einfos: [edge_ins.len]quickmlx.custom_kernel.ShapeInfo = undefined;
+    quickmlx.custom_kernel.computeShapeInfosWithHeader(hdr_helper, edge_src, &edge_ins, &einfos);
     try std.testing.expect(einfos[0].has_shape); // A from header `#define` RHS continuation
     try std.testing.expect(einfos[1].has_shape); // B from multi-line `#if`
     try std.testing.expect(einfos[2].has_ndim); // C from `#ifdef MY_OP` (function-like macro)
@@ -5075,15 +5076,15 @@ test "#505: mlx.checkBinaryOpDType refuses bitwise and shift ops on float dtypes
 
     for (float_dts) |dt| {
         for (0..10) |op_usize| {
-            try qs.mlx.checkBinaryOpDType(@intCast(op_usize), dt);
+            try quickmlx.mlx.checkBinaryOpDType(@intCast(op_usize), dt);
         }
         for (10..15) |op_usize| {
-            try std.testing.expectError(qs.Error.InvalidDType, qs.mlx.checkBinaryOpDType(@intCast(op_usize), dt));
+            try std.testing.expectError(qs.Error.InvalidDType, quickmlx.mlx.checkBinaryOpDType(@intCast(op_usize), dt));
         }
     }
     for (int_dts) |dt| {
         for (0..15) |op_usize| {
-            try qs.mlx.checkBinaryOpDType(@intCast(op_usize), dt);
+            try quickmlx.mlx.checkBinaryOpDType(@intCast(op_usize), dt);
         }
     }
 }
@@ -6689,13 +6690,13 @@ test "metal_units: single-owner table invariants, compileOptions JIT macro parit
     );
     try std.testing.expectEqual(
         qs.MathMode.mlx_stock,
-        (try qs.mlx.elemBundleForTest("qs_gather_mm_bf16")).math_mode,
+        (try quickmlx.mlx.elemBundleForTest("qs_gather_mm_bf16")).math_mode,
     );
     try std.testing.expectEqual(
         qs.MathMode.mlx_stock,
-        (try qs.mlx.elemBundleForTest("qs_gather_qmm_affine_bf16")).math_mode,
+        (try quickmlx.mlx.elemBundleForTest("qs_gather_qmm_affine_bf16")).math_mode,
     );
-    try std.testing.expectError(error.FunctionNotFound, qs.mlx.elemBundleForTest("qs_nonexistent_elem_entry"));
+    try std.testing.expectError(error.FunctionNotFound, quickmlx.mlx.elemBundleForTest("qs_nonexistent_elem_entry"));
     try std.testing.expect(!mu.expectsPrecompiled(mu.get(.kg_llm_transcendental).source, .precise));
     // #520 MM-2b: Sites 1, 2, 4, 5, 6 dropped `.fast` AOT variants (compile primaryMode + `.mlx_stock` only).
     {
@@ -6907,10 +6908,10 @@ test "mlx_* binding sites: every mlx_* AOT binding site resolves via math_mode o
     sites[n] = .{
         .name = "mlx.getElemPso (mlx_safe unit)",
         .bundles = .{
-            try qs.mlx.elemBundle("qs_gather_mm_bf16", .fast_lossless, .native),
-            try qs.mlx.elemBundle("qs_gather_mm_bf16", .mlx, .native),
-            try qs.mlx.elemBundle("qs_gather_mm_bf16", .fast_lossless, .mlx_abi),
-            try qs.mlx.elemBundle("qs_gather_mm_bf16", .mlx, .mlx_abi),
+            try quickmlx.mlx.elemBundle("qs_gather_mm_bf16", .fast_lossless, .native),
+            try quickmlx.mlx.elemBundle("qs_gather_mm_bf16", .mlx, .native),
+            try quickmlx.mlx.elemBundle("qs_gather_mm_bf16", .fast_lossless, .mlx_abi),
+            try quickmlx.mlx.elemBundle("qs_gather_mm_bf16", .mlx, .mlx_abi),
         },
         .native_fast = .mlx_safe,
         .native_mlx = .mlx_safe,
@@ -6942,9 +6943,9 @@ test "mlx_* binding sites: every mlx_* AOT binding site resolves via math_mode o
         );
     }
     try std.testing.expectEqual(@as(usize, 0), bad);
-    try std.testing.expectError(error.FunctionNotFound, qs.mlx.elemBundle("qs_no_such_kernel", .mlx, .mlx_abi));
-    try std.testing.expectEqual(T.MathCaller.mlx_abi, qs.mlx.abi_caller);
-    try std.testing.expectEqual(T.MathOrder.mlx, qs.mlx.abi_order);
+    try std.testing.expectError(error.FunctionNotFound, quickmlx.mlx.elemBundle("qs_no_such_kernel", .mlx, .mlx_abi));
+    try std.testing.expectEqual(T.MathCaller.mlx_abi, quickmlx.mlx.abi_caller);
+    try std.testing.expectEqual(T.MathOrder.mlx, quickmlx.mlx.abi_order);
 }
 
 test "native ops keep main math mode when setMathOrder(.mlx) is active; mlx_abi compiles .mlx_stock (#919)" {
@@ -7146,7 +7147,7 @@ test "native ops keep main math mode when setMathOrder(.mlx) is active; mlx_abi 
     try qs.ops.mlx_abi.elemwiseBf16(ctx.dev, &ctx.pipelines, &enc, x, x, y, .add);
     // Site 3: ops.getGroupOpsNormReducePso
     try qs.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, x, w, y, 1e-6, active_order);
-    try qs.ops.mlx_abi.softmaxAxisPrecise(ctx.dev, &ctx.pipelines, &enc, x, y, 1, false, qs.mlx.abi_order);
+    try qs.ops.mlx_abi.softmaxAxisPrecise(ctx.dev, &ctx.pipelines, &enc, x, y, 1, false, quickmlx.mlx.abi_order);
     // Site 4: ops.getGroupOpsMatmulMlxPso
     try qs.ops.bf16DotProductMlx(ctx.dev, &ctx.pipelines, &enc, vec_a, vec_b, dot_out, 64);
     try qs.ops.mlx_abi.bf16DotProductMlx(ctx.dev, &ctx.pipelines, &enc, vec_a, vec_b, dot_out, 64);
@@ -7164,33 +7165,33 @@ test "native ops keep main math mode when setMathOrder(.mlx) is active; mlx_abi 
     const p_nax_mlx = try qs.ops.getNaxOpPsoForTest(ctx.dev, &ctx.pipelines, "qs_fus__nax_bf16_gemm_nt_nax", active_order);
     try std.testing.expectEqual(qs.MathMode.mlx_safe, p_nax_fast.math_mode);
     try std.testing.expectEqual(p_nax_fast.raw, p_nax_mlx.raw);
-    _ = try qs.ops.mlx_abi.getNaxOpPsoForTest(ctx.dev, &ctx.pipelines, "qs_fus__nax_bf16_gemm_nt_nax", qs.mlx.abi_order);
+    _ = try qs.ops.mlx_abi.getNaxOpPsoForTest(ctx.dev, &ctx.pipelines, "qs_fus__nax_bf16_gemm_nt_nax", quickmlx.mlx.abi_order);
     // Site 9 (MM-2b Site 4): mlx_nax_gemm.getPsoFrom (both native orders share .precise; mlx_abi -> .mlx_stock)
     const p_gemm_fast = try qs.mlx_nax_gemm.getThinPsoForTest(nax_dev, &ctx.pipelines, "qs_mlx_nax_bf16_gemm_nt_thin", .fast_lossless);
     const p_gemm_mlx = try qs.mlx_nax_gemm.getThinPsoForTest(nax_dev, &ctx.pipelines, "qs_mlx_nax_bf16_gemm_nt_thin", active_order);
     try std.testing.expectEqual(qs.MathMode.precise, p_gemm_fast.math_mode);
     try std.testing.expectEqual(p_gemm_fast.raw, p_gemm_mlx.raw);
-    try qs.mlx_nax_gemm.mlx_abi.bf16GemmMlxNax(nax_dev, &ctx.pipelines, &enc, mm_a, mm_b, mm_c, null, true, qs.mlx.abi_order);
+    try qs.mlx_nax_gemm.mlx_abi.bf16GemmMlxNax(nax_dev, &ctx.pipelines, &enc, mm_a, mm_b, mm_c, null, true, quickmlx.mlx.abi_order);
     // Site 10 (MM-2b Site 5): mlx_nax_qmm.getPso (both native orders share .precise; mlx_abi -> .mlx_stock)
     const p_qmm_fast = try qs.mlx_nax_qmm.getPsoForTest(nax_dev, &ctx.pipelines, "qs_q4_g64_mlx_qmv_general_bf16", .fast_lossless);
     const p_qmm_mlx = try qs.mlx_nax_qmm.getPsoForTest(nax_dev, &ctx.pipelines, "qs_q4_g64_mlx_qmv_general_bf16", active_order);
     try std.testing.expectEqual(qs.MathMode.precise, p_qmm_fast.math_mode);
     try std.testing.expectEqual(p_qmm_fast.raw, p_qmm_mlx.raw);
-    _ = try qs.mlx_nax_qmm.getPsoWithCallerForTest(nax_dev, &ctx.pipelines, "qs_q4_g64_mlx_qmv_general_bf16", qs.mlx.abi_order, .mlx_abi);
+    _ = try qs.mlx_nax_qmm.getPsoWithCallerForTest(nax_dev, &ctx.pipelines, "qs_q4_g64_mlx_qmv_general_bf16", quickmlx.mlx.abi_order, .mlx_abi);
     // Site 11 (MM-2b Site 6): mlx_nax_qmm.getNaxOpsPso (both native orders share .mlx_safe; mlx_abi -> .mlx_stock)
     const p_qmm_ops_fast = try qs.mlx_nax_qmm.getNaxOpsPsoForTest(nax_dev, &ctx.pipelines, "qs_fus__nax_q4_g64_mlx_qmv_nax_bf16", .fast_lossless);
     const p_qmm_ops_mlx = try qs.mlx_nax_qmm.getNaxOpsPsoForTest(nax_dev, &ctx.pipelines, "qs_fus__nax_q4_g64_mlx_qmv_nax_bf16", active_order);
     try std.testing.expectEqual(qs.MathMode.mlx_safe, p_qmm_ops_fast.math_mode);
     try std.testing.expectEqual(p_qmm_ops_fast.raw, p_qmm_ops_mlx.raw);
-    _ = try qs.mlx_nax_qmm.getNaxOpsPsoWithCallerForTest(nax_dev, &ctx.pipelines, "qs_fus__nax_q4_g64_mlx_qmv_nax_bf16", qs.mlx.abi_order, .mlx_abi);
+    _ = try qs.mlx_nax_qmm.getNaxOpsPsoWithCallerForTest(nax_dev, &ctx.pipelines, "qs_fus__nax_q4_g64_mlx_qmv_nax_bf16", quickmlx.mlx.abi_order, .mlx_abi);
     // Site 12 (MM-2b Site 7): mlx_nax_sdpa.getPso (stays .fast/.precise per D5 exception)
     _ = try qs.mlx_nax_sdpa.getPsoForTest(nax_dev, &ctx.pipelines, "qs_mlx_nax_sdpa_d64_bf16", .fast_lossless);
     _ = try qs.mlx_nax_sdpa.getPsoForTest(nax_dev, &ctx.pipelines, "qs_mlx_nax_sdpa_d64_bf16", active_order);
-    try qs.mlx_nax_sdpa.mlx_abi.fullSdpaMlxNax(nax_dev, &ctx.pipelines, &enc, q_pre, k_pre, v_pre, o_pre, 0.125, false, qs.mlx.abi_order);
+    try qs.mlx_nax_sdpa.mlx_abi.fullSdpaMlxNax(nax_dev, &ctx.pipelines, &enc, q_pre, k_pre, v_pre, o_pre, 0.125, false, quickmlx.mlx.abi_order);
     // Site 13: mlx.getElemPso (live quickgroup-elem unit), also checked under .fast_lossless
     qs.setMathOrder(.fast_lossless);
     try std.testing.expectEqual(qs.MathOrder.fast_lossless, try qs.defaultOrder());
-    _ = try qs.mlx.getElemPsoForTest(ctx.dev, &ctx.pipelines, "qs_gather_mm_bf16");
+    _ = try quickmlx.mlx.getElemPsoForTest(ctx.dev, &ctx.pipelines, "qs_gather_mm_bf16");
     enc.end();
 
     const expected_modes = [_]qs.MathMode{
@@ -7315,11 +7316,11 @@ test "flush_policy: the MLX rule commits past stock's limits and leaves graph re
 
 test "mlx_compat: qs_mlx_set_stream_cb_dispatches pre-init returns default 48 without persisting" {
     // Headless unit test binary has not initialized `g_rt`.
-    const prev1 = qs.mlx.setStreamCbDispatches(128);
-    const prev2 = qs.mlx.setStreamCbDispatches(256);
+    const prev1 = quickmlx.mlx.setStreamCbDispatches(128);
+    const prev2 = quickmlx.mlx.setStreamCbDispatches(256);
     try std.testing.expectEqual(@as(u32, 48), prev1);
     try std.testing.expectEqual(@as(u32, 48), prev2);
-    try std.testing.expectError(qs.Error.BackendUnavailable, qs.mlx.qs_mlx_set_stream_cb_dispatches(128));
+    try std.testing.expectError(qs.Error.BackendUnavailable, quickmlx.mlx.qs_mlx_set_stream_cb_dispatches(128));
 }
 
 test "WaveEngine: independent ops overlap with zero barriers; RAW/WAR/WAW emit barriers" {
@@ -7439,7 +7440,7 @@ test "WaveEngine: graph replay entry/exit and back-to-back exec_arena barrier" {
 /// Backend stand-in for the order window tests: logs what reaches the encoder.
 const WindowLog = struct {
     const wave = qs.wave_engine;
-    const Window = qs.mlx.order_window.Window;
+    const Window = quickmlx.mlx.order_window.Window;
     const Event = union(enum) { barrier, kernel: usize, bytes: u8, tgmem: usize, launch, end };
     var log: std.ArrayListUnmanaged(Event) = .empty;
     var raw: u8 = 0;
@@ -7626,7 +7627,7 @@ test "order window: random programs keep every conflicting pair in order with a 
 /// what the window sends. Every array that is still alive must hold the value that program order gives it.
 const FusionSim = struct {
     const L = WindowLog;
-    const ow = qs.mlx.order_window;
+    const ow = quickmlx.mlx.order_window;
     const BUFS = 14;
     /// Buffers 1 and 2 hold weights; the program never writes to them.
     const FIRST = 3;
@@ -7869,7 +7870,7 @@ test "order window: fusion never changes a value that can still be read, in rand
 
 test "order window: the usual program order of an MLP fuses" {
     const L = WindowLog;
-    const ow = qs.mlx.order_window;
+    const ow = quickmlx.mlx.order_window;
     var t: L = .{};
     t.start(16);
     defer t.stop();
@@ -7897,7 +7898,7 @@ test "order window: size 0 leaves the encoder alone, size 1 is program order" {
     var off: L = .{};
     off.start(0);
     try std.testing.expect(off.enc.vt == &off.vt);
-    try std.testing.expect(qs.mlx.order_window.forEncoder(&off.enc) == null);
+    try std.testing.expect(quickmlx.mlx.order_window.forEncoder(&off.enc) == null);
     off.stop();
 
     var one: L = .{};
@@ -7965,7 +7966,7 @@ test "order window: threadgroup memory of one operation does not reach its new n
     try std.testing.expectEqualDeep(@as([]const L.Event, &want), L.log.items);
     t.enc.bound_tgmem_mask = 0;
     t.window.endDirect(&t.enc);
-    try std.testing.expect(qs.mlx.order_window.forEncoder(&t.enc) == &t.window);
+    try std.testing.expect(quickmlx.mlx.order_window.forEncoder(&t.enc) == &t.window);
     t.close();
 }
 
@@ -8061,7 +8062,7 @@ test "op_contract: isWriteInputSlot and single-owner MAX_METAL_BUFFERS invariant
 }
 
 test "custom_kernel: CbC reflection encoder invariants (written_slots OR, null refusal, inline refusal) (#875)" {
-    const ck = qs.custom_kernel;
+    const ck = quickmlx.custom_kernel;
     const oc = qs.op_contract;
     var dummy_a: u8 = 0;
     var dummy_b: u8 = 0;
@@ -10774,7 +10775,7 @@ test "#1155 TensorLoc owner: nested replay buffer+inline patch, bounds/N3, slice
 }
 
 test "stock_route.routeMatmul matches stock MLX 0.33.0 NAX and non-NAX rules (#579)" {
-    const sr = qs.mlx.stock_route;
+    const sr = quickmlx.mlx.stock_route;
 
     // Boundaries that must fall back (M<=1, N<=1, K<=0, batch<=0).
     try std.testing.expect(sr.routeMatmul(.{
@@ -11076,7 +11077,7 @@ test "stock_route.routeMatmul matches stock MLX 0.33.0 NAX and non-NAX rules (#5
 }
 
 test "stock_route (#579): bf16 affine quantized_matmul takes stock's kernels at 6 and 8 bits" {
-    const sr = qs.mlx.stock_route;
+    const sr = quickmlx.mlx.stock_route;
     const base: sr.QmmCall = .{
         .mode = .affine,
         .dtype = .bfloat16,
@@ -11274,7 +11275,7 @@ test "stock_route (#579): bf16 affine quantized_matmul takes stock's kernels at 
 }
 
 test "stock_route (#1360): bf16 4-bit and 2-bit single-row decode + 1-to-1 MLX decision/mapping split" {
-    const sr = qs.mlx.stock_route;
+    const sr = quickmlx.mlx.stock_route;
     const base: sr.QmmCall = .{
         .mode = .affine,
         .dtype = .bfloat16,
@@ -11470,7 +11471,7 @@ test "stock_route (#1360): bf16 4-bit and 2-bit single-row decode + 1-to-1 MLX d
 }
 
 test "stock_route (#579): float32 affine quantized_matmul routes (NAX + non-NAX, transpose + non-transpose)" {
-    const sr = qs.mlx.stock_route;
+    const sr = quickmlx.mlx.stock_route;
     const base: sr.QmmCall = .{
         .mode = .affine,
         .dtype = .float32,
@@ -11625,7 +11626,7 @@ test "stock_route (#579): float32 affine quantized_matmul routes (NAX + non-NAX,
 }
 
 test "stock_route (#579): float16 affine quantized_matmul routes (NAX + non-NAX, transpose + non-transpose)" {
-    const sr = qs.mlx.stock_route;
+    const sr = quickmlx.mlx.stock_route;
     const base: sr.QmmCall = .{
         .mode = .affine,
         .dtype = .float16,
@@ -11776,7 +11777,7 @@ test "stock_route (#579): float16 affine quantized_matmul routes (NAX + non-NAX,
 }
 
 test "stock_gather_qmm: MLX 0.33.0's path, kernel name and grid for every kind of call" {
-    const g = qs.mlx.stock_gather_qmm;
+    const g = quickmlx.mlx.stock_gather_qmm;
     const base: g.Call = .{ .mode = .affine, .dtype = .bfloat16, .bits = 4, .group_size = 64, .transpose = true, .m = 1, .n = 128, .k = 512, .b = 340, .e = 8, .right_sorted = true, .supports_nax = true, .enable_tf32 = true, .arch_gen = 17, .arch_size = 's' };
     const Set = union(enum) { m: u32, n: u32, k: u32, b: u32, e: u32, bits: u32, group_size: u32, arch_gen: u32, transpose: bool, right_sorted: bool, supports_nax: bool, enable_tf32: bool, has_global_scale: bool };
     const Want = struct { set: []const Set = &.{}, mode: g.Mode = .affine, dtype: g.FloatDType = .bfloat16, name: []const u8, grid: [3]u32, tg: [3]u32 };
@@ -11836,7 +11837,7 @@ test "stock_gather_qmm: MLX 0.33.0's path, kernel name and grid for every kind o
 }
 
 test "stock_route (#579): float32 AddMM routes (gemv_wide, gemv/gemv_t, steel fused/splitk NAX + non-NAX)" {
-    const sr = qs.mlx.stock_route;
+    const sr = quickmlx.mlx.stock_route;
 
     // 1. gemv_wide: omlx.smoke.linear_f32 shape (M=2, N=8, K=64) -> nv2_kl32 on gen>=15, null on gen<15.
     {
@@ -12275,7 +12276,7 @@ test "mlx_sdpa_stock (#1302, #1345): single-owner stockSdpaChoice + plan + full 
 }
 
 test "stock_reduce (#1362): Stock MLX v0.33.0 reduction decision & kernel mapping contract" {
-    const sr = qs.mlx.stock_reduce;
+    const sr = quickmlx.mlx.stock_reduce;
 
     // Helper to build a contiguous ArrayMeta
     const makeContig = struct {
@@ -12477,7 +12478,7 @@ test "stock_reduce (#1362): Stock MLX v0.33.0 reduction decision & kernel mappin
 }
 
 test "stock_ternary (#1369): Select picks MLX 0.33.0's kernel, layout and grid" {
-    const st = qs.mlx.stock_ternary;
+    const st = quickmlx.mlx.stock_ternary;
     const Op = st.Operand;
     const scalar = Op{ .strides = @splat(0), .layout = .{ .data_size = 1, .contiguous = true, .row_contiguous = false, .col_contiguous = false } };
     const opOf = struct {
@@ -12523,7 +12524,7 @@ test "stock_ternary (#1369): Select picks MLX 0.33.0's kernel, layout and grid" 
 }
 
 test "stock_binary_two, logsumexp, searchsorted, cross_entropy, random (#1369): kernel names" {
-    const st = qs.mlx.stock_binary_two;
+    const st = quickmlx.mlx.stock_binary_two;
     const flags = struct {
         fn go(strides: []const i64, data_size: u64, contiguous: bool, row: bool, col: bool) st.Operand {
             var o: st.Operand = .{ .strides = @splat(0), .layout = .{ .data_size = data_size, .contiguous = contiguous, .row_contiguous = row, .col_contiguous = col } };
@@ -12537,7 +12538,7 @@ test "stock_binary_two, logsumexp, searchsorted, cross_entropy, random (#1369): 
     // Gapless, but neither row- nor column-major, as a permuted 3-D array is.
     const perm = flags(&.{ 1, 5 }, 65, true, false, false);
     const sh = [_]i32{ 5, 13 };
-    const Case = struct { name: []const u8, dt: qs.DType, a: st.Operand, b: st.Operand, out: qs.mlx.stock_binary.OutputLayoutFrom };
+    const Case = struct { name: []const u8, dt: qs.DType, a: st.Operand, b: st.Operand, out: quickmlx.mlx.stock_binary.OutputLayoutFrom };
     for ([_]Case{
         .{ .name = "ss_DivModfloat32", .dt = .float32, .a = scalar, .b = scalar, .out = .a },
         .{ .name = "sv_DivModint8", .dt = .int8, .a = scalar, .b = perm, .out = .b },
@@ -12547,22 +12548,22 @@ test "stock_binary_two, logsumexp, searchsorted, cross_entropy, random (#1369): 
     }) |c| {
         const d = st.decideDivMod(c.dt, &sh, c.a, c.b);
         try std.testing.expectEqualStrings(c.name, d.name.sliceZ());
-        try std.testing.expectEqual(c.out, qs.mlx.stock_binary.outputLayoutFrom(d.bopt));
+        try std.testing.expectEqual(c.out, quickmlx.mlx.stock_binary.outputLayoutFrom(d.bopt));
     }
     const big = flags(&.{1}, 70001, true, true, true);
     try std.testing.expectEqualStrings("vvn_DivModfloat16", st.decideDivMod(.float16, &.{70001}, big, big).name.sliceZ());
     try std.testing.expectEqualStrings("vv_DivModuint64", st.decideDivMod(.uint64, &.{70001}, big, big).name.sliceZ());
 
-    try std.testing.expectEqualStrings("block_logsumexp_float16", qs.mlx.stock_logsumexp.kernelName(.float16, 4096).sliceZ());
-    try std.testing.expectEqualStrings("looped_logsumexp_bfloat16", qs.mlx.stock_logsumexp.kernelName(.bfloat16, 4097).sliceZ());
-    try std.testing.expectEqualStrings("searchsorted_bool__right", qs.mlx.stock_searchsorted.kernelName(.bool_, true).sliceZ());
-    try std.testing.expectEqualStrings("cross_entropy_float32", qs.mlx.stock_cross_entropy.kernelName(.float32).sliceZ());
-    try std.testing.expectEqualStrings("arangeuint8", qs.mlx.stock_arange.kernelName(.uint8).sliceZ());
-    try std.testing.expectEqualStrings("rbits", qs.mlx.stock_random.kernelName(false));
+    try std.testing.expectEqualStrings("block_logsumexp_float16", quickmlx.mlx.stock_logsumexp.kernelName(.float16, 4096).sliceZ());
+    try std.testing.expectEqualStrings("looped_logsumexp_bfloat16", quickmlx.mlx.stock_logsumexp.kernelName(.bfloat16, 4097).sliceZ());
+    try std.testing.expectEqualStrings("searchsorted_bool__right", quickmlx.mlx.stock_searchsorted.kernelName(.bool_, true).sliceZ());
+    try std.testing.expectEqualStrings("cross_entropy_float32", quickmlx.mlx.stock_cross_entropy.kernelName(.float32).sliceZ());
+    try std.testing.expectEqualStrings("arangeuint8", quickmlx.mlx.stock_arange.kernelName(.uint8).sliceZ());
+    try std.testing.expectEqualStrings("rbits", quickmlx.mlx.stock_random.kernelName(false));
 }
 
 test "stock_kernel (#1369): collapse, 2-D grids and row slices match MLX 0.33.0" {
-    const sk = qs.mlx.stock_kernel;
+    const sk = quickmlx.mlx.stock_kernel;
     const strides = struct {
         fn go(v: []const i64) sk.Strides {
             var o: sk.Strides = @splat(0);
@@ -12605,7 +12606,7 @@ test "stock_kernel (#1369): collapse, 2-D grids and row slices match MLX 0.33.0"
 }
 
 test "stock_binary (#1362): routing contract matches Stock MLX v0.33.0" {
-    const sb = qs.mlx.stock_binary;
+    const sb = quickmlx.mlx.stock_binary;
 
     // 1. get_binary_op_type branches (mlx/backend/common/binary.h:19-35)
     const s = sb.ArrayLayout{ .data_size = 1, .contiguous = true, .row_contiguous = true, .col_contiguous = true };
@@ -12695,14 +12696,14 @@ test "mlx: #1380 computeUnaryV2Grid exact N=1 coverage and refusal" {
         // total = 65537 * 32769 = 2,147,581,953 (> 2^31 - 1, not a multiple of 65536).
         const shape = [_]i32{ 65537, 32769 };
         const strides = [_]i64{ 32769, 1 };
-        const g = qs.mlx.computeUnaryV2Grid(&shape, &strides, 1) orelse return error.ExpectedGrid;
+        const g = quickmlx.mlx.computeUnaryV2Grid(&shape, &strides, 1) orelse return error.ExpectedGrid;
         try std.testing.expectEqual(@as(u64, 65537) * 32769, @as(u64, g[0]) * @as(u64, g[1]));
     }
     {
         // total = 65536 * 65537 = 4,295,032,832 (> u32::MAX): factors into (65537, 65536).
         const shape = [_]i32{ 65536, 65537 };
         const strides = [_]i64{ 65537, 1 };
-        const g = qs.mlx.computeUnaryV2Grid(&shape, &strides, 1) orelse return error.ExpectedGrid;
+        const g = quickmlx.mlx.computeUnaryV2Grid(&shape, &strides, 1) orelse return error.ExpectedGrid;
         try std.testing.expectEqual(@as(u32, 65537), g[0]);
         try std.testing.expectEqual(@as(u32, 65536), g[1]);
     }
@@ -12710,20 +12711,20 @@ test "mlx: #1380 computeUnaryV2Grid exact N=1 coverage and refusal" {
         // Unfactorizable into (u32, u32) -> must refuse cleanly with null.
         const shape = [_]i32{ std.math.maxInt(i32), std.math.maxInt(i32), 3 };
         const strides = [_]i64{ 3 * @as(i64, std.math.maxInt(i32)), 3, 1 };
-        try std.testing.expectEqual(@as(?[2]u32, null), qs.mlx.computeUnaryV2Grid(&shape, &strides, 1));
+        try std.testing.expectEqual(@as(?[2]u32, null), quickmlx.mlx.computeUnaryV2Grid(&shape, &strides, 1));
     }
     {
         // N=4 with non-divisible dims (65537 x 65537): unary_v2 bounds-checks N > 1, so grid covers >= total.
         const shape = [_]i32{ 65537, 65537 };
         const strides = [_]i64{ 65537, 1 };
-        const g = qs.mlx.computeUnaryV2Grid(&shape, &strides, 4) orelse return error.ExpectedGrid;
+        const g = quickmlx.mlx.computeUnaryV2Grid(&shape, &strides, 4) orelse return error.ExpectedGrid;
         const total: u64 = @as(u64, 65537) * 65537;
         try std.testing.expect(@as(u64, g[0]) * @as(u64, g[1]) * 4 >= total);
     }
 }
 
 test "stock_route.routeMatmul follows MLX 0.33.0's rules for float16 and bfloat16 (#1369)" {
-    const sr = qs.mlx.stock_route;
+    const sr = quickmlx.mlx.stock_route;
     const base: sr.MatmulCall = .{
         .dtype = .bfloat16,
         .m = 73,
@@ -12796,7 +12797,7 @@ test "stock_route.routeMatmul follows MLX 0.33.0's rules for float16 and bfloat1
 }
 
 test "stock_route.BatchDims.collapse merges the axes MLX's collapse_contiguous_dims merges (#1369)" {
-    const B = qs.mlx.stock_route.BatchDims;
+    const B = quickmlx.mlx.stock_route.BatchDims;
     const none = B.collapse(&.{}, &.{}, &.{}, null);
     try std.testing.expectEqual(@as(u32, 1), none.ndim);
     try std.testing.expectEqual(@as(?u32, 1), none.count());
@@ -12822,7 +12823,7 @@ test "stock_route.BatchDims.collapse merges the axes MLX's collapse_contiguous_d
 }
 
 test "stock_sort.planSort matches Stock MLX 0.33.0 sort.cpp bn/multi-block/contiguous routing (#1369)" {
-    const ss = qs.mlx.stock_sort;
+    const ss = quickmlx.mlx.stock_sort;
 
     // 1. Single-block bn cutoffs (tn=4): 32 -> bn=32, 129 -> bn=64, 257 -> bn=128, 513 -> bn=256, 1025 -> bn=512.
     const p32 = try ss.planSort(.bfloat16, &.{ 4, 32 }, &.{ 32, 1 }, &.{ 32, 1 }, true, 1, true);
@@ -12892,7 +12893,7 @@ test "stock_sort.planSort matches Stock MLX 0.33.0 sort.cpp bn/multi-block/conti
 }
 
 test "stock_copy.planCopy and mapStockCopyUnit match Stock MLX 0.33.0 copy.cpp routing (#1369)" {
-    const sc = qs.mlx.stock_copy;
+    const sc = quickmlx.mlx.stock_copy;
     try std.testing.expectEqual(@as(u32, 1), sc.get_work_per_thread(.bfloat16, 1024));
     try std.testing.expectEqual(@as(u32, 4), sc.get_work_per_thread(.bfloat16, 65536));
     try std.testing.expectEqual(@as(u32, 8), sc.get_work_per_thread(.uint8, 65536));
@@ -12946,62 +12947,62 @@ test "stock_copy.planCopy and mapStockCopyUnit match Stock MLX 0.33.0 copy.cpp r
 test "chooseStockRmsNorm and chooseStockLayerNorm match Stock MLX 0.33.0 cutoffs and threadgroup sizing (#1356/#1369)" {
     // RMSNorm: RMS_N_READS=4, RMS_LOOPED_LIMIT=4096, SIMD=32.
     {
-        const p67 = try qs.mlx.chooseStockRmsNorm(.float16, 67, 1024);
+        const p67 = try quickmlx.mlx.chooseStockRmsNorm(.float16, 67, 1024);
         try std.testing.expectEqualStrings("rmsfloat16", p67.kernel);
         try std.testing.expectEqual(@as(u32, 32), p67.tg_size);
 
-        const p129 = try qs.mlx.chooseStockRmsNorm(.bfloat16, 129, 1024);
+        const p129 = try quickmlx.mlx.chooseStockRmsNorm(.bfloat16, 129, 1024);
         try std.testing.expectEqualStrings("rmsbfloat16", p129.kernel);
         try std.testing.expectEqual(@as(u32, 64), p129.tg_size);
 
-        const p4096 = try qs.mlx.chooseStockRmsNorm(.float32, 4096, 1024);
+        const p4096 = try quickmlx.mlx.chooseStockRmsNorm(.float32, 4096, 1024);
         try std.testing.expectEqualStrings("rmsfloat32", p4096.kernel);
         try std.testing.expectEqual(@as(u32, 1024), p4096.tg_size);
 
-        const p4097 = try qs.mlx.chooseStockRmsNorm(.float16, 4097, 1024);
+        const p4097 = try quickmlx.mlx.chooseStockRmsNorm(.float16, 4097, 1024);
         try std.testing.expectEqualStrings("rms_loopedfloat16", p4097.kernel);
         try std.testing.expectEqual(@as(u32, 1024), p4097.tg_size);
 
-        const p8192 = try qs.mlx.chooseStockRmsNorm(.bfloat16, 8192, 512);
+        const p8192 = try quickmlx.mlx.chooseStockRmsNorm(.bfloat16, 8192, 512);
         try std.testing.expectEqualStrings("rms_loopedbfloat16", p8192.kernel);
         try std.testing.expectEqual(@as(u32, 512), p8192.tg_size);
 
-        try std.testing.expectError(qs.Error.InvalidShape, qs.mlx.chooseStockRmsNorm(.float32, 4096, 512));
-        try std.testing.expectError(qs.Error.InvalidShape, qs.mlx.chooseStockRmsNorm(.float32, 0, 1024));
-        try std.testing.expectError(qs.Error.InvalidDType, qs.mlx.chooseStockRmsNorm(.int32, 64, 1024));
+        try std.testing.expectError(qs.Error.InvalidShape, quickmlx.mlx.chooseStockRmsNorm(.float32, 4096, 512));
+        try std.testing.expectError(qs.Error.InvalidShape, quickmlx.mlx.chooseStockRmsNorm(.float32, 0, 1024));
+        try std.testing.expectError(qs.Error.InvalidDType, quickmlx.mlx.chooseStockRmsNorm(.int32, 64, 1024));
     }
 
     // LayerNorm: N_READS=8 (single-row), looped_limit=6656, SIMD=32.
     {
-        const p37 = try qs.mlx.chooseStockLayerNorm(.float16, 37, 1024);
+        const p37 = try quickmlx.mlx.chooseStockLayerNorm(.float16, 37, 1024);
         try std.testing.expectEqualStrings("layer_normfloat16", p37.kernel);
         try std.testing.expectEqual(@as(u32, 32), p37.tg_size);
 
-        const p257 = try qs.mlx.chooseStockLayerNorm(.bfloat16, 257, 1024);
+        const p257 = try quickmlx.mlx.chooseStockLayerNorm(.bfloat16, 257, 1024);
         try std.testing.expectEqualStrings("layer_normbfloat16", p257.kernel);
         try std.testing.expectEqual(@as(u32, 64), p257.tg_size);
 
-        const p6656 = try qs.mlx.chooseStockLayerNorm(.float32, 6656, 1024);
+        const p6656 = try quickmlx.mlx.chooseStockLayerNorm(.float32, 6656, 1024);
         try std.testing.expectEqualStrings("layer_normfloat32", p6656.kernel);
         try std.testing.expectEqual(@as(u32, 832), p6656.tg_size);
 
-        const p6657 = try qs.mlx.chooseStockLayerNorm(.float16, 6657, 1024);
+        const p6657 = try quickmlx.mlx.chooseStockLayerNorm(.float16, 6657, 1024);
         try std.testing.expectEqualStrings("layer_norm_loopedfloat16", p6657.kernel);
         try std.testing.expectEqual(@as(u32, 1024), p6657.tg_size);
 
-        const p8192 = try qs.mlx.chooseStockLayerNorm(.bfloat16, 8192, 512);
+        const p8192 = try quickmlx.mlx.chooseStockLayerNorm(.bfloat16, 8192, 512);
         try std.testing.expectEqualStrings("layer_norm_loopedbfloat16", p8192.kernel);
         try std.testing.expectEqual(@as(u32, 512), p8192.tg_size);
 
         // Stock normalization.cpp:299 throws when single-row tg_size > maxTotalThreadsPerThreadgroup.
-        try std.testing.expectError(qs.Error.InvalidShape, qs.mlx.chooseStockLayerNorm(.float32, 6656, 512));
-        try std.testing.expectError(qs.Error.InvalidShape, qs.mlx.chooseStockLayerNorm(.float32, 0, 1024));
-        try std.testing.expectError(qs.Error.InvalidDType, qs.mlx.chooseStockLayerNorm(.int32, 64, 1024));
+        try std.testing.expectError(qs.Error.InvalidShape, quickmlx.mlx.chooseStockLayerNorm(.float32, 6656, 512));
+        try std.testing.expectError(qs.Error.InvalidShape, quickmlx.mlx.chooseStockLayerNorm(.float32, 0, 1024));
+        try std.testing.expectError(qs.Error.InvalidDType, quickmlx.mlx.chooseStockLayerNorm(.int32, 64, 1024));
     }
 }
 
-fn makeStockIndexingTestMeta(dt: qs.DType, dims: []const i32, row_contig: bool) qs.mlx.stock_indexing.ArrayMeta {
-    const si = qs.mlx.stock_indexing;
+fn makeStockIndexingTestMeta(dt: qs.DType, dims: []const i32, row_contig: bool) quickmlx.mlx.stock_indexing.ArrayMeta {
+    const si = quickmlx.mlx.stock_indexing;
     var shape: [si.MAX_DIMS]i32 = @splat(0);
     var strides: [si.MAX_DIMS]i64 = @splat(0);
     var size: u64 = 1;
@@ -13026,7 +13027,7 @@ fn makeStockIndexingTestMeta(dt: qs.DType, dims: []const i32, row_contig: bool) 
 }
 
 test "elementsAreDistinct refuses broadcast and overlapping layouts" {
-    const distinct = qs.mlx.slice_a_test.elementsAreDistinctForTest;
+    const distinct = quickmlx.mlx.slice_a_test.elementsAreDistinctForTest;
     try std.testing.expect(distinct(&.{ 3, 4 }, &.{ 4, 1 }));
     try std.testing.expect(distinct(&.{ 4, 3 }, &.{ 1, 4 }));
     try std.testing.expect(distinct(&.{ 3, 4 }, &.{ -8, 2 }));
@@ -13036,13 +13037,13 @@ test "elementsAreDistinct refuses broadcast and overlapping layouts" {
 }
 
 test "a run-time kernel is logged once per name" {
-    try std.testing.expect(qs.mlx.stock_indexing.firstJitTail("qs_test_tail_a"));
-    try std.testing.expect(!qs.mlx.stock_indexing.firstJitTail("qs_test_tail_a"));
-    try std.testing.expect(qs.mlx.stock_indexing.firstJitTail("qs_test_tail_b"));
+    try std.testing.expect(quickmlx.mlx.stock_indexing.firstJitTail("qs_test_tail_a"));
+    try std.testing.expect(!quickmlx.mlx.stock_indexing.firstJitTail("qs_test_tail_a"));
+    try std.testing.expect(quickmlx.mlx.stock_indexing.firstJitTail("qs_test_tail_b"));
 }
 
 test "stock_indexing (#1369): decideGather, decideGatherAxis, decideScatterAxis, decideScatter, decideMaskedScatter" {
-    const si = qs.mlx.stock_indexing;
+    const si = quickmlx.mlx.stock_indexing;
 
     // 1. decideGather: gather_front wpt=2 vs wpt=1, general gather, precompiled IDX_NDIM clamp, nidx=0, JIT tail
     const src_bf16 = makeStockIndexingTestMeta(.bfloat16, &.{ 1024, 64 }, true);
@@ -13167,8 +13168,8 @@ test "stock_indexing (#1369): decideGather, decideGatherAxis, decideScatterAxis,
 }
 
 test "stock_gated_delta & stock_sdpa_blocked (#1369): Stock MLX v0.33.0 decision and kernel-name contract" {
-    const gd = qs.mlx.stock_gated_delta;
-    const sb = qs.mlx.stock_sdpa_blocked;
+    const gd = quickmlx.mlx.stock_gated_delta;
+    const sb = quickmlx.mlx.stock_sdpa_blocked;
 
     // Supported shapes (gated_delta_update.cpp:54-61).
     try std.testing.expect(gd.supported_gated_delta_shape(16, 128, 32, 128));
@@ -13301,50 +13302,50 @@ test "stock_gated_delta & stock_sdpa_blocked (#1369): Stock MLX v0.33.0 decision
 test "stock_quantize (#1369): stockQuantizeDims and stockFpQuantKernelName match Stock MLX 0.33.0" {
     // get_quantize_kernel_dims (quantized.cpp:203-233, dequantize=false):
     // per_thread = max(group_size / 32, 1), nthreads = (rows * K) / per_thread, use_2d = nthreads > UINT_MAX.
-    const d16 = qs.mlx_mxfp.stockQuantizeDims(32, 64, 16);
+    const d16 = quickmlx.mlx_mxfp.stockQuantizeDims(32, 64, 16);
     try std.testing.expectEqual(@as(u32, 1), d16.per_thread);
     try std.testing.expectEqual(@as(u64, 2048), d16.nthreads);
     try std.testing.expect(!d16.use_2d);
     try std.testing.expectEqual(@as(u32, 64), d16.gx_2d);
 
-    const d32 = qs.mlx_mxfp.stockQuantizeDims(8, 512, 32);
+    const d32 = quickmlx.mlx_mxfp.stockQuantizeDims(8, 512, 32);
     try std.testing.expectEqual(@as(u32, 1), d32.per_thread);
     try std.testing.expectEqual(@as(u64, 4096), d32.nthreads);
     try std.testing.expect(!d32.use_2d);
 
-    const d64 = qs.mlx_mxfp.stockQuantizeDims(8, 512, 64);
+    const d64 = quickmlx.mlx_mxfp.stockQuantizeDims(8, 512, 64);
     try std.testing.expectEqual(@as(u32, 2), d64.per_thread);
     try std.testing.expectEqual(@as(u64, 2048), d64.nthreads);
     try std.testing.expectEqual(@as(u32, 256), d64.gx_2d);
 
-    const d128 = qs.mlx_mxfp.stockQuantizeDims(8, 512, 128);
+    const d128 = quickmlx.mlx_mxfp.stockQuantizeDims(8, 512, 128);
     try std.testing.expectEqual(@as(u32, 4), d128.per_thread);
     try std.testing.expectEqual(@as(u64, 1024), d128.nthreads);
     try std.testing.expectEqual(@as(u32, 128), d128.gx_2d);
 
     // 2D grid boundary when nthreads > maxInt(u32):
-    const d_2d = qs.mlx_mxfp.stockQuantizeDims(1_048_577, 4096, 32);
+    const d_2d = quickmlx.mlx_mxfp.stockQuantizeDims(1_048_577, 4096, 32);
     try std.testing.expect(d_2d.use_2d);
     try std.testing.expectEqual(@as(u32, 4096), d_2d.gx_2d);
 
     // All 12 stock FP quantize kernel names + invalid dtype refusal:
-    try std.testing.expectEqualStrings("mxfp8_quantize_float_gs_32_b_8_hgs_0", try qs.mlx_mxfp.stockFpQuantKernelName(.mxfp8, .float32, false));
-    try std.testing.expectEqualStrings("mxfp8_quantize_half_gs_32_b_8_hgs_0", try qs.mlx_mxfp.stockFpQuantKernelName(.mxfp8, .float16, false));
-    try std.testing.expectEqualStrings("mxfp8_quantize_bfloat16_t_gs_32_b_8_hgs_0", try qs.mlx_mxfp.stockFpQuantKernelName(.mxfp8, .bfloat16, false));
-    try std.testing.expectEqualStrings("mxfp4_quantize_float_gs_32_b_4_hgs_0", try qs.mlx_mxfp.stockFpQuantKernelName(.mxfp4, .float32, false));
-    try std.testing.expectEqualStrings("mxfp4_quantize_half_gs_32_b_4_hgs_0", try qs.mlx_mxfp.stockFpQuantKernelName(.mxfp4, .float16, false));
-    try std.testing.expectEqualStrings("mxfp4_quantize_bfloat16_t_gs_32_b_4_hgs_0", try qs.mlx_mxfp.stockFpQuantKernelName(.mxfp4, .bfloat16, false));
-    try std.testing.expectEqualStrings("nvfp4_quantize_float_gs_16_b_4_hgs_0", try qs.mlx_mxfp.stockFpQuantKernelName(.nvfp4, .float32, false));
-    try std.testing.expectEqualStrings("nvfp4_quantize_half_gs_16_b_4_hgs_0", try qs.mlx_mxfp.stockFpQuantKernelName(.nvfp4, .float16, false));
-    try std.testing.expectEqualStrings("nvfp4_quantize_bfloat16_t_gs_16_b_4_hgs_0", try qs.mlx_mxfp.stockFpQuantKernelName(.nvfp4, .bfloat16, false));
-    try std.testing.expectEqualStrings("nvfp4_quantize_float_gs_16_b_4_hgs_1", try qs.mlx_mxfp.stockFpQuantKernelName(.nvfp4, .float32, true));
-    try std.testing.expectEqualStrings("nvfp4_quantize_half_gs_16_b_4_hgs_1", try qs.mlx_mxfp.stockFpQuantKernelName(.nvfp4, .float16, true));
-    try std.testing.expectEqualStrings("nvfp4_quantize_bfloat16_t_gs_16_b_4_hgs_1", try qs.mlx_mxfp.stockFpQuantKernelName(.nvfp4, .bfloat16, true));
-    try std.testing.expectError(qs.Error.InvalidDType, qs.mlx_mxfp.stockFpQuantKernelName(.mxfp8, .int32, false));
+    try std.testing.expectEqualStrings("mxfp8_quantize_float_gs_32_b_8_hgs_0", try quickmlx.mlx_mxfp.stockFpQuantKernelName(.mxfp8, .float32, false));
+    try std.testing.expectEqualStrings("mxfp8_quantize_half_gs_32_b_8_hgs_0", try quickmlx.mlx_mxfp.stockFpQuantKernelName(.mxfp8, .float16, false));
+    try std.testing.expectEqualStrings("mxfp8_quantize_bfloat16_t_gs_32_b_8_hgs_0", try quickmlx.mlx_mxfp.stockFpQuantKernelName(.mxfp8, .bfloat16, false));
+    try std.testing.expectEqualStrings("mxfp4_quantize_float_gs_32_b_4_hgs_0", try quickmlx.mlx_mxfp.stockFpQuantKernelName(.mxfp4, .float32, false));
+    try std.testing.expectEqualStrings("mxfp4_quantize_half_gs_32_b_4_hgs_0", try quickmlx.mlx_mxfp.stockFpQuantKernelName(.mxfp4, .float16, false));
+    try std.testing.expectEqualStrings("mxfp4_quantize_bfloat16_t_gs_32_b_4_hgs_0", try quickmlx.mlx_mxfp.stockFpQuantKernelName(.mxfp4, .bfloat16, false));
+    try std.testing.expectEqualStrings("nvfp4_quantize_float_gs_16_b_4_hgs_0", try quickmlx.mlx_mxfp.stockFpQuantKernelName(.nvfp4, .float32, false));
+    try std.testing.expectEqualStrings("nvfp4_quantize_half_gs_16_b_4_hgs_0", try quickmlx.mlx_mxfp.stockFpQuantKernelName(.nvfp4, .float16, false));
+    try std.testing.expectEqualStrings("nvfp4_quantize_bfloat16_t_gs_16_b_4_hgs_0", try quickmlx.mlx_mxfp.stockFpQuantKernelName(.nvfp4, .bfloat16, false));
+    try std.testing.expectEqualStrings("nvfp4_quantize_float_gs_16_b_4_hgs_1", try quickmlx.mlx_mxfp.stockFpQuantKernelName(.nvfp4, .float32, true));
+    try std.testing.expectEqualStrings("nvfp4_quantize_half_gs_16_b_4_hgs_1", try quickmlx.mlx_mxfp.stockFpQuantKernelName(.nvfp4, .float16, true));
+    try std.testing.expectEqualStrings("nvfp4_quantize_bfloat16_t_gs_16_b_4_hgs_1", try quickmlx.mlx_mxfp.stockFpQuantKernelName(.nvfp4, .bfloat16, true));
+    try std.testing.expectError(qs.Error.InvalidDType, quickmlx.mlx_mxfp.stockFpQuantKernelName(.mxfp8, .int32, false));
 }
 
 test "stock_conv.dispatch_conv_1D matches stock MLX 0.33.0 conv_1D_gpu dispatch rules (#1369)" {
-    const sc = qs.mlx.stock_conv;
+    const sc = quickmlx.mlx.stock_conv;
     const Route = union(enum) { one: sc.Route1D, two: sc.Route2D };
     const mk = struct {
         fn call(
@@ -13461,7 +13462,7 @@ test "stock_conv.dispatch_conv_1D matches stock MLX 0.33.0 conv_1D_gpu dispatch 
 }
 
 test "stock_route (#1000): non-NAX plain MXFP8 and MXFP4 quantized_matmul routing" {
-    const sr = qs.mlx.stock_route;
+    const sr = quickmlx.mlx.stock_route;
 
     const base_m4: sr.QmmCall = .{
         .mode = .mxfp8,
@@ -13637,7 +13638,7 @@ test "stock_route (#1000): non-NAX plain MXFP8 and MXFP4 quantized_matmul routin
 }
 
 test "stock_matmul_ext (#1369): segmented_mm, block_masked_mm/gemv_masked, gather_mm routing" {
-    const sm = qs.mlx.stock_matmul_ext;
+    const sm = quickmlx.mlx.stock_matmul_ext;
 
     // 1. segmented_mm: NAX (bk=64/128/256) vs non-NAX (GEMM_TPARAM_MACRO).
     {
@@ -13760,8 +13761,8 @@ test "stock_matmul_ext (#1369): segmented_mm, block_masked_mm/gemv_masked, gathe
 }
 
 test "compile_fuse (#1351): prebuilt activation chain matcher and stock_binary routing" {
-    const cf = qs.mlx.compile_fuse;
-    const sb = qs.mlx.stock_binary;
+    const cf = quickmlx.mlx.compile_fuse;
+    const sb = quickmlx.mlx.stock_binary;
 
     for ([_]qs.DType{ .bfloat16, .float16, .float32 }) |dt| {
         const s = struct {
@@ -13897,7 +13898,7 @@ test "compile_fuse (#1351): prebuilt activation chain matcher and stock_binary r
         }
 
         // 6. KGDAG fusion catalog & strided planner for fused binary ops (and legacy hand-written ops removed)
-        const kc = qs.mlx.kgdag_compiled;
+        const kc = quickmlx.mlx.kgdag_compiled;
         const shp = [_]i32{ 2, 16 };
         const str_a = [_]i64{ 16, 1 };
         const str_b = [_]i64{ 0, 1 };
@@ -13921,25 +13922,25 @@ test "compile_fuse (#1351): prebuilt activation chain matcher and stock_binary r
     // Strided planner refuses i32 offset overflow cleanly (falls through to 64-bit compile_kernel).
     const huge_shp = [_]i32{ 1024, 1024 };
     const huge_str = [_]i64{ 4_000_000, 1 };
-    try std.testing.expectEqual(@as(?qs.mlx.kgdag_compiled.StridedPlan1, null), qs.mlx.kgdag_compiled.planUnaryStrided(.bfloat16, &huge_shp, &huge_str, 1024 * 1024));
+    try std.testing.expectEqual(@as(?quickmlx.mlx.kgdag_compiled.StridedPlan1, null), quickmlx.mlx.kgdag_compiled.planUnaryStrided(.bfloat16, &huge_shp, &huge_str, 1024 * 1024));
     // Negative-stride flipped 7D view fits in i32 and produces exact negative strides.
     const flip_shp = [_]i32{ 2, 2, 2, 2, 2, 2, 3 };
     const flip_str = [_]i64{ -96, -48, -24, -12, -6, -3, -1 };
-    const fp = qs.mlx.kgdag_compiled.planUnaryStrided(.bfloat16, &flip_shp, &flip_str, 192) orelse return error.ExpectedPlan;
+    const fp = quickmlx.mlx.kgdag_compiled.planUnaryStrided(.bfloat16, &flip_shp, &flip_str, 192) orelse return error.ExpectedPlan;
     try std.testing.expectEqual(@as(i32, -1), fp.params.a0);
     // Transposed 2D inputs (non-unit innermost stride) select wpt=1; unit/broadcast inputs keep wide wpt.
     const trans_shp = [_]i32{ 2048, 2560 };
     const trans_str = [_]i64{ 1, 2048 };
     const bcast_str = [_]i64{ 0, 1 };
-    const tp1 = qs.mlx.kgdag_compiled.planUnaryStrided(.bfloat16, &trans_shp, &trans_str, 2048 * 2560) orelse return error.ExpectedPlan;
+    const tp1 = quickmlx.mlx.kgdag_compiled.planUnaryStrided(.bfloat16, &trans_shp, &trans_str, 2048 * 2560) orelse return error.ExpectedPlan;
     try std.testing.expectEqual(@as(u32, 1), tp1.params.wpt);
-    const tp2 = qs.mlx.kgdag_compiled.planBinaryStrided(.bfloat16, .General, &trans_shp, &trans_str, &bcast_str, 2048 * 2560) orelse return error.ExpectedPlan;
+    const tp2 = quickmlx.mlx.kgdag_compiled.planBinaryStrided(.bfloat16, .General, &trans_shp, &trans_str, &bcast_str, 2048 * 2560) orelse return error.ExpectedPlan;
     try std.testing.expectEqual(@as(u32, 1), tp2.params.wpt);
-    const svp = qs.mlx.kgdag_compiled.planBinaryStrided(.bfloat16, .ScalarVector, &.{ 2048, 9216 }, &.{ 0, 0 }, &.{ 9216, 1 }, 2048 * 9216) orelse return error.ExpectedPlan;
+    const svp = quickmlx.mlx.kgdag_compiled.planBinaryStrided(.bfloat16, .ScalarVector, &.{ 2048, 9216 }, &.{ 0, 0 }, &.{ 9216, 1 }, 2048 * 9216) orelse return error.ExpectedPlan;
     try std.testing.expectEqual(@as(u32, 4), svp.params.wpt);
-    const s4p = qs.mlx.kgdag_compiled.planBinaryStrided(.bfloat16, .General, &.{ 16, 8, 64, 64 }, &.{ 32768, 64, 512, 1 }, &.{ 0, 4096, 64, 1 }, 16 * 8 * 64 * 64) orelse return error.ExpectedPlan;
+    const s4p = quickmlx.mlx.kgdag_compiled.planBinaryStrided(.bfloat16, .General, &.{ 16, 8, 64, 64 }, &.{ 32768, 64, 512, 1 }, &.{ 0, 4096, 64, 1 }, 16 * 8 * 64 * 64) orelse return error.ExpectedPlan;
     try std.testing.expectEqual(@as(u32, 2), s4p.params.wpt);
-    try std.testing.expectEqual(@as(?qs.mlx.kgdag_compiled.StridedPlan1, null), qs.mlx.kgdag_compiled.planUnaryStrided(.bfloat16, &.{}, &.{}, @as(u64, qs.mlx.kgdag_compiled.MAX_CONTIG_ELEMS) + 1));
+    try std.testing.expectEqual(@as(?quickmlx.mlx.kgdag_compiled.StridedPlan1, null), quickmlx.mlx.kgdag_compiled.planUnaryStrided(.bfloat16, &.{}, &.{}, @as(u64, quickmlx.mlx.kgdag_compiled.MAX_CONTIG_ELEMS) + 1));
 }
 
 test "#1369: captureStart / captureStop route through hal.VTable and QsBackendVTable C bridge" {
@@ -14018,13 +14019,13 @@ test "#1369: captureStart / captureStop route through hal.VTable and QsBackendVT
     try std.testing.expectEqual(@as(usize, 0x4242), Rec.last_dev);
 
     // mlx_metal_set_metallib_path is accepted with no effect (kernels are embedded).
-    try std.testing.expectEqual(@as(c_int, 0), qs.mlx.mlx_metal_set_metallib_path(""));
-    try std.testing.expectEqual(@as(c_int, 0), qs.mlx.mlx_metal_set_metallib_path("/tmp/ignored.metallib"));
-    try std.testing.expectEqual(@as(c_int, 0), qs.mlx.mlx_metal_set_metallib_path(null));
+    try std.testing.expectEqual(@as(c_int, 0), quickmlx.mlx.mlx_metal_set_metallib_path(""));
+    try std.testing.expectEqual(@as(c_int, 0), quickmlx.mlx.mlx_metal_set_metallib_path("/tmp/ignored.metallib"));
+    try std.testing.expectEqual(@as(c_int, 0), quickmlx.mlx.mlx_metal_set_metallib_path(null));
 }
 
 test "compile_fuse (#1351 PR 2): extra activations, hc_act, gdn_g, and gdn_g_beta matcher" {
-    const cf = qs.mlx.compile_fuse;
+    const cf = quickmlx.mlx.compile_fuse;
 
     for ([_]qs.DType{ .bfloat16, .float16, .float32 }) |dt| {
         const sc = struct {
@@ -14201,7 +14202,7 @@ test "compile_fuse (#1351 PR 2): extra activations, hc_act, gdn_g, and gdn_g_bet
 
         // GPT-OSS / MiniMax SwigluOAI(gate, x, alpha, limit) with captured scalars
         {
-            const sb = qs.mlx.stock_binary;
+            const sb = quickmlx.mlx.stock_binary;
             const dts2 = [_]qs.DType{ dt, dt };
             const param_sets = [_][2]f32{ .{ 1.702, 7.0 }, .{ 1.5, 5.0 } };
             for (param_sets) |ps| {
@@ -14274,7 +14275,7 @@ test "compile_fuse (#1351 PR 2): extra activations, hc_act, gdn_g, and gdn_g_bet
             }
 
             // KGDAG kernel availability & strided planning for swiglu_oai
-            const kc = qs.mlx.kgdag_compiled;
+            const kc = quickmlx.mlx.kgdag_compiled;
             const shp = [_]i32{ 2, 16 };
             const str_a = [_]i64{ 16, 1 };
             const str_b = [_]i64{ 1, 2 };
@@ -14288,7 +14289,7 @@ test "compile_fuse (#1351 PR 2): extra activations, hc_act, gdn_g, and gdn_g_bet
 }
 
 test "#1231: views made from bufferless tensors are refused where created with op, error, and shape/dtype" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const ErrCap = struct {
         calls: usize = 0,
         len: usize = 0,
@@ -14409,7 +14410,7 @@ test "#1231: views made from bufferless tensors are refused where created with o
 }
 
 test "#1231: runtime error-recording check catches unrecorded -1 and passes across failing mlx_* exports" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const ErrCap = struct {
         calls: usize = 0,
         len: usize = 0,
@@ -14564,7 +14565,7 @@ test "#1231: runtime error-recording check catches unrecorded -1 and passes acro
 }
 
 test "#1231 Row 5: swallowed stream-drain flush error leaves no ErrFrame or global error behind" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const sa = m.slice_a_test;
     const Stub = struct {
         var dummy_q: u8 = 0;
@@ -14651,7 +14652,7 @@ test "#1231 Row 5: swallowed stream-drain flush error leaves no ErrFrame or glob
 }
 
 test "#1231 Row 6 & Row 7a: map iterator return codes and cross-thread ErrFrame isolation" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const ErrCap = struct {
         mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER,
         calls: usize = 0,
@@ -14731,7 +14732,7 @@ test "#1231 Row 6 & Row 7a: map iterator return codes and cross-thread ErrFrame 
 }
 
 test "#1231: user closures and error handlers run outside outer ErrFrame without losing or doubling errors" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const ErrCap = struct {
         calls: usize = 0,
         len: usize = 0,
@@ -14843,7 +14844,7 @@ test "#1231: user closures and error handlers run outside outer ErrFrame without
 }
 
 test "#1231: concurrent mlx_set_error_handler dtor waits until in-flight error handler returns" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const S = struct {
         extern "c" fn usleep(usec: c_uint) c_int;
         var entered = std.atomic.Value(bool).init(false);
@@ -14894,7 +14895,7 @@ test "#1231: concurrent mlx_set_error_handler dtor waits until in-flight error h
 }
 
 test "#1450: fallible handle constructors, closure rc, re-entrant handler, long messages, nested handoff, and error-union entry points" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const ErrCap = struct {
         calls: usize = 0,
         len: usize = 0,
@@ -15248,7 +15249,7 @@ test "#1450: fallible handle constructors, closure rc, re-entrant handler, long 
 }
 
 test "#546: mlx_* refusals return stock MLX error code 1 while map not-found/end stay 2" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     try std.testing.expectEqual(@as(c_int, 1), m.MLX_ERR);
     const ErrCap = struct {
         calls: usize = 0,
@@ -15328,7 +15329,7 @@ test {
 }
 
 test "mlx_compat: #1514 kv_alloc scope: take closes the rule until leave" {
-    const kv = qs.mlx.kv_alloc;
+    const kv = quickmlx.mlx.kv_alloc;
     const outer = kv.enter(.grow);
     defer kv.leave(outer);
     const got = kv.take();
@@ -15339,7 +15340,7 @@ test "mlx_compat: #1514 kv_alloc scope: take closes the rule until leave" {
 }
 
 test "#1484: CPU float64 x complex64 matmul/addmm (test_eig path) and mlx_load_gguf / mlx_io_gguf" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const cpu = m.mlx_default_cpu_stream_new();
     defer _ = m.mlx_stream_free(cpu);
     const gpu = m.mlx_default_gpu_stream_new();
@@ -15804,7 +15805,7 @@ test "#1484: CPU float64 x complex64 matmul/addmm (test_eig path) and mlx_load_g
 }
 
 test "random keys: one sequence per thread, seeding one leaves the others alone" {
-    const RandomSequence = qs.mlx.RandomSequence;
+    const RandomSequence = quickmlx.mlx.RandomSequence;
     const T = struct {
         fn run(out: *[2][2]u32) void {
             out[0] = RandomSequence.next(); // unseeded: time + count
@@ -15830,7 +15831,7 @@ test "random keys: one sequence per thread, seeding one leaves the others alone"
 }
 
 test "stock_fft: planFft covers Stockham, Rader, Bluestein, four-step pow2, and multi-upload Bluestein" {
-    const sf = qs.mlx.stock_fft;
+    const sf = quickmlx.mlx.stock_fft;
     const p64 = try sf.planFft(64);
     try std.testing.expect(!p64.four_step);
     try std.testing.expectEqual(@as(i32, 1), p64.rader_n);
@@ -15874,31 +15875,31 @@ test "stock_fft: complex64 GPU array is refused by uint64/generic GPU ops (never
     // dispatching a uint64 kernel.
     const vals = [_][2]f32{ .{ 1.0, 2.0 }, .{ 3.0, 4.0 } };
     const dims = [_]c_int{2};
-    const c_arr = qs.mlx.mlx_array_new_data(&vals, &dims, 1, .complex64);
+    const c_arr = quickmlx.mlx.mlx_array_new_data(&vals, &dims, 1, .complex64);
     try std.testing.expect(c_arr.ctx != null);
-    defer _ = qs.mlx.mlx_array_free(c_arr);
+    defer _ = quickmlx.mlx.mlx_array_free(c_arr);
 
-    const s = qs.mlx.mlx_default_gpu_stream_new();
-    var out = qs.mlx.mlx_array_new();
-    defer _ = qs.mlx.mlx_array_free(out);
+    const s = quickmlx.mlx.mlx_default_gpu_stream_new();
+    var out = quickmlx.mlx.mlx_array_new();
+    defer _ = quickmlx.mlx.mlx_array_free(out);
 
-    try std.testing.expect(qs.mlx.mlx_bitwise_and(&out, c_arr, c_arr, s) != 0);
-    try std.testing.expect(qs.mlx.mlx_bitwise_xor(&out, c_arr, c_arr, s) != 0);
-    try std.testing.expect(qs.mlx.mlx_bitwise_invert(&out, c_arr, s) != 0);
-    try std.testing.expect(qs.mlx.mlx_left_shift(&out, c_arr, c_arr, s) != 0);
-    try std.testing.expect(qs.mlx.mlx_right_shift(&out, c_arr, c_arr, s) != 0);
-    try std.testing.expect(qs.mlx.mlx_argmax(&out, c_arr, false, s) != 0);
-    try std.testing.expect(qs.mlx.mlx_remainder(&out, c_arr, c_arr, s) != 0);
-    try std.testing.expect(qs.mlx.mlx_sigmoid(&out, c_arr, s) != 0);
-    try std.testing.expect(qs.mlx.mlx_erf(&out, c_arr, s) != 0);
-    try std.testing.expect(qs.mlx.mlx_ceil(&out, c_arr, s) != 0);
-    try std.testing.expect(qs.mlx.mlx_floor(&out, c_arr, s) != 0);
-    qs.mlx.dropLatchedErrorUnless(false);
+    try std.testing.expect(quickmlx.mlx.mlx_bitwise_and(&out, c_arr, c_arr, s) != 0);
+    try std.testing.expect(quickmlx.mlx.mlx_bitwise_xor(&out, c_arr, c_arr, s) != 0);
+    try std.testing.expect(quickmlx.mlx.mlx_bitwise_invert(&out, c_arr, s) != 0);
+    try std.testing.expect(quickmlx.mlx.mlx_left_shift(&out, c_arr, c_arr, s) != 0);
+    try std.testing.expect(quickmlx.mlx.mlx_right_shift(&out, c_arr, c_arr, s) != 0);
+    try std.testing.expect(quickmlx.mlx.mlx_argmax(&out, c_arr, false, s) != 0);
+    try std.testing.expect(quickmlx.mlx.mlx_remainder(&out, c_arr, c_arr, s) != 0);
+    try std.testing.expect(quickmlx.mlx.mlx_sigmoid(&out, c_arr, s) != 0);
+    try std.testing.expect(quickmlx.mlx.mlx_erf(&out, c_arr, s) != 0);
+    try std.testing.expect(quickmlx.mlx.mlx_ceil(&out, c_arr, s) != 0);
+    try std.testing.expect(quickmlx.mlx.mlx_floor(&out, c_arr, s) != 0);
+    quickmlx.mlx.dropLatchedErrorUnless(false);
 }
 
 test "#1369 stock_slicing: normalizeDynamicSliceInputs, validateDynamicSliceSize, computeDynamicSliceUpdateShape, dynamic copy plans" {
-    const ss = qs.mlx.stock_slicing;
-    const sc = qs.mlx.stock_copy;
+    const ss = quickmlx.mlx.stock_slicing;
+    const sc = quickmlx.mlx.stock_copy;
 
     // 1. normalizeDynamicSliceInputs (mlx/ops.cpp:766-813)
     const ok1 = try ss.normalizeDynamicSliceInputs(3, 1, 2, .int32, &.{ -1, 0 });
@@ -15947,7 +15948,7 @@ test "#1369 stock_slicing: normalizeDynamicSliceInputs, validateDynamicSliceSize
 }
 
 test "port-1369-part2 #2: CPU-stream FFT matches MLX pocketfft r2c/c2r/c2c/fftblue bit-for-bit" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const cpu_s = m.mlx_default_cpu_stream_new();
     defer _ = m.mlx_stream_free(cpu_s);
 
@@ -16078,7 +16079,7 @@ test "port-1369-part2 #2: CPU-stream FFT matches MLX pocketfft r2c/c2r/c2c/fftbl
 }
 
 test "mlx_compat: #1369 single-owner MLX_ENABLE_TF32 and MLX_DISABLE_COMPILE follow qsenv and runtime overrides" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     defer {
         m.setEnableTf32Override(null);
         m.setEnableInt8QmmOverride(null);
@@ -16121,7 +16122,7 @@ test "mlx_compat: #1369 single-owner MLX_ENABLE_TF32 and MLX_DISABLE_COMPILE fol
 }
 
 test "stock_route: collapseGatherIndexDims matches MLX add_gather_strides_and_shapes" {
-    const sr = qs.mlx.stock_route;
+    const sr = quickmlx.mlx.stock_route;
 
     // 1. gpt-oss MoE decode: lhs broadcast [1,1] -> [1,1,4] (stride 0), rhs sliced [1,1,4] from [1,1,32].
     const c_gptoss = sr.collapseGatherIndexDims(&.{ 1, 1, 4 }, &.{ 0, 0, 0 }, &.{ 32, 32, 1 });
@@ -16167,7 +16168,7 @@ test "stock_route: collapseGatherIndexDims matches MLX add_gather_strides_and_sh
 }
 
 test "#1468 stock_unary planUnaryPair: ToFP8 and FromFP8 kernel names and wpt" {
-    const su = qs.mlx.stock_unary;
+    const su = quickmlx.mlx.stock_unary;
     // Small contiguous -> v_
     const p1 = try su.planUnaryPair(.ToFP8, .float16, .uint8, &.{ 4, 8 }, &.{ 8, 1 }, 32, 32, true);
     try std.testing.expectEqualStrings("v_ToFP8float16uint8", p1.fnNameZ());
@@ -16190,7 +16191,7 @@ test "#1468 stock_unary planUnaryPair: ToFP8 and FromFP8 kernel names and wpt" {
 }
 
 test "#1468 stock_qqmm planQqmm and planGatherQqmm cover MLX 0.33.0 paths" {
-    const sq = qs.mlx.stock_qqmm;
+    const sq = quickmlx.mlx.stock_qqmm;
     const base_q: sq.QqmmCall = .{
         .mode = .nvfp4,
         .dtype = .bfloat16,
@@ -16296,7 +16297,7 @@ test "#1468 stock_qqmm planQqmm and planGatherQqmm cover MLX 0.33.0 paths" {
 }
 
 test "stock_route (#1468): nvfp4 qmv_fast selects narrow r_2 on M5 Max (gen 17 s, N >= 4096)" {
-    const sr = qs.mlx.stock_route;
+    const sr = quickmlx.mlx.stock_route;
     // M5 Max (gen 17, size 's'): nvfp4 qmv_fast with N >= 4096 selects r_2, bn=4.
     const r_narrow = sr.routeQmm(.{
         .mode = .nvfp4,
@@ -16362,7 +16363,7 @@ test "stock_route (#1468): nvfp4 qmv_fast selects narrow r_2 on M5 Max (gen 17 s
 }
 
 test "#1369 part3: stock_route batched/1-bit/nvfp4 QMM routing" {
-    const sr = qs.mlx.stock_route;
+    const sr = quickmlx.mlx.stock_route;
 
     // 1. 1-bit affine routes to `.kg_ops_mlx_all_quantized{,_nax}` across vector & matrix paths.
     {
@@ -16541,7 +16542,7 @@ test "#1369 part3: stock_route batched/1-bit/nvfp4 QMM routing" {
 }
 
 test "stock_route: #1484 complex64 matmul and gemv routing (non-NAX, small-dev tile, split-K complex64 partials)" {
-    const sr = qs.mlx.stock_route;
+    const sr = quickmlx.mlx.stock_route;
 
     // 1. Even when supports_nax = true, complex64 never routes to NAX; small device ('g') uses bm64_bn32_bk8_wm4_wn1.
     const r_small = sr.routeMatmul(.{
@@ -16601,7 +16602,7 @@ test "stock_route: #1484 complex64 matmul and gemv routing (non-NAX, small-dev t
 }
 
 test "#1477 prewarm: build-generated manifest, SCHEDULE ordering, device filtering, and QS_NO_PREWARM opt-out" {
-    const pw = qs.mlx.prewarm;
+    const pw = quickmlx.mlx.prewarm;
 
     // 1. Build-generated prewarm manifest is non-empty and every entry is a precompiled unit
     //    whose prewarm mode is declared in its `.unit` sidecar.
@@ -16672,7 +16673,7 @@ test "#1477 prewarm: build-generated manifest, SCHEDULE ordering, device filteri
 }
 
 test "#1477 prewarm: foreground compile backoff, immediate stop cancellation, and concurrent start/stop race safety" {
-    const pw = qs.mlx.prewarm;
+    const pw = quickmlx.mlx.prewarm;
 
     const State = struct {
         var calls: std.atomic.Value(u32) = .init(0);
@@ -16796,9 +16797,9 @@ fn fnConstantsEqual(a: qs.FnConstants, b: qs.FnConstants) bool {
     return true;
 }
 
-fn prewarmKeyMatchesRuntimeChooser(item: qs.mlx.prewarm.PrewarmItem, arch_char: u8) !bool {
+fn prewarmKeyMatchesRuntimeChooser(item: quickmlx.mlx.prewarm.PrewarmItem, arch_char: u8) !bool {
     const sdpa = qs.mlx_sdpa_stock;
-    const sr = qs.mlx.stock_route;
+    const sr = quickmlx.mlx.stock_route;
     switch (item.unit_id) {
         .kg_ops_mlx_steel_attention_nax => {
             const want_fc = sdpa.buildFullFc(true, true, false, true, false, false, -1);
@@ -16842,8 +16843,8 @@ fn prewarmKeyMatchesRuntimeChooser(item: qs.mlx.prewarm.PrewarmItem, arch_char: 
                     .B = 1,
                     .H = item.sdpa_2pass_gqa,
                     .kvH = 1,
-                    .qL = qs.mlx.prewarm.SDPA_2PASS_PREWARM_QL,
-                    .kL = qs.mlx.prewarm.SDPA_2PASS_PREWARM_KL,
+                    .qL = quickmlx.mlx.prewarm.SDPA_2PASS_PREWARM_QL,
+                    .kL = quickmlx.mlx.prewarm.SDPA_2PASS_PREWARM_KL,
                     .D = 128,
                     .V_D = 128,
                     .dtype = .bfloat16,
@@ -16926,7 +16927,7 @@ fn prewarmKeyMatchesRuntimeChooser(item: qs.mlx.prewarm.PrewarmItem, arch_char: 
 }
 
 fn scheduleCoversSdpa2Pass(
-    items: []const qs.mlx.prewarm.PrewarmItem,
+    items: []const quickmlx.mlx.prewarm.PrewarmItem,
     arch_char: u8,
     gqa: u32,
     dt: qs.DType,
@@ -16943,8 +16944,8 @@ fn scheduleCoversSdpa2Pass(
             .B = 1,
             .H = gqa,
             .kvH = 1,
-            .qL = qs.mlx.prewarm.SDPA_2PASS_PREWARM_QL,
-            .kL = qs.mlx.prewarm.SDPA_2PASS_PREWARM_KL,
+            .qL = quickmlx.mlx.prewarm.SDPA_2PASS_PREWARM_QL,
+            .kL = quickmlx.mlx.prewarm.SDPA_2PASS_PREWARM_KL,
             .D = d,
             .V_D = d,
             .dtype = dt,
@@ -16962,7 +16963,7 @@ fn scheduleCoversSdpa2Pass(
     const want_fc = sdpa.buildVectorFc(false, false, false, false, @intCast(blocks), -1);
     for (items) |raw_item| {
         if (raw_item.unit_id != .kg_ops_mlx_scaled_dot_product_attention) continue;
-        const item = qs.mlx.prewarm.resolveItemForArch(raw_item, arch_char);
+        const item = quickmlx.mlx.prewarm.resolveItemForArch(raw_item, arch_char);
         if (std.mem.eql(u8, item.fn_name, want_name) and fnConstantsEqual(item.fc, want_fc)) {
             return true;
         }
@@ -16971,7 +16972,7 @@ fn scheduleCoversSdpa2Pass(
 }
 
 test "mlx: #1477 prewarm schedule keys match runtime choosers across Apple tiers and reject dead keys" {
-    const pw = qs.mlx.prewarm;
+    const pw = quickmlx.mlx.prewarm;
     const sdpa = qs.mlx_sdpa_stock;
     const all_tiers = [_]u8{ 'g', 'c', 's', 'd', 'p', 'l' };
 
@@ -17069,12 +17070,12 @@ test "mlx: #1477 prewarm schedule keys match runtime choosers across Apple tiers
 }
 
 test "mlx: #1457 single-array collapse_contiguous_dims, large binary vv2/vs2/sv2, copy 2d grid, and neg-stride reduce plan" {
-    const sr = qs.mlx.stock_reduce;
-    const ss = qs.mlx.stock_sort;
-    const su = qs.mlx.stock_unary;
-    const sb = qs.mlx.stock_binary;
-    const sc = qs.mlx.stock_copy;
-    const sk = qs.mlx.stock_kernel;
+    const sr = quickmlx.mlx.stock_reduce;
+    const ss = quickmlx.mlx.stock_sort;
+    const su = quickmlx.mlx.stock_unary;
+    const sb = quickmlx.mlx.stock_binary;
+    const sc = quickmlx.mlx.stock_copy;
+    const sk = quickmlx.mlx.stock_kernel;
 
     // 1. Single-array collapse_contiguous_dims skips size-1 axes before merging adjacent dims
     //    (Stock `mlx/backend/common/utils.cpp:84-117`).

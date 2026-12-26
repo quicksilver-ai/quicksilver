@@ -3,6 +3,7 @@
 
 const std = @import("std");
 const qs = @import("quicksilver");
+const quickmlx = @import("quickmlx");
 const test_operands = @import("qs_test_operands");
 const fsopen = @import("fsopen");
 const quickweights = @import("quickweights");
@@ -161,7 +162,7 @@ test "gpu: MemPool custom warmSpecs respects counts, budget, and cache limit" {
 }
 
 test "gpu: mlx prewarmPool, prewarmPoolSpecs, and qs_mlx_prewarm_pool C-ABI entrypoint" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
 
     // budget == 0 / empty specs are strict no-ops.
     try std.testing.expectEqual(@as(usize, 0), try m.qs_mlx_prewarm_pool(0));
@@ -279,7 +280,7 @@ test "gpu: Wave 20 MemPool purge-on-evict, hold-based backpressure, and residenc
 
     // Public residency helpers (`makeArrayResident` + `commitResidency` + C-ABI `qs_mlx_commit_residency`)
     // must be safe on null, empty, and real arrays.
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     m.makeArrayResident(.{ .ctx = null });
     var arr = m.mlx_array_new();
     defer _ = m.mlx_array_free(arr);
@@ -318,7 +319,7 @@ test "gpu 34: Wave 21 huge-first pool eviction, mlx_empty, 128-way concat & CB d
 
     // 2. `mlx_empty` + `mlx_slice_update_inplace` (`qs_slice_update_vec16`) roundtrip with non-zero starts
     //    on every axis (including 16B-aligned last-axis start `s3 = 4`) and padded 16B-aligned update strides.
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const gs = m.gpuStream();
     {
         var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x5d9a_1101 });
@@ -499,7 +500,7 @@ test "gpu 34: Wave 21 huge-first pool eviction, mlx_empty, 128-way concat & CB d
 }
 
 test "gpu: residency #528 non-blocking free of in-flight Buffer, Arena, managed_payload, and NativeGraph weight" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const gs = m.gpuStream();
 
     // 1. NativeGraph capturing a `.managed_payload` weight whose CPU handle is dropped BEFORE replay:
@@ -614,7 +615,7 @@ test "gpu: residency #528 non-blocking free of in-flight Buffer, Arena, managed_
 }
 
 test "gpu: residency #528 host write gate mlx_array_data_raw and Arena reset" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const gs = m.gpuStream();
     const sh = [_]c_int{64};
 
@@ -770,7 +771,7 @@ test "gpu: residency rev3.0 T0 (V10): MemPool Metal slabs are hazard-tracked and
 }
 
 test "gpu: residency rev3.0 T1b (B1) and T2/Rule 2 (G015): mlx_empty stays idle, timeline reuses immediately at CPU 0, foreign CB blocks reuse" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const gs = m.gpuStream();
     // Use a distinctive 64 KiB shape (`16384 * f32`) so no unrelated bucket collides.
     const sh = [_]c_int{16384};
@@ -965,7 +966,7 @@ test "gpu: residency rev3.0 T1b (B1) and T2/Rule 2 (G015): mlx_empty stays idle,
 }
 
 test "gpu: residency rev3.0 T5 (G020, G021, G023): managed_payload dtor and tiny_const stay pinned until timeline CB completes" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const gs = m.gpuStream();
     const sh = [_]c_int{256};
 
@@ -1016,7 +1017,7 @@ test "gpu: residency rev3.0 T5 (G020, G021, G023): managed_payload dtor and tiny
 test "gpu: residency rev3.0 T13 (#668): failed NativeGraph.finalizeCapture evicts exec_arena from Metal residency set" {
     try requireResidencySets("residency rev3.0 T13 (#668)");
 
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const gs = m.gpuStream();
     const sh = [_]c_int{256};
 
@@ -1105,7 +1106,7 @@ test "gpu: residency rev3.0 T13 (#668): failed NativeGraph.finalizeCapture evict
 }
 
 test "gpu: residency rev3.0 T1 (G035 characterization probe): 1000 rounds of FIFO timeline slab reuse across async CBs" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const gs = m.gpuStream();
     const N: c_int = 4096;
     const sh = [_]c_int{N};
@@ -1239,7 +1240,7 @@ test "gpu: residency rev3.0 T1 (G035 characterization probe): 1000 rounds of FIF
 // ══════════════════════════════════════════════════════════════════════════════
 
 test "gpu: teardown r3 G1 (P07): tiny-const array in foreign CB and CPU free survive mlx.shutdown" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const tt = qs.op_contract.mintTestTicket();
     defer m.shutdown();
 
@@ -1300,7 +1301,7 @@ test "gpu: teardown r3 G1 (P07): tiny-const array in foreign CB and CPU free sur
 }
 
 test "gpu: teardown r3 G2 (P17): ConstRing buffer free ordered strictly after foreign unretained CB completion" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const tt = qs.op_contract.mintTestTicket();
     defer m.shutdown();
 
@@ -1374,7 +1375,7 @@ test "gpu: teardown r3 G2 (P17): ConstRing buffer free ordered strictly after fo
 }
 
 test "gpu: teardown r3 G3 (P08, P11): pooled array, view, and graph-retained pooled array freed after mlx.shutdown" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const gs = m.gpuStream();
     defer m.shutdown();
 
@@ -1439,7 +1440,7 @@ test "gpu: teardown r3 G3 (P08, P11): pooled array, view, and graph-retained poo
 }
 
 test "gpu: teardown r3 G4 (P09, P18): resident managed-payload array survives qs_ext_shutdown, initBackend swap, and cross-Runtime use" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const gs = m.gpuStream();
     defer m.shutdown();
 
@@ -1520,7 +1521,7 @@ test "gpu: teardown r3 G4 (P09, P18): resident managed-payload array survives qs
 }
 
 test "gpu: teardown r3 G5 (P12, P13): graph capture, abort, finalize, and deinit after mlx.shutdown with residency probe" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const gs = m.gpuStream();
     defer m.shutdown();
 
@@ -1592,7 +1593,7 @@ test "gpu: teardown r3 G5 (P12, P13): graph capture, abort, finalize, and deinit
 }
 
 test "gpu: teardown r3.1: mlx_split(x, 40000) creates 40,000 live views without refcount overflow panic" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const gs = m.gpuStream();
     defer m.shutdown();
 
@@ -1621,7 +1622,7 @@ test "gpu: teardown r3.1: mlx_split(x, 40000) creates 40,000 live views without 
 }
 
 test "gpu: #875 CbC M03: declared in-place write orders cleanly and undeclared cast escape fails verify mode" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const gs = m.gpuStream();
     defer m.shutdown();
 
@@ -1802,7 +1803,7 @@ test "gpu: MemPool registers > 768 MiB buffer in MTLResidencySet" {
 
 test "gpu: managed_payload residency is lazy on CPU use and registers > 8 GiB on makeArrayResident" {
     if (comptime @import("builtin").os.tag != .macos) return error.SkipZigTest;
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const gs = m.gpuStream();
     defer m.shutdown();
 
@@ -1904,7 +1905,7 @@ test "gpu: managed_payload residency is lazy on CPU use and registers > 8 GiB on
 }
 
 test "gpu: custom_kernel declared write_in_mask enforces immutable-storage and QUICKSILVER_STRICT_COW guards (#813)" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const gs = m.gpuStream();
     {
         var clear_eb: [256]u8 = undefined;
@@ -2139,7 +2140,7 @@ test "gpu: custom_kernel declared write_in_mask enforces immutable-storage and Q
 
 test "gpu: #554 mlx_set_wired_limit and mlx_set_memory_limit enforce residency budget and cache trim on Metal" {
     if (comptime @import("builtin").os.tag != .macos) return error.SkipZigTest;
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     defer m.shutdown();
 
     // 1. Verify `Runtime.initInPlace` initializes `HoldContext.residencyBudget()` to
@@ -2299,7 +2300,7 @@ test "gpu: #554 mlx_set_wired_limit and mlx_set_memory_limit enforce residency b
 
 test "gpu: #1056 Runtime shutdown resets device ledger wired_limit back to budget" {
     if (comptime @import("builtin").os.tag != .macos) return error.SkipZigTest;
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     defer m.shutdown();
 
     var dev = try qs.Device.initBackend(.metal);
@@ -2417,9 +2418,9 @@ test "gpu: residency probe-vs-queue agreement and QS_METAL_MAX_INLINE_BYTES repl
         try replay_batch(enc_raw, &cmds, cmds.len, &ok_binds, ok_binds.len, &oversized_pool, oversized_pool.len, null, 0, 0);
     }
 
-    // 3. Probe-vs-queue agreement on `qs.mlx` Runtime.
+    // 3. Probe-vs-queue agreement on `quickmlx.mlx` Runtime.
     {
-        const m = qs.mlx;
+        const m = quickmlx.mlx;
         defer m.shutdown();
         const gs = m.gpuStream();
         const a = m.mlx_array_new_float(1.0);
@@ -2435,7 +2436,7 @@ test "gpu: residency probe-vs-queue agreement and QS_METAL_MAX_INLINE_BYTES repl
 
 test "gpu: #777 T2 KernelBox reuse after shutdown/initBackend and across distinct custom Contexts" {
     if (comptime @import("builtin").os.tag != .macos) return error.SkipZigTest;
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     m.shutdown();
     defer m.shutdown();
     const gs = m.gpuStream();
@@ -2522,7 +2523,7 @@ test "gpu: #777 T2 KernelBox reuse after shutdown/initBackend and across distinc
 
 test "gpu: #777 T3+T4 NativeGraph replay/finalize and NativeDirectSession fail closed after shutdown/initBackend" {
     if (comptime @import("builtin").os.tag != .macos) return error.SkipZigTest;
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     m.shutdown();
     defer m.shutdown();
     const gs = m.gpuStream();
@@ -2646,7 +2647,7 @@ test "gpu: #777 T3+T4 NativeGraph replay/finalize and NativeDirectSession fail c
 
 test "gpu: #777 T5 wrapBorrowedTensor capture retention across source deinit, ImmutableBuffer, bindDynamic drop, and const_arena" {
     if (comptime @import("builtin").os.tag != .macos) return error.SkipZigTest;
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     m.shutdown();
     defer m.shutdown();
     const gs = m.gpuStream();
@@ -2734,7 +2735,7 @@ test "gpu: #777 T5 wrapBorrowedTensor capture retention across source deinit, Im
 
 test "gpu: #777 T6 custom ActiveSession isolation without RuntimeOwner init and 0-byte managed_payload on Metal" {
     if (comptime @import("builtin").os.tag != .macos) return error.SkipZigTest;
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     m.shutdown();
     defer m.shutdown();
     try std.testing.expect(m.runtimeDeviceForTest() == null);
@@ -2847,7 +2848,7 @@ test "gpu: #777 T6 custom ActiveSession isolation without RuntimeOwner init and 
 }
 
 test "gpu: a = mlx_slice_update(a, ...) writes in place, and copies while anything else holds the old value" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const gs = m.gpuStream();
     defer m.shutdown();
     const N: usize = 4096; // bf16-sized rows of a small KV cache: [1, 2, 64, 32] f32, 16 KiB
@@ -2918,7 +2919,7 @@ test "gpu: a = mlx_slice_update(a, ...) writes in place, and copies while anythi
 }
 
 test "gpu: a = mlx_slice_update(a, ...) on an unevaluated source, and after a refused call" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const gs = m.gpuStream();
     defer m.shutdown();
     const sh = [_]c_int{ 8, 512 };
@@ -2960,7 +2961,7 @@ test "gpu: a = mlx_slice_update(a, ...) on an unevaluated source, and after a re
 }
 
 test "gpu: qsWideReserve, qsSliceUpdateDonate, and qsArrayFromHostMmap axis-0 stack (small + >=1 MiB exact)" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const gs = m.gpuStream();
     defer m.shutdown();
 
@@ -3365,15 +3366,15 @@ fn resWriteMappedW(tmp: anytype, name: []const u8, w_vals: *const [4]f32) !void 
 
 fn resExpectTakenError(want: []const u8) !void {
     var buf: [512]u8 = undefined;
-    try std.testing.expectEqualStrings(want, qs.mlx.takeError(&buf) orelse return error.NoErrorLatched);
+    try std.testing.expectEqualStrings(want, quickmlx.mlx.takeError(&buf) orelse return error.NoErrorLatched);
 }
 
 const res_slice_update_refusal = "mlx_slice_update_inplace: ImmutableBuffer: [slice_update_inplace] the destination holds mapped weights or a shared constant";
 const res_replay_refusal = "ImmutableBuffer: [replay] a slot the graph writes holds mapped weights or a shared constant";
 
 /// A writable float32 array holding `vals`: a copy of a host-made one, which is `.tiny_const`.
-fn resPooledF32(vals: []const f32) !qs.mlx.mlx_array {
-    const m = qs.mlx;
+fn resPooledF32(vals: []const f32) !quickmlx.mlx.mlx_array {
+    const m = quickmlx.mlx;
     const host = m.mlx_array_new_data(@ptrCast(vals.ptr), &[_]c_int{@intCast(vals.len)}, 1, .float32);
     defer _ = m.mlx_array_free(host);
     var out = m.mlx_array_new();
@@ -3384,8 +3385,8 @@ fn resPooledF32(vals: []const f32) !qs.mlx.mlx_array {
 
 /// Wraps a read-only file mapping of `name` (containing raw `f32[4]`) as an immutable
 /// `.managed_payload` array (`mlx_array_new_data_managed_payload`), unmapping it on drop.
-fn resMappedManagedF32(tmp: anytype, name: []const u8, w_vals: *const [4]f32) !qs.mlx.mlx_array {
-    const m = qs.mlx;
+fn resMappedManagedF32(tmp: anytype, name: []const u8, w_vals: *const [4]f32) !quickmlx.mlx.mlx_array {
+    const m = quickmlx.mlx;
     try fsopen.replaceFile(std.testing.allocator, tmp.dir.handle, name, std.mem.sliceAsBytes(w_vals), .{ .source = .project, .max_bytes = 4096 });
     const mapped = try fsopen.mapReadOnly(std.testing.allocator, tmp.dir.handle, name, .{ .source = .project, .max_bytes = 4096 });
     const Box = struct {
@@ -3408,7 +3409,7 @@ fn resMappedManagedF32(tmp: anytype, name: []const u8, w_vals: *const [4]f32) !q
 }
 
 test "gpu: a managed_payload read-only file mapping is never written in place" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     defer m.shutdown();
     const alloc = std.testing.allocator;
     const s = m.gpuStream();
@@ -3507,7 +3508,7 @@ test "gpu: a managed_payload read-only file mapping is never written in place" {
 }
 
 test "gpu: graph replay refuses a managed_payload array in a slot the graph writes in place" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     defer m.shutdown();
     const alloc = std.testing.allocator;
     const s = m.gpuStream();
@@ -3581,7 +3582,7 @@ test "gpu: graph replay refuses a managed_payload array in a slot the graph writ
 }
 
 test "gpu: #1259 mlx_gather single-dispatch ReplayGraph/ActiveSession count" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     defer m.shutdown();
     const s = m.gpuStream();
     const ctx = try m.getContext();
@@ -3696,7 +3697,7 @@ test "gpu: #1259 mlx_gather single-dispatch ReplayGraph/ActiveSession count" {
 }
 
 test "gpu: #1059 PR A managed_payload active memory matches safetensors bytes and releases on drop" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const gs = m.gpuStream();
     defer m.shutdown();
 
@@ -3884,7 +3885,7 @@ test "gpu: #1059 PR A managed_payload active memory matches safetensors bytes an
 }
 
 test "gpu: NativeGraph replay of a verified custom kernel, then eager operations (#1341)" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const gs = m.gpuStream();
     defer m.shutdown();
     const N: usize = 1024;
@@ -3951,7 +3952,7 @@ test "gpu: #1515 exact-weight mlx_concatenate_axis charges ri_phys_footprint and
             return buf[9];
         }
     };
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const gs = m.gpuStream();
     defer m.shutdown();
 
@@ -4070,7 +4071,7 @@ test "gpu: #1515 evictResident commits residency on free without clear_cache (un
             return cur;
         }
     };
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const gs = m.gpuStream();
     defer m.shutdown();
 

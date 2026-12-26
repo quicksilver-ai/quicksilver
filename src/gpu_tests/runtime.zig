@@ -4,6 +4,7 @@
 const std = @import("std");
 const qs = @import("quicksilver");
 const quickllm = @import("quickllm");
+const quickmlx = @import("quickmlx");
 const test_operands = @import("qs_test_operands");
 const common = @import("common.zig");
 const requireResidencySets = common.requireResidencySets;
@@ -22,7 +23,7 @@ test "gpu: CustomKernel (MLX-compatible body + template + shape_infos) & ReplayG
     for (a.hostSlice(f32).?, 0..) |*v, i| v.* = @floatFromInt(i);
     for (b.hostSlice(f32).?, 0..) |*v, i| v.* = @as(f32, @floatFromInt(i)) * 0.5 + 1.0;
 
-    const desc: qs.custom_kernel.KernelDesc = .{
+    const desc: quickmlx.custom_kernel.KernelDesc = .{
         .name = "axpby_test",
         .input_names = &.{ "a", "b" },
         .output_names = &.{"out"},
@@ -48,7 +49,7 @@ test "gpu: CustomKernel (MLX-compatible body + template + shape_infos) & ReplayG
             var enc_refuse = try cb_refuse.beginCompute();
             try std.testing.expectError(
                 qs.Error.UnsupportedOperation,
-                qs.custom_kernel.dispatch(
+                quickmlx.custom_kernel.dispatch(
                     std.testing.allocator,
                     ctx.dev,
                     &ctx.pipelines,
@@ -67,7 +68,7 @@ test "gpu: CustomKernel (MLX-compatible body + template + shape_infos) & ReplayG
         defer g1.deinit();
         var rec: qs.Encoder = .{ .vt = ctx.dev.vt, .raw = null };
         try rec.attachRecorder(&g1);
-        try qs.custom_kernel.dispatch(
+        try quickmlx.custom_kernel.dispatch(
             std.testing.allocator,
             ctx.dev,
             &ctx.pipelines,
@@ -90,7 +91,7 @@ test "gpu: CustomKernel (MLX-compatible body + template + shape_infos) & ReplayG
     } else {
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
-        try qs.custom_kernel.dispatch(
+        try quickmlx.custom_kernel.dispatch(
             std.testing.allocator,
             ctx.dev,
             &ctx.pipelines,
@@ -109,7 +110,7 @@ test "gpu: CustomKernel (MLX-compatible body + template + shape_infos) & ReplayG
     try std.testing.expectEqual(@as(u64, 1), ev.signaledValue());
 
     // Now test ReplayGraph waiting on SharedEvent=1 and signaling SharedEvent=2 with patched output!
-    var gen = try qs.custom_kernel.generateSource(
+    var gen = try quickmlx.custom_kernel.generateSource(
         std.testing.allocator,
         desc,
         &.{ a, b },
@@ -117,7 +118,7 @@ test "gpu: CustomKernel (MLX-compatible body + template + shape_infos) & ReplayG
         &.{.{ .name = "SCALE_INT", .value = .{ .int = 3 } }},
     );
     defer gen.deinit(std.testing.allocator);
-    const pso = try qs.custom_kernel.compileGenerated(ctx.dev, &ctx.pipelines, &gen, .fast);
+    const pso = try quickmlx.custom_kernel.compileGenerated(ctx.dev, &ctx.pipelines, &gen, .fast);
 
     var graph = qs.ReplayGraph.init(std.testing.allocator);
     defer graph.deinit();
@@ -149,7 +150,7 @@ test "gpu: CustomKernel (MLX-compatible body + template + shape_infos) & ReplayG
 }
 
 test "gpu: Lane D1 (16-entry epoch ring, NativeDirectSession, NativeGraph, mlx_slice_update_inplace, TinyConstRing, takeAxisVec16Bf16)" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const s = m.mlx_default_gpu_stream_new();
     defer _ = m.mlx_stream_free(s);
 
@@ -397,7 +398,7 @@ test "gpu: Lane D1 (16-entry epoch ring, NativeDirectSession, NativeGraph, mlx_s
 }
 
 test "gpu: Wave 3B ConcurrentBarrierTracker RAW/WAW/WAR + concatAxis vec16 + mlx_full/mlx_pad + ensureHostReadable 0-ULP vs serial" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const s = m.mlx_default_gpu_stream_new();
     defer _ = m.mlx_stream_free(s);
 
@@ -727,7 +728,7 @@ test "gpu: Wave 3B ConcurrentBarrierTracker RAW/WAW/WAR + concatAxis vec16 + mlx
 }
 
 test "gpu: Wave 3B NativeGraph multi-round output lifetime & self-feedback 0-ULP vs PG=0" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const s = m.mlx_default_gpu_stream_new();
     defer _ = m.mlx_stream_free(s);
 
@@ -1370,7 +1371,7 @@ test "gpu: T-P0-DEBUG-IMP (#481) primary stream uses lock-free encoder and cache
 }
 
 test "gpu: #392 slice A S02 nested NativeDirectSession on same thread is refused" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const s = m.mlx_default_gpu_stream_new();
     defer _ = m.mlx_stream_free(s);
     const ctx = try m.getContext();
@@ -1401,7 +1402,7 @@ test "gpu: #392 slice A S02 nested NativeDirectSession on same thread is refused
 }
 
 test "gpu: #392 slice A S07 aborted NativeDirectSession fails eval, data, item, waitForEpoch, and sync" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const s = m.mlx_default_gpu_stream_new();
     defer _ = m.mlx_stream_free(s);
     const ctx = try m.getContext();
@@ -1449,7 +1450,7 @@ test "gpu: #392 slice A S07 aborted NativeDirectSession fails eval, data, item, 
 }
 
 test "gpu: #392 slice A S09 NativeGraph capture on top of NativeDirectSession refuses out-of-order commit" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const s = m.mlx_default_gpu_stream_new();
     defer _ = m.mlx_stream_free(s);
     const ctx = try m.getContext();
@@ -1495,7 +1496,7 @@ test "gpu: #392 slice A Metal status mapping and wrapping-vtable error handler p
 
     // Drive ActiveStream's real Metal handler path through a wrapping hal.VTable over
     // `&qs.backend.metal.vtable` that maps a simulated MTLCommandBufferStatusError (5).
-    const sa = qs.mlx.slice_a_test;
+    const sa = quickmlx.mlx.slice_a_test;
     const hal = qs.backend;
     const MetalWrap = struct {
         var real_fn: ?hal.CmdCompletedFn = null;
@@ -1913,7 +1914,7 @@ test "gpu: #875 CbC Metal reflection, compiler const refusal, and verify-readonl
     @memset(x_t.hostSlice(f32).?, 1.0);
     @memset(y_t.hostSlice(f32).?, 0.0);
 
-    const plain_write_ro: qs.custom_kernel.KernelDesc = .{
+    const plain_write_ro: quickmlx.custom_kernel.KernelDesc = .{
         .name = "cbc_plain_write_ro",
         .input_names = &.{"x"},
         .output_names = &.{"y"},
@@ -1921,25 +1922,25 @@ test "gpu: #875 CbC Metal reflection, compiler const refusal, and verify-readonl
         .write_inputs = 0,
     };
     {
-        var gen_bad = try qs.custom_kernel.generateSource(std.testing.allocator, plain_write_ro, &.{x_t}, &.{y_t}, &.{});
+        var gen_bad = try quickmlx.custom_kernel.generateSource(std.testing.allocator, plain_write_ro, &.{x_t}, &.{y_t}, &.{});
         defer gen_bad.deinit(std.testing.allocator);
         try std.testing.expectError(
             qs.Error.PipelineCompileFailed,
-            qs.custom_kernel.compileGenerated(ctx.dev, &ctx.pipelines, &gen_bad, .fast),
+            quickmlx.custom_kernel.compileGenerated(ctx.dev, &ctx.pipelines, &gen_bad, .fast),
         );
     }
     var plain_write_rw = plain_write_ro;
     plain_write_rw.name = "cbc_plain_write_rw";
     plain_write_rw.write_inputs = 1 << 0;
     {
-        var gen_ok = try qs.custom_kernel.generateSource(std.testing.allocator, plain_write_rw, &.{x_t}, &.{y_t}, &.{});
+        var gen_ok = try quickmlx.custom_kernel.generateSource(std.testing.allocator, plain_write_rw, &.{x_t}, &.{y_t}, &.{});
         defer gen_ok.deinit(std.testing.allocator);
-        const pso_ok = try qs.custom_kernel.compileGenerated(ctx.dev, &ctx.pipelines, &gen_ok, .fast);
+        const pso_ok = try quickmlx.custom_kernel.compileGenerated(ctx.dev, &ctx.pipelines, &gen_ok, .fast);
         const ok_ws = pso_ok.written_slots orelse return error.TestUnexpectedResult;
         try std.testing.expectEqual(@as(u32, (1 << 0) | (1 << 1)), ok_ws);
         try std.testing.expectEqual(
             @as(u32, 1 << 0),
-            try qs.custom_kernel.writtenInputsFromPipeline(pso_ok, &.{x_t}, gen_ok.shape_infos),
+            try quickmlx.custom_kernel.writtenInputsFromPipeline(pso_ok, &.{x_t}, gen_ok.shape_infos),
         );
     }
 
@@ -1956,7 +1957,7 @@ test "gpu: #875 CbC Metal reflection, compiler const refusal, and verify-readonl
         @memset(out_shared.hostSlice(f32).?, 0.0);
 
         // (a) Undeclared cast-away write on `ro_shared` MUST fail verify with ImmutableBuffer.
-        const cast_desc: qs.custom_kernel.KernelDesc = .{
+        const cast_desc: quickmlx.custom_kernel.KernelDesc = .{
             .name = "cbc_replay_cast_escape",
             .input_names = &.{"ro_in"},
             .output_names = &.{"out"},
@@ -1967,7 +1968,7 @@ test "gpu: #875 CbC Metal reflection, compiler const refusal, and verify-readonl
         defer g_bad.deinit();
         var rec_bad: qs.Encoder = .{ .vt = ctx.dev.vt, .raw = null };
         try rec_bad.attachRecorder(&g_bad);
-        try qs.custom_kernel.dispatch(std.testing.allocator, ctx.dev, &ctx.pipelines, &rec_bad, cast_desc, &.{ro_shared}, &.{out_shared}, &.{}, .{ 16, 1, 1 }, .{ 16, 1, 1 });
+        try quickmlx.custom_kernel.dispatch(std.testing.allocator, ctx.dev, &ctx.pipelines, &rec_bad, cast_desc, &.{ro_shared}, &.{out_shared}, &.{}, .{ 16, 1, 1 }, .{ 16, 1, 1 });
         {
             var cb = try ctx.beginCommandBuffer(false);
             defer cb.release();
@@ -1978,7 +1979,7 @@ test "gpu: #875 CbC Metal reflection, compiler const refusal, and verify-readonl
 
         // (b) Shared backing buffer: declared-written `rw_shared` mutated while `ro_shared` untouched -> PASS.
         @memset(ro_shared.hostSlice(f32).?, 3.0);
-        const good_shared_desc: qs.custom_kernel.KernelDesc = .{
+        const good_shared_desc: quickmlx.custom_kernel.KernelDesc = .{
             .name = "cbc_replay_shared_backing_ok",
             .input_names = &.{ "ro_in", "rw_in" },
             .output_names = &.{"out"},
@@ -1989,7 +1990,7 @@ test "gpu: #875 CbC Metal reflection, compiler const refusal, and verify-readonl
         defer g_ok.deinit();
         var rec_ok: qs.Encoder = .{ .vt = ctx.dev.vt, .raw = null };
         try rec_ok.attachRecorder(&g_ok);
-        try qs.custom_kernel.dispatch(std.testing.allocator, ctx.dev, &ctx.pipelines, &rec_ok, good_shared_desc, &.{ ro_shared, rw_shared }, &.{out_shared}, &.{}, .{ 16, 1, 1 }, .{ 16, 1, 1 });
+        try quickmlx.custom_kernel.dispatch(std.testing.allocator, ctx.dev, &ctx.pipelines, &rec_ok, good_shared_desc, &.{ ro_shared, rw_shared }, &.{out_shared}, &.{}, .{ 16, 1, 1 }, .{ 16, 1, 1 });
         {
             var cb = try ctx.beginCommandBuffer(false);
             defer cb.release();
@@ -2015,15 +2016,15 @@ test "gpu: #875 live encoder qs_ck dispatch refused under verify mode" {
     @memset(out.hostSlice(f32).?, 0.0);
     const tt = qs.op_contract.mintTestTicket();
     if (comptime qs.verify_readonly.VERIFY_READONLY_INPUTS) {
-        const desc: qs.custom_kernel.KernelDesc = .{
+        const desc: quickmlx.custom_kernel.KernelDesc = .{
             .name = "cbc_live_enc_refusal",
             .input_names = &.{"ro_in"},
             .output_names = &.{"out"},
             .source = "uint i = thread_position_in_grid.x; if (i < 16u) { ((device float*)ro_in)[i] = 99.0f; out[i] = 1.0f; }",
         };
-        var gen = try qs.custom_kernel.generateSource(std.testing.allocator, desc, &.{ro}, &.{out}, &.{});
+        var gen = try quickmlx.custom_kernel.generateSource(std.testing.allocator, desc, &.{ro}, &.{out}, &.{});
         defer gen.deinit(std.testing.allocator);
-        const pso = try qs.custom_kernel.compileGenerated(ctx.dev, &ctx.pipelines, &gen, .fast);
+        const pso = try quickmlx.custom_kernel.compileGenerated(ctx.dev, &ctx.pipelines, &gen, .fast);
         var cb = try ctx.beginCommandBuffer(false);
         defer cb.release();
         var enc = try cb.beginCompute();
@@ -2037,15 +2038,15 @@ test "gpu: #875 live encoder qs_ck dispatch refused under verify mode" {
     } else {
         // Non-verify build: raw live-encoder dispatch of a clean `qs_ck_*` kernel succeeds
         // (avoids SkipZigTest on Lane A while exercising the same encoder path).
-        const desc: qs.custom_kernel.KernelDesc = .{
+        const desc: quickmlx.custom_kernel.KernelDesc = .{
             .name = "cbc_live_enc_nonverify_ok",
             .input_names = &.{"ro_in"},
             .output_names = &.{"out"},
             .source = "uint i = thread_position_in_grid.x; if (i < 16u) { out[i] = ro_in[i] + 1.0f; }",
         };
-        var gen = try qs.custom_kernel.generateSource(std.testing.allocator, desc, &.{ro}, &.{out}, &.{});
+        var gen = try quickmlx.custom_kernel.generateSource(std.testing.allocator, desc, &.{ro}, &.{out}, &.{});
         defer gen.deinit(std.testing.allocator);
-        const pso = try qs.custom_kernel.compileGenerated(ctx.dev, &ctx.pipelines, &gen, .fast);
+        const pso = try quickmlx.custom_kernel.compileGenerated(ctx.dev, &ctx.pipelines, &gen, .fast);
         var cb = try ctx.beginCommandBuffer(false);
         defer cb.release();
         var enc = try cb.beginCompute();
@@ -2121,7 +2122,7 @@ test "gpu: #875 MPP tensor<device const half> compile probe" {
 }
 
 test "gpu: TinyConstRing and MedConstRing boundary payloads and >64 consecutive pinned slots" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const gs = m.gpuStream();
     defer m.shutdown();
 
@@ -2275,7 +2276,7 @@ test "gpu: #1155 encReplayBatch mutant-killing non-zero patch+rel offset readbac
 }
 
 test "gpu: #1060 stock utils() prelude (bf16 precise::exp/down_silu, fast::exp, atan2/fmod/sinh/rint, complex64_t, NSError text)" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const gs = m.gpuStream();
     const ctx = try m.getContext();
     var case = try test_operands.Case.init(ctx, std.testing.allocator, .{ .seed = 0x1060_0001 });
@@ -2644,7 +2645,7 @@ test "gpu: #1309 failed command buffer reports Metal status, NSError domain/code
     // 2. MLX path: real failing Metal command buffer inside mlx_array_eval propagates Metal cause
     //    into mlx's error handler & latched error text, and leaves the MLX runtime usable.
     {
-        const m = qs.mlx;
+        const m = quickmlx.mlx;
         defer m.shutdown();
         var cap: Capture = .{};
         m.mlx_set_error_handler(&Capture.onErr, &cap, null);
@@ -2882,7 +2883,7 @@ test "gpu: #484 qs_encoder_replay_batch inline-scalar patching and divisible dis
 }
 
 test "gpu: #1514 qs_mlx_empty_exact allocates page-exact exact-marked GPU arrays and frees on release" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const s = m.mlx_default_gpu_stream_new();
     defer _ = m.mlx_stream_free(s);
 

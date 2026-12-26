@@ -18,6 +18,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const qs = @import("quicksilver");
+const quickmlx = @import("quickmlx");
 const quickweights = @import("quickweights");
 const ext = qs.ext;
 
@@ -3562,7 +3563,7 @@ test "config.Memo: threads that load it first at the same time share one load an
 }
 
 test "mlx default device: one thread can set it while another reads it (#1627)" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const Reader = struct {
         fn run(stop: *std.atomic.Value(bool)) void {
             while (!stop.load(.acquire)) {

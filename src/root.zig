@@ -35,7 +35,6 @@ pub const kernel_groups = struct {
     pub const ResolvedKernel = kg_impl.ResolvedKernel;
     pub const DispatchTable = kg_impl.DispatchTable;
 };
-pub const mlx = @import("mlx_compat/api.zig");
 pub const math_mode = @import("math_mode");
 pub const kernel_abi = @import("quickgroup_common_header").kernel_abi;
 pub const metal_units = @import("metal_units");
@@ -63,7 +62,6 @@ pub const HoldContext = lifecycle.hold.HoldContext;
 pub const ResidencyPolicy = lifecycle.hold.ResidencyPolicy;
 pub const ResidencyState = lifecycle.hold.ResidencyState;
 pub const EvictResult = lifecycle.hold.EvictResult;
-pub const custom_kernel = @import("custom_kernel.zig");
 pub const verify_readonly = @import("verify_readonly.zig");
 pub const ops = @import("ops.zig");
 pub const kv = @import("kv/root.zig");
@@ -72,7 +70,6 @@ pub const mlx_nax_gemm = @import("mlx_nax_gemm.zig");
 pub const mlx_nax_qmm = @import("mlx_nax_qmm.zig");
 pub const mlx_nax_sdpa = @import("mlx_nax_sdpa.zig");
 pub const mlx_sdpa_stock = @import("mlx_sdpa_stock.zig");
-pub const mlx_mxfp = @import("mlx_mxfp.zig");
 pub const replay = @import("replay.zig");
 
 pub const BackendKind = backend.BackendKind;
@@ -329,18 +326,10 @@ comptime {
 test {
     _ = types;
     _ = plugin_boundary;
-    _ = mlx.host_f64_ops;
-    _ = mlx.host_view;
-    _ = mlx.compile_kernel;
-    _ = mlx.compile_trace;
-    _ = mlx.fusion_match;
-    _ = mlx.stock_copy;
-    _ = mlx.stock_reduce;
     _ = mlx_nax_qmm;
     _ = mlx_nax_gemm;
     _ = ops;
     _ = ext.llm;
-    _ = custom_kernel;
     _ = @import("cuda/tuning.zig");
     _ = backend.rdna4_hsa;
     _ = backend.metal;

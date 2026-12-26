@@ -4,13 +4,14 @@
 
 const std = @import("std");
 const qs = @import("quicksilver");
+const quickmlx = @import("quickmlx");
 const fusion = @import("quickgroup_fusion");
 const test_operands = @import("qs_test_operands");
 const common = @import("common.zig");
 
-const route = qs.mlx.stock_route;
-const binary = qs.mlx.stock_binary;
-const fused = qs.mlx.stock_fused_qmm;
+const route = quickmlx.mlx.stock_route;
+const binary = quickmlx.mlx.stock_binary;
+const fused = quickmlx.mlx.stock_fused_qmm;
 const g = fusion.graphs.mlx;
 
 pub const Dt = enum {
@@ -109,7 +110,7 @@ fn encodeCompiledSwiglu(ctx: *qs.Context, enc: *qs.Encoder, dt: Dt, gate: qs.Ten
 }
 
 fn encodePrebuiltSwiglu(ctx: *qs.Context, enc: *qs.Encoder, dt: Dt, gate: qs.Tensor, up: qs.Tensor, out: qs.Tensor) !void {
-    try qs.mlx.kgdag_compiled.encodeBinaryContig(ctx, enc, .swiglu, dt.dtype(), gate, up, out, @intCast(out.elemCount()), .{});
+    try quickmlx.mlx.kgdag_compiled.encodeBinaryContig(ctx, enc, .swiglu, dt.dtype(), gate, up, out, @intCast(out.elemCount()), .{});
 }
 
 /// The kernels of stock's gelu, for a caller that puts something between them. `t` and `c` hold what they pass on.
@@ -131,12 +132,12 @@ fn encodeBinary(ctx: *qs.Context, enc: *qs.Encoder, op: binary.BinaryOp, dt: Dt,
 
 /// Our KGDAG gelu, sent as the `mlx_*` layer sends it.
 fn encodePrebuiltGelu(ctx: *qs.Context, enc: *qs.Encoder, dt: Dt, x: qs.Tensor, out: qs.Tensor) !void {
-    try qs.mlx.kgdag_compiled.encodeUnaryContig(ctx, enc, .gelu_approx, dt.dtype(), x, out, @intCast(out.elemCount()));
+    try quickmlx.mlx.kgdag_compiled.encodeUnaryContig(ctx, enc, .gelu_approx, dt.dtype(), x, out, @intCast(out.elemCount()));
 }
 
 /// `gelu_approx(gate) * up` in one KGDAG elementwise kernel.
 fn encodePrebuiltGeglu(ctx: *qs.Context, enc: *qs.Encoder, dt: Dt, gate: qs.Tensor, up: qs.Tensor, out: qs.Tensor) !void {
-    try qs.mlx.kgdag_compiled.encodeBinaryContig(ctx, enc, .geglu, dt.dtype(), gate, up, out, @intCast(out.elemCount()), .{});
+    try quickmlx.mlx.kgdag_compiled.encodeBinaryContig(ctx, enc, .geglu, dt.dtype(), gate, up, out, @intCast(out.elemCount()), .{});
 }
 
 /// Stock's own multiply kernel.
@@ -260,7 +261,7 @@ test "fusion_mlx: gelu and the product in one elementwise kernel have the bits o
 
 // ── Through the mlx_* calls ────────────────────────────────────────────────────
 
-const abi = qs.mlx;
+const abi = quickmlx.mlx;
 
 fn call(rc: c_int) !void {
     if (rc != 0) return error.MlxCallFailed;
@@ -431,13 +432,13 @@ test "fusion_mlx: gelu_approx(a) * b fuses only when the gelu is freed, and give
         const kept_len = if (use == .gelu_kept or use == .gelu_read_twice) total else 0;
         const bits = try a.alloc(u16, 4 * total);
         defer a.free(bits);
-        const before = qs.mlx.order_window.fusedCount();
+        const before = quickmlx.mlx.order_window.fusedCount();
         try mlp.run(use, true, bits[0..total], bits[total..][0..kept_len]);
-        try std.testing.expectEqual(before, qs.mlx.order_window.fusedCount());
+        try std.testing.expectEqual(before, quickmlx.mlx.order_window.fusedCount());
         if (use.fuses() orelse false) try waitForFusion(mlp, use, bits[2 * total ..][0..total]);
-        const start = qs.mlx.order_window.fusedCount();
+        const start = quickmlx.mlx.order_window.fusedCount();
         try mlp.run(use, false, bits[2 * total ..][0..total], bits[3 * total ..][0..kept_len]);
-        const fusions = qs.mlx.order_window.fusedCount() - start;
+        const fusions = quickmlx.mlx.order_window.fusedCount() - start;
         std.debug.print("[fusion_mlx] {s} {s}: {d} fused\n", .{ @tagName(dt), @tagName(use), fusions });
         if (use.fuses()) |want| try std.testing.expectEqual(@as(u64, @intFromBool(want)), fusions);
         const shape: Shape = .{ .m = @intCast(rows), .n = n };
@@ -449,17 +450,17 @@ test "fusion_mlx: gelu_approx(a) * b fuses only when the gelu is freed, and give
 
 /// Runs a program that fuses until it does: the first runs compile the pipeline on another thread.
 fn waitForFusion(program: Program, use: Use, out: []u16) !void {
-    const start = qs.mlx.order_window.fusedCount();
+    const start = quickmlx.mlx.order_window.fusedCount();
     for (0..10_000) |_| {
         try program.run(use, false, out, &.{});
-        if (qs.mlx.order_window.fusedCount() != start) return;
+        if (quickmlx.mlx.order_window.fusedCount() != start) return;
     }
     return error.NeverFused;
 }
 
 // ── Exhaustive KGDAG vs vendored MLX 0.33.0 operator functor reference (all 146 contiguous + GDN graphs) ──
 
-const kgdag_compiled = qs.mlx.kgdag_compiled;
+const kgdag_compiled = quickmlx.mlx.kgdag_compiled;
 
 const StockRefParams = extern struct {
     pub const qs_kernel_abi: qs.op_contract.ParamsTag = .generated;
@@ -750,9 +751,9 @@ test "fusion_mlx: all 40 KGDAG 2-input contiguous kernels (vv and vvn) match Sto
         };
         const ref_pso = try compile(&ctx, MLX_FUNCTOR_REF_SRC, "stock_ref_b2_" ++ suf);
         const ref_c = comptime stockRefB2Contract(dt);
-        const oai_alpha = qs.mlx.compile_fuse.f32ToDTypeBits(dt, 1.702).?;
-        const oai_limit = qs.mlx.compile_fuse.f32ToDTypeBits(dt, 7.0).?;
-        const oai_neg_limit = qs.mlx.compile_fuse.f32ToDTypeBits(dt, -7.0).?;
+        const oai_alpha = quickmlx.mlx.compile_fuse.f32ToDTypeBits(dt, 1.702).?;
+        const oai_limit = quickmlx.mlx.compile_fuse.f32ToDTypeBits(dt, 7.0).?;
+        const oai_neg_limit = quickmlx.mlx.compile_fuse.f32ToDTypeBits(dt, -7.0).?;
         for (shapes) |n| {
             const ni: i32 = @intCast(n);
             var a = try test_operands.allocOut(&ctx, &.{ni}, dt);
@@ -1341,10 +1342,10 @@ fn swigluReference(mlp: *const SwigluMlp, use: SwigluUse, act_bits: []u16, kept_
 }
 
 fn waitForSwigluFusion(mlp: SwigluMlp, use: SwigluUse, out: []u16) !void {
-    const start = qs.mlx.order_window.fusedCount();
+    const start = quickmlx.mlx.order_window.fusedCount();
     for (0..10_000) |_| {
         try mlp.run(use, out, &.{});
-        if (qs.mlx.order_window.fusedCount() != start) return;
+        if (quickmlx.mlx.order_window.fusedCount() != start) return;
     }
     return error.NeverFused;
 }
@@ -1393,13 +1394,13 @@ test "fusion_mlx: Q4 gate+up+swiglu fuses only when gate and up are freed, and g
         const bits = try a.alloc(u16, 4 * total);
         defer a.free(bits);
         const kept_len = if (keeps) total else 0;
-        const before = qs.mlx.order_window.fusedCount();
+        const before = quickmlx.mlx.order_window.fusedCount();
         try swigluReference(&mlp, use, bits[0..total], bits[total..][0..kept_len]);
-        try std.testing.expectEqual(before, qs.mlx.order_window.fusedCount());
+        try std.testing.expectEqual(before, quickmlx.mlx.order_window.fusedCount());
         if (use == .freed or use == .up_first) try waitForSwigluFusion(mlp, use, bits[2 * total ..][0..total]);
-        const start = qs.mlx.order_window.fusedCount();
+        const start = quickmlx.mlx.order_window.fusedCount();
         try mlp.run(use, bits[2 * total ..][0..total], bits[3 * total ..][0..kept_len]);
-        const fusions = qs.mlx.order_window.fusedCount() - start;
+        const fusions = quickmlx.mlx.order_window.fusedCount() - start;
         try std.testing.expectEqual(@as(u64, if (use == .freed or use == .up_first) 1 else 0), fusions);
         const shape: Shape = .{ .m = @intCast(rows), .n = n };
         try expectBits(bits[0..total], bits[2 * total ..][0..total], shape, "separate mlx_* calls");
@@ -1469,10 +1470,10 @@ test "fusion_mlx: kgdag_compiled params and buffer slots match mlx_compiled_grap
     try std.testing.expectEqual(@as(u32, 3), comptime common.fusionParamsSlot(mc.graph_mlx_b2_swiglu_oai_g_bf16.single));
 
     const mg = fusion.mlx_graphs;
-    try expectExactAbiMatch(mg.NaxParams, qs.mlx.stock_fused_qmm.NaxParams);
-    try expectExactAbiMatch(mg.QmvParams, qs.mlx.stock_fused_qmm.QmvParams);
-    try std.testing.expectEqual(@as(u32, qs.mlx.stock_fused_qmm.PARAMS_SLOT), comptime common.fusionParamsSlot(mg.graph_q4_swiglu_nax_bf16.single));
-    try std.testing.expectEqual(@as(u32, qs.mlx.stock_fused_qmm.PARAMS_SLOT), comptime common.fusionParamsSlot(mg.graph_q4_swiglu_qmv_bf16.single));
+    try expectExactAbiMatch(mg.NaxParams, quickmlx.mlx.stock_fused_qmm.NaxParams);
+    try expectExactAbiMatch(mg.QmvParams, quickmlx.mlx.stock_fused_qmm.QmvParams);
+    try std.testing.expectEqual(@as(u32, quickmlx.mlx.stock_fused_qmm.PARAMS_SLOT), comptime common.fusionParamsSlot(mg.graph_q4_swiglu_nax_bf16.single));
+    try std.testing.expectEqual(@as(u32, quickmlx.mlx.stock_fused_qmm.PARAMS_SLOT), comptime common.fusionParamsSlot(mg.graph_q4_swiglu_qmv_bf16.single));
 }
 
 test "fusion_mlx: all 48 KGDAG 1-input strided kernels match vendored MLX functors across 1D/2D-wpt/5D/6D/7D/8D views" {
@@ -1617,9 +1618,9 @@ test "fusion_mlx: all 20 KGDAG 2-input strided/broadcast kernels match vendored 
         };
         const ref_pso = try compile(&ctx, MLX_FUNCTOR_REF_SRC, "stock_ref_b2_" ++ suf);
         const ref_c = comptime stockRefB2Contract(dt);
-        const oai_alpha = qs.mlx.compile_fuse.f32ToDTypeBits(dt, 1.702).?;
-        const oai_limit = qs.mlx.compile_fuse.f32ToDTypeBits(dt, 7.0).?;
-        const oai_neg_limit = qs.mlx.compile_fuse.f32ToDTypeBits(dt, -7.0).?;
+        const oai_alpha = quickmlx.mlx.compile_fuse.f32ToDTypeBits(dt, 1.702).?;
+        const oai_limit = quickmlx.mlx.compile_fuse.f32ToDTypeBits(dt, 7.0).?;
+        const oai_neg_limit = quickmlx.mlx.compile_fuse.f32ToDTypeBits(dt, -7.0).?;
 
         for (cases, 0..) |sc, ci| {
             var a_raw = try test_operands.allocOut(&ctx, &.{@intCast(sc.a_raw)}, dt);
@@ -1730,7 +1731,7 @@ test "fusion_mlx: mlx_compile routes contiguous, flipped negative-stride, and tr
     try call(abi.mlx_as_strided(&x_flip, x2d, &fshape, 2, &fstrides, 2, 17 * 19 - 1, st));
 
     for ([_]abi.mlx_array{ x2d, x_t, x_flip }) |inp| {
-        const before = qs.mlx.compile_fuse.statsSnapshot();
+        const before = quickmlx.mlx.compile_fuse.statsSnapshot();
         const ins = abi.mlx_vector_array_new_value(inp);
         var outs = abi.mlx_vector_array_new();
         const rc = abi.mlx_closure_apply(&outs, comp_silu, ins);
@@ -1740,7 +1741,7 @@ test "fusion_mlx: mlx_compile routes contiguous, flipped negative-stride, and tr
         defer _ = abi.mlx_array_free(got_arr);
         try call(abi.mlx_vector_array_get(&got_arr, outs, 0));
         _ = abi.mlx_vector_array_free(outs);
-        const after = qs.mlx.compile_fuse.statsSnapshot();
+        const after = quickmlx.mlx.compile_fuse.statsSnapshot();
         try std.testing.expect(after.fused_total > before.fused_total);
         try std.testing.expectEqual(before.generated_total, after.generated_total);
 
@@ -1796,7 +1797,7 @@ test "fusion_mlx: compiled swiglu on broadcast scalars [64, 64] and col-contiguo
 
     // 1. Two broadcast scalars [64, 64] (both data_size == 1, out_elems == 4096)
     {
-        const before = qs.mlx.compile_fuse.statsSnapshot();
+        const before = quickmlx.mlx.compile_fuse.statsSnapshot();
         const pair = [_]abi.mlx_array{ ba, bb };
         const ins = abi.mlx_vector_array_new_data(&pair, 2);
         var outs = abi.mlx_vector_array_new();
@@ -1807,14 +1808,14 @@ test "fusion_mlx: compiled swiglu on broadcast scalars [64, 64] and col-contiguo
         defer _ = abi.mlx_array_free(got_arr);
         try call(abi.mlx_vector_array_get(&got_arr, outs, 0));
         _ = abi.mlx_vector_array_free(outs);
-        const after = qs.mlx.compile_fuse.statsSnapshot();
+        const after = quickmlx.mlx.compile_fuse.statsSnapshot();
         try std.testing.expect(after.fused_total > before.fused_total);
         try std.testing.expectEqual(before.generated_total, after.generated_total);
 
         try call(abi.mlx_array_eval(got_arr));
         try std.testing.expectEqual(@as(usize, 2), abi.mlx_array_ndim(got_arr));
         try std.testing.expectEqual(@as(usize, 4096), abi.mlx_array_size(got_arr));
-        const box: *const qs.mlx.ArrayBox = @ptrCast(@alignCast(got_arr.ctx.?));
+        const box: *const quickmlx.mlx.ArrayBox = @ptrCast(@alignCast(got_arr.ctx.?));
         try std.testing.expectEqual(@as(usize, 4096), box.data_size);
         const strides = abi.mlx_array_strides(got_arr);
         try std.testing.expectEqual(@as(usize, 64), strides[0]);
@@ -1848,7 +1849,7 @@ test "fusion_mlx: compiled swiglu on broadcast scalars [64, 64] and col-contiguo
         defer _ = abi.mlx_array_free(x_t);
         try call(abi.mlx_transpose(&x_t, x2d, st));
 
-        const before = qs.mlx.compile_fuse.statsSnapshot();
+        const before = quickmlx.mlx.compile_fuse.statsSnapshot();
         const pair = [_]abi.mlx_array{ x_t, sb };
         const ins = abi.mlx_vector_array_new_data(&pair, 2);
         var outs = abi.mlx_vector_array_new();
@@ -1859,12 +1860,12 @@ test "fusion_mlx: compiled swiglu on broadcast scalars [64, 64] and col-contiguo
         defer _ = abi.mlx_array_free(got_arr);
         try call(abi.mlx_vector_array_get(&got_arr, outs, 0));
         _ = abi.mlx_vector_array_free(outs);
-        const after = qs.mlx.compile_fuse.statsSnapshot();
+        const after = quickmlx.mlx.compile_fuse.statsSnapshot();
         try std.testing.expect(after.fused_total > before.fused_total);
         try std.testing.expectEqual(before.generated_total, after.generated_total);
 
         try call(abi.mlx_array_eval(got_arr));
-        const box: *const qs.mlx.ArrayBox = @ptrCast(@alignCast(got_arr.ctx.?));
+        const box: *const quickmlx.mlx.ArrayBox = @ptrCast(@alignCast(got_arr.ctx.?));
         try std.testing.expectEqual(@as(usize, 4096), box.data_size);
         const strides = abi.mlx_array_strides(got_arr);
         try std.testing.expectEqual(@as(usize, 64), strides[0]);
