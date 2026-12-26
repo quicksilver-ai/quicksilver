@@ -668,6 +668,10 @@ pub fn mlx_tensordot(
         }
     }
 
+    const common = std.math.cast(c_int, csize) orelse return mlx.failShapeDim("tensordot", csize);
+    const x_sh = [_]c_int{ std.math.cast(c_int, size1) orelse return mlx.failShapeDim("tensordot", size1), common };
+    const y_sh = [_]c_int{ common, std.math.cast(c_int, size2) orelse return mlx.failShapeDim("tensordot", size2) };
+
     var xt = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(xt);
     if (a_nd > 0) {
@@ -675,7 +679,6 @@ pub fn mlx_tensordot(
     } else {
         if (mlx.mlx_array_set(&xt, a) != 0) return mlx.failOpInner("mlx_tensordot", &.{ a, b });
     }
-    const x_sh = [_]c_int{ @intCast(size1), @intCast(csize) };
     var xr = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(xr);
     if (mlx.mlx_reshape(&xr, xt, &x_sh, 2, s) != 0) return mlx.failOpInner("mlx_tensordot", &.{ a, b });
@@ -687,7 +690,6 @@ pub fn mlx_tensordot(
     } else {
         if (mlx.mlx_array_set(&yt, b) != 0) return mlx.failOpInner("mlx_tensordot", &.{ a, b });
     }
-    const y_sh = [_]c_int{ @intCast(csize), @intCast(size2) };
     var yr = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(yr);
     if (mlx.mlx_reshape(&yr, yt, &y_sh, 2, s) != 0) return mlx.failOpInner("mlx_tensordot", &.{ a, b });
@@ -1224,10 +1226,15 @@ fn einsumTransposeReshape(
         rlen += 1;
     }
 
-    var size1: c_int = 1;
-    for (j_ax) |a| size1 *= mlx.mlx_array_dim(x, a);
-    var size2: c_int = 1;
-    for (k_ax) |a| size2 *= mlx.mlx_array_dim(x, a);
+    var sizes: [2]c_int = undefined;
+    for ([_][]const c_int{ j_ax, k_ax }, &sizes) |axes, *size| {
+        var wide: i64 = 1;
+        for (axes) |a| wide *|= mlx.mlx_array_dim(x, a);
+        size.* = std.math.cast(c_int, wide) orelse {
+            _ = mlx.failShapeDim("einsum", wide);
+            return error.Failed;
+        };
+    }
 
     var sh: [MAX_DIMS]c_int = @splat(0);
     var sh_len: usize = 0;
@@ -1235,10 +1242,10 @@ fn einsumTransposeReshape(
         sh[sh_len] = mlx.mlx_array_dim(x, a);
         sh_len += 1;
     }
-    sh[sh_len] = size1;
-    sh_len += 1;
-    sh[sh_len] = size2;
-    sh_len += 1;
+    for (sizes) |size| {
+        sh[sh_len] = size;
+        sh_len += 1;
+    }
 
     var tr = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(tr);

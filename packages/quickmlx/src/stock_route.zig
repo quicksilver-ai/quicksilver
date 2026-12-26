@@ -444,7 +444,7 @@ pub const MatmulRoute = union(enum) {
 };
 
 fn ceilDivI32(a: i32, b: i32) i32 {
-    return @divTrunc(a + b - 1, b);
+    return std.math.divCeil(i32, a, b) catch unreachable;
 }
 
 /// Exact port of `std::min(std::max(2, next_power_of_2(ratio)), 32)` (`matmul.cpp:569`).

@@ -4465,6 +4465,51 @@ test "gpu: #1666 a refusal names the size and the limit" {
     try std.testing.expect(std.mem.indexOf(u8, text, "4294967295") != null);
 }
 
+test "gpu: #1681 a shape or an fft length that does not fit is refused" {
+    const m = quickmlx.mlx;
+    const s = m.mlx_default_gpu_stream_new();
+    defer _ = m.mlx_stream_free(s);
+    var made: [8]m.mlx_array = @splat(.{});
+    defer for (made) |a| {
+        _ = m.mlx_array_free(a);
+    };
+    const wide = [_]c_int{ 65536, 32768 };
+    // One element in memory each, 2^31 in the shape.
+    made[0] = test_operands.mlxElements(f32, &.{1}, &.{1}, .float32);
+    try std.testing.expectEqual(0, m.mlx_broadcast_to(&made[1], made[0], &wide, 2, s));
+    try std.testing.expectEqual(0, m.mlx_astype(&made[2], made[0], .bool_, s));
+    try std.testing.expectEqual(0, m.mlx_broadcast_to(&made[3], made[2], &wide, 2, s));
+    made[4] = test_operands.mlxElements(u32, &.{0}, &.{1}, .uint32);
+    try std.testing.expectEqual(0, m.mlx_astype(&made[5], made[0], .complex64, s));
+    const length = [_]c_int{(1 << 29) + 1};
+    try std.testing.expectEqual(0, m.mlx_broadcast_to(&made[6], made[5], &length, 1, s));
+
+    const none: [*]const c_int = &.{};
+    for ([_][]const u8{
+        "[flatten] Shape dimension 2147483648 is outside",
+        "[flatten] Shape dimension 2147483648 is outside",
+        "[masked_scatter] Shape dimension 2147483648 is outside",
+        "[tensordot] Shape dimension 2147483648 is outside",
+        "UnsupportedOperation",
+    }, 0..) |want, i| {
+        errdefer std.debug.print("case {d}\n", .{i});
+        const res = &made[7];
+        const rc = switch (i) {
+            0 => m.mlx_flatten(res, made[1], 0, -1, s),
+            1 => m.mlx_take(res, made[1], made[4], s),
+            2 => m.mlx_masked_scatter(res, made[1], made[3], made[0], s),
+            3 => m.mlx_tensordot(res, made[1], made[0], none, 0, none, 0, s),
+            4 => m.mlx_fft_fftn(res, made[6], &length, 1, &[_]c_int{0}, 1, .backward, s),
+            else => unreachable,
+        };
+        try std.testing.expect(rc != 0);
+        var buf: [1024]u8 = undefined;
+        const text = m.takeError(&buf) orelse return error.NoMessage;
+        errdefer std.debug.print("{s}\n", .{text});
+        try std.testing.expect(std.mem.indexOf(u8, text, want) != null);
+    }
+}
+
 test "gpu: #1445 cross-dtype mlx_full and mlx_pad convert scalars in Stock GPU copy kernel" {
     var ctx = qs.Context.init(std.testing.allocator) catch |err| return handleMissingDevice(err);
     defer ctx.deinit();
