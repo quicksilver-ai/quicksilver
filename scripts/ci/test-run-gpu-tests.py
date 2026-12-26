@@ -719,6 +719,13 @@ class RunGpuTestsUnit(unittest.TestCase):
         bad_kind.write_text("kind\tid\tdevice\tremover\nweird\tsrc.gpu_tests.sdpa.test.hd_skip\tM5\t#667\n", encoding="utf-8")
         self.assertEqual(self._run("--binary", str(mock), "--allowlist", str(allow), "--host-dependent-tsv", str(bad_kind)).returncode, 2)
 
+    def test_parity_py_has_the_same_gpu_test_name_pattern(self) -> None:
+        # Read as text: parity.py checks its tables when it is imported.
+        parity = (REPO_ROOT / "scripts" / "abi" / "parity.py").read_text(encoding="utf-8")
+        found = re.findall(r"(?m)^GPU_TEST_NAME_RE = re\.compile\(r'(.*)'\)$", parity)
+        self.assertEqual(found, [GPU_TEST_NAME_RE.pattern])
+        self.assertEqual(parity.count("test\\.gpu"), 1, "parity.py must use GPU_TEST_NAME_RE, not another copy")
+
     def test_checked_in_host_dependent_tsv_matches_gpu_tests_and_disjoint_from_allowlist(self) -> None:
         allow_path = REPO_ROOT / "src" / "gpu_tests_skip_allowlist.txt"
         allow_entries = {

@@ -44,6 +44,9 @@ COLUMNS = ['id','exports','form','param','dtype','shape','seeds']
 HOST_DEPENDENT = here/'parity-host-dependent.tsv'
 HOST_DEPENDENT_COLUMNS = ['kind','id','device','remover']
 ALLOWED_GPU_TEST_FAMILIES = frozenset({'M1', 'M2', 'M3', 'M4', 'M5'})
+# Zig names a test by the path of its file below the test root, gpu_tests.zig. scripts/ci/test-run-gpu-tests.py has the same
+# pattern and checks that the two are equal.
+GPU_TEST_NAME_RE = re.compile(r'(src\.gpu_tests\.\w+|packages\.(?:\w+\.)+test\.gpu\.\w+)\.test\.(.+)')
 # mlx_dtype in enum order (mlx/c/array.h) and the bytes per element of each.
 DTYPES = ['bool','uint8','uint16','uint32','uint64','int8','int16','int32','int64',
           'float16','float32','float64','bfloat16','complex64']
@@ -313,8 +316,7 @@ def load_host_dependent(path=HOST_DEPENDENT):
             fail(f'{rid}: gpu_test remover must be an issue #N, got {remover!r}')
         if rid in gpu_test_ids:
             fail(f'{rid}: duplicate gpu_test entry')
-        # Zig names a test by the path of its file below the test root, gpu_tests.zig.
-        named = re.fullmatch(r'(src\.gpu_tests\.\w+|packages\.(?:\w+\.)+test\.gpu\.\w+)\.test\.(.+)', rid)
+        named = GPU_TEST_NAME_RE.fullmatch(rid)
         if not named:
             fail(f'{rid}: gpu_test id must start with src.gpu_tests.<area>.test. or packages.<package>.test.gpu.<area>.test.')
         module, test_name = named.groups()
