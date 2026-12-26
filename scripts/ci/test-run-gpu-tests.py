@@ -20,6 +20,7 @@ from unittest import mock
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 RUNNER = REPO_ROOT / "scripts" / "ci" / "run-gpu-tests.py"
 FIXTURE_ZIG = REPO_ROOT / "scripts" / "ci" / "gpu-test-runner-fixture.zig"
+TEST_RUNNER_ZIG = REPO_ROOT / "scripts" / "ci" / "gpu_test_runner.zig"
 
 MOCK_SERVER_TEMPLATE = """#!/usr/bin/env python3
 import os, struct, sys, time
@@ -302,7 +303,7 @@ class RunGpuTestsUnit(unittest.TestCase):
             self.assertIsNotNone(zig, "zig must be on PATH or QS_GPU_RUNNER_FIXTURE_BIN must be set")
             fixture_bin = self.td / "gpu-runner-fixture"
             build = subprocess.run(
-                [zig, "test", str(FIXTURE_ZIG), "--test-no-exec", f"-femit-bin={fixture_bin}"],
+                [zig, "test", str(FIXTURE_ZIG), "--test-runner", str(TEST_RUNNER_ZIG), "--test-no-exec", f"-femit-bin={fixture_bin}"],
                 cwd=self.td,
                 text=True,
                 capture_output=True,

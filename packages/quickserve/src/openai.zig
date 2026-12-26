@@ -1529,6 +1529,20 @@ pub const StreamSummary = struct {
     finish_details: ?[]const u8 = null,
 };
 
+/// Close a streamed SSE response after emitting its final `finish_reason: "error"` chunk,
+/// matching the README stream-failure contract: no usage chunk, no `data: [DONE]`, clean
+/// chunked terminator, and `keep_alive = false` so the connection closes.
+pub fn endFailedSseStream(
+    req: *std.http.Server.Request,
+    bw: *std.http.BodyWriter,
+    gen: *ActiveGeneration,
+) void {
+    req.head.keep_alive = false;
+    bw.end() catch {
+        gen.finish = .disconnected;
+    };
+}
+
 /// Single-owner SSE streaming drain loop driven by the same `ChatReasoningSplitter` as
 /// `collectNonStreaming`. `emitter` must expose
 /// `emitDelta(self, reasoning: []const u8, content: []const u8, logprob: ?stream_bridge.LogprobSnapshot, text_offset: usize) !void`.
@@ -2140,6 +2154,10 @@ pub fn handleCompletions(
             gen.finish = .disconnected;
             return;
         };
+        if (std.mem.eql(u8, summary.finish_reason, "error")) {
+            endFailedSseStream(req, &bw, &gen);
+            return;
+        }
         if (comp_req.include_usage) {
             writeCompletionUsageSseChunk(&bw, cmpl_id, created, comp_req.model, summary.prompt_tokens, summary.completion_tokens) catch {
                 gen.finish = .disconnected;

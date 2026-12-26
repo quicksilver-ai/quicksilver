@@ -11,6 +11,8 @@ set -euo pipefail
 
 repo_root="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$repo_root"
+# shellcheck source=scripts/package-lib.sh
+source "$repo_root/scripts/package-lib.sh"
 
 zig="${ZIG:-zig}"
 out_dir="$repo_root/zig-out/packages"
@@ -163,145 +165,26 @@ chmod 0755 "$pkg_root/zig-out/bin/qsrv"
 
 staged_bin="$pkg_root/zig-out/bin/qsrv"
 
-verify_binary_header() {
-  local bin="$1" tgt="$2" raw=""
-  raw="$(od -An -tx1 -N 20 -- "$bin")"
-  raw="${raw//$'\n'/ }"
-  local -a b=()
-  read -r -a b <<< "$raw"
-  if [[ "${#b[@]}" -lt 20 ]]; then
-    echo "package-qsrv: $bin is too small for a $tgt executable (${#b[@]} bytes)" >&2
-    return 1
-  fi
-  case "$tgt" in
-    darwin-arm64)
-      if [[ "${b[0]}${b[1]}${b[2]}${b[3]}" == "cffaedfe" ]] &&
-         [[ "${b[4]}${b[5]}${b[6]}${b[7]}" == "0c000001" ]] &&
-         [[ "${b[12]}${b[13]}${b[14]}${b[15]}" == "02000000" ]]; then
-        echo "qsrv: Mach-O 64-bit arm64 MH_EXECUTE"
-        return 0
-      fi
-      ;;
-    linux-arm64)
-      if [[ "${b[0]}${b[1]}${b[2]}${b[3]}${b[4]}${b[5]}" == "7f454c460201" ]] &&
-         [[ "${b[18]}${b[19]}" == "b700" ]]; then
-        echo "qsrv: ELF 64-bit LSB aarch64"
-        return 0
-      fi
-      ;;
-    linux-x86_64)
-      if [[ "${b[0]}${b[1]}${b[2]}${b[3]}${b[4]}${b[5]}" == "7f454c460201" ]] &&
-         [[ "${b[18]}${b[19]}" == "3e00" ]]; then
-        echo "qsrv: ELF 64-bit LSB x86_64"
-        return 0
-      fi
-      ;;
-  esac
-  echo "package-qsrv: $bin header does not match expected $tgt executable (bytes: ${b[*]})" >&2
-  return 1
-}
-
-verify_binary_header "$staged_bin" "$target"
+header_target="$target"
+if [[ "$target" == "darwin-arm64" ]]; then
+  header_target="darwin-arm64-execute"
+fi
+qs_pkg_verify_binary_header package-qsrv "$staged_bin" "$header_target"
 
 if [[ "$target" == "darwin-arm64" ]]; then
-  # Verify system-only otool -L dependencies, minos <= 15.0, and LC_CODE_SIGNATURE (D1).
-  bad_deps=0
-  while IFS= read -r dep_line; do
-    dep="${dep_line%% (*}"
-    dep="$(printf '%s' "$dep" | awk '{$1=$1; print}')"
-    [[ -z "$dep" ]] && continue
-    case "$dep" in
-      /usr/lib/*|/System/Library/Frameworks/*) ;;
-      *)
-        echo "package-qsrv: forbidden non-system dylib dependency: $dep" >&2
-        bad_deps=1
-        ;;
-    esac
-  done < <(otool -L "$staged_bin" | tail -n +2)
-  [[ "$bad_deps" -eq 0 ]] || exit 1
-  echo "qsrv: otool -L clean (system libs/frameworks only)"
-
-  otool_l_out="$(otool -l "$staged_bin")"
-  minos="$(awk '/cmd LC_BUILD_VERSION/,/ntools/ { if ($1 == "minos") { print $2; exit } }' <<< "$otool_l_out")"
-  if [[ -z "$minos" ]] || [[ ! "$minos" =~ ^[0-9]+(\.[0-9]+){1,2}$ ]]; then
-    echo "package-qsrv: invalid or missing LC_BUILD_VERSION minos '${minos:-missing}'" >&2
-    exit 1
-  fi
-  python3 - "$minos" "$macos_min" <<'PY'
-import sys
-def parse_ver(s: str) -> tuple[int, ...]:
-    parts = [int(p) for p in s.split(".")]
-    while len(parts) < 3:
-        parts.append(0)
-    return tuple(parts)
-if parse_ver(sys.argv[1]) > parse_ver(sys.argv[2]):
-    print(f"package-qsrv: LC_BUILD_VERSION minos is '{sys.argv[1]}', exceeds min_os '{sys.argv[2]}'", file=sys.stderr)
-    sys.exit(1)
-PY
-  echo "qsrv: minos $minos (<= $macos_min)"
-
-  if ! grep -Fq "cmd LC_CODE_SIGNATURE" <<< "$otool_l_out"; then
-    codesign --force --sign - "$staged_bin"
-    otool_l_out="$(otool -l "$staged_bin")"
-  fi
-  if ! grep -Fq "cmd LC_CODE_SIGNATURE" <<< "$otool_l_out"; then
-    echo "package-qsrv: missing LC_CODE_SIGNATURE load command" >&2
-    exit 1
-  fi
-  codesign --verify --strict "$staged_bin"
-  echo "qsrv: LC_CODE_SIGNATURE verified (ad-hoc D1)"
+  qs_pkg_verify_macho_exec_hygiene package-qsrv qsrv "$staged_bin" le "$macos_min"
 fi
 
 # Pack deterministic flat-root tarball (`qsrv-<ver>-<target>.tar.gz`).
 archive="qsrv-${version}-${target}.tar.gz"
-python3 - "$pkg_root" "$stage/$archive" <<'PY'
-import gzip, os, sys, tarfile
+qs_pkg_pack_deterministic_tar_gz package-qsrv "$pkg_root" "$stage/$archive"
 
-pkg_root = sys.argv[1]
-out_path = sys.argv[2]
-
-entries = []
-for dirpath, dirnames, filenames in os.walk(pkg_root):
-    dirnames.sort()
-    filenames.sort()
-    for fname in filenames:
-        full = os.path.join(dirpath, fname)
-        if os.path.islink(full) or not os.path.isfile(full):
-            print(f"package-qsrv: refusing non-regular staged file: {full}", file=sys.stderr)
-            sys.exit(1)
-        rel = os.path.relpath(full, pkg_root).replace(os.sep, "/")
-        entries.append((rel, full))
-
-entries.sort(key=lambda x: x[0])
-
-with open(out_path, "wb") as raw_f:
-    with gzip.GzipFile(filename="", mode="wb", fileobj=raw_f, mtime=0) as gz_f:
-        with tarfile.open(fileobj=gz_f, mode="w", format=tarfile.USTAR_FORMAT) as tf:
-            for rel, full in entries:
-                ti = tarfile.TarInfo(name=rel)
-                st = os.stat(full)
-                ti.size = st.st_size
-                ti.mtime = 0
-                ti.uid = 0
-                ti.gid = 0
-                ti.uname = ""
-                ti.gname = ""
-                ti.mode = 0o755 if rel == "zig-out/bin/qsrv" else 0o644
-                with open(full, "rb") as src:
-                    tf.addfile(ti, src)
-PY
-
-# Verify byte-exact round-trip extraction.
+# Verify byte-exact round-trip extraction (exact file set, no extra files or symlinks).
 extracted="$stage/extracted"
 mkdir -p "$extracted"
 tar -xzf "$stage/$archive" -C "$extracted"
-for rel in LICENSE THIRD_PARTY_NOTICES.md quickpack.yaml zig-out/bin/qsrv; do
-  [[ -f "$extracted/$rel" && ! -L "$extracted/$rel" ]] || {
-    echo "package-qsrv: extracted archive missing regular file: $rel" >&2
-    exit 1
-  }
-  cmp "$pkg_root/$rel" "$extracted/$rel"
-done
+qs_pkg_verify_extracted_exact package-qsrv "$pkg_root" "$extracted" \
+  LICENSE THIRD_PARTY_NOTICES.md quickpack.yaml zig-out/bin/qsrv
 
 # Zero-Zig, zero-Xcode, empty-HOME smoke test on matching native host.
 if [[ "$host_key" == "Darwin-arm64" && "$target" == "darwin-arm64" ]] ||
@@ -372,14 +255,7 @@ with open(meta_path, "w", encoding="utf-8") as f:
     f.write("\n")
 PY
 
-(
-  cd "$stage"
-  if command -v sha256sum >/dev/null 2>&1; then
-    sha256sum "$archive" > "${archive}.sha256"
-  else
-    shasum -a 256 "$archive" > "${archive}.sha256"
-  fi
-)
+qs_pkg_write_sha256_sidecar "$stage" "$archive"
 
 mv "$stage/$archive" "$out_dir/$archive"
 mv "$stage/${archive}.sha256" "$out_dir/${archive}.sha256"
