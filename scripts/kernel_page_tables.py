@@ -9,7 +9,7 @@ two markers on a kernel page and nothing else on the page:
 
 Sources of the text:
   - the kernel signatures in the page's kernel file: slot, name, type, access;
-  - `src/zigcheck/kernel_gpu_coverage.tsv`: the exported kernel names of the file;
+  - `tools/zigcheck/kernel_gpu_coverage.tsv`: the exported kernel names of the file;
   - the `extern struct`s in `packages/groups/**/*_abi.zig`: parameter fields;
   - the `.unit` file beside the kernel file: backends, math modes, Metal version.
 
@@ -24,7 +24,7 @@ import re
 
 BEGIN = "<!-- generated: begin -->"
 END = "<!-- generated: end -->"
-COVERAGE_TSV = "src/zigcheck/kernel_gpu_coverage.tsv"
+COVERAGE_TSV = "tools/zigcheck/kernel_gpu_coverage.tsv"
 ABI_PREFIX = "packages/groups/"
 
 SYSTEM_VALUES = frozenset({

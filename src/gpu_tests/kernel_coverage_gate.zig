@@ -3,7 +3,7 @@
 //!
 //! Imported LAST in `gpu_tests.zig` so every GPU test in `quicksilver-gpu-test` runs first
 //! and records every live dispatched `Pipeline.kernel_id` into `qs.encoder`'s zero-product-cost
-//! test hook. Verifies that every `gpu-test` kernel listed in `src/zigcheck/kernel_gpu_coverage.tsv`
+//! test hook. Verifies that every `gpu-test` kernel listed in `tools/zigcheck/kernel_gpu_coverage.tsv`
 //! whose host capability requirement (`any`, `nax`, `m5`) is met by the current GPU was genuinely
 //! dispatched during this run (no substring/token heuristics); kernels explicitly marked
 //! `unreached:<reason>` (e.g., native-only variants no longer reachable on the `mlx_*` path) are
