@@ -172,7 +172,7 @@ echo "PASS T5: quickserve build.zig invalidated configure cache on recipes add/d
 # ── T6: Adapter lockfile freshness across root, quicktok, and quickserve ─────
 printf '\n# stale-lock-probe\n' >> "$WORK/packages/quicktok/quickpack.lock"
 out_root="$(cd "$WORK" && zig build quicktok-test -Dprecompile-metal=false 2>&1 || true)"
-if ! printf '%s' "$out_root" | grep -Fq "mlx_serve_text adapter is out of date; run scripts/quicktok/fetch-adapter.sh"; then
+if ! grep -Fq "mlx_serve_text adapter is out of date; run scripts/quicktok/fetch-adapter.sh" <<< "$out_root"; then
   echo "FAIL T6: expected out-of-date adapter message in root build.zig, got: $out_root" >&2
   exit 1
 fi
@@ -183,14 +183,14 @@ do
   dir="${pair%%:*}"
   step="${pair##*:}"
   out="$(cd "$dir" && zig build "$step" 2>&1 || true)"
-  if ! printf '%s' "$out" | grep -Fq "mlx_serve_text adapter is out of date; run scripts/quicktok/fetch-adapter.sh"; then
+  if ! grep -Fq "mlx_serve_text adapter is out of date; run scripts/quicktok/fetch-adapter.sh" <<< "$out"; then
     echo "FAIL T6: expected out-of-date adapter message in $dir ($step), got: $out" >&2
     exit 1
   fi
 done
 rm -rf "$WORK/.quickpack/quicktok"
 out_missing="$(cd "$WORK/packages/quicktok" && zig build test 2>&1 || true)"
-if ! printf '%s' "$out_missing" | grep -Fq "mlx_serve_text adapter not fetched; run scripts/quicktok/fetch-adapter.sh"; then
+if ! grep -Fq "mlx_serve_text adapter not fetched; run scripts/quicktok/fetch-adapter.sh" <<< "$out_missing"; then
   echo "FAIL T6: expected not-fetched adapter message, got: $out_missing" >&2
   exit 1
 fi
