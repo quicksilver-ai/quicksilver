@@ -10261,7 +10261,8 @@ pub const compile_host = struct {
         }
         const dim0: u64 = @intCast(d.dims.shape[nd - 1]);
         const dim1: u64 = if (nd > 1) @intCast(d.dims.shape[nd - 2]) else 1;
-        const grid: [3]u32 = .{ @intCast((dim0 + d.v.per_thread - 1) / d.v.per_thread), @intCast(dim1), @intCast(d.size / (dim0 * dim1)) };
+        const dim2 = std.math.cast(u32, d.size / (dim0 * dim1)) orelse return ext.Error.InvalidShape;
+        const grid: [3]u32 = .{ @intCast((dim0 + d.v.per_thread - 1) / d.v.per_thread), @intCast(dim1), dim2 };
         if (most <= 512) return ext.Error.UnsupportedOperation;
         return enc.launchThreads(ticket, grid, stock_binary.get_block_dims_common(grid[0], grid[1], grid[2], if (most == 1024) 10 else 9));
     }
@@ -16003,15 +16004,13 @@ pub fn mlx_flatten(res: *mlx_array, a: mlx_array, start_axis: c_int, end_axis: c
     if (src.meta().dtype == .float64 and !isCpuStream(s)) return failErr("[flatten] float64 is not supported on the GPU");
     var dims: [ext.types.MAX_DIMS]c_int = undefined;
     var n: usize = 0;
-    var d: c_int = 0;
-    while (d < nd) : (d += 1) {
-        const v: c_int = @intCast(src.meta().shape[@intCast(d)]);
-        if (d > start and d <= end) {
-            dims[n - 1] *= v;
-        } else {
-            dims[n] = v;
-            n += 1;
-        }
+    var flat: i64 = 1;
+    for (src.meta().shapeSlice(), 0..) |v, d| {
+        const inside = d >= start and d <= end;
+        if (inside) flat *|= v;
+        if (inside and d < end) continue;
+        dims[n] = if (inside) std.math.cast(c_int, flat) orelse return failShapeDim("flatten", flat) else v;
+        n += 1;
     }
     return mlx_reshape(res, a, &dims, n, s);
 }
@@ -23147,7 +23146,8 @@ pub fn mlx_take(res: *mlx_array, a: mlx_array, indices: mlx_array, s: mlx_stream
     const ab = logicalBoxFromArr("mlx_take", a) orelse return failDeviceBox("mlx_take", a);
     if (ab.isEmpty()) return failErr("empty array handle");
     if (ab.meta().dtype == .float64 and !isCpuStream(s)) return failErr("[take] float64 is not supported on the GPU");
-    const flat_sh = [_]c_int{@intCast(ab.meta().elemCount())};
+    const n = ab.meta().elemCount();
+    const flat_sh = [_]c_int{std.math.cast(c_int, n) orelse return failShapeDim("flatten", @intCast(n))};
     var flat = mlx_array_new();
     defer _ = mlx_array_free(flat);
     if (mlx_reshape(&flat, a, &flat_sh, 1, s) != 0) return failOpInner("mlx_take", &.{ a, indices });
@@ -24504,7 +24504,8 @@ fn runMaskedScatterHostF64(res: *mlx_array, a: mlx_array, mask: mlx_array, src: 
         const pad = v_target_nd - val_nd;
         for (0..val_nd) |d| v_sh[pad + d] = @intCast(val_cast_l.meta().shape[d]);
         if (mlx_reshape(&val_reshaped, exp_val, &v_sh, v_target_nd, s) != 0) return failOpInner("mlx_masked_scatter", &.{ a, mask, src });
-        v_sh[0] = @intCast(mask_box.meta().elemCount());
+        const n = mask_box.meta().elemCount();
+        v_sh[0] = std.math.cast(c_int, n) orelse return failShapeDim("masked_scatter", @intCast(n));
         for (1..v_target_nd) |i| v_sh[i] = @intCast(a_l.meta().shape[mask_nd + i - 1]);
         if (mlx_broadcast_to(&val_bcast, val_reshaped, &v_sh, v_target_nd, s) != 0) return failOpInner("mlx_masked_scatter", &.{ a, mask, src });
         exp_val = val_bcast;
@@ -24612,6 +24613,9 @@ pub fn mlx_masked_scatter(res: *mlx_array, a: mlx_array, mask: mlx_array, src: m
     }
     if (a_nd + 1 > ext.types.MAX_DIMS)
         return failErr("[masked_scatter] Expanded array exceeds MAX_DIMS.");
+    // The mask takes the shape of `a` and is then flattened into one axis.
+    const flat_n = a_box.meta().elemCount();
+    if (flat_n > std.math.maxInt(c_int)) return failShapeDim("masked_scatter", @intCast(flat_n));
 
     // Broadcast mask to a.shape (ops.cpp:4292-4299).
     var mask_reshaped = mlx_array_new();

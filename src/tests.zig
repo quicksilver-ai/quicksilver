@@ -15832,6 +15832,14 @@ test "random keys: one sequence per thread, seeding one leaves the others alone"
     try std.testing.expectEqual(expect_second, RandomSequence.next());
 }
 
+test "stock_fft: #1681 planFft refuses a length whose padded length is too long, and ends" {
+    const sf = quickmlx.mlx.stock_fft;
+    try std.testing.expectEqual(1 << 24, (try sf.planFft((1 << 23) - 1)).bluestein_n);
+    for ([_]i32{ (1 << 23) + 1, (1 << 29) + 1, (1 << 30) + 1, std.math.maxInt(i32) }) |n| {
+        try std.testing.expectError(qs.Error.UnsupportedOperation, sf.planFft(n));
+    }
+}
+
 test "stock_fft: planFft covers Stockham, Rader, Bluestein, four-step pow2, and multi-upload Bluestein" {
     const sf = quickmlx.mlx.stock_fft;
     const p64 = try sf.planFft(64);

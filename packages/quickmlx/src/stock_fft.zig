@@ -162,6 +162,8 @@ pub fn planFft(n: i32) ext.Error!FFTPlan {
         }
         return plan;
     } else if (n > MAX_STOCKHAM_FFT_SIZE) {
+        // The padded length would be a power of two that the branch above refuses.
+        if (n > MAX_STOCKHAM_FFT_SIZE * MAX_STOCKHAM_FFT_SIZE / 2) return ext.Error.UnsupportedOperation;
         plan.four_step = true;
         plan.bluestein_n = nextFastN(2 * n - 1);
         return plan;
@@ -2449,7 +2451,7 @@ fn fftOpAlloc(
     const threadgroup_mem_size: i32 = nextPowerOf2(threadgroup_batch_size * fft_size);
     std.debug.assert(threadgroup_mem_size <= MAX_STOCKHAM_FFT_SIZE);
 
-    var batch_size: i32 = @divTrunc(total_batch_size + threadgroup_batch_size - 1, threadgroup_batch_size);
+    var batch_size = std.math.divCeil(i32, total_batch_size, threadgroup_batch_size) catch unreachable;
     if (real and !four_step_params.required) {
         batch_size = @divTrunc(batch_size + 1, 2);
     }
