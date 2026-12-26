@@ -1746,6 +1746,7 @@ LINUX_TSAN_GLOBS: tuple[str, ...] = (
     "src/c/**",
     "packages/quickmlx/**",
     "src/compiled_kernels.zig",
+    "src/*_jit_preamble.metal",
     "src/buffer*.zig",
     "src/encoder*.zig",
     "src/registry*.zig",

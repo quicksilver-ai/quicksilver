@@ -114,9 +114,9 @@ fn addKernelUnitsGen(b: *std.Build) KernelUnitsGen {
     const out_dir = run_flatten.addOutputDirectoryArg("kernel_units");
     _ = run_flatten.addDepFileOutputArg("kernel_units.d");
     run_flatten.addArg("--preamble");
-    run_flatten.addFileArg(b.path("packages/quickmlx/src/indexing_jit_preamble.metal"));
+    run_flatten.addFileArg(b.path("src/indexing_jit_preamble.metal"));
     run_flatten.addArg("--preamble");
-    run_flatten.addFileArg(b.path("packages/quickmlx/src/compiled_jit_preamble.metal"));
+    run_flatten.addFileArg(b.path("src/compiled_jit_preamble.metal"));
     const mlx_preludes = b.addWriteFiles();
     inline for (MLX_PRELUDES) |pre| {
         comptime var src: []const u8 = "";
