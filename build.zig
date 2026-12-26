@@ -2436,7 +2436,8 @@ pub fn build(b: *std.Build) void {
     const quickserve_step = b.step("quickserve", "Build and install the qsrv (quickserve) OpenAI-compatible HTTP server binary");
 
     var qsrv_exe_opt: ?*std.Build.Step.Compile = null;
-    const quickserve_mod_opt: ?*std.Build.Module = if (qpk_lookup_mod_opt != null and quicktok_mod_opt != null) blk: {
+    const has_quickserve = hasLocalFile(b, "packages/quickserve/quickpack.yaml");
+    const quickserve_mod_opt: ?*std.Build.Module = if (has_quickserve and qpk_dep_opt != null and qpk_lookup_mod_opt != null and quicktok_mod_opt != null) blk: {
         const qpl_mod = qpk_lookup_mod_opt.?;
         const quicktok_mod = quicktok_mod_opt.?;
         const m = b.addModule("quickserve", .{
@@ -2459,31 +2460,17 @@ pub fn build(b: *std.Build) void {
             },
         });
         const qsrv_build_opts_mod = blk_opts: {
-            const quickserve_zon = @import("packages/quickserve/build.zig.zon");
-            if (b.option([]const u8, "qsrv-commit", "Override git commit recorded in `qsrv --version`")) |explicit| {
-                const opts = b.addOptions();
-                opts.addOption([]const u8, "version", quickserve_zon.version);
-                opts.addOption([]const u8, "git_commit", explicit);
-                break :blk_opts opts.createModule();
-            }
-            const gen = b.addSystemCommand(&.{
-                "/bin/sh",
-                "-c",
-                \\unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES
-                \\rev=$(git -C "$1" rev-parse --short=12 HEAD 2>/dev/null || true)
-                \\case "$rev" in
-                \\  [0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F]*) ;;
-                \\  *) rev=unknown ;;
-                \\esac
-                \\printf 'pub const version: []const u8 = "%s";\npub const git_commit: []const u8 = "%s";\n' "$3" "$rev" > "$2"
-                ,
-                "qsrv-build-opts",
-            });
+            const gen = b.addSystemCommand(&.{"/bin/sh"});
             gen.setName("qsrv-build-opts");
             gen.has_side_effects = true;
+            gen.addFileArg(qpk_dep_opt.?.namedLazyPath("resolve-git-rev-sh"));
+            gen.addArg("qsrv");
             gen.addDirectoryArg(b.path("packages/quickserve"));
             const out_file = gen.addOutputFileArg("qsrv_build_opts.zig");
-            gen.addArg(quickserve_zon.version);
+            gen.addFileArg(b.path("packages/quickserve/quickpack.yaml"));
+            if (b.option([]const u8, "qsrv-commit", "Override git commit recorded in `qsrv --version`")) |explicit| {
+                gen.addArg(explicit);
+            }
             break :blk_opts b.createModule(.{
                 .root_source_file = out_file,
                 .target = target,

@@ -718,13 +718,13 @@ qsrv_out=""
 qsrv_rc=0
 qsrv_out=$("$work/extract-bin/qpk" publish --check --package quickserve --source-archive "$work/qsrv-0.1.0-source.tar.gz" 2>&1) || qsrv_rc=$?
 if [[ "$qsrv_rc" -eq 0 ]]; then
-  echo "PASS 6: qsrv closure rehearsal passed qpk publish --check"
-else
-  grep -Fq "mlx_serve_text" <<<"$qsrv_out" || {
-    echo "FAIL: unexpected qsrv rehearsal failure (rc=$qsrv_rc): $qsrv_out" >&2
-    exit 1
-  }
-  echo "PASS 6: qsrv closure rehearsal cleared publish: false and surfaced expected mlx_serve_text out-of-band adapter blocker"
+  echo "FAIL: expected qsrv isolated closure rehearsal to surface mlx_serve_text out-of-band adapter blocker (got rc=0)" >&2
+  exit 1
 fi
+grep -Fq "mlx_serve_text" <<<"$qsrv_out" || {
+  echo "FAIL: unexpected qsrv rehearsal failure (rc=$qsrv_rc): $qsrv_out" >&2
+  exit 1
+}
+echo "PASS 6: qsrv closure rehearsal cleared publish: false and surfaced expected mlx_serve_text out-of-band adapter blocker"
 
 echo "test-qpk-release-dry-run: ALL CHECKS PASSED"

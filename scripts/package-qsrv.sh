@@ -90,8 +90,12 @@ case "$target" in
 esac
 
 manifest_path="packages/quickserve/quickpack.yaml"
+notices_path="packages/quicktok/THIRD_PARTY_NOTICES.md"
+quicktok_lock="packages/quicktok/quickpack.lock"
 [[ -f "$manifest_path" ]] || { echo "package-qsrv: missing $manifest_path" >&2; exit 1; }
 [[ -f LICENSE ]] || { echo "package-qsrv: missing root LICENSE" >&2; exit 1; }
+[[ -f "$notices_path" ]] || { echo "package-qsrv: missing $notices_path (required for compiled-in mlx-serve code)" >&2; exit 1; }
+[[ -f "$quicktok_lock" ]] || { echo "package-qsrv: missing $quicktok_lock" >&2; exit 1; }
 
 version="$(awk '/^  version: / {print $2; exit}' "$manifest_path")"
 [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || {
@@ -109,26 +113,25 @@ bin_rel="$(awk '/^bin:/ {in_bin=1; next} in_bin && /^[^ ]/ {in_bin=0} in_bin && 
   exit 1
 }
 
-# Pin `mlx_serve_text` vendor adapter before building `qsrv`.
-adapter_sentinel="$repo_root/.quickpack/quicktok/.quickpack/libs/mlx_serve_text/src/sdk/tokenizer/load.zig"
-if [[ ! -f "$adapter_sentinel" ]]; then
-  if [[ -z "$qpk_bin" ]]; then
-    if [[ -x "$repo_root/zig-out/bin/qpk" ]]; then
-      qpk_bin="$repo_root/zig-out/bin/qpk"
-    else
-      "$zig" build qpk -Dprecompile-metal=false
-      qpk_bin="$repo_root/zig-out/bin/qpk"
-    fi
+# Always verify/materialize the pinned `mlx_serve_text` vendor adapter before building `qsrv`
+# (`fetch-adapter.sh` runs `qpk install --frozen && qpk verify`, catching any stale or modified tree).
+if [[ -z "$qpk_bin" ]]; then
+  if [[ -x "$repo_root/zig-out/bin/qpk" ]]; then
+    qpk_bin="$repo_root/zig-out/bin/qpk"
+  else
+    "$zig" build qpk -Dprecompile-metal=false
+    qpk_bin="$repo_root/zig-out/bin/qpk"
   fi
-  bash "$repo_root/scripts/quicktok/fetch-adapter.sh" "$qpk_bin"
 fi
+bash "$repo_root/scripts/quicktok/fetch-adapter.sh" "$qpk_bin"
 
-mlx_serve_commit=""
-if [[ -f packages/quicktok/quickpack.lock ]]; then
-  mlx_serve_commit="$(awk '
-    /^[[:space:]]*name:[[:space:]]*mlx_serve_text[[:space:]]*$/ { in_m=1; next }
-    in_m && /^[[:space:]]*commit:[[:space:]]*/ { gsub(/"/, "", $2); print $2; exit }
-  ' packages/quicktok/quickpack.lock)"
+mlx_serve_commit="$(awk '
+  /^[[:space:]]*mlx_serve_text:[[:space:]]*$/ { in_m=1; next }
+  in_m && /^[[:space:]]*commit:[[:space:]]*/ { gsub(/"/, "", $2); print $2; exit }
+' "$quicktok_lock")"
+if [[ ! "$mlx_serve_commit" =~ ^[0-9a-fA-F]{40}$ ]]; then
+  echo "package-qsrv: failed to parse 40-char mlx_serve_text commit from $quicktok_lock (got '${mlx_serve_commit:-empty}')" >&2
+  exit 1
 fi
 
 mkdir -p "$out_dir"
@@ -153,8 +156,9 @@ pkg_root="$stage/pkg"
 mkdir -p "$pkg_root/zig-out/bin"
 cp "$manifest_path" "$pkg_root/quickpack.yaml"
 cp LICENSE "$pkg_root/LICENSE"
+cp "$notices_path" "$pkg_root/THIRD_PARTY_NOTICES.md"
 cp "$built_bin" "$pkg_root/zig-out/bin/qsrv"
-chmod 0644 "$pkg_root/quickpack.yaml" "$pkg_root/LICENSE"
+chmod 0644 "$pkg_root/quickpack.yaml" "$pkg_root/LICENSE" "$pkg_root/THIRD_PARTY_NOTICES.md"
 chmod 0755 "$pkg_root/zig-out/bin/qsrv"
 
 staged_bin="$pkg_root/zig-out/bin/qsrv"
@@ -291,7 +295,7 @@ PY
 extracted="$stage/extracted"
 mkdir -p "$extracted"
 tar -xzf "$stage/$archive" -C "$extracted"
-for rel in LICENSE quickpack.yaml zig-out/bin/qsrv; do
+for rel in LICENSE THIRD_PARTY_NOTICES.md quickpack.yaml zig-out/bin/qsrv; do
   [[ -f "$extracted/$rel" && ! -L "$extracted/$rel" ]] || {
     echo "package-qsrv: extracted archive missing regular file: $rel" >&2
     exit 1
@@ -344,9 +348,8 @@ bin_sha = sha256_file(bin_path)
 toolchain = {
     "zig": zig_ver,
     "target": triple,
+    "mlx_serve_text": mlx_commit,
 }
-if mlx_commit:
-    toolchain["mlx_serve_text"] = mlx_commit
 
 meta = {
     "name": archive_name,

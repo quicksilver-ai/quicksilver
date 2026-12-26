@@ -152,10 +152,9 @@ pub fn main(init: std.process.Init) !void {
 
     switch (cmd) {
         .version => {
-            try stdout_writer.interface.print("qsrv {s} ({s})\n", .{
-                qsrv_build_opts.version,
-                qsrv_build_opts.git_commit,
-            });
+            var vbuf: [160]u8 = undefined;
+            const vline = try qs.cli.formatVersionLine(&vbuf, qsrv_build_opts.version, qsrv_build_opts.git_commit);
+            try stdout_writer.interface.writeAll(vline);
             try stdout_writer.interface.flush();
             return;
         },

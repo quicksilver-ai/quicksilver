@@ -33,28 +33,11 @@ fn createHostRevModule(
         opts.addOption([]const u8, "required_zig_version", req_zig);
         return opts.createModule();
     }
-    const gen = b.addSystemCommand(&.{
-        "/bin/sh",
-        "-c",
-        \\unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES
-        \\prefix=$(git -C "$1" rev-parse --show-prefix 2>/dev/null || true)
-        \\top=$(git -C "$1" rev-parse --show-toplevel 2>/dev/null || true)
-        \\if [ "$prefix" = "packages/quickpack/" ] && [ -f "$top/packages/backends/quickmetal/quickpack.yaml" ]; then
-        \\  rev=$(git -C "$1" rev-parse HEAD 2>/dev/null || true)
-        \\else
-        \\  rev=main
-        \\fi
-        \\case "$rev" in
-        \\  [0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F]) ;;
-        \\  [0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F]) ;;
-        \\  *) rev=main ;;
-        \\esac
-        \\printf 'pub const host_metal_backend_rev: []const u8 = "%s";\npub const required_zig_version: []const u8 = "%s";\n' "$rev" "$3" > "$2"
-        ,
-        "qpk-host-rev",
-    });
+    const gen = b.addSystemCommand(&.{"/bin/sh"});
     gen.setName("qpk-host-rev");
     gen.has_side_effects = true;
+    gen.addFileArg(b.path("src/resolve-git-rev.sh"));
+    gen.addArg("qpk");
     gen.addDirectoryArg(b.path("."));
     const out_file = gen.addOutputFileArg("qpk_host_rev.zig");
     gen.addArg(req_zig);
@@ -257,6 +240,7 @@ pub fn build(b: *std.Build) void {
     b.addNamedLazyPath("qpk-cli", qpk_exe.getEmittedBin());
     b.addNamedLazyPath("qpk-patch-probe", qpk_patch_probe_exe.getEmittedBin());
     b.addNamedLazyPath("quickdevice-cli", qd_dep.namedLazyPath("quickdevice-cli"));
+    b.addNamedLazyPath("resolve-git-rev-sh", b.path("src/resolve-git-rev.sh"));
 
     const qd_bin_name = b.fmt("quickdevice{s}", .{target.result.exeFileExt()});
     const install_qpk = b.addInstallArtifact(qpk_exe, .{});
