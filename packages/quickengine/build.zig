@@ -16,6 +16,7 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
+    const fsopen_mod = fsopen_dep.module("fsopen");
     const plugin_boundary_mod = fsopen_dep.module("plugin_boundary");
 
     const qslifecycle_dep = b.dependency("qslifecycle", .{
@@ -30,6 +31,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .link_libc = true,
         .imports = &.{
+            .{ .name = "fsopen", .module = fsopen_mod },
             .{ .name = "plugin_boundary", .module = plugin_boundary_mod },
             .{ .name = "qslifecycle", .module = qslifecycle_mod },
         },
@@ -77,6 +79,7 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
         .imports = &.{
             .{ .name = "quickengine", .module = qe_mod },
+            .{ .name = "fsopen", .module = fsopen_mod },
             .{ .name = "build_options", .module = e2e_build_opts.createModule() },
         },
     });
@@ -97,6 +100,7 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
         .sanitize_thread = true,
         .imports = &.{
+            .{ .name = "fsopen", .module = fsopen_mod },
             .{ .name = "plugin_boundary", .module = plugin_boundary_mod },
             .{ .name = "qslifecycle", .module = qslifecycle_mod },
         },
@@ -109,6 +113,7 @@ pub fn build(b: *std.Build) void {
         .sanitize_thread = true,
         .imports = &.{
             .{ .name = "quickengine", .module = tsan_qe_mod },
+            .{ .name = "fsopen", .module = fsopen_mod },
             .{ .name = "build_options", .module = e2e_build_opts.createModule() },
         },
     });

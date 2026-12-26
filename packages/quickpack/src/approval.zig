@@ -11,7 +11,31 @@ const home_env_mod = @import("home_env.zig");
 
 pub const Request = struct {
     name: []const u8,
+    include_transitive: bool = false,
     digest: ?[64]u8 = null,
+    digests: std.ArrayListUnmanaged([64]u8) = .empty,
+
+    pub fn deinit(self: *Request, a: Allocator) void {
+        self.digests.deinit(a);
+    }
+
+    pub fn record(self: *Request, a: Allocator, token: [64]u8) Allocator.Error!void {
+        if (!self.include_transitive) {
+            self.digest = token;
+            return;
+        }
+        if (self.digest == null) self.digest = token;
+        for (self.digests.items) |existing| {
+            if (std.mem.eql(u8, &existing, &token)) return;
+        }
+        try self.digests.append(a, token);
+    }
+
+    pub fn recordedSlice(self: *const Request) []const [64]u8 {
+        if (self.digests.items.len > 0) return self.digests.items;
+        if (self.digest) |*d| return @as(*const [1][64]u8, d)[0..];
+        return &.{};
+    }
 };
 
 const field = manifest.hashField;
@@ -390,4 +414,30 @@ test "error-path: check" {
         }
     }.runCheck, .{ io, env, token });
     try std.testing.expect(runs >= 2);
+}
+
+test "error-path: Request.record" {
+    const qsgate = @import("qsgate");
+    const t1: [64]u8 = "1111111111111111111111111111111111111111111111111111111111111111".*;
+    const t2: [64]u8 = "2222222222222222222222222222222222222222222222222222222222222222".*;
+
+    const runs = try qsgate.run(struct {
+        fn runRecord(a: Allocator, a1: [64]u8, a2: [64]u8) !void {
+            var single: Request = .{ .name = "single" };
+            defer single.deinit(a);
+            try single.record(a, a1);
+            try std.testing.expectEqual(@as(usize, 1), single.recordedSlice().len);
+
+            var multi: Request = .{ .name = "root", .include_transitive = true };
+            defer multi.deinit(a);
+            try multi.record(a, a1);
+            try multi.record(a, a1); // deduplicated
+            try multi.record(a, a2);
+            const slice = multi.recordedSlice();
+            try std.testing.expectEqual(@as(usize, 2), slice.len);
+            try std.testing.expectEqualSlices(u8, &a1, &slice[0]);
+            try std.testing.expectEqualSlices(u8, &a2, &slice[1]);
+        }
+    }.runRecord, .{ t1, t2 });
+    try std.testing.expect(runs >= 1);
 }

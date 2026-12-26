@@ -445,6 +445,9 @@ typedef struct QsResidencyState {
 #ifdef QS_ENABLE_TEST_PROBES
 static _Atomic long g_residency_refresh_ms_override = -1;
 static _Atomic uint64_t g_eager_imp_hits = 0;
+static _Atomic uint64_t g_wait_spin_polls = 0;
+static _Atomic uint64_t g_wait_spin_bounded_exits = 0;
+static _Atomic uint64_t g_wait_blocked = 0;
 
 QS_HIDDEN void qs_metal_set_residency_refresh_ms_override(long ms) {
     atomic_store_explicit(&g_residency_refresh_ms_override, ms, memory_order_release);
@@ -456,6 +459,27 @@ QS_HIDDEN void qs_metal_reset_eager_imp_hits(void) {
 
 QS_HIDDEN uint64_t qs_metal_eager_imp_hits(void) {
     return atomic_load_explicit(&g_eager_imp_hits, memory_order_acquire);
+}
+
+QS_HIDDEN void qs_metal_reset_wait_stats(void) {
+    atomic_store_explicit(&g_wait_spin_polls, 0ULL, memory_order_release);
+    atomic_store_explicit(&g_wait_spin_bounded_exits, 0ULL, memory_order_release);
+    atomic_store_explicit(&g_wait_blocked, 0ULL, memory_order_release);
+}
+
+QS_HIDDEN void qs_metal_wait_stats(
+    uint64_t* out_spin_polls,
+    uint64_t* out_spin_bounded_exits,
+    uint64_t* out_blocked) {
+    if (out_spin_polls != NULL) {
+        *out_spin_polls = atomic_load_explicit(&g_wait_spin_polls, memory_order_acquire);
+    }
+    if (out_spin_bounded_exits != NULL) {
+        *out_spin_bounded_exits = atomic_load_explicit(&g_wait_spin_bounded_exits, memory_order_acquire);
+    }
+    if (out_blocked != NULL) {
+        *out_blocked = atomic_load_explicit(&g_wait_blocked, memory_order_acquire);
+    }
 }
 
 QS_HIDDEN void qs_metal_test_autorelease_cfdata(uint32_t tag) {
@@ -939,14 +963,14 @@ static QsPrecompiledDataEntry g_precompiled_data_cache[QS_PRECOMPILED_DATA_CAP];
 static int g_precompiled_data_count = 0;
 
 #define QS_RUNTIME_COMPILE_LOG_CAP 256
-#define QS_RUNTIME_COMPILE_NAME_MAX 128
+#define QS_RUNTIME_COMPILE_NAME_MAX 256
 static pthread_mutex_t g_runtime_compile_mu = PTHREAD_MUTEX_INITIALIZER;
 static _Atomic uint64_t g_runtime_compile_count = 0;
 static char g_runtime_compile_names[QS_RUNTIME_COMPILE_LOG_CAP][QS_RUNTIME_COMPILE_NAME_MAX];
 
 static void record_runtime_compile(const char* fn_name) {
     pthread_mutex_lock(&g_runtime_compile_mu);
-    uint64_t idx = atomic_fetch_add_explicit(&g_runtime_compile_count, 1ULL, memory_order_relaxed);
+    uint64_t idx = atomic_load_explicit(&g_runtime_compile_count, memory_order_relaxed);
     char* slot = g_runtime_compile_names[idx % (uint64_t)QS_RUNTIME_COMPILE_LOG_CAP];
     if (fn_name != NULL) {
         size_t n = strnlen(fn_name, QS_RUNTIME_COMPILE_NAME_MAX - 1);
@@ -955,11 +979,12 @@ static void record_runtime_compile(const char* fn_name) {
     } else {
         slot[0] = '\0';
     }
+    atomic_store_explicit(&g_runtime_compile_count, idx + 1ULL, memory_order_release);
     pthread_mutex_unlock(&g_runtime_compile_mu);
 }
 
 QS_HIDDEN uint64_t qs_library_runtime_compile_count(void) {
-    return atomic_load_explicit(&g_runtime_compile_count, memory_order_relaxed);
+    return atomic_load_explicit(&g_runtime_compile_count, memory_order_acquire);
 }
 
 QS_HIDDEN size_t qs_library_runtime_compile_name(
@@ -968,7 +993,7 @@ QS_HIDDEN size_t qs_library_runtime_compile_name(
     char* out_buf,
     size_t out_cap) {
     pthread_mutex_lock(&g_runtime_compile_mu);
-    uint64_t total = atomic_load_explicit(&g_runtime_compile_count, memory_order_relaxed);
+    uint64_t total = atomic_load_explicit(&g_runtime_compile_count, memory_order_acquire);
     if (out_total != NULL) *out_total = total;
     size_t written = 0;
     if (out_buf != NULL && out_cap > 0) {
@@ -1948,6 +1973,9 @@ QS_HIDDEN int qs_cmdbuf_wait(void* cb, uint64_t spin_ns, double* out_gpu_start_s
         if (spin_ns > 0) {
             const uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
             while (b.status < MTLCommandBufferStatusCompleted && clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0 < spin_ns) {
+#ifdef QS_ENABLE_TEST_PROBES
+                atomic_fetch_add_explicit(&g_wait_spin_polls, 1ULL, memory_order_release);
+#endif
                 for (int i = 0; i < 64; ++i) {
 #if defined(__aarch64__) || defined(__arm64__)
                     __asm__ __volatile__("yield");
@@ -1956,7 +1984,17 @@ QS_HIDDEN int qs_cmdbuf_wait(void* cb, uint64_t spin_ns, double* out_gpu_start_s
 #endif
                 }
             }
+#ifdef QS_ENABLE_TEST_PROBES
+            if (b.status < MTLCommandBufferStatusCompleted) {
+                atomic_fetch_add_explicit(&g_wait_spin_bounded_exits, 1ULL, memory_order_release);
+            }
+#endif
         }
+#ifdef QS_ENABLE_TEST_PROBES
+        if (b.status < MTLCommandBufferStatusCompleted) {
+            atomic_fetch_add_explicit(&g_wait_blocked, 1ULL, memory_order_release);
+        }
+#endif
         [b waitUntilCompleted];
         if (out_gpu_start_s != NULL) *out_gpu_start_s = b.GPUStartTime;
         if (out_gpu_end_s != NULL) *out_gpu_end_s = b.GPUEndTime;

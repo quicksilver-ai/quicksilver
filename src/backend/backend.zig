@@ -563,6 +563,8 @@ const DefaultResolveCache = struct {
     kind: BackendKind = .metal,
     slc_exclusive_bytes: u64 = 0,
     err_val: Error = Error.BackendUnavailable,
+    /// `registry.loadCount()` before the resolution that failed.
+    err_load_count: u32 = 0,
     msg_buf: [512]u8 = @splat(0),
     msg_len: usize = 0,
 };
@@ -691,6 +693,11 @@ fn resolveDefaultVTableCached(
         _ = std.c.pthread_mutex_lock(&g_default_resolve_mu);
         defer _ = std.c.pthread_mutex_unlock(&g_default_resolve_mu);
 
+        // A refusal counts until another plugin loads (#1627).
+        const load_count = registry.loadCount();
+        if (g_default_resolve_cache.state == .err and g_default_resolve_cache.err_load_count != load_count) {
+            g_default_resolve_cache = .{};
+        }
         if (g_default_resolve_cache.state == .uninit) {
             const computed = resolveDefaultKindUncached(
                 synthetic_host,
@@ -710,6 +717,7 @@ fn resolveDefaultVTableCached(
                 g_default_resolve_cache.state = .err;
                 g_default_resolve_cache.slc_exclusive_bytes = 0;
                 g_default_resolve_cache.err_val = computed.err_val;
+                g_default_resolve_cache.err_load_count = load_count;
                 g_default_resolve_cache.msg_buf = computed.msg_buf;
                 g_default_resolve_cache.msg_len = computed.msg_len;
             }

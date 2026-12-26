@@ -814,7 +814,7 @@ test "quickgroup-attn: PR-10 sparse block batch and PR-11 INT8 validation & CPU 
     const TM = bf16.TensorMeta;
     const allocator = std.testing.allocator;
 
-    // 1. PR-10 Sparse block batch validation (b_cap = 10 & b_cap = 5 strided)
+    // 1. PR-10 Sparse block batch validation (b_cap = 10 & b_cap = 5 strided) + #1643 chunked extents & history layout
     {
         const hkv: u32 = 2;
         const h_tot: usize = hkv * bf16.SPARSE_BLOCK_GQA;
@@ -831,19 +831,126 @@ test "quickgroup-attn: PR-10 sparse block batch and PR-11 INT8 validation & CPU 
         const pacc = TM.contiguous(.float32, &.{ h_tot, m_chunk, ns, 256 });
         const pml = TM.contiguous(.float32, &.{ h_tot, m_chunk, ns, 2 });
         const out = TM.contiguous(.bfloat16, &.{ h_tot, m_chunk, 256 });
+        const hk_ok = TM.contiguous(.bfloat16, &.{ hkv, 32, 256 });
+        const hk10: [bf16.SPARSE_BLOCK_B10_CAP]TM = @splat(hk_ok);
+        const hv10: [bf16.SPARSE_BLOCK_B10_CAP]TM = @splat(hk_ok);
+        const hk5: [bf16.SPARSE_BLOCK_B5_CAP]TM = @splat(hk_ok);
+        const hv5: [bf16.SPARSE_BLOCK_B5_CAP]TM = @splat(hk_ok);
 
-        const p10 = try bf16.validateSparseBlockBatchMeta(qb, nkb, nvb, blkb, null, metab10, pacc, pml, out, 10, hkv, m_chunk, ns, ch);
+        const p10 = try bf16.validateSparseBlockBatchMeta(qb, nkb, nvb, blkb, null, metab10, &hk10, &hv10, pacc, pml, out, 10, hkv, m_chunk, 0, m_chunk, ns, ch);
         try std.testing.expectEqual(@as(u32, 16), p10.h_total);
-        const p5 = try bf16.validateSparseBlockBatchMeta(qb, nkb, nvb, blkb, ancb, metab5, pacc, pml, out, 5, hkv, m_chunk, ns, ch);
+        try std.testing.expectEqual(@as(i32, 8), p10.params.bl_s2);
+        const p5 = try bf16.validateSparseBlockBatchMeta(qb, nkb, nvb, blkb, ancb, metab5, &hk5, &hv5, pacc, pml, out, 5, hkv, m_chunk, 0, m_chunk, ns, ch);
         try std.testing.expectEqual(@as(u32, 16), p5.h_total);
 
         // Negatives: unsupported b_cap, missing ancb for b_cap=5, undersized metab/pml.
-        try std.testing.expectError(error.UnsupportedOperation, bf16.validateSparseBlockBatchMeta(qb, nkb, nvb, blkb, null, metab10, pacc, pml, out, 8, hkv, m_chunk, ns, ch));
-        try std.testing.expectError(error.InvalidShape, bf16.validateSparseBlockBatchMeta(qb, nkb, nvb, blkb, null, metab5, pacc, pml, out, 5, hkv, m_chunk, ns, ch));
+        try std.testing.expectError(error.UnsupportedOperation, bf16.validateSparseBlockBatchMeta(qb, nkb, nvb, blkb, null, metab10, &hk10, &hv10, pacc, pml, out, 8, hkv, m_chunk, 0, m_chunk, ns, ch));
+        try std.testing.expectError(error.InvalidShape, bf16.validateSparseBlockBatchMeta(qb, nkb, nvb, blkb, null, metab5, &hk5, &hv5, pacc, pml, out, 5, hkv, m_chunk, 0, m_chunk, ns, ch));
         const metab_short = TM.contiguous(.int32, &.{8});
-        try std.testing.expectError(error.InvalidShape, bf16.validateSparseBlockBatchMeta(qb, nkb, nvb, blkb, null, metab_short, pacc, pml, out, 10, hkv, m_chunk, ns, ch));
+        try std.testing.expectError(error.InvalidShape, bf16.validateSparseBlockBatchMeta(qb, nkb, nvb, blkb, null, metab_short, &hk10, &hv10, pacc, pml, out, 10, hkv, m_chunk, 0, m_chunk, ns, ch));
         const pml_short = TM.contiguous(.float32, &.{h_tot * m_chunk * ns});
-        try std.testing.expectError(error.InvalidShape, bf16.validateSparseBlockBatchMeta(qb, nkb, nvb, blkb, null, metab10, pacc, pml_short, out, 10, hkv, m_chunk, ns, ch));
+        try std.testing.expectError(error.InvalidShape, bf16.validateSparseBlockBatchMeta(qb, nkb, nvb, blkb, null, metab10, &hk10, &hv10, pacc, pml_short, out, 10, hkv, m_chunk, 0, m_chunk, ns, ch));
+
+        // #1643: second chunk (chunk_row0 = 8, m_chunk = 8, m_tot = 16) and partial first chunk (chunk_row0 = 0, m_tot = 16).
+        // Buffers indexed by M_tot (`qb`, `nkb`, `nvb`, `blkb`, `ancb`) MUST be sized for `m_tot`, while
+        // `pacc`, `pml`, `out` are sized for `m_chunk`.
+        const c_m: u32 = 8;
+        const c_row0: u32 = 8;
+        const c_tot: u32 = 16;
+        const pacc_c = TM.contiguous(.float32, &.{ h_tot, c_m, ns, 256 });
+        const pml_c = TM.contiguous(.float32, &.{ h_tot, c_m, ns, 2 });
+        const out_c = TM.contiguous(.bfloat16, &.{ h_tot, c_m, 256 });
+        const qb_c = TM.contiguous(.bfloat16, &.{ h_tot, c_m, 256 });
+        const nkb_c = TM.contiguous(.bfloat16, &.{ hkv, c_m, 256 });
+        const nvb_c = TM.contiguous(.bfloat16, &.{ hkv, c_m, 256 });
+        const blkb_c = TM.contiguous(.int32, &.{ c_m, 8 });
+        const ancb_c = TM.contiguous(.uint32, &.{c_m});
+
+        const p_chunk10 = try bf16.validateSparseBlockBatchMeta(qb, nkb, nvb, blkb, null, metab10, &hk10, &hv10, pacc_c, pml_c, out_c, 10, hkv, c_m, c_row0, c_tot, ns, ch);
+        try std.testing.expectEqual(@as(i32, @intCast(c_m)), p_chunk10.params.m_chunk);
+        try std.testing.expectEqual(@as(i32, @intCast(c_row0)), p_chunk10.params.chunk_row0);
+        try std.testing.expectEqual(@as(i32, @intCast(c_tot)), p_chunk10.params.m_tot);
+        try std.testing.expectEqual(@as(u64, h_tot * c_tot * 256), p_chunk10.extents.qb_elems);
+        try std.testing.expectEqual(@as(u64, h_tot * c_m * 256), p_chunk10.extents.out_elems);
+
+        const p_chunk5 = try bf16.validateSparseBlockBatchMeta(qb, nkb, nvb, blkb, ancb, metab5, &hk5, &hv5, pacc_c, pml_c, out_c, 5, hkv, c_m, c_row0, c_tot, ns, ch);
+        try std.testing.expectEqual(@as(u64, c_tot), p_chunk5.extents.ancb_elems);
+
+        // Undersized m_chunk-only buffers must fail closed for both chunk_row0 > 0 and chunk_row0 == 0 with m_tot > m_chunk.
+        for ([_]u32{ c_row0, 0 }) |r0| {
+            try std.testing.expectError(error.InvalidShape, bf16.validateSparseBlockBatchMeta(qb_c, nkb, nvb, blkb, ancb, metab5, &hk5, &hv5, pacc_c, pml_c, out_c, 5, hkv, c_m, r0, c_tot, ns, ch));
+            try std.testing.expectError(error.InvalidShape, bf16.validateSparseBlockBatchMeta(qb, nkb_c, nvb, blkb, ancb, metab5, &hk5, &hv5, pacc_c, pml_c, out_c, 5, hkv, c_m, r0, c_tot, ns, ch));
+            try std.testing.expectError(error.InvalidShape, bf16.validateSparseBlockBatchMeta(qb, nkb, nvb_c, blkb, ancb, metab5, &hk5, &hv5, pacc_c, pml_c, out_c, 5, hkv, c_m, r0, c_tot, ns, ch));
+            try std.testing.expectError(error.InvalidShape, bf16.validateSparseBlockBatchMeta(qb, nkb, nvb, blkb_c, ancb, metab5, &hk5, &hv5, pacc_c, pml_c, out_c, 5, hkv, c_m, r0, c_tot, ns, ch));
+            try std.testing.expectError(error.InvalidShape, bf16.validateSparseBlockBatchMeta(qb, nkb, nvb, blkb, ancb_c, metab5, &hk5, &hv5, pacc_c, pml_c, out_c, 5, hkv, c_m, r0, c_tot, ns, ch));
+            try std.testing.expectError(error.InvalidShape, bf16.validateSparseBlockBatchMeta(qb_c, nkb, nvb, blkb, null, metab10, &hk10, &hv10, pacc_c, pml_c, out_c, 10, hkv, c_m, r0, c_tot, ns, ch));
+        }
+        // chunk_row0 + m_chunk > m_tot must fail closed.
+        try std.testing.expectError(error.InvalidShape, bf16.validateSparseBlockBatchMeta(qb, nkb, nvb, blkb, ancb, metab5, &hk5, &hv5, pacc_c, pml_c, out_c, 5, hkv, c_m, c_row0 + 1, c_tot, ns, ch));
+
+        // #1643: history buffer layout validation (`tk/tv` B10 contiguous inner plane; `hk/hv` B5 strided).
+        // B10 accepts 4D head-strided slice [1, hkv, 16, 256] with st1 = 64*256, st2 = 256, st3 = 1.
+        const hk_b10_slice = TM{
+            .dtype = .bfloat16,
+            .ndim = 4,
+            .shape = .{ 1, hkv, 16, 256, 0, 0, 0, 0 },
+            .strides = .{ @as(i64, hkv) * 64 * 256, 64 * 256, 256, 1, 0, 0, 0, 0 },
+        };
+        var hk10_var = hk10;
+        hk10_var[0] = hk_b10_slice;
+        _ = try bf16.validateSparseBlockBatchMeta(qb, nkb, nvb, blkb, null, metab10, &hk10_var, &hv10, pacc, pml, out, 10, hkv, m_chunk, 0, m_chunk, ns, ch);
+
+        // B10 rejects row-padded [hkv, 32, 320], strided st2=320, non-unit st3, overlapping st1, wrong hkv, bad rank.
+        const hk_padded = TM.contiguous(.bfloat16, &.{ hkv, 32, 320 });
+        const hk_strided_row = TM{
+            .dtype = .bfloat16,
+            .ndim = 3,
+            .shape = .{ hkv, 32, 256, 0, 0, 0, 0, 0 },
+            .strides = .{ 32 * 320, 320, 1, 0, 0, 0, 0, 0 },
+        };
+        const hk_transposed = TM{
+            .dtype = .bfloat16,
+            .ndim = 3,
+            .shape = .{ hkv, 32, 256, 0, 0, 0, 0, 0 },
+            .strides = .{ 32 * 256, 1, 32, 0, 0, 0, 0, 0 },
+        };
+        const hk_overlap_head = TM{
+            .dtype = .bfloat16,
+            .ndim = 3,
+            .shape = .{ hkv, 32, 256, 0, 0, 0, 0, 0 },
+            .strides = .{ 16 * 256, 256, 1, 0, 0, 0, 0, 0 },
+        };
+        const hk_wrong_hkv = TM.contiguous(.bfloat16, &.{ hkv + 1, 32, 256 });
+        const hk_bad_rank = TM.contiguous(.bfloat16, &.{ hkv * 32, 256 });
+        const hk_bad_dtype = TM.contiguous(.float16, &.{ hkv, 32, 256 });
+        for ([_]TM{ hk_padded, hk_strided_row, hk_transposed, hk_overlap_head, hk_wrong_hkv, hk_bad_rank }) |bad_h| {
+            hk10_var = hk10;
+            hk10_var[3] = bad_h;
+            try std.testing.expectError(error.InvalidShape, bf16.validateSparseBlockBatchMeta(qb, nkb, nvb, blkb, null, metab10, &hk10_var, &hv10, pacc, pml, out, 10, hkv, m_chunk, 0, m_chunk, ns, ch));
+        }
+        hk10_var = hk10;
+        hk10_var[0] = hk_bad_dtype;
+        try std.testing.expectError(error.InvalidDType, bf16.validateSparseBlockBatchMeta(qb, nkb, nvb, blkb, null, metab10, &hk10_var, &hv10, pacc, pml, out, 10, hkv, m_chunk, 0, m_chunk, ns, ch));
+
+        // B5 strided accepts both padded-row [hkv, 32, 320] and strided view (st2=320, st3=1),
+        // and rejects dim < 256, st_tok < 256*st_dim, negative strides, overlapping heads, and wrong hkv.
+        var hk5_var = hk5;
+        hk5_var[0] = hk_padded;
+        hk5_var[1] = hk_strided_row;
+        _ = try bf16.validateSparseBlockBatchMeta(qb, nkb, nvb, blkb, ancb, metab5, &hk5_var, &hv5, pacc, pml, out, 5, hkv, m_chunk, 0, m_chunk, ns, ch);
+
+        const hk_narrow_dim = TM.contiguous(.bfloat16, &.{ hkv, 32, 128 });
+        const hk_neg_stride = TM{
+            .dtype = .bfloat16,
+            .ndim = 3,
+            .shape = .{ hkv, 32, 256, 0, 0, 0, 0, 0 },
+            .strides = .{ -32 * 256, 256, 1, 0, 0, 0, 0, 0 },
+        };
+        for ([_]TM{ hk_narrow_dim, hk_transposed, hk_overlap_head, hk_neg_stride, hk_wrong_hkv, hk_bad_rank }) |bad_h| {
+            var hv5_var = hv5;
+            hv5_var[2] = bad_h;
+            try std.testing.expectError(error.InvalidShape, bf16.validateSparseBlockBatchMeta(qb, nkb, nvb, blkb, ancb, metab5, &hk5, &hv5_var, pacc, pml, out, 5, hkv, m_chunk, 0, m_chunk, ns, ch));
+        }
 
         // Direct pmlSplitMergeD256 bounds validation (fail-closed on undersized pacc/pml/out or zero dims).
         const ms = try bf16.validatePmlSplitMergeMeta(pacc, pml, out, @intCast(h_tot), m_chunk, ns);

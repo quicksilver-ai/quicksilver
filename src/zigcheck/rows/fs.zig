@@ -1473,6 +1473,41 @@ pub const rows = [_]Row{
                 .reason = "caller-supplied model index/config file path",
                 .remover = "none: audited typed source",
             },
+            .{
+                .site = .{ .path = "packages/quickengine/src/logits_dump.zig", .decl = "validatePath" },
+                .name = "output",
+                .count = 1,
+                .reason = "single-owner KLD diagnostic prompt-logits dump open validation (0600, O_NOFOLLOW, refuses symlink/non-empty/wide-mode)",
+                .remover = "none: audited output source",
+            },
+            .{
+                .site = .{ .path = "packages/quickengine/src/logits_dump.zig", .decl = "currentSize" },
+                .name = "output",
+                .count = 1,
+                .reason = "single-owner KLD diagnostic prompt-logits dump pre-request watermark stat (O_NOFOLLOW)",
+                .remover = "none: audited output source",
+            },
+            .{
+                .site = .{ .path = "packages/quickengine/src/logits_dump.zig", .decl = "truncateTo" },
+                .name = "output",
+                .count = 1,
+                .reason = "single-owner KLD diagnostic prompt-logits dump rollback truncate on error/cancel (O_NOFOLLOW)",
+                .remover = "none: audited output source",
+            },
+            .{
+                .site = .{ .path = "packages/quickengine/src/logits_dump.zig", .decl = "appendRows" },
+                .name = "output",
+                .count = 1,
+                .reason = "single-owner KLD diagnostic prompt-logits dump record append (0600, O_NOFOLLOW, refuses symlink leaf)",
+                .remover = "none: audited output source",
+            },
+            .{
+                .site = .{ .path = "packages/quickengine/src/logits_dump.zig", .decl = "readAllAlloc" },
+                .name = "output",
+                .count = 1,
+                .reason = "single-owner KLD diagnostic prompt-logits dump reader (refuses symlink leaf)",
+                .remover = "none: audited output source",
+            },
         },
         .include_tests = false,
         .rule = .{
@@ -1488,6 +1523,10 @@ pub const rows = [_]Row{
                     .{ .name = "checkLoadableInDir", .arg_index = 3 },
                     .{ .name = "replaceFile", .arg_index = 4 },
                     .{ .name = "replaceFileChunks", .arg_index = 4 },
+                    .{ .name = "appendChunks", .arg_index = 5 },
+                    .{ .name = "openOutputEmptyOrCreate", .arg_index = 4 },
+                    .{ .name = "statOutput", .arg_index = 3 },
+                    .{ .name = "truncateRegular", .arg_index = 4 },
                 },
                 .tag_field = "source",
                 .struct_type_name = "Policy",
@@ -4062,7 +4101,7 @@ test "FS-D literal_arg: enforces literal Policy, catches escapes/aliases/@field,
         .literal_arg => |s| s,
         else => return error.UnexpectedRuleKind,
     };
-    try std.testing.expectEqual(@as(usize, 9), live_spec.callees.len);
+    try std.testing.expectEqual(@as(usize, 13), live_spec.callees.len);
     try std.testing.expectEqual(@as(usize, 1), live_spec.audited_callees.len);
     try std.testing.expectEqualStrings("statFollow", live_spec.audited_callees[0]);
 
@@ -4087,6 +4126,10 @@ test "FS-D literal_arg: enforces literal Policy, catches escapes/aliases/@field,
             \\    try fsopen.checkLoadableInDir(a, d, "lib.so", .{ .source = .walk, .max_bytes = cap });
             \\    try fsopen.replaceFile(a, d, "out", "bytes", fsopen.Policy{ .source = .project, .max_bytes = 0 });
             \\    try fsopen.replaceFileChunks(a, d, "out2", &.{ "a", "b" }, .{ .source = .project, .max_bytes = 0 });
+            \\    try fsopen.appendChunks(a, d, "out3", &.{ "a", "b" }, 0o600, .{ .source = .project, .max_bytes = 0 });
+            \\    _ = try fsopen.openOutputEmptyOrCreate(a, d, "out4", 0o600, .{ .source = .project, .max_bytes = 0 });
+            \\    _ = try fsopen.statOutput(a, d, "out4", .{ .source = .project, .max_bytes = 0 });
+            \\    try fsopen.truncateRegular(a, d, "out4", 0, .{ .source = .project, .max_bytes = 0 });
             \\    _ = try fs.openFile(a, fs.CWD, "q", fs.Policy{ .source = .field, .max_bytes = cap });
             \\    _ = try @import("fsopen").openFile(a, d, "r", .{ .source = .walk, .max_bytes = cap });
             \\    _ = fsopen.iterate(a, d);

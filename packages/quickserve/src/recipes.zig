@@ -639,6 +639,25 @@ fn collectMatchingVariantsAlloc(
     return list.toOwnedSlice(allocator);
 }
 
+pub fn mergeEngineOptionStringAlloc(
+    allocator: Allocator,
+    base_options_json: []const u8,
+    key: []const u8,
+    val: []const u8,
+) ![]u8 {
+    var aw: std.Io.Writer.Allocating = .init(allocator);
+    defer aw.deinit();
+    const w = &aw.writer;
+    try w.writeByte('{');
+    try std.json.Stringify.encodeJsonString(key, .{}, w);
+    try w.writeByte(':');
+    try std.json.Stringify.encodeJsonString(val, .{}, w);
+    try w.writeByte('}');
+    const overlay = aw.written();
+    const base = if (base_options_json.len > 0) base_options_json else "{}";
+    return mergeJsonObjectsAlloc(allocator, base, overlay, null);
+}
+
 fn mergeJsonObjectsAlloc(
     allocator: Allocator,
     base_json: []const u8,

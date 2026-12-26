@@ -161,7 +161,7 @@ pub const rows = [_]Row{
                 .remover = "none: std.Thread.spawn worker thread",
             },
             .{
-                .site = .{ .path = "packages/quickengine/src/runtime.zig", .decl = "EngineRuntime.openWithVtable" },
+                .site = .{ .path = "packages/quickengine/src/runtime.zig", .decl = "EngineRuntime.openInSlot" },
                 .name = "spawn",
                 .count = 1,
                 .reason = "spawns library-owned worker thread via std.Thread.spawn (not a child process)",

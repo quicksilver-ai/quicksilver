@@ -270,6 +270,51 @@ static void f_custom_kernel(const row *r) {
     release(x);
 }
 
+// The init value of a custom kernel's output, for values that the output dtype cannot hold too. Each value runs with a grid
+// of one thread, which writes element 1 only, and with an empty grid. The dtype and shape cells name the output. Emits the
+// bytes of all outputs.
+// FORM: custom_init_value seeds=0 rank=1..1 param=-
+static void f_custom_init_value(const row *r) {
+    const float values[]={NAN,-NAN,__builtin_nansf("0x201234"),-INFINITY,-3.7f,-0.0f,0.4f,300.5f,1e10f};
+    const int n_values=sizeof values/sizeof values[0];
+    note_input(r,r->dt);
+    mlx_array x=mlx_array_new_data((float[]){1},(int[]){1},1,MLX_FLOAT32);
+    mlx_vector_array inputs=mlx_vector_array_new_value(x);
+    mlx_vector_string in=mlx_vector_string_new_data((const char*[]){"src"},1);
+    mlx_vector_string out=mlx_vector_string_new_data((const char*[]){"dst"},1);
+    mlx_fast_metal_kernel kernel=mlx_fast_metal_kernel_new("qs_init_value",in,out,
+        "dst[thread_position_in_grid.x+1]=T(src[0]);","",true,false);
+    unsigned char *bytes=malloc((size_t)2*n_values*r->dims[0]*8);
+    int n=0;
+    for(int i=0;i<2*n_values;i++) {
+        mlx_vector_array outputs=mlx_vector_array_new();
+        mlx_array got=mlx_array_new();
+        mlx_fast_metal_kernel_config cfg=mlx_fast_metal_kernel_config_new();
+        OK(mlx_fast_metal_kernel_config_add_output_arg(cfg,r->dims,1,r->dt));
+        OK(mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg,"T",r->dt));
+        OK(mlx_fast_metal_kernel_config_set_grid(cfg,i%2==0,1,1));
+        OK(mlx_fast_metal_kernel_config_set_thread_group(cfg,1,1,1));
+        OK(mlx_fast_metal_kernel_config_set_init_value(cfg,values[i/2]));
+        OK(mlx_fast_metal_kernel_apply(&outputs,kernel,inputs,cfg,s));
+        OK(mlx_vector_array_get(&got,outputs,0));
+        OK(mlx_array_eval(got));
+        int size=(int)mlx_array_nbytes(got);
+        memcpy(bytes+n,mlx_array_data_uint8(got),size);
+        n+=size;
+        mlx_fast_metal_kernel_config_free(cfg);
+        release(got);
+        OK(mlx_vector_array_free(outputs));
+    }
+    mlx_array all=mlx_array_new_data(bytes,&n,1,MLX_UINT8);
+    emit(r->id,all);
+    release(all);
+    free(bytes);
+    mlx_fast_metal_kernel_free(kernel);
+    OK(mlx_vector_string_free(in));OK(mlx_vector_string_free(out));
+    OK(mlx_vector_array_free(inputs));
+    release(x);
+}
+
 // FORM: custom_bf16_precise_exp seeds=0 rank=1..1 param=-
 static void f_custom_bf16_precise_exp(const row *r) {
     uint16_t raw[]={0xC000,0xBF80,0xBF00,0x0000,0x3F00,0x3F80,0x4000,0x4080}; // -2,-1,-0.5,0,0.5,1,2,4

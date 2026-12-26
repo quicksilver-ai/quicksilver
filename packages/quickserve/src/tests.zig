@@ -1222,7 +1222,7 @@ test "http: /health, /v1/models, /v1/completions non-streaming, sampling params,
         try std.testing.expectEqual(@as(u16, 200), r.status);
         try std.testing.expect(std.mem.indexOf(u8, r.body, "\"text\":\"Hi:Hello, world!\"") != null);
         try std.testing.expect(std.mem.indexOf(u8, r.body, "\"finish_reason\":\"stop\"") != null);
-        try std.testing.expect(std.mem.indexOf(u8, r.body, "\"token_logprobs\":[-0.25") != null);
+        try std.testing.expect(std.mem.indexOf(u8, r.body, "\"token_logprobs\":[null,null,null,-0.25") != null);
         try std.testing.expect(std.mem.indexOf(u8, r.body, "\"prompt_tokens\":3") != null);
         try std.testing.expect(std.mem.indexOf(u8, r.body, "\"completion_tokens\":4") != null);
 
@@ -2062,31 +2062,31 @@ test "http: L1 edge cases (short Content-Length, Expect 417, duplicate Auth, see
         try std.testing.expect(res_tk == .err);
         try std.testing.expectEqual(std.http.Status.bad_request, res_tk.err.status);
     }
+}
 
-    // 8. context_window == 0 enforces MAX_UNBOUNDED_TOKENS on HTTP /v1/completions
-    {
-        var fake0: FakeEngineState = .{ .gpa = gpa, .io = io, .initial_mode = .normal, .context_window = 0, .vocab_size = 512 };
-        const prev = g_fake_state;
-        g_fake_state = &fake0;
-        defer g_fake_state = prev;
+test "http: context_window == 0 enforces MAX_UNBOUNDED_TOKENS on /v1/completions" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var fake: FakeEngineState = .{ .gpa = gpa, .io = io, .initial_mode = .normal, .context_window = 0, .vocab_size = 512 };
+    g_fake_state = &fake;
+    defer g_fake_state = null;
 
-        var host0 = try qs.EngineHost.open(gpa, &fake_engine_table, .{ .model_dir = "m", .served_model_name = "ctx0-model" }, 1700000000, null);
-        defer host0.close();
-        var tok0 = makeMockTokenizerFor(&fake0);
-        defer tok0.deinit();
-        var srv0 = try qs.HttpServer.bind(gpa, io, &host0, &tok0, .{ .host = "127.0.0.1", .port = 0, .diag_sink = &g_quiet_sink });
-        const port0 = srv0.boundPort();
-        const t0 = try std.Thread.spawn(.{}, qs.HttpServer.serve, .{&srv0});
-        defer {
-            srv0.stop();
-            t0.join();
-            srv0.deinit();
-        }
-        var r_big = try sendRawHttp(gpa, io, port0, "POST", "/v1/completions", "{\"model\":\"ctx0-model\",\"prompt\":\"a\",\"max_tokens\":2000000}", null);
-        defer r_big.deinit(gpa);
-        try std.testing.expectEqual(@as(u16, 400), r_big.status);
-        try std.testing.expect(std.mem.indexOf(u8, r_big.body, "context_length_exceeded") != null);
+    var host = try qs.EngineHost.open(gpa, &fake_engine_table, .{ .model_dir = "m", .served_model_name = "ctx0-model" }, 1700000000, null);
+    defer host.close();
+    var tok = makeMockTokenizerFor(&fake);
+    defer tok.deinit();
+    var srv = try qs.HttpServer.bind(gpa, io, &host, &tok, .{ .host = "127.0.0.1", .port = 0, .diag_sink = &g_quiet_sink });
+    const port = srv.boundPort();
+    const t = try std.Thread.spawn(.{}, qs.HttpServer.serve, .{&srv});
+    defer {
+        srv.stop();
+        t.join();
+        srv.deinit();
     }
+    var r_big = try sendRawHttp(gpa, io, port, "POST", "/v1/completions", "{\"model\":\"ctx0-model\",\"prompt\":\"a\",\"max_tokens\":2000000}", null);
+    defer r_big.deinit(gpa);
+    try std.testing.expectEqual(@as(u16, 400), r_big.status);
+    try std.testing.expect(std.mem.indexOf(u8, r_big.body, "context_length_exceeded") != null);
 }
 
 test "http: /v1/chat/completions host-owned ChatTemplate (sampling, SSE, non-streaming stop/overflow/fail, 501 unavailable)" {
@@ -4718,9 +4718,36 @@ test "#1028: EngineHost.openDynamic narrows qs_ext_set_memory_budget BEFORE tabl
     }, 0, &v);
     try std.testing.expectEqual(@as(u64, 16 * 1024 * 1024), get_seen());
     try std.testing.expectEqual(@as(u64, 16 * 1024 * 1024), get_cur());
+
+    // 3. A second model is refused before the setter or the engine's open is called, from the same
+    //    library and from another engine, so the first one keeps its budget (#1627).
+    const second: qs.engine_host.OpenConfig = .{ .model_dir = model_dir, .memory_budget = 32 * 1024 * 1024 };
+    for (0..2) |other_engine| {
+        v = .{};
+        const res2 = if (other_engine == 0)
+            qs.EngineHost.openDynamic(gpa, lib_path, second, 0, &v)
+        else
+            qs.EngineHost.open(gpa, &fake_engine_table, second, 0, &v);
+        if (res2) |h| {
+            var opened = h;
+            opened.close();
+            return error.SecondModelOpened;
+        } else |err| try std.testing.expectEqual(error.ModelAlreadyOpen, err);
+        try std.testing.expectEqualStrings("this process already runs a model; start another process for the second one", v.whySlice());
+    }
+    try std.testing.expectEqual(@as(u64, 16 * 1024 * 1024), get_seen());
+    try std.testing.expectEqual(@as(u64, 16 * 1024 * 1024), get_cur());
+    try std.testing.expectEqual(@as(u64, 3), get_calls());
+
     host.close();
     try std.testing.expectEqual(@as(u64, 0), get_cur());
     try std.testing.expectEqual(@as(u64, 4), get_calls());
+
+    // 4. After the close the next model opens, with its own budget.
+    host = try qs.EngineHost.openDynamic(gpa, lib_path, second, 0, &v);
+    try std.testing.expectEqual(@as(u64, 32 * 1024 * 1024), get_seen());
+    host.close();
+    try std.testing.expectEqual(@as(u64, 0), get_cur());
 }
 
 test "recipes.resolveProjectBackend: LegacyLockfile diagnostic names quickpack.lock" {
@@ -5964,4 +5991,468 @@ test "http (#1618 point 5): client TCP disconnect during blocked prefill cancels
         try std.testing.expect(fake.running_cancel_observed.load(.acquire) >= expected_finishes);
         try fake.expectNoWaitTimeout();
     }
+}
+
+test "cli: --prompt-logits-dump flag, help text, and option merge" {
+    const gpa = std.testing.allocator;
+
+    // Help text includes the required diagnostic warning verbatim.
+    try std.testing.expect(std.mem.indexOf(u8, qs.cli.USAGE, "diagnostic: writes the logits of every echoed prompt") != null);
+
+    // Off by default.
+    const def_args = try qs.cli.parseArgs(&.{});
+    try std.testing.expect(def_args.prompt_logits_dump == null);
+
+    // Parsed on serve.
+    const on_args = try qs.cli.parseArgs(&.{ "--prompt-logits-dump", "/tmp/kld.bin" });
+    try std.testing.expectEqualStrings("/tmp/kld.bin", on_args.prompt_logits_dump.?);
+
+    // Duplicate & empty rejected; rejected on bench.
+    try std.testing.expectError(error.DuplicateFlag, qs.cli.parseArgs(&.{
+        "--prompt-logits-dump", "/tmp/a.bin", "--prompt-logits-dump", "/tmp/b.bin",
+    }));
+    try std.testing.expectError(error.InvalidValue, qs.cli.parseArgs(&.{ "--prompt-logits-dump", "" }));
+    try std.testing.expectError(error.UnknownFlag, qs.cli.parseBenchArgs(&.{
+        "--workloads", "/tmp/w", "--prompt-logits-dump", "/tmp/a.bin",
+    }));
+
+    // Merging into existing options_json preserves existing keys and escapes path.
+    const merged = try qs.recipes.mergeEngineOptionStringAlloc(gpa, "{\"route\":\"metal\"}", "prompt_logits_dump", "/tmp/kld.bin");
+    defer gpa.free(merged);
+    try std.testing.expect(std.mem.indexOf(u8, merged, "\"route\":\"metal\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, merged, "\"prompt_logits_dump\":\"/tmp/kld.bin\"") != null);
+}
+
+test "http: POST /tokenize, integer-array prompt, echo N+1 logprobs, and vocab/context validation" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var fake: FakeEngineState = .{ .gpa = gpa, .io = io, .initial_mode = .normal, .context_window = 16, .vocab_size = 512 };
+    const prev = g_fake_state;
+    g_fake_state = &fake;
+    defer g_fake_state = prev;
+
+    var host = try qs.EngineHost.open(gpa, &fake_engine_table, .{ .model_dir = "m", .served_model_name = "kld-model" }, 1700000000, null);
+    defer host.close();
+    var tok = makeMockTokenizerFor(&fake);
+
+    var quiet_sink = qs.diag.LogSink.discard();
+    var srv = try qs.HttpServer.bind(gpa, io, &host, &tok, .{
+        .host = "127.0.0.1",
+        .port = 0,
+        .diag_sink = &quiet_sink,
+    });
+    defer srv.deinit();
+    const port = srv.bound_port;
+
+    const th = try std.Thread.spawn(.{}, qs.HttpServer.serve, .{&srv});
+    defer {
+        srv.stop();
+        th.join();
+    }
+
+    // 1. POST /tokenize on non-empty text and empty string (bos_of probe).
+    {
+        var r = try sendRawHttp(gpa, io, port, "POST", "/tokenize", "{\"content\":\"Hi:\",\"add_special\":true}", null);
+        defer r.deinit(gpa);
+        try std.testing.expectEqual(@as(u16, 200), r.status);
+        try std.testing.expectEqualStrings("{\"tokens\":[72,105,58]}\n", r.body);
+
+        var r_empty = try sendRawHttp(gpa, io, port, "POST", "/tokenize", "{\"content\":\"\",\"add_special\":true}", null);
+        defer r_empty.deinit(gpa);
+        try std.testing.expectEqual(@as(u16, 200), r_empty.status);
+        try std.testing.expectEqualStrings("{\"tokens\":[]}\n", r_empty.body);
+
+        var r_get = try sendRawHttp(gpa, io, port, "GET", "/tokenize", null, null);
+        defer r_get.deinit(gpa);
+        try std.testing.expectEqual(@as(u16, 405), r_get.status);
+
+        var r_bad = try sendRawHttp(gpa, io, port, "POST", "/tokenize", "{\"add_special\":true}", null);
+        defer r_bad.deinit(gpa);
+        try std.testing.expectEqual(@as(u16, 400), r_bad.status);
+
+        var r_bad_as = try sendRawHttp(gpa, io, port, "POST", "/tokenize", "{\"content\":\"a\",\"add_special\":\"yes\"}", null);
+        defer r_bad_as.deinit(gpa);
+        try std.testing.expectEqual(@as(u16, 400), r_bad_as.status);
+    }
+
+    // 2. POST /v1/completions with integer-array prompt, echo=true, logprobs=1, max_tokens=1 -> N+1 entries.
+    {
+        const req_json =
+            \\{"model":"kld-model","prompt":[72,105,58],"max_tokens":1,"temperature":0,"echo":true,"logprobs":1,"stream":false}
+        ;
+        var r = try sendRawHttp(gpa, io, port, "POST", "/v1/completions", req_json, null);
+        defer r.deinit(gpa);
+        try std.testing.expectEqual(@as(u16, 200), r.status);
+
+        const parsed = try std.json.parseFromSlice(std.json.Value, gpa, r.body, .{});
+        defer parsed.deinit();
+        const choice0 = parsed.value.object.get("choices").?.array.items[0].object;
+        const lps = choice0.get("logprobs").?.object;
+        const tokens_arr = lps.get("tokens").?.array.items;
+        const tok_lps = lps.get("token_logprobs").?.array.items;
+        const top_lps = lps.get("top_logprobs").?.array.items;
+        const offsets = lps.get("text_offset").?.array.items;
+
+        // N = 3 echoed prompt tokens + 1 generated token = 4 entries (kld_llamacpp.py checks len - 1 == N).
+        try std.testing.expectEqual(@as(usize, 4), tokens_arr.len);
+        try std.testing.expectEqual(@as(usize, 4), tok_lps.len);
+        try std.testing.expectEqual(@as(usize, 4), top_lps.len);
+        try std.testing.expectEqual(@as(usize, 4), offsets.len);
+        try std.testing.expect(tok_lps[0] == .null);
+        try std.testing.expect(tok_lps[1] == .null);
+        try std.testing.expect(tok_lps[2] == .null);
+        try std.testing.expect(tok_lps[3] == .float);
+        try std.testing.expect(top_lps[0] == .null);
+        try std.testing.expect(top_lps[3] == .object);
+    }
+
+    // 3. Validation on integer-array prompts and required `model`.
+    {
+        // Omitted `model` stays required -> 400.
+        var r_nomodel = try sendRawHttp(gpa, io, port, "POST", "/v1/completions", "{\"prompt\":[72,105],\"max_tokens\":1}", null);
+        defer r_nomodel.deinit(gpa);
+        try std.testing.expectEqual(@as(u16, 400), r_nomodel.status);
+
+        // Out-of-range token ID (>= vocab_size 512) -> 400.
+        var r_oob = try sendRawHttp(gpa, io, port, "POST", "/v1/completions", "{\"model\":\"kld-model\",\"prompt\":[72,512],\"max_tokens\":1}", null);
+        defer r_oob.deinit(gpa);
+        try std.testing.expectEqual(@as(u16, 400), r_oob.status);
+
+        // Negative token ID -> 400.
+        var r_neg = try sendRawHttp(gpa, io, port, "POST", "/v1/completions", "{\"model\":\"kld-model\",\"prompt\":[72,-1],\"max_tokens\":1}", null);
+        defer r_neg.deinit(gpa);
+        try std.testing.expectEqual(@as(u16, 400), r_neg.status);
+
+        // Empty array -> 400.
+        var r_empty = try sendRawHttp(gpa, io, port, "POST", "/v1/completions", "{\"model\":\"kld-model\",\"prompt\":[],\"max_tokens\":1}", null);
+        defer r_empty.deinit(gpa);
+        try std.testing.expectEqual(@as(u16, 400), r_empty.status);
+
+        // Exceeds context_window (16) -> 400 context_length_exceeded (same limit as text prompt).
+        var r_ctx = try sendRawHttp(gpa, io, port, "POST", "/v1/completions", "{\"model\":\"kld-model\",\"prompt\":[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16],\"max_tokens\":1}", null);
+        defer r_ctx.deinit(gpa);
+        try std.testing.expectEqual(@as(u16, 400), r_ctx.status);
+        try std.testing.expect(std.mem.indexOf(u8, r_ctx.body, "context_length_exceeded") != null);
+    }
+}
+
+const HttpDumpMockModel = struct {
+    const vocab_size: usize = 16;
+    const chunk_size: u32 = 4;
+
+    slot_in_use: bool = false,
+    slot_tokens: [128]u32 = @splat(0),
+    slot_len: u32 = 0,
+
+    fn fillRow(prefix: []const u32, dst: []f32) void {
+        var h: u64 = 0x123456789abcdef0;
+        for (prefix) |t| {
+            h ^= @as(u64, t) +% 0x9e3779b97f4a7c15;
+            h *%= 0x100000001b3;
+        }
+        for (0..vocab_size) |v| {
+            const x: i32 = @as(i32, @intCast((h ^ (@as(u64, v) *% 31)) & 0x1ff)) - 256;
+            dst[v] = @as(f32, @floatFromInt(x)) / 32.0;
+        }
+        // Make argmax token 1 (non-EOS; EOS is 15).
+        dst[1] = 16.0;
+    }
+
+    fn probe(model_dir: qe.Str, _: qe.Str, out_v: *qe.Verdict) callconv(.c) bool {
+        if (std.mem.eql(u8, qe.items(u8, model_dir), "http-kld-dump://model")) {
+            out_v.* = qe.Verdict.ok;
+            return true;
+        }
+        return false;
+    }
+
+    fn loadBytes(_: *const qe.Open, out_bytes: *u64) callconv(.c) qe.Verdict {
+        out_bytes.* = 1024;
+        return qe.Verdict.ok;
+    }
+
+    fn open(_: *const qe.Open, out_info: *qe.QsModelInfo, out_v: *qe.Verdict) callconv(.c) ?*anyopaque {
+        const m = std.heap.smp_allocator.create(HttpDumpMockModel) catch {
+            out_v.* = qe.Verdict.refuse(.failed, "oom");
+            return null;
+        };
+        m.* = .{};
+        const eos = [_]u32{vocab_size - 1};
+        out_info.* = .{
+            .vocab_size = vocab_size,
+            .context_window = 64,
+            .max_concurrent = 2,
+            .prefill_chunk_size = chunk_size,
+            .name = qe.QsModelVtable.encodeName("http-kld-dump"),
+            .version = qe.QsModelVtable.encodeVersion("1.0.0"),
+        };
+        out_info.setEos(&eos);
+        out_v.* = qe.Verdict.ok;
+        return @ptrCast(m);
+    }
+
+    fn close(raw: *anyopaque) callconv(.c) void {
+        const m: *HttpDumpMockModel = @ptrCast(@alignCast(raw));
+        std.heap.smp_allocator.destroy(m);
+    }
+
+    fn allocSlot(raw: *anyopaque, _: u64, _: qe.Span(u32), _: *const qe.CacheHint, out_slot: *u64, out_cached: *u32) callconv(.c) qe.Verdict {
+        const m: *HttpDumpMockModel = @ptrCast(@alignCast(raw));
+        if (m.slot_in_use) return qe.Verdict.refuse(.busy, "busy");
+        m.slot_in_use = true;
+        m.slot_len = 0;
+        out_slot.* = 1;
+        out_cached.* = 0;
+        return qe.Verdict.ok;
+    }
+
+    fn freeSlot(raw: *anyopaque, _: u64, _: u32, _: u64) callconv(.c) void {
+        const m: *HttpDumpMockModel = @ptrCast(@alignCast(raw));
+        m.slot_in_use = false;
+        m.slot_len = 0;
+    }
+
+    fn rewindSlot(raw: *anyopaque, _: u64, new_len: u32) callconv(.c) qe.Verdict {
+        const m: *HttpDumpMockModel = @ptrCast(@alignCast(raw));
+        m.slot_len = new_len;
+        return qe.Verdict.ok;
+    }
+
+    fn prefill(
+        raw: *anyopaque,
+        _: u64,
+        tokens: qe.Span(u32),
+        pos_offset: u32,
+        is_last_chunk: bool,
+        out_logits: ?[*]f32,
+        out_logits_cap: usize,
+        out_logits_len: *usize,
+    ) callconv(.c) qe.Verdict {
+        const m: *HttpDumpMockModel = @ptrCast(@alignCast(raw));
+        out_logits_len.* = 0;
+        const toks = qe.items(u32, tokens);
+        for (toks, 0..) |t, i| {
+            m.slot_tokens[pos_offset + @as(u32, @intCast(i))] = t;
+        }
+        m.slot_len = pos_offset + @as(u32, @intCast(toks.len));
+        if (out_logits) |dst| {
+            if (out_logits_cap >= toks.len * vocab_size and (!is_last_chunk or toks.len > 1)) {
+                for (0..toks.len) |i| {
+                    fillRow(m.slot_tokens[0 .. pos_offset + @as(u32, @intCast(i)) + 1], dst[i * vocab_size .. (i + 1) * vocab_size]);
+                }
+                out_logits_len.* = toks.len * vocab_size;
+            } else if (is_last_chunk) {
+                fillRow(m.slot_tokens[0..m.slot_len], dst[0..vocab_size]);
+                out_logits_len.* = vocab_size;
+            }
+        }
+        return qe.Verdict.ok;
+    }
+
+    fn decodeStep(raw: *anyopaque, _: qe.Span(u64), tokens: qe.Span(u32), out_logits: [*]f32, _: usize, out_logits_len: *usize) callconv(.c) qe.Verdict {
+        const m: *HttpDumpMockModel = @ptrCast(@alignCast(raw));
+        const toks = qe.items(u32, tokens);
+        m.slot_tokens[m.slot_len] = toks[0];
+        m.slot_len += 1;
+        fillRow(m.slot_tokens[0..m.slot_len], out_logits[0..vocab_size]);
+        out_logits_len.* = vocab_size;
+        return qe.Verdict.ok;
+    }
+
+    fn memoryStats(_: *anyopaque, out: *qe.Memory) callconv(.c) void {
+        out.* = .{ .active = 1024, .cache = 0, .peak = 1024 };
+    }
+
+    fn vtable() qe.QsModelVtable {
+        return .{
+            .name = qe.QsModelVtable.encodeName("http-kld-dump"),
+            .model_version = qe.QsModelVtable.encodeVersion("1.0.0"),
+            .probe = probe,
+            .load_bytes = loadBytes,
+            .open = open,
+            .close = close,
+            .alloc_slot = allocSlot,
+            .free_slot = freeSlot,
+            .rewind_slot = rewindSlot,
+            .prefill = prefill,
+            .decode_step = decodeStep,
+            .memory_stats = memoryStats,
+        };
+    }
+};
+
+var http_dump_model_registered: std.atomic.Value(bool) = .init(false);
+
+test "http: end-to-end /v1/completions echo+logprobs writes MSLGT001 prompt logits dump across chunk border" {
+    if (!http_dump_model_registered.swap(true, .acq_rel)) {
+        const vt = HttpDumpMockModel.vtable();
+        try std.testing.expectEqual(qe.QS_ENGINE_OK, qe.qs_engine_register_model(&vt));
+    }
+
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root_path = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer gpa.free(root_path);
+    const dump_path = try std.fmt.allocPrint(gpa, "{s}/http_kld.bin", .{root_path});
+    defer gpa.free(dump_path);
+    const opts_json = try qs.recipes.mergeEngineOptionStringAlloc(gpa, "", "prompt_logits_dump", dump_path);
+    defer gpa.free(opts_json);
+
+    var verdict: qe.Verdict = .{};
+    var host = try qs.EngineHost.open(gpa, &qe.builtin_engine, .{
+        .model_dir = "http-kld-dump://model",
+        .served_model_name = "http-kld-model",
+        .max_concurrent = 2,
+        .options_json = opts_json,
+    }, 1700000000, &verdict);
+    defer host.close();
+    try std.testing.expect(host.info.caps.prompt_logprobs);
+    try std.testing.expectEqual(@as(u32, 1), host.info.max_concurrent);
+
+    const SmallTok = struct {
+        fn enc(_: ?*anyopaque, a: Allocator, text: []const u8, _: qs.EncodeOptions) qs.TokenizerError![]u32 {
+            const out = try a.alloc(u32, text.len);
+            for (text, 0..) |c, i| out[i] = c % 15;
+            return out;
+        }
+        fn bytes(_: ?*anyopaque, id: u32) ?[]const u8 {
+            const tbl = [_][]const u8{ "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o", "<eos>" };
+            return if (id < tbl.len) tbl[id] else "";
+        }
+    };
+    var tok = qs.Tokenizer.initMock(.{
+        .encode_fn = SmallTok.enc,
+        .token_bytes_fn = SmallTok.bytes,
+    });
+
+    var quiet_sink = qs.diag.LogSink.discard();
+    var srv = try qs.HttpServer.bind(gpa, io, &host, &tok, .{
+        .host = "127.0.0.1",
+        .port = 0,
+        .diag_sink = &quiet_sink,
+        .prompt_logits_dump_enabled = true,
+    });
+    defer srv.deinit();
+    const port = srv.bound_port;
+
+    const th = try std.Thread.spawn(.{}, qs.HttpServer.serve, .{&srv});
+    defer {
+        srv.stop();
+        th.join();
+    }
+
+    // While --prompt-logits-dump is on:
+    // - echo without logprobs is refused (400, param=logprobs)
+    // - stream=true with echo and logprobs is refused (400, param=stream)
+    {
+        var r_nolog = try sendRawHttp(gpa, io, port, "POST", "/v1/completions",
+            \\{"model":"http-kld-model","prompt":[2,5,1],"max_tokens":1,"echo":true,"stream":false}
+        , null);
+        defer r_nolog.deinit(gpa);
+        try std.testing.expectEqual(@as(u16, 400), r_nolog.status);
+        try std.testing.expect(std.mem.indexOf(u8, r_nolog.body, "\"param\":\"logprobs\"") != null);
+
+        var r_stream = try sendRawHttp(gpa, io, port, "POST", "/v1/completions",
+            \\{"model":"http-kld-model","prompt":[2,5,1],"max_tokens":1,"echo":true,"logprobs":1,"stream":true}
+        , null);
+        defer r_stream.deinit(gpa);
+        try std.testing.expectEqual(@as(u16, 400), r_stream.status);
+        try std.testing.expect(std.mem.indexOf(u8, r_stream.body, "\"param\":\"stream\"") != null);
+
+        // Dump file stays empty after refused requests.
+        try std.testing.expectEqual(@as(u64, 0), try qe.logits_dump.currentSize(gpa, dump_path));
+    }
+
+    // Send 6-token integer-array prompt across chunk_size=4 -> expect 6+1=7 logprob tokens and 5 dumped rows.
+    const prompt_ids = [_]u32{ 2, 5, 1, 9, 4, 7 };
+    const req_json =
+        \\{"model":"http-kld-model","prompt":[2,5,1,9,4,7],"max_tokens":1,"temperature":0,"echo":true,"logprobs":1,"stream":false}
+    ;
+    var r = try sendRawHttp(gpa, io, port, "POST", "/v1/completions", req_json, null);
+    defer r.deinit(gpa);
+    try std.testing.expectEqual(@as(u16, 200), r.status);
+
+    const parsed = try std.json.parseFromSlice(std.json.Value, gpa, r.body, .{});
+    defer parsed.deinit();
+    const lps = parsed.value.object.get("choices").?.array.items[0].object.get("logprobs").?.object;
+    try std.testing.expectEqual(@as(usize, prompt_ids.len + 1), lps.get("tokens").?.array.items.len);
+
+    var loaded = try qe.logits_dump.readAllAlloc(gpa, dump_path, 1024 * 1024);
+    defer loaded.deinit(gpa);
+    try std.testing.expectEqual(@as(u32, prompt_ids.len - 1), loaded.rows);
+    try std.testing.expectEqual(@as(u32, HttpDumpMockModel.vocab_size), loaded.vocab);
+
+    var expected_row: [HttpDumpMockModel.vocab_size]f32 = undefined;
+    for (0..prompt_ids.len - 1) |pos| {
+        HttpDumpMockModel.fillRow(prompt_ids[0 .. pos + 1], &expected_row);
+        const got_row = loaded.logits[pos * HttpDumpMockModel.vocab_size .. (pos + 1) * HttpDumpMockModel.vocab_size];
+        for (got_row, expected_row) |g, w| {
+            try std.testing.expectEqual(@as(u32, @bitCast(w)), @as(u32, @bitCast(g)));
+        }
+    }
+
+    // Two concurrent HTTP echo+logprobs requests sent at once give two whole, separate row sets.
+    try tmp.dir.writeFile(io, .{ .sub_path = "http_kld.bin", .data = "" });
+    const prompt_a = [_]u32{ 1, 2, 3, 4, 5, 6 }; // 6 tokens -> 5 rows
+    const prompt_b = [_]u32{ 7, 8, 9, 10, 11, 12, 13 }; // 7 tokens -> 6 rows
+    const body_a =
+        \\{"model":"http-kld-model","prompt":[1,2,3,4,5,6],"max_tokens":1,"temperature":0,"echo":true,"logprobs":1,"stream":false}
+    ;
+    const body_b =
+        \\{"model":"http-kld-model","prompt":[7,8,9,10,11,12,13],"max_tokens":1,"temperature":0,"echo":true,"logprobs":1,"stream":false}
+    ;
+    const ClientTask = struct {
+        gpa: Allocator,
+        io: std.Io,
+        port: u16,
+        body: []const u8,
+        status: u16 = 0,
+        tokens_len: usize = 0,
+        failed: bool = false,
+
+        fn run(self: *@This()) void {
+            var resp = sendRawHttp(self.gpa, self.io, self.port, "POST", "/v1/completions", self.body, null) catch {
+                self.failed = true;
+                return;
+            };
+            defer resp.deinit(self.gpa);
+            self.status = resp.status;
+            const p = std.json.parseFromSlice(std.json.Value, self.gpa, resp.body, .{}) catch {
+                self.failed = true;
+                return;
+            };
+            defer p.deinit();
+            self.tokens_len = p.value.object.get("choices").?.array.items[0].object.get("logprobs").?.object.get("tokens").?.array.items.len;
+        }
+    };
+    var ca: ClientTask = .{ .gpa = gpa, .io = io, .port = port, .body = body_a };
+    var cb: ClientTask = .{ .gpa = gpa, .io = io, .port = port, .body = body_b };
+    const ta = try std.Thread.spawn(.{}, ClientTask.run, .{&ca});
+    const tb = try std.Thread.spawn(.{}, ClientTask.run, .{&cb});
+    ta.join();
+    tb.join();
+    try std.testing.expect(!ca.failed and !cb.failed);
+    try std.testing.expectEqual(@as(u16, 200), ca.status);
+    try std.testing.expectEqual(@as(u16, 200), cb.status);
+    try std.testing.expectEqual(@as(usize, prompt_a.len + 1), ca.tokens_len);
+    try std.testing.expectEqual(@as(usize, prompt_b.len + 1), cb.tokens_len);
+
+    var conc_loaded = try qe.logits_dump.readAllAlloc(gpa, dump_path, 1024 * 1024);
+    defer conc_loaded.deinit(gpa);
+    try std.testing.expectEqual(@as(u32, 11), conc_loaded.rows);
+
+    var want_a: [5 * HttpDumpMockModel.vocab_size]f32 = undefined;
+    for (0..5) |p| HttpDumpMockModel.fillRow(prompt_a[0 .. p + 1], want_a[p * HttpDumpMockModel.vocab_size .. (p + 1) * HttpDumpMockModel.vocab_size]);
+    var want_b: [6 * HttpDumpMockModel.vocab_size]f32 = undefined;
+    for (0..6) |p| HttpDumpMockModel.fillRow(prompt_b[0 .. p + 1], want_b[p * HttpDumpMockModel.vocab_size .. (p + 1) * HttpDumpMockModel.vocab_size]);
+
+    const ab_ok = std.mem.eql(u8, std.mem.sliceAsBytes(conc_loaded.logits[0..want_a.len]), std.mem.sliceAsBytes(&want_a)) and
+        std.mem.eql(u8, std.mem.sliceAsBytes(conc_loaded.logits[want_a.len..]), std.mem.sliceAsBytes(&want_b));
+    const ba_ok = std.mem.eql(u8, std.mem.sliceAsBytes(conc_loaded.logits[0..want_b.len]), std.mem.sliceAsBytes(&want_b)) and
+        std.mem.eql(u8, std.mem.sliceAsBytes(conc_loaded.logits[want_b.len..]), std.mem.sliceAsBytes(&want_a));
+    try std.testing.expect(ab_ok or ba_ok);
 }

@@ -8,7 +8,8 @@
 //! SwiGLUs or gelus in a row were not part of a pattern, only one in 64 is still looked at.
 //!
 //! A fused pipeline is compiled on another thread the first time its pattern is seen. The operations go out separately
-//! until it is there. The stream's mutex covers all state here.
+//! until it is there. The stream's mutex covers all state here. A session has no window and does not hold that mutex, so
+//! each function looks for the window before it touches the state.
 
 const std = @import("std");
 const ext = @import("../ext/root.zig");
@@ -64,14 +65,14 @@ var g_matmuls: [32]Matmul = @splat(.{});
 
 /// After a matmul was encoded: the id of its result, which the caller puts on the result's array. 0 if it is not followed.
 pub inline fn noteMatmul(enc: *const ext.Encoder, plan: *const stock_route.QmmPlan, x: ext.Tensor, w: ext.Tensor, scales: ext.Tensor, biases: ext.Tensor, m: u32, n: i32, k: i32) u32 {
+    const window = order_window.forEncoder(enc) orelse return 0;
     if (g_matmul_credit == 0) return 0;
     if (plan.bits != 4 or plan.group_size != 64 or plan.mode != .affine) return 0;
     if (std.mem.indexOfScalar(u32, &SWIGLU_ROWS, m) == null) return 0;
-    return followMatmul(enc, plan, x, .{ .w = w, .scales = scales, .biases = biases }, m, n, k);
+    return followMatmul(window, plan, x, .{ .w = w, .scales = scales, .biases = biases }, m, n, k);
 }
 
-noinline fn followMatmul(enc: *const ext.Encoder, plan: *const stock_route.QmmPlan, x: ext.Tensor, w: stock_fused_qmm.Weights, m: u32, n: i32, k: i32) u32 {
-    const window = order_window.forEncoder(enc) orelse return 0;
+noinline fn followMatmul(window: *order_window.Window, plan: *const stock_route.QmmPlan, x: ext.Tensor, w: stock_fused_qmm.Weights, m: u32, n: i32, k: i32) u32 {
     if (stock_fused_qmm.kernelFor(plan) == null) return 0;
     const id = window.tagValue();
     if (id == 0) return 0;
@@ -82,11 +83,11 @@ noinline fn followMatmul(enc: *const ext.Encoder, plan: *const stock_route.QmmPl
 
 /// After `out = silu(gate) * up` was encoded. `gate` and `up` are ids from `noteMatmul`, or 0.
 pub fn noteSwiglu(ctx: *root.Context, enc: *ext.Encoder, gate: u32, up: u32, out: ext.Tensor) void {
+    const window = order_window.forEncoder(enc) orelse return;
     if (!measured(&SWIGLU_ROWS, out)) return;
     g_swiglu_misses = if (gate != 0 and up != 0) 0 else g_swiglu_misses +% 1;
     if (worthwhile(g_swiglu_misses)) g_matmul_credit = MATMULS;
     if (g_swiglu_misses != 0) return;
-    const window = order_window.forEncoder(enc) orelse return;
     const g = &g_matmuls[gate % g_matmuls.len];
     const u = &g_matmuls[up % g_matmuls.len];
     if (g.id != gate or u.id != up) return;
@@ -111,11 +112,11 @@ var g_gelus: [4]Gelu = @splat(.{});
 /// After `out = gelu_approx(x)` was encoded: the id of its result, which the caller
 /// puts on the result's array. 0 if it is not followed.
 pub fn noteGeluContig(enc: *const ext.Encoder, dt: ext.DType, total: u64, x: ext.Tensor, out: ext.Tensor) u32 {
+    const window = order_window.forEncoder(enc) orelse return 0;
     if (dt != .bfloat16 and dt != .float16) return 0;
     if (!x.isRowContiguous() or total != out.elemCount() or !measured(&GELU_ROWS, out)) return 0;
     g_gelu_misses +%= 1;
     if (!worthwhile(g_gelu_misses)) return 0;
-    const window = order_window.forEncoder(enc) orelse return 0;
     const id = window.tagValue();
     if (id != 0) g_gelus[id % g_gelus.len] = .{ .id = id, .x = x };
     return id;
@@ -162,4 +163,17 @@ fn pipelineReady(ctx: *root.Context, key: root.PipelineCache.StaticKey) bool {
     g_n_asked += 1;
     mlx.compileInBackground(key);
     return false;
+}
+
+test "fusion_match: an encoder without an order window does not touch the counts (#1627)" {
+    const vt = root.backend.stubVTable(.metal);
+    var enc: ext.Encoder = .{ .vt = &vt, .raw = null };
+    var ctx: root.Context = undefined;
+    var y: ext.Tensor = .{ .dtype = .bfloat16, .ndim = 2 };
+    y.shape[0..2].* = .{ 1, 64 };
+    y.strides[0..2].* = .{ 64, 1 };
+    const before = [_]u32{ g_matmul_credit, g_swiglu_misses, g_gelu_misses };
+    noteSwiglu(&ctx, &enc, 0, 0, y);
+    try std.testing.expectEqual(@as(u32, 0), noteGeluContig(&enc, .bfloat16, 64, y, y));
+    try std.testing.expectEqual(before, [_]u32{ g_matmul_credit, g_swiglu_misses, g_gelu_misses });
 }

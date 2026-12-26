@@ -76,6 +76,50 @@ trap 'forward_signal 130' INT
 trap 'forward_signal 143' TERM
 trap 'forward_signal 129' HUP
 
+print_last_err() {
+  local ef="$1" target_rc="$2"
+  [ -s "$ef" ] || return 0
+  local -a depths lines rcs cmds
+  local n=0 rec depth line rec_rc cmd
+  while IFS= read -r -d '' rec; do
+    depth="${rec%%$'\t'*}"
+    rec="${rec#*$'\t'}"
+    line="${rec%%$'\t'*}"
+    rec="${rec#*$'\t'}"
+    rec_rc="${rec%%$'\t'*}"
+    cmd="${rec#*$'\t'}"
+    depths[n]="$depth"
+    lines[n]="$line"
+    rcs[n]="$rec_rc"
+    cmds[n]="$cmd"
+    n=$((n + 1))
+  done < "$ef"
+  [ "$n" -gt 0 ] || return 0
+  local idx=$((n - 1))
+  [ "${rcs[$idx]}" = "$target_rc" ] || return 0
+  local cur_depth="${depths[$idx]}"
+  while [ "$idx" -gt 0 ]; do
+    local prev=$((idx - 1))
+    if [ "${rcs[$prev]}" = "$target_rc" ] && [ "${depths[$prev]}" -gt "$cur_depth" ]; then
+      idx="$prev"
+      cur_depth="${depths[$idx]}"
+    else
+      break
+    fi
+  done
+  local chosen_line="${lines[$idx]}"
+  local chosen_cmd="${cmds[$idx]}"
+  chosen_cmd="${chosen_cmd//$'\n'/; }"
+  if [ "${#chosen_cmd}" -gt 240 ]; then
+    chosen_cmd="${chosen_cmd:0:237}..."
+  fi
+  if [ -n "$chosen_line" ] && [ "$chosen_line" != "0" ]; then
+    echo "run-test: last failing command (line $chosen_line): $chosen_cmd" >&2
+  else
+    echo "run-test: last failing command: $chosen_cmd" >&2
+  fi
+}
+
 if [ "$script_kind" = "sh" ]; then
   tmp_raw="$(mktemp -d "${TMPDIR:-/tmp}/qs-run-test.XXXXXX")"
   if [ -z "$tmp_raw" ] || [ ! -d "$tmp_raw" ]; then
@@ -84,11 +128,18 @@ if [ "$script_kind" = "sh" ]; then
   fi
   tmp_dir="$(cd "$tmp_raw" && pwd -P)"
   done_file="$tmp_dir/done"
+  err_file="$tmp_dir/err"
 
   unset qs_run_test_shell qs_test_lib_loaded
 
+  # Record unhandled `set -e` failures (only while `e` is set in `$-` so `set +e`
+  # probes never leave stale entries). `set -o errtrace` lets the trap capture
+  # the exact failing command inside subshells and functions.
+  err_q="$(printf %q "$err_file")"
   # shellcheck disable=SC2016
-  runner_cmd='set -euo pipefail; qs_run_test_shell=1; qs_body=$(cat -- "$0"); eval "$qs_body"
+  err_trap='case $- in *e*) builtin printf "%s\t%s\t%s\t%s\0" "$(( ${BASH_SUBSHELL:-0} + ${FUNCNAME+${#FUNCNAME[@]}} + 0 ))" "$LINENO" "$?" "$BASH_COMMAND" >> '"$err_q"' ;; esac'
+  # shellcheck disable=SC2016
+  runner_cmd='set -euo pipefail; set -o errtrace; trap '"$(printf %q "$err_trap")"' ERR; qs_run_test_shell=1; qs_body=$(cat -- "$0"); eval "$qs_body"
 [ "$?" -eq 0 ] || exit 1
 builtin printf "done\n" > '"$(printf %q "$done_file")"
 
@@ -124,6 +175,7 @@ builtin printf "done\n" > '"$(printf %q "$done_file")"
 
   if [ "$rc" -ne 0 ]; then
     echo "run-test: FAIL $script_arg (exit $rc)" >&2
+    print_last_err "$err_file" "$rc"
     exit "$rc"
   fi
 

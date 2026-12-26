@@ -125,14 +125,25 @@ pub const TensorMeta = struct {
         return n;
     }
 
+    pub fn checkedElemCount(self: TensorMeta) qs.Error!u64 {
+        if (self.ndim > self.shape.len) return qs.Error.InvalidShape;
+        if (self.ndim == 0) return 1;
+        var n: u64 = 1;
+        for (self.shape[0..self.ndim]) |d| {
+            n = std.math.mul(u64, n, @intCast(d)) catch return qs.Error.InvalidShape;
+        }
+        return n;
+    }
+
     pub fn isRowContiguous(self: TensorMeta) bool {
+        if (self.ndim > self.shape.len) return false;
         if (self.ndim == 0) return true;
         var expected: i64 = 1;
         var i: usize = self.ndim;
         while (i > 0) {
             i -= 1;
             if (self.shape[i] > 1 and self.strides[i] != expected) return false;
-            expected *= @intCast(self.shape[i]);
+            expected = std.math.mul(i64, expected, @intCast(self.shape[i])) catch return false;
         }
         return true;
     }
@@ -1424,12 +1435,103 @@ pub const SPARSE_BLOCK_HEAD_DIM: u32 = 256;
 pub const SPARSE_BLOCK_B10_CAP: usize = 10;
 pub const SPARSE_BLOCK_B5_CAP: usize = 5;
 
+/// Single-owner required element extents for `AttnSparseBlockBatchBf16Core` (#1643).
+/// Shared by `validateSparseBlockBatchMeta`, `sparse_batch_contract`, and kernel `params`
+/// (`qb`/`nkb`/`nvb`/`blkb`/`ancb` are indexed by `m_tot`; `pacc`/`pml`/`out` by `m_chunk`).
+pub const SparseBlockBatchExtents = struct {
+    qb_elems: u64,
+    nkb_elems: u64,
+    nvb_elems: u64,
+    blkb_elems: u64,
+    ancb_elems: u64,
+    metab_elems: u64,
+    pacc_elems: u64,
+    pml_elems: u64,
+    out_elems: u64,
+};
+
+pub fn computeSparseBlockBatchExtents(
+    b_cap: usize,
+    hkv: u32,
+    h_total: u32,
+    m_chunk: u32,
+    m_tot: u32,
+    bl_s2: u32,
+    ns: u32,
+) qs.Error!SparseBlockBatchExtents {
+    const meta_stride: u64 = if (b_cap == SPARSE_BLOCK_B10_CAP) 20 else if (b_cap == SPARSE_BLOCK_B5_CAP) 16 else return qs.Error.UnsupportedOperation;
+    const metab_elems = std.math.add(u64, 8, std.math.mul(u64, @intCast(b_cap), meta_stride) catch return qs.Error.InvalidShape) catch return qs.Error.InvalidShape;
+
+    const h_m_tot = std.math.mul(u64, h_total, m_tot) catch return qs.Error.InvalidShape;
+    const hkv_m_tot = std.math.mul(u64, hkv, m_tot) catch return qs.Error.InvalidShape;
+    const h_m_chunk = std.math.mul(u64, h_total, m_chunk) catch return qs.Error.InvalidShape;
+    const partial_slots = std.math.mul(u64, h_m_chunk, ns) catch return qs.Error.InvalidShape;
+
+    return .{
+        .qb_elems = std.math.mul(u64, h_m_tot, SPARSE_BLOCK_HEAD_DIM) catch return qs.Error.InvalidShape,
+        .nkb_elems = std.math.mul(u64, hkv_m_tot, SPARSE_BLOCK_HEAD_DIM) catch return qs.Error.InvalidShape,
+        .nvb_elems = std.math.mul(u64, hkv_m_tot, SPARSE_BLOCK_HEAD_DIM) catch return qs.Error.InvalidShape,
+        .blkb_elems = std.math.mul(u64, m_tot, bl_s2) catch return qs.Error.InvalidShape,
+        .ancb_elems = if (b_cap == SPARSE_BLOCK_B5_CAP) @as(u64, m_tot) else 0,
+        .metab_elems = metab_elems,
+        .pacc_elems = std.math.mul(u64, partial_slots, SPARSE_BLOCK_HEAD_DIM) catch return qs.Error.InvalidShape,
+        .pml_elems = std.math.mul(u64, partial_slots, 2) catch return qs.Error.InvalidShape,
+        .out_elems = std.math.mul(u64, h_m_chunk, SPARSE_BLOCK_HEAD_DIM) catch return qs.Error.InvalidShape,
+    };
+}
+
+/// Validates basic history K/V tensor metadata (bf16 dtype, 3D/4D rank, `hkv` head count,
+/// head-dim >= 256, positive non-overlapping strides, and checked element count).
+/// Note: this checks tensor shape/stride sanity only; bounding the per-lane history token
+/// lengths and strides read from `metab` remains tracked under #1643.
+fn validateSparseHistoryKvMeta(m: TensorMeta, b_cap: usize, hkv: u32) qs.Error!void {
+    if (m.dtype != .bfloat16) return qs.Error.InvalidDType;
+    if (m.ndim != 3 and m.ndim != 4) return qs.Error.InvalidShape;
+    if (m.ndim == 4 and m.shape[0] != 1) return qs.Error.InvalidShape;
+    const head_ax: usize = m.ndim - 3;
+    const tok_ax: usize = m.ndim - 2;
+    const dim_ax: usize = m.ndim - 1;
+    if (m.shape[head_ax] != hkv or m.shape[tok_ax] == 0) return qs.Error.InvalidShape;
+
+    const st_head = m.strides[head_ax];
+    const st_tok = m.strides[tok_ax];
+    const st_dim = m.strides[dim_ax];
+    if (st_head < 0 or st_tok < 0 or st_dim <= 0) return qs.Error.InvalidShape;
+
+    if (b_cap == SPARSE_BLOCK_B10_CAP) {
+        if (m.shape[dim_ax] != SPARSE_BLOCK_HEAD_DIM) return qs.Error.InvalidShape;
+        if (st_dim != 1) return qs.Error.InvalidShape;
+        if (m.shape[tok_ax] > 1 and st_tok != SPARSE_BLOCK_HEAD_DIM) return qs.Error.InvalidShape;
+        const min_head_stride = std.math.mul(u64, m.shape[tok_ax], SPARSE_BLOCK_HEAD_DIM) catch return qs.Error.InvalidShape;
+        if (hkv > 1 and @as(u64, @intCast(st_head)) < min_head_stride) return qs.Error.InvalidShape;
+    } else {
+        if (m.shape[dim_ax] < SPARSE_BLOCK_HEAD_DIM) return qs.Error.InvalidShape;
+        if (st_dim > std.math.maxInt(u32) or st_tok > std.math.maxInt(u32)) return qs.Error.InvalidShape;
+        if (m.shape[tok_ax] > 1) {
+            const min_tok_stride = std.math.mul(u64, SPARSE_BLOCK_HEAD_DIM, @intCast(st_dim)) catch return qs.Error.InvalidShape;
+            if (@as(u64, @intCast(st_tok)) < min_tok_stride) return qs.Error.InvalidShape;
+        }
+        if (hkv > 1) {
+            const tok_span = if (m.shape[tok_ax] > 1)
+                std.math.mul(u64, m.shape[tok_ax], @intCast(st_tok)) catch return qs.Error.InvalidShape
+            else
+                std.math.mul(u64, SPARSE_BLOCK_HEAD_DIM, @intCast(st_dim)) catch return qs.Error.InvalidShape;
+            if (@as(u64, @intCast(st_head)) < tok_span) return qs.Error.InvalidShape;
+        }
+    }
+    _ = try m.checkedElemCount();
+}
+
 pub const SparseBlockBatchPlan = struct {
     h_total: u32,
     hkv: u32,
     m_chunk: u32,
+    chunk_row0: u32,
+    m_tot: u32,
+    bl_s2: u32,
     ns: u32,
     ch: u32,
+    extents: SparseBlockBatchExtents,
     params: graphs.AttnSparseBlockBatchParams,
     merge_params: graphs.AttnPmlSplitMergeParams,
 };
@@ -1441,19 +1543,29 @@ pub fn validateSparseBlockBatchMeta(
     blkb: TensorMeta,
     ancb: ?TensorMeta,
     metab: TensorMeta,
+    hist_k: []const TensorMeta,
+    hist_v: []const TensorMeta,
     pacc: TensorMeta,
     pml: TensorMeta,
     out: TensorMeta,
     b_cap: usize,
     hkv: u32,
     m_chunk: u32,
+    chunk_row0: u32,
+    m_tot: u32,
     ns: u32,
     ch: u32,
 ) qs.Error!SparseBlockBatchPlan {
     if (b_cap != SPARSE_BLOCK_B10_CAP and b_cap != SPARSE_BLOCK_B5_CAP) return qs.Error.UnsupportedOperation;
-    if (hkv == 0 or m_chunk == 0 or ns == 0 or ch == 0) return qs.Error.InvalidShape;
+    if (hist_k.len != b_cap or hist_v.len != b_cap) return qs.Error.InvalidShape;
+    if (hkv == 0 or m_chunk == 0 or m_tot == 0 or ns == 0 or ch == 0) return qs.Error.InvalidShape;
+    const chunk_end = std.math.add(u64, chunk_row0, m_chunk) catch return qs.Error.InvalidShape;
+    if (chunk_end > m_tot) return qs.Error.InvalidShape;
     const h_total = std.math.mul(u32, hkv, SPARSE_BLOCK_GQA) catch return qs.Error.InvalidShape;
-    if (h_total > std.math.maxInt(i32) or m_chunk > std.math.maxInt(i32) or ns > std.math.maxInt(i32) or ch > std.math.maxInt(i32)) {
+    if (h_total > std.math.maxInt(i32) or m_chunk > std.math.maxInt(i32) or
+        chunk_row0 > std.math.maxInt(i32) or m_tot > std.math.maxInt(i32) or
+        ns > std.math.maxInt(i32) or ch > std.math.maxInt(i32))
+    {
         return qs.Error.InvalidShape;
     }
 
@@ -1463,35 +1575,55 @@ pub fn validateSparseBlockBatchMeta(
     {
         return qs.Error.InvalidDType;
     }
-    if (b_cap == SPARSE_BLOCK_B5_CAP) {
-        const anc = ancb orelse return qs.Error.InvalidShape;
-        if (anc.dtype != .uint32) return qs.Error.InvalidDType;
-        if (!anc.isRowContiguous() or anc.elemCount() < m_chunk) return qs.Error.InvalidShape;
-    }
     if (!qb.isRowContiguous() or !nkb.isRowContiguous() or !nvb.isRowContiguous() or
         !blkb.isRowContiguous() or !metab.isRowContiguous() or
         !pacc.isRowContiguous() or !pml.isRowContiguous() or !out.isRowContiguous())
     {
         return qs.Error.InvalidShape;
     }
+    if (blkb.ndim != 2 and !(blkb.ndim == 3 and blkb.shape[0] == 1)) return qs.Error.InvalidShape;
+    const bl_rows = blkb.shape[blkb.ndim - 2];
+    const bl_s2_usize = blkb.shape[blkb.ndim - 1];
+    if (bl_rows < m_tot or bl_s2_usize == 0 or bl_s2_usize > std.math.maxInt(i32)) return qs.Error.InvalidShape;
+    const bl_s2: u32 = @intCast(bl_s2_usize);
 
-    const meta_stride: usize = if (b_cap == SPARSE_BLOCK_B10_CAP) 20 else 16;
-    if (metab.elemCount() < 8 + b_cap * meta_stride) return qs.Error.InvalidShape;
-    const partial_slots: usize = @as(usize, h_total) * @as(usize, m_chunk) * @as(usize, ns);
-    if (pacc.elemCount() < partial_slots * SPARSE_BLOCK_HEAD_DIM) return qs.Error.InvalidShape;
-    if (pml.elemCount() < partial_slots * 2) return qs.Error.InvalidShape;
-    if (out.elemCount() < @as(usize, h_total) * @as(usize, m_chunk) * SPARSE_BLOCK_HEAD_DIM) return qs.Error.InvalidShape;
-    if (qb.elemCount() < @as(usize, h_total) * @as(usize, m_chunk) * SPARSE_BLOCK_HEAD_DIM) return qs.Error.InvalidShape;
-    if (nkb.elemCount() < @as(usize, hkv) * @as(usize, m_chunk) * SPARSE_BLOCK_HEAD_DIM) return qs.Error.InvalidShape;
-    if (nvb.elemCount() < @as(usize, hkv) * @as(usize, m_chunk) * SPARSE_BLOCK_HEAD_DIM) return qs.Error.InvalidShape;
+    const extents = try computeSparseBlockBatchExtents(b_cap, hkv, h_total, m_chunk, m_tot, bl_s2, ns);
+
+    if (b_cap == SPARSE_BLOCK_B5_CAP) {
+        const anc = ancb orelse return qs.Error.InvalidShape;
+        if (anc.dtype != .uint32) return qs.Error.InvalidDType;
+        if (!anc.isRowContiguous() or (try anc.checkedElemCount()) < extents.ancb_elems) return qs.Error.InvalidShape;
+    }
+    for (hist_k) |hk| try validateSparseHistoryKvMeta(hk, b_cap, hkv);
+    for (hist_v) |hv| try validateSparseHistoryKvMeta(hv, b_cap, hkv);
+
+    if ((try metab.checkedElemCount()) < extents.metab_elems) return qs.Error.InvalidShape;
+    if ((try pacc.checkedElemCount()) < extents.pacc_elems) return qs.Error.InvalidShape;
+    if ((try pml.checkedElemCount()) < extents.pml_elems) return qs.Error.InvalidShape;
+    if ((try out.checkedElemCount()) < extents.out_elems) return qs.Error.InvalidShape;
+    if ((try qb.checkedElemCount()) < extents.qb_elems) return qs.Error.InvalidShape;
+    if ((try nkb.checkedElemCount()) < extents.nkb_elems) return qs.Error.InvalidShape;
+    if ((try nvb.checkedElemCount()) < extents.nvb_elems) return qs.Error.InvalidShape;
+    if ((try blkb.checkedElemCount()) < extents.blkb_elems) return qs.Error.InvalidShape;
 
     return .{
         .h_total = h_total,
         .hkv = hkv,
         .m_chunk = m_chunk,
+        .chunk_row0 = chunk_row0,
+        .m_tot = m_tot,
+        .bl_s2 = bl_s2,
         .ns = ns,
         .ch = ch,
-        .params = .{ .ns = @intCast(ns), .ch = @intCast(ch) },
+        .extents = extents,
+        .params = .{
+            .ns = @intCast(ns),
+            .ch = @intCast(ch),
+            .m_chunk = @intCast(m_chunk),
+            .chunk_row0 = @intCast(chunk_row0),
+            .m_tot = @intCast(m_tot),
+            .bl_s2 = @intCast(bl_s2),
+        },
         .merge_params = .{
             .h_total = @intCast(h_total),
             .m_chunk = @intCast(m_chunk),
@@ -1500,21 +1632,34 @@ pub fn validateSparseBlockBatchMeta(
     };
 }
 
-const SPARSE_BATCH_ARG = enum { qb, nkb, nvb, blkb, metab, pacc, pml };
-const sparse_batch_contract = op_contract.OpContract(SPARSE_BATCH_ARG, SingleAttnRoute, void, void){
+const SPARSE_BATCH_ARG = enum { qb, nkb, nvb, blkb, ancb, metab, pacc, pml };
+const sparse_batch_contract = op_contract.OpContract(SPARSE_BATCH_ARG, SingleAttnRoute, SparseBlockBatchExtents, void){
     .args = .init(.{
         .qb = .{ .role = .buffer_ro, .required = true, .rank = .at_least_1, .dtypes = op_contract.DTypeSet.only(.bfloat16), .dtype_as = null, .layout = layoutAll(SingleAttnRoute, .row_contiguous), .extent = .at_least, .in_place_with = null },
         .nkb = .{ .role = .buffer_ro, .required = true, .rank = .at_least_1, .dtypes = op_contract.DTypeSet.only(.bfloat16), .dtype_as = null, .layout = layoutAll(SingleAttnRoute, .row_contiguous), .extent = .at_least, .in_place_with = null },
         .nvb = .{ .role = .buffer_ro, .required = true, .rank = .at_least_1, .dtypes = op_contract.DTypeSet.only(.bfloat16), .dtype_as = null, .layout = layoutAll(SingleAttnRoute, .row_contiguous), .extent = .at_least, .in_place_with = null },
         .blkb = .{ .role = .buffer_ro, .required = true, .rank = .at_least_1, .dtypes = op_contract.DTypeSet.only(.int32), .dtype_as = null, .layout = layoutAll(SingleAttnRoute, .row_contiguous), .extent = .at_least, .in_place_with = null },
+        .ancb = .{ .role = .buffer_ro, .required = false, .rank = .at_least_1, .dtypes = op_contract.DTypeSet.only(.uint32), .dtype_as = null, .layout = layoutAll(SingleAttnRoute, .row_contiguous), .extent = .at_least, .in_place_with = null },
         .metab = .{ .role = .buffer_ro, .required = true, .rank = .at_least_1, .dtypes = op_contract.DTypeSet.only(.int32), .dtype_as = null, .layout = layoutAll(SingleAttnRoute, .row_contiguous), .extent = .at_least, .in_place_with = null },
         .pacc = .{ .role = .buffer_wo, .required = true, .rank = .at_least_1, .dtypes = op_contract.DTypeSet.only(.float32), .dtype_as = null, .layout = layoutAll(SingleAttnRoute, .row_contiguous), .extent = .at_least, .in_place_with = null },
         .pml = .{ .role = .buffer_wo, .required = true, .rank = .at_least_1, .dtypes = op_contract.DTypeSet.only(.float32), .dtype_as = null, .layout = layoutAll(SingleAttnRoute, .row_contiguous), .extent = .at_least, .in_place_with = null },
     }),
     .kernels = .init(.{ .nax = &SPARSE_BLOCK_BATCH_ENTRIES }),
     .dims = struct {
-        fn check(_: *const op_contract.Facts(SPARSE_BATCH_ARG), _: void) op_contract.Error!op_contract.Need(SPARSE_BATCH_ARG, void) {
-            return .{ .dims = {}, .elems = .initFill(1) };
+        fn check(_: *const op_contract.Facts(SPARSE_BATCH_ARG), e: SparseBlockBatchExtents) op_contract.Error!op_contract.Need(SPARSE_BATCH_ARG, void) {
+            return .{
+                .dims = {},
+                .elems = .init(.{
+                    .qb = e.qb_elems,
+                    .nkb = e.nkb_elems,
+                    .nvb = e.nvb_elems,
+                    .blkb = e.blkb_elems,
+                    .ancb = e.ancb_elems,
+                    .metab = e.metab_elems,
+                    .pacc = e.pacc_elems,
+                    .pml = e.pml_elems,
+                }),
+            };
         }
     }.check,
 };
@@ -1626,6 +1771,28 @@ pub fn pmlSplitMergeD256(
     try enc.launchThreadgroups(ticket, .{ h_total, m_chunk, 1 }, .{ SIMD_WIDTH, 1, 1 });
 }
 
+fn validateSparseHistorySpans(
+    hist_k: []const qs.Tensor,
+    hist_v: []const qs.Tensor,
+    pacc_facts: op_contract.ArgFacts,
+    pml_facts: op_contract.ArgFacts,
+) qs.Error!void {
+    for (hist_k) |t| {
+        const f = t.facts();
+        _ = try op_contract.computeSpan(f);
+        if (try op_contract.overlaps(f, pacc_facts) or try op_contract.overlaps(f, pml_facts)) {
+            return qs.Error.InvalidShape;
+        }
+    }
+    for (hist_v) |t| {
+        const f = t.facts();
+        _ = try op_contract.computeSpan(f);
+        if (try op_contract.overlaps(f, pacc_facts) or try op_contract.overlaps(f, pml_facts)) {
+            return qs.Error.InvalidShape;
+        }
+    }
+}
+
 /// Dispatch PR-10 batched BF16 sparse+dense block attention (`b_cap <= 10`, contiguous history KV,
 /// 28 Metal buffers) + companion interleaved `(pacc, pml)` split-KV merge into `out [H, M_chunk, 256]`.
 pub fn sparseBlockBatchB10Attn(
@@ -1644,9 +1811,17 @@ pub fn sparseBlockBatchB10Attn(
     out: qs.Tensor,
     hkv: u32,
     m_chunk: u32,
+    chunk_row0: u32,
+    m_tot: u32,
     ns: u32,
     ch: u32,
 ) qs.Error!void {
+    var hk_meta: [SPARSE_BLOCK_B10_CAP]TensorMeta = undefined;
+    var hv_meta: [SPARSE_BLOCK_B10_CAP]TensorMeta = undefined;
+    for (0..SPARSE_BLOCK_B10_CAP) |i| {
+        hk_meta[i] = TensorMeta.fromTensor(hist_k[i]);
+        hv_meta[i] = TensorMeta.fromTensor(hist_v[i]);
+    }
     const plan = try validateSparseBlockBatchMeta(
         TensorMeta.fromTensor(qb),
         TensorMeta.fromTensor(nkb),
@@ -1654,28 +1829,34 @@ pub fn sparseBlockBatchB10Attn(
         TensorMeta.fromTensor(blkb),
         null,
         TensorMeta.fromTensor(metab),
+        &hk_meta,
+        &hv_meta,
         TensorMeta.fromTensor(pacc),
         TensorMeta.fromTensor(pml),
         TensorMeta.fromTensor(out),
         SPARSE_BLOCK_B10_CAP,
         hkv,
         m_chunk,
+        chunk_row0,
+        m_tot,
         ns,
         ch,
     );
-    for (hist_k) |t| if (t.dtype != .bfloat16) return qs.Error.InvalidDType;
-    for (hist_v) |t| if (t.dtype != .bfloat16) return qs.Error.InvalidDType;
+    const pacc_facts = pacc.facts();
+    const pml_facts = pml.facts();
+    try validateSparseHistorySpans(&hist_k, &hist_v, pacc_facts, pml_facts);
 
     const pf: op_contract.Facts(SPARSE_BATCH_ARG) = .init(.{
         .qb = qb.facts(),
         .nkb = nkb.facts(),
         .nvb = nvb.facts(),
         .blkb = blkb.facts(),
+        .ancb = null,
         .metab = metab.facts(),
-        .pacc = pacc.facts(),
-        .pml = pml.facts(),
+        .pacc = pacc_facts,
+        .pml = pml_facts,
     });
-    const vp = try op_contract.validate(&sparse_batch_contract, .nax, &pf, {});
+    const vp = try op_contract.validate(&sparse_batch_contract, .nax, &pf, plan.extents);
     const ticket = vp.ticket();
 
     const root = graphs.graph_attn_sparse_block_batch_b10_d256_bf16.single;
@@ -1723,9 +1904,17 @@ pub fn sparseBlockBatchB5StridedAttn(
     out: qs.Tensor,
     hkv: u32,
     m_chunk: u32,
+    chunk_row0: u32,
+    m_tot: u32,
     ns: u32,
     ch: u32,
 ) qs.Error!void {
+    var hk_meta: [SPARSE_BLOCK_B5_CAP]TensorMeta = undefined;
+    var hv_meta: [SPARSE_BLOCK_B5_CAP]TensorMeta = undefined;
+    for (0..SPARSE_BLOCK_B5_CAP) |i| {
+        hk_meta[i] = TensorMeta.fromTensor(hist_k[i]);
+        hv_meta[i] = TensorMeta.fromTensor(hist_v[i]);
+    }
     const plan = try validateSparseBlockBatchMeta(
         TensorMeta.fromTensor(qb),
         TensorMeta.fromTensor(nkb),
@@ -1733,28 +1922,34 @@ pub fn sparseBlockBatchB5StridedAttn(
         TensorMeta.fromTensor(blkb),
         TensorMeta.fromTensor(ancb),
         TensorMeta.fromTensor(metab),
+        &hk_meta,
+        &hv_meta,
         TensorMeta.fromTensor(pacc),
         TensorMeta.fromTensor(pml),
         TensorMeta.fromTensor(out),
         SPARSE_BLOCK_B5_CAP,
         hkv,
         m_chunk,
+        chunk_row0,
+        m_tot,
         ns,
         ch,
     );
-    for (hist_k) |t| if (t.dtype != .bfloat16) return qs.Error.InvalidDType;
-    for (hist_v) |t| if (t.dtype != .bfloat16) return qs.Error.InvalidDType;
+    const pacc_facts = pacc.facts();
+    const pml_facts = pml.facts();
+    try validateSparseHistorySpans(&hist_k, &hist_v, pacc_facts, pml_facts);
 
     const pf: op_contract.Facts(SPARSE_BATCH_ARG) = .init(.{
         .qb = qb.facts(),
         .nkb = nkb.facts(),
         .nvb = nvb.facts(),
         .blkb = blkb.facts(),
+        .ancb = ancb.facts(),
         .metab = metab.facts(),
-        .pacc = pacc.facts(),
-        .pml = pml.facts(),
+        .pacc = pacc_facts,
+        .pml = pml_facts,
     });
-    const vp = try op_contract.validate(&sparse_batch_contract, .nax, &pf, {});
+    const vp = try op_contract.validate(&sparse_batch_contract, .nax, &pf, plan.extents);
     const ticket = vp.ticket();
 
     const root = graphs.graph_attn_sparse_block_batch_b5_strided_d256_bf16.single;
