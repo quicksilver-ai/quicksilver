@@ -350,5 +350,39 @@ else
   fail "Q7 ABI mismatch refusal" "rc=$rc out=$out"
 fi
 
+# Q8: forbidden absolute LC_RPATH entry fails closed.
+MOCK_BAD_RPATH="$TMP/mock-bad-rpath"
+mkdir -p "$MOCK_BAD_RPATH"
+cat > "$MOCK_BAD_RPATH/otool" <<'SH'
+#!/bin/sh
+if [ "$1" = "-l" ]; then
+  cat <<'EOF'
+      cmd LC_BUILD_VERSION
+  cmdsize 32
+ platform 1
+    minos 15.0
+      sdk 26.2
+   ntools 1
+      cmd LC_RPATH
+  cmdsize 32
+     path /opt/homebrew/lib (offset 12)
+      cmd LC_CODE_SIGNATURE
+EOF
+  exit 0
+fi
+exec /usr/bin/otool "$@"
+SH
+chmod 755 "$MOCK_BAD_RPATH/otool"
+OUT_Q8="$TMP/out-q8"
+rc=0
+out="$(PATH="$MOCK_BAD_RPATH:$PATH" ZIG="$FAKE_ZIG" FAKE_ZIG_DYLIB="$FIXTURES/libquickmetal_ok.dylib" \
+  bash "$SANDBOX/scripts/package-quickmetal.sh" --out-dir "$OUT_Q8" darwin-arm64-metal 2>&1)" || rc=$?
+if [ "$rc" -ne 0 ] && [ ! -e "$OUT_Q8/quickmetal-${VERSION}-darwin-arm64-metal.tar.gz" ] \
+   && grep -Fq "forbidden LC_RPATH entry: /opt/homebrew/lib" <<< "$out"; then
+  pass "Q8 forbidden absolute LC_RPATH entry refused"
+else
+  fail "Q8 LC_RPATH refusal" "rc=$rc out=$out"
+fi
+
 echo "package-quickmetal tests: ${PASS} passed, ${FAIL} failed"
 [ "$FAIL" -eq 0 ]

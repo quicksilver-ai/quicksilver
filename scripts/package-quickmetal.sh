@@ -192,6 +192,22 @@ if ! grep -Fq "cmd LC_CODE_SIGNATURE" <<< "$otool_l_out"; then
   echo "package-quickmetal: missing LC_CODE_SIGNATURE load command" >&2
   exit 1
 fi
+bad_rpaths=0
+while IFS= read -r rpath_val; do
+  [[ -z "$rpath_val" ]] && continue
+  case "$rpath_val" in
+    *".."*)
+      echo "package-quickmetal: forbidden LC_RPATH entry: $rpath_val" >&2
+      bad_rpaths=1
+      ;;
+    @loader_path|@loader_path/*|@executable_path|@executable_path/*) ;;
+    *)
+      echo "package-quickmetal: forbidden LC_RPATH entry: $rpath_val" >&2
+      bad_rpaths=1
+      ;;
+  esac
+done < <(awk '/cmd LC_RPATH/,/path / { if ($1 == "path") print $2 }' <<< "$otool_l_out")
+[[ "$bad_rpaths" -eq 0 ]] || exit 1
 codesign --verify --strict "$staged_dylib"
 echo "quickmetal: LC_CODE_SIGNATURE verified (ad-hoc D1)"
 
