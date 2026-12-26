@@ -10,7 +10,9 @@ pub const rows = [_]Row{
         .id = "TO-1",
         .added_by = "#856",
         .scope = &.{
+            "gpu_tests.zig",
             "src/gpu_tests/",
+            "packages/quickmlx/test/gpu/",
             "packages/qs_test_support/src/gpu_common.zig",
             "src/metal_plugin_e2e_test.zig",
         },
@@ -18,33 +20,34 @@ pub const rows = [_]Row{
             .{ .path = "packages/qs_test_support/src/test_operands.zig" },
             // Permitted owner for raw buffer/pool/residency/mmap/refcount lifecycle tests.
             .{ .path = "src/gpu_tests/residency.zig" },
+            .{ .path = "packages/quickmlx/test/gpu/residency.zig" },
         },
         .allow = &.{
             // Low-level runtime/command-buffer/ring/WrapCache/CbC lifecycle tests in runtime.zig
             // that require raw buffers, arenas, or TinyConstRing/MedConstRing slot allocations.
             .{
-                .site = .{ .path = "src/gpu_tests/runtime.zig", .decl = "test:gpu: CustomKernel (MLX-compatible body + template + shape_infos) & ReplayGraph + SharedEvent" },
+                .site = .{ .path = "packages/quickmlx/test/gpu/runtime.zig", .decl = "test:gpu: CustomKernel (MLX-compatible body + template + shape_infos) & ReplayGraph + SharedEvent" },
                 .name = "createArena",
                 .count = 1,
                 .reason = "ReplayGraph + SharedEvent arena/patch-slot lifecycle test",
                 .remover = "none: low-level ReplayGraph/SharedEvent runtime test",
             },
             .{
-                .site = .{ .path = "src/gpu_tests/runtime.zig", .decl = "test:gpu: CustomKernel (MLX-compatible body + template + shape_infos) & ReplayGraph + SharedEvent" },
+                .site = .{ .path = "packages/quickmlx/test/gpu/runtime.zig", .decl = "test:gpu: CustomKernel (MLX-compatible body + template + shape_infos) & ReplayGraph + SharedEvent" },
                 .name = "allocTensor",
                 .count = 4,
                 .reason = "ReplayGraph + SharedEvent arena/patch-slot lifecycle test",
                 .remover = "none: low-level ReplayGraph/SharedEvent runtime test",
             },
             .{
-                .site = .{ .path = "src/gpu_tests/runtime.zig", .decl = "test:gpu: Lane D1 (16-entry epoch ring, NativeDirectSession, NativeGraph, mlx_slice_update_inplace, TinyConstRing, takeAxisVec16Bf16)" },
+                .site = .{ .path = "packages/quickmlx/test/gpu/runtime.zig", .decl = "test:gpu: Lane D1 (16-entry epoch ring, NativeDirectSession, NativeGraph, mlx_slice_update_inplace, TinyConstRing, takeAxisVec16Bf16)" },
                 .name = "mlx_array_new_data",
                 .count = 2,
                 .reason = "directly exercises TinyConstRing slot persistence across >512 ephemeral allocations",
                 .remover = "none: TinyConstRing lifecycle test",
             },
             .{
-                .site = .{ .path = "src/gpu_tests/runtime.zig", .decl = "test:gpu: Wave 3B NativeGraph multi-round output lifetime & self-feedback 0-ULP vs PG=0" },
+                .site = .{ .path = "packages/quickmlx/test/gpu/runtime.zig", .decl = "test:gpu: Wave 3B NativeGraph multi-round output lifetime & self-feedback 0-ULP vs PG=0" },
                 .name = "mlx_array_new_float",
                 .count = 2,
                 .reason = "directly exercises TinyConstRing scalar retention and 64-slot churn across NativeGraph capture",
@@ -100,35 +103,35 @@ pub const rows = [_]Row{
                 .remover = "none: WrapCache overlapping-span lifecycle test",
             },
             .{
-                .site = .{ .path = "src/gpu_tests/runtime.zig", .decl = "test:gpu: #875 CbC Metal reflection, compiler const refusal, and verify-readonly-inputs" },
+                .site = .{ .path = "packages/quickmlx/test/gpu/runtime.zig", .decl = "test:gpu: #875 CbC Metal reflection, compiler const refusal, and verify-readonly-inputs" },
                 .name = "createArena",
                 .count = 1,
                 .reason = "CbC read-only reflection & verify-mode arena test",
                 .remover = "none: CbC reflection/verify-mode test",
             },
             .{
-                .site = .{ .path = "src/gpu_tests/runtime.zig", .decl = "test:gpu: #875 CbC Metal reflection, compiler const refusal, and verify-readonly-inputs" },
+                .site = .{ .path = "packages/quickmlx/test/gpu/runtime.zig", .decl = "test:gpu: #875 CbC Metal reflection, compiler const refusal, and verify-readonly-inputs" },
                 .name = "allocTensor",
                 .count = 5,
                 .reason = "CbC read-only reflection & verify-mode arena test",
                 .remover = "none: CbC reflection/verify-mode test",
             },
             .{
-                .site = .{ .path = "src/gpu_tests/runtime.zig", .decl = "test:gpu: #875 live encoder qs_ck dispatch refused under verify mode" },
+                .site = .{ .path = "packages/quickmlx/test/gpu/runtime.zig", .decl = "test:gpu: #875 live encoder qs_ck dispatch refused under verify mode" },
                 .name = "createArena",
                 .count = 1,
                 .reason = "CbC verify-mode live encoder refusal test",
                 .remover = "none: CbC verify-mode refusal test",
             },
             .{
-                .site = .{ .path = "src/gpu_tests/runtime.zig", .decl = "test:gpu: #875 live encoder qs_ck dispatch refused under verify mode" },
+                .site = .{ .path = "packages/quickmlx/test/gpu/runtime.zig", .decl = "test:gpu: #875 live encoder qs_ck dispatch refused under verify mode" },
                 .name = "allocTensor",
                 .count = 2,
                 .reason = "CbC verify-mode live encoder refusal test",
                 .remover = "none: CbC verify-mode refusal test",
             },
             .{
-                .site = .{ .path = "src/gpu_tests/runtime.zig", .decl = "test:gpu: TinyConstRing and MedConstRing boundary payloads and >64 consecutive pinned slots" },
+                .site = .{ .path = "packages/quickmlx/test/gpu/runtime.zig", .decl = "test:gpu: TinyConstRing and MedConstRing boundary payloads and >64 consecutive pinned slots" },
                 .name = "mlx_array_new_data",
                 .count = 2,
                 .reason = "directly exercises TinyConstRing/MedConstRing/HostBox byte-tier thresholds",
@@ -194,12 +197,12 @@ test "live row TO-1: bans raw operand constructors, aliases, and ad-hoc RNGs in 
         .{ .path = "src/gpu_tests/sample.zig", .name = "mlx_array_new_float", .src = "test \"k\" { _ = m.mlx_array_new_float(1.0); }\n" },
         .{ .path = "src/gpu_tests/sdpa.zig", .name = "mlx_array_new_float32", .src = "test \"k\" { _ = m.mlx_array_new_float32(1.0); }\n" },
         .{ .path = "src/metal_plugin_e2e_test.zig", .name = "mlx_array_new_int", .src = "test \"k\" { _ = m.mlx_array_new_int(1); }\n" },
-        .{ .path = "src/gpu_tests/sample.zig", .name = "mlx_array_new_bool", .src = "test \"k\" { _ = m.mlx_array_new_bool(true); }\n" },
+        .{ .path = "packages/quickmlx/test/gpu/mlx_compat.zig", .name = "mlx_array_new_bool", .src = "test \"k\" { _ = m.mlx_array_new_bool(true); }\n" },
         .{ .path = "src/gpu_tests/sample.zig", .name = "mlx_array_set_data", .src = "test \"k\" { _ = m.mlx_array_set_data(); }\n" },
         .{ .path = "src/gpu_tests/sample.zig", .name = "mlx_array_set_float", .src = "test \"k\" { _ = m.mlx_array_set_float(); }\n" },
         .{ .path = "src/gpu_tests/sample.zig", .name = "mlx_array_set_float32", .src = "test \"k\" { _ = m.mlx_array_set_float32(); }\n" },
         .{ .path = "src/gpu_tests/sample.zig", .name = "mlx_array_set_int", .src = "test \"k\" { _ = m.mlx_array_set_int(); }\n" },
-        .{ .path = "src/gpu_tests/sample.zig", .name = "mlx_array_set_bool", .src = "test \"k\" { _ = m.mlx_array_set_bool(); }\n" },
+        .{ .path = "gpu_tests.zig", .name = "mlx_array_set_bool", .src = "test \"k\" { _ = m.mlx_array_set_bool(); }\n" },
     };
     try std.testing.expectEqual(to.rule.names_only_in_owners.names.len, bad_cases.len);
 

@@ -10,6 +10,10 @@ Use it to set up a project for [`qsrv`](../quickserve/README.md), or to publish 
 
 It is not a general package manager for Zig or C libraries. It installs files and runs their build commands, but it does not change your `build.zig`.
 
+## Install with qpk
+
+`qpk` does not install itself. Build it from the repository, as the next section shows, or [install a released version](../../docs/QUICKPACK-SUPPORT.md).
+
 ## Build it
 
 You need Zig 0.17.1. Run this in the repository root:
@@ -191,7 +195,7 @@ If `~/.local/bin` is not on your `PATH`, `qpk` adds a line to the start file of 
 
 `qpk` looks for `quickpack.yaml` only in the current folder, not in the folders above it. So run `qpk add` in the main folder of your project. With `--local`, `qpk add` and `qpk install` never install for your user.
 
-Some packages of Quicksilver have a short name, for example `qsrv` in `qpk install qsrv`. `qpk` downloads them from GitHub, and needs Zig 0.17.1 to build them. They do not declare a command yet, so `qpk` creates no link for them. [QUICKPACK-DESIGN.md](../../docs/QUICKPACK-DESIGN.md#user-installs-and-commands) has all rules.
+Some packages of Quicksilver have a short name, for example `qsrv` in `qpk install qsrv`. The short names are `qsrv`, `quickserve` and `quickdevice`. All three fail today ([#1783](https://github.com/quicksilver-ai/quicksilver/issues/1783), [#1784](https://github.com/quicksilver-ai/quicksilver/issues/1784)). Build these commands from the repository instead: [qsrv](../quickserve/README.md#build-it), [quickdevice](../quickdevice/README.md#commands). [QUICKPACK-DESIGN.md](../../docs/QUICKPACK-DESIGN.md#user-installs-and-commands) has all rules.
 
 ### Go back
 

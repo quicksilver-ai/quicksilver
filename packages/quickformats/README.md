@@ -10,6 +10,10 @@ Use it when your program must look inside a weight file, or must decode or encod
 
 If you want to convert a whole model, use [quickquant](../quickquant/README.md). quickformats does not download files and does not write Safetensors files. It has no C interface.
 
+## Install with qpk
+
+`qpk add github:quicksilver-ai/quicksilver//packages/quickformats` downloads the source, but your `build.zig` cannot use it as a dependency, because the package has no `build.zig.zon`. Use a copy of the repository, as the [example](#example) shows.
+
 ## Example
 
 quickformats has no `build.zig.zon`, so depend on the whole repository. The [package overview](../README.md#use-a-package-that-has-no-buildzigzon) shows how. The module name is `quickformats`.

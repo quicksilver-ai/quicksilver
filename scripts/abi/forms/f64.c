@@ -846,6 +846,142 @@ static void f_f64_astype_bf16_round(const row *r) {
     release(a);
 }
 
+// #1703: float64 -NaN / payload NaN cast to bfloat16 must match stock's host 0x7FC0.
+// FORM: f64_astype_bf16_neg_nan seeds=0 rank=1..1 param=-
+static void f_f64_astype_bf16_neg_nan(const row *r) {
+    note_input(r,MLX_FLOAT64);
+    const uint64_t raw[4]={
+        0xfff8000000000000ULL, // -qNaN
+        0xfff8000000001234ULL, // -qNaN with payload
+        0x7ff0000000000001ULL, // +sNaN
+        0x7ff8000000000000ULL, // +qNaN
+    };
+    double vals[4];
+    memcpy(vals,raw,sizeof vals);
+    mlx_array a=mlx_array_new_data(vals,(int[]){4},1,MLX_FLOAT64);
+    RUN(mlx_astype(&y,a,MLX_BFLOAT16,cpu_s));
+    release(a);
+}
+
+// #1703: compare stock float64->integer casts at 1e10, -1e10, 2^31, NaN for every writeElemFromF64 caller.
+// FORM: f64_astype4_int_edge seeds=0 rank=1..1 param=dtype
+static void f_f64_astype4_int_edge(const row *r) {
+    note_input(r,MLX_FLOAT64);
+    const double vals[4]={1e10,-1e10,2147483648.0,(double)NAN};
+    mlx_array a=mlx_array_new_data(vals,(int[]){4},1,MLX_FLOAT64);
+    RUN(mlx_astype(&y,a,(mlx_dtype)r->param,cpu_s));
+    release(a);
+}
+
+// FORM: f64_astype5_int_edge seeds=0 rank=1..1 param=dtype
+static void f_f64_astype5_int_edge(const row *r) {
+    note_input(r,MLX_FLOAT64);
+    const double vals[5]={1e10,-1e10,2147483648.0,(double)NAN,1e10};
+    mlx_array a=mlx_array_new_data(vals,(int[]){5},1,MLX_FLOAT64);
+    RUN(mlx_astype(&y,a,(mlx_dtype)r->param,cpu_s));
+    release(a);
+}
+
+// 7 elements with out-of-range values at offsets 4, 5, 6 to distinguish NEON width 4 (8/16-bit) vs width 2 (32-bit).
+// FORM: f64_astype7_int_edge seeds=0 rank=1..1 param=dtype
+static void f_f64_astype7_int_edge(const row *r) {
+    note_input(r,MLX_FLOAT64);
+    const double vals[7]={1e10,-1e10,2147483648.0,(double)NAN,1e10,-1e10,2147483648.0};
+    mlx_array a=mlx_array_new_data(vals,(int[]){7},1,MLX_FLOAT64);
+    RUN(mlx_astype(&y,a,(mlx_dtype)r->param,cpu_s));
+    release(a);
+}
+
+// Broadcast 1-element f64 to (4,): contiguous with data_size=1 -> stock uses scalar cast for all 4 elements.
+// FORM: f64_astype_bcast_int_edge seeds=0 rank=1..1 param=dtype
+static void f_f64_astype_bcast_int_edge(const row *r) {
+    note_input(r,MLX_FLOAT64);
+    const double v[1]={1e10};
+    mlx_array a=mlx_array_new_data(v,(int[]){1},1,MLX_FLOAT64);
+    mlx_array b=mlx_array_new();
+    OK(mlx_broadcast_to(&b,a,(int[]){4},1,cpu_s));
+    RUN(mlx_astype(&y,b,(mlx_dtype)r->param,cpu_s));
+    release(b); release(a);
+}
+
+// Transposed (3,2) -> (2,3): col-contiguous with data_size=6; 1e10 at [2,0] is memory offset 4 (scalar tail for 8/16-bit, NEON for 32-bit).
+// FORM: f64_astype_transpose_int_edge seeds=0 rank=2..2 param=dtype
+static void f_f64_astype_transpose_int_edge(const row *r) {
+    note_input(r,MLX_FLOAT64);
+    const double vals[6]={0.0,1.0,2.0,3.0,1e10,-1e10};
+    mlx_array a=mlx_array_new_data(vals,(int[]){3,2},2,MLX_FLOAT64);
+    mlx_array at=mlx_array_new();
+    OK(mlx_transpose_axes(&at,a,(int[]){1,0},2,cpu_s));
+    RUN(mlx_astype(&y,at,(mlx_dtype)r->param,cpu_s));
+    release(at); release(a);
+}
+
+// FORM: f64_astype1_int_edge seeds=0 rank=1..1 param=dtype
+static void f_f64_astype1_int_edge(const row *r) {
+    note_input(r,MLX_FLOAT64);
+    const double vals[4]={1e10,-1e10,2147483648.0,(double)NAN};
+    unsigned char bytes[4*8];
+    int n=0;
+    for(int i=0;i<4;i++){
+        mlx_array a=mlx_array_new_data(&vals[i],(int[]){1},1,MLX_FLOAT64);
+        mlx_array got=mlx_array_new();
+        OK(mlx_astype(&got,a,(mlx_dtype)r->param,cpu_s));
+        OK(mlx_array_eval(got));
+        int sz=(int)mlx_array_nbytes(got);
+        memcpy(bytes+n,mlx_array_data_uint8(got),sz);
+        n+=sz;
+        release(got); release(a);
+    }
+    mlx_array all=mlx_array_new_data(bytes,&n,1,MLX_UINT8);
+    emit(r->id,all);
+    release(all);
+}
+
+// FORM: f64_full_int_edge seeds=0 rank=1..1 param=dtype
+static void f_f64_full_int_edge(const row *r) {
+    note_input(r,MLX_FLOAT64);
+    const double vals[4]={1e10,-1e10,2147483648.0,(double)NAN};
+    unsigned char bytes[4*4*8];
+    int n=0;
+    for(int i=0;i<4;i++){
+        mlx_array v=mlx_array_new_double(vals[i]);
+        mlx_array got=mlx_array_new();
+        OK(mlx_full(&got,(int[]){4},1,v,(mlx_dtype)r->param,cpu_s));
+        OK(mlx_array_eval(got));
+        int sz=(int)mlx_array_nbytes(got);
+        memcpy(bytes+n,mlx_array_data_uint8(got),sz);
+        n+=sz;
+        release(got); release(v);
+    }
+    mlx_array all=mlx_array_new_data(bytes,&n,1,MLX_UINT8);
+    emit(r->id,all);
+    release(all);
+}
+
+// FORM: f64_pad_int_edge seeds=0 rank=1..1 param=dtype
+static void f_f64_pad_int_edge(const row *r) {
+    note_input(r,MLX_FLOAT64);
+    const double vals[4]={1e10,-1e10,2147483648.0,(double)NAN};
+    mlx_array base=mlx_array_new();
+    OK(mlx_zeros(&base,(int[]){2},1,(mlx_dtype)r->param,cpu_s));
+    unsigned char bytes[4*4*8];
+    int n=0;
+    for(int i=0;i<4;i++){
+        mlx_array v=mlx_array_new_double(vals[i]);
+        mlx_array got=mlx_array_new();
+        OK(mlx_pad(&got,base,(int[]){0},1,(int[]){1},1,(int[]){1},1,v,"constant",cpu_s));
+        OK(mlx_array_eval(got));
+        int sz=(int)mlx_array_nbytes(got);
+        memcpy(bytes+n,mlx_array_data_uint8(got),sz);
+        n+=sz;
+        release(got); release(v);
+    }
+    mlx_array all=mlx_array_new_data(bytes,&n,1,MLX_UINT8);
+    emit(r->id,all);
+    release(all);
+    release(base);
+}
+
 // FORM: f64_tostring seeds=0 rank=0..0 param=-
 static void f_f64_tostring(const row *r) {
     const double vals[7]={1e300,1e-50,1.2345649999,-0.0,(double)NAN,(double)INFINITY,-(double)INFINITY};

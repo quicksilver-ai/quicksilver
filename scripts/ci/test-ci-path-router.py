@@ -535,7 +535,7 @@ class CiPathRouterTests(unittest.TestCase):
         self.assertEqual(qpk["parity_scope"], "scoped")
         self.assertEqual(qpk["parity_exports"], [])
         self.assertEqual(qpk["gpu_test_scope"], "scoped")
-        self.assertEqual(qpk["gpu_test_filters"], ["gpu_tests.device_nax.test."])
+        self.assertEqual(qpk["gpu_test_filters"], ["src.gpu_tests.device_nax.test."])
 
         # SDPA kernel PR -> scoped to SDPA exports + SDPA GPU filters.
         sdpa = self._decide(["packages/groups/ops/kernels/qs_mlx_steel_attention_nax.metal", "src/mlx_nax_sdpa.zig"])
@@ -543,13 +543,13 @@ class CiPathRouterTests(unittest.TestCase):
         self.assertIn("mlx_fast_scaled_dot_product_attention", sdpa["parity_exports"])
         self.assertNotIn("mlx_matmul", sdpa["parity_exports"])
         self.assertEqual(sdpa["gpu_test_scope"], "scoped")
-        self.assertIn("gpu_tests.sdpa.test.", sdpa["gpu_test_filters"])
+        self.assertIn("src.gpu_tests.sdpa.test.", sdpa["gpu_test_filters"])
 
         # Softmax kernel PR -> scoped to norm family.
         sm = self._decide(["packages/groups/ops/kernels/qs_mlx_softmax.metal"])
         self.assertEqual(sm["parity_scope"], "scoped")
         self.assertIn("mlx_softmax_axis", sm["parity_exports"])
-        self.assertIn("gpu_tests.norm_reduce.test.", sm["gpu_test_filters"])
+        self.assertIn("src.gpu_tests.norm_reduce.test.", sm["gpu_test_filters"])
 
     def test_12_unmapped_kernel_shared_headers_and_core_paths_fail_closed_full(self) -> None:
         # #1427 acceptance criterion: a changed kernel without a mapped row, shared headers,
@@ -670,7 +670,7 @@ class CiPathRouterTests(unittest.TestCase):
             d_ok = json.loads(res_ok.stdout)
             self.assertEqual(d_ok["parity_scope"], "scoped", d_ok)
             self.assertEqual(d_ok["parity_exports"], ["mlx_fast_scaled_dot_product_attention"])
-            self.assertIn("gpu_tests.sdpa.test.", d_ok["gpu_test_filters"])
+            self.assertIn("src.gpu_tests.sdpa.test.", d_ok["gpu_test_filters"])
 
             # Edit inside shared dispatchInferenceAlloc -> MUST fail closed to full!
             (repo / "src" / "ops.zig").write_text(

@@ -8,6 +8,10 @@ You normally do not use this package yourself. The Quicksilver runtime has funct
 
 Do not put your own kernels here, and do not edit a file. A check compares every file with its stored hash.
 
+## Install with qpk
+
+`qpk` cannot install this package yet. It stops with `InvalidAdapter` ([#1784](https://github.com/quicksilver-ai/quicksilver/issues/1784)). Use a copy of the repository, as the [example](#example) shows.
+
 ## Example
 
 The Zig module gives you one thing: the text that MLX puts in front of a custom Metal kernel. The package has no `build.zig.zon`, so depend on the whole repository. The [package overview](../README.md#use-a-package-that-has-no-buildzigzon) shows how. The module name is `mlx_stock_metal`.

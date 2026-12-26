@@ -4267,6 +4267,15 @@ pub const ArrayBox = struct {
         }
     }
 
+    /// Retags a freshly allocated `.uint64` (8-byte/elem) box as logical `.complex64`
+    /// while keeping its current layout (used by `OutputSpec.apply`).
+    fn retagAsComplex64(self: *ArrayBox) void {
+        std.debug.assert(self._tensor_raw.dtype == .uint64);
+        std.debug.assert(self.mat_state.load(.acquire) == 0 or compile_trace.shape_only != null);
+        self.logical_dtype = .complex64;
+        self.assertDTypeInvariant();
+    }
+
     /// Retags a freshly allocated `.uint64` (8-byte/elem) box as logical `.complex64` with
     /// the given layout (strides, data_size, flags).
     fn retagAsComplex64WithLayout(self: *ArrayBox, l: TensorLayout) *LogicalBox {
@@ -6010,21 +6019,13 @@ fn readElemAsF64(p: [*]const u8, dt: mlx_dtype) f64 {
     };
 }
 
-fn writeElemFromF64(dst_ptr: [*]u8, idx: usize, dt: ext.DType, v: f64) void {
-    // Match stock MLX ARM64 C++ `static_cast<DstT>(double)`: sub-64-bit integer targets convert
-    // via 64-bit signed truncating conversion (`fcvtzs x0, d0`) and keep the low bits; uint64
-    // converts via unsigned 64-bit truncating conversion (`fcvtzu x0, d0`).
-    const i64_bits: u64 = @bitCast(safeFloatToInt(i64, v));
+fn writeElemFromF64(dst_ptr: [*]u8, idx: usize, dt: ext.DType, v: f64, int_mode: StockIntCastMode) void {
     switch (dt) {
         .bool_ => dst_ptr[idx] = if (v != 0.0) 1 else 0,
-        .uint8 => dst_ptr[idx] = @truncate(i64_bits),
-        .int8 => dst_ptr[idx] = @truncate(i64_bits),
-        .uint16 => std.mem.writeInt(u16, dst_ptr[idx * 2 ..][0..2], @truncate(i64_bits), .little),
-        .int16 => std.mem.writeInt(i16, dst_ptr[idx * 2 ..][0..2], @bitCast(@as(u16, @truncate(i64_bits))), .little),
-        .uint32 => std.mem.writeInt(u32, dst_ptr[idx * 4 ..][0..4], @truncate(safeFloatToInt(u64, v)), .little),
-        .int32 => std.mem.writeInt(i32, dst_ptr[idx * 4 ..][0..4], @bitCast(@as(u32, @truncate(i64_bits))), .little),
-        .uint64 => std.mem.writeInt(u64, dst_ptr[idx * 8 ..][0..8], safeFloatToInt(u64, v), .little),
-        .int64 => std.mem.writeInt(i64, dst_ptr[idx * 8 ..][0..8], @bitCast(i64_bits), .little),
+        .uint8, .int8 => dst_ptr[idx] = @truncate(stockIntCast(dt, v, int_mode)),
+        .uint16, .int16 => std.mem.writeInt(u16, dst_ptr[idx * 2 ..][0..2], @truncate(stockIntCast(dt, v, int_mode)), .little),
+        .uint32, .int32 => std.mem.writeInt(u32, dst_ptr[idx * 4 ..][0..4], @truncate(stockIntCast(dt, v, int_mode)), .little),
+        .uint64, .int64 => std.mem.writeInt(u64, dst_ptr[idx * 8 ..][0..8], stockIntCast(dt, v, int_mode), .little),
         .float16 => std.mem.writeInt(u16, dst_ptr[idx * 2 ..][0..2], @bitCast(@as(f16, @floatCast(v))), .little),
         .bfloat16 => std.mem.writeInt(u16, dst_ptr[idx * 2 ..][0..2], stockHostBf16(@floatCast(v)), .little),
         .float32 => std.mem.writeInt(u32, dst_ptr[idx * 4 ..][0..4], @bitCast(@as(f32, @floatCast(v))), .little),
@@ -6102,6 +6103,8 @@ fn denseLayout(dims: []const i32, st: []const i64) TensorLayout {
 const OutputSpec = struct {
     dims: []const i32,
     dt: ext.DType,
+    /// Optional logical dtype override when the device carrier is `.uint64` (e.g. `.complex64`).
+    logical_dtype: ?mlx_dtype = null,
     /// Strides, data_size and flags stock MLX gives this output (its `set_*_output_data` rules). Null: row contiguous.
     /// Later kernel choices read them, so a wrong layout changes bits of a later float reduction.
     layout: ?TensorLayout = null,
@@ -6110,6 +6113,10 @@ const OutputSpec = struct {
     kv_rule: ?kv_alloc.Rule = null,
 
     fn apply(self: OutputSpec, box: *ArrayBox) void {
+        if (self.logical_dtype) |ldt| {
+            std.debug.assert(ldt == .complex64);
+            box.retagAsComplex64();
+        }
         const l = self.layout orelse return;
         std.debug.assert(std.mem.eql(i32, l.shapeSlice(), self.dims) and l.data_size <= @max(l.elemCount(), 1));
         box.setOutputLayout(l);
@@ -6417,7 +6424,7 @@ fn buildVerifyBindingsForCustomOp(
 ) usize {
     var n: usize = 0;
     for (inputs, 0..) |ib, idx| {
-        const it = ib.outputTensor();
+        const it = ib.boundTensor();
         const mb = it.mtlBuf() orelse continue;
         if (n >= out.len) break;
         const is_w = root.op_contract.isWriteInputSlot(reflected_write_inputs, idx);
@@ -6433,7 +6440,7 @@ fn buildVerifyBindingsForCustomOp(
         n += 1;
     }
     for (outputs, 0..) |ob, oi| {
-        const ot = ob.outputTensor();
+        const ot = ob.boundTensor();
         const mb = ot.mtlBuf() orelse continue;
         if (n >= out.len) break;
         out[n] = .{
@@ -17536,7 +17543,7 @@ fn readScalarBitsAsDType(vb: *LogicalBox, target_dt: ext.DType) ext.Error!u64 {
     if (vb.meta().dtype == .float64) {
         const v: f64 = @bitCast(std.mem.readInt(u64, p[0..8], .little));
         var out_buf: [8]u8 = @splat(0);
-        writeElemFromF64(&out_buf, 0, target_dt, v);
+        writeElemFromF64(&out_buf, 0, target_dt, v, stockIntCastMode(target_dt, false, 1, 0));
         return std.mem.readInt(u64, &out_buf, .little);
     }
     const src_dt = try toQsDType(vb.meta().dtype);
@@ -17879,8 +17886,9 @@ fn arangeScalars(dt: ext.DType, start: f64, step: f64) [2]u64 {
         // The integer kernels read the low bytes, so wrapping in 64 bits matches the
         // subtraction in the output dtype.
         else => blk: {
-            const s = stockIntCast(dt, start);
-            break :blk .{ s, stockIntCast(dt, next) -% s };
+            const mode = stockIntCastMode(dt, false, 1, 0);
+            const s = stockIntCast(dt, start, mode);
+            break :blk .{ s, stockIntCast(dt, next, mode) -% s };
         },
     };
 }
@@ -17900,15 +17908,49 @@ fn stockHostBf16(v: f32) u16 {
     return if (std.math.isNan(v)) 0x7fc0 else ext.f32ToBf16(v);
 }
 
-/// static_cast<T>(double) as stock's arm64 build runs it: int64 and uint64 saturate in 64 bits,
-/// uint32 saturates as unsigned, and the narrower types and int32 saturate to int32 and keep the
-/// low bytes. Returns the bits zero-extended to 8 bytes.
-fn stockIntCast(dt: ext.DType, v: f64) u64 {
+/// How stock MLX 0.33.0's arm64 C++ build lowers `static_cast<DstT>(double)` for out-of-range
+/// floats (`|v| >= 2^31`), where C++ leaves the result undefined:
+/// - `scalar`: scalar `fcvtzs w0, d0` / `fcvtzu w0, d0` (`copy_single`, `copy_general`, scalar
+///   `array(v, dtype)`, `arange`, `full`, `pad`, custom-kernel `init_value`, and the scalar tail
+///   of `copy_vector`). `int32` and narrower saturate in `i32` and keep low bytes; `uint32`
+///   saturates in `u32`.
+/// - `neon_vector`: NEON-vectorized `std::transform` in contiguous `copy_vector` (`fcvtzs.2d` /
+///   `fcvtzu.2d` + `xtn`, vector tail width 2 for `int32`/`uint32` and 4 for 8/16-bit ints).
+///   Converts in 64 bits (`i64` for signed/narrower, `u64` for `uint32`) and keeps low bytes.
+/// `int64` and `uint64` saturate in 64 bits in both modes.
+const StockIntCastMode = enum { scalar, neon_vector };
+
+/// Single owner of the `StockIntCastMode` decision (#1703).
+/// In stock MLX 0.33.0 (`mlx/backend/cpu/primitives.cpp` `AsType::eval_cpu` + `copy.cpp`
+/// `copy_vector`), contiguous inputs iterate `src.data_size()` elements in memory order, so NEON
+/// vectorization covers memory offsets `[0, (data_size / vec_width) * vec_width)` and the scalar
+/// tail covers offsets `>= vec_end`; non-contiguous (`copy_general`) and scalar (`copy_single`)
+/// paths are always `.scalar`.
+fn stockIntCastMode(dt: ext.DType, contiguous: bool, data_size: usize, mem_elem_offset: usize) StockIntCastMode {
+    if (!contiguous) return .scalar;
+    const vec_width: usize = switch (dt) {
+        .int32, .uint32 => 2,
+        .int8, .uint8, .int16, .uint16 => 4,
+        else => return .scalar,
+    };
+    const vec_end = (data_size / vec_width) * vec_width;
+    return if (mem_elem_offset < vec_end) .neon_vector else .scalar;
+}
+
+/// Single owner of stock MLX 0.33.0's arm64 host `double -> integer` cast (#1703).
+/// Returns the target bits in the low bytes of a `u64`.
+fn stockIntCast(dt: ext.DType, v: f64, mode: StockIntCastMode) u64 {
     return switch (dt) {
         .int64 => @bitCast(safeFloatToInt(i64, v)),
         .uint64 => safeFloatToInt(u64, v),
-        .uint32 => safeFloatToInt(u32, v),
-        else => @bitCast(@as(i64, safeFloatToInt(i32, v))),
+        .uint32 => switch (mode) {
+            .scalar => safeFloatToInt(u32, v),
+            .neon_vector => @as(u32, @truncate(safeFloatToInt(u64, v))),
+        },
+        else => switch (mode) {
+            .scalar => @bitCast(@as(i64, safeFloatToInt(i32, v))),
+            .neon_vector => @bitCast(safeFloatToInt(i64, v)),
+        },
     };
 }
 
@@ -18370,9 +18412,18 @@ pub fn mlx_astype(res: *mlx_array, a: mlx_array, dtype: mlx_dtype, s: mlx_stream
                 out.release();
                 return failOpErr("mlx_astype", err_val, &.{a});
             };
+            const layout = ab.layout();
+            const base_addr = @intFromPtr(src_view.base);
             var it = src_view.iter();
             var i: usize = 0;
-            while (it.next()) |p| : (i += 1) writeElemFromF64(dst_ptr, i, dt, readElemAsF64(p, .float64));
+            while (it.next()) |p| : (i += 1) {
+                const p_addr = @intFromPtr(p);
+                const mem_off: usize = if (layout.flags.contiguous and p_addr >= base_addr)
+                    (p_addr - base_addr) / @sizeOf(f64)
+                else
+                    layout.data_size;
+                writeElemFromF64(dst_ptr, i, dt, readElemAsF64(p, .float64), stockIntCastMode(dt, layout.flags.contiguous, layout.data_size, mem_off));
+            }
         }
         assignResult(res, out);
         return 0;
@@ -33557,7 +33608,7 @@ const KernelBox = struct {
 const OutSpec = struct {
     shape: [ext.types.MAX_DIMS]i32 = @splat(0),
     ndim: u8 = 0,
-    dtype: ext.DType = .bfloat16,
+    dtype: mlx_dtype = .bfloat16,
 };
 
 const ConfigBox = struct {
@@ -33793,9 +33844,12 @@ pub fn mlx_fast_metal_kernel_config_add_output_arg(
 ) callconv(.c) c_int {
     const cfg: *ConfigBox = @ptrCast(@alignCast(c.ctx orelse return failOp("mlx_fast_metal_kernel_config_add_output_arg", "null handle", &.{})));
     if (dim > ext.types.MAX_DIMS) return failOp("mlx_fast_metal_kernel_config_add_output_arg", "ndim exceeds MAX_DIMS", &.{});
+    if (dtype != .complex64) {
+        _ = toQsDType(dtype) catch |err_val| return failOpErr("mlx_fast_metal_kernel_config_add_output_arg", err_val, &.{});
+    }
     var spec: OutSpec = .{
         .ndim = @intCast(dim),
-        .dtype = toQsDType(dtype) catch |err_val| return failOpErr("mlx_fast_metal_kernel_config_add_output_arg", err_val, &.{}),
+        .dtype = dtype,
     };
     if (dim > 0) {
         const sp = shape orelse return failOp("mlx_fast_metal_kernel_config_add_output_arg", "null shape pointer", &.{});
@@ -33829,13 +33883,16 @@ pub fn mlx_fast_metal_kernel_config_add_template_arg_bool(c: mlx_fast_metal_kern
 
 pub fn mlx_fast_metal_kernel_config_add_template_arg_dtype(c: mlx_fast_metal_kernel_config, name: [*:0]const u8, dt: mlx_dtype) callconv(.c) c_int {
     const cfg: *ConfigBox = @ptrCast(@alignCast(c.ctx orelse return failOp("mlx_fast_metal_kernel_config_add_template_arg_dtype", "null handle", &.{})));
-    const qdt = toQsDType(dt) catch |err_val| return failOpErr("mlx_fast_metal_kernel_config_add_template_arg_dtype", err_val, &.{});
+    const targ: custom_kernel.TemplateArg = if (dt == .complex64)
+        .complex64
+    else
+        .{ .dtype = toQsDType(dt) catch |err_val| return failOpErr("mlx_fast_metal_kernel_config_add_template_arg_dtype", err_val, &.{}) };
     const nm = std.heap.c_allocator.dupe(u8, std.mem.span(name)) catch |err_val| return failOpErr("mlx_fast_metal_kernel_config_add_template_arg_dtype", err_val, &.{});
     cfg.template_names.append(std.heap.c_allocator, nm) catch |err_val| {
         std.heap.c_allocator.free(nm);
         return failOpErr("mlx_fast_metal_kernel_config_add_template_arg_dtype", err_val, &.{});
     };
-    cfg.templates.append(std.heap.c_allocator, .{ .name = nm, .value = .{ .dtype = qdt } }) catch |err_val| return failOpErr("mlx_fast_metal_kernel_config_add_template_arg_dtype", err_val, &.{});
+    cfg.templates.append(std.heap.c_allocator, .{ .name = nm, .value = targ }) catch |err_val| return failOpErr("mlx_fast_metal_kernel_config_add_template_arg_dtype", err_val, &.{});
     return 0;
 }
 
@@ -33901,9 +33958,17 @@ pub fn mlx_fast_metal_kernel_apply(
 
     const n_alloc = cfg.outputs.items.len;
     var dummy_out_tensors: [16]ext.Tensor = undefined;
+    var output_complex64_mask: u16 = 0;
     for (cfg.outputs.items, 0..) |*spec, i| {
-        out_specs[i] = .{ .dims = spec.shape[0..spec.ndim], .dt = spec.dtype };
-        dummy_out_tensors[i] = ext.Tensor.initContiguous(null, 0, null, spec.shape[0..spec.ndim], spec.dtype) catch |e| return failOpErr("mlx_fast_metal_kernel_apply", e, &.{});
+        const is_c64 = (spec.dtype == .complex64);
+        const carrier_dt: ext.DType = if (is_c64) .uint64 else (toQsDType(spec.dtype) catch |e| return failOpErr("mlx_fast_metal_kernel_apply", e, &.{}));
+        if (is_c64) output_complex64_mask |= (@as(u16, 1) << @as(u4, @intCast(i)));
+        out_specs[i] = .{
+            .dims = spec.shape[0..spec.ndim],
+            .dt = carrier_dt,
+            .logical_dtype = if (is_c64) .complex64 else null,
+        };
+        dummy_out_tensors[i] = ext.Tensor.initContiguous(null, 0, null, spec.shape[0..spec.ndim], carrier_dt) catch |e| return failOpErr("mlx_fast_metal_kernel_apply", e, &.{});
     }
 
     var in_name_slices: [ext.types.MAX_METAL_BUFFERS][]const u8 = undefined;
@@ -33920,6 +33985,7 @@ pub fn mlx_fast_metal_kernel_apply(
         .atomic_outputs = kb.atomic_outputs,
         .math_mode = math_mode,
         .write_inputs = write_inputs,
+        .output_complex64_mask = output_complex64_mask,
     };
 
     // Fast O(1) specialization cache on KernelBox: skips 30 KB MSL source generation & scanning on hit!
@@ -33942,6 +34008,10 @@ pub fn mlx_fast_metal_kernel_apply(
                 const tag_b = [_]u8{ 3, @backingInt(dt) };
                 h.update(&tag_b);
             },
+            .complex64 => {
+                const tag_b = [_]u8{4};
+                h.update(&tag_b);
+            },
         }
     }
     for (in_tensors[0..n_in], 0..) |in_t, i| {
@@ -33951,8 +34021,8 @@ pub fn mlx_fast_metal_kernel_apply(
         const b2 = [_]u8{ @backingInt(in_t.dtype), flags };
         h.update(&b2);
     }
-    for (out_specs[0..n_alloc]) |os| {
-        const b1 = [_]u8{@backingInt(os.dt)};
+    for (cfg.outputs.items) |os| {
+        const b1 = [_]u8{@intCast(@backingInt(os.dtype))};
         h.update(&b1);
     }
     const spec_key = h.final();
@@ -34017,6 +34087,31 @@ pub fn mlx_fast_metal_kernel_apply(
     ) catch |e| return failOpErr("mlx_fast_metal_kernel_apply", e, &.{});
 
     const Runner = struct {
+        const FillCtx = struct {
+            ctx: *root.Context,
+            out_bs: []const *ArrayBox,
+            init_v: ?f32,
+        };
+
+        fn encodeInit(fc: FillCtx, enc: *ext.Encoder, outs: []const ext.Tensor) ext.Error!bool {
+            const v = fc.init_v orelse return false;
+            // Stock casts the init value to the output dtype on the host, then fills with the copy kernel of that dtype
+            // (`metal/custom_kernel.cpp:24-28`; complex64 becomes `(v, 0)` in 8 little-endian bytes).
+            var did_fill = false;
+            for (outs, fc.out_bs) |o, ob| {
+                const total = o.elemCount();
+                if (total == 0) continue;
+                const scalar_bits: u64 = if (ob.logical_dtype == .complex64)
+                    @as(u64, @as(u32, @bitCast(v)))
+                else
+                    stockScalarBits(o.dtype, v);
+                const plan = try stock_copy.planCopy(o.dtype, o.dtype, o.shape[0..o.ndim], &.{}, &.{}, 1, total, .Scalar, false);
+                try stock_copy.encodeFillScalar(fc.ctx, enc, scalar_bits, o, &plan);
+                did_fill = true;
+            }
+            return did_fill;
+        }
+
         fn run(
             ctx: *root.Context,
             enc: *ext.Encoder,
@@ -34030,21 +34125,10 @@ pub fn mlx_fast_metal_kernel_apply(
             init_v: ?f32,
         ) ext.Error!void {
             var out_ts: [16]ext.Tensor = undefined;
-            for (out_bs, 0..) |ob, i| out_ts[i] = ob.outputTensor();
+            for (out_bs, 0..) |ob, i| out_ts[i] = ob.boundTensor();
             const outs = out_ts[0..out_bs.len];
-            // Stock casts the init value to the output dtype on the host, then fills with the copy kernel of that dtype
-            // (`metal/custom_kernel.cpp:24-28`).
-            if (init_v) |v| for (outs) |o| {
-                const total = o.elemCount();
-                if (total == 0) continue;
-                const plan = try stock_copy.planCopy(o.dtype, o.dtype, o.shape[0..o.ndim], &.{}, &.{}, 1, total, .Scalar, false);
-                try stock_copy.encodeFillScalar(ctx, enc, stockScalarBits(o.dtype, v), o, &plan);
-            };
-            if (grid[0] == 0 or grid[1] == 0 or grid[2] == 0) return;
-            if (init_v != null and enc.raw != null) enc.memoryBarrierBuffers();
-            return custom_kernel.dispatchPsoRwNamed(
+            return custom_kernel.dispatchPsoRwWithInit(
                 ctx.dev,
-                &ctx.pipelines,
                 enc,
                 compiled_pso,
                 kbox.shape_infos[0..ins.len],
@@ -34052,8 +34136,10 @@ pub fn mlx_fast_metal_kernel_apply(
                 outs,
                 grid,
                 tg,
-                null,
                 in_names,
+                true,
+                FillCtx{ .ctx = ctx, .out_bs = out_bs, .init_v = init_v },
+                encodeInit,
             );
         }
     };
@@ -36551,7 +36637,7 @@ pub fn mlx_gather_qqmm(out: *mlx_array, a: mlx_array, b: mlx_array, scales: mlx_
 }
 
 /// Test-only harness exposing `ActiveStream`'s open-slot, wait-table, and completion-handler
-/// state machine for unit and TSan tests in `src/slice_a_epoch_tests.zig`.
+/// state machine for unit and TSan tests in `packages/quickmlx/test/slice_a_epoch_tests.zig`.
 pub const slice_a_test = struct {
     pub fn activeErrFrameForTest() bool {
         return tls_err_frame != null;

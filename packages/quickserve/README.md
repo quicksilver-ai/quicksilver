@@ -16,6 +16,12 @@ Do not use it in these cases:
 
 `qsrv` has no TLS (encrypted connections). If clients connect over a network, put a proxy with TLS in front of it and set `--api-key`.
 
+## Install with qpk
+
+The command for this is `qpk install qsrv`. It fails today, because the security scan of `qpk` stops at a comment in the source ([#1783](https://github.com/quicksilver-ai/quicksilver/issues/1783)), and the packages that it needs have no published versions ([#1784](https://github.com/quicksilver-ai/quicksilver/issues/1784)). Until both are fixed, [build `qsrv`](#build-it) from the repository.
+
+To install an engine and weights for `qsrv` with `qpk`, see [With a real model](#with-a-real-model).
+
 ## Build it
 
 You need Zig 0.17.1. Run these commands in the repository root, in this order. The second one downloads the tokenizer code from GitHub. The last one lets your shell find `qsrv`.
@@ -100,38 +106,13 @@ flowchart LR
 
 If several of them fit, `qsrv` asks you on a terminal. In a script it stops and lists them.
 
-**Recipe.** A recipe is a YAML file with settings for one kind of device. An engine package can bring its own in `recipes/<backend>/`. To set your own values, create a recipe in your project folder. This one is `recipes/metal/default.yaml`:
+**Recipe.** A recipe is a YAML file with settings for one kind of device, for example the context length. `qsrv` picks the recipe that fits the computer. Recipes come from the engine package and from the folder `recipes/` of your project. A command option replaces the value from a recipe. [RECIPES.md](RECIPES.md) shows how to write one and lists every setting.
 
-```yaml
-recipe:
-  schema: 2
-target:
-  os: macos
-  arch: arm64
-serve:
-  context: 8192
-  max_concurrent: 2
-  defaults:
-    temperature: 0.7
-```
-
-`qsrv recipe show` confirms where each value comes from. This is a part of its output:
-
-```text
-chain:
-  - metal/default [project] (./recipes/metal/default.yaml): matched device
-values:
-  context: 0 -> 8192 from metal/default
-  max_concurrent: 0 -> 2 from metal/default
-```
-
-A command option replaces the value from a recipe. For the memory limit, `qsrv` uses the first value it finds: `--memory-budget-mb`, then the environment variable `QSRV_MEMORY_BUDGET_MB`, then the recipe. The value 0 means "not set". If the limit of the device is known, `qsrv` lowers a higher value to it.
+`qsrv recipe show` prints each value and where it comes from.
 
 `context` is a request to the engine. An engine that reports its own context length keeps that one. `qsrv` prints the length in use when it starts.
 
 **Engine options.** Set them in a recipe under `serve.engine_options`, or with `--engine-options '{"name":value}'`. `qsrv recipe help` lists them if the engine declares them. `qsrv` then checks names and values before it loads the tokenizer or the model. An engine that declares no list checks them itself when it opens the model.
-
-The [quickdevice README](../quickdevice/README.md#how-a-recipe-is-picked) explains how a recipe is picked.
 
 ## Errors and limits
 

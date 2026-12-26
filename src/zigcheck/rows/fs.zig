@@ -3098,6 +3098,27 @@ pub const rows = [_]Row{
                 .remover = "none: test file top-level extern decl",
             },
             .{
+                .site = .{ .path = "packages/qs_test_support/src/fake_backend.zig", .decl = "usleep" },
+                .name = "usleep",
+                .count = 1,
+                .reason = "test-only extern usleep for concurrency scheduling",
+                .remover = "none: test file top-level extern decl",
+            },
+            .{
+                .site = .{ .path = "packages/qs_test_support/src/fake_backend.zig", .decl = "pthread_create" },
+                .name = "pthread_create",
+                .count = 1,
+                .reason = "test-only extern pthread_create for residency hold race test",
+                .remover = "none: test file top-level extern decl",
+            },
+            .{
+                .site = .{ .path = "packages/qs_test_support/src/fake_backend.zig", .decl = "pthread_join" },
+                .name = "pthread_join",
+                .count = 1,
+                .reason = "test-only extern pthread_join for residency hold race test",
+                .remover = "none: test file top-level extern decl",
+            },
+            .{
                 .site = .{ .path = "src/residency_hold_tests.zig", .decl = "usleep" },
                 .name = "usleep",
                 .count = 1,
@@ -3105,35 +3126,42 @@ pub const rows = [_]Row{
                 .remover = "none: test file top-level extern decl",
             },
             .{
-                .site = .{ .path = "src/residency_hold_tests.zig", .decl = "pthread_create" },
-                .name = "pthread_create",
-                .count = 1,
-                .reason = "test-only extern pthread_create for residency hold race test",
-                .remover = "none: test file top-level extern decl",
-            },
-            .{
-                .site = .{ .path = "src/residency_hold_tests.zig", .decl = "pthread_join" },
-                .name = "pthread_join",
-                .count = 1,
-                .reason = "test-only extern pthread_join for residency hold race test",
-                .remover = "none: test file top-level extern decl",
-            },
-            .{
-                .site = .{ .path = "src/slice_a_epoch_tests.zig", .decl = "c_time.usleep" },
+                .site = .{ .path = "packages/quickmlx/test/residency_hold_tests.zig", .decl = "usleep" },
                 .name = "usleep",
                 .count = 1,
                 .reason = "test-only extern usleep for concurrency scheduling",
                 .remover = "none: test file top-level extern decl",
             },
             .{
-                .site = .{ .path = "src/slice_a_epoch_tests.zig", .decl = "c_time.pthread_create" },
+                .site = .{ .path = "packages/quickmlx/test/residency_hold_tests.zig", .decl = "pthread_create" },
+                .name = "pthread_create",
+                .count = 1,
+                .reason = "test-only extern pthread_create for residency hold race test",
+                .remover = "none: test file top-level extern decl",
+            },
+            .{
+                .site = .{ .path = "packages/quickmlx/test/residency_hold_tests.zig", .decl = "pthread_join" },
+                .name = "pthread_join",
+                .count = 1,
+                .reason = "test-only extern pthread_join for residency hold race test",
+                .remover = "none: test file top-level extern decl",
+            },
+            .{
+                .site = .{ .path = "packages/quickmlx/test/slice_a_epoch_tests.zig", .decl = "c_time.usleep" },
+                .name = "usleep",
+                .count = 1,
+                .reason = "test-only extern usleep for concurrency scheduling",
+                .remover = "none: test file top-level extern decl",
+            },
+            .{
+                .site = .{ .path = "packages/quickmlx/test/slice_a_epoch_tests.zig", .decl = "c_time.pthread_create" },
                 .name = "pthread_create",
                 .count = 1,
                 .reason = "test-only extern pthread_create for epoch race test",
                 .remover = "none: test file top-level extern decl",
             },
             .{
-                .site = .{ .path = "src/slice_a_epoch_tests.zig", .decl = "c_time.pthread_join" },
+                .site = .{ .path = "packages/quickmlx/test/slice_a_epoch_tests.zig", .decl = "c_time.pthread_join" },
                 .name = "pthread_join",
                 .count = 1,
                 .reason = "test-only extern pthread_join for epoch race test",
@@ -3286,12 +3314,13 @@ test "FS-1, FS-2, FS-D: live table invariants and FS-1 red/green fixtures" {
     // +1 Darwin pthread_set_qos_class_self_np for #1477 QOS_CLASS_UTILITY pre-warm worker;
     // +4 Darwin pthread QoS override externs in PipelineCache for single-flight bg->fg promotion;
     // mlx_oracle_{primitive,plan} are the entry points of the mx.compile grouping test, #1351;
-    // +1 qs_gpu_test_before_each, the hook of the GPU test runner).
+    // +1 qs_gpu_test_before_each, the hook of the GPU test runner;
+    // +4 usleep and pthread externs: the residency tests are two files and a shared fake backend, #1644).
     try std.testing.expectEqual(@as(usize, 1), fsn5_live.scope.len);
     try std.testing.expectEqualStrings("", fsn5_live.scope[0]);
     try std.testing.expect(!fsn5_live.include_tests);
     try std.testing.expectEqual(@as(usize, 6), fsn5_live.rule.extern_gate.owner_rows.len);
-    try std.testing.expectEqual(@as(usize, 41), fsn5_live.allow.len);
+    try std.testing.expectEqual(@as(usize, 45), fsn5_live.allow.len);
     var fsn5_follow_up_count: usize = 0;
     for (fsn5_live.allow) |al| {
         try std.testing.expect(al.name != null and al.name.?.len > 0);

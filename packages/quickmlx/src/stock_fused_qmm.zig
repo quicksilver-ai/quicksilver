@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Two of stock MLX's 4-bit matmuls with the same x and the SwiGLU of their results, in one dispatch: `gate`, `up` and
 //! `silu(gate) * up` of an MLP. The kernels are the KGDAG graphs of `packages/groups/fusion/src/mlx_graphs.zig`, whose
-//! core calls MLX's own functions. The result has the bits of the separate kernels (`src/gpu_tests/fusion_mlx.zig`).
+//! core calls MLX's own functions. The result has the bits of the separate kernels (`test/gpu/fusion_mlx.zig`).
 
 const std = @import("std");
 const qs_image_opts = @import("qs_image_opts");

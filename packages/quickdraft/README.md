@@ -10,6 +10,10 @@ Use it when you write your own decode loop and one model step can check several 
 
 It does not run the model. You run the model on the guessed tokens and pass the results in. If a guess is rejected, you also remove its entries from the model's cache.
 
+## Install with qpk
+
+`qpk` cannot install this package yet: its `quickpack.yaml` asks for versions of other packages, and none are published ([#1784](https://github.com/quicksilver-ai/quicksilver/issues/1784)). Use a copy of the repository, as this page shows.
+
 ## Example
 
 A *draft* is a set of guessed tokens. Each entry is a *node*. The first node is the last token that is already certain, so three guesses make four nodes.

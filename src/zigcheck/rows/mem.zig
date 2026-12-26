@@ -35,7 +35,7 @@ pub const rows = [_]Row{
                 .remover = "none: test harness fixture",
             },
             .{
-                .site = .{ .path = "src/residency_hold_tests.zig", .decl = "sharedFakeFacts" },
+                .site = .{ .path = "packages/qs_test_support/src/fake_backend.zig", .decl = "sharedFakeFacts" },
                 .name = "recommended_working_set_bytes",
                 .count = 1,
                 .reason = "headless test profile fixture helper",

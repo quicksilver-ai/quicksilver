@@ -8,6 +8,10 @@ Use it when you write a model in Zig for the Quicksilver runtime. It has no C in
 
 To run a model that uses the C interface of MLX, you do not need quickllm. See the [two routes for an engine](../../docs/ENGINE-WORKFLOWS.md).
 
+## Install with qpk
+
+`qpk` cannot install this package yet: its `quickpack.yaml` asks for versions of other packages, and none are published ([#1784](https://github.com/quicksilver-ai/quicksilver/issues/1784)). Use a copy of the repository, as this page shows.
+
 ## Example
 
 The [kernel group overview](../groups/README.md#run-a-kernel-through-the-runtime) has a complete program that adds two rows of numbers with a `Step`. The [repository README](../../README.md#native-llm-operations) shows one layer of a model.
