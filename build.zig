@@ -4820,6 +4820,7 @@ pub fn build(b: *std.Build) void {
     });
     gpu_test_mod.addAnonymousImport("fusion_map_core_qkh", .{ .root_source_file = b.path("packages/groups/fusion/kernels/map_core.qkh.hpp") });
     gpu_test_mod.addAnonymousImport("fusion_smoke_bf16_hooks_qkh", .{ .root_source_file = b.path("packages/groups/fusion/kernels/smoke_bf16_hooks.qkh.hpp") });
+    gpu_test_mod.addAnonymousImport("kernel_gpu_coverage.tsv", .{ .root_source_file = b.path("tools/zigcheck/kernel_gpu_coverage.tsv") });
     const gpu_tests = addQsTest(b, "quicksilver-gpu-test", gpu_test_mod, filters);
     // All tests share one process: this runner drops the stored `mlx_*` error before each of them.
     gpu_tests.test_runner = .{ .path = b.path("scripts/ci/gpu_test_runner.zig"), .mode = .server };

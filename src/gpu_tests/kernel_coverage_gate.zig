@@ -14,7 +14,7 @@ const builtin = @import("builtin");
 const qs = @import("quicksilver");
 const common = @import("qs_test_support").gpu_common;
 
-const COVERAGE_TSV = @embedFile("../zigcheck/kernel_gpu_coverage.tsv");
+const COVERAGE_TSV = @embedFile("kernel_gpu_coverage.tsv");
 const GATE_TEST_SUFFIX = "gpu: #667 MU-2 live GPU dispatch coverage gate";
 
 pub const HostCap = enum {
