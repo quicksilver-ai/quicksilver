@@ -2609,7 +2609,6 @@ pub fn build(b: *std.Build) void {
         .imports = &.{
             .{ .name = "quicksilver", .module = qs_test_mod },
             .{ .name = "quickllm", .module = qllm_test_pkg_mod },
-            .{ .name = "quickmlx", .module = qmlx_test_pkg_mod },
             .{ .name = "quickweights", .module = qw_test_pkg_mod },
             .{ .name = "fsopen", .module = fsopen_mod },
             .{ .name = "precompiled_metallibs", .module = core.test_precompiled_metallibs },
@@ -2683,11 +2682,10 @@ pub fn build(b: *std.Build) void {
         .imports = &.{
             .{ .name = "quicksilver", .module = qs_test_mod },
             .{ .name = "quickllm", .module = qllm_test_pkg_mod },
-            .{ .name = "quickmlx", .module = qmlx_test_pkg_mod },
             .{ .name = "op_contract", .module = op_contract_mod },
         },
     });
-    const op_contract_tests = addQsTest(b, "op-contract-test", op_contract_test_mod, filters);
+    const op_contract_tests= addQsTest(b, "op-contract-test", op_contract_test_mod, filters);
     const run_op_contract = b.addRunArtifact(op_contract_tests);
     run_op_contract.has_side_effects = true;
     test_step.dependOn(&run_op_contract.step);
@@ -2742,7 +2740,25 @@ pub fn build(b: *std.Build) void {
     const run_qmlx = b.addRunArtifact(qmlx_unit_tests);
     run_qmlx.has_side_effects = true;
     test_step.dependOn(&run_qmlx.step);
-    b.step("quickmlx-test", "Run quickmlx (host ops, mx.compile, stock kernel routes, custom kernels) headless CPU unit tests").dependOn(&run_qmlx.step);
+    // The tests of the `mlx_*` API and of the MLX layer on top of the core.
+    const qmlx_suite_mod = b.createModule(.{
+        .root_source_file = b.path("packages/quickmlx/test/tests.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "quicksilver", .module = qs_test_mod },
+            .{ .name = "quickmlx", .module = qmlx_test_pkg_mod },
+            .{ .name = "op_contract", .module = op_contract_mod },
+        },
+    });
+    const qmlx_suite_tests = addQsTest(b, "quickmlx-test", qmlx_suite_mod, filters);
+    const run_qmlx_suite = b.addRunArtifact(qmlx_suite_tests);
+    run_qmlx_suite.has_side_effects = true;
+    test_step.dependOn(&run_qmlx_suite.step);
+    const qmlx_step = b.step("quickmlx-test", "Run quickmlx (host ops, mx.compile, stock kernel routes, custom kernels, mlx_* API) headless CPU unit tests");
+    qmlx_step.dependOn(&run_qmlx.step);
+    qmlx_step.dependOn(&run_qmlx_suite.step);
 
     const objc_no_env_step = b.step("objc-no-env-neg-check", "Verify Objective-C poison header refuses direct env reads under shared OBJC_FLAGS");
     if (b.graph.host.result.os.tag == .macos) {
@@ -2875,6 +2891,7 @@ pub fn build(b: *std.Build) void {
     qs_test_step.dependOn(qw_neg_step);
     qs_test_step.dependOn(&run_qllm.step);
     qs_test_step.dependOn(&run_qmlx.step);
+    qs_test_step.dependOn(&run_qmlx_suite.step);
     qs_test_step.dependOn(&run_slice_a.step);
     qs_test_step.dependOn(&run_residency_hold.step);
     qs_test_step.dependOn(zc_step);
@@ -4689,6 +4706,7 @@ pub fn build(b: *std.Build) void {
     });
     qs_test_support_mod.addAnonymousImport("parity_host_dependent.tsv", .{ .root_source_file = b.path("scripts/abi/parity-host-dependent.tsv") });
     op_contract_test_mod.addImport("qs_test_support", qs_test_support_mod);
+    qmlx_suite_mod.addImport("qs_test_support", qs_test_support_mod);
     const qs_test_support_tests = addQsTest(b, "qs-test-support-test", qs_test_support_mod, filters);
     const run_qs_test_support = b.addRunArtifact(qs_test_support_tests);
     const qs_test_support_step = b.step("qs-test-support-test", "Run qs_test_support headless CPU self-tests (PD1/PD2/PD3)");
@@ -5174,6 +5192,7 @@ pub fn build(b: *std.Build) void {
             cpu_tests,
             core_unit_tests,
             qmlx_unit_tests,
+            qmlx_suite_tests,
             c_abi_tests,
             ext_cabi_tests,
         };
