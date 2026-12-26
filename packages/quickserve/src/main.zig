@@ -665,6 +665,10 @@ pub fn main(init: std.process.Init) !void {
             else
                 0.0;
 
+            const startup_tool_calls: []const u8 = switch (template_status) {
+                .available => |tpl| tpl.toolDialect(true).startupLabel(true),
+                .unavailable => qs.tokenizer.ToolDialect.none.startupLabel(false),
+            };
             var diag_sink = qs.diag.LogSink.stderr();
             diag_sink.writeStartupReport(io, .{
                 .engine = engine_lib_path orelse backend_res.selected_engine_name orelse parsed.engine,
@@ -678,6 +682,7 @@ pub fn main(init: std.process.Init) !void {
                 .caps = host.info.caps,
                 .load_s = load_s,
                 .footprint_bytes = fp_after_load.current_bytes,
+                .tool_calls = startup_tool_calls,
                 .engine_says = host.info.startupSlice(),
             });
 

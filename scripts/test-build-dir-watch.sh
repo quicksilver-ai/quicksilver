@@ -46,7 +46,8 @@ for rel in \
   src/host/chat/tools/markup_trim.zig \
   src/host/chat/reasoning/stream_gate.zig \
   src/host/chat/reasoning/think_tags.zig \
-  src/host/chat/reasoning/muse.zig
+  src/host/chat/reasoning/muse.zig \
+  src/host/chat/reasoning/inkling.zig
 do
   mkdir -p "$adapter_root/$(dirname "$rel")"
   printf 'pub const sentinel = true;\n' > "$adapter_root/$rel"

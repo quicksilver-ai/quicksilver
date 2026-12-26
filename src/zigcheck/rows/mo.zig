@@ -10,7 +10,7 @@ pub const rows = [_]Row{
     .{
         .id = "MO-1",
         .added_by = "mlx-order-pin",
-        .scope = &.{ "src/", "packages/quickllm/" },
+        .scope = &.{ "src/", "packages/quickllm/", "packages/qs_test_support/" },
         .owners = &.{
             .{ .path = "src/types.zig" },
             .{ .path = "src/config.zig" },
@@ -82,7 +82,7 @@ pub const rows = [_]Row{
     .{
         .id = "TG-1",
         .added_by = "mlx-tg-owner",
-        .scope = &.{ "src/", "packages/quickllm/" },
+        .scope = &.{ "src/", "packages/quickllm/", "packages/qs_test_support/" },
         .owners = &.{
             .{ .path = "src/ops.zig", .decl = "mlxThreadgroupThreads" },
             .{ .path = "src/ops.zig", .decl = "mlxThreadgroupThreadsWithMax" },

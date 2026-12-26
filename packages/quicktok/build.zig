@@ -16,21 +16,35 @@ pub const OUT_OF_DATE_ADAPTER_MSG = "mlx_serve_text adapter is out of date; run 
 pub const VERIFIED_LOCK_STAMP = ".verified.lock";
 const STAGED_LIB_SUFFIX = ".quickpack/libs/mlx_serve_text";
 
-pub const REQUIRED_ADAPTER_FILES = [_][]const u8{
-    "src/sdk/tokenizer/load.zig",
-    "src/sdk/tokenizer/tokenizer.zig",
-    "src/sdk/tokenizer/nfc.zig",
-    "src/sdk/tokenizer/unicode_cat.zig",
-    "src/sdk/util/log.zig",
-    "src/host/chat/template/template.zig",
-    "src/host/chat/tools/parse.zig",
-    "src/host/chat/tools/schema.zig",
-    "src/host/chat/tools/tool_choice.zig",
-    "src/host/chat/tools/json_infer.zig",
-    "src/host/chat/tools/markup_trim.zig",
-    "src/host/chat/reasoning/stream_gate.zig",
-    "src/host/chat/reasoning/think_tags.zig",
-    "src/host/chat/reasoning/muse.zig",
+pub const AdapterExport = struct {
+    name: []const u8,
+    rel_path: []const u8,
+};
+
+pub const ADAPTER_EXPORTS = [_]AdapterExport{
+    .{ .name = "load", .rel_path = "src/sdk/tokenizer/load.zig" },
+    .{ .name = "tokenizer", .rel_path = "src/sdk/tokenizer/tokenizer.zig" },
+    .{ .name = "nfc", .rel_path = "src/sdk/tokenizer/nfc.zig" },
+    .{ .name = "unicode_cat", .rel_path = "src/sdk/tokenizer/unicode_cat.zig" },
+    .{ .name = "log", .rel_path = "src/sdk/util/log.zig" },
+    .{ .name = "template", .rel_path = "src/host/chat/template/template.zig" },
+    .{ .name = "tools_parse", .rel_path = "src/host/chat/tools/parse.zig" },
+    .{ .name = "tools_schema", .rel_path = "src/host/chat/tools/schema.zig" },
+    .{ .name = "tools_choice", .rel_path = "src/host/chat/tools/tool_choice.zig" },
+    .{ .name = "tools_json_infer", .rel_path = "src/host/chat/tools/json_infer.zig" },
+    .{ .name = "tools_markup_trim", .rel_path = "src/host/chat/tools/markup_trim.zig" },
+    .{ .name = "stream_gate", .rel_path = "src/host/chat/reasoning/stream_gate.zig" },
+    .{ .name = "think_tags", .rel_path = "src/host/chat/reasoning/think_tags.zig" },
+    .{ .name = "muse", .rel_path = "src/host/chat/reasoning/muse.zig" },
+    .{ .name = "inkling", .rel_path = "src/host/chat/reasoning/inkling.zig" },
+};
+
+const ADAPTER_ENTRY_SOURCE = blk: {
+    var src: []const u8 = "";
+    for (ADAPTER_EXPORTS) |exp| {
+        src = src ++ "pub const " ++ exp.name ++ " = @import(\"mlx_serve/" ++ exp.rel_path ++ "\");\n";
+    }
+    break :blk src;
 };
 
 /// Single-owner builder for the `qpk`-materialized `mlx_serve_text` vendor adapter,
@@ -74,7 +88,7 @@ pub fn createMlxServeTextModule(
         }
     };
 
-    const sentinel = std.fs.path.join(b.allocator, &.{ dir_path, REQUIRED_ADAPTER_FILES[0] }) catch {
+    const sentinel = std.fs.path.join(b.allocator, &.{ dir_path, ADAPTER_EXPORTS[0].rel_path }) catch {
         b.graph.poisonCache();
         if (out_err) |e| e.* = MISSING_ADAPTER_MSG;
         return null;
@@ -85,8 +99,8 @@ pub fn createMlxServeTextModule(
         return null;
     }
 
-    for (REQUIRED_ADAPTER_FILES) |rel| {
-        const full = std.fs.path.join(b.allocator, &.{ dir_path, rel }) catch {
+    for (ADAPTER_EXPORTS) |exp| {
+        const full = std.fs.path.join(b.allocator, &.{ dir_path, exp.rel_path }) catch {
             b.graph.poisonCache();
             if (out_err) |e| e.* = OUT_OF_DATE_ADAPTER_MSG;
             return null;
@@ -142,24 +156,7 @@ pub fn createMlxServeTextModule(
         "mlx_serve/src/sdk/util/err_name.zig",
         "// Unused test-only stub for mlx-serve shared.zig.\n",
     );
-    const entry = wf.add(
-        "mlx_serve_text.zig",
-        \\pub const tokenizer = @import("mlx_serve/src/sdk/tokenizer/tokenizer.zig");
-        \\pub const load = @import("mlx_serve/src/sdk/tokenizer/load.zig");
-        \\pub const nfc = @import("mlx_serve/src/sdk/tokenizer/nfc.zig");
-        \\pub const unicode_cat = @import("mlx_serve/src/sdk/tokenizer/unicode_cat.zig");
-        \\pub const log = @import("mlx_serve/src/sdk/util/log.zig");
-        \\pub const template = @import("mlx_serve/src/host/chat/template/template.zig");
-        \\pub const tools_parse = @import("mlx_serve/src/host/chat/tools/parse.zig");
-        \\pub const tools_schema = @import("mlx_serve/src/host/chat/tools/schema.zig");
-        \\pub const tools_choice = @import("mlx_serve/src/host/chat/tools/tool_choice.zig");
-        \\pub const tools_json_infer = @import("mlx_serve/src/host/chat/tools/json_infer.zig");
-        \\pub const tools_markup_trim = @import("mlx_serve/src/host/chat/tools/markup_trim.zig");
-        \\pub const stream_gate = @import("mlx_serve/src/host/chat/reasoning/stream_gate.zig");
-        \\pub const think_tags = @import("mlx_serve/src/host/chat/reasoning/think_tags.zig");
-        \\pub const muse = @import("mlx_serve/src/host/chat/reasoning/muse.zig");
-        \\
-    );
+    const entry = wf.add("mlx_serve_text.zig", ADAPTER_ENTRY_SOURCE);
     return b.createModule(.{
         .root_source_file = entry,
         .target = target,

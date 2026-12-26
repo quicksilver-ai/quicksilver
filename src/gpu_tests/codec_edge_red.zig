@@ -8,8 +8,8 @@
 
 const std = @import("std");
 const qs = @import("quicksilver");
-const test_operands = @import("qs_test_operands");
-const common = @import("common.zig");
+const test_operands = @import("qs_test_support").test_operands;
+const common = @import("qs_test_support").gpu_common;
 const requireNax = common.requireNax;
 const handleMissingDevice = common.handleMissingDevice;
 const fusionBufSlot = common.fusionBufSlot;

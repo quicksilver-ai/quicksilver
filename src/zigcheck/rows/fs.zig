@@ -2755,14 +2755,14 @@ pub const rows = [_]Row{
                 .remover = "none: test-only helper",
             },
             .{
-                .site = .{ .path = "src/test_operands.zig", .decl = "Case.dimsAllow" },
+                .site = .{ .path = "packages/qs_test_support/src/test_operands.zig", .decl = "Case.dimsAllow" },
                 .name = "@TypeOf",
                 .count = 1,
                 .reason = "comptime named-dim reflection over caller anonymous dim struct (non-Io)",
                 .remover = "none: test-only named-dim owner reflection",
             },
             .{
-                .site = .{ .path = "src/test_operands.zig", .decl = "LayoutSpec.fromContract" },
+                .site = .{ .path = "packages/qs_test_support/src/test_operands.zig", .decl = "LayoutSpec.fromContract" },
                 .name = "@TypeOf",
                 .count = 2,
                 .reason = "comptime op_contract ArgType/RouteType reflection (non-Io)",

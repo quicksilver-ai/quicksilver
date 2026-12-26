@@ -9,7 +9,7 @@ pub const rows = [_]Row{
     .{
         .id = "MU-1",
         .added_by = "kg-precompile-b2",
-        .scope = &.{ "src/", "packages/quickllm/" },
+        .scope = &.{ "src/", "packages/quickllm/", "packages/qs_test_support/" },
         .owners = &.{
             .{ .path = "src/metal_units.zig" },
         },
