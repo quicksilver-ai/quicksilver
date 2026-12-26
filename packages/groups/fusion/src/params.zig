@@ -6,6 +6,7 @@
 //! slot switches).
 
 const std = @import("std");
+const qs = @import("quicksilver");
 const c = @import("contract.zig");
 const tree = @import("tree.zig");
 
@@ -17,6 +18,13 @@ pub const ParamFieldLayout = struct {
     cpp_type: []const u8,
     offset: usize,
     size: usize,
+};
+
+pub const FnConstBinding = struct {
+    index: u16,
+    name: []const u8,
+    role: c.OperandRole,
+    cpp_type: []const u8,
 };
 
 pub const BufferBinding = struct {
@@ -153,6 +161,7 @@ pub const RootAbiLayout = struct {
     buffers: []const BufferBinding,
     params_buffer_index: u8,
     has_scalars: bool,
+    fn_consts: []const FnConstBinding,
 
     /// Single owner for whether the generated kernel signature carries a `QS_PARAM` binding.
     /// Zero-scalar graphs elide `QS_PARAM` when at least one buffer argument is present;
@@ -232,8 +241,45 @@ pub fn deriveRootAbiLayoutWithLimit(
             };
         }
 
+        const fc_names: []const []const u8 = if (is_collected) &.{} else root_or_collected.fnConstParams();
+        if (fc_names.len > c.MAX_FN_CONSTANTS) {
+            @compileError(std.fmt.comptimePrint(
+                "Root {s} declares {d} fn_const_params, exceeding FnConstants.capacity ({d})",
+                .{ label, fc_names.len, c.MAX_FN_CONSTANTS },
+            ));
+        }
+        if (fc_names.len > 0 and collected.scalar_count == 0) {
+            @compileError("Root " ++ label ++ " declares fn_const_params without any scalar operands");
+        }
+        var fcs: [fc_names.len]FnConstBinding = undefined;
+        for (fc_names, 0..) |fc_name, fi| {
+            for (fc_names[0..fi]) |prev| {
+                if (std.mem.eql(u8, prev, fc_name)) {
+                    @compileError("Root " ++ label ++ " has duplicate fn_const_params field: " ++ fc_name);
+                }
+            }
+            var found: ?ParamFieldLayout = null;
+            for (fields[0..collected.scalar_count]) |pf| {
+                if (std.mem.eql(u8, pf.name, fc_name)) {
+                    found = pf;
+                    break;
+                }
+            }
+            const pf = found orelse @compileError("Root " ++ label ++ " fn_const_params field not in Params: " ++ fc_name);
+            if (pf.role != .scalar_u32 and pf.role != .scalar_i32) {
+                @compileError("Root " ++ label ++ " fn_const_params only supports scalar_u32/scalar_i32, not " ++ @tagName(pf.role) ++ ": " ++ fc_name);
+            }
+            fcs[fi] = .{
+                .index = @intCast(fi),
+                .name = pf.name,
+                .role = pf.role,
+                .cpp_type = pf.cpp_type,
+            };
+        }
+
         const final_fields = fields;
         const final_bufs = bufs;
+        const final_fcs = fcs;
         return .{
             .params_size = @sizeOf(P),
             .params_align = @alignOf(P),
@@ -241,8 +287,165 @@ pub fn deriveRootAbiLayoutWithLimit(
             .buffers = &final_bufs,
             .params_buffer_index = @intCast(collected.buffer_count),
             .has_scalars = collected.scalar_count > 0,
+            .fn_consts = &final_fcs,
         };
     }
+}
+
+/// Returns true iff `root` opts `field_name` into Metal `[[function_constant]]` specialization.
+pub fn hasFnConst(comptime root: tree.Root, comptime field_name: []const u8) bool {
+    return comptime blk: {
+        const abi = deriveRootAbiLayout(root, .metal);
+        for (abi.fn_consts) |entry| {
+            if (std.mem.eql(u8, entry.name, field_name)) break :blk true;
+        }
+        break :blk false;
+    };
+}
+
+/// Comptime lookup of the generated `[[function_constant(index)]]` slot for `field_name`.
+/// Fails compilation if `root` does not declare `field_name` in `fn_const_params`.
+pub fn fnConstSlot(comptime root: tree.Root, comptime field_name: []const u8) u16 {
+    return comptime blk: {
+        const abi = deriveRootAbiLayout(root, .metal);
+        for (abi.fn_consts) |entry| {
+            if (std.mem.eql(u8, entry.name, field_name)) break :blk entry.index;
+        }
+        @compileError("Root '" ++ root.id() ++ "' declares no function-constant parameter named '" ++ field_name ++ "'");
+    };
+}
+
+/// Comptime-checked helper that populates `fc` at the generated slot index for `field_name`,
+/// enforcing an exact `u32`/`i32` type match against the graph's scalar `OperandRole`.
+pub fn putFnConst(
+    comptime root: tree.Root,
+    comptime field_name: []const u8,
+    fc: *c.FnConstants,
+    value: anytype,
+) c.Error!void {
+    const binding = comptime blk: {
+        const abi = deriveRootAbiLayout(root, .metal);
+        for (abi.fn_consts) |entry| {
+            if (std.mem.eql(u8, entry.name, field_name)) break :blk entry;
+        }
+        @compileError("Root '" ++ root.id() ++ "' declares no function-constant parameter named '" ++ field_name ++ "'");
+    };
+    switch (comptime binding.role) {
+        .scalar_u32 => {
+            const v: u32 = value;
+            return fc.putUint32(binding.index, v);
+        },
+        .scalar_i32 => {
+            const v: i32 = value;
+            return fc.putInt32(binding.index, v);
+        },
+        else => unreachable,
+    }
+}
+
+/// Comptime lookup of the generated `Params` buffer binding slot index for `root`.
+pub fn paramsSlot(comptime root: tree.Root) u32 {
+    return comptime blk: {
+        const abi = deriveRootAbiLayout(root, .metal);
+        if (!abi.hasParamsBinding()) {
+            @compileError("Root '" ++ root.id() ++ "' has no scalar Params binding");
+        }
+        break :blk abi.params_buffer_index;
+    };
+}
+
+fn paramFieldOffset(comptime abi: RootAbiLayout, comptime field_name: []const u8) usize {
+    return comptime blk: {
+        for (abi.param_fields) |f| {
+            if (std.mem.eql(u8, f.name, field_name)) break :blk f.offset;
+        }
+        @compileError("Root ABI has no param field named '" ++ field_name ++ "'");
+    };
+}
+
+/// Host consistency check enforced in all build modes (including ReleaseFast): verifies that
+/// every function constant bound in `fc` matches a declared `fn_const_params` slot of `root`,
+/// matches its scalar kind (`u32`/`i32`), and equals the corresponding field in `host_params`.
+///
+/// Refuses with `Error.FnConstParamMismatch` if a token count (e.g. `M`) or any other
+/// runtime-varying field was accidentally promoted to a function constant and a request
+/// arrives with a different value than the load-time constant.
+pub fn verifyFnConstsMatchParams(
+    comptime root: tree.Root,
+    fc: *const c.FnConstants,
+    host_params: HostParamsType(root),
+) c.Error!void {
+    const entries = fc.slice();
+    if (entries.len == 0) return;
+
+    const abi = comptime deriveRootAbiLayout(root, .metal);
+    const bytes = std.mem.asBytes(&host_params);
+    for (entries) |entry| {
+        var matched = false;
+        inline for (abi.fn_consts) |binding| {
+            if (entry.index == binding.index) {
+                matched = true;
+                const off = comptime paramFieldOffset(abi, binding.name);
+                const param_bits = std.mem.readInt(u32, bytes[off..][0..4], .little);
+                switch (comptime binding.role) {
+                    .scalar_u32 => {
+                        if (entry.kind != .uint32 or entry.value != param_bits) {
+                            return c.Error.FnConstParamMismatch;
+                        }
+                    },
+                    .scalar_i32 => {
+                        if (entry.kind != .int32 or entry.value != param_bits) {
+                            return c.Error.FnConstParamMismatch;
+                        }
+                    },
+                    else => @compileError("fn_const_params only supports scalar_u32 and scalar_i32"),
+                }
+            }
+        }
+        if (!matched) return c.Error.FnConstParamMismatch;
+    }
+}
+
+/// Host bind entry point for a `quickgroup-fusion` pipeline that may carry specialized Metal
+/// function constants. Always verifies (in both debug and release builds) that every constant
+/// baked into `pso` equals the corresponding field of `host_params` before binding `pso` and
+/// writing `host_params` to `paramsSlot(root)`.
+pub fn bindSpecialized(
+    comptime root: tree.Root,
+    enc: *qs.Encoder,
+    ticket: anytype,
+    pso: qs.Pipeline,
+    host_params: *const HostParamsType(root),
+) c.Error!void {
+    if (pso.has_fn_consts or pso.fn_consts != null) {
+        const pfc = pso.fn_consts orelse return c.Error.FnConstParamMismatch;
+        try verifyFnConstsMatchParams(root, pfc, host_params.*);
+        try enc.bindSpecializedPipeline(ticket, pso, pfc);
+    } else {
+        try enc.bindPipeline(ticket, pso);
+    }
+    try enc.setValue(HostParamsType(root), host_params, comptime paramsSlot(root));
+}
+
+/// Request-path entry point for specialized `quickgroup-fusion` kernels: looks up a pipeline
+/// that MUST already have been compiled at model load (`PipelineCache.requireBundleFc`, never
+/// compiles; returns `Error.PipelineNotPrepared` on miss), verifies both `fc` and the pipeline's
+/// compiled constants against `host_params` (`Error.FnConstParamMismatch` on any mismatch, in
+/// all build modes), binds the pipeline, and sets the `Params` buffer.
+pub fn requireAndBindSpecialized(
+    comptime root: tree.Root,
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    ticket: anytype,
+    bundle: qs.KernelBundle,
+    fc: *const c.FnConstants,
+    host_params: *const HostParamsType(root),
+) c.Error!qs.Pipeline {
+    const pso = try cache.requireBundleFc(dev, bundle, fc);
+    try verifyFnConstsMatchParams(root, fc, host_params.*);
+    try bindSpecialized(root, enc, ticket, pso, host_params);
+    return pso;
 }
 
 /// Collect deduplicated buffers (allowing shared read-only `buffer_ro` inputs across siblings)
@@ -324,4 +527,73 @@ pub fn horizontalGridX(comptime h: tree.Horizontal, total_elems: u32, bdx: u32) 
     if (total_elems == 0 or bdx == 0) return 0;
     const unit_tgs: u32 = (total_elems - 1) / bdx + 1;
     return total_unit_span * unit_tgs;
+}
+
+test "params: fnConstSlot, hasFnConst, and putFnConst resolve named slots and enforce types" {
+    const graphs = @import("graphs.zig");
+    const base_root = graphs.graph_smoke_map_scaled.single;
+    const fc_root = comptime base_root.withFnConstParams(&.{"total_elems"});
+
+    try std.testing.expect(!hasFnConst(base_root, "total_elems"));
+    try std.testing.expect(hasFnConst(fc_root, "total_elems"));
+    try std.testing.expect(!hasFnConst(fc_root, "scale"));
+    try std.testing.expectEqual(@as(u16, 0), fnConstSlot(fc_root, "total_elems"));
+
+    const abi = comptime deriveRootAbiLayout(fc_root, .metal);
+    try std.testing.expectEqual(@as(usize, 1), abi.fn_consts.len);
+    try std.testing.expectEqualStrings("total_elems", abi.fn_consts[0].name);
+    try std.testing.expectEqual(c.OperandRole.scalar_u32, abi.fn_consts[0].role);
+
+    var fc: c.FnConstants = .{};
+    try putFnConst(fc_root, "total_elems", &fc, @as(u32, 2048));
+    try std.testing.expectEqual(@as(usize, 1), fc.slice().len);
+    try std.testing.expectEqual(@as(u16, 0), fc.slice()[0].index);
+    try std.testing.expectEqual(@as(u32, 2048), fc.slice()[0].value);
+}
+
+test "params: putFnConst refuses duplicate slot and full FnConstants set" {
+    const graphs = @import("graphs.zig");
+    const fc_root = comptime graphs.graph_smoke_map_scaled.single.withFnConstParams(&.{"total_elems"});
+
+    var dup: c.FnConstants = .{};
+    try putFnConst(fc_root, "total_elems", &dup, @as(u32, 512));
+    try std.testing.expectError(c.Error.PipelineCompileFailed, putFnConst(fc_root, "total_elems", &dup, @as(u32, 1024)));
+
+    var full: c.FnConstants = .{};
+    for (1..c.MAX_FN_CONSTANTS + 1) |i| {
+        try full.putUint32(@intCast(i), @intCast(i));
+    }
+    try std.testing.expectError(c.Error.PipelineCompileFailed, putFnConst(fc_root, "total_elems", &full, @as(u32, 256)));
+}
+
+test "params: verifyFnConstsMatchParams refuses mismatched runtime M, wrong kind, and unknown slot" {
+    const graphs = @import("graphs.zig");
+    // Simulate a graph where a token/element count (total_elems) is promoted to a function constant
+    // at load time with M=64.
+    const fc_root = comptime graphs.graph_smoke_map_scaled.single.withFnConstParams(&.{"total_elems"});
+    const P = HostParamsType(fc_root);
+
+    var fc_m64: c.FnConstants = .{};
+    try putFnConst(fc_root, "total_elems", &fc_m64, @as(u32, 64));
+
+    // Matching request M=64 passes (regardless of runtime scale).
+    const req_m64: P = .{ .total_elems = 64, .scale = 1.5 };
+    try verifyFnConstsMatchParams(fc_root, &fc_m64, req_m64);
+
+    // Request with a different M=128 MUST be refused instead of silently running on M=64.
+    const req_m128: P = .{ .total_elems = 128, .scale = 1.5 };
+    try std.testing.expectError(c.Error.FnConstParamMismatch, verifyFnConstsMatchParams(fc_root, &fc_m64, req_m128));
+
+    // Unspecialized fallback (FnConstants.none) accepts any runtime M.
+    try verifyFnConstsMatchParams(fc_root, &.none, req_m64);
+    try verifyFnConstsMatchParams(fc_root, &.none, req_m128);
+
+    // Wrong scalar kind (int32 on a scalar_u32 slot) and undeclared slot index are refused.
+    var fc_wrong_kind: c.FnConstants = .{};
+    try fc_wrong_kind.putInt32(0, 64);
+    try std.testing.expectError(c.Error.FnConstParamMismatch, verifyFnConstsMatchParams(fc_root, &fc_wrong_kind, req_m64));
+
+    var fc_unknown_slot: c.FnConstants = .{};
+    try fc_unknown_slot.putUint32(7, 64);
+    try std.testing.expectError(c.Error.FnConstParamMismatch, verifyFnConstsMatchParams(fc_root, &fc_unknown_slot, req_m64));
 }
