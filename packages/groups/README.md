@@ -73,8 +73,9 @@ const std = @import("std");
 const llm = @import("quickgroup_llm");
 
 pub fn main() void {
-    // The complete Metal source of one kernel file, with its headers included.
-    std.debug.print("{d} bytes of Metal source, with these kernels:\n", .{llm.CORE_MSL.len});
+    // The complete Metal source of one static kernel unit, with its headers included,
+    // plus the core kernel entrypoint names exported by this group.
+    std.debug.print("{d} bytes of Metal source, with these core kernels:\n", .{llm.ARGMAX_PARTIALS_MSL.len});
     for (llm.CORE_ENTRIES) |name| std.debug.print("{s}\n", .{name});
 }
 ```
@@ -82,13 +83,13 @@ pub fn main() void {
 It prints the size, which changes with the version, and then the names:
 
 ```text
-121246 bytes of Metal source, with these kernels:
-qs_llm_greedy_argmax_bf16
-qs_llm_greedy_argmax_f32
-qs_llm_gdn_step_bf16
-qs_llm_combine_bf16
-qs_llm_paged_kv_append_bf16
-qs_llm_kv_cow_copy_bf16
+102483 bytes of Metal source, with these core kernels:
+qs_fus__llm_greedy_argmax_bf16
+qs_fus__llm_greedy_argmax_f32
+qs_fus__llm_gdn_step_bf16
+qs_fus__llm_combine_bf16
+qs_fus__llm_paged_kv_append_bf16
+qs_fus__llm_kv_cow_copy_bf16
 ```
 
 ## The groups

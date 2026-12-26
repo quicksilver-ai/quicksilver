@@ -2184,9 +2184,8 @@ test "gpu: #1369 stock scatter_add_axis (f32, bf16, i32) + scatter* + masked_sca
 }
 
 // ============================================================================
-// #667 quickgroup-elem Slice 4b: 9 kernels in qs_elem_index_sort_quant.qk.hpp
-// (qs_bitonic_{init,local_block,step_global,extract}, qs_quantize_affine_f32,
-//  qs_dequantize_affine_{bf16,f16}) and the random ops
+// #667 quickgroup-elem Slice 4b: legacy bitonic sort + affine quant/dequant
+// ops (migrated onto stock/KGDAG kernels) and the random ops
 // ============================================================================
 
 fn elemSlice4bEvalAndReadF16(arr: qs.mlx.mlx_array, n: usize) ![]const f16 {

@@ -2,7 +2,7 @@
 //! Single-owner Zig launch ABI leaf for `quickgroup-llm` (`#519` KA-1 / D1).
 //!
 //! Owns all 12 parameter `extern struct`s and the shared `TG_WIDTH` (256) constant for
-//! `qs_llm_core.qk.hpp`, `qs_llm_argmax_partials.qk.hpp`, and `qs_llm_transcendental.qk.hpp`.
+//! `llm_core.qkh.hpp`, `qs_llm_argmax_partials.qk.hpp`, and `llm_transcendental_core.qkh.hpp`.
 
 const kernel_abi = @import("quickgroup_common_header").kernel_abi;
 const op_contract = @import("op_contract");
