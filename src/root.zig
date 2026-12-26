@@ -67,7 +67,6 @@ pub const custom_kernel = @import("custom_kernel.zig");
 pub const verify_readonly = @import("verify_readonly.zig");
 pub const ops = @import("ops.zig");
 pub const kv = @import("kv/root.zig");
-pub const llm = @import("llm.zig");
 pub const llm_ref = @import("llm_ref.zig");
 pub const mlx_nax_gemm = @import("mlx_nax_gemm.zig");
 pub const mlx_nax_qmm = @import("mlx_nax_qmm.zig");

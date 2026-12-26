@@ -405,7 +405,7 @@ pub const computed_allow = [_]Allow{
         .remover = "none: backend vtable single-source SLOT_MAP reflection",
     },
     .{
-        .site = .{ .path = "src/llm.zig", .decl = "Step.groupedLinear" },
+        .site = .{ .path = "packages/quickllm/src/llm.zig", .decl = "Step.groupedLinear" },
         .name = "@field",
         .count = 2,
         .reason = "comptime tensor bank field slicing",

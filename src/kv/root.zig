@@ -6,19 +6,11 @@
 //! lives in standalone `packages/quickcache`.
 
 const quickcache = @import("quickcache");
-pub const pool = @import("pool.zig");
 pub const kernels = @import("kernels.zig");
 
 pub const restore_point = quickcache.restore_point;
 pub const ledger = quickcache.ledger;
 pub const recurrent_slot = quickcache.recurrent_slot;
-
-pub const KvPool = pool.KvPool;
-pub const KvPoolConfig = pool.KvPoolConfig;
-pub const KvLease = pool.KvLease;
-pub const CaptureShape = pool.CaptureShape;
-pub const RopeAppendConfig = pool.RopeAppendConfig;
-pub const PagedAttentionConfig = pool.PagedAttentionConfig;
 
 pub const StateKinds = quickcache.StateKinds;
 pub const RecurrentCheckpoint = quickcache.RecurrentCheckpoint;

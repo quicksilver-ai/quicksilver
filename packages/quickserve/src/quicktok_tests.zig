@@ -2209,7 +2209,7 @@ fn collectToolChatSse(gpa: Allocator, sse_body: []const u8) !CollectedToolSse {
             continue;
         }
         data_chunks += 1;
-        const parsed = try std.json.parseFromSlice(std.json.Value, gpa, payload, .{});
+        const parsed = try qt.json.parseFromSlice(std.json.Value, gpa, payload, .{});
         defer parsed.deinit();
         if (parsed.value.object.get("error")) |ev| {
             if (ev == .object) {

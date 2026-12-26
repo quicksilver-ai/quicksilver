@@ -206,6 +206,7 @@ pub const GemvCore = struct {
     operand_constraints: c.OperandConstraints,
     smem_bytes: u32,
     metal_std: c.MetalStd,
+    fn_const_params: []const []const u8,
     consumed_slots: GemvConsumedSlots,
     cpu_ref: CpuRefFn,
     impls: c.BackendImpls,
@@ -229,6 +230,7 @@ pub const GemvCore = struct {
             .operand_constraints = operand_constraints,
             .smem_bytes = 0,
             .metal_std = .metal3_2,
+            .fn_const_params = &.{},
             .consumed_slots = GemvConsumedSlots.standard,
             .cpu_ref = cpu_ref,
             .impls = impls,
@@ -257,6 +259,7 @@ pub const GemvCore = struct {
             .operand_constraints = operand_constraints,
             .smem_bytes = smem_bytes,
             .metal_std = metal_std,
+            .fn_const_params = &.{},
             .consumed_slots = consumed_slots,
             .cpu_ref = cpu_ref,
             .impls = impls,
@@ -286,6 +289,7 @@ pub const GemvCore = struct {
             .operand_constraints = operand_constraints,
             .smem_bytes = 0,
             .metal_std = metal_std,
+            .fn_const_params = &.{},
             .consumed_slots = consumed_slots,
             .cpu_ref = cpu_ref,
             .impls = impls,
@@ -294,6 +298,12 @@ pub const GemvCore = struct {
             .slots = gemv_slots,
             .slot_contracts = gemv_slot_contracts,
         };
+    }
+
+    pub fn withFnConstParams(self: GemvCore, fields: []const []const u8) GemvCore {
+        var copy = self;
+        copy.fn_const_params = fields;
+        return copy;
     }
 };
 
@@ -337,6 +347,7 @@ pub const MapCore = struct {
     smem_decls: []const c.SmemArrayDecl,
     metal_attrs: c.MetalAttrProfile,
     metal_std: c.MetalStd,
+    fn_const_params: []const []const u8,
     consumed_slots: MapConsumedSlots,
     cpu_ref: CpuRefFn,
     impls: c.BackendImpls,
@@ -362,6 +373,7 @@ pub const MapCore = struct {
             .smem_decls = &.{},
             .metal_attrs = .full,
             .metal_std = .metal3_2,
+            .fn_const_params = &.{},
             .consumed_slots = MapConsumedSlots.standard,
             .cpu_ref = cpu_ref,
             .impls = impls,
@@ -390,6 +402,7 @@ pub const MapCore = struct {
             .smem_decls = &.{},
             .metal_attrs = .minimal,
             .metal_std = .metal3_2,
+            .fn_const_params = &.{},
             .consumed_slots = MapConsumedSlots.standard,
             .cpu_ref = cpu_ref,
             .impls = impls,
@@ -419,6 +432,7 @@ pub const MapCore = struct {
             .smem_decls = smem_decls,
             .metal_attrs = metal_attrs,
             .metal_std = .metal3_2,
+            .fn_const_params = &.{},
             .consumed_slots = MapConsumedSlots.standard,
             .cpu_ref = cpu_ref,
             .impls = impls,
@@ -449,6 +463,8 @@ pub const MapCore = struct {
             .smem_decls = smem_decls,
             .metal_attrs = metal_attrs,
             .metal_std = .metal4_0,
+            .fn_const_params = &.{},
+            .consumed_slots = MapConsumedSlots.standard,
             .cpu_ref = cpu_ref,
             .impls = impls,
             .index_slots = MapIndexSlots.none,
@@ -482,6 +498,7 @@ pub const MapCore = struct {
             .smem_decls = smem_decls,
             .metal_attrs = metal_attrs,
             .metal_std = metal_std,
+            .fn_const_params = &.{},
             .consumed_slots = consumed_slots,
             .cpu_ref = cpu_ref,
             .impls = impls,
@@ -490,6 +507,12 @@ pub const MapCore = struct {
             .slots = map_slots,
             .slot_contracts = map_slot_contracts,
         };
+    }
+
+    pub fn withFnConstParams(self: MapCore, fields: []const []const u8) MapCore {
+        var copy = self;
+        copy.fn_const_params = fields;
+        return copy;
     }
 };
 
@@ -506,10 +529,17 @@ pub const RopeCore = struct {
     id: []const u8,
     contract: c.NodeContract,
     operand_constraints: c.OperandConstraints,
+    fn_const_params: []const []const u8,
     cpu_ref: CpuRefFn,
     impls: c.BackendImpls,
     slots: RopeSlots,
     slot_contracts: RopeSlotContracts,
+
+    pub fn withFnConstParams(self: RopeCore, fields: []const []const u8) RopeCore {
+        var copy = self;
+        copy.fn_const_params = fields;
+        return copy;
+    }
 };
 
 /// Named slots on a 2D tile Matmul core (NAX MPP `matmul2d`, zero positional swapping, zero defaults).
@@ -524,6 +554,7 @@ pub const MatmulCore = struct {
     /// (e.g. W8A16 consuming `int8` weights with `bfloat16` activations). When `null`,
     /// `.weight` must output `core_tp.out` or `core_tp.in`.
     weight_value_type: ?c.ValueType,
+    fn_const_params: []const []const u8,
     consumed_slots: GemvConsumedSlots,
     cpu_ref: CpuRefFn,
     impls: c.BackendImpls,
@@ -549,6 +580,7 @@ pub const MatmulCore = struct {
             .operand_constraints = operand_constraints,
             .tile_config = tile_config,
             .weight_value_type = weight_value_type,
+            .fn_const_params = &.{},
             .consumed_slots = GemvConsumedSlots.standard,
             .cpu_ref = cpu_ref,
             .impls = impls,
@@ -577,6 +609,7 @@ pub const MatmulCore = struct {
             .operand_constraints = operand_constraints,
             .tile_config = tile_config,
             .weight_value_type = weight_value_type,
+            .fn_const_params = &.{},
             .consumed_slots = consumed_slots,
             .cpu_ref = cpu_ref,
             .impls = impls,
@@ -607,6 +640,7 @@ pub const MatmulCore = struct {
             .operand_constraints = operand_constraints,
             .tile_config = tile_config,
             .weight_value_type = weight_value_type,
+            .fn_const_params = &.{},
             .consumed_slots = consumed_slots,
             .cpu_ref = cpu_ref,
             .impls = impls,
@@ -615,6 +649,12 @@ pub const MatmulCore = struct {
             .slots = matmul_slots,
             .slot_contracts = matmul_slot_contracts,
         };
+    }
+
+    pub fn withFnConstParams(self: MatmulCore, fields: []const []const u8) MatmulCore {
+        var copy = self;
+        copy.fn_const_params = fields;
+        return copy;
     }
 };
 
@@ -658,6 +698,21 @@ pub const Root = union(enum) {
         return switch (self) {
             .matmul => |core| core.weight_value_type,
             .gemv, .map, .rope => null,
+        };
+    }
+
+    pub fn fnConstParams(self: Root) []const []const u8 {
+        return switch (self) {
+            inline else => |core| core.fn_const_params,
+        };
+    }
+
+    pub fn withFnConstParams(self: Root, fields: []const []const u8) Root {
+        return switch (self) {
+            .gemv => |core| .{ .gemv = core.withFnConstParams(fields) },
+            .map => |core| .{ .map = core.withFnConstParams(fields) },
+            .rope => |core| .{ .rope = core.withFnConstParams(fields) },
+            .matmul => |core| .{ .matmul = core.withFnConstParams(fields) },
         };
     }
 };
@@ -1085,6 +1140,13 @@ pub const Graph = union(enum) {
             .single => 1,
             .two_stage => 2,
             .horizontal => 1,
+        };
+    }
+
+    pub fn withFnConstParams(self: Graph, fields: []const []const u8) Graph {
+        return switch (self) {
+            .single => |r| .{ .single = r.withFnConstParams(fields) },
+            .two_stage, .horizontal => @compileError("withFnConstParams is only supported on single-root graphs"),
         };
     }
 };
@@ -1878,6 +1940,7 @@ const ValidateVisitor = struct {
     edge_count: usize,
     pair_stack: [MAX_CHAIN_DEPTH]c.TypePair,
     seen_scalars: [MAX_GRAPH_TRACKED_ITEMS][]const u8,
+    seen_scalar_roles: [MAX_GRAPH_TRACKED_ITEMS]c.OperandRole,
     scalar_count: usize,
     seen_buffers: [MAX_GRAPH_TRACKED_ITEMS][]const u8,
     buffer_name_count: usize,
@@ -1941,6 +2004,7 @@ const ValidateVisitor = struct {
                     };
                 }
                 self.seen_scalars[self.scalar_count] = op.name;
+                self.seen_scalar_roles[self.scalar_count] = role;
                 self.scalar_count += 1;
             } else if (role.isBuffer()) {
                 for (self.seen_buffers[0..self.buffer_name_count]) |prev| {
@@ -2249,6 +2313,7 @@ fn validateRoot(
         .edge_count = 0,
         .pair_stack = undefined,
         .seen_scalars = undefined,
+        .seen_scalar_roles = undefined,
         .scalar_count = 0,
         .seen_buffers = undefined,
         .buffer_name_count = 0,
@@ -2323,6 +2388,53 @@ fn validateRoot(
                 .slot = .root_core,
                 .rule = .rule2_granularity_and_tile,
                 .reason = "invalid MatmulTileConfig (bm/bn/fg/nsg/sg_b/split_k or CAP > 64)",
+            } };
+        }
+    }
+
+    const fc_names = root.fnConstParams();
+    if (fc_names.len > c.MAX_FN_CONSTANTS) {
+        return .{ .err = .{
+            .parent = root.id(),
+            .child = root.id(),
+            .slot = .root_core,
+            .rule = .rule5_operands_and_bindings,
+            .reason = "fn_const_params exceeds FnConstants.capacity",
+        } };
+    }
+    for (fc_names, 0..) |fc_name, fi| {
+        for (fc_names[0..fi]) |prev| {
+            if (std.mem.eql(u8, prev, fc_name)) {
+                return .{ .err = .{
+                    .parent = root.id(),
+                    .child = root.id(),
+                    .slot = .root_core,
+                    .rule = .rule5_operands_and_bindings,
+                    .reason = "duplicate field name in fn_const_params",
+                } };
+            }
+        }
+        var matched_role: ?c.OperandRole = null;
+        for (v.seen_scalars[0..v.scalar_count], v.seen_scalar_roles[0..v.scalar_count]) |sname, srole| {
+            if (std.mem.eql(u8, sname, fc_name)) {
+                matched_role = srole;
+                break;
+            }
+        }
+        const role = matched_role orelse return .{ .err = .{
+            .parent = root.id(),
+            .child = root.id(),
+            .slot = .root_core,
+            .rule = .rule5_operands_and_bindings,
+            .reason = "fn_const_params field is not a scalar operand of this graph",
+        } };
+        if (role != .scalar_u32 and role != .scalar_i32) {
+            return .{ .err = .{
+                .parent = root.id(),
+                .child = root.id(),
+                .slot = .root_core,
+                .rule = .rule5_operands_and_bindings,
+                .reason = "fn_const_params only supports scalar_u32 and scalar_i32 operands",
             } };
         }
     }
@@ -2858,6 +2970,39 @@ test "tree: ValueType.vec, generalized tee_store, and index_map slots validate p
     };
     m_vec.slots.store = &bad_vec_buf;
     switch (validateGraph(.{ .single = .{ .map = m_vec } }, .fast_lossless, .metal)) {
+        .ok => return error.ExpectedFailure,
+        .err => |e| try std.testing.expectEqual(RuleId.rule5_operands_and_bindings, e.rule),
+    }
+}
+
+test "tree: fn_const_params validation accepts u32/i32 scalars and refuses unknown, duplicate, f32, or overflow" {
+    const graphs = @import("graphs.zig");
+    const base_scaled = graphs.graph_smoke_map_scaled.single; // scalars: total_elems (u32), scale (f32)
+
+    // 1. Valid u32 scalar opt-in passes.
+    try std.testing.expect(validateGraph(.{ .single = base_scaled.withFnConstParams(&.{"total_elems"}) }, .fast_lossless, .metal) == .ok);
+
+    // 2. Unknown field name fails closed.
+    switch (validateGraph(.{ .single = base_scaled.withFnConstParams(&.{"no_such_param"}) }, .fast_lossless, .metal)) {
+        .ok => return error.ExpectedFailure,
+        .err => |e| try std.testing.expectEqual(RuleId.rule5_operands_and_bindings, e.rule),
+    }
+
+    // 3. Duplicate field name fails closed.
+    switch (validateGraph(.{ .single = base_scaled.withFnConstParams(&.{ "total_elems", "total_elems" }) }, .fast_lossless, .metal)) {
+        .ok => return error.ExpectedFailure,
+        .err => |e| try std.testing.expectEqual(RuleId.rule5_operands_and_bindings, e.rule),
+    }
+
+    // 4. scalar_f32 field fails closed (Metal FnConstants supports bool/i32/u32 only).
+    switch (validateGraph(.{ .single = base_scaled.withFnConstParams(&.{"scale"}) }, .fast_lossless, .metal)) {
+        .ok => return error.ExpectedFailure,
+        .err => |e| try std.testing.expectEqual(RuleId.rule5_operands_and_bindings, e.rule),
+    }
+
+    // 5. Exceeding FnConstants.capacity fails closed.
+    const too_many: [c.MAX_FN_CONSTANTS + 1][]const u8 = @splat("total_elems");
+    switch (validateGraph(.{ .single = base_scaled.withFnConstParams(&too_many) }, .fast_lossless, .metal)) {
         .ok => return error.ExpectedFailure,
         .err => |e| try std.testing.expectEqual(RuleId.rule5_operands_and_bindings, e.rule),
     }

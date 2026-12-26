@@ -39,7 +39,7 @@ fn arg(comptime role: op_contract.OperandRole, comptime dt: ext.DType, comptime 
 
 fn bind(comptime Elems: type, ctx: *root.Context, enc: *ext.Encoder, k: Kernel, v: op_contract.Validated(Route, Elems)) ext.Error!Bound(Elems) {
     const pso = try ctx.pipelines.getOrCompileStaticFc(ctx.dev, .msl, metal_units.get(k.unit).source, k.name, .mlx_stock, k.fc);
-    try enc.bindPipeline(v.ticket(), pso);
+    try enc.bindSpecializedPipeline(v.ticket(), pso, k.fc);
     return .{ .v = v, .max_total_threads = pso.maxTotalThreadsPerThreadgroup() };
 }
 
