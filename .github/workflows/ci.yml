@@ -79,7 +79,7 @@ jobs:
             --head "${{ github.event.pull_request.head.sha }}" \
             --ref "${{ github.ref }}" \
             --repo-name "${{ github.repository }}" \
-            --check-schedule \
+            --check-tested \
             --mac-ci "${{ vars.MAC_CI }}" \
             --github-output "$GITHUB_OUTPUT"
 
@@ -685,7 +685,7 @@ jobs:
 
   quicktok:
     needs: [ci-plan]
-    if: ${{ github.event_name != 'pull_request' && needs.ci-plan.outputs.run_builds == 'true' }}
+    if: ${{ (github.event_name != 'pull_request' || needs.ci-plan.outputs.linux_set == 'complete') && needs.ci-plan.outputs.run_builds == 'true' }}
     uses: ./.github/workflows/quicktok.yml
     with:
       mac: ${{ needs.ci-plan.outputs.run_macos == 'true' }}
@@ -1106,6 +1106,7 @@ jobs:
           RES_PLAN: ${{ needs.ci-plan.result }}
           RUN_BUILDS: ${{ needs.ci-plan.outputs.run_builds }}
           ALREADY_TESTED: ${{ needs.ci-plan.outputs.already_tested }}
+          LINUX_SET: ${{ needs.ci-plan.outputs.linux_set }}
           RUN_LINUX_QPK: ${{ needs.ci-plan.outputs.run_linux_quickpack }}
           RUN_LINUX_FSOPEN: ${{ needs.ci-plan.outputs.run_linux_fsopen }}
           RUN_LINUX_TSAN: ${{ needs.ci-plan.outputs.run_linux_tsan }}
@@ -1132,8 +1133,8 @@ jobs:
             echo "::error::Invalid ci-plan already_tested flag (${ALREADY_TESTED:-missing})"
             failed=1
           fi
-          if [ "$ALREADY_TESTED" = "true" ] && { [ "$EVENT_NAME" != "schedule" ] || [ "$REF" != "refs/heads/main" ] || [ "$RUN_BUILDS" != "false" ]; }; then
-            echo "::error::already_tested=true is only valid for a scheduled run on main with run_builds=false (event=${EVENT_NAME}, ref=${REF:-missing}, run_builds=${RUN_BUILDS:-missing})"
+          if [ "$ALREADY_TESTED" = "true" ] && { { [ "$EVENT_NAME" != "schedule" ] && [ "$EVENT_NAME" != "push" ]; } || [ "$REF" != "refs/heads/main" ] || [ "$RUN_BUILDS" != "false" ]; }; then
+            echo "::error::already_tested=true is only valid for a scheduled run on main or a push to it, with run_builds=false (event=${EVENT_NAME}, ref=${REF:-missing}, run_builds=${RUN_BUILDS:-missing})"
             failed=1
           fi
           if [ "$EVENT_NAME" != "pull_request" ] && [ "$RUN_BUILDS" != "true" ] && [ "$ALREADY_TESTED" != "true" ]; then
@@ -1189,7 +1190,7 @@ jobs:
           WANT_QUICKTOK="$RUN_BUILDS"
           WANT_FAST_GATE=skipped
           if [ "$EVENT_NAME" = "pull_request" ]; then
-            WANT_QUICKTOK=false
+            [ "$LINUX_SET" = "complete" ] || WANT_QUICKTOK=false
             WANT_FAST_GATE=success
             if [ "$RUN_E_CHECKS" != "true" ] && [ "$RUN_E_CHECKS" != "false" ]; then
               echo "::error::Invalid pr-fast-gate run_e_checks flag (${RUN_E_CHECKS:-missing})"
@@ -1211,7 +1212,7 @@ jobs:
   # Says whether a pull request had its whole Linux set. Only a pull request into batch/** may have less, while nobody has asked for its merge
   # with the label full-linux. Then the name of this check says so, and the check does not fail.
   full-linux-set:
-    name: ${{ (needs.ci-plan.outputs.linux_set == 'quick' || needs.ci-plan.outputs.linux_set == 'draft') && 'Full Linux set not run yet' || 'Full Linux set' }}
+    name: ${{ (needs.ci-plan.outputs.linux_set == 'quick' || needs.ci-plan.outputs.linux_set == 'draft') && 'Full Linux set not run yet' || github.base_ref == 'main' && 'Full Linux set for main' || 'Full Linux set' }}
     needs: [ci-plan, fsopen-linux, mg1-selftests]
     if: ${{ always() }}
     timeout-minutes: 5
