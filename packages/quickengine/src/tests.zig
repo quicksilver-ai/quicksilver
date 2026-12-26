@@ -3557,6 +3557,8 @@ test "quickengine (#1668): Request.tool_gate forces opener at token 0 and after 
         try std.testing.expect(ToolGateSpecModel.g_draft_calls.load(.acquire) >= 2);
         // Rewind placed KV at prompt(2) + verify-committed(token0 + 11 = 2) = 4; `think_end` (4) is fed next.
         try std.testing.expectEqual(@as(u32, 4), ToolGateSpecModel.g_last_rewind_kv_len.load(.acquire));
+        // Both accepted drafts up to think_end (11 and 4) plus post-opener accepted drafts are counted.
+        try std.testing.expect(sink.stats.accepted >= 2);
     }
 
     // 4. max_tokens shorter than opener: emits exactly opener[0..max_tokens] and finishes with .length.
@@ -3582,11 +3584,11 @@ test "quickengine (#1668): Request.tool_gate forces opener at token 0 and after 
         try std.testing.expectEqual(@as(u32, 0), ToolGateSpecModel.g_draft_calls.load(.acquire));
     }
 
-    // 5. Client stop/cancel during opener forcing stops immediately without emitting remaining opener tokens.
+    // 5. Real `rt.cancel(id)` during opener forcing stops immediately without emitting remaining opener tokens.
     {
         ToolGateSpecModel.g_draft_calls.store(0, .release);
         ToolGateSpecModel.g_emit_think_end_on_step.store(99, .release);
-        var sink = CollectedReq{ .stop_after_tokens = 1 };
+        var sink = CollectedReq{ .gate_callback = true };
         const tg: abi.ToolGate = .{
             .opener = abi.span(u32, &ToolGateSpecModel.opener_toks),
             .names = .{},
@@ -3598,7 +3600,13 @@ test "quickengine (#1668): Request.tool_gate forces opener at token 0 and after 
             .sampling = .{ .temperature = 0 },
             .tool_gate = &tg,
         }, sink.sink()).isOk());
+        while (!sink.gate_hit.load(.acquire)) {
+            std.Thread.yield() catch {};
+        }
+        rt.cancel(109);
+        sink.gate_release.store(true, .release);
         sink.waitFinished();
+        try std.testing.expectEqual(abi.Reason.cancelled, sink.reason);
         try std.testing.expectEqual(@as(usize, 1), sink.n_tokens);
         try std.testing.expectEqual(@as(u32, 5), sink.tokens[0]);
         try std.testing.expectEqual(@as(u32, 0), ToolGateSpecModel.g_draft_calls.load(.acquire));

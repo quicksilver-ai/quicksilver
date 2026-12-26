@@ -438,24 +438,6 @@ const ChatSseEmitter = struct {
     }
 };
 
-fn writeChatSseErrorEvent(
-    bw: *std.http.BodyWriter,
-    message: []const u8,
-    err_type: []const u8,
-    code: []const u8,
-) !void {
-    const w = &bw.writer;
-    try w.writeAll("data: {\"error\":{\"message\":");
-    try std.json.Stringify.encodeJsonString(message, .{}, w);
-    try w.writeAll(",\"type\":");
-    try std.json.Stringify.encodeJsonString(err_type, .{}, w);
-    try w.writeAll(",\"code\":");
-    try std.json.Stringify.encodeJsonString(code, .{}, w);
-    try w.writeAll("}}\n\n");
-    try bw.writer.flush();
-    try bw.flush();
-}
-
 fn forcedToolSatisfied(forced: tokenizer.ForcedTool, calls_opt: ?[]const tokenizer.ParsedToolCall) bool {
     const calls = calls_opt orelse return false;
     if (calls.len == 0) return false;
@@ -473,14 +455,15 @@ const HeldToolDelta = struct {
 
 /// Tool-aware SSE emitter used strictly when `chat_req.has_tools == true`.
 /// Streams `reasoning_content` incrementally with zero delay and forwards safe content prefixes
-/// immediately while holding back potential tool-call markup via `streamShouldBufferForTools`.
-/// Re-checks `streamShouldBufferForTools` on every delta so non-tool prose containing `<` or `[`
+/// immediately while holding back potential tool-call markup via incremental `ToolScan.holds`
+/// (O(n) total scan). Re-evaluates on every delta so non-tool prose containing `<` or `[`
 /// (e.g. `a < b`) flushes immediately with its original logprobs once it diverges from every
 /// tool-call opener instead of holding until end-of-stream.
 const ToolChatSseEmitter = struct {
     base: ChatSseEmitter,
     pending: std.ArrayList(u8) = .empty,
     held: std.ArrayList(HeldToolDelta) = .empty,
+    scan: tokenizer.ToolScan = .{},
     holding: bool = false,
 
     pub fn flushHeldAsContent(self: *@This()) !void {
@@ -489,6 +472,7 @@ const ToolChatSseEmitter = struct {
         }
         self.held.clearRetainingCapacity();
         self.pending.clearRetainingCapacity();
+        self.scan.reset();
         self.holding = false;
     }
 
@@ -513,7 +497,7 @@ const ToolChatSseEmitter = struct {
         const copy = try self.base.arena.dupe(u8, content_text);
         try self.pending.appendSlice(self.base.arena, copy);
         try self.held.append(self.base.arena, .{ .text = copy, .logprob = logprob, .offset = offset });
-        if (tokenizer.streamShouldBufferForTools(self.pending.items)) {
+        if (self.scan.holds(self.pending.items)) {
             self.holding = true;
         } else {
             try self.flushHeldAsContent();
@@ -758,14 +742,22 @@ pub fn handleChatCompletions(
             });
             return;
         }
-        const opener_ids = tok.encodeAlloc(arena, opener_text, tokenizer.CHAT_ENCODE_OPTS) catch {
-            openai.respondError(req, arena, .{
-                .status = .bad_request,
-                .message = "active chat template has no known tool-call opener that could be tokenized to enforce 'tool_choice'; tool_choice=\"auto\" works",
-                .err_type = "invalid_request_error",
-                .param = "tool_choice",
-                .code = "unsupported_capability",
-            });
+        const opener_ids = tok.encodeAlloc(arena, opener_text, tokenizer.CHAT_ENCODE_OPTS) catch |err| {
+            if (err == error.OutOfMemory) {
+                openai.respondError(req, arena, .{
+                    .status = .internal_server_error,
+                    .message = "out of memory tokenizing forced tool opener",
+                    .err_type = "server_error",
+                });
+            } else {
+                openai.respondError(req, arena, .{
+                    .status = .bad_request,
+                    .message = "active chat template has no known tool-call opener that could be tokenized to enforce 'tool_choice'; tool_choice=\"auto\" works",
+                    .err_type = "invalid_request_error",
+                    .param = "tool_choice",
+                    .code = "unsupported_capability",
+                });
+            }
             return;
         };
         if (opener_ids.len == 0) {
@@ -871,7 +863,13 @@ pub fn handleChatCompletions(
             var tool_emitter: ToolChatSseEmitter = .{ .base = base_emitter };
             summary = openai.drainStream(arena, &gen, tok, chat_req.sampling.stops, 0, think_split, &tool_emitter) catch return;
             final_finish_reason = summary.finish_reason;
-            const calls_opt: ?[]tokenizer.ParsedToolCall = if (tool_emitter.pending.items.len > 0 and tokenizer.shouldParseToolCalls(summary.finish_details))
+
+            // Preserve engine failure or cancellation before inspecting tool calls.
+            const engine_aborted = std.mem.eql(u8, summary.finish_reason, "error") or
+                std.mem.eql(u8, summary.finish_reason, "cancelled");
+            const calls_opt: ?[]tokenizer.ParsedToolCall = if (!engine_aborted and
+                tool_emitter.pending.items.len > 0 and
+                tokenizer.shouldParseToolCalls(summary.finish_details))
                 tokenizer.parseToolCallsFromContentAlloc(
                     arena,
                     tool_emitter.pending.items,
@@ -881,27 +879,22 @@ pub fn handleChatCompletions(
             else
                 null;
 
-            if (chat_req.forced_tool) |ft| {
-                if (!std.mem.eql(u8, summary.finish_reason, "length") and !forcedToolSatisfied(ft, calls_opt)) {
-                    writeChatSseErrorEvent(
-                        &bw,
-                        "model did not produce the required tool call for 'tool_choice'",
-                        "server_error",
-                        "tool_choice_unfulfilled",
-                    ) catch {
-                        gen.finish = .disconnected;
+            if (!engine_aborted) {
+                if (chat_req.forced_tool) |ft| {
+                    if (!std.mem.eql(u8, summary.finish_reason, "length") and !forcedToolSatisfied(ft, calls_opt)) {
+                        // Follow quickserve's single stream-failure contract (README):
+                        // emit final chunk with `finish_reason: "error"` and close connection without [DONE].
+                        gen.finish = .failed;
+                        writeChatSseChunk(arena, &bw, tok, chat_id, created, chat_req.model, null, null, null, null, chat_req.top_logprobs, "error") catch {
+                            gen.finish = .disconnected;
+                            return;
+                        };
+                        bw.end() catch {
+                            gen.finish = .disconnected;
+                            return;
+                        };
                         return;
-                    };
-                    bw.writer.writeAll("data: [DONE]\n\n") catch {
-                        gen.finish = .disconnected;
-                        return;
-                    };
-                    bw.end() catch {
-                        gen.finish = .disconnected;
-                        return;
-                    };
-                    stream_completed = true;
-                    return;
+                    }
                 }
             }
 
@@ -922,7 +915,7 @@ pub fn handleChatCompletions(
                     };
                 }
                 final_finish_reason = tokenizer.toolCallFinishReason(summary.finish_reason);
-            } else if (tool_emitter.held.items.len > 0) {
+            } else if (!engine_aborted and tool_emitter.held.items.len > 0) {
                 tool_emitter.flushHeldAsContent() catch {
                     gen.finish = .disconnected;
                     return;
@@ -980,7 +973,8 @@ pub fn handleChatCompletions(
         null;
 
     if (chat_req.forced_tool) |ft| {
-        if (!std.mem.eql(u8, collected.finish_reason, "length") and !forcedToolSatisfied(ft, parsed_tool_calls)) {
+        const is_normal_stop = std.mem.eql(u8, collected.finish_reason, "stop");
+        if (is_normal_stop and !forcedToolSatisfied(ft, parsed_tool_calls)) {
             openai.respondError(req, arena, .{
                 .status = .internal_server_error,
                 .message = "model did not produce the required tool call for 'tool_choice'",

@@ -249,6 +249,7 @@ pub const Tokenizer = union(enum) {
 pub const ToolChoice = qt.ToolChoice;
 pub const ParsedToolCall = qt.ParsedToolCall;
 pub const ForcedTool = qt.ForcedTool;
+pub const ToolScan = qt.ToolScan;
 pub const freeParsedToolCalls = qt.freeParsedToolCalls;
 pub const parseToolCallsFromContentAlloc = qt.parseToolCallsFromContentAlloc;
 pub const visibleToolPreamble = qt.visibleToolPreamble;

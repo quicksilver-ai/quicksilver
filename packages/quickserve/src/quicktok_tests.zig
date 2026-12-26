@@ -2575,9 +2575,37 @@ test "quickserve+quicktok (#1668): structured tool_calls (non-stream + SSE parit
         try std.testing.expectEqualStrings("hello", sse_none.content);
         try std.testing.expectEqual(sse_nt.data_chunks, sse_none.data_chunks);
 
-        // 6. [hold-forever] + held logprobs: with tools active, prose containing `<` (`a < b + c`)
-        //    must release hold once it diverges from every tool-call tag and keep streaming in
-        //    multiple chunks while preserving every token's logprob!
+        // 6. [fast-path-test] + [hold-forever] + held logprobs + EOF held flush:
+        //    (a) With tools OMITTED (`!has_tools`), a streamed `<tool_call>...` reply MUST pass
+        //        straight through as plain content with zero tool_calls and zero holdback (deleting
+        //        the `!chat_req.has_tools` branch immediately fails this assertion!).
+        const raw_tc_ids = try qt_tok.encodeAlloc(
+            gpa,
+            "</think>\n<tool_call>{\"name\":\"get_weather\",\"arguments\":{\"city\":\"Paris\"}}</tool_call>",
+            .{ .add_special_tokens = false, .encode_special_tokens = false },
+        );
+        defer gpa.free(raw_tc_ids);
+        const raw_tc_batches = try singleTokenBatchesAlloc(gpa, raw_tc_ids);
+        defer gpa.free(raw_tc_batches);
+        st.emit_batches = raw_tc_batches;
+
+        var r_s_notools_tc = try postJson(gpa, io, port, "/v1/chat/completions",
+            \\{"model":"qwen4-test","stream":true,"messages":[{"role":"user","content":"hi"}]}
+        );
+        defer r_s_notools_tc.deinit(gpa);
+        try std.testing.expectEqual(@as(u16, 200), r_s_notools_tc.status);
+        var sse_nt_tc = try collectToolChatSse(gpa, r_s_notools_tc.body);
+        defer sse_nt_tc.deinit(gpa);
+        try std.testing.expect(sse_nt_tc.saw_done);
+        try std.testing.expectEqualStrings("stop", sse_nt_tc.finish_reason);
+        try std.testing.expectEqual(@as(usize, 0), sse_nt_tc.tool_call_chunks);
+        try std.testing.expect(std.mem.indexOf(u8, sse_nt_tc.content, "<tool_call>") != null);
+        // Every content token after `</think>\n` streams as its own SSE chunk (no holdback).
+        try std.testing.expectEqual(raw_tc_ids.len - 2, sse_nt_tc.content_chunks);
+
+        //    (b) With tools OMITTED, `"a < b + c"` streams 1 content chunk per token (`9` chunks).
+        //        With tools ACTIVE + `logprobs: true`, `"a < b + c"` releases hold once it diverges
+        //        from every tool-call tag, keeps streaming in multiple chunks, and keeps all logprobs!
         const lt_ids = try qt_tok.encodeAlloc(
             gpa,
             "</think>\na < b + c",
@@ -2587,6 +2615,15 @@ test "quickserve+quicktok (#1668): structured tool_calls (non-stream + SSE parit
         const lt_batches = try singleTokenBatchesAlloc(gpa, lt_ids);
         defer gpa.free(lt_batches);
         st.emit_batches = lt_batches;
+
+        var r_s_lt_nt = try postJson(gpa, io, port, "/v1/chat/completions",
+            \\{"model":"qwen4-test","stream":true,"messages":[{"role":"user","content":"hi"}]}
+        );
+        defer r_s_lt_nt.deinit(gpa);
+        var sse_lt_nt = try collectToolChatSse(gpa, r_s_lt_nt.body);
+        defer sse_lt_nt.deinit(gpa);
+        try std.testing.expectEqualStrings("a < b + c", sse_lt_nt.content);
+        try std.testing.expectEqual(@as(usize, 9), sse_lt_nt.content_chunks);
 
         const body_s_lt_tools = try std.fmt.allocPrint(
             gpa,
@@ -2600,24 +2637,30 @@ test "quickserve+quicktok (#1668): structured tool_calls (non-stream + SSE parit
         var sse_lt = try collectToolChatSse(gpa, r_s_lt.body);
         defer sse_lt.deinit(gpa);
         try std.testing.expectEqualStrings("a < b + c", sse_lt.content);
-        // Must stream in multiple chunks (not held into 1 chunk at EOF) and preserve all logprobs.
         try std.testing.expect(sse_lt.content_chunks >= 5);
         try std.testing.expectEqual(lt_ids.len, sse_lt.logprob_count);
 
-        // Compare against tools-active plain prose without `<` (same chunk count as no-tools fast path).
-        st.emit_batches = prose_batches;
-        const body_s_tools_plain = try std.fmt.allocPrint(
+        //    (c) EOF flush of held trailing `<` with tools + logprobs preserves content and logprobs.
+        const eof_lt_ids = try qt_tok.encodeAlloc(
             gpa,
-            "{{\"model\":\"qwen4-test\",\"stream\":true,\"messages\":[{{\"role\":\"user\",\"content\":\"hi\"}}],\"tools\":{s}}}",
-            .{weather_tools},
+            "</think>\nend <",
+            .{ .add_special_tokens = false, .encode_special_tokens = false },
         );
-        defer gpa.free(body_s_tools_plain);
-        var r_s_tp = try postJson(gpa, io, port, "/v1/chat/completions", body_s_tools_plain);
-        defer r_s_tp.deinit(gpa);
-        var sse_tp = try collectToolChatSse(gpa, r_s_tp.body);
-        defer sse_tp.deinit(gpa);
-        try std.testing.expectEqualStrings("hello", sse_tp.content);
-        try std.testing.expectEqual(sse_nt.data_chunks, sse_tp.data_chunks);
+        defer gpa.free(eof_lt_ids);
+        const eof_lt_batches = try singleTokenBatchesAlloc(gpa, eof_lt_ids);
+        defer gpa.free(eof_lt_batches);
+        st.emit_batches = eof_lt_batches;
+
+        var r_s_eof_lt = try postJson(gpa, io, port, "/v1/chat/completions", body_s_lt_tools);
+        defer r_s_eof_lt.deinit(gpa);
+        try std.testing.expectEqual(@as(u16, 200), r_s_eof_lt.status);
+        var sse_eof_lt = try collectToolChatSse(gpa, r_s_eof_lt.body);
+        defer sse_eof_lt.deinit(gpa);
+        try std.testing.expect(sse_eof_lt.saw_done);
+        try std.testing.expectEqualStrings("stop", sse_eof_lt.finish_reason);
+        try std.testing.expectEqual(@as(usize, 0), sse_eof_lt.tool_call_chunks);
+        try std.testing.expectEqualStrings("end <", sse_eof_lt.content);
+        try std.testing.expectEqual(eof_lt_ids.len, sse_eof_lt.logprob_count);
     }
 }
 
@@ -2829,8 +2872,10 @@ test "quickserve+quicktok (#1668): tool_choice required and named function fail-
 
         // Enforced-path post-parse verification:
         // - If model replies with prose (no tool call) or wrong function name under `finish_reason="stop"`,
-        //   non-streaming returns 500 `tool_choice_unfulfilled` and streaming emits an SSE error event (never 200 "stop").
-        // - If `finish_reason="length"` (max_tokens cutoff), "length" is preserved.
+        //   non-streaming returns 500 `tool_choice_unfulfilled` and streaming follows quickserve's
+        //   single stream-failure contract: final chunk with `finish_reason="error"` and closed
+        //   connection (no `data: [DONE]`, never `finish_reason="stop"`).
+        // - If `finish_reason="length"` (max_tokens cutoff), `"length"` is preserved in both paths.
         const prose_only_ids = try qt_tok.encodeAlloc(
             gpa,
             "</think>\nJust prose, no call.",
@@ -2857,11 +2902,10 @@ test "quickserve+quicktok (#1668): tool_choice required and named function fail-
         defer r_unful_s.deinit(gpa);
         var sse_unful = try collectToolChatSse(gpa, r_unful_s.body);
         defer sse_unful.deinit(gpa);
-        try std.testing.expect(sse_unful.saw_done);
-        try std.testing.expectEqualStrings("tool_choice_unfulfilled", sse_unful.error_code);
-        try std.testing.expectEqualStrings("", sse_unful.finish_reason);
+        try std.testing.expect(!sse_unful.saw_done);
+        try std.testing.expectEqualStrings("error", sse_unful.finish_reason);
 
-        // Wrong function name for named choice -> 500 `tool_choice_unfulfilled`.
+        // Wrong function name for named choice -> 500 (non-stream) and `finish_reason="error"` without [DONE] (stream).
         const wrong_call_ids = try qt_tok.encodeAlloc(
             gpa,
             "</think>\n<tool_call>\n<function=get_time>\n</function>\n</tool_call>",
@@ -2876,13 +2920,33 @@ test "quickserve+quicktok (#1668): tool_choice required and named function fail-
         try std.testing.expectEqual(@as(u16, 500), r_wrong_fn.status);
         try std.testing.expect(std.mem.indexOf(u8, r_wrong_fn.body, "tool_choice_unfulfilled") != null);
 
-        // Token-limit cutoff (`finish_reason = .length`) preserves `"length"` without turning into 500.
+        const body_named_s = try std.fmt.allocPrint(
+            gpa,
+            "{{\"model\":\"qwen4-test\",\"stream\":true,\"messages\":[{{\"role\":\"user\",\"content\":\"weather\"}}],\"tools\":{s},\"tool_choice\":{{\"type\":\"function\",\"function\":{{\"name\":\"get_weather\"}}}}}}",
+            .{two_tools},
+        );
+        defer gpa.free(body_named_s);
+        var r_wrong_fn_s = try postJson(gpa, io, port, "/v1/chat/completions", body_named_s);
+        defer r_wrong_fn_s.deinit(gpa);
+        var sse_wrong = try collectToolChatSse(gpa, r_wrong_fn_s.body);
+        defer sse_wrong.deinit(gpa);
+        try std.testing.expect(!sse_wrong.saw_done);
+        try std.testing.expectEqualStrings("error", sse_wrong.finish_reason);
+
+        // Token-limit cutoff (`finish_reason = .length`) preserves `"length"` in both non-streaming & streaming.
         st.emit_batches = prose_only_batches;
         st.finish_reason = .length;
         var r_len_ok = try postJson(gpa, io, port, "/v1/chat/completions", body_req_two);
         defer r_len_ok.deinit(gpa);
         try std.testing.expectEqual(@as(u16, 200), r_len_ok.status);
         try std.testing.expect(std.mem.indexOf(u8, r_len_ok.body, "\"finish_reason\":\"length\"") != null);
+
+        var r_len_s = try postJson(gpa, io, port, "/v1/chat/completions", body_req_two_s);
+        defer r_len_s.deinit(gpa);
+        var sse_len = try collectToolChatSse(gpa, r_len_s.body);
+        defer sse_len.deinit(gpa);
+        try std.testing.expect(sse_len.saw_done);
+        try std.testing.expectEqualStrings("length", sse_len.finish_reason);
         st.finish_reason = .stop;
         st.emit_batches = call_batches;
     }

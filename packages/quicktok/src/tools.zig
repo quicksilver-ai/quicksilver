@@ -10,6 +10,7 @@ const Allocator = std.mem.Allocator;
 
 pub const ParsedToolCall = mlx_serve_text.tools_parse.ParsedToolCall;
 pub const ForcedTool = mlx_serve_text.tools_choice.ForcedTool;
+pub const ToolScan = mlx_serve_text.stream_gate.ToolScan;
 
 pub fn freeParsedToolCalls(allocator: Allocator, calls: []ParsedToolCall) void {
     for (calls) |tc| {

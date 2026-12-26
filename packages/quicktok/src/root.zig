@@ -75,6 +75,7 @@ pub const checkJsonNestingDepth = normalize.checkJsonNestingDepth;
 pub const ToolChoice = normalize.ToolChoice;
 pub const ParsedToolCall = tools.ParsedToolCall;
 pub const ForcedTool = tools.ForcedTool;
+pub const ToolScan = tools.ToolScan;
 pub const freeParsedToolCalls = tools.freeParsedToolCalls;
 pub const parseToolCallsFromContentAlloc = tools.parseToolCallsFromContentAlloc;
 pub const visibleToolPreamble = tools.visibleToolPreamble;

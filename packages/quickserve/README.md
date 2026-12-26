@@ -160,7 +160,7 @@ When a request fails, the body contains an `error` object with a message:
 | 405 | The route does not accept this HTTP method. |
 | 413 | The body is larger than `--max-body-bytes`, by default 4 MiB. |
 | 429 | The queue of the engine is full. Send the request again later. |
-| 500 | The engine failed. |
+| 500 | The engine failed, or a forced `tool_choice` was not fulfilled (`tool_choice_unfulfilled`). |
 | 501 | The weight pack has no chat template. Pass `--chat-template <file>` or use `/v1/completions`. |
 | 503 | The server is stopping, or more than `--max-connections` clients are connected, by default 32. |
 
