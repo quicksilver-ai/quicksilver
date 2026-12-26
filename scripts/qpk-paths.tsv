@@ -17,6 +17,7 @@ metal_files	packages/qsyaml
 metal_files	packages/quickcache
 metal_files	packages/quickdevice
 metal_files	packages/quickformats
+metal_files	packages/quickmlx
 metal_files	packages/quickterm
 metal_files	scripts/build_graph_audit.zig
 metal_files	scripts/ci/fetch-pinned.sh
@@ -40,6 +41,7 @@ cuda_files	packages/qsyaml
 cuda_files	packages/quickcache
 cuda_files	packages/quickdevice
 cuda_files	packages/quickformats
+cuda_files	packages/quickmlx
 cuda_files	packages/quickterm
 cuda_files	scripts/build_graph_audit.zig
 cuda_files	scripts/ci/fetch-pinned.sh
@@ -63,6 +65,7 @@ rdna4_files	packages/qsyaml
 rdna4_files	packages/quickcache
 rdna4_files	packages/quickdevice
 rdna4_files	packages/quickformats
+rdna4_files	packages/quickmlx
 rdna4_files	packages/quickterm
 rdna4_files	scripts/build_graph_audit.zig
 rdna4_files	scripts/ci/fetch-pinned.sh
@@ -86,6 +89,7 @@ hip_files	packages/qsyaml
 hip_files	packages/quickcache
 hip_files	packages/quickdevice
 hip_files	packages/quickformats
+hip_files	packages/quickmlx
 hip_files	packages/quickterm
 hip_files	scripts/build_graph_audit.zig
 hip_files	scripts/ci/fetch-pinned.sh
