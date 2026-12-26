@@ -63,4 +63,4 @@ All of them are in [src/dispatch.zig](src/dispatch.zig).
 
 Run `zig build quickgroup-nax-int8-test -Dprecompile-metal=false` in the repository root. It needs no GPU. `zig build gpu-test -Dprecompile-metal=false` runs the kernels if the GPU has NAX.
 
-It needs [fusion](../fusion/README.md) and the Quicksilver runtime. `qs.llm.Step.linear` and tests use it.
+It needs [fusion](../fusion/README.md) and the Quicksilver runtime. `quickllm.llm.Step.linear` and tests use it.

@@ -2,8 +2,7 @@
 
 //! Private KV-cache GPU kernel contracts and dispatchers (`#225` Lane A).
 //!
-//! NOT publicly re-exported by `src/kv/root.zig` or `src/root.zig`: only `KvPool` (`src/kv/pool.zig`)
-//! calls into this module so every KV GPU dispatch binds buffers exclusively through an active
+//! Only `KvPool` (`packages/quickllm/src/kv_pool.zig`) calls into this module, so every KV GPU dispatch binds buffers exclusively through an active
 //! `quickcache.Ledger` lease owned by `llm.Step`.
 
 const std = @import("std");

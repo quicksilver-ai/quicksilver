@@ -41,7 +41,7 @@ None. `INDEX_SORT_QUANT_ENTRIES` in `packages/groups/elem/root.zig` lists the tw
 
 ## Dispatch
 
-- Zig: `dispatchGroupedMetal` in `src/ext/llm.zig`. `groupedRoute` picks the kernel from the weight format. `qs.llm.Step.groupedLinear` and `ext.llm.dispatchGrouped` lead there.
+- Zig: `dispatchGroupedMetal` in `src/ext/llm.zig`. `groupedRoute` picks the kernel from the weight format. `quickllm.llm.Step.groupedLinear` and `ext.llm.dispatchGrouped` lead there.
 - Values the runtime always sets: `has_rhs_idx = 1`, `group_size = 64`, `bits = 4`, `lhs_is_u32 = 0`, `rhs_is_u32 = 0`. `has_lhs_idx` is 2 for a 2-D `x` and 0 for a 3-D `x`.
 - Grid: `.{ p.M, (p.N + 7) / 8, 1 }` threadgroups of `.{ 64, 1, 1 }` threads. With `M == 0` or `N == 0` nothing is launched.
 - Threads: one threadgroup computes 8 output columns of one row. 8 threads share a column: each adds up every eighth `k`, and three `simd_shuffle_xor` steps (4, 2, 1) join the 8 partial sums.
