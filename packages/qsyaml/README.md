@@ -8,6 +8,23 @@ Use it for configuration files that people edit by hand. It never guesses a type
 
 Do not use it for arbitrary YAML files. It refuses anchors, aliases, tags, merge keys and files with more than one document. It has no C interface. Programs in other languages can use the [`qsyaml-to-json`](#convert-yaml-to-json) command.
 
+## Install with qpk
+
+This package needs [qsgate](../qsgate/README.md). Add them too, in this order. Run this in a [`qpk` project](../quickpack/README.md#example):
+
+```sh
+qpk add --kind lib github:quicksilver-ai/quicksilver//packages/qsgate
+qpk add --kind lib github:quicksilver-ai/quicksilver//packages/qsyaml
+```
+
+Then use the installed folder in your `build.zig.zon`:
+
+```zig
+.qsyaml = .{ .path = ".quickpack/libs/qsyaml" },
+```
+
+The [package overview](../README.md#install-a-package-with-qpk) shows the rest.
+
 ## Example
 
 Add the package to `build.zig.zon`, then import its module in `build.zig`. The [package overview](../README.md) shows both files in full.

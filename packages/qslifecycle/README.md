@@ -8,6 +8,22 @@ Use it when you give out handles, for example through a C interface, and a calle
 
 Do not use it when one owner holds a plain pointer for the whole life of the object. A pointer is simpler.
 
+## Install with qpk
+
+Run this in a [`qpk` project](../quickpack/README.md#example):
+
+```sh
+qpk add --kind lib github:quicksilver-ai/quicksilver//packages/qslifecycle
+```
+
+Then use the installed folder in your `build.zig.zon`:
+
+```zig
+.qslifecycle = .{ .path = ".quickpack/libs/qslifecycle" },
+```
+
+The [package overview](../README.md#install-a-package-with-qpk) shows the rest.
+
 ## Example
 
 Add the package to `build.zig.zon`, then import its module in `build.zig`. The [package overview](../README.md) shows both files in full.

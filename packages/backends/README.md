@@ -19,6 +19,10 @@ You usually need no backend package. The runtime already contains all four backe
 
 A backend package is the same code as a separate shared library, called a *plugin*. Use a plugin to give a program a newer or changed backend without building the program again. `qpk` projects use plugins, so that each project can choose its version.
 
+## Install with qpk
+
+In a [`qpk` project](../quickpack/README.md#example), run `qpk add backend:metal`, then `qpk install`. The [quickmetal README](quickmetal/README.md#install-with-qpk) explains the steps. `qpk` also accepts `backend:cuda`, but not HIP or HSA.
+
 ## Example
 
 This program loads the plugins that it finds and then tries to open the GPU with each backend. Make `build.zig.zon` and `build.zig` as the [package overview](../README.md#use-a-package-that-has-no-buildzigzon) shows. Write `quicksilver` in place of `quickformats`, in both places. Keep `precompile-metal = false`: a program then compiles its kernels when it first uses them.

@@ -318,6 +318,7 @@ zig build quickdevice-lib -Doptimize=ReleaseFast # Build libquickdevice and zig-
 
 - [EPIC.md](EPIC.md) is the roadmap. [ENGINE-WORKFLOWS.md](ENGINE-WORKFLOWS.md) explains the two ways to bring an engine.
 - [QWEN4-PORT.md](QWEN4-PORT.md) covers the Qwen4 plugin and its Metal fallback scope.
-- [KERNEL-GROUPS.md](KERNEL-GROUPS.md) covers the kernel groups and generated fusion kernels.
+- [KERNEL-GROUPS.md](KERNEL-GROUPS.md) covers the kernel groups, fusion graphs and KGDAG, their implementation.
+- [RECIPES.md](../packages/quickserve/RECIPES.md) is the guide to serving recipes.
 - [ENVIRONMENT.md](ENVIRONMENT.md) is the environment variable table.
 - [DESIGN.md](DESIGN.md) is the original design of 2026-12-14 and its reasons. It does not describe main today.

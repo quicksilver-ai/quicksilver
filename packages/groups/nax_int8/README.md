@@ -10,6 +10,10 @@ Most programs do not need it: the operations of the runtime already multiply by 
 
 To calculate in BF16, see [nax_bf16](../nax_bf16/README.md).
 
+## Install with qpk
+
+`qpk` cannot install this package yet: its `quickpack.yaml` asks for versions of other packages, and none are published ([#1784](https://github.com/quicksilver-ai/quicksilver/issues/1784)). Use a copy of the repository. The [kernel groups page](../README.md) shows how to run a kernel.
+
 ## Example
 
 This program asks which kernel fits a weight format. It needs no GPU. Make `build.zig.zon` and `build.zig` as the [package overview](../../README.md#use-a-package-that-has-no-buildzigzon) shows. Write `quickgroup_nax_int8` in place of `quickformats`, in both places.

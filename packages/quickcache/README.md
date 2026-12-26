@@ -8,6 +8,23 @@ Use it when you write your own scheduler or model engine and several requests sh
 
 The ledger and the prefix cache never touch the cache data. They work with page numbers, token numbers and lengths. Your program owns the buffers and copies the data. quickcache has no C interface.
 
+## Install with qpk
+
+This package needs [qslifecycle](../qslifecycle/README.md). Add them too, in this order. Run this in a [`qpk` project](../quickpack/README.md#example):
+
+```sh
+qpk add --kind lib github:quicksilver-ai/quicksilver//packages/qslifecycle
+qpk add --kind lib github:quicksilver-ai/quicksilver//packages/quickcache
+```
+
+Then use the installed folder in your `build.zig.zon`:
+
+```zig
+.quickcache = .{ .path = ".quickpack/libs/quickcache" },
+```
+
+The [package overview](../README.md#install-a-package-with-qpk) shows the rest.
+
 ## Example
 
 Add the package to `build.zig.zon`, then import its module in `build.zig`. The [package overview](../README.md#use-a-package-from-your-project) shows both files in full.

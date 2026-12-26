@@ -10,6 +10,23 @@ Use the weight part when you map a weight file into memory and want to tell the 
 
 It has no C interface.
 
+## Install with qpk
+
+This package needs [fsopen](../fsopen/README.md). Add them too, in this order. Run this in a [`qpk` project](../quickpack/README.md#example):
+
+```sh
+qpk add --kind lib github:quicksilver-ai/quicksilver//packages/fsopen
+qpk add --kind lib github:quicksilver-ai/quicksilver//packages/quickstream
+```
+
+Then use the installed folder in your `build.zig.zon`:
+
+```zig
+.quickstream = .{ .path = ".quickpack/libs/quickstream" },
+```
+
+The [package overview](../README.md#install-a-package-with-qpk) shows the rest.
+
 ## Example
 
 Add the package to `build.zig.zon`, then import its module in `build.zig`. The [package overview](../README.md#use-a-package-from-your-project) shows both files in full.

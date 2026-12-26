@@ -20,6 +20,10 @@ Use a group directly in these cases:
 - You add a kernel to Quicksilver.
 - You want a combination of steps in one kernel that the runtime does not offer. Your program can import three groups for this: [fusion](fusion/README.md), [nax_bf16](nax_bf16/README.md) and [nax_int8](nax_int8/README.md).
 
+## Install with qpk
+
+`qpk` cannot install the kernel groups yet, because no versions of them are published ([#1784](https://github.com/quicksilver-ai/quicksilver/issues/1784)). Use a copy of the repository, as the next section shows.
+
 ## Run a kernel through the runtime
 
 This program adds two rows of numbers on the GPU. `step.add` runs a kernel of the group [ops](ops/README.md). It needs a Mac with Apple silicon.

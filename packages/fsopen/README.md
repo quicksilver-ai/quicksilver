@@ -8,6 +8,22 @@ Use it when your program reads paths that someone else controls, such as a path 
 
 It works on macOS and Linux. For a program that only reads its own files, the Zig standard library is enough.
 
+## Install with qpk
+
+Run this in a [`qpk` project](../quickpack/README.md#example):
+
+```sh
+qpk add --kind lib github:quicksilver-ai/quicksilver//packages/fsopen
+```
+
+Then use the installed folder in your `build.zig.zon`:
+
+```zig
+.fsopen = .{ .path = ".quickpack/libs/fsopen" },
+```
+
+The [package overview](../README.md#install-a-package-with-qpk) shows the rest.
+
 ## Example
 
 Add the package to `build.zig.zon`, then import its module in `build.zig`. The [package overview](../README.md) shows both files in full.
