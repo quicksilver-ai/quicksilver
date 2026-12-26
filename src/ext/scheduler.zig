@@ -7,7 +7,7 @@
 //! `Job` is the submitted unit of work. The LLM code uses `llm.Step`. It must have a `scratch: *Arena`
 //! field and the methods `hasHold`, `submitAndTakeForScheduler`, `checkWaitOwner` and `wait`.
 //!
-//! Safety invariants (enforced by runtime guards and verified by `src/tests.zig`):
+//! Safety invariants (enforced by runtime guards and verified by `packages/quickllm/src/tests.zig`):
 //! - At most ONE unsubmitted recording reservation (`recording_slot`) may be active on the
 //!   ordered timeline at any time; calling `beginRound()` twice before `submitAsync()` or
 //!   `abortRound()` is rejected so two tickets can never share a `signal_value`.

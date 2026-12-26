@@ -563,6 +563,8 @@ NON_GPU_GLOBS: tuple[str, ...] = (
     "packages/quickweights/**",
     "packages/quickkv/**",
     "packages/quickllm/quickpack.yaml",
+    "packages/quickllm/src/op_contract_tests.zig",
+    "packages/quickllm/src/residency_hold_tests.zig",
     "packages/quickllm/src/tests.zig",
     "packages/quickmlx/NOTICE",
     "packages/quickmlx/quickpack.yaml",
