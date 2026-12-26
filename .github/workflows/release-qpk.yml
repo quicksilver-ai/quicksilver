@@ -54,7 +54,7 @@ jobs:
   stage:
     needs: [route, route-mac]
     if: ${{ !cancelled() && needs.route.result == 'success' && (needs.route-mac.result == 'success' || (needs.route-mac.result == 'skipped' && github.event_name == 'push' && github.ref == 'refs/heads/main')) }}
-    timeout-minutes: 45
+    timeout-minutes: 60
     # Zig 0.17.1 distribution pins live in scripts/ci/pins.tsv
     strategy:
       fail-fast: false
