@@ -10418,6 +10418,7 @@ test {
     _ = manifest;
     _ = fetcher;
     std.testing.refAllDecls(scanner);
+    std.testing.refAllDecls(@import("security_policy.zig"));
     std.testing.refAllDecls(semver);
     std.testing.refAllDecls(adapter);
     std.testing.refAllDecls(license);

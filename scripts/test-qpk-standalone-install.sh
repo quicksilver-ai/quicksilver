@@ -70,6 +70,7 @@ export GIT_CONFIG_VALUE_0="https://github.com/quicksilver-ai/quicksilver.git"
 # 2. Standalone install of `quickdevice` from source at the tested commit.
 (
     cd "$work"
+    "$qpk" approve -g "quickdevice@${tested_sha}"
     "$qpk" install "quickdevice@${tested_sha}" --allow-builds --from-source
 )
 test -x "$QPK_INSTALL_DIR/quickdevice" || {
@@ -92,6 +93,8 @@ qsrv_out=""
 qsrv_rc=0
 qsrv_out=$(
     cd "$work" && \
+    HOME="$qsrv_home" QUICKPACK_HOME="$qsrv_qpk_home" QPK_INSTALL_DIR="$qsrv_bin" \
+    "$qpk" approve -g "qsrv@${tested_sha}" 2>&1 && \
     HOME="$qsrv_home" QUICKPACK_HOME="$qsrv_qpk_home" QPK_INSTALL_DIR="$qsrv_bin" \
     "$qpk" install "qsrv@${tested_sha}" --allow-builds --from-source 2>&1
 ) || qsrv_rc=$?

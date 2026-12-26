@@ -3763,7 +3763,18 @@ pub fn installDepWithOptions(
     }
 
     if (dep.files.items.len != 0 and (dep.source == .path or dep.source == .git or dep.source == .github)) {
-        if (dep.subdir != null) return FetchError.InvalidSubdir;
+        if (dep.subdir) |sd| {
+            const clean_sd = std.mem.trim(u8, sd, "/");
+            var subdir_covered = false;
+            for (dep.files.items) |rel| {
+                const clean_rel = std.mem.trim(u8, rel, "/");
+                if (std.mem.eql(u8, clean_rel, clean_sd) or isStrictlyInside(clean_rel, clean_sd)) {
+                    subdir_covered = true;
+                    break;
+                }
+            }
+            if (!subdir_covered) return FetchError.InvalidSubdir;
+        }
         for (dep.files.items, 0..) |rel, i| {
             if (!manifest.isSafeSubdir(rel)) return FetchError.PathEscape;
             for (dep.files.items[0..i]) |prev| {
@@ -6831,22 +6842,22 @@ const GraphResolver = struct {
                 const we = matched_entry orelse continue;
                 const pkg_rel = try store.packagePath(a, self.options.store_root, we.kind, we.name);
                 defer a.free(pkg_rel);
+                try owned_paths.ensureUnusedCapacity(a, 1);
                 const pkg_abs = fsopen.canonicalPath(a, pkg_rel) catch |err| switch (err) {
                     fsopen.Error.OutOfMemory => return FetchError.OutOfMemory,
                     fsopen.Error.IsSymlink, fsopen.Error.PathEscape => return FetchError.PathEscape,
                     else => return FetchError.IoFailed,
                 };
-                errdefer a.free(pkg_abs);
-                try owned_paths.append(a, pkg_abs);
+                owned_paths.appendAssumeCapacity(pkg_abs);
 
                 const up = try a.alloc(u8, ch.name.len);
                 defer a.free(up);
                 for (ch.name, 0..) |c, ci| {
                     up[ci] = if (c == '-' or c == '.') '_' else std.ascii.toUpper(c);
                 }
+                try owned_keys.ensureUnusedCapacity(a, 1);
                 const env_key = try std.fmt.allocPrint(a, "{s}{s}", .{ ch.kind.envPrefix(), up });
-                errdefer a.free(env_key);
-                try owned_keys.append(a, env_key);
+                owned_keys.appendAssumeCapacity(env_key);
 
                 const prep_str = we.prepared_sha256 orelse we.sha256;
                 try bindings.append(a, .{

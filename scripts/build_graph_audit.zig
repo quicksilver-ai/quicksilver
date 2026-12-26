@@ -2128,6 +2128,80 @@ fn collapsePackageClosureEntry(col: *QpkPathsCollector, rel: []const u8) ?[]cons
     return null;
 }
 
+/// Recursively collects the non-test `.zig` file import closure starting at `entry_rel`
+/// (skipping tokens inside any `test_decl` AST subtree so self-hosted test suites and
+/// test-only imports are excluded from runtime package closures).
+fn collectNonTestZigImportClosure(
+    col: *QpkPathsCollector,
+    pkg_dir_rel: []const u8,
+    entry_rel: []const u8,
+    visited: *std.StringHashMapUnmanaged(void),
+    out_set: *std.StringHashMapUnmanaged(void),
+) void {
+    const real_file = col.canonicalizeCachePath(col.b.root, entry_rel) orelse {
+        col.failf("qpk-paths: missing closure entry '{s}'", .{entry_rel});
+        return;
+    };
+    if (!pathIsInside(real_file, col.repo_root_real)) {
+        col.failf("qpk-paths: closure entry '{s}' escapes repo root", .{entry_rel});
+        return;
+    }
+    const rel_file = col.repoRelFromReal(real_file) orelse return;
+    if (visited.contains(rel_file)) return;
+    visited.put(col.arena, rel_file, {}) catch @panic("OOM");
+    out_set.put(col.arena, rel_file, {}) catch @panic("OOM");
+
+    const bytes = std.Io.Dir.cwd().readFileAlloc(col.io, real_file, col.arena, .limited(4 * 1024 * 1024)) catch {
+        col.failf("qpk-paths: failed to read '{s}'", .{rel_file});
+        return;
+    };
+    const bytes_z = col.arena.dupeSentinel(u8, bytes, 0) catch @panic("OOM");
+    var ast = std.zig.Ast.parse(col.arena, bytes_z, .{ .mode = .zig }) catch @panic("OOM");
+    defer ast.deinit(col.arena);
+    if (ast.errors.len > 0) {
+        col.failf("qpk-paths: AST parse error in '{s}'", .{rel_file});
+        return;
+    }
+
+    const tok_tags = ast.tokens.items(.tag);
+    const in_test = col.arena.alloc(bool, tok_tags.len) catch @panic("OOM");
+    @memset(in_test, false);
+    for (ast.rootDecls()) |node| {
+        if (ast.nodeTag(node) != .test_decl) continue;
+        const first: usize = @intCast(ast.firstToken(node));
+        const last: usize = @intCast(ast.lastToken(node));
+        const end = @min(last + 1, in_test.len);
+        if (first < end) @memset(in_test[first..end], true);
+    }
+
+    const base_dir = std.fs.path.dirname(real_file) orelse return;
+    var ti: usize = 0;
+    while (ti + 3 < tok_tags.len) : (ti += 1) {
+        if (in_test[ti] or tok_tags[ti] != .builtin) continue;
+        const bname = ast.tokenSlice(@intCast(ti));
+        if (!std.mem.eql(u8, bname, "@import")) continue;
+        if (tok_tags[ti + 1] != .l_paren or tok_tags[ti + 2] != .string_literal) continue;
+        const lit_slice = ast.tokenSlice(@intCast(ti + 2));
+        const parsed = std.zig.string_literal.parseAlloc(col.arena, lit_slice) catch continue;
+        if (!std.mem.endsWith(u8, parsed, ".zig")) continue;
+        const joined = std.fs.path.join(col.arena, &.{ base_dir, parsed }) catch @panic("OOM");
+        const target_real = col.canonicalizeCwdPath(joined) orelse {
+            col.failf("qpk-paths: {s}: @import(\"{s}\") cannot be resolved", .{ rel_file, parsed });
+            continue;
+        };
+        if (!pathIsInside(target_real, col.repo_root_real)) {
+            col.failf("qpk-paths: {s}: @import(\"{s}\") escapes repo root", .{ rel_file, parsed });
+            continue;
+        }
+        const target_rel = col.repoRelFromReal(target_real) orelse continue;
+        if (!pathIsInside(target_rel, pkg_dir_rel)) {
+            col.failf("qpk-paths: {s}: @import(\"{s}\") leaves '{s}'", .{ rel_file, parsed, pkg_dir_rel });
+            continue;
+        }
+        collectNonTestZigImportClosure(col, pkg_dir_rel, target_rel, visited, out_set);
+    }
+}
+
 /// Derives the complete same-commit repository file closure for a standalone package
 /// (`packages/<pkg>/build.zig.zon`) by walking its transitive `.zon` path dependencies
 /// AND scanning every visited package's `build.zig` AST for `"../..."` relative sibling
@@ -2195,6 +2269,32 @@ fn collectPackageClosureFiles(
                 }
             }
         }
+    }
+
+    // Consumers of `packages/quickpack` (such as `qsrv`) import only its read-only
+    // `quickpack_lookup` module (`src/lookup.zig`). Narrow `packages/quickpack` to the
+    // generator-derived `quickpack_lookup` file closure so unrelated CLI scanner patterns,
+    // test fixtures, and skill docs are not pulled into downstream package closures.
+    if (!std.mem.eql(u8, start_zon_rel, "packages/quickpack/build.zig.zon") and set.remove("packages/quickpack")) {
+        for ([_][]const u8{
+            "packages/quickpack/build.zig",
+            "packages/quickpack/build.zig.zon",
+            "packages/quickpack/quickpack.yaml",
+            "packages/quickpack/release-key.sha256",
+        }) |qpk_meta| {
+            if (col.canonicalizeCachePath(col.b.root, qpk_meta) == null) {
+                col.failf("qpk-paths: missing quickpack_lookup file '{s}'", .{qpk_meta});
+            }
+            set.put(col.arena, qpk_meta, {}) catch @panic("OOM");
+        }
+        var visited_qpk: std.StringHashMapUnmanaged(void) = .empty;
+        collectNonTestZigImportClosure(
+            col,
+            "packages/quickpack",
+            "packages/quickpack/src/lookup.zig",
+            &visited_qpk,
+            &set,
+        );
     }
 
     for ([_][]const u8{ "LICENSE", "THIRD-PARTY-MLX.txt" }) |fixed| {
