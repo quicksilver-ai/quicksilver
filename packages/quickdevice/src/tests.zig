@@ -6424,3 +6424,94 @@ test "quickdevice (#1629): unreadable entry or stat failure inside recipes folde
         try std.testing.expect(std.mem.endsWith(u8, failed_path.?, "recipes/metal"));
     }
 }
+
+test "quickdevice (#1741): RDNA 4 gfx12 catalog and KFD probe report wmma_int8" {
+    const a = std.testing.allocator;
+
+    // 1. All RDNA 4 built-in catalog entries (gfx1201 + gfx1200) declare wmma_int8.
+    for ([_][]const u8{
+        "amd-rx-9070-xt-rdna4",
+        "amd-rx-9070-rdna4",
+        "amd-rx-9060-xt-rdna4",
+    }) |dev_id| {
+        const entry = qd.probe.findCatalogEntryById(dev_id) orelse return error.TestUnexpectedResult;
+        var cp = try qd.probe.catalogEntryToProfile(a, entry);
+        defer cp.deinit(a);
+        try std.testing.expect(cp.hasFeature("rdna4"));
+        try std.testing.expect(cp.hasFeature("wmma_bf16"));
+        try std.testing.expect(cp.hasFeature("wmma_fp8"));
+        try std.testing.expect(cp.hasFeature("wmma_int8"));
+        try std.testing.expect(cp.hasFeature("wave32"));
+    }
+
+    // 2. KFD gfx1201 probe with catalog-matched PCI (RX 9070 XT) reports wmma_int8.
+    const cpu: qd.probe.CpuInfoParsed = .{ .cpu_cores = 16, .model_name = "AMD Ryzen 9 9950X" };
+    const kfd_gfx1201 = qd.probe.parseKfdProperties(
+        \\cpu_cores_count 0
+        \\simd_count 128
+        \\simd_per_cu 2
+        \\lds_size_in_kb 64
+        \\gfx_target_version 120001
+        \\drm_render_minor 128
+        \\wave_front_size 32
+    );
+    var hp_1201 = try qd.probe.buildLinuxHostProbeWithMem(
+        a,
+        cpu,
+        "6.12",
+        "",
+        .x86_64,
+        64 * 1024 * 1024 * 1024,
+        &.{.{
+            .card_index = 0,
+            .pci_slot = "0000:03:00.0",
+            .pci_vendor = 0x1002,
+            .pci_device = 0x7550,
+            .vram_bytes = 16 * 1024 * 1024 * 1024,
+            .kfd = kfd_gfx1201,
+        }},
+    );
+    defer hp_1201.deinit(a);
+    try std.testing.expectEqual(@as(usize, 1), hp_1201.gpus.len);
+    try std.testing.expectEqualStrings("gfx1201", hp_1201.gpus[0].profile.gpu_family);
+    try std.testing.expect(hp_1201.gpus[0].profile.hasFeature("rdna4"));
+    try std.testing.expect(hp_1201.gpus[0].profile.hasFeature("wmma_bf16"));
+    try std.testing.expect(hp_1201.gpus[0].profile.hasFeature("wmma_fp8"));
+    try std.testing.expect(hp_1201.gpus[0].profile.hasFeature("wmma_int8"));
+    try std.testing.expect(hp_1201.gpus[0].profile.hasFeature("wave32"));
+
+    // 3. KFD gfx12 probe path WITHOUT any catalog match (unknown PCI + gfx1202) independently emits wmma_int8.
+    const kfd_gfx12_uncataloged = qd.probe.parseKfdProperties(
+        \\cpu_cores_count 0
+        \\simd_count 128
+        \\simd_per_cu 2
+        \\lds_size_in_kb 64
+        \\gfx_target_version 120002
+        \\drm_render_minor 128
+        \\wave_front_size 32
+    );
+    var hp_uncat = try qd.probe.buildLinuxHostProbeWithMem(
+        a,
+        cpu,
+        "6.12",
+        "",
+        .x86_64,
+        64 * 1024 * 1024 * 1024,
+        &.{.{
+            .card_index = 0,
+            .pci_slot = "0000:04:00.0",
+            .pci_vendor = 0x1002,
+            .pci_device = 0xFFFF,
+            .vram_bytes = 32 * 1024 * 1024 * 1024,
+            .kfd = kfd_gfx12_uncataloged,
+        }},
+    );
+    defer hp_uncat.deinit(a);
+    try std.testing.expectEqual(@as(usize, 1), hp_uncat.gpus.len);
+    try std.testing.expectEqualStrings("gfx1202", hp_uncat.gpus[0].profile.gpu_family);
+    try std.testing.expect(hp_uncat.gpus[0].profile.hasFeature("rdna4"));
+    try std.testing.expect(hp_uncat.gpus[0].profile.hasFeature("wmma_bf16"));
+    try std.testing.expect(hp_uncat.gpus[0].profile.hasFeature("wmma_fp8"));
+    try std.testing.expect(hp_uncat.gpus[0].profile.hasFeature("wmma_int8"));
+    try std.testing.expect(hp_uncat.gpus[0].profile.hasFeature("wave32"));
+}
