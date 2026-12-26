@@ -28,7 +28,7 @@ esac
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 
-python3 - "$qquant_bin" "$tmp" <<'PY'
+qs_run_python_block python3 - "$qquant_bin" "$tmp" <<'PY'
 import json
 import os
 import pathlib
