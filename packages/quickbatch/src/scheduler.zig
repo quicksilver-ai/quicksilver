@@ -108,6 +108,9 @@ pub const Bill = extern struct {
     }
 };
 
+/// The value of `SchedulerConfig.memory_budget_bytes` for "no budget": only the page pool limits the memory.
+pub const MEMORY_BUDGET_NOT_SET: u64 = std.math.maxInt(u64);
+
 pub const SchedulerConfig = extern struct {
     max_batch_size: u16 = 64,
     max_draft_tokens: u16 = 8,
@@ -130,9 +133,9 @@ pub const SchedulerConfig = extern struct {
     priority_max_tail: u32 = 8192,
     /// Physical bytes per KV page (required; 0 is rejected by `Scheduler.init`, #306 P60).
     bytes_per_page: u64,
-    /// Optional narrowing cap on KV + transient memory budget (0 = derive from `total_kv_pages * bytes_per_page`;
-    /// values above `total_kv_pages * bytes_per_page` are clamped to the pool size, #306 M37).
-    memory_budget_bytes: u64 = 0,
+    /// Cap on KV + transient memory. The pool size (`total_kv_pages * bytes_per_page`) is always a cap too (#306 M37).
+    /// 0 means that nothing is left, so every request is refused (#1857).
+    memory_budget_bytes: u64 = MEMORY_BUDGET_NOT_SET,
     /// Optional soft cap on radix prefix cache residency (0 = share `memory_budget_bytes`).
     radix_max_bytes: u64 = 0,
     /// Declared model state kinds (required; no default; `.attention_only` or `.hybrid`, #1023).
@@ -142,7 +145,7 @@ pub const SchedulerConfig = extern struct {
 
     /// Narrow `memory_budget_bytes` to the post-weight remaining budget (`#1028`):
     /// `remaining = total_budget_bytes -| (weight_bytes +| fixed_scratch_bytes)`.
-    /// No-op when `total_budget_bytes == 0`. Narrow-only if `self.memory_budget_bytes > 0`.
+    /// `total_budget_bytes == 0` is "no total budget" (`Open.memory_budget`) and changes nothing. Never widens.
     pub fn withPostWeightBudget(
         self: SchedulerConfig,
         total_budget_bytes: u64,
@@ -152,10 +155,7 @@ pub const SchedulerConfig = extern struct {
         if (total_budget_bytes == 0) return self;
         const remaining = postWeightMemoryBudget(total_budget_bytes, weight_bytes, fixed_scratch_bytes);
         var next = self;
-        next.memory_budget_bytes = if (self.memory_budget_bytes > 0)
-            @min(self.memory_budget_bytes, remaining)
-        else
-            remaining;
+        next.memory_budget_bytes = @min(self.memory_budget_bytes, remaining);
         return next;
     }
 };
@@ -379,9 +379,7 @@ pub const Scheduler = struct {
     // ── Memory Budget & Admission Controller ─────────────────────────────────
 
     pub fn effectiveMemoryBudget(self: *const Scheduler) u64 {
-        const pool_bytes = @as(u64, self.cfg.total_kv_pages) *| self.cfg.bytes_per_page;
-        if (self.cfg.memory_budget_bytes > 0) return @min(self.cfg.memory_budget_bytes, pool_bytes);
-        return pool_bytes;
+        return @min(self.cfg.memory_budget_bytes, @as(u64, self.cfg.total_kv_pages) *| self.cfg.bytes_per_page);
     }
 
     pub fn availableMemoryBytes(self: *const Scheduler) u64 {
