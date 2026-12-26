@@ -1139,6 +1139,13 @@ pub const rows = [_]Row{
                 .remover = "none: notices display formatting",
             },
             .{
+                .site = .{ .path = "packages/quickpack/src/global_store.zig", .decl = "GlobalStore.cloneOrDropDamaged" },
+                .name = "catch",
+                .count = 1,
+                .reason = "#1877: only StoreCorrupted becomes a miss, after dropDamagedEntry printed it and removed the entry; --offline and all other errors propagate",
+                .remover = "none: single owner of damaged store entries",
+            },
+            .{
                 .site = .{ .path = "packages/quickpack/src/lock_reader.zig", .decl = "mapReadError" },
                 .name = "catch",
                 .count = 1,

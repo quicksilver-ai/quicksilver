@@ -401,7 +401,10 @@ pub fn preflight(
             const e = &sec.entries.items[(start + offset) % n];
             const expected_hex = try manifest.validateLockedPin(e);
             const in_shared = if (gs_opt) |*gs|
-                try gs.hasValidSrc(expected_hex[0..64])
+                gs.hasValidSrc(expected_hex[0..64]) catch |err| {
+                    if (err == error.StoreCorrupted) global_store.printDamagedOffline(e.name);
+                    return err;
+                }
             else
                 false;
             if (!in_shared) {

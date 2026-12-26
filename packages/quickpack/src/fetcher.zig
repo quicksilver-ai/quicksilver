@@ -3907,11 +3907,8 @@ pub fn installDepWithOptions(
                     var pdir_dst = store.Dir.openPath(allocator, parentDirOf(install_rel)) catch |err| return hashMapErr(err);
                     defer pdir_dst.close();
                     var dst_dir = fsopen.createAndOpenDirAt(allocator, pdir_dst.fd, std.fs.path.basename(install_rel), 0o755) catch |err| return hashMapFsErr(err);
-                    const lookup = gs.tryCloneSrc(&locked_prep, dst_dir.fd) catch |err| {
+                    const lookup = gs.cloneOrDropDamaged(.src, &locked_prep, &locked_prep, dst_dir.fd, options.store_name orelse dep.name, options.offline) catch |err| {
                         dst_dir.close();
-                        if (err == error.StoreCorrupted) {
-                            std.debug.print("qpk: shared store entry src/{s} is corrupted; run `qpk store gc`\n", .{&locked_prep});
-                        }
                         return mapGlobalStoreErr(err);
                     };
                     dst_dir.close();
@@ -4755,11 +4752,8 @@ pub fn installDepWithOptions(
             var keep_src_tmp = false;
             defer if (!keep_src_tmp) fsopen.deleteRelTreeBestEffort(allocator, src_tmp);
             var src_tmp_dir = store.Dir.openPath(allocator, src_tmp) catch |err| return hashMapErr(err);
-            const src_lookup = gs.tryCloneSrc(&prepared, src_tmp_dir.fd) catch |err| {
+            const src_lookup = gs.cloneOrDropDamaged(.src, &prepared, &prepared, src_tmp_dir.fd, options.store_name orelse dep.name, options.offline) catch |err| {
                 src_tmp_dir.close();
-                if (err == error.StoreCorrupted) {
-                    std.debug.print("qpk: shared store entry src/{s} is corrupted; run `qpk store gc`\n", .{&prepared});
-                }
                 return mapGlobalStoreErr(err);
             };
             src_tmp_dir.close();
@@ -4914,11 +4908,8 @@ pub fn installDepWithOptions(
                     var keep_btmp = false;
                     defer if (!keep_btmp) fsopen.deleteRelTreeBestEffort(allocator, btmp);
                     var btmp_dir = store.Dir.openPath(allocator, btmp) catch |err| return hashMapErr(err);
-                    const blookup = gs.tryCloneBuilt(&token, &prepared, btmp_dir.fd) catch |err| {
+                    const blookup = gs.cloneOrDropDamaged(.built, &token, &prepared, btmp_dir.fd, slot_name, options.offline) catch |err| {
                         btmp_dir.close();
-                        if (err == error.StoreCorrupted) {
-                            std.debug.print("qpk: shared store entry built/{s} is corrupted; run `qpk store gc`\n", .{&token});
-                        }
                         return mapGlobalStoreErr(err);
                     };
                     btmp_dir.close();

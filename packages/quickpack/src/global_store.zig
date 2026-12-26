@@ -305,6 +305,13 @@ pub fn ensureGlobalProjectDir(a: Allocator, home_env: home_env_mod.HomeEnv, auto
     return std.fmt.allocPrint(a, "{s}/global", .{anchor.home_path});
 }
 
+pub fn printDamagedOffline(package: []const u8) void {
+    std.debug.print(
+        "qpk: the stored copy of '{s}' is damaged; run `qpk install` without `--offline` to replace it\n",
+        .{package},
+    );
+}
+
 pub const GlobalStore = struct {
     allocator: Allocator,
     store_dir: fsopen.Dir,
@@ -415,7 +422,7 @@ pub const GlobalStore = struct {
             fsopen.Error.OutOfMemory => return error.OutOfMemory,
             else => {
                 std.debug.print(
-                    "qpk: store corruption detected in store/{s}/{s} ({s}); run `qpk store gc` or `qpk install --rebuild`\n",
+                    "qpk: store corruption detected in store/{s}/{s} ({s})\n",
                     .{ bucket, key_hex, @errorName(err) },
                 );
                 return error.StoreCorrupted;
@@ -427,7 +434,7 @@ pub const GlobalStore = struct {
             fsopen.Error.OutOfMemory => return error.OutOfMemory,
             else => {
                 std.debug.print(
-                    "qpk: store corruption detected in store/{s}/{s} ({s}); run `qpk store gc` or `qpk install --rebuild`\n",
+                    "qpk: store corruption detected in store/{s}/{s} ({s})\n",
                     .{ bucket, key_hex, @errorName(err) },
                 );
                 return error.StoreCorrupted;
@@ -442,7 +449,7 @@ pub const GlobalStore = struct {
             fsopen.Error.OutOfMemory => return error.OutOfMemory,
             else => {
                 std.debug.print(
-                    "qpk: store corruption detected in store/{s}/{s} (missing or unreadable marker); run `qpk store gc` or `qpk install --rebuild`\n",
+                    "qpk: store corruption detected in store/{s}/{s} (missing or unreadable marker)\n",
                     .{ bucket, key_hex },
                 );
                 return error.StoreCorrupted;
@@ -452,14 +459,14 @@ pub const GlobalStore = struct {
 
         const marker = parseMarker(marker_bytes) orelse {
             std.debug.print(
-                "qpk: store corruption detected in store/{s}/{s} (malformed marker); run `qpk store gc` or `qpk install --rebuild`\n",
+                "qpk: store corruption detected in store/{s}/{s} (malformed marker)\n",
                 .{ bucket, key_hex },
             );
             return error.StoreCorrupted;
         };
         if (marker.kind != expected_kind or !std.mem.eql(u8, &marker.key, key_hex)) {
             std.debug.print(
-                "qpk: store corruption detected in store/{s}/{s} (marker key mismatch); run `qpk store gc` or `qpk install --rebuild`\n",
+                "qpk: store corruption detected in store/{s}/{s} (marker key mismatch)\n",
                 .{ bucket, key_hex },
             );
             return error.StoreCorrupted;
@@ -467,7 +474,7 @@ pub const GlobalStore = struct {
         if (expected_prepared) |ep| {
             if (!std.mem.eql(u8, &marker.prepared_sha256, ep)) {
                 std.debug.print(
-                    "qpk: store corruption detected in store/{s}/{s} (prepared digest mismatch); run `qpk store gc` or `qpk install --rebuild`\n",
+                    "qpk: store corruption detected in store/{s}/{s} (prepared digest mismatch)\n",
                     .{ bucket, key_hex },
                 );
                 return error.StoreCorrupted;
@@ -478,7 +485,7 @@ pub const GlobalStore = struct {
             fsopen.Error.OutOfMemory => return error.OutOfMemory,
             else => {
                 std.debug.print(
-                    "qpk: store corruption detected in store/{s}/{s} (missing tree/); run `qpk store gc` or `qpk install --rebuild`\n",
+                    "qpk: store corruption detected in store/{s}/{s} (missing tree/)\n",
                     .{ bucket, key_hex },
                 );
                 return error.StoreCorrupted;
@@ -490,7 +497,7 @@ pub const GlobalStore = struct {
             error.OutOfMemory => return error.OutOfMemory,
             else => {
                 std.debug.print(
-                    "qpk: store corruption detected in store/{s}/{s} (unreadable tree/); run `qpk store gc` or `qpk install --rebuild`\n",
+                    "qpk: store corruption detected in store/{s}/{s} (unreadable tree/)\n",
                     .{ bucket, key_hex },
                 );
                 return error.StoreCorrupted;
@@ -502,7 +509,7 @@ pub const GlobalStore = struct {
         };
         if (!std.mem.eql(u8, &actual_hash, expected_tree)) {
             std.debug.print(
-                "qpk: store corruption detected in store/{s}/{s} (tree digest mismatch: expected {s}, got {s}); run `qpk store gc` or `qpk install --rebuild`\n",
+                "qpk: store corruption detected in store/{s}/{s} (tree digest mismatch: expected {s}, got {s})\n",
                 .{ bucket, key_hex, expected_tree, &actual_hash },
             );
             return error.StoreCorrupted;
@@ -595,6 +602,58 @@ pub const GlobalStore = struct {
         const marker = (try self.verifyEntryAt(built_dir.fd, "built", .built, build_key, prepared_sha256)) orelse return .miss;
         const mode = try self.cloneVerifiedTree(built_dir.fd, build_key, dst_dir_fd);
         return .{ .hit = .{ .clone_mode = mode, .tree_sha256 = marker.built_tree_sha256.? } };
+    }
+
+    /// `tryCloneSrc` / `tryCloneBuilt` for an install of `package`: a damaged entry goes through
+    /// `dropDamagedEntry` and then counts as a miss. `prepared_sha256` equals `key` for `.src`.
+    pub fn cloneOrDropDamaged(
+        self: *const GlobalStore,
+        kind: MarkerKind,
+        key: *const [64]u8,
+        prepared_sha256: *const [64]u8,
+        dst_dir_fd: fsopen.Fd,
+        package: []const u8,
+        offline: bool,
+    ) Error!LookupOutcome {
+        const res = switch (kind) {
+            .src => self.tryCloneSrc(key, dst_dir_fd),
+            .built => self.tryCloneBuilt(key, prepared_sha256, dst_dir_fd),
+        };
+        return res catch |err| {
+            if (err != error.StoreCorrupted) return err;
+            try self.dropDamagedEntry(kind, key, package, offline);
+            return .miss;
+        };
+    }
+
+    /// Single owner of what follows `StoreCorrupted` from a lookup (#1877).
+    /// Online: removes the entry, so the caller gets the package again as on a miss.
+    /// Offline: changes nothing, names the package and the repair, and returns `StoreCorrupted`.
+    pub fn dropDamagedEntry(
+        self: *const GlobalStore,
+        kind: MarkerKind,
+        key: *const [64]u8,
+        package: []const u8,
+        offline: bool,
+    ) Error!void {
+        if (offline) {
+            printDamagedOffline(package);
+            return error.StoreCorrupted;
+        }
+        const bucket = switch (kind) {
+            .src => self.src_dir,
+            .built => self.built_dir,
+        } orelse return;
+        std.debug.print("qpk: the stored copy of '{s}' is damaged; replacing it\n", .{package});
+        const removed = fsopen.classifyStorageResult(
+            bool,
+            fsopen.removeTreeAt(self.allocator, bucket.fd, key),
+        ) catch |err| return mapFsErr(err);
+        switch (removed) {
+            .ok => {},
+            // The caller installs without the store; its publish reports the blocked write.
+            .blocked => {},
+        }
     }
 
     /// Like `publishSrc`, returning `.blocked` on `EROFS`/`ENOSPC` instead of aborting so
@@ -1810,6 +1869,89 @@ test "quickpack.global_store: moved built/src entries fail StoreCorrupted on mar
         try fsopen.renameExclusiveAtZ(gs.src_dir.?.fd, src_z, gs.src_dir.?.fd, key_b_z),
     );
     try std.testing.expectError(error.StoreCorrupted, gs.tryCloneSrc(&key_b, dst_dir.fd));
+}
+
+test "error-path: GlobalStore.dropDamagedEntry" {
+    const qsgate = @import("qsgate");
+    const a0 = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_abs = try tmp.dir.realPathFileAlloc(io, ".", a0);
+    defer a0.free(tmp_abs);
+    const home_path = try std.fmt.allocPrint(a0, "{s}/qpk-home", .{tmp_abs});
+    defer a0.free(home_path);
+    const key: [64]u8 = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd".*;
+    var gs = try GlobalStore.open(a0, .{ .quickpack_home = home_path }, .shared);
+    defer gs.close();
+    try std.testing.expectError(error.StoreCorrupted, gs.dropDamagedEntry(.built, &key, "pkg", true));
+    const runs = try qsgate.run(struct {
+        fn body(alloc: Allocator, store_ptr: *const GlobalStore, key_p: *const [64]u8) !void {
+            var gs_copy = store_ptr.*;
+            gs_copy.allocator = alloc;
+            try gs_copy.dropDamagedEntry(.built, key_p, "pkg", false);
+        }
+    }.body, .{ &gs, &key });
+    try std.testing.expect(runs >= 1);
+}
+
+test "error-path: GlobalStore.cloneOrDropDamaged" {
+    const qsgate = @import("qsgate");
+    const a0 = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_abs = try tmp.dir.realPathFileAlloc(io, ".", a0);
+    defer a0.free(tmp_abs);
+    const home_path = try std.fmt.allocPrint(a0, "{s}/qpk-home", .{tmp_abs});
+    defer a0.free(home_path);
+    try tmp.dir.createDirPath(io, "pkg");
+    try tmp.dir.writeFile(io, .{ .sub_path = "pkg/a.txt", .data = "good\n" });
+    var tmp_dir = try fsopen.openDir(a0, fsopen.CWD, tmp_abs, .{ .source = .typed, .max_bytes = 0 });
+    defer tmp_dir.close();
+    var pdir = try fsopen.openDirBeneath(a0, tmp_dir.fd, "pkg");
+    defer pdir.close();
+    const prep = try hashTreeFd(a0, pdir.fd);
+    const bkey: [64]u8 = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee".*;
+    var gs = try GlobalStore.open(a0, .{ .quickpack_home = home_path }, .shared);
+    defer gs.close();
+
+    const runs = try qsgate.run(struct {
+        fn body(alloc: Allocator, store_ptr: *const GlobalStore, bkey_p: *const [64]u8, prep_p: *const [64]u8, pfd: fsopen.Fd, tfd: fsopen.Fd) !void {
+            const ta = std.testing.allocator;
+            for ([_]MarkerKind{ .src, .built }) |k| {
+                const key_p = if (k == .src) prep_p else bkey_p;
+                // Leave a damaged entry behind, whatever the previous run did.
+                const bucket = if (k == .src) store_ptr.src_dir.?.fd else store_ptr.built_dir.?.fd;
+                _ = try fsopen.removeTreeAt(ta, bucket, key_p);
+                if (k == .src) try store_ptr.publishSrc(prep_p, pfd) else _ = try store_ptr.publishBuilt(key_p, prep_p, pfd);
+                {
+                    var entry = try fsopen.openDirBeneath(ta, bucket, key_p);
+                    defer entry.close();
+                    try fsopen.chmodTreeWritableAt(ta, entry.fd);
+                    var tree = try fsopen.openDirBeneath(ta, entry.fd, "tree");
+                    defer tree.close();
+                    try fsopen.replaceFile(ta, tree.fd, "a.txt", "damaged\n", .{ .source = .project, .max_bytes = 0 });
+                }
+                const dname = try fsopen.makeTempDirAt(ta, tfd, "d-");
+                defer ta.free(dname);
+                defer fsopen.deleteTreeBestEffortAt(ta, tfd, dname);
+                var dst = try fsopen.openDirBeneath(ta, tfd, dname);
+                defer dst.close();
+
+                var gs_copy = store_ptr.*;
+                gs_copy.allocator = alloc;
+                if (gs_copy.cloneOrDropDamaged(k, key_p, prep_p, dst.fd, "pkg", true)) |_| {
+                    return error.TestUnexpectedResult;
+                } else |err| if (err != error.StoreCorrupted) return err;
+                try std.testing.expect((try fsopen.statOptional(ta, bucket, key_p, .{ .source = .walk, .max_bytes = 0 }, .directory)) != null);
+
+                try std.testing.expectEqual(LookupOutcome.miss, try gs_copy.cloneOrDropDamaged(k, key_p, prep_p, dst.fd, "pkg", false));
+                try std.testing.expect((try fsopen.statOptional(ta, bucket, key_p, .{ .source = .walk, .max_bytes = 0 }, .directory)) == null);
+            }
+        }
+    }.body, .{ &gs, &bkey, &prep, pdir.fd, tmp_dir.fd });
+    try std.testing.expect(runs >= 1);
 }
 
 test "error-path: openSubdirForLockMode" {
