@@ -3650,3 +3650,167 @@ test "quickengine (#1668): Request.tool_gate forces opener at token 0 and after 
         try std.testing.expectEqual(@as(u32, 0), ToolGateSpecModel.g_draft_calls.load(.acquire));
     }
 }
+
+test "cancelled waiting requests leave the queue while another request runs" {
+    ensureMockRegistered();
+
+    const eng: *const abi.Engine = &qe.builtin_engine;
+    var th: TestHost = .{};
+    const host = th.host();
+    const o: abi.Open = .{
+        .model_dir = abi.Str.of("mock://cancel-waiting"),
+        .model_type = .{},
+        .config_json = .{},
+        .context = 128,
+        .max_concurrent = 1,
+        .memory_budget = 0,
+        .settings_json = .{},
+        .options_json = .{},
+        .host = &host,
+    };
+    var info: abi.Info = undefined;
+    var v: abi.Verdict = .{};
+    const handle = eng.open.?(&o, &info, &v) orelse return error.OpenFailed;
+    defer eng.close.?(handle);
+
+    const prompt = [_]u32{ 1, 2 };
+    const req: abi.Request = .{
+        .prompt = abi.span(u32, &prompt),
+        .max_tokens = 4,
+        .sampling = .{ .temperature = 0.0 },
+        .no_drafts = true,
+        .cache = .{ .cold = true, .keep = false },
+    };
+
+    var running: CollectedReq = .{ .gate_callback = true };
+    var waiting: [16]CollectedReq = @splat(.{});
+    var next: CollectedReq = .{};
+    var reused: CollectedReq = .{};
+    var next_ok = false;
+    var reused_ok = false;
+    var finished_while_held: usize = 0;
+    var status_after_cancel: abi.Status = .{};
+    var status_after_next: abi.Status = .{};
+    {
+        defer running.gate_release.store(true, .release);
+        try std.testing.expect(eng.submit.?(handle, 7, &req, running.sink()).isOk());
+        while (!running.gate_hit.load(.acquire)) std.atomic.spinLoopHint();
+
+        for (&waiting, 100..) |*w, id| {
+            try std.testing.expect(eng.submit.?(handle, id, &req, w.sink()).isOk());
+        }
+        // Queue is now at capacity (16 waiting); cancelling all 16 must finish and remove them at once.
+        for (100..116) |id| eng.cancel.?(handle, id);
+        // Duplicate cancel of an already-removed waiting request is a no-op (single finish).
+        eng.cancel.?(handle, 100);
+
+        for (&waiting) |*w| {
+            w.mu.lockUncancelable(std.testing.io);
+            const fc = w.finished_count;
+            w.mu.unlock(std.testing.io);
+            if (fc == 1) finished_while_held += 1;
+        }
+        eng.status.?(handle, &status_after_cancel);
+
+        next_ok = eng.submit.?(handle, 200, &req, next.sink()).isOk();
+        eng.status.?(handle, &status_after_next);
+        // Re-submitting an id that was cancelled while waiting must succeed immediately.
+        reused_ok = eng.submit.?(handle, 100, &req, reused.sink()).isOk();
+    }
+    running.waitFinished();
+    for (&waiting) |*w| {
+        w.waitFinished();
+        try std.testing.expectEqual(@as(u32, 1), w.finished_count);
+        try std.testing.expectEqual(abi.Reason.cancelled, w.reason);
+        try std.testing.expectEqual(@as(usize, 0), w.n_tokens);
+    }
+    if (next_ok) next.waitFinished();
+    if (reused_ok) reused.waitFinished();
+
+    try std.testing.expectEqual(@as(usize, 16), finished_while_held);
+    try std.testing.expectEqual(@as(u32, 1), status_after_cancel.running);
+    try std.testing.expectEqual(@as(u32, 0), status_after_cancel.waiting);
+    try std.testing.expect(next_ok);
+    try std.testing.expectEqual(@as(u32, 1), status_after_next.running);
+    try std.testing.expectEqual(@as(u32, 1), status_after_next.waiting);
+    try std.testing.expect(reused_ok);
+}
+
+test "cancel of waiting request emits finished outside inbox lock (re-entrant status and submit)" {
+    ensureMockRegistered();
+
+    const eng: *const abi.Engine = &qe.builtin_engine;
+    var th: TestHost = .{};
+    const host = th.host();
+    const o: abi.Open = .{
+        .model_dir = abi.Str.of("mock://cancel-waiting-reentrant"),
+        .model_type = .{},
+        .config_json = .{},
+        .context = 128,
+        .max_concurrent = 1,
+        .memory_budget = 0,
+        .settings_json = .{},
+        .options_json = .{},
+        .host = &host,
+    };
+    var info: abi.Info = undefined;
+    var v: abi.Verdict = .{};
+    const handle = eng.open.?(&o, &info, &v) orelse return error.OpenFailed;
+    defer eng.close.?(handle);
+
+    const prompt = [_]u32{ 1, 2 };
+    const req: abi.Request = .{
+        .prompt = abi.span(u32, &prompt),
+        .max_tokens = 2,
+        .sampling = .{ .temperature = 0.0 },
+        .no_drafts = true,
+        .cache = .{ .cold = true, .keep = false },
+    };
+
+    const ReentrantCtx = struct {
+        eng: *const abi.Engine,
+        handle: *anyopaque,
+        req: *const abi.Request,
+        followup: *CollectedReq,
+        seen_waiting: u32 = 999,
+        resubmit_ok: bool = false,
+        finished_seen: bool = false,
+
+        fn onEvent(ctx_raw: *anyopaque, _: u64, raw_ev: *const abi.Event) callconv(.c) abi.Action {
+            const self: *@This() = @ptrCast(@alignCast(ctx_raw));
+            const ev = abi.copyInExact(abi.Event, raw_ev) catch return .stop;
+            if (ev.kind == .finished) {
+                self.finished_seen = true;
+                var st: abi.Status = .{};
+                self.eng.status.?(self.handle, &st);
+                self.seen_waiting = st.waiting;
+                self.resubmit_ok = self.eng.submit.?(self.handle, 301, self.req, self.followup.sink()).isOk();
+            }
+            return .go;
+        }
+    };
+
+    var running: CollectedReq = .{ .gate_callback = true };
+    var followup: CollectedReq = .{};
+    var rctx: ReentrantCtx = .{
+        .eng = eng,
+        .handle = handle,
+        .req = &req,
+        .followup = &followup,
+    };
+    {
+        defer running.gate_release.store(true, .release);
+        try std.testing.expect(eng.submit.?(handle, 1, &req, running.sink()).isOk());
+        while (!running.gate_hit.load(.acquire)) std.atomic.spinLoopHint();
+
+        const rsink: abi.Sink = .{ .ctx = &rctx, .event = ReentrantCtx.onEvent };
+        try std.testing.expect(eng.submit.?(handle, 300, &req, rsink).isOk());
+        eng.cancel.?(handle, 300);
+    }
+    running.waitFinished();
+    if (rctx.resubmit_ok) followup.waitFinished();
+
+    try std.testing.expect(rctx.finished_seen);
+    try std.testing.expectEqual(@as(u32, 0), rctx.seen_waiting);
+    try std.testing.expect(rctx.resubmit_ok);
+}
