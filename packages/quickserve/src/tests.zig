@@ -6969,3 +6969,10 @@ test "http: end-to-end /v1/completions echo+logprobs writes MSLGT001 prompt logi
         std.mem.eql(u8, std.mem.sliceAsBytes(conc_loaded.logits[want_b.len..]), std.mem.sliceAsBytes(&want_a));
     try std.testing.expect(ab_ok or ba_ok);
 }
+
+test "cli: --version / -V / version subcommand" {
+    try std.testing.expectEqual(qs.cli.Command.version, try qs.cli.parseCommand(&.{"--version"}));
+    try std.testing.expectEqual(qs.cli.Command.version, try qs.cli.parseCommand(&.{"-V"}));
+    try std.testing.expectEqual(qs.cli.Command.version, try qs.cli.parseCommand(&.{"version"}));
+    try std.testing.expectError(error.UnexpectedPositional, qs.cli.parseCommand(&.{ "--version", "--extra" }));
+}

@@ -37,6 +37,7 @@ pub const USAGE = std.fmt.comptimePrint(
     \\  --use-generation-config     Load default sampling params from <model>/generation_config.json
     \\  --api-key <secret>          Optional Bearer API key required on /v1/* routes
     \\  --prompt-logits-dump <path> diagnostic: writes the logits of every echoed prompt (non-streaming echo+logprobs) to disk; forces max_concurrent=1; engines without Caps.prompt_logprobs are refused at startup and last-row-only engines on first request (default: off)
+    \\  -V, --version               Show qsrv version and git commit and exit 0
     \\  -h, --help                  Show this help and exit 0
     \\
 , .{
@@ -106,6 +107,7 @@ pub const Command = union(enum) {
     bench: BenchArgs,
     recipe_show: RecipeShowArgs,
     recipe_help: RecipeShowArgs,
+    version,
 };
 
 pub const ParseError = error{
@@ -122,6 +124,10 @@ pub const ParseError = error{
 
 /// Dispatch `qsrv recipe show`, `qsrv recipe help` and `qsrv bench` BEFORE regular serve flag parsing (#824).
 pub fn parseCommand(args: []const []const u8) ParseError!Command {
+    if (args.len >= 1 and (std.mem.eql(u8, args[0], "--version") or std.mem.eql(u8, args[0], "-V") or std.mem.eql(u8, args[0], "version"))) {
+        if (args.len != 1) return error.UnexpectedPositional;
+        return .version;
+    }
     if (args.len >= 1 and std.mem.eql(u8, args[0], "recipe")) {
         if (args.len < 2) return error.UnknownSubcommand;
         if (std.mem.eql(u8, args[1], "-h") or std.mem.eql(u8, args[1], "--help")) {

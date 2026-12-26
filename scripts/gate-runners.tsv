@@ -58,6 +58,7 @@ scripts/test-cuda-recipe.sh	manual	-	cuda-rdna	Parked with CUDA/RDNA scope defer
 scripts/test-mg1-core-graph.sh	ci:ci.yml:macos-ci:cpu,ci:ci.yml:mg1-selftests	always	ci	-
 scripts/test-mg1-resolved-graph.sh	ci:ci.yml:mg1-selftests	always	ci	-
 scripts/test-package-qpk.sh	ci:ci.yml:macos-ci:cpu,ci:ci.yml:quickpack-projects-linux,ci:release-qpk.yml:stage	always	quickpack	-
+scripts/test-package-qsrv.sh	ci:ci.yml:macos-ci:cpu	always	quickserve	-
 scripts/test-qpk-acceptance.sh	ci:ci.yml:quickpack-linux,ci:release-qpk.yml:stage	always	quickpack	-
 scripts/test-qpk-argv.sh	ci:ci.yml:quickpack-projects-linux,ci:release-qpk.yml:stage	always	quickpack	-
 scripts/test-qpk-bin-and-user-install.sh	ci:ci.yml:quickpack-projects-linux,ci:ci.yml:macos-ci:cpu,ci:release-qpk.yml:stage	always	quickpack	-

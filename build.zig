@@ -2458,6 +2458,38 @@ pub fn build(b: *std.Build) void {
                 .{ .name = "builtin_recipes", .module = builtin_recipes_mod },
             },
         });
+        const qsrv_build_opts_mod = blk_opts: {
+            const quickserve_zon = @import("packages/quickserve/build.zig.zon");
+            if (b.option([]const u8, "qsrv-commit", "Override git commit recorded in `qsrv --version`")) |explicit| {
+                const opts = b.addOptions();
+                opts.addOption([]const u8, "version", quickserve_zon.version);
+                opts.addOption([]const u8, "git_commit", explicit);
+                break :blk_opts opts.createModule();
+            }
+            const gen = b.addSystemCommand(&.{
+                "/bin/sh",
+                "-c",
+                \\unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES
+                \\rev=$(git -C "$1" rev-parse --short=12 HEAD 2>/dev/null || true)
+                \\case "$rev" in
+                \\  [0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F]*) ;;
+                \\  *) rev=unknown ;;
+                \\esac
+                \\printf 'pub const version: []const u8 = "%s";\npub const git_commit: []const u8 = "%s";\n' "$3" "$rev" > "$2"
+                ,
+                "qsrv-build-opts",
+            });
+            gen.setName("qsrv-build-opts");
+            gen.has_side_effects = true;
+            gen.addDirectoryArg(b.path("packages/quickserve"));
+            const out_file = gen.addOutputFileArg("qsrv_build_opts.zig");
+            gen.addArg(quickserve_zon.version);
+            break :blk_opts b.createModule(.{
+                .root_source_file = out_file,
+                .target = target,
+                .optimize = optimize,
+            });
+        };
         const exe_mod = b.createModule(.{
             .root_source_file = b.path("packages/quickserve/src/main.zig"),
             .target = target,
@@ -2472,6 +2504,7 @@ pub fn build(b: *std.Build) void {
                 .{ .name = "quickpack_lookup", .module = qpl_mod },
                 .{ .name = "quickterm", .module = quickterm_mod },
                 .{ .name = "qsenv", .module = core.qsenv },
+                .{ .name = "qsrv_build_opts", .module = qsrv_build_opts_mod },
             },
         });
         const exe = b.addExecutable(.{
