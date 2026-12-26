@@ -500,6 +500,12 @@ var g_c_vtables: [NUM_KINDS]QsBackendVTable = @splat(std.mem.zeroes(QsBackendVTa
 var g_c_vtable_loaded: [NUM_KINDS]std.atomic.Value(bool) = @splat(.init(false));
 var g_dl_handles: [NUM_KINDS]?*anyopaque = @splat(null);
 var g_registered_vtables: [NUM_KINDS]?*const VTable = @splat(null);
+var g_load_count: std.atomic.Value(u32) = .init(0);
+
+/// How many plugins loaded so far. What was refused before the last one can be possible now.
+pub fn loadCount() u32 {
+    return g_load_count.load(.acquire);
+}
 
 pub const MAX_DISCOVERY_DIAG_BYTES = 512;
 
@@ -665,6 +671,7 @@ fn commitLoadedVTableLocked(kind: BackendKind, c_vt_copy: *const QsBackendVTable
     g_registered_vtables[idx] = dyn_vt;
     if (handle) |h| g_dl_handles[idx] = h;
     clearKindFailureLocked(kind);
+    _ = g_load_count.fetchAdd(1, .release);
 }
 
 fn recordLoadFailureWithDiag(kind: ?BackendKind, diag_text: []const u8, err: Error) void {
@@ -746,7 +753,7 @@ fn mapReplayRc(rc: c_int) Error!void {
 fn mapReplayErr(err: Error) c_int {
     return switch (err) {
         Error.BufferSlotOverflow => QS_BACKEND_RC_SLOT_OVERFLOW,
-        Error.InvalidShape => QS_BACKEND_RC_BAD_SHAPE,
+        Error.InvalidShape, Error.ElementLimitExceeded => QS_BACKEND_RC_BAD_SHAPE,
         else => QS_BACKEND_RC_BAD_ARG,
     };
 }
@@ -2003,7 +2010,7 @@ pub fn loadedBackendName(kind: BackendKind) ?[]const u8 {
 /// and failure recording (#943).
 pub const loadBackendPluginRecorded = loadBackendPlugin;
 
-// ── C ABI Helpers (exported via `src/mlx_compat/c_abi.zig` in `libquicksilver`) ──
+// ── C ABI Helpers (exported via `src/c_abi.zig` in `libquicksilver`) ──
 
 pub fn cBackendLoad(path_z: ?[*:0]const u8) c_int {
     const p = path_z orelse return -1;

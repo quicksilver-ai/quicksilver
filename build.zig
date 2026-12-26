@@ -2379,6 +2379,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .link_libc = true,
         .imports = &.{
+            .{ .name = "fsopen", .module = fsopen_mod },
             .{ .name = "plugin_boundary", .module = core.plugin_boundary },
             .{ .name = "qslifecycle", .module = qslifecycle_mod },
         },
@@ -2864,17 +2865,14 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
-    const abi_facts_cabi_opts = b.addOptions();
-    abi_facts_cabi_opts.addOption(bool, "export_mlx_abi", false);
-    const abi_facts_cabi_mod = b.createModule(.{
-        .root_source_file = b.path("src/mlx_compat/c_abi.zig"),
+    const core_c_abi_test_mod = b.createModule(.{
+        .root_source_file = b.path("src/c_abi.zig"),
         .target = target,
         .optimize = optimize,
         .link_libc = true,
         .imports = &.{
             .{ .name = "quicksilver", .module = qs_test_mod },
             .{ .name = "cabi_error", .module = cabi_error_mod },
-            .{ .name = "build_options", .module = abi_facts_cabi_opts.createModule() },
         },
     });
     const c_quickbatch_h = b.addTranslateC(.{
@@ -2939,7 +2937,7 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
         .imports = &.{
             .{ .name = "quicksilver", .module = qs_test_mod },
-            .{ .name = "c_abi", .module = abi_facts_cabi_mod },
+            .{ .name = "c_abi", .module = core_c_abi_test_mod },
             .{ .name = "quickbatch", .module = qb_test_pkg_mod },
             .{ .name = "quickdevice", .module = qdev_mod },
             .{ .name = "quickdraft", .module = qd_test_pkg_mod },
@@ -3237,6 +3235,7 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
         .imports = &.{
             .{ .name = "quickengine", .module = qe_mod },
+            .{ .name = "fsopen", .module = fsopen_mod },
             .{ .name = "build_options", .module = qe_build_opts.createModule() },
         },
     });
@@ -3254,6 +3253,7 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
         .sanitize_thread = true,
         .imports = &.{
+            .{ .name = "fsopen", .module = core_tsan.fsopen },
             .{ .name = "plugin_boundary", .module = core_tsan.plugin_boundary },
             .{ .name = "qslifecycle", .module = core_tsan.qslifecycle },
         },
@@ -3266,6 +3266,7 @@ pub fn build(b: *std.Build) void {
         .sanitize_thread = true,
         .imports = &.{
             .{ .name = "quickengine", .module = qe_tsan_mod },
+            .{ .name = "fsopen", .module = core_tsan.fsopen },
             .{ .name = "build_options", .module = qe_build_opts.createModule() },
         },
     });
@@ -4628,23 +4629,6 @@ pub fn build(b: *std.Build) void {
             objc_pool_gpu_step.dependOn(&run.step);
         }
         gpu_step.dependOn(objc_pool_gpu_step);
-
-        // Microbenchmark for pooled vs unpooled `qs_encoder_set_bytes` and `qs_encoder_barrier_buffers` (#906).
-        const objc_pool_bench_step = b.step("objc-pool-bench", "Microbenchmark pooled vs unpooled qs_encoder_set_bytes and qs_encoder_barrier_buffers (#906)");
-        const op_bench_mod = b.createModule(.{
-            .root_source_file = b.path("src/gpu_tests/objc_pool_bench.zig"),
-            .target = target,
-            .optimize = optimize,
-            .link_libc = true,
-            .imports = &.{
-                .{ .name = "quicksilver", .module = qs_test_mod },
-                .{ .name = "objc_pool", .module = core.objc_pool },
-            },
-        });
-        const op_bench_exe = addQsTest(b, "objc-pool-bench", op_bench_mod, filters);
-        const run_bench = b.addRunArtifact(op_bench_exe);
-        run_bench.has_side_effects = true;
-        objc_pool_bench_step.dependOn(&run_bench.step);
     }
 
     // Quantized mlx_* admission rows (#579): one process per row, so a row that panics fails alone.
@@ -4856,6 +4840,16 @@ pub fn build(b: *std.Build) void {
         }
     };
 
+    const core_c_abi_mod = b.createModule(.{
+        .root_source_file = b.path("src/c_abi.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "cabi_error", .module = cabi_error_mod },
+        },
+    });
     const c_abi_mod = b.createModule(.{
         .root_source_file = b.path("src/mlx_compat/c_abi.zig"),
         .target = target,
@@ -4864,6 +4858,7 @@ pub fn build(b: *std.Build) void {
         .imports = &.{
             .{ .name = "quicksilver", .module = qs_mod },
             .{ .name = "cabi_error", .module = cabi_error_mod },
+            .{ .name = "core_c_abi", .module = core_c_abi_mod },
             .{ .name = "build_options", .module = opts.createModule() },
         },
     });
@@ -4884,6 +4879,7 @@ pub fn build(b: *std.Build) void {
         .imports = &.{
             .{ .name = "quicksilver", .module = qs_test_mod },
             .{ .name = "cabi_error", .module = cabi_error_mod },
+            .{ .name = "core_c_abi", .module = core_c_abi_test_mod },
             .{ .name = "build_options", .module = opts.createModule() },
         },
     });
@@ -4901,6 +4897,7 @@ pub fn build(b: *std.Build) void {
         .imports = &.{
             .{ .name = "quicksilver", .module = qs_mod },
             .{ .name = "cabi_error", .module = cabi_error_mod },
+            .{ .name = "core_c_abi", .module = core_c_abi_mod },
             .{ .name = "build_options", .module = ext_cabi_test_opts.createModule() },
         },
     });
@@ -4914,6 +4911,7 @@ pub fn build(b: *std.Build) void {
         .imports = &.{
             .{ .name = "quicksilver", .module = qs_mod },
             .{ .name = "cabi_error", .module = cabi_error_mod },
+            .{ .name = "core_c_abi", .module = core_c_abi_mod },
             .{ .name = "build_options", .module = mlx_cabi_audit_opts.createModule() },
         },
     });
@@ -4925,6 +4923,7 @@ pub fn build(b: *std.Build) void {
         .imports = &.{
             .{ .name = "quicksilver", .module = qs_test_mod },
             .{ .name = "cabi_error", .module = cabi_error_mod },
+            .{ .name = "core_c_abi", .module = core_c_abi_test_mod },
             .{ .name = "build_options", .module = ext_cabi_test_opts.createModule() },
         },
     });
@@ -4936,7 +4935,8 @@ pub fn build(b: *std.Build) void {
         .imports = &.{
             .{ .name = "quicksilver", .module = qs_test_mod },
             .{ .name = "cabi_error", .module = cabi_error_mod },
-            .{ .name = "c_abi", .module = ext_cabi_test_cabi_mod },
+            .{ .name = "c_abi", .module = core_c_abi_test_mod },
+            .{ .name = "mlx_c_abi", .module = ext_cabi_test_cabi_mod },
         },
     });
     const ext_cabi_tests = addQsTest(b, "ext-cabi-test", ext_cabi_tests_mod, filters);
@@ -4963,7 +4963,8 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
         .imports = &.{
             .{ .name = "cabi_error", .module = cabi_error_mod },
-            .{ .name = "c_abi", .module = ext_cabi_audit_mod },
+            .{ .name = "c_abi", .module = core_c_abi_mod },
+            .{ .name = "mlx_c_abi", .module = ext_cabi_audit_mod },
             .{ .name = "quicksilver", .module = qs_mod },
             .{ .name = "quicksilver_ext_c", .module = ext_h_tc.createModule() },
         },
@@ -4977,6 +4978,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_ext_cabi_audit_unit_tests.step);
     const run_ext_cabi_audit = b.addRunArtifact(ext_cabi_audit_exe);
     run_ext_cabi_audit.addFileArg(ext_audit_lib_path);
+    run_ext_cabi_audit.addFileArg(b.path("src/c_abi.zig"));
     run_ext_cabi_audit.addFileArg(b.path("src/mlx_compat/c_abi.zig"));
     run_ext_cabi_audit.addFileArg(b.path("include/quicksilver.h"));
     run_ext_cabi_audit.addFileArg(b.path("include/quicksilver_ext.h"));
@@ -4988,6 +4990,7 @@ pub fn build(b: *std.Build) void {
     // (text OR data, including `___dso_handle` / `__mh_dylib_header`) outside `qs_*` and `mlx_*`.
     const run_mlx_cabi_audit = b.addRunArtifact(ext_cabi_audit_exe);
     run_mlx_cabi_audit.addFileArg(mlx_audit_lib_path);
+    run_mlx_cabi_audit.addFileArg(b.path("src/c_abi.zig"));
     run_mlx_cabi_audit.addFileArg(b.path("src/mlx_compat/c_abi.zig"));
     run_mlx_cabi_audit.addFileArg(b.path("include/quicksilver.h"));
     run_mlx_cabi_audit.addFileArg(b.path("include/quicksilver_ext.h"));
@@ -5059,6 +5062,7 @@ pub fn build(b: *std.Build) void {
     );
     const run_ext_cabi_audit_neg = b.addRunArtifact(ext_cabi_audit_exe);
     run_ext_cabi_audit_neg.addFileArg(rogue_audit_lib_path);
+    run_ext_cabi_audit_neg.addFileArg(b.path("src/c_abi.zig"));
     run_ext_cabi_audit_neg.addFileArg(b.path("src/mlx_compat/c_abi.zig"));
     run_ext_cabi_audit_neg.addFileArg(b.path("include/quicksilver.h"));
     run_ext_cabi_audit_neg.addFileArg(b.path("include/quicksilver_ext.h"));
@@ -5084,6 +5088,7 @@ pub fn build(b: *std.Build) void {
     });
     const run_mlx_cabi_audit_neg = b.addRunArtifact(ext_cabi_audit_exe);
     run_mlx_cabi_audit_neg.addArtifactArg(rogue_data_lib);
+    run_mlx_cabi_audit_neg.addFileArg(b.path("src/c_abi.zig"));
     run_mlx_cabi_audit_neg.addFileArg(b.path("src/mlx_compat/c_abi.zig"));
     run_mlx_cabi_audit_neg.addFileArg(b.path("include/quicksilver.h"));
     run_mlx_cabi_audit_neg.addFileArg(b.path("include/quicksilver_ext.h"));
@@ -5165,6 +5170,7 @@ pub fn build(b: *std.Build) void {
     );
     const run_ext_hdr_stale_neg = b.addRunArtifact(ext_cabi_audit_exe);
     run_ext_hdr_stale_neg.addFileArg(ext_audit_lib_path);
+    run_ext_hdr_stale_neg.addFileArg(b.path("src/c_abi.zig"));
     run_ext_hdr_stale_neg.addFileArg(b.path("src/mlx_compat/c_abi.zig"));
     run_ext_hdr_stale_neg.addFileArg(b.path("include/quicksilver.h"));
     run_ext_hdr_stale_neg.addFileArg(stale_qs_mlx_h);
@@ -5203,6 +5209,7 @@ pub fn build(b: *std.Build) void {
     );
     const run_ext_hdr_missing_neg = b.addRunArtifact(ext_cabi_audit_exe);
     run_ext_hdr_missing_neg.addFileArg(ext_audit_lib_path);
+    run_ext_hdr_missing_neg.addFileArg(b.path("src/c_abi.zig"));
     run_ext_hdr_missing_neg.addFileArg(b.path("src/mlx_compat/c_abi.zig"));
     run_ext_hdr_missing_neg.addFileArg(b.path("include/quicksilver.h"));
     run_ext_hdr_missing_neg.addFileArg(missing_qs_mlx_h);
@@ -5733,15 +5740,11 @@ pub fn build(b: *std.Build) void {
             "quicktok-golden-test",
             "quickpack-e4-stage-test",
         }) catch @panic("OOM");
-        if (target.result.os.tag == .macos) {
-            test_gate_steps.append(b.allocator, "objc-pool-bench") catch @panic("OOM");
-        }
 
         var unconfigured_test_paths: std.ArrayList([]const u8) = .empty;
         if (target.result.os.tag != .macos) {
             unconfigured_test_paths.appendSlice(b.allocator, &.{
                 "src/gpu_tests/objc_pool_runtime_test.zig",
-                "src/gpu_tests/objc_pool_bench.zig",
             }) catch @panic("OOM");
         }
         if (quicktok_mod_opt == null) {

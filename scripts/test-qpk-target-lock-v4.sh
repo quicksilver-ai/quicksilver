@@ -36,6 +36,14 @@ expect_fail() {
   fi
 }
 
+run_qpk_quiet() {
+  if ! "$@" >"$work/cmd.log" 2>&1; then
+    echo "FAIL: unexpected failure for: $*" >&2
+    cat "$work/cmd.log" >&2
+    exit 1
+  fi
+}
+
 # Build local fixture packages with MIT licenses.
 make_pkg() {
   local dir="$1"
@@ -240,8 +248,9 @@ kernels:
 YAML
 (
   cd "$work/t3-multi"
-  # Step 3a: Lock on Device A (Apple M4 / metal/macos/arm64).
+  # Step 3a: Lock on Device A (Apple M4 / metal/macos/arm64) and materialize frozen store.
   "$qpk" lock --device "$work/profiles/apple9.yaml" >"$work/t3a.log" 2>&1
+  "$qpk" install --frozen --device "$work/profiles/apple9.yaml" >>"$work/t3a.log" 2>&1
   grep -Eq '^version: 5$' quickpack.lock
   grep -Eq '^[[:space:]]+"?metal/macos/arm64"?:' quickpack.lock
   grep -Fq "metal_kernel" quickpack.lock
@@ -257,8 +266,9 @@ YAML
   fi
   grep -Fq 'qpk: device apple9 "Apple M4 Max" (declared), backend metal; target metal/macos/arm64' "$work/t3a.log"
 
-  # Step 3b: Refresh lock on Device B (NVIDIA sm_86 / cuda/linux/x86_64).
+  # Step 3b: Refresh lock on Device B (NVIDIA sm_86 / cuda/linux/x86_64) and install store.
   "$qpk" lock --device "$work/profiles/cuda-sm86.yaml" >"$work/t3b.log" 2>&1
+  "$qpk" install --device "$work/profiles/cuda-sm86.yaml" >>"$work/t3b.log" 2>&1
   grep -Eq '^[[:space:]]+"?metal/macos/arm64"?:' quickpack.lock
   grep -Eq '^[[:space:]]+"?cuda/linux/x86_64"?:' quickpack.lock
   grep -Fq "trans_metal" quickpack.lock
@@ -446,9 +456,10 @@ YAML
     grep -Fq "LegacyLockfile" "$work/cmd.log"
     grep -Fq "qpk lock" "$work/cmd.log"
   done
-  # Migrating v3 -> v4 via qpk lock succeeds cleanly!
+  # Migrating v3 -> v5 via qpk lock succeeds cleanly!
   "$qpk" lock --device "$work/profiles/apple9.yaml" >"$work/t5-mig.log" 2>&1
   grep -Eq '^version: 5$' quickpack.lock
+  "$qpk" install --frozen --device "$work/profiles/apple9.yaml" >"$work/t5-inst.log" 2>&1
   "$qpk" verify --device "$work/profiles/apple9.yaml" >"$work/t5-ver.log" 2>&1
 )
 echo "PASS T5: legacy v1/v2/v3 locks fail closed with LegacyLockfile and qpk lock migrates to v4"
@@ -613,6 +624,7 @@ YAML
   cd "$work/t11-no-endpoints"
   "$qpk" lock --device "$work/profiles/no-endpoints.yaml" >"$work/t11a.log" 2>&1
   grep -Eq '^    backend: cpu$' quickpack.lock
+  "$qpk" install --frozen --device "$work/profiles/no-endpoints.yaml" >/dev/null 2>&1
   "$qpk" verify --device "$work/profiles/no-endpoints.yaml" >/dev/null 2>&1
   rm -rf .quickpack .qpk-history quickpack.lock
   "$qpk" install --device "$work/profiles/no-endpoints.yaml" >"$work/t11b.log" 2>&1
@@ -968,7 +980,7 @@ mkdir -p "$work/t14-git/pinned_dep" "$work/t14-git/extra_dep" "$work/t14-cross-s
   printf 'MIT License\nPermission is hereby granted, free of charge, without restriction.\n' > LICENSE
   printf 'pub const ver = 100;\n' > lib.zig
   git -c user.name=fixture -c user.email=fixture@example.invalid add LICENSE lib.zig
-  git -c user.name=fixture -c user.email=fixture@example.invalid commit -qm v1.0.0
+  git -c commit.gpgsign=false -c user.name=fixture -c user.email=fixture@example.invalid commit -qm v1.0.0
   git tag v1.0.0
 )
 PINNED_V100=$(git -C "$work/t14-git/pinned_dep" rev-parse HEAD)
@@ -978,7 +990,7 @@ PINNED_V100=$(git -C "$work/t14-git/pinned_dep" rev-parse HEAD)
   printf 'MIT License\nPermission is hereby granted, free of charge, without restriction.\n' > LICENSE
   printf 'pub const extra = 100;\n' > lib.zig
   git -c user.name=fixture -c user.email=fixture@example.invalid add LICENSE lib.zig
-  git -c user.name=fixture -c user.email=fixture@example.invalid commit -qm v1.0.0
+  git -c commit.gpgsign=false -c user.name=fixture -c user.email=fixture@example.invalid commit -qm v1.0.0
   git tag v1.0.0
 )
 EXTRA_V100=$(git -C "$work/t14-git/extra_dep" rev-parse HEAD)
@@ -1011,31 +1023,31 @@ YAML
   export GIT_CONFIG_VALUE_0="https://github.com/fixture/pinned_dep.git"
   export GIT_CONFIG_KEY_1="url.file://$work/t14-git/extra_dep.insteadOf"
   export GIT_CONFIG_VALUE_1="https://github.com/fixture/extra_dep.git"
-  "$qpk" lock --endpoint metal --device apple-m4 >/dev/null 2>&1
-  "$qpk" lock --endpoint cpu --device apple-m4 >/dev/null 2>&1
+  run_qpk_quiet "$qpk" lock --endpoint metal --device apple-m4
+  run_qpk_quiet "$qpk" lock --endpoint cpu --device apple-m4
 
   # Publish v1.1.0 of pinned_dep AFTER both sections locked v1.0.0.
   (
     cd "$work/t14-git/pinned_dep"
     printf 'pub const ver = 110;\n' > lib.zig
     git -c user.name=fixture -c user.email=fixture@example.invalid add lib.zig
-    git -c user.name=fixture -c user.email=fixture@example.invalid commit -qm v1.1.0
+    git -c commit.gpgsign=false -c user.name=fixture -c user.email=fixture@example.invalid commit -qm v1.1.0
     git tag v1.1.0
   )
 
   # Live store currently holds metal (contains kernels/metal_kernel, NOT kernels/cpu_kernel).
-  "$qpk" install --frozen --endpoint metal --device apple-m4 >/dev/null 2>&1
+  run_qpk_quiet "$qpk" install --frozen --endpoint metal --device apple-m4
   test -d .quickpack/kernels/metal_kernel
 
   # T14a: `qpk add extra_dep --endpoint cpu` with metal installed MUST start from a clean
   # stage, succeed without HashMismatch, replace metal_kernel with cpu_kernel, and KEEP
   # cpu/macos/arm64's existing pin on pinned_dep at v1.0.0 (NOT v1.1.0).
   QPK_DEVICE="apple-m4" \
-    "$qpk" add "github:fixture/extra_dep@^1.0.0" --name extra_dep --kind lib --endpoint cpu >/dev/null 2>&1
+    run_qpk_quiet "$qpk" add "github:fixture/extra_dep@^1.0.0" --name extra_dep --kind lib --endpoint cpu
   test ! -e .quickpack/kernels/metal_kernel
   test -d .quickpack/kernels/cpu_kernel
   test -d .quickpack/libs/extra_dep
-  "$qpk" verify --endpoint cpu --device apple-m4 >/dev/null 2>&1
+  run_qpk_quiet "$qpk" verify --endpoint cpu --device apple-m4
   qs_run_python_block python3 - "$PINNED_V100" "$EXTRA_V100" <<'PY'
 import pathlib, sys
 pinned_v100, extra_v100 = sys.argv[1:3]
@@ -1053,19 +1065,19 @@ PY
     cd "$work/t14-git/extra_dep"
     printf 'pub const extra = 120;\n' > lib.zig
     git -c user.name=fixture -c user.email=fixture@example.invalid add lib.zig
-    git -c user.name=fixture -c user.email=fixture@example.invalid commit -qm v1.2.0
+    git -c commit.gpgsign=false -c user.name=fixture -c user.email=fixture@example.invalid commit -qm v1.2.0
     git tag v1.2.0
   )
   EXTRA_V120=$(git -C "$work/t14-git/extra_dep" rev-parse HEAD)
   # Put metal back in the live store first.
-  "$qpk" lock --endpoint metal --device apple-m4 >/dev/null 2>&1
-  "$qpk" install --frozen --endpoint metal --device apple-m4 >/dev/null 2>&1
+  run_qpk_quiet "$qpk" lock --endpoint metal --device apple-m4
+  run_qpk_quiet "$qpk" install --endpoint metal --device apple-m4
   test -d .quickpack/kernels/metal_kernel
 
-  "$qpk" update extra_dep --endpoint cpu --device apple-m4 >/dev/null 2>&1
+  run_qpk_quiet "$qpk" update extra_dep --endpoint cpu --device apple-m4
   test ! -e .quickpack/kernels/metal_kernel
   test -d .quickpack/kernels/cpu_kernel
-  "$qpk" verify --endpoint cpu --device apple-m4 >/dev/null 2>&1
+  run_qpk_quiet "$qpk" verify --endpoint cpu --device apple-m4
   qs_run_python_block python3 - "$PINNED_V100" "$EXTRA_V120" <<'PY'
 import pathlib, sys
 pinned_v100, extra_v120 = sys.argv[1:3]
@@ -1080,15 +1092,15 @@ PY
   # T14c: `qpk remove cpu_kernel --endpoint cpu` while metal is installed MUST take the
   # clean-stage remove path (`use_clean_remove`), drop cpu_kernel from the cpu section,
   # keep existing pins (pinned_dep @ v1.0.0, extra_dep @ v1.2.0), and pass `qpk verify`.
-  "$qpk" install --frozen --endpoint metal --device apple-m4 >/dev/null 2>&1
+  run_qpk_quiet "$qpk" install --frozen --endpoint metal --device apple-m4
   test -d .quickpack/kernels/metal_kernel
 
-  "$qpk" remove cpu_kernel --endpoint cpu --device apple-m4 >/dev/null 2>&1
+  run_qpk_quiet "$qpk" remove cpu_kernel --endpoint cpu --device apple-m4
   test ! -e .quickpack/kernels/metal_kernel
   test ! -e .quickpack/kernels/cpu_kernel
   test -d .quickpack/libs/pinned_dep
   test -d .quickpack/libs/extra_dep
-  "$qpk" verify --endpoint cpu --device apple-m4 >/dev/null 2>&1
+  run_qpk_quiet "$qpk" verify --endpoint cpu --device apple-m4
   qs_run_python_block python3 - "$PINNED_V100" "$EXTRA_V120" <<'PY'
 import pathlib, sys
 pinned_v100, extra_v120 = sys.argv[1:3]

@@ -78,10 +78,11 @@ pub const LOCK_V4_ENTRY_KEYS = [_][]const u8{
 /// machine-local post-build `sha256:` (built outputs are verified via `.quickpack/.qpk-receipt`),
 /// requiring `prepared_sha256` on every entry, and recording `built: true` when a build ran.
 pub const LOCK_V5_ENTRY_KEYS = [_][]const u8{
-    "kind",                 "source",       "resolved",      "subdir",
-    "base_identity_sha256", "commit",       "tag",           "archive_sha256",
-    "adapter",              "patches",      "limits",        "install_path",
-    "source_sha256",        "prepared_sha256", "built",      "edges",
+    "kind",                 "source",          "resolved",      "subdir",
+    "base_identity_sha256", "commit",          "tag",           "archive_name",
+    "archive_kind",         "archive_sha256",  "adapter",       "patches",
+    "limits",               "install_path",    "source_sha256", "prepared_sha256",
+    "built",                "edges",
 };
 pub const LOCK_EDGE_KEYS = [_][]const u8{ "from", "want", "tag", "request_sha256" };
 pub const LOCK_PATCH_KEYS = [_][]const u8{ "path", "sha256" };
@@ -2799,6 +2800,24 @@ pub const LockEdge = struct {
     }
 };
 
+pub const ArchiveKind = enum {
+    source,
+    prebuilt,
+
+    pub fn asString(self: ArchiveKind) []const u8 {
+        return switch (self) {
+            .source => "source",
+            .prebuilt => "prebuilt",
+        };
+    }
+
+    pub fn parse(raw: []const u8) ?ArchiveKind {
+        if (std.mem.eql(u8, raw, "source")) return .source;
+        if (std.mem.eql(u8, raw, "prebuilt")) return .prebuilt;
+        return null;
+    }
+};
+
 pub const LockEntry = struct {
     name: []u8,
     kind: DepKind,
@@ -2812,6 +2831,10 @@ pub const LockEntry = struct {
     commit: ?[]u8 = null,
     /// Optional Lock v5 release tag (written only on `qpk lock`/`qpk update`; #1549).
     tag: ?[]u8 = null,
+    /// Optional Lock v5 release archive filename (written alongside `archive_sha256`; #1651).
+    archive_name: ?[]u8 = null,
+    /// Optional Lock v5 release archive kind (`source` or `prebuilt`; #1651).
+    archive_kind: ?ArchiveKind = null,
     /// Optional Lock v5 lowercase 64-hex SHA-256 of the downloaded release archive (#1549).
     archive_sha256: ?[]u8 = null,
     adapter: ?[]u8 = null,
@@ -2835,6 +2858,7 @@ pub const LockEntry = struct {
         if (self.base_identity_sha256) |s| a.free(s);
         if (self.commit) |s| a.free(s);
         if (self.tag) |s| a.free(s);
+        if (self.archive_name) |s| a.free(s);
         if (self.archive_sha256) |s| a.free(s);
         if (self.adapter) |s| a.free(s);
         for (self.patches.items) |*lp| lp.deinit(a);
@@ -2859,6 +2883,8 @@ pub const LockEntry = struct {
         errdefer if (com_d) |s| a.free(s);
         const tag_d = if (self.tag) |s| try a.dupe(u8, s) else null;
         errdefer if (tag_d) |s| a.free(s);
+        const arch_name_d = if (self.archive_name) |s| try a.dupe(u8, s) else null;
+        errdefer if (arch_name_d) |s| a.free(s);
         const arch_d = if (self.archive_sha256) |s| try a.dupe(u8, s) else null;
         errdefer if (arch_d) |s| a.free(s);
         const ad_d = if (self.adapter) |s| try a.dupe(u8, s) else null;
@@ -2899,6 +2925,8 @@ pub const LockEntry = struct {
             .base_identity_sha256 = base_d,
             .commit = com_d,
             .tag = tag_d,
+            .archive_name = arch_name_d,
+            .archive_kind = self.archive_kind,
             .archive_sha256 = arch_d,
             .adapter = ad_d,
             .patches = patches_d,
@@ -3703,6 +3731,22 @@ fn parsePackagesMap(
         } else null;
         errdefer if (entry_tag) |t| allocator.free(t);
 
+        const entry_archive_name: ?[]u8 = if (schema == .v5) blk_an: {
+            if (tbl.getOptionalString("archive_name", null) catch return error.InvalidLockfile) |an| {
+                if (!isSafeName(an)) return error.InvalidLockfile;
+                break :blk_an try allocator.dupe(u8, an);
+            }
+            break :blk_an null;
+        } else null;
+        errdefer if (entry_archive_name) |an| allocator.free(an);
+
+        const entry_archive_kind: ?ArchiveKind = if (schema == .v5) blk_ak: {
+            if (tbl.getOptionalString("archive_kind", null) catch return error.InvalidLockfile) |ak| {
+                break :blk_ak ArchiveKind.parse(ak) orelse return error.InvalidLockfile;
+            }
+            break :blk_ak null;
+        } else null;
+
         const entry_archive_sha: ?[]u8 = if (schema == .v5)
             try optionalLockDigest(allocator, tbl, "archive_sha256")
         else
@@ -3770,6 +3814,8 @@ fn parsePackagesMap(
             .base_identity_sha256 = base_id_d,
             .commit = com_d,
             .tag = entry_tag,
+            .archive_name = entry_archive_name,
+            .archive_kind = entry_archive_kind,
             .archive_sha256 = entry_archive_sha,
             .adapter = ad_d,
             .patches = locked_patches,
@@ -3829,6 +3875,14 @@ fn writePackagesMap(
         if (e.tag) |t| {
             try w.print("\n{s}    tag: ", .{base_indent});
             try qsyaml.writeScalar(w, t);
+        }
+        if (e.archive_name) |an| {
+            try w.print("\n{s}    archive_name: ", .{base_indent});
+            try qsyaml.writeScalar(w, an);
+        }
+        if (e.archive_kind) |ak| {
+            try w.print("\n{s}    archive_kind: ", .{base_indent});
+            try qsyaml.writeScalar(w, ak.asString());
         }
         if (e.archive_sha256) |ash| {
             try w.print("\n{s}    archive_sha256: ", .{base_indent});
@@ -3963,6 +4017,15 @@ pub const BuildMode = enum {
         return self == .build;
     }
 };
+
+/// Single owner for deciding whether a Lock v5 entry carries `built: true`.
+/// A lock entry is `built: true` iff the section allows builds, the package has an
+/// effective install-time build command, and it is not satisfied by a prebuilt archive.
+/// Independent of whether the current command actually executed the build (`lock`,
+/// `update`, `install --no-build`, `install`, and `preflight` all share this decider).
+pub fn deriveEntryBuilt(section_mode: BuildMode, has_effective_build: bool, is_prebuilt: bool) bool {
+    return section_mode.allowsBuilds() and has_effective_build and !is_prebuilt;
+}
 
 pub const LockSection = struct {
     key: []u8,

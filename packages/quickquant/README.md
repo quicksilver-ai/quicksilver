@@ -74,7 +74,6 @@ qquant convert (GGUF gguf_q4_k): 1 quantized, 0 copied, 262144 -> 36864 bytes, a
 | --- | --- |
 | `qquant formats` | Lists all formats with their size in bits per number. |
 | `qquant plans` | Lists the built-in plans. A plan gives different formats to different parts of a model. |
-| `qquant bench` | Measures the error of every format on a fixed row of test numbers. |
 | `qquant inspect <file>` | Shows the number of tensors and the size of a Safetensors file, and estimates its size in common formats. For a GGUF file, it shows the counts only. |
 | `qquant plan <file> --plan <name>` | Prints the planned format of each tensor as JSON. The text goes to standard error, so save it with `2> plan.json`. |
 | `qquant convert <in> <out>` | Converts a Safetensors file. See the options below. |

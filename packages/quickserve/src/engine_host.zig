@@ -26,8 +26,19 @@ pub const OpenError = error{
     EngineLoadFailed,
     EngineSymbolNotFound,
     EngineOpenFailed,
+    /// This process has a model open (`qe.ModelSlot`).
+    ModelAlreadyOpen,
     OutOfMemory,
 };
+
+/// Held from an open until the end of its close, for every kind of engine (#1627).
+var g_model_slot: qe.ModelSlot = .{};
+
+fn claimModelSlot(out_verdict: ?*qe.Verdict) error{ModelAlreadyOpen}!void {
+    if (g_model_slot.claim()) return;
+    if (out_verdict) |ov| ov.* = qe.Verdict.refuse(.failed, qe.ModelSlot.refusal);
+    return error.ModelAlreadyOpen;
+}
 
 pub const OpenConfig = struct {
     model_dir: []const u8,
@@ -706,6 +717,8 @@ pub const EngineHost = struct {
         out_verdict: ?*qe.Verdict,
     ) OpenError!EngineHost {
         if (out_verdict) |ov| ov.* = .{};
+        try claimModelSlot(out_verdict);
+        errdefer g_model_slot.release();
         const copied = pb.copyInExact(qe.Engine, table) catch {
             if (out_verdict) |ov| ov.* = qe.Verdict.refuse(.failed, "invalid Engine v2 dispatch table");
             return error.InvalidEngineAbi;
@@ -729,8 +742,10 @@ pub const EngineHost = struct {
         out_verdict: ?*qe.Verdict,
     ) OpenError!EngineHost {
         if (out_verdict) |ov| ov.* = .{};
+        try claimModelSlot(out_verdict);
+        errdefer g_model_slot.release();
         const library = try EngineLibrary.load(allocator, lib_path, null);
-        return openLibrary(allocator, library, cfg, created_unix, out_verdict, null, null);
+        return openLibraryInSlot(allocator, library, cfg, created_unix, out_verdict, null, null);
     }
 
     /// Open an engine from a library that `EngineLibrary.load` returned. Call it once per library.
@@ -745,7 +760,23 @@ pub const EngineHost = struct {
     ) OpenError!EngineHost {
         if (out_verdict) |ov| ov.* = .{};
         if (out_timing) |ot| ot.* = .{};
+        claimModelSlot(out_verdict) catch |err| {
+            library.closeUnused();
+            return err;
+        };
+        errdefer g_model_slot.release();
+        return openLibraryInSlot(allocator, library, cfg, created_unix, out_verdict, io_opt, out_timing);
+    }
 
+    fn openLibraryInSlot(
+        allocator: Allocator,
+        library: EngineLibrary,
+        cfg: OpenConfig,
+        created_unix: i64,
+        out_verdict: ?*qe.Verdict,
+        io_opt: ?std.Io,
+        out_timing: ?*OpenTiming,
+    ) OpenError!EngineHost {
         const t0: i128 = if (io_opt) |io| std.Io.Clock.awake.now(io).nanoseconds - library.dlopen_ns else 0;
         const img = library.image;
 
@@ -881,6 +912,7 @@ pub const EngineHost = struct {
         self.allocator.free(self.served_name_buf);
         self.allocator.destroy(self.host_state);
         self.* = undefined;
+        g_model_slot.release();
     }
 
     pub fn servedModelName(self: *const EngineHost) []const u8 {

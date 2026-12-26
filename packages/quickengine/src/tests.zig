@@ -4,6 +4,7 @@
 //! zero `mlx-serve-kit`, zero `libmlx`).
 
 const std = @import("std");
+const fsopen = @import("fsopen");
 const qe = @import("quickengine");
 const abi = qe.engine_abi;
 const mv = qe.model_vtable;
@@ -561,6 +562,7 @@ const CollectedReq = struct {
     prefilled_count: u32 = 0,
     finished_count: u32 = 0,
     reason: abi.Reason = .stop,
+    verdict: abi.Verdict = .{},
     stats: abi.Stats = .{},
     finish_details_buf: [64]u8 = undefined,
     finish_details_len: usize = 0,
@@ -629,6 +631,7 @@ const CollectedReq = struct {
             .finished => {
                 c.finished_count += 1;
                 c.reason = ev.reason;
+                c.verdict = ev.verdict;
                 if (ev.hasStats()) c.stats = ev.stats;
                 const fd = ev.finishDetailsSlice();
                 c.finish_details_len = @min(fd.len, c.finish_details_buf.len);
@@ -1610,6 +1613,7 @@ const RegistryRace = struct {
         reader_errors: std.atomic.Value(u32) = .init(0),
         readers_ready: std.atomic.Value(u32) = .init(0),
         reader_iters: std.atomic.Value(u32) = .init(0),
+        opens: std.atomic.Value(u32) = .init(0),
     };
 
     fn refusingProbe(_: abi.Str, _: abi.Str, out: *abi.Verdict) callconv(.c) bool {
@@ -1657,7 +1661,8 @@ const RegistryRace = struct {
             var info: abi.Info = undefined;
             if (e.open.?(&o, &info, &v)) |h| {
                 e.close.?(h);
-            } else {
+                _ = st.opens.fetchAdd(1, .monotonic);
+            } else if (!std.mem.eql(u8, v.whySlice(), qe.ModelSlot.refusal)) { // another reader has the one model open
                 _ = st.reader_errors.fetchAdd(1, .monotonic);
             }
             _ = st.reader_iters.fetchAdd(1, .release);
@@ -1708,6 +1713,7 @@ test "quickengine registry R04/R05: probes and engines race register until the r
     try std.testing.expect(state.full_seen.load(.acquire));
     try std.testing.expectEqual(@as(u32, 4), state.readers_ready.load(.acquire));
     try std.testing.expect(state.reader_iters.load(.acquire) > 0);
+    try std.testing.expect(state.opens.load(.acquire) > 0);
     try std.testing.expectEqual(@as(u32, 0), state.reader_errors.load(.acquire));
 
     var v: abi.Verdict = .{};
@@ -2365,6 +2371,61 @@ test "#409 E01: post-close calls, double close, and stale handle after slot reus
     try std.testing.expectEqual(@as(u32, 0), MockModel.post_close_hook_calls.load(.acquire));
 }
 
+test "one model per process: a second open is refused until the first is closed (#1627)" {
+    ensureMockRegistered();
+
+    const eng: *const abi.Engine = &qe.builtin_engine;
+    var th: TestHost = .{};
+    const host = th.host();
+    const o: abi.Open = .{
+        .model_dir = abi.Str.of("mock://nodraft"),
+        .model_type = .{},
+        .config_json = .{},
+        .context = 128,
+        .max_concurrent = 1,
+        .memory_budget = 0,
+        .settings_json = .{},
+        .options_json = .{},
+        .host = &host,
+    };
+    const Opener = struct {
+        open_args: *const abi.Open,
+        ready: *std.atomic.Value(u32),
+        handle: ?*anyopaque = null,
+        why: abi.Verdict = .{},
+
+        fn run(self: *@This()) void {
+            _ = self.ready.fetchAdd(1, .acq_rel);
+            while (self.ready.load(.acquire) < 2) std.Thread.yield() catch {};
+            var info: abi.Info = undefined;
+            self.handle = eng.open.?(self.open_args, &info, &self.why);
+        }
+    };
+
+    for (0..20) |_| {
+        // A failed open gives the place back.
+        var bad = o;
+        bad.settings_json = abi.Str.of("{}");
+        var info: abi.Info = undefined;
+        var v: abi.Verdict = .{};
+        try std.testing.expect(eng.open.?(&bad, &info, &v) == null);
+
+        // Two threads at once: one of them gets it.
+        var ready: std.atomic.Value(u32) = .init(0);
+        var openers: [2]Opener = @splat(.{ .open_args = &o, .ready = &ready });
+        const t = try std.Thread.spawn(.{}, Opener.run, .{&openers[0]});
+        openers[1].run();
+        t.join();
+        defer for (openers) |x| if (x.handle) |h| eng.close.?(h);
+        try std.testing.expect((openers[0].handle == null) != (openers[1].handle == null));
+        const refused = if (openers[0].handle == null) &openers[0] else &openers[1];
+        try std.testing.expectEqualStrings("this process already runs a model; start another process for the second one", refused.why.whySlice());
+
+        v = .{};
+        try std.testing.expect(eng.open.?(&o, &info, &v) == null);
+    }
+}
+
 test "#409 E01 (TSan): concurrent submit/cancel/status/memory/trim/tokenize/report racing with double close" {
     ensureMockRegistered();
     MockModel.post_close_hook_calls.store(0, .release);
@@ -2494,4 +2555,750 @@ test "#896 B2: Verdict.accept sanitizes invalid enum code and unterminated why w
     const acc_bad_why = abi.Verdict.accept(raw_bad_why);
     try std.testing.expectEqual(abi.Verdict.Code.failed, acc_bad_why.code);
     try std.testing.expect(std.mem.indexOf(u8, acc_bad_why.whySlice(), "invalid Verdict") != null);
+}
+
+// ── KLD Prompt-Logits Dump Causal Model & Tests ─────────────────────────────
+
+const CausalDumpModel = struct {
+    const vocab_size: usize = 16;
+    const max_tokens_buf: usize = 256;
+
+    chunk_size: u32,
+    drop_last_chunk_row: bool = false,
+    last_row_only: bool = false,
+    fail_on_pos: u32 = std.math.maxInt(u32),
+    slot_in_use: bool = false,
+    slot_tokens: [max_tokens_buf]u32 = @splat(0),
+    slot_len: u32 = 0,
+
+    var g_chunk_size: std.atomic.Value(u32) = .init(4);
+    var g_drop_last_chunk_row: std.atomic.Value(bool) = .init(false);
+    var g_last_row_only: std.atomic.Value(bool) = .init(false);
+    var g_fail_on_pos: std.atomic.Value(u32) = .init(std.math.maxInt(u32));
+    var g_cancel_on_pos: std.atomic.Value(u32) = .init(std.math.maxInt(u32));
+    var g_cancel_rt: ?*runtime.EngineRuntime = null;
+    var g_cancel_id: u64 = 0;
+
+    /// Deterministic causal logits for position `pos` depending on the full prefix `tokens[0..pos+1]`.
+    fn fillCausalLogits(prefix: []const u32, dst: []f32) void {
+        std.debug.assert(prefix.len > 0 and dst.len == vocab_size);
+        var h: u64 = 0xcbf29ce484222325;
+        for (prefix) |t| {
+            h ^= @as(u64, t) +% 0x9e3779b97f4a7c15;
+            h *%= 0x100000001b3;
+        }
+        const pos_u32: u32 = @intCast(prefix.len - 1);
+        for (0..vocab_size) |v| {
+            const mix = h ^ (@as(u64, v) *% 0xbf58476d1ce4e5b9) ^ (@as(u64, pos_u32) *% 0x94d049bb133111eb);
+            const scaled: i32 = @as(i32, @intCast(mix & 0x3ff)) - 512;
+            dst[v] = @as(f32, @floatFromInt(scaled)) / 64.0;
+        }
+        // Make argmax strictly deterministic and non-EOS (token 15 is EOS).
+        const best: usize = @intCast((h >> 16) % (vocab_size - 1));
+        dst[best] = 12.5 + @as(f32, @floatFromInt(pos_u32)) * 0.125;
+    }
+
+    fn probe(model_dir: abi.Str, _: abi.Str, out_v: *abi.Verdict) callconv(.c) bool {
+        const s = abi.items(u8, model_dir);
+        if (std.mem.startsWith(u8, s, "causal-dump://")) {
+            out_v.* = abi.Verdict.ok;
+            return true;
+        }
+        return false;
+    }
+
+    fn loadBytes(_: *const abi.Open, out_bytes: *u64) callconv(.c) abi.Verdict {
+        out_bytes.* = 4096;
+        return abi.Verdict.ok;
+    }
+
+    fn open(_: *const abi.Open, out_info: *mv.QsModelInfo, out_v: *abi.Verdict) callconv(.c) ?*anyopaque {
+        const m = std.heap.smp_allocator.create(CausalDumpModel) catch {
+            out_v.* = abi.Verdict.refuse(.failed, "oom");
+            return null;
+        };
+        m.* = .{
+            .chunk_size = g_chunk_size.load(.acquire),
+            .drop_last_chunk_row = g_drop_last_chunk_row.load(.acquire),
+            .last_row_only = g_last_row_only.load(.acquire),
+            .fail_on_pos = g_fail_on_pos.load(.acquire),
+        };
+        const eos = [_]u32{vocab_size - 1};
+        out_info.* = .{
+            .vocab_size = vocab_size,
+            .context_window = 256,
+            .max_concurrent = 2,
+            .prefill_chunk_size = m.chunk_size,
+            .name = mv.QsModelVtable.encodeName("causal-dump-model"),
+            .version = mv.QsModelVtable.encodeVersion("1.0.0"),
+        };
+        out_info.setEos(&eos);
+        out_v.* = abi.Verdict.ok;
+        return @ptrCast(m);
+    }
+
+    fn close(raw: *anyopaque) callconv(.c) void {
+        const m: *CausalDumpModel = @ptrCast(@alignCast(raw));
+        std.heap.smp_allocator.destroy(m);
+    }
+
+    fn allocSlot(
+        raw: *anyopaque,
+        _: u64,
+        _: abi.Span(u32),
+        _: *const abi.CacheHint,
+        out_slot: *u64,
+        out_cached: *u32,
+    ) callconv(.c) abi.Verdict {
+        const m: *CausalDumpModel = @ptrCast(@alignCast(raw));
+        if (m.slot_in_use) return abi.Verdict.refuse(.busy, "busy");
+        m.slot_in_use = true;
+        m.slot_len = 0;
+        out_slot.* = 1;
+        out_cached.* = 0;
+        return abi.Verdict.ok;
+    }
+
+    fn freeSlot(raw: *anyopaque, _: u64, _: u32, _: u64) callconv(.c) void {
+        const m: *CausalDumpModel = @ptrCast(@alignCast(raw));
+        m.slot_in_use = false;
+        m.slot_len = 0;
+    }
+
+    fn rewindSlot(raw: *anyopaque, _: u64, new_len: u32) callconv(.c) abi.Verdict {
+        const m: *CausalDumpModel = @ptrCast(@alignCast(raw));
+        m.slot_len = new_len;
+        return abi.Verdict.ok;
+    }
+
+    fn prefill(
+        raw: *anyopaque,
+        _: u64,
+        tokens: abi.Span(u32),
+        pos_offset: u32,
+        is_last_chunk: bool,
+        out_logits: ?[*]f32,
+        out_logits_cap: usize,
+        out_logits_len: *usize,
+    ) callconv(.c) abi.Verdict {
+        const m: *CausalDumpModel = @ptrCast(@alignCast(raw));
+        out_logits_len.* = 0;
+        const toks = abi.items(u32, tokens);
+        if (pos_offset != m.slot_len) return abi.Verdict.refuse(.failed, "offset mismatch");
+        if (pos_offset >= g_fail_on_pos.load(.acquire)) return abi.Verdict.refuse(.failed, "injected chunk failure");
+        for (toks, 0..) |t, i| {
+            m.slot_tokens[pos_offset + @as(u32, @intCast(i))] = t;
+        }
+        m.slot_len = pos_offset + @as(u32, @intCast(toks.len));
+
+        if (out_logits) |dst| {
+            if (m.last_row_only) {
+                if (is_last_chunk and m.slot_len > 0) {
+                    fillCausalLogits(m.slot_tokens[0..m.slot_len], dst[0..vocab_size]);
+                    out_logits_len.* = vocab_size;
+                }
+                return abi.Verdict.ok;
+            }
+            const want_all = out_logits_cap >= toks.len * vocab_size and (!is_last_chunk or toks.len > 1);
+            if (want_all) {
+                const rows_to_write: usize = if (m.drop_last_chunk_row and toks.len > 1)
+                    toks.len - 1
+                else
+                    toks.len;
+                for (0..rows_to_write) |i| {
+                    const end_pos = pos_offset + @as(u32, @intCast(i)) + 1;
+                    fillCausalLogits(m.slot_tokens[0..end_pos], dst[i * vocab_size .. (i + 1) * vocab_size]);
+                }
+                out_logits_len.* = rows_to_write * vocab_size;
+            } else if (is_last_chunk and m.slot_len > 0) {
+                if (out_logits_cap < vocab_size) return abi.Verdict.refuse(.failed, "cap too small");
+                fillCausalLogits(m.slot_tokens[0..m.slot_len], dst[0..vocab_size]);
+                out_logits_len.* = vocab_size;
+            }
+        }
+        if (pos_offset == g_cancel_on_pos.load(.acquire)) {
+            if (g_cancel_rt) |rt_c| rt_c.cancel(g_cancel_id);
+        }
+        return abi.Verdict.ok;
+    }
+
+    fn decodeStep(
+        raw: *anyopaque,
+        _: abi.Span(u64),
+        tokens: abi.Span(u32),
+        out_logits: [*]f32,
+        out_logits_cap: usize,
+        out_logits_len: *usize,
+    ) callconv(.c) abi.Verdict {
+        const m: *CausalDumpModel = @ptrCast(@alignCast(raw));
+        const toks = abi.items(u32, tokens);
+        if (toks.len != 1 or out_logits_cap < vocab_size) return abi.Verdict.refuse(.failed, "bad decode");
+        m.slot_tokens[m.slot_len] = toks[0];
+        m.slot_len += 1;
+        fillCausalLogits(m.slot_tokens[0..m.slot_len], out_logits[0..vocab_size]);
+        out_logits_len.* = vocab_size;
+        return abi.Verdict.ok;
+    }
+
+    fn memoryStats(_: *anyopaque, out: *abi.Memory) callconv(.c) void {
+        out.* = .{ .active = 4096, .cache = 0, .peak = 4096 };
+    }
+
+    fn vtable() mv.QsModelVtable {
+        return .{
+            .name = mv.QsModelVtable.encodeName("causal-dump-model"),
+            .model_version = mv.QsModelVtable.encodeVersion("1.0.0"),
+            .probe = probe,
+            .load_bytes = loadBytes,
+            .open = open,
+            .close = close,
+            .alloc_slot = allocSlot,
+            .free_slot = freeSlot,
+            .rewind_slot = rewindSlot,
+            .prefill = prefill,
+            .decode_step = decodeStep,
+            .memory_stats = memoryStats,
+        };
+    }
+};
+
+test "quickengine: prompt_logits_dump bit-for-bit across chunk border, 0600, symlink/write fail-closed, and mutant" {
+    const a = std.testing.allocator;
+    const vt = CausalDumpModel.vtable();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root_path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer a.free(root_path);
+
+    const dump_path = try std.fmt.allocPrint(a, "{s}/kld_dump.bin", .{root_path});
+    defer a.free(dump_path);
+    const opts_json = try std.fmt.allocPrint(a, "{{\"prompt_logits_dump\":\"{s}\"}}", .{dump_path});
+    defer a.free(opts_json);
+
+    var th: TestHost = .{};
+    const host = th.host();
+
+    // 1. Off by default: Caps.prompt_logprobs is false and prompt_logprobs request is refused.
+    {
+        CausalDumpModel.g_chunk_size.store(4, .release);
+        CausalDumpModel.g_drop_last_chunk_row.store(false, .release);
+        const o: abi.Open = .{
+            .model_dir = abi.Str.of("causal-dump://off"),
+            .model_type = .{},
+            .config_json = .{},
+            .context = 128,
+            .max_concurrent = 1,
+            .memory_budget = 0,
+            .settings_json = .{},
+            .options_json = .{},
+            .host = &host,
+        };
+        var info: abi.Info = undefined;
+        var v: abi.Verdict = .{};
+        const rt = runtime.EngineRuntime.openWithVtable(a, vt, &o, &info, &v) orelse return error.OpenFailed;
+        defer rt.close();
+        try std.testing.expect(!info.caps.prompt_logprobs);
+
+        const prompt = [_]u32{ 1, 2, 3, 4, 5 };
+        var sink = CollectedReq{};
+        const req: abi.Request = .{
+            .prompt = abi.span(u32, &prompt),
+            .max_tokens = 1,
+            .sampling = .{ .temperature = 0 },
+            .logprobs = 1,
+            .prompt_logprobs = true,
+        };
+        const sv = rt.submit(1, &req, sink.sink());
+        try std.testing.expectEqual(abi.Verdict.Code.unsupported, sv.code);
+    }
+
+    // 2. Chunked prefill (chunk_size=4) over prompt_len=11 (chunks [0..4), [4..8), [8..11))
+    //    matches single-step (chunk_size=1) bit-for-bit across all 10 rows and creates 0600 file.
+    const prompt_11 = [_]u32{ 2, 7, 1, 13, 4, 9, 0, 11, 5, 8, 3 };
+    var ref_logits: [10 * CausalDumpModel.vocab_size]f32 = undefined;
+    {
+        // Compute reference via real single-step engine path (chunk_size = 1).
+        const ref_path = try std.fmt.allocPrint(a, "{s}/kld_ref_step1.bin", .{root_path});
+        defer a.free(ref_path);
+        const ref_opts = try std.fmt.allocPrint(a, "{{\"prompt_logits_dump\":\"{s}\"}}", .{ref_path});
+        defer a.free(ref_opts);
+
+        CausalDumpModel.g_chunk_size.store(1, .release);
+        CausalDumpModel.g_drop_last_chunk_row.store(false, .release);
+        const o: abi.Open = .{
+            .model_dir = abi.Str.of("causal-dump://step1"),
+            .model_type = .{},
+            .config_json = .{},
+            .context = 128,
+            .max_concurrent = 1,
+            .memory_budget = 0,
+            .settings_json = .{},
+            .options_json = abi.Str.of(ref_opts),
+            .host = &host,
+        };
+        var info: abi.Info = undefined;
+        var v: abi.Verdict = .{};
+        const rt = runtime.EngineRuntime.openWithVtable(a, vt, &o, &info, &v) orelse return error.OpenFailed;
+        defer rt.close();
+        try std.testing.expect(info.caps.prompt_logprobs);
+
+        var sink = CollectedReq{};
+        const req: abi.Request = .{
+            .prompt = abi.span(u32, &prompt_11),
+            .max_tokens = 1,
+            .sampling = .{ .temperature = 0 },
+            .logprobs = 1,
+            .prompt_logprobs = true,
+        };
+        try std.testing.expect(rt.submit(10, &req, sink.sink()).isOk());
+        sink.waitFinished();
+        try std.testing.expectEqual(abi.Reason.length, sink.reason);
+
+        var loaded = try qe.logits_dump.readAllAlloc(a, ref_path, 1024 * 1024);
+        defer loaded.deinit(a);
+        try std.testing.expectEqual(@as(u32, 10), loaded.rows);
+        try std.testing.expectEqual(@as(u32, CausalDumpModel.vocab_size), loaded.vocab);
+        @memcpy(&ref_logits, loaded.logits);
+    }
+
+    {
+        CausalDumpModel.g_chunk_size.store(4, .release);
+        CausalDumpModel.g_drop_last_chunk_row.store(false, .release);
+        const o: abi.Open = .{
+            .model_dir = abi.Str.of("causal-dump://chunk4"),
+            .model_type = .{},
+            .config_json = .{},
+            .context = 128,
+            .max_concurrent = 1,
+            .memory_budget = 0,
+            .settings_json = .{},
+            .options_json = abi.Str.of(opts_json),
+            .host = &host,
+        };
+        var info: abi.Info = undefined;
+        var v: abi.Verdict = .{};
+        const rt = runtime.EngineRuntime.openWithVtable(a, vt, &o, &info, &v) orelse return error.OpenFailed;
+        defer rt.close();
+        try std.testing.expect(info.caps.prompt_logprobs);
+
+        // File created via fsopen with exact mode 0600.
+        var dir = try fsopen.openDir(a, fsopen.CWD, root_path, .{ .source = .typed, .max_bytes = 0 });
+        defer dir.close();
+        const st = try fsopen.statNoFollow(a, dir.fd, "kld_dump.bin");
+        try std.testing.expectEqual(fsopen.Kind.file, st.kind);
+        try std.testing.expectEqual(@as(u32, 0o600), st.mode & 0o777);
+
+        var sink = CollectedReq{};
+        const req: abi.Request = .{
+            .prompt = abi.span(u32, &prompt_11),
+            .max_tokens = 1,
+            .sampling = .{ .temperature = 0 },
+            .logprobs = 1,
+            .prompt_logprobs = true,
+        };
+        try std.testing.expect(rt.submit(11, &req, sink.sink()).isOk());
+        sink.waitFinished();
+        try std.testing.expectEqual(abi.Reason.length, sink.reason);
+
+        var loaded = try qe.logits_dump.readAllAlloc(a, dump_path, 1024 * 1024);
+        defer loaded.deinit(a);
+        try std.testing.expectEqual(@as(u32, 10), loaded.rows);
+        try std.testing.expectEqual(@as(u32, CausalDumpModel.vocab_size), loaded.vocab);
+        for (loaded.logits, ref_logits) |got, want| {
+            try std.testing.expectEqual(@as(u32, @bitCast(want)), @as(u32, @bitCast(got)));
+        }
+
+        // Also test last-chunk-len=1 boundary (prompt_len=5, chunk_size=4 -> chunks [0..4), [4..5)).
+        try tmp.dir.writeFile(runtime.io, .{ .sub_path = "kld_dump.bin", .data = "" });
+        var sink5 = CollectedReq{};
+        const req5: abi.Request = .{
+            .prompt = abi.span(u32, prompt_11[0..5]),
+            .max_tokens = 1,
+            .sampling = .{ .temperature = 0 },
+            .logprobs = 1,
+            .prompt_logprobs = true,
+        };
+        try std.testing.expect(rt.submit(12, &req5, sink5.sink()).isOk());
+        sink5.waitFinished();
+        try std.testing.expectEqual(abi.Reason.length, sink5.reason);
+
+        var loaded5 = try qe.logits_dump.readAllAlloc(a, dump_path, 1024 * 1024);
+        defer loaded5.deinit(a);
+        try std.testing.expectEqual(@as(u32, 4), loaded5.rows);
+        for (loaded5.logits, ref_logits[0 .. 4 * CausalDumpModel.vocab_size]) |got, want| {
+            try std.testing.expectEqual(@as(u32, @bitCast(want)), @as(u32, @bitCast(got)));
+        }
+
+        // Write error / symlink swap between requests fails the request closed.
+        try fsopen.unlinkAtZ(dir.fd, "kld_dump.bin", false);
+        try fsopen.createSymlinkAtZ(dir.fd, "kld_ref_step1.bin", "kld_dump.bin");
+        var sink_swap = CollectedReq{};
+        try std.testing.expect(rt.submit(13, &req5, sink_swap.sink()).isOk());
+        sink_swap.waitFinished();
+        try std.testing.expectEqual(abi.Reason.failed, sink_swap.reason);
+    }
+
+    // 3. Open-time file refusals: symlink, existing non-empty file, and existing mode wider than 0600;
+    //    existing EMPTY file with mode 0600 is accepted.
+    {
+        const o: abi.Open = .{
+            .model_dir = abi.Str.of("causal-dump://symlink"),
+            .model_type = .{},
+            .config_json = .{},
+            .context = 128,
+            .max_concurrent = 1,
+            .memory_budget = 0,
+            .settings_json = .{},
+            .options_json = abi.Str.of(opts_json),
+            .host = &host,
+        };
+        var info: abi.Info = undefined;
+        var v: abi.Verdict = .{};
+        try std.testing.expect(runtime.EngineRuntime.openWithVtable(a, vt, &o, &info, &v) == null);
+        try std.testing.expectEqual(abi.Verdict.Code.failed, v.code);
+        try std.testing.expect(std.mem.indexOf(u8, v.whySlice(), "symlink") != null);
+
+        var dir = try fsopen.openDir(a, fsopen.CWD, root_path, .{ .source = .typed, .max_bytes = 0 });
+        defer dir.close();
+
+        // Existing non-empty 0600 file -> refused at open.
+        const nonempty_path = try std.fmt.allocPrint(a, "{s}/kld_nonempty.bin", .{root_path});
+        defer a.free(nonempty_path);
+        const nonempty_opts = try std.fmt.allocPrint(a, "{{\"prompt_logits_dump\":\"{s}\"}}", .{nonempty_path});
+        defer a.free(nonempty_opts);
+        try fsopen.appendChunks(a, fsopen.CWD, nonempty_path, &.{"stale"}, 0o600, .{ .source = .output, .max_bytes = 0 });
+        var o_ne = o;
+        o_ne.options_json = abi.Str.of(nonempty_opts);
+        try std.testing.expect(runtime.EngineRuntime.openWithVtable(a, vt, &o_ne, &info, &v) == null);
+        try std.testing.expectEqual(abi.Verdict.Code.failed, v.code);
+        try std.testing.expect(std.mem.indexOf(u8, v.whySlice(), "non-empty") != null);
+
+        // Existing empty 0644 file -> refused at open (wider than 0600).
+        const wide_path = try std.fmt.allocPrint(a, "{s}/kld_wide.bin", .{root_path});
+        defer a.free(wide_path);
+        const wide_opts = try std.fmt.allocPrint(a, "{{\"prompt_logits_dump\":\"{s}\"}}", .{wide_path});
+        defer a.free(wide_opts);
+        try tmp.dir.writeFile(runtime.io, .{ .sub_path = "kld_wide.bin", .data = "" });
+        try fsopen.chmodAtZ(dir.fd, "kld_wide.bin", 0o644);
+        var o_wide = o;
+        o_wide.options_json = abi.Str.of(wide_opts);
+        try std.testing.expect(runtime.EngineRuntime.openWithVtable(a, vt, &o_wide, &info, &v) == null);
+        try std.testing.expectEqual(abi.Verdict.Code.failed, v.code);
+        try std.testing.expect(std.mem.indexOf(u8, v.whySlice(), "0600") != null);
+
+        // Existing empty 0600 file -> accepted at open (kld_run.sh pre-created empty file).
+        try fsopen.chmodAtZ(dir.fd, "kld_wide.bin", 0o600);
+        const rt_empty = runtime.EngineRuntime.openWithVtable(a, vt, &o_wide, &info, &v) orelse return error.OpenFailed;
+        rt_empty.close();
+    }
+
+    // 3b. Last-row-only engine refuses clearly on the first echoed request, naming the engine
+    //     and stating that it returns only the last row.
+    {
+        const lro_path = try std.fmt.allocPrint(a, "{s}/kld_lastrow_only.bin", .{root_path});
+        defer a.free(lro_path);
+        const lro_opts = try std.fmt.allocPrint(a, "{{\"prompt_logits_dump\":\"{s}\"}}", .{lro_path});
+        defer a.free(lro_opts);
+
+        CausalDumpModel.g_chunk_size.store(4, .release);
+        CausalDumpModel.g_last_row_only.store(true, .release);
+        defer CausalDumpModel.g_last_row_only.store(false, .release);
+
+        const o: abi.Open = .{
+            .model_dir = abi.Str.of("causal-dump://lro"),
+            .model_type = .{},
+            .config_json = .{},
+            .context = 128,
+            .max_concurrent = 1,
+            .memory_budget = 0,
+            .settings_json = .{},
+            .options_json = abi.Str.of(lro_opts),
+            .host = &host,
+        };
+        var info: abi.Info = undefined;
+        var v: abi.Verdict = .{};
+        const rt = runtime.EngineRuntime.openWithVtable(a, vt, &o, &info, &v) orelse return error.OpenFailed;
+        defer rt.close();
+
+        var sink = CollectedReq{};
+        const req: abi.Request = .{
+            .prompt = abi.span(u32, &prompt_11),
+            .max_tokens = 1,
+            .sampling = .{ .temperature = 0 },
+            .logprobs = 1,
+            .prompt_logprobs = true,
+        };
+        try std.testing.expect(rt.submit(130, &req, sink.sink()).isOk());
+        sink.waitFinished();
+        try std.testing.expectEqual(abi.Reason.failed, sink.reason);
+        const why = sink.verdict.whySlice();
+        try std.testing.expect(std.mem.indexOf(u8, why, "causal-dump-model") != null);
+        try std.testing.expect(std.mem.indexOf(u8, why, "returns only the last row") != null);
+    }
+
+    // 3c. Rollback on mid-prompt error: request 1 succeeds, then request 2 writes chunk 0
+    //     and fails on chunk 1 -> dump file is truncated back to request 1's exact size.
+    {
+        const rb2_path = try std.fmt.allocPrint(a, "{s}/kld_rollback.bin", .{root_path});
+        defer a.free(rb2_path);
+        const rb2_opts = try std.fmt.allocPrint(a, "{{\"prompt_logits_dump\":\"{s}\"}}", .{rb2_path});
+        defer a.free(rb2_opts);
+
+        CausalDumpModel.g_chunk_size.store(4, .release);
+        CausalDumpModel.g_fail_on_pos.store(4, .release);
+        defer CausalDumpModel.g_fail_on_pos.store(std.math.maxInt(u32), .release);
+
+        const o2: abi.Open = .{
+            .model_dir = abi.Str.of("causal-dump://rb"),
+            .model_type = .{},
+            .config_json = .{},
+            .context = 128,
+            .max_concurrent = 1,
+            .memory_budget = 0,
+            .settings_json = .{},
+            .options_json = abi.Str.of(rb2_opts),
+            .host = &host,
+        };
+        var info: abi.Info = undefined;
+        var v: abi.Verdict = .{};
+        const rt2 = runtime.EngineRuntime.openWithVtable(a, vt, &o2, &info, &v) orelse return error.OpenFailed;
+        defer rt2.close();
+
+        // 4-token prompt succeeds (single chunk pos=0 < 4 -> 3 rows written).
+        var sink_ok = CollectedReq{};
+        const req_ok: abi.Request = .{
+            .prompt = abi.span(u32, prompt_11[0..4]),
+            .max_tokens = 1,
+            .sampling = .{ .temperature = 0 },
+            .logprobs = 1,
+            .prompt_logprobs = true,
+        };
+        try std.testing.expect(rt2.submit(132, &req_ok, sink_ok.sink()).isOk());
+        sink_ok.waitFinished();
+        try std.testing.expectEqual(abi.Reason.length, sink_ok.reason);
+        const wm = try qe.logits_dump.currentSize(a, rb2_path);
+        try std.testing.expect(wm > 0);
+
+        // 11-token prompt writes chunk 0 ([0..4)), then fails at chunk 1 (pos=4) -> truncated back to wm!
+        var sink_fail = CollectedReq{};
+        const req_fail: abi.Request = .{
+            .prompt = abi.span(u32, &prompt_11),
+            .max_tokens = 1,
+            .sampling = .{ .temperature = 0 },
+            .logprobs = 1,
+            .prompt_logprobs = true,
+        };
+        try std.testing.expect(rt2.submit(133, &req_fail, sink_fail.sink()).isOk());
+        sink_fail.waitFinished();
+        try std.testing.expectEqual(abi.Reason.failed, sink_fail.reason);
+        try std.testing.expectEqual(wm, try qe.logits_dump.currentSize(a, rb2_path));
+
+        var loaded_rb = try qe.logits_dump.readAllAlloc(a, rb2_path, 1024 * 1024);
+        defer loaded_rb.deinit(a);
+        try std.testing.expectEqual(@as(u32, 3), loaded_rb.rows);
+
+        // 3d. Cancel during multi-chunk prefill (between chunk 0 and chunk 1) rolls back to wm.
+        CausalDumpModel.g_fail_on_pos.store(std.math.maxInt(u32), .release);
+        CausalDumpModel.g_cancel_rt = rt2;
+        CausalDumpModel.g_cancel_id = 134;
+        CausalDumpModel.g_cancel_on_pos.store(0, .release);
+        defer {
+            CausalDumpModel.g_cancel_on_pos.store(std.math.maxInt(u32), .release);
+            CausalDumpModel.g_cancel_rt = null;
+            CausalDumpModel.g_cancel_id = 0;
+        }
+        var sink_cancel_pf = CollectedReq{};
+        try std.testing.expect(rt2.submit(134, &req_fail, sink_cancel_pf.sink()).isOk());
+        sink_cancel_pf.waitFinished();
+        try std.testing.expectEqual(abi.Reason.cancelled, sink_cancel_pf.reason);
+        try std.testing.expectEqual(wm, try qe.logits_dump.currentSize(a, rb2_path));
+
+        // 3e. Cancel AFTER prefill completes (e.g., stop-sequence cancel during decode) KEEPS the complete prompt record.
+        CausalDumpModel.g_cancel_on_pos.store(std.math.maxInt(u32), .release);
+        const CancelAfterPrefillSink = struct {
+            rt: *runtime.EngineRuntime,
+            done: std.atomic.Value(bool) = .init(false),
+            reason: abi.Reason = .stop,
+
+            fn onEvent(raw: *anyopaque, id: u64, ev: *const abi.Event) callconv(.c) abi.Action {
+                const self: *@This() = @ptrCast(@alignCast(raw));
+                switch (ev.kind) {
+                    .tokens => {
+                        self.rt.cancel(id);
+                        return .stop;
+                    },
+                    .finished => {
+                        self.reason = ev.reason;
+                        self.done.store(true, .release);
+                    },
+                    else => {},
+                }
+                return .go;
+            }
+        };
+        var post_sink: CancelAfterPrefillSink = .{ .rt = rt2 };
+        const req_post_cancel: abi.Request = .{
+            .prompt = abi.span(u32, prompt_11[0..6]),
+            .max_tokens = 8,
+            .sampling = .{ .temperature = 0 },
+            .logprobs = 1,
+            .prompt_logprobs = true,
+        };
+        try std.testing.expect(rt2.submit(135, &req_post_cancel, .{
+            .ctx = @ptrCast(&post_sink),
+            .event = CancelAfterPrefillSink.onEvent,
+        }).isOk());
+        while (!post_sink.done.load(.acquire)) std.atomic.spinLoopHint();
+        try std.testing.expect(post_sink.reason == .cancelled or post_sink.reason == .stop);
+
+        var loaded_kept = try qe.logits_dump.readAllAlloc(a, rb2_path, 1024 * 1024);
+        defer loaded_kept.deinit(a);
+        try std.testing.expectEqual(@as(u32, 3 + 5), loaded_kept.rows);
+    }
+
+    // 4. Mutant test (drops the last row of a chunk):
+    //    (a) Model returning chunk_len - 1 rows fails closed inside EngineRuntime.
+    {
+        const mut_path = try std.fmt.allocPrint(a, "{s}/kld_mutant_model.bin", .{root_path});
+        defer a.free(mut_path);
+        const mut_opts = try std.fmt.allocPrint(a, "{{\"prompt_logits_dump\":\"{s}\"}}", .{mut_path});
+        defer a.free(mut_opts);
+
+        CausalDumpModel.g_chunk_size.store(4, .release);
+        CausalDumpModel.g_drop_last_chunk_row.store(true, .release);
+        defer CausalDumpModel.g_drop_last_chunk_row.store(false, .release);
+
+        const o: abi.Open = .{
+            .model_dir = abi.Str.of("causal-dump://mutant"),
+            .model_type = .{},
+            .config_json = .{},
+            .context = 128,
+            .max_concurrent = 1,
+            .memory_budget = 0,
+            .settings_json = .{},
+            .options_json = abi.Str.of(mut_opts),
+            .host = &host,
+        };
+        var info: abi.Info = undefined;
+        var v: abi.Verdict = .{};
+        const rt = runtime.EngineRuntime.openWithVtable(a, vt, &o, &info, &v) orelse return error.OpenFailed;
+        defer rt.close();
+
+        var sink = CollectedReq{};
+        const req: abi.Request = .{
+            .prompt = abi.span(u32, &prompt_11),
+            .max_tokens = 1,
+            .sampling = .{ .temperature = 0 },
+            .logprobs = 1,
+            .prompt_logprobs = true,
+        };
+        try std.testing.expect(rt.submit(14, &req, sink.sink()).isOk());
+        sink.waitFinished();
+        try std.testing.expectEqual(abi.Reason.failed, sink.reason);
+    }
+
+    //    (b) Mutant writer that drops the last row of a chunk is caught by row-count & parity checks.
+    {
+        const mut_writer_path = try std.fmt.allocPrint(a, "{s}/kld_mutant_writer.bin", .{root_path});
+        defer a.free(mut_writer_path);
+        try qe.logits_dump.validatePath(a, mut_writer_path);
+
+        // Chunk 0 ([0..4)) drops its last row (writes 3 instead of 4), chunk 1 ([4..8)) writes 4,
+        // chunk 2 ([8..11)) writes 2 -> total 9 != 10 and row 3 diverges from reference!
+        try qe.logits_dump.appendRows(a, mut_writer_path, 3, CausalDumpModel.vocab_size, ref_logits[0 .. 3 * CausalDumpModel.vocab_size]);
+        try qe.logits_dump.appendRows(a, mut_writer_path, 4, CausalDumpModel.vocab_size, ref_logits[4 * CausalDumpModel.vocab_size .. 8 * CausalDumpModel.vocab_size]);
+        try qe.logits_dump.appendRows(a, mut_writer_path, 2, CausalDumpModel.vocab_size, ref_logits[8 * CausalDumpModel.vocab_size .. 10 * CausalDumpModel.vocab_size]);
+
+        var mut_loaded = try qe.logits_dump.readAllAlloc(a, mut_writer_path, 1024 * 1024);
+        defer mut_loaded.deinit(a);
+        try std.testing.expect(mut_loaded.rows != 10);
+        // Row 3 of the mutant dump is actually reference row 4 (shifted), so bit-for-bit check catches it.
+        const row3_off = 3 * CausalDumpModel.vocab_size;
+        var any_diff = false;
+        for (0..CausalDumpModel.vocab_size) |j| {
+            if (@as(u32, @bitCast(mut_loaded.logits[row3_off + j])) != @as(u32, @bitCast(ref_logits[row3_off + j]))) {
+                any_diff = true;
+                break;
+            }
+        }
+        try std.testing.expect(any_diff);
+    }
+
+    // 5. Concurrent two-request serialization: opening with max_concurrent=2 + prompt_logits_dump
+    //    forces info.max_concurrent == 1, and two requests submitted at once produce two whole,
+    //    separate, non-interleaved row sets across chunk borders.
+    {
+        const conc_path = try std.fmt.allocPrint(a, "{s}/kld_concurrent.bin", .{root_path});
+        defer a.free(conc_path);
+        const conc_opts = try std.fmt.allocPrint(a, "{{\"prompt_logits_dump\":\"{s}\"}}", .{conc_path});
+        defer a.free(conc_opts);
+
+        CausalDumpModel.g_chunk_size.store(4, .release);
+        CausalDumpModel.g_drop_last_chunk_row.store(false, .release);
+
+        const o: abi.Open = .{
+            .model_dir = abi.Str.of("causal-dump://conc"),
+            .model_type = .{},
+            .config_json = .{},
+            .context = 128,
+            .max_concurrent = 2,
+            .memory_budget = 0,
+            .settings_json = .{},
+            .options_json = abi.Str.of(conc_opts),
+            .host = &host,
+        };
+        var info: abi.Info = undefined;
+        var v: abi.Verdict = .{};
+        const rt = runtime.EngineRuntime.openWithVtable(a, vt, &o, &info, &v) orelse return error.OpenFailed;
+        defer rt.close();
+        try std.testing.expectEqual(@as(u32, 1), info.max_concurrent);
+
+        const prompt_a = [_]u32{ 1, 3, 5, 7, 9, 11 }; // 6 tokens -> 5 rows across chunk_size=4
+        const prompt_b = [_]u32{ 2, 4, 6, 8, 10, 12, 14 }; // 7 tokens -> 6 rows across chunk_size=4
+
+        var sink_a = CollectedReq{};
+        var sink_b = CollectedReq{};
+        const req_a: abi.Request = .{
+            .prompt = abi.span(u32, &prompt_a),
+            .max_tokens = 1,
+            .sampling = .{ .temperature = 0 },
+            .logprobs = 1,
+            .prompt_logprobs = true,
+        };
+        const req_b: abi.Request = .{
+            .prompt = abi.span(u32, &prompt_b),
+            .max_tokens = 1,
+            .sampling = .{ .temperature = 0 },
+            .logprobs = 1,
+            .prompt_logprobs = true,
+        };
+
+        try std.testing.expect(rt.submit(20, &req_a, sink_a.sink()).isOk());
+        try std.testing.expect(rt.submit(21, &req_b, sink_b.sink()).isOk());
+        sink_a.waitFinished();
+        sink_b.waitFinished();
+        try std.testing.expectEqual(abi.Reason.length, sink_a.reason);
+        try std.testing.expectEqual(abi.Reason.length, sink_b.reason);
+
+        var loaded = try qe.logits_dump.readAllAlloc(a, conc_path, 1024 * 1024);
+        defer loaded.deinit(a);
+        try std.testing.expectEqual(@as(u32, 11), loaded.rows);
+        try std.testing.expectEqual(@as(u32, CausalDumpModel.vocab_size), loaded.vocab);
+
+        var want_a: [5 * CausalDumpModel.vocab_size]f32 = undefined;
+        for (0..5) |p| {
+            CausalDumpModel.fillCausalLogits(prompt_a[0 .. p + 1], want_a[p * CausalDumpModel.vocab_size .. (p + 1) * CausalDumpModel.vocab_size]);
+        }
+        var want_b: [6 * CausalDumpModel.vocab_size]f32 = undefined;
+        for (0..6) |p| {
+            CausalDumpModel.fillCausalLogits(prompt_b[0 .. p + 1], want_b[p * CausalDumpModel.vocab_size .. (p + 1) * CausalDumpModel.vocab_size]);
+        }
+
+        const ab_match = std.mem.eql(u8, std.mem.sliceAsBytes(loaded.logits[0..want_a.len]), std.mem.sliceAsBytes(&want_a)) and
+            std.mem.eql(u8, std.mem.sliceAsBytes(loaded.logits[want_a.len..]), std.mem.sliceAsBytes(&want_b));
+        const ba_match = std.mem.eql(u8, std.mem.sliceAsBytes(loaded.logits[0..want_b.len]), std.mem.sliceAsBytes(&want_b)) and
+            std.mem.eql(u8, std.mem.sliceAsBytes(loaded.logits[want_b.len..]), std.mem.sliceAsBytes(&want_a));
+        try std.testing.expect(ab_match or ba_match);
+    }
 }

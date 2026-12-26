@@ -146,8 +146,8 @@ On another computer, run `qpk install --frozen`. It installs exactly what the lo
 The author of a `github:` package can publish a version as a GitHub release, with `qpk publish --apply`. When you add such a package by its version, `qpk` uses the release:
 
 - It downloads the archive of the release instead of a clone, and checks its SHA-256. A dependency with a `files:` list still uses a clone.
-- If the release has a ready-built archive for your kind of computer, `qpk` does not build the package. To take the source archive instead, add `--from-source` to `qpk lock` or `qpk update`, and to every later `qpk install` of that lock. The lock does not remember this choice. If the option does not match the lock, `qpk install` can stop with `HashMismatch`.
-- The lock records the tag and the SHA-256 of the archive. `qpk install --frozen` stops with `RefMoved` if the tag moved or is gone, and with `HashMismatch` if the archive changed.
+- If the release has a ready-built archive for your kind of computer, `qpk` does not build the package. To take the source archive instead, add `--from-source` to `qpk lock` or `qpk update`. The lock records the chosen archive, so a later `qpk install` or `qpk install --frozen` replays it without repeating `--from-source`. Passing `--from-source` against a lock that chose a ready-built archive fails closed and prints the relock command.
+- The lock records the tag, archive name and kind (`source` or `prebuilt`), and SHA-256 of the archive. `qpk install --frozen` stops with `RefMoved` if the tag moved or is gone, and with `HashMismatch` if the archive changed.
 
 `qpk publish --apply` needs the command `gh` and a clean working tree (`git status` shows nothing). Check out the default branch, and push your commit to it first. In a script, add `--yes`. The command makes a signed tag and pushes it. A published version cannot change, so raise the version to correct a mistake.
 

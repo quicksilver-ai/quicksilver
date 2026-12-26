@@ -10,6 +10,8 @@ Use it when you have your own model code, in Zig or C, and want [`qsrv`](../quic
 
 Do not use it to run an existing model: it contains no model. It also handles text tokens only. It refuses requests with images, audio, a grammar or a thinking limit.
 
+A process runs one model at a time. While one is open, the next open is refused. To run a second model, start another process.
+
 ## Example
 
 This engine repeats the prompt. It needs no GPU and no weights, but it has every function that a real model needs.
