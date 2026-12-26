@@ -2112,6 +2112,7 @@ fn createMlxServeTextModule(
         \\pub const stream_gate = @import("mlx_serve/src/host/chat/reasoning/stream_gate.zig");
         \\pub const think_tags = @import("mlx_serve/src/host/chat/reasoning/think_tags.zig");
         \\pub const muse = @import("mlx_serve/src/host/chat/reasoning/muse.zig");
+        \\pub const inkling = @import("mlx_serve/src/host/chat/reasoning/inkling.zig");
         \\
     );
     return b.createModule(.{
