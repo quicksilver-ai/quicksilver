@@ -26,7 +26,6 @@ const graphs = fusion.graphs;
 const gen_table = fusion.gen_table;
 const nax_int8_graphs = @import("nax_int8_graphs");
 const nax_bf16_graphs = @import("nax_bf16_graphs");
-const attn_graphs = @import("attn_graphs");
 const nax_graphs = @import("nax_graphs");
 const ops_graphs = @import("ops_graphs");
 const kg_ops = @import("quickgroup_ops");
@@ -35,7 +34,6 @@ const ALL_PHASE1_AOT_MATRIX =
     graphs.PHASE1_AOT_MATRIX ++
     nax_int8_graphs.PHASE1_AOT_MATRIX ++
     nax_bf16_graphs.PHASE1_AOT_MATRIX ++
-    attn_graphs.PHASE1_AOT_MATRIX ++
     nax_graphs.PHASE1_AOT_MATRIX ++
     ops_graphs.PHASE1_AOT_MATRIX;
 
@@ -43,7 +41,6 @@ const ALL_DEVICE_SMOKE_GRAPHS =
     graphs.DEVICE_SMOKE_GRAPHS ++
     nax_int8_graphs.DEVICE_SMOKE_GRAPHS ++
     nax_bf16_graphs.DEVICE_SMOKE_GRAPHS ++
-    attn_graphs.DEVICE_SMOKE_GRAPHS ++
     nax_graphs.DEVICE_SMOKE_GRAPHS ++
     ops_graphs.DEVICE_SMOKE_GRAPHS;
 
@@ -954,6 +951,62 @@ fn appendMetalUnitsOutput(
     try outputs.append(allocator, .{ .fname = metal_units_fname, .data = metal_units_src });
 }
 
+const ExternalConsumerHeader = struct {
+    hdr_name: []const u8,
+    owner_tag: []const u8,
+    reason: []const u8,
+    backends: c.BackendMask,
+    is_metal4: bool,
+    math_modes: MathModeMask,
+};
+
+/// Shared `.qkh.hpp` headers kept in `packages/groups/fusion/kernels/` for external
+/// downstream consumers after all in-repo prototype graphs emitting them were removed
+/// (#1644). A header row with no emitted unit compiles nothing in this repo's Linux AOT
+/// job (`turbonax`'s own build compiles these headers via its graphs); registering them
+/// here accounts for every on-disk `.qkh.hpp` in `manifest.tsv` while failing closed
+/// (`error.ExternalHeaderAlreadyInManifest`) if an in-repo graph emits one again.
+const EXTERNAL_CONSUMER_HEADERS = [_]ExternalConsumerHeader{
+    .{
+        .hdr_name = "fusion/drf04_hooks.qkh.hpp",
+        .owner_tag = "external_consumer",
+        .reason = "turbonax groups/dflash2 via fusion.graphs.graph_drf04_swiglu and fusion.graphs.node_store_bf16_hw_elem",
+        .backends = .{ .metal = true, .cuda = false, .hip = false, .rdna4_hsa = false },
+        .is_metal4 = false,
+        .math_modes = .{ .mlx_safe = true },
+    },
+    .{
+        .hdr_name = "fusion/head_norm_rope_core.qkh.hpp",
+        .owner_tag = "external_consumer",
+        .reason = "turbonax groups/dflash2 via fusion.graphs.graph_drf05_qkv_norm_rope",
+        .backends = .{ .metal = true, .cuda = false, .hip = false, .rdna4_hsa = false },
+        .is_metal4 = false,
+        .math_modes = .{ .mlx_safe = true },
+    },
+};
+
+fn appendExternalConsumerHeaders(
+    allocator: std.mem.Allocator,
+    disk_units: []const kg_common.PortableUnit,
+    manifest_headers: *std.ArrayList(ManifestHeaderEntry),
+    entries: []const ExternalConsumerHeader,
+) !void {
+    for (entries) |ext| {
+        if (ext.reason.len == 0) return error.MissingExternalHeaderReason;
+        if (lookupDiskUnit(disk_units, ext.hdr_name) == null) return error.MissingKernelHeader;
+        const rel = if (std.mem.startsWith(u8, ext.hdr_name, FUSION_INC_PREFIX))
+            ext.hdr_name[FUSION_INC_PREFIX.len..]
+        else
+            ext.hdr_name;
+        for (manifest_headers.items) |existing| {
+            if (std.mem.eql(u8, existing.path, rel)) {
+                return error.ExternalHeaderAlreadyInManifest;
+            }
+        }
+        try recordHeaderManifest(allocator, manifest_headers, ext.hdr_name, ext.owner_tag, ext.backends, ext.is_metal4, ext.math_modes);
+    }
+}
+
 const DeviceEmitFilter = struct {
     /// Optional path to `--only-file` list read inside `emitDeviceMslBundle`.
     only_file_path: ?[]const u8 = null,
@@ -1032,7 +1085,6 @@ fn parseOnlyList(allocator: std.mem.Allocator, text: []const u8) !std.StringHash
     }
     return map;
 }
-
 fn emitDeviceMslBundle(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -1096,6 +1148,10 @@ fn emitDeviceMslBundle(
     }
 
     try filter.verifyAllRequestedMatched();
+
+    if (filter.only_ids == null and filter.backendAllowed(.metal)) {
+        try appendExternalConsumerHeaders(allocator, disk_units, &manifest_headers, &EXTERNAL_CONSUMER_HEADERS);
+    }
 
     try appendMetalUnitsOutput(allocator, &outputs, mod_entries.items);
 
@@ -1426,7 +1482,7 @@ test "gen_main: emitManifestTsv derives backends, metal_std, and runtime math_mo
 test "gen_main: unitIncludeName resolves multi-package kernel group prefixes cleanly" {
     const a = std.testing.allocator;
     const cases = [_]struct { path: []const u8, want: []const u8 }{
-        .{ .path = "packages/groups/attn/kernels/shared/pr2_kv_append_core.qkh.hpp", .want = "attn/shared/pr2_kv_append_core.qkh.hpp" },
+        .{ .path = "packages/groups/ops/kernels/ops_matmul_core.qkh.hpp", .want = "ops/ops_matmul_core.qkh.hpp" },
         .{ .path = "packages/groups/fusion/kernels/map_core.qkh.hpp", .want = "fusion/map_core.qkh.hpp" },
         .{ .path = "packages/groups/nax_bf16/kernels/nax_bf16_matmul_core.qkh.hpp", .want = "nax_bf16/nax_bf16_matmul_core.qkh.hpp" },
         .{ .path = "packages/groups/nax_int8/kernels/nax_int8_matmul_core.qkh.hpp", .want = "nax_int8/nax_int8_matmul_core.qkh.hpp" },
@@ -1518,6 +1574,10 @@ test "gen_main: two-stage split-K stage 2 unit row and nax_int8_epilogues header
         }
     }
 
+    for (EXTERNAL_CONSUMER_HEADERS) |ext| {
+        try addHeader(a, io, tmp.dir, tmp_abs, &seen_names, &stub_paths, ext.hdr_name);
+    }
+
     const out_dir = try std.fs.path.join(a, &.{ tmp_abs, "out_dev" });
     defer a.free(out_dir);
     var no_filter: DeviceEmitFilter = .{};
@@ -1530,6 +1590,8 @@ test "gen_main: two-stage split-K stage 2 unit row and nax_int8_epilogues header
     var found_epilogues_hdr = false;
     var found_mlx_silu_unit = false;
     var found_mlx_hooks_hdr = false;
+    var found_drf04_hdr = false;
+    var found_head_norm_rope_hdr = false;
     var lines = std.mem.splitScalar(u8, manifest_bytes, '\n');
     _ = lines.next(); // header
     while (lines.next()) |line| {
@@ -1542,7 +1604,7 @@ test "gen_main: two-stage split-K stage 2 unit row and nax_int8_epilogues header
         const metal_std = cols.next() orelse continue;
         const math_modes = cols.next() orelse continue;
 
-        if (std.mem.eql(u8, kind, "unit") and std.mem.eql(u8, path, "nax_gemm_i8_b256f_splitk2_s2_metal.metal")) {
+        if (std.mem.eql(u8, kind, "unit") and std.mem.eql(u8, path, "nax_gemm_i8_b256f_bf16_metal.metal")) {
             found_splitk2_s2 = true;
             try std.testing.expectEqualStrings("metal", backends);
         }
@@ -1562,11 +1624,25 @@ test "gen_main: two-stage split-K stage 2 unit row and nax_int8_epilogues header
             try std.testing.expectEqualStrings("metal3.2", metal_std);
             try std.testing.expectEqualStrings("mlx_safe", math_modes);
         }
+        if (std.mem.eql(u8, kind, "header") and std.mem.eql(u8, path, "drf04_hooks.qkh.hpp")) {
+            found_drf04_hdr = true;
+            try std.testing.expectEqualStrings("metal", backends);
+            try std.testing.expectEqualStrings("metal3.2", metal_std);
+            try std.testing.expectEqualStrings("mlx_safe", math_modes);
+        }
+        if (std.mem.eql(u8, kind, "header") and std.mem.eql(u8, path, "head_norm_rope_core.qkh.hpp")) {
+            found_head_norm_rope_hdr = true;
+            try std.testing.expectEqualStrings("metal", backends);
+            try std.testing.expectEqualStrings("metal3.2", metal_std);
+            try std.testing.expectEqualStrings("mlx_safe", math_modes);
+        }
     }
     try std.testing.expect(found_splitk2_s2);
     try std.testing.expect(found_epilogues_hdr);
     try std.testing.expect(found_mlx_silu_unit);
     try std.testing.expect(found_mlx_hooks_hdr);
+    try std.testing.expect(found_drf04_hdr);
+    try std.testing.expect(found_head_norm_rope_hdr);
 
     // Embedded MLX prelude is prepended automatically when only `.qkh.hpp` headers are passed on CLI.
     const mlx_silu_src = try tmp.dir.readFileAlloc(io, "out_dev/mlx_u1_silu_v_bf16_metal.metal", a, .limited(4 * 1024 * 1024));
@@ -1596,12 +1672,12 @@ test "gen_main: aggregate AOT and device matrices preserve exact per-group count
             .mlx_abi => dev_mlx_abi += 1,
         }
     }
-    try std.testing.expectEqual(@as(usize, 100), dev_qwen4);
+    try std.testing.expectEqual(@as(usize, 0), dev_qwen4);
     try std.testing.expectEqual(@as(usize, 18), dev_smoke);
     try std.testing.expectEqual(nax_bf16_graphs.DEVICE_SMOKE_GRAPHS.len + nax_graphs.DEVICE_SMOKE_GRAPHS.len, dev_nax_bf16);
-    try std.testing.expectEqual(@as(usize, 42), dev_nax_int8);
-    try std.testing.expectEqual(@as(usize, 22), dev_attn);
-    try std.testing.expectEqual(@as(usize, 5), dev_attn_precise);
+    try std.testing.expectEqual(@as(usize, 7), dev_nax_int8);
+    try std.testing.expectEqual(@as(usize, 0), dev_attn);
+    try std.testing.expectEqual(@as(usize, 0), dev_attn_precise);
     var ops_dev_native_precise: usize = 0;
     var ops_dev_mlx_abi: usize = 0;
     for (ops_graphs.DEVICE_SMOKE_GRAPHS) |entry| {
@@ -1638,12 +1714,12 @@ test "gen_main: aggregate AOT and device matrices preserve exact per-group count
             .mlx_abi => aot_mlx_abi += 1,
         }
     }
-    try std.testing.expectEqual(@as(usize, 100), aot_qwen4);
+    try std.testing.expectEqual(@as(usize, 0), aot_qwen4);
     try std.testing.expectEqual(@as(usize, 40), aot_smoke);
     try std.testing.expectEqual(nax_bf16_graphs.PHASE1_AOT_MATRIX.len + nax_graphs.PHASE1_AOT_MATRIX.len, aot_nax_bf16);
-    try std.testing.expectEqual(@as(usize, 42), aot_nax_int8);
-    try std.testing.expectEqual(@as(usize, 22), aot_attn);
-    try std.testing.expectEqual(@as(usize, 5), aot_attn_precise);
+    try std.testing.expectEqual(@as(usize, 7), aot_nax_int8);
+    try std.testing.expectEqual(@as(usize, 0), aot_attn);
+    try std.testing.expectEqual(@as(usize, 0), aot_attn_precise);
     var ops_aot_native_precise: usize = 0;
     var ops_aot_mlx_abi: usize = 0;
     for (ops_graphs.PHASE1_AOT_MATRIX) |entry| {
@@ -1853,6 +1929,10 @@ test "gen_main (#962): emitDeviceMslBundle createDirPath failure has no double-f
         }
     }
 
+    for (EXTERNAL_CONSUMER_HEADERS) |ext| {
+        try addHeader(a, io, tmp.dir, tmp_abs, &seen_names, &stub_paths, ext.hdr_name);
+    }
+
     // Create a regular file at `not_a_dir` so createDirPath fails after metal_units_* are appended to outputs.
     try tmp.dir.writeFile(io, .{ .sub_path = "not_a_dir", .data = "blocker\n" });
     const bad_out_dir = try std.fs.path.join(a, &.{ tmp_abs, "not_a_dir", "out_dev" });
@@ -1988,5 +2068,63 @@ test "error-path: parseOnlyList" {
             m.deinit(alloc);
         }
     }.run, .{list_src});
+    try std.testing.expect(runs >= 2);
+}
+
+test "error-path: appendExternalConsumerHeaders" {
+    const a = std.testing.allocator;
+    const disk_units = [_]kg_common.PortableUnit{
+        .{ .name = "fusion/drf04_hooks.qkh.hpp", .source = "// stub\n" },
+        .{ .name = "fusion/head_norm_rope_core.qkh.hpp", .source = "// stub\n" },
+    };
+
+    for (EXTERNAL_CONSUMER_HEADERS) |ext| {
+        try std.testing.expect(ext.reason.len > 0);
+    }
+
+    // Plant an in-repo graph row for drf04_hooks.qkh.hpp; appendExternalConsumerHeaders MUST fail closed.
+    var manifest_headers: std.ArrayList(ManifestHeaderEntry) = .empty;
+    defer {
+        for (manifest_headers.items) |*mh| mh.deinit(a);
+        manifest_headers.deinit(a);
+    }
+    try recordHeaderManifest(
+        a,
+        &manifest_headers,
+        "fusion/drf04_hooks.qkh.hpp",
+        "planted_in_repo_graph",
+        .{ .metal = true, .cuda = false, .hip = false, .rdna4_hsa = false },
+        false,
+        .{ .mlx_safe = true },
+    );
+    try std.testing.expectError(
+        error.ExternalHeaderAlreadyInManifest,
+        appendExternalConsumerHeaders(a, &disk_units, &manifest_headers, &EXTERNAL_CONSUMER_HEADERS),
+    );
+
+    // Missing file on disk fails closed with MissingKernelHeader.
+    var empty_headers: std.ArrayList(ManifestHeaderEntry) = .empty;
+    defer {
+        for (empty_headers.items) |*mh| mh.deinit(a);
+        empty_headers.deinit(a);
+    }
+    try std.testing.expectError(
+        error.MissingKernelHeader,
+        appendExternalConsumerHeaders(a, disk_units[0..1], &empty_headers, &EXTERNAL_CONSUMER_HEADERS),
+    );
+
+    // OOM fault injection via qsgate (EP-1-groups).
+    const qsgate = @import("qsgate");
+    const runs = try qsgate.run(struct {
+        fn run(alloc: std.mem.Allocator, units: []const kg_common.PortableUnit) !void {
+            var hdrs: std.ArrayList(ManifestHeaderEntry) = .empty;
+            defer {
+                for (hdrs.items) |*mh| mh.deinit(alloc);
+                hdrs.deinit(alloc);
+            }
+            try appendExternalConsumerHeaders(alloc, units, &hdrs, &EXTERNAL_CONSUMER_HEADERS);
+            try std.testing.expectEqual(EXTERNAL_CONSUMER_HEADERS.len, hdrs.items.len);
+        }
+    }.run, .{&disk_units});
     try std.testing.expect(runs >= 2);
 }

@@ -85,7 +85,7 @@ jobs:
           (cd packages/groups/common && zig build test)
           FUSION_OUT="${RUNNER_TEMP}/fusion-device-msl"
           rm -rf "${FUSION_OUT}"
-          zig-out/bin/qs-fusion-gen --device-msl "${FUSION_OUT}" packages/groups/*/kernels/*.qkh.hpp packages/groups/*/kernels/*/*.qkh.hpp
+          zig-out/bin/qs-fusion-gen --device-msl "${FUSION_OUT}" packages/groups/*/kernels/*.qkh.hpp
           scripts/ci/run-test scripts/check-kernel-groups-aot.sh --validator zig-out/bin/qs-kg-validate --fusion-dir "${FUSION_OUT}"
 
       - name: Verify gate-runner receipts
