@@ -2924,11 +2924,10 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
         .imports = &.{
             .{ .name = "quicksilver", .module = qs_test_mod },
-            .{ .name = "quickmlx", .module = qmlx_test_pkg_mod },
             .{ .name = "quickweights", .module = qw_test_pkg_mod },
         },
     });
-    const registry_tests = addQsTest(b, "registry-lifecycle-test", registry_test_mod, filters);
+    const registry_tests= addQsTest(b, "registry-lifecycle-test", registry_test_mod, filters);
     const run_registry = b.addRunArtifact(registry_tests);
     run_registry.has_side_effects = true;
     test_step.dependOn(&run_registry.step);
@@ -2967,11 +2966,10 @@ pub fn build(b: *std.Build) void {
         .sanitize_thread = true,
         .imports = &.{
             .{ .name = "quicksilver", .module = qs_tsan_mod },
-            .{ .name = "quickmlx", .module = qmlx_tsan_mod },
             .{ .name = "quickweights", .module = qw_tsan_mod },
         },
     });
-    const registry_tsan_tests = addQsTest(b, "registry-lifecycle-tsan-test", registry_tsan_mod, filters);
+    const registry_tsan_tests= addQsTest(b, "registry-lifecycle-tsan-test", registry_tsan_mod, filters);
     const run_registry_tsan = b.addRunArtifact(registry_tsan_tests);
     run_registry_tsan.has_side_effects = true;
     b.step("registry-tsan-test", "Run Registry lifecycle tests under ThreadSanitizer").dependOn(&run_registry_tsan.step);
