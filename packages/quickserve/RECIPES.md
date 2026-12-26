@@ -180,7 +180,7 @@ A command option replaces the value from a recipe. `--engine-options` and `--def
 | `engine_options` | `--engine-options '{"name":value}'` |
 | `defaults` | `--defaults '{"temperature":0}'` |
 
-To see the result, add the same options to `qsrv recipe show`. For the memory limit, the option wins over the environment variable, and that wins over the recipe. The value 0 means "not set".
+To see the result, add the same options to `qsrv recipe show`. For the memory limit, the option wins over the environment variable, and that wins over the recipe. For `context`, `max_concurrent` and `memory_budget_mb`, the value 0 means "not set": it never replaces another value.
 
 ## Put recipes in an engine package
 
