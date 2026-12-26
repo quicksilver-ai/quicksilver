@@ -7118,3 +7118,18 @@ test "http (#1822): classifyAcceptErrno keeps listener alive on transient resour
     try std.testing.expectEqual(qs.HttpServer.AcceptAction.fatal_listener, qs.HttpServer.classifyAcceptErrno(.BADF));
     try std.testing.expectEqual(qs.HttpServer.AcceptAction.fatal_listener, qs.HttpServer.classifyAcceptErrno(.INVAL));
 }
+
+test "diag (#1821): hashBinaryFileSha256Hex hashes OS executablePathAlloc directly" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    const self_exe = try std.process.executablePathAlloc(io, gpa);
+    defer gpa.free(self_exe);
+
+    const h1 = qs.diag.hashBinaryFileSha256Hex(gpa, self_exe) orelse return error.TestUnexpectedResult;
+    const h2 = qs.diag.hashBinaryFileSha256Hex(gpa, self_exe) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings(&h1, &h2);
+    for (h1) |c| {
+        try std.testing.expect((c >= '0' and c <= '9') or (c >= 'a' and c <= 'f'));
+    }
+}
