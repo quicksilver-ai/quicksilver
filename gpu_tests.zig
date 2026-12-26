@@ -14,6 +14,7 @@ comptime {
     _ = @import("src/gpu_tests/matmul.zig");
     _ = @import("src/gpu_tests/sdpa.zig");
     _ = @import("src/gpu_tests/runtime.zig");
+    _ = @import("packages/quickmlx/test/gpu/sdpa.zig");
     _ = @import("packages/quickmlx/test/gpu/mlx_compat.zig");
     _ = @import("src/gpu_tests/llm_ext.zig");
     _ = @import("src/gpu_tests/llm_native.zig");
@@ -25,7 +26,7 @@ comptime {
     _ = @import("src/gpu_tests/fusion_nax_bf16.zig");
     _ = @import("src/gpu_tests/fusion_nax_int8.zig");
     _ = @import("src/gpu_tests/fusion_x.zig");
-    _ = @import("src/gpu_tests/codec_edge_red.zig");
+    _ = @import("packages/quickmlx/test/gpu/codec_edge_red.zig");
     _ = @import("src/gpu_tests/owners.zig");
     _ = @import("packages/quickmlx/test/gpu/mxfp.zig");
     _ = @import("packages/quickmlx/test/gpu/nax_mxfp_codecs_parity.zig");

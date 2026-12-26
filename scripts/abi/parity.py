@@ -1488,7 +1488,7 @@ def selftest():
     with tempfile.TemporaryDirectory() as tmpdir:
         td = Path(tmpdir)
         hdr = '# Host-dependent allowances.\nkind\tid\tdevice\tremover\n'
-        valid_gpu_test = 'src.gpu_tests.sdpa.test.gpu: #667 qs_elem_slice5b layer_norm (qs_ln_f32, qs_ln_f16, qs_ln_bf16, affine + null weight/bias) bit-exact vs Stock MLX 0.33.0'
+        valid_gpu_test = 'packages.quickmlx.test.gpu.sdpa.test.gpu: #667 qs_elem_slice5b layer_norm (qs_ln_f32, qs_ln_f16, qs_ln_bf16, affine + null weight/bias) bit-exact vs Stock MLX 0.33.0'
         empty_p = td/'empty.tsv'
         empty_p.write_bytes(hdr.encode())
         if load_host_dependent(empty_p) != set():
