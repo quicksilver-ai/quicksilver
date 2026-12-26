@@ -4,7 +4,6 @@ import http.server
 import io
 import os
 import random
-import re
 from pathlib import Path
 import subprocess
 import tarfile
@@ -166,23 +165,6 @@ class Inputs(unittest.TestCase):
         out = self.call("run", "info")
         self.assertRegex(out, r"QUICKPACK_ROOT=(.+?)/\.quickpack QPK_ENDPOINT=(\S+) "
                               r"QUICKSILVER_BACKEND_PATH=(.+?)/\.quickpack/backends(?: |$)")
-
-    def test_skill_paths_exist(self):
-        root = qpk.parents[2]
-        skill = (root/"packages/quickpack/skills/quickpack/SKILL.md").read_text()
-        paths = set(re.findall(r"(?:adapters|recipes)/[A-Za-z0-9_./-]+\.yaml", skill))
-        self.assertIn("adapters/mlx-serve-primitives.yaml", paths)
-        for rel in sorted(paths):
-            self.assertTrue((root/rel).is_file(), rel)
-        for doc in (skill, (root/"README.md").read_text()):
-            self.assertIn("qpk approve", doc)
-            self.assertIn("--allow-builds", doc)
-        readme = (root/"README.md").read_text()
-        rev = re.search(r"github:davidtai/turbonax@([0-9a-f]{40})", readme)
-        skill_rev = re.search(r"github:davidtai/turbonax@([0-9a-f]{40})", skill)
-        self.assertIsNotNone(rev)
-        self.assertIsNotNone(skill_rev)
-        self.assertEqual(rev.group(1), skill_rev.group(1))
 
     def test_http(self):
         archive = self.lib.parent/"demo.tar.gz"

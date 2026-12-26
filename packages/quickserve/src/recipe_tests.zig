@@ -3630,3 +3630,118 @@ test "quickserve (#1708): --engine-options, --defaults, and HTTP JSON accept dep
         try std.testing.expect(std.mem.indexOf(u8, bad.err.message, "maximum nesting depth (128)") != null);
     }
 }
+
+test "quickserve: warns in one line when an engine package brings no recipes" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root_abs = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root_abs);
+
+    // 1. Engine package without a recipes/ directory (no project recipes) -> one warning line, defaults unchanged.
+    try tmp.dir.createDirPath(io, "pkg_no_recipes");
+    const pkg_no_recipes = try std.fs.path.join(gpa, &.{ root_abs, "pkg_no_recipes" });
+    defer gpa.free(pkg_no_recipes);
+    {
+        var log_buf: std.Io.Writer.Allocating = .init(gpa);
+        defer log_buf.deinit();
+        var rset = try qs.recipes.loadServeRecipeSetWithEmbeddedDetail(gpa, io, &.{}, pkg_no_recipes, null, null, null, &log_buf.writer);
+        defer rset.deinit(gpa);
+        try std.testing.expectEqual(@as(usize, 0), rset.recipes.len);
+        const logged = log_buf.written();
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, logged, "\n"));
+        try std.testing.expect(std.mem.indexOf(u8, logged, pkg_no_recipes) != null);
+        try std.testing.expect(std.mem.indexOf(u8, logged, "no recipes") != null);
+        try std.testing.expect(std.mem.indexOf(u8, logged, "engine defaults") != null);
+
+        var apple10 = try makeApple10Profile(gpa, false);
+        defer apple10.deinit(gpa);
+        var res = try qs.recipes.resolveServeConfig(gpa, .{
+            .device = &apple10,
+            .backend = "metal",
+            .set = &rset,
+        }, null);
+        defer res.deinit(gpa);
+        try std.testing.expectEqual(@as(usize, 0), res.chain.len);
+        try std.testing.expectEqual(@as(u32, 0), res.context);
+    }
+
+    // 2. Engine package with an empty recipes/ directory -> still emits one warning line.
+    try tmp.dir.createDirPath(io, "pkg_empty_recipes/recipes");
+    const pkg_empty_recipes = try std.fs.path.join(gpa, &.{ root_abs, "pkg_empty_recipes" });
+    defer gpa.free(pkg_empty_recipes);
+    {
+        var log_buf: std.Io.Writer.Allocating = .init(gpa);
+        defer log_buf.deinit();
+        var rset = try qs.recipes.loadServeRecipeSetWithEmbeddedDetail(gpa, io, &.{}, pkg_empty_recipes, null, null, null, &log_buf.writer);
+        defer rset.deinit(gpa);
+        try std.testing.expectEqual(@as(usize, 0), rset.recipes.len);
+        const logged = log_buf.written();
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, logged, "\n"));
+        try std.testing.expect(std.mem.indexOf(u8, logged, pkg_empty_recipes) != null);
+        try std.testing.expect(std.mem.indexOf(u8, logged, "no recipes") != null);
+    }
+
+    // 3. Engine package without recipes inside a project that HAS local recipes/ -> warns once, project recipes still apply.
+    try tmp.dir.createDirPath(io, "proj_with_recipes/recipes/metal");
+    try tmp.dir.writeFile(io, .{ .sub_path = "proj_with_recipes/quickpack.yaml", .data = "name: proj\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "proj_with_recipes/recipes/metal/default.yaml", .data = METAL_DEFAULT_YAML });
+    const proj_with_recipes = try std.fs.path.join(gpa, &.{ root_abs, "proj_with_recipes" });
+    defer gpa.free(proj_with_recipes);
+    {
+        var log_buf: std.Io.Writer.Allocating = .init(gpa);
+        defer log_buf.deinit();
+        var rset = try qs.recipes.loadServeRecipeSetWithEmbeddedDetail(gpa, io, &.{}, pkg_no_recipes, proj_with_recipes, null, null, &log_buf.writer);
+        defer rset.deinit(gpa);
+        try std.testing.expectEqual(@as(usize, 1), rset.recipes.len);
+        const logged = log_buf.written();
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, logged, "\n"));
+        try std.testing.expect(std.mem.indexOf(u8, logged, pkg_no_recipes) != null);
+        try std.testing.expect(std.mem.indexOf(u8, logged, "project recipes") != null);
+
+        var apple10 = try makeApple10Profile(gpa, false);
+        defer apple10.deinit(gpa);
+        var res = try qs.recipes.resolveServeConfig(gpa, .{
+            .device = &apple10,
+            .backend = "metal",
+            .set = &rset,
+        }, null);
+        defer res.deinit(gpa);
+        try std.testing.expectEqual(@as(u32, 8192), res.context);
+    }
+
+    // 4. Engine package WITH recipes -> silent (zero warning lines).
+    try tmp.dir.createDirPath(io, "pkg_with_recipes/recipes/metal");
+    try tmp.dir.writeFile(io, .{ .sub_path = "pkg_with_recipes/recipes/metal/default.yaml", .data = METAL_DEFAULT_YAML });
+    const pkg_with_recipes = try std.fs.path.join(gpa, &.{ root_abs, "pkg_with_recipes" });
+    defer gpa.free(pkg_with_recipes);
+    {
+        var log_buf: std.Io.Writer.Allocating = .init(gpa);
+        defer log_buf.deinit();
+        var rset = try qs.recipes.loadServeRecipeSetWithEmbeddedDetail(gpa, io, &.{}, pkg_with_recipes, null, null, null, &log_buf.writer);
+        defer rset.deinit(gpa);
+        try std.testing.expectEqual(@as(usize, 1), rset.recipes.len);
+        try std.testing.expectEqual(@as(usize, 0), log_buf.written().len);
+    }
+
+    // 5. Builtin engine (embedded) or bare dylib (engine_pkg_dir = null) -> silent.
+    {
+        const embedded = [_]qd.RecipeBuffer{
+            .{ .path = "recipes/metal/default.yaml", .bytes = METAL_DEFAULT_YAML },
+        };
+        var log_buf: std.Io.Writer.Allocating = .init(gpa);
+        defer log_buf.deinit();
+        var rset = try qs.recipes.loadServeRecipeSetWithEmbeddedDetail(gpa, io, &embedded, null, null, null, null, &log_buf.writer);
+        defer rset.deinit(gpa);
+        try std.testing.expectEqual(@as(usize, 0), log_buf.written().len);
+    }
+    {
+        var log_buf: std.Io.Writer.Allocating = .init(gpa);
+        defer log_buf.deinit();
+        var rset = try qs.recipes.loadServeRecipeSetWithEmbeddedDetail(gpa, io, &.{}, null, null, null, null, &log_buf.writer);
+        defer rset.deinit(gpa);
+        try std.testing.expectEqual(@as(usize, 0), log_buf.written().len);
+    }
+}

@@ -496,15 +496,27 @@ const RequestInbox = struct {
     }
 
     fn cancel(self: *RequestInbox, id: u64) void {
-        self.mu.lockUncancelable(io);
-        defer self.mu.unlock(io);
-        for (self.reqs.items) |r| {
-            if (r.id == id) {
-                r.cancelled.store(true, .release);
-                break;
+        var removed: ?*Req = null;
+        {
+            self.mu.lockUncancelable(io);
+            defer self.mu.unlock(io);
+            for (self.reqs.items, 0..) |r, idx| {
+                if (r.id == id) {
+                    if (r.state == .waiting) {
+                        removed = self.reqs.orderedRemove(idx);
+                        self.publishStatusLocked();
+                    } else {
+                        r.cancelled.store(true, .release);
+                        self.cond.broadcast(io);
+                    }
+                    break;
+                }
             }
         }
-        self.cond.broadcast(io);
+        if (removed) |r| {
+            r.emitFinished(.cancelled, abi.Verdict.ok);
+            self.freeReq(r);
+        }
     }
 
     fn markClosing(self: *RequestInbox) void {
