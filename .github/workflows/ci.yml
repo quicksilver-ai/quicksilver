@@ -650,7 +650,14 @@ jobs:
           QS_GATE_RECEIPT_FILE: ${{ env.QS_GATE_RECEIPT_FILE }}.cpu
         run: |
           scripts/ci/run-test scripts/test-qpk-zig-build-cache.sh "$PWD/zig-out/bin/qpk"
-          scripts/ci/run-test scripts/check-qpk-recovery.sh
+
+      # A step of its own: it shares nothing with the one before, so a Mac run outside CI can do both at the same time.
+      - name: macOS Quickpack recovery check (push or full-scope PR; the Linux check runs on every PR)
+        timeout-minutes: 15
+        if: ${{ !cancelled() && steps.build-qpk.outcome == 'success' && (github.event_name == 'push' || (needs.ci-plan.outputs.parity_scope == 'full' && needs.ci-plan.outputs.gpu_test_scope == 'full' && needs.ci-plan.outputs.run_linux_quickpack == 'true')) }}
+        env:
+          QS_GATE_RECEIPT_FILE: ${{ env.QS_GATE_RECEIPT_FILE }}.cpu
+        run: scripts/ci/run-test scripts/check-qpk-recovery.sh
 
       - name: Verify macOS CPU & Quickpack gate-runner receipts
         if: ${{ !cancelled() && steps.build-qpk.outcome == 'success' }}
