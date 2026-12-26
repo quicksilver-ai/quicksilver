@@ -1173,7 +1173,7 @@ pub const ReleaseArchiveOutcome = union(enum) {
     missing: MissingReleaseReason,
 };
 
-fn hasKnownPublisherKey(
+pub fn hasKnownPublisherKey(
     a: Allocator,
     repo_slug: []const u8,
     host: PrebuiltHost,
@@ -2383,7 +2383,7 @@ pub fn verifyFrozenEntryReleasePin(
             .missing => |reason| {
                 std.debug.print(
                     "qpk: frozen pin failed for '{s}': public release '{s}' not found ({s})\n",
-                    .{ entry.name, tag, reason.detail() },
+                    .{ entry.name, tag, reason.describe() },
                 );
                 return error.ArchiveDigestMismatch;
             },
@@ -2812,7 +2812,7 @@ pub fn verifySourceReleaseTreeHasNoBinaries(
     }
 }
 
-test "error-path: validateGithubApiBase, resolveGithubApiBase, validateNextPageUrl, parseHttpResponse, parsePublicReleasesPageJsonAlloc, parsePublicReleasesJsonAlloc, collectReleaseTagPrefixesForPackageAlloc, filterListingByPublicReleasesAlloc, parseReleaseMetadataJsonAlloc, BinaryEntry.clone, cloneBinaryEntries, formatPrebuiltSelectionNoteAlloc, ReleaseMetadata.selectArchiveForHost, ReleaseMetadata.selectLockedArchiveForHost, checkSectionArchiveFlags, verifyReleaseSignature, authorizeReleaseArchive, authorizeUnsignedGitFallbackForTag, fetchPublicReleasesAlloc, ReleaseListingCache.getOrFetch, parseGithubTagVerificationJsonAlloc, fetchGithubTagVerificationAlloc, resolveVerifiedArchiveForRelease, resolveVerifiedArchiveDirect, verifyDownloadedArchive, verifyFrozenEntryReleasePin, collectDeclaredPrebuiltBinariesAlloc, validateAbiForPackageKind, minVersionStr, verifyPrebuiltTreeAgainstManifest, verifySourceReleaseTreeHasNoBinaries" {
+test "error-path: validateGithubApiBase, resolveGithubApiBase, validateNextPageUrl, parseHttpResponse, parsePublicReleasesPageJsonAlloc, parsePublicReleasesJsonAlloc, collectReleaseTagPrefixesForPackageAlloc, filterListingByPublicReleasesAlloc, parseReleaseMetadataJsonAlloc, BinaryEntry.clone, cloneBinaryEntries, formatPrebuiltSelectionNoteAlloc, ReleaseMetadata.selectArchiveForHost, ReleaseMetadata.selectLockedArchiveForHost, checkSectionArchiveFlags, verifyReleaseSignature, authorizeReleaseArchive, hasKnownPublisherKey, authorizeUnsignedGitFallbackForTag, fetchPublicReleasesAlloc, ReleaseListingCache.getOrFetch, parseGithubTagVerificationJsonAlloc, fetchGithubTagVerificationAlloc, resolveVerifiedArchiveForRelease, resolveVerifiedArchiveDirect, verifyDownloadedArchive, verifyFrozenEntryReleasePin, collectDeclaredPrebuiltBinariesAlloc, validateAbiForPackageKind, minVersionStr, verifyPrebuiltTreeAgainstManifest, verifySourceReleaseTreeHasNoBinaries" {
     const a = std.testing.allocator;
     const io = std.testing.io;
 
@@ -3210,6 +3210,7 @@ test "error-path: validateGithubApiBase, resolveGithubApiBase, validateNextPageU
             } else |err| {
                 if (err == error.OutOfMemory) return error.OutOfMemory;
             }
+            _ = try hasKnownPublisherKey(alloc, "demo/repo", mh);
             if (authorizeUnsignedGitFallbackForTag(alloc, "demo/repo", "demo-v0.1.0", "demo", mh, .no_release)) {} else |err| {
                 if (err == error.OutOfMemory) return error.OutOfMemory;
             }

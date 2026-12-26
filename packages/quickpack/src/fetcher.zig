@@ -4142,10 +4142,10 @@ pub fn installDepWithOptions(
                                 // `release.json` / `SHA256SUMS` or `QPK_GITHUB_API_URL=off`.
                                 if (options.locked_archive_sha256 != null and eff_reason != .api_disabled) {
                                     std.debug.print(
-                                        "qpk: refusing unsigned git fallback for '{s}' ({s}) tag '{s}': locked release archive is missing {s}\n",
-                                        .{ dep.name, slug, tag_s, eff_reason.detail() },
+                                        "qpk: refusing unsigned git fallback for '{s}' ({s}) tag '{s}': locked release archive cannot be verified ({s})\n",
+                                        .{ dep.name, slug, tag_s, eff_reason.describe() },
                                     );
-                                    return FetchError.UntrustedRelease;
+                                    return FetchError.HashMismatch;
                                 }
                                 const known_pub = release_fetch.hasKnownPublisherKey(allocator, slug, eff_host) catch |err| return mapReleaseFetchErr(err);
                                 if (known_pub) {
