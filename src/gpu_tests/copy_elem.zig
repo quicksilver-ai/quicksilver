@@ -4308,6 +4308,52 @@ test "gpu: #1666 a hadamard transform of more than 2^31 elements is refused, not
     try std.testing.expect(std.mem.indexOf(u8, text, "2147491840 elements") != null);
 }
 
+/// Transforms `rows` rows of 2^20 that hold a 1 and then zeros, so every result is 1.
+/// The first wrong element of the first and the last 16 rows, or null when they are right.
+fn fftFirstWrong(s: qs.mlx.mlx_stream, rows: c_int) !?usize {
+    const m = qs.mlx;
+    const N = 1 << 20;
+    const host = try std.testing.allocator.alloc([2]f32, N);
+    defer std.testing.allocator.free(host);
+    @memset(host, .{ 0, 0 });
+    host[0] = .{ 1, 0 };
+    var made: [3]m.mlx_array = @splat(.{});
+    defer for (made) |a| {
+        _ = m.mlx_array_free(a);
+    };
+    made[0] = test_operands.mlxElements([2]f32, host, &.{ 1, N }, .complex64);
+    try std.testing.expectEqual(0, m.mlx_broadcast_to(&made[1], made[0], &[_]c_int{ rows, N }, 2, s));
+    if (m.mlx_fft_fftn(&made[2], made[1], &[_]c_int{N}, 1, &[_]c_int{1}, 1, .backward, s) != 0) return error.Refused;
+    try std.testing.expectEqual(0, m.mlx_array_eval(made[2]));
+    for ([_]c_int{ 0, rows - 16 }) |first| {
+        var part: [2]m.mlx_array = @splat(.{});
+        defer for (part) |a| {
+            _ = m.mlx_array_free(a);
+        };
+        try std.testing.expectEqual(0, m.mlx_slice(&part[0], made[2], &[_]c_int{ first, 0 }, 2, &[_]c_int{ first + 16, N }, 2, &[_]c_int{ 1, 1 }, 2, s));
+        try std.testing.expectEqual(0, m.mlx_real(&part[1], part[0], s));
+        try std.testing.expectEqual(0, m.mlx_array_eval(part[1]));
+        const got = (m.mlx_array_data_float32(part[1]) orelse return error.NoData)[0 .. 16 * N];
+        if (std.mem.indexOfNone(f32, got, &.{1})) |i| return @as(usize, @intCast(first)) * N + i;
+    }
+    return null;
+}
+
+test "gpu: #1666 a four-step fft of more than 2^31 elements is refused, not half done" {
+    const m = qs.mlx;
+    var l = try Large.init(50);
+    defer l.deinit();
+    try std.testing.expectEqual(null, try fftFirstWrong(l.s, 2048));
+    if (fftFirstWrong(l.s, 2048 + 16)) |wrong| {
+        std.debug.print("first wrong element: {any}\n", .{wrong});
+        return error.NotRefused;
+    } else |err| try std.testing.expectEqual(error.Refused, err);
+    var buf: [1024]u8 = undefined;
+    const text = m.takeError(&buf) orelse return error.NoMessage;
+    errdefer std.debug.print("{s}\n", .{text});
+    try std.testing.expect(std.mem.indexOf(u8, text, "2164260864 elements") != null);
+}
+
 test "gpu: #1666 a refusal names the size and the limit" {
     const m = qs.mlx;
     const s = m.mlx_default_gpu_stream_new();
