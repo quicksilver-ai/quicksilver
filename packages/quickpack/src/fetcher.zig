@@ -1201,9 +1201,6 @@ pub const InstallOptions = struct {
     /// Internal: optional out-slot populated with the missing 64-hex digest on offline `StoreMiss`
     /// so `GraphResolver` can emit the full forward dependency chain without truncation.
     offline_miss_digest: ?*[64]u8 = null,
-    /// Internal: optional out-slot set to `true` when a `github:` release under `.prebuilt` lock
-    /// policy fell back to `source_archive` because no ready-built asset matched this host (#1784 PR B).
-    fell_back_from_prebuilt_out: ?*bool = null,
 };
 
 fn parentDirOf(path: []const u8) []const u8 {
@@ -3864,7 +3861,6 @@ pub fn installDepWithOptions(
     //   If absent from the shared store, fail closed immediately with `StoreMiss` (zero network).
     var cloned_from_src_store = false;
     var cloned_prepared_tree = false;
-    var fetched_from_release = false;
     // Dependencies with local patches or an adapter overlay must always build from source so
     // mutations are applied to the source tree and `prepared_sha256` is platform-independent
     // across machines (never hashing a patched prebuilt tree).
@@ -4054,6 +4050,7 @@ pub fn installDepWithOptions(
             if (target_ref.len == 0 or target_ref[0] == '-') return FetchError.MissingSourceField;
             const expected = try Expected.parse(bound_sha);
 
+            var fetched_from_release = false;
             if (dep.source == .github and dep.files.items.len == 0) {
                 const candidate_tag = eff_bound_tag orelse options.locked_tag;
                 if (candidate_tag) |tag_s| {
@@ -4797,6 +4794,44 @@ pub fn installDepWithOptions(
         }
     }
 
+    // B1-r (#1784 PR B + #1641 D3): single condition independent of fetch path (no matching
+    // prebuilt asset, cold `--offline` `store/src` clone, or `QPK_GITHUB_API_URL=off` git clone):
+    // whenever a `.prebuilt`-policy lock entry materializes as source (`!skip_build_prebuilt`)
+    // during an install/frozen replay (`!options.allow_resolution or options.run_builds`) and
+    // its manifest declares `source_only` dependencies omitted from a ready-built lock, refuse
+    // cleanly BEFORE running any build script or approval prompt.
+    const policy_is_prebuilt = resolved_archive_kind == .prebuilt or
+        (resolved_archive_kind == null and resolved_archive_sha256 != null);
+    if (policy_is_prebuilt and !skip_build_prebuilt and (!options.allow_resolution or options.run_builds)) {
+        if (effective_pkg_manifest) |pm| {
+            var missing_so: std.ArrayListUnmanaged([]const u8) = .empty;
+            defer missing_so.deinit(allocator);
+            for (pm.deps.items) |*cd| {
+                if (cd.optional or !cd.matchesEndpoint(active_endpoint)) continue;
+                if (skipsSourceOnlyChild(resolved_archive_kind, resolved_archive_sha256 != null, cd)) {
+                    try missing_so.append(allocator, cd.name);
+                }
+            }
+            if (missing_so.items.len > 0) {
+                const eff_host = effectivePrebuiltHost(options, dep.kind);
+                const slot_name = options.store_name orelse dep.name;
+                std.debug.print(
+                    "qpk: '{s}' has no ready-built release asset available for {s}/{s}, and building it from source requires source_only dependencies (",
+                    .{ slot_name, eff_host.os, eff_host.arch },
+                );
+                for (missing_so.items, 0..) |mname, mi| {
+                    if (mi > 0) std.debug.print(", ", .{});
+                    std.debug.print("{s}", .{mname});
+                }
+                std.debug.print(
+                    ") omitted from a ready-built lock; run `qpk lock --from-source` or `qpk install --from-source` to lock and build from source\n",
+                    .{},
+                );
+                return FetchError.LockFlagConflict;
+            }
+        }
+    }
+
     const effective_section_mode: manifest.BuildMode = if (options.section_build_mode == .build or options.run_builds) .build else .no_build;
     const derived_built = manifest.deriveEntryBuilt(effective_section_mode, effective_build != null, false);
     if (options.expected_fingerprint != null) {
@@ -5124,9 +5159,6 @@ pub fn installDepWithOptions(
     const commit_outcome = try commitStagedInstall(allocator, install_rel, final_install_rel);
     if (commit_outcome == .moved) {
         keep_staged_dir = true;
-    }
-    if (options.fell_back_from_prebuilt_out) |out| {
-        out.* = fetched_from_release and !force_source and !skip_build_prebuilt;
     }
 
     return .{
@@ -6365,7 +6397,6 @@ const GraphResolver = struct {
         var manifest_store_root: []const u8 = self.options.store_root;
         var manifest_pkg_name: []const u8 = key;
         var offline_miss_digest: [64]u8 = @splat('0');
-        var fell_back_from_prebuilt = false;
 
         if (use_walk_cache) {
             const cache_root = try self.ensureStagedCacheRoot();
@@ -6436,7 +6467,6 @@ const GraphResolver = struct {
                     .section_build_mode = self.options.section_build_mode,
                     .locked_built = locked_built,
                     .offline_miss_digest = &offline_miss_digest,
-                    .fell_back_from_prebuilt_out = &fell_back_from_prebuilt,
                 }) catch |err| {
                     if (err == FetchError.StoreMiss) self.reportOfflineStoreMiss(&offline_miss_digest, requester_from, key);
                     return err;
@@ -6543,7 +6573,6 @@ const GraphResolver = struct {
                     .section_build_mode = self.options.section_build_mode,
                     .locked_built = locked_built,
                     .offline_miss_digest = &offline_miss_digest,
-                    .fell_back_from_prebuilt_out = &fell_back_from_prebuilt,
                 }) catch |err| {
                     if (err == FetchError.StoreMiss) self.reportOfflineStoreMiss(&offline_miss_digest, requester_from, key);
                     return err;
@@ -6678,36 +6707,6 @@ const GraphResolver = struct {
         };
         if (child_manifest_opt) |*child_m| {
             errdefer child_m.deinit();
-            // B1 (#1784 PR B + #1641 D3): on an install/frozen replay where a `.prebuilt`-locked
-            // package fell back to source because no ready-built asset matched this host, refuse
-            // cleanly if its source build depends on `source_only: true` packages omitted from
-            // the ready-built lock (instead of falling into raw `UnboundEdge` or building without them).
-            if (fell_back_from_prebuilt and !use_walk_cache) {
-                var missing_so: std.ArrayListUnmanaged([]const u8) = .empty;
-                defer missing_so.deinit(a);
-                for (child_m.deps.items) |*cd| {
-                    if (cd.optional or !cd.matchesEndpoint(self.active_endpoint)) continue;
-                    if (skipsSourceOnlyChild(child_archive_kind, child_has_archive_sha, cd)) {
-                        try missing_so.append(a, cd.name);
-                    }
-                }
-                if (missing_so.items.len > 0) {
-                    const eff_host = effectivePrebuiltHost(self.options, dep.kind);
-                    std.debug.print(
-                        "qpk: '{s}' has no ready-built release asset for {s}/{s}, and its source build requires source_only dependencies (",
-                        .{ key_owned, eff_host.os, eff_host.arch },
-                    );
-                    for (missing_so.items, 0..) |mname, mi| {
-                        if (mi > 0) std.debug.print(", ", .{});
-                        std.debug.print("{s}", .{mname});
-                    }
-                    std.debug.print(
-                        ") omitted from a ready-built lock; run `qpk lock --from-source` or `qpk install --from-source` to lock and build from source\n",
-                        .{},
-                    );
-                    return FetchError.LockFlagConflict;
-                }
-            }
             try self.frames.append(a, .{
                 .project = child_m.*,
                 .parent = key_owned,

@@ -2206,6 +2206,16 @@ def main():
         print("PASS T16 (#1808): auto-built source archive rejects .gitattributes export-ignore/export-subst before tag/release and accepts non-mutating .gitattributes")
 
         # ── T18 (#1784 PR B): `source_only: true` skipped on ready-built install, walked on --from-source ──
+        pdir_so_rt = os.path.join(repo_dir, "packages/pkg-so-rt")
+        os.makedirs(pdir_so_rt, exist_ok=True)
+        with open(os.path.join(pdir_so_rt, "quickpack.yaml"), "w") as f:
+            f.write(
+                "package:\n"
+                "  name: pkg-so-rt\n"
+                "  version: 0.1.0\n"
+                "  kind: lib\n"
+                "  license: Apache-2.0\n"
+            )
         pdir_so = os.path.join(repo_dir, "packages/pkg-so-pb")
         os.makedirs(pdir_so, exist_ok=True)
         so_manifest = (
@@ -2216,6 +2226,8 @@ def main():
             "  license: Apache-2.0\n"
             "bin:\n"
             "  so-tool: bin/so-tool\n"
+            "scripts:\n"
+            "  build: \"echo built-from-source > built.marker\"\n"
             "libs:\n"
             "  untagged-build-lib:\n"
             "    source: github\n"
@@ -2224,10 +2236,10 @@ def main():
             "    version: \"^9.9.9\"\n"
             "    endpoints: [cpu]\n"
             "    source_only: true\n"
-            "  pkg-a:\n"
+            "  pkg-so-rt:\n"
             "    source: github\n"
             "    repo: demo/monorepo\n"
-            "    subdir: packages/pkg-a\n"
+            "    subdir: packages/pkg-so-rt\n"
             "    version: \"^0.1.0\"\n"
             "    endpoints: [cpu]\n"
         )
@@ -2320,6 +2332,14 @@ def main():
             f"B2 publish --check must refuse non-source_only publish:false sibling: rc={r_bad_pub.returncode}\n{r_bad_pub.stderr}"
         )
 
+        # Publish pkg-so-rt (runtime dep signed with ssh_sign_priv so demo trust verifies both).
+        r_pub_so_rt = run_cmd(
+            [qpk, "publish", "--apply", "--yes", "--package", "pkg-so-rt", "--sign-key", ssh_sign_priv],
+            cwd=repo_dir,
+            env=base_env,
+        )
+        assert "published pkg-so-rt-v0.1.0" in r_pub_so_rt.stdout, r_pub_so_rt.stdout
+
         # Publish pkg-so-pb (package-root auto-built source archive + signed ready-built asset).
         so_pb_tar, so_meta_path = make_so_prebuilt("pkg-so-pb", "bin/so-tool", so_manifest)
         run_cmd(
@@ -2366,6 +2386,7 @@ def main():
         t18_env = t14_env.copy()
         t18_env["QUICKPACK_HOME"] = os.path.join(work, "t18-qpk-home")
         os.makedirs(t18_env["QUICKPACK_HOME"], exist_ok=True)
+        run_cmd([qpk, "trust", "add", "demo", ssh_sign_pub], env=t18_env)
 
         # Row 1: lock + install + warm `--frozen` (preflight uses single skipsSourceOnlyChild predicate).
         c_so_pb = os.path.join(work, "consumer-t18-pb")
@@ -2375,7 +2396,7 @@ def main():
         run_cmd([qpk, "lock", "--endpoint", "cpu"], cwd=c_so_pb, env=t18_env)
         lock_so_pb = open(os.path.join(c_so_pb, "quickpack.lock")).read()
         assert "pkg-so-pb:" in lock_so_pb, lock_so_pb
-        assert "pkg-a:" in lock_so_pb, f"non-source_only runtime dep pkg-a must still be walked:\n{lock_so_pb}"
+        assert "pkg-so-rt:" in lock_so_pb, f"non-source_only runtime dep pkg-so-rt must still be walked:\n{lock_so_pb}"
         assert "untagged-build-lib:" not in lock_so_pb, f"source_only dep must be skipped:\n{lock_so_pb}"
         run_cmd([qpk, "install", "--endpoint", "cpu"], cwd=c_so_pb, env=t18_env)
         assert not os.path.exists(os.path.join(c_so_pb, ".quickpack/libs/untagged-build-lib"))
@@ -2388,18 +2409,16 @@ def main():
         t18_cold_env = t14_env.copy()
         t18_cold_env["QUICKPACK_HOME"] = os.path.join(work, "t18-cold-home")
         os.makedirs(t18_cold_env["QUICKPACK_HOME"], exist_ok=True)
+        run_cmd([qpk, "trust", "add", "demo", ssh_sign_pub], env=t18_cold_env)
         run_cmd([qpk, "clean"], cwd=c_so_pb, env=t18_cold_env)
         run_cmd([qpk, "install", "--frozen", "--endpoint", "cpu"], cwd=c_so_pb, env=t18_cold_env)
 
         # Row 4: `qpk update pkg-so-pb`.
         run_cmd([qpk, "update", "pkg-so-pb", "--endpoint", "cpu"], cwd=c_so_pb, env=t18_env)
         lock_after_upd = open(os.path.join(c_so_pb, "quickpack.lock")).read()
-        assert "untagged-build-lib:" not in lock_after_upd and "pkg-a:" in lock_after_upd, lock_after_upd
+        assert "untagged-build-lib:" not in lock_after_upd and "pkg-so-rt:" in lock_after_upd, lock_after_upd
 
-        # Row 5 + Row 3b: host with NO matching ready-built asset ->
-        #   (a) `qpk lock` produces BYTE-IDENTICAL lockfile to ready-built host (D3 determinism),
-        #   (b) `qpk install --frozen` refuses with clear B1 message (not UnboundEdge),
-        #   (c) cold `qpk install --offline` after store/src is populated skips source_only cleanly!
+        # Row 5 + Row 3b: no-match host (D3 lock equality, --frozen and cold --offline refuse).
         so_rel_json_path = state.asset_path("pkg-so-pb-v0.1.0", "release.json")
         so_sums_path = state.asset_path("pkg-so-pb-v0.1.0", "SHA256SUMS")
         so_sig_path = state.asset_path("pkg-so-pb-v0.1.0", "SHA256SUMS.sig")
@@ -2439,23 +2458,32 @@ def main():
             nm_t18_env = t14_env.copy()
             nm_t18_env["QUICKPACK_HOME"] = os.path.join(work, "t18-nomatch-home")
             os.makedirs(nm_t18_env["QUICKPACK_HOME"], exist_ok=True)
+            run_cmd([qpk, "trust", "add", "demo", ssh_sign_pub], env=nm_t18_env)
             run_cmd([qpk, "lock", "--endpoint", "cpu"], cwd=c_so_nm, env=nm_t18_env)
             lock_so_nm = open(os.path.join(c_so_nm, "quickpack.lock")).read()
             assert lock_so_nm == lock_so_pb, f"D3 lockfiles diverged between ready-built and no-match hosts:\n--- PB ---\n{lock_so_pb}\n--- NM ---\n{lock_so_nm}"
 
-            # Frozen install on no-match host must refuse with clear B1 message (not UnboundEdge).
             r_nm_frozen = run_cmd([qpk, "install", "--frozen", "--endpoint", "cpu"], cwd=c_so_nm, env=nm_t18_env, check=False)
             assert (
                 r_nm_frozen.returncode != 0
-                and "has no ready-built release asset" in r_nm_frozen.stderr
+                and "has no ready-built release asset available" in r_nm_frozen.stderr
                 and "untagged-build-lib" in r_nm_frozen.stderr
-                and "--from-source" in r_nm_frozen.stderr
+                and "qpk lock --from-source" in r_nm_frozen.stderr
                 and "UnboundEdge" not in r_nm_frozen.stderr
             ), f"expected B1 refusal on no-match host: rc={r_nm_frozen.returncode}\n{r_nm_frozen.stderr}"
+            assert not os.path.exists(os.path.join(c_so_nm, ".quickpack/libs/pkg-so-pb/built.marker"))
 
-            # Row 3b: cold `--offline` replay from `store/src/<prepared_sha256>` skips source_only cleanly!
+            # Row 3b (B1-r): cold `--offline` on no-match host (store/src populated) MUST also refuse with B1 message!
             run_cmd([qpk, "clean"], cwd=c_so_nm, env=nm_t18_env)
-            run_cmd([qpk, "install", "--offline", "--endpoint", "cpu"], cwd=c_so_nm, env=nm_t18_env)
+            r_nm_off = run_cmd([qpk, "install", "--offline", "--endpoint", "cpu"], cwd=c_so_nm, env=nm_t18_env, check=False)
+            assert (
+                r_nm_off.returncode != 0
+                and "has no ready-built release asset available" in r_nm_off.stderr
+                and "untagged-build-lib" in r_nm_off.stderr
+                and "qpk lock --from-source" in r_nm_off.stderr
+                and "UnboundEdge" not in r_nm_off.stderr
+            ), f"expected B1-r refusal on cold --offline (no-match host): rc={r_nm_off.returncode}\n{r_nm_off.stderr}"
+            assert not os.path.exists(os.path.join(c_so_nm, ".quickpack/libs/pkg-so-pb/built.marker"))
         finally:
             with open(so_rel_json_path, "wb") as f:
                 f.write(orig_so_rel)
@@ -2463,6 +2491,55 @@ def main():
                 f.write(orig_so_sums)
             with open(so_sig_path, "wb") as f:
                 f.write(orig_so_sig)
+
+        # Row 3c: cold `--offline` on matching host (store/src populated).
+        run_cmd([qpk, "clean"], cwd=c_so_pb, env=nm_t18_env)
+        r_pb_off = run_cmd([qpk, "install", "--offline", "--endpoint", "cpu"], cwd=c_so_pb, env=nm_t18_env, check=False)
+        assert (
+            r_pb_off.returncode != 0
+            and "has no ready-built release asset available" in r_pb_off.stderr
+            and "untagged-build-lib" in r_pb_off.stderr
+            and "qpk lock --from-source" in r_pb_off.stderr
+            and "UnboundEdge" not in r_pb_off.stderr
+        ), f"expected B1-r refusal on cold --offline (matching host): rc={r_pb_off.returncode}\n{r_pb_off.stderr}"
+        assert not os.path.exists(os.path.join(c_so_pb, ".quickpack/libs/pkg-so-pb/built.marker"))
+
+        # Row 3d: `QPK_GITHUB_API_URL=off` cold install against `.prebuilt` lock.
+        apioff_env = t18_env.copy()
+        apioff_env["QPK_GITHUB_API_URL"] = "off"
+        apioff_env["QUICKPACK_HOME"] = os.path.join(work, "t18-apioff-home")
+        os.makedirs(apioff_env["QUICKPACK_HOME"], exist_ok=True)
+        run_cmd([qpk, "trust", "add", "demo", ssh_sign_pub], env=apioff_env)
+        run_cmd([qpk, "clean"], cwd=c_so_pb, env=apioff_env)
+        r_apioff = run_cmd([qpk, "install", "--endpoint", "cpu"], cwd=c_so_pb, env=apioff_env, check=False)
+        assert (
+            r_apioff.returncode != 0
+            and "has no ready-built release asset available" in r_apioff.stderr
+            and "untagged-build-lib" in r_apioff.stderr
+            and "qpk lock --from-source" in r_apioff.stderr
+            and "UnboundEdge" not in r_apioff.stderr
+        ), f"expected B1-r refusal on QPK_GITHUB_API_URL=off: rc={r_apioff.returncode}\n{r_apioff.stderr}"
+        assert not os.path.exists(os.path.join(c_so_pb, ".quickpack/libs/pkg-so-pb/built.marker"))
+
+        # Row 3e: untrusted third-party publisher fallback.
+        untrusted_env = t14_env.copy()
+        untrusted_env["HOME"] = os.path.join(work, "t18-untrusted-user-home")
+        os.makedirs(untrusted_env["HOME"], exist_ok=True)
+        untrusted_env["QUICKPACK_HOME"] = os.path.join(work, "t18-untrusted-home")
+        os.makedirs(untrusted_env["QUICKPACK_HOME"], exist_ok=True)
+        run_cmd([qpk, "clean"], cwd=c_so_pb, env=untrusted_env)
+        r_untrusted = run_cmd([qpk, "install", "--frozen", "--endpoint", "cpu"], cwd=c_so_pb, env=untrusted_env, check=False)
+        assert (
+            r_untrusted.returncode != 0
+            and "has no ready-built release asset available" in r_untrusted.stderr
+            and "untagged-build-lib" in r_untrusted.stderr
+            and "qpk lock --from-source" in r_untrusted.stderr
+            and "UnboundEdge" not in r_untrusted.stderr
+        ), f"expected B1-r refusal on untrusted publisher fallback: rc={r_untrusted.returncode}\n{r_untrusted.stderr}"
+        assert not os.path.exists(os.path.join(c_so_pb, ".quickpack/libs/pkg-so-pb/built.marker"))
+
+        # Restore c_so_pb online install so state stays clean.
+        run_cmd([qpk, "install", "--frozen", "--endpoint", "cpu"], cwd=c_so_pb, env=t18_env)
 
         # Row 6: `--from-source` on the EXACT SAME GitHub dependency walks `source_only: true` dep!
         c_so_src = os.path.join(work, "consumer-t18-src")
@@ -2507,7 +2584,7 @@ def main():
             )
         run_cmd([qpk, "lock", "--endpoint", "cpu"], cwd=c_so_d2, env=t18_env)
         lock_d2 = open(os.path.join(c_so_d2, "quickpack.lock")).read()
-        assert "pkg-so-pb:" in lock_d2 and "pkg-a:" in lock_d2 and "untagged-build-lib:" not in lock_d2, lock_d2
+        assert "pkg-so-pb:" in lock_d2 and "pkg-so-rt:" in lock_d2 and "untagged-build-lib:" not in lock_d2, lock_d2
         run_cmd([qpk, "install", "--endpoint", "cpu"], cwd=c_so_d2, env=t18_env)
         run_cmd([qpk, "install", "--frozen", "--endpoint", "cpu"], cwd=c_so_d2, env=t18_env)
 
