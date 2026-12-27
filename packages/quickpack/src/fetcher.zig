@@ -2679,15 +2679,16 @@ fn closureSubdir(dep: *const manifest.DepSpec) ?[]const u8 {
 }
 
 /// Writes the generated root manifest of a closure into `tree`. `package_name` is the name that a
-/// release declares; a commit declares none.
+/// release declares; a commit declares none. `origin` is the dependency that `tree` was fetched for.
 fn writeClosureManifest(
     allocator: Allocator,
     io: std.Io,
     tree: []const u8,
     subdir: []const u8,
     package_name: ?[]const u8,
+    origin: *const manifest.DepSpec,
 ) FetchError!adapter.AdaptedPackage {
-    var adapted = adapter.synthesizeFromMonorepoClosure(allocator, io, tree, subdir, package_name) catch |err| switch (err) {
+    var adapted = adapter.synthesizeFromMonorepoClosure(allocator, io, tree, subdir, package_name, origin) catch |err| switch (err) {
         error.OutOfMemory => return FetchError.OutOfMemory,
         error.PathEscape => return FetchError.PathEscape,
         else => return FetchError.InvalidAdapter,
@@ -2748,7 +2749,7 @@ fn readyBuiltSourceIdentity(
 
     const sub = layout.closure_subdir orelse
         return LockIdentity.ofSourceTree(allocator, src_tree, src_digest, false, null);
-    var adapted = try writeClosureManifest(allocator, io, src_tree, sub, sel.package_name);
+    var adapted = try writeClosureManifest(allocator, io, src_tree, sub, sel.package_name, dep);
     defer adapted.deinit(allocator);
     return LockIdentity.ofSourceTree(allocator, src_tree, src_digest, true, adapted.kind.asString());
 }
@@ -4988,7 +4989,7 @@ pub fn installDepWithOptions(
     if (cloned_prepared_tree) {
         resolved_adapter = options.locked_adapter;
     } else if (closure_subdir) |sub| {
-        adapted_opt = try writeClosureManifest(allocator, io, install_rel, sub, release_package_name);
+        adapted_opt = try writeClosureManifest(allocator, io, install_rel, sub, release_package_name, dep);
         wrote_adapter_files = true;
         resolved_adapter = adapted_opt.?.kind.asString();
     } else {
@@ -10826,7 +10827,7 @@ test "error-path: LockIdentity.ofSourceTree, LockIdentity.ofLockEntry, LockIdent
     defer id_ready.deinit(gpa);
     var pins_ready = try id_ready.pinsAlloc(gpa);
     defer pins_ready.deinit(gpa);
-    var adapted = try writeClosureManifest(gpa, io, taken, "packages/demo", "demo");
+    var adapted = try writeClosureManifest(gpa, io, taken, "packages/demo", "demo", &dep);
     defer adapted.deinit(gpa);
     var id_source = try LockIdentity.ofSourceTree(gpa, taken, src_digest, true, adapted.kind.asString());
     defer id_source.deinit(gpa);
@@ -10881,7 +10882,7 @@ test "error-path: LockIdentity.ofSourceTree, LockIdentity.ofLockEntry, LockIdent
             options: *const InstallOptions,
         ) !void {
             a.free(try readPackageManifestBytes(a, ready_tree));
-            var ad = try writeClosureManifest(a, io_h, tree, "packages/demo", "demo");
+            var ad = try writeClosureManifest(a, io_h, tree, "packages/demo", "demo", dep_h);
             ad.deinit(a);
             var id = try readyBuiltSourceIdentity(a, io_h, tree, digest, ready_tree, dep_h, sel);
             id.deinit(a);
