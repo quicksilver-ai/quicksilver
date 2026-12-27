@@ -2818,6 +2818,106 @@ fn expectLastError(want: []const u8) !void {
     try std.testing.expect(std.mem.indexOf(u8, text, want) != null);
 }
 
+test "quicktok (#1880): the role developer is the system turn, unless the template knows it" {
+    const gpa = std.testing.allocator;
+    const messages = "\"messages\":[{\"role\":\"developer\",\"content\":\"rules\"},{\"role\":\"user\",\"content\":\"hi\"}]";
+    const head = "{% for m in messages %}{% if m.role == 'system' %}S:{{ m.content }};";
+    const user = "{% elif m.role == 'user' %}U:{{ m.content }};";
+    for ([_]struct { tpl: []const u8, want: []const u8 }{
+        .{ .tpl = head ++ user ++ "{% endif %}{% endfor %}", .want = "S:rules;U:hi;" },
+        .{ .tpl = head ++ user ++ "{% else %}{{ raise_exception('unknown role') }}{% endif %}{% endfor %}", .want = "S:rules;U:hi;" },
+        .{ .tpl = head ++ "{% elif m.role == 'developer' %}D:{{ m.content }};" ++ user ++ "{% endif %}{% endfor %}", .want = "D:rules;U:hi;" },
+        .{ .tpl = head ++ "{% elif m.role == \"developer\" %}D:{{ m.content }};" ++ user ++ "{% endif %}{% endfor %}", .want = "D:rules;U:hi;" },
+    }) |c| {
+        errdefer std.debug.print("{s}\n", .{c.tpl});
+        var tpl = try qt.Template.open(gpa, c.tpl, null);
+        defer tpl.deinit();
+        const plain = try tpl.renderAlloc(gpa, "{" ++ messages ++ "}", 0);
+        defer gpa.free(plain);
+        try std.testing.expectEqualStrings(c.want, plain);
+        // The instruction for a forced tool joins the client's system prompt, also under its other name.
+        const forced = try tpl.renderAlloc(gpa, "{" ++ messages ++ ",\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"ping\"}}],\"tool_choice\":\"required\"}", 0);
+        defer gpa.free(forced);
+        try std.testing.expect(std.mem.startsWith(u8, forced, c.want[0.."S:rules".len]));
+        try std.testing.expect(std.mem.indexOf(u8, forced, "ping") != null);
+        try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, forced, ":rules") + std.mem.count(u8, forced, "U:hi;"));
+        try std.testing.expectEqual(@as(usize, if (c.want[0] == 'S') 1 else 0), std.mem.count(u8, forced, "S:"));
+    }
+}
+
+test "quicktok (#1880): tools inside chat_template_kwargs are refused with the name of the right field" {
+    const gpa = std.testing.allocator;
+    var tpl = try qt.Template.open(gpa, "{{ messages[0].content }}{% if tools %}TOOLS{% endif %}{{ x }}", null);
+    defer tpl.deinit();
+    const messages = "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],";
+    for ([_][]const u8{
+        messages ++ "\"chat_template_kwargs\":{\"tools\":[{\"type\":\"function\"}]}}",
+        messages ++ "\"tools\":[{\"type\":\"function\"}],\"chat_template_kwargs\":{\"tools\":[]}}",
+    }) |req| {
+        try std.testing.expectError(error.InvalidArg, tpl.renderAlloc(gpa, req, 0));
+        try expectLastError("use the top-level field 'tools'");
+    }
+    const ok = try tpl.renderAlloc(gpa, messages ++ "\"chat_template_kwargs\":{\"tools\":null,\"x\":\"y\"}}", 0);
+    defer gpa.free(ok);
+    try std.testing.expectEqualStrings("hiy", ok);
+}
+
+test "quicktok (#1880): a model file that cannot be used is named with the reason and the limit" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const mib = 1024 * 1024;
+    for ([_]struct { file: []const u8, data: []const u8 = "", size: ?u64 = null, err: anyerror, want: []const []const u8 }{
+        .{ .file = "tokenizer.json", .size = 64 * mib + 1, .err = error.TooLarge, .want = &.{ "tokenizer.json", "larger than the limit of 64 MiB" } },
+        .{ .file = "chat_template.jinja", .size = mib + 1, .err = error.TooLarge, .want = &.{ "chat_template.jinja", "larger than the limit of 1 MiB" } },
+        .{ .file = "tokenizer_config.json", .size = 32 * mib + 1, .err = error.TooLarge, .want = &.{ "tokenizer_config.json", "larger than the limit of 32 MiB" } },
+        .{ .file = "tokenizer_config.json", .data = "{\"a\":", .err = error.InvalidTokenizerConfig, .want = &.{"tokenizer_config.json is not valid JSON"} },
+        .{ .file = "special_tokens_map.json", .data = "nope", .err = error.InvalidTokenizerConfig, .want = &.{"special_tokens_map.json is not valid JSON"} },
+        .{ .file = "special_tokens_map.json", .data = "[]", .err = error.InvalidTokenizerConfig, .want = &.{"special_tokens_map.json must be a JSON object"} },
+        .{ .file = "tokenizer_config.json", .data = "{\"chat_template\":1}", .err = error.InvalidTokenizerConfig, .want = &.{ "tokenizer_config.json", "'chat_template'" } },
+    }) |c| {
+        errdefer std.debug.print("{s} {s}\n", .{ c.file, c.want[0] });
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try tmp.dir.writeFile(io, .{ .sub_path = c.file, .data = c.data });
+        if (c.size) |size| {
+            var f = try tmp.dir.openFile(io, c.file, .{ .mode = .read_write });
+            defer f.close(io);
+            try f.setLength(io, size);
+        }
+        const path = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+        defer gpa.free(path);
+        if (std.mem.eql(u8, c.file, "tokenizer.json")) {
+            try std.testing.expectError(c.err, qt.Tokenizer.openModelDir(io, gpa, path));
+        } else {
+            try std.testing.expectError(c.err, qt.Template.openModelDir(gpa, path, null));
+        }
+        for (c.want) |w| try expectLastError(w);
+    }
+
+    // `--chat-template`, with and without a model directory.
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "big.jinja", .data = "" });
+    var f = try tmp.dir.openFile(io, "big.jinja", .{ .mode = .read_write });
+    defer f.close(io);
+    try f.setLength(io, mib + 1);
+    const path = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(path);
+    for ([_]struct { name: []const u8, err: anyerror, want: []const u8 }{
+        .{ .name = "big.jinja", .err = error.TooLarge, .want = "larger than the limit of 1 MiB" },
+        .{ .name = "missing.jinja", .err = error.NotFound, .want = "NotFound" },
+    }) |c| {
+        const custom = try std.fmt.allocPrint(gpa, "{s}/{s}", .{ path, c.name });
+        defer gpa.free(custom);
+        try std.testing.expectError(c.err, qt.Template.openFile(gpa, custom, null));
+        try expectLastError(c.name);
+        try expectLastError(c.want);
+        try std.testing.expectError(c.err, qt.Template.openFileForModelDir(gpa, custom, path));
+        try expectLastError(c.name);
+        try expectLastError(c.want);
+    }
+}
+
 test "quicktok (#1799): a directory with its own template ignores the GGUF files beside it" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;

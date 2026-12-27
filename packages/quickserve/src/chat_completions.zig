@@ -31,6 +31,7 @@ pub const ChatRequest = struct {
     stream: bool = false,
     include_usage: bool = false,
     max_tokens: ?u32 = null,
+    max_tokens_field: openai.MaxTokensField = .max_tokens,
     logprobs: bool = false,
     top_logprobs: u8 = 0,
     sampling: openai.SamplingParams = .{},
@@ -154,15 +155,15 @@ pub fn parseChatRequest(
     }
 
     if (root.get("chat_template_kwargs")) |kv| {
-        switch (kv) {
-            .null, .object => {},
-            else => return .{ .err = .{
+        tokenizer.validateTemplateKwargs(kv) catch {
+            const detail = try tokenizer.lastQuicktokErrorAlloc(arena);
+            return .{ .err = .{
                 .status = .bad_request,
-                .message = "'chat_template_kwargs' must be an object",
+                .message = detail orelse "invalid 'chat_template_kwargs'",
                 .err_type = "invalid_request_error",
                 .param = "chat_template_kwargs",
-            } },
-        }
+            } };
+        };
     }
 
     // response_format (fail closed in v1 unless {"type":"text"})
@@ -203,6 +204,7 @@ pub fn parseChatRequest(
     switch (openai.parsePositiveMaxTokens(root, "max_completion_tokens")) {
         .ok => |mct| if (mct) |v| {
             out.max_tokens = v;
+            out.max_tokens_field = .max_completion_tokens;
         },
         .err => |e| return .{ .err = e },
     }
@@ -266,7 +268,9 @@ fn writeChatLogprobsContent(
         const token_str = try tokenizer.formatLogprobTokenAlloc(arena, piece);
         try w.writeAll("{\"token\":");
         try std.json.Stringify.encodeJsonString(token_str, .{}, w);
-        try w.print(",\"logprob\":{d},\"bytes\":[", .{s.logprob});
+        try w.writeAll(",\"logprob\":");
+        try openai.writeLogprob(w, s.logprob);
+        try w.writeAll(",\"bytes\":[");
         for (piece, 0..) |b, bi| {
             if (bi > 0) try w.writeByte(',');
             try w.print("{d}", .{b});
@@ -279,7 +283,9 @@ fn writeChatLogprobsContent(
             const tp_str = try tokenizer.formatLogprobTokenAlloc(arena, tp);
             try w.writeAll("{\"token\":");
             try std.json.Stringify.encodeJsonString(tp_str, .{}, w);
-            try w.print(",\"logprob\":{d},\"bytes\":[", .{s.top[j].logprob});
+            try w.writeAll(",\"logprob\":");
+            try openai.writeLogprob(w, s.top[j].logprob);
+            try w.writeAll(",\"bytes\":[");
             for (tp, 0..) |b, bi| {
                 if (bi > 0) try w.writeByte(',');
                 try w.print("{d}", .{b});
@@ -765,7 +771,7 @@ pub fn prepareChatWithClock(
         } };
     };
 
-    const max_tokens = switch (openai.resolveMaxTokens(host.info.context_window, prompt_len_u32, chat_req.max_tokens, "messages")) {
+    const max_tokens = switch (openai.resolveMaxTokens(host.info.context_window, prompt_len_u32, chat_req.max_tokens, chat_req.max_tokens_field, "messages")) {
         .ok => |mt| mt,
         .err => |e| return .{ .err = e },
     };
