@@ -789,6 +789,13 @@ pub const rows = [_]Row{
                 .remover = "none: P16 atomic permit replacement",
             },
             .{
+                .site = .{ .path = "packages/quickpack/src/bin_links.zig", .decl = "linkAfterCommit" },
+                .name = "switch_arm",
+                .count = 1,
+                .reason = "single boundary after a committed generation: link and PATH errors become a note with the repair command, OutOfMemory propagates (#1809)",
+                .remover = "none: post-commit owner",
+            },
+            .{
                 .site = .{ .path = "packages/quickpack/src/bin_links.zig", .decl = "unwrapOptionalRc" },
                 .name = "switch_arm",
                 .count = 2,

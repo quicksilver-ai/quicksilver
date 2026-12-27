@@ -591,6 +591,30 @@ else
     note_fail "zdot-missing" "zsh with missing ZDOTDIR failed to create $zdot_dir/.zshenv"
 fi
 
+# 19b. Nothing after the commit fails an install (#1809): with a command folder that cannot be
+#      written, qpk exits 0, records the package and names the repair command, which then works.
+pc_home="$work/post-commit-home"
+pc_bin="$work/post-commit-bin"
+pc_qh="$work/post-commit-qh"
+mkdir -p "$pc_home" "$pc_bin" "$pc_qh"
+chmod 555 "$pc_bin"
+pc_rc=0
+(cd "$empty_cwd" && env -u QPK_NO_MODIFY_PATH -u ZDOTDIR -u XDG_CONFIG_HOME \
+    HOME="$pc_home" QPK_INSTALL_DIR="$pc_bin" QUICKPACK_HOME="$pc_qh" SHELL="/bin/zsh" PATH="/usr/bin:/bin" \
+    "$qpk" add -g "path:$pkg_dir" >"$work/out.log" 2>&1) || pc_rc=$?
+chmod 755 "$pc_bin"
+if [ "$pc_rc" -eq 0 ] \
+    && grep -Fq "hello-pkg" "$pc_qh/global/quickpack.yaml" \
+    && grep -Fq "to repair, run: qpk recover -g" "$work/out.log" \
+    && [ ! -e "$pc_bin/hello-cmd" ] \
+    && (cd "$empty_cwd" && HOME="$pc_home" QPK_INSTALL_DIR="$pc_bin" QUICKPACK_HOME="$pc_qh" \
+        "$qpk" recover -g >"$work/post-commit-recover.log" 2>&1) \
+    && [ "$("$pc_bin/hello-cmd")" = "hello-from-qpk-bin" ]; then
+    note_pass
+else
+    note_fail "post-commit-links" "unwritable command folder failed a committed install or was not repaired (rc=$pc_rc)"
+fi
+
 # 20. Byte-identical parity between scripts/install-qpk.sh and qpk for qpk-env, qpk-env.fish,
 #     and shell start-file lines across zsh, bash, fish, and sh (#1819), plus shared rules:
 #     foreign env/env.fish untouched, stale qpk-env replaced, symlinked qpk-env refused with
@@ -1122,8 +1146,9 @@ if [ "$parity_ok" -eq 1 ]; then
     if ! (cd "$empty_cwd" && env -u QPK_NO_MODIFY_PATH -u ZDOTDIR -u XDG_CONFIG_HOME \
         HOME="$nolist_home" QPK_INSTALL_DIR="$nolist_home-bin" QUICKPACK_HOME="$nolist_home-qh" SHELL="/bin/bash" PATH="/usr/bin:/bin" \
         "$qpk" install "path:$pkg_dir" >"$work/out.log" 2>&1) \
-        || ! grep -Fq "skipped read-only shell profile $nolist_home/.bashrc;" "$work/out.log"; then
-        echo "no note for the skipped .bashrc" >&2
+        || ! grep -Fq "skipped read-only shell profile $nolist_home/.bashrc;" "$work/out.log" \
+        || grep -Fq "$nolist_home/.bash_" "$work/out.log"; then
+        echo "expected a note for the skipped .bashrc and none for files that do not exist" >&2
         parity_ok=0
     fi
 fi

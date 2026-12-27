@@ -8323,7 +8323,8 @@ pub const PublishGenerationResult = struct {
 /// 2. Durably marks `.qpk-bins-dirty` BEFORE swapping `.quickpack/`;
 /// 3. Publishes via `gen.publishWithHooks`;
 /// 4. Immediately reconciles `QPK_INSTALL_DIR` / `$HOME/.local/bin` and `.qpk-bin-links.tsv`
-///    against the live root entries and clears `.qpk-bins-dirty`.
+///    against the live root entries and clears `.qpk-bins-dirty` (`linkAfterCommit`: a failure
+///    here is a note, never an error).
 pub fn publishGeneration(
     allocator: Allocator,
     io: std.Io,
@@ -8363,11 +8364,7 @@ pub fn publishGeneration(
 
     if (gdir_opt) |gdir| {
         try checkpoint("crash:after-publish-before-bins");
-        const sres = try bin_links.reconcileGlobalBins(allocator, io, home_env, gdir, root_entries);
-        try bin_links.clearBinsDirty(allocator, gdir);
-        if (sres.linked > 0 and build_path.len > 0) {
-            try bin_links.ensureBinDirOnPath(allocator, home_env, build_path, no_modify_path);
-        }
+        const sres = try bin_links.linkAfterCommit(allocator, io, home_env, gdir, root_entries, build_path, no_modify_path);
         return .{
             .outcome = pub_res.outcome,
             .linked_bins = sres.linked,
