@@ -225,6 +225,8 @@ typedef struct QbStepItem {
     uint64_t ssm_checkpoint_handle; // offset 40
 } QbStepItem;                       // size 48
 
+// The first item of a request is always a prefill chunk, also if its whole prompt is cached: the last
+// prompt token always runs, because its logits give the first new token.
 typedef struct QbStepPlan {
     uint8_t    kind;                       // offset 0 (QbStepKind)
     uint8_t    item_count;                 // offset 1 (0..64)

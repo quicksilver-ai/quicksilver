@@ -26,6 +26,7 @@ pub const StateKinds = restore_point.StateKinds;
 pub const RecurrentCheckpoint = restore_point.RecurrentCheckpoint;
 pub const RestorePoint = restore_point.RestorePoint;
 pub const restorePoint = restore_point.restorePoint;
+pub const maxRestoreTokens = restore_point.maxRestoreTokens;
 
 pub const RadixPrefixCache = radix_cache.RadixPrefixCache;
 pub const PrefixMatch = radix_cache.PrefixMatch;

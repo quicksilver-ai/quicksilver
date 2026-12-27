@@ -2565,6 +2565,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "qslifecycle", .module = qslifecycle_mod },
             .{ .name = "qsyaml", .module = core.qsyaml },
             .{ .name = "quickplan", .module = core.quickplan },
+            .{ .name = "quickcache", .module = core.quickcache },
         },
     });
     const qw_host_mod = b.createModule(quickweightsOptions(b, core_host, core_host.root, b.graph.host, optimize, null));
@@ -3636,6 +3637,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "qslifecycle", .module = core_tsan.qslifecycle },
             .{ .name = "qsyaml", .module = core.qsyaml },
             .{ .name = "quickplan", .module = core.quickplan },
+            .{ .name = "quickcache", .module = core_tsan.quickcache },
         },
     });
     const qe_tsan_test_mod = b.createModule(.{

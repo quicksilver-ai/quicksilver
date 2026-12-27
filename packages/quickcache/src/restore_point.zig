@@ -48,6 +48,12 @@ pub const RestorePoint = struct {
     recurrent_handle: u64 = 0,
 };
 
+/// The most prompt tokens that a new request may take from a cache. Its last token must always run, because the
+/// logits of that token give the first new token.
+pub fn maxRestoreTokens(prompt_len: u32) u32 {
+    return prompt_len -| 1;
+}
+
 /// Single owner deciding the restored position for all per-sequence state kinds
 /// on both prefix-cache restore and sequence rewind/rollback.
 ///
