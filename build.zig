@@ -3325,6 +3325,9 @@ pub fn build(b: *std.Build) void {
             .{ .name = "qsgate", .module = qsgate_mod },
         },
     });
+    // The HINT codecs are checked against what the served kernels read (#1895).
+    qf_test_mod.addAnonymousImport("served_qs_kernel_h", .{ .root_source_file = b.path("packages/groups/common/include/qs_kernel.h") });
+    qf_test_mod.addAnonymousImport("served_hint_loaders", .{ .root_source_file = b.path("packages/groups/nax_int8/kernels/nax_int8_hint_loaders.qkh.hpp") });
     const qf_tests = addQsTest(b, "quickformats-test", qf_test_mod, filters);
     const run_formats = b.addRunArtifact(qf_tests);
     test_step.dependOn(&run_formats_unit.step);

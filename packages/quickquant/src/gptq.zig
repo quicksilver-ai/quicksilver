@@ -59,17 +59,25 @@ fn fwht256F64(block: *[256]f64) void {
     for (block) |*elem| elem.* *= inv_sqrt_256;
 }
 
-/// Rotates symmetric `H` in place by block-diagonal `H_256`: `H <- R * H * R`.
+/// Rotates symmetric `H` in place by signed block-diagonal `Q = S * H_256`: `H <- Q^T * H * Q = H_256 * (S * H * S) * H_256`.
 fn rotateHessianH256(h_mat: []f64, cols: usize) void {
     const n_blocks = cols / 256;
-    // Rotate rows: `H <- H * R`.
+    // Apply SplitMix64 sign flip on both sides: `H <- S * H * S`.
+    for (0..cols) |r| {
+        const sr: f64 = @floatCast(qf.splitmixSign(@intCast(r)));
+        for (0..cols) |c| {
+            const sc: f64 = @floatCast(qf.splitmixSign(@intCast(c)));
+            h_mat[r * cols + c] *= sr * sc;
+        }
+    }
+    // Rotate rows: `H <- (S * H * S) * H_256`.
     for (0..cols) |r| {
         for (0..n_blocks) |b| {
             const seg = h_mat[r * cols + b * 256 .. r * cols + (b + 1) * 256];
             fwht256F64(seg[0..256]);
         }
     }
-    // Rotate columns: `H <- R * (H * R)`.
+    // Rotate columns: `H <- H_256 * (S * H * S) * H_256`.
     var col_buf: [256]f64 = undefined;
     for (0..cols) |c| {
         for (0..n_blocks) |b| {
@@ -190,6 +198,8 @@ pub fn quantizeMatrixGptq(
         for (0..rows) |r| {
             for (0..num_blocks) |b| {
                 const seg = w_base[r * cols + b * 256 .. r * cols + (b + 1) * 256];
+                const k_base: u64 = @as(u64, @intCast(b)) * 256;
+                for (0..256) |i| seg[i] *= qf.splitmixSign(k_base + @as(u64, @intCast(i)));
                 hadamard.fwht256(seg[0..256]);
             }
         }
@@ -350,12 +360,6 @@ pub fn quantizeMatrixGptq(
         for (0..cols) |j| {
             dst_row[perm[j]] = src_row[j];
         }
-        if (is_hint) {
-            for (0..num_blocks) |b| {
-                const seg = dst_row[b * 256 .. (b + 1) * 256];
-                hadamard.fwht256(seg[0..256]);
-            }
-        }
     }
 
     // Pack final error-compensated weights into `cfg.format` and dequantize for exact metrics.
@@ -388,6 +392,15 @@ pub fn quantizeMatrixGptq(
                     o[i >> 2] |= (code & 0x3) << @intCast((i & 3) * 2);
                 }
                 std.mem.writeInt(u32, o[64..68], @bitCast(gamma), .little);
+            }
+        } else if (is_hint) {
+            // `q_row` is still rotated and lies on the grid of `group_params`. A new estimate of
+            // the scale and the table rows would quantize it a second time.
+            const bb = cfg.format.blockBytes();
+            const p_row = group_params[r * num_subgroups .. (r + 1) * num_subgroups];
+            for (0..num_blocks) |b| {
+                const params = p_row[b * subgroups_per_blk .. (b + 1) * subgroups_per_blk];
+                try qf.packHintBlock(cfg.format, q_row[b * 256 ..][0..256], params, dst_row[b * bb .. (b + 1) * bb]);
             }
         } else {
             _ = try qf.quantizeRow(cfg.format, q_row, dst_row);

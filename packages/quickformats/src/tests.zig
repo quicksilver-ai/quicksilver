@@ -26,6 +26,115 @@ fn testCosineSim(ref: []const f32, approx: []const f32) f64 {
     return if (denom <= 1e-30) 1.0 else dot / denom;
 }
 
+/// The HINT rule of the served kernels, written without the codecs under test (#1895). The tables and the width of the
+/// group selectors come from the kernel sources.
+const ServedHint = struct {
+    const KERNEL_H = @embedFile("served_qs_kernel_h");
+    const LOADERS = @embedFile("served_hint_loaders");
+
+    /// 8 for HINT8, else 4.
+    bits: u32,
+    group: usize = 256,
+    selector_bytes: usize = 0,
+    lut: [256]i8 = @splat(0),
+
+    fn init(fmt: qf.QuantFormat) !ServedHint {
+        const name: []const u8, const loader: []const u8, const group: usize = switch (fmt) {
+            .hint4l_g16_h256 => .{ "qs_hint4_lut_g16", "struct Hint4lG16TgpWeightLoader", 16 },
+            .hint4m_g32_h256 => .{ "qs_hint4_lut_g32", "struct Hint4mG32TgpWeightLoader", 32 },
+            else => return .{ .bits = 8 },
+        };
+        var self: ServedHint = .{ .bits = 4, .group = group };
+        const body = LOADERS[std.mem.indexOf(u8, LOADERS, loader).?..];
+        const decl = body[0..std.mem.indexOf(u8, body, "* ms_ptr = b.qs__op_mscales;").?];
+        self.selector_bytes = if (std.mem.endsWith(u8, decl, "qs_u64")) 8 else if (std.mem.endsWith(u8, decl, "qs_u32")) 4 else return error.UnknownSelector;
+        var buf: [64]u8 = undefined;
+        const at = std.mem.lastIndexOf(u8, KERNEL_H, try std.fmt.bufPrint(&buf, "{s}[256] = {{", .{name})).?;
+        const table = KERNEL_H[std.mem.indexOfScalarPos(u8, KERNEL_H, at, '\n').?..];
+        var it = std.mem.tokenizeAny(u8, table[0..std.mem.indexOfScalar(u8, table, '}').?], ", \n#endif");
+        for (&self.lut) |*v| v.* = try std.fmt.parseInt(i8, it.next().?, 10);
+        try std.testing.expectEqual(null, it.next());
+        return self;
+    }
+
+    fn blockBytes(self: ServedHint) usize {
+        return 256 * self.bits / 8 + self.selector_bytes + 4;
+    }
+
+    /// `qs_fwht::splitmix64_sign`.
+    fn sign(k: usize) f64 {
+        var z = @as(u64, k) +% 0x9E3779B97F4A7C15;
+        z = (z ^ (z >> 30)) *% 0xBF58476D1CE4E5B9;
+        z = (z ^ (z >> 27)) *% 0x94D049BB133111EB;
+        return if ((z ^ (z >> 31)) & 1 == 0) 1.0 else -1.0;
+    }
+
+    fn decode(self: ServedHint, bytes: []const u8, dst: []f32) void {
+        for (0..dst.len / 256) |b| {
+            const blk = bytes[b * self.blockBytes() ..][0..self.blockBytes()];
+            const scale: f32 = @bitCast(std.mem.readInt(u32, blk[blk.len - 4 ..][0..4], .little));
+            var rot: [256]f64 = undefined;
+            for (&rot, 0..) |*r, i| {
+                const q: i8 = if (self.bits == 8) @bitCast(blk[i]) else blk4: {
+                    const nibble = if (i & 1 == 0) blk[i / 2] & 0xF else blk[i / 2] >> 4;
+                    const g = i / self.group;
+                    const pair = blk[128 + g / 2];
+                    const selector = if (g & 1 == 0) pair & 0xF else pair >> 4;
+                    break :blk4 self.lut[@as(usize, selector) * 16 + nibble];
+                };
+                r.* = @as(f64, @floatFromInt(q)) * scale;
+            }
+            for (dst[b * 256 ..][0..256], 0..) |*d, k| {
+                var sum: f64 = 0;
+                for (rot, 0..) |r, j| sum += if (@popCount(k & j) & 1 == 0) r else -r;
+                d.* = @floatCast(sum / 16.0 * sign(b * 256 + k));
+            }
+        }
+    }
+};
+
+test "quickformats (#1895): HINT rows have the block size and the values that the served kernels read" {
+    // The constants of the served sign rule.
+    for ([_][]const u8{ "0x9E3779B97F4A7C15ull", "0xBF58476D1CE4E5B9ull", "0x94D049BB133111EBull" }) |c| {
+        try std.testing.expect(std.mem.indexOf(u8, ServedHint.KERNEL_H, c) != null);
+    }
+    var ones: [768]f32 = @splat(1.0);
+    var wave: [768]f32 = undefined;
+    for (&wave, 0..) |*v, i| v.* = @sin(@as(f32, @floatFromInt(i)) * 0.17) * 1.8 + @cos(@as(f32, @floatFromInt(i)) * 0.05) * 0.4;
+    var wrong = false;
+    for ([_]struct { fmt: qf.QuantFormat, limit: f64 }{
+        .{ .fmt = .hint8_h256, .limit = 0.01 },
+        .{ .fmt = .hint4l_g16_h256, .limit = 0.12 },
+        .{ .fmt = .hint4m_g32_h256, .limit = 0.12 },
+    }) |c| {
+        const served = try ServedHint.init(c.fmt);
+        if (served.blockBytes() != c.fmt.blockBytes()) {
+            std.debug.print("{s}: a block has {d} bytes, the served kernels read {d}\n", .{ c.fmt.name(), c.fmt.blockBytes(), served.blockBytes() });
+            wrong = true;
+        }
+        for ([_][]const f32{ &ones, &wave }, [_][]const u8{ "ones", "wave" }) |row, name| {
+            var bytes: [3 * 264]u8 = undefined;
+            const n = try qf.quantizeRow(c.fmt, row, &bytes);
+            var got: [768]f32 = undefined;
+            served.decode(&bytes, &got);
+            var own: [768]f32 = undefined;
+            try qf.dequantizeRow(c.fmt, bytes[0..n], &own);
+            var err: f64 = 0;
+            var apart: f64 = 0;
+            for (row, got, own) |w, g, o| {
+                err += (w - g) * (w - g);
+                apart = @max(apart, @abs(g - o));
+            }
+            err = @sqrt(err / 768);
+            if (!(err < c.limit) or !(apart < 1e-5)) {
+                std.debug.print("{s} {s}: the served values are {d:.3} (rms) from the source and up to {d:.6} from our own decoder\n", .{ c.fmt.name(), name, err, apart });
+                wrong = true;
+            }
+        }
+    }
+    try std.testing.expect(!wrong);
+}
+
 fn testSnrDb(ref: []const f32, approx: []const f32) f64 {
     var sig: f64 = 0.0;
     var mse: f64 = 0.0;
@@ -316,9 +425,9 @@ test "quickformats.codecs: ALL 27 formats match pre-move main golden SHA-256 byt
         // #922 PD6: encodeE2M1 preserves -0.0 sign bit (`0x8`, matching MLX fp4.h), updating x[18] = -0.0 nibble 0x0 -> 0x8.
         .{ .fmt = .mxfp4, .bytes = 272, .q_sha256 = "adfc453a4218717632718229467bc68630af17bbf18a049e2f9e55645dc91867".*, .d_sha256 = "c175d6dce7ac79f771c644b71030c86806a52bc579485dcbf09398381930d806".* },
         .{ .fmt = .nvfp4, .bytes = 296, .q_sha256 = "4ad4eefdf2e7e81b9eaf053513961e32c430e586f423fbfda3726161e87aceff".*, .d_sha256 = "b8c0ed524593f33e6568e8e55eba422c49a8afd52ca122b32cc5e79bfbbe49c4".* },
-        .{ .fmt = .hint8_h256, .bytes = 520, .q_sha256 = "5ca5a1d7375eb056a9e9dbecccb0416870a7be1907be9a7024d53993b010fdb0".*, .d_sha256 = "0b45d4dfe1afef21d99d0ea3a009f94a533411016904055f28a4dc16546b7033".* },
-        .{ .fmt = .hint4l_g16_h256, .bytes = 288, .q_sha256 = "257d2f2913296e58da6ed809c7f51c66b85295d24543563884c58b6e66419ae1".*, .d_sha256 = "8417069c57119d3a353dcc596b764b0faf5bc199d9aced9c93ca86bb4cc2d017".* },
-        .{ .fmt = .hint4m_g32_h256, .bytes = 276, .q_sha256 = "e7b35be27b764636698c3e625ba28c8418bc1ceb8b35b1d39d0b7733766ca5f3".*, .d_sha256 = "2dc1f558d98ebe062948273ca67fef2779fea0650f11a67ba8ea6e7a8183003d".* },
+        .{ .fmt = .hint8_h256, .bytes = 520, .q_sha256 = "52318d0f07fe2d7522cbfed479d7154a65893e6c161d94b53a6aa82ff7a65732".*, .d_sha256 = "954906692080d78c2a74bcd53302ec2e5d0d8c7c63d2f88f779a097749c6092b".* },
+        .{ .fmt = .hint4l_g16_h256, .bytes = 280, .q_sha256 = "1ffc5016810765984c088b0ae9d08c6b6cad5ccc82b6d7aff09aad0417b44b65".*, .d_sha256 = "bdf9e990e8d4c92ea4adee02313242583094fe2db7cb60984e625943639fb3fe".* },
+        .{ .fmt = .hint4m_g32_h256, .bytes = 272, .q_sha256 = "4b39b7ffbd53d8da71ba4f03c88092ef6ce7550916f2502d4c733f0e6e52f8a5".*, .d_sha256 = "77dbe7f58d38e6aeb6c4e599cdaf47d934555709e81a6ec332e7823c3accb4a6".* },
         .{ .fmt = .mlx_q8_g64, .bytes = 544, .q_sha256 = "dd070c4b1f0bb5825acb202d5ba7de987306041a29e25ee18816df593133ac99".*, .d_sha256 = "fbebb96dfe937e060956122af07ab508fd47d3c79d218abae57611f8c5b5cc25".* },
         .{ .fmt = .mlx_q6_g64, .bytes = 416, .q_sha256 = "6b9b2f7c3109104756ad78bd19c57ac865c5abbde5f578ad450310116505ddcb".*, .d_sha256 = "6464aecc3e43f0728473dd00525646b99903f4892dc80f88a5592516918a7e5a".* },
         .{ .fmt = .mlx_q4_g64, .bytes = 288, .q_sha256 = "e81886d5a91b38c7b279347a1bc18e04cecb47fc4fc0fe3498632155eb404db8".*, .d_sha256 = "aa891e7630c79c8a08544cf5518baf2071828e27f7009da6f2c994d2c9414992".* },

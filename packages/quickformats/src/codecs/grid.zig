@@ -8,6 +8,7 @@ const registry = @import("../registry.zig");
 const common = @import("common.zig");
 const float_fp8 = @import("float_fp8.zig");
 const gguf_codecs = @import("gguf_codecs.zig");
+const hint = @import("hint.zig");
 const ocp_mx = @import("ocp_mx.zig");
 const nf4 = @import("nf4.zig");
 
@@ -25,6 +26,8 @@ pub const GroupGridKind = enum {
     e2m1,
     nf4,
     iq4_nl,
+    hint4_lut_g16,
+    hint4_lut_g32,
 };
 
 pub const GroupParam = struct {
@@ -34,6 +37,8 @@ pub const GroupParam = struct {
     bias: f32,
     qmin: f32,
     qmax: f32,
+    /// The table row of a HINT4 group.
+    lut_row: u4 = 0,
 };
 
 pub fn isHintFormat(fmt: QuantFormat) bool {
@@ -115,33 +120,19 @@ pub fn computeBlockParams(fmt: QuantFormat, blk_src: []const f32, out_params: []
             out_params[0] = .{ .kind = .uniform_int, .scale = s, .bias = 0.0, .qmin = -127.0, .qmax = 127.0 };
         },
         .hint4l_g16_h256 => {
-            var g_amax: [16]f32 = @splat(0.0);
-            var max_g: f32 = 0.0;
+            const s = common.finiteAmax(blk_src) / 127.0;
+            const inv = common.safeInvScale(s);
             for (0..16) |g| {
-                const am = common.finiteAmax(blk_src[g * 16 .. (g + 1) * 16]);
-                g_amax[g] = am;
-                max_g = @max(max_g, am);
-            }
-            const super_s: f32 = if (max_g > 0.0) max_g / 7.0 else 0.0;
-            for (0..16) |g| {
-                const ms = common.safeDivRoundClamp((g_amax[g] / 7.0) * 63.0, super_s, 0.0, 63.0);
-                const eff_s = super_s * (ms / 63.0);
-                out_params[g] = .{ .kind = .uniform_int, .scale = eff_s, .bias = 0.0, .qmin = -7.0, .qmax = 7.0 };
+                const row = if (inv > 0.0) hint.selectBestModulus(hint.HINT4_LUT_G16, blk_src[g * 16 .. (g + 1) * 16], inv) else 0;
+                out_params[g] = .{ .kind = .hint4_lut_g16, .scale = s, .bias = 0.0, .qmin = 0.0, .qmax = 0.0, .lut_row = row };
             }
         },
         .hint4m_g32_h256 => {
-            var g_amax: [8]f32 = @splat(0.0);
-            var max_g: f32 = 0.0;
+            const s = common.finiteAmax(blk_src) / 127.0;
+            const inv = common.safeInvScale(s);
             for (0..8) |g| {
-                const am = common.finiteAmax(blk_src[g * 32 .. (g + 1) * 32]);
-                g_amax[g] = am;
-                max_g = @max(max_g, am);
-            }
-            const super_s: f32 = if (max_g > 0.0) max_g / 7.0 else 0.0;
-            for (0..8) |g| {
-                const ms = common.safeDivRoundClamp((g_amax[g] / 7.0) * 63.0, super_s, 0.0, 63.0);
-                const eff_s = super_s * (ms / 63.0);
-                out_params[g] = .{ .kind = .uniform_int, .scale = eff_s, .bias = 0.0, .qmin = -7.0, .qmax = 7.0 };
+                const row = if (inv > 0.0) hint.selectBestModulus(hint.HINT4_LUT_G32, blk_src[g * 32 .. (g + 1) * 32], inv) else 0;
+                out_params[g] = .{ .kind = .hint4_lut_g32, .scale = s, .bias = 0.0, .qmin = 0.0, .qmax = 0.0, .lut_row = row };
             }
         },
         .mlx_q8_g64 => out_params[0] = affineParam(blk_src, 255.0),
@@ -331,6 +322,12 @@ pub fn quantizeScalar(v: f32, param: GroupParam) f32 {
             const inv = common.safeInvScale(param.scale);
             if (!(inv > 0.0)) break :blk 0.0;
             break :blk nf4.NF4_LUT[nf4.encodeNf4(v * inv)] * param.scale;
+        },
+        .hint4_lut_g16, .hint4_lut_g32 => blk: {
+            const inv = common.safeInvScale(param.scale);
+            if (!(inv > 0.0)) break :blk 0.0;
+            const row = if (param.kind == .hint4_lut_g16) &hint.HINT4_LUT_G16[param.lut_row] else &hint.HINT4_LUT_G32[param.lut_row];
+            break :blk @as(f32, @floatFromInt(row[hint.encodeLut16(row, v * inv)])) * param.scale;
         },
         .iq4_nl => blk: {
             const inv = common.safeInvScale(param.scale);

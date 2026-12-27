@@ -3,6 +3,8 @@
 
 const std = @import("std");
 const qs = @import("quicksilver");
+const qf = @import("quickformats");
+const fusion_graphs = @import("quickgroup_fusion").graphs;
 const test_operands = @import("qs_test_support").test_operands;
 const common = @import("qs_test_support").gpu_common;
 const checkOptionalNaxSection = common.checkOptionalNaxSection;
@@ -733,6 +735,95 @@ test "gpu: nax_int8 Wave-31B 0-ULP ping-pong NaxInt8GemvCore HINT4L_G16 M=1 (+ r
     }
     try markChecked(op_y_plain);
     try markChecked(op_y_res);
+    try case.finish();
+}
+
+test "gpu: HINT4L rows of the quickformats codec give the source product in the served kernel (#1895)" {
+    const g = @import("quickgroup_nax_int8").graphs;
+    const fusion_gen = @import("qs_fusion_generated");
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    if (!try checkOptionalNaxSection(ctx.dev.info, "HINT4L codec against the served kernel")) return;
+
+    const a = std.testing.allocator;
+    var rng = test_operands.Rng.init(0x1895_0001);
+    const N = 24;
+    const NB = 2;
+    const K = NB * 256;
+    var wp: [N * K / 2]u8 = undefined;
+    var ms: [N * NB]u64 = undefined;
+    var ws: [NB * N]f32 = undefined;
+    const x = try a.alloc(f32, K);
+    defer a.free(x);
+    for (x) |*v| v.* = rngUniform(&rng, -2.0, 2.0);
+    var want: [N]f64 = @splat(0);
+    var power: [N]f64 = @splat(0);
+    const block = qf.QuantFormat.hint4l_g16_h256.blockBytes();
+    for (0..N) |n| {
+        var row: [K]f32 = undefined;
+        for (&row, x) |*w, xv| {
+            // Every row has its own part of x, so the products are far from zero.
+            w.* = rngUniform(&rng, -1.0, 1.0) + xv * (0.2 + 0.02 * @as(f32, @floatFromInt(n)));
+            want[n] += @as(f64, w.*) * xv;
+            power[n] += @as(f64, w.*) * w.*;
+        }
+        var bytes: [NB * 264]u8 = undefined;
+        _ = try qf.quantizeRow(.hint4l_g16_h256, &row, &bytes);
+        for (0..NB) |b| {
+            const blk = bytes[b * block ..][0..block];
+            @memcpy(wp[n * K / 2 + b * 128 ..][0..128], blk[0..128]);
+            ms[n * NB + b] = std.mem.readInt(u64, blk[128..136], .little);
+            ws[b * N + n] = @bitCast(std.mem.readInt(u32, blk[block - 4 ..][0..4], .little));
+        }
+    }
+    // The served input: sign, then FWHT, for each 256 values.
+    var x_rot: [K]u16 = undefined;
+    for (0..NB) |b| {
+        var seg: [256]f32 = undefined;
+        for (&seg, 0..) |*s, k| s.* = x[b * 256 + k] * fusion_graphs.splitmix64Sign(b * 256 + k);
+        qf.fwht256(&seg);
+        for (seg, 0..) |s, k| x_rot[b * 256 + k] = qs.f32ToBf16(s);
+    }
+
+    var case = try test_operands.Case.init(&ctx, a, .{ .seed = 0x1895_0002 });
+    defer case.deinit();
+    try allowUnitDims(&case, 1);
+    const op_x = try case.input("x_rot", .bfloat16, &.{ 1, K }, .{ .layout = .packed_no_contract, .set = .{ .literal_u16 = &x_rot } });
+    const op_wp = try case.input("w_packed", .uint8, &.{ N, K / 2 }, .{ .layout = .packed_no_contract, .set = .{ .literal_u8 = &wp } });
+    const op_ms = try case.input("mscales", .uint64, &.{ N, NB }, .{ .layout = .packed_no_contract, .set = .{ .literal_u64 = &ms } });
+    const op_ws = try case.input("w_s", .float32, &.{ NB, N }, .{ .layout = .packed_no_contract, .set = .{ .literal_f32 = &ws } });
+    const op_y = try case.output("y", .bfloat16, &.{N}, .{ .layout = .packed_no_contract });
+    const pso = try qs.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, .{
+        .fn_name_z = fusion_gen.nax_int8_gemv_hint4l_g16_m1_bf16_metal_fn,
+        .msl_source = fusion_gen.nax_int8_gemv_hint4l_g16_m1_bf16_metal_msl,
+        .math_mode = fusion_gen.nax_int8_gemv_hint4l_g16_m1_bf16_metal_math_mode,
+    });
+    const slots = g.graph_nax_int8_gemv_hint4l_g16_m1_bf16.single;
+    const p: g.NaxInt8GemvParams = .{ .m_dim = 1, .n_dim = N, .k_dim = K };
+    var cb = try ctx.beginCommandBuffer(true);
+    var enc = try cb.beginCompute();
+    try enc.bindPipeline(qs.op_contract.mintTestTicket(), pso);
+    try enc.setTensorReadOnly(op_x.tensor, fusionBufSlot(slots, "x_rot"));
+    try enc.setTensorReadOnly(op_wp.tensor, fusionBufSlot(slots, "w_packed"));
+    try enc.setTensorReadOnly(op_ms.tensor, fusionBufSlot(slots, "mscales"));
+    try enc.setTensorReadOnly(op_ws.tensor, fusionBufSlot(slots, "w_s"));
+    try enc.setTensor(op_y.tensor, fusionBufSlot(slots, "y_out"));
+    try enc.setValue(g.NaxInt8GemvParams, &p, fusionParamsSlot(slots));
+    try enc.launchThreadgroups(qs.op_contract.mintTestTicket(), .{ (N + 7) / 8, 1, 1 }, .{ 128, 1, 1 });
+    enc.end();
+    _ = try cb.commitAndWait();
+
+    // 4-bit weights are about 7 % off (rms). Four times that, on the scale of |x| |w|/sqrt(K), is the limit.
+    var x_power: f64 = 0;
+    for (x) |v| x_power += @as(f64, v) * v;
+    for (try op_y.logical(u16), want, power, 0..) |bits, w, pw, n| {
+        const limit = 4 * 0.07 * @sqrt(x_power * pw / K);
+        const got: f64 = qs.bf16ToF32(bits);
+        errdefer std.debug.print("row {d}: got {d:.3}, want {d:.3} +- {d:.3}\n", .{ n, got, w, limit });
+        try std.testing.expect(@abs(got - w) <= limit);
+        try std.testing.expect(@abs(w) > 3 * limit);
+    }
+    try markChecked(op_y);
     try case.finish();
 }
 

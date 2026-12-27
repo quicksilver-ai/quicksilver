@@ -4,6 +4,7 @@ const std = @import("std");
 const registry = @import("../registry.zig");
 const common = @import("common.zig");
 const float_fp8 = @import("float_fp8.zig");
+const grid = @import("grid.zig");
 const ocp_mx = @import("ocp_mx.zig");
 const hint = @import("hint.zig");
 const mlx_affine = @import("mlx_affine.zig");
@@ -48,6 +49,50 @@ pub fn serializedBytes(fmt: QuantFormat, num_elems: usize) !usize {
     const bs = fmt.blockSize();
     if (num_elems % bs != 0) return error.InvalidShape;
     return std.math.mul(usize, num_elems / bs, fmt.blockBytes()) catch return error.InvalidShape;
+}
+
+fn writeHint8(blk: hint.Hint8Block, o: *[260]u8) void {
+    @memcpy(o[0..256], std.mem.sliceAsBytes(&blk.q));
+    common.writeF32LE(o[256..260], blk.scale);
+}
+
+fn writeHint4l(blk: hint.Hint4lBlock, o: *[140]u8) void {
+    @memcpy(o[0..128], &blk.q_bytes);
+    var m64: u64 = 0;
+    for (0..16) |g| m64 |= @as(u64, blk.mscales[g] & 0xF) << @intCast(g * 4);
+    std.mem.writeInt(u64, o[128..136], m64, .little);
+    common.writeF32LE(o[136..140], blk.super_scale);
+}
+
+fn writeHint4m(blk: hint.Hint4mBlock, o: *[136]u8) void {
+    @memcpy(o[0..128], &blk.q_bytes);
+    var m32: u32 = 0;
+    for (0..8) |g| m32 |= @as(u32, blk.mscales[g] & 0xF) << @intCast(g * 4);
+    std.mem.writeInt(u32, o[128..132], m32, .little);
+    common.writeF32LE(o[132..136], blk.super_scale);
+}
+
+/// Packs one HINT block from values that are already signed and rotated, with the scale and
+/// the table rows of `params` (see `grid.computeBlockParams`). Nothing is estimated again.
+pub fn packHintBlock(fmt: QuantFormat, rot: *const [256]f32, params: []const grid.GroupParam, dst: []u8) !void {
+    if (!grid.isHintFormat(fmt)) return error.UnsupportedFormat;
+    if (params.len != 256 / grid.subGroupSize(fmt)) return error.InvalidShape;
+    if (dst.len < fmt.blockBytes()) return error.BufferTooSmall;
+    const scale = params[0].scale;
+    switch (fmt) {
+        .hint8_h256 => writeHint8(hint.packHint8(rot, scale), dst[0..260]),
+        .hint4l_g16_h256 => {
+            var rows: [16]u4 = undefined;
+            for (&rows, params) |*row, p| row.* = p.lut_row;
+            writeHint4l(hint.packHint4l(rot, scale, &rows), dst[0..140]);
+        },
+        .hint4m_g32_h256 => {
+            var rows: [8]u4 = undefined;
+            for (&rows, params) |*row, p| row.* = p.lut_row;
+            writeHint4m(hint.packHint4m(rot, scale, &rows), dst[0..136]);
+        },
+        else => unreachable,
+    }
 }
 
 /// Quantize a contiguous slice of `f32` weights into `fmt`'s packed binary block stream.
@@ -97,21 +142,16 @@ pub fn quantizeRow(fmt: QuantFormat, src: []const f32, dst_bytes: []u8) !usize {
                 common.writeF32LE(o[144..148], blk.super_scale);
             },
             .hint8_h256 => {
-                const blk = hint.quantizeHint8H256(s[0..256]);
-                @memcpy(o[0..256], std.mem.sliceAsBytes(&blk.q));
-                common.writeF32LE(o[256..260], blk.scale);
+                const k_base: u64 = @as(u64, @intCast(bi)) * 256;
+                writeHint8(hint.quantizeHint8H256WithOffset(s[0..256], k_base), o[0..260]);
             },
             .hint4l_g16_h256 => {
-                const blk = hint.quantizeHint4lG16H256(s[0..256]);
-                @memcpy(o[0..128], &blk.q_bytes);
-                common.pack6BitArray(&blk.mscales, o[128..140]);
-                common.writeF32LE(o[140..144], blk.super_scale);
+                const k_base: u64 = @as(u64, @intCast(bi)) * 256;
+                writeHint4l(hint.quantizeHint4lG16H256WithOffset(s[0..256], k_base), o[0..140]);
             },
             .hint4m_g32_h256 => {
-                const blk = hint.quantizeHint4mG32H256(s[0..256]);
-                @memcpy(o[0..128], &blk.q_bytes);
-                common.pack6BitArray(&blk.mscales, o[128..134]);
-                common.writeF32LE(o[134..138], blk.super_scale);
+                const k_base: u64 = @as(u64, @intCast(bi)) * 256;
+                writeHint4m(hint.quantizeHint4mG32H256WithOffset(s[0..256], k_base), o[0..136]);
             },
             .mlx_q8_g64 => mlx_affine.quantizeFormatBlock(.mlx_q8_g64, s, o),
             .mlx_q6_g64 => mlx_affine.quantizeFormatBlock(.mlx_q6_g64, s, o),
@@ -250,21 +290,26 @@ pub fn dequantizeRow(fmt: QuantFormat, src_bytes: []const u8, dst: []f32) !void 
                 ocp_mx.dequantizeNvfp4(blk, d[0..256]);
             },
             .hint8_h256 => {
+                const k_base: u64 = @as(u64, @intCast(bi)) * 256;
                 var blk: hint.Hint8Block = .{ .q = undefined, .scale = common.readF32LE(i[256..260]) };
                 @memcpy(std.mem.sliceAsBytes(&blk.q), i[0..256]);
-                hint.dequantizeHint8H256(blk, d[0..256]);
+                hint.dequantizeHint8H256WithOffset(blk, k_base, d[0..256]);
             },
             .hint4l_g16_h256 => {
-                var blk: hint.Hint4lBlock = .{ .q_bytes = undefined, .mscales = @splat(0), .super_scale = common.readF32LE(i[140..144]) };
+                const k_base: u64 = @as(u64, @intCast(bi)) * 256;
+                var blk: hint.Hint4lBlock = .{ .q_bytes = undefined, .mscales = @splat(0), .super_scale = common.readF32LE(i[136..140]) };
                 @memcpy(&blk.q_bytes, i[0..128]);
-                common.unpack6BitArray(i[128..140], &blk.mscales);
-                hint.dequantizeHint4lG16H256(blk, d[0..256]);
+                const m64 = std.mem.readInt(u64, i[128..136], .little);
+                for (0..16) |g| blk.mscales[g] = @truncate((m64 >> @intCast(g * 4)) & 0xF);
+                hint.dequantizeHint4lG16H256WithOffset(blk, k_base, d[0..256]);
             },
             .hint4m_g32_h256 => {
-                var blk: hint.Hint4mBlock = .{ .q_bytes = undefined, .mscales = @splat(0), .super_scale = common.readF32LE(i[134..138]) };
+                const k_base: u64 = @as(u64, @intCast(bi)) * 256;
+                var blk: hint.Hint4mBlock = .{ .q_bytes = undefined, .mscales = @splat(0), .super_scale = common.readF32LE(i[132..136]) };
                 @memcpy(&blk.q_bytes, i[0..128]);
-                common.unpack6BitArray(i[128..134], &blk.mscales);
-                hint.dequantizeHint4mG32H256(blk, d[0..256]);
+                const m32 = std.mem.readInt(u32, i[128..132], .little);
+                for (0..8) |g| blk.mscales[g] = @truncate((m32 >> @intCast(g * 4)) & 0xF);
+                hint.dequantizeHint4mG32H256WithOffset(blk, k_base, d[0..256]);
             },
             .mlx_q8_g64 => mlx_affine.dequantizeFormatBlock(.mlx_q8_g64, i, d),
             .mlx_q6_g64 => mlx_affine.dequantizeFormatBlock(.mlx_q6_g64, i, d),

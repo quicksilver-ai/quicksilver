@@ -23,7 +23,7 @@ test "quickquant.repack: cross-format conversion with ErrorMetrics (GGUF Q4_K ->
 
     const n1 = try qq.quantizeRow(.gguf_q4_k, &x, &src_buf);
     const r1 = try qq.repackRow(std.testing.allocator, .gguf_q4_k, src_buf[0..n1], .hint4l_g16_h256, &dst_buf, 256);
-    try std.testing.expectEqual(@as(usize, 144), r1.bytes_written);
+    try std.testing.expectEqual(@as(usize, 140), r1.bytes_written);
     try std.testing.expect(r1.metrics.cosine_sim > 0.99);
 
     const n2 = try qq.quantizeRow(.fp8_e4m3, &x, &src_buf);
@@ -631,6 +631,31 @@ test "quickquant.converter: InspectSummary.estimateBytes delegates to plans.esti
             const expected = s.kept +| qq.plans.estimateTensorBytes(fmt, s.q2d);
             try std.testing.expectEqual(expected, sum.estimateBytes(fmt));
         }
+    }
+}
+
+test "quickquant.gptq (#1895): without correlation, GPTQ is as good as the plain HINT codec" {
+    const a = std.testing.allocator;
+    const cols = 512;
+    var w: [2 * cols]f32 = undefined;
+    for (&w, 0..) |*v, i| v.* = @sin(@as(f32, @floatFromInt(i)) * 0.17) * 1.8 + @cos(@as(f32, @floatFromInt(i)) * 0.05) * 0.4;
+    const h = try a.alloc(f64, cols * cols);
+    defer a.free(h);
+    @memset(h, 0);
+    for (0..cols) |i| h[i * cols + i] = 1.0;
+    for ([_]qq.QuantFormat{ .hint8_h256, .hint4l_g16_h256, .hint4m_g32_h256 }) |fmt| {
+        errdefer std.debug.print("{s}\n", .{fmt.name()});
+        var res = try qq.quantizeMatrixGptq(a, &w, 2, cols, h, .{ .format = fmt });
+        defer res.deinit(a);
+        var plain: [2 * cols]f32 = undefined;
+        for (0..2) |r| {
+            var bytes: [2 * 264]u8 = undefined;
+            const n = try qq.quantizeRow(fmt, w[r * cols ..][0..cols], &bytes);
+            try qq.dequantizeRow(fmt, bytes[0..n], plain[r * cols ..][0..cols]);
+        }
+        const mse = qq.gptq.computeWeightedMse(&w, &plain, 2, cols, h);
+        errdefer std.debug.print("GPTQ {d:.6}, plain {d:.6}\n", .{ res.weighted_mse, mse });
+        try std.testing.expect(res.weighted_mse <= mse * 1.02);
     }
 }
 

@@ -129,6 +129,7 @@ pub const dequantizeAffineQ4G64 = codecs.mlx_affine.dequantizeAffineQ4G64;
 pub const quantizeAffineBits = codecs.mlx_affine.quantizeAffineBits;
 pub const dequantizeAffineBits = codecs.mlx_affine.dequantizeAffineBits;
 pub const packBf16MatrixQ4G64 = codecs.mlx_affine.packBf16MatrixQ4G64;
+pub const splitmixSign = codecs.hint.splitmixSign;
 pub const quantizeHint8H256 = codecs.hint.quantizeHint8H256;
 pub const dequantizeHint8H256 = codecs.hint.dequantizeHint8H256;
 pub const quantizeHint4lG16H256 = codecs.hint.quantizeHint4lG16H256;
@@ -170,6 +171,7 @@ pub const dequantizeBitNetI2S = codecs.bitnet.dequantizeBitNetI2S;
 
 pub const serializedBytes = codecs.row_codec.serializedBytes;
 pub const quantizeRow = codecs.row_codec.quantizeRow;
+pub const packHintBlock = codecs.row_codec.packHintBlock;
 pub const dequantizeRow = codecs.row_codec.dequantizeRow;
 pub const repackRowWithScratch = codecs.row_codec.repackRowWithScratch;
 pub const WeightPlan = decode_cpu.WeightPlan;
