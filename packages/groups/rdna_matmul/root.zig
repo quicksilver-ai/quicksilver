@@ -548,6 +548,8 @@ pub const DECODE_MATMUL_SPECS = [_]DecodeMatmulSpec{
     .{ .entry = "k_gemv_q4_0", .kernarg_kind = .gemv_b1, .kernarg_bytes = 32, .lds_bytes = 0, .wg_size = 32, .gfx1151_rel = "kernels/gfx1151/k_gemv_q4_0.s", .gfx1201_rel = "kernels/gfx1201/k_gemv_q4_0.s", .gfx1151_asm = @embedFile("kernels/gfx1151/k_gemv_q4_0.s"), .gfx1201_asm = @embedFile("kernels/gfx1201/k_gemv_q4_0.s") },
     // `k_gemv_q8_b8_fast.s`: +0x00..0x24 DecodeGemvB8Kernarg; 2-wave Q8_0xQ8_1 dot + LDS reduce -> FP32 y[t, r]
     .{ .entry = "k_gemv_q8_b8_fast", .kernarg_kind = .gemv_b8, .kernarg_bytes = 48, .lds_bytes = 64, .wg_size = 64, .gfx1151_rel = "kernels/gfx1151/k_gemv_q8_b8_fast.s", .gfx1201_rel = "kernels/gfx1201/k_gemv_q8_b8_fast.s", .gfx1151_asm = @embedFile("kernels/gfx1151/k_gemv_q8_b8_fast.s"), .gfx1201_asm = @embedFile("kernels/gfx1201/k_gemv_q8_b8_fast.s") },
+    // `k_gemv_q8_b8_exact.s`: +0x00..0x24 DecodeGemvB8Kernarg; 1-wave Q8_0xQ8_1 dot (0-ULP bit-identical to B=1 `k_gemv_q8`) -> FP32 y[t, r]
+    .{ .entry = "k_gemv_q8_b8_exact", .kernarg_kind = .gemv_b8, .kernarg_bytes = 48, .lds_bytes = 0, .wg_size = 32, .gfx1151_rel = "kernels/gfx1151/k_gemv_q8_b8_exact.s", .gfx1201_rel = "kernels/gfx1201/k_gemv_q8_b8_exact.s", .gfx1151_asm = @embedFile("kernels/gfx1151/k_gemv_q8_b8_exact.s"), .gfx1201_asm = @embedFile("kernels/gfx1201/k_gemv_q8_b8_exact.s") },
     // `k_gemv_q8_b8_k256.s`: +0x00..0x24 DecodeGemvB8Kernarg; 1-wave K=256 Q8_0xQ8_1 dot -> FP32 y[t, r]
     .{ .entry = "k_gemv_q8_b8_k256", .kernarg_kind = .gemv_b8, .kernarg_bytes = 48, .lds_bytes = 0, .wg_size = 32, .gfx1151_rel = "kernels/gfx1151/k_gemv_q8_b8_k256.s", .gfx1201_rel = "kernels/gfx1201/k_gemv_q8_b8_k256.s", .gfx1151_asm = @embedFile("kernels/gfx1151/k_gemv_q8_b8_k256.s"), .gfx1201_asm = @embedFile("kernels/gfx1201/k_gemv_q8_b8_k256.s") },
     // `k_gemv_q8_b8_k8192.s`: +0x00..0x24 DecodeGemvB8Kernarg; 8-wave K=8192 Q8_0xQ8_1 dot + LDS reduce -> FP32 y[t, r]
@@ -721,7 +723,7 @@ pub fn pfGemmSwigluQ8Ref(
 }
 
 /// CPU reference for quantized decode GEMV kernels (`k_gemv_q4_0`, `k_gemv_q4_0_b8_fast`,
-/// `k_gemv_q4_0_b8_k512`, `k_gemv_q8`, `k_gemv_q8_b8_fast`, `k_gemv_q8_b8_k256`,
+/// `k_gemv_q4_0_b8_k512`, `k_gemv_q8`, `k_gemv_q8_b8_fast`, `k_gemv_q8_b8_exact`, `k_gemv_q8_b8_k256`,
 /// `k_gemv_q8_b8_k8192`, `k_gemv_q5k`).
 /// Supports `batch` in `1..8` with explicit per-token strides (`y_stride_elems >= m`,
 /// `x_stride_bytes >= (k/32) * 40`) to match both B=1 and strided B=8 arena layouts.
@@ -994,10 +996,10 @@ pub fn decodeLmheadR128Ref(
 
 // ── Tests: Manifest, Provenance (all 62 .s blobs + mutants), and CPU Reference Checks ──
 
-test "quickgroup-rdna-matmul: manifests, 72 dual-chip contracts, and provenance + tampered mutants" {
+test "quickgroup-rdna-matmul: manifests, 74 dual-chip contracts, and provenance + tampered mutants" {
     const a = std.testing.allocator;
     try std.testing.expectEqual(@as(usize, 23), PREFILL_MATMUL_SPECS.len);
-    try std.testing.expectEqual(@as(usize, 13), DECODE_MATMUL_SPECS.len);
+    try std.testing.expectEqual(@as(usize, 14), DECODE_MATMUL_SPECS.len);
 
     var blobs: [(PREFILL_MATMUL_SPECS.len + DECODE_MATMUL_SPECS.len) * 2]hsaco.ProvenanceBlob = undefined;
     var idx: usize = 0;

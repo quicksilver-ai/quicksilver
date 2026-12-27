@@ -775,11 +775,11 @@ pub const rows = [_]Row{
                 .remover = "none: best-effort shell rc update owner",
             },
             .{
-                .site = .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "installTransactional" },
+                .site = .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "afterCommit" },
                 .name = "switch_arm",
                 .count = 1,
-                .reason = "post-publish shared-store maintenance is opportunistic after publish+reconcile (#1628 point 2); logs non-OOM ENOSPC/EROFS and continues so manifest write is not skipped",
-                .remover = "none: post-commit opportunistic shared-store maintenance",
+                .reason = "single boundary for a step after a committed change (#1628 point 2, #1809): the error becomes a note with the repair command, OutOfMemory propagates",
+                .remover = "none: post-commit owner",
             },
             .{
                 .site = .{ .path = "packages/quickpack/src/cli_args.zig", .decl = "formatCmdPrefix" },
@@ -1379,9 +1379,16 @@ pub const rows = [_]Row{
             .{
                 .site = .{ .path = "packages/quickpack/src/scanner.zig", .decl = "scanFileInDir" },
                 .name = "catch",
-                .count = 2,
+                .count = 3,
                 .reason = "records HIGH finding on unreadable file/chunk and continues scanning before non-zero exit",
                 .remover = "none: scanner aggregate findings loop (#692)",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/scanner.zig", .decl = "NamedFiles.addFromDir" },
+                .name = "catch",
+                .count = 2,
+                .reason = "a manifest that cannot be read or parsed names no file; the loader refuses such a package, so nothing in it is run (#1928)",
+                .remover = "none: scanner text-or-data decision",
             },
             .{
                 .site = .{ .path = "packages/quickpack/src/scanner.zig", .decl = "scanPathWithTrust" },

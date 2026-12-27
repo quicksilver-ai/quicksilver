@@ -3200,7 +3200,7 @@ test "#1155 TensorLoc owner: nested replay buffer+inline patch, bounds/N3, slice
         defer inner.deinit();
         var cb = inner.beginCmd();
         try cb.bindPatchSlotOffset(0, 0, 8); // span_len == 0!
-        try cb.finish(pso, .{ 1, 1, 1 }, .{ 1, 1, 1 }, true, false);
+        try cb.finish(qs.op_contract.mintTestTicket(), pso, .{ 1, 1, 1 }, .{ 1, 1, 1 }, true, false);
 
         var sink = qs.ReplayGraph.init(std.testing.allocator);
         defer sink.deinit();
@@ -3283,7 +3283,7 @@ test "#1155 TensorLoc owner: nested replay buffer+inline patch, bounds/N3, slice
         defer inner_w.deinit();
         var rec_in_w: qs.Encoder = .{ .vt = &StubVt.vt, .raw = null };
         try rec_in_w.attachRecorder(&inner_w);
-        const custom_ticket = qs.op_contract.mintReplayTicket();
+        const custom_ticket = qs.op_contract.mintTestTicket();
         try rec_in_w.bindPipeline(custom_ticket, pso_write_slot0);
         try rec_in_w.setTensor(neg_t, 0);
         try rec_in_w.launchThreadgroups(custom_ticket, .{ 1, 1, 1 }, .{ 1, 1, 1 });

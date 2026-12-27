@@ -4,6 +4,7 @@ import http.server
 import io
 import os
 import random
+import re
 from pathlib import Path
 import shutil
 import subprocess
@@ -426,6 +427,43 @@ class Inputs(unittest.TestCase):
 
         call_git("verify")
         call_git("remove", "sublib")
+
+    def test_quickserve_source_install_reaches_internal_packages(self):
+        """#1784: a source install of quickserve walks this repository's real manifests, internal ones included."""
+        source = Path(__file__).resolve().parent.parent
+        repo = self.project.parent / "monorepo"
+        tags = []
+        manifests = subprocess.run(["git", "ls-files", ":(glob)packages/**/quickpack.yaml"], cwd=source, check=True,
+                                   capture_output=True, text=True).stdout.split()
+        for manifest in manifests:
+            # The external tokenizer sources need the network; every dependency inside the repository stays.
+            text = (source / manifest).read_text().split("  mlx_serve_text:\n")[0]
+            text = text.replace("quicksilver-ai/quicksilver", "fixture/monorepo")
+            package = (repo / manifest).parent
+            package.mkdir(parents=True)
+            (package / "quickpack.yaml").write_text(text)
+            (package / "LICENSE").write_bytes((source / "LICENSE").read_bytes())
+            tags.append(f"{package.name}@{re.search(r'^  version: (.+)$', text, re.M)[1]}")
+        git = ["git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+               "-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false"]
+        for args in (["init", "-q"], ["add", "-A"], ["commit", "-qm", "packages"], *(["tag", t] for t in tags)):
+            subprocess.run([*git, *args], cwd=repo, check=True)
+
+        env = {**os.environ, "QPK_GITHUB_API_URL": "off", "GIT_ALLOW_PROTOCOL": "file", "GIT_CONFIG_COUNT": "1",
+               "GIT_CONFIG_KEY_0": f"url.file://{repo}.insteadOf",
+               "GIT_CONFIG_VALUE_0": "https://github.com/fixture/monorepo.git"}
+
+        def add(name):
+            return subprocess.run([qpk, "add", f"github:fixture/monorepo//packages/{name}@^0.1.0"], cwd=self.project,
+                                  env=env, capture_output=True, text=True, timeout=HANG_LIMIT_S)
+
+        refused = add("quickformats")
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn("'quickformats' is an internal package", refused.stderr)
+        installed = add("quickserve")
+        self.assertEqual(installed.returncode, 0, installed.stderr[-800:])
+        for name in ("quickserve", "quicktok", "quickformats"):
+            self.assertTrue((self.project / ".quickpack/libs" / name / "quickpack.yaml").is_file(), name)
 
     def test_github_api_curl_failure_prints_diagnostic(self):
         """Non-zero curl exit from .github_api prints context, URL, exit code, and stderr (never bare CommandFailed)."""

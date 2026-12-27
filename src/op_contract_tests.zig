@@ -216,13 +216,14 @@ test "op_contract T1R: ReplayGraph.replay dispatches threadgroups and threads vi
     const t0 = try qs.Tensor.initContiguous(@ptrFromInt(0x10000), 0, null, &.{4}, .float32);
     const t1 = try qs.Tensor.initContiguous(@ptrFromInt(0x20000), 0, null, &.{4}, .float32);
 
+    const tt = op_contract.mintTestTicket();
     var c0 = graph.beginCmd();
     try c0.bindTensor(0, t0);
-    try c0.finish(pso_compiled, .{ 2, 1, 1 }, .{ 32, 1, 1 }, true, false);
+    try c0.finish(tt, pso_compiled, .{ 2, 1, 1 }, .{ 32, 1, 1 }, true, false);
 
     var c1 = graph.beginCmd();
     try c1.bindTensor(0, t1);
-    try c1.finish(pso_synth, .{ 64, 1, 1 }, .{ 32, 1, 1 }, false, true);
+    try c1.finish(tt, pso_synth, .{ 64, 1, 1 }, .{ 32, 1, 1 }, false, true);
 
     var cb = try qs.CommandBuffer.begin(stream, true);
     defer cb.release();
@@ -233,6 +234,162 @@ test "op_contract T1R: ReplayGraph.replay dispatches threadgroups and threads vi
     try graph.replay(&enc, &.{});
     try std.testing.expectEqual(@as(usize, 2), CountingMock.set_kernel_calls);
     try std.testing.expectEqual(@as(usize, 2), CountingMock.dispatch_calls);
+}
+
+test "op_contract (#1747): zeroed and mismatched tickets are refused at bind, launch, CmdBuilder.finish, bake, and replay with zero dispatches" {
+    CountingMock.resetAll();
+    const BatchSpy = struct {
+        var calls: usize = 0;
+        fn replayBatch(
+            _: *anyopaque,
+            _: [*]const hal.ReplayCmd,
+            _: u32,
+            _: [*]const hal.ReplayBind,
+            _: u32,
+            _: ?[*]const u8,
+            _: usize,
+            _: ?[*]const hal.ReplayPatchTensor,
+            _: u32,
+            _: u8,
+        ) Error!void {
+            calls += 1;
+        }
+    };
+    BatchSpy.calls = 0;
+
+    var vt = CountingMock.makeVTable(.metal);
+    vt.encReplayBatch = BatchSpy.replayBatch;
+    const dev: qs.Device = .{ .vt = &vt, .raw = @ptrFromInt(0x1000), .info = .{}, .env = try qs.config.snapshot() };
+    const stream: qs.Stream = .{ .vt = &vt, .raw = @ptrFromInt(0x2000) };
+
+    const pso_a = try dev.compileKernel(.msl, "", "k1747_allowed", .precise);
+    const pso_b = try dev.compileKernel(.msl, "", "k1747_other", .precise);
+    var pso_fc = pso_a;
+    var fc: qs.FnConstants = .{};
+    try fc.putUint32(0, 64);
+    pso_fc.fn_consts = &fc;
+    pso_fc.has_fn_consts = true;
+
+    const Arg = enum(u8) { x = 0 };
+    const Route = enum(u8) { r0 = 0 };
+    const dimsFn = struct {
+        fn f(_: *const op_contract.Facts(Arg), _: void) op_contract.Error!op_contract.Need(Arg, void) {
+            return .{ .dims = {}, .elems = .init(.{ .x = 4 }) };
+        }
+    }.f;
+    const contract = comptime op_contract.OpContract(Arg, Route, void, void){
+        .args = .init(.{
+            .x = .{
+                .role = .buffer_ro,
+                .required = true,
+                .rank = op_contract.Rank.any,
+                .dtypes = op_contract.DTypeSet.only(.float32),
+                .dtype_as = null,
+                .layout = .init(.{ .r0 = .row_contiguous }),
+                .extent = .exact,
+                .in_place_with = null,
+            },
+        }),
+        .kernels = .init(.{ .r0 = &.{"k1747_allowed"} }),
+        .dims = dimsFn,
+    };
+    const t0 = try qs.Tensor.initContiguous(@ptrFromInt(0x10000), 0, null, &.{4}, .float32);
+    const facts: op_contract.Facts(Arg) = .init(.{ .x = t0.facts() });
+    const valid = try op_contract.validate(&contract, .r0, &facts, {});
+    const valid_ticket = valid.ticket();
+    const zero_ticket = std.mem.zeroes(op_contract.DispatchTicket);
+    const zero_validated_ticket = std.mem.zeroes(op_contract.Validated(Route, void)).ticket();
+    const evil_ids = [_]u64{op_contract.pipelineKernelId("k1747_other")};
+    var swapped_ticket = valid_ticket;
+    swapped_ticket.dispatch_ticket_kernels = &evil_ids;
+    var nulled_ticket = valid_ticket;
+    nulled_ticket.dispatch_ticket_kernels = null;
+
+    var cb = try qs.CommandBuffer.begin(stream, true);
+    defer cb.release();
+    var enc = try cb.beginCompute();
+    defer enc.end();
+
+    // 1. Zeroed, zero-validated, and kernel-swapped tickets are refused at bind and specialized bind.
+    CountingMock.resetCounts();
+    try std.testing.expectError(Error.UnvalidatedDispatch, enc.bindPipeline(zero_ticket, pso_a));
+    try std.testing.expectError(Error.UnvalidatedDispatch, enc.bindPipeline(zero_validated_ticket, pso_a));
+    try std.testing.expectError(Error.UnvalidatedDispatch, enc.bindPipeline(swapped_ticket, pso_b));
+    try std.testing.expectError(Error.UnvalidatedDispatch, enc.bindPipeline(nulled_ticket, pso_b));
+    try std.testing.expectError(Error.UnvalidatedDispatch, enc.bindSpecializedPipeline(zero_ticket, pso_fc, &fc));
+    try std.testing.expectError(Error.UnvalidatedDispatch, enc.bindSpecializedPipeline(zero_validated_ticket, pso_fc, &fc));
+    try std.testing.expectError(Error.UnvalidatedDispatch, enc.bindSpecializedPipeline(swapped_ticket, pso_fc, &fc));
+    try std.testing.expectEqual(@as(usize, 0), CountingMock.set_kernel_calls);
+
+    // 2. Bind legitimately, then refuse zeroed / zero-validated / swapped tickets at launchThreadgroups and launchThreads.
+    try enc.bindPipeline(valid_ticket, pso_a);
+    try std.testing.expectEqual(@as(usize, 1), CountingMock.set_kernel_calls);
+    try std.testing.expectError(Error.UnvalidatedDispatch, enc.launchThreadgroups(zero_ticket, .{ 1, 1, 1 }, .{ 32, 1, 1 }));
+    try std.testing.expectError(Error.UnvalidatedDispatch, enc.launchThreadgroups(zero_validated_ticket, .{ 1, 1, 1 }, .{ 32, 1, 1 }));
+    try std.testing.expectError(Error.UnvalidatedDispatch, enc.launchThreadgroups(swapped_ticket, .{ 1, 1, 1 }, .{ 32, 1, 1 }));
+    try std.testing.expectError(Error.UnvalidatedDispatch, enc.launchThreads(zero_ticket, .{ 32, 1, 1 }, .{ 32, 1, 1 }));
+    try std.testing.expectError(Error.UnvalidatedDispatch, enc.launchThreads(zero_validated_ticket, .{ 32, 1, 1 }, .{ 32, 1, 1 }));
+    try std.testing.expectError(Error.UnvalidatedDispatch, enc.launchThreads(swapped_ticket, .{ 32, 1, 1 }, .{ 32, 1, 1 }));
+    try std.testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
+
+    // 3. CmdBuilder.finish refuses zeroed, swapped, and wrong-kernel tickets, and accepts valid tickets.
+    var graph = qs.ReplayGraph.init(std.testing.allocator);
+    defer graph.deinit();
+    {
+        var c_bad0 = graph.beginCmd();
+        try c_bad0.bindTensor(0, t0);
+        try std.testing.expectError(Error.UnvalidatedDispatch, c_bad0.finish(zero_ticket, pso_a, .{ 1, 1, 1 }, .{ 32, 1, 1 }, true, false));
+        try std.testing.expectError(Error.UnvalidatedDispatch, c_bad0.finish(zero_validated_ticket, pso_a, .{ 1, 1, 1 }, .{ 32, 1, 1 }, true, false));
+        try std.testing.expectError(Error.UnvalidatedDispatch, c_bad0.finish(swapped_ticket, pso_b, .{ 1, 1, 1 }, .{ 32, 1, 1 }, true, false));
+        try std.testing.expectError(Error.UnvalidatedDispatch, c_bad0.finish(valid_ticket, pso_b, .{ 1, 1, 1 }, .{ 32, 1, 1 }, true, false));
+        try std.testing.expectEqual(@as(usize, 0), graph.cmdCount());
+
+        var c_ok = graph.beginCmd();
+        try c_ok.bindTensor(0, t0);
+        try c_ok.finish(valid_ticket, pso_a, .{ 1, 1, 1 }, .{ 32, 1, 1 }, true, false);
+        try std.testing.expectEqual(@as(usize, 1), graph.cmdCount());
+    }
+    CountingMock.resetCounts();
+    BatchSpy.calls = 0;
+    try graph.bakeReplayBatch();
+    try std.testing.expect(graph.baked_valid);
+    try graph.replay(&enc, &.{});
+    try std.testing.expectEqual(@as(usize, 1), BatchSpy.calls);
+
+    // 4. Direct cmds.append with a zeroed or wrong-kernel ticket is refused at bakeReplayBatch AND replay.
+    var manual = qs.ReplayGraph.init(std.testing.allocator);
+    defer manual.deinit();
+    try manual.cmds.append(std.testing.allocator, .{
+        .ticket = zero_ticket,
+        .pso = pso_a,
+        .binding_start = 0,
+        .binding_count = 0,
+        .barrier_before = false,
+        .use_threadgroups = true,
+        .grid = .{ 1, 1, 1 },
+        .tg = .{ 32, 1, 1 },
+    });
+    CountingMock.resetCounts();
+    BatchSpy.calls = 0;
+    try std.testing.expectError(Error.UnvalidatedDispatch, manual.bakeReplayBatch());
+    try std.testing.expect(!manual.baked_valid);
+    try std.testing.expectError(Error.UnvalidatedDispatch, manual.replay(&enc, &.{}));
+    try std.testing.expectEqual(@as(usize, 0), CountingMock.set_kernel_calls);
+    try std.testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
+    try std.testing.expectEqual(@as(usize, 0), BatchSpy.calls);
+
+    // Tampering baked_cmds[0].pso after bakeReplayBatch is caught before encReplayBatch.
+    const saved_baked_pso = graph.baked_cmds.items[0].pso;
+    graph.baked_cmds.items[0].pso = pso_b.raw;
+    try std.testing.expectError(Error.UnvalidatedDispatch, graph.replay(&enc, &.{}));
+    try std.testing.expectEqual(@as(usize, 0), BatchSpy.calls);
+    graph.baked_cmds.items[0].pso = saved_baked_pso;
+
+    // Tampering a baked graph's cmd ticket after bakeReplayBatch is still caught before encReplayBatch.
+    graph.cmds.items[0].ticket = zero_ticket;
+    try std.testing.expectError(Error.UnvalidatedDispatch, graph.replay(&enc, &.{}));
+    try std.testing.expectEqual(@as(usize, 0), BatchSpy.calls);
+    try std.testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
 }
 
 test "#225 Lane B (R01/R02): ReplayGraph.replay and replayWithMode refuse KV graphs with zero dispatches" {
@@ -282,14 +439,15 @@ test "#225 Lane B (R01/R02): ReplayGraph.replay and replayWithMode refuse KV gra
         defer graph.deinit();
 
         // Non-KV dispatch first, followed by a KV dispatch: refusal MUST happen before any dispatch.
+        const tt = op_contract.mintTestTicket();
         var c0 = graph.beginCmd();
         try c0.bindTensor(0, t0);
-        try c0.finish(pso_normal, .{ 1, 1, 1 }, .{ 32, 1, 1 }, true, false);
+        try c0.finish(tt, pso_normal, .{ 1, 1, 1 }, .{ 32, 1, 1 }, true, false);
         try std.testing.expect(!graph.isKvGraph());
 
         var c1 = graph.beginCmd();
         try c1.bindTensor(0, t0);
-        try c1.finish(pso_kv, .{ 1, 1, 1 }, .{ 32, 1, 1 }, true, false);
+        try c1.finish(tt, pso_kv, .{ 1, 1, 1 }, .{ 32, 1, 1 }, true, false);
         try std.testing.expect(graph.isKvGraph());
 
         // 1. Unbaked replay + all barrier modes refused with zero dispatches.
@@ -324,6 +482,7 @@ test "#225 Lane B (R01/R02): ReplayGraph.replay and replayWithMode refuse KV gra
         var manual = qs.ReplayGraph.init(std.testing.allocator);
         defer manual.deinit();
         try manual.cmds.append(std.testing.allocator, .{
+            .ticket = tt,
             .pso = pso_kv,
             .binding_start = 0,
             .binding_count = 0,
@@ -341,7 +500,7 @@ test "#225 Lane B (R01/R02): ReplayGraph.replay and replayWithMode refuse KV gra
         defer recorded.deinit();
         var cap_enc: qs.Encoder = .{ .vt = &vt, .raw = null };
         try cap_enc.attachRecorder(&recorded);
-        const rtick = op_contract.mintReplayTicket();
+        const rtick = op_contract.mintTestTicket();
         try cap_enc.bindPipeline(rtick, pso_kv);
         try cap_enc.setTensorReadOnly(t0, 0);
         try cap_enc.launchThreadgroups(rtick, .{ 1, 1, 1 }, .{ 32, 1, 1 });
@@ -357,7 +516,7 @@ test "#225 Lane B (R01/R02): ReplayGraph.replay and replayWithMode refuse KV gra
         try std.testing.expect(!graph.isKvGraph());
         var c2 = graph.beginCmd();
         try c2.bindTensor(0, t0);
-        try c2.finish(pso_normal, .{ 1, 1, 1 }, .{ 32, 1, 1 }, true, false);
+        try c2.finish(tt, pso_normal, .{ 1, 1, 1 }, .{ 32, 1, 1 }, true, false);
         try std.testing.expect(!graph.isKvGraph());
         CountingMock.resetCounts();
         try graph.replay(&enc, &.{});

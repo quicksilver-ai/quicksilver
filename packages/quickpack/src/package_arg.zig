@@ -101,7 +101,9 @@ pub fn applyDeclaredKind(a: Allocator, io: std.Io, dep: *manifest.DepSpec, fetch
     defer entry.deinit(a);
     const pkg_path = try store.packagePath(a, probe_root, dep.kind, dep.name);
     defer a.free(pkg_path);
-    var pkg_opt = dep_manifest.loadDepManifestAt(a, io, pkg_path) catch |err| {
+    // An adapted package (a closure of this repository, for example) declares its kind in the
+    // manifest that the adapter wrote, not in the root file of the archive.
+    var pkg_opt = dep_manifest.effectiveManifestAt(a, io, pkg_path, entry.adapter) catch |err| {
         std.debug.print("qpk: cannot read the manifest of '{s}' to find its kind ({s})\n", .{ dep.name, @errorName(err) });
         return err;
     };

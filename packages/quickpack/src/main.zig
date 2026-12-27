@@ -654,7 +654,14 @@ fn cmdUninstallWeight(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
         return;
     }
 
-    _ = try history.drop(allocator, io, weight_name);
+    const what = try std.fmt.allocPrint(allocator, "uninstalled weight '{s}', but older copies may still use disk space", .{weight_name});
+    defer allocator.free(what);
+    try fetcher.afterCommit(freeWeightSpace(ctx, weight_name, prepared_hex_opt), what, "qpk gc && qpk store gc");
+}
+
+fn freeWeightSpace(ctx: *Ctx, weight_name: []const u8, prepared_hex_opt: ?[64]u8) !void {
+    const allocator = ctx.gpa;
+    _ = try history.drop(allocator, ctx.io, weight_name);
 
     if (prepared_hex_opt) |hex| {
         const outcome = try global_store.tryReclaimSrcIfUnreferenced(allocator, ctx.cli_env.homeEnv(), &hex);
@@ -2629,6 +2636,8 @@ fn validatePublishPackage(
     env_map: *const std.process.Environ.Map,
     stage_dir: []const u8,
     worktree_top: []const u8,
+    commit_sha: []const u8,
+    gitlinks: []const []const u8,
     remote: []const u8,
     odb_tree_root: []const u8,
     pkg_rel: []const u8,
@@ -2738,6 +2747,7 @@ fn validatePublishPackage(
             target_ver,
             git_tag,
             is_scoped,
+            gitlinks,
             stage_dir,
             arch_path,
             tool_env,
@@ -2894,6 +2904,21 @@ fn validatePublishPackage(
     } else if (lic_s.len == 0 or license.classifySpdx(lic_s) == .unknown_or_missing) {
         std.debug.print("qpk publish: package.license must be a valid SPDX license identifier (found '{s}')\n", .{lic_s});
         return error.InvalidLicensePolicy;
+    }
+
+    if (source_archive_path == null) {
+        try publish_release.buildAndVerifyAutoSourceArchive(
+            allocator,
+            io,
+            worktree_top,
+            odb_tree_root,
+            pkg_rel,
+            m.name,
+            commit_sha,
+            gitlinks,
+            stage_dir,
+            tools.EnvLookup.fromEnvironMap(env_map),
+        );
     }
 
     if (has_build_zig) {
@@ -3181,6 +3206,11 @@ fn cmdPublish(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
 
     const inspect_root = try std.fmt.allocPrint(allocator, "{s}/tree", .{stage_dir});
     defer allocator.free(inspect_root);
+    var gitlinks: std.ArrayList([]u8) = .empty;
+    defer {
+        for (gitlinks.items) |g| allocator.free(g);
+        gitlinks.deinit(allocator);
+    }
     try publish_odb.extractCommitTreeFromOdb(
         allocator,
         io,
@@ -3189,6 +3219,7 @@ fn cmdPublish(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
         wt.head,
         inspect_root,
         &discovered,
+        &gitlinks,
     );
 
     if (discovered.items.len == 0) {
@@ -3286,6 +3317,8 @@ fn cmdPublish(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
             env_map,
             stage_dir,
             wt.top,
+            wt.head,
+            gitlinks.items,
             remote,
             inspect_root,
             rel,
@@ -3350,6 +3383,12 @@ fn cmdPublish(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
             ctx.cli_env.toolEnv(),
         );
         defer if (remote_slug) |s| allocator.free(s);
+        const asset_rel = packages.items[0].rel;
+        const asset_pkg_dir = if (std.mem.eql(u8, asset_rel, "."))
+            try allocator.dupe(u8, inspect_root)
+        else
+            try std.fmt.allocPrint(allocator, "{s}/{s}", .{ inspect_root, asset_rel });
+        defer allocator.free(asset_pkg_dir);
         try publish_release.validatePublishExtraAssets(
             allocator,
             io,
@@ -3357,6 +3396,7 @@ fn cmdPublish(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
             packages.items[0].version,
             packages.items[0].package_kind,
             packages.items[0].tag_prefix,
+            asset_pkg_dir,
             inspect_root,
             remote_slug,
             stage_dir,
