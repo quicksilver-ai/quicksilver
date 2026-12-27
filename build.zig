@@ -1844,7 +1844,7 @@ fn addOpContractNegChecks(
             .{ .name = "raw_encoder_vtable", .module = core_host.raw_encoder_vtable },
         },
     });
-    const planted_cases = [_]struct { name: []const u8, expected: []const u8, src: []const u8 }{
+    const planted_cases = [_]struct { name: []const u8, expected: ?[]const u8, src: []const u8 }{
         .{
             .name = "public_api_enc_audit_catches_leaked_export",
             .expected = "public API exposes QsBackendVTable value at leaked_mod.leaked() -> return",
@@ -1915,6 +1915,40 @@ fn addOpContractNegChecks(
             \\
             ,
         },
+        .{
+            .name = "public_api_enc_audit_catches_std_wrapped_vtable",
+            .expected = "public API exposes QsBackendVTable value at std_wrapped.get() -> return.items*",
+            .src =
+            \\const std = @import("std");
+            \\const qs = @import("quicksilver");
+            \\const audit = @import("public_api_enc_audit");
+            \\const StdWrappedMod = struct {
+            \\    pub fn get() std.ArrayList(qs.BackendRegistry.QsBackendVTable) {
+            \\        return .empty;
+            \\    }
+            \\};
+            \\comptime { audit.assertModuleClean(StdWrappedMod, "std_wrapped"); }
+            \\
+            ,
+        },
+        .{
+            .name = "public_api_enc_audit_skips_std_uri_and_atomic",
+            .expected = null,
+            .src =
+            \\const std = @import("std");
+            \\const audit = @import("public_api_enc_audit");
+            \\const StdRefMod = struct {
+            \\    pub fn getUri() std.Uri {
+            \\        unreachable;
+            \\    }
+            \\    pub fn getAtom() std.atomic.Value(?*anyopaque) {
+            \\        return .init(null);
+            \\    }
+            \\};
+            \\comptime { audit.assertModuleClean(StdRefMod, "std_ref"); }
+            \\
+            ,
+        },
     };
     for (planted_cases) |pc| {
         const src_file = wf.add(b.fmt("{s}.zig", .{pc.name}), pc.src);
@@ -1932,7 +1966,9 @@ fn addOpContractNegChecks(
             .name = b.fmt("op-contract-neg-{s}", .{pc.name}),
             .root_module = mod,
         });
-        obj.expect_errors = .{ .contains = pc.expected };
+        if (pc.expected) |exp| {
+            obj.expect_errors = .{ .contains = exp };
+        }
         step.dependOn(&obj.step);
     }
 
@@ -6678,6 +6714,82 @@ pub fn build(b: *std.Build) void {
         const audit_wf = b.addWriteFiles();
         var src_buf: std.ArrayList(u8) = .empty;
         src_buf.appendSlice(b.allocator, "const audit = @import(\"public_api_enc_audit\");\n") catch @panic("OOM");
+
+        // Collect the exact set of Zig file type-name prefixes belonging to our repository's own
+        // modules (reachable from `b.modules` via `import_table`, excluding `.quickpack/`,
+        // external dependencies, `std`, `builtin`, and generated `translate-c` headers).
+        var seen_mods: std.AutoHashMapUnmanaged(*std.Build.Module, void) = .empty;
+        var mod_worklist: std.ArrayList(*std.Build.Module) = .empty;
+        var seen_dirs: std.StringHashMapUnmanaged(void) = .empty;
+        var prefix_set: std.StringHashMapUnmanaged(void) = .empty;
+        {
+            var mit = b.modules.iterator();
+            while (mit.next()) |entry| {
+                const mptr = entry.value_ptr.*;
+                if (!seen_mods.contains(mptr)) {
+                    seen_mods.put(b.allocator, mptr, {}) catch @panic("OOM");
+                    mod_worklist.append(b.allocator, mptr) catch @panic("OOM");
+                }
+            }
+            var wi: usize = 0;
+            while (wi < mod_worklist.items.len) : (wi += 1) {
+                const mptr = mod_worklist.items[wi];
+                var imp_it = mptr.import_table.iterator();
+                while (imp_it.next()) |imp| {
+                    const child = imp.value_ptr.*;
+                    if (!seen_mods.contains(child)) {
+                        seen_mods.put(b.allocator, child, {}) catch @panic("OOM");
+                        mod_worklist.append(b.allocator, child) catch @panic("OOM");
+                    }
+                }
+                const rsf = mptr.root_source_file orelse continue;
+                switch (rsf) {
+                    .src_path => |sp| {
+                        if (sp.owner != b) continue;
+                        if (std.mem.indexOf(u8, sp.sub_path, ".quickpack") != null) continue;
+                        if (!std.mem.startsWith(u8, sp.sub_path, "src/") and !std.mem.startsWith(u8, sp.sub_path, "packages/")) continue;
+                        const dir_rel = std.fs.path.dirname(sp.sub_path) orelse continue;
+                        if (seen_dirs.contains(dir_rel)) continue;
+                        seen_dirs.put(b.allocator, dir_rel, {}) catch @panic("OOM");
+                        var opened = b.root.root_dir.handle.openDir(b.graph.io, dir_rel, .{ .iterate = true }) catch continue;
+                        defer opened.close(b.graph.io);
+                        var walker = opened.walk(b.allocator) catch @panic("OOM");
+                        defer walker.deinit();
+                        while (walker.next(b.graph.io) catch null) |ent| {
+                            if (ent.kind != .file) continue;
+                            if (!std.mem.endsWith(u8, ent.path, ".zig")) continue;
+                            if (std.mem.indexOf(u8, ent.path, ".quickpack") != null) continue;
+                            if (std.mem.indexOf(u8, ent.path, ".zig-cache") != null) continue;
+                            if (std.mem.indexOf(u8, ent.path, "zig-out") != null) continue;
+                            const stem = ent.path[0 .. ent.path.len - 4];
+                            const owned_copy = b.allocator.dupe(u8, stem) catch @panic("OOM");
+                            for (owned_copy) |*ch| {
+                                if (ch.* == '/' or ch.* == '\\') ch.* = '.';
+                            }
+                            prefix_set.put(b.allocator, owned_copy, {}) catch @panic("OOM");
+                        }
+                    },
+                    else => {},
+                }
+            }
+        }
+        var owned_prefixes: std.ArrayList([]const u8) = .empty;
+        {
+            var pit = prefix_set.keyIterator();
+            while (pit.next()) |kp| {
+                owned_prefixes.append(b.allocator, kp.*) catch @panic("OOM");
+            }
+            std.mem.sort([]const u8, owned_prefixes.items, {}, struct {
+                fn lessThan(_: void, a: []const u8, b_str: []const u8) bool {
+                    return std.mem.order(u8, a, b_str) == .lt;
+                }
+            }.lessThan);
+        }
+        src_buf.appendSlice(b.allocator, "const OWNED_PREFIXES: []const []const u8 = &.{\n") catch @panic("OOM");
+        for (owned_prefixes.items) |pfx| {
+            src_buf.appendSlice(b.allocator, b.fmt("    \"{s}\",\n", .{pfx})) catch @panic("OOM");
+        }
+        src_buf.appendSlice(b.allocator, "};\n") catch @panic("OOM");
         src_buf.appendSlice(b.allocator, "comptime {\n") catch @panic("OOM");
 
         const audit_helper_mod = b.createModule(.{
@@ -6710,7 +6822,7 @@ pub fn build(b: *std.Build) void {
             if (std.mem.eql(u8, mname, "quickserve")) saw_quickserve = true;
             const alias = b.fmt("pub_mod_{d}", .{mod_idx});
             audit_runner_mod.addImport(alias, mptr);
-            src_buf.appendSlice(b.allocator, b.fmt("    audit.assertModuleClean(@import(\"{s}\"), \"{s}\");\n", .{ alias, mname })) catch @panic("OOM");
+            src_buf.appendSlice(b.allocator, b.fmt("    audit.assertModuleCleanWithOwned(@import(\"{s}\"), \"{s}\", OWNED_PREFIXES);\n", .{ alias, mname })) catch @panic("OOM");
             mod_idx += 1;
         }
         if (!saw_quicksilver or mod_idx == 0) {

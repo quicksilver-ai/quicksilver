@@ -94,36 +94,64 @@ const Visited = struct {
     }
 };
 
-fn isStdlibNamespace(comptime T: type) bool {
-    const name = @typeName(T);
-    return std.mem.eql(u8, name, "std") or
-        std.mem.startsWith(u8, name, "std.") or
-        std.mem.eql(u8, name, "builtin") or
-        std.mem.startsWith(u8, name, "builtin.") or
-        std.mem.startsWith(u8, name, "atomic.") or
-        std.mem.startsWith(u8, name, "array_list.") or
-        std.mem.startsWith(u8, name, "hash_map.") or
-        std.mem.startsWith(u8, name, "multi_array_list.") or
-        std.mem.startsWith(u8, name, "segmented_list.") or
-        std.mem.startsWith(u8, name, "doubly_linked_list.") or
-        std.mem.startsWith(u8, name, "singly_linked_list.") or
-        std.mem.startsWith(u8, name, "priority_queue.") or
-        std.mem.startsWith(u8, name, "bounded_array.") or
-        std.mem.startsWith(u8, name, "bit_set.") or
-        std.mem.startsWith(u8, name, "enums.") or
-        std.mem.startsWith(u8, name, "mem.") or
-        std.mem.startsWith(u8, name, "heap.") or
-        std.mem.startsWith(u8, name, "Io.") or
-        std.mem.startsWith(u8, name, "fs.") or
-        std.mem.startsWith(u8, name, "os.") or
-        std.mem.startsWith(u8, name, "Thread.") or
-        std.mem.startsWith(u8, name, "Random.") or
-        std.mem.startsWith(u8, name, "json.") or
-        std.mem.startsWith(u8, name, "fmt.") or
-        std.mem.startsWith(u8, name, "posix.");
+fn filePrefixOf(comptime type_name: []const u8) []const u8 {
+    const end = std.mem.indexOfAny(u8, type_name, ".(") orelse type_name.len;
+    return type_name[0..end];
 }
 
-fn checkForbiddenValueType(comptime T: type, comptime path: []const u8, visited: *Visited) void {
+fn matchesPrefix(comptime type_name: []const u8, comptime prefix: []const u8) bool {
+    if (type_name.len < prefix.len) return false;
+    if (!std.mem.eql(u8, type_name[0..prefix.len], prefix)) return false;
+    if (type_name.len == prefix.len) return true;
+    const next = type_name[prefix.len];
+    return next == '.' or next == '(';
+}
+
+/// True iff `Ns` is declared in one of our repository-owned modules (never `std`, `builtin`,
+/// C `translate-c`, or vendored/external packages). Prevents comptime decl walking from
+/// triggering `@compileError` deprecations or invalid generic methods in external/stdlib types
+/// (e.g. `std.Uri.getHost`, `std.atomic.Value(?T)`).
+fn isOwnedNamespace(
+    comptime Ns: type,
+    comptime Root: type,
+    comptime owned_prefixes: []const []const u8,
+) bool {
+    if (Ns == Root) return true;
+
+    const name = @typeName(Ns);
+    if (std.mem.eql(u8, name, "std") or std.mem.startsWith(u8, name, "std.")) return false;
+    if (std.mem.eql(u8, name, "builtin") or std.mem.startsWith(u8, name, "builtin.")) return false;
+    // Disambiguate the two repo filenames (`packages/qsyaml/src/json.zig`, `packages/fsopen/src/macho.zig`)
+    // that share a stem with Zig stdlib top-level files (`lib/std/json.zig`, `lib/std/macho.zig`).
+    if (std.mem.eql(u8, name, "json") and @hasDecl(Ns, "Scanner")) return false;
+    if (std.mem.eql(u8, name, "macho") and @hasDecl(Ns, "mach_header_64")) return false;
+
+    if (owned_prefixes.len == 0) {
+        // Standalone mode (e.g. planted negative tests): walk types declared in `Root`'s own file.
+        const root_prefix = comptime filePrefixOf(@typeName(Root));
+        if (root_prefix.len == 0) return false;
+        return matchesPrefix(name, root_prefix);
+    }
+
+    inline for (owned_prefixes) |prefix| {
+        // `packages/qsyaml/src/json.zig` defines no nested types; restrict `"json"` to exact file
+        // namespace match so `std.json.*` (`json.Value`, `json.Scanner`, ...) is never walked.
+        if (comptime std.mem.eql(u8, prefix, "json")) {
+            if (std.mem.eql(u8, name, "json")) return true;
+        } else if (matchesPrefix(name, prefix)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn checkForbiddenValueType(
+    comptime T: type,
+    comptime path: []const u8,
+    comptime Root: type,
+    comptime owned_prefixes: []const []const u8,
+    visited: *Visited,
+) void {
     if (T == RawEncVt) {
         @compileError("public API exposes RawEncoderVTable at " ++ path);
     }
@@ -135,35 +163,35 @@ fn checkForbiddenValueType(comptime T: type, comptime path: []const u8, visited:
     }
 
     switch (@typeInfo(T)) {
-        .optional => |o| checkForbiddenValueType(o.child, path ++ "?", visited),
-        .error_union => |eu| checkForbiddenValueType(eu.payload, path ++ "!", visited),
+        .optional => |o| checkForbiddenValueType(o.child, path ++ "?", Root, owned_prefixes, visited),
+        .error_union => |eu| checkForbiddenValueType(eu.payload, path ++ "!", Root, owned_prefixes, visited),
         .pointer => |p| {
             if (p.child != anyopaque) {
-                checkForbiddenValueType(p.child, path ++ "*", visited);
+                checkForbiddenValueType(p.child, path ++ "*", Root, owned_prefixes, visited);
             }
         },
-        .array => |a| checkForbiddenValueType(a.child, path ++ "[]", visited),
+        .array => |a| checkForbiddenValueType(a.child, path ++ "[]", Root, owned_prefixes, visited),
         .@"fn" => |f| {
             if (f.return_type) |Ret| {
-                checkForbiddenValueType(Ret, path ++ "() -> return", visited);
+                checkForbiddenValueType(Ret, path ++ "() -> return", Root, owned_prefixes, visited);
             }
         },
         .@"struct" => |s| {
             if (!visited.markVal(T)) return;
             inline for (s.field_names, s.field_types) |fname, FType| {
-                checkForbiddenValueType(FType, path ++ "." ++ fname, visited);
+                checkForbiddenValueType(FType, path ++ "." ++ fname, Root, owned_prefixes, visited);
             }
-            walkNamespace(T, path, visited);
+            walkNamespace(T, path, Root, owned_prefixes, visited);
         },
         .@"union" => |u| {
             if (!visited.markVal(T)) return;
             inline for (u.field_names, u.field_types) |fname, FType| {
-                checkForbiddenValueType(FType, path ++ "." ++ fname, visited);
+                checkForbiddenValueType(FType, path ++ "." ++ fname, Root, owned_prefixes, visited);
             }
-            walkNamespace(T, path, visited);
+            walkNamespace(T, path, Root, owned_prefixes, visited);
         },
         .@"enum", .@"opaque" => {
-            walkNamespace(T, path, visited);
+            walkNamespace(T, path, Root, owned_prefixes, visited);
         },
         else => {},
     }
@@ -174,25 +202,33 @@ fn inspectDecl(
     comptime Ns: type,
     comptime dname: [:0]const u8,
     comptime decl_path: []const u8,
+    comptime Root: type,
+    comptime owned_prefixes: []const []const u8,
     visited: *Visited,
 ) void {
     if (V == type) {
-        walkNamespace(@field(Ns, dname), decl_path, visited);
+        walkNamespace(@field(Ns, dname), decl_path, Root, owned_prefixes, visited);
     } else if (@typeInfo(V) == .@"fn") {
         const fn_info = @typeInfo(V).@"fn";
         if (fn_info.return_type) |Ret| {
-            checkForbiddenValueType(Ret, decl_path ++ "() -> return", visited);
+            checkForbiddenValueType(Ret, decl_path ++ "() -> return", Root, owned_prefixes, visited);
         }
     } else {
-        checkForbiddenValueType(V, decl_path, visited);
+        checkForbiddenValueType(V, decl_path, Root, owned_prefixes, visited);
     }
 }
 
-fn walkNamespace(comptime Ns: type, comptime path: []const u8, visited: *Visited) void {
+fn walkNamespace(
+    comptime Ns: type,
+    comptime path: []const u8,
+    comptime Root: type,
+    comptime owned_prefixes: []const []const u8,
+    visited: *Visited,
+) void {
     if (Ns == RawEncVt) {
         @compileError("public API exports RawEncoderVTable type at " ++ path);
     }
-    if (comptime isStdlibNamespace(Ns)) return;
+    if (comptime !isOwnedNamespace(Ns, Root, owned_prefixes)) return;
     const decl_names = switch (@typeInfo(Ns)) {
         .@"struct" => |s| s.decl_names,
         .@"enum" => |e| e.decl_names,
@@ -206,16 +242,26 @@ fn walkNamespace(comptime Ns: type, comptime path: []const u8, visited: *Visited
         // `backend.metal.c` already fails closed via `@compileError` outside `builtin.is_test`.
         if (Ns == hal.metal and comptime std.mem.eql(u8, dname, "c")) continue;
         const decl_path = path ++ "." ++ dname;
-        inspectDecl(@TypeOf(@field(Ns, dname)), Ns, dname, decl_path, visited);
+        inspectDecl(@TypeOf(@field(Ns, dname)), Ns, dname, decl_path, Root, owned_prefixes, visited);
     }
 }
 
-/// Comptime-assert that `Root` and every namespace reachable through its `pub` declarations
-/// expose no `RawEncoderVTable`, no `QsBackendVTable` value, and no raw encoder hook fn pointer.
-pub fn assertModuleClean(comptime Root: type, comptime root_name: []const u8) void {
+/// Comptime-assert that `Root` and every repository-owned namespace reachable through its `pub`
+/// declarations expose no `RawEncoderVTable`, no `QsBackendVTable` value, and no raw encoder hook
+/// fn pointer.
+pub fn assertModuleCleanWithOwned(
+    comptime Root: type,
+    comptime root_name: []const u8,
+    comptime owned_prefixes: []const []const u8,
+) void {
     comptime {
         @setEvalBranchQuota(10_000_000);
         var visited: Visited = .{};
-        walkNamespace(Root, root_name, &visited);
+        walkNamespace(Root, root_name, Root, owned_prefixes, &visited);
     }
+}
+
+/// Standalone convenience entry point (walks `Root` and types declared in `Root`'s own file).
+pub fn assertModuleClean(comptime Root: type, comptime root_name: []const u8) void {
+    assertModuleCleanWithOwned(Root, root_name, &.{});
 }
