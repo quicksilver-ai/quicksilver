@@ -149,6 +149,7 @@ const INSTALL_FLAGS = TARGET_FLAGS ++ GLOBAL_FLAGS ++ [_]Flag{
 const REMOVE_FLAGS = TARGET_AND_GLOBAL_FLAGS ++ [_]Flag{
     .{ .name = "--weight", .value = .required, .value_hint = "<name>" },
     .{ .name = "--keep-cache", .value = .none },
+    .{ .name = "--trust-publisher", .value = .required, .value_hint = "<owner=SHA256:...>", .repeatable = true },
 };
 
 const LOCK_FLAGS = TARGET_FLAGS ++ GLOBAL_FLAGS ++ [_]Flag{

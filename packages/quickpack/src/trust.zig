@@ -1304,6 +1304,7 @@ pub fn verifyThirdPartySshRelease(
         if (approved) {
             var add_res = try addTrustedPublisher(a, io, home_env, owner, pub_info.canonical_line, tool_env);
             add_res.deinit(a);
+            std.debug.print("qpk: trusted '{s}' for this release; its other packages must be signed from the next run on\n", .{owner});
             return .verified;
         }
     }

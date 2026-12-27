@@ -66,6 +66,7 @@ pub const FetchError = error{
     LockFlagConflict,
     AmbiguousPrebuiltAsset,
     InvalidReleaseSignature,
+    UnsignedPublisherSource,
     ZigToolchainMissing,
     ZigVersionMismatch,
     UnpinnedDependency,
@@ -1072,10 +1073,8 @@ pub const SelectedWeight = struct {
 pub const InstallOptions = struct {
     /// Store slot name for `installDepWithOptions` (defaults to `dep.name`).
     store_name: ?[]const u8 = null,
-    /// Pre-bound commit from `bindEdge` (always set by `GraphResolver`).
-    bound_commit: ?[]const u8 = null,
-    /// Pre-bound fetch ref from `bindEdge` (`refs/tags/<t>`, `refs/heads/<b>`, `HEAD`, or commit SHA).
-    bound_fetch_ref: ?[]const u8 = null,
+    /// Result of `bindEdge` (always set by `GraphResolver`).
+    bound: ?*const BoundEdge = null,
     /// When true (`qpk update`), skips snapshot records under the update set and re-resolves.
     allow_update: bool = false,
     /// Named root filter for `qpk update <roots>` (preserved when a partial update escalates to full walk).
@@ -1148,6 +1147,8 @@ pub const InstallOptions = struct {
     hf_revisions: ?*HfRevisionCache = null,
     /// Optional per-run in-memory GitHub Releases API listing cache shared across deps (#1549).
     release_listings: ?*release_fetch.ReleaseListingCache = null,
+    /// The publishers known at the start of the run, shared across deps (#1550).
+    publishers: ?*release_fetch.KnownPublishers = null,
     /// Optional caller-owned Generation (when null, `installTransactional` opens one).
     gen: ?*activation.Generation = null,
     /// Calling command's legacy v1/v2 lockfile policy for `installTransactional`'s read.
@@ -1198,8 +1199,6 @@ pub const InstallOptions = struct {
     from_source: bool = false,
     /// Optional host-match snapshot for `#1641` ready-built release selection & signature checks.
     prebuilt_host: ?release_fetch.PrebuiltHost = null,
-    /// Internal: tag bound during resolution (`bound.tag`) for release archive lookup (#1549).
-    bound_tag: ?[]const u8 = null,
     /// Internal: locked release `tag` from snapshot (`LockEntry.tag`, #1549).
     locked_tag: ?[]const u8 = null,
     /// Internal: locked release `archive_name` from snapshot (`LockEntry.archive_name`, #1651).
@@ -2501,7 +2500,7 @@ pub fn verifyFrozenSectionReleasePins(
     defer listings.deinit(allocator);
 
     for (section.entries.items) |*entry| {
-        if (entry.source != .github) continue;
+        if (entry.source != .github and (entry.source != .git or entry.archive_sha256 == null)) continue;
         if (entry.tag == null) continue;
         const slug = manifest.extractGithubSlug(entry.resolved) orelse entry.resolved;
         const git_url = try std.fmt.allocPrint(allocator, "https://github.com/{s}.git", .{slug});
@@ -2857,15 +2856,70 @@ pub fn findMatchingRecord(
     return null;
 }
 
+/// Where the bytes of a bound edge may come from (#1550). `bindEdge` decides; the fetch only reads it.
+pub const ByteSource = enum {
+    /// The user, a manifest or the lock names the full commit.
+    named_commit,
+    /// A known publisher: only a release with a valid signature.
+    signed_release,
+    /// No publisher key applies to this source.
+    unsigned_allowed,
+};
+
+/// The `owner/repo` on GitHub that a git dependency names, for `github:` and git URLs alike.
+fn publisherSlug(dep: *const manifest.DepSpec) ?[]const u8 {
+    return switch (dep.source) {
+        .github => if (dep.repo) |r| manifest.extractGithubSlug(r) orelse r else null,
+        .git => if (dep.url) |u| manifest.extractGithubSlug(u) else null,
+        else => null,
+    };
+}
+
+fn refuseUnsignedSource(dep: *const manifest.DepSpec, slug: []const u8, ref: []const u8, commit: []const u8, reason: []const u8) FetchError {
+    std.debug.print(
+        "qpk: refusing '{s}' from '{s}': '{s}' {s}\n  Pin the commit it points to now:  rev: {s}\n",
+        .{ dep.name, slug, ref, reason, commit },
+    );
+    return FetchError.UnsignedPublisherSource;
+}
+
+/// Decides the source of an edge that qpk itself resolved to `commit` through `ref`.
+fn resolvedByteSource(
+    a: Allocator,
+    dep: *const manifest.DepSpec,
+    tiers: BindTiers,
+    ref: []const u8,
+    tag: ?[]const u8,
+    commit: []const u8,
+) FetchError!ByteSource {
+    const slug = publisherSlug(dep) orelse return .unsigned_allowed;
+    if (!(tiers.publishers.contains(a, slug) catch |err| return mapReleaseFetchErr(err))) return .unsigned_allowed;
+    if (tag == null) return refuseUnsignedSource(dep, slug, ref, commit, "is not a signed release");
+    for (tiers.pins) |*pin| {
+        const rev = pin.rev orelse continue;
+        if (pin.version != null or !std.ascii.eqlIgnoreCase(rev, commit)) continue;
+        const pin_slug = publisherSlug(pin) orelse continue;
+        if (std.ascii.eqlIgnoreCase(pin_slug, slug)) return .named_commit;
+    }
+    if (dep.files.items.len > 0) return refuseUnsignedSource(dep, slug, ref, commit, "cannot be used with `files:`, because a signed release does not hold single files");
+    return .signed_release;
+}
+
 pub const BoundEdge = struct {
+    source: ByteSource,
     /// Bound lowercase commit SHA (git, github, hf) or null (url, path).
     commit: ?[]u8 = null,
-    /// Resolved git tag name (git/github range edges only).
+    /// Resolved git tag name (range edges, and `rev: <tag>` of a known publisher).
     tag: ?[]u8 = null,
     /// Ref or commit passed to git/hf fetch.
     fetch_ref: ?[]u8 = null,
     /// True when this binding came from a matching snapshot record (excluded from tier (c)).
     from_record: bool = false,
+
+    /// The tag for the lock's edge record. Only a range edge has one: a `rev:` edge already names its tag.
+    fn edgeTag(self: *const BoundEdge, dep: *const manifest.DepSpec) ?[]const u8 {
+        return if (dep.version != null) self.tag else null;
+    }
 
     pub fn deinit(self: *BoundEdge, a: Allocator) void {
         if (self.commit) |c| a.free(c);
@@ -2875,6 +2929,10 @@ pub const BoundEdge = struct {
 };
 
 pub const BindTiers = struct {
+    publishers: *release_fetch.KnownPublishers,
+    /// Dependencies of the user's own manifest: a full commit there names that commit of its
+    /// repository for every other edge as well.
+    pins: []const manifest.DepSpec = &.{},
     tier_a: []const []const u8 = &.{},
     tier_b: []const []const u8 = &.{},
     tier_c: []const []const u8 = &.{},
@@ -2896,6 +2954,7 @@ pub fn bindEdgeReplay(
     // Replay mode never touches io or network caches.
     var dummy_git: GitListingCache = .{};
     var dummy_hf: HfRevisionCache = .{};
+    var unread_publishers: release_fetch.KnownPublishers = .{ .host = .{} };
     return bindEdge(
         allocator,
         undefined,
@@ -2904,7 +2963,7 @@ pub fn bindEdgeReplay(
         base_id,
         from,
         false,
-        .{},
+        .{ .publishers = &unread_publishers },
         &dummy_git,
         &dummy_hf,
         "https://huggingface.co",
@@ -2934,11 +2993,11 @@ pub fn bindEdge(
     // Rule 1: Self-pinned edges bind in any mode with 0 network.
     switch (dep.source) {
         .path => {
-            return .{};
+            return .{ .source = .unsigned_allowed };
         },
         .url => {
             try requireContentPin(dep);
-            return .{};
+            return .{ .source = .unsigned_allowed };
         },
         .github, .git, .hf => {
             if (dep.version == null) {
@@ -2948,6 +3007,7 @@ pub fn bindEdge(
                         errdefer allocator.free(commit_l);
                         const fetch_r = try allocator.dupe(u8, commit_l);
                         return .{
+                            .source = .named_commit,
                             .commit = commit_l,
                             .fetch_ref = fetch_r,
                             .from_record = false,
@@ -2974,6 +3034,7 @@ pub fn bindEdge(
         errdefer allocator.free(fetch_r);
         const tag_d = if (mrec.edge.tag) |t| try allocator.dupe(u8, t) else null;
         return .{
+            .source = .named_commit,
             .commit = commit_l,
             .tag = tag_d,
             .fetch_ref = fetch_r,
@@ -2993,6 +3054,7 @@ pub fn bindEdge(
                         errdefer allocator.free(fetch_r);
                         const tag_d = if (mrec.edge.tag) |t| try allocator.dupe(u8, t) else null;
                         return .{
+                            .source = .named_commit,
                             .commit = commit_l,
                             .tag = tag_d,
                             .fetch_ref = fetch_r,
@@ -3013,12 +3075,21 @@ pub fn bindEdge(
             errdefer allocator.free(commit_l);
             const fetch_r = try allocator.dupe(u8, sha);
             return .{
+                .source = .unsigned_allowed,
                 .commit = commit_l,
                 .fetch_ref = fetch_r,
                 .from_record = false,
             };
         }
         // `.github` or `.git` pinned (`rev:` / `tag:` / `head`).
+        // Without a ref, Quicksilver's own repository means the commit built into this qpk.
+        if (dep.rev == null and manifest.isFullCommitSha(manifest.defaultHostRev())) {
+            if (publisherSlug(dep)) |slug| if (manifest.isQuicksilverRepo(slug)) {
+                const commit_l = try lowerHexAlloc(allocator, manifest.defaultHostRev());
+                errdefer allocator.free(commit_l);
+                return .{ .source = .named_commit, .commit = commit_l, .fetch_ref = try allocator.dupe(u8, commit_l) };
+            };
+        }
         const git_url = try depCloneUrlAlloc(allocator, dep);
         defer allocator.free(git_url);
         const want_ref = dep.rev orelse "HEAD";
@@ -3027,8 +3098,15 @@ pub fn bindEdge(
         var resolved_ref = try resolveGitRefFromListing(allocator, ls_out, want_ref, dep.name, git_url);
         errdefer resolved_ref.deinit(allocator);
         const commit_l = try allocator.dupe(u8, resolved_ref.expected.slice());
+        errdefer allocator.free(commit_l);
+        const tag_prefix = "refs/tags/";
+        const tag = if (std.mem.startsWith(u8, resolved_ref.ref, tag_prefix)) resolved_ref.ref[tag_prefix.len..] else null;
+        const source = try resolvedByteSource(allocator, dep, tiers, tag orelse want_ref, tag, commit_l);
         return .{
+            .source = source,
             .commit = commit_l,
+            // The signed release is looked up by its tag. Other sources keep the lock without one.
+            .tag = if (source == .signed_release) try allocator.dupe(u8, tag.?) else null,
             .fetch_ref = resolved_ref.ref,
             .from_record = false,
         };
@@ -3056,6 +3134,7 @@ pub fn bindEdge(
             errdefer allocator.free(tag_d);
             const fetch_r = try allocator.dupe(u8, commit_l);
             return .{
+                .source = .named_commit,
                 .commit = commit_l,
                 .tag = tag_d,
                 .fetch_ref = fetch_r,
@@ -3081,27 +3160,30 @@ pub fn bindEdge(
     defer eff_scope_list.deinit(allocator);
     try eff_scope_list.appendSlice(allocator, scope_names);
     const allow_unscoped = dep.subdir == null;
-    if (dep.source == .github) {
-        if (dep.repo) |slug| {
-            var owned_pub_rels: ?[]release_fetch.PublicRelease = null;
-            defer if (owned_pub_rels) |rels| release_fetch.freePublicReleases(allocator, rels);
-            const pub_rels_opt: ?[]const release_fetch.PublicRelease = if (tiers.release_listings) |rc|
-                (rc.getOrFetch(allocator, io, slug, tiers.github_api_url, tool_env) catch |err| return mapReleaseFetchErr(err))
-            else blk_rels: {
-                owned_pub_rels = release_fetch.fetchPublicReleasesAlloc(allocator, io, slug, tiers.github_api_url, tool_env) catch |err| return mapReleaseFetchErr(err);
-                break :blk_rels owned_pub_rels;
-            };
-            if (pub_rels_opt) |rels| {
-                extra_prefixes = try release_fetch.collectReleaseTagPrefixesForPackageAlloc(allocator, rels, scope_names);
-                for (extra_prefixes) |p| try eff_scope_list.append(allocator, p);
-                release_filtered_ls = try release_fetch.filterListingByPublicReleasesAlloc(
-                    allocator,
-                    raw_ls_out,
-                    rels,
-                    eff_scope_list.items,
-                    allow_unscoped,
-                );
-            }
+    const release_slug: ?[]const u8 = if (dep.source == .github) dep.repo else blk_slug: {
+        const slug = publisherSlug(dep) orelse break :blk_slug null;
+        const known = tiers.publishers.contains(allocator, slug) catch |err| return mapReleaseFetchErr(err);
+        break :blk_slug if (known) slug else null;
+    };
+    if (release_slug) |slug| {
+        var owned_pub_rels: ?[]release_fetch.PublicRelease = null;
+        defer if (owned_pub_rels) |rels| release_fetch.freePublicReleases(allocator, rels);
+        const pub_rels_opt: ?[]const release_fetch.PublicRelease = if (tiers.release_listings) |rc|
+            (rc.getOrFetch(allocator, io, slug, tiers.github_api_url, tool_env) catch |err| return mapReleaseFetchErr(err))
+        else blk_rels: {
+            owned_pub_rels = release_fetch.fetchPublicReleasesAlloc(allocator, io, slug, tiers.github_api_url, tool_env) catch |err| return mapReleaseFetchErr(err);
+            break :blk_rels owned_pub_rels;
+        };
+        if (pub_rels_opt) |rels| {
+            extra_prefixes = try release_fetch.collectReleaseTagPrefixesForPackageAlloc(allocator, rels, scope_names);
+            for (extra_prefixes) |p| try eff_scope_list.append(allocator, p);
+            release_filtered_ls = try release_fetch.filterListingByPublicReleasesAlloc(
+                allocator,
+                raw_ls_out,
+                rels,
+                eff_scope_list.items,
+                allow_unscoped,
+            );
         }
     }
     const ls_out = release_filtered_ls orelse raw_ls_out;
@@ -3120,8 +3202,10 @@ pub fn bindEdge(
             const tag_d = try allocator.dupe(u8, m_tag.tag);
             errdefer allocator.free(tag_d);
             const same_as_rec = if (valid_mrec) |mr| std.ascii.eqlIgnoreCase(mr.entry.commit.?, commit_l) else false;
+            const source: ByteSource = if (same_as_rec) .named_commit else try resolvedByteSource(allocator, dep, tiers, tag_d, tag_d, commit_l);
             const fetch_r = try std.fmt.allocPrint(allocator, "refs/tags/{s}", .{m_tag.tag});
             return .{
+                .source = source,
                 .commit = commit_l,
                 .tag = tag_d,
                 .fetch_ref = fetch_r,
@@ -3138,6 +3222,7 @@ pub fn bindEdge(
         errdefer allocator.free(tag_d);
         const fetch_r = try allocator.dupe(u8, commit_l);
         return .{
+            .source = .named_commit,
             .commit = commit_l,
             .tag = tag_d,
             .fetch_ref = fetch_r,
@@ -3157,8 +3242,10 @@ pub fn bindEdge(
             errdefer allocator.free(commit_l);
             const tag_d = try allocator.dupe(u8, m_tag.tag);
             errdefer allocator.free(tag_d);
+            const source = try resolvedByteSource(allocator, dep, tiers, tag_d, tag_d, commit_l);
             const fetch_r = try std.fmt.allocPrint(allocator, "refs/tags/{s}", .{m_tag.tag});
             return .{
+                .source = source,
                 .commit = commit_l,
                 .tag = tag_d,
                 .fetch_ref = fetch_r,
@@ -3179,8 +3266,10 @@ pub fn bindEdge(
             errdefer allocator.free(commit_l);
             const tag_d = try allocator.dupe(u8, m_tag.tag);
             errdefer allocator.free(tag_d);
+            const source = try resolvedByteSource(allocator, dep, tiers, tag_d, tag_d, commit_l);
             const fetch_r = try std.fmt.allocPrint(allocator, "refs/tags/{s}", .{m_tag.tag});
             return .{
+                .source = source,
                 .commit = commit_l,
                 .tag = tag_d,
                 .fetch_ref = fetch_r,
@@ -3200,8 +3289,10 @@ pub fn bindEdge(
         errdefer allocator.free(commit_l);
         const tag_d = try allocator.dupe(u8, m_tag.tag);
         errdefer allocator.free(tag_d);
+        const source = try resolvedByteSource(allocator, dep, tiers, tag_d, tag_d, commit_l);
         const fetch_r = try std.fmt.allocPrint(allocator, "refs/tags/{s}", .{m_tag.tag});
         return .{
+            .source = source,
             .commit = commit_l,
             .tag = tag_d,
             .fetch_ref = fetch_r,
@@ -3791,9 +3882,12 @@ pub fn installDepWithOptions(
     var empty_snap = manifest.Lockfile.init(allocator);
     defer empty_snap.deinit();
 
+    var standalone_publishers: release_fetch.KnownPublishers = .{ .host = effectivePrebuiltHost(options, dep.kind) };
+    defer standalone_publishers.deinit(allocator);
+
     var standalone_bound: ?BoundEdge = null;
     defer if (standalone_bound) |*b| b.deinit(allocator);
-    if (options.bound_commit == null and (dep.source == .github or dep.source == .git or dep.source == .hf)) {
+    if (options.bound == null and (dep.source == .github or dep.source == .git or dep.source == .hf)) {
         const allow_res = options.allow_resolution and options.expected_fingerprint == null;
         standalone_bound = try bindEdge(
             allocator,
@@ -3804,6 +3898,7 @@ pub fn installDepWithOptions(
             "root:standalone",
             allow_res,
             .{
+                .publishers = options.publishers orelse &standalone_publishers,
                 .update_skip = options.allow_update,
                 .github_api_url = options.github_api_url,
                 .release_listings = options.release_listings orelse &standalone_releases,
@@ -3815,12 +3910,21 @@ pub fn installDepWithOptions(
         );
     }
 
-    const eff_commit: ?[]const u8 = options.bound_commit orelse
-        if (standalone_bound) |*b| b.commit else null;
-    const eff_fetch_ref: ?[]const u8 = options.bound_fetch_ref orelse
-        if (standalone_bound) |*b| b.fetch_ref else eff_commit;
-    const eff_bound_tag: ?[]const u8 = options.bound_tag orelse
-        if (standalone_bound) |*b| b.tag else null;
+    const bound: ?*const BoundEdge = options.bound orelse if (standalone_bound) |*b| b else null;
+    const eff_commit: ?[]const u8 = if (bound) |b| b.commit else null;
+    const eff_fetch_ref: ?[]const u8 = if (bound) |b| b.fetch_ref else null;
+    const eff_bound_tag: ?[]const u8 = if (bound) |b| b.tag else null;
+    const needs_signed_release = if (bound) |b| b.source == .signed_release else false;
+    // The repository whose releases may hold this package. A git URL counts only when the edge or
+    // the lock says so, because an unknown publisher's git URL always means the git checkout.
+    const release_slug: ?[]const u8 = if (dep.files.items.len > 0)
+        null
+    else if (dep.source == .github)
+        dep.repo
+    else if (needs_signed_release or options.locked_archive_sha256 != null)
+        publisherSlug(dep)
+    else
+        null;
 
     const cwd = std.Io.Dir.cwd();
     const store_root = std.mem.trimEnd(u8, options.store_root, "/");
@@ -3901,7 +4005,7 @@ pub fn installDepWithOptions(
     if (options.global_store) |gs| {
         if (options.locked_prepared_sha256) |locked_prep| {
             if (options.locked_source_sha256) |locked_src| {
-                const archive_mode_changed = options.allow_resolution and dep.source == .github and
+                const archive_mode_changed = options.allow_resolution and (dep.source == .github or release_slug != null) and
                     ((force_source and options.locked_archive_kind != .source) or
                         (!force_source and options.locked_archive_kind == .source));
                 // Under D3, `store/src/<prepared>` always holds the platform-independent source
@@ -3911,14 +4015,15 @@ pub fn installDepWithOptions(
                 const api_enabled = if (options.github_api_url) |u| !std.mem.eql(u8, u, "off") else true;
                 const may_use_prebuilt = !options.offline and
                     !force_source and
-                    dep.source == .github and
+                    (dep.source == .github or release_slug != null) and
                     options.locked_tag != null and
                     options.locked_archive_kind != .source and
                     api_enabled;
                 const eligible = if (options.offline)
                     true
                 else
-                    (!may_use_prebuilt and
+                    (!needs_signed_release and
+                        !may_use_prebuilt and
                         std.mem.eql(u8, &locked_src, &locked_prep) and
                         options.locked_adapter == null and
                         dep.source != .path and
@@ -4074,10 +4179,14 @@ pub fn installDepWithOptions(
             const expected = try Expected.parse(bound_sha);
 
             var fetched_from_release = false;
-            if (dep.source == .github and dep.files.items.len == 0) {
+            var missing_release: []const u8 = if (options.github_api_url != null and std.mem.eql(u8, options.github_api_url.?, "off"))
+                "cannot be checked, because QPK_GITHUB_API_URL=off turns signed releases off"
+            else
+                "has no public release";
+            if (release_slug != null) {
                 const candidate_tag = eff_bound_tag orelse options.locked_tag;
                 if (candidate_tag) |tag_s| {
-                    if (dep.repo) |slug| {
+                    if (release_slug) |slug| {
                         const eff_host = effectivePrebuiltHost(options, dep.kind);
                         var sel_opt: ?release_fetch.SelectedReleaseArchive = null;
                         // Locked / replay installs (`!allow_resolution` with a locked tag) resolve
@@ -4108,6 +4217,7 @@ pub fn installDepWithOptions(
                             if (pub_rels_opt) |rels| {
                                 for (rels) |*rel| {
                                     if (!std.mem.eql(u8, rel.tag, tag_s)) continue;
+                                    missing_release = "has a release without release.json or SHA256SUMS, so it is not signed";
                                     sel_opt = release_fetch.resolveVerifiedArchiveForRelease(
                                         allocator,
                                         io,
@@ -4124,6 +4234,9 @@ pub fn installDepWithOptions(
                         }
                         if (sel_opt) |*sel| {
                             defer sel.deinit(allocator);
+                            // The key was known when the edge was bound, but is gone now.
+                            if (needs_signed_release and !sel.signature_verified)
+                                return refuseUnsignedSource(dep, slug, tag_s, bound_sha, "has a release whose signature was not verified");
                             if (sel.selection_note.len > 0) {
                                 std.debug.print("qpk: {s}: {s}\n", .{ dep.name, sel.selection_note });
                             }
@@ -4292,6 +4405,8 @@ pub fn installDepWithOptions(
             }
 
             if (!fetched_from_release) {
+                if (needs_signed_release)
+                    return refuseUnsignedSource(dep, release_slug orelse git_url, eff_bound_tag orelse target_ref, bound_sha, missing_release);
                 var verified = try fetchCheckout(
                     allocator,
                     io,
@@ -5577,6 +5692,8 @@ const GraphResolver = struct {
     owned_hf_revisions: HfRevisionCache = .{},
     /// Reused per-run GitHub Releases API cache (owned only if caller did not supply `options.release_listings`).
     owned_release_listings: release_fetch.ReleaseListingCache = .{},
+    /// The publishers known at the start of the run (owned only if caller did not supply `options.publishers`).
+    owned_publishers: ?release_fetch.KnownPublishers = null,
     /// Cache of staged trees keyed by `slot_key_hex`, reused across restart walks.
     staged_cache_root: ?[]u8 = null,
     staged_cache: std.StringHashMapUnmanaged(CachedSlot) = .empty,
@@ -5605,6 +5722,12 @@ const GraphResolver = struct {
 
     fn releaseListings(self: *GraphResolver) *release_fetch.ReleaseListingCache {
         return self.options.release_listings orelse &self.owned_release_listings;
+    }
+
+    fn knownPublishers(self: *GraphResolver) *release_fetch.KnownPublishers {
+        if (self.options.publishers) |p| return p;
+        if (self.owned_publishers == null) self.owned_publishers = .{ .host = effectivePrebuiltHost(self.options, .lib) };
+        return &self.owned_publishers.?;
     }
 
     fn clearWalkState(self: *GraphResolver) void {
@@ -5662,6 +5785,7 @@ const GraphResolver = struct {
         self.owned_git_listings.deinit(a);
         self.owned_hf_revisions.deinit(a);
         self.owned_release_listings.deinit(a);
+        if (self.owned_publishers) |*p| p.deinit(a);
         {
             var cit = self.staged_cache.iterator();
             while (cit.next()) |kv| {
@@ -6256,6 +6380,8 @@ const GraphResolver = struct {
             requester_from,
             allow_res,
             .{
+                .publishers = self.knownPublishers(),
+                .pins = self.root_manifest.deps.items,
                 .tier_a = ta_slice,
                 .tier_b = tb_list.items,
                 .tier_c = tc_slice,
@@ -6323,7 +6449,7 @@ const GraphResolver = struct {
             errdefer a.free(edge_from);
             const edge_want = try a.dupe(u8, want);
             errdefer a.free(edge_want);
-            const edge_tag = if (bound.tag) |t| try a.dupe(u8, t) else null;
+            const edge_tag = if (bound.edgeTag(dep)) |t| try a.dupe(u8, t) else null;
             errdefer if (edge_tag) |t| a.free(t);
             try locked.addEdge(a, .{
                 .from = edge_from,
@@ -6445,8 +6571,8 @@ const GraphResolver = struct {
                 }
                 var staged = installDepWithOptions(a, self.io, dep, self.active_endpoint, .{
                     .store_name = slot_key_hex,
-                    .bound_commit = bound.commit,
-                    .bound_fetch_ref = bound.fetch_ref,
+                    .bound = &bound,
+                    .publishers = self.knownPublishers(),
                     .allow_update = self.options.allow_update,
                     .allow_resolution = allow_res,
                     .expected_fingerprint = self.options.expected_fingerprint,
@@ -6483,7 +6609,6 @@ const GraphResolver = struct {
                     .github_api_url = self.options.github_api_url,
                     .from_source = self.options.from_source,
                     .prebuilt_host = self.options.prebuilt_host,
-                    .bound_tag = bound.tag,
                     .locked_tag = locked_tag,
                     .locked_archive_name = locked_archive_name,
                     .locked_archive_kind = locked_archive_kind,
@@ -6552,8 +6677,8 @@ const GraphResolver = struct {
             } else {
                 lock_ent = installDepWithOptions(a, self.io, dep, self.active_endpoint, .{
                     .store_name = key,
-                    .bound_commit = bound.commit,
-                    .bound_fetch_ref = bound.fetch_ref,
+                    .bound = &bound,
+                    .publishers = self.knownPublishers(),
                     .allow_update = self.options.allow_update,
                     .allow_resolution = allow_res,
                     .expected_fingerprint = self.options.expected_fingerprint,
@@ -6594,7 +6719,6 @@ const GraphResolver = struct {
                     .github_api_url = self.options.github_api_url,
                     .from_source = self.options.from_source,
                     .prebuilt_host = self.options.prebuilt_host,
-                    .bound_tag = bound.tag,
                     .locked_tag = locked_tag,
                     .locked_archive_name = locked_archive_name,
                     .locked_archive_kind = locked_archive_kind,
@@ -6641,7 +6765,7 @@ const GraphResolver = struct {
             errdefer a.free(edge_from);
             const edge_want = try a.dupe(u8, want);
             errdefer a.free(edge_want);
-            const edge_tag = if (bound.tag) |t| try a.dupe(u8, t) else null;
+            const edge_tag = if (bound.edgeTag(dep)) |t| try a.dupe(u8, t) else null;
             errdefer if (edge_tag) |t| a.free(t);
             try lock_ent.addEdge(a, .{
                 .from = edge_from,
@@ -6954,6 +7078,8 @@ const GraphResolver = struct {
                     ed.from,
                     true,
                     .{
+                        .publishers = self.knownPublishers(),
+                        .pins = self.root_manifest.deps.items,
                         .tier_a = ta_slice,
                         .tier_b = tb_list.items,
                         .tier_c = tc_slice,
@@ -7266,8 +7392,11 @@ pub fn installManifestDeps(
     defer shared_hf.deinit(allocator);
     var shared_releases: release_fetch.ReleaseListingCache = .{};
     defer shared_releases.deinit(allocator);
+    var shared_publishers: release_fetch.KnownPublishers = .{ .host = effectivePrebuiltHost(options, .lib) };
+    defer shared_publishers.deinit(allocator);
 
     var eff_opts = options;
+    if (eff_opts.publishers == null) eff_opts.publishers = &shared_publishers;
     if (eff_opts.git_listings == null) eff_opts.git_listings = &shared_git;
     if (eff_opts.hf_revisions == null) eff_opts.hf_revisions = &shared_hf;
     if (eff_opts.release_listings == null) eff_opts.release_listings = &shared_releases;
@@ -9518,6 +9647,8 @@ pub fn installTransactional(
     defer shared_hf.deinit(allocator);
     var shared_releases: release_fetch.ReleaseListingCache = .{};
     defer shared_releases.deinit(allocator);
+    var shared_publishers: release_fetch.KnownPublishers = .{ .host = effectivePrebuiltHost(options, .lib) };
+    defer shared_publishers.deinit(allocator);
 
     // Open per-user shared store under a single `LOCK_SH` for the entire transaction (#1272).
     // On online installs where `$QUICKPACK_HOME` cannot be created due to EROFS/ENOSPC, warn
@@ -9602,6 +9733,7 @@ pub fn installTransactional(
     opts.stage_receipt = &stage_receipt;
     opts.clone_mode_reported = &clone_mode_reported;
     opts.rebuilt_refreshes = &rebuilt_refreshes;
+    if (opts.publishers == null) opts.publishers = &shared_publishers;
     if (opts.git_listings == null) opts.git_listings = &shared_git;
     if (opts.hf_revisions == null) opts.hf_revisions = &shared_hf;
     if (opts.release_listings == null) opts.release_listings = &shared_releases;
@@ -11965,6 +12097,136 @@ test "GraphResolver: Bug 4 companion — SemVer range edge whose group tier (a) 
     try std.testing.expect(resolver.walks_run >= 2);
     const picked = out_lock.findEntry("pkg_c") orelse return error.TestUnexpectedResult;
     try std.testing.expectEqualStrings(c1, picked.commit.?);
+}
+
+test "error-path: bindEdge, bindEdgeReplay, resolvedByteSource" {
+    const qsgate = @import("qsgate");
+    const trust = @import("trust.zig");
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(home);
+    const host: release_fetch.PrebuiltHost = .{ .home_env = .{ .home = home } };
+    const key_blob = "AAAAC3NzaC1lZDI1NTE5AAAAI" ++ @as([43]u8, @splat('A'));
+    try trust.saveAllowedSigners(a, host.home_env, &.{.{
+        .owner = @constCast("trustedpub"),
+        .key_type = @constCast("ssh-ed25519"),
+        .key_blob = @constCast(key_blob),
+    }});
+
+    const tag_commit: [40]u8 = @splat('1');
+    const main_commit: [40]u8 = @splat('2');
+    const listing = main_commit ++ "\tHEAD\n" ++ main_commit ++ "\trefs/heads/main\n" ++ tag_commit ++ "\trefs/tags/v1.0.0\n";
+    var listings: GitListingCache = .{};
+    defer listings.deinit(a);
+    for ([_][]const u8{ "https://github.com/trustedpub/pkg.git", "https://github.com/stranger/pkg.git", "https://git.example.com/trustedpub/pkg.git" }) |url| {
+        try listings.entries.put(a, try a.dupe(u8, url), try a.dupe(u8, listing));
+    }
+    var no_hf: HfRevisionCache = .{};
+    defer no_hf.deinit(a);
+    var empty = manifest.Lockfile.init(a);
+    defer empty.deinit();
+
+    const Bind = struct {
+        fn dep(alloc: Allocator, source: []const u8, ref: []const u8, files: bool) !manifest.Manifest {
+            const yaml = try std.fmt.allocPrint(alloc, "package:\n  name: app\n  version: 0.1.0\nlibs:\n  pkg:\n    {s}\n{s}{s}", .{
+                source, ref, if (files) "    files:\n      - src\n" else "",
+            });
+            defer alloc.free(yaml);
+            return manifest.Manifest.parseFromYaml(alloc, yaml);
+        }
+
+        fn run(alloc: Allocator, io_h: std.Io, m: *const manifest.Manifest, pins: []const manifest.DepSpec, h: release_fetch.PrebuiltHost, lock: *const manifest.Lockfile, git: *GitListingCache, hf: *HfRevisionCache) FetchError!ByteSource {
+            var known: release_fetch.KnownPublishers = .{ .host = h };
+            defer known.deinit(alloc);
+            var bound = try bindEdge(alloc, io_h, lock, &m.deps.items[0], "base", "root:app", true, .{
+                .publishers = &known,
+                .pins = pins,
+                .github_api_url = "off",
+            }, git, hf, "", .{});
+            defer bound.deinit(alloc);
+            // The release is found by its tag, so an edge that needs one must carry it.
+            if (bound.source == .signed_release and bound.tag == null) return FetchError.UnboundEdge;
+            return bound.source;
+        }
+    };
+
+    const refused = FetchError.UnsignedPublisherSource;
+    const Row = struct { ref: []const u8, files: bool = false, known: FetchError!ByteSource, unknown: ByteSource = .unsigned_allowed };
+    const rows = [_]Row{
+        .{ .ref = "    version: \"^1.0.0\"\n", .known = .signed_release },
+        .{ .ref = "    rev: v1.0.0\n", .known = .signed_release },
+        .{ .ref = "    tag: v1.0.0\n", .known = .signed_release },
+        .{ .ref = "    rev: main\n", .known = refused },
+        .{ .ref = "", .known = refused },
+        .{ .ref = "    rev: \"" ++ main_commit ++ "\"\n", .known = .named_commit, .unknown = .named_commit },
+        .{ .ref = "    version: \"^1.0.0\"\n", .files = true, .known = refused },
+        .{ .ref = "    rev: v1.0.0\n", .files = true, .known = refused },
+        .{ .ref = "    rev: main\n", .files = true, .known = refused },
+        .{ .ref = "    rev: \"" ++ tag_commit ++ "\"\n", .files = true, .known = .named_commit, .unknown = .named_commit },
+    };
+    const Source = struct { text: []const u8, known: bool };
+    const sources = [_]Source{
+        .{ .text = "source: github\n    repo: trustedpub/pkg", .known = true },
+        .{ .text = "source: github\n    repo: TrustedPub/pkg", .known = true },
+        .{ .text = "source: git\n    url: https://github.com/trustedpub/pkg.git", .known = true },
+        .{ .text = "source: github\n    repo: stranger/pkg", .known = false },
+        .{ .text = "source: git\n    url: https://github.com/stranger/pkg.git", .known = false },
+        .{ .text = "source: git\n    url: https://git.example.com/trustedpub/pkg.git", .known = false },
+    };
+    try listings.entries.put(a, try a.dupe(u8, "https://github.com/TrustedPub/pkg.git"), try a.dupe(u8, listing));
+    for (sources) |s| for (rows) |row| {
+        var m = try Bind.dep(a, s.text, row.ref, row.files);
+        defer m.deinit();
+        const got = Bind.run(a, io, &m, &.{}, host, &empty, &listings, &no_hf);
+        const want: FetchError!ByteSource = if (s.known) row.known else row.unknown;
+        std.testing.expectEqual(want, got) catch |err| {
+            std.debug.print("{s}\n{s}files={}\n", .{ s.text, row.ref, row.files });
+            return err;
+        };
+    };
+
+    // A full commit in the user's manifest names it for other edges of the same repository only.
+    var range = try Bind.dep(a, sources[0].text, "    version: \"^1.0.0\"\n", true);
+    defer range.deinit();
+    const pin_ref = "    subdir: other\n    rev: \"" ++ tag_commit ++ "\"\n";
+    var same_repo = try Bind.dep(a, sources[2].text, pin_ref, false);
+    defer same_repo.deinit();
+    var other_repo = try Bind.dep(a, sources[3].text, pin_ref, false);
+    defer other_repo.deinit();
+    try std.testing.expectEqual(ByteSource.named_commit, try Bind.run(a, io, &range, same_repo.deps.items, host, &empty, &listings, &no_hf));
+    try std.testing.expectError(refused, Bind.run(a, io, &range, other_repo.deps.items, host, &empty, &listings, &no_hf));
+
+    // Without a ref, Quicksilver's own repository means the commit built into this qpk.
+    if (manifest.isFullCommitSha(manifest.defaultHostRev())) {
+        var own = try Bind.dep(a, "source: github\n    repo: quicksilver-ai/quicksilver", "", true);
+        defer own.deinit();
+        try std.testing.expectEqual(ByteSource.named_commit, try Bind.run(a, io, &own, &.{}, host, &empty, &listings, &no_hf));
+    }
+
+    var tagged = try Bind.dep(a, sources[0].text, rows[1].ref, false);
+    defer tagged.deinit();
+    var ranged = try Bind.dep(a, sources[0].text, rows[0].ref, false);
+    defer ranged.deinit();
+    var pinned = try Bind.dep(a, sources[0].text, rows[5].ref, false);
+    defer pinned.deinit();
+    const runs = try qsgate.run(struct {
+        fn body(alloc: Allocator, io_h: std.Io, deps: [3]*const manifest.Manifest, h: release_fetch.PrebuiltHost, lock: *const manifest.Lockfile, git: *GitListingCache, hf: *HfRevisionCache) !void {
+            var known: release_fetch.KnownPublishers = .{ .host = h };
+            defer known.deinit(alloc);
+            const tiers: BindTiers = .{ .publishers = &known, .github_api_url = "off" };
+            for (deps[0..2]) |m| {
+                var bound = try bindEdge(alloc, io_h, lock, &m.deps.items[0], "base", "root:app", true, tiers, git, hf, "", .{});
+                bound.deinit(alloc);
+            }
+            _ = try resolvedByteSource(alloc, &deps[0].deps.items[0], tiers, "v1.0.0", "v1.0.0", "11");
+            var replay = try bindEdgeReplay(alloc, lock, &deps[2].deps.items[0], "base", "root:app");
+            replay.deinit(alloc);
+        }
+    }.body, .{ io, .{ &tagged, &ranged, &pinned }, host, &empty, &listings, &no_hf });
+    try std.testing.expect(runs >= 2);
 }
 
 test "error-path: openGenerationWrite, openGenerationRead, recoverProject, reconcileUserScopeFromLiveStore, publishGeneration, runPostPublishStoreMaintenance, extractArchiveRootInStagingWithLimits, extractVerifiedTarballToDir, validateArchiveWithLimits, validateArchiveWithLimitsAndEnv, validateMembersWithLimits, verifyFrozenSectionReleasePins" {

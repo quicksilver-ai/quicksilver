@@ -2306,6 +2306,106 @@ def main():
 
         print("PASS T15i (#1641 item 1 + #1550): official pin immutability, SSH config/trust lifecycle, --trust-publisher, dual-fingerprint mismatch, missing ssh-keygen, --from-source signature enforcement, and source-archive kind/binary refusal")
 
+        # ── T15k (#1550): a known publisher's files come only from a signed release or a named commit ──
+        def t15k_env(who, home=None):
+            env = c_env.copy()
+            for name in ("QPK_RELEASE_KEY_SHA256", "QPK_RELEASE_KEY"):
+                env.pop(name, None)
+            env["HOME"] = os.path.join(work, f"t15k-{who}")
+            env["XDG_CONFIG_HOME"] = os.path.join(work, f"t15k-{who}", "xdg")
+            env["QUICKPACK_HOME"] = os.path.join(work, f"t15k-{home or who}-store")
+            os.makedirs(env["XDG_CONFIG_HOME"], exist_ok=True)
+            return env
+
+        def t15k_project(name, *lines):
+            project = os.path.join(work, f"consumer-t15k-{name}")
+            os.makedirs(project)
+            with open(os.path.join(project, "quickpack.yaml"), "w") as f:
+                f.write("package:\n  name: consumer\n  version: 0.1.0\n  license: Apache-2.0\nlibs:\n  dep:\n")
+                f.writelines(f"    {line}\n" for line in lines)
+            return project
+
+        def t15k_refused(project, env, *expect, flags=()):
+            r = run_cmd([qpk, "lock", "--endpoint", "cpu", *flags], cwd=project, env=env, check=False)
+            assert r.returncode != 0 and not os.path.exists(os.path.join(project, "quickpack.lock")), r.stderr
+            for text in ("refusing 'dep' from 'demo/monorepo'", *expect):
+                assert text in r.stderr, (project, text, r.stderr)
+
+        known, unknown = t15k_env("known"), t15k_env("unknown")
+        run_cmd([qpk, "trust", "add", "demo", ssh_sign_pub], env=known)
+        branch = run_cmd(["git", "--git-dir", remote_dir, "symbolic-ref", "--short", "HEAD"]).stdout.strip()
+        branch_head = run_cmd(["git", "--git-dir", remote_dir, "rev-parse", "HEAD"]).stdout.strip()
+        by_repo = ("source: github", "repo: demo/monorepo")
+        by_url = ("source: git", "url: https://github.com/demo/monorepo.git")
+        tag = "pkg-tagonly-v0.1.0"
+        subdir = "subdir: packages/pkg-tagonly"
+        no_release = (f"'{tag}' has no public release", f"rev: {tagonly_head}")
+        not_signed = ("is not a signed release", f"rev: {branch_head}")
+        with_files = ("cannot be used with `files:`", f"rev: {tagonly_head}")
+        for name, lines, expect in (
+            ("rev-tag", (*by_repo, subdir, f"rev: {tag}"), no_release),
+            ("tag", (*by_repo, subdir, f"tag: {tag}"), no_release),
+            ("branch", (*by_repo, subdir, f"rev: {branch}"), not_signed),
+            ("no-ref", (*by_repo, subdir), not_signed),
+            ("files", (*by_repo, f"tag: {tag}", "files: [packages/pkg-tagonly, LICENSE]"), with_files),
+            ("url-tag", (*by_url, subdir, f"tag: {tag}"), no_release),
+            ("url-branch", (*by_url, subdir, f"rev: {branch}"), not_signed),
+        ):
+            project = t15k_project(name, *lines)
+            t15k_refused(project, known, *expect)
+            # An unknown publisher works as before, and its lock keeps installing after the key is known.
+            run_cmd([qpk, "lock", "--endpoint", "cpu"], cwd=project, env=unknown)
+            before = open(os.path.join(project, "quickpack.lock")).read()
+            run_cmd([qpk, "install", "--frozen", "--endpoint", "cpu"], cwd=project, env=known)
+            run_cmd([qpk, "lock", "--endpoint", "cpu"], cwd=project, env=known)
+            assert open(os.path.join(project, "quickpack.lock")).read() == before, name
+
+        # The name of the dependency selects the tags of a range, so this one is called pkg-tagonly.
+        def t15k_range(name):
+            project = t15k_project(name, *by_repo, subdir, 'version: "^0.1.0"')
+            path = os.path.join(project, "quickpack.yaml")
+            text = open(path).read()
+            with open(path, "w") as f:
+                f.write(text.replace("  dep:\n", "  pkg-tagonly:\n"))
+            return project
+
+        def t15k_range_refused(project, env, *expect, flags=()):
+            r = run_cmd([qpk, "lock", "--endpoint", "cpu", *flags], cwd=project, env=env, check=False)
+            assert r.returncode != 0, r.stderr
+            for text in ("refusing 'pkg-tagonly' from 'demo/monorepo'", f"rev: {tagonly_head}", *expect):
+                assert text in r.stderr, (project, text, r.stderr)
+
+        t15k_filled = t15k_range("range-unknown")
+        run_cmd([qpk, "lock", "--endpoint", "cpu"], cwd=t15k_filled, env=unknown)
+        t15k_new = t15k_range("range")
+        t15k_range_refused(t15k_new, known, "has no public release")
+        # The same with a store that already holds the files, so the result is the same on every machine.
+        filled = {**t15k_env("known", home="unknown")}
+        t15k_range_refused(t15k_new, filled, "has no public release")
+        t15k_range_refused(t15k_new, {**known, "QPK_GITHUB_API_URL": "off"}, "QPK_GITHUB_API_URL=off")
+        t15k_range_refused(t15k_new, unknown, "has no public release", flags=("--trust-publisher", f"demo={ssh_sign_fp}"))
+        # `qpk update` looks for a new version, so an old lock does not help.
+        r_update = run_cmd([qpk, "update", "--endpoint", "cpu"], cwd=t15k_filled, env=known, check=False)
+        assert r_update.returncode != 0 and "refusing 'pkg-tagonly'" in r_update.stderr, r_update.stderr
+        state.releases[tag] = {"isDraft": False, "prerelease": False, "targetCommitish": tagonly_head, "assets": {}}
+        try:
+            t15k_range_refused(t15k_new, known, "without release.json or SHA256SUMS")
+        finally:
+            state.releases.pop(tag)
+
+        # What stays allowed: a named commit, and the signed release behind a tag, also by its git URL.
+        project = t15k_project("commit", *by_repo, subdir, f"rev: {tagonly_head}")
+        run_cmd([qpk, "lock", "--endpoint", "cpu"], cwd=project, env=known)
+        run_cmd([qpk, "install", "--frozen", "--endpoint", "cpu"], cwd=project, env=known)
+        for name, source in (("signed", by_repo), ("url-signed", by_url)):
+            project = t15k_project(name, *source, "subdir: packages/pkg-prebuilt", "tag: pkg-prebuilt-v0.1.0")
+            run_cmd([qpk, "lock", "--endpoint", "cpu"], cwd=project, env=known)
+            lock_text = open(os.path.join(project, "quickpack.lock")).read()
+            assert "tag: pkg-prebuilt-v0.1.0" in lock_text and "archive_sha256:" in lock_text, lock_text
+            run_cmd([qpk, "install", "--frozen", "--endpoint", "cpu"], cwd=project, env=known)
+            assert os.path.isfile(os.path.join(project, ".quickpack/libs/dep/origin.txt")), name
+        print("PASS T15k (#1550): a known publisher needs a signed release or a named commit; unknown publishers and existing locks work as before")
+
         # ── T16 (#1808): Auto-built source archive passes same ODB comparison as --source-archive ──
         # In-tree `.gitattributes` `export-ignore` and `export-subst` must fail closed BEFORE
         # any tag or release is created; a non-mutating `.gitattributes` publishes cleanly.

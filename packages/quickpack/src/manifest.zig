@@ -2497,6 +2497,12 @@ pub fn defaultMetalBackendRev() []const u8 {
     return defaultHostRev();
 }
 
+/// The ref of a shorthand without one. For Quicksilver's own repository it is the commit built into
+/// this qpk, because its branches are not signed (#1550).
+fn defaultRefFor(repo: []const u8, other: []const u8) []const u8 {
+    return if (manifest_schema.isQuicksilverRepo(repo)) defaultHostRev() else other;
+}
+
 fn isBackendFilesSection(section: []const u8) bool {
     inline for (backend_catalog.ENTRIES) |e| {
         if (std.mem.eql(u8, section, e.shorthand ++ "_files")) return true;
@@ -2650,12 +2656,11 @@ pub fn parseShorthandSpec(
         if (explicit_kind) |ek| {
             if (ek != .backend) return error.InvalidKind;
         }
-        const metal = entry.kind == .metal;
         const nm = if (explicit_name) |en| try a.dupe(u8, en) else try a.dupe(u8, entry.lib_name);
         var dep: DepSpec = .{ .name = nm, .kind = .backend, .source = .github };
         errdefer dep.deinit(a);
         dep.repo = try a.dupe(u8, manifest_schema.QUICKSILVER_GITHUB_SLUG);
-        try applyShorthandRef(a, &dep, ref_opt, if (metal) defaultMetalBackendRev() else "main");
+        try applyShorthandRef(a, &dep, ref_opt, defaultHostRev());
         for (backendFilesForKind(entry.kind)) |path| {
             const copy = try a.dupe(u8, path);
             errdefer a.free(copy);
@@ -2706,7 +2711,7 @@ pub fn parseShorthandSpec(
         errdefer dep.deinit(a);
         dep.repo = try a.dupe(u8, split.base);
         dep.subdir = if (split.subdir) |sd| try a.dupe(u8, sd) else null;
-        try applyShorthandRef(a, &dep, ref_opt, "main");
+        try applyShorthandRef(a, &dep, ref_opt, defaultRefFor(split.base, "main"));
         dep.sha256 = if (sha_opt) |h| try a.dupe(u8, h) else null;
         return dep;
     }
@@ -2734,7 +2739,7 @@ pub fn parseShorthandSpec(
         errdefer dep.deinit(a);
         dep.url = try a.dupe(u8, split.base);
         dep.subdir = if (split.subdir) |sd| try a.dupe(u8, sd) else null;
-        try applyShorthandRef(a, &dep, ref_opt, "HEAD");
+        try applyShorthandRef(a, &dep, ref_opt, defaultRefFor(split.base, "HEAD"));
         dep.sha256 = if (sha_opt) |h| try a.dupe(u8, h) else null;
         return dep;
     }

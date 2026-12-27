@@ -577,7 +577,7 @@ pub const TABLE = [_]VarSpec{
         .default_path = null,
         .grammar_hint = "https:// or loopback http:// URL, or `off`",
         .consumer = "packages/quickpack/src/fetcher.zig + publish_release.zig",
-        .doc = "Override the GitHub Releases API base URL for `qpk` release resolution and stand-in testing; `off` disables release pins and the release-first tag filter (falling back to plain git tags for offline local-mirror tests); unset defaults to `https://api.github.com` (#1549).",
+        .doc = "Override the GitHub Releases API base URL for `qpk` release resolution and stand-in testing; `off` disables release pins and the release-first tag filter (plain git tags for unknown publishers; a known publisher then needs a full commit); unset defaults to `https://api.github.com` (#1549).",
     },
     .{
         .id = .gh_token,

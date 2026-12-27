@@ -961,6 +961,44 @@ fn slugOwner(slug: []const u8) ?[]const u8 {
     return owner;
 }
 
+/// The publishers whose key qpk has: `quicksilver-ai/*`, `--trust-publisher` and `allowed_signers`
+/// (#1550). One value serves a whole run: the file is read on first use and never again, so a key
+/// accepted at the prompt counts for that release now and for everything else from the next run.
+pub const KnownPublishers = struct {
+    host: PrebuiltHost,
+    entries: ?[]trust.AllowedSignerEntry = null,
+
+    pub fn deinit(self: *KnownPublishers, a: Allocator) void {
+        if (self.entries) |e| trust.freeEntries(a, e);
+        self.entries = null;
+    }
+
+    pub fn contains(self: *KnownPublishers, a: Allocator, repo_slug: []const u8) Error!bool {
+        if (trust.isOfficialRepoSlug(repo_slug)) return true;
+        // In a test build these keys verify the releases of every repository.
+        if (comptime ALLOW_TEST_RELEASE_KEY) {
+            if (self.host.release_key_sha256 != null or self.host.release_key_path != null) return true;
+        }
+        const owner = slugOwner(repo_slug) orelse return false;
+        for (self.host.trust_publishers) |t| {
+            if (std.ascii.eqlIgnoreCase(t.owner, owner)) return true;
+        }
+        if (self.entries == null) {
+            self.entries = trust.loadAllowedSigners(a, self.host.home_env) catch |err| switch (err) {
+                trust.Error.OutOfMemory => return error.OutOfMemory,
+                else => {
+                    std.debug.print("qpk: cannot read the trusted publishers in allowed_signers ({s})\n", .{@errorName(err)});
+                    return error.InvalidReleaseSignature;
+                },
+            };
+        }
+        for (self.entries.?) |e| {
+            if (std.ascii.eqlIgnoreCase(e.owner, owner)) return true;
+        }
+        return false;
+    }
+};
+
 const SignatureVerdict = enum {
     verified,
     untrusted_third_party_fallback,
@@ -3146,6 +3184,56 @@ test "error-path: validateGithubApiBase, resolveGithubApiBase, validateNextPageU
         }
     }.body, .{ io, td.fd, root_abs, &good_hex, &rels[0], &pinned_entry, mac_host, &sample_pkg_m, &empty_sums });
     try std.testing.expect(runs >= 4);
+}
+
+test "error-path: KnownPublishers.contains" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(home);
+    const host: PrebuiltHost = .{ .home_env = .{ .home = home } };
+    const key_blob = "AAAAC3NzaC1lZDI1NTE5AAAAI" ++ @as([43]u8, @splat('A'));
+    const signers = [_]trust.AllowedSignerEntry{
+        .{ .owner = @constCast("first"), .key_type = @constCast("ssh-ed25519"), .key_blob = @constCast(key_blob) },
+        .{ .owner = @constCast("second"), .key_type = @constCast("ssh-ed25519"), .key_blob = @constCast(key_blob) },
+    };
+    try trust.saveAllowedSigners(a, host.home_env, signers[0..1]);
+
+    var run: KnownPublishers = .{ .host = host };
+    defer run.deinit(a);
+    try std.testing.expect(try run.contains(a, "Quicksilver-AI/quicksilver"));
+    try std.testing.expect(try run.contains(a, "First/pkg"));
+    try std.testing.expect(!try run.contains(a, "second/pkg"));
+
+    // A key added during the run counts from the next run on.
+    try trust.saveAllowedSigners(a, host.home_env, &signers);
+    try std.testing.expect(!try run.contains(a, "second/pkg"));
+    var next_run: KnownPublishers = .{ .host = host };
+    defer next_run.deinit(a);
+    try std.testing.expect(try next_run.contains(a, "second/pkg"));
+
+    var flag_host = host;
+    flag_host.trust_publishers = &.{.{ .owner = @constCast("flagged"), .fingerprint = @constCast("SHA256:x") }};
+    var flag_run: KnownPublishers = .{ .host = flag_host };
+    defer flag_run.deinit(a);
+    try std.testing.expect(try flag_run.contains(a, "flagged/pkg"));
+
+    const runs = try qsgate.run(struct {
+        fn body(alloc: Allocator, h: PrebuiltHost) !void {
+            var known: KnownPublishers = .{ .host = h };
+            defer known.deinit(alloc);
+            if (!try KnownPublishers.contains(&known, alloc, "first/pkg")) return error.TestUnexpectedResult;
+        }
+    }.body, .{host});
+    try std.testing.expect(runs >= 2);
+
+    // A file that cannot be read never makes a publisher unknown.
+    try tmp.dir.writeFile(io, .{ .sub_path = ".config/qpk/allowed_signers", .data = "first not-a-key\n" });
+    var broken: KnownPublishers = .{ .host = host };
+    defer broken.deinit(a);
+    try std.testing.expectError(error.InvalidReleaseSignature, broken.contains(a, "stranger/pkg"));
 }
 
 test "runGithubApiAlloc: non-zero curl exit and missing tool return CommandFailed cleanly" {

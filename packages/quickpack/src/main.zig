@@ -255,13 +255,12 @@ fn cmdAdd(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
         .declared => |name| {
             const pin = try m.findDepConst(name).?.formatSourceDisplayAlloc(allocator);
             defer allocator.free(pin);
+            const changes_entry = explicit_kind != null or explicit_subdir != null or explicit_version != null or explicit_sha != null or explicit_build != null;
             std.debug.print(
-                "qpk add: '{s}' is already declared as {s}; to replace it, run `qpk remove {s}` first, or `qpk add` with the full package spec\n",
-                .{ name, pin, name },
+                "qpk add: {s} '{s}', already declared as {s}; to replace it, run `qpk remove {s}` first, or `qpk add` with the full package spec\n",
+                .{ if (changes_entry) "will not change" else "keeping", name, pin, name },
             );
-            if (explicit_kind != null or explicit_subdir != null or explicit_version != null or explicit_sha != null or explicit_build != null) {
-                return error.InvalidArgs;
-            }
+            if (changes_entry) return error.InvalidArgs;
             if (no_install) return;
             return runInstallWithGen(ctx, &gen, &m, null, .{
                 .mode = .install,
@@ -337,9 +336,10 @@ fn cmdAdd(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
         existing_lock.deinit();
     }
 
-    if (explicit_kind == null) {
+    // The kind of a short name is in its table, so it needs no download.
+    if (explicit_kind == null and (spec.short == null or explicit_subdir != null)) {
         if (no_install and package_arg.kindNeedsFetch(&dep)) {
-            if (spec.short == null) std.debug.print(
+            std.debug.print(
                 "qpk add: --no-install does not download '{s}', so its kind is not known; added as '{s}' (pass --kind to change it)\n",
                 .{ dep.name, dep.kind.sectionPrefix() },
             );
@@ -484,6 +484,8 @@ fn cmdRemove(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
         defer if (build_path) |p| allocator.free(p);
         var tool_env = ctx.cli_env.toolEnv();
         if (build_path) |p| tool_env.path_override = p;
+        const trust_pubs = try parseCliTrustPublishers(ctx, parsed);
+        defer trust.freeTrustOverrides(ctx.gpa, trust_pubs);
         _ = try fetcher.installTransactionalWithGen(allocator, io, &gen, &m, lock, &.{}, triple.backend, .{
             .remove_root = if (has_current_sec) effective_name else null,
             .preserve_section_build_mode = has_current_sec,
@@ -498,7 +500,7 @@ fn cmdRemove(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
             .home_env = ctx.cli_env.homeEnv(),
             .build_path = build_path orelse ctx.cli_env.buildPath(),
             .github_api_url = ctx.cli_env.cfg.get(.qpk_github_api_url),
-            .prebuilt_host = prebuiltHostFromCtx(ctx, triple, &rc.probe.device_profile, &.{}, false),
+            .prebuilt_host = prebuiltHostFromCtx(ctx, triple, &rc.probe.device_profile, trust_pubs, false),
             .explicit_global_dir = ctx.global_dir,
             .approval_remedy_global = user_scope_gdir != null,
         });
@@ -630,6 +632,8 @@ fn cmdUninstallWeight(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     var tool_env = ctx.cli_env.toolEnv();
     if (build_path) |p| tool_env.path_override = p;
 
+    const trust_pubs = try parseCliTrustPublishers(ctx, parsed);
+    defer trust.freeTrustOverrides(ctx.gpa, trust_pubs);
     _ = try fetcher.installTransactionalWithGen(allocator, io, &gen, &m, lock, &.{}, triple.backend, .{
         .remove_weight = weight_name,
         .preserve_section_build_mode = true,
@@ -644,7 +648,7 @@ fn cmdUninstallWeight(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
         .home_env = ctx.cli_env.homeEnv(),
         .build_path = build_path orelse ctx.cli_env.buildPath(),
         .github_api_url = ctx.cli_env.cfg.get(.qpk_github_api_url),
-        .prebuilt_host = prebuiltHostFromCtx(ctx, triple, &rc.probe.device_profile, &.{}, false),
+        .prebuilt_host = prebuiltHostFromCtx(ctx, triple, &rc.probe.device_profile, trust_pubs, false),
     });
 
     if (keep_cache) {
@@ -915,7 +919,7 @@ fn runInstallWithGen(
                 return err;
             };
             errdefer dep.deinit(allocator);
-            try applyDeclaredKind(ctx, m, &dep, opts);
+            if (spec.short == null) try applyDeclaredKind(ctx, m, &dep, opts);
             if ((try names.getOrPut(allocator, dep.name)).found_existing) return error.DuplicateDependency;
             try filter_names.append(allocator, dep.name);
             if (request != null and request.?.name.len == 0) {

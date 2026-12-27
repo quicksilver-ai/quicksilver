@@ -669,7 +669,7 @@ class PackageArguments(unittest.TestCase):
     def test_add_says_that_the_package_is_declared(self):
         before = self.pin_quickserve()
         r = self.call("add", "qsrv", "--no-install")
-        self.assertIn("'quickserve' is already declared as path:../local-serve", r.stderr)
+        self.assertIn("'quickserve', already declared as path:../local-serve", r.stderr)
         self.assertIn("qpk remove quickserve", r.stderr)
         self.assertEqual(self.manifest.read_bytes(), before)
         # A flag that would change the entry is refused, not ignored.
