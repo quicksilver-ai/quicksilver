@@ -25,10 +25,10 @@ Covers 23 dual-chip `c512` prefill GEMMs, 14 dual-chip decode GEMVs, 19 `gfx1151
 
 - `zig build quickgroup-rdna-matmul-test -Dprecompile-metal=false` checks all 96 `asm_contracts.tsv` rows, `PROVENANCE.tsv` SHA-256 digests and mutant checks, and `f64`-accumulated CPU references (`pfGemmQ8Ref`, `pfGemmBf16Ref`, `pfGemmSwigluQ8Ref`, `pfGemmH16SwigluF16SigmaRef`, `pfGemmH16ARef`, `pfGemmHcUpmixRef`) without a GPU.
 - `python3 scripts/gen-rdna-plasm63-pf-wmma.py --plasm-dir <plasm-63fd4bb> --check` regenerates and byte-compares all 28 Wave 1A `.s` files (`rdna_matmul` + `rdna_moe`).
-- `scripts/run-rdna-plasm63-hsa-parity.sh` runs live Strix Halo (`gfx1151`) direct-ROCr HSA parity on all 25 `gfx1151` Wave 1A kernels, including:
-  - side-by-side `pf_gemm_bf16_*_c2048` vs `pf_gemm_i8_*_c2048` on identical inputs (`C=64`: `router` `rms_rel` `1.521e-5` vs `5.512e-3`; `ple` `s0`/`s1` `1.520e-5`/`1.518e-5` vs `5.512e-3`/`5.470e-3`; `indexer` `s0`/`s1` `1.515e-5`/`1.512e-5` vs `5.452e-3`/`5.340e-3`),
-  - amplitude sweep on `pf_gemm_h16_out_q8_c2048` (`amp=0.004` `rms_rel=6.231e-4`, `amp=1.0` `rms_rel=3.326e-4`, `amp=32.0` `rms_rel=3.323e-4`), and
-  - a planted wrong-kernel negative check.
+- `scripts/run-rdna-plasm63-hsa-parity.sh` runs live Strix Halo (`gfx1151`) direct-ROCr HSA parity on all 25 `gfx1151` Wave 1A kernels at full chunk sizes (`C=2048` and `C=2011`, checking 16 spread rows including first and last, plus canary guard bytes after every output buffer), including:
+  - side-by-side `pf_gemm_bf16_*_c2048` vs `pf_gemm_i8_*_c2048` on identical inputs (`C=2048`: `router` `rms_rel` `1.532e-5` vs `5.579e-3`; `ple` `s0`/`s1` `1.513e-5`/`1.515e-5` vs `5.464e-3`/`5.471e-3`; `indexer` `s0`/`s1` `1.510e-5`/`1.542e-5` vs `5.449e-3`/`5.646e-3`; matching at `C=2011`),
+  - amplitude sweep on `pf_gemm_h16_out_q8_c2048` at `C=2011` (`amp=0.004` `rms_rel=6.313e-4`, `amp=1.0` `rms_rel=3.302e-4`, `amp=32.0` `rms_rel=3.317e-4`), and
+  - mandatory planted negative checks (wrong-kernel dispatch and single-element late-row corruption at dense row `2010` and MoE token `8191`).
 - `qs-kg-validate hsaco` checks assembled and linked code objects under pinned LLVM 19.1.1.
 
 Depends on [common](../common/README.md). Exact source hashes are recorded in [PROVENANCE.tsv](PROVENANCE.tsv); see [NOTICE](NOTICE) for upstream license notices.

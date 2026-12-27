@@ -1,10 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 // Direct-ROCr HSA parity runner for all 25 gfx1151 Wave 1A ROCm/plasm 63fd4bb prefill GEMM & MoE kernels.
 // Self-contained float64 references (no external ROCm/plasm source dependency).
-// Reports BOTH output RMS relative error (||got - ref||_2 / ||ref||_2) AND max abs-sum relative error
-// (max_i |got_i - ref_i| / sum_k |x_k w_k|), compares i8_* side-by-side with bf16_* on the same input,
-// tests small (0.004), normal (1.0), and large (32.0) input amplitudes, and runs a mandatory planted
-// wrong-kernel negative check that MUST fail comparison.
+// - Tests every c2048 kernel at BOTH C=2048 and C=2011 (16 spread rows covering 0..C-1 including first & last).
+// - Tests MoE at C=19 and C=8192 (16 spread tokens across 0..8191 including token 0 & token 8191,
+//   exercising late per-expert slots).
+// - Places a known canary pattern past the end of every output buffer and fails if any guard byte changes.
+// - Reports BOTH output RMS relative error (||got - ref||_2 / ||ref||_2) AND max abs-sum relative error
+//   (max_i |got_i - ref_i| / sum_k |x_k w_k|), compares i8_* side-by-side with bf16_* on identical input,
+//   tests small (0.004), normal (1.0), and large (32.0) input amplitudes, and runs mandatory planted
+//   negative checks (both wrong-kernel and single late-row corruption) that MUST fail comparison.
 #define _GNU_SOURCE
 #include <hsa/hsa.h>
 #include <hsa/hsa_ext_amd.h>
@@ -28,6 +32,7 @@
 
 enum { FMT_Q4_0 = 2, FMT_Q8_0 = 8, FMT_Q4_K = 12, FMT_Q5_K = 13, FMT_Q6_K = 14, FMT_IQ4_XS = 23, FMT_BF16 = 30 };
 
+static const uint8_t GUARD_BYTE = 0xA5;
 static const int8_t KVALUES_IQ4NL[16] = { -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113 };
 
 static uint64_t g_rng = 1;
@@ -41,6 +46,17 @@ static uint32_t rng_u32(void) {
     return (uint32_t)((x * 2685821657736338717ULL) >> 32);
 }
 static float rng_f(float a, float b) { return a + (b - a) * ((rng_u32() >> 8) * (1.0f / 16777216.0f)); }
+
+static int pick_spread_rows(int C, int *rows, int max_n) {
+    if (C <= max_n) {
+        for (int i = 0; i < C; i++) rows[i] = i;
+        return C;
+    }
+    for (int i = 0; i < max_n; i++) {
+        rows[i] = (i == max_n - 1) ? (C - 1) : (int)((int64_t)i * (C - 1) / (max_n - 1));
+    }
+    return max_n;
+}
 
 static double f16_to_f64(uint16_t h) {
     uint32_t s = (uint32_t)(h >> 15) << 31;
@@ -331,6 +347,23 @@ static void *gpu_alloc(HsaCtx *ctx, size_t n) {
     return p;
 }
 
+static void *gpu_alloc_guarded(HsaCtx *ctx, size_t payload_bytes, size_t guard_bytes) {
+    uint8_t *p = (uint8_t *)gpu_alloc(ctx, payload_bytes + guard_bytes);
+    memset(p + payload_bytes, GUARD_BYTE, guard_bytes);
+    return p;
+}
+
+static void check_guard(const char *tag, const void *buf, size_t payload_bytes, size_t guard_bytes) {
+    const uint8_t *g = (const uint8_t *)buf + payload_bytes;
+    for (size_t i = 0; i < guard_bytes; i++) {
+        if (g[i] != GUARD_BYTE) {
+            fprintf(stderr, "FAIL %-44s OOB WRITE at guard+%zu (got 0x%02x expected 0x%02x)\n",
+                    tag, i, (unsigned)g[i], (unsigned)GUARD_BYTE);
+            exit(1);
+        }
+    }
+}
+
 typedef struct { uint64_t obj; uint32_t lds, priv, karg_sz; } KernInfo;
 
 static KernInfo get_kern(HsaCtx *ctx, const char *name) {
@@ -374,8 +407,8 @@ static double dispatch_sync(HsaCtx *ctx, KernInfo ki, uint32_t grid_wg, uint16_t
 
 typedef struct {
     double max_err;
-    double rms_rel;       // ||got - ref||_2 / ||ref||_2  (true output RMS relative error)
-    double max_abs_sum_r; // max_i |got_i - ref_i| / sum_k |x_k w_k|  (upstream pf_gpu.c metric)
+    double rms_rel;       // ||got - ref||_2 / ||ref||_2
+    double max_abs_sum_r; // max_i |got_i - ref_i| / sum_k |x_k w_k|
     size_t bad;
 } ErrStats;
 
@@ -399,11 +432,11 @@ static ErrStats eval_err(const float *got, const double *ref, const double *abs_
 
 static void require_pass(const char *tag, ErrStats st, size_t n) {
     if (st.bad) {
-        fprintf(stderr, "FAIL %-42s n=%-7zu rms_rel=%.3e max_abssum_rel=%.3e max_err=%.3e bad=%zu\n",
+        fprintf(stderr, "FAIL %-48s n=%-7zu rms_rel=%.3e max_abssum_rel=%.3e max_err=%.3e bad=%zu\n",
                 tag, n, st.rms_rel, st.max_abs_sum_r, st.max_err, st.bad);
         exit(1);
     }
-    printf("PASS %-42s n=%-7zu rms_rel=%.3e max_abssum_rel=%.3e max_err=%.3e\n",
+    printf("PASS %-48s n=%-7zu rms_rel=%.3e max_abssum_rel=%.3e max_err=%.3e\n",
            tag, n, st.rms_rel, st.max_abs_sum_r, st.max_err);
 }
 
@@ -412,32 +445,46 @@ static void test_dense(HsaCtx *ctx, const char *name, int C, int K, int wfmt, in
     KernInfo ki = get_kern(ctx, name);
     size_t x_rb = a16 ? (size_t)2 * K : (size_t)(K / 32) * 40;
     uint8_t *X = gpu_alloc(ctx, (size_t)C * x_rb);
-    double *Xd = malloc((size_t)C * K * sizeof(double));
-    float *Xf = malloc((size_t)C * K * sizeof(float));
-    rng_seed(0x12345678ULL ^ (uint64_t)K ^ (uint64_t)wfmt ^ (uint64_t)(amp * 1000.0f));
+    int rows[16];
+    int n_chk = pick_spread_rows(C, rows, 16);
+    double *Xd_chk = malloc((size_t)n_chk * K * sizeof(double));
+    float *Xf = malloc((size_t)K * sizeof(float));
+    rng_seed(0x12345678ULL ^ (uint64_t)C ^ ((uint64_t)K << 12) ^ (uint64_t)wfmt ^ (uint64_t)(amp * 1000.0f));
+    int chk_idx = 0;
     for (int m = 0; m < C; m++) {
-        for (int k = 0; k < K; k++) Xf[m * K + k] = rng_f(-amp, amp);
+        for (int k = 0; k < K; k++) Xf[k] = rng_f(-amp, amp);
+        int record = (chk_idx < n_chk && rows[chk_idx] == m);
         if (a16) {
             uint16_t *xr = (uint16_t *)(X + (size_t)m * x_rb);
             for (int k = 0; k < K; k++) {
-                uint16_t h = f32_to_f16(Xf[m * K + k]);
+                uint16_t h = f32_to_f16(Xf[k]);
                 xr[sigma_col(k)] = h;
-                Xd[m * K + k] = f16_to_f64(h);
+                if (record) Xd_chk[(size_t)chk_idx * K + k] = f16_to_f64(h);
             }
         } else {
-            quant_q8_1(Xf + (size_t)m * K, X + (size_t)m * x_rb, K);
-            deq_q8_1(X + (size_t)m * x_rb, Xd + (size_t)m * K, K);
+            quant_q8_1(Xf, X + (size_t)m * x_rb, K);
+            if (record) deq_q8_1(X + (size_t)m * x_rb, Xd_chk + (size_t)chk_idx * K, K);
         }
+        if (record) chk_idx++;
     }
 
     uint8_t *W[3] = { 0 };
     void *Y[3] = { 0 };
+    size_t y_pay[3] = { 0 }, y_grd[3] = { 0 };
     size_t w_rb = row_bytes(wfmt, K);
     for (int s = 0; s < nsegs; s++) {
         W[s] = gpu_alloc(ctx, (size_t)segN[s] * w_rb);
         rand_blocks(wfmt, W[s], (size_t)segN[s] * (K / blk_vals(wfmt)));
         size_t y_es = (out16 || swiglu) ? 2 : 4;
-        Y[s] = gpu_alloc(ctx, (swiglu && s == 1) ? 64 : (size_t)C * segN[s] * y_es);
+        if (swiglu && s == 1) {
+            y_pay[s] = 64; y_grd[s] = 0;
+            Y[s] = gpu_alloc(ctx, 64);
+        } else {
+            y_pay[s] = (size_t)C * segN[s] * y_es;
+            y_grd[s] = (size_t)32 * segN[s] * y_es;
+            if (y_grd[s] < 4096) y_grd[s] = 4096;
+            Y[s] = gpu_alloc_guarded(ctx, y_pay[s], y_grd[s]);
+        }
     }
     struct __attribute__((packed)) {
         uint64_t X; uint32_t C, pad;
@@ -445,83 +492,93 @@ static void test_dense(HsaCtx *ctx, const char *name, int C, int K, int wfmt, in
     } ka = { (uint64_t)X, (uint32_t)C, 0, (uint64_t)W[0], (uint64_t)Y[0], (uint64_t)W[1], (uint64_t)Y[1], (uint64_t)W[2], (uint64_t)Y[2] };
     dispatch_sync(ctx, ki, grid_wg, 128, &ka, ki.karg_sz);
 
-    int check_C = C <= 150 ? C : 16;
     double *wr = malloc((size_t)K * sizeof(double));
     if (swiglu) {
         int N = segN[0];
-        double *G = calloc((size_t)check_C * N, sizeof(double)), *U = calloc((size_t)check_C * N, sizeof(double));
-        double *Gabs = calloc((size_t)check_C * N, sizeof(double)), *Uabs = calloc((size_t)check_C * N, sizeof(double));
+        char tag[128]; snprintf(tag, sizeof(tag), "%s[C=%d,amp=%.3g]", name, C, amp);
+        check_guard(tag, Y[0], y_pay[0], y_grd[0]);
+        double *G = calloc((size_t)n_chk * N, sizeof(double)), *U = calloc((size_t)n_chk * N, sizeof(double));
+        double *Gabs = calloc((size_t)n_chk * N, sizeof(double)), *Uabs = calloc((size_t)n_chk * N, sizeof(double));
         for (int n = 0; n < N; n++) {
             dequant_row(wfmt, W[0] + (size_t)n * w_rb, wr, K);
-            for (int m = 0; m < check_C; m++) {
+            for (int r = 0; r < n_chk; r++) {
                 double s = 0, sa = 0;
-                for (int k = 0; k < K; k++) { double p = Xd[(size_t)m * K + k] * wr[k]; s += p; sa += fabs(p); }
-                G[(size_t)m * N + n] = s; Gabs[(size_t)m * N + n] = sa;
+                for (int k = 0; k < K; k++) { double p = Xd_chk[(size_t)r * K + k] * wr[k]; s += p; sa += fabs(p); }
+                G[(size_t)r * N + n] = s; Gabs[(size_t)r * N + n] = sa;
             }
             dequant_row(wfmt, W[1] + (size_t)n * w_rb, wr, K);
-            for (int m = 0; m < check_C; m++) {
+            for (int r = 0; r < n_chk; r++) {
                 double s = 0, sa = 0;
-                for (int k = 0; k < K; k++) { double p = Xd[(size_t)m * K + k] * wr[k]; s += p; sa += fabs(p); }
-                U[(size_t)m * N + n] = s; Uabs[(size_t)m * N + n] = sa;
+                for (int k = 0; k < K; k++) { double p = Xd_chk[(size_t)r * K + k] * wr[k]; s += p; sa += fabs(p); }
+                U[(size_t)r * N + n] = s; Uabs[(size_t)r * N + n] = sa;
             }
         }
-        double *Href = malloc((size_t)check_C * N * sizeof(double)), *Habs = malloc((size_t)check_C * N * sizeof(double));
-        float *Hgot = malloc((size_t)check_C * N * sizeof(float));
+        double *Href = malloc((size_t)n_chk * N * sizeof(double)), *Habs = malloc((size_t)n_chk * N * sizeof(double));
+        float *Hgot = malloc((size_t)n_chk * N * sizeof(float));
         uint16_t *hy = (uint16_t *)Y[0];
-        for (int m = 0; m < check_C; m++)
+        for (int r = 0; r < n_chk; r++) {
+            int m = rows[r];
             for (int n = 0; n < N; n++) {
-                size_t idx = (size_t)m * N + n;
+                size_t idx = (size_t)r * N + n;
                 double g = G[idx], u = U[idx];
                 Href[idx] = (g / (1.0 + exp(-g))) * u;
                 Habs[idx] = fabs(Href[idx]) + 0.04 * (fabs(u) * Gabs[idx] + fabs(g) * Uabs[idx]);
                 Hgot[idx] = (float)f16_to_f64(hy[(size_t)m * N + sigma_col(n)]);
             }
-        char tag[128]; snprintf(tag, sizeof(tag), "%s[amp=%.3g]", name, amp);
-        require_pass(tag, eval_err(Hgot, Href, Habs, (size_t)check_C * N, rms_lim, abssum_lim, 0.02 * amp * amp + 1e-4), (size_t)check_C * N);
+        }
+        require_pass(tag, eval_err(Hgot, Href, Habs, (size_t)n_chk * N, rms_lim, abssum_lim, 0.02 * amp * amp + 1e-4), (size_t)n_chk * N);
         free(G); free(U); free(Gabs); free(Uabs); free(Href); free(Habs); free(Hgot);
     } else {
         for (int s = 0; s < nsegs; s++) {
             int N = segN[s];
-            double *Yref = malloc((size_t)check_C * N * sizeof(double)), *Yabs = malloc((size_t)check_C * N * sizeof(double));
+            char tag[128]; snprintf(tag, sizeof(tag), "%s[C=%d,s%d,amp=%.3g]", name, C, s, amp);
+            check_guard(tag, Y[s], y_pay[s], y_grd[s]);
+            double *Yref = malloc((size_t)n_chk * N * sizeof(double)), *Yabs = malloc((size_t)n_chk * N * sizeof(double));
             for (int n = 0; n < N; n++) {
                 dequant_row(wfmt, W[s] + (size_t)n * w_rb, wr, K);
-                for (int m = 0; m < check_C; m++) {
+                for (int r = 0; r < n_chk; r++) {
                     double acc = 0, ab = 0;
-                    for (int k = 0; k < K; k++) { double p = Xd[(size_t)m * K + k] * wr[k]; acc += p; ab += fabs(p); }
-                    Yref[(size_t)m * N + n] = acc; Yabs[(size_t)m * N + n] = ab;
+                    for (int k = 0; k < K; k++) { double p = Xd_chk[(size_t)r * K + k] * wr[k]; acc += p; ab += fabs(p); }
+                    Yref[(size_t)r * N + n] = acc; Yabs[(size_t)r * N + n] = ab;
                 }
             }
-            float *Ygot = malloc((size_t)check_C * N * sizeof(float));
-            if (out16) {
-                uint16_t *y16 = (uint16_t *)Y[s];
-                for (size_t i = 0; i < (size_t)check_C * N; i++) Ygot[i] = (float)f16_to_f64(y16[i]);
-            } else {
-                memcpy(Ygot, Y[s], (size_t)check_C * N * sizeof(float));
+            float *Ygot = malloc((size_t)n_chk * N * sizeof(float));
+            for (int r = 0; r < n_chk; r++) {
+                int m = rows[r];
+                if (out16) {
+                    const uint16_t *y16 = (const uint16_t *)Y[s] + (size_t)m * N;
+                    for (int n = 0; n < N; n++) Ygot[(size_t)r * N + n] = (float)f16_to_f64(y16[n]);
+                } else {
+                    memcpy(Ygot + (size_t)r * N, (const float *)Y[s] + (size_t)m * N, (size_t)N * sizeof(float));
+                }
             }
-            char tag[128]; snprintf(tag, sizeof(tag), "%s[s%d,amp=%.3g]", name, s, amp);
-            require_pass(tag, eval_err(Ygot, Yref, Yabs, (size_t)check_C * N, rms_lim, abssum_lim, 1e-4 * amp + 1e-5), (size_t)check_C * N);
+            require_pass(tag, eval_err(Ygot, Yref, Yabs, (size_t)n_chk * N, rms_lim, abssum_lim, 1e-4 * amp + 1e-5), (size_t)n_chk * N);
             free(Yref); free(Yabs); free(Ygot);
         }
     }
     free(wr);
     hsa_amd_memory_pool_free(X);
     for (int s = 0; s < nsegs; s++) { hsa_amd_memory_pool_free(W[s]); hsa_amd_memory_pool_free(Y[s]); }
-    free(Xd); free(Xf);
+    free(Xd_chk); free(Xf);
 }
 
 static void test_bf16_vs_i8_pair(HsaCtx *ctx, const char *bf_name, const char *i8_name, int C, int nsegs, const int *segN, uint32_t grid_wg) {
     KernInfo k_bf = get_kern(ctx, bf_name), k_i8 = get_kern(ctx, i8_name);
     int K = 2048;
     float *X = gpu_alloc(ctx, (size_t)C * K * 4);
-    rng_seed(0xBF160000ULL ^ (uint64_t)segN[0]);
+    rng_seed(0xBF160000ULL ^ (uint64_t)C ^ ((uint64_t)segN[0] << 12));
     for (size_t i = 0; i < (size_t)C * K; i++) X[i] = rng_f(-1.0f, 1.0f);
     uint16_t *W[2] = { 0 };
     float *Ybf[2] = { 0 }, *Yi8[2] = { 0 };
+    size_t y_pay[2] = { 0 }, y_grd[2] = { 0 };
     for (int s = 0; s < nsegs; s++) {
         W[s] = gpu_alloc(ctx, (size_t)segN[s] * K * 2);
         rand_blocks(FMT_BF16, (uint8_t *)W[s], (size_t)segN[s] * K);
-        Ybf[s] = gpu_alloc(ctx, (size_t)C * segN[s] * 4);
-        Yi8[s] = gpu_alloc(ctx, (size_t)C * segN[s] * 4);
+        y_pay[s] = (size_t)C * segN[s] * 4;
+        y_grd[s] = (size_t)32 * segN[s] * 4;
+        if (y_grd[s] < 4096) y_grd[s] = 4096;
+        Ybf[s] = gpu_alloc_guarded(ctx, y_pay[s], y_grd[s]);
+        Yi8[s] = gpu_alloc_guarded(ctx, y_pay[s], y_grd[s]);
     }
     struct __attribute__((packed)) { uint64_t X; uint32_t C, pad; uint64_t W0, Y0, W1, Y1; } ka = {
         (uint64_t)X, (uint32_t)C, 0, (uint64_t)W[0], (uint64_t)Ybf[0], (uint64_t)W[1], (uint64_t)Ybf[1]
@@ -530,23 +587,33 @@ static void test_bf16_vs_i8_pair(HsaCtx *ctx, const char *bf_name, const char *i
     ka.Y0 = (uint64_t)Yi8[0]; ka.Y1 = (uint64_t)Yi8[1];
     dispatch_sync(ctx, k_i8, grid_wg, 128, &ka, k_i8.karg_sz);
 
-    int check_C = C <= 64 ? C : 16;
+    int rows[16];
+    int n_chk = pick_spread_rows(C, rows, 16);
     for (int s = 0; s < nsegs; s++) {
         int N = segN[s];
-        double *Yref = malloc((size_t)check_C * N * sizeof(double)), *Yabs = malloc((size_t)check_C * N * sizeof(double));
+        char t1[128], t2[128];
+        snprintf(t1, sizeof(t1), "%s[C=%d,s%d]", bf_name, C, s);
+        snprintf(t2, sizeof(t2), "%s[C=%d,s%d]", i8_name, C, s);
+        check_guard(t1, Ybf[s], y_pay[s], y_grd[s]);
+        check_guard(t2, Yi8[s], y_pay[s], y_grd[s]);
+        double *Yref = malloc((size_t)n_chk * N * sizeof(double)), *Yabs = malloc((size_t)n_chk * N * sizeof(double));
+        float *Gbf = malloc((size_t)n_chk * N * 4), *Gi8 = malloc((size_t)n_chk * N * 4);
         for (int n = 0; n < N; n++) {
-            for (int m = 0; m < check_C; m++) {
+            for (int r = 0; r < n_chk; r++) {
+                int m = rows[r];
                 double acc = 0, ab = 0;
                 for (int k = 0; k < K; k++) { double p = (double)X[(size_t)m * K + k] * bf16_to_f64(W[s][(size_t)n * K + k]); acc += p; ab += fabs(p); }
-                Yref[(size_t)m * N + n] = acc; Yabs[(size_t)m * N + n] = ab;
+                Yref[(size_t)r * N + n] = acc; Yabs[(size_t)r * N + n] = ab;
             }
         }
-        char t1[128], t2[128];
-        snprintf(t1, sizeof(t1), "%s[s%d,same-input]", bf_name, s);
-        snprintf(t2, sizeof(t2), "%s[s%d,same-input]", i8_name, s);
-        require_pass(t1, eval_err(Ybf[s], Yref, Yabs, (size_t)check_C * N, 1e-4, 1e-4, 1e-4), (size_t)check_C * N);
-        require_pass(t2, eval_err(Yi8[s], Yref, Yabs, (size_t)check_C * N, 1.5e-2, 2e-3, 1e-2), (size_t)check_C * N);
-        free(Yref); free(Yabs);
+        for (int r = 0; r < n_chk; r++) {
+            int m = rows[r];
+            memcpy(Gbf + (size_t)r * N, Ybf[s] + (size_t)m * N, (size_t)N * 4);
+            memcpy(Gi8 + (size_t)r * N, Yi8[s] + (size_t)m * N, (size_t)N * 4);
+        }
+        require_pass(t1, eval_err(Gbf, Yref, Yabs, (size_t)n_chk * N, 1e-4, 1e-4, 1e-4), (size_t)n_chk * N);
+        require_pass(t2, eval_err(Gi8, Yref, Yabs, (size_t)n_chk * N, 1.5e-2, 2e-3, 1e-2), (size_t)n_chk * N);
+        free(Yref); free(Yabs); free(Gbf); free(Gi8);
     }
     hsa_amd_memory_pool_free(X);
     for (int s = 0; s < nsegs; s++) { hsa_amd_memory_pool_free(W[s]); hsa_amd_memory_pool_free(Ybf[s]); hsa_amd_memory_pool_free(Yi8[s]); }
@@ -556,16 +623,27 @@ static void test_hc_upmix(HsaCtx *ctx, int C) {
     KernInfo ki = get_kern(ctx, "pf_gemm_hc_upmix_c2048");
     int K = 256, N = 2048;
     size_t x_rb = (K / 32) * 40, w_rb = row_bytes(FMT_Q8_0, K);
+    size_t y_pay = (size_t)C * N * 4, y_grd = (size_t)32 * N * 4;
+    size_t cq_pay = (size_t)C * (N / 32) * 40, cq_grd = (size_t)32 * (N / 32) * 40;
     uint8_t *X = gpu_alloc(ctx, (size_t)C * x_rb), *W = gpu_alloc(ctx, (size_t)4 * N * w_rb);
-    float *Y = gpu_alloc(ctx, (size_t)C * N * 4), *RES = gpu_alloc(ctx, (size_t)C * 4 * N * 4);
+    float *Y = gpu_alloc_guarded(ctx, y_pay, y_grd);
+    float *RES = gpu_alloc(ctx, (size_t)C * 4 * N * 4);
     float *RSTD = gpu_alloc(ctx, (size_t)C * 4 * 4), *NW = gpu_alloc(ctx, (size_t)4 * N * 4);
-    uint8_t *CQ8 = gpu_alloc(ctx, (size_t)C * (N / 32) * 40);
-    rng_seed(0xCAFEBABEULL);
-    float *Xf = malloc((size_t)C * K * 4); double *Xd = malloc((size_t)C * K * sizeof(double));
+    uint8_t *CQ8 = gpu_alloc_guarded(ctx, cq_pay, cq_grd);
+
+    int rows[16];
+    int n_chk = pick_spread_rows(C, rows, 16);
+    rng_seed(0xCAFEBABEULL ^ (uint64_t)C);
+    float *Xf = malloc((size_t)K * 4);
+    double *Xd_chk = malloc((size_t)n_chk * K * sizeof(double));
+    int chk_idx = 0;
     for (int m = 0; m < C; m++) {
-        for (int k = 0; k < K; k++) Xf[m * K + k] = rng_f(-1.0f, 1.0f);
-        quant_q8_1(Xf + (size_t)m * K, X + (size_t)m * x_rb, K);
-        deq_q8_1(X + (size_t)m * x_rb, Xd + (size_t)m * K, K);
+        for (int k = 0; k < K; k++) Xf[k] = rng_f(-1.0f, 1.0f);
+        quant_q8_1(Xf, X + (size_t)m * x_rb, K);
+        if (chk_idx < n_chk && rows[chk_idx] == m) {
+            deq_q8_1(X + (size_t)m * x_rb, Xd_chk + (size_t)chk_idx * K, K);
+            chk_idx++;
+        }
     }
     rand_blocks(FMT_Q8_0, W, (size_t)4 * N * (K / 32));
     for (size_t i = 0; i < (size_t)C * 4 * N; i++) RES[i] = rng_f(-1.5f, 1.5f);
@@ -578,39 +656,50 @@ static void test_hc_upmix(HsaCtx *ctx, int C) {
     } ka = { (uint64_t)X, (uint32_t)C, 0, (uint64_t)W, (uint64_t)Y, (uint64_t)RES, (uint64_t)RSTD, (uint64_t)NW, (uint64_t)CQ8 };
     dispatch_sync(ctx, ki, 4096, 128, &ka, ki.karg_sz);
 
-    int check_C = C <= 64 ? C : 16;
-    double *Yref = malloc((size_t)check_C * N * sizeof(double)), *Yabs = malloc((size_t)check_C * N * sizeof(double));
-    double *wr = malloc((size_t)K * sizeof(double)), *gate = malloc((size_t)check_C * 4 * N * sizeof(double));
+    char t1[128], t2[128];
+    snprintf(t1, sizeof(t1), "pf_gemm_hc_upmix_c2048[C=%d,cur]", C);
+    snprintf(t2, sizeof(t2), "pf_gemm_hc_upmix_c2048[C=%d,cq8]", C);
+    check_guard(t1, Y, y_pay, y_grd);
+    check_guard(t2, CQ8, cq_pay, cq_grd);
+
+    double *Yref = malloc((size_t)n_chk * N * sizeof(double)), *Yabs = malloc((size_t)n_chk * N * sizeof(double));
+    double *wr = malloc((size_t)K * sizeof(double)), *gate = malloc((size_t)n_chk * 4 * N * sizeof(double));
     for (int c = 0; c < 4; c++) for (int n = 0; n < N; n++) {
         dequant_row(FMT_Q8_0, W + (size_t)(c * N + n) * w_rb, wr, K);
-        for (int m = 0; m < check_C; m++) {
-            double acc = 0; for (int k = 0; k < K; k++) acc += Xd[(size_t)m * K + k] * wr[k];
-            gate[((size_t)m * 4 + c) * N + n] = acc;
+        for (int r = 0; r < n_chk; r++) {
+            double acc = 0; for (int k = 0; k < K; k++) acc += Xd_chk[(size_t)r * K + k] * wr[k];
+            gate[((size_t)r * 4 + c) * N + n] = acc;
         }
     }
-    for (int m = 0; m < check_C; m++) for (int n = 0; n < N; n++) {
-        double s = 0, ab = 0;
-        for (int c = 0; c < 4; c++) {
-            double g = gate[((size_t)m * 4 + c) * N + n], sig = 1.0 / (1.0 + exp(-g));
-            double xn = (double)RES[((size_t)m * 4 + c) * N + n] * (double)RSTD[m * 4 + c] * (double)NW[c * N + n];
-            s += xn * sig; ab += fabs(xn);
+    float *Ygot = malloc((size_t)n_chk * N * 4), *cq8_deq = malloc((size_t)n_chk * N * 4);
+    double *tmp = malloc((size_t)N * sizeof(double));
+    for (int r = 0; r < n_chk; r++) {
+        int m = rows[r];
+        memcpy(Ygot + (size_t)r * N, Y + (size_t)m * N, (size_t)N * 4);
+        deq_q8_1(CQ8 + (size_t)m * (N / 32) * 40, tmp, N);
+        for (int n = 0; n < N; n++) cq8_deq[(size_t)r * N + n] = (float)tmp[n];
+        for (int n = 0; n < N; n++) {
+            double s = 0, ab = 0;
+            for (int c = 0; c < 4; c++) {
+                double g = gate[((size_t)r * 4 + c) * N + n], sig = 1.0 / (1.0 + exp(-g));
+                double xn = (double)RES[((size_t)m * 4 + c) * N + n] * (double)RSTD[m * 4 + c] * (double)NW[c * N + n];
+                s += xn * sig; ab += fabs(xn);
+            }
+            Yref[(size_t)r * N + n] = 0.25 * s; Yabs[(size_t)r * N + n] = 0.25 * ab;
         }
-        Yref[(size_t)m * N + n] = 0.25 * s; Yabs[(size_t)m * N + n] = 0.25 * ab;
     }
-    require_pass("pf_gemm_hc_upmix_c2048[cur]", eval_err(Y, Yref, Yabs, (size_t)check_C * N, 1e-5, 1e-4, 1e-5), (size_t)check_C * N);
-    float *cq8_deq = malloc((size_t)check_C * N * 4); double *tmp = malloc((size_t)N * sizeof(double));
-    for (int m = 0; m < check_C; m++) { deq_q8_1(CQ8 + (size_t)m * (N / 32) * 40, tmp, N); for (int n = 0; n < N; n++) cq8_deq[(size_t)m * N + n] = (float)tmp[n]; }
-    require_pass("pf_gemm_hc_upmix_c2048[cq8]", eval_err(cq8_deq, Yref, Yabs, (size_t)check_C * N, 1.5e-2, 2e-2, 2e-2), (size_t)check_C * N);
+    require_pass(t1, eval_err(Ygot, Yref, Yabs, (size_t)n_chk * N, 1e-5, 1e-4, 1e-5), (size_t)n_chk * N);
+    require_pass(t2, eval_err(cq8_deq, Yref, Yabs, (size_t)n_chk * N, 1.5e-2, 2e-2, 2e-2), (size_t)n_chk * N);
 
     hsa_amd_memory_pool_free(X); hsa_amd_memory_pool_free(W); hsa_amd_memory_pool_free(Y);
     hsa_amd_memory_pool_free(RES); hsa_amd_memory_pool_free(RSTD); hsa_amd_memory_pool_free(NW); hsa_amd_memory_pool_free(CQ8);
-    free(Xf); free(Xd); free(Yref); free(Yabs); free(wr); free(gate); free(cq8_deq); free(tmp);
+    free(Xf); free(Xd_chk); free(Yref); free(Yabs); free(wr); free(gate); free(Ygot); free(cq8_deq); free(tmp);
 }
 
 static void test_moe_h16(HsaCtx *ctx, const char *hgu_name, int gu_fmt, const char *hdn_name, int dn_fmt, int C) {
     KernInfo k_gu = get_kern(ctx, hgu_name), k_dn = get_kern(ctx, hdn_name), k_cb = get_kern(ctx, "pf_gemm_moe_combine_h");
     int K = 2048, FFN = 512, NOUT = 2048, E = 256, slots = C * 8;
-    rng_seed(0x4D4F4500ULL ^ (uint64_t)gu_fmt ^ ((uint64_t)dn_fmt << 8));
+    rng_seed(0x4D4F4500ULL ^ (uint64_t)C ^ (uint64_t)gu_fmt ^ ((uint64_t)dn_fmt << 8));
     uint32_t *ids = malloc((size_t)slots * 4); float *wts = malloc((size_t)slots * 4);
     for (int t = 0; t < C; t++) {
         float ws = 0;
@@ -627,20 +716,31 @@ static void test_moe_h16(HsaCtx *ctx, const char *hgu_name, int gu_fmt, const ch
         slot_tok[s] = (uint32_t)t; slot_w[s] = wts[t * 8 + j]; tok_slot[t * 8 + j] = s;
     }
 
+    int rows[16];
+    int n_chk = pick_spread_rows(C, rows, 16);
     size_t x_rb = (K / 32) * 40, wg_rb = row_bytes(gu_fmt, K), wd_rb = row_bytes(dn_fmt, FFN);
     uint8_t *X = gpu_alloc(ctx, (size_t)C * x_rb);
-    float *Xf = malloc((size_t)C * K * 4); double *Xd = malloc((size_t)C * K * sizeof(double));
+    float *Xf = malloc((size_t)K * 4);
+    double *Xd_chk = malloc((size_t)n_chk * K * sizeof(double));
+    int chk_idx = 0;
     for (int m = 0; m < C; m++) {
-        for (int k = 0; k < K; k++) Xf[m * K + k] = rng_f(-0.08f, 0.08f);
-        quant_q8_1(Xf + (size_t)m * K, X + (size_t)m * x_rb, K);
-        deq_q8_1(X + (size_t)m * x_rb, Xd + (size_t)m * K, K);
+        for (int k = 0; k < K; k++) Xf[k] = rng_f(-0.08f, 0.08f);
+        quant_q8_1(Xf, X + (size_t)m * x_rb, K);
+        if (chk_idx < n_chk && rows[chk_idx] == m) {
+            deq_q8_1(X + (size_t)m * x_rb, Xd_chk + (size_t)chk_idx * K, K);
+            chk_idx++;
+        }
     }
     uint8_t *Wg = gpu_alloc(ctx, (size_t)E * FFN * wg_rb), *Wu = gpu_alloc(ctx, (size_t)E * FFN * wg_rb), *Wd = gpu_alloc(ctx, (size_t)E * NOUT * wd_rb);
     rand_blocks(gu_fmt, Wg, (size_t)E * FFN * (K / blk_vals(gu_fmt)));
     rand_blocks(gu_fmt, Wu, (size_t)E * FFN * (K / blk_vals(gu_fmt)));
     rand_blocks(dn_fmt, Wd, (size_t)E * NOUT * (FFN / blk_vals(dn_fmt)));
-    uint16_t *H = gpu_alloc(ctx, (size_t)slots * FFN * 2), *Ypair = gpu_alloc(ctx, (size_t)slots * NOUT * 2);
-    float *Out = gpu_alloc(ctx, (size_t)C * NOUT * 4);
+    size_t h_pay = (size_t)slots * FFN * 2, h_grd = 65536;
+    size_t y_pay = (size_t)slots * NOUT * 2, y_grd = 65536;
+    size_t o_pay = (size_t)C * NOUT * 4, o_grd = 65536;
+    uint16_t *H = gpu_alloc_guarded(ctx, h_pay, h_grd);
+    uint16_t *Ypair = gpu_alloc_guarded(ctx, y_pay, y_grd);
+    float *Out = gpu_alloc_guarded(ctx, o_pay, o_grd);
 
     struct __attribute__((packed)) { uint64_t X; uint32_t C, pad; uint64_t Wg, Wu, H, einfo, slot_tok; } ka_gu = {
         (uint64_t)X, (uint32_t)C, 0, (uint64_t)Wg, (uint64_t)Wu, (uint64_t)H, (uint64_t)einfo, (uint64_t)slot_tok
@@ -653,70 +753,114 @@ static void test_moe_h16(HsaCtx *ctx, const char *hgu_name, int gu_fmt, const ch
     struct __attribute__((packed)) { uint64_t out, ypair, tok_slot; } ka_cb = { (uint64_t)Out, (uint64_t)Ypair, (uint64_t)tok_slot };
     dispatch_sync(ctx, k_cb, (uint32_t)C, 256, &ka_cb, k_cb.karg_sz);
 
-    int check_C = C <= 32 ? C : 8;
-    double *OutRef = calloc((size_t)check_C * NOUT, sizeof(double)), *OutAbs = calloc((size_t)check_C * NOUT, sizeof(double));
+    char tag[128]; snprintf(tag, sizeof(tag), "%s+%s[C=%d]", hgu_name, hdn_name, C);
+    check_guard(tag, H, h_pay, h_grd);
+    check_guard(tag, Ypair, y_pay, y_grd);
+    check_guard(tag, Out, o_pay, o_grd);
+
+    double *OutRef = calloc((size_t)n_chk * NOUT, sizeof(double)), *OutAbs = calloc((size_t)n_chk * NOUT, sizeof(double));
+    float *OutGot = malloc((size_t)n_chk * NOUT * 4);
     double *wg_r = malloc((size_t)K * sizeof(double)), *wu_r = malloc((size_t)K * sizeof(double)), *wd_r = malloc((size_t)FFN * sizeof(double)), *h_row = malloc((size_t)FFN * sizeof(double));
-    for (int t = 0; t < check_C; t++) for (int j = 0; j < 8; j++) {
-        int e = (int)ids[t * 8 + j]; double rw = wts[t * 8 + j];
-        for (int f = 0; f < FFN; f++) {
-            dequant_row(gu_fmt, Wg + ((size_t)e * FFN + f) * wg_rb, wg_r, K);
-            dequant_row(gu_fmt, Wu + ((size_t)e * FFN + f) * wg_rb, wu_r, K);
-            double g = 0, u = 0;
-            for (int k = 0; k < K; k++) { g += Xd[(size_t)t * K + k] * wg_r[k]; u += Xd[(size_t)t * K + k] * wu_r[k]; }
-            h_row[f] = (g / (1.0 + exp(-g))) * u;
-        }
-        for (int n = 0; n < NOUT; n++) {
-            dequant_row(dn_fmt, Wd + ((size_t)e * NOUT + n) * wd_rb, wd_r, FFN);
-            double d = 0, da = 0;
-            for (int f = 0; f < FFN; f++) { double p = h_row[f] * wd_r[f]; d += p; da += fabs(p); }
-            OutRef[(size_t)t * NOUT + n] += d * rw;
-            OutAbs[(size_t)t * NOUT + n] += da * rw + fabs(d * rw);
+    for (int r = 0; r < n_chk; r++) {
+        int t = rows[r];
+        memcpy(OutGot + (size_t)r * NOUT, Out + (size_t)t * NOUT, (size_t)NOUT * 4);
+        for (int j = 0; j < 8; j++) {
+            int e = (int)ids[t * 8 + j]; double rw = wts[t * 8 + j];
+            for (int f = 0; f < FFN; f++) {
+                dequant_row(gu_fmt, Wg + ((size_t)e * FFN + f) * wg_rb, wg_r, K);
+                dequant_row(gu_fmt, Wu + ((size_t)e * FFN + f) * wg_rb, wu_r, K);
+                double g = 0, u = 0;
+                for (int k = 0; k < K; k++) { g += Xd_chk[(size_t)r * K + k] * wg_r[k]; u += Xd_chk[(size_t)r * K + k] * wu_r[k]; }
+                h_row[f] = (g / (1.0 + exp(-g))) * u;
+            }
+            for (int n = 0; n < NOUT; n++) {
+                dequant_row(dn_fmt, Wd + ((size_t)e * NOUT + n) * wd_rb, wd_r, FFN);
+                double d = 0, da = 0;
+                for (int f = 0; f < FFN; f++) { double p = h_row[f] * wd_r[f]; d += p; da += fabs(p); }
+                OutRef[(size_t)r * NOUT + n] += d * rw;
+                OutAbs[(size_t)r * NOUT + n] += da * rw + fabs(d * rw);
+            }
         }
     }
-    char tag[128]; snprintf(tag, sizeof(tag), "%s+%s[C=%d]", hgu_name, hdn_name, C);
-    require_pass(tag, eval_err(Out, OutRef, OutAbs, (size_t)check_C * NOUT, 2.5e-2, 2e-2, 2e-2), (size_t)check_C * NOUT);
+    // Tight MoE tolerance (~3-5x measured rms_rel 3.5e-4..9.0e-4)
+    require_pass(tag, eval_err(OutGot, OutRef, OutAbs, (size_t)n_chk * NOUT, 3.0e-3, 3.0e-3, 1e-2), (size_t)n_chk * NOUT);
+
+    // For C=8192, also plant a single error in the LAST checked token (token 8191) and prove the checker rejects it!
+    if (C == 8192) {
+        OutGot[(size_t)(n_chk - 1) * NOUT + (NOUT - 1)] += 5.0f;
+        ErrStats st_late = eval_err(OutGot, OutRef, OutAbs, (size_t)n_chk * NOUT, 3.0e-3, 3.0e-3, 1e-2);
+        if (st_late.bad == 0) {
+            fprintf(stderr, "FAIL: planted late-row error at MoE token 8191 unexpectedly PASSED!\n");
+            exit(1);
+        }
+        printf("PASS planted_late_row_moe_c8192_rejected        row=%d rms_rel=%.3e bad=%zu (expected reject)\n",
+               rows[n_chk - 1], st_late.rms_rel, st_late.bad);
+    }
 
     hsa_amd_memory_pool_free(einfo); hsa_amd_memory_pool_free(slot_tok); hsa_amd_memory_pool_free(slot_w);
     hsa_amd_memory_pool_free(tok_slot); hsa_amd_memory_pool_free(X); hsa_amd_memory_pool_free(Wg);
     hsa_amd_memory_pool_free(Wu); hsa_amd_memory_pool_free(Wd); hsa_amd_memory_pool_free(H);
     hsa_amd_memory_pool_free(Ypair); hsa_amd_memory_pool_free(Out);
-    free(ids); free(wts); free(Xf); free(Xd); free(OutRef); free(OutAbs); free(wg_r); free(wu_r); free(wd_r); free(h_row);
+    free(ids); free(wts); free(Xf); free(Xd_chk); free(OutRef); free(OutAbs); free(OutGot); free(wg_r); free(wu_r); free(wd_r); free(h_row);
 }
 
-static void test_planted_wrong_kernel(HsaCtx *ctx) {
-    // Deliberately dispatch Q4_0 pf_gemm_h16_out_c2048 against native Q8_0 weights and reference: MUST FAIL!
-    int C = 16, K = 4096, N = 2048;
+static void test_planted_mutants(HsaCtx *ctx) {
+    // 1. Deliberately dispatch Q4_0 pf_gemm_h16_out_c2048 against native Q8_0 weights: MUST FAIL!
+    int C = 2011, K = 4096, N = 2048;
     KernInfo wrong = get_kern(ctx, "pf_gemm_h16_out_c2048");
+    KernInfo right = get_kern(ctx, "pf_gemm_h16_out_q8_c2048");
     uint8_t *X = gpu_alloc(ctx, (size_t)C * (K / 32) * 40);
     uint8_t *W = gpu_alloc(ctx, (size_t)N * row_bytes(FMT_Q8_0, K));
-    float *Y = gpu_alloc(ctx, (size_t)C * N * 4);
-    float *Xf = malloc((size_t)C * K * 4); double *Xd = malloc((size_t)C * K * sizeof(double));
+    float *Y = gpu_alloc_guarded(ctx, (size_t)C * N * 4, (size_t)32 * N * 4);
+    int rows[16]; int n_chk = pick_spread_rows(C, rows, 16);
+    float *Xf = malloc((size_t)K * 4); double *Xd_chk = malloc((size_t)n_chk * K * sizeof(double));
     rng_seed(0xBAD0F00DULL);
+    int chk_idx = 0;
     for (int m = 0; m < C; m++) {
-        for (int k = 0; k < K; k++) Xf[m * K + k] = rng_f(-1.0f, 1.0f);
-        quant_q8_1(Xf + (size_t)m * K, X + (size_t)m * (K / 32) * 40, K);
-        deq_q8_1(X + (size_t)m * (K / 32) * 40, Xd + (size_t)m * K, K);
+        for (int k = 0; k < K; k++) Xf[k] = rng_f(-1.0f, 1.0f);
+        quant_q8_1(Xf, X + (size_t)m * (K / 32) * 40, K);
+        if (chk_idx < n_chk && rows[chk_idx] == m) {
+            deq_q8_1(X + (size_t)m * (K / 32) * 40, Xd_chk + (size_t)chk_idx * K, K);
+            chk_idx++;
+        }
     }
     rand_blocks(FMT_Q8_0, W, (size_t)N * (K / 32));
     struct __attribute__((packed)) { uint64_t X; uint32_t C, pad; uint64_t W0, Y0; } ka = { (uint64_t)X, (uint32_t)C, 0, (uint64_t)W, (uint64_t)Y };
-    dispatch_sync(ctx, wrong, 256, 128, &ka, wrong.karg_sz);
-    double *Yref = malloc((size_t)C * N * sizeof(double)), *Yabs = malloc((size_t)C * N * sizeof(double)), *wr = malloc((size_t)K * sizeof(double));
+    double *Yref = malloc((size_t)n_chk * N * sizeof(double)), *Yabs = malloc((size_t)n_chk * N * sizeof(double)), *wr = malloc((size_t)K * sizeof(double));
     for (int n = 0; n < N; n++) {
         dequant_row(FMT_Q8_0, W + (size_t)n * row_bytes(FMT_Q8_0, K), wr, K);
-        for (int m = 0; m < C; m++) {
+        for (int r = 0; r < n_chk; r++) {
             double acc = 0, ab = 0;
-            for (int k = 0; k < K; k++) { double p = Xd[(size_t)m * K + k] * wr[k]; acc += p; ab += fabs(p); }
-            Yref[(size_t)m * N + n] = acc; Yabs[(size_t)m * N + n] = ab;
+            for (int k = 0; k < K; k++) { double p = Xd_chk[(size_t)r * K + k] * wr[k]; acc += p; ab += fabs(p); }
+            Yref[(size_t)r * N + n] = acc; Yabs[(size_t)r * N + n] = ab;
         }
     }
-    ErrStats st = eval_err(Y, Yref, Yabs, (size_t)C * N, 1e-2, 2e-3, 1e-2);
-    if (st.bad == 0) {
+    float *Ygot = malloc((size_t)n_chk * N * 4);
+    dispatch_sync(ctx, wrong, 256, 128, &ka, wrong.karg_sz);
+    for (int r = 0; r < n_chk; r++) memcpy(Ygot + (size_t)r * N, Y + (size_t)rows[r] * N, (size_t)N * 4);
+    ErrStats st_wrong = eval_err(Ygot, Yref, Yabs, (size_t)n_chk * N, 5e-3, 1e-3, 1e-3);
+    if (st_wrong.bad == 0) {
         fprintf(stderr, "FAIL: planted wrong kernel (Q4_0 kernel on Q8_0 weights) unexpectedly PASSED!\n");
         exit(1);
     }
-    printf("PASS planted_wrong_kernel_rejected            rms_rel=%.3e bad=%zu/%zu (expected reject)\n", st.rms_rel, st.bad, (size_t)C * N);
+    printf("PASS planted_wrong_kernel_rejected              rms_rel=%.3e bad=%zu/%zu (expected reject)\n",
+           st_wrong.rms_rel, st_wrong.bad, (size_t)n_chk * N);
+
+    // 2. Dispatch the RIGHT kernel at C=2011, corrupt ONE value in the LAST row (2010): MUST FAIL!
+    dispatch_sync(ctx, right, 256, 128, &ka, right.karg_sz);
+    check_guard("planted_late_row_dense", Y, (size_t)C * N * 4, (size_t)32 * N * 4);
+    for (int r = 0; r < n_chk; r++) memcpy(Ygot + (size_t)r * N, Y + (size_t)rows[r] * N, (size_t)N * 4);
+    Ygot[(size_t)(n_chk - 1) * N + 0] += 2.0f;
+    ErrStats st_late = eval_err(Ygot, Yref, Yabs, (size_t)n_chk * N, 5e-3, 1e-3, 1e-3);
+    if (st_late.bad == 0) {
+        fprintf(stderr, "FAIL: planted late-row error at dense row 2010 unexpectedly PASSED!\n");
+        exit(1);
+    }
+    printf("PASS planted_late_row_dense_c2011_rejected      row=%d rms_rel=%.3e bad=%zu (expected reject)\n",
+           rows[n_chk - 1], st_late.rms_rel, st_late.bad);
+
     hsa_amd_memory_pool_free(X); hsa_amd_memory_pool_free(W); hsa_amd_memory_pool_free(Y);
-    free(Xf); free(Xd); free(Yref); free(Yabs); free(wr);
+    free(Xf); free(Xd_chk); free(Yref); free(Yabs); free(wr); free(Ygot);
 }
 
 int main(int argc, char **argv) {
@@ -724,47 +868,60 @@ int main(int argc, char **argv) {
     if (argc < 2) { fprintf(stderr, "Usage: %s <wave1a_gfx1151.hsaco>\n", argv[0]); return 2; }
     HsaCtx ctx;
     hsa_ctx_init(&ctx, argv[1]);
-    printf("=== WAVE 1A GFX1151 DIRECT-ROCr HSA PARITY (25 KERNELS + AMPLITUDE SWEEP + PLANTED MUTANT) ===\n");
+    printf("=== WAVE 1A GFX1151 DIRECT-ROCr HSA PARITY (25 KERNELS, C=2048 & C=2011, C=8192 MoE, OOB GUARDS, PLANTED MUTANTS) ===\n");
 
     int n_gdn[] = { 12288 }, n_qsa[] = { 8192, 512, 512 }, n_out[] = { 2048 }, n_shgu[] = { 512, 512 };
     int n_ba[] = { 64 }, n_hcdn[] = { 260 }, n_rtr[] = { 256 }, n_ple[] = { 8192, 2048 }, n_idx[] = { 512, 128 };
+    const int cs[2] = { 2048, 2011 };
 
-    // 1. Upstream Q4_0 FP16 WMMA c2048 (5 kernels)
-    test_dense(&ctx, "pf_gemm_h16o_gdn_in_c2048",   131, 2048, FMT_Q4_0, 1, n_gdn,  1, 0, 0, 1536, 1.0f, 5e-3, 1e-3);
-    test_dense(&ctx, "pf_gemm_h16_qsa_in_c2048",    131, 2048, FMT_Q4_0, 3, n_qsa,  0, 0, 0, 1152, 1.0f, 5e-3, 1e-3);
-    test_dense(&ctx, "pf_gemm_h16_out_c2048",       131, 4096, FMT_Q4_0, 1, n_out,  0, 0, 0, 256,  1.0f, 5e-3, 1e-3);
-    test_dense(&ctx, "pf_gemm_h16_shexp_gu_c2048",  131, 2048, FMT_Q4_0, 2, n_shgu, 0, 0, 1, 128,  1.0f, 1e-2, 5e-3);
-    test_dense(&ctx, "pf_gemm_h16a_shexp_dn_c2048", 131, 512,  FMT_Q4_0, 1, n_out,  0, 1, 0, 256,  1.0f, 5e-3, 1e-3);
+    // 1. Upstream Q4_0 FP16 WMMA c2048 (5 kernels, C=2048 & C=2011)
+    for (int ci = 0; ci < 2; ci++) {
+        int C = cs[ci];
+        test_dense(&ctx, "pf_gemm_h16o_gdn_in_c2048",   C, 2048, FMT_Q4_0, 1, n_gdn,  1, 0, 0, 1536, 1.0f, 5e-3, 1e-3);
+        test_dense(&ctx, "pf_gemm_h16_qsa_in_c2048",    C, 2048, FMT_Q4_0, 3, n_qsa,  0, 0, 0, 1152, 1.0f, 5e-3, 1e-3);
+        test_dense(&ctx, "pf_gemm_h16_out_c2048",       C, 4096, FMT_Q4_0, 1, n_out,  0, 0, 0, 256,  1.0f, 5e-3, 1e-3);
+        test_dense(&ctx, "pf_gemm_h16_shexp_gu_c2048",  C, 2048, FMT_Q4_0, 2, n_shgu, 0, 0, 1, 128,  1.0f, 1e-2, 5e-3);
+        test_dense(&ctx, "pf_gemm_h16a_shexp_dn_c2048", C, 512,  FMT_Q4_0, 1, n_out,  0, 1, 0, 256,  1.0f, 5e-3, 1e-3);
+    }
 
-    // 2. Native Q8_0 FP16 WMMA c2048 (5 kernels) + small (0.004) & large (32.0) amplitude checks!
-    test_dense(&ctx, "pf_gemm_h16o_gdn_in_q8_c2048",   131, 2048, FMT_Q8_0, 1, n_gdn,  1, 0, 0, 1536, 1.0f,   5e-3, 1e-3);
-    test_dense(&ctx, "pf_gemm_h16_qsa_in_q8_c2048",    131, 2048, FMT_Q8_0, 3, n_qsa,  0, 0, 0, 1152, 1.0f,   5e-3, 1e-3);
-    test_dense(&ctx, "pf_gemm_h16_out_q8_c2048",       131, 4096, FMT_Q8_0, 1, n_out,  0, 0, 0, 256,  1.0f,   5e-3, 1e-3);
-    test_dense(&ctx, "pf_gemm_h16_out_q8_c2048",       131, 4096, FMT_Q8_0, 1, n_out,  0, 0, 0, 256,  0.004f, 5e-2, 5e-3);
-    test_dense(&ctx, "pf_gemm_h16_out_q8_c2048",       131, 4096, FMT_Q8_0, 1, n_out,  0, 0, 0, 256,  32.0f,  5e-3, 1e-3);
-    test_dense(&ctx, "pf_gemm_h16_shexp_gu_q8_c2048",  131, 2048, FMT_Q8_0, 2, n_shgu, 0, 0, 1, 128,  1.0f,   1e-2, 5e-3);
-    test_dense(&ctx, "pf_gemm_h16a_shexp_dn_q8_c2048", 131, 512,  FMT_Q8_0, 1, n_out,  0, 1, 0, 256,  1.0f,   5e-3, 1e-3);
+    // 2. Native Q8_0 FP16 WMMA c2048 (5 kernels, C=2048 & C=2011) + small (0.004) & large (32.0) amplitudes
+    for (int ci = 0; ci < 2; ci++) {
+        int C = cs[ci];
+        test_dense(&ctx, "pf_gemm_h16o_gdn_in_q8_c2048",   C, 2048, FMT_Q8_0, 1, n_gdn,  1, 0, 0, 1536, 1.0f, 5e-3, 1e-3);
+        test_dense(&ctx, "pf_gemm_h16_qsa_in_q8_c2048",    C, 2048, FMT_Q8_0, 3, n_qsa,  0, 0, 0, 1152, 1.0f, 5e-3, 1e-3);
+        test_dense(&ctx, "pf_gemm_h16_out_q8_c2048",       C, 4096, FMT_Q8_0, 1, n_out,  0, 0, 0, 256,  1.0f, 5e-3, 1e-3);
+        test_dense(&ctx, "pf_gemm_h16_shexp_gu_q8_c2048",  C, 2048, FMT_Q8_0, 2, n_shgu, 0, 0, 1, 128,  1.0f, 1e-2, 5e-3);
+        test_dense(&ctx, "pf_gemm_h16a_shexp_dn_q8_c2048", C, 512,  FMT_Q8_0, 1, n_out,  0, 1, 0, 256,  1.0f, 5e-3, 1e-3);
+    }
+    test_dense(&ctx, "pf_gemm_h16_out_q8_c2048", 2011, 4096, FMT_Q8_0, 1, n_out, 0, 0, 0, 256, 0.004f, 5e-2, 5e-3);
+    test_dense(&ctx, "pf_gemm_h16_out_q8_c2048", 2011, 4096, FMT_Q8_0, 1, n_out, 0, 0, 0, 256, 32.0f,  5e-3, 1e-3);
 
-    // 3. Q8_0 ba / hc_dn / hc_upmix c2048 (3 kernels)
-    test_dense(&ctx, "pf_gemm_ba_c2048",    131, 2048, FMT_Q8_0, 1, n_ba,   0, 0, 0, 32,  1.0f, 1e-5, 1e-5);
-    test_dense(&ctx, "pf_gemm_hc_dn_c2048", 131, 8192, FMT_Q8_0, 1, n_hcdn, 0, 0, 0, 640, 1.0f, 1e-5, 1e-5);
-    test_hc_upmix(&ctx, 131);
+    // 3. Q8_0 ba / hc_dn / hc_upmix c2048 (3 kernels, C=2048 & C=2011)
+    for (int ci = 0; ci < 2; ci++) {
+        int C = cs[ci];
+        test_dense(&ctx, "pf_gemm_ba_c2048",    C, 2048, FMT_Q8_0, 1, n_ba,   0, 0, 0, 32,  1.0f, 1e-5, 1e-5);
+        test_dense(&ctx, "pf_gemm_hc_dn_c2048", C, 8192, FMT_Q8_0, 1, n_hcdn, 0, 0, 0, 640, 1.0f, 1e-5, 1e-5);
+        test_hc_upmix(&ctx, C);
+    }
 
-    // 4. BF16 vs INT8 WMMA c2048 side-by-side on identical inputs (6 kernels)
-    test_bf16_vs_i8_pair(&ctx, "pf_gemm_bf16_router_c2048",  "pf_gemm_i8_router_c2048",  64, 1, n_rtr, 256);
-    test_bf16_vs_i8_pair(&ctx, "pf_gemm_bf16_ple_c2048",     "pf_gemm_i8_ple_c2048",     64, 2, n_ple, 10240);
-    test_bf16_vs_i8_pair(&ctx, "pf_gemm_bf16_indexer_c2048", "pf_gemm_i8_indexer_c2048", 64, 2, n_idx, 640);
+    // 4. BF16 vs INT8 WMMA c2048 side-by-side on identical inputs (6 kernels, C=2048 & C=2011)
+    for (int ci = 0; ci < 2; ci++) {
+        int C = cs[ci];
+        test_bf16_vs_i8_pair(&ctx, "pf_gemm_bf16_router_c2048",  "pf_gemm_i8_router_c2048",  C, 1, n_rtr, 256);
+        test_bf16_vs_i8_pair(&ctx, "pf_gemm_bf16_ple_c2048",     "pf_gemm_i8_ple_c2048",     C, 2, n_ple, 10240);
+        test_bf16_vs_i8_pair(&ctx, "pf_gemm_bf16_indexer_c2048", "pf_gemm_i8_indexer_c2048", C, 2, n_idx, 640);
+    }
 
-    // 5. MoE FP16 WMMA c2048 + combine_h (6 kernels, incl. C=8192)
+    // 5. MoE FP16 WMMA c2048 + combine_h (6 kernels, C=19 and C=8192 with spread tokens incl. 0 & 8191)
     test_moe_h16(&ctx, "pf_gemm_moe_hgu_iq4xs_c2048", FMT_IQ4_XS, "pf_gemm_moe_hdn_q5k_y16_c2048", FMT_Q5_K, 19);
     test_moe_h16(&ctx, "pf_gemm_moe_hgu_q4k_c2048",   FMT_Q4_K,   "pf_gemm_moe_hdn_q6k_y16_c2048", FMT_Q6_K, 19);
     test_moe_h16(&ctx, "pf_gemm_moe_hgu_q5k_c2048",   FMT_Q5_K,   "pf_gemm_moe_hdn_q5k_y16_c2048", FMT_Q5_K, 19);
     test_moe_h16(&ctx, "pf_gemm_moe_hgu_q4k_c2048",   FMT_Q4_K,   "pf_gemm_moe_hdn_q5k_y16_c2048", FMT_Q5_K, 8192);
 
-    // 6. Mandatory planted wrong-kernel negative check
-    test_planted_wrong_kernel(&ctx);
+    // 6. Mandatory planted negative checks (wrong kernel + late-row single-element tamper)
+    test_planted_mutants(&ctx);
 
-    printf("ALL 25 WAVE 1A GFX1151 KERNELS + AMPLITUDE SWEEP + PLANTED MUTANT PASSED!\n");
+    printf("ALL 25 WAVE 1A GFX1151 KERNELS (C=2048/2011, C=8192 MoE, OOB GUARDS, PLANTED MUTANTS) PASSED!\n");
     hsa_shut_down();
     return 0;
 }

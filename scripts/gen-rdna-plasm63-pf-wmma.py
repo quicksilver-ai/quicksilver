@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: Apache-2.0 AND MIT
+# Copyright 2026 Quicksilver Contributors (Apache-2.0)
+# Contains code adapted from ROCm/plasm (`arch/gfx1151/engines/qwen4ctx/pf_gemm/gen/pfgen.py`,
+# `build_dense16`), Copyright (C) 2026 Advanced Micro Devices, Inc. (MIT License).
 """Reproducibly generate or verify all 28 Wave 1A ROCm/plasm 63fd4bb prefill GEMM & MoE `.s` files.
 
 Covers:
-  - 17 upstream `gfx1151` `c2048` / unchunked kernels from `ROCm/plasm` `63fd4bb` `pfgen.py`
+  - 14 upstream `gfx1151` `c2048` / unchunked kernels from `ROCm/plasm` `63fd4bb` `pfgen.py`
     (with the 4 documented `GFX1151_SPEC` precise-FP `.amdhsa_*` lines inserted before `.end_amdhsa_kernel`).
   - 5 native `Q8_0` FP16 WMMA `gfx1151` `c2048` kernels (`pf_gemm_h16o_gdn_in_q8_c2048`,
     `pf_gemm_h16_qsa_in_q8_c2048`, `pf_gemm_h16_out_q8_c2048`, `pf_gemm_h16_shexp_gu_q8_c2048`,
