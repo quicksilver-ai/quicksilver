@@ -205,6 +205,40 @@ def pinned_weight_stays(p: Project) -> None:
     assert (p.dir / ".quickpack/weights/w/data").exists(), "rollback did not go to the pinned version"
 
 
+def offline_weight_matches_patch(p: Project) -> None:
+    p.depend("a")
+    p.depend("w", kind="weights")
+    unpatched = p.deps["weights"]["w"]
+    p.deps["weights"]["w"] = unpatched + "    patches: [fix.patch]\n"
+    p.write()
+
+    def patch(value: str) -> None:
+        (p.dir / "fix.patch").write_text(f"--- a/data\n+++ b/data\n@@ -1,1 +1,1 @@\n-v1\n+{value}\n")
+
+    def refused(what: str, *texts: str) -> None:
+        r = p.run("install", "--weight", "w", "--offline")
+        assert r.returncode != 0, f"offline install accepts {what}"
+        for text in texts:
+            assert text in r.stderr, f"{what}: {r.stderr.strip()[-300:]}"
+        assert lock.read_bytes() == before and not data.exists(), f"{what}: the project changed"
+
+    patch("first")
+    p.ok("install")
+    p.ok("install", "--weight", "w")
+    lock, data = p.dir / "quickpack.lock", p.dir / ".quickpack/weights/w/data"
+    before = lock.read_bytes()
+    p.ok("clean")
+    p.ok("install", "--weight", "w", "--offline")
+    assert data.read_text() == "first\n" and lock.read_bytes() == before, "offline install changed the lock"
+
+    p.ok("clean")
+    patch("second")
+    refused("a changed patch", "PatchDrift", "fix.patch")
+    p.deps["weights"]["w"] = unpatched
+    p.write()
+    refused("a patch that is no longer declared", "ResolutionDrift")
+
+
 def user_update_keeps_builds(p: Project) -> None:
     p.ok("add", "-g", "--no-install", f"path:{p.package('a')}", "--build", BUILD)
     p.ok("approve", "-g", "pkg-a")
@@ -313,6 +347,7 @@ CASES = (
     rollback_past_damaged_files,
     missing_older_version,
     pinned_weight_stays,
+    offline_weight_matches_patch,
     user_update_keeps_builds,
     names_do_not_share_builds,
     remove_beside_unbuilt,

@@ -68,6 +68,7 @@ QS_KERNEL qs_fusion_gdn_norm_gate_q8_f32(
     }
 
     const float inv_rms = qs_rsqrt_precise(smem[0] * (1.0f / 128.0f) + p.eps);
+    QS_BARRIER_TG();
     const qs_u64 q8_head_base = (qs_u64)tok * (qs_u64)p.out_q8_row_stride_bytes + (qs_u64)hv * 4u * (qs_u64)QS_BLOCK_BYTES_Q8_1_F32;
 
     for (qs_u32 c = 0u; c < 4u; ++c) {
@@ -85,6 +86,7 @@ QS_KERNEL qs_fusion_gdn_norm_gate_q8_f32(
         }
         const QsQ8_1F32Scale sc = qs_q8_1_f32_compute_scale(smem[0]);
         const qs_i8 q_i = qs_round_rne_clamp_i8(xf * sc.inv);
+        QS_BARRIER_TG();
 
         smem[lane] = (float)((int)q_i);
         QS_BARRIER_TG();
@@ -263,6 +265,7 @@ QS_KERNEL qs_fusion_hc_comb_norm_q8_f32(
     }
 
     const float inv_rms = qs_rsqrt_precise(s_red[0] * (1.0f / 2048.0f) + p.eps);
+    QS_BARRIER_TG();
     const qs_u64 q8_stream_base = (qs_u64)tgid * 64u * (qs_u64)QS_BLOCK_BYTES_Q8_1_F32;
 
     const qs_u32 sub_id = tid >> 5u;
@@ -286,6 +289,7 @@ QS_KERNEL qs_fusion_hc_comb_norm_q8_f32(
         }
         const QsQ8_1F32Scale sc = qs_q8_1_f32_compute_scale(s_red[sub_base]);
         const qs_i8 q_i = qs_round_rne_clamp_i8(xf * sc.inv);
+        QS_BARRIER_TG();
 
         s_red[tid] = (float)((int)q_i);
         QS_BARRIER_TG();

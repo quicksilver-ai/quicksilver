@@ -169,7 +169,7 @@ pub const rows = [_]Row{
                 .remover = "qpk-spawn-helper",
             },
             .{
-                .site = .{ .path = "packages/quickpack/src/declaration.zig", .decl = "test:declaration: round-trip property across endpoint x device x recipes with stale env" },
+                .site = .{ .path = "packages/quickpack/src/tests.zig", .decl = "test:declaration: round-trip property across endpoint x device x recipes with stale env" },
                 .name = "Environ",
                 .count = 1,
                 .reason = "test constructs child Environ.Map fixture for exportTo round-trip verification",

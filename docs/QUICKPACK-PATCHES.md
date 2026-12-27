@@ -27,6 +27,10 @@ For a change that must fail when the original lines change, write a unified diff
 
 The patch file must be a regular file inside the project, at most 16 MiB (`MAX_PATCH_BYTES` in `patchsrc.zig`). Before qpk applies a patch or replacement file, it scans the file and blocks it on a HIGH finding.
 
+## Packages that come with their repository folders
+
+Some releases carry a package together with folders beside it ([source archive layout](QUICKPACK-DESIGN.md)). The installed package then has the folders of the repository, for example `.quickpack/libs/demo/packages/demo/src/value.txt`. The path in a patch starts at the root of the repository: `packages/demo/src/value.txt`, not `src/value.txt`. So a patch can also change the folders beside the package. An `adapter:` of your own is different: it works on the package folder.
+
 ## Unified diff format
 
 qpk accepts strict `git apply -p1` input. Generate patches with this command:

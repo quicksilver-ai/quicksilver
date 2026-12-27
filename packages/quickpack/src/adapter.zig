@@ -1358,27 +1358,6 @@ fn wrapBuildSpecForSubdirAlloc(a: Allocator, subdir: []const u8, bs: *const mani
     };
 }
 
-/// `Manifest.serialize` plus `package.kind` and `package.header`. `serialize` itself must not write
-/// them: the lock fingerprint hashes its output, so every existing lock would drift.
-fn serializeWithKindAndHeaderAlloc(a: Allocator, m: *const manifest.Manifest) ![]u8 {
-    const base = try m.serialize(a);
-    defer a.free(base);
-    const head = "schema: 1\npackage:\n";
-    if (!std.mem.startsWith(u8, base, head)) return error.InvalidAdapter;
-    var aw: std.Io.Writer.Allocating = .init(a);
-    errdefer aw.deinit();
-    const w = &aw.writer;
-    try w.writeAll(head);
-    if (m.package_kind) |pk| try w.print("  kind: {s}\n", .{@tagName(pk)});
-    if (m.package_header) |ph| {
-        try w.writeAll("  header: ");
-        try qsyaml.writeScalar(w, ph);
-        try w.writeByte('\n');
-    }
-    try w.writeAll(base[head.len..]);
-    return aw.toOwnedSlice();
-}
-
 /// The manifest of the package in the closure that satisfies `dep`, or null. `dep` must ask for the
 /// repository of `origin`, for a build only, and for nothing else than a version.
 fn buildNeighbour(
@@ -1578,7 +1557,7 @@ pub fn synthesizeFromMonorepoClosure(
     // Paths under `security.waive:` already start at the root of the closure, as a package in a
     // subfolder of its repository writes them for `qpk publish`.
 
-    const yaml_out = try serializeWithKindAndHeaderAlloc(allocator, &sub_m);
+    const yaml_out = try sub_m.serialize(allocator);
     errdefer allocator.free(yaml_out);
 
     return .{

@@ -304,6 +304,7 @@ pub const cleanNonToolTextAlloc = qt.cleanNonToolTextAlloc;
 pub const freeParsedToolCalls = qt.freeParsedToolCalls;
 pub const parseToolCallsFromContentAlloc = qt.parseToolCallsFromContentAlloc;
 pub const visibleToolPreamble = qt.visibleToolPreamble;
+pub const unsentContent = qt.unsentContent;
 pub const streamShouldBufferForTools = qt.streamShouldBufferForTools;
 pub const toolCallFinishReason = qt.toolCallFinishReason;
 pub const shouldParseToolCalls = qt.shouldParseToolCalls;

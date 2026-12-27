@@ -516,6 +516,10 @@ fn checkMetalFpContractPolicy(
         \\    const qs_u32 i = QS_GRID1_X();
         \\    out[i] = qs_simd_min_nan_f32(x[i]);
         \\}
+        \\QS_KERNEL qs_zo_nf_int8_scale(QS_BUF_IN(float, x, 0), QS_BUF_IN(float, y, 1), QS_BUF_OUT(float, out, 2) QS_METAL_GRID1_ATTRS) {
+        \\    const qs_u32 i = QS_GRID1_X();
+        \\    out[i] = qs_floor_scale_f32(qs_simd_absmax_f32(qs_absmax_bits_f32(qs_abs_bits_f32(x[i]), y[i])), 1e-20f);
+        \\}
         \\QS_KERNEL qs_zo_nf_det2_poison(QS_BUF_OUT(qs_u32, ovf, 0) QS_METAL_GRID1_ATTRS) {
         \\    if (QS_GRID1_X() == 0u) qs_det2_mark_poison(ovf);
         \\}
@@ -720,6 +724,18 @@ fn verifyNonfiniteAirIr(ir_full: []const u8, label: []const u8, is_safe_math: bo
             }
             return error.NonfiniteHeaderLostBitGuard;
         }
+    }
+    // The int8 scale has no test of its own for NaN: its maxima must be uint ones, one for the second value and one
+    // for the floor, and nothing may compare floats.
+    const scale_ir = try findFnBodySlice(ir_full, "qs_zo_nf_int8_scale");
+    if (countSubstring(scale_ir, "@air.max.u.i32(") != 2 or
+        countSubstring(scale_ir, "@air.simd_max.u.i32(") != 1 or
+        std.mem.indexOf(u8, scale_ir, "fcmp ") != null)
+    {
+        if (!builtin.is_test) {
+            std.debug.print("[zero-overhead] FAIL (metal4-nonfinite-{s}): qs_zo_nf_int8_scale needs 2 uint max, 1 uint simd_max and no fcmp:\n{s}\n", .{ label, scale_ir });
+        }
+        return error.NonfiniteHeaderLostBitGuard;
     }
 }
 
@@ -1296,6 +1312,12 @@ test "zero-overhead: verifyNonfiniteAirIr catches alloca, fast_fmax folding, and
         \\  %c = call i1 @air.simd_any(i1 false)
         \\  ret void
         \\}
+        \\define void @qs_zo_nf_int8_scale() {
+        \\  %m = call i32 @air.max.u.i32(i32 1, i32 2)
+        \\  %s = call i32 @air.simd_max.u.i32(i32 %m)
+        \\  %f = call i32 @air.max.u.i32(i32 %s, i32 507307272)
+        \\  ret void
+        \\}
         \\
     ;
     try verifyNonfiniteAirIr(valid_ir, "unit-valid-safe", true);
@@ -1320,6 +1342,17 @@ test "zero-overhead: verifyNonfiniteAirIr catches alloca, fast_fmax folding, and
     const no_simd_any_ir = try std.mem.replaceOwned(u8, a, valid_ir, "%c = call i1 @air.simd_any(i1 false)", "%x = add i32 0, 1");
     defer a.free(no_simd_any_ir);
     try std.testing.expectError(error.NonfiniteHeaderLostBitGuard, verifyNonfiniteAirIr(no_simd_any_ir, "unit-no-simd-any", true));
+
+    // Mutant 5: the int8 scale with a float simd max, a float compare for the floor, or one max too many fails closed.
+    for ([_][2][]const u8{
+        .{ "@air.simd_max.u.i32(i32 %m)", "@air.simd_max.f32(float %m)" },
+        .{ "%f = call i32 @air.max.u.i32(i32 %s, i32 507307272)", "%f = fcmp ogt float %s, 0.0" },
+        .{ "%m = call i32 @air.max.u.i32(i32 1, i32 2)", "%z = call i32 @air.max.u.i32(i32 0, i32 1)\n  %m = call i32 @air.max.u.i32(i32 %z, i32 2)" },
+    }) |edit| {
+        const bad_ir = try std.mem.replaceOwned(u8, a, valid_ir, edit[0], edit[1]);
+        defer a.free(bad_ir);
+        try std.testing.expectError(error.NonfiniteHeaderLostBitGuard, verifyNonfiniteAirIr(bad_ir, "unit-int8-scale", true));
+    }
 
     // Safe-math float select form in qs_zo_nf_relu (`fcmp ole` / `fcmp ugt` with NO fast-math flags):
     //   - Accepted in safe math (`is_safe_math = true`).
