@@ -10,6 +10,8 @@ Do not use it for the variables of your own program. The table is fixed when qse
 
 ## Install with qpk
 
+First [install `qpk`](../quickpack/README.md#install).
+
 Run this in a [`qpk` project](../quickpack/README.md#example):
 
 ```sh

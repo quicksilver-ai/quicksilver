@@ -99,10 +99,18 @@ git -C "$source_repo" add -A
 git -C "$source_repo" -c user.email=test@example.invalid -c user.name=fixture commit -q --no-gpg-sign -m later
 later=$(git -C "$source_repo" rev-parse HEAD)
 use_machine three
-sed "s/$commit/$later/" "$work/one/app/quickpack.yaml" > quickpack.yaml
+# The user adds the path "docs" to files:.
+awk -v from="$commit" -v to="$later" '{ sub(from, to); print } /THIRD-PARTY-MLX.txt/ { sub(/THIRD-PARTY-MLX.txt/, "docs"); print }' \
+  "$work/one/app/quickpack.yaml" > quickpack.yaml
 grep -q "$later" quickpack.yaml
 grep -q 'THIRD-PARTY-MLX.txt' quickpack.yaml
-"$qpk" lock
+grep -q '^ *- .*docs' quickpack.yaml
+"$qpk" lock 2>&1 | tee log
+grep -q "'docs' under files: is not installed" log
+if grep -q "'THIRD-PARTY-MLX.txt' under files:" log; then
+  echo "FAIL: qpk names a path that the user did not add" >&2
+  exit 1
+fi
 "$qpk" install --no-build
 [ -f "$tree/packages/qslifecycle/build.zig" ] || { echo "FAIL: the list of the new commit was not used" >&2; exit 1; }
 "$qpk" verify

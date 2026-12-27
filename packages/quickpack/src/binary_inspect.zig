@@ -17,7 +17,7 @@ const qsgate = @import("qsgate");
 
 const Allocator = std.mem.Allocator;
 
-// fsopen's `macho.zig` owns the Mach-O and Fat header reader.
+// fsopen's `qs_macho.zig` owns the Mach-O and Fat header reader.
 const macho = fsopen.macho;
 pub const MH_MAGIC_64 = macho.MH_MAGIC_64;
 pub const MH_CIGAM_64 = macho.MH_CIGAM_64;
@@ -127,6 +127,93 @@ pub const Error = error{
 // =============================================================================
 // Shared Mach-O / Fat / ELF walkers (used by inspect.zig, scanner.zig, Gate 3)
 // =============================================================================
+
+const AR_MAGIC = "!<arch>\n";
+const WASM_MAGIC = "\x00asm";
+/// Start of a file that is a shell script and a Windows program at once (Actually Portable Executable).
+const APE_MAGIC = "MZqFpD=";
+/// A Java class file also starts with `FAT_MAGIC`. Its version stands where a universal file has the
+/// number of entries, and the first version was 45.
+const JAVA_FIRST_MAJOR: u32 = 45;
+/// Entries of a universal file that fit in one 16 KiB page. macOS refuses to run a file with more.
+const MAX_FAT_ENTRIES_CHECKED: usize = (16 * 1024 - 8) / 20;
+
+/// Names the kind of native program or library that `src` holds; null for any other file.
+/// `MZ` and `FAT_MAGIC` also start other files, so for these two the rest of the header decides.
+pub fn nativeBinaryKind(src: Source) Error!?[]const u8 {
+    var buf: [64]u8 = undefined;
+    const head = buf[0..@intCast(@min(buf.len, src.len()))];
+    try src.readExact(0, head);
+
+    if (std.mem.startsWith(u8, head, AR_MAGIC)) return "ar static archive";
+    if (std.mem.startsWith(u8, head, ELF_MAGIC)) return "ELF binary";
+    if (std.mem.startsWith(u8, head, WASM_MAGIC)) return "WebAssembly binary";
+    if (std.mem.startsWith(u8, head, APE_MAGIC) or try isMzProgram(src, head)) return "PE/MZ binary";
+    if (head.len < 4) return null;
+    return switch (std.mem.readInt(u32, head[0..4], .big)) {
+        MH_MAGIC_32, MH_CIGAM_32, MH_MAGIC_64, MH_CIGAM_64 => "Mach-O binary",
+        FAT_MAGIC_64, @byteSwap(FAT_MAGIC), @byteSwap(FAT_MAGIC_64) => "Mach-O binary",
+        FAT_MAGIC => if (try isUniversal(src, head)) "Mach-O binary" else null,
+        else => null,
+    };
+}
+
+/// The four bytes at `offset`; null when they are not all inside the file.
+fn fourBytesAt(src: Source, offset: u64) Error!?[4]u8 {
+    if (offset + 4 > src.len()) return null;
+    var b: [4]u8 = undefined;
+    try src.readExact(offset, &b);
+    return b;
+}
+
+/// A program for DOS, Windows or OS/2. All start with `MZ`; the newer ones have at 0x3C the offset of
+/// a second header.
+fn isMzProgram(src: Source, head: []const u8) Error!bool {
+    if (!std.mem.startsWith(u8, head, "MZ")) return false;
+    if (isDosProgram(head, src.len())) return true;
+    if (head.len < 64) return false;
+    const signature = try fourBytesAt(src, std.mem.readInt(u32, head[0x3C..0x40], .little)) orelse return false;
+    if (std.mem.eql(u8, &signature, "PE\x00\x00")) return true;
+    for ([_][]const u8{ "NE", "LE", "LX" }) |s| {
+        if (std.mem.startsWith(u8, &signature, s)) return true;
+    }
+    return false;
+}
+
+/// True when the sizes in a DOS header agree with each other and with the size of the file.
+fn isDosProgram(head: []const u8, file_size: u64) bool {
+    if (head.len < 28) return false;
+    const last_page_bytes = std.mem.readInt(u16, head[0x02..0x04], .little);
+    const pages: u32 = std.mem.readInt(u16, head[0x04..0x06], .little);
+    const relocations: u32 = std.mem.readInt(u16, head[0x06..0x08], .little);
+    const header_size = 16 * @as(u32, std.mem.readInt(u16, head[0x08..0x0A], .little));
+    const relocation_table: u32 = std.mem.readInt(u16, head[0x18..0x1A], .little);
+    if (last_page_bytes >= 512 or pages == 0) return false;
+    // The last page counts in full when its number of bytes is 0.
+    const image_size = pages * 512 - if (last_page_bytes == 0) 0 else 512 - @as(u32, last_page_bytes);
+    if (image_size > file_size or header_size < 32 or header_size > image_size) return false;
+    return relocations == 0 or relocation_table + relocations * 4 <= header_size;
+}
+
+/// Tells a universal file from a class file. With 45 or more entries, one of them has to lead to a
+/// Mach-O file or an ar archive. The size of an entry is not checked: a wrong one hides nothing.
+fn isUniversal(src: Source, head: []const u8) Error!bool {
+    const fat = parseFatHeader(head) orelse return false;
+    if (fat.nfat < JAVA_FIRST_MAJOR) return true;
+    var table: [MAX_FAT_ENTRIES_CHECKED * 20]u8 = undefined;
+    const count: usize = @intCast(@min(fat.nfat, MAX_FAT_ENTRIES_CHECKED, (src.len() - 8) / 20));
+    const entries = table[0 .. count * 20];
+    try src.readExact(8, entries);
+    for (0..count) |i| {
+        const entry = decodeFatSliceAt(entries, false, i, std.math.maxInt(u64)) orelse return true;
+        const start = try fourBytesAt(src, entry.offset) orelse continue;
+        switch (std.mem.readInt(u32, &start, .big)) {
+            MH_MAGIC_32, MH_CIGAM_32, MH_MAGIC_64, MH_CIGAM_64 => return true,
+            else => if (std.mem.eql(u8, &start, AR_MAGIC[0..4])) return true,
+        }
+    }
+    return false;
+}
 
 /// Checks thin Mach-O 32/64 header magic and `filetype == MH_DYLIB`.
 pub fn isThinMachoDylib(hdr: []const u8) bool {
@@ -837,6 +924,34 @@ pub const TestBuilders = struct {
         return inspectBinaryFile(a, dir_fd, name, policy);
     }
 };
+
+test "binary_inspect: nativeBinaryKind returns the error of a header that it cannot read (#1956)" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var mz: [64]u8 = @splat(0);
+    mz[0..2].* = "MZ".*;
+    std.mem.writeInt(u32, mz[0x3C..0x40], 80, .little);
+    var fat: [8 + 45 * 20]u8 = @splat(0);
+    std.mem.writeInt(u32, fat[0..4], FAT_MAGIC, .big);
+    std.mem.writeInt(u32, fat[4..8], 45, .big);
+    var fat_entry = fat;
+    std.mem.writeInt(u32, fat_entry[8 + 8 ..][0..4], fat.len, .big);
+    // Each file is shorter than its size says, so the read after the last byte fails.
+    const Row = struct { data: []const u8, size: u64 };
+    for ([_]Row{
+        .{ .data = "MZ", .size = 64 },
+        .{ .data = &mz, .size = 200 },
+        .{ .data = fat[0..100], .size = fat.len },
+        .{ .data = &fat_entry, .size = fat.len + 4 },
+    }) |r| {
+        try tmp.dir.writeFile(io, .{ .sub_path = "f", .data = r.data });
+        const f = try tmp.dir.openFile(io, "f", .{});
+        defer f.close(io);
+        try std.testing.expectError(error.IoFailed, nativeBinaryKind(.{ .fd = .{ .fd = f.handle, .size = r.size } }));
+        try std.testing.expect(try nativeBinaryKind(.{ .bytes = r.data }) == null);
+    }
+}
 
 test "binary_inspect: parseVersion and compareVersion numeric dotted tuples" {
     const v15 = parseVersion("15.0").?;

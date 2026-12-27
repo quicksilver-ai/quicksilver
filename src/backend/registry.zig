@@ -1536,20 +1536,35 @@ fn lessThanBackendName(_: void, a: []u8, b: []u8) bool {
     return std.mem.order(u8, a, b) == .lt;
 }
 
+fn recordScanFailure(dir_path: []const u8, err: fsopen.Error) void {
+    std.log.warn("backend discovery cannot read the folder '{s}': {t}", .{ dir_path, err });
+    recordLoadFailure(null, dir_path, if (err == error.OutOfMemory) Error.OutOfMemory else Error.PluginLoadFailed);
+}
+
 fn scanBackendDir(dir_path: []const u8, is_store: bool) usize {
     const lib_target = hal.catalog.sharedLibTargetForOs(hal.catalog.osNameFromTag(builtin.os.tag)) orelse return 0;
     const suffix = lib_target.suffix;
     const allocator = std.heap.c_allocator;
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
-    if (dir_path.len >= path_buf.len) return 0;
+    // A missing folder is normal. Any other problem can hide a plugin, so it is a failure.
+    if (dir_path.len >= path_buf.len) {
+        recordLoadFailure(null, dir_path, Error.PluginLoadFailed);
+        return 0;
+    }
 
     var dir = (if (is_store)
         fsopen.openDir(allocator, fsopen.CWD, dir_path, .{ .source = .project, .max_bytes = 0 })
     else
-        fsopen.openDir(allocator, fsopen.CWD, dir_path, .{ .source = .typed, .max_bytes = 0 })) catch return 0;
+        fsopen.openDir(allocator, fsopen.CWD, dir_path, .{ .source = .typed, .max_bytes = 0 })) catch |err| {
+        if (err != fsopen.Error.NotFound) recordScanFailure(dir_path, err);
+        return 0;
+    };
     defer dir.close();
 
-    var it = fsopen.iterate(allocator, dir.fd) catch return 0;
+    var it = fsopen.iterate(allocator, dir.fd) catch |err| {
+        recordScanFailure(dir_path, err);
+        return 0;
+    };
     defer it.deinit();
 
     var names: std.ArrayListUnmanaged([]u8) = .empty;
@@ -1558,16 +1573,23 @@ fn scanBackendDir(dir_path: []const u8, is_store: bool) usize {
         names.deinit(allocator);
     }
 
-    while (it.next() catch null) |ent| {
+    // After an error, the plugins found so far are still loaded.
+    while (it.next() catch |err| blk: {
+        recordScanFailure(dir_path, err);
+        break :blk null;
+    }) |ent| {
         if (!isBackendLibFilename(ent.name, suffix)) continue;
-        if (dir_path.len + 1 + ent.name.len >= path_buf.len) continue;
-        const dup = allocator.dupe(u8, ent.name) catch {
-            std.log.warn("backend discovery out of memory while scanning '{s}'", .{dir_path});
+        if (dir_path.len + 1 + ent.name.len >= path_buf.len) {
+            recordLoadFailure(null, dir_path, Error.PluginLoadFailed);
+            continue;
+        }
+        const dup = allocator.dupe(u8, ent.name) catch |err| {
+            recordScanFailure(dir_path, err);
             break;
         };
-        names.append(allocator, dup) catch {
+        names.append(allocator, dup) catch |err| {
             allocator.free(dup);
-            std.log.warn("backend discovery out of memory while scanning '{s}'", .{dir_path});
+            recordScanFailure(dir_path, err);
             break;
         };
     }

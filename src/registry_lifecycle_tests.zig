@@ -1388,6 +1388,40 @@ test "fsopen (C07, C08): loadBackendPlugin and scanBackendDir refuse bare/@ name
     try std.testing.expect(!wctx.rescued.load(.acquire));
 }
 
+test "backend discovery: a plugin folder that cannot be read is a failure, a missing one is not" {
+    const allocator = std.testing.allocator;
+    const reg = qs.BackendRegistry;
+    reg.clearDiscoveryFailuresForTest();
+    defer reg.clearDiscoveryFailuresForTest();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, "locked");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "file", .data = "" });
+    const root = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer allocator.free(root);
+
+    const missing = try std.fmt.allocPrint(allocator, "{s}/missing", .{root});
+    defer allocator.free(missing);
+    try std.testing.expectEqual(@as(usize, 0), reg.scanBackendDirForTest(missing));
+    try std.testing.expectEqual(@as(usize, 0), reg.discoveryFailureCount());
+
+    const file = try std.fmt.allocPrint(allocator, "{s}/file", .{root});
+    defer allocator.free(file);
+    try std.testing.expectEqual(@as(usize, 0), reg.scanBackendDirForTest(file));
+    try std.testing.expectEqual(@as(usize, 1), reg.discoveryFailureCount());
+    try std.testing.expect(std.mem.indexOf(u8, reg.lastDiscoveryError(), file) != null);
+
+    if (std.c.geteuid() == 0) return; // Root can read every folder.
+    const locked = try std.fmt.allocPrintSentinel(allocator, "{s}/locked", .{root}, 0);
+    defer allocator.free(locked);
+    try std.testing.expectEqual(@as(c_int, 0), std.c.chmod(locked.ptr, 0));
+    defer _ = std.c.chmod(locked.ptr, 0o755);
+    try std.testing.expectEqual(@as(usize, 0), reg.scanBackendDirForTest(locked));
+    try std.testing.expectEqual(@as(usize, 2), reg.discoveryFailureCount());
+    try std.testing.expect(std.mem.indexOf(u8, reg.lastDiscoveryError(), locked) != null);
+}
+
 test "PG-V3 (#531): Metal plugins load under versioned ABI-4; incomplete/bad-ABI/bad-size Metal plugins fail loudly with PluginAbiMismatch; CUDA unaffected" {
     const Probe = struct {
         fn expectImageRemainsMapped(path: [:0]const u8) !void {

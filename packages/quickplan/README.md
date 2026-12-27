@@ -10,6 +10,8 @@ quickplan allocates nothing, and it does not look at the device. It does not dec
 
 ## Install with qpk
 
+First [install `qpk`](../quickpack/README.md#install).
+
 Run this in a [`qpk` project](../quickpack/README.md#example):
 
 ```sh

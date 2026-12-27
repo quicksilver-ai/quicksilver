@@ -10,6 +10,8 @@ Do not use it outside tests: it needs `std.testing.allocator`. It does not simul
 
 ## Install with qpk
 
+First [install `qpk`](../quickpack/README.md#install).
+
 Run this in a [`qpk` project](../quickpack/README.md#example):
 
 ```sh

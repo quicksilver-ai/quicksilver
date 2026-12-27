@@ -6,7 +6,7 @@ A model with a *mixture of experts* (MoE) has many small networks, the experts, 
 
 ## When to use it
 
-Use it to study or to test the kernels. The runtime of Quicksilver cannot run them. Only the six `63fd4bb` prefill kernels have a recorded run on AMD hardware, on a Strix Halo (`scripts/run-rdna-plasm63-hsa-parity.sh`).
+Use it to study or to test the kernels. The runtime of Quicksilver cannot run them. Only the eight `63fd4bb` prefill kernels have a recorded run on AMD hardware, on a Strix Halo (`scripts/run-rdna-plasm63-hsa-parity.sh`).
 
 The group has no public Zig module. Only its own tests import it.
 
@@ -16,19 +16,21 @@ The group has no public Zig module. Only its own tests import it.
 
 ## Kernels
 
-Each of the 15 older kernels (`c512` prefill, `pf_gemm_moe_combine` and decode) has two source files: one in [kernels/gfx1151/](kernels/gfx1151/) for `gfx1151` (Strix Halo), and one in [kernels/gfx1201/](kernels/gfx1201/) for `gfx1201` (RDNA 4). The six `63fd4bb` prefill kernels have only a `gfx1151` file.
+Each of the 15 older kernels (`c512` prefill, `pf_gemm_moe_combine` and decode) has two source files: one in [kernels/gfx1151/](kernels/gfx1151/) for `gfx1151` (Strix Halo), and one in [kernels/gfx1201/](kernels/gfx1201/) for `gfx1201` (RDNA 4). The eight `63fd4bb` prefill kernels have only a `gfx1151` file.
 
 An expert has three weight matrices: *gate*, *up* and *down*. The name of a kernel shows the weight format, for example `q5k` for the GGUF format Q5_K.
 
-For prefill (`gfx1151` FP16 WMMA `ROCm/plasm` `63fd4bb`, up to `PF_MOE_C = 8192` tokens at a time, verified on live Strix Halo via `scripts/run-rdna-plasm63-hsa-parity.sh` with OOB output-tail guards, tight `3.0e-3` RMS tolerance, and a planted late-row token-8191 negative check):
+For prefill (`gfx1151` FP16 WMMA `ROCm/plasm` `63fd4bb`, up to `PF_MOE_C = 8192` tokens at a time, and MoE routing up to `C = 16384`, verified on live Strix Halo via `scripts/run-rdna-plasm63-hsa-parity.sh` with OOB output-tail guards, tight `3.0e-3` RMS tolerance, and planted negative checks):
 
 | Kernel | What it does |
 | --- | --- |
+| `pf_moe_topk` | Wave32 router softmax + top-8 + renormalization for `1 <= C <= 16384` (exact halving-tree tie rule). |
+| `pf_moe_group` | Single-WG (`1024` threads, `53248` B LDS) deterministic `(token, expert)` grouping for `1 <= C <= 16384` with zero global atomics. |
 | `pf_gemm_moe_hgu_iq4xs_c2048`, `pf_gemm_moe_hgu_q4k_c2048`, `pf_gemm_moe_hgu_q5k_c2048` | FP16 WMMA gate+up+SwiGLU into FP16 sigma-order `H` (`c0 c2 c1 c3`, 1024 B/slot). |
 | `pf_gemm_moe_hdn_q5k_y16_c2048`, `pf_gemm_moe_hdn_q6k_y16_c2048` | FP16 WMMA down projection from FP16 sigma `H` into saturated weighted FP16 `Ypair` (2x smaller). |
 | `pf_gemm_moe_combine_h` | Reduces weighted FP16 `Ypair` in ascending `j = 0..7` order into FP32 `out`. |
 
-Measured live `gfx1151` output RMS relative errors (`||got - ref||_2 / ||ref||_2` against float64 CPU references, 16 spread tokens including first and last): `iq4xs + q5k` (`C=19`) `7.530e-4`, `q4k + q6k` (`C=19`) `7.556e-4`, `q5k + q5k` (`C=19`) `5.184e-4`, and `q4k + q5k` (`C=8192`) `3.312e-4`.
+Measured live `gfx1151` parity (`scripts/run-rdna-plasm63-hsa-parity.sh`): `pf_moe_topk` (`C=1..16384`) exact top-8 IDs (including 4-way ties) with `max_w_err <= 3.642e-8`; `pf_moe_group` (`C=1..16384`, up to `131,072` slots) bit-exact on `einfo`, `slot_tok`, `slot_w`, `tok_slot`; output RMS relative errors (`||got - ref||_2 / ||ref||_2` against float64 CPU references, 16 spread tokens including first and last, fed from GPU `pf_moe_group`): `iq4xs + q5k` (`C=19` `7.530e-4`, `C=8192` `9.231e-4`), `q4k + q6k` (`C=19` `7.556e-4`), `q5k + q5k` (`C=19` `5.184e-4`), `q4k + q5k` (`C=8192` `3.312e-4`), and `q5k + q6k` (`C=8192` `8.759e-4`).
 
 For legacy dual-chip `c512` prefill, with up to 512 tokens at a time:
 

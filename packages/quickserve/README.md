@@ -18,11 +18,11 @@ Do not use it in these cases:
 
 ## Install with qpk
 
-The command for this is `qpk install qsrv`. It fails today because the packages that it needs have no published versions ([#1784](https://github.com/quicksilver-ai/quicksilver/issues/1784)). Until that is fixed, [build `qsrv`](#build-it) from the repository.
+Today, [build `qsrv` from source](#build-from-source). The command `qpk install qsrv` fails with qpk 0.6.0, because the packages that it needs have no published versions ([#1784](https://github.com/quicksilver-ai/quicksilver/issues/1784)). It works from qpk 0.7.0 on. To use it then, first [install `qpk`](../quickpack/README.md#install).
 
 To install an engine and weights for `qsrv` with `qpk`, see [With a real model](#with-a-real-model).
 
-## Build it
+## Build from source
 
 You need Zig 0.17.1. Run these commands in the repository root, in this order. The second one downloads the tokenizer code from GitHub. The last one lets your shell find `qsrv`.
 
@@ -160,7 +160,7 @@ A stream that has nothing to send for 15 seconds, for example during a long tool
 
 ## Test and dependents
 
-[Build it](#build-it) first. The tests need the downloaded tokenizer code, but no GPU.
+[Build from source](#build-from-source) first. The tests need the downloaded tokenizer code, but no GPU.
 
 ```sh
 zig build quickserve-test -Dprecompile-metal=false

@@ -12,7 +12,7 @@ Use it when a program must behave differently on different GPUs, for example on 
 
 ## Install with qpk
 
-Run this in a [`qpk` project](../quickpack/README.md#example):
+First [install `qpk`](../quickpack/README.md#install). Then run this in a [`qpk` project](../quickpack/README.md#example):
 
 ```sh
 qpk add --kind lib github:quicksilver-ai/quicksilver//packages/quickdevice
@@ -26,7 +26,7 @@ qpk add --kind lib github:quicksilver-ai/quicksilver//packages/quickdevice
 
 The [package overview](../README.md#install-a-package-with-qpk) shows how to choose a version, and how to install on another computer.
 
-This gives you the Zig package and the C library. To get the command `quickdevice`, build it as [Commands](#commands) shows: `qpk install quickdevice` does not install the command today ([#1784](https://github.com/quicksilver-ai/quicksilver/issues/1784)).
+This gives you the Zig package and the C library. The [released `qpk`](../quickpack/README.md#install) brings the command `quickdevice` with it. You can also build the command as [Commands](#commands) shows. `qpk install quickdevice` does not install the command with qpk 0.6.0 ([#1784](https://github.com/quicksilver-ai/quicksilver/issues/1784)). It works from qpk 0.7.0 on.
 
 ## Commands
 

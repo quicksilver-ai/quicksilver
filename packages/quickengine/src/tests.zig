@@ -1087,6 +1087,33 @@ test "quickengine e2e: repetition-loop detector terminates cycling generation cl
     try std.testing.expectEqualStrings("repetition_loop", col.finishDetails());
     try std.testing.expectEqual(@as(u64, 0), col.loop_trim_start);
     try std.testing.expect(col.emittedTokens().len < 64);
+
+    // Options that the engine cannot read are refused, as in `open`, and do not run with the defaults.
+    var deep: [600]u8 = @splat('[');
+    var accepted: u32 = 0;
+    for ([_]struct { json: []const u8, why: []const u8 }{
+        .{ .json = "{\"detect_repetition_loop\":true", .why = "valid JSON" },
+        .{ .json = "[]", .why = "JSON object" },
+        .{ .json = "{\"detect_repetition_loop\":\"yes\"}", .why = "detect_repetition_loop" },
+        .{ .json = "{\"loop_min_repeats\":-1}", .why = "loop_min_repeats" },
+        .{ .json = "{\"detect_repetiton_loop\":true}", .why = "detect_repetiton_loop" },
+        .{ .json = &deep, .why = "nesting depth" },
+    }, 0..) |c, i| {
+        var bad_col: CollectedReq = .{};
+        var bad = req;
+        bad.max_tokens = 2;
+        bad.options_json = abi.Str.of(c.json);
+        const got = eng.submit.?(handle, 100 + i, &bad, bad_col.sink());
+        if (got.isOk()) {
+            bad_col.waitFinished();
+            std.debug.print("OPTIONS accepted: {s}\n", .{c.json[0..@min(c.json.len, 60)]});
+            accepted += 1;
+            continue;
+        }
+        try std.testing.expectEqual(abi.Verdict.Code.unsupported, got.code);
+        try std.testing.expect(std.mem.indexOf(u8, got.whySlice(), c.why) != null);
+    }
+    try std.testing.expectEqual(@as(u32, 0), accepted);
 }
 
 test "E07: speculative EOS mid-accept and max_tokens truncation donate only committed keep_len" {

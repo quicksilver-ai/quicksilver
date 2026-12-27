@@ -20,7 +20,7 @@ const builtin = @import("builtin");
 
 const Allocator = std.mem.Allocator;
 
-pub const macho = @import("macho.zig");
+pub const macho = @import("qs_macho.zig");
 
 pub const Fd= std.posix.fd_t;
 pub const CWD: Fd = std.posix.AT.FDCWD;

@@ -20,11 +20,12 @@ const home_env_mod = @import("home_env.zig");
 const manifest = @import("manifest.zig");
 const store = @import("store.zig");
 const tools = @import("tools.zig");
+const user_file = @import("user_file.zig");
 
 const Allocator = std.mem.Allocator;
 
 pub const ALLOWED_SIGNERS_FILE_NAME: []const u8 = "allowed_signers";
-pub const ALLOWED_SIGNERS_LOCK_NAME: []const u8 = ".allowed_signers.lock";
+const MAX_ALLOWED_SIGNERS_BYTES = 512 * 1024;
 pub const SSH_SIGN_NAMESPACE: []const u8 = "qpk-release";
 
 pub const Error = error{
@@ -491,63 +492,9 @@ pub fn parseTrustPublisherOverridesAlloc(a: Allocator, raw_vals: []const []const
 pub fn loadAllowedSigners(a: Allocator, home_env: home_env_mod.HomeEnv) Error![]AllowedSignerEntry {
     const path = (home_env_mod.qpkConfigDirOptional(a, home_env) catch |err| return err) orelse return &.{};
     defer a.free(path);
-    var pdir = (fsopen.openDirOptional(a, fsopen.CWD, path, .{
-        .source = .home_config,
-        .max_bytes = 0,
-    }) catch |err| switch (err) {
-        fsopen.Error.OutOfMemory => return error.OutOfMemory,
-        else => return error.IoFailed,
-    }) orelse return &.{};
-    defer pdir.close();
-    const raw = (fsopen.readOptional(a, pdir.fd, ALLOWED_SIGNERS_FILE_NAME, .{
-        .source = .project,
-        .max_bytes = 512 * 1024,
-    }) catch |err| switch (err) {
-        fsopen.Error.OutOfMemory => return error.OutOfMemory,
-        else => return error.IoFailed,
-    }) orelse return &.{};
+    const raw = (try user_file.readAlloc(a, path, ALLOWED_SIGNERS_FILE_NAME, MAX_ALLOWED_SIGNERS_BYTES)) orelse return &.{};
     defer a.free(raw);
     return try parseAllowedSigners(a, raw);
-}
-
-fn acquireAllowedSignersWriteLock(a: Allocator, home_env: home_env_mod.HomeEnv) Error!fsopen.FileLock {
-    const cfg_dir = home_env_mod.qpkConfigDir(a, home_env) catch |err| switch (err) {
-        error.HomeNotSet => return error.HomeNotSet,
-        error.OutOfMemory => return error.OutOfMemory,
-    };
-    defer a.free(cfg_dir);
-    var pdir = fsopen.ensureDirLeafNoFollow(a, cfg_dir) catch |err| switch (err) {
-        fsopen.Error.OutOfMemory => return error.OutOfMemory,
-        else => return error.IoFailed,
-    };
-    defer pdir.close();
-    const lock = (fsopen.openAndLockAt(a, pdir.fd, ALLOWED_SIGNERS_LOCK_NAME, .exclusive) catch |err| switch (err) {
-        fsopen.Error.OutOfMemory => return error.OutOfMemory,
-        else => return error.IoFailed,
-    }) orelse return error.IoFailed;
-    return lock;
-}
-
-pub fn saveAllowedSigners(a: Allocator, home_env: home_env_mod.HomeEnv, entries: []const AllowedSignerEntry) Error!void {
-    const cfg_dir = home_env_mod.qpkConfigDir(a, home_env) catch |err| switch (err) {
-        error.HomeNotSet => return error.HomeNotSet,
-        error.OutOfMemory => return error.OutOfMemory,
-    };
-    defer a.free(cfg_dir);
-    var pdir = fsopen.ensureDirLeafNoFollow(a, cfg_dir) catch |err| switch (err) {
-        fsopen.Error.OutOfMemory => return error.OutOfMemory,
-        else => return error.IoFailed,
-    };
-    defer pdir.close();
-    const text = try serializeAllowedSignersAlloc(a, entries);
-    defer a.free(text);
-    fsopen.replaceFile(a, pdir.fd, ALLOWED_SIGNERS_FILE_NAME, text, .{
-        .source = .project,
-        .max_bytes = 0,
-    }) catch |err| switch (err) {
-        fsopen.Error.OutOfMemory => return error.OutOfMemory,
-        else => return error.IoFailed,
-    };
 }
 
 fn parseFingerprintFromKeygenLine(line: []const u8) ?[]const u8 {
@@ -806,10 +753,13 @@ pub fn addTrustedPublisher(
     var info = try canonicalizeAndFingerprintSshPubKeyAlloc(a, io, key_text, tool_env);
     defer info.deinit(a);
 
-    var write_lock = try acquireAllowedSignersWriteLock(a, home_env);
-    defer write_lock.release();
-
-    const existing = try loadAllowedSigners(a, home_env);
+    const cfg_dir = try home_env_mod.qpkConfigDir(a, home_env);
+    defer a.free(cfg_dir);
+    var update = try user_file.Update.begin(a, cfg_dir, ALLOWED_SIGNERS_FILE_NAME);
+    defer update.end();
+    const raw = try update.read(a, MAX_ALLOWED_SIGNERS_BYTES);
+    defer if (raw) |r| a.free(r);
+    const existing = try parseAllowedSigners(a, raw orelse "");
     defer freeEntries(a, existing);
 
     for (existing) |e| {
@@ -838,7 +788,9 @@ pub fn addTrustedPublisher(
         .key_type = info.key_type,
         .key_blob = info.key_blob,
     });
-    try saveAllowedSigners(a, home_env, next.items);
+    const text = try serializeAllowedSignersAlloc(a, next.items);
+    defer a.free(text);
+    try update.write(a, text);
 
     const kt = try a.dupe(u8, info.key_type);
     errdefer a.free(kt);
@@ -895,10 +847,13 @@ pub fn removeTrustedPublisher(
         if (!isValidSshSha256Fingerprint(fp)) return error.InvalidTrustOverride;
     }
 
-    var write_lock = try acquireAllowedSignersWriteLock(a, home_env);
-    defer write_lock.release();
-
-    const existing = try loadAllowedSigners(a, home_env);
+    const cfg_dir = try home_env_mod.qpkConfigDir(a, home_env);
+    defer a.free(cfg_dir);
+    var update = try user_file.Update.begin(a, cfg_dir, ALLOWED_SIGNERS_FILE_NAME);
+    defer update.end();
+    const raw = try update.read(a, MAX_ALLOWED_SIGNERS_BYTES);
+    defer if (raw) |r| a.free(r);
+    const existing = try parseAllowedSigners(a, raw orelse "");
     defer freeEntries(a, existing);
 
     var kept: std.ArrayListUnmanaged(AllowedSignerEntry) = .empty;
@@ -926,7 +881,9 @@ pub fn removeTrustedPublisher(
         return error.TrustedKeyNotFound;
     }
     if (removed > 0) {
-        try saveAllowedSigners(a, home_env, kept.items);
+        const text = try serializeAllowedSignersAlloc(a, kept.items);
+        defer a.free(text);
+        try update.write(a, text);
     }
     return removed;
 }
@@ -1316,7 +1273,7 @@ pub fn verifyThirdPartySshRelease(
     return .untrusted_fallback;
 }
 
-test "error-path: AllowedSignerEntry.canonicalKeyAlloc, normalizePublisherAlloc, parseTrustPublisherOverrideAlloc, parseTrustPublisherOverridesAlloc, allowedSignersPathAlloc, validateSshPubKeyWireBlob, computeSshKeyFingerprintAlloc, parseAllowedSigners, loadAllowedSigners, saveAllowedSigners, tryParseAndFingerprintSshPubKeyAlloc, canonicalizeAndFingerprintSshPubKeyAlloc, readRegularFileAlloc, detectSigningKeyFormat, deriveSshPublicKeyFromSigningKeyAlloc, signAndSelfVerifySumsSsh, addTrustedPublisher, listTrustedPublishers, removeTrustedPublisher, verifyWithSingleOwnerAllowedSigners, checkNovalidateFingerprintAlloc, formatTrustedFingerprintsAlloc, verifyThirdPartySshRelease" {
+test "error-path: AllowedSignerEntry.canonicalKeyAlloc, normalizePublisherAlloc, parseTrustPublisherOverrideAlloc, parseTrustPublisherOverridesAlloc, allowedSignersPathAlloc, validateSshPubKeyWireBlob, computeSshKeyFingerprintAlloc, parseAllowedSigners, loadAllowedSigners, tryParseAndFingerprintSshPubKeyAlloc, canonicalizeAndFingerprintSshPubKeyAlloc, readRegularFileAlloc, detectSigningKeyFormat, deriveSshPublicKeyFromSigningKeyAlloc, signAndSelfVerifySumsSsh, addTrustedPublisher, listTrustedPublishers, removeTrustedPublisher, verifyWithSingleOwnerAllowedSigners, checkNovalidateFingerprintAlloc, formatTrustedFingerprintsAlloc, verifyThirdPartySshRelease" {
     const a = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -1693,7 +1650,6 @@ test "error-path: AllowedSignerEntry.canonicalKeyAlloc, normalizePublisherAlloc,
             defer freeEntries(alloc, parsed);
             const ck = try parsed[0].canonicalKeyAlloc(alloc);
             alloc.free(ck);
-            try saveAllowedSigners(alloc, he, parsed);
             const loaded = try loadAllowedSigners(alloc, he);
             freeEntries(alloc, loaded);
             const raw_key = try readRegularFileAlloc(alloc, key_path, 64 * 1024);

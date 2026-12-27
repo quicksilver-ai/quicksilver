@@ -108,9 +108,9 @@ fn matchesPrefix(comptime type_name: []const u8, comptime prefix: []const u8) bo
 }
 
 /// True iff `Ns` is declared in one of our repository-owned modules (never `std`, `builtin`,
-/// C `translate-c`, or vendored/external packages). Prevents comptime decl walking from
-/// triggering `@compileError` deprecations or invalid generic methods in external/stdlib types
-/// (e.g. `std.Uri.getHost`, `std.atomic.Value(?T)`).
+/// C `translate-c`, or vendored/external packages). `owned_prefixes` is generated directly from
+/// the `b.modules` graph by `scripts/emit_audit_scope.zig`, which also rejects any owned stem
+/// whose first segment collides with a top-level file or directory of pinned Zig `lib/std/`.
 fn isOwnedNamespace(
     comptime Ns: type,
     comptime Root: type,
@@ -121,26 +121,16 @@ fn isOwnedNamespace(
     const name = @typeName(Ns);
     if (std.mem.eql(u8, name, "std") or std.mem.startsWith(u8, name, "std.")) return false;
     if (std.mem.eql(u8, name, "builtin") or std.mem.startsWith(u8, name, "builtin.")) return false;
-    // Disambiguate the two repo filenames (`packages/qsyaml/src/json.zig`, `packages/fsopen/src/macho.zig`)
-    // that share a stem with Zig stdlib top-level files (`lib/std/json.zig`, `lib/std/macho.zig`).
-    if (std.mem.eql(u8, name, "json") and @hasDecl(Ns, "Scanner")) return false;
-    if (std.mem.eql(u8, name, "macho") and @hasDecl(Ns, "mach_header_64")) return false;
 
     if (owned_prefixes.len == 0) {
-        // Standalone mode (e.g. planted negative tests): walk types declared in `Root`'s own file.
+        // Standalone mode (unit-level planted checks): walk types declared in `Root`'s own file.
         const root_prefix = comptime filePrefixOf(@typeName(Root));
         if (root_prefix.len == 0) return false;
         return matchesPrefix(name, root_prefix);
     }
 
     inline for (owned_prefixes) |prefix| {
-        // `packages/qsyaml/src/json.zig` defines no nested types; restrict `"json"` to exact file
-        // namespace match so `std.json.*` (`json.Value`, `json.Scanner`, ...) is never walked.
-        if (comptime std.mem.eql(u8, prefix, "json")) {
-            if (std.mem.eql(u8, name, "json")) return true;
-        } else if (matchesPrefix(name, prefix)) {
-            return true;
-        }
+        if (matchesPrefix(name, prefix)) return true;
     }
     return false;
 }

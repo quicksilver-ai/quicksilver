@@ -114,8 +114,8 @@ pub const PrefillMatmulSingleChipSpec = struct {
     asm_src: []const u8,
 };
 
-/// Modern `ROCm/plasm` `63fd4bb` FP16/INT8 WMMA `c2048` + `hc_upmix` (`gfx1151`),
-/// native `Q8_0` FP16 WMMA `c2048` (`gfx1151`), and `gfx1201` INT8 `c512`.
+/// Modern `ROCm/plasm` `63fd4bb` FP16/BF16 WMMA `c2048` + `hc_upmix` (`gfx1151`)
+/// and native `Q8_0` FP16 WMMA `c2048` (`gfx1151`).
 pub const PREFILL_MATMUL_PLASM63_SPECS = [_]PrefillMatmulSingleChipSpec{
     // Upstream Q4_0 FP16 WMMA c2048 (gfx1151)
     .{ .entry = "pf_gemm_h16o_gdn_in_c2048", .k = 2048, .weight_fmt = .gguf_q4_0, .n_segs = 1, .seg_n = .{ 12288, 0, 0 }, .ldy_elems = 0, .epilogue = .f16_linear, .kernarg_bytes = 32, .grid_wg = 1536, .max_chunk = 2048, .rel_path = "kernels/gfx1151/pf_gemm_h16o_gdn_in_c2048.s", .asm_src = @embedFile("kernels/gfx1151/pf_gemm_h16o_gdn_in_c2048.s") },

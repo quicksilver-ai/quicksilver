@@ -14,6 +14,8 @@ A process runs one model at a time. While one is open, the next open is refused.
 
 ## Install with qpk
 
+First [install `qpk`](../quickpack/README.md#install).
+
 This package needs [fsopen](../fsopen/README.md), [qslifecycle](../qslifecycle/README.md), [qsgate](../qsgate/README.md), [qsyaml](../qsyaml/README.md) and [quickplan](../quickplan/README.md). Add them first. Run this in a [`qpk` project](../quickpack/README.md#example):
 
 ```sh
@@ -230,7 +232,7 @@ export const echo_init: *const fn () callconv(.c) void linksection(init_section)
 {% for message in messages %}{{ message.content }}{% endfor %}
 ```
 
-First [build `qsrv`](../quickserve/README.md#build-it). Then run these commands in the folder that contains `build.zig`:
+First [build `qsrv`](../quickserve/README.md#build-from-source). Then run these commands in the folder that contains `build.zig`:
 
 ```sh
 zig build

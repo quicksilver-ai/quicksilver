@@ -8,7 +8,7 @@ A recipe holds settings only. It does not install anything, run scripts or chang
 
 ## Write a recipe
 
-You need the commands [`qsrv`](README.md#build-it) and [`qpk`](../quickpack/README.md#build-it). Make a project folder:
+You need the commands [`qsrv`](README.md#build-from-source) and [`qpk`](../quickpack/README.md#install). Make a project folder:
 
 ```sh
 mkdir my-app && cd my-app

@@ -1,120 +1,23 @@
 // SPDX-License-Identifier: Apache-2.0
-// Direct-ROCr HSA parity runner for all 22 gfx1151 Wave 1A ROCm/plasm 63fd4bb prefill GEMM & MoE kernels.
+// Direct-ROCr HSA parity runner for all 24 gfx1151 Wave 1A + Wave 1.5 ROCm/plasm 63fd4bb prefill GEMM,
+// MoE, and MoE-routing (`pf_moe_topk`, `pf_moe_group`) kernels.
 // Self-contained float64 references (no external ROCm/plasm source dependency).
 // - Tests every c2048 kernel at BOTH C=2048 and C=2011 (16 spread rows covering 0..C-1 including first & last).
-// - Tests MoE at C=19 and C=8192 (16 spread tokens across 0..8191 including token 0 & token 8191,
-//   exercising late per-expert slots).
+// - Tests pf_moe_topk & pf_moe_group across C=1..16384 (ties, skewed experts, identical runs, multi-block
+//   1024-token boundaries, bit-exact group check, OOB guards, and planted topk-perturb & group-swap negative checks).
+// - Tests MoE expert quant pairs at C=19 (iq4xs+q5k, q4k+q6k, q5k+q5k) and at C=8192 (iq4xs+q5k, q4k+q5k,
+//   q5k+q6k), feeding GPU pf_moe_group output directly into hgu -> hdn -> combine_h and verifying 16 spread
+//   tokens including 0 and C-1.
 // - Places a known canary pattern past the end of every output buffer and fails if any guard byte changes.
 // - Reports BOTH output RMS relative error (||got - ref||_2 / ||ref||_2) AND max abs-sum relative error
 //   (max_i |got_i - ref_i| / sum_k |x_k w_k|), tests small (0.004), normal (1.0), and large (32.0) input
 //   amplitudes, and runs mandatory planted negative checks (both wrong-kernel and single late-row
 //   corruption) that MUST fail comparison.
-#define _GNU_SOURCE
-#include <hsa/hsa.h>
-#include <hsa/hsa_ext_amd.h>
-#include <math.h>
-#include <stdint.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
-#include <time.h>
-
-#define CHECK_HSA(call)                                                                                \
-    do {                                                                                               \
-        hsa_status_t _s = (call);                                                                      \
-        if (_s != HSA_STATUS_SUCCESS) {                                                                \
-            const char *msg = NULL;                                                                    \
-            hsa_status_string(_s, &msg);                                                               \
-            fprintf(stderr, "HSA ERR %d (%s) at %s:%d\n", (int)_s, msg ? msg : "?", __FILE__, __LINE__); \
-            exit(1);                                                                                   \
-        }                                                                                              \
-    } while (0)
+#include "rdna-hsa-parity-common.h"
 
 enum { FMT_Q4_0 = 2, FMT_Q8_0 = 8, FMT_Q4_K = 12, FMT_Q5_K = 13, FMT_Q6_K = 14, FMT_IQ4_XS = 23, FMT_BF16 = 30 };
 
-static const uint8_t GUARD_BYTE = 0xA5;
 static const int8_t KVALUES_IQ4NL[16] = { -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113 };
-
-static uint64_t g_rng = 1;
-static void rng_seed(uint64_t s) { g_rng = s ? s : 1; }
-static uint32_t rng_u32(void) {
-    uint64_t x = g_rng;
-    x ^= x >> 12;
-    x ^= x << 25;
-    x ^= x >> 27;
-    g_rng = x;
-    return (uint32_t)((x * 2685821657736338717ULL) >> 32);
-}
-static float rng_f(float a, float b) { return a + (b - a) * ((rng_u32() >> 8) * (1.0f / 16777216.0f)); }
-
-static int pick_spread_rows(int C, int *rows, int max_n) {
-    if (C <= max_n) {
-        for (int i = 0; i < C; i++) rows[i] = i;
-        return C;
-    }
-    for (int i = 0; i < max_n; i++) {
-        rows[i] = (i == max_n - 1) ? (C - 1) : (int)((int64_t)i * (C - 1) / (max_n - 1));
-    }
-    return max_n;
-}
-
-static double f16_to_f64(uint16_t h) {
-    uint32_t s = (uint32_t)(h >> 15) << 31;
-    uint32_t e = (h >> 10) & 31;
-    uint32_t m = h & 1023;
-    uint32_t f;
-    if (e == 0) {
-        if (m == 0) f = s;
-        else {
-            e = 1;
-            while ((m & 1024) == 0) { m <<= 1; e--; }
-            m &= 1023;
-            f = s | ((e + 127 - 15) << 23) | (m << 13);
-        }
-    } else if (e == 31) {
-        f = s | 0x7f800000u | (m << 13);
-    } else {
-        f = s | ((e + 127 - 15) << 23) | (m << 13);
-    }
-    float out;
-    memcpy(&out, &f, 4);
-    return (double)out;
-}
-
-static uint16_t f32_to_f16(float x) {
-    if (x > 65504.0f) x = 65504.0f;
-    if (x < -65504.0f) x = -65504.0f;
-    uint32_t u;
-    memcpy(&u, &x, 4);
-    uint16_t s = (uint16_t)((u >> 16) & 0x8000u);
-    int e = (int)((u >> 23) & 0xff) - 127 + 15;
-    uint32_t m = u & 0x7fffffu;
-    if (e <= 0) {
-        if (e < -10) return s;
-        m |= 0x800000u;
-        int sh = 14 - e;
-        uint32_t round_bit = 1u << (sh - 1);
-        uint32_t rem = m & ((1u << sh) - 1u);
-        uint32_t q = m >> sh;
-        if (rem > round_bit || (rem == round_bit && (q & 1u))) q++;
-        return (uint16_t)(s | q);
-    }
-    if (e >= 31) return (uint16_t)(s | 0x7bffu);
-    uint32_t rem = m & 0x1fffu;
-    uint32_t q = m >> 13;
-    if (rem > 0x1000u || (rem == 0x1000u && (q & 1u))) {
-        q++;
-        if (q == 1024) { q = 0; e++; if (e >= 31) return (uint16_t)(s | 0x7bffu); }
-    }
-    return (uint16_t)(s | ((uint32_t)e << 10) | q);
-}
-
-static double bf16_to_f64(uint16_t b) {
-    uint32_t u = (uint32_t)b << 16;
-    float f;
-    memcpy(&f, &u, 4);
-    return (double)f;
-}
 
 static int blk_vals(int fmt) {
     return (fmt == FMT_Q4_0 || fmt == FMT_Q8_0) ? 32 : (fmt == FMT_BF16 ? 1 : 256);
@@ -242,167 +145,9 @@ static void dequant_row(int fmt, const uint8_t *row, double *out, int k) {
     }
 }
 
-static void quant_q8_1(const float *x, uint8_t *out, int n) {
-    for (int b = 0; b < n; b += 32) {
-        float amax = 0.0f;
-        for (int i = 0; i < 32; i++) { float a = fabsf(x[b + i]); if (a > amax) amax = a; }
-        float d = amax * (1.0f / 127.0f);
-        float inv = amax > 0.0f ? (127.0f / amax) : 0.0f;
-        uint8_t *dst = out + (size_t)(b / 32) * 40;
-        int sum = 0;
-        for (int i = 0; i < 32; i++) {
-            int q = (int)lrintf(x[b + i] * inv);
-            if (q > 127) q = 127;
-            if (q < -127) q = -127;
-            ((int8_t *)(dst + 8))[i] = (int8_t)q;
-            sum += q;
-        }
-        float s = d * (float)sum;
-        memcpy(dst, &d, 4);
-        memcpy(dst + 4, &s, 4);
-    }
-}
-
-static void deq_q8_1(const uint8_t *in, double *out, int n) {
-    for (int b = 0; b < n; b += 32) {
-        const uint8_t *src = in + (size_t)(b / 32) * 40;
-        float d; memcpy(&d, src, 4);
-        for (int i = 0; i < 32; i++) out[b + i] = (double)d * (double)((const int8_t *)(src + 8))[i];
-    }
-}
-
 static int sigma_col(int c) {
     static const int p[4] = { 0, 2, 1, 3 };
     return (c & ~3) + p[c & 3];
-}
-
-typedef struct {
-    hsa_agent_t gpu, cpu;
-    hsa_amd_memory_pool_t kernarg_pool, gpu_coarse_pool;
-    hsa_queue_t *queue;
-    hsa_executable_t exe;
-} HsaCtx;
-
-static hsa_status_t find_agents_cb(hsa_agent_t a, void *d) {
-    HsaCtx *ctx = (HsaCtx *)d;
-    hsa_device_type_t t;
-    if (hsa_agent_get_info(a, HSA_AGENT_INFO_DEVICE, &t) == HSA_STATUS_SUCCESS) {
-        if (t == HSA_DEVICE_TYPE_GPU && !ctx->gpu.handle) ctx->gpu = a;
-        if (t == HSA_DEVICE_TYPE_CPU && !ctx->cpu.handle) ctx->cpu = a;
-    }
-    return HSA_STATUS_SUCCESS;
-}
-
-static hsa_status_t find_karg_cb(hsa_amd_memory_pool_t pool, void *d) {
-    HsaCtx *ctx = (HsaCtx *)d;
-    hsa_amd_segment_t seg; uint32_t flags = 0;
-    if (hsa_amd_memory_pool_get_info(pool, HSA_AMD_MEMORY_POOL_INFO_SEGMENT, &seg) != HSA_STATUS_SUCCESS || seg != HSA_AMD_SEGMENT_GLOBAL) return HSA_STATUS_SUCCESS;
-    if (hsa_amd_memory_pool_get_info(pool, HSA_AMD_MEMORY_POOL_INFO_GLOBAL_FLAGS, &flags) != HSA_STATUS_SUCCESS) return HSA_STATUS_SUCCESS;
-    if ((flags & HSA_AMD_MEMORY_POOL_GLOBAL_FLAG_KERNARG_INIT) && !ctx->kernarg_pool.handle) ctx->kernarg_pool = pool;
-    return HSA_STATUS_SUCCESS;
-}
-
-static hsa_status_t find_gpu_pool_cb(hsa_amd_memory_pool_t pool, void *d) {
-    HsaCtx *ctx = (HsaCtx *)d;
-    hsa_amd_segment_t seg; uint32_t flags = 0;
-    if (hsa_amd_memory_pool_get_info(pool, HSA_AMD_MEMORY_POOL_INFO_SEGMENT, &seg) != HSA_STATUS_SUCCESS || seg != HSA_AMD_SEGMENT_GLOBAL) return HSA_STATUS_SUCCESS;
-    if (hsa_amd_memory_pool_get_info(pool, HSA_AMD_MEMORY_POOL_INFO_GLOBAL_FLAGS, &flags) != HSA_STATUS_SUCCESS) return HSA_STATUS_SUCCESS;
-    if ((flags & HSA_AMD_MEMORY_POOL_GLOBAL_FLAG_COARSE_GRAINED) && !ctx->gpu_coarse_pool.handle) ctx->gpu_coarse_pool = pool;
-    return HSA_STATUS_SUCCESS;
-}
-
-static void hsa_ctx_init(HsaCtx *ctx, const char *hsaco_path) {
-    memset(ctx, 0, sizeof(*ctx));
-    CHECK_HSA(hsa_init());
-    hsa_iterate_agents(find_agents_cb, ctx);
-    if (!ctx->gpu.handle) { fprintf(stderr, "No AMD GPU agent found\n"); exit(3); }
-    hsa_amd_agent_iterate_memory_pools(ctx->cpu, find_karg_cb, ctx);
-    hsa_amd_agent_iterate_memory_pools(ctx->gpu, find_gpu_pool_cb, ctx);
-    uint32_t qsz = 0;
-    CHECK_HSA(hsa_agent_get_info(ctx->gpu, HSA_AGENT_INFO_QUEUE_MAX_SIZE, &qsz));
-    if (qsz > 1024) qsz = 1024;
-    CHECK_HSA(hsa_queue_create(ctx->gpu, qsz, HSA_QUEUE_TYPE_SINGLE, NULL, NULL, 0, 0, &ctx->queue));
-
-    FILE *f = fopen(hsaco_path, "rb");
-    if (!f) { perror(hsaco_path); exit(1); }
-    fseek(f, 0, SEEK_END); size_t sz = (size_t)ftell(f); fseek(f, 0, SEEK_SET);
-    void *buf = malloc(sz);
-    if (fread(buf, 1, sz, f) != sz) { fprintf(stderr, "HSACO read failed\n"); exit(1); }
-    fclose(f);
-    hsa_code_object_reader_t rdr;
-    CHECK_HSA(hsa_code_object_reader_create_from_memory(buf, sz, &rdr));
-    CHECK_HSA(hsa_executable_create_alt(HSA_PROFILE_FULL, HSA_DEFAULT_FLOAT_ROUNDING_MODE_DEFAULT, NULL, &ctx->exe));
-    CHECK_HSA(hsa_executable_load_agent_code_object(ctx->exe, ctx->gpu, rdr, NULL, NULL));
-    CHECK_HSA(hsa_executable_freeze(ctx->exe, NULL));
-    hsa_code_object_reader_destroy(rdr);
-    free(buf);
-}
-
-static void *gpu_alloc(HsaCtx *ctx, size_t n) {
-    void *p = NULL;
-    if (n < 64) n = 64;
-    CHECK_HSA(hsa_amd_memory_pool_allocate(ctx->gpu_coarse_pool, n, 0, &p));
-    CHECK_HSA(hsa_amd_agents_allow_access(1, &ctx->cpu, NULL, p));
-    memset(p, 0, n);
-    return p;
-}
-
-static void *gpu_alloc_guarded(HsaCtx *ctx, size_t payload_bytes, size_t guard_bytes) {
-    uint8_t *p = (uint8_t *)gpu_alloc(ctx, payload_bytes + guard_bytes);
-    memset(p + payload_bytes, GUARD_BYTE, guard_bytes);
-    return p;
-}
-
-static void check_guard(const char *tag, const void *buf, size_t payload_bytes, size_t guard_bytes) {
-    const uint8_t *g = (const uint8_t *)buf + payload_bytes;
-    for (size_t i = 0; i < guard_bytes; i++) {
-        if (g[i] != GUARD_BYTE) {
-            fprintf(stderr, "FAIL %-44s OOB WRITE at guard+%zu (got 0x%02x expected 0x%02x)\n",
-                    tag, i, (unsigned)g[i], (unsigned)GUARD_BYTE);
-            exit(1);
-        }
-    }
-}
-
-typedef struct { uint64_t obj; uint32_t lds, priv, karg_sz; } KernInfo;
-
-static KernInfo get_kern(HsaCtx *ctx, const char *name) {
-    char kd[256]; snprintf(kd, sizeof(kd), "%s.kd", name);
-    hsa_executable_symbol_t sym;
-    CHECK_HSA(hsa_executable_get_symbol_by_name(ctx->exe, kd, &ctx->gpu, &sym));
-    KernInfo ki = { 0 };
-    CHECK_HSA(hsa_executable_symbol_get_info(sym, HSA_EXECUTABLE_SYMBOL_INFO_KERNEL_OBJECT, &ki.obj));
-    CHECK_HSA(hsa_executable_symbol_get_info(sym, HSA_EXECUTABLE_SYMBOL_INFO_KERNEL_GROUP_SEGMENT_SIZE, &ki.lds));
-    CHECK_HSA(hsa_executable_symbol_get_info(sym, HSA_EXECUTABLE_SYMBOL_INFO_KERNEL_PRIVATE_SEGMENT_SIZE, &ki.priv));
-    CHECK_HSA(hsa_executable_symbol_get_info(sym, HSA_EXECUTABLE_SYMBOL_INFO_KERNEL_KERNARG_SEGMENT_SIZE, &ki.karg_sz));
-    if (ki.priv != 0) { fprintf(stderr, "FAIL: %s has nonzero private spill size %u\n", name, ki.priv); exit(1); }
-    return ki;
-}
-
-static double dispatch_sync(HsaCtx *ctx, KernInfo ki, uint32_t grid_wg, uint16_t wg_sz, const void *kargs, size_t karg_len) {
-    void *ka = NULL;
-    CHECK_HSA(hsa_amd_memory_pool_allocate(ctx->kernarg_pool, karg_len < 64 ? 64 : karg_len, 0, &ka));
-    CHECK_HSA(hsa_amd_agents_allow_access(1, &ctx->gpu, NULL, ka));
-    memcpy(ka, kargs, karg_len);
-    hsa_signal_t sig; CHECK_HSA(hsa_signal_create(1, 0, NULL, &sig));
-    struct timespec t0, t1; clock_gettime(CLOCK_MONOTONIC, &t0);
-    uint64_t idx = hsa_queue_add_write_index_relaxed(ctx->queue, 1);
-    hsa_kernel_dispatch_packet_t *pkt = (hsa_kernel_dispatch_packet_t *)ctx->queue->base_address + (idx % ctx->queue->size);
-    memset((char *)pkt + 4, 0, sizeof(*pkt) - 4);
-    pkt->setup = 1; pkt->workgroup_size_x = wg_sz; pkt->workgroup_size_y = 1; pkt->workgroup_size_z = 1;
-    pkt->grid_size_x = grid_wg * wg_sz; pkt->grid_size_y = 1; pkt->grid_size_z = 1;
-    pkt->private_segment_size = ki.priv; pkt->group_segment_size = ki.lds;
-    pkt->kernel_object = ki.obj; pkt->kernarg_address = ka; pkt->completion_signal = sig;
-    uint16_t hdr = (HSA_PACKET_TYPE_KERNEL_DISPATCH << HSA_PACKET_HEADER_TYPE)
-                 | (1 << HSA_PACKET_HEADER_BARRIER)
-                 | (HSA_FENCE_SCOPE_SYSTEM << HSA_PACKET_HEADER_SCACQUIRE_FENCE_SCOPE)
-                 | (HSA_FENCE_SCOPE_SYSTEM << HSA_PACKET_HEADER_SCRELEASE_FENCE_SCOPE);
-    __atomic_store_n((uint16_t *)pkt, hdr, __ATOMIC_RELEASE);
-    hsa_signal_store_screlease(ctx->queue->doorbell_signal, idx);
-    while (hsa_signal_wait_scacquire(sig, HSA_SIGNAL_CONDITION_EQ, 0, UINT64_MAX, HSA_WAIT_STATE_ACTIVE) != 0) {}
-    clock_gettime(CLOCK_MONOTONIC, &t1);
-    hsa_signal_destroy(sig); hsa_amd_memory_pool_free(ka);
-    return (t1.tv_sec - t0.tv_sec) * 1e6 + (t1.tv_nsec - t0.tv_nsec) * 1e-3;
 }
 
 typedef struct {
@@ -410,10 +155,10 @@ typedef struct {
     double rms_rel;       // ||got - ref||_2 / ||ref||_2
     double max_abs_sum_r; // max_i |got_i - ref_i| / sum_k |x_k w_k|
     size_t bad;
-} ErrStats;
+} DenseErrStats;
 
-static ErrStats eval_err(const float *got, const double *ref, const double *abs_sum, size_t n, double rms_lim, double abs_sum_lim, double atol) {
-    ErrStats st = { 0 };
+static DenseErrStats eval_err_abssum(const float *got, const double *ref, const double *abs_sum, size_t n, double rms_lim, double abs_sum_lim, double atol) {
+    DenseErrStats st = { 0 };
     double sum_e2 = 0.0, sum_r2 = 0.0;
     for (size_t i = 0; i < n; i++) {
         if (!isfinite(got[i])) { st.bad++; continue; }
@@ -430,7 +175,7 @@ static ErrStats eval_err(const float *got, const double *ref, const double *abs_
     return st;
 }
 
-static void require_pass(const char *tag, ErrStats st, size_t n) {
+static void require_pass_abssum(const char *tag, DenseErrStats st, size_t n) {
     if (st.bad) {
         fprintf(stderr, "FAIL %-48s n=%-7zu rms_rel=%.3e max_abssum_rel=%.3e max_err=%.3e bad=%zu\n",
                 tag, n, st.rms_rel, st.max_abs_sum_r, st.max_err, st.bad);
@@ -526,7 +271,7 @@ static void test_dense(HsaCtx *ctx, const char *name, int C, int K, int wfmt, in
                 Hgot[idx] = (float)f16_to_f64(hy[(size_t)m * N + sigma_col(n)]);
             }
         }
-        require_pass(tag, eval_err(Hgot, Href, Habs, (size_t)n_chk * N, rms_lim, abssum_lim, 0.02 * amp * amp + 1e-4), (size_t)n_chk * N);
+        require_pass_abssum(tag, eval_err_abssum(Hgot, Href, Habs, (size_t)n_chk * N, rms_lim, abssum_lim, 0.02 * amp * amp + 1e-4), (size_t)n_chk * N);
         free(G); free(U); free(Gabs); free(Uabs); free(Href); free(Habs); free(Hgot);
     } else {
         for (int s = 0; s < nsegs; s++) {
@@ -552,7 +297,7 @@ static void test_dense(HsaCtx *ctx, const char *name, int C, int K, int wfmt, in
                     memcpy(Ygot + (size_t)r * N, (const float *)Y[s] + (size_t)m * N, (size_t)N * sizeof(float));
                 }
             }
-            require_pass(tag, eval_err(Ygot, Yref, Yabs, (size_t)n_chk * N, rms_lim, abssum_lim, 1e-4 * amp + 1e-5), (size_t)n_chk * N);
+            require_pass_abssum(tag, eval_err_abssum(Ygot, Yref, Yabs, (size_t)n_chk * N, rms_lim, abssum_lim, 1e-4 * amp + 1e-5), (size_t)n_chk * N);
             free(Yref); free(Yabs); free(Ygot);
         }
     }
@@ -605,7 +350,7 @@ static void test_bf16(HsaCtx *ctx, const char *bf_name, int C, int nsegs, const 
             int m = rows[r];
             memcpy(Gbf + (size_t)r * N, Ybf[s] + (size_t)m * N, (size_t)N * 4);
         }
-        require_pass(t1, eval_err(Gbf, Yref, Yabs, (size_t)n_chk * N, 1e-4, 1e-4, 1e-4), (size_t)n_chk * N);
+        require_pass_abssum(t1, eval_err_abssum(Gbf, Yref, Yabs, (size_t)n_chk * N, 1e-4, 1e-4, 1e-4), (size_t)n_chk * N);
         free(Yref); free(Yabs); free(Gbf);
     }
     hsa_amd_memory_pool_free(X);
@@ -681,19 +426,209 @@ static void test_hc_upmix(HsaCtx *ctx, int C) {
             Yref[(size_t)r * N + n] = 0.25 * s; Yabs[(size_t)r * N + n] = 0.25 * ab;
         }
     }
-    require_pass(t1, eval_err(Ygot, Yref, Yabs, (size_t)n_chk * N, 1e-5, 1e-4, 1e-5), (size_t)n_chk * N);
-    require_pass(t2, eval_err(cq8_deq, Yref, Yabs, (size_t)n_chk * N, 1.5e-2, 2e-2, 2e-2), (size_t)n_chk * N);
+    require_pass_abssum(t1, eval_err_abssum(Ygot, Yref, Yabs, (size_t)n_chk * N, 1e-5, 1e-4, 1e-5), (size_t)n_chk * N);
+    require_pass_abssum(t2, eval_err_abssum(cq8_deq, Yref, Yabs, (size_t)n_chk * N, 1.5e-2, 2e-2, 2e-2), (size_t)n_chk * N);
 
     hsa_amd_memory_pool_free(X); hsa_amd_memory_pool_free(W); hsa_amd_memory_pool_free(Y);
     hsa_amd_memory_pool_free(RES); hsa_amd_memory_pool_free(RSTD); hsa_amd_memory_pool_free(NW); hsa_amd_memory_pool_free(CQ8);
     free(Xf); free(Xd_chk); free(Yref); free(Yabs); free(wr); free(gate); free(Ygot); free(cq8_deq); free(tmp);
 }
 
+static void test_moe_topk_and_group(HsaCtx *ctx) {
+    KernInfo k_topk = get_kern(ctx, "pf_moe_topk");
+    KernInfo k_grp = get_kern(ctx, "pf_moe_group");
+    if (k_topk.lds != 0 || k_topk.karg_sz != 32) {
+        fprintf(stderr, "FAIL pf_moe_topk metadata lds=%u karg=%u\n", k_topk.lds, k_topk.karg_sz);
+        exit(1);
+    }
+    if (k_grp.lds != 53248 || k_grp.karg_sz != 56) {
+        fprintf(stderr, "FAIL pf_moe_group metadata lds=%u karg=%u\n", k_grp.lds, k_grp.karg_sz);
+        exit(1);
+    }
+
+    const int cs[] = { 1, 7, 8, 9, 31, 32, 33, 512, 1023, 1024, 1025, 2011, 2048, 8192, 16384 };
+    const int ncs = (int)(sizeof(cs) / sizeof(cs[0]));
+    const int E = 256;
+
+    for (int ci = 0; ci < ncs; ci++) {
+        int C = cs[ci];
+        int slots = C * 8;
+        size_t grd = 4096;
+
+        // 1. Test pf_moe_topk (including exact 4-way ties on row 0 and last row).
+        float *logits = gpu_alloc(ctx, (size_t)C * E * 4);
+        uint32_t *ids_g = gpu_alloc_guarded(ctx, (size_t)slots * 4, grd);
+        float *w_g = gpu_alloc_guarded(ctx, (size_t)slots * 4, grd);
+        rng_seed(0x544F504BULL ^ (uint64_t)C);
+        for (int r = 0; r < C; r++) {
+            for (int e = 0; e < E; e++) logits[(size_t)r * E + e] = rng_f(-4.0f, 4.0f);
+        }
+        // Plant deterministic ties on row 0 and row C-1 (the halving tree decides tie order).
+        for (int ti = 0; ti < 2; ti++) {
+            int r = (ti == 0) ? 0 : (C - 1);
+            for (int e = 0; e < E; e++) logits[(size_t)r * E + e] = -12.0f;
+            logits[(size_t)r * E + 5] = 4.0f;
+            logits[(size_t)r * E + 17] = 4.0f;
+            logits[(size_t)r * E + 130] = 4.0f;
+            logits[(size_t)r * E + 250] = 4.0f;
+            logits[(size_t)r * E + 3] = 2.0f;
+            logits[(size_t)r * E + 99] = 2.0f;
+            logits[(size_t)r * E + 200] = 2.0f;
+            logits[(size_t)r * E + 255] = 2.0f;
+        }
+        struct __attribute__((packed)) { uint64_t ids, w, logits; uint32_t C, pad; } ka_tk = {
+            (uint64_t)ids_g, (uint64_t)w_g, (uint64_t)logits, (uint32_t)C, 0
+        };
+        uint32_t grid_tk = (uint32_t)((C + 7) / 8);
+        dispatch_sync(ctx, k_topk, grid_tk, 256, &ka_tk, k_topk.karg_sz);
+
+        char t_tk[96]; snprintf(t_tk, sizeof(t_tk), "pf_moe_topk[C=%d]", C);
+        check_guard(t_tk, ids_g, (size_t)slots * 4, grd);
+        check_guard(t_tk, w_g, (size_t)slots * 4, grd);
+
+        double max_w_err = 0.0;
+        for (int r = 0; r < C; r++) {
+            const float *lr = logits + (size_t)r * E;
+            double maxv = lr[0], probs[256], esum = 0.0;
+            for (int e = 1; e < E; e++) if (lr[e] > maxv) maxv = lr[e];
+            for (int e = 0; e < E; e++) { probs[e] = exp((double)lr[e] - maxv); esum += probs[e]; }
+            for (int e = 0; e < E; e++) probs[e] /= esum;
+            uint32_t ref_id[8]; double ref_w[8], wsum = 0.0;
+            double tv[256]; uint32_t ti[256];
+            for (int k = 0; k < 8; k++) {
+                for (int e = 0; e < E; e++) { tv[e] = probs[e]; ti[e] = (uint32_t)e; }
+                for (int s = 128; s >= 1; s >>= 1) {
+                    for (int l = 0; l < s; l++) {
+                        if (tv[l + s] > tv[l]) { tv[l] = tv[l + s]; ti[l] = ti[l + s]; }
+                    }
+                }
+                ref_id[k] = ti[0]; ref_w[k] = tv[0]; wsum += tv[0]; probs[ti[0]] = -1.0;
+            }
+            for (int k = 0; k < 8; k++) {
+                if (ids_g[(size_t)r * 8 + k] != ref_id[k]) {
+                    fprintf(stderr, "FAIL %-44s row=%d k=%d id got=%u ref=%u\n",
+                            t_tk, r, k, ids_g[(size_t)r * 8 + k], ref_id[k]);
+                    exit(1);
+                }
+                double e = fabs((double)w_g[(size_t)r * 8 + k] - ref_w[k] / wsum);
+                if (e > max_w_err) max_w_err = e;
+                if (e > 2e-6 || !isfinite(w_g[(size_t)r * 8 + k])) {
+                    fprintf(stderr, "FAIL %-44s row=%d k=%d w got=%.8f ref=%.8f err=%.3e\n",
+                            t_tk, r, k, w_g[(size_t)r * 8 + k], ref_w[k] / wsum, e);
+                    exit(1);
+                }
+            }
+        }
+        // Check exact halving-tree tie order on row 0 and last row
+        const uint32_t tie_exp[8] = { 130, 250, 17, 5, 200, 3, 99, 255 };
+        for (int k = 0; k < 8; k++) {
+            if (ids_g[k] != tie_exp[k] || ids_g[(size_t)(C - 1) * 8 + k] != tie_exp[k]) {
+                fprintf(stderr, "FAIL %-44s tie break mismatch at k=%d\n", t_tk, k);
+                exit(1);
+            }
+        }
+        printf("PASS %-48s rows=%-6d exact_ids=1 max_w_err=%.3e\n", t_tk, C, max_w_err);
+
+        // Planted negative check for pf_moe_topk at C=16384: boosting expert 7 on row C-1 MUST flip top-1!
+        if (C == 16384) {
+            logits[(size_t)(C - 1) * E + 7] = 10.0f;
+            dispatch_sync(ctx, k_topk, grid_tk, 256, &ka_tk, k_topk.karg_sz);
+            if (ids_g[(size_t)(C - 1) * 8 + 0] == tie_exp[0]) {
+                fprintf(stderr, "FAIL: planted logit boost in pf_moe_topk C=16384 unexpectedly PASSED!\n");
+                exit(1);
+            }
+            printf("PASS planted_pf_moe_topk_c16384_perturb_rejected  got_top0=%u expected_ne=%u (expected reject)\n",
+                   ids_g[(size_t)(C - 1) * 8 + 0], tie_exp[0]);
+        }
+
+        // 2. Test pf_moe_group on mixed uniform + skewed-12 + identical-row routing (BIT-EXACT!).
+        uint32_t *grp_ids = gpu_alloc(ctx, (size_t)slots * 4);
+        float *grp_w = gpu_alloc(ctx, (size_t)slots * 4);
+        rng_seed(0x47524F55ULL ^ (uint64_t)C);
+        for (int t = 0; t < C; t++) {
+            uint32_t *r = grp_ids + (size_t)t * 8;
+            int kind = (t / 37) % 4;
+            if (kind == 3 && t > 0) {
+                memcpy(r, r - 8, 32);
+            } else {
+                for (int j = 0; j < 8; ) {
+                    uint32_t e = (kind == 2) ? (rng_u32() % 12u) : (rng_u32() % 256u);
+                    int dup = 0;
+                    for (int i = 0; i < j; i++) dup |= (r[i] == e);
+                    if (!dup) r[j++] = e;
+                }
+            }
+            for (int j = 0; j < 8; j++) grp_w[(size_t)t * 8 + j] = rng_f(0.01f, 0.99f);
+        }
+        uint32_t *einfo_g = gpu_alloc_guarded(ctx, (size_t)E * 8, grd);
+        uint32_t *stok_g = gpu_alloc_guarded(ctx, (size_t)slots * 4, grd);
+        float *sw_g = gpu_alloc_guarded(ctx, (size_t)slots * 4, grd);
+        uint32_t *tslot_g = gpu_alloc_guarded(ctx, (size_t)slots * 4, grd);
+        struct __attribute__((packed)) {
+            uint64_t topk_ids, topk_w; uint32_t C, pad;
+            uint64_t einfo, slot_tok, slot_w, tok_slot;
+        } ka_grp = {
+            (uint64_t)grp_ids, (uint64_t)grp_w, (uint32_t)C, 0,
+            (uint64_t)einfo_g, (uint64_t)stok_g, (uint64_t)sw_g, (uint64_t)tslot_g
+        };
+        dispatch_sync(ctx, k_grp, 1, 1024, &ka_grp, k_grp.karg_sz);
+
+        char t_grp[96]; snprintf(t_grp, sizeof(t_grp), "pf_moe_group[C=%d]", C);
+        check_guard(t_grp, einfo_g, (size_t)E * 8, grd);
+        check_guard(t_grp, stok_g, (size_t)slots * 4, grd);
+        check_guard(t_grp, sw_g, (size_t)slots * 4, grd);
+        check_guard(t_grp, tslot_g, (size_t)slots * 4, grd);
+
+        uint32_t *einfo_r = calloc((size_t)E * 2, 4);
+        uint32_t *stok_r = malloc((size_t)slots * 4);
+        float *sw_r = malloc((size_t)slots * 4);
+        uint32_t *tslot_r = malloc((size_t)slots * 4);
+        uint32_t cnt[256] = { 0 }, fill[256] = { 0 }, acc = 0;
+        for (int i = 0; i < slots; i++) cnt[grp_ids[i]]++;
+        for (int e = 0; e < E; e++) { einfo_r[2 * e] = acc; einfo_r[2 * e + 1] = cnt[e]; acc += cnt[e]; }
+        for (int t = 0; t < C; t++) for (int j = 0; j < 8; j++) {
+            uint32_t e = grp_ids[(size_t)t * 8 + j];
+            uint32_t s = einfo_r[2 * e] + fill[e]++;
+            stok_r[s] = (uint32_t)t;
+            sw_r[s] = grp_w[(size_t)t * 8 + j];
+            tslot_r[(size_t)t * 8 + j] = s;
+        }
+        if (memcmp(einfo_g, einfo_r, (size_t)E * 8) != 0 ||
+            memcmp(stok_g, stok_r, (size_t)slots * 4) != 0 ||
+            memcmp(sw_g, sw_r, (size_t)slots * 4) != 0 ||
+            memcmp(tslot_g, tslot_r, (size_t)slots * 4) != 0) {
+            fprintf(stderr, "FAIL %-44s bit-exact mismatch against CPU reference\n", t_grp);
+            exit(1);
+        }
+        printf("PASS %-48s slots=%-6d bit_exact=1 (einfo+slot_tok+slot_w+tok_slot)\n", t_grp, slots);
+
+        // Planted negative check at C=16384: swapping two experts on token 16383 MUST be detected!
+        if (C == 16384) {
+            uint32_t tmp_id = grp_ids[(size_t)(C - 1) * 8 + 0];
+            grp_ids[(size_t)(C - 1) * 8 + 0] = grp_ids[(size_t)(C - 1) * 8 + 1];
+            grp_ids[(size_t)(C - 1) * 8 + 1] = tmp_id;
+            dispatch_sync(ctx, k_grp, 1, 1024, &ka_grp, k_grp.karg_sz);
+            if (memcmp(tslot_g, tslot_r, (size_t)slots * 4) == 0) {
+                fprintf(stderr, "FAIL: planted expert swap in pf_moe_group C=16384 unexpectedly PASSED!\n");
+                exit(1);
+            }
+            printf("PASS planted_pf_moe_group_c16384_swap_rejected    (expected reject)\n");
+        }
+
+        free(einfo_r); free(stok_r); free(sw_r); free(tslot_r);
+        hsa_amd_memory_pool_free(logits); hsa_amd_memory_pool_free(ids_g); hsa_amd_memory_pool_free(w_g);
+        hsa_amd_memory_pool_free(grp_ids); hsa_amd_memory_pool_free(grp_w);
+        hsa_amd_memory_pool_free(einfo_g); hsa_amd_memory_pool_free(stok_g);
+        hsa_amd_memory_pool_free(sw_g); hsa_amd_memory_pool_free(tslot_g);
+    }
+}
+
 static void test_moe_h16(HsaCtx *ctx, const char *hgu_name, int gu_fmt, const char *hdn_name, int dn_fmt, int C) {
+    KernInfo k_grp = get_kern(ctx, "pf_moe_group");
     KernInfo k_gu = get_kern(ctx, hgu_name), k_dn = get_kern(ctx, hdn_name), k_cb = get_kern(ctx, "pf_gemm_moe_combine_h");
     int K = 2048, FFN = 512, NOUT = 2048, E = 256, slots = C * 8;
     rng_seed(0x4D4F4500ULL ^ (uint64_t)C ^ (uint64_t)gu_fmt ^ ((uint64_t)dn_fmt << 8));
-    uint32_t *ids = malloc((size_t)slots * 4); float *wts = malloc((size_t)slots * 4);
+    uint32_t *ids = gpu_alloc(ctx, (size_t)slots * 4); float *wts = gpu_alloc(ctx, (size_t)slots * 4);
     for (int t = 0; t < C; t++) {
         float ws = 0;
         for (int j = 0; j < 8; j++) { ids[t * 8 + j] = (uint32_t)((t * 7 + j * 13) % E); wts[t * 8 + j] = rng_f(0.05f, 1.0f); ws += wts[t * 8 + j]; }
@@ -701,13 +636,14 @@ static void test_moe_h16(HsaCtx *ctx, const char *hgu_name, int gu_fmt, const ch
     }
     uint32_t *einfo = gpu_alloc(ctx, (size_t)E * 8), *slot_tok = gpu_alloc(ctx, (size_t)slots * 4), *tok_slot = gpu_alloc(ctx, (size_t)slots * 4);
     float *slot_w = gpu_alloc(ctx, (size_t)slots * 4);
-    uint32_t cnt[256] = { 0 }, fill[256] = { 0 }, acc = 0;
-    for (int i = 0; i < slots; i++) cnt[ids[i]]++;
-    for (int e = 0; e < E; e++) { einfo[2 * e] = acc; einfo[2 * e + 1] = cnt[e]; acc += cnt[e]; }
-    for (int t = 0; t < C; t++) for (int j = 0; j < 8; j++) {
-        uint32_t e = ids[t * 8 + j], s = einfo[2 * e] + fill[e]++;
-        slot_tok[s] = (uint32_t)t; slot_w[s] = wts[t * 8 + j]; tok_slot[t * 8 + j] = s;
-    }
+    struct __attribute__((packed)) {
+        uint64_t topk_ids, topk_w; uint32_t C, pad;
+        uint64_t einfo, slot_tok, slot_w, tok_slot;
+    } ka_grp = {
+        (uint64_t)ids, (uint64_t)wts, (uint32_t)C, 0,
+        (uint64_t)einfo, (uint64_t)slot_tok, (uint64_t)slot_w, (uint64_t)tok_slot
+    };
+    dispatch_sync(ctx, k_grp, 1, 1024, &ka_grp, k_grp.karg_sz);
 
     int rows[16];
     int n_chk = pick_spread_rows(C, rows, 16);
@@ -776,12 +712,12 @@ static void test_moe_h16(HsaCtx *ctx, const char *hgu_name, int gu_fmt, const ch
         }
     }
     // Tight MoE tolerance (~3-5x measured rms_rel 3.5e-4..9.0e-4)
-    require_pass(tag, eval_err(OutGot, OutRef, OutAbs, (size_t)n_chk * NOUT, 3.0e-3, 3.0e-3, 1e-2), (size_t)n_chk * NOUT);
+    require_pass_abssum(tag, eval_err_abssum(OutGot, OutRef, OutAbs, (size_t)n_chk * NOUT, 3.0e-3, 3.0e-3, 1e-2), (size_t)n_chk * NOUT);
 
     // For C=8192, also plant a single error in the LAST checked token (token 8191) and prove the checker rejects it!
     if (C == 8192) {
         OutGot[(size_t)(n_chk - 1) * NOUT + (NOUT - 1)] += 5.0f;
-        ErrStats st_late = eval_err(OutGot, OutRef, OutAbs, (size_t)n_chk * NOUT, 3.0e-3, 3.0e-3, 1e-2);
+        DenseErrStats st_late = eval_err_abssum(OutGot, OutRef, OutAbs, (size_t)n_chk * NOUT, 3.0e-3, 3.0e-3, 1e-2);
         if (st_late.bad == 0) {
             fprintf(stderr, "FAIL: planted late-row error at MoE token 8191 unexpectedly PASSED!\n");
             exit(1);
@@ -790,11 +726,12 @@ static void test_moe_h16(HsaCtx *ctx, const char *hgu_name, int gu_fmt, const ch
                rows[n_chk - 1], st_late.rms_rel, st_late.bad);
     }
 
+    hsa_amd_memory_pool_free(ids); hsa_amd_memory_pool_free(wts);
     hsa_amd_memory_pool_free(einfo); hsa_amd_memory_pool_free(slot_tok); hsa_amd_memory_pool_free(slot_w);
     hsa_amd_memory_pool_free(tok_slot); hsa_amd_memory_pool_free(X); hsa_amd_memory_pool_free(Wg);
     hsa_amd_memory_pool_free(Wu); hsa_amd_memory_pool_free(Wd); hsa_amd_memory_pool_free(H);
     hsa_amd_memory_pool_free(Ypair); hsa_amd_memory_pool_free(Out);
-    free(ids); free(wts); free(Xf); free(Xd_chk); free(OutRef); free(OutAbs); free(OutGot); free(wg_r); free(wu_r); free(wd_r); free(h_row);
+    free(Xf); free(Xd_chk); free(OutRef); free(OutAbs); free(OutGot); free(wg_r); free(wu_r); free(wd_r); free(h_row);
 }
 
 static void test_planted_mutants(HsaCtx *ctx) {
@@ -831,7 +768,7 @@ static void test_planted_mutants(HsaCtx *ctx) {
     float *Ygot = malloc((size_t)n_chk * N * 4);
     dispatch_sync(ctx, wrong, 256, 128, &ka, wrong.karg_sz);
     for (int r = 0; r < n_chk; r++) memcpy(Ygot + (size_t)r * N, Y + (size_t)rows[r] * N, (size_t)N * 4);
-    ErrStats st_wrong = eval_err(Ygot, Yref, Yabs, (size_t)n_chk * N, 5e-3, 1e-3, 1e-3);
+    DenseErrStats st_wrong = eval_err_abssum(Ygot, Yref, Yabs, (size_t)n_chk * N, 5e-3, 1e-3, 1e-3);
     if (st_wrong.bad == 0) {
         fprintf(stderr, "FAIL: planted wrong kernel (Q4_0 kernel on Q8_0 weights) unexpectedly PASSED!\n");
         exit(1);
@@ -844,7 +781,7 @@ static void test_planted_mutants(HsaCtx *ctx) {
     check_guard("planted_late_row_dense", Y, (size_t)C * N * 4, (size_t)32 * N * 4);
     for (int r = 0; r < n_chk; r++) memcpy(Ygot + (size_t)r * N, Y + (size_t)rows[r] * N, (size_t)N * 4);
     Ygot[(size_t)(n_chk - 1) * N + 0] += 2.0f;
-    ErrStats st_late = eval_err(Ygot, Yref, Yabs, (size_t)n_chk * N, 5e-3, 1e-3, 1e-3);
+    DenseErrStats st_late = eval_err_abssum(Ygot, Yref, Yabs, (size_t)n_chk * N, 5e-3, 1e-3, 1e-3);
     if (st_late.bad == 0) {
         fprintf(stderr, "FAIL: planted late-row error at dense row 2010 unexpectedly PASSED!\n");
         exit(1);
@@ -861,7 +798,7 @@ int main(int argc, char **argv) {
     if (argc < 2) { fprintf(stderr, "Usage: %s <wave1a_gfx1151.hsaco>\n", argv[0]); return 2; }
     HsaCtx ctx;
     hsa_ctx_init(&ctx, argv[1]);
-    printf("=== WAVE 1A GFX1151 DIRECT-ROCr HSA PARITY (22 KERNELS, C=2048 & C=2011, C=8192 MoE, OOB GUARDS, PLANTED MUTANTS) ===\n");
+    printf("=== WAVE 1A + 1.5 GFX1151 DIRECT-ROCr HSA PARITY (24 KERNELS, C=2048/2011, C=1..16384 ROUTE, ALL 3 MOE PAIRS AT C=8192) ===\n");
 
     int n_gdn[] = { 12288 }, n_qsa[] = { 8192, 512, 512 }, n_out[] = { 2048 }, n_shgu[] = { 512, 512 };
     int n_ba[] = { 64 }, n_hcdn[] = { 260 }, n_rtr[] = { 256 }, n_ple[] = { 8192, 2048 }, n_idx[] = { 512, 128 };
@@ -905,16 +842,21 @@ int main(int argc, char **argv) {
         test_bf16(&ctx, "pf_gemm_bf16_indexer_c2048", C, 2, n_idx, 640);
     }
 
-    // 5. MoE FP16 WMMA c2048 + combine_h (6 kernels, C=19 and C=8192 with spread tokens incl. 0 & 8191)
+    // 5. Wave 1.5 MoE routing kernels (pf_moe_topk + pf_moe_group, C=1..16384, ties, bit-exact, planted swap)
+    test_moe_topk_and_group(&ctx);
+
+    // 6. MoE FP16 WMMA c2048 + combine_h fed by GPU pf_moe_group (C=19 and ALL 3 quant pairs at C=8192)
     test_moe_h16(&ctx, "pf_gemm_moe_hgu_iq4xs_c2048", FMT_IQ4_XS, "pf_gemm_moe_hdn_q5k_y16_c2048", FMT_Q5_K, 19);
     test_moe_h16(&ctx, "pf_gemm_moe_hgu_q4k_c2048",   FMT_Q4_K,   "pf_gemm_moe_hdn_q6k_y16_c2048", FMT_Q6_K, 19);
     test_moe_h16(&ctx, "pf_gemm_moe_hgu_q5k_c2048",   FMT_Q5_K,   "pf_gemm_moe_hdn_q5k_y16_c2048", FMT_Q5_K, 19);
+    test_moe_h16(&ctx, "pf_gemm_moe_hgu_iq4xs_c2048", FMT_IQ4_XS, "pf_gemm_moe_hdn_q5k_y16_c2048", FMT_Q5_K, 8192);
     test_moe_h16(&ctx, "pf_gemm_moe_hgu_q4k_c2048",   FMT_Q4_K,   "pf_gemm_moe_hdn_q5k_y16_c2048", FMT_Q5_K, 8192);
+    test_moe_h16(&ctx, "pf_gemm_moe_hgu_q5k_c2048",   FMT_Q5_K,   "pf_gemm_moe_hdn_q6k_y16_c2048", FMT_Q6_K, 8192);
 
-    // 6. Mandatory planted negative checks (wrong kernel + late-row single-element tamper)
+    // 7. Mandatory planted negative checks (wrong kernel + late-row single-element tamper)
     test_planted_mutants(&ctx);
 
-    printf("ALL 22 WAVE 1A GFX1151 KERNELS (C=2048/2011, C=8192 MoE, OOB GUARDS, PLANTED MUTANTS) PASSED!\n");
+    printf("ALL 24 WAVE 1A + 1.5 GFX1151 KERNELS (C=2048/2011, C=1..16384 ROUTE, ALL 3 MOE PAIRS AT C=8192) PASSED!\n");
     hsa_shut_down();
     return 0;
 }

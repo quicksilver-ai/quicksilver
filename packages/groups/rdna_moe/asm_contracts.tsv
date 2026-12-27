@@ -38,3 +38,5 @@ kernels/gfx1151/pf_gemm_moe_hdn_q6k_y16_c2048.s	gfx1151	pf_gemm_moe_hdn_q6k_y16_
 kernels/gfx1151/pf_gemm_moe_hgu_iq4xs_c2048.s	gfx1151	pf_gemm_moe_hgu_iq4xs_c2048	36864	56	232	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
 kernels/gfx1151/pf_gemm_moe_hgu_q4k_c2048.s	gfx1151	pf_gemm_moe_hgu_q4k_c2048	36864	56	234	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
 kernels/gfx1151/pf_gemm_moe_hgu_q5k_c2048.s	gfx1151	pf_gemm_moe_hgu_q5k_c2048	36864	56	242	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
+kernels/gfx1151/pf_moe_group.s	gfx1151	pf_moe_group	53248	56	88	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
+kernels/gfx1151/pf_moe_topk.s	gfx1151	pf_moe_topk	0	32	48	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
