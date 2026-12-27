@@ -95,7 +95,6 @@ pub fn applyDeclaredKind(a: Allocator, io: std.Io, dep: *manifest.DepSpec, fetch
 
     var probe = options;
     probe.store_root = probe_root;
-    probe.allow_resolution = true;
     probe.run_builds = false;
     probe.enforce_approval = false;
     var entry = try fetcher.installDepWithOptions(a, io, dep, options.target_triple.backend, probe);

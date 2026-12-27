@@ -391,6 +391,8 @@ fn applyDeclaredKind(ctx: *Ctx, m: *manifest.Manifest, dep: *manifest.DepSpec, o
     defer rc.deinit(ctx.gpa);
     const triple = rc.triple();
     try package_arg.applyDeclaredKind(ctx.gpa, ctx.io, dep, .{
+        // `qpk install` refuses a branch, tag or range without a lock, so it must not fetch one here.
+        .allow_resolution = opts.mode != .install,
         .target_triple = triple,
         .tool_env = ctx.cli_env.toolEnv(),
         .home_env = ctx.cli_env.homeEnv(),

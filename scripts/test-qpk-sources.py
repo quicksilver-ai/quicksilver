@@ -630,6 +630,16 @@ class PackageArguments(unittest.TestCase):
         self.call("install", "github:fixture/hublib@"+spec.rpartition("@")[2])
         self.assert_installed("libs", "hublib")
 
+    def test_install_refuses_moving_ref_before_download(self):
+        spec = self.git_package("moving", self.declared("  kind: lib\n", "moving")).rpartition("@")[0]
+        shutil.rmtree(self.root/"moving")
+        before = self.manifest.read_bytes()
+        for ref in ("main", "v1.0.0", "^1.0.0"):
+            with self.subTest(ref=ref):
+                r = self.call("install", f"{spec}@{ref}", reject=True)
+                self.assertIn("UnboundEdge", r.stderr)
+                self.assertEqual(self.manifest.read_bytes(), before)
+
     def test_install_keeps_kernel_without_declared_kind(self):
         self.call("install", self.git_package("nokind", self.declared("", "nokind")))
         self.assert_installed("kernels", "nokind")
