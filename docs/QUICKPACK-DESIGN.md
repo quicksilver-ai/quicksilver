@@ -134,7 +134,13 @@ qpk creates the user-global manifest for `add`, and for `install` when an argume
 
 ### Short names
 
-**Ships.** A short name replaces the full spec of a first-party package ([short_names.zig](../packages/quickpack/src/short_names.zig)). `qsrv` and `quickserve` stand for `packages/quickserve`, and `quickdevice` stands for `packages/quickdevice`. qpk expands a short name to `github:quicksilver-ai/quicksilver//<subdir>@<commit>`. The commit is the one that the running `qpk` was built from, or `main` when qpk was built outside a Git checkout. `qpk --version` prints this commit. `qpk add` always expands a short name. `qpk install` expands it only when the manifest has no dependency with that name. `qpk remove` looks for the name as given first, so `qpk remove qsrv` removes `quickserve` unless a dependency is named `qsrv`.
+**Ships.** A short name replaces the full spec of a first-party package ([short_names.zig](../packages/quickpack/src/short_names.zig)). `qsrv` and `quickserve` stand for `packages/quickserve`, and `quickdevice` stands for `packages/quickdevice`. qpk expands a short name to `github:quicksilver-ai/quicksilver//<subdir>@<commit>`. The commit is the one that the running `qpk` was built from, or `main` when qpk was built outside a Git checkout. `qpk --version` prints this commit.
+
+One rule holds for every command that takes a package argument ([package_arg.zig](../packages/quickpack/src/package_arg.zig)). A dependency in the manifest wins: first one with exactly that name, then the one that the short name stands for. So with a declared `quickserve`, `qsrv` means that dependency, unless another one is named `qsrv`. Only `add`, `install` and `approve` expand a short name that the manifest does not declare.
+
+`qpk add qsrv` keeps a declared `quickserve`: it prints how the package is declared and how to replace it, and then installs it. With a flag that would change the entry, such as `--version`, it fails. With `--name`, it adds a new entry.
+
+`add`, `install` and `approve` read the kind of a new `github:`, `git+` or `path:` package from its `package.kind`. A package without one is a kernel, or a lib for `path:`. `add --kind` sets another kind. `add --no-install` does not download a `github:` or `git+` package, so it says that the kind is not known.
 
 ### Package commands (`bin:`)
 

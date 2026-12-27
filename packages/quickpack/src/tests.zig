@@ -5266,6 +5266,21 @@ fn repoRootPrefix(io: std.Io) []const u8 {
     return "";
 }
 
+test "short names: every table row has the name and kind that its package declares (#1891)" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    for (short_names_mod.TABLE) |entry| {
+        const full = try std.fmt.allocPrint(alloc, "{s}{s}/quickpack.yaml", .{ repoRootPrefix(io), entry.subdir });
+        defer alloc.free(full);
+        const txt = try std.Io.Dir.cwd().readFileAlloc(io, full, alloc, .limited(manifest.manifest_max_bytes));
+        defer alloc.free(txt);
+        var m = try manifest.Manifest.parseFromYaml(alloc, txt);
+        defer m.deinit();
+        try std.testing.expectEqualStrings(entry.package_name, m.name);
+        try std.testing.expectEqual(@as(?manifest.DepKind, entry.kind), m.package_kind);
+    }
+}
+
 test "qsyaml: all shipped manifests, recipes, adapters, and locks decode cleanly" {
     const alloc = std.testing.allocator;
     const io = std.testing.io;
@@ -15468,4 +15483,5 @@ test "standalone (#1784): an internal package is refused, except as a source_onl
 
 test {
     _ = short_names_scan;
+    _ = @import("package_arg.zig");
 }
