@@ -44,6 +44,8 @@ const publish_release = @import("publish_release.zig");
 const release_fetch = @import("release_fetch.zig");
 const config = @import("config.zig");
 const trust = @import("trust.zig");
+const publisher_keys = @import("publisher_keys.zig");
+const registry = @import("registry.zig");
 
 const version = @import("version.zig");
 const SKILL_MD = @embedFile("quickpack_skill");
@@ -3150,6 +3152,10 @@ fn cmdPublish(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     const remote = parsed.get("--remote") orelse "origin";
     const cli_sign_key = parsed.get("--sign-key");
     const no_sign = parsed.has("--no-sign");
+    const register_mode = parsed.has("--register") or parsed.has("--registry-only");
+    const registry_only = parsed.has("--registry-only");
+    const cli_registry_url = parsed.get("--registry");
+    const cli_registry_key = parsed.get("--registry-key");
     const extra_assets = try parsed.getAllAlloc(allocator, "--asset");
     defer allocator.free(extra_assets);
     const explicit_ep = parsed.get("--endpoint");
@@ -3157,6 +3163,14 @@ fn cmdPublish(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     if (!has_check and !has_apply) {
         std.debug.print("qpk publish: expected exactly one mode flag (--check or --apply)\n", .{});
         cli_args.printUsage(allocator, parsed.parent, parsed.spec);
+        return error.InvalidArgs;
+    }
+    if (registry_only and has_check) {
+        std.debug.print("qpk publish: --registry-only can only be used with --apply\n", .{});
+        return error.InvalidArgs;
+    }
+    if (cli_registry_key != null and !register_mode) {
+        std.debug.print("qpk publish: --registry-key requires --register (or --registry-only)\n", .{});
         return error.InvalidArgs;
     }
     if (source_archive != null and filter_pkg == null) {
@@ -3178,14 +3192,22 @@ fn cmdPublish(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     defer if (effective_sign_key_owned) |sk| allocator.free(sk);
     if (!no_sign) {
         if (cli_sign_key) |raw_k| {
-            effective_sign_key_owned = config.expandTildeAlloc(allocator, raw_k, ctx.cli_env.homeEnv()) catch |err| {
-                std.debug.print("qpk publish: cannot resolve --sign-key '{s}' ({s})\n", .{ raw_k, @errorName(err) });
-                return error.InvalidArgs;
-            };
-        } else if (eff_pub_cfg.sign) {
+            const is_managed_name = publisher_keys.isValidKeyName(raw_k) and std.mem.indexOfScalar(u8, raw_k, '/') == null;
+            if (is_managed_name) {
+                effective_sign_key_owned = publisher_keys.resolveKeySpecPathAlloc(allocator, ctx.cli_env.homeEnv(), raw_k) catch |err| {
+                    std.debug.print("qpk publish: cannot resolve --sign-key '{s}' ({s})\n", .{ raw_k, @errorName(err) });
+                    return error.InvalidArgs;
+                };
+            } else {
+                effective_sign_key_owned = config.expandTildeAlloc(allocator, raw_k, ctx.cli_env.homeEnv()) catch |err| {
+                    std.debug.print("qpk publish: cannot resolve --sign-key '{s}' ({s})\n", .{ raw_k, @errorName(err) });
+                    return error.InvalidArgs;
+                };
+            }
+        } else if (eff_pub_cfg.sign or register_mode) {
             if (eff_pub_cfg.signing_key_expanded) |sk| {
                 effective_sign_key_owned = try allocator.dupe(u8, sk);
-            } else {
+            } else if (eff_pub_cfg.sign) {
                 std.debug.print(
                     "qpk publish: publish.sign is true in config, but publish.signing_key is not set; run `qpk config set publish.signing_key <path>` or pass `--sign-key <path>` / `--no-sign`\n",
                     .{},
@@ -3195,6 +3217,119 @@ fn cmdPublish(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
         }
     }
     const sign_key: ?[]const u8 = effective_sign_key_owned;
+
+    // Pre-flight registry state when `--register` / `--registry-only` is opted in (#1997).
+    var reg_base_url: ?[]u8 = null;
+    defer if (reg_base_url) |u| allocator.free(u);
+    var reg_repo_slug: ?[]u8 = null;
+    defer if (reg_repo_slug) |s| allocator.free(s);
+    var reg_org_name: ?[]u8 = null;
+    defer if (reg_org_name) |o| allocator.free(o);
+    var reg_release_pub: ?trust.SshPublicKeyInfo = null;
+    defer if (reg_release_pub) |*p| p.deinit(allocator);
+    var reg_signer_key_path: ?[]u8 = null;
+    defer if (reg_signer_key_path) |p| allocator.free(p);
+    var reg_signer_pub: ?trust.SshPublicKeyInfo = null;
+    defer if (reg_signer_pub) |*p| p.deinit(allocator);
+    var reg_signer_role: registry.Role = .member;
+    var reg_already_listed = false;
+    var reg_org_revision: ?[]u8 = null;
+    defer if (reg_org_revision) |r| allocator.free(r);
+
+    if (register_mode) {
+        const sk = sign_key orelse {
+            std.debug.print(
+                "qpk publish: --register requires signing; configure `qpk key select <key>` or pass `--sign-key <key>`\n",
+                .{},
+            );
+            return error.InvalidArgs;
+        };
+        const raw_reg = cli_registry_url orelse ctx.cli_env.cfg.get(.qpk_registry_url);
+        reg_base_url = registry.normalizeRegistryBaseUrlAlloc(allocator, raw_reg) catch |err| {
+            std.debug.print("qpk publish: invalid registry URL ({s})\n", .{@errorName(err)});
+            return error.InvalidArgs;
+        };
+        const slug = (try publish_release.resolveRemoteRepoSlugAlloc(allocator, io, wt.top, remote, ctx.cli_env.toolEnv())) orelse {
+            std.debug.print("qpk publish: --register requires remote '{s}' to point to a public GitHub owner/repo\n", .{remote});
+            return error.CommandFailed;
+        };
+        reg_repo_slug = slug;
+        const parsed_slug = registry.validateRepoSlug(slug) catch {
+            std.debug.print("qpk publish: invalid GitHub repository slug '{s}'\n", .{slug});
+            return error.CommandFailed;
+        };
+        if (std.mem.eql(u8, reg_base_url.?, registry.DEFAULT_REGISTRY_URL) and !publish_release.isPublicGithubRepo(allocator, io, slug, ctx.cli_env.cfg.get(.qpk_github_api_url), ctx.cli_env.toolEnv())) {
+            std.debug.print("qpk publish: registry listing requires confirmed public GitHub visibility\n", .{});
+            return error.CommandFailed;
+        }
+        reg_org_name = try allocator.dupe(u8, parsed_slug.owner);
+
+        // Validate release signing key (OpenSSH key required for third-party registry workflow).
+        const key_fmt = try publish_release.validatePublishSigningKeyForRepo(allocator, sk, slug, false);
+        if (key_fmt == .ssh) {
+            reg_release_pub = trust.deriveSshPublicKeyFromSigningKeyAlloc(allocator, io, sk, ctx.cli_env.toolEnv()) catch |err| {
+                std.debug.print("qpk publish: failed to extract release signing public key '{s}' ({s})\n", .{ sk, @errorName(err) });
+                return error.CommandFailed;
+            };
+        }
+
+        // Resolve registry signer key: explicit `--registry-key`, or reuse release SSH key.
+        if (cli_registry_key) |raw_rk| {
+            const rk_path = publisher_keys.resolveKeySpecPathAlloc(allocator, ctx.cli_env.homeEnv(), raw_rk) catch |err| {
+                std.debug.print("qpk publish: cannot resolve --registry-key '{s}' ({s})\n", .{ raw_rk, @errorName(err) });
+                return error.InvalidArgs;
+            };
+            errdefer allocator.free(rk_path);
+            reg_signer_pub = trust.deriveSshPublicKeyFromSigningKeyAlloc(allocator, io, rk_path, ctx.cli_env.toolEnv()) catch |err| {
+                std.debug.print("qpk publish: invalid --registry-key '{s}' ({s})\n", .{ raw_rk, @errorName(err) });
+                return error.InvalidArgs;
+            };
+            reg_signer_key_path = rk_path;
+        } else {
+            if (reg_release_pub == null) {
+                std.debug.print(
+                    "qpk publish: release key '{s}' is not an OpenSSH key; pass `--registry-key <ssh-key>` for registry listing\n",
+                    .{sk},
+                );
+                return error.InvalidArgs;
+            }
+            reg_signer_key_path = try allocator.dupe(u8, sk);
+            reg_signer_pub = trust.deriveSshPublicKeyFromSigningKeyAlloc(allocator, io, sk, ctx.cli_env.toolEnv()) catch |err| {
+                std.debug.print("qpk publish: failed to inspect registry signing key '{s}' ({s})\n", .{ sk, @errorName(err) });
+                return error.CommandFailed;
+            };
+        }
+
+        // Read-only pre-flight check against `GET /api/orgs` (validates org + role before any mutation).
+        var org_info = registry.fetchOrg(allocator, io, reg_base_url.?, reg_org_name.?, ctx.cli_env.toolEnv()) catch |err| {
+            std.debug.print("qpk publish: registry preflight failed for org '{s}' at '{s}' ({s})\n", .{
+                reg_org_name.?,
+                reg_base_url.?,
+                @errorName(err),
+            });
+            return err;
+        };
+        defer org_info.deinit(allocator);
+
+        const signer_fp = reg_signer_pub.?.fingerprint;
+        const principal = org_info.findPrincipalByFingerprint(signer_fp) orelse {
+            std.debug.print(
+                "qpk publish: registry signer {s} is not enrolled in org '{s}' on {s}; enroll it or pass `--registry-key <enrolled-key>`\n",
+                .{ signer_fp, org_info.id, reg_base_url.? },
+            );
+            return error.UnauthorizedRole;
+        };
+        if (!principal.role.canAddRepo()) {
+            std.debug.print(
+                "qpk publish: principal {s} with role '{s}' cannot add listings to org '{s}'\n",
+                .{ signer_fp, principal.role.label(), org_info.id },
+            );
+            return error.UnauthorizedRole;
+        }
+        reg_signer_role = principal.role;
+        reg_already_listed = org_info.hasRepo(slug);
+        if (org_info.revision) |rev| reg_org_revision = try allocator.dupe(u8, rev);
+    }
 
     const is_monorepo = try commitHasMonorepoPackages(allocator, io, env_map, wt.top, wt.head);
 
@@ -3457,6 +3592,66 @@ fn cmdPublish(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     }
 
     if (!check_only and !tag_only) {
+        if (registry_only) {
+            // Safe listing-only retry: verify every existing public GitHub release before touching
+            // the registry; NEVER overwrite, duplicate, or delete any GitHub release (#1997).
+            for (packages.items) |p| {
+                try publish_release.verifyExistingPublicRelease(
+                    allocator,
+                    io,
+                    wt.top,
+                    remote,
+                    reg_repo_slug.?,
+                    p.tag,
+                    wt.head,
+                    ctx.cli_env.toolEnv(),
+                );
+                try writeStdoutFmt(allocator, io, "verified existing GitHub release https://github.com/{s}/releases/tag/{s} ({s})\n", .{
+                    reg_repo_slug.?,
+                    p.tag,
+                    wt.head,
+                });
+            }
+            if (reg_release_pub) |rp| {
+                try writeStdoutFmt(allocator, io, "release signer: {s}\n", .{rp.fingerprint});
+            }
+            try writeStdoutFmt(allocator, io, "registry signer: {s} (role={s})\n", .{
+                reg_signer_pub.?.fingerprint,
+                reg_signer_role.label(),
+            });
+            if (reg_already_listed) {
+                try writeStdoutFmt(allocator, io, "registry: {s} already listed in org '{s}' on {s} (no-op)\n", .{
+                    reg_repo_slug.?,
+                    reg_org_name.?,
+                    reg_base_url.?,
+                });
+                return;
+            }
+            const add_intent: registry.ActionIntent = .{
+                .org = reg_org_name.?,
+                .action = .add,
+                .actor_fingerprint = reg_signer_pub.?.fingerprint,
+                .repo = reg_repo_slug.?,
+                .revision = reg_org_revision,
+            };
+            var cres = try registry.executeSignedAction(
+                allocator,
+                io,
+                reg_base_url.?,
+                reg_signer_key_path.?,
+                &reg_signer_pub.?,
+                &add_intent,
+                ctx.cli_env.toolEnv(),
+            );
+            defer cres.deinit(allocator);
+            try writeStdoutFmt(allocator, io, "registry: listed {s} in org '{s}' on {s}\n", .{
+                reg_repo_slug.?,
+                reg_org_name.?,
+                reg_base_url.?,
+            });
+            return;
+        }
+
         try publish_release.ensurePublishPreflight(
             allocator,
             io,
@@ -3466,8 +3661,19 @@ fn cmdPublish(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
             assume_yes,
             ctx.cli_env.toolEnv(),
         );
+        if (register_mode) {
+            if (reg_release_pub) |rp| {
+                try writeStdoutFmt(allocator, io, "release signer: {s}\n", .{rp.fingerprint});
+            }
+            try writeStdoutFmt(allocator, io, "registry signer: {s} (role={s})\n", .{
+                reg_signer_pub.?.fingerprint,
+                reg_signer_role.label(),
+            });
+        }
         for (skipped.items) |s| try writeStdoutFmt(allocator, io, "skip {s} (publish: false)\n", .{s});
         var publish_failed = false;
+        var published_tags: std.ArrayList([]const u8) = .empty;
+        defer published_tags.deinit(allocator);
         for (packages.items) |p| {
             const pkg_tree = if (std.mem.eql(u8, p.rel, "."))
                 try allocator.dupe(u8, inspect_root)
@@ -3489,6 +3695,7 @@ fn cmdPublish(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
                 .worktree_top = wt.top,
                 .stage_dir = stage_dir,
                 .remote = remote,
+                .notify = !parsed.has("--no-notify") and cli_registry_url == null and ctx.cli_env.cfg.get(.qpk_registry_url) == null,
                 .source_archive_path = staged_source_archive,
                 .extra_assets = extra_assets,
                 .sign_key = sign_key,
@@ -3499,6 +3706,7 @@ fn cmdPublish(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
                 publish_failed = true;
                 continue;
             };
+            try published_tags.append(allocator, p.tag);
             try writeStdoutFmt(allocator, io, "published {s} -> {s} ({d} assets{s})\n", .{
                 p.tag,
                 wt.head,
@@ -3506,7 +3714,61 @@ fn cmdPublish(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
                 if (outcome.resumed_draft) ", resumed draft" else "",
             });
         }
+        // Never list after a failed GitHub release.
         if (publish_failed) return error.CommandFailed;
+
+        if (register_mode) {
+            if (reg_already_listed) {
+                try writeStdoutFmt(allocator, io, "registry: {s} already listed in org '{s}' on {s} (no duplicate listing needed)\n", .{
+                    reg_repo_slug.?,
+                    reg_org_name.?,
+                    reg_base_url.?,
+                });
+            } else {
+                const add_intent: registry.ActionIntent = .{
+                    .org = reg_org_name.?,
+                    .action = .add,
+                    .actor_fingerprint = reg_signer_pub.?.fingerprint,
+                    .repo = reg_repo_slug.?,
+                    .revision = reg_org_revision,
+                };
+                var cres = registry.executeSignedAction(
+                    allocator,
+                    io,
+                    reg_base_url.?,
+                    reg_signer_key_path.?,
+                    &reg_signer_pub.?,
+                    &add_intent,
+                    ctx.cli_env.toolEnv(),
+                ) catch |err| {
+                    std.debug.print(
+                        "qpk publish: PARTIAL SUCCESS — GitHub release published, but registry listing on {s} failed ({s})\n",
+                        .{ reg_base_url.?, @errorName(err) },
+                    );
+                    for (published_tags.items) |t| {
+                        std.debug.print("  release URL: https://github.com/{s}/releases/tag/{s}\n", .{ reg_repo_slug.?, t });
+                    }
+                    if (cli_registry_key) |rk| {
+                        std.debug.print(
+                            "  safe retry (verifies release without modifying GitHub): qpk publish --apply --register --registry-only --sign-key {s} --registry-key {s}\n",
+                            .{ sign_key.?, rk },
+                        );
+                    } else {
+                        std.debug.print(
+                            "  safe retry (verifies release without modifying GitHub): qpk publish --apply --register --registry-only --sign-key {s}\n",
+                            .{sign_key.?},
+                        );
+                    }
+                    return error.CommandFailed;
+                };
+                defer cres.deinit(allocator);
+                try writeStdoutFmt(allocator, io, "registry: listed {s} in org '{s}' on {s}\n", .{
+                    reg_repo_slug.?,
+                    reg_org_name.?,
+                    reg_base_url.?,
+                });
+            }
+        }
         return;
     }
 
@@ -3574,6 +3836,23 @@ fn cmdPublish(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     if (check_only) {
         for (skipped.items) |s| try writeStdoutFmt(allocator, io, "skip {s} (publish: false)\n", .{s});
         for (packages.items) |p| try writeStdoutFmt(allocator, io, "ok {s} ({s})\n", .{ p.tag, p.rel });
+        if (register_mode) {
+            try writeStdoutFmt(allocator, io, "registry: url={s} org={s} repo={s}\n", .{
+                reg_base_url.?,
+                reg_org_name.?,
+                reg_repo_slug.?,
+            });
+            if (reg_release_pub) |rp| {
+                try writeStdoutFmt(allocator, io, "registry: release_signer={s}\n", .{rp.fingerprint});
+            }
+            try writeStdoutFmt(allocator, io, "registry: registry_signer={s} role={s}\n", .{
+                reg_signer_pub.?.fingerprint,
+                reg_signer_role.label(),
+            });
+            try writeStdoutFmt(allocator, io, "registry: listing_change={s}\n", .{
+                if (reg_already_listed) "none (already listed)" else "add",
+            });
+        }
         try writeStdoutFmt(allocator, io, "tag-qpk-packages: {d} package manifest(s) valid\n", .{packages.items.len});
         return;
     }
@@ -4583,6 +4862,705 @@ fn cmdTrustRemove(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     try writeStdoutFmt(ctx.gpa, ctx.io, "removed {d} key(s) for {s}\n", .{ removed, publisher });
 }
 
+fn printKeyError(op: []const u8, err: publisher_keys.Error) void {
+    switch (err) {
+        publisher_keys.Error.InvalidKeyName => std.debug.print("qpk key {s}: invalid key name (use ASCII letters, digits, '.', '_', '-'; no path separators or .pub)\n", .{op}),
+        publisher_keys.Error.KeyAlreadyExists => std.debug.print("qpk key {s}: key already exists; refusing to overwrite (use a new --name/--out or `qpk key rotate`)\n", .{op}),
+        publisher_keys.Error.KeyNotFound => std.debug.print("qpk key {s}: key not found\n", .{op}),
+        publisher_keys.Error.AmbiguousKey => std.debug.print("qpk key {s}: ambiguous key name (matches both managed key and file in current directory; pass an explicit path)\n", .{op}),
+        publisher_keys.Error.FileAlreadyExists => std.debug.print("qpk key {s}: destination file already exists; refusing to overwrite (pass --overwrite to replace)\n", .{op}),
+        publisher_keys.Error.NoSigningKeyConfigured => std.debug.print("qpk key {s}: no signing key configured; run `qpk key generate --select` or `qpk key select <key>`\n", .{op}),
+        publisher_keys.Error.UnsupportedKeyFormat => std.debug.print("qpk key {s}: unsupported key format; OpenSSH Ed25519/ECDSA/RSA keys are required\n", .{op}),
+        publisher_keys.Error.SshKeygenNotFound => std.debug.print("qpk key {s}: ssh-keygen (OpenSSH >= 8.2) is required; install openssh-client\n", .{op}),
+        publisher_keys.Error.NotInGitRepo => std.debug.print("qpk key {s}: --local requires running inside a git repository\n", .{op}),
+        publisher_keys.Error.HomeNotSet => std.debug.print("qpk key {s}: HOME is not set\n", .{op}),
+        else => std.debug.print("qpk key {s}: failed ({s})\n", .{ op, @errorName(err) }),
+    }
+}
+
+fn cmdKeyGenerate(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
+    const name_opt = parsed.get("--name");
+    const out_opt = parsed.get("--out");
+    const do_select = parsed.has("--select");
+    const enable_sign = parsed.has("--enable-sign");
+    const scope: config.ConfigScope = if (parsed.has("--local")) .local else .global;
+
+    var rec = publisher_keys.generateEd25519Key(
+        ctx.gpa,
+        ctx.io,
+        ctx.cli_env.homeEnv(),
+        name_opt,
+        out_opt,
+        ctx.cli_env.toolEnv(),
+    ) catch |err| {
+        printKeyError("generate", err);
+        return err;
+    };
+    defer rec.deinit(ctx.gpa);
+
+    if (do_select) {
+        var sel = publisher_keys.selectSigningKey(
+            ctx.gpa,
+            ctx.io,
+            ctx.cli_env.homeEnv(),
+            ".",
+            rec.path,
+            scope,
+            enable_sign,
+            ctx.cli_env.toolEnv(),
+        ) catch |err| {
+            printKeyError("generate", err);
+            return err;
+        };
+        sel.deinit(ctx.gpa);
+        rec.active_scope = scope;
+    }
+
+    try writeStdoutFmt(ctx.gpa, ctx.io, "generated {s} {s}\npath: {s}\npub:  {s}\n", .{
+        rec.key_type,
+        rec.fingerprint,
+        rec.path,
+        rec.pub_path,
+    });
+    if (rec.active_scope) |sc| {
+        try writeStdoutFmt(ctx.gpa, ctx.io, "selected: publish.signing_key ({s})\n", .{sc.label()});
+    }
+}
+
+fn cmdKeySelect(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
+    const spec = parsed.positional(0).?;
+    const scope: config.ConfigScope = if (parsed.has("--local")) .local else .global;
+    const enable_sign = parsed.has("--enable-sign");
+
+    var rec = publisher_keys.selectSigningKey(
+        ctx.gpa,
+        ctx.io,
+        ctx.cli_env.homeEnv(),
+        ".",
+        spec,
+        scope,
+        enable_sign,
+        ctx.cli_env.toolEnv(),
+    ) catch |err| {
+        printKeyError("select", err);
+        return err;
+    };
+    defer rec.deinit(ctx.gpa);
+
+    try writeStdoutFmt(ctx.gpa, ctx.io, "selected {s} {s} ({s})\npath: {s}\n", .{
+        rec.key_type,
+        rec.fingerprint,
+        scope.label(),
+        rec.path,
+    });
+}
+
+fn cmdKeyList(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
+    _ = parsed;
+    const recs = publisher_keys.listManagedKeys(ctx.gpa, ctx.io, ctx.cli_env.homeEnv(), ".", ctx.cli_env.toolEnv()) catch |err| {
+        printKeyError("list", err);
+        return err;
+    };
+    defer publisher_keys.freeKeyRecords(ctx.gpa, recs);
+
+    if (recs.len == 0) {
+        try writeStdoutFmt(ctx.gpa, ctx.io, "(no publisher keys found; run `qpk key generate --select`)\n", .{});
+        return;
+    }
+    for (recs) |r| {
+        const mark: []const u8 = if (r.active_scope) |sc| switch (sc) {
+            .local => "*[local]",
+            .global => "*[global]",
+        } else "-";
+        try writeStdoutFmt(ctx.gpa, ctx.io, "{s}\t{s}\t{s}\t{s}\t{s}\n", .{
+            mark,
+            r.name,
+            r.key_type,
+            r.fingerprint,
+            r.path,
+        });
+    }
+}
+
+fn cmdKeyInspect(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
+    const spec_opt = parsed.positional(0);
+    var rk = publisher_keys.resolveEffectiveSigningKey(
+        ctx.gpa,
+        ctx.io,
+        ctx.cli_env.homeEnv(),
+        ".",
+        spec_opt,
+        ctx.cli_env.toolEnv(),
+    ) catch |err| {
+        printKeyError("inspect", err);
+        return err;
+    };
+    defer rk.deinit(ctx.gpa);
+
+    try writeStdoutFmt(ctx.gpa, ctx.io, "source:      {s}\npath:        {s}\ntype:        {s}\nfingerprint: {s}\npublic_key:  {s}\n", .{
+        rk.source_label,
+        rk.path,
+        rk.pub_info.key_type,
+        rk.pub_info.fingerprint,
+        rk.pub_info.canonical_line,
+    });
+}
+
+fn cmdKeyExport(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
+    const spec_opt = parsed.positional(0);
+    const out_opt = parsed.get("--out");
+    const overwrite = parsed.has("--overwrite");
+
+    const pub_line = publisher_keys.exportPublicKeyAlloc(
+        ctx.gpa,
+        ctx.io,
+        ctx.cli_env.homeEnv(),
+        ".",
+        spec_opt,
+        ctx.cli_env.toolEnv(),
+    ) catch |err| {
+        printKeyError("export", err);
+        return err;
+    };
+    defer ctx.gpa.free(pub_line);
+
+    if (out_opt) |out_path| {
+        publisher_keys.writeExportedPublicKey(ctx.gpa, out_path, pub_line, overwrite) catch |err| {
+            printKeyError("export", err);
+            return err;
+        };
+        try writeStdoutFmt(ctx.gpa, ctx.io, "exported comment-free public key -> {s}\n", .{out_path});
+    } else {
+        try std.Io.File.stdout().writeStreamingAll(ctx.io, pub_line);
+    }
+}
+
+fn cmdKeyRotate(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
+    const name_opt = parsed.get("--name");
+    const out_opt = parsed.get("--out");
+    const do_select = parsed.has("--select");
+    const enable_sign = parsed.has("--enable-sign");
+    const select_scope: ?config.ConfigScope = if (do_select)
+        (if (parsed.has("--local")) .local else .global)
+    else
+        null;
+
+    var res = publisher_keys.rotateLocalKey(
+        ctx.gpa,
+        ctx.io,
+        ctx.cli_env.homeEnv(),
+        ".",
+        name_opt,
+        out_opt,
+        select_scope,
+        enable_sign,
+        ctx.cli_env.toolEnv(),
+    ) catch |err| {
+        printKeyError("rotate", err);
+        return err;
+    };
+    defer res.deinit(ctx.gpa);
+
+    if (res.old_fingerprint) |ofp| {
+        try writeStdoutFmt(ctx.gpa, ctx.io, "previous: {s} ({s})\n", .{ ofp, res.old_path.? });
+    }
+    try writeStdoutFmt(ctx.gpa, ctx.io, "new:      {s} {s}\npath:     {s}\npub:      {s}\n", .{
+        res.new_key.key_type,
+        res.new_key.fingerprint,
+        res.new_key.path,
+        res.new_key.pub_path,
+    });
+    if (res.selected_scope) |sc| {
+        try writeStdoutFmt(ctx.gpa, ctx.io, "selected: publish.signing_key ({s})\n", .{sc.label()});
+    }
+}
+
+fn resolveRegistryBaseUrl(ctx: *Ctx, parsed: *const cli_args.Parsed) ![]u8 {
+    const raw = parsed.get("--registry") orelse ctx.cli_env.cfg.get(.qpk_registry_url);
+    return registry.normalizeRegistryBaseUrlAlloc(ctx.gpa, raw) catch |err| {
+        std.debug.print("qpk registry: invalid registry URL ({s})\n", .{@errorName(err)});
+        return err;
+    };
+}
+
+fn resolvePublicKeyInputAlloc(
+    ctx: *Ctx,
+    raw_input: []const u8,
+) !trust.SshPublicKeyInfo {
+    const trimmed = std.mem.trim(u8, raw_input, " \t\r\n");
+    var toks = std.mem.tokenizeAny(u8, trimmed, " \t");
+    if (toks.next()) |first| {
+        if (std.mem.startsWith(u8, first, "ssh-") or
+            std.mem.startsWith(u8, first, "ecdsa-sha2-") or
+            std.mem.startsWith(u8, first, "sk-"))
+        {
+            return trust.canonicalizeAndFingerprintSshPubKeyAlloc(ctx.gpa, ctx.io, trimmed, ctx.cli_env.toolEnv()) catch |err| {
+                std.debug.print("qpk registry: invalid OpenSSH public key line ({s})\n", .{@errorName(err)});
+                return err;
+            };
+        }
+    }
+    const path = publisher_keys.resolveKeySpecPathAlloc(ctx.gpa, ctx.cli_env.homeEnv(), raw_input) catch |err| {
+        printKeyError("resolve", err);
+        return err;
+    };
+    defer ctx.gpa.free(path);
+    return trust.deriveSshPublicKeyFromSigningKeyAlloc(ctx.gpa, ctx.io, path, ctx.cli_env.toolEnv()) catch |err| {
+        std.debug.print("qpk registry: failed to extract public key from '{s}' ({s})\n", .{ path, @errorName(err) });
+        return err;
+    };
+}
+
+fn cmdRegistryOrgs(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
+    const base_url = try resolveRegistryBaseUrl(ctx, parsed);
+    defer ctx.gpa.free(base_url);
+    const as_json = parsed.has("--json");
+
+    const orgs = try registry.fetchOrgs(ctx.gpa, ctx.io, base_url, ctx.cli_env.toolEnv());
+    defer registry.freeOrgs(ctx.gpa, orgs);
+
+    if (as_json) {
+        var out: std.ArrayListUnmanaged(u8) = .empty;
+        defer out.deinit(ctx.gpa);
+        try out.append(ctx.gpa, '[');
+        for (orgs, 0..) |*o, i| {
+            if (i > 0) try out.append(ctx.gpa, ',');
+            const item = try registry.formatOrgJsonAlloc(ctx.gpa, o);
+            defer ctx.gpa.free(item);
+            try out.appendSlice(ctx.gpa, item);
+        }
+        try out.appendSlice(ctx.gpa, "]\n");
+        try std.Io.File.stdout().writeStreamingAll(ctx.io, out.items);
+        return;
+    }
+
+    if (orgs.len == 0) {
+        try writeStdoutFmt(ctx.gpa, ctx.io, "(no organizations registered on {s})\n", .{base_url});
+        return;
+    }
+    for (orgs) |o| {
+        try writeStdoutFmt(ctx.gpa, ctx.io, "{s}\trepos={d}\tprincipals={d}\n", .{
+            o.id,
+            o.repos.len,
+            o.principals.len,
+        });
+    }
+}
+
+fn cmdRegistryShow(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
+    const org_name = parsed.positional(0).?;
+    const base_url = try resolveRegistryBaseUrl(ctx, parsed);
+    defer ctx.gpa.free(base_url);
+    const as_json = parsed.has("--json");
+
+    var org = try registry.fetchOrg(ctx.gpa, ctx.io, base_url, org_name, ctx.cli_env.toolEnv());
+    defer org.deinit(ctx.gpa);
+
+    if (as_json) {
+        const js = try registry.formatOrgJsonAlloc(ctx.gpa, &org);
+        defer ctx.gpa.free(js);
+        try writeStdoutFmt(ctx.gpa, ctx.io, "{s}\n", .{js});
+        return;
+    }
+
+    try writeStdoutFmt(ctx.gpa, ctx.io, "org: {s}\n", .{org.id});
+    if (org.description) |d| {
+        if (d.len > 0) try writeStdoutFmt(ctx.gpa, ctx.io, "description: {s}\n", .{d});
+    }
+    if (org.revision) |r| {
+        try writeStdoutFmt(ctx.gpa, ctx.io, "revision: {s}\n", .{r});
+    }
+    try writeStdoutFmt(ctx.gpa, ctx.io, "repos ({d}):\n", .{org.repos.len});
+    for (org.repos) |r| try writeStdoutFmt(ctx.gpa, ctx.io, "  {s}\n", .{r});
+    try writeStdoutFmt(ctx.gpa, ctx.io, "principals ({d}):\n", .{org.principals.len});
+    for (org.principals) |p| {
+        try writeStdoutFmt(ctx.gpa, ctx.io, "  {s}\t{s}\t{s}\n", .{
+            p.role.label(),
+            p.alias orelse "-",
+            p.fingerprint,
+        });
+    }
+}
+
+fn cmdRegistryHistory(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
+    const org_name = parsed.positional(0).?;
+    const base_url = try resolveRegistryBaseUrl(ctx, parsed);
+    defer ctx.gpa.free(base_url);
+    const as_json = parsed.has("--json");
+
+    const events = try registry.fetchOrgHistory(ctx.gpa, ctx.io, base_url, org_name, ctx.cli_env.toolEnv());
+    defer registry.freeHistory(ctx.gpa, events);
+
+    if (as_json) {
+        const js = try registry.formatHistoryJsonAlloc(ctx.gpa, events);
+        defer ctx.gpa.free(js);
+        try std.Io.File.stdout().writeStreamingAll(ctx.io, js);
+        return;
+    }
+
+    if (events.len == 0) {
+        try writeStdoutFmt(ctx.gpa, ctx.io, "(no audit history for '{s}')\n", .{org_name});
+        return;
+    }
+    for (events) |ev| {
+        const subject: []const u8 = ev.repo orelse ev.target orelse ev.alias orelse "-";
+        try writeStdoutFmt(ctx.gpa, ctx.io, "{s}\t{s}\tactor={s}\tsubject={s}\n", .{
+            if (ev.timestamp.len > 0) ev.timestamp else "-",
+            ev.action,
+            ev.actor,
+            subject,
+        });
+    }
+}
+
+fn resolveRegistrySignerKey(ctx: *Ctx, parsed: *const cli_args.Parsed) !publisher_keys.ResolvedKey {
+    return publisher_keys.resolveEffectiveSigningKey(
+        ctx.gpa,
+        ctx.io,
+        ctx.cli_env.homeEnv(),
+        ".",
+        parsed.get("--key"),
+        ctx.cli_env.toolEnv(),
+    ) catch |err| {
+        printKeyError("signer", err);
+        return err;
+    };
+}
+
+fn cmdRegistryRegister(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
+    const org_name = parsed.positional(0).?;
+    try registry.validateOrgName(org_name);
+    const base_url = try resolveRegistryBaseUrl(ctx, parsed);
+    defer ctx.gpa.free(base_url);
+    var signer = try resolveRegistrySignerKey(ctx, parsed);
+    defer signer.deinit(ctx.gpa);
+
+    try writeStdoutFmt(ctx.gpa, ctx.io, "registering org '{s}' on {s} with key {s}\n", .{
+        org_name,
+        base_url,
+        signer.pub_info.fingerprint,
+    });
+    const intent: registry.ActionIntent = .{
+        .org = org_name,
+        .action = .register,
+        .actor_fingerprint = signer.pub_info.fingerprint,
+        .public_key = signer.pub_info.canonical_line,
+    };
+    var res = try registry.executeSignedAction(ctx.gpa, ctx.io, base_url, signer.path, &signer.pub_info, &intent, ctx.cli_env.toolEnv());
+    defer res.deinit(ctx.gpa);
+    try writeStdoutFmt(ctx.gpa, ctx.io, "registered org '{s}' (owner {s})\n", .{ org_name, signer.pub_info.fingerprint });
+}
+
+fn cmdRegistryInvite(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
+    const org_name = parsed.positional(0).?;
+    const pubkey_arg = parsed.positional(1).?;
+    try registry.validateOrgName(org_name);
+    const base_url = try resolveRegistryBaseUrl(ctx, parsed);
+    defer ctx.gpa.free(base_url);
+    var signer = try resolveRegistrySignerKey(ctx, parsed);
+    defer signer.deinit(ctx.gpa);
+    var invited = try resolvePublicKeyInputAlloc(ctx, pubkey_arg);
+    defer invited.deinit(ctx.gpa);
+
+    var org = try registry.fetchOrg(ctx.gpa, ctx.io, base_url, org_name, ctx.cli_env.toolEnv());
+    defer org.deinit(ctx.gpa);
+    const actor_p = org.findPrincipalByFingerprint(signer.pub_info.fingerprint) orelse {
+        std.debug.print("qpk registry invite: signer {s} is not enrolled in org '{s}'\n", .{ signer.pub_info.fingerprint, org.id });
+        return error.UnauthorizedRole;
+    };
+    if (!actor_p.role.canInvite()) {
+        std.debug.print("qpk registry invite: role '{s}' cannot invite principals to org '{s}' (requires owner or admin)\n", .{ actor_p.role.label(), org.id });
+        return error.UnauthorizedRole;
+    }
+
+    try writeStdoutFmt(ctx.gpa, ctx.io, "inviting {s} (role=member) to org '{s}' as {s} ({s})\n", .{
+        invited.fingerprint,
+        org.id,
+        signer.pub_info.fingerprint,
+        actor_p.role.label(),
+    });
+    const intent: registry.ActionIntent = .{
+        .org = org.id,
+        .action = .invite,
+        .actor_fingerprint = signer.pub_info.fingerprint,
+        .public_key = invited.canonical_line,
+        .expected_new_fingerprint = invited.fingerprint,
+        .revision = org.revision,
+    };
+    var res = try registry.executeSignedAction(ctx.gpa, ctx.io, base_url, signer.path, &signer.pub_info, &intent, ctx.cli_env.toolEnv());
+    defer res.deinit(ctx.gpa);
+    try writeStdoutFmt(ctx.gpa, ctx.io, "invited {s} as member of '{s}'\n", .{ invited.fingerprint, org.id });
+}
+
+fn runTargetedPrincipalAction(ctx: *Ctx, parsed: *const cli_args.Parsed, action: registry.Action) anyerror!void {
+    const org_name = parsed.positional(0).?;
+    const selector = parsed.positional(1).?;
+    try registry.validateOrgName(org_name);
+    const base_url = try resolveRegistryBaseUrl(ctx, parsed);
+    defer ctx.gpa.free(base_url);
+    var signer = try resolveRegistrySignerKey(ctx, parsed);
+    defer signer.deinit(ctx.gpa);
+
+    var org = try registry.fetchOrg(ctx.gpa, ctx.io, base_url, org_name, ctx.cli_env.toolEnv());
+    defer org.deinit(ctx.gpa);
+
+    const actor_p = org.findPrincipalByFingerprint(signer.pub_info.fingerprint) orelse {
+        std.debug.print("qpk registry {s}: signer {s} is not enrolled in org '{s}'\n", .{ action.name(), signer.pub_info.fingerprint, org.id });
+        return error.UnauthorizedRole;
+    };
+    const target_p = registry.resolvePrincipalInOrg(&org, selector) catch |err| {
+        if (err == registry.Error.PrincipalNotFound) {
+            std.debug.print("qpk registry {s}: no principal matching '{s}' in org '{s}'\n", .{ action.name(), selector, org.id });
+        }
+        return err;
+    };
+
+    const allowed = switch (action) {
+        .promote, .demote, .transfer => actor_p.role.canManageAdmins(),
+        .revoke => actor_p.role.canRevokeRole(target_p.role),
+        else => false,
+    };
+    if (!allowed) {
+        std.debug.print(
+            "qpk registry {s}: role '{s}' cannot perform '{s}' on {s} (role='{s}') in org '{s}'\n",
+            .{ action.name(), actor_p.role.label(), action.name(), target_p.fingerprint, target_p.role.label(), org.id },
+        );
+        return error.UnauthorizedRole;
+    }
+
+    // Always display resolved target fingerprint before signing (binds authorization to fingerprint).
+    try writeStdoutFmt(ctx.gpa, ctx.io, "{s}: target={s} (alias={s}, role={s}) in org '{s}' signed by {s}\n", .{
+        action.name(),
+        target_p.fingerprint,
+        target_p.alias orelse "-",
+        target_p.role.label(),
+        org.id,
+        signer.pub_info.fingerprint,
+    });
+
+    const intent: registry.ActionIntent = .{
+        .org = org.id,
+        .action = action,
+        .actor_fingerprint = signer.pub_info.fingerprint,
+        .target_fingerprint = target_p.fingerprint,
+        .revision = org.revision,
+    };
+    var res = try registry.executeSignedAction(ctx.gpa, ctx.io, base_url, signer.path, &signer.pub_info, &intent, ctx.cli_env.toolEnv());
+    defer res.deinit(ctx.gpa);
+    try writeStdoutFmt(ctx.gpa, ctx.io, "{s}: completed for {s} in org '{s}'\n", .{ action.name(), target_p.fingerprint, org.id });
+    if (action == .revoke) {
+        try writeStdoutFmt(ctx.gpa, ctx.io, "note: revoking registry membership does not revoke GitHub access or remove existing consumer trust pins (`qpk trust`)\n", .{});
+    }
+}
+
+fn cmdRegistryPromote(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
+    return runTargetedPrincipalAction(ctx, parsed, .promote);
+}
+
+fn cmdRegistryDemote(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
+    return runTargetedPrincipalAction(ctx, parsed, .demote);
+}
+
+fn cmdRegistryRevoke(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
+    return runTargetedPrincipalAction(ctx, parsed, .revoke);
+}
+
+fn cmdRegistryTransfer(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
+    return runTargetedPrincipalAction(ctx, parsed, .transfer);
+}
+
+fn cmdRegistryRotate(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
+    const org_name = parsed.positional(0).?;
+    const new_key_arg = parsed.get("--new-key");
+    const force_owner = parsed.has("--owner");
+    try registry.validateOrgName(org_name);
+    const base_url = try resolveRegistryBaseUrl(ctx, parsed);
+    defer ctx.gpa.free(base_url);
+    var signer = try resolveRegistrySignerKey(ctx, parsed);
+    defer signer.deinit(ctx.gpa);
+
+    var org = try registry.fetchOrg(ctx.gpa, ctx.io, base_url, org_name, ctx.cli_env.toolEnv());
+    defer org.deinit(ctx.gpa);
+    const actor_p = org.findPrincipalByFingerprint(signer.pub_info.fingerprint) orelse {
+        std.debug.print("qpk registry rotate: signer {s} is not enrolled in org '{s}'\n", .{ signer.pub_info.fingerprint, org.id });
+        return error.UnauthorizedRole;
+    };
+
+    const is_owner_rotate = force_owner or actor_p.role == .owner;
+    var new_pub: ?trust.SshPublicKeyInfo = null;
+    defer if (new_pub) |*p| p.deinit(ctx.gpa);
+
+    if (new_key_arg) |nka| {
+        new_pub = try resolvePublicKeyInputAlloc(ctx, nka);
+    } else {
+        std.debug.print("qpk registry rotate: rotation requires `--new-key <name|path|pubkey>`\n", .{});
+        return error.InvalidArgs;
+    }
+
+    if (is_owner_rotate) {
+        try writeStdoutFmt(ctx.gpa, ctx.io, "rotating owner key {s} in org '{s}' (reads updated <org>/.github qsrv.pub; preserves alias)\n", .{
+            signer.pub_info.fingerprint,
+            org.id,
+        });
+    } else {
+        try writeStdoutFmt(ctx.gpa, ctx.io, "rotating key {s} -> {s} in org '{s}' (preserves alias)\n", .{
+            signer.pub_info.fingerprint,
+            new_pub.?.fingerprint,
+            org.id,
+        });
+    }
+
+    const intent: registry.ActionIntent = .{
+        .org = org.id,
+        .action = .rotate,
+        .actor_fingerprint = signer.pub_info.fingerprint,
+        // Owner rotation reads the updated qsrv.pub on the server; non-owner rotation supplies publicKey.
+        .public_key = if (!is_owner_rotate) new_pub.?.canonical_line else null,
+        .expected_new_fingerprint = if (new_pub) |p| p.fingerprint else null,
+        .revision = org.revision,
+    };
+    var res = try registry.executeSignedAction(ctx.gpa, ctx.io, base_url, signer.path, &signer.pub_info, &intent, ctx.cli_env.toolEnv());
+    defer res.deinit(ctx.gpa);
+    try writeStdoutFmt(ctx.gpa, ctx.io, "rotated key in org '{s}'\n", .{org.id});
+}
+
+fn cmdRegistryAlias(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
+    const org_name = parsed.positional(0).?;
+    const alias_opt = parsed.positional(1);
+    const clear = parsed.has("--clear");
+    if (clear and alias_opt != null) {
+        std.debug.print("qpk registry alias: pass either <alias> or --clear, not both\n", .{});
+        return error.InvalidArgs;
+    }
+    if (!clear and alias_opt == null) {
+        std.debug.print("qpk registry alias: expected <alias> or --clear\n", .{});
+        return error.InvalidArgs;
+    }
+    try registry.validateOrgName(org_name);
+    if (alias_opt) |al| try registry.validateAlias(al);
+
+    const base_url = try resolveRegistryBaseUrl(ctx, parsed);
+    defer ctx.gpa.free(base_url);
+    var signer = try resolveRegistrySignerKey(ctx, parsed);
+    defer signer.deinit(ctx.gpa);
+
+    var org = try registry.fetchOrg(ctx.gpa, ctx.io, base_url, org_name, ctx.cli_env.toolEnv());
+    defer org.deinit(ctx.gpa);
+    if (org.findPrincipalByFingerprint(signer.pub_info.fingerprint) == null) {
+        std.debug.print("qpk registry alias: signer {s} is not enrolled in org '{s}'\n", .{ signer.pub_info.fingerprint, org.id });
+        return error.UnauthorizedRole;
+    }
+
+    const intent: registry.ActionIntent = .{
+        .org = org.id,
+        .action = .alias,
+        .actor_fingerprint = signer.pub_info.fingerprint,
+        .alias = alias_opt,
+        .clear_alias = clear,
+        .revision = org.revision,
+    };
+    var res = try registry.executeSignedAction(ctx.gpa, ctx.io, base_url, signer.path, &signer.pub_info, &intent, ctx.cli_env.toolEnv());
+    defer res.deinit(ctx.gpa);
+    if (clear) {
+        try writeStdoutFmt(ctx.gpa, ctx.io, "cleared alias for {s} in org '{s}'\n", .{ signer.pub_info.fingerprint, org.id });
+    } else {
+        try writeStdoutFmt(ctx.gpa, ctx.io, "set alias '{s}' for {s} in org '{s}'\n", .{ alias_opt.?, signer.pub_info.fingerprint, org.id });
+    }
+}
+
+fn runRepoListingAction(ctx: *Ctx, parsed: *const cli_args.Parsed, action: registry.Action) anyerror!void {
+    const org_name = parsed.positional(0).?;
+    const repo_slug = parsed.positional(1).?;
+    try registry.validateOrgName(org_name);
+    const parsed_repo = try registry.validateRepoSlug(repo_slug);
+    if (!std.ascii.eqlIgnoreCase(parsed_repo.owner, org_name)) {
+        std.debug.print("qpk registry {s}: repo '{s}' does not belong to org '{s}'\n", .{ action.name(), repo_slug, org_name });
+        return error.InvalidRepoSlug;
+    }
+
+    const base_url = try resolveRegistryBaseUrl(ctx, parsed);
+    defer ctx.gpa.free(base_url);
+    var signer = try resolveRegistrySignerKey(ctx, parsed);
+    defer signer.deinit(ctx.gpa);
+
+    var org = try registry.fetchOrg(ctx.gpa, ctx.io, base_url, org_name, ctx.cli_env.toolEnv());
+    defer org.deinit(ctx.gpa);
+    const actor_p = org.findPrincipalByFingerprint(signer.pub_info.fingerprint) orelse {
+        std.debug.print("qpk registry {s}: signer {s} is not enrolled in org '{s}'\n", .{ action.name(), signer.pub_info.fingerprint, org.id });
+        return error.UnauthorizedRole;
+    };
+    const allowed = if (action == .add) actor_p.role.canAddRepo() else actor_p.role.canRemoveRepo();
+    if (!allowed) {
+        std.debug.print("qpk registry {s}: role '{s}' cannot {s} repository listings in org '{s}'\n", .{
+            action.name(),
+            actor_p.role.label(),
+            action.name(),
+            org.id,
+        });
+        return error.UnauthorizedRole;
+    }
+
+    if (action == .add and org.hasRepo(repo_slug)) {
+        try writeStdoutFmt(ctx.gpa, ctx.io, "{s} is already listed in org '{s}' (no-op)\n", .{ repo_slug, org.id });
+        return;
+    }
+
+    const intent: registry.ActionIntent = .{
+        .org = org.id,
+        .action = action,
+        .actor_fingerprint = signer.pub_info.fingerprint,
+        .repo = repo_slug,
+        .revision = org.revision,
+    };
+    var res = try registry.executeSignedAction(ctx.gpa, ctx.io, base_url, signer.path, &signer.pub_info, &intent, ctx.cli_env.toolEnv());
+    defer res.deinit(ctx.gpa);
+    if (action == .add) {
+        try writeStdoutFmt(ctx.gpa, ctx.io, "listed {s} in org '{s}'\n", .{ repo_slug, org.id });
+    } else {
+        try writeStdoutFmt(ctx.gpa, ctx.io, "delisted {s} from org '{s}' (GitHub repository and releases untouched)\n", .{ repo_slug, org.id });
+    }
+}
+
+fn cmdRegistryAddRepo(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
+    return runRepoListingAction(ctx, parsed, .add);
+}
+
+fn cmdRegistryRemoveRepo(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
+    return runRepoListingAction(ctx, parsed, .remove);
+}
+
+fn cmdRegistryDescribe(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
+    const org_name = parsed.positional(0).?;
+    const desc = parsed.positional(1).?;
+    try registry.validateOrgName(org_name);
+    const base_url = try resolveRegistryBaseUrl(ctx, parsed);
+    defer ctx.gpa.free(base_url);
+    var signer = try resolveRegistrySignerKey(ctx, parsed);
+    defer signer.deinit(ctx.gpa);
+
+    var org = try registry.fetchOrg(ctx.gpa, ctx.io, base_url, org_name, ctx.cli_env.toolEnv());
+    defer org.deinit(ctx.gpa);
+    const actor_p = org.findPrincipalByFingerprint(signer.pub_info.fingerprint) orelse {
+        std.debug.print("qpk registry describe: signer {s} is not enrolled in org '{s}'\n", .{ signer.pub_info.fingerprint, org.id });
+        return error.UnauthorizedRole;
+    };
+    if (!actor_p.role.canDescribe()) {
+        std.debug.print("qpk registry describe: role '{s}' cannot update org description (requires owner or admin)\n", .{actor_p.role.label()});
+        return error.UnauthorizedRole;
+    }
+
+    const intent: registry.ActionIntent = .{
+        .org = org.id,
+        .action = .describe,
+        .actor_fingerprint = signer.pub_info.fingerprint,
+        .description = desc,
+        .revision = org.revision,
+    };
+    var res = try registry.executeSignedAction(ctx.gpa, ctx.io, base_url, signer.path, &signer.pub_info, &intent, ctx.cli_env.toolEnv());
+    defer res.deinit(ctx.gpa);
+    try writeStdoutFmt(ctx.gpa, ctx.io, "updated description for org '{s}'\n", .{org.id});
+}
+
 fn handlerFor(id: cli_args.CommandId) Handler {
     return switch (id) {
         .help => cmdHelp,
@@ -4628,8 +5606,28 @@ fn handlerFor(id: cli_args.CommandId) Handler {
         .trust_add => cmdTrustAdd,
         .trust_list => cmdTrustList,
         .trust_remove => cmdTrustRemove,
+        .key_generate => cmdKeyGenerate,
+        .key_select => cmdKeySelect,
+        .key_list => cmdKeyList,
+        .key_inspect => cmdKeyInspect,
+        .key_export => cmdKeyExport,
+        .key_rotate => cmdKeyRotate,
+        .registry_orgs => cmdRegistryOrgs,
+        .registry_show => cmdRegistryShow,
+        .registry_history => cmdRegistryHistory,
+        .registry_register => cmdRegistryRegister,
+        .registry_invite => cmdRegistryInvite,
+        .registry_promote => cmdRegistryPromote,
+        .registry_demote => cmdRegistryDemote,
+        .registry_revoke => cmdRegistryRevoke,
+        .registry_transfer => cmdRegistryTransfer,
+        .registry_rotate => cmdRegistryRotate,
+        .registry_alias => cmdRegistryAlias,
+        .registry_add_repo => cmdRegistryAddRepo,
+        .registry_remove_repo => cmdRegistryRemoveRepo,
+        .registry_describe => cmdRegistryDescribe,
         .script_shorthand => cmdRun,
-        .patch_group, .skill_group, .store_group, .config_group, .trust_group => unreachable,
+        .patch_group, .skill_group, .store_group, .config_group, .trust_group, .key_group, .registry_group => unreachable,
     };
 }
 

@@ -1,0 +1,1299 @@
+openapi: 3.0.3
+info:
+  title: QuickSilver Registry
+  version: 1.2.0
+  description: Public discovery and signed organization management. No login or bearer token. Send UTF-8 JSON up to 8192 bytes. Use the canonical origin directly without following signing redirects. Publish artifacts on GitHub separately. Registry listings do not grant release trust.
+servers:
+  - url: https://qsrv.ai/api
+security: []
+tags:
+  - name: Discovery
+  - name: Signing
+paths:
+  /orgs:
+    get:
+      operationId: listOrganizations
+      summary: List active organizations
+      description: Sorted by _id. Select by exact organization name. Top-level key and fingerprint belong to the owner. Membership never establishes package trust.
+      tags:
+        - Discovery
+      parameters: []
+      responses:
+        "200":
+          description: Success
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/Organization"
+        "429":
+          $ref: "#/components/responses/Error429"
+        "502":
+          $ref: "#/components/responses/Error502"
+  /orgs/{org}/history:
+    get:
+      operationId: getOrganizationHistory
+      summary: Read the latest 50 administrative events
+      description: Newest first. Empty history does not prove organization existence. Empty repo or target means not applicable.
+      tags:
+        - Discovery
+      parameters:
+        - in: path
+          name: org
+          required: true
+          schema:
+            $ref: "#/components/schemas/OrganizationName"
+      responses:
+        "200":
+          description: Success
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/AuditEvent"
+                maxItems: 50
+        "400":
+          $ref: "#/components/responses/Error400"
+        "429":
+          $ref: "#/components/responses/Error429"
+        "502":
+          $ref: "#/components/responses/Error502"
+  /readme/{org}/{repo}:
+    get:
+      operationId: getRepositoryReadme
+      summary: Read sanitized GitHub README HTML
+      description: Only listed repositories. Cached for up to 15 minutes.
+      tags:
+        - Discovery
+      parameters:
+        - in: path
+          name: org
+          required: true
+          schema:
+            $ref: "#/components/schemas/OrganizationName"
+        - in: path
+          name: repo
+          required: true
+          schema:
+            $ref: "#/components/schemas/RepositoryName"
+      responses:
+        "200":
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Readme"
+        "400":
+          $ref: "#/components/responses/Error400"
+        "404":
+          $ref: "#/components/responses/Error404"
+        "413":
+          $ref: "#/components/responses/Error413"
+        "429":
+          $ref: "#/components/responses/Error429"
+        "502":
+          $ref: "#/components/responses/Error502"
+  /challenge:
+    post:
+      operationId: createChallenge
+      summary: Request a five-minute signing challenge
+      description: |-
+        Validate the exact message against local intent before signing. Split on | preserving empty fields. Exactly ten fields:
+
+            qsrv.ai|action|org|repo-or-dash|actorFingerprint|subject-or-dash|alias|encodedDescription|expires|nonce
+
+        Use lowercase org and repo. Repo is - except for add and remove. Subject is the new key fingerprint for register, rotate or invite, target fingerprint for revoke, promote, demote or transfer, otherwise -. Registration actor and subject both equal the published key fingerprint. Unused alias and description are empty. Encode description with uppercase percent escapes except ASCII letters, digits and -_.!~*(). Expiry is UTC YYYY-MM-DDTHH:mm:ss.sssZ. Check both nonce and signer against the response and local key. Sign the exact UTF-8 message with no trailing newline using OpenSSH SSHSIG namespace qsrv.ai-registry-v1. Never run the returned command. The examples are spent offline fixtures.
+      tags:
+        - Signing
+      parameters: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ChallengeRequest"
+            example:
+              org: demo
+              action: add
+              actor: SHA256:tm+hgfUiIGOgL7EhEy1oAkVbgKFg+C8VDf6/duSs6pA
+              repo: tool
+      responses:
+        "200":
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Challenge"
+              example:
+                nonce: 2795ce1efe74f8b9e6dea5735401d1cdec8c85593bb13d84
+                message: qsrv.ai|add|demo|tool|SHA256:tm+hgfUiIGOgL7EhEy1oAkVbgKFg+C8VDf6/duSs6pA|-|||2026-12-27T20:27:34.145Z|2795ce1efe74f8b9e6dea5735401d1cdec8c85593bb13d84
+                fingerprint: SHA256:tm+hgfUiIGOgL7EhEy1oAkVbgKFg+C8VDf6/duSs6pA
+                command: printf '%s' 'qsrv.ai|add|demo|tool|SHA256:tm+hgfUiIGOgL7EhEy1oAkVbgKFg+C8VDf6/duSs6pA|-|||2026-12-27T20:27:34.145Z|2795ce1efe74f8b9e6dea5735401d1cdec8c85593bb13d84' | ssh-keygen -Y sign -n qsrv.ai-registry-v1 -f ~/.ssh/qpk_release_ed25519
+        "400":
+          $ref: "#/components/responses/Error400"
+        "403":
+          $ref: "#/components/responses/Error403"
+        "404":
+          $ref: "#/components/responses/Error404"
+        "409":
+          $ref: "#/components/responses/Error409"
+        "413":
+          $ref: "#/components/responses/Error413"
+        "429":
+          $ref: "#/components/responses/Error429"
+        "502":
+          $ref: "#/components/responses/Error502"
+  /confirm:
+    post:
+      operationId: confirmChallenge
+      summary: Consume a signed challenge
+      description: Consumed before verification. A changed organization can invalidate the request. Never blindly retry after a timeout. Read state and history before requesting a fresh challenge. Verify that the receipt matches the requested operation.
+      tags:
+        - Signing
+      parameters: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/Confirmation"
+            example:
+              nonce: 2795ce1efe74f8b9e6dea5735401d1cdec8c85593bb13d84
+              signature: |
+                -----BEGIN SSH SIGNATURE-----
+                U1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAg2d1h+U2Mmcq1v0megcpubsSW9B
+                JsMLo/lVFoV6/p9lYAAAATcXNydi5haS1yZWdpc3RyeS12MQAAAAAAAAAGc2hhNTEyAAAA
+                UwAAAAtzc2gtZWQyNTUxOQAAAEAMfSOYKWsPqvoiZYhd0eAWPvFlse0khZjnrONkwqvTeL
+                YYVr26aiAXXHFmxTtQQvlaG70HZKTptz3iVRDWq5EB
+                -----END SSH SIGNATURE-----
+      responses:
+        "200":
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Receipt"
+              example:
+                org: demo
+                repo: tool
+                action: add
+        "400":
+          $ref: "#/components/responses/Error400"
+        "403":
+          $ref: "#/components/responses/Error403"
+        "404":
+          $ref: "#/components/responses/Error404"
+        "409":
+          $ref: "#/components/responses/Error409"
+        "410":
+          $ref: "#/components/responses/Error410"
+        "413":
+          $ref: "#/components/responses/Error413"
+        "429":
+          $ref: "#/components/responses/Error429"
+        "502":
+          $ref: "#/components/responses/Error502"
+  /releases/{org}/{repo}:
+    get:
+      operationId: listReleases
+      summary: List published package versions
+      description: Newest publications first. Latest is the highest verified stable version per package directory. Unverified entries are informational.
+      tags:
+        - Discovery
+      parameters:
+        - in: path
+          name: org
+          required: true
+          schema:
+            $ref: "#/components/schemas/OrganizationName"
+        - in: path
+          name: repo
+          required: true
+          schema:
+            $ref: "#/components/schemas/RepositoryName"
+      responses:
+        "200":
+          description: Success
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                  - versions
+                properties:
+                  versions:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/Release"
+        "400":
+          $ref: "#/components/responses/Error400"
+        "404":
+          $ref: "#/components/responses/Error404"
+        "429":
+          $ref: "#/components/responses/Error429"
+        "502":
+          $ref: "#/components/responses/Error502"
+    post:
+      operationId: notifyRelease
+      summary: Request release reconciliation
+      description: Send after publication. Idempotent scheduling hint for listed public repositories. Never a trust assertion. The server independently fetches GitHub releases and checks signed metadata. 202 indicates acceptance, not completed indexing. Poll listReleases for the tag and commit.
+      tags:
+        - Discovery
+      parameters:
+        - in: path
+          name: org
+          required: true
+          schema:
+            $ref: "#/components/schemas/OrganizationName"
+        - in: path
+          name: repo
+          required: true
+          schema:
+            $ref: "#/components/schemas/RepositoryName"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ReleaseNotification"
+      responses:
+        "202":
+          description: Success
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                  - status
+                properties:
+                  status:
+                    type: string
+                    enum:
+                      - queued
+                      - indexed
+        "400":
+          $ref: "#/components/responses/Error400"
+        "404":
+          $ref: "#/components/responses/Error404"
+        "413":
+          $ref: "#/components/responses/Error413"
+        "429":
+          $ref: "#/components/responses/Error429"
+        "502":
+          $ref: "#/components/responses/Error502"
+  /releases/{org}/{repo}/{tag}:
+    get:
+      operationId: getRelease
+      summary: Read an exact release snapshot
+      description: Files are plain text. README HTML is sanitized. Relations are evaluated at read time. Null compatibility means insufficient version information.
+      tags:
+        - Discovery
+      parameters:
+        - in: path
+          name: org
+          required: true
+          schema:
+            $ref: "#/components/schemas/OrganizationName"
+        - in: path
+          name: repo
+          required: true
+          schema:
+            $ref: "#/components/schemas/RepositoryName"
+        - in: path
+          name: tag
+          required: true
+          schema:
+            $ref: "#/components/schemas/ReleaseTag"
+      responses:
+        "200":
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ReleaseSnapshot"
+        "400":
+          $ref: "#/components/responses/Error400"
+        "404":
+          $ref: "#/components/responses/Error404"
+        "429":
+          $ref: "#/components/responses/Error429"
+        "502":
+          $ref: "#/components/responses/Error502"
+  /recipes/{org}/{repo}:
+    get:
+      operationId: getRecipes
+      summary: List default branch recipes
+      description: Declared targets at the returned commit, grouped by package directory. No runtime or benchmark certification.
+      tags:
+        - Discovery
+      parameters:
+        - in: path
+          name: org
+          required: true
+          schema:
+            $ref: "#/components/schemas/OrganizationName"
+        - in: path
+          name: repo
+          required: true
+          schema:
+            $ref: "#/components/schemas/RepositoryName"
+      responses:
+        "200":
+          description: Success
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                  - commit
+                  - recipes
+                properties:
+                  commit:
+                    type: string
+                    pattern: ^[a-f0-9]{40}$
+                  recipes:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/Recipe"
+        "400":
+          $ref: "#/components/responses/Error400"
+        "404":
+          $ref: "#/components/responses/Error404"
+        "413":
+          $ref: "#/components/responses/Error413"
+        "422":
+          $ref: "#/components/responses/Error422"
+        "429":
+          $ref: "#/components/responses/Error429"
+        "502":
+          $ref: "#/components/responses/Error502"
+  /platforms:
+    get:
+      operationId: listPlatforms
+      summary: Searchable platform summaries
+      description: Targets are per recipe. Combine filters within one target. Poll while pending is nonzero. Failed repositories can be retried after one minute.
+      tags:
+        - Discovery
+      parameters: []
+      responses:
+        "200":
+          description: Success
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                  - pending
+                  - failed
+                  - repositories
+                properties:
+                  pending:
+                    type: integer
+                  failed:
+                    type: array
+                    items:
+                      type: string
+                  repositories:
+                    type: array
+                    items:
+                      type: object
+                      required:
+                        - repo
+                        - count
+                        - backends
+                        - os
+                        - architectures
+                        - devices
+                        - targets
+                      properties:
+                        repo:
+                          type: string
+                        count:
+                          type: integer
+                        backends:
+                          type: array
+                          items:
+                            type: string
+                        os:
+                          type: array
+                          items:
+                            type: string
+                        architectures:
+                          type: array
+                          items:
+                            type: string
+                        devices:
+                          type: array
+                          items:
+                            type: string
+                        targets:
+                          type: array
+                          items:
+                            type: object
+                            required:
+                              - backends
+                              - os
+                              - architectures
+                              - devices
+                            properties:
+                              backends:
+                                type: array
+                                items:
+                                  type: string
+                              os:
+                                type: array
+                                items:
+                                  type: string
+                              architectures:
+                                type: array
+                                items:
+                                  type: string
+                              devices:
+                                type: array
+                                items:
+                                  type: string
+        "429":
+          $ref: "#/components/responses/Error429"
+        "502":
+          $ref: "#/components/responses/Error502"
+  /releases/{org}/{repo}/{tag}/graph:
+    get:
+      operationId: getDependencyGraph
+      summary: Traverse compatible package releases
+      description: Resolves declared ranges to verified stable versions. Null edges are unresolved. Bounded to 100 nodes and 500 edges. Does not replace client lockfiles.
+      tags:
+        - Discovery
+      parameters:
+        - in: path
+          name: org
+          required: true
+          schema:
+            $ref: "#/components/schemas/OrganizationName"
+        - in: path
+          name: repo
+          required: true
+          schema:
+            $ref: "#/components/schemas/RepositoryName"
+        - in: path
+          name: tag
+          required: true
+          schema:
+            $ref: "#/components/schemas/ReleaseTag"
+      responses:
+        "200":
+          description: Success
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                  - root
+                  - nodes
+                  - edges
+                  - truncated
+                properties:
+                  root:
+                    type: string
+                  nodes:
+                    type: array
+                    items:
+                      type: object
+                      required:
+                        - id
+                        - repo
+                        - subdir
+                        - package
+                        - version
+                        - tag
+                      properties:
+                        id:
+                          type: string
+                        repo:
+                          type: string
+                        subdir:
+                          type: string
+                        package:
+                          type: string
+                        version:
+                          type: string
+                        tag:
+                          $ref: "#/components/schemas/ReleaseTag"
+                  edges:
+                    type: array
+                    items:
+                      type: object
+                      required:
+                        - from
+                        - to
+                        - name
+                        - repo
+                        - subdir
+                        - range
+                      properties:
+                        from:
+                          type: string
+                        to:
+                          type: string
+                          nullable: true
+                        name:
+                          type: string
+                        repo:
+                          type: string
+                        subdir:
+                          type: string
+                        range:
+                          type: string
+                  truncated:
+                    type: boolean
+        "400":
+          $ref: "#/components/responses/Error400"
+        "404":
+          $ref: "#/components/responses/Error404"
+        "429":
+          $ref: "#/components/responses/Error429"
+        "502":
+          $ref: "#/components/responses/Error502"
+components:
+  schemas:
+    OrganizationName:
+      type: string
+      pattern: ^(?!.*--)[a-z0-9](?:[a-z0-9-]{0,37}[a-z0-9])?$
+    RepositoryName:
+      type: string
+      pattern: ^(?![.]+$)[a-z0-9_.-]{1,100}$
+    Fingerprint:
+      type: string
+      pattern: ^SHA256:[A-Za-z0-9+/]{43}$
+      example: SHA256:tm+hgfUiIGOgL7EhEy1oAkVbgKFg+C8VDf6/duSs6pA
+      description: Case-sensitive OpenSSH SHA256 fingerprint. Resolve aliases locally and check the full fingerprint.
+    PublicKey:
+      type: string
+      pattern: ^ssh-ed25519 [A-Za-z0-9+/]{68}$
+      example: ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINndYflNjJnKtb9JnoHKbm7ElvQSbDC6P5VRaFev6fZW
+      description: One OpenSSH Ed25519 public key, without a comment. Never send private key material.
+    Alias:
+      type: string
+      pattern: ^(?:[A-Za-z0-9][A-Za-z0-9_.-]{0,31})?$
+    Description:
+      type: string
+      pattern: ^[ -~]{0,240}$
+    Role:
+      type: string
+      enum:
+        - owner
+        - admin
+        - member
+    Action:
+      type: string
+      enum:
+        - register
+        - add
+        - remove
+        - invite
+        - revoke
+        - promote
+        - demote
+        - transfer
+        - rotate
+        - alias
+        - describe
+        - delete
+    Principal:
+      type: object
+      required:
+        - key
+        - fingerprint
+        - role
+        - alias
+        - addedAt
+      properties:
+        key:
+          $ref: "#/components/schemas/PublicKey"
+        fingerprint:
+          $ref: "#/components/schemas/Fingerprint"
+        role:
+          $ref: "#/components/schemas/Role"
+        alias:
+          $ref: "#/components/schemas/Alias"
+        addedAt:
+          type: string
+          format: date-time
+          nullable: true
+    Organization:
+      type: object
+      required:
+        - _id
+        - repos
+        - principals
+        - key
+        - fingerprint
+      properties:
+        _id:
+          $ref: "#/components/schemas/OrganizationName"
+        repos:
+          type: array
+          items:
+            $ref: "#/components/schemas/RepositoryName"
+        principals:
+          type: array
+          items:
+            $ref: "#/components/schemas/Principal"
+        key:
+          $ref: "#/components/schemas/PublicKey"
+        fingerprint:
+          $ref: "#/components/schemas/Fingerprint"
+        description:
+          $ref: "#/components/schemas/Description"
+        version:
+          type: string
+        createdAt:
+          type: string
+          format: date-time
+        updatedAt:
+          type: string
+          format: date-time
+    AuditEvent:
+      type: object
+      required:
+        - _id
+        - org
+        - actor
+        - action
+        - repo
+        - target
+        - at
+      properties:
+        _id:
+          type: string
+        org:
+          $ref: "#/components/schemas/OrganizationName"
+        actor:
+          $ref: "#/components/schemas/Fingerprint"
+        action:
+          $ref: "#/components/schemas/Action"
+        repo:
+          type: string
+        target:
+          type: string
+        at:
+          type: string
+          format: date-time
+    Readme:
+      type: object
+      required:
+        - _id
+        - html
+        - expires
+      properties:
+        _id:
+          type: string
+        html:
+          type: string
+        expires:
+          type: string
+          format: date-time
+    Challenge:
+      type: object
+      required:
+        - nonce
+        - message
+        - fingerprint
+        - command
+      properties:
+        nonce:
+          type: string
+          pattern: ^[a-f0-9]{48}$
+        message:
+          type: string
+        fingerprint:
+          $ref: "#/components/schemas/Fingerprint"
+        command:
+          type: string
+          description: Display hint only. Never execute this string.
+    Confirmation:
+      type: object
+      required:
+        - nonce
+        - signature
+      properties:
+        nonce:
+          type: string
+          pattern: ^[a-f0-9]{48}$
+        signature:
+          type: string
+          description: ASCII-armored OpenSSH SSHSIG signature with real newlines, JSON escaped.
+          pattern: ^-----BEGIN SSH SIGNATURE-----
+    Receipt:
+      type: object
+      required:
+        - org
+        - repo
+        - action
+      properties:
+        org:
+          $ref: "#/components/schemas/OrganizationName"
+        repo:
+          type: string
+          description: Empty for non-repository actions.
+        action:
+          $ref: "#/components/schemas/Action"
+    ApiError:
+      type: object
+      required:
+        - error
+      properties:
+        error:
+          type: string
+    RegisterRequest:
+      type: object
+      required:
+        - org
+        - action
+      properties:
+        org:
+          $ref: "#/components/schemas/OrganizationName"
+        action:
+          type: string
+          enum:
+            - register
+      description: Register the published key as sole owner. Publish qsrv.pub at the root of the public .github repository first.
+      additionalProperties: false
+    AddRequest:
+      type: object
+      required:
+        - org
+        - action
+        - repo
+      properties:
+        org:
+          $ref: "#/components/schemas/OrganizationName"
+        action:
+          type: string
+          enum:
+            - add
+        actor:
+          $ref: "#/components/schemas/Fingerprint"
+        repo:
+          $ref: "#/components/schemas/RepositoryName"
+      description: List an existing public GitHub repository. Any principal.
+      additionalProperties: false
+    RemoveRequest:
+      type: object
+      required:
+        - org
+        - action
+        - repo
+      properties:
+        org:
+          $ref: "#/components/schemas/OrganizationName"
+        action:
+          type: string
+          enum:
+            - remove
+        actor:
+          $ref: "#/components/schemas/Fingerprint"
+        repo:
+          $ref: "#/components/schemas/RepositoryName"
+      description: Delist without deleting the GitHub repository. Admin or owner.
+      additionalProperties: false
+    InviteRequest:
+      type: object
+      required:
+        - org
+        - action
+        - publicKey
+      properties:
+        org:
+          $ref: "#/components/schemas/OrganizationName"
+        action:
+          type: string
+          enum:
+            - invite
+        actor:
+          $ref: "#/components/schemas/Fingerprint"
+        publicKey:
+          $ref: "#/components/schemas/PublicKey"
+      description: Grant member access directly. Admin or owner.
+      additionalProperties: false
+    RevokeRequest:
+      type: object
+      required:
+        - org
+        - action
+        - target
+      properties:
+        org:
+          $ref: "#/components/schemas/OrganizationName"
+        action:
+          type: string
+          enum:
+            - revoke
+        actor:
+          $ref: "#/components/schemas/Fingerprint"
+        target:
+          $ref: "#/components/schemas/Fingerprint"
+      description: Remove a member as admin or owner, or an admin as owner.
+      additionalProperties: false
+    PromoteRequest:
+      type: object
+      required:
+        - org
+        - action
+        - target
+      properties:
+        org:
+          $ref: "#/components/schemas/OrganizationName"
+        action:
+          type: string
+          enum:
+            - promote
+        actor:
+          $ref: "#/components/schemas/Fingerprint"
+        target:
+          $ref: "#/components/schemas/Fingerprint"
+      description: Owner promotes a member to admin.
+      additionalProperties: false
+    DemoteRequest:
+      type: object
+      required:
+        - org
+        - action
+        - target
+      properties:
+        org:
+          $ref: "#/components/schemas/OrganizationName"
+        action:
+          type: string
+          enum:
+            - demote
+        actor:
+          $ref: "#/components/schemas/Fingerprint"
+        target:
+          $ref: "#/components/schemas/Fingerprint"
+      description: Owner demotes an admin to member.
+      additionalProperties: false
+    TransferRequest:
+      type: object
+      required:
+        - org
+        - action
+        - target
+      properties:
+        org:
+          $ref: "#/components/schemas/OrganizationName"
+        action:
+          type: string
+          enum:
+            - transfer
+        actor:
+          $ref: "#/components/schemas/Fingerprint"
+        target:
+          $ref: "#/components/schemas/Fingerprint"
+      description: Owner transfers to a different existing principal and becomes admin.
+      additionalProperties: false
+    RotateRequest:
+      type: object
+      required:
+        - org
+        - action
+      properties:
+        org:
+          $ref: "#/components/schemas/OrganizationName"
+        action:
+          type: string
+          enum:
+            - rotate
+        actor:
+          $ref: "#/components/schemas/Fingerprint"
+        publicKey:
+          $ref: "#/components/schemas/PublicKey"
+      description: Sign with the old key. Owners must first replace qsrv.pub and omit publicKey. Other principals must supply publicKey. Role and alias survive.
+      additionalProperties: false
+    AliasRequest:
+      type: object
+      required:
+        - org
+        - action
+        - alias
+      properties:
+        org:
+          $ref: "#/components/schemas/OrganizationName"
+        action:
+          type: string
+          enum:
+            - alias
+        actor:
+          $ref: "#/components/schemas/Fingerprint"
+        alias:
+          $ref: "#/components/schemas/Alias"
+      description: Set your public alias, unique per organization ignoring case. Empty string clears it.
+      additionalProperties: false
+    DescribeRequest:
+      type: object
+      required:
+        - org
+        - action
+        - description
+      properties:
+        org:
+          $ref: "#/components/schemas/OrganizationName"
+        action:
+          type: string
+          enum:
+            - describe
+        actor:
+          $ref: "#/components/schemas/Fingerprint"
+        description:
+          $ref: "#/components/schemas/Description"
+      description: Set or clear the public description. Admin or owner.
+      additionalProperties: false
+    DeleteRequest:
+      type: object
+      required:
+        - org
+        - action
+      properties:
+        org:
+          $ref: "#/components/schemas/OrganizationName"
+        action:
+          type: string
+          enum:
+            - delete
+        actor:
+          $ref: "#/components/schemas/Fingerprint"
+      description: Owner permanently removes the listing. Name remains reserved and history retained.
+      additionalProperties: false
+    ChallengeRequest:
+      description: Select by action. Send actor explicitly except for registration. If omitted, actor defaults to the owner.
+      oneOf:
+        - $ref: "#/components/schemas/RegisterRequest"
+        - $ref: "#/components/schemas/AddRequest"
+        - $ref: "#/components/schemas/RemoveRequest"
+        - $ref: "#/components/schemas/InviteRequest"
+        - $ref: "#/components/schemas/RevokeRequest"
+        - $ref: "#/components/schemas/PromoteRequest"
+        - $ref: "#/components/schemas/DemoteRequest"
+        - $ref: "#/components/schemas/TransferRequest"
+        - $ref: "#/components/schemas/RotateRequest"
+        - $ref: "#/components/schemas/AliasRequest"
+        - $ref: "#/components/schemas/DescribeRequest"
+        - $ref: "#/components/schemas/DeleteRequest"
+      discriminator:
+        propertyName: action
+        mapping:
+          register: "#/components/schemas/RegisterRequest"
+          add: "#/components/schemas/AddRequest"
+          remove: "#/components/schemas/RemoveRequest"
+          invite: "#/components/schemas/InviteRequest"
+          revoke: "#/components/schemas/RevokeRequest"
+          promote: "#/components/schemas/PromoteRequest"
+          demote: "#/components/schemas/DemoteRequest"
+          transfer: "#/components/schemas/TransferRequest"
+          rotate: "#/components/schemas/RotateRequest"
+          alias: "#/components/schemas/AliasRequest"
+          describe: "#/components/schemas/DescribeRequest"
+          delete: "#/components/schemas/DeleteRequest"
+    ReleaseTag:
+      type: string
+      pattern: ^[A-Za-z0-9][A-Za-z0-9_.+@-]{0,126}$
+    ReleaseNotification:
+      type: object
+      required:
+        - tag
+        - commit
+      properties:
+        tag:
+          $ref: "#/components/schemas/ReleaseTag"
+        commit:
+          type: string
+          pattern: ^[a-f0-9]{40}$
+        refresh:
+          type: boolean
+          description: Request a rescan even when this tag is already indexed.
+    Recipe:
+      type: object
+      required:
+        - path
+        - name
+        - subdir
+        - backend
+        - description
+        - extends
+        - valid
+        - target
+      properties:
+        path:
+          type: string
+        name:
+          type: string
+        subdir:
+          type: string
+        backend:
+          type: string
+        description:
+          type: string
+        extends:
+          type: string
+        valid:
+          type: boolean
+        target:
+          type: object
+          additionalProperties: true
+    Release:
+      type: object
+      required:
+        - repo
+        - tag
+        - commit
+        - package
+        - subdir
+        - version
+        - verified
+        - latest
+        - publishedAt
+        - prerelease
+      properties:
+        repo:
+          type: string
+        tag:
+          $ref: "#/components/schemas/ReleaseTag"
+        commit:
+          type: string
+          pattern: ^[a-f0-9]{40}$
+        package:
+          type: string
+        subdir:
+          type: string
+        version:
+          type: string
+        verified:
+          type: boolean
+        latest:
+          type: boolean
+        publishedAt:
+          type: string
+          format: date-time
+        prerelease:
+          type: boolean
+    ReleaseSnapshot:
+      type: object
+      required:
+        - repo
+        - tag
+        - commit
+        - package
+        - subdir
+        - version
+        - verified
+        - latest
+        - publishedAt
+        - prerelease
+        - signer
+        - html
+        - readme
+        - files
+        - recipes
+        - dependencies
+        - dependents
+      properties:
+        repo:
+          type: string
+        tag:
+          $ref: "#/components/schemas/ReleaseTag"
+        commit:
+          type: string
+          pattern: ^[a-f0-9]{40}$
+        package:
+          type: string
+        subdir:
+          type: string
+        version:
+          type: string
+        verified:
+          type: boolean
+        latest:
+          type: boolean
+        publishedAt:
+          type: string
+          format: date-time
+        prerelease:
+          type: boolean
+        signer:
+          type: string
+          nullable: true
+        html:
+          type: string
+        readme:
+          type: string
+        files:
+          type: object
+          additionalProperties:
+            type: string
+        recipes:
+          type: array
+          items:
+            $ref: "#/components/schemas/Recipe"
+        dependencies:
+          type: array
+          items:
+            type: object
+            required:
+              - name
+              - repo
+              - subdir
+              - range
+              - compatible
+              - section
+              - latest
+            properties:
+              name:
+                type: string
+              repo:
+                type: string
+              subdir:
+                type: string
+              range:
+                type: string
+              compatible:
+                type: boolean
+                nullable: true
+              section:
+                type: string
+              latest:
+                type: string
+                nullable: true
+        dependents:
+          type: array
+          items:
+            type: object
+            required:
+              - name
+              - repo
+              - subdir
+              - range
+              - compatible
+              - version
+              - tag
+            properties:
+              name:
+                type: string
+              repo:
+                type: string
+              subdir:
+                type: string
+              range:
+                type: string
+              compatible:
+                type: boolean
+                nullable: true
+              version:
+                type: string
+              tag:
+                $ref: "#/components/schemas/ReleaseTag"
+  responses:
+    Error400:
+      description: Invalid request
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ApiError"
+        text/plain:
+          schema:
+            type: string
+        text/html:
+          schema:
+            type: string
+    Error403:
+      description: Unauthorized role or bad proof
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ApiError"
+        text/plain:
+          schema:
+            type: string
+        text/html:
+          schema:
+            type: string
+    Error404:
+      description: Resource unavailable
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ApiError"
+        text/plain:
+          schema:
+            type: string
+        text/html:
+          schema:
+            type: string
+    Error409:
+      description: Conflict or stale organization. Refresh state.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ApiError"
+        text/plain:
+          schema:
+            type: string
+        text/html:
+          schema:
+            type: string
+    Error410:
+      description: Expired or consumed ticket. Request a new challenge.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ApiError"
+          example:
+            error: Challenge expired or already used
+        text/plain:
+          schema:
+            type: string
+        text/html:
+          schema:
+            type: string
+    Error413:
+      description: Request or README too large
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ApiError"
+        text/plain:
+          schema:
+            type: string
+        text/html:
+          schema:
+            type: string
+    Error429:
+      description: Rate limited. Respect Retry-After when supplied.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ApiError"
+        text/plain:
+          schema:
+            type: string
+        text/html:
+          schema:
+            type: string
+    Error502:
+      description: Registry or upstream failure
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ApiError"
+        text/plain:
+          schema:
+            type: string
+        text/html:
+          schema:
+            type: string
+    Error422:
+      description: Unusable upstream repository metadata
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ApiError"

@@ -222,6 +222,7 @@ pub const PublishPackageOptions = struct {
     source_archive_path: ?[]const u8 = null,
     extra_assets: []const []const u8 = &.{},
     sign_key: ?[]const u8 = null,
+    notify: bool = true,
     github_api_url: ?[]const u8 = null,
     tool_env: tools.EnvLookup,
 };
@@ -2572,6 +2573,74 @@ pub fn validatePublishSigningKeyForRepo(
     return key_fmt;
 }
 
+/// Verifies that a public GitHub release already exists for `tag` and that its remote
+/// tag points to `expected_commit` (used by `qpk publish --apply --register --registry-only`
+/// to retry listing without ever overwriting, duplicating, or deleting a GitHub release, #1997).
+pub fn verifyExistingPublicRelease(
+    a: Allocator,
+    io: std.Io,
+    worktree_top: []const u8,
+    remote: []const u8,
+    repo_slug: []const u8,
+    tag: []const u8,
+    expected_commit: []const u8,
+    tool_env: tools.EnvLookup,
+) Error!void {
+    const tag_ref = try std.fmt.allocPrint(a, "refs/tags/{s}", .{tag});
+    defer a.free(tag_ref);
+    const tag_peeled_ref = try std.fmt.allocPrint(a, "refs/tags/{s}^{{}}", .{tag});
+    defer a.free(tag_peeled_ref);
+
+    var remote_tag_res = tools.run(a, io, .git_publish_remote, .{
+        .git_dir = worktree_top,
+        .git_args = &.{ "ls-remote", remote, tag_ref, tag_peeled_ref },
+        .env_lookup = tool_env,
+    }) catch |err| return mapToolsErr(err);
+    defer remote_tag_res.deinit(a);
+    if (!runOk(remote_tag_res)) {
+        std.debug.print("qpk publish: failed to verify remote tag '{s}' on '{s}'\n", .{ tag, remote });
+        return error.CommandFailed;
+    }
+
+    const remote_tag_sha = parseRemoteTagCommit(remote_tag_res.stdout, tag) orelse {
+        std.debug.print("qpk publish: remote tag '{s}' does not exist on '{s}'; cannot retry listing without an existing release\n", .{ tag, remote });
+        return error.ReleaseTagMismatch;
+    };
+    if (!std.mem.eql(u8, remote_tag_sha, expected_commit)) {
+        std.debug.print("qpk publish: remote tag '{s}' points to {s}, expected HEAD {s}\n", .{ tag, remote_tag_sha, expected_commit });
+        return error.TagMoved;
+    }
+
+    var view_args: std.ArrayListUnmanaged([]const u8) = .empty;
+    defer view_args.deinit(a);
+    try view_args.appendSlice(a, &.{ "release", "view", tag, "--json", "isDraft,targetCommitish,assets" });
+    try appendGhRepoArgs(&view_args, a, repo_slug);
+    var view_res = tools.run(a, io, .gh_release, .{
+        .cwd = .{ .path = worktree_top },
+        .tool_args = view_args.items,
+        .env_lookup = tool_env,
+    }) catch |err| return mapToolsErr(err);
+    defer view_res.deinit(a);
+    if (!runOk(view_res)) {
+        std.debug.print("qpk publish: public GitHub release '{s}' not found on '{s}'\n", .{ tag, repo_slug });
+        return error.CommandFailed;
+    }
+
+    var rel_state = try parseRemoteReleaseJson(a, view_res.stdout);
+    defer rel_state.deinit(a);
+    switch (rel_state) {
+        .public => {},
+        .draft => {
+            std.debug.print("qpk publish: release '{s}' on '{s}' is still a draft; publish it before listing\n", .{ tag, repo_slug });
+            return error.CommandFailed;
+        },
+        .absent => {
+            std.debug.print("qpk publish: public GitHub release '{s}' not found on '{s}'\n", .{ tag, repo_slug });
+            return error.CommandFailed;
+        },
+    }
+}
+
 /// Runs Steps 2-5 for ONE package independently: builds archives + metadata + checksums,
 /// checks remote tag/release state, creates & pushes signed annotated tag, creates/resumes
 /// draft release, uploads assets, re-downloads & verifies every digest, and flips public.
@@ -3096,6 +3165,13 @@ pub fn publishPackageRelease(
     if (!runOk(pub_res)) {
         std.debug.print("qpk publish: failed to publish draft release '{s}': {s}\n", .{ plan.tag, std.mem.trim(u8, pub_res.stderr, " \t\r\n") });
         return error.CommandFailed;
+    }
+
+    if (sign_fmt_opt == .ssh) {
+        switch (notifyRegistry(a, io, opts, remote_repo_slug, plan.tag, plan.commit)) {
+            .skipped, .accepted, .unlisted => {},
+            .failed => std.debug.print("qpk publish: registry notification failed (release published)\n", .{}),
+        }
     }
 
     return .{
@@ -4025,6 +4101,37 @@ test "error-path: sourceLayoutForPublish, buildAndVerifyAutoSourceArchive" {
     try std.testing.expect(runs >= 2);
 }
 
+test "error-path: validatePublishSigningKeyForRepo, verifyExistingPublicRelease" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var empty_env: std.StringHashMapUnmanaged([]const u8) = .empty;
+    defer empty_env.deinit(a);
+    try empty_env.put(a, "PATH", "/nonexistent");
+    const tool_env = tools.EnvLookup.fromMap(&empty_env);
+    const runs = try qsgate.run(struct {
+        fn body(alloc: Allocator, io_ctx: std.Io, tenv: tools.EnvLookup) !void {
+            _ = validatePublishSigningKeyForRepo(alloc, "/nonexistent/key", "acme/pkg", false) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => {},
+            };
+            verifyExistingPublicRelease(
+                alloc,
+                io_ctx,
+                "/nonexistent",
+                "origin",
+                "acme/pkg",
+                "v0.1.0",
+                "0123456789abcdef0123456789abcdef01234567",
+                tenv,
+            ) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => {},
+            };
+        }
+    }.body, .{ io, tool_env });
+    try std.testing.expect(runs >= 2);
+}
+
 test "error-path: validatePublishSigningKeyForRepo" {
     const a = std.testing.allocator;
     const io = std.testing.io;
@@ -4069,4 +4176,134 @@ test "error-path: validatePublishSigningKeyForRepo" {
         }
     }.call, .{pem_path});
     try std.testing.expect(runs >= 1);
+}
+
+fn publicRepoResponse(a: Allocator, slug: []const u8, response: []const u8) bool {
+    const status = "\n200";
+    if (!std.mem.endsWith(u8, response, status)) return false;
+    const Repo = struct { full_name: []const u8, private: bool, visibility: []const u8 };
+    var repo = qsyaml.json.parseFromSlice(Repo, a, response[0 .. response.len - status.len], .{ .ignore_unknown_fields = true }) catch return false;
+    defer repo.deinit();
+    return !repo.value.private and std.mem.eql(u8, repo.value.visibility, "public") and std.ascii.eqlIgnoreCase(repo.value.full_name, slug);
+}
+
+pub fn isPublicGithubRepo(a: Allocator, io: std.Io, remote_slug: ?[]const u8, github_api_url: ?[]const u8, env: tools.EnvLookup) bool {
+    if (github_api_url != null) return false;
+    if (env.get("GH_HOST")) |host| {
+        if (!std.ascii.eqlIgnoreCase(host, "github.com")) return false;
+    }
+    const slug = remote_slug orelse return false;
+    const slash = std.mem.indexOfScalar(u8, slug, '/') orelse return false;
+    if (!isSlugComponent(slug[0..slash]) or !isSlugComponent(slug[slash + 1 ..])) return false;
+    var url_buf: [320]u8 = undefined;
+    const github = std.fmt.bufPrint(&url_buf, "https://api.github.com/repos/{s}", .{slug}) catch return false;
+    var check = tools.run(a, io, .release_notify, .{ .url = github, .env_lookup = env }) catch return false;
+    defer check.deinit(a);
+    if (!runOk(check) or !publicRepoResponse(a, slug, check.stdout)) return false;
+
+    return true;
+}
+
+// Only called after GitHub has published the SSH-signed release. Use the
+// same tag and commit as release.json, never re-read a moving HEAD.
+fn notifyRegistry(a: Allocator, io: std.Io, opts: PublishPackageOptions, remote_slug: ?[]const u8, tag: []const u8, commit: []const u8) enum { skipped, accepted, unlisted, failed } {
+    if (!opts.notify or tag.len == 0 or tag.len > 127 or !std.ascii.isAlphanumeric(tag[0])) return .skipped;
+    for (tag) |c| if (!std.ascii.isAlphanumeric(c) and std.mem.indexOfScalar(u8, "_.+@-", c) == null) return .skipped;
+    if (commit.len != 40) return .skipped;
+    for (commit) |c| if (!std.ascii.isDigit(c) and (c < 'a' or c > 'f')) return .skipped;
+    const raw = remote_slug orelse return .skipped;
+    _ = @import("registry.zig").validateRepoSlug(raw) catch return .skipped;
+    var lower: [140]u8 = undefined;
+    const slug = std.ascii.lowerString(&lower, raw);
+    if (!isPublicGithubRepo(a, io, slug, opts.github_api_url, opts.tool_env)) return .skipped;
+    var url_buf: [320]u8 = undefined;
+    var body: [4096]u8 = undefined;
+    var w = std.Io.Writer.fixed(&body);
+    w.writeAll("{\"tag\":") catch return .skipped;
+    writeJsonString(&w, tag) catch return .skipped;
+    w.print(",\"commit\":\"{s}\"}}", .{commit}) catch return .skipped;
+
+    const endpoint = std.fmt.bufPrint(&url_buf, "https://qsrv.ai/api/releases/{s}", .{slug}) catch return .skipped;
+    var post = tools.run(a, io, .release_notify, .{ .url = endpoint, .stdin_data = w.buffered(), .env_lookup = opts.tool_env }) catch return .failed;
+    defer post.deinit(a);
+    if (!runOk(post)) return .failed;
+    if (std.mem.endsWith(u8, post.stdout, "\n202")) return .accepted;
+    if (std.mem.endsWith(u8, post.stdout, "\n404")) return .unlisted;
+    return .failed;
+}
+
+test "registry notification requires exact public GitHub metadata and HTTP 200" {
+    const a = std.testing.allocator;
+    const ok = "{\"full_name\":\"Org/R\",\"private\":false,\"visibility\":\"public\",\"id\":1}";
+    try std.testing.expect(publicRepoResponse(a, "org/r", ok ++ "\n200"));
+    try std.testing.expect(!publicRepoResponse(a, "org/other", ok ++ "\n200"));
+    for ([_][]const u8{
+        ok ++ "\n301",
+        ok ++ "\n404",
+        "bad\n200",
+        "{\"full_name\":\"Org/R\",\"private\":true,\"visibility\":\"public\"}\n200",
+        "{\"full_name\":\"Org/R\",\"private\":false,\"visibility\":\"internal\"}\n200",
+        "{\"full_name\":\"Org/R\",\"private\":false}\n200",
+    }) |raw| try std.testing.expect(!publicRepoResponse(a, "org/r", raw));
+}
+
+test "registry notification uses anonymous bounded curl, skips private and opted-out releases" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(path);
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "curl",
+        .flags = .{ .permissions = std.Io.File.Permissions.fromMode(0o755) },
+        .data =
+        \\#!/bin/sh
+        \\cd "${0%/*}" || exit 2
+        \\echo call >> calls
+        \\[ "$1" = -q ] && [ -z "$GH_TOKEN$GITHUB_TOKEN$HF_TOKEN" ] || exit 3
+        \\for arg do
+        \\  case "$arg" in -L|--location|-K|--config) exit 4;; esac
+        \\done
+        \\case "$*" in *"--max-redirs 0 --connect-timeout 1 --max-time 2"*) ;; *) exit 5;; esac
+        \\case "$arg" in
+        \\  https://api.github.com/repos/o/private) echo '{"full_name":"o/private","private":true,"visibility":"private"}'; printf 200;;
+        \\  https://api.github.com/repos/o/r) echo '{"full_name":"o/r","private":false,"visibility":"public"}'; printf 200;;
+        \\  https://qsrv.ai/api/releases/o/r)
+        \\    case "$*" in *"Content-Type: application/json --data-binary @-"*) ;; *) exit 6;; esac
+        \\    /bin/cat > payload
+        \\    printf '\n'; /bin/cat status;;
+        \\  *) exit 7;;
+        \\esac
+        ,
+    });
+    var opts: PublishPackageOptions = .{
+        .worktree_top = path,
+        .stage_dir = path,
+        .tool_env = .{ .path_override = path, .gh_token_override = "test", .github_token_override = "test", .hf_token_override = "test" },
+        .notify = false,
+    };
+    const commit = "0123456789abcdef0123456789abcdef01234567";
+    const tag = "pkg@v1.0+1";
+    try std.testing.expect(notifyRegistry(a, io, opts, "o/r", tag, commit) == .skipped);
+    opts.notify = true;
+    try std.testing.expect(notifyRegistry(a, io, opts, "o/r", "bad/tag", commit) == .skipped);
+    try std.testing.expect(notifyRegistry(a, io, opts, "o/r", tag, "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA") == .skipped);
+    try std.testing.expect(notifyRegistry(a, io, opts, null, tag, commit) == .skipped);
+    try std.testing.expect(notifyRegistry(a, io, opts, "o/../r", tag, commit) == .skipped);
+    opts.github_api_url = "https://example.invalid";
+    try std.testing.expect(notifyRegistry(a, io, opts, "o/r", tag, commit) == .skipped);
+    opts.github_api_url = null;
+    try std.testing.expect(notifyRegistry(a, io, opts, "o/private", tag, commit) == .skipped);
+    inline for (.{ "202", "404", "302", "503" }, .{ .accepted, .unlisted, .failed, .failed }) |status, expected| {
+        try tmp.dir.writeFile(io, .{ .sub_path = "status", .data = status });
+        try std.testing.expect(notifyRegistry(a, io, opts, "O/R", tag, commit) == expected);
+    }
+    const calls = try tmp.dir.readFileAlloc(io, "calls", a, .limited(256));
+    defer a.free(calls);
+    // One private lookup plus four public lookup/POST pairs.
+    try std.testing.expectEqual(@as(usize, 9), std.mem.count(u8, calls, "call\n"));
+    const body = try tmp.dir.readFileAlloc(io, "payload", a, .limited(256));
+    defer a.free(body);
+    try std.testing.expectEqualStrings("{\"tag\":\"pkg@v1.0+1\",\"commit\":\"" ++ commit ++ "\"}", body);
 }

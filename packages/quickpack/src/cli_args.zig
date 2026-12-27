@@ -99,6 +99,28 @@ pub const CommandId = enum {
     trust_add,
     trust_list,
     trust_remove,
+    key_group,
+    key_generate,
+    key_select,
+    key_list,
+    key_inspect,
+    key_export,
+    key_rotate,
+    registry_group,
+    registry_orgs,
+    registry_show,
+    registry_history,
+    registry_register,
+    registry_invite,
+    registry_promote,
+    registry_demote,
+    registry_revoke,
+    registry_transfer,
+    registry_rotate,
+    registry_alias,
+    registry_add_repo,
+    registry_remove_repo,
+    registry_describe,
     script_shorthand,
 };
 
@@ -225,6 +247,197 @@ const TRUST_SUBS = [_]Spec{
         },
         .positionals = .{ .names = &.{"<publisher>"}, .min = 1, .max = 1 },
         .summary = "Remove a trusted third-party publisher (all keys or one --fingerprint)",
+    },
+};
+
+const KEY_SUBS = [_]Spec{
+    .{
+        .id = .key_generate,
+        .name = "generate",
+        .flags = &.{
+            .{ .name = "--name", .value = .required, .value_hint = "<name>" },
+            .{ .name = "--out", .value = .required, .value_hint = "<path>" },
+            .{ .name = "--select", .value = .none },
+            .{ .name = "--local", .value = .none },
+            .{ .name = "--global", .value = .none },
+            .{ .name = "--enable-sign", .value = .none },
+        },
+        .conflicts = &.{
+            .{ "--name", "--out" },
+            .{ "--local", "--global" },
+        },
+        .summary = "Generate a new local Ed25519 publisher keypair without overwriting existing keys",
+    },
+    .{
+        .id = .key_select,
+        .name = "select",
+        .flags = &.{
+            .{ .name = "--local", .value = .none },
+            .{ .name = "--global", .value = .none },
+            .{ .name = "--enable-sign", .value = .none },
+        },
+        .conflicts = &.{.{ "--local", "--global" }},
+        .positionals = .{ .names = &.{"<name|path>"}, .min = 1, .max = 1 },
+        .summary = "Select an existing OpenSSH signing key for publish.signing_key (noninteractive CI safe)",
+    },
+    .{
+        .id = .key_list,
+        .name = "list",
+        .summary = "List local publisher keys and their SHA256 fingerprints",
+    },
+    .{
+        .id = .key_inspect,
+        .name = "inspect",
+        .aliases = &.{"fingerprint"},
+        .positionals = .{ .names = &.{"[name|path]"}, .min = 0, .max = 1 },
+        .summary = "Inspect a publisher key's type, SHA256 fingerprint, and canonical public key",
+    },
+    .{
+        .id = .key_export,
+        .name = "export",
+        .flags = &.{
+            .{ .name = "--out", .value = .required, .value_hint = "<path>" },
+            .{ .name = "--overwrite", .value = .none },
+        },
+        .positionals = .{ .names = &.{"[name|path]"}, .min = 0, .max = 1 },
+        .summary = "Export a comment-free OpenSSH public key line for <org>/.github's qsrv.pub",
+    },
+    .{
+        .id = .key_rotate,
+        .name = "rotate",
+        .flags = &.{
+            .{ .name = "--name", .value = .required, .value_hint = "<name>" },
+            .{ .name = "--out", .value = .required, .value_hint = "<path>" },
+            .{ .name = "--select", .value = .none },
+            .{ .name = "--local", .value = .none },
+            .{ .name = "--global", .value = .none },
+            .{ .name = "--enable-sign", .value = .none },
+        },
+        .conflicts = &.{
+            .{ "--name", "--out" },
+            .{ "--local", "--global" },
+        },
+        .summary = "Create a new Ed25519 key beside the existing key without overwriting it",
+    },
+};
+
+const REGISTRY_COMMON_FLAGS = [_]Flag{
+    .{ .name = "--registry", .value = .required, .value_hint = "<url>" },
+};
+
+const REGISTRY_SIGN_FLAGS = [_]Flag{
+    .{ .name = "--registry", .value = .required, .value_hint = "<url>" },
+    .{ .name = "--key", .value = .required, .value_hint = "<name|path>" },
+};
+
+const REGISTRY_SUBS = [_]Spec{
+    .{
+        .id = .registry_orgs,
+        .name = "orgs",
+        .flags = &(REGISTRY_COMMON_FLAGS ++ [_]Flag{
+            .{ .name = "--json", .value = .none },
+        }),
+        .summary = "List registered organizations on qsrv.ai (GET /api/orgs)",
+    },
+    .{
+        .id = .registry_show,
+        .name = "show",
+        .flags = &(REGISTRY_COMMON_FLAGS ++ [_]Flag{
+            .{ .name = "--json", .value = .none },
+        }),
+        .positionals = .{ .names = &.{"<org>"}, .min = 1, .max = 1 },
+        .summary = "Show an organization's listed repos, principals, roles, aliases, and fingerprints",
+    },
+    .{
+        .id = .registry_history,
+        .name = "history",
+        .flags = &(REGISTRY_COMMON_FLAGS ++ [_]Flag{
+            .{ .name = "--json", .value = .none },
+        }),
+        .positionals = .{ .names = &.{"<org>"}, .min = 1, .max = 1 },
+        .summary = "Show recent audit history for an organization (GET /api/orgs/{org}/history)",
+    },
+    .{
+        .id = .registry_register,
+        .name = "register",
+        .flags = &REGISTRY_SIGN_FLAGS,
+        .positionals = .{ .names = &.{"<org>"}, .min = 1, .max = 1 },
+        .summary = "Register an organization on qsrv.ai using its published <org>/.github qsrv.pub key",
+    },
+    .{
+        .id = .registry_invite,
+        .name = "invite",
+        .flags = &REGISTRY_SIGN_FLAGS,
+        .positionals = .{ .names = &.{ "<org>", "<pubkey-or-key>" }, .min = 2, .max = 2 },
+        .summary = "Invite a principal key to an organization (starts as member; owner or admin)",
+    },
+    .{
+        .id = .registry_promote,
+        .name = "promote",
+        .flags = &REGISTRY_SIGN_FLAGS,
+        .positionals = .{ .names = &.{ "<org>", "<fingerprint|alias>" }, .min = 2, .max = 2 },
+        .summary = "Promote a member to admin (owner only)",
+    },
+    .{
+        .id = .registry_demote,
+        .name = "demote",
+        .flags = &REGISTRY_SIGN_FLAGS,
+        .positionals = .{ .names = &.{ "<org>", "<fingerprint|alias>" }, .min = 2, .max = 2 },
+        .summary = "Demote an admin to member (owner only)",
+    },
+    .{
+        .id = .registry_revoke,
+        .name = "revoke",
+        .flags = &REGISTRY_SIGN_FLAGS,
+        .positionals = .{ .names = &.{ "<org>", "<fingerprint|alias>" }, .min = 2, .max = 2 },
+        .summary = "Revoke a principal from an organization (does not revoke GitHub access or consumer trust)",
+    },
+    .{
+        .id = .registry_transfer,
+        .name = "transfer",
+        .flags = &REGISTRY_SIGN_FLAGS,
+        .positionals = .{ .names = &.{ "<org>", "<fingerprint|alias>" }, .min = 2, .max = 2 },
+        .summary = "Transfer organization ownership to another principal (owner only)",
+    },
+    .{
+        .id = .registry_rotate,
+        .name = "rotate",
+        .flags = &(REGISTRY_SIGN_FLAGS ++ [_]Flag{
+            .{ .name = "--new-key", .value = .required, .value_hint = "<name|path|pubkey>" },
+            .{ .name = "--owner", .value = .none },
+        }),
+        .positionals = .{ .names = &.{"<org>"}, .min = 1, .max = 1 },
+        .summary = "Rotate your enrolled key (preserves alias; owner rotation reads updated qsrv.pub)",
+    },
+    .{
+        .id = .registry_alias,
+        .name = "alias",
+        .flags = &(REGISTRY_SIGN_FLAGS ++ [_]Flag{
+            .{ .name = "--clear", .value = .none },
+        }),
+        .positionals = .{ .names = &.{ "<org>", "[alias]" }, .min = 1, .max = 2 },
+        .summary = "Set or clear your own public alias in an organization",
+    },
+    .{
+        .id = .registry_add_repo,
+        .name = "add-repo",
+        .flags = &REGISTRY_SIGN_FLAGS,
+        .positionals = .{ .names = &.{ "<org>", "<owner/repo>" }, .min = 2, .max = 2 },
+        .summary = "List a public GitHub repository in an organization (owner, admin, or member)",
+    },
+    .{
+        .id = .registry_remove_repo,
+        .name = "remove-repo",
+        .flags = &REGISTRY_SIGN_FLAGS,
+        .positionals = .{ .names = &.{ "<org>", "<owner/repo>" }, .min = 2, .max = 2 },
+        .summary = "Delist a repository from qsrv.ai (owner or admin; leaves GitHub untouched)",
+    },
+    .{
+        .id = .registry_describe,
+        .name = "describe",
+        .flags = &REGISTRY_SIGN_FLAGS,
+        .positionals = .{ .names = &.{ "<org>", "<description>" }, .min = 2, .max = 2 },
+        .summary = "Update an organization's description on qsrv.ai (owner or admin)",
     },
 };
 
@@ -504,6 +717,7 @@ pub const COMMANDS = [_]Spec{
         .flags = &(TARGET_FLAGS ++ [_]Flag{
             .{ .name = "--check", .value = .none },
             .{ .name = "--apply", .value = .none },
+            .{ .name = "--no-notify", .value = .none },
             .{ .name = "--tag-only", .value = .none },
             .{ .name = "--yes", .value = .none },
             .{ .name = "--asset", .value = .required, .value_hint = "<path>", .repeatable = true },
@@ -512,12 +726,32 @@ pub const COMMANDS = [_]Spec{
             .{ .name = "--no-sign", .value = .none },
             .{ .name = "--package", .value = .required, .value_hint = "<name>" },
             .{ .name = "--remote", .value = .required, .value_hint = "<remote>" },
+            .{ .name = "--register", .value = .none },
+            .{ .name = "--registry", .value = .required, .value_hint = "<url>" },
+            .{ .name = "--registry-key", .value = .required, .value_hint = "<name|path>" },
+            .{ .name = "--registry-only", .value = .none },
         }),
         .conflicts = &.{
             .{ "--check", "--apply" },
             .{ "--sign-key", "--no-sign" },
+            .{ "--register", "--no-sign" },
+            .{ "--register", "--tag-only" },
+            .{ "--registry-only", "--no-sign" },
+            .{ "--registry-only", "--tag-only" },
         },
-        .summary = "Validate and publish pinned GitHub releases (or local tags with --tag-only)",
+        .summary = "Validate and publish pinned GitHub releases (optional --register for qsrv.ai listing)",
+    },
+    .{
+        .id = .key_group,
+        .name = "key",
+        .summary = "Manage local Ed25519 publisher signing keys (generate, select, inspect, export, rotate)",
+        .sub = &KEY_SUBS,
+    },
+    .{
+        .id = .registry_group,
+        .name = "registry",
+        .summary = "Manage organizations, roles, aliases, and repository listings on qsrv.ai",
+        .sub = &REGISTRY_SUBS,
     },
     .{
         .id = .config_group,
