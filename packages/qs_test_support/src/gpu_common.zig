@@ -481,7 +481,7 @@ test "requireRecordedHostFamily runs only on recorded chip family and skips all 
     // Unlisted tests fail closed even on M5.
     try std.testing.expectError(
         error.HostRecordedTestUnlisted,
-        requireRecordedHostFamily(m5_max, "src.gpu_tests.sdpa.test.gpu: unlisted_host_recorded_test"),
+        requireRecordedHostFamily(m5_max, "packages.groups.ops.test.gpu.sdpa.test.gpu: unlisted_host_recorded_test"),
     );
     // Parity rows in the same TSV must not match gpu_test lookups.
     try std.testing.expect(lookupHostRecordedFamily(HOST_DEPENDENT_TSV, "mlx_log2") == null);

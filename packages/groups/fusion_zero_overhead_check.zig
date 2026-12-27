@@ -27,6 +27,7 @@ const nax_int8_graphs = @import("nax_int8_graphs");
 const nax_bf16_graphs = @import("nax_bf16_graphs");
 const nax_graphs = @import("nax_graphs");
 const ops_graphs = @import("ops_graphs");
+const elem_graphs = @import("elem_graphs");
 const llm_graphs = @import("llm_graphs");
 const nax_bf16_air_proofs = @import("nax_bf16_air_proofs");
 const nax_int8_air_proofs = @import("nax_int8_air_proofs");
@@ -272,6 +273,7 @@ fn mathModeForGraphId(graph_id: []const u8) !fusion.contract.MathMode {
         nax_bf16_graphs.DEVICE_SMOKE_GRAPHS ++
         nax_graphs.DEVICE_SMOKE_GRAPHS ++
         ops_graphs.DEVICE_SMOKE_GRAPHS ++
+        elem_graphs.DEVICE_SMOKE_GRAPHS ++
         llm_graphs.DEVICE_SMOKE_GRAPHS;
     for (all_device_graphs) |entry| {
         switch (entry.graph) {
@@ -1136,19 +1138,20 @@ pub fn main(init: std.process.Init) !void {
                 }
 
                 // Exhaustive AIR hygiene (private-memory allocas & outlined calls) for all `nax` (Metal 4.0),
-                // `ops`, and `llm` (Metal 3.2) KGDAG units in a single shared loop.
+                // `ops`, `elem`, and `llm` (Metal 3.2) KGDAG units in a single shared loop.
                 const GroupAirSpec = struct {
                     rid: []const u8,
                     mode: fusion.contract.MathMode,
                     is_metal4: bool,
-                    is_llm: bool,
+                    is_elem_llm: bool,
                 };
                 const nax_ops_count = nax_graphs.DEVICE_SMOKE_GRAPHS.len + ops_graphs.DEVICE_SMOKE_GRAPHS.len;
-                const llm_count = llm_graphs.DEVICE_SMOKE_GRAPHS.len;
+                const elem_llm_count = elem_graphs.DEVICE_SMOKE_GRAPHS.len + llm_graphs.DEVICE_SMOKE_GRAPHS.len;
                 const group_hygiene = comptime blk: {
                     const combined =
                         nax_graphs.DEVICE_SMOKE_GRAPHS ++
                         ops_graphs.DEVICE_SMOKE_GRAPHS ++
+                        elem_graphs.DEVICE_SMOKE_GRAPHS ++
                         llm_graphs.DEVICE_SMOKE_GRAPHS;
                     var list: [combined.len]GroupAirSpec = undefined;
                     for (combined, 0..) |entry, idx| {
@@ -1163,7 +1166,7 @@ pub fn main(init: std.process.Init) !void {
                             .rid = r.id(),
                             .mode = fusion.contract.pipelineMathMode(entry.math_order, entry.group),
                             .is_metal4 = is_m4,
-                            .is_llm = idx >= nax_ops_count,
+                            .is_elem_llm = idx >= nax_ops_count,
                         };
                     }
                     break :blk list;
@@ -1185,13 +1188,13 @@ pub fn main(init: std.process.Init) !void {
                         if (item.is_metal4) "metal4.0" else "metal3.2",
                         item.mode,
                         true,
-                        item.is_llm,
+                        item.is_elem_llm,
                         src_path,
                         ll_path,
                     );
                     const ir = try cwd.readFileAlloc(io, ll_path, allocator, .limited(8 * 1024 * 1024));
                     defer allocator.free(ir);
-                    if (item.is_llm) {
+                    if (item.is_elem_llm) {
                         try checkLlmAirHygiene(item.rid, ir, maxAllowedAllocasForLlm(item.rid));
                     } else {
                         const ksym = try std.fmt.allocPrint(allocator, "qs_fus__{s}", .{item.rid});
@@ -1200,7 +1203,7 @@ pub fn main(init: std.process.Init) !void {
                     }
                 }
                 std.debug.print("[zero-overhead] PASS (metal-air-nax-ops-hygiene): {d} nax+ops units verified (0 user spills, 0 outlined helpers)\n", .{nax_ops_count});
-                std.debug.print("[zero-overhead] PASS (metal-air-llm-hygiene): {d}/{d} units defines=1, warns=0, allocas<=cap\n", .{ llm_count, llm_count });
+                std.debug.print("[zero-overhead] PASS (metal-air-elem-llm-hygiene): {d}/{d} units defines=1, warns=0, allocas<=cap\n", .{ elem_llm_count, elem_llm_count });
             },
             .absent => |info| {
                 defer allocator.free(info.stderr);

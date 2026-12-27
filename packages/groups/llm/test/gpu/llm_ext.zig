@@ -6,6 +6,7 @@ const qs = @import("quicksilver");
 const quickllm = @import("quickllm");
 const quickcache = @import("quickcache");
 const llm = @import("quickgroup_llm_host").llm;
+const ops_host = @import("quickgroup_ops_host");
 const llm_ref = @import("qs_test_support").llm_ref;
 const test_operands = @import("qs_test_support").test_operands;
 const common = @import("qs_test_support").gpu_common;
@@ -1783,15 +1784,15 @@ test "gpu: L1.4 quickllm.llm.Step.rope parity vs llm_ref (bf16/f32, neox/traditi
 
             // 2. Direct ops.rope on padded `.inner_unit` x (pins b*x_sb + h*x_sh + s*x_ss in `ops_norm_reduce_core.qkh.hpp`).
             const x_pad = try case.input("x_bf_pad", .bfloat16, &.{ d.B, d.H, d.S, d.D }, .{
-                .layout = LS.fromContract(qs.ops.rope_contract, .x, .metal_fast_bf16),
+                .layout = LS.fromContract(ops_host.ops.rope_contract, .x, .metal_fast_bf16),
                 .set = .{ .literal_u16 = try x.logical(u16) },
             });
             const y_pad = try case.output("y_bf_pad", .bfloat16, &.{ d.B, d.H, d.S, d.D }, .{
-                .layout = LS.fromContract(qs.ops.rope_contract, .out, .metal_fast_bf16),
+                .layout = LS.fromContract(ops_host.ops.rope_contract, .out, .metal_fast_bf16),
             });
             var cb = try ctx.beginCommandBuffer(true);
             var enc = try cb.beginCompute();
-            try qs.ops.rope(ctx.dev, &ctx.pipelines, &enc, x_pad.tensor, y_pad.tensor, dims, traditional, 10000.0, 1.0, 5, .fast_lossless);
+            try ops_host.ops.rope(ctx.dev, &ctx.pipelines, &enc, x_pad.tensor, y_pad.tensor, dims, traditional, 10000.0, 1.0, 5, .fast_lossless);
             enc.end();
             _ = try cb.commitAndWait();
 
@@ -1813,11 +1814,11 @@ test "gpu: L1.4 quickllm.llm.Step.rope parity vs llm_ref (bf16/f32, neox/traditi
         const tot_p = B_p * H_p * S_p * D_p;
         const xp = try case.input("x_bf_h12", .bfloat16, &.{ @intCast(B_p), @intCast(H_p), @intCast(S_p), @intCast(D_p) }, .{ .layout = .packed_no_contract });
         const yp = try case.output("y_bf_h12", .bfloat16, &.{ @intCast(B_p), @intCast(H_p), @intCast(S_p), @intCast(D_p) }, .{
-            .layout = LS.fromContract(qs.ops.rope_contract, .out, .metal_fast_bf16),
+            .layout = LS.fromContract(ops_host.ops.rope_contract, .out, .metal_fast_bf16),
         });
         var cbp = try ctx.beginCommandBuffer(true);
         var encp = try cbp.beginCompute();
-        try qs.ops.rope(ctx.dev, &ctx.pipelines, &encp, xp.tensor, yp.tensor, 64, false, 10000.0, 1.0, 13, .fast_lossless);
+        try ops_host.ops.rope(ctx.dev, &ctx.pipelines, &encp, xp.tensor, yp.tensor, 64, false, 10000.0, 1.0, 13, .fast_lossless);
         encp.end();
         _ = try cbp.commitAndWait();
 
@@ -1835,15 +1836,15 @@ test "gpu: L1.4 quickllm.llm.Step.rope parity vs llm_ref (bf16/f32, neox/traditi
     _ = try sf.wait();
 
     const xf_pad = try case.input("x_f32_pad", .float32, &.{ d.B, d.H, d.S, d.D }, .{
-        .layout = LS.fromContract(qs.ops.rope_contract, .x, .metal_f32),
+        .layout = LS.fromContract(ops_host.ops.rope_contract, .x, .metal_f32),
         .set = .{ .literal_f32 = try xf.logical(f32) },
     });
     const yf_pad = try case.output("y_f32_pad", .float32, &.{ d.B, d.H, d.S, d.D }, .{
-        .layout = LS.fromContract(qs.ops.rope_contract, .out, .metal_f32),
+        .layout = LS.fromContract(ops_host.ops.rope_contract, .out, .metal_f32),
     });
     var cbf = try ctx.beginCommandBuffer(true);
     var encf = try cbf.beginCompute();
-    try qs.ops.rope(ctx.dev, &ctx.pipelines, &encf, xf_pad.tensor, yf_pad.tensor, 32, false, 10000.0, 1.0, 7, .fast_lossless);
+    try ops_host.ops.rope(ctx.dev, &ctx.pipelines, &encf, xf_pad.tensor, yf_pad.tensor, 32, false, 10000.0, 1.0, 7, .fast_lossless);
     encf.end();
     _ = try cbf.commitAndWait();
 
@@ -1923,7 +1924,7 @@ test "gpu: L1.4 ops.kvAppendPairBf16 and quickllm.llm.Step.attention parity vs l
         });
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
-        try qs.ops.kvAppendPairBf16(ctx.dev, &ctx.pipelines, &enc, k.tensor, v.tensor, ck.tensor, cv.tensor, @intCast(ref_len));
+        try ops_host.ops.kvAppendPairBf16(ctx.dev, &ctx.pipelines, &enc, k.tensor, v.tensor, ck.tensor, cv.tensor, @intCast(ref_len));
         enc.end();
         _ = try cb.commitAndWait();
         try ref.appendKV(try k.logical(u16), ref_k, B, HKV, S_new, D, CAP, ref_len);

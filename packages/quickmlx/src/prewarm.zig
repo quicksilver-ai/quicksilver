@@ -22,6 +22,7 @@ const builtin = @import("builtin");
 const metal_units = @import("metal_units");
 const precompiled_metallibs = @import("precompiled_metallibs");
 const root = @import("quicksilver");
+const mlx_sdpa_stock = @import("quickgroup_ops_host").mlx_sdpa_stock;
 
 const QOS_CLASS_UTILITY: c_uint = 0x11;
 
@@ -54,10 +55,10 @@ pub const CompileItemFn = *const fn (target_ctx_id: u64, item: *const PrewarmIte
 /// Representative decode shapes used to pick device-matched SDPA 2-pass `blocks` (FC 26):
 /// single-token decode at 4K KV length (uses `vector2Pass1Name` on every Apple Silicon tier,
 /// covering both `gqa=4` -> `blocks=64` and `gqa=8` -> `blocks=128` on Max `'s'`).
-pub const SDPA_2PASS_PREWARM_GQA: u32 = root.mlx_sdpa_stock.PREWARM_2PASS_GQA;
-pub const SDPA_2PASS_PREWARM_GQA_WIDE: u32 = root.mlx_sdpa_stock.PREWARM_2PASS_GQA_WIDE;
-pub const SDPA_2PASS_PREWARM_QL: u32 = root.mlx_sdpa_stock.PREWARM_2PASS_QL;
-pub const SDPA_2PASS_PREWARM_KL: u32 = root.mlx_sdpa_stock.PREWARM_2PASS_KL;
+pub const SDPA_2PASS_PREWARM_GQA: u32 = mlx_sdpa_stock.PREWARM_2PASS_GQA;
+pub const SDPA_2PASS_PREWARM_GQA_WIDE: u32 = mlx_sdpa_stock.PREWARM_2PASS_GQA_WIDE;
+pub const SDPA_2PASS_PREWARM_QL: u32 = mlx_sdpa_stock.PREWARM_2PASS_QL;
+pub const SDPA_2PASS_PREWARM_KL: u32 = mlx_sdpa_stock.PREWARM_2PASS_KL;
 
 fn ropeFc(single: bool) root.FnConstants {
     var fc: root.FnConstants = .{};
@@ -68,11 +69,11 @@ fn ropeFc(single: bool) root.FnConstants {
 }
 
 fn steelAttnCausalFc() root.FnConstants {
-    return root.mlx_sdpa_stock.buildFullFc(true, true, false, true, false, false, -1);
+    return mlx_sdpa_stock.buildFullFc(true, true, false, true, false, false, -1);
 }
 
 pub fn sdpaVector2Pass1FcForArch(arch_char: u8, gqa: u32) root.FnConstants {
-    return root.mlx_sdpa_stock.prewarmVector2Pass1Fc(arch_char, gqa);
+    return mlx_sdpa_stock.prewarmVector2Pass1Fc(arch_char, gqa);
 }
 
 fn sdpaVector2Pass1Fc(gqa: u32) root.FnConstants {
@@ -154,16 +155,16 @@ fn probeForPrewarmUnit(comptime id: metal_units.UnitId) UnitProbe {
         },
         .kg_ops_mlx_steel_attention_nax => .{
             // No-mask causal uses `_mask<dtype>` (`mlx_sdpa_stock.fullNaxName(..., bool_mask=false)`).
-            .fn_name = root.mlx_sdpa_stock.fullNaxName(.float16, 128, 128, false) catch unreachable,
+            .fn_name = mlx_sdpa_stock.fullNaxName(.float16, 128, 128, false) catch unreachable,
             .fc = steelAttnCausalFc(),
         },
         .kg_ops_mlx_steel_attention => .{
-            .fn_name = root.mlx_sdpa_stock.fullSteelName(.float16, 16, 128, 128, false) catch unreachable,
+            .fn_name = mlx_sdpa_stock.fullSteelName(.float16, 16, 128, 128, false) catch unreachable,
             .fc = steelAttnCausalFc(),
             .non_nax_only = true,
         },
         .kg_ops_mlx_scaled_dot_product_attention => .{
-            .fn_name = root.mlx_sdpa_stock.vector2Pass1Name(.float16, 128, 128) catch unreachable,
+            .fn_name = mlx_sdpa_stock.vector2Pass1Name(.float16, 128, 128) catch unreachable,
             .fc = sdpaVector2Pass1Fc(SDPA_2PASS_PREWARM_GQA),
             .sdpa_2pass_gqa = SDPA_2PASS_PREWARM_GQA,
         },
@@ -220,18 +221,18 @@ const EXTRA_HOT_PSOS = [_]ExtraPsoSpec{
     .{ .id = .kg_ops_rope_mlx, .mode = .mlx_stock, .fn_name = "rope_single_float16", .fc = ropeFc(true) },
     .{ .id = .kg_ops_rope_mlx, .mode = .mlx_stock, .fn_name = "rope_single_bfloat16", .fc = ropeFc(true) },
     .{ .id = .kg_ops_rms_norm_mlx, .mode = .mlx_stock, .fn_name = "rmsbfloat16" },
-    .{ .id = .kg_ops_mlx_steel_attention_nax, .mode = .mlx_stock, .fn_name = root.mlx_sdpa_stock.fullNaxName(.bfloat16, 128, 128, false) catch unreachable, .fc = steelAttnCausalFc() },
-    .{ .id = .kg_ops_mlx_steel_attention_nax, .mode = .mlx_stock, .fn_name = root.mlx_sdpa_stock.fullNaxName(.float16, 64, 64, false) catch unreachable, .fc = steelAttnCausalFc() },
-    .{ .id = .kg_ops_mlx_steel_attention_nax, .mode = .mlx_stock, .fn_name = root.mlx_sdpa_stock.fullNaxName(.bfloat16, 64, 64, false) catch unreachable, .fc = steelAttnCausalFc() },
-    .{ .id = .kg_ops_mlx_scaled_dot_product_attention, .mode = .mlx_stock, .fn_name = root.mlx_sdpa_stock.vector2Pass1Name(.bfloat16, 128, 128) catch unreachable, .fc = sdpaVector2Pass1Fc(SDPA_2PASS_PREWARM_GQA), .sdpa_2pass_gqa = SDPA_2PASS_PREWARM_GQA },
-    .{ .id = .kg_ops_mlx_scaled_dot_product_attention, .mode = .mlx_stock, .fn_name = root.mlx_sdpa_stock.vector2Pass1Name(.float16, 64, 64) catch unreachable, .fc = sdpaVector2Pass1Fc(SDPA_2PASS_PREWARM_GQA), .sdpa_2pass_gqa = SDPA_2PASS_PREWARM_GQA },
-    .{ .id = .kg_ops_mlx_scaled_dot_product_attention, .mode = .mlx_stock, .fn_name = root.mlx_sdpa_stock.vector2Pass1Name(.bfloat16, 64, 64) catch unreachable, .fc = sdpaVector2Pass1Fc(SDPA_2PASS_PREWARM_GQA), .sdpa_2pass_gqa = SDPA_2PASS_PREWARM_GQA },
+    .{ .id = .kg_ops_mlx_steel_attention_nax, .mode = .mlx_stock, .fn_name = mlx_sdpa_stock.fullNaxName(.bfloat16, 128, 128, false) catch unreachable, .fc = steelAttnCausalFc() },
+    .{ .id = .kg_ops_mlx_steel_attention_nax, .mode = .mlx_stock, .fn_name = mlx_sdpa_stock.fullNaxName(.float16, 64, 64, false) catch unreachable, .fc = steelAttnCausalFc() },
+    .{ .id = .kg_ops_mlx_steel_attention_nax, .mode = .mlx_stock, .fn_name = mlx_sdpa_stock.fullNaxName(.bfloat16, 64, 64, false) catch unreachable, .fc = steelAttnCausalFc() },
+    .{ .id = .kg_ops_mlx_scaled_dot_product_attention, .mode = .mlx_stock, .fn_name = mlx_sdpa_stock.vector2Pass1Name(.bfloat16, 128, 128) catch unreachable, .fc = sdpaVector2Pass1Fc(SDPA_2PASS_PREWARM_GQA), .sdpa_2pass_gqa = SDPA_2PASS_PREWARM_GQA },
+    .{ .id = .kg_ops_mlx_scaled_dot_product_attention, .mode = .mlx_stock, .fn_name = mlx_sdpa_stock.vector2Pass1Name(.float16, 64, 64) catch unreachable, .fc = sdpaVector2Pass1Fc(SDPA_2PASS_PREWARM_GQA), .sdpa_2pass_gqa = SDPA_2PASS_PREWARM_GQA },
+    .{ .id = .kg_ops_mlx_scaled_dot_product_attention, .mode = .mlx_stock, .fn_name = mlx_sdpa_stock.vector2Pass1Name(.bfloat16, 64, 64) catch unreachable, .fc = sdpaVector2Pass1Fc(SDPA_2PASS_PREWARM_GQA), .sdpa_2pass_gqa = SDPA_2PASS_PREWARM_GQA },
     // Wide GQA (`gqa=8`, e.g. 16 Q / 2 KV heads) selects `blocks=128` on Max `'s'` at 4K decode
     // (same key as `gqa=4` on every other tier, so a harmless PipelineCache hit there).
-    .{ .id = .kg_ops_mlx_scaled_dot_product_attention, .mode = .mlx_stock, .fn_name = root.mlx_sdpa_stock.vector2Pass1Name(.float16, 128, 128) catch unreachable, .fc = sdpaVector2Pass1Fc(SDPA_2PASS_PREWARM_GQA_WIDE), .sdpa_2pass_gqa = SDPA_2PASS_PREWARM_GQA_WIDE },
-    .{ .id = .kg_ops_mlx_scaled_dot_product_attention, .mode = .mlx_stock, .fn_name = root.mlx_sdpa_stock.vector2Pass1Name(.bfloat16, 128, 128) catch unreachable, .fc = sdpaVector2Pass1Fc(SDPA_2PASS_PREWARM_GQA_WIDE), .sdpa_2pass_gqa = SDPA_2PASS_PREWARM_GQA_WIDE },
-    .{ .id = .kg_ops_mlx_scaled_dot_product_attention, .mode = .mlx_stock, .fn_name = root.mlx_sdpa_stock.vector2Pass1Name(.float16, 64, 64) catch unreachable, .fc = sdpaVector2Pass1Fc(SDPA_2PASS_PREWARM_GQA_WIDE), .sdpa_2pass_gqa = SDPA_2PASS_PREWARM_GQA_WIDE },
-    .{ .id = .kg_ops_mlx_scaled_dot_product_attention, .mode = .mlx_stock, .fn_name = root.mlx_sdpa_stock.vector2Pass1Name(.bfloat16, 64, 64) catch unreachable, .fc = sdpaVector2Pass1Fc(SDPA_2PASS_PREWARM_GQA_WIDE), .sdpa_2pass_gqa = SDPA_2PASS_PREWARM_GQA_WIDE },
+    .{ .id = .kg_ops_mlx_scaled_dot_product_attention, .mode = .mlx_stock, .fn_name = mlx_sdpa_stock.vector2Pass1Name(.float16, 128, 128) catch unreachable, .fc = sdpaVector2Pass1Fc(SDPA_2PASS_PREWARM_GQA_WIDE), .sdpa_2pass_gqa = SDPA_2PASS_PREWARM_GQA_WIDE },
+    .{ .id = .kg_ops_mlx_scaled_dot_product_attention, .mode = .mlx_stock, .fn_name = mlx_sdpa_stock.vector2Pass1Name(.bfloat16, 128, 128) catch unreachable, .fc = sdpaVector2Pass1Fc(SDPA_2PASS_PREWARM_GQA_WIDE), .sdpa_2pass_gqa = SDPA_2PASS_PREWARM_GQA_WIDE },
+    .{ .id = .kg_ops_mlx_scaled_dot_product_attention, .mode = .mlx_stock, .fn_name = mlx_sdpa_stock.vector2Pass1Name(.float16, 64, 64) catch unreachable, .fc = sdpaVector2Pass1Fc(SDPA_2PASS_PREWARM_GQA_WIDE), .sdpa_2pass_gqa = SDPA_2PASS_PREWARM_GQA_WIDE },
+    .{ .id = .kg_ops_mlx_scaled_dot_product_attention, .mode = .mlx_stock, .fn_name = mlx_sdpa_stock.vector2Pass1Name(.bfloat16, 64, 64) catch unreachable, .fc = sdpaVector2Pass1Fc(SDPA_2PASS_PREWARM_GQA_WIDE), .sdpa_2pass_gqa = SDPA_2PASS_PREWARM_GQA_WIDE },
     .{ .id = .kg_ops_mlx_all_quantized_nax, .mode = .mlx_stock, .fn_name = "affine_qmm_t_nax_bfloat16_t_gs_64_b_4_hgs_0_alN_1_batch_1_bm_64_bn_64_wm_4_wn_1" },
     .{ .id = .kg_ops_mlx_all_quantized, .mode = .mlx_stock, .fn_name = "affine_qmv_fast_bfloat16_t_gs_64_b_4_hgs_0_batch_1_pr_0_r_4" },
 };
@@ -327,7 +328,7 @@ pub fn resolveItemForArch(item: PrewarmItem, arch_char: u8) PrewarmItem {
 }
 
 pub fn resolveItemForDevice(item: PrewarmItem, dev_info: root.DeviceInfo) PrewarmItem {
-    return resolveItemForArch(item, root.mlx_sdpa_stock.stockArchChar(dev_info));
+    return resolveItemForArch(item, mlx_sdpa_stock.stockArchChar(dev_info));
 }
 
 /// Monotonic generation token: incremented on every `start` and `stop`. Workers check
@@ -381,7 +382,7 @@ pub fn startIfEligible(
     compile_fn: CompileItemFn,
 ) void {
     if (!shouldAutoStart(backend_kind, no_prewarm_env, precompiled_metallibs.precompile_enabled)) return;
-    _ = startWithItems(target_ctx_id, dev_info.supportsNax(), root.mlx_sdpa_stock.stockArchChar(dev_info), &SCHEDULE, compile_fn);
+    _ = startWithItems(target_ctx_id, dev_info.supportsNax(), mlx_sdpa_stock.stockArchChar(dev_info), &SCHEDULE, compile_fn);
 }
 
 /// Internal/testable launcher accepting a custom schedule and compile callback.

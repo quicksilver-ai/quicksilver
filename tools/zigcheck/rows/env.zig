@@ -272,7 +272,7 @@ pub const rows = [_]Row{
             .{ .path = "packages/qsenv/src/tests.zig" },
             .{ .path = "packages/qsenv/src/gen_docs.zig" },
             .{ .path = "src/config.zig" },
-            .{ .path = "src/cuda/tuning.zig" },
+            .{ .path = "packages/groups/ops/src/cuda_tuning.zig" },
             .{ .path = "src/root.zig" },
             .{ .path = "tools/zigcheck/rows/env.zig" },
             .{ .path = "packages/quickdevice/src/c_abi.zig" },
@@ -346,7 +346,7 @@ pub const rows = [_]Row{
     .{
         .id = "ENV-4",
         .added_by = "ENV-Z",
-        .scope = &.{ "src/", "packages/quickllm/", "packages/quickmlx/", "packages/qs_test_support/", "tools/zigcheck/", "tests/abi_facts_tests.zig" },
+        .scope = &.{ "src/", "packages/quickllm/", "packages/quickmlx/", "packages/groups/", "packages/qs_test_support/", "tools/zigcheck/", "tests/abi_facts_tests.zig" },
         .owners = &.{},
         .include_tests = true,
         .rule = .{
@@ -391,7 +391,7 @@ test "ENV-Z V6: ENV-1a, ENV-1b, ENV-2, ENV-3, ENV-4 catch every env read/write/l
     {
         const src = "const std = @import(\"std\");\npub fn f() ?[*:0]const u8 { return std.c." ++ "get" ++ "env" ++ "(\"FOO\"); }\n";
         try expectCleanParse(a, src);
-        var r_bad = try checkWithEnvRows(a, &env1a_only, "src/ops.zig", src);
+        var r_bad = try checkWithEnvRows(a, &env1a_only, "packages/groups/ops/src/ops.zig", src);
         defer r_bad.deinit(a);
         try std.testing.expect(hasFindingId(&r_bad, "ENV-1a"));
 
@@ -461,7 +461,7 @@ test "ENV-Z V6: ENV-1a, ENV-1b, ENV-2, ENV-3, ENV-4 catch every env read/write/l
     {
         const src = "extern \"c\" fn " ++ "secure_get" ++ "env" ++ "(n: [*:0]const u8) ?[*:0]const u8;\npub fn f() ?[*:0]const u8 { return " ++ "secure_get" ++ "env" ++ "(\"A\"); }\n";
         try expectCleanParse(a, src);
-        var r_bad = try checkWithEnvRows(a, &env1a_only, "src/ops.zig", src);
+        var r_bad = try checkWithEnvRows(a, &env1a_only, "packages/groups/ops/src/ops.zig", src);
         defer r_bad.deinit(a);
         try std.testing.expect(hasFindingId(&r_bad, "ENV-1a"));
     }
@@ -470,11 +470,11 @@ test "ENV-Z V6: ENV-1a, ENV-1b, ENV-2, ENV-3, ENV-4 catch every env read/write/l
     {
         const src = "pub fn f() *const anyopaque { return @extern(*const anyopaque, .{ .name = \"" ++ "get" ++ "env" ++ "\" }); }\n";
         try expectCleanParse(a, src);
-        var r1 = try checkWithEnvRows(a, &env1a_only, "src/ops.zig", src);
+        var r1 = try checkWithEnvRows(a, &env1a_only, "packages/groups/ops/src/ops.zig", src);
         defer r1.deinit(a);
         try std.testing.expect(hasFindingId(&r1, "ENV-1a"));
 
-        var r3 = try checkWithEnvRows(a, &env3_only, "src/ops.zig", src);
+        var r3 = try checkWithEnvRows(a, &env3_only, "packages/groups/ops/src/ops.zig", src);
         defer r3.deinit(a);
         try std.testing.expect(hasFindingId(&r3, "ENV-3"));
     }
@@ -483,7 +483,7 @@ test "ENV-Z V6: ENV-1a, ENV-1b, ENV-2, ENV-3, ENV-4 catch every env read/write/l
     {
         const src_dlsym = "pub fn f(h: anytype) void { _ = h.lookup(usize, \"" ++ "get" ++ "env" ++ "\"); }\n";
         try expectCleanParse(a, src_dlsym);
-        var r_dlsym = try checkWithEnvRows(a, &env3_only, "src/ops.zig", src_dlsym);
+        var r_dlsym = try checkWithEnvRows(a, &env3_only, "packages/groups/ops/src/ops.zig", src_dlsym);
         defer r_dlsym.deinit(a);
         try std.testing.expect(hasFindingId(&r_dlsym, "ENV-3"));
 
@@ -551,7 +551,7 @@ test "ENV-Z V6: ENV-1a, ENV-1b, ENV-2, ENV-3, ENV-4 catch every env read/write/l
 
         const src_get_posix = "pub fn f(e: anytype) ?[:0]const u8 { return e." ++ "get" ++ "Posix" ++ "(\"HOME\"); }\n";
         try expectCleanParse(a, src_get_posix);
-        var r_posix = try checkWithEnvRows(a, &env1a_only, "src/ops.zig", src_get_posix);
+        var r_posix = try checkWithEnvRows(a, &env1a_only, "packages/groups/ops/src/ops.zig", src_get_posix);
         defer r_posix.deinit(a);
         try std.testing.expect(hasFindingId(&r_posix, "ENV-1a"));
     }
