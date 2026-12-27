@@ -1476,13 +1476,7 @@ fn verifyQpkPathsClosurePresentInArchive(
             if (std.mem.eql(u8, rel, pkg_rel)) pkg_in_closure = true;
         } else if (std.mem.eql(u8, sec, "qpk_archive")) {
             try archive_entries.append(a, rel);
-        } else if (std.mem.eql(u8, sec, "metal_files") or
-            std.mem.eql(u8, sec, "cuda_files") or
-            std.mem.eql(u8, sec, "hip_files") or
-            std.mem.eql(u8, sec, "rdna4_files"))
-        {
-            // Valid backend file-list sections ignored by source-archive closure check.
-        } else {
+        } else if (!manifest.isKnownQpkPathsSection(sec)) {
             std.debug.print("qpk publish: unknown section '{s}' in scripts/qpk-paths.tsv\n", .{sec});
             return error.InvalidAsset;
         }
@@ -3360,6 +3354,9 @@ test "verifySuppliedSourceArchive accepts valid closure and rejects manifest mis
         error.InvalidAsset,
         verifyQpkPathsClosurePresentInArchive(a, odb_d.fd, ok_d.fd, "packages/demo", &.{}),
     );
+    // Every section of this repository's own table is known.
+    try tmp.dir.writeFile(io, .{ .sub_path = "odb/scripts/qpk-paths.tsv", .data = @embedFile("qpk_paths_tsv") });
+    try verifyQpkPathsClosurePresentInArchive(a, odb_d.fd, ok_d.fd, "packages/demo", &.{});
 
     // Directory inheriting setgid (common under Linux setgid TMPDIR) is allowed in post-extract comparison.
     try tmp.dir.createDirPath(io, "sgid-arc/packages/demo");

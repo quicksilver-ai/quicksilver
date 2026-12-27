@@ -110,6 +110,7 @@ Environment variables automatically injected by `qpk run`:
 - `QPK_<KIND>_<UPPER_NAME>=<cwd>/.quickpack/<kind>/<name>`
 - `QPK_ENTRY_<UPPER_NAME>_LIB=<cwd>/.quickpack/<kind>/<name>/<resolved_library>` (when resolvable)
 - `QPK_ENTRY_<UPPER_NAME>_SYMBOL=<resolved_symbol>` (when resolvable)
+- `<UPPER_NAME>` is the name in capitals, with `_` for every character that is not a letter or digit. qpk refuses a `quickpack.yaml` with two dependencies that get the same `<UPPER_NAME>` on some endpoint (`foo-bar` and `foo_bar`)
 - `QUICKSILVER_ENDPOINT=<declared_endpoint>` (when explicitly declared via `--endpoint` or `QUICKSILVER_ENDPOINT`)
 - `QPK_DEVICE=<device_id_or_abs_profile_path>` (when a device id or profile file was declared via `--device` or `QPK_DEVICE`)
 - `QPK_DEVICE_ID=<resolved_device_id>` (output for scripts when a device id or profile with an id was declared)

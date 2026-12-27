@@ -1,13 +1,12 @@
 # Status:
 #   - Legacy `c512` and decode kernels (`03a86340`): NOT VERIFIED ON HARDWARE in this standalone group (gfx1201 is build-and-inspect except `k_gemv_q8_b8_exact`).
-#   - Wave 1A `c2048` `gfx1151` kernels (19 files, `63fd4bb`): verified on live Strix Halo (`gfx1151`) via `scripts/run-rdna-plasm63-hsa-parity.sh`; `gfx1201` `i8_*_c512` (3 files) are assembly/disassembly verified.
+#   - Wave 1A `c2048` `gfx1151` kernels (16 files, `63fd4bb`): verified on live Strix Halo (`gfx1151`) via `scripts/run-rdna-plasm63-hsa-parity.sh`.
 # Generated deterministically from pinned ROCm/plasm `arch/gfx1151/engines/qwen4ctx/pf_gemm/gen/pfgen.py`:
 #   - Legacy `c512` and decode kernels: commit `03a86340fd07f29eeaeb0d4f21139b60143998b2` (`python3 pfgen.py --arch <chip> <out> 512`).
-#   - Modern `c2048` (`gfx1151`) and `i8_*_c512` (`gfx1201`) kernels: commit `63fd4bb1407148209e4ceb8939e872fa95b6218f`,
+#   - Modern `c2048` (`gfx1151`) kernels: commit `63fd4bb1407148209e4ceb8939e872fa95b6218f`,
 #     reproducible and byte-checked via `python3 scripts/gen-rdna-plasm63-pf-wmma.py --plasm-dir <plasm-63fd4bb> --check`
-#     (runs `pfgen.generate(..., (2048,), arch="gfx1151")`, `pfgen.generate(..., (512,), arch="gfx1201")`, and
-#     `build_dense16_q8` with `d16_q8_0_decode` for the 5 native `Q8_0` FP16 WMMA kernels, inserting the 4 documented
-#     `GFX1151_SPEC` `.amdhsa_*` lines on `gfx1151`).
+#     (runs `pfgen.generate(..., (2048,), arch="gfx1151")` and `build_dense16_q8` with `d16_q8_0_decode` for the
+#     5 native `Q8_0` FP16 WMMA kernels, inserting the 4 documented `GFX1151_SPEC` `.amdhsa_*` lines on `gfx1151`).
 # (`python3 pfgen.py --arch gfx1151 <out> 512` and `python3 pfgen.py --arch gfx1201 <out> 512` using `arch/gfx1151/engines/qwen4ctx/gfx12_asm.py`).
 # Native Q8_0 prefill variants (`pf_gemm_{gdn_in,qsa_in,out,shexp_gu,shexp_dn}_q8_c512.s`) are generated
 # deterministically by calling `pfgen.build_mm(cfg)` from `ROCm/plasm 03a86340fd07f29eeaeb0d4f21139b60143998b2`

@@ -7,5 +7,10 @@ pub fn inject(point: []const u8) !void {
     if (!std.mem.eql(u8, std.mem.span(value), point)) return;
     if (std.mem.startsWith(u8, point, "crash:")) std.process.exit(86);
     if (std.mem.startsWith(u8, point, "fail:")) return error.SyncFailed;
+    if (std.mem.startsWith(u8, point, "pause:")) {
+        // The test runs another command now, and then sends SIGCONT.
+        _ = std.c.raise(.STOP);
+        return;
+    }
     return error.NoSpaceLeft;
 }
