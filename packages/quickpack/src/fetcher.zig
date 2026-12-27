@@ -9934,7 +9934,7 @@ pub fn installTransactional(
         options.build_path,
         &retain,
     );
-    try history_mod.discardIfEmpty(allocator, slot);
+    try afterCommit(discardUnusedSlot(allocator, slot), "could not remove an unused history folder", "qpk gc");
 
     // Release `LOCK_SH` before opportunistic `LOCK_EX | LOCK_NB` store refresh / staging sweep.
     if (gs_opt) |*gs| {
@@ -9952,10 +9952,11 @@ pub fn installTransactional(
     // Post-commit shared-store maintenance is strictly opportunistic (#1628 point 2):
     // ENOSPC/EROFS after publish MUST NOT abort or skip `gen.writeManifest` (and command
     // links were already reconciled above inside `publishGeneration`).
-    runPostPublishStoreMaintenance(allocator, a, options.home_env, options.use_shared_store, rebuilt_refreshes.items) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => std.debug.print("qpk: note: skipped optional shared-store maintenance ({s})\n", .{@errorName(err)}),
-    };
+    try afterCommit(
+        runPostPublishStoreMaintenance(allocator, a, options.home_env, options.use_shared_store, rebuilt_refreshes.items),
+        "skipped optional shared-store maintenance",
+        "qpk store gc",
+    );
 
     if (was_v4_rewrite) {
         if (old_read.lock.v4_lock) {
@@ -9972,6 +9973,21 @@ pub fn installTransactional(
         lock_reader.printEarlierV4RewriteNotice(&old_read.lock, section_key);
     }
     return count;
+}
+
+/// Boundary for a step after a committed change (#1809): the change stands, so every error of the
+/// step except `OutOfMemory` becomes a note with the command that repairs it. Command links and the
+/// shell PATH have their own, `bin_links.linkAfterCommit`.
+pub fn afterCommit(step: anyerror!void, what: []const u8, repair: []const u8) error{OutOfMemory}!void {
+    step catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => std.debug.print("qpk: note: {s} ({s}); to repair, run: {s}\n", .{ what, @errorName(err), repair }),
+    };
+}
+
+fn discardUnusedSlot(allocator: Allocator, slot: []const u8) !void {
+    try checkpoint("enospc:history-cleanup");
+    try history_mod.discardIfEmpty(allocator, slot);
 }
 
 fn runPostPublishStoreMaintenance(
@@ -10064,7 +10080,12 @@ pub fn rollback(
         "",
         null,
     );
-    if (present) |bytes| try reportOtherSections(a, bytes, &restored.lock, section.key);
+    try afterCommit(reportRollback(a, present, &restored.lock, section), "rolled back, but could not check the result", "qpk verify");
+}
+
+fn reportRollback(a: Allocator, before: ?[]const u8, after: *const manifest.Lockfile, section: InstalledSection) !void {
+    try checkpoint("enospc:rollback-report");
+    if (before) |bytes| try reportOtherSections(a, bytes, after, section.key);
     try printLiveNotBuilt(a, "qpk rollback", section.entries);
 }
 
@@ -11967,7 +11988,13 @@ test "GraphResolver: Bug 4 companion — SemVer range edge whose group tier (a) 
     try std.testing.expectEqualStrings(c1, picked.commit.?);
 }
 
-test "error-path: openGenerationWrite, openGenerationRead, recoverProject, reconcileUserScopeFromLiveStore, publishGeneration, runPostPublishStoreMaintenance, extractArchiveRootInStagingWithLimits, extractVerifiedTarballToDir, validateArchiveWithLimits, validateArchiveWithLimitsAndEnv, validateMembersWithLimits, verifyFrozenSectionReleasePins" {
+test "afterCommit: every error but OutOfMemory is a note (#1809)" {
+    try afterCommit({}, "ok", "x");
+    try afterCommit(error.AccessDenied, "could not clean up", "qpk gc");
+    try std.testing.expectError(error.OutOfMemory, afterCommit(error.OutOfMemory, "oom", "x"));
+}
+
+test "error-path: openGenerationWrite, openGenerationRead, recoverProject, reconcileUserScopeFromLiveStore, publishGeneration, runPostPublishStoreMaintenance, discardUnusedSlot, reportRollback, extractArchiveRootInStagingWithLimits, extractVerifiedTarballToDir, validateArchiveWithLimits, validateArchiveWithLimitsAndEnv, validateMembersWithLimits, verifyFrozenSectionReleasePins" {
     const qsgate = @import("qsgate");
     const gpa = std.testing.allocator;
     const io = std.testing.io;
@@ -11987,6 +12014,14 @@ test "error-path: openGenerationWrite, openGenerationRead, recoverProject, recon
                 var gwe = try openGenerationWrite(a, io_h, .{}, null);
                 defer gwe.deinit();
                 try runPostPublishStoreMaintenance(a, a, .{}, false, &.{});
+                var slot_dir = try fsopen.makeDirBeneath(a, fsopen.CWD, ".qpk-history/ep1-slot", .{ .source = .project, .max_bytes = 0 });
+                slot_dir.close();
+                defer fsopen.deleteRelTreeBestEffort(a, ".qpk-history/ep1-slot");
+                try discardUnusedSlot(a, ".qpk-history/ep1-slot");
+                var report_arena = std.heap.ArenaAllocator.init(a);
+                defer report_arena.deinit();
+                const after = manifest.Lockfile.init(report_arena.allocator());
+                try reportRollback(report_arena.allocator(), "version: 5\nsections: {}\n", &after, .{ .entries = &.{}, .key = null });
                 var stg_dir = try fsopen.makeDirBeneath(a, fsopen.CWD, ".qpk-history/ep1-stg", .{ .source = .project, .max_bytes = 0 });
                 stg_dir.close();
                 defer fsopen.deleteRelTreeBestEffort(a, ".qpk-history/ep1-stg");
