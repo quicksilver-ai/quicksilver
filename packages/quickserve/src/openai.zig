@@ -1350,6 +1350,7 @@ pub const CollectedGeneration = struct {
     completion_tokens: u32,
     finish_reason: []const u8,
     finish_details: ?[]const u8 = null,
+    stopped_by_seq: bool = false,
 };
 
 pub const CollectResult = union(enum) {
@@ -1519,6 +1520,7 @@ pub fn collectNonStreamingWithPassthrough(
         .completion_tokens = completion_tokens,
         .finish_reason = fr,
         .finish_details = fd,
+        .stopped_by_seq = stopped_by_seq,
     } };
 }
 
@@ -1528,6 +1530,7 @@ pub const StreamSummary = struct {
     emitted_bytes: usize,
     finish_reason: []const u8,
     finish_details: ?[]const u8 = null,
+    stopped_by_seq: bool = false,
 };
 
 pub const SseKind = enum {
@@ -1889,6 +1892,7 @@ pub fn drainStreamWithPassthrough(
             .emitted_bytes = emitted_bytes,
             .finish_reason = fr,
             .finish_details = fd,
+            .stopped_by_seq = stopped_by_seq,
         },
         .diag_kind = finishKindFromTerminal(terminal, stopped_by_seq),
         .terminal = terminal,

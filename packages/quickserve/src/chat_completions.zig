@@ -468,11 +468,26 @@ fn cleanNonToolFallbackAlloc(
         try tokenizer.cleanNonToolTextAlloc(arena, dialect, text)
     else
         text;
-    if (passthrough.len == 0 or channel_cleaned.len == 0) return channel_cleaned;
+    return stripPassthroughMarkersAlloc(arena, channel_cleaned, passthrough);
+}
+
+fn stripPassthroughMarkersAlloc(
+    arena: Allocator,
+    text: []const u8,
+    passthrough: []const reasoning.PassthroughToken,
+) Allocator.Error![]const u8 {
+    if (passthrough.len == 0 or text.len == 0) return text;
     var marker_buf: [reasoning.MAX_PASSTHROUGH_TOKENS][]const u8 = undefined;
     const count = @min(passthrough.len, marker_buf.len);
     for (passthrough[0..count], 0..) |pt, i| marker_buf[i] = pt.text;
-    return tokenizer.stripMarkersAlloc(arena, channel_cleaned, marker_buf[0..count]);
+    return tokenizer.stripMarkersAlloc(arena, text, marker_buf[0..count]);
+}
+
+fn textEndFrom(finish_reason: []const u8, stopped_by_seq: bool) tokenizer.TextEnd {
+    if (stopped_by_seq) return .stop_string;
+    if (std.mem.eql(u8, finish_reason, "stop")) return .model_stop;
+    if (std.mem.eql(u8, finish_reason, "length")) return .length;
+    return .aborted;
 }
 
 const HeldToolDelta = struct {
@@ -1036,13 +1051,14 @@ pub fn handleChatCompletions(
             return;
         }
 
-        const calls_opt: ?[]tokenizer.ParsedToolCall = if (tool_emitter.pending.items.len > 0 and
+        const parsed_opt: ?tokenizer.ParsedToolResult = if (tool_emitter.pending.items.len > 0 and
             tokenizer.shouldParseToolCalls(drained.summary.finish_details))
             tokenizer.parseToolCallsFromContentAlloc(
                 arena,
                 tool_emitter.pending.items,
                 chat_req.tools_json,
                 chat_req.allow_parallel_tools,
+                textEndFrom(drained.summary.finish_reason, drained.summary.stopped_by_seq),
             ) catch {
                 stream.finish(.{ .failed = .{
                     .diag_kind = .failed,
@@ -1052,6 +1068,7 @@ pub fn handleChatCompletions(
             }
         else
             null;
+        const calls_opt: ?[]tokenizer.ParsedToolCall = if (parsed_opt) |pr| pr.calls else null;
 
         if (chat_req.forced_tool) |ft| {
             if (!std.mem.eql(u8, drained.summary.finish_reason, "length") and !forcedToolSatisfied(ft, calls_opt)) {
@@ -1064,10 +1081,13 @@ pub fn handleChatCompletions(
         }
 
         var final_finish_reason = drained.summary.finish_reason;
-        if (calls_opt) |calls| {
-            const preamble = tokenizer.visibleToolPreamble(tool_emitter.pending.items);
-            if (preamble.len > 0) {
-                emitChatDelta(&stream, tok, null, null, preamble, null, chat_req.top_logprobs) catch |err| {
+        if (parsed_opt) |pr| {
+            const visible = stripPassthroughMarkersAlloc(arena, pr.content, passthrough) catch {
+                stream.finish(.{ .failed = .{ .diag_kind = .failed, .terminal = drained.terminal } });
+                return;
+            };
+            if (visible.len > 0) {
+                emitChatDelta(&stream, tok, null, null, visible, null, chat_req.top_logprobs) catch |err| {
                     stream.finish(if (err == error.WriteFailed)
                         .{ .disconnected = drained.terminal }
                     else
@@ -1075,7 +1095,7 @@ pub fn handleChatCompletions(
                     return;
                 };
             }
-            for (calls, 0..) |tc, idx| {
+            for (pr.calls, 0..) |tc, idx| {
                 var call_id_buf: [48]u8 = undefined;
                 const call_id = std.fmt.bufPrint(&call_id_buf, "call_{d}_{d}", .{ gen.req_id, idx }) catch "call_0_0";
                 emitChatToolCallDelta(&stream, idx, call_id, tc) catch |err| {
@@ -1122,7 +1142,7 @@ pub fn handleChatCompletions(
         },
     };
 
-    const parsed_tool_calls: ?[]tokenizer.ParsedToolCall = if (parse_tools_active and
+    const parsed_tool_result: ?tokenizer.ParsedToolResult = if (parse_tools_active and
         collected.text.len > 0 and
         tokenizer.shouldParseToolCalls(collected.finish_details))
         tokenizer.parseToolCallsFromContentAlloc(
@@ -1130,12 +1150,14 @@ pub fn handleChatCompletions(
             collected.text,
             chat_req.tools_json,
             chat_req.allow_parallel_tools,
+            textEndFrom(collected.finish_reason, collected.stopped_by_seq),
         ) catch {
             openai.respondError(req, arena, .{ .status = .internal_server_error, .message = "out of memory parsing tool calls", .err_type = "server_error" });
             return;
         }
     else
         null;
+    const parsed_tool_calls: ?[]tokenizer.ParsedToolCall = if (parsed_tool_result) |pr| pr.calls else null;
 
     if (chat_req.forced_tool) |ft| {
         const is_normal_stop = std.mem.eql(u8, collected.finish_reason, "stop");
@@ -1150,7 +1172,7 @@ pub fn handleChatCompletions(
         }
     }
 
-    const final_finish_reason: []const u8 = if (parsed_tool_calls != null)
+    const final_finish_reason: []const u8 = if (parsed_tool_result != null)
         tokenizer.toolCallFinishReason(collected.finish_reason)
     else
         collected.finish_reason;
@@ -1163,10 +1185,10 @@ pub fn handleChatCompletions(
         w.print(",\"object\":\"chat.completion\",\"created\":{d},\"model\":", .{created}) catch break :blk false;
         std.json.Stringify.encodeJsonString(chat_req.model, .{}, w) catch break :blk false;
         w.writeAll(",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":") catch break :blk false;
-        if (parsed_tool_calls) |calls| {
-            const preamble = tokenizer.visibleToolPreamble(collected.text);
-            if (preamble.len > 0) {
-                std.json.Stringify.encodeJsonString(preamble, .{}, w) catch break :blk false;
+        if (parsed_tool_result) |pr| {
+            const visible = stripPassthroughMarkersAlloc(arena, pr.content, passthrough) catch break :blk false;
+            if (visible.len > 0) {
+                std.json.Stringify.encodeJsonString(visible, .{}, w) catch break :blk false;
             } else {
                 w.writeAll("null") catch break :blk false;
             }
@@ -1175,7 +1197,7 @@ pub fn handleChatCompletions(
                 std.json.Stringify.encodeJsonString(collected.reasoning, .{}, w) catch break :blk false;
             }
             w.writeAll(",\"tool_calls\":[") catch break :blk false;
-            for (calls, 0..) |tc, idx| {
+            for (pr.calls, 0..) |tc, idx| {
                 if (idx > 0) w.writeByte(',') catch break :blk false;
                 var call_id_buf: [48]u8 = undefined;
                 const call_id = std.fmt.bufPrint(&call_id_buf, "call_{d}_{d}", .{ gen.req_id, idx }) catch "call_0_0";
