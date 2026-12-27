@@ -4226,18 +4226,6 @@ pub fn installDepWithOptions(
                                     release_fetch.Error.IoFailed => FetchError.IoFailed,
                                     else => FetchError.SecurityScanFailed,
                                 };
-                                if (!options.allow_resolution and sel.legacy_locked_fallback_sha256 != null) {
-                                    // The old lock's archive digest names the ready-built asset, so only its
-                                    // source tree digest pins this unsigned source archive.
-                                    const pinned = if (options.locked_source_sha256) |*want| std.mem.eql(u8, want, &extracted_digest) else false;
-                                    if (!pinned) {
-                                        std.debug.print(
-                                            "qpk: source archive for '{s}' does not match the source tree digest in {s}; check the release, then run `qpk lock` to refresh the lockfile\n",
-                                            .{ dep.name, manifest.LOCK_FILE },
-                                        );
-                                        return FetchError.HashMismatch;
-                                    }
-                                }
                                 computed_pre_digest = extracted_digest;
                             }
                             resolved_commit = try lowerHexAlloc(allocator, expected.slice());

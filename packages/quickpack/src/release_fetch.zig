@@ -554,11 +554,6 @@ pub const SelectedReleaseArchive = struct {
     source_sha256: [64]u8,
     is_prebuilt: bool,
     signature_verified: bool = false,
-    /// Set ONLY when a legacy pre-D3 lockfile naming a ready-built archive fell back to
-    /// `source_archive` on a machine without publisher trust (#1867 item 5): carries the
-    /// legacy prebuilt asset's SHA-256 from `release.json`/`SHA256SUMS` so locked replay
-    /// can still verify the legacy `archive_sha256` pin while materializing from source.
-    legacy_locked_fallback_sha256: ?[64]u8 = null,
     os: ?[]u8 = null,
     arch: ?[]u8 = null,
     min_os: ?[]u8 = null,
@@ -572,7 +567,6 @@ pub const SelectedReleaseArchive = struct {
     pub fn matchesLockedArchive(self: *const SelectedReleaseArchive, locked_name: ?[]const u8, locked_sha256: []const u8) bool {
         if (std.ascii.eqlIgnoreCase(&self.source_sha256, locked_sha256)) return true;
         const name = locked_name orelse return false;
-        if (self.legacy_locked_fallback_sha256) |sha| return std.ascii.eqlIgnoreCase(&sha, locked_sha256);
         return std.mem.eql(u8, name, self.asset_name) and std.ascii.eqlIgnoreCase(&self.sha256, locked_sha256);
     }
 
@@ -1166,7 +1160,6 @@ pub const AuthorizedArchive = struct {
     asset: *const MetadataAsset,
     selection_note: []const u8,
     signature_verified: bool,
-    legacy_locked_fallback_sha256: ?[64]u8 = null,
 };
 
 /// Single owner answering "may this release archive be used?" (#1550).
@@ -1223,15 +1216,20 @@ pub fn authorizeReleaseArchive(
     }
 
     // `.untrusted_third_party_fallback`: no known key for this third-party publisher.
-    // Ready-built archives are never allowed without a verified signature; both D3 and
-    // legacy pre-D3 lockfiles fall back to the pinned source archive (#1867 item 5).
+    // Ready-built archives are never allowed without a verified signature.
     if (candidate.is_prebuilt) {
-        _ = pkg_name;
+        if (locked_archive_name != null) {
+            const owner = slugOwner(repo_slug) orelse repo_slug;
+            std.debug.print(
+                "qpk: refusing locked ready-built archive '{s}' for '{s}': no trusted publisher key (run `qpk trust add {s} <key>`, pass `--trust-publisher`, or relock with `qpk lock --from-source`)\n",
+                .{ candidate.name, pkg_name, owner },
+            );
+            return error.InvalidReleaseSignature;
+        }
         return .{
             .asset = src_asset,
             .selection_note = SOURCE_FALLBACK_UNSIGNED_THIRD_PARTY_NOTE,
             .signature_verified = false,
-            .legacy_locked_fallback_sha256 = if (locked_archive_name != null) candidate.sha256 else null,
         };
     }
 
@@ -1891,7 +1889,6 @@ fn buildSelectedArchiveAlloc(
     src_download_url: []const u8,
     selection_note: []const u8,
     signature_verified: bool,
-    legacy_locked_fallback_sha256: ?[64]u8,
 ) Allocator.Error!SelectedReleaseArchive {
     const tag_d = try a.dupe(u8, meta.tag);
     errdefer a.free(tag_d);
@@ -1927,7 +1924,6 @@ fn buildSelectedArchiveAlloc(
         .source_sha256 = src_asset.sha256,
         .is_prebuilt = chosen.is_prebuilt,
         .signature_verified = signature_verified,
-        .legacy_locked_fallback_sha256 = legacy_locked_fallback_sha256,
         .os = os_d,
         .arch = arch_d,
         .min_os = min_os_d,
@@ -2070,7 +2066,7 @@ pub fn resolveVerifiedArchiveForRelease(
 
     const dl_asset = release.findAsset(chosen.name) orelse return error.InvalidReleaseMetadata;
     try validateGithubApiBase(dl_asset.download_url);
-    return try buildSelectedArchiveAlloc(a, &meta, chosen, dl_asset.download_url, src_asset, src_dl_asset.download_url, auth.selection_note, auth.signature_verified, auth.legacy_locked_fallback_sha256);
+    return try buildSelectedArchiveAlloc(a, &meta, chosen, dl_asset.download_url, src_asset, src_dl_asset.download_url, auth.selection_note, auth.signature_verified);
 }
 
 fn directReleaseDownloadBaseAlloc(a: Allocator, slug: []const u8, api_base: []const u8) Allocator.Error![]u8 {
@@ -2215,7 +2211,7 @@ pub fn resolveVerifiedArchiveDirect(
     const arch_url = try std.fmt.allocPrint(a, "{s}/{s}/{s}", .{ dl_base, tag, chosen.name });
     defer a.free(arch_url);
     try validateGithubApiBase(arch_url);
-    return try buildSelectedArchiveAlloc(a, &meta, chosen, arch_url, src_asset, src_url, auth.selection_note, auth.signature_verified, auth.legacy_locked_fallback_sha256);
+    return try buildSelectedArchiveAlloc(a, &meta, chosen, arch_url, src_asset, src_url, auth.selection_note, auth.signature_verified);
 }
 
 /// Verifies a downloaded release archive against its expected 64-hex SHA-256 digest.
@@ -3085,11 +3081,7 @@ test "error-path: validateGithubApiBase, resolveGithubApiBase, validateNextPageU
             var auth_choice = (try m.selectArchiveForHost(alloc, mh, false)).?;
             defer auth_choice.deinit(alloc);
             const auth_res = try authorizeReleaseArchive(alloc, io_arg, &m, &auth_choice, null, "demo", "thirdparty/repo", mh, "", es, null, null, null, .{});
-            std.debug.assert(!auth_res.asset.is_prebuilt and !auth_res.signature_verified and auth_res.legacy_locked_fallback_sha256 == null);
-            // Legacy pre-D3 lock naming a ready-built archive falls back to pinned source on untrusted machines (#1867 item 5).
-            const auth_legacy = try authorizeReleaseArchive(alloc, io_arg, &m, &auth_choice, auth_choice.asset.name, "demo", "thirdparty/repo", mh, "", es, null, null, null, .{});
-            std.debug.assert(!auth_legacy.asset.is_prebuilt and !auth_legacy.signature_verified and auth_legacy.legacy_locked_fallback_sha256 != null);
-            std.debug.assert(std.mem.eql(u8, &auth_legacy.legacy_locked_fallback_sha256.?, &auth_choice.asset.sha256));
+            std.debug.assert(!auth_res.asset.is_prebuilt and !auth_res.signature_verified);
             var empty_sec: manifest.LockSection = .{
                 .key = @constCast("cpu/macos/arm64"),
                 .backend = @constCast("cpu"),
