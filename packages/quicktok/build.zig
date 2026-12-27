@@ -13,8 +13,21 @@ const std = @import("std");
 pub const MISSING_ADAPTER_MSG = "mlx_serve_text adapter not fetched; run scripts/quicktok/fetch-adapter.sh";
 pub const OUT_OF_DATE_ADAPTER_MSG = "mlx_serve_text adapter is out of date; run scripts/quicktok/fetch-adapter.sh";
 
+const NOT_INSTALLED_MSG = "mlx_serve_text is not installed; run `qpk install` in your project";
+
 pub const VERIFIED_LOCK_STAMP = ".verified.lock";
 const STAGED_LIB_SUFFIX = ".quickpack/libs/mlx_serve_text";
+/// Where `qpk` puts the tokenizer code beside a package that it installed from this repository.
+const INSTALLED_DIR = "../../../mlx_serve_text";
+
+/// The tokenizer code for a package in `packages/<name>` when `-Dquicktok-mlx-serve-dir` is not set. `qpk` writes its manifest
+/// at the root of an installed tree; a checkout has no such file and uses the copy of `fetch-adapter.sh`.
+pub fn defaultAdapterDir(b: *std.Build) []const u8 {
+    const checkout = "../../.quickpack/quicktok/.quickpack/libs/mlx_serve_text";
+    const marker = b.root.join(b.allocator, "../../.quickpack-adapted.yaml") catch @panic("OOM");
+    _ = marker.root_dir.handle.statFile(b.graph.io, marker.sub_path, .{}) catch return checkout;
+    return INSTALLED_DIR;
+}
 
 pub const AdapterExport = struct {
     name: []const u8,
@@ -95,7 +108,7 @@ pub fn createMlxServeTextModule(
     };
     if (!Helpers.fileExists(b, sentinel)) {
         b.graph.poisonCache();
-        if (out_err) |e| e.* = MISSING_ADAPTER_MSG;
+        if (out_err) |e| e.* = if (std.mem.eql(u8, dir_path, INSTALLED_DIR)) NOT_INSTALLED_MSG else MISSING_ADAPTER_MSG;
         return null;
     }
 
@@ -174,7 +187,7 @@ pub fn build(b: *std.Build) void {
         []const u8,
         "quicktok-mlx-serve-dir",
         "Path to materialized mlx_serve_text adapter directory",
-    ) orelse "../../.quickpack/quicktok/.quickpack/libs/mlx_serve_text";
+    ) orelse defaultAdapterDir(b);
 
     const test_step = b.step("test", "Run pure-Zig quicktok unit tests");
     const tsan_step = b.step("tsan-test", "Run pure-Zig quicktok concurrency tests under ThreadSanitizer");

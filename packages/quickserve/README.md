@@ -18,7 +18,17 @@ Do not use it in these cases:
 
 ## Install with qpk
 
-The command for this is `qpk install qsrv`. It fails today because the packages that it needs have no published versions ([#1784](https://github.com/quicksilver-ai/quicksilver/issues/1784)). Until that is fixed, [build `qsrv`](#build-it) from the repository.
+The command for this is `qpk install qsrv`. It fails today because the packages that it needs have no published versions ([#1784](https://github.com/quicksilver-ai/quicksilver/issues/1784)). Until that is fixed, [build `qsrv`](#build-it) from the repository, or let `qpk` download the source of one commit into your project and build it there.
+
+For the second way you need `qpk`, Zig 0.17.1 and a project that `qpk init` made. Replace `<commit>` with a full commit of the branch `main`. `qpk` also downloads the tokenizer code. It does not run the build for you.
+
+```sh
+qpk add github:quicksilver-ai/quicksilver//packages/quickserve@<commit>
+cd .quickpack/libs/quickserve/packages/quickserve
+zig build -Doptimize=ReleaseFast
+```
+
+The program is `zig-out/bin/qsrv` in that folder. The next `qpk install` can replace the folder, so copy the program to another place.
 
 To install an engine and weights for `qsrv` with `qpk`, see [With a real model](#with-a-real-model).
 
