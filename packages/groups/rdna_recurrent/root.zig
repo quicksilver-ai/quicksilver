@@ -132,6 +132,65 @@ pub const PF_MISC_ROWDOT_GFX1201_CONTRACT: hsaco.AsmKernelContract =
 pub const PF_MISC_ROWCOPY_GFX1201_CONTRACT: hsaco.AsmKernelContract =
     hsaco.lookupAsmContractComptime(ASM_CONTRACTS_MANIFEST, "kernels/gfx1201/pf_misc_rowcopy.s");
 
+/// Exact launch limits for Wave 1B fused prefill recurrent / HC / conv kernels.
+pub const GDN_SCAN_H_MAX_TOKENS: u32 = 2048;
+pub const GDN_SCAN_H_QK_SCRATCH_BYTES: usize = 32 * 16384; // 524,288 B (16 KiB per V-head)
+pub const GDN_SCAN_H_QKVZ_ROW_F16_ELEMS: usize = 12288; // Q[2048] | K[2048] | V[4096] | Z[4096]
+pub const GDN_SCAN_H_OUT_Q8_ROW_BYTES: usize = 5120; // 4096 values -> 128 Q8_1 blocks * 40 B
+
+pub const PfAuxDispatchError = error{
+    ZeroTokens,
+    TokensOverflow,
+    InvalidMode,
+    QkvzTooSmall,
+    BaTooSmall,
+    StateTooSmall,
+    ConvStateTooSmall,
+    ConvWeightTooSmall,
+    ScratchTooSmall,
+    OutTooSmall,
+};
+
+/// Fail-closed launch validator for `pf_gdn_scan_h` (`gfx1151`, `1 <= n_tok <= 2048`).
+/// Requires `qkvz_rows >= ceil16(n_tok)` addressable rows and `524,288 B` global QK scratch.
+pub fn validatePfGdnScanHDispatch(
+    n_tok: u32,
+    qkvz_f16_elems: usize,
+    ba_elems: usize,
+    state_elems: usize,
+    conv_state_elems: usize,
+    conv_w_elems: usize,
+    qk_scratch_bytes: usize,
+    out_q8_bytes: usize,
+) PfAuxDispatchError!void {
+    if (n_tok == 0) return PfAuxDispatchError.ZeroTokens;
+    if (n_tok > GDN_SCAN_H_MAX_TOKENS) return PfAuxDispatchError.TokensOverflow;
+    const padded_rows: usize = (@as(usize, n_tok) + 15) & ~@as(usize, 15);
+    if (qkvz_f16_elems < padded_rows * GDN_SCAN_H_QKVZ_ROW_F16_ELEMS) return PfAuxDispatchError.QkvzTooSmall;
+    if (ba_elems < @as(usize, n_tok) * BA_ROW_ELEMS) return PfAuxDispatchError.BaTooSmall;
+    if (state_elems < STATE_ELEMS) return PfAuxDispatchError.StateTooSmall;
+    if (conv_state_elems < 3 * QKV_ROW_ELEMS) return PfAuxDispatchError.ConvStateTooSmall;
+    if (conv_w_elems < 4 * QKV_ROW_ELEMS) return PfAuxDispatchError.ConvWeightTooSmall;
+    if (qk_scratch_bytes < GDN_SCAN_H_QK_SCRATCH_BYTES) return PfAuxDispatchError.ScratchTooSmall;
+    if (out_q8_bytes < @as(usize, n_tok) * GDN_SCAN_H_OUT_Q8_ROW_BYTES) return PfAuxDispatchError.OutTooSmall;
+}
+
+/// Fail-closed launch validator for `pf_conv_c` (modes 0: f32 conv+SiLU, 1: f32 state carry, 2: f16 QKVZ state carry).
+pub fn validatePfConvCDispatch(n_tok: u32, mode: u32, conv_state_elems: usize) PfAuxDispatchError!void {
+    if (n_tok == 0) return PfAuxDispatchError.ZeroTokens;
+    if (n_tok > GDN_SCAN_H_MAX_TOKENS) return PfAuxDispatchError.TokensOverflow;
+    if (mode > 2) return PfAuxDispatchError.InvalidMode;
+    if (conv_state_elems < 3 * QKV_ROW_ELEMS) return PfAuxDispatchError.ConvStateTooSmall;
+}
+
+/// Fail-closed launch validator for `pf_misc_ple_conv` (mode 0: dilated conv4+SiLU add, mode 1: 9-row state carry).
+pub fn validatePfMiscPleConvDispatch(n_tok: u32, mode: u32, hist_elems: usize) PfAuxDispatchError!void {
+    if (n_tok == 0) return PfAuxDispatchError.ZeroTokens;
+    if (n_tok > GDN_SCAN_H_MAX_TOKENS) return PfAuxDispatchError.TokensOverflow;
+    if (mode > 1) return PfAuxDispatchError.InvalidMode;
+    if (hist_elems < 9 * QKV_ROW_ELEMS) return PfAuxDispatchError.ConvStateTooSmall;
+}
+
 /// Qwen4 Gated DeltaNet geometry for `pf_gdn_scan`:
 /// 32 V-heads (grouped 2:1 onto 16 Q/K heads `hk = hv & 15`), head_dim = 128.
 pub const V_HEADS: usize = 32;
@@ -1134,4 +1193,17 @@ test "quickgroup-rdna-recurrent: decode hardware order separates from pfGdnScanR
         try std.testing.expect(@abs(pf_s0 - dec_s0) < 1e-6);
         try std.testing.expect(@as(u32, @bitCast(pf_s0)) != @as(u32, @bitCast(dec_s0)));
     }
+}
+
+test "quickgroup-rdna-recurrent: Wave 1B launch validators enforce n_tok <= 2048, ceil16 QKVZ padding, scratch, and mode bounds" {
+    const big = std.math.maxInt(usize);
+    try validatePfGdnScanHDispatch(2048, big, big, STATE_ELEMS, 3 * QKV_ROW_ELEMS, 4 * QKV_ROW_ELEMS, GDN_SCAN_H_QK_SCRATCH_BYTES, big);
+    try std.testing.expectError(PfAuxDispatchError.ZeroTokens, validatePfGdnScanHDispatch(0, big, big, big, big, big, big, big));
+    try std.testing.expectError(PfAuxDispatchError.TokensOverflow, validatePfGdnScanHDispatch(2049, big, big, big, big, big, big, big));
+    try std.testing.expectError(PfAuxDispatchError.QkvzTooSmall, validatePfGdnScanHDispatch(1, 15 * GDN_SCAN_H_QKVZ_ROW_F16_ELEMS, big, big, big, big, big, big));
+    try std.testing.expectError(PfAuxDispatchError.ScratchTooSmall, validatePfGdnScanHDispatch(1, 16 * GDN_SCAN_H_QKVZ_ROW_F16_ELEMS, big, big, big, big, GDN_SCAN_H_QK_SCRATCH_BYTES - 1, big));
+    try validatePfConvCDispatch(1, 2, 3 * QKV_ROW_ELEMS);
+    try std.testing.expectError(PfAuxDispatchError.InvalidMode, validatePfConvCDispatch(1, 3, 3 * QKV_ROW_ELEMS));
+    try validatePfMiscPleConvDispatch(1, 1, 9 * QKV_ROW_ELEMS);
+    try std.testing.expectError(PfAuxDispatchError.InvalidMode, validatePfMiscPleConvDispatch(1, 2, 9 * QKV_ROW_ELEMS));
 }

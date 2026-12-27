@@ -15,13 +15,8 @@ kernels/gfx1201/qsa_combine.s	gfx1201	k_qsa_combine	0	40	96	-	32	r32=0,r16=0,d32
 kernels/gfx1151/qsa_attn_pf.s	gfx1151	k_qsa_attn_pf	0	64	96	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
 kernels/gfx1201/qsa_attn_pf.s	gfx1201	k_qsa_attn_pf	0	64	96	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
 kernels/gfx1151/pf_qsa_fattn_kv16.s	gfx1151	pf_qsa_fattn_kv16	18960	64	256	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
-kernels/gfx1151/k_qsa_attn_pf_i8_kv16.s	gfx1151	k_qsa_attn_pf_i8_kv16	14352	64	128	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
 kernels/gfx1151/qsa_qk_rope_kv16.s	gfx1151	k_qsa_qk_rope_kv16	0	80	34	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
 kernels/gfx1151/qsa_attn_kv16.s	gfx1151	k_qsa_attn_kv16	0	64	64	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
-kernels/gfx1151/qsa_attn_pf_kv16.s	gfx1151	k_qsa_attn_pf_kv16	0	64	64	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
-kernels/gfx1151/pf_misc_attn_dense.s	gfx1151	pf_misc_attn_dense	0	48	256	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
-kernels/gfx1201/k_qsa_attn_pf_i8_kv16.s	gfx1201	k_qsa_attn_pf_i8_kv16	14352	64	112	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
 kernels/gfx1201/qsa_qk_rope_kv16.s	gfx1201	k_qsa_qk_rope_kv16	0	80	34	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
 kernels/gfx1201/qsa_attn_kv16.s	gfx1201	k_qsa_attn_kv16	0	64	64	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
 kernels/gfx1201/qsa_attn_pf_kv16.s	gfx1201	k_qsa_attn_pf_kv16	0	64	64	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
-kernels/gfx1201/pf_misc_attn_dense.s	gfx1201	pf_misc_attn_dense	0	48	256	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x

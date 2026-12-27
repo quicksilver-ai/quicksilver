@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
-# Assemble all 14 gfx1151 Wave 1B ROCm/plasm 63fd4bb prefill auxiliary & KV16 QSA `.s` files
+# Assemble all 11 gfx1151 Wave 1B ROCm/plasm 63fd4bb prefill auxiliary & KV16 QSA `.s` files
 # into a single COv6 HSACO and run live direct-ROCr HSA parity on gfx1151 hardware.
 set -euo pipefail
 
@@ -20,11 +20,8 @@ ASM_FILES=(
   "$REPO_ROOT/packages/groups/rdna_recurrent/kernels/gfx1151/pf_misc_rowdot.s"
   "$REPO_ROOT/packages/groups/rdna_recurrent/kernels/gfx1151/pf_misc_rowcopy.s"
   "$REPO_ROOT/packages/groups/rdna_attn/kernels/gfx1151/pf_qsa_fattn_kv16.s"
-  "$REPO_ROOT/packages/groups/rdna_attn/kernels/gfx1151/k_qsa_attn_pf_i8_kv16.s"
   "$REPO_ROOT/packages/groups/rdna_attn/kernels/gfx1151/qsa_qk_rope_kv16.s"
   "$REPO_ROOT/packages/groups/rdna_attn/kernels/gfx1151/qsa_attn_kv16.s"
-  "$REPO_ROOT/packages/groups/rdna_attn/kernels/gfx1151/qsa_attn_pf_kv16.s"
-  "$REPO_ROOT/packages/groups/rdna_attn/kernels/gfx1151/pf_misc_attn_dense.s"
 )
 
 OBJS=()
@@ -45,7 +42,7 @@ HSACO="$TMP_DIR/wave1b_gfx1151.hsaco"
 sha256sum "$HSACO"
 
 BIN="$TMP_DIR/rdna-plasm63-pf-aux-hsa-parity"
-gcc -O2 -Wall -Wextra -I"$ROCM_DIR/include" \
+gcc -O2 -Wall -Wextra -I"$ROCM_DIR/include" -I"$REPO_ROOT/scripts" \
   "$REPO_ROOT/scripts/rdna-plasm63-pf-aux-hsa-parity.c" \
   -L"$ROCM_DIR/lib" -Wl,-rpath,"$ROCM_DIR/lib" -lhsa-runtime64 -lm -o "$BIN"
 

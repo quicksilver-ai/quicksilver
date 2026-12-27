@@ -13,13 +13,11 @@ for gfx1201).
 ROCm/plasm (https://github.com/ROCm/plasm)
 Commit: 63fd4bb1407148209e4ceb8939e872fa95b6218f
 Source: arch/gfx1151/engines/qwen4ctx/gen_pf_qsa_fattn.py
-        arch/gfx1151/engines/qwen4ctx/gen_qsa_attn_pf_i8.py
-        arch/gfx1151/engines/qwen4ctx/gen_pf.py
         arch/gfx1151/engines/qwen4ctx/qsa_{qk_rope,attn,attn_pf}.s
         arch/gfx1151/engines/qwen4ctx/qsa_rope{,_tab}.inc
         arch/gfx1151/engines/qwen4ctx/gfx12_asm.py
-Files:  kernels/gfx1151/{pf_qsa_fattn_kv16,k_qsa_attn_pf_i8_kv16,qsa_qk_rope_kv16,qsa_attn_kv16,qsa_attn_pf_kv16,pf_misc_attn_dense}.s
-        kernels/gfx1201/{k_qsa_attn_pf_i8_kv16,qsa_qk_rope_kv16,qsa_attn_kv16,qsa_attn_pf_kv16,pf_misc_attn_dense}.s
+Files:  kernels/gfx1151/{pf_qsa_fattn_kv16,qsa_qk_rope_kv16,qsa_attn_kv16}.s
+        kernels/gfx1201/{qsa_qk_rope_kv16,qsa_attn_kv16,qsa_attn_pf_kv16}.s
 Copyright (C) 2026 Advanced Micro Devices, Inc.
 Licensed under the MIT License (same terms below).
 

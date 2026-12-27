@@ -29,11 +29,17 @@ This group holds Gated DeltaNet (GDN, `head_dim = 128`, 32 V-heads grouped 2:1 o
 | `k_delta128_b8_sparse` | `gfx1151`, `gfx1201` | 0 B | 128 B | 32 | Batch-8 sparse-checkpoint GDN step with rollback replay. |
 | `k_delta128_cb` | `gfx1151`, `gfx1201` | 0 B | 128 B | 32 | Continuous-batching multi-slot GDN decode step. |
 
+## Limits
+
+- `pf_gdn_scan_h`: `1 <= n_tok <= 2048` (`GDN_SCAN_H_MAX_TOKENS`), requires `qkvz` padded to `ceil16(n_tok)` addressable rows and `524,288 B` (`32 * 16 KiB`) global `qk_scratch` (enforced by `validatePfGdnScanHDispatch`).
+- `pf_conv_c`: `1 <= n_tok <= 2048`, `mode in {0, 1, 2}`, requires `3 * 8192` f32 `conv_state` (enforced by `validatePfConvCDispatch`).
+- `pf_misc_ple_conv`: `1 <= n_tok <= 2048`, `mode in {0, 1}`, requires `9 * 8192` f32 `hist` (enforced by `validatePfMiscPleConvDispatch`).
+
 ## Verification
 
-- `zig build quickgroup-rdna-recurrent-test -Dprecompile-metal=false` checks all 21 `asm_contracts.tsv` rows, `PROVENANCE.tsv` SHA-256 digests and mutant checks, and kernel-order CPU references without a GPU.
-- `python3 scripts/gen-rdna-plasm63-pf-aux.py --plasm-dir <plasm-63fd4bb> --check` regenerates and byte-compares all 24 Wave 1B `.s` files (`rdna_recurrent` + `rdna_attn`).
-- `scripts/run-rdna-plasm63-pf-aux-hsa-parity.sh` runs live Strix Halo (`gfx1151`) direct-ROCr HSA parity on all 14 `gfx1151` Wave 1B kernels at `N=2048` and `N=2011` with OOB output-tail guards and planted late-row negative checks (measured `rms_rel`: `pf_gdn_scan_h` state `1.361e-7`/`1.419e-7` and `out_q8` `6.522e-3`/`6.449e-3`; `pf_conv_c` mode 0 `6.501e-8`, modes 1/2 `0.0`; `pf_hc_cn` `res`/`rstd`/`xn` `4.19e-8..7.01e-8`; `pf_hc_silu` `4.40e-3`; `pf_misc_ple_gate` `5.49e-8`; `pf_misc_ple_conv` mode 0 `4.11e-8`, mode 1 `0.0`; `pf_misc_rowdot` `1.05e-7`; `pf_misc_rowcopy` bit-exact).
+- `zig build quickgroup-rdna-recurrent-test -Dprecompile-metal=false` checks all 21 `asm_contracts.tsv` rows, `PROVENANCE.tsv` SHA-256 digests and mutant checks, launch validator bounds, and kernel-order CPU references without a GPU.
+- `python3 scripts/gen-rdna-plasm63-pf-aux.py --plasm-dir <plasm-63fd4bb> --check` regenerates and byte-compares all 19 Wave 1B `.s` files (`rdna_recurrent` + `rdna_attn`).
+- `scripts/run-rdna-plasm63-pf-aux-hsa-parity.sh` runs live Strix Halo (`gfx1151`) direct-ROCr HSA parity on all 11 `gfx1151` Wave 1B kernels at `N=2048`, `N=2011`, and short-tail chunks (`N=1, 2` for GDN/conv; `N=1, 8` for PLE conv) with OOB output-tail guards and planted late-row negative checks.
 - `qs-kg-validate hsaco` checks assembled and linked code objects under pinned LLVM 19.1.1.
 
 Depends on [common](../common/README.md). Exact source hashes are recorded in [PROVENANCE.tsv](PROVENANCE.tsv); see [NOTICE](NOTICE) for upstream license notices.

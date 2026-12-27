@@ -34,21 +34,25 @@ pub const QSA_COMBINE_GFX1201_ASM: []const u8 = @embedFile("kernels/gfx1201/qsa_
 pub const QSA_ATTN_PF_GFX1151_ASM: []const u8 = @embedFile("kernels/gfx1151/qsa_attn_pf.s");
 pub const QSA_ATTN_PF_GFX1201_ASM: []const u8 = @embedFile("kernels/gfx1201/qsa_attn_pf.s");
 
-// Modern ROCm/plasm 63fd4bb Wave 1B KV16 & dense prefill QSA kernels.
+// Modern ROCm/plasm 63fd4bb Wave 1B KV16 QSA kernels (one active kernel per role per chip).
 pub const PF_QSA_FATTN_KV16_GFX1151_ASM: []const u8 = @embedFile("kernels/gfx1151/pf_qsa_fattn_kv16.s");
-pub const K_QSA_ATTN_PF_I8_KV16_GFX1151_ASM: []const u8 = @embedFile("kernels/gfx1151/k_qsa_attn_pf_i8_kv16.s");
 pub const QSA_QK_ROPE_KV16_GFX1151_ASM: []const u8 = @embedFile("kernels/gfx1151/qsa_qk_rope_kv16.s");
 pub const QSA_ATTN_KV16_GFX1151_ASM: []const u8 = @embedFile("kernels/gfx1151/qsa_attn_kv16.s");
-pub const QSA_ATTN_PF_KV16_GFX1151_ASM: []const u8 = @embedFile("kernels/gfx1151/qsa_attn_pf_kv16.s");
-pub const PF_MISC_ATTN_DENSE_GFX1151_ASM: []const u8 = @embedFile("kernels/gfx1151/pf_misc_attn_dense.s");
-pub const K_QSA_ATTN_PF_I8_KV16_GFX1201_ASM: []const u8 = @embedFile("kernels/gfx1201/k_qsa_attn_pf_i8_kv16.s");
 pub const QSA_QK_ROPE_KV16_GFX1201_ASM: []const u8 = @embedFile("kernels/gfx1201/qsa_qk_rope_kv16.s");
 pub const QSA_ATTN_KV16_GFX1201_ASM: []const u8 = @embedFile("kernels/gfx1201/qsa_attn_kv16.s");
 pub const QSA_ATTN_PF_KV16_GFX1201_ASM: []const u8 = @embedFile("kernels/gfx1201/qsa_attn_pf_kv16.s");
-pub const PF_MISC_ATTN_DENSE_GFX1201_ASM: []const u8 = @embedFile("kernels/gfx1201/pf_misc_attn_dense.s");
 
 pub const PIN_PLASM_PR104: []const u8 = "03a86340fd07f29eeaeb0d4f21139b60143998b2";
 pub const PIN_PLASM_63FD4BB: []const u8 = "63fd4bb1407148209e4ceb8939e872fa95b6218f";
+
+/// Exact launch row limits for the Wave 1B KV16 QSA kernels.
+/// - `k_qsa_attn_kv16`: its `qsa_attn.s` fast row division is exact ONLY for `nrows <= 64` (decode split-KV).
+/// - `k_qsa_qk_rope_kv16`: `mul_hi` division is exact up to 4.7M WGs (`4_700_000 / 18 = 261_111` rows); RoPE theta `1e7` is built in.
+/// - `pf_qsa_fattn_kv16`: prefill chunk size `nrows <= 2048`.
+pub const ATTN_KV16_MAX_ROWS: u32 = 64;
+pub const ATTN_PF_KV16_MAX_ROWS: u32 = 2048;
+pub const QK_ROPE_KV16_MAX_ROWS: u32 = 261_111;
+pub const FATTN_KV16_MAX_ROWS: u32 = 2048;
 
 /// 64-byte kernarg ABI for `pf_qsa_fattn_kv16` (mode 0: 3-WMMA hi/lo split flash attention; mode 1: F16 K/V -> hi/lo split).
 pub const PfQsaFattnKv16Kernarg = extern struct {
@@ -64,7 +68,7 @@ pub const PfQsaFattnKv16Kernarg = extern struct {
     mode: u32,
 };
 
-/// 80-byte kernarg ABI for `k_qsa_qk_rope_kv16` (Q/K norm + RoPE + F16 KV cache write, exact mul_hi up to 4.7M WGs).
+/// 80-byte kernarg ABI for `k_qsa_qk_rope_kv16` (Q/K norm + RoPE [theta=1e7] + F16 KV cache write).
 pub const QsaQkRopeKv16Kernarg = extern struct {
     q_out_ptr: u64,
     gate_out_ptr: u64,
@@ -79,45 +83,147 @@ pub const QsaQkRopeKv16Kernarg = extern struct {
     nrows: u32,
 };
 
-/// 48-byte kernarg ABI for `pf_misc_attn_dense` (short-context dense causal attention with fused sigmoid gate).
-pub const PfMiscAttnDenseKernarg = extern struct {
-    out_ptr: u64,
-    q_ptr: u64,
-    k_cache_ptr: u64,
-    v_cache_ptr: u64,
-    gate_ptr: u64,
-    pos0: u32,
-    scale_bits: u32,
-};
-
 comptime {
     if (@sizeOf(PfQsaFattnKv16Kernarg) != 64) @compileError("PfQsaFattnKv16Kernarg must be 64 bytes");
     if (@sizeOf(QsaQkRopeKv16Kernarg) != 80) @compileError("QsaQkRopeKv16Kernarg must be 80 bytes");
-    if (@sizeOf(PfMiscAttnDenseKernarg) != 48) @compileError("PfMiscAttnDenseKernarg must be 48 bytes");
 }
 
 pub const PF_QSA_FATTN_KV16_GFX1151_CONTRACT: hsaco.AsmKernelContract =
     hsaco.lookupAsmContractComptime(ASM_CONTRACTS_MANIFEST, "kernels/gfx1151/pf_qsa_fattn_kv16.s");
-pub const K_QSA_ATTN_PF_I8_KV16_GFX1151_CONTRACT: hsaco.AsmKernelContract =
-    hsaco.lookupAsmContractComptime(ASM_CONTRACTS_MANIFEST, "kernels/gfx1151/k_qsa_attn_pf_i8_kv16.s");
 pub const QSA_QK_ROPE_KV16_GFX1151_CONTRACT: hsaco.AsmKernelContract =
     hsaco.lookupAsmContractComptime(ASM_CONTRACTS_MANIFEST, "kernels/gfx1151/qsa_qk_rope_kv16.s");
 pub const QSA_ATTN_KV16_GFX1151_CONTRACT: hsaco.AsmKernelContract =
     hsaco.lookupAsmContractComptime(ASM_CONTRACTS_MANIFEST, "kernels/gfx1151/qsa_attn_kv16.s");
-pub const QSA_ATTN_PF_KV16_GFX1151_CONTRACT: hsaco.AsmKernelContract =
-    hsaco.lookupAsmContractComptime(ASM_CONTRACTS_MANIFEST, "kernels/gfx1151/qsa_attn_pf_kv16.s");
-pub const PF_MISC_ATTN_DENSE_GFX1151_CONTRACT: hsaco.AsmKernelContract =
-    hsaco.lookupAsmContractComptime(ASM_CONTRACTS_MANIFEST, "kernels/gfx1151/pf_misc_attn_dense.s");
-pub const K_QSA_ATTN_PF_I8_KV16_GFX1201_CONTRACT: hsaco.AsmKernelContract =
-    hsaco.lookupAsmContractComptime(ASM_CONTRACTS_MANIFEST, "kernels/gfx1201/k_qsa_attn_pf_i8_kv16.s");
 pub const QSA_QK_ROPE_KV16_GFX1201_CONTRACT: hsaco.AsmKernelContract =
     hsaco.lookupAsmContractComptime(ASM_CONTRACTS_MANIFEST, "kernels/gfx1201/qsa_qk_rope_kv16.s");
 pub const QSA_ATTN_KV16_GFX1201_CONTRACT: hsaco.AsmKernelContract =
     hsaco.lookupAsmContractComptime(ASM_CONTRACTS_MANIFEST, "kernels/gfx1201/qsa_attn_kv16.s");
 pub const QSA_ATTN_PF_KV16_GFX1201_CONTRACT: hsaco.AsmKernelContract =
     hsaco.lookupAsmContractComptime(ASM_CONTRACTS_MANIFEST, "kernels/gfx1201/qsa_attn_pf_kv16.s");
-pub const PF_MISC_ATTN_DENSE_GFX1201_CONTRACT: hsaco.AsmKernelContract =
-    hsaco.lookupAsmContractComptime(ASM_CONTRACTS_MANIFEST, "kernels/gfx1201/pf_misc_attn_dense.s");
+
+pub const Kv16DispatchError = error{
+    ZeroRows,
+    RowsOverflow,
+    PosOverflow,
+    QTooSmall,
+    KCacheTooSmall,
+    VCacheTooSmall,
+    SelTooSmall,
+    PartOTooSmall,
+    PartMlTooSmall,
+    OutTooSmall,
+    GateTooSmall,
+    SplitScratchTooSmall,
+    NormTooSmall,
+};
+
+/// Fail-closed launch validator for `k_qsa_attn_kv16` (`gfx1151` & `gfx1201`, decode split-KV).
+/// Enforces `1 <= nrows <= ATTN_KV16_MAX_ROWS (64)` — its fast row division is only exact up to 64 rows.
+pub fn validateQsaAttnKv16Dispatch(
+    pos0: u32,
+    nrows: u32,
+    q_elems: usize,
+    k_cache_f16_elems: usize,
+    v_cache_f16_elems: usize,
+    sel_u32_elems: usize,
+    part_o_elems: usize,
+    part_ml_elems: usize,
+) Kv16DispatchError!void {
+    if (nrows == 0) return Kv16DispatchError.ZeroRows;
+    if (nrows > ATTN_KV16_MAX_ROWS) return Kv16DispatchError.RowsOverflow;
+    const total_kv: u64 = @as(u64, pos0) + @as(u64, nrows);
+    if (total_kv > std.math.maxInt(u32)) return Kv16DispatchError.PosOverflow;
+    const nr: usize = @intCast(nrows);
+    const kv_req: usize = @intCast(total_kv * ATTN_KV_ROW_ELEMS);
+    if (q_elems < nr * ATTN_Q_ROW_ELEMS) return Kv16DispatchError.QTooSmall;
+    if (k_cache_f16_elems < kv_req) return Kv16DispatchError.KCacheTooSmall;
+    if (v_cache_f16_elems < kv_req) return Kv16DispatchError.VCacheTooSmall;
+    if (sel_u32_elems < nr * ROW_SEL_STRIDE_U32) return Kv16DispatchError.SelTooSmall;
+    if (part_o_elems < nr * ATTN_Q_HEADS * ATTN_MAX_CHUNKS * ATTN_HEAD_DIM) return Kv16DispatchError.PartOTooSmall;
+    if (part_ml_elems < nr * ATTN_Q_HEADS * ATTN_MAX_CHUNKS * 2) return Kv16DispatchError.PartMlTooSmall;
+}
+
+/// Fail-closed launch validator for `k_qsa_attn_pf_kv16` (`gfx1201` prefill & short-context decode).
+pub fn validateQsaAttnPfKv16Dispatch(
+    pos0: u32,
+    nrows: u32,
+    out_elems: usize,
+    q_elems: usize,
+    k_cache_f16_elems: usize,
+    v_cache_f16_elems: usize,
+    gate_elems: usize,
+    sel_u32_elems: usize,
+) Kv16DispatchError!void {
+    if (nrows == 0) return Kv16DispatchError.ZeroRows;
+    if (nrows > ATTN_PF_KV16_MAX_ROWS) return Kv16DispatchError.RowsOverflow;
+    const total_kv: u64 = @as(u64, pos0) + @as(u64, nrows);
+    if (total_kv > std.math.maxInt(u32)) return Kv16DispatchError.PosOverflow;
+    const nr: usize = @intCast(nrows);
+    const kv_req: usize = @intCast(total_kv * ATTN_KV_ROW_ELEMS);
+    if (out_elems < nr * ATTN_Q_ROW_ELEMS) return Kv16DispatchError.OutTooSmall;
+    if (q_elems < nr * ATTN_Q_ROW_ELEMS) return Kv16DispatchError.QTooSmall;
+    if (k_cache_f16_elems < kv_req) return Kv16DispatchError.KCacheTooSmall;
+    if (v_cache_f16_elems < kv_req) return Kv16DispatchError.VCacheTooSmall;
+    if (gate_elems < nr * ATTN_Q_ROW_ELEMS) return Kv16DispatchError.GateTooSmall;
+    if (sel_u32_elems < nr * ROW_SEL_STRIDE_U32) return Kv16DispatchError.SelTooSmall;
+}
+
+/// Fail-closed launch validator for `k_qsa_qk_rope_kv16` (`gfx1151` & `gfx1201`; built-in `rope_theta = 1e7`).
+pub fn validateQsaQkRopeKv16Dispatch(
+    pos0: u32,
+    nrows: u32,
+    q_out_elems: usize,
+    gate_out_elems: usize,
+    qfull_elems: usize,
+    k_in_elems: usize,
+    v_in_elems: usize,
+    k_cache_f16_elems: usize,
+    v_cache_f16_elems: usize,
+    q_norm_elems: usize,
+    k_norm_elems: usize,
+) Kv16DispatchError!void {
+    if (nrows == 0) return Kv16DispatchError.ZeroRows;
+    if (nrows > QK_ROPE_KV16_MAX_ROWS) return Kv16DispatchError.RowsOverflow;
+    const total_kv: u64 = @as(u64, pos0) + @as(u64, nrows);
+    if (total_kv > std.math.maxInt(u32)) return Kv16DispatchError.PosOverflow;
+    const nr: usize = @intCast(nrows);
+    const kv_req: usize = @intCast(total_kv * ATTN_KV_ROW_ELEMS);
+    if (q_out_elems < nr * ATTN_Q_ROW_ELEMS) return Kv16DispatchError.OutTooSmall;
+    if (gate_out_elems < nr * ATTN_Q_ROW_ELEMS) return Kv16DispatchError.GateTooSmall;
+    if (qfull_elems < nr * ATTN_Q_ROW_ELEMS * 2) return Kv16DispatchError.QTooSmall;
+    if (k_in_elems < nr * ATTN_KV_ROW_ELEMS) return Kv16DispatchError.KCacheTooSmall;
+    if (v_in_elems < nr * ATTN_KV_ROW_ELEMS) return Kv16DispatchError.VCacheTooSmall;
+    if (k_cache_f16_elems < kv_req) return Kv16DispatchError.KCacheTooSmall;
+    if (v_cache_f16_elems < kv_req) return Kv16DispatchError.VCacheTooSmall;
+    if (q_norm_elems < ATTN_HEAD_DIM or k_norm_elems < ATTN_HEAD_DIM) return Kv16DispatchError.NormTooSmall;
+}
+
+/// Fail-closed launch validator for `pf_qsa_fattn_kv16` (`gfx1151` prefill flash attention, mode 0).
+pub fn validatePfQsaFattnKv16Dispatch(
+    pos0: u32,
+    nrows: u32,
+    q_elems: usize,
+    ks_f16_elems: usize,
+    vs_f16_elems: usize,
+    sel_u32_elems: usize,
+    out_elems: usize,
+    gate_elems: usize,
+) Kv16DispatchError!void {
+    if (nrows == 0) return Kv16DispatchError.ZeroRows;
+    if (nrows > FATTN_KV16_MAX_ROWS) return Kv16DispatchError.RowsOverflow;
+    const total_kv: u64 = @as(u64, pos0) + @as(u64, nrows);
+    if (total_kv > std.math.maxInt(u32)) return Kv16DispatchError.PosOverflow;
+    const nblocks: usize = @intCast((total_kv + 3) / 4);
+    const nr: usize = @intCast(nrows);
+    // KS: [nblocks*4][2 kv_heads][hi|lo 256] f16; VS: [nblocks][2 kv_heads][hi|lo 2][256][4] f16
+    const ks_req: usize = nblocks * 4 * 2 * 512;
+    const vs_req: usize = nblocks * 2 * 2 * 256 * 4;
+    if (q_elems < nr * ATTN_Q_ROW_ELEMS) return Kv16DispatchError.QTooSmall;
+    if (ks_f16_elems < ks_req or vs_f16_elems < vs_req) return Kv16DispatchError.SplitScratchTooSmall;
+    if (sel_u32_elems < nr * ROW_SEL_STRIDE_U32) return Kv16DispatchError.SelTooSmall;
+    if (out_elems < nr * ATTN_Q_ROW_ELEMS) return Kv16DispatchError.OutTooSmall;
+    if (gate_elems < nr * ATTN_Q_ROW_ELEMS) return Kv16DispatchError.GateTooSmall;
+}
 
 /// Number of top blocks selected per query row by `k_qsa_topk`.
 pub const TOPK: usize = 512;
@@ -1148,7 +1254,7 @@ test "quickgroup-rdna-attn: manifests, dual-chip contracts (gfx1151 + gfx1201), 
         try std.testing.expectEqual(@as(u32, 32), tc.c.wave_size);
     }
 
-    // Verify backends.tsv declarations for all 21 units across both chips.
+    // Verify backends.tsv declarations for all 16 units across both chips.
     for ([_][]const u8{
         "kernels/gfx1151/qsa_topk.s",
         "kernels/gfx1201/qsa_topk.s",
@@ -1161,16 +1267,11 @@ test "quickgroup-rdna-attn: manifests, dual-chip contracts (gfx1151 + gfx1201), 
         "kernels/gfx1151/qsa_attn_pf.s",
         "kernels/gfx1201/qsa_attn_pf.s",
         "kernels/gfx1151/pf_qsa_fattn_kv16.s",
-        "kernels/gfx1151/k_qsa_attn_pf_i8_kv16.s",
         "kernels/gfx1151/qsa_qk_rope_kv16.s",
         "kernels/gfx1151/qsa_attn_kv16.s",
-        "kernels/gfx1151/qsa_attn_pf_kv16.s",
-        "kernels/gfx1151/pf_misc_attn_dense.s",
-        "kernels/gfx1201/k_qsa_attn_pf_i8_kv16.s",
         "kernels/gfx1201/qsa_qk_rope_kv16.s",
         "kernels/gfx1201/qsa_attn_kv16.s",
         "kernels/gfx1201/qsa_attn_pf_kv16.s",
-        "kernels/gfx1201/pf_misc_attn_dense.s",
     }) |rel| {
         try std.testing.expectEqual(
             common_header.backends_tsv.UnitMathMode.precise,
@@ -1180,8 +1281,6 @@ test "quickgroup-rdna-attn: manifests, dual-chip contracts (gfx1151 + gfx1201), 
 
     try std.testing.expectEqualStrings("pf_qsa_fattn_kv16", PF_QSA_FATTN_KV16_GFX1151_CONTRACT.entry);
     try std.testing.expectEqual(@as(u32, 18960), PF_QSA_FATTN_KV16_GFX1151_CONTRACT.lds_bytes);
-    try std.testing.expectEqualStrings("k_qsa_attn_pf_i8_kv16", K_QSA_ATTN_PF_I8_KV16_GFX1151_CONTRACT.entry);
-    try std.testing.expectEqual(@as(u32, 14352), K_QSA_ATTN_PF_I8_KV16_GFX1151_CONTRACT.lds_bytes);
     try std.testing.expectEqualStrings("k_qsa_qk_rope_kv16", QSA_QK_ROPE_KV16_GFX1201_CONTRACT.entry);
     try std.testing.expectEqual(@as(u32, 64), QSA_ATTN_KV16_GFX1151_CONTRACT.vgpr_count);
     try std.testing.expectEqual(@as(u32, 64), QSA_ATTN_PF_KV16_GFX1201_CONTRACT.vgpr_count);
@@ -1198,16 +1297,11 @@ test "quickgroup-rdna-attn: manifests, dual-chip contracts (gfx1151 + gfx1201), 
         .{ .local_path = "kernels/gfx1151/qsa_attn_pf.s", .bytes = QSA_ATTN_PF_GFX1151_ASM },
         .{ .local_path = "kernels/gfx1201/qsa_attn_pf.s", .bytes = QSA_ATTN_PF_GFX1201_ASM },
         .{ .local_path = "kernels/gfx1151/pf_qsa_fattn_kv16.s", .bytes = PF_QSA_FATTN_KV16_GFX1151_ASM },
-        .{ .local_path = "kernels/gfx1151/k_qsa_attn_pf_i8_kv16.s", .bytes = K_QSA_ATTN_PF_I8_KV16_GFX1151_ASM },
         .{ .local_path = "kernels/gfx1151/qsa_qk_rope_kv16.s", .bytes = QSA_QK_ROPE_KV16_GFX1151_ASM },
         .{ .local_path = "kernels/gfx1151/qsa_attn_kv16.s", .bytes = QSA_ATTN_KV16_GFX1151_ASM },
-        .{ .local_path = "kernels/gfx1151/qsa_attn_pf_kv16.s", .bytes = QSA_ATTN_PF_KV16_GFX1151_ASM },
-        .{ .local_path = "kernels/gfx1151/pf_misc_attn_dense.s", .bytes = PF_MISC_ATTN_DENSE_GFX1151_ASM },
-        .{ .local_path = "kernels/gfx1201/k_qsa_attn_pf_i8_kv16.s", .bytes = K_QSA_ATTN_PF_I8_KV16_GFX1201_ASM },
         .{ .local_path = "kernels/gfx1201/qsa_qk_rope_kv16.s", .bytes = QSA_QK_ROPE_KV16_GFX1201_ASM },
         .{ .local_path = "kernels/gfx1201/qsa_attn_kv16.s", .bytes = QSA_ATTN_KV16_GFX1201_ASM },
         .{ .local_path = "kernels/gfx1201/qsa_attn_pf_kv16.s", .bytes = QSA_ATTN_PF_KV16_GFX1201_ASM },
-        .{ .local_path = "kernels/gfx1201/pf_misc_attn_dense.s", .bytes = PF_MISC_ATTN_DENSE_GFX1201_ASM },
     };
     const pins = [_]hsaco.ProvenancePin{
         .{ .source_repo = "ROCm/plasm", .commit_sha = PIN_PLASM_PR104 },
@@ -1850,11 +1944,9 @@ test "quickgroup-rdna-attn: every gfx1201 kernel loads workgroup_id_x from ttmp9
         QSA_ATTN_GFX1201_ASM,
         QSA_COMBINE_GFX1201_ASM,
         QSA_ATTN_PF_GFX1201_ASM,
-        K_QSA_ATTN_PF_I8_KV16_GFX1201_ASM,
         QSA_QK_ROPE_KV16_GFX1201_ASM,
         QSA_ATTN_KV16_GFX1201_ASM,
         QSA_ATTN_PF_KV16_GFX1201_ASM,
-        PF_MISC_ATTN_DENSE_GFX1201_ASM,
     };
     for (sources) |src| {
         if (std.mem.indexOf(u8, src, ".amdhsa_system_sgpr_workgroup_id_x 1") != null) {
@@ -1863,4 +1955,27 @@ test "quickgroup-rdna-attn: every gfx1201 kernel loads workgroup_id_x from ttmp9
         try std.testing.expect(std.mem.indexOf(u8, src, "s_wait_alu 0x") == null);
         try std.testing.expect(std.mem.indexOf(u8, src, "s_wait_alu      0x") == null);
     }
+}
+
+test "quickgroup-rdna-attn: Wave 1B KV16 launch validators enforce 64-row k_qsa_attn_kv16 cap and scratch/buffer bounds" {
+    const big = std.math.maxInt(usize);
+    // k_qsa_attn_kv16: nrows == 64 accepted, nrows == 65 refused!
+    try validateQsaAttnKv16Dispatch(16384, 64, big, big, big, big, big, big);
+    try std.testing.expectError(Kv16DispatchError.RowsOverflow, validateQsaAttnKv16Dispatch(0, 65, big, big, big, big, big, big));
+    try std.testing.expectError(Kv16DispatchError.ZeroRows, validateQsaAttnKv16Dispatch(0, 0, big, big, big, big, big, big));
+    try std.testing.expectError(Kv16DispatchError.KCacheTooSmall, validateQsaAttnKv16Dispatch(100, 4, big, 103 * ATTN_KV_ROW_ELEMS, big, big, big, big));
+
+    // pf_qsa_fattn_kv16: nrows == 2048 accepted, nrows == 2049 and short KS/VS refused!
+    try validatePfQsaFattnKv16Dispatch(1024, 2048, big, big, big, big, big, big);
+    try std.testing.expectError(Kv16DispatchError.RowsOverflow, validatePfQsaFattnKv16Dispatch(0, 2049, big, big, big, big, big, big));
+    try std.testing.expectError(Kv16DispatchError.SplitScratchTooSmall, validatePfQsaFattnKv16Dispatch(0, 4, big, 4 * 2 * 512 - 1, big, big, big, big));
+
+    // k_qsa_qk_rope_kv16: nrows > 1820 accepted up to QK_ROPE_KV16_MAX_ROWS, +1 refused!
+    try validateQsaQkRopeKv16Dispatch(16384, 2048, big, big, big, big, big, big, big, ATTN_HEAD_DIM, ATTN_HEAD_DIM);
+    try std.testing.expectError(Kv16DispatchError.RowsOverflow, validateQsaQkRopeKv16Dispatch(0, QK_ROPE_KV16_MAX_ROWS + 1, big, big, big, big, big, big, big, ATTN_HEAD_DIM, ATTN_HEAD_DIM));
+    try std.testing.expectError(Kv16DispatchError.NormTooSmall, validateQsaQkRopeKv16Dispatch(0, 1, big, big, big, big, big, big, big, ATTN_HEAD_DIM - 1, ATTN_HEAD_DIM));
+
+    // k_qsa_attn_pf_kv16 (gfx1201): nrows == ATTN_PF_KV16_MAX_ROWS (2048) accepted, +1 refused!
+    try validateQsaAttnPfKv16Dispatch(0, ATTN_PF_KV16_MAX_ROWS, big, big, big, big, big, big);
+    try std.testing.expectError(Kv16DispatchError.RowsOverflow, validateQsaAttnPfKv16Dispatch(0, ATTN_PF_KV16_MAX_ROWS + 1, big, big, big, big, big, big));
 }
