@@ -9,7 +9,7 @@ Use it to compare formats, to estimate the size of a converted model, or to writ
 Read the limits first if you want a file that another program loads:
 
 - A GGUF file from `qquant` contains the weights but no tokenizer and no model settings.
-- In a Safetensors file from `qquant`, a quantized matrix is stored as raw bytes. Only a program that knows the format can read it. With `--plan`, the file names the plan, but not the format of each matrix. A tensor with more than two dimensions, such as stacked experts, is quantized row by row and keeps its other dimensions.
+- In a Safetensors file from `qquant`, a quantized matrix is stored as raw bytes. Only a program that knows the format can read it. With `--plan`, the file names the plan, but not the format of each matrix.
 
 ## Install with qpk
 
