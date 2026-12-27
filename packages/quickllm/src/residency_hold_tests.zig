@@ -947,13 +947,74 @@ test "#225 Part 3: Step KV lease terminal GPU error (!isFaulted) vs Case B delay
         FakeBackend.g_fail_wait.store(true, .release);
         FakeBackend.fireCb(cb, -2);
 
-        try step.finish();
+        try std.testing.expectError(Error.CommandBufferExecutionFailed, step.finish());
         try std.testing.expect(!step.hasKvLease());
         try std.testing.expect(ledger.isFaulted());
         try std.testing.expectEqual(@as(u32, 0), ledger.stats().active_leases);
         try std.testing.expectEqual(@as(u32, 7), ledger.stats().free_pages); // Quarantined!
         try pool.close();
         try ledger.close();
+    }
+}
+
+test "Step.finish and DoubleBufferedScheduler.finish report a failed command buffer that nobody waited for" {
+    const alloc = std.testing.allocator;
+    FakeBackend.reset();
+    defer FakeBackend.reset();
+    var env: StepKvTestEnv = undefined;
+    try env.initInPlace(alloc);
+    defer env.deinit(alloc);
+
+    // The teardown is complete although it reports the error.
+    {
+        var arena = try env.ctx.createArena(16384);
+        defer arena.deinit();
+        var step = try quickllm.llm.Step.begin(&env.ctx, &arena);
+        const cb = FakeBackend.g_last_cb.load(.acquire).?;
+        defer std.heap.c_allocator.destroy(cb);
+        _ = try arena.allocTensor(&.{8}, .float32);
+        try step.submit();
+        FakeBackend.g_fail_wait.store(true, .release);
+        FakeBackend.fireCb(cb, 5);
+
+        try std.testing.expectError(Error.CommandBufferExecutionFailed, step.finish());
+        try std.testing.expect(!env.ctx.holdContext().isFaulted());
+        try std.testing.expect(step.mark == null);
+        try std.testing.expectEqual(@as(usize, 0), arena.used());
+        try step.finish();
+    }
+
+    // wait() has reported the error already, so finish() does not report it again.
+    {
+        FakeBackend.reset();
+        var arena = try env.ctx.createArena(16384);
+        defer arena.deinit();
+        var step = try quickllm.llm.Step.begin(&env.ctx, &arena);
+        const cb = FakeBackend.g_last_cb.load(.acquire).?;
+        defer std.heap.c_allocator.destroy(cb);
+        try step.submit();
+        FakeBackend.g_fail_wait.store(true, .release);
+        FakeBackend.fireCb(cb, 5);
+        try std.testing.expectError(Error.CommandBufferExecutionFailed, step.wait());
+        try step.finish();
+    }
+
+    {
+        FakeBackend.reset();
+        var sched = try qs.ext.DoubleBufferedScheduler(quickllm.llm.Step).initWithContext(&env.ctx, 16384);
+        defer sched.deinit();
+        const round = try sched.beginRound();
+        var step = try quickllm.llm.Step.begin(&env.ctx, round.arena);
+        const cb = FakeBackend.g_last_cb.load(.acquire).?;
+        defer std.heap.c_allocator.destroy(cb);
+        defer step.deinit();
+        try sched.submitAsync(round, &step);
+        FakeBackend.g_fail_wait.store(true, .release);
+        FakeBackend.fireCb(cb, 5);
+
+        try std.testing.expectError(Error.CommandBufferExecutionFailed, sched.finish());
+        try std.testing.expect(sched.deinited);
+        try sched.finish();
     }
 }
 

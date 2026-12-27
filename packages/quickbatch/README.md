@@ -141,7 +141,7 @@ The page rules come from [quickcache](../quickcache/README.md).
 
 | Error | Cause |
 | --- | --- |
-| `InvalidConfig` | `bytes_per_page` or `state_kinds` is missing, a size is 0, the batch size is above 64, or `decode_share_bps` is above 9000. |
+| `InvalidConfig` | `bytes_per_page` or `state_kinds` is missing, a size is 0, `bytes_per_page` is above 4 GiB, the batch size is above 64, or `decode_share_bps` is above 9000. |
 | `RefusedMemory` | The request does not fit, even in an empty pool. Shorten it, add pages, or raise `memory_budget_bytes` if you set it. A budget of 0 means that the weights left no memory, so every request is refused. |
 | `DuplicateRequestId` | A request with this number is waiting or running. |
 | `StaleHandle` | The plan is old: the request ended or was cancelled. |
