@@ -15,6 +15,7 @@ const std = @import("std");
 const qsyaml = @import("qsyaml");
 const pb = @import("plugin_boundary");
 const lifecycle = @import("qslifecycle");
+const quickplan = @import("quickplan");
 const abi = @import("engine_abi.zig");
 const mv = @import("model_vtable.zig");
 const sampler = @import("sampler.zig");
@@ -29,7 +30,6 @@ var g_model_slot: ModelSlot = .{};
 pub const io = std.Io.Threaded.global_single_threaded.io();
 pub const max_draft_cap: usize = 64;
 pub const max_tool_gate_opener: usize = 256;
-pub const default_context_window: u32 = 8192;
 
 pub fn nowNs() u64 {
     return @intCast(std.Io.Clock.awake.now(io).nanoseconds);
@@ -631,7 +631,7 @@ pub const EngineRuntime = struct {
     host: abi.Host,
     caps: abi.Caps = .{},
     vocab_size: u32 = 0,
-    context_window: u32 = default_context_window,
+    context_window: u32 = quickplan.DEFAULT_CONTEXT,
     max_concurrent: u32 = 1,
     prefill_chunk_size: u32 = 1,
     max_draft_tokens: u32 = 0,
@@ -778,14 +778,16 @@ pub const EngineRuntime = struct {
 
         // Preflight check BEFORE spawning worker or calling `vtable.open` (#1028): refuse models
         // whose declared `load_bytes` exceeds `o.memory_budget` without loading weights.
-        if (o.memory_budget > 0) {
+        const budget = quickplan.budgetFromOpen(o.memory_budget);
+        if (budget != null) {
             var est_bytes: u64 = 0;
             const lbv = abi.Verdict.accept(vtable.load_bytes.?(o, &est_bytes));
-            if (lbv.isOk() and est_bytes > o.memory_budget) {
+            var msg: quickplan.MessageBuffer = undefined;
+            if (lbv.isOk()) if (quickplan.overBudget(.before_open, est_bytes, budget, &msg)) |why| {
                 if (dump_path_opt) |p| gpa.free(p);
-                out_verdict.* = abi.Verdict.refuse(.failed, "model load_bytes exceeds memory_budget");
+                out_verdict.* = abi.Verdict.named(.failed, why);
                 return null;
-            }
+            };
         }
 
         const rt = gpa.create(EngineRuntime) catch {
@@ -889,23 +891,21 @@ pub const EngineRuntime = struct {
             return;
         }
 
-        // Enforce Open.memory_budget against post-load active bytes (#1028).
-        if (o.memory_budget > 0) {
+        // Enforce Open.memory_budget against what the model reserved, its cache included (#1028, #1869).
+        const budget = quickplan.budgetFromOpen(o.memory_budget);
+        if (budget != null) {
             var post_open_mem: abi.Memory = .{};
             self.vtable.memory_stats.?(model_handle, &post_open_mem);
-            if (post_open_mem.active > o.memory_budget) {
+            var msg: quickplan.MessageBuffer = undefined;
+            if (quickplan.overBudget(.after_open, post_open_mem.active +| post_open_mem.cache, budget, &msg)) |why| {
                 self.vtable.close.?(model_handle);
-                self.finishOpenHandshake(handshake, false, abi.Verdict.refuse(.failed, "model active memory exceeds memory_budget"));
+                self.finishOpenHandshake(handshake, false, abi.Verdict.named(.failed, why));
                 return;
             }
         }
 
-        const ctx_win: u32 = if (m_info.context_window > 0)
-            m_info.context_window
-        else if (o.context > 0)
-            o.context
-        else
-            default_context_window;
+        // The open model knows its context length. Work it out only for a model that reports none.
+        const ctx_win: u32 = if (m_info.context_window > 0) m_info.context_window else quickplan.contextLength(o.context, 0);
 
         const model_conc: u32 = @max(m_info.max_concurrent, 1);
         const requested_conc: u32 = if (o.max_concurrent > 0) @min(o.max_concurrent, model_conc) else model_conc;
@@ -2034,11 +2034,12 @@ fn cContextFor(o: *const abi.Open, out: *u32) callconv(.c) abi.Verdict {
     if (!json_v.isOk()) return json_v;
     var v: abi.Verdict = .{};
     const vt = mv.global_registry.findForProbe(o.model_dir, o.config_json, &v) orelse {
-        out.* = if (o.context > 0) o.context else default_context_window;
+        out.* = quickplan.contextLength(o.context, 0);
         return abi.Verdict.ok;
     };
     if (vt.context_for) |cf| return abi.Verdict.accept(cf(o, out));
-    out.* = if (o.context > 0) o.context else default_context_window;
+    // This model names no maximum before it is open.
+    out.* = quickplan.contextLength(o.context, 0);
     return abi.Verdict.ok;
 }
 

@@ -1791,7 +1791,6 @@ test "#1028: SchedulerConfig.withPostWeightBudget narrows KV budget by weights +
         .state_kinds = .attention_only,
     };
     // 100 KiB total - (80 KiB weights + 12 KiB scratch) = 8 KiB remaining.
-    try std.testing.expectEqual(@as(u64, 8192), qb.postWeightMemoryBudget(100 * 1024, 80 * 1024, 12 * 1024));
     const narrowed = base.withPostWeightBudget(100 * 1024, 80 * 1024, 12 * 1024);
     try std.testing.expectEqual(@as(u64, 8192), narrowed.memory_budget_bytes);
 

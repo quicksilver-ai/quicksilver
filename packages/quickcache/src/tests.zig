@@ -769,9 +769,11 @@ test "Ledger (#409 K11): single-pool binding checkBindPool and bindPool" {
     });
     defer led.deinit();
 
-    // checkBindPool is read-only: rejects queue 0, succeeds for queue 10 without mutating state.
-    try std.testing.expectError(qc.Error.InvalidArgument, led.checkBindPool(0));
-    try led.checkBindPool(10);
+    // checkBindPool is read-only: rejects queue 0 and a pool with another page size, succeeds for queue 10 without mutating state.
+    try std.testing.expectError(qc.Error.InvalidArgument, led.checkBindPool(0, 1024));
+    try std.testing.expectError(qc.Error.InvalidConfig, led.checkBindPool(10, 1023));
+    try std.testing.expectError(qc.Error.InvalidConfig, led.checkBindPool(10, 2048));
+    try led.checkBindPool(10, 1024);
     try std.testing.expect(!led.queue_bound);
     try std.testing.expect(!led.pool_bound);
 
@@ -791,9 +793,9 @@ test "Ledger (#409 K11): single-pool binding checkBindPool and bindPool" {
     // Idempotent for exact same (queue, pool_id); rejects different queue or different pool_id.
     try led.bindPool(10, 101);
     try std.testing.expectError(qc.Error.WrongQueue, led.bindPool(20, 101));
-    try std.testing.expectError(qc.Error.WrongQueue, led.checkBindPool(20));
+    try std.testing.expectError(qc.Error.WrongQueue, led.checkBindPool(20, 1024));
     try std.testing.expectError(qc.Error.InvalidState, led.bindPool(10, 102));
-    try std.testing.expectError(qc.Error.InvalidState, led.checkBindPool(10));
+    try std.testing.expectError(qc.Error.InvalidState, led.checkBindPool(10, 1024));
 
     // Closed ledger rejects bindPool and checkBindPool.
     var led2 = try qc.Ledger.init(alloc, .{
@@ -805,7 +807,7 @@ test "Ledger (#409 K11): single-pool binding checkBindPool and bindPool" {
     });
     defer led2.deinit();
     try led2.close();
-    try std.testing.expectError(qc.Error.InvalidState, led2.checkBindPool(10));
+    try std.testing.expectError(qc.Error.InvalidState, led2.checkBindPool(10, 1024));
     try std.testing.expectError(qc.Error.InvalidState, led2.bindPool(10, 201));
 
     try led.close();

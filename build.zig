@@ -204,6 +204,7 @@ const CoreModules = struct {
     qslifecycle: *std.Build.Module,
     lifecycle_handle: *std.Build.Module,
     quickcache: *std.Build.Module,
+    quickplan: *std.Build.Module,
     qsyaml: *std.Build.Module,
     devmatch: *std.Build.Module,
     quickdevice: *std.Build.Module,
@@ -271,6 +272,7 @@ const CoreModules = struct {
             self.qslifecycle,
             self.lifecycle_handle,
             self.quickcache,
+            self.quickplan,
             self.qsyaml,
             self.devmatch,
             self.quickdevice,
@@ -375,6 +377,15 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
     const quickcache_mod = quickcache_dep.module("quickcache");
     if (opts.export_modules) {
         b.modules.put(b.allocator, b.dupe("quickcache"), quickcache_mod) catch @panic("OOM");
+    }
+
+    const quickplan_dep = b.dependency("quickplan", .{
+        .target = opts.target,
+        .optimize = opts.optimize,
+    });
+    const quickplan_mod = quickplan_dep.module("quickplan");
+    if (opts.export_modules) {
+        b.modules.put(b.allocator, b.dupe("quickplan"), quickplan_mod) catch @panic("OOM");
     }
 
     const qsenv_dep = b.dependency("qsenv", .{
@@ -973,6 +984,7 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
             .{ .name = "op_contract", .module = op_contract_mod },
             .{ .name = "lifecycle_handle", .module = lifecycle_handle_mod },
             .{ .name = "quickdevice", .module = qdev_mod },
+            .{ .name = "quickplan", .module = quickplan_mod },
             .{ .name = "quickgroup_common_header", .module = kg_common_hdr_mod },
             .{ .name = "math_mode", .module = math_mode_mod },
             .{ .name = "qs_nonfinite_lint", .module = qs_nonfinite_lint_mod },
@@ -1037,6 +1049,7 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
                 .{ .name = "op_contract", .module = op_contract_mod },
                 .{ .name = "lifecycle_handle", .module = lifecycle_handle_mod },
                 .{ .name = "quickdevice", .module = qdev_mod },
+                .{ .name = "quickplan", .module = quickplan_mod },
                 .{ .name = "quickgroup_common_header", .module = kg_common_hdr_mod },
                 .{ .name = "math_mode", .module = math_mode_mod },
                 .{ .name = "qs_nonfinite_lint", .module = qs_nonfinite_lint_mod },
@@ -1079,6 +1092,7 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
         .qslifecycle = qslifecycle_mod,
         .lifecycle_handle = lifecycle_handle_mod,
         .quickcache = quickcache_mod,
+        .quickplan = quickplan_mod,
         .qsyaml = qsyaml_mod,
         .devmatch = devmatch_mod,
         .quickdevice = qdev_mod,
@@ -2471,6 +2485,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "quicksilver", .module = qs_mod },
             .{ .name = "qslifecycle", .module = qslifecycle_mod },
             .{ .name = "quickcache", .module = core.quickcache },
+            .{ .name = "quickplan", .module = core.quickplan },
             .{ .name = "cabi_error", .module = cabi_error_mod },
         },
     });
@@ -2483,6 +2498,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "quicksilver", .module = qs_test_mod },
             .{ .name = "qslifecycle", .module = qslifecycle_mod },
             .{ .name = "quickcache", .module = core.quickcache },
+            .{ .name = "quickplan", .module = core.quickplan },
             .{ .name = "cabi_error", .module = cabi_error_mod },
         },
     });
@@ -2548,6 +2564,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "plugin_boundary", .module = core.plugin_boundary },
             .{ .name = "qslifecycle", .module = qslifecycle_mod },
             .{ .name = "qsyaml", .module = core.qsyaml },
+            .{ .name = "quickplan", .module = core.quickplan },
         },
     });
     const qw_host_mod = b.createModule(quickweightsOptions(b, core_host, core_host.root, b.graph.host, optimize, null));
@@ -2744,6 +2761,16 @@ pub fn build(b: *std.Build) void {
     const run_quickcache = b.addRunArtifact(quickcache_tests);
     test_portable_step.dependOn(&run_quickcache.step);
     b.step("quickcache-test", "Run quickcache (Ledger, RecurrentStateSlot, restorePoint) unit tests").dependOn(&run_quickcache.step);
+
+    const quickplan_suite_mod = b.createModule(.{
+        .root_source_file = b.path("packages/quickplan/src/tests.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "quickplan", .module = core.quickplan }},
+    });
+    const run_quickplan = b.addRunArtifact(addQsTest(b, "quickplan-test", quickplan_suite_mod, filters));
+    test_portable_step.dependOn(&run_quickplan.step);
+    b.step("quickplan-test", "Run the unit tests of quickplan").dependOn(&run_quickplan.step);
 
     const op_contract_unit_tests = addQsTest(b, "op-contract-unit-test", op_contract_mod, filters);
     const run_op_contract_unit = b.addRunArtifact(op_contract_unit_tests);
@@ -3608,6 +3635,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "plugin_boundary", .module = core_tsan.plugin_boundary },
             .{ .name = "qslifecycle", .module = core_tsan.qslifecycle },
             .{ .name = "qsyaml", .module = core.qsyaml },
+            .{ .name = "quickplan", .module = core.quickplan },
         },
     });
     const qe_tsan_test_mod = b.createModule(.{

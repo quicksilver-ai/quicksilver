@@ -19,6 +19,7 @@
 const std = @import("std");
 const lifecycle = @import("qslifecycle");
 const quickcache = @import("quickcache");
+const quickplan = @import("quickplan");
 const restore_point = quickcache.restore_point;
 const radix_mod = quickcache.radix_cache;
 const slot_mod = @import("slot_pool.zig");
@@ -143,28 +144,22 @@ pub const SchedulerConfig = extern struct {
     /// Pinned C ABI version (populated by `qb_scheduler_config_default` and checked once in `c_abi.zig`).
     abi_version: u32 = 0,
 
-    /// Narrow `memory_budget_bytes` to the post-weight remaining budget (`#1028`):
-    /// `remaining = total_budget_bytes -| (weight_bytes +| fixed_scratch_bytes)`.
-    /// `total_budget_bytes == 0` is "no total budget" (`Open.memory_budget`) and changes nothing. Never widens.
+    /// Narrow `memory_budget_bytes` to what the weights and the scratch memory leave (`quickplan.budgetAfter`, `#1028`).
+    /// `total_budget_bytes` is `Open.memory_budget`, so 0 is "no total budget" and changes nothing. Never widens.
     pub fn withPostWeightBudget(
         self: SchedulerConfig,
         total_budget_bytes: u64,
         weight_bytes: u64,
         fixed_scratch_bytes: u64,
     ) SchedulerConfig {
-        if (total_budget_bytes == 0) return self;
-        const remaining = postWeightMemoryBudget(total_budget_bytes, weight_bytes, fixed_scratch_bytes);
+        const budget = quickplan.budgetFromOpen(total_budget_bytes);
         var next = self;
-        next.memory_budget_bytes = @min(self.memory_budget_bytes, remaining);
+        if (quickplan.budgetAfter(budget, weight_bytes, fixed_scratch_bytes)) |left| {
+            next.memory_budget_bytes = @min(self.memory_budget_bytes, left);
+        }
         return next;
     }
 };
-
-/// Single-owner post-weight KV/transient budget helper (`#1028`):
-/// `total_budget_bytes -| (weight_bytes +| fixed_scratch_bytes)`.
-pub fn postWeightMemoryBudget(total_budget_bytes: u64, weight_bytes: u64, fixed_scratch_bytes: u64) u64 {
-    return total_budget_bytes -| (weight_bytes +| fixed_scratch_bytes);
-}
 
 pub const SubmitRequest = struct {
     request_id: u64,

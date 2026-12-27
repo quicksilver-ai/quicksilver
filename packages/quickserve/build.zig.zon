@@ -16,6 +16,7 @@
         .qslifecycle = .{ .path = "../qslifecycle" },
         .quickdevice = .{ .path = "../quickdevice" },
         .quickpack = .{ .path = "../quickpack" },
+        .quickplan = .{ .path = "../quickplan" },
         .quickterm = .{ .path = "../quickterm" },
         .quicktok = .{ .path = "../quicktok" },
     },
