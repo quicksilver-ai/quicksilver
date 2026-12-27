@@ -263,6 +263,7 @@ test "op_contract (#1747): zeroed and mismatched tickets are refused at bind, la
     const stream: qs.Stream = .{ .vt = &vt, .raw = @ptrFromInt(0x2000) };
 
     const pso_a = try dev.compileKernel(.msl, "", "k1747_allowed", .precise);
+    const pso_a2 = try dev.compileKernel(.msl, "", "k1747_allowed_2", .precise);
     const pso_b = try dev.compileKernel(.msl, "", "k1747_other", .precise);
     var pso_fc = pso_a;
     var fc: qs.FnConstants = .{};
@@ -290,7 +291,7 @@ test "op_contract (#1747): zeroed and mismatched tickets are refused at bind, la
                 .in_place_with = null,
             },
         }),
-        .kernels = .init(.{ .r0 = &.{"k1747_allowed"} }),
+        .kernels = .init(.{ .r0 = &.{ "k1747_allowed", "k1747_allowed_2" } }),
         .dims = dimsFn,
     };
     const t0 = try qs.Tensor.initContiguous(@ptrFromInt(0x10000), 0, null, &.{4}, .float32);
@@ -307,30 +308,36 @@ test "op_contract (#1747): zeroed and mismatched tickets are refused at bind, la
 
     var cb = try qs.CommandBuffer.begin(stream, true);
     defer cb.release();
+    {
+        var enc = try cb.beginCompute();
+        defer enc.end();
+
+        // 1. Zeroed, zero-validated, and kernel-swapped tickets are refused at bind and specialized bind.
+        CountingMock.resetCounts();
+        try std.testing.expectError(Error.UnvalidatedDispatch, enc.bindPipeline(zero_ticket, pso_a));
+        try std.testing.expectError(Error.UnvalidatedDispatch, enc.bindPipeline(zero_validated_ticket, pso_a));
+        try std.testing.expectError(Error.UnvalidatedDispatch, enc.bindPipeline(swapped_ticket, pso_b));
+        try std.testing.expectError(Error.UnvalidatedDispatch, enc.bindPipeline(nulled_ticket, pso_b));
+        try std.testing.expectError(Error.UnvalidatedDispatch, enc.bindSpecializedPipeline(zero_ticket, pso_fc, &fc));
+        try std.testing.expectError(Error.UnvalidatedDispatch, enc.bindSpecializedPipeline(zero_validated_ticket, pso_fc, &fc));
+        try std.testing.expectError(Error.UnvalidatedDispatch, enc.bindSpecializedPipeline(swapped_ticket, pso_fc, &fc));
+        try std.testing.expectEqual(@as(usize, 0), CountingMock.set_kernel_calls);
+
+        // 2. Bind legitimately, then refuse zeroed / zero-validated / swapped tickets at launchThreadgroups and launchThreads.
+        try enc.bindPipeline(valid_ticket, pso_a);
+        try std.testing.expectEqual(@as(usize, 1), CountingMock.set_kernel_calls);
+        try std.testing.expectError(Error.UnvalidatedDispatch, enc.launchThreadgroups(zero_ticket, .{ 1, 1, 1 }, .{ 32, 1, 1 }));
+        try std.testing.expectError(Error.UnvalidatedDispatch, enc.launchThreadgroups(zero_validated_ticket, .{ 1, 1, 1 }, .{ 32, 1, 1 }));
+        try std.testing.expectError(Error.UnvalidatedDispatch, enc.launchThreadgroups(swapped_ticket, .{ 1, 1, 1 }, .{ 32, 1, 1 }));
+        try std.testing.expectError(Error.UnvalidatedDispatch, enc.launchThreads(zero_ticket, .{ 32, 1, 1 }, .{ 32, 1, 1 }));
+        try std.testing.expectError(Error.UnvalidatedDispatch, enc.launchThreads(zero_validated_ticket, .{ 32, 1, 1 }, .{ 32, 1, 1 }));
+        try std.testing.expectError(Error.UnvalidatedDispatch, enc.launchThreads(swapped_ticket, .{ 32, 1, 1 }, .{ 32, 1, 1 }));
+        try std.testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
+    }
+
+    // Fresh compute encoder so replay starts with no cached `last_pso_raw` from step 2.
     var enc = try cb.beginCompute();
     defer enc.end();
-
-    // 1. Zeroed, zero-validated, and kernel-swapped tickets are refused at bind and specialized bind.
-    CountingMock.resetCounts();
-    try std.testing.expectError(Error.UnvalidatedDispatch, enc.bindPipeline(zero_ticket, pso_a));
-    try std.testing.expectError(Error.UnvalidatedDispatch, enc.bindPipeline(zero_validated_ticket, pso_a));
-    try std.testing.expectError(Error.UnvalidatedDispatch, enc.bindPipeline(swapped_ticket, pso_b));
-    try std.testing.expectError(Error.UnvalidatedDispatch, enc.bindPipeline(nulled_ticket, pso_b));
-    try std.testing.expectError(Error.UnvalidatedDispatch, enc.bindSpecializedPipeline(zero_ticket, pso_fc, &fc));
-    try std.testing.expectError(Error.UnvalidatedDispatch, enc.bindSpecializedPipeline(zero_validated_ticket, pso_fc, &fc));
-    try std.testing.expectError(Error.UnvalidatedDispatch, enc.bindSpecializedPipeline(swapped_ticket, pso_fc, &fc));
-    try std.testing.expectEqual(@as(usize, 0), CountingMock.set_kernel_calls);
-
-    // 2. Bind legitimately, then refuse zeroed / zero-validated / swapped tickets at launchThreadgroups and launchThreads.
-    try enc.bindPipeline(valid_ticket, pso_a);
-    try std.testing.expectEqual(@as(usize, 1), CountingMock.set_kernel_calls);
-    try std.testing.expectError(Error.UnvalidatedDispatch, enc.launchThreadgroups(zero_ticket, .{ 1, 1, 1 }, .{ 32, 1, 1 }));
-    try std.testing.expectError(Error.UnvalidatedDispatch, enc.launchThreadgroups(zero_validated_ticket, .{ 1, 1, 1 }, .{ 32, 1, 1 }));
-    try std.testing.expectError(Error.UnvalidatedDispatch, enc.launchThreadgroups(swapped_ticket, .{ 1, 1, 1 }, .{ 32, 1, 1 }));
-    try std.testing.expectError(Error.UnvalidatedDispatch, enc.launchThreads(zero_ticket, .{ 32, 1, 1 }, .{ 32, 1, 1 }));
-    try std.testing.expectError(Error.UnvalidatedDispatch, enc.launchThreads(zero_validated_ticket, .{ 32, 1, 1 }, .{ 32, 1, 1 }));
-    try std.testing.expectError(Error.UnvalidatedDispatch, enc.launchThreads(swapped_ticket, .{ 32, 1, 1 }, .{ 32, 1, 1 }));
-    try std.testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
 
     // 3. CmdBuilder.finish refuses zeroed, swapped, and wrong-kernel tickets, and accepts valid tickets.
     var graph = qs.ReplayGraph.init(std.testing.allocator);
@@ -344,17 +351,30 @@ test "op_contract (#1747): zeroed and mismatched tickets are refused at bind, la
         try std.testing.expectError(Error.UnvalidatedDispatch, c_bad0.finish(valid_ticket, pso_b, .{ 1, 1, 1 }, .{ 32, 1, 1 }, true, false));
         try std.testing.expectEqual(@as(usize, 0), graph.cmdCount());
 
-        var c_ok = graph.beginCmd();
-        try c_ok.bindTensor(0, t0);
-        try c_ok.finish(valid_ticket, pso_a, .{ 1, 1, 1 }, .{ 32, 1, 1 }, true, false);
-        try std.testing.expectEqual(@as(usize, 1), graph.cmdCount());
+        var c_ok0 = graph.beginCmd();
+        try c_ok0.bindTensor(0, t0);
+        try c_ok0.finish(valid_ticket, pso_a, .{ 1, 1, 1 }, .{ 32, 1, 1 }, true, false);
+        var c_ok1 = graph.beginCmd();
+        try c_ok1.bindTensor(0, t0);
+        try c_ok1.finish(valid_ticket, pso_a2, .{ 1, 1, 1 }, .{ 32, 1, 1 }, true, false);
+        try std.testing.expectEqual(@as(usize, 2), graph.cmdCount());
     }
     CountingMock.resetCounts();
     BatchSpy.calls = 0;
     try graph.bakeReplayBatch();
     try std.testing.expect(graph.baked_valid);
     try graph.replay(&enc, &.{});
-    try std.testing.expectEqual(@as(usize, 1), BatchSpy.calls);
+    if (comptime !qs.verify_readonly.VERIFY_READONLY_INPUTS) {
+        try std.testing.expectEqual(@as(usize, 1), BatchSpy.calls);
+        try std.testing.expectEqual(@as(usize, 0), CountingMock.set_kernel_calls);
+        try std.testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
+    } else {
+        // Under `-Dverify-readonly-inputs=true`, `ReplayGraph.replay` skips `encReplayBatch`
+        // and executes every command through the per-command `bindPipeline` + `launch*` path.
+        try std.testing.expectEqual(@as(usize, 0), BatchSpy.calls);
+        try std.testing.expectEqual(@as(usize, 2), CountingMock.set_kernel_calls);
+        try std.testing.expectEqual(@as(usize, 2), CountingMock.dispatch_calls);
+    }
 
     // 4. Direct cmds.append with a zeroed or wrong-kernel ticket is refused at bakeReplayBatch AND replay.
     var manual = qs.ReplayGraph.init(std.testing.allocator);
@@ -378,17 +398,35 @@ test "op_contract (#1747): zeroed and mismatched tickets are refused at bind, la
     try std.testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
     try std.testing.expectEqual(@as(usize, 0), BatchSpy.calls);
 
-    // Tampering baked_cmds[0].pso after bakeReplayBatch is caught before encReplayBatch.
-    const saved_baked_pso = graph.baked_cmds.items[0].pso;
-    graph.baked_cmds.items[0].pso = pso_b.raw;
+    // Tampering baked_cmds[1].pso after bakeReplayBatch is caught before any batch or per-cmd dispatch.
+    CountingMock.resetCounts();
+    BatchSpy.calls = 0;
+    const saved_baked_pso = graph.baked_cmds.items[1].pso;
+    graph.baked_cmds.items[1].pso = pso_b.raw;
     try std.testing.expectError(Error.UnvalidatedDispatch, graph.replay(&enc, &.{}));
     try std.testing.expectEqual(@as(usize, 0), BatchSpy.calls);
-    graph.baked_cmds.items[0].pso = saved_baked_pso;
+    try std.testing.expectEqual(@as(usize, 0), CountingMock.set_kernel_calls);
+    try std.testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
+    graph.baked_cmds.items[1].pso = saved_baked_pso;
 
-    // Tampering a baked graph's cmd ticket after bakeReplayBatch is still caught before encReplayBatch.
-    graph.cmds.items[0].ticket = zero_ticket;
+    // Tampering a later cmd's ticket after bakeReplayBatch refuses the entire replay (zero dispatches,
+    // including cmd 0) on both the batch path and the `-Dverify-readonly-inputs=true` per-cmd path.
+    CountingMock.resetCounts();
+    BatchSpy.calls = 0;
+    const saved_ticket_1 = graph.cmds.items[1].ticket;
+    graph.cmds.items[1].ticket = zero_ticket;
     try std.testing.expectError(Error.UnvalidatedDispatch, graph.replay(&enc, &.{}));
     try std.testing.expectEqual(@as(usize, 0), BatchSpy.calls);
+    try std.testing.expectEqual(@as(usize, 0), CountingMock.set_kernel_calls);
+    try std.testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
+    graph.cmds.items[1].ticket = saved_ticket_1;
+
+    CountingMock.resetCounts();
+    BatchSpy.calls = 0;
+    graph.cmds.items[0].ticket = swapped_ticket;
+    try std.testing.expectError(Error.UnvalidatedDispatch, graph.replay(&enc, &.{}));
+    try std.testing.expectEqual(@as(usize, 0), BatchSpy.calls);
+    try std.testing.expectEqual(@as(usize, 0), CountingMock.set_kernel_calls);
     try std.testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
 }
 
