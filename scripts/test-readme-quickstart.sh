@@ -80,7 +80,9 @@ project[interactive[0]] = re.sub(r"^#\s*", "", project[headless[0]])
 del project[headless[0]]
 
 script = out / "quickstart.sh"
-script.write_text("set -euxo pipefail\n" + "\n".join(build + project) + "\n")
+# The README names the toolchain check in its text, not in a block, so it runs first here.
+toolchain_check = "bash scripts/ci/fetch-pinned.sh --verify metal-toolchain"
+script.write_text("set -euxo pipefail\n" + "\n".join([toolchain_check, *build, *project]) + "\n")
 
 home = out / "home"
 home.mkdir()
@@ -89,16 +91,16 @@ env = {k: v for k, v in os.environ.items()
 env.update(HOME=str(home), ZIG_GLOBAL_CACHE_DIR=str(out / "zig-cache"), LC_ALL="C",
            GIT_TERMINAL_PROMPT="0", GIT_CONFIG_NOSYSTEM="1", QPK_NO_MODIFY_PATH="1")
 
-# The README names this check in its text, not in a block.
-subprocess.run(["bash", "scripts/ci/fetch-pinned.sh", "--verify", "metal-toolchain"], cwd=src, env=env,
-               check=True, stdin=subprocess.DEVNULL)
-
 def kill_group(proc):
     try:
         os.killpg(proc.pid, signal.SIGKILL)
     except ProcessLookupError:
         pass
 
+def stop_on_term(signum, frame):
+    raise SystemExit(f"test-readme-quickstart: stopped by signal {signum}")
+
+signal.signal(signal.SIGTERM, stop_on_term)
 with transcript.open("w", buffering=1) as log:
     proc = subprocess.Popen(["bash", str(script)], cwd=src, env=env, stdin=subprocess.DEVNULL,
                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
@@ -106,12 +108,15 @@ with transcript.open("w", buffering=1) as log:
     watchdog = threading.Timer(RUN_LIMIT_S, kill_group, (proc,))
     watchdog.start()
     started = time.monotonic()
-    for line in proc.stdout:
-        sys.stdout.write(line)
-        sys.stdout.flush()
-        log.write(f"{time.monotonic() - started:8.1f}s {line}")
-    rc = proc.wait()
-    watchdog.cancel()
+    try:
+        for line in proc.stdout:
+            sys.stdout.write(line)
+            sys.stdout.flush()
+            log.write(f"{time.monotonic() - started:8.1f}s {line}")
+        rc = proc.wait()
+    finally:
+        watchdog.cancel()
+        kill_group(proc)
 if rc != 0:
     fail(f"a quickstart step exited {rc}; the step is the last '+' line in {transcript}")
 
