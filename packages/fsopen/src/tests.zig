@@ -1104,7 +1104,12 @@ test "fsopen (#1877): removeTreeViaStagingAt removes only the expected entry and
     const a = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const parent = tmp.dir.handle;
+    const root = try tmpRoot(a, &tmp);
+    defer a.free(root);
+    // Not `tmp.dir`: on Linux it is opened as a path only, and fsync refuses that.
+    var parent_dir = try fsopen.openDir(a, fsopen.CWD, root, .{ .source = .typed, .max_bytes = 0 });
+    defer parent_dir.close();
+    const parent = parent_dir.fd;
     var staging = try fsopen.createAndOpenDirAt(a, parent, "staging", 0o700);
     defer staging.close();
 

@@ -2653,7 +2653,8 @@ pub fn removeTreeViaStagingAt(
     };
     if (!try matchesRemoveExpect(tmp_dir.fd, "entry", expect)) {
         // Another process replaced the entry between the check and the move: put its entry back. If
-        // there is a third one by now, somebody may still read this one, so it is not deleted here.
+        // that fails or there is a third one by now, it stays in staging: somebody may still read it.
+        leave_in_staging = true;
         leave_in_staging = try renameExclusiveAtZ(tmp_dir.fd, "entry", parent_fd, name_z) == .already_exists;
         return false;
     }
