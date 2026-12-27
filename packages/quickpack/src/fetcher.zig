@@ -9653,6 +9653,15 @@ pub fn installTransactional(
         working_lock.pruneUnvisited();
     } else if (options.remove_root == null and !is_weight_remove) {
         _ = try pruneStore(a, io, &working_lock, m.name, &.{}, stage);
+        // The stage is a copy of the installed store. An entry that has another kind now leaves
+        // its old folder there.
+        if (prior_sec_opt) |ps| for (ps.entries.items) |*was| {
+            const now = working_lock.findEntry(was.name) orelse continue;
+            if (now.kind == was.kind) continue;
+            var dir = try fsopen.openDir(a, fsopen.CWD, try store.kindPath(a, stage, was.kind), .{ .source = .project, .max_bytes = 0 });
+            defer dir.close();
+            _ = try fsopen.removeTreeAt(a, dir.fd, was.name);
+        };
     }
 
     if (options.request) |request| {

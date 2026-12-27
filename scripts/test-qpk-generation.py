@@ -259,6 +259,19 @@ def remove_after_other_target(p: Project) -> None:
     assert not p.file("a", "marker").exists(), "remove c used a build without a permit"
 
 
+def add_with_another_kind(p: Project) -> None:
+    p.depend("a")
+    pkg = p.package("x")
+    p.ok("install")
+    p.ok("add", f"path:{pkg}", "--name", "x")
+    manifest = pkg / "quickpack.yaml"
+    manifest.write_text(manifest.read_text() + "  kind: model\n")
+    p.ok("add", f"path:{pkg}", "--name", "x")
+    store = p.dir / ".quickpack"
+    assert (store / "models/x/data").exists() and not (store / "libs/x").exists(), "the old folder of x is still there"
+    p.ok("verify")
+
+
 def lock_with_changed_build(p: Project) -> None:
     p.depend("a", BUILD)
     p.install_built("a")
@@ -304,6 +317,7 @@ CASES = (
     names_do_not_share_builds,
     remove_beside_unbuilt,
     remove_after_other_target,
+    add_with_another_kind,
     verify_after_changed_build,
     install_after_changed_build,
     path_change_keeps_builds_valid,
