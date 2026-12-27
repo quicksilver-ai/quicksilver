@@ -646,6 +646,7 @@ def activate():
             raise
 
 def write_owned_env_file(path, text, mode=0o644):
+    # Returns 'updated', 'unchanged', 'nonregular', or a skip_status().
     if os.path.islink(path):
         return 'nonregular'
     if os.path.lexists(path):
@@ -669,13 +670,13 @@ def write_owned_env_file(path, text, mode=0o644):
         os.replace(tmp, path)
         fsync_path(path.parent, is_dir=True)
         return 'updated'
-    except OSError:
+    except OSError as exc:
         if os.path.lexists(tmp):
             try:
                 os.unlink(tmp)
             except OSError:
                 pass
-        return 'readonly'
+        return skip_status(exc)
     except BaseException:
         if os.path.lexists(tmp):
             try:
@@ -738,37 +739,21 @@ def write_env_files():
         f'    set -gx PATH {fish_q} $PATH\n'
         'end\n'
     )
+    # Note texts here and in configure_shell_path match bin_links.zig word for word.
     notes = []
-    posix_path = dest/'qpk-env'
-    posix_st = write_owned_env_file(posix_path, posix_env, 0o644)
-    if posix_st in ('updated', 'unchanged'):
-        posix_ok = True
-    elif posix_st == 'nonregular':
-        posix_ok = False
-        notes.append(
-            f'Note: refused to overwrite non-regular file {posix_path}; add manually: {posix_manual_cmd}'
-        )
-    else:
-        posix_ok = False
-        notes.append(
-            f'Note: skipped writing {posix_path} (not writable); add manually: {posix_manual_cmd}'
-        )
-
-    fish_path = dest/'qpk-env.fish'
-    fish_st = write_owned_env_file(fish_path, fish_env, 0o644)
-    if fish_st in ('updated', 'unchanged'):
-        fish_ok = True
-    elif fish_st == 'nonregular':
-        fish_ok = False
-        notes.append(
-            f'Note: refused to overwrite non-regular file {fish_path}; add manually: {fish_manual_cmd}'
-        )
-    else:
-        fish_ok = False
-        notes.append(
-            f'Note: skipped writing {fish_path} (not writable); add manually: {fish_manual_cmd}'
-        )
-    return posix_ok, fish_ok, notes
+    oks = []
+    for path, text, manual_cmd in (
+        (dest/'qpk-env', posix_env, posix_manual_cmd),
+        (dest/'qpk-env.fish', fish_env, fish_manual_cmd),
+    ):
+        status = write_owned_env_file(path, text, 0o644)
+        oks.append(status in ('updated', 'unchanged'))
+        if status == 'nonregular':
+            notes.append(f'qpk: note: refused to overwrite non-regular file {path}; add manually: {manual_cmd}')
+        elif status in ('readonly', 'no_space'):
+            reason = 'read-only' if status == 'readonly' else 'no space left on device'
+            notes.append(f'qpk: note: skipped writing {path} ({reason}); add manually: {manual_cmd}')
+    return oks[0], oks[1], notes
 
 def dest_in_path():
     raw_path = os.environ.get('PATH', '')
@@ -791,6 +776,9 @@ def shell_source_commands():
         posix_cmd = f'. "{sh_double_quote_inner(str(dest / "qpk-env"))}"'
         fish_cmd = f'source {fish_single_quote(str(dest / "qpk-env.fish"))}'
     return posix_cmd, fish_cmd
+
+def skip_status(exc):
+    return 'no_space' if exc.errno in (errno.ENOSPC, errno.EDQUOT) else 'readonly'
 
 def ensure_line_in_rc(rc_path, line):
     if parse_abs_env_dir(str(rc_path)) is None:
@@ -826,12 +814,12 @@ def ensure_line_in_rc(rc_path, line):
                 out.flush()
                 sync_fd(out.fileno())
             return 'updated', target
-        except OSError:
-            return 'readonly', rc_path
+        except OSError as exc:
+            return skip_status(exc), rc_path
     try:
         target.parent.mkdir(parents=True, exist_ok=True)
-    except OSError:
-        return 'readonly', rc_path
+    except OSError as exc:
+        return skip_status(exc), rc_path
     if not os.access(target.parent, os.W_OK):
         return 'readonly', rc_path
     try:
@@ -841,8 +829,8 @@ def ensure_line_in_rc(rc_path, line):
             sync_fd(out.fileno())
         fsync_path(target.parent, is_dir=True)
         return 'updated', target
-    except OSError:
-        return 'readonly', rc_path
+    except OSError as exc:
+        return skip_status(exc), rc_path
 
 def configure_shell_path(posix_env_ok=True, fish_env_ok=True):
     posix_cmd, fish_cmd = shell_source_commands()
@@ -863,7 +851,7 @@ def configure_shell_path(posix_env_ok=True, fish_env_ok=True):
     home = parse_abs_env_dir(raw_home)
     if home is None:
         notes.append(
-            f"Note: skipped shell profile update because HOME is not an absolute path ('{raw_home or ''}'); add manually: {active_cmd}"
+            f"qpk: note: skipped shell profile update because HOME is not an absolute path ('{raw_home or ''}'); add manually: {active_cmd}"
         )
         return already_in_path, active_cmd, updated, notes
     if shell_name == 'zsh':
@@ -872,7 +860,7 @@ def configure_shell_path(posix_env_ok=True, fish_env_ok=True):
             zdotdir = parse_abs_env_dir(raw_zdotdir)
             if zdotdir is None:
                 notes.append(
-                    f"Note: skipped shell profile update because ZDOTDIR is not an absolute path ('{raw_zdotdir}'); add manually: {posix_cmd}"
+                    f"qpk: note: skipped shell profile update because ZDOTDIR is not an absolute path ('{raw_zdotdir}'); add manually: {posix_cmd}"
                 )
                 targets = []
             else:
@@ -891,7 +879,7 @@ def configure_shell_path(posix_env_ok=True, fish_env_ok=True):
             xdg_cfg = parse_abs_env_dir(raw_xdg)
             if xdg_cfg is None:
                 notes.append(
-                    f"Note: skipped shell profile update because XDG_CONFIG_HOME is not an absolute path ('{raw_xdg}'); add manually: {fish_cmd}"
+                    f"qpk: note: skipped shell profile update because XDG_CONFIG_HOME is not an absolute path ('{raw_xdg}'); add manually: {fish_cmd}"
                 )
                 targets = []
             else:
@@ -905,7 +893,9 @@ def configure_shell_path(posix_env_ok=True, fish_env_ok=True):
         if status == 'updated':
             updated.append(actual_path)
         elif status == 'readonly':
-            notes.append(f'Note: skipped read-only shell profile {rc_path}; add manually: {cmd}')
+            notes.append(f'qpk: note: skipped read-only shell profile {rc_path}; add manually: {cmd}')
+        elif status == 'no_space':
+            notes.append(f'qpk: note: skipped shell profile {rc_path} (no space left on device); add manually: {cmd}')
     return already_in_path, active_cmd, updated, notes
 
 def check_homebrew_conflict():
@@ -1050,9 +1040,9 @@ except Exception as exc:
     active_cmd = fish_manual_cmd if shell_name == 'fish' else posix_manual_cmd
     updated_files = []
     env_notes = []
-    profile_notes = [f'Note: skipped shell PATH setup ({exc}); add manually: {active_cmd}']
-if updated_files:
-    print('Updated shell profile: ' + ', '.join(str(p) for p in updated_files))
+    profile_notes = [f'qpk: note: skipped shell PATH setup ({exc}); add manually: {active_cmd}']
+for path in updated_files:
+    print(f'qpk: updated shell profile: {path}')
 for note in env_notes + profile_notes:
     print(note)
 if not already_in_path:

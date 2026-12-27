@@ -687,25 +687,22 @@ fn ensureOptionalEnvFile(
     return unwrapOptionalRc(ensureOptionalEnvFileImpl(a, dir_fd, dir_path, file_name, contents));
 }
 
-fn ensureBashExtraRcFilesImpl(a: Allocator, home: []const u8, posix_cmd: []const u8) RcError!RcUpdateStatus {
-    const extra_bash = [_][]const u8{ ".bash_profile", ".bash_login", ".bashrc" };
-    const hdir_opt = fsopen.openDirOptional(a, fsopen.CWD, home, .{
+/// Adds `line` to `file_name` in `home` only when that file exists.
+fn ensureLineInExistingRcFileImpl(
+    a: Allocator,
+    home: []const u8,
+    file_name: []const u8,
+    line: []const u8,
+    actual_path_out: ?*?[]u8,
+) RcError!RcUpdateStatus {
+    var hdir = (fsopen.openDirOptional(a, fsopen.CWD, home, .{
         .source = .typed,
         .max_bytes = 0,
-    }) catch |err| return mapRcFsErr(err, home);
-    if (hdir_opt) |hd_val| {
-        var hdir = hd_val;
-        defer hdir.close();
-        for (extra_bash) |bname| {
-            const exists = fsopen.statAnyOptional(a, hdir.fd, bname, .{ .source = .entry, .max_bytes = 0 }) catch |err| return mapRcFsErr(err, home);
-            if (exists == null) continue;
-            var actual_path: ?[]u8 = null;
-            defer if (actual_path) |ap| a.free(ap);
-            const bst = try ensureLineInRcFile(a, home, bname, posix_cmd, &actual_path);
-            reportRcStatus(home, bname, actual_path, bst, posix_cmd);
-        }
-    }
-    return .unchanged;
+    }) catch |err| return mapRcFsErr(err, home)) orelse return .unchanged;
+    defer hdir.close();
+    const st = fsopen.statAnyOptional(a, hdir.fd, file_name, .{ .source = .entry, .max_bytes = 0 }) catch |err| return mapRcFsErr(err, home);
+    if (st == null) return .unchanged;
+    return ensureLineInRcFileImpl(a, home, file_name, line, actual_path_out);
 }
 
 fn reportRcStatus(dir_prefix: []const u8, file_name: []const u8, actual_path: ?[]const u8, st: RcUpdateStatus, manual_cmd: []const u8) void {
@@ -982,7 +979,12 @@ pub fn ensureBinDirOnPath(
                 defer if (actual_path) |ap| a.free(ap);
                 const st_prof = try ensureLineInRcFile(a, home, ".profile", posix_cmd, &actual_path);
                 reportRcStatus(home, ".profile", actual_path, st_prof, posix_cmd);
-                _ = try unwrapOptionalRc(ensureBashExtraRcFilesImpl(a, home, posix_cmd));
+                for ([_][]const u8{ ".bash_profile", ".bash_login", ".bashrc" }) |bname| {
+                    var extra_path: ?[]u8 = null;
+                    defer if (extra_path) |ep| a.free(ep);
+                    const st_extra = try unwrapOptionalRc(ensureLineInExistingRcFileImpl(a, home, bname, posix_cmd, &extra_path));
+                    reportRcStatus(home, bname, extra_path, st_extra, posix_cmd);
+                }
             } else if (active_is_fish) {
                 const xdg_base = home_env.xdg_config_home orelse blk_xdg: {
                     break :blk_xdg try std.fmt.allocPrint(a, "{s}/.config", .{std.mem.trimEnd(u8, home, "/")});
@@ -1858,16 +1860,17 @@ test "error-path: ensureOptionalEnvFile, unwrapOptionalRc" {
         try std.testing.expectEqual(RcUpdateStatus.readonly, try ensureOptionalEnvFile(a, ro.fd, tmp_abs, "qpk-env", "x\n"));
     }
 
-    // OOM coverage across ensureOptionalEnvFile, ensureOptionalEnvFileImpl, ensureBashExtraRcFilesImpl, unwrapOptionalRc.
+    // OOM coverage across ensureOptionalEnvFile, ensureOptionalEnvFileImpl, ensureLineInExistingRcFileImpl, unwrapOptionalRc.
     try std.testing.expectEqual(RcUpdateStatus.readonly, try unwrapOptionalRc(error.ReadOnlyRc));
     try std.testing.expectEqual(RcUpdateStatus.no_space, try unwrapOptionalRc(error.NoSpaceRc));
     try std.testing.expectError(error.IoFailed, unwrapOptionalRc(error.IoFailed));
-    _ = try unwrapOptionalRc(ensureBashExtraRcFilesImpl(a, tmp_abs, ". \"$HOME/.local/bin/qpk-env\""));
+    try std.testing.expectEqual(RcUpdateStatus.unchanged, try unwrapOptionalRc(ensureLineInExistingRcFileImpl(a, tmp_abs, ".bashrc", "x", null)));
+    try std.testing.expect(!try fsopen.existsNoFollowAt(a, d.fd, ".bashrc"));
     const runs = try qsgate.run(struct {
         fn body(alloc: Allocator, fd: fsopen.Fd, p: []const u8) !void {
             _ = try ensureOptionalEnvFile(alloc, fd, p, "qpk-env", "x\n");
             _ = try ensureOptionalEnvFile(alloc, fd, p, "qpk-env2", "y\n");
-            _ = try unwrapOptionalRc(ensureBashExtraRcFilesImpl(alloc, p, ". \"$HOME/.local/bin/qpk-env\""));
+            _ = try unwrapOptionalRc(ensureLineInExistingRcFileImpl(alloc, p, "qpk-env", "x", null));
         }
     }.body, .{ d.fd, tmp_abs });
     try std.testing.expect(runs >= 1);
@@ -1897,16 +1900,17 @@ test "error-path: ensureOptionalEnvFileImpl" {
     try std.testing.expect(runs >= 1);
 }
 
-test "error-path: ensureBashExtraRcFilesImpl" {
+test "error-path: ensureLineInExistingRcFileImpl" {
     const a = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const tmp_abs = try tmp.dir.realPathFileAlloc(io, ".", a);
     defer a.free(tmp_abs);
+    try std.testing.expectEqual(RcUpdateStatus.updated, try ensureLineInRcFile(a, tmp_abs, ".bashrc", "x", null));
     const runs = try qsgate.run(struct {
         fn body(alloc: Allocator, p: []const u8) !void {
-            _ = try ensureBashExtraRcFilesImpl(alloc, p, ". \"$HOME/.local/bin/env\"");
+            try std.testing.expectEqual(RcUpdateStatus.unchanged, try ensureLineInExistingRcFileImpl(alloc, p, ".bashrc", "x", null));
         }
     }.body, .{tmp_abs});
     try std.testing.expect(runs >= 1);
