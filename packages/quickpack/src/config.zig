@@ -11,16 +11,17 @@
 //! - `publish.sign`: `true` | `false` (default `false`)
 
 const std = @import("std");
-const fsopen = @import("fsopen");
 const qsgate = @import("qsgate");
 const qsyaml = @import("qsyaml");
 const home_env_mod = @import("home_env.zig");
 const tools = @import("tools.zig");
+const user_file = @import("user_file.zig");
 
 const Allocator = std.mem.Allocator;
 
 pub const CONFIG_FILE_NAME: []const u8 = "config.yaml";
 pub const LOCAL_CONFIG_FILE_NAME: []const u8 = "qpk-config.yaml";
+const MAX_CONFIG_BYTES = 64 * 1024;
 
 pub const Error = error{
     OutOfMemory,
@@ -210,45 +211,9 @@ pub fn serializeConfigYamlAlloc(a: Allocator, data: *const ConfigData) Allocator
 }
 
 pub fn loadConfigFile(a: Allocator, abs_path: []const u8) Error!ConfigData {
-    const parent = std.fs.path.dirname(abs_path) orelse ".";
-    const base = std.fs.path.basename(abs_path);
-    var pdir = (fsopen.openDirOptional(a, fsopen.CWD, parent, .{
-        .source = .home_config,
-        .max_bytes = 0,
-    }) catch |err| switch (err) {
-        fsopen.Error.OutOfMemory => return error.OutOfMemory,
-        else => return error.IoFailed,
-    }) orelse return .{};
-    defer pdir.close();
-    const raw_opt = fsopen.readOptional(a, pdir.fd, base, .{
-        .source = .project,
-        .max_bytes = 64 * 1024,
-    }) catch |err| switch (err) {
-        fsopen.Error.OutOfMemory => return error.OutOfMemory,
-        else => return error.IoFailed,
-    };
-    const raw = raw_opt orelse return .{};
+    const raw = (try user_file.readAlloc(a, std.fs.path.dirname(abs_path) orelse ".", std.fs.path.basename(abs_path), MAX_CONFIG_BYTES)) orelse return .{};
     defer a.free(raw);
     return try parseConfigYaml(a, raw);
-}
-
-pub fn saveConfigFile(a: Allocator, abs_path: []const u8, data: *const ConfigData) Error!void {
-    const parent = std.fs.path.dirname(abs_path) orelse ".";
-    const base = std.fs.path.basename(abs_path);
-    var pdir = fsopen.ensureDirLeafNoFollow(a, parent) catch |err| switch (err) {
-        fsopen.Error.OutOfMemory => return error.OutOfMemory,
-        else => return error.IoFailed,
-    };
-    defer pdir.close();
-    const yaml = try serializeConfigYamlAlloc(a, data);
-    defer a.free(yaml);
-    fsopen.replaceFile(a, pdir.fd, base, yaml, .{
-        .source = .project,
-        .max_bytes = 0,
-    }) catch |err| switch (err) {
-        fsopen.Error.OutOfMemory => return error.OutOfMemory,
-        else => return error.IoFailed,
-    };
 }
 
 pub fn resolveTargetPathAlloc(
@@ -276,25 +241,31 @@ pub fn setKey(
     tool_env: tools.EnvLookup,
 ) Error!void {
     const key = ConfigKey.parse(key_name) orelse return error.UnknownConfigKey;
+    const text = std.mem.trim(u8, raw_value, " \t\r\n");
+    switch (key) {
+        .publish_signing_key => if (text.len == 0 or std.mem.indexOfAny(u8, text, "\r\n") != null) return error.InvalidConfigValue,
+        .publish_sign => if (parseBoolValue(text) == null) return error.InvalidConfigValue,
+    }
     const path = try resolveTargetPathAlloc(a, io, home_env, repo_dir, scope, tool_env);
     defer a.free(path);
-    var data = try loadConfigFile(a, path);
+    var update = try user_file.Update.begin(a, std.fs.path.dirname(path) orelse ".", std.fs.path.basename(path));
+    defer update.end();
+    const raw = try update.read(a, MAX_CONFIG_BYTES);
+    defer if (raw) |r| a.free(r);
+    var data = try parseConfigYaml(a, raw orelse "");
     defer data.deinit(a);
 
     switch (key) {
         .publish_signing_key => {
-            const tv = std.mem.trim(u8, raw_value, " \t\r\n");
-            if (tv.len == 0 or std.mem.indexOfAny(u8, tv, "\r\n") != null) return error.InvalidConfigValue;
-            const dup = try a.dupe(u8, tv);
+            const dup = try a.dupe(u8, text);
             if (data.signing_key) |old| a.free(old);
             data.signing_key = dup;
         },
-        .publish_sign => {
-            const bv = parseBoolValue(raw_value) orelse return error.InvalidConfigValue;
-            data.sign = bv;
-        },
+        .publish_sign => data.sign = parseBoolValue(text).?,
     }
-    try saveConfigFile(a, path, &data);
+    const yaml = try serializeConfigYamlAlloc(a, &data);
+    defer a.free(yaml);
+    try update.write(a, yaml);
 }
 
 pub fn unsetKey(
@@ -309,7 +280,11 @@ pub fn unsetKey(
     const key = ConfigKey.parse(key_name) orelse return error.UnknownConfigKey;
     const path = try resolveTargetPathAlloc(a, io, home_env, repo_dir, scope, tool_env);
     defer a.free(path);
-    var data = try loadConfigFile(a, path);
+    var update = try user_file.Update.begin(a, std.fs.path.dirname(path) orelse ".", std.fs.path.basename(path));
+    defer update.end();
+    const raw = try update.read(a, MAX_CONFIG_BYTES);
+    defer if (raw) |r| a.free(r);
+    var data = try parseConfigYaml(a, raw orelse "");
     defer data.deinit(a);
 
     var changed = false;
@@ -329,7 +304,9 @@ pub fn unsetKey(
         },
     }
     if (changed) {
-        try saveConfigFile(a, path, &data);
+        const yaml = try serializeConfigYamlAlloc(a, &data);
+        defer a.free(yaml);
+        try update.write(a, yaml);
     }
     return changed;
 }
@@ -387,7 +364,7 @@ pub fn resolveEffectivePublishConfig(
     return eff;
 }
 
-test "error-path: expandTildeAlloc, globalConfigPathAlloc, localConfigPathOptionalAlloc, parseConfigYaml, loadConfigFile, saveConfigFile, resolveTargetPathAlloc, setKey, unsetKey, resolveEffectivePublishConfig" {
+test "error-path: expandTildeAlloc, globalConfigPathAlloc, localConfigPathOptionalAlloc, parseConfigYaml, loadConfigFile, resolveTargetPathAlloc, setKey, unsetKey, resolveEffectivePublishConfig" {
     const a = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -461,7 +438,6 @@ test "error-path: expandTildeAlloc, globalConfigPathAlloc, localConfigPathOption
             defer d.deinit(alloc);
             var d2 = try loadConfigFile(alloc, gp);
             defer d2.deinit(alloc);
-            try saveConfigFile(alloc, gp, &d);
             const tp = try resolveTargetPathAlloc(alloc, io_arg, he, rdir, .global, .{ .path_override = "/nonexistent" });
             alloc.free(tp);
             try setKey(alloc, io_arg, he, rdir, .global, "publish.sign", "true", .{ .path_override = "/nonexistent" });
@@ -471,4 +447,57 @@ test "error-path: expandTildeAlloc, globalConfigPathAlloc, localConfigPathOption
         }
     }.body, .{ io, home_env, gpath, repo_dir });
     try std.testing.expect(runs >= 4);
+}
+
+test "qpk config set and unset wait for a command that changes the same file" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer a.free(home);
+    const home_env: home_env_mod.HomeEnv = .{ .home = home };
+    const path = try globalConfigPathAlloc(a, home_env);
+    defer a.free(path);
+
+    const Other = struct {
+        he: home_env_mod.HomeEnv,
+        io: std.Io,
+        value: ?[]const u8,
+        done: std.atomic.Value(bool) = .init(false),
+        failed: bool = false,
+
+        fn run(self: *@This()) void {
+            defer self.done.store(true, .release);
+            const wa = std.heap.page_allocator;
+            if (self.value) |v| {
+                setKey(wa, self.io, self.he, ".", .global, "publish.sign", v, .{}) catch {
+                    self.failed = true;
+                };
+            } else {
+                _ = unsetKey(wa, self.io, self.he, ".", .global, "publish.sign", .{}) catch {
+                    self.failed = true;
+                };
+            }
+        }
+    };
+    for ([_]?[]const u8{ "true", null }) |value| {
+        var update = try user_file.Update.begin(a, std.fs.path.dirname(path).?, CONFIG_FILE_NAME);
+        var other: Other = .{ .he = home_env, .io = io, .value = value };
+        const thread = std.Thread.spawn(.{}, Other.run, .{&other}) catch |err| {
+            update.end();
+            return err;
+        };
+        std.Io.sleep(io, .fromMilliseconds(100), .awake) catch {};
+        const waited = !other.done.load(.acquire);
+        const written = update.write(a, if (value == null) "publish:\n  signing_key: \"/k\"\n  sign: true\n" else "publish:\n  signing_key: \"/k\"\n");
+        update.end();
+        thread.join();
+        try written;
+        try std.testing.expect(waited and !other.failed);
+        var data = try loadConfigFile(a, path);
+        defer data.deinit(a);
+        try std.testing.expectEqualStrings("/k", data.signing_key.?);
+        try std.testing.expectEqual(@as(?bool, if (value == null) null else true), data.sign);
+    }
 }
