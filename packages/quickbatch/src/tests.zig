@@ -1906,6 +1906,51 @@ test "quickbatch.scheduler: a request that can never fit is refused, also with a
     try std.testing.expectEqual(@as(u64, 3), plan.items[0].request_id);
 }
 
+test "quickbatch.scheduler: pages that a running step still uses are not free" {
+    const a = std.testing.allocator;
+    var ledger = try qc.Ledger.init(a, .{ .max_slots = 4, .num_pages = 8, .page_size = 4, .bytes_per_page = 1024, .state_kinds = .attention_only });
+    defer ledger.deinit();
+    try ledger.bindQueue(42);
+    var sched = try qb.Scheduler.initWithLedger(a, .{
+        .max_batch_size = 4,
+        .total_kv_pages = 8,
+        .page_size = 4,
+        .bytes_per_page = 1024,
+        .state_kinds = .attention_only,
+    }, &ledger);
+    defer sched.deinit();
+    var prompt: [24]i32 = undefined;
+    for (&prompt, 1..) |*t, i| t.* = @intCast(i);
+
+    // Request 1 is cancelled while the step for its 6 prompt pages runs.
+    try sched.submit(.{ .request_id = 1, .prompt_tokens = &prompt, .max_new_tokens = 4 });
+    const seq1 = try sched.slot_pool.seqHandle((try sched.planNextStep()).items[0].slot_handle);
+    const running = try ledger.bind(42, &.{.{ .seq = seq1, .append = 24, .tokens = &prompt }}, .{});
+    try std.testing.expect(try sched.cancel(1));
+    try std.testing.expectEqual(@as(u64, 2 * 1024), sched.availableMemoryBytes());
+
+    // Request 2 needs 3 pages. It waits, although no request is active, and runs when the step is done.
+    try sched.submit(.{ .request_id = 2, .prompt_tokens = prompt[0..8], .max_new_tokens = 4 });
+    _ = try sched.planNextStep();
+    try std.testing.expect(sched.slotForRequest(2) == null);
+    try ledger.complete(running, .ok);
+    try std.testing.expectEqual(@as(u64, 8 * 1024), sched.availableMemoryBytes());
+    const sh2 = (try sched.planNextStep()).items[0].slot_handle;
+    const seq2 = try sched.slot_pool.seqHandle(sh2);
+
+    // Its 2 prompt pages are cached. A step still reads them when they are evicted.
+    try ledger.complete(try ledger.bind(42, &.{.{ .seq = seq2, .append = 8, .tokens = prompt[0..8] }}, .{}), .ok);
+    try sched.commitPrefill(sh2, 8, 0);
+    const reading = try ledger.bind(42, &.{.{ .seq = seq2, .append = 0 }}, .{});
+    try std.testing.expect(try sched.cancel(2));
+    const evicted = try sched.evictFromCache(std.math.maxInt(u64));
+    try std.testing.expectEqual(@as(u64, 0), evicted.freed_bytes);
+    try std.testing.expectEqual(@as(u32, 0), sched.stats().cached_pages);
+    try std.testing.expectEqual(@as(u64, 6 * 1024), sched.availableMemoryBytes());
+    try ledger.complete(reading, .ok);
+    try std.testing.expectEqual(@as(u64, 8 * 1024), sched.availableMemoryBytes());
+}
+
 /// Plans one step and commits all of it. Returns false if there is nothing to do.
 fn runOneStep(sched: *qb.Scheduler) !bool {
     const plan = try sched.planNextStep();

@@ -377,10 +377,13 @@ pub const Scheduler = struct {
         return @min(self.cfg.memory_budget_bytes, @as(u64, self.cfg.total_kv_pages) *| self.cfg.bytes_per_page);
     }
 
+    /// The budget minus the live reservations, the cached pages and the pages that the ledger still drains: a step
+    /// that runs uses those, although their request was cancelled or they were evicted from the cache.
+    /// `transient_extra_bytes` of a cancelled request count as free at once, also while its step still runs.
     pub fn availableMemoryBytes(self: *const Scheduler) u64 {
-        const budget = self.effectiveMemoryBudget();
-        const used = self.live_reserved_bytes +| self.radix_cache.evictableBytes();
-        return budget -| used;
+        const draining = @as(u64, self.ledger.stats().draining_pages) *| self.cfg.bytes_per_page;
+        const used = self.live_reserved_bytes +| self.radix_cache.evictableBytes() +| draining;
+        return self.effectiveMemoryBudget() -| used;
     }
 
     /// The part of `prompt_tokens` that may come from the cache. Every prefix lookup of the scheduler uses it, so that
@@ -455,20 +458,22 @@ pub const Scheduler = struct {
 
     /// Evict at least `want_bytes` from `radix_cache` and release radix refs in `self.ledger`
     /// (`#409` B11; pages still pinned by an in-flight lease transition cleanly to `.draining`).
+    /// The result counts only the pages that are free now, so it can be less than `want_bytes`.
     pub fn evictFromCache(self: *Scheduler, want_bytes: u64) Error!radix_mod.TrimResult {
         self.ledger.checkOwnerThread() catch return Error.WrongThread;
         var total: radix_mod.TrimResult = .{};
-        if (want_bytes == 0) return total;
 
         var buf: [256]u32 = undefined;
-        while (total.freed_bytes < want_bytes) {
-            const rem = want_bytes - total.freed_bytes;
-            const res = self.radix_cache.trimCollect(rem, &buf);
+        var evicted_bytes: u64 = 0;
+        while (evicted_bytes < want_bytes) {
+            const res = self.radix_cache.trimCollect(want_bytes - evicted_bytes, &buf);
             if (res.freed_pages == 0) break;
+            evicted_bytes += res.freed_bytes;
             var released_pages: u32 = 0;
             for (buf[0..res.freed_pages]) |pid| {
                 self.ledger.releaseRadixPage(pid) catch continue;
-                released_pages += 1;
+                const state = self.ledger.pageState(pid) catch continue;
+                if (state == .free) released_pages += 1;
             }
             total.freed_bytes += @as(u64, released_pages) * self.cfg.bytes_per_page;
             total.freed_pages += released_pages;
