@@ -1041,6 +1041,13 @@ pub const rows = [_]Row{
                 .remover = "none: repair by a new install",
             },
             .{
+                .site = .{ .path = "packages/quickpack/src/history.zig", .decl = "collect" },
+                .name = "else_err",
+                .count = 1,
+                .reason = "hands the error of the link repair to fetcher.afterCommit, which returns or prints it",
+                .remover = "none: step after a finished removal",
+            },
+            .{
                 .site = .{ .path = "packages/quickpack/src/history.zig", .decl = "drop" },
                 .name = "switch_arm",
                 .count = 1,
