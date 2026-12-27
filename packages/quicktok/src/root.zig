@@ -74,6 +74,7 @@ pub const TemplateLoadError = Error || Allocator.Error || error{
 pub const lastErrorAlloc = diag.lastErrorAlloc;
 pub const MAX_JSON_NESTING_DEPTH = normalize.MAX_JSON_NESTING_DEPTH;
 pub const checkJsonNestingDepth = normalize.checkJsonNestingDepth;
+pub const canonicalRole = normalize.canonicalRole;
 pub const ToolChoice = normalize.ToolChoice;
 pub const ToolDialect = tools.ToolDialect;
 pub const ParsedToolCall = tools.ParsedToolCall;
@@ -115,6 +116,11 @@ pub fn resolveForcedTool(choice: ToolChoice, tools_val: ?std.json.Value) Error!?
         error.UnsupportedContentPart => error.UnsupportedContentPart,
         error.OutOfMemory => unreachable,
     };
+}
+
+pub fn validateTemplateKwargs(val: std.json.Value) error{InvalidArg}!void {
+    diag.clear();
+    return normalize.validateTemplateKwargs(val);
 }
 
 /// Explicit encoding flags (D5/D6): no defaults so every endpoint states its policy.
@@ -2159,6 +2165,16 @@ fn flushByteFallbackRun(
 pub const DecodeStreamImpl = decode_stream.DecodeStreamImpl;
 pub const DecodeStream = decode_stream.DecodeStreamImpl(Tokenizer, Error);
 
+/// Sets the last error for a tokenizer or template file that cannot be read: its name, the reason and the limit (#1880).
+fn noteReadError(name: []const u8, max_bytes: usize, err: fsopen.Error) void {
+    if (err == error.TooLarge) {
+        diag.setFmt("{s} is larger than the limit of {d} MiB", .{ name, max_bytes / (1024 * 1024) });
+    } else {
+        diag.setFmt("cannot read {s} ({s})", .{ name, @errorName(err) });
+    }
+}
+
+/// Reads a file of the model directory. Null if there is no such file.
 fn readOptionalEntry(
     allocator: Allocator,
     dir_fd: std.posix.fd_t,
@@ -2170,7 +2186,21 @@ fn readOptionalEntry(
         .max_bytes = max_bytes,
     }) catch |err| switch (err) {
         error.NotFound => null,
-        else => return err,
+        else => {
+            noteReadError(name, max_bytes, err);
+            return err;
+        },
+    };
+}
+
+/// Reads a template file the user named, for example with `--chat-template`.
+fn readTemplateFile(allocator: Allocator, path: []const u8) ![]u8 {
+    return fsopen.readAlloc(allocator, fsopen.CWD, path, .{
+        .source = .typed,
+        .max_bytes = MAX_TEMPLATE_BYTES,
+    }) catch |err| {
+        noteReadError(path, MAX_TEMPLATE_BYTES, err);
+        return err;
     };
 }
 
@@ -2333,11 +2363,18 @@ const ModelDir = struct {
         const aa = self.arena.allocator();
         for ([_][]const u8{ "special_tokens_map.json", "tokenizer_config.json" }) |name| {
             const raw = (try readOptionalEntry(aa, self.dir.fd, name, MAX_CONFIG_JSON_BYTES)) orelse continue;
-            const parsed = qsyaml.json.parseFromSliceLeaky(std.json.Value, aa, raw, .{}) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                else => return error.InvalidTokenizerConfig,
+            const parsed = qsyaml.json.parseFromSliceLeaky(std.json.Value, aa, raw, .{}) catch |err| {
+                switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.NestingTooDeep => diag.setFmt("{s} exceeds maximum nesting depth ({d})", .{ name, MAX_JSON_NESTING_DEPTH }),
+                    else => diag.setFmt("{s} is not valid JSON", .{name}),
+                }
+                return error.InvalidTokenizerConfig;
             };
-            if (parsed != .object) return error.InvalidTokenizerConfig;
+            if (parsed != .object) {
+                diag.setFmt("{s} must be a JSON object", .{name});
+                return error.InvalidTokenizerConfig;
+            }
             try copySpecialTokensFromObject(aa, &self.specials, parsed.object);
             // The last file is the config, which also overrides the tokens of the first.
             if (std.mem.eql(u8, name, "tokenizer_config.json")) self.config = parsed.object;
@@ -2371,7 +2408,10 @@ const ModelDir = struct {
         }
         return extractTemplateFromConfig(self.config orelse return null, name) catch |err| switch (err) {
             error.TemplateNotFound => null,
-            else => err,
+            error.InvalidTokenizerConfig => {
+                diag.set("tokenizer_config.json: 'chat_template' must be a string or an array of objects with 'name' and 'template'");
+                return err;
+            },
         };
     }
 
@@ -2503,10 +2543,7 @@ pub const Template = struct {
         template_path: []const u8,
         special_tokens_json: ?[]const u8,
     ) !Template {
-        const raw = try fsopen.readAlloc(allocator, fsopen.CWD, template_path, .{
-            .source = .typed,
-            .max_bytes = MAX_TEMPLATE_BYTES,
-        });
+        const raw = try readTemplateFile(allocator, template_path);
         defer allocator.free(raw);
         return open(allocator, raw, special_tokens_json);
     }
@@ -2584,10 +2621,7 @@ pub const Template = struct {
         var md = try ModelDir.open(allocator, model_dir);
         defer md.deinit();
         try md.readJson();
-        const tpl_bytes = try fsopen.readAlloc(allocator, fsopen.CWD, template_path, .{
-            .source = .typed,
-            .max_bytes = MAX_TEMPLATE_BYTES,
-        });
+        const tpl_bytes = try readTemplateFile(allocator, template_path);
         defer allocator.free(tpl_bytes);
         return openWithSpecialTokens(allocator, &md, tpl_bytes);
     }
@@ -2797,7 +2831,7 @@ pub const Template = struct {
                     const k = e.key_ptr.*;
                     if (std.mem.eql(u8, k, "messages") or
                         std.mem.eql(u8, k, "add_generation_prompt") or
-                        (has_top_tools and std.mem.eql(u8, k, "tools")))
+                        std.mem.eql(u8, k, "tools"))
                     {
                         continue;
                     }
