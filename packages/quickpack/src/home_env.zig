@@ -3,6 +3,7 @@
 //! user command bin directory (`QPK_INSTALL_DIR` or `$HOME/.local/bin`) resolution.
 
 const std = @import("std");
+const fsopen = @import("fsopen");
 const qsgate = @import("qsgate");
 const store = @import("store.zig");
 const Allocator = std.mem.Allocator;
@@ -44,6 +45,49 @@ pub fn quickpackHome(allocator: Allocator, env: HomeEnv) error{ HomeNotSet, OutO
     return (try quickpackHomeOptional(allocator, env)) orelse return error.HomeNotSet;
 }
 
+/// `path` without links. The part that does not exist yet stays as it is.
+fn realPathOfMaybeNew(a: Allocator, path: []const u8) Allocator.Error![]const u8 {
+    const whole = std.mem.trimEnd(u8, path, "/");
+    var head = whole;
+    while (head.len > 0) : (head = std.fs.path.dirname(head) orelse "") {
+        const real = (try fsopen.canonicalPathBestEffort(a, head)) orelse continue;
+        return std.fmt.allocPrint(a, "{s}{s}", .{ std.mem.trimEnd(u8, real, "/"), whole[head.len..] });
+    }
+    return whole;
+}
+
+/// Every command that changes a project replaces or removes `.quickpack` of the current folder. This
+/// refuses the folder if its `.quickpack` is the qpk home or holds it: the shared store, the user's
+/// packages and the approvals would be lost (#1992). It compares the folders, so a link does not help.
+pub fn refuseQpkHomeAsProject(allocator: Allocator, env: HomeEnv) !void {
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const home = (try quickpackHomeOptional(a, env)) orelse return;
+    if (!std.fs.path.isAbsolute(home)) return;
+
+    const policy: fsopen.Policy = .{ .source = .typed, .max_bytes = 0 };
+    const cwd = (try fsopen.canonicalPathBestEffort(a, ".")) orelse return error.IoFailed;
+    const live = try store.storeRootPath(a, cwd);
+    const live_st = try fsopen.statAnyOptional(a, fsopen.CWD, live, policy);
+
+    var at: ?[]const u8 = try realPathOfMaybeNew(a, home);
+    while (at) |dir| : (at = std.fs.path.dirname(dir)) {
+        if (dir.len <= 1) break;
+        const same = std.mem.eql(u8, dir, live) or blk: {
+            const want = live_st orelse break :blk false;
+            const st = (try fsopen.statAnyOptional(a, fsopen.CWD, dir, policy)) orelse break :blk false;
+            break :blk st.dev == want.dev and st.ino == want.ino;
+        };
+        if (!same) continue;
+        std.debug.print(
+            "qpk: '{s}' is the folder of qpk itself, or holds it (QUICKPACK_HOME is '{s}'), so this folder cannot be a project; go to your project's folder\n",
+            .{ live, home },
+        );
+        return error.QpkHomeInProject;
+    }
+}
+
 /// Single owner for "where user commands go" (shared rule with `scripts/install-qpk.sh`):
 /// `QPK_INSTALL_DIR` if non-empty, otherwise `$HOME/.local/bin`.
 pub fn commandBinDirOptional(allocator: Allocator, env: HomeEnv) Allocator.Error!?[]u8 {
@@ -79,6 +123,34 @@ pub fn qpkConfigDirOptional(allocator: Allocator, env: HomeEnv) Allocator.Error!
 
 pub fn qpkConfigDir(allocator: Allocator, env: HomeEnv) error{ HomeNotSet, OutOfMemory }![]u8 {
     return (try qpkConfigDirOptional(allocator, env)) orelse return error.HomeNotSet;
+}
+
+test "error-path: realPathOfMaybeNew, refuseQpkHomeAsProject" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = (try fsopen.canonicalPathBestEffort(a, ".")).?;
+    defer a.free(cwd);
+    const live = try store.storeRootPath(a, cwd);
+    defer a.free(live);
+    const inside = try std.fmt.allocPrint(a, "{s}/not/made/yet", .{live});
+    defer a.free(inside);
+    const outside = try std.fmt.allocPrint(a, "{s}/.zig-cache/tmp/{s}/home/", .{ cwd, &tmp.sub_path });
+    defer a.free(outside);
+
+    try std.testing.expectError(error.QpkHomeInProject, refuseQpkHomeAsProject(a, .{ .home = cwd }));
+    try std.testing.expectError(error.QpkHomeInProject, refuseQpkHomeAsProject(a, .{ .quickpack_home = inside }));
+    try refuseQpkHomeAsProject(a, .{});
+    const runs = try qsgate.run(struct {
+        fn body(gate: Allocator, home: []const u8) !void {
+            var arena = std.heap.ArenaAllocator.init(gate);
+            defer arena.deinit();
+            const real = try realPathOfMaybeNew(arena.allocator(), home);
+            try std.testing.expectEqualStrings(std.mem.trimEnd(u8, home, "/"), real);
+            try refuseQpkHomeAsProject(gate, .{ .quickpack_home = home });
+        }
+    }.body, .{outside});
+    try std.testing.expect(runs >= 2);
 }
 
 test "error-path: quickpackHomeOptional, quickpackHome, commandBinDirOptional, commandBinDir, qpkConfigDirOptional, qpkConfigDir" {
