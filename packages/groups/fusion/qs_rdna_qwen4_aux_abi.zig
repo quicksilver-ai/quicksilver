@@ -86,8 +86,8 @@ pub const QsaPoolF16Params = extern struct {
 
     first_block: u32,
     n_blocks: u32,
-    _pad0: u32 = 0,
-    _pad1: u32 = 0,
+    rope_theta: f32 = 10_000_000.0,
+    eps: f32 = 1.0e-6,
 };
 
 pub const MoeRouterParams = extern struct {

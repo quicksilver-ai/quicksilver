@@ -867,7 +867,7 @@ test "gpu: rdna_qwen4_aux (all 16 portable Qwen4 Form A ops) parity" {
         const ppg: ref.PleGateParams = .{ .B = 1, .dim = 512 };
         const pqr: ref.QsaQkRopeParams = .{ .B = 2, .pos0 = 1, .rope_theta = 1e7, .eps = 1e-6 };
         const pip: ref.QsaIprepParams = .{ .B = 12, .pos0 = 0, .rope_theta = 1e7, .eps = 1e-6 };
-        const ppl: ref.QsaPoolF16Params = .{ .first_block = 1, .n_blocks = 2 };
+        const ppl: ref.QsaPoolF16Params = .{ .first_block = 1, .n_blocks = 2, .rope_theta = 1e7, .eps = 1e-6 };
         const prt: ref.MoeRouterParams = .{ .B = 2 };
         const psw0: ref.SwigluQ8Params = .{ .n_elems = 300, .write_q8 = 0 };
         const psw1: ref.SwigluQ8Params = .{ .n_elems = 300, .write_q8 = 1 };
@@ -1027,15 +1027,15 @@ test "gpu: rdna_qwen4_aux (all 16 portable Qwen4 Form A ops) parity" {
         try enc.setTensor(op_iqo.tensor, 1);
         try enc.setTensor(op_ikc.tensor, 2);
         try enc.setTensorReadOnly(op_n256.tensor, 3);
-        try enc.setTensorReadOnly(op_n256.tensor, 4);
-        try enc.setValue(ref.QsaIprepParams, &pip, 5);
+        try enc.setValue(ref.QsaIprepParams, &pip, 4);
         try enc.launchThreadgroups(tt, .{ 12 * 5, 1, 1 }, .{ 128, 1, 1 });
         enc.memoryBarrierBuffers();
 
         try enc.bindPipeline(tt, pso_pool);
         try enc.setTensor(op_ip16.tensor, 0);
         try enc.setTensorReadOnly(op_ikc.tensor, 1);
-        try enc.setValue(ref.QsaPoolF16Params, &ppl, 2);
+        try enc.setTensorReadOnly(op_n256.tensor, 2);
+        try enc.setValue(ref.QsaPoolF16Params, &ppl, 3);
         try enc.launchThreadgroups(tt, .{ 2, 1, 1 }, .{ 128, 1, 1 });
 
         try enc.bindPipeline(tt, pso_router);
@@ -1185,8 +1185,8 @@ test "gpu: rdna_qwen4_aux (all 16 portable Qwen4 Form A ops) parity" {
         const exp_ikc = try allocator.alloc(f32, 12 * 128);
         defer allocator.free(exp_ikc);
         var exp_ip16: [3 * 128]u16 = @splat(0);
-        try ref.qsaIprepRef(iqk, exp_iqo, exp_ikc, &norm256, &norm256, pip);
-        try ref.qsaPoolF16Ref(&exp_ip16, exp_ikc, ppl);
+        try ref.qsaIprepRef(iqk, exp_iqo, exp_ikc, &norm256, pip);
+        try ref.qsaPoolF16Ref(&exp_ip16, exp_ikc, &norm256, ppl);
         try op_iqo.expectEqual(f32, exp_iqo);
         try op_ikc.expectEqual(f32, exp_ikc);
         try op_ip16.expectEqual(u16, &exp_ip16);
