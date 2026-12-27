@@ -1160,6 +1160,27 @@ pub const rows = [_]Row{
                 .remover = "none: single owner of damaged store entries",
             },
             .{
+                .site = .{ .path = "packages/quickpack/src/global_store.zig", .decl = "GlobalStore.tryPublishSrc" },
+                .name = "catch",
+                .count = 1,
+                .reason = "#1628: storageBlockOf names a read-only or full disk as .blocked; every other error propagates",
+                .remover = "none: edge of the optional store",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/global_store.zig", .decl = "GlobalStore.tryPublishBuilt" },
+                .name = "catch",
+                .count = 1,
+                .reason = "#1628: storageBlockOf names a read-only or full disk as .blocked; every other error propagates",
+                .remover = "none: edge of the optional store",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/global_store.zig", .decl = "GlobalStore.tryRefreshBuiltOnRebuild" },
+                .name = "catch",
+                .count = 1,
+                .reason = "#1628: a read-only or full disk is a note after the committed install; every other error propagates",
+                .remover = "none: edge of the optional store",
+            },
+            .{
                 .site = .{ .path = "packages/quickpack/src/lock_reader.zig", .decl = "mapReadError" },
                 .name = "catch",
                 .count = 1,

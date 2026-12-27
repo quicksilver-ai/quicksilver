@@ -774,6 +774,17 @@ def t15_enospc_gc_and_clean(root):
         require(not Path(".quickpack").exists(), f"clean with {fault} did not remove .quickpack")
     print("PASS t15-enospc-clean", flush=True)
 
+    # The shared store is optional, so a full disk never fails the install, also not after the entry
+    # got its name there.
+    patch.write_text("not in the store yet\n")
+    proc = start(install, "enospc:store-published")
+    out, _ = proc.communicate(timeout=HANG_LIMIT_S)
+    require(proc.returncode == 0 and "skipped shared-store source cache write" in out,
+            f"install with a full disk after the store publish: rc={proc.returncode}\n{out}")
+    require(live()[0] == b"not in the store yet\n", "the install did not commit")
+    run(("verify",))
+    print("PASS t15-enospc-store-published", flush=True)
+
 
 def t16_enospc_patch_edit_manifest(root):
     # #1397: `qpk patch edit` hitting ENOSPC on manifest write leaves quickpack.yaml
