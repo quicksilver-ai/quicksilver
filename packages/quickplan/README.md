@@ -82,6 +82,7 @@ active 1048576, cache 0, peak 1114112
 - **Budget.** `null` means that there is no budget, and 0 means that nothing is left. Only the field `Open.memory_budget` of the engine interface uses 0 for "no budget". `budgetFromOpen` translates it. If your engine can load in more than one way, ask `fits` for each plan and take the first one that fits.
 - **`memory_stats`.** `peak` is the total of the plan and never changes. `cache` is what `trim` can free, as long as it is allocated. `active` is the rest. So `active + cache` equals `peak`, except after a `trim`, when it is smaller.
 - **After loading.** `verify` compares the GPU parts with what you really reserved, and names the first part that differs. Refuse to open in that case. It does not compare host memory.
+- **Not in the plan.** The buffers of quickengine's worker thread are not in it: they belong to the runtime and not to the model.
 - **Context length.** `contextLength` takes the requested length, or 32768 if there is none, and never returns more than the maximum of the model. Use its result everywhere: in `probe`, `load_bytes`, `context_for` and `open`, and for every size that depends on it, such as the prefill chunk.
 
 ## Errors

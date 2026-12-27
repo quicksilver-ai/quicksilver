@@ -324,6 +324,8 @@ If your engine uses a kind that an older `qsrv` does not know, that `qsrv` print
 - A process can register 64 models, and cannot remove one. Do not unload a library that registered a model.
 - `encodeName` keeps a name of up to 63 bytes. It cuts a longer name to its first 62 bytes and adds `~`. So two long names with the same first 62 bytes become equal, and the second model fails with `QS_ENGINE_ERR_ALREADY_REGISTERED`.
 - `encodeVersion` keeps a version of up to 31 bytes, and cuts a longer one to 30 bytes and `~`. `setEos` keeps the first 32 end tokens.
+- If `open` leaves `QsModelInfo.context_window` at 0, the context length is the one that the server asked for, or 32768 if it asked for none.
+- The buffers of the worker thread, a few rows of scores, are not part of `load_bytes` or `memory_stats`.
 - An engine built from a `QsModelVtable` has no options. It refuses `--engine-options`.
 
 ## Test and dependents
