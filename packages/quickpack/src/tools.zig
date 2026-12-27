@@ -70,6 +70,7 @@ pub const Purpose = enum {
     hf_download,
     url_download,
     github_api,
+    registry_api,
     git_untrusted_fetch,
     git_untrusted_meta,
     git_publish,
@@ -78,6 +79,7 @@ pub const Purpose = enum {
     gh_release,
     tar_create,
     openssl_sign,
+    ssh_keygen_gen,
     ssh_keygen_sign,
     ssh_keygen_verify,
     tar_list,
@@ -188,6 +190,14 @@ pub const SPEC_TABLE = std.EnumArray(Purpose, PurposeSpec).init(.{
         .stdout_mode = .{ .bytes = 16 * 1024 * 1024 },
         .deadline_ms = NON_DOWNLOAD_DEADLINE_MS,
     },
+    .registry_api = .{
+        .tool = "curl",
+        .env_policy = .curl,
+        .uses_hf_secret = false,
+        .return_nonzero_status = true,
+        .stdout_mode = .{ .bytes = 4 * 1024 * 1024 },
+        .deadline_ms = NON_DOWNLOAD_DEADLINE_MS,
+    },
     .git_untrusted_fetch = .{
         .tool = "git",
         .env_policy = .git_fetch,
@@ -237,6 +247,14 @@ pub const SPEC_TABLE = std.EnumArray(Purpose, PurposeSpec).init(.{
     .openssl_sign = .{
         .tool = "openssl",
         .env_policy = .minimal,
+        .uses_hf_secret = false,
+        .return_nonzero_status = true,
+        .stdout_mode = .{ .bytes = 64 * 1024 },
+        .deadline_ms = NON_DOWNLOAD_DEADLINE_MS,
+    },
+    .ssh_keygen_gen = .{
+        .tool = "ssh-keygen",
+        .env_policy = .ssh_verify,
         .uses_hf_secret = false,
         .return_nonzero_status = true,
         .stdout_mode = .{ .bytes = 64 * 1024 },
@@ -466,8 +484,10 @@ pub const Args = struct {
     env_lookup: EnvLookup = .{},
     /// Optional status out-param so callers/tests can inspect exit code or signal number.
     out_status: ?*Status = null,
-    /// Curl URL (`hf_api`, `hf_download`, `url_download`).
+    /// Curl URL (`hf_api`, `hf_download`, `url_download`, `github_api`, `registry_api`).
     url: ?[]const u8 = null,
+    /// Send a JSON `POST` body from `stdin_data` (`registry_api` only; never follows redirects).
+    http_post: bool = false,
     /// Put the response headers before the body in stdout (`hf_api`).
     include_headers: bool = false,
     /// Output file path (`hf_download`, `url_download`).
@@ -1823,7 +1843,7 @@ pub fn run(allocator: Allocator, io: std.Io, purpose: Purpose, args: Args) Error
     var effective_max_entries: usize = args.max_entries;
 
     switch (purpose) {
-        .hf_api, .hf_download, .url_download, .github_api => {
+        .hf_api, .hf_download, .url_download, .github_api, .registry_api => {
             const url = args.url orelse return Error.InsecureUrl;
             const proto = classifyCurlUrl(url) catch |err| {
                 std.debug.print("qpk: refusing non-HTTPS URL '{s}' (only https:// and 127.0.0.1 loopback URLs are permitted)\n", .{url});
@@ -1834,6 +1854,8 @@ pub fn run(allocator: Allocator, io: std.Io, purpose: Purpose, args: Args) Error
             // transfer errors (18, 22, 33, 63) and exits 0 whenever `--retry` is enabled.
             // `.github_api` omits `-f` and adds `-i` so `release_fetch.zig` distinguishes HTTP 404
             // from 403/5xx (fail-closed) and follows `Link: <...>; rel="next"` pagination headers.
+            // `.registry_api` intentionally OMITS `-L` so signed registry requests NEVER follow
+            // arbitrary HTTP redirects (#1997).
             const curl_base_flags: []const []const u8 = if (purpose == .github_api)
                 &.{
                     "-q",
@@ -1843,6 +1865,48 @@ pub fn run(allocator: Allocator, io: std.Io, purpose: Purpose, args: Args) Error
                     "-L",
                     "-H",
                     "Accept: application/vnd.github+json",
+                    "-H",
+                    "User-Agent: qpk",
+                    "--connect-timeout",
+                    "30",
+                    "--speed-limit",
+                    "1024",
+                    "--speed-time",
+                    "60",
+                }
+            else if (purpose == .registry_api and args.http_post)
+                &.{
+                    "-q",
+                    "-sS",
+                    "-i",
+                    "--suppress-connect-headers",
+                    "-g",
+                    "-X",
+                    "POST",
+                    "-H",
+                    "Accept: application/json",
+                    "-H",
+                    "Content-Type: application/json",
+                    "-H",
+                    "User-Agent: qpk",
+                    "--data-binary",
+                    "@-",
+                    "--connect-timeout",
+                    "30",
+                    "--speed-limit",
+                    "1024",
+                    "--speed-time",
+                    "60",
+                }
+            else if (purpose == .registry_api)
+                &.{
+                    "-q",
+                    "-sS",
+                    "-i",
+                    "--suppress-connect-headers",
+                    "-g",
+                    "-H",
+                    "Accept: application/json",
                     "-H",
                     "User-Agent: qpk",
                     "--connect-timeout",
@@ -1905,7 +1969,7 @@ pub fn run(allocator: Allocator, io: std.Io, purpose: Purpose, args: Args) Error
             }
             try argv.appendSlice(allocator, args.git_args);
         },
-        .gh_release, .tar_create, .openssl_sign, .ssh_keygen_sign, .ssh_keygen_verify => {
+        .gh_release, .tar_create, .openssl_sign, .ssh_keygen_gen, .ssh_keygen_sign, .ssh_keygen_verify => {
             try argv.appendSlice(allocator, args.tool_args);
         },
         .git_publish_batch => unreachable,
@@ -1967,7 +2031,7 @@ pub fn run(allocator: Allocator, io: std.Io, purpose: Purpose, args: Args) Error
     else
         spec.deadline_ms;
 
-    const effective_stdin: ?[]const u8 = auth_cfg orelse (if (purpose == .git_publish or purpose == .ssh_keygen_sign or purpose == .ssh_keygen_verify) args.stdin_data else null);
+    const effective_stdin: ?[]const u8 = auth_cfg orelse (if (purpose == .git_publish or purpose == .ssh_keygen_sign or purpose == .ssh_keygen_verify or (purpose == .registry_api and args.http_post)) args.stdin_data else null);
     const capture_download_http_code = purpose == .hf_download or purpose == .url_download;
     const effective_stdout_mode: StdoutMode = if (capture_download_http_code)
         .{ .bytes = 32 }

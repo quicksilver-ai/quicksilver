@@ -2572,6 +2572,74 @@ pub fn validatePublishSigningKeyForRepo(
     return key_fmt;
 }
 
+/// Verifies that a public GitHub release already exists for `tag` and that its remote
+/// tag points to `expected_commit` (used by `qpk publish --apply --register --registry-only`
+/// to retry listing without ever overwriting, duplicating, or deleting a GitHub release, #1997).
+pub fn verifyExistingPublicRelease(
+    a: Allocator,
+    io: std.Io,
+    worktree_top: []const u8,
+    remote: []const u8,
+    repo_slug: []const u8,
+    tag: []const u8,
+    expected_commit: []const u8,
+    tool_env: tools.EnvLookup,
+) Error!void {
+    const tag_ref = try std.fmt.allocPrint(a, "refs/tags/{s}", .{tag});
+    defer a.free(tag_ref);
+    const tag_peeled_ref = try std.fmt.allocPrint(a, "refs/tags/{s}^{{}}", .{tag});
+    defer a.free(tag_peeled_ref);
+
+    var remote_tag_res = tools.run(a, io, .git_publish_remote, .{
+        .git_dir = worktree_top,
+        .git_args = &.{ "ls-remote", remote, tag_ref, tag_peeled_ref },
+        .env_lookup = tool_env,
+    }) catch |err| return mapToolsErr(err);
+    defer remote_tag_res.deinit(a);
+    if (!runOk(remote_tag_res)) {
+        std.debug.print("qpk publish: failed to verify remote tag '{s}' on '{s}'\n", .{ tag, remote });
+        return error.CommandFailed;
+    }
+
+    const remote_tag_sha = parseRemoteTagCommit(remote_tag_res.stdout, tag) orelse {
+        std.debug.print("qpk publish: remote tag '{s}' does not exist on '{s}'; cannot retry listing without an existing release\n", .{ tag, remote });
+        return error.ReleaseTagMismatch;
+    };
+    if (!std.mem.eql(u8, remote_tag_sha, expected_commit)) {
+        std.debug.print("qpk publish: remote tag '{s}' points to {s}, expected HEAD {s}\n", .{ tag, remote_tag_sha, expected_commit });
+        return error.TagMoved;
+    }
+
+    var view_args: std.ArrayListUnmanaged([]const u8) = .empty;
+    defer view_args.deinit(a);
+    try view_args.appendSlice(a, &.{ "release", "view", tag, "--json", "isDraft,targetCommitish,assets" });
+    try appendGhRepoArgs(&view_args, a, repo_slug);
+    var view_res = tools.run(a, io, .gh_release, .{
+        .cwd = .{ .path = worktree_top },
+        .tool_args = view_args.items,
+        .env_lookup = tool_env,
+    }) catch |err| return mapToolsErr(err);
+    defer view_res.deinit(a);
+    if (!runOk(view_res)) {
+        std.debug.print("qpk publish: public GitHub release '{s}' not found on '{s}'\n", .{ tag, repo_slug });
+        return error.CommandFailed;
+    }
+
+    var rel_state = try parseRemoteReleaseJson(a, view_res.stdout);
+    defer rel_state.deinit(a);
+    switch (rel_state) {
+        .public => {},
+        .draft => {
+            std.debug.print("qpk publish: release '{s}' on '{s}' is still a draft; publish it before listing\n", .{ tag, repo_slug });
+            return error.CommandFailed;
+        },
+        .absent => {
+            std.debug.print("qpk publish: public GitHub release '{s}' not found on '{s}'\n", .{ tag, repo_slug });
+            return error.CommandFailed;
+        },
+    }
+}
+
 /// Runs Steps 2-5 for ONE package independently: builds archives + metadata + checksums,
 /// checks remote tag/release state, creates & pushes signed annotated tag, creates/resumes
 /// draft release, uploads assets, re-downloads & verifies every digest, and flips public.
@@ -4022,6 +4090,37 @@ test "error-path: sourceLayoutForPublish, buildAndVerifyAutoSourceArchive" {
             }
         }
     }.body, .{ io, odb_abs, stage_abs, sup_good_tar });
+    try std.testing.expect(runs >= 2);
+}
+
+test "error-path: validatePublishSigningKeyForRepo, verifyExistingPublicRelease" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var empty_env: std.StringHashMapUnmanaged([]const u8) = .empty;
+    defer empty_env.deinit(a);
+    try empty_env.put(a, "PATH", "/nonexistent");
+    const tool_env = tools.EnvLookup.fromMap(&empty_env);
+    const runs = try qsgate.run(struct {
+        fn body(alloc: Allocator, io_ctx: std.Io, tenv: tools.EnvLookup) !void {
+            _ = validatePublishSigningKeyForRepo(alloc, "/nonexistent/key", "acme/pkg", false) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => {},
+            };
+            verifyExistingPublicRelease(
+                alloc,
+                io_ctx,
+                "/nonexistent",
+                "origin",
+                "acme/pkg",
+                "v0.1.0",
+                "0123456789abcdef0123456789abcdef01234567",
+                tenv,
+            ) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => {},
+            };
+        }
+    }.body, .{ io, tool_env });
     try std.testing.expect(runs >= 2);
 }
 

@@ -479,6 +479,96 @@ If you stop signing, users who trust your key cannot install your new releases. 
 
 [QUICKPACK-DESIGN.md](QUICKPACK-DESIGN.md#ready-built-packages-1641) gives the rules that `qpk` uses to check signatures.
 
+### Manage publisher keys and `qsrv.ai` registry listings (`#1997`)
+
+`qpk key` manages local Ed25519 signing keys (without overwriting existing keys), and `qpk registry` manages accountless organization listings, roles, aliases, and key rotations on [qsrv.ai](https://qsrv.ai) (`QSRV-REGISTRY-OPENAPI.yaml`).
+
+> **Security boundary:** GitHub remains the release host. Registry membership controls repository listings on `qsrv.ai` only — it never grants GitHub write access, and `qpk registry` never writes to consumer `allowed_signers` (`qpk trust`). Consumers still pin publisher keys explicitly via `qpk trust add` or `--trust-publisher`.
+
+#### 1. Local & CI publisher key management (`qpk key`)
+
+```sh
+# Generate an Ed25519 publisher keypair under ~/.config/qpk/keys/default (0600 private, comment-free .pub)
+qpk key generate --name release --select --enable-sign
+
+# Noninteractive CI selection of an existing key (writes publish.signing_key; never logs private bytes)
+qpk key select ~/.ssh/ci_release_ed25519 --local --enable-sign
+
+# Inspect fingerprint and canonical public key
+qpk key inspect
+qpk key list
+
+# Export a comment-free OpenSSH public key line for `<org>/.github`'s `qsrv.pub`
+qpk key export release --out qsrv.pub
+```
+
+#### 2. Register an organization and delegate roles (`qpk registry`)
+
+1. Commit the exported comment-free public key to `<org>/.github` at `qsrv.pub`.
+2. Register the organization (uses `https://qsrv.ai` directly; `https://qslv.ai` normalizes locally to `https://qsrv.ai` and signed requests never follow redirects):
+
+```sh
+qpk registry register my-org --key release
+qpk registry show my-org
+```
+
+3. Manage roles (`owner`, `admin`, `member`), aliases, and audit history:
+
+```sh
+# Owner or admin invites a new principal (starts as member)
+qpk registry invite my-org ./alice.pub --alias alice --key release
+
+# Each principal sets or clears its own public alias
+qpk registry alias my-org alice-ci --key alice
+qpk registry alias my-org --clear --key alice
+
+# Owner promotes/demotes admins and transfers ownership (prints resolved fingerprint before signing)
+qpk registry promote my-org alice-ci --key release
+qpk registry demote my-org alice-ci --key release
+qpk registry transfer my-org alice-ci --key release
+
+# Admin or owner updates org description, lists/delists repos, or revokes lower roles
+qpk registry describe my-org "My Org Quicksilver Packages" --key alice
+qpk registry add-repo my-org my-org/my-pkg --key alice
+qpk registry remove-repo my-org my-org/my-pkg --key alice   # Leaves GitHub untouched
+qpk registry revoke my-org bob --key alice
+
+# Inspect recent audit history
+qpk registry history my-org
+```
+
+Every mutation uses `POST /api/challenge` → local verification of origin, org, action, signer fingerprint, target/repo/key/alias, expiry, and nonce → local OpenSSH SSHSIG signing under namespace `qsrv.ai-registry-v1` (strictly separate from release signatures under `qpk-release`) → `POST /api/confirm`.
+
+#### 3. Opt-in registry integration in `qpk publish`
+
+Existing GitHub-only `qpk publish` workflows are unchanged. Pass `--register` to opt into `qsrv.ai` listing:
+
+```sh
+# Preview repo, release & registry fingerprints, role, and intended listing change (zero mutations)
+qpk publish --check --register
+
+# Publish signed GitHub release, then list once on qsrv.ai (idempotent if already listed)
+qpk publish --apply --register --yes
+
+# Use a separate enrolled registry signer key alongside a dedicated release signing key
+qpk publish --apply --register --yes --sign-key ./release_ed25519 --registry-key ./org_member_ed25519
+```
+
+**Recovery after partial publish:** If the GitHub release succeeds but `qsrv.ai` is unreachable, `qpk publish` reports partial success, prints the exact GitHub release URL, and gives a safe listing-only retry command that verifies the existing public GitHub release without ever overwriting, duplicating, or deleting it:
+
+```sh
+qpk publish --apply --register --registry-only --sign-key ./release_ed25519
+```
+
+#### 4. Key rotation, revocation, and consumer trust
+
+- **Rotate a local key** without overwriting the old key: `qpk key rotate --name release-v2`.
+- **Non-owner registry rotation** (preserves alias): `qpk registry rotate my-org --key old-key --new-key new-key`.
+- **Owner registry rotation** (preserves alias): export the new key to `<org>/.github`'s `qsrv.pub`, commit/push it, then run `qpk registry rotate my-org --key old-owner --owner --new-key new-owner`.
+- **Revocation warning:** Running `qpk registry revoke` removes the principal from `qsrv.ai` only. It **does not** revoke the principal's GitHub repository write access, and it **does not** remove an existing consumer trust pin in `~/.config/qpk/allowed_signers`. Remove GitHub access separately and instruct consumers to run `qpk trust remove <publisher> --fingerprint SHA256:<old>`.
+
+---
+
 ### Add a package to an app
 
 For consumer apps adding a local or remote package:

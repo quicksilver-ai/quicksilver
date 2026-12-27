@@ -162,6 +162,9 @@ pub const VarId = enum(usize) {
     // ── qpk ready-built release publisher key verification (#1641) ───────────
     qpk_release_key = 38,
     qpk_release_key_sha256 = 39,
+
+    // ── qpk qsrv.ai registry base URL override (#1997) ───────────────────────
+    qpk_registry_url = 40,
 };
 
 pub const VarSpec = struct {
@@ -619,6 +622,16 @@ pub const TABLE = [_]VarSpec{
         .consumer = "packages/quickpack/src/release_fetch.zig",
         .doc = "Override the pinned publisher public key SPKI DER SHA-256 fingerprint for ready-built signature verification; rejected in all release builds of `qpk` and in `scripts/install-qpk.sh`, and honored only in `-Dallow-test-release-key=true` test builds of `qpk` (#1641).",
     },
+    .{
+        .id = .qpk_registry_url,
+        .name = "QPK_REGISTRY_URL",
+        .kind = .path,
+        .images = .{ .qpk = true },
+        .default_path = null,
+        .grammar_hint = "https://... or http://127.0.0.1[:port]",
+        .consumer = "packages/quickpack/src/main.zig + registry.zig",
+        .doc = "Override the QuickSilver Registry base URL for `qpk registry` and `qpk publish --register` (defaults to `https://qsrv.ai`; `https://qslv.ai` normalizes to `https://qsrv.ai`; only HTTPS and `127.0.0.1` loopback URLs are accepted) (#1997).",
+    },
 };
 
 comptime {
@@ -856,6 +869,7 @@ pub const Config = struct {
     github_token: ?[]const u8 = defaultValue(.github_token),
     qpk_release_key: ?[]const u8 = defaultValue(.qpk_release_key),
     qpk_release_key_sha256: ?[]const u8 = defaultValue(.qpk_release_key_sha256),
+    qpk_registry_url: ?[]const u8 = defaultValue(.qpk_registry_url),
 
     /// Compile-time default config (equivalent to every variable unset or empty).
     pub const defaults: Config = .{};
@@ -985,6 +999,7 @@ pub const Config = struct {
             .github_token => cfg.github_token = parsed,
             .qpk_release_key => cfg.qpk_release_key = parsed,
             .qpk_release_key_sha256 => cfg.qpk_release_key_sha256 = parsed,
+            .qpk_registry_url => cfg.qpk_registry_url = parsed,
         }
     }
 
@@ -1048,6 +1063,7 @@ pub const Config = struct {
             .github_token => self.github_token,
             .qpk_release_key => self.qpk_release_key,
             .qpk_release_key_sha256 => self.qpk_release_key_sha256,
+            .qpk_registry_url => self.qpk_registry_url,
         };
     }
 
@@ -1096,6 +1112,7 @@ pub const Config = struct {
             .github_token => next.github_token = val,
             .qpk_release_key => next.qpk_release_key = val,
             .qpk_release_key_sha256 => next.qpk_release_key_sha256 = val,
+            .qpk_registry_url => next.qpk_registry_url = val,
         }
         return next;
     }

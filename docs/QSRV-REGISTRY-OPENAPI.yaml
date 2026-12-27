@@ -1,0 +1,336 @@
+openapi: 3.1.0
+info:
+  title: QuickSilver Registry (qsrv.ai) API
+  version: 1.0.0
+  description: >
+    Accountless OpenSSH-signed registry contract for Quickpack (`qpk`).
+    GitHub remains the release host; registry membership controls repository
+    listings on qsrv.ai and never grants GitHub write access or consumer trust.
+servers:
+  - url: https://qsrv.ai
+    description: Canonical registry host (https://qslv.ai redirects here; signed requests must target https://qsrv.ai directly and never follow arbitrary redirects)
+
+paths:
+  /api/orgs:
+    get:
+      operationId: listOrganizations
+      summary: List registered organizations, repositories, and principals
+      responses:
+        "200":
+          description: List of registered organizations
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/Organization"
+
+  /api/orgs/{org}/history:
+    get:
+      operationId: getOrganizationHistory
+      summary: Return recent audit events for an organization
+      parameters:
+        - name: org
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Recent organization audit events
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/AuditEvent"
+        "404":
+          description: Organization not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /api/challenge:
+    post:
+      operationId: createChallenge
+      summary: Request a short-lived signed-action challenge for an organization mutation
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ChallengeRequest"
+      responses:
+        "200":
+          description: Challenge payload whose exact `message` bytes are signed locally under SSHSIG namespace `qsrv.ai-registry-v1` (without trailing newline)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ChallengeResponse"
+        "400":
+          description: Malformed request
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Unauthorized actor or role
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Organization or target principal not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: Conflict (duplicate listing, alias collision, or stale revision)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /api/confirm:
+    post:
+      operationId: confirmChallenge
+      summary: Submit an OpenSSH SSHSIG signature for an issued challenge nonce
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ConfirmRequest"
+      responses:
+        "200":
+          description: Signed mutation applied
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ConfirmResponse"
+        "400":
+          description: Invalid signature or wrong SSHSIG namespace
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Role changed or actor revoked between challenge and confirmation
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: Replayed nonce or stale organization revision
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "410":
+          description: Challenge expired
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+components:
+  schemas:
+    Role:
+      type: string
+      enum: [owner, admin, member]
+
+    Action:
+      type: string
+      enum:
+        - register
+        - add
+        - remove
+        - invite
+        - promote
+        - demote
+        - revoke
+        - transfer
+        - rotate
+        - alias
+        - describe
+
+    Principal:
+      type: object
+      required: [key, fingerprint, role]
+      properties:
+        key:
+          type: string
+          description: Comment-free OpenSSH public key line (`<keytype> <base64>`)
+        fingerprint:
+          type: string
+          pattern: "^SHA256:[A-Za-z0-9+/]+$"
+        role:
+          $ref: "#/components/schemas/Role"
+        alias:
+          type: ["string", "null"]
+
+    Organization:
+      type: object
+      required: [_id, repos, principals]
+      properties:
+        _id:
+          type: string
+          description: Normalized GitHub organization or owner slug
+        description:
+          type: ["string", "null"]
+        revision:
+          type: ["string", "integer", "null"]
+        repos:
+          type: array
+          items:
+            oneOf:
+              - type: string
+              - type: object
+                required: [repo]
+                properties:
+                  repo:
+                    type: string
+                  description:
+                    type: ["string", "null"]
+        principals:
+          type: array
+          items:
+            $ref: "#/components/schemas/Principal"
+
+    AuditEvent:
+      type: object
+      required: [action, actor]
+      properties:
+        timestamp:
+          type: string
+          format: date-time
+        createdAt:
+          type: string
+          format: date-time
+        action:
+          type: string
+        actor:
+          type: string
+          description: Signer SHA256 fingerprint
+        target:
+          type: ["string", "null"]
+        repo:
+          type: ["string", "null"]
+        alias:
+          type: ["string", "null"]
+        role:
+          type: ["string", "null"]
+        detail:
+          type: ["string", "null"]
+
+    ChallengeRequest:
+      type: object
+      required: [org, action, actor]
+      properties:
+        org:
+          type: string
+        action:
+          $ref: "#/components/schemas/Action"
+        actor:
+          type: string
+          description: Signer SHA256 fingerprint
+        repo:
+          type: string
+          description: Required for `add` and `remove` (`owner/repo`)
+        publicKey:
+          type: string
+          description: Required for `invite` and non-owner `rotate`; optional for `register`
+        target:
+          type: string
+          description: Required target SHA256 fingerprint for `promote`, `demote`, `revoke`, `transfer`
+        alias:
+          type: ["string", "null"]
+          description: Public alias for `alias` (empty or null clears) or optional initial alias for `invite`
+        description:
+          type: string
+          description: Required for `describe`
+        revision:
+          type: ["string", "integer", "null"]
+          description: Optional observed organization revision for optimistic concurrency
+
+    ChallengeResponse:
+      type: object
+      required: [nonce, message, origin, org, action, actor, expiresAt]
+      properties:
+        nonce:
+          type: string
+        message:
+          type: string
+          description: Exact UTF-8 bytes to sign locally with `ssh-keygen -Y sign -n qsrv.ai-registry-v1` (no trailing newline)
+        origin:
+          type: string
+          description: Canonical origin (e.g. `https://qsrv.ai`)
+        org:
+          type: string
+        action:
+          $ref: "#/components/schemas/Action"
+        actor:
+          type: string
+          description: Expected signer SHA256 fingerprint
+        signer:
+          type: string
+          description: Alias for `actor` if emitted by server
+        repo:
+          type: ["string", "null"]
+        target:
+          type: ["string", "null"]
+        publicKey:
+          type: ["string", "null"]
+        replacementFingerprint:
+          type: ["string", "null"]
+        alias:
+          type: ["string", "null"]
+        description:
+          type: ["string", "null"]
+        revision:
+          type: ["string", "integer", "null"]
+        expiresAt:
+          oneOf:
+            - type: string
+              format: date-time
+            - type: integer
+        command:
+          type: ["string", "null"]
+          description: Informational browser-copy command; CLI clients must NEVER execute this field
+
+    ConfirmRequest:
+      type: object
+      required: [nonce, signature]
+      properties:
+        nonce:
+          type: string
+        signature:
+          type: string
+          description: Armored OpenSSH SSHSIG (`-----BEGIN SSH SIGNATURE-----...`) signed with namespace `qsrv.ai-registry-v1`
+
+    ConfirmResponse:
+      type: object
+      required: [ok]
+      properties:
+        ok:
+          type: boolean
+        org:
+          type: string
+        action:
+          type: string
+        revision:
+          type: ["string", "integer", "null"]
+        message:
+          type: ["string", "null"]
+
+    ErrorResponse:
+      type: object
+      properties:
+        error:
+          type: string
+        code:
+          type: string
+        message:
+          type: string
