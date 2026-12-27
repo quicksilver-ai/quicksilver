@@ -22,13 +22,9 @@ while IFS=$'\t' read -r sec rel extra; do
     exit 1
   fi
   case "$sec" in
-    metal_files|cuda_files|hip_files|rdna4_files|quickdevice_files) ;;
     qpk_archive) paths+=("$rel") ;;
     qpk_packages) qpk_packages+=("$rel") ;;
-    *)
-      echo "qpk-source-archive: unknown section '$sec' in $paths_tsv" >&2
-      exit 1
-      ;;
+    *) ;; # isKnownQpkPathsSection in packages/quickpack/src/manifest.zig owns the list of sections
   esac
 done < "$paths_tsv"
 

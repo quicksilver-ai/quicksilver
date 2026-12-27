@@ -2608,7 +2608,9 @@ fn isBackendFilesSection(section: []const u8) bool {
     return false;
 }
 
-fn isKnownQpkPathsSection(section: []const u8) bool {
+/// The one list of the sections in `scripts/qpk-paths.tsv`. The build of qpk refuses a table with
+/// any other section; the shell scripts read only the sections that they use.
+pub fn isKnownQpkPathsSection(section: []const u8) bool {
     if (isBackendFilesSection(section)) return true;
     return std.mem.eql(u8, section, "qpk_packages") or std.mem.eql(u8, section, "qpk_archive") or
         std.mem.eql(u8, section, "quickdevice_files");
