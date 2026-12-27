@@ -10,6 +10,8 @@ Do not use it when one owner holds a plain pointer for the whole life of the obj
 
 ## Install with qpk
 
+First [install `qpk`](../quickpack/README.md#install).
+
 Run this in a [`qpk` project](../quickpack/README.md#example):
 
 ```sh

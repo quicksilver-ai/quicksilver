@@ -22,6 +22,7 @@ const mv = @import("model_vtable.zig");
 const sampler = @import("sampler.zig");
 const ModelSlot = @import("model_slot.zig").ModelSlot;
 const logits_dump = @import("logits_dump.zig");
+const options_schema = @import("options_schema.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -48,9 +49,25 @@ const RequestOptions = struct {
     loop_min_total_tokens: usize = 16,
 };
 
-fn parseRequestOptions(gpa: Allocator, raw: []const u8) RequestOptions {
+const REQUEST_OPTION_SPECS = [_]options_schema.OptionSpec{
+    .{ .name = "detect_repetition_loop", .kind = .boolean, .default_json = "false", .help = "Stop a request that repeats itself." },
+    .{ .name = "loop_min_period", .kind = .integer, .min_int = 0, .default_json = "1", .help = "Shortest repeated part, in tokens." },
+    .{ .name = "loop_max_period", .kind = .integer, .min_int = 0, .default_json = "64", .help = "Longest repeated part, in tokens." },
+    .{ .name = "loop_min_repeats", .kind = .integer, .min_int = 0, .default_json = "4", .help = "Repeats that make a loop." },
+    .{ .name = "loop_min_total_tokens", .kind = .integer, .min_int = 0, .default_json = "16", .help = "Tokens that the repeats must cover." },
+};
+
+/// Refuses what it cannot read, so that a request never runs without an option that the caller asked for.
+fn parseRequestOptions(gpa: Allocator, raw: []const u8, diag: *options_schema.OptionsDiagnostic) options_schema.OptionsError!RequestOptions {
     if (raw.len == 0) return .{};
-    const parsed = qsyaml.json.parseFromSlice(RequestOptions, gpa, raw, .{ .ignore_unknown_fields = true }) catch return .{};
+    try options_schema.validateOptionsJsonSpecs(gpa, &REQUEST_OPTION_SPECS, raw, diag);
+    const parsed = qsyaml.json.parseFromSlice(RequestOptions, gpa, raw, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => {
+            diag.set("the request options cannot be read ({s})", .{@errorName(err)});
+            return error.InvalidOptions;
+        },
+    };
     defer parsed.deinit();
     return parsed.value;
 }
@@ -390,7 +407,13 @@ const RequestInbox = struct {
             }
         }
 
-        const req = self.copyReq(id, r, sink) catch {
+        var diag: options_schema.OptionsDiagnostic = .{};
+        const opts = parseRequestOptions(self.gpa, abi.items(u8, r.options_json), &diag) catch |err| return switch (err) {
+            error.OutOfMemory => abi.Verdict.refuse(.failed, "out of memory"),
+            error.InvalidOptions => abi.Verdict.named(.unsupported, diag.message()),
+        };
+
+        const req = self.copyReq(id, r, opts, sink) catch {
             return abi.Verdict.refuse(.failed, "out of memory");
         };
 
@@ -417,7 +440,7 @@ const RequestInbox = struct {
         return abi.Verdict.ok;
     }
 
-    fn copyReq(self: *RequestInbox, id: u64, r: *const abi.Request, sink: abi.Sink) !*Req {
+    fn copyReq(self: *RequestInbox, id: u64, r: *const abi.Request, opts: RequestOptions, sink: abi.Sink) !*Req {
         const req = try self.gpa.create(Req);
         errdefer self.gpa.destroy(req);
 
@@ -439,8 +462,6 @@ const RequestInbox = struct {
 
         var sampling_cfg = r.sampling;
         sampling_cfg.logit_bias = abi.span(abi.Bias, bias);
-
-        const opts = parseRequestOptions(self.gpa, abi.items(u8, r.options_json));
 
         req.* = .{
             .id = id,

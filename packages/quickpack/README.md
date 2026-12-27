@@ -10,11 +10,36 @@ Use it to set up a project for [`qsrv`](../quickserve/README.md), or to publish 
 
 It is not a general package manager for Zig or C libraries. It installs files and runs their build commands, but it does not change your `build.zig`.
 
-## Install with qpk
+## Install
 
-`qpk` does not install itself. Build it from the repository, as the next section shows, or [install a released version](../../docs/QUICKPACK-SUPPORT.md).
+This section installs the released commands `qpk` and [`quickdevice`](../quickdevice/README.md). The latest release is qpk 0.6.0. It works on macOS (`darwin-arm64`) and Linux (`linux-x86_64`, `linux-arm64`). Use one of the two ways below.
 
-## Build it
+With Homebrew:
+
+```sh
+brew install quicksilver-ai/tap/qpk
+```
+
+With the signed installer script. First download the script, then run it:
+
+```sh
+curl -fsSLO https://raw.githubusercontent.com/quicksilver-ai/quicksilver/main/scripts/install-qpk.sh
+sh install-qpk.sh
+```
+
+The script installs the latest signed release of `qpk` and `quickdevice` into `~/.local/bin`. It checks the release signature before it unpacks anything. To check the publisher key yourself before you run the script, see [Publisher key verification](../../docs/QUICKPACK-SUPPORT.md#publisher-key-verification). That section also lists the options of the script. For upgrades and rollback, see [Upgrade and recover](../../docs/QUICKPACK-SUPPORT.md#upgrade-and-recover).
+
+Check the install:
+
+```sh
+qpk --version
+quickdevice init     # writes ~/.quickdevice/device.yaml
+quickdevice probe
+```
+
+`qpk install qsrv` fails with qpk 0.6.0 ([#1784](https://github.com/quicksilver-ai/quicksilver/issues/1784)). It works from qpk 0.7.0 on. Until then, [build `qsrv` from source](../quickserve/README.md#build-from-source).
+
+## Build from source
 
 You need Zig 0.17.1. Run this in the repository root:
 
@@ -22,8 +47,6 @@ You need Zig 0.17.1. Run this in the repository root:
 zig build qpk -Doptimize=ReleaseSafe -Dprecompile-metal=false
 export PATH="$PWD/zig-out/bin:$PATH"
 ```
-
-[QUICKPACK-SUPPORT.md](../../docs/QUICKPACK-SUPPORT.md) describes how to install and check a released version.
 
 ## Example
 
@@ -289,7 +312,7 @@ If `~/.local/bin` is not on your `PATH`, `qpk` adds a line to the start file of 
 
 `qpk` looks for `quickpack.yaml` only in the current folder, not in the folders above it. So run `qpk add` in the main folder of your project. With `--local`, `qpk add` and `qpk install` never install for your user.
 
-Some packages of Quicksilver have a short name, for example `qsrv` in `qpk install qsrv`. The short names are `qsrv`, `qslv`, `quickserve` and `quickdevice`. All four fail today ([#1784](https://github.com/quicksilver-ai/quicksilver/issues/1784)). Build these commands from the repository instead: [qsrv](../quickserve/README.md#build-it), [quickdevice](../quickdevice/README.md#commands). [QUICKPACK-DESIGN.md](../../docs/QUICKPACK-DESIGN.md#user-installs-and-commands) has all rules.
+Some packages of Quicksilver have a short name, for example `qsrv` in `qpk install qsrv`. The short names are `qsrv`, `qslv`, `quickserve` and `quickdevice`. `qslv` is a second name of `qsrv`. All four fail with qpk 0.6.0 ([#1784](https://github.com/quicksilver-ai/quicksilver/issues/1784)), and qpk 0.6.0 does not know the name `qslv` at all. They work from qpk 0.7.0 on. Until then, build `qsrv` from the repository as the [quickserve README](../quickserve/README.md#build-from-source) shows. The command `quickdevice` comes with the [released `qpk`](#install), or you can [build it](../quickdevice/README.md#commands). [QUICKPACK-DESIGN.md](../../docs/QUICKPACK-DESIGN.md#user-installs-and-commands) has all rules.
 
 ### Go back
 

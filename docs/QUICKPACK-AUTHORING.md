@@ -4,6 +4,8 @@ This guide documents how to canonically author, build, inspect, and publish Quic
 
 For package manager internals and lockfile design, see [QUICKPACK-DESIGN.md](QUICKPACK-DESIGN.md). For vendoring non-Quicksilver repositories, see [QUICKPACK-ADAPTERS.md](QUICKPACK-ADAPTERS.md). For dependency patches, see [QUICKPACK-PATCHES.md](QUICKPACK-PATCHES.md).
 
+First [install `qpk`](../packages/quickpack/README.md#install).
+
 ---
 
 ## 1. Canonical Package Layout

@@ -269,13 +269,41 @@ fn compileUnitFcSlow(
         try cache.getOrCompileStaticFcBackground(dev, lang, source, fn_name_z, math_mode, fc)
     else
         try cache.getOrCompileStaticFc(dev, lang, source, fn_name_z, math_mode, fc);
-    if (check_aot) {
-        const jit_hits = dev.runtimeCompileCountForName(rt_mark, fn_name_z) catch 0;
-        if (jit_hits > 0) {
-            _ = checkPrecompiledHitOrMiss(true, source, math_mode, false, fn_name_z, comptime builtin.mode == .debug);
-        }
-    }
+    if (check_aot) _ = checkJitLog(dev, rt_mark, source, math_mode, fn_name_z, comptime builtin.mode == .debug);
     return pso;
+}
+
+/// Records a miss if `fn_name_z` was compiled at runtime since `mark`, or if the log no longer shows
+/// it. The second is only possible, so it does not panic. Returns `true` iff a miss was recorded.
+fn checkJitLog(
+    dev: Device,
+    mark: Device.RuntimeCompileMark,
+    source: []const u8,
+    math_mode: MathMode,
+    fn_name_z: [:0]const u8,
+    panic_on_miss: bool,
+) bool {
+    const jit_hits = dev.runtimeCompileCountForName(mark, fn_name_z) catch |err| {
+        const counted = checkPrecompiledHitOrMiss(true, source, math_mode, false, fn_name_z, false);
+        if (counted) std.log.warn("precompiled Metal unit '{s}': cannot tell if it was compiled at runtime ({s}); counted as a miss", .{ fn_name_z, @errorName(err) });
+        return counted;
+    };
+    return checkPrecompiledHitOrMiss(true, source, math_mode, jit_hits == 0, fn_name_z, panic_on_miss);
+}
+
+/// Test-only access to `checkJitLog`.
+pub fn checkJitLogForTest(
+    dev: Device,
+    mark: Device.RuntimeCompileMark,
+    source: []const u8,
+    math_mode: MathMode,
+    fn_name_z: [:0]const u8,
+    panic_on_miss: bool,
+) bool {
+    comptime {
+        if (!builtin.is_test) @compileError("checkJitLogForTest is test-only");
+    }
+    return checkJitLog(dev, mark, source, math_mode, fn_name_z, panic_on_miss);
 }
 
 /// Compile or retrieve a cached catalog `KernelBundle`.

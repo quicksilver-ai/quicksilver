@@ -10,6 +10,8 @@ It is not a full terminal library. It has no colors, no cursor control and no pr
 
 ## Install with qpk
 
+First [install `qpk`](../quickpack/README.md#install).
+
 Run this in a [`qpk` project](../quickpack/README.md#example):
 
 ```sh
