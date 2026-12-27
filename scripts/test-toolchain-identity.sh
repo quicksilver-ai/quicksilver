@@ -194,7 +194,8 @@ while [ "\$#" -gt 0 ]; do
   esac
 done
 if [ -n "\$out" ]; then
-  /usr/bin/python3 - "\$out" "\$STATE" "\$air_in" <<'PY'
+  # The system python3 does not start with the fake DEVELOPER_DIR of this test.
+  env -u DEVELOPER_DIR /usr/bin/python3 - "\$out" "\$STATE" "\$air_in" <<'PY'
 import os, pathlib, struct, sys
 out_path, state_dir, air_in = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2]), sys.argv[3]
 plat_str = (state_dir / "sdk_ver").read_text().strip()
