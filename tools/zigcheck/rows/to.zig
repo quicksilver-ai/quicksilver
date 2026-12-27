@@ -30,21 +30,6 @@ pub const rows = [_]Row{
             .{ .path = "packages/quickmlx/test/gpu/residency.zig" },
         },
         .allow = &.{
-            // The bounds check came from `src/kv/kernels.zig`, which this row does not cover (#1644).
-            .{
-                .site = .{ .path = "packages/groups/llm/test/gpu/kv_bounds.zig", .decl = "verifyBoundsGuardsOnGpuForTest" },
-                .name = "allocBuffer",
-                .count = 17,
-                .reason = "moved unchanged with the KV kernels' host code (#1644)",
-                .remover = "a rewrite of the check on test_operands",
-            },
-            .{
-                .site = .{ .path = "packages/groups/llm/test/gpu/kv_bounds.zig", .decl = "verifyBoundsGuardsOnGpuForTest" },
-                .name = "DefaultPrng",
-                .count = 1,
-                .reason = "moved unchanged with the KV kernels' host code (#1644)",
-                .remover = "a rewrite of the check on test_operands",
-            },
             // Low-level runtime/command-buffer/ring/WrapCache/CbC lifecycle tests in runtime.zig
             // that require raw buffers, arenas, or TinyConstRing/MedConstRing slot allocations.
             .{
