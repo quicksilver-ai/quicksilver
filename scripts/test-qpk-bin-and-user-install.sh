@@ -231,6 +231,7 @@ rc=0
 if [ "$rc" -ne 0 ] \
     && assert_contains "unknown-short-name" "unknown package short name" \
     && assert_contains "unknown-short-name" "qsrv" \
+    && assert_contains "unknown-short-name" "qslv" \
     && assert_contains "unknown-short-name" "quickserve" \
     && assert_contains "unknown-short-name" "quickdevice"; then
     note_pass
@@ -2310,6 +2311,33 @@ EOF
     fi
 else
     note_fail "rollback-g-and-clean-g-setup" "rollback -g / clean -g test setup failed"
+fi
+
+# `qslv` is a second link to `qsrv` (#1996). The fixture takes the `bin:` map of the real
+# quickserve manifest. Both links come and go together, also by the short name `qslv`.
+qslv_home="$work/qslv-home"
+qslv_qh="$work/qslv-qh"
+qslv_bin="$work/qslv-bin"
+qslv_pkg="$work/qslv-src/quickserve" # qpk names a `path:` package after its folder.
+mkdir -p "$qslv_home" "$qslv_qh" "$qslv_bin" "$qslv_pkg/zig-out/bin"
+{
+    printf 'package:\n  name: quickserve\n  version: 0.1.0\n  kind: lib\n  license: Apache-2.0\n'
+    awk '/^bin:/ {p=1; print; next} p && /^[^ ]/ {exit} p && NF' "$repo_root/packages/quickserve/quickpack.yaml"
+} >"$qslv_pkg/quickpack.yaml"
+echo 'Apache License, Version 2.0' >"$qslv_pkg/LICENSE"
+printf '#!/bin/sh\necho "qsrv stub $*"\n' >"$qslv_pkg/zig-out/bin/qsrv"
+chmod 0755 "$qslv_pkg/zig-out/bin/qsrv"
+if (cd "$empty_cwd" && HOME="$qslv_home" QUICKPACK_HOME="$qslv_qh" QPK_INSTALL_DIR="$qslv_bin" \
+    "$qpk" install "path:$qslv_pkg" >"$work/out.log" 2>&1) \
+    && [ -L "$qslv_bin/qsrv" ] && [ -L "$qslv_bin/qslv" ] \
+    && [ "$(readlink "$qslv_bin/qsrv")" = "$(readlink "$qslv_bin/qslv")" ] \
+    && [ "$("$qslv_bin/qslv" --version)" = "qsrv stub --version" ] \
+    && (cd "$empty_cwd" && HOME="$qslv_home" QUICKPACK_HOME="$qslv_qh" QPK_INSTALL_DIR="$qslv_bin" \
+        "$qpk" uninstall qslv >"$work/out.log" 2>&1) \
+    && [ ! -L "$qslv_bin/qsrv" ] && [ ! -L "$qslv_bin/qslv" ]; then
+    note_pass
+else
+    note_fail "qslv-second-link" "qsrv and qslv were not linked to one file, or not both removed"
 fi
 
 echo "test-qpk-bin-and-user-install: $pass_count passed, $fail_count failed"

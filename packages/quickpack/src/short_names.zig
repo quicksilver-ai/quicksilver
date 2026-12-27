@@ -41,6 +41,14 @@ pub const TABLE = [_]Entry{
         .description = "OpenAI-compatible HTTP model server CLI (`qsrv`)",
     },
     .{
+        .short_name = "qslv",
+        .package_name = "quickserve",
+        .subdir = "packages/quickserve",
+        .kind = .lib,
+        .requires_zig = true,
+        .description = "Second name of `qsrv`",
+    },
+    .{
         .short_name = "quickserve",
         .package_name = "quickserve",
         .subdir = "packages/quickserve",
@@ -108,6 +116,10 @@ test "error-path: expandSpecAlloc" {
     try std.testing.expectEqualStrings("packages/quickserve", qsrv.subdir);
     try std.testing.expect(qsrv.requires_zig);
     try std.testing.expect(lookup("nonexistent_short_name") == null);
+
+    const qslv = lookup("qslv") orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings(qsrv.package_name, qslv.package_name);
+    try std.testing.expectEqualStrings(qsrv.subdir, qslv.subdir);
 
     const spec = try expandSpecAlloc(a, qsrv);
     defer a.free(spec);
