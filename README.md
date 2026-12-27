@@ -60,7 +60,7 @@ export PATH="$PWD/zig-out/bin:$PATH"
 ### 3. Serve a model or create a `qpk` project
 
 - **Serve Qwen4 immediately:** Follow the [quicksilver-ai/qwen4 Quickstart](https://github.com/quicksilver-ai/qwen4#quickstart) to run a full Qwen4 engine with `qsrv`.
-- **Serve an existing oMLX workflow on Quicksilver:** Follow [quicksilver-ai/omlx (0mlx)](https://github.com/quicksilver-ai/omlx#run-0mlx-on-quicksilver) to run oMLX over Quicksilver's MLX-compatible Python binding (`libquicksilver`).
+- **Serve an existing oMLX workflow on Quicksilver (0MLX):** Install `0mlx` via `brew install quicksilver-ai/tap/0mlx` or follow [quicksilver-ai/omlx (0MLX)](https://github.com/quicksilver-ai/omlx#run-0mlx-on-quicksilver) to run 0MLX over Quicksilver's MLX-compatible Python binding (`libquicksilver`).
 - **Start a new `qpk` project** (in a folder outside this repository, since the repository root has its own `quickpack.yaml`):
 
 ```sh
