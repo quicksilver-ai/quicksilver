@@ -3298,7 +3298,8 @@ def main():
             locked = lock_text("a")
             assert locked == lock_text("c"), f"{case}: the lock depends on the machine:\n--- A ---\n{locked}\n--- C ---\n{lock_text('c')}"
             assert "adapter: monorepo_closure" in locked, locked
-            for step in (["install", "--frozen"], ["verify"], ["install", "--frozen"], ["install"], ["verify"]):
+            # The scan accepts the declared program of a ready-built package, as the install did (#1958).
+            for step in (["install", "--frozen"], ["verify"], ["install", "--frozen"], ["install"], ["verify"], ["scan", ".quickpack"]):
                 for host, (project, env) in hosts.items():
                     run_cmd([qpk, *step, "--endpoint", "cpu"], cwd=project, env=env)
                     assert lock_text(host) == locked, f"{case}: qpk {' '.join(step)} on {host} changed the lock:\n{lock_text(host)}"
