@@ -114,8 +114,8 @@ qs_fus__llm_kv_cow_copy_bf16
 | [rdna_attn](rdna_attn/README.md) | Attention, and picking the blocks for it, in AMD assembly. | A test program for AMD |
 | [rdna_sampling](rdna_sampling/README.md) | Pick the 512 most likely tokens, in AMD assembly. | A test program for AMD |
 | [rdna_recurrent](rdna_recurrent/README.md) | Update a state that sums up earlier tokens, in AMD assembly. | A test program for AMD runs one of the four |
-| [rdna_matmul](rdna_matmul/README.md) | Matrix multiply for the prompt, in AMD assembly. | Nothing yet. CI only assembles and checks them. |
-| [rdna_moe](rdna_moe/README.md) | The experts of a model, for the prompt, in AMD assembly. | Nothing yet. CI only assembles and checks them. |
+| [rdna_matmul](rdna_matmul/README.md) | Matrix multiply for the prompt and for each new token, in AMD assembly. | A test program for AMD runs the 16 `c2048` kernels |
+| [rdna_moe](rdna_moe/README.md) | The experts of a model, in AMD assembly. | A test program for AMD runs the six `63fd4bb` prefill kernels |
 | [rdna_drafter](rdna_drafter/README.md) | A small model that guesses the next tokens, in AMD assembly. | Nothing yet. CI only assembles and checks them. |
 | [common](common/README.md) | The shared header that lets one source run on several GPU types. | Most other groups |
 

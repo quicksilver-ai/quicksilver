@@ -911,6 +911,92 @@ def t18_project_lock_concurrency_and_reclaim(root):
     print("PASS t18d-gc-reclaim-unpublished", flush=True)
 
 
+def t19_two_commands_at_once_lose_nothing(root):
+    """#1976: one command stops at a pause point, another one runs, then the first goes on."""
+    import time
+
+    def paused(args, point, env=None):
+        proc = start(args, f"pause:{point}", env)
+        _, status = os.waitpid(proc.pid, os.WUNTRACED)
+        require(os.WIFSTOPPED(status), f"{args} did not reach {point}")
+        return proc
+
+    def resume(proc):
+        os.kill(proc.pid, signal.SIGCONT)
+        out, _ = proc.communicate(timeout=HANG_LIMIT_S)
+        return proc.returncode, out
+
+    def folder(name):
+        path = root / name
+        path.mkdir()
+        os.chdir(path)
+        for sub in ("home", "tmp"):
+            (path / sub).mkdir()
+
+    def package(name):
+        pkg = Path(name).resolve()
+        (pkg / "bin").mkdir(parents=True)
+        (pkg / "LICENSE").write_text("MIT License\nPermission is hereby granted, free of charge, without restriction.\n")
+        (pkg / "bin" / name).write_text(f"#!/bin/sh\necho {name}\n")
+        (pkg / "bin" / name).chmod(0o755)
+        (pkg / "quickpack.yaml").write_text(
+            f"package:\n  name: {name}\n  version: 1.0.0\n  kind: lib\n  license: MIT\nbin:\n  {name}: bin/{name}\n")
+        return f"path:{pkg}"
+
+    point = "before-manifest-create"
+
+    folder("t19-init")
+    first = paused(("init", "first"), point)
+    run(("init", "second"))
+    code, log = resume(first)
+    require(code == 1 and "already exists" in log, f"init did not refuse the new manifest (exit {code}):\n{log}")
+    require("name: second" in manifest_file.read_text(), "init replaced a manifest that another command had written")
+    print("PASS t19a-init", flush=True)
+
+    folder("t19-first-user-package")
+    specs = [package("one"), package("two")]
+    first = paused(("add", "-g", specs[0], "--no-install", "--kind", "lib"), point)
+    run(("add", "-g", specs[1], "--no-install", "--kind", "lib"))
+    code, log = resume(first)
+    require(code == 0, f"the first add failed:\n{log}")
+    user = Path("qpk-home/global/quickpack.yaml").read_text()
+    require("  one:\n" in user and "  two:\n" in user, f"a user package was lost:\n{user}")
+    print("PASS t19b-first-user-package", flush=True)
+
+    folder("t19-adapt")
+    Path("repo").mkdir()
+    Path("repo/Cargo.toml").write_text('[package]\nname = "repo"\nversion = "1.0.0"\n')
+    first = paused(("adapt", "repo", "--write"), point)
+    Path("repo/quickpack.yaml").write_text("package:\n  name: mine\n")
+    code, log = resume(first)
+    require(code == 0 and "already has a native" in log, f"adapt did not see the new manifest (exit {code}):\n{log}")
+    require("name: mine" in Path("repo/quickpack.yaml").read_text(), "adapt replaced a manifest that another command had written")
+    print("PASS t19c-adapt", flush=True)
+
+    folder("t19-clean")
+    specs = [package("one"), package("two")]
+    links = {"QPK_INSTALL_DIR": str(Path("links").resolve())}
+    add = ("install", "-g", "--no-modify-path")
+    finish(start((*add, specs[0]), extra_env=links))
+    require(Path("links/one").exists(), "the first command was not linked")
+    first = paused(("clean", "-g"), "clean-before-links", links)
+    second = start((*add, specs[1]), extra_env=links)
+    # The install either waits for the lock or has finished by then; both are fine.
+    end = time.monotonic() + 3
+    while second.poll() is None and time.monotonic() < end:
+        time.sleep(0.05)
+    code, log = resume(first)
+    require(code == 0, f"clean failed:\n{log}")
+    finish(second)
+    names = sorted(link.name for link in Path("links").iterdir() if link.is_symlink())
+    require("two" in names, "clean removed the command of a package that was installed after it")
+    # `one` is still in the manifest, so the install may have brought it back. No link may point nowhere.
+    for name in names:
+        require(Path("links", name).exists() and subprocess.check_output([f"links/{name}"], text=True) == f"{name}\n",
+                f"the command {name} does not work")
+    print("PASS t19d-clean", flush=True)
+
+
 original = Path.cwd()
 with tempfile.TemporaryDirectory(prefix="qpk-recovery-") as tmp:
     root = Path(tmp).resolve()
@@ -935,6 +1021,7 @@ with tempfile.TemporaryDirectory(prefix="qpk-recovery-") as tmp:
         t16_enospc_patch_edit_manifest(root)
         t17_patch_edit_post_rename_sync_preserves_overlay(root)
         t18_project_lock_concurrency_and_reclaim(root)
+        t19_two_commands_at_once_lose_nothing(root)
     finally:
         os.chdir(original)
         for cur, dirs, files in os.walk(root):

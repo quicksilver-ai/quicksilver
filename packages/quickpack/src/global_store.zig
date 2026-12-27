@@ -300,8 +300,10 @@ pub fn ensureGlobalProjectDir(a: Allocator, home_env: home_env_mod.HomeEnv, auto
     if (auto_init_manifest) {
         const existing = fsopen.statOptional(a, global_dir.fd, manifest.MANIFEST_FILE, .{ .source = .project, .max_bytes = 0 }, .file) catch |err| return mapFsErr(err);
         if (existing == null) {
+            @import("activation.zig").checkpoint("pause:before-manifest-create") catch return error.IoFailed;
             const init_yaml = "package:\n  name: global\n  version: 0.0.0\n";
-            fsopen.replaceFile(a, global_dir.fd, manifest.MANIFEST_FILE, init_yaml, .{ .source = .project, .max_bytes = 0 }) catch |err| return mapFsErr(err);
+            // Another command may have written the first user package meanwhile: its file stays.
+            _ = fsopen.createNewFile(a, global_dir.fd, manifest.MANIFEST_FILE, init_yaml) catch |err| return mapFsErr(err);
         }
     }
 

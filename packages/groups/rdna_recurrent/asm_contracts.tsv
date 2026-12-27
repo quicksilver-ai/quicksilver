@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # Single-owner AMDGPU assembly kernel descriptor contracts for `packages/groups/rdna_recurrent/`.
-# Status: NOT VERIFIED ON HARDWARE (pending live Strix Halo HSA parity run; gfx1201 is build-and-inspect only).
+# Status: Legacy 03a86340 kernels NOT VERIFIED ON HARDWARE via standalone runner; Wave 1B 63fd4bb gfx1151 kernels VERIFIED ON LIVE STRIX HALO via scripts/run-rdna-plasm63-pf-aux-hsa-parity.sh (gfx1201 is build-and-inspect only).
 # Checked in CI by `qs-kg-validate hsaco` against pinned `llvm-readobj` JSON output of the
 # assembled + linked HSACO code object (both standalone and combined with C++ `.qk.hpp`).
 rel_path	chip	entry	lds_bytes	kernarg_bytes	vgpr_count	sgpr_count	wave_size	fp_mode	sgpr_inputs	vgpr_inputs
@@ -12,3 +12,16 @@ kernels/gfx1151/k_delta128_cb.s	gfx1151	k_delta128_cb	0	128	98	-	32	r32=0,r16=0,
 kernels/gfx1201/k_delta128_b8_fast.s	gfx1201	k_delta128_b8_fast	0	128	96	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
 kernels/gfx1201/k_delta128_b8_sparse.s	gfx1201	k_delta128_b8_sparse	0	128	96	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
 kernels/gfx1201/k_delta128_cb.s	gfx1201	k_delta128_cb	0	128	96	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
+kernels/gfx1151/pf_gdn_scan_h.s	gfx1151	pf_gdn_scan_h	41472	96	256	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
+kernels/gfx1151/pf_conv_c.s	gfx1151	pf_conv_c	0	40	48	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
+kernels/gfx1151/pf_hc_cn.s	gfx1151	pf_hc_cn	1024	96	128	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
+kernels/gfx1151/pf_hc_silu.s	gfx1151	pf_hc_silu	0	24	32	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
+kernels/gfx1151/pf_misc_ple_gate.s	gfx1151	pf_misc_ple_gate	32	32	32	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
+kernels/gfx1151/pf_misc_ple_conv.s	gfx1151	pf_misc_ple_conv	0	48	88	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
+kernels/gfx1151/pf_misc_rowdot.s	gfx1151	pf_misc_rowdot	0	24	136	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
+kernels/gfx1151/pf_misc_rowcopy.s	gfx1151	pf_misc_rowcopy	0	32	8	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
+kernels/gfx1201/pf_conv_c.s	gfx1201	pf_conv_c	0	40	48	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
+kernels/gfx1201/pf_misc_ple_gate.s	gfx1201	pf_misc_ple_gate	32	32	32	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
+kernels/gfx1201/pf_misc_ple_conv.s	gfx1201	pf_misc_ple_conv	0	48	88	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
+kernels/gfx1201/pf_misc_rowdot.s	gfx1201	pf_misc_rowdot	0	24	136	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
+kernels/gfx1201/pf_misc_rowcopy.s	gfx1201	pf_misc_rowcopy	0	32	8	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
