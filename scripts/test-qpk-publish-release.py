@@ -2676,7 +2676,8 @@ def main():
                 r_nm_frozen.returncode != 0
                 and "has no ready-built release asset available" in r_nm_frozen.stderr
                 and "untagged-build-lib" in r_nm_frozen.stderr
-                and "qpk lock --from-source" in r_nm_frozen.stderr
+                and "`qpk lock --from-source` or `qpk update --from-source pkg-so-pb`" in r_nm_frozen.stderr
+                and "qpk install --from-source" not in r_nm_frozen.stderr
                 and "UnboundEdge" not in r_nm_frozen.stderr
             ), f"expected B1 refusal on no-match host: rc={r_nm_frozen.returncode}\n{r_nm_frozen.stderr}"
             assert not os.path.exists(os.path.join(c_so_nm, ".quickpack/libs/pkg-so-pb/built.marker"))
@@ -2686,9 +2687,10 @@ def main():
             r_nm_off = run_cmd([qpk, "install", "--offline", "--endpoint", "cpu"], cwd=c_so_nm, env=nm_t18_env, check=False)
             assert (
                 r_nm_off.returncode != 0
-                and "has no ready-built release asset available" in r_nm_off.stderr
+                and "an online install fetches the ready-built asset" in r_nm_off.stderr
                 and "untagged-build-lib" in r_nm_off.stderr
-                and "qpk lock --from-source" in r_nm_off.stderr
+                and "`qpk lock --from-source` or `qpk update --from-source pkg-so-pb`" in r_nm_off.stderr
+                and "qpk install --from-source" not in r_nm_off.stderr
                 and "UnboundEdge" not in r_nm_off.stderr
             ), f"expected B1-r refusal on cold --offline (no-match host): rc={r_nm_off.returncode}\n{r_nm_off.stderr}"
             assert not os.path.exists(os.path.join(c_so_nm, ".quickpack/libs/pkg-so-pb/built.marker"))
@@ -2705,9 +2707,10 @@ def main():
         r_pb_off = run_cmd([qpk, "install", "--offline", "--endpoint", "cpu"], cwd=c_so_pb, env=nm_t18_env, check=False)
         assert (
             r_pb_off.returncode != 0
-            and "has no ready-built release asset available" in r_pb_off.stderr
+            and "an online install fetches the ready-built asset" in r_pb_off.stderr
             and "untagged-build-lib" in r_pb_off.stderr
-            and "qpk lock --from-source" in r_pb_off.stderr
+            and "`qpk lock --from-source` or `qpk update --from-source pkg-so-pb`" in r_pb_off.stderr
+            and "qpk install --from-source" not in r_pb_off.stderr
             and "UnboundEdge" not in r_pb_off.stderr
         ), f"expected B1-r refusal on cold --offline (matching host): rc={r_pb_off.returncode}\n{r_pb_off.stderr}"
         assert not os.path.exists(os.path.join(c_so_pb, ".quickpack/libs/pkg-so-pb/built.marker"))
@@ -2722,9 +2725,10 @@ def main():
         r_apioff = run_cmd([qpk, "install", "--endpoint", "cpu"], cwd=c_so_pb, env=apioff_env, check=False)
         assert (
             r_apioff.returncode != 0
-            and "has no ready-built release asset available" in r_apioff.stderr
+            and "an online install fetches the ready-built asset" in r_apioff.stderr
             and "untagged-build-lib" in r_apioff.stderr
-            and "qpk lock --from-source" in r_apioff.stderr
+            and "`qpk lock --from-source` or `qpk update --from-source pkg-so-pb`" in r_apioff.stderr
+            and "qpk install --from-source" not in r_apioff.stderr
             and "UnboundEdge" not in r_apioff.stderr
         ), f"expected B1-r refusal on QPK_GITHUB_API_URL=off: rc={r_apioff.returncode}\n{r_apioff.stderr}"
         assert not os.path.exists(os.path.join(c_so_pb, ".quickpack/libs/pkg-so-pb/built.marker"))
@@ -2741,7 +2745,8 @@ def main():
             r_untrusted.returncode != 0
             and "has no ready-built release asset available" in r_untrusted.stderr
             and "untagged-build-lib" in r_untrusted.stderr
-            and "qpk lock --from-source" in r_untrusted.stderr
+            and "`qpk lock --from-source` or `qpk update --from-source pkg-so-pb`" in r_untrusted.stderr
+            and "qpk install --from-source" not in r_untrusted.stderr
             and "UnboundEdge" not in r_untrusted.stderr
         ), f"expected B1-r refusal on untrusted publisher fallback: rc={r_untrusted.returncode}\n{r_untrusted.stderr}"
         assert not os.path.exists(os.path.join(c_so_pb, ".quickpack/libs/pkg-so-pb/built.marker"))
@@ -2910,6 +2915,473 @@ def main():
                 f.write(orig_pb_sig)
 
         print("PASS T19 (#1810): publish --check/--apply and install share single-owner version/asset validation with clear diagnostics")
+
+        # ── T20 (#1807): explicit `source_layout` (`package_root` | `closure`) + legacy probe ──
+        # 1. Auto-built package-root archive with vendored same-named inner dir (`zlib/zlib` hijack).
+        pdir_pr = os.path.join(repo_dir, "packages/pkg-layout-pr")
+        os.makedirs(os.path.join(pdir_pr, "packages/pkg-layout-pr"), exist_ok=True)
+        with open(os.path.join(pdir_pr, "quickpack.yaml"), "w") as f:
+            f.write(
+                "package:\n"
+                "  name: pkg-layout-pr\n"
+                "  version: 0.1.0\n"
+                "  kind: lib\n"
+                "  license: Apache-2.0\n"
+            )
+        with open(os.path.join(pdir_pr, "origin.txt"), "w") as f:
+            f.write("real-package-root\n")
+        with open(os.path.join(pdir_pr, "packages/pkg-layout-pr/quickpack.yaml"), "w") as f:
+            f.write(
+                "package:\n"
+                "  name: hijacked-inner\n"
+                "  version: 0.1.0\n"
+                "  kind: lib\n"
+                "  license: Apache-2.0\n"
+            )
+        with open(os.path.join(pdir_pr, "packages/pkg-layout-pr/origin.txt"), "w") as f:
+            f.write("hijacked-inner\n")
+
+        # 2. Monorepo closure package (`packages/pkg-layout-cl` + sibling `packages/pkg-layout-helper`).
+        pdir_cl = os.path.join(repo_dir, "packages/pkg-layout-cl")
+        pdir_cl_h = os.path.join(repo_dir, "packages/pkg-layout-helper")
+        os.makedirs(pdir_cl, exist_ok=True)
+        os.makedirs(pdir_cl_h, exist_ok=True)
+        with open(os.path.join(pdir_cl_h, "helper.txt"), "w") as f:
+            f.write("sibling-helper-ok\n")
+        with open(os.path.join(pdir_cl, "quickpack.yaml"), "w") as f:
+            f.write(
+                "package:\n"
+                "  name: pkg-layout-cl\n"
+                "  version: 0.1.0\n"
+                "  kind: lib\n"
+                "  license: Apache-2.0\n"
+                "scripts:\n"
+                "  check_helper: cat ../pkg-layout-helper/helper.txt\n"
+            )
+        run_cmd(["git", "add", "-A"], cwd=repo_dir)
+        run_cmd(["git", "commit", "-m", "add pkg-layout-pr and pkg-layout-cl for #1807"], cwd=repo_dir)
+        run_cmd(["git", "push", "origin", "main"], cwd=repo_dir)
+
+        r_pub_pr = run_cmd(
+            [qpk, "publish", "--apply", "--yes", "--package", "pkg-layout-pr", "--sign-key", ssh_sign_priv],
+            cwd=repo_dir,
+            env=base_env,
+        )
+        assert "published pkg-layout-pr-v0.1.0" in r_pub_pr.stdout, r_pub_pr.stdout
+        rel_pr_json = json.loads(open(state.asset_path("pkg-layout-pr-v0.1.0", "release.json"), "rb").read().decode("utf-8"))
+        assert rel_pr_json.get("source_layout") == "package_root", rel_pr_json
+        assert "source_subdir" not in rel_pr_json, rel_pr_json
+
+        # Build supplied closure tarball for pkg-layout-cl.
+        cl_tar = os.path.join(work, "pkg-layout-cl-0.1.0-source.tar.gz")
+        run_cmd(
+            ["tar", "-C", repo_dir, "-czf", cl_tar, "LICENSE", "quickpack.yaml", "packages/pkg-layout-cl", "packages/pkg-layout-helper"],
+        )
+        r_pub_cl = run_cmd(
+            [
+                qpk, "publish", "--apply", "--yes", "--package", "pkg-layout-cl",
+                "--source-archive", cl_tar, "--sign-key", ssh_sign_priv,
+            ],
+            cwd=repo_dir,
+            env=base_env,
+        )
+        assert "published pkg-layout-cl-v0.1.0" in r_pub_cl.stdout, r_pub_cl.stdout
+        rel_cl_json = json.loads(open(state.asset_path("pkg-layout-cl-v0.1.0", "release.json"), "rb").read().decode("utf-8"))
+        assert rel_cl_json.get("source_layout") == "closure", rel_cl_json
+        assert rel_cl_json.get("source_subdir") == "packages/pkg-layout-cl", rel_cl_json
+
+        t20_home = os.path.join(work, "t20-user-home")
+        os.makedirs(t20_home, exist_ok=True)
+        t20_env = t14_env.copy()
+        t20_env["HOME"] = t20_home
+        t20_env["QUICKPACK_HOME"] = os.path.join(work, "t20-qpk-home")
+        os.makedirs(t20_env["QUICKPACK_HOME"], exist_ok=True)
+        run_cmd([qpk, "trust", "add", "demo", ssh_sign_pub], env=t20_env)
+
+        # 20a: package_root blocks vendored inner folder hijack (stays at root even with dep.subdir set).
+        c_pr = os.path.join(work, "consumer-t20-pr")
+        os.makedirs(c_pr, exist_ok=True)
+        with open(os.path.join(c_pr, "quickpack.yaml"), "w") as f:
+            f.write(
+                "package:\n  name: c-t20-pr\n  version: 0.1.0\n  license: Apache-2.0\n"
+                "libs:\n  pkg-layout-pr:\n    source: github\n    repo: demo/monorepo\n"
+                "    subdir: packages/pkg-layout-pr\n    version: \"^0.1.0\"\n"
+            )
+        run_cmd([qpk, "lock", "--from-source", "--endpoint", "cpu"], cwd=c_pr, env=t20_env)
+        run_cmd([qpk, "install", "--frozen", "--endpoint", "cpu"], cwd=c_pr, env=t20_env)
+        assert open(os.path.join(c_pr, ".quickpack/libs/pkg-layout-pr/origin.txt")).read().strip() == "real-package-root"
+        # `package.kind` and `package.header` were never part of the lock fingerprint. If they were,
+        # every lock written by an earlier qpk for a project that sets them would be refused.
+        with open(os.path.join(c_pr, "quickpack.yaml")) as f:
+            c_pr_yaml = f.read()
+        with open(os.path.join(c_pr, "quickpack.yaml"), "w") as f:
+            f.write(c_pr_yaml.replace("  version: 0.1.0\n", "  version: 0.1.0\n  kind: lib\n  header: include/c.h\n", 1))
+        run_cmd([qpk, "install", "--frozen", "--endpoint", "cpu"], cwd=c_pr, env=t20_env)
+
+        # 20b: closure refuses missing subdir and mismatched subdir with exact guidance.
+        c_cl_nosub = os.path.join(work, "consumer-t20-cl-nosub")
+        os.makedirs(c_cl_nosub, exist_ok=True)
+        with open(os.path.join(c_cl_nosub, "quickpack.yaml"), "w") as f:
+            f.write(
+                "package:\n  name: c-t20-nosub\n  version: 0.1.0\n  license: Apache-2.0\n"
+                "libs:\n  pkg-layout-cl:\n    source: github\n    repo: demo/monorepo\n"
+                "    version: \"^0.1.0\"\n"
+            )
+        r_nosub = run_cmd([qpk, "lock", "--from-source", "--endpoint", "cpu"], cwd=c_cl_nosub, env=t20_env, check=False)
+        assert r_nosub.returncode != 0 and "source_layout=closure (package at 'packages/pkg-layout-cl')" in r_nosub.stderr and "set subdir: packages/pkg-layout-cl" in r_nosub.stderr, r_nosub.stderr
+
+        c_cl_badsub = os.path.join(work, "consumer-t20-cl-badsub")
+        os.makedirs(c_cl_badsub, exist_ok=True)
+        with open(os.path.join(c_cl_badsub, "quickpack.yaml"), "w") as f:
+            f.write(
+                "package:\n  name: c-t20-badsub\n  version: 0.1.0\n  license: Apache-2.0\n"
+                "libs:\n  pkg-layout-cl:\n    source: github\n    repo: demo/monorepo\n"
+                "    subdir: packages/wrong-dir\n    version: \"^0.1.0\"\n"
+            )
+        r_badsub = run_cmd([qpk, "lock", "--from-source", "--endpoint", "cpu"], cwd=c_cl_badsub, env=t20_env, check=False)
+        assert r_badsub.returncode != 0 and "packages/wrong-dir" in r_badsub.stderr and "update subdir: packages/pkg-layout-cl" in r_badsub.stderr, r_badsub.stderr
+
+        # 20c: closure with matching subdir + aliased dep name (`my-cl-alias`, preserving `qpk add --name`)
+        # succeeds across lock/frozen/offline and preserves sibling helper + synthesized monorepo_closure adapter!
+        c_cl_ok = os.path.join(work, "consumer-t20-cl-ok")
+        os.makedirs(c_cl_ok, exist_ok=True)
+        with open(os.path.join(c_cl_ok, "quickpack.yaml"), "w") as f:
+            f.write(
+                "package:\n  name: c-t20-ok\n  version: 0.1.0\n  license: Apache-2.0\n"
+                "libs:\n  my-cl-alias:\n    source: github\n    repo: demo/monorepo\n"
+                "    subdir: packages/pkg-layout-cl\n    version: \"^0.1.0\"\n"
+            )
+        run_cmd([qpk, "lock", "--from-source", "--endpoint", "cpu"], cwd=c_cl_ok, env=t20_env)
+        lock_cl = open(os.path.join(c_cl_ok, "quickpack.lock")).read()
+        assert "adapter: monorepo_closure" in lock_cl, lock_cl
+        run_cmd([qpk, "install", "--frozen", "--endpoint", "cpu"], cwd=c_cl_ok, env=t20_env)
+        assert os.path.isfile(os.path.join(c_cl_ok, ".quickpack/libs/my-cl-alias/packages/pkg-layout-helper/helper.txt"))
+        assert os.path.isfile(os.path.join(c_cl_ok, ".quickpack/libs/my-cl-alias/.quickpack-adapted.yaml"))
+        run_cmd([qpk, "clean"], cwd=c_cl_ok, env=t20_env)
+        run_cmd([qpk, "install", "--offline", "--endpoint", "cpu"], cwd=c_cl_ok, env=t20_env)
+        assert os.path.isfile(os.path.join(c_cl_ok, ".quickpack/libs/my-cl-alias/packages/pkg-layout-helper/helper.txt"))
+
+        # `qpk add` takes the kind from the package, not from the repository's root quickpack.yaml in the closure.
+        c_cl_add = os.path.join(work, "consumer-t20-cl-add")
+        os.makedirs(c_cl_add)
+        with open(os.path.join(c_cl_add, "quickpack.yaml"), "w") as f:
+            f.write("package:\n  name: c-t20-add\n  version: 0.1.0\n  license: Apache-2.0\n")
+        run_cmd([qpk, "add", "--endpoint", "cpu", "github:demo/monorepo//packages/pkg-layout-cl@^0.1.0"], cwd=c_cl_add, env=t20_env)
+        cl_add_yaml = open(os.path.join(c_cl_add, "quickpack.yaml")).read()
+        assert "\nlibs:\n  pkg-layout-cl:" in cl_add_yaml, cl_add_yaml
+        assert os.path.isdir(os.path.join(c_cl_add, ".quickpack/libs/pkg-layout-cl/packages/pkg-layout-cl"))
+
+        # A closure's build command runs in the package folder and can read a sibling.
+        pdir_clb = os.path.join(repo_dir, "packages/pkg-layout-build")
+        os.makedirs(pdir_clb)
+        with open(os.path.join(pdir_clb, "answer.c"), "w") as f:
+            f.write("int cl_answer(void) { return 42; }\n")
+        clb_build = "cp ../pkg-layout-helper/helper.txt marker.txt && mkdir -p out && cc -shared -fPIC answer.c -o out/libclanswer"
+        with open(os.path.join(pdir_clb, "quickpack.yaml"), "w") as f:
+            f.write(
+                "package:\n  name: pkg-layout-build\n  version: 0.1.0\n  kind: lib\n  license: Apache-2.0\n"
+                "entrypoints:\n  default:\n    library: out/libclanswer{ext}\n    symbol: cl_answer\n"
+                f"    build:\n      macos: {clb_build}.dylib\n      linux: {clb_build}.so\n"
+            )
+        run_cmd(["git", "add", "-A"], cwd=repo_dir)
+        run_cmd(["git", "commit", "-m", "add pkg-layout-build"], cwd=repo_dir)
+        run_cmd(["git", "push", "origin", "main"], cwd=repo_dir)
+        clb_tar = os.path.join(work, "pkg-layout-build-0.1.0-source.tar.gz")
+        run_cmd(["tar", "-C", repo_dir, "-czf", clb_tar, "LICENSE", "packages/pkg-layout-build", "packages/pkg-layout-helper"])
+        run_cmd(
+            [
+                qpk, "publish", "--apply", "--yes", "--package", "pkg-layout-build",
+                "--source-archive", clb_tar, "--sign-key", ssh_sign_priv,
+            ],
+            cwd=repo_dir,
+            env=base_env,
+        )
+        c_clb = os.path.join(work, "consumer-t20-cl-build")
+        os.makedirs(c_clb)
+        with open(os.path.join(c_clb, "quickpack.yaml"), "w") as f:
+            f.write(
+                "package:\n  name: c-t20-build\n  version: 0.1.0\n  license: Apache-2.0\n"
+                "libs:\n  pkg-layout-build:\n    source: github\n    repo: demo/monorepo\n"
+                "    subdir: packages/pkg-layout-build\n    version: \"^0.1.0\"\n"
+            )
+        for step in (["lock", "--from-source"], ["approve", "pkg-layout-build"], ["install"], ["install", "--frozen"]):
+            run_cmd([qpk, *step, "--endpoint", "cpu"], cwd=c_clb, env=t20_env)
+        clb_slot = os.path.join(c_clb, ".quickpack/libs/pkg-layout-build/packages/pkg-layout-build")
+        assert open(os.path.join(clb_slot, "marker.txt")).read() == "sibling-helper-ok\n"
+        assert os.path.isfile(os.path.join(clb_slot, "out/libclanswer" + (".dylib" if host_os == "macos" else ".so")))
+
+        # An explicit consumer `adapter:` still wins over the closure's own manifest.
+        c_cl_ov = os.path.join(work, "consumer-t20-cl-overlay")
+        os.makedirs(c_cl_ov, exist_ok=True)
+        with open(os.path.join(c_cl_ov, "quickpack.yaml"), "w") as f:
+            f.write(
+                "package:\n  name: c-t20-ov\n  version: 0.1.0\n  license: Apache-2.0\n"
+                "libs:\n  pkg-layout-cl:\n    source: github\n    repo: demo/monorepo\n"
+                "    subdir: packages/pkg-layout-cl\n    version: \"^0.1.0\"\n"
+                "    adapter:\n      language: c-from-consumer\n"
+            )
+        r_ov = run_cmd([qpk, "lock", "--from-source", "--endpoint", "cpu"], cwd=c_cl_ov, env=t20_env)
+        assert "using your adapter: setting instead of the package's own packages/pkg-layout-cl/quickpack.yaml" in r_ov.stderr, r_ov.stderr
+        assert "adapter: overlay" in open(os.path.join(c_cl_ov, "quickpack.lock")).read()
+        run_cmd([qpk, "install", "--frozen", "--endpoint", "cpu"], cwd=c_cl_ov, env=t20_env)
+        assert "c-from-consumer" in open(os.path.join(c_cl_ov, ".quickpack/libs/pkg-layout-cl/.quickpack-adapted.yaml")).read()
+        # It works on the package folder, as for a git source with `subdir:`.
+        assert "name: pkg-layout-cl" in open(os.path.join(c_cl_ov, ".quickpack/libs/pkg-layout-cl/quickpack.yaml")).read()
+        assert not os.path.exists(os.path.join(c_cl_ov, ".quickpack/libs/pkg-layout-cl/packages"))
+
+        # 20d: Legacy release.json omitting `source_layout` resolves unique match (root or subdir) and refuses 0 matches.
+        cl_rel_p = state.asset_path("pkg-layout-cl-v0.1.0", "release.json")
+        cl_sums_p = state.asset_path("pkg-layout-cl-v0.1.0", "SHA256SUMS")
+        cl_sig_p = state.asset_path("pkg-layout-cl-v0.1.0", "SHA256SUMS.sig")
+        orig_cl_rel = open(cl_rel_p, "rb").read()
+        orig_cl_sums = open(cl_sums_p, "rb").read()
+        orig_cl_sig = open(cl_sig_p, "rb").read()
+        try:
+            def resign_cl(mut_dict):
+                mb = (json.dumps(mut_dict, indent=2) + "\n").encode("utf-8")
+                with open(cl_rel_p, "wb") as f:
+                    f.write(mb)
+                msha = hashlib.sha256(mb).hexdigest()
+                lines = [
+                    f"{msha}  release.json" if ln.endswith("  release.json") else ln
+                    for ln in orig_cl_sums.decode("utf-8").splitlines()
+                ]
+                with open(cl_sums_p, "wb") as f:
+                    f.write(("\n".join(lines) + "\n").encode("utf-8"))
+                if os.path.exists(cl_sig_p):
+                    os.remove(cl_sig_p)
+                run_cmd(["ssh-keygen", "-Y", "sign", "-f", ssh_sign_priv, "-n", "qpk-release", cl_sums_p])
+
+            leg_d = json.loads(orig_cl_rel.decode("utf-8"))
+            leg_d.pop("source_layout", None)
+            leg_d.pop("source_subdir", None)
+            resign_cl(leg_d)
+
+            c_leg_ok = os.path.join(work, "consumer-t20-leg-ok")
+            os.makedirs(c_leg_ok, exist_ok=True)
+            with open(os.path.join(c_leg_ok, "quickpack.yaml"), "w") as f:
+                f.write(
+                    "package:\n  name: c-t20-leg\n  version: 0.1.0\n  license: Apache-2.0\n"
+                    "libs:\n  pkg-layout-cl:\n    source: github\n    repo: demo/monorepo\n"
+                    "    subdir: packages/pkg-layout-cl\n    version: \"^0.1.0\"\n"
+                )
+            run_cmd([qpk, "lock", "--from-source", "--endpoint", "cpu"], cwd=c_leg_ok, env=t20_env)
+            assert "adapter: monorepo_closure" in open(os.path.join(c_leg_ok, "quickpack.lock")).read()
+
+            # Wrong package name in release.json (0 matching candidates) -> refused!
+            leg_bad = dict(leg_d)
+            leg_bad["package"] = "wrong-package-name"
+            resign_cl(leg_bad)
+            c_leg_bad = os.path.join(work, "consumer-t20-leg-bad")
+            os.makedirs(c_leg_bad, exist_ok=True)
+            with open(os.path.join(c_leg_bad, "quickpack.yaml"), "w") as f:
+                f.write(
+                    "package:\n  name: c-t20-leg-bad\n  version: 0.1.0\n  license: Apache-2.0\n"
+                    "libs:\n  pkg-layout-cl:\n    source: github\n    repo: demo/monorepo\n"
+                    "    subdir: packages/pkg-layout-cl\n    version: \"^0.1.0\"\n"
+                )
+            r_leg_bad = run_cmd([qpk, "lock", "--from-source", "--endpoint", "cpu"], cwd=c_leg_bad, env=t20_env, check=False)
+            assert r_leg_bad.returncode != 0 and "wrong-package-name" in r_leg_bad.stderr, r_leg_bad.stderr
+        finally:
+            with open(cl_rel_p, "wb") as f:
+                f.write(orig_cl_rel)
+            with open(cl_sums_p, "wb") as f:
+                f.write(orig_cl_sums)
+            with open(cl_sig_p, "wb") as f:
+                f.write(orig_cl_sig)
+        print("PASS T20 (#1807): source_layout package_root|closure, hijack prevention, alias preservation, monorepo_closure offline replay, and legacy probe")
+
+        # ── T22 (#1807): one lock for every machine. A trusts the publisher and takes the ready-built archive;
+        # C does not, so it takes the source archive (a closure) ──
+        both_yaml = (
+            "package:\n  name: pkg-layout-both\n  version: 0.1.0\n  kind: lib\n  license: Apache-2.0\n"
+            "bin:\n  both-tool: bin/both-tool\n"
+        )
+        pdir_both = os.path.join(repo_dir, "packages/pkg-layout-both")
+        os.makedirs(pdir_both)
+        with open(os.path.join(pdir_both, "quickpack.yaml"), "w") as f:
+            f.write(both_yaml)
+        run_cmd(["git", "add", "-A"], cwd=repo_dir)
+        run_cmd(["git", "commit", "-m", "add pkg-layout-both"], cwd=repo_dir)
+        run_cmd(["git", "push", "origin", "main"], cwd=repo_dir)
+        both_src = os.path.join(work, "pkg-layout-both-0.1.0-source.tar.gz")
+        run_cmd(["tar", "-C", repo_dir, "-czf", both_src, "LICENSE", "quickpack.yaml", "packages/pkg-layout-both", "packages/pkg-layout-helper"])
+
+        # A ready-built archive with another quickpack.yaml is refused.
+        bad_tar, bad_meta = make_so_prebuilt("pkg-layout-both", "bin/both-tool", both_yaml + "scripts:\n  extra: echo extra\n")
+        r_bad_both = run_cmd(
+            [
+                qpk, "publish", "--check", "--package", "pkg-layout-both",
+                "--source-archive", both_src, "--asset", f"{bad_tar}={bad_meta}",
+            ],
+            cwd=repo_dir,
+            env=base_env,
+            check=False,
+        )
+        assert r_bad_both.returncode != 0 and "differs from the package's quickpack.yaml" in r_bad_both.stderr, r_bad_both.stderr
+
+        both_tar, both_meta = make_so_prebuilt("pkg-layout-both", "bin/both-tool", both_yaml)
+        run_cmd(
+            [
+                qpk, "publish", "--apply", "--yes", "--package", "pkg-layout-both",
+                "--source-archive", both_src, "--asset", f"{both_tar}={both_meta}", "--sign-key", ssh_sign_priv,
+            ],
+            cwd=repo_dir,
+            env=base_env,
+        )
+
+        def both_hosts(case, sha_pin=None):
+            pin = f"    sha256: \"{sha_pin}\"\n" if sha_pin else ""
+            hosts = {}
+            for host in ("a", "c"):
+                env = t14_env.copy()
+                env["HOME"] = os.path.join(work, f"t22-{case}-{host}-user")
+                env["QUICKPACK_HOME"] = os.path.join(work, f"t22-{case}-{host}-home")
+                env.pop("XDG_CONFIG_HOME", None)
+                project = os.path.join(work, f"consumer-t22-{case}-{host}")
+                for d in (env["HOME"], env["QUICKPACK_HOME"], project):
+                    os.makedirs(d)
+                if host == "a":
+                    run_cmd([qpk, "trust", "add", "demo", ssh_sign_pub], env=env)
+                with open(os.path.join(project, "quickpack.yaml"), "w") as f:
+                    f.write(
+                        "package:\n  name: c-t22\n  version: 0.1.0\n  license: Apache-2.0\n"
+                        "libs:\n  pkg-layout-both:\n    source: github\n    repo: demo/monorepo\n"
+                        "    subdir: packages/pkg-layout-both\n    version: \"^0.1.0\"\n" + pin
+                    )
+                hosts[host] = (project, env)
+
+            def lock_text(host):
+                with open(os.path.join(hosts[host][0], "quickpack.lock")) as f:
+                    return f.read()
+
+            for project, env in hosts.values():
+                run_cmd([qpk, "lock", "--endpoint", "cpu"], cwd=project, env=env)
+            locked = lock_text("a")
+            assert locked == lock_text("c"), f"{case}: the lock depends on the machine:\n--- A ---\n{locked}\n--- C ---\n{lock_text('c')}"
+            assert "adapter: monorepo_closure" in locked, locked
+            for step in (["install", "--frozen"], ["verify"], ["install", "--frozen"], ["install"], ["verify"]):
+                for host, (project, env) in hosts.items():
+                    run_cmd([qpk, *step, "--endpoint", "cpu"], cwd=project, env=env)
+                    assert lock_text(host) == locked, f"{case}: qpk {' '.join(step)} on {host} changed the lock:\n{lock_text(host)}"
+            slot = ".quickpack/libs/pkg-layout-both"
+            assert os.path.isfile(os.path.join(hosts["a"][0], slot, "bin/both-tool")), "A did not take the ready-built archive"
+            assert os.path.isdir(os.path.join(hosts["c"][0], slot, "packages/pkg-layout-helper")), "C did not take the source archive"
+            return locked
+
+        both_lock = both_hosts("closure")
+        both_source_sha = re.search(r"^\s+source_sha256: \"?([^\"\n]+)\"?$", both_lock, re.M).group(1)
+        both_hosts("pin", both_source_sha)
+
+        # The same for a release that does not say its layout.
+        both_paths = {n: state.asset_path("pkg-layout-both-v0.1.0", n) for n in ("release.json", "SHA256SUMS", "SHA256SUMS.sig")}
+        both_rel = json.loads(open(both_paths["release.json"], "rb").read())
+        del both_rel["source_layout"], both_rel["source_subdir"]
+        both_rel_bytes = (json.dumps(both_rel, indent=2) + "\n").encode("utf-8")
+        with open(both_paths["release.json"], "wb") as f:
+            f.write(both_rel_bytes)
+        both_sums = open(both_paths["SHA256SUMS"]).read().splitlines()
+        with open(both_paths["SHA256SUMS"], "w") as f:
+            for ln in both_sums:
+                f.write((f"{hashlib.sha256(both_rel_bytes).hexdigest()}  release.json" if ln.endswith("  release.json") else ln) + "\n")
+        os.remove(both_paths["SHA256SUMS.sig"])
+        run_cmd(["ssh-keygen", "-Y", "sign", "-f", ssh_sign_priv, "-n", "qpk-release", both_paths["SHA256SUMS"]])
+        assert both_hosts("legacy") == both_lock
+        print("PASS T22 (#1807): a closure release with a ready-built archive gives one lock on every machine, and a different quickpack.yaml is refused")
+
+        # ── T21 (#1844): 6-path source-archive exact-set-equality owner in --check and --apply ──
+        # 21a (Finding #5): supplied --source-archive with extra empty dir refused on --check.
+        empty_stage = os.path.join(work, "t21-empty-stage")
+        os.makedirs(os.path.join(empty_stage, "packages/pkg-layout-cl/extra-empty-dir"), exist_ok=True)
+        shutil.copyfile(os.path.join(repo_dir, "LICENSE"), os.path.join(empty_stage, "LICENSE"))
+        shutil.copyfile(os.path.join(pdir_cl, "quickpack.yaml"), os.path.join(empty_stage, "packages/pkg-layout-cl/quickpack.yaml"))
+        empty_tar = os.path.join(work, "pkg-layout-cl-empty-source.tar.gz")
+        run_cmd(["tar", "-C", empty_stage, "-czf", empty_tar, "."])
+        r_empty_chk = run_cmd(
+            [qpk, "publish", "--check", "--package", "pkg-layout-cl", "--source-archive", empty_tar],
+            cwd=repo_dir,
+            env=base_env,
+            check=False,
+        )
+        assert r_empty_chk.returncode != 0 and "extra-empty-dir" in r_empty_chk.stderr, r_empty_chk.stderr
+
+        # 21b (Finding #3): --check now catches auto-built .gitattributes export-ignore (previously only --apply).
+        r_chk_ignore = run_cmd(
+            [qpk, "publish", "--check", "--package", "pkg-attr-ignore"],
+            cwd=repo_dir,
+            env=base_env,
+            check=False,
+        )
+        assert r_chk_ignore.returncode != 0 and "missing committed package file 'needed.txt'" in r_chk_ignore.stderr, r_chk_ignore.stderr
+
+        # 21c (Finding #1 + #3): export-ignored injected root LICENSE refused on --check.
+        r_iso_1 = os.path.join(work, "t21-repo-exp-lic")
+        os.makedirs(os.path.join(r_iso_1, "packages/pkg-exp-lic"), exist_ok=True)
+        run_cmd(["git", "init", "-b", "main"], cwd=r_iso_1)
+        run_cmd(["git", "config", "user.name", "Test"], cwd=r_iso_1)
+        run_cmd(["git", "config", "user.email", "test@example.com"], cwd=r_iso_1)
+        with open(os.path.join(r_iso_1, "LICENSE"), "w") as f:
+            f.write(APACHE_TEXT)
+        with open(os.path.join(r_iso_1, "packages/pkg-exp-lic/quickpack.yaml"), "w") as f:
+            f.write("package:\n  name: pkg-exp-lic\n  version: 0.1.0\n  license: Apache-2.0\n")
+        with open(os.path.join(r_iso_1, "packages/pkg-exp-lic/.gitattributes"), "w") as f:
+            f.write("LICENSE export-ignore\n")
+        run_cmd(["git", "add", "-A"], cwd=r_iso_1)
+        run_cmd(["git", "commit", "-m", "init"], cwd=r_iso_1)
+        r_el = run_cmd([qpk, "publish", "--check", "--package", "pkg-exp-lic"], cwd=r_iso_1, env=base_env, check=False)
+        assert r_el.returncode != 0 and "missing committed package file 'LICENSE'" in r_el.stderr, r_el.stderr
+
+        # 21d (Finding #6): repo without any root LICENSE refused on auto-built --check.
+        r_iso_nolic = os.path.join(work, "t21-repo-nolic")
+        os.makedirs(os.path.join(r_iso_nolic, "packages/pkg-nolic"), exist_ok=True)
+        run_cmd(["git", "init", "-b", "main"], cwd=r_iso_nolic)
+        run_cmd(["git", "config", "user.name", "Test"], cwd=r_iso_nolic)
+        run_cmd(["git", "config", "user.email", "test@example.com"], cwd=r_iso_nolic)
+        with open(os.path.join(r_iso_nolic, "packages/pkg-nolic/quickpack.yaml"), "w") as f:
+            f.write("package:\n  name: pkg-nolic\n  version: 0.1.0\n  license: Apache-2.0\n")
+        run_cmd(["git", "add", "-A"], cwd=r_iso_nolic)
+        run_cmd(["git", "commit", "-m", "init"], cwd=r_iso_nolic)
+        r_nl = run_cmd([qpk, "publish", "--check", "--package", "pkg-nolic"], cwd=r_iso_nolic, env=base_env, check=False)
+        assert r_nl.returncode != 0 and "missing root LICENSE" in r_nl.stderr, r_nl.stderr
+
+        # 21e (Finding #2): committed mode-160000 gitlink refused on --check naming path + fix.
+        r_iso_gl = os.path.join(work, "t21-repo-gitlink")
+        os.makedirs(os.path.join(r_iso_gl, "packages/pkg-gl"), exist_ok=True)
+        run_cmd(["git", "init", "-b", "main"], cwd=r_iso_gl)
+        run_cmd(["git", "config", "user.name", "Test"], cwd=r_iso_gl)
+        run_cmd(["git", "config", "user.email", "test@example.com"], cwd=r_iso_gl)
+        with open(os.path.join(r_iso_gl, "LICENSE"), "w") as f:
+            f.write(APACHE_TEXT)
+        with open(os.path.join(r_iso_gl, "packages/pkg-gl/quickpack.yaml"), "w") as f:
+            f.write("package:\n  name: pkg-gl\n  version: 0.1.0\n  license: Apache-2.0\n")
+        run_cmd(["git", "add", "-A"], cwd=r_iso_gl)
+        run_cmd(["git", "commit", "-m", "init"], cwd=r_iso_gl)
+        gl_sha = run_cmd(["git", "rev-parse", "HEAD"], cwd=r_iso_gl).stdout.strip()
+        run_cmd(["git", "update-index", "--add", "--cacheinfo", f"160000,{gl_sha},packages/pkg-gl/submod"], cwd=r_iso_gl)
+        run_cmd(["git", "commit", "-m", "add gitlink"], cwd=r_iso_gl)
+        r_gl = run_cmd([qpk, "publish", "--check", "--package", "pkg-gl"], cwd=r_iso_gl, env=base_env, check=False)
+        assert r_gl.returncode != 0 and "packages/pkg-gl/submod" in r_gl.stderr and "gitlink" in r_gl.stderr, r_gl.stderr
+
+        # 21f (Finding #4): committed symlink refused on BOTH auto-built and supplied --check naming path + fix.
+        r_iso_sym = os.path.join(work, "t21-repo-symlink")
+        os.makedirs(os.path.join(r_iso_sym, "packages/pkg-sym"), exist_ok=True)
+        run_cmd(["git", "init", "-b", "main"], cwd=r_iso_sym)
+        run_cmd(["git", "config", "user.name", "Test"], cwd=r_iso_sym)
+        run_cmd(["git", "config", "user.email", "test@example.com"], cwd=r_iso_sym)
+        with open(os.path.join(r_iso_sym, "LICENSE"), "w") as f:
+            f.write(APACHE_TEXT)
+        with open(os.path.join(r_iso_sym, "packages/pkg-sym/quickpack.yaml"), "w") as f:
+            f.write("package:\n  name: pkg-sym\n  version: 0.1.0\n  license: Apache-2.0\n")
+        os.symlink("quickpack.yaml", os.path.join(r_iso_sym, "packages/pkg-sym/bad-link.txt"))
+        run_cmd(["git", "add", "-A"], cwd=r_iso_sym)
+        run_cmd(["git", "commit", "-m", "add symlink"], cwd=r_iso_sym)
+        r_sym_auto = run_cmd([qpk, "publish", "--check", "--package", "pkg-sym"], cwd=r_iso_sym, env=base_env, check=False)
+        assert r_sym_auto.returncode != 0 and "packages/pkg-sym/bad-link.txt" in r_sym_auto.stderr and "symlink" in r_sym_auto.stderr, r_sym_auto.stderr
+        sym_sup_tar = os.path.join(work, "pkg-sym-0.1.0-source.tar.gz")
+        run_cmd(["tar", "-C", r_iso_sym, "-czf", sym_sup_tar, "LICENSE", "packages/pkg-sym/quickpack.yaml"])
+        r_sym_sup = run_cmd([qpk, "publish", "--check", "--package", "pkg-sym", "--source-archive", sym_sup_tar], cwd=r_iso_sym, env=base_env, check=False)
+        assert r_sym_sup.returncode != 0 and "packages/pkg-sym/bad-link.txt" in r_sym_sup.stderr and "symlink" in r_sym_sup.stderr, r_sym_sup.stderr
+        print("PASS T21 (#1844): all 6 source-archive exact-set-equality findings refused on --check (export-ignored LICENSE, gitlink, --check auto-verify, committed symlink, extra empty dir, missing root LICENSE)")
 
         srv.shutdown()
         print("test-qpk-publish-release: ALL CHECKS PASSED")
