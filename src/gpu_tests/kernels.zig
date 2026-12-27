@@ -341,7 +341,7 @@ test "gpu: the int8 scale helpers keep NaN and Inf and give the float max's bits
         \\    const float v0 = qs_bits_to_f32(in_bits[blk * 64u + lane * 2u]);
         \\    const float v1 = qs_bits_to_f32(in_bits[blk * 64u + lane * 2u + 1u]);
         \\    const float lo = qs_bits_to_f32(floor_bits[blk]);
-        \\    const float a = qs_simd_absmax_f32(qs_absmax_bits_f32(qs_absmax_bits_f32(0u, v0), v1));
+        \\    const float a = qs_simd_absmax_f32(qs_absmax_bits_f32(qs_abs_bits_f32(v0), v1));
         \\    const float s = qs_floor_scale_f32(metal::precise::divide(a, 127.0f), lo);
         \\    const float fa = metal::simd_max(metal::max(metal::abs(v0), metal::abs(v1)));
         \\    const float fs = metal::max(metal::precise::divide(fa, 127.0f), lo);

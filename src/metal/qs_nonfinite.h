@@ -25,8 +25,8 @@
 //   - Metal simdgroup NaN-propagating reductions (`qs_simd_max_nan_f32`,
 //     `qs_simd_min_nan_f32`) returning canonical `0x7FC00000u` qNaN (matching MLX
 //     reduce max/min).
-//   - Scale of a symmetric int8 block: max of |x| and floor on the bits (`qs_absmax_bits_f32`,
-//     `qs_simd_absmax_f32` on Metal, `qs_floor_scale_f32`).
+//   - Scale of a symmetric int8 block: max of |x| and floor on the bits (`qs_abs_bits_f32`,
+//     `qs_absmax_bits_f32`, `qs_simd_absmax_f32` on Metal, `qs_floor_scale_f32`).
 //   - DET_I32=2 poison flag (`QS_DET2_POISON_BIT` / `qs_det2_mark_poison`).
 //
 // Strictly C++14 (and C11 on host) compatible; zero RTTI, exceptions, or stack allocas.
@@ -273,14 +273,19 @@ QS_NF_FUNC float qs_floor_nonfinite_f32(float x, float lo) {
 // +Inf, which sorts above every finite value. So one integer max keeps a NaN or an Inf without a test of its own,
 // where `max(float, float)` and `simd_max(float)` drop a NaN. Fast math cannot change it.
 //
-//     uint m = qs_absmax_bits_f32(0u, v0);         // one call per value
-//     m = qs_absmax_bits_f32(m, v1);
+//     uint m = qs_abs_bits_f32(v0);                // the first value: no max
+//     m = qs_absmax_bits_f32(m, v1);               // one call for each further value
 //     const float a = qs_simd_absmax_f32(m);       // Metal: over the simdgroup
 //     const float s = qs_floor_scale_f32(a / 127.0f, 1e-20f);
 
-// Max of `acc` (bits of a max of |x|, start with 0u) and the bits of |x|.
+// Bits of |x|: the start of a max. (The Metal compiler does not remove a max with 0u.)
+QS_NF_FUNC qs_nf_u32 qs_abs_bits_f32(float x) {
+    return qs_nf_f32_to_bits(x) & QS_NF_ABS_MASK_F32;
+}
+
+// Max of `acc` (bits of a max of |x|) and the bits of |x|.
 QS_NF_FUNC qs_nf_u32 qs_absmax_bits_f32(qs_nf_u32 acc, float x) {
-    const qs_nf_u32 u = qs_nf_f32_to_bits(x) & QS_NF_ABS_MASK_F32;
+    const qs_nf_u32 u = qs_abs_bits_f32(x);
 #if defined(__METAL_VERSION__)
     return metal::max(acc, u);
 #else

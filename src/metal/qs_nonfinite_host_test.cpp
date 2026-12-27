@@ -215,18 +215,21 @@ int main() {
     CHECK_BITS(qs_floor_nonfinite_f32(neg_zero, pos_zero), 0x00000000u);
     CHECK_BITS(qs_floor_nonfinite_f32(pos_sub, pos_zero), 0x00000000u);
 
-    // 6c. qs_absmax_bits_f32: |x| on the bits; NaN > Inf > finite, in any order of the calls
-    CHECK_U32(qs_absmax_bits_f32(0u, neg_zero), 0x00000000u);
-    CHECK_U32(qs_absmax_bits_f32(0u, neg_two), 0x40000000u);
-    CHECK_U32(qs_absmax_bits_f32(qs_absmax_bits_f32(0u, neg_two), pos_one), 0x40000000u);
-    CHECK_U32(qs_absmax_bits_f32(qs_absmax_bits_f32(0u, pos_one), neg_two), 0x40000000u);
-    CHECK_U32(qs_absmax_bits_f32(qs_absmax_bits_f32(0u, pos_max), neg_inf), 0x7F800000u);
-    CHECK_U32(qs_absmax_bits_f32(qs_absmax_bits_f32(0u, neg_inf), pos_max), 0x7F800000u);
+    // 6c. qs_abs_bits_f32 / qs_absmax_bits_f32: |x| on the bits; NaN > Inf > finite, in any order of the calls
+    CHECK_U32(qs_abs_bits_f32(neg_zero), 0x00000000u);
+    CHECK_U32(qs_abs_bits_f32(neg_sub), 0x00000001u);
+    CHECK_U32(qs_abs_bits_f32(neg_two), 0x40000000u);
+    CHECK_U32(qs_abs_bits_f32(neg_inf), 0x7F800000u);
+    CHECK_U32(qs_absmax_bits_f32(qs_abs_bits_f32(neg_two), pos_one), 0x40000000u);
+    CHECK_U32(qs_absmax_bits_f32(qs_abs_bits_f32(pos_one), neg_two), 0x40000000u);
+    CHECK_U32(qs_absmax_bits_f32(qs_abs_bits_f32(pos_max), neg_inf), 0x7F800000u);
+    CHECK_U32(qs_absmax_bits_f32(qs_abs_bits_f32(neg_inf), pos_max), 0x7F800000u);
     for (size_t i = 0; i < sizeof(nans) / sizeof(nans[0]); ++i) {
         const uint32_t nan_abs = f2u(nans[i]) & 0x7FFFFFFFu;
-        CHECK_U32(qs_absmax_bits_f32(qs_absmax_bits_f32(0u, nans[i]), pos_inf), nan_abs);
-        CHECK_U32(qs_absmax_bits_f32(qs_absmax_bits_f32(0u, neg_inf), nans[i]), nan_abs);
-        CHECK_U32(qs_absmax_bits_f32(qs_absmax_bits_f32(0u, pos_one), nans[i]), nan_abs);
+        CHECK_U32(qs_abs_bits_f32(nans[i]), nan_abs);
+        CHECK_U32(qs_absmax_bits_f32(qs_abs_bits_f32(nans[i]), pos_inf), nan_abs);
+        CHECK_U32(qs_absmax_bits_f32(qs_abs_bits_f32(neg_inf), nans[i]), nan_abs);
+        CHECK_U32(qs_absmax_bits_f32(qs_abs_bits_f32(pos_one), nans[i]), nan_abs);
     }
 
     // 6d. qs_floor_scale_f32: the float max for a finite scale and a positive normal floor; NaN and +Inf pass
