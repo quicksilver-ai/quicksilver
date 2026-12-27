@@ -168,9 +168,76 @@ fn isAcceptedRead(read: ReadStatus, text_end: TextEnd) bool {
     };
 }
 
+/// Strip empty `<atem:function_calls>...</atem:function_calls>` wrappers left behind
+/// after an accepted call's `<atem:invoke>` span is removed.
+fn stripEmptyAtemWrappersAlloc(allocator: Allocator, text: []const u8) Allocator.Error![]u8 {
+    const open = "<atem:function_calls>";
+    const close = "</atem:function_calls>";
+    if (std.mem.indexOf(u8, text, open) == null) return allocator.dupe(u8, text);
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    var pos: usize = 0;
+    while (pos < text.len) {
+        const op = std.mem.indexOfPos(u8, text, pos, open) orelse {
+            try out.appendSlice(allocator, text[pos..]);
+            break;
+        };
+        const after_op = op + open.len;
+        if (std.mem.indexOfPos(u8, text, after_op, close)) |cl| {
+            if (std.mem.trim(u8, text[after_op..cl], " \t\r\n").len == 0) {
+                try out.appendSlice(allocator, text[pos..op]);
+                pos = cl + close.len;
+                continue;
+            }
+        }
+        try out.appendSlice(allocator, text[pos..after_op]);
+        pos = after_op;
+    }
+    return out.toOwnedSlice(allocator);
+}
+
+/// Remove Muse channel headers (`<|start|>...<|message|>` / leading `to=...<|message|>`)
+/// and end markers (`<|eom|>`, `<|eot|>`) from remaining non-call content so channel
+/// headers never leak when a Muse reply mixes a whole call and a cut/unreadable call.
+fn stripMuseChannelFramingAlloc(allocator: Allocator, text: []const u8) Allocator.Error![]u8 {
+    if (std.mem.indexOf(u8, text, muse_mod.MUSE_MSG_TAG) == null or
+        std.mem.indexOf(u8, text, "<|channel|>") != null)
+    {
+        return allocator.dupe(u8, text);
+    }
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    var seg_start: usize = 0;
+    while (seg_start < text.len) {
+        const next = std.mem.indexOfPos(u8, text, seg_start + 1, muse_mod.MUSE_START_TAG) orelse text.len;
+        const seg = text[seg_start..next];
+        const body_raw = if (std.mem.indexOf(u8, seg, muse_mod.MUSE_MSG_TAG)) |msg_rel|
+            seg[msg_rel + muse_mod.MUSE_MSG_TAG.len ..]
+        else
+            seg;
+        const no_marks = try stripMarkersAlloc(allocator, body_raw, &.{
+            muse_mod.MUSE_START_TAG,
+            muse_mod.MUSE_MSG_TAG,
+            muse_mod.MUSE_EOM_TAG,
+            muse_mod.MUSE_EOT_TAG,
+        });
+        defer allocator.free(no_marks);
+        const no_empty = try stripEmptyAtemWrappersAlloc(allocator, no_marks);
+        defer allocator.free(no_empty);
+        const trimmed = std.mem.trim(u8, no_empty, " \t\r\n");
+        if (trimmed.len > 0) {
+            if (out.items.len > 0) try out.append(allocator, '\n');
+            try out.appendSlice(allocator, trimmed);
+        }
+        seg_start = next;
+    }
+    return out.toOwnedSlice(allocator);
+}
+
 /// Remove the byte spans of accepted calls from `src`, preserving prose and any rejected
 /// (cut/unreadable) calls in exact source order. Handles identical/overlapping spans
-/// (such as bare JSON arrays whose elements share one span) by removing each span once.
+/// (such as bare JSON arrays whose elements share one span) by removing each span once,
+/// and strips Muse channel framing so `assistant to=<tool><|message|>` headers never leak.
 fn buildRemainingContentAlloc(
     allocator: Allocator,
     src: []const u8,
@@ -201,10 +268,10 @@ fn buildRemainingContentAlloc(
     if (cursor < src.len) {
         try out.appendSlice(allocator, src[cursor..]);
     }
-    const trimmed = std.mem.trim(u8, out.items, " \t\r\n");
-    const copy = try allocator.dupe(u8, trimmed);
+    const muse_clean = try stripMuseChannelFramingAlloc(allocator, out.items);
+    defer allocator.free(muse_clean);
     out.deinit(allocator);
-    return copy;
+    return allocator.dupe(u8, std.mem.trim(u8, muse_clean, " \t\r\n"));
 }
 
 /// Single extraction and completeness chokepoint for both non-streaming and streaming

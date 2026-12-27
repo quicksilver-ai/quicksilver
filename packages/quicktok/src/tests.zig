@@ -1740,6 +1740,38 @@ test "quicktok (#1796): a reply cut at any byte gives the full call or no call" 
         try std.testing.expectEqual(@as(usize, 1), res.calls.len);
         try std.testing.expectEqual(qt.ReadStatus.repaired, res.calls[0].read);
     }
+
+    // Muse `to=self` thinking + whole call + cut call (same segment and across segments):
+    // good call runs, cut call stays in `content`, and no Muse channel headers leak.
+    {
+        const muse_mixed_cases = [_][]const u8{
+            " to=self<|message|>Plan.<|eom|>" ++
+                "<|start|>assistant to=get_weather<|message|><atem:function_calls>" ++
+                "<atem:invoke name=\"get_weather\"><atem:parameter name=\"city\">Paris</atem:parameter><atem:parameter name=\"days\">2</atem:parameter></atem:invoke>" ++
+                "<atem:invoke name=\"get_weather\"><atem:parameter name=\"city\">Tok",
+            " to=self<|message|>Plan.<|eom|>" ++
+                "<|start|>assistant to=get_weather<|message|><atem:function_calls>" ++
+                "<atem:invoke name=\"get_weather\"><atem:parameter name=\"city\">Paris</atem:parameter><atem:parameter name=\"days\">2</atem:parameter></atem:invoke>" ++
+                "</atem:function_calls><|eom|>" ++
+                "<|start|>assistant to=get_weather<|message|><atem:function_calls>" ++
+                "<atem:invoke name=\"get_weather\"><atem:parameter name=\"city\">Tok",
+        };
+        for (muse_mixed_cases) |muse_mixed| {
+            var res = (try qt.parseToolCallsFromContentAlloc(gpa, muse_mixed, tools_json, true, .length)) orelse return error.TestUnexpectedResult;
+            defer res.deinit(gpa);
+            try std.testing.expectEqual(@as(usize, 1), res.calls.len);
+            try std.testing.expectEqualStrings("get_weather", res.calls[0].name);
+            try std.testing.expect(std.mem.indexOf(u8, res.calls[0].arguments, "Paris") != null);
+            try std.testing.expect(std.mem.indexOf(u8, res.content, "Tok") != null);
+            try std.testing.expect(std.mem.indexOf(u8, res.content, "Paris") == null);
+            try std.testing.expect(std.mem.indexOf(u8, res.content, "Plan.") == null);
+            try std.testing.expect(std.mem.indexOf(u8, res.content, "to=self") == null);
+            try std.testing.expect(std.mem.indexOf(u8, res.content, "to=get_weather") == null);
+            try std.testing.expect(std.mem.indexOf(u8, res.content, "<|message|>") == null);
+            try std.testing.expect(std.mem.indexOf(u8, res.content, "<|start|>") == null);
+            try std.testing.expect(std.mem.indexOf(u8, res.content, "<|eom|>") == null);
+        }
+    }
 }
 
 test "quicktok (#1668): Muse ATEM, Inkling, dialect detection, XML post-coercion hoist, and non-tool channel cleanup" {
