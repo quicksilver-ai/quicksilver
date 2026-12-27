@@ -19,6 +19,14 @@ proves:
      (`--version`), and installed `qwen4` (`qsrv recipe help --engine qwen4`
      loading `libqwen4.dylib` via `qs_engine_plugin_init_v2`) all start cleanly
      without Zig or Xcode.
+
+"No Xcode" does not mean "no Apple tools": the install still needs `git` and `/usr/bin/python3` of
+the Command Line Tools. The Command Line Tools have no Metal compiler, and the test checks that.
+
+"Start" means: `qsrv --version`, the init call of quickmetal, and `qsrv recipe help` for qwen4. No
+model is loaded. The qpk archive is packed here, not by package-qpk.sh, so its minimum macOS version
+is not checked. Without --qpk, --quickdevice and --prebuilt-dir, missing binaries are built into the
+repository's zig-out.
 """
 
 from __future__ import annotations
@@ -37,7 +45,12 @@ import sys
 import tarfile
 import tempfile
 import threading
+import time
 import urllib.parse
+
+
+# Has git and python3, but no Metal compiler.
+COMMAND_LINE_TOOLS = "/Library/Developer/CommandLineTools"
 
 
 def run_cmd(cmd, cwd=None, env=None, check=True):
@@ -45,6 +58,7 @@ def run_cmd(cmd, cwd=None, env=None, check=True):
         cmd,
         cwd=cwd,
         env=env,
+        timeout=1800,
         stdin=subprocess.DEVNULL,
         capture_output=True,
         text=True,
@@ -546,6 +560,10 @@ def main() -> None:
     )
     args = parser.parse_args()
 
+    # The user's git config (hooks, signing program) must not reach the test's repositories.
+    os.environ["GIT_CONFIG_GLOBAL"] = "/dev/null"
+    os.environ["GIT_CONFIG_NOSYSTEM"] = "1"
+
     repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
     zig = os.environ.get("ZIG", "zig")
     macos_min = "15.0"
@@ -856,7 +874,7 @@ def main() -> None:
         trap_bin = os.path.join(work, "trap-bin")
         os.makedirs(trap_bin, exist_ok=True)
         zig_trap_log = os.path.join(work, "zig-trap.hit")
-        for tool_name in ("zig", "clang", "cc", "xcodebuild", "metal"):
+        for tool_name in ("zig", "clang", "cc", "xcodebuild", "xcrun", "metal"):
             trap_path = os.path.join(trap_bin, tool_name)
             with open(trap_path, "w", encoding="utf-8") as f:
                 f.write(
@@ -866,6 +884,16 @@ def main() -> None:
                     "exit 99\n"
                 )
             os.chmod(trap_path, 0o755)
+
+        # A call of /usr/bin/xcrun by its full path passes the trap, so it must not find a Metal compiler.
+        assert os.path.isdir(COMMAND_LINE_TOOLS), f"needs the Command Line Tools at {COMMAND_LINE_TOOLS}"
+        for dev_dir in (COMMAND_LINE_TOOLS, "/nonexistent"):
+            r_metal = run_cmd(
+                ["/usr/bin/xcrun", "--find", "metal"],
+                env={"PATH": "/usr/bin:/bin", "HOME": work, "DEVELOPER_DIR": dev_dir},
+                check=False,
+            )
+            assert r_metal.returncode != 0, f"xcrun finds a Metal compiler with DEVELOPER_DIR={dev_dir}: {r_metal.stdout}"
 
         consumer_yaml = (
             "package:\n"
@@ -898,6 +926,7 @@ def main() -> None:
         neg_inst_env = {
             "PATH": f"{trap_bin}:/usr/bin:/bin",
             "HOME": neg_home,
+            "DEVELOPER_DIR": COMMAND_LINE_TOOLS,
         }
         r_unmod = run_cmd(
             ["bash", os.path.join(repo_root, "scripts/install-qpk.sh"), "--release-dir", qpk_rel_dir],
@@ -921,6 +950,7 @@ def main() -> None:
             neg_env = {
                 "PATH": f"{trap_bin}:/usr/bin:/bin",
                 "HOME": neg_home,
+                "DEVELOPER_DIR": COMMAND_LINE_TOOLS,
                 "QUICKPACK_HOME": os.path.join(work, "neg-qpk-home"),
                 "QPK_GITHUB_API_URL": api_url,
                 env_key: env_val,
@@ -959,6 +989,7 @@ def main() -> None:
         inst_env = {
             "PATH": f"{trap_bin}:/usr/bin:/bin",
             "HOME": clean_home,
+            "DEVELOPER_DIR": COMMAND_LINE_TOOLS,
         }
         run_cmd(["bash", stamped_inst, "--release-dir", qpk_rel_dir], env=inst_env)
 
@@ -991,16 +1022,19 @@ def main() -> None:
             "PATH": f"{os.path.join(clean_home, '.local/bin')}:{trap_bin}:/usr/bin:/bin",
             "HOME": clean_home,
             "QUICKPACK_HOME": os.path.join(work, "clean-qpk-home"),
+            "DEVELOPER_DIR": COMMAND_LINE_TOOLS,
             "QPK_GITHUB_API_URL": api_url,
             "QPK_RELEASE_KEY_SHA256": test_key_sha,
             **git_rewrite_env,
         }
 
+        t_start = time.monotonic()
         r_lock = run_cmd(
             [qpk_test_key, "lock", "--local", "--endpoint", "metal"],
             cwd=consumer,
             env=tk_install_env,
         )
+        lock_s = time.monotonic() - t_start
         assert not os.path.exists(zig_trap_log), f"zig was invoked during prebuilt lock:\n{r_lock.stderr}"
 
         # Also prove normal qpk refuses the ephemeral test key on locked `install` (direct download path).
@@ -1012,6 +1046,7 @@ def main() -> None:
             neg_env = {
                 "PATH": f"{trap_bin}:/usr/bin:/bin",
                 "HOME": neg_home,
+                "DEVELOPER_DIR": COMMAND_LINE_TOOLS,
                 "QUICKPACK_HOME": os.path.join(work, "neg-qpk-home"),
                 "QPK_GITHUB_API_URL": api_url,
                 env_key: env_val,
@@ -1027,16 +1062,17 @@ def main() -> None:
                 f"normal qpk must refuse {env_key} on locked install: rc={r_neg_i.returncode}\nSTDERR:\n{r_neg_i.stderr}"
             )
 
+        t_start = time.monotonic()
         r_inst = run_cmd(
             [qpk_test_key, "install", "--local", "--endpoint", "metal"],
             cwd=consumer,
             env=tk_install_env,
         )
+        install_s = time.monotonic() - t_start
         assert not os.path.exists(zig_trap_log), f"zig was invoked during prebuilt install:\n{r_inst.stderr}"
         combined_sel = r_lock.stderr + "\n" + r_inst.stderr
-        assert combined_sel.count("ready-built for ") >= 3, (
-            f"expected ready-built selection for quickserve, quickmetal, and qwen4:\n{combined_sel}"
-        )
+        for pkg in ("quickserve", "quickmetal", "qwen4"):
+            assert f"qpk: {pkg}: ready-built for " in combined_sel, f"{pkg} was not taken ready-built:\n{combined_sel}"
 
         receipt_path = os.path.join(consumer, ".quickpack/.qpk-receipt")
         with open(receipt_path, "r", encoding="utf-8") as f:
@@ -1053,6 +1089,13 @@ def main() -> None:
             f"PASS 3: [test-key] qpk installed ready-built qsrv ({qsrv_ver}), quickmetal ({qm_ver}), "
             f"and qwen4 (0.1.0, {gpu_family}) from local release folder without Zig (qpk lock, then qpk install) + passed qpk verify"
         )
+        sizes = [
+            ("qsrv", os.path.join(qsrv_rel_dir, qsrv_arc_name)),
+            ("quickmetal", os.path.join(qm_rel_dir, qm_arc_name)),
+            ("qwen4", os.path.join(qwen4_rel_dir, q4_meta["name"])),
+        ]
+        size_text = ", ".join(f"{n} {os.path.getsize(p) / 1e6:.1f} MB" for n, p in sizes)
+        print(f"TIME: qpk lock {lock_s:.1f} s, qpk install {install_s:.1f} s, from a local server; archives: {size_text}")
 
         # ── PASS 4: Start installed quickmetal WITHOUT Zig or Xcode ────────────
         installed_qm = os.path.join(consumer, ".quickpack/backends/quickmetal/zig-out/lib/libquickmetal.dylib")
