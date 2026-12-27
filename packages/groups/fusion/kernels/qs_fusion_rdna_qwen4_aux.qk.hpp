@@ -562,14 +562,16 @@ QS_KERNEL qs_fusion_moe_router_f32(
     const float max_v = qs_tg_reduce_max_f32(s_val, tid, 256u, v);
 
     const float ev = qs_exp_freestanding_f32(v - max_v);
-    const float sum_e = qs_tg_reduce_sum_f32(s_val, tid, 256u, ev);
+    // Safe: `QS_BARRIER_TG()` below runs after writing `s_prob` and before `s_val` is written in the loop.
+    const float sum_e = qs_tg_reduce_sum_f32_last_use(s_val, tid, 256u, ev);
     const float inv_sum = 1.0f / sum_e;
     s_prob[tid] = ev * inv_sum;
     QS_BARRIER_TG();
 
     float w_sum = 0.0f;
     for (qs_u32 k = 0u; k < 8u; ++k) {
-        const QsTgArgmaxF32 best = qs_tg_reduce_argmax_f32(s_val, s_idx, tid, 256u, s_prob[tid], tid);
+        // Safe: `QS_BARRIER_TG()` at loop end runs before the next iteration writes `s_val`/`s_idx`.
+        const QsTgArgmaxF32 best = qs_tg_reduce_argmax_f32_last_use(s_val, s_idx, tid, 256u, s_prob[tid], tid);
         if (tid == 0u) {
             topk_ids[(qs_u64)tok * 8u + (qs_u64)k] = best.idx;
             topk_w[(qs_u64)tok * 8u + (qs_u64)k] = best.val;
