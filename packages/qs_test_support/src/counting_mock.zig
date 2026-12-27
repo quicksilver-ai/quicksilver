@@ -409,7 +409,7 @@ pub fn probeContractAlignment(comptime contract_ptr: anytype) !void {
         const dtypes = comptime chooseDTypes.pickForMode(mode);
         var base_facts: op_contract.Facts(Arg) = undefined;
         inline for (arg_vals, 0..) |arg, i| {
-            const spec = contract.args.get(arg);
+            const spec = comptime contract.args.get(arg);
             const buf_addr: usize = 0x100000 + (i + 1) * 0x10000;
             const t = makeBufTensor(buf_addr, 0, ones[0..spec.rank.min], dtypes[i]);
             base_facts.set(arg, t.facts());
@@ -421,7 +421,7 @@ pub fn probeContractAlignment(comptime contract_ptr: anytype) !void {
             try std.testing.expect(called);
 
             inline for (arg_vals, 0..) |arg, i| {
-                const spec = contract.args.get(arg);
+                const spec = comptime contract.args.get(arg);
                 const dt = dtypes[i];
                 const req_align = op_contract.requiredAlignBytes(spec.dtypes, spec.align_bytes, dt);
                 const buf_addr: usize = 0x100000 + (i + 1) * 0x10000;

@@ -1558,7 +1558,7 @@ test "nax_int8 dispatch: op_contract validates dense and GEMV shapes, dtypes, al
         var base: op_contract.Facts(NaxInt8Arg) = undefined;
         const ones: [op_contract.MAX_DIMS]i32 = @splat(1);
         inline for (std.enums.values(NaxInt8Arg), 0..) |a, idx| {
-            const sp = gc.args.get(a);
+            const sp = comptime gc.args.get(a);
             const dt = comptime blk: {
                 var best: ?qs.DType = null;
                 for (std.enums.values(qs.DType)) |d| {
@@ -1573,7 +1573,7 @@ test "nax_int8 dispatch: op_contract validates dense and GEMV shapes, dtypes, al
         _ = try op_contract.validate(&pc, .metal, &base, &called);
         try std.testing.expect(called);
         inline for (std.enums.values(NaxInt8Arg), 0..) |a, idx| {
-            const sp = gc.args.get(a);
+            const sp = comptime gc.args.get(a);
             const f = base.get(a).?;
             const req = op_contract.requiredAlignBytes(sp.dtypes, sp.align_bytes, f.dtype);
             if (req > 1) {

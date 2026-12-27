@@ -1142,8 +1142,8 @@ pub fn validate(
 
     // Step 3: Byte-offset alignment, rank, and per-route layout capability.
     inline for (arg_vals) |arg| {
+        const spec = comptime contract.args.get(arg);
         if (facts.get(arg)) |f| {
-            const spec = contract.args.get(arg);
             const req_align = requiredAlignBytes(spec.dtypes, spec.align_bytes, f.dtype);
             if (req_align > 1 and (f.byte_offset & (req_align - 1)) != 0) {
                 return Error.InvalidShape;
