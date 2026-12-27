@@ -228,13 +228,15 @@ test "gpu: qs_relu_nan_f32 and qs_floor_nonfinite_f32 bit-exact across all Metal
         \\QS_KERNEL qs_gpu_nonfinite_relu_floor_probe(
         \\    QS_BUF_IN(uint, in_bits, 0),
         \\    QS_BUF_OUT(uint, out_relu, 1),
-        \\    QS_BUF_OUT(uint, out_floor, 2)
+        \\    QS_BUF_OUT(uint, out_floor, 2),
+        \\    QS_BUF_OUT(uint, out_floor_nan_lo, 3)
         \\    QS_METAL_ATTRS
         \\) {
         \\    const uint i = QS_THREAD_IDX_X();
         \\    const float x = qs_bits_to_f32(in_bits[i]);
         \\    out_relu[i] = qs_f32_to_bits(qs_relu_nan_f32(x));
         \\    out_floor[i] = qs_f32_to_bits(qs_floor_nonfinite_f32(x, 1e-20f));
+        \\    out_floor_nan_lo[i] = qs_f32_to_bits(qs_floor_nonfinite_f32(x, qs_bits_to_f32(0x7FC12345u)));
         \\}
         \\
     ;
@@ -274,6 +276,12 @@ test "gpu: qs_relu_nan_f32 and qs_floor_nonfinite_f32 bit-exact across all Metal
         lo_bits, lo_bits, lo_bits, 0x3F800000, 0x7F7FFFFF, 0x7F800000,
         0x7FC00000, 0xFFC00000, 0x7F800001, 0x7FC12345,
     };
+    const nan_lo: u32 = 0x7FC12345;
+    const want_floor_nan_lo = [_]u32{
+        nan_lo, nan_lo, nan_lo, nan_lo, nan_lo, nan_lo, nan_lo,
+        nan_lo, nan_lo, nan_lo, nan_lo, nan_lo, nan_lo,
+        0x7FC00000, 0xFFC00000, 0x7F800001, 0x7FC12345,
+    };
 
     var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x6E66_1001 });
     defer case.deinit();
@@ -291,6 +299,7 @@ test "gpu: qs_relu_nan_f32 and qs_floor_nonfinite_f32 bit-exact across all Metal
         });
         const out_relu = try case.output("out_relu", .uint32, &.{inputs.len}, .{ .layout = .packed_no_contract });
         const out_floor = try case.output("out_floor", .uint32, &.{inputs.len}, .{ .layout = .packed_no_contract });
+        const out_floor_nan_lo = try case.output("out_floor_nan_lo", .uint32, &.{inputs.len}, .{ .layout = .packed_no_contract });
 
         const tt = qs.op_contract.mintTestTicket();
         var cb = try ctx.beginCommandBuffer(true);
@@ -299,12 +308,14 @@ test "gpu: qs_relu_nan_f32 and qs_floor_nonfinite_f32 bit-exact across all Metal
         try enc.setTensorReadOnly(in_op.tensor, 0);
         try enc.setTensor(out_relu.tensor, 1);
         try enc.setTensor(out_floor.tensor, 2);
+        try enc.setTensor(out_floor_nan_lo.tensor, 3);
         try enc.launchThreadgroups(tt, .{ 1, 1, 1 }, .{ inputs.len, 1, 1 });
         enc.end();
         _ = try cb.commitAndWait();
 
         try out_relu.expectEqual(u32, &want_relu);
         try out_floor.expectEqual(u32, &want_floor);
+        try out_floor_nan_lo.expectEqual(u32, &want_floor_nan_lo);
     }
     try case.finish();
 }
