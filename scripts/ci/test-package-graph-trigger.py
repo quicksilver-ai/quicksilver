@@ -53,7 +53,7 @@ class PackageGraphTriggerTests(unittest.TestCase):
     def test_relative_import_and_ordinary_edits_do_not_trigger(self) -> None:
         ns = [
             "M\tpackages/quickstream/src/weight_stream.zig",
-            "M\tsrc/ops.zig",
+            "M\tpackages/groups/ops/src/ops.zig",
             "M\tdocs/" "ARCHI" "TECTURE.md",
         ]
         diff = "\n".join(
@@ -67,9 +67,9 @@ class PackageGraphTriggerTests(unittest.TestCase):
                 '+const builtin = @import("builtin");',
                 '+const root = @import("root");',
                 "+pub const x: u32 = 42;",
-                "diff --git a/src/ops.zig b/src/ops.zig",
-                "--- a/src/ops.zig",
-                "+++ b/src/ops.zig",
+                "diff --git a/packages/groups/ops/src/ops.zig b/packages/groups/ops/src/ops.zig",
+                "--- a/packages/groups/ops/src/ops.zig",
+                "+++ b/packages/groups/ops/src/ops.zig",
                 "@@ -10,1 +10,1 @@",
                 "-const a = 1;",
                 "+const a = 2;",

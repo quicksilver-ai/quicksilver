@@ -3,6 +3,7 @@
 
 const std = @import("std");
 const qs = @import("quicksilver");
+const ops_host = @import("quickgroup_ops_host");
 const test_operands = @import("qs_test_support").test_operands;
 const common = @import("qs_test_support").gpu_common;
 const checkOptionalNaxSection = common.checkOptionalNaxSection;
@@ -84,7 +85,7 @@ test "gpu: KernelBundle prebuilt metallib loader compiles, dispatches, and verif
     var pipe = try ctx.dev.compileBundle(bundle);
     defer pipe.deinit();
 
-    const CopyParams = qs.mlx_nax_qmm.QsMlxCopyParams;
+    const CopyParams = ops_host.mlx_nax_qmm.QsMlxCopyParams;
     var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x4b42_0001 });
     defer case.deinit();
 
@@ -519,7 +520,7 @@ test "gpu: metal_units precompiled metallibs hit on Metal for all declared units
     const accum_modes = qs.metal_units.get(.qs_mlx_nax_splitk_accum).modes;
     expected_checks += accum_modes.len;
     for (accum_modes) |mode| {
-        const accum_src = qs.mlx_nax_gemm.SPLITK_ACCUM_SOURCE;
+        const accum_src = ops_host.mlx_nax_gemm.SPLITK_ACCUM_SOURCE;
         _ = try qs.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, .{
             .fn_name_z = "qs_mlx_gemm_splitk_accum_bf16_f32",
             .msl_source = accum_src,
@@ -538,13 +539,13 @@ test "gpu: metal_units precompiled metallibs hit on Metal for all declared units
     const has_nax = try checkOptionalNaxSection(ctx.dev.info, "metal_units precompiled Metal 4 NAX metallibs");
     if (has_nax) {
         const nax_checks = [_]struct { id: qs.metal_units.UnitId, src: []const u8, fn_z: [:0]const u8 }{
-            .{ .id = .qs_mlx_nax_qmm, .src = qs.mlx_nax_qmm.SOURCE, .fn_z = "qs_q4_g64_mlx_qmv_fast_bf16" },
-            .{ .id = .qs_mlx_nax_sdpa, .src = qs.mlx_nax_sdpa.SOURCE, .fn_z = "qs_mlx_attn_split_nax_bf16_d256" },
-            .{ .id = .qs_mlx_nax_gemm_thin, .src = qs.mlx_nax_gemm.THIN_SOURCE, .fn_z = "qs_mlx_gemm_thin_nax_nt_sn1_bf16" },
-            .{ .id = .qs_mlx_nax_gemm_splitk, .src = qs.mlx_nax_gemm.SPLITK_SOURCE, .fn_z = "qs_mlx_gemm_splitk_nax_nt_bm128_bn128_bk512_wm4_wn4_am0_an0_bf16" },
-            .{ .id = .qs_mlx_nax_gemm_splitk, .src = qs.mlx_nax_gemm.SPLITK_SOURCE, .fn_z = "qs_mlx_gemm_splitk_nax_nn_bm64_bn64_bk256_wm2_wn2_am1_an1_bf16" },
-            .{ .id = .qs_mlx_nax_gemm_fused, .src = qs.mlx_nax_gemm.FUSED_SOURCE, .fn_z = "qs_mlx_gemm_fused_nax_nt_bm128_bn128_bk512_wm4_wn4_am0_an0_bf16" },
-            .{ .id = .qs_mlx_nax_gemm_fused, .src = qs.mlx_nax_gemm.FUSED_SOURCE, .fn_z = "qs_mlx_gemm_fused_nax_nn_bm64_bn128_bk64_wm2_wn4_am1_an1_bf16" },
+            .{ .id = .qs_mlx_nax_qmm, .src = ops_host.mlx_nax_qmm.SOURCE, .fn_z = "qs_q4_g64_mlx_qmv_fast_bf16" },
+            .{ .id = .qs_mlx_nax_sdpa, .src = ops_host.mlx_nax_sdpa.SOURCE, .fn_z = "qs_mlx_attn_split_nax_bf16_d256" },
+            .{ .id = .qs_mlx_nax_gemm_thin, .src = ops_host.mlx_nax_gemm.THIN_SOURCE, .fn_z = "qs_mlx_gemm_thin_nax_nt_sn1_bf16" },
+            .{ .id = .qs_mlx_nax_gemm_splitk, .src = ops_host.mlx_nax_gemm.SPLITK_SOURCE, .fn_z = "qs_mlx_gemm_splitk_nax_nt_bm128_bn128_bk512_wm4_wn4_am0_an0_bf16" },
+            .{ .id = .qs_mlx_nax_gemm_splitk, .src = ops_host.mlx_nax_gemm.SPLITK_SOURCE, .fn_z = "qs_mlx_gemm_splitk_nax_nn_bm64_bn64_bk256_wm2_wn2_am1_an1_bf16" },
+            .{ .id = .qs_mlx_nax_gemm_fused, .src = ops_host.mlx_nax_gemm.FUSED_SOURCE, .fn_z = "qs_mlx_gemm_fused_nax_nt_bm128_bn128_bk512_wm4_wn4_am0_an0_bf16" },
+            .{ .id = .qs_mlx_nax_gemm_fused, .src = ops_host.mlx_nax_gemm.FUSED_SOURCE, .fn_z = "qs_mlx_gemm_fused_nax_nn_bm64_bn128_bk64_wm2_wn4_am1_an1_bf16" },
         };
         for (nax_checks) |chk| {
             const u = qs.metal_units.get(chk.id);
@@ -686,7 +687,7 @@ test "gpu: metal_units production getters hit precompiled metallibs under defaul
         const order_mode = qs.math_mode.fromOrder(order);
         const mm_u = qs.metal_units.getFusion("qs_fus__ops_bf16_gemm_nt");
         const mm_expected = mm_u.modes[0];
-        const p_mm = try qs.ops.getGroupOpsMatmulFastPsoForTest(ctx.dev, &ctx.pipelines, "qs_fus__ops_bf16_gemm_nt", order);
+        const p_mm = try ops_host.ops.getGroupOpsMatmulFastPsoForTest(ctx.dev, &ctx.pipelines, "qs_fus__ops_bf16_gemm_nt", order);
         try std.testing.expectEqual(mm_expected, p_mm.math_mode);
         try std.testing.expectEqual(@as(c_int, 1), mc.C.call(.qs_library_is_precompiled, .{
             ctx.dev.raw,
@@ -699,7 +700,7 @@ test "gpu: metal_units production getters hit precompiled metallibs under defaul
         if (has_nax) {
             const ops_nax_u = qs.metal_units.getFusion("qs_fus__nax_bf16_gemm_nt_nax");
             const ops_nax_expected = ops_nax_u.modes[0];
-            const p_nax = try qs.ops.getNaxOpPsoForTest(ctx.dev, &ctx.pipelines, "qs_fus__nax_bf16_gemm_nt_nax", order);
+            const p_nax = try ops_host.ops.getNaxOpPsoForTest(ctx.dev, &ctx.pipelines, "qs_fus__nax_bf16_gemm_nt_nax", order);
             try std.testing.expectEqual(ops_nax_expected, p_nax.math_mode);
             try std.testing.expectEqual(@as(c_int, 1), mc.C.call(.qs_library_is_precompiled, .{
                 ctx.dev.raw,
@@ -710,23 +711,23 @@ test "gpu: metal_units production getters hit precompiled metallibs under defaul
             }));
 
             const gemm_expected = qs.metal_units.primaryMode(.qs_mlx_nax_gemm_thin);
-            const p_thin = try qs.mlx_nax_gemm.getThinPsoForTest(ctx.dev, &ctx.pipelines, "qs_mlx_gemm_thin_nax_nt_sn1_bf16", order);
+            const p_thin = try ops_host.mlx_nax_gemm.getThinPsoForTest(ctx.dev, &ctx.pipelines, "qs_mlx_gemm_thin_nax_nt_sn1_bf16", order);
             try std.testing.expectEqual(gemm_expected, p_thin.math_mode);
             try std.testing.expectEqual(@as(c_int, 1), mc.C.call(.qs_library_is_precompiled, .{
                 ctx.dev.raw,
-                qs.mlx_nax_gemm.THIN_SOURCE.ptr,
-                qs.mlx_nax_gemm.THIN_SOURCE.len,
+                ops_host.mlx_nax_gemm.THIN_SOURCE.ptr,
+                ops_host.mlx_nax_gemm.THIN_SOURCE.len,
                 dev_lv,
                 @intFromEnum(gemm_expected),
             }));
 
             const qmm_expected = qs.metal_units.primaryMode(.qs_mlx_nax_qmm);
-            const p_qmm = try qs.mlx_nax_qmm.getPsoForTest(ctx.dev, &ctx.pipelines, "qs_q4_g64_mlx_qmv_fast_bf16", order);
+            const p_qmm = try ops_host.mlx_nax_qmm.getPsoForTest(ctx.dev, &ctx.pipelines, "qs_q4_g64_mlx_qmv_fast_bf16", order);
             try std.testing.expectEqual(qmm_expected, p_qmm.math_mode);
             try std.testing.expectEqual(@as(c_int, 1), mc.C.call(.qs_library_is_precompiled, .{
                 ctx.dev.raw,
-                qs.mlx_nax_qmm.SOURCE.ptr,
-                qs.mlx_nax_qmm.SOURCE.len,
+                ops_host.mlx_nax_qmm.SOURCE.ptr,
+                ops_host.mlx_nax_qmm.SOURCE.len,
                 dev_lv,
                 @intFromEnum(qmm_expected),
             }));
@@ -734,7 +735,7 @@ test "gpu: metal_units production getters hit precompiled metallibs under defaul
             // Site 6 (`mlx_nax_qmm.naxOpsBundle`) moved to `.mlx_safe` (#520 MM-2b, M5 Ultra confirmed).
             const qmm_ops_u = qs.metal_units.getFusion("qs_fus__nax_q4_g64_mlx_qmv_nax_bf16");
             const qmm_ops_expected = qmm_ops_u.modes[0];
-            const p_qmm_ops = try qs.mlx_nax_qmm.getNaxOpsPsoForTest(ctx.dev, &ctx.pipelines, "qs_fus__nax_q4_g64_mlx_qmv_nax_bf16", order);
+            const p_qmm_ops = try ops_host.mlx_nax_qmm.getNaxOpsPsoForTest(ctx.dev, &ctx.pipelines, "qs_fus__nax_q4_g64_mlx_qmv_nax_bf16", order);
             try std.testing.expectEqual(qmm_ops_expected, p_qmm_ops.math_mode);
             try std.testing.expectEqual(@as(c_int, 1), mc.C.call(.qs_library_is_precompiled, .{
                 ctx.dev.raw,
@@ -745,12 +746,12 @@ test "gpu: metal_units production getters hit precompiled metallibs under defaul
             }));
 
             // Site 7 (`mlx_nax_sdpa`) stays order-dependent (#520 D5 exception).
-            const p_sdpa = try qs.mlx_nax_sdpa.getPsoForTest(ctx.dev, &ctx.pipelines, "qs_mlx_attn_split_nax_bf16_d256", order);
+            const p_sdpa = try ops_host.mlx_nax_sdpa.getPsoForTest(ctx.dev, &ctx.pipelines, "qs_mlx_attn_split_nax_bf16_d256", order);
             try std.testing.expectEqual(order_mode, p_sdpa.math_mode);
             try std.testing.expectEqual(@as(c_int, 1), mc.C.call(.qs_library_is_precompiled, .{
                 ctx.dev.raw,
-                qs.mlx_nax_sdpa.SOURCE.ptr,
-                qs.mlx_nax_sdpa.SOURCE.len,
+                ops_host.mlx_nax_sdpa.SOURCE.ptr,
+                ops_host.mlx_nax_sdpa.SOURCE.len,
                 dev_lv,
                 @intFromEnum(order_mode),
             }));
@@ -995,7 +996,7 @@ test "gpu: #520 MM-1 T4 AOT precompiled vs runtime JIT bit-exact parity and MTLM
     const out_aot_op = try case.scratch("out_aot", .bfloat16, &.{ d.rows, d.cols }, .{ .layout = .packed_no_contract });
     const out_jit_op = try case.scratch("out_jit", .bfloat16, &.{ d.rows, d.cols }, .{ .layout = .packed_no_contract });
 
-    const RmsParams = qs.ops.OpsRmsNormParams;
+    const RmsParams = ops_host.ops.OpsRmsNormParams;
     const params: RmsParams = .{ .m_dim = @intCast(d.rows), .h_dim = @intCast(d.cols), .eps = 1e-6, .has_weight = 1 };
     const tt = qs.op_contract.mintTestTicket();
 
@@ -1041,7 +1042,7 @@ test "gpu: #520 MM-1 T4 AOT precompiled vs runtime JIT bit-exact parity and MTLM
     const sig_jit_op = try case.scratch("sig_jit", .float32, &.{d.sig_n}, .{ .layout = .packed_no_contract });
     const sig_fast_op = try case.scratch("sig_fast", .float32, &.{d.sig_n}, .{ .layout = .packed_no_contract });
 
-    const ElemParams = qs.ops.QsElemParams;
+    const ElemParams = ops_host.ops.QsElemParams;
     const ep: ElemParams = .{ .count = @intCast(d.sig_n), .op = 0, .val_f = 0.0, .val_u = 0 };
     inline for (.{ .{ pso_lay_aot, sig_aot_op }, .{ pso_lay_jit, sig_jit_op }, .{ pso_lay_fast, sig_fast_op } }) |run| {
         var cb = try ctx.beginCommandBuffer(false);

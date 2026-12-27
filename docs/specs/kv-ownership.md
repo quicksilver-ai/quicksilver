@@ -140,5 +140,5 @@ Every row below rests on landed code: the `Ledger` and the lanes in [section 5](
 ## 8. Known Limits
 
 - An external C-ABI executor's own GPU command buffers are opaque to the host ledger; `qb_lease_bind` / `qb_lease_complete` are not built (no caller).
-- Caller-allocated K/V tensors passed to any public attention or KV-append op in `src/ops.zig` or `packages/groups/llm/src/llm.zig`, such as `ops.sdpa` or `ops.kvAppendBf16`, are outside ledger governance.
+- Caller-allocated K/V tensors passed to any public attention or KV-append op in `packages/groups/ops/src/ops.zig` or `packages/groups/llm/src/llm.zig`, such as `ops.sdpa` or `ops.kvAppendBf16`, are outside ledger governance.
 - Kernel out-of-bounds bugs within a shared buffer remain guarded by kernel bounds checks (`S10`).
