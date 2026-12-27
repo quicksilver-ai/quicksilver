@@ -5084,9 +5084,9 @@ pub fn installDepWithOptions(
     }
 
     if (wrote_adapter_files) {
+        // The scan after the fetch covers the untouched download; this one covers what qpk wrote since.
         try checkNoEscapingSymlinksRec(allocator, install_rel, real_install, 0);
         try runParanoidScan(allocator, install_rel, dep.name);
-        try scanPackage(allocator, install_rel, dep.name, null, null);
     }
 
     const effective_build = manifest.resolveBuildCommand(.{

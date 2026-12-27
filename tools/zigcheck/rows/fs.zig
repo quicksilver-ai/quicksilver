@@ -677,20 +677,6 @@ pub const rows = [_]Row{
                 .remover = "none: process-created staging dir",
             },
             .{
-                .site = .{ .path = "packages/quickpack/src/scanner.zig", .decl = "realpathAlloc" },
-                .name = "realpathAlloc",
-                .count = 1,
-                .reason = "containment realpath check for trusted native binary identity",
-                .remover = "none: containment realpath",
-            },
-            .{
-                .site = .{ .path = "packages/quickpack/src/scanner.zig", .decl = "scanFileInDir" },
-                .name = "realpathAlloc",
-                .count = 1,
-                .reason = "containment realpath check for trusted native binary identity",
-                .remover = "none: containment realpath",
-            },
-            .{
                 .site = .{ .path = "packages/quickpack/src/store_tests.zig", .decl = "countOpenFds" },
                 .name = "opendir",
                 .count = 1,
