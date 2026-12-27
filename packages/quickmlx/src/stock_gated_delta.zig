@@ -19,6 +19,7 @@ const metal_units = @import("metal_units");
 const op_contract = @import("op_contract");
 const ext = @import("quicksilver").ext;
 const root = @import("quicksilver");
+const catalog = @import("quickgroup_catalog");
 const stock_route = @import("stock_route.zig");
 
 pub const FloatDType = stock_route.FloatDType;
@@ -532,7 +533,7 @@ fn encodeGatedDeltaWithContract(
         },
     }
 
-    const pso = try root.precompiled_catalog.compileUnitFc(&ctx.pipelines,
+    const pso = try catalog.precompiled_catalog.compileUnitFc(&ctx.pipelines,
         ctx.dev,
         .msl,
         metal_units.get(plan.unit).source,

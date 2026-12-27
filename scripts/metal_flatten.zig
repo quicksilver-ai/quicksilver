@@ -5,7 +5,7 @@
 //!   - `<out_dir>/<stem>.metal` for every `source = flatten` unit and `--preamble` file
 //!     (inlining quoted `#include "mlx/backend/metal/kernels/..."` verbatim from `<include_root>`),
 //!   - `<out_dir>/generated_units.zig` (`UnitId` enum, `INDEXING_JIT_PREAMBLE_MSL`, `COMPILED_JIT_PREAMBLE_MSL`, and
-//!     `makeStaticUnits(comptime deps: anytype)` consumed by `src/metal_units.zig`),
+//!     `makeStaticUnits(comptime deps: anytype)` consumed by `packages/quickgroup-catalog/src/metal_units.zig`),
 //!   - `<out_dir>/backends/<group>.tsv` (sorted per-group `backends.tsv` manifests),
 //!   - `<out_dir>/bf16-fptrunc-allowlist.tsv` (sorted global `fptrunc ... bfloat` allowlist),
 //!   - `<depfile>` (Make depfile listing every `.unit`, `.metal`, and `#include`d header read).

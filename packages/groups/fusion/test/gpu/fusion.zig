@@ -3,6 +3,7 @@
 
 const std = @import("std");
 const qs = @import("quicksilver");
+const catalog = @import("quickgroup_catalog");
 const test_operands = @import("qs_test_support").test_operands;
 const common = @import("qs_test_support").gpu_common;
 const requireNax = common.requireNax;
@@ -20,17 +21,17 @@ test "gpu: quickgroup-fusion device-mode smoke (MapCore identity/scaled + RopeCo
     defer case.deinit();
 
     // Math mode comes directly from each generated matrix entry (`pipelineMathMode(math_order, group)`).
-    const pso_id = try qs.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, .{
+    const pso_id = try catalog.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, .{
         .fn_name_z = fusion_gen.smoke_map_identity_metal_fn,
         .msl_source = fusion_gen.smoke_map_identity_metal_msl,
         .math_mode = fusion_gen.smoke_map_identity_metal_math_mode,
     });
-    const pso_sc = try qs.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, .{
+    const pso_sc = try catalog.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, .{
         .fn_name_z = fusion_gen.smoke_map_scaled_metal_fn,
         .msl_source = fusion_gen.smoke_map_scaled_metal_msl,
         .math_mode = fusion_gen.smoke_map_scaled_metal_math_mode,
     });
-    const pso_rope = try qs.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, .{
+    const pso_rope = try catalog.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, .{
         .fn_name_z = fusion_gen.smoke_rope_empty_metal_fn,
         .msl_source = fusion_gen.smoke_rope_empty_metal_msl,
         .math_mode = fusion_gen.smoke_rope_empty_metal_math_mode,
@@ -133,7 +134,7 @@ test "gpu: quickgroup-fusion NAX fused GEMMs (LIN-04 B256F + LIN-03 W8A16)" {
     defer ctx.deinit();
     try requireNax(ctx.dev.info, "quickgroup-fusion NAX fused GEMMs");
 
-    const pso_b256f = qs.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, .{
+    const pso_b256f = catalog.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, .{
         .fn_name_z = fusion_gen.nax_gemm_i8_b256f_bf16_metal_fn,
         .msl_source = fusion_gen.nax_gemm_i8_b256f_bf16_metal_msl,
         .math_mode = fusion_gen.nax_gemm_i8_b256f_bf16_metal_math_mode,
@@ -222,7 +223,7 @@ test "gpu: quickgroup-fusion NAX fused GEMMs (LIN-04 B256F + LIN-03 W8A16)" {
         var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x5d9a_3601 });
         defer case.deinit();
 
-        const pso_w8a16 = qs.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, .{
+        const pso_w8a16 = catalog.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, .{
             .fn_name_z = fusion_gen.nax_w8a16_b256f_bf16_metal_fn,
             .msl_source = fusion_gen.nax_w8a16_b256f_bf16_metal_msl,
             .math_mode = fusion_gen.nax_w8a16_b256f_bf16_metal_math_mode,
@@ -321,7 +322,7 @@ test "gpu: #667 quickgroup-fusion qs_fus__smoke_map_typed_smem_tidx 0-ULP vs CPU
     var case = try test_operands.Case.init(&ctx, alloc, .{ .seed = 0x0667_8001 });
     defer case.deinit();
 
-    const pso = try qs.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, .{
+    const pso = try catalog.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, .{
         .fn_name_z = fusion_gen.smoke_map_typed_smem_tidx_metal_fn,
         .msl_source = fusion_gen.smoke_map_typed_smem_tidx_metal_msl,
         .math_mode = fusion_gen.smoke_map_typed_smem_tidx_metal_math_mode,
@@ -481,7 +482,7 @@ test "gpu: quickgroup-fusion fn_const_params specialization, fallback, cache iso
         .msl_source = msl_src,
         .math_mode = .fast,
     };
-    const pso_b64 = try qs.precompiled_catalog.compileUnitBundleFc(&ctx.pipelines, ctx.dev, bundle_fc, &fc_64);
+    const pso_b64 = try catalog.precompiled_catalog.compileUnitBundleFc(&ctx.pipelines, ctx.dev, bundle_fc, &fc_64);
     var fc_unprepared: qs.FnConstants = .{};
     try kg_fusion.params.putFnConst(fc_root, "total_elems", &fc_unprepared, @as(u32, 32));
     {
@@ -550,7 +551,7 @@ test "gpu: quickgroup-fusion fn_const_params specialization, fallback, cache iso
         const fake_src = "// qs-aot-bundle-fc-test-unit\n";
         const lv = ctx.dev.info.api_version;
         const manifest = [_]qs.PrecompiledEntry{
-            qs.PrecompiledEntry.init(qs.metal_units.sourceSha256(fake_src), lv, .fast),
+            qs.PrecompiledEntry.init(catalog.metal_units.sourceSha256(fake_src), lv, .fast),
         };
         try ctx.dev.registerPrecompiledLibrary(owned, &manifest);
 
@@ -565,9 +566,9 @@ test "gpu: quickgroup-fusion fn_const_params specialization, fallback, cache iso
         try fc_b.putUint32(5, 42);
 
         const rt_mark = ctx.dev.markRuntimeCompiles();
-        const pa = try qs.precompiled_catalog.compileUnitBundleFc(&ctx.pipelines, ctx.dev, bundle, &fc_a);
-        const pb = try qs.precompiled_catalog.compileUnitBundleFc(&ctx.pipelines, ctx.dev, bundle, &fc_b);
-        const p0 = try qs.precompiled_catalog.compileUnitBundleFc(&ctx.pipelines, ctx.dev, bundle, &.none);
+        const pa = try catalog.precompiled_catalog.compileUnitBundleFc(&ctx.pipelines, ctx.dev, bundle, &fc_a);
+        const pb = try catalog.precompiled_catalog.compileUnitBundleFc(&ctx.pipelines, ctx.dev, bundle, &fc_b);
+        const p0 = try catalog.precompiled_catalog.compileUnitBundleFc(&ctx.pipelines, ctx.dev, bundle, &.none);
         try std.testing.expectEqual(@as(u64, 0), try ctx.dev.runtimeCompileCountForName(rt_mark, "fc_opt_k"));
         try std.testing.expect(pa.raw != pb.raw and pa.raw != p0.raw and pb.raw != p0.raw);
         try std.testing.expectEqual(pa.raw, ctx.pipelines.findBundleFc(ctx.dev, bundle, &fc_a).?.raw);

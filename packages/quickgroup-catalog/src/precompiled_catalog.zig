@@ -13,34 +13,31 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
-const types = @import("types.zig");
-const hal = @import("backend/backend.zig");
-const device = @import("device.zig");
+const qs = @import("quicksilver");
 const metal_units = @import("metal_units");
 const precompiled_metallibs = @import("precompiled_metallibs");
+const aot_hook = @import("aot_hook");
 
-const Error = types.Error;
-const MathMode = types.MathMode;
-const Device = device.Device;
-const Pipeline = device.Pipeline;
-const PipelineCache = device.PipelineCache;
+comptime {
+    if (qs.aot_hook.Impl != aot_hook) {
+        @compileError("quicksilver and quickgroup_catalog must share the exact same aot_hook module instance (#1644 PR 12)");
+    }
+    if (qs.aot_hook.precompile_enabled != precompiled_metallibs.precompile_enabled) {
+        @compileError("quicksilver.aot_hook.precompile_enabled must match precompiled_metallibs.precompile_enabled (#1644 PR 12)");
+    }
+}
+
+const hal = qs.backend;
+const Error = qs.Error;
+const MathMode = qs.MathMode;
+const Device = qs.Device;
+const Pipeline = qs.Pipeline;
+const PipelineCache = qs.PipelineCache;
 const KernelLanguage = hal.KernelLanguage;
 const KernelBundle = hal.KernelBundle;
 const FnConstants = hal.FnConstants;
 
 pub const precompile_enabled: bool = precompiled_metallibs.precompile_enabled;
-
-const MAX_REG_SLOTS = 8;
-
-const RegKey = struct {
-    reg_fn_addr: usize = 0,
-    api_version: u32 = 0,
-};
-
-var g_reg_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER;
-var g_reg_slots: [MAX_REG_SLOTS]RegKey = @splat(.{});
-var g_reg_count: std.atomic.Value(usize) = .init(0);
-var g_reg_slots_full_logged: std.atomic.Value(u8) = .init(0);
 
 var g_miss_count: std.atomic.Value(u64) = .init(0);
 var g_miss_logged: std.atomic.Value(u8) = .init(0);
@@ -96,44 +93,7 @@ pub fn expectedRegisteredCountForApiVersion(api_version: u32) usize {
 /// on Metal 3.2 devices (`0x00030002`). Idempotent and lock-free after the first call per
 /// `(vt.kernelRegisterPrecompiled, api_version)` pair.
 pub fn ensureRegisteredVTable(vt: *const hal.VTable, raw_dev: *anyopaque, api_version: u32) Error!void {
-    if (comptime !precompiled_metallibs.precompile_enabled) return;
-    if (vt.kind != .metal) return;
-    if (api_version == 0) return;
-    const reg_fn = vt.kernelRegisterPrecompiled orelse return;
-    const addr = @intFromPtr(reg_fn);
-
-    const observed_n = g_reg_count.load(.acquire);
-    for (g_reg_slots[0..observed_n]) |k| {
-        if (k.reg_fn_addr == addr and k.api_version == api_version) return;
-    }
-
-    _ = std.c.pthread_mutex_lock(&g_reg_mu);
-    defer _ = std.c.pthread_mutex_unlock(&g_reg_mu);
-    const cur_n = g_reg_count.load(.monotonic);
-    for (g_reg_slots[0..cur_n]) |k| {
-        if (k.reg_fn_addr == addr and k.api_version == api_version) return;
-    }
-
-    for (precompiled_metallibs.entries) |entry| {
-        if (entry.metallib.len == 0) continue;
-        if (entry.lang_ver > api_version) continue;
-        const pe = hal.PrecompiledEntry{
-            .source_sha256 = entry.source_sha256,
-            .lang_ver = api_version,
-            .math_mode = entry.math_mode,
-        };
-        try reg_fn(raw_dev, entry.metallib, &.{pe});
-    }
-
-    if (cur_n < MAX_REG_SLOTS) {
-        g_reg_slots[cur_n] = .{ .reg_fn_addr = addr, .api_version = api_version };
-        g_reg_count.store(cur_n + 1, .release);
-    } else if (g_reg_slots_full_logged.cmpxchgStrong(0, 1, .acq_rel, .monotonic) == null) {
-        std.debug.print(
-            "[quicksilver] precompiled_catalog registration cache full ({d} slots); repeating idempotent registration\n",
-            .{MAX_REG_SLOTS},
-        );
-    }
+    return qs.aot_hook.ensureRegistered(vt, raw_dev, api_version);
 }
 
 /// Ensures all compatible precompiled `.metallib` entries are registered on `dev`,
@@ -262,8 +222,8 @@ fn compileUnitFcSlow(
         try ensureRegistered(dev);
     }
     const maybe_sha = if (check_aot) staticUnitSha256(source) else null;
-    const prev_sha_hint = if (maybe_sha) |sha| hal.pushSourceShaHint(source, sha.*) else null;
-    defer if (maybe_sha != null) hal.popSourceShaHint(prev_sha_hint);
+    const prev_sha_hint = if (maybe_sha) |sha| aot_hook.pushSourceShaHint(source, sha.*) else null;
+    defer if (maybe_sha != null) aot_hook.popSourceShaHint(prev_sha_hint);
     const rt_mark = if (check_aot) dev.markRuntimeCompiles() else undefined;
     const pso = if (comptime is_background)
         try cache.getOrCompileStaticFcBackground(dev, lang, source, fn_name_z, math_mode, fc)

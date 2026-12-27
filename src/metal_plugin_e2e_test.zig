@@ -13,6 +13,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const qs = @import("quicksilver");
+const catalog = @import("quickgroup_catalog");
 const quickmlx = @import("quickmlx");
 const test_operands = @import("qs_test_support").test_operands;
 
@@ -274,17 +275,17 @@ test "PG-V3 T8 (#531): real libquickmetal plugin executes compute, concurrent en
     //     `precompiled_catalog.ensureRegisteredVTable` owner, so an old host calling raw
     //     `dev.compileKernel` hits AOT with `rt_jit == 0`, and a subsequent host-side
     //     `ensureRegistered` + catalog compile is a clean no-op with `rt_jit == 0`.
-    if (comptime qs.precompiled_catalog.precompile_enabled) {
-        const copy_src = qs.metal_units.get(.kg_ops_copy).source;
+    if (comptime catalog.precompiled_catalog.precompile_enabled) {
+        const copy_src = catalog.metal_units.get(.kg_ops_copy).source;
         const rt_mark_raw = ctx.dev.markRuntimeCompiles();
         var raw_pso = try ctx.dev.compileKernel(.msl, copy_src, "qs_embed_take_bf16", .precise);
         defer raw_pso.deinit();
         try std.testing.expectEqual(@as(u64, 0), try ctx.dev.runtimeCompileCountForName(rt_mark_raw, "qs_embed_take_bf16"));
 
-        try qs.precompiled_catalog.ensureRegistered(ctx.dev);
-        const layout_src = qs.metal_units.get(.kg_ops_layout).source;
+        try catalog.precompiled_catalog.ensureRegistered(ctx.dev);
+        const layout_src = catalog.metal_units.get(.kg_ops_layout).source;
         const rt_mark_cat = ctx.dev.markRuntimeCompiles();
-        _ = try qs.precompiled_catalog.compileUnit(&ctx.pipelines, ctx.dev, .msl, layout_src, "qs_elemwise_bf16", .precise);
+        _ = try catalog.precompiled_catalog.compileUnit(&ctx.pipelines, ctx.dev, .msl, layout_src, "qs_elemwise_bf16", .precise);
         try std.testing.expectEqual(@as(u64, 0), try ctx.dev.runtimeCompileCountForName(rt_mark_cat, "qs_elemwise_bf16"));
     }
 

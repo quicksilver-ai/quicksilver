@@ -4,6 +4,7 @@
 
 const std = @import("std");
 const qs = @import("quicksilver");
+const catalog = @import("quickgroup_catalog");
 const quickmlx = @import("quickmlx");
 const ops_host = @import("quickgroup_ops_host");
 
@@ -556,7 +557,7 @@ test "#505: mlx.checkBinaryOpDType refuses bitwise and shift ops on float dtypes
 // stay pinned by `zig build qs-test`.
 test "mlx_* binding sites: every mlx_* AOT binding site resolves via math_mode owner (#919, #520 MM-2b)" {
     const T = qs.types;
-    const mu = qs.metal_units;
+    const mu = catalog.metal_units;
     const Site = struct {
         name: []const u8,
         // [0] = (.native, .fast_lossless), [1] = (.native, .mlx),
@@ -1957,10 +1958,10 @@ test "stock_route.routeMatmul matches stock MLX 0.33.0 NAX and non-NAX rules (#5
                             .supports_nax = false,
                             .arch_size = arch,
                         })) {
-                            .fused => |p| try std.testing.expectEqual(.metal3_2, qs.metal_units.get(p.unit).metal_std),
+                            .fused => |p| try std.testing.expectEqual(.metal3_2, catalog.metal_units.get(p.unit).metal_std),
                             .splitk => |p| {
-                                try std.testing.expectEqual(.metal3_2, qs.metal_units.get(p.unit).metal_std);
-                                try std.testing.expectEqual(.metal3_2, qs.metal_units.get(p.accum_unit).metal_std);
+                                try std.testing.expectEqual(.metal3_2, catalog.metal_units.get(p.unit).metal_std);
+                                try std.testing.expectEqual(.metal3_2, catalog.metal_units.get(p.accum_unit).metal_std);
                             },
                             .fused_nax, .thin_nax, .splitk_nax => return error.UnexpectedNaxRoute,
                             .invalid => {},
@@ -2155,11 +2156,11 @@ test "stock_route (#579): bf16 affine quantized_matmul takes stock's kernels at 
         call.n = n;
         call.bits = bits;
         switch (sr.routeQmm(call)) {
-            .stock => |pl| try std.testing.expectEqual(.metal3_2, qs.metal_units.get(pl.unit).metal_std),
+            .stock => |pl| try std.testing.expectEqual(.metal3_2, catalog.metal_units.get(pl.unit).metal_std),
             .unavailable => {},
         }
     };
-    try std.testing.expectEqual(.metal3_2, qs.metal_units.get(sr.SPLITK_ACCUM_UNIT).metal_std);
+    try std.testing.expectEqual(.metal3_2, catalog.metal_units.get(sr.SPLITK_ACCUM_UNIT).metal_std);
 
     // Invalid/unsupported calls fail closed as .unavailable; valid bf16 calls across all group sizes,
     // bit widths, and transpose modes now route through stock_route.zig.
@@ -2227,8 +2228,8 @@ test "stock_route (#1360): bf16 4-bit and 2-bit single-row decode + 1-to-1 MLX d
         try std.testing.expectEqual(c.choice, sr.chooseQmm(call));
         const p = sr.routeQmm(call).stock;
         try std.testing.expectEqualStrings(c.name, p.kernel_name.slice());
-        try std.testing.expectEqual(qs.metal_units.UnitId.kg_gather_quantized_qmv_bf16, p.unit);
-        try std.testing.expectEqual(qs.metal_units.MetalStd.metal3_2, qs.metal_units.get(p.unit).metal_std);
+        try std.testing.expectEqual(catalog.metal_units.UnitId.kg_gather_quantized_qmv_bf16, p.unit);
+        try std.testing.expectEqual(catalog.metal_units.MetalStd.metal3_2, catalog.metal_units.get(p.unit).metal_std);
         try std.testing.expectEqual(@as(u32, 1), p.split_k);
         try std.testing.expect(!p.takes_m);
         try std.testing.expect(!p.copy_x);
@@ -2257,7 +2258,7 @@ test "stock_route (#1360): bf16 4-bit and 2-bit single-row decode + 1-to-1 MLX d
             try std.testing.expectEqual(sr.MlxQmmChoice{ .qmm_t_splitk = .{ .split_k = 8, .aligned_n = true } }, ch32);
             const p32 = sr.mapQmmChoice(c_n32, ch32).stock;
             try std.testing.expectEqual(@as(u32, 8), p32.split_k);
-            try std.testing.expectEqual(qs.metal_units.MetalStd.metal3_2, qs.metal_units.get(p32.unit).metal_std);
+            try std.testing.expectEqual(catalog.metal_units.MetalStd.metal3_2, catalog.metal_units.get(p32.unit).metal_std);
 
             var c_n96 = base;
             c_n96.bits = bits;
@@ -2268,7 +2269,7 @@ test "stock_route (#1360): bf16 4-bit and 2-bit single-row decode + 1-to-1 MLX d
             try std.testing.expectEqual(sr.MlxQmmChoice{ .qmm_t_splitk = .{ .split_k = 32, .aligned_n = true } }, ch96);
             const p96 = sr.mapQmmChoice(c_n96, ch96).stock;
             try std.testing.expectEqual(@as(u32, 32), p96.split_k);
-            try std.testing.expectEqual(qs.metal_units.MetalStd.metal3_2, qs.metal_units.get(p96.unit).metal_std);
+            try std.testing.expectEqual(catalog.metal_units.MetalStd.metal3_2, catalog.metal_units.get(p96.unit).metal_std);
         }
 
         // Unaligned w_offset refuses qmv_nax (M=6, N=1024, K=2048) -> falls to qmv_wide on gen >= 15 -> .stock.
@@ -2295,7 +2296,7 @@ test "stock_route (#1360): bf16 4-bit and 2-bit single-row decode + 1-to-1 MLX d
         try std.testing.expectEqual(sr.MlxQmmChoice{ .qmm_int_nax = .{ .split_k = 2 } }, ch_int_sk);
         const p_int_sk = sr.mapQmmChoice(c_int8, ch_int_sk).stock;
         try std.testing.expect(p_int_sk.is_int_nax);
-        try std.testing.expectEqual(qs.metal_units.UnitId.kg_ops_mlx_all_quantized_nax, p_int_sk.unit);
+        try std.testing.expectEqual(catalog.metal_units.UnitId.kg_ops_mlx_all_quantized_nax, p_int_sk.unit);
         try std.testing.expectEqualStrings("affine_quantize_rows_bfloat16_t_gs_64_b_4", p_int_sk.quantizeRowsKernelName().slice());
         try std.testing.expectEqualStrings("affine_qmm_t_int_nax_splitk_bfloat16_t_gs_64_b_4", p_int_sk.kernel_name.slice());
 
@@ -2334,7 +2335,7 @@ test "stock_route (#1360): bf16 4-bit and 2-bit single-row decode + 1-to-1 MLX d
             c_t.group_size = gs;
             c_t.bits = bits;
             const pt = sr.routeQmm(c_t).stock;
-            try std.testing.expectEqual(qs.metal_units.UnitId.kg_gather_quantized_qmv_bf16, pt.unit);
+            try std.testing.expectEqual(catalog.metal_units.UnitId.kg_gather_quantized_qmv_bf16, pt.unit);
 
             var c_n = base;
             c_n.group_size = gs;
@@ -2344,7 +2345,7 @@ test "stock_route (#1360): bf16 4-bit and 2-bit single-row decode + 1-to-1 MLX d
             c_n.n = 128;
             c_n.k = 128;
             try std.testing.expectEqual(sr.MlxQmmChoice.qmm_n_nax, sr.chooseQmm(c_n));
-            try std.testing.expectEqual(qs.metal_units.UnitId.kg_gather_quantized_qmm_nax, sr.routeQmm(c_n).stock.unit);
+            try std.testing.expectEqual(catalog.metal_units.UnitId.kg_gather_quantized_qmm_nax, sr.routeQmm(c_n).stock.unit);
 
             // Non-transposed qvm_splitk uses external mlx_sum_axis(axis=0) for bf16.
             c_n.m = 2;
@@ -2352,7 +2353,7 @@ test "stock_route (#1360): bf16 4-bit and 2-bit single-row decode + 1-to-1 MLX d
             const p_qvm = sr.routeQmm(c_n).stock;
             try std.testing.expectEqual(@as(u32, 8), p_qvm.split_k);
             try std.testing.expect(p_qvm.isQvmSplitK());
-            try std.testing.expectEqual(qs.metal_units.UnitId.kg_gather_quantized_qmm, p_qvm.unit);
+            try std.testing.expectEqual(catalog.metal_units.UnitId.kg_gather_quantized_qmm, p_qvm.unit);
         };
     }
 
@@ -2440,8 +2441,8 @@ test "stock_route (#579): float32 affine quantized_matmul routes (NAX + non-NAX,
         c.k = 1024;
         const p = sr.routeQmm(c).stock;
         try std.testing.expectEqualStrings("affine_qmm_t_splitk_float_gs_64_b_8_hgs_0_alN_1_batch_0_bm_32_bn_32", p.kernel_name.slice());
-        try std.testing.expectEqual(qs.metal_units.MetalStd.metal3_2, qs.metal_units.get(p.unit).metal_std);
-        try std.testing.expectEqual(qs.metal_units.MetalStd.metal3_2, qs.metal_units.get(p.accum_unit).metal_std);
+        try std.testing.expectEqual(catalog.metal_units.MetalStd.metal3_2, catalog.metal_units.get(p.unit).metal_std);
+        try std.testing.expectEqual(catalog.metal_units.MetalStd.metal3_2, catalog.metal_units.get(p.accum_unit).metal_std);
     }
 
     // 5. K % 64 != 0 (gs=32, K=96) forces non-NAX even on NAX GPU.
@@ -2516,8 +2517,8 @@ test "stock_route (#579): float32 affine quantized_matmul routes (NAX + non-NAX,
     };
     for (non_nax_probes) |probe| {
         const p = sr.routeQmm(probe).stock;
-        try std.testing.expectEqual(qs.metal_units.MetalStd.metal3_2, qs.metal_units.get(p.unit).metal_std);
-        try std.testing.expectEqual(qs.metal_units.MetalStd.metal3_2, qs.metal_units.get(p.accum_unit).metal_std);
+        try std.testing.expectEqual(catalog.metal_units.MetalStd.metal3_2, catalog.metal_units.get(p.unit).metal_std);
+        try std.testing.expectEqual(catalog.metal_units.MetalStd.metal3_2, catalog.metal_units.get(p.accum_unit).metal_std);
     }
 }
 
@@ -2549,7 +2550,7 @@ test "stock_route (#579): float16 affine quantized_matmul routes (NAX + non-NAX,
         c.k = 64;
         const p = sr.routeQmm(c).stock;
         try std.testing.expectEqualStrings("affine_qmv_quad_float16_t_gs_64_b_4_d_64_batch_0", p.kernel_name.slice());
-        try std.testing.expectEqual(qs.metal_units.UnitId.kg_gather_quantized_qmv_f16, p.unit);
+        try std.testing.expectEqual(catalog.metal_units.UnitId.kg_gather_quantized_qmv_f16, p.unit);
         try std.testing.expect(!p.takes_m);
         try std.testing.expect(!p.is_qmv_wide);
         try std.testing.expectEqual([3]u32{ 32, 1, 1 }, p.group_dims);
@@ -2563,7 +2564,7 @@ test "stock_route (#579): float16 affine quantized_matmul routes (NAX + non-NAX,
         c.k = 1024;
         const nax_b4 = sr.routeQmm(c).stock;
         try std.testing.expectEqualStrings("affine_qmv_nax_float16_t_gs_64_b_4_hgs_0_wk_8_bn_32", nax_b4.kernel_name.slice());
-        try std.testing.expectEqual(qs.metal_units.UnitId.kg_gather_quantized_qmm_f16_nax, nax_b4.unit);
+        try std.testing.expectEqual(catalog.metal_units.UnitId.kg_gather_quantized_qmm_f16_nax, nax_b4.unit);
 
         // b2 declines qmv_nax on NAX and falls through to qmv_wide.
         c.bits = 2;
@@ -2599,7 +2600,7 @@ test "stock_route (#579): float16 affine quantized_matmul routes (NAX + non-NAX,
         const sk = sr.routeQmm(c).stock;
         try std.testing.expectEqualStrings("affine_qmm_t_nax_splitk_float16_t_gs_64_b_4_hgs_0_alN_1_batch_0_bm_64_bn_64_wm_4_wn_1", sk.kernel_name.slice());
         try std.testing.expectEqualStrings("steel_gemm_splitk_accum_float16_float32", sk.accumKernelName());
-        try std.testing.expectEqual(qs.metal_units.UnitId.kg_gather_quantized_qmm_f16, sk.accum_unit);
+        try std.testing.expectEqual(catalog.metal_units.UnitId.kg_gather_quantized_qmm_f16, sk.accum_unit);
         try std.testing.expectEqual([3]u32{ 128, 1, 1 }, sk.group_dims);
         try std.testing.expect(!sk.copy_x);
 
@@ -2667,8 +2668,8 @@ test "stock_route (#579): float16 affine quantized_matmul routes (NAX + non-NAX,
     };
     for (non_nax_probes) |probe| {
         const p = sr.routeQmm(probe).stock;
-        try std.testing.expectEqual(qs.metal_units.MetalStd.metal3_2, qs.metal_units.get(p.unit).metal_std);
-        try std.testing.expectEqual(qs.metal_units.MetalStd.metal3_2, qs.metal_units.get(p.accum_unit).metal_std);
+        try std.testing.expectEqual(catalog.metal_units.MetalStd.metal3_2, catalog.metal_units.get(p.unit).metal_std);
+        try std.testing.expectEqual(catalog.metal_units.MetalStd.metal3_2, catalog.metal_units.get(p.accum_unit).metal_std);
     }
 }
 
@@ -2728,7 +2729,7 @@ test "stock_gather_qmm: MLX 0.33.0's path, kernel name and grid for every kind o
         try std.testing.expectEqualStrings(w.name, p.kernel_name.slice());
         try std.testing.expectEqual(w.grid, p.grid);
         try std.testing.expectEqual(w.tg, p.group_dims);
-        try std.testing.expectEqual(p.use_nax, qs.metal_units.get(p.unit()).metal_std == .metal4_0);
+        try std.testing.expectEqual(p.use_nax, catalog.metal_units.get(p.unit()).metal_std == .metal4_0);
     }
 }
 
@@ -2754,7 +2755,7 @@ test "stock_route (#579): float32 AddMM routes (gemv_wide, gemv/gemv_t, steel fu
         const p = sr.routeGemvWide(base).?;
         try std.testing.expectEqualStrings("gemv_wide_float32_nv2_kl32", p.kernel_name.slice());
         try std.testing.expect(p.do_axpby);
-        try std.testing.expectEqual(qs.metal_units.MetalStd.metal3_2, qs.metal_units.get(p.unit).metal_std);
+        try std.testing.expectEqual(catalog.metal_units.MetalStd.metal3_2, catalog.metal_units.get(p.unit).metal_std);
         try std.testing.expectEqual([3]u32{ 1, 2, 1 }, p.grid);
         try std.testing.expectEqual([3]u32{ 32, 4, 1 }, p.group_dims);
         // fnConstants: index 0 = false (use_batch_ndim), index 1 = true (do_axpby).
@@ -2826,7 +2827,7 @@ test "stock_route (#579): float32 AddMM routes (gemv_wide, gemv/gemv_t, steel fu
             try std.testing.expectEqualStrings(tc.name, p.kernel_name.slice());
             try std.testing.expectEqual(tc.is_b_mat, p.is_b_matrix);
             try std.testing.expectEqual(tc.tmat, p.transpose_mat);
-            try std.testing.expectEqual(qs.metal_units.MetalStd.metal3_2, qs.metal_units.get(p.unit).metal_std);
+            try std.testing.expectEqual(catalog.metal_units.MetalStd.metal3_2, catalog.metal_units.get(p.unit).metal_std);
         }
     }
 
@@ -2886,10 +2887,10 @@ test "stock_route (#579): float32 AddMM routes (gemv_wide, gemv/gemv_t, steel fu
             c_nn.supports_nax = false;
             c_nn.k = k_val;
             switch (sr.routeMatmul(c_nn)) {
-                .fused => |p| try std.testing.expectEqual(qs.metal_units.MetalStd.metal3_2, qs.metal_units.get(p.unit).metal_std),
+                .fused => |p| try std.testing.expectEqual(catalog.metal_units.MetalStd.metal3_2, catalog.metal_units.get(p.unit).metal_std),
                 .splitk => |p| {
-                    try std.testing.expectEqual(qs.metal_units.MetalStd.metal3_2, qs.metal_units.get(p.unit).metal_std);
-                    try std.testing.expectEqual(qs.metal_units.MetalStd.metal3_2, qs.metal_units.get(p.accum_unit).metal_std);
+                    try std.testing.expectEqual(catalog.metal_units.MetalStd.metal3_2, catalog.metal_units.get(p.unit).metal_std);
+                    try std.testing.expectEqual(catalog.metal_units.MetalStd.metal3_2, catalog.metal_units.get(p.accum_unit).metal_std);
                 },
                 else => return error.UnexpectedRoute,
             }
@@ -4113,7 +4114,7 @@ test "stock_route (#1000): non-NAX plain MXFP8 and MXFP4 quantized_matmul routin
         c1.n = 1024;
         c1.k = 128;
         const p1 = sr.routeQmm(c1).stock;
-        try std.testing.expectEqual(qs.metal_units.UnitId.kg_ops_mlx_all_fp_quantized, p1.unit);
+        try std.testing.expectEqual(catalog.metal_units.UnitId.kg_ops_mlx_all_fp_quantized, p1.unit);
         try std.testing.expectEqual(qs.MathMode.mlx_stock, p1.math_mode);
         try std.testing.expectEqual(@as(u32, 1), p1.split_k);
         try std.testing.expectEqualStrings("mxfp8_qmm_t_bfloat16_t_gs_32_b_8_hgs_0_alN_1_batch_0_bm_32_bn_32", p1.kernel_name.slice());
@@ -4237,7 +4238,7 @@ test "stock_route (#1000): non-NAX plain MXFP8 and MXFP4 quantized_matmul routin
         c.k = 128;
         try std.testing.expectEqual(std.meta.Tag(sr.MlxQmmChoice).qmm_t_nax, std.meta.activeTag(sr.chooseQmm(c)));
         const pn = sr.routeQmm(c).stock;
-        try std.testing.expectEqual(qs.metal_units.UnitId.kg_ops_mlx_all_fp_quantized_nax, pn.unit);
+        try std.testing.expectEqual(catalog.metal_units.UnitId.kg_ops_mlx_all_fp_quantized_nax, pn.unit);
         try std.testing.expectEqualStrings("mxfp8_qmm_t_nax_bfloat16_t_gs_32_b_8_hgs_0_alN_1_batch_0_bm_64_bn_64_wm_4_wn_1", pn.kernel_name.slice());
 
         c.m = 1;
@@ -4277,7 +4278,7 @@ test "stock_matmul_ext (#1369): segmented_mm, block_masked_mm/gemv_masked, gathe
             .enable_tf32 = true,
             .arch_size = 's',
         });
-        try std.testing.expectEqual(qs.metal_units.UnitId.kg_ops_mlx_steel_gemm_segmented_nax, p_nax_64.unit);
+        try std.testing.expectEqual(catalog.metal_units.UnitId.kg_ops_mlx_steel_gemm_segmented_nax, p_nax_64.unit);
         try std.testing.expectEqual(@as(u32, 64), p_nax_64.bk);
         try std.testing.expectEqualStrings("steel_segmented_mm_nax_nt_bfloat16_bfloat16_bm64_bn64_bk64_wm2_wn2", p_nax_64.kernel_name.slice());
 
@@ -4311,7 +4312,7 @@ test "stock_matmul_ext (#1369): segmented_mm, block_masked_mm/gemv_masked, gathe
             .enable_tf32 = true,
             .arch_size = 's',
         });
-        try std.testing.expectEqual(qs.metal_units.UnitId.kg_ops_mlx_steel_gemm_segmented, p_non_nax.unit);
+        try std.testing.expectEqual(catalog.metal_units.UnitId.kg_ops_mlx_steel_gemm_segmented, p_non_nax.unit);
         try std.testing.expectEqualStrings("steel_segmented_mm_nt_float32_float32_bm64_bn64_bk16_wm2_wn2", p_non_nax.kernel_name.slice());
     }
 
@@ -4355,7 +4356,7 @@ test "stock_matmul_ext (#1369): segmented_mm, block_masked_mm/gemv_masked, gathe
     // 3. gather_mm: rhs_nax (bm=16/32/64), rhs non-NAX, gather_mv, gather_mm_wide, steel_gather_mm.
     {
         const p_rhs_nax_16 = sm.planGatherMmRhs(.bfloat16, 12, 64, 64, 4, false, true, true);
-        try std.testing.expectEqual(qs.metal_units.UnitId.kg_ops_mlx_steel_gemm_gather_nax, p_rhs_nax_16.unit);
+        try std.testing.expectEqual(catalog.metal_units.UnitId.kg_ops_mlx_steel_gemm_gather_nax, p_rhs_nax_16.unit);
         try std.testing.expectEqual(@as(u32, 16), p_rhs_nax_16.bm);
         try std.testing.expectEqualStrings("steel_gather_mm_rhs_nax_nn_bfloat16_bfloat16_bm16_bn128_bk128_wm1_wn4", p_rhs_nax_16.kernel_name.slice());
 
@@ -4364,7 +4365,7 @@ test "stock_matmul_ext (#1369): segmented_mm, block_masked_mm/gemv_masked, gathe
         try std.testing.expectEqualStrings("steel_gather_mm_rhs_nax_nt_float16_float16_bm64_bn128_bk128_wm2_wn4", p_rhs_nax_64.kernel_name.slice());
 
         const p_rhs_non_nax = sm.planGatherMmRhs(.float32, 40, 37, 70, 3, true, false, true);
-        try std.testing.expectEqual(qs.metal_units.UnitId.kg_ops_mlx_steel_gemm_gather, p_rhs_non_nax.unit);
+        try std.testing.expectEqual(catalog.metal_units.UnitId.kg_ops_mlx_steel_gemm_gather, p_rhs_non_nax.unit);
         try std.testing.expectEqualStrings("steel_gather_mm_rhs_nt_float32_float32_bm16_bn64_bk16_wm1_wn2", p_rhs_non_nax.kernel_name.slice());
 
         const p_mv = sm.planGatherMv(.bfloat16, 67, 132, 4, false, true);
@@ -4532,10 +4533,10 @@ test "compile_fuse (#1351): prebuilt activation chain matcher and stock_binary r
         try std.testing.expectEqual(@as(u32, 2), sp2.params.dim1);
         try std.testing.expectEqual(@as(i32, 16), sp2.params.a1);
         try std.testing.expectEqual(@as(i32, 0), sp2.params.b1);
-        try std.testing.expect(qs.metal_units.fusionUnitFor("qs_fus__mlx_b2_swiglu_vv_bf16") != null);
-        try std.testing.expect(qs.metal_units.fusionUnitFor("qs_fus__mlx_b2_swiglu_g_bf16") != null);
-        try std.testing.expect(qs.metal_units.fusionUnitFor("qs_fus__mlx_b2_geglu_vv_bf16") != null);
-        try std.testing.expect(qs.metal_units.fusionUnitFor("qs_fus__mlx_b2_geglu_g_bf16") != null);
+        try std.testing.expect(catalog.metal_units.fusionUnitFor("qs_fus__mlx_b2_swiglu_vv_bf16") != null);
+        try std.testing.expect(catalog.metal_units.fusionUnitFor("qs_fus__mlx_b2_swiglu_g_bf16") != null);
+        try std.testing.expect(catalog.metal_units.fusionUnitFor("qs_fus__mlx_b2_geglu_vv_bf16") != null);
+        try std.testing.expect(catalog.metal_units.fusionUnitFor("qs_fus__mlx_b2_geglu_g_bf16") != null);
     }
 
     // Legacy hand-written compiled fusion units are deleted; only KGDAG units serve them.
@@ -4904,8 +4905,8 @@ test "compile_fuse (#1351 PR 2): extra activations, hc_act, gdn_g, and gdn_g_bet
             try std.testing.expectEqual(@as(?kc.BinaryKind, .swiglu_oai), kc.BinaryKind.fromChainKind(.swiglu_oai));
             try std.testing.expect(kc.planBinaryStrided(dt, .General, &shp, &str_a, &str_b, 32) != null);
             try std.testing.expect(!@hasField(sb.BinaryOp, "fused_swiglu_oai"));
-            try std.testing.expect(qs.metal_units.fusionUnitFor("qs_fus__mlx_b2_swiglu_oai_vv_bf16") != null);
-            try std.testing.expect(qs.metal_units.fusionUnitFor("qs_fus__mlx_b2_swiglu_oai_g_bf16") != null);
+            try std.testing.expect(catalog.metal_units.fusionUnitFor("qs_fus__mlx_b2_swiglu_oai_vv_bf16") != null);
+            try std.testing.expect(catalog.metal_units.fusionUnitFor("qs_fus__mlx_b2_swiglu_oai_g_bf16") != null);
         }
     }
 }
@@ -7052,14 +7053,14 @@ test "#1369 part3: stock_route batched/1-bit/nvfp4 QMM routing" {
             .gpu_cores = 40,
         };
         const pq = sr.routeQmm(c).stock;
-        try std.testing.expectEqual(qs.metal_units.UnitId.kg_ops_mlx_all_quantized, pq.unit);
+        try std.testing.expectEqual(catalog.metal_units.UnitId.kg_ops_mlx_all_quantized, pq.unit);
         try std.testing.expectEqualStrings("affine_qmv_quad_float16_t_gs_64_b_1_d_128_batch_0", pq.kernel_name.slice());
 
         c.m = 64;
         c.n = 128;
         c.k = 256;
         const pnax = sr.routeQmm(c).stock;
-        try std.testing.expectEqual(qs.metal_units.UnitId.kg_ops_mlx_all_quantized_nax, pnax.unit);
+        try std.testing.expectEqual(catalog.metal_units.UnitId.kg_ops_mlx_all_quantized_nax, pnax.unit);
         try std.testing.expectEqualStrings("affine_qmm_t_nax_float16_t_gs_64_b_1_hgs_0_alN_1_batch_0_bm_64_bn_64_wm_4_wn_1", pnax.kernel_name.slice());
     }
 
@@ -7085,7 +7086,7 @@ test "#1369 part3: stock_route batched/1-bit/nvfp4 QMM routing" {
             .gpu_cores = 40,
         };
         const pb = sr.routeQmm(cb).stock;
-        try std.testing.expectEqual(qs.metal_units.UnitId.kg_ops_mlx_all_quantized, pb.unit);
+        try std.testing.expectEqual(catalog.metal_units.UnitId.kg_ops_mlx_all_quantized, pb.unit);
         try std.testing.expect(pb.batched);
         try std.testing.expectEqual(@as(u32, 4), pb.batch_size);
         try std.testing.expectEqualStrings("affine_qmv_quad_bfloat16_t_gs_64_b_4_d_64_batch_1", pb.kernel_name.slice());
@@ -7098,7 +7099,7 @@ test "#1369 part3: stock_route batched/1-bit/nvfp4 QMM routing" {
         cf.n = 64;
         cf.k = 128;
         const pfnax = sr.routeQmm(cf).stock;
-        try std.testing.expectEqual(qs.metal_units.UnitId.kg_ops_mlx_all_fp_quantized_nax, pfnax.unit);
+        try std.testing.expectEqual(catalog.metal_units.UnitId.kg_ops_mlx_all_fp_quantized_nax, pfnax.unit);
         try std.testing.expect(pfnax.batched);
         try std.testing.expectEqualStrings("mxfp8_qmm_t_nax_bfloat16_t_gs_32_b_8_hgs_0_alN_1_batch_1_bm_64_bn_64_wm_4_wn_1", pfnax.kernel_name.slice());
 
@@ -7108,7 +7109,7 @@ test "#1369 part3: stock_route batched/1-bit/nvfp4 QMM routing" {
         cnv_b.group_size = 16;
         cnv_b.has_global_scale = true;
         const pnvb = sr.routeQmm(cnv_b).stock;
-        try std.testing.expectEqual(qs.metal_units.UnitId.kg_ops_mlx_all_fp_quantized_nax, pnvb.unit);
+        try std.testing.expectEqual(catalog.metal_units.UnitId.kg_ops_mlx_all_fp_quantized_nax, pnvb.unit);
         try std.testing.expect(pnvb.batched);
         try std.testing.expect(pnvb.has_global_scale);
         try std.testing.expectEqualStrings("nvfp4_qmm_t_nax_bfloat16_t_gs_16_b_4_hgs_1_alN_1_batch_1_bm_64_bn_64_wm_4_wn_1", pnvb.kernel_name.slice());
@@ -7123,7 +7124,7 @@ test "#1369 part3: stock_route batched/1-bit/nvfp4 QMM routing" {
         cnv.n = 64;
         cnv.k = 128;
         const pnv = sr.routeQmm(cnv).stock;
-        try std.testing.expectEqual(qs.metal_units.UnitId.kg_ops_mlx_all_fp_quantized, pnv.unit);
+        try std.testing.expectEqual(catalog.metal_units.UnitId.kg_ops_mlx_all_fp_quantized, pnv.unit);
         try std.testing.expectEqualStrings("nvfp4_qmv_quad_bfloat16_t_gs_16_b_4_d_128_batch_0", pnv.kernel_name.slice());
     }
 
@@ -7229,7 +7230,7 @@ test "stock_route: #1484 complex64 matmul and gemv routing (non-NAX, small-dev t
     });
     try std.testing.expectEqual(std.meta.Tag(sr.MatmulRoute).fused, std.meta.activeTag(r_small));
     try std.testing.expect(r_small.fused.is_complex64);
-    try std.testing.expectEqual(qs.metal_units.UnitId.kg_ops_mlx_all_steel_gemm_fused, r_small.fused.unit);
+    try std.testing.expectEqual(catalog.metal_units.UnitId.kg_ops_mlx_all_steel_gemm_fused, r_small.fused.unit);
     try std.testing.expectEqualStrings("steel_gemm_fused_nn_complex64_complex64_bm64_bn32_bk8_wm4_wn1", r_small.fused.kernel_name.slice());
 
     // 2. Large K split-K uses complex64 partial buffer & kg_ops_mlx_all_steel_gemm_splitk.
@@ -7249,7 +7250,7 @@ test "stock_route: #1484 complex64 matmul and gemv routing (non-NAX, small-dev t
     });
     try std.testing.expectEqual(std.meta.Tag(sr.MatmulRoute).splitk, std.meta.activeTag(r_splitk));
     try std.testing.expect(r_splitk.splitk.is_complex64);
-    try std.testing.expectEqual(qs.metal_units.UnitId.kg_ops_mlx_all_steel_gemm_splitk, r_splitk.splitk.unit);
+    try std.testing.expectEqual(catalog.metal_units.UnitId.kg_ops_mlx_all_steel_gemm_splitk, r_splitk.splitk.unit);
     try std.testing.expect(std.mem.startsWith(u8, r_splitk.splitk.kernel_name.slice(), "steel_gemm_splitk_nn_complex64_complex64_"));
 
     // 3. GEMV uses kg_ops_mlx_all_gemv with complex64 kernel names.
@@ -7265,7 +7266,7 @@ test "stock_route: #1484 complex64 matmul and gemv routing (non-NAX, small-dev t
         .has_c = false,
     }).?;
     try std.testing.expect(g.is_complex64);
-    try std.testing.expectEqual(qs.metal_units.UnitId.kg_ops_mlx_all_gemv, g.unit);
+    try std.testing.expectEqual(catalog.metal_units.UnitId.kg_ops_mlx_all_gemv, g.unit);
     try std.testing.expect(std.mem.startsWith(u8, g.kernel_name.slice(), "gemv_t_complex64_"));
 }
 
@@ -7274,18 +7275,18 @@ test "#1477 prewarm: build-generated manifest, SCHEDULE ordering, device filteri
 
     // 1. Build-generated prewarm manifest is non-empty and every entry is a precompiled unit
     //    whose prewarm mode is declared in its `.unit` sidecar.
-    try std.testing.expect(qs.metal_units.prewarm_units.len >= 20);
-    for (qs.metal_units.prewarm_units) |entry| {
-        const u = qs.metal_units.get(entry.id);
-        try std.testing.expectEqual(qs.metal_units.AotPolicy.precompiled, u.aot);
-        try std.testing.expect(qs.metal_units.unitSupportsMode(u, entry.mode));
-        try std.testing.expect(qs.metal_units.unitPrewarmsMode(u, entry.mode));
+    try std.testing.expect(catalog.metal_units.prewarm_units.len >= 20);
+    for (catalog.metal_units.prewarm_units) |entry| {
+        const u = catalog.metal_units.get(entry.id);
+        try std.testing.expectEqual(catalog.metal_units.AotPolicy.precompiled, u.aot);
+        try std.testing.expect(catalog.metal_units.unitSupportsMode(u, entry.mode));
+        try std.testing.expect(catalog.metal_units.unitPrewarmsMode(u, entry.mode));
         try std.testing.expectEqual(u.metal_std, entry.metal_std);
     }
 
     // 2. SCHEDULE places rope_freqs_float16 first for immediate MTLCompilerService XPC wakeup,
     //    covers every build-generated prewarm unit, and filters cleanly by supports_nax.
-    try std.testing.expectEqual(qs.metal_units.UnitId.kg_ops_rope_mlx, pw.SCHEDULE[0].unit_id);
+    try std.testing.expectEqual(catalog.metal_units.UnitId.kg_ops_rope_mlx, pw.SCHEDULE[0].unit_id);
     try std.testing.expectEqualStrings("rope_freqs_float16", pw.SCHEDULE[0].fn_name);
     try std.testing.expect(pw.SCHEDULE[0].fc.len > 0);
 

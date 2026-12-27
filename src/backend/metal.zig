@@ -10,6 +10,7 @@ const qd_observe = @import("qd_observe");
 const capability = @import("capability");
 const types = @import("../types.zig");
 const hal = @import("backend.zig");
+const aot_hook = @import("../aot_hook.zig");
 const math_mode_mod = @import("math_mode");
 const Error = types.Error;
 const MathMode = types.MathMode;
@@ -618,7 +619,7 @@ fn compileMslResolved(
 ) ?*anyopaque {
     const co = math_mode_mod.metalCompileOptions(math_mode, .metal3_2);
     const cs_ptr: ?[*]const hal.FnConstant = if (constants.len == 0) null else constants.ptr;
-    const pre_sha = hal.matchSourceShaHint(source);
+    const pre_sha = aot_hook.matchSourceShaHint(source);
     return compile_fn(
         dev,
         source.ptr,
@@ -686,7 +687,7 @@ fn compileWithConstants(
         .msl => blk: {
             const lang_ver = try resolveMetalLangVer(dev);
             const co = math_mode_mod.metalCompileOptions(math_mode, .metal3_2);
-            const pre_sha = hal.matchSourceShaHint(source);
+            const pre_sha = aot_hook.matchSourceShaHint(source);
             const compiled = C.call(.qs_pipeline_compile_with_sha, .{
                 dev,
                 source.ptr,
@@ -1434,16 +1435,18 @@ test "metal.compileMslWith: forwards latched device lang_ver, math_mode spec, an
     try std.testing.expectEqual(@as(u8, 1), has_written);
 
     // Scoped SHA hint matches exact (ptr, len) and ignores heap copies with distinct ptr.
-    const want_sha: [32]u8 = @splat(0x5A);
-    const prev_hint = hal.pushSourceShaHint(src, want_sha);
-    defer hal.popSourceShaHint(prev_hint);
-    _ = try compileMslWith(Spy.compile, @ptrCast(&dummy_dev), src, "noop", .precise, &.{}, &max_tg, &simd_w, &written, &has_written);
-    try std.testing.expect(Spy.captured_has_sha);
-    try std.testing.expectEqualSlices(u8, &want_sha, &Spy.captured_sha);
-    const dup = try std.testing.allocator.dupe(u8, src);
-    defer std.testing.allocator.free(dup);
-    _ = try compileMslWith(Spy.compile, @ptrCast(&dummy_dev), dup, "noop", .precise, &.{}, &max_tg, &simd_w, &written, &has_written);
-    try std.testing.expect(!Spy.captured_has_sha);
+    if (comptime aot_hook.has_sha_hint) {
+        const want_sha: [32]u8 = @splat(0x5A);
+        const prev_hint = aot_hook.pushSourceShaHint(src, want_sha);
+        defer aot_hook.popSourceShaHint(prev_hint);
+        _ = try compileMslWith(Spy.compile, @ptrCast(&dummy_dev), src, "noop", .precise, &.{}, &max_tg, &simd_w, &written, &has_written);
+        try std.testing.expect(Spy.captured_has_sha);
+        try std.testing.expectEqualSlices(u8, &want_sha, &Spy.captured_sha);
+        const dup = try std.testing.allocator.dupe(u8, src);
+        defer std.testing.allocator.free(dup);
+        _ = try compileMslWith(Spy.compile, @ptrCast(&dummy_dev), dup, "noop", .precise, &.{}, &max_tg, &simd_w, &written, &has_written);
+        try std.testing.expect(!Spy.captured_has_sha);
+    }
 
     _ = try compileMslWith(
         Spy.compile,

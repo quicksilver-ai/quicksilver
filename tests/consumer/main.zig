@@ -20,6 +20,7 @@ const quickgroup_llm_host = @import("quickgroup_llm_host");
 const quickgroup_ops_host = @import("quickgroup_ops_host");
 const quickgroup_ops = @import("quickgroup_ops");
 const quickgroup_nax = @import("quickgroup_nax");
+const quickgroup_catalog = @import("quickgroup_catalog");
 const metal_units = @import("metal_units");
 const all_exports = @import("all_exports");
 const consumer_opts = @import("consumer_opts");
@@ -43,6 +44,7 @@ export fn consumerSurfaceCheck() usize {
     _ = quickgroup_ops.COPY_MSL.len;
     _ = quickgroup_nax.GEMM_THIN_MSL.len;
     _ = &metal_units.expectedPrecompiledEntryCount;
+    _ = &quickgroup_catalog.precompiled_catalog.missCount;
 
     // devmatch -> qsyaml (nested leaf import)
     _ = &qs.kernel_groups.devmatch.parseTargetYaml;
@@ -77,11 +79,11 @@ export fn consumerSurfaceCheck() usize {
 
 test "B-T4 consumer dep.module embeds all precompiled metal_units entries on macOS" {
     if (builtin.os.tag != .macos) return;
-    const expected = qs.metal_units.expectedPrecompiledEntryCount();
+    const expected = quickgroup_catalog.metal_units.expectedPrecompiledEntryCount();
     try std.testing.expect(expected >= 11);
-    for (qs.metal_units.units) |u| {
+    for (quickgroup_catalog.metal_units.units) |u| {
         if (u.aot != .precompiled) continue;
-        const bytes = qs.precompiled_catalog.precompiledMetallibBytes(u.name) orelse return error.MissingConsumerPrecompiledMetallib;
+        const bytes = quickgroup_catalog.precompiled_catalog.precompiledMetallibBytes(u.name) orelse return error.MissingConsumerPrecompiledMetallib;
         try std.testing.expect(std.mem.startsWith(u8, bytes, "MTLB"));
     }
 }

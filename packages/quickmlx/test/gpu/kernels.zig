@@ -3,6 +3,7 @@
 
 const std = @import("std");
 const qs = @import("quicksilver");
+const catalog = @import("quickgroup_catalog");
 const quickmlx = @import("quickmlx");
 const test_operands = @import("qs_test_support").test_operands;
 
@@ -183,7 +184,7 @@ test "gpu: #1477 prewarm schedule compiles every eligible unit and hot PSO clean
             if (!is_fast_subset) continue;
         }
         const resolved = pw.resolveItemForDevice(item, ctx.dev.info);
-        const pso = try qs.precompiled_catalog.compileUnitFcBackground(
+        const pso = try catalog.precompiled_catalog.compileUnitFcBackground(
             &ctx.pipelines,
             ctx.dev,
             .msl,
@@ -306,7 +307,7 @@ test "gpu: #1477 runtime lease and CPU-only ops never start background prewarm; 
             raw_item.unit_id == .kg_ops_mlx_all_quantized;
         if (!warm_target) continue;
         const item = pw.resolveItemForDevice(raw_item, ctx.dev.info);
-        _ = try qs.precompiled_catalog.compileUnitFcBackground(
+        _ = try catalog.precompiled_catalog.compileUnitFcBackground(
             &ctx.pipelines,
             ctx.dev,
             .msl,
@@ -318,14 +319,14 @@ test "gpu: #1477 runtime lease and CPU-only ops never start background prewarm; 
     }
     // Pre-seed pass-2 (`sdpa_vector_2pass_2_bfloat16_t_128`, not in prewarm SCHEDULE) before
     // snapshotting `pipelines.count()` so pass-1 cache hit is verified strictly at 0 new compiles.
-    const sdpa_vec_unit = qs.metal_units.get(.kg_ops_mlx_scaled_dot_product_attention);
-    _ = try qs.precompiled_catalog.compileUnitFcBackground(
+    const sdpa_vec_unit = catalog.metal_units.get(.kg_ops_mlx_scaled_dot_product_attention);
+    _ = try catalog.precompiled_catalog.compileUnitFcBackground(
         &ctx.pipelines,
         ctx.dev,
         .msl,
         sdpa_vec_unit.source,
         "sdpa_vector_2pass_2_bfloat16_t_128",
-        qs.metal_units.primaryMode(.kg_ops_mlx_scaled_dot_product_attention),
+        catalog.metal_units.primaryMode(.kg_ops_mlx_scaled_dot_product_attention),
         &.none,
     );
 

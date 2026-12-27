@@ -15,6 +15,7 @@ const metal_units = @import("metal_units");
 const op_contract = @import("op_contract");
 const ext = @import("quicksilver").ext;
 const root = @import("quicksilver");
+const catalog = @import("quickgroup_catalog");
 const stock_binary = @import("stock_binary.zig");
 const stock_kernel = @import("stock_kernel.zig");
 
@@ -503,7 +504,7 @@ fn dispatchSingleBlockAuthorized(
     plan: *const SortPlan,
     ticket: anytype,
 ) ext.Error!void {
-    const pso = try root.precompiled_catalog.compileUnitFc(&ctx.pipelines,
+    const pso = try catalog.precompiled_catalog.compileUnitFc(&ctx.pipelines,
         ctx.dev,
         .msl,
         metal_units.get(.kg_ops_mlx_sort).source,
@@ -623,9 +624,9 @@ fn dispatchMultiBlockAuthorized(
     ticket: anytype,
 ) ext.Error!void {
     const unit_src = metal_units.get(.kg_ops_mlx_sort).source;
-    const pso_sort = try root.precompiled_catalog.compileUnitFc(&ctx.pipelines, ctx.dev, .msl, unit_src, plan.fnNameZ(), .mlx_stock, &.none);
-    const pso_part = try root.precompiled_catalog.compileUnitFc(&ctx.pipelines, ctx.dev, .msl, unit_src, plan.partNameZ(), .mlx_stock, &.none);
-    const pso_merge = try root.precompiled_catalog.compileUnitFc(&ctx.pipelines, ctx.dev, .msl, unit_src, plan.mergeNameZ(), .mlx_stock, &.none);
+    const pso_sort = try catalog.precompiled_catalog.compileUnitFc(&ctx.pipelines, ctx.dev, .msl, unit_src, plan.fnNameZ(), .mlx_stock, &.none);
+    const pso_part = try catalog.precompiled_catalog.compileUnitFc(&ctx.pipelines, ctx.dev, .msl, unit_src, plan.partNameZ(), .mlx_stock, &.none);
+    const pso_merge = try catalog.precompiled_catalog.compileUnitFc(&ctx.pipelines, ctx.dev, .msl, unit_src, plan.mergeNameZ(), .mlx_stock, &.none);
 
     var sz_ax: i32 = plan.size_sorted_axis;
     var in_st: i32 = plan.in_stride_sorted_axis;

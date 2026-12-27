@@ -7,6 +7,7 @@
 
 const std = @import("std");
 const qs = @import("quicksilver");
+const catalog = @import("quickgroup_catalog");
 const test_operands = @import("qs_test_support").test_operands;
 
 fn resolveIdxRef(buf: []const u32, pos: u32, axis_len: u32, is_u32: u32) u32 {
@@ -45,7 +46,7 @@ test "gpu: quickgroup-elem KGDAG gather_mm_bf16 0-ULP parity (.mlx_safe + .mlx_s
     var ctx = try qs.Context.init(allocator);
     defer ctx.deinit();
 
-    const u = qs.metal_units.elemUnitFor("qs_fus__elem_gather_mm_bf16") orelse return error.MissingElemUnit;
+    const u = catalog.metal_units.elemUnitFor("qs_fus__elem_gather_mm_bf16") orelse return error.MissingElemUnit;
     const modes = [_]qs.MathMode{ .mlx_safe, .mlx_stock };
 
     const CaseSpec = struct {
@@ -71,7 +72,7 @@ test "gpu: quickgroup-elem KGDAG gather_mm_bf16 0-ULP parity (.mlx_safe + .mlx_s
     };
 
     for (modes) |mode| {
-        const pso = try qs.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, .{
+        const pso = try catalog.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, .{
             .fn_name_z = "qs_fus__elem_gather_mm_bf16",
             .msl_source = u.source,
             .math_mode = mode,
@@ -156,7 +157,7 @@ test "gpu: quickgroup-elem KGDAG gather_mm_bf16 0-ULP parity (.mlx_safe + .mlx_s
             const w_op = try case.input("w_in", .bfloat16, &.{@intCast(w_len)}, .{ .layout = .packed_no_contract, .set = .{ .literal_u16 = w_h } });
             const y_op = try case.output("y_out", .bfloat16, &.{@intCast(y_len)}, .{ .layout = .packed_no_contract });
 
-            const p: qs.metal_units.ElemGatherMmParams = .{
+            const p: catalog.metal_units.ElemGatherMmParams = .{
                 .m_dim = sp.m,
                 .n_dim = sp.n,
                 .k_dim = sp.k,
@@ -176,7 +177,7 @@ test "gpu: quickgroup-elem KGDAG gather_mm_bf16 0-ULP parity (.mlx_safe + .mlx_s
             try enc.setBufferHeld(x_op.gpu_buf.?.raw, x_op.gpu_buf.?.ownerHold().?, x_op.layout.byte_offset, 2);
             try enc.setBufferHeld(w_op.gpu_buf.?.raw, w_op.gpu_buf.?.ownerHold().?, w_op.layout.byte_offset, 3);
             try enc.setBufferHeld(y_op.gpu_buf.?.raw, y_op.gpu_buf.?.ownerHold().?, y_op.layout.byte_offset, 4);
-            try enc.setValue(qs.metal_units.ElemGatherMmParams, &p, 5);
+            try enc.setValue(catalog.metal_units.ElemGatherMmParams, &p, 5);
             try enc.launchThreadgroups(qs.op_contract.mintTestTicket(), .{ sp.m, (sp.n + 7) / 8, 1 }, .{ 64, 1, 1 });
             enc.end();
             _ = try cb.commitAndWait();
@@ -192,7 +193,7 @@ test "gpu: quickgroup-elem KGDAG gather_qmm_affine_bf16 0-ULP parity (.mlx_safe 
     var ctx = try qs.Context.init(allocator);
     defer ctx.deinit();
 
-    const u = qs.metal_units.elemUnitFor("qs_fus__elem_gather_qmm_affine_bf16") orelse return error.MissingElemUnit;
+    const u = catalog.metal_units.elemUnitFor("qs_fus__elem_gather_qmm_affine_bf16") orelse return error.MissingElemUnit;
     const modes = [_]qs.MathMode{ .mlx_safe, .mlx_stock };
 
     const CaseSpec = struct {
@@ -217,7 +218,7 @@ test "gpu: quickgroup-elem KGDAG gather_qmm_affine_bf16 0-ULP parity (.mlx_safe 
     };
 
     for (modes) |mode| {
-        const pso = try qs.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, .{
+        const pso = try catalog.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, .{
             .fn_name_z = "qs_fus__elem_gather_qmm_affine_bf16",
             .msl_source = u.source,
             .math_mode = mode,
@@ -309,7 +310,7 @@ test "gpu: quickgroup-elem KGDAG gather_qmm_affine_bf16 0-ULP parity (.mlx_safe 
             const bi_op = try case.input("w_biases", .bfloat16, &.{@intCast(sb_len)}, .{ .layout = .packed_no_contract, .set = .{ .literal_u16 = bi_h } });
             const y_op = try case.output("y_out", .bfloat16, &.{@intCast(y_len)}, .{ .layout = .packed_no_contract });
 
-            const p: qs.metal_units.ElemGatherQmmAffineParams = .{
+            const p: catalog.metal_units.ElemGatherQmmAffineParams = .{
                 .m_dim = sp.m,
                 .n_dim = sp.n,
                 .k_dim = sp.k,
@@ -332,7 +333,7 @@ test "gpu: quickgroup-elem KGDAG gather_qmm_affine_bf16 0-ULP parity (.mlx_safe 
             try enc.setBufferHeld(sc_op.gpu_buf.?.raw, sc_op.gpu_buf.?.ownerHold().?, sc_op.layout.byte_offset, 4);
             try enc.setBufferHeld(bi_op.gpu_buf.?.raw, bi_op.gpu_buf.?.ownerHold().?, bi_op.layout.byte_offset, 5);
             try enc.setBufferHeld(y_op.gpu_buf.?.raw, y_op.gpu_buf.?.ownerHold().?, y_op.layout.byte_offset, 6);
-            try enc.setValue(qs.metal_units.ElemGatherQmmAffineParams, &p, 7);
+            try enc.setValue(catalog.metal_units.ElemGatherQmmAffineParams, &p, 7);
             try enc.launchThreadgroups(qs.op_contract.mintTestTicket(), .{ sp.m, (sp.n + 7) / 8, 1 }, .{ 64, 1, 1 });
             enc.end();
             _ = try cb.commitAndWait();

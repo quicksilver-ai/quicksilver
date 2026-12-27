@@ -400,35 +400,6 @@ pub fn swapMetalLangVerForTest(lang_ver: u32) u32 {
     return g_metal_lang_ver.swap(lang_ver, .acq_rel);
 }
 
-/// Scoped thread-local build-time SHA-256 digest hint for an immutable static shader source
-/// (`(ptr, len)` identity). Set by `precompiled_catalog` around `PipelineCache` misses and
-/// consumed by `metal.zig` when calling `qs_pipeline_compile_with_sha`, keeping `hal.VTable`,
-/// `QsBackendVTable`, and `QS_BACKEND_ABI_VERSION` unchanged (`#1644` D3).
-pub const SourceShaHint = struct {
-    ptr: [*]const u8,
-    len: usize,
-    sha256: [32]u8,
-};
-
-threadlocal var tl_source_sha_hint: ?SourceShaHint = null;
-
-pub fn pushSourceShaHint(source: []const u8, sha256: [32]u8) ?SourceShaHint {
-    const prev = tl_source_sha_hint;
-    tl_source_sha_hint = .{ .ptr = source.ptr, .len = source.len, .sha256 = sha256 };
-    return prev;
-}
-
-pub fn popSourceShaHint(prev: ?SourceShaHint) void {
-    tl_source_sha_hint = prev;
-}
-
-pub fn matchSourceShaHint(source: []const u8) ?*const [32]u8 {
-    if (tl_source_sha_hint) |*h| {
-        if (h.ptr == source.ptr and h.len == source.len) return &h.sha256;
-    }
-    return null;
-}
-
 /// Flat C-ABI replay descriptors for single-call backend batch encoding (`VTable.encReplayBatch`).
 pub const ReplayCmd = extern struct {
     pso: *anyopaque,

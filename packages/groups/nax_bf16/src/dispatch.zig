@@ -16,6 +16,7 @@
 
 const std = @import("std");
 const qs = @import("quicksilver");
+const catalog = @import("quickgroup_catalog");
 const fusion = @import("quickgroup_fusion");
 const fusion_gen = @import("qs_fusion_generated");
 
@@ -412,7 +413,7 @@ pub fn compileAndValidatePipeline(
     if (dev.vt.kind != .metal or !dev.info.supportsNax()) {
         return error.UnsupportedOperation;
     }
-    const pso = try qs.precompiled_catalog.compileUnitBundle(cache, dev, kernelBundle(selection.graph_id));
+    const pso = try catalog.precompiled_catalog.compileUnitBundle(cache, dev, kernelBundle(selection.graph_id));
     const metrics = psoMetrics(pso);
     try validatePsoOccupancy(metrics, selection.occupancy);
     return .{

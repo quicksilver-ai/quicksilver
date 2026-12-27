@@ -2,6 +2,7 @@
 //! Built as `libquickmetal.dylib` and installed via `qpk add backend:metal`.
 
 const qs = @import("quicksilver");
+const catalog = @import("quickgroup_catalog");
 const reg = qs.BackendRegistry;
 
 const version = @import("version.zig");
@@ -13,7 +14,7 @@ fn pluginDeviceInitDefault(cfg: qs.backend.BackendConfig, out_info: *qs.backend.
     const raw = try qs.backend.metal.vtable.deviceInitDefault(cfg, out_info);
     errdefer qs.backend.metal.vtable.deviceRelease(raw);
     const effective_lang_ver = qs.backend.effectiveMetalLangVer(out_info.api_version);
-    try qs.precompiled_catalog.ensureRegisteredVTable(&qs.backend.metal.vtable, raw, effective_lang_ver);
+    try catalog.precompiled_catalog.ensureRegisteredVTable(&qs.backend.metal.vtable, raw, effective_lang_ver);
     return raw;
 }
 

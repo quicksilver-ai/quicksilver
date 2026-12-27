@@ -23,6 +23,7 @@ const builtin = @import("builtin");
 const fsopen = @import("fsopen");
 const ext = @import("quicksilver").ext;
 const root = @import("quicksilver");
+const catalog = @import("quickgroup_catalog");
 const ops_host = @import("quickgroup_ops_host");
 const custom_kernel = @import("custom_kernel.zig");
 const mlx_mxfp = @import("mlx_mxfp.zig");
@@ -3344,7 +3345,7 @@ fn compilePrewarmItem(target_ctx_id: u64, item: *const prewarm.PrewarmItem) prew
     defer lease.release();
     if (lease.rt.ctx.id != target_ctx_id) return .stop;
     const ctx = &lease.rt.ctx;
-    _ = root.precompiled_catalog.compileUnitFcBackground(&ctx.pipelines,
+    _ = catalog.precompiled_catalog.compileUnitFcBackground(&ctx.pipelines,
         ctx.dev,
         .msl,
         item.source,
@@ -3368,7 +3369,7 @@ pub fn compileInBackground(key: root.PipelineCache.StaticKey) void {
             var buf: [161]u8 = @splat(0);
             @memcpy(buf[0..len], name[0..len]);
             const ctx = &lease.rt.ctx;
-            _ = root.precompiled_catalog.compileUnit(&ctx.pipelines, ctx.dev, .msl, source, buf[0..len :0], math_mode) catch return;
+            _ = catalog.precompiled_catalog.compileUnit(&ctx.pipelines, ctx.dev, .msl, source, buf[0..len :0], math_mode) catch return;
         }
     };
     var name: [160]u8 = undefined;
@@ -7810,7 +7811,7 @@ inline fn ceilDiv(a: u32, b: u32) u32 {
 
 /// Single-owner elem kernel bundle pure in `(MathCaller, MathOrder)` (asserted by CPU test `mlx_* binding sites`).
 pub fn elemBundle(fn_name_z: [:0]const u8, order: root.types.MathOrder, caller: root.types.MathCaller) error{FunctionNotFound}!ext.KernelBundle {
-    const u = root.metal_units.elemUnitFor(fn_name_z) orelse return error.FunctionNotFound;
+    const u = catalog.metal_units.elemUnitFor(fn_name_z) orelse return error.FunctionNotFound;
     return .{
         .fn_name_z = fn_name_z,
         .msl_source = u.source,
@@ -7860,7 +7861,7 @@ fn getElemPso(dev: ext.Device, cache: *ext.PipelineCache, fn_name_z: [:0]const u
     if (comptime @import("builtin").is_test) {
         _ = g_elem_pso_dispatches_for_test.fetchAdd(1, .monotonic);
     }
-    return root.precompiled_catalog.compileUnitBundle(cache, dev, try elemBundle(fn_name_z, abi_order, abi_caller));
+    return catalog.precompiled_catalog.compileUnitBundle(cache, dev, try elemBundle(fn_name_z, abi_order, abi_caller));
 }
 
 pub fn getElemPsoForTest(dev: ext.Device, cache: *ext.PipelineCache, fn_name_z: [:0]const u8) ext.Error!ext.Pipeline {
@@ -25558,13 +25559,13 @@ const QuantKernel = struct {
         }
         var name_buf: [64]u8 = undefined;
         const fn_name = try stockAffineQuantName(wb.meta().dtype, qd.group_size, qd.bits, &name_buf);
-        const unit_id: root.metal_units.UnitId = if (qd.bits == 1) .kg_ops_mlx_all_quantized else .kg_ops_quantize_mlx;
+        const unit_id: catalog.metal_units.UnitId = if (qd.bits == 1) .kg_ops_mlx_all_quantized else .kg_ops_quantize_mlx;
         const dims = mlx_mxfp.stockQuantizeDims(qd.w_rows, qd.k_len, qd.group_size);
         const Runner = struct {
-            fn run(ctx: *root.Context, enc: *ext.Encoder, os: []const *ArrayBox, wt: ext.Tensor, rows: u32, nt_total: u64, gx_2d: u32, nm: [:0]const u8, uid: root.metal_units.UnitId) ext.Error!void {
-                const pso = try root.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, .{
+            fn run(ctx: *root.Context, enc: *ext.Encoder, os: []const *ArrayBox, wt: ext.Tensor, rows: u32, nt_total: u64, gx_2d: u32, nm: [:0]const u8, uid: catalog.metal_units.UnitId) ext.Error!void {
+                const pso = try catalog.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, .{
                     .fn_name_z = nm,
-                    .msl_source = root.metal_units.get(uid).source,
+                    .msl_source = catalog.metal_units.get(uid).source,
                     .math_mode = .mlx_stock,
                 });
                 const ticket = root.op_contract.mintMlxCompatTicket();
@@ -25602,13 +25603,13 @@ const QuantKernel = struct {
         if (qd.w_rows == 0) return allocOutputBox(spec.dims, spec.dt);
         var name_buf: [64]u8 = undefined;
         const fn_name = try stockAffineDequantName(spec.dt, qd.group_size, qd.bits, &name_buf);
-        const unit_id: root.metal_units.UnitId = if (qd.bits == 1) .kg_ops_mlx_all_quantized else .kg_ops_dequantize_mlx;
+        const unit_id: catalog.metal_units.UnitId = if (qd.bits == 1) .kg_ops_mlx_all_quantized else .kg_ops_dequantize_mlx;
         const dims = mlx_mxfp.stockDequantizeDims(qd.w_rows, qd.k_len, qd.bits);
         const Runner = struct {
-            fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, qt: ext.Tensor, st: ext.Tensor, bt: ext.Tensor, rows: u32, nt_total: u64, gx_2d: u32, nm: [:0]const u8, uid: root.metal_units.UnitId) ext.Error!void {
-                const pso = try root.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, .{
+            fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, qt: ext.Tensor, st: ext.Tensor, bt: ext.Tensor, rows: u32, nt_total: u64, gx_2d: u32, nm: [:0]const u8, uid: catalog.metal_units.UnitId) ext.Error!void {
+                const pso = try catalog.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, .{
                     .fn_name_z = nm,
-                    .msl_source = root.metal_units.get(uid).source,
+                    .msl_source = catalog.metal_units.get(uid).source,
                     .math_mode = .mlx_stock,
                 });
                 const ticket = root.op_contract.mintMlxCompatTicket();
@@ -30035,10 +30036,10 @@ pub fn mlx_fast_rms_norm(res: *mlx_array, x: mlx_array, weight: mlx_array, eps: 
             rows: usize,
         ) ext.Error!void {
             const kernel = try stockRmsNormKernelName(out_dt, ax);
-            const pso = try root.precompiled_catalog.compileUnitFc(&ctx.pipelines,
+            const pso = try catalog.precompiled_catalog.compileUnitFc(&ctx.pipelines,
                 ctx.dev,
                 .msl,
-                root.metal_units.get(.kg_ops_rms_norm_mlx).source,
+                catalog.metal_units.get(.kg_ops_rms_norm_mlx).source,
                 kernel,
                 .mlx_stock,
                 &.none,
@@ -30477,10 +30478,10 @@ fn runRopeImpl(
         tail_dst_off_bytes: usize,
         fn runAlloc(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, d: @This()) ext.Error!void {
             const out_t = outs[0].outputTensor();
-            const pso = try root.precompiled_catalog.compileUnitFc(&ctx.pipelines,
+            const pso = try catalog.precompiled_catalog.compileUnitFc(&ctx.pipelines,
                 ctx.dev,
                 .msl,
-                root.metal_units.get(.kg_ops_rope_mlx).source,
+                catalog.metal_units.get(.kg_ops_rope_mlx).source,
                 d.fn_name,
                 .mlx_stock,
                 &d.fc,
@@ -34586,10 +34587,10 @@ pub fn mlx_fast_layer_norm(out: *mlx_array, a: mlx_array, weight: mlx_array, bia
             rows: usize,
         ) ext.Error!void {
             const kernel = try stockLayerNormKernelName(out_dt, ax);
-            const pso = try root.precompiled_catalog.compileUnitFc(&ctx.pipelines,
+            const pso = try catalog.precompiled_catalog.compileUnitFc(&ctx.pipelines,
                 ctx.dev,
                 .msl,
-                root.metal_units.get(.kg_ops_layer_norm_mlx).source,
+                catalog.metal_units.get(.kg_ops_layer_norm_mlx).source,
                 kernel,
                 .mlx_stock,
                 &.none,

@@ -15,10 +15,10 @@ const build_graph_audit = @import("scripts/build_graph_audit.zig");
 const math_mode = @import("src/backend/math_mode.zig");
 const ops_kernels = @import("packages/groups/ops/ops_kernels.zig");
 const mlx_nax_qmm_kernels = @import("packages/groups/ops/mlx_nax_qmm_kernels.zig");
-const llm_linear_kernels = @import("src/llm_linear_kernels.zig");
+const llm_linear_kernels = @import("packages/quickgroup-catalog/src/llm_linear_kernels.zig");
 const ext_llm_kernels = @import("packages/groups/llm/llm_kernels.zig");
 const kv_kernels = @import("packages/groups/llm/kv_kernels.zig");
-const compiled_kernels = @import("src/compiled_kernels.zig");
+const compiled_kernels = @import("packages/quickgroup-catalog/src/compiled_kernels.zig");
 pub const DepRootOverride = build_graph_audit.DepRootOverride;
 pub const ConsumerAuditOptions = build_graph_audit.ConsumerAuditOptions;
 pub const addGraphAuditStep = build_graph_audit.addConsumerGraphAudit;
@@ -182,8 +182,11 @@ const CoreModulesOpts = struct {
     verify_readonly_inputs: bool = false,
     /// When true, registers public named modules (`quicksilver`, `op_contract`, `qsenv`,
     /// `quickformats`, `quickgroup_elem`, `quickgroup_llm`, `quickgroup_ops`, `quickgroup_nax`,
-    /// `metal_units`, `metal_cli`, `metal_verify_record`) via `b.addModule` for R0 and dependency consumers.
+    /// `metal_units`, `quickgroup_catalog`, `metal_cli`, `metal_verify_record`) via `b.addModule` for R0 and dependency consumers.
     export_modules: bool = false,
+    /// When true, injects `src/aot_hook_noop.zig` via `selectAotHookImpl` instead of the catalog
+    /// hook leaf (used ONLY for core-only builds and `qs-fusion-gen` host bootstrap, #1644 PR 12).
+    use_noop_aot_hook: bool = false,
 };
 
 const CoreModules = struct {
@@ -244,6 +247,10 @@ const CoreModules = struct {
     test_qs_metal_c: ?*std.Build.Module,
     test_qs_metal_tc: ?*std.Build.Step.TranslateC,
     precompiled_metallibs: *std.Build.Module,
+    aot_hook: *std.Build.Module,
+    test_aot_hook: *std.Build.Module,
+    quickgroup_catalog: ?*std.Build.Module,
+    test_quickgroup_catalog: ?*std.Build.Module,
     qs_metal_objc_flags: []const []const u8,
 
     fn appendAuthorized(
@@ -293,7 +300,15 @@ const CoreModules = struct {
             self.metal_units,
             self.qs_metal_c,
             self.precompiled_metallibs,
+            self.aot_hook,
         }) catch @panic("OOM");
+        if (self.test_aot_hook != self.aot_hook) modules.append(allocator, self.test_aot_hook) catch @panic("OOM");
+        if (self.quickgroup_catalog) |m| modules.append(allocator, m) catch @panic("OOM");
+        if (self.test_quickgroup_catalog) |m| {
+            if (self.quickgroup_catalog == null or m != self.quickgroup_catalog.?) {
+                modules.append(allocator, m) catch @panic("OOM");
+            }
+        }
         modules.appendSlice(allocator, self.qs_aot_modules) catch @panic("OOM");
         modules.appendSlice(allocator, self.test_qs_aot_modules) catch @panic("OOM");
         if (self.test_quickgroup_fusion_msl != self.quickgroup_fusion_msl) modules.append(allocator, self.test_quickgroup_fusion_msl) catch @panic("OOM");
@@ -307,6 +322,39 @@ const CoreModules = struct {
         if (self.test_qs_metal_tc) |tc| tcs.append(allocator, tc) catch @panic("OOM");
     }
 };
+
+/// Single place in `build.zig` that selects `aot_hook_impl` for `quicksilver` (#1644 PR 12):
+/// returns `src/aot_hook_noop.zig` ONLY when `use_noop` is true (core-only builds and the
+/// `qs-fusion-gen` host bootstrap); every other build gets `packages/quickgroup-catalog/src/aot_hook.zig`
+/// bound to `precompiled_mod`, shared as the exact same `*std.Build.Module` pointer with
+/// `quickgroup_catalog` (verified at comptime via `qs.aot_hook.Impl == aot_hook`).
+fn selectAotHookImpl(
+    b: *std.Build,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+    sanitize_thread: ?bool,
+    use_noop: bool,
+    precompiled_mod: ?*std.Build.Module,
+) *std.Build.Module {
+    if (use_noop) {
+        return b.createModule(.{
+            .root_source_file = b.path("src/aot_hook_noop.zig"),
+            .target = target,
+            .optimize = optimize,
+            .sanitize_thread = sanitize_thread,
+        });
+    }
+    return b.createModule(.{
+        .root_source_file = b.path("packages/quickgroup-catalog/src/aot_hook.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .sanitize_thread = sanitize_thread,
+        .imports = &.{
+            .{ .name = "precompiled_metallibs", .module = precompiled_mod.? },
+        },
+    });
+}
 
 /// Single authoritative owner of the Quicksilver module graph.
 /// Every core target (R0, TSan, host fusion, negative compile checks) and every external
@@ -586,12 +634,13 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
         b.createModule(qs_nonfinite_lint_create);
 
     const metal_units_create: std.Build.Module.CreateOptions = .{
-        .root_source_file = b.path("src/metal_units.zig"),
+        .root_source_file = b.path("packages/quickgroup-catalog/src/metal_units.zig"),
         .target = opts.target,
         .optimize = opts.optimize,
         .imports = &.{
             .{ .name = "math_mode", .module = math_mode_mod },
             .{ .name = "generated_metal_units", .module = generated_metal_units_mod },
+            .{ .name = "quickgroup_common_header", .module = kg_common_hdr_mod },
             .{ .name = "quickgroup_elem", .module = kg_elem_mod },
             .{ .name = "quickgroup_llm", .module = kg_llm_mod },
             .{ .name = "quickgroup_ops", .module = kg_ops_mod },
@@ -722,12 +771,13 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
             .optimize = .ReleaseFast,
         });
         const metal_units_host = b.createModule(.{
-            .root_source_file = b.path("src/metal_units.zig"),
+            .root_source_file = b.path("packages/quickgroup-catalog/src/metal_units.zig"),
             .target = host,
             .optimize = .ReleaseFast,
             .imports = &.{
                 .{ .name = "math_mode", .module = math_mode_host },
                 .{ .name = "generated_metal_units", .module = generated_metal_units_host },
+                .{ .name = "quickgroup_common_header", .module = kg_hdr_host },
                 .{ .name = "quickgroup_elem", .module = kg_elem_host },
                 .{ .name = "quickgroup_llm", .module = kg_llm_host },
                 .{ .name = "quickgroup_ops", .module = kg_ops_host },
@@ -759,12 +809,13 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
                 },
             });
             const metal_units_test_host = b.createModule(.{
-                .root_source_file = b.path("src/metal_units.zig"),
+                .root_source_file = b.path("packages/quickgroup-catalog/src/metal_units.zig"),
                 .target = host,
                 .optimize = .ReleaseFast,
                 .imports = &.{
                     .{ .name = "math_mode", .module = math_mode_host },
                     .{ .name = "generated_metal_units", .module = generated_metal_units_host },
+                    .{ .name = "quickgroup_common_header", .module = kg_hdr_host },
                     .{ .name = "quickgroup_elem", .module = kg_elem_host },
                     .{ .name = "quickgroup_llm", .module = kg_llm_host },
                     .{ .name = "quickgroup_ops", .module = kg_ops_host },
@@ -910,12 +961,13 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
 
     const test_metal_units_mod: *std.Build.Module = if (opts.build_test_root and opts.test_fusion_metal_units != null)
         b.createModule(.{
-            .root_source_file = b.path("src/metal_units.zig"),
+            .root_source_file = b.path("packages/quickgroup-catalog/src/metal_units.zig"),
             .target = opts.target,
             .optimize = opts.optimize,
             .imports = &.{
                 .{ .name = "math_mode", .module = math_mode_mod },
                 .{ .name = "generated_metal_units", .module = generated_metal_units_mod },
+                .{ .name = "quickgroup_common_header", .module = kg_common_hdr_mod },
                 .{ .name = "quickgroup_elem", .module = kg_elem_mod },
                 .{ .name = "quickgroup_llm", .module = kg_llm_mod },
                 .{ .name = "quickgroup_ops", .module = kg_ops_mod },
@@ -953,6 +1005,19 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
         });
     } else precompiled_mod;
 
+    const aot_hook_mod = selectAotHookImpl(
+        b,
+        opts.target,
+        opts.optimize,
+        opts.sanitize_thread,
+        opts.use_noop_aot_hook,
+        if (opts.use_noop_aot_hook) null else precompiled_mod,
+    );
+    const test_aot_hook_mod: *std.Build.Module = if (opts.build_test_root and test_precompiled_mod != precompiled_mod)
+        selectAotHookImpl(b, opts.target, opts.optimize, null, false, test_precompiled_mod)
+    else
+        aot_hook_mod;
+
     const root_create: std.Build.Module.CreateOptions = .{
         .root_source_file = b.path("src/root.zig"),
         .target = opts.target,
@@ -976,9 +1041,8 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
             .{ .name = "quickgroup_common_header", .module = kg_common_hdr_mod },
             .{ .name = "math_mode", .module = math_mode_mod },
             .{ .name = "qs_nonfinite_lint", .module = qs_nonfinite_lint_mod },
-            .{ .name = "metal_units", .module = metal_units_mod },
             .{ .name = "qs_metal_c", .module = qs_metal_c_mod },
-            .{ .name = "precompiled_metallibs", .module = precompiled_mod },
+            .{ .name = "aot_hook_impl", .module = aot_hook_mod },
         },
     };
     const root_mod = if (opts.export_modules)
@@ -1040,9 +1104,8 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
                 .{ .name = "quickgroup_common_header", .module = kg_common_hdr_mod },
                 .{ .name = "math_mode", .module = math_mode_mod },
                 .{ .name = "qs_nonfinite_lint", .module = qs_nonfinite_lint_mod },
-                .{ .name = "metal_units", .module = test_metal_units_mod },
                 .{ .name = "qs_metal_c", .module = qs_metal_c_test },
-                .{ .name = "precompiled_metallibs", .module = test_precompiled_mod },
+                .{ .name = "aot_hook_impl", .module = test_aot_hook_mod },
             },
         });
         mod.addIncludePath(b.path("src/c"));
@@ -1060,6 +1123,42 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
         }
         break :blk mod;
     } else root_mod;
+
+    const catalog_mod_opt: ?*std.Build.Module = if (!opts.use_noop_aot_hook) blk: {
+        const catalog_create: std.Build.Module.CreateOptions = .{
+            .root_source_file = b.path("packages/quickgroup-catalog/src/root.zig"),
+            .target = opts.target,
+            .optimize = opts.optimize,
+            .link_libc = true,
+            .sanitize_thread = opts.sanitize_thread,
+            .imports = &.{
+                .{ .name = "quicksilver", .module = root_mod },
+                .{ .name = "metal_units", .module = metal_units_mod },
+                .{ .name = "precompiled_metallibs", .module = precompiled_mod },
+                .{ .name = "aot_hook", .module = aot_hook_mod },
+            },
+        };
+        break :blk if (opts.export_modules)
+            b.addModule("quickgroup_catalog", catalog_create)
+        else
+            b.createModule(catalog_create);
+    } else null;
+
+    const test_catalog_mod_opt: ?*std.Build.Module = if (opts.build_test_root and !opts.use_noop_aot_hook)
+        b.createModule(.{
+            .root_source_file = b.path("packages/quickgroup-catalog/src/root.zig"),
+            .target = opts.target,
+            .optimize = opts.optimize,
+            .link_libc = true,
+            .imports = &.{
+                .{ .name = "quicksilver", .module = test_root_mod },
+                .{ .name = "metal_units", .module = test_metal_units_mod },
+                .{ .name = "precompiled_metallibs", .module = test_precompiled_mod },
+                .{ .name = "aot_hook", .module = test_aot_hook_mod },
+            },
+        })
+    else
+        catalog_mod_opt;
 
     return .{
         .root = root_mod,
@@ -1119,6 +1218,10 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
         .test_qs_metal_c = test_qs_metal_c_opt,
         .test_qs_metal_tc = test_qs_metal_tc_opt,
         .precompiled_metallibs = precompiled_mod,
+        .aot_hook = aot_hook_mod,
+        .test_aot_hook = test_aot_hook_mod,
+        .quickgroup_catalog = catalog_mod_opt,
+        .test_quickgroup_catalog = test_catalog_mod_opt,
         .qs_metal_objc_flags = qs_metal_objc_flags,
     };
 }
@@ -1576,6 +1679,7 @@ fn opsHostOptions(
     optimize: std.builtin.OptimizeMode,
     sanitize_thread: ?bool,
 ) std.Build.Module.CreateOptions {
+    const on_test_root = quicksilver == core.test_root;
     return .{
         .root_source_file = b.path("packages/groups/ops/src/host.zig"),
         .target = target,
@@ -1588,7 +1692,8 @@ fn opsHostOptions(
             .{ .name = "quickgroup_ops", .module = core.quickgroup_ops },
             .{ .name = "quickgroup_nax", .module = core.quickgroup_nax },
             .{ .name = "op_contract", .module = core.op_contract },
-            .{ .name = "metal_units", .module = if (quicksilver == core.test_root) core.test_metal_units else core.metal_units },
+            .{ .name = "metal_units", .module = if (on_test_root) core.test_metal_units else core.metal_units },
+            .{ .name = "quickgroup_catalog", .module = if (on_test_root) core.test_quickgroup_catalog.? else core.quickgroup_catalog.? },
         }) catch @panic("OOM"),
     };
 }
@@ -1604,6 +1709,7 @@ fn llmHostOptions(
     optimize: std.builtin.OptimizeMode,
     sanitize_thread: ?bool,
 ) std.Build.Module.CreateOptions {
+    const on_test_root = quicksilver == core.test_root;
     return .{
         .root_source_file = b.path("packages/groups/llm/src/host.zig"),
         .target = target,
@@ -1617,7 +1723,8 @@ fn llmHostOptions(
             .{ .name = "quickgroup_llm", .module = core.quickgroup_llm },
             .{ .name = "quickgroup_ops_host", .module = ops_host },
             .{ .name = "op_contract", .module = core.op_contract },
-            .{ .name = "metal_units", .module = if (quicksilver == core.test_root) core.test_metal_units else core.metal_units },
+            .{ .name = "metal_units", .module = if (on_test_root) core.test_metal_units else core.metal_units },
+            .{ .name = "quickgroup_catalog", .module = if (on_test_root) core.test_quickgroup_catalog.? else core.quickgroup_catalog.? },
         }) catch @panic("OOM"),
     };
 }
@@ -1634,6 +1741,7 @@ fn quickllmOptions(
     optimize: std.builtin.OptimizeMode,
     sanitize_thread: ?bool,
 ) std.Build.Module.CreateOptions {
+    const on_test_root = quicksilver == core.test_root;
     return .{
         .root_source_file = b.path("packages/quickllm/src/root.zig"),
         .target = target,
@@ -1647,7 +1755,8 @@ fn quickllmOptions(
             .{ .name = "quickgroup_llm_host", .module = llm_host },
             .{ .name = "quickgroup_ops_host", .module = ops_host },
             .{ .name = "op_contract", .module = core.op_contract },
-            .{ .name = "metal_units", .module = if (quicksilver == core.test_root) core.test_metal_units else core.metal_units },
+            .{ .name = "metal_units", .module = if (on_test_root) core.test_metal_units else core.metal_units },
+            .{ .name = "quickgroup_catalog", .module = if (on_test_root) core.test_quickgroup_catalog.? else core.quickgroup_catalog.? },
         }) catch @panic("OOM"),
     };
 }
@@ -1679,10 +1788,76 @@ fn quickmlxOptions(
             .{ .name = "mlx_stock_metal", .module = core.mlx_stock_metal },
             .{ .name = "op_contract", .module = core.op_contract },
             .{ .name = "metal_units", .module = if (on_test_root) core.test_metal_units else core.metal_units },
+            .{ .name = "quickgroup_catalog", .module = if (on_test_root) core.test_quickgroup_catalog.? else core.quickgroup_catalog.? },
             .{ .name = "qs_image_opts", .module = if (on_test_root) core.test_qs_image_opts else core.qs_image_opts },
             .{ .name = "precompiled_metallibs", .module = if (on_test_root) core.test_precompiled_metallibs else core.precompiled_metallibs },
         }) catch @panic("OOM"),
     };
+}
+
+const AotHookNegResult = struct {
+    step: *std.Build.Step,
+    neg_modules: [2]*std.Build.Module,
+};
+
+/// Native Zig compile-failure & positive-control checks for `#1644` PR 12 single-instance
+/// `aot_hook` enforcement: wiring `quicksilver` with `aot_hook_noop` while `quickgroup_catalog`
+/// receives the catalog `aot_hook` must fail to compile.
+fn addAotHookNegChecks(
+    b: *std.Build,
+    core: CoreModules,
+    core_host: CoreModules,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+) AotHookNegResult {
+    const step = b.step("aot-hook-neg-check", "Run #1644 PR 12 comptime single-instance aot_hook compile-fail checks");
+    const wf = b.addWriteFiles();
+    const probe_src = wf.add("aot_hook_probe.zig",
+        \\const catalog = @import("quickgroup_catalog");
+        \\comptime { _ = catalog.precompiled_catalog.precompile_enabled; }
+        \\
+    );
+
+    // 1. Red-first: mis-wired build (quicksilver gets aot_hook_noop, quickgroup_catalog gets catalog aot_hook).
+    const bad_aot_hook = selectAotHookImpl(b, b.graph.host, optimize, null, false, core_host.precompiled_metallibs);
+    const bad_catalog = b.createModule(.{
+        .root_source_file = b.path("packages/quickgroup-catalog/src/root.zig"),
+        .target = b.graph.host,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "quicksilver", .module = core_host.root },
+            .{ .name = "metal_units", .module = core_host.metal_units },
+            .{ .name = "precompiled_metallibs", .module = core_host.precompiled_metallibs },
+            .{ .name = "aot_hook", .module = bad_aot_hook },
+        },
+    });
+    const bad_mod = b.createModule(.{
+        .root_source_file = probe_src,
+        .target = b.graph.host,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "quickgroup_catalog", .module = bad_catalog }},
+    });
+    const bad_obj = b.addObject(.{
+        .name = "aot-hook-neg-miswired",
+        .root_module = bad_mod,
+    });
+    bad_obj.expect_errors = .{ .contains = "quicksilver and quickgroup_catalog must share the exact same aot_hook module instance (#1644 PR 12)" };
+    step.dependOn(&bad_obj.step);
+
+    // 2. Positive control: matched shared instance compiles cleanly.
+    const ok_mod = b.createModule(.{
+        .root_source_file = probe_src,
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "quickgroup_catalog", .module = core.quickgroup_catalog.? }},
+    });
+    const ok_obj = b.addObject(.{
+        .name = "aot-hook-pos-matched",
+        .root_module = ok_mod,
+    });
+    step.dependOn(&ok_obj.step);
+    return .{ .step = step, .neg_modules = .{ bad_catalog, bad_aot_hook } };
 }
 
 /// Native Zig compile-failure & positive-control checks for `packages/quickweights`:
@@ -2235,14 +2410,15 @@ pub fn build(b: *std.Build) void {
     const kernel_units_gen = addKernelUnitsGen(b);
     const gen_units_dir = kernel_units_gen.out_dir;
 
-    // Host bootstrap instance (precompile = false, fusion_metal_units = null) builds `qs-fusion-gen`
-    // first so generated fusion Metal units flow directly into the single `metal_units` table (#851).
+    // Host bootstrap instance (precompile = false, fusion_metal_units = null, use_noop_aot_hook = true)
+    // builds `qs-fusion-gen` first so generated fusion Metal units flow directly into the single `metal_units` table (#851).
     const core_host = quicksilverModules(b, .{
         .target = b.graph.host,
         .optimize = optimize,
         .test_probes = false,
         .precompile = false,
         .kernel_units_gen = kernel_units_gen,
+        .use_noop_aot_hook = true,
     });
     const qs_host_types_mod = core_host.root;
     const qf_host_mod = core_host.quickformats;
@@ -2695,9 +2871,6 @@ pub fn build(b: *std.Build) void {
             .{ .name = "quicksilver", .module = qs_test_mod },
             .{ .name = "quickweights", .module = qw_test_pkg_mod },
             .{ .name = "fsopen", .module = fsopen_mod },
-            .{ .name = "precompiled_metallibs", .module = core.test_precompiled_metallibs },
-            .{ .name = "quickgroup_fusion_msl", .module = core.test_quickgroup_fusion_msl },
-            .{ .name = "quickgroup_fusion_standalone_msl", .module = core.quickgroup_fusion_standalone_msl },
         },
     });
     const mem_diag_probe_exe = b.addExecutable(.{
@@ -2758,6 +2931,36 @@ pub fn build(b: *std.Build) void {
     run_core_unit.has_side_effects = true;
     test_step.dependOn(&run_core_unit.step);
 
+    // Core-only no-op hook proof (#1644 PR 12): compiles and tests `src/root.zig` with
+    // `src/aot_hook_noop.zig` and zero kernel/catalog package imports.
+    const core_noop_unit_tests = addQsTest(b, "quicksilver-core-noop-unit-test", core_host.root, filters);
+    const run_core_noop_unit = b.addRunArtifact(core_noop_unit_tests);
+    run_core_noop_unit.has_side_effects = true;
+    test_step.dependOn(&run_core_noop_unit.step);
+    b.step("core-noop-test", "Run core quicksilver unit tests with aot_hook_noop and zero catalog packages").dependOn(&run_core_noop_unit.step);
+
+    // Precompiled catalog package tests + red-first comptime mis-wire check (#1644 PR 12).
+    const kg_catalog_test_mod = b.createModule(.{
+        .root_source_file = b.path("packages/quickgroup-catalog/test/catalog_tests.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "quicksilver", .module = qs_test_mod },
+            .{ .name = "quickgroup_catalog", .module = core.test_quickgroup_catalog.? },
+            .{ .name = "precompiled_metallibs", .module = core.test_precompiled_metallibs },
+            .{ .name = "quickgroup_fusion_msl", .module = core.test_quickgroup_fusion_msl },
+            .{ .name = "quickgroup_fusion_standalone_msl", .module = core.quickgroup_fusion_standalone_msl },
+        },
+    });
+    const run_kg_catalog = b.addRunArtifact(addQsTest(b, "quickgroup-catalog-test", kg_catalog_test_mod, filters));
+    run_kg_catalog.has_side_effects = true;
+    const aot_hook_neg = addAotHookNegChecks(b, core, core_host, target, optimize);
+    const kg_catalog_step = b.step("quickgroup-catalog-test", "Run quickgroup-catalog unit tests and comptime single-instance aot_hook checks");
+    kg_catalog_step.dependOn(&run_kg_catalog.step);
+    kg_catalog_step.dependOn(aot_hook_neg.step);
+    test_step.dependOn(kg_catalog_step);
+
     const op_contract_test_mod = b.createModule(.{
         .root_source_file = b.path("src/op_contract_tests.zig"),
         .target = target,
@@ -2815,6 +3018,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "quickgroup_ops_host", .module = ops_host_test_mod },
             .{ .name = "quickcache", .module = core.quickcache },
             .{ .name = "quicksilver", .module = qs_test_mod },
+            .{ .name = "quickgroup_catalog", .module = core.test_quickgroup_catalog.? },
         },
     });
     const run_qllm = b.addRunArtifact(addQsTest(b, "quickllm-test", qllm_suite_mod, filters));
@@ -2837,6 +3041,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "quickmlx", .module = qmlx_test_pkg_mod },
             .{ .name = "quickgroup_llm_host", .module = llm_host_test_mod },
             .{ .name = "quickgroup_ops_host", .module = ops_host_test_mod },
+            .{ .name = "quickgroup_catalog", .module = core.test_quickgroup_catalog.? },
             .{ .name = "op_contract", .module = op_contract_mod },
         },
     });
@@ -3003,6 +3208,8 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_compile_groups.step);
     qs_test_step.dependOn(&run_cpu.step);
     qs_test_step.dependOn(&run_core_unit.step);
+    qs_test_step.dependOn(&run_core_noop_unit.step);
+    qs_test_step.dependOn(kg_catalog_step);
     qs_test_step.dependOn(&run_lifecycle_handle.step);
     qs_test_step.dependOn(&run_qslifecycle.step);
     qs_test_step.dependOn(&run_quickcache.step);
@@ -4499,6 +4706,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "llm_graphs", .module = kg_llm_graphs_test_mod },
             .{ .name = "quickgroup_llm_host", .module = llm_host_test_mod },
             .{ .name = "quickgroup_ops_host", .module = ops_host_test_mod },
+            .{ .name = "quickgroup_catalog", .module = core.test_quickgroup_catalog.? },
             .{ .name = "op_contract", .module = op_contract_mod },
         },
     });
@@ -4532,6 +4740,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "qs_fusion_generated", .module = kg_fusion_generated_test_mod },
             .{ .name = "quickgroup_ops_host", .module = ops_host_test_mod },
             .{ .name = "quickgroup_llm_host", .module = llm_host_test_mod },
+            .{ .name = "quickgroup_catalog", .module = core.test_quickgroup_catalog.? },
             .{ .name = "op_contract", .module = op_contract_mod },
         },
     });
@@ -4560,6 +4769,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "quicksilver", .module = qs_test_mod },
             .{ .name = "quickgroup_elem", .module = kg_elem_mod },
             .{ .name = "quickgroup_fusion", .module = kg_fusion_test_pkg_mod },
+            .{ .name = "quickgroup_catalog", .module = core.test_quickgroup_catalog.? },
             .{ .name = "elem_graphs", .module = kg_elem_graphs_test_mod },
         },
     });
@@ -4588,6 +4798,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "quickgroup_fusion", .module = kg_fusion_test_pkg_mod },
             .{ .name = "nax_graphs", .module = kg_nax_graphs_test_mod },
             .{ .name = "quickgroup_ops_host", .module = ops_host_test_mod },
+            .{ .name = "quickgroup_catalog", .module = core.test_quickgroup_catalog.? },
         },
     });
     const kg_nax_tests =addQsTest(b, "quickgroup-nax-test", kg_nax_test_mod, filters);
@@ -4832,6 +5043,7 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
         .imports = &.{
             .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "quickgroup_catalog", .module = core.quickgroup_catalog.? },
             .{ .name = "quickgroup_fusion", .module = kg_fusion_pkg_mod },
             .{ .name = "qs_fusion_generated", .module = kg_fusion_generated_pkg_mod },
         },
@@ -4843,6 +5055,7 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
         .imports = &.{
             .{ .name = "quicksilver", .module = qs_test_mod },
+            .{ .name = "quickgroup_catalog", .module = core.test_quickgroup_catalog.? },
             .{ .name = "quickgroup_fusion", .module = kg_fusion_test_pkg_mod },
             .{ .name = "qs_fusion_generated", .module = kg_fusion_generated_test_mod },
         },
@@ -4864,6 +5077,7 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
         .imports = &.{
             .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "quickgroup_catalog", .module = core.quickgroup_catalog.? },
             .{ .name = "quickgroup_common", .module = kg_common_mod },
             .{ .name = "quickgroup_fusion", .module = kg_fusion_pkg_mod },
             .{ .name = "qs_fusion_generated", .module = kg_fusion_generated_pkg_mod },
@@ -4876,6 +5090,7 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
         .imports = &.{
             .{ .name = "quicksilver", .module = qs_test_mod },
+            .{ .name = "quickgroup_catalog", .module = core.test_quickgroup_catalog.? },
             .{ .name = "quickgroup_common", .module = kg_common_mod },
             .{ .name = "quickgroup_fusion", .module = kg_fusion_test_pkg_mod },
             .{ .name = "qs_fusion_generated", .module = kg_fusion_generated_test_mod },
@@ -4943,6 +5158,7 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
         .imports = &.{
             .{ .name = "quicksilver", .module = qs_test_mod },
+            .{ .name = "quickgroup_catalog", .module = core.test_quickgroup_catalog.? },
             .{ .name = "qs_test_support", .module = qs_test_support_mod },
             .{ .name = "quickllm", .module = qllm_test_pkg_mod },
             .{ .name = "quickgroup_llm_host", .module = llm_host_test_mod },
@@ -5818,6 +6034,7 @@ pub fn build(b: *std.Build) void {
             .imports = &.{.{ .name = "quicksilver", .module = core_plugin.root }},
         });
         if (spec.kind == .cuda) bmod.addAnonymousImport("rmsnorm.cu", .{ .root_source_file = b.path("packages/groups/ops/src/rmsnorm.cu") });
+        if (spec.kind == .metal) bmod.addImport("quickgroup_catalog", core_plugin.quickgroup_catalog.?);
         const blib = b.addLibrary(.{
             .name = spec.lib_name,
             .linkage = .dynamic,
@@ -5967,6 +6184,7 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
         .imports = &.{
             .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "quickgroup_catalog", .module = core.quickgroup_catalog.? },
             .{ .name = "quickmlx", .module = qmlx_mod },
             .{ .name = "qs_test_support", .module = qs_test_support_prod_mod },
         },
@@ -5997,6 +6215,7 @@ pub fn build(b: *std.Build) void {
         core_tsan.appendAuthorized(b.allocator, &auth_modules, &auth_roots, &auth_tcs);
         core_compile_groups.appendAuthorized(b.allocator, &auth_modules, &auth_roots, &auth_tcs);
         core_plugin.appendAuthorized(b.allocator, &auth_modules, &auth_roots, &auth_tcs);
+        auth_modules.appendSlice(b.allocator, &aot_hook_neg.neg_modules) catch @panic("OOM");
         var test_gate_steps: std.ArrayList([]const u8) = .empty;
         test_gate_steps.appendSlice(b.allocator, &.{
             "test",

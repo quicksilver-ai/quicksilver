@@ -13,6 +13,7 @@ const compiled_kernels = metal_units.compiled_kernels;
 const op_contract = @import("op_contract");
 const ext = @import("quicksilver").ext;
 const root = @import("quicksilver");
+const catalog = @import("quickgroup_catalog");
 const compile_fuse = @import("compile_fuse.zig");
 const stock_binary = @import("stock_binary.zig");
 const stock_kernel = @import("stock_kernel.zig");
@@ -458,7 +459,7 @@ fn encodeUnaryContigTyped(
     const ticket = v.ticket();
 
     const unit = lookupDeclaredUnit(fn_name) orelse return ext.Error.UnsupportedOperation;
-    const pso = try root.precompiled_catalog.compileUnit(&ctx.pipelines, ctx.dev, .msl, unit.source, fn_name, .mlx_safe);
+    const pso = try catalog.precompiled_catalog.compileUnit(&ctx.pipelines, ctx.dev, .msl, unit.source, fn_name, .mlx_safe);
     try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(in_t, 0);
     try enc.setTensor(out_t, 1);
@@ -511,7 +512,7 @@ fn encodeUnaryStridedTyped(
     const ticket = v.ticket();
 
     const unit = lookupDeclaredUnit(fn_name) orelse return ext.Error.UnsupportedOperation;
-    const pso = try root.precompiled_catalog.compileUnit(&ctx.pipelines, ctx.dev, .msl, unit.source, fn_name, .mlx_safe);
+    const pso = try catalog.precompiled_catalog.compileUnit(&ctx.pipelines, ctx.dev, .msl, unit.source, fn_name, .mlx_safe);
     try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(in_t, 0);
     try enc.setTensor(out_t, 1);
@@ -613,7 +614,7 @@ fn encodeBinaryContigTyped(
     const ticket = v.ticket();
 
     const unit = lookupDeclaredUnit(fn_name) orelse return ext.Error.UnsupportedOperation;
-    const pso = try root.precompiled_catalog.compileUnit(&ctx.pipelines, ctx.dev, .msl, unit.source, fn_name, .mlx_safe);
+    const pso = try catalog.precompiled_catalog.compileUnit(&ctx.pipelines, ctx.dev, .msl, unit.source, fn_name, .mlx_safe);
     try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(a_t, 0);
     try enc.setTensorReadOnly(b_t, 1);
@@ -682,7 +683,7 @@ fn encodeBinaryStridedTyped(
     const ticket = v.ticket();
 
     const unit = lookupDeclaredUnit(fn_name) orelse return ext.Error.UnsupportedOperation;
-    const pso = try root.precompiled_catalog.compileUnit(&ctx.pipelines, ctx.dev, .msl, unit.source, fn_name, .mlx_safe);
+    const pso = try catalog.precompiled_catalog.compileUnit(&ctx.pipelines, ctx.dev, .msl, unit.source, fn_name, .mlx_safe);
     try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(a_t, 0);
     try enc.setTensorReadOnly(b_t, 1);
@@ -865,7 +866,7 @@ fn encodeGdnGTyped(
 
     const fn_name = comptime gdnGFnName(a_dt, a_log_dt);
     const unit = lookupDeclaredUnit(fn_name) orelse return ext.Error.UnsupportedOperation;
-    const pso = try root.precompiled_catalog.compileUnit(&ctx.pipelines, ctx.dev, .msl, unit.source, fn_name, .mlx_safe);
+    const pso = try catalog.precompiled_catalog.compileUnit(&ctx.pipelines, ctx.dev, .msl, unit.source, fn_name, .mlx_safe);
     try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(a_log_t, 0);
     try enc.setTensorReadOnly(a_t, 1);
@@ -986,7 +987,7 @@ fn encodeGdnGBetaTyped(
 
     const fn_name = comptime gdnGBetaFnName(a_dt, a_log_dt);
     const unit = lookupDeclaredUnit(fn_name) orelse return ext.Error.UnsupportedOperation;
-    const pso = try root.precompiled_catalog.compileUnit(&ctx.pipelines, ctx.dev, .msl, unit.source, fn_name, .mlx_safe);
+    const pso = try catalog.precompiled_catalog.compileUnit(&ctx.pipelines, ctx.dev, .msl, unit.source, fn_name, .mlx_safe);
     try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(a_log_t, 0);
     try enc.setTensorReadOnly(a_t, 1);

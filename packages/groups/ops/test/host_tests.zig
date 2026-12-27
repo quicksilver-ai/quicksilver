@@ -3,11 +3,12 @@
 
 const std = @import("std");
 const qs = @import("quicksilver");
+const catalog = @import("quickgroup_catalog");
 const ops_host = @import("quickgroup_ops_host");
 
 // The ops part of the getter mode check in the `metal_units` test of src/tests.zig (#922 PR 1a / #1210 / #919 / #520 MM-2a).
 test "quickgroup_ops_host: the SDPA bundle has the primary math mode of its unit" {
-    const mu = qs.metal_units;
+    const mu = catalog.metal_units;
     try std.testing.expectEqual(
         mu.primaryMode(.kg_ops_sdpa),
         ops_host.ops.groupOpsSdpaBundleForTest("qs_sdpa_prefill_bf16_d64").math_mode,

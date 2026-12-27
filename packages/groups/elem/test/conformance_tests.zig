@@ -6,6 +6,7 @@
 
 const std = @import("std");
 const qs = @import("quicksilver");
+const catalog = @import("quickgroup_catalog");
 const kg_elem = @import("quickgroup_elem");
 const fusion = @import("quickgroup_fusion");
 const elem_graphs = @import("elem_graphs");
@@ -35,23 +36,23 @@ test "quickgroup-elem: KGDAG entries, AOT modes, ABI layout, and legacy retireme
             try std.testing.expect(!std.mem.eql(u8, entry, other));
         }
         try std.testing.expect(kg_elem.isEntry(entry));
-        const fu = qs.metal_units.findFusion(entry) orelse return error.MissingGeneratedFusionUnit;
+        const fu = catalog.metal_units.findFusion(entry) orelse return error.MissingGeneratedFusionUnit;
         try std.testing.expect(fu.is_generated);
-        try std.testing.expectEqual(qs.metal_units.MetalStd.metal3_2, fu.metal_std);
+        try std.testing.expectEqual(catalog.metal_units.MetalStd.metal3_2, fu.metal_std);
         try std.testing.expectEqual(@as(usize, 2), fu.modes.len);
         try std.testing.expectEqual(qs.MathMode.mlx_safe, fu.modes[0]);
         try std.testing.expectEqual(qs.MathMode.mlx_stock, fu.modes[1]);
         const sig = try std.fmt.bufPrint(&sig_buf, "QS_KERNEL {s}(", .{entry});
         try std.testing.expect(std.mem.indexOf(u8, fu.source, sig) != null);
-        const eu = qs.metal_units.elemUnitFor(entry) orelse return error.MissingElemUnitForEntry;
+        const eu = catalog.metal_units.elemUnitFor(entry) orelse return error.MissingElemUnitForEntry;
         try std.testing.expectEqualStrings(fu.source, eu.source);
     }
     try std.testing.expect(!kg_elem.isEntry("qs_nonexistent_elem_kernel"));
-    try std.testing.expect(qs.metal_units.elemUnitFor("qs_nonexistent_elem_kernel") == null);
+    try std.testing.expect(catalog.metal_units.elemUnitFor("qs_nonexistent_elem_kernel") == null);
 
     // Pin build-generated KGDAG Params structs and buffer slot counts to the graph ABIs.
-    try expectParamsMatch(qs.metal_units.ElemGatherMmParams, elem_graphs.ElemGatherMmParams);
-    try expectParamsMatch(qs.metal_units.ElemGatherQmmAffineParams, elem_graphs.ElemGatherQmmAffineParams);
+    try expectParamsMatch(catalog.metal_units.ElemGatherMmParams, elem_graphs.ElemGatherMmParams);
+    try expectParamsMatch(catalog.metal_units.ElemGatherQmmAffineParams, elem_graphs.ElemGatherQmmAffineParams);
 
     const mm_abi = comptime fusion.params.deriveRootAbiLayout(elem_graphs.graph_elem_gather_mm_bf16.single, .metal);
     try std.testing.expectEqual(@as(usize, 5), mm_abi.buffers.len);

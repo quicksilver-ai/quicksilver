@@ -9,9 +9,9 @@ pub const rows = [_]Row{
     .{
         .id = "MU-1",
         .added_by = "kg-precompile-b2",
-        .scope = &.{ "src/", "packages/quickllm/", "packages/quickmlx/", "packages/groups/llm/src/", "packages/groups/ops/src/", "packages/qs_test_support/", "tools/zigcheck/", "tests/abi_facts_tests.zig" },
+        .scope = &.{ "src/", "packages/quickgroup-catalog/", "packages/quickllm/", "packages/quickmlx/", "packages/groups/llm/src/", "packages/groups/ops/src/", "packages/qs_test_support/", "tools/zigcheck/", "tests/abi_facts_tests.zig" },
         .owners = &.{
-            .{ .path = "src/metal_units.zig" },
+            .{ .path = "packages/quickgroup-catalog/src/metal_units.zig" },
         },
         .allow = &.{},
         .rule = .{ .no_embed_suffixes = &metal_units.METAL_SOURCE_SUFFIXES },
@@ -21,7 +21,7 @@ pub const rows = [_]Row{
         .added_by = "1644-pr2",
         .scope = &.{""},
         .owners = &.{
-            .{ .path = "src/precompiled_catalog.zig" },
+            .{ .path = "packages/quickgroup-catalog/src/precompiled_catalog.zig" },
             .{ .path = "src/device.zig" },
         },
         .allow = &.{
@@ -76,16 +76,16 @@ pub const rows = [_]Row{
     },
     .{
         .id = "MU-4",
-        .added_by = "1644-pr2",
-        .scope = &.{"src/", "tools/zigcheck/", "tests/abi_facts_tests.zig"},
+        .added_by = "1644-pr12",
+        .scope = &.{ "src/", "tools/zigcheck/", "tests/abi_facts_tests.zig" },
         .owners = &.{
-            .{ .path = "src/device.zig" },
-            .{ .path = "src/root.zig" },
+            .{ .path = "src/aot_hook.zig" },
             .{ .path = "tools/zigcheck/rows/mu.zig" },
         },
         .allow = &.{},
         .include_tests = true,
         .rule = .{ .strings_match_only_in_owners = .{
+            .exact = &.{"aot_hook_impl"},
             .suffixes = &.{"precompiled_catalog.zig"},
         } },
     },
@@ -97,7 +97,7 @@ pub const rows = [_]Row{
         .allow = &.{},
         .include_tests = true,
         .rule = .{ .strings_match_only_in_owners = .{
-            .exact = &.{ "metal_units", "precompiled_metallibs", "precompiled_catalog" },
+            .exact = &.{ "metal_units", "precompiled_metallibs", "precompiled_catalog", "quickgroup_catalog", "aot_hook_impl" },
             .suffixes = &.{ "precompiled_catalog.zig", "metal_units.zig" },
         } },
     },
@@ -123,7 +123,7 @@ test "live row MU-3: rejects direct static/bundle PipelineCache calls outside pr
     // Owners pass.
     try zc.rules.checkBytes(
         a,
-        "src/precompiled_catalog.zig",
+        "packages/quickgroup-catalog/src/precompiled_catalog.zig",
         "fn ok(c: anytype, d: anytype, s: []const u8) !void { _ = try c.getOrCompileStaticFc(d, .msl, s, \"k\", .precise, &.none); }\n",
         &single,
         NO_ALLOW,
@@ -163,7 +163,7 @@ test "live row MU-3: rejects direct static/bundle PipelineCache calls outside pr
     try expectSingleFinding(&r, "MU-3", 1, 66, "bad");
 }
 
-test "live rows MU-4 and MU-5: pin precompiled_catalog imports to owners and forbid catalog imports in src/backend/" {
+test "live rows MU-4 and MU-5: pin aot_hook_impl to src/aot_hook.zig and forbid catalog/hook imports in src/backend/" {
     const std = @import("std");
     const zc = @import("../root.zig");
     const th = @import("../tests.zig");
@@ -173,7 +173,7 @@ test "live rows MU-4 and MU-5: pin precompiled_catalog imports to owners and for
     const a = std.testing.allocator;
 
     var mu4 = findLiveRow("MU-4") orelse return error.MissingMu4Row;
-    mu4.owners = &.{.{ .path = "src/device.zig" }};
+    mu4.owners = &.{.{ .path = "src/aot_hook.zig" }};
     const mu5 = findLiveRow("MU-5") orelse return error.MissingMu5Row;
 
     {
@@ -182,10 +182,10 @@ test "live rows MU-4 and MU-5: pin precompiled_catalog imports to owners and for
         defer st.deinit(a);
         var r: zc.Report = .{};
         defer r.deinit(a);
-        try zc.rules.checkBytes(a, "src/device.zig", "const pc = @import(\"precompiled_catalog.zig\");\n", &single, NO_ALLOW, &st, &r);
-        try zc.rules.checkBytes(a, "src/backend/metal.zig", "const pc = @import(\"../precompiled_catalog.zig\");\n", &single, NO_ALLOW, &st, &r);
+        try zc.rules.checkBytes(a, "src/aot_hook.zig", "const impl = @import(\"aot_hook_impl\");\n", &single, NO_ALLOW, &st, &r);
+        try zc.rules.checkBytes(a, "src/device.zig", "const impl = @import(\"aot_hook_impl\");\n", &single, NO_ALLOW, &st, &r);
         try st.finalize(a, &single, NO_ALLOW, &r);
-        try expectSingleFinding(&r, "MU-4", 1, 20, "pc");
+        try expectSingleFinding(&r, "MU-4", 1, 22, "impl");
     }
 
     {
@@ -197,6 +197,17 @@ test "live rows MU-4 and MU-5: pin precompiled_catalog imports to owners and for
         try zc.rules.checkBytes(a, "src/backend/metal.zig", "const mu = @import(\"metal_units\");\n", &single, NO_ALLOW, &st, &r);
         try st.finalize(a, &single, NO_ALLOW, &r);
         try expectSingleFinding(&r, "MU-5", 1, 20, "mu");
+    }
+
+    {
+        const single = [_]zc.Row{mu5};
+        var st = try zc.rules.RunState.init(a, &single, NO_ALLOW);
+        defer st.deinit(a);
+        var r: zc.Report = .{};
+        defer r.deinit(a);
+        try zc.rules.checkBytes(a, "src/backend/metal.zig", "const ah = @import(\"aot_hook_impl\");\n", &single, NO_ALLOW, &st, &r);
+        try st.finalize(a, &single, NO_ALLOW, &r);
+        try expectSingleFinding(&r, "MU-5", 1, 20, "ah");
     }
 }
 
@@ -217,10 +228,10 @@ test "live row MU-1: rejects Metal/kernel source embeds in src/ while allowing n
     var r: zc.Report = .{};
     defer r.deinit(a);
 
-    // Owner (`src/metal_units.zig`) passes for `.metal`.
+    // Owner (`packages/quickgroup-catalog/src/metal_units.zig`) passes for `.metal`.
     try zc.rules.checkBytes(
         a,
-        "src/metal_units.zig",
+        "packages/quickgroup-catalog/src/metal_units.zig",
         "pub const OK = @" ++ "embedFile(\"unit.metal\");\n",
         &single,
         NO_ALLOW,

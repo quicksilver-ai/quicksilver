@@ -7,6 +7,7 @@ const metal_units = @import("metal_units");
 const op_contract = @import("op_contract");
 const ext = @import("quicksilver").ext;
 const root = @import("quicksilver");
+const catalog = @import("quickgroup_catalog");
 
 const Route = enum { stock };
 
@@ -38,7 +39,7 @@ fn arg(comptime role: op_contract.OperandRole, comptime dt: ext.DType, comptime 
 }
 
 fn bind(comptime Elems: type, ctx: *root.Context, enc: *ext.Encoder, k: Kernel, v: op_contract.Validated(Route, Elems)) ext.Error!Bound(Elems) {
-    const pso = try root.precompiled_catalog.compileUnitFc(&ctx.pipelines, ctx.dev, .msl, metal_units.get(k.unit).source, k.name, .mlx_stock, k.fc);
+    const pso = try catalog.precompiled_catalog.compileUnitFc(&ctx.pipelines, ctx.dev, .msl, metal_units.get(k.unit).source, k.name, .mlx_stock, k.fc);
     try enc.bindSpecializedPipeline(v.ticket(), pso, k.fc);
     return .{ .v = v, .max_total_threads = pso.maxTotalThreadsPerThreadgroup() };
 }

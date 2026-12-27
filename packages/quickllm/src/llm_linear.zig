@@ -13,6 +13,7 @@ const op_contract = @import("op_contract");
 const metal_units = @import("metal_units");
 const llm_linear_kernels = metal_units.llm_linear_kernels;
 const qs = @import("quicksilver");
+const catalog = @import("quickgroup_catalog");
 const fusion = @import("llm_fusion.zig");
 const fused = @import("quickgroup_llm_host").llm;
 const Tensor = qs.Tensor;
@@ -878,7 +879,7 @@ fn encodeKernel(
     const c = comptime kgdagLinearContract(id);
     const v = try op_contract.validate(&c, .metal, &facts, meta);
 
-    const pso = try qs.precompiled_catalog.compileUnitBundle(cache, dev, .{
+    const pso = try catalog.precompiled_catalog.compileUnitBundle(cache, dev, .{
         .fn_name_z = meta.fn_name,
         .msl_source = unit.source,
         .math_mode = unit.modes[0],

@@ -3,6 +3,7 @@
 
 const std = @import("std");
 const qs = @import("quicksilver");
+const catalog = @import("quickgroup_catalog");
 const test_operands = @import("qs_test_support").test_operands;
 
 test "gpu: quickgroup-fusion standalone RDNA routing kernels bit-exact parity vs rdna_routing_ref" {
@@ -21,22 +22,22 @@ test "gpu: quickgroup-fusion standalone RDNA routing kernels bit-exact parity vs
     var ctx = try qs.Context.init(allocator);
     defer ctx.deinit();
 
-    const pso_group = try qs.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, .{
+    const pso_group = try catalog.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, .{
         .fn_name_z = "qs_fusion_pf_gemm_moe_group_u32",
         .msl_source = ref.standalone_msl.MOE_GROUP_DEDUP_MSL,
         .math_mode = .precise,
     });
-    const pso_dedup = try qs.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, .{
+    const pso_dedup = try catalog.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, .{
         .fn_name_z = "qs_fusion_moe_dedup_u32",
         .msl_source = ref.standalone_msl.MOE_GROUP_DEDUP_MSL,
         .math_mode = .precise,
     });
-    const pso_toph = try qs.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, .{
+    const pso_toph = try catalog.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, .{
         .fn_name_z = "qs_fusion_head_pick_toph_f32",
         .msl_source = ref.standalone_msl.HEAD_PICK_MSL,
         .math_mode = .precise,
     });
-    const pso_top4 = try qs.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, .{
+    const pso_top4 = try catalog.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, .{
         .fn_name_z = "qs_fusion_head_pick_top4x64_f32",
         .msl_source = ref.standalone_msl.HEAD_PICK_MSL,
         .math_mode = .precise,
@@ -420,17 +421,17 @@ test "gpu: rdna_decode_ops (gdn_norm_gate_q8, ple_conv_add, hc_comb_norm_q8) par
     var ctx = try qs.Context.init(allocator);
     defer ctx.deinit();
 
-    const pso_gdn = try qs.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, .{
+    const pso_gdn = try catalog.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, .{
         .fn_name_z = "qs_fusion_gdn_norm_gate_q8_f32",
         .msl_source = ref.standalone_msl.RDNA_DECODE_OPS_MSL,
         .math_mode = .precise,
     });
-    const pso_ple = try qs.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, .{
+    const pso_ple = try catalog.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, .{
         .fn_name_z = "qs_fusion_ple_conv_add_f32",
         .msl_source = ref.standalone_msl.RDNA_DECODE_OPS_MSL,
         .math_mode = .precise,
     });
-    const pso_hc = try qs.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, .{
+    const pso_hc = try catalog.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, .{
         .fn_name_z = "qs_fusion_hc_comb_norm_q8_f32",
         .msl_source = ref.standalone_msl.RDNA_DECODE_OPS_MSL,
         .math_mode = .precise,
@@ -641,23 +642,23 @@ test "gpu: rdna_qwen4_aux (all 16 portable Qwen4 Form A ops) parity" {
     var ctx = try qs.Context.init(allocator);
     defer ctx.deinit();
 
-    const pso_init_hc = try qs.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, .{ .fn_name_z = "qs_fusion_init_hc_f32", .msl_source = msl, .math_mode = .precise });
-    const pso_hc_norm = try qs.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, .{ .fn_name_z = "qs_fusion_hc_norm_q8_f32", .msl_source = msl, .math_mode = .precise });
-    const pso_hc_premix = try qs.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, .{ .fn_name_z = "qs_fusion_hc_pre_mix_q8_f32", .msl_source = msl, .math_mode = .precise });
-    const pso_scale_silu = try qs.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, .{ .fn_name_z = "qs_fusion_scale_silu_q8_f32", .msl_source = msl, .math_mode = .precise });
-    const pso_conv4 = try qs.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, .{ .fn_name_z = "qs_fusion_conv4_silu_f32", .msl_source = msl, .math_mode = .precise });
-    const pso_ple_gate = try qs.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, .{ .fn_name_z = "qs_fusion_ple_gate_f32", .msl_source = msl, .math_mode = .precise });
-    const pso_qk_rope = try qs.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, .{ .fn_name_z = "qs_fusion_qsa_qk_rope_f32", .msl_source = msl, .math_mode = .precise });
-    const pso_iprep = try qs.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, .{ .fn_name_z = "qs_fusion_qsa_iprep_f32", .msl_source = msl, .math_mode = .precise });
-    const pso_pool = try qs.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, .{ .fn_name_z = "qs_fusion_qsa_pool_f16", .msl_source = msl, .math_mode = .precise });
-    const pso_router = try qs.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, .{ .fn_name_z = "qs_fusion_moe_router_f32", .msl_source = msl, .math_mode = .precise });
-    const pso_swiglu = try qs.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, .{ .fn_name_z = "qs_fusion_swiglu_q8_f32", .msl_source = msl, .math_mode = .precise });
-    const pso_rowdot = try qs.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, .{ .fn_name_z = "qs_fusion_rowdot_f32", .msl_source = msl, .math_mode = .precise });
-    const pso_gemv_bf16 = try qs.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, .{ .fn_name_z = "qs_fusion_gemv_bf16_f32", .msl_source = msl, .math_mode = .precise });
-    const pso_gemv_f32 = try qs.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, .{ .fn_name_z = "qs_fusion_gemv_f32_f32", .msl_source = msl, .math_mode = .precise });
-    const pso_rmsnorm = try qs.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, .{ .fn_name_z = "qs_fusion_rmsnorm_q8_f32", .msl_source = msl, .math_mode = .precise });
-    const pso_df_rope = try qs.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, .{ .fn_name_z = "qs_fusion_df_qk_norm_rope_f32", .msl_source = msl, .math_mode = .precise });
-    const pso_copy_strided = try qs.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, .{ .fn_name_z = "qs_fusion_copy_strided_f32", .msl_source = msl, .math_mode = .precise });
+    const pso_init_hc = try catalog.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, .{ .fn_name_z = "qs_fusion_init_hc_f32", .msl_source = msl, .math_mode = .precise });
+    const pso_hc_norm = try catalog.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, .{ .fn_name_z = "qs_fusion_hc_norm_q8_f32", .msl_source = msl, .math_mode = .precise });
+    const pso_hc_premix = try catalog.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, .{ .fn_name_z = "qs_fusion_hc_pre_mix_q8_f32", .msl_source = msl, .math_mode = .precise });
+    const pso_scale_silu = try catalog.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, .{ .fn_name_z = "qs_fusion_scale_silu_q8_f32", .msl_source = msl, .math_mode = .precise });
+    const pso_conv4 = try catalog.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, .{ .fn_name_z = "qs_fusion_conv4_silu_f32", .msl_source = msl, .math_mode = .precise });
+    const pso_ple_gate = try catalog.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, .{ .fn_name_z = "qs_fusion_ple_gate_f32", .msl_source = msl, .math_mode = .precise });
+    const pso_qk_rope = try catalog.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, .{ .fn_name_z = "qs_fusion_qsa_qk_rope_f32", .msl_source = msl, .math_mode = .precise });
+    const pso_iprep = try catalog.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, .{ .fn_name_z = "qs_fusion_qsa_iprep_f32", .msl_source = msl, .math_mode = .precise });
+    const pso_pool = try catalog.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, .{ .fn_name_z = "qs_fusion_qsa_pool_f16", .msl_source = msl, .math_mode = .precise });
+    const pso_router = try catalog.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, .{ .fn_name_z = "qs_fusion_moe_router_f32", .msl_source = msl, .math_mode = .precise });
+    const pso_swiglu = try catalog.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, .{ .fn_name_z = "qs_fusion_swiglu_q8_f32", .msl_source = msl, .math_mode = .precise });
+    const pso_rowdot = try catalog.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, .{ .fn_name_z = "qs_fusion_rowdot_f32", .msl_source = msl, .math_mode = .precise });
+    const pso_gemv_bf16 = try catalog.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, .{ .fn_name_z = "qs_fusion_gemv_bf16_f32", .msl_source = msl, .math_mode = .precise });
+    const pso_gemv_f32 = try catalog.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, .{ .fn_name_z = "qs_fusion_gemv_f32_f32", .msl_source = msl, .math_mode = .precise });
+    const pso_rmsnorm = try catalog.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, .{ .fn_name_z = "qs_fusion_rmsnorm_q8_f32", .msl_source = msl, .math_mode = .precise });
+    const pso_df_rope = try catalog.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, .{ .fn_name_z = "qs_fusion_df_qk_norm_rope_f32", .msl_source = msl, .math_mode = .precise });
+    const pso_copy_strided = try catalog.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, .{ .fn_name_z = "qs_fusion_copy_strided_f32", .msl_source = msl, .math_mode = .precise });
 
     var rng = test_operands.Rng.init(0x5153_4750_5541_5558);
 
