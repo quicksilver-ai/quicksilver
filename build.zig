@@ -22,6 +22,7 @@ const compiled_kernels = @import("src/compiled_kernels.zig");
 pub const DepRootOverride = build_graph_audit.DepRootOverride;
 pub const ConsumerAuditOptions = build_graph_audit.ConsumerAuditOptions;
 pub const addGraphAuditStep = build_graph_audit.addConsumerGraphAudit;
+const elem_units = @import("packages/groups/elem/units.zig");
 const fusion_units = @import("packages/groups/fusion/units.zig");
 const llm_units = @import("packages/groups/llm/units.zig");
 const nax_bf16_units = @import("packages/groups/nax_bf16/units.zig");
@@ -36,6 +37,7 @@ const KernelGroupUnits = struct {
 };
 
 const KERNEL_GROUPS = [_]KernelGroupUnits{
+    .{ .name = "elem", .units = &elem_units.KERNEL_UNITS },
     .{ .name = "fusion", .units = &fusion_units.KERNEL_UNITS },
     .{ .name = "llm", .units = &llm_units.KERNEL_UNITS },
     .{ .name = "nax_int8", .units = &nax_int8_units.KERNEL_UNITS },
@@ -447,9 +449,6 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
         b.addModule("quickgroup_elem", kg_elem_create)
     else
         b.createModule(kg_elem_create);
-    kg_elem_mod.addAnonymousImport("backends.tsv", .{
-        .root_source_file = gen_units_dir.path(b, "backends/elem.tsv"),
-    });
 
     const kg_llm_create: std.Build.Module.CreateOptions = .{
         .root_source_file = b.path("packages/groups/llm/root.zig"),
@@ -654,9 +653,6 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
                 .{ .name = "op_contract", .module = op_contract_host },
                 .{ .name = "quickgroup_common_header", .module = kg_hdr_host },
             },
-        });
-        kg_elem_host.addAnonymousImport("backends.tsv", .{
-            .root_source_file = gen_units_dir.path(b, "backends/elem.tsv"),
         });
         const kg_llm_host = b.createModule(.{
             .root_source_file = b.path("packages/groups/llm/root.zig"),
@@ -2276,6 +2272,14 @@ pub fn build(b: *std.Build) void {
             .{ .name = "quickgroup_fusion", .module = kg_fusion_host_mod },
         },
     });
+    const kg_elem_graphs_host_mod = b.createModule(.{
+        .root_source_file = b.path("packages/groups/elem/src/graphs.zig"),
+        .target = b.graph.host,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "quickgroup_fusion", .module = kg_fusion_host_mod },
+        },
+    });
 
     const kg_fusion_gen_mod = b.createModule(.{
         .root_source_file = b.path("packages/groups/fusion_gen_main.zig"),
@@ -2290,6 +2294,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "ops_graphs", .module = kg_ops_graphs_host_mod },
             .{ .name = "quickgroup_ops", .module = core_host.quickgroup_ops },
             .{ .name = "llm_graphs", .module = kg_llm_graphs_host_mod },
+            .{ .name = "elem_graphs", .module = kg_elem_graphs_host_mod },
             .{ .name = "qsgate", .module = qsgate_host_mod },
         },
     });
@@ -4289,6 +4294,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "nax_graphs", .module = kg_nax_graphs_host_mod },
             .{ .name = "ops_graphs", .module = kg_ops_graphs_host_mod },
             .{ .name = "llm_graphs", .module = kg_llm_graphs_host_mod },
+            .{ .name = "elem_graphs", .module = kg_elem_graphs_host_mod },
             .{ .name = "nax_bf16_air_proofs", .module = kg_nax_bf16_air_proofs_mod },
             .{ .name = "nax_int8_air_proofs", .module = kg_nax_int8_air_proofs_mod },
             .{ .name = "qsgate", .module = qsgate_host_mod },
@@ -4497,12 +4503,23 @@ pub fn build(b: *std.Build) void {
     kg_ops_step.dependOn(&run_kg_ops.step);
     test_step.dependOn(kg_ops_step);
     // Single-owner elementwise kernel group conformance tests.
+    const kg_elem_graphs_test_mod = b.createModule(.{
+        .root_source_file = b.path("packages/groups/elem/src/graphs.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "quickgroup_fusion", .module = kg_fusion_test_pkg_mod },
+        },
+    });
     const kg_elem_test_mod = b.createModule(.{
         .root_source_file = b.path("packages/groups/elem/test/conformance_tests.zig"),
         .target = target,
         .optimize = optimize,
         .imports = &.{
+            .{ .name = "quicksilver", .module = qs_test_mod },
             .{ .name = "quickgroup_elem", .module = kg_elem_mod },
+            .{ .name = "quickgroup_fusion", .module = kg_fusion_test_pkg_mod },
+            .{ .name = "elem_graphs", .module = kg_elem_graphs_test_mod },
         },
     });
     const kg_elem_tests = addQsTest(b, "quickgroup-elem-test", kg_elem_test_mod, filters);

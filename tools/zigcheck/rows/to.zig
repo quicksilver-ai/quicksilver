@@ -14,6 +14,7 @@ pub const rows = [_]Row{
             "src/gpu_tests/",
             "packages/quickmlx/test/gpu/",
             "packages/groups/common/test/gpu/",
+            "packages/groups/elem/test/gpu/",
             "packages/groups/formats/test/gpu/",
             "packages/groups/fusion/test/gpu/",
             "packages/groups/llm/test/gpu/",

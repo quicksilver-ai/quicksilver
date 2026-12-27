@@ -15,11 +15,11 @@ test {
 test "metal_units: mlx elemBundle compiles .mlx_stock and refuses an unknown entry (#520 MM-2a)" {
     try std.testing.expectEqual(
         qs.MathMode.mlx_stock,
-        (try quickmlx.mlx.elemBundleForTest("qs_gather_mm_bf16")).math_mode,
+        (try quickmlx.mlx.elemBundleForTest("qs_fus__elem_gather_mm_bf16")).math_mode,
     );
     try std.testing.expectEqual(
         qs.MathMode.mlx_stock,
-        (try quickmlx.mlx.elemBundleForTest("qs_gather_qmm_affine_bf16")).math_mode,
+        (try quickmlx.mlx.elemBundleForTest("qs_fus__elem_gather_qmm_affine_bf16")).math_mode,
     );
     try std.testing.expectError(error.FunctionNotFound, quickmlx.mlx.elemBundleForTest("qs_nonexistent_elem_entry"));
 }
@@ -677,10 +677,10 @@ test "mlx_* binding sites: every mlx_* AOT binding site resolves via math_mode o
     sites[n] = .{
         .name = "mlx.getElemPso (mlx_safe unit)",
         .bundles = .{
-            try quickmlx.mlx.elemBundle("qs_gather_mm_bf16", .fast_lossless, .native),
-            try quickmlx.mlx.elemBundle("qs_gather_mm_bf16", .mlx, .native),
-            try quickmlx.mlx.elemBundle("qs_gather_mm_bf16", .fast_lossless, .mlx_abi),
-            try quickmlx.mlx.elemBundle("qs_gather_mm_bf16", .mlx, .mlx_abi),
+            try quickmlx.mlx.elemBundle("qs_fus__elem_gather_mm_bf16", .fast_lossless, .native),
+            try quickmlx.mlx.elemBundle("qs_fus__elem_gather_mm_bf16", .mlx, .native),
+            try quickmlx.mlx.elemBundle("qs_fus__elem_gather_mm_bf16", .fast_lossless, .mlx_abi),
+            try quickmlx.mlx.elemBundle("qs_fus__elem_gather_mm_bf16", .mlx, .mlx_abi),
         },
         .native_fast = .mlx_safe,
         .native_mlx = .mlx_safe,
@@ -960,7 +960,7 @@ test "native ops keep main math mode when setMathOrder(.mlx) is active; mlx_abi 
     // Site 13: mlx.getElemPso (live quickgroup-elem unit), also checked under .fast_lossless
     qs.setMathOrder(.fast_lossless);
     try std.testing.expectEqual(qs.MathOrder.fast_lossless, try qs.defaultOrder());
-    _ = try quickmlx.mlx.getElemPsoForTest(ctx.dev, &ctx.pipelines, "qs_gather_mm_bf16");
+    _ = try quickmlx.mlx.getElemPsoForTest(ctx.dev, &ctx.pipelines, "qs_fus__elem_gather_mm_bf16");
     enc.end();
 
     const expected_modes = [_]qs.MathMode{
