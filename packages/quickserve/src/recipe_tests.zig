@@ -1609,6 +1609,47 @@ test "S4 project-overrides-package: project file overrides package/embedded reci
         try std.testing.expectEqual(qd.RecipeSource.project, res.chain[1].source);
     }
 
+    // 2b. Project overrides only an ancestor recipe (`default.yaml`) while the leaf (`apple10.yaml`)
+    //     remains from the package: startup line must still report `source=project` (#1875).
+    {
+        try tmp.dir.createDirPath(io, "repo_parent/recipes/metal");
+        try tmp.dir.writeFile(io, .{ .sub_path = "repo_parent/quickpack.yaml", .data = "name: test-parent\n" });
+        try tmp.dir.writeFile(io, .{
+            .sub_path = "repo_parent/recipes/metal/default.yaml",
+            .data =
+            \\recipe:
+            \\  schema: 2
+            \\target:
+            \\  endpoint: metal
+            \\serve:
+            \\  context: 8192
+            \\
+            ,
+        });
+        const parent_dir = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/repo_parent", .{&tmp.sub_path});
+        defer gpa.free(parent_dir);
+
+        var rset = try qs.recipes.loadServeRecipeSetWithEmbedded(gpa, io, &embedded, null, parent_dir, null);
+        defer rset.deinit(gpa);
+        try std.testing.expectEqual(@as(usize, 2), rset.recipes.len);
+
+        var res = try qs.recipes.resolveServeConfig(gpa, .{
+            .device = &apple10,
+            .backend = "metal",
+            .set = &rset,
+        }, null);
+        defer res.deinit(gpa);
+        try std.testing.expectEqual(@as(usize, 2), res.chain.len);
+        try std.testing.expectEqual(qd.RecipeSource.project, res.chain[0].source);
+        try std.testing.expectEqual(qd.RecipeSource.package, res.chain[1].source);
+
+        var line: std.Io.Writer.Allocating = .init(gpa);
+        defer line.deinit();
+        try qs.recipes.formatStartupLine(gpa, &line.writer, &res);
+        try std.testing.expect(std.mem.indexOf(u8, line.written(), "source=project") != null);
+        try std.testing.expect(std.mem.indexOf(u8, line.written(), "source=package") == null);
+    }
+
     // 3. Intra-project duplicate (`apple10.yaml` + `apple10.yml`) STILL fails closed with DuplicateEntry.
     {
         try tmp.dir.writeFile(io, .{
@@ -3791,6 +3832,18 @@ test "quickserve: warns in one line when an engine package brings no recipes" {
         defer log_buf.deinit();
         var rset = try qs.recipes.loadServeRecipeSetWithEmbeddedDetail(gpa, io, &.{}, null, null, null, null, &log_buf.writer);
         defer rset.deinit(gpa);
+        try std.testing.expectEqual(@as(usize, 0), log_buf.written().len);
+    }
+
+    // 6. Engine package WITH recipes that are ALL overridden by same-name project recipes -> silent
+    //    (must not emit a false "engine package contains no recipes" notice; #1875).
+    {
+        var log_buf: std.Io.Writer.Allocating = .init(gpa);
+        defer log_buf.deinit();
+        var rset = try qs.recipes.loadServeRecipeSetWithEmbeddedDetail(gpa, io, &.{}, pkg_with_recipes, proj_with_recipes, null, null, &log_buf.writer);
+        defer rset.deinit(gpa);
+        try std.testing.expectEqual(@as(usize, 1), rset.recipes.len);
+        try std.testing.expectEqual(qd.RecipeSource.project, rset.recipes[0].source);
         try std.testing.expectEqual(@as(usize, 0), log_buf.written().len);
     }
 }

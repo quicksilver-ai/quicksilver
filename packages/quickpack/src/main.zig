@@ -2890,9 +2890,17 @@ fn validatePublishPackage(
         return error.LicenseCheckFailed;
     }
 
-    const lic_s = m.license orelse "";
-    if (!std.mem.eql(u8, lic_s, "Apache-2.0")) {
-        std.debug.print("qpk publish: package.license must be Apache-2.0 (found '{s}')\n", .{lic_s});
+    const lic_s = std.mem.trim(u8, m.license orelse "", " \t\r\n");
+    const pub_remote_slug = try publish_release.resolveRemoteRepoSlugAlloc(allocator, io, worktree_top, remote, tools.EnvLookup.fromEnvironMap(env_map));
+    defer if (pub_remote_slug) |s| allocator.free(s);
+    const is_official_repo = if (pub_remote_slug) |s| trust.isOfficialRepoSlug(s) else false;
+    if (is_official_repo) {
+        if (!std.mem.eql(u8, lic_s, "Apache-2.0")) {
+            std.debug.print("qpk publish: package.license must be Apache-2.0 for official quicksilver-ai/* packages (found '{s}')\n", .{lic_s});
+            return error.InvalidLicensePolicy;
+        }
+    } else if (lic_s.len == 0 or license.classifySpdx(lic_s) == .unknown_or_missing) {
+        std.debug.print("qpk publish: package.license must be a valid SPDX license identifier (found '{s}')\n", .{lic_s});
         return error.InvalidLicensePolicy;
     }
 
@@ -3363,6 +3371,21 @@ fn cmdPublish(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
             extra_assets,
             ctx.cli_env.toolEnv(),
         );
+    }
+    if (check_only) {
+        if (sign_key) |sk| {
+            const check_slug = try publish_release.resolveRemoteRepoSlugAlloc(allocator, io, wt.top, remote, ctx.cli_env.toolEnv());
+            defer if (check_slug) |s| allocator.free(s);
+            var has_release_pem = false;
+            for (extra_assets) |spec| {
+                const raw_path = if (std.mem.indexOfScalar(u8, spec, '=')) |eq| spec[0..eq] else spec;
+                if (std.mem.eql(u8, std.fs.path.basename(raw_path), "release.pem")) {
+                    has_release_pem = true;
+                    break;
+                }
+            }
+            _ = try publish_release.validatePublishSigningKeyForRepo(allocator, sk, check_slug, has_release_pem);
+        }
     }
 
     if (!check_only and !tag_only) {
@@ -4465,6 +4488,10 @@ fn cmdTrustRemove(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
             ),
             trust.Error.InvalidPublisherName => std.debug.print("qpk trust: invalid publisher name '{s}'\n", .{publisher}),
             trust.Error.InvalidTrustOverride => std.debug.print("qpk trust: invalid --fingerprint (expected SHA256:<base64>)\n", .{}),
+            trust.Error.TrustedKeyNotFound => std.debug.print(
+                "qpk trust: no trusted key with fingerprint '{s}' found for publisher '{s}'\n",
+                .{ fp_opt orelse "", publisher },
+            ),
             trust.Error.SshKeygenNotFound => std.debug.print("qpk trust: ssh-keygen (OpenSSH >= 8.2) is required; install openssh-client\n", .{}),
             else => std.debug.print("qpk trust: failed to remove publisher '{s}' ({s})\n", .{ publisher, @errorName(err) }),
         }

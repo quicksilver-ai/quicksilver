@@ -129,8 +129,8 @@ qs_pkg_verify_macho_minos() {
 # - `otool -L` dependencies (excluding optional `self_id`) have no `..` segment and start
 #   with `/usr/lib/` or `/System/Library/Frameworks/`
 # - `LC_BUILD_VERSION` `minos` satisfies `minos_op` (`eq` or `le`) against `expected_minos`
-# - `LC_RPATH` entries are restricted to `@loader_path`, `@loader_path/*`,
-#   `@executable_path`, or `@executable_path/*` (matching `isAllowedMachoRpath`)
+# - `LC_RPATH` entries have no `..` segment and are restricted to `@loader_path`,
+#   `@loader_path/*`, `@executable_path`, or `@executable_path/*` (matching `isAllowedMachoRpath`)
 # - `LC_CODE_SIGNATURE` load command is present and `codesign --verify --strict` passes (D1)
 _qs_pkg_verify_macho_common_hygiene() {
   local caller="$1" label="$2" bin="$3" self_id="$4" minos_op="$5" expected_minos="$6" allow_adhoc_sign="$7"
@@ -166,6 +166,11 @@ _qs_pkg_verify_macho_common_hygiene() {
   local bad_rpaths=0 rpath_val=""
   while IFS= read -r rpath_val; do
     [[ -z "$rpath_val" ]] && continue
+    if qs_pkg_has_dotdot_segment "$rpath_val"; then
+      echo "${caller}: forbidden LC_RPATH entry: ${rpath_val}" >&2
+      bad_rpaths=1
+      continue
+    fi
     case "$rpath_val" in
       @loader_path|@loader_path/*|@executable_path|@executable_path/*) ;;
       *)
