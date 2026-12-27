@@ -388,6 +388,13 @@ pub const Scheduler = struct {
         return budget -| used;
     }
 
+    /// The part of `prompt_tokens` that may come from the cache. Every prefix lookup of the scheduler uses it, so that
+    /// the bill counts the same pages that the admission attaches.
+    fn restorable(prompt_tokens: []const i32) []const i32 {
+        const len: u32 = @intCast(@min(prompt_tokens.len, std.math.maxInt(u32)));
+        return prompt_tokens[0..restore_point.maxRestoreTokens(len)];
+    }
+
     /// Compute the prompt-aware memory admission `Bill` (read-only, zero side effects).
     /// Credits ONLY provably reclaimable cache bytes (excluding both active pinned chains AND
     /// any unpinned prefix this prompt itself will restore and pin).
@@ -400,14 +407,14 @@ pub const Scheduler = struct {
     ) Bill {
         const total_tokens: u32 = @intCast(@min(prompt_tokens.len + @as(usize, max_new_tokens), std.math.maxInt(u32)));
         const total_pages = self.slot_pool.pagesForTokens(total_tokens);
-        const peek = if (skip_prefix_cache) radix_mod.PeekResult{} else self.radix_cache.peekPrefix(prompt_tokens);
+        const peek = if (skip_prefix_cache) radix_mod.PeekResult{} else self.radix_cache.peekPrefix(restorable(prompt_tokens));
         const new_pages = total_pages -| peek.matched_pages;
         const needed = (@as(u64, new_pages) *| self.cfg.bytes_per_page) +| transient_extra_bytes;
         const evictable = self.radix_cache.evictableBytes();
         const reclaimable = if (skip_prefix_cache)
             self.radix_cache.reclaimableBytes()
         else
-            self.radix_cache.reclaimableBytesFor(prompt_tokens);
+            self.radix_cache.reclaimableBytesFor(restorable(prompt_tokens));
         const chunk: u64 = if (self.slot_pool.decoding_count > 0)
             @min(self.cfg.max_prefill_chunk_tokens, self.cfg.interleave_prefill_chunk_tokens)
         else
@@ -663,7 +670,7 @@ pub const Scheduler = struct {
     fn uncachedTailFor(self: *const Scheduler, req: *const PendingRequest) u32 {
         const total: u32 = @intCast(req.prompt_tokens.len);
         if ((req.flags & SUBMIT_FLAG_SKIP_PREFIX_CACHE) != 0) return total;
-        const peek = self.radix_cache.peekPrefix(req.prompt_tokens);
+        const peek = self.radix_cache.peekPrefix(restorable(req.prompt_tokens));
         return total -| peek.matched_tokens;
     }
 
@@ -753,7 +760,7 @@ pub const Scheduler = struct {
                 }
 
                 // Also verify physical pages can cover the prompt's uncached pages after eviction.
-                const peek = if (skip_cache) radix_mod.PeekResult{} else self.radix_cache.peekPrefix(req.prompt_tokens);
+                const peek = if (skip_cache) radix_mod.PeekResult{} else self.radix_cache.peekPrefix(restorable(req.prompt_tokens));
                 const prompt_new_pages = self.slot_pool.pagesForTokens(@intCast(req.prompt_tokens.len)) -| peek.matched_pages;
                 const reclaim_pages: u32 = @intCast(@min(bill.reclaimable / self.cfg.bytes_per_page, std.math.maxInt(u32)));
                 if (self.slot_pool.freePageCount() +| reclaim_pages < prompt_new_pages) {
@@ -813,12 +820,13 @@ pub const Scheduler = struct {
             var matched_page_count: usize = 0;
 
             if (!skip_cache) {
-                const max_pages = req.prompt_tokens.len / self.cfg.page_size;
+                const restore_tokens = restorable(req.prompt_tokens);
+                const max_pages = restore_tokens.len / self.cfg.page_size;
                 if (max_pages > 0) {
                     const matched_buf = self.allocator.alloc(u32, max_pages) catch return Error.OutOfMemory;
                     matched_pages_owned = matched_buf;
 
-                    const m = self.radix_cache.matchPrefix(req.prompt_tokens, matched_buf);
+                    const m = self.radix_cache.matchPrefix(restore_tokens, matched_buf);
                     if (m.matched_pages > 0) {
                         prefix_pin = self.radix_cache.pinMatch(m) catch Handle.invalid;
                         if (prefix_pin.isValid()) {
@@ -895,8 +903,8 @@ pub const Scheduler = struct {
                 prefix_pin = Handle.invalid;
             }
 
-            // Step D: Record reservation, map request_id -> slot_handle, and transition 100%-cached
-            // prompts straight to `.decoding`.
+            // Step D: Record reservation and map request_id -> slot_handle. The slot stays `.prefilling`:
+            // at least the last prompt token still has to run (`restorable`).
             const s = self.slot_pool.get(slot_handle) catch unreachable;
             s.enqueued_step = req.enqueued_step;
             s.admitted_step = self.step_counter;
@@ -908,10 +916,6 @@ pub const Scheduler = struct {
                 self.teardownSlot(slot_handle, false) catch {};
                 return Error.OutOfMemory;
             };
-
-            if (matched_tokens >= s.prompt_len) {
-                self.slot_pool.transition(slot_handle, .decoding) catch {};
-            }
 
             // Free pending prompt copy and remove from pending list.
             self.allocator.free(req.prompt_tokens);

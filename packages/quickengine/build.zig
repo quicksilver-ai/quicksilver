@@ -31,6 +31,12 @@ pub fn build(b: *std.Build) void {
     });
     const qsyaml_mod = qsyaml_dep.module("qsyaml");
 
+    const quickcache_dep = b.dependency("quickcache", .{
+        .target = target,
+        .optimize = optimize,
+    });
+    const quickcache_mod = quickcache_dep.module("quickcache");
+
     const qe_mod = b.addModule("quickengine", .{
         .root_source_file = b.path("src/root.zig"),
         .target = target,
@@ -41,6 +47,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "plugin_boundary", .module = plugin_boundary_mod },
             .{ .name = "qslifecycle", .module = qslifecycle_mod },
             .{ .name = "qsyaml", .module = qsyaml_mod },
+            .{ .name = "quickcache", .module = quickcache_mod },
         },
     });
 
@@ -111,6 +118,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "plugin_boundary", .module = plugin_boundary_mod },
             .{ .name = "qslifecycle", .module = qslifecycle_mod },
             .{ .name = "qsyaml", .module = qsyaml_mod },
+            .{ .name = "quickcache", .module = quickcache_mod },
         },
     });
     const tsan_e2e_mod = b.createModule(.{

@@ -39,6 +39,12 @@ test "quickcache.restore_point: attention_only vs hybrid clamping and zero-handl
     try std.testing.expectEqual(@as(u64, 0), hyb_empty.recurrent_handle);
 }
 
+test "quickcache.restore_point: a restore leaves the last prompt token" {
+    try std.testing.expectEqual(@as(u32, 0), qc.maxRestoreTokens(0));
+    try std.testing.expectEqual(@as(u32, 0), qc.maxRestoreTokens(1));
+    try std.testing.expectEqual(@as(u32, 7), qc.maxRestoreTokens(8));
+}
+
 fn captureTurn(snap: *qc.TurnSnapshot, slot: u32, key: u64, prefix: []const u32) !u64 {
     const handle = try snap.beginCapture(slot, key, prefix);
     try snap.finishCapture(handle);

@@ -2548,6 +2548,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "plugin_boundary", .module = core.plugin_boundary },
             .{ .name = "qslifecycle", .module = qslifecycle_mod },
             .{ .name = "qsyaml", .module = core.qsyaml },
+            .{ .name = "quickcache", .module = core.quickcache },
         },
     });
     const qw_host_mod = b.createModule(quickweightsOptions(b, core_host, core_host.root, b.graph.host, optimize, null));
@@ -3608,6 +3609,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "plugin_boundary", .module = core_tsan.plugin_boundary },
             .{ .name = "qslifecycle", .module = core_tsan.qslifecycle },
             .{ .name = "qsyaml", .module = core.qsyaml },
+            .{ .name = "quickcache", .module = core_tsan.quickcache },
         },
     });
     const qe_tsan_test_mod = b.createModule(.{

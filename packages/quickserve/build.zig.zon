@@ -14,6 +14,7 @@
         .qsyaml = .{ .path = "../qsyaml" },
         .qsenv = .{ .path = "../qsenv" },
         .qslifecycle = .{ .path = "../qslifecycle" },
+        .quickcache = .{ .path = "../quickcache" },
         .quickdevice = .{ .path = "../quickdevice" },
         .quickpack = .{ .path = "../quickpack" },
         .quickterm = .{ .path = "../quickterm" },

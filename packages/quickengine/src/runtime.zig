@@ -15,6 +15,7 @@ const std = @import("std");
 const qsyaml = @import("qsyaml");
 const pb = @import("plugin_boundary");
 const lifecycle = @import("qslifecycle");
+const quickcache = @import("quickcache");
 const abi = @import("engine_abi.zig");
 const mv = @import("model_vtable.zig");
 const sampler = @import("sampler.zig");
@@ -1391,9 +1392,9 @@ pub const EngineRuntime = struct {
 
         const prompt_len: u32 = @intCast(req.prompt.len);
         var eff_cached = @min(cached, prompt_len);
-        // Ensure at least the last prompt token is evaluated so prefill produces next-token logits.
-        if (eff_cached == prompt_len and prompt_len > 0) {
-            eff_cached = prompt_len - 1;
+        const max_restore = quickcache.maxRestoreTokens(prompt_len);
+        if (eff_cached > max_restore) {
+            eff_cached = max_restore;
             const rw_v = abi.Verdict.accept(self.vtable.rewind_slot.?(self.model_handle, slot, eff_cached));
             if (!rw_v.isOk()) {
                 self.vtable.free_slot.?(self.model_handle, slot, 0, req.cache.key);
