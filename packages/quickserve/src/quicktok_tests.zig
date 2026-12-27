@@ -167,6 +167,7 @@ const CaptureEngineState = struct {
     io: std.Io,
     emit_tokens: []const u32,
     top_candidates: []const qe.Bias = &.{},
+    logprob: f32 = -0.25,
     mu: std.Io.Mutex = .init,
     last_prompt: ?[]u32 = null,
 
@@ -228,7 +229,7 @@ fn capSubmit(e: *anyopaque, id: u64, req: *const qe.Request, sink: qe.Sink) call
             var ev: qe.Event = .{ .kind = .tokens };
             ev.setTokens(&.{tid});
             if (want_lp) {
-                var lp: qe.Logprob = .{ .token = tid, .logprob = -0.25 };
+                var lp: qe.Logprob = .{ .token = tid, .logprob = st.logprob };
                 if (st.top_candidates.len > 0) {
                     lp.setTop(st.top_candidates);
                 }
@@ -719,8 +720,14 @@ const ThinkEngineState = struct {
     last_tool_gate_opener: ?[]u32 = null,
     last_tool_gate_think_end: u32 = qe.no_token,
     cancelled: std.atomic.Value(bool) = .init(false),
+    /// Wait before each batch. The tokens then come from a thread of their own, after `submit` returned.
+    batch_delay_ms: u32 = 0,
+    emitter: ?std.Thread = null,
+    /// The server answered a token batch with `.stop`. `cancelled` does not show this: every request ends with a cancel.
+    stopped: std.atomic.Value(bool) = .init(false),
 
     fn deinit(self: *ThinkEngineState) void {
+        if (self.emitter) |t| t.join();
         if (self.last_prompt) |p| self.gpa.free(p);
         if (self.last_tool_gate_opener) |op| self.gpa.free(op);
     }
@@ -772,11 +779,25 @@ fn thinkSubmit(e: *anyopaque, id: u64, req: *const qe.Request, sink: qe.Sink) ca
 
     const prompt_len: u32 = @intCast(prompt.len);
     const want_lp = req.logprobs > 0;
+    if (st.batch_delay_ms == 0) {
+        thinkEmit(st, id, sink, prompt_len, want_lp);
+        return qe.Verdict.ok;
+    }
+    if (st.emitter) |t| t.join();
+    st.emitter = std.Thread.spawn(.{}, thinkEmit, .{ st, id, sink, prompt_len, want_lp }) catch {
+        st.emitter = null;
+        return qe.Verdict.refuse(.failed, "no thread");
+    };
+    return qe.Verdict.ok;
+}
+
+fn thinkEmit(st: *ThinkEngineState, id: u64, sink: qe.Sink, prompt_len: u32, want_lp: bool) void {
     const pref: qe.Event = .{ .kind = .prefilled, .prompt_tokens = prompt_len };
     if (sink.event(sink.ctx, id, &pref) == .go) {
         var lp_buf: [32]qe.Logprob = undefined;
         for (st.emit_batches) |batch| {
             std.debug.assert(batch.len <= lp_buf.len);
+            if (st.batch_delay_ms > 0) st.io.sleep(std.Io.Duration.fromMilliseconds(st.batch_delay_ms), .awake) catch break;
             var ev: qe.Event = .{ .kind = .tokens };
             ev.setTokens(batch);
             if (want_lp) {
@@ -785,7 +806,10 @@ fn thinkSubmit(e: *anyopaque, id: u64, req: *const qe.Request, sink: qe.Sink) ca
                 }
                 ev.setLogprobs(lp_buf[0..batch.len]);
             }
-            if (sink.event(sink.ctx, id, &ev) == .stop) break;
+            if (sink.event(sink.ctx, id, &ev) == .stop) {
+                st.stopped.store(true, .release);
+                break;
+            }
         }
     }
     var fin: qe.Event = .{ .kind = .finished, .reason = st.finish_reason, .prompt_tokens = prompt_len };
@@ -793,7 +817,6 @@ fn thinkSubmit(e: *anyopaque, id: u64, req: *const qe.Request, sink: qe.Sink) ca
         fin.finish_details = qe.encodeStrTrunc(qe.MAX_FINISH_DETAILS_BYTES, d);
     }
     _ = sink.event(sink.ctx, id, &fin);
-    return qe.Verdict.ok;
 }
 
 const think_engine_table: qe.Engine = .{
@@ -1475,6 +1498,275 @@ test "quickserve+quicktok: model without think pair preserves delta.content empt
     try std.testing.expectEqualStrings("", sse.reasoning);
     try std.testing.expectEqualStrings("Hello😀", sse.content);
     try std.testing.expectEqual(@as(usize, 6), sse.logprob_count);
+}
+
+/// A server whose engine answers with `st.emit_tokens`.
+const CaptureServer = struct {
+    st: CaptureEngineState,
+    qt_tok: qt.Tokenizer,
+    qt_tpl: qt.Template,
+    host: qs.EngineHost,
+    tok: qs.Tokenizer,
+    chat_tpl: qs.ChatTemplate,
+    quiet_sink: qs.diag.LogSink,
+    srv: qs.HttpServer,
+    thread: std.Thread,
+
+    /// The test starts `thread` itself.
+    fn open(self: *CaptureServer, st: CaptureEngineState, tokenizer_json: []const u8) !void {
+        const gpa = st.gpa;
+        self.st = st;
+        self.qt_tok = try qt.Tokenizer.openJsonBytes(st.io, gpa, tokenizer_json);
+        errdefer self.qt_tok.deinit();
+        self.qt_tpl = try qt.Template.open(gpa, PLAIN_CHAT_TEMPLATE, null);
+        errdefer self.qt_tpl.deinit();
+        g_cap_state = &self.st;
+        errdefer g_cap_state = null;
+        self.host = try qs.EngineHost.open(gpa, &capture_engine_table, .{ .model_dir = "m", .served_model_name = "m" }, 1700000000, null);
+        errdefer self.host.close();
+        self.tok = qs.Tokenizer.initQuicktok(&self.qt_tok);
+        errdefer self.tok.deinit();
+        self.chat_tpl = qs.ChatTemplate.initQuicktok(&self.qt_tpl, null);
+        self.quiet_sink = qs.diag.LogSink.discard();
+        self.srv = try qs.HttpServer.bind(gpa, st.io, &self.host, &self.tok, .{
+            .host = "127.0.0.1",
+            .port = 0,
+            .chat_template = .{ .available = &self.chat_tpl },
+            .diag_sink = &self.quiet_sink,
+        });
+    }
+
+    fn stop(self: *CaptureServer) void {
+        self.srv.stop();
+        self.thread.join();
+        self.srv.deinit();
+        self.tok.deinit();
+        self.host.close();
+        g_cap_state = null;
+        self.st.deinit();
+        self.qt_tpl.deinit();
+        self.qt_tok.deinit();
+    }
+
+    fn ask(self: *CaptureServer, path: []const u8, body: []const u8) !HttpResp {
+        return postJson(self.st.gpa, self.st.io, self.srv.boundPort(), path, body);
+    }
+};
+
+/// The text and the tokens with a logprob entry, as `text|token,token`. Fails if a part of the answer is not JSON.
+/// The entry of a completion must also point at its own text.
+fn textAndEntriesAlloc(gpa: Allocator, body: []const u8) ![]u8 {
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(gpa);
+    var entries: std.ArrayList(u8) = .empty;
+    defer entries.deinit(gpa);
+    var lines = std.mem.splitScalar(u8, body, '\n');
+    while (lines.next()) |raw_line| {
+        const line = std.mem.trimEnd(u8, raw_line, "\r");
+        const event = std.mem.startsWith(u8, line, "data: ");
+        // A streamed body also has the sizes of its HTTP chunks.
+        if (!event and !std.mem.startsWith(u8, line, "{")) continue;
+        const payload = if (event) line["data: ".len..] else line;
+        if (std.mem.eql(u8, payload, "[DONE]")) continue;
+        const parsed = try qt.json.parseFromSlice(std.json.Value, gpa, payload, .{});
+        defer parsed.deinit();
+        const choice = parsed.value.object.get("choices").?.array.items[0].object;
+        const message = choice.get("delta") orelse choice.get("message");
+        const part = if (message) |m| m.object.get("content") orelse std.json.Value.null else choice.get("text").?;
+        if (part == .string) try text.appendSlice(gpa, part.string);
+        const lp = choice.get("logprobs").?;
+        if (lp != .object) continue;
+        if (lp.object.get("content")) |content| {
+            for (content.array.items) |e| try entries.print(gpa, "{s}{s}", .{ if (entries.items.len > 0) "," else "", e.object.get("token").?.string });
+        } else for (lp.object.get("tokens").?.array.items) |t| {
+            try entries.print(gpa, "{s}{s}", .{ if (entries.items.len > 0) "," else "", t.string });
+        }
+    }
+    return std.fmt.allocPrint(gpa, "{s}|{s}", .{ text.items, entries.items });
+}
+
+const ANSWER_PATHS = [_]struct { path: []const u8, input: []const u8, logprobs: []const u8 }{
+    .{ .path = "/v1/completions", .input = "\"prompt\":\"Hello\"", .logprobs = "\"logprobs\":2" },
+    .{ .path = "/v1/chat/completions", .input = "\"messages\":[{\"role\":\"user\",\"content\":\"Hello\"}]", .logprobs = "\"logprobs\":true,\"top_logprobs\":2" },
+};
+
+test "quickserve+quicktok (#1880): a logprob of -inf or NaN keeps the answer valid JSON" {
+    const gpa = std.testing.allocator;
+    const tops = [_]qe.Bias{ .{ .token = 15, .bias = -std.math.inf(f32) }, .{ .token = 20, .bias = std.math.nan(f32) } };
+    for ([_]struct { logprob: f32, want: []const u8, low: usize }{
+        .{ .logprob = -std.math.inf(f32), .want = "-9999", .low = 2 },
+        .{ .logprob = std.math.nan(f32), .want = "null", .low = 1 },
+    }) |c| for (ANSWER_PATHS) |p| for ([_]bool{ false, true }) |stream| {
+        errdefer std.debug.print("{s} stream={} logprob={d}\n", .{ p.path, stream, c.logprob });
+        var s: CaptureServer = undefined;
+        try s.open(.{ .gpa = gpa, .io = std.testing.io, .emit_tokens = &.{15}, .top_candidates = &tops, .logprob = c.logprob }, METASPACE_TOKENIZER_JSON);
+        s.thread = try std.Thread.spawn(.{}, qs.HttpServer.serve, .{&s.srv});
+        defer s.stop();
+        const req = try std.fmt.allocPrint(gpa, "{{\"model\":\"m\",{s},{s},\"stream\":{}}}", .{ p.input, p.logprobs, stream });
+        defer gpa.free(req);
+        var r = try s.ask(p.path, req);
+        defer r.deinit(gpa);
+        try std.testing.expectEqual(@as(u16, 200), r.status);
+        const got = try textAndEntriesAlloc(gpa, r.body);
+        defer gpa.free(got);
+        try std.testing.expect(std.mem.startsWith(u8, got, "Hello|"));
+        const chat = std.mem.endsWith(u8, p.path, "/chat/completions");
+        const own = try std.fmt.allocPrint(gpa, "{s}{s}", .{ if (chat) "\"logprob\":" else "\"token_logprobs\":[", c.want });
+        defer gpa.free(own);
+        try std.testing.expect(std.mem.indexOf(u8, r.body, own) != null);
+        // The first candidate is -inf in both cases, the second is NaN.
+        try std.testing.expectEqual(c.low, std.mem.count(u8, r.body, "-9999"));
+        try std.testing.expect(std.mem.indexOf(u8, r.body, if (chat) "world\",\"logprob\":null" else "world\":null") != null);
+    };
+}
+
+test "quickserve+quicktok (#1880): a logprob entry waits with its text and goes when a stop removes the text" {
+    const gpa = std.testing.allocator;
+    const cases = [_]struct { tokens: []const u32, stop: []const u8, want: []const u8 }{
+        // The stop is one token, or two, or the end of a token whose start stays.
+        .{ .tokens = &.{ 15, 5, 7 }, .stop = "w", .want = "Hellol|Hello,l" },
+        .{ .tokens = &.{ 15, 7, 6 }, .stop = "wo", .want = "Hello|Hello" },
+        .{ .tokens = &.{ 15, 20 }, .stop = "wor", .want = "Hello |Hello, world" },
+        // Held, then released again: nothing is lost and the order stays.
+        .{ .tokens = &.{ 15, 7, 4, 5 }, .stop = "wo", .want = "Hellowel|Hello,w,e,l" },
+        // Held until the end of the answer.
+        .{ .tokens = &.{ 15, 7 }, .stop = "wo", .want = "Hellow|Hello,w" },
+        // Four tokens make one character, and the stop is that character.
+        .{ .tokens = &.{ 15, 21, 22, 23, 24 }, .stop = "\u{1F600}", .want = "Hello|Hello" },
+        // A skipped special token removes no text, so it keeps its entry.
+        .{ .tokens = &.{ 1, 15, 7 }, .stop = "w", .want = "Hello|<s>,Hello" },
+    };
+    for (cases) |c| for (ANSWER_PATHS) |p| for ([_]bool{ false, true }) |stream| {
+        errdefer std.debug.print("{s} stream={} stop={s} want={s}\n", .{ p.path, stream, c.stop, c.want });
+        var s: CaptureServer = undefined;
+        try s.open(.{ .gpa = gpa, .io = std.testing.io, .emit_tokens = c.tokens }, METASPACE_TOKENIZER_JSON);
+        s.thread = try std.Thread.spawn(.{}, qs.HttpServer.serve, .{&s.srv});
+        defer s.stop();
+        const req = try std.fmt.allocPrint(gpa, "{{\"model\":\"m\",{s},{s},\"stream\":{},\"stop\":[\"{s}\"]}}", .{ p.input, p.logprobs, stream, c.stop });
+        defer gpa.free(req);
+        var r = try s.ask(p.path, req);
+        defer r.deinit(gpa);
+        try std.testing.expectEqual(@as(u16, 200), r.status);
+        const got = try textAndEntriesAlloc(gpa, r.body);
+        defer gpa.free(got);
+        // The tokenizer writes the word separator of `▁Hello` as a space in the entry.
+        const plain = try std.mem.replaceOwned(u8, gpa, got, "| Hello", "|Hello");
+        defer gpa.free(plain);
+        const plain2 = try std.mem.replaceOwned(u8, gpa, plain, ", Hello", ",Hello");
+        defer gpa.free(plain2);
+        try std.testing.expectEqualStrings(c.want, plain2);
+    };
+}
+
+test "quickserve+quicktok (#1880): the text offset of a held token is the place of its own text" {
+    const gpa = std.testing.allocator;
+    var s: CaptureServer = undefined;
+    try s.open(.{ .gpa = gpa, .io = std.testing.io, .emit_tokens = &.{ 15, 7, 4, 5 } }, METASPACE_TOKENIZER_JSON);
+    s.thread = try std.Thread.spawn(.{}, qs.HttpServer.serve, .{&s.srv});
+    defer s.stop();
+    var r = try s.ask("/v1/completions", "{\"model\":\"m\",\"prompt\":\"Hello\",\"logprobs\":1,\"stop\":[\"wo\"]}");
+    defer r.deinit(gpa);
+    try std.testing.expect(std.mem.indexOf(u8, r.body, "\"text_offset\":[0,5,6,7]") != null);
+}
+
+test "quickserve+quicktok (#1880): a stop after the reasoning keeps the entries of the reasoning" {
+    const gpa = std.testing.allocator;
+    for ([_]bool{ false, true }) |stream| {
+        errdefer std.debug.print("stream={}\n", .{stream});
+        // <think> plan </think> STOP
+        var s: CaptureServer = undefined;
+        try s.open(.{ .gpa = gpa, .io = std.testing.io, .emit_tokens = &.{ 3, 5, 4, 13 } }, THINK_TOKENIZER_JSON);
+        s.thread = try std.Thread.spawn(.{}, qs.HttpServer.serve, .{&s.srv});
+        defer s.stop();
+        const req = try std.fmt.allocPrint(gpa, "{{\"model\":\"m\",{s},\"logprobs\":true,\"stop\":[\"STOP\"],\"stream\":{}}}", .{ ANSWER_PATHS[1].input, stream });
+        defer gpa.free(req);
+        var r = try s.ask(ANSWER_PATHS[1].path, req);
+        defer r.deinit(gpa);
+        const got = try textAndEntriesAlloc(gpa, r.body);
+        defer gpa.free(got);
+        try std.testing.expectEqualStrings("|<think>,plan,</think>", got);
+    }
+}
+
+test "quickserve+quicktok (#1880): the role developer is the system turn, unless the template knows it" {
+    const gpa = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    const messages = "\"messages\":[{\"role\":\"developer\",\"content\":\"rules\"},{\"role\":\"user\",\"content\":\"hi\"}]";
+    const head = "{% for m in messages %}{% if m.role == 'system' %}S:{{ m.content }};";
+    const user = "{% elif m.role == 'user' %}U:{{ m.content }};";
+    for ([_]struct { tpl: []const u8, want: []const u8 }{
+        .{ .tpl = head ++ user ++ "{% endif %}{% endfor %}", .want = "S:rules;U:hi;" },
+        .{ .tpl = head ++ user ++ "{% else %}{{ raise_exception('unknown role') }}{% endif %}{% endfor %}", .want = "S:rules;U:hi;" },
+        .{ .tpl = head ++ "{% elif m.role == 'developer' %}D:{{ m.content }};" ++ user ++ "{% endif %}{% endfor %}", .want = "D:rules;U:hi;" },
+        .{ .tpl = head ++ "{% elif m.role == \"developer\" %}D:{{ m.content }};" ++ user ++ "{% endif %}{% endfor %}", .want = "D:rules;U:hi;" },
+    }) |c| {
+        errdefer std.debug.print("{s}\n", .{c.tpl});
+        var tpl = try qt.Template.open(gpa, c.tpl, null);
+        defer tpl.deinit();
+        const chat_tpl = qs.ChatTemplate.initQuicktok(&tpl, null);
+        const plain = try chat_tpl.renderSpansAlloc(aa, "{" ++ messages ++ "}", 0, false, .{});
+        try std.testing.expectEqualStrings(c.want, plain.bytes());
+        // The instruction for a forced tool joins the client's system prompt, also under its other name.
+        const rendered = try chat_tpl.renderSpansAlloc(aa, "{" ++ messages ++ ",\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"ping\"}}],\"tool_choice\":\"required\"}", 0, true, .{});
+        const forced = rendered.bytes();
+        try std.testing.expect(std.mem.startsWith(u8, forced, c.want[0.."S:rules".len]));
+        try std.testing.expect(std.mem.indexOf(u8, forced, "ping") != null);
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, forced, "rules"));
+        try std.testing.expectEqual(@as(usize, if (c.want[0] == 'S') 1 else 0), std.mem.count(u8, forced, "S:"));
+    }
+}
+
+test "quickserve+quicktok (#1880): a refusal names the field and the value the client sent" {
+    const gpa = std.testing.allocator;
+    for ([_]struct { path: []const u8, body: []const u8, param: []const u8, message: []const u8 }{
+        .{
+            .path = "/v1/completions",
+            .body = "{\"model\":\"m\",\"prompt\":\"Hello\",\"best_of\":0}",
+            .param = "best_of",
+            .message = "'best_of' must be an integer equal to 1",
+        },
+        .{
+            .path = "/v1/completions",
+            .body = "{\"model\":\"m\",\"prompt\":\"Hello\",\"best_of\":2}",
+            .param = "best_of",
+            .message = "best_of > 1 is not supported in v1",
+        },
+        .{
+            .path = "/v1/chat/completions",
+            .body = "{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"Hello\"}],\"max_completion_tokens\":5000}",
+            .param = "max_completion_tokens",
+            .message = "prompt_tokens + max_completion_tokens exceeds model context window",
+        },
+        .{
+            .path = "/v1/chat/completions",
+            .body = "{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"Hello\"}],\"max_tokens\":5000}",
+            .param = "max_tokens",
+            .message = "prompt_tokens + max_tokens exceeds model context window",
+        },
+        .{
+            .path = "/v1/chat/completions",
+            .body = "{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"Hello\"}],\"chat_template_kwargs\":{\"tools\":[]}}",
+            .param = "chat_template_kwargs",
+            .message = "'tools' is not allowed in 'chat_template_kwargs'; use the top-level field 'tools'",
+        },
+    }) |c| {
+        errdefer std.debug.print("{s}\n", .{c.body});
+        var s: CaptureServer = undefined;
+        try s.open(.{ .gpa = gpa, .io = std.testing.io, .emit_tokens = &.{15} }, METASPACE_TOKENIZER_JSON);
+        s.thread = try std.Thread.spawn(.{}, qs.HttpServer.serve, .{&s.srv});
+        defer s.stop();
+        var r = try s.ask(c.path, c.body);
+        defer r.deinit(gpa);
+        errdefer std.debug.print("{s}\n", .{r.body});
+        try std.testing.expectEqual(@as(u16, 400), r.status);
+        const parsed = try qt.json.parseFromSlice(std.json.Value, gpa, r.body, .{});
+        defer parsed.deinit();
+        const e = parsed.value.object.get("error").?.object;
+        try std.testing.expectEqualStrings(c.param, e.get("param").?.string);
+        try std.testing.expectEqualStrings(c.message, e.get("message").?.string);
+    }
 }
 
 test "quickserve+quicktok: non-assistant reasoning_content and reasoning are dropped on role-agnostic templates" {
@@ -2312,7 +2604,11 @@ const HistoryServer = struct {
 
     /// The test starts `thread` itself.
     fn open(self: *HistoryServer, gpa: Allocator, io: std.Io, template: []const u8, prefix_cache: bool) !void {
-        self.qt_tok = try qt.Tokenizer.openJsonBytes(io, gpa, TOOL_CALLS_TOKENIZER_JSON);
+        return self.openWith(gpa, io, template, prefix_cache, TOOL_CALLS_TOKENIZER_JSON, qs.openai.DEFAULT_SSE_KEEP_ALIVE_MS);
+    }
+
+    fn openWith(self: *HistoryServer, gpa: Allocator, io: std.Io, template: []const u8, prefix_cache: bool, tokenizer_json: []const u8, sse_keep_alive_ms: u32) !void {
+        self.qt_tok = try qt.Tokenizer.openJsonBytes(io, gpa, tokenizer_json);
         errdefer self.qt_tok.deinit();
         self.qt_tpl = try qt.Template.open(gpa, template, null);
         errdefer self.qt_tpl.deinit();
@@ -2331,6 +2627,7 @@ const HistoryServer = struct {
             .port = 0,
             .chat_template = .{ .available = &self.chat_tpl },
             .diag_sink = &self.quiet_sink,
+            .sse_keep_alive_ms = sse_keep_alive_ms,
         });
     }
 
@@ -2428,6 +2725,196 @@ test "quickserve+quicktok: history_len stays 0 when the template or the engine g
         defer gpa.free(seen.prompt);
         try std.testing.expect(seen.prompt.len > 0);
         try std.testing.expectEqual(@as(u32, 0), seen.history_len);
+    }
+}
+
+const ONE_TOOL = "\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"get\",\"parameters\":{\"type\":\"object\"}}}]";
+const TWO_CALLS = "</think><tool_call>{\"name\":\"get\",\"arguments\":{\"a\":1}}</tool_call><tool_call>{\"name\":\"get\",\"arguments\":{\"a\":2}}</tool_call>";
+
+test "quickserve+quicktok (#1796): a silent stream gets keep-alive comments, while a tool call is held and before the first token" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var s: HistoryServer = undefined;
+    try s.openWith(gpa, io, QWEN_XML_TOOL_TEMPLATE, false, TOOL_CALLS_TOKENIZER_JSON, 5);
+    s.thread = try std.Thread.spawn(.{}, qs.HttpServer.serve, .{&s.srv});
+    defer s.stop();
+    const ids = try s.qt_tok.encodeAlloc(gpa, TWO_CALLS, .{ .add_special_tokens = false, .encode_special_tokens = false });
+    defer gpa.free(ids);
+    const held = try singleTokenBatchesAlloc(gpa, ids);
+    defer gpa.free(held);
+
+    for ([_]struct { batches: []const []const u32, delay_ms: u32, path: []const u8, body: []const u8, first: []const u8 }{
+        // Tokens arrive all the time, but their text is held until the calls are complete.
+        .{ .batches = held, .delay_ms = 2, .path = "/v1/chat/completions", .body = "\"messages\":[{\"role\":\"user\",\"content\":\"x\"}]," ++ ONE_TOOL, .first = "\"tool_calls\":[" },
+        // No token for a long time.
+        .{ .batches = &.{&.{ 4, 48 }}, .delay_ms = 100, .path = "/v1/chat/completions", .body = "\"messages\":[{\"role\":\"user\",\"content\":\"x\"}]", .first = "\"content\":\"H\"" },
+        .{ .batches = &.{&.{ 4, 48 }}, .delay_ms = 100, .path = "/v1/completions", .body = "\"prompt\":\"x\"", .first = "\"text\":\"" },
+    }) |c| {
+        errdefer std.debug.print("{s} {s}\n", .{ c.path, c.body });
+        s.st.emit_batches = c.batches;
+        s.st.batch_delay_ms = c.delay_ms;
+        const req = try std.fmt.allocPrint(gpa, "{{\"model\":\"qwen4-test\",\"stream\":true,{s}}}", .{c.body});
+        defer gpa.free(req);
+        var r = try postJson(gpa, io, s.srv.boundPort(), c.path, req);
+        defer r.deinit(gpa);
+        try std.testing.expectEqual(@as(u16, 200), r.status);
+        const first = std.mem.indexOf(u8, r.body, c.first) orelse return error.TestUnexpectedResult;
+        try std.testing.expect(std.mem.count(u8, r.body[0..first], ": keep-alive\n\n") >= 2);
+        // Every line is an event, a comment or empty: no comment is inside an event.
+        var lines = std.mem.splitScalar(u8, r.body, '\n');
+        while (lines.next()) |l| try std.testing.expect(l.len == 0 or std.mem.startsWith(u8, l, "data: ") or std.mem.eql(u8, l, ": keep-alive"));
+        try std.testing.expect(std.mem.endsWith(u8, r.body, "data: [DONE]\n\n"));
+    }
+}
+
+/// Counts the request lines of the log.
+const FinishLog = struct {
+    lines: std.atomic.Value(u32) = .init(0),
+    disconnected: std.atomic.Value(u32) = .init(0),
+
+    fn write(ctx: ?*anyopaque, bytes: []const u8) void {
+        const self: *FinishLog = @ptrCast(@alignCast(ctx.?));
+        if (std.mem.indexOf(u8, bytes, "finish=disconnected") != null) _ = self.disconnected.fetchAdd(1, .acq_rel);
+        if (std.mem.indexOf(u8, bytes, "finish=") != null) _ = self.lines.fetchAdd(1, .acq_rel);
+    }
+};
+
+test "quickserve+quicktok (#1796): a client that leaves while it only gets keep-alive comments cancels the engine" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var log: FinishLog = .{};
+    var s: HistoryServer = undefined;
+    try s.openWith(gpa, io, QWEN_XML_TOOL_TEMPLATE, false, TOOL_CALLS_TOKENIZER_JSON, 5);
+    s.quiet_sink = .{ .write_ctx = &log, .write_fn = FinishLog.write };
+    s.thread = try std.Thread.spawn(.{}, qs.HttpServer.serve, .{&s.srv});
+    defer s.stop();
+    // A tool call that stays open for all its tokens.
+    const digits: [400]u8 = comptime @splat('1');
+    const ids = try s.qt_tok.encodeAlloc(gpa, "</think><tool_call>{\"name\":\"get\",\"arguments\":{\"a\":" ++ digits, .{ .add_special_tokens = false, .encode_special_tokens = false });
+    defer gpa.free(ids);
+    const held = try singleTokenBatchesAlloc(gpa, ids);
+    defer gpa.free(held);
+
+    const body = "{\"model\":\"qwen4-test\",\"stream\":true,\"messages\":[{\"role\":\"user\",\"content\":\"x\"}]," ++ ONE_TOOL ++ "}";
+    for ([_]struct { batches: []const []const u32, delay_ms: u32, comments: usize }{
+        // The only token comes long after the client left.
+        .{ .batches = &.{&.{48}}, .delay_ms = 300, .comments = 1 },
+        // Tokens arrive all the time. After eight comments the tool call is open.
+        .{ .batches = held, .delay_ms = 2, .comments = 8 },
+    }, 1..) |c, n| {
+        errdefer std.debug.print("case {d}\n", .{n});
+        s.st.emit_batches = c.batches;
+        s.st.batch_delay_ms = c.delay_ms;
+        s.st.stopped.store(false, .release);
+
+        const addr = std.Io.net.IpAddress{ .ip4 = .loopback(s.srv.boundPort()) };
+        const client = try addr.connect(io, .{ .mode = .stream });
+        {
+            defer client.close(io);
+            var wbuf: [1024]u8 = undefined;
+            var sw = client.writer(io, &wbuf);
+            try sw.interface.print("POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: {d}\r\n\r\n{s}", .{ body.len, body });
+            try sw.interface.flush();
+            var rbuf: [1024]u8 = undefined;
+            var sr = client.reader(io, &rbuf);
+            var seen: std.ArrayList(u8) = .empty;
+            defer seen.deinit(gpa);
+            while (std.mem.count(u8, seen.items, ": keep-alive\n\n") < c.comments) {
+                const avail = try sr.interface.peekGreedy(1);
+                try seen.appendSlice(gpa, avail);
+                sr.interface.toss(avail.len);
+            }
+            // No token text went out before the client left.
+            try std.testing.expect(std.mem.indexOf(u8, seen.items, "tool_calls") == null);
+        }
+
+        const deadline = std.Io.Clock.awake.now(io).toMilliseconds() + 10_000;
+        while (log.lines.load(.acquire) < n) {
+            if (std.Io.Clock.awake.now(io).toMilliseconds() >= deadline) return error.TestUnexpectedResult;
+            io.sleep(std.Io.Duration.fromMilliseconds(5), .awake) catch {};
+        }
+        try std.testing.expect(s.st.stopped.load(.acquire));
+        try std.testing.expectEqual(@as(u32, @intCast(n)), log.disconnected.load(.acquire));
+        s.srv.waitConnectionsDrained();
+    }
+}
+
+test "quickserve+quicktok (#1796): tool call ids do not repeat after a restart" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    defer {
+        var it = seen.keyIterator();
+        while (it.next()) |k| gpa.free(k.*);
+        seen.deinit(gpa);
+    }
+    for (0..2) |_| {
+        var s: HistoryServer = undefined;
+        try s.open(gpa, io, QWEN_XML_TOOL_TEMPLATE, false);
+        s.thread = try std.Thread.spawn(.{}, qs.HttpServer.serve, .{&s.srv});
+        defer s.stop();
+        const ids = try s.qt_tok.encodeAlloc(gpa, TWO_CALLS, .{ .add_special_tokens = false, .encode_special_tokens = false });
+        defer gpa.free(ids);
+        const batches = try singleTokenBatchesAlloc(gpa, ids);
+        defer gpa.free(batches);
+        s.st.emit_batches = batches;
+        for ([_][]const u8{ "false", "true" }) |stream| {
+            const req = try std.fmt.allocPrint(gpa, "{{\"model\":\"qwen4-test\",\"stream\":{s},\"messages\":[{{\"role\":\"user\",\"content\":\"x\"}}],{s}}}", .{ stream, ONE_TOOL });
+            defer gpa.free(req);
+            var r = try postJson(gpa, io, s.srv.boundPort(), "/v1/chat/completions", req);
+            defer r.deinit(gpa);
+            var parts = std.mem.splitSequence(u8, r.body, "\"id\":\"call_");
+            _ = parts.next();
+            while (parts.next()) |p| {
+                const id = try gpa.dupe(u8, p[0 .. std.mem.indexOfScalar(u8, p, '"') orelse return error.TestUnexpectedResult]);
+                errdefer gpa.free(id);
+                const got = try seen.getOrPut(gpa, id);
+                try std.testing.expect(!got.found_existing);
+            }
+        }
+    }
+    // Two servers, two requests each, two calls each.
+    try std.testing.expectEqual(@as(u32, 8), seen.count());
+}
+
+test "quickserve+quicktok (#1796): streaming keeps the logprobs of tokens whose text goes out as a tool call or cleaned" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    for ([_]struct { template: []const u8, tokenizer: []const u8, reply: []const u8, calls: usize, content: []const u8 }{
+        .{ .template = QWEN_XML_TOOL_TEMPLATE, .tokenizer = TOOL_CALLS_TOKENIZER_JSON, .reply = TWO_CALLS, .calls = 2, .content = "" },
+        .{
+            .template = MUSE_ATEM_TOOL_TEMPLATE,
+            .tokenizer = MULTI_DIALECT_SPECIAL_TOKENIZER_JSON,
+            .reply = " to=self<|message|>Plan.<|eom|><|start|>assistant to=user<|message|>No call.<|eot|>",
+            .calls = 0,
+            .content = "No call.",
+        },
+    }) |c| {
+        errdefer std.debug.print("reply {s}\n", .{c.reply});
+        var s: HistoryServer = undefined;
+        try s.openWith(gpa, io, c.template, false, c.tokenizer, qs.openai.DEFAULT_SSE_KEEP_ALIVE_MS);
+        s.thread = try std.Thread.spawn(.{}, qs.HttpServer.serve, .{&s.srv});
+        defer s.stop();
+        const ids = try s.qt_tok.encodeAlloc(gpa, c.reply, .{ .add_special_tokens = false, .encode_special_tokens = false });
+        defer gpa.free(ids);
+        const batches = try singleTokenBatchesAlloc(gpa, ids);
+        defer gpa.free(batches);
+        s.st.emit_batches = batches;
+        const body = "\"model\":\"qwen4-test\",\"logprobs\":true,\"messages\":[{\"role\":\"user\",\"content\":\"x\"}]," ++ ONE_TOOL;
+        var r_ns = try postJson(gpa, io, s.srv.boundPort(), "/v1/chat/completions", "{" ++ body ++ "}");
+        defer r_ns.deinit(gpa);
+        const parsed = try qt.json.parseFromSlice(std.json.Value, gpa, r_ns.body, .{});
+        defer parsed.deinit();
+        const want = parsed.value.object.get("choices").?.array.items[0].object.get("logprobs").?.object.get("content").?.array.items.len;
+        try std.testing.expectEqual(ids.len, want);
+
+        var r_s = try postJson(gpa, io, s.srv.boundPort(), "/v1/chat/completions", "{\"stream\":true," ++ body ++ "}");
+        defer r_s.deinit(gpa);
+        var sse = try collectToolChatSse(gpa, r_s.body);
+        defer sse.deinit(gpa);
+        try std.testing.expectEqual(want, sse.logprob_count);
+        try std.testing.expectEqual(c.calls, sse.tool_call_chunks);
+        try std.testing.expectEqualStrings(c.content, sse.content);
     }
 }
 
@@ -2852,6 +3339,8 @@ test "quickserve+quicktok (#1796): a cut tool call goes out as text, a finished 
         reason: qe.Reason = .stop,
         /// The request's stop string; empty: none.
         stop: []const u8 = "",
+        /// Sends `tool_choice: "required"`.
+        required: bool = false,
         calls: usize,
         finish: []const u8,
         /// Text of a cut call that must be in the content.
@@ -2866,7 +3355,10 @@ test "quickserve+quicktok (#1796): a cut tool call goes out as text, a finished 
         .{ .name = "the model ends after a complete parameter", .reply = xml_open, .calls = 1, .finish = "tool_calls" },
         .{ .name = "a stop string after a complete parameter", .reply = xml_open ++ "</function>\n</tool_call>", .stop = "</function>", .calls = 0, .finish = "stop", .content = "<parameter=city>Paris" },
         .{ .name = "max_tokens after a complete parameter", .reply = xml_open, .reason = .length, .calls = 0, .finish = "length", .content = "<parameter=city>Paris" },
-        .{ .name = "cancelled after a complete parameter", .reply = xml_open, .reason = .cancelled, .calls = 0, .finish = "cancelled" },
+        .{ .name = "cancelled after a complete parameter", .reply = xml_open, .reason = .cancelled, .calls = 0, .finish = "cancelled", .content = "<parameter=city>Paris" },
+        .{ .name = "cancelled after a whole call", .reply = paris, .reason = .cancelled, .calls = 1, .finish = "cancelled" },
+        .{ .name = "cancelled in the second call", .reply = paris ++ "\n<tool_call>{\"name\":\"get_weather\",\"arguments\":{\"city\":\"Tok", .reason = .cancelled, .calls = 1, .finish = "cancelled", .content = "\"city\":\"Tok" },
+        .{ .name = "cancelled before the required call is whole", .reply = xml_open, .reason = .cancelled, .required = true, .calls = 0, .finish = "cancelled", .content = "<parameter=city>Paris" },
     };
 
     var bad: usize = 0;
@@ -2883,8 +3375,8 @@ test "quickserve+quicktok (#1796): a cut tool call goes out as text, a finished 
         for ([_]bool{ false, true }) |stream| {
             const body = try std.fmt.allocPrint(
                 gpa,
-                "{{\"model\":\"qwen4-test\",\"stream\":{},\"stop\":[{s}{s}{s}],\"messages\":[{{\"role\":\"user\",\"content\":\"weather\"}}],\"tools\":[{{\"type\":\"function\",\"function\":{{\"name\":\"get_weather\",\"parameters\":{{\"type\":\"object\",\"properties\":{{\"city\":{{\"type\":\"string\"}}}}}}}}}}]}}",
-                .{ stream, if (row.stop.len > 0) "\"" else "", row.stop, if (row.stop.len > 0) "\"" else "" },
+                "{{\"model\":\"qwen4-test\",\"stream\":{},\"tool_choice\":\"{s}\",\"stop\":[{s}{s}{s}],\"messages\":[{{\"role\":\"user\",\"content\":\"weather\"}}],\"tools\":[{{\"type\":\"function\",\"function\":{{\"name\":\"get_weather\",\"parameters\":{{\"type\":\"object\",\"properties\":{{\"city\":{{\"type\":\"string\"}}}}}}}}}}]}}",
+                .{ stream, if (row.required) "required" else "auto", if (row.stop.len > 0) "\"" else "", row.stop, if (row.stop.len > 0) "\"" else "" },
             );
             defer gpa.free(body);
             var r = try postJson(gpa, io, port, "/v1/chat/completions", body);

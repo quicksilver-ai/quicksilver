@@ -369,7 +369,7 @@ qpk config set publish.sign true
 
 `qpk` signs only when `publish.sign` is `true`. A release key alone does not sign.
 
-These commands write your global config, `~/.config/qpk/config.yaml`. If `XDG_CONFIG_HOME` is an absolute path, the file is `$XDG_CONFIG_HOME/qpk/config.yaml`. To set a value for one Git repository only, add `--local`. `qpk` then writes `qpk-config.yaml` inside the `.git` folder of the repository, so Git never commits it. A local value replaces the global value. `qpk config list` shows each value and its source, for example `publish.sign=true (local)` or `(global)`.
+These commands write your global config, `~/.config/qpk/config.yaml`. If `XDG_CONFIG_HOME` is an absolute path, the file is `$XDG_CONFIG_HOME/qpk/config.yaml`. To set a value for one Git repository only, add `--local`. `qpk` then writes `qpk-config.yaml` inside the `.git` folder of the repository, so Git never commits it. All worktrees of one clone share this file. A local value replaces the global value. `qpk config list` shows each value and its source, for example `publish.sign=true (local)` or `(global)`.
 
 #### Give users your fingerprint
 
@@ -447,7 +447,7 @@ When you sign with a new key, users who trust only your old key cannot install t
 1. Make the new key, and keep a backup of its private key.
 2. Publish the new fingerprint and the full `.pub` line on your other channel.
 3. Ask users to add the new key with `qpk trust add` and to keep the old key. With the old key, they can still install your older releases.
-4. Tell CI users that `--trust-publisher` accepts only one exact fingerprint. They change its value in the same commit that moves their lock to a version signed with the new key. Or they use `qpk trust add` for both keys during the change.
+4. Tell CI users to pass `--trust-publisher` twice during the change, once with the old and once with the new fingerprint. Or they use `qpk trust add` for both keys.
 5. Wait until your users have added the new key.
 6. Set `publish.signing_key` to the new key. In Case B, run `ssh-add` for the new key first.
 7. If the release key is also your Git signing key, change `user.signingkey`. Add the new `.pub` file on GitHub as a Signing Key.

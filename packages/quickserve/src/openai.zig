@@ -208,6 +208,11 @@ pub fn parseJsonObject(arena: Allocator, body: []const u8) ParseRootResult {
             .message = "JSON request body exceeds maximum nesting depth (128)",
             .err_type = "invalid_request_error",
         } },
+        error.OutOfMemory => return .{ .err = .{
+            .status = .internal_server_error,
+            .message = "out of memory parsing request",
+            .err_type = "server_error",
+        } },
         else => return .{ .err = .{
             .status = .bad_request,
             .message = "malformed JSON request body",
@@ -788,10 +793,14 @@ pub const ResolveMaxTokensResult = union(enum) {
     err: ErrorResponse,
 };
 
+/// The field in which the client sent its token limit.
+pub const MaxTokensField = enum { max_tokens, max_completion_tokens };
+
 pub fn resolveMaxTokens(
     ctx_win: u32,
     prompt_len: u32,
     requested: ?u32,
+    field: MaxTokensField,
     prompt_param: []const u8,
 ) ResolveMaxTokensResult {
     if (ctx_win > 0) {
@@ -809,9 +818,11 @@ pub fn resolveMaxTokens(
             if (mt > remaining) {
                 return .{ .err = .{
                     .status = .bad_request,
-                    .message = "prompt_tokens + max_tokens exceeds model context window",
+                    .message = switch (field) {
+                        inline else => |f| "prompt_tokens + " ++ @tagName(f) ++ " exceeds model context window",
+                    },
                     .err_type = "invalid_request_error",
-                    .param = "max_tokens",
+                    .param = @tagName(field),
                     .code = "context_length_exceeded",
                 } };
             }
@@ -823,9 +834,11 @@ pub fn resolveMaxTokens(
     if (mt > MAX_UNBOUNDED_TOKENS) {
         return .{ .err = .{
             .status = .bad_request,
-            .message = "'max_tokens' exceeds server maximum when context window is unreported",
+            .message = switch (field) {
+                inline else => |f| "'" ++ @tagName(f) ++ "' exceeds server maximum when context window is unreported",
+            },
             .err_type = "invalid_request_error",
-            .param = "max_tokens",
+            .param = @tagName(field),
             .code = "context_length_exceeded",
         } };
     }
@@ -943,7 +956,7 @@ pub fn parseCompletionRequest(
             } };
             if (bo != 1) return .{ .err = .{
                 .status = .bad_request,
-                .message = "best_of > 1 is not supported in v1",
+                .message = if (bo == 0) "'best_of' must be an integer equal to 1" else "best_of > 1 is not supported in v1",
                 .err_type = "invalid_request_error",
                 .param = "best_of",
             } };
@@ -1054,7 +1067,11 @@ pub const DiagContext = struct {
     clock: diag.Clock = diag.Clock.monotonic(),
     footprint: diag.FootprintReader = diag.FootprintReader.system(),
     sink: ?*diag.LogSink = null,
+    sse_keep_alive_ms: u32 = DEFAULT_SSE_KEEP_ALIVE_MS,
 };
+
+/// Longest silence of an SSE stream. Proxies close a silent connection, nginx after 60 s by default.
+pub const DEFAULT_SSE_KEEP_ALIVE_MS: u32 = 15_000;
 
 fn finishKindFromTerminal(term: stream_bridge.TerminalState, stopped_by_seq: bool) diag.FinishKind {
     if (term.overflowed and !stopped_by_seq) return .overflow;
@@ -1359,6 +1376,38 @@ pub const CollectResult = union(enum) {
     disconnected,
 };
 
+/// The logprob entries of tokens whose text a stop sequence can still remove (#1880). An entry leaves with the first
+/// byte of its text. If a stop removes the text, the entry is dropped.
+const HeldLogprobs = struct {
+    const Entry = struct {
+        snap: stream_bridge.LogprobSnapshot,
+        /// Where the text of the token starts.
+        offset: usize,
+    };
+
+    entries: std.ArrayList(Entry) = .empty,
+    released: usize = 0,
+
+    /// `offset` counts the text sent so far and the text still held.
+    fn push(self: *HeldLogprobs, arena: Allocator, snap: stream_bridge.LogprobSnapshot, offset: usize) Allocator.Error!void {
+        if (self.released == self.entries.items.len) {
+            self.entries.clearRetainingCapacity();
+            self.released = 0;
+        }
+        try self.entries.append(arena, .{ .snap = snap, .offset = offset });
+    }
+
+    /// The entries that leave now, valid until the next `push`. `sent` is the length of the text including this step.
+    /// With `removable`, only tokens leave of which text was sent.
+    fn release(self: *HeldLogprobs, sent: usize, removable: bool) []const Entry {
+        const waiting = self.entries.items[self.released..];
+        var n: usize = 0;
+        while (n < waiting.len and (!removable or waiting[n].offset < sent)) n += 1;
+        self.released += n;
+        return waiting[0..n];
+    }
+};
+
 /// Single-owner non-streaming drain loop: decodes tokens via `reasoning_mod.ChatReasoningSplitter`
 /// (stateful `DecodeStream`, optional `<think>`/`</think>` token-ID split, UTF-8 framing, and
 /// stop-sequence matching with engine cancel+drain), and fails closed on ring overflow, decode
@@ -1411,6 +1460,7 @@ pub fn collectNonStreamingWithPassthrough(
 
     var lp_snaps: std.ArrayList(stream_bridge.LogprobSnapshot) = .empty;
     var lp_offsets: std.ArrayList(usize) = .empty;
+    var held: HeldLogprobs = .{};
     var completion_tokens: u32 = 0;
     var stopped_by_seq = false;
     var decode_failed = false;
@@ -1422,8 +1472,7 @@ pub fn collectNonStreamingWithPassthrough(
                 gen.recordToken();
                 completion_tokens += 1;
                 if (tok_ev.logprob) |lp| {
-                    lp_offsets.append(arena, out_text.items.len) catch return .{ .err = oom_err };
-                    lp_snaps.append(arena, lp) catch return .{ .err = oom_err };
+                    held.push(arena, lp, out_text.items.len + splitter.heldContentLen()) catch return .{ .err = oom_err };
                 }
                 const delta = splitter.stepToken(tok_ev.ev.token_id) catch |err| switch (err) {
                     error.OutOfMemory => return .{ .err = oom_err },
@@ -1438,6 +1487,10 @@ pub fn collectNonStreamingWithPassthrough(
                 }
                 if (delta.content.len > 0) {
                     out_text.appendSlice(arena, delta.content) catch return .{ .err = oom_err };
+                }
+                for (held.release(out_text.items.len, delta.stop_matched or splitter.stopCanRemoveText())) |e| {
+                    lp_snaps.append(arena, e.snap) catch return .{ .err = oom_err };
+                    lp_offsets.append(arena, e.offset) catch return .{ .err = oom_err };
                 }
                 if (delta.stop_matched) {
                     stopped_by_seq = true;
@@ -1500,6 +1553,10 @@ pub fn collectNonStreamingWithPassthrough(
         }
         if (tail.content.len > 0) {
             out_text.appendSlice(arena, tail.content) catch return .{ .err = oom_err };
+        }
+        for (held.release(out_text.items.len, tail.stop_matched)) |e| {
+            lp_snaps.append(arena, e.snap) catch return .{ .err = oom_err };
+            lp_offsets.append(arena, e.offset) catch return .{ .err = oom_err };
         }
         if (tail.stop_matched) stopped_by_seq = true;
     }
@@ -1577,8 +1634,8 @@ pub const DrainOutcome = union(enum) {
 ///   running at most once, and is the sole writer of `gen.finish` on the SSE path.
 /// - `deinit()` fails closed (`finish(.{ .failed = .{ .diag_kind = .failed } })`) if a caller
 ///   returns early without calling `finish()`, and uses zero heap allocation on the error path.
-/// - Strictly single-threaded (handler thread only; `writeEvent()` also serves as the seam for
-///   future handler-thread keep-alive comments).
+/// - Writes a comment line when the stream was silent for `sse_keep_alive_ms` (#1796).
+/// - Strictly single-threaded (handler thread only).
 pub const SseStream = struct {
     req: *std.http.Server.Request,
     gen: *ActiveGeneration,
@@ -1591,6 +1648,7 @@ pub const SseStream = struct {
     model: []const u8,
     include_usage: bool,
     ended: bool = false,
+    last_write_ns: i128,
 
     pub const FrameCtx = struct {
         writer: *std.Io.Writer,
@@ -1633,7 +1691,17 @@ pub const SseStream = struct {
             .created = created,
             .model = model,
             .include_usage = include_usage,
+            .last_write_ns = std.Io.Clock.awake.now(gen.io).nanoseconds,
         };
+    }
+
+    fn keepAliveDeadline(self: *const SseStream) i128 {
+        return self.last_write_ns + @as(i128, self.gen.diag_ctx.sse_keep_alive_ms) * std.time.ns_per_ms;
+    }
+
+    fn keepAliveIfDue(self: *SseStream) error{WriteFailed}!void {
+        if (std.Io.Clock.awake.now(self.gen.io).nanoseconds < self.keepAliveDeadline()) return;
+        try self.writeEvent(": keep-alive\n\n");
     }
 
     pub fn beginFrame(self: *SseStream) FrameCtx {
@@ -1656,6 +1724,7 @@ pub const SseStream = struct {
         self.bw.writer.writeAll(frame) catch return error.WriteFailed;
         self.bw.writer.flush() catch return error.WriteFailed;
         self.bw.flush() catch return error.WriteFailed;
+        self.last_write_ns = std.Io.Clock.awake.now(self.gen.io).nanoseconds;
     }
 
     /// Flush the completed event currently buffered in `frame_buf` and reset both reusable buffers.
@@ -1797,6 +1866,7 @@ pub const SseStream = struct {
 /// Single-owner SSE streaming drain loop driven by the same `ChatReasoningSplitter` as
 /// `collectNonStreaming`. Never writes `gen.finish`; returns a typed `DrainOutcome` carrying
 /// `TerminalState` so `SseStream.finish()` is the sole writer of `gen.finish` (#1826).
+/// `stream` gets the keep-alive comments; null if there is no HTTP stream.
 pub fn drainStream(
     arena: Allocator,
     gen: *ActiveGeneration,
@@ -1804,9 +1874,21 @@ pub fn drainStream(
     stops: []const []const u8,
     initial_emitted_bytes: usize,
     think_split: ?reasoning_mod.ThinkSplitConfig,
+    stream: ?*SseStream,
     emitter: anytype,
 ) DrainOutcome {
-    return drainStreamWithPassthrough(arena, gen, tok, stops, initial_emitted_bytes, think_split, &.{}, emitter);
+    return drainStreamWithPassthrough(arena, gen, tok, stops, initial_emitted_bytes, think_split, &.{}, stream, emitter);
+}
+
+/// Sends the text of one step with the entries that leave with it: the first one with the text, the others in chunks of
+/// their own, because a chunk takes one entry.
+fn emitWithLogprobs(emitter: anytype, delta: reasoning_mod.SplitDelta, entries: []const HeldLogprobs.Entry, sent_before: usize) !void {
+    if (entries.len == 0) {
+        if (delta.reasoning.len > 0 or delta.content.len > 0) try emitter.emitDelta(delta.reasoning, delta.content, null, sent_before);
+        return;
+    }
+    try emitter.emitDelta(delta.reasoning, delta.content, entries[0].snap, entries[0].offset);
+    for (entries[1..]) |e| try emitter.emitDelta("", "", e.snap, e.offset);
 }
 
 pub fn drainStreamWithPassthrough(
@@ -1817,6 +1899,7 @@ pub fn drainStreamWithPassthrough(
     initial_emitted_bytes: usize,
     think_split: ?reasoning_mod.ThinkSplitConfig,
     passthrough_tokens: []const reasoning_mod.PassthroughToken,
+    stream: ?*SseStream,
     emitter: anytype,
 ) DrainOutcome {
     var splitter = reasoning_mod.ChatReasoningSplitter.initWithPassthrough(arena, tok, stops, think_split, passthrough_tokens) catch {
@@ -1825,28 +1908,35 @@ pub fn drainStreamWithPassthrough(
     defer splitter.deinit();
 
     var emitted_bytes = initial_emitted_bytes;
+    var held: HeldLogprobs = .{};
     var completion_tokens: u32 = 0;
     var stopped_by_seq = false;
     var terminal: stream_bridge.TerminalState = .{};
 
     while (true) {
-        switch (gen.bridge.next()) {
+        // Checked on every turn: tokens can arrive for minutes while the emitter holds their text.
+        if (stream) |s| s.keepAliveIfDue() catch return .{ .disconnected = gen.cancelAndDrain() };
+        const popped = gen.bridge.nextUntil(if (stream) |s| s.keepAliveDeadline() else null) orelse continue;
+        switch (popped) {
             .token => |tok_ev| {
                 gen.recordToken();
                 completion_tokens += 1;
+                if (tok_ev.logprob) |lp| held.push(arena, lp, emitted_bytes + splitter.heldContentLen()) catch {
+                    return .{ .server_error = gen.cancelAndDrain() };
+                };
                 const delta = splitter.stepToken(tok_ev.ev.token_id) catch {
                     return .{ .server_error = gen.cancelAndDrain() };
                 };
-                if (delta.reasoning.len > 0 or delta.content.len > 0 or tok_ev.logprob != null) {
-                    emitter.emitDelta(delta.reasoning, delta.content, tok_ev.logprob, emitted_bytes) catch |err| {
-                        const term = gen.cancelAndDrain();
-                        return if (err == error.WriteFailed)
-                            .{ .disconnected = term }
-                        else
-                            .{ .server_error = term };
-                    };
-                    emitted_bytes += delta.content.len;
-                }
+                const sent_before = emitted_bytes;
+                emitted_bytes += delta.content.len;
+                const entries = held.release(emitted_bytes, delta.stop_matched or splitter.stopCanRemoveText());
+                emitWithLogprobs(emitter, delta, entries, sent_before) catch |err| {
+                    const term = gen.cancelAndDrain();
+                    return if (err == error.WriteFailed)
+                        .{ .disconnected = term }
+                    else
+                        .{ .server_error = term };
+                };
                 if (delta.stop_matched) {
                     stopped_by_seq = true;
                     terminal = gen.cancelAndDrain();
@@ -1867,15 +1957,14 @@ pub fn drainStreamWithPassthrough(
         const tail = splitter.finish() catch {
             return .{ .server_error = terminal };
         };
-        if (tail.reasoning.len > 0 or tail.content.len > 0) {
-            emitter.emitDelta(tail.reasoning, tail.content, null, emitted_bytes) catch |err| {
-                return if (err == error.WriteFailed)
-                    .{ .disconnected = terminal }
-                else
-                    .{ .server_error = terminal };
-            };
-            emitted_bytes += tail.content.len;
-        }
+        const sent_before = emitted_bytes;
+        emitted_bytes += tail.content.len;
+        emitWithLogprobs(emitter, tail, held.release(emitted_bytes, tail.stop_matched), sent_before) catch |err| {
+            return if (err == error.WriteFailed)
+                .{ .disconnected = terminal }
+            else
+                .{ .server_error = terminal };
+        };
         if (tail.stop_matched) stopped_by_seq = true;
     }
 
@@ -2021,6 +2110,14 @@ pub fn handleTokenize(
 
 // ── POST /v1/completions Formatting & Handler ───────────────────────────────
 
+/// Writes one log probability for every endpoint. JSON has no NaN and no infinity, so NaN is `null` and -inf is -9999,
+/// as in mlx-serve (#1880).
+pub fn writeLogprob(w: *std.Io.Writer, logprob: f32) std.Io.Writer.Error!void {
+    if (std.math.isNegativeInf(logprob)) return w.writeAll("-9999");
+    if (!std.math.isFinite(logprob)) return w.writeAll("null");
+    try w.print("{d}", .{logprob});
+}
+
 fn writeCompletionLogprobsJson(
     arena: Allocator,
     w: *std.Io.Writer,
@@ -2062,7 +2159,7 @@ fn writeCompletionLogprobsJson(
     }
     for (snaps) |s| {
         if (idx > 0) try w.writeByte(',');
-        try w.print("{d}", .{s.logprob});
+        try writeLogprob(w, s.logprob);
         idx += 1;
     }
     try w.writeAll("],\"top_logprobs\":[");
@@ -2080,7 +2177,8 @@ fn writeCompletionLogprobsJson(
             const piece = try tok.tokenBytesAlloc(arena, s.top[j].token);
             const token_str = try tokenizer.formatLogprobTokenAlloc(arena, piece);
             try std.json.Stringify.encodeJsonString(token_str, .{}, w);
-            try w.print(":{d}", .{s.top[j].logprob});
+            try w.writeByte(':');
+            try writeLogprob(w, s.top[j].logprob);
         }
         try w.writeByte('}');
         idx += 1;
@@ -2296,7 +2394,7 @@ pub fn handleCompletions(
         return;
     };
 
-    const max_tokens = switch (resolveMaxTokens(host.info.context_window, prompt_len_u32, comp_req.max_tokens, "prompt")) {
+    const max_tokens = switch (resolveMaxTokens(host.info.context_window, prompt_len_u32, comp_req.max_tokens, .max_tokens, "prompt")) {
         .ok => |mt| mt,
         .err => |e| {
             respondError(req, arena, e);
@@ -2390,7 +2488,7 @@ pub fn handleCompletions(
             .stream = &stream,
             .tok = tok,
         };
-        switch (drainStream(arena, &gen, tok, comp_req.sampling.stops, initial_emitted, null, emitter)) {
+        switch (drainStream(arena, &gen, tok, comp_req.sampling.stops, initial_emitted, null, &stream, emitter)) {
             .ok => |res| {
                 if (std.mem.eql(u8, res.summary.finish_reason, "error")) {
                     stream.finish(.{ .failed = .{

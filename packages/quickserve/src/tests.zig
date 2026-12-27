@@ -2404,7 +2404,7 @@ test "stop: collectNonStreaming and drainStream cancel and drain engine before A
         };
         defer gen.deinit();
 
-        const drained = qs.openai.drainStream(arena_state.allocator(), &gen, &tok, &stops, 0, null, SinkEmitter{
+        const drained = qs.openai.drainStream(arena_state.allocator(), &gen, &tok, &stops, 0, null, null, SinkEmitter{
             .arena = arena_state.allocator(),
             .buf = &emitted,
         });
@@ -7163,6 +7163,27 @@ test "http (#1822): server keeps accepting connections after transient EMFILE on
     try std.testing.expectEqual(@as(u16, 200), after.status);
 }
 
+test "openai: out of memory while parsing the request JSON is a server error, malformed JSON is not" {
+    var arena_impl = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_impl.deinit();
+    const arena = arena_impl.allocator();
+
+    var fail_index: usize = 0;
+    while (true) : (fail_index += 1) {
+        var failing = std.testing.FailingAllocator.init(arena, .{ .fail_index = fail_index });
+        const res = qs.openai.parseJsonObject(failing.allocator(), "{\"model\":\"m\",\"prompt\":\"a\\nb\",\"stop\":[\"x\",\"y\"]}");
+        if (!failing.has_induced_failure) {
+            try std.testing.expect(res == .ok);
+            break;
+        }
+        try std.testing.expectEqual(std.http.Status.internal_server_error, res.err.status);
+        try std.testing.expectEqualStrings("server_error", res.err.err_type);
+    }
+    try std.testing.expect(fail_index > 0);
+
+    try std.testing.expectEqual(std.http.Status.bad_request, qs.openai.parseJsonObject(arena, "{\"model\":").err.status);
+}
+
 test "http (#1822): classifyAcceptErrno keeps listener alive on transient resource errors" {
     try std.testing.expectEqual(qs.HttpServer.AcceptAction.retry_immediate, qs.HttpServer.classifyAcceptErrno(.INTR));
     try std.testing.expectEqual(qs.HttpServer.AcceptAction.ignore_connection, qs.HttpServer.classifyAcceptErrno(.AGAIN));
@@ -7498,6 +7519,59 @@ test "sse (#1826): SseStream.deinit fails closed with error event and end mark i
     try std.testing.expect(std.mem.indexOf(u8, raw, "data: [DONE]") == null);
     try std.testing.expect(std.mem.indexOf(u8, raw, "\"usage\":") == null);
     try std.testing.expect(std.mem.indexOf(u8, log_buf.buf.items, "finish=failed") != null);
+}
+
+test "sse (#1796): a keep-alive comment that cannot be written cancels the engine and ends the request as disconnected" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    // The engine is silent until it is cancelled. There is no client socket to poll (no tracker), so only the failed
+    // write can end the request.
+    var fake: FakeEngineState = .{ .gpa = gpa, .io = io, .initial_mode = .hold_prefill_until_cancel };
+    g_fake_state = &fake;
+    defer g_fake_state = null;
+    var host = try qs.EngineHost.open(gpa, &fake_engine_table, .{ .model_dir = "m" }, 1700000000, null);
+    defer host.close();
+    var tok = makeMockTokenizerFor(&fake);
+    defer tok.deinit();
+
+    var in_r = std.Io.Reader.fixed("POST /v1/completions HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\n\r\n");
+    // Room for the head and some comments, then every write fails.
+    var out_buf: [512]u8 = undefined;
+    var out_w = std.Io.Writer.fixed(&out_buf);
+    var srv = std.http.Server.init(&in_r, &out_w);
+    var req = try srv.receiveHead();
+
+    var log_buf: CaptureLogBuf = .{ .gpa = gpa };
+    defer log_buf.deinit();
+    var log_sink = log_buf.sink();
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const NoEmitter = struct {
+        pub fn emitDelta(_: @This(), _: []const u8, _: []const u8, _: ?qs.stream_bridge.LogprobSnapshot, _: usize) !void {}
+    };
+
+    {
+        var gen = switch (qs.openai.ActiveGeneration.start(io, gpa, &host, null, &.{ 1, 2 }, 4, .{}, 0, .{ .sink = &log_sink, .sse_keep_alive_ms = 2 })) {
+            .ok => |g| g,
+            .err => return error.TestUnexpectedResult,
+        };
+        defer gen.deinit();
+        var stream_buf: [256]u8 = undefined;
+        var sse = qs.openai.SseStream.begin(&req, &gen, gpa, &stream_buf, .completions, "id-ka", 1700000000, "ka-model", false) orelse return error.TestUnexpectedResult;
+        defer sse.deinit();
+        switch (qs.openai.drainStream(arena_state.allocator(), &gen, &tok, &.{}, 0, null, &sse, NoEmitter{})) {
+            .disconnected => |term| sse.finish(.{ .disconnected = term }),
+            else => return error.TestUnexpectedResult,
+        }
+        // The engine was cancelled and drained before `gen.deinit()`.
+        try std.testing.expectEqual(@as(u32, 1), fake.running_cancel_observed.load(.acquire));
+        try std.testing.expectEqual(@as(u32, 1), fake.finished_count.load(.acquire));
+    }
+    try std.testing.expect(std.mem.indexOf(u8, out_w.buffered(), ": keep-alive\n\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out_w.buffered(), "data: ") == null);
+    try std.testing.expect(std.mem.indexOf(u8, log_buf.buf.items, "finish=disconnected") != null);
+    try fake.expectNoWaitTimeout();
 }
 
 /// Fails every allocation from the `fail_index`th one on, or from the moment a test sets `armed`.
