@@ -603,6 +603,62 @@ test "S4 T7 & T8: forced recipe enforces attested nax, interactive 2-section pic
     }
 }
 
+test "recipes: Enter picks no recipe when only recipes for other devices exist, and equals the run without a terminal" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "pkg/recipes/metal");
+    try tmp.dir.createDirPath(io, "pkg/recipes/cuda");
+    try tmp.dir.writeFile(io, .{ .sub_path = "pkg/recipes/metal/default.yaml", .data = METAL_DEFAULT_YAML });
+    try tmp.dir.writeFile(io, .{ .sub_path = "pkg/recipes/metal/apple10.yaml", .data = METAL_APPLE10_YAML });
+    try tmp.dir.writeFile(io, .{ .sub_path = "pkg/recipes/cuda/sm90.yaml", .data = CUDA_SM90_YAML });
+    const pkg_dir = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/pkg", .{&tmp.sub_path});
+    defer gpa.free(pkg_dir);
+    var rset = try qs.recipes.loadServeRecipeSet(gpa, io, pkg_dir, null, null);
+    defer rset.deinit(gpa);
+
+    var rdna4 = try qd.testProfile(gpa, .{
+        .name = "amd-rx9070",
+        .vendor = qd.Vendor.amd,
+        .arch = qd.Arch.x86_64,
+        .os = qd.Os.linux,
+        .gpu_family = "gfx1201",
+        .endpoints = @as([]const []const u8, &.{"rdna4"}),
+    }, .host);
+    defer rdna4.deinit(gpa);
+
+    var startup: [2][]u8 = undefined;
+    var n: usize = 0;
+    defer for (startup[0..n]) |s| gpa.free(s);
+    for ([_]bool{ false, true }) |is_tty| {
+        var r = std.Io.Reader.fixed("\n");
+        var menu: std.Io.Writer.Allocating = .init(gpa);
+        defer menu.deinit();
+        var res = try qs.recipes.resolveServeConfig(gpa, .{
+            .device = &rdna4,
+            .backend = "rdna4",
+            .set = &rset,
+            .picker = .{ .reader = &r, .writer = &menu.writer, .is_tty = is_tty },
+        }, null);
+        defer res.deinit(gpa);
+        try std.testing.expectEqual(@as(usize, 0), res.chain.len);
+        try std.testing.expect(res.chain_rule != .forced);
+        try std.testing.expectEqual(@as(u32, 0), res.context);
+        try std.testing.expectEqual(is_tty, std.mem.indexOf(u8, menu.written(), "press Enter for none") != null);
+        try std.testing.expect(std.mem.indexOf(u8, menu.written(), "(default)") == null);
+
+        var line: std.Io.Writer.Allocating = .init(gpa);
+        defer line.deinit();
+        try qs.recipes.formatStartupLine(gpa, &line.writer, &res);
+        startup[n] = try gpa.dupe(u8, line.written());
+        n += 1;
+    }
+    try std.testing.expect(std.mem.indexOf(u8, startup[0], "root recipe 'cuda/sm90' did not match:") != null);
+    try std.testing.expectEqualStrings(startup[0], startup[1]);
+}
+
 test "S4 T10: resolveProjectBackend falls back to builtin backends outside qpk project, prompts+saves on BackendChoiceNeeded, and preserves chosen device_id on 2 same-backend GPUs" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;

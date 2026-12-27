@@ -158,6 +158,31 @@ pub fn readChoiceOptional(
     default_index: ?usize,
     is_tty: bool,
 ) ReadChoiceError!ChoiceSelection {
+    return (try promptChoice(reader, writer, title, sections, default_index, is_tty, .ask_again)) orelse unreachable;
+}
+
+/// Prompt for a choice from `sections` on a TTY. Empty Enter selects `default_index`;
+/// when `default_index` is null, empty Enter returns null and selects no row.
+pub fn readChoiceOrNone(
+    reader: *std.Io.Reader,
+    writer: *std.Io.Writer,
+    title: []const u8,
+    sections: []const ChoiceSection,
+    default_index: ?usize,
+) ReadChoiceError!?ChoiceSelection {
+    return promptChoice(reader, writer, title, sections, default_index, true, .choose_none);
+}
+
+/// Returns null only with `.choose_none` and a null `default_index`.
+fn promptChoice(
+    reader: *std.Io.Reader,
+    writer: *std.Io.Writer,
+    title: []const u8,
+    sections: []const ChoiceSection,
+    default_index: ?usize,
+    is_tty: bool,
+    enter_without_default: enum { ask_again, choose_none },
+) ReadChoiceError!?ChoiceSelection {
     var total_items: usize = 0;
     var selectable_count: usize = 0;
     var max_selectable_num: usize = 0;
@@ -189,8 +214,9 @@ pub fn readChoiceOptional(
     while (true) {
         if (default_index) |di| {
             writer.print("Select [1-{d}] (default {d}): ", .{ total_items, di + 1 }) catch return error.WriteFailed;
-        } else {
-            writer.print("Pick [1-{d}]: ", .{max_selectable_num}) catch return error.WriteFailed;
+        } else switch (enter_without_default) {
+            .ask_again => writer.print("Pick [1-{d}]: ", .{max_selectable_num}) catch return error.WriteFailed,
+            .choose_none => writer.print("Pick [1-{d}], or press Enter for none: ", .{max_selectable_num}) catch return error.WriteFailed,
         }
         writer.flush() catch return error.WriteFailed;
 
@@ -211,6 +237,7 @@ pub fn readChoiceOptional(
             if (default_sel_opt) |default_sel| {
                 return default_sel;
             }
+            if (enter_without_default == .choose_none) return null;
             writer.print("Please enter a number between 1 and {d}.\n", .{max_selectable_num}) catch return error.WriteFailed;
             continue;
         }
