@@ -370,7 +370,7 @@ qpk config set publish.sign true
 
 `qpk` signs only when `publish.sign` is `true`. A release key alone does not sign.
 
-These commands write your global config, `~/.config/qpk/config.yaml`. If `XDG_CONFIG_HOME` is an absolute path, the file is `$XDG_CONFIG_HOME/qpk/config.yaml`. To set a value for one Git repository only, add `--local`. `qpk` then writes `qpk-config.yaml` inside the `.git` folder of the repository, so Git never commits it. A local value replaces the global value. `qpk config list` shows each value and its source, for example `publish.sign=true (local)` or `(global)`.
+These commands write your global config, `~/.config/qpk/config.yaml`. If `XDG_CONFIG_HOME` is an absolute path, the file is `$XDG_CONFIG_HOME/qpk/config.yaml`. To set a value for one Git repository only, add `--local`. `qpk` then writes `qpk-config.yaml` inside the `.git` folder of the repository, so Git never commits it. All worktrees of one clone share this file. A local value replaces the global value. `qpk config list` shows each value and its source, for example `publish.sign=true (local)` or `(global)`.
 
 #### Give users your fingerprint
 

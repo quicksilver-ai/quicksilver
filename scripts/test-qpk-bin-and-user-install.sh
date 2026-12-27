@@ -1038,26 +1038,34 @@ PY
         fi
     fi
 
-    # Dangling symlink and directory at ~/.zshenv: both skip with note and never fail or create target.
-    for badrc in "dangling" "dir"; do
+    # Start files that cannot be updated: both programs skip them, exit 0 and print the same notes.
+    for badrc in "dangling" "dir" "ro-target" "env-symlink"; do
         [ "$parity_ok" -eq 1 ] || break
         b_inst="$parity_root/badrc-inst-$badrc"
         b_qpk="$parity_root/badrc-qpk-$badrc"
         b_qh="$parity_root/badrc-qh-$badrc"
-        rm -rf "$b_inst" "$b_qpk" "$b_qh"
-        mkdir -p "$b_inst/.local/bin" "$b_qpk" "$b_qh"
-        if [ "$badrc" = "dangling" ]; then
-            ln -s "$parity_root/missing-rc-inst" "$b_inst/.zshenv"
-            ln -s "$parity_root/missing-rc-qpk" "$b_qpk/.zshenv"
-        else
-            mkdir -p "$b_inst/.zshenv" "$b_qpk/.zshenv"
-        fi
-        if ! qs_run_python_block python3 - "$repo_root/scripts/install-qpk.sh" "$b_inst" <<'PY'
+        b_expect="skipped read-only shell profile $b_qpk/.zshenv"
+        mkdir -p "$b_inst" "$b_qpk" "$b_qh" "$b_inst-bin" "$b_qpk-bin"
+        for b_home in "$b_inst" "$b_qpk"; do
+            case "$badrc" in
+                dangling) ln -s "$parity_root/missing-rc" "$b_home/.zshenv" ;;
+                dir) mkdir "$b_home/.zshenv" ;;
+                ro-target)
+                    printf '# read-only dotfile\n' >"$b_home/dotfile"
+                    chmod 444 "$b_home/dotfile"
+                    ln -s "$b_home/dotfile" "$b_home/.zshenv"
+                    ;;
+                env-symlink)
+                    ln -s "$parity_root/missing-rc" "$b_home-bin/qpk-env"
+                    b_expect="refused to overwrite non-regular file $b_qpk-bin/qpk-env"
+                    ;;
+            esac
+        done
+        if ! qs_run_python_block python3 - "$repo_root/scripts/install-qpk.sh" "$b_inst" >"$work/inst-notes" <<'PY'
 import errno, os, re, secrets, stat, sys
 from pathlib import Path
 
 inst_src = Path(sys.argv[1]).read_text(encoding="utf-8")
-home_dir = Path(sys.argv[2]).resolve()
 m = re.search(r"exec python3 -I - \"\$@\" <<'PY'\n(.*)\nPY\n?$", inst_src, re.S)
 py_body = m.group(1)
 m_abs = re.search(r"(?m)^def parse_abs_env_dir\(.*?\n(?=\S)", py_body, re.S)
@@ -1065,7 +1073,7 @@ end_idx = py_body.index("\ndef check_homebrew_conflict")
 m_start = re.search(r"(?m)^def write_owned_env_file\(", py_body)
 helpers_src = m_abs.group(0) + "\n" + py_body[m_start.start():end_idx]
 
-d = (home_dir / ".local" / "bin").resolve()
+d = Path(sys.argv[2] + "-bin")
 ns = {
     "errno": errno,
     "os": os,
@@ -1077,29 +1085,47 @@ ns = {
     "sync_fd": lambda fd: None,
     "fsync_path": lambda p, is_dir=False: None,
 }
-os.environ["HOME"] = str(home_dir)
+os.environ["HOME"] = sys.argv[2]
 os.environ["SHELL"] = "/bin/zsh"
 os.environ["PATH"] = "/usr/bin:/bin"
 for k in ("QPK_INSTALL_DIR", "ZDOTDIR", "XDG_CONFIG_HOME", "QPK_NO_MODIFY_PATH"):
     os.environ.pop(k, None)
 exec(helpers_src, ns)
-posix_ok, fish_ok, _ = ns["write_env_files"]()
+posix_ok, fish_ok, env_notes = ns["write_env_files"]()
 _, _, updated, notes = ns["configure_shell_path"](posix_ok, fish_ok)
-assert updated == [] and any("read-only shell profile" in n for n in notes), f"expected skip note: {updated}, {notes}"
+assert updated == [], f"unexpected update: {updated}"
+print("\n".join(env_notes + notes))
 PY
         then
             parity_ok=0
             break
         fi
-        if ! (cd "$empty_cwd" && env -u QPK_INSTALL_DIR -u QPK_NO_MODIFY_PATH -u ZDOTDIR -u XDG_CONFIG_HOME \
-            HOME="$b_qpk" QUICKPACK_HOME="$b_qh" SHELL="/bin/zsh" PATH="/usr/bin:/bin" \
+        if ! (cd "$empty_cwd" && env -u QPK_NO_MODIFY_PATH -u ZDOTDIR -u XDG_CONFIG_HOME \
+            HOME="$b_qpk" QPK_INSTALL_DIR="$b_qpk-bin" QUICKPACK_HOME="$b_qh" SHELL="/bin/zsh" PATH="/usr/bin:/bin" \
             "$qpk" install "path:$pkg_dir" >"$work/out.log" 2>&1) \
-            || [ -e "$parity_root/missing-rc-inst" ] || [ -e "$parity_root/missing-rc-qpk" ] \
-            || ! grep -Fq "skipped read-only shell profile" "$work/out.log"; then
+            || [ -e "$parity_root/missing-rc" ] \
+            || ! grep -Fq "$b_expect" "$work/out.log" \
+            || ! diff <(sed "s|$b_inst|$b_qpk|g" "$work/inst-notes") <(grep "^qpk: note: " "$work/out.log") >&2; then
+            echo "start-file notes differ or are missing in case '$badrc'" >&2
             parity_ok=0
             break
         fi
     done
+fi
+
+# A home that can be entered but not listed: qpk names each bash start file it skips.
+if [ "$parity_ok" -eq 1 ]; then
+    nolist_home="$parity_root/nolist-home"
+    mkdir -p "$nolist_home" "$nolist_home-bin" "$nolist_home-qh"
+    printf '# bashrc\n' >"$nolist_home/.bashrc"
+    chmod 111 "$nolist_home"
+    if ! (cd "$empty_cwd" && env -u QPK_NO_MODIFY_PATH -u ZDOTDIR -u XDG_CONFIG_HOME \
+        HOME="$nolist_home" QPK_INSTALL_DIR="$nolist_home-bin" QUICKPACK_HOME="$nolist_home-qh" SHELL="/bin/bash" PATH="/usr/bin:/bin" \
+        "$qpk" install "path:$pkg_dir" >"$work/out.log" 2>&1) \
+        || ! grep -Fq "skipped read-only shell profile $nolist_home/.bashrc;" "$work/out.log"; then
+        echo "no note for the skipped .bashrc" >&2
+        parity_ok=0
+    fi
 fi
 
 # 20f. Parity on relative ZDOTDIR / XDG_CONFIG_HOME: leave CWD empty on both.

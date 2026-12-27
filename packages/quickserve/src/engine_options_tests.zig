@@ -253,6 +253,38 @@ test "#1656: a list or option type newer than qsrv is left to the engine, with a
     }
 }
 
+test "an engine built for a newer macOS is refused before dlopen, and the reason names both versions" {
+    if (comptime @import("builtin").os.tag != .macos) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "engine.c", .data = "int answer(void) { return 42; }\n" });
+    const src_path = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/engine.c", .{&tmp.sub_path});
+    defer gpa.free(src_path);
+    for ([_]struct { min: []const u8, refused: bool }{
+        .{ .min = "15.0", .refused = false },
+        .{ .min = "99.1", .refused = true },
+    }) |c| {
+        const lib_path = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/libengine-{s}.dylib", .{ &tmp.sub_path, c.min });
+        defer gpa.free(lib_path);
+        const min_flag = try std.fmt.allocPrint(gpa, "-mmacosx-version-min={s}", .{c.min});
+        defer gpa.free(min_flag);
+        const res = try std.process.run(gpa, std.testing.io, .{ .argv = &.{ "cc", "-dynamiclib", min_flag, src_path, "-o", lib_path } });
+        defer gpa.free(res.stdout);
+        defer gpa.free(res.stderr);
+        errdefer std.debug.print("{s}\n", .{res.stderr});
+        try std.testing.expect(res.term == .exited and res.term.exited == 0);
+
+        const library = qs.EngineLibrary.load(gpa, lib_path, null);
+        if (c.refused) {
+            try std.testing.expectError(error.HostOsTooOld, library);
+            try expectContains(qs.EngineLibrary.lastLoadError(), "needs macOS 99.1 or newer (this machine runs macOS ");
+        } else {
+            _ = try library;
+            try std.testing.expectEqualStrings("", qs.EngineLibrary.lastLoadError());
+        }
+    }
+}
+
 test "#1656: the option list is read through the library handle that then opens the engine, and a broken one is refused" {
     const loadCompiled = struct {
         fn f(tmp: *std.testing.TmpDir, name: []const u8, c_src: []const u8) !qs.EngineLibrary {

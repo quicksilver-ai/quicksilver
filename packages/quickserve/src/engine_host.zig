@@ -23,6 +23,7 @@ pub const MAX_OPEN_WHY_BYTES: usize = qe.MAX_VERDICT_WHY_BYTES;
 pub const OpenError = error{
     InvalidEngineAbi,
     UnsupportedThreading,
+    HostOsTooOld,
     EngineLoadFailed,
     EngineSymbolNotFound,
     EngineOpenFailed,
@@ -413,12 +414,18 @@ pub const EngineLibrary = struct {
     /// Set before the first call into the library. From then on it stays loaded until the process ends.
     code_ran: bool = false,
 
+    /// Why the last `load` on this thread failed, or empty.
+    pub const lastLoadError = pb.lastOpenError;
+
     pub fn load(allocator: Allocator, lib_path: []const u8, io_opt: ?std.Io) OpenError!EngineLibrary {
         const t0: i128 = if (io_opt) |io| std.Io.Clock.awake.now(io).nanoseconds else 0;
         if (std.mem.indexOfScalar(u8, lib_path, 0) != null) return error.EngineLoadFailed;
         const path_z = try allocator.dupeSentinel(u8, lib_path, 0);
         defer allocator.free(path_z);
-        const image = pb.open(path_z) catch return error.EngineLoadFailed;
+        const image = pb.open(path_z) catch |err| return switch (err) {
+            error.HostOsTooOld => error.HostOsTooOld,
+            else => error.EngineLoadFailed,
+        };
         const t1: i128 = if (io_opt) |io| std.Io.Clock.awake.now(io).nanoseconds else 0;
         return .{ .image = image, .dlopen_ns = @max(t1 - t0, 0) };
     }

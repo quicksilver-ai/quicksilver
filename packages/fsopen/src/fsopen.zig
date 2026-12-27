@@ -20,7 +20,9 @@ const builtin = @import("builtin");
 
 const Allocator = std.mem.Allocator;
 
-pub const Fd = std.posix.fd_t;
+pub const macho = @import("macho.zig");
+
+pub const Fd= std.posix.fd_t;
 pub const CWD: Fd = std.posix.AT.FDCWD;
 
 pub const Error = error{
@@ -2593,6 +2595,72 @@ pub fn removeTreeAt(allocator: Allocator, parent_fd: Fd, name: []const u8) Error
     defer _ = std.c.close(sub);
     try removeTreeContentsRec(allocator, sub, 0);
     try unlinkWithWritableParentAtZ(parent_fd, name_z, true);
+    return true;
+}
+
+/// Which entry `removeTreeViaStagingAt` may remove.
+pub const RemoveExpect = union(enum) {
+    any,
+    /// Only the entry that the caller has open as this directory. The open descriptor keeps its
+    /// inode from being reused. `null`: the caller saw an entry that is not a directory.
+    seen: ?Fd,
+};
+
+fn matchesRemoveExpect(parent_fd: Fd, name: [:0]const u8, expect: RemoveExpect) Error!bool {
+    const st = statAtZ(parent_fd, name.ptr, false) catch |err| switch (err) {
+        Error.NotFound => return false,
+        else => return err,
+    };
+    switch (expect) {
+        .any => return true,
+        .seen => |seen| {
+            const want = try fstatFd(seen orelse return st.kind != .directory);
+            return st.kind == .directory and st.dev == want.dev and st.ino == want.ino;
+        },
+    }
+}
+
+/// Removes single-component `name` below `parent_fd` in one step for every other process: moves it
+/// into a new directory below `staging_fd` (same filesystem) and deletes the content there, so
+/// nobody can open a half-deleted tree under `name`. Returns `false`, and leaves `name` alone, if
+/// it is absent or not the entry that `expect` names.
+/// With `.seen`, content that cannot be deleted stays in staging and is no error.
+pub fn removeTreeViaStagingAt(
+    allocator: Allocator,
+    parent_fd: Fd,
+    name: []const u8,
+    staging_fd: Fd,
+    expect: RemoveExpect,
+) Error!bool {
+    if (!isSafePathComponent(name)) return Error.PathEscape;
+    const name_z = try allocator.dupeSentinel(u8, name, 0);
+    defer allocator.free(name_z);
+    if (!try matchesRemoveExpect(parent_fd, name_z, expect)) return false;
+
+    const tmp = try makeTempDirAt(allocator, staging_fd, "rm-");
+    defer allocator.free(tmp);
+    var leave_in_staging = false;
+    defer if (!leave_in_staging) deleteTreeBestEffortAt(allocator, staging_fd, tmp);
+    var tmp_dir = try openDirBeneath(allocator, staging_fd, tmp);
+    defer tmp_dir.close();
+
+    // A directory must be writable itself to change its parent directory.
+    switch (expect) {
+        .any => if ((try statAtZ(parent_fd, name_z.ptr, false)).kind == .directory) try chmodDirNoFollowAtZ(parent_fd, name_z, 0o700),
+        .seen => |seen| if (seen) |fd| try chmodFd(fd, 0o700),
+    }
+    _ = renameExclusiveAtZ(parent_fd, name_z, tmp_dir.fd, "entry") catch |err| {
+        if (!try matchesRemoveExpect(parent_fd, name_z, expect)) return false;
+        return err;
+    };
+    if (!try matchesRemoveExpect(tmp_dir.fd, "entry", expect)) {
+        // Another process replaced the entry between the check and the move: put its entry back. If
+        // that fails or there is a third one by now, it stays in staging: somebody may still read it.
+        leave_in_staging = true;
+        leave_in_staging = try renameExclusiveAtZ(tmp_dir.fd, "entry", parent_fd, name_z) == .already_exists;
+        return false;
+    }
+    if (expect == .any) _ = try removeTreeAt(allocator, staging_fd, tmp);
     return true;
 }
 
