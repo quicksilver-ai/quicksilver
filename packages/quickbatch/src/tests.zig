@@ -1906,6 +1906,41 @@ test "quickbatch.scheduler: a request that can never fit is refused, also with a
     try std.testing.expectEqual(@as(u64, 3), plan.items[0].request_id);
 }
 
+test "quickbatch.scheduler: a stream of short prompts does not keep a long one waiting for a slot" {
+    var sched = try qb.Scheduler.init(std.testing.allocator, .{
+        .max_batch_size = 3,
+        .total_kv_pages = 64,
+        .page_size = 4,
+        .bytes_per_page = 1024,
+        .max_prefill_chunk_tokens = 16,
+        .interleave_prefill_chunk_tokens = 16,
+        .boundary_max_tail = 4,
+        .state_kinds = .attention_only,
+    });
+    defer sched.deinit();
+    const p: [40]i32 = @splat(5);
+    // Request 1 stays in prefill, so short prompts count as boundary requests. Requests 2 and 3 are short.
+    try sched.submit(.{ .request_id = 1, .prompt_tokens = &p, .max_new_tokens = 4, .skip_prefix_cache = true });
+    for (2..4) |id| try sched.submit(.{ .request_id = id, .prompt_tokens = p[0..4], .max_new_tokens = 4, .skip_prefix_cache = true });
+    _ = try sched.planNextStep();
+    try std.testing.expectEqual(@as(usize, 3), sched.activeSlotCount());
+
+    // Request 1000 is long. In every step one short request ends and the next one arrives.
+    try sched.submit(.{ .request_id = 1000, .prompt_tokens = p[0..20], .max_new_tokens = 4, .skip_prefix_cache = true });
+    var steps: u64 = 0;
+    while (sched.slotForRequest(1000) == null) : (steps += 1) {
+        try std.testing.expect(steps <= sched.starvation_age_steps);
+        try sched.submit(.{ .request_id = steps + 4, .prompt_tokens = p[0..4], .max_new_tokens = 4, .skip_prefix_cache = true });
+        try std.testing.expect(try sched.cancel(steps + 2));
+        _ = try sched.planNextStep();
+    }
+    // Before that, the short ones ran. The long one stops no short one that has a slot and fits.
+    try std.testing.expect(steps > 1);
+    try std.testing.expect(try sched.cancel(steps + 2));
+    _ = try sched.planNextStep();
+    try std.testing.expect(sched.slotForRequest(steps + 3) != null);
+}
+
 test "quickbatch.scheduler: pages that a running step still uses are not free" {
     const a = std.testing.allocator;
     var ledger = try qc.Ledger.init(a, .{ .max_slots = 4, .num_pages = 8, .page_size = 4, .bytes_per_page = 1024, .state_kinds = .attention_only });

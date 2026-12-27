@@ -665,14 +665,22 @@ pub const Scheduler = struct {
         return false;
     }
 
-    fn effectivePriorityScore(self: *const Scheduler, req: *const PendingRequest) u8 {
-        const base: u8 = @intFromEnum(req.priority);
-        const age = self.step_counter -| req.enqueued_step;
-        if (age >= self.starvation_age_steps) {
-            // Anti-starvation boost: waiting background/normal requests rise above fresh ones.
-            return 3;
+    /// True if the request has waited so long, for a slot or for memory, that it goes before every newer one.
+    fn waitedLong(self: *const Scheduler, req: *const PendingRequest) bool {
+        return self.step_counter -| req.enqueued_step >= self.starvation_age_steps;
+    }
+
+    /// The order of two requests that both fit. Those that waited long go first, in the order of their arrival.
+    /// The others go by boundary, then priority, then arrival.
+    fn goesBefore(self: *const Scheduler, a: *const PendingRequest, b: *const PendingRequest) bool {
+        const a_long = self.waitedLong(a);
+        if (a_long != self.waitedLong(b)) return a_long;
+        if (!a_long) {
+            const a_boundary = self.isBoundaryCandidate(a);
+            if (a_boundary != self.isBoundaryCandidate(b)) return a_boundary;
+            if (a.priority != b.priority) return @intFromEnum(a.priority) > @intFromEnum(b.priority);
         }
-        return base;
+        return a.enqueued_step < b.enqueued_step;
     }
 
     fn uncachedTailFor(self: *const Scheduler, req: *const PendingRequest) u32 {
@@ -739,9 +747,6 @@ pub const Scheduler = struct {
 
             const active_excl = self.hasActiveExclusive();
             var best_idx: ?usize = null;
-            var best_boundary: bool = false;
-            var best_score: u8 = 0;
-            var best_enq: u64 = std.math.maxInt(u64);
             var best_bill: Bill = .{};
 
             for (self.pending.items, 0..) |*req, idx| {
@@ -792,23 +797,8 @@ pub const Scheduler = struct {
                     break;
                 }
 
-                const score = self.effectivePriorityScore(req);
-                const boundary = self.isBoundaryCandidate(req);
-
-                const better = if (best_idx == null)
-                    true
-                else if (boundary != best_boundary)
-                    boundary
-                else if (score != best_score)
-                    score > best_score
-                else
-                    req.enqueued_step < best_enq;
-
-                if (better) {
+                if (best_idx == null or self.goesBefore(req, &self.pending.items[best_idx.?])) {
                     best_idx = idx;
-                    best_boundary = boundary;
-                    best_score = score;
-                    best_enq = req.enqueued_step;
                     best_bill = bill;
                 }
             }
