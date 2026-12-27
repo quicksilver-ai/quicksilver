@@ -268,6 +268,22 @@ mkdir -p "$init_dir"
     test "$(cat external.yaml)" = keep-target
 )
 
+# `qpk add` refuses a dependency whose variables in `qpk run` have the names of another one's.
+env_dir="$work/env-name-conflict"
+mkdir -p "$env_dir"
+(
+    cd "$env_dir"
+    "$qpk" init envapp
+    "$qpk" add --no-install --kind lib --name foo-bar path:../one
+    cp quickpack.yaml before.yaml
+    if "$qpk" add --no-install --kind lib --name foo_bar path:../two >add.log 2>&1; then exit 1; fi
+    grep -Fq "'foo-bar' and 'foo_bar'" add.log
+    cmp quickpack.yaml before.yaml
+    # The same name replaces the old entry, as before.
+    "$qpk" add --no-install --kind lib --name foo-bar path:../two
+    grep -Fq '../two' quickpack.yaml
+)
+
 # Root package.name validation via single isSafeName validator (#1300).
 name_dir="$work/root-name-validation"
 mkdir -p "$name_dir/r1" "$name_dir/r2" "$name_dir/r3" "$name_dir/r4"

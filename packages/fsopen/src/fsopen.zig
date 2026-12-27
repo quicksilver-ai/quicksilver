@@ -284,6 +284,13 @@ pub fn isSafePathComponent(name: []const u8) bool {
     return true;
 }
 
+/// The rule for an entry that a tree walker reads from a directory. Two dots inside a name are
+/// harmless there (`a..b`), so this is wider than `isSafePathComponent`.
+fn isTreeEntryName(name: []const u8) bool {
+    if (name.len == 0 or std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) return false;
+    return std.mem.indexOfAny(u8, name, "/\\\x00") == null;
+}
+
 fn kindFromMode(mode: u32) Kind {
     return switch (mode & std.c.S.IFMT) {
         std.c.S.IFREG => .file,
@@ -2214,7 +2221,7 @@ fn renameNewAtZ(
     new_dir_fd: Fd,
     new_name: [:0]const u8,
 ) Error!RenameNewOutcome {
-    if (!isSafePathComponent(old_name) or !isSafePathComponent(new_name)) return Error.PathEscape;
+    if (!isTreeEntryName(old_name) or !isTreeEntryName(new_name)) return Error.PathEscape;
     switch (builtin.os.tag) {
         .macos => {
             const rc = darwin_sys.renameatx_np(old_dir_fd, old_name.ptr, new_dir_fd, new_name.ptr, darwin_sys.RENAME_EXCL);
@@ -2405,7 +2412,7 @@ fn cloneOrCopyTreeRec(
     var it = try iterate(allocator, src_dir_fd);
     defer it.deinit();
     while (try it.next()) |ent| {
-        if (!isSafePathComponent(ent.name)) return Error.PathEscape;
+        if (!isTreeEntryName(ent.name)) return Error.PathEscape;
         const name_z = try allocator.dupeSentinel(u8, ent.name, 0);
         defer allocator.free(name_z);
         switch (ent.kind) {
@@ -2471,7 +2478,7 @@ fn chmodTreeReadOnlyRec(allocator: Allocator, dir_fd: Fd, depth: usize) Error!vo
     var it = try iterate(allocator, dir_fd);
     defer it.deinit();
     while (try it.next()) |ent| {
-        if (!isSafePathComponent(ent.name)) return Error.PathEscape;
+        if (!isTreeEntryName(ent.name)) return Error.PathEscape;
         const name_z = try allocator.dupeSentinel(u8, ent.name, 0);
         defer allocator.free(name_z);
         switch (ent.kind) {
@@ -2523,7 +2530,7 @@ fn chmodTreeWritableRec(allocator: Allocator, dir_fd: Fd, depth: usize) Error!vo
     var it = try iterate(allocator, dir_fd);
     defer it.deinit();
     while (try it.next()) |ent| {
-        if (!isSafePathComponent(ent.name)) return Error.PathEscape;
+        if (!isTreeEntryName(ent.name)) return Error.PathEscape;
         const name_z = try allocator.dupeSentinel(u8, ent.name, 0);
         defer allocator.free(name_z);
         switch (ent.kind) {
@@ -2569,7 +2576,7 @@ fn syncTreeRec(allocator: Allocator, dir_fd: Fd, depth: usize) Error!void {
     var it = try iterate(allocator, dir_fd);
     defer it.deinit();
     while (try it.next()) |ent| {
-        if (!isSafePathComponent(ent.name)) return Error.PathEscape;
+        if (!isTreeEntryName(ent.name)) return Error.PathEscape;
         const name_z = try allocator.dupeSentinel(u8, ent.name, 0);
         defer allocator.free(name_z);
         switch (ent.kind) {
@@ -2629,7 +2636,7 @@ fn removeTreeContentsRec(allocator: Allocator, dir_fd: Fd, depth: usize) Error!v
         var it = try iterate(allocator, dir_fd);
         defer it.deinit();
         while (try it.next()) |ent| {
-            if (!isSafePathComponent(ent.name)) return Error.PathEscape;
+            if (!isTreeEntryName(ent.name)) return Error.PathEscape;
             const name_dup = try allocator.dupe(u8, ent.name);
             errdefer allocator.free(name_dup);
             try names.append(allocator, .{
@@ -2655,7 +2662,7 @@ fn removeTreeContentsRec(allocator: Allocator, dir_fd: Fd, depth: usize) Error!v
 /// Recursively removes single-component `name` (file, symlink, or read-only/mode-000 directory tree)
 /// below `parent_fd` without following symlinks. Returns `false` if already absent.
 pub fn removeTreeAt(allocator: Allocator, parent_fd: Fd, name: []const u8) Error!bool {
-    if (!isSafePathComponent(name)) return Error.PathEscape;
+    if (!isTreeEntryName(name)) return Error.PathEscape;
     const name_z = try allocator.dupeSentinel(u8, name, 0);
     defer allocator.free(name_z);
     const st = statAtZ(parent_fd, name_z.ptr, false) catch |err| switch (err) {
@@ -2707,7 +2714,7 @@ pub fn removeTreeViaStagingAt(
     staging_fd: Fd,
     expect: RemoveExpect,
 ) Error!bool {
-    if (!isSafePathComponent(name)) return Error.PathEscape;
+    if (!isTreeEntryName(name)) return Error.PathEscape;
     const name_z = try allocator.dupeSentinel(u8, name, 0);
     defer allocator.free(name_z);
     if (!try matchesRemoveExpect(parent_fd, name_z, expect)) return false;
