@@ -42,13 +42,20 @@ pub const ParsedToolResult = struct {
     }
 };
 
-/// The end of `content` that a stream still has to send after it sent `sent`. `content` is the visible text of the
-/// whole reply, so it can end before `sent` does: at a call, or at trailing whitespace.
+/// The part of `content` that a stream still has to send after it sent `sent`. `content` is the visible text of the
+/// whole reply. It can end before `sent` does: at a call, or at trailing whitespace. If it does not continue `sent`
+/// (the parser took a later message), all of it is still to send.
 pub fn unsentContent(content: []const u8, sent: []const u8) []const u8 {
     if (sent.len == 0) return content;
     const ws = " \t\r\n";
-    const rest = std.mem.trimStart(u8, content, ws);
-    return rest[std.mem.indexOfDiff(u8, rest, std.mem.trimStart(u8, sent, ws)) orelse rest.len ..];
+    const all = std.mem.trimStart(u8, content, ws);
+    const out = std.mem.trimStart(u8, sent, ws);
+    if (std.mem.startsWith(u8, out, all)) return "";
+    // The parser can replace the whitespace between two parts.
+    for ([_][]const u8{ out, std.mem.trimEnd(u8, out, ws) }) |head| {
+        if (std.mem.startsWith(u8, all, head)) return all[head.len..];
+    }
+    return content;
 }
 
 const muse_mod = mlx_serve_text.muse;
@@ -583,6 +590,9 @@ test "unsentContent: only the text after the sent part" {
         .{ "Sure.", "Sure.\n", "" },
         // The parser trimmed the start that was sent.
         .{ "Hi <cut>", "\n\nHi ", "<cut>" },
+        .{ "Hi\n<cut>", "Hi ", "\n<cut>" },
+        // The visible text is a later message.
+        .{ "Hello.", "Hot ", "Hello." },
     }) |c| try std.testing.expectEqualStrings(c[2], unsentContent(c[0], c[1]));
 }
 
