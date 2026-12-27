@@ -304,6 +304,17 @@ pub fn isSafeSubdir(p: []const u8) bool {
     return true;
 }
 
+/// Normalizes a relative `subdir` by stripping leading `./` prefixes and trailing `/`
+/// suffixes, then validating the canonical form through the single owner `isSafeSubdir`.
+/// Returns `null` if the result is empty or invalid (#1807).
+pub fn normalizeRelativeSubdir(p: []const u8) ?[]const u8 {
+    var s = p;
+    while (std.mem.startsWith(u8, s, "./")) s = s[2..];
+    while (s.len > 0 and s[s.len - 1] == '/') s = s[0 .. s.len - 1];
+    if (!isSafeSubdir(s)) return null;
+    return s;
+}
+
 fn decodeFilePath(a: Allocator, path: []const u8) ![]u8 {
     var buf: std.ArrayList(u8) = .empty;
     defer buf.deinit(a);
@@ -1872,6 +1883,16 @@ pub const Manifest = struct {
         if (self.license) |l| {
             try w.writeAll("  license: ");
             try qsyaml.writeScalar(w, l);
+            try w.writeByte('\n');
+        }
+        if (self.package_kind) |pk| {
+            try w.writeAll("  kind: ");
+            try w.writeAll(@tagName(pk));
+            try w.writeByte('\n');
+        }
+        if (self.package_header) |ph| {
+            try w.writeAll("  header: ");
+            try qsyaml.writeScalar(w, ph);
             try w.writeByte('\n');
         }
 

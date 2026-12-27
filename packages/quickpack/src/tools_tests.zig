@@ -1143,6 +1143,9 @@ test "tools (TL-2): git_publish hardening and openBatch truncated/garbled refusa
     try std.testing.expect(containsLine(mk_env, "GIT_CONFIG_GLOBAL=/dev/null"));
     try std.testing.expect(!containsKeyPrefix(mk_env, "HF_TOKEN="));
 
+    var gitlinks: std.ArrayList([]u8) = .empty;
+    defer gitlinks.deinit(alloc);
+
     // 2. Truncated batch reply -> returns error AND leaves no partial extracted tree.
     try tmp.dir.writeFile(io, .{ .sub_path = "mode.txt", .data = "truncated" });
     const trunc_dest = try std.fmt.allocPrint(alloc, "{s}/out_trunc", .{abs_root});
@@ -1154,7 +1157,7 @@ test "tools (TL-2): git_publish hardening and openBatch truncated/garbled refusa
     }
     try std.testing.expectError(
         error.EndOfStream,
-        publish_odb.extractCommitTreeFromOdb(alloc, io, tools.EnvLookup.fromMap(&env_map), abs_root, commit_sha, trunc_dest, &trunc_manifests),
+        publish_odb.extractCommitTreeFromOdb(alloc, io, tools.EnvLookup.fromMap(&env_map), abs_root, commit_sha, trunc_dest, &trunc_manifests, &gitlinks),
     );
     try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "out_trunc", .{}));
 
@@ -1169,7 +1172,7 @@ test "tools (TL-2): git_publish hardening and openBatch truncated/garbled refusa
     }
     try std.testing.expectError(
         error.CommandFailed,
-        publish_odb.extractCommitTreeFromOdb(alloc, io, tools.EnvLookup.fromMap(&env_map), abs_root, commit_sha, garb_dest, &garb_manifests),
+        publish_odb.extractCommitTreeFromOdb(alloc, io, tools.EnvLookup.fromMap(&env_map), abs_root, commit_sha, garb_dest, &garb_manifests, &gitlinks),
     );
     try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "out_garb", .{}));
 
@@ -1182,8 +1185,9 @@ test "tools (TL-2): git_publish hardening and openBatch truncated/garbled refusa
         for (ok_manifests.items) |p| alloc.free(p);
         ok_manifests.deinit(alloc);
     }
-    try publish_odb.extractCommitTreeFromOdb(alloc, io, tools.EnvLookup.fromMap(&env_map), abs_root, commit_sha, ok_dest, &ok_manifests);
+    try publish_odb.extractCommitTreeFromOdb(alloc, io, tools.EnvLookup.fromMap(&env_map), abs_root, commit_sha, ok_dest, &ok_manifests, &gitlinks);
     try std.testing.expectEqual(@as(usize, 1), ok_manifests.items.len);
+    try std.testing.expectEqual(@as(usize, 0), gitlinks.items.len);
     const st_big = try tmp.dir.statFile(io, "out_ok/big.bin", .{});
     try std.testing.expectEqual(@as(u64, 4 * 1024 * 1024), st_big.size);
     const batch_argv = try tmp.dir.readFileAlloc(io, "rec/cat-file.argv", alloc, .limited(64 * 1024));

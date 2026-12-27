@@ -2637,6 +2637,8 @@ fn validatePublishPackage(
     env_map: *const std.process.Environ.Map,
     stage_dir: []const u8,
     worktree_top: []const u8,
+    commit_sha: []const u8,
+    gitlinks: []const []const u8,
     remote: []const u8,
     odb_tree_root: []const u8,
     pkg_rel: []const u8,
@@ -2746,6 +2748,7 @@ fn validatePublishPackage(
             target_ver,
             git_tag,
             is_scoped,
+            gitlinks,
             stage_dir,
             arch_path,
             tool_env,
@@ -2815,7 +2818,22 @@ fn validatePublishPackage(
             return error.NotStandalone;
         }
         break :blk_sa (bz_st != null);
-    } else try publish_gate.validateStandalonePackage(allocator, pkg_dir_h.fd, &m);
+    } else blk_auto: {
+        const has_bz = try publish_gate.validateStandalonePackage(allocator, pkg_dir_h.fd, &m);
+        try publish_release.buildAndVerifyAutoSourceArchive(
+            allocator,
+            io,
+            worktree_top,
+            odb_tree_root,
+            pkg_rel,
+            m.name,
+            commit_sha,
+            gitlinks,
+            stage_dir,
+            tools.EnvLookup.fromEnvironMap(env_map),
+        );
+        break :blk_auto has_bz;
+    };
 
     const scan_target_dir = unpacked_archive_path orelse validate_dir;
     const sec_policy_opt: ?*const scanner.SecurityPolicy = if (m.security_policy) |*sp| sp else null;
@@ -3181,6 +3199,11 @@ fn cmdPublish(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
 
     const inspect_root = try std.fmt.allocPrint(allocator, "{s}/tree", .{stage_dir});
     defer allocator.free(inspect_root);
+    var gitlinks: std.ArrayList([]u8) = .empty;
+    defer {
+        for (gitlinks.items) |g| allocator.free(g);
+        gitlinks.deinit(allocator);
+    }
     try publish_odb.extractCommitTreeFromOdb(
         allocator,
         io,
@@ -3189,6 +3212,7 @@ fn cmdPublish(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
         wt.head,
         inspect_root,
         &discovered,
+        &gitlinks,
     );
 
     if (discovered.items.len == 0) {
@@ -3286,6 +3310,8 @@ fn cmdPublish(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
             env_map,
             stage_dir,
             wt.top,
+            wt.head,
+            gitlinks.items,
             remote,
             inspect_root,
             rel,
