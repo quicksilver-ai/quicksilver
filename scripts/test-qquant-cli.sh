@@ -143,4 +143,46 @@ bad_out = r_bad.stdout + r_bad.stderr
 assert r_bad.returncode != 0, "#1816 corrupt GGUF unexpectedly succeeded"
 assert str(bad_gguf) in bad_out, f"#1816 error did not name file:\n{bad_out}"
 print("PASS #1816 (corrupt GGUF): non-zero exit and error names file")
+
+# --- #1879: every check runs, so one run shows every failure ---
+failed = []
+
+def check(name: str, ok: bool, detail: object) -> None:
+    print(f"{'PASS' if ok else 'FAIL'} #1879 ({name})")
+    if not ok:
+        failed.append(f"{name}: {detail}")
+
+def run(*args: str, cwd: pathlib.Path = tmp) -> tuple[int, str]:
+    r = subprocess.run([qquant, *args], cwd=cwd, capture_output=True, text=True)
+    return r.returncode, r.stdout + r.stderr
+
+# The output depends on the content of the input and its file name, not on the path the user typed.
+outs = []
+for i, spelling in enumerate(["src.safetensors", "./src.safetensors", str(src)]):
+    rc, out = run("convert", spelling, f"name{i}.gguf", "--format", "gguf_q4_k")
+    assert rc == 0, out
+    outs.append((tmp / f"name{i}.gguf").read_bytes())
+check("same bytes for each spelling of the path", outs[0] == outs[1] == outs[2], [len(o) for o in outs])
+_, shown = run("inspect", "name2.gguf")
+name_line = [l for l in shown.splitlines() if "Model Name:" in l]
+check("general.name is the file name", name_line == ["  Model Name:      src"], name_line)
+
+# A GGUF that ends before or inside its tensor table is an error, as is one without its data.
+whole = make_gguf(0)
+table_at = whole.index(b"demo") + 4
+for label, data, want in [
+    ("no tensor table", whole[:table_at], "TruncatedFile"),
+    ("half a tensor table", whole[: table_at + 30], "TruncatedFile"),
+    ("no tensor data", whole[:-32], "InvalidTensorBounds"),
+]:
+    (tmp / "cut.gguf").write_bytes(data)
+    rc, out = run("inspect", "cut.gguf")
+    check(f"inspect refuses: {label}", rc != 0 and want in out and "cut.gguf" in out, (rc, out))
+
+# A plan and a format contradict each other.
+rc, out = run("convert", "src.safetensors", "both.safetensors", "--format", "fp16", "--plan", "hint4l-rp")
+check("--format with --plan is refused", rc != 0 and "--format" in out and "--plan" in out, (rc, out))
+check("the refusal writes no file", not (tmp / "both.safetensors").exists(), "file exists")
+
+assert not failed, "\n".join(failed)
 PY

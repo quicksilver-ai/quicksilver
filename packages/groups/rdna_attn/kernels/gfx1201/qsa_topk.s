@@ -5,10 +5,10 @@
 //   [0] n_live  [1] nv  [2] mode  [3] radix threshold key  [4 .. 4 + n_live) selected block ids, ascending.
 // llama.cpp v1.1.1 (1579b025) ggml_top_k(score, min(ncols, 512)) on the HIP backend (ggml-cuda/top-k.cu):
 //   mode 0, nv <= 512: every visible block is selected; only the header is written (n_live = nv).
-//   mode 1, ncols <= 1024 (GGML_CUDA_TOP_K_NCOLS_THRESHOLD_BITONIC on HIP): argsort.cu k_argsort_f32_i32,
-//     DESC, emulated step for step: ncols_pad = next pow2, values score[c] (c < nv) and -inf (nv <= c < ncols,
-//     llama's masked and padded pools), the index >= ncols rule for the padding, then the first min(ncols,512)
-//     entries; live = index < nv (finite score). The tie order is the network's, so -inf columns are included.
+//   mode 1, ncols <= 1024: bitonic sort DESC with deterministic lowest-index tie-breaking
+//     (score DESC, index ASC), matching mode 2 radix and Metal O9: ncols_pad = next pow2, values
+//     score[c] (c < nv) and -inf (nv <= c < ncols), padding (index >= ncols) sinks to the tail,
+//     then the first min(ncols,512) entries; live = index < nv (finite score).
 //   mode 2, ncols > 1024: radix select (top_k_radix_*): u32 key = bits ^ (sign ? ~0 : 0x80000000), passes
 //     of 8 bits from bit 24 down, bin = largest b >= 1 whose count from the top reaches the rank (llama's
 //     "while (bin > 0 && hist[bin] < rank) rank -= hist[bin--]"), then every key > threshold and the lowest
@@ -496,17 +496,25 @@ k_qsa_topk:
     v_and_b32       v12, s19, v0
     v_cmp_eq_u32    s34, 0, v12                 // (col & k) == 0
     s_wait_dscnt    0
-    // ascending half: swap if dst[col] >= ncols || (dst[ixj] < ncols && x[col] < x[ixj])
+    // Deterministic tie-breaking: (score DESC, index ASC) matching mode 2 radix & Metal O9.
+    v_cmp_eq_f32    s39, v10, v11               // x[col] == x[ixj]
+    // ascending half: swap if dst[col] >= ncols || (dst[ixj] < ncols && (x[col] < x[ixj] || (x[col] == x[ixj] && dst[col] > dst[ixj])))
     v_cmp_le_u32    s35, s11, v8
     v_cmp_gt_u32    s36, s11, v9
     v_cmp_lt_f32    s37, v10, v11
+    v_cmp_gt_u32    s40, v8, v9
+    s_and_b32       s40, s39, s40
+    s_or_b32        s37, s37, s40
     s_and_b32       s36, s36, s37
     s_or_b32        s35, s35, s36
     s_and_b32       s35, s35, s34
-    // descending half: swap if dst[ixj] >= ncols || (dst[col] < ncols && x[col] > x[ixj])
+    // descending half: swap if dst[ixj] >= ncols || (dst[col] < ncols && (x[col] > x[ixj] || (x[col] == x[ixj] && dst[col] < dst[ixj])))
     v_cmp_le_u32    s36, s11, v9
     v_cmp_gt_u32    s37, s11, v8
     v_cmp_gt_f32    s38, v10, v11
+    v_cmp_lt_u32    s40, v8, v9
+    s_and_b32       s40, s39, s40
+    s_or_b32        s38, s38, s40
     s_and_b32       s37, s37, s38
     s_or_b32        s36, s36, s37
     s_andn2_b32     s36, s36, s34

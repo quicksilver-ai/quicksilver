@@ -529,10 +529,10 @@ pub fn streamShouldBufferForTools(content_buf: []const u8) bool {
     return mlx_serve_text.stream_gate.streamShouldBufferForTools(content_buf);
 }
 
-/// Finish reason when tool calls were extracted: preserves `"length"` on truncated outputs
-/// so clients can detect and recover from max_tokens cutoffs instead of executing half-args.
+/// Finish reason of a reply with tool calls: `"tool_calls"` after a normal stop. Any other reason, such as
+/// `"length"` or `"cancelled"`, stays, so the client sees that the reply was cut (#1888).
 pub fn toolCallFinishReason(pre_parse: []const u8) []const u8 {
-    return if (std.mem.eql(u8, pre_parse, "length")) "length" else "tool_calls";
+    return if (std.mem.eql(u8, pre_parse, "stop")) "tool_calls" else pre_parse;
 }
 
 /// Returns `false` when generation stopped due to a repetition loop (never execute a loop cut).
