@@ -658,7 +658,14 @@ fn cmdUninstallWeight(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
         return;
     }
 
-    _ = try history.drop(allocator, io, weight_name);
+    const what = try std.fmt.allocPrint(allocator, "uninstalled weight '{s}', but older copies may still use disk space", .{weight_name});
+    defer allocator.free(what);
+    try fetcher.afterCommit(freeWeightSpace(ctx, weight_name, prepared_hex_opt), what, "qpk gc && qpk store gc");
+}
+
+fn freeWeightSpace(ctx: *Ctx, weight_name: []const u8, prepared_hex_opt: ?[64]u8) !void {
+    const allocator = ctx.gpa;
+    _ = try history.drop(allocator, ctx.io, weight_name);
 
     if (prepared_hex_opt) |hex| {
         const outcome = try global_store.tryReclaimSrcIfUnreferenced(allocator, ctx.cli_env.homeEnv(), &hex);

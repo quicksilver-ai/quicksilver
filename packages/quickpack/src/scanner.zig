@@ -29,6 +29,10 @@
 //!   while text-scanning every hook and config (`hooks/*`, `config`, `config.worktree`,
 //!   `modules/*/hooks/*`, `modules/*/config`, `worktrees/*/config`)
 //! - Flags Unicode Trojan Source bidirectional control characters (U+061C, U+202A..U+202E, U+2066..U+2069)
+//! - Decides once per file, on the whole file, whether it is text or data (`classifyFilePrefix`).
+//!   Known source/script endings, shebangs, executable bits, Git hooks and files that a manifest
+//!   names under `bin:`, `entrypoints:` or `build:` are text: a NUL in them is HIGH. Any other
+//!   file with a NUL anywhere is data and gets no text rules
 //! - Chunk-scans text/source/build/script files (up to 64 MiB, flagging >2 MiB and embedded NULs)
 //!   for network exfiltration, credential harvesting, persistence/privilege escalation, obfuscation,
 //!   `DYLD_INSERT_LIBRARIES`, and unsafe subprocess/build execution.
@@ -869,10 +873,74 @@ pub fn scanTextBuffer(report: *ScanReport, path: []const u8, content: []const u8
     }
 }
 
-fn isProbablyBinary(buf: []const u8) bool {
-    const check_len = @min(buf.len, 512);
-    for (buf[0..check_len]) |b| {
-        if (b == 0) return true;
+/// Files that a manifest inside the scanned tree names under `bin:`, `entrypoints:` or `build:`.
+/// They are run or loaded, so they are text whatever their name (#1928). A build command counts
+/// word by word, relative to the manifest's directory.
+const NamedFiles = struct {
+    paths: std.StringHashMapUnmanaged(void) = .empty,
+
+    const KEYS = [_][]const u8{ "bin", "entrypoints", "build" };
+
+    fn deinit(self: *NamedFiles, a: Allocator) void {
+        var it = self.paths.keyIterator();
+        while (it.next()) |k| a.free(k.*);
+        self.paths.deinit(a);
+    }
+
+    /// A manifest that cannot be read or parsed names nothing: qpk refuses such a package.
+    fn addFromDir(self: *NamedFiles, a: Allocator, dir_fd: fsopen.Fd, dir_path: []const u8) Allocator.Error!void {
+        for ([_][]const u8{ "quickpack.yaml", ".quickpack-adapted.yaml" }) |name| {
+            const bytes_opt = fsopen.readOptional(a, dir_fd, name, .{
+                .source = .walk,
+                .max_bytes = 4 * 1024 * 1024,
+            }) catch |err| {
+                if (err == fsopen.Error.OutOfMemory) return error.OutOfMemory;
+                continue;
+            };
+            const bytes = bytes_opt orelse continue;
+            defer a.free(bytes);
+            var doc = qsyaml.parse(a, bytes, .{}) catch |err| {
+                if (err == error.OutOfMemory) return error.OutOfMemory;
+                continue;
+            };
+            defer doc.deinit();
+            switch (doc.root) {
+                .map => |*m| for (KEYS) |key| {
+                    if (m.get(key)) |node| try self.addNode(a, dir_path, node);
+                },
+                else => {},
+            }
+        }
+    }
+
+    fn addNode(self: *NamedFiles, a: Allocator, dir_path: []const u8, node: *const qsyaml.Node) Allocator.Error!void {
+        switch (node.*) {
+            .null_ => {},
+            .scalar => |sc| {
+                var words = std.mem.tokenizeAny(u8, sc.text, " \t\r\n'\"=;&|()<>");
+                while (words.next()) |word| {
+                    var rel = word;
+                    while (std.mem.startsWith(u8, rel, "./")) rel = rel[2..];
+                    const path = try std.fmt.allocPrint(a, "{s}/{s}", .{ dir_path, rel });
+                    errdefer a.free(path);
+                    const slot = try self.paths.getOrPut(a, path);
+                    if (slot.found_existing) a.free(path);
+                }
+            },
+            .list => |*l| for (l.items.items) |*item| try self.addNode(a, dir_path, item),
+            .map => |*m| for (m.entries.values()) |*value| try self.addNode(a, dir_path, value),
+        }
+    }
+};
+
+/// True when a NUL byte occurs anywhere in the open file, whose first `offset` bytes have none.
+fn hasNulFrom(fd: fsopen.Fd, offset: u64, size: u64, buf: []u8) fsopen.Error!bool {
+    var pos = offset;
+    while (pos < size) {
+        const chunk = buf[0..@intCast(@min(size - pos, buf.len))];
+        try fsopen.preadExact(fd, pos, chunk);
+        if (std.mem.indexOfScalar(u8, chunk, 0) != null) return true;
+        pos += chunk.len;
     }
     return false;
 }
@@ -915,9 +983,14 @@ fn specialFileLabel(ftype: u32) []const u8 {
 
 const PrefixDecision = enum {
     skip_binary,
+    /// The file is read as text: a NUL in it is a HIGH finding.
     scan_text,
+    /// The file is data when it has a NUL anywhere, and text otherwise.
+    data_if_nul,
 };
 
+/// Single owner of the text-or-data decision (#1928). `run_or_loaded` is true for a file with an
+/// executable bit or one that a manifest names (`NamedFiles`).
 fn classifyFilePrefix(
     report: *ScanReport,
     path: []const u8,
@@ -926,6 +999,7 @@ fn classifyFilePrefix(
     mode: ScanMode,
     trust: NativeTrust,
     real_opt: ?[]const u8,
+    run_or_loaded: bool,
 ) ScanError!PrefixDecision {
     if (detectNativeBinaryMagic(first_slice)) |kind| {
         if (real_opt == null or !isTrustedNativeBinary(mode, trust, real_opt.?)) {
@@ -963,19 +1037,15 @@ fn classifyFilePrefix(
         (std.ascii.endsWithIgnoreCase(path, ".png") and first_slice.len >= 8 and std.mem.eql(u8, first_slice[0..8], "\x89PNG\r\n\x1a\n")) or
         ((std.ascii.endsWithIgnoreCase(path, ".jpg") or std.ascii.endsWithIgnoreCase(path, ".jpeg")) and first_slice.len >= 3 and first_slice[0] == 0xff and first_slice[1] == 0xd8 and first_slice[2] == 0xff) or
         (std.ascii.endsWithIgnoreCase(path, ".webp") and first_slice.len >= 12 and std.mem.eql(u8, first_slice[0..4], "RIFF") and std.mem.eql(u8, first_slice[8..12], "WEBP"));
-    if (is_valid_image) {
+    const is_metallib = std.ascii.endsWithIgnoreCase(path, ".metallib") and std.mem.startsWith(u8, first_slice, "MTLB");
+    if (is_valid_image or is_metallib) {
         return .skip_binary;
     }
 
     const is_known_text = isKnownTextExt(path);
-    const has_shebang = first_slice.len >= 2 and first_slice[0] == '#' and first_slice[1] == '!';
-    const force_text_scan = is_known_text or has_shebang or isGitHookOrConfig(real_opt orelse path) or spoofed_weight;
-
-    if (!force_text_scan and isProbablyBinary(first_slice)) {
-        return .skip_binary;
-    }
-
-    return .scan_text;
+    const has_shebang = std.mem.startsWith(u8, first_slice, "#!");
+    const read_as_text = is_known_text or has_shebang or run_or_loaded or isGitHookOrConfig(real_opt orelse path) or spoofed_weight;
+    return if (read_as_text) .scan_text else .data_if_nul;
 }
 
 /// Scans already-read file bytes with the same per-file rules as `scanFileInDir`,
@@ -992,12 +1062,14 @@ pub fn scanBytes(allocator: Allocator, path_for_rules: []const u8, bytes: []cons
     if (bytes.len == 0) return report;
 
     const first_slice = bytes[0..@min(bytes.len, CHUNK_SIZE)];
-    switch (try classifyFilePrefix(&report, path_for_rules, first_slice, bytes.len, .package, .{}, null)) {
-        .skip_binary => {
-            report.bytes_scanned +|= bytes.len;
-            return report;
-        },
-        .scan_text => {},
+    const is_data = switch (try classifyFilePrefix(&report, path_for_rules, first_slice, bytes.len, .package, .{}, null, false)) {
+        .skip_binary => true,
+        .scan_text => false,
+        .data_if_nul => std.mem.indexOfScalar(u8, bytes, 0) != null,
+    };
+    if (is_data) {
+        report.bytes_scanned +|= bytes.len;
+        return report;
     }
 
     if (bytes.len > MAX_TEXT_SCAN_BYTES) {
@@ -1033,6 +1105,7 @@ fn scanFileInDir(
     is_top_level: bool,
     mode: ScanMode,
     trust: NativeTrust,
+    is_named: bool,
 ) ScanError!void {
     if (isUnsafeWeightExt(display_path)) {
         try report.addFinding(.high, display_path, 0, "unsafe-weight-format", "pickle/PyTorch checkpoint can execute arbitrary code on load; use .safetensors or .gguf only");
@@ -1080,12 +1153,22 @@ fn scanFileInDir(
     const real_opt = realpathAlloc(allocator, path);
     defer if (real_opt) |r| allocator.free(r);
 
-    switch (try classifyFilePrefix(report, path, first_slice, st.size, mode, trust, real_opt)) {
-        .skip_binary => {
-            report.bytes_scanned +|= st.size;
-            return;
+    const run_or_loaded = is_named or (file.mode & 0o111) != 0;
+    const is_data = switch (try classifyFilePrefix(report, path, first_slice, st.size, mode, trust, real_opt, run_or_loaded)) {
+        .skip_binary => true,
+        .scan_text => false,
+        .data_if_nul => blk: {
+            if (std.mem.indexOfScalar(u8, first_slice, 0) != null) break :blk true;
+            var ahead: [16 * 1024]u8 = undefined;
+            break :blk hasNulFrom(fd, first.n, st.size, &ahead) catch {
+                try report.addFinding(.high, path, 0, "unreadable-file", "read error while looking for NUL bytes");
+                return;
+            };
         },
-        .scan_text => {},
+    };
+    if (is_data) {
+        report.bytes_scanned +|= st.size;
+        return;
     }
 
     // Chunked streaming text scan with line-boundary preservation and 256 B overlap for giant lines.
@@ -1247,11 +1330,13 @@ fn scanDirFdRec(
     mode: ScanMode,
     git_state: GitDirState,
     trust: NativeTrust,
+    named: *NamedFiles,
 ) ScanError!void {
     if (depth > MAX_SCAN_DEPTH) {
         try report.addFinding(.high, dir_path, 0, "max-depth-exceeded", "directory nesting depth exceeded 64");
         return;
     }
+    try named.addFromDir(allocator, dir_fd, dir_path);
 
     var it = fsopen.iterate(allocator, dir_fd) catch |err| {
         if (err == fsopen.Error.OutOfMemory) return error.OutOfMemory;
@@ -1297,10 +1382,10 @@ fn scanDirFdRec(
                 };
                 defer sub.close();
                 const child_state = nextGitDirState(mode, git_state, depth, name);
-                try scanDirFdRec(allocator, report, sub.fd, child, depth + 1, mode, child_state, trust);
+                try scanDirFdRec(allocator, report, sub.fd, child, depth + 1, mode, child_state, trust, named);
             },
             .file => {
-                try scanFileInDir(allocator, report, dir_fd, name, child, false, mode, trust);
+                try scanFileInDir(allocator, report, dir_fd, name, child, false, mode, trust, named.paths.contains(child));
             },
             .other => {
                 try report.addFinding(.high, child, 0, "unexpected-special-file", specialFileLabel(ent.stat.mode & std.c.S.IFMT));
@@ -1355,7 +1440,9 @@ pub fn scanPathWithTrust(
                 .git_dir
             else
                 .outside;
-            try scanDirFdRec(allocator, &report, root_dir.fd, clean_target, 0, mode, initial_state, trust);
+            var named: NamedFiles = .{};
+            defer named.deinit(allocator);
+            try scanDirFdRec(allocator, &report, root_dir.fd, clean_target, 0, mode, initial_state, trust, &named);
         },
         .file => {
             if (std.mem.lastIndexOfScalar(u8, clean_target, '/')) |slash| {
@@ -1367,9 +1454,9 @@ pub fn scanPathWithTrust(
                     else => return error.UnreadableTarget,
                 };
                 defer pdir.close();
-                try scanFileInDir(allocator, &report, pdir.fd, leaf, clean_target, true, mode, trust);
+                try scanFileInDir(allocator, &report, pdir.fd, leaf, clean_target, true, mode, trust, false);
             } else {
-                try scanFileInDir(allocator, &report, fsopen.CWD, clean_target, clean_target, true, mode, trust);
+                try scanFileInDir(allocator, &report, fsopen.CWD, clean_target, clean_target, true, mode, trust, false);
             }
         },
         .other => {
@@ -1644,6 +1731,102 @@ test "quickpack.scanner: nonexistent target, symlinks, FIFO, spoofed weights, NU
         }
     }
     try std.testing.expect(saw_pkg_git_objects);
+}
+
+test "quickpack.scanner (#1928): text or data is one decision on the whole file" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const pkg =try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/pkg", .{&tmp.sub_path});
+    defer alloc.free(pkg);
+    try tmp.dir.createDirPath(io, "pkg/tests/data");
+    try tmp.dir.createDirPath(io, "pkg/tools");
+
+    // Float32 values without a zero byte in the first 300 KiB (more than one read chunk), then 0.0.
+    const floats = try alloc.alloc(f32, 80 * 1024);
+    defer alloc.free(floats);
+    @memset(floats, 1.2345678);
+    floats[76 * 1024] = 0;
+    const raw = std.mem.sliceAsBytes(floats);
+    try std.testing.expect(std.mem.indexOfScalar(u8, raw, 0).? > CHUNK_SIZE);
+
+    const data_files = [_][]const u8{ "tests/data/router.bin", "tests/data/router" };
+    const text_files = [_][]const u8{ "a.sh", "a.zig", "a.metal", "a.py", "tools/run", "tools/gen", "tools/cmd", "tools/entry", "tools/exec" };
+    try tmp.dir.writeFile(io, .{ .sub_path = "pkg/quickpack.yaml", .data =
+        \\package:
+        \\  name: demo
+        \\  version: 0.1.0
+        \\build: "sh ./tools/gen --fast"
+        \\bin:
+        \\  demo: tools/cmd
+        \\entrypoints:
+        \\  default:
+        \\    library: tools/entry
+        \\
+    });
+    for (data_files ++ text_files) |f| {
+        const sub = try std.fmt.allocPrint(alloc, "pkg/{s}", .{f});
+        defer alloc.free(sub);
+        try tmp.dir.writeFile(io, .{ .sub_path = sub, .data = raw });
+    }
+    const shebang = try std.mem.concat(alloc, u8, &.{ "#!/bin/sh\n", raw });
+    defer alloc.free(shebang);
+    try tmp.dir.writeFile(io, .{ .sub_path = "pkg/tools/run", .data = shebang });
+    const exec_z = try std.fmt.allocPrintSentinel(alloc, "{s}/tools/exec", .{pkg}, 0);
+    defer alloc.free(exec_z);
+    try std.testing.expectEqual(@as(c_int, 0), std.c.chmod(exec_z.ptr, 0o755));
+    try tmp.dir.writeFile(io, .{ .sub_path = "pkg/tests/data/elf.bin", .data = "\x7fELF\x02\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "pkg/tests/data/macho.bin", .data = "\xcf\xfa\xed\xfe\x0c\x00\x00\x01\x00\x00\x00\x00\x02\x00\x00\x00" });
+
+    var rep = try scanPath(alloc, pkg, .package);
+    defer rep.deinit();
+    for (text_files) |f| {
+        var hit = false;
+        for (rep.findings.items) |fd| {
+            if (std.mem.endsWith(u8, fd.path, f) and std.mem.eql(u8, fd.rule, "embedded-nul-in-text")) hit = true;
+        }
+        if (!hit) std.debug.print("no embedded-nul-in-text for {s}\n", .{f});
+        try std.testing.expect(hit);
+    }
+    var native: usize = 0;
+    for (rep.findings.items) |fd| {
+        for (data_files) |f| try std.testing.expect(!std.mem.endsWith(u8, fd.path, f));
+        if (std.mem.eql(u8, fd.rule, "unexpected-native-binary")) native += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 2), native);
+
+    // In-memory bytes follow the same decision.
+    var mem_data = try scanBytes(alloc, "tests/data/router.bin", raw);
+    defer mem_data.deinit();
+    try std.testing.expectEqual(@as(usize, 0), mem_data.high_count);
+    var mem_text = try scanBytes(alloc, "a.sh", raw);
+    defer mem_text.deinit();
+    try std.testing.expect(hasFindingRule(&mem_text, .high, "embedded-nul-in-text"));
+}
+
+test "error-path: NamedFiles.addFromDir, NamedFiles.addNode" {
+    const qsgate = @import("qsgate");
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const pkg = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer alloc.free(pkg);
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "quickpack.yaml", .data = "build: [\"sh\", \"./tools/gen\"]\n" });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = ".quickpack-adapted.yaml", .data = "build: [unclosed\n" });
+    const runs = try qsgate.run(struct {
+        fn body(a: Allocator, dir_path: []const u8) !void {
+            var dir = try fsopen.openDir(a, fsopen.CWD, dir_path, .{ .source = .typed, .max_bytes = 0 });
+            defer dir.close();
+            var named: NamedFiles = .{};
+            defer named.deinit(a);
+            try named.addFromDir(a, dir.fd, "pkg");
+            var node: qsyaml.Node = .{ .scalar = .{ .text = @constCast("x ./y"), .style = .plain, .line = 1, .col = 1 } };
+            try named.addNode(a, "pkg", &node);
+            try std.testing.expect(named.paths.contains("pkg/tools/gen") and named.paths.contains("pkg/y"));
+        }
+    }.body, .{pkg});
+    try std.testing.expect(runs >= 1);
 }
 
 test "#362: detectNativeBinaryMagic and scanPath flag Unix ar static archives (.a) and WebAssembly (.wasm)" {

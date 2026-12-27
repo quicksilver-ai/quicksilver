@@ -95,6 +95,7 @@ scripts/test-qpk-unknown-device-prompt.py	ci:ci.yml:quickpack-projects-linux,ci:
 scripts/test-qpk-zig-build-cache.sh	ci:ci.yml:quickpack-projects-linux,ci:release-qpk.yml:stage	always	quickpack	-
 scripts/test-qquant-cli.sh	ci:ci.yml:macos-ci:cpu	always	quickquant	-
 scripts/test-qsrv-stdio.sh	ci:ci.yml:macos-ci:cpu	always	quickserve	-
+scripts/test-readme-quickstart.sh	manual	-	quickpack	README quickstart end to end; needs network, a commit on GitHub and the pinned Metal compiler; runs before a release and for batches that touch qpk, until the Mac test run gets its step
 scripts/test-tag-qpk-packages.sh	ci:ci.yml:quickpack-projects-linux,ci:release-qpk.yml:stage	always	quickpack	-
 scripts/test-toolchain-identity.sh	ci:ci.yml:macos-ci:gpu	always	ci	-
 scripts/test-vl-d-c-gates.sh	ci:ci.yml:macos-ci:gpu	always	ci	-
