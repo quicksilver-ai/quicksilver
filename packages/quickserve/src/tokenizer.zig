@@ -515,6 +515,15 @@ fn dirHasRegularFile(allocator: Allocator, dir_path: []const u8, name: []const u
     return st_opt != null;
 }
 
+fn dirIsMissing(allocator: Allocator, dir_path: []const u8) bool {
+    var dir = fsopen.openDir(allocator, fsopen.CWD, dir_path, .{
+        .source = .typed,
+        .max_bytes = 0,
+    }) catch |err| return err == error.NotFound;
+    dir.close();
+    return false;
+}
+
 /// Formats an early, actionable startup diagnostic when `qt.Tokenizer.openModelDir` fails
 /// (runs before engine open so packs lacking `tokenizer.json` fail immediately without loading weights).
 pub fn formatOpenModelDirErrorAlloc(
@@ -523,6 +532,9 @@ pub fn formatOpenModelDirErrorAlloc(
     err: anyerror,
     detail: []const u8,
 ) Allocator.Error![]u8 {
+    if (dirIsMissing(allocator, model_dir)) {
+        return std.fmt.allocPrint(allocator, "qsrv: model directory '{s}' does not exist.", .{model_dir});
+    }
     if ((err == error.NotFound or err == error.FileNotFound) and !dirHasRegularFile(allocator, model_dir, "tokenizer.json")) {
         const alt_name: ?[]const u8 = if (dirHasRegularFile(allocator, model_dir, "tiktoken.model"))
             "tiktoken.model"

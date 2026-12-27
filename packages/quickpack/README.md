@@ -312,7 +312,7 @@ If `~/.local/bin` is not on your `PATH`, `qpk` adds a line to the start file of 
 
 `qpk` looks for `quickpack.yaml` only in the current folder, not in the folders above it. So run `qpk add` in the main folder of your project. With `--local`, `qpk add` and `qpk install` never install for your user.
 
-Some packages of Quicksilver have a short name, for example `qsrv` in `qpk install qsrv`. The short names are `qsrv`, `quickserve` and `quickdevice`. All three fail with qpk 0.6.0 ([#1784](https://github.com/quicksilver-ai/quicksilver/issues/1784)). They work from qpk 0.7.0 on. Until then, build `qsrv` from the repository as the [quickserve README](../quickserve/README.md#build-from-source) shows. The command `quickdevice` comes with the [released `qpk`](#install), or you can [build it](../quickdevice/README.md#commands). [QUICKPACK-DESIGN.md](../../docs/QUICKPACK-DESIGN.md#user-installs-and-commands) has all rules.
+Some packages of Quicksilver have a short name, for example `qsrv` in `qpk install qsrv`. The short names are `qsrv`, `qslv`, `quickserve` and `quickdevice`. `qslv` is a second name of `qsrv`. All four fail with qpk 0.6.0 ([#1784](https://github.com/quicksilver-ai/quicksilver/issues/1784)), and qpk 0.6.0 does not know the name `qslv` at all. They work from qpk 0.7.0 on. Until then, build `qsrv` from the repository as the [quickserve README](../quickserve/README.md#build-from-source) shows. The command `quickdevice` comes with the [released `qpk`](#install), or you can [build it](../quickdevice/README.md#commands). [QUICKPACK-DESIGN.md](../../docs/QUICKPACK-DESIGN.md#user-installs-and-commands) has all rules.
 
 ### Go back
 

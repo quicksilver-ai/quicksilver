@@ -874,42 +874,24 @@ fn buildInteractiveChoice(
     const total = compat_items.items.len + incompat_items.items.len;
     if (total <= 1) return null;
 
-    var default_idx: usize = 0;
-    var found_default = false;
-    for (compat_items.items, 0..) |it, i| {
-        if (it.selectable) {
-            default_idx = i;
-            found_default = true;
-            break;
-        }
-    }
-    if (!found_default) {
-        for (incompat_items.items, 0..) |it, i| {
-            if (it.selectable) {
-                default_idx = compat_items.items.len + i;
-                found_default = true;
-                break;
-            }
-        }
-    }
-    if (!found_default) return null;
+    // Only the plain match is a default: it is what a run without a terminal uses.
+    const default_idx: ?usize = if (plain_sel.chain.len > 0) 0 else null;
 
     const sections = [_]qterm.ChoiceSection{
         .{ .heading = "Compatible recipes", .items = compat_items.items },
         .{ .heading = "Incompatible recipes", .items = incompat_items.items },
     };
 
-    const chosen = qterm.readChoice(
+    const chosen = (qterm.readChoiceOrNone(
         picker.reader,
         picker.writer,
         "Choose a serving recipe",
         &sections,
         default_idx,
-        true,
     ) catch |err| switch (err) {
         error.EndOfStream => return error.EndOfStream,
         else => return null,
-    };
+    }) orelse return null;
 
     const target = if (chosen.section_index == 0)
         compat_targets.items[chosen.item_index]

@@ -1907,6 +1907,26 @@ test "quickserve tokenizer: clear early diagnostic when weight directory lacks t
         try std.testing.expect(std.mem.indexOf(u8, msg, "missing tokenizer.json") != null);
         try std.testing.expect(std.mem.indexOf(u8, msg, "tiktoken.model") == null);
     }
+
+    // 4. A directory that does not exist is named as such, not as a pack without tokenizer.json.
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+        defer gpa.free(root);
+        const dir_path = try std.fs.path.join(gpa, &.{ root, "no-such-model" });
+        defer gpa.free(dir_path);
+
+        const open_err = if (qt.Tokenizer.openModelDir(io, gpa, dir_path)) |t| {
+            var mut_t = t;
+            mut_t.deinit();
+            return error.TestUnexpectedResult;
+        } else |e| e;
+        const msg = try qs.tokenizer.formatOpenModelDirErrorAlloc(gpa, dir_path, open_err, "");
+        defer gpa.free(msg);
+        try std.testing.expect(std.mem.indexOf(u8, msg, "no-such-model' does not exist") != null);
+        try std.testing.expect(std.mem.indexOf(u8, msg, "tokenizer.json") == null);
+    }
 }
 
 test "quicktok (#1619): DecodeStream flushes tail bytes at EOS and </think>, tokenBytesAlloc preserves raw bytes" {

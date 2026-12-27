@@ -866,6 +866,13 @@ pub const rows = [_]Row{
                 .remover = "none: build.zig configure-time adapter presence guard",
             },
             .{
+                .site = .{ .path = "packages/quicktok/build.zig", .decl = "defaultAdapterDir" },
+                .name = "statFile",
+                .count = 1,
+                .reason = "configure-time check in build.zig whether qpk installed this tree",
+                .remover = "none: build.zig configure-time adapter lookup",
+            },
+            .{
                 .site = .{ .path = "packages/quicktok/build.zig", .decl = "createMlxServeTextModule" },
                 .name = "readFileAlloc",
                 .count = 2,
@@ -1282,6 +1289,13 @@ pub const rows = [_]Row{
                 .name = "typed",
                 .count = 1,
                 .reason = "CLI --model / weight directory anchor for missing-tokenizer diagnostic",
+                .remover = "none: audited typed source",
+            },
+            .{
+                .site = .{ .path = "packages/quickserve/src/tokenizer.zig", .decl = "dirIsMissing" },
+                .name = "typed",
+                .count = 1,
+                .reason = "CLI --model / weight directory existence check for the missing-directory diagnostic",
                 .remover = "none: audited typed source",
             },
             .{
@@ -2693,6 +2707,14 @@ pub const rows = [_]Row{
             },
             .{
                 .site = .{ .path = "packages/quicktok/build.zig", .decl = "build" },
+                .name = "std.Build",
+                .count = 1,
+                .allow_type = true,
+                .reason = "Zig build script type signature",
+                .remover = "none: build.zig build graph",
+            },
+            .{
+                .site = .{ .path = "packages/quicktok/build.zig", .decl = "defaultAdapterDir" },
                 .name = "std.Build",
                 .count = 1,
                 .allow_type = true,
