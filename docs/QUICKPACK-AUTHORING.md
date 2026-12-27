@@ -4,6 +4,18 @@ This guide documents how to canonically author, build, inspect, and publish Quic
 
 For package manager internals and lockfile design, see [QUICKPACK-DESIGN.md](QUICKPACK-DESIGN.md). For vendoring non-Quicksilver repositories, see [QUICKPACK-ADAPTERS.md](QUICKPACK-ADAPTERS.md). For dependency patches, see [QUICKPACK-PATCHES.md](QUICKPACK-PATCHES.md).
 
+### Installing `qpk`
+
+```sh
+# Homebrew (macOS arm64 and Linux)
+brew install quicksilver-ai/tap/qpk
+
+# Signed installer script
+curl -fsSL https://raw.githubusercontent.com/quicksilver-ai/quicksilver/main/scripts/install-qpk.sh | sh
+```
+
+See [QUICKPACK-SUPPORT.md](QUICKPACK-SUPPORT.md#install-qpk) for publisher key verification and `qpk install qsrv`.
+
 ---
 
 ## 1. Canonical Package Layout

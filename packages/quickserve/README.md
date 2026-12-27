@@ -18,7 +18,23 @@ Do not use it in these cases:
 
 ## Install with qpk
 
-The command for this is `qpk install qsrv`. It fails today because the packages that it needs have no published versions ([#1784](https://github.com/quicksilver-ai/quicksilver/issues/1784)). Until that is fixed, [build `qsrv`](#build-it) from the repository.
+First install [`qpk`](../quickpack/README.md#install-with-qpk) with Homebrew or the signed installer script:
+
+```sh
+# Homebrew
+brew install quicksilver-ai/tap/qpk
+
+# Installer script
+curl -fsSL https://raw.githubusercontent.com/quicksilver-ai/quicksilver/main/scripts/install-qpk.sh | sh
+```
+
+Then install `qsrv` with `qpk`:
+
+```sh
+qpk install qsrv
+```
+
+While source installs of `qsrv` are being finished ([#1784](https://github.com/quicksilver-ai/quicksilver/issues/1784)), [build `qsrv`](#build-it) from the repository if no ready-built release is available yet.
 
 To install an engine and weights for `qsrv` with `qpk`, see [With a real model](#with-a-real-model).
 

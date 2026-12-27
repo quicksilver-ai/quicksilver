@@ -10,6 +10,8 @@ Do not use it when one owner holds a plain pointer for the whole life of the obj
 
 ## Install with qpk
 
+First install [`qpk`](../quickpack/README.md#install-with-qpk) with Homebrew (`brew install quicksilver-ai/tap/qpk`) or the installer script (`curl -fsSL https://raw.githubusercontent.com/quicksilver-ai/quicksilver/main/scripts/install-qpk.sh | sh`).
+
 Run this in a [`qpk` project](../quickpack/README.md#example):
 
 ```sh

@@ -41,7 +41,17 @@ Quickpack 0.6.0 accepts the `backend:<name>` shorthands that the [backend status
 
 ## Quickstart (`qpk`, `quickdevice`, and `qsrv`)
 
-`qpk install qsrv` and `qpk install quickdevice` fail today ([#1784](https://github.com/quicksilver-ai/quicksilver/issues/1784)). Build the three commands from this repository with Zig 0.17.1. Run these commands in the repository root. The second one downloads the tokenizer code from GitHub.
+Install `qpk` and `quickdevice` with Homebrew or the signed installer script ([QUICKPACK-SUPPORT.md](docs/QUICKPACK-SUPPORT.md#install-qpk)):
+
+```sh
+# Homebrew (macOS arm64 and Linux)
+brew install quicksilver-ai/tap/qpk
+
+# Installer script (verifies SHA256SUMS.sig against the pinned key)
+curl -fsSL https://raw.githubusercontent.com/quicksilver-ai/quicksilver/main/scripts/install-qpk.sh | sh
+```
+
+`qsrv` is installed by `qpk` via `qpk install qsrv`. While source installs of `qsrv` are being finished ([#1784](https://github.com/quicksilver-ai/quicksilver/issues/1784)), you can also build `qpk`, `quickdevice`, and `qsrv` directly from this repository with Zig 0.17.1 (run in the repository root; the second command downloads the tokenizer code from GitHub):
 
 ```sh
 zig build qpk quickdevice -Doptimize=ReleaseSafe -Dprecompile-metal=false

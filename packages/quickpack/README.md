@@ -12,7 +12,17 @@ It is not a general package manager for Zig or C libraries. It installs files an
 
 ## Install with qpk
 
-`qpk` does not install itself. Build it from the repository, as the next section shows, or [install a released version](../../docs/QUICKPACK-SUPPORT.md).
+`qpk` does not install itself. Install a released version of `qpk` (which also installs [`quickdevice`](../quickdevice/README.md)) with Homebrew or the signed installer script:
+
+```sh
+# Homebrew (macOS arm64 and Linux)
+brew install quicksilver-ai/tap/qpk
+
+# Installer script (verifies SHA256SUMS.sig against the pinned key)
+curl -fsSL https://raw.githubusercontent.com/quicksilver-ai/quicksilver/main/scripts/install-qpk.sh | sh
+```
+
+See [QUICKPACK-SUPPORT.md](../../docs/QUICKPACK-SUPPORT.md#publisher-key-verification) to check the publisher key manually before running the installer, or build `qpk` from the repository as the next section shows.
 
 ## Build it
 

@@ -44,7 +44,17 @@ These small packages support the others:
 
 ## Install a package with qpk
 
-[`qpk`](quickpack/README.md) downloads a package into your project and records the exact version, so you need no copy of this repository. Run this in the folder with your `quickpack.yaml`. It installs qsyaml and qsgate, which qsyaml needs:
+First install [`qpk`](quickpack/README.md) (which also installs `quickdevice`) with Homebrew or the signed installer script:
+
+```sh
+# Homebrew
+brew install quicksilver-ai/tap/qpk
+
+# Installer script
+curl -fsSL https://raw.githubusercontent.com/quicksilver-ai/quicksilver/main/scripts/install-qpk.sh | sh
+```
+
+`qpk` downloads a package into your project and records the exact version, so you need no copy of this repository. Run this in the folder with your `quickpack.yaml`. It installs qsyaml and qsgate, which qsyaml needs:
 
 ```sh
 qpk add --kind lib github:quicksilver-ai/quicksilver//packages/qsgate

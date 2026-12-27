@@ -12,6 +12,8 @@ It has no C interface.
 
 ## Install with qpk
 
+First install [`qpk`](../quickpack/README.md#install-with-qpk) with Homebrew (`brew install quicksilver-ai/tap/qpk`) or the installer script (`curl -fsSL https://raw.githubusercontent.com/quicksilver-ai/quicksilver/main/scripts/install-qpk.sh | sh`).
+
 This package needs [fsopen](../fsopen/README.md). Add it first. Run this in a [`qpk` project](../quickpack/README.md#example):
 
 ```sh

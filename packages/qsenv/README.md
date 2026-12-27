@@ -10,6 +10,8 @@ Do not use it for the variables of your own program. The table is fixed when qse
 
 ## Install with qpk
 
+First install [`qpk`](../quickpack/README.md#install-with-qpk) with Homebrew (`brew install quicksilver-ai/tap/qpk`) or the installer script (`curl -fsSL https://raw.githubusercontent.com/quicksilver-ai/quicksilver/main/scripts/install-qpk.sh | sh`).
+
 Run this in a [`qpk` project](../quickpack/README.md#example):
 
 ```sh

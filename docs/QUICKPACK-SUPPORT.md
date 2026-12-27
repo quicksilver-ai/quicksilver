@@ -46,6 +46,20 @@ The release workflow, [release-qpk.yml](../.github/workflows/release-qpk.yml), a
 - Before you cut the next release tag, change the deployment tag policy of the `qpk-release` environment from the single tag `qpk-v0.6.0` to the pattern `qpk-v*`. This is a manual repository setting.
 - CI artifacts expire under the repository retention settings.
 
+### Install `qpk`
+
+Both methods install `qpk` and `quickdevice` together on macOS (`darwin-arm64`) and Linux (`linux-x86_64`, `linux-arm64`):
+
+```sh
+# Homebrew
+brew install quicksilver-ai/tap/qpk
+
+# Signed installer script (verifies SHA256SUMS.sig against the pinned publisher key before unpacking)
+curl -fsSL https://raw.githubusercontent.com/quicksilver-ai/quicksilver/main/scripts/install-qpk.sh | sh
+```
+
+Once `qpk` is installed, install `qsrv` with `qpk install qsrv` (see the [quickserve README](../packages/quickserve/README.md#install-with-qpk)).
+
 ### Publisher key verification
 
 Verify `release.pem` independently against the pinned `quicksilver-ai/quicksilver` release public key before you trust release assets:

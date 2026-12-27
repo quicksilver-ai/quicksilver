@@ -12,7 +12,17 @@ Use it when a program must behave differently on different GPUs, for example on 
 
 ## Install with qpk
 
-Run this in a [`qpk` project](../quickpack/README.md#example):
+To get the `quickdevice` command, install [`qpk`](../quickpack/README.md#install-with-qpk) with Homebrew or the signed installer script — both install `qpk` and `quickdevice` together:
+
+```sh
+# Homebrew
+brew install quicksilver-ai/tap/qpk
+
+# Installer script
+curl -fsSL https://raw.githubusercontent.com/quicksilver-ai/quicksilver/main/scripts/install-qpk.sh | sh
+```
+
+To use `quickdevice` as a Zig package or C library, run this in a [`qpk` project](../quickpack/README.md#example):
 
 ```sh
 qpk add --kind lib github:quicksilver-ai/quicksilver//packages/quickdevice

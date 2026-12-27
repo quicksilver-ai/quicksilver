@@ -21,6 +21,8 @@ A backend package is the same code as a separate shared library, called a *plugi
 
 ## Install with qpk
 
+First install [`qpk`](../quickpack/README.md#install-with-qpk) with Homebrew (`brew install quicksilver-ai/tap/qpk`) or the installer script (`curl -fsSL https://raw.githubusercontent.com/quicksilver-ai/quicksilver/main/scripts/install-qpk.sh | sh`).
+
 In a [`qpk` project](../quickpack/README.md#example), run `qpk add backend:metal`, then `qpk install`. The [quickmetal README](quickmetal/README.md#install-with-qpk) explains the steps. `qpk` also accepts `backend:cuda`, but not HIP or HSA.
 
 ## Example
