@@ -567,6 +567,15 @@ pub const SelectedReleaseArchive = struct {
     binaries: []BinaryEntry = &.{},
     selection_note: []u8 = &.{},
 
+    /// Single owner of the locked `archive_sha256` rule for install replay and `--frozen`.
+    /// The lock pins the source archive, or (pre-D3) the ready-built asset that it names.
+    pub fn matchesLockedArchive(self: *const SelectedReleaseArchive, locked_name: ?[]const u8, locked_sha256: []const u8) bool {
+        if (std.ascii.eqlIgnoreCase(&self.source_sha256, locked_sha256)) return true;
+        const name = locked_name orelse return false;
+        if (self.legacy_locked_fallback_sha256) |sha| return std.ascii.eqlIgnoreCase(&sha, locked_sha256);
+        return std.mem.eql(u8, name, self.asset_name) and std.ascii.eqlIgnoreCase(&self.sha256, locked_sha256);
+    }
+
     pub fn deinit(self: *SelectedReleaseArchive, a: Allocator) void {
         a.free(self.tag);
         a.free(self.commit);
@@ -2287,11 +2296,7 @@ pub fn verifyFrozenEntryReleasePin(
             return error.ArchiveDigestMismatch;
         };
         defer sel.deinit(a);
-        const matches_source = std.ascii.eqlIgnoreCase(&sel.source_sha256, expected_arch_sha);
-        const matches_legacy_named = entry.archive_name != null and
-            std.mem.eql(u8, entry.archive_name.?, sel.asset_name) and
-            std.ascii.eqlIgnoreCase(&sel.sha256, expected_arch_sha);
-        if (!matches_source and !matches_legacy_named) {
+        if (!sel.matchesLockedArchive(entry.archive_name, expected_arch_sha)) {
             std.debug.print(
                 "qpk: frozen pin failed for '{s}': release '{s}' archive digest changed (locked={s}, remote_source={s})\n",
                 .{ entry.name, tag, expected_arch_sha, sel.source_sha256 },

@@ -968,7 +968,7 @@ def main():
             # `--repo quicksilver-ai/quicksilver`, official OpenSSL PEM `--asset release.pem` requirement,
             # and end-to-end compatibility with `scripts/install-qpk.sh`.
             run_cmd(["git", "remote", "add", "gh_origin", "https://github.com/quicksilver-ai/quicksilver.git"], cwd=repo_dir)
-            run_cmd(["git", "config", f"url.file://{remote_dir}.insteadOf", "https://github.com/quicksilver-ai/quicksilver.git"], cwd=repo_dir)
+            run_cmd(["git", "config", "--add", f"url.file://{remote_dir}.insteadOf", "https://github.com/quicksilver-ai/quicksilver.git"], cwd=repo_dir)
 
             t12_stage = os.path.join(work, "t12-assets")
             os.makedirs(t12_stage)
@@ -2322,19 +2322,54 @@ def main():
         pb_asset_obj = [a for a in rel_pb_meta["assets"] if a.get("kind") == "prebuilt"][0]
         src_asset_obj = [a for a in rel_pb_meta["assets"] if a.get("name") == rel_pb_meta["source_archive"]][0]
         d3_lock_src = open(os.path.join(consumer_t14, "quickpack.lock"), "r", encoding="utf-8").read()
-        legacy_lock = d3_lock_src.replace(
-            f"archive_sha256: {src_asset_obj['sha256']}",
-            f"archive_name: {pb_asset_obj['name']}\n        archive_sha256: {pb_asset_obj['sha256']}",
-            1,
+        legacy_lock, n_kind = re.subn(
+            r"(?m)^( +)(archive_kind: .*)$",
+            lambda mt: f"{mt.group(1)}archive_name: {pb_asset_obj['name']}\n{mt.group(0)}",
+            d3_lock_src,
         )
-        assert f"archive_name: {pb_asset_obj['name']}" in legacy_lock, legacy_lock
+        assert n_kind == 1 and legacy_lock.count(src_asset_obj["sha256"]) == 1, d3_lock_src
+        legacy_lock = legacy_lock.replace(src_asset_obj["sha256"], pb_asset_obj["sha256"])
+        # The resolution digest covers the package block, so an older qpk wrote it over these fields.
+        legacy_res = _compute_t14_v5_resolution(legacy_lock)
+        legacy_lock = re.sub(r"(?m)^    resolution: .*$", f'    resolution: "{legacy_res}"', legacy_lock)
         with open(os.path.join(consumer_legacy_d3, "quickpack.lock"), "w", encoding="utf-8") as lf:
             lf.write(legacy_lock)
+        legacy_origin = os.path.join(consumer_legacy_d3, ".quickpack/libs/pkg-prebuilt/origin.txt")
         legacy_env = d2_env.copy()
-        legacy_env["QUICKPACK_HOME"] = os.path.join(work, "t17-legacy-d3-qpk-home")
-        r_leg = run_cmd([qpk, "install", "--frozen", "--endpoint", "cpu"], cwd=consumer_legacy_d3, env=legacy_env)
-        assert "not trusted" in r_leg.stderr or "building from source" in r_leg.stderr, r_leg.stderr
-        assert open(os.path.join(consumer_legacy_d3, ".quickpack/libs/pkg-prebuilt/origin.txt")).read().strip() == "from-source-archive"
+        for mode_i, mode_args in enumerate([["--frozen"], []]):
+            legacy_env["QUICKPACK_HOME"] = os.path.join(work, f"t17-legacy-d3-qpk-home-{mode_i}")
+            r_leg = run_cmd([qpk, "install", *mode_args, "--endpoint", "cpu"], cwd=consumer_legacy_d3, env=legacy_env)
+            assert "third-party ready-built package has no trusted publisher key" in r_leg.stderr, r_leg.stderr
+            assert open(legacy_origin).read().strip() == "from-source-archive"
+            shutil.rmtree(os.path.join(consumer_legacy_d3, ".quickpack"))
+
+        # The same lock must refuse a source archive that was replaced in the unsigned release,
+        # although the ready-built digest that the lock names is unchanged.
+        src_file = state.releases["pkg-prebuilt-v0.1.0"]["assets"][src_asset_obj["name"]]
+        saved = {p: open(p, "rb").read() for p in (src_file, rel_json_file, sums_file, sig_file)}
+        try:
+            repack = os.path.join(work, "t17-repack")
+            os.makedirs(repack)
+            run_cmd(["tar", "-xzf", src_file, "-C", repack])
+            swapped = list(Path(repack).rglob("origin.txt"))
+            assert len(swapped) == 1, swapped
+            swapped[0].write_text("replaced-source\n")
+            run_cmd(["tar", "-czf", src_file, "-C", repack, *sorted(os.listdir(repack))])
+            old_sha, new_sha = src_asset_obj["sha256"], sha256_file(src_file)
+            rel_raw = saved[rel_json_file].decode("utf-8").replace(old_sha, new_sha).encode("utf-8")
+            Path(rel_json_file).write_bytes(rel_raw)
+            sums_raw = saved[sums_file].decode("utf-8").replace(old_sha, new_sha)
+            sums_raw = sums_raw.replace(hashlib.sha256(saved[rel_json_file]).hexdigest(), hashlib.sha256(rel_raw).hexdigest())
+            Path(sums_file).write_text(sums_raw, encoding="utf-8")
+            for mode_i, mode_args in enumerate([["--frozen"], []]):
+                legacy_env["QUICKPACK_HOME"] = os.path.join(work, f"t17-legacy-swap-qpk-home-{mode_i}")
+                r_swap = run_cmd([qpk, "install", *mode_args, "--endpoint", "cpu"], cwd=consumer_legacy_d3, env=legacy_env, check=False)
+                assert r_swap.returncode != 0, f"replaced source archive installed with {mode_args}"
+                assert "does not match the source tree digest" in r_swap.stderr, r_swap.stderr
+                assert not os.path.exists(legacy_origin)
+        finally:
+            for p, raw in saved.items():
+                Path(p).write_bytes(raw)
 
         print("PASS T17 (#1865 + #1867): concurrent qpk trust writers, undecodable key refusal, legacy pre-D3 untrusted fallback")
 

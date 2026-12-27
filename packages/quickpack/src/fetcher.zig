@@ -4106,18 +4106,7 @@ pub fn installDepWithOptions(
                             }
                             if (!options.allow_resolution) {
                                 if (options.locked_archive_sha256) |locked_ash| {
-                                    // Under D3, `quickpack.lock` pins the source archive SHA-256;
-                                    // accept legacy pre-D3 locks that pinned the chosen asset's SHA-256
-                                    // only when `locked_archive_name` also matches `sel.asset_name`.
-                                    const matches_source = std.ascii.eqlIgnoreCase(&sel.source_sha256, locked_ash);
-                                    const matches_legacy_named = options.locked_archive_name != null and
-                                        std.mem.eql(u8, options.locked_archive_name.?, sel.asset_name) and
-                                        std.ascii.eqlIgnoreCase(&sel.sha256, locked_ash);
-                                    const matches_legacy_fallback = if (sel.legacy_locked_fallback_sha256) |fb_sha|
-                                        std.ascii.eqlIgnoreCase(&fb_sha, locked_ash)
-                                    else
-                                        false;
-                                    if (!matches_source and !matches_legacy_named and !matches_legacy_fallback) {
+                                    if (!sel.matchesLockedArchive(options.locked_archive_name, locked_ash)) {
                                         std.debug.print(
                                             "qpk: locked release archive digest mismatch for '{s}' (locked={s}, remote_source={s})\n",
                                             .{ dep.name, locked_ash, sel.source_sha256 },
@@ -4237,6 +4226,18 @@ pub fn installDepWithOptions(
                                     release_fetch.Error.IoFailed => FetchError.IoFailed,
                                     else => FetchError.SecurityScanFailed,
                                 };
+                                if (!options.allow_resolution and sel.legacy_locked_fallback_sha256 != null) {
+                                    // The old lock's archive digest names the ready-built asset, so only its
+                                    // source tree digest pins this unsigned source archive.
+                                    const pinned = if (options.locked_source_sha256) |*want| std.mem.eql(u8, want, &extracted_digest) else false;
+                                    if (!pinned) {
+                                        std.debug.print(
+                                            "qpk: source archive for '{s}' does not match the source tree digest in {s}; check the release, then run `qpk lock` to refresh the lockfile\n",
+                                            .{ dep.name, manifest.LOCK_FILE },
+                                        );
+                                        return FetchError.HashMismatch;
+                                    }
+                                }
                                 computed_pre_digest = extracted_digest;
                             }
                             resolved_commit = try lowerHexAlloc(allocator, expected.slice());
