@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Headless conformance tests for `quickgroup-ops`:
 //! - Every declared entry exists in its single-owner `.qk.hpp` unit with zero duplicates.
-//! - Legacy `src/metal/qs_ops.metal` has been retired (`OPS_MSL` removed from `qs.ops`).
+//! - Legacy `src/metal/qs_ops.metal` has been retired (`OPS_MSL` removed from `ops_host.ops`).
 //! - `backends.tsv` declares each standalone unit's Metal-only math mode (`.mlx_safe` for `qs_ops_matmul_mlx` and `qs_ops_sdpa`; `.precise` for `copy` and `layout`); `ops_matmul` and `ops_norm_reduce` are KGDAG-generated.
 
 const std = @import("std");
@@ -9,6 +9,12 @@ const qs = @import("quicksilver");
 const kg_ops = @import("quickgroup_ops");
 const fusion = @import("quickgroup_fusion");
 const ops_graphs = @import("ops_graphs");
+const ops_host = @import("quickgroup_ops_host");
+
+test {
+    _ = @import("host_tests.zig");
+    _ = @import("op_contract_tests.zig");
+}
 
 fn hasKernelDef(msl: []const u8, entry: []const u8, buf: []u8) !bool {
     const sig = try std.fmt.bufPrint(buf, "kernel void {s}(", .{entry});
@@ -20,7 +26,7 @@ fn hasKernelDef(msl: []const u8, entry: []const u8, buf: []u8) !bool {
 }
 
 test "quickgroup-ops: all declared unit entries are unique, present in unit MSL, and legacy OPS_MSL is retired" {
-    try std.testing.expect(!@hasDecl(qs.ops, "OPS_MSL"));
+    try std.testing.expect(!@hasDecl(ops_host.ops, "OPS_MSL"));
     try std.testing.expect(!@hasDecl(kg_ops, "MATMUL_MSL"));
     try std.testing.expect(!@hasDecl(kg_ops, "NORM_REDUCE_MSL"));
     try std.testing.expect(std.mem.indexOf(u8, kg_ops.PACKAGE_MANIFEST, "name: quickgroup-ops") != null);
@@ -84,12 +90,12 @@ test "quickgroup-ops: all declared unit entries are unique, present in unit MSL,
     try std.testing.expectEqual(expected_total, seen.count());
 
     // Pin runtime OpsMatmulParams and ops_norm_reduce HostParams layouts and buffer slot indices to KGDAG ABIs.
-    try std.testing.expectEqual(@sizeOf(ops_graphs.OpsMatmulParams), @sizeOf(qs.ops.OpsMatmulParams));
-    try std.testing.expectEqual(@alignOf(ops_graphs.OpsMatmulParams), @alignOf(qs.ops.OpsMatmulParams));
-    try std.testing.expectEqual(@sizeOf(ops_graphs.OpsRmsNormParams), @sizeOf(qs.ops.OpsRmsNormParams));
-    try std.testing.expectEqual(@sizeOf(ops_graphs.OpsRopeStaticParams), @sizeOf(qs.ops.OpsRopeStaticParams));
-    try std.testing.expectEqual(@sizeOf(ops_graphs.OpsRopeDynamicParams), @sizeOf(qs.ops.OpsRopeDynamicParams));
-    try std.testing.expectEqual(@sizeOf(ops_graphs.OpsReduceParams), @sizeOf(qs.ops.OpsReduceParams));
+    try std.testing.expectEqual(@sizeOf(ops_graphs.OpsMatmulParams), @sizeOf(ops_host.ops.OpsMatmulParams));
+    try std.testing.expectEqual(@alignOf(ops_graphs.OpsMatmulParams), @alignOf(ops_host.ops.OpsMatmulParams));
+    try std.testing.expectEqual(@sizeOf(ops_graphs.OpsRmsNormParams), @sizeOf(ops_host.ops.OpsRmsNormParams));
+    try std.testing.expectEqual(@sizeOf(ops_graphs.OpsRopeStaticParams), @sizeOf(ops_host.ops.OpsRopeStaticParams));
+    try std.testing.expectEqual(@sizeOf(ops_graphs.OpsRopeDynamicParams), @sizeOf(ops_host.ops.OpsRopeDynamicParams));
+    try std.testing.expectEqual(@sizeOf(ops_graphs.OpsReduceParams), @sizeOf(ops_host.ops.OpsReduceParams));
     const nt_abi = comptime fusion.params.deriveRootAbiLayout(ops_graphs.graph_ops_bf16_gemm_nt.single, .metal);
     try std.testing.expectEqual(@as(usize, 3), nt_abi.buffers.len);
     try std.testing.expectEqual(@as(u8, 3), nt_abi.params_buffer_index);
@@ -124,8 +130,8 @@ test "quickgroup-ops: qs_ops_abi.h matches Zig leaf byte-for-byte with zero hand
     try std.testing.expectEqualStrings(kg_ops.ops_abi.PORTABLE_HEADER, kg_ops.ABI_HEADER_FILE);
     try std.testing.expect(!@hasDecl(kg_ops.ops_abi, "QsRopeParams"));
     try std.testing.expect(!@hasDecl(kg_ops.ops_abi, "QsReduceParams"));
-    try std.testing.expect(!@hasDecl(qs.ops, "QsRopeParams"));
-    try std.testing.expect(!@hasDecl(qs.ops, "QsReduceParams"));
+    try std.testing.expect(!@hasDecl(ops_host.ops, "QsRopeParams"));
+    try std.testing.expect(!@hasDecl(ops_host.ops, "QsReduceParams"));
     // Pin #519 single-owner QS_OPS_TG_WIDTH & QS_REDUCE_OP_* in generated ops_norm_reduce units.
     for (kg_ops.NORM_REDUCE_ENTRIES) |entry| {
         const fu = qs.metal_units.findFusion(entry) orelse return error.MissingGeneratedFusionUnit;
@@ -136,9 +142,9 @@ test "quickgroup-ops: qs_ops_abi.h matches Zig leaf byte-for-byte with zero hand
     try std.testing.expect(std.mem.indexOf(u8, kg_ops.LAYOUT_SOURCE, "struct QsBcastElemParams") == null);
     try std.testing.expect(std.mem.indexOf(u8, kg_ops.MATMUL_MLX_SOURCE, "struct QsGemmParams") == null);
     try std.testing.expect(std.mem.indexOf(u8, kg_ops.SDPA_SOURCE, "struct QsSdpaParams") == null);
-    try std.testing.expect(qs.ops.QsGemmParams == kg_ops.ops_abi.QsGemmParams);
-    try std.testing.expect(qs.ops.ReduceOp == kg_ops.ops_abi.ReduceOp);
-    try std.testing.expect(qs.ops.ElemOp == kg_ops.ops_abi.ElemOp);
+    try std.testing.expect(ops_host.ops.QsGemmParams == kg_ops.ops_abi.QsGemmParams);
+    try std.testing.expect(ops_host.ops.ReduceOp == kg_ops.ops_abi.ReduceOp);
+    try std.testing.expect(ops_host.ops.ElemOp == kg_ops.ops_abi.ElemOp);
 }
 
 test "quickgroup-ops: ops_matmul cores fail closed on unconsumed k_fold, index, act_prepass, and store chains" {

@@ -185,7 +185,7 @@ pub fn quantizeBf16Matrix(
 }
 
 /// Separate-buffer MLX Affine Q4-G64 layout (`weights [N, K/8] u32`, `scales [N, K/64] bf16`, `biases [N, K/64] bf16`)
-/// matching `quicksilver.ops.q4G64Gemm` directly.
+/// matching `quickgroup_ops_host.ops.q4G64Gemm` directly.
 pub const QuantizedQ4Matrix = struct {
     weights_u32: []u32,
     scales_bf16: []u16,

@@ -925,10 +925,10 @@ test "quickdraft.c_abi: QdPlannerConfig defaults match SpecPlanner.init(.{})" {
     }
 }
 
-test "quickdraft.c_abi: extern struct size/offset pins, end-to-end qd_* FFI v3, ABI refusal, proposal_kind & qd_last_error" {
+test "quickdraft.c_abi: extern struct size/offset pins, end-to-end qd_* FFI v4, ABI refusal, proposal_kind & qd_last_error" {
     const c = qd.c_abi;
 
-    // Pinned ABI v3 layout checks matching `include/quickdraft.h`.
+    // Pinned ABI v4 layout checks matching `include/quickdraft.h`.
     try std.testing.expectEqual(@as(usize, 3104), @sizeOf(c.QdVerifyResult));
     try std.testing.expectEqual(@as(usize, 16), @offsetOf(c.QdVerifyResult, "accepted_nodes"));
     try std.testing.expectEqual(@as(usize, 1040), @offsetOf(c.QdVerifyResult, "emitted_tokens"));
@@ -944,12 +944,12 @@ test "quickdraft.c_abi: extern struct size/offset pins, end-to-end qd_* FFI v3, 
     try std.testing.expectEqual(@as(usize, 1056), @sizeOf(c.QdSlotKvOp));
     try std.testing.expectEqual(@as(usize, 32), @offsetOf(c.QdSlotKvOp, "compact_src_rows"));
 
-    // Version exports and old-ABI refusal (v2 and 0 refused; v3 accepted).
-    try std.testing.expectEqual(@as(u32, 3), c.qd_abi_version());
+    // Version exports and old-ABI refusal (v3 and 0 refused; v4 accepted).
+    try std.testing.expectEqual(@as(u32, 4), c.qd_abi_version());
     try std.testing.expectEqual(c.QD_VERSION_PACKED, c.qd_version());
-    try std.testing.expectEqualStrings("0.3.0", std.mem.span(c.qd_version_string()));
-    try std.testing.expectEqual(c.QD_ERR_INVALID_ARG, c.qd_check_abi(2));
-    try std.testing.expect(std.mem.indexOf(u8, std.mem.span(c.qd_last_error()), "QD_ABI_VERSION=3") != null);
+    try std.testing.expectEqualStrings("0.4.0", std.mem.span(c.qd_version_string()));
+    try std.testing.expectEqual(c.QD_ERR_INVALID_ARG, c.qd_check_abi(3));
+    try std.testing.expect(std.mem.indexOf(u8, std.mem.span(c.qd_last_error()), "QD_ABI_VERSION=4") != null);
     try std.testing.expectEqual(c.QD_ERR_INVALID_ARG, c.qd_check_abi(0));
     try std.testing.expectEqual(c.QD_OK, c.qd_check_abi(c.QD_ABI_VERSION));
     try std.testing.expectEqualStrings("", std.mem.span(c.qd_last_error()));
@@ -958,7 +958,7 @@ test "quickdraft.c_abi: extern struct size/offset pins, end-to-end qd_* FFI v3, 
     var bad_planner_cfg: c.QdPlannerConfig = .{};
     bad_planner_cfg.abi_version = 2;
     try std.testing.expectEqual(@as(?*c.QdPlanner, null), c.qd_planner_create(&bad_planner_cfg));
-    try std.testing.expect(std.mem.indexOf(u8, std.mem.span(c.qd_last_error()), "QD_ABI_VERSION=3") != null);
+    try std.testing.expect(std.mem.indexOf(u8, std.mem.span(c.qd_last_error()), "QD_ABI_VERSION=4") != null);
 
     // Tree + Verify via C ABI (greedy + stochastic vocab with QdProposalKind).
     const t = c.qd_tree_create() orelse return error.UnexpectedNull;
@@ -973,7 +973,7 @@ test "quickdraft.c_abi: extern struct size/offset pins, end-to-end qd_* FFI v3, 
 
     const argmax = [_]i32{ 20, 30, 99 };
     var vres: c.QdVerifyResult = .{};
-    try std.testing.expectEqual(c.QD_OK, c.qd_verify_greedy(t, &argmax, argmax.len, null, 0, 0, &vres));
+    try std.testing.expectEqual(c.QD_OK, c.qd_verify_greedy(t, &argmax, argmax.len, null, 0, c.QD_EMIT_NO_LIMIT, &vres));
     try std.testing.expectEqual(@as(u32, 3), vres.accepted_nodes_len);
     try std.testing.expectEqual(@as(u32, 3), vres.emitted_len);
     try std.testing.expectEqual(@as(i32, 99), vres.bonus_token);
@@ -987,11 +987,11 @@ test "quickdraft.c_abi: extern struct size/offset pins, end-to-end qd_* FFI v3, 
     const sv_tp = [_]f32{ 0.4, 0.3, 0.2, 0.1, 0.4, 0.3, 0.2, 0.1 };
     const sv_qp = [_]f32{ 0.25, 0.25, 0.25, 0.25, 0.1, 0.5, 0.3, 0.1 };
     var sv_out: c.QdVerifyResult = .{};
-    try std.testing.expectEqual(c.QD_ERR_INVALID_ARG, c.qd_verify_stochastic_vocab(t_sv, 4, &sv_tp, &sv_qp, c.QD_PROPOSAL_POINT_MASS, 7, 1, null, 0, 0, &sv_out));
-    try std.testing.expectEqual(c.QD_ERR_INVALID_ARG, c.qd_verify_stochastic_vocab(t_sv, 4, &sv_tp, null, c.QD_PROPOSAL_Q_ROWS, 7, 1, null, 0, 0, &sv_out));
-    try std.testing.expectEqual(c.QD_ERR_INVALID_ARG, c.qd_verify_stochastic_vocab(t_sv, 4, &sv_tp, null, 99, 7, 1, null, 0, 0, &sv_out));
-    try std.testing.expectEqual(c.QD_OK, c.qd_verify_stochastic_vocab(t_sv, 4, &sv_tp, null, c.QD_PROPOSAL_POINT_MASS, 7, 1, null, 0, 0, &sv_out));
-    try std.testing.expectEqual(c.QD_OK, c.qd_verify_stochastic_vocab(t_sv, 4, &sv_tp, &sv_qp, c.QD_PROPOSAL_Q_ROWS, 7, 1, null, 0, 0, &sv_out));
+    try std.testing.expectEqual(c.QD_ERR_INVALID_ARG, c.qd_verify_stochastic_vocab(t_sv, 4, &sv_tp, &sv_qp, c.QD_PROPOSAL_POINT_MASS, 7, 1, null, 0, c.QD_EMIT_NO_LIMIT, &sv_out));
+    try std.testing.expectEqual(c.QD_ERR_INVALID_ARG, c.qd_verify_stochastic_vocab(t_sv, 4, &sv_tp, null, c.QD_PROPOSAL_Q_ROWS, 7, 1, null, 0, c.QD_EMIT_NO_LIMIT, &sv_out));
+    try std.testing.expectEqual(c.QD_ERR_INVALID_ARG, c.qd_verify_stochastic_vocab(t_sv, 4, &sv_tp, null, 99, 7, 1, null, 0, c.QD_EMIT_NO_LIMIT, &sv_out));
+    try std.testing.expectEqual(c.QD_OK, c.qd_verify_stochastic_vocab(t_sv, 4, &sv_tp, null, c.QD_PROPOSAL_POINT_MASS, 7, 1, null, 0, c.QD_EMIT_NO_LIMIT, &sv_out));
+    try std.testing.expectEqual(c.QD_OK, c.qd_verify_stochastic_vocab(t_sv, 4, &sv_tp, &sv_qp, c.QD_PROPOSAL_Q_ROWS, 7, 1, null, 0, c.QD_EMIT_NO_LIMIT, &sv_out));
 
     // Planner via C ABI.
     const pl = c.qd_planner_create(null) orelse return error.UnexpectedNull;
@@ -1018,7 +1018,7 @@ test "quickdraft.c_abi: extern struct size/offset pins, end-to-end qd_* FFI v3, 
     try std.testing.expectEqual(@as(u8, 2), matched_ord);
     try std.testing.expectEqualSlices(i32, &.{ 7, 8, 9 }, &draft_out);
 
-    // Batch pool via C ABI v3: old ABI version refused before touching pool.
+    // Batch pool via C ABI v4: old ABI version refused before touching pool.
     const pool = c.qd_batch_pool_create(8) orelse return error.UnexpectedNull;
     defer c.qd_batch_pool_destroy(pool);
 
@@ -1031,7 +1031,7 @@ test "quickdraft.c_abi: extern struct size/offset pins, end-to-end qd_* FFI v3, 
     };
     var slot_h: u64 = c.QD_HANDLE_INVALID;
     try std.testing.expectEqual(c.QD_ERR_INVALID_ARG, c.qd_batch_pool_register_slot(pool, &old_abi_slot_cfg, &slot_h));
-    try std.testing.expect(std.mem.indexOf(u8, std.mem.span(c.qd_last_error()), "QD_ABI_VERSION=3") != null);
+    try std.testing.expect(std.mem.indexOf(u8, std.mem.span(c.qd_last_error()), "QD_ABI_VERSION=4") != null);
 
     // Registering controller-backed kind without an attached controller returns QD_ERR_INVALID_STATE.
     const bad_cfg = c.QdSlotConfig{
@@ -2949,11 +2949,43 @@ test "quickdraft.planner (PR 5): grouped .prime barrier, probing, recovery, and 
     try std.testing.expect(dec.chosen_w <= qd.planner.MAX_GROUP_WIDTH);
 }
 
+test "quickdraft.c_abi: max_emit 0 is refused by both verify calls" {
+    const c = qd.c_abi;
+    const t = c.qd_tree_create() orelse return error.UnexpectedNull;
+    defer c.qd_tree_destroy(t);
+    try std.testing.expectEqual(c.QD_OK, c.qd_tree_reset(t, 0));
+    var child: u16 = 0;
+    try std.testing.expectEqual(c.QD_OK, c.qd_tree_add_child(t, 0, 1, 0.5, &child));
+
+    const argmax = [_]i32{ 1, 2 };
+    const probs = [_]f32{ 0, 1, 0, 0, 0, 0, 1, 0 };
+    var res: c.QdVerifyResult = .{};
+
+    // A caller that has 0 tokens left must not get tokens.
+    const greedy_rc = c.qd_verify_greedy(t, &argmax, argmax.len, null, 0, 0, &res);
+    try std.testing.expectEqual(@as(u32, 0), res.emitted_len);
+    try std.testing.expectEqual(c.QD_ERR_INVALID_SHAPE, greedy_rc);
+    try std.testing.expect(std.mem.indexOf(u8, std.mem.span(c.qd_last_error()), "max_emit") != null);
+
+    const vocab_rc = c.qd_verify_stochastic_vocab(t, 4, &probs, null, c.QD_PROPOSAL_POINT_MASS, 7, 1, null, 0, 0, &res);
+    try std.testing.expectEqual(@as(u32, 0), res.emitted_len);
+    try std.testing.expectEqual(c.QD_ERR_INVALID_SHAPE, vocab_rc);
+    try std.testing.expect(std.mem.indexOf(u8, std.mem.span(c.qd_last_error()), "max_emit") != null);
+
+    // 1 is a limit of one token, and the named constant is no limit.
+    for ([_]usize{ 1, c.QD_EMIT_NO_LIMIT }, [_]u32{ 1, 2 }) |max_emit, want| {
+        try std.testing.expectEqual(c.QD_OK, c.qd_verify_greedy(t, &argmax, argmax.len, null, 0, max_emit, &res));
+        try std.testing.expectEqual(want, res.emitted_len);
+        try std.testing.expectEqual(c.QD_OK, c.qd_verify_stochastic_vocab(t, 4, &probs, null, c.QD_PROPOSAL_POINT_MASS, 7, 1, null, 0, max_emit, &res));
+        try std.testing.expectEqual(want, res.emitted_len);
+    }
+}
+
 test "quickdraft.c_abi (PR 5): additive ABI v3 layout pins, controllers, pool reset, GDN, SuffixIndex & RoundSession" {
     const c = qd.c_abi;
 
-    // 1. Additive ABI v3 struct pins (QD_ABI_VERSION stays 3).
-    try std.testing.expectEqual(@as(u32, 3), c.qd_abi_version());
+    // 1. Additive ABI v3 struct pins (v4 did not change them).
+    try std.testing.expectEqual(@as(u32, 4), c.qd_abi_version());
     try std.testing.expectEqual(@as(usize, 32), @sizeOf(c.QdDFlash2Config));
     try std.testing.expectEqual(@as(usize, 28), @offsetOf(c.QdDFlash2Config, "abi_version"));
     try std.testing.expectEqual(@as(usize, 32), @sizeOf(c.QdMtpConfig));
@@ -3066,7 +3098,7 @@ test "quickdraft.c_abi (PR 5): additive ABI v3 layout pins, controllers, pool re
     // Verify greedy: accept 2 drafts (200, 201) + bonus 300.
     const argmax = [_]i32{ 200, 201, 300, 400 };
     var vr: c.QdVerifyResult = .{};
-    try std.testing.expectEqual(c.QD_OK, c.qd_verify_greedy(plan_tree, &argmax, argmax.len, &eos_arr, eos_arr.len, 0, &vr));
+    try std.testing.expectEqual(c.QD_OK, c.qd_verify_greedy(plan_tree, &argmax, argmax.len, &eos_arr, eos_arr.len, c.QD_EMIT_NO_LIMIT, &vr));
 
     var commit1: c.QdSinkCommitPlan = .{};
     // Forged C plan (tampered kind or cap) and duplicate commit without re-planning are refused.

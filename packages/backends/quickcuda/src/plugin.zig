@@ -15,5 +15,5 @@ comptime {
 /// Borrowed NUL-terminated NVRTC source, valid until plugin unload.
 /// Launch qs_rms_norm_f32 with one 32 to 256 thread warp-aligned block per row.
 pub export fn qs_quickcuda_rmsnorm_f32_source() callconv(.c) [*:0]const u8 {
-    return qs.ops.CUDA_RMS_NORM.ptr;
+    return @embedFile("rmsnorm.cu").ptr;
 }

@@ -19,6 +19,7 @@ pub fn main(init: std.process.Init) !void {
     var walk_opts: zigcheck.walk.WalkOptions = .{};
     var report_only = false;
     var list_uncovered = false;
+    var vendored_json_only = false;
 
     var i: usize = 1;
     while (i < args.items.len) : (i += 1) {
@@ -27,6 +28,8 @@ pub fn main(init: std.process.Init) !void {
             report_only = true;
         } else if (std.mem.eql(u8, arg, "--list-uncovered")) {
             list_uncovered = true;
+        } else if (std.mem.eql(u8, arg, "--vendored-json")) {
+            vendored_json_only = true;
         } else if (std.mem.eql(u8, arg, "--resolved-graph")) {
             if (i + 1 >= args.items.len) {
                 std.debug.print("usage: zigcheck --resolved-graph <manifest.tsv>\n", .{});
@@ -76,9 +79,24 @@ pub fn main(init: std.process.Init) !void {
     }
 
     const dir = root_dir orelse {
-        std.debug.print("usage: zigcheck <repo_root> [--skip-root-dir <single_root_dir>] [--report-only] [--list-uncovered] | --resolved-graph <manifest.tsv>\n", .{});
+        std.debug.print("usage: zigcheck <repo_root> [--skip-root-dir <single_root_dir>] [--report-only] [--list-uncovered] [--vendored-json] | --resolved-graph <manifest.tsv>\n", .{});
         std.process.exit(1);
     };
+
+    if (vendored_json_only) {
+        var report: zigcheck.Report = .{};
+        defer report.deinit(gpa);
+        try zigcheck.vendored_json.checkMaterializedMlxServeRequired(gpa, io, dir, &report);
+        if (report.findings.items.len > 0) {
+            for (report.findings.items) |*f| {
+                const line = try f.formatLine(gpa);
+                defer gpa.free(line);
+                std.debug.print("{s}\n", .{line});
+            }
+            if (!report_only) std.process.exit(1);
+        }
+        return;
+    }
 
     if (list_uncovered) {
         var pkgs = try zigcheck.listUncoveredWithOptions(gpa, io, dir, walk_opts, &zigcheck.table.rows, &zigcheck.table.computed_allow);
