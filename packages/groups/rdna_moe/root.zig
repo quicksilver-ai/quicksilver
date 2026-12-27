@@ -21,7 +21,9 @@ pub const PROVENANCE_MANIFEST: []const u8 = @embedFile("PROVENANCE.tsv");
 pub const NOTICE_TEXT: []const u8 = @embedFile("NOTICE");
 
 pub const PIN_PLASM_PR104: []const u8 = "03a86340fd07f29eeaeb0d4f21139b60143998b2";
+pub const PIN_PLASM_63FD4BB: []const u8 = "63fd4bb1407148209e4ceb8939e872fa95b6218f";
 pub const MAX_PREFILL_CHUNK: u32 = 512;
+pub const MAX_PREFILL_MOE_CHUNK: u32 = 8192;
 pub const NUM_EXPERTS: usize = 256;
 pub const TOP_K_EXPERTS: usize = 8;
 pub const HIDDEN_DIM: usize = 2048;
@@ -185,6 +187,29 @@ pub const PREFILL_MOE_SPECS = [_]MoeKernelSpec{
     },
 };
 
+pub const MoeSingleChipSpec = struct {
+    entry: []const u8,
+    kernarg_bytes: u32,
+    workgroup_size: u16,
+    grid_wg: u32, // 0 => dynamic grid = C
+    weight_fmt: ?qf.QuantFormat,
+    yf16: bool = false,
+    rel_path: []const u8,
+    asm_src: []const u8,
+};
+
+/// Modern `ROCm/plasm` `63fd4bb` FP16 WMMA MoE kernels (`gfx1151`, supports `PF_MOE_C <= 8192`):
+/// `hgu` emits FP16 sigma-order `H [C*8][512]`, `hdn` consumes `H` -> F32 or saturated F16 `Ypair`,
+/// and `pf_gemm_moe_combine_h` reduces F16 `Ypair` in ascending `j = 0..7` order into F32 `out`.
+pub const PREFILL_MOE_H16_SPECS = [_]MoeSingleChipSpec{
+    .{ .entry = "pf_gemm_moe_hgu_iq4xs_c2048", .kernarg_bytes = 56, .workgroup_size = 128, .grid_wg = 2048, .weight_fmt = .gguf_iq4_xs, .rel_path = "kernels/gfx1151/pf_gemm_moe_hgu_iq4xs_c2048.s", .asm_src = @embedFile("kernels/gfx1151/pf_gemm_moe_hgu_iq4xs_c2048.s") },
+    .{ .entry = "pf_gemm_moe_hgu_q4k_c2048", .kernarg_bytes = 56, .workgroup_size = 128, .grid_wg = 2048, .weight_fmt = .gguf_q4_k, .rel_path = "kernels/gfx1151/pf_gemm_moe_hgu_q4k_c2048.s", .asm_src = @embedFile("kernels/gfx1151/pf_gemm_moe_hgu_q4k_c2048.s") },
+    .{ .entry = "pf_gemm_moe_hgu_q5k_c2048", .kernarg_bytes = 56, .workgroup_size = 128, .grid_wg = 2048, .weight_fmt = .gguf_q5_k, .rel_path = "kernels/gfx1151/pf_gemm_moe_hgu_q5k_c2048.s", .asm_src = @embedFile("kernels/gfx1151/pf_gemm_moe_hgu_q5k_c2048.s") },
+    .{ .entry = "pf_gemm_moe_hdn_q5k_y16_c2048", .kernarg_bytes = 48, .workgroup_size = 128, .grid_wg = 4096, .weight_fmt = .gguf_q5_k, .yf16 = true, .rel_path = "kernels/gfx1151/pf_gemm_moe_hdn_q5k_y16_c2048.s", .asm_src = @embedFile("kernels/gfx1151/pf_gemm_moe_hdn_q5k_y16_c2048.s") },
+    .{ .entry = "pf_gemm_moe_hdn_q6k_y16_c2048", .kernarg_bytes = 48, .workgroup_size = 128, .grid_wg = 4096, .weight_fmt = .gguf_q6_k, .yf16 = true, .rel_path = "kernels/gfx1151/pf_gemm_moe_hdn_q6k_y16_c2048.s", .asm_src = @embedFile("kernels/gfx1151/pf_gemm_moe_hdn_q6k_y16_c2048.s") },
+    .{ .entry = "pf_gemm_moe_combine_h", .kernarg_bytes = 24, .workgroup_size = 256, .grid_wg = 0, .weight_fmt = null, .yf16 = true, .rel_path = "kernels/gfx1151/pf_gemm_moe_combine_h.s", .asm_src = @embedFile("kernels/gfx1151/pf_gemm_moe_combine_h.s") },
+};
+
 /// Maximum unique experts across a B=8, K=8 decode step (`8 * 8 = 64`).
 pub const MAX_DECODE_UNIQUE_EXPERTS: usize = 64;
 /// Sentinel value in `uniq_ids[u]` marking unused entries beyond `n_uniq`.
@@ -288,9 +313,10 @@ comptime {
     if (@offsetOf(DecodeMoeGuB8SrKernarg, "exp_stride") != 0x3C) @compileError("gu exp_stride offset mismatch");
     if (@sizeOf(DecodeMoeDnB8PipeKernarg) != 64) @compileError("DecodeMoeDnB8PipeKernarg must be 64 bytes");
     if (@offsetOf(DecodeMoeDnB8PipeKernarg, "exp_stride") != 0x38) @compileError("dn exp_stride offset mismatch");
+    const all_contracts = hsaco.parseAsmContractsComptime(ASM_CONTRACTS_MANIFEST);
     for (PREFILL_MOE_SPECS) |spec| {
-        const c11 = hsaco.lookupAsmContractComptime(ASM_CONTRACTS_MANIFEST, spec.gfx1151_rel);
-        const c12 = hsaco.lookupAsmContractComptime(ASM_CONTRACTS_MANIFEST, spec.gfx1201_rel);
+        const c11 = hsaco.findAsmContractComptime(all_contracts, spec.gfx1151_rel);
+        const c12 = hsaco.findAsmContractComptime(all_contracts, spec.gfx1201_rel);
         for ([_]hsaco.AsmKernelContract{ c11, c12 }) |c| {
             if (!std.mem.eql(u8, c.entry, spec.entry)) @compileError("asm_contracts.tsv entry mismatch");
             if (c.kernarg_bytes != spec.kernarg_bytes) @compileError("asm_contracts.tsv kernarg_bytes mismatch");
@@ -300,13 +326,167 @@ comptime {
     for (DECODE_MOE_SPECS) |spec| {
         if (spec.kernarg_kind.byteSize() != spec.kernarg_bytes) @compileError("decode moe kernarg_kind size mismatch");
         if (spec.oracle.len == 0) @compileError("decode moe spec missing oracle");
-        const c11 = hsaco.lookupAsmContractComptime(ASM_CONTRACTS_MANIFEST, spec.gfx1151_rel);
-        const c12 = hsaco.lookupAsmContractComptime(ASM_CONTRACTS_MANIFEST, spec.gfx1201_rel);
+        const c11 = hsaco.findAsmContractComptime(all_contracts, spec.gfx1151_rel);
+        const c12 = hsaco.findAsmContractComptime(all_contracts, spec.gfx1201_rel);
         for ([_]hsaco.AsmKernelContract{ c11, c12 }) |c| {
             if (!std.mem.eql(u8, c.entry, spec.entry)) @compileError("decode moe asm_contracts.tsv entry mismatch");
             if (c.kernarg_bytes != spec.kernarg_bytes) @compileError("decode moe asm_contracts.tsv kernarg_bytes mismatch");
             if (c.lds_bytes != spec.lds_bytes) @compileError("decode moe asm_contracts.tsv lds_bytes mismatch");
             if (!c.fp_mode.isPreciseCompatible()) @compileError("decode moe asm_contracts.tsv fp_mode is not precise-compatible");
+        }
+    }
+    for (PREFILL_MOE_H16_SPECS) |spec| {
+        const c = hsaco.findAsmContractComptime(all_contracts, spec.rel_path);
+        if (!std.mem.eql(u8, c.entry, spec.entry)) @compileError("h16 moe asm_contracts.tsv entry mismatch");
+        if (c.kernarg_bytes != spec.kernarg_bytes) @compileError("h16 moe asm_contracts.tsv kernarg_bytes mismatch");
+        if (!c.fp_mode.isPreciseCompatible()) @compileError("h16 moe asm_contracts.tsv fp_mode is not precise-compatible");
+    }
+}
+
+/// Self-inverse 4-column permutation (`c0 c2 c1 c3`) for FP16 WMMA `moe_hgu` / `moe_hdn` `H` rows.
+pub inline fn sigmaCol(col: usize) usize {
+    const perm = [4]usize{ 0, 2, 1, 3 };
+    return (col & ~@as(usize, 3)) + perm[col & 3];
+}
+
+/// CPU reference for `pf_gemm_moe_hgu_{iq4xs,q4k,q5k}_c2048`: grouped MoE gate+up+SwiGLU -> FP16 sigma `H`.
+pub fn pfMoeHguF16SigmaRef(
+    allocator: std.mem.Allocator,
+    x_q8_1: []const u8,
+    w_gate_exps: []const u8,
+    w_up_exps: []const u8,
+    einfo: []const u32,
+    slot_tok: []const u32,
+    h_f16_sigma_out: []u16,
+    c: usize,
+    k: usize,
+    n: usize,
+    n_experts: usize,
+    w_fmt: qf.QuantFormat,
+) MoeRefError!void {
+    if (c == 0 or c > MAX_PREFILL_MOE_CHUNK) return MoeRefError.InvalidChunkSize;
+    if ((k % w_fmt.blockSize()) != 0 or (k % 32) != 0 or (n % 4) != 0 or n_experts > NUM_EXPERTS) {
+        return MoeRefError.InvalidShape;
+    }
+    const total_slots = c * TOP_K_EXPERTS;
+    const x_row_b = (k / 32) * qf.QuantFormat.q8_1_f32.blockBytes();
+    const w_row_b = (k / w_fmt.blockSize()) * w_fmt.blockBytes();
+    const w_exp_b = n * w_row_b;
+    if (x_q8_1.len < c * x_row_b or w_gate_exps.len < n_experts * w_exp_b or
+        w_up_exps.len < n_experts * w_exp_b or einfo.len < n_experts * 2 or
+        slot_tok.len < total_slots or h_f16_sigma_out.len < total_slots * n)
+    {
+        return MoeRefError.BufferTooSmall;
+    }
+    const x_deq = try allocator.alloc(f32, c * k);
+    defer allocator.free(x_deq);
+    for (0..c) |m| {
+        qf.dequantizeRow(.q8_1_f32, x_q8_1[m * x_row_b ..][0..x_row_b], x_deq[m * k ..][0..k]) catch return MoeRefError.BufferTooSmall;
+    }
+    const wg_deq = try allocator.alloc(f32, n * k);
+    defer allocator.free(wg_deq);
+    const wu_deq = try allocator.alloc(f32, n * k);
+    defer allocator.free(wu_deq);
+    for (0..n_experts) |e| {
+        const off = einfo[2 * e + 0];
+        const cnt = einfo[2 * e + 1];
+        if (cnt == 0) continue;
+        for (0..n) |ni| {
+            qf.dequantizeRow(w_fmt, w_gate_exps[e * w_exp_b + ni * w_row_b ..][0..w_row_b], wg_deq[ni * k ..][0..k]) catch return MoeRefError.BufferTooSmall;
+            qf.dequantizeRow(w_fmt, w_up_exps[e * w_exp_b + ni * w_row_b ..][0..w_row_b], wu_deq[ni * k ..][0..k]) catch return MoeRefError.BufferTooSmall;
+        }
+        for (0..cnt) |si| {
+            const slot: usize = @intCast(off + @as(u32, @intCast(si)));
+            const tok: usize = @intCast(slot_tok[slot]);
+            const xr = x_deq[tok * k ..][0..k];
+            for (0..n) |ni| {
+                var g: f64 = 0.0;
+                var u: f64 = 0.0;
+                const wgr = wg_deq[ni * k ..][0..k];
+                const wur = wu_deq[ni * k ..][0..k];
+                for (0..k) |ki| {
+                    g += @as(f64, xr[ki]) * @as(f64, wgr[ki]);
+                    u += @as(f64, xr[ki]) * @as(f64, wur[ki]);
+                }
+                const hv: f32 = std.math.clamp(@as(f32, @floatCast((g / (1.0 + @exp(-g))) * u)), -65504.0, 65504.0);
+                h_f16_sigma_out[slot * n + sigmaCol(ni)] = @bitCast(@as(f16, @floatCast(hv)));
+            }
+        }
+    }
+}
+
+/// CPU reference for `pf_gemm_moe_hdn_{q5k,q6k}{,_y16}_c2048`: consumes FP16 sigma `H` and writes
+/// `slot_w[slot] * (H[slot] . Wdown[e])` as F32 (`ypair_f32`) and/or saturated F16 (`ypair_f16`).
+pub fn pfMoeHdnF16Ref(
+    allocator: std.mem.Allocator,
+    h_f16_sigma: []const u16,
+    w_down_exps: []const u8,
+    einfo: []const u32,
+    slot_w: []const f32,
+    ypair_f32: ?[]f32,
+    ypair_f16: ?[]u16,
+    c: usize,
+    k: usize,
+    n: usize,
+    n_experts: usize,
+    w_fmt: qf.QuantFormat,
+) MoeRefError!void {
+    if (c == 0 or c > MAX_PREFILL_MOE_CHUNK) return MoeRefError.InvalidChunkSize;
+    if ((k % w_fmt.blockSize()) != 0 or (k % 4) != 0 or n_experts > NUM_EXPERTS) return MoeRefError.InvalidShape;
+    const total_slots = c * TOP_K_EXPERTS;
+    const w_row_b = (k / w_fmt.blockSize()) * w_fmt.blockBytes();
+    const w_exp_b = n * w_row_b;
+    if (h_f16_sigma.len < total_slots * k or w_down_exps.len < n_experts * w_exp_b or
+        einfo.len < n_experts * 2 or slot_w.len < total_slots) return MoeRefError.BufferTooSmall;
+    if (ypair_f32) |yf| if (yf.len < total_slots * n) return MoeRefError.BufferTooSmall;
+    if (ypair_f16) |yh| if (yh.len < total_slots * n) return MoeRefError.BufferTooSmall;
+    const wd_deq = try allocator.alloc(f32, n * k);
+    defer allocator.free(wd_deq);
+    for (0..n_experts) |e| {
+        const off = einfo[2 * e + 0];
+        const cnt = einfo[2 * e + 1];
+        if (cnt == 0) continue;
+        for (0..n) |ni| {
+            qf.dequantizeRow(w_fmt, w_down_exps[e * w_exp_b + ni * w_row_b ..][0..w_row_b], wd_deq[ni * k ..][0..k]) catch return MoeRefError.BufferTooSmall;
+        }
+        for (0..cnt) |si| {
+            const slot: usize = @intCast(off + @as(u32, @intCast(si)));
+            const rw: f64 = @floatCast(slot_w[slot]);
+            for (0..n) |ni| {
+                var acc: f64 = 0.0;
+                const wr = wd_deq[ni * k ..][0..k];
+                for (0..k) |ki| {
+                    const hv: f32 = @floatCast(@as(f16, @bitCast(h_f16_sigma[slot * k + sigmaCol(ki)])));
+                    acc += @as(f64, hv) * @as(f64, wr[ki]);
+                }
+                const val: f32 = @floatCast(acc * rw);
+                if (ypair_f32) |yf| yf[slot * n + ni] = val;
+                if (ypair_f16) |yh| yh[slot * n + ni] = @bitCast(@as(f16, @floatCast(std.math.clamp(val, -65504.0, 65504.0))));
+            }
+        }
+    }
+}
+
+/// CPU reference for `pf_gemm_moe_combine_h`: reduces FP16 `ypair_f16[tok_slot[t][j]]` into F32 `out[t]`
+/// in exact ascending `j = 0..7` order.
+pub fn pfMoeCombineHRef(
+    out: []f32,
+    ypair_f16: []const u16,
+    tok_slot: []const u32,
+    c: usize,
+    n: usize,
+) MoeRefError!void {
+    if (c == 0 or c > MAX_PREFILL_MOE_CHUNK) return MoeRefError.InvalidChunkSize;
+    if (out.len < c * n or ypair_f16.len < c * TOP_K_EXPERTS * n or tok_slot.len < c * TOP_K_EXPERTS) {
+        return MoeRefError.BufferTooSmall;
+    }
+    for (0..c) |t| {
+        const dst = out[t * n ..][0..n];
+        const s0: usize = @intCast(tok_slot[t * TOP_K_EXPERTS + 0]);
+        for (0..n) |ni| dst[ni] = @floatCast(@as(f16, @bitCast(ypair_f16[s0 * n + ni])));
+        for (1..TOP_K_EXPERTS) |j| {
+            const sj: usize = @intCast(tok_slot[t * TOP_K_EXPERTS + j]);
+            for (0..n) |ni| dst[ni] += @floatCast(@as(f16, @bitCast(ypair_f16[sj * n + ni])));
         }
     }
 }
@@ -565,12 +745,13 @@ pub fn pfMoeCombineRef(
 
 // ── Tests: Manifest, Provenance (all 30 .s blobs + mutants), Group + End-to-End MoE Oracle ──
 
-test "quickgroup-rdna-moe: manifests, 30 dual-chip contracts, and provenance + tampered mutants" {
+test "quickgroup-rdna-moe: manifests, 36 contracts (30 dual-chip + 6 plasm63 h16), and provenance + tampered mutants" {
     const a = std.testing.allocator;
     try std.testing.expectEqual(@as(usize, 7), PREFILL_MOE_SPECS.len);
     try std.testing.expectEqual(@as(usize, 8), DECODE_MOE_SPECS.len);
+    try std.testing.expectEqual(@as(usize, 6), PREFILL_MOE_H16_SPECS.len);
 
-    var blobs: [(PREFILL_MOE_SPECS.len + DECODE_MOE_SPECS.len) * 2]hsaco.ProvenanceBlob = undefined;
+    var blobs: [(PREFILL_MOE_SPECS.len + DECODE_MOE_SPECS.len) * 2 + PREFILL_MOE_H16_SPECS.len]hsaco.ProvenanceBlob = undefined;
     var idx: usize = 0;
     for (PREFILL_MOE_SPECS) |spec| {
         try std.testing.expectEqual(
@@ -600,9 +781,18 @@ test "quickgroup-rdna-moe: manifests, 30 dual-chip contracts, and provenance + t
         blobs[idx] = .{ .local_path = spec.gfx1201_rel, .bytes = spec.gfx1201_asm };
         idx += 1;
     }
+    for (PREFILL_MOE_H16_SPECS) |spec| {
+        try std.testing.expectEqual(
+            common_header.backends_tsv.UnitMathMode.precise,
+            try common_header.backends_tsv.lookupMathMode(BACKENDS_MANIFEST, spec.rel_path),
+        );
+        blobs[idx] = .{ .local_path = spec.rel_path, .bytes = spec.asm_src };
+        idx += 1;
+    }
 
     const pins = [_]hsaco.ProvenancePin{
         .{ .source_repo = "ROCm/plasm", .commit_sha = PIN_PLASM_PR104 },
+        .{ .source_repo = "ROCm/plasm", .commit_sha = PIN_PLASM_63FD4BB },
     };
     try hsaco.verifyProvenanceTsv(&blobs, &pins, PROVENANCE_MANIFEST);
 
@@ -617,6 +807,83 @@ test "quickgroup-rdna-moe: manifests, 30 dual-chip contracts, and provenance + t
             hsaco.verifyProvenanceTsv(&mut_blobs, &pins, PROVENANCE_MANIFEST),
         );
     }
+}
+
+test "quickgroup-rdna-moe: plasm63 FP16 sigma HGU -> HDN (F32 & Y16) -> combine_h CPU reference" {
+    const a = std.testing.allocator;
+    const c: usize = 6;
+    const n_exp: usize = 16;
+    const k_in: usize = 256;
+    const ffn_n: usize = 256;
+    const n_out: usize = 32;
+    var prng = std.Random.DefaultPrng.init(0x5153_4d4f_4548_3136);
+    const rng = prng.random();
+
+    const topk_ids = try a.alloc(u32, c * TOP_K_EXPERTS);
+    defer a.free(topk_ids);
+    const topk_w = try a.alloc(f32, c * TOP_K_EXPERTS);
+    defer a.free(topk_w);
+    for (0..c) |t| {
+        var ws: f32 = 0.0;
+        for (0..TOP_K_EXPERTS) |j| {
+            topk_ids[t * TOP_K_EXPERTS + j] = @intCast((t * 3 + j) % n_exp);
+            const w = 0.1 + rng.float(f32);
+            topk_w[t * TOP_K_EXPERTS + j] = w;
+            ws += w;
+        }
+        for (0..TOP_K_EXPERTS) |j| topk_w[t * TOP_K_EXPERTS + j] /= ws;
+    }
+    const einfo = try a.alloc(u32, EINFO_U32_LEN);
+    defer a.free(einfo);
+    @memset(einfo, 0);
+    const slot_tok = try a.alloc(u32, c * TOP_K_EXPERTS);
+    defer a.free(slot_tok);
+    const slot_w = try a.alloc(f32, c * TOP_K_EXPERTS);
+    defer a.free(slot_w);
+    const tok_slot = try a.alloc(u32, c * TOP_K_EXPERTS);
+    defer a.free(tok_slot);
+    try pfMoeGroupRef(topk_ids, topk_w, c, einfo, slot_tok, slot_w, tok_slot);
+
+    const x_q8 = try a.alloc(u8, c * (k_in / 32) * 40);
+    defer a.free(x_q8);
+    var tmp: [256]f32 = undefined;
+    for (0..c) |t| {
+        for (&tmp) |*v| v.* = (rng.float(f32) - 0.5) * 0.4;
+        _ = try qf.quantizeRow(.q8_1_f32, &tmp, x_q8[t * (k_in / 32) * 40 ..][0 .. (k_in / 32) * 40]);
+    }
+    const wg_rb = (k_in / 256) * qf.QuantFormat.gguf_q4_k.blockBytes();
+    const wd_rb = (ffn_n / 256) * qf.QuantFormat.gguf_q5_k.blockBytes();
+    const wg = try a.alloc(u8, n_exp * ffn_n * wg_rb);
+    defer a.free(wg);
+    const wu = try a.alloc(u8, n_exp * ffn_n * wg_rb);
+    defer a.free(wu);
+    const wd = try a.alloc(u8, n_exp * n_out * wd_rb);
+    defer a.free(wd);
+    for (0..n_exp * ffn_n) |r| {
+        for (&tmp) |*v| v.* = (rng.float(f32) - 0.5) * 0.2;
+        _ = try qf.quantizeRow(.gguf_q4_k, &tmp, wg[r * wg_rb ..][0..wg_rb]);
+        for (&tmp) |*v| v.* = (rng.float(f32) - 0.5) * 0.2;
+        _ = try qf.quantizeRow(.gguf_q4_k, &tmp, wu[r * wg_rb ..][0..wg_rb]);
+    }
+    for (0..n_exp * n_out) |r| {
+        for (&tmp) |*v| v.* = (rng.float(f32) - 0.5) * 0.2;
+        _ = try qf.quantizeRow(.gguf_q5_k, &tmp, wd[r * wd_rb ..][0..wd_rb]);
+    }
+    const h_sig = try a.alloc(u16, c * TOP_K_EXPERTS * ffn_n);
+    defer a.free(h_sig);
+    const yp_f32 = try a.alloc(f32, c * TOP_K_EXPERTS * n_out);
+    defer a.free(yp_f32);
+    const yp_f16 = try a.alloc(u16, c * TOP_K_EXPERTS * n_out);
+    defer a.free(yp_f16);
+    const out_f32 = try a.alloc(f32, c * n_out);
+    defer a.free(out_f32);
+    const out_h16 = try a.alloc(f32, c * n_out);
+    defer a.free(out_h16);
+    try pfMoeHguF16SigmaRef(a, x_q8, wg, wu, einfo, slot_tok, h_sig, c, k_in, ffn_n, n_exp, .gguf_q4_k);
+    try pfMoeHdnF16Ref(a, h_sig, wd, einfo, slot_w, yp_f32, yp_f16, c, ffn_n, n_out, n_exp, .gguf_q5_k);
+    try pfMoeCombineRef(out_f32, yp_f32, tok_slot, c, n_out);
+    try pfMoeCombineHRef(out_h16, yp_f16, tok_slot, c, n_out);
+    for (out_f32, out_h16) |f, h| try std.testing.expect(@abs(f - h) < 0.02);
 }
 
 test "quickgroup-rdna-moe: group worklists (BM=16/32) + end-to-end IQ4_XS/Q4_K/Q5_K/Q6_K MoE pipeline" {
