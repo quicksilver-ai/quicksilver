@@ -1871,6 +1871,92 @@ test "quickbatch.scheduler (#1858): a request that would keep an old large one w
     try std.testing.expect(sched.slotForRequest(4) == null);
 }
 
+test "quickbatch.scheduler: a request that can never fit is refused, also with a cached prefix" {
+    var cfg: c_abi.QbSchedulerConfig = undefined;
+    c_abi.qb_scheduler_config_default(&cfg);
+    cfg.total_kv_pages = 8;
+    cfg.page_size = 4;
+    cfg.bytes_per_page = 1024;
+    cfg.state_kinds = .attention_only;
+    const sched = c_abi.qb_scheduler_create(&cfg) orelse return error.TestUnexpectedResult;
+    defer c_abi.qb_scheduler_destroy(sched);
+
+    // Request 1 runs, and its 4 prompt pages are cached. The long prompts start with the same 4 pages.
+    var prompt: [32]i32 = undefined;
+    for (&prompt, 1..) |*t, i| t.* = @intCast(i);
+    var req: c_abi.QbSubmitRequest = .{ .request_id = 1, .prompt_tokens = &prompt, .prompt_len = 16, .max_new_tokens = 4, .priority = @backingInt(qb.Priority.normal), .flags = 0 };
+    try std.testing.expectEqual(c_abi.QB_OK, c_abi.qb_scheduler_submit(sched, &req));
+    var plan: c_abi.QbStepPlan = .{};
+    try std.testing.expectEqual(c_abi.QB_OK, c_abi.qb_scheduler_plan_step(sched, &plan));
+    try std.testing.expectEqual(c_abi.QB_OK, c_abi.qb_scheduler_commit_prefill(sched, plan.items[0].slot_handle.toU64(), 16, 0));
+
+    // 9 pages of 8. Only 5 of them are new.
+    try std.testing.expectEqual(@backingInt(qb.AdmissionVerdict.refuse), c_abi.qb_scheduler_check_admission(sched, &prompt, 32, 4, 0, 0, null));
+    req = .{ .request_id = 2, .prompt_tokens = &prompt, .prompt_len = 32, .max_new_tokens = 4, .priority = @backingInt(qb.Priority.normal), .flags = 0 };
+    try std.testing.expect(c_abi.qb_scheduler_submit(sched, &req) != c_abi.QB_OK);
+
+    // Exactly 8 pages wait for request 1 and then run.
+    req = .{ .request_id = 3, .prompt_tokens = &prompt, .prompt_len = 28, .max_new_tokens = 4, .priority = @backingInt(qb.Priority.normal), .flags = 0 };
+    try std.testing.expectEqual(@backingInt(qb.AdmissionVerdict.hold_for_memory), c_abi.qb_scheduler_check_admission(sched, &prompt, 28, 4, 0, 0, null));
+    try std.testing.expectEqual(c_abi.QB_OK, c_abi.qb_scheduler_submit(sched, &req));
+    try std.testing.expectEqual(c_abi.QB_OK, c_abi.qb_scheduler_plan_step(sched, &plan));
+    try std.testing.expectEqual(@as(u64, 1), plan.items[0].request_id);
+    try std.testing.expect(c_abi.qb_scheduler_cancel(sched, 1) >= 0);
+    try std.testing.expectEqual(c_abi.QB_OK, c_abi.qb_scheduler_plan_step(sched, &plan));
+    try std.testing.expectEqual(@as(u64, 3), plan.items[0].request_id);
+}
+
+/// Plans one step and commits all of it. Returns false if there is nothing to do.
+fn runOneStep(sched: *qb.Scheduler) !bool {
+    const plan = try sched.planNextStep();
+    for (plan.slice()) |item| switch (plan.stepKind()) {
+        .idle => unreachable,
+        .prefill_chunk => try sched.commitPrefill(item.slot_handle, item.token_count, 0),
+        .decode_batch => _ = try sched.commitDecode(item.slot_handle, &.{7}, false, 0),
+    };
+    return plan.stepKind() != .idle;
+}
+
+test "quickbatch.scheduler: every accepted request runs in the end" {
+    for (0..200) |seed| {
+        errdefer std.debug.print("seed {d}\n", .{seed});
+        var prng = std.Random.DefaultPrng.init(seed);
+        const rand = prng.random();
+        var sched = try qb.Scheduler.init(std.testing.allocator, .{
+            .max_batch_size = rand.intRangeAtMost(u16, 1, 4),
+            .total_kv_pages = rand.intRangeAtMost(u32, 3, 16),
+            .page_size = 4,
+            .bytes_per_page = 1024,
+            .max_prefill_chunk_tokens = 16,
+            .interleave_prefill_chunk_tokens = 8,
+            .boundary_max_tail = 8,
+            .state_kinds = .attention_only,
+        });
+        defer sched.deinit();
+        for (1..80) |id| {
+            // Few different tokens, so that many prompts share a prefix.
+            var prompt: [48]i32 = @splat(rand.intRangeAtMost(i32, 1, 2));
+            const len = rand.intRangeAtMost(usize, 1, prompt.len);
+            prompt[len - 1] = 3;
+            sched.submit(.{
+                .request_id = id,
+                .prompt_tokens = prompt[0..len],
+                .max_new_tokens = rand.intRangeAtMost(u32, 1, 12),
+                .priority = rand.enumValue(qb.Priority),
+                .exclusive = rand.uintLessThan(u8, 8) == 0,
+                .skip_prefix_cache = rand.uintLessThan(u8, 4) == 0,
+            }) catch |err| if (err != error.RefusedMemory) return err;
+            if (rand.uintLessThan(u8, 6) == 0) _ = try sched.cancel(rand.intRangeAtMost(u64, 1, id));
+            _ = try runOneStep(&sched);
+        }
+        var steps: usize = 0;
+        while (try runOneStep(&sched)) : (steps += 1) if (steps == 4000) break;
+        try std.testing.expectEqual(@as(usize, 0), sched.pendingCount());
+        try std.testing.expectEqual(@as(usize, 0), sched.activeSlotCount());
+        try std.testing.expectEqual(@as(u64, 0), sched.stats().live_reserved_bytes);
+    }
+}
+
 test "#1028: SchedulerConfig.withPostWeightBudget narrows KV budget by weights + scratch" {
     const base: qb.SchedulerConfig = .{
         .total_kv_pages = 16,

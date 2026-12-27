@@ -435,14 +435,22 @@ pub const Scheduler = struct {
     ) AdmissionVerdict {
         const bill = self.computeBill(prompt_tokens, max_new_tokens, skip_prefix_cache, transient_extra_bytes);
         if (out_bill) |b| b.* = bill;
+        if (!self.canEverFit(prompt_tokens.len, max_new_tokens, transient_extra_bytes)) return .refuse;
         if (bill.fits()) return .admit;
         if (bill.fitsAfterEviction()) return .evict_and_admit;
-        // Never hold an intrinsically impossible request whose own bill exceeds the total budget.
-        if (bill.needed > self.effectiveMemoryBudget()) return .refuse;
-        // If active slots hold memory or pins, hold in queue until they drain.
-        if (self.slot_pool.active_count > 0) return .hold_for_memory;
-        // Even with 0 active slots and all reclaimable cache evicted, this request cannot fit.
-        return .refuse;
+        return .hold_for_memory;
+    }
+
+    /// The memory of a whole request, without credit for cached pages: they stay in memory while it runs.
+    fn fullBytes(self: *const Scheduler, prompt_len: usize, max_new_tokens: u32, transient_extra_bytes: u64) u64 {
+        const tokens: u32 = @intCast(@min(prompt_len + @as(usize, max_new_tokens), std.math.maxInt(u32)));
+        return (@as(u64, self.slot_pool.pagesForTokens(tokens)) *| self.cfg.bytes_per_page) +| transient_extra_bytes;
+    }
+
+    /// The only reason to refuse a request for its memory. The answer never changes for a request, so `submit` asks
+    /// once, and every request in the queue can run when the others are done.
+    fn canEverFit(self: *const Scheduler, prompt_len: usize, max_new_tokens: u32, transient_extra_bytes: u64) bool {
+        return self.fullBytes(prompt_len, max_new_tokens, transient_extra_bytes) <= self.effectiveMemoryBudget();
     }
 
     /// Evict at least `want_bytes` from `radix_cache` and release radix refs in `self.ledger`
@@ -677,10 +685,8 @@ pub const Scheduler = struct {
         return req.priority == .high and tail <= self.cfg.priority_max_tail;
     }
 
-    /// The memory of a whole request, without credit for cached pages.
-    fn fullBytes(self: *const Scheduler, req: *const PendingRequest) u64 {
-        const tokens: u32 = @intCast(@min(req.prompt_tokens.len + @as(usize, req.max_new_tokens), std.math.maxInt(u32)));
-        return (@as(u64, self.slot_pool.pagesForTokens(tokens)) *| self.cfg.bytes_per_page) +| req.transient_extra_bytes;
+    fn pendingBytes(self: *const Scheduler, req: *const PendingRequest) u64 {
+        return self.fullBytes(req.prompt_tokens.len, req.max_new_tokens, req.transient_extra_bytes);
     }
 
     /// The step from which a held request counts as old, or null if it is not old yet.
@@ -700,7 +706,8 @@ pub const Scheduler = struct {
 
         fn add(self: *OldDemand, sched: *const Scheduler, req: *const PendingRequest) void {
             const since = sched.oldSince(req) orelse return;
-            var bytes = sched.fullBytes(req);
+            var bytes = sched.pendingBytes(req);
+            std.debug.assert(bytes <= sched.effectiveMemoryBudget()); // canEverFit
             for (sched.slot_pool.activeSlots()) |sh| {
                 const s = sched.slot_pool.getConst(sh) catch continue;
                 if (s.admitted_step >= since) bytes +|= s.full_bytes;
@@ -712,7 +719,7 @@ pub const Scheduler = struct {
         fn allows(self: OldDemand, sched: *const Scheduler, req: *const PendingRequest) bool {
             if (self.bytes == 0) return true;
             if (self.exclusive and (req.flags & SUBMIT_FLAG_EXCLUSIVE) != 0) return false;
-            return self.bytes +| sched.fullBytes(req) <= sched.effectiveMemoryBudget();
+            return self.bytes +| sched.pendingBytes(req) <= sched.effectiveMemoryBudget();
         }
     };
 
@@ -903,7 +910,7 @@ pub const Scheduler = struct {
             const s = self.slot_pool.get(slot_handle) catch unreachable;
             s.enqueued_step = req.enqueued_step;
             s.admitted_step = self.step_counter;
-            s.full_bytes = self.fullBytes(&req);
+            s.full_bytes = self.pendingBytes(&req);
             s.reserved_bytes = best_bill.needed;
             self.live_reserved_bytes += best_bill.needed;
 
