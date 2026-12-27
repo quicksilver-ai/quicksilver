@@ -3719,6 +3719,7 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
         .imports = &.{
             .{ .name = "quicksilver", .module = qs_test_mod },
+            .{ .name = "backend_plugin_export", .module = core.backend_plugin_export_test },
             .{ .name = "quickmlx", .module = qmlx_test_pkg_mod },
             .{ .name = "c_abi", .module = core_c_abi_test_mod },
             .{ .name = "quickbatch", .module = qb_test_pkg_mod },
@@ -6421,6 +6422,7 @@ pub fn build(b: *std.Build) void {
         .imports = &.{
             .{ .name = "quicksilver", .module = qs_mod },
             .{ .name = "quickmlx", .module = qmlx_mod },
+            .{ .name = "raw_encoder_vtable", .module = core.raw_encoder_vtable },
             .{ .name = "qs_test_support", .module = qs_test_support_prod_mod },
         },
     });
