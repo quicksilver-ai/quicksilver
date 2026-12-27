@@ -552,7 +552,7 @@ build_batch_hsacos() {
         -I"$staged_inc_dir" "$Q8_SRC" -o "${target_dir}/q8.hsaco"
 
     Q8_WRONG_SRC="${target_dir}/qs_formats_quant_wrong.qk.hpp"
-    sed 's/hdr\[1\] = qs_q8_1_f32_compute_sum(sc\.d, ssum\[0\]);/hdr[1] = 0.0f;/' "$Q8_SRC" > "$Q8_WRONG_SRC"
+    sed 's/qs_tg_store_q8_1_f32_block_last_use(out, boff, t, src\[base + t\], smem, true);/qs_tg_store_q8_1_f32_block_last_use(out, boff, t, src[base + t], smem, true); if (t == 0u) { ((QS_GLOBAL_PTR(float))\&out[boff])[1] = 0.0f; }/' "$Q8_SRC" > "$Q8_WRONG_SRC"
     if cmp -s "$Q8_SRC" "$Q8_WRONG_SRC"; then
         echo "[run-rdna-hsa-parity] ERROR: planted wrong mutation did not alter qs_formats_quant.qk.hpp" >&2
         exit 1

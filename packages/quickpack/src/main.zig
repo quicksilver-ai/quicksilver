@@ -350,6 +350,12 @@ fn cmdAdd(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     const dep_name = try allocator.dupe(u8, dep.name);
     defer allocator.free(dep_name);
 
+    const replaced: ?[]u8 = if (m.findDepConst(dep_name)) |old|
+        (if (sameSource(old, &dep)) null else try old.formatSourceDisplayAlloc(allocator))
+    else
+        null;
+    defer if (replaced) |r| allocator.free(r);
+
     _ = m.removeDep(dep.name);
     try m.deps.append(allocator, dep);
     dep_owned = false;
@@ -378,6 +384,16 @@ fn cmdAdd(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     } else {
         std.debug.print("qpk: added '{s}' to {s}\n", .{ dep_name, manifest.MANIFEST_FILE });
     }
+    if (replaced) |was| std.debug.print("qpk: replaced '{s}' (was {s}); use --name to keep both\n", .{ dep_name, was });
+}
+
+/// Whether two entries name the same package, whatever version they ask for.
+fn sameSource(a: *const manifest.DepSpec, b: *const manifest.DepSpec) bool {
+    return a.source == b.source and
+        std.mem.eql(u8, a.repo orelse "", b.repo orelse "") and
+        std.mem.eql(u8, a.url orelse "", b.url orelse "") and
+        std.mem.eql(u8, a.path orelse "", b.path orelse "") and
+        std.mem.eql(u8, a.subdir orelse "", b.subdir orelse "");
 }
 
 /// Reads the kind of a new dependency from its package, with the host and trusted publishers
@@ -1036,6 +1052,13 @@ fn runInstallWithGen(
         }
     } else {
         inputs = try resolution.prepare(m);
+        if (offline) {
+            // Only `--weight` gets here. Its files come from the shared store by the digest in the
+            // lock, so the manifest and the patches must still be those of the lock (#1940). The
+            // other packages stay as they are; the store need not hold them.
+            const fm = try resolution.checkFingerprint(&lf, m, triple, null, "qpk");
+            _ = try resolution.preflight(io, &lf, fm.section, m, triple, fm.expected, false, null);
+        }
     }
 
     // Run the pre-download Zig version check ONLY when builds will actually execute
@@ -3920,14 +3943,18 @@ fn scanLockedEntries(
 
 fn verifyStoreTrusted(
     gpa: std.mem.Allocator,
+    io: std.Io,
     store_root_path: []const u8,
     entries: []const manifest.LockEntry,
     target_os: []const u8,
+    section: ?*const manifest.LockSection,
+    project: ?*const manifest.Manifest,
     trusted_files: *std.StringHashMapUnmanaged(void),
 ) !void {
     const wired_kinds = [_]manifest.DepKind{ .backend, .kernel };
     try fetcher.verifyGenerationEntries(gpa, manifest.STORE_DIR, entries, target_os, &wired_kinds);
     try fetcher.runtimeLibrariesEntries(gpa, store_root_path, entries, target_os, null, trusted_files);
+    if (section) |sec| try fetcher.trustAcceptedNativeFiles(gpa, io, store_root_path, sec, project, trusted_files);
 }
 
 /// Single owner for `qpk scan` lockfile validation and verified-store native trust.
@@ -4003,7 +4030,8 @@ fn buildScanTrust(
     }
 
     const verify_ok = blk_v: {
-        verifyStoreTrusted(gpa, store_root_path, sel.entries, sel.target_os, &out.trusted_files) catch |err| {
+        const section = if (sel.section_key) |key| lf.findSection(key) else null;
+        verifyStoreTrusted(gpa, io, store_root_path, sel.entries, sel.target_os, section, m_opt, &out.trusted_files) catch |err| {
             if (err == error.OutOfMemory) return err;
             clearTrustedSet(gpa, &out.trusted_files);
             std.debug.print("qpk scan: store verification failed ({s}); trusting no store binaries\n", .{@errorName(err)});

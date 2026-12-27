@@ -10,7 +10,7 @@ Use it when you write a kernel for more than one type of GPU. For a kernel that 
 
 ## Install with qpk
 
-`qpk add` downloads this package, but its build needs files outside its folder, so you cannot use it alone. Use a copy of the repository. The [package overview](../../README.md#install-a-package-with-qpk) lists the packages that `qpk` can install.
+`qpk` does not install this package on its own: it is an internal part of this repository. Use a copy of the repository. The [package overview](../../README.md#install-a-package-with-qpk) lists the packages that `qpk` can install.
 
 ## Example
 

@@ -26,6 +26,7 @@ pub const MetalCliError = error{
     InvalidMetallib,
     UnsupportedMetallibPlatform,
     MetallibVersionBelowSdk,
+    MetallibVersionAboveMaxOs,
     MetallibMixedAirVersion,
     OutOfMemory,
 };
@@ -636,10 +637,16 @@ pub fn parseMetallibVersionInfo(bytes: []const u8) MetalCliError!MetallibVersion
     };
 }
 
-/// Fail-closed check ensuring a macOS `.metallib` targets at least `sdk_version` and does not
-/// mix downgraded AIR units (e.g. from a stray `-mmacosx-version-min=26.2` on Xcode 27.2).
-pub fn verifyMetallibMatchesSdk(bytes: []const u8, sdk_version: []const u8) MetalCliError!MetallibVersionInfo {
-    const sdk_ver = try parseSdkVersion(sdk_version);
+/// Fail-closed check ensuring a macOS `.metallib` targets at least `min_os`, is not built for a
+/// newer macOS than `max_os` (`(major, minor) <= (max_os.major, max_os.minor)`, accepting patch
+/// updates such as `27.2.1` on `27.2`), and does not mix downgraded AIR units.
+pub fn verifyMetallibInOsRange(
+    bytes: []const u8,
+    min_os: []const u8,
+    max_os: []const u8,
+) MetalCliError!MetallibVersionInfo {
+    const min_ver = try parseSdkVersion(min_os);
+    const max_ver = try parseSdkVersion(max_os);
     const info = try parseMetallibVersionInfo(bytes);
     if (info.platform != METALLIB_PLATFORM_MACOS) {
         return MetalCliError.UnsupportedMetallibPlatform;
@@ -647,13 +654,24 @@ pub fn verifyMetallibMatchesSdk(bytes: []const u8, sdk_version: []const u8) Meta
     if (info.function_count == 0 or info.min_air_version == null or info.max_air_version == null) {
         return MetalCliError.InvalidMetallib;
     }
-    if (info.platform_version.lessThan(sdk_ver)) {
+    if (info.platform_version.lessThan(min_ver)) {
         return MetalCliError.MetallibVersionBelowSdk;
+    }
+    if (info.platform_version.major > max_ver.major or
+        (info.platform_version.major == max_ver.major and info.platform_version.minor > max_ver.minor))
+    {
+        return MetalCliError.MetallibVersionAboveMaxOs;
     }
     if (info.min_air_version.?.lessThan(info.max_air_version.?)) {
         return MetalCliError.MetallibMixedAirVersion;
     }
     return info;
+}
+
+/// Fail-closed check ensuring a macOS `.metallib` matches `sdk_version` (neither below it nor
+/// built for a newer macOS `(major, minor)`, accepting patch updates) and has uniform AIR versions.
+pub fn verifyMetallibMatchesSdk(bytes: []const u8, sdk_version: []const u8) MetalCliError!MetallibVersionInfo {
+    return verifyMetallibInOsRange(bytes, sdk_version, sdk_version);
 }
 
 test "metal_cli: appendMetalCompileArgs enforces -isysroot and canonical flag order" {
@@ -992,7 +1010,7 @@ test "metal_cli: parseSdkVersion and verifyMetallibMatchesSdk fail closed on dow
     try std.testing.expectError(MetalCliError.InvalidSdkVersion, parseSdkVersion("27.abc"));
     try std.testing.expectError(MetalCliError.InvalidSdkVersion, parseSdkVersion("27.256"));
 
-    // 1. Valid macOS 27.2 metallib with uniform AIR 2.9 passes against SDK 27.2.
+    // 1. Valid macOS 27.2 metallib (and patch update 27.2.1) with uniform AIR 2.9 passes against SDK 27.2.
     const ok_lib = try buildSyntheticMetallibForTest(a, METALLIB_PLATFORM_MACOS, .{ .major = 27, .minor = 2 }, &.{
         .{ .major = 2, .minor = 9 },
         .{ .major = 2, .minor = 9 },
@@ -1005,12 +1023,35 @@ test "metal_cli: parseSdkVersion and verifyMetallibMatchesSdk fail closed on dow
     try std.testing.expectEqual(@as(u16, 2), info.min_air_version.?.major);
     try std.testing.expectEqual(@as(u16, 9), info.min_air_version.?.minor);
 
+    const patch_lib = try buildSyntheticMetallibForTest(a, METALLIB_PLATFORM_MACOS, .{ .major = 27, .minor = 2, .patch = 1 }, &.{
+        .{ .major = 2, .minor = 9 },
+    });
+    defer a.free(patch_lib);
+    _ = try verifyMetallibMatchesSdk(patch_lib, "27.2");
+    _ = try verifyMetallibInOsRange(ok_lib, "26.0", "27.2");
+
     // 2. Downgraded 26.2 metallib fails closed against SDK 27.2.
     const down_lib = try buildSyntheticMetallibForTest(a, METALLIB_PLATFORM_MACOS, .{ .major = 26, .minor = 2 }, &.{
         .{ .major = 2, .minor = 8 },
     });
     defer a.free(down_lib);
     try std.testing.expectError(MetalCliError.MetallibVersionBelowSdk, verifyMetallibMatchesSdk(down_lib, "27.2"));
+
+    // 2b. Newer macOS metallib (minor 27.3 or major 28.0) fails closed against max OS 27.2.
+    const newer_minor = try buildSyntheticMetallibForTest(a, METALLIB_PLATFORM_MACOS, .{ .major = 27, .minor = 3 }, &.{
+        .{ .major = 2, .minor = 9 },
+    });
+    defer a.free(newer_minor);
+    try std.testing.expectError(MetalCliError.MetallibVersionAboveMaxOs, verifyMetallibMatchesSdk(newer_minor, "27.2"));
+    try std.testing.expectError(MetalCliError.MetallibVersionAboveMaxOs, verifyMetallibInOsRange(newer_minor, "26.0", "27.2"));
+
+    const newer_major = try buildSyntheticMetallibForTest(a, METALLIB_PLATFORM_MACOS, .{ .major = 28, .minor = 0 }, &.{
+        .{ .major = 2, .minor = 9 },
+    });
+    defer a.free(newer_major);
+    try std.testing.expectError(MetalCliError.MetallibVersionAboveMaxOs, verifyMetallibMatchesSdk(newer_major, "27.2"));
+    try std.testing.expectError(MetalCliError.MetallibVersionAboveMaxOs, verifyMetallibInOsRange(ok_lib, "27.2", "26.2"));
+    try std.testing.expectError(MetalCliError.InvalidSdkVersion, verifyMetallibInOsRange(ok_lib, "27.2", "bogus"));
 
     // 3. Mixed AIR (2.9 + 2.8) inside a 27.2 header fails closed with MetallibMixedAirVersion.
     const mixed_lib = try buildSyntheticMetallibForTest(a, METALLIB_PLATFORM_MACOS, .{ .major = 27, .minor = 2 }, &.{

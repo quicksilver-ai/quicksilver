@@ -16,6 +16,7 @@ pub const rows = [_]Row{
             .{ .path = "packages/quickpack/src/recipe.zig" },
             .{ .path = "src/backend/backend.zig" },
             .{ .path = "src/backend/registry.zig" },
+            .{ .path = "src/backend/plugin_export.zig" },
             .{ .path = "src/device.zig", .decl = "Device.initWithVTable" },
             .{ .path = "src/device_facts.zig" },
         },

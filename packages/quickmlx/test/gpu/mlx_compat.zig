@@ -5875,11 +5875,14 @@ test "gpu: #1666 a replay of a norm or softmax that runs in two slices matches t
         try ng.finalizeCapture(&.{y});
         // The values cannot show a slot that the second slice leaves out: Metal still has it from the first
         // slice, until a replay puts another command between them. So compare the recorded slots.
-        const cmds = ng.graph.cmds.items;
-        try std.testing.expectEqual(2, cmds.len);
+        try std.testing.expectEqual(@as(usize, 2), ng.graph.cmdCount());
         var slots: [2]u32 = @splat(0);
-        for (cmds, &slots) |cmd, *set| {
-            for (ng.graph.bindings.items[cmd.binding_start..][0..cmd.binding_count]) |b| set.* |= @as(u32, 1) << @intCast(b.slot);
+        for (0..2) |ci| {
+            const cmd = ng.graph.cmdSummary(ci).?;
+            for (cmd.binding_start .. cmd.binding_start + cmd.binding_count) |bi| {
+                const b = ng.graph.bindingAt(bi).?;
+                slots[ci] |= @as(u32, 1) << @intCast(b.slot);
+            }
         }
         try std.testing.expectEqual(slots[0], slots[1]);
 

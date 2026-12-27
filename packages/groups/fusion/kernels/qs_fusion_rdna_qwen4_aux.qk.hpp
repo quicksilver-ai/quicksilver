@@ -135,44 +135,7 @@ QS_FUNC QS_FORCEINLINE qs_u16 qs_aux_f32_to_f16_bits(float v) {
     return (qs_u16)(sign | (rounded >> 13u));
 }
 
-QS_FUNC QS_FORCEINLINE void qs_aux_store_q8_1_block(
-    QS_GLOBAL_PTR(qs_u8) out_q8,
-    qs_u64 block_byte_off,
-    qs_u32 lane,
-    float val,
-    QS_SHARED_PTR(float) s_buf32,
-    bool active_write
-) {
-    const float xf = qs_q8_1_f32_sanitize_lane(val);
-    s_buf32[lane] = qs_fabs(xf);
-    QS_BARRIER_TG();
-    for (qs_u32 off = 16u; off > 0u; off >>= 1u) {
-        if (lane < off) {
-            const float o = s_buf32[lane + off];
-            if (o > s_buf32[lane]) s_buf32[lane] = o;
-        }
-        QS_BARRIER_TG();
-    }
-    const QsQ8_1F32Scale sc = qs_q8_1_f32_compute_scale(s_buf32[0]);
-    const qs_i8 qi = qs_round_rne_clamp_i8(xf * sc.inv);
-    QS_BARRIER_TG();
-
-    s_buf32[lane] = (float)((int)qi);
-    QS_BARRIER_TG();
-    for (qs_u32 off = 16u; off > 0u; off >>= 1u) {
-        if (lane < off) s_buf32[lane] = s_buf32[lane] + s_buf32[lane + off];
-        QS_BARRIER_TG();
-    }
-    if (active_write) {
-        if (lane == 0u) {
-            QS_GLOBAL_PTR(float) hdr = (QS_GLOBAL_PTR(float))&out_q8[block_byte_off];
-            hdr[0] = sc.d;
-            hdr[1] = qs_q8_1_f32_compute_sum(sc.d, s_buf32[0]);
-        }
-        out_q8[block_byte_off + 8u + (qs_u64)lane] = (qs_u8)qi;
-    }
-    QS_BARRIER_TG();
-}
+// Uses single-owner `qs_tg_reduce_{sum,max,argmax}_f32` and `qs_tg_store_q8_1_f32_block` from `qs_kernel.h`.
 
 // ---------------------------------------------------------------------------
 // 1. Broadcast Embedding -> 4 HC Streams (`qs_fusion_init_hc_f32`)
@@ -224,14 +187,8 @@ QS_KERNEL qs_fusion_hc_norm_q8_f32(
         const float v = x_in[x_base + (qs_u64)col];
         sq = sq + v * v;
     }
-    s_red[tid] = sq;
-    QS_BARRIER_TG();
-    for (qs_u32 off = 128u; off > 0u; off >>= 1u) {
-        if (tid < off) s_red[tid] = s_red[tid] + s_red[tid + off];
-        QS_BARRIER_TG();
-    }
-    const float inv_rms = qs_rsqrt_precise(s_red[0] / (float)p.dim + p.eps);
-    QS_BARRIER_TG();
+    const float sum_sq = qs_tg_reduce_sum_f32(s_red, tid, 256u, sq);
+    const float inv_rms = qs_rsqrt_precise(sum_sq / (float)p.dim + p.eps);
 
     const qs_u32 grp = tid >> 5u;
     const qs_u32 lane = tid & 31u;
@@ -243,7 +200,7 @@ QS_KERNEL qs_fusion_hc_norm_q8_f32(
         out_f32[x_base + (qs_u64)col] = y;
         if (p.write_q8 != 0u) {
             const qs_u64 boff = q8_base + (qs_u64)((base_col >> 5u) + grp) * (qs_u64)QS_BLOCK_BYTES_Q8_1_F32;
-            qs_aux_store_q8_1_block(out_q8, boff, lane, y, &s_red[grp * 32u], true);
+            qs_tg_store_q8_1_f32_block(out_q8, boff, lane, y, &s_red[grp * 32u], true);
         }
     }
 }
@@ -284,7 +241,7 @@ QS_KERNEL qs_fusion_hc_pre_mix_q8_f32(
     const qs_u32 grp = tid >> 5u;
     const qs_u32 lane = tid & 31u;
     const qs_u64 boff = ((qs_u64)tok * (qs_u64)(p.dim >> 5u) + (qs_u64)(wg * 8u + grp)) * (qs_u64)QS_BLOCK_BYTES_Q8_1_F32;
-    qs_aux_store_q8_1_block(cur_q8, boff, lane, y, &s_qbuf[grp * 32u], true);
+    qs_tg_store_q8_1_f32_block(cur_q8, boff, lane, y, &s_qbuf[grp * 32u], true);
 }
 
 // ---------------------------------------------------------------------------
@@ -310,7 +267,7 @@ QS_KERNEL qs_fusion_scale_silu_q8_f32(
     const qs_u32 grp = tid >> 5u;
     const qs_u32 lane = tid & 31u;
     const qs_u64 boff = ((qs_u64)tok * (qs_u64)(p.n_elems >> 5u) + (qs_u64)grp) * (qs_u64)QS_BLOCK_BYTES_Q8_1_F32;
-    qs_aux_store_q8_1_block(out_q8, boff, lane, y, &s_qbuf[grp * 32u], active);
+    qs_tg_store_q8_1_f32_block(out_q8, boff, lane, y, &s_qbuf[grp * 32u], active);
 }
 
 // ---------------------------------------------------------------------------
@@ -390,13 +347,8 @@ QS_KERNEL qs_fusion_ple_gate_f32(
     for (qs_u32 col = tid; col < p.dim; col += 256u) {
         dot = dot + key_n[s_base + (qs_u64)col] * query_n[s_base + (qs_u64)col];
     }
-    s_red[tid] = dot;
-    QS_BARRIER_TG();
-    for (qs_u32 off = 128u; off > 0u; off >>= 1u) {
-        if (tid < off) s_red[tid] = s_red[tid] + s_red[tid + off];
-        QS_BARRIER_TG();
-    }
-    const float s = s_red[0] * qs_rsqrt_precise((float)p.dim);
+    const float sum_dot = qs_tg_reduce_sum_f32(s_red, tid, 256u, dot);
+    const float s = sum_dot * qs_rsqrt_precise((float)p.dim);
     const float abs_s = qs_fabs(s);
     const float clamped = (abs_s > 1e-6f) ? abs_s : 1e-6f;
     const float mag = clamped * qs_rsqrt_precise(clamped);
@@ -454,13 +406,8 @@ QS_KERNEL qs_fusion_qsa_qk_rope_f32(
         w = k_norm[d];
     }
 
-    s_red[d] = x * x;
-    QS_BARRIER_TG();
-    for (qs_u32 off = 128u; off > 0u; off >>= 1u) {
-        if (d < off) s_red[d] = s_red[d] + s_red[d + off];
-        QS_BARRIER_TG();
-    }
-    const float inv_rms = qs_rsqrt_precise(s_red[0] * (1.0f / 256.0f) + p.eps);
+    const float sum_sq = qs_tg_reduce_sum_f32(s_red, d, 256u, x * x);
+    const float inv_rms = qs_rsqrt_precise(sum_sq * (1.0f / 256.0f) + p.eps);
     const float yn = (x * inv_rms) * w;
     s_normed[d] = yn;
     QS_BARRIER_TG();
@@ -521,13 +468,8 @@ QS_KERNEL qs_fusion_qsa_iprep_f32(
     }
 
     const float w = q_norm[d];
-    s_red[d] = x * x;
-    QS_BARRIER_TG();
-    for (qs_u32 off = 64u; off > 0u; off >>= 1u) {
-        if (d < off) s_red[d] = s_red[d] + s_red[d + off];
-        QS_BARRIER_TG();
-    }
-    const float inv_rms = qs_rsqrt_precise(s_red[0] * (1.0f / 128.0f) + p.eps);
+    const float sum_sq = qs_tg_reduce_sum_f32(s_red, d, 128u, x * x);
+    const float inv_rms = qs_rsqrt_precise(sum_sq * (1.0f / 128.0f) + p.eps);
     const float yn = (x * inv_rms) * w;
     s_normed[d] = yn;
     QS_BARRIER_TG();
@@ -575,13 +517,8 @@ QS_KERNEL qs_fusion_qsa_pool_f16(
                       (ik_cache[(t0 + 2u) * 128u + (qs_u64)d] + ik_cache[(t0 + 3u) * 128u + (qs_u64)d]);
     const float mean = sum * 0.25f;
 
-    s_red[d] = mean * mean;
-    QS_BARRIER_TG();
-    for (qs_u32 off = 64u; off > 0u; off >>= 1u) {
-        if (d < off) s_red[d] = s_red[d] + s_red[d + off];
-        QS_BARRIER_TG();
-    }
-    const float inv_rms = qs_rsqrt_precise(s_red[0] * (1.0f / 128.0f) + p.eps);
+    const float sum_sq = qs_tg_reduce_sum_f32(s_red, d, 128u, mean * mean);
+    const float inv_rms = qs_rsqrt_precise(sum_sq * (1.0f / 128.0f) + p.eps);
     const float yn = (mean * inv_rms) * k_norm[d];
     s_normed[d] = yn;
     QS_BARRIER_TG();
@@ -622,51 +559,24 @@ QS_KERNEL qs_fusion_moe_router_f32(
     if (tok >= p.B || tid >= 256u) return;
 
     const float v = logits[(qs_u64)tok * 256u + (qs_u64)tid];
-    s_val[tid] = v;
-    QS_BARRIER_TG();
-    for (qs_u32 off = 128u; off > 0u; off >>= 1u) {
-        if (tid < off && s_val[tid + off] > s_val[tid]) s_val[tid] = s_val[tid + off];
-        QS_BARRIER_TG();
-    }
-    const float max_v = s_val[0];
-    QS_BARRIER_TG();
+    const float max_v = qs_tg_reduce_max_f32(s_val, tid, 256u, v);
 
     const float ev = qs_exp_freestanding_f32(v - max_v);
-    s_val[tid] = ev;
-    QS_BARRIER_TG();
-    for (qs_u32 off = 128u; off > 0u; off >>= 1u) {
-        if (tid < off) s_val[tid] = s_val[tid] + s_val[tid + off];
-        QS_BARRIER_TG();
-    }
-    const float inv_sum = 1.0f / s_val[0];
+    // Safe: `QS_BARRIER_TG()` below runs after writing `s_prob` and before `s_val` is written in the loop.
+    const float sum_e = qs_tg_reduce_sum_f32_last_use(s_val, tid, 256u, ev);
+    const float inv_sum = 1.0f / sum_e;
     s_prob[tid] = ev * inv_sum;
     QS_BARRIER_TG();
 
     float w_sum = 0.0f;
     for (qs_u32 k = 0u; k < 8u; ++k) {
-        s_val[tid] = s_prob[tid];
-        s_idx[tid] = tid;
-        QS_BARRIER_TG();
-        for (qs_u32 off = 128u; off > 0u; off >>= 1u) {
-            if (tid < off) {
-                const float ov = s_val[tid + off];
-                const qs_u32 oi = s_idx[tid + off];
-                const float cv = s_val[tid];
-                const qs_u32 ci = s_idx[tid];
-                if (ov > cv || (ov == cv && oi < ci)) {
-                    s_val[tid] = ov;
-                    s_idx[tid] = oi;
-                }
-            }
-            QS_BARRIER_TG();
-        }
+        // Safe: `QS_BARRIER_TG()` at loop end runs before the next iteration writes `s_val`/`s_idx`.
+        const QsTgArgmaxF32 best = qs_tg_reduce_argmax_f32_last_use(s_val, s_idx, tid, 256u, s_prob[tid], tid);
         if (tid == 0u) {
-            const qs_u32 best_i = s_idx[0];
-            const float best_v = s_val[0];
-            topk_ids[(qs_u64)tok * 8u + (qs_u64)k] = best_i;
-            topk_w[(qs_u64)tok * 8u + (qs_u64)k] = best_v;
-            w_sum = w_sum + best_v;
-            s_prob[best_i] = -1.0f;
+            topk_ids[(qs_u64)tok * 8u + (qs_u64)k] = best.idx;
+            topk_w[(qs_u64)tok * 8u + (qs_u64)k] = best.val;
+            w_sum = w_sum + best.val;
+            s_prob[best.idx] = -1.0f;
         }
         QS_BARRIER_TG();
     }
@@ -705,7 +615,7 @@ QS_KERNEL qs_fusion_swiglu_q8_f32(
         const qs_u32 lane = tid & 31u;
         const qs_u32 blk = QS_TG1_IDX() * 8u + grp;
         const bool active_blk = (blk * 32u < p.n_elems);
-        qs_aux_store_q8_1_block(out_q8, (qs_u64)blk * (qs_u64)QS_BLOCK_BYTES_Q8_1_F32, lane, y, &s_qbuf[grp * 32u], active_blk);
+        qs_tg_store_q8_1_f32_block(out_q8, (qs_u64)blk * (qs_u64)QS_BLOCK_BYTES_Q8_1_F32, lane, y, &s_qbuf[grp * 32u], active_blk);
     }
 }
 
@@ -731,14 +641,9 @@ QS_KERNEL qs_fusion_rowdot_f32(
     for (qs_u32 k = tid; k < p.K; k += 256u) {
         acc = acc + x_in[x_base + (qs_u64)k] * w_in[(qs_u64)k];
     }
-    s_red[tid] = acc;
-    QS_BARRIER_TG();
-    for (qs_u32 off = 128u; off > 0u; off >>= 1u) {
-        if (tid < off) s_red[tid] = s_red[tid] + s_red[tid + off];
-        QS_BARRIER_TG();
-    }
+    const float sum_acc = qs_tg_reduce_sum_f32(s_red, tid, 256u, acc);
     if (tid == 0u) {
-        out_scalar[(qs_u64)tok * (qs_u64)p.out_stride_elems] = s_red[0];
+        out_scalar[(qs_u64)tok * (qs_u64)p.out_stride_elems] = sum_acc;
     }
 }
 
@@ -787,14 +692,9 @@ QS_KERNEL qs_fusion_gemv_bf16_f32(
             const float w = qs_bits_to_f32((qs_u32)w_bf16[w_base + (qs_u64)k] << 16u);
             acc = acc + w * x_in[(qs_u64)k];
         }
-        s_acc[lane] = acc;
-        QS_BARRIER_TG();
-        for (qs_u32 off = 16u; off > 0u; off >>= 1u) {
-            if (lane < off) s_acc[lane] = s_acc[lane] + s_acc[lane + off];
-            QS_BARRIER_TG();
-        }
+        const float sum_acc = qs_tg_reduce_sum_f32(s_acc, lane, 32u, acc);
         if (lane == 0u) {
-            y_out[(qs_u64)row] = s_acc[0];
+            y_out[(qs_u64)row] = sum_acc;
         }
         return;
     }
@@ -823,16 +723,10 @@ QS_KERNEL qs_fusion_gemv_bf16_f32(
         else if (b == 5u) v = a5;
         else if (b == 6u) v = a6;
         else if (b == 7u) v = a7;
-        s_acc[lane] = v;
-        QS_BARRIER_TG();
-        for (qs_u32 off = 16u; off > 0u; off >>= 1u) {
-            if (lane < off) s_acc[lane] = s_acc[lane] + s_acc[lane + off];
-            QS_BARRIER_TG();
-        }
+        const float sum_v = qs_tg_reduce_sum_f32(s_acc, lane, 32u, v);
         if (lane == 0u) {
-            y_out[(qs_u64)b * ys + (qs_u64)row] = s_acc[0];
+            y_out[(qs_u64)b * ys + (qs_u64)row] = sum_v;
         }
-        QS_BARRIER_TG();
     }
 }
 
@@ -860,14 +754,8 @@ QS_KERNEL qs_fusion_rmsnorm_q8_f32(
         const float v = x_in[x_base + (qs_u64)col];
         sq = sq + v * v;
     }
-    s_red[tid] = sq;
-    QS_BARRIER_TG();
-    for (qs_u32 off = 128u; off > 0u; off >>= 1u) {
-        if (tid < off) s_red[tid] = s_red[tid] + s_red[tid + off];
-        QS_BARRIER_TG();
-    }
-    const float inv_rms = qs_rsqrt_precise(s_red[0] / (float)p.dim + p.eps);
-    QS_BARRIER_TG();
+    const float sum_sq = qs_tg_reduce_sum_f32(s_red, tid, 256u, sq);
+    const float inv_rms = qs_rsqrt_precise(sum_sq / (float)p.dim + p.eps);
 
     const qs_u32 grp = tid >> 5u;
     const qs_u32 lane = tid & 31u;
@@ -879,7 +767,7 @@ QS_KERNEL qs_fusion_rmsnorm_q8_f32(
         out_f32[x_base + (qs_u64)col] = y;
         if (p.write_q8 != 0u) {
             const qs_u64 boff = q8_base + (qs_u64)((base_col >> 5u) + grp) * (qs_u64)QS_BLOCK_BYTES_Q8_1_F32;
-            qs_aux_store_q8_1_block(out_q8, boff, lane, y, &s_red[grp * 32u], true);
+            qs_tg_store_q8_1_f32_block(out_q8, boff, lane, y, &s_red[grp * 32u], true);
         }
     }
 }
@@ -931,13 +819,8 @@ QS_KERNEL qs_fusion_df_qk_norm_rope_f32(
         }
     }
 
-    s_red[d] = x * x;
-    QS_BARRIER_TG();
-    for (qs_u32 off = 64u; off > 0u; off >>= 1u) {
-        if (d < off) s_red[d] = s_red[d] + s_red[d + off];
-        QS_BARRIER_TG();
-    }
-    const float inv_rms = qs_rsqrt_precise(s_red[0] * (1.0f / 128.0f) + p.eps);
+    const float sum_sq = qs_tg_reduce_sum_f32(s_red, d, 128u, x * x);
+    const float inv_rms = qs_rsqrt_precise(sum_sq * (1.0f / 128.0f) + p.eps);
     const float yn = (x * inv_rms) * w;
     s_normed[d] = yn;
     QS_BARRIER_TG();
@@ -1007,14 +890,9 @@ QS_KERNEL qs_fusion_gemv_f32_f32(
         for (qs_u32 k = k_end + lane; k < p.K; k += 32u) {
             acc = acc + w_f32[w_base + (qs_u64)k] * x_in[(qs_u64)k];
         }
-        s_acc[lane] = acc;
-        QS_BARRIER_TG();
-        for (qs_u32 off = 16u; off > 0u; off >>= 1u) {
-            if (lane < off) s_acc[lane] = s_acc[lane] + s_acc[lane + off];
-            QS_BARRIER_TG();
-        }
+        const float sum_acc = qs_tg_reduce_sum_f32(s_acc, lane, 32u, acc);
         if (lane == 0u) {
-            y_out[(qs_u64)row] = s_acc[0];
+            y_out[(qs_u64)row] = sum_acc;
         }
         return;
     }
@@ -1046,16 +924,10 @@ QS_KERNEL qs_fusion_gemv_f32_f32(
             else if (bi == 5u) v = a5;
             else if (bi == 6u) v = a6;
             else if (bi == 7u) v = a7;
-            s_acc[lane] = v;
-            QS_BARRIER_TG();
-            for (qs_u32 off = 16u; off > 0u; off >>= 1u) {
-                if (lane < off) s_acc[lane] = s_acc[lane] + s_acc[lane + off];
-                QS_BARRIER_TG();
-            }
+            const float sum_v = qs_tg_reduce_sum_f32(s_acc, lane, 32u, v);
             if (lane == 0u) {
-                y_out[(qs_u64)(b0 + bi) * ys + (qs_u64)row] = s_acc[0];
+                y_out[(qs_u64)(b0 + bi) * ys + (qs_u64)row] = sum_v;
             }
-            QS_BARRIER_TG();
         }
     }
 }

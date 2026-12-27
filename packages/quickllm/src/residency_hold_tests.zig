@@ -1700,7 +1700,7 @@ test "#225 Lane B (R01/R02/R04): Step.beginCapture, KvPool.replay padding/CoW/re
         // Find the caller `positions` patch binding (ID 1) and retarget it into reserved ID 2,
         // then above-reserved ID 5; both MUST be refused by `KvPool.replay` with 0 active leases.
         var pos_bind: ?*qs.replay.SlotBinding = null;
-        for (post_graph.bindings.items) |*b| {
+        for (post_graph.bindingsMutForTest()) |*b| {
             if (b.kind == .patch_tensor and b.patch_id == 1) {
                 pos_bind = b;
                 break;

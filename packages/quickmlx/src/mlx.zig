@@ -7102,11 +7102,7 @@ pub const NativeGraph = struct {
         defer sched.deinit(self.allocator);
         self.n_waves = sched.n_waves;
 
-        var int_barriers: u32 = 0;
-        for (self.graph.cmds.items) |cmd| {
-            if (cmd.barrier_before) int_barriers += 1;
-        }
-        self.internal_barriers = int_barriers;
+        self.internal_barriers = self.graph.barrierCount();
 
         // Direct output binding: convert eligible contiguous non-aliased `cap_raw` output
         // allocations into replay-time `.patch_tensor` slots (`in_count + k`) so the producing
@@ -7139,16 +7135,7 @@ pub const NativeGraph = struct {
             }
             if (shared_out) continue;
 
-            var has_write_binding = false;
-            for (self.graph.bindings.items) |b| {
-                if (b.kind == .buffer and b.bind_buf == cap_raw and b.is_write) {
-                    if (ext.replay.findArenaAlloc(cs.allocs.items, b.offset_or_len) == ai) {
-                        has_write_binding = true;
-                        break;
-                    }
-                }
-            }
-            if (!has_write_binding) continue;
+            if (!self.graph.hasWriteBindingInAlloc(cap_raw, cs.allocs.items, ai)) continue;
 
             const next_pid = std.math.cast(u16, self.in_count + self.direct_out_count) orelse continue;
             self.out_direct_patch_ids.items[oi] = next_pid;
@@ -7159,13 +7146,7 @@ pub const NativeGraph = struct {
                 .host_ptr = if (cs.cap_arena.buf.ptr) |p| p + al.old_off else null,
                 .off = al.old_off,
             };
-            for (self.graph.bindings.items) |*b| {
-                if (b.kind == .buffer and b.bind_buf == cap_raw) {
-                    if (ext.replay.findArenaAlloc(cs.allocs.items, b.offset_or_len) == ai) {
-                        b.toPatch(next_pid, cap_base);
-                    }
-                }
-            }
+            self.graph.convertAllocBindingsToPatch(cap_raw, cs.allocs.items, ai, next_pid, cap_base);
             os.* = os.clearBacking();
         }
 
@@ -7191,11 +7172,7 @@ pub const NativeGraph = struct {
 
         self.input_is_write.ensureTotalCapacity(self.allocator, self.in_count) catch return ext.Error.OutOfMemory;
         for (0..self.in_count) |_| self.input_is_write.appendAssumeCapacity(false);
-        for (self.graph.bindings.items) |b| {
-            if (b.kind == .patch_tensor and b.is_write and b.patch_id < self.in_count) {
-                self.input_is_write.items[b.patch_id] = true;
-            }
-        }
+        self.graph.markWrittenInputPatches(self.input_is_write.items);
 
         const gr = std.heap.c_allocator.create(GraphResources) catch return ext.Error.OutOfMemory;
         gr.* = .{
@@ -7214,11 +7191,7 @@ pub const NativeGraph = struct {
             const real_ptr = exec_ar.buf.ptr;
             const dummy_base: ext.replay.SlotBinding.Base = .{ .raw = dummy_raw, .host_ptr = null, .off = 0 };
             const real_base: ext.replay.SlotBinding.Base = .{ .raw = real_raw, .host_ptr = real_ptr, .off = 0 };
-            for (self.graph.bindings.items) |*b| {
-                if (b.kind == .buffer and b.bind_buf == dummy_raw) {
-                    b.relocate(dummy_base, real_base);
-                }
-            }
+            self.graph.relocateBufferBindings(dummy_base, real_base);
             for (self.out_specs.items) |*os| {
                 if (os.mtlBuf() == dummy_raw) {
                     os.* = try os.rebindBuffer(real_raw, real_ptr, os.byteOffset(), os.owner);
@@ -7238,24 +7211,7 @@ pub const NativeGraph = struct {
         // Collect unique external (non-exec_arena) buffers written by `.buffer` bindings so
         // `replayIntoOpenStream` enforces exact RAW/WAW/WAR barriers with surrounding stream ops.
         const exec_raw_opt: ?*anyopaque = if (gr.exec_arena) |ea| ea.buf.raw else null;
-        for (self.graph.bindings.items) |b| {
-            if (b.kind == .buffer and b.is_write) {
-                if (b.bind_buf) |mb| {
-                    if (exec_raw_opt == null or mb != exec_raw_opt.?) {
-                        var seen = false;
-                        for (self.ext_write_bufs.items) |ex| {
-                            if (ex == mb) {
-                                seen = true;
-                                break;
-                            }
-                        }
-                        if (!seen) {
-                            self.ext_write_bufs.append(self.allocator, mb) catch return ext.Error.OutOfMemory;
-                        }
-                    }
-                }
-            }
-        }
+        try self.graph.collectExternalWriteBuffers(self.allocator, exec_raw_opt, &self.ext_write_bufs);
 
         // Precompute `retained_is_write` aligned with `cs.retained` and deduplicated
         // `mutable_retained_bufs` (excluding strictly immutable `.managed_payload` weights)
@@ -7545,7 +7501,7 @@ pub const NativeGraph = struct {
             const graph_barriers: u32 = switch (barrier_mode) {
                 .none => 0,
                 .scheduled => self.internal_barriers,
-                .every_cmd => @intCast(self.graph.cmds.items.len -| 1),
+                .every_cmd => @intCast(self.graph.cmdCount() -| 1),
             };
             const copy_barriers: u32 = if (any_copy_out and bt_enabled) 1 else 0;
             waveFinishGraphReplay(
@@ -33731,8 +33687,13 @@ pub fn getFastMetalKernelDeclaredWriteInputs(kernel_ctx: ?*anyopaque) ext.Error!
 }
 
 /// Test-only helper: mark a `KernelBox` as applied to exercise post-apply declaration refusal
-/// without requiring a Metal GPU device.
+/// without requiring a Metal GPU device. Refused outside `builtin.is_test`.
 pub fn markFastMetalKernelAppliedForTest(kernel_ctx: ?*anyopaque) ext.Error!void {
+    comptime {
+        if (!builtin.is_test) {
+            @compileError("markFastMetalKernelAppliedForTest is only available in test builds (`builtin.is_test`)");
+        }
+    }
     const raw = kernel_ctx orelse return ext.Error.InvalidShape;
     const kb: *KernelBox = @ptrCast(@alignCast(raw));
     _ = std.c.pthread_mutex_lock(&kb.pso_mu);

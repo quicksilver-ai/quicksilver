@@ -2235,6 +2235,151 @@ QS_FUNC QS_FORCEINLINE float qs_q8_1_f32_compute_sum(float d, float sum_q) {
     return qs_clamp_f32(d * sum_q, -flt_max, flt_max);
 }
 
+// Single-owner threadgroup shared-memory float reductions with barrier-safe broadcast.
+// Precondition: `n` is a power of two >= 2, `lane < n`, and every thread in the threadgroup
+// reaches the call (including all sub-groups when `smem` is sliced per 32-lane sub-group).
+// The trailing `QS_BARRIER_TG()` guarantees every wave has read `smem[0]` before any caller
+// can overwrite `smem` (prevents multi-wave WAW/WAR races across shared scratch reuse).
+//
+// `*_last_use` variants keep the initial write-sync barrier and every tree-step barrier, and
+// omit ONLY the trailing post-read broadcast barrier. They are safe ONLY when no thread writes
+// the same shared array again after the call without an intervening `QS_BARRIER_TG()` in the
+// caller. Default callers must use the unsuffixed safe helpers.
+QS_FUNC QS_FORCEINLINE float qs_tg_reduce_sum_f32_last_use(
+    QS_SHARED_PTR(float) smem,
+    qs_u32 lane,
+    qs_u32 n,
+    float val
+) {
+    smem[lane] = val;
+    QS_BARRIER_TG();
+    for (qs_u32 off = n >> 1u; off > 0u; off >>= 1u) {
+        if (lane < off) smem[lane] = smem[lane] + smem[lane + off];
+        QS_BARRIER_TG();
+    }
+    return smem[0];
+}
+
+QS_FUNC QS_FORCEINLINE float qs_tg_reduce_sum_f32(
+    QS_SHARED_PTR(float) smem,
+    qs_u32 lane,
+    qs_u32 n,
+    float val
+) {
+    const float out = qs_tg_reduce_sum_f32_last_use(smem, lane, n, val);
+    QS_BARRIER_TG();
+    return out;
+}
+
+QS_FUNC QS_FORCEINLINE float qs_tg_reduce_max_f32(
+    QS_SHARED_PTR(float) smem,
+    qs_u32 lane,
+    qs_u32 n,
+    float val
+) {
+    smem[lane] = val;
+    QS_BARRIER_TG();
+    for (qs_u32 off = n >> 1u; off > 0u; off >>= 1u) {
+        if (lane < off) {
+            const float o = smem[lane + off];
+            if (o > smem[lane]) smem[lane] = o;
+        }
+        QS_BARRIER_TG();
+    }
+    const float out = smem[0];
+    QS_BARRIER_TG();
+    return out;
+}
+
+struct QsTgArgmaxF32 {
+    float val;
+    qs_u32 idx;
+};
+
+// Deterministic argmax reduction (smallest index wins on tie).
+// `*_last_use` omits ONLY the trailing post-read barrier (same rule as `qs_tg_reduce_sum_f32_last_use`).
+QS_FUNC QS_FORCEINLINE QsTgArgmaxF32 qs_tg_reduce_argmax_f32_last_use(
+    QS_SHARED_PTR(float) s_val,
+    QS_SHARED_PTR(qs_u32) s_idx,
+    qs_u32 lane,
+    qs_u32 n,
+    float val,
+    qs_u32 idx
+) {
+    s_val[lane] = val;
+    s_idx[lane] = idx;
+    QS_BARRIER_TG();
+    for (qs_u32 off = n >> 1u; off > 0u; off >>= 1u) {
+        if (lane < off) {
+            const float ov = s_val[lane + off];
+            const qs_u32 oi = s_idx[lane + off];
+            const float cv = s_val[lane];
+            const qs_u32 ci = s_idx[lane];
+            if (ov > cv || (ov == cv && oi < ci)) {
+                s_val[lane] = ov;
+                s_idx[lane] = oi;
+            }
+        }
+        QS_BARRIER_TG();
+    }
+    QsTgArgmaxF32 out;
+    out.val = s_val[0];
+    out.idx = s_idx[0];
+    return out;
+}
+
+QS_FUNC QS_FORCEINLINE QsTgArgmaxF32 qs_tg_reduce_argmax_f32(
+    QS_SHARED_PTR(float) s_val,
+    QS_SHARED_PTR(qs_u32) s_idx,
+    qs_u32 lane,
+    qs_u32 n,
+    float val,
+    qs_u32 idx
+) {
+    const QsTgArgmaxF32 out = qs_tg_reduce_argmax_f32_last_use(s_val, s_idx, lane, n, val, idx);
+    QS_BARRIER_TG();
+    return out;
+}
+
+// Single-owner 32-lane Q8_1 F32 activation block quantizer + store.
+// `*_last_use` keeps the barrier between the `amax` and `sum_q` reductions (since `s_buf32`
+// is reused internally) and omits ONLY the trailing barrier after `sum_q`; safe ONLY when no
+// thread writes `s_buf32` again after this call. Default callers must use `qs_tg_store_q8_1_f32_block`.
+QS_FUNC QS_FORCEINLINE void qs_tg_store_q8_1_f32_block_last_use(
+    QS_GLOBAL_PTR(qs_u8) out_q8,
+    qs_u64 block_byte_off,
+    qs_u32 lane,
+    float val,
+    QS_SHARED_PTR(float) s_buf32,
+    bool active_write
+) {
+    const float xf = qs_q8_1_f32_sanitize_lane(val);
+    const float amax = qs_tg_reduce_max_f32(s_buf32, lane, 32u, qs_fabs(xf));
+    const QsQ8_1F32Scale sc = qs_q8_1_f32_compute_scale(amax);
+    const qs_i8 qi = qs_round_rne_clamp_i8(xf * sc.inv);
+    const float sum_q = qs_tg_reduce_sum_f32_last_use(s_buf32, lane, 32u, (float)((int)qi));
+    if (active_write) {
+        if (lane == 0u) {
+            QS_GLOBAL_PTR(float) hdr = (QS_GLOBAL_PTR(float))&out_q8[block_byte_off];
+            hdr[0] = sc.d;
+            hdr[1] = qs_q8_1_f32_compute_sum(sc.d, sum_q);
+        }
+        out_q8[block_byte_off + 8u + (qs_u64)lane] = (qs_u8)qi;
+    }
+}
+
+QS_FUNC QS_FORCEINLINE void qs_tg_store_q8_1_f32_block(
+    QS_GLOBAL_PTR(qs_u8) out_q8,
+    qs_u64 block_byte_off,
+    qs_u32 lane,
+    float val,
+    QS_SHARED_PTR(float) s_buf32,
+    bool active_write
+) {
+    qs_tg_store_q8_1_f32_block_last_use(out_q8, block_byte_off, lane, val, s_buf32, active_write);
+    QS_BARRIER_TG();
+}
+
 // Single-owner 16x16 HINT4M group-32 lookup table (int8 weights indexed by (m4 << 4) | nibble).
 #if defined(__METAL_VERSION__)
 QS_UNUSED constant int8_t qs_hint4_lut_g32[256] = {

@@ -31,6 +31,7 @@ const tools = @import("tools.zig");
 const global_store = @import("global_store.zig");
 const receipt_mod = @import("receipt.zig");
 const release_fetch = @import("release_fetch.zig");
+const binary_inspect = @import("binary_inspect.zig");
 const zig_preflight = @import("zig_preflight.zig");
 
 const Allocator = std.mem.Allocator;
@@ -2029,22 +2030,30 @@ pub fn validateSubdirContained(
 }
 
 /// Runs the paranoid static supply-chain security scanner in package mode (skips nothing)
-/// over `target_path` and fails closed on any HIGH finding.
-pub fn runParanoidScan(allocator: Allocator, target_path: []const u8, dep_name: []const u8) FetchError!void {
-    return scanPackage(allocator, target_path, dep_name, null, null);
+/// over `target_path` and fails closed on any HIGH finding. Findings that do not refuse the package
+/// go to `warnings`; null leaves them to a later scan of the same tree.
+pub fn runParanoidScan(
+    allocator: Allocator,
+    target_path: []const u8,
+    dep_name: []const u8,
+    warnings: ?*scanner.WarningPrinter,
+) FetchError!void {
+    return scanPackage(allocator, target_path, dep_name, null, null, warnings);
 }
 
 /// Runs the paranoid security scanner for `qpk publish` on the root package tree, applying
 /// content-pinned root-only `security.waive:` entries to text-heuristic findings only.
-/// Structural, symlink, special-file, unexpected-binary, bidi, NUL, unsafe/spoofed-weight,
-/// and unreadable/oversized findings are never waived.
+/// Structural, symlink, special-file, unexpected-binary, bidi, unsafe/spoofed-weight,
+/// and unreadable findings are never waived.
 pub fn runParanoidScanWithWaivers(
     allocator: Allocator,
     target_path: []const u8,
     pkg_name: []const u8,
     security_policy: ?*const scanner.SecurityPolicy,
 ) FetchError!void {
-    return scanPackage(allocator, target_path, pkg_name, null, security_policy);
+    var warnings: scanner.WarningPrinter = .{ .allocator = allocator };
+    defer warnings.deinit();
+    return scanPackage(allocator, target_path, pkg_name, null, security_policy, &warnings);
 }
 
 // At most the single declared entrypoint shared library produced by an approved build
@@ -2153,12 +2162,14 @@ fn scanPackage(
     dep_name: []const u8,
     built_library: ?[]const u8,
     security_policy: ?*const scanner.SecurityPolicy,
+    warnings: ?*scanner.WarningPrinter,
 ) FetchError!void {
     var rep = scanner.scanPath(allocator, target_path, .package) catch |err| switch (err) {
         error.OutOfMemory => return FetchError.OutOfMemory,
         else => return FetchError.SecurityScanFailed,
     };
     defer rep.deinit();
+    if (warnings) |w| _ = try w.print(&rep, dep_name);
 
     var waived_flags = try allocator.alloc(bool, rep.findings.items.len);
     defer allocator.free(waived_flags);
@@ -2352,7 +2363,7 @@ pub fn extractSubdirClean(
 
     // Invariant I1 point (a): strip any git metadata at any depth BEFORE scan and hash.
     try admitTree(allocator, install_rel);
-    try runParanoidScan(allocator, install_rel, dep_name);
+    try runParanoidScan(allocator, install_rel, dep_name, null);
 
     // Always preserve monorepo root `LICENSE` & `NOTICE` attribution files when not shipped in subdir.
     license.preserveMonorepoAttribution(allocator, io, staging_root, install_rel) catch return FetchError.IoFailed;
@@ -2977,7 +2988,7 @@ fn extractArchiveRootInStagingWithLimitsAndEnv(
     });
     try admitTree(allocator, install_rel);
     if (!skip_paranoid_scan) {
-        try runParanoidScan(allocator, install_rel, dep_name);
+        try runParanoidScan(allocator, install_rel, dep_name, null);
     }
     return try sha256Path(allocator, install_rel);
 }
@@ -3054,6 +3065,115 @@ pub fn selectExpectedBuiltLibraryRelAlloc(
 ) (Allocator.Error || error{UnsupportedTargetOs})!?[]u8 {
     const sel = (try selectExpectedBuiltLibraryAlloc(allocator, dep, pkg_manifest, active_endpoint, target_os)) orelse return null;
     return sel.rel_path;
+}
+
+/// The one native file that an approved build may leave in `tree`: the declared entrypoint library,
+/// after `verifyBuiltSharedLibrary` checked it. The install and `qpk scan` both ask here (#1958).
+/// Null when the package declares none, or when a library that only an adapter guessed is missing.
+fn acceptedBuiltLibraryAlloc(
+    allocator: Allocator,
+    tree: []const u8,
+    dep: *const manifest.DepSpec,
+    pkg_manifest: ?*const manifest.Manifest,
+    active_endpoint: []const u8,
+    target_os: []const u8,
+    is_adapted: bool,
+    overlay_ptr: ?*const adapter.AdapterOverlay,
+) FetchError!?[]u8 {
+    var sel = (try selectExpectedBuiltLibraryAlloc(allocator, dep, pkg_manifest, active_endpoint, target_os)) orelse return null;
+    defer sel.deinit(allocator);
+    const fmt = sel.format orelse {
+        std.debug.print(
+            "qpk: target OS '{s}' has no supported shared-library format verifier; refusing built library '{s}' for '{s}'\n",
+            .{ target_os, sel.rel_path, dep.name },
+        );
+        return FetchError.SecurityScanFailed;
+    };
+    const must_exist = isExplicitBuiltEntrypoint(sel.source, is_adapted, overlay_ptr);
+    if (!try verifyBuiltSharedLibrary(allocator, tree, sel.rel_path, dep.name, must_exist, fmt)) return null;
+    return try allocator.dupe(u8, sel.rel_path);
+}
+
+/// Adds to `out_trusted` the real paths of the native files that the install accepted in the
+/// packages of `section` which are not wired (`runtimeLibrariesEntries` owns backends and kernels):
+/// the library of an approved build, or the declared binaries of a ready-built archive. A package
+/// counts only while its files match the lock and the receipt. `root` is the real path of the store;
+/// `openPackage` follows no link below it.
+pub fn trustAcceptedNativeFiles(
+    a: Allocator,
+    io: std.Io,
+    root: []const u8,
+    section: *const manifest.LockSection,
+    project: ?*const manifest.Manifest,
+    out_trusted: *std.StringHashMapUnmanaged(void),
+) !void {
+    var opened_st = try store.Store.openRoot(a, root);
+    defer opened_st.deinit(a);
+    const st = switch (opened_st) {
+        .ok => |*s| s,
+        .missing => return,
+        .wrong_type => return error.PathEscape,
+        .unreadable => return error.IoFailed,
+    };
+    var rec = try receipt_mod.Receipt.readOptionalFromStoreFd(a, st.fd);
+    defer rec.deinit();
+
+    for (section.entries.items) |*e| {
+        if (e.kind == .backend or e.kind == .kernel) continue;
+        const re = rec.find(e.kind, e.name) orelse continue;
+        var opened_pkg = try st.openPackage(e.kind, e.name);
+        defer opened_pkg.deinit(a);
+        const pkg = switch (opened_pkg) {
+            .ok => |*d| d,
+            .missing => continue,
+            .wrong_type => return error.PathEscape,
+            .unreadable => return error.IoFailed,
+        };
+        var digest = try verifyLockedDigest(a, pkg, e, section.key, &rec);
+        defer digest.deinit(a);
+        switch (digest) {
+            .match => {},
+            .mismatch, .not_built => continue,
+            .wrong_type => return error.PathEscape,
+            .unreadable => return error.IoFailed,
+        }
+
+        var pm = (try dep_manifest.effectiveManifest(a, io, pkg, e.adapter)) orelse continue;
+        defer pm.deinit();
+        const fs_path = try store.packagePath(a, root, e.kind, e.name);
+        defer a.free(fs_path);
+
+        switch (re.build_mode) {
+            .built => {
+                const bare: manifest.DepSpec = .{ .name = e.name, .kind = e.kind };
+                const dep = if (project) |p| p.findDepConst(e.name) orelse &bare else &bare;
+                const rel = (try acceptedBuiltLibraryAlloc(a, fs_path, dep, &pm, section.backend, section.os, e.adapter != null, null)) orelse continue;
+                defer a.free(rel);
+                const path = try std.fmt.allocPrint(a, "{s}/{s}", .{ fs_path, rel });
+                defer a.free(path);
+                try insertTrustedPath(a, out_trusted, path);
+            },
+            .prebuilt => {
+                const library_for: ?[]const u8 = if (pm.resolveEntrypoint(section.backend) != null) section.backend else null;
+                const declared = try release_fetch.collectDeclaredPrebuiltBinariesAlloc(a, &pm, section.os, library_for);
+                defer {
+                    for (declared) |*d| d.deinit(a);
+                    a.free(declared);
+                }
+                for (declared) |d| {
+                    // The install also checked the lowest system version; the digest above pins those bytes.
+                    _ = try binary_inspect.inspectBinaryFile(a, pkg.fd, d.rel_path, .{
+                        .expected_os = section.os,
+                        .expected_arch = section.arch,
+                        .role = d.role,
+                    });
+                    const path = try std.fmt.allocPrint(a, "{s}/{s}", .{ fs_path, d.rel_path });
+                    defer a.free(path);
+                    try insertTrustedPath(a, out_trusted, path);
+                }
+            },
+        }
+    }
 }
 
 fn optStrEql(a: ?[]const u8, b: ?[]const u8) bool {
@@ -4943,8 +5063,10 @@ pub fn installDepWithOptions(
     const real_install = try realpathAlloc(allocator, install_rel);
     defer allocator.free(real_install);
     try checkNoEscapingSymlinksRec(allocator, install_rel, real_install, 0);
+    var scan_warnings: scanner.WarningPrinter = .{ .allocator = allocator };
+    defer scan_warnings.deinit();
     if (!cloned_from_src_store and !skip_build_prebuilt) {
-        try runParanoidScan(allocator, install_rel, dep.name);
+        try runParanoidScan(allocator, install_rel, dep.name, &scan_warnings);
     }
 
     // Verify SHA-256 BEFORE executing any `build_cmd` or wiring `.dylib`/`.so` plugins!
@@ -5018,7 +5140,7 @@ pub fn installDepWithOptions(
                 try applied_patches.append(allocator, .{ .path = p_path_dup, .sha256 = p_sha_dup });
             }
             // Re-run paranoid scan on the patched dependency directory!
-            try runParanoidScan(allocator, install_rel, dep.name);
+            try runParanoidScan(allocator, install_rel, dep.name, &scan_warnings);
         }
     }
 
@@ -5084,7 +5206,8 @@ pub fn installDepWithOptions(
                 else => FetchError.IoFailed,
             };
             defer shim_res.deinit(allocator);
-            try runParanoidScan(allocator, shim_src, dep.name);
+            // The copy of the shim in the package is scanned below, which prints its warnings.
+            try runParanoidScan(allocator, shim_src, dep.name, null);
 
             const shim_base = if (std.mem.lastIndexOfScalar(u8, shim_src, '/')) |i| shim_src[i + 1 ..] else shim_src;
             if (!manifest.isSafeName(shim_base)) return FetchError.InvalidAdapter;
@@ -5165,7 +5288,7 @@ pub fn installDepWithOptions(
     if (wrote_adapter_files) {
         // The scan after the fetch covers the untouched download; this one covers what qpk wrote since.
         try checkNoEscapingSymlinksRec(allocator, install_rel, real_install, 0);
-        try runParanoidScan(allocator, install_rel, dep.name);
+        try runParanoidScan(allocator, install_rel, dep.name, &scan_warnings);
     }
 
     const effective_build = manifest.resolveBuildCommand(.{
@@ -5497,24 +5620,13 @@ pub fn installDepWithOptions(
         var built_library: ?[]u8 = null;
         defer if (built_library) |path| allocator.free(path);
         if (options.enforce_approval) {
-            if (try selectExpectedBuiltLibraryAlloc(allocator, dep, effective_pkg_manifest, active_endpoint, options.target_triple.os)) |sel_val| {
-                var sel = sel_val;
-                defer sel.deinit(allocator);
-                const fmt = sel.format orelse {
-                    std.debug.print(
-                        "qpk: target OS '{s}' has no supported shared-library format verifier; refusing built library '{s}' for '{s}'\n",
-                        .{ options.target_triple.os, sel.rel_path, dep.name },
-                    );
-                    return FetchError.SecurityScanFailed;
-                };
-                const is_adapted_manifest = (adapted_opt != null and adapted_opt.?.manifest != null) or (cloned_prepared_tree and resolved_adapter != null);
-                const has_explicit_entrypoint = isExplicitBuiltEntrypoint(sel.source, is_adapted_manifest, overlay_ptr);
-                if (try verifyBuiltSharedLibrary(allocator, install_rel, sel.rel_path, dep.name, has_explicit_entrypoint, fmt)) {
-                    built_library = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ install_rel, sel.rel_path });
-                }
+            const is_adapted_manifest = (adapted_opt != null and adapted_opt.?.manifest != null) or (cloned_prepared_tree and resolved_adapter != null);
+            if (try acceptedBuiltLibraryAlloc(allocator, install_rel, dep, effective_pkg_manifest, active_endpoint, options.target_triple.os, is_adapted_manifest, overlay_ptr)) |rel| {
+                defer allocator.free(rel);
+                built_library = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ install_rel, rel });
             }
         }
-        try scanPackage(allocator, install_rel, dep.name, built_library, null);
+        try scanPackage(allocator, install_rel, dep.name, built_library, null, &scan_warnings);
     }
     if (dep.kind == .backend) {
         try validateBackendLibraries(allocator, install_rel, dep, effective_pkg_manifest, active_endpoint, options.target_triple.os);
@@ -12208,6 +12320,88 @@ test "quickpack.fetcher: hashTreeFdMode parallel parity and worker read-error pr
         defer _ = std.c.chmod(c_path_z.ptr, 0o600);
         try std.testing.expectError(FetchError.IoFailed, hashTreeFdMode(gpa, dir.fd, false, 0));
         try std.testing.expectError(FetchError.IoFailed, hashTreeFdMode(gpa, dir.fd, true, PARALLEL_HASH_MIN_BYTES));
+    }
+}
+
+test "error-path: acceptedBuiltLibraryAlloc, trustAcceptedNativeFiles" {
+    const qsgate = @import("qsgate");
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const macho_bytes = "\xcf\xfa\xed\xfe\x0c\x00\x00\x01\x00\x00\x00\x00\x06\x00\x00\x00";
+    try tmp.dir.createDirPath(io, "store/libs/made/out");
+    try tmp.dir.createDirPath(io, "store/libs/ready/bin");
+    try tmp.dir.writeFile(io, .{ .sub_path = "store/libs/made/quickpack.yaml", .data = "package:\n  name: made\n  version: 0.1.0\nentrypoints:\n  default:\n    library: out/libmade{ext}\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "store/libs/made/out/libmade.dylib", .data = macho_bytes });
+    try tmp.dir.writeFile(io, .{ .sub_path = "store/libs/ready/quickpack.yaml", .data = "package:\n  name: ready\n  version: 0.1.0\nbin:\n  tool: bin/tool\n" });
+    const tool = try binary_inspect.TestBuilders.buildSyntheticMachoAlloc(gpa, 0x0100000c, 2, .{ .major = 14, .minor = 0, .patch = 0 }, true, null, &.{}, &.{});
+    defer gpa.free(tool);
+    try tmp.dir.writeFile(io, .{ .sub_path = "store/libs/ready/bin/tool", .data = tool });
+
+    const root = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/store", .{&tmp.sub_path});
+    defer gpa.free(root);
+    const prepared: [64]u8 = @splat('a');
+    const pin = try manifest.formatTreeDigestV2(gpa, &prepared);
+    defer gpa.free(pin);
+    const made_path = try std.fmt.allocPrint(gpa, "{s}/libs/made", .{root});
+    defer gpa.free(made_path);
+    const ready_path = try std.fmt.allocPrint(gpa, "{s}/libs/ready", .{root});
+    defer gpa.free(ready_path);
+    {
+        var rec = receipt_mod.Receipt.init(gpa);
+        defer rec.deinit();
+        try rec.upsert(.lib, "made", @splat('b'), prepared, try sha256Path(gpa, made_path));
+        try rec.upsertPrebuilt(.lib, "ready", @splat('b'), prepared, try sha256Path(gpa, ready_path), "ready.tar.gz", @splat('c'));
+        const text = try rec.serialize(gpa);
+        defer gpa.free(text);
+        try tmp.dir.writeFile(io, .{ .sub_path = "store/" ++ receipt_mod.RECEIPT_FILE, .data = text });
+    }
+    var entries = [_]manifest.LockEntry{
+        .{ .name = @constCast("made"), .kind = .lib, .source = .path, .resolved = @constCast("path:made"), .sha256 = pin, .source_sha256 = pin, .prepared_sha256 = pin, .built = true },
+        .{ .name = @constCast("ready"), .kind = .lib, .source = .github, .resolved = @constCast("git+https://github.com/acme/ready.git"), .commit = @constCast("0123456789abcdef0123456789abcdef01234567"), .sha256 = pin, .source_sha256 = pin, .prepared_sha256 = pin, .archive_kind = .prebuilt },
+    };
+    const section: manifest.LockSection = .{
+        .key = @constCast("cpu/macos/arm64"),
+        .backend = @constCast("cpu"),
+        .os = @constCast("macos"),
+        .arch = @constCast("arm64"),
+        .build_mode = .build,
+        .entries = borrowedEntryList(&entries),
+    };
+
+    const runs = try qsgate.run(struct {
+        fn body(a: Allocator, io_h: std.Io, dir: []const u8, tree: []const u8, sec: *const manifest.LockSection) !void {
+            const bare: manifest.DepSpec = .{ .name = @constCast("made"), .kind = .lib };
+            var pm = (try dep_manifest.effectiveManifestAt(a, io_h, tree, null)).?;
+            defer pm.deinit();
+            const rel = (try acceptedBuiltLibraryAlloc(a, tree, &bare, &pm, "cpu", "macos", false, null)).?;
+            defer a.free(rel);
+            if (!std.mem.eql(u8, rel, "out/libmade.dylib")) return error.TestUnexpectedResult;
+
+            var trusted: std.StringHashMapUnmanaged(void) = .empty;
+            defer {
+                var it = trusted.keyIterator();
+                while (it.next()) |k| a.free(k.*);
+                trusted.deinit(a);
+            }
+            try trustAcceptedNativeFiles(a, io_h, dir, sec, null, &trusted);
+            if (trusted.count() != 2) return error.TestUnexpectedResult;
+        }
+    }.body, .{ io, root, made_path, &section });
+    try std.testing.expect(runs >= 2);
+
+    // A package whose files changed after the install loses the trust, the other one keeps it.
+    for ([_][]const u8{ "store/libs/made/out/new.txt", "store/libs/ready/new.txt" }, [_]usize{ 1, 0 }) |changed, want| {
+        try tmp.dir.writeFile(io, .{ .sub_path = changed, .data = "x\n" });
+        var trusted: std.StringHashMapUnmanaged(void) = .empty;
+        defer {
+            var it = trusted.keyIterator();
+            while (it.next()) |k| gpa.free(k.*);
+            trusted.deinit(gpa);
+        }
+        try trustAcceptedNativeFiles(gpa, io, root, &section, null, &trusted);
+        try std.testing.expectEqual(want, trusted.count());
     }
 }
 

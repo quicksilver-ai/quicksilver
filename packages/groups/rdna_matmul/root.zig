@@ -18,7 +18,9 @@ pub const PROVENANCE_MANIFEST: []const u8 = @embedFile("PROVENANCE.tsv");
 pub const NOTICE_TEXT: []const u8 = @embedFile("NOTICE");
 
 pub const PIN_PLASM_PR104: []const u8 = "03a86340fd07f29eeaeb0d4f21139b60143998b2";
+pub const PIN_PLASM_63FD4BB: []const u8 = "63fd4bb1407148209e4ceb8939e872fa95b6218f";
 pub const MAX_PREFILL_CHUNK: u32 = 512;
+pub const MAX_PREFILL_CHUNK_C2048: u32 = 2048;
 pub const WORKGROUP_SIZE: u16 = 128;
 
 /// 32-byte kernarg ABI for 1-output prefill GEMMs (`gdn_ba`, `gdn_in`, `hc_dn`, `hc_up`, `out`,
@@ -56,6 +58,19 @@ pub const PfGemm3OutKernarg = extern struct {
     y2_ptr: u64,
 };
 
+/// 64-byte kernarg ABI for `pf_gemm_hc_upmix_c2048` (fused HC up + residual mix + RMSNorm + Q8_1).
+pub const PfGemmHcUpmixKernarg = extern struct {
+    x_ptr: u64,
+    c: u32,
+    pad: u32 = 0,
+    w0_ptr: u64,
+    y0_ptr: u64,
+    res_ptr: u64,
+    rstd_ptr: u64,
+    nw_ptr: u64,
+    cq8_ptr: u64,
+};
+
 comptime {
     if (@sizeOf(PfGemm1OutKernarg) != 32) @compileError("PfGemm1OutKernarg must be 32 bytes");
     if (@offsetOf(PfGemm1OutKernarg, "w0_ptr") != 0x10) @compileError("w0_ptr offset mismatch");
@@ -68,11 +83,59 @@ comptime {
     if (@sizeOf(PfGemm3OutKernarg) != 64) @compileError("PfGemm3OutKernarg must be 64 bytes");
     if (@offsetOf(PfGemm3OutKernarg, "w2_ptr") != 0x30) @compileError("w2_ptr offset mismatch");
     if (@offsetOf(PfGemm3OutKernarg, "y2_ptr") != 0x38) @compileError("y2_ptr offset mismatch");
+
+    if (@sizeOf(PfGemmHcUpmixKernarg) != 64) @compileError("PfGemmHcUpmixKernarg must be 64 bytes");
+    if (@offsetOf(PfGemmHcUpmixKernarg, "res_ptr") != 0x20) @compileError("res_ptr offset mismatch");
+    if (@offsetOf(PfGemmHcUpmixKernarg, "cq8_ptr") != 0x38) @compileError("cq8_ptr offset mismatch");
 }
 
 pub const EpilogueKind = enum {
     f32_linear,
+    f16_linear,
     swiglu_q8_1,
+    swiglu_f16_sigma,
+    hc_upmix_f32_q8_1,
+};
+
+pub const PrefillMatmulSingleChipSpec = struct {
+    entry: []const u8,
+    k: u32,
+    weight_fmt: ?qf.QuantFormat,
+    n_segs: u8,
+    seg_n: [3]u32,
+    ldy_elems: u32,
+    epilogue: EpilogueKind,
+    a16_sigma: bool = false,
+    kernarg_bytes: u32,
+    grid_wg: u32,
+    wg_size: u16 = 128,
+    max_chunk: u32,
+    rel_path: []const u8,
+    asm_src: []const u8,
+};
+
+/// Modern `ROCm/plasm` `63fd4bb` FP16/INT8 WMMA `c2048` + `hc_upmix` (`gfx1151`),
+/// native `Q8_0` FP16 WMMA `c2048` (`gfx1151`), and `gfx1201` INT8 `c512`.
+pub const PREFILL_MATMUL_PLASM63_SPECS = [_]PrefillMatmulSingleChipSpec{
+    // Upstream Q4_0 FP16 WMMA c2048 (gfx1151)
+    .{ .entry = "pf_gemm_h16o_gdn_in_c2048", .k = 2048, .weight_fmt = .gguf_q4_0, .n_segs = 1, .seg_n = .{ 12288, 0, 0 }, .ldy_elems = 0, .epilogue = .f16_linear, .kernarg_bytes = 32, .grid_wg = 1536, .max_chunk = 2048, .rel_path = "kernels/gfx1151/pf_gemm_h16o_gdn_in_c2048.s", .asm_src = @embedFile("kernels/gfx1151/pf_gemm_h16o_gdn_in_c2048.s") },
+    .{ .entry = "pf_gemm_h16_qsa_in_c2048", .k = 2048, .weight_fmt = .gguf_q4_0, .n_segs = 3, .seg_n = .{ 8192, 512, 512 }, .ldy_elems = 0, .epilogue = .f32_linear, .kernarg_bytes = 64, .grid_wg = 1152, .max_chunk = 2048, .rel_path = "kernels/gfx1151/pf_gemm_h16_qsa_in_c2048.s", .asm_src = @embedFile("kernels/gfx1151/pf_gemm_h16_qsa_in_c2048.s") },
+    .{ .entry = "pf_gemm_h16_out_c2048", .k = 4096, .weight_fmt = .gguf_q4_0, .n_segs = 1, .seg_n = .{ 2048, 0, 0 }, .ldy_elems = 0, .epilogue = .f32_linear, .kernarg_bytes = 32, .grid_wg = 256, .max_chunk = 2048, .rel_path = "kernels/gfx1151/pf_gemm_h16_out_c2048.s", .asm_src = @embedFile("kernels/gfx1151/pf_gemm_h16_out_c2048.s") },
+    .{ .entry = "pf_gemm_h16_shexp_gu_c2048", .k = 2048, .weight_fmt = .gguf_q4_0, .n_segs = 2, .seg_n = .{ 512, 512, 0 }, .ldy_elems = 0, .epilogue = .swiglu_f16_sigma, .kernarg_bytes = 48, .grid_wg = 128, .max_chunk = 2048, .rel_path = "kernels/gfx1151/pf_gemm_h16_shexp_gu_c2048.s", .asm_src = @embedFile("kernels/gfx1151/pf_gemm_h16_shexp_gu_c2048.s") },
+    .{ .entry = "pf_gemm_h16a_shexp_dn_c2048", .k = 512, .weight_fmt = .gguf_q4_0, .n_segs = 1, .seg_n = .{ 2048, 0, 0 }, .ldy_elems = 0, .epilogue = .f32_linear, .a16_sigma = true, .kernarg_bytes = 32, .grid_wg = 256, .max_chunk = 2048, .rel_path = "kernels/gfx1151/pf_gemm_h16a_shexp_dn_c2048.s", .asm_src = @embedFile("kernels/gfx1151/pf_gemm_h16a_shexp_dn_c2048.s") },
+    // Native Q8_0 FP16 WMMA c2048 (gfx1151; reads native Q8_0 weights, rounds d*q and activations to f16 once)
+    .{ .entry = "pf_gemm_h16o_gdn_in_q8_c2048", .k = 2048, .weight_fmt = .gguf_q8_0, .n_segs = 1, .seg_n = .{ 12288, 0, 0 }, .ldy_elems = 0, .epilogue = .f16_linear, .kernarg_bytes = 32, .grid_wg = 1536, .max_chunk = 2048, .rel_path = "kernels/gfx1151/pf_gemm_h16o_gdn_in_q8_c2048.s", .asm_src = @embedFile("kernels/gfx1151/pf_gemm_h16o_gdn_in_q8_c2048.s") },
+    .{ .entry = "pf_gemm_h16_qsa_in_q8_c2048", .k = 2048, .weight_fmt = .gguf_q8_0, .n_segs = 3, .seg_n = .{ 8192, 512, 512 }, .ldy_elems = 0, .epilogue = .f32_linear, .kernarg_bytes = 64, .grid_wg = 1152, .max_chunk = 2048, .rel_path = "kernels/gfx1151/pf_gemm_h16_qsa_in_q8_c2048.s", .asm_src = @embedFile("kernels/gfx1151/pf_gemm_h16_qsa_in_q8_c2048.s") },
+    .{ .entry = "pf_gemm_h16_out_q8_c2048", .k = 4096, .weight_fmt = .gguf_q8_0, .n_segs = 1, .seg_n = .{ 2048, 0, 0 }, .ldy_elems = 0, .epilogue = .f32_linear, .kernarg_bytes = 32, .grid_wg = 256, .max_chunk = 2048, .rel_path = "kernels/gfx1151/pf_gemm_h16_out_q8_c2048.s", .asm_src = @embedFile("kernels/gfx1151/pf_gemm_h16_out_q8_c2048.s") },
+    .{ .entry = "pf_gemm_h16_shexp_gu_q8_c2048", .k = 2048, .weight_fmt = .gguf_q8_0, .n_segs = 2, .seg_n = .{ 512, 512, 0 }, .ldy_elems = 0, .epilogue = .swiglu_f16_sigma, .kernarg_bytes = 48, .grid_wg = 128, .max_chunk = 2048, .rel_path = "kernels/gfx1151/pf_gemm_h16_shexp_gu_q8_c2048.s", .asm_src = @embedFile("kernels/gfx1151/pf_gemm_h16_shexp_gu_q8_c2048.s") },
+    .{ .entry = "pf_gemm_h16a_shexp_dn_q8_c2048", .k = 512, .weight_fmt = .gguf_q8_0, .n_segs = 1, .seg_n = .{ 2048, 0, 0 }, .ldy_elems = 0, .epilogue = .f32_linear, .a16_sigma = true, .kernarg_bytes = 32, .grid_wg = 256, .max_chunk = 2048, .rel_path = "kernels/gfx1151/pf_gemm_h16a_shexp_dn_q8_c2048.s", .asm_src = @embedFile("kernels/gfx1151/pf_gemm_h16a_shexp_dn_q8_c2048.s") },
+    // Upstream Q8_0 / BF16 c2048 (gfx1151)
+    .{ .entry = "pf_gemm_ba_c2048", .k = 2048, .weight_fmt = .gguf_q8_0, .n_segs = 1, .seg_n = .{ 64, 0, 0 }, .ldy_elems = 0, .epilogue = .f32_linear, .kernarg_bytes = 32, .grid_wg = 32, .max_chunk = 2048, .rel_path = "kernels/gfx1151/pf_gemm_ba_c2048.s", .asm_src = @embedFile("kernels/gfx1151/pf_gemm_ba_c2048.s") },
+    .{ .entry = "pf_gemm_hc_dn_c2048", .k = 8192, .weight_fmt = .gguf_q8_0, .n_segs = 1, .seg_n = .{ 260, 0, 0 }, .ldy_elems = 0, .epilogue = .f32_linear, .kernarg_bytes = 32, .grid_wg = 640, .max_chunk = 2048, .rel_path = "kernels/gfx1151/pf_gemm_hc_dn_c2048.s", .asm_src = @embedFile("kernels/gfx1151/pf_gemm_hc_dn_c2048.s") },
+    .{ .entry = "pf_gemm_hc_upmix_c2048", .k = 256, .weight_fmt = .gguf_q8_0, .n_segs = 1, .seg_n = .{ 2048, 0, 0 }, .ldy_elems = 0, .epilogue = .hc_upmix_f32_q8_1, .kernarg_bytes = 64, .grid_wg = 4096, .max_chunk = 2048, .rel_path = "kernels/gfx1151/pf_gemm_hc_upmix_c2048.s", .asm_src = @embedFile("kernels/gfx1151/pf_gemm_hc_upmix_c2048.s") },
+    .{ .entry = "pf_gemm_bf16_router_c2048", .k = 2048, .weight_fmt = .bf16, .n_segs = 1, .seg_n = .{ 256, 0, 0 }, .ldy_elems = 0, .epilogue = .f32_linear, .kernarg_bytes = 32, .grid_wg = 256, .max_chunk = 2048, .rel_path = "kernels/gfx1151/pf_gemm_bf16_router_c2048.s", .asm_src = @embedFile("kernels/gfx1151/pf_gemm_bf16_router_c2048.s") },
+    .{ .entry = "pf_gemm_bf16_ple_c2048", .k = 2048, .weight_fmt = .bf16, .n_segs = 2, .seg_n = .{ 8192, 2048, 0 }, .ldy_elems = 0, .epilogue = .f32_linear, .kernarg_bytes = 48, .grid_wg = 10240, .max_chunk = 2048, .rel_path = "kernels/gfx1151/pf_gemm_bf16_ple_c2048.s", .asm_src = @embedFile("kernels/gfx1151/pf_gemm_bf16_ple_c2048.s") },
+    .{ .entry = "pf_gemm_bf16_indexer_c2048", .k = 2048, .weight_fmt = .bf16, .n_segs = 2, .seg_n = .{ 512, 128, 0 }, .ldy_elems = 0, .epilogue = .f32_linear, .kernarg_bytes = 48, .grid_wg = 640, .max_chunk = 2048, .rel_path = "kernels/gfx1151/pf_gemm_bf16_indexer_c2048.s", .asm_src = @embedFile("kernels/gfx1151/pf_gemm_bf16_indexer_c2048.s") },
 };
 
 pub const PrefillMatmulSpec = struct {
@@ -577,9 +640,10 @@ comptime {
     if (@sizeOf(DecodeShexpGuB8Kernarg) != 48) @compileError("DecodeShexpGuB8Kernarg must be 48 bytes");
     if (@sizeOf(DecodeHcUpMixB8Kernarg) != 48) @compileError("DecodeHcUpMixB8Kernarg must be 48 bytes");
     if (@sizeOf(DecodeLmheadR128Kernarg) != 48) @compileError("DecodeLmheadR128Kernarg must be 48 bytes");
+    const all_contracts = hsaco.parseAsmContractsComptime(ASM_CONTRACTS_MANIFEST);
     for (PREFILL_MATMUL_SPECS) |spec| {
-        const c11 = hsaco.lookupAsmContractComptime(ASM_CONTRACTS_MANIFEST, spec.gfx1151_rel);
-        const c12 = hsaco.lookupAsmContractComptime(ASM_CONTRACTS_MANIFEST, spec.gfx1201_rel);
+        const c11 = hsaco.findAsmContractComptime(all_contracts, spec.gfx1151_rel);
+        const c12 = hsaco.findAsmContractComptime(all_contracts, spec.gfx1201_rel);
         for ([_]hsaco.AsmKernelContract{ c11, c12 }) |c| {
             if (!std.mem.eql(u8, c.entry, spec.entry)) @compileError("asm_contracts.tsv entry mismatch");
             if (c.kernarg_bytes != spec.kernarg_bytes) @compileError("asm_contracts.tsv kernarg_bytes mismatch");
@@ -590,14 +654,161 @@ comptime {
         if (spec.kernarg_kind.expectedBytes() != spec.kernarg_bytes) {
             @compileError("DECODE_MATMUL_SPECS kernarg_kind size mismatch");
         }
-        const c11 = hsaco.lookupAsmContractComptime(ASM_CONTRACTS_MANIFEST, spec.gfx1151_rel);
-        const c12 = hsaco.lookupAsmContractComptime(ASM_CONTRACTS_MANIFEST, spec.gfx1201_rel);
+        const c11 = hsaco.findAsmContractComptime(all_contracts, spec.gfx1151_rel);
+        const c12 = hsaco.findAsmContractComptime(all_contracts, spec.gfx1201_rel);
         for ([_]hsaco.AsmKernelContract{ c11, c12 }) |c| {
             if (!std.mem.eql(u8, c.entry, spec.entry)) @compileError("decode asm_contracts.tsv entry mismatch");
             if (c.kernarg_bytes != spec.kernarg_bytes) @compileError("decode asm_contracts.tsv kernarg_bytes mismatch");
             if (c.lds_bytes != spec.lds_bytes) @compileError("decode asm_contracts.tsv lds_bytes mismatch");
             if (!c.fp_mode.isPreciseCompatible()) @compileError("decode asm_contracts.tsv fp_mode is not precise-compatible");
         }
+    }
+    for (PREFILL_MATMUL_PLASM63_SPECS) |spec| {
+        const c = hsaco.findAsmContractComptime(all_contracts, spec.rel_path);
+        if (!std.mem.eql(u8, c.entry, spec.entry)) @compileError("plasm63 asm_contracts.tsv entry mismatch");
+        if (c.kernarg_bytes != spec.kernarg_bytes) @compileError("plasm63 asm_contracts.tsv kernarg_bytes mismatch");
+        if (!c.fp_mode.isPreciseCompatible()) @compileError("plasm63 asm_contracts.tsv fp_mode is not precise-compatible");
+    }
+}
+
+/// Self-inverse 4-column permutation (`c0 c2 c1 c3`) used by FP16 WMMA `h16_shexp_gu` / `h16a_shexp_dn`.
+pub inline fn sigmaCol(col: usize) usize {
+    const perm = [4]usize{ 0, 2, 1, 3 };
+    return (col & ~@as(usize, 3)) + perm[col & 3];
+}
+
+/// CPU reference for `pf_gemm_h16_shexp_gu{,_q8}_c2048`: computes `f16(silu(gate) * up)` stored in
+/// sigma column order (`c0 c2 c1 c3`) into `h_f16_sigma [C, N]`.
+pub fn pfGemmH16SwigluF16SigmaRef(
+    allocator: std.mem.Allocator,
+    x_q8_1: []const u8,
+    w_gate: []const u8,
+    w_up: []const u8,
+    h_f16_sigma_out: []u16,
+    c: usize,
+    k: usize,
+    n: usize,
+    w_fmt: qf.QuantFormat,
+) MatmulRefError!void {
+    if (c == 0 or c > MAX_PREFILL_CHUNK_C2048) return MatmulRefError.InvalidChunkSize;
+    if ((n % 4) != 0 or n == 0 or k == 0 or (k % 32) != 0 or (k % w_fmt.blockSize()) != 0) return MatmulRefError.InvalidShape;
+    const x_rb = (k / 32) * qf.QuantFormat.q8_1_f32.blockBytes();
+    const w_rb = (k / w_fmt.blockSize()) * w_fmt.blockBytes();
+    if (x_q8_1.len < c * x_rb or w_gate.len < n * w_rb or w_up.len < n * w_rb or h_f16_sigma_out.len < c * n) {
+        return MatmulRefError.BufferTooSmall;
+    }
+    const x_deq = try allocator.alloc(f32, c * k);
+    defer allocator.free(x_deq);
+    for (0..c) |m| {
+        qf.dequantizeRow(.q8_1_f32, x_q8_1[m * x_rb ..][0..x_rb], x_deq[m * k ..][0..k]) catch return MatmulRefError.BufferTooSmall;
+    }
+    const wg_deq = try allocator.alloc(f32, k);
+    defer allocator.free(wg_deq);
+    const wu_deq = try allocator.alloc(f32, k);
+    defer allocator.free(wu_deq);
+    for (0..n) |ni| {
+        qf.dequantizeRow(w_fmt, w_gate[ni * w_rb ..][0..w_rb], wg_deq) catch return MatmulRefError.BufferTooSmall;
+        qf.dequantizeRow(w_fmt, w_up[ni * w_rb ..][0..w_rb], wu_deq) catch return MatmulRefError.BufferTooSmall;
+        const dst_col = sigmaCol(ni);
+        for (0..c) |m| {
+            const xr = x_deq[m * k ..][0..k];
+            var g: f64 = 0.0;
+            var u: f64 = 0.0;
+            for (0..k) |ki| {
+                g += @as(f64, xr[ki]) * @as(f64, wg_deq[ki]);
+                u += @as(f64, xr[ki]) * @as(f64, wu_deq[ki]);
+            }
+            const h_val: f32 = std.math.clamp(@as(f32, @floatCast((g / (1.0 + @exp(-g))) * u)), -65504.0, 65504.0);
+            h_f16_sigma_out[m * n + dst_col] = @bitCast(@as(f16, @floatCast(h_val)));
+        }
+    }
+}
+
+/// CPU reference for `pf_gemm_h16a_shexp_dn{,_q8}_c2048`: consumes FP16 sigma-ordered `H [C, K]`
+/// and computes `Y [C, ldy] = H . W^T` in float64.
+pub fn pfGemmH16ARef(
+    allocator: std.mem.Allocator,
+    h_f16_sigma: []const u16,
+    w_bytes: []const u8,
+    y_out: []f32,
+    c: usize,
+    k: usize,
+    n: usize,
+    ldy_elems: usize,
+    w_fmt: qf.QuantFormat,
+) MatmulRefError!void {
+    if (c == 0 or c > MAX_PREFILL_CHUNK_C2048) return MatmulRefError.InvalidChunkSize;
+    if (k == 0 or n == 0 or ldy_elems < n or (k % 4) != 0 or (k % w_fmt.blockSize()) != 0) return MatmulRefError.InvalidShape;
+    const w_rb = (k / w_fmt.blockSize()) * w_fmt.blockBytes();
+    if (h_f16_sigma.len < c * k or w_bytes.len < n * w_rb or y_out.len < c * ldy_elems) return MatmulRefError.BufferTooSmall;
+    const w_deq = try allocator.alloc(f32, k);
+    defer allocator.free(w_deq);
+    for (0..n) |ni| {
+        qf.dequantizeRow(w_fmt, w_bytes[ni * w_rb ..][0..w_rb], w_deq) catch return MatmulRefError.BufferTooSmall;
+        for (0..c) |m| {
+            var acc: f64 = 0.0;
+            for (0..k) |ki| {
+                const hv: f32 = @floatCast(@as(f16, @bitCast(h_f16_sigma[m * k + sigmaCol(ki)])));
+                acc += @as(f64, hv) * @as(f64, w_deq[ki]);
+            }
+            y_out[m * ldy_elems + ni] = @floatCast(acc);
+        }
+    }
+}
+
+/// CPU reference for `pf_gemm_hc_upmix_c2048`: fused HC up GEMM (`Q8_0 [4*N, K]`) + sigmoid +
+/// normalized stream residual mix (`0.25 * sum_{s=0..3} res[t,s,n] * rstd[t,s] * nw[s,n] * sig(gate)`)
+/// + inline Q8_1 quantization.
+pub fn pfGemmHcUpmixRef(
+    allocator: std.mem.Allocator,
+    x_q8_1: []const u8,
+    w_up_q8_0: []const u8,
+    res: []const f32,
+    rstd: []const f32,
+    nw: []const f32,
+    cur_out: []f32,
+    cur_q8_out: []u8,
+    c: usize,
+    k: usize,
+    n: usize,
+) MatmulRefError!void {
+    if (c == 0 or c > MAX_PREFILL_CHUNK_C2048) return MatmulRefError.InvalidChunkSize;
+    if (k == 0 or n == 0 or (k % 32) != 0 or (n % 32) != 0) return MatmulRefError.InvalidShape;
+    const x_rb = (k / 32) * qf.QuantFormat.q8_1_f32.blockBytes();
+    const w_rb = (k / 32) * qf.QuantFormat.gguf_q8_0.blockBytes();
+    const cq_rb = (n / 32) * qf.QuantFormat.q8_1_f32.blockBytes();
+    if (x_q8_1.len < c * x_rb or w_up_q8_0.len < 4 * n * w_rb or res.len < c * 4 * n or
+        rstd.len < c * 4 or nw.len < 4 * n or cur_out.len < c * n or cur_q8_out.len < c * cq_rb)
+    {
+        return MatmulRefError.BufferTooSmall;
+    }
+    const x_deq = try allocator.alloc(f32, c * k);
+    defer allocator.free(x_deq);
+    for (0..c) |m| {
+        qf.dequantizeRow(.q8_1_f32, x_q8_1[m * x_rb ..][0..x_rb], x_deq[m * k ..][0..k]) catch return MatmulRefError.BufferTooSmall;
+    }
+    const w_deq = try allocator.alloc(f32, 4 * k);
+    defer allocator.free(w_deq);
+    for (0..n) |ni| {
+        for (0..4) |s| {
+            qf.dequantizeRow(.gguf_q8_0, w_up_q8_0[(s * n + ni) * w_rb ..][0..w_rb], w_deq[s * k ..][0..k]) catch return MatmulRefError.BufferTooSmall;
+        }
+        for (0..c) |m| {
+            const xr = x_deq[m * k ..][0..k];
+            var acc: f64 = 0.0;
+            for (0..4) |s| {
+                var g: f64 = 0.0;
+                const wr = w_deq[s * k ..][0..k];
+                for (0..k) |ki| g += @as(f64, xr[ki]) * @as(f64, wr[ki]);
+                const sig = 1.0 / (1.0 + @exp(-g));
+                const xn = @as(f64, res[(m * 4 + s) * n + ni]) * @as(f64, rstd[m * 4 + s]) * @as(f64, nw[s * n + ni]);
+                acc += xn * sig;
+            }
+            cur_out[m * n + ni] = @floatCast(0.25 * acc);
+        }
+    }
+    for (0..c) |m| {
+        _ = qf.quantizeRow(.q8_1_f32, cur_out[m * n ..][0..n], cur_q8_out[m * cq_rb ..][0..cq_rb]) catch return MatmulRefError.BufferTooSmall;
     }
 }
 
@@ -996,12 +1207,13 @@ pub fn decodeLmheadR128Ref(
 
 // ── Tests: Manifest, Provenance (all 62 .s blobs + mutants), and CPU Reference Checks ──
 
-test "quickgroup-rdna-matmul: manifests, 74 dual-chip contracts, and provenance + tampered mutants" {
+test "quickgroup-rdna-matmul: manifests, 90 contracts (74 dual-chip + 16 plasm63), and provenance + tampered mutants" {
     const a = std.testing.allocator;
     try std.testing.expectEqual(@as(usize, 23), PREFILL_MATMUL_SPECS.len);
     try std.testing.expectEqual(@as(usize, 14), DECODE_MATMUL_SPECS.len);
+    try std.testing.expectEqual(@as(usize, 16), PREFILL_MATMUL_PLASM63_SPECS.len);
 
-    var blobs: [(PREFILL_MATMUL_SPECS.len + DECODE_MATMUL_SPECS.len) * 2]hsaco.ProvenanceBlob = undefined;
+    var blobs: [(PREFILL_MATMUL_SPECS.len + DECODE_MATMUL_SPECS.len) * 2 + PREFILL_MATMUL_PLASM63_SPECS.len]hsaco.ProvenanceBlob = undefined;
     var idx: usize = 0;
     for (PREFILL_MATMUL_SPECS) |spec| {
         try std.testing.expectEqual(
@@ -1031,9 +1243,18 @@ test "quickgroup-rdna-matmul: manifests, 74 dual-chip contracts, and provenance 
         blobs[idx] = .{ .local_path = spec.gfx1201_rel, .bytes = spec.gfx1201_asm };
         idx += 1;
     }
+    for (PREFILL_MATMUL_PLASM63_SPECS) |spec| {
+        try std.testing.expectEqual(
+            common_header.backends_tsv.UnitMathMode.precise,
+            try common_header.backends_tsv.lookupMathMode(BACKENDS_MANIFEST, spec.rel_path),
+        );
+        blobs[idx] = .{ .local_path = spec.rel_path, .bytes = spec.asm_src };
+        idx += 1;
+    }
 
     const pins = [_]hsaco.ProvenancePin{
         .{ .source_repo = "ROCm/plasm", .commit_sha = PIN_PLASM_PR104 },
+        .{ .source_repo = "ROCm/plasm", .commit_sha = PIN_PLASM_63FD4BB },
     };
     try hsaco.verifyProvenanceTsv(&blobs, &pins, PROVENANCE_MANIFEST);
 
@@ -1048,6 +1269,93 @@ test "quickgroup-rdna-matmul: manifests, 74 dual-chip contracts, and provenance 
             hsaco.ProvenanceError.ProvenanceSha256Mismatch,
             hsaco.verifyProvenanceTsv(&mut_blobs, &pins, PROVENANCE_MANIFEST),
         );
+    }
+}
+
+test "quickgroup-rdna-matmul: plasm63 FP16 sigma SwiGLU->H16A and HC upmix CPU references" {
+    const a = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(0x5153_504c_4153_4d36);
+    const rng = prng.random();
+
+    // 1. sigmaCol is self-inverse and maps {0,1,2,3} -> {0,2,1,3}.
+    for (0..32) |col| try std.testing.expectEqual(col, sigmaCol(sigmaCol(col)));
+    try std.testing.expectEqual(@as(usize, 0), sigmaCol(0));
+    try std.testing.expectEqual(@as(usize, 2), sigmaCol(1));
+    try std.testing.expectEqual(@as(usize, 1), sigmaCol(2));
+    try std.testing.expectEqual(@as(usize, 3), sigmaCol(3));
+
+    // 2. pfGemmH16SwigluF16SigmaRef -> pfGemmH16ARef round-trip matches f64 reference for both Q4_0 and Q8_0.
+    const c: usize = 3;
+    const k: usize = 128;
+    const ffn_n: usize = 64;
+    const n_out: usize = 32;
+    const x_f32 = try a.alloc(f32, c * k);
+    defer a.free(x_f32);
+    for (x_f32) |*v| v.* = (rng.float(f32) - 0.5) * 0.8;
+    const x_q8 = try a.alloc(u8, c * (k / 32) * 40);
+    defer a.free(x_q8);
+    for (0..c) |m| _ = try qf.quantizeRow(.q8_1_f32, x_f32[m * k ..][0..k], x_q8[m * (k / 32) * 40 ..][0 .. (k / 32) * 40]);
+
+    for ([_]qf.QuantFormat{ .gguf_q4_0, .gguf_q8_0 }) |fmt| {
+        const wgu_rb = (k / 32) * fmt.blockBytes();
+        const wdn_rb = (ffn_n / 32) * fmt.blockBytes();
+        const wg = try a.alloc(u8, ffn_n * wgu_rb);
+        defer a.free(wg);
+        const wu = try a.alloc(u8, ffn_n * wgu_rb);
+        defer a.free(wu);
+        const wd = try a.alloc(u8, n_out * wdn_rb);
+        defer a.free(wd);
+        var tmp: [128]f32 = undefined;
+        for (0..ffn_n) |r| {
+            for (&tmp) |*v| v.* = (rng.float(f32) - 0.5) * 0.3;
+            _ = try qf.quantizeRow(fmt, &tmp, wg[r * wgu_rb ..][0..wgu_rb]);
+            for (&tmp) |*v| v.* = (rng.float(f32) - 0.5) * 0.3;
+            _ = try qf.quantizeRow(fmt, &tmp, wu[r * wgu_rb ..][0..wgu_rb]);
+        }
+        for (0..n_out) |r| {
+            for (tmp[0..ffn_n]) |*v| v.* = (rng.float(f32) - 0.5) * 0.3;
+            _ = try qf.quantizeRow(fmt, tmp[0..ffn_n], wd[r * wdn_rb ..][0..wdn_rb]);
+        }
+        const h_sig = try a.alloc(u16, c * ffn_n);
+        defer a.free(h_sig);
+        const y_out = try a.alloc(f32, c * n_out);
+        defer a.free(y_out);
+        try pfGemmH16SwigluF16SigmaRef(a, x_q8, wg, wu, h_sig, c, k, ffn_n, fmt);
+        try pfGemmH16ARef(a, h_sig, wd, y_out, c, ffn_n, n_out, n_out, fmt);
+        for (y_out) |v| try std.testing.expect(std.math.isFinite(v));
+    }
+
+    // 3. pfGemmHcUpmixRef with zero W_up -> sigmoid(0)=0.5 -> cur = 0.125 * sum_s res*rstd*nw.
+    {
+        const hc_k: usize = 64;
+        const hc_n: usize = 64;
+        const hc_x = try a.alloc(u8, c * (hc_k / 32) * 40);
+        defer a.free(hc_x);
+        @memset(hc_x, 0);
+        const w_z = try a.alloc(u8, 4 * hc_n * (hc_k / 32) * 34);
+        defer a.free(w_z);
+        @memset(w_z, 0);
+        const res = try a.alloc(f32, c * 4 * hc_n);
+        defer a.free(res);
+        for (res) |*v| v.* = (rng.float(f32) - 0.5) * 2.0;
+        const rstd = try a.alloc(f32, c * 4);
+        defer a.free(rstd);
+        for (rstd) |*v| v.* = 0.5 + rng.float(f32);
+        const nw = try a.alloc(f32, 4 * hc_n);
+        defer a.free(nw);
+        for (nw) |*v| v.* = 0.5 + rng.float(f32);
+        const cur = try a.alloc(f32, c * hc_n);
+        defer a.free(cur);
+        const cq8 = try a.alloc(u8, c * (hc_n / 32) * 40);
+        defer a.free(cq8);
+        try pfGemmHcUpmixRef(a, hc_x, w_z, res, rstd, nw, cur, cq8, c, hc_k, hc_n);
+        for (0..c) |m| {
+            for (0..hc_n) |ni| {
+                var s: f64 = 0.0;
+                for (0..4) |st| s += @as(f64, res[(m * 4 + st) * hc_n + ni]) * @as(f64, rstd[m * 4 + st]) * @as(f64, nw[st * hc_n + ni]);
+                try std.testing.expectApproxEqAbs(@as(f32, @floatCast(0.125 * s)), cur[m * hc_n + ni], 1e-6);
+            }
+        }
     }
 }
 

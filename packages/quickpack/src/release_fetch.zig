@@ -2581,8 +2581,8 @@ pub fn collectDeclaredPrebuiltBinariesAlloc(
 /// 2. Recomputes SHA-256 of each declared binary via `fsopen` (`O_NOFOLLOW`) and checks match.
 /// 3. Runs `binary_inspect.inspectBinaryFile` on every declared binary (OS/arch, role,
 ///    `LC_BUILD_VERSION minos <= max_minos`, `LC_CODE_SIGNATURE` on macOS arm64, system dylibs).
-/// 4. Runs `scanner.scanPathWithTrust` across the entire unpacked tree with `NativeTrust`
-///    restricted strictly to that verified set (any undeclared native binary fails closed).
+/// 4. Runs `scanArchiveTree` with only that verified set as native files (any undeclared native
+///    binary fails closed).
 pub fn verifyPrebuiltTreeAgainstManifest(
     a: Allocator,
     tree_path: []const u8,
@@ -2655,14 +2655,11 @@ pub fn verifyPrebuiltTreeAgainstManifest(
     var dir = store.Dir.openPath(a, tree_path) catch return error.IoFailed;
     defer dir.close();
 
-    var trusted_files: std.StringHashMapUnmanaged(void) = .empty;
-    defer {
-        var kit = trusted_files.keyIterator();
-        while (kit.next()) |k| a.free(k.*);
-        trusted_files.deinit(a);
-    }
+    const native_files = try a.alloc([]const u8, declared.len);
+    defer a.free(native_files);
 
-    for (declared) |d| {
+    for (declared, native_files) |d, *native_file| {
+        native_file.* = d.rel_path;
         var matched_entry: ?*const BinaryEntry = null;
         for (expected_binaries) |*eb| {
             if (std.mem.eql(u8, eb.path, d.rel_path)) {
@@ -2715,15 +2712,29 @@ pub fn verifyPrebuiltTreeAgainstManifest(
                 return error.InvalidReleaseMetadata;
             },
         };
+    }
+    try scanArchiveTree(a, tree_path, native_files, label);
+}
 
-        const joined = try std.fmt.allocPrint(a, "{s}/{s}", .{ tree_path, d.rel_path });
+/// Scans the whole tree of an unpacked release archive and refuses a HIGH finding. A native program
+/// is allowed only at one of `native_files` (paths in the tree; one that is not there is ignored).
+pub fn scanArchiveTree(a: Allocator, tree_path: []const u8, native_files: []const []const u8, label: []const u8) Error!void {
+    var trusted_files: std.StringHashMapUnmanaged(void) = .empty;
+    defer {
+        var kit = trusted_files.keyIterator();
+        while (kit.next()) |k| a.free(k.*);
+        trusted_files.deinit(a);
+    }
+    for (native_files) |rel_path| {
+        const joined = try std.fmt.allocPrint(a, "{s}/{s}", .{ tree_path, rel_path });
         defer a.free(joined);
-        const real_p = fsopen.canonicalPath(a, joined) catch |err| switch (err) {
+        const real_p = (fsopen.canonicalPathOptional(a, joined) catch |err| switch (err) {
             fsopen.Error.OutOfMemory => return error.OutOfMemory,
             else => return error.IoFailed,
-        };
+        }) orelse continue;
         errdefer a.free(real_p);
-        try trusted_files.put(a, real_p, {});
+        const slot = try trusted_files.getOrPut(a, real_p);
+        if (slot.found_existing) a.free(real_p);
     }
 
     var rep = scanner.scanPathWithTrust(a, tree_path, .package, .{ .trusted_files = &trusted_files }) catch |err| switch (err) {
@@ -2731,6 +2742,9 @@ pub fn verifyPrebuiltTreeAgainstManifest(
         else => return error.InvalidReleaseMetadata,
     };
     defer rep.deinit();
+    var warnings: scanner.WarningPrinter = .{ .allocator = a };
+    defer warnings.deinit();
+    _ = try warnings.print(&rep, label);
     if (rep.high_count > 0) {
         for (rep.findings.items) |f| {
             if (f.severity == .high) {
@@ -2739,6 +2753,46 @@ pub fn verifyPrebuiltTreeAgainstManifest(
         }
         return error.InvalidReleaseMetadata;
     }
+}
+
+test "error-path: scanArchiveTree" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+    const exe = try binary_inspect.TestBuilders.buildSyntheticMachoAlloc(
+        a,
+        binary_inspect.CPU_TYPE_ARM64,
+        binary_inspect.MH_EXECUTE,
+        .{ .major = 15, .minor = 0, .patch = 0 },
+        true,
+        null,
+        &.{"/usr/lib/libSystem.B.dylib"},
+        &.{},
+    );
+    defer a.free(exe);
+    try tmp.dir.writeFile(io, .{ .sub_path = "qpk", .data = exe });
+    // Data that holds a match is only printed (#1928), and the same bytes in a script are refused.
+    const notes = "a.txt\x00\x00 sudo make install\n";
+    try tmp.dir.writeFile(io, .{ .sub_path = "notes.bin", .data = notes });
+    const native = [_][]const u8{ "qpk", "qpk", "bin/qpk" };
+    try scanArchiveTree(a, root, &native, "demo");
+    try tmp.dir.writeFile(io, .{ .sub_path = "notes.sh", .data = notes });
+    try std.testing.expectError(error.InvalidReleaseMetadata, scanArchiveTree(a, root, &native, "demo"));
+    try tmp.dir.deleteFile(io, "notes.sh");
+    try std.testing.expectError(error.InvalidReleaseMetadata, scanArchiveTree(a, root, &.{}, "demo"));
+
+    const runs = try qsgate.run(struct {
+        fn body(alloc: Allocator, path: []const u8, files: []const []const u8) !void {
+            try scanArchiveTree(alloc, path, files, "demo");
+        }
+    }.body, .{ root, @as([]const []const u8, &native) });
+    try std.testing.expect(runs >= 2);
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "extra", .data = exe });
+    try std.testing.expectError(error.InvalidReleaseMetadata, scanArchiveTree(a, root, &native, "demo"));
 }
 
 fn isMetalLibMagic(hdr: []const u8) bool {

@@ -5,10 +5,12 @@
 
 const std = @import("std");
 const qs = @import("quicksilver");
+const raw_enc = @import("raw_encoder_vtable");
 const quickmlx = @import("quickmlx");
 const hal = qs.backend;
 const ext = qs.ext;
 const sa = quickmlx.mlx.slice_a_test;
+const RawEncVt = raw_enc.Table(qs.Error, hal.ReplayCmd, hal.ReplayBind, hal.ReplayPatchTensor);
 
 const c_time = struct {
     extern "c" fn usleep(usec: u32) c_int;
@@ -488,16 +490,18 @@ const FakeGpuBackend = struct {
         .cmdSignalEvent = cmdSignalEvent,
         .cmdBeginCompute = cmdBeginCompute,
         .cmdBeginComputeConcurrent = cmdBeginComputeConcurrent,
-        .encSetKernel = encSetKernel,
-        .encSetBuffer = encSetBuffer,
-        .encSetBuffers = null,
-        .encReplayBatch = null,
-        .encSetBytes = encSetBytes,
-        .encSetSharedMem = encSetSharedMem,
-        .encBarrier = encBarrier,
-        .encLaunchBlocks = encLaunchBlocks,
-        .encLaunchThreads = encLaunchThreads,
-        .encEnd = encEnd,
+        ._raw_enc_vt = (&RawEncVt{
+            .encSetKernel = encSetKernel,
+            .encSetBuffer = encSetBuffer,
+            .encSetBuffers = null,
+            .encReplayBatch = null,
+            .encSetBytes = encSetBytes,
+            .encSetSharedMem = encSetSharedMem,
+            .encBarrier = encBarrier,
+            .encLaunchBlocks = encLaunchBlocks,
+            .encLaunchThreads = encLaunchThreads,
+            .encEnd = encEnd,
+        }).erase(),
         .cmdAddCompletedHandler = cmdAddCompletedHandler,
         .cmdCommitAsync = cmdCommitAsync,
         .cmdWait = cmdWait,

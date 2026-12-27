@@ -1671,9 +1671,13 @@ pub const SseStream = struct {
         model: []const u8,
         include_usage: bool,
     ) ?SseStream {
+        // HTTP/1.0 has no chunks: there the close of the connection ends the answer.
+        const http_1_0 = req.head.version == .@"HTTP/1.0";
+        if (http_1_0) req.head.keep_alive = false;
         const bw = req.respondStreaming(stream_buf, .{
             .respond_options = .{
                 .status = .ok,
+                .transfer_encoding = if (http_1_0) .none else null,
                 .extra_headers = &.{
                     .{ .name = "content-type", .value = "text/event-stream; charset=utf-8" },
                     .{ .name = "cache-control", .value = "no-cache" },

@@ -1288,6 +1288,45 @@ test "openLockFileAt, flockTry, pid line, openDirOptional, and existsNoFollowAt 
     try std.testing.expectError(fsopen.Error.IsSymlink, fsopen.openLockFileAt(a, root_dir.fd, ".sym-lock", true));
 }
 
+test "openLockFileAt and openAndLockAt: every opener gets a lock file that several create at once" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root_rel = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer a.free(root_rel);
+    var root_dir = try fsopen.openDir(a, fsopen.CWD, root_rel, .{ .source = .typed, .max_bytes = 0 });
+    defer root_dir.close();
+
+    const openers = 8;
+    const Round = struct {
+        dir_fd: fsopen.Fd,
+        name: []const u8,
+        ready: std.atomic.Value(u32) = .init(0),
+        opened: std.atomic.Value(u32) = .init(0),
+
+        fn open(self: *@This(), project_lock: bool) void {
+            _ = self.ready.fetchAdd(1, .acq_rel);
+            while (self.ready.load(.acquire) < openers) std.atomic.spinLoopHint();
+            if (project_lock) {
+                const fd = (fsopen.openLockFileAt(std.heap.c_allocator, self.dir_fd, self.name, true) catch return).?;
+                _ = std.c.close(fd);
+            } else {
+                var lock = (fsopen.openAndLockAt(std.heap.c_allocator, self.dir_fd, self.name, .shared) catch return).?;
+                lock.release();
+            }
+            _ = self.opened.fetchAdd(1, .acq_rel);
+        }
+    };
+    for (0..200) |i| {
+        var name_buf: [16]u8 = undefined;
+        var round: Round = .{ .dir_fd = root_dir.fd, .name = try std.fmt.bufPrint(&name_buf, "lock-{d}", .{i}) };
+        var threads: [openers]std.Thread = undefined;
+        for (&threads) |*t| t.* = try std.Thread.spawn(.{}, Round.open, .{ &round, i % 2 == 0 });
+        for (threads) |t| t.join();
+        try std.testing.expectEqual(@as(u32, openers), round.opened.load(.acquire));
+    }
+}
+
 test "plugin_boundary: acceptStr, acceptStruct, acceptLen, and self acceptCode" {
     const pb = plugin_boundary;
     // acceptStr: NUL required inside fixed buffer
