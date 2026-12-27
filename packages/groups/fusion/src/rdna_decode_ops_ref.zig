@@ -512,30 +512,38 @@ test "rdna_decode_ops: hcCombNormQ8Ref with and without shared expert matches di
     }
 }
 
-test "rdna_decode_ops: shared-memory reduction broadcasts synchronize with QS_BARRIER_TG before overwrite" {
-    const src = standalone_msl.RDNA_DECODE_OPS_SOURCE;
-    const checks = [_]struct { read: []const u8, write: []const u8 }{
-        .{
-            .read = "const float inv_rms = qs_rsqrt_precise(smem[0] * (1.0f / 128.0f) + p.eps);",
-            .write = "smem[lane] = qs_fabs(xf);",
-        },
-        .{
-            .read = "const QsQ8_1F32Scale sc = qs_q8_1_f32_compute_scale(smem[0]);",
-            .write = "smem[lane] = (float)((int)q_i);",
-        },
-        .{
-            .read = "const float inv_rms = qs_rsqrt_precise(s_red[0] * (1.0f / 2048.0f) + p.eps);",
-            .write = "s_red[tid] = qs_fabs(xf);",
-        },
-        .{
-            .read = "const QsQ8_1F32Scale sc = qs_q8_1_f32_compute_scale(s_red[sub_base]);",
-            .write = "s_red[tid] = (float)((int)q_i);",
-        },
+test "rdna_decode_ops: shared-memory reduction broadcasts use barrier-safe single-owner helpers" {
+    // 1. Single-owner helpers in qs_kernel.h must barrier after reading slot [0] before return.
+    const hdr = common_header.QS_KERNEL_HEADER;
+    const helpers = [_]struct { sig: []const u8, read: []const u8 }{
+        .{ .sig = "qs_tg_reduce_sum_f32(", .read = "const float out = smem[0];" },
+        .{ .sig = "qs_tg_reduce_max_f32(", .read = "const float out = smem[0];" },
+        .{ .sig = "qs_tg_reduce_argmax_f32(", .read = "out.idx = s_idx[0];" },
     };
-    for (checks) |ck| {
-        const r_idx = std.mem.indexOf(u8, src, ck.read) orelse return error.TestUnexpectedResult;
-        const w_rel = std.mem.indexOf(u8, src[r_idx..], ck.write) orelse return error.TestUnexpectedResult;
-        const between = src[r_idx .. r_idx + w_rel];
+    for (helpers) |h| {
+        const s_idx = std.mem.indexOf(u8, hdr, h.sig) orelse return error.TestUnexpectedResult;
+        const r_rel = std.mem.indexOf(u8, hdr[s_idx..], h.read) orelse return error.TestUnexpectedResult;
+        const ret_rel = std.mem.indexOf(u8, hdr[s_idx + r_rel ..], "return out;") orelse return error.TestUnexpectedResult;
+        const between = hdr[s_idx + r_rel .. s_idx + r_rel + ret_rel];
         try std.testing.expect(std.mem.indexOf(u8, between, "QS_BARRIER_TG();") != null);
+    }
+
+    // 2. Single-owner Q8_1 block quantizer in qs_kernel.h delegates to those reduction helpers.
+    const q8_idx = std.mem.indexOf(u8, hdr, "qs_tg_store_q8_1_f32_block(") orelse return error.TestUnexpectedResult;
+    const q8_end = std.mem.indexOfPos(u8, hdr, q8_idx, "\n}\n") orelse return error.TestUnexpectedResult;
+    const q8_body = hdr[q8_idx..q8_end];
+    try std.testing.expect(std.mem.indexOf(u8, q8_body, "qs_tg_reduce_max_f32(") != null);
+    try std.testing.expect(std.mem.indexOf(u8, q8_body, "qs_tg_reduce_sum_f32(") != null);
+
+    // 3. Neither RDNA fusion file keeps hand-rolled reduction trees or duplicated Q8_1 quantizers.
+    const sources = [_][]const u8{
+        standalone_msl.RDNA_DECODE_OPS_SOURCE,
+        standalone_msl.RDNA_QWEN4_AUX_SOURCE,
+    };
+    for (sources) |src| {
+        try std.testing.expect(std.mem.indexOf(u8, src, ">>= 1u") == null);
+        try std.testing.expect(std.mem.indexOf(u8, src, "qs_q8_1_f32_compute_scale(") == null);
+        try std.testing.expect(std.mem.indexOf(u8, src, "qs_tg_reduce_sum_f32(") != null);
+        try std.testing.expect(std.mem.indexOf(u8, src, "qs_tg_store_q8_1_f32_block(") != null);
     }
 }
