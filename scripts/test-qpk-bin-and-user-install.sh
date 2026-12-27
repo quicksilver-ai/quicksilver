@@ -1950,6 +1950,7 @@ if (cd "$bs_dir" && HOME="$bs_home" QUICKPACK_HOME="$bs_qh" "$qpk" approve proj-
         if (cd "$bs_dir" && HOME="$bs_home" QUICKPACK_HOME="$bs_qh" "$qpk" install --no-build >"$work/out.log" 2>&1) \
             && (cd "$bs_dir" && HOME="$bs_home" QUICKPACK_HOME="$bs_qh" "$qpk" rollback >"$work/out.log" 2>&1) \
             && [ -f "$bs_dir/.quickpack/libs/proj-built-lib/built/artifact.txt" ]; then
+            # shellcheck disable=SC2016  # the backticks are part of the message
             if ! ( (cd "$bs_dir" && HOME="$bs_home" QUICKPACK_HOME="$bs_qh" "$qpk" install --no-build >"$work/out.log" 2>&1) \
                 && (cd "$bs_dir" && HOME="$bs_home" QUICKPACK_HOME="$bs_qh" "$qpk" install >"$work/out.log" 2>&1) \
                 && (cd "$bs_dir" && HOME="$bs_home" QUICKPACK_HOME="$bs_qh" "$qpk" rollback >"$work/bs-rb2.log" 2>&1) \
