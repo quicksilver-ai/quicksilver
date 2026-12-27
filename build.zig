@@ -6827,46 +6827,55 @@ pub fn build(b: *std.Build) void {
             }
         };
 
-        const repo_root_real = AuditScope.canonicalizeCachePath(b, b.root, "") catch |err|
-            std.debug.panic("public-api-enc-audit: cannot resolve repository root: {s}", .{@errorName(err)});
-        const zig_std_dir_real = blk_std: {
-            const real_zig = std.Io.Dir.cwd().realPathFileAlloc(b.graph.io, b.graph.zig_exe, b.allocator) catch |err|
-                std.debug.panic("public-api-enc-audit: cannot resolve zig executable '{s}': {s}", .{ b.graph.zig_exe, @errorName(err) });
-            const zig_dir = std.fs.path.dirname(real_zig) orelse
-                std.debug.panic("public-api-enc-audit: zig executable '{s}' has no parent dir", .{real_zig});
+        // Record configure-time scope errors lazily so unrelated build steps (e.g. partial staged
+        // trees or MG-1 self-tests like C10) never panic during configure; running
+        // `public-api-enc-audit-test` or `op-contract-neg-check` still fails closed via `b.addFail`.
+        var scope_fail_msg: ?[]const u8 = null;
+
+        const repo_root_real_opt: ?[]const u8 = AuditScope.canonicalizeCachePath(b, b.root, "") catch |err| blk_rr: {
+            if (scope_fail_msg == null) {
+                scope_fail_msg = b.fmt("public-api-enc-audit: cannot resolve repository root: {s}", .{@errorName(err)});
+            }
+            break :blk_rr null;
+        };
+        const zig_std_dir_real_opt: ?[]const u8 = blk_std: {
+            const real_zig = std.Io.Dir.cwd().realPathFileAlloc(b.graph.io, b.graph.zig_exe, b.allocator) catch |err| {
+                if (scope_fail_msg == null) {
+                    scope_fail_msg = b.fmt("public-api-enc-audit: cannot resolve zig executable '{s}': {s}", .{ b.graph.zig_exe, @errorName(err) });
+                }
+                break :blk_std null;
+            };
+            const zig_dir = std.fs.path.dirname(real_zig) orelse {
+                if (scope_fail_msg == null) {
+                    scope_fail_msg = b.fmt("public-api-enc-audit: zig executable '{s}' has no parent dir", .{real_zig});
+                }
+                break :blk_std null;
+            };
             const cand = std.fs.path.join(b.allocator, &.{ zig_dir, "lib", "std" }) catch @panic("OOM");
-            var opened = std.Io.Dir.openDirAbsolute(b.graph.io, cand, .{}) catch |err|
-                std.debug.panic("public-api-enc-audit: cannot open pinned Zig lib/std dir '{s}': {s}", .{ cand, @errorName(err) });
+            var opened = std.Io.Dir.openDirAbsolute(b.graph.io, cand, .{}) catch |err| {
+                if (scope_fail_msg == null) {
+                    scope_fail_msg = b.fmt("public-api-enc-audit: cannot open pinned Zig lib/std dir '{s}': {s}", .{ cand, @errorName(err) });
+                }
+                break :blk_std null;
+            };
             opened.close(b.graph.io);
             break :blk_std cand;
         };
 
-        const emit_scope_exe = b.addExecutable(.{
-            .name = "emit-audit-scope",
-            .root_module = b.createModule(.{
-                .root_source_file = b.path("scripts/emit_audit_scope.zig"),
-                .target = b.graph.host,
-                .optimize = .ReleaseFast,
-            }),
-        });
-        const run_emit_scope = b.addRunArtifact(emit_scope_exe);
-        run_emit_scope.setName("emit-audit-scope");
-        run_emit_scope.addArg("--std-dir");
-        run_emit_scope.addArg(zig_std_dir_real);
-        run_emit_scope.addArg("--out");
-        const owned_prefixes_lp = run_emit_scope.addOutputFileArg("audit_owned_prefixes.zig");
-        run_emit_scope.addArg("--depfile");
-        _ = run_emit_scope.addDepFileOutputArg("audit_owned_prefixes.d");
-
-        const ModEntry = struct {
+        const OwnedModArg = struct {
             label: []const u8,
-            mod: *std.Build.Module,
+            rsf: std.Build.LazyPath,
             is_root: bool,
         };
-        var seen_mods: std.AutoHashMapUnmanaged(*std.Build.Module, void) = .empty;
-        var mod_worklist: std.ArrayList(ModEntry) = .empty;
-        var owned_mod_count: usize = 0;
-        {
+        var owned_mod_args: std.ArrayList(OwnedModArg) = .empty;
+        if (repo_root_real_opt) |repo_root_real| {
+            const ModEntry = struct {
+                label: []const u8,
+                mod: *std.Build.Module,
+                is_root: bool,
+            };
+            var seen_mods: std.AutoHashMapUnmanaged(*std.Build.Module, void) = .empty;
+            var mod_worklist: std.ArrayList(ModEntry) = .empty;
             var mit = b.modules.iterator();
             while (mit.next()) |entry| {
                 const mptr = entry.value_ptr.*;
@@ -6895,222 +6904,256 @@ pub fn build(b: *std.Build) void {
                     }
                 }
                 const rsf = cur.mod.root_source_file orelse {
-                    if (cur.is_root) {
-                        std.debug.panic("public-api-enc-audit: b.modules root '{s}' has no root_source_file", .{cur.label});
+                    if (cur.is_root and scope_fail_msg == null) {
+                        scope_fail_msg = b.fmt("public-api-enc-audit: b.modules root '{s}' has no root_source_file", .{cur.label});
                     }
                     continue;
                 };
                 if (!AuditScope.isZigLazyPath(rsf, b)) continue;
-                const ownership = AuditScope.classifyLazyPath(b, rsf, cur.mod.owner, repo_root_real) catch |err|
-                    std.debug.panic("public-api-enc-audit: failed to classify module '{s}' ({s}): {s}", .{
-                        cur.label, rsf.getDisplayName(), @errorName(err),
-                    });
+                const ownership = AuditScope.classifyLazyPath(b, rsf, cur.mod.owner, repo_root_real) catch |err| {
+                    if (scope_fail_msg == null) {
+                        scope_fail_msg = b.fmt("public-api-enc-audit: failed to classify module '{s}' ({s}): {s}", .{
+                            cur.label, rsf.getDisplayName(), @errorName(err),
+                        });
+                    }
+                    continue;
+                };
                 if (ownership == .owned) {
-                    run_emit_scope.addArg(if (cur.is_root) "--root-module" else "--module");
-                    run_emit_scope.addArg(cur.label);
-                    run_emit_scope.addFileArg(rsf);
-                    owned_mod_count += 1;
+                    owned_mod_args.append(b.allocator, .{
+                        .label = cur.label,
+                        .rsf = rsf,
+                        .is_root = cur.is_root,
+                    }) catch @panic("OOM");
                 }
             }
-        }
-        if (owned_mod_count == 0) {
-            @panic("public-api-enc-audit: discovered 0 owned Zig modules");
+            if (owned_mod_args.items.len == 0 and scope_fail_msg == null) {
+                scope_fail_msg = "public-api-enc-audit: discovered 0 owned Zig modules";
+            }
         }
 
-        const audit_owned_prefixes_mod = b.createModule(.{
-            .root_source_file = owned_prefixes_lp,
-            .target = target,
-            .optimize = optimize,
-        });
-        const audit_owned_prefixes_host_mod = b.createModule(.{
-            .root_source_file = owned_prefixes_lp,
-            .target = b.graph.host,
-            .optimize = optimize,
-        });
-
-        const audit_helper_mod = b.createModule(.{
-            .root_source_file = b.path("src/public_api_enc_audit_test.zig"),
-            .target = target,
-            .optimize = optimize,
-            .imports = &.{
-                .{ .name = "quicksilver", .module = qs_mod },
-                .{ .name = "raw_encoder_vtable", .module = core.raw_encoder_vtable },
-            },
-        });
-        const audit_helper_host_mod = b.createModule(.{
-            .root_source_file = b.path("src/public_api_enc_audit_test.zig"),
-            .target = b.graph.host,
-            .optimize = optimize,
-            .imports = &.{
-                .{ .name = "quicksilver", .module = core_host.root },
-                .{ .name = "raw_encoder_vtable", .module = core_host.raw_encoder_vtable },
-            },
-        });
-        const audit_runner_mod = b.createModule(.{
-            .root_source_file = audit_wf.add("public_api_enc_audit_all_placeholder.zig", ""),
-            .target = target,
-            .optimize = optimize,
-            .link_libc = true,
-        });
-        audit_runner_mod.addImport("public_api_enc_audit", audit_helper_mod);
-        audit_runner_mod.addImport("audit_owned_prefixes", audit_owned_prefixes_mod);
-
-        var mod_idx: usize = 0;
-        var saw_quicksilver = false;
-        var saw_quicktok = false;
-        var saw_quickserve = false;
-        var it = b.modules.iterator();
-        while (it.next()) |entry| {
-            const mname = entry.key_ptr.*;
-            const mptr = entry.value_ptr.*;
-            if (std.mem.eql(u8, mname, "quicksilver")) saw_quicksilver = true;
-            if (std.mem.eql(u8, mname, "quicktok")) saw_quicktok = true;
-            if (std.mem.eql(u8, mname, "quickserve")) saw_quickserve = true;
-            const alias = b.fmt("pub_mod_{d}", .{mod_idx});
-            audit_runner_mod.addImport(alias, mptr);
-            src_buf.appendSlice(b.allocator, b.fmt("    audit.assertModuleCleanWithOwned(@import(\"{s}\"), \"{s}\", owned.OWNED_PREFIXES);\n", .{ alias, mname })) catch @panic("OOM");
-            mod_idx += 1;
-        }
-        if (!saw_quicksilver or mod_idx == 0) {
-            @panic("public-api-enc-audit discovered no quicksilver b.addModule root");
-        }
-        if (quicktok_mod_opt != null and !saw_quicktok) {
-            @panic("public-api-enc-audit missed registered quicktok module");
-        }
-        if (quickserve_mod_opt != null and !saw_quickserve) {
-            @panic("public-api-enc-audit missed registered quickserve module");
-        }
-        src_buf.appendSlice(b.allocator, "}\n") catch @panic("OOM");
-        audit_runner_mod.root_source_file = audit_wf.add("public_api_enc_audit_all.zig", src_buf.items);
-
-        const audit_obj = b.addObject(.{
-            .name = "public-api-enc-audit",
-            .root_module = audit_runner_mod,
-        });
         const audit_step = b.step("public-api-enc-audit-test", "Comptime walk of all b.addModule roots proving zero exposed raw encoder hooks (#1747 B1)");
-        audit_step.dependOn(&audit_obj.step);
         op_contract_step.dependOn(audit_step);
         qs_test_step.dependOn(audit_step);
         test_step.dependOn(audit_step);
 
-        // Real-mode plants using the exact generated `audit_owned_prefixes.OWNED_PREFIXES`
-        // shared with `public-api-enc-audit` (not standalone `&.{}`):
-        // 1. Nested type in a path-dependency file (`radix_cache.zig`, different stem from `root.zig`): MUST FAIL.
-        // 2. Nested type in a generated module (`fusion_kernels.zig`, different stem from `root.zig`): MUST FAIL.
-        // 3. `std`/`std.Uri`/`builtin` aliases + `"root"` presence control: MUST PASS.
-        {
-            const p1_wf = b.addWriteFiles();
-            _ = p1_wf.add("radix_cache.zig",
-                \\pub const Plant = struct {
-                \\    pub fn leak() *const fn (?*anyopaque, usize, u32) callconv(.c) void {
-                \\        unreachable;
-                \\    }
-                \\};
-                \\
-            );
-            const p1_root = p1_wf.add("root.zig",
-                \\const audit = @import("public_api_enc_audit");
-                \\const owned = @import("audit_owned_prefixes");
-                \\const rc = @import("radix_cache.zig");
-                \\const Root = struct {
-                \\    pub fn get() rc.Plant {
-                \\        return .{};
-                \\    }
-                \\};
-                \\comptime { audit.assertModuleCleanWithOwned(Root, "plant_path_dep", owned.OWNED_PREFIXES); }
-                \\
-            );
-            const p1_obj = b.addObject(.{
-                .name = "op-contract-neg-real-mode-path-dep-radix-cache",
+        if (scope_fail_msg) |fail_msg| {
+            const fail_step = b.addFail(fail_msg);
+            audit_step.dependOn(&fail_step.step);
+            op_contract_neg_step.dependOn(&fail_step.step);
+        } else {
+            const zig_std_dir_real = zig_std_dir_real_opt.?;
+            const emit_scope_exe = b.addExecutable(.{
+                .name = "emit-audit-scope",
                 .root_module = b.createModule(.{
-                    .root_source_file = p1_root,
+                    .root_source_file = b.path("scripts/emit_audit_scope.zig"),
                     .target = b.graph.host,
-                    .optimize = optimize,
-                    .imports = &.{
-                        .{ .name = "public_api_enc_audit", .module = audit_helper_host_mod },
-                        .{ .name = "audit_owned_prefixes", .module = audit_owned_prefixes_host_mod },
-                    },
+                    .optimize = .ReleaseFast,
                 }),
             });
-            p1_obj.expect_errors = .{ .contains = "public API exposes raw compute-encoder hook function pointer at plant_path_dep.get() -> return.leak() -> return" };
-            op_contract_neg_step.dependOn(&p1_obj.step);
+            const run_emit_scope = b.addRunArtifact(emit_scope_exe);
+            run_emit_scope.setName("emit-audit-scope");
+            run_emit_scope.addArg("--std-dir");
+            run_emit_scope.addArg(zig_std_dir_real);
+            run_emit_scope.addArg("--out");
+            const owned_prefixes_lp = run_emit_scope.addOutputFileArg("audit_owned_prefixes.zig");
+            run_emit_scope.addArg("--depfile");
+            _ = run_emit_scope.addDepFileOutputArg("audit_owned_prefixes.d");
+            for (owned_mod_args.items) |arg| {
+                run_emit_scope.addArg(if (arg.is_root) "--root-module" else "--module");
+                run_emit_scope.addArg(arg.label);
+                run_emit_scope.addFileArg(arg.rsf);
+            }
 
-            const p2_wf = b.addWriteFiles();
-            _ = p2_wf.add("fusion_kernels.zig",
-                \\pub const Plant = struct {
-                \\    pub fn leak() *const fn (?*anyopaque, usize, u32) callconv(.c) void {
-                \\        unreachable;
-                \\    }
-                \\};
-                \\
-            );
-            const p2_root = p2_wf.add("root.zig",
-                \\const audit = @import("public_api_enc_audit");
-                \\const owned = @import("audit_owned_prefixes");
-                \\const fk = @import("fusion_kernels.zig");
-                \\const Root = struct {
-                \\    pub fn get() fk.Plant {
-                \\        return .{};
-                \\    }
-                \\};
-                \\comptime { audit.assertModuleCleanWithOwned(Root, "plant_generated", owned.OWNED_PREFIXES); }
-                \\
-            );
-            const p2_obj = b.addObject(.{
-                .name = "op-contract-neg-real-mode-generated-fusion-kernels",
-                .root_module = b.createModule(.{
-                    .root_source_file = p2_root,
-                    .target = b.graph.host,
-                    .optimize = optimize,
-                    .imports = &.{
-                        .{ .name = "public_api_enc_audit", .module = audit_helper_host_mod },
-                        .{ .name = "audit_owned_prefixes", .module = audit_owned_prefixes_host_mod },
-                    },
-                }),
+            const audit_owned_prefixes_mod = b.createModule(.{
+                .root_source_file = owned_prefixes_lp,
+                .target = target,
+                .optimize = optimize,
             });
-            p2_obj.expect_errors = .{ .contains = "public API exposes raw compute-encoder hook function pointer at plant_generated.get() -> return.leak() -> return" };
-            op_contract_neg_step.dependOn(&p2_obj.step);
+            const audit_owned_prefixes_host_mod = b.createModule(.{
+                .root_source_file = owned_prefixes_lp,
+                .target = b.graph.host,
+                .optimize = optimize,
+            });
 
-            const p3_wf = b.addWriteFiles();
-            const p3_root = p3_wf.add("root.zig",
-                \\const std = @import("std");
-                \\const builtin = @import("builtin");
-                \\const audit = @import("public_api_enc_audit");
-                \\const owned = @import("audit_owned_prefixes");
-                \\const StdAliasMod = struct {
-                \\    pub const std_alias = std;
-                \\    pub const uri_alias = std.Uri;
-                \\    pub const builtin_alias = builtin;
-                \\    pub fn getUri() std.Uri {
-                \\        unreachable;
-                \\    }
-                \\    pub fn getAtom() std.atomic.Value(?*anyopaque) {
-                \\        return .init(null);
-                \\    }
-                \\};
-                \\comptime {
-                \\    var saw_root = false;
-                \\    for (owned.OWNED_PREFIXES) |p| {
-                \\        if (std.mem.eql(u8, p, "root")) saw_root = true;
-                \\    }
-                \\    if (!saw_root) @compileError("expected 'root' in OWNED_PREFIXES (green control)");
-                \\    audit.assertModuleCleanWithOwned(StdAliasMod, "plant_std_alias", owned.OWNED_PREFIXES);
-                \\}
-                \\
-            );
-            const p3_obj = b.addObject(.{
-                .name = "op-contract-neg-real-mode-std-alias-and-root-green",
-                .root_module = b.createModule(.{
-                    .root_source_file = p3_root,
-                    .target = b.graph.host,
-                    .optimize = optimize,
-                    .imports = &.{
-                        .{ .name = "public_api_enc_audit", .module = audit_helper_host_mod },
-                        .{ .name = "audit_owned_prefixes", .module = audit_owned_prefixes_host_mod },
-                    },
-                }),
+            const audit_helper_mod = b.createModule(.{
+                .root_source_file = b.path("src/public_api_enc_audit_test.zig"),
+                .target = target,
+                .optimize = optimize,
+                .imports = &.{
+                    .{ .name = "quicksilver", .module = qs_mod },
+                    .{ .name = "raw_encoder_vtable", .module = core.raw_encoder_vtable },
+                },
             });
-            op_contract_neg_step.dependOn(&p3_obj.step);
+            const audit_helper_host_mod = b.createModule(.{
+                .root_source_file = b.path("src/public_api_enc_audit_test.zig"),
+                .target = b.graph.host,
+                .optimize = optimize,
+                .imports = &.{
+                    .{ .name = "quicksilver", .module = core_host.root },
+                    .{ .name = "raw_encoder_vtable", .module = core_host.raw_encoder_vtable },
+                },
+            });
+            const audit_runner_mod = b.createModule(.{
+                .root_source_file = audit_wf.add("public_api_enc_audit_all_placeholder.zig", ""),
+                .target = target,
+                .optimize = optimize,
+                .link_libc = true,
+            });
+            audit_runner_mod.addImport("public_api_enc_audit", audit_helper_mod);
+            audit_runner_mod.addImport("audit_owned_prefixes", audit_owned_prefixes_mod);
+
+            var mod_idx: usize = 0;
+            var saw_quicksilver = false;
+            var saw_quicktok = false;
+            var saw_quickserve = false;
+            var it = b.modules.iterator();
+            while (it.next()) |entry| {
+                const mname = entry.key_ptr.*;
+                const mptr = entry.value_ptr.*;
+                if (std.mem.eql(u8, mname, "quicksilver")) saw_quicksilver = true;
+                if (std.mem.eql(u8, mname, "quicktok")) saw_quicktok = true;
+                if (std.mem.eql(u8, mname, "quickserve")) saw_quickserve = true;
+                const alias = b.fmt("pub_mod_{d}", .{mod_idx});
+                audit_runner_mod.addImport(alias, mptr);
+                src_buf.appendSlice(b.allocator, b.fmt("    audit.assertModuleCleanWithOwned(@import(\"{s}\"), \"{s}\", owned.OWNED_PREFIXES);\n", .{ alias, mname })) catch @panic("OOM");
+                mod_idx += 1;
+            }
+            if (!saw_quicksilver or mod_idx == 0) {
+                audit_step.dependOn(&b.addFail("public-api-enc-audit discovered no quicksilver b.addModule root").step);
+            } else if (quicktok_mod_opt != null and !saw_quicktok) {
+                audit_step.dependOn(&b.addFail("public-api-enc-audit missed registered quicktok module").step);
+            } else if (quickserve_mod_opt != null and !saw_quickserve) {
+                audit_step.dependOn(&b.addFail("public-api-enc-audit missed registered quickserve module").step);
+            } else {
+                src_buf.appendSlice(b.allocator, "}\n") catch @panic("OOM");
+                audit_runner_mod.root_source_file = audit_wf.add("public_api_enc_audit_all.zig", src_buf.items);
+
+                const audit_obj = b.addObject(.{
+                    .name = "public-api-enc-audit",
+                    .root_module = audit_runner_mod,
+                });
+                audit_step.dependOn(&audit_obj.step);
+            }
+
+            // Real-mode plants using the exact generated `audit_owned_prefixes.OWNED_PREFIXES`
+            // shared with `public-api-enc-audit` (not standalone `&.{}`):
+            // 1. Nested type in a path-dependency file (`radix_cache.zig`, different stem from `root.zig`): MUST FAIL.
+            // 2. Nested type in a generated module (`fusion_kernels.zig`, different stem from `root.zig`): MUST FAIL.
+            // 3. `std`/`std.Uri`/`builtin` aliases + `"root"` presence control: MUST PASS.
+            {
+                const p1_wf = b.addWriteFiles();
+                _ = p1_wf.add("radix_cache.zig",
+                    \\pub const Plant = struct {
+                    \\    pub fn leak() *const fn (?*anyopaque, usize, u32) callconv(.c) void {
+                    \\        unreachable;
+                    \\    }
+                    \\};
+                    \\
+                );
+                const p1_root = p1_wf.add("root.zig",
+                    \\const audit = @import("public_api_enc_audit");
+                    \\const owned = @import("audit_owned_prefixes");
+                    \\const rc = @import("radix_cache.zig");
+                    \\const Root = struct {
+                    \\    pub fn get() rc.Plant {
+                    \\        return .{};
+                    \\    }
+                    \\};
+                    \\comptime { audit.assertModuleCleanWithOwned(Root, "plant_path_dep", owned.OWNED_PREFIXES); }
+                    \\
+                );
+                const p1_obj = b.addObject(.{
+                    .name = "op-contract-neg-real-mode-path-dep-radix-cache",
+                    .root_module = b.createModule(.{
+                        .root_source_file = p1_root,
+                        .target = b.graph.host,
+                        .optimize = optimize,
+                        .imports = &.{
+                            .{ .name = "public_api_enc_audit", .module = audit_helper_host_mod },
+                            .{ .name = "audit_owned_prefixes", .module = audit_owned_prefixes_host_mod },
+                        },
+                    }),
+                });
+                p1_obj.expect_errors = .{ .contains = "public API exposes raw compute-encoder hook function pointer at plant_path_dep.get() -> return.leak() -> return" };
+                op_contract_neg_step.dependOn(&p1_obj.step);
+
+                const p2_wf = b.addWriteFiles();
+                _ = p2_wf.add("fusion_kernels.zig",
+                    \\pub const Plant = struct {
+                    \\    pub fn leak() *const fn (?*anyopaque, usize, u32) callconv(.c) void {
+                    \\        unreachable;
+                    \\    }
+                    \\};
+                    \\
+                );
+                const p2_root = p2_wf.add("root.zig",
+                    \\const audit = @import("public_api_enc_audit");
+                    \\const owned = @import("audit_owned_prefixes");
+                    \\const fk = @import("fusion_kernels.zig");
+                    \\const Root = struct {
+                    \\    pub fn get() fk.Plant {
+                    \\        return .{};
+                    \\    }
+                    \\};
+                    \\comptime { audit.assertModuleCleanWithOwned(Root, "plant_generated", owned.OWNED_PREFIXES); }
+                    \\
+                );
+                const p2_obj = b.addObject(.{
+                    .name = "op-contract-neg-real-mode-generated-fusion-kernels",
+                    .root_module = b.createModule(.{
+                        .root_source_file = p2_root,
+                        .target = b.graph.host,
+                        .optimize = optimize,
+                        .imports = &.{
+                            .{ .name = "public_api_enc_audit", .module = audit_helper_host_mod },
+                            .{ .name = "audit_owned_prefixes", .module = audit_owned_prefixes_host_mod },
+                        },
+                    }),
+                });
+                p2_obj.expect_errors = .{ .contains = "public API exposes raw compute-encoder hook function pointer at plant_generated.get() -> return.leak() -> return" };
+                op_contract_neg_step.dependOn(&p2_obj.step);
+
+                const p3_wf = b.addWriteFiles();
+                const p3_root = p3_wf.add("root.zig",
+                    \\const std = @import("std");
+                    \\const builtin = @import("builtin");
+                    \\const audit = @import("public_api_enc_audit");
+                    \\const owned = @import("audit_owned_prefixes");
+                    \\const StdAliasMod = struct {
+                    \\    pub const std_alias = std;
+                    \\    pub const uri_alias = std.Uri;
+                    \\    pub const builtin_alias = builtin;
+                    \\    pub fn getUri() std.Uri {
+                    \\        unreachable;
+                    \\    }
+                    \\    pub fn getAtom() std.atomic.Value(?*anyopaque) {
+                    \\        return .init(null);
+                    \\    }
+                    \\};
+                    \\comptime {
+                    \\    var saw_root = false;
+                    \\    for (owned.OWNED_PREFIXES) |p| {
+                    \\        if (std.mem.eql(u8, p, "root")) saw_root = true;
+                    \\    }
+                    \\    if (!saw_root) @compileError("expected 'root' in OWNED_PREFIXES (green control)");
+                    \\    audit.assertModuleCleanWithOwned(StdAliasMod, "plant_std_alias", owned.OWNED_PREFIXES);
+                    \\}
+                    \\
+                );
+                const p3_obj = b.addObject(.{
+                    .name = "op-contract-neg-real-mode-std-alias-and-root-green",
+                    .root_module = b.createModule(.{
+                        .root_source_file = p3_root,
+                        .target = b.graph.host,
+                        .optimize = optimize,
+                        .imports = &.{
+                            .{ .name = "public_api_enc_audit", .module = audit_helper_host_mod },
+                            .{ .name = "audit_owned_prefixes", .module = audit_owned_prefixes_host_mod },
+                        },
+                    }),
+                });
+                op_contract_neg_step.dependOn(&p3_obj.step);
+            }
         }
 
         // Compile-fail check: `quickmlx.api.markFastMetalKernelAppliedForTest` refused outside `builtin.is_test`.
