@@ -695,12 +695,14 @@ fn ensureLineInExistingRcFileImpl(
     line: []const u8,
     actual_path_out: ?*?[]u8,
 ) RcError!RcUpdateStatus {
-    var hdir = (fsopen.openDirOptional(a, fsopen.CWD, home, .{
-        .source = .typed,
-        .max_bytes = 0,
-    }) catch |err| return mapRcFsErr(err, home)) orelse return .unchanged;
-    defer hdir.close();
-    const st = fsopen.statAnyOptional(a, hdir.fd, file_name, .{ .source = .entry, .max_bytes = 0 }) catch |err| return mapRcFsErr(err, home);
+    const path = try std.fmt.allocPrint(a, "{s}/{s}", .{ std.mem.trimEnd(u8, home, "/"), file_name });
+    defer a.free(path);
+    const st = fsopen.statAnyOptional(a, fsopen.CWD, path, .{ .source = .typed, .max_bytes = 0 }) catch |err| {
+        // `home` cannot be opened: look the file up by name, so that a missing file gets no note.
+        const found = fsopen.canonicalPathOptional(a, path) catch |e| return mapRcFsErr(e, home);
+        defer if (found) |f| a.free(f);
+        return if (found == null) .unchanged else mapRcFsErr(err, home);
+    };
     if (st == null) return .unchanged;
     return ensureLineInRcFileImpl(a, home, file_name, line, actual_path_out);
 }
@@ -1470,6 +1472,57 @@ pub fn reconcileGlobalBins(
     return .{ .linked = linked, .unlinked = unlinked };
 }
 
+/// Updates the command links and the shell PATH after a generation is committed. Nothing here
+/// may turn the committed change into a failure (#1809): every error except `OutOfMemory`
+/// becomes a note with the repair command. When linking fails, `.qpk-bins-dirty` stays, so
+/// `qpk recover -g` or the next write command links again.
+pub fn linkAfterCommit(
+    a: Allocator,
+    io: std.Io,
+    home_env: home_env_mod.HomeEnv,
+    global_dir: []const u8,
+    root_entries: []const RootBinTarget,
+    build_path: []const u8,
+    no_modify_path: bool,
+) Allocator.Error!SyncResult {
+    var linked: ?SyncResult = null;
+    var failed: ?anyerror = null;
+    linkAfterCommitImpl(a, io, home_env, global_dir, root_entries, build_path, no_modify_path, &linked) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => failed = err,
+    };
+    const err = failed orelse return linked.?;
+    const res = linked orelse {
+        std.debug.print("qpk: note: the packages are updated, but their command links are not ({s}); to repair, run: qpk recover -g\n", .{@errorName(err)});
+        return .{};
+    };
+    if (try home_env_mod.commandBinDirOptional(a, home_env)) |dir| {
+        defer a.free(dir);
+        const quoted = try shSingleQuoteAlloc(a, dir);
+        defer a.free(quoted);
+        std.debug.print("qpk: note: skipped shell PATH setup ({s}); add manually: export PATH={s}${{PATH:+:$PATH}}\n", .{ @errorName(err), quoted });
+    }
+    return res;
+}
+
+fn linkAfterCommitImpl(
+    a: Allocator,
+    io: std.Io,
+    home_env: home_env_mod.HomeEnv,
+    global_dir: []const u8,
+    root_entries: []const RootBinTarget,
+    build_path: []const u8,
+    no_modify_path: bool,
+    linked_out: *?SyncResult,
+) anyerror!void {
+    const res = try reconcileGlobalBins(a, io, home_env, global_dir, root_entries);
+    try clearBinsDirty(a, global_dir);
+    linked_out.* = res;
+    if (res.linked > 0 and build_path.len > 0) {
+        try ensureBinDirOnPath(a, home_env, build_path, no_modify_path);
+    }
+}
+
 /// Removes only symlinks in `QPK_INSTALL_DIR` / `$HOME/.local/bin` recorded for `pkg_name`
 /// in `<global_dir>/.qpk-bin-links.tsv`. Never touches foreign files or user symlinks.
 pub fn removePackageBins(
@@ -1812,6 +1865,34 @@ test "error-path: syncPackageBins, validateStagedGlobalBins, reconcileGlobalBins
         }
     }.body, .{ io, he, global_dir, &pm_a_v2, dual_path });
     try std.testing.expect(runs >= 1);
+}
+
+test "error-path: linkAfterCommit, linkAfterCommitImpl" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const gdir = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(gdir);
+
+    // A link error is a note, and the marker stays for `qpk recover -g`.
+    try markBinsDirty(a, gdir);
+    const bad: home_env_mod.HomeEnv = .{ .home = gdir, .install_dir = "rel/bin" };
+    var linked: ?SyncResult = null;
+    try std.testing.expectError(error.InvalidHome, linkAfterCommitImpl(a, io, bad, gdir, &.{}, "", true, &linked));
+    try std.testing.expectEqual(SyncResult{}, try linkAfterCommit(a, io, bad, gdir, &.{}, "", true));
+    try std.testing.expect(try hasBinsDirty(a, gdir));
+
+    const good: home_env_mod.HomeEnv = .{ .home = gdir };
+    const runs = try qsgate.run(struct {
+        fn body(alloc: Allocator, io_arg: std.Io, he: home_env_mod.HomeEnv, dir: []const u8) !void {
+            _ = try linkAfterCommit(alloc, io_arg, he, dir, &.{}, "", true);
+            var out: ?SyncResult = null;
+            try linkAfterCommitImpl(alloc, io_arg, he, dir, &.{}, "", true, &out);
+        }
+    }.body, .{ io, good, gdir });
+    try std.testing.expect(runs >= 1);
+    try std.testing.expect(!try hasBinsDirty(a, gdir));
 }
 
 test "error-path: ensureOptionalEnvFile, unwrapOptionalRc" {

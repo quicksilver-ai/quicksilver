@@ -31,7 +31,7 @@ const tools = @import("tools.zig");
 const cli_args = @import("cli_args.zig");
 const graph = @import("graph.zig");
 const patch_command = @import("patch_command.zig");
-const gc_mod = @import("gc.zig");
+const history = @import("history.zig");
 const global_store = @import("global_store.zig");
 const project_lock = @import("project_lock.zig");
 const receipt_mod = @import("receipt.zig");
@@ -465,6 +465,12 @@ fn cmdRemove(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
             for (provided_backends) |pb| allocator.free(pb);
             if (provided_backends.len > 0) allocator.free(provided_backends);
         }
+        const cmd_dir = try home_env_mod.commandBinDirOptional(allocator, ctx.cli_env.homeEnv());
+        defer if (cmd_dir) |d| allocator.free(d);
+        const build_path = try zig_preflight.buildPathWithFallback(allocator, ctx.cli_env.buildPath(), cmd_dir);
+        defer if (build_path) |p| allocator.free(p);
+        var tool_env = ctx.cli_env.toolEnv();
+        if (build_path) |p| tool_env.path_override = p;
         _ = try fetcher.installTransactionalWithGen(allocator, io, &gen, &m, lock, &.{}, triple.backend, .{
             .remove_root = if (has_current_sec) effective_name else null,
             .preserve_section_build_mode = has_current_sec,
@@ -475,9 +481,9 @@ fn cmdRemove(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
             .use_shared_store = true,
             .provided_backends = @ptrCast(provided_backends),
             .inputs_digest = inputs,
-            .tool_env = ctx.cli_env.toolEnv(),
+            .tool_env = tool_env,
             .home_env = ctx.cli_env.homeEnv(),
-            .build_path = ctx.cli_env.buildPath(),
+            .build_path = build_path orelse ctx.cli_env.buildPath(),
             .github_api_url = ctx.cli_env.cfg.get(.qpk_github_api_url),
             .prebuilt_host = prebuiltHostFromCtx(ctx, triple, &rc.probe.device_profile, &.{}, false),
             .explicit_global_dir = ctx.global_dir,
@@ -601,6 +607,12 @@ fn cmdUninstallWeight(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
         for (provided_backends) |pb| allocator.free(pb);
         if (provided_backends.len > 0) allocator.free(provided_backends);
     }
+    const cmd_dir = try home_env_mod.commandBinDirOptional(allocator, ctx.cli_env.homeEnv());
+    defer if (cmd_dir) |d| allocator.free(d);
+    const build_path = try zig_preflight.buildPathWithFallback(allocator, ctx.cli_env.buildPath(), cmd_dir);
+    defer if (build_path) |p| allocator.free(p);
+    var tool_env = ctx.cli_env.toolEnv();
+    if (build_path) |p| tool_env.path_override = p;
 
     _ = try fetcher.installTransactionalWithGen(allocator, io, &gen, &m, lock, &.{}, triple.backend, .{
         .remove_weight = weight_name,
@@ -612,9 +624,9 @@ fn cmdUninstallWeight(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
         .use_shared_store = true,
         .provided_backends = @ptrCast(provided_backends),
         .inputs_digest = inputs,
-        .tool_env = ctx.cli_env.toolEnv(),
+        .tool_env = tool_env,
         .home_env = ctx.cli_env.homeEnv(),
-        .build_path = ctx.cli_env.buildPath(),
+        .build_path = build_path orelse ctx.cli_env.buildPath(),
         .github_api_url = ctx.cli_env.cfg.get(.qpk_github_api_url),
         .prebuilt_host = prebuiltHostFromCtx(ctx, triple, &rc.probe.device_profile, &.{}, false),
     });
@@ -624,7 +636,7 @@ fn cmdUninstallWeight(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
         return;
     }
 
-    _ = try fetcher.purgeWeightHistoryClones(allocator, weight_name);
+    _ = try history.drop(allocator, io, weight_name);
 
     if (prepared_hex_opt) |hex| {
         const outcome = try global_store.tryReclaimSrcIfUnreferenced(allocator, ctx.cli_env.homeEnv(), &hex);
@@ -1044,13 +1056,13 @@ fn runInstallWithGen(
 
     // Run the pre-download Zig version check ONLY when builds will actually execute
     // (never on a warm locked store replay or `--no-build`), and before any network fetch.
-    // Also augment build PATH identically for `qpk approve` and `qpk install` when `zig`
-    // lives in `~/.local/bin` (off `PATH`) so approval digests always match.
-    var augmented_build_path: ?[]u8 = null;
-    defer if (augmented_build_path) |p| allocator.free(p);
+    // Every command uses the same build PATH when `zig` lives in `~/.local/bin` (off `PATH`), so
+    // that permits match and `add` and `update` find the builds of `install`.
     var effective_tool_env = ctx.cli_env.toolEnv();
     const fb_bin_dir = try home_env_mod.commandBinDirOptional(allocator, ctx.cli_env.homeEnv());
     defer if (fb_bin_dir) |b| allocator.free(b);
+    const augmented_build_path = try zig_preflight.buildPathWithFallback(allocator, ctx.cli_env.buildPath(), fb_bin_dir);
+    defer if (augmented_build_path) |p| allocator.free(p);
     if (effective_run_builds and resolved_weight == null) {
         const gh_api_off = if (ctx.cli_env.cfg.get(.qpk_github_api_url)) |u| std.mem.eql(u8, u, "off") else false;
         const eager_github_zig = opts.from_source or gh_api_off;
@@ -1084,12 +1096,7 @@ fn runInstallWithGen(
         }
     }
     if ((effective_run_builds or request != null) and resolved_weight == null) {
-        if (try zig_preflight.fallbackBinDirHasZig(allocator, ctx.cli_env.buildPath(), fb_bin_dir)) {
-            if (fb_bin_dir) |b| {
-                augmented_build_path = try std.fmt.allocPrint(allocator, "{s}:{s}", .{ b, ctx.cli_env.buildPath() });
-                effective_tool_env.path_override = augmented_build_path.?;
-            }
-        }
+        if (augmented_build_path) |p| effective_tool_env.path_override = p;
     }
 
     const provided_backends = try m.providedBackendsAlloc(allocator);
@@ -1962,7 +1969,7 @@ fn cmdVerify(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
             }
             return err;
         };
-        _ = try resolution.checkEntryBuiltMatches(
+        const inputs = try resolution.checkEntryBuiltMatches(
             allocator,
             io,
             s,
@@ -1972,10 +1979,17 @@ fn cmdVerify(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
             pkg,
             triple,
         );
-        var digest_out = try fetcher.verifyLockedDigest(allocator, pkg, e, active_sec.key, if (rec_opt) |*r| r else null, true);
+        var digest_out = try fetcher.verifyLockedDigest(allocator, pkg, e, active_sec.key, if (rec_opt) |*r| r else null);
         defer digest_out.deinit(allocator);
         switch (digest_out) {
-            .match => {},
+            .match => if (!resolution.isBuiltFrom(if (rec_opt) |*r| r else null, e, inputs)) {
+                std.debug.print("qpk verify: FAIL {s} was built with another build command; run `qpk install`\n", .{e.name});
+                return error.NotBuilt;
+            },
+            .not_built => {
+                std.debug.print("qpk verify: FAIL {s} is not built; run `qpk install`\n", .{e.name});
+                return error.NotBuilt;
+            },
             .mismatch => |mm| {
                 std.debug.print("qpk verify: FAIL {s} ({s}): expected {s}, got {s}\n", .{ e.name, pkg.path, mm.expected, mm.actual });
                 return error.HashMismatch;
@@ -2119,10 +2133,11 @@ fn verifyEntryDigest(
     pkg: *const store.Dir,
     rec_opt: ?*const receipt_mod.Receipt,
 ) !void {
-    var digest_out = try fetcher.verifyLockedDigest(allocator, pkg, e, section_key, rec_opt, true);
+    var digest_out = try fetcher.verifyLockedDigest(allocator, pkg, e, section_key, rec_opt);
     defer digest_out.deinit(allocator);
     switch (digest_out) {
-        .match => {},
+        // The callers read the source of the package, which is complete without a build.
+        .match, .not_built => {},
         .mismatch => |mm| {
             printDigestMismatch(cmd, e, mm);
             return error.HashMismatch;
@@ -3900,10 +3915,10 @@ fn scanLockedEntries(
                 continue;
             },
         };
-        var digest_out = try fetcher.verifyLockedDigest(gpa, pkg, le, section_key, &rec, true);
+        var digest_out = try fetcher.verifyLockedDigest(gpa, pkg, le, section_key, &rec);
         defer digest_out.deinit(gpa);
         switch (digest_out) {
-            .match => {},
+            .match, .not_built => {},
             .mismatch => |mm| {
                 printDigestMismatch("qpk scan", le, mm);
                 std.debug.print("[HIGH] {s} (digest-mismatch): HashMismatch against locked target section\n", .{pkg.path});
@@ -3930,7 +3945,7 @@ fn verifyStoreTrusted(
     trusted_files: *std.StringHashMapUnmanaged(void),
 ) !void {
     const wired_kinds = [_]manifest.DepKind{ .backend, .kernel };
-    try fetcher.verifyGenerationEntries(gpa, manifest.STORE_DIR, entries, target_os, &wired_kinds, true);
+    try fetcher.verifyGenerationEntries(gpa, manifest.STORE_DIR, entries, target_os, &wired_kinds);
     try fetcher.runtimeLibrariesEntries(gpa, store_root_path, entries, target_os, null, trusted_files);
 }
 
@@ -4185,7 +4200,7 @@ fn cmdVersion(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
 
 fn cmdGc(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     const dry = parsed.has("--dry-run");
-    const report = try gc_mod.collect(ctx.gpa, ctx.io, dry, ctx.cli_env.homeEnv(), ctx.global_dir);
+    const report = try history.collect(ctx.gpa, ctx.io, dry, ctx.cli_env.homeEnv(), ctx.global_dir);
     std.debug.print("qpk gc: eligible={d} removed={d} kept={d}\n", .{ report.eligible, report.removed, report.kept });
 }
 
@@ -4325,8 +4340,7 @@ fn cmdClean(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     }
     try activation.Generation.clearProject(ctx.gpa, ctx.io, fetcher.pkg_journal_cfg);
     if (user_scope_gdir) |gdir| {
-        const sres = try bin_links.reconcileGlobalBins(ctx.gpa, ctx.io, ctx.cli_env.homeEnv(), gdir, &.{});
-        try bin_links.clearBinsDirty(ctx.gpa, gdir);
+        const sres = try bin_links.linkAfterCommit(ctx.gpa, ctx.io, ctx.cli_env.homeEnv(), gdir, &.{}, "", true);
         if (sres.unlinked > 0) {
             std.debug.print("qpk: unlinked {d} command(s)\n", .{sres.unlinked});
         }

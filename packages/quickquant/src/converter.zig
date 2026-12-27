@@ -279,6 +279,17 @@ pub fn validateConvertOptions(
     }
 }
 
+/// The first format that `format` or `plan` asks for and `qquant convert` does not write.
+/// These are the HINT formats: their rows do not match what the served kernels read (#1895).
+pub fn unsupportedConvertFormat(plan: ?plans.QuantPlan, format: ?qf.QuantFormat) ?qf.QuantFormat {
+    if (format) |f| if (qf.grid.isHintFormat(f)) return f;
+    if (plan) |p| {
+        if (qf.grid.isHintFormat(p.default_format)) return p.default_format;
+        for (p.rules) |r| if (qf.grid.isHintFormat(r.format)) return r.format;
+    }
+    return null;
+}
+
 pub const ConvertReport = struct {
     tensors_converted: usize = 0,
     tensors_copied: usize = 0,

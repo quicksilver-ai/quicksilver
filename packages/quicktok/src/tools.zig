@@ -355,7 +355,20 @@ pub fn parseToolCallsFromContentAlloc(
         else
             null) orelse
         return null;
+    return takeToolCallsAlloc(allocator, raw_calls, content_text, src, tools_json, allow_parallel, text_end);
+}
 
+/// Steps 2 (rejection) to 4 of `parseToolCallsFromContentAlloc`. Takes ownership of `raw_calls`, also when it fails.
+/// `src` is the text that the call spans refer to.
+fn takeToolCallsAlloc(
+    allocator: Allocator,
+    raw_calls: []ParsedToolCall,
+    content_text: []const u8,
+    src: []const u8,
+    tools_json: ?[]const u8,
+    allow_parallel: bool,
+    text_end: TextEnd,
+) Allocator.Error!?ParsedToolResult {
     // Partition proposals via the single completeness rule before any downstream mutation.
     var good: std.ArrayList(ParsedToolCall) = .empty;
     errdefer {
@@ -369,20 +382,17 @@ pub fn parseToolCallsFromContentAlloc(
     defer accepted_spans.deinit(allocator);
     var rejected_count: usize = 0;
 
-    // Transfer ownership of each item from `raw_calls` to `good` or free immediately.
-    var consumed: usize = 0;
-    errdefer {
-        for (raw_calls[consumed..]) |tc| {
-            allocator.free(tc.name);
-            allocator.free(tc.arguments);
-        }
-        allocator.free(raw_calls);
+    // `raw_calls` owns every call until both lists have room. The loop then cannot fail: it moves each call to `good`
+    // or frees it (#1912).
+    {
+        errdefer freeParsedToolCalls(allocator, raw_calls);
+        try good.ensureTotalCapacityPrecise(allocator, raw_calls.len);
+        try accepted_spans.ensureTotalCapacityPrecise(allocator, raw_calls.len);
     }
     for (raw_calls) |tc| {
-        consumed += 1;
         if (isAcceptedRead(tc.read, text_end)) {
-            try good.append(allocator, tc);
-            try accepted_spans.append(allocator, tc.span);
+            good.appendAssumeCapacity(tc);
+            accepted_spans.appendAssumeCapacity(tc.span);
         } else {
             allocator.free(tc.name);
             allocator.free(tc.arguments);
@@ -554,4 +564,52 @@ pub fn forcedToolOpenerAlloc(
 ) Allocator.Error!?[]u8 {
     if (detectToolDialect(template_src) == .none) return null;
     return mlx_serve_text.tools_choice.forcedToolOpener(allocator, template_src, forced);
+}
+
+test "error-path: takeToolCallsAlloc" {
+    const qsgate = @import("qsgate");
+    _ = try qsgate.run(struct {
+        const src = "Hi. <1><2>";
+        const tools_json =
+            \\[{"type":"function","function":{"name":"get","parameters":{"type":"object","properties":{"n":{"type":"integer"}},"required":["n"]}}}]
+        ;
+
+        fn go(a: Allocator) !void {
+            // Two good calls, one of two calls kept, a good call before a cut one, and no good call.
+            for ([_]struct { reads: [2]ReadStatus, parallel: bool, calls: usize }{
+                .{ .reads = .{ .whole, .whole }, .parallel = true, .calls = 2 },
+                .{ .reads = .{ .whole, .whole }, .parallel = false, .calls = 1 },
+                .{ .reads = .{ .whole, .cut }, .parallel = true, .calls = 1 },
+                .{ .reads = .{ .cut, .cut }, .parallel = true, .calls = 0 },
+            }) |c| {
+                const raw = try rawCalls(a, c.reads);
+                var res = (try takeToolCallsAlloc(a, raw, src, src, tools_json, c.parallel, .length)) orelse {
+                    try std.testing.expectEqual(c.calls, 0);
+                    continue;
+                };
+                defer res.deinit(a);
+                try std.testing.expectEqual(c.calls, res.calls.len);
+            }
+        }
+
+        fn rawCalls(a: Allocator, reads: [2]ReadStatus) ![]ParsedToolCall {
+            const calls = try a.alloc(ParsedToolCall, reads.len);
+            var made: usize = 0;
+            errdefer {
+                for (calls[0..made]) |tc| {
+                    a.free(tc.name);
+                    a.free(tc.arguments);
+                }
+                a.free(calls);
+            }
+            for (reads, 0..) |read, i| {
+                const name = try a.dupe(u8, "get");
+                errdefer a.free(name);
+                const start = 4 + 3 * i;
+                calls[i] = .{ .name = name, .arguments = try a.dupe(u8, "{\"n\":\"1\"}"), .read = read, .span = .{ .start = start, .end = start + 3 } };
+                made += 1;
+            }
+            return calls;
+        }
+    }.go, .{});
 }

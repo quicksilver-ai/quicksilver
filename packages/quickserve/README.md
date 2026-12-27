@@ -124,6 +124,8 @@ When the server does not start:
 | `failed to open engine '…' … no quickengine model backend registered` | The library registered no model when it was loaded. See the [quickengine README](../quickengine/README.md#errors-and-limits). |
 | `failed to open engine '…' (InvalidEngineAbi): legacy qs_engine_v1 ABI is removed; …` | The engine was built with an older version of Quicksilver. Install or build a newer one. |
 | `failed to open engine '…' (EngineSymbolNotFound)` | The file is a library, but not an engine. Check the path. |
+| `engine '…' needs macOS … or newer (this machine runs macOS …)` | The engine library was built for a newer macOS. `qsrv` checks this before it loads the library. Update macOS, or use an engine built for this version. |
+| `failed to open engine '…' (…)` followed by `qsrv: dlopen: …` | The system could not load the library. The second line gives the reason. |
 | `port 8080 is already in use …` | Stop the other server, or pass `--port <port>`. If you have just stopped a `qsrv`, try again after about 30 seconds. |
 | `no --model specified and no '.quickpack/' store found` | Pass `--model <dir>`, or start `qsrv` in a `qpk` project. |
 | `weight directory '…' is missing tokenizer.json` | Add the file `tokenizer.json` of the model to the weight pack. |
@@ -144,15 +146,15 @@ When a request fails, the body contains an `error` object with a message:
 | 417 | The `Expect` header has a value other than `100-continue`. |
 | 429 | The queue of the engine is full. Send the request again later. |
 | 431 | The request line and headers do not fit in 16 KiB. `qsrv` closes the connection. |
-| 500 | The engine failed, or a forced `tool_choice` was not fulfilled (`tool_choice_unfulfilled`). |
+| 500 | The engine failed, the server ran out of memory, or a forced `tool_choice` was not fulfilled (`tool_choice_unfulfilled`). |
 | 501 | The weight pack has no chat template. Pass `--chat-template <file>` or use `/v1/completions`. |
 | 503 | The server is stopping, or more than `--max-connections` clients are connected, by default 32. |
 
 If `qsrv` cannot read the whole body of a request, it sends the error and closes the connection.
 
-A stream that has nothing to send for 15 seconds, for example during a long tool call, gets the comment line `: keep-alive`, so that a proxy does not close it. Clients of server-sent events ignore comment lines. If a streamed request fails after it has started, the last event has the `finish_reason` `error` and no message, and the connection is closed. If a streamed request is cancelled (for example during server shutdown), the last event has the `finish_reason` `cancelled`.
+A stream that has nothing to send for 15 seconds, for example during a long tool call, gets the comment line `: keep-alive`, so that a proxy does not close it. Clients of server-sent events ignore comment lines. If a streamed request fails after it has started, the last event has the `finish_reason` `error` and no message, and the connection is closed. If the engine cancels a request, the reply has the `finish_reason` `cancelled`, with and without streaming. A tool call that the model had finished is still sent, and other text stays in `content`. A graceful stop of the server does not send this last event yet: the stream ends without it ([#1913](https://github.com/quicksilver-ai/quicksilver/issues/1913)).
 
-`qsrv` cancels an in-flight request if the client closes or half-closes (`shutdown(SHUT_WR)`) its TCP connection while waiting for generation (matching nginx). `GET` and `HEAD` requests with a non-empty body or `Transfer-Encoding: chunked` are refused and close the connection. Pressing Ctrl-C once starts a graceful drain; a second `SIGINT` or `SIGTERM` exits immediately (`130` / `143`).
+`qsrv` cancels an in-flight request if the client closes or half-closes (`shutdown(SHUT_WR)`) its TCP connection while waiting for generation (matching nginx). `GET` and `HEAD` requests with a non-empty body or `Transfer-Encoding: chunked` are refused and close the connection. Pressing Ctrl-C once starts a graceful drain: idle connections close at once, and running requests are cancelled and have 10 seconds to write the end of their answer. A second `SIGINT` or `SIGTERM` exits immediately (`130` / `143`).
 
 `qsrv` passes `tools` to the chat template, parses tool calls from recognized template dialects into OpenAI `tool_calls` (streaming and non-streaming, including `parallel_tool_calls`; Muse/Inkling channel-framed replies buffer until end-of-stream when `tools` are active), leaves unknown templates as plain text (reported in `qsrv: start tool_calls=off (unknown template)`), and supports `tool_choice: "auto" | "none" | "required"` and named functions (enforcing decode-time `tool_gate` and failing closed with `400 unsupported_capability` when the template dialect has no known tool-call opener or the engine lacks `Caps.tool_gate`).
 

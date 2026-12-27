@@ -12,7 +12,7 @@ If you build your own program with Quicksilver on a Mac, you do not need this pa
 
 ## Install with qpk
 
-You need a Mac with Apple silicon and Zig 0.17.1. The build also needs the exact Metal compiler that the repository names. Check it in the Quicksilver repository:
+You need a Mac with Apple silicon, macOS 27.2 or newer, and Zig 0.17.1. The pinned Metal compiler builds the kernels for macOS 27.2. The build also needs the exact Metal compiler that the repository names. Check it in the Quicksilver repository:
 
 ```sh
 scripts/ci/fetch-pinned.sh --verify metal-toolchain

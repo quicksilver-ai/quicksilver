@@ -1,0 +1,11 @@
+.{
+    .name = .quickplan,
+    .version = "0.1.0",
+    .fingerprint = 0x67d3ea3311303f7b,
+    .minimum_zig_version = "0.17.1",
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "src",
+    },
+}
