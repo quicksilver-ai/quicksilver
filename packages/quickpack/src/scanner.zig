@@ -454,28 +454,6 @@ pub fn isTrustedNativeBinary(mode: ScanMode, trust: NativeTrust, file_real: []co
     return false;
 }
 
-pub fn detectNativeBinaryMagic(header: []const u8) ?[]const u8 {
-    // Unix ar static archive: `!<arch>\n` (8 bytes)
-    if (header.len >= 8 and std.mem.eql(u8, header[0..8], "!<arch>\n")) return "ar static archive";
-    if (header.len >= 4) {
-        // ELF: 0x7F 'E' 'L' 'F'
-        if (header[0] == 0x7f and header[1] == 'E' and header[2] == 'L' and header[3] == 'F') return "ELF binary";
-        // WebAssembly binary module: 0x00 'a' 's' 'm'
-        if (header[0] == 0x00 and header[1] == 'a' and header[2] == 's' and header[3] == 'm') return "WebAssembly binary";
-        // Mach-O 32-bit, 64-bit, Fat 32-bit, and Fat 64-bit (big & little endian)
-        const m = std.mem.readInt(u32, header[0..4], .big);
-        if (m == 0xFEEDFACE or m == 0xCEFAEDFE or
-            m == 0xFEEDFACF or m == 0xCFFAEDFE or
-            m == 0xCAFEBABE or m == 0xBEBAFECA or
-            m == 0xCAFEBABF or m == 0xBFBAFECA)
-        {
-            return "Mach-O binary";
-        }
-    }
-    if (header.len >= 2 and header[0] == 'M' and header[1] == 'Z') return "PE/MZ binary";
-    return null;
-}
-
 const MACHO_MAX_FAT_ARCHS = binary_inspect.MAX_FAT_ARCHES;
 const ELF_MAX_PHNUM: u16 = 128;
 
@@ -1313,13 +1291,17 @@ fn classifyFile(
     report: *ScanReport,
     path: []const u8,
     first_slice: []const u8,
-    total_size: u64,
+    src: binary_inspect.Source,
     executable: bool,
     mode: ScanMode,
     trust: NativeTrust,
     real_opt: ?[]const u8,
 ) ScanError!FileKind {
-    if (detectNativeBinaryMagic(first_slice)) |kind| {
+    const native = binary_inspect.nativeBinaryKind(src) catch {
+        try report.addFinding(.high, path, 0, "unreadable-file", "failed to read file");
+        return .not_read;
+    };
+    if (native) |kind| {
         if (real_opt == null or !isTrustedNativeBinary(mode, trust, real_opt.?)) {
             const detail = try std.fmt.allocPrint(
                 report.allocator,
@@ -1338,7 +1320,7 @@ fn classifyFile(
         spoofed_weight = true;
         try report.addFinding(.high, path, 0, "spoofed-weight-file", "invalid .gguf magic/version header; scanning file contents as text");
     } else if (std.ascii.endsWithIgnoreCase(path, ".safetensors")) {
-        if (isValidSafetensorsHeader(first_slice, total_size)) return .not_read;
+        if (isValidSafetensorsHeader(first_slice, src.len())) return .not_read;
         spoofed_weight = true;
         try report.addFinding(.high, path, 0, "spoofed-weight-file", "invalid .safetensors header length or JSON prefix; scanning file contents as text");
     }
@@ -1362,7 +1344,7 @@ pub fn scanBytes(allocator: Allocator, path_for_rules: []const u8, bytes: []cons
     if (bytes.len == 0) return report;
 
     report.bytes_scanned = bytes.len;
-    const kind = try classifyFile(&report, path_for_rules, bytes, bytes.len, false, .package, .{}, null);
+    const kind = try classifyFile(&report, path_for_rules, bytes, .{ .bytes = bytes }, false, .package, .{}, null);
     if (kind == .not_read) return report;
     var scan = try FileScan.init(allocator, &report, path_for_rules, bytes.len);
     defer scan.deinit();
@@ -1427,7 +1409,7 @@ fn scanFileInDir(
     const real_opt = try real_root.pathAlloc(allocator, path);
     defer if (real_opt) |r| allocator.free(r);
     const executable = file.mode & 0o111 != 0;
-    const kind = try classifyFile(report, path, first_room[0..chunk.n], file.size, executable, mode, trust, real_opt);
+    const kind = try classifyFile(report, path, first_room[0..chunk.n], .{ .fd = .{ .fd = fd, .size = file.size } }, executable, mode, trust, real_opt);
     if (kind == .not_read) {
         report.bytes_scanned +|= file.size;
         return;
@@ -1729,8 +1711,9 @@ test "quickpack.scanner: verified NativeTrust, 64-bit Fat Mach-O, and U+061C bid
     try std.testing.expect(!isTrustedNativeBinary(.project, proj_trust, "/other/zig-out/lib/libquicksilver.dylib"));
 
     // 64-bit Fat Mach-O magic detection (both endiannesses).
-    try std.testing.expectEqualStrings("Mach-O binary", detectNativeBinaryMagic(&.{ 0xCA, 0xFE, 0xBA, 0xBF }).?);
-    try std.testing.expectEqualStrings("Mach-O binary", detectNativeBinaryMagic(&.{ 0xBF, 0xBA, 0xFE, 0xCA }).?);
+    const nativeKind = binary_inspect.nativeBinaryKind;
+    try std.testing.expectEqualStrings("Mach-O binary", (try nativeKind(.{ .bytes = &.{ 0xCA, 0xFE, 0xBA, 0xBF } })).?);
+    try std.testing.expectEqualStrings("Mach-O binary", (try nativeKind(.{ .bytes = &.{ 0xBF, 0xBA, 0xFE, 0xCA } })).?);
 
     // U+061C (Arabic Letter Mark = D8 9C) detected even in 2-byte buffer.
     try std.testing.expect(hasBidiTrojanControl("\xD8\x9C"));
@@ -2224,14 +2207,15 @@ test "quickpack.scanner (#1956): MZ and CAFEBABE count as a native program only 
     try std.testing.expectEqual(@as(usize, 0), wrong);
 }
 
-test "#362: detectNativeBinaryMagic and scanPath flag Unix ar static archives (.a) and WebAssembly (.wasm)" {
+test "#362: nativeBinaryKind and scanPath flag Unix ar static archives (.a) and WebAssembly (.wasm)" {
     const alloc = std.testing.allocator;
 
     // Unit-level magic checks + short-header negative controls.
-    try std.testing.expectEqualStrings("ar static archive", detectNativeBinaryMagic("!<arch>\nrest").?);
-    try std.testing.expectEqualStrings("WebAssembly binary", detectNativeBinaryMagic("\x00asm\x01\x00\x00\x00").?);
-    try std.testing.expect(detectNativeBinaryMagic("!<arch>") == null);
-    try std.testing.expect(detectNativeBinaryMagic("\x00as") == null);
+    const nativeKind = binary_inspect.nativeBinaryKind;
+    try std.testing.expectEqualStrings("ar static archive", (try nativeKind(.{ .bytes = "!<arch>\nrest" })).?);
+    try std.testing.expectEqualStrings("WebAssembly binary", (try nativeKind(.{ .bytes = "\x00asm\x01\x00\x00\x00" })).?);
+    try std.testing.expect(try nativeKind(.{ .bytes = "!<arch>" }) == null);
+    try std.testing.expect(try nativeKind(.{ .bytes = "\x00as" }) == null);
 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -2615,7 +2599,7 @@ test "error-path: FileScan.init, FileScan.room, FileScan.take, FileScan.takeAll,
         fn body(a: Allocator) !void {
             var data = ScanReport.init(a);
             defer data.deinit();
-            const kind = try classifyFile(&data, "x.bin", "sudo", 4, false, .package, .{}, null);
+            const kind = try classifyFile(&data, "x.bin", "sudo", .{ .bytes = "sudo" }, false, .package, .{}, null);
             try std.testing.expectEqual(FileKind.unmarked, kind);
             var scan = try FileScan.init(a, &data, "x.bin", 0);
             defer scan.deinit();
