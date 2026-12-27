@@ -877,6 +877,37 @@ test "quickbatch (#306 P60, M37): real bytes_per_page binds bills and effective 
         .state_kinds = .unset,
     }));
 
+    // A page so large that the bytes of all pages do not fit into u64 is refused, by the C ABI too.
+    const attention = c_abi.QB_STATE_ATTENTION_ONLY;
+    for ([_]u64{ 1 << 63, std.math.maxInt(u64) }) |huge| {
+        if (c_abi.qb_radix_create(4, huge, 0, attention)) |rc| {
+            c_abi.qb_radix_destroy(rc);
+            return error.TestHugePageAccepted;
+        }
+        try std.testing.expect(std.mem.span(c_abi.qb_last_error()).len > 0);
+        if (c_abi.qb_ledger_create(4, 8, 4, huge, attention)) |led| {
+            _ = c_abi.qb_ledger_destroy(led);
+            return error.TestHugePageAccepted;
+        }
+        try std.testing.expect(std.mem.span(c_abi.qb_last_error()).len > 0);
+        try std.testing.expectError(qb.scheduler.Error.InvalidConfig, qb.Scheduler.init(a, .{
+            .max_batch_size = 4,
+            .total_kv_pages = 8,
+            .page_size = 4,
+            .bytes_per_page = huge,
+            .state_kinds = .attention_only,
+        }));
+    }
+    // The largest page that is accepted: a ledger of 8 pages, and a cache that may hold maxInt(u32) pages.
+    const largest = std.math.maxInt(u64) / 8;
+    var led = try qc.Ledger.init(a, .{ .max_slots = 1, .num_pages = 8, .page_size = 4, .bytes_per_page = largest, .state_kinds = .attention_only });
+    led.deinit();
+    try std.testing.expectError(qc.Error.InvalidConfig, qc.Ledger.init(a, .{ .max_slots = 1, .num_pages = 8, .page_size = 4, .bytes_per_page = largest + 1, .state_kinds = .attention_only }));
+    const largest_cached = std.math.maxInt(u64) / std.math.maxInt(u32);
+    var rc = try qc.RadixPrefixCache.init(a, 4, largest_cached, .attention_only);
+    rc.deinit();
+    try std.testing.expectError(qc.radix_cache.Error.InvalidConfig, qc.RadixPrefixCache.init(a, 4, largest_cached + 1, .attention_only));
+
     // Real bytes_per_page (16384) binds admission bills and pool-derived budget; an inflated
     // memory_budget_bytes above total_kv_pages * bytes_per_page is clamped to pool size.
     var sched = try qb.Scheduler.init(a, .{
