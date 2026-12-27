@@ -2404,7 +2404,7 @@ test "stop: collectNonStreaming and drainStream cancel and drain engine before A
         };
         defer gen.deinit();
 
-        const drained = qs.openai.drainStream(arena_state.allocator(), &gen, &tok, &stops, 0, null, SinkEmitter{
+        const drained = qs.openai.drainStream(arena_state.allocator(), &gen, &tok, &stops, 0, null, null, SinkEmitter{
             .arena = arena_state.allocator(),
             .buf = &emitted,
         });

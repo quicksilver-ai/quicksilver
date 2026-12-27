@@ -368,6 +368,16 @@ pub fn emitChatDelta(
     try stream.flushFrame();
 }
 
+const TOOL_CALL_ID_RANDOM_BYTES = 12;
+
+/// Clients match tool results by this id in saved conversations, so it is random: a counter
+/// starts again after a restart and is the same on a second server.
+fn newToolCallId(io: std.Io) ["call_".len + 2 * TOOL_CALL_ID_RANDOM_BYTES]u8 {
+    var raw: [TOOL_CALL_ID_RANDOM_BYTES]u8 = undefined;
+    io.random(&raw);
+    return "call_".* ++ std.fmt.bytesToHex(raw, .lower);
+}
+
 fn writeToolCallObject(
     w: *std.Io.Writer,
     index: ?usize,
@@ -531,6 +541,14 @@ const ToolChatSseEmitter = struct {
         self.holding = false;
     }
 
+    /// Sends the logprobs of the held tokens without their text, one chunk each, for text that
+    /// goes out as a tool call or cleaned. The answer without streaming has them too.
+    pub fn emitHeldLogprobs(self: *@This()) openai.EmitError!void {
+        for (self.held.items) |h| {
+            if (h.logprob) |lp| try emitChatDelta(self.base.stream, self.base.tok, null, null, null, lp, self.base.top_logprobs_limit);
+        }
+    }
+
     /// Flush held deltas at end-of-stream when no tool calls parsed, stripping any
     /// passed-through special tokens and Muse/Inkling channel framing so special tokens
     /// never leak into `content`.
@@ -541,6 +559,7 @@ const ToolChatSseEmitter = struct {
                 try self.flushHeldAsContent();
                 return;
             }
+            try self.emitHeldLogprobs();
             if (cleaned.len > 0) {
                 self.emitted_any_content = true;
                 try self.base.emitDelta("", cleaned, null, 0);
@@ -995,7 +1014,7 @@ pub fn handleChatCompletions(
         if (!parse_tools_active) {
             // Zero-overhead fast path when no tools are active (or template dialect is unknown):
             // no buffering, no text scanning, byte-identical output.
-            switch (openai.drainStream(arena, &gen, tok, chat_req.sampling.stops, 0, think_split, base_emitter)) {
+            switch (openai.drainStream(arena, &gen, tok, chat_req.sampling.stops, 0, think_split, &stream, base_emitter)) {
                 .ok => |res| {
                     if (std.mem.eql(u8, res.summary.finish_reason, "error")) {
                         stream.finish(.{ .failed = .{
@@ -1027,7 +1046,7 @@ pub fn handleChatCompletions(
             .dialect = active_dialect,
             .passthrough = passthrough,
         };
-        const drained = switch (openai.drainStreamWithPassthrough(arena, &gen, tok, chat_req.sampling.stops, 0, think_split, passthrough, &tool_emitter)) {
+        const drained = switch (openai.drainStreamWithPassthrough(arena, &gen, tok, chat_req.sampling.stops, 0, think_split, passthrough, &stream, &tool_emitter)) {
             .ok => |res| res,
             .server_error => |term| {
                 stream.finish(.{ .failed = .{ .diag_kind = .failed, .terminal = term } });
@@ -1092,6 +1111,13 @@ pub fn handleChatCompletions(
                 stream.finish(.{ .failed = .{ .diag_kind = .failed, .terminal = drained.terminal } });
                 return;
             };
+            tool_emitter.emitHeldLogprobs() catch |err| {
+                stream.finish(if (err == error.WriteFailed)
+                    .{ .disconnected = drained.terminal }
+                else
+                    .{ .failed = .{ .diag_kind = .failed, .terminal = drained.terminal } });
+                return;
+            };
             if (visible.len > 0) {
                 emitChatDelta(&stream, tok, null, null, visible, null, chat_req.top_logprobs) catch |err| {
                     stream.finish(if (err == error.WriteFailed)
@@ -1102,9 +1128,8 @@ pub fn handleChatCompletions(
                 };
             }
             for (pr.calls, 0..) |tc, idx| {
-                var call_id_buf: [48]u8 = undefined;
-                const call_id = std.fmt.bufPrint(&call_id_buf, "call_{d}_{d}", .{ gen.req_id, idx }) catch "call_0_0";
-                emitChatToolCallDelta(&stream, idx, call_id, tc) catch |err| {
+                const call_id = newToolCallId(io);
+                emitChatToolCallDelta(&stream, idx, &call_id, tc) catch |err| {
                     stream.finish(if (err == error.WriteFailed)
                         .{ .disconnected = drained.terminal }
                     else
@@ -1205,9 +1230,8 @@ pub fn handleChatCompletions(
             w.writeAll(",\"tool_calls\":[") catch break :blk false;
             for (pr.calls, 0..) |tc, idx| {
                 if (idx > 0) w.writeByte(',') catch break :blk false;
-                var call_id_buf: [48]u8 = undefined;
-                const call_id = std.fmt.bufPrint(&call_id_buf, "call_{d}_{d}", .{ gen.req_id, idx }) catch "call_0_0";
-                writeToolCallObject(w, null, call_id, tc) catch break :blk false;
+                const call_id = newToolCallId(io);
+                writeToolCallObject(w, null, &call_id, tc) catch break :blk false;
             }
             w.writeByte(']') catch break :blk false;
         } else {

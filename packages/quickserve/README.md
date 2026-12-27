@@ -147,7 +147,7 @@ When a request fails, the body contains an `error` object with a message:
 | 501 | The weight pack has no chat template. Pass `--chat-template <file>` or use `/v1/completions`. |
 | 503 | The server is stopping, or more than `--max-connections` clients are connected, by default 32. |
 
-If a streamed request fails after it has started, the last event has the `finish_reason` `error` and no message, and the connection is closed. If a streamed request is cancelled (for example during server shutdown), the last event has the `finish_reason` `cancelled`.
+A stream that has nothing to send for 15 seconds, for example during a long tool call, gets the comment line `: keep-alive`, so that a proxy does not close it. Clients of server-sent events ignore comment lines. If a streamed request fails after it has started, the last event has the `finish_reason` `error` and no message, and the connection is closed. If a streamed request is cancelled (for example during server shutdown), the last event has the `finish_reason` `cancelled`.
 
 `qsrv` cancels an in-flight request if the client closes or half-closes (`shutdown(SHUT_WR)`) its TCP connection while waiting for generation (matching nginx). `GET` and `HEAD` requests with a non-empty body or `Transfer-Encoding: chunked` are refused and close the connection. Pressing Ctrl-C once starts a graceful drain; a second `SIGINT` or `SIGTERM` exits immediately (`130` / `143`).
 
