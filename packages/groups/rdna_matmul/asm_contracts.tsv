@@ -74,3 +74,7 @@ kernels/gfx1151/pf_gemm_shexp_dn_q8_c512.s	gfx1151	pf_gemm_shexp_dn_q8_c512	2816
 kernels/gfx1201/pf_gemm_shexp_dn_q8_c512.s	gfx1201	pf_gemm_shexp_dn_q8_c512	28160	32	156	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
 kernels/gfx1151/pf_gemm_shexp_gu_q8_c512.s	gfx1151	pf_gemm_shexp_gu_q8_c512	40448	48	242	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
 kernels/gfx1201/pf_gemm_shexp_gu_q8_c512.s	gfx1201	pf_gemm_shexp_gu_q8_c512	40448	48	218	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
+kernels/gfx1151/k_shexp_gu_q8.s	gfx1151	k_shexp_gu_q8	0	48	24	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
+kernels/gfx1201/k_shexp_gu_q8.s	gfx1201	k_shexp_gu_q8	0	48	24	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
+kernels/gfx1151/k_qsa_kv_q8.s	gfx1151	k_qsa_kv_q8	0	48	24	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
+kernels/gfx1201/k_qsa_kv_q8.s	gfx1201	k_qsa_kv_q8	0	48	24	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
