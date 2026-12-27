@@ -3,15 +3,14 @@
 # Copyright 2026 Quicksilver Contributors (Apache-2.0)
 # Contains code adapted from ROCm/plasm (`arch/gfx1151/engines/qwen4ctx/pf_gemm/gen/pfgen.py`,
 # `build_dense16`), Copyright (C) 2026 Advanced Micro Devices, Inc. (MIT License).
-"""Reproducibly generate or verify all 28 Wave 1A ROCm/plasm 63fd4bb prefill GEMM & MoE `.s` files.
+"""Reproducibly generate or verify all 22 Wave 1A ROCm/plasm 63fd4bb prefill GEMM & MoE `.s` files.
 
 Covers:
-  - 14 upstream `gfx1151` `c2048` / unchunked kernels from `ROCm/plasm` `63fd4bb` `pfgen.py`
+  - 11 upstream `gfx1151` `c2048` / unchunked kernels from `ROCm/plasm` `63fd4bb` `pfgen.py`
     (with the 4 documented `GFX1151_SPEC` precise-FP `.amdhsa_*` lines inserted before `.end_amdhsa_kernel`).
   - 5 native `Q8_0` FP16 WMMA `gfx1151` `c2048` kernels (`pf_gemm_h16o_gdn_in_q8_c2048`,
     `pf_gemm_h16_qsa_in_q8_c2048`, `pf_gemm_h16_out_q8_c2048`, `pf_gemm_h16_shexp_gu_q8_c2048`,
     `pf_gemm_h16a_shexp_dn_q8_c2048`), generated from `build_dense16` with `d16_q8_0_decode`.
-  - 3 upstream `gfx1201` `c512` INT8 WMMA kernels (`pf_gemm_i8_{router,ple,indexer}_c512`).
   - 6 upstream `gfx1151` `c2048` / unchunked MoE kernels (`pf_gemm_moe_hgu_{iq4xs,q4k,q5k}_c2048`,
     `pf_gemm_moe_hdn_{q5k,q6k}_y16_c2048`, `pf_gemm_moe_combine_h`).
 
@@ -48,15 +47,6 @@ UP_GFX1151_MATMUL = [
     "pf_gemm_bf16_router_c2048",
     "pf_gemm_bf16_ple_c2048",
     "pf_gemm_bf16_indexer_c2048",
-    "pf_gemm_i8_router_c2048",
-    "pf_gemm_i8_ple_c2048",
-    "pf_gemm_i8_indexer_c2048",
-]
-
-UP_GFX1201_MATMUL = [
-    "pf_gemm_i8_router_c512",
-    "pf_gemm_i8_ple_c512",
-    "pf_gemm_i8_indexer_c512",
 ]
 
 UP_GFX1151_MOE = [
@@ -403,7 +393,7 @@ def main() -> int:
     mm_dir = args.repo / "packages/groups/rdna_matmul"
     moe_dir = args.repo / "packages/groups/rdna_moe"
 
-    with tempfile.TemporaryDirectory() as td11, tempfile.TemporaryDirectory() as td12:
+    with tempfile.TemporaryDirectory() as td11:
         pfgen.generate(td11, (2048,), arch="gfx1151")
         for name in UP_GFX1151_MATMUL:
             txt = add_precise_fp_gfx1151((Path(td11) / f"{name}.s").read_text())
@@ -417,11 +407,6 @@ def main() -> int:
             kern = build_dense16_q8(pfgen, cfg)
             txt = add_precise_fp_gfx1151(kern.text(lds_static=kern.lds))
             outputs[mm_dir / f"kernels/gfx1151/{cfg['name']}.s"] = txt.encode("utf-8")
-
-        pfgen.generate(td12, (512,), arch="gfx1201")
-        for name in UP_GFX1201_MATMUL:
-            txt = (Path(td12) / f"{name}.s").read_text()
-            outputs[mm_dir / f"kernels/gfx1201/{name}.s"] = txt.encode("utf-8")
 
     mismatches = 0
     for path, expected in sorted(outputs.items()):
