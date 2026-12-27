@@ -209,9 +209,23 @@ pub const rows = [_]Row{
             .{
                 .site = .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "installTransactional" },
                 .name = "STORE_DIR",
-                .count = 4,
-                .reason = "writer transaction target for live dir ensure, runtime copy, partial copy, and prior-live rollback hash",
+                .count = 3,
+                .reason = "writer transaction target for live dir ensure, runtime copy, and partial copy",
                 .remover = "none: transaction publish writer",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "recoverProject" },
+                .name = "STORE_DIR",
+                .count = 1,
+                .reason = "passes store root name to installedSection",
+                .remover = "none: passes store root to owner helper",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/history.zig", .decl = "live" },
+                .name = "STORE_DIR",
+                .count = 1,
+                .reason = "the owner of .qpk-previous names the installed store",
+                .remover = "none: history owner",
             },
             .{
                 .site = .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "makeUniqueStagingDir" },

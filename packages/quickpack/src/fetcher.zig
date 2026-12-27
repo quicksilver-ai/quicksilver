@@ -1660,21 +1660,42 @@ pub const DigestMismatch = struct {
     section: ?[]const u8,
 };
 
+/// The state of an installed package compared with its lock entry. Every command asks here.
 pub const DigestOutcome = union(enum) {
     match,
+    /// The lock wants a build, and the files are still the checked source: no build ran yet (#1801).
+    not_built,
     mismatch: DigestMismatch,
     unreadable: store.OpenIssue,
     wrong_type: store.OpenIssue,
 
     pub fn deinit(self: *DigestOutcome, a: Allocator) void {
         switch (self.*) {
-            .match => {},
+            .match, .not_built => {},
             .mismatch => |mm| a.free(mm.expected),
             .unreadable => |*issue| issue.deinit(a),
             .wrong_type => |*issue| issue.deinit(a),
         }
     }
 };
+
+/// Every build leaves a receipt, so a missing one means that no build ran. This reads no files;
+/// `verifyLockedDigest` also checks them.
+pub fn lacksBuild(entry: *const manifest.LockEntry, receipt_opt: ?*const receipt_mod.Receipt) bool {
+    const rec = receipt_opt orelse return entry.built;
+    return entry.built and rec.find(entry.kind, entry.name) == null;
+}
+
+/// Names each entry that is not built, with the command that builds it.
+pub fn printNotBuilt(cmd: []const u8, entries: []const manifest.LockEntry, receipt_opt: ?*const receipt_mod.Receipt) usize {
+    var n: usize = 0;
+    for (entries) |*e| {
+        if (!lacksBuild(e, receipt_opt)) continue;
+        std.debug.print("{s}: {s} is not built; run `qpk install`\n", .{ cmd, e.name });
+        n += 1;
+    }
+    return n;
+}
 
 /// Verifies an opened package handle against its locked tree digest (or, for built
 /// packages under Lock v5, against the generation's `.quickpack/.qpk-receipt` after
@@ -1687,15 +1708,13 @@ pub fn verifyLockedDigest(
     entry: *const manifest.LockEntry,
     section: ?[]const u8,
     receipt_opt: ?*const receipt_mod.Receipt,
-    expect_receipts: bool,
 ) !DigestOutcome {
     const expected_prepared = try manifest.validateLockedPin(entry);
+    const not_built = lacksBuild(entry, receipt_opt);
     const expected_tree_hex: []const u8 = if (entry.built) blk_rec: {
         // Built entry in Lock v5: when a matching `.quickpack/.qpk-receipt` entry exists,
         // ALWAYS verify against it (`receipt.prepared_sha256 == lock.prepared_sha256` and
-        // tree hash == `receipt.built_tree_sha256`). When no receipt exists and
-        // `expect_receipts == false` (unbuilt `--no-build`/`update`/`lock` staging or
-        // preflight unbuilt-tree check), verify against `prepared_sha256`.
+        // tree hash == `receipt.built_tree_sha256`). Without one, only the checked source passes.
         const re_opt = if (receipt_opt) |rec| rec.find(entry.kind, entry.name) else null;
         if (re_opt) |re| {
             if (!std.ascii.eqlIgnoreCase(&re.prepared_sha256, expected_prepared)) {
@@ -1709,16 +1728,7 @@ pub fn verifyLockedDigest(
             }
             break :blk_rec &re.built_tree_sha256;
         }
-        if (!expect_receipts) {
-            break :blk_rec expected_prepared;
-        }
-        return .{
-            .mismatch = .{
-                .expected = try manifest.formatTreeDigestV2(allocator, expected_prepared),
-                .actual = @splat('0'),
-                .section = section,
-            },
-        };
+        break :blk_rec expected_prepared;
     } else blk_no_rec: {
         // Non-built entry (source-only or `no-build` section): `.qpk-receipt` MUST NOT override
         // `prepared_sha256` for source builds. Only a valid `.prebuilt` receipt (whose
@@ -1772,7 +1782,7 @@ pub fn verifyLockedDigest(
             },
         };
     }
-    return .match;
+    return if (not_built) .not_built else .match;
 }
 
 const RelFileHash = struct { hash: [64]u8, mode: u32 };
@@ -7976,6 +7986,7 @@ test "Q3 lock records per-dependency limits and rejects malformed ones" {
 
 const activation = @import("activation.zig");
 const history = HISTORY_DIR;
+const history_mod = @import("history.zig");
 
 pub const pkg_journal_cfg: activation.JournalConfig = .{
     .anchor_fd = fsopen.CWD,
@@ -8110,10 +8121,10 @@ fn liveStoreMatchesTargetSection(
             .ok => |*d| d,
             .missing, .wrong_type, .unreadable => return false,
         };
-        var digest_out = try verifyLockedDigest(a, pkg, e, null, &rec, true);
+        var digest_out = try verifyLockedDigest(a, pkg, e, null, &rec);
         defer digest_out.deinit(a);
         switch (digest_out) {
-            .match => {},
+            .match, .not_built => {},
             .mismatch, .unreadable, .wrong_type => return false,
         }
     }
@@ -8130,7 +8141,7 @@ fn verifySectionAgainstStore(
     target_os: []const u8,
     report_unexpected: bool,
 ) !void {
-    try verifyGenerationEntries(a, root, entries, target_os, &manifest.DepKind.ALL, true);
+    try verifyGenerationEntries(a, root, entries, target_os, &manifest.DepKind.ALL);
     var opened_st = try store.Store.openRoot(a, root);
     defer opened_st.deinit(a);
     switch (opened_st) {
@@ -8169,20 +8180,73 @@ fn verifyPackagePayload(a: Allocator, _: std.Io, live_dir: []const u8, payload: 
         .v4 = .allow,
     });
     defer lf.deinit();
+    _ = try installedSection(a, live_dir, &lf, true);
+}
+
+const InstalledSection = struct {
+    entries: []const manifest.LockEntry,
+    /// Null for a legacy lock, which has no sections.
+    key: ?[]const u8,
+};
+
+/// The section of `lf` that describes the files in `store_root`. A store holds one section (#953 R2).
+fn installedSection(a: Allocator, store_root: []const u8, lf: *const manifest.Lockfile, report: bool) !InstalledSection {
     if (lf.isLegacy()) {
-        try verifySectionAgainstStore(a, live_dir, lf.entries.items, backend_catalog.osNameFromTag(builtin.os.tag), true);
-        return;
+        try verifySectionAgainstStore(a, store_root, lf.entries.items, backend_catalog.osNameFromTag(builtin.os.tag), report);
+        return .{ .entries = lf.entries.items, .key = null };
     }
-    const report_unexpected = lf.sections.items.len <= 1;
+    const single = lf.sections.items.len <= 1;
     for (lf.sections.items) |*sec| {
-        verifySectionAgainstStore(a, live_dir, sec.entries.items, sec.os, report_unexpected) catch continue;
-        return;
+        verifySectionAgainstStore(a, store_root, sec.entries.items, sec.os, report and single) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => continue,
+        };
+        return .{ .entries = sec.entries.items, .key = sec.key };
     }
-    if (!report_unexpected) {
-        try reportUnexpectedOnTotalFailure(a, live_dir, lf.sections.items);
-        std.debug.print("qpk: installed store does not match any locked section in {s}\n", .{manifest.LOCK_FILE});
+    if (report and !single) {
+        try reportUnexpectedOnTotalFailure(a, store_root, lf.sections.items);
+        std.debug.print("qpk: the files in {s} do not match any section of their lock\n", .{store_root});
     }
     return error.HashMismatch;
+}
+
+/// The digest of the store at `store_root`, or null if it is not a complete generation, that is, if
+/// it has no lock of its own or the lock does not describe the files. `history.zig` keeps only
+/// complete generations reachable. `a` is an arena.
+pub fn completeGenerationDigest(a: Allocator, store_root: []const u8) !?[64]u8 {
+    const lf = blk: {
+        var dir = fsopen.openDir(a, fsopen.CWD, store_root, .{ .source = .project, .max_bytes = 0 }) catch |err| switch (err) {
+            fsopen.Error.OutOfMemory => return error.OutOfMemory,
+            else => return null,
+        };
+        defer dir.close();
+        const read = lock_reader.read(a, dir.fd, ".qpk-lock", ".qpk-lock", .{
+            .command = "",
+            .missing = .empty,
+            .legacy_v1 = .allow,
+            .v4 = .allow,
+        }) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => {
+                printDamaged(store_root, err);
+                return null;
+            },
+        };
+        if (!read.wasPresent()) return null;
+        break :blk read.lock;
+    };
+    _ = installedSection(a, store_root, &lf, false) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => {
+            printDamaged(store_root, err);
+            return null;
+        },
+    };
+    return hashPriorLiveStoreOptional(a, store_root);
+}
+
+fn printDamaged(store_root: []const u8, err: anyerror) void {
+    std.debug.print("qpk: the files in {s} do not match their lock ({s}), so `qpk rollback` will not go back to them\n", .{ store_root, @errorName(err) });
 }
 
 // The lock inside the directory is authoritative during publication. The
@@ -8290,6 +8354,21 @@ pub fn recoverProject(
     var gen = try activation.Generation.openWrite(a, io, pkg_journal_cfg);
     defer gen.deinit();
     const bin_reconciled = try reconcileUserScopeFromLiveStore(a, io, home_env, explicit_global_dir, gen.recovered);
+    if (gen.recovered) {
+        var arena = std.heap.ArenaAllocator.init(a);
+        defer arena.deinit();
+        const aa = arena.allocator();
+        if (try gen.lock()) |bytes| {
+            const lf = try lock_reader.parseBytes(aa, bytes, .{ .command = "", .missing = .empty, .legacy_v1 = .allow, .v4 = .allow, .earlier_v4 = .rewrite });
+            if (installedSection(aa, manifest.STORE_DIR, &lf, false)) |section| {
+                try printLiveNotBuilt(aa, "qpk recover", section.entries);
+            } else |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                // `quickpack.lock` can be newer than the installed files; `qpk verify` tells.
+                else => {},
+            }
+        }
+    }
     return gen.recovered or bin_reconciled;
 }
 
@@ -8728,16 +8807,16 @@ fn kindMatchesFilter(kind: manifest.DepKind, kinds: ?[]const manifest.DepKind) b
 }
 
 pub fn verifyGeneration(a: Allocator, root: []const u8, lf: *const manifest.Lockfile) !void {
-    return verifyGenerationKinds(a, root, lf, null, true);
+    return verifyGenerationKinds(a, root, lf, null);
 }
 
+/// The lock describes the files of this generation. A package may still wait for its build.
 pub fn verifyGenerationEntries(
     a: Allocator,
     root: []const u8,
     entries: []const manifest.LockEntry,
     target_os: []const u8,
     kinds: ?[]const manifest.DepKind,
-    expect_receipts: bool,
 ) !void {
     var sec_buf = [_]manifest.LockSection{.{
         .key = @constCast(""),
@@ -8752,7 +8831,7 @@ pub fn verifyGenerationEntries(
         .entries = borrowedEntryList(entries),
         .sections = sec_list,
     };
-    return verifyGenerationKinds(a, root, &view, kinds, expect_receipts);
+    return verifyGenerationKinds(a, root, &view, kinds);
 }
 
 pub fn verifyGenerationKinds(
@@ -8760,7 +8839,6 @@ pub fn verifyGenerationKinds(
     root: []const u8,
     lf: *const manifest.Lockfile,
     kinds: ?[]const manifest.DepKind,
-    expect_receipts: bool,
 ) !void {
     const entries = lf.defaultEntries();
     var opened_st = try store.Store.openRoot(a, root);
@@ -8801,10 +8879,10 @@ pub fn verifyGenerationKinds(
         defer a.free(real);
         try checkNoEscapingSymlinksDir(a, pkg, real, "", 0);
         try assertNoGitMetadataFd(a, pkg.fd);
-        var digest_out = try verifyLockedDigest(a, pkg, &e, null, &rec, expect_receipts);
+        var digest_out = try verifyLockedDigest(a, pkg, &e, null, &rec);
         defer digest_out.deinit(a);
         switch (digest_out) {
-            .match => {},
+            .match, .not_built => {},
             .mismatch => return error.HashMismatch,
             .wrong_type => return error.PathEscape,
             .unreadable => return error.IoFailed,
@@ -8980,99 +9058,6 @@ fn cloneStoreToStage(
             else => {},
         }
     }
-}
-
-/// Purges `.qpk-history/` generation snapshots that still hold a clone of `weights/<weight_name>`
-/// so APFS `clonefile` blocks are actually freed on `qpk uninstall --weight <name>`.
-/// Clears `.quickpack/.qpk-previous` if it pointed into a purged slot so history stays consistent.
-pub fn purgeWeightHistoryClones(a: Allocator, weight_name: []const u8) !usize {
-    if (!manifest.isSafeName(weight_name)) return error.InvalidName;
-    const h_stat = fsopen.statOptional(a, fsopen.CWD, history, .{
-        .source = .project,
-        .max_bytes = 0,
-    }, .directory) catch |err| switch (err) {
-        fsopen.Error.OutOfMemory => return error.OutOfMemory,
-        fsopen.Error.IsSymlink, fsopen.Error.PathEscape => return error.PathEscape,
-        else => return error.IoFailed,
-    };
-    if (h_stat == null) return 0;
-
-    var hist_dir = fsopen.openDir(a, fsopen.CWD, history, .{
-        .source = .project,
-        .max_bytes = 0,
-    }) catch |err| switch (err) {
-        fsopen.Error.OutOfMemory => return error.OutOfMemory,
-        fsopen.Error.IsSymlink, fsopen.Error.PathEscape => return error.PathEscape,
-        else => return error.IoFailed,
-    };
-    defer hist_dir.close();
-
-    var to_purge: std.ArrayListUnmanaged([]u8) = .empty;
-    defer {
-        for (to_purge.items) |s| a.free(s);
-        to_purge.deinit(a);
-    }
-    const weight_sub = try std.fmt.allocPrint(a, "store/weights/{s}", .{weight_name});
-    defer a.free(weight_sub);
-
-    {
-        var it = fsopen.iterate(a, hist_dir.fd) catch |err| switch (err) {
-            fsopen.Error.OutOfMemory => return error.OutOfMemory,
-            else => return error.IoFailed,
-        };
-        defer it.deinit();
-        while (it.next() catch |err| switch (err) {
-            fsopen.Error.OutOfMemory => return error.OutOfMemory,
-            else => return error.IoFailed,
-        }) |ent| {
-            if (ent.kind != .directory) continue;
-            if (!std.mem.startsWith(u8, ent.name, "qpk-")) continue;
-            var slot_dir = fsopen.openDirBeneath(a, hist_dir.fd, ent.name) catch |err| switch (err) {
-                fsopen.Error.OutOfMemory => return error.OutOfMemory,
-                fsopen.Error.IsSymlink, fsopen.Error.PathEscape => return error.PathEscape,
-                else => return error.IoFailed,
-            };
-            defer slot_dir.close();
-            const has_weight = fsopen.statAnyOptional(a, slot_dir.fd, weight_sub, .{
-                .source = .walk,
-                .max_bytes = 0,
-            }) catch |err| switch (err) {
-                fsopen.Error.OutOfMemory => return error.OutOfMemory,
-                fsopen.Error.IsSymlink, fsopen.Error.PathEscape => return error.PathEscape,
-                else => return error.IoFailed,
-            };
-            if (has_weight != null) {
-                try to_purge.append(a, try a.dupe(u8, ent.name));
-            }
-        }
-    }
-    if (to_purge.items.len == 0) return 0;
-
-    // Clear `.quickpack/.qpk-previous` whenever any history slot is purged so rollback/gc
-    // cannot follow a dangling predecessor chain.
-    var opened_live = try store.Store.openOptional(a, ".", .live);
-    defer opened_live.deinit(a);
-    if (opened_live == .ok) {
-        const prev_opt = fsopen.statOptional(a, opened_live.ok.fd, ".qpk-previous", .{
-            .source = .project,
-            .max_bytes = 0,
-        }, .file) catch |err| switch (err) {
-            fsopen.Error.OutOfMemory => return error.OutOfMemory,
-            fsopen.Error.IsSymlink, fsopen.Error.PathEscape => return error.PathEscape,
-            else => return error.IoFailed,
-        };
-        if (prev_opt != null) {
-            try unlinkatWithWritableParent(opened_live.ok.fd, ".qpk-previous", false);
-        }
-    }
-
-    var removed: usize = 0;
-    for (to_purge.items) |slot_name| {
-        try activation.trashSlot(a, hist_dir.fd, slot_name, hist_dir.fd);
-        removed += 1;
-    }
-    _ = try activation.sweepTrash(a, hist_dir.fd);
-    return removed;
 }
 
 pub const ResolvedDeclaredWeight = struct {
@@ -9717,7 +9702,8 @@ pub fn installTransactional(
     }
 
     try runtimeLibrariesEntries(allocator, stage, working_lock.entries.items, triple.os, io, null);
-    try verifyGenerationEntries(allocator, stage, working_lock.entries.items, triple.os, null, opts.run_builds);
+    try verifyGenerationEntries(allocator, stage, working_lock.entries.items, triple.os, null);
+    if (!options.lock_only and !options.report_skipped_builds) _ = printNotBuilt("qpk", working_lock.entries.items, &stage_receipt);
 
     // Remove any stale `.quickpack/THIRD_PARTY_NOTICES.md` carried over from an older store
     // (notices are generated at `qpk notices` / `qpk publish`, never written during install).
@@ -9846,19 +9832,14 @@ pub fn installTransactional(
     }
 
     try activation.writeFileDurable(a, io, try childPath(a, stage, ".qpk-lock"), lock);
+    // Recovery puts these bytes back if the new generation turns out to be broken.
     var prior_lock_path: ?[]const u8 = null;
     if (old) |bytes| {
         const slot_lock = try childPath(a, slot, "lock");
         try activation.writeFileDurable(a, io, slot_lock, bytes);
         prior_lock_path = slot_lock;
-        if (try hashPriorLiveStoreOptional(allocator, manifest.STORE_DIR)) |hash| {
-            try activation.writeFileDurable(a, io, try childPath(a, stage, ".qpk-previous"), std.fs.path.basename(slot));
-            const versioned_hash = try manifest.formatTreeDigestV2(a, &hash);
-            try activation.writeFileDurable(a, io, try childPath(a, slot, "digest"), versioned_hash);
-        }
-    } else {
-        try activation.writeFileDurable(a, io, try childPath(a, stage, ".qpk-previous"), std.fs.path.basename(slot));
     }
+    try history_mod.displaced(allocator, io, stage, slot);
 
     const bin_links = @import("bin_links.zig");
     const active_entries: []const manifest.LockEntry = if (lf.sectionFor(triple)) |sec|
@@ -9888,6 +9869,7 @@ pub fn installTransactional(
         options.build_path,
         &retain,
     );
+    try history_mod.discardIfEmpty(allocator, slot);
 
     // Release `LOCK_SH` before opportunistic `LOCK_EX | LOCK_NB` store refresh / staging sweep.
     if (gs_opt) |*gs| {
@@ -9970,82 +9952,45 @@ pub fn rollback(
     const a = scratch.allocator();
     var gen = try openGenerationWrite(a, io, home_env, explicit_global_dir);
     defer gen.deinit();
-    var opened_live = try store.Store.open(a, ".", .live);
-    defer opened_live.deinit(a);
-    const live_st = switch (opened_live) {
-        .ok => |*s| s,
-        .missing => return error.NoPreviousInstallation,
-        .wrong_type => |issue| {
-            std.debug.print("qpk rollback: store path {s} ({s})\n", .{ issue.reason, issue.path });
-            return error.PathEscape;
-        },
-        .unreadable => |issue| {
-            std.debug.print("qpk rollback: store path {s} ({s})\n", .{ issue.reason, issue.path });
-            return error.IoFailed;
-        },
-    };
-    const id = (try fsopen.readOptional(a, live_st.fd, ".qpk-previous", .{
-        .source = .project,
-        .max_bytes = manifest.lock_max_bytes,
-    })) orelse return error.NoPreviousInstallation;
-    if (!manifest.isSafeName(id) or !std.mem.startsWith(u8, id, "qpk-")) return error.PathEscape;
-    const slot = try childPath(a, history, id);
+    const slot = try history_mod.next(a) orelse return error.NoPreviousInstallation;
     const stage = try childPath(a, slot, "store");
-    var slot_dir = fsopen.openDir(a, fsopen.CWD, slot, .{ .source = .project, .max_bytes = 0 }) catch |err| switch (err) {
-        fsopen.Error.OutOfMemory => return error.OutOfMemory,
-        fsopen.Error.IsSymlink, fsopen.Error.NotDir, fsopen.Error.PathEscape, fsopen.Error.NotFound => return error.PathEscape,
-        else => return err,
-    };
+    var slot_dir = try fsopen.openDir(a, fsopen.CWD, slot, .{ .source = .project, .max_bytes = 0 });
     defer slot_dir.close();
-    const stage_st = fsopen.statOptional(a, slot_dir.fd, "store", .{ .source = .walk, .max_bytes = 0 }, .directory) catch |err| switch (err) {
-        fsopen.Error.OutOfMemory => return error.OutOfMemory,
-        fsopen.Error.IsSymlink, fsopen.Error.NotDir, fsopen.Error.PathEscape => return error.PathEscape,
-        else => return err,
-    };
-    if (stage_st == null) return error.PathEscape;
-    const slot_lock_display = try childPath(a, slot, "lock");
-    var slot_lock = try lock_reader.read(a, slot_dir.fd, "lock", slot_lock_display, lock_reader.policyFor(.rollback));
-    defer slot_lock.deinit(a);
-    if (!slot_lock.wasPresent()) return error.NoPreviousInstallation;
-    const bytes = slot_lock.bytes;
     const digest = try fsopen.readAlloc(a, slot_dir.fd, "digest", .{
         .source = .walk,
         .max_bytes = manifest.lock_max_bytes,
     });
-    const expected_hex = try manifest.requireTreeDigestV2(std.mem.trim(u8, digest, " \t\r\n"), id);
+    const expected_hex = try manifest.requireTreeDigestV2(std.mem.trim(u8, digest, " \t\r\n"), slot);
     const actual = try sha256Path(allocator, stage);
     if (!std.ascii.eqlIgnoreCase(expected_hex, &actual)) return error.HashMismatch;
-    var matched_entries: []const manifest.LockEntry = &.{};
-    if (slot_lock.lock.isLegacy()) {
-        try verifySectionAgainstStore(allocator, stage, slot_lock.lock.entries.items, backend_catalog.osNameFromTag(builtin.os.tag), true);
-        matched_entries = slot_lock.lock.entries.items;
-    } else {
-        // #953 R2: a section passes only if every entry verifies AND the store holds no
-        // package outside that section (so a zero-entry section passes only for an empty store).
-        const report_unexpected = slot_lock.lock.sections.items.len <= 1;
-        var matched = false;
-        for (slot_lock.lock.sections.items) |*sec| {
-            verifySectionAgainstStore(allocator, stage, sec.entries.items, sec.os, report_unexpected) catch continue;
-            matched_entries = sec.entries.items;
-            matched = true;
-            break;
-        }
-        if (!matched) {
-            if (!report_unexpected) {
-                try reportUnexpectedOnTotalFailure(allocator, stage, slot_lock.lock.sections.items);
-                std.debug.print("qpk rollback: history slot store does not match any locked section\n", .{});
-            }
-            return error.HashMismatch;
-        }
+
+    // The lock inside the store describes its files. `quickpack.lock` can be newer than the store
+    // that it replaced, for example after `qpk lock` or `git pull` (#1801).
+    var stage_dir = try fsopen.openDir(a, fsopen.CWD, stage, .{ .source = .project, .max_bytes = 0 });
+    defer stage_dir.close();
+    var restored = try lock_reader.read(a, stage_dir.fd, ".qpk-lock", try childPath(a, stage, ".qpk-lock"), lock_reader.policyFor(.rollback));
+    defer restored.deinit(a);
+    if (!restored.wasPresent()) return error.NoPreviousInstallation;
+    const section = try installedSection(a, stage, &restored.lock, true);
+
+    // Recovery puts the present lock back if the crash leaves a broken generation. The slot's own
+    // `lock` file is free for that: the swap does not move it.
+    const present = try gen.lock();
+    var prior_lock_path: ?[]const u8 = null;
+    if (present) |bytes| {
+        const slot_lock = try childPath(a, slot, "lock");
+        try activation.writeFileDurable(a, io, slot_lock, bytes);
+        prior_lock_path = slot_lock;
     }
+
     const bin_links = @import("bin_links.zig");
-    const root_bin_targets = try bin_links.extractRootEntriesAlloc(a, matched_entries);
+    const root_bin_targets = try bin_links.extractRootEntriesAlloc(a, section.entries);
     _ = try publishGeneration(
         allocator,
         io,
         &gen,
         stage,
-        .{ .replace = .{ .bytes = bytes, .prior_payload_path = try childPath(a, stage, ".qpk-lock") } },
+        .{ .replace = .{ .bytes = restored.bytes, .prior_payload_path = prior_lock_path } },
         pkgPublishHooks(),
         home_env,
         explicit_global_dir,
@@ -10054,6 +9999,42 @@ pub fn rollback(
         "",
         null,
     );
+    if (present) |bytes| try reportOtherSections(a, bytes, &restored.lock, section.key);
+    try printLiveNotBuilt(a, "qpk rollback", section.entries);
+}
+
+/// Names each section that `rollback` changed in `quickpack.lock` besides the one it installed.
+fn reportOtherSections(a: Allocator, before: []const u8, after: *const manifest.Lockfile, installed_key: ?[]const u8) !void {
+    const old = lock_reader.parseBytes(a, before, .{
+        .command = "",
+        .missing = .empty,
+        .legacy_v1 = .allow,
+        .v4 = .allow,
+    }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        // An unreadable lock had no sections that anybody could use.
+        else => return,
+    };
+    for (old.sections.items) |*sec| {
+        if (installed_key) |k| if (std.mem.eql(u8, k, sec.key)) continue;
+        const now = for (after.sections.items) |*s| {
+            if (std.mem.eql(u8, s.key, sec.key)) break s;
+        } else null;
+        if (now) |s| {
+            const same = std.mem.eql(u8, try manifest.serializeEntriesCanonical(a, s.entries.items), try manifest.serializeEntriesCanonical(a, sec.entries.items));
+            if (same) continue;
+        }
+        std.debug.print("qpk rollback: {s} also goes back for {s}; run `qpk lock` for that target to update it\n", .{ manifest.LOCK_FILE, sec.key });
+    }
+}
+
+fn printLiveNotBuilt(a: Allocator, cmd: []const u8, entries: []const manifest.LockEntry) !void {
+    var opened = try store.Store.openOptional(a, ".", .live);
+    defer opened.deinit(a);
+    if (opened != .ok) return;
+    var rec = try receipt_mod.Receipt.readOptionalFromStoreFd(a, opened.ok.fd);
+    defer rec.deinit();
+    _ = printNotBuilt(cmd, entries, &rec);
 }
 
 test "#953 R2: verifyPackagePayload verifies single-section and multi-section v4 locks and refuses corrupt or zero-entry stores" {
@@ -10207,29 +10188,29 @@ test "#953 R1/R2: recovery (openGeneration) and rollback enforce section-exact s
     try tmp.dir.createDirPath(io, ".quickpack");
     try tmp.dir.writeFile(io, .{ .sub_path = "quickpack.lock", .data = empty_lock_bytes });
     try tmp.dir.writeFile(io, .{ .sub_path = ".quickpack/.qpk-lock", .data = empty_lock_bytes });
-    try tmp.dir.createDirPath(io, ".qpk-history/qpk-0001/store");
-    try tmp.dir.writeFile(io, .{ .sub_path = ".qpk-history/qpk-0001/store/.qpk-lock", .data = empty_lock_bytes });
-    const empty_stage_sha = try sha256Path(a, ".qpk-history/qpk-0001/store");
+    try tmp.dir.createDirPath(io, ".qpk-history/qpk-000001/store");
+    try tmp.dir.writeFile(io, .{ .sub_path = ".qpk-history/qpk-000001/store/.qpk-lock", .data = empty_lock_bytes });
+    const empty_stage_sha = try sha256Path(a, ".qpk-history/qpk-000001/store");
     const empty_stage_digest = try manifest.formatTreeDigestV2(a, &empty_stage_sha);
     defer a.free(empty_stage_digest);
-    try tmp.dir.writeFile(io, .{ .sub_path = ".qpk-history/qpk-0001/lock", .data = empty_lock_bytes });
-    try tmp.dir.writeFile(io, .{ .sub_path = ".qpk-history/qpk-0001/digest", .data = empty_stage_digest });
-    try tmp.dir.writeFile(io, .{ .sub_path = ".quickpack/.qpk-previous", .data = "qpk-0001" });
+    try tmp.dir.writeFile(io, .{ .sub_path = ".qpk-history/qpk-000001/lock", .data = empty_lock_bytes });
+    try tmp.dir.writeFile(io, .{ .sub_path = ".qpk-history/qpk-000001/digest", .data = empty_stage_digest });
+    try tmp.dir.writeFile(io, .{ .sub_path = ".quickpack/.qpk-previous", .data = "qpk-000001" });
 
     // Rollback to legitimate no-deps history slot succeeds.
     try rollback(a, io, .{}, null);
 
     // 2. Rollback to a zero-entry history slot whose store holds a planted package MUST fail
     //    with error.HashMismatch (even when slot/digest matches the forged store; kills M1).
-    try tmp.dir.createDirPath(io, ".qpk-history/qpk-0002/store/libs/pkg_a");
-    try tmp.dir.writeFile(io, .{ .sub_path = ".qpk-history/qpk-0002/store/libs/pkg_a/f.txt", .data = "ok\n" });
-    try tmp.dir.writeFile(io, .{ .sub_path = ".qpk-history/qpk-0002/store/.qpk-lock", .data = empty_lock_bytes });
-    const forged_empty_sha = try sha256Path(a, ".qpk-history/qpk-0002/store");
+    try tmp.dir.createDirPath(io, ".qpk-history/qpk-000002/store/libs/pkg_a");
+    try tmp.dir.writeFile(io, .{ .sub_path = ".qpk-history/qpk-000002/store/libs/pkg_a/f.txt", .data = "ok\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = ".qpk-history/qpk-000002/store/.qpk-lock", .data = empty_lock_bytes });
+    const forged_empty_sha = try sha256Path(a, ".qpk-history/qpk-000002/store");
     const forged_empty_digest = try manifest.formatTreeDigestV2(a, &forged_empty_sha);
     defer a.free(forged_empty_digest);
-    try tmp.dir.writeFile(io, .{ .sub_path = ".qpk-history/qpk-0002/lock", .data = empty_lock_bytes });
-    try tmp.dir.writeFile(io, .{ .sub_path = ".qpk-history/qpk-0002/digest", .data = forged_empty_digest });
-    try tmp.dir.writeFile(io, .{ .sub_path = ".quickpack/.qpk-previous", .data = "qpk-0002" });
+    try tmp.dir.writeFile(io, .{ .sub_path = ".qpk-history/qpk-000002/lock", .data = empty_lock_bytes });
+    try tmp.dir.writeFile(io, .{ .sub_path = ".qpk-history/qpk-000002/digest", .data = forged_empty_digest });
+    try tmp.dir.writeFile(io, .{ .sub_path = ".quickpack/.qpk-previous", .data = "qpk-000002" });
     try std.testing.expectError(error.HashMismatch, rollback(a, io, .{}, null));
 
     // 3. Rollback to an earlier-v4 history slot (gpu_family / '+' section key) MUST refuse
@@ -10245,29 +10226,29 @@ test "#953 R1/R2: recovery (openGeneration) and rollback enforce section-exact s
         \\    packages: {}
         \\
     ;
-    try tmp.dir.createDirPath(io, ".qpk-history/qpk-0003/store");
-    try tmp.dir.writeFile(io, .{ .sub_path = ".qpk-history/qpk-0003/store/.qpk-lock", .data = earlier_v4_lock });
-    const old_v4_sha = try sha256Path(a, ".qpk-history/qpk-0003/store");
+    try tmp.dir.createDirPath(io, ".qpk-history/qpk-000003/store");
+    try tmp.dir.writeFile(io, .{ .sub_path = ".qpk-history/qpk-000003/store/.qpk-lock", .data = earlier_v4_lock });
+    const old_v4_sha = try sha256Path(a, ".qpk-history/qpk-000003/store");
     const old_v4_digest = try manifest.formatTreeDigestV2(a, &old_v4_sha);
     defer a.free(old_v4_digest);
-    try tmp.dir.writeFile(io, .{ .sub_path = ".qpk-history/qpk-0003/lock", .data = earlier_v4_lock });
-    try tmp.dir.writeFile(io, .{ .sub_path = ".qpk-history/qpk-0003/digest", .data = old_v4_digest });
-    try tmp.dir.writeFile(io, .{ .sub_path = ".quickpack/.qpk-previous", .data = "qpk-0003" });
+    try tmp.dir.writeFile(io, .{ .sub_path = ".qpk-history/qpk-000003/lock", .data = earlier_v4_lock });
+    try tmp.dir.writeFile(io, .{ .sub_path = ".qpk-history/qpk-000003/digest", .data = old_v4_digest });
+    try tmp.dir.writeFile(io, .{ .sub_path = ".quickpack/.qpk-previous", .data = "qpk-000003" });
     try std.testing.expectError(error.LockFromEarlierQpk, rollback(a, io, .{}, null));
 
     // 3b. Rollback to a non-empty section whose store also carries a planted extra package MUST
     //     fail closed with error.HashMismatch (even when slot/digest matches).
-    try tmp.dir.createDirPath(io, ".qpk-history/qpk-0004/store/libs/pkg_a");
-    try tmp.dir.writeFile(io, .{ .sub_path = ".qpk-history/qpk-0004/store/libs/pkg_a/f.txt", .data = "ok\n" });
-    try tmp.dir.createDirPath(io, ".qpk-history/qpk-0004/store/libs/extra_pkg");
-    try tmp.dir.writeFile(io, .{ .sub_path = ".qpk-history/qpk-0004/store/libs/extra_pkg/f.txt", .data = "extra\n" });
-    try tmp.dir.writeFile(io, .{ .sub_path = ".qpk-history/qpk-0004/store/.qpk-lock", .data = pkg_lock_bytes });
-    const extra_stage_sha = try sha256Path(a, ".qpk-history/qpk-0004/store");
+    try tmp.dir.createDirPath(io, ".qpk-history/qpk-000004/store/libs/pkg_a");
+    try tmp.dir.writeFile(io, .{ .sub_path = ".qpk-history/qpk-000004/store/libs/pkg_a/f.txt", .data = "ok\n" });
+    try tmp.dir.createDirPath(io, ".qpk-history/qpk-000004/store/libs/extra_pkg");
+    try tmp.dir.writeFile(io, .{ .sub_path = ".qpk-history/qpk-000004/store/libs/extra_pkg/f.txt", .data = "extra\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = ".qpk-history/qpk-000004/store/.qpk-lock", .data = pkg_lock_bytes });
+    const extra_stage_sha = try sha256Path(a, ".qpk-history/qpk-000004/store");
     const extra_stage_digest = try manifest.formatTreeDigestV2(a, &extra_stage_sha);
     defer a.free(extra_stage_digest);
-    try tmp.dir.writeFile(io, .{ .sub_path = ".qpk-history/qpk-0004/lock", .data = pkg_lock_bytes });
-    try tmp.dir.writeFile(io, .{ .sub_path = ".qpk-history/qpk-0004/digest", .data = extra_stage_digest });
-    try tmp.dir.writeFile(io, .{ .sub_path = ".quickpack/.qpk-previous", .data = "qpk-0004" });
+    try tmp.dir.writeFile(io, .{ .sub_path = ".qpk-history/qpk-000004/lock", .data = pkg_lock_bytes });
+    try tmp.dir.writeFile(io, .{ .sub_path = ".qpk-history/qpk-000004/digest", .data = extra_stage_digest });
+    try tmp.dir.writeFile(io, .{ .sub_path = ".quickpack/.qpk-previous", .data = "qpk-000004" });
     try std.testing.expectError(error.HashMismatch, rollback(a, io, .{}, null));
 
     // 4. Recovery entry point (`openGeneration`) on a real interrupted publish exchange:
@@ -11550,11 +11531,11 @@ test "error-path: runParanoidScanWithWaivers" {
     try std.testing.expect(runs >= 2);
 }
 
-test "error-path: purgeWeightHistoryClones, detachWeight, pruneWeight, cloneStoreToStage, collectInstalledModelSlotNames, findRequiredWeightOwnerInModels, resolveDeclaredWeightForInstall" {
+test "error-path: completeGenerationDigest, reportOtherSections, detachWeight, pruneWeight, cloneStoreToStage, collectInstalledModelSlotNames, findRequiredWeightOwnerInModels, resolveDeclaredWeightForInstall" {
     const qsgate = @import("qsgate");
     const gpa = std.testing.allocator;
     const io = std.testing.io;
-    try std.testing.expectError(error.InvalidName, purgeWeightHistoryClones(gpa, "../escape"));
+    try std.testing.expectError(error.InvalidName, history_mod.drop(gpa, io, "../escape"));
 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -11577,9 +11558,27 @@ test "error-path: purgeWeightHistoryClones, detachWeight, pruneWeight, cloneStor
     defer lf.deinit();
     const triple: manifest.TargetTriple = .{ .backend = "cpu", .os = "macos", .arch = "arm64" };
 
+    // A complete generation without packages.
+    var old_lf = manifest.Lockfile.init(gpa);
+    defer old_lf.deinit();
+    try old_lf.upsertSection(try manifest.LockSection.initCopy(gpa, "cpu/macos/arm64", "cpu", "macos", "arm64"));
+    const old_bytes = try old_lf.serialize(gpa);
+    defer gpa.free(old_bytes);
+    try tmp.dir.createDirPath(io, "generation");
+    try tmp.dir.writeFile(io, .{ .sub_path = "generation/.qpk-lock", .data = old_bytes });
+    const gen_rel = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/generation", .{&tmp.sub_path});
+    defer gpa.free(gen_rel);
+
     const runs = try qsgate.run(struct {
-        fn runCheck(a: Allocator, io_in: std.Io, man: *const manifest.Manifest, lock: *const manifest.Lockfile, tr: manifest.TargetTriple, stg: []const u8) !void {
-            _ = try purgeWeightHistoryClones(a, "nonexistent-weight");
+        fn runCheck(a: Allocator, io_in: std.Io, man: *const manifest.Manifest, lock: *const manifest.Lockfile, tr: manifest.TargetTriple, stg: []const u8, gen: []const u8, old_lock: []const u8) !void {
+            _ = try history_mod.drop(a, io_in, "nonexistent-weight");
+            {
+                var arena = std.heap.ArenaAllocator.init(a);
+                defer arena.deinit();
+                try std.testing.expect(try completeGenerationDigest(arena.allocator(), stg) == null);
+                try std.testing.expect(try completeGenerationDigest(arena.allocator(), gen) != null);
+                try reportOtherSections(arena.allocator(), old_lock, lock, null);
+            }
             var lf_copy = try lock.clone(a);
             defer lf_copy.deinit();
             try detachWeight(a, &lf_copy, "ep-weight", "w1");
@@ -11597,7 +11596,7 @@ test "error-path: purgeWeightHistoryClones, detachWeight, pruneWeight, cloneStor
             var rw = try resolveDeclaredWeightForInstall(a, io_in, man, lock, tr, "w1");
             rw.deinit(a);
         }
-    }.runCheck, .{ io, &m, &lf, triple, stage_rel });
+    }.runCheck, .{ io, &m, &lf, triple, stage_rel, gen_rel, old_bytes });
     try std.testing.expect(runs >= 2);
 }
 

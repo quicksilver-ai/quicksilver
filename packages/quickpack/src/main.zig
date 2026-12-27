@@ -31,7 +31,7 @@ const tools = @import("tools.zig");
 const cli_args = @import("cli_args.zig");
 const graph = @import("graph.zig");
 const patch_command = @import("patch_command.zig");
-const gc_mod = @import("gc.zig");
+const history = @import("history.zig");
 const global_store = @import("global_store.zig");
 const project_lock = @import("project_lock.zig");
 const receipt_mod = @import("receipt.zig");
@@ -624,7 +624,7 @@ fn cmdUninstallWeight(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
         return;
     }
 
-    _ = try fetcher.purgeWeightHistoryClones(allocator, weight_name);
+    _ = try history.drop(allocator, io, weight_name);
 
     if (prepared_hex_opt) |hex| {
         const outcome = try global_store.tryReclaimSrcIfUnreferenced(allocator, ctx.cli_env.homeEnv(), &hex);
@@ -1972,10 +1972,14 @@ fn cmdVerify(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
             pkg,
             triple,
         );
-        var digest_out = try fetcher.verifyLockedDigest(allocator, pkg, e, active_sec.key, if (rec_opt) |*r| r else null, true);
+        var digest_out = try fetcher.verifyLockedDigest(allocator, pkg, e, active_sec.key, if (rec_opt) |*r| r else null);
         defer digest_out.deinit(allocator);
         switch (digest_out) {
             .match => {},
+            .not_built => {
+                std.debug.print("qpk verify: FAIL {s} is not built; run `qpk install`\n", .{e.name});
+                return error.NotBuilt;
+            },
             .mismatch => |mm| {
                 std.debug.print("qpk verify: FAIL {s} ({s}): expected {s}, got {s}\n", .{ e.name, pkg.path, mm.expected, mm.actual });
                 return error.HashMismatch;
@@ -2119,10 +2123,11 @@ fn verifyEntryDigest(
     pkg: *const store.Dir,
     rec_opt: ?*const receipt_mod.Receipt,
 ) !void {
-    var digest_out = try fetcher.verifyLockedDigest(allocator, pkg, e, section_key, rec_opt, true);
+    var digest_out = try fetcher.verifyLockedDigest(allocator, pkg, e, section_key, rec_opt);
     defer digest_out.deinit(allocator);
     switch (digest_out) {
-        .match => {},
+        // The callers read the source of the package, which is complete without a build.
+        .match, .not_built => {},
         .mismatch => |mm| {
             printDigestMismatch(cmd, e, mm);
             return error.HashMismatch;
@@ -3867,10 +3872,10 @@ fn scanLockedEntries(
                 continue;
             },
         };
-        var digest_out = try fetcher.verifyLockedDigest(gpa, pkg, le, section_key, &rec, true);
+        var digest_out = try fetcher.verifyLockedDigest(gpa, pkg, le, section_key, &rec);
         defer digest_out.deinit(gpa);
         switch (digest_out) {
-            .match => {},
+            .match, .not_built => {},
             .mismatch => |mm| {
                 printDigestMismatch("qpk scan", le, mm);
                 std.debug.print("[HIGH] {s} (digest-mismatch): HashMismatch against locked target section\n", .{pkg.path});
@@ -3897,7 +3902,7 @@ fn verifyStoreTrusted(
     trusted_files: *std.StringHashMapUnmanaged(void),
 ) !void {
     const wired_kinds = [_]manifest.DepKind{ .backend, .kernel };
-    try fetcher.verifyGenerationEntries(gpa, manifest.STORE_DIR, entries, target_os, &wired_kinds, true);
+    try fetcher.verifyGenerationEntries(gpa, manifest.STORE_DIR, entries, target_os, &wired_kinds);
     try fetcher.runtimeLibrariesEntries(gpa, store_root_path, entries, target_os, null, trusted_files);
 }
 
@@ -4152,7 +4157,7 @@ fn cmdVersion(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
 
 fn cmdGc(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     const dry = parsed.has("--dry-run");
-    const report = try gc_mod.collect(ctx.gpa, ctx.io, dry, ctx.cli_env.homeEnv(), ctx.global_dir);
+    const report = try history.collect(ctx.gpa, ctx.io, dry, ctx.cli_env.homeEnv(), ctx.global_dir);
     std.debug.print("qpk gc: eligible={d} removed={d} kept={d}\n", .{ report.eligible, report.removed, report.kept });
 }
 

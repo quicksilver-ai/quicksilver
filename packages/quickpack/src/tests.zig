@@ -3639,7 +3639,7 @@ test "quickpack.generation: P04 and P05 retain displaced history slot after post
     const alloc = std.testing.allocator;
     const io = std.testing.io;
     const cwd = std.Io.Dir.cwd();
-    const gc_mod = @import("gc.zig");
+    const gc_mod = @import("history.zig");
 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -3713,7 +3713,8 @@ test "quickpack.generation: P04 and P05 retain displaced history slot after post
     defer alloc.free(rolled_data);
     try std.testing.expectEqualStrings("v1\n", rolled_data);
 
-    // P05: frozen replay with a cold package store and an after-swap failure keeps .qpk-previous resolvable.
+    // P05: frozen replay with a cold package store and an after-swap failure. The displaced store lacks
+    // a package, so nothing may point to it. It was the first generation, so there is no pointer at all.
     try cwd.writeFile(io, .{ .sub_path = "upstream/data", .data = "v1\n" });
     try cwd.deleteTree(io, ".quickpack/libs/fixture");
     {
@@ -3734,16 +3735,13 @@ test "quickpack.generation: P04 and P05 retain displaced history slot after post
             }),
         );
     }
-    // Recover via Generation.open; .qpk-previous must still resolve and gc.collect must succeed.
+    // Recover via Generation.open; gc.collect must succeed and rollback must say that there is nothing.
     {
         var rec = try fetcher.openGenerationWrite(alloc, io, .{}, null);
         defer rec.deinit();
     }
-    const prev_p05 = try cwd.readFileAlloc(io, ".quickpack/.qpk-previous", alloc, .limited(128));
-    defer alloc.free(prev_p05);
-    const slot_p05 = try std.fmt.allocPrint(alloc, ".qpk-history/{s}/store", .{prev_p05});
-    defer alloc.free(slot_p05);
-    _ = try cwd.statFile(io, slot_p05, .{});
+    try std.testing.expectError(error.FileNotFound, cwd.statFile(io, ".quickpack/.qpk-previous", .{}));
+    try std.testing.expectError(error.NoPreviousInstallation, fetcher.rollback(alloc, io, .{}, null));
     _ = try gc_mod.collect(alloc, io, true, .{}, null);
     const frozen_data = try cwd.readFileAlloc(io, ".quickpack/libs/fixture/data", alloc, .limited(64));
     defer alloc.free(frozen_data);
@@ -9640,17 +9638,39 @@ test "lockreader-class DRIFT: rollback refuses malformed history-slot lock with 
         _ = try fetcher.installTransactional(alloc, io, &m, &lf, &.{}, "cpu", .{ .target_triple = manifest.TargetTriple{ .backend = "cpu", .os = "macos", .arch = "arm64" } });
     }
 
-    // Corrupt the history slot's lockfile so rollback must fail closed with LockfileMalformed.
+    // The slot's own `lock` file does not decide what rollback restores (#1801). A broken lock inside
+    // the slot's store changes the digest of the store, so rollback refuses it.
     const slot_id = try cwd.readFileAlloc(io, ".quickpack/.qpk-previous", alloc, .limited(128));
     defer alloc.free(slot_id);
-    const slot_lock_path = try std.fmt.allocPrint(alloc, ".qpk-history/{s}/lock", .{slot_id});
+    const slot_lock_path = try std.fmt.allocPrint(alloc, ".qpk-history/{s}/store/.qpk-lock", .{slot_id});
     defer alloc.free(slot_lock_path);
-    try cwd.writeFile(io, .{
-        .sub_path = slot_lock_path,
-        .data = "version: 99\npackages: {}\n",
-    });
+    const good = try cwd.readFileAlloc(io, slot_lock_path, alloc, .limited(1024 * 1024));
+    defer alloc.free(good);
+    try cwd.writeFile(io, .{ .sub_path = slot_lock_path, .data = "version: 99\npackages: {}\n" });
+    try std.testing.expectError(error.HashMismatch, fetcher.rollback(alloc, io, .{}, null));
 
+    // The same with a digest that fits the broken lock.
+    const slot_store = try std.fmt.allocPrint(alloc, ".qpk-history/{s}/store", .{slot_id});
+    defer alloc.free(slot_store);
+    const hash = try fetcher.sha256Path(alloc, slot_store);
+    const digest = try manifest.formatTreeDigestV2(alloc, &hash);
+    defer alloc.free(digest);
+    const digest_path = try std.fmt.allocPrint(alloc, ".qpk-history/{s}/digest", .{slot_id});
+    defer alloc.free(digest_path);
+    const good_digest = try cwd.readFileAlloc(io, digest_path, alloc, .limited(1024));
+    defer alloc.free(good_digest);
+    try cwd.writeFile(io, .{ .sub_path = digest_path, .data = digest });
     try std.testing.expectError(error.LockfileMalformed, fetcher.rollback(alloc, io, .{}, null));
+
+    const slot_file = try std.fmt.allocPrint(alloc, ".qpk-history/{s}/lock", .{slot_id});
+    defer alloc.free(slot_file);
+    try cwd.writeFile(io, .{ .sub_path = slot_lock_path, .data = good });
+    try cwd.writeFile(io, .{ .sub_path = digest_path, .data = good_digest });
+    try cwd.writeFile(io, .{ .sub_path = slot_file, .data = "version: 99\npackages: {}\n" });
+    try fetcher.rollback(alloc, io, .{}, null);
+    const data = try cwd.readFileAlloc(io, ".quickpack/libs/fixture/data", alloc, .limited(64));
+    defer alloc.free(data);
+    try std.testing.expectEqualStrings("v1\n", data);
 }
 
 test "declaration: QPK_RUNTIME_LIB is reserved against recipe env overrides (R4/D5)" {
@@ -10865,7 +10885,7 @@ test "license-gate (#273): declaredLicense reads root only and fails on unreadab
 }
 
 test "#466 (P13): gc pin marker is <slot>/.pin outside hashed store and survives rollback" {
-    const gc = @import("gc.zig");
+    const gc = @import("history.zig");
     const alloc = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -12900,7 +12920,7 @@ test "quickpack (#1456): optional weights skipped by default, selective install 
         .inputs_digest = inputs,
         .home_env = home_env,
     });
-    _ = try fetcher.purgeWeightHistoryClones(a, "model_w");
+    _ = try @import("history.zig").drop(a, io, "model_w");
     const rec_m = try global_store.tryReclaimSrcIfUnreferenced(a, home_env, &model_w_hex);
     try std.testing.expectEqual(global_store.ReclaimOutcome.reclaimed, rec_m);
     const rec_a = try global_store.tryReclaimSrcIfUnreferenced(a, home_env, &opt_a_hex);
@@ -13789,7 +13809,7 @@ test "quickpack.fetcher: HF resumable downloads (Range resume, mid-pack skip, 41
 test "quickpack.fetcher: transactional qpk install --weight resumes across deleted txn slots and cleans stale/abandoned partials" {
     const a = std.testing.allocator;
     const io = std.testing.io;
-    const gc = @import("gc.zig");
+    const gc = @import("history.zig");
     const home_env_t = @import("home_env.zig");
     const resolution = @import("resolution.zig");
 

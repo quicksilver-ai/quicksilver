@@ -333,38 +333,17 @@ pub fn preflight(
                 return error.IoFailed;
             },
         };
-        const derived_built = try checkEntryBuiltMatches(a, io, st, sec, m, e, pkg, triple);
-        var digest_out = try fetcher.verifyLockedDigest(a, pkg, e, sec.key, if (rec_opt) |*r| r else null, true);
+        _ = try checkEntryBuiltMatches(a, io, st, sec, m, e, pkg, triple);
+        var digest_out = try fetcher.verifyLockedDigest(a, pkg, e, sec.key, if (rec_opt) |*r| r else null);
         defer digest_out.deinit(a);
         switch (digest_out) {
             .match => {},
+            .not_built => {
+                if (first_missing_idx == null) first_missing_idx = entry_idx;
+                replay = .stage;
+                continue;
+            },
             .mismatch => {
-                const has_receipt = if (rec_opt) |*r| r.find(e.kind, e.name) != null else false;
-                if (derived_built and !has_receipt) {
-                    var prep_out = try fetcher.verifyLockedDigest(a, pkg, e, sec.key, if (rec_opt) |*r| r else null, false);
-                    defer prep_out.deinit(a);
-                    switch (prep_out) {
-                        .match => {
-                            if (first_missing_idx == null) first_missing_idx = entry_idx;
-                            replay = .stage;
-                            continue;
-                        },
-                        .mismatch => {
-                            const diag = try formatHashMismatchDiagAlloc(a, e.name);
-                            defer a.free(diag);
-                            std.debug.print("{s}\n", .{diag});
-                            return error.HashMismatch;
-                        },
-                        .wrong_type => |issue| {
-                            std.debug.print("qpk install: store path for '{s}' {s} ({s})\n", .{ e.name, issue.reason, issue.path });
-                            return error.PathEscape;
-                        },
-                        .unreadable => |issue| {
-                            std.debug.print("qpk install: store path for '{s}' {s} ({s})\n", .{ e.name, issue.reason, issue.path });
-                            return error.IoFailed;
-                        },
-                    }
-                }
                 const diag = try formatHashMismatchDiagAlloc(a, e.name);
                 defer a.free(diag);
                 std.debug.print("{s}\n", .{diag});

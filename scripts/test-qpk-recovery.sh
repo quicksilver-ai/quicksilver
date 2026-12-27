@@ -151,12 +151,13 @@ def consistent(expected):
     require(source.read_bytes() == b"original\n", "patch modified upstream")
 
 
-def check_previous_slot_exists():
+def check_previous(expected=None):
+    """The pointer names a whole older generation, or it does not exist (#1801)."""
     prev_path = Path(".quickpack/.qpk-previous")
-    require(prev_path.is_file(), "missing .quickpack/.qpk-previous")
-    slot_id = prev_path.read_text().strip()
-    slot_dir = Path(".qpk-history") / slot_id / "store"
-    require(slot_dir.is_dir(), f"history slot {slot_dir} missing")
+    require(expected in (None, prev_path.is_file()), f"expected an older generation: {expected}")
+    if prev_path.is_file():
+        slot_dir = Path(".qpk-history") / prev_path.read_text() / "store"
+        require((slot_dir / ".qpk-lock").is_file(), f"history slot {slot_dir} holds no generation")
 
 
 def seed(root, name):
@@ -235,7 +236,7 @@ def inject(root, args, fault):
     for _ in range(2):
         run(install, "crash:locked")
         consistent(after)
-    check_previous_slot_exists()
+    check_previous(after != old)  # `old` is the first generation.
     run(("gc", "--dry-run"))
     if after == old:
         run()
@@ -286,7 +287,7 @@ def p07_first_install_after_crash_exchanged(root):
     upgraded = live()
     require(upgraded[0] == b"new\n" and upgraded[1] != old[1], "first install did not converge")
     consistent(upgraded)
-    check_previous_slot_exists()
+    check_previous(True)
     print("PASS p07-first-install-after-exchanged", flush=True)
 
 
@@ -342,12 +343,13 @@ def p05_frozen_after_swap_keeps_previous(root):
     shutil.rmtree(".quickpack/kernels/fixture")
     run(("install", "--frozen"), "fail:after-exchange")
     require(pending.exists() and journal_meta.exists(), "frozen after-exchange lost journal")
-    check_previous_slot_exists()
+    # The displaced store lacks the package, and it was the first one: nothing to go back to.
+    check_previous(False)
     # Next command converges and keeps lock inode untouched.
     run(("install", "--frozen"))
     require(os.path.samefile("quickpack.lock", "lock-inode"), "frozen recovery replaced lock inode")
     consistent(old)
-    check_previous_slot_exists()
+    check_previous(False)
     run(("gc", "--dry-run"))
     print("PASS p05-frozen-after-swap", flush=True)
 
@@ -464,7 +466,7 @@ def property_single_process(root):
         cur_lock = lock.read_bytes()
         store_lock = Path(".quickpack/.qpk-lock").read_bytes()
         require(cur_lock == store_lock, f"{case_id}: quickpack.lock != .quickpack/.qpk-lock")
-        check_previous_slot_exists()
+        check_previous()
         run(("gc", "--dry-run"))
         # Manifest is either unchanged or updated; in any case `qpk install` repairs convergence.
         cur_yaml = manifest_file.read_bytes()
@@ -547,7 +549,7 @@ def property_single_process(root):
         run(("recover",))
         require(not pending.exists() and not journal_meta.exists(), f"{cid}: journal survived")
         require(lock.read_bytes() == Path(".quickpack/.qpk-lock").read_bytes(), f"{cid}: lock mismatch")
-        check_previous_slot_exists()
+        check_previous()
         run(("gc", "--dry-run"))
         run(("install", "--frozen"))
         run(("verify",))
