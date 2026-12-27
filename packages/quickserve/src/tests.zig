@@ -6311,6 +6311,54 @@ test "http (#1913): a client that does not read holds up stop() only for the dra
     }
 }
 
+test "http: a streamed answer to an HTTP/1.0 client is not chunked and ends with the close" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var fake: FakeEngineState = .{ .gpa = gpa, .io = io, .initial_mode = .normal };
+    g_fake_state = &fake;
+    defer g_fake_state = null;
+    var host = try qs.EngineHost.open(gpa, &fake_engine_table, .{ .model_dir = "m", .served_model_name = "old-client-model" }, 1700000000, null);
+    defer host.close();
+    var tok = makeMockTokenizerFor(&fake);
+    defer tok.deinit();
+    var srv = try qs.HttpServer.bind(gpa, io, &host, &tok, .{ .host = "127.0.0.1", .port = 0, .diag_sink = &g_quiet_sink });
+    const addr = std.Io.net.IpAddress{ .ip4 = .loopback(srv.boundPort()) };
+    const srv_thread = try std.Thread.spawn(.{}, qs.HttpServer.serve, .{&srv});
+    defer {
+        srv.stop();
+        srv_thread.join();
+        srv.deinit();
+    }
+
+    const body = "{\"model\":\"old-client-model\",\"prompt\":\"hello\",\"max_tokens\":3,\"stream\":true}";
+    for ([_][]const u8{ "", "Connection: keep-alive\r\n" }) |header| {
+        const conn = try addr.connect(io, .{ .mode = .stream });
+        defer conn.close(io);
+        var wbuf: [512]u8 = undefined;
+        var sw = conn.writer(io, &wbuf);
+        try sw.interface.print("POST /v1/completions HTTP/1.0\r\n{s}Content-Length: {d}\r\n\r\n{s}", .{ header, body.len, body });
+        try sw.interface.flush();
+
+        const raw = try readWithPollTimeout(gpa, conn.socket.handle, 5_000);
+        defer gpa.free(raw);
+        // Without a length or chunks, only the close tells the client that the answer is complete.
+        var pfd = [_]std.posix.pollfd{.{ .fd = conn.socket.handle, .events = std.posix.POLL.IN, .revents = 0 }};
+        try std.testing.expectEqual(@as(usize, 1), try std.posix.poll(&pfd, 0));
+
+        const head_end = std.mem.indexOf(u8, raw, "\r\n\r\n") orelse return error.TestUnexpectedResult;
+        try std.testing.expect(!containsIgnoreCase(raw[0..head_end], "transfer-encoding"));
+        var events = std.mem.splitSequence(u8, raw[head_end + 4 ..], "\n\n");
+        var last: []const u8 = "";
+        while (events.next()) |event| {
+            if (event.len == 0) continue;
+            try std.testing.expect(std.mem.startsWith(u8, event, "data: "));
+            last = event;
+        }
+        try std.testing.expectEqualStrings("data: [DONE]", last);
+    }
+}
+
 test "http (#1618 point 3): rapid bind/serve/stop cycles never race listener close with accept" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
