@@ -666,9 +666,20 @@ class PackageArguments(unittest.TestCase):
                 self.assert_installed("libs", "quickserve", "built", "out.txt")
                 self.call("install", "--frozen")
 
+    def test_add_says_that_the_package_is_declared(self):
+        before = self.pin_quickserve()
+        r = self.call("add", "qsrv", "--no-install")
+        self.assertIn("'quickserve' is already declared as path:../local-serve", r.stderr)
+        self.assertIn("qpk remove quickserve", r.stderr)
+        self.assertEqual(self.manifest.read_bytes(), before)
+        # A flag that would change the entry is refused, not ignored.
+        self.call("add", "qsrv", "--version", "^2.0.0", reject=True)
+        self.assertEqual(self.manifest.read_bytes(), before)
+
     def test_short_name_reaches_declared_package(self):
         before = self.pin_quickserve()
-        for command in (("lock",), ("approve", "--update"), ("update",), ("why",), ("path",), ("inspect",)):
+        for command in (("lock",), ("approve", "--update"), ("update",), ("why",), ("path",), ("inspect",),
+                        ("patch", "list")):
             for name in ("quickserve", "qsrv"):
                 with self.subTest(command=command, name=name):
                     self.call(*command, name)

@@ -15419,4 +15419,5 @@ test "quickpack.security: runParanoidScanWithWaivers pins text findings only, ne
 
 test {
     _ = short_names_scan;
+    _ = @import("package_arg.zig");
 }
