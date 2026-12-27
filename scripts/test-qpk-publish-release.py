@@ -1000,6 +1000,21 @@ def main():
             ], cwd=repo_dir, env=base_env, check=False)
             assert r_no_relpem.returncode != 0 and "--asset release.pem" in r_no_relpem.stderr, r_no_relpem.stderr
 
+            # The qpk archive gets the same scan as every other archive.
+            extra_tar = os.path.join(t12_stage, "extra", os.path.basename(bin_tar))
+            os.makedirs(os.path.dirname(extra_tar))
+            with tarfile.open(extra_tar, "w:gz") as tf:
+                tf.add(qpk, arcname="qpk")
+                tf.add(quickdevice_bin, arcname="quickdevice")
+                tf.add(quickdevice_bin, arcname="lib/helper")
+            for tar, ok in ((bin_tar, True), (extra_tar, False)):
+                r_aux = run_cmd([
+                    qpk, "publish", "--check", "--remote", "gh_origin", "--package", "pkg-qpk",
+                    "--sign-key", sign_priv, "--asset", tar, "--asset", rel_pem,
+                ], cwd=repo_dir, env=base_env, check=False)
+                assert (r_aux.returncode == 0) == ok, r_aux.stderr
+                assert ok or ("security scan blocked" in r_aux.stderr and "lib/helper" in r_aux.stderr), r_aux.stderr
+
             gh_log_before = len(open(gh_log, encoding="utf-8").readlines())
             orig_t12_slug = state.repo_slug
             state.repo_slug = "quicksilver-ai/quicksilver"
