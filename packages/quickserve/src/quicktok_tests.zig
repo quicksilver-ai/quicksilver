@@ -723,7 +723,7 @@ const ThinkEngineState = struct {
     /// Wait before each batch. The tokens then come from a thread of their own, after `submit` returned.
     batch_delay_ms: u32 = 0,
     emitter: ?std.Thread = null,
-    /// The server answered a token batch with `.stop`. `cancelled` does not show this: every request ends with a cancel.
+    /// The cancel came before the last batch. `cancelled` alone does not show this: every request ends with a cancel.
     stopped: std.atomic.Value(bool) = .init(false),
 
     fn deinit(self: *ThinkEngineState) void {
@@ -780,10 +780,12 @@ fn thinkSubmit(e: *anyopaque, id: u64, req: *const qe.Request, sink: qe.Sink) ca
     const prompt_len: u32 = @intCast(prompt.len);
     const want_lp = req.logprobs > 0;
     if (st.batch_delay_ms == 0) {
+        st.cancelled.store(false, .release);
         thinkEmit(st, id, sink, prompt_len, want_lp);
         return qe.Verdict.ok;
     }
     if (st.emitter) |t| t.join();
+    st.cancelled.store(false, .release);
     st.emitter = std.Thread.spawn(.{}, thinkEmit, .{ st, id, sink, prompt_len, want_lp }) catch {
         st.emitter = null;
         return qe.Verdict.refuse(.failed, "no thread");
@@ -806,10 +808,11 @@ fn thinkEmit(st: *ThinkEngineState, id: u64, sink: qe.Sink, prompt_len: u32, wan
                 }
                 ev.setLogprobs(lp_buf[0..batch.len]);
             }
-            if (sink.event(sink.ctx, id, &ev) == .stop) {
+            if (st.cancelled.load(.acquire)) {
                 st.stopped.store(true, .release);
                 break;
             }
+            if (sink.event(sink.ctx, id, &ev) == .stop) break;
         }
     }
     var fin: qe.Event = .{ .kind = .finished, .reason = st.finish_reason, .prompt_tokens = prompt_len };

@@ -19,6 +19,9 @@ const createQueueHc = fake_backend.createQueueHc;
 const sharedFakeFacts = fake_backend.sharedFakeFacts;
 const StepKvTestEnv = fake_backend.StepKvTestEnv;
 
+/// For the pools with one layer, two heads of 16 values and pages of 4 tokens.
+const ONE_LAYER_PAGE_BYTES: u64 = quickllm.kv_pool.KvPool.bytesPerPage(.{ .num_layers = 1, .num_kv_heads = 2, .head_dim = 16 }, 4) catch unreachable;
+
 // ── Test 16: llm.Step checked Busy refusal (no silent mark leak) ─────────────
 
 test "residency #528: llm.Step.begin and Step.finish refuse Busy without leaking arena mark" {
@@ -1204,7 +1207,7 @@ test "#225 Lane A (D01): DoubleBufferedScheduler.submitAsync(*Step) completes KV
         .max_slots = 4,
         .num_pages = 8,
         .page_size = 4,
-        .bytes_per_page = 1024,
+        .bytes_per_page = ONE_LAYER_PAGE_BYTES,
         .state_kinds = .attention_only,
         .enforce_owner_thread = true,
     });
@@ -1345,7 +1348,7 @@ test "#225 Lane B (R01/R02/R04): Step.beginCapture, KvPool.replay padding/CoW/re
         .max_slots = 4,
         .num_pages = 8,
         .page_size = 4,
-        .bytes_per_page = 1024,
+        .bytes_per_page = ONE_LAYER_PAGE_BYTES,
         .state_kinds = .attention_only,
         .enforce_owner_thread = true,
     });
@@ -1362,7 +1365,7 @@ test "#225 Lane B (R01/R02/R04): Step.beginCapture, KvPool.replay padding/CoW/re
         .max_slots = 2,
         .num_pages = 4,
         .page_size = 4,
-        .bytes_per_page = 1024,
+        .bytes_per_page = ONE_LAYER_PAGE_BYTES,
         .state_kinds = .attention_only,
         .enforce_owner_thread = true,
     });

@@ -14,5 +14,7 @@
         .fsopen = .{ .path = "../fsopen" },
         .qslifecycle = .{ .path = "../qslifecycle" },
         .qsyaml = .{ .path = "../qsyaml" },
+        .quickplan = .{ .path = "../quickplan" },
+        .quickcache = .{ .path = "../quickcache" },
     },
 }

@@ -335,21 +335,15 @@ test "quickweights: BufferPlan exactBytes, allocAll, typedSlot, and dryRunVerify
     try std.testing.expectEqual(@as(usize, 3), i_norm);
     try std.testing.expectEqual(@as(u64, 0), try plan.slots[i_off].elemBytes());
 
-    // Overflowing max_slots and invalid shapes/alignments fail closed.
+    // Overflowing max_slots and invalid shapes fail closed.
     try std.testing.expectError(qw.Error.BufferPlanOverflow, plan.add("extra", &.{4}, .float32, true));
     var bad_plan: qw.BufferPlan(2) = .{};
     try std.testing.expectError(qw.Error.InvalidShape, bad_plan.add("zero_dim", &.{ 4, 0 }, .float32, true));
     try std.testing.expectError(qw.Error.InvalidShape, bad_plan.add("empty_dims", &.{}, .float32, true));
-    try std.testing.expectError(qw.Error.InvalidAlignment, plan.exactBytes(0));
-    try std.testing.expectError(qw.Error.InvalidAlignment, plan.exactBytes(300));
 
-    // exactBytes(ARENA_ALIGN) must match actual bump-allocation upper bound!
-    const exact_256 = try plan.exactBytes(qs.arena.ARENA_ALIGN);
-    const expected_256: u64 = 256 + 256 + 256; // tiny (16->256), wt (256->256), norm (64->256)
-    try std.testing.expectEqual(expected_256, exact_256);
-
-    const exact_4096 = try plan.exactBytes(4096);
-    try std.testing.expectEqual(@as(u64, 4096 * 3), exact_4096);
+    // exactBytes ends at the same byte as the arena.
+    const expected: u64 = 256 + 256 + 64; // tiny at 0, wt at 256, norm at 512
+    try std.testing.expectEqual(expected, try plan.exactBytes());
 
     // Undersized arena fails closed in dryRunVerify.
     var small_buf: [512]u8 = @splat(0);
@@ -357,10 +351,10 @@ test "quickweights: BufferPlan exactBytes, allocAll, typedSlot, and dryRunVerify
     try std.testing.expectError(qs.Error.ArenaOutOfMemory, plan.dryRunVerify(&small_arena));
 
     // Exact-sized arena passes dryRunVerify and allocAll with zero drift!
-    var ok_buf: [expected_256]u8 = @splat(0);
+    var ok_buf: [expected]u8 = @splat(0);
     var arena = MockArena.init(&ok_buf);
     const dry_used = try plan.dryRunVerify(&arena);
-    try std.testing.expect(dry_used <= exact_256);
+    try std.testing.expectEqual(expected, dry_used);
     try std.testing.expectEqual(@as(usize, 0), arena.offset);
 
     var out_slots: [4]?qs.Tensor = @splat(null);

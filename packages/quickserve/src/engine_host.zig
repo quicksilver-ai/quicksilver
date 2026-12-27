@@ -14,6 +14,7 @@
 const std = @import("std");
 const pb = @import("plugin_boundary");
 const qe = @import("quickengine");
+const quickplan = qe.quickplan;
 const diag = @import("diag.zig");
 
 const Allocator = std.mem.Allocator;
@@ -529,22 +530,10 @@ pub const EngineHost = struct {
         var verdict: qe.Verdict = .{};
 
         // Preflight check BEFORE calling `table.open` (#1028).
-        if (cfg.memory_budget > 0) {
+        if (quickplan.budgetFromOpen(cfg.memory_budget)) |budget| {
             var est_bytes: u64 = 0;
             const lbv = qe.Verdict.accept(table.load_bytes.?(&open_args, &est_bytes));
-            if (lbv.isOk() and est_bytes > cfg.memory_budget) {
-                host_state.opening.store(false, .release);
-                if (out_verdict) |ov| {
-                    var msg_buf: [256]u8 = undefined;
-                    const msg = std.fmt.bufPrint(
-                        &msg_buf,
-                        "model load_bytes ({d} bytes) exceeds memory_budget ({d} bytes)",
-                        .{ est_bytes, cfg.memory_budget },
-                    ) catch "model load_bytes exceeds memory_budget";
-                    ov.* = qe.Verdict.named(.failed, msg);
-                }
-                return error.EngineOpenFailed;
-            }
+            if (lbv.isOk()) try refuseOverBudget(est_bytes, budget, host_state, out_verdict);
         }
 
         const handle = table.open.?(&open_args, &raw_info, &verdict) orelse {
@@ -606,6 +595,15 @@ pub const EngineHost = struct {
         };
     }
 
+    /// Refuses the open before anything is loaded if the engine needs more memory than the budget.
+    fn refuseOverBudget(bytes: u64, budget: u64, host_state: *HostCallbackState, out_verdict: ?*qe.Verdict) OpenError!void {
+        var msg: quickplan.MessageBuffer = undefined;
+        const why = quickplan.overBudget(.before_open, bytes, budget, &msg) orelse return;
+        host_state.opening.store(false, .release);
+        if (out_verdict) |ov| ov.* = qe.Verdict.named(.failed, why);
+        return error.EngineOpenFailed;
+    }
+
     fn openValidatedV1Compat(
         allocator: Allocator,
         v1_tbl: qe.v1.Engine,
@@ -635,22 +633,10 @@ pub const EngineHost = struct {
 
         const v1_open = V1CompatAdapter.toV1Open(cfg, &host_state.v1_host_cb);
 
-        if (cfg.memory_budget > 0) {
+        if (quickplan.budgetFromOpen(cfg.memory_budget)) |budget| {
             var est_bytes: u64 = 0;
             const lbv = V1CompatAdapter.copyVerdict(v1_tbl.load_bytes.?(&v1_open, &est_bytes));
-            if (lbv.isOk() and est_bytes > cfg.memory_budget) {
-                host_state.opening.store(false, .release);
-                if (out_verdict) |ov| {
-                    var msg_buf: [256]u8 = undefined;
-                    const msg = std.fmt.bufPrint(
-                        &msg_buf,
-                        "model load_bytes ({d} bytes) exceeds memory_budget ({d} bytes)",
-                        .{ est_bytes, cfg.memory_budget },
-                    ) catch "model load_bytes exceeds memory_budget";
-                    ov.* = qe.Verdict.named(.failed, msg);
-                }
-                return error.EngineOpenFailed;
-            }
+            if (lbv.isOk()) try refuseOverBudget(est_bytes, budget, host_state, out_verdict);
         }
 
         var raw_v1_info: qe.v1.Info = .{};

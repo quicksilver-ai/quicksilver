@@ -15,6 +15,7 @@ const lock_reader = @import("lock_reader.zig");
 const manifest = @import("manifest.zig");
 const fetcher = @import("fetcher.zig");
 const home_env_mod = @import("home_env.zig");
+const receipt_mod = @import("receipt.zig");
 const store = @import("store.zig");
 const dep_manifest = @import("dep_manifest.zig");
 const resolution = @import("resolution.zig");
@@ -407,6 +408,12 @@ fn runScriptImpl(
                         return error.IoFailed;
                     },
                 }
+            }
+            // This looks only for the receipts. `qpk verify` checks the files.
+            if (dep_store_opt) |s| {
+                var rec = try receipt_mod.Receipt.readOptionalFromStoreFd(allocator, s.fd);
+                defer rec.deinit();
+                if (fetcher.printNotBuilt("qpk run", fm.section.entries.items, &rec) > 0) return error.NotBuilt;
             }
         }
     }

@@ -2094,7 +2094,7 @@ test "#1028 (follow-up): process external budget narrows Context before load and
         var ok_buf = try ctx.allocBuffer(3 * PG);
         defer ok_buf.deinit();
         try std.testing.expectEqual(allocs_before + 1, spy.alloc_calls);
-        try std.testing.expectEqual(@as(u64, 13 * PG), ctx.postWeightMemoryBudget(0));
+        try std.testing.expectEqual(@as(u64, 13 * PG), ctx.holdContext().allocHeadroom());
     }
 
     // 2. Later #2: WrapCache enclosing span transfers retired sub-span leases (zero double-count

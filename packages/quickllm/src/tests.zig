@@ -1439,7 +1439,7 @@ test "native llm: Step.linear comptime KGDAG resolution, metal_units ABI slots, 
             .head_dim = 16,
         }));
         try std.testing.expectEqual(@as(usize, 0), Mock.buf_allocs);
-        try led_cuda.checkBindPool(mctx_cuda.ctx.queueId());
+        try led_cuda.checkBindPool(mctx_cuda.ctx.queueId(), led_cuda.config().bytes_per_page);
         try led_cuda.close();
 
         var arena_cuda = try mctx_cuda.ctx.createArena(65536);
