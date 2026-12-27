@@ -873,6 +873,18 @@ fn runInstallWithGen(
     }
     if (request) |*r| r.name = package_arg.declaredName(m, r.name);
     var needs_zig_preflight = false;
+    const fb_bin_dir = try home_env_mod.commandBinDirOptional(allocator, ctx.cli_env.homeEnv());
+    defer if (fb_bin_dir) |b| allocator.free(b);
+    const gh_api_off = if (ctx.cli_env.cfg.get(.qpk_github_api_url)) |u| std.mem.eql(u8, u, "off") else false;
+    const eager_github_zig = opts.from_source or gh_api_off;
+    // The kind of a new package comes from a download, so a missing Zig is reported before it.
+    if (eager_github_zig and mode == .install and request == null and !no_build) {
+        for (inline_specs.items) |spec| {
+            if (!spec.requiresZig()) continue;
+            _ = try zig_preflight.ensurePinnedZig(allocator, io, ctx.cli_env.toolEnv(), fb_bin_dir);
+            break;
+        }
+    }
 
     // Resolve inline specs in memory and write `quickpack.yaml` only after commit.
     var inline_proposed: ?[]u8 = null;
@@ -1015,11 +1027,7 @@ fn runInstallWithGen(
     var augmented_build_path: ?[]u8 = null;
     defer if (augmented_build_path) |p| allocator.free(p);
     var effective_tool_env = ctx.cli_env.toolEnv();
-    const fb_bin_dir = try home_env_mod.commandBinDirOptional(allocator, ctx.cli_env.homeEnv());
-    defer if (fb_bin_dir) |b| allocator.free(b);
     if (effective_run_builds and resolved_weight == null) {
-        const gh_api_off = if (ctx.cli_env.cfg.get(.qpk_github_api_url)) |u| std.mem.eql(u8, u, "off") else false;
-        const eager_github_zig = opts.from_source or gh_api_off;
         if (needs_zig_preflight and !eager_github_zig) {
             // Short-name `github:` installs may resolve to a ready-built archive that needs no Zig;
             // `fetcher.zig` runs `ensurePinnedZig` immediately before building if it falls back to source (#1641).
