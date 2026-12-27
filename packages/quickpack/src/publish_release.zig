@@ -2289,6 +2289,45 @@ pub fn validatePublishExtraAssets(
     );
 }
 
+/// Validates that `--sign-key` is readable and permitted for the target repository.
+///
+/// Third-party publishers must sign releases with an OpenSSH key (`ssh-keygen -t ed25519`)
+/// so `qpk publish` attaches `release.pub` and consumers verify `SHA256SUMS.sig` via
+/// `ssh-keygen -Y verify` (#1550, #1867). OpenSSL PEM keys are reserved for official
+/// `quicksilver-ai/*` releases and require `--asset release.pem`.
+pub fn validatePublishSigningKeyForRepo(
+    a: Allocator,
+    key_path: []const u8,
+    repo_slug_opt: ?[]const u8,
+    has_release_pem: bool,
+) Error!trust.SigningKeyFormat {
+    const key_fmt = trust.detectSigningKeyFormat(a, key_path) catch |err| switch (err) {
+        trust.Error.OutOfMemory => return error.OutOfMemory,
+        else => {
+            std.debug.print("qpk publish: cannot read or recognize signing key '{s}' ({s})\n", .{ key_path, @errorName(err) });
+            return error.CommandFailed;
+        },
+    };
+    if (key_fmt == .openssl_pem) {
+        const is_official = if (repo_slug_opt) |slug| trust.isOfficialRepoSlug(slug) else false;
+        if (!is_official) {
+            std.debug.print(
+                "qpk publish: OpenSSL PEM signing key '{s}' is only supported for official quicksilver-ai/* releases; third-party publishers must sign with an OpenSSH key (generate one with `ssh-keygen -t ed25519`)\n",
+                .{key_path},
+            );
+            return error.CommandFailed;
+        }
+        if (!has_release_pem) {
+            std.debug.print(
+                "qpk publish: OpenSSL PEM signing key '{s}' requires `--asset release.pem` so the signature can be verified\n",
+                .{key_path},
+            );
+            return error.InvalidAsset;
+        }
+    }
+    return key_fmt;
+}
+
 /// Runs Steps 2-5 for ONE package independently: builds archives + metadata + checksums,
 /// checks remote tag/release state, creates & pushes signed annotated tag, creates/resumes
 /// draft release, uploads assets, re-downloads & verifies every digest, and flips public.
@@ -2441,13 +2480,14 @@ pub fn publishPackageRelease(
     var ssh_pub_info_opt: ?trust.SshPublicKeyInfo = null;
     defer if (ssh_pub_info_opt) |*info| info.deinit(a);
     if (opts.sign_key) |key_path| {
-        const key_fmt = trust.detectSigningKeyFormat(a, key_path) catch |err| switch (err) {
-            trust.Error.OutOfMemory => return error.OutOfMemory,
-            else => {
-                std.debug.print("qpk publish: cannot read or recognize signing key '{s}' ({s})\n", .{ key_path, @errorName(err) });
-                return error.CommandFailed;
-            },
-        };
+        var has_release_pem = false;
+        for (assets.items) |prev| {
+            if (std.mem.eql(u8, prev.name, "release.pem")) {
+                has_release_pem = true;
+                break;
+            }
+        }
+        const key_fmt = try validatePublishSigningKeyForRepo(a, key_path, remote_repo_slug, has_release_pem);
         sign_fmt_opt = key_fmt;
         if (key_fmt == .ssh) {
             for (assets.items) |prev| {
@@ -3597,4 +3637,50 @@ test "extractAndVerifySourceArchiveAgainstOdb (#1808): accepts injected root not
         error.InvalidAsset,
         extractAndVerifySourceArchiveAgainstOdb(a, io, rew_tar, "source archive", u_rew, stage_abs, pkg_abs, repo_abs, ".", .{}, .{}, null),
     );
+}
+
+test "error-path: validatePublishSigningKeyForRepo" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "id_ed25519", .data = "-----BEGIN OPENSSH PRIVATE KEY-----\nAAAA\n-----END OPENSSH PRIVATE KEY-----\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "release.pem", .data = "-----BEGIN PRIVATE KEY-----\nMIIB\n-----END PRIVATE KEY-----\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "garbage.key", .data = "not-a-key\n" });
+
+    const tmp_abs = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(tmp_abs);
+    const ssh_path = try std.fmt.allocPrint(a, "{s}/id_ed25519", .{tmp_abs});
+    defer a.free(ssh_path);
+    const pem_path = try std.fmt.allocPrint(a, "{s}/release.pem", .{tmp_abs});
+    defer a.free(pem_path);
+    const bad_path = try std.fmt.allocPrint(a, "{s}/garbage.key", .{tmp_abs});
+    defer a.free(bad_path);
+
+    // OpenSSH keys are accepted for both third-party and official repos (and unknown/local remotes).
+    try std.testing.expectEqual(trust.SigningKeyFormat.ssh, try validatePublishSigningKeyForRepo(a, ssh_path, "demo/monorepo", false));
+    try std.testing.expectEqual(trust.SigningKeyFormat.ssh, try validatePublishSigningKeyForRepo(a, ssh_path, null, false));
+    try std.testing.expectEqual(trust.SigningKeyFormat.ssh, try validatePublishSigningKeyForRepo(a, ssh_path, "quicksilver-ai/quicksilver", false));
+
+    // OpenSSL PEM keys are refused outside quicksilver-ai/* (even if release.pem is attached).
+    try std.testing.expectError(error.CommandFailed, validatePublishSigningKeyForRepo(a, pem_path, "demo/monorepo", false));
+    try std.testing.expectError(error.CommandFailed, validatePublishSigningKeyForRepo(a, pem_path, "demo/monorepo", true));
+    try std.testing.expectError(error.CommandFailed, validatePublishSigningKeyForRepo(a, pem_path, null, true));
+
+    // Official quicksilver-ai/* OpenSSL PEM requires --asset release.pem.
+    try std.testing.expectError(error.InvalidAsset, validatePublishSigningKeyForRepo(a, pem_path, "quicksilver-ai/quicksilver", false));
+    try std.testing.expectEqual(trust.SigningKeyFormat.openssl_pem, try validatePublishSigningKeyForRepo(a, pem_path, "quicksilver-ai/quicksilver", true));
+    try std.testing.expectEqual(trust.SigningKeyFormat.openssl_pem, try validatePublishSigningKeyForRepo(a, pem_path, "QUICKSILVER-AI/qwen4", true));
+
+    // Unrecognized key fails closed.
+    try std.testing.expectError(error.CommandFailed, validatePublishSigningKeyForRepo(a, bad_path, "demo/monorepo", false));
+
+    // OOM gate (EP-1).
+    const runs = try qsgate.run(struct {
+        fn call(alloc: Allocator, path: []const u8) !void {
+            _ = try validatePublishSigningKeyForRepo(alloc, path, "quicksilver-ai/quicksilver", true);
+        }
+    }.call, .{pem_path});
+    try std.testing.expect(runs >= 1);
 }

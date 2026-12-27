@@ -208,6 +208,11 @@ pub fn parseJsonObject(arena: Allocator, body: []const u8) ParseRootResult {
             .message = "JSON request body exceeds maximum nesting depth (128)",
             .err_type = "invalid_request_error",
         } },
+        error.OutOfMemory => return .{ .err = .{
+            .status = .internal_server_error,
+            .message = "out of memory parsing request",
+            .err_type = "server_error",
+        } },
         else => return .{ .err = .{
             .status = .bad_request,
             .message = "malformed JSON request body",
@@ -788,10 +793,14 @@ pub const ResolveMaxTokensResult = union(enum) {
     err: ErrorResponse,
 };
 
+/// The field in which the client sent its token limit.
+pub const MaxTokensField = enum { max_tokens, max_completion_tokens };
+
 pub fn resolveMaxTokens(
     ctx_win: u32,
     prompt_len: u32,
     requested: ?u32,
+    field: MaxTokensField,
     prompt_param: []const u8,
 ) ResolveMaxTokensResult {
     if (ctx_win > 0) {
@@ -809,9 +818,11 @@ pub fn resolveMaxTokens(
             if (mt > remaining) {
                 return .{ .err = .{
                     .status = .bad_request,
-                    .message = "prompt_tokens + max_tokens exceeds model context window",
+                    .message = switch (field) {
+                        inline else => |f| "prompt_tokens + " ++ @tagName(f) ++ " exceeds model context window",
+                    },
                     .err_type = "invalid_request_error",
-                    .param = "max_tokens",
+                    .param = @tagName(field),
                     .code = "context_length_exceeded",
                 } };
             }
@@ -823,9 +834,11 @@ pub fn resolveMaxTokens(
     if (mt > MAX_UNBOUNDED_TOKENS) {
         return .{ .err = .{
             .status = .bad_request,
-            .message = "'max_tokens' exceeds server maximum when context window is unreported",
+            .message = switch (field) {
+                inline else => |f| "'" ++ @tagName(f) ++ "' exceeds server maximum when context window is unreported",
+            },
             .err_type = "invalid_request_error",
-            .param = "max_tokens",
+            .param = @tagName(field),
             .code = "context_length_exceeded",
         } };
     }
@@ -943,7 +956,7 @@ pub fn parseCompletionRequest(
             } };
             if (bo != 1) return .{ .err = .{
                 .status = .bad_request,
-                .message = "best_of > 1 is not supported in v1",
+                .message = if (bo == 0) "'best_of' must be an integer equal to 1" else "best_of > 1 is not supported in v1",
                 .err_type = "invalid_request_error",
                 .param = "best_of",
             } };
@@ -1350,12 +1363,45 @@ pub const CollectedGeneration = struct {
     completion_tokens: u32,
     finish_reason: []const u8,
     finish_details: ?[]const u8 = null,
+    stopped_by_seq: bool = false,
 };
 
 pub const CollectResult = union(enum) {
     ok: CollectedGeneration,
     err: ErrorResponse,
     disconnected,
+};
+
+/// The logprob entries of tokens whose text a stop sequence can still remove (#1880). An entry leaves with the first
+/// byte of its text. If a stop removes the text, the entry is dropped.
+const HeldLogprobs = struct {
+    const Entry = struct {
+        snap: stream_bridge.LogprobSnapshot,
+        /// Where the text of the token starts.
+        offset: usize,
+    };
+
+    entries: std.ArrayList(Entry) = .empty,
+    released: usize = 0,
+
+    /// `offset` counts the text sent so far and the text still held.
+    fn push(self: *HeldLogprobs, arena: Allocator, snap: stream_bridge.LogprobSnapshot, offset: usize) Allocator.Error!void {
+        if (self.released == self.entries.items.len) {
+            self.entries.clearRetainingCapacity();
+            self.released = 0;
+        }
+        try self.entries.append(arena, .{ .snap = snap, .offset = offset });
+    }
+
+    /// The entries that leave now, valid until the next `push`. `sent` is the length of the text including this step.
+    /// With `removable`, only tokens leave of which text was sent.
+    fn release(self: *HeldLogprobs, sent: usize, removable: bool) []const Entry {
+        const waiting = self.entries.items[self.released..];
+        var n: usize = 0;
+        while (n < waiting.len and (!removable or waiting[n].offset < sent)) n += 1;
+        self.released += n;
+        return waiting[0..n];
+    }
 };
 
 /// Single-owner non-streaming drain loop: decodes tokens via `reasoning_mod.ChatReasoningSplitter`
@@ -1410,6 +1456,7 @@ pub fn collectNonStreamingWithPassthrough(
 
     var lp_snaps: std.ArrayList(stream_bridge.LogprobSnapshot) = .empty;
     var lp_offsets: std.ArrayList(usize) = .empty;
+    var held: HeldLogprobs = .{};
     var completion_tokens: u32 = 0;
     var stopped_by_seq = false;
     var decode_failed = false;
@@ -1421,8 +1468,7 @@ pub fn collectNonStreamingWithPassthrough(
                 gen.recordToken();
                 completion_tokens += 1;
                 if (tok_ev.logprob) |lp| {
-                    lp_offsets.append(arena, out_text.items.len) catch return .{ .err = oom_err };
-                    lp_snaps.append(arena, lp) catch return .{ .err = oom_err };
+                    held.push(arena, lp, out_text.items.len + splitter.heldContentLen()) catch return .{ .err = oom_err };
                 }
                 const delta = splitter.stepToken(tok_ev.ev.token_id) catch |err| switch (err) {
                     error.OutOfMemory => return .{ .err = oom_err },
@@ -1437,6 +1483,10 @@ pub fn collectNonStreamingWithPassthrough(
                 }
                 if (delta.content.len > 0) {
                     out_text.appendSlice(arena, delta.content) catch return .{ .err = oom_err };
+                }
+                for (held.release(out_text.items.len, delta.stop_matched or splitter.stopCanRemoveText())) |e| {
+                    lp_snaps.append(arena, e.snap) catch return .{ .err = oom_err };
+                    lp_offsets.append(arena, e.offset) catch return .{ .err = oom_err };
                 }
                 if (delta.stop_matched) {
                     stopped_by_seq = true;
@@ -1500,6 +1550,10 @@ pub fn collectNonStreamingWithPassthrough(
         if (tail.content.len > 0) {
             out_text.appendSlice(arena, tail.content) catch return .{ .err = oom_err };
         }
+        for (held.release(out_text.items.len, tail.stop_matched)) |e| {
+            lp_snaps.append(arena, e.snap) catch return .{ .err = oom_err };
+            lp_offsets.append(arena, e.offset) catch return .{ .err = oom_err };
+        }
         if (tail.stop_matched) stopped_by_seq = true;
     }
 
@@ -1519,6 +1573,7 @@ pub fn collectNonStreamingWithPassthrough(
         .completion_tokens = completion_tokens,
         .finish_reason = fr,
         .finish_details = fd,
+        .stopped_by_seq = stopped_by_seq,
     } };
 }
 
@@ -1528,25 +1583,273 @@ pub const StreamSummary = struct {
     emitted_bytes: usize,
     finish_reason: []const u8,
     finish_details: ?[]const u8 = null,
+    stopped_by_seq: bool = false,
 };
 
-/// Close a streamed SSE response after emitting its final `finish_reason: "error"` chunk,
-/// matching the README stream-failure contract: no usage chunk, no `data: [DONE]`, clean
-/// chunked terminator, and `keep_alive = false` so the connection closes.
-pub fn endFailedSseStream(
+pub const SseKind = enum {
+    completions,
+    chat,
+};
+
+pub const EmitError = error{
+    OutOfMemory,
+    WriteFailed,
+};
+
+pub const StreamEnd = union(enum) {
+    completed: struct {
+        finish_reason: []const u8,
+        diag_kind: diag.FinishKind,
+        terminal: stream_bridge.TerminalState,
+        prompt_tokens: u32,
+        completion_tokens: u32,
+    },
+    failed: struct {
+        diag_kind: diag.FinishKind,
+        terminal: ?stream_bridge.TerminalState = null,
+    },
+    disconnected: ?stream_bridge.TerminalState,
+};
+
+pub const DrainOutcome = union(enum) {
+    ok: struct {
+        summary: StreamSummary,
+        diag_kind: diag.FinishKind,
+        terminal: stream_bridge.TerminalState,
+    },
+    server_error: stream_bridge.TerminalState,
+    disconnected: stream_bridge.TerminalState,
+};
+
+/// Single owner for the full lifecycle of one HTTP SSE stream across both
+/// `/v1/completions` and `/v1/chat/completions` (#1826):
+/// - Owns one reusable `frame_buf` + per-event `scratch` arena so long streams use O(1) memory
+///   and every SSE event is formatted completely before its first byte reaches `bw` (no half-written
+///   JSON lines on OOM).
+/// - Owns every stream end (normal completion, failure, or client disconnect) via `finish()`,
+///   running at most once, and is the sole writer of `gen.finish` on the SSE path.
+/// - `deinit()` fails closed (`finish(.{ .failed = .{ .diag_kind = .failed } })`) if a caller
+///   returns early without calling `finish()`, and uses zero heap allocation on the error path.
+/// - Strictly single-threaded (handler thread only; `writeEvent()` also serves as the seam for
+///   future handler-thread keep-alive comments).
+pub const SseStream = struct {
     req: *std.http.Server.Request,
-    bw: *std.http.BodyWriter,
     gen: *ActiveGeneration,
-) void {
-    req.head.keep_alive = false;
-    bw.end() catch {
-        gen.finish = .disconnected;
+    bw: std.http.BodyWriter,
+    frame_buf: std.Io.Writer.Allocating,
+    scratch: std.heap.ArenaAllocator,
+    kind: SseKind,
+    id: []const u8,
+    created: i64,
+    model: []const u8,
+    include_usage: bool,
+    ended: bool = false,
+
+    pub const FrameCtx = struct {
+        writer: *std.Io.Writer,
+        scratch: Allocator,
     };
-}
+
+    pub fn begin(
+        req: *std.http.Server.Request,
+        gen: *ActiveGeneration,
+        frame_alloc: Allocator,
+        stream_buf: []u8,
+        kind: SseKind,
+        id: []const u8,
+        created: i64,
+        model: []const u8,
+        include_usage: bool,
+    ) ?SseStream {
+        const bw = req.respondStreaming(stream_buf, .{
+            .respond_options = .{
+                .status = .ok,
+                .extra_headers = &.{
+                    .{ .name = "content-type", .value = "text/event-stream; charset=utf-8" },
+                    .{ .name = "cache-control", .value = "no-cache" },
+                    .{ .name = "x-accel-buffering", .value = "no" },
+                },
+            },
+        }) catch {
+            req.head.keep_alive = false;
+            gen.finish = .disconnected;
+            return null;
+        };
+        return .{
+            .req = req,
+            .gen = gen,
+            .bw = bw,
+            .frame_buf = .init(frame_alloc),
+            .scratch = .init(frame_alloc),
+            .kind = kind,
+            .id = id,
+            .created = created,
+            .model = model,
+            .include_usage = include_usage,
+        };
+    }
+
+    pub fn beginFrame(self: *SseStream) FrameCtx {
+        self.frame_buf.clearRetainingCapacity();
+        _ = self.scratch.reset(.retain_capacity);
+        return .{
+            .writer = &self.frame_buf.writer,
+            .scratch = self.scratch.allocator(),
+        };
+    }
+
+    pub fn abortFrame(self: *SseStream) void {
+        self.frame_buf.clearRetainingCapacity();
+        _ = self.scratch.reset(.retain_capacity);
+    }
+
+    /// Write one complete pre-formatted SSE frame (e.g. `data: {...}\n\n` or a comment line)
+    /// to the underlying `BodyWriter` and flush once.
+    pub fn writeEvent(self: *SseStream, frame: []const u8) error{WriteFailed}!void {
+        self.bw.writer.writeAll(frame) catch return error.WriteFailed;
+        self.bw.writer.flush() catch return error.WriteFailed;
+        self.bw.flush() catch return error.WriteFailed;
+    }
+
+    /// Flush the completed event currently buffered in `frame_buf` and reset both reusable buffers.
+    pub fn flushFrame(self: *SseStream) error{WriteFailed}!void {
+        defer self.abortFrame();
+        try self.writeEvent(self.frame_buf.written());
+    }
+
+    /// Terminate the SSE stream exactly once according to `end` and record `gen.finish`.
+    pub fn finish(self: *SseStream, end: StreamEnd) void {
+        if (self.ended) return;
+        self.ended = true;
+        switch (end) {
+            .completed => |c| {
+                self.gen.setFinish(c.diag_kind, c.terminal);
+                writeTerminalChunkDirect(&self.bw, self.kind, self.id, self.created, self.model, c.finish_reason) catch {
+                    self.req.head.keep_alive = false;
+                    self.gen.setFinish(.disconnected, c.terminal);
+                    return;
+                };
+                if (self.include_usage) {
+                    writeUsageChunkDirect(&self.bw, self.kind, self.id, self.created, self.model, c.prompt_tokens, c.completion_tokens) catch {
+                        self.req.head.keep_alive = false;
+                        self.gen.setFinish(.disconnected, c.terminal);
+                        return;
+                    };
+                }
+                self.bw.writer.writeAll("data: [DONE]\n\n") catch {
+                    self.req.head.keep_alive = false;
+                    self.gen.setFinish(.disconnected, c.terminal);
+                    return;
+                };
+                self.bw.end() catch {
+                    self.req.head.keep_alive = false;
+                    self.gen.setFinish(.disconnected, c.terminal);
+                    return;
+                };
+            },
+            .failed => |f| {
+                self.req.head.keep_alive = false;
+                if (f.terminal) |term| {
+                    self.gen.setFinish(f.diag_kind, term);
+                } else {
+                    self.gen.finish = f.diag_kind;
+                }
+                // Zero-allocation error termination: works even after OutOfMemory.
+                writeTerminalChunkDirect(&self.bw, self.kind, self.id, self.created, self.model, "error") catch {
+                    if (f.terminal) |term| {
+                        self.gen.setFinish(.disconnected, term);
+                    } else {
+                        self.gen.finish = .disconnected;
+                    }
+                    return;
+                };
+                self.bw.end() catch {
+                    if (f.terminal) |term| {
+                        self.gen.setFinish(.disconnected, term);
+                    } else {
+                        self.gen.finish = .disconnected;
+                    }
+                    return;
+                };
+            },
+            .disconnected => |term_opt| {
+                self.req.head.keep_alive = false;
+                if (term_opt) |term| {
+                    self.gen.setFinish(.disconnected, term);
+                } else {
+                    self.gen.finish = .disconnected;
+                }
+            },
+        }
+    }
+
+    pub fn deinit(self: *SseStream) void {
+        if (!self.ended) {
+            self.finish(.{ .failed = .{ .diag_kind = .failed } });
+        }
+        self.frame_buf.deinit();
+        self.scratch.deinit();
+    }
+
+    fn writeTerminalChunkDirect(
+        bw: *std.http.BodyWriter,
+        kind: SseKind,
+        id: []const u8,
+        created: i64,
+        model: []const u8,
+        finish_reason: []const u8,
+    ) !void {
+        const w = &bw.writer;
+        try w.writeAll("data: {\"id\":");
+        try std.json.Stringify.encodeJsonString(id, .{}, w);
+        switch (kind) {
+            .completions => {
+                try w.print(",\"object\":\"text_completion\",\"created\":{d},\"model\":", .{created});
+                try std.json.Stringify.encodeJsonString(model, .{}, w);
+                try w.writeAll(",\"choices\":[{\"text\":\"\",\"index\":0,\"logprobs\":null,\"finish_reason\":");
+            },
+            .chat => {
+                try w.print(",\"object\":\"chat.completion.chunk\",\"created\":{d},\"model\":", .{created});
+                try std.json.Stringify.encodeJsonString(model, .{}, w);
+                try w.writeAll(",\"choices\":[{\"index\":0,\"delta\":{},\"logprobs\":null,\"finish_reason\":");
+            },
+        }
+        try std.json.Stringify.encodeJsonString(finish_reason, .{}, w);
+        try w.writeAll("}]}\n\n");
+        try bw.writer.flush();
+        try bw.flush();
+    }
+
+    fn writeUsageChunkDirect(
+        bw: *std.http.BodyWriter,
+        kind: SseKind,
+        id: []const u8,
+        created: i64,
+        model: []const u8,
+        prompt_tokens: u32,
+        completion_tokens: u32,
+    ) !void {
+        const w = &bw.writer;
+        const obj_name: []const u8 = switch (kind) {
+            .completions => "text_completion",
+            .chat => "chat.completion.chunk",
+        };
+        try w.writeAll("data: {\"id\":");
+        try std.json.Stringify.encodeJsonString(id, .{}, w);
+        try w.print(",\"object\":\"{s}\",\"created\":{d},\"model\":", .{ obj_name, created });
+        try std.json.Stringify.encodeJsonString(model, .{}, w);
+        try w.print(
+            ",\"choices\":[],\"usage\":{{\"prompt_tokens\":{d},\"completion_tokens\":{d},\"total_tokens\":{d}}}}}\n\n",
+            .{ prompt_tokens, completion_tokens, @as(u64, prompt_tokens) + completion_tokens },
+        );
+        try bw.writer.flush();
+        try bw.flush();
+    }
+};
 
 /// Single-owner SSE streaming drain loop driven by the same `ChatReasoningSplitter` as
-/// `collectNonStreaming`. `emitter` must expose
-/// `emitDelta(self, reasoning: []const u8, content: []const u8, logprob: ?stream_bridge.LogprobSnapshot, text_offset: usize) !void`.
+/// `collectNonStreaming`. Never writes `gen.finish`; returns a typed `DrainOutcome` carrying
+/// `TerminalState` so `SseStream.finish()` is the sole writer of `gen.finish` (#1826).
 pub fn drainStream(
     arena: Allocator,
     gen: *ActiveGeneration,
@@ -1555,8 +1858,19 @@ pub fn drainStream(
     initial_emitted_bytes: usize,
     think_split: ?reasoning_mod.ThinkSplitConfig,
     emitter: anytype,
-) !StreamSummary {
+) DrainOutcome {
     return drainStreamWithPassthrough(arena, gen, tok, stops, initial_emitted_bytes, think_split, &.{}, emitter);
+}
+
+/// Sends the text of one step with the entries that leave with it: the first one with the text, the others in chunks of
+/// their own, because a chunk takes one entry.
+fn emitWithLogprobs(emitter: anytype, delta: reasoning_mod.SplitDelta, entries: []const HeldLogprobs.Entry, sent_before: usize) !void {
+    if (entries.len == 0) {
+        if (delta.reasoning.len > 0 or delta.content.len > 0) try emitter.emitDelta(delta.reasoning, delta.content, null, sent_before);
+        return;
+    }
+    try emitter.emitDelta(delta.reasoning, delta.content, entries[0].snap, entries[0].offset);
+    for (entries[1..]) |e| try emitter.emitDelta("", "", e.snap, e.offset);
 }
 
 pub fn drainStreamWithPassthrough(
@@ -1568,15 +1882,14 @@ pub fn drainStreamWithPassthrough(
     think_split: ?reasoning_mod.ThinkSplitConfig,
     passthrough_tokens: []const reasoning_mod.PassthroughToken,
     emitter: anytype,
-) !StreamSummary {
-    // Only failed client writes (`emitter.emitDelta`) log `finish=disconnected`; server-side errors
-    // (decode failure, stop-matcher init, OOM) log `finish=failed`.
-    gen.finish = .failed;
-
-    var splitter = try reasoning_mod.ChatReasoningSplitter.initWithPassthrough(arena, tok, stops, think_split, passthrough_tokens);
+) DrainOutcome {
+    var splitter = reasoning_mod.ChatReasoningSplitter.initWithPassthrough(arena, tok, stops, think_split, passthrough_tokens) catch {
+        return .{ .server_error = gen.cancelAndDrain() };
+    };
     defer splitter.deinit();
 
     var emitted_bytes = initial_emitted_bytes;
+    var held: HeldLogprobs = .{};
     var completion_tokens: u32 = 0;
     var stopped_by_seq = false;
     var terminal: stream_bridge.TerminalState = .{};
@@ -1586,14 +1899,22 @@ pub fn drainStreamWithPassthrough(
             .token => |tok_ev| {
                 gen.recordToken();
                 completion_tokens += 1;
-                const delta = try splitter.stepToken(tok_ev.ev.token_id);
-                if (delta.reasoning.len > 0 or delta.content.len > 0 or tok_ev.logprob != null) {
-                    emitter.emitDelta(delta.reasoning, delta.content, tok_ev.logprob, emitted_bytes) catch |err| {
-                        gen.finish = .disconnected;
-                        return err;
-                    };
-                    emitted_bytes += delta.content.len;
-                }
+                if (tok_ev.logprob) |lp| held.push(arena, lp, emitted_bytes + splitter.heldContentLen()) catch {
+                    return .{ .server_error = gen.cancelAndDrain() };
+                };
+                const delta = splitter.stepToken(tok_ev.ev.token_id) catch {
+                    return .{ .server_error = gen.cancelAndDrain() };
+                };
+                const sent_before = emitted_bytes;
+                emitted_bytes += delta.content.len;
+                const entries = held.release(emitted_bytes, delta.stop_matched or splitter.stopCanRemoveText());
+                emitWithLogprobs(emitter, delta, entries, sent_before) catch |err| {
+                    const term = gen.cancelAndDrain();
+                    return if (err == error.WriteFailed)
+                        .{ .disconnected = term }
+                    else
+                        .{ .server_error = term };
+                };
                 if (delta.stop_matched) {
                     stopped_by_seq = true;
                     terminal = gen.cancelAndDrain();
@@ -1605,39 +1926,44 @@ pub fn drainStreamWithPassthrough(
                 break;
             },
             .client_disconnected => {
-                terminal = gen.cancelAndDrain();
-                gen.setFinish(.disconnected, terminal);
-                return error.ClientDisconnected;
+                return .{ .disconnected = gen.cancelAndDrain() };
             },
         }
     }
 
     if (!stopped_by_seq and !terminal.overflowed) {
-        const tail = try splitter.finish();
-        if (tail.reasoning.len > 0 or tail.content.len > 0) {
-            emitter.emitDelta(tail.reasoning, tail.content, null, emitted_bytes) catch |err| {
-                gen.finish = .disconnected;
-                return err;
-            };
-            emitted_bytes += tail.content.len;
-        }
+        const tail = splitter.finish() catch {
+            return .{ .server_error = terminal };
+        };
+        const sent_before = emitted_bytes;
+        emitted_bytes += tail.content.len;
+        emitWithLogprobs(emitter, tail, held.release(emitted_bytes, tail.stop_matched), sent_before) catch |err| {
+            return if (err == error.WriteFailed)
+                .{ .disconnected = terminal }
+            else
+                .{ .server_error = terminal };
+        };
         if (tail.stop_matched) stopped_by_seq = true;
     }
 
-    gen.setFinish(finishKindFromTerminal(terminal, stopped_by_seq), terminal);
     const pt = if (terminal.prompt_tokens > 0) terminal.prompt_tokens else gen.prompt_len;
     const fr = finishReasonToString(terminal.reason, stopped_by_seq, terminal.overflowed);
     const fd: ?[]const u8 = if (terminal.finishDetailsSlice()) |s|
-        try arena.dupe(u8, s)
+        (arena.dupe(u8, s) catch return .{ .server_error = terminal })
     else
         null;
-    return .{
-        .prompt_tokens = pt,
-        .completion_tokens = completion_tokens,
-        .emitted_bytes = emitted_bytes,
-        .finish_reason = fr,
-        .finish_details = fd,
-    };
+    return .{ .ok = .{
+        .summary = .{
+            .prompt_tokens = pt,
+            .completion_tokens = completion_tokens,
+            .emitted_bytes = emitted_bytes,
+            .finish_reason = fr,
+            .finish_details = fd,
+            .stopped_by_seq = stopped_by_seq,
+        },
+        .diag_kind = finishKindFromTerminal(terminal, stopped_by_seq),
+        .terminal = terminal,
+    } };
 }
 
 // ── POST /tokenize Handler ──────────────────────────────────────────────────
@@ -1762,6 +2088,14 @@ pub fn handleTokenize(
 
 // ── POST /v1/completions Formatting & Handler ───────────────────────────────
 
+/// Writes one log probability for every endpoint. JSON has no NaN and no infinity, so NaN is `null` and -inf is -9999,
+/// as in mlx-serve (#1880).
+pub fn writeLogprob(w: *std.Io.Writer, logprob: f32) std.Io.Writer.Error!void {
+    if (std.math.isNegativeInf(logprob)) return w.writeAll("-9999");
+    if (!std.math.isFinite(logprob)) return w.writeAll("null");
+    try w.print("{d}", .{logprob});
+}
+
 fn writeCompletionLogprobsJson(
     arena: Allocator,
     w: *std.Io.Writer,
@@ -1803,7 +2137,7 @@ fn writeCompletionLogprobsJson(
     }
     for (snaps) |s| {
         if (idx > 0) try w.writeByte(',');
-        try w.print("{d}", .{s.logprob});
+        try writeLogprob(w, s.logprob);
         idx += 1;
     }
     try w.writeAll("],\"top_logprobs\":[");
@@ -1821,7 +2155,8 @@ fn writeCompletionLogprobsJson(
             const piece = try tok.tokenBytesAlloc(arena, s.top[j].token);
             const token_str = try tokenizer.formatLogprobTokenAlloc(arena, piece);
             try std.json.Stringify.encodeJsonString(token_str, .{}, w);
-            try w.print(":{d}", .{s.top[j].logprob});
+            try w.writeByte(':');
+            try writeLogprob(w, s.top[j].logprob);
         }
         try w.writeByte('}');
         idx += 1;
@@ -1860,9 +2195,9 @@ fn decodeEchoPromptAlloc(
     return out.toOwnedSlice(arena);
 }
 
-fn writeCompletionSseChunk(
-    arena: Allocator,
-    bw: *std.http.BodyWriter,
+fn formatCompletionSseChunk(
+    scratch: Allocator,
+    w: *std.Io.Writer,
     tok: *const tokenizer.Tokenizer,
     id: []const u8,
     created: i64,
@@ -1872,7 +2207,6 @@ fn writeCompletionSseChunk(
     text_offset: usize,
     finish_reason: ?[]const u8,
 ) !void {
-    const w = &bw.writer;
     try w.writeAll("data: {\"id\":");
     try std.json.Stringify.encodeJsonString(id, .{}, w);
     try w.print(",\"object\":\"text_completion\",\"created\":{d},\"model\":", .{created});
@@ -1883,7 +2217,7 @@ fn writeCompletionSseChunk(
     if (logprob) |lp| {
         const snaps = [_]stream_bridge.LogprobSnapshot{lp};
         const offs = [_]usize{text_offset};
-        try writeCompletionLogprobsJson(arena, w, tok, &.{}, &snaps, &offs);
+        try writeCompletionLogprobsJson(scratch, w, tok, &.{}, &snaps, &offs);
     } else {
         try w.writeAll("null");
     }
@@ -1894,38 +2228,29 @@ fn writeCompletionSseChunk(
         try w.writeAll("null");
     }
     try w.writeAll("}]}\n\n");
-    try bw.writer.flush();
-    try bw.flush();
 }
 
-fn writeCompletionUsageSseChunk(
-    bw: *std.http.BodyWriter,
-    id: []const u8,
-    created: i64,
-    model: []const u8,
-    prompt_tokens: u32,
-    completion_tokens: u32,
-) !void {
-    const w = &bw.writer;
-    try w.writeAll("data: {\"id\":");
-    try std.json.Stringify.encodeJsonString(id, .{}, w);
-    try w.print(",\"object\":\"text_completion\",\"created\":{d},\"model\":", .{created});
-    try std.json.Stringify.encodeJsonString(model, .{}, w);
-    try w.print(
-        ",\"choices\":[],\"usage\":{{\"prompt_tokens\":{d},\"completion_tokens\":{d},\"total_tokens\":{d}}}}}\n\n",
-        .{ prompt_tokens, completion_tokens, @as(u64, prompt_tokens) + completion_tokens },
-    );
-    try bw.writer.flush();
-    try bw.flush();
+pub fn emitCompletionDelta(
+    stream: *SseStream,
+    tok: *const tokenizer.Tokenizer,
+    text: []const u8,
+    logprob: ?stream_bridge.LogprobSnapshot,
+    text_offset: usize,
+) EmitError!void {
+    const f = stream.beginFrame();
+    formatCompletionSseChunk(f.scratch, f.writer, tok, stream.id, stream.created, stream.model, text, logprob, text_offset, null) catch |err| {
+        stream.abortFrame();
+        // `f.writer` is in-memory `std.Io.Writer.Allocating`: its `WriteFailed` means OOM, never socket disconnect.
+        return switch (err) {
+            error.OutOfMemory, error.WriteFailed => error.OutOfMemory,
+        };
+    };
+    try stream.flushFrame();
 }
 
 const CompletionSseEmitter = struct {
-    arena: Allocator,
-    bw: *std.http.BodyWriter,
+    stream: *SseStream,
     tok: *const tokenizer.Tokenizer,
-    id: []const u8,
-    created: i64,
-    model: []const u8,
 
     pub fn emitDelta(
         self: @This(),
@@ -1933,8 +2258,8 @@ const CompletionSseEmitter = struct {
         content_text: []const u8,
         logprob: ?stream_bridge.LogprobSnapshot,
         text_offset: usize,
-    ) !void {
-        try writeCompletionSseChunk(self.arena, self.bw, self.tok, self.id, self.created, self.model, content_text, logprob, text_offset, null);
+    ) EmitError!void {
+        try emitCompletionDelta(self.stream, self.tok, content_text, logprob, text_offset);
     }
 };
 
@@ -2047,7 +2372,7 @@ pub fn handleCompletions(
         return;
     };
 
-    const max_tokens = switch (resolveMaxTokens(host.info.context_window, prompt_len_u32, comp_req.max_tokens, "prompt")) {
+    const max_tokens = switch (resolveMaxTokens(host.info.context_window, prompt_len_u32, comp_req.max_tokens, .max_tokens, "prompt")) {
         .ok => |mt| mt,
         .err => |e| {
             respondError(req, arena, e);
@@ -2111,69 +2436,59 @@ pub fn handleCompletions(
     const created: i64 = @intCast(@divTrunc(std.Io.Clock.real.now(io).nanoseconds, std.time.ns_per_s));
 
     if (comp_req.stream) {
-        var stream_completed = false;
-        defer if (!stream_completed) {
-            // Never keep a connection alive after an unterminated chunked SSE response.
-            req.head.keep_alive = false;
-        };
-
         var stream_buf: [4096]u8 = undefined;
-        var bw = req.respondStreaming(&stream_buf, .{
-            .respond_options = .{
-                .status = .ok,
-                .extra_headers = &.{
-                    .{ .name = "content-type", .value = "text/event-stream; charset=utf-8" },
-                    .{ .name = "cache-control", .value = "no-cache" },
-                    .{ .name = "x-accel-buffering", .value = "no" },
-                },
-            },
-        }) catch {
-            gen.finish = .disconnected;
-            return;
-        };
+        var stream = SseStream.begin(
+            req,
+            &gen,
+            gpa,
+            &stream_buf,
+            .completions,
+            cmpl_id,
+            created,
+            comp_req.model,
+            comp_req.include_usage,
+        ) orelse return;
+        defer stream.deinit();
 
         var initial_emitted: usize = 0;
         if (comp_req.echo) {
-            writeCompletionSseChunk(arena, &bw, tok, cmpl_id, created, comp_req.model, echo_text, null, 0, null) catch {
-                gen.finish = .disconnected;
+            emitCompletionDelta(&stream, tok, echo_text, null, 0) catch |err| {
+                stream.finish(if (err == error.WriteFailed)
+                    .{ .disconnected = null }
+                else
+                    .{ .failed = .{ .diag_kind = .failed } });
                 return;
             };
             initial_emitted += echo_text.len;
         }
 
         const emitter: CompletionSseEmitter = .{
-            .arena = arena,
-            .bw = &bw,
+            .stream = &stream,
             .tok = tok,
-            .id = cmpl_id,
-            .created = created,
-            .model = comp_req.model,
         };
-        const summary = drainStream(arena, &gen, tok, comp_req.sampling.stops, initial_emitted, null, emitter) catch return;
-
-        writeCompletionSseChunk(arena, &bw, tok, cmpl_id, created, comp_req.model, "", null, summary.emitted_bytes, summary.finish_reason) catch {
-            gen.finish = .disconnected;
-            return;
-        };
-        if (std.mem.eql(u8, summary.finish_reason, "error")) {
-            endFailedSseStream(req, &bw, &gen);
-            return;
+        switch (drainStream(arena, &gen, tok, comp_req.sampling.stops, initial_emitted, null, emitter)) {
+            .ok => |res| {
+                if (std.mem.eql(u8, res.summary.finish_reason, "error")) {
+                    stream.finish(.{ .failed = .{
+                        .diag_kind = res.diag_kind,
+                        .terminal = res.terminal,
+                    } });
+                } else {
+                    stream.finish(.{ .completed = .{
+                        .finish_reason = res.summary.finish_reason,
+                        .diag_kind = res.diag_kind,
+                        .terminal = res.terminal,
+                        .prompt_tokens = res.summary.prompt_tokens,
+                        .completion_tokens = res.summary.completion_tokens,
+                    } });
+                }
+            },
+            .server_error => |term| stream.finish(.{ .failed = .{
+                .diag_kind = .failed,
+                .terminal = term,
+            } }),
+            .disconnected => |term| stream.finish(.{ .disconnected = term }),
         }
-        if (comp_req.include_usage) {
-            writeCompletionUsageSseChunk(&bw, cmpl_id, created, comp_req.model, summary.prompt_tokens, summary.completion_tokens) catch {
-                gen.finish = .disconnected;
-                return;
-            };
-        }
-        bw.writer.writeAll("data: [DONE]\n\n") catch {
-            gen.finish = .disconnected;
-            return;
-        };
-        bw.end() catch {
-            gen.finish = .disconnected;
-            return;
-        };
-        stream_completed = true;
         return;
     }
 

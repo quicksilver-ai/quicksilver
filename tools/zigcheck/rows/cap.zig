@@ -15,9 +15,9 @@ pub const rows = [_]Row{
             .{ .path = "src/backend/backend.zig" },
             .{ .path = "src/backend/metal.zig" },
             .{ .path = "src/backend/registry.zig" },
-            .{ .path = "src/mlx_nax_qmm.zig" },
-            .{ .path = "src/mlx_nax_gemm.zig" },
-            .{ .path = "src/mlx_sdpa_stock.zig" },
+            .{ .path = "packages/groups/ops/src/mlx_nax_qmm.zig" },
+            .{ .path = "packages/groups/ops/src/mlx_nax_gemm.zig" },
+            .{ .path = "packages/groups/ops/src/mlx_sdpa_stock.zig" },
             .{ .path = "packages/quickmlx/src/mlx.zig" },
         },
         .include_tests = false,
@@ -308,7 +308,7 @@ test "CAP-3 (#858 PR 3): Apple Silicon SKU substring literal 'Ultra' is confined
 
     const bad = "const std = @import(\"std\");\npub fn tier(nm: []const u8) bool { return std.mem.indexOf(u8, nm, \"Ultra\") != null; }\n";
     try expectCleanParse(a, bad);
-    var r_bad = try zc.checkSource(a, "src/mlx_nax_gemm.zig", bad, &single, NO_ALLOW);
+    var r_bad = try zc.checkSource(a, "packages/groups/ops/src/mlx_nax_gemm.zig", bad, &single, NO_ALLOW);
     defer r_bad.deinit(a);
     try std.testing.expect(hasFindingId(&r_bad, "CAP-3"));
 
@@ -350,7 +350,7 @@ test "CAP-3/4/5 (#304): device capability queries, sysctls, SKU heuristics, and 
     }) |bad| {
         try expectCleanParse(a, bad);
         const single = [_]zc.Row{cap3};
-        var r = try zc.checkSource(a, "src/ops.zig", bad, &single, NO_ALLOW);
+        var r = try zc.checkSource(a, "packages/groups/ops/src/ops.zig", bad, &single, NO_ALLOW);
         defer r.deinit(a);
         try std.testing.expect(hasFindingId(&r, "CAP-3"));
     }
@@ -382,7 +382,7 @@ test "CAP-3/4/5 (#304): device capability queries, sysctls, SKU heuristics, and 
     {
         const bad_cu = "pub fn f(cu: anytype) c_int { var v: c_int = 0; return cu.cuDeviceGetAttribute(&v, 1, 0); }\n";
         const single = [_]zc.Row{cap5a};
-        var r = try zc.checkSource(a, "src/ops.zig", bad_cu, &single, NO_ALLOW);
+        var r = try zc.checkSource(a, "packages/groups/ops/src/ops.zig", bad_cu, &single, NO_ALLOW);
         defer r.deinit(a);
         try std.testing.expect(hasFindingId(&r, "CAP-5a"));
     }
@@ -390,7 +390,7 @@ test "CAP-3/4/5 (#304): device capability queries, sysctls, SKU heuristics, and 
         const bad = try std.fmt.allocPrint(a, "pub const p = \"{s}\";\n", .{p});
         defer a.free(bad);
         const single = [_]zc.Row{cap5b};
-        var r = try zc.checkSource(a, "src/ops.zig", bad, &single, NO_ALLOW);
+        var r = try zc.checkSource(a, "packages/groups/ops/src/ops.zig", bad, &single, NO_ALLOW);
         defer r.deinit(a);
         try std.testing.expect(hasFindingId(&r, "CAP-5b"));
     }

@@ -618,7 +618,7 @@ _VIEW_MARKERS = (
     'mlx_as_strided(', 'mlx_flatten(', 'mlx_swapaxes(', 'mlx_moveaxis(', 'mlx_unflatten(',
 )
 _COMPUTE_MARKERS = (
-    'encode', 'ext.ops.', 'allocOutputBox', 'castBox', 'quantAdmit',
+    'encode', 'ops_host.ops.','allocOutputBox', 'castBox', 'quantAdmit',
     'mlx_sort_', 'mlx_concatenate_', 'mlx_sum_', 'mlx_mean_', 'mlx_logsumexp',
     'mlx_cumprod_', 'mlx_cummin_', 'mlx_logcumsumexp_', 'mlx_softmax_', 'mlx_take_', 'mlx_gather', 'mlx_maximum',
     'mlx_minimum', 'mlx_fast_', 'mlx_random_', 'mlx_matmul', 'mlx_addmm',
@@ -1509,7 +1509,7 @@ def selftest():
             ('gpu_test non-family device', hdr + f'gpu_test\t{valid_gpu_test}\tnot-paravirtual\t#667\n', 'gpu_test device must name a chip family'),
             ('gpu_test paravirtual device', hdr + f'gpu_test\t{valid_gpu_test}\tApple Paravirtual device\t#667\n', 'gpu_test device must name a chip family'),
             ('gpu_test bad remover', hdr + f'gpu_test\t{valid_gpu_test}\tM5\t667\n', 'gpu_test remover must be an issue #N'),
-            ('gpu_test unknown test', hdr + 'gpu_test\tsrc.gpu_tests.sdpa.test.does_not_exist\tM5\t#667\n', 'does not match a test'),
+            ('gpu_test unknown test', hdr + 'gpu_test\tpackages.groups.ops.test.gpu.sdpa.test.does_not_exist\tM5\t#667\n', 'does not match a test'),
             ('gpu_test duplicate', hdr + f'gpu_test\t{valid_gpu_test}\tM5\t#667\ngpu_test\t{valid_gpu_test}\tM5\t#667\n', 'duplicate gpu_test entry'),
             ('crlf', (hdr + f'gpu_test\t{valid_gpu_test}\tM5\t#667\n').replace('\n', '\r\n'), 'no \\r'),
             ('wrong header', 'id\tdevice\tremover\n', 'the header must be'),

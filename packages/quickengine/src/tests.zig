@@ -3736,6 +3736,156 @@ test "cancelled waiting requests leave the queue while another request runs" {
     try std.testing.expect(reused_ok);
 }
 
+/// Helpers for the close tests. Everything is static, because a failing close can leave threads behind.
+const CloseTest = struct {
+    const eng: abi.Engine = qe.builtin_engine;
+    const prompt = [_]u32{ 1, 2 };
+    const req: abi.Request = .{
+        .prompt = abi.span(u32, &prompt),
+        .max_tokens = 4,
+        .sampling = .{ .temperature = 0.0 },
+        .no_drafts = true,
+        .cache = .{ .cold = true, .keep = false },
+    };
+    var test_host: TestHost = .{};
+    var handle: *anyopaque = undefined;
+    var running: CollectedReq = .{};
+
+    fn open() ?*anyopaque {
+        ensureMockRegistered();
+        const host = test_host.host();
+        const o: abi.Open = .{
+            .model_dir = abi.Str.of("mock://close"),
+            .model_type = .{},
+            .config_json = .{},
+            .context = 128,
+            .max_concurrent = 1,
+            .memory_budget = 0,
+            .settings_json = .{},
+            .options_json = .{},
+            .host = &host,
+        };
+        var info: abi.Info = undefined;
+        var v: abi.Verdict = .{};
+        return eng.open.?(&o, &info, &v);
+    }
+
+    /// Opens an engine and runs a request that waits inside its first token callback.
+    fn openWithRunning() !void {
+        handle = open() orelse return error.OpenFailed;
+        running = .{ .gate_callback = true };
+        try std.testing.expect(eng.submit.?(handle, 1, &req, running.sink()).isOk());
+        while (!running.gate_hit.load(.acquire)) std.atomic.spinLoopHint();
+    }
+
+    /// A call on its own thread, which runs `run`. `ended` waits at most `ms` for it.
+    const Call = struct {
+        done: std.atomic.Value(bool) = .init(false),
+
+        fn run(self: *Call, f: *const fn () void) void {
+            f();
+            self.done.store(true, .release);
+        }
+
+        fn ended(self: *Call, ms: usize) bool {
+            for (0..ms) |_| {
+                if (self.done.load(.acquire)) return true;
+                std.testing.io.sleep(std.Io.Duration.fromMilliseconds(1), .awake) catch {};
+            }
+            return self.done.load(.acquire);
+        }
+    };
+
+    fn close() void {
+        eng.close.?(handle);
+    }
+
+    fn openAndCloseAgain() !void {
+        eng.close.?(open() orelse return error.TheNextOpenWasRefused);
+    }
+
+    /// Closes the engine from its callback for `close_on`.
+    const Closer = struct {
+        close_on: abi.EventKind,
+        closed: std.atomic.Value(bool) = .init(false),
+        submit_after_close: bool = true,
+        finished: std.atomic.Value(u32) = .init(0),
+
+        fn onEvent(ctx: *anyopaque, _: u64, raw_ev: *const abi.Event) callconv(.c) abi.Action {
+            const self: *Closer = @ptrCast(@alignCast(ctx));
+            const ev = abi.copyInExact(abi.Event, raw_ev) catch return .stop;
+            if (ev.kind == self.close_on and !self.closed.swap(true, .acq_rel)) {
+                eng.close.?(handle);
+                eng.close.?(handle); // A second close in the callback returns too.
+                self.submit_after_close = eng.submit.?(handle, 99, &req, running.sink()).isOk();
+            }
+            if (ev.kind == .finished) _ = self.finished.fetchAdd(1, .acq_rel);
+            return .go;
+        }
+    };
+};
+
+test "close: a second close waits until the first one has finished" {
+    const S = struct {
+        var first: CloseTest.Call = .{};
+        var second: CloseTest.Call = .{};
+    };
+    try CloseTest.openWithRunning();
+    (try std.Thread.spawn(.{}, CloseTest.Call.run, .{ &S.first, &CloseTest.close })).detach();
+    // The first close has begun when the engine refuses new work.
+    while (CloseTest.eng.submit.?(CloseTest.handle, 2, &CloseTest.req, CloseTest.running.sink()).isOk())
+        CloseTest.eng.cancel.?(CloseTest.handle, 2);
+    (try std.Thread.spawn(.{}, CloseTest.Call.run, .{ &S.second, &CloseTest.close })).detach();
+    const too_early = S.second.ended(100);
+    CloseTest.running.gate_release.store(true, .release);
+    try std.testing.expect(S.first.ended(10_000));
+    try std.testing.expect(S.second.ended(10_000));
+    try std.testing.expect(!too_early);
+    try CloseTest.openAndCloseAgain();
+}
+
+test "close from the callback of a cancelled waiting request" {
+    const S = struct {
+        var closer: CloseTest.Closer = .{ .close_on = .finished };
+        var call: CloseTest.Call = .{};
+
+        fn cancelWaiting() void {
+            CloseTest.eng.cancel.?(CloseTest.handle, 2);
+        }
+    };
+    try CloseTest.openWithRunning();
+    const sink: abi.Sink = .{ .ctx = &S.closer, .event = CloseTest.Closer.onEvent };
+    try std.testing.expect(CloseTest.eng.submit.?(CloseTest.handle, 2, &CloseTest.req, sink).isOk());
+    (try std.Thread.spawn(.{}, CloseTest.Call.run, .{ &S.call, &S.cancelWaiting })).detach();
+    while (!S.closer.closed.load(.acquire)) std.atomic.spinLoopHint();
+    CloseTest.running.gate_release.store(true, .release);
+    // The close ends before `cancel` returns.
+    try std.testing.expect(S.call.ended(10_000));
+    try std.testing.expectEqual(@as(u32, 1), S.closer.finished.load(.acquire));
+    try std.testing.expect(!S.closer.submit_after_close);
+    try CloseTest.openAndCloseAgain();
+}
+
+test "close from a callback on the engine's own thread" {
+    const S = struct {
+        var closer: CloseTest.Closer = .{ .close_on = .tokens };
+        var second: CloseTest.Call = .{};
+    };
+    CloseTest.handle = CloseTest.open() orelse return error.OpenFailed;
+    const sink: abi.Sink = .{ .ctx = &S.closer, .event = CloseTest.Closer.onEvent };
+    try std.testing.expect(CloseTest.eng.submit.?(CloseTest.handle, 1, &CloseTest.req, sink).isOk());
+    for (0..10_000) |_| {
+        if (S.closer.finished.load(.acquire) > 0) break;
+        std.testing.io.sleep(std.Io.Duration.fromMilliseconds(1), .awake) catch {};
+    }
+    try std.testing.expectEqual(@as(u32, 1), S.closer.finished.load(.acquire));
+    try std.testing.expect(!S.closer.submit_after_close);
+    // Another thread can wait for the end with a second close.
+    (try std.Thread.spawn(.{}, CloseTest.Call.run, .{ &S.second, &CloseTest.close })).detach();
+    try std.testing.expect(S.second.ended(10_000));
+    try CloseTest.openAndCloseAgain();
+}
+
 test "cancel of waiting request emits finished outside inbox lock (re-entrant status and submit)" {
     ensureMockRegistered();
 

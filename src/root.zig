@@ -67,11 +67,6 @@ pub const ResidencyPolicy = lifecycle.hold.ResidencyPolicy;
 pub const ResidencyState = lifecycle.hold.ResidencyState;
 pub const EvictResult = lifecycle.hold.EvictResult;
 pub const verify_readonly = @import("verify_readonly.zig");
-pub const ops = @import("ops.zig");
-pub const mlx_nax_gemm = @import("mlx_nax_gemm.zig");
-pub const mlx_nax_qmm = @import("mlx_nax_qmm.zig");
-pub const mlx_nax_sdpa = @import("mlx_nax_sdpa.zig");
-pub const mlx_sdpa_stock = @import("mlx_sdpa_stock.zig");
 pub const replay = @import("replay.zig");
 
 pub const BackendKind = backend.BackendKind;
@@ -322,10 +317,6 @@ pub const Context = struct {
 test {
     _ = types;
     _ = plugin_boundary;
-    _ = mlx_nax_qmm;
-    _ = mlx_nax_gemm;
-    _ = ops;
-    _ = @import("cuda/tuning.zig");
     _ = backend.rdna4_hsa;
     _ = backend.metal;
 }

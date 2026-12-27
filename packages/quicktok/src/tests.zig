@@ -1586,8 +1586,9 @@ test "quicktok (#1668): vendored mlx-serve tool parsing, schema coercion, parall
     {
         const xml_reply =
             "Checking now.\n<tool_call>\n<function=get_weather>\n<parameter=city>Boston</parameter>\n<parameter=days>3</parameter>\n<parameter=metric>true</parameter>\n</function>\n</tool_call>";
-        const calls = (try qt.parseToolCallsFromContentAlloc(gpa, xml_reply, tools_json, true)) orelse return error.TestUnexpectedResult;
-        defer qt.freeParsedToolCalls(gpa, calls);
+        var res = (try qt.parseToolCallsFromContentAlloc(gpa, xml_reply, tools_json, true, .model_stop)) orelse return error.TestUnexpectedResult;
+        defer res.deinit(gpa);
+        const calls = res.calls;
         try std.testing.expectEqual(@as(usize, 1), calls.len);
         try std.testing.expectEqualStrings("get_weather", calls[0].name);
         var parsed_args = try std.json.parseFromSlice(std.json.Value, gpa, calls[0].arguments, .{});
@@ -1595,6 +1596,7 @@ test "quicktok (#1668): vendored mlx-serve tool parsing, schema coercion, parall
         try std.testing.expectEqualStrings("Boston", parsed_args.value.object.get("city").?.string);
         try std.testing.expectEqual(@as(i64, 3), parsed_args.value.object.get("days").?.integer);
         try std.testing.expectEqual(true, parsed_args.value.object.get("metric").?.bool);
+        try std.testing.expectEqualStrings("Checking now.", res.content);
         try std.testing.expectEqualStrings("Checking now.", qt.visibleToolPreamble(xml_reply));
     }
 
@@ -1603,14 +1605,16 @@ test "quicktok (#1668): vendored mlx-serve tool parsing, schema coercion, parall
         const hermes_multi =
             "<tool_call>\n{\"name\":\"get_weather\",\"arguments\":{\"city\":\"NYC\"}}\n</tool_call>\n" ++
             "<tool_call>\n{\"name\":\"ping\",\"arguments\":{}}\n</tool_call>";
-        const all_calls = (try qt.parseToolCallsFromContentAlloc(gpa, hermes_multi, tools_json, true)) orelse return error.TestUnexpectedResult;
-        defer qt.freeParsedToolCalls(gpa, all_calls);
+        var all_res = (try qt.parseToolCallsFromContentAlloc(gpa, hermes_multi, tools_json, true, .model_stop)) orelse return error.TestUnexpectedResult;
+        defer all_res.deinit(gpa);
+        const all_calls = all_res.calls;
         try std.testing.expectEqual(@as(usize, 2), all_calls.len);
         try std.testing.expectEqualStrings("get_weather", all_calls[0].name);
         try std.testing.expectEqualStrings("ping", all_calls[1].name);
 
-        const one_call = (try qt.parseToolCallsFromContentAlloc(gpa, hermes_multi, tools_json, false)) orelse return error.TestUnexpectedResult;
-        defer qt.freeParsedToolCalls(gpa, one_call);
+        var one_res = (try qt.parseToolCallsFromContentAlloc(gpa, hermes_multi, tools_json, false, .model_stop)) orelse return error.TestUnexpectedResult;
+        defer one_res.deinit(gpa);
+        const one_call = one_res.calls;
         try std.testing.expectEqual(@as(usize, 1), one_call.len);
         try std.testing.expectEqualStrings("get_weather", one_call[0].name);
     }
@@ -1618,8 +1622,9 @@ test "quicktok (#1668): vendored mlx-serve tool parsing, schema coercion, parall
     // 3. Mistral [TOOL_CALLS]...[ARGS] dialect.
     {
         const mistral_reply = "[TOOL_CALLS]get_weather[ARGS]{\"city\":\"Paris\",\"days\":2}";
-        const calls = (try qt.parseToolCallsFromContentAlloc(gpa, mistral_reply, tools_json, true)) orelse return error.TestUnexpectedResult;
-        defer qt.freeParsedToolCalls(gpa, calls);
+        var res = (try qt.parseToolCallsFromContentAlloc(gpa, mistral_reply, tools_json, true, .model_stop)) orelse return error.TestUnexpectedResult;
+        defer res.deinit(gpa);
+        const calls = res.calls;
         try std.testing.expectEqual(@as(usize, 1), calls.len);
         try std.testing.expectEqualStrings("get_weather", calls[0].name);
     }
@@ -1627,21 +1632,21 @@ test "quicktok (#1668): vendored mlx-serve tool parsing, schema coercion, parall
     // 4. Gemma 4 call:name{...} dialect.
     {
         const gemma_reply = "<|tool_call>call:get_weather{city:<|\"|>Tokyo<|\"|>,days:5}<tool_call|>";
-        const calls = (try qt.parseToolCallsFromContentAlloc(gpa, gemma_reply, tools_json, true)) orelse return error.TestUnexpectedResult;
-        defer qt.freeParsedToolCalls(gpa, calls);
+        var res = (try qt.parseToolCallsFromContentAlloc(gpa, gemma_reply, tools_json, true, .model_stop)) orelse return error.TestUnexpectedResult;
+        defer res.deinit(gpa);
+        const calls = res.calls;
         try std.testing.expectEqual(@as(usize, 1), calls.len);
         try std.testing.expectEqualStrings("get_weather", calls[0].name);
     }
 
-    // 5. Truncated call opener salvage + finish_reason length preservation.
+    // 5. Cut call returns null (never invented `{}`) + finish_reason length preservation (#1796).
     {
         const cut_reply = "<tool_call>\n{\"name\":\"get_weather\",\"arguments\":{\"city\":\"Lon";
-        const calls = (try qt.parseToolCallsFromContentAlloc(gpa, cut_reply, tools_json, true)) orelse return error.TestUnexpectedResult;
-        defer qt.freeParsedToolCalls(gpa, calls);
-        try std.testing.expectEqual(@as(usize, 1), calls.len);
-        try std.testing.expectEqualStrings("get_weather", calls[0].name);
-        try std.testing.expectEqualStrings("{}", calls[0].arguments);
+        try std.testing.expect((try qt.parseToolCallsFromContentAlloc(gpa, cut_reply, tools_json, true, .model_stop)) == null);
+        try std.testing.expect((try qt.parseToolCallsFromContentAlloc(gpa, cut_reply, tools_json, true, .length)) == null);
+        try std.testing.expect((try qt.parseToolCallsFromContentAlloc(gpa, cut_reply, tools_json, true, .stop_string)) == null);
         try std.testing.expectEqualStrings("length", qt.toolCallFinishReason("length"));
+        try std.testing.expectEqualStrings("cancelled", qt.toolCallFinishReason("cancelled"));
         try std.testing.expectEqualStrings("tool_calls", qt.toolCallFinishReason("stop"));
     }
 
@@ -1659,6 +1664,141 @@ test "quicktok (#1668): vendored mlx-serve tool parsing, schema coercion, parall
     defer gpa.free(opener_named);
     try std.testing.expectEqualStrings("<tool_call>\n<function=get_weather>\n", opener_named);
     try std.testing.expect((try qt.forcedToolOpenerAlloc(gpa, "{{ messages[0].content }}", .any)) == null);
+}
+
+test "quicktok (#1796): a reply cut at any byte gives the full call or no call" {
+    const gpa = std.testing.allocator;
+    const tools_json =
+        \\[{"type":"function","function":{"name":"get_weather","parameters":{"type":"object","properties":{"city":{"type":"string"},"days":{"type":"integer"}}}}}]
+    ;
+    const replies = [_]struct { format: []const u8, text: []const u8 }{
+        .{ .format = "hermes", .text = "<tool_call>\n{\"name\":\"get_weather\",\"arguments\":{\"city\":\"Boston\",\"days\":3}}\n</tool_call>" },
+        .{ .format = "qwen xml", .text = "<tool_call>\n<function=get_weather>\n<parameter=city>Boston</parameter>\n<parameter=days>3</parameter>\n</function>\n</tool_call>" },
+        .{ .format = "mistral", .text = "[TOOL_CALLS]get_weather[ARGS]{\"city\":\"Boston\",\"days\":3}" },
+        .{ .format = "gemma", .text = "<|tool_call>call:get_weather{city:<|\"|>Boston<|\"|>,days:3}<tool_call|>" },
+        .{ .format = "muse", .text = "<|start|>assistant to=get_weather<|message|><atem:function_calls><atem:invoke name=\"get_weather\"><atem:parameter name=\"city\">Boston</atem:parameter><atem:parameter name=\"days\">3</atem:parameter></atem:invoke></atem:function_calls><|eot|>" },
+        .{ .format = "inkling", .text = "<|message_model|>get_weather<|content_invoke_tool_json|>{\"name\":\"get_weather\",\"args\":{\"city\":\"Boston\",\"days\":3}}<|end_message|>" },
+        .{ .format = "harmony", .text = "<|channel|>commentary to=functions.get_weather<|message|>{\"city\":\"Boston\",\"days\":3}<|call|>" },
+        .{ .format = "ctrl", .text = "<ctrl3>{\"name\":\"get_weather\",\"arguments\":{\"city\":\"Boston\",\"days\":3}}<ctrl4>" },
+        .{ .format = "dsml", .text = "<｜DSML｜function_calls><｜DSML｜invoke name=\"get_weather\"><｜DSML｜parameter name=\"city\" string=\"true\">Boston</｜DSML｜parameter><｜DSML｜parameter name=\"days\" string=\"false\">3</｜DSML｜parameter></｜DSML｜invoke></｜DSML｜function_calls>" },
+        .{ .format = "minicpm5", .text = "<function name=\"get_weather\"><param name=\"city\">Boston</param><param name=\"days\">3</param></function>" },
+        .{ .format = "hy3", .text = "<tool_call:sfx>get_weather<tool_sep:sfx><arg_key:sfx>city</arg_key:sfx><arg_value:sfx>Boston</arg_value:sfx><arg_key:sfx>days</arg_key:sfx><arg_value:sfx>3</arg_value:sfx></tool_call:sfx>" },
+        .{ .format = "pythonic", .text = "<|tool_call_start|>[get_weather(city='Boston', days=3)]<|tool_call_end|>" },
+    };
+    var bad: usize = 0;
+    for (replies) |reply| {
+        var full = (try qt.parseToolCallsFromContentAlloc(gpa, reply.text, tools_json, true, .model_stop)) orelse return error.TestUnexpectedResult;
+        defer full.deinit(gpa);
+        try std.testing.expectEqual(@as(usize, 1), full.calls.len);
+        for (1..reply.text.len) |n| {
+            // Under a cut (`length` or `stop_string`), every prefix must yield either
+            // zero calls or the exact full call.
+            for ([_]qt.TextEnd{ .length, .stop_string }) |end_kind| {
+                var res = (try qt.parseToolCallsFromContentAlloc(gpa, reply.text[0..n], tools_json, true, end_kind)) orelse continue;
+                defer res.deinit(gpa);
+                if (res.calls.len == 1 and std.mem.eql(u8, res.calls[0].name, full.calls[0].name) and std.mem.eql(u8, res.calls[0].arguments, full.calls[0].arguments)) continue;
+                std.debug.print("{s} ({s}), cut after {d} bytes: {s} {s}\n", .{ reply.format, @tagName(end_kind), n, res.calls[0].name, res.calls[0].arguments });
+                bad += 1;
+                break;
+            }
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 0), bad);
+
+    // Mixed calls: good call executes, cut/unreadable call text goes to `content` in order.
+    {
+        const mixed =
+            "<tool_call>{\"name\":\"get_weather\",\"arguments\":{\"city\":\"Paris\",\"days\":2}}</tool_call>\n" ++
+            "<tool_call>{\"name\":\"get_weather\",\"arguments\":{\"city\":\"Tok";
+        var res = (try qt.parseToolCallsFromContentAlloc(gpa, mixed, tools_json, true, .length)) orelse return error.TestUnexpectedResult;
+        defer res.deinit(gpa);
+        try std.testing.expectEqual(@as(usize, 1), res.calls.len);
+        try std.testing.expectEqualStrings("get_weather", res.calls[0].name);
+        try std.testing.expect(std.mem.indexOf(u8, res.calls[0].arguments, "Paris") != null);
+        try std.testing.expect(std.mem.indexOf(u8, res.content, "\"city\":\"Tok") != null);
+        try std.testing.expect(std.mem.indexOf(u8, res.content, "Paris") == null);
+    }
+
+    // Reverse order: over-deep unreadable call first, then whole call -> whole runs, unreadable stays in `content`.
+    {
+        const open130: [130]u8 = @splat('[');
+        const close130: [130]u8 = @splat(']');
+        const rev = "<tool_call>{\"name\":\"get_weather\",\"arguments\":{\"city\":" ++ open130 ++ "1" ++ close130 ++ "}}</tool_call>\n" ++
+            "<tool_call>{\"name\":\"get_weather\",\"arguments\":{\"city\":\"Rome\",\"days\":1}}</tool_call>";
+        var res = (try qt.parseToolCallsFromContentAlloc(gpa, rev, tools_json, true, .model_stop)) orelse return error.TestUnexpectedResult;
+        defer res.deinit(gpa);
+        try std.testing.expectEqual(@as(usize, 1), res.calls.len);
+        try std.testing.expect(std.mem.indexOf(u8, res.calls[0].arguments, "Rome") != null);
+        try std.testing.expect(std.mem.indexOf(u8, res.content, &open130) != null);
+        try std.testing.expect(std.mem.indexOf(u8, res.content, "Rome") == null);
+    }
+
+    // Repaired call (raw newline inside string) stays executable.
+    {
+        const rep = "<tool_call>{\"name\":\"get_weather\",\"arguments\":{\"city\":\"New\nYork\",\"days\":1}}</tool_call>";
+        var res = (try qt.parseToolCallsFromContentAlloc(gpa, rep, tools_json, true, .model_stop)) orelse return error.TestUnexpectedResult;
+        defer res.deinit(gpa);
+        try std.testing.expectEqual(@as(usize, 1), res.calls.len);
+        try std.testing.expectEqual(qt.ReadStatus.repaired, res.calls[0].read);
+    }
+
+    // Muse `to=self` thinking + whole call + cut call (same segment and across segments):
+    // good call runs, cut call stays in `content`, and no Muse channel headers leak.
+    {
+        const muse_mixed_cases = [_][]const u8{
+            " to=self<|message|>Plan.<|eom|>" ++
+                "<|start|>assistant to=get_weather<|message|><atem:function_calls>" ++
+                "<atem:invoke name=\"get_weather\"><atem:parameter name=\"city\">Paris</atem:parameter><atem:parameter name=\"days\">2</atem:parameter></atem:invoke>" ++
+                "<atem:invoke name=\"get_weather\"><atem:parameter name=\"city\">Tok",
+            " to=self<|message|>Plan.<|eom|>" ++
+                "<|start|>assistant to=get_weather<|message|><atem:function_calls>" ++
+                "<atem:invoke name=\"get_weather\"><atem:parameter name=\"city\">Paris</atem:parameter><atem:parameter name=\"days\">2</atem:parameter></atem:invoke>" ++
+                "</atem:function_calls><|eom|>" ++
+                "<|start|>assistant to=get_weather<|message|><atem:function_calls>" ++
+                "<atem:invoke name=\"get_weather\"><atem:parameter name=\"city\">Tok",
+        };
+        for (muse_mixed_cases) |muse_mixed| {
+            var res = (try qt.parseToolCallsFromContentAlloc(gpa, muse_mixed, tools_json, true, .length)) orelse return error.TestUnexpectedResult;
+            defer res.deinit(gpa);
+            try std.testing.expectEqual(@as(usize, 1), res.calls.len);
+            try std.testing.expectEqualStrings("get_weather", res.calls[0].name);
+            try std.testing.expect(std.mem.indexOf(u8, res.calls[0].arguments, "Paris") != null);
+            try std.testing.expect(std.mem.indexOf(u8, res.content, "Tok") != null);
+            try std.testing.expect(std.mem.indexOf(u8, res.content, "Paris") == null);
+            try std.testing.expect(std.mem.indexOf(u8, res.content, "Plan.") == null);
+            try std.testing.expect(std.mem.indexOf(u8, res.content, "to=self") == null);
+            try std.testing.expect(std.mem.indexOf(u8, res.content, "to=get_weather") == null);
+            try std.testing.expect(std.mem.indexOf(u8, res.content, "<|message|>") == null);
+            try std.testing.expect(std.mem.indexOf(u8, res.content, "<|start|>") == null);
+            try std.testing.expect(std.mem.indexOf(u8, res.content, "<|eom|>") == null);
+        }
+    }
+
+    // Inkling: thinking, prose, a whole call and a cut one.
+    {
+        const reply = "<|message_model|><|content_thinking|>Plan.<|end_message|>" ++
+            "<|message_model|><|content_text|>Checking.<|end_message|>" ++
+            "<|message_model|>get_weather<|content_invoke_tool_json|>{\"name\":\"get_weather\",\"args\":{\"city\":\"Paris\"}}<|end_message|>" ++
+            "<|message_model|>get_weather<|content_invoke_tool_json|>{\"name\":\"get_weather\",\"args\":{\"city\":\"Tok";
+        var res = (try qt.parseToolCallsFromContentAlloc(gpa, reply, tools_json, true, .length)) orelse return error.TestUnexpectedResult;
+        defer res.deinit(gpa);
+        try std.testing.expectEqual(@as(usize, 1), res.calls.len);
+        try std.testing.expectEqualStrings("{\"city\":\"Paris\"}", res.calls[0].arguments);
+        try std.testing.expectEqualStrings("Checking.\nget_weather{\"name\":\"get_weather\",\"args\":{\"city\":\"Tok", res.content);
+    }
+}
+
+test "quicktok (#1796): channel markers inside the arguments of a cut call stay in the text" {
+    const gpa = std.testing.allocator;
+    const tools_json =
+        \\[{"type":"function","function":{"name":"get_weather","parameters":{"type":"object","properties":{"city":{"type":"string"}}}}}]
+    ;
+    const cut = "<tool_call>{\"name\":\"get_weather\",\"arguments\":{\"city\":\"a <|message|> b <|end_message|> c";
+    const reply = "<tool_call>{\"name\":\"get_weather\",\"arguments\":{\"city\":\"Paris\"}}</tool_call>\n" ++ cut;
+    var res = (try qt.parseToolCallsFromContentAlloc(gpa, reply, tools_json, true, .length)) orelse return error.TestUnexpectedResult;
+    defer res.deinit(gpa);
+    try std.testing.expectEqual(@as(usize, 1), res.calls.len);
+    try std.testing.expectEqualStrings(cut, res.content);
 }
 
 test "quicktok (#1668): Muse ATEM, Inkling, dialect detection, XML post-coercion hoist, and non-tool channel cleanup" {
@@ -1685,14 +1825,16 @@ test "quicktok (#1668): Muse ATEM, Inkling, dialect detection, XML post-coercion
         const muse_reply =
             " to=self<|message|>Plan: <atem:function_calls><atem:invoke name=\"get_weather\"><atem:parameter name=\"city\">Wrong</atem:parameter></atem:invoke></atem:function_calls><|eom|>" ++
             "<|start|>assistant to=get_weather<|message|><atem:function_calls><atem:invoke name=\"get_weather\"><atem:parameter name=\"city\">Paris</atem:parameter><atem:parameter name=\"days\">2</atem:parameter></atem:invoke></atem:function_calls><|eot|>";
-        const calls = (try qt.parseToolCallsFromContentAlloc(gpa, muse_reply, tools_json, true)) orelse return error.TestUnexpectedResult;
-        defer qt.freeParsedToolCalls(gpa, calls);
+        var res = (try qt.parseToolCallsFromContentAlloc(gpa, muse_reply, tools_json, true, .model_stop)) orelse return error.TestUnexpectedResult;
+        defer res.deinit(gpa);
+        const calls = res.calls;
         try std.testing.expectEqual(@as(usize, 1), calls.len);
         try std.testing.expectEqualStrings("get_weather", calls[0].name);
         var args = try std.json.parseFromSlice(std.json.Value, gpa, calls[0].arguments, .{});
         defer args.deinit();
         try std.testing.expectEqualStrings("Paris", args.value.object.get("city").?.string);
         try std.testing.expectEqual(@as(i64, 2), args.value.object.get("days").?.integer);
+        try std.testing.expectEqualStrings("", res.content);
         try std.testing.expectEqualStrings("", qt.visibleToolPreamble(muse_reply));
 
         // Muse reply with explicit `to=user` prose before tool call keeps only user prose in preamble.
@@ -1707,14 +1849,16 @@ test "quicktok (#1668): Muse ATEM, Inkling, dialect detection, XML post-coercion
         const ink_reply =
             "<|message_model|><|content_thinking|>Draft: get_weather<|content_invoke_tool_json|>{\"name\":\"get_weather\",\"args\":{\"city\":\"Wrong\"}}<|end_message|>" ++
             "<|message_model|>get_weather<|content_invoke_tool_json|>{\"name\":\"get_weather\",\"args\":{\"city\":\"Tokyo\",\"days\":4}}<|end_message|>";
-        const calls = (try qt.parseToolCallsFromContentAlloc(gpa, ink_reply, tools_json, true)) orelse return error.TestUnexpectedResult;
-        defer qt.freeParsedToolCalls(gpa, calls);
+        var res = (try qt.parseToolCallsFromContentAlloc(gpa, ink_reply, tools_json, true, .model_stop)) orelse return error.TestUnexpectedResult;
+        defer res.deinit(gpa);
+        const calls = res.calls;
         try std.testing.expectEqual(@as(usize, 1), calls.len);
         try std.testing.expectEqualStrings("get_weather", calls[0].name);
         var args = try std.json.parseFromSlice(std.json.Value, gpa, calls[0].arguments, .{});
         defer args.deinit();
         try std.testing.expectEqualStrings("Tokyo", args.value.object.get("city").?.string);
         try std.testing.expectEqual(@as(i64, 4), args.value.object.get("days").?.integer);
+        try std.testing.expectEqualStrings("", res.content);
         try std.testing.expectEqualStrings("", qt.visibleToolPreamble(ink_reply));
 
         // Inkling with explicit `<|content_text|>` prose before tool call keeps only prose.
@@ -1726,23 +1870,24 @@ test "quicktok (#1668): Muse ATEM, Inkling, dialect detection, XML post-coercion
         // Unclosed `<|content_thinking|>` must not execute calls inside unfinished thought.
         const ink_unclosed =
             "<|message_model|><|content_thinking|>get_weather<|content_invoke_tool_json|>{\"name\":\"get_weather\",\"args\":{\"city\":\"Nope\"}}";
-        try std.testing.expect((try qt.parseToolCallsFromContentAlloc(gpa, ink_unclosed, tools_json, true)) == null);
+        try std.testing.expect((try qt.parseToolCallsFromContentAlloc(gpa, ink_unclosed, tools_json, true, .model_stop)) == null);
 
         // Back-to-back Inkling calls with dropped `<|end_message|>`.
         const ink_back_to_back =
             "<|message_model|>get_weather<|content_invoke_tool_json|>{\"name\":\"get_weather\",\"args\":{\"city\":\"A\"}}" ++
             "<|message_model|>get_weather<|content_invoke_tool_json|>{\"name\":\"get_weather\",\"args\":{\"city\":\"B\"}}<|end_message|>";
-        const b2b_calls = (try qt.parseToolCallsFromContentAlloc(gpa, ink_back_to_back, tools_json, true)) orelse return error.TestUnexpectedResult;
-        defer qt.freeParsedToolCalls(gpa, b2b_calls);
-        try std.testing.expectEqual(@as(usize, 2), b2b_calls.len);
+        var b2b_res = (try qt.parseToolCallsFromContentAlloc(gpa, ink_back_to_back, tools_json, true, .model_stop)) orelse return error.TestUnexpectedResult;
+        defer b2b_res.deinit(gpa);
+        try std.testing.expectEqual(@as(usize, 2), b2b_res.calls.len);
     }
 
-    // 4. Hoist-before-coerce (matches mlx-serve pipeline order) + invalid arguments -> "{}".
+    // 4. Hoist-before-coerce (matches mlx-serve pipeline order) + unreadable arguments drop to null (#1796).
     {
         const hermes_buried =
             "<tool_call>\n{\"name\":\"edit_file\",\"arguments\":{\"edits\":[{\"oldText\":\"a\",\"newText\":\"b\",\"path\":\"src/x.zig\"}]}}\n</tool_call>";
-        const calls = (try qt.parseToolCallsFromContentAlloc(gpa, hermes_buried, tools_json, true)) orelse return error.TestUnexpectedResult;
-        defer qt.freeParsedToolCalls(gpa, calls);
+        var res = (try qt.parseToolCallsFromContentAlloc(gpa, hermes_buried, tools_json, true, .model_stop)) orelse return error.TestUnexpectedResult;
+        defer res.deinit(gpa);
+        const calls = res.calls;
         try std.testing.expectEqual(@as(usize, 1), calls.len);
         try std.testing.expectEqualStrings("edit_file", calls[0].name);
         var args = try std.json.parseFromSlice(std.json.Value, gpa, calls[0].arguments, .{});
@@ -1751,17 +1896,14 @@ test "quicktok (#1668): Muse ATEM, Inkling, dialect detection, XML post-coercion
         try std.testing.expect(args.value.object.get("edits").? == .array);
         try std.testing.expectEqual(@as(usize, 1), args.value.object.get("edits").?.array.items.len);
 
-        // Invalid non-JSON arguments string falls back to "{}" (mlx-serve parse.zig:648-662).
+        // Invalid non-JSON arguments string is marked `.unreadable` and never executes as `{}`.
         const invalid_args = "<tool_call>\n{\"name\":\"get_weather\",\"arguments\":\"oops\"}\n</tool_call>";
-        const bad_calls = (try qt.parseToolCallsFromContentAlloc(gpa, invalid_args, tools_json, true)) orelse return error.TestUnexpectedResult;
-        defer qt.freeParsedToolCalls(gpa, bad_calls);
-        try std.testing.expectEqual(@as(usize, 1), bad_calls.len);
-        try std.testing.expectEqualStrings("get_weather", bad_calls[0].name);
-        try std.testing.expectEqualStrings("{}", bad_calls[0].arguments);
+        try std.testing.expect((try qt.parseToolCallsFromContentAlloc(gpa, invalid_args, tools_json, true, .model_stop)) == null);
     }
 
-    // 4b. JSON nesting depth guard (prevents std.json.Stringify panic past 256 levels):
-    //     128 total levels parse cleanly; 129 and 300 levels return null across all 4 dialects.
+    // 4b. JSON nesting depth limit enforced at every parse inside mlx_serve_text:
+    //     128 total levels parse cleanly; direct JSON, string-encoded arguments, bare arrays,
+    //     and tag-format parameter values past 128 return null (#1742 + #1796).
     {
         const makeNested = struct {
             fn build(a: Allocator, depth: usize) ![]u8 {
@@ -1779,31 +1921,95 @@ test "quicktok (#1668): Muse ATEM, Inkling, dialect detection, XML post-coercion
         defer gpa.free(ok126);
         const hermes_128 = try std.fmt.allocPrint(gpa, "<tool_call>{{\"name\":\"get_weather\",\"arguments\":{{\"city\":{s}}}}}</tool_call>", .{ok126});
         defer gpa.free(hermes_128);
-        const ok_calls = (try qt.parseToolCallsFromContentAlloc(gpa, hermes_128, tools_json, true)) orelse return error.TestUnexpectedResult;
-        defer qt.freeParsedToolCalls(gpa, ok_calls);
-        try std.testing.expectEqual(@as(usize, 1), ok_calls.len);
+        var ok_res = (try qt.parseToolCallsFromContentAlloc(gpa, hermes_128, tools_json, true, .model_stop)) orelse return error.TestUnexpectedResult;
+        defer ok_res.deinit(gpa);
+        try std.testing.expectEqual(@as(usize, 1), ok_res.calls.len);
 
-        // 127 `[` -> 129 total depth -> rejected (null, no panic).
+        // 127 `[` -> 129 total depth -> rejected (null).
         const bad127 = try makeNested(gpa, 127);
         defer gpa.free(bad127);
         const hermes_129 = try std.fmt.allocPrint(gpa, "<tool_call>{{\"name\":\"get_weather\",\"arguments\":{{\"city\":{s}}}}}</tool_call>", .{bad127});
         defer gpa.free(hermes_129);
-        try std.testing.expect((try qt.parseToolCallsFromContentAlloc(gpa, hermes_129, tools_json, true)) == null);
+        try std.testing.expect((try qt.parseToolCallsFromContentAlloc(gpa, hermes_129, tools_json, true, .model_stop)) == null);
 
-        // 300 nested arrays across Qwen XML, Hermes JSON (object + string-encoded), Muse ATEM, and Inkling (object + string-encoded).
+        // Pythonic & Gemma 4 custom boundary: 127 inner arrays (total 128) accepted; 128 inner (129) rejected.
+        const ok127 = try makeNested(gpa, 127);
+        defer gpa.free(ok127);
+        const bad128 = try makeNested(gpa, 128);
+        defer gpa.free(bad128);
+        const py_ok = try std.fmt.allocPrint(gpa, "<|tool_call_start|>[edit_file(edits={s})]<|tool_call_end|>", .{ok127});
+        defer gpa.free(py_ok);
+        var py_ok_res = (try qt.parseToolCallsFromContentAlloc(gpa, py_ok, tools_json, true, .model_stop)) orelse return error.TestUnexpectedResult;
+        defer py_ok_res.deinit(gpa);
+        try std.testing.expectEqual(@as(usize, 1), py_ok_res.calls.len);
+        const py_bad = try std.fmt.allocPrint(gpa, "<|tool_call_start|>[edit_file(edits={s})]<|tool_call_end|>", .{bad128});
+        defer gpa.free(py_bad);
+        try std.testing.expect((try qt.parseToolCallsFromContentAlloc(gpa, py_bad, tools_json, true, .model_stop)) == null);
+
+        const gemma_ok = try std.fmt.allocPrint(gpa, "<|tool_call>call:edit_file{{edits:{s}}}<tool_call|>", .{ok127});
+        defer gpa.free(gemma_ok);
+        var gemma_ok_res = (try qt.parseToolCallsFromContentAlloc(gpa, gemma_ok, tools_json, true, .model_stop)) orelse return error.TestUnexpectedResult;
+        defer gemma_ok_res.deinit(gpa);
+        try std.testing.expectEqual(@as(usize, 1), gemma_ok_res.calls.len);
+        const gemma_bad = try std.fmt.allocPrint(gpa, "<|tool_call>call:edit_file{{edits:{s}}}<tool_call|>", .{bad128});
+        defer gpa.free(gemma_bad);
+        try std.testing.expect((try qt.parseToolCallsFromContentAlloc(gpa, gemma_bad, tools_json, true, .model_stop)) == null);
+
+        // Bare JSON array past depth limit (item 1 depth 128, array depth 129), raw & fenced -> null (never falls back to item 1).
+        const bare_arr = try std.fmt.allocPrint(gpa, "[{{\"name\":\"edit_file\",\"arguments\":{{\"edits\":{s}}}}},{{\"name\":\"get_weather\",\"arguments\":{{\"city\":\"Paris\"}}}}]", .{ok126});
+        defer gpa.free(bare_arr);
+        const fenced_arr = try std.fmt.allocPrint(gpa, "```json\n{s}\n```", .{bare_arr});
+        defer gpa.free(fenced_arr);
+        try std.testing.expect((try qt.parseToolCallsFromContentAlloc(gpa, bare_arr, tools_json, true, .model_stop)) == null);
+        try std.testing.expect((try qt.parseToolCallsFromContentAlloc(gpa, fenced_arr, tools_json, true, .model_stop)) == null);
+
+        // 130 unmatched `[` inside a JSON string argument (`[0m` x 130) must stay a valid tool call.
+        var ansi130: std.ArrayList(u8) = .empty;
+        defer ansi130.deinit(gpa);
+        for (0..130) |_| try ansi130.appendSlice(gpa, "[0m");
+        const hermes_ansi = try std.fmt.allocPrint(gpa, "<tool_call>{{\"name\":\"get_weather\",\"arguments\":{{\"city\":\"{s}\"}}}}</tool_call>", .{ansi130.items});
+        defer gpa.free(hermes_ansi);
+        var ansi_res = (try qt.parseToolCallsFromContentAlloc(gpa, hermes_ansi, tools_json, true, .model_stop)) orelse return error.TestUnexpectedResult;
+        defer ansi_res.deinit(gpa);
+        try std.testing.expectEqual(@as(usize, 1), ansi_res.calls.len);
+        try std.testing.expectEqualStrings("get_weather", ansi_res.calls[0].name);
+        var ansi_args = try std.json.parseFromSlice(std.json.Value, gpa, ansi_res.calls[0].arguments, .{});
+        defer ansi_args.deinit();
+        try std.testing.expectEqualStrings(ansi130.items, ansi_args.value.object.get("city").?.string);
+
+        // 300 nested arrays (and unclosed 300-`[` params across all tag formats): every one drops to null.
         const deep300 = try makeNested(gpa, 300);
         defer gpa.free(deep300);
-        const deep_cases = [_][]u8{
-            try std.fmt.allocPrint(gpa, "<tool_call>\n<function=edit_file>\n<parameter=edits>{s}</parameter>\n</function>\n</tool_call>", .{deep300}),
+        const open300: [300]u8 = @splat('[');
+        const edit_tools =
+            \\[{"type":"function","function":{"name":"edit_file","parameters":{"type":"object","properties":{"path":{"type":"string"},"edits":{"type":"array"}}}}}]
+        ;
+        const drop_cases = [_][]u8{
             try std.fmt.allocPrint(gpa, "<tool_call>{{\"name\":\"edit_file\",\"arguments\":{{\"edits\":{s}}}}}</tool_call>", .{deep300}),
             try std.fmt.allocPrint(gpa, "<tool_call>{{\"name\":\"edit_file\",\"arguments\":\"{{\\\"edits\\\":{s}}}\"}}</tool_call>", .{deep300}),
-            try std.fmt.allocPrint(gpa, "<|start|>assistant to=edit_file<|message|><atem:function_calls><atem:invoke name=\"edit_file\"><atem:parameter name=\"edits\">{s}</atem:parameter></atem:invoke></atem:function_calls><|eot|>", .{deep300}),
             try std.fmt.allocPrint(gpa, "<|message_model|>edit_file<|content_invoke_tool_json|>{{\"name\":\"edit_file\",\"args\":{{\"edits\":{s}}}}}<|end_message|>", .{deep300}),
             try std.fmt.allocPrint(gpa, "<|message_model|>edit_file<|content_invoke_tool_json|>{{\"name\":\"edit_file\",\"args\":\"{{\\\"edits\\\":{s}}}\"}}<|end_message|>", .{deep300}),
+            try std.fmt.allocPrint(gpa, "[TOOL_CALLS]edit_file[ARGS]{{\"edits\":{s}}}", .{deep300}),
+            try std.fmt.allocPrint(gpa, "[TOOL_CALLS]edit_file[ARGS]{{\"edits\":{s}", .{&open300}),
+            try std.fmt.allocPrint(gpa, "<tool_call>{{\"name\":\"edit_file\",\"arguments\":{{\"edits\":{s}", .{&open300}),
+            try std.fmt.allocPrint(gpa, "<ctrl3>{{\"name\":\"edit_file\",\"arguments\":{{\"edits\":{s}", .{&open300}),
+            try std.fmt.allocPrint(gpa, "<|tool_call>call:edit_file{{\"edits\":{s}}}<tool_call|>", .{deep300}),
+            // Tag-format over-deep closed & unclosed (including deepseek-64's 4 paths, bare & after 1 complete param).
+            try std.fmt.allocPrint(gpa, "<tool_call>\n<function=edit_file>\n<parameter=edits>{s}</parameter>\n</function>\n</tool_call>", .{deep300}),
+            try std.fmt.allocPrint(gpa, "<|start|>assistant to=edit_file<|message|><atem:function_calls><atem:invoke name=\"edit_file\"><atem:parameter name=\"edits\">{s}</atem:parameter></atem:invoke></atem:function_calls><|eot|>", .{deep300}),
+            try std.fmt.allocPrint(gpa, "<tool_call>\n<function=edit_file>\n<parameter=edits>{s}", .{&open300}),
+            try std.fmt.allocPrint(gpa, "<tool_call>\n<function=edit_file>\n<parameter=edits>{s}</tool_call>", .{&open300}),
+            try std.fmt.allocPrint(gpa, "<function name=\"edit_file\"><param name=\"edits\">{s}", .{&open300}),
+            try std.fmt.allocPrint(gpa, "<tool_call:opensource>edit_file<tool_sep:opensource><arg_key:opensource>edits</arg_key:opensource><arg_value:opensource>{s}", .{&open300}),
+            try std.fmt.allocPrint(gpa, "<｜DSML｜invoke name=\"edit_file\"><｜DSML｜parameter name=\"edits\" string=\"false\">{s}", .{&open300}),
+            try std.fmt.allocPrint(gpa, "<tool_call>\n<function=edit_file>\n<parameter=path>a.zig</parameter>\n<parameter=edits>{s}", .{&open300}),
+            try std.fmt.allocPrint(gpa, "<function name=\"edit_file\"><param name=\"path\">a.zig</param><param name=\"edits\">{s}", .{&open300}),
+            try std.fmt.allocPrint(gpa, "<tool_call:opensource>edit_file<tool_sep:opensource><arg_key:opensource>path</arg_key:opensource><arg_value:opensource>a.zig</arg_value:opensource><arg_key:opensource>edits</arg_key:opensource><arg_value:opensource>{s}", .{&open300}),
+            try std.fmt.allocPrint(gpa, "<｜DSML｜invoke name=\"edit_file\"><｜DSML｜parameter name=\"path\" string=\"true\">a.zig</｜DSML｜parameter><｜DSML｜parameter name=\"edits\" string=\"false\">{s}", .{&open300}),
         };
-        defer for (deep_cases) |c| gpa.free(c);
-        for (deep_cases) |c| {
-            try std.testing.expect((try qt.parseToolCallsFromContentAlloc(gpa, c, tools_json, true)) == null);
+        defer for (drop_cases) |c| gpa.free(c);
+        for (drop_cases) |c| {
+            try std.testing.expect((try qt.parseToolCallsFromContentAlloc(gpa, c, edit_tools, true, .model_stop)) == null);
         }
     }
 
@@ -2613,6 +2819,88 @@ fn expectLastError(want: []const u8) !void {
     try std.testing.expect(std.mem.indexOf(u8, text, want) != null);
 }
 
+test "quicktok (#1880): the template gets the role developer unchanged, as in transformers" {
+    const gpa = std.testing.allocator;
+    var tpl = try qt.Template.open(gpa, "{% for m in messages %}{{ m.role }};{% endfor %}", null);
+    defer tpl.deinit();
+    const out = try tpl.renderAlloc(gpa, "{\"messages\":[{\"role\":\"developer\",\"content\":\"rules\"},{\"role\":\"user\",\"content\":\"hi\"}]}", 0);
+    defer gpa.free(out);
+    try std.testing.expectEqualStrings("developer;user;", out);
+}
+
+test "quicktok (#1880): tools inside chat_template_kwargs are refused with the name of the right field" {
+    const gpa = std.testing.allocator;
+    var tpl = try qt.Template.open(gpa, "{{ messages[0].content }}{% if tools %}TOOLS{% endif %}{{ x }}", null);
+    defer tpl.deinit();
+    const messages = "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],";
+    for ([_][]const u8{
+        messages ++ "\"chat_template_kwargs\":{\"tools\":[{\"type\":\"function\"}]}}",
+        messages ++ "\"tools\":[{\"type\":\"function\"}],\"chat_template_kwargs\":{\"tools\":[]}}",
+    }) |req| {
+        try std.testing.expectError(error.InvalidArg, tpl.renderAlloc(gpa, req, 0));
+        try expectLastError("use the top-level field 'tools'");
+    }
+    const ok = try tpl.renderAlloc(gpa, messages ++ "\"chat_template_kwargs\":{\"tools\":null,\"x\":\"y\"}}", 0);
+    defer gpa.free(ok);
+    try std.testing.expectEqualStrings("hiy", ok);
+}
+
+test "quicktok (#1880): a model file that cannot be used is named with the reason and the limit" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const mib = 1024 * 1024;
+    for ([_]struct { file: []const u8, data: []const u8 = "", size: ?u64 = null, err: anyerror, want: []const []const u8 }{
+        .{ .file = "tokenizer.json", .size = 64 * mib + 1, .err = error.TooLarge, .want = &.{ "tokenizer.json", "larger than the limit of 64 MiB" } },
+        .{ .file = "chat_template.jinja", .size = mib + 1, .err = error.TooLarge, .want = &.{ "chat_template.jinja", "larger than the limit of 1 MiB" } },
+        .{ .file = "tokenizer_config.json", .size = 32 * mib + 1, .err = error.TooLarge, .want = &.{ "tokenizer_config.json", "larger than the limit of 32 MiB" } },
+        .{ .file = "tokenizer_config.json", .data = "{\"a\":", .err = error.InvalidTokenizerConfig, .want = &.{"tokenizer_config.json is not valid JSON"} },
+        .{ .file = "special_tokens_map.json", .data = "nope", .err = error.InvalidTokenizerConfig, .want = &.{"special_tokens_map.json is not valid JSON"} },
+        .{ .file = "special_tokens_map.json", .data = "[]", .err = error.InvalidTokenizerConfig, .want = &.{"special_tokens_map.json must be a JSON object"} },
+        .{ .file = "tokenizer_config.json", .data = "{\"chat_template\":1}", .err = error.InvalidTokenizerConfig, .want = &.{ "tokenizer_config.json", "'chat_template'" } },
+    }) |c| {
+        errdefer std.debug.print("{s} {s}\n", .{ c.file, c.want[0] });
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try tmp.dir.writeFile(io, .{ .sub_path = c.file, .data = c.data });
+        if (c.size) |size| {
+            var f = try tmp.dir.openFile(io, c.file, .{ .mode = .read_write });
+            defer f.close(io);
+            try f.setLength(io, size);
+        }
+        const path = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+        defer gpa.free(path);
+        if (std.mem.eql(u8, c.file, "tokenizer.json")) {
+            try std.testing.expectError(c.err, qt.Tokenizer.openModelDir(io, gpa, path));
+        } else {
+            try std.testing.expectError(c.err, qt.Template.openModelDir(gpa, path, null));
+        }
+        for (c.want) |w| try expectLastError(w);
+    }
+
+    // `--chat-template`, with and without a model directory.
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "big.jinja", .data = "" });
+    var f = try tmp.dir.openFile(io, "big.jinja", .{ .mode = .read_write });
+    defer f.close(io);
+    try f.setLength(io, mib + 1);
+    const path = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(path);
+    for ([_]struct { name: []const u8, err: anyerror, want: []const u8 }{
+        .{ .name = "big.jinja", .err = error.TooLarge, .want = "larger than the limit of 1 MiB" },
+        .{ .name = "missing.jinja", .err = error.NotFound, .want = "NotFound" },
+    }) |c| {
+        const custom = try std.fmt.allocPrint(gpa, "{s}/{s}", .{ path, c.name });
+        defer gpa.free(custom);
+        try std.testing.expectError(c.err, qt.Template.openFile(gpa, custom, null));
+        try expectLastError(c.name);
+        try expectLastError(c.want);
+        try std.testing.expectError(c.err, qt.Template.openFileForModelDir(gpa, custom, path));
+        try expectLastError(c.name);
+        try expectLastError(c.want);
+    }
+}
+
 test "quicktok (#1799): a directory with its own template ignores the GGUF files beside it" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
@@ -2726,6 +3014,55 @@ test "quicktok (#1800): a split GGUF without its first shard names that file" {
         const path = try tmp.dir.realPathFileAlloc(io, ".", gpa);
         defer gpa.free(path);
         try std.testing.expectError(error.LoadFailed, qt.Tokenizer.openModelDir(io, gpa, path));
+        try expectLastError(c.text);
+    }
+}
+
+const STALE_ERROR = "left over from an earlier call";
+
+test "quicktok: a model directory that cannot be opened is named in the error" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(path);
+    const gone = try std.fmt.allocPrint(gpa, "{s}/gone", .{path});
+    defer gpa.free(gone);
+    qt.diag.set(STALE_ERROR);
+    try std.testing.expectError(error.NotFound, qt.Template.openModelDir(gpa, gone, null));
+    try expectLastError("/gone (NotFound)");
+
+    // A directory in the place of a template file: the error names the folder too.
+    try tmp.dir.createDirPath(io, "additional_chat_templates/tool_use.jinja");
+    qt.diag.set(STALE_ERROR);
+    try std.testing.expectError(error.NotRegular, qt.Template.openModelDir(gpa, path, "tool_use"));
+    try expectLastError("cannot read additional_chat_templates/tool_use.jinja (NotRegular)");
+    try tmp.dir.deleteTree(io, "additional_chat_templates");
+
+    // A link to itself cannot be opened by any user, root included.
+    try tmp.dir.symLink(io, "additional_chat_templates", "additional_chat_templates", .{});
+    qt.diag.set(STALE_ERROR);
+    if (qt.Template.openModelDir(gpa, path, "tool_use")) |opened| {
+        var tpl = opened;
+        tpl.deinit();
+        return error.TestUnexpectedResult;
+    } else |_| {}
+    try expectLastError("cannot read additional_chat_templates (");
+}
+
+test "quicktok: a Sequence element without a type is named in the error" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    for ([_]struct { find: []const u8, put: []const u8, text: []const u8 }{
+        .{ .find = "\"normalizer\": null", .put = "\"normalizer\": {\"type\":\"Sequence\",\"normalizers\":[{\"type\":\"Prepend\"},{}]}", .text = "tokenizer.json Sequence normalizer element needs a string 'type'" },
+        .{ .find = "\"pre_tokenizer\": {", .put = "\"pre_tokenizer\": {\"type\":\"Sequence\",\"pretokenizers\":[{\"type\":7},{}]}, \"unused\": {", .text = "tokenizer.json Sequence pre_tokenizer element needs a string 'type'" },
+        .{ .find = "\"decoder\": {", .put = "\"decoder\": {\"type\":\"Sequence\",\"decoders\":[{\"type\":\"Replace\"},{\"type\":\"ByteFallback\"},{\"type\":\"Fuse\"},{}]}, \"unused\": {", .text = "tokenizer.json Sequence decoder element needs a string 'type'" },
+    }) |c| {
+        const json = try std.mem.replaceOwned(u8, gpa, SYNTHETIC_BPE_SPECIAL_JSON, c.find, c.put);
+        defer gpa.free(json);
+        qt.diag.set(STALE_ERROR);
+        try std.testing.expectError(error.LoadFailed, qt.Tokenizer.openJsonBytes(io, gpa, json));
         try expectLastError(c.text);
     }
 }

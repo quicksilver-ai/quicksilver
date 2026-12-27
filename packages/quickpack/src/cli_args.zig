@@ -528,7 +528,7 @@ pub const COMMANDS = [_]Spec{
     .{
         .id = .trust_group,
         .name = "trust",
-        .summary = "Manage trusted third-party publisher SSH keys (~/.config/qpk/allowed_signers)",
+        .summary = "Manage trusted third-party publisher SSH keys (${XDG_CONFIG_HOME:-~/.config}/qpk/allowed_signers)",
         .sub = &TRUST_SUBS,
     },
     .{

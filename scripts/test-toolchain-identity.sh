@@ -194,7 +194,8 @@ while [ "\$#" -gt 0 ]; do
   esac
 done
 if [ -n "\$out" ]; then
-  /usr/bin/python3 - "\$out" "\$STATE" "\$air_in" <<'PY'
+  # The system python3 does not start with the fake DEVELOPER_DIR of this test.
+  env -u DEVELOPER_DIR /usr/bin/python3 - "\$out" "\$STATE" "\$air_in" <<'PY'
 import os, pathlib, struct, sys
 out_path, state_dir, air_in = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2]), sys.argv[3]
 plat_str = (state_dir / "sdk_ver").read_text().strip()
@@ -989,7 +990,7 @@ fi
 # K11i: Byte cap shrinks over-cap cache below cap, preserves entries used by this run, and cleans old .tmp.* orphans.
 k11_cap_cache="$k11_dir/cap-cache"
 mkdir -p "$k11_cap_cache"
-# Seed 3 distinct units (each envelope is 112 + 8 = 120 bytes; 3 entries = 360 bytes).
+# Seed 3 distinct units; the cap below is taken from the size of one entry.
 for u_idx in 1 2 3; do
   printf 'kernel void _qs_k11_cap_%d(device int* p [[buffer(0)]]) { p[0] = %d; }\n' "$u_idx" "$u_idx" > "$k11_dir/cap_${u_idx}.metal"
 done
@@ -1002,21 +1003,23 @@ k11_shard_dir="$(dirname "$(find "$k11_cap_cache/v1" -type f -name '*.qscache' |
 k11_orphan_tmp="$k11_shard_dir/.tmp.99999.0.deadbeef0001"
 printf 'orphan-tmp' > "$k11_orphan_tmp"
 touch -t 202001010000 "$k11_orphan_tmp"
-# Run with cap=150 bytes (fits exactly 1 entry = 120 bytes) using cap2: must evict cap1 & cap3, keep cap2, delete orphan.
+k11i_entry="$(find "$k11_cap_cache/v1" -type f -name '*.qscache' | head -n 1)"
+k11i_cap=$(($(wc -c < "$k11i_entry") * 5 / 4))
+# Run with a cap that fits exactly 1 entry (1.25 times its size) using cap2: must evict cap1 & cap3, keep cap2, delete orphan.
 reset_hits
-"$QS_AOT" "$k11_dir/out_cap_prune" --cache-dir "$k11_cap_cache" --cache-max-bytes 150 --identity-file "$k11_id1" --probe-file "$k11_pr1" \
+"$QS_AOT" "$k11_dir/out_cap_prune" --cache-dir "$k11_cap_cache" --cache-max-bytes "$k11i_cap" --identity-file "$k11_id1" --probe-file "$k11_pr1" \
   --test-unit "cap2:mlx_safe:metal3.2:$k11_dir/cap_2.metal" >"$k11_dir/cap1.out" 2>"$k11_dir/cap1.err"
 k11i_h_run="$(hit_count)"
 k11i_rem_count="$(find "$k11_cap_cache/v1" -type f -name '*.qscache' | wc -l | tr -d ' ')"
 k11i_rem_bytes="$(find "$k11_cap_cache/v1" -type f -name '*.qscache' -exec wc -c {} + | awk 'END{print $1+0}')"
 # Follow-up run of cap2 MUST still hit cache (0 compiles) because cap2 was kept.
 reset_hits
-"$QS_AOT" "$k11_dir/out_cap_after" --cache-dir "$k11_cap_cache" --cache-max-bytes 150 --identity-file "$k11_id1" --probe-file "$k11_pr1" \
+"$QS_AOT" "$k11_dir/out_cap_after" --cache-dir "$k11_cap_cache" --cache-max-bytes "$k11i_cap" --identity-file "$k11_id1" --probe-file "$k11_pr1" \
   --test-unit "cap2:mlx_safe:metal3.2:$k11_dir/cap_2.metal" >"$k11_dir/cap2.out" 2>"$k11_dir/cap2.err"
 k11i_h_after="$(hit_count)"
-if [ "$k11i_h_run" -eq 0 ] && [ "$k11i_rem_count" -eq 1 ] && [ "$k11i_rem_bytes" -le 150 ] \
+if [ "$k11i_h_run" -eq 0 ] && [ "$k11i_rem_count" -eq 1 ] && [ "$k11i_rem_bytes" -le "$k11i_cap" ] \
    && [ "$k11i_h_after" -eq 0 ] && [ ! -e "$k11_orphan_tmp" ]; then
-  pass "K11i over-cap cache prunes to <=cap (${k11i_rem_bytes}B <= 150B), keeps run-used entry (hits=0), and removes stale .tmp orphan"
+  pass "K11i over-cap cache prunes to <=cap (${k11i_rem_bytes}B <= ${k11i_cap}B), keeps run-used entry (hits=0), and removes stale .tmp orphan"
 else
   fail "K11i cache cap/eviction/orphan cleanup" "run=$k11i_h_run count=$k11i_rem_count bytes=$k11i_rem_bytes after=$k11i_h_after orphan_exists=$([ -e "$k11_orphan_tmp" ] && echo 1 || echo 0)"
 fi

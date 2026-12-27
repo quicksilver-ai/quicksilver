@@ -308,6 +308,7 @@ expect_validation_refused() {
 
 R_M1="$TMP/val-non-apache"
 make_monorepo "$R_M1"
+git_f "$R_M1" remote add origin "https://github.com/quicksilver-ai/quicksilver.git"
 cat > "$R_M1/packages/pkg-a/quickpack.yaml" <<'YAML'
 package:
   name: pkg-a
@@ -315,7 +316,7 @@ package:
   license: MIT
 YAML
 git_f "$R_M1" add -A && git_f "$R_M1" commit -qm "non-apache"
-expect_validation_refused "T06d non-Apache license refused with exact message and zero tags" "$R_M1" "package.license must be Apache-2.0"
+expect_validation_refused "T06d official quicksilver-ai/* non-Apache license refused with exact message and zero tags" "$R_M1" "package.license must be Apache-2.0 for official quicksilver-ai/* packages"
 
 R_M2="$TMP/val-missing-lic"
 make_monorepo "$R_M2"
@@ -325,7 +326,36 @@ package:
   version: 0.1.0
 YAML
 git_f "$R_M2" add -A && git_f "$R_M2" commit -qm "missing-lic"
-expect_validation_refused "T06e missing license refused with exact message and zero tags" "$R_M2" "package.license must be Apache-2.0"
+expect_validation_refused "T06e missing license refused with exact message and zero tags" "$R_M2" "package.license must be a valid SPDX license identifier"
+
+R_M2B="$TMP/val-third-party-mit"
+make_monorepo "$R_M2B"
+cat > "$R_M2B/packages/pkg-a/LICENSE" <<'TXT'
+MIT License
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.
+TXT
+cat > "$R_M2B/packages/pkg-a/quickpack.yaml" <<'YAML'
+package:
+  name: pkg-a
+  version: 0.1.0
+  license: MIT
+YAML
+git_f "$R_M2B" add -A && git_f "$R_M2B" commit -qm "third-party mit"
+if (cd "$R_M2B" && "$QPK_BIN" publish --check >/dev/null 2>&1); then
+  pass "T06e2 third-party valid SPDX license (MIT) accepted by publish --check"
+else
+  fail "T06e2 third-party MIT" "expected --check pass for third-party MIT package"
+fi
 
 R_M3="$TMP/val-bad-semver"
 make_monorepo "$R_M3"

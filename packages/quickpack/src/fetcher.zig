@@ -4107,14 +4107,7 @@ pub fn installDepWithOptions(
                             }
                             if (!options.allow_resolution) {
                                 if (options.locked_archive_sha256) |locked_ash| {
-                                    // Under D3, `quickpack.lock` pins the source archive SHA-256;
-                                    // accept legacy pre-D3 locks that pinned the chosen asset's SHA-256
-                                    // only when `locked_archive_name` also matches `sel.asset_name`.
-                                    const matches_source = std.ascii.eqlIgnoreCase(&sel.source_sha256, locked_ash);
-                                    const matches_legacy_named = options.locked_archive_name != null and
-                                        std.mem.eql(u8, options.locked_archive_name.?, sel.asset_name) and
-                                        std.ascii.eqlIgnoreCase(&sel.sha256, locked_ash);
-                                    if (!matches_source and !matches_legacy_named) {
+                                    if (!sel.matchesLockedArchive(options.locked_archive_name, locked_ash)) {
                                         std.debug.print(
                                             "qpk: locked release archive digest mismatch for '{s}' (locked={s}, remote_source={s})\n",
                                             .{ dep.name, locked_ash, sel.source_sha256 },
@@ -7348,6 +7341,8 @@ pub const max_archive_uncompressed_bytes: u64 = 16 * 1024 * 1024 * 1024;
 pub const ArchiveLimits = struct {
     max_entries: usize = max_archive_entries,
     max_uncompressed_bytes: u64 = max_archive_uncompressed_bytes,
+    /// Listing text that qpk keeps in memory: the names and the details together.
+    max_listing_bytes: usize = tools.MAX_ARCHIVE_LISTING_BYTES,
 };
 
 /// Effective extraction limits for a dependency: manifest `limits:` overrides
@@ -7389,6 +7384,7 @@ fn validateArchiveWithLimitsAndPolicy(
         .archive_path = path,
         .archive_verbose = false,
         .max_entries = limits.max_entries,
+        .max_listing_bytes = limits.max_listing_bytes,
         .env_lookup = tool_env,
     }) catch |err| {
         if (err == error.ArchiveTooLarge) {
@@ -7401,6 +7397,8 @@ fn validateArchiveWithLimitsAndPolicy(
         .archive_path = path,
         .archive_verbose = true,
         .max_entries = limits.max_entries,
+        .max_listing_bytes = limits.max_listing_bytes,
+        .listing_bytes_kept = names_res.stdout.len,
         .env_lookup = tool_env,
     }) catch |err| {
         if (err == error.ArchiveTooLarge) {

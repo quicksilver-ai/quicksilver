@@ -6,6 +6,7 @@ const qs = @import("quicksilver");
 const quickllm = @import("quickllm");
 const quickcache = @import("quickcache");
 const llm = @import("quickgroup_llm_host").llm;
+const ops_host = @import("quickgroup_ops_host");
 const llm_ref = @import("qs_test_support").llm_ref;
 const test_operands = @import("qs_test_support").test_operands;
 const common = @import("qs_test_support").gpu_common;
@@ -93,11 +94,11 @@ test "native llm: feed-forward prefill and decode match direct dispatch" {
 
         var cb = try ctx.beginCommandBuffer(false);
         var enc = try cb.beginCompute();
-        try qs.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, x.tensor, n.tensor, h.tensor, 1e-5, .fast_lossless);
-        try qs.ops.bf16GemmNt(ctx.dev, &ctx.pipelines, &enc, h.tensor, up.tensor, pair.tensor, .fast_lossless);
+        try ops_host.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, x.tensor, n.tensor, h.tensor, 1e-5, .fast_lossless);
+        try ops_host.ops.bf16GemmNt(ctx.dev, &ctx.pipelines, &enc, h.tensor, up.tensor, pair.tensor, .fast_lossless);
         try llm.fusedSwiglu(ctx.dev, &ctx.pipelines, &enc, pair.tensor, act.tensor);
-        try qs.ops.bf16GemmNt(ctx.dev, &ctx.pipelines, &enc, act.tensor, down.tensor, projection.tensor, .fast_lossless);
-        try qs.ops.elemwiseBf16(ctx.dev, &ctx.pipelines, &enc, x.tensor, projection.tensor, expected.tensor, .add);
+        try ops_host.ops.bf16GemmNt(ctx.dev, &ctx.pipelines, &enc, act.tensor, down.tensor, projection.tensor, .fast_lossless);
+        try ops_host.ops.elemwiseBf16(ctx.dev, &ctx.pipelines, &enc, x.tensor, projection.tensor, expected.tensor, .add);
         enc.end();
         _ = try cb.commitAndWait();
 
@@ -240,7 +241,7 @@ test "native llm: append, cancel and attend over a bounded KV prefix" {
         var cb = try ctx.beginCommandBuffer(true);
         defer cb.release();
         var enc = try cb.beginCompute();
-        try qs.ops.kvAppendPairBf16(ctx.dev, &ctx.pipelines, &enc, k_cancel.tensor, v_cancel.tensor, cache_k.tensor, cache_v.tensor, 0);
+        try ops_host.ops.kvAppendPairBf16(ctx.dev, &ctx.pipelines, &enc, k_cancel.tensor, v_cancel.tensor, cache_k.tensor, cache_v.tensor, 0);
         enc.end();
     }
     try std.testing.expectEqualSlices(u16, ref_k, try cache_k.logical(u16));
@@ -270,7 +271,7 @@ test "native llm: append, cancel and attend over a bounded KV prefix" {
         {
             var cb = try ctx.beginCommandBuffer(true);
             var enc = try cb.beginCompute();
-            try qs.ops.kvAppendPairBf16(ctx.dev, &ctx.pipelines, &enc, k_step.tensor, v_step.tensor, cache_k.tensor, cache_v.tensor, @intCast(ref_len));
+            try ops_host.ops.kvAppendPairBf16(ctx.dev, &ctx.pipelines, &enc, k_step.tensor, v_step.tensor, cache_k.tensor, cache_v.tensor, @intCast(ref_len));
             enc.end();
             _ = try cb.commitAndWait();
         }
@@ -2584,8 +2585,8 @@ test "gpu: llm Layer 1 explicit fusion and Layer 2 step-recording auto-fusion bi
         var cb = try ctx.beginCommandBuffer(false);
         defer cb.release();
         var enc = try cb.beginCompute();
-        try qs.ops.elemwiseBf16(ctx.dev, &ctx.pipelines, &enc, x.tensor, r.tensor, s_un, .add);
-        try qs.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, s_un, w.tensor, n_un, 1e-6, .fast_lossless);
+        try ops_host.ops.elemwiseBf16(ctx.dev, &ctx.pipelines, &enc, x.tensor, r.tensor, s_un, .add);
+        try ops_host.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, s_un, w.tensor, n_un, 1e-6, .fast_lossless);
         try llm.rmsNormResidual(ctx.dev, &ctx.pipelines, &enc, x.tensor, r.tensor, w.tensor, s_fu, n_fu, 1e-6);
         enc.end();
         _ = try cb.commitAndWait();
@@ -3534,8 +3535,8 @@ test "gpu: #225 Lane A KvPool contiguous_mode bit-exact vs ops.kvAppendPairBf16 
     {
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
-        try qs.ops.kvAppendPairBf16(ctx.dev, &ctx.pipelines, &enc, kp_bhsd.tensor, vp_bhsd.tensor, kc_contig.tensor, vc_contig.tensor, 0);
-        try qs.ops.kvAppendPairBf16(ctx.dev, &ctx.pipelines, &enc, kd_bhsd.tensor, vd_bhsd.tensor, kc_contig.tensor, vc_contig.tensor, S_PFX);
+        try ops_host.ops.kvAppendPairBf16(ctx.dev, &ctx.pipelines, &enc, kp_bhsd.tensor, vp_bhsd.tensor, kc_contig.tensor, vc_contig.tensor, 0);
+        try ops_host.ops.kvAppendPairBf16(ctx.dev, &ctx.pipelines, &enc, kd_bhsd.tensor, vd_bhsd.tensor, kc_contig.tensor, vc_contig.tensor, S_PFX);
         var kc_view = kc_contig.tensor;
         var vc_view = vc_contig.tensor;
         kc_view.shape[2] = @intCast(S_PFX + S_DEC);

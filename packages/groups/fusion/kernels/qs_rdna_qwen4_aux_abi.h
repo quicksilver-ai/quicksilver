@@ -74,8 +74,8 @@ QS_STATIC_ASSERT(sizeof(QsQsaIprepParams) == 16, "");
 struct QsQsaPoolF16Params {
     qs_u32 first_block;
     qs_u32 n_blocks;
-    qs_u32 _pad0;
-    qs_u32 _pad1;
+    float rope_theta;
+    float eps;
 };
 QS_STATIC_ASSERT(sizeof(QsQsaPoolF16Params) == 16, "");
 
