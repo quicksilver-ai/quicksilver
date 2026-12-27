@@ -1000,6 +1000,21 @@ def main():
             ], cwd=repo_dir, env=base_env, check=False)
             assert r_no_relpem.returncode != 0 and "--asset release.pem" in r_no_relpem.stderr, r_no_relpem.stderr
 
+            # The qpk archive gets the same scan as every other archive.
+            extra_tar = os.path.join(t12_stage, "extra", os.path.basename(bin_tar))
+            os.makedirs(os.path.dirname(extra_tar))
+            with tarfile.open(extra_tar, "w:gz") as tf:
+                tf.add(qpk, arcname="qpk")
+                tf.add(quickdevice_bin, arcname="quickdevice")
+                tf.add(quickdevice_bin, arcname="lib/helper")
+            for tar, ok in ((bin_tar, True), (extra_tar, False)):
+                r_aux = run_cmd([
+                    qpk, "publish", "--check", "--remote", "gh_origin", "--package", "pkg-qpk",
+                    "--sign-key", sign_priv, "--asset", tar, "--asset", rel_pem,
+                ], cwd=repo_dir, env=base_env, check=False)
+                assert (r_aux.returncode == 0) == ok, r_aux.stderr
+                assert ok or ("security scan blocked" in r_aux.stderr and "lib/helper" in r_aux.stderr), r_aux.stderr
+
             gh_log_before = len(open(gh_log, encoding="utf-8").readlines())
             orig_t12_slug = state.repo_slug
             state.repo_slug = "quicksilver-ai/quicksilver"
@@ -3110,6 +3125,29 @@ def main():
         assert open(os.path.join(clb_slot, "marker.txt")).read() == "sibling-helper-ok\n"
         assert os.path.isfile(os.path.join(clb_slot, "out/libclanswer" + (".dylib" if host_os == "macos" else ".so")))
 
+        # The paths in a consumer's `patches:` start at the root of the closure, not at the package folder.
+        for pkg, path, old, new, applies in (
+            ("pkg-layout-cl", "packages/pkg-layout-helper/helper.txt", "sibling-helper-ok", "sibling-patched", True),
+            ("pkg-layout-build", "answer.c", "int cl_answer(void) { return 42; }", "int cl_answer(void) { return 43; }", False),
+        ):
+            c_cl_pt = os.path.join(work, f"consumer-t20-patch-{pkg}")
+            os.makedirs(c_cl_pt)
+            with open(os.path.join(c_cl_pt, "fix.patch"), "w") as f:
+                f.write(f"--- a/{path}\n+++ b/{path}\n@@ -1 +1 @@\n-{old}\n+{new}\n")
+            with open(os.path.join(c_cl_pt, "quickpack.yaml"), "w") as f:
+                f.write(
+                    "package:\n  name: c-t20-patch\n  version: 0.1.0\n  license: Apache-2.0\n"
+                    f"libs:\n  {pkg}:\n    source: github\n    repo: demo/monorepo\n"
+                    f"    subdir: packages/{pkg}\n    version: \"^0.1.0\"\n    patches:\n      - fix.patch\n"
+                )
+            r_pt = run_cmd([qpk, "lock", "--endpoint", "cpu"], cwd=c_cl_pt, env=t20_env, check=False)
+            assert (r_pt.returncode == 0) == applies, r_pt.stderr
+            if applies:
+                run_cmd([qpk, "install", "--frozen", "--endpoint", "cpu"], cwd=c_cl_pt, env=t20_env)
+                assert open(os.path.join(c_cl_pt, ".quickpack/libs", pkg, path)).read() == new + "\n"
+            else:
+                assert "patch error" in r_pt.stderr and "does not exist as a regular file" in r_pt.stderr, r_pt.stderr
+
         # An explicit consumer `adapter:` still wins over the closure's own manifest.
         c_cl_ov = os.path.join(work, "consumer-t20-cl-overlay")
         os.makedirs(c_cl_ov, exist_ok=True)
@@ -3260,7 +3298,8 @@ def main():
             locked = lock_text("a")
             assert locked == lock_text("c"), f"{case}: the lock depends on the machine:\n--- A ---\n{locked}\n--- C ---\n{lock_text('c')}"
             assert "adapter: monorepo_closure" in locked, locked
-            for step in (["install", "--frozen"], ["verify"], ["install", "--frozen"], ["install"], ["verify"]):
+            # The scan accepts the declared program of a ready-built package, as the install did (#1958).
+            for step in (["install", "--frozen"], ["verify"], ["install", "--frozen"], ["install"], ["verify"], ["scan", ".quickpack"]):
                 for host, (project, env) in hosts.items():
                     run_cmd([qpk, *step, "--endpoint", "cpu"], cwd=project, env=env)
                     assert lock_text(host) == locked, f"{case}: qpk {' '.join(step)} on {host} changed the lock:\n{lock_text(host)}"

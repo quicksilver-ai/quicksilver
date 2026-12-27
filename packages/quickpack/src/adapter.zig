@@ -1358,27 +1358,6 @@ fn wrapBuildSpecForSubdirAlloc(a: Allocator, subdir: []const u8, bs: *const mani
     };
 }
 
-/// `Manifest.serialize` plus `package.kind` and `package.header`. `serialize` itself must not write
-/// them: the lock fingerprint hashes its output, so every existing lock would drift.
-fn serializeWithKindAndHeaderAlloc(a: Allocator, m: *const manifest.Manifest) ![]u8 {
-    const base = try m.serialize(a);
-    defer a.free(base);
-    const head = "schema: 1\npackage:\n";
-    if (!std.mem.startsWith(u8, base, head)) return error.InvalidAdapter;
-    var aw: std.Io.Writer.Allocating = .init(a);
-    errdefer aw.deinit();
-    const w = &aw.writer;
-    try w.writeAll(head);
-    if (m.package_kind) |pk| try w.print("  kind: {s}\n", .{@tagName(pk)});
-    if (m.package_header) |ph| {
-        try w.writeAll("  header: ");
-        try qsyaml.writeScalar(w, ph);
-        try w.writeByte('\n');
-    }
-    try w.writeAll(base[head.len..]);
-    return aw.toOwnedSlice();
-}
-
 /// Single owner for synthesizing a root `.quickpack-adapted.yaml` from a monorepo closure's
 /// `<source_subdir>/quickpack.yaml` so scan, `prepared_sha256`, `qpk approve`, `store/src/`,
 /// `--rebuild`, `--offline`, `bin:`, and transitive deps operate on the verified closure (#1807).
@@ -1387,7 +1366,7 @@ pub fn synthesizeFromMonorepoClosure(
     io: std.Io,
     closure_dir: []const u8,
     source_subdir: []const u8,
-    expected_pkg_name: []const u8,
+    expected_pkg_name: ?[]const u8,
 ) !AdaptedPackage {
     const dep_manifest = @import("dep_manifest.zig");
     const norm_sub = manifest.normalizeRelativeSubdir(source_subdir) orelse return error.InvalidAdapter;
@@ -1401,19 +1380,22 @@ pub fn synthesizeFromMonorepoClosure(
         else => return error.InvalidAdapter,
     }) orelse {
         std.debug.print(
-            "qpk: closure archive is missing '{s}/quickpack.yaml' for package '{s}'\n",
-            .{ norm_sub, expected_pkg_name },
+            "qpk: closure is missing '{s}/quickpack.yaml' for package '{s}'\n",
+            .{ norm_sub, expected_pkg_name orelse std.fs.path.basename(norm_sub) },
         );
         return error.InvalidAdapter;
     };
     errdefer sub_m.deinit();
 
-    if (!std.mem.eql(u8, sub_m.name, expected_pkg_name)) {
-        std.debug.print(
-            "qpk: closure manifest at '{s}/quickpack.yaml' declares package '{s}', expected '{s}'\n",
-            .{ norm_sub, sub_m.name, expected_pkg_name },
-        );
-        return error.InvalidAdapter;
+    // A release declares the package name; a commit declares none.
+    if (expected_pkg_name) |want| {
+        if (!std.mem.eql(u8, sub_m.name, want)) {
+            std.debug.print(
+                "qpk: closure manifest at '{s}/quickpack.yaml' declares package '{s}', expected '{s}'\n",
+                .{ norm_sub, sub_m.name, want },
+            );
+            return error.InvalidAdapter;
+        }
     }
 
     if (sub_m.package_header) |ph| {
@@ -1461,7 +1443,7 @@ pub fn synthesizeFromMonorepoClosure(
         }
     }
 
-    const yaml_out = try serializeWithKindAndHeaderAlloc(allocator, &sub_m);
+    const yaml_out = try sub_m.serialize(allocator);
     errdefer allocator.free(yaml_out);
 
     return .{

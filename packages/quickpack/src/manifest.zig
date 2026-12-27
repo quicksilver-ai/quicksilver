@@ -10,7 +10,7 @@ const semver = @import("semver.zig");
 const manifest_schema = @import("manifest_schema.zig");
 const adapter = @import("adapter.zig");
 const license = @import("license.zig");
-const scanner = @import("scanner.zig");
+const SecurityPolicy = @import("security_policy.zig").SecurityPolicy;
 const store = @import("store.zig");
 const dep_manifest = @import("dep_manifest.zig");
 const patchsrc = @import("patchsrc.zig");
@@ -1530,7 +1530,12 @@ pub const Manifest = struct {
     has_explicit_name: bool = false,
     has_explicit_version: bool = false,
     package_kind: ?DepKind = null,
+    /// `package.kind` as written; `package_kind` is null for a word that qpk does not know.
+    package_kind_text: ?[]u8 = null,
     package_header: ?[]u8 = null,
+    /// Not used by qpk; kept so that `serialize` writes them back.
+    package_language: ?[]u8 = null,
+    package_cli: ?[]u8 = null,
     tag_prefix: ?[]u8 = null,
     publishable: bool = true,
     /// False for a package that only works inside its own repository; qpk refuses to install it (#1784).
@@ -1538,7 +1543,7 @@ pub const Manifest = struct {
     description: ?[]u8 = null,
     license: ?[]u8 = null,
     license_policy: ?license.LicensePolicy = null,
-    security_policy: ?scanner.SecurityPolicy = null,
+    security_policy: ?SecurityPolicy = null,
     endpoints: std.ArrayListUnmanaged([]u8) = .empty,
     entrypoints: EntrypointMap = .empty,
     bin: std.StringArrayHashMapUnmanaged([]u8) = .empty,
@@ -1560,7 +1565,10 @@ pub const Manifest = struct {
         const a = self.allocator;
         a.free(self.name);
         if (self.version) |v| a.free(v);
+        if (self.package_kind_text) |k| a.free(k);
         if (self.package_header) |h| a.free(h);
+        if (self.package_language) |l| a.free(l);
+        if (self.package_cli) |c| a.free(c);
         if (self.tag_prefix) |tp| a.free(tp);
         if (self.description) |d| a.free(d);
         if (self.license) |l| a.free(l);
@@ -1717,6 +1725,7 @@ pub const Manifest = struct {
                     .lib
                 else
                     DepKind.fromString(pk);
+                m.package_kind_text = try allocator.dupe(u8, pk);
             }
             if (pm.getOptionalString("header", null) catch return error.InvalidManifest) |hdr| {
                 if (!isSafeRelPath(hdr)) return error.InvalidManifest;
@@ -1726,8 +1735,12 @@ pub const Manifest = struct {
                 if (!isSafeName(tp)) return error.InvalidManifest;
                 m.tag_prefix = try allocator.dupe(u8, tp);
             }
-            _ = pm.getOptionalString("language", null) catch return error.InvalidManifest;
-            _ = pm.getOptionalString("cli", null) catch return error.InvalidManifest;
+            if (pm.getOptionalString("language", null) catch return error.InvalidManifest) |lang| {
+                m.package_language = try allocator.dupe(u8, lang);
+            }
+            if (pm.getOptionalString("cli", null) catch return error.InvalidManifest) |cli| {
+                m.package_cli = try allocator.dupe(u8, cli);
+            }
             break :blk_pm pm;
         } else root_map;
 
@@ -1769,7 +1782,7 @@ pub const Manifest = struct {
 
         if (root_map.get("security")) |sec_val| {
             const sec_map = sec_val.asMap("security", null) catch return error.InvalidManifest;
-            m.security_policy = try scanner.SecurityPolicy.parseFromMap(allocator, sec_map);
+            m.security_policy = try SecurityPolicy.parseFromMap(allocator, sec_map);
         }
 
         if (root_map.getOptionalList("endpoints", null) catch return error.InvalidEndpoint) |eps| {
@@ -1905,7 +1918,29 @@ pub const Manifest = struct {
             try w.writeByte('\n');
         }
 
-        if (purpose == .file and !self.standalone) try w.writeAll("  standalone: false\n");
+        if (purpose == .file) {
+            for ([_]struct { []const u8, ?[]const u8 }{
+                .{ "kind", self.package_kind_text },
+                .{ "header", self.package_header },
+                .{ "language", self.package_language },
+                .{ "cli", self.package_cli },
+            }) |field| {
+                const value = field[1] orelse continue;
+                try w.print("  {s}: ", .{field[0]});
+                try qsyaml.writeScalar(w, value);
+                try w.writeByte('\n');
+            }
+            if (!self.publishable) try w.writeAll("  publish: false\n");
+            if (!self.standalone) try w.writeAll("  standalone: false\n");
+            if (self.endpoints.items.len > 0) {
+                try w.writeAll("\nendpoints:\n");
+                for (self.endpoints.items) |ep| {
+                    try w.writeAll("  - ");
+                    try qsyaml.writeScalar(w, ep);
+                    try w.writeByte('\n');
+                }
+            }
+        }
 
         if (self.license_policy) |*lp| {
             try lp.serializeInto(w, allocator);
@@ -2530,7 +2565,8 @@ fn isBackendFilesSection(section: []const u8) bool {
 
 fn isKnownQpkPathsSection(section: []const u8) bool {
     if (isBackendFilesSection(section)) return true;
-    return std.mem.eql(u8, section, "qpk_packages") or std.mem.eql(u8, section, "qpk_archive");
+    return std.mem.eql(u8, section, "qpk_packages") or std.mem.eql(u8, section, "qpk_archive") or
+        std.mem.eql(u8, section, "quickdevice_files");
 }
 
 fn validateQpkPathsSectionCount(raw: []const u8, section: []const u8) ?usize {
@@ -2620,6 +2656,9 @@ pub const metal_backend_files = parseQpkPathsSectionComptime(@embedFile("qpk_pat
 pub const cuda_backend_files = parseQpkPathsSectionComptime(@embedFile("qpk_paths_tsv"), "cuda_files");
 pub const hip_backend_files = parseQpkPathsSectionComptime(@embedFile("qpk_paths_tsv"), "hip_files");
 pub const rdna4_backend_files = parseQpkPathsSectionComptime(@embedFile("qpk_paths_tsv"), "rdna4_files");
+
+/// Files that build a command package from source at one commit, in the same generated table.
+pub const quickdevice_files = parseQpkPathsSectionComptime(@embedFile("qpk_paths_tsv"), "quickdevice_files");
 
 pub fn backendFilesForKind(kind: backend_catalog.Kind) []const []const u8 {
     return switch (kind) {
@@ -5161,7 +5200,16 @@ test "error-path: Manifest.serialize, Manifest.serializeForFingerprint, Manifest
         \\package:
         \\  name: oom-app
         \\  version: 0.1.0
+        \\  description: "An app"
+        \\  license: MIT
+        \\  tag_prefix: oom
+        \\  kind: library
+        \\  header: include/oom.h
+        \\  language: zig
+        \\  cli: oom
+        \\  publish: false
         \\  standalone: false
+        \\endpoints: [metal, cuda]
         \\libs:
         \\  dep:
         \\    source: path
@@ -5169,16 +5217,47 @@ test "error-path: Manifest.serialize, Manifest.serializeForFingerprint, Manifest
         \\
     );
     defer m.deinit();
-    // Only the file has the field: a lock written before the project added it stays valid (#1784).
+    // `qpk add` and `qpk remove` rewrite the file, so it keeps every field of `package:`.
     const file = try m.serialize(gpa);
     defer gpa.free(file);
-    try std.testing.expect(std.mem.indexOf(u8, file, "\n  standalone: false\n") != null);
+    for (PACKAGE_KEYS) |key| {
+        const line = try std.fmt.allocPrint(gpa, "\n  {s}: ", .{key});
+        defer gpa.free(line);
+        if (std.mem.indexOf(u8, file, line) == null) {
+            std.debug.print("package.{s} is not in the written file:\n{s}", .{ key, file });
+            return error.TestExpectedEqual;
+        }
+    }
+    try std.testing.expect(std.mem.indexOf(u8, file, "\n  kind: library\n") != null);
+    var back = try Manifest.parseFromYaml(gpa, file);
+    defer back.deinit();
+    try std.testing.expect(!back.publishable and !back.standalone and back.package_kind.? == .lib);
+    try std.testing.expectEqual(@as(usize, 2), back.endpoints.items.len);
+    const again = try back.serialize(gpa);
+    defer gpa.free(again);
+    try std.testing.expectEqualStrings(file, again);
+
+    // Only the file has the fields that do not change the resolution: a lock written before the
+    // project added one stays valid (#1784).
     const covered = try m.serializeForFingerprint(gpa, true);
     defer gpa.free(covered);
-    m.standalone = true;
-    const without_field = try m.serialize(gpa);
-    defer gpa.free(without_field);
-    try std.testing.expectEqualStrings(without_field, covered);
+    var plain = try Manifest.parseFromYaml(gpa,
+        \\package:
+        \\  name: oom-app
+        \\  version: 0.1.0
+        \\  description: "An app"
+        \\  license: MIT
+        \\  tag_prefix: oom
+        \\libs:
+        \\  dep:
+        \\    source: path
+        \\    path: ../dep
+        \\
+    );
+    defer plain.deinit();
+    const without_fields = try plain.serialize(gpa);
+    defer gpa.free(without_fields);
+    try std.testing.expectEqualStrings(without_fields, covered);
 
     const runs = try qsgate.run(struct {
         fn serializeAll(a: Allocator, man: *const Manifest) !void {

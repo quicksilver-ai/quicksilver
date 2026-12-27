@@ -287,7 +287,13 @@ fn cmdAdd(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
         }
     }
 
-    var dep = package_arg.parseSpec(allocator, spec, explicit_name, explicit_kind) catch |err| {
+    if (explicit_subdir) |sd| {
+        if (!manifest.isSafeSubdir(sd)) {
+            std.debug.print("qpk add: invalid --subdir '{s}' (path traversal, absolute path, backslash, NUL, or .git rejected)\n", .{sd});
+            return error.InvalidSubdir;
+        }
+    }
+    var dep = package_arg.parseSpec(allocator, spec, explicit_name, explicit_kind, explicit_subdir) catch |err| {
         if (err == error.UnsupportedBackendRdna) {
             std.debug.print("qpk add: AMD backends are excluded from this release\n", .{});
         } else if (err == error.InvalidSubdir) {
@@ -301,15 +307,6 @@ fn cmdAdd(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     };
     var dep_owned = true;
     errdefer if (dep_owned) dep.deinit(allocator);
-    if (explicit_subdir) |sd| {
-        if (!manifest.isSafeSubdir(sd)) {
-            std.debug.print("qpk add: invalid --subdir '{s}' (path traversal, absolute path, backslash, NUL, or .git rejected)\n", .{sd});
-            return error.InvalidSubdir;
-        }
-        const dup = try allocator.dupe(u8, sd);
-        if (dep.subdir) |old| allocator.free(old);
-        dep.subdir = dup;
-    }
     if (explicit_version) |ver| {
         manifest.applyExplicitSelectors(allocator, &dep.version, &dep.rev, &dep.ref_from_default, ver, null, null) catch |err| {
             if (err == error.ConflictingRevision) {
@@ -917,7 +914,7 @@ fn runInstallWithGen(
         defer names.deinit(allocator);
         for (inline_specs.items) |spec| {
             if (spec.requiresZig()) needs_zig_preflight = true;
-            var dep = package_arg.parseSpec(allocator, spec, null, null) catch |err| {
+            var dep = package_arg.parseSpec(allocator, spec, null, null, null) catch |err| {
                 if (err == error.UnsupportedBackendRdna) {
                     std.debug.print("qpk install: AMD backends are excluded from this release\n", .{});
                 }
@@ -1039,6 +1036,13 @@ fn runInstallWithGen(
         }
     } else {
         inputs = try resolution.prepare(m);
+        if (offline) {
+            // Only `--weight` gets here. Its files come from the shared store by the digest in the
+            // lock, so the manifest and the patches must still be those of the lock (#1940). The
+            // other packages stay as they are; the store need not hold them.
+            const fm = try resolution.checkFingerprint(&lf, m, triple, null, "qpk");
+            _ = try resolution.preflight(io, &lf, fm.section, m, triple, fm.expected, false, null);
+        }
     }
 
     // Run the pre-download Zig version check ONLY when builds will actually execute
@@ -3923,14 +3927,18 @@ fn scanLockedEntries(
 
 fn verifyStoreTrusted(
     gpa: std.mem.Allocator,
+    io: std.Io,
     store_root_path: []const u8,
     entries: []const manifest.LockEntry,
     target_os: []const u8,
+    section: ?*const manifest.LockSection,
+    project: ?*const manifest.Manifest,
     trusted_files: *std.StringHashMapUnmanaged(void),
 ) !void {
     const wired_kinds = [_]manifest.DepKind{ .backend, .kernel };
     try fetcher.verifyGenerationEntries(gpa, manifest.STORE_DIR, entries, target_os, &wired_kinds);
     try fetcher.runtimeLibrariesEntries(gpa, store_root_path, entries, target_os, null, trusted_files);
+    if (section) |sec| try fetcher.trustAcceptedNativeFiles(gpa, io, store_root_path, sec, project, trusted_files);
 }
 
 /// Single owner for `qpk scan` lockfile validation and verified-store native trust.
@@ -4006,7 +4014,8 @@ fn buildScanTrust(
     }
 
     const verify_ok = blk_v: {
-        verifyStoreTrusted(gpa, store_root_path, sel.entries, sel.target_os, &out.trusted_files) catch |err| {
+        const section = if (sel.section_key) |key| lf.findSection(key) else null;
+        verifyStoreTrusted(gpa, io, store_root_path, sel.entries, sel.target_os, section, m_opt, &out.trusted_files) catch |err| {
             if (err == error.OutOfMemory) return err;
             clearTrustedSet(gpa, &out.trusted_files);
             std.debug.print("qpk scan: store verification failed ({s}); trusting no store binaries\n", .{@errorName(err)});
