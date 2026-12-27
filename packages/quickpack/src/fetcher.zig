@@ -24,6 +24,7 @@ const approval = @import("approval.zig");
 const home_env_mod = @import("home_env.zig");
 const patcher = @import("patcher.zig");
 const patchsrc = @import("patchsrc.zig");
+const short_names = @import("short_names.zig");
 const store = @import("store.zig");
 const dep_manifest = @import("dep_manifest.zig");
 const tools = @import("tools.zig");
@@ -2672,10 +2673,24 @@ const LockIdentity = struct {
 fn closureSubdir(dep: *const manifest.DepSpec) ?[]const u8 {
     if (dep.source != .github and dep.source != .git) return null;
     const sub = manifest.normalizeRelativeSubdir(dep.subdir orelse return null) orelse return null;
-    for (dep.files.items) |rel| {
-        if (isSameOrInside(sub, manifest.normalizeRelativeSubdir(rel) orelse continue)) return sub;
+    return if (fileListHolds(dep.files.items, sub)) sub else null;
+}
+
+fn fileListHolds(files: []const []u8, subdir: []const u8) bool {
+    for (files) |rel| {
+        if (isSameOrInside(subdir, manifest.normalizeRelativeSubdir(rel) orelse continue)) return true;
     }
-    return null;
+    return false;
+}
+
+fn checkFileList(files: []const []u8) FetchError!void {
+    for (files, 0..) |rel, i| {
+        if (!manifest.isSafeSubdir(rel)) return FetchError.PathEscape;
+        for (files[0..i]) |prev| {
+            if (std.mem.eql(u8, prev, rel) or isStrictlyInside(prev, rel) or isStrictlyInside(rel, prev))
+                return FetchError.InvalidSubdir;
+        }
+    }
 }
 
 /// Writes the generated root manifest of a closure into `tree`. `package_name` is the name that a
@@ -3526,11 +3541,14 @@ pub fn bindEdge(
 
 const Staged = struct {
     dir: []u8,
+    /// The file list that the commit itself has for the package (`FileSelection.own_list`).
+    own_files: ?[][]u8 = null,
 };
 
 pub const VerifiedCheckout = struct {
     dir: []u8,
     commit: []u8,
+    own_files: ?[][]u8 = null,
     moved: bool = false,
 
     pub fn deinit(self: *VerifiedCheckout, allocator: Allocator, io: std.Io) void {
@@ -3539,13 +3557,21 @@ pub const VerifiedCheckout = struct {
         }
         allocator.free(self.dir);
         allocator.free(self.commit);
+        if (self.own_files) |files| manifest.freePathList(allocator, files);
     }
+};
+
+const FileSelection = struct {
+    files: []const []u8,
+    /// Set for a first-party closure: the list in the fetched commit replaces `files`, which was
+    /// written for the commit that the user asked for first and may be old.
+    own_list: ?struct { section: []const u8, subdir: []const u8 } = null,
 };
 
 const FetchShape = union(enum) {
     full,
     subdir: []const u8,
-    files: []const []u8,
+    files: FileSelection,
 };
 
 /// Single owner for reading `HEAD^{commit}` from a staged untrusted git checkout, comparing it
@@ -3679,7 +3705,7 @@ fn stageSelection(
     url: []const u8,
     ref: []const u8,
     expected: Expected,
-    files: []const []u8,
+    selection: FileSelection,
     tool_env: tools.EnvLookup,
 ) FetchError!Staged {
     if (expected.len == 64) {
@@ -3691,16 +3717,51 @@ fn stageSelection(
     try tools.runVoid(a, io, .git_untrusted_meta, .{ .git_dir = stage_dir, .git_args = &.{ "update-ref", "--no-deref", "HEAD", "FETCH_HEAD^{commit}" }, .ceiling_dir = ceil, .env_lookup = tool_env });
     var names_res = try tools.run(a, io, .git_untrusted_meta, .{ .git_dir = stage_dir, .git_args = &.{ "ls-tree", "-z", "--name-only", "HEAD" }, .ceiling_dir = ceil, .env_lookup = tool_env });
     defer names_res.deinit(a);
+    const own_files: ?[][]u8 = if (selection.own_list) |own| blk: {
+        // The table goes into the staging folder only; the install copies the listed paths.
+        var found = try tools.run(a, io, .git_untrusted_meta, .{ .git_dir = stage_dir, .git_args = &.{ "ls-tree", "-z", "--name-only", "HEAD", "--", manifest.QPK_PATHS_FILE }, .ceiling_dir = ceil, .env_lookup = tool_env });
+        defer found.deinit(a);
+        if (found.stdout.len == 0) break :blk null;
+        try tools.runVoid(a, io, .git_untrusted_fetch, .{ .git_dir = stage_dir, .git_args = &.{ "--literal-pathspecs", "checkout", "HEAD", "--", manifest.QPK_PATHS_FILE }, .ceiling_dir = ceil, .env_lookup = tool_env });
+        break :blk try commitFileListAlloc(a, stage_dir, own.section, own.subdir);
+    } else null;
+    errdefer if (own_files) |list| manifest.freePathList(a, list);
     var args: std.ArrayList([]const u8) = .empty;
     defer args.deinit(a);
     try args.appendSlice(a, &.{ "--literal-pathspecs", "checkout", "HEAD", "--" });
-    for (files) |rel| try args.append(a, rel);
+    for (own_files orelse selection.files) |rel| try args.append(a, rel);
     var it = std.mem.tokenizeScalar(u8, names_res.stdout, 0);
     while (it.next()) |name| {
         if (license.isLicenseFileName(name) or license.isNoticeFileName(name)) try args.append(a, name);
     }
     try tools.runVoid(a, io, .git_untrusted_fetch, .{ .git_dir = stage_dir, .git_args = args.items, .ceiling_dir = ceil, .env_lookup = tool_env });
-    return .{ .dir = stage_dir };
+    return .{ .dir = stage_dir, .own_files = own_files };
+}
+
+/// The paths that the table in the checkout `stage_dir` lists for the package in `subdir`, or null
+/// when it has no such list. A list with an unsafe path, or without the package itself, is refused.
+fn commitFileListAlloc(a: Allocator, stage_dir: []const u8, section: []const u8, subdir: []const u8) FetchError!?[][]u8 {
+    var dir = store.Dir.openPath(a, stage_dir) catch |err| return hashMapErr(err);
+    defer dir.close();
+    const text = (fsopen.readOptional(a, dir.fd, manifest.QPK_PATHS_FILE, .{
+        .source = .project,
+        .max_bytes = 4 * 1024 * 1024,
+    }) catch |err| return hashMapFsErr(err)) orelse return null;
+    defer a.free(text);
+    const list = (manifest.sectionPathsAlloc(a, text, section) catch |err| switch (err) {
+        error.OutOfMemory => return FetchError.OutOfMemory,
+        error.InvalidQpkPaths => {
+            std.debug.print("qpk: {s} in the fetched commit is not valid\n", .{manifest.QPK_PATHS_FILE});
+            return FetchError.InvalidSubdir;
+        },
+    }) orelse return null;
+    errdefer manifest.freePathList(a, list);
+    try checkFileList(list);
+    if (!fileListHolds(list, subdir)) {
+        std.debug.print("qpk: section {s} of {s} in the fetched commit does not list '{s}'\n", .{ section, manifest.QPK_PATHS_FILE, subdir });
+        return FetchError.InvalidSubdir;
+    }
+    return list;
 }
 
 /// Single entry and exit for all untrusted git dependency fetches (full, subdir sparse/non-sparse,
@@ -3732,7 +3793,7 @@ fn fetchCheckout(
     const stage_ceil = parentDirOf(stage_dir);
 
     const staged: Staged = switch (shape) {
-        .files => |files| try stageSelection(allocator, io, stage_dir, stage_ceil, git_url, target_ref, expected, files, tool_env),
+        .files => |selection| try stageSelection(allocator, io, stage_dir, stage_ceil, git_url, target_ref, expected, selection, tool_env),
         .subdir => |subdir| blk_sub: {
             // Prefer blobless sparse-checkout (`--filter=blob:none --no-checkout` + cone mode)
             // for fast monorepo installs; fall back to standard shallow clone if unsupported.
@@ -3773,7 +3834,10 @@ fn fetchCheckout(
         },
     };
 
-    return try verifyCheckout(allocator, io, staged, expected, target_ref, tool_env);
+    errdefer if (staged.own_files) |list| manifest.freePathList(allocator, list);
+    var verified = try verifyCheckout(allocator, io, staged, expected, target_ref, tool_env);
+    verified.own_files = staged.own_files;
+    return verified;
 }
 
 fn extractCheckoutSubdir(
@@ -4074,13 +4138,7 @@ pub fn installDepWithOptions(
 
     if (dep.files.items.len != 0 and (dep.source == .path or dep.source == .git or dep.source == .github)) {
         if (dep.subdir != null and closureSubdir(dep) == null) return FetchError.InvalidSubdir;
-        for (dep.files.items, 0..) |rel, i| {
-            if (!manifest.isSafeSubdir(rel)) return FetchError.PathEscape;
-            for (dep.files.items[0..i]) |prev| {
-                if (std.mem.eql(u8, prev, rel) or isStrictlyInside(prev, rel) or isStrictlyInside(rel, prev))
-                    return FetchError.InvalidSubdir;
-            }
-        }
+        try checkFileList(dep.files.items);
     }
     try validateOptionalSha256Pin(dep);
 
@@ -4640,7 +4698,10 @@ pub fn installDepWithOptions(
                     target_ref,
                     expected,
                     if (!package_only)
-                        .{ .files = dep.files.items }
+                        .{ .files = .{
+                            .files = dep.files.items,
+                            .own_list = if (short_names.closureEntryFor(dep)) |entry| .{ .section = entry.closure_section.?, .subdir = entry.subdir } else null,
+                        } }
                     else if (dep.subdir) |sd|
                         .{ .subdir = sd }
                     else
@@ -4652,7 +4713,7 @@ pub fn installDepWithOptions(
                 defer verified.deinit(allocator, io);
 
                 if (!package_only) {
-                    try copyCheckoutSelection(allocator, io, verified, install_rel, dep.files.items);
+                    try copyCheckoutSelection(allocator, io, verified, install_rel, verified.own_files orelse dep.files.items);
                     if (closureSubdir(dep)) |sub| closure_subdir = try allocator.dupe(u8, sub);
                 } else if (dep.subdir) |sd| {
                     computed_pre_digest = try extractCheckoutSubdir(allocator, io, verified, sd, install_rel, dep.name);
@@ -10785,6 +10846,35 @@ fn testProbeLowestFd() c_int {
     const fd = std.c.dup(0);
     if (fd >= 0) _ = std.c.close(fd);
     return fd;
+}
+
+test "error-path: commitFileListAlloc, checkFileList" {
+    const qsgate = @import("qsgate");
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const stage = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer gpa.free(stage);
+    try std.testing.expect((try commitFileListAlloc(gpa, stage, "demo_files", "packages/demo")) == null);
+    try tmp.dir.createDirPath(io, "scripts");
+    try tmp.dir.writeFile(io, .{ .sub_path = manifest.QPK_PATHS_FILE, .data = "demo_files\tLICENSE\ndemo_files\tpackages/demo\n" ++
+        "unsafe_files\t../x\ntwice_files\tpackages\ntwice_files\tpackages/demo\n" });
+
+    const runs = try qsgate.run(struct {
+        fn body(a: Allocator, dir: []const u8) !void {
+            const list = (try commitFileListAlloc(a, dir, "demo_files", "packages/demo")).?;
+            defer manifest.freePathList(a, list);
+            if (list.len != 2) return error.TestUnexpectedResult;
+            try checkFileList(list);
+        }
+    }.body, .{stage});
+    try std.testing.expect(runs >= 2);
+
+    try std.testing.expect((try commitFileListAlloc(gpa, stage, "no_files", "packages/demo")) == null);
+    try std.testing.expectError(FetchError.InvalidSubdir, commitFileListAlloc(gpa, stage, "demo_files", "packages/other"));
+    try std.testing.expectError(FetchError.InvalidSubdir, commitFileListAlloc(gpa, stage, "twice_files", "packages/demo"));
+    try std.testing.expectError(FetchError.PathEscape, commitFileListAlloc(gpa, stage, "unsafe_files", "packages/demo"));
 }
 
 test "error-path: LockIdentity.ofSourceTree, LockIdentity.ofLockEntry, LockIdentity.pinsAlloc, writeClosureManifest, readPackageManifestBytes, readyBuiltSourceIdentity" {

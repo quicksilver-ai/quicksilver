@@ -2612,6 +2612,50 @@ fn parseQpkPathsSectionComptime(comptime raw: []const u8, comptime section: []co
     return out;
 }
 
+pub const QPK_PATHS_FILE = "scripts/qpk-paths.tsv";
+
+pub fn freePathList(a: Allocator, paths: [][]u8) void {
+    for (paths) |p| a.free(p);
+    a.free(paths);
+}
+
+/// The paths of `section` in the table of another commit, or null when it has no such section.
+/// That commit may have sections that this qpk does not know, so only this one is read. The caller
+/// checks the paths.
+pub fn sectionPathsAlloc(a: Allocator, raw: []const u8, section: []const u8) error{ OutOfMemory, InvalidQpkPaths }!?[][]u8 {
+    var out: std.ArrayListUnmanaged([]u8) = .empty;
+    errdefer {
+        for (out.items) |p| a.free(p);
+        out.deinit(a);
+    }
+    var it = std.mem.splitScalar(u8, raw, '\n');
+    while (it.next()) |raw_line| {
+        const line = std.mem.trimEnd(u8, raw_line, "\r");
+        if (line.len == 0 or line[0] == '#') continue;
+        const tab = std.mem.indexOfScalar(u8, line, '\t') orelse return error.InvalidQpkPaths;
+        if (!std.mem.eql(u8, line[0..tab], section)) continue;
+        try out.ensureUnusedCapacity(a, 1);
+        out.appendAssumeCapacity(try a.dupe(u8, line[tab + 1 ..]));
+    }
+    if (out.items.len == 0) return null;
+    return try out.toOwnedSlice(a);
+}
+
+test "error-path: sectionPathsAlloc" {
+    const qsgate = @import("qsgate");
+    const raw = "# table\nnew_files\tpackages/x\ndemo_files\tLICENSE\ndemo_files\tpackages/demo\r\n";
+    const runs = try qsgate.run(struct {
+        fn body(a: Allocator, text: []const u8) !void {
+            const got = (try sectionPathsAlloc(a, text, "demo_files")).?;
+            defer freePathList(a, got);
+            if (got.len != 2 or !std.mem.eql(u8, got[1], "packages/demo")) return error.TestUnexpectedResult;
+        }
+    }.body, .{raw});
+    try std.testing.expect(runs >= 2);
+    try std.testing.expect((try sectionPathsAlloc(std.testing.allocator, raw, "other_files")) == null);
+    try std.testing.expectError(error.InvalidQpkPaths, sectionPathsAlloc(std.testing.allocator, "demo_files packages/demo\n", "demo_files"));
+}
+
 /// Minimal repository file subsets required to build each modular backend plugin from source
 /// (`zig build quick<backend> -Doptimize=ReleaseFast`) without importing unrelated packages
 /// or the root `quickpack.yaml`.
