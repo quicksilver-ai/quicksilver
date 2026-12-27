@@ -46,6 +46,10 @@ The release workflow, [release-qpk.yml](../.github/workflows/release-qpk.yml), a
 - Before you cut the next release tag, change the deployment tag policy of the `qpk-release` environment from the single tag `qpk-v0.6.0` to the pattern `qpk-v*`. This is a manual repository setting.
 - CI artifacts expire under the repository retention settings.
 
+### Install `qpk`
+
+The [quickpack README](../packages/quickpack/README.md#install) shows how to install the released `qpk` and `quickdevice`. To check the publisher key before you run the installer script, see the next section.
+
 ### Publisher key verification
 
 Verify `release.pem` independently against the pinned `quicksilver-ai/quicksilver` release public key before you trust release assets:

@@ -10,6 +10,8 @@ The ledger and the prefix cache never touch the cache data. They work with page 
 
 ## Install with qpk
 
+First [install `qpk`](../quickpack/README.md#install).
+
 This package needs [qslifecycle](../qslifecycle/README.md). Add it first. Run this in a [`qpk` project](../quickpack/README.md#example):
 
 ```sh

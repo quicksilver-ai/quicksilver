@@ -21,7 +21,7 @@ A backend package is the same code as a separate shared library, called a *plugi
 
 ## Install with qpk
 
-In a [`qpk` project](../quickpack/README.md#example), run `qpk add backend:metal`, then `qpk install`. The [quickmetal README](quickmetal/README.md#install-with-qpk) explains the steps. `qpk` also accepts `backend:cuda`, but not HIP or HSA.
+First [install `qpk`](../quickpack/README.md#install). In a [`qpk` project](../quickpack/README.md#example), run `qpk add backend:metal`, then `qpk install`. The [quickmetal README](quickmetal/README.md#install-with-qpk) explains the steps. `qpk` also accepts `backend:cuda`, but not HIP or HSA.
 
 ## Example
 
