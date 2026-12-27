@@ -42,6 +42,8 @@ Load this skill whenever installing, updating, resolving, building, verifying, o
 | `qpk verify` | Verify every file in `.quickpack/` against `quickpack.lock` SHA-256 digests |
 | `qpk run <script> [-- args...]` | Run a `scripts:` entry with `pre<script>`/`post<script>` hooks and `.quickpack` + endpoint env injected |
 | `qpk skill [print\|install [--global\|--local]]` | Print or install this `quickpack` agent skill |
+| `qpk config get\|list`, `qpk config set\|unset [--local]` | Publisher signing settings `publish.signing_key` (an SSH key) and `publish.sign`; `set`/`unset` write user-global settings, or repo-local ones with `--local` |
+| `qpk trust add\|list\|remove` | Trusted third-party publisher SSH keys in `~/.config/qpk/allowed_signers`. **Never** add a key on its own word: a key in the same repository or release does not prove the publisher; compare its `SHA256:` fingerprint with an independent source |
 | `qpk remove <name>` / `qpk clean` | Remove a dependency and its command links, or wipe `.quickpack/` |
 
 > **Concurrency**: Run one `qpk` command at a time per project directory; shared-store operations under `$QUICKPACK_HOME/store/` are synchronized with `flock(2)` (`LOCK_SH` for installs/clones, `LOCK_EX` for `qpk store gc`). Crash recovery runs automatically before every command reads project state.

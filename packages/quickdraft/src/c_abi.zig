@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Pinned C ABI v3 for `quickdraft` (`libquickdraft`).
+//! Pinned C ABI v4 for `quickdraft` (`libquickdraft`).
 //!
 //! Exports deterministic `extern struct` layouts and `callconv(.c)` entrypoints routed through
 //! `cabi_error.Slot` so failing calls always leave a non-empty diagnostic readable via
@@ -28,9 +28,12 @@ const Handle = lifecycle.Handle;
 const QuickdraftErrorTag = struct {};
 const Err = cabi_error.Slot(QuickdraftErrorTag, 1024);
 
-pub const QD_ABI_VERSION: u32 = 3;
-pub const QD_VERSION_PACKED: u32 = (0 << 16) | (3 << 8) | 0; // 0.3.0
-pub const QD_VERSION_STR: [:0]const u8 = "0.3.0";
+pub const QD_ABI_VERSION: u32 = 4;
+pub const QD_VERSION_PACKED: u32 = (0 << 16) | (4 << 8) | 0; // 0.4.0
+pub const QD_VERSION_STR: [:0]const u8 = "0.4.0";
+
+/// `max_emit` for "no limit". 0 means that no token is left, and the verify calls refuse it.
+pub const QD_EMIT_NO_LIMIT: usize = std.math.maxInt(usize);
 
 pub const QD_PROPOSAL_POINT_MASS: u32 = @backingInt(verify_mod.ProposalKind.point_mass);
 pub const QD_PROPOSAL_Q_ROWS: u32 = @backingInt(verify_mod.ProposalKind.q_rows);
@@ -177,7 +180,7 @@ pub const QdPlannerConfig = extern struct {
     max_pooled_width: u8 = planner_defaults.knee.max_pooled_width,
     max_solo_width: u8 = planner_defaults.knee.max_solo_width,
     _pad: [2]u8 = @splat(0),
-    /// Must equal `QD_ABI_VERSION` (3); older or zero versions are refused.
+    /// Must equal `QD_ABI_VERSION` (4); older or zero versions are refused.
     abi_version: u32 = QD_ABI_VERSION,
 };
 
@@ -211,7 +214,7 @@ pub const QdSlotConfig = extern struct {
     anchor_token: i32 = 0,
     drafter_kind: u8 = @backingInt(drafters_mod.DrafterKind.ngram),
     _pad: [3]u8 = @splat(0),
-    /// Must equal `QD_ABI_VERSION` (3); older or zero versions are refused.
+    /// Must equal `QD_ABI_VERSION` (4); older or zero versions are refused.
     abi_version: u32 = QD_ABI_VERSION,
 };
 
@@ -662,6 +665,15 @@ fn verifyPhiloxUniformImpl(request_id: u64, round_id: u64, sub_index: u32) f32 {
     return rng.uniformF32(sub_index);
 }
 
+/// The one place that reads the C value `max_emit`. Null is "no limit" in `VerifyOptions`.
+fn emitLimit(max_emit: usize) ApiError!?usize {
+    if (max_emit == 0) {
+        Err.set("max_emit is 0: no token is left to emit; pass QD_EMIT_NO_LIMIT for no limit");
+        return error.InvalidShape;
+    }
+    return if (max_emit == QD_EMIT_NO_LIMIT) null else max_emit;
+}
+
 fn verifyGreedyImpl(
     raw_tree: ?*const QdTree,
     target_argmax: ?[*]const i32,
@@ -684,7 +696,7 @@ fn verifyGreedyImpl(
 
     const opts = verify_mod.VerifyOptions{
         .eos_tokens = eos_slice,
-        .max_emit_tokens = if (max_emit > 0) max_emit else null,
+        .max_emit_tokens = try emitLimit(max_emit),
     };
     const res = verify_mod.verifyGreedyWithOptions(t, ta[0..target_len], opts) catch |err| return fromVerifyErr(err);
     copyVerifyResultToC(&res, dst);
@@ -735,7 +747,7 @@ fn verifyStochasticVocabImpl(
 
     const opts = verify_mod.VerifyOptions{
         .eos_tokens = eos_slice,
-        .max_emit_tokens = if (max_emit > 0) max_emit else null,
+        .max_emit_tokens = try emitLimit(max_emit),
     };
     const res = verify_mod.verifyStochasticFullVocab(
         t,

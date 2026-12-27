@@ -9,7 +9,7 @@
 // memory (3072 bytes). Zero sentinel IDs: `pid == 0xffffffffu` is fully valid.
 //
 // Total, associative, commutative order on `(f32 bits, u32 id)`
-// (matches `qs.llm_ref.greedyArgmaxPartials`):
+// (matches `qs_test_support.llm_ref.greedyArgmaxPartials`):
 //   1. Non-NaN beats every NaN (NaN maps to ord = 0; -inf maps to 0x007fffff).
 //   2. Higher IEEE-754 value wins (`-inf < negative < -0.0 == +0.0 < positive < +inf`),
 //      with subnormals preserved bit-for-bit via integer ordering on `qs_f32_to_bits(x)`.

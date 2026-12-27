@@ -5,6 +5,7 @@ const std = @import("std");
 const qs = @import("quicksilver");
 const quickmlx = @import("quickmlx");
 const test_operands = @import("test_operands.zig");
+const llm_ref = @import("llm_ref.zig");
 
 pub const Fp32SubnormalMode = enum {
     ftz,
@@ -133,7 +134,7 @@ pub fn floatToSortKeyForMode(bits: u32, mode: Fp32SubnormalMode) u32 {
 /// Exact MLX NaN-first argmax comparator under the probed GPU FP32 subnormal mode.
 pub fn argmaxBetterForMode(cand_v: f32, cand_i: usize, best_v: f32, best_i: usize, mode: Fp32SubnormalMode) bool {
     return switch (mode) {
-        .ftz => qs.llm_ref.argmaxBetterMlx(cand_v, cand_i, best_v, best_i),
+        .ftz => llm_ref.argmaxBetterMlx(cand_v, cand_i, best_v, best_i),
         .ieee_subnormals => blk: {
             const c_nan = std.math.isNan(cand_v);
             const b_nan = std.math.isNan(best_v);
@@ -480,7 +481,7 @@ test "requireRecordedHostFamily runs only on recorded chip family and skips all 
     // Unlisted tests fail closed even on M5.
     try std.testing.expectError(
         error.HostRecordedTestUnlisted,
-        requireRecordedHostFamily(m5_max, "src.gpu_tests.sdpa.test.gpu: unlisted_host_recorded_test"),
+        requireRecordedHostFamily(m5_max, "packages.groups.ops.test.gpu.sdpa.test.gpu: unlisted_host_recorded_test"),
     );
     // Parity rows in the same TSV must not match gpu_test lookups.
     try std.testing.expect(lookupHostRecordedFamily(HOST_DEPENDENT_TSV, "mlx_log2") == null);

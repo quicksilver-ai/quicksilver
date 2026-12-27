@@ -10,11 +10,11 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const math_mode = @import("math_mode");
-pub const ops_kernels = @import("ops_kernels.zig");
-pub const mlx_nax_qmm_kernels = @import("mlx_nax_qmm_kernels.zig");
+pub const ops_kernels = kg_ops.ops_kernels;
+pub const mlx_nax_qmm_kernels = kg_ops.mlx_nax_qmm_kernels;
 pub const llm_linear_kernels = @import("llm_linear_kernels.zig");
-pub const ext_llm_kernels = @import("ext/llm_kernels.zig");
-pub const kv_kernels = @import("kv/kv_kernels.zig");
+pub const ext_llm_kernels = kg_llm.llm_kernels;
+pub const kv_kernels = kg_llm.kv_kernels;
 pub const compiled_kernels = @import("compiled_kernels.zig");
 const gen_units = @import("generated_metal_units");
 const kg_elem = @import("quickgroup_elem");
@@ -77,6 +77,8 @@ pub const OpsRmsNormParams = kg_fusion_msl.OpsRmsNormParams;
 pub const OpsRopeStaticParams = kg_fusion_msl.OpsRopeStaticParams;
 pub const OpsRopeDynamicParams = kg_fusion_msl.OpsRopeDynamicParams;
 pub const OpsReduceParams = kg_fusion_msl.OpsReduceParams;
+pub const ElemGatherMmParams = kg_fusion_msl.ElemGatherMmParams;
+pub const ElemGatherQmmAffineParams = kg_fusion_msl.ElemGatherQmmAffineParams;
 pub const LlmArgmaxParams = kg_fusion_msl.LlmArgmaxParams;
 pub const LlmGdnStepParams = kg_fusion_msl.LlmGdnStepParams;
 pub const LlmCombineParams = kg_fusion_msl.LlmCombineParams;
@@ -121,7 +123,7 @@ pub fn llmUnitMathMode(is_metal: bool, declared: kg_llm.UnitMathMode) MathMode {
 }
 
 /// Single-owner tile geometry for NAX BF16 split-K and fused GEMM specializations
-/// (shared with `src/mlx_nax_gemm.zig` so AOT unit instantiation and runtime dispatch cannot drift).
+/// (shared with `packages/groups/ops/src/mlx_nax_gemm.zig` so AOT unit instantiation and runtime dispatch cannot drift).
 pub const NaxGemmTile = struct {
     bm: u32,
     bn: u32,
@@ -559,14 +561,13 @@ pub fn logUntestedDeclaredKernels() void {
 }
 
 /// Single-owner lookup from a `quickgroup-elem` kernel entry name to its `metal_units.Unit`
-/// (carrying both assembled MSL source and declared math mode).
+/// (carrying both generated MSL source and declared math modes).
 pub fn elemUnitFor(fn_name: []const u8) ?Unit {
-    const src = kg_elem.sourceFor(fn_name) orelse return null;
-    for ([_]UnitId{
-        .kg_elem_index_sort_quant,
-    }) |id| {
-        const u = get(id);
-        if (u.source.ptr == src.ptr and u.source.len == src.len) return u;
+    if (!kg_elem.isEntry(fn_name)) return null;
+    for (units[static_units.len..]) |u| {
+        if (u.fn_name) |f| {
+            if (std.mem.eql(u8, f, fn_name)) return u;
+        }
     }
     return null;
 }

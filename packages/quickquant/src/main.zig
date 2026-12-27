@@ -30,6 +30,19 @@ const USAGE =
     \\
 ;
 
+fn writeConvertOutput(gpa: std.mem.Allocator, out_path: []const u8, bytes: []const u8) void {
+    var renamed = false;
+    fsopen.replaceFileTracked(gpa, fsopen.CWD, out_path, bytes, .{
+        .source = .output,
+        .max_bytes = 0,
+    }, &renamed) catch |err| {
+        var msg_buf: [512]u8 = undefined;
+        const msg = qq.converter.formatWriteError(&msg_buf, out_path, renamed, err);
+        std.debug.print("{s}\n", .{msg});
+        std.process.exit(1);
+    };
+}
+
 pub fn main(init: std.process.Init) !void {
     const gpa = init.gpa;
     const io = init.io;
@@ -224,13 +237,7 @@ pub fn main(init: std.process.Init) !void {
             const target_fmt = fmt_opt orelse .gguf_q4_k;
             const res = try qq.converter.convertSafetensorsToGgufBytes(gpa, &st, target_fmt, in_path);
             defer gpa.free(res.bytes);
-            fsopen.replaceFile(gpa, fsopen.CWD, out_path, res.bytes, .{
-                .source = .output,
-                .max_bytes = 0,
-            }) catch |err| {
-                std.debug.print("qquant convert: failed to write '{s}': {s}\n", .{ out_path, @errorName(err) });
-                std.process.exit(1);
-            };
+            writeConvertOutput(gpa, out_path, res.bytes);
             std.debug.print("qquant convert (GGUF {s}): {d} quantized, {d} copied, {d} -> {d} bytes, avg SNR={d:.2} dB\n", .{
                 target_fmt.name(),
                 res.report.tensors_converted,
@@ -242,13 +249,7 @@ pub fn main(init: std.process.Init) !void {
         } else {
             const res = try qq.converter.convertSafetensorsBytes(gpa, &st, plan_opt, fmt_opt);
             defer gpa.free(res.bytes);
-            fsopen.replaceFile(gpa, fsopen.CWD, out_path, res.bytes, .{
-                .source = .output,
-                .max_bytes = 0,
-            }) catch |err| {
-                std.debug.print("qquant convert: failed to write '{s}': {s}\n", .{ out_path, @errorName(err) });
-                std.process.exit(1);
-            };
+            writeConvertOutput(gpa, out_path, res.bytes);
             std.debug.print("qquant convert (Safetensors): {d} quantized, {d} copied, {d} -> {d} bytes, avg SNR={d:.2} dB\n", .{
                 res.report.tensors_converted,
                 res.report.tensors_copied,

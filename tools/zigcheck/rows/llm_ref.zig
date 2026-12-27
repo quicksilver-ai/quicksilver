@@ -6,13 +6,13 @@ const Row = root.Row;
 
 pub const rows = [_]Row{
     .{
-        // Single-owner checked shape-product guards in `src/llm_ref.zig` (#1140):
+        // Single-owner checked shape-product guards in `packages/qs_test_support/src/llm_ref.zig` (#1140):
         // forbid raw `*` / `*%` / `*|*` inside `.len` comparisons and `for (0..n)` bounds.
         .id = "LLM-REF-LEN-1",
         .added_by = "llm-ref-1140",
-        .scope = &.{"src/llm_ref.zig"},
+        .scope = &.{"packages/qs_test_support/src/llm_ref.zig"},
         .owners = &.{
-            .{ .path = "src/llm_ref.zig", .decl = "checkedProduct" },
+            .{ .path = "packages/qs_test_support/src/llm_ref.zig", .decl = "checkedProduct" },
         },
         .allow = &.{},
         .include_tests = false,
@@ -44,7 +44,7 @@ test "LLM-REF-LEN-1: forbids raw multiplications in .len guards and for-range bo
     };
     for (red_cases) |src| {
         try expectCleanParse(a, src);
-        var rep = try zc.checkSource(a, "src/llm_ref.zig", src, &single, NO_ALLOW);
+        var rep = try zc.checkSource(a, "packages/qs_test_support/src/llm_ref.zig", src, &single, NO_ALLOW);
         defer rep.deinit(a);
         try std.testing.expect(hasFindingId(&rep, "LLM-REF-LEN-1"));
     }
@@ -67,7 +67,7 @@ test "LLM-REF-LEN-1: forbids raw multiplications in .len guards and for-range bo
         \\
     ;
     try expectCleanParse(a, green_src);
-    var rep = try zc.checkSource(a, "src/llm_ref.zig", green_src, &single, NO_ALLOW);
+    var rep = try zc.checkSource(a, "packages/qs_test_support/src/llm_ref.zig", green_src, &single, NO_ALLOW);
     defer rep.deinit(a);
     try std.testing.expectEqual(@as(usize, 0), rep.findings.items.len);
 }

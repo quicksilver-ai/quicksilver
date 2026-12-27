@@ -9,7 +9,7 @@ pub const rows = [_]Row{
     .{
         .id = "MU-1",
         .added_by = "kg-precompile-b2",
-        .scope = &.{ "src/", "packages/quickllm/", "packages/quickmlx/", "packages/qs_test_support/", "tools/zigcheck/", "tests/abi_facts_tests.zig" },
+        .scope = &.{ "src/", "packages/quickllm/", "packages/quickmlx/", "packages/groups/llm/src/", "packages/groups/ops/src/", "packages/qs_test_support/", "tools/zigcheck/", "tests/abi_facts_tests.zig" },
         .owners = &.{
             .{ .path = "src/metal_units.zig" },
         },
@@ -81,13 +81,6 @@ pub const rows = [_]Row{
         .owners = &.{
             .{ .path = "src/device.zig" },
             .{ .path = "src/root.zig" },
-            .{ .path = "src/ops.zig" },
-            .{ .path = "src/mlx_nax_gemm.zig" },
-            .{ .path = "src/mlx_nax_qmm.zig" },
-            .{ .path = "src/mlx_nax_sdpa.zig" },
-            .{ .path = "src/mlx_sdpa_stock.zig" },
-            .{ .path = "src/ext/llm.zig" },
-            .{ .path = "src/kv/kernels.zig" },
             .{ .path = "tools/zigcheck/rows/mu.zig" },
         },
         .allow = &.{},
@@ -149,7 +142,7 @@ test "live row MU-3: rejects direct static/bundle PipelineCache calls outside pr
     // Callers using precompiled_catalog pass.
     try zc.rules.checkBytes(
         a,
-        "src/ops.zig",
+        "packages/groups/ops/src/ops.zig",
         "fn ok(c: anytype, d: anytype, b: anytype) !void { _ = try precompiled_catalog.compileUnitBundle(c, d, b); }\n",
         &single,
         NO_ALLOW,
@@ -246,8 +239,8 @@ test "live row MU-1: rejects Metal/kernel source embeds in src/ while allowing n
     );
     try zc.rules.checkBytes(
         a,
-        "src/ops.zig",
-        "pub const CUDA_SRC = @" ++ "embedFile(\"cuda/rmsnorm.cu\");\n",
+        "packages/groups/ops/src/ops.zig",
+        "pub const CUDA_SRC = @" ++ "embedFile(\"rmsnorm.cu\");\n",
         &single,
         NO_ALLOW,
         &st,
@@ -256,7 +249,7 @@ test "live row MU-1: rejects Metal/kernel source embeds in src/ while allowing n
     // Metal source (`.metal`) outside `metal_units.zig` fails `MU-1`.
     try zc.rules.checkBytes(
         a,
-        "src/ops.zig",
+        "packages/groups/ops/src/ops.zig",
         "pub const BAD = @" ++ "embedFile(\"rogue.metal\");\n",
         &single,
         NO_ALLOW,

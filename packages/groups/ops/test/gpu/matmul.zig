@@ -1,9 +1,12 @@
 //! Dense and quantized GEMM/GEMV parity and determinism (bf16GemmNt/Nn, Q4-G64, Q2-G64, qs_ops_matmul).
-//! New tests go in the matching src/gpu_tests/<area>.zig file.
+//! gpu_tests.zig imports this file.
 
 const std = @import("std");
 const qs = @import("quicksilver");
+const ops_host = @import("quickgroup_ops_host");
 const quickmlx = @import("quickmlx");
+const llm = @import("quickgroup_llm_host").llm;
+const llm_ref = @import("qs_test_support").llm_ref;
 const test_operands = @import("qs_test_support").test_operands;
 const kg_elem = @import("quickgroup_elem");
 const common = @import("qs_test_support").gpu_common;
@@ -25,15 +28,15 @@ test "gpu: bf16GemmNt (DFlash2 conv shape M=12, K=2048, N=512) & determinism" {
     const K: usize = @intCast(d.K);
     const N: usize = @intCast(d.N);
 
-    const x = try case.input("x", .bfloat16, &.{ d.M, d.K }, .{ .layout = LS.fromContract(qs.ops.bf16_gemm_nt_contract, .x, .fast_small_n_bm8) });
-    const w = try case.input("w", .bfloat16, &.{ d.N, d.K }, .{ .layout = LS.fromContract(qs.ops.bf16_gemm_nt_contract, .w, .fast_small_n_bm8) });
-    const y1 = try case.output("y1", .bfloat16, &.{ d.M, d.N }, .{ .layout = LS.fromContract(qs.ops.bf16_gemm_nt_contract, .y, .fast_small_n_bm8) });
-    const y2 = try case.output("y2", .bfloat16, &.{ d.M, d.N }, .{ .layout = LS.fromContract(qs.ops.bf16_gemm_nt_contract, .y, .fast_small_n_bm8) });
+    const x = try case.input("x", .bfloat16, &.{ d.M, d.K }, .{ .layout = LS.fromContract(ops_host.ops.bf16_gemm_nt_contract, .x, .fast_small_n_bm8) });
+    const w = try case.input("w", .bfloat16, &.{ d.N, d.K }, .{ .layout = LS.fromContract(ops_host.ops.bf16_gemm_nt_contract, .w, .fast_small_n_bm8) });
+    const y1 = try case.output("y1", .bfloat16, &.{ d.M, d.N }, .{ .layout = LS.fromContract(ops_host.ops.bf16_gemm_nt_contract, .y, .fast_small_n_bm8) });
+    const y2 = try case.output("y2", .bfloat16, &.{ d.M, d.N }, .{ .layout = LS.fromContract(ops_host.ops.bf16_gemm_nt_contract, .y, .fast_small_n_bm8) });
 
     inline for (.{ y1, y2 }) |dst| {
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
-        try qs.ops.bf16GemmNt(ctx.dev, &ctx.pipelines, &enc, x.tensor, w.tensor, dst.tensor, .fast_lossless);
+        try ops_host.ops.bf16GemmNt(ctx.dev, &ctx.pipelines, &enc, x.tensor, w.tensor, dst.tensor, .fast_lossless);
         enc.end();
         _ = try cb.commitAndWait();
     }
@@ -84,22 +87,22 @@ test "gpu: q4G64Gemm (DFlash2 affine Q4-G64) exact parity & strict M=1 vs M=12 0
     defer std.testing.allocator.free(sc_host);
     for (sc_host) |*v| v.* = qs.f32ToBf16(0.01 + (sc_rng.nextUnitF32() + 1.0) * 0.02);
 
-    const x = try case.input("x", .bfloat16, &.{ d.M, d.K }, .{ .layout = LS.fromContract(qs.ops.q4_g64_gemm_contract, .x, .fast_bm4) });
-    const wq = try case.input("wq", .uint32, &.{ d.N, d.KW }, .{ .layout = LS.fromContract(qs.ops.q4_g64_gemm_contract, .w_q, .fast_bm4) });
+    const x = try case.input("x", .bfloat16, &.{ d.M, d.K }, .{ .layout = LS.fromContract(ops_host.ops.q4_g64_gemm_contract, .x, .fast_bm4) });
+    const wq = try case.input("wq", .uint32, &.{ d.N, d.KW }, .{ .layout = LS.fromContract(ops_host.ops.q4_g64_gemm_contract, .w_q, .fast_bm4) });
     const sc = try case.input("sc", .bfloat16, &.{ d.N, d.NG64 }, .{
-        .layout = LS.fromContract(qs.ops.q4_g64_gemm_contract, .scales, .fast_bm4),
+        .layout = LS.fromContract(ops_host.ops.q4_g64_gemm_contract, .scales, .fast_bm4),
         .set = .{ .literal_u16 = sc_host },
     });
-    const bi = try case.input("bi", .bfloat16, &.{ d.N, d.NG64 }, .{ .layout = LS.fromContract(qs.ops.q4_g64_gemm_contract, .biases, .fast_bm4) });
-    const y_batch = try case.output("y_batch", .bfloat16, &.{ d.M, d.N }, .{ .layout = LS.fromContract(qs.ops.q4_g64_gemm_contract, .y, .fast_bm4) });
-    const y_solo = try case.output("y_solo", .bfloat16, &.{ d.M1, d.N }, .{ .layout = LS.fromContract(qs.ops.q4_g64_gemm_contract, .y, .fast_base) });
+    const bi = try case.input("bi", .bfloat16, &.{ d.N, d.NG64 }, .{ .layout = LS.fromContract(ops_host.ops.q4_g64_gemm_contract, .biases, .fast_bm4) });
+    const y_batch = try case.output("y_batch", .bfloat16, &.{ d.M, d.N }, .{ .layout = LS.fromContract(ops_host.ops.q4_g64_gemm_contract, .y, .fast_bm4) });
+    const y_solo = try case.output("y_solo", .bfloat16, &.{ d.M1, d.N }, .{ .layout = LS.fromContract(ops_host.ops.q4_g64_gemm_contract, .y, .fast_base) });
 
     const x_row5 = try x.tensor.sliceDim0(5, 1);
 
     var cb = try ctx.beginCommandBuffer(true);
     var enc = try cb.beginCompute();
-    try qs.ops.q4G64Gemm(ctx.dev, &ctx.pipelines, &enc, x.tensor, wq.tensor, sc.tensor, bi.tensor, y_batch.tensor, .fast_lossless);
-    try qs.ops.q4G64Gemm(ctx.dev, &ctx.pipelines, &enc, x_row5, wq.tensor, sc.tensor, bi.tensor, y_solo.tensor, .fast_lossless);
+    try ops_host.ops.q4G64Gemm(ctx.dev, &ctx.pipelines, &enc, x.tensor, wq.tensor, sc.tensor, bi.tensor, y_batch.tensor, .fast_lossless);
+    try ops_host.ops.q4G64Gemm(ctx.dev, &ctx.pipelines, &enc, x_row5, wq.tensor, sc.tensor, bi.tensor, y_solo.tensor, .fast_lossless);
     enc.end();
     _ = try cb.commitAndWait();
 
@@ -173,21 +176,21 @@ test "gpu: q2G64Gemm (DFlash2 affine Q2-G64) parity vs qs_qmm_affine_gen_bf16 & 
     defer std.testing.allocator.free(sc_host);
     for (sc_host) |*v| v.* = qs.f32ToBf16(0.02 + (sc_rng.nextUnitF32() + 1.0) * 0.03);
 
-    const x = try case.input("x", .bfloat16, &.{ d.M, d.K }, .{ .layout = LS.fromContract(qs.ops.q2_g64_gemm_contract, .x, .fast_bm4) });
-    const wq = try case.input("wq", .uint32, &.{ d.N, d.KW }, .{ .layout = LS.fromContract(qs.ops.q2_g64_gemm_contract, .w_q, .fast_bm4) });
+    const x = try case.input("x", .bfloat16, &.{ d.M, d.K }, .{ .layout = LS.fromContract(ops_host.ops.q2_g64_gemm_contract, .x, .fast_bm4) });
+    const wq = try case.input("wq", .uint32, &.{ d.N, d.KW }, .{ .layout = LS.fromContract(ops_host.ops.q2_g64_gemm_contract, .w_q, .fast_bm4) });
     const sc = try case.input("sc", .bfloat16, &.{ d.N, d.NG64 }, .{
-        .layout = LS.fromContract(qs.ops.q2_g64_gemm_contract, .scales, .fast_bm4),
+        .layout = LS.fromContract(ops_host.ops.q2_g64_gemm_contract, .scales, .fast_bm4),
         .set = .{ .literal_u16 = sc_host },
     });
-    const bi = try case.input("bi", .bfloat16, &.{ d.N, d.NG64 }, .{ .layout = LS.fromContract(qs.ops.q2_g64_gemm_contract, .biases, .fast_bm4) });
+    const bi = try case.input("bi", .bfloat16, &.{ d.N, d.NG64 }, .{ .layout = LS.fromContract(ops_host.ops.q2_g64_gemm_contract, .biases, .fast_bm4) });
 
-    const y_m8 = try case.output("y_m8", .bfloat16, &.{ d.M, d.N }, .{ .layout = LS.fromContract(qs.ops.q2_g64_gemm_contract, .y, .fast_bm4) });
-    const y_m7 = try case.output("y_m7", .bfloat16, &.{ d.M7, d.N }, .{ .layout = LS.fromContract(qs.ops.q2_g64_gemm_contract, .y, .fast_bm4) });
-    const y_m4 = try case.output("y_m4", .bfloat16, &.{ d.M4, d.N }, .{ .layout = LS.fromContract(qs.ops.q2_g64_gemm_contract, .y, .fast_bm4) });
-    const y_r0 = try case.output("y_r0", .bfloat16, &.{ d.M1, d.N }, .{ .layout = LS.fromContract(qs.ops.q2_g64_gemm_contract, .y, .fast_bm4) });
-    const y_r3 = try case.output("y_r3", .bfloat16, &.{ d.M1, d.N }, .{ .layout = LS.fromContract(qs.ops.q2_g64_gemm_contract, .y, .fast_bm4) });
-    const y_r6 = try case.output("y_r6", .bfloat16, &.{ d.M1, d.N }, .{ .layout = LS.fromContract(qs.ops.q2_g64_gemm_contract, .y, .fast_bm4) });
-    const y_r7 = try case.output("y_r7", .bfloat16, &.{ d.M1, d.N }, .{ .layout = LS.fromContract(qs.ops.q2_g64_gemm_contract, .y, .fast_bm4) });
+    const y_m8 = try case.output("y_m8", .bfloat16, &.{ d.M, d.N }, .{ .layout = LS.fromContract(ops_host.ops.q2_g64_gemm_contract, .y, .fast_bm4) });
+    const y_m7 = try case.output("y_m7", .bfloat16, &.{ d.M7, d.N }, .{ .layout = LS.fromContract(ops_host.ops.q2_g64_gemm_contract, .y, .fast_bm4) });
+    const y_m4 = try case.output("y_m4", .bfloat16, &.{ d.M4, d.N }, .{ .layout = LS.fromContract(ops_host.ops.q2_g64_gemm_contract, .y, .fast_bm4) });
+    const y_r0 = try case.output("y_r0", .bfloat16, &.{ d.M1, d.N }, .{ .layout = LS.fromContract(ops_host.ops.q2_g64_gemm_contract, .y, .fast_bm4) });
+    const y_r3 = try case.output("y_r3", .bfloat16, &.{ d.M1, d.N }, .{ .layout = LS.fromContract(ops_host.ops.q2_g64_gemm_contract, .y, .fast_bm4) });
+    const y_r6 = try case.output("y_r6", .bfloat16, &.{ d.M1, d.N }, .{ .layout = LS.fromContract(ops_host.ops.q2_g64_gemm_contract, .y, .fast_bm4) });
+    const y_r7 = try case.output("y_r7", .bfloat16, &.{ d.M1, d.N }, .{ .layout = LS.fromContract(ops_host.ops.q2_g64_gemm_contract, .y, .fast_bm4) });
 
     const x_m7 = try x.tensor.sliceDim0(0, 7);
     const x_m4 = try x.tensor.sliceDim0(0, 4);
@@ -198,13 +201,13 @@ test "gpu: q2G64Gemm (DFlash2 affine Q2-G64) parity vs qs_qmm_affine_gen_bf16 & 
 
     var cb = try ctx.beginCommandBuffer(true);
     var enc = try cb.beginCompute();
-    try qs.ops.q2G64Gemm(ctx.dev, &ctx.pipelines, &enc, x.tensor, wq.tensor, sc.tensor, bi.tensor, y_m8.tensor, .fast_lossless);
-    try qs.ops.q2G64Gemm(ctx.dev, &ctx.pipelines, &enc, x_m7, wq.tensor, sc.tensor, bi.tensor, y_m7.tensor, .fast_lossless);
-    try qs.ops.q2G64Gemm(ctx.dev, &ctx.pipelines, &enc, x_m4, wq.tensor, sc.tensor, bi.tensor, y_m4.tensor, .fast_lossless);
-    try qs.ops.q2G64Gemm(ctx.dev, &ctx.pipelines, &enc, x_r0, wq.tensor, sc.tensor, bi.tensor, y_r0.tensor, .fast_lossless);
-    try qs.ops.q2G64Gemm(ctx.dev, &ctx.pipelines, &enc, x_r3, wq.tensor, sc.tensor, bi.tensor, y_r3.tensor, .fast_lossless);
-    try qs.ops.q2G64Gemm(ctx.dev, &ctx.pipelines, &enc, x_r6, wq.tensor, sc.tensor, bi.tensor, y_r6.tensor, .fast_lossless);
-    try qs.ops.q2G64Gemm(ctx.dev, &ctx.pipelines, &enc, x_r7, wq.tensor, sc.tensor, bi.tensor, y_r7.tensor, .fast_lossless);
+    try ops_host.ops.q2G64Gemm(ctx.dev, &ctx.pipelines, &enc, x.tensor, wq.tensor, sc.tensor, bi.tensor, y_m8.tensor, .fast_lossless);
+    try ops_host.ops.q2G64Gemm(ctx.dev, &ctx.pipelines, &enc, x_m7, wq.tensor, sc.tensor, bi.tensor, y_m7.tensor, .fast_lossless);
+    try ops_host.ops.q2G64Gemm(ctx.dev, &ctx.pipelines, &enc, x_m4, wq.tensor, sc.tensor, bi.tensor, y_m4.tensor, .fast_lossless);
+    try ops_host.ops.q2G64Gemm(ctx.dev, &ctx.pipelines, &enc, x_r0, wq.tensor, sc.tensor, bi.tensor, y_r0.tensor, .fast_lossless);
+    try ops_host.ops.q2G64Gemm(ctx.dev, &ctx.pipelines, &enc, x_r3, wq.tensor, sc.tensor, bi.tensor, y_r3.tensor, .fast_lossless);
+    try ops_host.ops.q2G64Gemm(ctx.dev, &ctx.pipelines, &enc, x_r6, wq.tensor, sc.tensor, bi.tensor, y_r6.tensor, .fast_lossless);
+    try ops_host.ops.q2G64Gemm(ctx.dev, &ctx.pipelines, &enc, x_r7, wq.tensor, sc.tensor, bi.tensor, y_r7.tensor, .fast_lossless);
     enc.end();
     _ = try cb.commitAndWait();
 
@@ -288,8 +291,8 @@ test "gpu: bf16GemmNt & bf16GemmNn BM=8 exact parity & strict M=1 vs M=5 vs M=8 
         const K: usize = @intCast(d.K);
         const N: usize = @intCast(d.N);
 
-        const x = try case.input("x", .bfloat16, &.{ d.M, d.K }, .{ .layout = LS.fromContract(qs.ops.bf16_gemm_nt_contract, .x, .fast_small_n_bm8) });
-        const w_nt = try case.input("w_nt", .bfloat16, &.{ d.N, d.K }, .{ .layout = LS.fromContract(qs.ops.bf16_gemm_nt_contract, .w, .fast_small_n_bm8) });
+        const x = try case.input("x", .bfloat16, &.{ d.M, d.K }, .{ .layout = LS.fromContract(ops_host.ops.bf16_gemm_nt_contract, .x, .fast_small_n_bm8) });
+        const w_nt = try case.input("w_nt", .bfloat16, &.{ d.N, d.K }, .{ .layout = LS.fromContract(ops_host.ops.bf16_gemm_nt_contract, .w, .fast_small_n_bm8) });
         const w_nt_s = try w_nt.logical(u16);
         const w_nn_host = try std.testing.allocator.alloc(u16, K * N);
         defer std.testing.allocator.free(w_nn_host);
@@ -300,7 +303,7 @@ test "gpu: bf16GemmNt & bf16GemmNn BM=8 exact parity & strict M=1 vs M=5 vs M=8 
             }
         }
         const w_nn = try case.input("w_nn", .bfloat16, &.{ d.K, d.N }, .{
-            .layout = LS.fromContract(qs.ops.bf16_gemm_nn_contract, .w, .fast_bm8),
+            .layout = LS.fromContract(ops_host.ops.bf16_gemm_nn_contract, .w, .fast_bm8),
             .set = .{ .literal_u16 = w_nn_host },
         });
 
@@ -309,31 +312,31 @@ test "gpu: bf16GemmNt & bf16GemmNn BM=8 exact parity & strict M=1 vs M=5 vs M=8 
         const x_r4 = try x.tensor.sliceDim0(4, 1);
         const x_r7 = try x.tensor.sliceDim0(7, 1);
 
-        const y_nt_m8 = try case.output("y_nt_m8", .bfloat16, &.{ d.M, d.N }, .{ .layout = LS.fromContract(qs.ops.bf16_gemm_nt_contract, .y, .fast_small_n_bm8) });
-        const y_nt_m5 = try case.output("y_nt_m5", .bfloat16, &.{ d.M5, d.N }, .{ .layout = LS.fromContract(qs.ops.bf16_gemm_nt_contract, .y, .fast_small_n_bm8) });
-        const y_nt_r0 = try case.output("y_nt_r0", .bfloat16, &.{ d.M1, d.N }, .{ .layout = LS.fromContract(qs.ops.bf16_gemm_nt_contract, .y, .fast_small_n_bm8) });
-        const y_nt_r4 = try case.output("y_nt_r4", .bfloat16, &.{ d.M1, d.N }, .{ .layout = LS.fromContract(qs.ops.bf16_gemm_nt_contract, .y, .fast_small_n_bm8) });
-        const y_nt_r7 = try case.output("y_nt_r7", .bfloat16, &.{ d.M1, d.N }, .{ .layout = LS.fromContract(qs.ops.bf16_gemm_nt_contract, .y, .fast_small_n_bm8) });
+        const y_nt_m8 = try case.output("y_nt_m8", .bfloat16, &.{ d.M, d.N }, .{ .layout = LS.fromContract(ops_host.ops.bf16_gemm_nt_contract, .y, .fast_small_n_bm8) });
+        const y_nt_m5 = try case.output("y_nt_m5", .bfloat16, &.{ d.M5, d.N }, .{ .layout = LS.fromContract(ops_host.ops.bf16_gemm_nt_contract, .y, .fast_small_n_bm8) });
+        const y_nt_r0 = try case.output("y_nt_r0", .bfloat16, &.{ d.M1, d.N }, .{ .layout = LS.fromContract(ops_host.ops.bf16_gemm_nt_contract, .y, .fast_small_n_bm8) });
+        const y_nt_r4 = try case.output("y_nt_r4", .bfloat16, &.{ d.M1, d.N }, .{ .layout = LS.fromContract(ops_host.ops.bf16_gemm_nt_contract, .y, .fast_small_n_bm8) });
+        const y_nt_r7 = try case.output("y_nt_r7", .bfloat16, &.{ d.M1, d.N }, .{ .layout = LS.fromContract(ops_host.ops.bf16_gemm_nt_contract, .y, .fast_small_n_bm8) });
 
-        const y_nn_m8 = try case.output("y_nn_m8", .bfloat16, &.{ d.M, d.N }, .{ .layout = LS.fromContract(qs.ops.bf16_gemm_nn_contract, .y, .fast_bm8) });
-        const y_nn_m5 = try case.output("y_nn_m5", .bfloat16, &.{ d.M5, d.N }, .{ .layout = LS.fromContract(qs.ops.bf16_gemm_nn_contract, .y, .fast_bm8) });
-        const y_nn_r0 = try case.output("y_nn_r0", .bfloat16, &.{ d.M1, d.N }, .{ .layout = LS.fromContract(qs.ops.bf16_gemm_nn_contract, .y, .fast_bm8) });
-        const y_nn_r4 = try case.output("y_nn_r4", .bfloat16, &.{ d.M1, d.N }, .{ .layout = LS.fromContract(qs.ops.bf16_gemm_nn_contract, .y, .fast_bm8) });
-        const y_nn_r7 = try case.output("y_nn_r7", .bfloat16, &.{ d.M1, d.N }, .{ .layout = LS.fromContract(qs.ops.bf16_gemm_nn_contract, .y, .fast_bm8) });
+        const y_nn_m8 = try case.output("y_nn_m8", .bfloat16, &.{ d.M, d.N }, .{ .layout = LS.fromContract(ops_host.ops.bf16_gemm_nn_contract, .y, .fast_bm8) });
+        const y_nn_m5 = try case.output("y_nn_m5", .bfloat16, &.{ d.M5, d.N }, .{ .layout = LS.fromContract(ops_host.ops.bf16_gemm_nn_contract, .y, .fast_bm8) });
+        const y_nn_r0 = try case.output("y_nn_r0", .bfloat16, &.{ d.M1, d.N }, .{ .layout = LS.fromContract(ops_host.ops.bf16_gemm_nn_contract, .y, .fast_bm8) });
+        const y_nn_r4 = try case.output("y_nn_r4", .bfloat16, &.{ d.M1, d.N }, .{ .layout = LS.fromContract(ops_host.ops.bf16_gemm_nn_contract, .y, .fast_bm8) });
+        const y_nn_r7 = try case.output("y_nn_r7", .bfloat16, &.{ d.M1, d.N }, .{ .layout = LS.fromContract(ops_host.ops.bf16_gemm_nn_contract, .y, .fast_bm8) });
 
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
-        try qs.ops.bf16GemmNt(ctx.dev, &ctx.pipelines, &enc, x.tensor, w_nt.tensor, y_nt_m8.tensor, .fast_lossless);
-        try qs.ops.bf16GemmNt(ctx.dev, &ctx.pipelines, &enc, x_m5, w_nt.tensor, y_nt_m5.tensor, .fast_lossless);
-        try qs.ops.bf16GemmNt(ctx.dev, &ctx.pipelines, &enc, x_r0, w_nt.tensor, y_nt_r0.tensor, .fast_lossless);
-        try qs.ops.bf16GemmNt(ctx.dev, &ctx.pipelines, &enc, x_r4, w_nt.tensor, y_nt_r4.tensor, .fast_lossless);
-        try qs.ops.bf16GemmNt(ctx.dev, &ctx.pipelines, &enc, x_r7, w_nt.tensor, y_nt_r7.tensor, .fast_lossless);
+        try ops_host.ops.bf16GemmNt(ctx.dev, &ctx.pipelines, &enc, x.tensor, w_nt.tensor, y_nt_m8.tensor, .fast_lossless);
+        try ops_host.ops.bf16GemmNt(ctx.dev, &ctx.pipelines, &enc, x_m5, w_nt.tensor, y_nt_m5.tensor, .fast_lossless);
+        try ops_host.ops.bf16GemmNt(ctx.dev, &ctx.pipelines, &enc, x_r0, w_nt.tensor, y_nt_r0.tensor, .fast_lossless);
+        try ops_host.ops.bf16GemmNt(ctx.dev, &ctx.pipelines, &enc, x_r4, w_nt.tensor, y_nt_r4.tensor, .fast_lossless);
+        try ops_host.ops.bf16GemmNt(ctx.dev, &ctx.pipelines, &enc, x_r7, w_nt.tensor, y_nt_r7.tensor, .fast_lossless);
 
-        try qs.ops.bf16GemmNn(ctx.dev, &ctx.pipelines, &enc, x.tensor, w_nn.tensor, y_nn_m8.tensor, .fast_lossless);
-        try qs.ops.bf16GemmNn(ctx.dev, &ctx.pipelines, &enc, x_m5, w_nn.tensor, y_nn_m5.tensor, .fast_lossless);
-        try qs.ops.bf16GemmNn(ctx.dev, &ctx.pipelines, &enc, x_r0, w_nn.tensor, y_nn_r0.tensor, .fast_lossless);
-        try qs.ops.bf16GemmNn(ctx.dev, &ctx.pipelines, &enc, x_r4, w_nn.tensor, y_nn_r4.tensor, .fast_lossless);
-        try qs.ops.bf16GemmNn(ctx.dev, &ctx.pipelines, &enc, x_r7, w_nn.tensor, y_nn_r7.tensor, .fast_lossless);
+        try ops_host.ops.bf16GemmNn(ctx.dev, &ctx.pipelines, &enc, x.tensor, w_nn.tensor, y_nn_m8.tensor, .fast_lossless);
+        try ops_host.ops.bf16GemmNn(ctx.dev, &ctx.pipelines, &enc, x_m5, w_nn.tensor, y_nn_m5.tensor, .fast_lossless);
+        try ops_host.ops.bf16GemmNn(ctx.dev, &ctx.pipelines, &enc, x_r0, w_nn.tensor, y_nn_r0.tensor, .fast_lossless);
+        try ops_host.ops.bf16GemmNn(ctx.dev, &ctx.pipelines, &enc, x_r4, w_nn.tensor, y_nn_r4.tensor, .fast_lossless);
+        try ops_host.ops.bf16GemmNn(ctx.dev, &ctx.pipelines, &enc, x_r7, w_nn.tensor, y_nn_r7.tensor, .fast_lossless);
         enc.end();
         _ = try cb.commitAndWait();
 
@@ -436,18 +439,18 @@ test "gpu: Wave 5 q4G64Gemm DFlash2 shapes (M=4,8 x N=256,512,2048 x K=2048) Mat
                 bv.* = qs.f32ToBf16(-7.5 * sf);
             }
 
-            const x = try case.input("x", .bfloat16, &.{ M, K }, .{ .layout = LS.fromContract(qs.ops.q4_g64_gemm_contract, .x, .mlx_qmm) });
-            const wq = try case.input("wq", .uint32, &.{ N, K / 8 }, .{ .layout = LS.fromContract(qs.ops.q4_g64_gemm_contract, .w_q, .mlx_qmm) });
+            const x = try case.input("x", .bfloat16, &.{ M, K }, .{ .layout = LS.fromContract(ops_host.ops.q4_g64_gemm_contract, .x, .mlx_qmm) });
+            const wq = try case.input("wq", .uint32, &.{ N, K / 8 }, .{ .layout = LS.fromContract(ops_host.ops.q4_g64_gemm_contract, .w_q, .mlx_qmm) });
             const sc = try case.input("sc", .bfloat16, &.{ N, ng64 }, .{
-                .layout = LS.fromContract(qs.ops.q4_g64_gemm_contract, .scales, .mlx_qmm),
+                .layout = LS.fromContract(ops_host.ops.q4_g64_gemm_contract, .scales, .mlx_qmm),
                 .set = .{ .literal_u16 = sc_host },
             });
             const bi = try case.input("bi", .bfloat16, &.{ N, ng64 }, .{
-                .layout = LS.fromContract(qs.ops.q4_g64_gemm_contract, .biases, .mlx_qmm),
+                .layout = LS.fromContract(ops_host.ops.q4_g64_gemm_contract, .biases, .mlx_qmm),
                 .set = .{ .literal_u16 = bi_host },
             });
-            const y1 = try case.output("y1", .bfloat16, &.{ M, N }, .{ .layout = LS.fromContract(qs.ops.q4_g64_gemm_contract, .y, .mlx_qmm) });
-            const y2 = try case.output("y2", .bfloat16, &.{ M, N }, .{ .layout = LS.fromContract(qs.ops.q4_g64_gemm_contract, .y, .mlx_qmm) });
+            const y1 = try case.output("y1", .bfloat16, &.{ M, N }, .{ .layout = LS.fromContract(ops_host.ops.q4_g64_gemm_contract, .y, .mlx_qmm) });
+            const y2 = try case.output("y2", .bfloat16, &.{ M, N }, .{ .layout = LS.fromContract(ops_host.ops.q4_g64_gemm_contract, .y, .mlx_qmm) });
 
             const xs = try x.logical(u16);
             const wqs = try wq.logical(u32);
@@ -479,7 +482,7 @@ test "gpu: Wave 5 q4G64Gemm DFlash2 shapes (M=4,8 x N=256,512,2048 x K=2048) Mat
                 for ([_]*test_operands.Operand{ y1, y2 }) |dst| {
                     var cb = try ctx.beginCommandBuffer(true);
                     var enc = try cb.beginCompute();
-                    try qs.ops.q4G64Gemm(ctx.dev, &ctx.pipelines, &enc, x.tensor, wq.tensor, sc.tensor, bi.tensor, dst.tensor, ord);
+                    try ops_host.ops.q4G64Gemm(ctx.dev, &ctx.pipelines, &enc, x.tensor, wq.tensor, sc.tensor, bi.tensor, dst.tensor, ord);
                     enc.end();
                     _ = try cb.commitAndWait();
                 }
@@ -516,10 +519,10 @@ test "gpu: Wave 5 bf16GemmNt MoE router shapes (M=4,8, N=256, K=2048) MathOrder 
         defer case.deinit();
         _ = try case.dims(.{ .M = M, .N = N, .K = K });
 
-        const x = try case.input("x", .bfloat16, &.{ M, K }, .{ .layout = LS.fromContract(qs.ops.bf16_gemm_nt_contract, .x, .fast_small_n_bm8) });
-        const w = try case.input("w", .bfloat16, &.{ N, K }, .{ .layout = LS.fromContract(qs.ops.bf16_gemm_nt_contract, .w, .fast_small_n_bm8) });
-        const y1 = try case.output("y1", .bfloat16, &.{ M, N }, .{ .layout = LS.fromContract(qs.ops.bf16_gemm_nt_contract, .y, .fast_small_n_bm8) });
-        const y2 = try case.output("y2", .bfloat16, &.{ M, N }, .{ .layout = LS.fromContract(qs.ops.bf16_gemm_nt_contract, .y, .fast_small_n_bm8) });
+        const x = try case.input("x", .bfloat16, &.{ M, K }, .{ .layout = LS.fromContract(ops_host.ops.bf16_gemm_nt_contract, .x, .fast_small_n_bm8) });
+        const w = try case.input("w", .bfloat16, &.{ N, K }, .{ .layout = LS.fromContract(ops_host.ops.bf16_gemm_nt_contract, .w, .fast_small_n_bm8) });
+        const y1 = try case.output("y1", .bfloat16, &.{ M, N }, .{ .layout = LS.fromContract(ops_host.ops.bf16_gemm_nt_contract, .y, .fast_small_n_bm8) });
+        const y2 = try case.output("y2", .bfloat16, &.{ M, N }, .{ .layout = LS.fromContract(ops_host.ops.bf16_gemm_nt_contract, .y, .fast_small_n_bm8) });
 
         const xs = try x.logical(u16);
         const ws = try w.logical(u16);
@@ -543,7 +546,7 @@ test "gpu: Wave 5 bf16GemmNt MoE router shapes (M=4,8, N=256, K=2048) MathOrder 
             for ([_]*test_operands.Operand{ y1, y2 }) |dst| {
                 var cb = try ctx.beginCommandBuffer(true);
                 var enc = try cb.beginCompute();
-                try qs.ops.bf16GemmNt(ctx.dev, &ctx.pipelines, &enc, x.tensor, w.tensor, dst.tensor, ord);
+                try ops_host.ops.bf16GemmNt(ctx.dev, &ctx.pipelines, &enc, x.tensor, w.tensor, dst.tensor, ord);
                 enc.end();
                 _ = try cb.commitAndWait();
             }
@@ -572,7 +575,7 @@ test "gpu: Wave 5 bf16GemmNt MoE router shapes (M=4,8, N=256, K=2048) MathOrder 
 
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
-        try qs.ops.gemvWideBatchedMlx(
+        try ops_host.ops.gemvWideBatchedMlx(
             ctx.dev,
             &ctx.pipelines,
             &enc,
@@ -644,10 +647,10 @@ test "gpu: Wave 6 bf16GemmNn small-N MoE router shapes (M=4,8 x N=256,512 x K=20
             defer case.deinit();
             _ = try case.dims(.{ .M = M, .N = N, .K = K });
 
-            const x = try case.input("x", .bfloat16, &.{ M, K }, .{ .layout = LS.fromContract(qs.ops.bf16_gemm_nn_contract, .x, .fast_small_n_bm8) });
-            const w = try case.input("w", .bfloat16, &.{ K, N }, .{ .layout = LS.fromContract(qs.ops.bf16_gemm_nn_contract, .w, .fast_small_n_bm8) });
-            const y1 = try case.output("y1", .bfloat16, &.{ M, N }, .{ .layout = LS.fromContract(qs.ops.bf16_gemm_nn_contract, .y, .fast_small_n_bm8) });
-            const y2 = try case.output("y2", .bfloat16, &.{ M, N }, .{ .layout = LS.fromContract(qs.ops.bf16_gemm_nn_contract, .y, .fast_small_n_bm8) });
+            const x = try case.input("x", .bfloat16, &.{ M, K }, .{ .layout = LS.fromContract(ops_host.ops.bf16_gemm_nn_contract, .x, .fast_small_n_bm8) });
+            const w = try case.input("w", .bfloat16, &.{ K, N }, .{ .layout = LS.fromContract(ops_host.ops.bf16_gemm_nn_contract, .w, .fast_small_n_bm8) });
+            const y1 = try case.output("y1", .bfloat16, &.{ M, N }, .{ .layout = LS.fromContract(ops_host.ops.bf16_gemm_nn_contract, .y, .fast_small_n_bm8) });
+            const y2 = try case.output("y2", .bfloat16, &.{ M, N }, .{ .layout = LS.fromContract(ops_host.ops.bf16_gemm_nn_contract, .y, .fast_small_n_bm8) });
 
             const xs = try x.logical(u16);
             const ws = try w.logical(u16);
@@ -670,7 +673,7 @@ test "gpu: Wave 6 bf16GemmNn small-N MoE router shapes (M=4,8 x N=256,512 x K=20
                 for ([_]*test_operands.Operand{ y1, y2 }) |dst| {
                     var cb = try ctx.beginCommandBuffer(true);
                     var enc = try cb.beginCompute();
-                    try qs.ops.bf16GemmNn(ctx.dev, &ctx.pipelines, &enc, x.tensor, w.tensor, dst.tensor, ord);
+                    try ops_host.ops.bf16GemmNn(ctx.dev, &ctx.pipelines, &enc, x.tensor, w.tensor, dst.tensor, ord);
                     enc.end();
                     _ = try cb.commitAndWait();
                 }
@@ -702,18 +705,18 @@ test "gpu: #667 qs_ops_matmul bf16GemmNt bm8, bf16Gemv n1, and non-NAX bf16GemmN
 
         const d = try case.dims(.{ .M = 11, .N = 1035, .K = 168 });
         const x = try case.input("x", .bfloat16, &.{ d.M, d.K }, .{
-            .layout = test_operands.LayoutSpec.fromContract(qs.ops.bf16_gemm_nt_contract, .x, .fast_bm8),
+            .layout = test_operands.LayoutSpec.fromContract(ops_host.ops.bf16_gemm_nt_contract, .x, .fast_bm8),
         });
         const w = try case.input("w", .bfloat16, &.{ d.N, d.K }, .{
-            .layout = test_operands.LayoutSpec.fromContract(qs.ops.bf16_gemm_nt_contract, .w, .fast_bm8),
+            .layout = test_operands.LayoutSpec.fromContract(ops_host.ops.bf16_gemm_nt_contract, .w, .fast_bm8),
         });
         const y = try case.output("y", .bfloat16, &.{ d.M, d.N }, .{
-            .layout = test_operands.LayoutSpec.fromContract(qs.ops.bf16_gemm_nt_contract, .y, .fast_bm8),
+            .layout = test_operands.LayoutSpec.fromContract(ops_host.ops.bf16_gemm_nt_contract, .y, .fast_bm8),
         });
 
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
-        try qs.ops.bf16GemmNt(ctx.dev, &ctx.pipelines, &enc, x.tensor, w.tensor, y.tensor, .fast_lossless);
+        try ops_host.ops.bf16GemmNt(ctx.dev, &ctx.pipelines, &enc, x.tensor, w.tensor, y.tensor, .fast_lossless);
         enc.end();
         _ = try cb.commitAndWait();
 
@@ -767,18 +770,18 @@ test "gpu: #667 qs_ops_matmul bf16GemmNt bm8, bf16Gemv n1, and non-NAX bf16GemmN
 
         const d = try case.dimsAllow(.{ .M = 7, .N = 1, .K = K_i32 }, .{ .one = &.{.N} });
         const x = try case.input("x", .bfloat16, &.{ d.M, d.K }, .{
-            .layout = test_operands.LayoutSpec.fromContract(qs.ops.bf16_gemm_nn_contract, .x, .fast_n1),
+            .layout = test_operands.LayoutSpec.fromContract(ops_host.ops.bf16_gemm_nn_contract, .x, .fast_n1),
         });
         const w = try case.input("w", .bfloat16, &.{ d.K, d.N }, .{
-            .layout = test_operands.LayoutSpec.fromContract(qs.ops.bf16_gemm_nn_contract, .w, .fast_n1),
+            .layout = test_operands.LayoutSpec.fromContract(ops_host.ops.bf16_gemm_nn_contract, .w, .fast_n1),
         });
         const y = try case.output("y", .bfloat16, &.{ d.M, d.N }, .{
-            .layout = test_operands.LayoutSpec.fromContract(qs.ops.bf16_gemm_nn_contract, .y, .fast_n1),
+            .layout = test_operands.LayoutSpec.fromContract(ops_host.ops.bf16_gemm_nn_contract, .y, .fast_n1),
         });
 
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
-        try qs.ops.bf16GemmNn(ctx.dev, &ctx.pipelines, &enc, x.tensor, w.tensor, y.tensor, .fast_lossless);
+        try ops_host.ops.bf16GemmNn(ctx.dev, &ctx.pipelines, &enc, x.tensor, w.tensor, y.tensor, .fast_lossless);
         enc.end();
         _ = try cb.commitAndWait();
 
@@ -840,13 +843,13 @@ test "gpu: #667 qs_ops_matmul bf16GemmNt bm8, bf16Gemv n1, and non-NAX bf16GemmN
 
         const d = try case.dims(.{ .M = 37, .N = 39, .K = 72 });
         const x = try case.input("x", .bfloat16, &.{ d.M, d.K }, .{
-            .layout = test_operands.LayoutSpec.fromContract(qs.ops.bf16_gemm_nn_contract, .x, .fast_tiled),
+            .layout = test_operands.LayoutSpec.fromContract(ops_host.ops.bf16_gemm_nn_contract, .x, .fast_tiled),
         });
         const w = try case.input("w", .bfloat16, &.{ d.K, d.N }, .{
-            .layout = test_operands.LayoutSpec.fromContract(qs.ops.bf16_gemm_nn_contract, .w, .fast_tiled),
+            .layout = test_operands.LayoutSpec.fromContract(ops_host.ops.bf16_gemm_nn_contract, .w, .fast_tiled),
         });
         const y = try case.output("y", .bfloat16, &.{ d.M, d.N }, .{
-            .layout = test_operands.LayoutSpec.fromContract(qs.ops.bf16_gemm_nn_contract, .y, .fast_tiled),
+            .layout = test_operands.LayoutSpec.fromContract(ops_host.ops.bf16_gemm_nn_contract, .y, .fast_tiled),
         });
 
         // Force portable non-NAX dispatch even on NAX-capable Apple Silicon.
@@ -855,7 +858,7 @@ test "gpu: #667 qs_ops_matmul bf16GemmNt bm8, bf16Gemv n1, and non-NAX bf16GemmN
 
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
-        try qs.ops.bf16GemmNn(non_nax_dev, &ctx.pipelines, &enc, x.tensor, w.tensor, y.tensor, .fast_lossless);
+        try ops_host.ops.bf16GemmNn(non_nax_dev, &ctx.pipelines, &enc, x.tensor, w.tensor, y.tensor, .fast_lossless);
         enc.end();
         _ = try cb.commitAndWait();
 
@@ -898,18 +901,18 @@ test "gpu: #773 qs_bf16_mlx_gemv_nt_m1_bf16 split-K fallback bit-exact vs row-by
     const M: usize = @intCast(d.M);
     const N: usize = @intCast(d.N);
     const K: usize = @intCast(d.K);
-    try std.testing.expect(qs.mlx_nax_gemm.splitKScratchElemsFor(@intCast(M), @intCast(N), @intCast(K), true) > 0);
+    try std.testing.expect(ops_host.mlx_nax_gemm.splitKScratchElemsFor(@intCast(M), @intCast(N), @intCast(K), true) > 0);
 
-    const x = try case.input("x", .bfloat16, &.{ d.M, d.K }, .{ .layout = LS.fromContract(qs.ops.bf16_gemm_nt_contract, .x, .mlx_gemv_m1) });
-    const w = try case.input("w", .bfloat16, &.{ d.N, d.K }, .{ .layout = LS.fromContract(qs.ops.bf16_gemm_nt_contract, .w, .mlx_gemv_m1) });
-    const y_g = try case.output("y_g", .bfloat16, &.{ d.M, d.N }, .{ .layout = LS.fromContract(qs.ops.bf16_gemm_nt_contract, .y, .mlx_gemv_m1) });
+    const x = try case.input("x", .bfloat16, &.{ d.M, d.K }, .{ .layout = LS.fromContract(ops_host.ops.bf16_gemm_nt_contract, .x, .mlx_gemv_m1) });
+    const w = try case.input("w", .bfloat16, &.{ d.N, d.K }, .{ .layout = LS.fromContract(ops_host.ops.bf16_gemm_nt_contract, .w, .mlx_gemv_m1) });
+    const y_g = try case.output("y_g", .bfloat16, &.{ d.M, d.N }, .{ .layout = LS.fromContract(ops_host.ops.bf16_gemm_nt_contract, .y, .mlx_gemv_m1) });
     // `bf16_gemv_mlx_contract` marks `.out` as `.strided` while `bf16GemvMlxDims` requires unit inner stride.
     const y_ref = try case.output("y_ref", .bfloat16, &.{ d.M, d.N }, .{ .layout = .default_inner_unit });
 
     var cb = try ctx.beginCommandBuffer(true);
     var enc = try cb.beginCompute();
-    try qs.ops.bf16GemmNt(ctx.dev, &ctx.pipelines, &enc, x.tensor, w.tensor, y_g.tensor, .mlx);
-    try qs.ops.bf16GemvMlx(ctx.dev, &ctx.pipelines, &enc, w.tensor, x.tensor, y_ref.tensor, @intCast(M), @intCast(K), @intCast(N), @intCast(K), @intCast(K), 0, y_ref.tensor.strides[0], false);
+    try ops_host.ops.bf16GemmNt(ctx.dev, &ctx.pipelines, &enc, x.tensor, w.tensor, y_g.tensor, .mlx);
+    try ops_host.ops.bf16GemvMlx(ctx.dev, &ctx.pipelines, &enc, w.tensor, x.tensor, y_ref.tensor, @intCast(M), @intCast(K), @intCast(N), @intCast(K), @intCast(K), 0, y_ref.tensor.strides[0], false);
     enc.end();
     _ = try cb.commitAndWait();
 
@@ -957,11 +960,11 @@ test "gpu: op_contract GEMM/QMM strided inputs return InvalidShape without GPU w
         const K: usize = @intCast(d.K);
 
         const x_strided = try case.input("x_strided", .bfloat16, &.{ d.M, d.K }, .{ .layout = .default_inner_unit });
-        const x_contig = try case.input("x_contig", .bfloat16, &.{ d.M, d.K }, .{ .layout = LS.fromContract(qs.ops.bf16_gemm_nt_contract, .x, .fast_small_n_bm8) });
-        const w_nk = try case.input("w_nk", .bfloat16, &.{ d.N, d.K }, .{ .layout = LS.fromContract(qs.ops.bf16_gemm_nt_contract, .w, .fast_small_n_bm8) });
-        const y_bad = try case.scratch("y_bad", .bfloat16, &.{ d.M, d.N }, .{ .layout = LS.fromContract(qs.ops.bf16_gemm_nt_contract, .y, .fast_small_n_bm8) });
-        const y_ok_fast = try case.output("y_ok_fast", .bfloat16, &.{ d.M, d.N }, .{ .layout = LS.fromContract(qs.ops.bf16_gemm_nt_contract, .y, .fast_small_n_bm8) });
-        const y_ok_mlx = try case.output("y_ok_mlx", .bfloat16, &.{ d.M, d.N }, .{ .layout = LS.fromContract(qs.ops.bf16_gemm_nt_contract, .y, .mlx_gemv_wide) });
+        const x_contig = try case.input("x_contig", .bfloat16, &.{ d.M, d.K }, .{ .layout = LS.fromContract(ops_host.ops.bf16_gemm_nt_contract, .x, .fast_small_n_bm8) });
+        const w_nk = try case.input("w_nk", .bfloat16, &.{ d.N, d.K }, .{ .layout = LS.fromContract(ops_host.ops.bf16_gemm_nt_contract, .w, .fast_small_n_bm8) });
+        const y_bad = try case.scratch("y_bad", .bfloat16, &.{ d.M, d.N }, .{ .layout = LS.fromContract(ops_host.ops.bf16_gemm_nt_contract, .y, .fast_small_n_bm8) });
+        const y_ok_fast = try case.output("y_ok_fast", .bfloat16, &.{ d.M, d.N }, .{ .layout = LS.fromContract(ops_host.ops.bf16_gemm_nt_contract, .y, .fast_small_n_bm8) });
+        const y_ok_mlx = try case.output("y_ok_mlx", .bfloat16, &.{ d.M, d.N }, .{ .layout = LS.fromContract(ops_host.ops.bf16_gemm_nt_contract, .y, .mlx_gemv_wide) });
 
         const xc_h = try x_contig.logical(u16);
         const w_h = try w_nk.logical(u16);
@@ -990,7 +993,7 @@ test "gpu: op_contract GEMM/QMM strided inputs return InvalidShape without GPU w
             var enc = try cb.beginCompute();
             try std.testing.expectError(
                 qs.Error.InvalidShape,
-                qs.ops.bf16GemmNt(ctx.dev, &ctx.pipelines, &enc, x_strided.tensor, w_nk.tensor, y_bad.tensor, ord),
+                ops_host.ops.bf16GemmNt(ctx.dev, &ctx.pipelines, &enc, x_strided.tensor, w_nk.tensor, y_bad.tensor, ord),
             );
             enc.end();
             _ = try cb.commitAndWait();
@@ -998,7 +1001,7 @@ test "gpu: op_contract GEMM/QMM strided inputs return InvalidShape without GPU w
 
             var cb_ok = try ctx.beginCommandBuffer(true);
             var enc_ok = try cb_ok.beginCompute();
-            try qs.ops.bf16GemmNt(ctx.dev, &ctx.pipelines, &enc_ok, x_contig.tensor, w_nk.tensor, y_ok.tensor, ord);
+            try ops_host.ops.bf16GemmNt(ctx.dev, &ctx.pipelines, &enc_ok, x_contig.tensor, w_nk.tensor, y_ok.tensor, ord);
             enc_ok.end();
             _ = try cb_ok.commitAndWait();
             try y_ok.expectBf16Floors(want, want_fl, test_operands.BF16_1ULP_REL);
@@ -1007,9 +1010,9 @@ test "gpu: op_contract GEMM/QMM strided inputs return InvalidShape without GPU w
         // M=1, N=1 under .mlx routes to bf16DotProductMlx; strided x [1, K] with inner stride 2 must be refused.
         {
             const d1 = try case.dimsAllow(.{ .M1 = 1, .N1 = 1, .K = d.K }, .{ .one = &.{ .M1, .N1 }, .equal = &.{.{ .M1, .N1 }} });
-            const w_1k = try case.input("w_1k", .bfloat16, &.{ d1.N1, d1.K }, .{ .layout = LS.fromContract(qs.ops.bf16_gemm_nt_contract, .w, .mlx_dot) });
-            const y_11 = try case.scratch("y_11", .bfloat16, &.{ d1.M1, d1.N1 }, .{ .layout = LS.fromContract(qs.ops.bf16_gemm_nt_contract, .y, .mlx_dot) });
-            const x_m1_backing = try case.input("x_m1_bak", .bfloat16, &.{ d1.M1, d1.K * 2 }, .{ .layout = LS.fromContract(qs.ops.bf16_gemm_nt_contract, .x, .mlx_dot) });
+            const w_1k = try case.input("w_1k", .bfloat16, &.{ d1.N1, d1.K }, .{ .layout = LS.fromContract(ops_host.ops.bf16_gemm_nt_contract, .w, .mlx_dot) });
+            const y_11 = try case.scratch("y_11", .bfloat16, &.{ d1.M1, d1.N1 }, .{ .layout = LS.fromContract(ops_host.ops.bf16_gemm_nt_contract, .y, .mlx_dot) });
+            const x_m1_backing = try case.input("x_m1_bak", .bfloat16, &.{ d1.M1, d1.K * 2 }, .{ .layout = LS.fromContract(ops_host.ops.bf16_gemm_nt_contract, .x, .mlx_dot) });
             var x_m1_strided = x_m1_backing.tensor;
             x_m1_strided.shape[1] = d1.K;
             x_m1_strided.strides[1] = 2;
@@ -1018,11 +1021,11 @@ test "gpu: op_contract GEMM/QMM strided inputs return InvalidShape without GPU w
             var enc = try cb.beginCompute();
             try std.testing.expectError(
                 qs.Error.InvalidShape,
-                qs.ops.bf16GemmNt(ctx.dev, &ctx.pipelines, &enc, x_m1_strided, w_1k.tensor, y_11.tensor, .mlx),
+                ops_host.ops.bf16GemmNt(ctx.dev, &ctx.pipelines, &enc, x_m1_strided, w_1k.tensor, y_11.tensor, .mlx),
             );
             try std.testing.expectError(
                 qs.Error.InvalidShape,
-                qs.ops.bf16DotProductMlx(ctx.dev, &ctx.pipelines, &enc, x_m1_strided, w_1k.tensor, y_11.tensor, @intCast(K)),
+                ops_host.ops.bf16DotProductMlx(ctx.dev, &ctx.pipelines, &enc, x_m1_strided, w_1k.tensor, y_11.tensor, @intCast(K)),
             );
             enc.end();
             _ = try cb.commitAndWait();
@@ -1032,7 +1035,7 @@ test "gpu: op_contract GEMM/QMM strided inputs return InvalidShape without GPU w
             var enc_f = try cb_f.beginCompute();
             try std.testing.expectError(
                 qs.Error.InvalidShape,
-                qs.ops.bf16GemmNt(ctx.dev, &ctx.pipelines, &enc_f, x_m1_strided, w_nk.tensor, y_bad.tensor, .fast_lossless),
+                ops_host.ops.bf16GemmNt(ctx.dev, &ctx.pipelines, &enc_f, x_m1_strided, w_nk.tensor, y_bad.tensor, .fast_lossless),
             );
             enc_f.end();
             _ = try cb_f.commitAndWait();
@@ -1052,11 +1055,11 @@ test "gpu: op_contract GEMM/QMM strided inputs return InvalidShape without GPU w
         const K: usize = @intCast(d.K);
 
         const x_strided = try case.input("x_strided", .bfloat16, &.{ d.M, d.K }, .{ .layout = .default_inner_unit });
-        const x_contig = try case.input("x_contig", .bfloat16, &.{ d.M, d.K }, .{ .layout = LS.fromContract(qs.ops.bf16_gemm_nn_contract, .x, .fast_bm8) });
-        const w_kn = try case.input("w_kn", .bfloat16, &.{ d.K, d.N }, .{ .layout = LS.fromContract(qs.ops.bf16_gemm_nn_contract, .w, .fast_bm8) });
-        const y_bad = try case.scratch("y_bad", .bfloat16, &.{ d.M, d.N }, .{ .layout = LS.fromContract(qs.ops.bf16_gemm_nn_contract, .y, .fast_bm8) });
-        const y_ok_fast = try case.output("y_ok_fast", .bfloat16, &.{ d.M, d.N }, .{ .layout = LS.fromContract(qs.ops.bf16_gemm_nn_contract, .y, .fast_bm8) });
-        const y_ok_mlx = try case.output("y_ok_mlx", .bfloat16, &.{ d.M, d.N }, .{ .layout = LS.fromContract(qs.ops.bf16_gemm_nn_contract, .y, .mlx_nax) });
+        const x_contig = try case.input("x_contig", .bfloat16, &.{ d.M, d.K }, .{ .layout = LS.fromContract(ops_host.ops.bf16_gemm_nn_contract, .x, .fast_bm8) });
+        const w_kn = try case.input("w_kn", .bfloat16, &.{ d.K, d.N }, .{ .layout = LS.fromContract(ops_host.ops.bf16_gemm_nn_contract, .w, .fast_bm8) });
+        const y_bad = try case.scratch("y_bad", .bfloat16, &.{ d.M, d.N }, .{ .layout = LS.fromContract(ops_host.ops.bf16_gemm_nn_contract, .y, .fast_bm8) });
+        const y_ok_fast = try case.output("y_ok_fast", .bfloat16, &.{ d.M, d.N }, .{ .layout = LS.fromContract(ops_host.ops.bf16_gemm_nn_contract, .y, .fast_bm8) });
+        const y_ok_mlx = try case.output("y_ok_mlx", .bfloat16, &.{ d.M, d.N }, .{ .layout = LS.fromContract(ops_host.ops.bf16_gemm_nn_contract, .y, .mlx_nax) });
 
         const xc_h = try x_contig.logical(u16);
         const w_h = try w_kn.logical(u16);
@@ -1085,7 +1088,7 @@ test "gpu: op_contract GEMM/QMM strided inputs return InvalidShape without GPU w
             var enc = try cb.beginCompute();
             try std.testing.expectError(
                 qs.Error.InvalidShape,
-                qs.ops.bf16GemmNn(ctx.dev, &ctx.pipelines, &enc, x_strided.tensor, w_kn.tensor, y_bad.tensor, ord),
+                ops_host.ops.bf16GemmNn(ctx.dev, &ctx.pipelines, &enc, x_strided.tensor, w_kn.tensor, y_bad.tensor, ord),
             );
             enc.end();
             _ = try cb.commitAndWait();
@@ -1093,7 +1096,7 @@ test "gpu: op_contract GEMM/QMM strided inputs return InvalidShape without GPU w
 
             var cb_ok = try ctx.beginCommandBuffer(true);
             var enc_ok = try cb_ok.beginCompute();
-            try qs.ops.bf16GemmNn(ctx.dev, &ctx.pipelines, &enc_ok, x_contig.tensor, w_kn.tensor, y_ok.tensor, ord);
+            try ops_host.ops.bf16GemmNn(ctx.dev, &ctx.pipelines, &enc_ok, x_contig.tensor, w_kn.tensor, y_ok.tensor, ord);
             enc_ok.end();
             _ = try cb_ok.commitAndWait();
             try y_ok.expectBf16Floors(want, want_fl, test_operands.BF16_1ULP_REL);
@@ -1107,16 +1110,16 @@ test "gpu: op_contract GEMM/QMM strided inputs return InvalidShape without GPU w
             const Mn: usize = @intCast(dn.M);
             const Nn: usize = @intCast(dn.N);
             const Kn: usize = @intCast(dn.K);
-            const xn = try case.input("xn", .bfloat16, &.{ dn.M, dn.K }, .{ .layout = LS.fromContract(qs.ops.bf16_gemm_nn_contract, .x, .mlx_nax) });
-            const wn = try case.input("wn", .bfloat16, &.{ dn.K, dn.N }, .{ .layout = LS.fromContract(qs.ops.bf16_gemm_nn_contract, .w, .mlx_nax) });
-            const yn = try case.output("yn", .bfloat16, &.{ dn.M, dn.N }, .{ .layout = LS.fromContract(qs.ops.bf16_gemm_nn_contract, .y, .mlx_nax) });
+            const xn = try case.input("xn", .bfloat16, &.{ dn.M, dn.K }, .{ .layout = LS.fromContract(ops_host.ops.bf16_gemm_nn_contract, .x, .mlx_nax) });
+            const wn = try case.input("wn", .bfloat16, &.{ dn.K, dn.N }, .{ .layout = LS.fromContract(ops_host.ops.bf16_gemm_nn_contract, .w, .mlx_nax) });
+            const yn = try case.output("yn", .bfloat16, &.{ dn.M, dn.N }, .{ .layout = LS.fromContract(ops_host.ops.bf16_gemm_nn_contract, .y, .mlx_nax) });
             const y_pad = try case.output("y_pad", .bfloat16, &.{ dn.M, dn.N }, .{ .layout = .default_inner_unit, .stride_align = 8 });
             try std.testing.expect(y_pad.tensor.strides[0] > dn.N);
 
             var cb_n = try ctx.beginCommandBuffer(true);
             var enc_n = try cb_n.beginCompute();
-            try qs.ops.bf16GemmNn(ctx.dev, &ctx.pipelines, &enc_n, xn.tensor, wn.tensor, yn.tensor, .mlx);
-            try qs.mlx_nax_gemm.matmulFusedBatched(
+            try ops_host.ops.bf16GemmNn(ctx.dev, &ctx.pipelines, &enc_n, xn.tensor, wn.tensor, yn.tensor, .mlx);
+            try ops_host.mlx_nax_gemm.matmulFusedBatched(
                 ctx.dev,
                 &ctx.pipelines,
                 &enc_n,
@@ -1182,24 +1185,24 @@ test "gpu: op_contract GEMM/QMM strided inputs return InvalidShape without GPU w
         for (sc_host) |*v| v.* = qs.f32ToBf16(0.05 + (sc_rng.nextUnitF32() + 1.0) * 0.20);
 
         const x_strided = try case.input("x_strided", .bfloat16, &.{ d.M, d.K }, .{ .layout = .default_inner_unit });
-        const x_contig = try case.input("x_contig", .bfloat16, &.{ d.M, d.K }, .{ .layout = LS.fromContract(qs.ops.q4_g64_gemm_contract, .x, .fast_bm4) });
-        const w_q4 = try case.input("w_q4", .uint32, &.{ d.N, d.KW4 }, .{ .layout = LS.fromContract(qs.ops.q4_g64_gemm_contract, .w_q, .fast_bm4) });
-        const w_q2 = try case.input("w_q2", .uint32, &.{ d.N, d.KW2 }, .{ .layout = LS.fromContract(qs.ops.q2_g64_gemm_contract, .w_q, .fast_bm4) });
+        const x_contig = try case.input("x_contig", .bfloat16, &.{ d.M, d.K }, .{ .layout = LS.fromContract(ops_host.ops.q4_g64_gemm_contract, .x, .fast_bm4) });
+        const w_q4 = try case.input("w_q4", .uint32, &.{ d.N, d.KW4 }, .{ .layout = LS.fromContract(ops_host.ops.q4_g64_gemm_contract, .w_q, .fast_bm4) });
+        const w_q2 = try case.input("w_q2", .uint32, &.{ d.N, d.KW2 }, .{ .layout = LS.fromContract(ops_host.ops.q2_g64_gemm_contract, .w_q, .fast_bm4) });
         const scales = try case.input("scales", .bfloat16, &.{ d.N, d.NG }, .{
-            .layout = LS.fromContract(qs.ops.q4_g64_gemm_contract, .scales, .fast_bm4),
+            .layout = LS.fromContract(ops_host.ops.q4_g64_gemm_contract, .scales, .fast_bm4),
             .set = .{ .literal_u16 = sc_host },
         });
         const biases = try case.input("biases", .bfloat16, &.{ d.N, d.NG }, .{
-            .layout = LS.fromContract(qs.ops.q4_g64_gemm_contract, .biases, .fast_bm4),
+            .layout = LS.fromContract(ops_host.ops.q4_g64_gemm_contract, .biases, .fast_bm4),
         });
-        const y_bad = try case.scratch("y_bad", .bfloat16, &.{ d.M, d.N }, .{ .layout = LS.fromContract(qs.ops.q4_g64_gemm_contract, .y, .fast_bm4) });
-        const y_q4_fast = try case.output("y_q4_fast", .bfloat16, &.{ d.M, d.N }, .{ .layout = LS.fromContract(qs.ops.q4_g64_gemm_contract, .y, .fast_bm4) });
-        const y_q4_mlx = try case.output("y_q4_mlx", .bfloat16, &.{ d.M, d.N }, .{ .layout = LS.fromContract(qs.ops.q4_g64_gemm_contract, .y, .mlx_qmm) });
-        const y_q2_fast = try case.output("y_q2_fast", .bfloat16, &.{ d.M, d.N }, .{ .layout = LS.fromContract(qs.ops.q2_g64_gemm_contract, .y, .fast_bm4) });
-        const y_q2_mlx = try case.output("y_q2_mlx", .bfloat16, &.{ d.M, d.N }, .{ .layout = LS.fromContract(qs.ops.q2_g64_gemm_contract, .y, .mlx_qmm) });
+        const y_bad = try case.scratch("y_bad", .bfloat16, &.{ d.M, d.N }, .{ .layout = LS.fromContract(ops_host.ops.q4_g64_gemm_contract, .y, .fast_bm4) });
+        const y_q4_fast = try case.output("y_q4_fast", .bfloat16, &.{ d.M, d.N }, .{ .layout = LS.fromContract(ops_host.ops.q4_g64_gemm_contract, .y, .fast_bm4) });
+        const y_q4_mlx = try case.output("y_q4_mlx", .bfloat16, &.{ d.M, d.N }, .{ .layout = LS.fromContract(ops_host.ops.q4_g64_gemm_contract, .y, .mlx_qmm) });
+        const y_q2_fast = try case.output("y_q2_fast", .bfloat16, &.{ d.M, d.N }, .{ .layout = LS.fromContract(ops_host.ops.q2_g64_gemm_contract, .y, .fast_bm4) });
+        const y_q2_mlx = try case.output("y_q2_mlx", .bfloat16, &.{ d.M, d.N }, .{ .layout = LS.fromContract(ops_host.ops.q2_g64_gemm_contract, .y, .mlx_qmm) });
 
         const d1 = try case.dimsAllow(.{ .M1 = 1, .K = d.K }, .{ .one = &.{.M1} });
-        const x_m1_bak = try case.input("x_m1_bak", .bfloat16, &.{ d1.M1, d.K * 2 }, .{ .layout = LS.fromContract(qs.ops.q4_g64_gemm_contract, .x, .fast_base) });
+        const x_m1_bak = try case.input("x_m1_bak", .bfloat16, &.{ d1.M1, d.K * 2 }, .{ .layout = LS.fromContract(ops_host.ops.q4_g64_gemm_contract, .x, .fast_base) });
         var x_m1_strided = x_m1_bak.tensor;
         x_m1_strided.shape[1] = d.K;
         x_m1_strided.strides[1] = 2;
@@ -1253,15 +1256,15 @@ test "gpu: op_contract GEMM/QMM strided inputs return InvalidShape without GPU w
             var enc = try cb.beginCompute();
             try std.testing.expectError(
                 qs.Error.InvalidShape,
-                qs.ops.q4G64GemmWithScratch(ctx.dev, &ctx.pipelines, &enc, x_strided.tensor, w_q4.tensor, scales.tensor, biases.tensor, y_bad.tensor, null, ord),
+                ops_host.ops.q4G64GemmWithScratch(ctx.dev, &ctx.pipelines, &enc, x_strided.tensor, w_q4.tensor, scales.tensor, biases.tensor, y_bad.tensor, null, ord),
             );
             try std.testing.expectError(
                 qs.Error.InvalidShape,
-                qs.ops.q4G64GemmWithScratch(ctx.dev, &ctx.pipelines, &enc, x_m1_strided, w_q4.tensor, scales.tensor, biases.tensor, y_bad.tensor, null, ord),
+                ops_host.ops.q4G64GemmWithScratch(ctx.dev, &ctx.pipelines, &enc, x_m1_strided, w_q4.tensor, scales.tensor, biases.tensor, y_bad.tensor, null, ord),
             );
             try std.testing.expectError(
                 qs.Error.InvalidShape,
-                qs.ops.q2G64GemmWithScratch(ctx.dev, &ctx.pipelines, &enc, x_strided.tensor, w_q2.tensor, scales.tensor, biases.tensor, y_bad.tensor, null, ord),
+                ops_host.ops.q2G64GemmWithScratch(ctx.dev, &ctx.pipelines, &enc, x_strided.tensor, w_q2.tensor, scales.tensor, biases.tensor, y_bad.tensor, null, ord),
             );
             enc.end();
             _ = try cb.commitAndWait();
@@ -1269,8 +1272,8 @@ test "gpu: op_contract GEMM/QMM strided inputs return InvalidShape without GPU w
 
             var cb_ok = try ctx.beginCommandBuffer(true);
             var enc_ok = try cb_ok.beginCompute();
-            try qs.ops.q4G64GemmWithScratch(ctx.dev, &ctx.pipelines, &enc_ok, x_contig.tensor, w_q4.tensor, scales.tensor, biases.tensor, yq4.tensor, null, ord);
-            try qs.ops.q2G64GemmWithScratch(ctx.dev, &ctx.pipelines, &enc_ok, x_contig.tensor, w_q2.tensor, scales.tensor, biases.tensor, yq2.tensor, null, ord);
+            try ops_host.ops.q4G64GemmWithScratch(ctx.dev, &ctx.pipelines, &enc_ok, x_contig.tensor, w_q4.tensor, scales.tensor, biases.tensor, yq4.tensor, null, ord);
+            try ops_host.ops.q2G64GemmWithScratch(ctx.dev, &ctx.pipelines, &enc_ok, x_contig.tensor, w_q2.tensor, scales.tensor, biases.tensor, yq2.tensor, null, ord);
             enc_ok.end();
             _ = try cb_ok.commitAndWait();
             try yq4.expectBf16Floors(want_q4, fl_q4, test_operands.BF16_1ULP_REL);
@@ -1290,19 +1293,19 @@ test "gpu: op_contract GEMM/QMM strided inputs return InvalidShape without GPU w
         const N_u: usize = @intCast(d.N);
         const K_u: usize = @intCast(d.K);
 
-        const a_small = try case.input("a_small", .bfloat16, &.{ d.M, d.K }, .{ .layout = LS.fromContract(qs.ops.bf16_gemm_nt_contract, .x, .mlx_gemv_wide) });
-        const b_small = try case.input("b_small", .bfloat16, &.{ d.N, d.K }, .{ .layout = LS.fromContract(qs.ops.bf16_gemm_nt_contract, .w, .mlx_gemv_wide) });
-        const y_bad = try case.scratch("y_bad", .bfloat16, &.{ d.M, d.N }, .{ .layout = LS.fromContract(qs.ops.bf16_gemm_nt_contract, .y, .mlx_gemv_wide) });
+        const a_small = try case.input("a_small", .bfloat16, &.{ d.M, d.K }, .{ .layout = LS.fromContract(ops_host.ops.bf16_gemm_nt_contract, .x, .mlx_gemv_wide) });
+        const b_small = try case.input("b_small", .bfloat16, &.{ d.N, d.K }, .{ .layout = LS.fromContract(ops_host.ops.bf16_gemm_nt_contract, .w, .mlx_gemv_wide) });
+        const y_bad = try case.scratch("y_bad", .bfloat16, &.{ d.M, d.N }, .{ .layout = LS.fromContract(ops_host.ops.bf16_gemm_nt_contract, .y, .mlx_gemv_wide) });
 
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
         try std.testing.expectError(
             qs.Error.InvalidShape,
-            qs.ops.gemvWideBatchedMlx(ctx.dev, &ctx.pipelines, &enc, a_small.tensor, b_small.tensor, y_bad.tensor, 2, @intCast(M_u), @intCast(N_u), @intCast(K_u), @intCast(K_u), @intCast(K_u), 1024, 0, @intCast(M_u * N_u)),
+            ops_host.ops.gemvWideBatchedMlx(ctx.dev, &ctx.pipelines, &enc, a_small.tensor, b_small.tensor, y_bad.tensor, 2, @intCast(M_u), @intCast(N_u), @intCast(K_u), @intCast(K_u), @intCast(K_u), 1024, 0, @intCast(M_u * N_u)),
         );
         try std.testing.expectError(
             qs.Error.InvalidShape,
-            qs.ops.bf16GemvMlx(ctx.dev, &ctx.pipelines, &enc, b_small.tensor, a_small.tensor, y_bad.tensor, 1, @intCast(K_u), @intCast(N_u), 256, 0, 0, 0, false),
+            ops_host.ops.bf16GemvMlx(ctx.dev, &ctx.pipelines, &enc, b_small.tensor, a_small.tensor, y_bad.tensor, 1, @intCast(K_u), @intCast(N_u), 256, 0, 0, 0, false),
         );
         enc.end();
         _ = try cb.commitAndWait();
@@ -1316,7 +1319,7 @@ test "gpu: op_contract GEMM/QMM strided inputs return InvalidShape without GPU w
 
         var cb_ok = try ctx.beginCommandBuffer(true);
         var enc_ok = try cb_ok.beginCompute();
-        try qs.ops.gemvWideBatchedMlx(
+        try ops_host.ops.gemvWideBatchedMlx(
             ctx.dev,
             &ctx.pipelines,
             &enc_ok,
@@ -1368,26 +1371,26 @@ test "gpu: op_contract GEMM/QMM strided inputs return InvalidShape without GPU w
         defer case.deinit();
         const d = try case.dims(.{ .M = 3, .N = 8, .K = 128, .KW = 16, .NG = 2 });
         const x_strided = try case.input("x_strided", .bfloat16, &.{ d.M, d.K }, .{ .layout = .default_inner_unit });
-        const w_nt = try case.input("w_nt", .bfloat16, &.{ d.N, d.K }, .{ .layout = LS.fromContract(qs.ops.bf16_gemm_nt_contract, .w, .fast_bm8) });
-        const w_nn = try case.input("w_nn", .bfloat16, &.{ d.K, d.N }, .{ .layout = LS.fromContract(qs.ops.bf16_gemm_nn_contract, .w, .fast_bm8) });
-        const w_q4 = try case.input("w_q4", .uint32, &.{ d.N, d.KW }, .{ .layout = LS.fromContract(qs.ops.q4_g64_gemm_contract, .w_q, .fast_bm4) });
-        const scales = try case.input("scales", .bfloat16, &.{ d.N, d.NG }, .{ .layout = LS.fromContract(qs.ops.q4_g64_gemm_contract, .scales, .fast_bm4) });
-        const biases = try case.input("biases", .bfloat16, &.{ d.N, d.NG }, .{ .layout = LS.fromContract(qs.ops.q4_g64_gemm_contract, .biases, .fast_bm4) });
-        const y_bad = try case.scratch("y_bad", .bfloat16, &.{ d.M, d.N }, .{ .layout = LS.fromContract(qs.ops.bf16_gemm_nt_contract, .y, .fast_bm8) });
+        const w_nt = try case.input("w_nt", .bfloat16, &.{ d.N, d.K }, .{ .layout = LS.fromContract(ops_host.ops.bf16_gemm_nt_contract, .w, .fast_bm8) });
+        const w_nn = try case.input("w_nn", .bfloat16, &.{ d.K, d.N }, .{ .layout = LS.fromContract(ops_host.ops.bf16_gemm_nn_contract, .w, .fast_bm8) });
+        const w_q4 = try case.input("w_q4", .uint32, &.{ d.N, d.KW }, .{ .layout = LS.fromContract(ops_host.ops.q4_g64_gemm_contract, .w_q, .fast_bm4) });
+        const scales = try case.input("scales", .bfloat16, &.{ d.N, d.NG }, .{ .layout = LS.fromContract(ops_host.ops.q4_g64_gemm_contract, .scales, .fast_bm4) });
+        const biases = try case.input("biases", .bfloat16, &.{ d.N, d.NG }, .{ .layout = LS.fromContract(ops_host.ops.q4_g64_gemm_contract, .biases, .fast_bm4) });
+        const y_bad = try case.scratch("y_bad", .bfloat16, &.{ d.M, d.N }, .{ .layout = LS.fromContract(ops_host.ops.bf16_gemm_nt_contract, .y, .fast_bm8) });
 
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
         try std.testing.expectError(
             qs.Error.InvalidShape,
-            qs.ext.llm.quantLinear(ctx.dev, &ctx.pipelines, &enc, x_strided.tensor, .{ .format = .bf16_nt, .weight = w_nt.tensor }, y_bad.tensor, .fast_lossless),
+            llm.quantLinear(ctx.dev, &ctx.pipelines, &enc, x_strided.tensor, .{ .format = .bf16_nt, .weight = w_nt.tensor }, y_bad.tensor, .fast_lossless),
         );
         try std.testing.expectError(
             qs.Error.InvalidShape,
-            qs.ext.llm.quantLinear(ctx.dev, &ctx.pipelines, &enc, x_strided.tensor, .{ .format = .bf16_nn, .weight = w_nn.tensor }, y_bad.tensor, .fast_lossless),
+            llm.quantLinear(ctx.dev, &ctx.pipelines, &enc, x_strided.tensor, .{ .format = .bf16_nn, .weight = w_nn.tensor }, y_bad.tensor, .fast_lossless),
         );
         try std.testing.expectError(
             qs.Error.InvalidShape,
-            qs.ext.llm.quantLinear(
+            llm.quantLinear(
                 ctx.dev,
                 &ctx.pipelines,
                 &enc,
@@ -1409,31 +1412,31 @@ test "gpu: op_contract GEMM/QMM strided inputs return InvalidShape without GPU w
         defer case.deinit();
 
         const d = try case.dims(.{ .M = 3, .H = 16 });
-        const x = try case.input("x", .bfloat16, &.{ d.M, d.H }, .{ .layout = LS.fromContract(qs.ext.llm.rms_norm_residual_contract, .x, .metal) });
-        const res = try case.input("res", .bfloat16, &.{ d.M, d.H }, .{ .layout = LS.fromContract(qs.ext.llm.rms_norm_residual_contract, .residual, .metal) });
-        const w_strided_backing = try case.input("w_strided", .bfloat16, &.{d.H * 2}, .{ .layout = LS.fromContract(qs.ext.llm.rms_norm_residual_contract, .weight, .metal) });
+        const x = try case.input("x", .bfloat16, &.{ d.M, d.H }, .{ .layout = LS.fromContract(llm.rms_norm_residual_contract, .x, .metal) });
+        const res = try case.input("res", .bfloat16, &.{ d.M, d.H }, .{ .layout = LS.fromContract(llm.rms_norm_residual_contract, .residual, .metal) });
+        const w_strided_backing = try case.input("w_strided", .bfloat16, &.{d.H * 2}, .{ .layout = LS.fromContract(llm.rms_norm_residual_contract, .weight, .metal) });
         var w_strided_t = w_strided_backing.tensor;
         w_strided_t.shape[0] = d.H;
         w_strided_t.strides[0] = 2;
-        const w_contig = try case.input("w_contig", .bfloat16, &.{d.H}, .{ .layout = LS.fromContract(qs.ext.llm.rms_norm_residual_contract, .weight, .metal) });
-        const x_out = try case.output("x_out", .bfloat16, &.{ d.M, d.H }, .{ .layout = LS.fromContract(qs.ext.llm.rms_norm_residual_contract, .x_out, .metal) });
-        const normed = try case.output("normed", .bfloat16, &.{ d.M, d.H }, .{ .layout = LS.fromContract(qs.ext.llm.rms_norm_residual_contract, .normed, .metal) });
+        const w_contig = try case.input("w_contig", .bfloat16, &.{d.H}, .{ .layout = LS.fromContract(llm.rms_norm_residual_contract, .weight, .metal) });
+        const x_out = try case.output("x_out", .bfloat16, &.{ d.M, d.H }, .{ .layout = LS.fromContract(llm.rms_norm_residual_contract, .x_out, .metal) });
+        const normed = try case.output("normed", .bfloat16, &.{ d.M, d.H }, .{ .layout = LS.fromContract(llm.rms_norm_residual_contract, .normed, .metal) });
 
         var cb_bad = try ctx.beginCommandBuffer(true);
         var enc_bad = try cb_bad.beginCompute();
         try std.testing.expectError(
             qs.Error.InvalidShape,
-            qs.ext.llm.rmsNormResidual(ctx.dev, &ctx.pipelines, &enc_bad, x.tensor, res.tensor, w_strided_t, x_out.tensor, normed.tensor, 1e-5),
+            llm.rmsNormResidual(ctx.dev, &ctx.pipelines, &enc_bad, x.tensor, res.tensor, w_strided_t, x_out.tensor, normed.tensor, 1e-5),
         );
         enc_bad.end();
         _ = try cb_bad.commitAndWait();
         for (x_out.rawBytes()) |b| try std.testing.expectEqual(test_operands.OUTPUT_PAD_BYTE, b);
         for (normed.rawBytes()) |b| try std.testing.expectEqual(test_operands.OUTPUT_PAD_BYTE, b);
 
-        // Contiguous control executes cleanly and matches `qs.llm_ref.rmsNormResidual` on every row & element.
+        // Contiguous control executes cleanly and matches `llm_ref.rmsNormResidual` on every row & element.
         var cb_ok = try ctx.beginCommandBuffer(true);
         var enc_ok = try cb_ok.beginCompute();
-        try qs.ext.llm.rmsNormResidual(ctx.dev, &ctx.pipelines, &enc_ok, x.tensor, res.tensor, w_contig.tensor, x_out.tensor, normed.tensor, 1e-5);
+        try llm.rmsNormResidual(ctx.dev, &ctx.pipelines, &enc_ok, x.tensor, res.tensor, w_contig.tensor, x_out.tensor, normed.tensor, 1e-5);
         enc_ok.end();
         _ = try cb_ok.commitAndWait();
 
@@ -1443,7 +1446,7 @@ test "gpu: op_contract GEMM/QMM strided inputs return InvalidShape without GPU w
         defer std.testing.allocator.free(ref_xout);
         const ref_normed = try std.testing.allocator.alloc(u16, M_u * H_u);
         defer std.testing.allocator.free(ref_normed);
-        try qs.llm_ref.rmsNormResidual(try x.logical(u16), try res.logical(u16), try w_contig.logical(u16), ref_xout, ref_normed, M_u, H_u, 1e-5);
+        try llm_ref.rmsNormResidual(try x.logical(u16), try res.logical(u16), try w_contig.logical(u16), ref_xout, ref_normed, M_u, H_u, 1e-5);
         try x_out.expectEqual(u16, ref_xout);
         try normed.expectBf16Rel(ref_normed, test_operands.BF16_2ULP_REL);
         try case.finish();
@@ -1453,9 +1456,9 @@ test "gpu: op_contract GEMM/QMM strided inputs return InvalidShape without GPU w
         defer case.deinit();
 
         const d = try case.dims(.{ .B = 2, .H = 3, .DK = 8, .DV = 4 });
-        const q = try case.input("q", .bfloat16, &.{ d.B, d.H, d.DK }, .{ .layout = LS.fromContract(qs.ext.llm.gdn_step_contract, .q, .metal) });
-        const k = try case.input("k", .bfloat16, &.{ d.B, d.H, d.DK }, .{ .layout = LS.fromContract(qs.ext.llm.gdn_step_contract, .k, .metal) });
-        const v = try case.input("v", .bfloat16, &.{ d.B, d.H, d.DV }, .{ .layout = LS.fromContract(qs.ext.llm.gdn_step_contract, .v, .metal) });
+        const q = try case.input("q", .bfloat16, &.{ d.B, d.H, d.DK }, .{ .layout = LS.fromContract(llm.gdn_step_contract, .q, .metal) });
+        const k = try case.input("k", .bfloat16, &.{ d.B, d.H, d.DK }, .{ .layout = LS.fromContract(llm.gdn_step_contract, .k, .metal) });
+        const v = try case.input("v", .bfloat16, &.{ d.B, d.H, d.DV }, .{ .layout = LS.fromContract(llm.gdn_step_contract, .v, .metal) });
         // Padded outer-stride 2D views (`.default_inner_unit` -> strides[0] > d.H) rejected by `gdn_step_contract`.
         const d_strided = try case.input("d_strided", .float32, &.{ d.B, d.H }, .{
             .layout = .default_inner_unit,
@@ -1471,37 +1474,37 @@ test "gpu: op_contract GEMM/QMM strided inputs return InvalidShape without GPU w
             bv.* = 0.15 + (srng.nextUnitF32() + 1.0) * 0.35;
         }
         const d_contig = try case.input("d_contig", .float32, &.{ d.B, d.H }, .{
-            .layout = LS.fromContract(qs.ext.llm.gdn_step_contract, .decay, .metal),
+            .layout = LS.fromContract(llm.gdn_step_contract, .decay, .metal),
             .set = .{ .literal_f32 = &d_vals },
         });
         const b_contig = try case.input("b_contig", .float32, &.{ d.B, d.H }, .{
-            .layout = LS.fromContract(qs.ext.llm.gdn_step_contract, .beta, .metal),
+            .layout = LS.fromContract(llm.gdn_step_contract, .beta, .metal),
             .set = .{ .literal_f32 = &b_vals },
         });
-        const state = try case.inout("state", .float32, &.{ d.B, d.H, d.DV, d.DK }, .{ .layout = LS.fromContract(qs.ext.llm.gdn_step_contract, .state, .metal) });
+        const state = try case.inout("state", .float32, &.{ d.B, d.H, d.DV, d.DK }, .{ .layout = LS.fromContract(llm.gdn_step_contract, .state, .metal) });
         const state_before = try std.testing.allocator.dupe(f32, try state.logical(f32));
         defer std.testing.allocator.free(state_before);
-        const out = try case.output("out", .bfloat16, &.{ d.B, d.H, d.DV }, .{ .layout = LS.fromContract(qs.ext.llm.gdn_step_contract, .out, .metal) });
+        const out = try case.output("out", .bfloat16, &.{ d.B, d.H, d.DV }, .{ .layout = LS.fromContract(llm.gdn_step_contract, .out, .metal) });
 
         var cb_bad = try ctx.beginCommandBuffer(true);
         var enc_bad = try cb_bad.beginCompute();
         try std.testing.expectError(
             qs.Error.InvalidShape,
-            qs.ext.llm.gdnStep(ctx.dev, &ctx.pipelines, &enc_bad, q.tensor, k.tensor, v.tensor, d_strided.tensor, b_contig.tensor, state.tensor, out.tensor),
+            llm.gdnStep(ctx.dev, &ctx.pipelines, &enc_bad, q.tensor, k.tensor, v.tensor, d_strided.tensor, b_contig.tensor, state.tensor, out.tensor),
         );
         try std.testing.expectError(
             qs.Error.InvalidShape,
-            qs.ext.llm.gdnStep(ctx.dev, &ctx.pipelines, &enc_bad, q.tensor, k.tensor, v.tensor, d_contig.tensor, b_strided.tensor, state.tensor, out.tensor),
+            llm.gdnStep(ctx.dev, &ctx.pipelines, &enc_bad, q.tensor, k.tensor, v.tensor, d_contig.tensor, b_strided.tensor, state.tensor, out.tensor),
         );
         enc_bad.end();
         _ = try cb_bad.commitAndWait();
         try std.testing.expectEqualSlices(f32, state_before, try state.logical(f32));
         for (out.rawBytes()) |b| try std.testing.expectEqual(test_operands.OUTPUT_PAD_BYTE, b);
 
-        // Contiguous control executes cleanly and matches `qs.llm_ref.gdnStep` on every element of `out` and `state`.
+        // Contiguous control executes cleanly and matches `llm_ref.gdnStep` on every element of `out` and `state`.
         var cb_ok = try ctx.beginCommandBuffer(true);
         var enc_ok = try cb_ok.beginCompute();
-        try qs.ext.llm.gdnStep(ctx.dev, &ctx.pipelines, &enc_ok, q.tensor, k.tensor, v.tensor, d_contig.tensor, b_contig.tensor, state.tensor, out.tensor);
+        try llm.gdnStep(ctx.dev, &ctx.pipelines, &enc_ok, q.tensor, k.tensor, v.tensor, d_contig.tensor, b_contig.tensor, state.tensor, out.tensor);
         enc_ok.end();
         _ = try cb_ok.commitAndWait();
 
@@ -1518,7 +1521,7 @@ test "gpu: op_contract GEMM/QMM strided inputs return InvalidShape without GPU w
         const b_l = try b_contig.logical(f32);
         const ref_out = try std.testing.allocator.alloc(u16, B_u * H_u * DV_u);
         defer std.testing.allocator.free(ref_out);
-        try qs.llm_ref.gdnStep(q_l, k_l, v_l, d_l, b_l, state_before, ref_out, B_u, H_u, DK_u, DV_u);
+        try llm_ref.gdnStep(q_l, k_l, v_l, d_l, b_l, state_before, ref_out, B_u, H_u, DK_u, DV_u);
         const gdn_err = try std.testing.allocator.alloc(f64, B_u * H_u * DV_u * DK_u);
         defer std.testing.allocator.free(gdn_err);
         @memset(gdn_err, 0.0);
@@ -2670,29 +2673,29 @@ test "gpu: #667 quickgroup-nax qs_q4_g64_gemm_nax_smallm_bf16 and qs_q4_g64_mlx_
         for (sc_h, 0..) |*v, i| v.* = qs.f32ToBf16(0.02 + 0.01 * @as(f32, @floatFromInt(i % 7)));
 
         const x = try case.input("x", .bfloat16, &.{ d.M, d.K }, .{
-            .layout = LS.fromContract(qs.ops.q4_g64_gemm_contract, .x, .fast_nax_smallm),
+            .layout = LS.fromContract(ops_host.ops.q4_g64_gemm_contract, .x, .fast_nax_smallm),
         });
         const wq = try case.input("wq", .uint32, &.{ d.N, d.KW }, .{
-            .layout = LS.fromContract(qs.ops.q4_g64_gemm_contract, .w_q, .fast_nax_smallm),
+            .layout = LS.fromContract(ops_host.ops.q4_g64_gemm_contract, .w_q, .fast_nax_smallm),
         });
         const sc = try case.input("sc", .bfloat16, &.{ d.N, d.NG64 }, .{
-            .layout = LS.fromContract(qs.ops.q4_g64_gemm_contract, .scales, .fast_nax_smallm),
+            .layout = LS.fromContract(ops_host.ops.q4_g64_gemm_contract, .scales, .fast_nax_smallm),
             .set = .{ .literal_u16 = sc_h },
         });
         const bi = try case.input("bi", .bfloat16, &.{ d.N, d.NG64 }, .{
-            .layout = LS.fromContract(qs.ops.q4_g64_gemm_contract, .biases, .fast_nax_smallm),
+            .layout = LS.fromContract(ops_host.ops.q4_g64_gemm_contract, .biases, .fast_nax_smallm),
         });
         const y1 = try case.output("y1", .bfloat16, &.{ d.M, d.N }, .{
-            .layout = LS.fromContract(qs.ops.q4_g64_gemm_contract, .y, .fast_nax_smallm),
+            .layout = LS.fromContract(ops_host.ops.q4_g64_gemm_contract, .y, .fast_nax_smallm),
         });
         const y2 = try case.output("y2", .bfloat16, &.{ d.M, d.N }, .{
-            .layout = LS.fromContract(qs.ops.q4_g64_gemm_contract, .y, .fast_nax_smallm),
+            .layout = LS.fromContract(ops_host.ops.q4_g64_gemm_contract, .y, .fast_nax_smallm),
         });
 
         for ([_]*test_operands.Operand{ y1, y2 }) |dst| {
             var cb = try ctx.beginCommandBuffer(true);
             var enc = try cb.beginCompute();
-            try qs.ops.q4G64Gemm(ctx.dev, &ctx.pipelines, &enc, x.tensor, wq.tensor, sc.tensor, bi.tensor, dst.tensor, .fast_lossless);
+            try ops_host.ops.q4G64Gemm(ctx.dev, &ctx.pipelines, &enc, x.tensor, wq.tensor, sc.tensor, bi.tensor, dst.tensor, .fast_lossless);
             enc.end();
             _ = try cb.commitAndWait();
         }
@@ -2751,29 +2754,29 @@ test "gpu: #667 quickgroup-nax qs_q4_g64_gemm_nax_smallm_bf16 and qs_q4_g64_mlx_
         for (sc_h, 0..) |*v, i| v.* = qs.f32ToBf16(0.015 + 0.005 * @as(f32, @floatFromInt(i % 5)));
 
         const x = try case.input("x", .bfloat16, &.{ d.M, d.K }, .{
-            .layout = LS.fromContract(qs.mlx_nax_qmm.q4_g64_mlx_contract, .x, .qmv_nax),
+            .layout = LS.fromContract(ops_host.mlx_nax_qmm.q4_g64_mlx_contract, .x, .qmv_nax),
         });
         const wq = try case.input("wq", .uint32, &.{ d.N, d.KW }, .{
-            .layout = LS.fromContract(qs.mlx_nax_qmm.q4_g64_mlx_contract, .w_q, .qmv_nax),
+            .layout = LS.fromContract(ops_host.mlx_nax_qmm.q4_g64_mlx_contract, .w_q, .qmv_nax),
         });
         const sc = try case.input("sc", .bfloat16, &.{ d.N, d.NG64 }, .{
-            .layout = LS.fromContract(qs.mlx_nax_qmm.q4_g64_mlx_contract, .scales, .qmv_nax),
+            .layout = LS.fromContract(ops_host.mlx_nax_qmm.q4_g64_mlx_contract, .scales, .qmv_nax),
             .set = .{ .literal_u16 = sc_h },
         });
         const bi = try case.input("bi", .bfloat16, &.{ d.N, d.NG64 }, .{
-            .layout = LS.fromContract(qs.mlx_nax_qmm.q4_g64_mlx_contract, .biases, .qmv_nax),
+            .layout = LS.fromContract(ops_host.mlx_nax_qmm.q4_g64_mlx_contract, .biases, .qmv_nax),
         });
         const y1 = try case.output("y1", .bfloat16, &.{ d.M, d.N }, .{
-            .layout = LS.fromContract(qs.mlx_nax_qmm.q4_g64_mlx_contract, .y, .qmv_nax),
+            .layout = LS.fromContract(ops_host.mlx_nax_qmm.q4_g64_mlx_contract, .y, .qmv_nax),
         });
         const y2 = try case.output("y2", .bfloat16, &.{ d.M, d.N }, .{
-            .layout = LS.fromContract(qs.mlx_nax_qmm.q4_g64_mlx_contract, .y, .qmv_nax),
+            .layout = LS.fromContract(ops_host.mlx_nax_qmm.q4_g64_mlx_contract, .y, .qmv_nax),
         });
 
         for ([_]*test_operands.Operand{ y1, y2 }) |dst| {
             var cb = try ctx.beginCommandBuffer(true);
             var enc = try cb.beginCompute();
-            try qs.mlx_nax_qmm.q4G64Mlx(
+            try ops_host.mlx_nax_qmm.q4G64Mlx(
                 ctx.dev,
                 &ctx.pipelines,
                 &enc,
@@ -2786,7 +2789,7 @@ test "gpu: #667 quickgroup-nax qs_q4_g64_gemm_nax_smallm_bf16 and qs_q4_g64_mlx_
                 @intCast(d.N),
                 @intCast(d.K),
                 null,
-                qs.mlx_nax_qmm.DEFAULT_DISPATCH_MODE,
+                ops_host.mlx_nax_qmm.DEFAULT_DISPATCH_MODE,
                 .mlx,
             );
             enc.end();
@@ -2834,9 +2837,9 @@ test "gpu: #667 quickgroup-nax qs_q4_g64_gemm_nax_smallm_bf16 and qs_q4_g64_mlx_
     // 3. Production quickgroup-nax kernels (`qs_fus__nax_bf16_gemm_nt_nax`,
     //    `qs_fus__nax_bf16_gemm_nn_nax`, `qs_fus__nax_q4_g64_gemm_nax_bf16`) vs CPU f64 + 0-ULP determinism.
     {
-        const pso_nt = try qs.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, try qs.ops.naxOpBundle("qs_fus__nax_bf16_gemm_nt_nax", .fast_lossless, .native));
-        const pso_nn = try qs.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, try qs.ops.naxOpBundle("qs_fus__nax_bf16_gemm_nn_nax", .fast_lossless, .native));
-        const pso_q4 = try qs.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, try qs.ops.naxOpBundle("qs_fus__nax_q4_g64_gemm_nax_bf16", .fast_lossless, .native));
+        const pso_nt = try qs.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, try ops_host.ops.naxOpBundle("qs_fus__nax_bf16_gemm_nt_nax", .fast_lossless, .native));
+        const pso_nn = try qs.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, try ops_host.ops.naxOpBundle("qs_fus__nax_bf16_gemm_nn_nax", .fast_lossless, .native));
+        const pso_q4 = try qs.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, try ops_host.ops.naxOpBundle("qs_fus__nax_q4_g64_gemm_nax_bf16", .fast_lossless, .native));
         const tt = qs.op_contract.mintTestTicket();
 
         var case = try test_operands.Case.init(&ctx, alloc, .{ .seed = 0x0667_4202 });
@@ -2869,7 +2872,7 @@ test "gpu: #667 quickgroup-nax qs_q4_g64_gemm_nax_smallm_bf16 and qs_q4_g64_mlx_
         const y_q41 = try case.output("y_q41", .bfloat16, &.{ d.M, d.N }, .{ .layout = .packed_no_contract });
         const y_q42 = try case.output("y_q42", .bfloat16, &.{ d.M, d.N }, .{ .layout = .packed_no_contract });
 
-        const params: qs.ops.QsGemmParams = .{ .M = @intCast(M), .N = @intCast(N), .K = @intCast(K), .swizzle_log = 0 };
+        const params: ops_host.ops.QsGemmParams = .{ .M = @intCast(M), .N = @intCast(N), .K = @intCast(K), .swizzle_log = 0 };
         const tm: u32 = @intCast((M + 63) / 64);
         const tn: u32 = @intCast((N + 63) / 64);
 
@@ -2880,7 +2883,7 @@ test "gpu: #667 quickgroup-nax qs_q4_g64_gemm_nax_smallm_bf16 and qs_q4_g64_mlx_
             try enc.setTensorReadOnly(x.tensor, 0);
             try enc.setTensorReadOnly(w_nt.tensor, 1);
             try enc.setTensor(dst, 2);
-            try enc.setValue(qs.ops.QsGemmParams, &params, 3);
+            try enc.setValue(ops_host.ops.QsGemmParams, &params, 3);
             try enc.launchThreadgroups(tt, .{ tm, tn, 1 }, .{ 128, 1, 1 });
         }
         inline for (.{ y_nn1.tensor, y_nn2.tensor }) |dst| {
@@ -2888,7 +2891,7 @@ test "gpu: #667 quickgroup-nax qs_q4_g64_gemm_nax_smallm_bf16 and qs_q4_g64_mlx_
             try enc.setTensorReadOnly(x.tensor, 0);
             try enc.setTensorReadOnly(w_nn.tensor, 1);
             try enc.setTensor(dst, 2);
-            try enc.setValue(qs.ops.QsGemmParams, &params, 3);
+            try enc.setValue(ops_host.ops.QsGemmParams, &params, 3);
             try enc.launchThreadgroups(tt, .{ tm, tn, 1 }, .{ 128, 1, 1 });
         }
         inline for (.{ y_q41.tensor, y_q42.tensor }) |dst| {
@@ -2898,7 +2901,7 @@ test "gpu: #667 quickgroup-nax qs_q4_g64_gemm_nax_smallm_bf16 and qs_q4_g64_mlx_
             try enc.setTensorReadOnly(sc.tensor, 2);
             try enc.setTensorReadOnly(bi.tensor, 3);
             try enc.setTensor(dst, 4);
-            try enc.setValue(qs.ops.QsGemmParams, &params, 5);
+            try enc.setValue(ops_host.ops.QsGemmParams, &params, 5);
             try enc.launchThreadgroups(tt, .{ tm, tn, 1 }, .{ 128, 1, 1 });
         }
         enc.end();

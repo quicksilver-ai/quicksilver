@@ -1185,6 +1185,7 @@ test "abi-facts (#409 K30-K36): C headers and kernel source match single Zig own
     try std.testing.expectEqual(@as(u64, qb.MAX_BATCH_SIZE), @as(u64, c_qb.QB_MAX_BATCH_SIZE));
     try std.testing.expectEqual(@as(u64, qb.scheduler.MAX_DECODE_SHARE_BPS), @as(u64, c_qb.QB_MAX_DECODE_SHARE_BPS));
     try std.testing.expectEqual(@as(u64, qb.c_abi.QB_HANDLE_INVALID), @as(u64, c_qb.QB_HANDLE_INVALID));
+    try std.testing.expectEqual(@as(u64, qb.c_abi.QB_MEMORY_BUDGET_NOT_SET), @as(u64, c_qb.QB_MEMORY_BUDGET_NOT_SET));
     try std.testing.expectEqual(@as(c_int, qb.c_abi.QB_OK), @as(c_int, c_qb.QB_OK));
     try std.testing.expectEqual(@as(c_int, qb.c_abi.QB_ERR_INVALID_ARG), @as(c_int, c_qb.QB_ERR_INVALID_ARG));
     try std.testing.expectEqual(@as(c_int, qb.c_abi.QB_ERR_OUT_OF_MEMORY), @as(c_int, c_qb.QB_ERR_OUT_OF_MEMORY));
@@ -1203,6 +1204,7 @@ test "abi-facts (#409 K30-K36): C headers and kernel source match single Zig own
 
     // 2. quickdraft.h <-> packages/quickdraft (and shared B=64 slot ceiling with quickbatch)
     try std.testing.expectEqual(@as(u64, qd.c_abi.QD_ABI_VERSION), @as(u64, c_qd.QD_ABI_VERSION));
+    try std.testing.expectEqual(@as(u64, qd.c_abi.QD_EMIT_NO_LIMIT), @as(u64, c_qd.QD_EMIT_NO_LIMIT));
     try std.testing.expectEqual(@as(u64, qd.c_abi.QD_PROPOSAL_POINT_MASS), @as(u64, c_qd.QD_PROPOSAL_POINT_MASS));
     try std.testing.expectEqual(@as(u64, qd.c_abi.QD_PROPOSAL_Q_ROWS), @as(u64, c_qd.QD_PROPOSAL_Q_ROWS));
     try std.testing.expectEqual(@as(u64, qd.MAX_TREE_NODES), @as(u64, c_qd.QD_MAX_TREE_NODES));
