@@ -2580,7 +2580,7 @@ fn verifyExtractedReleaseSourceLayout(
 
 /// The lock fields that say which source an entry pins: `source_sha256`, `prepared_sha256` and
 /// `adapter`. They come from a source tree or from the lock entry being replayed, never from a
-/// ready-built tree, so every machine writes the same lock (D3, docs/QUICKPACK-DESIGN.md).
+/// ready-built tree, so every machine writes the same lock (D3).
 /// zigcheck LI-1 and LI-2 keep `installDepWithOptions` from setting them in another way.
 const LockIdentity = struct {
     id_source: [64]u8,
