@@ -34,7 +34,90 @@ pub const QSA_COMBINE_GFX1201_ASM: []const u8 = @embedFile("kernels/gfx1201/qsa_
 pub const QSA_ATTN_PF_GFX1151_ASM: []const u8 = @embedFile("kernels/gfx1151/qsa_attn_pf.s");
 pub const QSA_ATTN_PF_GFX1201_ASM: []const u8 = @embedFile("kernels/gfx1201/qsa_attn_pf.s");
 
+// Modern ROCm/plasm 63fd4bb Wave 1B KV16 & dense prefill QSA kernels.
+pub const PF_QSA_FATTN_KV16_GFX1151_ASM: []const u8 = @embedFile("kernels/gfx1151/pf_qsa_fattn_kv16.s");
+pub const K_QSA_ATTN_PF_I8_KV16_GFX1151_ASM: []const u8 = @embedFile("kernels/gfx1151/k_qsa_attn_pf_i8_kv16.s");
+pub const QSA_QK_ROPE_KV16_GFX1151_ASM: []const u8 = @embedFile("kernels/gfx1151/qsa_qk_rope_kv16.s");
+pub const QSA_ATTN_KV16_GFX1151_ASM: []const u8 = @embedFile("kernels/gfx1151/qsa_attn_kv16.s");
+pub const QSA_ATTN_PF_KV16_GFX1151_ASM: []const u8 = @embedFile("kernels/gfx1151/qsa_attn_pf_kv16.s");
+pub const PF_MISC_ATTN_DENSE_GFX1151_ASM: []const u8 = @embedFile("kernels/gfx1151/pf_misc_attn_dense.s");
+pub const K_QSA_ATTN_PF_I8_KV16_GFX1201_ASM: []const u8 = @embedFile("kernels/gfx1201/k_qsa_attn_pf_i8_kv16.s");
+pub const QSA_QK_ROPE_KV16_GFX1201_ASM: []const u8 = @embedFile("kernels/gfx1201/qsa_qk_rope_kv16.s");
+pub const QSA_ATTN_KV16_GFX1201_ASM: []const u8 = @embedFile("kernels/gfx1201/qsa_attn_kv16.s");
+pub const QSA_ATTN_PF_KV16_GFX1201_ASM: []const u8 = @embedFile("kernels/gfx1201/qsa_attn_pf_kv16.s");
+pub const PF_MISC_ATTN_DENSE_GFX1201_ASM: []const u8 = @embedFile("kernels/gfx1201/pf_misc_attn_dense.s");
+
 pub const PIN_PLASM_PR104: []const u8 = "03a86340fd07f29eeaeb0d4f21139b60143998b2";
+pub const PIN_PLASM_63FD4BB: []const u8 = "63fd4bb1407148209e4ceb8939e872fa95b6218f";
+
+/// 64-byte kernarg ABI for `pf_qsa_fattn_kv16` (mode 0: 3-WMMA hi/lo split flash attention; mode 1: F16 K/V -> hi/lo split).
+pub const PfQsaFattnKv16Kernarg = extern struct {
+    q_ptr: u64,
+    ks_ptr: u64,
+    vs_ptr: u64,
+    sel_ptr: u64,
+    out_ptr: u64,
+    gate_ptr: u64,
+    pos0: u32,
+    nrows: u32,
+    scale_bits: u32,
+    mode: u32,
+};
+
+/// 80-byte kernarg ABI for `k_qsa_qk_rope_kv16` (Q/K norm + RoPE + F16 KV cache write, exact mul_hi up to 4.7M WGs).
+pub const QsaQkRopeKv16Kernarg = extern struct {
+    q_out_ptr: u64,
+    gate_out_ptr: u64,
+    qfull_ptr: u64,
+    k_in_ptr: u64,
+    v_in_ptr: u64,
+    k_cache_ptr: u64,
+    v_cache_ptr: u64,
+    q_norm_ptr: u64,
+    k_norm_ptr: u64,
+    pos0: u32,
+    nrows: u32,
+};
+
+/// 48-byte kernarg ABI for `pf_misc_attn_dense` (short-context dense causal attention with fused sigmoid gate).
+pub const PfMiscAttnDenseKernarg = extern struct {
+    out_ptr: u64,
+    q_ptr: u64,
+    k_cache_ptr: u64,
+    v_cache_ptr: u64,
+    gate_ptr: u64,
+    pos0: u32,
+    scale_bits: u32,
+};
+
+comptime {
+    if (@sizeOf(PfQsaFattnKv16Kernarg) != 64) @compileError("PfQsaFattnKv16Kernarg must be 64 bytes");
+    if (@sizeOf(QsaQkRopeKv16Kernarg) != 80) @compileError("QsaQkRopeKv16Kernarg must be 80 bytes");
+    if (@sizeOf(PfMiscAttnDenseKernarg) != 48) @compileError("PfMiscAttnDenseKernarg must be 48 bytes");
+}
+
+pub const PF_QSA_FATTN_KV16_GFX1151_CONTRACT: hsaco.AsmKernelContract =
+    hsaco.lookupAsmContractComptime(ASM_CONTRACTS_MANIFEST, "kernels/gfx1151/pf_qsa_fattn_kv16.s");
+pub const K_QSA_ATTN_PF_I8_KV16_GFX1151_CONTRACT: hsaco.AsmKernelContract =
+    hsaco.lookupAsmContractComptime(ASM_CONTRACTS_MANIFEST, "kernels/gfx1151/k_qsa_attn_pf_i8_kv16.s");
+pub const QSA_QK_ROPE_KV16_GFX1151_CONTRACT: hsaco.AsmKernelContract =
+    hsaco.lookupAsmContractComptime(ASM_CONTRACTS_MANIFEST, "kernels/gfx1151/qsa_qk_rope_kv16.s");
+pub const QSA_ATTN_KV16_GFX1151_CONTRACT: hsaco.AsmKernelContract =
+    hsaco.lookupAsmContractComptime(ASM_CONTRACTS_MANIFEST, "kernels/gfx1151/qsa_attn_kv16.s");
+pub const QSA_ATTN_PF_KV16_GFX1151_CONTRACT: hsaco.AsmKernelContract =
+    hsaco.lookupAsmContractComptime(ASM_CONTRACTS_MANIFEST, "kernels/gfx1151/qsa_attn_pf_kv16.s");
+pub const PF_MISC_ATTN_DENSE_GFX1151_CONTRACT: hsaco.AsmKernelContract =
+    hsaco.lookupAsmContractComptime(ASM_CONTRACTS_MANIFEST, "kernels/gfx1151/pf_misc_attn_dense.s");
+pub const K_QSA_ATTN_PF_I8_KV16_GFX1201_CONTRACT: hsaco.AsmKernelContract =
+    hsaco.lookupAsmContractComptime(ASM_CONTRACTS_MANIFEST, "kernels/gfx1201/k_qsa_attn_pf_i8_kv16.s");
+pub const QSA_QK_ROPE_KV16_GFX1201_CONTRACT: hsaco.AsmKernelContract =
+    hsaco.lookupAsmContractComptime(ASM_CONTRACTS_MANIFEST, "kernels/gfx1201/qsa_qk_rope_kv16.s");
+pub const QSA_ATTN_KV16_GFX1201_CONTRACT: hsaco.AsmKernelContract =
+    hsaco.lookupAsmContractComptime(ASM_CONTRACTS_MANIFEST, "kernels/gfx1201/qsa_attn_kv16.s");
+pub const QSA_ATTN_PF_KV16_GFX1201_CONTRACT: hsaco.AsmKernelContract =
+    hsaco.lookupAsmContractComptime(ASM_CONTRACTS_MANIFEST, "kernels/gfx1201/qsa_attn_pf_kv16.s");
+pub const PF_MISC_ATTN_DENSE_GFX1201_CONTRACT: hsaco.AsmKernelContract =
+    hsaco.lookupAsmContractComptime(ASM_CONTRACTS_MANIFEST, "kernels/gfx1201/pf_misc_attn_dense.s");
 
 /// Number of top blocks selected per query row by `k_qsa_topk`.
 pub const TOPK: usize = 512;
@@ -1065,7 +1148,7 @@ test "quickgroup-rdna-attn: manifests, dual-chip contracts (gfx1151 + gfx1201), 
         try std.testing.expectEqual(@as(u32, 32), tc.c.wave_size);
     }
 
-    // Verify backends.tsv declarations for both chips and all 5 kernels.
+    // Verify backends.tsv declarations for all 21 units across both chips.
     for ([_][]const u8{
         "kernels/gfx1151/qsa_topk.s",
         "kernels/gfx1201/qsa_topk.s",
@@ -1077,12 +1160,31 @@ test "quickgroup-rdna-attn: manifests, dual-chip contracts (gfx1151 + gfx1201), 
         "kernels/gfx1201/qsa_combine.s",
         "kernels/gfx1151/qsa_attn_pf.s",
         "kernels/gfx1201/qsa_attn_pf.s",
+        "kernels/gfx1151/pf_qsa_fattn_kv16.s",
+        "kernels/gfx1151/k_qsa_attn_pf_i8_kv16.s",
+        "kernels/gfx1151/qsa_qk_rope_kv16.s",
+        "kernels/gfx1151/qsa_attn_kv16.s",
+        "kernels/gfx1151/qsa_attn_pf_kv16.s",
+        "kernels/gfx1151/pf_misc_attn_dense.s",
+        "kernels/gfx1201/k_qsa_attn_pf_i8_kv16.s",
+        "kernels/gfx1201/qsa_qk_rope_kv16.s",
+        "kernels/gfx1201/qsa_attn_kv16.s",
+        "kernels/gfx1201/qsa_attn_pf_kv16.s",
+        "kernels/gfx1201/pf_misc_attn_dense.s",
     }) |rel| {
         try std.testing.expectEqual(
             common_header.backends_tsv.UnitMathMode.precise,
             try common_header.backends_tsv.lookupMathMode(BACKENDS_MANIFEST, rel),
         );
     }
+
+    try std.testing.expectEqualStrings("pf_qsa_fattn_kv16", PF_QSA_FATTN_KV16_GFX1151_CONTRACT.entry);
+    try std.testing.expectEqual(@as(u32, 18960), PF_QSA_FATTN_KV16_GFX1151_CONTRACT.lds_bytes);
+    try std.testing.expectEqualStrings("k_qsa_attn_pf_i8_kv16", K_QSA_ATTN_PF_I8_KV16_GFX1151_CONTRACT.entry);
+    try std.testing.expectEqual(@as(u32, 14352), K_QSA_ATTN_PF_I8_KV16_GFX1151_CONTRACT.lds_bytes);
+    try std.testing.expectEqualStrings("k_qsa_qk_rope_kv16", QSA_QK_ROPE_KV16_GFX1201_CONTRACT.entry);
+    try std.testing.expectEqual(@as(u32, 64), QSA_ATTN_KV16_GFX1151_CONTRACT.vgpr_count);
+    try std.testing.expectEqual(@as(u32, 64), QSA_ATTN_PF_KV16_GFX1201_CONTRACT.vgpr_count);
 
     const blobs = [_]hsaco.ProvenanceBlob{
         .{ .local_path = "kernels/gfx1151/qsa_topk.s", .bytes = QSA_TOPK_GFX1151_ASM },
@@ -1095,9 +1197,21 @@ test "quickgroup-rdna-attn: manifests, dual-chip contracts (gfx1151 + gfx1201), 
         .{ .local_path = "kernels/gfx1201/qsa_combine.s", .bytes = QSA_COMBINE_GFX1201_ASM },
         .{ .local_path = "kernels/gfx1151/qsa_attn_pf.s", .bytes = QSA_ATTN_PF_GFX1151_ASM },
         .{ .local_path = "kernels/gfx1201/qsa_attn_pf.s", .bytes = QSA_ATTN_PF_GFX1201_ASM },
+        .{ .local_path = "kernels/gfx1151/pf_qsa_fattn_kv16.s", .bytes = PF_QSA_FATTN_KV16_GFX1151_ASM },
+        .{ .local_path = "kernels/gfx1151/k_qsa_attn_pf_i8_kv16.s", .bytes = K_QSA_ATTN_PF_I8_KV16_GFX1151_ASM },
+        .{ .local_path = "kernels/gfx1151/qsa_qk_rope_kv16.s", .bytes = QSA_QK_ROPE_KV16_GFX1151_ASM },
+        .{ .local_path = "kernels/gfx1151/qsa_attn_kv16.s", .bytes = QSA_ATTN_KV16_GFX1151_ASM },
+        .{ .local_path = "kernels/gfx1151/qsa_attn_pf_kv16.s", .bytes = QSA_ATTN_PF_KV16_GFX1151_ASM },
+        .{ .local_path = "kernels/gfx1151/pf_misc_attn_dense.s", .bytes = PF_MISC_ATTN_DENSE_GFX1151_ASM },
+        .{ .local_path = "kernels/gfx1201/k_qsa_attn_pf_i8_kv16.s", .bytes = K_QSA_ATTN_PF_I8_KV16_GFX1201_ASM },
+        .{ .local_path = "kernels/gfx1201/qsa_qk_rope_kv16.s", .bytes = QSA_QK_ROPE_KV16_GFX1201_ASM },
+        .{ .local_path = "kernels/gfx1201/qsa_attn_kv16.s", .bytes = QSA_ATTN_KV16_GFX1201_ASM },
+        .{ .local_path = "kernels/gfx1201/qsa_attn_pf_kv16.s", .bytes = QSA_ATTN_PF_KV16_GFX1201_ASM },
+        .{ .local_path = "kernels/gfx1201/pf_misc_attn_dense.s", .bytes = PF_MISC_ATTN_DENSE_GFX1201_ASM },
     };
     const pins = [_]hsaco.ProvenancePin{
         .{ .source_repo = "ROCm/plasm", .commit_sha = PIN_PLASM_PR104 },
+        .{ .source_repo = "ROCm/plasm", .commit_sha = PIN_PLASM_63FD4BB },
     };
 
     // Positive provenance check.
@@ -1736,6 +1850,11 @@ test "quickgroup-rdna-attn: every gfx1201 kernel loads workgroup_id_x from ttmp9
         QSA_ATTN_GFX1201_ASM,
         QSA_COMBINE_GFX1201_ASM,
         QSA_ATTN_PF_GFX1201_ASM,
+        K_QSA_ATTN_PF_I8_KV16_GFX1201_ASM,
+        QSA_QK_ROPE_KV16_GFX1201_ASM,
+        QSA_ATTN_KV16_GFX1201_ASM,
+        QSA_ATTN_PF_KV16_GFX1201_ASM,
+        PF_MISC_ATTN_DENSE_GFX1201_ASM,
     };
     for (sources) |src| {
         if (std.mem.indexOf(u8, src, ".amdhsa_system_sgpr_workgroup_id_x 1") != null) {

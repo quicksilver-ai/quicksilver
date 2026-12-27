@@ -28,7 +28,109 @@ pub const K_DELTA128_B8_SPARSE_GFX1201_ASM: []const u8 = @embedFile("kernels/gfx
 pub const K_DELTA128_CB_GFX1151_ASM: []const u8 = @embedFile("kernels/gfx1151/k_delta128_cb.s");
 pub const K_DELTA128_CB_GFX1201_ASM: []const u8 = @embedFile("kernels/gfx1201/k_delta128_cb.s");
 
+// Modern ROCm/plasm 63fd4bb Wave 1B fused prefill recurrent / HC / PLE auxiliary kernels.
+pub const PF_GDN_SCAN_H_GFX1151_ASM: []const u8 = @embedFile("kernels/gfx1151/pf_gdn_scan_h.s");
+pub const PF_CONV_C_GFX1151_ASM: []const u8 = @embedFile("kernels/gfx1151/pf_conv_c.s");
+pub const PF_HC_CN_GFX1151_ASM: []const u8 = @embedFile("kernels/gfx1151/pf_hc_cn.s");
+pub const PF_HC_SILU_GFX1151_ASM: []const u8 = @embedFile("kernels/gfx1151/pf_hc_silu.s");
+pub const PF_MISC_PLE_GATE_GFX1151_ASM: []const u8 = @embedFile("kernels/gfx1151/pf_misc_ple_gate.s");
+pub const PF_MISC_PLE_CONV_GFX1151_ASM: []const u8 = @embedFile("kernels/gfx1151/pf_misc_ple_conv.s");
+pub const PF_MISC_ROWDOT_GFX1151_ASM: []const u8 = @embedFile("kernels/gfx1151/pf_misc_rowdot.s");
+pub const PF_MISC_ROWCOPY_GFX1151_ASM: []const u8 = @embedFile("kernels/gfx1151/pf_misc_rowcopy.s");
+pub const PF_CONV_C_GFX1201_ASM: []const u8 = @embedFile("kernels/gfx1201/pf_conv_c.s");
+pub const PF_MISC_PLE_GATE_GFX1201_ASM: []const u8 = @embedFile("kernels/gfx1201/pf_misc_ple_gate.s");
+pub const PF_MISC_PLE_CONV_GFX1201_ASM: []const u8 = @embedFile("kernels/gfx1201/pf_misc_ple_conv.s");
+pub const PF_MISC_ROWDOT_GFX1201_ASM: []const u8 = @embedFile("kernels/gfx1201/pf_misc_rowdot.s");
+pub const PF_MISC_ROWCOPY_GFX1201_ASM: []const u8 = @embedFile("kernels/gfx1201/pf_misc_rowcopy.s");
+
 pub const PIN_PLASM_PR104: []const u8 = "03a86340fd07f29eeaeb0d4f21139b60143998b2";
+pub const PIN_PLASM_63FD4BB: []const u8 = "63fd4bb1407148209e4ceb8939e872fa95b6218f";
+
+/// 96-byte kernarg ABI for `pf_gdn_scan_h` (fused conv4 + SiLU + GDN scan + norm + sigmoid(z) + Q8_1).
+pub const PfGdnScanHKernarg = extern struct {
+    out_q8_ptr: u64,
+    qkvz_ptr: u64,
+    z_ptr: u64,
+    ba_ptr: u64,
+    state_ptr: u64,
+    dt_bias_ptr: u64,
+    ssm_a_ptr: u64,
+    ssm_norm_ptr: u64,
+    n_tok: u32,
+    pad: u32 = 0,
+    conv_state_ptr: u64,
+    conv_w_ptr: u64,
+    qk_scratch_ptr: u64,
+};
+
+/// 40-byte kernarg ABI for `pf_conv_c` (mode 0: f32 conv+SiLU; mode 1: f32 state carry; mode 2: f16 QKVZ state carry).
+pub const PfConvCKernarg = extern struct {
+    dst_ptr: u64,
+    src_ptr: u64,
+    conv_state_ptr: u64,
+    conv_w_ptr: u64,
+    n_tok: u32,
+    mode: u32,
+};
+
+/// 96-byte kernarg ABI for `pf_hc_cn` (fused MoE combine Ypair F16 + shexp gate + HC combine + grouped RMSNorm -> Q8_1 + rstd).
+pub const PfHcCnKernarg = extern struct {
+    res_ptr: u64,
+    block_out_ptr: u64,
+    inj_ptr: u64,
+    shexp_ptr: u64,
+    sgate_ptr: u64,
+    norm_w_ptr: u64,
+    out_xn_ptr: u64,
+    out_q8_ptr: u64,
+    out_rstd_ptr: u64,
+    inj_stride_bytes: u32,
+    pad: u32 = 0,
+    ypair_ptr: u64,
+    tok_slot_ptr: u64,
+};
+
+/// 24-byte kernarg ABI for `pf_hc_silu` (SiLU + Q8_1 quantize of hc_dn rows).
+pub const PfHcSiluKernarg = extern struct {
+    out_q8_ptr: u64,
+    in_ptr: u64,
+    in_stride_bytes: u32,
+    pad: u32 = 0,
+};
+
+comptime {
+    if (@sizeOf(PfGdnScanHKernarg) != 96) @compileError("PfGdnScanHKernarg must be 96 bytes");
+    if (@sizeOf(PfConvCKernarg) != 40) @compileError("PfConvCKernarg must be 40 bytes");
+    if (@sizeOf(PfHcCnKernarg) != 96) @compileError("PfHcCnKernarg must be 96 bytes");
+    if (@sizeOf(PfHcSiluKernarg) != 24) @compileError("PfHcSiluKernarg must be 24 bytes");
+}
+
+pub const PF_GDN_SCAN_H_GFX1151_CONTRACT: hsaco.AsmKernelContract =
+    hsaco.lookupAsmContractComptime(ASM_CONTRACTS_MANIFEST, "kernels/gfx1151/pf_gdn_scan_h.s");
+pub const PF_CONV_C_GFX1151_CONTRACT: hsaco.AsmKernelContract =
+    hsaco.lookupAsmContractComptime(ASM_CONTRACTS_MANIFEST, "kernels/gfx1151/pf_conv_c.s");
+pub const PF_HC_CN_GFX1151_CONTRACT: hsaco.AsmKernelContract =
+    hsaco.lookupAsmContractComptime(ASM_CONTRACTS_MANIFEST, "kernels/gfx1151/pf_hc_cn.s");
+pub const PF_HC_SILU_GFX1151_CONTRACT: hsaco.AsmKernelContract =
+    hsaco.lookupAsmContractComptime(ASM_CONTRACTS_MANIFEST, "kernels/gfx1151/pf_hc_silu.s");
+pub const PF_MISC_PLE_GATE_GFX1151_CONTRACT: hsaco.AsmKernelContract =
+    hsaco.lookupAsmContractComptime(ASM_CONTRACTS_MANIFEST, "kernels/gfx1151/pf_misc_ple_gate.s");
+pub const PF_MISC_PLE_CONV_GFX1151_CONTRACT: hsaco.AsmKernelContract =
+    hsaco.lookupAsmContractComptime(ASM_CONTRACTS_MANIFEST, "kernels/gfx1151/pf_misc_ple_conv.s");
+pub const PF_MISC_ROWDOT_GFX1151_CONTRACT: hsaco.AsmKernelContract =
+    hsaco.lookupAsmContractComptime(ASM_CONTRACTS_MANIFEST, "kernels/gfx1151/pf_misc_rowdot.s");
+pub const PF_MISC_ROWCOPY_GFX1151_CONTRACT: hsaco.AsmKernelContract =
+    hsaco.lookupAsmContractComptime(ASM_CONTRACTS_MANIFEST, "kernels/gfx1151/pf_misc_rowcopy.s");
+pub const PF_CONV_C_GFX1201_CONTRACT: hsaco.AsmKernelContract =
+    hsaco.lookupAsmContractComptime(ASM_CONTRACTS_MANIFEST, "kernels/gfx1201/pf_conv_c.s");
+pub const PF_MISC_PLE_GATE_GFX1201_CONTRACT: hsaco.AsmKernelContract =
+    hsaco.lookupAsmContractComptime(ASM_CONTRACTS_MANIFEST, "kernels/gfx1201/pf_misc_ple_gate.s");
+pub const PF_MISC_PLE_CONV_GFX1201_CONTRACT: hsaco.AsmKernelContract =
+    hsaco.lookupAsmContractComptime(ASM_CONTRACTS_MANIFEST, "kernels/gfx1201/pf_misc_ple_conv.s");
+pub const PF_MISC_ROWDOT_GFX1201_CONTRACT: hsaco.AsmKernelContract =
+    hsaco.lookupAsmContractComptime(ASM_CONTRACTS_MANIFEST, "kernels/gfx1201/pf_misc_rowdot.s");
+pub const PF_MISC_ROWCOPY_GFX1201_CONTRACT: hsaco.AsmKernelContract =
+    hsaco.lookupAsmContractComptime(ASM_CONTRACTS_MANIFEST, "kernels/gfx1201/pf_misc_rowcopy.s");
 
 /// Qwen4 Gated DeltaNet geometry for `pf_gdn_scan`:
 /// 32 V-heads (grouped 2:1 onto 16 Q/K heads `hk = hv & 15`), head_dim = 128.
@@ -599,12 +701,32 @@ test "quickgroup-rdna-recurrent: manifests, dual-chip contracts (gfx1151 + gfx12
         "kernels/gfx1201/k_delta128_b8_sparse.s",
         "kernels/gfx1151/k_delta128_cb.s",
         "kernels/gfx1201/k_delta128_cb.s",
+        "kernels/gfx1151/pf_gdn_scan_h.s",
+        "kernels/gfx1151/pf_conv_c.s",
+        "kernels/gfx1151/pf_hc_cn.s",
+        "kernels/gfx1151/pf_hc_silu.s",
+        "kernels/gfx1151/pf_misc_ple_gate.s",
+        "kernels/gfx1151/pf_misc_ple_conv.s",
+        "kernels/gfx1151/pf_misc_rowdot.s",
+        "kernels/gfx1151/pf_misc_rowcopy.s",
+        "kernels/gfx1201/pf_conv_c.s",
+        "kernels/gfx1201/pf_misc_ple_gate.s",
+        "kernels/gfx1201/pf_misc_ple_conv.s",
+        "kernels/gfx1201/pf_misc_rowdot.s",
+        "kernels/gfx1201/pf_misc_rowcopy.s",
     }) |rel| {
         try std.testing.expectEqual(
             common_header.backends_tsv.UnitMathMode.precise,
             try common_header.backends_tsv.lookupMathMode(BACKENDS_MANIFEST, rel),
         );
     }
+
+    try std.testing.expectEqualStrings("pf_gdn_scan_h", PF_GDN_SCAN_H_GFX1151_CONTRACT.entry);
+    try std.testing.expectEqual(@as(u32, 41472), PF_GDN_SCAN_H_GFX1151_CONTRACT.lds_bytes);
+    try std.testing.expectEqual(@as(u32, 96), PF_GDN_SCAN_H_GFX1151_CONTRACT.kernarg_bytes);
+    try std.testing.expectEqualStrings("pf_hc_cn", PF_HC_CN_GFX1151_CONTRACT.entry);
+    try std.testing.expectEqual(@as(u32, 1024), PF_HC_CN_GFX1151_CONTRACT.lds_bytes);
+    try std.testing.expectEqualStrings("pf_conv_c", PF_CONV_C_GFX1201_CONTRACT.entry);
 
     const blobs = [_]hsaco.ProvenanceBlob{
         .{ .local_path = "kernels/gfx1151/pf_gdn_scan.s", .bytes = PF_GDN_SCAN_GFX1151_ASM },
@@ -615,9 +737,23 @@ test "quickgroup-rdna-recurrent: manifests, dual-chip contracts (gfx1151 + gfx12
         .{ .local_path = "kernels/gfx1201/k_delta128_b8_sparse.s", .bytes = K_DELTA128_B8_SPARSE_GFX1201_ASM },
         .{ .local_path = "kernels/gfx1151/k_delta128_cb.s", .bytes = K_DELTA128_CB_GFX1151_ASM },
         .{ .local_path = "kernels/gfx1201/k_delta128_cb.s", .bytes = K_DELTA128_CB_GFX1201_ASM },
+        .{ .local_path = "kernels/gfx1151/pf_gdn_scan_h.s", .bytes = PF_GDN_SCAN_H_GFX1151_ASM },
+        .{ .local_path = "kernels/gfx1151/pf_conv_c.s", .bytes = PF_CONV_C_GFX1151_ASM },
+        .{ .local_path = "kernels/gfx1151/pf_hc_cn.s", .bytes = PF_HC_CN_GFX1151_ASM },
+        .{ .local_path = "kernels/gfx1151/pf_hc_silu.s", .bytes = PF_HC_SILU_GFX1151_ASM },
+        .{ .local_path = "kernels/gfx1151/pf_misc_ple_gate.s", .bytes = PF_MISC_PLE_GATE_GFX1151_ASM },
+        .{ .local_path = "kernels/gfx1151/pf_misc_ple_conv.s", .bytes = PF_MISC_PLE_CONV_GFX1151_ASM },
+        .{ .local_path = "kernels/gfx1151/pf_misc_rowdot.s", .bytes = PF_MISC_ROWDOT_GFX1151_ASM },
+        .{ .local_path = "kernels/gfx1151/pf_misc_rowcopy.s", .bytes = PF_MISC_ROWCOPY_GFX1151_ASM },
+        .{ .local_path = "kernels/gfx1201/pf_conv_c.s", .bytes = PF_CONV_C_GFX1201_ASM },
+        .{ .local_path = "kernels/gfx1201/pf_misc_ple_gate.s", .bytes = PF_MISC_PLE_GATE_GFX1201_ASM },
+        .{ .local_path = "kernels/gfx1201/pf_misc_ple_conv.s", .bytes = PF_MISC_PLE_CONV_GFX1201_ASM },
+        .{ .local_path = "kernels/gfx1201/pf_misc_rowdot.s", .bytes = PF_MISC_ROWDOT_GFX1201_ASM },
+        .{ .local_path = "kernels/gfx1201/pf_misc_rowcopy.s", .bytes = PF_MISC_ROWCOPY_GFX1201_ASM },
     };
     const pins = [_]hsaco.ProvenancePin{
         .{ .source_repo = "ROCm/plasm", .commit_sha = PIN_PLASM_PR104 },
+        .{ .source_repo = "ROCm/plasm", .commit_sha = PIN_PLASM_63FD4BB },
     };
     try hsaco.verifyProvenanceTsv(&blobs, &pins, PROVENANCE_MANIFEST);
 
