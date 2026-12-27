@@ -52,7 +52,7 @@ export PATH="$PWD/zig-out/bin:$PATH"
 
 Then set up a project in a new folder outside the repository, because the repository root has its own `quickpack.yaml`. The example adds the Metal backend and the kernel library [TurboNAX](https://github.com/davidtai/turbonax), pinned to one commit. The Metal backend needs macOS 27.2 or newer, and its build needs the exact Metal compiler that the repository names. Check it with `scripts/ci/fetch-pinned.sh --verify metal-toolchain` in the repository root, as the [QuickMetal README](packages/backends/quickmetal/README.md#install-with-qpk) shows.
 
-`backend:metal` uses the commit of the Git clone that you built `qpk` in. If you built `qpk` from a download without Git, it uses the branch `main`.
+`backend:metal` uses the commit of the Git clone that you built `qpk` in, so that commit must be on GitHub. If you built `qpk` from a download without Git, it uses the branch `main`.
 
 ```sh
 quickdevice init                           # Probe this machine -> ~/.quickdevice/device.yaml (re-run with --force after OS/driver upgrades)
