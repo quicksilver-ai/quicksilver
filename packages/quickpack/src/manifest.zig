@@ -2095,7 +2095,14 @@ pub const Manifest = struct {
                     try w.writeByte('\n');
                 } else if (d.adapter_overlay) |*ov| {
                     try w.writeAll("    adapter:\n");
+                    const body_start = aw.written().len;
                     try ov.serializeInto(w, allocator, "    ");
+                    // Without a body, `adapter:` reads back as null, which the parser refuses. The
+                    // fingerprint keeps that text, so that existing locks stay valid.
+                    if (purpose == .file and aw.written().len == body_start) {
+                        w.undo(1);
+                        try w.writeAll(" {}\n");
+                    }
                 }
                 if (d.patches.items.len > 0) {
                     try w.writeAll("    patches:\n");
