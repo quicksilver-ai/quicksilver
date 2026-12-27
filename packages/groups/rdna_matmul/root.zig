@@ -71,13 +71,6 @@ pub const PfGemmHcUpmixKernarg = extern struct {
     cq8_ptr: u64,
 };
 
-/// 24-byte kernarg ABI for `pf_gemm_dot_f32_k2048` (`y[t] = dot(X[t], w)` for K=2048).
-pub const PfGemmDotF32Kernarg = extern struct {
-    y_ptr: u64,
-    x_ptr: u64,
-    w_ptr: u64,
-};
-
 comptime {
     if (@sizeOf(PfGemm1OutKernarg) != 32) @compileError("PfGemm1OutKernarg must be 32 bytes");
     if (@offsetOf(PfGemm1OutKernarg, "w0_ptr") != 0x10) @compileError("w0_ptr offset mismatch");
@@ -94,10 +87,6 @@ comptime {
     if (@sizeOf(PfGemmHcUpmixKernarg) != 64) @compileError("PfGemmHcUpmixKernarg must be 64 bytes");
     if (@offsetOf(PfGemmHcUpmixKernarg, "res_ptr") != 0x20) @compileError("res_ptr offset mismatch");
     if (@offsetOf(PfGemmHcUpmixKernarg, "cq8_ptr") != 0x38) @compileError("cq8_ptr offset mismatch");
-
-    if (@sizeOf(PfGemmDotF32Kernarg) != 24) @compileError("PfGemmDotF32Kernarg must be 24 bytes");
-    if (@offsetOf(PfGemmDotF32Kernarg, "x_ptr") != 0x08) @compileError("x_ptr offset mismatch");
-    if (@offsetOf(PfGemmDotF32Kernarg, "w_ptr") != 0x10) @compileError("w_ptr offset mismatch");
 }
 
 pub const EpilogueKind = enum {
@@ -106,7 +95,6 @@ pub const EpilogueKind = enum {
     swiglu_q8_1,
     swiglu_f16_sigma,
     hc_upmix_f32_q8_1,
-    dot_f32,
 };
 
 pub const PrefillMatmulSingleChipSpec = struct {
@@ -119,36 +107,31 @@ pub const PrefillMatmulSingleChipSpec = struct {
     epilogue: EpilogueKind,
     a16_sigma: bool = false,
     kernarg_bytes: u32,
-    grid_wg: u32, // 0 => dynamic grid = C
+    grid_wg: u32,
     wg_size: u16 = 128,
     max_chunk: u32,
     rel_path: []const u8,
     asm_src: []const u8,
 };
 
-/// Modern `ROCm/plasm` `63fd4bb` FP16/INT8 WMMA `c2048` + `hc_upmix` + `dot_f32` (`gfx1151`),
-/// native lossless `Q8_0` FP16 WMMA `c2048` (`gfx1151`), and `gfx1201` INT8 `c512` + `dot_f32`.
+/// Modern `ROCm/plasm` `63fd4bb` FP16/INT8 WMMA `c2048` + `hc_upmix` (`gfx1151`),
+/// native `Q8_0` FP16 WMMA `c2048` (`gfx1151`), and `gfx1201` INT8 `c512`.
 pub const PREFILL_MATMUL_PLASM63_SPECS = [_]PrefillMatmulSingleChipSpec{
     // Upstream Q4_0 FP16 WMMA c2048 (gfx1151)
-    .{ .entry = "pf_gemm_h16_gdn_in_c2048", .k = 2048, .weight_fmt = .gguf_q4_0, .n_segs = 1, .seg_n = .{ 12288, 0, 0 }, .ldy_elems = 0, .epilogue = .f32_linear, .kernarg_bytes = 32, .grid_wg = 1536, .max_chunk = 2048, .rel_path = "kernels/gfx1151/pf_gemm_h16_gdn_in_c2048.s", .asm_src = @embedFile("kernels/gfx1151/pf_gemm_h16_gdn_in_c2048.s") },
     .{ .entry = "pf_gemm_h16o_gdn_in_c2048", .k = 2048, .weight_fmt = .gguf_q4_0, .n_segs = 1, .seg_n = .{ 12288, 0, 0 }, .ldy_elems = 0, .epilogue = .f16_linear, .kernarg_bytes = 32, .grid_wg = 1536, .max_chunk = 2048, .rel_path = "kernels/gfx1151/pf_gemm_h16o_gdn_in_c2048.s", .asm_src = @embedFile("kernels/gfx1151/pf_gemm_h16o_gdn_in_c2048.s") },
     .{ .entry = "pf_gemm_h16_qsa_in_c2048", .k = 2048, .weight_fmt = .gguf_q4_0, .n_segs = 3, .seg_n = .{ 8192, 512, 512 }, .ldy_elems = 0, .epilogue = .f32_linear, .kernarg_bytes = 64, .grid_wg = 1152, .max_chunk = 2048, .rel_path = "kernels/gfx1151/pf_gemm_h16_qsa_in_c2048.s", .asm_src = @embedFile("kernels/gfx1151/pf_gemm_h16_qsa_in_c2048.s") },
     .{ .entry = "pf_gemm_h16_out_c2048", .k = 4096, .weight_fmt = .gguf_q4_0, .n_segs = 1, .seg_n = .{ 2048, 0, 0 }, .ldy_elems = 0, .epilogue = .f32_linear, .kernarg_bytes = 32, .grid_wg = 256, .max_chunk = 2048, .rel_path = "kernels/gfx1151/pf_gemm_h16_out_c2048.s", .asm_src = @embedFile("kernels/gfx1151/pf_gemm_h16_out_c2048.s") },
     .{ .entry = "pf_gemm_h16_shexp_gu_c2048", .k = 2048, .weight_fmt = .gguf_q4_0, .n_segs = 2, .seg_n = .{ 512, 512, 0 }, .ldy_elems = 0, .epilogue = .swiglu_f16_sigma, .kernarg_bytes = 48, .grid_wg = 128, .max_chunk = 2048, .rel_path = "kernels/gfx1151/pf_gemm_h16_shexp_gu_c2048.s", .asm_src = @embedFile("kernels/gfx1151/pf_gemm_h16_shexp_gu_c2048.s") },
     .{ .entry = "pf_gemm_h16a_shexp_dn_c2048", .k = 512, .weight_fmt = .gguf_q4_0, .n_segs = 1, .seg_n = .{ 2048, 0, 0 }, .ldy_elems = 0, .epilogue = .f32_linear, .a16_sigma = true, .kernarg_bytes = 32, .grid_wg = 256, .max_chunk = 2048, .rel_path = "kernels/gfx1151/pf_gemm_h16a_shexp_dn_c2048.s", .asm_src = @embedFile("kernels/gfx1151/pf_gemm_h16a_shexp_dn_c2048.s") },
-    .{ .entry = "pf_gemm_h16_shexp_dn_c2048", .k = 512, .weight_fmt = .gguf_q4_0, .n_segs = 1, .seg_n = .{ 2048, 0, 0 }, .ldy_elems = 0, .epilogue = .f32_linear, .kernarg_bytes = 32, .grid_wg = 256, .max_chunk = 2048, .rel_path = "kernels/gfx1151/pf_gemm_h16_shexp_dn_c2048.s", .asm_src = @embedFile("kernels/gfx1151/pf_gemm_h16_shexp_dn_c2048.s") },
-    // Native lossless Q8_0 FP16 WMMA c2048 (gfx1151)
-    .{ .entry = "pf_gemm_h16_gdn_in_q8_c2048", .k = 2048, .weight_fmt = .gguf_q8_0, .n_segs = 1, .seg_n = .{ 12288, 0, 0 }, .ldy_elems = 0, .epilogue = .f32_linear, .kernarg_bytes = 32, .grid_wg = 1536, .max_chunk = 2048, .rel_path = "kernels/gfx1151/pf_gemm_h16_gdn_in_q8_c2048.s", .asm_src = @embedFile("kernels/gfx1151/pf_gemm_h16_gdn_in_q8_c2048.s") },
+    // Native Q8_0 FP16 WMMA c2048 (gfx1151; reads native Q8_0 weights, rounds d*q and activations to f16 once)
     .{ .entry = "pf_gemm_h16o_gdn_in_q8_c2048", .k = 2048, .weight_fmt = .gguf_q8_0, .n_segs = 1, .seg_n = .{ 12288, 0, 0 }, .ldy_elems = 0, .epilogue = .f16_linear, .kernarg_bytes = 32, .grid_wg = 1536, .max_chunk = 2048, .rel_path = "kernels/gfx1151/pf_gemm_h16o_gdn_in_q8_c2048.s", .asm_src = @embedFile("kernels/gfx1151/pf_gemm_h16o_gdn_in_q8_c2048.s") },
     .{ .entry = "pf_gemm_h16_qsa_in_q8_c2048", .k = 2048, .weight_fmt = .gguf_q8_0, .n_segs = 3, .seg_n = .{ 8192, 512, 512 }, .ldy_elems = 0, .epilogue = .f32_linear, .kernarg_bytes = 64, .grid_wg = 1152, .max_chunk = 2048, .rel_path = "kernels/gfx1151/pf_gemm_h16_qsa_in_q8_c2048.s", .asm_src = @embedFile("kernels/gfx1151/pf_gemm_h16_qsa_in_q8_c2048.s") },
     .{ .entry = "pf_gemm_h16_out_q8_c2048", .k = 4096, .weight_fmt = .gguf_q8_0, .n_segs = 1, .seg_n = .{ 2048, 0, 0 }, .ldy_elems = 0, .epilogue = .f32_linear, .kernarg_bytes = 32, .grid_wg = 256, .max_chunk = 2048, .rel_path = "kernels/gfx1151/pf_gemm_h16_out_q8_c2048.s", .asm_src = @embedFile("kernels/gfx1151/pf_gemm_h16_out_q8_c2048.s") },
     .{ .entry = "pf_gemm_h16_shexp_gu_q8_c2048", .k = 2048, .weight_fmt = .gguf_q8_0, .n_segs = 2, .seg_n = .{ 512, 512, 0 }, .ldy_elems = 0, .epilogue = .swiglu_f16_sigma, .kernarg_bytes = 48, .grid_wg = 128, .max_chunk = 2048, .rel_path = "kernels/gfx1151/pf_gemm_h16_shexp_gu_q8_c2048.s", .asm_src = @embedFile("kernels/gfx1151/pf_gemm_h16_shexp_gu_q8_c2048.s") },
     .{ .entry = "pf_gemm_h16a_shexp_dn_q8_c2048", .k = 512, .weight_fmt = .gguf_q8_0, .n_segs = 1, .seg_n = .{ 2048, 0, 0 }, .ldy_elems = 0, .epilogue = .f32_linear, .a16_sigma = true, .kernarg_bytes = 32, .grid_wg = 256, .max_chunk = 2048, .rel_path = "kernels/gfx1151/pf_gemm_h16a_shexp_dn_q8_c2048.s", .asm_src = @embedFile("kernels/gfx1151/pf_gemm_h16a_shexp_dn_q8_c2048.s") },
-    .{ .entry = "pf_gemm_h16_shexp_dn_q8_c2048", .k = 512, .weight_fmt = .gguf_q8_0, .n_segs = 1, .seg_n = .{ 2048, 0, 0 }, .ldy_elems = 0, .epilogue = .f32_linear, .kernarg_bytes = 32, .grid_wg = 256, .max_chunk = 2048, .rel_path = "kernels/gfx1151/pf_gemm_h16_shexp_dn_q8_c2048.s", .asm_src = @embedFile("kernels/gfx1151/pf_gemm_h16_shexp_dn_q8_c2048.s") },
-    // Upstream Q8_0 / BF16 / INT8 / MTP c2048 + dot_f32 (gfx1151)
+    // Upstream Q8_0 / BF16 / INT8 c2048 (gfx1151)
     .{ .entry = "pf_gemm_ba_c2048", .k = 2048, .weight_fmt = .gguf_q8_0, .n_segs = 1, .seg_n = .{ 64, 0, 0 }, .ldy_elems = 0, .epilogue = .f32_linear, .kernarg_bytes = 32, .grid_wg = 32, .max_chunk = 2048, .rel_path = "kernels/gfx1151/pf_gemm_ba_c2048.s", .asm_src = @embedFile("kernels/gfx1151/pf_gemm_ba_c2048.s") },
     .{ .entry = "pf_gemm_hc_dn_c2048", .k = 8192, .weight_fmt = .gguf_q8_0, .n_segs = 1, .seg_n = .{ 260, 0, 0 }, .ldy_elems = 0, .epilogue = .f32_linear, .kernarg_bytes = 32, .grid_wg = 640, .max_chunk = 2048, .rel_path = "kernels/gfx1151/pf_gemm_hc_dn_c2048.s", .asm_src = @embedFile("kernels/gfx1151/pf_gemm_hc_dn_c2048.s") },
-    .{ .entry = "pf_gemm_hc_up_c2048", .k = 256, .weight_fmt = .gguf_q8_0, .n_segs = 1, .seg_n = .{ 8192, 0, 0 }, .ldy_elems = 0, .epilogue = .f32_linear, .kernarg_bytes = 32, .grid_wg = 4096, .max_chunk = 2048, .rel_path = "kernels/gfx1151/pf_gemm_hc_up_c2048.s", .asm_src = @embedFile("kernels/gfx1151/pf_gemm_hc_up_c2048.s") },
     .{ .entry = "pf_gemm_hc_upmix_c2048", .k = 256, .weight_fmt = .gguf_q8_0, .n_segs = 1, .seg_n = .{ 2048, 0, 0 }, .ldy_elems = 0, .epilogue = .hc_upmix_f32_q8_1, .kernarg_bytes = 64, .grid_wg = 4096, .max_chunk = 2048, .rel_path = "kernels/gfx1151/pf_gemm_hc_upmix_c2048.s", .asm_src = @embedFile("kernels/gfx1151/pf_gemm_hc_upmix_c2048.s") },
     .{ .entry = "pf_gemm_i8_router_c2048", .k = 2048, .weight_fmt = .bf16, .n_segs = 1, .seg_n = .{ 256, 0, 0 }, .ldy_elems = 0, .epilogue = .f32_linear, .kernarg_bytes = 32, .grid_wg = 256, .max_chunk = 2048, .rel_path = "kernels/gfx1151/pf_gemm_i8_router_c2048.s", .asm_src = @embedFile("kernels/gfx1151/pf_gemm_i8_router_c2048.s") },
     .{ .entry = "pf_gemm_i8_ple_c2048", .k = 2048, .weight_fmt = .bf16, .n_segs = 2, .seg_n = .{ 8192, 2048, 0 }, .ldy_elems = 0, .epilogue = .f32_linear, .kernarg_bytes = 48, .grid_wg = 10240, .max_chunk = 2048, .rel_path = "kernels/gfx1151/pf_gemm_i8_ple_c2048.s", .asm_src = @embedFile("kernels/gfx1151/pf_gemm_i8_ple_c2048.s") },
@@ -156,19 +139,10 @@ pub const PREFILL_MATMUL_PLASM63_SPECS = [_]PrefillMatmulSingleChipSpec{
     .{ .entry = "pf_gemm_bf16_router_c2048", .k = 2048, .weight_fmt = .bf16, .n_segs = 1, .seg_n = .{ 256, 0, 0 }, .ldy_elems = 0, .epilogue = .f32_linear, .kernarg_bytes = 32, .grid_wg = 256, .max_chunk = 2048, .rel_path = "kernels/gfx1151/pf_gemm_bf16_router_c2048.s", .asm_src = @embedFile("kernels/gfx1151/pf_gemm_bf16_router_c2048.s") },
     .{ .entry = "pf_gemm_bf16_ple_c2048", .k = 2048, .weight_fmt = .bf16, .n_segs = 2, .seg_n = .{ 8192, 2048, 0 }, .ldy_elems = 0, .epilogue = .f32_linear, .kernarg_bytes = 48, .grid_wg = 10240, .max_chunk = 2048, .rel_path = "kernels/gfx1151/pf_gemm_bf16_ple_c2048.s", .asm_src = @embedFile("kernels/gfx1151/pf_gemm_bf16_ple_c2048.s") },
     .{ .entry = "pf_gemm_bf16_indexer_c2048", .k = 2048, .weight_fmt = .bf16, .n_segs = 2, .seg_n = .{ 512, 128, 0 }, .ldy_elems = 0, .epilogue = .f32_linear, .kernarg_bytes = 48, .grid_wg = 640, .max_chunk = 2048, .rel_path = "kernels/gfx1151/pf_gemm_bf16_indexer_c2048.s", .asm_src = @embedFile("kernels/gfx1151/pf_gemm_bf16_indexer_c2048.s") },
-    .{ .entry = "pf_gemm_mtp_eh_c2048", .k = 4096, .weight_fmt = .gguf_q5_k, .n_segs = 1, .seg_n = .{ 2048, 0, 0 }, .ldy_elems = 0, .epilogue = .f32_linear, .kernarg_bytes = 32, .grid_wg = 1024, .max_chunk = 2048, .rel_path = "kernels/gfx1151/pf_gemm_mtp_eh_c2048.s", .asm_src = @embedFile("kernels/gfx1151/pf_gemm_mtp_eh_c2048.s") },
-    .{ .entry = "pf_gemm_mtp_hc_dn_c2048", .k = 8192, .weight_fmt = .gguf_q5_k, .n_segs = 1, .seg_n = .{ 260, 0, 0 }, .ldy_elems = 0, .epilogue = .f32_linear, .kernarg_bytes = 32, .grid_wg = 320, .max_chunk = 2048, .rel_path = "kernels/gfx1151/pf_gemm_mtp_hc_dn_c2048.s", .asm_src = @embedFile("kernels/gfx1151/pf_gemm_mtp_hc_dn_c2048.s") },
-    .{ .entry = "pf_gemm_mtp_hc_up_c2048", .k = 256, .weight_fmt = .gguf_q5_k, .n_segs = 1, .seg_n = .{ 8192, 0, 0 }, .ldy_elems = 0, .epilogue = .f32_linear, .kernarg_bytes = 32, .grid_wg = 4096, .max_chunk = 2048, .rel_path = "kernels/gfx1151/pf_gemm_mtp_hc_up_c2048.s", .asm_src = @embedFile("kernels/gfx1151/pf_gemm_mtp_hc_up_c2048.s") },
-    .{ .entry = "pf_gemm_mtp_kv_c2048", .k = 2048, .weight_fmt = .gguf_q5_k, .n_segs = 2, .seg_n = .{ 512, 512, 0 }, .ldy_elems = 0, .epilogue = .f32_linear, .kernarg_bytes = 48, .grid_wg = 512, .max_chunk = 2048, .rel_path = "kernels/gfx1151/pf_gemm_mtp_kv_c2048.s", .asm_src = @embedFile("kernels/gfx1151/pf_gemm_mtp_kv_c2048.s") },
-    .{ .entry = "pf_gemm_mtp_out_c2048", .k = 4096, .weight_fmt = .gguf_q5_k, .n_segs = 1, .seg_n = .{ 2048, 0, 0 }, .ldy_elems = 0, .epilogue = .f32_linear, .kernarg_bytes = 32, .grid_wg = 1024, .max_chunk = 2048, .rel_path = "kernels/gfx1151/pf_gemm_mtp_out_c2048.s", .asm_src = @embedFile("kernels/gfx1151/pf_gemm_mtp_out_c2048.s") },
-    .{ .entry = "pf_gemm_mtp_shexp_dn_c2048", .k = 512, .weight_fmt = .gguf_q5_k, .n_segs = 1, .seg_n = .{ 2048, 0, 0 }, .ldy_elems = 0, .epilogue = .f32_linear, .kernarg_bytes = 32, .grid_wg = 1024, .max_chunk = 2048, .rel_path = "kernels/gfx1151/pf_gemm_mtp_shexp_dn_c2048.s", .asm_src = @embedFile("kernels/gfx1151/pf_gemm_mtp_shexp_dn_c2048.s") },
-    .{ .entry = "pf_gemm_mtp_shexp_gu_c2048", .k = 2048, .weight_fmt = .gguf_q5_k, .n_segs = 2, .seg_n = .{ 512, 512, 0 }, .ldy_elems = 0, .epilogue = .swiglu_q8_1, .kernarg_bytes = 48, .grid_wg = 512, .max_chunk = 2048, .rel_path = "kernels/gfx1151/pf_gemm_mtp_shexp_gu_c2048.s", .asm_src = @embedFile("kernels/gfx1151/pf_gemm_mtp_shexp_gu_c2048.s") },
-    .{ .entry = "pf_gemm_dot_f32_k2048", .k = 2048, .weight_fmt = null, .n_segs = 1, .seg_n = .{ 1, 0, 0 }, .ldy_elems = 0, .epilogue = .dot_f32, .kernarg_bytes = 24, .grid_wg = 0, .wg_size = 32, .max_chunk = 8192, .rel_path = "kernels/gfx1151/pf_gemm_dot_f32_k2048.s", .asm_src = @embedFile("kernels/gfx1151/pf_gemm_dot_f32_k2048.s") },
-    // Upstream gfx1201 INT8 WMMA c512 + dot_f32
+    // Upstream gfx1201 INT8 WMMA c512
     .{ .entry = "pf_gemm_i8_router_c512", .k = 2048, .weight_fmt = .bf16, .n_segs = 1, .seg_n = .{ 256, 0, 0 }, .ldy_elems = 0, .epilogue = .f32_linear, .kernarg_bytes = 32, .grid_wg = 64, .max_chunk = 512, .rel_path = "kernels/gfx1201/pf_gemm_i8_router_c512.s", .asm_src = @embedFile("kernels/gfx1201/pf_gemm_i8_router_c512.s") },
     .{ .entry = "pf_gemm_i8_ple_c512", .k = 2048, .weight_fmt = .bf16, .n_segs = 2, .seg_n = .{ 8192, 2048, 0 }, .ldy_elems = 0, .epilogue = .f32_linear, .kernarg_bytes = 48, .grid_wg = 2560, .max_chunk = 512, .rel_path = "kernels/gfx1201/pf_gemm_i8_ple_c512.s", .asm_src = @embedFile("kernels/gfx1201/pf_gemm_i8_ple_c512.s") },
     .{ .entry = "pf_gemm_i8_indexer_c512", .k = 2048, .weight_fmt = .bf16, .n_segs = 2, .seg_n = .{ 512, 128, 0 }, .ldy_elems = 640, .epilogue = .f32_linear, .kernarg_bytes = 48, .grid_wg = 160, .max_chunk = 512, .rel_path = "kernels/gfx1201/pf_gemm_i8_indexer_c512.s", .asm_src = @embedFile("kernels/gfx1201/pf_gemm_i8_indexer_c512.s") },
-    .{ .entry = "pf_gemm_dot_f32_k2048", .k = 2048, .weight_fmt = null, .n_segs = 1, .seg_n = .{ 1, 0, 0 }, .ldy_elems = 0, .epilogue = .dot_f32, .kernarg_bytes = 24, .grid_wg = 0, .wg_size = 32, .max_chunk = 8192, .rel_path = "kernels/gfx1201/pf_gemm_dot_f32_k2048.s", .asm_src = @embedFile("kernels/gfx1201/pf_gemm_dot_f32_k2048.s") },
 };
 
 pub const PrefillMatmulSpec = struct {
@@ -845,24 +819,6 @@ pub fn pfGemmHcUpmixRef(
     }
 }
 
-/// CPU reference for `pf_gemm_dot_f32_k2048`: `y[t] = sum_{k<K} X[t, k] * w[k]` in float64.
-pub fn pfGemmDotF32Ref(
-    x_f32: []const f32,
-    w_f32: []const f32,
-    y_out: []f32,
-    c: usize,
-    k: usize,
-) MatmulRefError!void {
-    if (c == 0) return MatmulRefError.InvalidChunkSize;
-    if (k == 0) return MatmulRefError.InvalidShape;
-    if (x_f32.len < c * k or w_f32.len < k or y_out.len < c) return MatmulRefError.BufferTooSmall;
-    for (0..c) |m| {
-        var acc: f64 = 0.0;
-        for (0..k) |ki| acc += @as(f64, x_f32[m * k + ki]) * @as(f64, w_f32[ki]);
-        y_out[m] = @floatCast(acc);
-    }
-}
-
 pub const MatmulRefError = error{
     InvalidChunkSize,
     InvalidShape,
@@ -1258,11 +1214,11 @@ pub fn decodeLmheadR128Ref(
 
 // ── Tests: Manifest, Provenance (all 62 .s blobs + mutants), and CPU Reference Checks ──
 
-test "quickgroup-rdna-matmul: manifests, 110 contracts (74 dual-chip + 36 plasm63), and provenance + tampered mutants" {
+test "quickgroup-rdna-matmul: manifests, 96 contracts (74 dual-chip + 22 plasm63), and provenance + tampered mutants" {
     const a = std.testing.allocator;
     try std.testing.expectEqual(@as(usize, 23), PREFILL_MATMUL_SPECS.len);
     try std.testing.expectEqual(@as(usize, 14), DECODE_MATMUL_SPECS.len);
-    try std.testing.expectEqual(@as(usize, 36), PREFILL_MATMUL_PLASM63_SPECS.len);
+    try std.testing.expectEqual(@as(usize, 22), PREFILL_MATMUL_PLASM63_SPECS.len);
 
     var blobs: [(PREFILL_MATMUL_SPECS.len + DECODE_MATMUL_SPECS.len) * 2 + PREFILL_MATMUL_PLASM63_SPECS.len]hsaco.ProvenanceBlob = undefined;
     var idx: usize = 0;
@@ -1323,7 +1279,7 @@ test "quickgroup-rdna-matmul: manifests, 110 contracts (74 dual-chip + 36 plasm6
     }
 }
 
-test "quickgroup-rdna-matmul: plasm63 FP16 sigma SwiGLU->H16A, HC upmix, and dot_f32 CPU references" {
+test "quickgroup-rdna-matmul: plasm63 FP16 sigma SwiGLU->H16A and HC upmix CPU references" {
     const a = std.testing.allocator;
     var prng = std.Random.DefaultPrng.init(0x5153_504c_4153_4d36);
     const rng = prng.random();
@@ -1406,21 +1362,6 @@ test "quickgroup-rdna-matmul: plasm63 FP16 sigma SwiGLU->H16A, HC upmix, and dot
                 for (0..4) |st| s += @as(f64, res[(m * 4 + st) * hc_n + ni]) * @as(f64, rstd[m * 4 + st]) * @as(f64, nw[st * hc_n + ni]);
                 try std.testing.expectApproxEqAbs(@as(f32, @floatCast(0.125 * s)), cur[m * hc_n + ni], 1e-6);
             }
-        }
-    }
-
-    // 4. pfGemmDotF32Ref exact check.
-    {
-        const w = try a.alloc(f32, k);
-        defer a.free(w);
-        for (w) |*v| v.* = (rng.float(f32) - 0.5) * 0.5;
-        const y = try a.alloc(f32, c);
-        defer a.free(y);
-        try pfGemmDotF32Ref(x_f32, w, y, c, k);
-        for (0..c) |m| {
-            var s: f64 = 0.0;
-            for (0..k) |ki| s += @as(f64, x_f32[m * k + ki]) * @as(f64, w[ki]);
-            try std.testing.expectEqual(@as(f32, @floatCast(s)), y[m]);
         }
     }
 }

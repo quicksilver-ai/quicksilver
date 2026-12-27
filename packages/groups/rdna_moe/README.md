@@ -20,12 +20,11 @@ Each kernel has two source files: one in [kernels/gfx1151/](kernels/gfx1151/) fo
 
 An expert has three weight matrices: *gate*, *up* and *down*. The name of a kernel shows the weight format, for example `q5k` for the GGUF format Q5_K.
 
-For prefill (`gfx1151` FP16 WMMA `ROCm/plasm` `63fd4bb`, up to `PF_MOE_C = 8192` tokens at a time, verified on live Strix Halo):
+For prefill (`gfx1151` FP16 WMMA `ROCm/plasm` `63fd4bb`, up to `PF_MOE_C = 8192` tokens at a time, verified on live Strix Halo via `scripts/run-rdna-plasm63-hsa-parity.sh`):
 
 | Kernel | What it does |
 | --- | --- |
 | `pf_gemm_moe_hgu_iq4xs_c2048`, `pf_gemm_moe_hgu_q4k_c2048`, `pf_gemm_moe_hgu_q5k_c2048` | FP16 WMMA gate+up+SwiGLU into FP16 sigma-order `H` (`c0 c2 c1 c3`, 1024 B/slot). |
-| `pf_gemm_moe_hdn_q5k_c2048`, `pf_gemm_moe_hdn_q6k_c2048` | FP16 WMMA down projection from FP16 sigma `H` into weighted FP32 `Ypair`. |
 | `pf_gemm_moe_hdn_q5k_y16_c2048`, `pf_gemm_moe_hdn_q6k_y16_c2048` | FP16 WMMA down projection from FP16 sigma `H` into saturated weighted FP16 `Ypair` (2x smaller). |
 | `pf_gemm_moe_combine_h` | Reduces weighted FP16 `Ypair` in ascending `j = 0..7` order into FP32 `out`. |
 

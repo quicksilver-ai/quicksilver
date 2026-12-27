@@ -205,8 +205,6 @@ pub const PREFILL_MOE_H16_SPECS = [_]MoeSingleChipSpec{
     .{ .entry = "pf_gemm_moe_hgu_iq4xs_c2048", .kernarg_bytes = 56, .workgroup_size = 128, .grid_wg = 2048, .weight_fmt = .gguf_iq4_xs, .rel_path = "kernels/gfx1151/pf_gemm_moe_hgu_iq4xs_c2048.s", .asm_src = @embedFile("kernels/gfx1151/pf_gemm_moe_hgu_iq4xs_c2048.s") },
     .{ .entry = "pf_gemm_moe_hgu_q4k_c2048", .kernarg_bytes = 56, .workgroup_size = 128, .grid_wg = 2048, .weight_fmt = .gguf_q4_k, .rel_path = "kernels/gfx1151/pf_gemm_moe_hgu_q4k_c2048.s", .asm_src = @embedFile("kernels/gfx1151/pf_gemm_moe_hgu_q4k_c2048.s") },
     .{ .entry = "pf_gemm_moe_hgu_q5k_c2048", .kernarg_bytes = 56, .workgroup_size = 128, .grid_wg = 2048, .weight_fmt = .gguf_q5_k, .rel_path = "kernels/gfx1151/pf_gemm_moe_hgu_q5k_c2048.s", .asm_src = @embedFile("kernels/gfx1151/pf_gemm_moe_hgu_q5k_c2048.s") },
-    .{ .entry = "pf_gemm_moe_hdn_q5k_c2048", .kernarg_bytes = 48, .workgroup_size = 128, .grid_wg = 4096, .weight_fmt = .gguf_q5_k, .yf16 = false, .rel_path = "kernels/gfx1151/pf_gemm_moe_hdn_q5k_c2048.s", .asm_src = @embedFile("kernels/gfx1151/pf_gemm_moe_hdn_q5k_c2048.s") },
-    .{ .entry = "pf_gemm_moe_hdn_q6k_c2048", .kernarg_bytes = 48, .workgroup_size = 128, .grid_wg = 4096, .weight_fmt = .gguf_q6_k, .yf16 = false, .rel_path = "kernels/gfx1151/pf_gemm_moe_hdn_q6k_c2048.s", .asm_src = @embedFile("kernels/gfx1151/pf_gemm_moe_hdn_q6k_c2048.s") },
     .{ .entry = "pf_gemm_moe_hdn_q5k_y16_c2048", .kernarg_bytes = 48, .workgroup_size = 128, .grid_wg = 4096, .weight_fmt = .gguf_q5_k, .yf16 = true, .rel_path = "kernels/gfx1151/pf_gemm_moe_hdn_q5k_y16_c2048.s", .asm_src = @embedFile("kernels/gfx1151/pf_gemm_moe_hdn_q5k_y16_c2048.s") },
     .{ .entry = "pf_gemm_moe_hdn_q6k_y16_c2048", .kernarg_bytes = 48, .workgroup_size = 128, .grid_wg = 4096, .weight_fmt = .gguf_q6_k, .yf16 = true, .rel_path = "kernels/gfx1151/pf_gemm_moe_hdn_q6k_y16_c2048.s", .asm_src = @embedFile("kernels/gfx1151/pf_gemm_moe_hdn_q6k_y16_c2048.s") },
     .{ .entry = "pf_gemm_moe_combine_h", .kernarg_bytes = 24, .workgroup_size = 256, .grid_wg = 0, .weight_fmt = null, .yf16 = true, .rel_path = "kernels/gfx1151/pf_gemm_moe_combine_h.s", .asm_src = @embedFile("kernels/gfx1151/pf_gemm_moe_combine_h.s") },
@@ -747,11 +745,11 @@ pub fn pfMoeCombineRef(
 
 // ── Tests: Manifest, Provenance (all 30 .s blobs + mutants), Group + End-to-End MoE Oracle ──
 
-test "quickgroup-rdna-moe: manifests, 38 contracts (30 dual-chip + 8 plasm63 h16), and provenance + tampered mutants" {
+test "quickgroup-rdna-moe: manifests, 36 contracts (30 dual-chip + 6 plasm63 h16), and provenance + tampered mutants" {
     const a = std.testing.allocator;
     try std.testing.expectEqual(@as(usize, 7), PREFILL_MOE_SPECS.len);
     try std.testing.expectEqual(@as(usize, 8), DECODE_MOE_SPECS.len);
-    try std.testing.expectEqual(@as(usize, 8), PREFILL_MOE_H16_SPECS.len);
+    try std.testing.expectEqual(@as(usize, 6), PREFILL_MOE_H16_SPECS.len);
 
     var blobs: [(PREFILL_MOE_SPECS.len + DECODE_MOE_SPECS.len) * 2 + PREFILL_MOE_H16_SPECS.len]hsaco.ProvenanceBlob = undefined;
     var idx: usize = 0;
