@@ -5,15 +5,15 @@
 //! - Bounded request body reads (`max_body_bytes`); oversized payloads receive `413 Payload Too Large`
 //!   with `keep_alive = false` so oversized bodies are never drained.
 //! - Optional constant-time Bearer API key authentication (`--api-key`) on `/v1/*` routes.
-//! - Graceful shutdown drain: stops accepting new connections, shuts down all tracked live
-//!   client sockets to unblock idle keep-alive `receiveHead()` reads, cancels every in-flight
-//!   engine request, and waits under `self.mu` until all worker threads exit before returning.
+//! - Graceful shutdown drain: stops accepting new connections, closes at once the connections
+//!   that wait for client bytes, cancels every in-flight engine request, lets the others write the
+//!   end of their answer (at most `shutdown_drain_ms`), and waits under `self.mu` until all worker
+//!   threads exit before returning.
 
 const std = @import("std");
 const builtin = @import("builtin");
 const qe = @import("quickengine");
 const engine_host = @import("engine_host.zig");
-const stream_bridge = @import("stream_bridge.zig");
 const diag = @import("diag.zig");
 const tokenizer = @import("tokenizer.zig");
 const openai = @import("openai.zig");
@@ -28,6 +28,8 @@ pub const DEFAULT_MAX_CONNECTIONS: u32 = 32;
 pub const DEFAULT_HEAD_READ_TIMEOUT_MS: u32 = 30_000;
 pub const DEFAULT_BODY_IDLE_TIMEOUT_MS: u32 = 60_000;
 pub const DEFAULT_KEEP_ALIVE_IDLE_TIMEOUT_MS: u32 = 60_000;
+/// Time that a running request has after `stop()` to write the end of its answer.
+pub const DEFAULT_SHUTDOWN_DRAIN_MS: u32 = 10_000;
 pub const READ_HEADER_BUF_BYTES: usize = 16 * 1024;
 const MAX_CHUNK_LINE_BYTES: usize = 4096;
 const MAX_CHUNK_TRAILER_BYTES: usize = READ_HEADER_BUF_BYTES;
@@ -41,6 +43,7 @@ pub const ServerConfig = struct {
     body_idle_timeout_ms: u32 = DEFAULT_BODY_IDLE_TIMEOUT_MS,
     keep_alive_idle_timeout_ms: u32 = DEFAULT_KEEP_ALIVE_IDLE_TIMEOUT_MS,
     sse_keep_alive_ms: u32 = openai.DEFAULT_SSE_KEEP_ALIVE_MS,
+    shutdown_drain_ms: u32 = DEFAULT_SHUTDOWN_DRAIN_MS,
     api_key: ?[]const u8 = null,
     sampling_defaults: qe.Sampling = .{},
     chat_template: tokenizer.TemplateStatus = .unavailable,
@@ -50,9 +53,10 @@ pub const ServerConfig = struct {
     prompt_logits_dump_enabled: bool = false,
 };
 
-const InflightEntry = struct {
-    req_id: u64,
-    bridge: *stream_bridge.RequestBridge,
+const LiveConnection = struct {
+    fd: std.posix.fd_t,
+    /// The connection waits for request bytes, so `stop()` can close it at once. False while it answers.
+    reading: bool = true,
 };
 
 pub const HttpServer = struct {
@@ -72,8 +76,11 @@ pub const HttpServer = struct {
     mu: std.Io.Mutex = .init,
     cond: std.Io.Condition = .init,
     active_connections: u32 = 0,
-    live_sockets: std.ArrayList(std.posix.fd_t) = .empty,
-    inflight: std.ArrayList(InflightEntry) = .empty,
+    live_sockets: std.ArrayList(LiveConnection) = .empty,
+    /// Set by `stop()`: when it passes, the sockets that are still open are shut down (`awake` clock).
+    drain_deadline_ns: ?i128 = null,
+    /// Request ids that `stop()` cancels in the engine.
+    inflight: std.ArrayList(u64) = .empty,
 
     pub fn bind(allocator: Allocator, io: std.Io, host: *engine_host.EngineHost, tok: *const tokenizer.Tokenizer, config: ServerConfig) !HttpServer {
         const addr = try std.Io.net.IpAddress.parse(config.host, config.port);
@@ -326,8 +333,9 @@ pub const HttpServer = struct {
 
     /// Initiate graceful shutdown: mark draining, wake the accept loop via the self-pipe
     /// (never closing the listener FD from another thread while `accept()` is active),
-    /// shut down every tracked live client socket (unblocking idle keep-alive `receiveHead`),
-    /// and cancel all in-flight engine requests.
+    /// shut down the client sockets that wait for request bytes, and cancel all in-flight engine
+    /// requests. A connection that is answering keeps its socket for its last event (#1913), until
+    /// `shutdown_drain_ms` has passed (`waitConnectionsDrained`).
     pub fn stop(self: *HttpServer) void {
         if (self.shutting_down.swap(true, .acq_rel)) return;
 
@@ -335,15 +343,14 @@ pub const HttpServer = struct {
         const wake_byte = [_]u8{1};
         _ = std.c.write(self.wake_fds[1], &wake_byte, 1);
 
-        // Shut down live client sockets and cancel every in-flight engine request under `mu`.
         self.mu.lockUncancelable(self.io);
-        for (self.live_sockets.items) |fd| {
-            _ = std.c.shutdown(fd, std.posix.SHUT.RDWR);
+        for (self.live_sockets.items) |conn| {
+            if (conn.reading) _ = std.c.shutdown(conn.fd, std.posix.SHUT.RDWR);
         }
-        for (self.inflight.items) |entry| {
-            entry.bridge.requestCancel();
-            self.host.cancel(entry.req_id);
-        }
+        for (self.inflight.items) |req_id| self.host.cancel(req_id);
+        self.drain_deadline_ns = std.Io.Clock.awake.now(self.io).nanoseconds + @as(i128, self.config.shutdown_drain_ms) * std.time.ns_per_ms;
+        // A waiter that came before `stop()` has no deadline yet.
+        self.cond.broadcast(self.io);
         self.mu.unlock(self.io);
     }
 
@@ -360,12 +367,30 @@ pub const HttpServer = struct {
         self.* = undefined;
     }
 
+    /// Blocks until no connection is left. After `stop()` it also shuts down the sockets that are
+    /// still open at the drain deadline, so a client that does not read cannot hold up the shutdown.
     pub fn waitConnectionsDrained(self: *HttpServer) void {
         self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
         while (self.active_connections > 0) {
-            self.cond.waitUncancelable(self.io, &self.mu);
+            const deadline_ns = self.drain_deadline_ns orelse {
+                self.cond.waitUncancelable(self.io, &self.mu);
+                continue;
+            };
+            const left_ns = deadline_ns - std.Io.Clock.awake.now(self.io).nanoseconds;
+            if (left_ns <= 0) {
+                for (self.live_sockets.items) |conn| _ = std.c.shutdown(conn.fd, std.posix.SHUT.RDWR);
+                self.drain_deadline_ns = null;
+                continue;
+            }
+            self.cond.waitTimeout(self.io, &self.mu, .{ .duration = .{
+                .raw = std.Io.Duration.fromMilliseconds(@intCast(@divFloor(left_ns, std.time.ns_per_ms) + 1)),
+                .clock = .awake,
+            } }) catch |err| switch (err) {
+                error.Timeout => {},
+                error.Canceled => self.drain_deadline_ns = 0,
+            };
         }
-        self.mu.unlock(self.io);
     }
 
     /// Accept and dispatch incoming HTTP connections until `stop()` is called.
@@ -419,7 +444,7 @@ pub const HttpServer = struct {
                 sendQuick503AndClose(self.io, stream, "too many concurrent connections");
                 continue;
             }
-            self.live_sockets.append(self.allocator, fd) catch {
+            self.live_sockets.append(self.allocator, .{ .fd = fd }) catch {
                 self.mu.unlock(self.io);
                 sendQuick503AndClose(self.io, stream, "out of memory tracking connection");
                 continue;
@@ -441,13 +466,23 @@ pub const HttpServer = struct {
 
     fn unregisterSocket(self: *HttpServer, fd: std.posix.fd_t) void {
         self.mu.lockUncancelable(self.io);
-        for (self.live_sockets.items, 0..) |entry_fd, i| {
-            if (entry_fd == fd) {
+        for (self.live_sockets.items, 0..) |conn, i| {
+            if (conn.fd == fd) {
                 _ = self.live_sockets.swapRemove(i);
                 break;
             }
         }
         self.mu.unlock(self.io);
+    }
+
+    /// Says whether the connection waits for request bytes. A wait that starts after `stop()` ends at once.
+    fn setReading(self: *HttpServer, fd: std.posix.fd_t, reading: bool) void {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        for (self.live_sockets.items) |*conn| {
+            if (conn.fd == fd) conn.reading = reading;
+        }
+        if (reading and self.shutting_down.load(.acquire)) _ = std.c.shutdown(fd, std.posix.SHUT.RDWR);
     }
 
     /// Decrement `active_connections` and broadcast under `self.mu` so
@@ -462,17 +497,17 @@ pub const HttpServer = struct {
         self.mu.unlock(io);
     }
 
-    fn registerInflight(ctx: *anyopaque, req_id: u64, bridge: *stream_bridge.RequestBridge) openai.InflightTracker.RegisterError!void {
+    fn registerInflight(ctx: *anyopaque, req_id: u64) openai.InflightTracker.RegisterError!void {
         const self: *HttpServer = @ptrCast(@alignCast(ctx));
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
         if (self.shutting_down.load(.acquire)) {
             return error.ServerShuttingDown;
         }
-        try self.inflight.append(self.allocator, .{ .req_id = req_id, .bridge = bridge });
+        try self.inflight.append(self.allocator, req_id);
     }
 
-    fn confirmSubmitted(ctx: *anyopaque, req_id: u64, bridge: *stream_bridge.RequestBridge) void {
+    fn confirmSubmitted(ctx: *anyopaque, req_id: u64) void {
         const self: *HttpServer = @ptrCast(@alignCast(ctx));
         self.mu.lockUncancelable(self.io);
         const draining = self.shutting_down.load(.acquire);
@@ -480,7 +515,6 @@ pub const HttpServer = struct {
         if (draining) {
             // `stop()` raced between `registerInflight()` and `host.submit()`; now that `req_id`
             // is registered in the engine, re-deliver cancel so prefill/decode aborts promptly.
-            bridge.requestCancel();
             self.host.cancel(req_id);
         }
     }
@@ -488,8 +522,8 @@ pub const HttpServer = struct {
     fn unregisterInflight(ctx: *anyopaque, req_id: u64) void {
         const self: *HttpServer = @ptrCast(@alignCast(ctx));
         self.mu.lockUncancelable(self.io);
-        for (self.inflight.items, 0..) |entry, i| {
-            if (entry.req_id == req_id) {
+        for (self.inflight.items, 0..) |id, i| {
+            if (id == req_id) {
                 _ = self.inflight.swapRemove(i);
                 break;
             }
@@ -518,6 +552,7 @@ pub const HttpServer = struct {
         var read_buf: [READ_HEADER_BUF_BYTES]u8 = undefined;
         var write_buf: [16 * 1024]u8 = undefined;
         var deadline_reader = ConnectionReadDeadline.init(
+            self,
             fd,
             self.io,
             &read_buf,
@@ -853,6 +888,8 @@ const ReaderLimit = @FieldType(std.Io.Reader.Limited, "remaining");
 ///   for both chunked and `Content-Length` bodies; timing out sends `408` and closes.
 /// - `unlimited`: active once the request is completely read so long prefills or slow
 ///   streaming responses are never interrupted.
+/// It also tells the server when the connection waits for request bytes, so that `stop()` closes
+/// only those connections at once (#1913).
 const ConnectionReadDeadline = struct {
     const Phase = union(enum) {
         awaiting_first_byte: u32,
@@ -863,6 +900,7 @@ const ConnectionReadDeadline = struct {
 
     const TimeoutKind = enum { none, idle, head, body };
 
+    server: *HttpServer,
     fd: std.posix.fd_t,
     io: std.Io,
     head_timeout_ms: u32,
@@ -873,6 +911,7 @@ const ConnectionReadDeadline = struct {
     interface: std.Io.Reader,
 
     fn init(
+        server: *HttpServer,
         fd: std.posix.fd_t,
         io: std.Io,
         buffer: []u8,
@@ -881,6 +920,7 @@ const ConnectionReadDeadline = struct {
         keep_alive_idle_timeout_ms: u32,
     ) ConnectionReadDeadline {
         return .{
+            .server = server,
             .fd = fd,
             .io = io,
             .head_timeout_ms = head_timeout_ms,
@@ -902,6 +942,7 @@ const ConnectionReadDeadline = struct {
     }
 
     fn beginRequestHead(self: *ConnectionReadDeadline, is_keep_alive: bool) void {
+        self.server.setReading(self.fd, true);
         self.timeout_kind = .none;
         if (self.interface.bufferedLen() > 0) {
             self.phase = .{ .head_total = self.nowNs() + @as(i128, self.head_timeout_ms) * std.time.ns_per_ms };
@@ -911,11 +952,13 @@ const ConnectionReadDeadline = struct {
     }
 
     fn beginRequestBody(self: *ConnectionReadDeadline) void {
+        self.server.setReading(self.fd, true);
         self.timeout_kind = .none;
         self.phase = .{ .body_idle = self.body_idle_timeout_ms };
     }
 
     fn endRequestRead(self: *ConnectionReadDeadline) void {
+        self.server.setReading(self.fd, false);
         self.phase = .unlimited;
     }
 
