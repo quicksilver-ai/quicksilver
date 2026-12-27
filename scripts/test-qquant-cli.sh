@@ -147,8 +147,8 @@ print("PASS #1816 (corrupt GGUF): non-zero exit and error names file")
 # --- #1879: every check runs, so one run shows every failure ---
 failed = []
 
-def check(name: str, ok: bool, detail: object) -> None:
-    print(f"{'PASS' if ok else 'FAIL'} #1879 ({name})")
+def check(name: str, ok: bool, detail: object, issue: str = "#1879") -> None:
+    print(f"{'PASS' if ok else 'FAIL'} {issue} ({name})")
     if not ok:
         failed.append(f"{name}: {detail}")
 
@@ -183,6 +183,21 @@ for label, data, want in [
 rc, out = run("convert", "src.safetensors", "both.safetensors", "--format", "fp16", "--plan", "hint4l-rp")
 check("--format with --plan is refused", rc != 0 and "--format" in out and "--plan" in out, (rc, out))
 check("the refusal writes no file", not (tmp / "both.safetensors").exists(), "file exists")
+
+# --- #1895: convert does not write HINT formats, neither by --format nor through a plan that uses them ---
+for option, value, fmt in [
+    ("--format", "hint8_h256", "hint8_h256"),
+    ("--format", "hint4l_g16_h256", "hint4l_g16_h256"),
+    ("--format", "hint4m_g32_h256", "hint4m_g32_h256"),
+    ("--plan", "hint4l-rp", "hint8_h256"),
+    ("--plan", "hint8-uniform", "hint8_h256"),
+]:
+    for name in ["hint.safetensors"] + (["hint.gguf"] if option == "--format" else []):
+        rc, out = run("convert", "src.safetensors", name, option, value)
+        want = f"{fmt} is not supported by the converter yet"
+        check(f"{option} {value} to {name} is refused", rc != 0 and want in out, (rc, out), "#1895")
+        check(f"{option} {value} to {name} writes no file", not (tmp / name).exists(), "file exists", "#1895")
+        (tmp / name).unlink(missing_ok=True)
 
 assert not failed, "\n".join(failed)
 PY

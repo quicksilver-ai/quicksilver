@@ -195,7 +195,7 @@ typedef struct QsOpen {
     QsStr config_json;
     uint32_t context;
     uint32_t max_concurrent;
-    uint64_t memory_budget;
+    uint64_t memory_budget; /* bytes; 0 = no budget. An engine that needs more must refuse to open. */
     QsStr settings_json;
     QsStr options_json;
     const QsHost* host;
@@ -362,9 +362,9 @@ typedef struct QsStatus {
 
 typedef struct QsMemory {
     uint32_t size;
-    uint64_t active;
-    uint64_t cache;
-    uint64_t peak;
+    uint64_t active; /* bytes reserved until close */
+    uint64_t cache;  /* bytes that trim can free, while they are allocated */
+    uint64_t peak;   /* the most the model reserves; active + cache is below it after a trim */
 } QsMemory;
 
 typedef struct QsBill {

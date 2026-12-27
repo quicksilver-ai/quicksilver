@@ -44,8 +44,10 @@ pub fn build(b: *std.Build) void {
     const qsyaml_dep = b.dependency("qsyaml", .{ .target = target, .optimize = optimize });
     const qsenv_dep = b.dependency("qsenv", .{ .target = target, .optimize = optimize });
     const qslifecycle_dep = b.dependency("qslifecycle", .{ .target = target, .optimize = optimize });
+    const quickcache_dep = b.dependency("quickcache", .{ .target = target, .optimize = optimize });
     const qdev_dep = b.dependency("quickdevice", .{ .target = target, .optimize = optimize });
     const qpk_dep = b.dependency("quickpack", .{ .target = target, .optimize = optimize });
+    const quickplan_dep = b.dependency("quickplan", .{ .target = target, .optimize = optimize });
     const qterm_dep = b.dependency("quickterm", .{ .target = target, .optimize = optimize });
 
     const fsopen_mod = fsopen_dep.module("fsopen");
@@ -53,8 +55,10 @@ pub fn build(b: *std.Build) void {
     const qsyaml_mod = qsyaml_dep.module("qsyaml");
     const qsenv_mod = qsenv_dep.module("qsenv");
     const qslifecycle_mod = qslifecycle_dep.module("qslifecycle");
+    const quickcache_mod = quickcache_dep.module("quickcache");
     const qdev_mod = qdev_dep.module("quickdevice");
     const qpl_mod = qpk_dep.module("quickpack_lookup");
+    const quickplan_mod = quickplan_dep.module("quickplan");
     const qterm_mod = qterm_dep.module("quickterm");
 
     const builtin_recipes_mod = quickdevice_build.addBuiltinRecipesModule(b, "../../recipes", target, optimize);
@@ -69,6 +73,8 @@ pub fn build(b: *std.Build) void {
             .{ .name = "plugin_boundary", .module = plugin_boundary_mod },
             .{ .name = "qslifecycle", .module = qslifecycle_mod },
             .{ .name = "qsyaml", .module = qsyaml_mod },
+            .{ .name = "quickplan", .module = quickplan_mod },
+            .{ .name = "quickcache", .module = quickcache_mod },
         },
     });
     const qst_mod = b.createModule(.{
@@ -205,6 +211,8 @@ pub fn build(b: *std.Build) void {
             .{ .name = "plugin_boundary", .module = plugin_boundary_mod },
             .{ .name = "qslifecycle", .module = qslifecycle_mod },
             .{ .name = "qsyaml", .module = qsyaml_mod },
+            .{ .name = "quickplan", .module = quickplan_mod },
+            .{ .name = "quickcache", .module = quickcache_mod },
         },
     });
     const tsan_qst_mod = b.createModule(.{

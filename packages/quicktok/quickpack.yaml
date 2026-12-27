@@ -13,6 +13,7 @@ libs:
     repo: quicksilver-ai/quicksilver
     subdir: packages/quickformats
     version: "^0.1.0"
+    source_only: true
   mlx_serve_text:
     source: github
     repo: davidtai/mlx-serve

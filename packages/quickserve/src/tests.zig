@@ -1846,14 +1846,14 @@ test "tokenizer: encodeAlloc returns TokenizerOverflow cleanly without double-fr
     try std.testing.expectError(error.TokenizerOverflow, tok.encodeAlloc(gpa, oversized, qs.tokenizer.COMPLETIONS_ENCODE_OPTS));
 }
 
-test "stream_bridge: requestCancel causes Sink.event to return .stop" {
+test "stream_bridge: waitFinished gives the finish details" {
     var bridge = qs.stream_bridge.RequestBridge.init(std.testing.io, null);
-    bridge.requestCancel();
     const s = bridge.sink();
-    const toks = [_]u32{200};
-    var ev: qe.Event = .{ .kind = .tokens };
-    ev.setTokens(&toks);
-    try std.testing.expectEqual(qe.Action.stop, s.event(s.ctx, 1, &ev));
+    var fin: qe.Event = .{ .kind = .finished, .reason = .stop };
+    fin.finish_details = qe.encodeStrTrunc(qe.MAX_FINISH_DETAILS_BYTES, "repetition_loop");
+    _ = s.event(s.ctx, 1, &fin);
+    const term = bridge.waitFinished();
+    try std.testing.expectEqualStrings("repetition_loop", term.finishDetailsSlice().?);
 }
 
 // ── QS-2 Single-Owner Tokenizer Bridge Tests ─────────────────────────────────
@@ -6073,6 +6073,154 @@ test "http (#1618 point 2): unauthenticated GET /health with huge Content-Length
     }
 }
 
+test "http (#1913): stop() lets a running stream write its cancelled event and closes an idle connection at once" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    for ([_]struct { path: []const u8, body: []const u8 }{
+        .{ .path = "/v1/completions", .body = "{\"model\":\"stop-model\",\"prompt\":\"go\",\"stream\":true}" },
+        .{ .path = "/v1/chat/completions", .body = "{\"model\":\"stop-model\",\"messages\":[{\"role\":\"user\",\"content\":\"go\"}],\"stream\":true}" },
+    }) |c| {
+        errdefer std.debug.print("{s}\n", .{c.path});
+        var fake: FakeEngineState = .{
+            .gpa = gpa,
+            .io = io,
+            .initial_mode = .hold_until_cancel,
+            .context_window = 128,
+            .vocab_size = 512,
+            .caps = .{ .owns_tokenizer = true, .owns_template = true },
+        };
+        g_fake_state = &fake;
+        defer g_fake_state = null;
+        var host = try qs.EngineHost.open(gpa, &fake_engine_table, .{ .model_dir = "m", .served_model_name = "stop-model" }, 1700000000, null);
+        defer host.close();
+        var tok = makeMockTokenizerFor(&fake);
+        defer tok.deinit();
+        const chat_tpl = makeMockChatTemplate(&fake);
+        var log_buf: CaptureLogBuf = .{ .gpa = gpa };
+        defer log_buf.deinit();
+        var log_sink = log_buf.sink();
+
+        // The drain limit is far away, so only an idle connection that closes at once lets the server end in time.
+        var srv = try qs.HttpServer.bind(gpa, io, &host, &tok, .{
+            .host = "127.0.0.1",
+            .port = 0,
+            .chat_template = .{ .available = &chat_tpl },
+            .diag_sink = &log_sink,
+            .shutdown_drain_ms = 60_000,
+        });
+        const addr = std.Io.net.IpAddress{ .ip4 = .loopback(srv.boundPort()) };
+        const srv_thread = try std.Thread.spawn(.{}, qs.HttpServer.serve, .{&srv});
+        var joined = false;
+        defer {
+            srv.stop();
+            if (!joined) srv_thread.join();
+            srv.deinit();
+        }
+
+        const idle = try addr.connect(io, .{ .mode = .stream });
+        defer idle.close(io);
+        var idle_wbuf: [128]u8 = undefined;
+        var idle_w = idle.writer(io, &idle_wbuf);
+        try idle_w.interface.writeAll("GET /health HTTP/1.1\r\nHost: x\r\n\r\n");
+        try idle_w.interface.flush();
+        var idle_rbuf: [512]u8 = undefined;
+        var idle_r = idle.reader(io, &idle_rbuf);
+        try std.testing.expect(std.mem.indexOf(u8, try idle_r.interface.peekGreedy(12), "200 OK") != null);
+
+        const conn = try addr.connect(io, .{ .mode = .stream });
+        defer conn.close(io);
+        var wbuf: [1024]u8 = undefined;
+        var sw = conn.writer(io, &wbuf);
+        try sw.interface.print("POST {s} HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: {d}\r\n\r\n{s}", .{ c.path, c.body.len, c.body });
+        try sw.interface.flush();
+        var rbuf: [2048]u8 = undefined;
+        var sr = conn.reader(io, &rbuf);
+        var raw: std.ArrayList(u8) = .empty;
+        defer raw.deinit(gpa);
+        while (std.mem.indexOf(u8, raw.items, "Hello") == null) {
+            const chunk = try sr.interface.peekGreedy(1);
+            try raw.appendSlice(gpa, chunk);
+            sr.interface.toss(chunk.len);
+        }
+
+        const t0_ms = std.Io.Clock.awake.now(io).toMilliseconds();
+        srv.stop();
+        while (true) {
+            const chunk = sr.interface.peekGreedy(1) catch break;
+            try raw.appendSlice(gpa, chunk);
+            sr.interface.toss(chunk.len);
+        }
+        srv_thread.join();
+        joined = true;
+        try std.testing.expect(std.Io.Clock.awake.now(io).toMilliseconds() - t0_ms < 30_000);
+
+        try std.testing.expect(std.mem.endsWith(u8, raw.items, "0\r\n\r\n"));
+        const cancelled = std.mem.indexOf(u8, raw.items, "\"finish_reason\":\"cancelled\"") orelse return error.TestUnexpectedResult;
+        const done = std.mem.indexOf(u8, raw.items, "data: [DONE]\n\n") orelse return error.TestUnexpectedResult;
+        try std.testing.expect(cancelled < done);
+        try std.testing.expect(std.mem.indexOf(u8, log_buf.buf.items, "finish=cancelled") != null);
+        try fake.expectNoWaitTimeout();
+    }
+}
+
+test "http (#1913): a client that does not read holds up stop() only for the drain time" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var fake: FakeEngineState = .{ .gpa = gpa, .io = io, .initial_mode = .normal };
+    g_fake_state = &fake;
+    defer g_fake_state = null;
+    var host = try qs.EngineHost.open(gpa, &fake_engine_table, .{ .model_dir = "m", .served_model_name = "slow-model" }, 1700000000, null);
+    defer host.close();
+    var tok = makeMockTokenizerFor(&fake);
+    defer tok.deinit();
+    var srv = try qs.HttpServer.bind(gpa, io, &host, &tok, .{
+        .host = "127.0.0.1",
+        .port = 0,
+        .diag_sink = &g_quiet_sink,
+        .shutdown_drain_ms = 100,
+    });
+    const addr = std.Io.net.IpAddress{ .ip4 = .loopback(srv.boundPort()) };
+    const srv_thread = try std.Thread.spawn(.{}, qs.HttpServer.serve, .{&srv});
+    defer {
+        srv.stop();
+        srv_thread.join();
+        srv.deinit();
+    }
+    const conn = try addr.connect(io, .{ .mode = .stream });
+    defer conn.close(io);
+
+    // Send requests and never read. When the server takes no more bytes, it is blocked in the write of an answer.
+    const one = "GET /v1/models HTTP/1.1\r\nHost: x\r\n\r\n";
+    const fd = conn.socket.handle;
+    var sent: usize = 0;
+    while (true) {
+        var pfd = [_]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.OUT, .revents = 0 }};
+        if (try std.posix.poll(&pfd, 1_000) == 0) break;
+        const at = sent % one.len;
+        const rc = std.c.send(fd, one[at..].ptr, one.len - at, std.posix.MSG.DONTWAIT);
+        if (rc < 0) {
+            try std.testing.expectEqual(std.posix.E.AGAIN, std.posix.errno(rc));
+            continue;
+        }
+        sent += @intCast(rc);
+        try std.testing.expect(sent < 256 * 1024 * 1024);
+    }
+
+    srv.stop();
+    const deadline_ms = std.Io.Clock.awake.now(io).toMilliseconds() + 10_000;
+    while (true) {
+        srv.mu.lockUncancelable(io);
+        const left = srv.active_connections;
+        srv.mu.unlock(io);
+        if (left == 0) break;
+        // On failure the client closes first, which ends the blocked write.
+        if (std.Io.Clock.awake.now(io).toMilliseconds() >= deadline_ms) return error.TestUnexpectedResult;
+        io.sleep(std.Io.Duration.fromMilliseconds(5), .awake) catch {};
+    }
+}
+
 test "http (#1618 point 3): rapid bind/serve/stop cycles never race listener close with accept" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
@@ -6544,6 +6692,145 @@ const HttpDumpMockModel = struct {
         };
     }
 };
+
+/// `HttpDumpMockModel` on the real runtime, with a gate before each decode step. `cancel` lets the running step give its
+/// token to the sink before the runtime learns of the cancel. This is the moment in which a sink that answers a cancel
+/// with `.stop` makes the engine finish the request as stopped and keep its prefix.
+const CancelGateModel = struct {
+    var registered: std.atomic.Value(bool) = .init(false);
+    var armed: std.atomic.Value(bool) = .init(false);
+    var steps_allowed: std.atomic.Value(u32) = .init(0);
+    var steps_entered: std.atomic.Value(u32) = .init(0);
+    var freed: std.atomic.Value(u32) = .init(0);
+    var keep_len: std.atomic.Value(u32) = .init(0);
+
+    fn arm() void {
+        steps_allowed.store(0, .release);
+        steps_entered.store(0, .release);
+        freed.store(0, .release);
+        keep_len.store(std.math.maxInt(u32), .release);
+        armed.store(true, .release);
+    }
+
+    fn pause() void {
+        std.testing.io.sleep(std.Io.Duration.fromMilliseconds(1), .awake) catch {};
+    }
+
+    fn probe(model_dir: qe.Str, _: qe.Str, out_v: *qe.Verdict) callconv(.c) bool {
+        if (!std.mem.eql(u8, qe.items(u8, model_dir), "cancel-gate://model")) return false;
+        out_v.* = qe.Verdict.ok;
+        return true;
+    }
+
+    fn freeSlot(raw: *anyopaque, seq: u64, keep: u32, key: u64) callconv(.c) void {
+        keep_len.store(keep, .release);
+        _ = freed.fetchAdd(1, .acq_rel);
+        HttpDumpMockModel.freeSlot(raw, seq, keep, key);
+    }
+
+    fn decodeStep(raw: *anyopaque, seqs: qe.Span(u64), tokens: qe.Span(u32), out_logits: [*]f32, cap: usize, out_len: *usize) callconv(.c) qe.Verdict {
+        const n = steps_entered.fetchAdd(1, .acq_rel) + 1;
+        while (steps_allowed.load(.acquire) < n) pause();
+        return HttpDumpMockModel.decodeStep(raw, seqs, tokens, out_logits, cap, out_len);
+    }
+
+    fn cancel(e: *anyopaque, id: u64) callconv(.c) void {
+        const first = armed.swap(false, .acq_rel);
+        if (first) {
+            steps_allowed.store(1, .release);
+            while (steps_entered.load(.acquire) < 2 and freed.load(.acquire) == 0) pause();
+        }
+        qe.builtin_engine.cancel.?(e, id);
+        if (first) steps_allowed.store(std.math.maxInt(u32), .release);
+    }
+
+    fn vtable() qe.QsModelVtable {
+        var vt = HttpDumpMockModel.vtable();
+        vt.name = qe.QsModelVtable.encodeName("cancel-gate");
+        vt.probe = probe;
+        vt.free_slot = freeSlot;
+        vt.decode_step = decodeStep;
+        return vt;
+    }
+};
+
+test "http: a cancel reaches the engine as a cancel, so it does not keep the prefix of the request" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    if (!CancelGateModel.registered.swap(true, .acq_rel)) {
+        const vt = CancelGateModel.vtable();
+        try std.testing.expectEqual(qe.QS_ENGINE_OK, qe.qs_engine_register_model(&vt));
+    }
+    var table = qe.builtin_engine;
+    table.cancel = CancelGateModel.cancel;
+    var host = try qs.EngineHost.open(gpa, &table, .{ .model_dir = "cancel-gate://model", .served_model_name = "gate-model" }, 1700000000, null);
+    defer host.close();
+    const Tok = struct {
+        fn enc(_: ?*anyopaque, a: Allocator, text: []const u8, _: qs.EncodeOptions) qs.TokenizerError![]u32 {
+            const out = try a.alloc(u32, text.len);
+            @memset(out, 2);
+            return out;
+        }
+        fn bytes(_: ?*anyopaque, _: u32) ?[]const u8 {
+            return "b";
+        }
+    };
+    var tok = qs.Tokenizer.initMock(.{ .encode_fn = Tok.enc, .token_bytes_fn = Tok.bytes });
+    defer tok.deinit();
+
+    // 1. The server cancels after the first token.
+    {
+        CancelGateModel.arm();
+        var gen = switch (qs.openai.ActiveGeneration.start(io, gpa, &host, null, &.{ 2, 5, 3 }, 40, .{ .defaults = .{ .temperature = 0 } }, 0, .{ .sink = &g_quiet_sink })) {
+            .ok => |g| g,
+            .err => return error.TestUnexpectedResult,
+        };
+        defer gen.deinit();
+        try std.testing.expect(gen.bridge.next() == .token);
+        const term = gen.cancelAndDrain();
+        try std.testing.expectEqual(qe.Reason.cancelled, term.reason);
+        try std.testing.expectEqual(@as(u32, 0), CancelGateModel.keep_len.load(.acquire));
+    }
+
+    // 2. The client leaves after the first token.
+    {
+        CancelGateModel.arm();
+        var log_buf: CaptureLogBuf = .{ .gpa = gpa };
+        defer log_buf.deinit();
+        var log_sink = log_buf.sink();
+        var srv = try qs.HttpServer.bind(gpa, io, &host, &tok, .{ .host = "127.0.0.1", .port = 0, .diag_sink = &log_sink });
+        const srv_thread = try std.Thread.spawn(.{}, qs.HttpServer.serve, .{&srv});
+        defer {
+            srv.stop();
+            srv_thread.join();
+            srv.deinit();
+        }
+        {
+            const addr = std.Io.net.IpAddress{ .ip4 = .loopback(srv.boundPort()) };
+            const client = try addr.connect(io, .{ .mode = .stream });
+            defer client.close(io);
+            const body = "{\"model\":\"gate-model\",\"prompt\":[2,5,3],\"max_tokens\":40,\"temperature\":0,\"stream\":true}";
+            var wbuf: [512]u8 = undefined;
+            var sw = client.writer(io, &wbuf);
+            try sw.interface.print("POST /v1/completions HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: {d}\r\n\r\n{s}", .{ body.len, body });
+            try sw.interface.flush();
+            var rbuf: [1024]u8 = undefined;
+            var sr = client.reader(io, &rbuf);
+            var seen: std.ArrayList(u8) = .empty;
+            defer seen.deinit(gpa);
+            while (std.mem.indexOf(u8, seen.items, "\"text\":\"b\"") == null) {
+                const chunk = try sr.interface.peekGreedy(1);
+                try seen.appendSlice(gpa, chunk);
+                sr.interface.toss(chunk.len);
+            }
+        }
+        srv.waitConnectionsDrained();
+        try std.testing.expect(!CancelGateModel.armed.load(.acquire));
+        try std.testing.expectEqual(@as(u32, 1), CancelGateModel.freed.load(.acquire));
+        try std.testing.expectEqual(@as(u32, 0), CancelGateModel.keep_len.load(.acquire));
+        try std.testing.expect(std.mem.indexOf(u8, log_buf.buf.items, "finish=disconnected") != null);
+    }
+}
 
 var http_dump_model_registered: std.atomic.Value(bool) = .init(false);
 

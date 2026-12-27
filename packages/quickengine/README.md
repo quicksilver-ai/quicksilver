@@ -14,13 +14,14 @@ A process runs one model at a time. While one is open, the next open is refused.
 
 ## Install with qpk
 
-This package needs [fsopen](../fsopen/README.md), [qslifecycle](../qslifecycle/README.md), [qsgate](../qsgate/README.md) and [qsyaml](../qsyaml/README.md). Add them first. Run this in a [`qpk` project](../quickpack/README.md#example):
+This package needs [fsopen](../fsopen/README.md), [qslifecycle](../qslifecycle/README.md), [qsgate](../qsgate/README.md), [qsyaml](../qsyaml/README.md) and [quickplan](../quickplan/README.md). Add them first. Run this in a [`qpk` project](../quickpack/README.md#example):
 
 ```sh
 qpk add --kind lib github:quicksilver-ai/quicksilver//packages/fsopen
 qpk add --kind lib github:quicksilver-ai/quicksilver//packages/qslifecycle
 qpk add --kind lib github:quicksilver-ai/quicksilver//packages/qsgate
 qpk add --kind lib github:quicksilver-ai/quicksilver//packages/qsyaml
+qpk add --kind lib github:quicksilver-ai/quicksilver//packages/quickplan
 qpk add --kind lib github:quicksilver-ai/quicksilver//packages/quickengine
 ```
 
@@ -313,6 +314,7 @@ If your engine uses a kind that an older `qsrv` does not know, that `qsrv` print
 | `no registered model backend claimed this model` | Every `probe` returned false without a reason. | Check the model folder, or correct `probe`. |
 | `model reported vocab_size == 0` | `open` did not fill `QsModelInfo.vocab_size`. | Set it in `open`. |
 | `model load_bytes (…) exceeds memory_budget (…)` | The model needs more memory than the server allows. | Raise `--memory-budget-mb`, or use a smaller model. |
+| `model memory after open (…) exceeds memory_budget (…)` | `memory_stats` reports more memory than the budget (`active` and `cache` together), although `load_bytes` was below it. | Correct `load_bytes`. [quickplan](../quickplan/README.md) gives both numbers from one plan. |
 | `the engine's queue is full` | Too many requests wait: four per slot, but at least 16. | Send the request again later. |
 | `invalid prefill logits`, `invalid decode logits` | The function returned `ok` but did not report the expected number of scores. | Write one score per token for each request, and store the count. |
 | `legacy qs_engine_v1 ABI is removed; …` | The library was built with an older version of quickengine. | Change your functions to the present `QsModelVtable`, and build again. |
@@ -328,4 +330,4 @@ If your engine uses a kind that an older `qsrv` does not know, that `qsrv` print
 
 Run `zig build quickengine-test -Dprecompile-metal=false` in the repository root.
 
-quickengine needs [qslifecycle](../qslifecycle/README.md) and [fsopen](../fsopen/README.md). [quickserve](../quickserve/README.md) uses it.
+quickengine needs [qslifecycle](../qslifecycle/README.md), [fsopen](../fsopen/README.md), [qsyaml](../qsyaml/README.md) and [quickplan](../quickplan/README.md). [quickserve](../quickserve/README.md) uses it.

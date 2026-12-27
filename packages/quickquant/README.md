@@ -88,7 +88,9 @@ Options of `convert`. Use `--format` or `--plan`, not both:
 | Output | `--format` | `--plan` | Without an option |
 | --- | --- | --- | --- |
 | `.gguf` | `fp32`, `fp16`, `bf16` or a `gguf_…` format | Not possible | `gguf_q4_k` |
-| `.safetensors` | Any format | Any plan | `bf16` |
+| `.safetensors` | Any format except HINT | Any plan without HINT formats | `bf16` |
+
+`convert` does not write the HINT formats `hint8_h256`, `hint4l_g16_h256` and `hint4m_g32_h256` yet. It also refuses the plans `hint4l-rp` and `hint8-uniform`, which use them.
 
 ## Main functions
 
