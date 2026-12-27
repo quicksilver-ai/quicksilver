@@ -4794,7 +4794,6 @@ pub fn installDepWithOptions(
             resolved_adapter = try allocator.dupe(u8, la);
         }
     } else if (release_closure_subdir != null and overlay_ptr == null) {
-        // An explicit consumer overlay replaces the package's own manifest, as for any other source.
         adapted_opt = adapter.synthesizeFromMonorepoClosure(
             allocator,
             io,
@@ -4811,6 +4810,9 @@ pub fn installDepWithOptions(
         wrote_adapter_files = true;
         resolved_adapter = try allocator.dupe(u8, adapted.kind.asString());
     } else {
+        if (release_closure_subdir) |sub| {
+            std.debug.print("qpk: {s}: using your adapter: setting instead of the package's own {s}/quickpack.yaml\n", .{ dep.name, sub });
+        }
         adapted_opt = adapter.detectAndSynthesize(
             allocator,
             io,

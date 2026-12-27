@@ -2899,6 +2899,13 @@ def main():
         run_cmd([qpk, "lock", "--from-source", "--endpoint", "cpu"], cwd=c_pr, env=t20_env)
         run_cmd([qpk, "install", "--frozen", "--endpoint", "cpu"], cwd=c_pr, env=t20_env)
         assert open(os.path.join(c_pr, ".quickpack/libs/pkg-layout-pr/origin.txt")).read().strip() == "real-package-root"
+        # `package.kind` and `package.header` were never part of the lock fingerprint. If they were,
+        # every lock written by an earlier qpk for a project that sets them would be refused.
+        with open(os.path.join(c_pr, "quickpack.yaml")) as f:
+            c_pr_yaml = f.read()
+        with open(os.path.join(c_pr, "quickpack.yaml"), "w") as f:
+            f.write(c_pr_yaml.replace("  version: 0.1.0\n", "  version: 0.1.0\n  kind: lib\n  header: include/c.h\n", 1))
+        run_cmd([qpk, "install", "--frozen", "--endpoint", "cpu"], cwd=c_pr, env=t20_env)
 
         # 20b: closure refuses missing subdir and mismatched subdir with exact guidance.
         c_cl_nosub = os.path.join(work, "consumer-t20-cl-nosub")
@@ -2943,6 +2950,45 @@ def main():
         run_cmd([qpk, "install", "--offline", "--endpoint", "cpu"], cwd=c_cl_ok, env=t20_env)
         assert os.path.isfile(os.path.join(c_cl_ok, ".quickpack/libs/my-cl-alias/packages/pkg-layout-helper/helper.txt"))
 
+        # A closure's build command runs in the package folder and can read a sibling.
+        pdir_clb = os.path.join(repo_dir, "packages/pkg-layout-build")
+        os.makedirs(pdir_clb)
+        with open(os.path.join(pdir_clb, "answer.c"), "w") as f:
+            f.write("int cl_answer(void) { return 42; }\n")
+        clb_build = "cp ../pkg-layout-helper/helper.txt marker.txt && mkdir -p out && cc -shared -fPIC answer.c -o out/libclanswer"
+        with open(os.path.join(pdir_clb, "quickpack.yaml"), "w") as f:
+            f.write(
+                "package:\n  name: pkg-layout-build\n  version: 0.1.0\n  kind: lib\n  license: Apache-2.0\n"
+                "entrypoints:\n  default:\n    library: out/libclanswer{ext}\n    symbol: cl_answer\n"
+                f"    build:\n      macos: {clb_build}.dylib\n      linux: {clb_build}.so\n"
+            )
+        run_cmd(["git", "add", "-A"], cwd=repo_dir)
+        run_cmd(["git", "commit", "-m", "add pkg-layout-build"], cwd=repo_dir)
+        run_cmd(["git", "push", "origin", "main"], cwd=repo_dir)
+        clb_tar = os.path.join(work, "pkg-layout-build-0.1.0-source.tar.gz")
+        run_cmd(["tar", "-C", repo_dir, "-czf", clb_tar, "LICENSE", "packages/pkg-layout-build", "packages/pkg-layout-helper"])
+        run_cmd(
+            [
+                qpk, "publish", "--apply", "--yes", "--package", "pkg-layout-build",
+                "--source-archive", clb_tar, "--sign-key", ssh_sign_priv,
+            ],
+            cwd=repo_dir,
+            env=base_env,
+        )
+        c_clb = os.path.join(work, "consumer-t20-cl-build")
+        os.makedirs(c_clb)
+        with open(os.path.join(c_clb, "quickpack.yaml"), "w") as f:
+            f.write(
+                "package:\n  name: c-t20-build\n  version: 0.1.0\n  license: Apache-2.0\n"
+                "libs:\n  pkg-layout-build:\n    source: github\n    repo: demo/monorepo\n"
+                "    subdir: packages/pkg-layout-build\n    version: \"^0.1.0\"\n"
+            )
+        for step in (["lock", "--from-source"], ["approve", "pkg-layout-build"], ["install"], ["install", "--frozen"]):
+            run_cmd([qpk, *step, "--endpoint", "cpu"], cwd=c_clb, env=t20_env)
+        clb_slot = os.path.join(c_clb, ".quickpack/libs/pkg-layout-build/packages/pkg-layout-build")
+        assert open(os.path.join(clb_slot, "marker.txt")).read() == "sibling-helper-ok\n"
+        assert os.path.isfile(os.path.join(clb_slot, "out/libclanswer" + (".dylib" if host_os == "macos" else ".so")))
+
         # An explicit consumer `adapter:` still wins over the closure's own manifest.
         c_cl_ov = os.path.join(work, "consumer-t20-cl-overlay")
         os.makedirs(c_cl_ov, exist_ok=True)
@@ -2953,7 +2999,8 @@ def main():
                 "    subdir: packages/pkg-layout-cl\n    version: \"^0.1.0\"\n"
                 "    adapter:\n      language: c-from-consumer\n"
             )
-        run_cmd([qpk, "lock", "--from-source", "--endpoint", "cpu"], cwd=c_cl_ov, env=t20_env)
+        r_ov = run_cmd([qpk, "lock", "--from-source", "--endpoint", "cpu"], cwd=c_cl_ov, env=t20_env)
+        assert "using your adapter: setting instead of the package's own packages/pkg-layout-cl/quickpack.yaml" in r_ov.stderr, r_ov.stderr
         assert "adapter: overlay" in open(os.path.join(c_cl_ov, "quickpack.lock")).read()
         run_cmd([qpk, "install", "--frozen", "--endpoint", "cpu"], cwd=c_cl_ov, env=t20_env)
         assert "c-from-consumer" in open(os.path.join(c_cl_ov, ".quickpack/libs/pkg-layout-cl/.quickpack-adapted.yaml")).read()

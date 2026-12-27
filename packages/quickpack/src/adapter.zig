@@ -1358,6 +1358,27 @@ fn wrapBuildSpecForSubdirAlloc(a: Allocator, subdir: []const u8, bs: *const mani
     };
 }
 
+/// `Manifest.serialize` plus `package.kind` and `package.header`. `serialize` itself must not write
+/// them: the lock fingerprint hashes its output, so every existing lock would drift.
+fn serializeWithKindAndHeaderAlloc(a: Allocator, m: *const manifest.Manifest) ![]u8 {
+    const base = try m.serialize(a);
+    defer a.free(base);
+    const head = "schema: 1\npackage:\n";
+    if (!std.mem.startsWith(u8, base, head)) return error.InvalidAdapter;
+    var aw: std.Io.Writer.Allocating = .init(a);
+    errdefer aw.deinit();
+    const w = &aw.writer;
+    try w.writeAll(head);
+    if (m.package_kind) |pk| try w.print("  kind: {s}\n", .{@tagName(pk)});
+    if (m.package_header) |ph| {
+        try w.writeAll("  header: ");
+        try qsyaml.writeScalar(w, ph);
+        try w.writeByte('\n');
+    }
+    try w.writeAll(base[head.len..]);
+    return aw.toOwnedSlice();
+}
+
 /// Single owner for synthesizing a root `.quickpack-adapted.yaml` from a monorepo closure's
 /// `<source_subdir>/quickpack.yaml` so scan, `prepared_sha256`, `qpk approve`, `store/src/`,
 /// `--rebuild`, `--offline`, `bin:`, and transitive deps operate on the verified closure (#1807).
@@ -1432,7 +1453,15 @@ pub fn synthesizeFromMonorepoClosure(
         sub_m.build_script = wrapped;
     }
 
-    const yaml_out = try sub_m.serialize(allocator);
+    if (sub_m.security_policy) |*sp| {
+        for (sp.waive.items) |*wv| {
+            const prefixed = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ norm_sub, wv.path });
+            allocator.free(wv.path);
+            wv.path = prefixed;
+        }
+    }
+
+    const yaml_out = try serializeWithKindAndHeaderAlloc(allocator, &sub_m);
     errdefer allocator.free(yaml_out);
 
     return .{
@@ -1637,6 +1666,11 @@ test "error-path: synthesizeFromMonorepoClosure" {
         \\    build:
         \\      macos: [zig, build, "-Dname=it's"]
         \\      linux: make lib
+        \\security:
+        \\  waive:
+        \\    - path: tools/setup.sh
+        \\      sha256: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+        \\      reason: reviewed
         \\
         ,
     });
@@ -1650,6 +1684,13 @@ test "error-path: synthesizeFromMonorepoClosure" {
     try std.testing.expectEqualStrings("packages/subpkg/include/subpkg.h", synth.manifest.?.package_header.?);
     try std.testing.expectEqualStrings("packages/subpkg/zig-out/bin/subtool", synth.manifest.?.bin.get("subtool").?);
     try std.testing.expect(std.mem.indexOf(u8, synth.synthesized_yaml.?, "cd 'packages/subpkg' && zig build -Doptimize=ReleaseFast") != null);
+
+    // What a later install reads back from `.quickpack-adapted.yaml`.
+    var reread = try manifest.Manifest.parseFromYaml(gpa, synth.synthesized_yaml.?);
+    defer reread.deinit();
+    try std.testing.expectEqual(manifest.DepKind.lib, reread.package_kind.?);
+    try std.testing.expectEqualStrings("packages/subpkg/include/subpkg.h", reread.package_header.?);
+    try std.testing.expect(reread.security_policy.?.hasWaiverForPath("packages/subpkg/tools/setup.sh"));
 
     const ep = synth.manifest.?.entrypoints.get("default").?;
     try std.testing.expectEqualStrings("packages/subpkg/zig-out/lib/libsubpkg{ext}", ep.library);

@@ -1885,16 +1885,6 @@ pub const Manifest = struct {
             try qsyaml.writeScalar(w, l);
             try w.writeByte('\n');
         }
-        if (self.package_kind) |pk| {
-            try w.writeAll("  kind: ");
-            try w.writeAll(@tagName(pk));
-            try w.writeByte('\n');
-        }
-        if (self.package_header) |ph| {
-            try w.writeAll("  header: ");
-            try qsyaml.writeScalar(w, ph);
-            try w.writeByte('\n');
-        }
 
         if (self.license_policy) |*lp| {
             try lp.serializeInto(w, allocator);
