@@ -341,6 +341,39 @@ test "quickbatch.scheduler: a cached prompt still runs its last token" {
     }
 }
 
+test "quickbatch.scheduler: running the last page of a cached prompt again loses no page" {
+    var sched = try qb.Scheduler.init(std.testing.allocator, .{
+        .max_batch_size = 2,
+        .total_kv_pages = 16,
+        .page_size = 4,
+        .bytes_per_page = 1024,
+        .max_prefill_chunk_tokens = 64,
+        .interleave_prefill_chunk_tokens = 64,
+        .state_kinds = .attention_only,
+    });
+    defer sched.deinit();
+
+    const prompt = [_]i32{ 1, 2, 3, 4, 5, 6, 7, 8 };
+    for (1..4) |id| {
+        try sched.submit(.{ .request_id = id, .prompt_tokens = &prompt, .max_new_tokens = 1 });
+        const prefill = try sched.planNextStep();
+        const item = prefill.items[0];
+        try std.testing.expectEqual(@as(u32, if (id == 1) 0 else 4), item.token_offset);
+        try sched.commitPrefill(item.slot_handle, item.token_count, 0);
+        const decode = try sched.planNextStep();
+        try std.testing.expect(try sched.commitDecode(decode.items[0].slot_handle, &.{99}, true, 0));
+
+        // The cache holds the 2 prompt pages once, and every other page is free.
+        const st = sched.stats();
+        try std.testing.expectEqual(@as(u32, 2), st.cached_pages);
+        try std.testing.expectEqual(@as(u32, 14), st.free_pages);
+        try std.testing.expectEqual(@as(u64, 0), st.live_reserved_bytes);
+    }
+
+    _ = try sched.evictFromCache(std.math.maxInt(u64));
+    try std.testing.expectEqual(@as(u32, 16), sched.stats().free_pages);
+}
+
 test "quickbatch.scheduler: chunked prefill + decode interleaving (count & wall-time decode share)" {
     var sched = try qb.Scheduler.init(std.testing.allocator, .{
         .max_batch_size = 8,
