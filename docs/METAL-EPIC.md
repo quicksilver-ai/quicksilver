@@ -1,6 +1,6 @@
 # Quicksilver Metal epic
 
-**Status:** epic page (outcome, gates and status) for quicksilver-ai/quicksilver main. "We" is the Quicksilver maintainers. We checked the whole page against 562671dd on 2026-12-22, and the MLX-C gate section and the inference extensions check against f721f4ed on 2026-12-22. We checked reporting rule 11 against issue #1389 on 2026-12-23, and the SDPA window sentence against c5073288 on 2026-12-23. We checked the parity job name against 45e44b56, and the CI lane paragraph against #1516 (139d0e54), on 2026-12-24. We checked the `pr-fast-gate` and required-check sentences against merge batch 5 (fc2ebcc05) on 2026-12-24. Active ([scope](EPIC.md#scope)).
+**Status:** epic page (outcome, gates and status) for quicksilver-ai/quicksilver main. "We" is the Quicksilver maintainers. We checked the whole page against 562671dd on 2026-12-22, and the MLX-C gate section and the inference extensions check against f721f4ed on 2026-12-22. We checked reporting rule 7 against issue #1389 on 2026-12-23, and the SDPA window sentence against c5073288 on 2026-12-23. We checked the parity job name against 45e44b56, and the CI lane paragraph against #1516 (139d0e54), on 2026-12-24. We checked the `pr-fast-gate` and required-check sentences against merge batch 5 (fc2ebcc05) on 2026-12-24. Active ([scope](EPIC.md#scope)).
 
 [Roadmap](EPIC.md) · [Execution design proposal](METAL-DESIGN.md) · [Design history](DESIGN.md) · [Migration history](METAL-MIGRATION-HISTORY.md)
 
@@ -82,15 +82,10 @@ This section is the one list of reporting rules for Metal performance work. Othe
 2. Run timing on a dedicated Apple Silicon GPU host, not on a shared development laptop.
 3. Pin and record the host, OS, toolchain and runtime commit.
 4. Pin and record the model and tokenizer digests, quantization, precision and recipe.
-5. Pin and record the corpus, context length, prompt and output lengths, concurrency, seed, warmups and repetitions.
-6. Save raw client timestamps, errors and output hashes for the matched control and trial.
-7. Report B=16 client wall throughput: generated tokens divided by the time from the first request to the last completion.
-8. Report readiness, cold start, TTFT (time to first token), p50/p95/p99 inter-token latency, peak bytes and replay misses. Keep GPU timing in separate columns from client timing.
-9. Report B=1 short context, B=1 at 16K context and the B=64 sweep in separate tables.
-10. Label pending results as pending.
-11. Guard microbenchmarks and synthetic harnesses against GPU power-state and cache artifacts. On M5 Ultra ([issue #1389](https://github.com/quicksilver-ai/quicksilver/issues/1389)):
-    - Warm up for at least 50 ms before the first timed sample. Never time a kernel right after an idle pause. A pause of 60 ms or longer drops the GPU to an idle state. In that state, an ALU probe (a compute-only probe with no memory traffic) ran 2.56× slower.
-    - Run candidate and baseline next to each other in ABBA order (A, B, B, A: a forward pass, then a reverse pass).
+5. Take speed numbers only from the maintainers' shared test harness: its standard cell for a decision, its sweep for other context lengths, its microbenchmark for single kernels. The harness sets the prompts, run order, warm-up, cooling, repetitions and reported numbers. Do not write another method or timing loop here. [`qsrv bench`](../packages/quickserve/README.md#commands) is the port of the standard cell for one model.
+6. Label pending results as pending.
+7. Know the GPU power-state and cache effects when you add a kernel to the microbenchmark or read its results. On M5 Ultra ([issue #1389](https://github.com/quicksilver-ai/quicksilver/issues/1389)):
+    - A pause of 60 ms or longer drops the GPU to an idle state. In that state, an ALU probe (a compute-only probe with no memory traffic) ran 2.56× slower.
     - Never interleave synthetic ALU probes inside a timed bandwidth loop, as they can raise the GPU clock. Light memory streams over a wide grid, such as a BF16 GEMV (matrix-vector multiply), can stay at about 340 GB/s while heavier kernels reach about 1,030 GB/s.
     - Stay outside the system-level cache (SLC) cliff. The cliff starts between 64 and 96 MiB for a single read stream; issue #1389 also gives the curve for three buffers. Keep the bytes a test reads and writes at 64 MiB or less for an SLC test, and above 256 MiB for a main-memory (DRAM) test.
     - Before claiming a win in a synthetic loop, verify that the baseline reproduces the real model's measured speed and kernel shapes.
