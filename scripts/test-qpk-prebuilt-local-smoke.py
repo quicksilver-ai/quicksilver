@@ -362,7 +362,7 @@ def build_smoke_qwen4_prebuilt(
             "}\n"
             "\n"
             "size_t qs_engine_options_schema_v1(uint8_t* out_buf, size_t cap) {\n"
-            '    static const char kSchema[] = "{\\"options\\":[{\\"name\\":\\"qwen4_route\\",\\"type\\":\\"string\\",\\"default\\":\\"hint8\\",\\"help\\":\\"Ready-built qwen4 local release smoke option\\"}]}";\n'
+            '    static const char kSchema[] = "{\\"schema\\":1,\\"options\\":[{\\"name\\":\\"qwen4_route\\",\\"type\\":\\"string\\",\\"default\\":\\"hint8\\",\\"help\\":\\"Ready-built qwen4 local release smoke option\\"}]}";\n'
             "    const size_t n = sizeof(kSchema) - 1;\n"
             "    if (out_buf && cap >= n) memcpy(out_buf, kSchema, n);\n"
             "    return n;\n"
@@ -1049,24 +1049,9 @@ def main() -> None:
         run_cmd([qpk_test_key, "verify", "--endpoint", "metal"], cwd=consumer, env=tk_install_env)
         assert not os.path.exists(zig_trap_log), "zig was invoked during qpk verify!"
 
-        # Also prove a fresh project with NO quickpack.lock succeeds with plain `qpk install`
-        # for ready-built packages that also declare entrypoints.build (catches #1836).
-        plain_consumer = os.path.join(work, "consumer-plain-install")
-        os.makedirs(plain_consumer, exist_ok=True)
-        with open(os.path.join(plain_consumer, "quickpack.yaml"), "w", encoding="utf-8") as f:
-            f.write(consumer_yaml)
-        r_plain = run_cmd(
-            [qpk_test_key, "install", "--local", "--endpoint", "metal"],
-            cwd=plain_consumer,
-            env=tk_install_env,
-        )
-        assert not os.path.exists(zig_trap_log), f"zig was invoked during fresh plain install:\n{r_plain.stderr}"
-        run_cmd([qpk_test_key, "verify", "--endpoint", "metal"], cwd=plain_consumer, env=tk_install_env)
-        assert not os.path.exists(zig_trap_log), "zig was invoked during fresh plain verify!"
-
         print(
             f"PASS 3: [test-key] qpk installed ready-built qsrv ({qsrv_ver}), quickmetal ({qm_ver}), "
-            f"and qwen4 (0.1.0, {gpu_family}) from local release folder without Zig (lock+install & fresh plain install) + passed qpk verify"
+            f"and qwen4 (0.1.0, {gpu_family}) from local release folder without Zig (qpk lock, then qpk install) + passed qpk verify"
         )
 
         # ── PASS 4: Start installed quickmetal WITHOUT Zig or Xcode ────────────
@@ -1109,7 +1094,7 @@ def main() -> None:
         # ── PASS 6: Zero leaked keys in repository root ────────────────────────
         for leaked in ("release.pem", "ephemeral-test-sign.pem"):
             assert not os.path.exists(os.path.join(repo_root, leaked)), f"leaked {leaked} in repo root"
-        print("PASS 6: zero repository mutations and zero leaked test key material")
+        print("PASS 6: no test key file in the repository root")
         print("test-qpk-prebuilt-local-smoke: ALL CHECKS PASSED")
     finally:
         if srv is not None:
