@@ -1139,6 +1139,14 @@ test "binary_inspect: inspectBinaryFile accepts clean Mach-O dylib/exec and reje
     defer a.free(bad_id);
     try std.testing.expectError(error.DisallowedDynamicLibPath, TestBuilders.writeAndInspect(a, dir_fd, "badid.dylib", bad_id, dylib_pol));
 
+    // LC_RPATH rule; scripts/package-lib.sh applies the same one before packing.
+    for ([_][]const u8{ "@loader_path", "@loader_path/lib", "@executable_path/lib" }) |ok| {
+        try std.testing.expect(isAllowedMachoRpath(ok));
+    }
+    for ([_][]const u8{ "@loader_path/../lib", "@executable_path/..", "/opt/homebrew/lib" }) |bad| {
+        try std.testing.expect(!isAllowedMachoRpath(bad));
+    }
+
     // Forbidden absolute LC_RPATH
     const bad_rpath = try TestBuilders.buildSyntheticMachoAlloc(
         a,

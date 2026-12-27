@@ -455,10 +455,10 @@ else
   fail "Q8 LC_RPATH refusal" "rc=$rc out=$out"
 fi
 
-# Q8b: @loader_path/../lib in LC_RPATH is accepted (matches binary_inspect.zig isAllowedMachoRpath).
-MOCK_OK_RPATH="$TMP/mock-ok-rpath"
-mkdir -p "$MOCK_OK_RPATH"
-cat > "$MOCK_OK_RPATH/otool" <<'SH'
+# Q8b: `..` in LC_RPATH is refused, as in binary_inspect.zig isAllowedMachoRpath.
+MOCK_DOTDOT_RPATH="$TMP/mock-dotdot-rpath"
+mkdir -p "$MOCK_DOTDOT_RPATH"
+cat > "$MOCK_DOTDOT_RPATH/otool" <<'SH'
 #!/bin/sh
 if [ "$1" = "-l" ]; then
   cat <<'EOF'
@@ -477,15 +477,16 @@ EOF
 fi
 exec /usr/bin/otool "$@"
 SH
-chmod 755 "$MOCK_OK_RPATH/otool"
+chmod 755 "$MOCK_DOTDOT_RPATH/otool"
 OUT_Q8B="$TMP/out-q8b"
 rc=0
-out="$(PATH="$MOCK_OK_RPATH:$PATH" ZIG="$FAKE_ZIG" FAKE_ZIG_DYLIB="$FIXTURES/libquickmetal_ok.dylib" \
+out="$(PATH="$MOCK_DOTDOT_RPATH:$PATH" ZIG="$FAKE_ZIG" FAKE_ZIG_DYLIB="$FIXTURES/libquickmetal_ok.dylib" \
   bash "$SANDBOX/scripts/package-quickmetal.sh" --out-dir "$OUT_Q8B" darwin-arm64-metal 2>&1)" || rc=$?
-if [ "$rc" -eq 0 ] && [ -f "$OUT_Q8B/quickmetal-${VERSION}-darwin-arm64-metal.tar.gz" ]; then
-  pass "Q8b @loader_path/../lib LC_RPATH accepted (matches binary_inspect.zig)"
+if [ "$rc" -ne 0 ] && [ ! -e "$OUT_Q8B/quickmetal-${VERSION}-darwin-arm64-metal.tar.gz" ] \
+   && grep -Fq "forbidden LC_RPATH entry: @loader_path/../lib" <<< "$out"; then
+  pass "Q8b LC_RPATH entry with '..' refused"
 else
-  fail "Q8b @loader_path/../lib acceptance" "rc=$rc out=$out"
+  fail "Q8b LC_RPATH '..' refusal" "rc=$rc out=$out"
 fi
 
 # Q9: persistent bad LC_ID_DYLIB fails closed.
