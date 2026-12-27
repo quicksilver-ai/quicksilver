@@ -7240,15 +7240,14 @@ test "http (#1876): zero-length bodyless requests and Expect headers keep connec
         try std.testing.expect(std.mem.indexOf(u8, raw, "HTTP/1.1 417 Expectation Failed") != null);
     }
 
-    // 3. POST with Content-Length: 0 still rejects cleanly with 400 (invalid JSON), never panics.
-    {
-        const raw = try Exchange.runRaw(
-            gpa,
-            io,
-            port,
-            "POST /v1/completions HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-        );
-        defer gpa.free(raw);
-        try std.testing.expect(std.mem.indexOf(u8, raw, "HTTP/1.1 400 Bad Request") != null);
+    // 3. POST without a body, with or without Content-Length: 0, answers 400 (invalid JSON).
+    for ([_][]const u8{ "Content-Length: 0\r\n", "" }) |header| {
+        for ([_][]const u8{ "/v1/completions", "/tokenize" }) |path| {
+            const wire = try std.fmt.allocPrint(gpa, "POST {s} HTTP/1.1\r\nHost: x\r\n{s}Connection: close\r\n\r\n", .{ path, header });
+            defer gpa.free(wire);
+            const raw = try Exchange.runRaw(gpa, io, port, wire);
+            defer gpa.free(raw);
+            try std.testing.expect(std.mem.indexOf(u8, raw, "HTTP/1.1 400 Bad Request") != null);
+        }
     }
 }
