@@ -6838,29 +6838,6 @@ pub fn build(b: *std.Build) void {
             }
             break :blk_rr null;
         };
-        const zig_std_dir_real_opt: ?[]const u8 = blk_std: {
-            const real_zig = std.Io.Dir.cwd().realPathFileAlloc(b.graph.io, b.graph.zig_exe, b.allocator) catch |err| {
-                if (scope_fail_msg == null) {
-                    scope_fail_msg = b.fmt("public-api-enc-audit: cannot resolve zig executable '{s}': {s}", .{ b.graph.zig_exe, @errorName(err) });
-                }
-                break :blk_std null;
-            };
-            const zig_dir = std.fs.path.dirname(real_zig) orelse {
-                if (scope_fail_msg == null) {
-                    scope_fail_msg = b.fmt("public-api-enc-audit: zig executable '{s}' has no parent dir", .{real_zig});
-                }
-                break :blk_std null;
-            };
-            const cand = std.fs.path.join(b.allocator, &.{ zig_dir, "lib", "std" }) catch @panic("OOM");
-            var opened = std.Io.Dir.openDirAbsolute(b.graph.io, cand, .{}) catch |err| {
-                if (scope_fail_msg == null) {
-                    scope_fail_msg = b.fmt("public-api-enc-audit: cannot open pinned Zig lib/std dir '{s}': {s}", .{ cand, @errorName(err) });
-                }
-                break :blk_std null;
-            };
-            opened.close(b.graph.io);
-            break :blk_std cand;
-        };
 
         const OwnedModArg = struct {
             label: []const u8,
@@ -6941,7 +6918,6 @@ pub fn build(b: *std.Build) void {
             audit_step.dependOn(&fail_step.step);
             op_contract_neg_step.dependOn(&fail_step.step);
         } else {
-            const zig_std_dir_real = zig_std_dir_real_opt.?;
             const emit_scope_exe = b.addExecutable(.{
                 .name = "emit-audit-scope",
                 .root_module = b.createModule(.{
@@ -6953,7 +6929,7 @@ pub fn build(b: *std.Build) void {
             const run_emit_scope = b.addRunArtifact(emit_scope_exe);
             run_emit_scope.setName("emit-audit-scope");
             run_emit_scope.addArg("--std-dir");
-            run_emit_scope.addArg(zig_std_dir_real);
+            run_emit_scope.addDirectoryArg(.{ .relative = .{ .base = .zig_lib, .sub_path = "std" } });
             run_emit_scope.addArg("--out");
             const owned_prefixes_lp = run_emit_scope.addOutputFileArg("audit_owned_prefixes.zig");
             run_emit_scope.addArg("--depfile");
