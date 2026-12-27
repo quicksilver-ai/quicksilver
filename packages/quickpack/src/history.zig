@@ -456,6 +456,9 @@ test "error-path: isPublished, head, isInstalled, displaced, discardIfEmpty, nex
             {
                 var arena = std.heap.ArenaAllocator.init(a);
                 defer arena.deinit();
+                try std.testing.expect(try isInstalled(arena.allocator()));
+                try std.testing.expect(!try isPublished(arena.allocator(), "qpk-SLOT01"));
+                try std.testing.expectEqualStrings("qpk-WEIGHT", (try head(arena.allocator())).?);
                 const slot = try next(arena.allocator());
                 try std.testing.expectEqualStrings(root ++ "/qpk-WEIGHT", slot.?);
             }

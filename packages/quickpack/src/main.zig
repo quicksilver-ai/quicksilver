@@ -465,6 +465,12 @@ fn cmdRemove(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
             for (provided_backends) |pb| allocator.free(pb);
             if (provided_backends.len > 0) allocator.free(provided_backends);
         }
+        const cmd_dir = try home_env_mod.commandBinDirOptional(allocator, ctx.cli_env.homeEnv());
+        defer if (cmd_dir) |d| allocator.free(d);
+        const build_path = try zig_preflight.buildPathWithFallback(allocator, ctx.cli_env.buildPath(), cmd_dir);
+        defer if (build_path) |p| allocator.free(p);
+        var tool_env = ctx.cli_env.toolEnv();
+        if (build_path) |p| tool_env.path_override = p;
         _ = try fetcher.installTransactionalWithGen(allocator, io, &gen, &m, lock, &.{}, triple.backend, .{
             .remove_root = if (has_current_sec) effective_name else null,
             .preserve_section_build_mode = has_current_sec,
@@ -475,9 +481,9 @@ fn cmdRemove(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
             .use_shared_store = true,
             .provided_backends = @ptrCast(provided_backends),
             .inputs_digest = inputs,
-            .tool_env = ctx.cli_env.toolEnv(),
+            .tool_env = tool_env,
             .home_env = ctx.cli_env.homeEnv(),
-            .build_path = ctx.cli_env.buildPath(),
+            .build_path = build_path orelse ctx.cli_env.buildPath(),
             .github_api_url = ctx.cli_env.cfg.get(.qpk_github_api_url),
             .prebuilt_host = prebuiltHostFromCtx(ctx, triple, &rc.probe.device_profile, &.{}, false),
             .explicit_global_dir = ctx.global_dir,
@@ -601,6 +607,12 @@ fn cmdUninstallWeight(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
         for (provided_backends) |pb| allocator.free(pb);
         if (provided_backends.len > 0) allocator.free(provided_backends);
     }
+    const cmd_dir = try home_env_mod.commandBinDirOptional(allocator, ctx.cli_env.homeEnv());
+    defer if (cmd_dir) |d| allocator.free(d);
+    const build_path = try zig_preflight.buildPathWithFallback(allocator, ctx.cli_env.buildPath(), cmd_dir);
+    defer if (build_path) |p| allocator.free(p);
+    var tool_env = ctx.cli_env.toolEnv();
+    if (build_path) |p| tool_env.path_override = p;
 
     _ = try fetcher.installTransactionalWithGen(allocator, io, &gen, &m, lock, &.{}, triple.backend, .{
         .remove_weight = weight_name,
@@ -612,9 +624,9 @@ fn cmdUninstallWeight(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
         .use_shared_store = true,
         .provided_backends = @ptrCast(provided_backends),
         .inputs_digest = inputs,
-        .tool_env = ctx.cli_env.toolEnv(),
+        .tool_env = tool_env,
         .home_env = ctx.cli_env.homeEnv(),
-        .build_path = ctx.cli_env.buildPath(),
+        .build_path = build_path orelse ctx.cli_env.buildPath(),
         .github_api_url = ctx.cli_env.cfg.get(.qpk_github_api_url),
         .prebuilt_host = prebuiltHostFromCtx(ctx, triple, &rc.probe.device_profile, &.{}, false),
     });
@@ -1044,13 +1056,13 @@ fn runInstallWithGen(
 
     // Run the pre-download Zig version check ONLY when builds will actually execute
     // (never on a warm locked store replay or `--no-build`), and before any network fetch.
-    // Also augment build PATH identically for `qpk approve` and `qpk install` when `zig`
-    // lives in `~/.local/bin` (off `PATH`) so approval digests always match.
-    var augmented_build_path: ?[]u8 = null;
-    defer if (augmented_build_path) |p| allocator.free(p);
+    // Every command uses the same build PATH when `zig` lives in `~/.local/bin` (off `PATH`), so
+    // that permits match and `add` and `update` find the builds of `install`.
     var effective_tool_env = ctx.cli_env.toolEnv();
     const fb_bin_dir = try home_env_mod.commandBinDirOptional(allocator, ctx.cli_env.homeEnv());
     defer if (fb_bin_dir) |b| allocator.free(b);
+    const augmented_build_path = try zig_preflight.buildPathWithFallback(allocator, ctx.cli_env.buildPath(), fb_bin_dir);
+    defer if (augmented_build_path) |p| allocator.free(p);
     if (effective_run_builds and resolved_weight == null) {
         const gh_api_off = if (ctx.cli_env.cfg.get(.qpk_github_api_url)) |u| std.mem.eql(u8, u, "off") else false;
         const eager_github_zig = opts.from_source or gh_api_off;
@@ -1084,12 +1096,7 @@ fn runInstallWithGen(
         }
     }
     if ((effective_run_builds or request != null) and resolved_weight == null) {
-        if (try zig_preflight.fallbackBinDirHasZig(allocator, ctx.cli_env.buildPath(), fb_bin_dir)) {
-            if (fb_bin_dir) |b| {
-                augmented_build_path = try std.fmt.allocPrint(allocator, "{s}:{s}", .{ b, ctx.cli_env.buildPath() });
-                effective_tool_env.path_override = augmented_build_path.?;
-            }
-        }
+        if (augmented_build_path) |p| effective_tool_env.path_override = p;
     }
 
     const provided_backends = try m.providedBackendsAlloc(allocator);

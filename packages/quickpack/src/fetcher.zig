@@ -790,6 +790,15 @@ fn commitStagedInstall(allocator: Allocator, staged_rel: []const u8, final_rel: 
     return .moved;
 }
 
+/// A finished build from the shared store counts only while its permit exists.
+fn hasPermit(a: Allocator, io: std.Io, home_env: home_env_mod.HomeEnv, token: [64]u8) FetchError!bool {
+    approval.ensureApproved(a, io, home_env, token, null) catch |err| switch (err) {
+        error.OutOfMemory => return FetchError.OutOfMemory,
+        else => return false,
+    };
+    return true;
+}
+
 pub const RebuiltRefresh = struct {
     kind: manifest.DepKind,
     slot_name: []u8,
@@ -1086,6 +1095,11 @@ pub const InstallOptions = struct {
     store_root: []const u8 = manifest.STORE_DIR,
     /// Whether to execute resolved `build:` commands during install (`false` = fetch/scan/adapt only).
     run_builds: bool = false,
+    /// Without `run_builds`: take the finished build of a package from the shared store if its build
+    /// key is the same (`qpk add`, `qpk update`). A package without such a build stays "not built".
+    reuse_builds: bool = false,
+    /// Package name in the build key, if `store_name` is a slot of the resolver's cache.
+    build_name: ?[]const u8 = null,
     /// Whether the caller explicitly passed `--allow-builds` (forces `"build"` resolution tag even if
     /// no dependency in the graph declares a `build:` command).
     explicit_allow_builds: bool = false,
@@ -4847,7 +4861,7 @@ pub fn installDepWithOptions(
     var computed_build_key: ?[64]u8 = null;
     var built_hit_digest: ?[64]u8 = null;
     if (effective_build) |bcmd| {
-        const slot_name = options.store_name orelse dep.name;
+        const slot_name = options.build_name orelse options.store_name orelse dep.name;
         if (!effective_run_dep_build and !skip_build_prebuilt and options.report_skipped_builds and options.request == null) {
             std.debug.print("qpk: note: skipped build for '{s}' (--no-build); run `qpk install` to build\n", .{dep.name});
         }
@@ -4900,32 +4914,37 @@ pub fn installDepWithOptions(
                 };
             }
         }
-        if (effective_run_dep_build) {
-            if (!options.rebuild) {
-                if (options.global_store) |gs| {
-                    const btmp = try makeUniqueStagingDirIn(allocator, io, staging_parent, "sbuilt", dep.name);
-                    defer allocator.free(btmp);
-                    var keep_btmp = false;
-                    defer if (!keep_btmp) fsopen.deleteRelTreeBestEffort(allocator, btmp);
-                    var btmp_dir = store.Dir.openPath(allocator, btmp) catch |err| return hashMapErr(err);
-                    const blookup = gs.cloneOrDropDamaged(.built, &token, &prepared, btmp_dir.fd, slot_name, options.offline) catch |err| {
-                        btmp_dir.close();
-                        return mapGlobalStoreErr(err);
-                    };
+        const look_up_build = if (effective_run_dep_build)
+            !options.rebuild
+        else
+            options.reuse_builds and !skip_build_prebuilt and options.section_build_mode == .build and
+                try hasPermit(allocator, io, options.home_env, token);
+        if (look_up_build) {
+            if (options.global_store) |gs| {
+                const btmp = try makeUniqueStagingDirIn(allocator, io, staging_parent, "sbuilt", dep.name);
+                defer allocator.free(btmp);
+                var keep_btmp = false;
+                defer if (!keep_btmp) fsopen.deleteRelTreeBestEffort(allocator, btmp);
+                var btmp_dir = store.Dir.openPath(allocator, btmp) catch |err| return hashMapErr(err);
+                const blookup = gs.cloneOrDropDamaged(.built, &token, &prepared, btmp_dir.fd, slot_name, options.offline) catch |err| {
                     btmp_dir.close();
-                    switch (blookup) {
-                        .hit => |h| {
-                            try replaceDirFromStaging(allocator, btmp, install_rel);
-                            keep_btmp = true;
-                            built_hit_digest = h.tree_sha256;
-                            if (options.clone_mode_reported) |slot| {
-                                if (slot.* == null) slot.* = h.clone_mode;
-                            }
-                        },
-                        .miss => {},
-                    }
+                    return mapGlobalStoreErr(err);
+                };
+                btmp_dir.close();
+                switch (blookup) {
+                    .hit => |h| {
+                        try replaceDirFromStaging(allocator, btmp, install_rel);
+                        keep_btmp = true;
+                        built_hit_digest = h.tree_sha256;
+                        if (options.clone_mode_reported) |slot| {
+                            if (slot.* == null) slot.* = h.clone_mode;
+                        }
+                    },
+                    .miss => {},
                 }
             }
+        }
+        if (effective_run_dep_build) {
             if (built_hit_digest == null) {
                 // `--offline` must never execute arbitrary build commands: if `store/built/<build_key>`
                 // is absent (or skipped via `--rebuild`), fail closed with `StoreMiss` (#1398).
@@ -5020,7 +5039,8 @@ pub fn installDepWithOptions(
             try admitTree(allocator, install_rel);
         }
     }
-    if (ran_build) {
+    const is_built = ran_build or built_hit_digest != null;
+    if (is_built) {
         try checkNoEscapingSymlinksRec(allocator, install_rel, real_install, 0);
         var built_library: ?[]u8 = null;
         defer if (built_library) |path| allocator.free(path);
@@ -5049,7 +5069,7 @@ pub fn installDepWithOptions(
     }
 
     // Publish built tree to shared store and record per-generation `.qpk-receipt` (#1272).
-    if (ran_build) {
+    if (is_built) {
         const bkey = computed_build_key.?;
         const slot_name = options.store_name orelse dep.name;
         const built_digest: [64]u8 = if (built_hit_digest) |hd|
@@ -5497,8 +5517,11 @@ pub fn skipsSourceOnlyChild(
 const CachedSlot = struct {
     entry: manifest.LockEntry,
     non_git_declared_version: ?[]u8 = null,
+    /// The package name in the build key, if the tree is a finished build.
+    built_as: ?[]u8 = null,
 
     fn deinit(self: *CachedSlot, a: Allocator) void {
+        if (self.built_as) |n| a.free(n);
         self.entry.deinit(a);
         if (self.non_git_declared_version) |v| a.free(v);
     }
@@ -5557,7 +5580,7 @@ const GraphResolver = struct {
     /// Cache of staged trees keyed by `slot_key_hex`, reused across restart walks.
     staged_cache_root: ?[]u8 = null,
     staged_cache: std.StringHashMapUnmanaged(CachedSlot) = .empty,
-    /// Prebuilt receipt entries captured during walk-cache fetches and promoted on `materializeWinningWalk`.
+    /// Receipt entries of ready-built and reused packages captured during walk-cache fetches and promoted on `materializeWinningWalk`.
     walk_cache_receipt: ?receipt_mod.Receipt = null,
     walks_run: usize = 0,
 
@@ -6390,6 +6413,17 @@ const GraphResolver = struct {
             const cache_root = try self.ensureStagedCacheRoot();
             manifest_store_root = cache_root;
             manifest_pkg_name = slot_key_hex;
+            // A build belongs to one package name. If a second name uses the same source, both get
+            // the source only.
+            var reuse_builds = self.options.reuse_builds;
+            if (self.staged_cache.getPtr(slot_key_hex)) |cached| {
+                if (cached.built_as) |n| if (!std.mem.eql(u8, n, key)) {
+                    reuse_builds = false;
+                    var dropped = self.staged_cache.fetchRemove(slot_key_hex).?;
+                    a.free(dropped.key);
+                    dropped.value.deinit(a);
+                };
+            }
             if (self.staged_cache.getPtr(slot_key_hex)) |cached| {
                 // Reuse staged tree across restart walks (0 extra fetches/scans/hashes)!
                 lock_ent = try cached.entry.clone(a);
@@ -6421,6 +6455,8 @@ const GraphResolver = struct {
                     .lock_fd = self.options.lock_fd,
                     .store_root = cache_root,
                     .run_builds = false,
+                    .reuse_builds = reuse_builds,
+                    .build_name = key,
                     .report_skipped_builds = self.options.report_skipped_builds,
                     .approval_remedy = self.options.approval_remedy,
                     .approval_remedy_global = self.options.approval_remedy_global,
@@ -6479,11 +6515,15 @@ const GraphResolver = struct {
                 lock_ent.name = new_name;
                 if (ngv) |v| non_git_ver = try a.dupe(u8, v);
 
+                const built = if (self.walk_cache_receipt.?.find(dep.kind, slot_key_hex)) |re| re.build_mode != .prebuilt else false;
+                const built_as = if (built) try a.dupe(u8, key) else null;
+                errdefer if (built_as) |n| a.free(n);
                 const ck = try a.dupe(u8, slot_key_hex);
                 errdefer a.free(ck);
                 try self.staged_cache.put(a, ck, .{
                     .entry = staged,
                     .non_git_declared_version = ngv,
+                    .built_as = built_as,
                 });
             }
         } else {
@@ -6982,6 +7022,8 @@ const GraphResolver = struct {
                                 re.prebuilt_asset.?,
                                 re.prebuilt_sha256.?,
                             );
+                        } else if (re.build_mode != .prebuilt) {
+                            try dst_rec.upsert(node.kind, slot_name, re.build_key, re.prepared_sha256, re.built_tree_sha256);
                         }
                     }
                 }
@@ -9450,7 +9492,6 @@ pub fn installTransactional(
     defer a.free(live_runtime);
     var stage_receipt = receipt_mod.Receipt.init(allocator);
     defer stage_receipt.deinit();
-    var stage_started_clean = false;
     if (is_partial or ((options.remove_root != null or is_weight_remove) and !use_clean_remove)) {
         if (is_weight_install or is_weight_remove) {
             try cloneStoreToStage(a, io, stage, options.remove_weight);
@@ -9470,7 +9511,6 @@ pub fn installTransactional(
             stage_receipt = prior_rec;
         }
     } else {
-        stage_started_clean = true;
         try resetStageClean(a, io, stage, live_runtime);
     }
 
@@ -9515,10 +9555,16 @@ pub fn installTransactional(
     // - Filtered runs and `qpk remove` preserve `prior_sec.buildMode()`.
     // - If a filtered install runs a build in an existing `no-build` section, it escalates to a
     //   full install for that section in `build` mode with a one-line notice.
-    const prior_mode_opt: ?manifest.BuildMode = if (!full_rewrite and prior_sec_opt != null)
-        prior_sec_opt.?.buildMode()
-    else
-        null;
+    // - A v4 lock has no `build_mode`, but its `sha256` is the digest after the build.
+    const prior_mode_opt: ?manifest.BuildMode = blk_mode: {
+        const ps = prior_sec_opt orelse break :blk_mode null;
+        if (!full_rewrite) break :blk_mode ps.buildMode();
+        if (lf.v4_lock) for (ps.entries.items) |*e| {
+            const prepared = e.prepared_sha256 orelse continue;
+            if (!std.mem.eql(u8, prepared, e.sha256)) break :blk_mode .build;
+        };
+        break :blk_mode null;
+    };
     const preserve_mode = (is_partial or options.preserve_section_build_mode or options.lock_only or prior_mode_opt == .build) and prior_mode_opt != null;
     var section_mode: manifest.BuildMode = if (preserve_mode)
         prior_mode_opt.?
@@ -9549,6 +9595,7 @@ pub fn installTransactional(
         opts.run_builds = true;
         opts.prompt_approval = false;
     }
+    opts.reuse_builds = !options.lock_only and options.request == null and !options.report_skipped_builds;
     opts.global_store = if (gs_opt) |*gs| gs else null;
     opts.stage_receipt = &stage_receipt;
     opts.clone_mode_reported = &clone_mode_reported;
@@ -9600,7 +9647,6 @@ pub fn installTransactional(
         stage_receipt = receipt_mod.Receipt.init(allocator);
         for (rebuilt_refreshes.items) |*rr| rr.deinit(allocator);
         rebuilt_refreshes.clearRetainingCapacity();
-        stage_started_clean = true;
         try resetStageClean(a, io, stage, live_runtime);
         const full_res = try runGraphResolution(allocator, io, m, &working_lock, &.{}, upd_filter, endpoint, opts);
         break :blk_run full_res.installed_count;
@@ -9675,7 +9721,6 @@ pub fn installTransactional(
                     break :blk_p false;
                 }
                 if (!section_mode.allowsBuilds()) break :blk_p false;
-                if (stage_started_clean and !opts.run_builds) break :blk_p false;
                 for (working_lock.entries.items) |*we| {
                     if (we.built and we.kind == re.kind and std.mem.eql(u8, we.name, re.name)) break :blk_p true;
                 }
@@ -11531,7 +11576,7 @@ test "error-path: runParanoidScanWithWaivers" {
     try std.testing.expect(runs >= 2);
 }
 
-test "error-path: completeGenerationDigest, reportOtherSections, detachWeight, pruneWeight, cloneStoreToStage, collectInstalledModelSlotNames, findRequiredWeightOwnerInModels, resolveDeclaredWeightForInstall" {
+test "error-path: hasPermit, completeGenerationDigest, reportOtherSections, detachWeight, pruneWeight, cloneStoreToStage, collectInstalledModelSlotNames, findRequiredWeightOwnerInModels, resolveDeclaredWeightForInstall" {
     const qsgate = @import("qsgate");
     const gpa = std.testing.allocator;
     const io = std.testing.io;
@@ -11578,6 +11623,7 @@ test "error-path: completeGenerationDigest, reportOtherSections, detachWeight, p
                 try std.testing.expect(try completeGenerationDigest(arena.allocator(), stg) == null);
                 try std.testing.expect(try completeGenerationDigest(arena.allocator(), gen) != null);
                 try reportOtherSections(arena.allocator(), old_lock, lock, null);
+                try std.testing.expect(!try hasPermit(arena.allocator(), io_in, .{ .quickpack_home = "/nonexistent-qpk-home" }, @splat('a')));
             }
             var lf_copy = try lock.clone(a);
             defer lf_copy.deinit();

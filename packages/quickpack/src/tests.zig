@@ -10495,6 +10495,7 @@ test {
     std.testing.refAllDecls(patchsrc);
     std.testing.refAllDecls(recipe);
     std.testing.refAllDecls(activation);
+    std.testing.refAllDecls(@import("history.zig"));
     std.testing.refAllDecls(golden_tests);
     std.testing.refAllDecls(store_mod);
     std.testing.refAllDecls(dep_manifest);

@@ -276,6 +276,15 @@ def corrupt_exchanged_restores_prior(root):
         require(upgraded[0] == b"new\n" and upgraded[1] != old[1], "retry after corrupt restore failed")
         consistent(upgraded)
         print(f"PASS corrupt-exchanged-{mode}", flush=True)
+    # The same during a rollback: recovery returns to the generation and lock from before it (#1801).
+    seed(root, "corrupt-exchanged-rollback")
+    run()
+    upgraded = live()
+    run(rollback, "crash:exchanged")
+    (Path(".quickpack") / data).write_bytes(b"corrupted\n")
+    run(("recover",))
+    consistent(upgraded)
+    print("PASS corrupt-exchanged-rollback", flush=True)
 
 
 def p07_first_install_after_crash_exchanged(root):

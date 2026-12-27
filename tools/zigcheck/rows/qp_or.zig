@@ -950,6 +950,13 @@ pub const rows = [_]Row{
                 .remover = "none: chmod retry during cleanup",
             },
             .{
+                .site = .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "hasPermit" },
+                .name = "switch_arm",
+                .count = 1,
+                .reason = "without a usable permit the finished build is not reused; the package is then reported as not built",
+                .remover = "none: predicate for a build permit",
+            },
+            .{
                 .site = .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "installedSection" },
                 .name = "switch_arm",
                 .count = 1,

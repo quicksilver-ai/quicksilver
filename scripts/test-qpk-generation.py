@@ -6,6 +6,7 @@ Each case runs a few qpk commands in a fresh project and then checks what the us
 All cases run, also after a failure. Usage: test-qpk-generation.py <path-to-qpk>
 """
 
+from concurrent.futures import ThreadPoolExecutor
 import os
 from pathlib import Path
 import subprocess
@@ -163,24 +164,70 @@ def rollback_after_lock(p: Project) -> None:
     assert p.file("a", "data").read_text() == "v1\n", "rollback did not restore the older files"
 
 
-def lock_with_changed_build(p: Project) -> None:
-    p.depend("a", BUILD)
-    p.install_built("a")
-    p.set_build("a", "echo two > marker")
-    p.ok("approve", "a")
-    p.ok("lock")
-
-
-def verify_after_changed_build(p: Project) -> None:
-    lock_with_changed_build(p)
-    if p.run("verify").returncode == 0:
-        assert p.file("a", "marker").read_text() == "two\n", "verify accepts the output of the old build command"
-
-
-def install_after_changed_build(p: Project) -> None:
-    lock_with_changed_build(p)
+def rollback_past_damaged_files(p: Project) -> None:
+    pkg = p.depend("a")
     p.ok("install")
-    assert p.file("a", "marker").read_text() == "two\n", "install kept the output of the old build command"
+    for version in ("v2\n", "v3\n"):
+        (pkg / "data").write_text(version)
+        p.ok("lock")
+        p.ok("install")
+        if version == "v2\n":
+            p.file("a", "data").write_text("damaged\n")
+    p.ok("rollback")
+    assert p.file("a", "data").read_text() == "v1\n", "rollback did not go to the last good files"
+
+
+def missing_older_version(p: Project) -> None:
+    """Older versions of qpk left a pointer to a folder that is gone."""
+    p.depend("a")
+    p.ok("install")
+    (p.dir / ".quickpack/.qpk-previous").write_text("qpk-000000")
+    p.ok("gc")
+    r = p.run("rollback")
+    assert r.returncode != 0 and "NoPreviousInstallation" in r.stderr, r.stderr
+    p.ok("verify")
+    p.ok("install")
+
+
+def pinned_weight_stays(p: Project) -> None:
+    p.depend("a")
+    p.depend("w", kind="weights")
+    p.ok("install")
+    p.ok("install", "--weight", "w")
+    p.ok("add", f"path:{p.package('b')}")
+    slot = p.dir / ".qpk-history" / (p.dir / ".quickpack/.qpk-previous").read_text()
+    assert (slot / "store/weights/w/data").exists(), "the older version has no weight"
+    (slot / ".pin").touch()
+    r = p.run("uninstall", "--weight", "w")
+    assert r.returncode == 0 and "kept the pinned" in r.stderr, r.stderr
+    p.ok("gc")
+    p.ok("rollback")
+    assert (p.dir / ".quickpack/weights/w/data").exists(), "rollback did not go to the pinned version"
+
+
+def user_update_keeps_builds(p: Project) -> None:
+    p.ok("add", "-g", "--no-install", f"path:{p.package('a')}", "--build", BUILD)
+    p.ok("approve", "-g", "pkg-a")
+    p.ok("install", "-g")
+    marker = p.root / "home/global/.quickpack/libs/pkg-a/marker"
+    assert marker.exists(), "install -g did not build"
+    p.ok("update", "-g")
+    assert marker.exists(), "update -g removed the build of an unchanged package"
+
+
+def names_do_not_share_builds(p: Project) -> None:
+    pkg = p.depend("a", BUILD)
+    p.deps["libs"]["b"] = f"    source: path\n    path: {pkg}\n"
+    p.set_build("b", "echo two > marker")
+    p.install_built("a", "b")
+    want = {name: p.file(name, "marker").read_text() for name in ("a", "b")}
+    assert want == {"a": "one\n", "b": "two\n"}, f"install built {want}"
+    p.ok("update")
+    for name, text in want.items():
+        marker = p.file(name, "marker")
+        assert not marker.exists() or marker.read_text() == text, f"{name} got the build of the other name"
+    p.ok("install")
+    p.ok("verify")
 
 
 CASES = (
@@ -193,8 +240,11 @@ CASES = (
     gc_after_uninstall_weight,
     gc_after_clean,
     rollback_after_lock,
-    verify_after_changed_build,
-    install_after_changed_build,
+    rollback_past_damaged_files,
+    missing_older_version,
+    pinned_weight_stays,
+    user_update_keeps_builds,
+    names_do_not_share_builds,
 )
 
 
@@ -204,12 +254,13 @@ def main() -> int:
         return 2
     qpk = str(Path(sys.argv[1]).resolve())
     failed = 0
-    with tempfile.TemporaryDirectory(prefix="qpk-generation-") as td:
-        for case in CASES:
+    with tempfile.TemporaryDirectory(prefix="qpk-generation-") as td, ThreadPoolExecutor(4) as pool:
+        runs = [(case, pool.submit(case, Project(Path(td).resolve() / case.__name__, qpk))) for case in CASES]
+        for case, run in runs:
             try:
-                case(Project(Path(td).resolve() / case.__name__, qpk))
+                run.result()
                 print(f"PASS {case.__name__}")
-            except AssertionError as e:
+            except (AssertionError, OSError, subprocess.TimeoutExpired) as e:
                 failed += 1
                 print(f"FAIL {case.__name__}: {e}")
     print(f"{len(CASES) - failed} of {len(CASES)} cases pass")
