@@ -29,6 +29,7 @@ tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 
 qs_run_python_block python3 - "$qquant_bin" "$tmp" <<'PY'
+import fcntl
 import json
 import os
 import pathlib
@@ -40,7 +41,7 @@ import sys
 qquant = sys.argv[1]
 tmp = pathlib.Path(sys.argv[2])
 
-# --- #1815: RLIMIT_FSIZE failure must preserve existing output and leave no temp file ---
+# --- #1815 + #1860: RLIMIT_FSIZE failure must preserve existing output, report FileSizeLimit, and leave no temp file ---
 n_elems = 512 * 512
 payload = struct.pack("<f", 0.25) * n_elems
 header = json.dumps(
@@ -75,13 +76,42 @@ for label, name, extra_args in [
         capture_output=True,
         text=True,
     )
+    err_out = r2.stdout + r2.stderr
     assert r2.returncode != 0, f"#1815 {label} unexpectedly succeeded under RLIMIT_FSIZE"
+    assert "FileSizeLimit" in err_out, f"#1860 {label} missing FileSizeLimit in error:\n{err_out}"
+    assert str(dst) in err_out, f"#1860 {label} missing output path in error:\n{err_out}"
     assert dst.read_bytes() == good, (
         f"#1815 {label} destroyed prior output: expected {len(good)} bytes, got {len(dst.read_bytes())}"
     )
     leftovers = [p.name for p in out_dir.iterdir() if p.name != name]
     assert not leftovers, f"#1815 {label} left behind temp/cut files: {leftovers}"
-    print(f"PASS #1815 ({label}): existing {len(good)}B file intact, 0 temp files left")
+    print(f"PASS #1815/#1860 ({label}): FileSizeLimit reported, {len(good)}B file intact, 0 temp files left")
+
+    # #1860 item 1: abandoned (unlocked) crash-leftover temp is swept by the next convert,
+    # while an actively flock-held temp of a concurrent writer is preserved.
+    stale_tmp = out_dir / f".{name}.fsopen-dead01"
+    live_tmp = out_dir / f".{name}.fsopen-live01"
+    stale_tmp.write_bytes(b"abandoned-by-sigkill")
+    live_tmp.write_bytes(b"active-writer")
+    with open(live_tmp, "rb") as live_fh:
+        fcntl.flock(live_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        r3 = subprocess.run(
+            [qquant, "convert", str(src), str(dst), *extra_args],
+            capture_output=True,
+            text=True,
+        )
+        assert r3.returncode == 0, f"#1860 sweep {label} failed: rc={r3.returncode} {r3.stderr}"
+        assert not stale_tmp.exists(), f"#1860 {label} failed to sweep unlocked stale temp {stale_tmp}"
+        assert live_tmp.exists(), f"#1860 {label} deleted actively locked temp {live_tmp}"
+    # Once unlocked, the next convert sweeps live_tmp too.
+    r4 = subprocess.run(
+        [qquant, "convert", str(src), str(dst), *extra_args],
+        capture_output=True,
+        text=True,
+    )
+    assert r4.returncode == 0, f"#1860 post-unlock sweep {label} failed: rc={r4.returncode} {r4.stderr}"
+    assert not live_tmp.exists(), f"#1860 {label} failed to sweep unlocked temp {live_tmp}"
+    print(f"PASS #1860 ({label}): unlocked stale temp swept, locked live temp preserved")
 
 # --- #1816: qquant inspect must accept GGUF files with unknown tensor types ---
 def make_gguf(tensor_type: int) -> bytes:

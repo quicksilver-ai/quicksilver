@@ -16,8 +16,8 @@ const math_mode = @import("src/backend/math_mode.zig");
 const ops_kernels = @import("src/ops_kernels.zig");
 const mlx_nax_qmm_kernels = @import("src/mlx_nax_qmm_kernels.zig");
 const llm_linear_kernels = @import("src/llm_linear_kernels.zig");
-const ext_llm_kernels = @import("src/ext/llm_kernels.zig");
-const kv_kernels = @import("src/kv/kv_kernels.zig");
+const ext_llm_kernels = @import("packages/groups/llm/llm_kernels.zig");
+const kv_kernels = @import("packages/groups/llm/kv_kernels.zig");
 const compiled_kernels = @import("src/compiled_kernels.zig");
 pub const DepRootOverride = build_graph_audit.DepRootOverride;
 pub const ConsumerAuditOptions = build_graph_audit.ConsumerAuditOptions;
@@ -179,7 +179,8 @@ const CoreModulesOpts = struct {
     /// (`-Dverify-readonly-inputs`, #875).
     verify_readonly_inputs: bool = false,
     /// When true, registers public named modules (`quicksilver`, `op_contract`, `qsenv`,
-    /// `quickformats`, `quickgroup_elem`, `quickgroup_llm`, `quickgroup_ops`, `quickgroup_nax`, `metal_units`) via `b.addModule` for R0 and dependency consumers.
+    /// `quickformats`, `quickgroup_elem`, `quickgroup_llm`, `quickgroup_ops`, `quickgroup_nax`,
+    /// `metal_units`, `metal_cli`, `metal_verify_record`) via `b.addModule` for R0 and dependency consumers.
     export_modules: bool = false,
 };
 
@@ -207,6 +208,7 @@ const CoreModules = struct {
     quickdevice_dep: *std.Build.Dependency,
     quickgroup_common_header: *std.Build.Module,
     quickgroup_common_smoke_msl: *std.Build.Module,
+    metal_cli: *std.Build.Module,
     metal_verify_record: *std.Build.Module,
     quickgroup_formats_msl: *std.Build.Module,
     quickgroup_fusion_msl: *std.Build.Module,
@@ -272,6 +274,7 @@ const CoreModules = struct {
             self.quickdevice,
             self.quickgroup_common_header,
             self.quickgroup_common_smoke_msl,
+            self.metal_cli,
             self.metal_verify_record,
             self.quickgroup_formats_msl,
             self.quickgroup_fusion_msl,
@@ -412,7 +415,12 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
     });
     const kg_common_hdr_mod = kg_common_dep.module("quickgroup_common_header");
     const kg_common_smoke_msl_mod = kg_common_dep.module("quickgroup_common_smoke_msl");
+    const metal_cli_mod = kg_common_dep.module("metal_cli");
     const metal_verify_record_mod = kg_common_dep.module("metal_verify_record");
+    if (opts.export_modules) {
+        b.modules.put(b.allocator, b.dupe("metal_cli"), metal_cli_mod) catch @panic("OOM");
+        b.modules.put(b.allocator, b.dupe("metal_verify_record"), metal_verify_record_mod) catch @panic("OOM");
+    }
     const kg_formats_msl_mod = b.createModule(.{
         .root_source_file = b.path("packages/groups/formats/msl.zig"),
         .target = opts.target,
@@ -968,11 +976,8 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
             .{ .name = "capability", .module = capability_mod },
             .{ .name = "op_contract", .module = op_contract_mod },
             .{ .name = "lifecycle_handle", .module = lifecycle_handle_mod },
-            .{ .name = "quickcache", .module = quickcache_mod },
             .{ .name = "quickdevice", .module = qdev_mod },
             .{ .name = "quickgroup_common_header", .module = kg_common_hdr_mod },
-            .{ .name = "quickgroup_elem", .module = kg_elem_mod },
-            .{ .name = "quickgroup_llm", .module = kg_llm_mod },
             .{ .name = "quickgroup_ops", .module = kg_ops_mod },
             .{ .name = "quickgroup_nax", .module = kg_nax_mod },
             .{ .name = "math_mode", .module = math_mode_mod },
@@ -1037,11 +1042,8 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
                 .{ .name = "capability", .module = capability_mod },
                 .{ .name = "op_contract", .module = op_contract_mod },
                 .{ .name = "lifecycle_handle", .module = lifecycle_handle_mod },
-                .{ .name = "quickcache", .module = quickcache_mod },
                 .{ .name = "quickdevice", .module = qdev_mod },
                 .{ .name = "quickgroup_common_header", .module = kg_common_hdr_mod },
-                .{ .name = "quickgroup_elem", .module = kg_elem_mod },
-                .{ .name = "quickgroup_llm", .module = kg_llm_mod },
                 .{ .name = "quickgroup_ops", .module = kg_ops_mod },
                 .{ .name = "quickgroup_nax", .module = kg_nax_mod },
                 .{ .name = "math_mode", .module = math_mode_mod },
@@ -1091,6 +1093,7 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
         .quickdevice_dep = qdev_dep,
         .quickgroup_common_header = kg_common_hdr_mod,
         .quickgroup_common_smoke_msl = kg_common_smoke_msl_mod,
+        .metal_cli = metal_cli_mod,
         .metal_verify_record = metal_verify_record_mod,
         .quickgroup_formats_msl = kg_formats_msl_mod,
         .quickgroup_fusion_msl = kg_fusion_msl_mod,
@@ -1571,12 +1574,40 @@ fn quickweightsOptions(
     };
 }
 
+/// Module options of the host code of `packages/groups/llm` on `quicksilver`, which must be a root of `core`: both
+/// share the leaf modules, because one file may belong to one module only.
+fn llmHostOptions(
+    b: *std.Build,
+    core: CoreModules,
+    quicksilver: *std.Build.Module,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+    sanitize_thread: ?bool,
+) std.Build.Module.CreateOptions {
+    return .{
+        .root_source_file = b.path("packages/groups/llm/src/host.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .sanitize_thread = sanitize_thread,
+        .imports = b.allocator.dupe(std.Build.Module.Import, &.{
+            .{ .name = "quicksilver", .module = quicksilver },
+            .{ .name = "quickcache", .module = core.quickcache },
+            .{ .name = "quickgroup_elem", .module = core.quickgroup_elem },
+            .{ .name = "quickgroup_llm", .module = core.quickgroup_llm },
+            .{ .name = "op_contract", .module = core.op_contract },
+            .{ .name = "metal_units", .module = if (quicksilver == core.test_root) core.test_metal_units else core.metal_units },
+        }) catch @panic("OOM"),
+    };
+}
+
 /// Module options of `packages/quickllm` on `quicksilver`, which must be a root of `core`: both
 /// share the leaf modules, because one file may belong to one module only.
 fn quickllmOptions(
     b: *std.Build,
     core: CoreModules,
     quicksilver: *std.Build.Module,
+    llm_host: *std.Build.Module,
     target: std.Build.ResolvedTarget,
     optimize: std.builtin.OptimizeMode,
     sanitize_thread: ?bool,
@@ -1591,6 +1622,7 @@ fn quickllmOptions(
             .{ .name = "quicksilver", .module = quicksilver },
             .{ .name = "quickcache", .module = core.quickcache },
             .{ .name = "quickgroup_llm", .module = core.quickgroup_llm },
+            .{ .name = "quickgroup_llm_host", .module = llm_host },
             .{ .name = "op_contract", .module = core.op_contract },
             .{ .name = "metal_units", .module = if (quicksilver == core.test_root) core.test_metal_units else core.metal_units },
         }) catch @panic("OOM"),
@@ -2414,8 +2446,10 @@ pub fn build(b: *std.Build) void {
     });
     const qw_mod = b.addModule("quickweights", quickweightsOptions(b, core, qs_mod, target, optimize, null));
     const qw_test_pkg_mod = b.createModule(quickweightsOptions(b, core, qs_test_mod, target, optimize, null));
-    const qllm_mod = b.addModule("quickllm", quickllmOptions(b, core, qs_mod, target, optimize, null));
-    const qllm_test_pkg_mod = b.createModule(quickllmOptions(b, core, qs_test_mod, target, optimize, null));
+    const llm_host_mod = b.addModule("quickgroup_llm_host", llmHostOptions(b, core, qs_mod, target, optimize, null));
+    const llm_host_test_mod = b.createModule(llmHostOptions(b, core, qs_test_mod, target, optimize, null));
+    const qllm_mod = b.addModule("quickllm", quickllmOptions(b, core, qs_mod, llm_host_mod, target, optimize, null));
+    const qllm_test_pkg_mod = b.createModule(quickllmOptions(b, core, qs_test_mod, llm_host_test_mod, target, optimize, null));
     const qmlx_mod = b.addModule("quickmlx", quickmlxOptions(b, core, qs_mod, target, optimize, null));
     const qmlx_test_pkg_mod = b.createModule(quickmlxOptions(b, core, qs_test_mod, target, optimize, null));
     const qq_mod = b.addModule("quickquant", .{
@@ -2687,6 +2721,7 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
         .imports = &.{
             .{ .name = "quicksilver", .module = qs_test_mod },
+            .{ .name = "quickgroup_llm_host", .module = llm_host_test_mod },
             .{ .name = "op_contract", .module = op_contract_mod },
         },
     });
@@ -2733,6 +2768,8 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
         .imports = &.{
             .{ .name = "quickllm", .module = qllm_test_pkg_mod },
+            .{ .name = "quickgroup_llm_host", .module = llm_host_test_mod },
+            .{ .name = "quickcache", .module = core.quickcache },
             .{ .name = "quicksilver", .module = qs_test_mod },
         },
     });
@@ -2754,6 +2791,7 @@ pub fn build(b: *std.Build) void {
         .imports = &.{
             .{ .name = "quicksilver", .module = qs_test_mod },
             .{ .name = "quickmlx", .module = qmlx_test_pkg_mod },
+            .{ .name = "quickgroup_llm_host", .module = llm_host_test_mod },
             .{ .name = "op_contract", .module = op_contract_mod },
         },
     });
@@ -2857,6 +2895,7 @@ pub fn build(b: *std.Build) void {
         .imports = &.{
             .{ .name = "quicksilver", .module = qs_mod },
             .{ .name = "quickllm", .module = qllm_mod },
+            .{ .name = "quickcache", .module = core.quickcache },
             .{ .name = "quickweights", .module = qw_mod },
             .{ .name = "fake_backend", .module = fake_backend_mod },
         },
@@ -3029,6 +3068,7 @@ pub fn build(b: *std.Build) void {
     const residency_tsan_tests = addQsTest(b, "residency-hold-tsan-test", residency_tsan_mod, filters);
     const run_residency_tsan = b.addRunArtifact(residency_tsan_tests);
     run_residency_tsan.has_side_effects = true;
+    const llm_host_tsan_mod = b.createModule(llmHostOptions(b, core_tsan, qs_tsan_mod, target, optimize, true));
     const llm_residency_tsan_mod = b.createModule(.{
         .root_source_file = b.path("packages/quickllm/src/residency_hold_tests.zig"),
         .target = target,
@@ -3037,7 +3077,8 @@ pub fn build(b: *std.Build) void {
         .sanitize_thread = true,
         .imports = &.{
             .{ .name = "quicksilver", .module = qs_tsan_mod },
-            .{ .name = "quickllm", .module = b.createModule(quickllmOptions(b, core_tsan, qs_tsan_mod, target, optimize, true)) },
+            .{ .name = "quickllm", .module = b.createModule(quickllmOptions(b, core_tsan, qs_tsan_mod, llm_host_tsan_mod, target, optimize, true)) },
+            .{ .name = "quickcache", .module = core_tsan.quickcache },
             .{ .name = "quickweights", .module = qw_tsan_mod },
             .{ .name = "fake_backend", .module = fake_backend_tsan_mod },
         },
@@ -3966,6 +4007,8 @@ pub fn build(b: *std.Build) void {
     const run_kg_common = b.addRunArtifact(kg_common_tests);
     const kg_common_hdr_tests = addQsTest(b, "quickgroup-common-header-test", kg_common_hdr_mod, filters);
     const run_kg_common_hdr = b.addRunArtifact(kg_common_hdr_tests);
+    const metal_cli_tests = addQsTest(b, "metal-cli-test", core.metal_cli, filters);
+    const run_metal_cli = b.addRunArtifact(metal_cli_tests);
     const metal_verify_tests = addQsTest(b, "metal-verify-record-test", core.metal_verify_record, filters);
     const run_metal_verify = b.addRunArtifact(metal_verify_tests);
 
@@ -4014,6 +4057,7 @@ pub fn build(b: *std.Build) void {
     kg_common_step.dependOn(&run_kg_common.step);
     kg_common_step.dependOn(&run_kg_common_hdr.step);
     kg_common_step.dependOn(&run_qs_kernel_h_id.step);
+    kg_common_step.dependOn(&run_metal_cli.step);
     kg_common_step.dependOn(&run_metal_verify.step);
     kg_common_step.dependOn(&run_w64_precise.step);
     kg_common_step.dependOn(&run_w64_fast.step);
@@ -4405,12 +4449,17 @@ pub fn build(b: *std.Build) void {
             .{ .name = "quickgroup_llm", .module = kg_llm_mod },
             .{ .name = "quickgroup_fusion", .module = kg_fusion_test_pkg_mod },
             .{ .name = "llm_graphs", .module = kg_llm_graphs_test_mod },
+            .{ .name = "quickgroup_llm_host", .module = llm_host_test_mod },
+            .{ .name = "op_contract", .module = op_contract_mod },
         },
     });
     const kg_llm_tests = addQsTest(b, "quickgroup-llm-test", kg_llm_test_mod, filters);
     const run_kg_llm = b.addRunArtifact(kg_llm_tests);
-    const kg_llm_step = b.step("quickgroup-llm-test", "Run quickgroup-llm portable .qk.hpp ABI and CPU reference tests");
+    // The tests inside the host code files.
+    const run_kg_llm_host = b.addRunArtifact(addQsTest(b, "quickgroup-llm-host-test", llm_host_test_mod, filters));
+    const kg_llm_step = b.step("quickgroup-llm-test", "Run quickgroup-llm portable .qk.hpp ABI, host code and CPU reference tests");
     kg_llm_step.dependOn(&run_kg_llm.step);
+    kg_llm_step.dependOn(&run_kg_llm_host.step);
     test_step.dependOn(kg_llm_step);
 
     // Single-owner foundation ops kernel group conformance tests.
@@ -4791,6 +4840,7 @@ pub fn build(b: *std.Build) void {
     op_contract_test_mod.addImport("qs_test_support", qs_test_support_mod);
     qllm_suite_mod.addImport("qs_test_support", qs_test_support_mod);
     qmlx_suite_mod.addImport("qs_test_support", qs_test_support_mod);
+    kg_llm_test_mod.addImport("qs_test_support", qs_test_support_mod);
     const qs_test_support_tests = addQsTest(b, "qs-test-support-test", qs_test_support_mod, filters);
     const run_qs_test_support = b.addRunArtifact(qs_test_support_tests);
     const qs_test_support_step = b.step("qs-test-support-test", "Run qs_test_support headless CPU self-tests (PD1/PD2/PD3)");
@@ -4826,6 +4876,8 @@ pub fn build(b: *std.Build) void {
             .{ .name = "quicksilver", .module = qs_test_mod },
             .{ .name = "qs_test_support", .module = qs_test_support_mod },
             .{ .name = "quickllm", .module = qllm_test_pkg_mod },
+            .{ .name = "quickgroup_llm_host", .module = llm_host_test_mod },
+            .{ .name = "quickcache", .module = core.quickcache },
             .{ .name = "quickmlx", .module = qmlx_test_pkg_mod },
             .{ .name = "quickweights", .module = qw_test_pkg_mod },
             .{ .name = "quickgroup_common", .module = kg_common_mod },

@@ -6,7 +6,7 @@ This guide covers repository layout, build/test gates, canonical Quickpack (`qpk
 
 | Path | Role |
 | --- | --- |
-| `src/` | Core Quicksilver runtime (`quicksilver` module, `src/ops.zig`, `src/ext/llm.zig`, core C ABI `src/c_abi.zig`) |
+| `src/` | Core Quicksilver runtime (`quicksilver` module, `src/ops.zig`, core C ABI `src/c_abi.zig`) |
 | `packages/quickmlx/` | MLX-compatible layer (`quickmlx` module) and the root of `libquicksilver` (`src/c_abi.zig`) |
 | `include/` | Public versioned C ABI headers (`quicksilver.h`, `quicksilver_backend.h`, `quicksilver_ext.h`) |
 | `packages/backends/` | Modular GPU backend plugins (`quickmetal`, `quickcuda`, `quickhip`, `quickrdna4`), each with its own `quickpack.yaml` |

@@ -443,7 +443,7 @@ package:
   license: Apache-2.0
 YAML
 git_f "$R_M10" add -A && git_f "$R_M10" commit -qm "namemax-tag"
-expect_validation_refused "T06m tag over NAME_MAX refused by update-ref on --check and --apply with zero tags" "$R_M10" "package '${LONG_NAME}' (tag '${LONG_NAME}-v${LONG_VER}')"
+expect_validation_refused "T06m overlong release version refused on --check and --apply with zero tags" "$R_M10" "release version '${LONG_VER}' for '${LONG_NAME}' is too long (146 bytes; max 128 bytes)"
 
 R_M11="$TMP/val-existing-tag"
 make_monorepo "$R_M11"

@@ -2725,6 +2725,9 @@ fn validatePublishPackage(
     const is_scoped = is_subdir or is_monorepo_root;
     const git_tag = try semver.formatPublishTagAlloc(allocator, m.name, m.tag_prefix, target_ver, is_scoped);
     errdefer allocator.free(git_tag);
+    // Single owner (#1810): refuse +build metadata and >128-char derived source-archive names
+    // up front in both `--check` and `--apply` so publish never emits unreadable releases.
+    try manifest.validatePublishReleaseNames(allocator, m.name, target_ver, source_archive_path);
 
     var all_deps_bundled_in_archive = false;
     var unpacked_archive_dir: ?fsopen.Dir = null;
@@ -3160,7 +3163,7 @@ fn cmdPublish(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     defer if (staged_source_archive) |sa| allocator.free(sa);
     if (source_archive) |raw_arch| {
         const base = std.fs.path.basename(raw_arch);
-        if (!manifest.isSafeName(base) or !std.mem.endsWith(u8, base, ".tar.gz")) {
+        if (!manifest.isSafeReleaseAssetName(base) or !std.mem.endsWith(u8, base, ".tar.gz")) {
             std.debug.print("qpk publish: --source-archive '{s}' must have a safe .tar.gz filename\n", .{raw_arch});
             return error.InvalidAsset;
         }
@@ -3347,6 +3350,14 @@ fn cmdPublish(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
         return error.InvalidArgs;
     }
     if (extra_assets.len > 0 and (check_only or tag_only)) {
+        const remote_slug = try publish_release.resolveRemoteRepoSlugAlloc(
+            allocator,
+            io,
+            wt.top,
+            remote,
+            ctx.cli_env.toolEnv(),
+        );
+        defer if (remote_slug) |s| allocator.free(s);
         try publish_release.validatePublishExtraAssets(
             allocator,
             io,
@@ -3354,6 +3365,8 @@ fn cmdPublish(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
             packages.items[0].version,
             packages.items[0].package_kind,
             packages.items[0].tag_prefix,
+            inspect_root,
+            remote_slug,
             stage_dir,
             extra_assets,
             ctx.cli_env.toolEnv(),

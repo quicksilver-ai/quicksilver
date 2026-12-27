@@ -1971,6 +1971,103 @@ def main():
 
         print("PASS T15 (#1641): publish --check negative matrix, zero-Zig empty-HOME ready-built install, D2 third-party fallback, tampered-sig & ambiguous fail-closed, and no-match source fallback")
 
+        # ── T18 (#1836): a ready-built package whose entrypoint also has a build command ──
+        # No build runs for it, so the lock section stays no-build and `install` must not mark it as built.
+        ep_manifest = (
+            "package:\n"
+            "  name: pkg-ep\n"
+            "  version: 0.1.0\n"
+            "  license: Apache-2.0\n"
+            "bin:\n"
+            "  pkg-ep-cli: zig-out/bin/pkg-ep-cli\n"
+            "entrypoints:\n"
+            "  default:\n"
+            "    library: zig-out/lib/libpkgep{ext}\n"
+            "    symbol: pkg_ep\n"
+            "    build: zig build -Doptimize=ReleaseFast\n"
+        )
+        ep_repo = os.path.join(repo_dir, "packages/pkg-ep")
+        ep_stage = os.path.join(work, "t18-stage")
+        for d in (ep_repo, ep_stage):
+            os.makedirs(d)
+            with open(os.path.join(d, "quickpack.yaml"), "w") as f:
+                f.write(ep_manifest)
+            with open(os.path.join(d, "LICENSE"), "w") as f:
+                f.write("Apache License, Version 2.0\n")
+        with open(os.path.join(ep_repo, "build.zig"), "w") as f:
+            f.write("const std = @import(\"std\");\npub fn build(_: *std.Build) void {}\n")
+        run_cmd(["git", "add", "-A"], cwd=repo_dir)
+        run_cmd(["git", "commit", "-m", "add pkg-ep 0.1.0"], cwd=repo_dir)
+        run_cmd(["git", "push", "origin", "main"], cwd=repo_dir)
+        ep_bin_sha = compile_tiny_host_bin(os.path.join(ep_stage, "zig-out/bin/pkg-ep-cli"))
+        ep_tar = os.path.join(work, f"pkg-ep-0.1.0-{host_plat}.tar.gz")
+        run_cmd(["tar", "-C", ep_stage, "-czf", ep_tar, "quickpack.yaml", "LICENSE", "zig-out/bin/pkg-ep-cli"])
+        ep_meta = {
+            "schema": 1,
+            "kind": "prebuilt",
+            "os": host_os,
+            "arch": host_arch,
+            "binaries": [{"path": "zig-out/bin/pkg-ep-cli", "sha256": ep_bin_sha}],
+        }
+        if host_os == "macos":
+            ep_meta["min_os"] = "15.0"
+        with open(ep_tar + ".meta.json", "w") as f:
+            json.dump(ep_meta, f)
+        run_cmd([
+            qpk, "publish", "--apply", "--yes", "--package", "pkg-ep",
+            "--asset", ep_tar,
+        ], cwd=repo_dir, env=base_env)
+
+        ep_yaml = open(os.path.join(consumer_t14, "quickpack.yaml")).read().replace("pkg-prebuilt", "pkg-ep")
+        ep_failures = []
+
+        def ep_run(case, project, env, steps):
+            for step in steps:
+                r = run_cmd([qpk, *step, "--endpoint", "cpu"], cwd=project, env=env, check=False)
+                if r.returncode != 0:
+                    ep_failures.append(f"{case}: qpk {' '.join(step)}: rc {r.returncode}: {r.stderr.strip()[-300:]}")
+
+        def ep_project(case, yaml):
+            project = os.path.join(work, f"consumer-t18-{case}")
+            os.makedirs(project)
+            with open(os.path.join(project, "quickpack.yaml"), "w") as f:
+                f.write(yaml)
+            env = t14_env.copy()
+            env["QUICKPACK_HOME"] = os.path.join(work, f"t18-{case}-home")
+            return project, env
+
+        for case, yaml, steps in (
+            ("lock", ep_yaml, (["lock"], ["install"], ["verify"], ["install", "--frozen"], ["update"], ["verify"])),
+            ("add", ep_yaml.split("libs:")[0], (
+                ["add", "github:demo/monorepo//packages/pkg-ep@^0.1.0"], ["verify"], ["install"], ["verify"],
+            )),
+        ):
+            project, env = ep_project(case, yaml)
+            ep_run(case, project, env, steps)
+            lock_text = open(os.path.join(project, "quickpack.lock")).read()
+            if "build_mode: no-build" not in lock_text or "built: true" in lock_text:
+                ep_failures.append(f"{case}: a ready-built package is marked as built:\n{lock_text}")
+
+        # A build of another package puts the whole section into build mode. Then both entries are marked.
+        local_pkg = os.path.join(work, "t18-local")
+        os.makedirs(local_pkg)
+        with open(os.path.join(local_pkg, "quickpack.yaml"), "w") as f:
+            f.write("package:\n  name: local\n  version: 0.1.0\n  license: Apache-2.0\n")
+        with open(os.path.join(local_pkg, "LICENSE"), "w") as f:
+            f.write("Apache License, Version 2.0\n")
+        project, env = ep_project(
+            "mixed",
+            ep_yaml + f"  local:\n    source: path\n    path: {local_pkg}\n    build: \"echo built > marker\"\n",
+        )
+        ep_run("mixed", project, env, (["lock"], ["approve", "local"], ["install"], ["verify"], ["install", "--frozen"]))
+        lock_text = open(os.path.join(project, "quickpack.lock")).read()
+        if "build_mode: build\n" not in lock_text or lock_text.count("built: true") != 2:
+            ep_failures.append(f"mixed: expected a build section with two marked entries:\n{lock_text}")
+        if not os.path.isfile(os.path.join(project, ".quickpack/libs/local/marker")):
+            ep_failures.append("mixed: the local package was not built")
+        assert not ep_failures, "\n".join(ep_failures)
+        print("PASS T18 (#1836): install of a ready-built package with a build command, alone and beside a built package")
+
         # ── T15i (#1641 item 1 + #1550): Official pin immutability & missing ssh-keygen behavior ──
         # Serve an official `quicksilver-ai/monorepo` release signed with ephemeral OpenSSL PEM
         # and prove released `qpk` refuses it under EVERY attempted override (bare,
@@ -2372,6 +2469,504 @@ def main():
                 Path(p).write_bytes(raw)
 
         print("PASS T17 (#1865 + #1867): concurrent qpk trust writers, undecodable key refusal, legacy pre-D3 untrusted fallback")
+
+        # ── T18 (#1784 PR B): `source_only: true` skipped on ready-built install, walked on --from-source ──
+        pdir_so_rt = os.path.join(repo_dir, "packages/pkg-so-rt")
+        os.makedirs(pdir_so_rt, exist_ok=True)
+        with open(os.path.join(pdir_so_rt, "quickpack.yaml"), "w") as f:
+            f.write(
+                "package:\n"
+                "  name: pkg-so-rt\n"
+                "  version: 0.1.0\n"
+                "  kind: lib\n"
+                "  license: Apache-2.0\n"
+            )
+        pdir_so = os.path.join(repo_dir, "packages/pkg-so-pb")
+        os.makedirs(pdir_so, exist_ok=True)
+        so_manifest = (
+            "package:\n"
+            "  name: pkg-so-pb\n"
+            "  version: 0.1.0\n"
+            "  kind: lib\n"
+            "  license: Apache-2.0\n"
+            "bin:\n"
+            "  so-tool: bin/so-tool\n"
+            "scripts:\n"
+            "  build: \"echo built-from-source > built.marker\"\n"
+            "libs:\n"
+            "  untagged-build-lib:\n"
+            "    source: github\n"
+            "    repo: demo/monorepo\n"
+            "    subdir: packages/untagged-build-lib\n"
+            "    version: \"^9.9.9\"\n"
+            "    endpoints: [cpu]\n"
+            "    source_only: true\n"
+            "  pkg-so-rt:\n"
+            "    source: github\n"
+            "    repo: demo/monorepo\n"
+            "    subdir: packages/pkg-so-rt\n"
+            "    version: \"^0.1.0\"\n"
+            "    endpoints: [cpu]\n"
+        )
+        with open(os.path.join(pdir_so, "quickpack.yaml"), "w") as f:
+            f.write(so_manifest)
+        os.makedirs(os.path.join(pdir_so, "bin"), exist_ok=True)
+        with open(os.path.join(pdir_so, "bin/so-tool"), "w") as f:
+            f.write("#!/bin/sh\necho ok\n")
+        os.chmod(os.path.join(pdir_so, "bin/so-tool"), 0o755)
+        pdir_untagged = os.path.join(repo_dir, "packages/untagged-build-lib")
+        os.makedirs(pdir_untagged, exist_ok=True)
+        with open(os.path.join(pdir_untagged, "quickpack.yaml"), "w") as f:
+            f.write(
+                "package:\n"
+                "  name: untagged-build-lib\n"
+                "  version: 0.1.0\n"
+                "  publish: false\n"
+                "  kind: lib\n"
+                "  license: Apache-2.0\n"
+            )
+        pdir_so_missing = os.path.join(repo_dir, "packages/pkg-so-missing")
+        os.makedirs(os.path.join(pdir_so_missing, "bin"), exist_ok=True)
+        so_missing_manifest = (
+            "package:\n"
+            "  name: pkg-so-missing\n"
+            "  version: 0.1.0\n"
+            "  kind: lib\n"
+            "  license: Apache-2.0\n"
+            "bin:\n"
+            "  so-missing-tool: bin/so-missing-tool\n"
+            "libs:\n"
+            "  missing-ext-dep:\n"
+            "    source: github\n"
+            "    repo: demo/monorepo\n"
+            "    version: \"^8.8.8\"\n"
+            "    endpoints: [cpu]\n"
+        )
+        with open(os.path.join(pdir_so_missing, "quickpack.yaml"), "w") as f:
+            f.write(so_missing_manifest)
+        with open(os.path.join(pdir_so_missing, "bin/so-missing-tool"), "w") as f:
+            f.write("#!/bin/sh\necho ok\n")
+        os.chmod(os.path.join(pdir_so_missing, "bin/so-missing-tool"), 0o755)
+        run_cmd(["git", "add", "-A"], cwd=repo_dir)
+        run_cmd(["git", "commit", "-m", "add pkg-so-pb and pkg-so-missing for #1784 PR B"], cwd=repo_dir)
+        run_cmd(["git", "push", "origin", "main"], cwd=repo_dir)
+
+        def make_so_prebuilt(pkg_name: str, bin_rel: str, manifest_text: str):
+            st_dir = os.path.join(work, f"so-pb-stage-{pkg_name}-{hashlib.sha256(manifest_text.encode()).hexdigest()[:8]}")
+            os.makedirs(os.path.join(st_dir, os.path.dirname(bin_rel)), exist_ok=True)
+            with open(os.path.join(st_dir, "quickpack.yaml"), "w") as f:
+                f.write(manifest_text)
+            with open(os.path.join(st_dir, "LICENSE"), "w") as f:
+                f.write(APACHE_TEXT)
+            bpath = os.path.join(st_dir, bin_rel)
+            shutil.copyfile(os.path.join(pb_stage, "zig-out/bin/pkg-prebuilt-cli"), bpath)
+            os.chmod(bpath, 0o755)
+            bsha = hashlib.sha256(open(bpath, "rb").read()).hexdigest()
+            aname = f"{pkg_name}-0.1.0-{host_plat}.tar.gz"
+            atar = os.path.join(st_dir, aname)
+            run_cmd(["tar", "-C", st_dir, "-czf", atar, "LICENSE", "quickpack.yaml", bin_rel])
+            asha = hashlib.sha256(open(atar, "rb").read()).hexdigest()
+            mobj = {
+                "schema": 1,
+                "kind": "prebuilt",
+                "name": aname,
+                "sha256": asha,
+                "os": host_os,
+                "arch": host_arch,
+                "binaries": [{"path": bin_rel, "sha256": bsha}],
+                "toolchain": {"zig": "0.17.1"},
+            }
+            if host_os == "macos":
+                mobj["min_os"] = "15.0"
+            mpath = os.path.join(st_dir, f"{aname}.meta.json")
+            with open(mpath, "w") as f:
+                json.dump(mobj, f)
+            return atar, mpath
+
+        # B2: `qpk publish --check` refuses a prebuilt archive whose manifest declares a
+        # non-source_only same-repo `publish: false` sibling (single owner in qpk publish, no Python reader).
+        bad_so_manifest = so_manifest.replace("    source_only: true\n", "")
+        bad_so_tar, bad_so_meta = make_so_prebuilt("pkg-so-pb", "bin/so-tool", bad_so_manifest)
+        r_bad_pub = run_cmd(
+            [qpk, "publish", "--check", "--package", "pkg-so-pb", "--asset", f"{bad_so_tar}={bad_so_meta}"],
+            cwd=repo_dir,
+            env=base_env,
+            check=False,
+        )
+        assert r_bad_pub.returncode != 0 and "source_only: true" in r_bad_pub.stderr and "untagged-build-lib" in r_bad_pub.stderr, (
+            f"B2 publish --check must refuse non-source_only publish:false sibling: rc={r_bad_pub.returncode}\n{r_bad_pub.stderr}"
+        )
+
+        # Publish pkg-so-rt (runtime dep signed with ssh_sign_priv so demo trust verifies both).
+        r_pub_so_rt = run_cmd(
+            [qpk, "publish", "--apply", "--yes", "--package", "pkg-so-rt", "--sign-key", ssh_sign_priv],
+            cwd=repo_dir,
+            env=base_env,
+        )
+        assert "published pkg-so-rt-v0.1.0" in r_pub_so_rt.stdout, r_pub_so_rt.stdout
+
+        # Publish pkg-so-pb (package-root auto-built source archive + signed ready-built asset).
+        so_pb_tar, so_meta_path = make_so_prebuilt("pkg-so-pb", "bin/so-tool", so_manifest)
+        run_cmd(
+            [qpk, "publish", "--check", "--package", "pkg-so-pb", "--asset", f"{so_pb_tar}={so_meta_path}"],
+            cwd=repo_dir,
+            env=base_env,
+        )
+        r_pub_so = run_cmd(
+            [
+                qpk, "publish", "--apply", "--yes", "--package", "pkg-so-pb",
+                "--asset", f"{so_pb_tar}={so_meta_path}",
+                "--sign-key", ssh_sign_priv,
+            ],
+            cwd=repo_dir,
+            env=base_env,
+        )
+        assert "published pkg-so-pb-v0.1.0" in r_pub_so.stdout, r_pub_so.stdout
+
+        # Also publish pkg-so-missing (B3: ready-built package omitting source_only on an untagged dep).
+        so_miss_tar, so_miss_meta = make_so_prebuilt("pkg-so-missing", "bin/so-missing-tool", so_missing_manifest)
+        r_pub_miss = run_cmd(
+            [
+                qpk, "publish", "--apply", "--yes", "--package", "pkg-so-missing",
+                "--asset", f"{so_miss_tar}={so_miss_meta}",
+                "--sign-key", ssh_sign_priv,
+            ],
+            cwd=repo_dir,
+            env=base_env,
+        )
+        assert "published pkg-so-missing-v0.1.0" in r_pub_miss.stdout, r_pub_miss.stdout
+
+        so_consumer_yaml = (
+            "package:\n"
+            "  name: consumer-t18-pb\n"
+            "  version: 0.1.0\n"
+            "  license: Apache-2.0\n"
+            "libs:\n"
+            "  pkg-so-pb:\n"
+            "    source: github\n"
+            "    repo: demo/monorepo\n"
+            "    subdir: packages/pkg-so-pb\n"
+            "    version: \"^0.1.0\"\n"
+        )
+        t18_env = t14_env.copy()
+        t18_env["QUICKPACK_HOME"] = os.path.join(work, "t18-qpk-home")
+        os.makedirs(t18_env["QUICKPACK_HOME"], exist_ok=True)
+        run_cmd([qpk, "trust", "add", "demo", ssh_sign_pub], env=t18_env)
+
+        # Row 1: lock + install + warm `--frozen` (preflight uses single skipsSourceOnlyChild predicate).
+        c_so_pb = os.path.join(work, "consumer-t18-pb")
+        os.makedirs(c_so_pb, exist_ok=True)
+        with open(os.path.join(c_so_pb, "quickpack.yaml"), "w") as f:
+            f.write(so_consumer_yaml)
+        run_cmd([qpk, "lock", "--endpoint", "cpu"], cwd=c_so_pb, env=t18_env)
+        lock_so_pb = open(os.path.join(c_so_pb, "quickpack.lock")).read()
+        assert "pkg-so-pb:" in lock_so_pb, lock_so_pb
+        assert "pkg-so-rt:" in lock_so_pb, f"non-source_only runtime dep pkg-so-rt must still be walked:\n{lock_so_pb}"
+        assert "untagged-build-lib:" not in lock_so_pb, f"source_only dep must be skipped:\n{lock_so_pb}"
+        run_cmd([qpk, "install", "--endpoint", "cpu"], cwd=c_so_pb, env=t18_env)
+        assert not os.path.exists(os.path.join(c_so_pb, ".quickpack/libs/untagged-build-lib"))
+        run_cmd([qpk, "install", "--frozen", "--endpoint", "cpu"], cwd=c_so_pb, env=t18_env)
+
+        # Row 3a: warm `--offline` replay.
+        run_cmd([qpk, "install", "--offline", "--endpoint", "cpu"], cwd=c_so_pb, env=t18_env)
+
+        # Row 2: cold `--frozen` replay (clean project + fresh QUICKPACK_HOME).
+        t18_cold_env = t14_env.copy()
+        t18_cold_env["QUICKPACK_HOME"] = os.path.join(work, "t18-cold-home")
+        os.makedirs(t18_cold_env["QUICKPACK_HOME"], exist_ok=True)
+        run_cmd([qpk, "trust", "add", "demo", ssh_sign_pub], env=t18_cold_env)
+        run_cmd([qpk, "clean"], cwd=c_so_pb, env=t18_cold_env)
+        run_cmd([qpk, "install", "--frozen", "--endpoint", "cpu"], cwd=c_so_pb, env=t18_cold_env)
+
+        # Row 4: `qpk update pkg-so-pb`.
+        run_cmd([qpk, "update", "pkg-so-pb", "--endpoint", "cpu"], cwd=c_so_pb, env=t18_env)
+        lock_after_upd = open(os.path.join(c_so_pb, "quickpack.lock")).read()
+        assert "untagged-build-lib:" not in lock_after_upd and "pkg-so-rt:" in lock_after_upd, lock_after_upd
+
+        # Row 5 + Row 3b: no-match host (D3 lock equality, --frozen and cold --offline refuse).
+        so_rel_json_path = state.asset_path("pkg-so-pb-v0.1.0", "release.json")
+        so_sums_path = state.asset_path("pkg-so-pb-v0.1.0", "SHA256SUMS")
+        so_sig_path = state.asset_path("pkg-so-pb-v0.1.0", "SHA256SUMS.sig")
+        orig_so_rel = open(so_rel_json_path, "rb").read()
+        orig_so_sums = open(so_sums_path, "rb").read()
+        orig_so_sig = open(so_sig_path, "rb").read()
+        try:
+            other_os = "linux" if host_os == "macos" else "macos"
+            so_rel_mut = json.loads(orig_so_rel.decode("utf-8"))
+            for a_ent in so_rel_mut["assets"]:
+                if a_ent.get("kind") == "prebuilt":
+                    a_ent["os"] = other_os
+                    if other_os == "linux":
+                        a_ent.pop("min_os", None)
+                    else:
+                        a_ent["min_os"] = "15.0"
+            mut_bytes = (json.dumps(so_rel_mut, indent=2) + "\n").encode("utf-8")
+            with open(so_rel_json_path, "wb") as f:
+                f.write(mut_bytes)
+            mut_sha = hashlib.sha256(mut_bytes).hexdigest()
+            new_sums_lines = []
+            for ln in orig_so_sums.decode("utf-8").splitlines():
+                if ln.endswith("  release.json"):
+                    new_sums_lines.append(f"{mut_sha}  release.json")
+                else:
+                    new_sums_lines.append(ln)
+            with open(so_sums_path, "wb") as f:
+                f.write(("\n".join(new_sums_lines) + "\n").encode("utf-8"))
+            if os.path.exists(so_sig_path):
+                os.remove(so_sig_path)
+            run_cmd(["ssh-keygen", "-Y", "sign", "-f", ssh_sign_priv, "-n", "qpk-release", so_sums_path])
+
+            c_so_nm = os.path.join(work, "consumer-t18-nomatch")
+            os.makedirs(c_so_nm, exist_ok=True)
+            with open(os.path.join(c_so_nm, "quickpack.yaml"), "w") as f:
+                f.write(so_consumer_yaml)
+            nm_t18_env = t14_env.copy()
+            nm_t18_env["QUICKPACK_HOME"] = os.path.join(work, "t18-nomatch-home")
+            os.makedirs(nm_t18_env["QUICKPACK_HOME"], exist_ok=True)
+            run_cmd([qpk, "trust", "add", "demo", ssh_sign_pub], env=nm_t18_env)
+            run_cmd([qpk, "lock", "--endpoint", "cpu"], cwd=c_so_nm, env=nm_t18_env)
+            lock_so_nm = open(os.path.join(c_so_nm, "quickpack.lock")).read()
+            assert lock_so_nm == lock_so_pb, f"D3 lockfiles diverged between ready-built and no-match hosts:\n--- PB ---\n{lock_so_pb}\n--- NM ---\n{lock_so_nm}"
+
+            r_nm_frozen = run_cmd([qpk, "install", "--frozen", "--endpoint", "cpu"], cwd=c_so_nm, env=nm_t18_env, check=False)
+            assert (
+                r_nm_frozen.returncode != 0
+                and "has no ready-built release asset available" in r_nm_frozen.stderr
+                and "untagged-build-lib" in r_nm_frozen.stderr
+                and "qpk lock --from-source" in r_nm_frozen.stderr
+                and "UnboundEdge" not in r_nm_frozen.stderr
+            ), f"expected B1 refusal on no-match host: rc={r_nm_frozen.returncode}\n{r_nm_frozen.stderr}"
+            assert not os.path.exists(os.path.join(c_so_nm, ".quickpack/libs/pkg-so-pb/built.marker"))
+
+            # Row 3b (B1-r): cold `--offline` on no-match host (store/src populated) MUST also refuse with B1 message!
+            run_cmd([qpk, "clean"], cwd=c_so_nm, env=nm_t18_env)
+            r_nm_off = run_cmd([qpk, "install", "--offline", "--endpoint", "cpu"], cwd=c_so_nm, env=nm_t18_env, check=False)
+            assert (
+                r_nm_off.returncode != 0
+                and "has no ready-built release asset available" in r_nm_off.stderr
+                and "untagged-build-lib" in r_nm_off.stderr
+                and "qpk lock --from-source" in r_nm_off.stderr
+                and "UnboundEdge" not in r_nm_off.stderr
+            ), f"expected B1-r refusal on cold --offline (no-match host): rc={r_nm_off.returncode}\n{r_nm_off.stderr}"
+            assert not os.path.exists(os.path.join(c_so_nm, ".quickpack/libs/pkg-so-pb/built.marker"))
+        finally:
+            with open(so_rel_json_path, "wb") as f:
+                f.write(orig_so_rel)
+            with open(so_sums_path, "wb") as f:
+                f.write(orig_so_sums)
+            with open(so_sig_path, "wb") as f:
+                f.write(orig_so_sig)
+
+        # Row 3c: cold `--offline` on matching host (store/src populated).
+        run_cmd([qpk, "clean"], cwd=c_so_pb, env=nm_t18_env)
+        r_pb_off = run_cmd([qpk, "install", "--offline", "--endpoint", "cpu"], cwd=c_so_pb, env=nm_t18_env, check=False)
+        assert (
+            r_pb_off.returncode != 0
+            and "has no ready-built release asset available" in r_pb_off.stderr
+            and "untagged-build-lib" in r_pb_off.stderr
+            and "qpk lock --from-source" in r_pb_off.stderr
+            and "UnboundEdge" not in r_pb_off.stderr
+        ), f"expected B1-r refusal on cold --offline (matching host): rc={r_pb_off.returncode}\n{r_pb_off.stderr}"
+        assert not os.path.exists(os.path.join(c_so_pb, ".quickpack/libs/pkg-so-pb/built.marker"))
+
+        # Row 3d: `QPK_GITHUB_API_URL=off` cold install against `.prebuilt` lock.
+        apioff_env = t18_env.copy()
+        apioff_env["QPK_GITHUB_API_URL"] = "off"
+        apioff_env["QUICKPACK_HOME"] = os.path.join(work, "t18-apioff-home")
+        os.makedirs(apioff_env["QUICKPACK_HOME"], exist_ok=True)
+        run_cmd([qpk, "trust", "add", "demo", ssh_sign_pub], env=apioff_env)
+        run_cmd([qpk, "clean"], cwd=c_so_pb, env=apioff_env)
+        r_apioff = run_cmd([qpk, "install", "--endpoint", "cpu"], cwd=c_so_pb, env=apioff_env, check=False)
+        assert (
+            r_apioff.returncode != 0
+            and "has no ready-built release asset available" in r_apioff.stderr
+            and "untagged-build-lib" in r_apioff.stderr
+            and "qpk lock --from-source" in r_apioff.stderr
+            and "UnboundEdge" not in r_apioff.stderr
+        ), f"expected B1-r refusal on QPK_GITHUB_API_URL=off: rc={r_apioff.returncode}\n{r_apioff.stderr}"
+        assert not os.path.exists(os.path.join(c_so_pb, ".quickpack/libs/pkg-so-pb/built.marker"))
+
+        # Row 3e: untrusted third-party publisher fallback.
+        untrusted_env = t14_env.copy()
+        untrusted_env["HOME"] = os.path.join(work, "t18-untrusted-user-home")
+        os.makedirs(untrusted_env["HOME"], exist_ok=True)
+        untrusted_env["QUICKPACK_HOME"] = os.path.join(work, "t18-untrusted-home")
+        os.makedirs(untrusted_env["QUICKPACK_HOME"], exist_ok=True)
+        run_cmd([qpk, "clean"], cwd=c_so_pb, env=untrusted_env)
+        r_untrusted = run_cmd([qpk, "install", "--frozen", "--endpoint", "cpu"], cwd=c_so_pb, env=untrusted_env, check=False)
+        assert (
+            r_untrusted.returncode != 0
+            and "has no ready-built release asset available" in r_untrusted.stderr
+            and "untagged-build-lib" in r_untrusted.stderr
+            and "qpk lock --from-source" in r_untrusted.stderr
+            and "UnboundEdge" not in r_untrusted.stderr
+        ), f"expected B1-r refusal on untrusted publisher fallback: rc={r_untrusted.returncode}\n{r_untrusted.stderr}"
+        assert not os.path.exists(os.path.join(c_so_pb, ".quickpack/libs/pkg-so-pb/built.marker"))
+
+        # Restore c_so_pb online install so state stays clean.
+        run_cmd([qpk, "install", "--frozen", "--endpoint", "cpu"], cwd=c_so_pb, env=t18_env)
+
+        # Row 6: `--from-source` on the EXACT SAME GitHub dependency walks `source_only: true` dep!
+        c_so_src = os.path.join(work, "consumer-t18-src")
+        os.makedirs(c_so_src, exist_ok=True)
+        with open(os.path.join(c_so_src, "quickpack.yaml"), "w") as f:
+            f.write(so_consumer_yaml)
+        r_so_src = run_cmd([qpk, "lock", "--local", "--endpoint", "cpu", "--from-source"], cwd=c_so_src, env=t18_env, check=False)
+        assert r_so_src.returncode != 0 and "untagged-build-lib" in r_so_src.stderr, (
+            f"--from-source on github dep must walk source_only dep: rc={r_so_src.returncode}\n{r_so_src.stderr}"
+        )
+
+        # Row 7: ready-built package at depth 2 (`consumer -> mid-lib -> pkg-so-pb -> untagged-build-lib`).
+        mid_dir = os.path.join(work, "mid-lib-t18")
+        os.makedirs(mid_dir, exist_ok=True)
+        with open(os.path.join(mid_dir, "LICENSE"), "w") as f:
+            f.write(APACHE_TEXT)
+        with open(os.path.join(mid_dir, "quickpack.yaml"), "w") as f:
+            f.write(
+                "package:\n"
+                "  name: mid-lib\n"
+                "  version: 0.1.0\n"
+                "  license: Apache-2.0\n"
+                "libs:\n"
+                "  pkg-so-pb:\n"
+                "    source: github\n"
+                "    repo: demo/monorepo\n"
+                "    subdir: packages/pkg-so-pb\n"
+                "    version: \"^0.1.0\"\n"
+            )
+        c_so_d2 = os.path.join(work, "consumer-t18-depth2")
+        os.makedirs(c_so_d2, exist_ok=True)
+        with open(os.path.join(c_so_d2, "quickpack.yaml"), "w") as f:
+            f.write(
+                "package:\n"
+                "  name: consumer-t18-d2\n"
+                "  version: 0.1.0\n"
+                "  license: Apache-2.0\n"
+                "libs:\n"
+                "  mid-lib:\n"
+                "    source: path\n"
+                f"    path: {mid_dir}\n"
+            )
+        run_cmd([qpk, "lock", "--endpoint", "cpu"], cwd=c_so_d2, env=t18_env)
+        lock_d2 = open(os.path.join(c_so_d2, "quickpack.lock")).read()
+        assert "pkg-so-pb:" in lock_d2 and "pkg-so-rt:" in lock_d2 and "untagged-build-lib:" not in lock_d2, lock_d2
+        run_cmd([qpk, "install", "--endpoint", "cpu"], cwd=c_so_d2, env=t18_env)
+        run_cmd([qpk, "install", "--frozen", "--endpoint", "cpu"], cwd=c_so_d2, env=t18_env)
+
+        # Row 8 (B3): ready-built package missing `source_only: true` emits clear requester + publisher fix message.
+        c_so_miss = os.path.join(work, "consumer-t18-missing-flag")
+        os.makedirs(c_so_miss, exist_ok=True)
+        with open(os.path.join(c_so_miss, "quickpack.yaml"), "w") as f:
+            f.write(
+                "package:\n"
+                "  name: consumer-t18-missing\n"
+                "  version: 0.1.0\n"
+                "  license: Apache-2.0\n"
+                "libs:\n"
+                "  pkg-so-missing:\n"
+                "    source: github\n"
+                "    repo: demo/monorepo\n"
+                "    subdir: packages/pkg-so-missing\n"
+                "    version: \"^0.1.0\"\n"
+            )
+        r_miss = run_cmd([qpk, "lock", "--local", "--endpoint", "cpu"], cwd=c_so_miss, env=t18_env, check=False)
+        assert (
+            r_miss.returncode != 0
+            and "ready-built package 'pkg-so-missing'" in r_miss.stderr
+            and "missing-ext-dep" in r_miss.stderr
+            and "source_only: true" in r_miss.stderr
+        ), f"expected B3 ready-built requester diagnostic: rc={r_miss.returncode}\n{r_miss.stderr}"
+
+        print("PASS T18 (#1784 PR B): lock/install/warm+cold --frozen/--offline/update/no-match/from-source/depth-2 + B2 publish & B3 diagnostics")
+
+        # ── T19 (#1810): single-owner validator rejects +build and >128-char derived names in --check and --apply ──
+        long_pkg_name = "p" * 115
+        for pkg_dir_name, pkg_name, pkg_ver, expect_substr in [
+            ("pkg-build-meta", "pkg-build-meta", "0.1.0+build.1", "SemVer +build metadata is not allowed"),
+            ("pkg-long-name", long_pkg_name, "0.1.0", "is too long (135 bytes; max 128 bytes)"),
+        ]:
+            pdir = os.path.join(repo_dir, "packages", pkg_dir_name)
+            os.makedirs(pdir, exist_ok=True)
+            with open(os.path.join(pdir, "quickpack.yaml"), "w") as f:
+                f.write(f"package:\n  name: {pkg_name}\n  version: {pkg_ver}\n  license: Apache-2.0\n")
+            run_cmd(["git", "add", "-A"], cwd=repo_dir)
+            run_cmd(["git", "commit", "-m", f"add {pkg_dir_name} for #1810"], cwd=repo_dir)
+            run_cmd(["git", "push", "origin", "main"], cwd=repo_dir)
+            for mode_args in (["--check"], ["--apply", "--yes"]):
+                r_ref = run_cmd(
+                    [qpk, "publish", *mode_args, "--package", pkg_name],
+                    cwd=repo_dir,
+                    env=base_env,
+                    check=False,
+                )
+                assert r_ref.returncode != 0 and expect_substr in r_ref.stderr, (
+                    f"expected #1810 refusal for {pkg_name} {mode_args}: rc={r_ref.returncode}\n{r_ref.stderr}"
+                )
+            tag_name = f"{pkg_name}-v{pkg_ver}"
+            assert tag_name not in state.releases, f"refused {pkg_name} must not create release"
+            r_tag_chk = run_cmd(["git", "rev-parse", "--verify", "--quiet", f"refs/tags/{tag_name}"], cwd=repo_dir, check=False)
+            assert r_tag_chk.returncode != 0, f"refused {pkg_name} must not create local tag"
+
+        # B1+B3: already-published release with +build version (safe source_archive) or >128-char
+        # source_archive refuses at install with a clear diagnostic naming tag, field, bad value,
+        # rule, and republish guidance (never bare `error: CommandFailed`).
+        pb_rel_json_p = state.asset_path("pkg-prebuilt-v0.1.0", "release.json")
+        pb_sums_p = state.asset_path("pkg-prebuilt-v0.1.0", "SHA256SUMS")
+        pb_sig_p = state.asset_path("pkg-prebuilt-v0.1.0", "SHA256SUMS.sig")
+        orig_pb_rel = open(pb_rel_json_p, "rb").read()
+        orig_pb_sums = open(pb_sums_p, "rb").read()
+        orig_pb_sig = open(pb_sig_p, "rb").read()
+        try:
+            t19_c = os.path.join(work, "consumer-t19-diag")
+            os.makedirs(t19_c, exist_ok=True)
+            shutil.copyfile(os.path.join(consumer_t14, "quickpack.yaml"), os.path.join(t19_c, "quickpack.yaml"))
+            t19_env = t14_env.copy()
+            t19_env["QUICKPACK_HOME"] = os.path.join(work, "t19-qpk-home")
+            os.makedirs(t19_env["QUICKPACK_HOME"], exist_ok=True)
+
+            for mut_kind, mut_fn, expect_fields in [
+                (
+                    "plus-build-version",
+                    lambda obj: obj.update({"version": "0.1.0+build.1"}),
+                    ("pkg-prebuilt-v0.1.0", "invalid version '0.1.0+build.1'", "1..128 ASCII", "republish without +build"),
+                ),
+                (
+                    "long-source-archive",
+                    lambda obj: obj.update({"source_archive": ("x" * 125) + ".tar.gz"}),
+                    ("pkg-prebuilt-v0.1.0", "invalid source_archive", "1..128 ASCII", "republish with a shorter"),
+                ),
+            ]:
+                mut_obj = json.loads(orig_pb_rel.decode("utf-8"))
+                mut_fn(mut_obj)
+                mut_b = (json.dumps(mut_obj, indent=2) + "\n").encode("utf-8")
+                with open(pb_rel_json_p, "wb") as f:
+                    f.write(mut_b)
+                mut_sha = hashlib.sha256(mut_b).hexdigest()
+                sums_lines = [
+                    f"{mut_sha}  release.json" if ln.endswith("  release.json") else ln
+                    for ln in orig_pb_sums.decode("utf-8").splitlines()
+                ]
+                with open(pb_sums_p, "wb") as f:
+                    f.write(("\n".join(sums_lines) + "\n").encode("utf-8"))
+                if os.path.exists(pb_sig_p):
+                    os.remove(pb_sig_p)
+                run_cmd(["ssh-keygen", "-Y", "sign", "-f", ssh_sign_priv, "-n", "qpk-release", pb_sums_p])
+
+                r_inst_bad = run_cmd([qpk, "lock", "--local", "--endpoint", "cpu"], cwd=t19_c, env=t19_env, check=False)
+                assert r_inst_bad.returncode != 0, f"expected install refusal for {mut_kind}"
+                for needle in expect_fields:
+                    assert needle in r_inst_bad.stderr, (
+                        f"missing {needle!r} in stderr for {mut_kind}:\n{r_inst_bad.stderr}"
+                    )
+        finally:
+            with open(pb_rel_json_p, "wb") as f:
+                f.write(orig_pb_rel)
+            with open(pb_sums_p, "wb") as f:
+                f.write(orig_pb_sums)
+            with open(pb_sig_p, "wb") as f:
+                f.write(orig_pb_sig)
+
+        print("PASS T19 (#1810): publish --check/--apply and install share single-owner version/asset validation with clear diagnostics")
 
         srv.shutdown()
         print("test-qpk-publish-release: ALL CHECKS PASSED")

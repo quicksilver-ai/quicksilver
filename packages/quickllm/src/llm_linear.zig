@@ -14,7 +14,7 @@ const metal_units = @import("metal_units");
 const llm_linear_kernels = metal_units.llm_linear_kernels;
 const qs = @import("quicksilver");
 const fusion = @import("llm_fusion.zig");
-const fused = qs.ext.llm;
+const fused = @import("quickgroup_llm_host").llm;
 const Tensor = qs.Tensor;
 const Error = qs.Error;
 

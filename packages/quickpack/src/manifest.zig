@@ -32,11 +32,11 @@ pub const PACKAGE_KEYS = [_][]const u8{
 };
 pub const ENTRYPOINT_KEYS = [_][]const u8{ "library", "symbol", "shutdown_symbol", "build", "target", "arch" };
 pub const DEP_KEYS = [_][]const u8{
-    "kind",               "source",  "repo",     "url",   "path",
-    "subdir",             "version", "tag",      "rev",   "sha256",
-    "build",              "limits",  "optional", "size",  "endpoints",
-    "target",             "adapter", "patches",  "files", "entrypoints",
-    "endpoint_overrides",
+    "kind",        "source",             "repo",     "url",         "path",
+    "subdir",      "version",            "tag",      "rev",         "sha256",
+    "build",       "limits",             "optional", "source_only", "size",
+    "endpoints",   "target",             "adapter",  "patches",     "files",
+    "entrypoints", "endpoint_overrides",
 };
 pub const PATCH_MAP_KEYS = [_][]const u8{ "path", "src", "replace" };
 pub const LIMITS_KEYS = [_][]const u8{ "entries", "bytes" };
@@ -78,10 +78,10 @@ pub const LOCK_V4_ENTRY_KEYS = [_][]const u8{
 /// machine-local post-build `sha256:` (built outputs are verified via `.quickpack/.qpk-receipt`),
 /// requiring `prepared_sha256` on every entry, and recording `built: true` when a build ran.
 pub const LOCK_V5_ENTRY_KEYS = [_][]const u8{
-    "kind",                 "source",          "resolved",      "subdir",
-    "base_identity_sha256", "commit",          "tag",           "archive_name",
-    "archive_kind",         "archive_sha256",  "adapter",       "patches",
-    "limits",               "install_path",    "source_sha256", "prepared_sha256",
+    "kind",                 "source",         "resolved",      "subdir",
+    "base_identity_sha256", "commit",         "tag",           "archive_name",
+    "archive_kind",         "archive_sha256", "adapter",       "patches",
+    "limits",               "install_path",   "source_sha256", "prepared_sha256",
     "built",                "edges",
 };
 pub const LOCK_EDGE_KEYS = [_][]const u8{ "from", "want", "tag", "request_sha256" };
@@ -127,6 +127,9 @@ pub const SourceKind = enum {
     }
 };
 
+/// Maximum byte length of a safe single-component package, version, or release asset name.
+pub const MAX_SAFE_NAME_LEN: usize = 128;
+
 /// Human-readable summary of the `isSafeName` character and structure rules.
 pub const PACKAGE_NAME_RULES = "allowed: 1..128 ASCII [A-Za-z0-9._-], no leading '-', not '.' or '..', no '..', and not a .git metadata name";
 
@@ -134,7 +137,7 @@ pub const PACKAGE_NAME_RULES = "allowed: 1..128 ASCII [A-Za-z0-9._-], no leading
 /// non-empty, ASCII `[A-Za-z0-9._-]`, not `.`/`..`, no `..`, not starting with `-`,
 /// and not matching `isGitMetadataSegment`.
 pub fn isSafeName(s: []const u8) bool {
-    if (s.len == 0 or s.len > 128) return false;
+    if (s.len == 0 or s.len > MAX_SAFE_NAME_LEN) return false;
     if (s[0] == '-' or std.mem.eql(u8, s, ".") or std.mem.eql(u8, s, "..")) return false;
     if (std.mem.indexOf(u8, s, "..") != null) return false;
     if (isGitMetadataSegment(s)) return false;
@@ -150,6 +153,68 @@ pub fn validatePackageName(name: []const u8) error{InvalidName}!void {
     if (!isSafeName(name)) {
         std.debug.print("qpk: invalid package.name '{s}' ({s})\n", .{ name, PACKAGE_NAME_RULES });
         return error.InvalidName;
+    }
+}
+
+/// Single owner for validating release asset filenames (`release.json`, `SHA256SUMS`,
+/// `qpk publish`, and consumer `release_fetch`) (#1810).
+pub fn isSafeReleaseAssetName(name: []const u8) bool {
+    return isSafeName(name);
+}
+
+/// Single owner for validating published release version strings (`qpk publish` and
+/// consumer `release_fetch`): forbids SemVer `+build` metadata and `>128`-char strings
+/// so every published version can be named and consumed deterministically (#1810).
+pub fn isSafeReleaseVersion(ver: []const u8) bool {
+    return isSafeName(ver);
+}
+
+/// Single publish-time validator ensuring package version and derived source archive
+/// filename satisfy the exact same grammar the release reader enforces (#1810).
+pub fn validatePublishReleaseNames(
+    a: Allocator,
+    pkg_name: []const u8,
+    canonical_ver: []const u8,
+    supplied_source_archive: ?[]const u8,
+) error{ InvalidVersion, InvalidAsset, OutOfMemory }!void {
+    if (!isSafeReleaseVersion(canonical_ver)) {
+        if (canonical_ver.len > MAX_SAFE_NAME_LEN) {
+            std.debug.print(
+                "qpk publish: release version '{s}' for '{s}' is too long ({d} bytes; max {d} bytes)\n",
+                .{ canonical_ver, pkg_name, canonical_ver.len, MAX_SAFE_NAME_LEN },
+            );
+        } else if (std.mem.indexOfScalar(u8, canonical_ver, '+') != null) {
+            std.debug.print(
+                "qpk publish: release version '{s}' for '{s}' is not a safe release version (SemVer +build metadata is not allowed; {s})\n",
+                .{ canonical_ver, pkg_name, PACKAGE_NAME_RULES },
+            );
+        } else {
+            std.debug.print(
+                "qpk publish: release version '{s}' for '{s}' is not a safe release version ({s})\n",
+                .{ canonical_ver, pkg_name, PACKAGE_NAME_RULES },
+            );
+        }
+        return error.InvalidVersion;
+    }
+    const src_name = if (supplied_source_archive) |supplied|
+        try a.dupe(u8, std.fs.path.basename(supplied))
+    else
+        try std.fmt.allocPrint(a, "{s}-{s}-source.tar.gz", .{ pkg_name, canonical_ver });
+    defer a.free(src_name);
+    if (!isSafeReleaseAssetName(src_name) or !std.mem.endsWith(u8, src_name, ".tar.gz")) {
+        const src_label = if (supplied_source_archive != null) "source archive name" else "derived source archive name";
+        if (src_name.len > MAX_SAFE_NAME_LEN) {
+            std.debug.print(
+                "qpk publish: {s} '{s}' for '{s}' is too long ({d} bytes; max {d} bytes)\n",
+                .{ src_label, src_name, pkg_name, src_name.len, MAX_SAFE_NAME_LEN },
+            );
+        } else {
+            std.debug.print(
+                "qpk publish: {s} '{s}' for '{s}' is not a safe release asset name ({s})\n",
+                .{ src_label, src_name, pkg_name, PACKAGE_NAME_RULES },
+            );
+        }
+        return error.InvalidAsset;
     }
 }
 
@@ -1216,6 +1281,9 @@ pub const DepSpec = struct {
     build_cmd: ?BuildSpec = null,
     archive_limits: ?DepLimits = null,
     optional: bool = false,
+    /// Build-time dependency needed only when building the declaring package from source (#1784).
+    /// Skipped (not fetched, built, or locked) when the parent package is satisfied by a ready-built archive.
+    source_only: bool = false,
     size: ?[]u8 = null,
     endpoints: std.ArrayListUnmanaged([]u8) = .empty,
     adapter_recipe: ?[]u8 = null,
@@ -1257,6 +1325,7 @@ pub const DepSpec = struct {
             .ref_from_default = self.ref_from_default,
             .archive_limits = self.archive_limits,
             .optional = self.optional,
+            .source_only = self.source_only,
         };
         errdefer out.deinit(a);
         if (self.size) |s| out.size = try a.dupe(u8, s);
@@ -1941,6 +2010,9 @@ pub const Manifest = struct {
                 if (d.optional) {
                     try w.writeAll("    optional: true\n");
                 }
+                if (d.source_only) {
+                    try w.writeAll("    source_only: true\n");
+                }
                 if (d.size) |sz| {
                     try w.writeAll("    size: ");
                     try qsyaml.writeScalar(w, sz);
@@ -2137,6 +2209,16 @@ fn parseDepFromMap(
             return error.InvalidManifest;
         }
         dep.optional = opt_v;
+    }
+    if (entries.getOptionalBool("source_only", null) catch return error.InvalidManifest) |so_v| {
+        if (so_v and dep.kind != .lib and dep.kind != .kernel) {
+            std.debug.print("qpk: 'source_only: true' is only supported on libs and kernels dependencies (got '{s}' on '{s}')\n", .{
+                dep.kind.sectionPrefix(),
+                name,
+            });
+            return error.InvalidManifest;
+        }
+        dep.source_only = so_v;
     }
     if (entries.get("size")) |sz_node| {
         if (!sz_node.isNull()) {
@@ -4224,7 +4306,12 @@ pub const LockSection = struct {
         try validateLockEntries(a, self.entries.items, true);
         if (self.build_mode == .no_build) {
             for (self.entries.items) |*e| {
-                if (e.built) return error.InvalidLockfile;
+                if (!e.built) continue;
+                std.debug.print(
+                    "qpk: invalid lock section '{s}': '{s}' is marked built: true, but the section has build_mode: no-build\n",
+                    .{ self.key, e.name },
+                );
+                return error.InvalidLockfile;
             }
         }
     }
@@ -5156,6 +5243,41 @@ test "error-path: formatHumanSizeAlloc, DepSpec.formatSourceDisplayAlloc" {
         \\    optional: true
         \\
     ));
+    // #1784 PR B: source_only: true round-trips on libs and kernels, and fails closed on runtime sections.
+    {
+        var sm = try Manifest.parseFromYaml(gpa,
+            \\package:
+            \\  name: so-demo
+            \\  version: 0.1.0
+            \\libs:
+            \\  build_lib:
+            \\    source: path:./lib
+            \\    source_only: true
+            \\  rt_lib:
+            \\    source: path:./rt
+            \\kernels:
+            \\  k_src:
+            \\    source: path:./k
+            \\    source_only: true
+            \\
+        );
+        defer sm.deinit();
+        try std.testing.expect(sm.findDepConst("build_lib").?.source_only);
+        try std.testing.expect(!sm.findDepConst("rt_lib").?.source_only);
+        try std.testing.expect(sm.findDepConst("k_src").?.source_only);
+        const ser = try sm.serialize(gpa);
+        defer gpa.free(ser);
+        var sm2 = try Manifest.parseFromYaml(gpa, ser);
+        defer sm2.deinit();
+        try std.testing.expect(sm2.findDepConst("build_lib").?.source_only);
+        try std.testing.expect(!sm2.findDepConst("rt_lib").?.source_only);
+        try std.testing.expect(sm2.findDepConst("k_src").?.source_only);
+    }
+    for ([_][]const u8{ "weights", "backends", "models" }) |sec| {
+        const bad_so = try std.fmt.allocPrint(gpa, "{s}:\n  bad:\n    source: path:./x\n    source_only: true\n", .{sec});
+        defer gpa.free(bad_so);
+        try std.testing.expectError(error.InvalidManifest, Manifest.parseFromYaml(gpa, bad_so));
+    }
     // Zero / empty / control-char sizes are rejected.
     try std.testing.expectError(error.InvalidManifest, Manifest.parseFromYaml(gpa,
         \\weights:
@@ -5209,5 +5331,30 @@ test "error-path: parsePinnedFilesMap, PinnedFile.clone" {
             cloned.deinit(a);
         }
     }.runCheck, .{fmap});
+    try std.testing.expect(runs >= 2);
+}
+
+test "error-path: validatePublishReleaseNames" {
+    const qsgate = @import("qsgate");
+    const gpa = std.testing.allocator;
+    try validatePublishReleaseNames(gpa, "demo", "0.1.0", null);
+    try validatePublishReleaseNames(gpa, "demo", "0.1.0-rc.1", null);
+    try std.testing.expectError(
+        error.InvalidVersion,
+        validatePublishReleaseNames(gpa, "demo", "0.1.0+build.1", null),
+    );
+    const long_name_buf: [115]u8 = @splat('p');
+    const long_name: []const u8 = &long_name_buf;
+    try std.testing.expect(isSafeName(long_name));
+    try std.testing.expectError(
+        error.InvalidAsset,
+        validatePublishReleaseNames(gpa, long_name, "0.1.0", null),
+    );
+    const runs = try qsgate.run(struct {
+        fn body(a: Allocator) !void {
+            try validatePublishReleaseNames(a, "demo", "0.1.0", null);
+            try validatePublishReleaseNames(a, "demo", "0.1.0", "/tmp/demo-0.1.0-source.tar.gz");
+        }
+    }.body, .{});
     try std.testing.expect(runs >= 2);
 }
