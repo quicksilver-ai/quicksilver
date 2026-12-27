@@ -13,7 +13,7 @@ Start with the [roadmap](docs/EPIC.md). [docs/ARCHITECTURE.md](docs/ARCHITECTURE
 
 ## Core Runtime and MLX-Compatible ABI
 
-The `quicksilver` module (`src/root.zig`) and the `libquicksilver` library hold the runtime. [ARCHITECTURE.md](docs/ARCHITECTURE.md#1-runtime-layers-and-abstractions) describes its layers. The general operations are in `src/ops.zig`, and the fused LLM operations are in `src/ext/llm.zig`; the `pub fn` declarations in each file give the current set. The module [`quickmlx`](packages/quickmlx/README.md) and the `mlx_*` C exports give partial MLX compatibility ([MLX-compatible ABI](docs/ARCHITECTURE.md#2-mlx-compatible-abi)).
+The `quicksilver` module (`src/root.zig`) and the `libquicksilver` library hold the runtime. [ARCHITECTURE.md](docs/ARCHITECTURE.md#1-runtime-layers-and-abstractions) describes its layers. The general operations are in `packages/groups/ops/src/ops.zig`, and the fused LLM operations are in `packages/groups/llm/src/llm.zig`; the `pub fn` declarations in each file give the current set. The module [`quickmlx`](packages/quickmlx/README.md) and the `mlx_*` C exports give partial MLX compatibility ([MLX-compatible ABI](docs/ARCHITECTURE.md#2-mlx-compatible-abi)).
 
 ## MemPool Warmbuffer
 

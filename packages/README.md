@@ -65,7 +65,7 @@ Without a version, `qpk` takes the newest commit of the branch `main`. To choose
 | fsopen, qsenv, qsgate, qslifecycle, qsyaml, quickcache, quickdevice, quickengine, quickstream, quickterm | Works. Each README lists the commands. |
 | quickmetal | Run `qpk add backend:metal`, then `qpk install` to build it. |
 | quickcuda | Run `qpk add backend:cuda` on a computer with an NVIDIA GPU, then `qpk install`. We have not tested this. |
-| qsrv, from quickserve | Fails ([#1783](https://github.com/quicksilver-ai/quicksilver/issues/1783), [#1784](https://github.com/quicksilver-ai/quicksilver/issues/1784)). |
+| qsrv, from quickserve | Fails ([#1784](https://github.com/quicksilver-ai/quicksilver/issues/1784)). |
 | quickbatch, quickdraft, quickllm, quickmlx, quickquant, quicktok, quickweights, mlx_stock_metal and the kernel groups except `common` | Fails ([#1784](https://github.com/quicksilver-ai/quicksilver/issues/1784)). |
 | quickformats, and the kernel group `common` | Downloads the source, but you cannot use it alone. |
 | quickhip, quickrdna4 | Not accepted as a backend. |

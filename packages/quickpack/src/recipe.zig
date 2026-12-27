@@ -410,6 +410,7 @@ pub fn loadDeviceProfileFile(
         fsopen.Error.AccessDenied,
         fsopen.Error.ReadOnlyFs,
         fsopen.Error.NoSpace,
+        fsopen.Error.FileSizeLimit,
         fsopen.Error.Io,
         => return err,
         error.OutOfMemory => return error.OutOfMemory,

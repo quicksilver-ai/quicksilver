@@ -8,9 +8,6 @@
 //!   - GPU timeline `Event` (`MTLSharedEvent` / `CUevent` / `hipEvent_t`) with external pointer bridge
 //!   - 16 KB zero-copy `WrapCache` (`wrapTensor`, `wrapReadOnlyInline`, draining `invalidateRange`)
 //!   - Multi-target `KernelBundle` (`.msl`, `.cuda_c`, `.hip_c`, `.hsaco`) & `PipelineCache`
-//!   - Deterministic fused LLM ops (`embedTakeTile`, row-invariant `q4G64Gemm`, `stridedSliceCopy`,
-//!     causal GQA `denseSdpa`, `fillAny`, `cast`, `sigmoid`, `tileBf16`, `copyStrided`)
-
 pub const backend = @import("../backend/backend.zig");
 pub const types = @import("../types.zig");
 pub const hold = @import("../lifecycle/hold.zig");
@@ -21,12 +18,7 @@ pub const buffer = @import("../buffer.zig");
 pub const arena = @import("../arena.zig");
 pub const encoder = @import("../encoder.zig");
 pub const verify_readonly = @import("../verify_readonly.zig");
-pub const ops = @import("../ops.zig");
-pub const mlx_nax_gemm = @import("../mlx_nax_gemm.zig");
-pub const mlx_nax_sdpa = @import("../mlx_nax_sdpa.zig");
-pub const mlx_sdpa_stock = @import("../mlx_sdpa_stock.zig");
 pub const replay = @import("../replay.zig");
-pub const llm = @import("llm.zig");
 pub const scheduler = @import("scheduler.zig");
 pub const plugin_registry = @import("plugin_registry.zig");
 

@@ -47,7 +47,7 @@ test "CODEC-1: fn_decls_only confines CPU codec twin declarations to their owner
     // Duplicate `fn` outside owner is rejected.
     var r_bad = try zc.checkSource(
         a,
-        "src/ops.zig",
+        "packages/groups/ops/src/ops.zig",
         "fn encodeE2M1(v: f32) u4 { _ = v; return 0; }\n",
         &single,
         NO_ALLOW,
@@ -58,7 +58,7 @@ test "CODEC-1: fn_decls_only confines CPU codec twin declarations to their owner
     // Calling or re-exporting from a non-owner is allowed.
     var r_call = try zc.checkSource(
         a,
-        "src/ops.zig",
+        "packages/groups/ops/src/ops.zig",
         "pub const f32ToBf16 = @import(\"quickformats\").f32ToBf16;\n" ++
             "pub fn ok(x: f32) u16 { return f32ToBf16(x); }\n",
         &single,

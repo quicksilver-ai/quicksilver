@@ -51,7 +51,7 @@ test "gpu: quickgroup-llm qs_llm_argmax_partials_f32 bit-exact parity vs llm_ref
             defer alloc.free(ref_id);
             const ref_val = try alloc.alloc(f32, b);
             defer alloc.free(ref_val);
-            try qs.llm_ref.greedyArgmaxPartials(pval, pid, ref_id, ref_val, b, n);
+            try @import("qs_test_support").llm_ref.greedyArgmaxPartials(pval, pid, ref_id, ref_val, b, n);
 
             var case = try test_operands.Case.init(c, alloc, .{
                 .seed = 0x6172_6700 ^ (@as(u64, b) << 16) ^ @as(u64, n),

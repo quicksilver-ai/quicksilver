@@ -1,8 +1,8 @@
 package:
   name: quickdraft
-  # ABI v3 (QD_ABI_VERSION=3) is a hard breaking bump with no v2 compatibility shims;
+  # ABI v4 (QD_ABI_VERSION=4) is a hard breaking bump with no v3 compatibility shims;
   # callers must call qd_check_abi(QD_ABI_VERSION) first before any other qd_* entrypoint.
-  version: 0.3.0
+  version: 0.4.0
   publish: false
   kind: lib
   license: Apache-2.0

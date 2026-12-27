@@ -1,4 +1,4 @@
-//! `quicksilver.ext.llm` — High-Level Deterministic LLM Inference Primitives.
+//! `quickgroup_llm_host.llm` — High-Level Deterministic LLM Inference Primitives.
 //!
 //! Portable across Metal, CUDA, Direct RDNA 4 HSA-AQL, and HIP via `KernelBundle`.
 //! Covers the exact fused operations every modern LLM engine needs (and MLX lacks):
@@ -9,19 +9,20 @@
 //!   - `gdnStep`: fused DeltaNet / GDN in-place recurrent state step
 //!   - `QuantWeight` + `quantLinear`: unified multi-format quantized linear dispatch
 //!
-//! Paged KV append and attention live behind `quickllm.kv_pool.KvPool` + `quickllm.llm.Step` (`src/kv/kernels.zig`).
+//! Paged KV append and attention live behind `quickllm.kv_pool.KvPool` + `quickllm.llm.Step` (`kv.zig`).
 
 const std = @import("std");
 const op_contract = @import("op_contract");
 const kg_llm = @import("quickgroup_llm");
 const kg_elem = @import("quickgroup_elem");
 const metal_units = @import("metal_units");
-const precompiled_catalog = @import("../precompiled_catalog.zig");
+const qs = @import("quicksilver");
+const precompiled_catalog = qs.precompiled_catalog;
 const ext_llm_kernels = metal_units.ext_llm_kernels;
-const types = @import("../types.zig");
-const device = @import("../device.zig");
-const encoder = @import("../encoder.zig");
-const ops = @import("../ops.zig");
+const types = qs.types;
+const device = qs.device;
+const encoder = qs.encoder;
+const ops = @import("quickgroup_ops_host").ops;
 const Error = types.Error;
 const Tensor = types.Tensor;
 const Device = device.Device;
@@ -63,7 +64,7 @@ pub fn groupLlmTranscendentalBundle(kind: device.BackendKind, fn_name_z: [:0]con
     if (kind == .cuda and std.mem.eql(u8, fn_name_z, gate_up_cuda_entry)) {
         return .{
             .fn_name_z = fn_name_z,
-            .cuda_source = @embedFile("../cuda/fused_gate_up.cu"),
+            .cuda_source = @embedFile("fused_gate_up.cu"),
             .math_mode = .precise,
         };
     }
@@ -1304,8 +1305,8 @@ pub const grouped_contract: op_contract.OpContract(
         },
     }),
     .kernels = .init(.{
-        .metal_bf16 = &.{"qs_gather_mm_bf16"},
-        .metal_q4 = &.{"qs_gather_qmm_affine_bf16"},
+        .metal_bf16 = &.{"qs_fus__elem_gather_mm_bf16"},
+        .metal_q4 = &.{"qs_fus__elem_gather_qmm_affine_bf16"},
     }),
     .dims = groupedDims,
 };
@@ -1333,39 +1334,54 @@ fn dispatchGroupedMetal(
 ) Error!void {
     if (v.dims.M == 0 or v.dims.N == 0) return;
     const q4 = v.route == .metal_q4;
-    const p: QsGatherMmParams = .{
-        .M = v.dims.M,
-        .N = v.dims.N,
-        .K = v.dims.K,
-        .E = v.dims.E,
-        .lhs_rows = v.dims.lhs_rows,
-        .has_lhs_idx = v.dims.has_lhs_idx,
-        .has_rhs_idx = 1,
-        .transpose_w = v.dims.transpose_w,
-        .group_size = 64,
-        .bits = 4,
-        .lhs_is_u32 = 0,
-        .rhs_is_u32 = 0,
-    };
+    const fn_name_z = grouped_contract.kernels.get(v.route)[0];
+    const u = metal_units.findDeclared(&ext_llm_kernels.ELEM_GATHER, fn_name_z) orelse return Error.FunctionNotFound;
     const pipe = try precompiled_catalog.compileUnitBundle(cache, dev, .{
-        .msl_source = kg_elem.INDEX_SORT_QUANT_MSL,
-        .fn_name_z = grouped_contract.kernels.get(v.route)[0],
-        .math_mode = metal_units.primaryMode(.kg_elem_index_sort_quant),
+        .msl_source = u.source,
+        .fn_name_z = fn_name_z,
+        .math_mode = u.modes[0],
     });
     const ticket = v.ticket();
     try enc.bindPipeline(ticket, pipe);
-    try enc.setTensorReadOnly(x, 0);
-    try enc.setTensorReadOnly(bank.weight, 1);
+    try enc.setTensorReadOnly(ids, 0);
+    try enc.setTensorReadOnly(ids, 1);
+    try enc.setTensorReadOnly(x, 2);
+    try enc.setTensorReadOnly(bank.weight, 3);
     if (q4) {
-        try enc.setTensorReadOnly(bank.scales.?, 2);
-        try enc.setTensorReadOnly(bank.biases.?, 3);
+        const p: metal_units.ElemGatherQmmAffineParams = .{
+            .m_dim = v.dims.M,
+            .n_dim = v.dims.N,
+            .k_dim = v.dims.K,
+            .lhs_rows = v.dims.lhs_rows,
+            .has_lhs_idx = v.dims.has_lhs_idx,
+            .lhs_is_u32 = 0,
+            .num_experts = v.dims.E,
+            .has_rhs_idx = 1,
+            .rhs_is_u32 = 0,
+            .group_size = 64,
+            .bits = 4,
+        };
+        try enc.setTensorReadOnly(bank.scales.?, 4);
+        try enc.setTensorReadOnly(bank.biases.?, 5);
+        try enc.setTensor(out, 6);
+        try enc.setValue(metal_units.ElemGatherQmmAffineParams, &p, 7);
+    } else {
+        const p: metal_units.ElemGatherMmParams = .{
+            .m_dim = v.dims.M,
+            .n_dim = v.dims.N,
+            .k_dim = v.dims.K,
+            .lhs_rows = v.dims.lhs_rows,
+            .has_lhs_idx = v.dims.has_lhs_idx,
+            .lhs_is_u32 = 0,
+            .num_experts = v.dims.E,
+            .has_rhs_idx = 1,
+            .rhs_is_u32 = 0,
+            .transpose_w = v.dims.transpose_w,
+        };
+        try enc.setTensor(out, 4);
+        try enc.setValue(metal_units.ElemGatherMmParams, &p, 5);
     }
-    const base: u32 = if (q4) 4 else 2;
-    try enc.setTensorReadOnly(ids, base);
-    try enc.setTensorReadOnly(ids, base + 1);
-    try enc.setTensor(out, base + 2);
-    try enc.setValue(QsGatherMmParams, &p, base + 3);
-    try enc.launchThreadgroups(ticket, .{ p.M, (p.N + 7) / 8, 1 }, .{ 64, 1, 1 });
+    try enc.launchThreadgroups(ticket, .{ v.dims.M, (v.dims.N + 7) / 8, 1 }, .{ 64, 1, 1 });
 }
 
 /// Token-major grouped expert projection reusing the MLX gather kernel ABI.
@@ -2006,14 +2022,14 @@ test "ext.llm: resolveGroupMathMode delegates to metal_units.llmUnitMathMode" {
 
 test "ext.llm: every dispatched kernel literal matches quickgroup-llm or quickgroup-elem entries" {
     const sources = [_]struct { label: []const u8, src: [:0]const u8 }{
-        .{ .label = "ext/llm.zig", .src = @embedFile("llm.zig") },
-        .{ .label = "kv/kernels.zig", .src = @embedFile("../kv/kernels.zig") },
+        .{ .label = "llm.zig", .src = @embedFile("llm.zig") },
+        .{ .label = "kv.zig", .src = @embedFile("kv.zig") },
     };
     var known = std.StringHashMap(void).init(std.testing.allocator);
     defer known.deinit();
     for (kg_llm.CORE_ENTRIES) |e| try known.put(e, {});
     for (kg_llm.TRANSCENDENTAL_ENTRIES) |e| try known.put(e, {});
-    for (kg_elem.INDEX_SORT_QUANT_ENTRIES) |e| try known.put(e, {});
+    for (kg_elem.GATHER_MM_ENTRIES) |e| try known.put(e, {});
     try known.put(gate_up_cuda_entry, {});
 
     var dispatched = std.StringHashMap(void).init(std.testing.allocator);
@@ -2038,13 +2054,13 @@ test "ext.llm: every dispatched kernel literal matches quickgroup-llm or quickgr
     }
     for (kg_llm.CORE_ENTRIES) |e| {
         if (!dispatched.contains(e)) {
-            std.debug.print("ext/llm.zig+kv/kernels.zig: unused quickgroup-llm core entry '{s}'\n", .{e});
+            std.debug.print("llm.zig+kv.zig: unused quickgroup-llm core entry '{s}'\n", .{e});
             return error.UnusedKernelEntry;
         }
     }
     for (kg_llm.TRANSCENDENTAL_ENTRIES) |e| {
         if (!dispatched.contains(e)) {
-            std.debug.print("ext/llm.zig+kv/kernels.zig: unused quickgroup-llm transcendental entry '{s}'\n", .{e});
+            std.debug.print("llm.zig+kv.zig: unused quickgroup-llm transcendental entry '{s}'\n", .{e});
             return error.UnusedKernelEntry;
         }
     }

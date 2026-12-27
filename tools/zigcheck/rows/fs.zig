@@ -1131,10 +1131,10 @@ pub const rows = [_]Row{
                 .remover = "none: audited output source",
             },
             .{
-                .site = .{ .path = "packages/quickquant/src/main.zig", .decl = "main" },
+                .site = .{ .path = "packages/quickquant/src/main.zig", .decl = "writeConvertOutput" },
                 .name = "output",
-                .count = 2,
-                .reason = "CLI qquant convert output path (.gguf / .safetensors) atomically replaced via fsopen.replaceFile (#1815)",
+                .count = 1,
+                .reason = "CLI qquant convert output path (.gguf / .safetensors) atomically replaced via fsopen.replaceFileTracked (#1815, #1860)",
                 .remover = "none: audited output source",
             },
             .{
@@ -1550,6 +1550,7 @@ pub const rows = [_]Row{
                     .{ .name = "checkLoadable", .arg_index = 2 },
                     .{ .name = "checkLoadableInDir", .arg_index = 3 },
                     .{ .name = "replaceFile", .arg_index = 4 },
+                    .{ .name = "replaceFileTracked", .arg_index = 4 },
                     .{ .name = "replaceFileChunks", .arg_index = 4 },
                     .{ .name = "appendChunks", .arg_index = 5 },
                     .{ .name = "openOutputEmptyOrCreate", .arg_index = 4 },
@@ -4147,7 +4148,7 @@ test "FS-D literal_arg: enforces literal Policy, catches escapes/aliases/@field,
         .literal_arg => |s| s,
         else => return error.UnexpectedRuleKind,
     };
-    try std.testing.expectEqual(@as(usize, 13), live_spec.callees.len);
+    try std.testing.expectEqual(@as(usize, 14), live_spec.callees.len);
     try std.testing.expectEqual(@as(usize, 1), live_spec.audited_callees.len);
     try std.testing.expectEqualStrings("statFollow", live_spec.audited_callees[0]);
 

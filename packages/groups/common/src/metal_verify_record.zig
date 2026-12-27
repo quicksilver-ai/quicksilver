@@ -10,7 +10,7 @@
 
 const std = @import("std");
 
-pub const cli = @import("metal_cli.zig");
+pub const cli = @import("metal_cli");
 
 pub const FIELD_COUNT: usize = 6;
 

@@ -10,6 +10,8 @@ const qf = @import("quickformats");
 const kg_common = @import("quickgroup_common");
 const test_operands = @import("qs_test_support").test_operands;
 const common = @import("qs_test_support").gpu_common;
+const llm_ref = @import("qs_test_support").llm_ref;
+const f32BitsToOrderKeyMlx = @import("quickmlx").mlx.f32BitsToOrderKeyMlx;
 
 const OwnerProbeParams = kg_common.OwnerProbeParams;
 
@@ -296,24 +298,24 @@ fn isNanF32Bits(bits: u32) bool {
 
 fn fmaxMlxGeBitsRef(a_bits: u32, b_bits: u32) u32 {
     if (isNanF32Bits(a_bits) or isNanF32Bits(b_bits)) return 0x7FC0_0000;
-    return if (qs.llm_ref.f32BitsToOrderKeyMlx(a_bits) >= qs.llm_ref.f32BitsToOrderKeyMlx(b_bits)) a_bits else b_bits;
+    return if (f32BitsToOrderKeyMlx(a_bits) >= f32BitsToOrderKeyMlx(b_bits)) a_bits else b_bits;
 }
 
 fn fminMlxLeBitsRef(a_bits: u32, b_bits: u32) u32 {
     if (isNanF32Bits(a_bits) or isNanF32Bits(b_bits)) return 0x7FC0_0000;
-    return if (qs.llm_ref.f32BitsToOrderKeyMlx(a_bits) <= qs.llm_ref.f32BitsToOrderKeyMlx(b_bits)) a_bits else b_bits;
+    return if (f32BitsToOrderKeyMlx(a_bits) <= f32BitsToOrderKeyMlx(b_bits)) a_bits else b_bits;
 }
 
 fn fmaxMlxGtBitsRef(a_bits: u32, b_bits: u32) u32 {
     if (isNanF32Bits(a_bits)) return a_bits;
     if (isNanF32Bits(b_bits)) return b_bits;
-    return if (qs.llm_ref.f32BitsToOrderKeyMlx(a_bits) > qs.llm_ref.f32BitsToOrderKeyMlx(b_bits)) a_bits else b_bits;
+    return if (f32BitsToOrderKeyMlx(a_bits) > f32BitsToOrderKeyMlx(b_bits)) a_bits else b_bits;
 }
 
 fn fminMlxLtBitsRef(a_bits: u32, b_bits: u32) u32 {
     if (isNanF32Bits(a_bits)) return a_bits;
     if (isNanF32Bits(b_bits)) return b_bits;
-    return if (qs.llm_ref.f32BitsToOrderKeyMlx(a_bits) < qs.llm_ref.f32BitsToOrderKeyMlx(b_bits)) a_bits else b_bits;
+    return if (f32BitsToOrderKeyMlx(a_bits) < f32BitsToOrderKeyMlx(b_bits)) a_bits else b_bits;
 }
 
 test "gpu: #1190 / #922 owners.zig: qs_kernel.h float ordering and simd32 minmax bit-exact across precise, mlx_safe, and fast" {
@@ -840,7 +842,7 @@ test "gpu: #1190 PR B / #922 K01-K06 owners.zig: qs_f32_sort_key_mlx and qs_argm
         cand_i[k] = ip[0];
         best_v[k] = bv;
         best_i[k] = ip[1];
-        want_better[k] = if (qs.llm_ref.argmaxBetterMlx(@bitCast(cv), ip[0], @bitCast(bv), ip[1])) 1 else 0;
+        want_better[k] = if (llm_ref.argmaxBetterMlx(@bitCast(cv), ip[0], @bitCast(bv), ip[1])) 1 else 0;
         k += 1;
     };
 

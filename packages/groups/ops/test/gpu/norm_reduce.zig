@@ -1,10 +1,13 @@
 //! RMSNorm, reductions, softmax and dynamic RoPE (ops_norm_reduce).
-//! New tests go in the matching src/gpu_tests/<area>.zig file.
+//! gpu_tests.zig imports this file.
 
 const std = @import("std");
 const qs = @import("quicksilver");
+const ops_host = @import("quickgroup_ops_host");
 const quickllm = @import("quickllm");
 const quickmlx = @import("quickmlx");
+const llm = @import("quickgroup_llm_host").llm;
+const llm_ref = @import("qs_test_support").llm_ref;
 const test_operands = @import("qs_test_support").test_operands;
 const common = @import("qs_test_support").gpu_common;
 const handleMissingDevice = common.handleMissingDevice;
@@ -21,16 +24,16 @@ test "gpu: rmsNorm (M=16, H=2048) accuracy & 0-ULP repeat determinism" {
     const H: usize = @intCast(d.H);
     const eps: f32 = 1e-6;
 
-    const x = try case.input("x", .bfloat16, &.{ d.M, d.H }, .{ .layout = LS.fromContract(qs.ops.rms_norm_contract, .x, .metal_fast) });
-    const w = try case.input("w", .bfloat16, &.{d.H}, .{ .layout = LS.fromContract(qs.ops.rms_norm_contract, .weight, .metal_fast) });
-    const y1 = try case.output("y1", .bfloat16, &.{ d.M, d.H }, .{ .layout = LS.fromContract(qs.ops.rms_norm_contract, .out, .metal_fast) });
-    const y2 = try case.output("y2", .bfloat16, &.{ d.M, d.H }, .{ .layout = LS.fromContract(qs.ops.rms_norm_contract, .out, .metal_fast) });
+    const x = try case.input("x", .bfloat16, &.{ d.M, d.H }, .{ .layout = LS.fromContract(ops_host.ops.rms_norm_contract, .x, .metal_fast) });
+    const w = try case.input("w", .bfloat16, &.{d.H}, .{ .layout = LS.fromContract(ops_host.ops.rms_norm_contract, .weight, .metal_fast) });
+    const y1 = try case.output("y1", .bfloat16, &.{ d.M, d.H }, .{ .layout = LS.fromContract(ops_host.ops.rms_norm_contract, .out, .metal_fast) });
+    const y2 = try case.output("y2", .bfloat16, &.{ d.M, d.H }, .{ .layout = LS.fromContract(ops_host.ops.rms_norm_contract, .out, .metal_fast) });
 
     // Run twice to verify bit-for-bit repeat determinism.
     inline for (.{ y1, y2 }) |dst| {
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
-        try qs.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, x.tensor, w.tensor, dst.tensor, eps, .fast_lossless);
+        try ops_host.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, x.tensor, w.tensor, dst.tensor, eps, .fast_lossless);
         enc.end();
         _ = try cb.commitAndWait();
     }
@@ -77,12 +80,12 @@ test "gpu: Wave 6 vectorized rmsNorm (H=2048, M=8) & strided concat u16x4 parity
         const h_u: usize = @intCast(d.H);
         const eps: f32 = 1e-6;
 
-        const x = try case.input("x", .bfloat16, &.{ d.M, d.H }, .{ .layout = LS.fromContract(qs.ops.rms_norm_contract, .x, .metal_fast) });
-        const w = try case.input("w", .bfloat16, &.{d.H}, .{ .layout = LS.fromContract(qs.ops.rms_norm_contract, .weight, .metal_fast) });
-        const y1_fast = try case.output("y1_fast", .bfloat16, &.{ d.M, d.H }, .{ .layout = LS.fromContract(qs.ops.rms_norm_contract, .out, .metal_fast) });
-        const y2_fast = try case.output("y2_fast", .bfloat16, &.{ d.M, d.H }, .{ .layout = LS.fromContract(qs.ops.rms_norm_contract, .out, .metal_fast) });
-        const y1_mlx = try case.output("y1_mlx", .bfloat16, &.{ d.M, d.H }, .{ .layout = LS.fromContract(qs.ops.rms_norm_contract, .out, .metal_mlx) });
-        const y2_mlx = try case.output("y2_mlx", .bfloat16, &.{ d.M, d.H }, .{ .layout = LS.fromContract(qs.ops.rms_norm_contract, .out, .metal_mlx) });
+        const x = try case.input("x", .bfloat16, &.{ d.M, d.H }, .{ .layout = LS.fromContract(ops_host.ops.rms_norm_contract, .x, .metal_fast) });
+        const w = try case.input("w", .bfloat16, &.{d.H}, .{ .layout = LS.fromContract(ops_host.ops.rms_norm_contract, .weight, .metal_fast) });
+        const y1_fast = try case.output("y1_fast", .bfloat16, &.{ d.M, d.H }, .{ .layout = LS.fromContract(ops_host.ops.rms_norm_contract, .out, .metal_fast) });
+        const y2_fast = try case.output("y2_fast", .bfloat16, &.{ d.M, d.H }, .{ .layout = LS.fromContract(ops_host.ops.rms_norm_contract, .out, .metal_fast) });
+        const y1_mlx = try case.output("y1_mlx", .bfloat16, &.{ d.M, d.H }, .{ .layout = LS.fromContract(ops_host.ops.rms_norm_contract, .out, .metal_mlx) });
+        const y2_mlx = try case.output("y2_mlx", .bfloat16, &.{ d.M, d.H }, .{ .layout = LS.fromContract(ops_host.ops.rms_norm_contract, .out, .metal_mlx) });
 
         const xs = try x.logical(u16);
         const ws = try w.logical(u16);
@@ -111,7 +114,7 @@ test "gpu: Wave 6 vectorized rmsNorm (H=2048, M=8) & strided concat u16x4 parity
             for (pair) |dst| {
                 var cb = try ctx.beginCommandBuffer(true);
                 var enc = try cb.beginCompute();
-                try qs.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, x.tensor, w.tensor, dst.tensor, eps, ord);
+                try ops_host.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, x.tensor, w.tensor, dst.tensor, eps, ord);
                 enc.end();
                 _ = try cb.commitAndWait();
             }
@@ -205,7 +208,7 @@ test "gpu: Wave 6 vectorized rmsNorm (H=2048, M=8) & strided concat u16x4 parity
 }
 
 test "gpu: RMSNorm paired Zig and Metal BF16 rounding order" {
-    const reference = @import("../rms_reference.zig");
+    const reference = @import("qs_test_support").rms_reference;
     qs.types.setMathOrder(.mlx);
     defer qs.types.setMathOrder(null);
     var ctx = try qs.Context.init(std.testing.allocator);
@@ -261,15 +264,15 @@ test "gpu: RMSNorm paired Zig and Metal BF16 rounding order" {
         try std.testing.expect(hit_boundary >= 1);
 
         const x = try case.input("x", .bfloat16, &.{ d.M, d.H }, .{
-            .layout = LS.fromContract(qs.ops.rms_norm_contract, .x, .metal_mlx),
+            .layout = LS.fromContract(ops_host.ops.rms_norm_contract, .x, .metal_mlx),
             .set = .{ .literal_u16 = x_host },
         });
         const w = try case.input("w", .bfloat16, &.{d.H}, .{
-            .layout = LS.fromContract(qs.ops.rms_norm_contract, .weight, .metal_mlx),
+            .layout = LS.fromContract(ops_host.ops.rms_norm_contract, .weight, .metal_mlx),
             .set = .{ .literal_u16 = w_host },
         });
         const out_op = try case.output("out_op", .bfloat16, &.{ d.M, d.H }, .{
-            .layout = LS.fromContract(qs.ops.rms_norm_contract, .out, .metal_mlx),
+            .layout = LS.fromContract(ops_host.ops.rms_norm_contract, .out, .metal_mlx),
         });
 
         var step = try quickllm.llm.Step.begin(&ctx, &scratch);
@@ -280,7 +283,7 @@ test "gpu: RMSNorm paired Zig and Metal BF16 rounding order" {
 
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
-        try qs.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, x.tensor, w.tensor, out_op.tensor, 16, .mlx);
+        try ops_host.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, x.tensor, w.tensor, out_op.tensor, 16, .mlx);
         enc.end();
         _ = try cb.commitAndWait();
 
@@ -322,19 +325,19 @@ test "gpu: #667 ops_norm_reduce ropeDynamic fast_lossless (bf16/f32)" {
     const total = B * H * S * D;
 
     const x_bf = try case.input("x_bf", .bfloat16, &.{ d.B, d.H, d.S, d.D }, .{
-        .layout = LS.fromContract(qs.ops.rope_dynamic_contract, .x, .metal_fast_bf16),
+        .layout = LS.fromContract(ops_host.ops.rope_dynamic_contract, .x, .metal_fast_bf16),
     });
     const x_f32 = try case.input("x_f32", .float32, &.{ d.B, d.H, d.S, d.D }, .{
-        .layout = LS.fromContract(qs.ops.rope_dynamic_contract, .x, .metal_f32),
+        .layout = LS.fromContract(ops_host.ops.rope_dynamic_contract, .x, .metal_f32),
     });
     const per_b_vals = [2]i32{ 3, 17 };
     const bcast_vals = [1]i32{11};
     const off_per_b = try case.input("off_per_b", .int32, &.{d.B}, .{
-        .layout = LS.fromContract(qs.ops.rope_dynamic_contract, .offsets, .metal_fast_bf16),
+        .layout = LS.fromContract(ops_host.ops.rope_dynamic_contract, .offsets, .metal_fast_bf16),
         .set = .{ .literal_i32 = &per_b_vals },
     });
     const off_bcast = try case.input("off_bcast", .int32, &.{d.B1}, .{
-        .layout = LS.fromContract(qs.ops.rope_dynamic_contract, .offsets, .metal_fast_bf16),
+        .layout = LS.fromContract(ops_host.ops.rope_dynamic_contract, .offsets, .metal_fast_bf16),
         .set = .{ .literal_i32 = &bcast_vals },
     });
 
@@ -358,32 +361,32 @@ test "gpu: #667 ops_norm_reduce ropeDynamic fast_lossless (bf16/f32)" {
 
     inline for (.{ false, true }) |traditional| {
         const out_dyn_bf = try case.output("out_dyn_bf", .bfloat16, &.{ d.B, d.H, d.S, d.D }, .{
-            .layout = LS.fromContract(qs.ops.rope_dynamic_contract, .out, .metal_fast_bf16),
+            .layout = LS.fromContract(ops_host.ops.rope_dynamic_contract, .out, .metal_fast_bf16),
         });
         const out_static_bf = try case.output("out_static_bf", .bfloat16, &.{ d.B, d.H, d.S, d.D }, .{
-            .layout = LS.fromContract(qs.ops.rope_contract, .out, .metal_fast_bf16),
+            .layout = LS.fromContract(ops_host.ops.rope_contract, .out, .metal_fast_bf16),
         });
         const out_bcast_bf = try case.output("out_bcast_bf", .bfloat16, &.{ d.B, d.H, d.S, d.D }, .{
-            .layout = LS.fromContract(qs.ops.rope_dynamic_contract, .out, .metal_fast_bf16),
+            .layout = LS.fromContract(ops_host.ops.rope_dynamic_contract, .out, .metal_fast_bf16),
         });
         const out_dyn_f32 = try case.output("out_dyn_f32", .float32, &.{ d.B, d.H, d.S, d.D }, .{
-            .layout = LS.fromContract(qs.ops.rope_dynamic_contract, .out, .metal_f32),
+            .layout = LS.fromContract(ops_host.ops.rope_dynamic_contract, .out, .metal_f32),
         });
         const out_static_f32 = try case.output("out_static_f32", .float32, &.{ d.B, d.H, d.S, d.D }, .{
-            .layout = LS.fromContract(qs.ops.rope_contract, .out, .metal_f32),
+            .layout = LS.fromContract(ops_host.ops.rope_contract, .out, .metal_f32),
         });
         const out_bcast_f32 = try case.output("out_bcast_f32", .float32, &.{ d.B, d.H, d.S, d.D }, .{
-            .layout = LS.fromContract(qs.ops.rope_dynamic_contract, .out, .metal_f32),
+            .layout = LS.fromContract(ops_host.ops.rope_dynamic_contract, .out, .metal_f32),
         });
 
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
-        try qs.ops.ropeDynamic(ctx.dev, &ctx.pipelines, &enc, x_bf.tensor, off_per_b.tensor, out_dyn_bf.tensor, dims, traditional, base, scale, .fast_lossless);
-        try qs.ops.rope(ctx.dev, &ctx.pipelines, &enc, x_bf.tensor, out_static_bf.tensor, dims, traditional, base, scale, bcast_vals[0], .fast_lossless);
-        try qs.ops.ropeDynamic(ctx.dev, &ctx.pipelines, &enc, x_bf.tensor, off_bcast.tensor, out_bcast_bf.tensor, dims, traditional, base, scale, .fast_lossless);
-        try qs.ops.ropeDynamic(ctx.dev, &ctx.pipelines, &enc, x_f32.tensor, off_per_b.tensor, out_dyn_f32.tensor, dims, traditional, base, scale, .fast_lossless);
-        try qs.ops.rope(ctx.dev, &ctx.pipelines, &enc, x_f32.tensor, out_static_f32.tensor, dims, traditional, base, scale, bcast_vals[0], .fast_lossless);
-        try qs.ops.ropeDynamic(ctx.dev, &ctx.pipelines, &enc, x_f32.tensor, off_bcast.tensor, out_bcast_f32.tensor, dims, traditional, base, scale, .fast_lossless);
+        try ops_host.ops.ropeDynamic(ctx.dev, &ctx.pipelines, &enc, x_bf.tensor, off_per_b.tensor, out_dyn_bf.tensor, dims, traditional, base, scale, .fast_lossless);
+        try ops_host.ops.rope(ctx.dev, &ctx.pipelines, &enc, x_bf.tensor, out_static_bf.tensor, dims, traditional, base, scale, bcast_vals[0], .fast_lossless);
+        try ops_host.ops.ropeDynamic(ctx.dev, &ctx.pipelines, &enc, x_bf.tensor, off_bcast.tensor, out_bcast_bf.tensor, dims, traditional, base, scale, .fast_lossless);
+        try ops_host.ops.ropeDynamic(ctx.dev, &ctx.pipelines, &enc, x_f32.tensor, off_per_b.tensor, out_dyn_f32.tensor, dims, traditional, base, scale, .fast_lossless);
+        try ops_host.ops.rope(ctx.dev, &ctx.pipelines, &enc, x_f32.tensor, out_static_f32.tensor, dims, traditional, base, scale, bcast_vals[0], .fast_lossless);
+        try ops_host.ops.ropeDynamic(ctx.dev, &ctx.pipelines, &enc, x_f32.tensor, off_bcast.tensor, out_bcast_f32.tensor, dims, traditional, base, scale, .fast_lossless);
         enc.end();
         _ = try cb.commitAndWait();
 
@@ -415,8 +418,8 @@ test "gpu: #667 ops_norm_reduce ropeDynamic fast_lossless (bf16/f32)" {
 
                             const xa_bf: f64 = qs.bf16ToF32(x_bf_l[row_off + ia]);
                             const xb_bf: f64 = qs.bf16ToF32(x_bf_l[row_off + ib]);
-                            md.wbf[row_off + ia] = qs.llm_ref.f64ToBf16(xa_bf * c - xb_bf * sn);
-                            md.wbf[row_off + ib] = qs.llm_ref.f64ToBf16(xa_bf * sn + xb_bf * c);
+                            md.wbf[row_off + ia] = llm_ref.f64ToBf16(xa_bf * c - xb_bf * sn);
+                            md.wbf[row_off + ib] = llm_ref.f64ToBf16(xa_bf * sn + xb_bf * c);
 
                             const xa_f: f64 = x_f32_l[row_off + ia];
                             const xb_f: f64 = x_f32_l[row_off + ib];
@@ -469,8 +472,8 @@ test "gpu: #667 ops_norm_reduce reduceAxis fast_lossless small/tree (bf16/f32/i3
             .{ .outer = 2, .R = 7, .inner = 3 }, // small (<= 32)
             .{ .outer = 2, .R = 601, .inner = 3 }, // tree (> 512: passes 0/1/2 + all 8 simdgroups)
         };
-        const float_ops = [_]qs.ops.ReduceOp{ .sum, .mean, .max, .min, .logsumexp };
-        const int_ops = [_]qs.ops.ReduceOp{ .sum, .mean, .max, .min };
+        const float_ops = [_]ops_host.ops.ReduceOp{ .sum, .mean, .max, .min, .logsumexp };
+        const int_ops = [_]ops_host.ops.ReduceOp{ .sum, .mean, .max, .min };
 
         for (cfgs) |cfg| {
             var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x5d9a_4710 ^ @as(u64, @intCast(cfg.R)) });
@@ -479,7 +482,7 @@ test "gpu: #667 ops_norm_reduce reduceAxis fast_lossless small/tree (bf16/f32/i3
             const outer: usize = @intCast(d.O);
             const R: usize = @intCast(d.R);
             const inner: usize = @intCast(d.I);
-            const route: qs.ops.ReduceAxisRoute = if (R <= 32) .small else .tree;
+            const route: ops_host.ops.ReduceAxisRoute = if (R <= 32) .small else .tree;
 
             const total = outer * R * inner;
             const bf_host = try std.testing.allocator.alloc(u16, total);
@@ -515,15 +518,15 @@ test "gpu: #667 ops_norm_reduce reduceAxis fast_lossless small/tree (bf16/f32/i3
             }
 
             const src_bf = try case.input("src_bf", .bfloat16, &.{ d.O, d.R, d.I }, .{
-                .layout = LS.fromContract(qs.ops.reduce_axis_contract, .src, route),
+                .layout = LS.fromContract(ops_host.ops.reduce_axis_contract, .src, route),
                 .set = .{ .literal_u16 = bf_host },
             });
             const src_f32 = try case.input("src_f32", .float32, &.{ d.O, d.R, d.I }, .{
-                .layout = LS.fromContract(qs.ops.reduce_axis_contract, .src, route),
+                .layout = LS.fromContract(ops_host.ops.reduce_axis_contract, .src, route),
                 .set = .{ .literal_f32 = f32_host },
             });
             const src_i32 = try case.input("src_i32", .int32, &.{ d.O, d.R, d.I }, .{
-                .layout = LS.fromContract(qs.ops.reduce_axis_contract, .src, route),
+                .layout = LS.fromContract(ops_host.ops.reduce_axis_contract, .src, route),
                 .set = .{ .literal_i32 = i32_host },
             });
 
@@ -536,20 +539,20 @@ test "gpu: #667 ops_norm_reduce reduceAxis fast_lossless small/tree (bf16/f32/i3
 
             for (float_ops) |op| {
                 const dst_bf = try case.output("dst_bf", .bfloat16, &.{ d.O, d.I }, .{
-                    .layout = LS.fromContract(qs.ops.reduce_axis_contract, .dst, route),
+                    .layout = LS.fromContract(ops_host.ops.reduce_axis_contract, .dst, route),
                 });
                 const dst_bf_f32 = try case.output("dst_bf_f32", .float32, &.{ d.O, d.I }, .{
-                    .layout = LS.fromContract(qs.ops.reduce_axis_contract, .dst, route),
+                    .layout = LS.fromContract(ops_host.ops.reduce_axis_contract, .dst, route),
                 });
                 const dst_f32 = try case.output("dst_f32", .float32, &.{ d.O, d.I }, .{
-                    .layout = LS.fromContract(qs.ops.reduce_axis_contract, .dst, route),
+                    .layout = LS.fromContract(ops_host.ops.reduce_axis_contract, .dst, route),
                 });
 
                 var cb = try ctx.beginCommandBuffer(true);
                 var enc = try cb.beginCompute();
-                try qs.ops.reduceAxis(ctx.dev, &ctx.pipelines, &enc, src_bf.tensor, dst_bf.tensor, 1, op, .fast_lossless);
-                try qs.ops.reduceAxis(ctx.dev, &ctx.pipelines, &enc, src_bf.tensor, dst_bf_f32.tensor, 1, op, .fast_lossless);
-                try qs.ops.reduceAxis(ctx.dev, &ctx.pipelines, &enc, src_f32.tensor, dst_f32.tensor, 1, op, .fast_lossless);
+                try ops_host.ops.reduceAxis(ctx.dev, &ctx.pipelines, &enc, src_bf.tensor, dst_bf.tensor, 1, op, .fast_lossless);
+                try ops_host.ops.reduceAxis(ctx.dev, &ctx.pipelines, &enc, src_bf.tensor, dst_bf_f32.tensor, 1, op, .fast_lossless);
+                try ops_host.ops.reduceAxis(ctx.dev, &ctx.pipelines, &enc, src_f32.tensor, dst_f32.tensor, 1, op, .fast_lossless);
                 enc.end();
                 _ = try cb.commitAndWait();
 
@@ -622,12 +625,12 @@ test "gpu: #667 ops_norm_reduce reduceAxis fast_lossless small/tree (bf16/f32/i3
             defer std.testing.allocator.free(want_i32_arr);
             for (int_ops) |op| {
                 const dst_i32 = try case.output("dst_i32", .int32, &.{ d.O, d.I }, .{
-                    .layout = LS.fromContract(qs.ops.reduce_axis_contract, .dst, route),
+                    .layout = LS.fromContract(ops_host.ops.reduce_axis_contract, .dst, route),
                 });
 
                 var cb = try ctx.beginCommandBuffer(true);
                 var enc = try cb.beginCompute();
-                try qs.ops.reduceAxis(ctx.dev, &ctx.pipelines, &enc, src_i32.tensor, dst_i32.tensor, 1, op, .fast_lossless);
+                try ops_host.ops.reduceAxis(ctx.dev, &ctx.pipelines, &enc, src_i32.tensor, dst_i32.tensor, 1, op, .fast_lossless);
                 enc.end();
                 _ = try cb.commitAndWait();
 
@@ -677,7 +680,7 @@ test "gpu: #667 ops_norm_reduce softmaxAxis fast_lossless small/tree (bf16/f32)"
             const outer: usize = @intCast(d.O);
             const R: usize = @intCast(d.R);
             const inner: usize = @intCast(d.I);
-            const route: qs.ops.SoftmaxAxisRoute = if (R <= 32) .small else .tree;
+            const route: ops_host.ops.SoftmaxAxisRoute = if (R <= 32) .small else .tree;
 
             const total = outer * R * inner;
             const bf_host = try std.testing.allocator.alloc(u16, total);
@@ -708,28 +711,28 @@ test "gpu: #667 ops_norm_reduce softmaxAxis fast_lossless small/tree (bf16/f32)"
             }
 
             const src_bf = try case.input("src_bf", .bfloat16, &.{ d.O, d.R, d.I }, .{
-                .layout = LS.fromContract(qs.ops.softmax_axis_contract, .src, route),
+                .layout = LS.fromContract(ops_host.ops.softmax_axis_contract, .src, route),
                 .set = .{ .literal_u16 = bf_host },
             });
             const src_f32 = try case.input("src_f32", .float32, &.{ d.O, d.R, d.I }, .{
-                .layout = LS.fromContract(qs.ops.softmax_axis_contract, .src, route),
+                .layout = LS.fromContract(ops_host.ops.softmax_axis_contract, .src, route),
                 .set = .{ .literal_f32 = f32_host },
             });
             const dst_bf = try case.output("dst_bf", .bfloat16, &.{ d.O, d.R, d.I }, .{
-                .layout = LS.fromContract(qs.ops.softmax_axis_contract, .dst, route),
+                .layout = LS.fromContract(ops_host.ops.softmax_axis_contract, .dst, route),
             });
             const dst_bf_f32 = try case.output("dst_bf_f32", .float32, &.{ d.O, d.R, d.I }, .{
-                .layout = LS.fromContract(qs.ops.softmax_axis_contract, .dst, route),
+                .layout = LS.fromContract(ops_host.ops.softmax_axis_contract, .dst, route),
             });
             const dst_f32 = try case.output("dst_f32", .float32, &.{ d.O, d.R, d.I }, .{
-                .layout = LS.fromContract(qs.ops.softmax_axis_contract, .dst, route),
+                .layout = LS.fromContract(ops_host.ops.softmax_axis_contract, .dst, route),
             });
 
             var cb = try ctx.beginCommandBuffer(true);
             var enc = try cb.beginCompute();
-            try qs.ops.softmaxAxis(ctx.dev, &ctx.pipelines, &enc, src_bf.tensor, dst_bf.tensor, 1, .fast_lossless);
-            try qs.ops.softmaxAxis(ctx.dev, &ctx.pipelines, &enc, src_bf.tensor, dst_bf_f32.tensor, 1, .fast_lossless);
-            try qs.ops.softmaxAxis(ctx.dev, &ctx.pipelines, &enc, src_f32.tensor, dst_f32.tensor, 1, .fast_lossless);
+            try ops_host.ops.softmaxAxis(ctx.dev, &ctx.pipelines, &enc, src_bf.tensor, dst_bf.tensor, 1, .fast_lossless);
+            try ops_host.ops.softmaxAxis(ctx.dev, &ctx.pipelines, &enc, src_bf.tensor, dst_bf_f32.tensor, 1, .fast_lossless);
+            try ops_host.ops.softmaxAxis(ctx.dev, &ctx.pipelines, &enc, src_f32.tensor, dst_f32.tensor, 1, .fast_lossless);
             enc.end();
             _ = try cb.commitAndWait();
 
@@ -788,7 +791,7 @@ test "gpu: op_contract rmsNorm refuses strided views on contiguous-only routes" 
     const eps: f32 = 1e-5;
 
     for ([_]qs.types.MathOrder{ .fast_lossless, .mlx }) |ord| {
-        const route: qs.ops.RmsNormRoute = if (ord == .mlx) .metal_mlx else .metal_fast;
+        const route: ops_host.ops.RmsNormRoute = if (ord == .mlx) .metal_mlx else .metal_fast;
         var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = @as(u64, 0x5d9a_4730) ^ @as(u64, @backingInt(ord)) });
         defer case.deinit();
 
@@ -799,23 +802,23 @@ test "gpu: op_contract rmsNorm refuses strided views on contiguous-only routes" 
         // BF16 cases
         {
             const x_strided = try case.input("x_bf_strided", .bfloat16, &.{ d.M, d.H }, .{ .layout = .default_inner_unit });
-            const w_bak = try case.input("w_bf_bak", .bfloat16, &.{d.H2}, .{ .layout = LS.fromContract(qs.ops.rms_norm_contract, .weight, route) });
+            const w_bak = try case.input("w_bf_bak", .bfloat16, &.{d.H2}, .{ .layout = LS.fromContract(ops_host.ops.rms_norm_contract, .weight, route) });
             var w_strided = w_bak.tensor;
             w_strided.shape[0] = d.H;
             w_strided.strides[0] = 2;
             const out_strided = try case.scratch("out_bf_strided", .bfloat16, &.{ d.M, d.H }, .{ .layout = .default_inner_unit });
 
-            const x_contig = try case.input("x_bf_contig", .bfloat16, &.{ d.M, d.H }, .{ .layout = LS.fromContract(qs.ops.rms_norm_contract, .x, route) });
-            const w_contig = try case.input("w_bf_contig", .bfloat16, &.{d.H}, .{ .layout = LS.fromContract(qs.ops.rms_norm_contract, .weight, route) });
-            const out_contig = try case.output("out_bf_contig", .bfloat16, &.{ d.M, d.H }, .{ .layout = LS.fromContract(qs.ops.rms_norm_contract, .out, route) });
+            const x_contig = try case.input("x_bf_contig", .bfloat16, &.{ d.M, d.H }, .{ .layout = LS.fromContract(ops_host.ops.rms_norm_contract, .x, route) });
+            const w_contig = try case.input("w_bf_contig", .bfloat16, &.{d.H}, .{ .layout = LS.fromContract(ops_host.ops.rms_norm_contract, .weight, route) });
+            const out_contig = try case.output("out_bf_contig", .bfloat16, &.{ d.M, d.H }, .{ .layout = LS.fromContract(ops_host.ops.rms_norm_contract, .out, route) });
 
             var cb = try ctx.beginCommandBuffer(true);
             defer cb.release();
             var enc = try cb.beginCompute();
-            try std.testing.expectError(qs.Error.InvalidShape, qs.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, x_strided.tensor, w_contig.tensor, out_contig.tensor, eps, ord));
-            try std.testing.expectError(qs.Error.InvalidShape, qs.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, x_contig.tensor, w_strided, out_contig.tensor, eps, ord));
-            try std.testing.expectError(qs.Error.InvalidShape, qs.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, x_contig.tensor, w_contig.tensor, out_strided.tensor, eps, ord));
-            try qs.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, x_contig.tensor, w_contig.tensor, out_contig.tensor, eps, ord);
+            try std.testing.expectError(qs.Error.InvalidShape, ops_host.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, x_strided.tensor, w_contig.tensor, out_contig.tensor, eps, ord));
+            try std.testing.expectError(qs.Error.InvalidShape, ops_host.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, x_contig.tensor, w_strided, out_contig.tensor, eps, ord));
+            try std.testing.expectError(qs.Error.InvalidShape, ops_host.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, x_contig.tensor, w_contig.tensor, out_strided.tensor, eps, ord));
+            try ops_host.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, x_contig.tensor, w_contig.tensor, out_contig.tensor, eps, ord);
             enc.end();
             _ = try cb.commitAndWait();
 
@@ -845,21 +848,21 @@ test "gpu: op_contract rmsNorm refuses strided views on contiguous-only routes" 
         // F32 cases
         {
             const x_strided = try case.input("x_f32_strided", .float32, &.{ d.M, d.H }, .{ .layout = .default_inner_unit });
-            const w_bak = try case.input("w_f32_bak", .float32, &.{d.H2}, .{ .layout = LS.fromContract(qs.ops.rms_norm_contract, .weight, route) });
+            const w_bak = try case.input("w_f32_bak", .float32, &.{d.H2}, .{ .layout = LS.fromContract(ops_host.ops.rms_norm_contract, .weight, route) });
             var w_strided = w_bak.tensor;
             w_strided.shape[0] = d.H;
             w_strided.strides[0] = 2;
 
-            const x_contig = try case.input("x_f32_contig", .float32, &.{ d.M, d.H }, .{ .layout = LS.fromContract(qs.ops.rms_norm_contract, .x, route) });
-            const w_contig = try case.input("w_f32_contig", .float32, &.{d.H}, .{ .layout = LS.fromContract(qs.ops.rms_norm_contract, .weight, route) });
-            const out_contig = try case.output("out_f32_contig", .float32, &.{ d.M, d.H }, .{ .layout = LS.fromContract(qs.ops.rms_norm_contract, .out, route) });
+            const x_contig = try case.input("x_f32_contig", .float32, &.{ d.M, d.H }, .{ .layout = LS.fromContract(ops_host.ops.rms_norm_contract, .x, route) });
+            const w_contig = try case.input("w_f32_contig", .float32, &.{d.H}, .{ .layout = LS.fromContract(ops_host.ops.rms_norm_contract, .weight, route) });
+            const out_contig = try case.output("out_f32_contig", .float32, &.{ d.M, d.H }, .{ .layout = LS.fromContract(ops_host.ops.rms_norm_contract, .out, route) });
 
             var cb = try ctx.beginCommandBuffer(true);
             defer cb.release();
             var enc = try cb.beginCompute();
-            try std.testing.expectError(qs.Error.InvalidShape, qs.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, x_strided.tensor, w_contig.tensor, out_contig.tensor, eps, ord));
-            try std.testing.expectError(qs.Error.InvalidShape, qs.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, x_contig.tensor, w_strided, out_contig.tensor, eps, ord));
-            try qs.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, x_contig.tensor, w_contig.tensor, out_contig.tensor, eps, ord);
+            try std.testing.expectError(qs.Error.InvalidShape, ops_host.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, x_strided.tensor, w_contig.tensor, out_contig.tensor, eps, ord));
+            try std.testing.expectError(qs.Error.InvalidShape, ops_host.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, x_contig.tensor, w_strided, out_contig.tensor, eps, ord));
+            try ops_host.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, x_contig.tensor, w_contig.tensor, out_contig.tensor, eps, ord);
             enc.end();
             _ = try cb.commitAndWait();
 
@@ -1395,15 +1398,15 @@ test "gpu: ops.rmsNorm H>2048 vectorized loop and scalar H%8!=0 parity (#856 PD5
     }) |sh| {
         const M: usize = @intCast(d.M);
         const H: usize = @intCast(sh.H);
-        const x = try case.input("x_" ++ sh.tag, .bfloat16, &.{ d.M, sh.H }, .{ .layout = LS.fromContract(qs.ops.rms_norm_contract, .x, .metal_fast) });
-        const w = try case.input("w_" ++ sh.tag, .bfloat16, &.{sh.H}, .{ .layout = LS.fromContract(qs.ops.rms_norm_contract, .weight, .metal_fast) });
-        const y_w = try case.output("yw_" ++ sh.tag, .bfloat16, &.{ d.M, sh.H }, .{ .layout = LS.fromContract(qs.ops.rms_norm_contract, .out, .metal_fast) });
-        const y_u = try case.output("yu_" ++ sh.tag, .bfloat16, &.{ d.M, sh.H }, .{ .layout = LS.fromContract(qs.ops.rms_norm_contract, .out, .metal_fast) });
+        const x = try case.input("x_" ++ sh.tag, .bfloat16, &.{ d.M, sh.H }, .{ .layout = LS.fromContract(ops_host.ops.rms_norm_contract, .x, .metal_fast) });
+        const w = try case.input("w_" ++ sh.tag, .bfloat16, &.{sh.H}, .{ .layout = LS.fromContract(ops_host.ops.rms_norm_contract, .weight, .metal_fast) });
+        const y_w = try case.output("yw_" ++ sh.tag, .bfloat16, &.{ d.M, sh.H }, .{ .layout = LS.fromContract(ops_host.ops.rms_norm_contract, .out, .metal_fast) });
+        const y_u = try case.output("yu_" ++ sh.tag, .bfloat16, &.{ d.M, sh.H }, .{ .layout = LS.fromContract(ops_host.ops.rms_norm_contract, .out, .metal_fast) });
 
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
-        try qs.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, x.tensor, w.tensor, y_w.tensor, eps, .fast_lossless);
-        try qs.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, x.tensor, null, y_u.tensor, eps, .fast_lossless);
+        try ops_host.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, x.tensor, w.tensor, y_w.tensor, eps, .fast_lossless);
+        try ops_host.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, x.tensor, null, y_u.tensor, eps, .fast_lossless);
         enc.end();
         _ = try cb.commitAndWait();
 
@@ -1457,26 +1460,26 @@ test "gpu: #318 rmsNorm contract, float16, large H, empty input & weight=None" {
         defer case.deinit();
         const d = try case.dims(.{ .M = 3, .H = 64, .R2 = 2, .C2 = 32, .H_big = 65 });
         const x = try case.input("x", .bfloat16, &.{ d.M, d.H }, .{
-            .layout = LS.fromContract(qs.ops.rms_norm_contract, .x, .metal_fast),
+            .layout = LS.fromContract(ops_host.ops.rms_norm_contract, .x, .metal_fast),
         });
         const w_2d = try case.input("w_2d", .bfloat16, &.{ d.R2, d.C2 }, .{
-            .layout = LS.fromContract(qs.ops.rms_norm_contract, .x, .metal_fast),
+            .layout = LS.fromContract(ops_host.ops.rms_norm_contract, .x, .metal_fast),
         });
         const w_big = try case.input("w_big", .bfloat16, &.{d.H_big}, .{
-            .layout = LS.fromContract(qs.ops.rms_norm_contract, .weight, .metal_fast),
+            .layout = LS.fromContract(ops_host.ops.rms_norm_contract, .weight, .metal_fast),
         });
         const out = try case.scratch("out", .bfloat16, &.{ d.M, d.H }, .{
-            .layout = LS.fromContract(qs.ops.rms_norm_contract, .out, .metal_fast),
+            .layout = LS.fromContract(ops_host.ops.rms_norm_contract, .out, .metal_fast),
         });
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
         try std.testing.expectError(
             qs.Error.InvalidShape,
-            qs.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, x.tensor, w_2d.tensor, out.tensor, 1e-6, .fast_lossless),
+            ops_host.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, x.tensor, w_2d.tensor, out.tensor, 1e-6, .fast_lossless),
         );
         try std.testing.expectError(
             qs.Error.InvalidShape,
-            qs.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, x.tensor, w_big.tensor, out.tensor, 1e-6, .fast_lossless),
+            ops_host.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, x.tensor, w_big.tensor, out.tensor, 1e-6, .fast_lossless),
         );
         enc.end();
         _ = try cb.commitAndWait();
@@ -1549,24 +1552,24 @@ test "gpu: #318 rmsNorm contract, float16, large H, empty input & weight=None" {
             try std.testing.expect(hit_boundary >= 1);
 
             const x = try case.input("x", .float16, &.{ d.M, d.H }, .{
-                .layout = LS.fromContract(qs.ops.rms_norm_contract, .x, .metal_mlx),
+                .layout = LS.fromContract(ops_host.ops.rms_norm_contract, .x, .metal_mlx),
                 .set = .{ .literal_u16 = x_host },
             });
             const w = try case.input("w", .float16, &.{d.H}, .{
-                .layout = LS.fromContract(qs.ops.rms_norm_contract, .weight, .metal_mlx),
+                .layout = LS.fromContract(ops_host.ops.rms_norm_contract, .weight, .metal_mlx),
                 .set = .{ .literal_u16 = w_host },
             });
             const out_w = try case.output("out_w", .float16, &.{ d.M, d.H }, .{
-                .layout = LS.fromContract(qs.ops.rms_norm_contract, .out, .metal_mlx),
+                .layout = LS.fromContract(ops_host.ops.rms_norm_contract, .out, .metal_mlx),
             });
             const out_u = try case.output("out_u", .float16, &.{ d.M, d.H }, .{
-                .layout = LS.fromContract(qs.ops.rms_norm_contract, .out, .metal_mlx),
+                .layout = LS.fromContract(ops_host.ops.rms_norm_contract, .out, .metal_mlx),
             });
 
             var cb = try ctx.beginCommandBuffer(true);
             var enc = try cb.beginCompute();
-            try qs.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, x.tensor, w.tensor, out_w.tensor, 16.0, .mlx);
-            try qs.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, x.tensor, null, out_u.tensor, 16.0, .mlx);
+            try ops_host.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, x.tensor, w.tensor, out_w.tensor, 16.0, .mlx);
+            try ops_host.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, x.tensor, null, out_u.tensor, 16.0, .mlx);
             enc.end();
             _ = try cb.commitAndWait();
 
@@ -1611,22 +1614,22 @@ test "gpu: #318 rmsNorm contract, float16, large H, empty input & weight=None" {
             const H: usize = @intCast(d.H);
 
             const x = try case.input("x", .float16, &.{ d.M, d.H }, .{
-                .layout = LS.fromContract(qs.ops.rms_norm_contract, .x, .metal_fast),
+                .layout = LS.fromContract(ops_host.ops.rms_norm_contract, .x, .metal_fast),
             });
             const w = try case.input("w", .float16, &.{d.H}, .{
-                .layout = LS.fromContract(qs.ops.rms_norm_contract, .weight, .metal_fast),
+                .layout = LS.fromContract(ops_host.ops.rms_norm_contract, .weight, .metal_fast),
             });
             const y1_fast = try case.output("y1_fast", .float16, &.{ d.M, d.H }, .{
-                .layout = LS.fromContract(qs.ops.rms_norm_contract, .out, .metal_fast),
+                .layout = LS.fromContract(ops_host.ops.rms_norm_contract, .out, .metal_fast),
             });
             const y2_fast = try case.output("y2_fast", .float16, &.{ d.M, d.H }, .{
-                .layout = LS.fromContract(qs.ops.rms_norm_contract, .out, .metal_fast),
+                .layout = LS.fromContract(ops_host.ops.rms_norm_contract, .out, .metal_fast),
             });
             const y1_mlx = try case.output("y1_mlx", .float16, &.{ d.M, d.H }, .{
-                .layout = LS.fromContract(qs.ops.rms_norm_contract, .out, .metal_mlx),
+                .layout = LS.fromContract(ops_host.ops.rms_norm_contract, .out, .metal_mlx),
             });
             const y2_mlx = try case.output("y2_mlx", .float16, &.{ d.M, d.H }, .{
-                .layout = LS.fromContract(qs.ops.rms_norm_contract, .out, .metal_mlx),
+                .layout = LS.fromContract(ops_host.ops.rms_norm_contract, .out, .metal_mlx),
             });
 
             const xs = try x.logical(u16);
@@ -1656,7 +1659,7 @@ test "gpu: #318 rmsNorm contract, float16, large H, empty input & weight=None" {
                 for (pair) |dst| {
                     var cb = try ctx.beginCommandBuffer(true);
                     var enc = try cb.beginCompute();
-                    try qs.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, x.tensor, w.tensor, dst.tensor, eps, ord);
+                    try ops_host.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, x.tensor, w.tensor, dst.tensor, eps, ord);
                     enc.end();
                     _ = try cb.commitAndWait();
                 }
@@ -1789,41 +1792,41 @@ test "gpu: #318 rmsNorm contract, float16, large H, empty input & weight=None" {
         }
 
         const x_bf_fast_fin = try case.input("x_bf_fast_fin", .bfloat16, &.{ d.M, d.H }, .{
-            .layout = LS.fromContract(qs.ops.rms_norm_contract, .x, .metal_fast),
+            .layout = LS.fromContract(ops_host.ops.rms_norm_contract, .x, .metal_fast),
             .set = .{ .literal_u16 = &bf_fast_fin_in },
         });
         const y_bf_fast_fin = try case.output("y_bf_fast_fin", .bfloat16, &.{ d.M, d.H }, .{
-            .layout = LS.fromContract(qs.ops.rms_norm_contract, .out, .metal_fast),
+            .layout = LS.fromContract(ops_host.ops.rms_norm_contract, .out, .metal_fast),
         });
         const x_bf_fast_nan = try case.input("x_bf_fast_nan", .bfloat16, &.{ d.M, d.H }, .{
-            .layout = LS.fromContract(qs.ops.rms_norm_contract, .x, .metal_fast),
+            .layout = LS.fromContract(ops_host.ops.rms_norm_contract, .x, .metal_fast),
             .set = .{ .literal_u16 = &bf_fast_nan_in },
         });
         const y_bf_fast_nan = try case.output("y_bf_fast_nan", .bfloat16, &.{ d.M, d.H }, .{
-            .layout = LS.fromContract(qs.ops.rms_norm_contract, .out, .metal_fast),
+            .layout = LS.fromContract(ops_host.ops.rms_norm_contract, .out, .metal_fast),
         });
         const x_bf_odd_fin = try case.input("x_bf_odd_fin", .bfloat16, &.{ d.M, d.H_odd }, .{
-            .layout = LS.fromContract(qs.ops.rms_norm_contract, .x, .metal_fast),
+            .layout = LS.fromContract(ops_host.ops.rms_norm_contract, .x, .metal_fast),
             .set = .{ .literal_u16 = &bf_odd_fin_in },
         });
         const y_bf_odd_fin = try case.output("y_bf_odd_fin", .bfloat16, &.{ d.M, d.H_odd }, .{
-            .layout = LS.fromContract(qs.ops.rms_norm_contract, .out, .metal_fast),
+            .layout = LS.fromContract(ops_host.ops.rms_norm_contract, .out, .metal_fast),
         });
         const x_bf_odd_nan = try case.input("x_bf_odd_nan", .bfloat16, &.{ d.M, d.H_odd }, .{
-            .layout = LS.fromContract(qs.ops.rms_norm_contract, .x, .metal_fast),
+            .layout = LS.fromContract(ops_host.ops.rms_norm_contract, .x, .metal_fast),
             .set = .{ .literal_u16 = &bf_odd_nan_in },
         });
         const y_bf_odd_nan = try case.output("y_bf_odd_nan", .bfloat16, &.{ d.M, d.H_odd }, .{
-            .layout = LS.fromContract(qs.ops.rms_norm_contract, .out, .metal_fast),
+            .layout = LS.fromContract(ops_host.ops.rms_norm_contract, .out, .metal_fast),
         });
 
         {
             var cb = try ctx.beginCommandBuffer(true);
             var enc = try cb.beginCompute();
-            try qs.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, x_bf_fast_fin.tensor, null, y_bf_fast_fin.tensor, 16.0, .fast_lossless);
-            try qs.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, x_bf_fast_nan.tensor, null, y_bf_fast_nan.tensor, 16.0, .fast_lossless);
-            try qs.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, x_bf_odd_fin.tensor, null, y_bf_odd_fin.tensor, 16.0, .fast_lossless);
-            try qs.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, x_bf_odd_nan.tensor, null, y_bf_odd_nan.tensor, 16.0, .fast_lossless);
+            try ops_host.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, x_bf_fast_fin.tensor, null, y_bf_fast_fin.tensor, 16.0, .fast_lossless);
+            try ops_host.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, x_bf_fast_nan.tensor, null, y_bf_fast_nan.tensor, 16.0, .fast_lossless);
+            try ops_host.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, x_bf_odd_fin.tensor, null, y_bf_odd_fin.tensor, 16.0, .fast_lossless);
+            try ops_host.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, x_bf_odd_nan.tensor, null, y_bf_odd_nan.tensor, 16.0, .fast_lossless);
             enc.end();
             _ = try cb.commitAndWait();
         }
@@ -1853,61 +1856,61 @@ test "gpu: #318 rmsNorm contract, float16, large H, empty input & weight=None" {
         }
 
         const x_bf_fin = try case.input("x_bf_fin", .bfloat16, &.{ d.M, d.H }, .{
-            .layout = LS.fromContract(qs.ops.rms_norm_contract, .x, .metal_mlx),
+            .layout = LS.fromContract(ops_host.ops.rms_norm_contract, .x, .metal_mlx),
             .set = .{ .literal_u16 = &bf_fast_fin_in },
         });
         const y_bf_fin = try case.output("y_bf_fin", .bfloat16, &.{ d.M, d.H }, .{
-            .layout = LS.fromContract(qs.ops.rms_norm_contract, .out, .metal_mlx),
+            .layout = LS.fromContract(ops_host.ops.rms_norm_contract, .out, .metal_mlx),
         });
         const x_bf_nan = try case.input("x_bf_nan", .bfloat16, &.{ d.M, d.H }, .{
-            .layout = LS.fromContract(qs.ops.rms_norm_contract, .x, .metal_mlx),
+            .layout = LS.fromContract(ops_host.ops.rms_norm_contract, .x, .metal_mlx),
             .set = .{ .literal_u16 = &bf_fast_nan_in },
         });
         const y_bf_nan1 = try case.output("y_bf_nan1", .bfloat16, &.{ d.M, d.H }, .{
-            .layout = LS.fromContract(qs.ops.rms_norm_contract, .out, .metal_mlx),
+            .layout = LS.fromContract(ops_host.ops.rms_norm_contract, .out, .metal_mlx),
         });
         const y_bf_nan2 = try case.output("y_bf_nan2", .bfloat16, &.{ d.M, d.H }, .{
-            .layout = LS.fromContract(qs.ops.rms_norm_contract, .out, .metal_mlx),
+            .layout = LS.fromContract(ops_host.ops.rms_norm_contract, .out, .metal_mlx),
         });
         const x_bf_mlx_odd_fin = try case.input("x_bf_mlx_odd_fin", .bfloat16, &.{ d.M, d.H_odd }, .{
-            .layout = LS.fromContract(qs.ops.rms_norm_contract, .x, .metal_mlx),
+            .layout = LS.fromContract(ops_host.ops.rms_norm_contract, .x, .metal_mlx),
             .set = .{ .literal_u16 = &bf_odd_fin_in },
         });
         const y_bf_mlx_odd_fin = try case.output("y_bf_mlx_odd_fin", .bfloat16, &.{ d.M, d.H_odd }, .{
-            .layout = LS.fromContract(qs.ops.rms_norm_contract, .out, .metal_mlx),
+            .layout = LS.fromContract(ops_host.ops.rms_norm_contract, .out, .metal_mlx),
         });
         const x_bf_mlx_odd_nan = try case.input("x_bf_mlx_odd_nan", .bfloat16, &.{ d.M, d.H_odd }, .{
-            .layout = LS.fromContract(qs.ops.rms_norm_contract, .x, .metal_mlx),
+            .layout = LS.fromContract(ops_host.ops.rms_norm_contract, .x, .metal_mlx),
             .set = .{ .literal_u16 = &bf_odd_nan_in },
         });
         const y_bf_mlx_odd_nan = try case.output("y_bf_mlx_odd_nan", .bfloat16, &.{ d.M, d.H_odd }, .{
-            .layout = LS.fromContract(qs.ops.rms_norm_contract, .out, .metal_mlx),
+            .layout = LS.fromContract(ops_host.ops.rms_norm_contract, .out, .metal_mlx),
         });
         const x_f16 = try case.input("x_f16", .float16, &.{ d.M, d.H }, .{
-            .layout = LS.fromContract(qs.ops.rms_norm_contract, .x, .metal_mlx),
+            .layout = LS.fromContract(ops_host.ops.rms_norm_contract, .x, .metal_mlx),
             .set = .{ .literal_u16 = &f16_in },
         });
         const y_f16 = try case.output("y_f16", .float16, &.{ d.M, d.H }, .{
-            .layout = LS.fromContract(qs.ops.rms_norm_contract, .out, .metal_mlx),
+            .layout = LS.fromContract(ops_host.ops.rms_norm_contract, .out, .metal_mlx),
         });
         const x_f32 = try case.input("x_f32", .float32, &.{ d.M, d.H }, .{
-            .layout = LS.fromContract(qs.ops.rms_norm_contract, .x, .metal_mlx),
+            .layout = LS.fromContract(ops_host.ops.rms_norm_contract, .x, .metal_mlx),
             .set = .{ .literal_f32 = &f32_in },
         });
         const y_f32 = try case.output("y_f32", .float32, &.{ d.M, d.H }, .{
-            .layout = LS.fromContract(qs.ops.rms_norm_contract, .out, .metal_mlx),
+            .layout = LS.fromContract(ops_host.ops.rms_norm_contract, .out, .metal_mlx),
         });
 
         {
             var cb = try ctx.beginCommandBuffer(true);
             var enc = try cb.beginCompute();
-            try qs.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, x_bf_fin.tensor, null, y_bf_fin.tensor, 16.0, .mlx);
-            try qs.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, x_bf_nan.tensor, null, y_bf_nan1.tensor, 16.0, .mlx);
-            try qs.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, x_bf_nan.tensor, null, y_bf_nan2.tensor, 16.0, .mlx);
-            try qs.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, x_bf_mlx_odd_fin.tensor, null, y_bf_mlx_odd_fin.tensor, 16.0, .mlx);
-            try qs.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, x_bf_mlx_odd_nan.tensor, null, y_bf_mlx_odd_nan.tensor, 16.0, .mlx);
-            try qs.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, x_f16.tensor, null, y_f16.tensor, 16.0, .mlx);
-            try qs.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, x_f32.tensor, null, y_f32.tensor, 16.0, .mlx);
+            try ops_host.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, x_bf_fin.tensor, null, y_bf_fin.tensor, 16.0, .mlx);
+            try ops_host.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, x_bf_nan.tensor, null, y_bf_nan1.tensor, 16.0, .mlx);
+            try ops_host.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, x_bf_nan.tensor, null, y_bf_nan2.tensor, 16.0, .mlx);
+            try ops_host.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, x_bf_mlx_odd_fin.tensor, null, y_bf_mlx_odd_fin.tensor, 16.0, .mlx);
+            try ops_host.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, x_bf_mlx_odd_nan.tensor, null, y_bf_mlx_odd_nan.tensor, 16.0, .mlx);
+            try ops_host.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, x_f16.tensor, null, y_f16.tensor, 16.0, .mlx);
+            try ops_host.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, x_f32.tensor, null, y_f32.tensor, 16.0, .mlx);
             enc.end();
             _ = try cb.commitAndWait();
         }
@@ -2905,25 +2908,25 @@ test "gpu: reduce follow-up bool all/any (1pass/2pass/col_2pass) and argmax (1pa
         var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x1241_0003 });
         defer case.deinit();
         const sf = try case.input("am_f32", .float32, &.{ @intCast(rows), @intCast(vocab) }, .{
-            .layout = LS.fromContract(qs.ops.argmax_axis_contract, .src, .mlx_stock),
+            .layout = LS.fromContract(ops_host.ops.argmax_axis_contract, .src, .mlx_stock),
             .set = .{ .literal_f32 = f_buf },
         });
         const sbf = try case.input("am_bf16", .bfloat16, &.{ @intCast(rows), @intCast(vocab) }, .{
-            .layout = LS.fromContract(qs.ops.argmax_axis_contract, .src, .mlx_stock),
+            .layout = LS.fromContract(ops_host.ops.argmax_axis_contract, .src, .mlx_stock),
             .set = .{ .literal_u16 = bf_buf },
         });
         const df = try case.output("am_f32_out", .uint32, &.{@intCast(rows)}, .{
-            .layout = LS.fromContract(qs.ops.argmax_axis_contract, .dst, .mlx_stock),
+            .layout = LS.fromContract(ops_host.ops.argmax_axis_contract, .dst, .mlx_stock),
         });
         const dbf = try case.output("am_bf16_out", .uint32, &.{@intCast(rows)}, .{
-            .layout = LS.fromContract(qs.ops.argmax_axis_contract, .dst, .mlx_stock),
+            .layout = LS.fromContract(ops_host.ops.argmax_axis_contract, .dst, .mlx_stock),
         });
-        try std.testing.expectEqual(@as(u32, 0), try qs.ops.argmaxAxisScratchElems(ctx.dev, sf.tensor, 1));
+        try std.testing.expectEqual(@as(u32, 0), try ops_host.ops.argmaxAxisScratchElems(ctx.dev, sf.tensor, 1));
 
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
-        try qs.ops.argmaxAxis(ctx.dev, &ctx.pipelines, &enc, sf.tensor, df.tensor, 1);
-        try qs.ops.argmaxAxis(ctx.dev, &ctx.pipelines, &enc, sbf.tensor, dbf.tensor, 1);
+        try ops_host.ops.argmaxAxis(ctx.dev, &ctx.pipelines, &enc, sf.tensor, df.tensor, 1);
+        try ops_host.ops.argmaxAxis(ctx.dev, &ctx.pipelines, &enc, sbf.tensor, dbf.tensor, 1);
         enc.end();
         _ = try cb.commitAndWait();
 
@@ -2948,16 +2951,16 @@ test "gpu: reduce follow-up bool all/any (1pass/2pass/col_2pass) and argmax (1pa
         var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x1241_0004 });
         defer case.deinit();
         const si = try case.input("am_i32", .int32, &.{ @intCast(i_rows), @intCast(i_len) }, .{
-            .layout = LS.fromContract(qs.ops.argmax_axis_contract, .src, .mlx_stock),
+            .layout = LS.fromContract(ops_host.ops.argmax_axis_contract, .src, .mlx_stock),
             .set = .{ .literal_i32 = ibuf },
         });
         const di = try case.output("am_i32_out", .uint32, &.{@intCast(i_rows)}, .{
-            .layout = LS.fromContract(qs.ops.argmax_axis_contract, .dst, .mlx_stock),
+            .layout = LS.fromContract(ops_host.ops.argmax_axis_contract, .dst, .mlx_stock),
         });
-        try std.testing.expectEqual(@as(u32, 0), try qs.ops.argmaxAxisScratchElems(ctx.dev, si.tensor, 1));
+        try std.testing.expectEqual(@as(u32, 0), try ops_host.ops.argmaxAxisScratchElems(ctx.dev, si.tensor, 1));
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
-        try qs.ops.argmaxAxis(ctx.dev, &ctx.pipelines, &enc, si.tensor, di.tensor, 1);
+        try ops_host.ops.argmaxAxis(ctx.dev, &ctx.pipelines, &enc, si.tensor, di.tensor, 1);
         enc.end();
         _ = try cb.commitAndWait();
         try di.expectEqual(u32, &.{ 0, 2501, 4999 });
@@ -2982,27 +2985,27 @@ test "gpu: #667 ops_norm_reduce softmaxAxis mlx looped fallback at 512-thread li
         const zeros_bf: [64]u16 = @splat(0);
         const zeros_f32: [64]f32 = @splat(0.0);
         const w_bf = try warm.input("w_bf", .bfloat16, &.{ 2, 32 }, .{
-            .layout = LS.fromContract(qs.ops.softmax_axis_contract, .src, .mlx_row),
+            .layout = LS.fromContract(ops_host.ops.softmax_axis_contract, .src, .mlx_row),
             .set = .{ .literal_u16 = &zeros_bf },
         });
         const w_f32 = try warm.input("w_f32", .float32, &.{ 2, 32 }, .{
-            .layout = LS.fromContract(qs.ops.softmax_axis_contract, .src, .mlx_row),
+            .layout = LS.fromContract(ops_host.ops.softmax_axis_contract, .src, .mlx_row),
             .set = .{ .literal_f32 = &zeros_f32 },
         });
         const wo_p = try warm.output("wo_p", .bfloat16, &.{ 2, 32 }, .{
-            .layout = LS.fromContract(qs.ops.softmax_axis_contract, .dst, .mlx_row),
+            .layout = LS.fromContract(ops_host.ops.softmax_axis_contract, .dst, .mlx_row),
         });
         const wo_np = try warm.output("wo_np", .bfloat16, &.{ 2, 32 }, .{
-            .layout = LS.fromContract(qs.ops.softmax_axis_contract, .dst, .mlx_row),
+            .layout = LS.fromContract(ops_host.ops.softmax_axis_contract, .dst, .mlx_row),
         });
         const wo_f32 = try warm.output("wo_f32", .float32, &.{ 2, 32 }, .{
-            .layout = LS.fromContract(qs.ops.softmax_axis_contract, .dst, .mlx_row),
+            .layout = LS.fromContract(ops_host.ops.softmax_axis_contract, .dst, .mlx_row),
         });
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
-        try qs.ops.softmaxAxisPrecise(ctx.dev, &cache_512, &enc, w_bf.tensor, wo_p.tensor, 1, true, .mlx);
-        try qs.ops.softmaxAxisPrecise(ctx.dev, &cache_512, &enc, w_bf.tensor, wo_np.tensor, 1, false, .mlx);
-        try qs.ops.softmaxAxisPrecise(ctx.dev, &cache_512, &enc, w_f32.tensor, wo_f32.tensor, 1, true, .mlx);
+        try ops_host.ops.softmaxAxisPrecise(ctx.dev, &cache_512, &enc, w_bf.tensor, wo_p.tensor, 1, true, .mlx);
+        try ops_host.ops.softmaxAxisPrecise(ctx.dev, &cache_512, &enc, w_bf.tensor, wo_np.tensor, 1, false, .mlx);
+        try ops_host.ops.softmaxAxisPrecise(ctx.dev, &cache_512, &enc, w_f32.tensor, wo_f32.tensor, 1, true, .mlx);
         enc.end();
         _ = try cb.commitAndWait();
 
@@ -3051,28 +3054,28 @@ test "gpu: #667 ops_norm_reduce softmaxAxis mlx looped fallback at 512-thread li
         var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x1314_5121 ^ @as(u64, R) });
         defer case.deinit();
         const src_bf = try case.input("src_bf", .bfloat16, &.{ @intCast(outer), @intCast(R) }, .{
-            .layout = LS.fromContract(qs.ops.softmax_axis_contract, .src, .mlx_row),
+            .layout = LS.fromContract(ops_host.ops.softmax_axis_contract, .src, .mlx_row),
             .set = .{ .literal_u16 = bf_host },
         });
         const src_f32 = try case.input("src_f32", .float32, &.{ @intCast(outer), @intCast(R) }, .{
-            .layout = LS.fromContract(qs.ops.softmax_axis_contract, .src, .mlx_row),
+            .layout = LS.fromContract(ops_host.ops.softmax_axis_contract, .src, .mlx_row),
             .set = .{ .literal_f32 = f32_host },
         });
         const dst_p = try case.output("dst_p", .bfloat16, &.{ @intCast(outer), @intCast(R) }, .{
-            .layout = LS.fromContract(qs.ops.softmax_axis_contract, .dst, .mlx_row),
+            .layout = LS.fromContract(ops_host.ops.softmax_axis_contract, .dst, .mlx_row),
         });
         const dst_np = try case.output("dst_np", .bfloat16, &.{ @intCast(outer), @intCast(R) }, .{
-            .layout = LS.fromContract(qs.ops.softmax_axis_contract, .dst, .mlx_row),
+            .layout = LS.fromContract(ops_host.ops.softmax_axis_contract, .dst, .mlx_row),
         });
         const dst_f32 = try case.output("dst_f32", .float32, &.{ @intCast(outer), @intCast(R) }, .{
-            .layout = LS.fromContract(qs.ops.softmax_axis_contract, .dst, .mlx_row),
+            .layout = LS.fromContract(ops_host.ops.softmax_axis_contract, .dst, .mlx_row),
         });
 
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
-        try qs.ops.softmaxAxisPrecise(ctx.dev, &cache_512, &enc, src_bf.tensor, dst_p.tensor, 1, true, .mlx);
-        try qs.ops.softmaxAxisPrecise(ctx.dev, &cache_512, &enc, src_bf.tensor, dst_np.tensor, 1, false, .mlx);
-        try qs.ops.softmaxAxisPrecise(ctx.dev, &cache_512, &enc, src_f32.tensor, dst_f32.tensor, 1, true, .mlx);
+        try ops_host.ops.softmaxAxisPrecise(ctx.dev, &cache_512, &enc, src_bf.tensor, dst_p.tensor, 1, true, .mlx);
+        try ops_host.ops.softmaxAxisPrecise(ctx.dev, &cache_512, &enc, src_bf.tensor, dst_np.tensor, 1, false, .mlx);
+        try ops_host.ops.softmaxAxisPrecise(ctx.dev, &cache_512, &enc, src_f32.tensor, dst_f32.tensor, 1, true, .mlx);
         enc.end();
         _ = try cb.commitAndWait();
 
@@ -3280,7 +3283,7 @@ test "gpu: #1190 PR B / #922 K01-K06 argmax, greedyArgmax, argsort/sort/topk, an
         try std.testing.expectEqualSlices(u32, &want, gbf);
     }
 
-    // 2. qs.ext.llm.greedyArgmax (K05 / PD7): bf16 + f32 at V=300 (>256) vs CPU twin qs.llm_ref.greedyArgmax.
+    // 2. llm.greedyArgmax (K05 / PD7): bf16 + f32 at V=300 (>256) vs CPU twin llm_ref.greedyArgmax.
     {
         var case = try test_operands.Case.init(mlx_ctx, std.testing.allocator, .{ .seed = 0x1190_0b02 });
         defer case.deinit();
@@ -3308,10 +3311,10 @@ test "gpu: #1190 PR B / #922 K01-K06 argmax, greedyArgmax, argsort/sort/topk, an
 
         var ref_ids_f: [B]i32 = undefined;
         var ref_vals_f: [B]f32 = undefined;
-        try qs.llm_ref.greedyArgmax(f32, lg_f32, &ref_ids_f, &ref_vals_f, B, V);
+        try llm_ref.greedyArgmax(f32, lg_f32, &ref_ids_f, &ref_vals_f, B, V);
         var ref_ids_b: [B]i32 = undefined;
         var ref_vals_b: [B]f32 = undefined;
-        try qs.llm_ref.greedyArgmax(u16, lg_bf, &ref_ids_b, &ref_vals_b, B, V);
+        try llm_ref.greedyArgmax(u16, lg_bf, &ref_ids_b, &ref_vals_b, B, V);
         try std.testing.expectEqualSlices(i32, &.{ 2, 299, 1, 1 }, &ref_ids_f);
         try std.testing.expectEqualSlices(i32, &.{ 2, 299, 1, 1 }, &ref_ids_b);
 
@@ -3330,8 +3333,8 @@ test "gpu: #1190 PR B / #922 K01-K06 argmax, greedyArgmax, argsort/sort/topk, an
 
         var cb = try mlx_ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
-        try qs.ext.llm.greedyArgmax(mlx_ctx.dev, &mlx_ctx.pipelines, &enc, in_f32.tensor, out_id_f.tensor, out_vl_f.tensor);
-        try qs.ext.llm.greedyArgmax(mlx_ctx.dev, &mlx_ctx.pipelines, &enc, in_bf.tensor, out_id_b.tensor, out_vl_b.tensor);
+        try llm.greedyArgmax(mlx_ctx.dev, &mlx_ctx.pipelines, &enc, in_f32.tensor, out_id_f.tensor, out_vl_f.tensor);
+        try llm.greedyArgmax(mlx_ctx.dev, &mlx_ctx.pipelines, &enc, in_bf.tensor, out_id_b.tensor, out_vl_b.tensor);
         enc.end();
         _ = try cb.commitAndWait();
 
@@ -3521,7 +3524,7 @@ test "gpu: #1190 PR C softmax NaN and +-inf exact (ops.softmaxAxis small/tree an
     const QNAN_BF16: u16 = 0x7FC0;
     const QNAN_F16: u16 = 0x7E00;
 
-    // 1. Direct qs.ops.softmaxAxis (.fast_lossless) on both .small (R=7) and .tree (R=601, multi-pass + 8 simdgroups)
+    // 1. Direct ops_host.ops.softmaxAxis (.fast_lossless) on both .small (R=7) and .tree (R=601, multi-pass + 8 simdgroups)
     //    for bf16->bf16, bf16->f32, and f32->f32 across all 6 edge columns (inner=6):
     //      col 0: nan_mix (NaN at r=R-1) -> all NaN
     //      col 1: all_nan                -> all NaN
@@ -3532,7 +3535,7 @@ test "gpu: #1190 PR C softmax NaN and +-inf exact (ops.softmaxAxis small/tree an
     for ([_]usize{ 7, 601 }) |R| {
         const inner: usize = 6;
         const total = R * inner;
-        const route: qs.ops.SoftmaxAxisRoute = if (R <= 32) .small else .tree;
+        const route: ops_host.ops.SoftmaxAxisRoute = if (R <= 32) .small else .tree;
         var case = try test_operands.Case.init(ctx, std.testing.allocator, .{ .seed = 0x1190_0c00 ^ @as(u64, R) });
         defer case.deinit();
 
@@ -3558,28 +3561,28 @@ test "gpu: #1190 PR C softmax NaN and +-inf exact (ops.softmaxAxis small/tree an
         }
 
         const s_f32 = try case.input("s_f32", .float32, &.{ @intCast(R), @intCast(inner) }, .{
-            .layout = LS.fromContract(qs.ops.softmax_axis_contract, .src, route),
+            .layout = LS.fromContract(ops_host.ops.softmax_axis_contract, .src, route),
             .set = .{ .literal_f32 = f32_in },
         });
         const s_bf = try case.input("s_bf", .bfloat16, &.{ @intCast(R), @intCast(inner) }, .{
-            .layout = LS.fromContract(qs.ops.softmax_axis_contract, .src, route),
+            .layout = LS.fromContract(ops_host.ops.softmax_axis_contract, .src, route),
             .set = .{ .literal_u16 = bf_in },
         });
         const d_f32 = try case.output("d_f32", .float32, &.{ @intCast(R), @intCast(inner) }, .{
-            .layout = LS.fromContract(qs.ops.softmax_axis_contract, .dst, route),
+            .layout = LS.fromContract(ops_host.ops.softmax_axis_contract, .dst, route),
         });
         const d_bf = try case.output("d_bf", .bfloat16, &.{ @intCast(R), @intCast(inner) }, .{
-            .layout = LS.fromContract(qs.ops.softmax_axis_contract, .dst, route),
+            .layout = LS.fromContract(ops_host.ops.softmax_axis_contract, .dst, route),
         });
         const d_bf_f32 = try case.output("d_bf_f32", .float32, &.{ @intCast(R), @intCast(inner) }, .{
-            .layout = LS.fromContract(qs.ops.softmax_axis_contract, .dst, route),
+            .layout = LS.fromContract(ops_host.ops.softmax_axis_contract, .dst, route),
         });
 
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
-        try qs.ops.softmaxAxis(ctx.dev, &ctx.pipelines, &enc, s_f32.tensor, d_f32.tensor, 0, .fast_lossless);
-        try qs.ops.softmaxAxis(ctx.dev, &ctx.pipelines, &enc, s_bf.tensor, d_bf.tensor, 0, .fast_lossless);
-        try qs.ops.softmaxAxis(ctx.dev, &ctx.pipelines, &enc, s_bf.tensor, d_bf_f32.tensor, 0, .fast_lossless);
+        try ops_host.ops.softmaxAxis(ctx.dev, &ctx.pipelines, &enc, s_f32.tensor, d_f32.tensor, 0, .fast_lossless);
+        try ops_host.ops.softmaxAxis(ctx.dev, &ctx.pipelines, &enc, s_bf.tensor, d_bf.tensor, 0, .fast_lossless);
+        try ops_host.ops.softmaxAxis(ctx.dev, &ctx.pipelines, &enc, s_bf.tensor, d_bf_f32.tensor, 0, .fast_lossless);
         enc.end();
         _ = try cb.commitAndWait();
 
@@ -3743,20 +3746,20 @@ test "gpu: #1328 bf16 zero-fptrunc reduce minmax (small & tree) payload NaN, sig
         defer case.deinit();
         const d = try case.dims(.{ .R = @as(i32, @intCast(rows)), .C = @as(i32, @intCast(cols)) });
         const src = try case.input("src", .bfloat16, &.{ d.R, d.C }, .{
-            .layout = LS.fromContract(qs.ops.reduce_axis_contract, .src, route),
+            .layout = LS.fromContract(ops_host.ops.reduce_axis_contract, .src, route),
             .set = .{ .literal_u16 = &host },
         });
         const out_max = try case.output("out_max", .bfloat16, &.{d.R}, .{
-            .layout = LS.fromContract(qs.ops.reduce_axis_contract, .dst, route),
+            .layout = LS.fromContract(ops_host.ops.reduce_axis_contract, .dst, route),
         });
         const out_min = try case.output("out_min", .bfloat16, &.{d.R}, .{
-            .layout = LS.fromContract(qs.ops.reduce_axis_contract, .dst, route),
+            .layout = LS.fromContract(ops_host.ops.reduce_axis_contract, .dst, route),
         });
 
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
-        try qs.ops.reduceAxis(ctx.dev, &ctx.pipelines, &enc, src.tensor, out_max.tensor, 1, .max, .fast_lossless);
-        try qs.ops.reduceAxis(ctx.dev, &ctx.pipelines, &enc, src.tensor, out_min.tensor, 1, .min, .fast_lossless);
+        try ops_host.ops.reduceAxis(ctx.dev, &ctx.pipelines, &enc, src.tensor, out_max.tensor, 1, .max, .fast_lossless);
+        try ops_host.ops.reduceAxis(ctx.dev, &ctx.pipelines, &enc, src.tensor, out_min.tensor, 1, .min, .fast_lossless);
         enc.end();
         _ = try cb.commitAndWait();
 
@@ -3796,15 +3799,15 @@ test "gpu: #1666 a reduce with more than 2^32 threads on one axis is refused, no
     defer case.deinit();
     const d = try case.dims(.{ .R = @as(i32, rows), .C = @as(i32, cols) });
     const src = try case.input("src", .bfloat16, &.{ d.R, d.C }, .{
-        .layout = LS.fromContract(qs.ops.reduce_axis_contract, .src, .tree),
+        .layout = LS.fromContract(ops_host.ops.reduce_axis_contract, .src, .tree),
         .set = .{ .literal_u16 = ones },
     });
     const dst = try case.output("dst", .bfloat16, &.{d.C}, .{
-        .layout = LS.fromContract(qs.ops.reduce_axis_contract, .dst, .tree),
+        .layout = LS.fromContract(ops_host.ops.reduce_axis_contract, .dst, .tree),
     });
     var cb = try ctx.beginCommandBuffer(true);
     var enc = try cb.beginCompute();
-    const reduced = qs.ops.reduceAxis(ctx.dev, &ctx.pipelines, &enc, src.tensor, dst.tensor, 0, .sum, .fast_lossless);
+    const reduced = ops_host.ops.reduceAxis(ctx.dev, &ctx.pipelines, &enc, src.tensor, dst.tensor, 0, .sum, .fast_lossless);
     enc.end();
     _ = try cb.commitAndWait();
     if (reduced) |_| {

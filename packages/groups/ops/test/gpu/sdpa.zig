@@ -1,8 +1,9 @@
 //! Scaled dot-product attention parity and determinism (denseSdpaBf16, ops.sdpa fast_lossless, the MLX-order decode owner).
-//! New tests go in the matching src/gpu_tests/<area>.zig file.
+//! gpu_tests.zig imports this file.
 
 const std = @import("std");
 const qs = @import("quicksilver");
+const ops_host = @import("quickgroup_ops_host");
 const test_operands = @import("qs_test_support").test_operands;
 const common = @import("qs_test_support").gpu_common;
 const checkOptionalNaxSection = common.checkOptionalNaxSection;
@@ -20,21 +21,21 @@ test "gpu: denseSdpaBf16 (GQA HQ=16, HKV=2, D=256 causal) parity" {
     const causal_off: u32 = @intCast(try case.offset("causal_off", 5, d.SK - d.SQ + 1));
 
     const q = try case.input("q", .bfloat16, &.{ d.B, d.HQ, d.SQ, d.D }, .{
-        .layout = test_operands.LayoutSpec.fromContract(qs.ops.dense_sdpa_bf16_contract, .q, .metal),
+        .layout = test_operands.LayoutSpec.fromContract(ops_host.ops.dense_sdpa_bf16_contract, .q, .metal),
     });
     const k = try case.input("k", .bfloat16, &.{ d.B, d.HKV, d.SK, d.D }, .{
-        .layout = test_operands.LayoutSpec.fromContract(qs.ops.dense_sdpa_bf16_contract, .k, .metal),
+        .layout = test_operands.LayoutSpec.fromContract(ops_host.ops.dense_sdpa_bf16_contract, .k, .metal),
     });
     const v = try case.input("v", .bfloat16, &.{ d.B, d.HKV, d.SK, d.D }, .{
-        .layout = test_operands.LayoutSpec.fromContract(qs.ops.dense_sdpa_bf16_contract, .v, .metal),
+        .layout = test_operands.LayoutSpec.fromContract(ops_host.ops.dense_sdpa_bf16_contract, .v, .metal),
     });
     const o = try case.output("o", .bfloat16, &.{ d.B, d.HQ, d.SQ, d.D }, .{
-        .layout = test_operands.LayoutSpec.fromContract(qs.ops.dense_sdpa_bf16_contract, .out, .metal),
+        .layout = test_operands.LayoutSpec.fromContract(ops_host.ops.dense_sdpa_bf16_contract, .out, .metal),
     });
 
     var cb = try ctx.beginCommandBuffer(true);
     var enc = try cb.beginCompute();
-    try qs.ops.denseSdpaBf16(ctx.dev, &ctx.pipelines, &enc, q.tensor, k.tensor, v.tensor, o.tensor, scale, true, causal_off);
+    try ops_host.ops.denseSdpaBf16(ctx.dev, &ctx.pipelines, &enc, q.tensor, k.tensor, v.tensor, o.tensor, scale, true, causal_off);
     enc.end();
     _ = try cb.commitAndWait();
 
@@ -72,19 +73,19 @@ test "gpu: Wave 5 denseSdpaBf16 (B=1, HQ=16, HKV=2, SQ=15, SK=15, D=256 causal) 
     const causal_off: u32 = @intCast(try case.offset("causal_off", 3, d.SK - d.SQ + 1));
 
     const q = try case.input("q", .bfloat16, &.{ d.B, d.HQ, d.SQ, d.D }, .{
-        .layout = test_operands.LayoutSpec.fromContract(qs.ops.dense_sdpa_bf16_contract, .q, .metal),
+        .layout = test_operands.LayoutSpec.fromContract(ops_host.ops.dense_sdpa_bf16_contract, .q, .metal),
     });
     const k = try case.input("k", .bfloat16, &.{ d.B, d.HKV, d.SK, d.D }, .{
-        .layout = test_operands.LayoutSpec.fromContract(qs.ops.dense_sdpa_bf16_contract, .k, .metal),
+        .layout = test_operands.LayoutSpec.fromContract(ops_host.ops.dense_sdpa_bf16_contract, .k, .metal),
     });
     const v = try case.input("v", .bfloat16, &.{ d.B, d.HKV, d.SK, d.D }, .{
-        .layout = test_operands.LayoutSpec.fromContract(qs.ops.dense_sdpa_bf16_contract, .v, .metal),
+        .layout = test_operands.LayoutSpec.fromContract(ops_host.ops.dense_sdpa_bf16_contract, .v, .metal),
     });
     const o1 = try case.output("o1", .bfloat16, &.{ d.B, d.HQ, d.SQ, d.D }, .{
-        .layout = test_operands.LayoutSpec.fromContract(qs.ops.dense_sdpa_bf16_contract, .out, .metal),
+        .layout = test_operands.LayoutSpec.fromContract(ops_host.ops.dense_sdpa_bf16_contract, .out, .metal),
     });
     const o2 = try case.output("o2", .bfloat16, &.{ d.B, d.HQ, d.SQ, d.D }, .{
-        .layout = test_operands.LayoutSpec.fromContract(qs.ops.dense_sdpa_bf16_contract, .out, .metal),
+        .layout = test_operands.LayoutSpec.fromContract(ops_host.ops.dense_sdpa_bf16_contract, .out, .metal),
     });
 
     const ref = try computeSdpaRefBf16(
@@ -109,7 +110,7 @@ test "gpu: Wave 5 denseSdpaBf16 (B=1, HQ=16, HKV=2, SQ=15, SK=15, D=256 causal) 
     inline for (.{ o1, o2 }) |dst| {
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
-        try qs.ops.denseSdpaBf16(ctx.dev, &ctx.pipelines, &enc, q.tensor, k.tensor, v.tensor, dst.tensor, scale, true, causal_off);
+        try ops_host.ops.denseSdpaBf16(ctx.dev, &ctx.pipelines, &enc, q.tensor, k.tensor, v.tensor, dst.tensor, scale, true, causal_off);
         enc.end();
         _ = try cb.commitAndWait();
     }
@@ -138,19 +139,19 @@ test "gpu: #568 ops.sdpa fast_lossless decode & prefill bit-exact vs MathOrder.m
         const causal_off: u32 = @intCast(try case.offset("causal_off", 11, d.SK - 10));
 
         const q = try case.input("q", .bfloat16, &.{ d.B, d.HQ, d.SQ, d.D }, .{
-            .layout = test_operands.LayoutSpec.fromContract(qs.ops.dense_sdpa_bf16_contract, .q, .metal),
+            .layout = test_operands.LayoutSpec.fromContract(ops_host.ops.dense_sdpa_bf16_contract, .q, .metal),
         });
         const k = try case.input("k", .bfloat16, &.{ d.B, d.HKV, d.SK, d.D }, .{
-            .layout = test_operands.LayoutSpec.fromContract(qs.ops.dense_sdpa_bf16_contract, .k, .metal),
+            .layout = test_operands.LayoutSpec.fromContract(ops_host.ops.dense_sdpa_bf16_contract, .k, .metal),
         });
         const v = try case.input("v", .bfloat16, &.{ d.B, d.HKV, d.SK, d.D }, .{
-            .layout = test_operands.LayoutSpec.fromContract(qs.ops.dense_sdpa_bf16_contract, .v, .metal),
+            .layout = test_operands.LayoutSpec.fromContract(ops_host.ops.dense_sdpa_bf16_contract, .v, .metal),
         });
         const o_fast = try case.output("o_fast", .bfloat16, &.{ d.B, d.HQ, d.SQ, d.D }, .{
-            .layout = test_operands.LayoutSpec.fromContract(qs.ops.dense_sdpa_bf16_contract, .out, .metal),
+            .layout = test_operands.LayoutSpec.fromContract(ops_host.ops.dense_sdpa_bf16_contract, .out, .metal),
         });
         const o_mlx = try case.output("o_mlx", .bfloat16, &.{ d.B, d.HQ, d.SQ, d.D }, .{
-            .layout = test_operands.LayoutSpec.fromContract(qs.ops.dense_sdpa_bf16_contract, .out, .metal),
+            .layout = test_operands.LayoutSpec.fromContract(ops_host.ops.dense_sdpa_bf16_contract, .out, .metal),
         });
 
         for ([_]struct { causal: bool, off: u32 }{
@@ -160,14 +161,14 @@ test "gpu: #568 ops.sdpa fast_lossless decode & prefill bit-exact vs MathOrder.m
             {
                 var cb = try ctx.beginCommandBuffer(true);
                 var enc = try cb.beginCompute();
-                try qs.ops.sdpa(ctx.dev, &ctx.pipelines, &enc, q.tensor, k.tensor, v.tensor, o_fast.tensor, scale, cs.causal, cs.off, .fast_lossless);
+                try ops_host.ops.sdpa(ctx.dev, &ctx.pipelines, &enc, q.tensor, k.tensor, v.tensor, o_fast.tensor, scale, cs.causal, cs.off, .fast_lossless);
                 enc.end();
                 _ = try cb.commitAndWait();
             }
             {
                 var cb = try ctx.beginCommandBuffer(true);
                 var enc = try cb.beginCompute();
-                try qs.ops.sdpa(ctx.dev, &ctx.pipelines, &enc, q.tensor, k.tensor, v.tensor, o_mlx.tensor, scale, cs.causal, cs.off, .mlx);
+                try ops_host.ops.sdpa(ctx.dev, &ctx.pipelines, &enc, q.tensor, k.tensor, v.tensor, o_mlx.tensor, scale, cs.causal, cs.off, .mlx);
                 enc.end();
                 _ = try cb.commitAndWait();
             }
@@ -215,19 +216,19 @@ test "gpu: #568 ops.sdpa fast_lossless decode & prefill bit-exact vs MathOrder.m
             const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(d.D)));
 
             const q = try case.input("q", .bfloat16, &.{ d.B, d.HQ, d.SQ, d.D }, .{
-                .layout = test_operands.LayoutSpec.fromContract(qs.ops.flash_sdpa_prefill_bf16_contract, .q, .metal_nax),
+                .layout = test_operands.LayoutSpec.fromContract(ops_host.ops.flash_sdpa_prefill_bf16_contract, .q, .metal_nax),
             });
             const k = try case.input("k", .bfloat16, &.{ d.B, d.HKV, d.SK, d.D }, .{
-                .layout = test_operands.LayoutSpec.fromContract(qs.ops.flash_sdpa_prefill_bf16_contract, .k, .metal_nax),
+                .layout = test_operands.LayoutSpec.fromContract(ops_host.ops.flash_sdpa_prefill_bf16_contract, .k, .metal_nax),
             });
             const v = try case.input("v", .bfloat16, &.{ d.B, d.HKV, d.SK, d.D }, .{
-                .layout = test_operands.LayoutSpec.fromContract(qs.ops.flash_sdpa_prefill_bf16_contract, .v, .metal_nax),
+                .layout = test_operands.LayoutSpec.fromContract(ops_host.ops.flash_sdpa_prefill_bf16_contract, .v, .metal_nax),
             });
             const o_native = try case.output("o_native", .bfloat16, &.{ d.B, d.HQ, d.SQ, d.D }, .{
-                .layout = test_operands.LayoutSpec.fromContract(qs.ops.flash_sdpa_prefill_bf16_contract, .out, .metal_nax),
+                .layout = test_operands.LayoutSpec.fromContract(ops_host.ops.flash_sdpa_prefill_bf16_contract, .out, .metal_nax),
             });
             const o_ref = try case.output("o_ref", .bfloat16, &.{ d.B, d.HQ, d.SQ, d.D }, .{
-                .layout = test_operands.LayoutSpec.fromContract(qs.ops.flash_sdpa_prefill_bf16_contract, .out, .metal_nax),
+                .layout = test_operands.LayoutSpec.fromContract(ops_host.ops.flash_sdpa_prefill_bf16_contract, .out, .metal_nax),
             });
 
             const ref = try computeSdpaRefBf16(
@@ -252,14 +253,14 @@ test "gpu: #568 ops.sdpa fast_lossless decode & prefill bit-exact vs MathOrder.m
                 {
                     var cb = try ctx.beginCommandBuffer(true);
                     var enc = try cb.beginCompute();
-                    try qs.ops.flashSdpaPrefillBf16(ctx.dev, &ctx.pipelines, &enc, q.tensor, k.tensor, v.tensor, o_native.tensor, scale, true, off, ord);
+                    try ops_host.ops.flashSdpaPrefillBf16(ctx.dev, &ctx.pipelines, &enc, q.tensor, k.tensor, v.tensor, o_native.tensor, scale, true, off, ord);
                     enc.end();
                     _ = try cb.commitAndWait();
                 }
                 {
                     var cb = try ctx.beginCommandBuffer(true);
                     var enc = try cb.beginCompute();
-                    try qs.mlx_nax_sdpa.fullSdpaMlxNax(ctx.dev, &ctx.pipelines, &enc, q.tensor, k.tensor, v.tensor, o_ref.tensor, scale, true, ord);
+                    try ops_host.mlx_nax_sdpa.fullSdpaMlxNax(ctx.dev, &ctx.pipelines, &enc, q.tensor, k.tensor, v.tensor, o_ref.tensor, scale, true, ord);
                     enc.end();
                     _ = try cb.commitAndWait();
                 }
@@ -272,14 +273,14 @@ test "gpu: #568 ops.sdpa fast_lossless decode & prefill bit-exact vs MathOrder.m
             {
                 var cb = try ctx.beginCommandBuffer(true);
                 var enc = try cb.beginCompute();
-                try qs.ops.sdpa(ctx.dev, &ctx.pipelines, &enc, q.tensor, k.tensor, v.tensor, o_native.tensor, scale, true, off, .fast_lossless);
+                try ops_host.ops.sdpa(ctx.dev, &ctx.pipelines, &enc, q.tensor, k.tensor, v.tensor, o_native.tensor, scale, true, off, .fast_lossless);
                 enc.end();
                 _ = try cb.commitAndWait();
             }
             {
                 var cb = try ctx.beginCommandBuffer(true);
                 var enc = try cb.beginCompute();
-                try qs.mlx_nax_sdpa.fullSdpaMlxNax(ctx.dev, &ctx.pipelines, &enc, q.tensor, k.tensor, v.tensor, o_ref.tensor, scale, true, .fast_lossless);
+                try ops_host.mlx_nax_sdpa.fullSdpaMlxNax(ctx.dev, &ctx.pipelines, &enc, q.tensor, k.tensor, v.tensor, o_ref.tensor, scale, true, .fast_lossless);
                 enc.end();
                 _ = try cb.commitAndWait();
             }
@@ -306,13 +307,13 @@ test "gpu: #568 ops.sdpa fast_lossless decode & prefill bit-exact vs MathOrder.m
             const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(d.D)));
 
             const q = try case.input("q", .bfloat16, &.{ d.B, d.HQ, d.SQ, d.D }, .{
-                .layout = test_operands.LayoutSpec.fromContract(qs.ops.flash_sdpa_prefill_bf16_contract, .q, .metal_nax),
+                .layout = test_operands.LayoutSpec.fromContract(ops_host.ops.flash_sdpa_prefill_bf16_contract, .q, .metal_nax),
             });
             const k_full = try case.input("k_full", .bfloat16, &.{ d.B, d.HKV, d.SK, d.D }, .{
-                .layout = test_operands.LayoutSpec.fromContract(qs.ops.flash_sdpa_prefill_bf16_contract, .k, .metal_nax),
+                .layout = test_operands.LayoutSpec.fromContract(ops_host.ops.flash_sdpa_prefill_bf16_contract, .k, .metal_nax),
             });
             const v_full = try case.input("v_full", .bfloat16, &.{ d.B, d.HKV, d.SK, d.D }, .{
-                .layout = test_operands.LayoutSpec.fromContract(qs.ops.flash_sdpa_prefill_bf16_contract, .v, .metal_nax),
+                .layout = test_operands.LayoutSpec.fromContract(ops_host.ops.flash_sdpa_prefill_bf16_contract, .v, .metal_nax),
             });
 
             // Build padded 72-key prefix operands from `k_full` / `v_full` logical slices.
@@ -335,22 +336,22 @@ test "gpu: #568 ops.sdpa fast_lossless decode & prefill bit-exact vs MathOrder.m
                 @memcpy(v72_host[dst_off .. dst_off + len], vf_s[src_off .. src_off + len]);
             }
             const k_72 = try case.input("k_72", .bfloat16, &.{ d.B, d.HKV, sk_slice, d.D }, .{
-                .layout = test_operands.LayoutSpec.fromContract(qs.ops.flash_sdpa_prefill_bf16_contract, .k, .metal_nax),
+                .layout = test_operands.LayoutSpec.fromContract(ops_host.ops.flash_sdpa_prefill_bf16_contract, .k, .metal_nax),
                 .set = .{ .literal_u16 = k72_host },
             });
             const v_72 = try case.input("v_72", .bfloat16, &.{ d.B, d.HKV, sk_slice, d.D }, .{
-                .layout = test_operands.LayoutSpec.fromContract(qs.ops.flash_sdpa_prefill_bf16_contract, .v, .metal_nax),
+                .layout = test_operands.LayoutSpec.fromContract(ops_host.ops.flash_sdpa_prefill_bf16_contract, .v, .metal_nax),
                 .set = .{ .literal_u16 = v72_host },
             });
 
             const o_off40 = try case.output("o_off40", .bfloat16, &.{ d.B, d.HQ, d.SQ, d.D }, .{
-                .layout = test_operands.LayoutSpec.fromContract(qs.ops.flash_sdpa_prefill_bf16_contract, .out, .metal_nax),
+                .layout = test_operands.LayoutSpec.fromContract(ops_host.ops.flash_sdpa_prefill_bf16_contract, .out, .metal_nax),
             });
             const o_ref72 = try case.output("o_ref72", .bfloat16, &.{ d.B, d.HQ, d.SQ, d.D }, .{
-                .layout = test_operands.LayoutSpec.fromContract(qs.ops.flash_sdpa_prefill_bf16_contract, .out, .metal_nax),
+                .layout = test_operands.LayoutSpec.fromContract(ops_host.ops.flash_sdpa_prefill_bf16_contract, .out, .metal_nax),
             });
             const o_off104 = try case.output("o_off104", .bfloat16, &.{ d.B, d.HQ, d.SQ, d.D }, .{
-                .layout = test_operands.LayoutSpec.fromContract(qs.ops.flash_sdpa_prefill_bf16_contract, .out, .metal_nax),
+                .layout = test_operands.LayoutSpec.fromContract(ops_host.ops.flash_sdpa_prefill_bf16_contract, .out, .metal_nax),
             });
 
             const ref40 = try computeSdpaRefBf16(
@@ -375,14 +376,14 @@ test "gpu: #568 ops.sdpa fast_lossless decode & prefill bit-exact vs MathOrder.m
                 {
                     var cb = try ctx.beginCommandBuffer(true);
                     var enc = try cb.beginCompute();
-                    try qs.ops.flashSdpaPrefillBf16(ctx.dev, &ctx.pipelines, &enc, q.tensor, k_full.tensor, v_full.tensor, o_off40.tensor, scale, true, off, ord);
+                    try ops_host.ops.flashSdpaPrefillBf16(ctx.dev, &ctx.pipelines, &enc, q.tensor, k_full.tensor, v_full.tensor, o_off40.tensor, scale, true, off, ord);
                     enc.end();
                     _ = try cb.commitAndWait();
                 }
                 {
                     var cb = try ctx.beginCommandBuffer(true);
                     var enc = try cb.beginCompute();
-                    try qs.mlx_nax_sdpa.fullSdpaMlxNax(ctx.dev, &ctx.pipelines, &enc, q.tensor, k_72.tensor, v_72.tensor, o_ref72.tensor, scale, true, ord);
+                    try ops_host.mlx_nax_sdpa.fullSdpaMlxNax(ctx.dev, &ctx.pipelines, &enc, q.tensor, k_72.tensor, v_72.tensor, o_ref72.tensor, scale, true, ord);
                     enc.end();
                     _ = try cb.commitAndWait();
                 }
@@ -396,7 +397,7 @@ test "gpu: #568 ops.sdpa fast_lossless decode & prefill bit-exact vs MathOrder.m
             {
                 var cb = try ctx.beginCommandBuffer(true);
                 var enc = try cb.beginCompute();
-                try qs.ops.flashSdpaPrefillBf16(ctx.dev, &ctx.pipelines, &enc, q.tensor, k_full.tensor, v_full.tensor, o_off104.tensor, scale, true, right_off, .fast_lossless);
+                try ops_host.ops.flashSdpaPrefillBf16(ctx.dev, &ctx.pipelines, &enc, q.tensor, k_full.tensor, v_full.tensor, o_off104.tensor, scale, true, right_off, .fast_lossless);
                 enc.end();
                 _ = try cb.commitAndWait();
             }
@@ -433,21 +434,21 @@ test "gpu: #568 ops.sdpa fast_lossless decode & prefill bit-exact vs MathOrder.m
         const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(d.D)));
 
         const q = try case.input("q", .bfloat16, &.{ d.B, d.HQ, d.SQ, d.D }, .{
-            .layout = test_operands.LayoutSpec.fromContract(qs.ops.flash_sdpa_prefill_bf16_contract, .q, .metal_portable),
+            .layout = test_operands.LayoutSpec.fromContract(ops_host.ops.flash_sdpa_prefill_bf16_contract, .q, .metal_portable),
         });
         const k = try case.input("k", .bfloat16, &.{ d.B, d.HKV, d.SK, d.D }, .{
-            .layout = test_operands.LayoutSpec.fromContract(qs.ops.flash_sdpa_prefill_bf16_contract, .k, .metal_portable),
+            .layout = test_operands.LayoutSpec.fromContract(ops_host.ops.flash_sdpa_prefill_bf16_contract, .k, .metal_portable),
         });
         const v = try case.input("v", .bfloat16, &.{ d.B, d.HKV, d.SK, d.D }, .{
-            .layout = test_operands.LayoutSpec.fromContract(qs.ops.flash_sdpa_prefill_bf16_contract, .v, .metal_portable),
+            .layout = test_operands.LayoutSpec.fromContract(ops_host.ops.flash_sdpa_prefill_bf16_contract, .v, .metal_portable),
         });
         const o = try case.output("o", .bfloat16, &.{ d.B, d.HQ, d.SQ, d.D }, .{
-            .layout = test_operands.LayoutSpec.fromContract(qs.ops.flash_sdpa_prefill_bf16_contract, .out, .metal_portable),
+            .layout = test_operands.LayoutSpec.fromContract(ops_host.ops.flash_sdpa_prefill_bf16_contract, .out, .metal_portable),
         });
 
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
-        try qs.ops.sdpa(ctx.dev, &ctx.pipelines, &enc, q.tensor, k.tensor, v.tensor, o.tensor, scale, true, causal_off, .fast_lossless);
+        try ops_host.ops.sdpa(ctx.dev, &ctx.pipelines, &enc, q.tensor, k.tensor, v.tensor, o.tensor, scale, true, causal_off, .fast_lossless);
         enc.end();
         _ = try cb.commitAndWait();
 

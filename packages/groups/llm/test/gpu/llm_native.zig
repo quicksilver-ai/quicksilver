@@ -1,9 +1,13 @@
 //! Native llm contract tests, quickgroup-llm single-owner slices and Layer 1/2 fusion.
-//! New tests go in the matching src/gpu_tests/<area>.zig file.
+//! gpu_tests.zig imports this file.
 
 const std = @import("std");
 const qs = @import("quicksilver");
 const quickllm = @import("quickllm");
+const quickcache = @import("quickcache");
+const llm = @import("quickgroup_llm_host").llm;
+const ops_host = @import("quickgroup_ops_host");
+const llm_ref = @import("qs_test_support").llm_ref;
 const test_operands = @import("qs_test_support").test_operands;
 const common = @import("qs_test_support").gpu_common;
 const handleMissingDevice = common.handleMissingDevice;
@@ -52,7 +56,7 @@ fn offsetContiguousView(base: qs.Tensor, byte_delta: usize, dims: []const i32) q
 }
 
 test "native llm: feed-forward prefill and decode match direct dispatch" {
-    const ref = qs.llm_ref;
+    const ref = llm_ref;
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
     var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x5d9a_2501 });
@@ -90,11 +94,11 @@ test "native llm: feed-forward prefill and decode match direct dispatch" {
 
         var cb = try ctx.beginCommandBuffer(false);
         var enc = try cb.beginCompute();
-        try qs.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, x.tensor, n.tensor, h.tensor, 1e-5, .fast_lossless);
-        try qs.ops.bf16GemmNt(ctx.dev, &ctx.pipelines, &enc, h.tensor, up.tensor, pair.tensor, .fast_lossless);
-        try qs.ext.llm.fusedSwiglu(ctx.dev, &ctx.pipelines, &enc, pair.tensor, act.tensor);
-        try qs.ops.bf16GemmNt(ctx.dev, &ctx.pipelines, &enc, act.tensor, down.tensor, projection.tensor, .fast_lossless);
-        try qs.ops.elemwiseBf16(ctx.dev, &ctx.pipelines, &enc, x.tensor, projection.tensor, expected.tensor, .add);
+        try ops_host.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, x.tensor, n.tensor, h.tensor, 1e-5, .fast_lossless);
+        try ops_host.ops.bf16GemmNt(ctx.dev, &ctx.pipelines, &enc, h.tensor, up.tensor, pair.tensor, .fast_lossless);
+        try llm.fusedSwiglu(ctx.dev, &ctx.pipelines, &enc, pair.tensor, act.tensor);
+        try ops_host.ops.bf16GemmNt(ctx.dev, &ctx.pipelines, &enc, act.tensor, down.tensor, projection.tensor, .fast_lossless);
+        try ops_host.ops.elemwiseBf16(ctx.dev, &ctx.pipelines, &enc, x.tensor, projection.tensor, expected.tensor, .add);
         enc.end();
         _ = try cb.commitAndWait();
 
@@ -197,7 +201,7 @@ test "native llm: feed-forward prefill and decode match direct dispatch" {
 }
 
 test "native llm: append, cancel and attend over a bounded KV prefix" {
-    const ref = qs.llm_ref;
+    const ref = llm_ref;
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
     var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x5d9a_0601 });
@@ -237,7 +241,7 @@ test "native llm: append, cancel and attend over a bounded KV prefix" {
         var cb = try ctx.beginCommandBuffer(true);
         defer cb.release();
         var enc = try cb.beginCompute();
-        try qs.ops.kvAppendPairBf16(ctx.dev, &ctx.pipelines, &enc, k_cancel.tensor, v_cancel.tensor, cache_k.tensor, cache_v.tensor, 0);
+        try ops_host.ops.kvAppendPairBf16(ctx.dev, &ctx.pipelines, &enc, k_cancel.tensor, v_cancel.tensor, cache_k.tensor, cache_v.tensor, 0);
         enc.end();
     }
     try std.testing.expectEqualSlices(u16, ref_k, try cache_k.logical(u16));
@@ -267,7 +271,7 @@ test "native llm: append, cancel and attend over a bounded KV prefix" {
         {
             var cb = try ctx.beginCommandBuffer(true);
             var enc = try cb.beginCompute();
-            try qs.ops.kvAppendPairBf16(ctx.dev, &ctx.pipelines, &enc, k_step.tensor, v_step.tensor, cache_k.tensor, cache_v.tensor, @intCast(ref_len));
+            try ops_host.ops.kvAppendPairBf16(ctx.dev, &ctx.pipelines, &enc, k_step.tensor, v_step.tensor, cache_k.tensor, cache_v.tensor, @intCast(ref_len));
             enc.end();
             _ = try cb.commitAndWait();
         }
@@ -366,7 +370,7 @@ test "native llm: append, cancel and attend over a bounded KV prefix" {
 }
 
 test "native llm: gather, cast, route and update caller-owned recurrent state" {
-    const ref = qs.llm_ref;
+    const ref = llm_ref;
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
     var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x5d9a_2601 });
@@ -476,7 +480,7 @@ test "native llm: gather, cast, route and update caller-owned recurrent state" {
 }
 
 test "native llm: grouped projections preserve token-major route order" {
-    const ref = qs.llm_ref;
+    const ref = llm_ref;
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
     var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x5d9a_2701 });
@@ -600,7 +604,7 @@ test "native llm: per-token ropePositions matches CPU ref and static rope (BF16/
     const pos_t = try case.indices("pos", &.{ d.B, d.S }, .{
         .lo = 0,
         .hi = 29,
-        .layout = test_operands.LayoutSpec.fromContract(qs.ext.llm.rope_positions_contract, .positions, .metal_bf16),
+        .layout = test_operands.LayoutSpec.fromContract(llm.rope_positions_contract, .positions, .metal_bf16),
     });
     const pos_vals = try pos_t.logical(i32);
 
@@ -609,16 +613,16 @@ test "native llm: per-token ropePositions matches CPU ref and static rope (BF16/
     const x_bf_bhsd = try case.input("x_bf_bhsd", .bfloat16, &.{ d.B, d.H, d.S, d.D }, .{ .layout = step_pack });
     const x_f32_bshd = try case.input("x_f32_bshd", .float32, &.{ d.B, d.S, d.H, d.D }, .{ .layout = step_pack });
     const x_bf_pad = try case.input("x_bf_pad", .bfloat16, &.{ d.B, d.H, d.S, d.D }, .{
-        .layout = test_operands.LayoutSpec.fromContract(qs.ext.llm.rope_positions_contract, .x, .metal_bf16),
+        .layout = test_operands.LayoutSpec.fromContract(llm.rope_positions_contract, .x, .metal_bf16),
     });
     const x_f32_pad = try case.input("x_f32_pad", .float32, &.{ d.B, d.S, d.H, d.D }, .{
-        .layout = test_operands.LayoutSpec.fromContract(qs.ext.llm.rope_positions_contract, .x, .metal_f32),
+        .layout = test_operands.LayoutSpec.fromContract(llm.rope_positions_contract, .x, .metal_f32),
     });
     const y_bf_pad = try case.output("y_bf_pad", .bfloat16, &.{ d.B, d.H, d.S, d.D }, .{
-        .layout = test_operands.LayoutSpec.fromContract(qs.ext.llm.rope_positions_contract, .out, .metal_bf16),
+        .layout = test_operands.LayoutSpec.fromContract(llm.rope_positions_contract, .out, .metal_bf16),
     });
     const y_f32_pad = try case.output("y_f32_pad", .float32, &.{ d.B, d.S, d.H, d.D }, .{
-        .layout = test_operands.LayoutSpec.fromContract(qs.ext.llm.rope_positions_contract, .out, .metal_f32),
+        .layout = test_operands.LayoutSpec.fromContract(llm.rope_positions_contract, .out, .metal_f32),
     });
 
     const ref_bf_pad = try std.testing.allocator.alloc(u16, B * H * S * D);
@@ -631,14 +635,14 @@ test "native llm: per-token ropePositions matches CPU ref and static rope (BF16/
     defer std.testing.allocator.free(f32_pad_floors);
 
     for ([_]bool{ false, true }) |traditional| {
-        const cfg_bhsd: qs.ext.llm.RopePositionsConfig = .{
+        const cfg_bhsd: llm.RopePositionsConfig = .{
             .dims = dims,
             .traditional = traditional,
             .base = base,
             .scale = pos_scale,
             .layout = .bhsd,
         };
-        const cfg_bshd: qs.ext.llm.RopePositionsConfig = .{
+        const cfg_bshd: llm.RopePositionsConfig = .{
             .dims = dims,
             .traditional = traditional,
             .base = base,
@@ -655,8 +659,8 @@ test "native llm: per-token ropePositions matches CPU ref and static rope (BF16/
 
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
-        try qs.ext.llm.ropePositions(ctx.dev, &ctx.pipelines, &enc, x_bf_pad.tensor, pos_t.tensor, y_bf_pad.tensor, cfg_bhsd);
-        try qs.ext.llm.ropePositions(ctx.dev, &ctx.pipelines, &enc, x_f32_pad.tensor, pos_t.tensor, y_f32_pad.tensor, cfg_bshd);
+        try llm.ropePositions(ctx.dev, &ctx.pipelines, &enc, x_bf_pad.tensor, pos_t.tensor, y_bf_pad.tensor, cfg_bhsd);
+        try llm.ropePositions(ctx.dev, &ctx.pipelines, &enc, x_f32_pad.tensor, pos_t.tensor, y_f32_pad.tensor, cfg_bshd);
         enc.end();
         _ = try cb.commitAndWait();
 
@@ -776,13 +780,13 @@ test "native llm: sliding-window and soft-capped dense attention match CPU ref (
 
     // Padded `.inner_unit` K/V (`k_ss > D`, `k_sh > LEN * k_ss`, `k_sb > HKV * k_sh`) for direct `denseGqaAttention`.
     const k_pad = try case.input("k_pad", .bfloat16, &.{ d.B, d.HKV, d.LEN, d.D }, .{
-        .layout = test_operands.LayoutSpec.fromContract(qs.ext.llm.dense_gqa_attn_contract, .k, .metal),
+        .layout = test_operands.LayoutSpec.fromContract(llm.dense_gqa_attn_contract, .k, .metal),
     });
     const v_pad = try case.input("v_pad", .bfloat16, &.{ d.B, d.HKV, d.LEN, d.D }, .{
-        .layout = test_operands.LayoutSpec.fromContract(qs.ext.llm.dense_gqa_attn_contract, .v, .metal),
+        .layout = test_operands.LayoutSpec.fromContract(llm.dense_gqa_attn_contract, .v, .metal),
     });
     const out_pad = try case.output("out_pad", .bfloat16, &.{ d.B, d.HQ, d.SQ, d.D }, .{
-        .layout = test_operands.LayoutSpec.fromContract(qs.ext.llm.dense_gqa_attn_contract, .out, .metal),
+        .layout = test_operands.LayoutSpec.fromContract(llm.dense_gqa_attn_contract, .out, .metal),
     });
 
     const ds = try case.dimsAllow(.{ .B = d.B, .HQ = d.HQ, .SQ1 = 1, .D = d.D }, .{ .one = &.{.SQ1} });
@@ -877,7 +881,7 @@ test "native llm: sliding-window and soft-capped dense attention match CPU ref (
     const pad_off: u32 = @intCast(d.LEN - d.SQ);
     var cb_p = try ctx.beginCommandBuffer(true);
     var enc_p = try cb_p.beginCompute();
-    try qs.ext.llm.denseGqaAttention(ctx.dev, &ctx.pipelines, &enc_p, q.tensor, k_pad.tensor, v_pad.tensor, out_pad.tensor, .{
+    try llm.denseGqaAttention(ctx.dev, &ctx.pipelines, &enc_p, q.tensor, k_pad.tensor, v_pad.tensor, out_pad.tensor, .{
         .scale = scale,
         .is_causal = true,
         .causal_offset = pad_off,
@@ -892,7 +896,7 @@ test "native llm: sliding-window and soft-capped dense attention match CPU ref (
     const vp_log = try v_pad.logical(u16);
     const ref_pad = try std.testing.allocator.alloc(u16, B * HQ * SQ * D);
     defer std.testing.allocator.free(ref_pad);
-    try qs.llm_ref.attention(q_log, kp_log, vp_log, ref_pad, B, HQ, HKV, SQ, @intCast(d.LEN), D, .{
+    try llm_ref.attention(q_log, kp_log, vp_log, ref_pad, B, HQ, HKV, SQ, @intCast(d.LEN), D, .{
         .scale = scale,
         .causal = true,
         .causal_offset = pad_off,
@@ -964,38 +968,38 @@ test "gpu: quickgroup-llm Slice 1 single-owner parity (greedyArgmax bf16/f32, gd
         f32_s[V + 1024] = 6.25;
 
         const logits_bf = try case.input("logits_bf", .bfloat16, &.{ d.B, d.V }, .{
-            .layout = LS.fromContract(qs.ext.llm.greedy_argmax_contract, .logits, .metal_bf16),
+            .layout = LS.fromContract(llm.greedy_argmax_contract, .logits, .metal_bf16),
             .set = .{ .literal_u16 = bf_s },
         });
         const logits_f32 = try case.input("logits_f32", .float32, &.{ d.B, d.V }, .{
-            .layout = LS.fromContract(qs.ext.llm.greedy_argmax_contract, .logits, .metal_f32),
+            .layout = LS.fromContract(llm.greedy_argmax_contract, .logits, .metal_f32),
             .set = .{ .literal_f32 = f32_s },
         });
-        const ids_bf = try case.output("ids_bf", .int32, &.{d.B}, .{ .layout = LS.fromContract(qs.ext.llm.greedy_argmax_contract, .out_ids, .metal_bf16) });
-        const vals_bf = try case.output("vals_bf", .float32, &.{d.B}, .{ .layout = LS.fromContract(qs.ext.llm.greedy_argmax_contract, .out_vals, .metal_bf16) });
-        const ids_f32 = try case.output("ids_f32", .int32, &.{d.B}, .{ .layout = LS.fromContract(qs.ext.llm.greedy_argmax_contract, .out_ids, .metal_f32) });
-        const vals_f32 = try case.output("vals_f32", .float32, &.{d.B}, .{ .layout = LS.fromContract(qs.ext.llm.greedy_argmax_contract, .out_vals, .metal_f32) });
+        const ids_bf = try case.output("ids_bf", .int32, &.{d.B}, .{ .layout = LS.fromContract(llm.greedy_argmax_contract, .out_ids, .metal_bf16) });
+        const vals_bf = try case.output("vals_bf", .float32, &.{d.B}, .{ .layout = LS.fromContract(llm.greedy_argmax_contract, .out_vals, .metal_bf16) });
+        const ids_f32 = try case.output("ids_f32", .int32, &.{d.B}, .{ .layout = LS.fromContract(llm.greedy_argmax_contract, .out_ids, .metal_f32) });
+        const vals_f32 = try case.output("vals_f32", .float32, &.{d.B}, .{ .layout = LS.fromContract(llm.greedy_argmax_contract, .out_vals, .metal_f32) });
 
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
-        try qs.ext.llm.greedyArgmax(ctx.dev, &ctx.pipelines, &enc, logits_bf.tensor, ids_bf.tensor, vals_bf.tensor);
-        try qs.ext.llm.greedyArgmax(ctx.dev, &ctx.pipelines, &enc, logits_f32.tensor, ids_f32.tensor, vals_f32.tensor);
+        try llm.greedyArgmax(ctx.dev, &ctx.pipelines, &enc, logits_bf.tensor, ids_bf.tensor, vals_bf.tensor);
+        try llm.greedyArgmax(ctx.dev, &ctx.pipelines, &enc, logits_f32.tensor, ids_f32.tensor, vals_f32.tensor);
         enc.end();
         _ = try cb.commitAndWait();
 
         var ref_ids: [3]i32 = undefined;
         var ref_vals: [3]f32 = undefined;
-        try qs.llm_ref.greedyArgmax(u16, bf_s, &ref_ids, &ref_vals, B, V);
+        try llm_ref.greedyArgmax(u16, bf_s, &ref_ids, &ref_vals, B, V);
         try ids_bf.expectEqual(i32, &ref_ids);
         try vals_bf.expectEqual(f32, &ref_vals);
 
-        try qs.llm_ref.greedyArgmax(f32, f32_s, &ref_ids, &ref_vals, B, V);
+        try llm_ref.greedyArgmax(f32, f32_s, &ref_ids, &ref_vals, B, V);
         try ids_f32.expectEqual(i32, &ref_ids);
         try vals_f32.expectEqual(f32, &ref_vals);
         try case.finish();
     }
 
-    // 2. gdnStep (B=2, H=4, DK=128, DV=64): verify against qs.llm_ref and repeat determinism.
+    // 2. gdnStep (B=2, H=4, DK=128, DV=64): verify against llm_ref and repeat determinism.
     {
         var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x5d9a_8210 });
         defer case.deinit();
@@ -1013,26 +1017,26 @@ test "gpu: quickgroup-llm Slice 1 single-owner parity (greedyArgmax bf16/f32, gd
             bv.* = 0.10 + (rng.nextUnitF32() + 1.0) * 0.40;
         }
 
-        const q = try case.input("q", .bfloat16, &.{ d.B, d.H, d.DK }, .{ .layout = LS.fromContract(qs.ext.llm.gdn_step_contract, .q, .metal) });
-        const k = try case.input("k", .bfloat16, &.{ d.B, d.H, d.DK }, .{ .layout = LS.fromContract(qs.ext.llm.gdn_step_contract, .k, .metal) });
-        const v = try case.input("v", .bfloat16, &.{ d.B, d.H, d.DV }, .{ .layout = LS.fromContract(qs.ext.llm.gdn_step_contract, .v, .metal) });
+        const q = try case.input("q", .bfloat16, &.{ d.B, d.H, d.DK }, .{ .layout = LS.fromContract(llm.gdn_step_contract, .q, .metal) });
+        const k = try case.input("k", .bfloat16, &.{ d.B, d.H, d.DK }, .{ .layout = LS.fromContract(llm.gdn_step_contract, .k, .metal) });
+        const v = try case.input("v", .bfloat16, &.{ d.B, d.H, d.DV }, .{ .layout = LS.fromContract(llm.gdn_step_contract, .v, .metal) });
         const decay = try case.input("decay", .float32, &.{ d.B, d.H }, .{
-            .layout = LS.fromContract(qs.ext.llm.gdn_step_contract, .decay, .metal),
+            .layout = LS.fromContract(llm.gdn_step_contract, .decay, .metal),
             .set = .{ .literal_f32 = &dec_h },
         });
         const beta = try case.input("beta", .float32, &.{ d.B, d.H }, .{
-            .layout = LS.fromContract(qs.ext.llm.gdn_step_contract, .beta, .metal),
+            .layout = LS.fromContract(llm.gdn_step_contract, .beta, .metal),
             .set = .{ .literal_f32 = &beta_h },
         });
-        const state1 = try case.inout("state1", .float32, &.{ d.B, d.H, d.DV, d.DK }, .{ .layout = LS.fromContract(qs.ext.llm.gdn_step_contract, .state, .metal) });
+        const state1 = try case.inout("state1", .float32, &.{ d.B, d.H, d.DV, d.DK }, .{ .layout = LS.fromContract(llm.gdn_step_contract, .state, .metal) });
         const init_state = try std.testing.allocator.dupe(f32, try state1.logical(f32));
         defer std.testing.allocator.free(init_state);
         const state2 = try case.inout("state2", .float32, &.{ d.B, d.H, d.DV, d.DK }, .{
-            .layout = LS.fromContract(qs.ext.llm.gdn_step_contract, .state, .metal),
+            .layout = LS.fromContract(llm.gdn_step_contract, .state, .metal),
             .set = .{ .literal_f32 = init_state },
         });
-        const out1 = try case.output("out1", .bfloat16, &.{ d.B, d.H, d.DV }, .{ .layout = LS.fromContract(qs.ext.llm.gdn_step_contract, .out, .metal) });
-        const out2 = try case.output("out2", .bfloat16, &.{ d.B, d.H, d.DV }, .{ .layout = LS.fromContract(qs.ext.llm.gdn_step_contract, .out, .metal) });
+        const out1 = try case.output("out1", .bfloat16, &.{ d.B, d.H, d.DV }, .{ .layout = LS.fromContract(llm.gdn_step_contract, .out, .metal) });
+        const out2 = try case.output("out2", .bfloat16, &.{ d.B, d.H, d.DV }, .{ .layout = LS.fromContract(llm.gdn_step_contract, .out, .metal) });
 
         const q_s = try q.logical(u16);
         const k_s = try k.logical(u16);
@@ -1049,13 +1053,13 @@ test "gpu: quickgroup-llm Slice 1 single-owner parity (greedyArgmax bf16/f32, gd
         const state_floors = try std.testing.allocator.alloc(f32, B * H * DV * DK);
         defer std.testing.allocator.free(state_floors);
 
-        try qs.llm_ref.gdnStep(q_s, k_s, v_s, &dec_h, &beta_h, ref_state, ref_out, B, H, DK, DV);
+        try llm_ref.gdnStep(q_s, k_s, v_s, &dec_h, &beta_h, ref_state, ref_out, B, H, DK, DV);
         test_operands.gdnStepFloors(q_s, k_s, v_s, &dec_h, &beta_h, init_state, state_err, out_floors, state_floors, B, H, DK, DV);
 
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
-        try qs.ext.llm.gdnStep(ctx.dev, &ctx.pipelines, &enc, q.tensor, k.tensor, v.tensor, decay.tensor, beta.tensor, state1.tensor, out1.tensor);
-        try qs.ext.llm.gdnStep(ctx.dev, &ctx.pipelines, &enc, q.tensor, k.tensor, v.tensor, decay.tensor, beta.tensor, state2.tensor, out2.tensor);
+        try llm.gdnStep(ctx.dev, &ctx.pipelines, &enc, q.tensor, k.tensor, v.tensor, decay.tensor, beta.tensor, state1.tensor, out1.tensor);
+        try llm.gdnStep(ctx.dev, &ctx.pipelines, &enc, q.tensor, k.tensor, v.tensor, decay.tensor, beta.tensor, state2.tensor, out2.tensor);
         enc.end();
         _ = try cb.commitAndWait();
 
@@ -1068,7 +1072,7 @@ test "gpu: quickgroup-llm Slice 1 single-owner parity (greedyArgmax bf16/f32, gd
         try case.finish();
     }
 
-    // 3. dispatchCombine (tokens=4, routes=8, width=300 non-multiple of 256): parity vs qs.llm_ref.
+    // 3. dispatchCombine (tokens=4, routes=8, width=300 non-multiple of 256): parity vs llm_ref.
     {
         var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x5d9a_8220 });
         defer case.deinit();
@@ -1077,19 +1081,19 @@ test "gpu: quickgroup-llm Slice 1 single-owner parity (greedyArgmax bf16/f32, gd
         const routes: usize = @intCast(d.R);
         const width: usize = @intCast(d.W);
 
-        const x = try case.input("x", .bfloat16, &.{ d.T, d.R, d.W }, .{ .layout = LS.fromContract(qs.ext.llm.combine_contract, .x, .metal) });
-        const w = try case.input("w", .float32, &.{ d.T, d.R }, .{ .layout = LS.fromContract(qs.ext.llm.combine_contract, .weights, .metal) });
-        const out = try case.output("out", .bfloat16, &.{ d.T, d.W }, .{ .layout = LS.fromContract(qs.ext.llm.combine_contract, .out, .metal) });
+        const x = try case.input("x", .bfloat16, &.{ d.T, d.R, d.W }, .{ .layout = LS.fromContract(llm.combine_contract, .x, .metal) });
+        const w = try case.input("w", .float32, &.{ d.T, d.R }, .{ .layout = LS.fromContract(llm.combine_contract, .weights, .metal) });
+        const out = try case.output("out", .bfloat16, &.{ d.T, d.W }, .{ .layout = LS.fromContract(llm.combine_contract, .out, .metal) });
 
         const x_s = try x.logical(u16);
         const w_s = try w.logical(f32);
         const ref_out = try std.testing.allocator.alloc(u16, tokens * width);
         defer std.testing.allocator.free(ref_out);
-        try qs.llm_ref.combine(x_s, w_s, ref_out, tokens, routes, width);
+        try llm_ref.combine(x_s, w_s, ref_out, tokens, routes, width);
 
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
-        try qs.ext.llm.dispatchCombine(ctx.dev, &ctx.pipelines, &enc, x.tensor, w.tensor, out.tensor);
+        try llm.dispatchCombine(ctx.dev, &ctx.pipelines, &enc, x.tensor, w.tensor, out.tensor);
         enc.end();
         _ = try cb.commitAndWait();
 
@@ -1103,7 +1107,7 @@ test "gpu: quickgroup-llm Slice 2 single-owner parity (fusedSwiglu, fusedGeglu, 
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
 
-    // 1. fusedSwiglu & fusedGeglu (M=5, I=300 non-multiple of 256): parity vs qs.llm_ref + repeat determinism.
+    // 1. fusedSwiglu & fusedGeglu (M=5, I=300 non-multiple of 256): parity vs llm_ref + repeat determinism.
     {
         var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x5d9a_8230 });
         defer case.deinit();
@@ -1119,27 +1123,27 @@ test "gpu: quickgroup-llm Slice 2 single-owner parity (fusedSwiglu, fusedGeglu, 
         gu_host[0] = qs.f32ToBf16(-90.0);
 
         const gate_up = try case.input("gate_up", .bfloat16, &.{ d.M, d.I2 }, .{
-            .layout = LS.fromContract(qs.ext.llm.fused_gate_up_contract, .gate_up, .metal),
+            .layout = LS.fromContract(llm.fused_gate_up_contract, .gate_up, .metal),
             .set = .{ .literal_u16 = gu_host },
         });
-        const out_sw1 = try case.output("out_sw1", .bfloat16, &.{ d.M, d.I }, .{ .layout = LS.fromContract(qs.ext.llm.fused_gate_up_contract, .out, .metal) });
-        const out_sw2 = try case.output("out_sw2", .bfloat16, &.{ d.M, d.I }, .{ .layout = LS.fromContract(qs.ext.llm.fused_gate_up_contract, .out, .metal) });
-        const out_ge1 = try case.output("out_ge1", .bfloat16, &.{ d.M, d.I }, .{ .layout = LS.fromContract(qs.ext.llm.fused_gate_up_contract, .out, .metal) });
-        const out_ge2 = try case.output("out_ge2", .bfloat16, &.{ d.M, d.I }, .{ .layout = LS.fromContract(qs.ext.llm.fused_gate_up_contract, .out, .metal) });
+        const out_sw1 = try case.output("out_sw1", .bfloat16, &.{ d.M, d.I }, .{ .layout = LS.fromContract(llm.fused_gate_up_contract, .out, .metal) });
+        const out_sw2 = try case.output("out_sw2", .bfloat16, &.{ d.M, d.I }, .{ .layout = LS.fromContract(llm.fused_gate_up_contract, .out, .metal) });
+        const out_ge1 = try case.output("out_ge1", .bfloat16, &.{ d.M, d.I }, .{ .layout = LS.fromContract(llm.fused_gate_up_contract, .out, .metal) });
+        const out_ge2 = try case.output("out_ge2", .bfloat16, &.{ d.M, d.I }, .{ .layout = LS.fromContract(llm.fused_gate_up_contract, .out, .metal) });
 
         const ref_sw = try std.testing.allocator.alloc(u16, M * I);
         defer std.testing.allocator.free(ref_sw);
         const ref_ge = try std.testing.allocator.alloc(u16, M * I);
         defer std.testing.allocator.free(ref_ge);
-        try qs.llm_ref.gated(gu_host, ref_sw, M, I, .silu);
-        try qs.llm_ref.gated(gu_host, ref_ge, M, I, .geglu);
+        try llm_ref.gated(gu_host, ref_sw, M, I, .silu);
+        try llm_ref.gated(gu_host, ref_ge, M, I, .geglu);
 
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
-        try qs.ext.llm.fusedSwiglu(ctx.dev, &ctx.pipelines, &enc, gate_up.tensor, out_sw1.tensor);
-        try qs.ext.llm.fusedSwiglu(ctx.dev, &ctx.pipelines, &enc, gate_up.tensor, out_sw2.tensor);
-        try qs.ext.llm.fusedGeglu(ctx.dev, &ctx.pipelines, &enc, gate_up.tensor, out_ge1.tensor);
-        try qs.ext.llm.fusedGeglu(ctx.dev, &ctx.pipelines, &enc, gate_up.tensor, out_ge2.tensor);
+        try llm.fusedSwiglu(ctx.dev, &ctx.pipelines, &enc, gate_up.tensor, out_sw1.tensor);
+        try llm.fusedSwiglu(ctx.dev, &ctx.pipelines, &enc, gate_up.tensor, out_sw2.tensor);
+        try llm.fusedGeglu(ctx.dev, &ctx.pipelines, &enc, gate_up.tensor, out_ge1.tensor);
+        try llm.fusedGeglu(ctx.dev, &ctx.pipelines, &enc, gate_up.tensor, out_ge2.tensor);
         enc.end();
         _ = try cb.commitAndWait();
 
@@ -1195,52 +1199,52 @@ test "gpu: quickgroup-llm Slice 2 single-owner parity (fusedSwiglu, fusedGeglu, 
         for (&bias_h, 0..) |*b, e| b.* = @as(f32, @floatFromInt(@as(i32, @intCast(e % 11)) - 5)) * 0.05;
 
         const logits = try case.input("logits", .bfloat16, &.{ d.M, d.E }, .{
-            .layout = LS.fromContract(qs.ext.llm.moe_route_topk_contract, .logits, .metal_f32),
+            .layout = LS.fromContract(llm.moe_route_topk_contract, .logits, .metal_f32),
             .set = .{ .literal_u16 = &logits_h },
         });
         const bias = try case.input("bias", .float32, &.{d.E}, .{
-            .layout = LS.fromContract(qs.ext.llm.moe_route_topk_contract, .bias, .metal_f32),
+            .layout = LS.fromContract(llm.moe_route_topk_contract, .bias, .metal_f32),
             .set = .{ .literal_f32 = &bias_h },
         });
-        const ids_f32_1 = try case.output("ids_f32_1", .int32, &.{ d.M, d.K }, .{ .layout = LS.fromContract(qs.ext.llm.moe_route_topk_contract, .out_ids, .metal_f32) });
-        const w_f32_1 = try case.output("w_f32_1", .float32, &.{ d.M, d.K }, .{ .layout = LS.fromContract(qs.ext.llm.moe_route_topk_contract, .out_weights, .metal_f32) });
-        const ids_sig_1 = try case.output("ids_sig_1", .int32, &.{ d.M, d.K }, .{ .layout = LS.fromContract(qs.ext.llm.moe_route_topk_contract, .out_ids, .metal_f32) });
-        const w_sig_1 = try case.output("w_sig_1", .float32, &.{ d.M, d.K }, .{ .layout = LS.fromContract(qs.ext.llm.moe_route_topk_contract, .out_weights, .metal_f32) });
-        const ids_bf16_1 = try case.output("ids_bf16_1", .int32, &.{ d.M, d.K }, .{ .layout = LS.fromContract(qs.ext.llm.moe_route_topk_contract, .out_ids, .metal_bf16) });
-        const w_bf16_1 = try case.output("w_bf16_1", .bfloat16, &.{ d.M, d.K }, .{ .layout = LS.fromContract(qs.ext.llm.moe_route_topk_contract, .out_weights, .metal_bf16) });
+        const ids_f32_1 = try case.output("ids_f32_1", .int32, &.{ d.M, d.K }, .{ .layout = LS.fromContract(llm.moe_route_topk_contract, .out_ids, .metal_f32) });
+        const w_f32_1 = try case.output("w_f32_1", .float32, &.{ d.M, d.K }, .{ .layout = LS.fromContract(llm.moe_route_topk_contract, .out_weights, .metal_f32) });
+        const ids_sig_1 = try case.output("ids_sig_1", .int32, &.{ d.M, d.K }, .{ .layout = LS.fromContract(llm.moe_route_topk_contract, .out_ids, .metal_f32) });
+        const w_sig_1 = try case.output("w_sig_1", .float32, &.{ d.M, d.K }, .{ .layout = LS.fromContract(llm.moe_route_topk_contract, .out_weights, .metal_f32) });
+        const ids_bf16_1 = try case.output("ids_bf16_1", .int32, &.{ d.M, d.K }, .{ .layout = LS.fromContract(llm.moe_route_topk_contract, .out_ids, .metal_bf16) });
+        const w_bf16_1 = try case.output("w_bf16_1", .bfloat16, &.{ d.M, d.K }, .{ .layout = LS.fromContract(llm.moe_route_topk_contract, .out_weights, .metal_bf16) });
 
-        const ids_f32_2 = try case.output("ids_f32_2", .int32, &.{ d.M, d.K }, .{ .layout = LS.fromContract(qs.ext.llm.moe_route_topk_contract, .out_ids, .metal_f32) });
-        const w_f32_2 = try case.output("w_f32_2", .float32, &.{ d.M, d.K }, .{ .layout = LS.fromContract(qs.ext.llm.moe_route_topk_contract, .out_weights, .metal_f32) });
-        const ids_sig_2 = try case.output("ids_sig_2", .int32, &.{ d.M, d.K }, .{ .layout = LS.fromContract(qs.ext.llm.moe_route_topk_contract, .out_ids, .metal_f32) });
-        const w_sig_2 = try case.output("w_sig_2", .float32, &.{ d.M, d.K }, .{ .layout = LS.fromContract(qs.ext.llm.moe_route_topk_contract, .out_weights, .metal_f32) });
-        const ids_bf16_2 = try case.output("ids_bf16_2", .int32, &.{ d.M, d.K }, .{ .layout = LS.fromContract(qs.ext.llm.moe_route_topk_contract, .out_ids, .metal_bf16) });
-        const w_bf16_2 = try case.output("w_bf16_2", .bfloat16, &.{ d.M, d.K }, .{ .layout = LS.fromContract(qs.ext.llm.moe_route_topk_contract, .out_weights, .metal_bf16) });
+        const ids_f32_2 = try case.output("ids_f32_2", .int32, &.{ d.M, d.K }, .{ .layout = LS.fromContract(llm.moe_route_topk_contract, .out_ids, .metal_f32) });
+        const w_f32_2 = try case.output("w_f32_2", .float32, &.{ d.M, d.K }, .{ .layout = LS.fromContract(llm.moe_route_topk_contract, .out_weights, .metal_f32) });
+        const ids_sig_2 = try case.output("ids_sig_2", .int32, &.{ d.M, d.K }, .{ .layout = LS.fromContract(llm.moe_route_topk_contract, .out_ids, .metal_f32) });
+        const w_sig_2 = try case.output("w_sig_2", .float32, &.{ d.M, d.K }, .{ .layout = LS.fromContract(llm.moe_route_topk_contract, .out_weights, .metal_f32) });
+        const ids_bf16_2 = try case.output("ids_bf16_2", .int32, &.{ d.M, d.K }, .{ .layout = LS.fromContract(llm.moe_route_topk_contract, .out_ids, .metal_bf16) });
+        const w_bf16_2 = try case.output("w_bf16_2", .bfloat16, &.{ d.M, d.K }, .{ .layout = LS.fromContract(llm.moe_route_topk_contract, .out_weights, .metal_bf16) });
 
-        const cfg_sm: qs.ext.llm.MoeRouteConfig = .{ .top_k = K, .use_sigmoid = false, .renorm = true, .route_scale = 1.0 };
-        const cfg_sig: qs.ext.llm.MoeRouteConfig = .{ .top_k = K, .use_sigmoid = true, .renorm = true, .route_scale = 2.5 };
-        const ref_cfg_sm: qs.llm_ref.MoeRouteConfig = .{ .top_k = K, .use_sigmoid = false, .renorm = true, .route_scale = 1.0 };
-        const ref_cfg_sig: qs.llm_ref.MoeRouteConfig = .{ .top_k = K, .use_sigmoid = true, .renorm = true, .route_scale = 2.5 };
+        const cfg_sm: llm.MoeRouteConfig = .{ .top_k = K, .use_sigmoid = false, .renorm = true, .route_scale = 1.0 };
+        const cfg_sig: llm.MoeRouteConfig = .{ .top_k = K, .use_sigmoid = true, .renorm = true, .route_scale = 2.5 };
+        const ref_cfg_sm: llm_ref.MoeRouteConfig = .{ .top_k = K, .use_sigmoid = false, .renorm = true, .route_scale = 1.0 };
+        const ref_cfg_sig: llm_ref.MoeRouteConfig = .{ .top_k = K, .use_sigmoid = true, .renorm = true, .route_scale = 2.5 };
 
         var ref_ids_sm: [4 * 8]i32 = undefined;
         var ref_w_sm: [4 * 8]f32 = undefined;
-        try qs.llm_ref.moeRouteTopK(&logits_h, null, &ref_ids_sm, &ref_w_sm, M, E, ref_cfg_sm);
+        try llm_ref.moeRouteTopK(&logits_h, null, &ref_ids_sm, &ref_w_sm, M, E, ref_cfg_sm);
 
         var ref_ids_sig: [4 * 8]i32 = undefined;
         var ref_w_sig: [4 * 8]f32 = undefined;
-        try qs.llm_ref.moeRouteTopK(&logits_h, &bias_h, &ref_ids_sig, &ref_w_sig, M, E, ref_cfg_sig);
+        try llm_ref.moeRouteTopK(&logits_h, &bias_h, &ref_ids_sig, &ref_w_sig, M, E, ref_cfg_sig);
 
         var ref_ids_bf: [4 * 8]i32 = undefined;
         var ref_w_bf: [4 * 8]u16 = undefined;
-        try qs.llm_ref.moeRouteTopKBf16Weights(&logits_h, null, &ref_ids_bf, &ref_w_bf, M, E, ref_cfg_sm);
+        try llm_ref.moeRouteTopKBf16Weights(&logits_h, null, &ref_ids_bf, &ref_w_bf, M, E, ref_cfg_sm);
 
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
-        try qs.ext.llm.moeRouteTopK(ctx.dev, &ctx.pipelines, &enc, logits.tensor, null, ids_f32_1.tensor, w_f32_1.tensor, cfg_sm);
-        try qs.ext.llm.moeRouteTopK(ctx.dev, &ctx.pipelines, &enc, logits.tensor, bias.tensor, ids_sig_1.tensor, w_sig_1.tensor, cfg_sig);
-        try qs.ext.llm.moeRouteTopK(ctx.dev, &ctx.pipelines, &enc, logits.tensor, null, ids_bf16_1.tensor, w_bf16_1.tensor, cfg_sm);
-        try qs.ext.llm.moeRouteTopK(ctx.dev, &ctx.pipelines, &enc, logits.tensor, null, ids_f32_2.tensor, w_f32_2.tensor, cfg_sm);
-        try qs.ext.llm.moeRouteTopK(ctx.dev, &ctx.pipelines, &enc, logits.tensor, bias.tensor, ids_sig_2.tensor, w_sig_2.tensor, cfg_sig);
-        try qs.ext.llm.moeRouteTopK(ctx.dev, &ctx.pipelines, &enc, logits.tensor, null, ids_bf16_2.tensor, w_bf16_2.tensor, cfg_sm);
+        try llm.moeRouteTopK(ctx.dev, &ctx.pipelines, &enc, logits.tensor, null, ids_f32_1.tensor, w_f32_1.tensor, cfg_sm);
+        try llm.moeRouteTopK(ctx.dev, &ctx.pipelines, &enc, logits.tensor, bias.tensor, ids_sig_1.tensor, w_sig_1.tensor, cfg_sig);
+        try llm.moeRouteTopK(ctx.dev, &ctx.pipelines, &enc, logits.tensor, null, ids_bf16_1.tensor, w_bf16_1.tensor, cfg_sm);
+        try llm.moeRouteTopK(ctx.dev, &ctx.pipelines, &enc, logits.tensor, null, ids_f32_2.tensor, w_f32_2.tensor, cfg_sm);
+        try llm.moeRouteTopK(ctx.dev, &ctx.pipelines, &enc, logits.tensor, bias.tensor, ids_sig_2.tensor, w_sig_2.tensor, cfg_sig);
+        try llm.moeRouteTopK(ctx.dev, &ctx.pipelines, &enc, logits.tensor, null, ids_bf16_2.tensor, w_bf16_2.tensor, cfg_sm);
         enc.end();
         _ = try cb.commitAndWait();
 
@@ -1341,7 +1345,7 @@ test "gpu: quickgroup-llm Slice 3 single-owner parity (ropePagedKvAppend, ropePo
         defer alloc.free(v_init);
 
         for (0..2) |rep| {
-            var ledger = try qs.kv.Ledger.init(alloc, .{
+            var ledger = try quickcache.Ledger.init(alloc, .{
                 .max_slots = 2,
                 .num_pages = num_pages,
                 .page_size = page_size,
@@ -1411,7 +1415,7 @@ test "gpu: quickgroup-llm Slice 3 single-owner parity (ropePagedKvAppend, ropePo
         const qkv_s = try qkv.logical(u16);
         const qw_s = try qw.logical(u16);
         const kw_s = try kw.logical(u16);
-        try qs.llm_ref.ropePagedKvAppend(
+        try llm_ref.ropePagedKvAppend(
             qkv_s,
             qw_s,
             kw_s,
@@ -1427,7 +1431,7 @@ test "gpu: quickgroup-llm Slice 3 single-owner parity (ropePagedKvAppend, ropePo
 
         const ref_attn = try alloc.alloc(u16, M * HQ * D);
         defer alloc.free(ref_attn);
-        try qs.llm_ref.pagedGqaAttention(
+        try llm_ref.pagedGqaAttention(
             ref_q,
             ref_k,
             ref_v,
@@ -1548,7 +1552,7 @@ test "gpu: quickgroup-llm Slice 3 single-owner parity (ropePagedKvAppend, ropePo
         defer alloc.free(v_init);
 
         for (0..2) |rep| {
-            var ledger = try qs.kv.Ledger.init(alloc, .{
+            var ledger = try quickcache.Ledger.init(alloc, .{
                 .max_slots = 2,
                 .num_pages = num_pages,
                 .page_size = page_size,
@@ -1618,7 +1622,7 @@ test "gpu: quickgroup-llm Slice 3 single-owner parity (ropePagedKvAppend, ropePo
         const qkv_s = try qkv.logical(u16);
         const qw_s = try qw.logical(u16);
         const kw_s = try kw.logical(u16);
-        try qs.llm_ref.ropePagedKvAppend(
+        try llm_ref.ropePagedKvAppend(
             qkv_s,
             qw_s,
             kw_s,
@@ -1634,7 +1638,7 @@ test "gpu: quickgroup-llm Slice 3 single-owner parity (ropePagedKvAppend, ropePo
 
         const ref_attn = try alloc.alloc(u16, M * HQ * D);
         defer alloc.free(ref_attn);
-        try qs.llm_ref.pagedGqaAttention(
+        try llm_ref.pagedGqaAttention(
             ref_q,
             ref_k,
             ref_v,
@@ -1705,27 +1709,27 @@ test "gpu: quickgroup-llm Slice 3 single-owner parity (ropePagedKvAppend, ropePo
         const S: usize = @intCast(d.S);
         const D: usize = @intCast(d.D);
         const x_bf = try case.input("x_bf", .bfloat16, &.{ d.B, d.H, d.S, d.D }, .{
-            .layout = test_operands.LayoutSpec.fromContract(qs.ext.llm.rope_positions_contract, .x, .metal_bf16),
+            .layout = test_operands.LayoutSpec.fromContract(llm.rope_positions_contract, .x, .metal_bf16),
         });
         const o_bf1 = try case.output("o_bf1", .bfloat16, &.{ d.B, d.H, d.S, d.D }, .{
-            .layout = test_operands.LayoutSpec.fromContract(qs.ext.llm.rope_positions_contract, .out, .metal_bf16),
+            .layout = test_operands.LayoutSpec.fromContract(llm.rope_positions_contract, .out, .metal_bf16),
         });
         const o_bf2 = try case.output("o_bf2", .bfloat16, &.{ d.B, d.H, d.S, d.D }, .{
-            .layout = test_operands.LayoutSpec.fromContract(qs.ext.llm.rope_positions_contract, .out, .metal_bf16),
+            .layout = test_operands.LayoutSpec.fromContract(llm.rope_positions_contract, .out, .metal_bf16),
         });
         const x_f32 = try case.input("x_f32", .float32, &.{ d.B, d.S, d.H, d.D }, .{
-            .layout = test_operands.LayoutSpec.fromContract(qs.ext.llm.rope_positions_contract, .x, .metal_f32),
+            .layout = test_operands.LayoutSpec.fromContract(llm.rope_positions_contract, .x, .metal_f32),
         });
         const o_f32_1 = try case.output("o_f32_1", .float32, &.{ d.B, d.S, d.H, d.D }, .{
-            .layout = test_operands.LayoutSpec.fromContract(qs.ext.llm.rope_positions_contract, .out, .metal_f32),
+            .layout = test_operands.LayoutSpec.fromContract(llm.rope_positions_contract, .out, .metal_f32),
         });
         const o_f32_2 = try case.output("o_f32_2", .float32, &.{ d.B, d.S, d.H, d.D }, .{
-            .layout = test_operands.LayoutSpec.fromContract(qs.ext.llm.rope_positions_contract, .out, .metal_f32),
+            .layout = test_operands.LayoutSpec.fromContract(llm.rope_positions_contract, .out, .metal_f32),
         });
         const pos = try case.indices("pos", &.{ d.B, d.S }, .{
             .lo = 0,
             .hi = 43,
-            .layout = test_operands.LayoutSpec.fromContract(qs.ext.llm.rope_positions_contract, .positions, .metal_bf16),
+            .layout = test_operands.LayoutSpec.fromContract(llm.rope_positions_contract, .positions, .metal_bf16),
         });
 
         const xb = try x_bf.logical(u16);
@@ -1741,14 +1745,14 @@ test "gpu: quickgroup-llm Slice 3 single-owner parity (ropePagedKvAppend, ropePo
         defer std.testing.allocator.free(f32_floors);
 
         for ([_]bool{ true, false }) |traditional| {
-            const cfg_bf: qs.ext.llm.RopePositionsConfig = .{
+            const cfg_bf: llm.RopePositionsConfig = .{
                 .dims = 64,
                 .traditional = traditional,
                 .base = 10000.0,
                 .scale = 0.5,
                 .layout = .bhsd,
             };
-            const cfg_f32: qs.ext.llm.RopePositionsConfig = .{
+            const cfg_f32: llm.RopePositionsConfig = .{
                 .dims = 64,
                 .traditional = traditional,
                 .base = 10000.0,
@@ -1758,10 +1762,10 @@ test "gpu: quickgroup-llm Slice 3 single-owner parity (ropePagedKvAppend, ropePo
 
             var cb = try ctx.beginCommandBuffer(true);
             var enc = try cb.beginCompute();
-            try qs.ext.llm.ropePositions(ctx.dev, &ctx.pipelines, &enc, x_bf.tensor, pos.tensor, o_bf1.tensor, cfg_bf);
-            try qs.ext.llm.ropePositions(ctx.dev, &ctx.pipelines, &enc, x_bf.tensor, pos.tensor, o_bf2.tensor, cfg_bf);
-            try qs.ext.llm.ropePositions(ctx.dev, &ctx.pipelines, &enc, x_f32.tensor, pos.tensor, o_f32_1.tensor, cfg_f32);
-            try qs.ext.llm.ropePositions(ctx.dev, &ctx.pipelines, &enc, x_f32.tensor, pos.tensor, o_f32_2.tensor, cfg_f32);
+            try llm.ropePositions(ctx.dev, &ctx.pipelines, &enc, x_bf.tensor, pos.tensor, o_bf1.tensor, cfg_bf);
+            try llm.ropePositions(ctx.dev, &ctx.pipelines, &enc, x_bf.tensor, pos.tensor, o_bf2.tensor, cfg_bf);
+            try llm.ropePositions(ctx.dev, &ctx.pipelines, &enc, x_f32.tensor, pos.tensor, o_f32_1.tensor, cfg_f32);
+            try llm.ropePositions(ctx.dev, &ctx.pipelines, &enc, x_f32.tensor, pos.tensor, o_f32_2.tensor, cfg_f32);
             enc.end();
             _ = try cb.commitAndWait();
 
@@ -1824,7 +1828,7 @@ test "gpu: quickgroup-llm Slice 4 single-owner parity (rmsNormResidual, pagedGqa
     defer ctx.deinit();
 
     // 9. rmsNormResidual covering all 3 paths: vec8 H<=2048 (weighted + in-place), vec8 H>2048 (weighted + unweighted),
-    //    and scalar H%8!=0 (weighted + unweighted), compared against `qs.llm_ref.rmsNormResidual`.
+    //    and scalar H%8!=0 (weighted + unweighted), compared against `llm_ref.rmsNormResidual`.
     inline for (.{
         .{ .M = 4, .H = 1024, .has_w = true, .in_place = false, .seed = 0x5d9a_8270 },
         .{ .M = 4, .H = 1024, .has_w = true, .in_place = true, .seed = 0x5d9a_8272 },
@@ -1841,40 +1845,40 @@ test "gpu: quickgroup-llm Slice 4 single-owner parity (rmsNormResidual, pagedGqa
         const eps: f32 = 1e-5;
 
         const x1 = if (cfg.in_place)
-            try case.inout("x1", .bfloat16, &.{ d.M, d.H }, .{ .layout = LS.fromContract(qs.ext.llm.rms_norm_residual_contract, .x, .metal) })
+            try case.inout("x1", .bfloat16, &.{ d.M, d.H }, .{ .layout = LS.fromContract(llm.rms_norm_residual_contract, .x, .metal) })
         else
-            try case.input("x1", .bfloat16, &.{ d.M, d.H }, .{ .layout = LS.fromContract(qs.ext.llm.rms_norm_residual_contract, .x, .metal) });
+            try case.input("x1", .bfloat16, &.{ d.M, d.H }, .{ .layout = LS.fromContract(llm.rms_norm_residual_contract, .x, .metal) });
         const x_orig = try std.testing.allocator.dupe(u16, try x1.logical(u16));
         defer std.testing.allocator.free(x_orig);
         const x2 = if (cfg.in_place)
             try case.inout("x2", .bfloat16, &.{ d.M, d.H }, .{
-                .layout = LS.fromContract(qs.ext.llm.rms_norm_residual_contract, .x, .metal),
+                .layout = LS.fromContract(llm.rms_norm_residual_contract, .x, .metal),
                 .set = .{ .literal_u16 = x_orig },
             })
         else
             x1;
 
-        const residual = try case.input("residual", .bfloat16, &.{ d.M, d.H }, .{ .layout = LS.fromContract(qs.ext.llm.rms_norm_residual_contract, .residual, .metal) });
+        const residual = try case.input("residual", .bfloat16, &.{ d.M, d.H }, .{ .layout = LS.fromContract(llm.rms_norm_residual_contract, .residual, .metal) });
         const weight_op: ?*test_operands.Operand = if (cfg.has_w)
-            try case.input("weight", .bfloat16, &.{d.H}, .{ .layout = LS.fromContract(qs.ext.llm.rms_norm_residual_contract, .weight, .metal) })
+            try case.input("weight", .bfloat16, &.{d.H}, .{ .layout = LS.fromContract(llm.rms_norm_residual_contract, .weight, .metal) })
         else
             null;
         const x_out1 = if (cfg.in_place)
             x1
         else
-            try case.output("x_out1", .bfloat16, &.{ d.M, d.H }, .{ .layout = LS.fromContract(qs.ext.llm.rms_norm_residual_contract, .x_out, .metal) });
+            try case.output("x_out1", .bfloat16, &.{ d.M, d.H }, .{ .layout = LS.fromContract(llm.rms_norm_residual_contract, .x_out, .metal) });
         const x_out2 = if (cfg.in_place)
             x2
         else
-            try case.output("x_out2", .bfloat16, &.{ d.M, d.H }, .{ .layout = LS.fromContract(qs.ext.llm.rms_norm_residual_contract, .x_out, .metal) });
-        const normed1 = try case.output("normed1", .bfloat16, &.{ d.M, d.H }, .{ .layout = LS.fromContract(qs.ext.llm.rms_norm_residual_contract, .normed, .metal) });
-        const normed2 = try case.output("normed2", .bfloat16, &.{ d.M, d.H }, .{ .layout = LS.fromContract(qs.ext.llm.rms_norm_residual_contract, .normed, .metal) });
+            try case.output("x_out2", .bfloat16, &.{ d.M, d.H }, .{ .layout = LS.fromContract(llm.rms_norm_residual_contract, .x_out, .metal) });
+        const normed1 = try case.output("normed1", .bfloat16, &.{ d.M, d.H }, .{ .layout = LS.fromContract(llm.rms_norm_residual_contract, .normed, .metal) });
+        const normed2 = try case.output("normed2", .bfloat16, &.{ d.M, d.H }, .{ .layout = LS.fromContract(llm.rms_norm_residual_contract, .normed, .metal) });
 
         const ref_xout = try std.testing.allocator.alloc(u16, M * H);
         defer std.testing.allocator.free(ref_xout);
         const ref_normed = try std.testing.allocator.alloc(u16, M * H);
         defer std.testing.allocator.free(ref_normed);
-        try qs.llm_ref.rmsNormResidual(
+        try llm_ref.rmsNormResidual(
             x_orig,
             try residual.logical(u16),
             if (weight_op) |w_op| try w_op.logical(u16) else null,
@@ -1888,8 +1892,8 @@ test "gpu: quickgroup-llm Slice 4 single-owner parity (rmsNormResidual, pagedGqa
         const weight_t: ?qs.Tensor = if (weight_op) |w_op| w_op.tensor else null;
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
-        try qs.ext.llm.rmsNormResidual(ctx.dev, &ctx.pipelines, &enc, x1.tensor, residual.tensor, weight_t, x_out1.tensor, normed1.tensor, eps);
-        try qs.ext.llm.rmsNormResidual(ctx.dev, &ctx.pipelines, &enc, x2.tensor, residual.tensor, weight_t, x_out2.tensor, normed2.tensor, eps);
+        try llm.rmsNormResidual(ctx.dev, &ctx.pipelines, &enc, x1.tensor, residual.tensor, weight_t, x_out1.tensor, normed1.tensor, eps);
+        try llm.rmsNormResidual(ctx.dev, &ctx.pipelines, &enc, x2.tensor, residual.tensor, weight_t, x_out2.tensor, normed2.tensor, eps);
         enc.end();
         _ = try cb.commitAndWait();
 
@@ -1933,7 +1937,7 @@ test "gpu: quickgroup-llm Slice 4 single-owner parity (rmsNormResidual, pagedGqa
         const out1 = try case.output("out1", .bfloat16, &.{ d.B, d.SQ, d.HQ, d.D }, .{ .layout = .packed_no_contract });
         const out2 = try case.output("out2", .bfloat16, &.{ d.B, d.SQ, d.HQ, d.D }, .{ .layout = .packed_no_contract });
 
-        var ledger = try qs.kv.Ledger.init(alloc, .{
+        var ledger = try quickcache.Ledger.init(alloc, .{
             .max_slots = 4,
             .num_pages = @intCast(num_pages),
             .page_size = @intCast(page_size),
@@ -2060,7 +2064,7 @@ test "gpu: quickgroup-llm Slice 4 single-owner parity (rmsNormResidual, pagedGqa
 
         const ref_out = try alloc.alloc(u16, B * SQ * HQ * D);
         defer alloc.free(ref_out);
-        try qs.llm_ref.pagedGqaAttention(
+        try llm_ref.pagedGqaAttention(
             try q.logical(u16),
             kc_ref,
             vc_ref,
@@ -2105,19 +2109,19 @@ test "gpu: quickgroup-llm Slice 4 single-owner parity (rmsNormResidual, pagedGqa
         const D: usize = @intCast(d.D);
 
         const q = try case.input("da_q", .bfloat16, &.{ d.B, d.HQ, d.SQ, d.D }, .{
-            .layout = test_operands.LayoutSpec.fromContract(qs.ext.llm.dense_gqa_attn_contract, .q, .metal),
+            .layout = test_operands.LayoutSpec.fromContract(llm.dense_gqa_attn_contract, .q, .metal),
         });
         const k = try case.input("da_k", .bfloat16, &.{ d.B, d.HKV, d.SK, d.D }, .{
-            .layout = test_operands.LayoutSpec.fromContract(qs.ext.llm.dense_gqa_attn_contract, .k, .metal),
+            .layout = test_operands.LayoutSpec.fromContract(llm.dense_gqa_attn_contract, .k, .metal),
         });
         const v = try case.input("da_v", .bfloat16, &.{ d.B, d.HKV, d.SK, d.D }, .{
-            .layout = test_operands.LayoutSpec.fromContract(qs.ext.llm.dense_gqa_attn_contract, .v, .metal),
+            .layout = test_operands.LayoutSpec.fromContract(llm.dense_gqa_attn_contract, .v, .metal),
         });
         const out1 = try case.output("da_out1", .bfloat16, &.{ d.B, d.HQ, d.SQ, d.D }, .{
-            .layout = test_operands.LayoutSpec.fromContract(qs.ext.llm.dense_gqa_attn_contract, .out, .metal),
+            .layout = test_operands.LayoutSpec.fromContract(llm.dense_gqa_attn_contract, .out, .metal),
         });
         const out2 = try case.output("da_out2", .bfloat16, &.{ d.B, d.HQ, d.SQ, d.D }, .{
-            .layout = test_operands.LayoutSpec.fromContract(qs.ext.llm.dense_gqa_attn_contract, .out, .metal),
+            .layout = test_operands.LayoutSpec.fromContract(llm.dense_gqa_attn_contract, .out, .metal),
         });
 
         const q_l = try q.logical(u16);
@@ -2125,7 +2129,7 @@ test "gpu: quickgroup-llm Slice 4 single-owner parity (rmsNormResidual, pagedGqa
         const v_l = try v.logical(u16);
         const ref_out = try std.testing.allocator.alloc(u16, B * HQ * SQ * D);
         defer std.testing.allocator.free(ref_out);
-        try qs.llm_ref.attention(
+        try llm_ref.attention(
             q_l,
             k_l,
             v_l,
@@ -2139,7 +2143,7 @@ test "gpu: quickgroup-llm Slice 4 single-owner parity (rmsNormResidual, pagedGqa
             .{ .scale = 0.5, .causal = true, .causal_offset = 4, .window_size = 4, .softcap = 1.5 },
         );
 
-        const cfg_da: qs.ext.llm.DenseAttnConfig = .{
+        const cfg_da: llm.DenseAttnConfig = .{
             .scale = 0.5,
             .is_causal = true,
             .causal_offset = 4,
@@ -2148,8 +2152,8 @@ test "gpu: quickgroup-llm Slice 4 single-owner parity (rmsNormResidual, pagedGqa
         };
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
-        try qs.ext.llm.denseGqaAttention(ctx.dev, &ctx.pipelines, &enc, q.tensor, k.tensor, v.tensor, out1.tensor, cfg_da);
-        try qs.ext.llm.denseGqaAttention(ctx.dev, &ctx.pipelines, &enc, q.tensor, k.tensor, v.tensor, out2.tensor, cfg_da);
+        try llm.denseGqaAttention(ctx.dev, &ctx.pipelines, &enc, q.tensor, k.tensor, v.tensor, out1.tensor, cfg_da);
+        try llm.denseGqaAttention(ctx.dev, &ctx.pipelines, &enc, q.tensor, k.tensor, v.tensor, out2.tensor, cfg_da);
         enc.end();
         _ = try cb.commitAndWait();
 
@@ -2193,13 +2197,13 @@ test "gpu: quickgroup-llm Slice 4 single-owner parity (rmsNormResidual, pagedGqa
         const M: usize = @intCast(d.M);
         const H: usize = @intCast(d.H);
 
-        const x_al = try case.input("x_al", .bfloat16, &.{ d.M, d.H }, .{ .layout = LS.fromContract(qs.ext.llm.rms_norm_residual_contract, .x, .metal) });
-        const r_al = try case.input("r_al", .bfloat16, &.{ d.M, d.H }, .{ .layout = LS.fromContract(qs.ext.llm.rms_norm_residual_contract, .residual, .metal) });
-        const w = try case.input("w", .bfloat16, &.{d.H}, .{ .layout = LS.fromContract(qs.ext.llm.rms_norm_residual_contract, .weight, .metal) });
-        const xout_al = try case.output("xout_al", .bfloat16, &.{ d.M, d.H }, .{ .layout = LS.fromContract(qs.ext.llm.rms_norm_residual_contract, .x_out, .metal) });
-        const norm_al = try case.output("norm_al", .bfloat16, &.{ d.M, d.H }, .{ .layout = LS.fromContract(qs.ext.llm.rms_norm_residual_contract, .normed, .metal) });
-        const xout_mis = try case.output("xout_mis", .bfloat16, &.{ d.M, d.H }, .{ .layout = LS.fromContract(qs.ext.llm.rms_norm_residual_contract, .x_out, .metal) });
-        const norm_mis = try case.output("norm_mis", .bfloat16, &.{ d.M, d.H }, .{ .layout = LS.fromContract(qs.ext.llm.rms_norm_residual_contract, .normed, .metal) });
+        const x_al = try case.input("x_al", .bfloat16, &.{ d.M, d.H }, .{ .layout = LS.fromContract(llm.rms_norm_residual_contract, .x, .metal) });
+        const r_al = try case.input("r_al", .bfloat16, &.{ d.M, d.H }, .{ .layout = LS.fromContract(llm.rms_norm_residual_contract, .residual, .metal) });
+        const w = try case.input("w", .bfloat16, &.{d.H}, .{ .layout = LS.fromContract(llm.rms_norm_residual_contract, .weight, .metal) });
+        const xout_al = try case.output("xout_al", .bfloat16, &.{ d.M, d.H }, .{ .layout = LS.fromContract(llm.rms_norm_residual_contract, .x_out, .metal) });
+        const norm_al = try case.output("norm_al", .bfloat16, &.{ d.M, d.H }, .{ .layout = LS.fromContract(llm.rms_norm_residual_contract, .normed, .metal) });
+        const xout_mis = try case.output("xout_mis", .bfloat16, &.{ d.M, d.H }, .{ .layout = LS.fromContract(llm.rms_norm_residual_contract, .x_out, .metal) });
+        const norm_mis = try case.output("norm_mis", .bfloat16, &.{ d.M, d.H }, .{ .layout = LS.fromContract(llm.rms_norm_residual_contract, .normed, .metal) });
 
         const x_al_s = try x_al.logical(u16);
         const r_al_s = try r_al.logical(u16);
@@ -2221,12 +2225,12 @@ test "gpu: quickgroup-llm Slice 4 single-owner parity (rmsNormResidual, pagedGqa
         defer std.testing.allocator.free(ref_xout);
         const ref_norm = try std.testing.allocator.alloc(u16, M * H);
         defer std.testing.allocator.free(ref_norm);
-        try qs.llm_ref.rmsNormResidual(x_al_s, r_al_s, try w.logical(u16), ref_xout, ref_norm, M, H, 1e-6);
+        try llm_ref.rmsNormResidual(x_al_s, r_al_s, try w.logical(u16), ref_xout, ref_norm, M, H, 1e-6);
 
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
-        try qs.ext.llm.rmsNormResidual(ctx.dev, &ctx.pipelines, &enc, x_al.tensor, r_al.tensor, w.tensor, xout_al.tensor, norm_al.tensor, 1e-6);
-        try qs.ext.llm.rmsNormResidual(ctx.dev, &ctx.pipelines, &enc, x_mis, r_mis, w.tensor, xout_mis.tensor, norm_mis.tensor, 1e-6);
+        try llm.rmsNormResidual(ctx.dev, &ctx.pipelines, &enc, x_al.tensor, r_al.tensor, w.tensor, xout_al.tensor, norm_al.tensor, 1e-6);
+        try llm.rmsNormResidual(ctx.dev, &ctx.pipelines, &enc, x_mis, r_mis, w.tensor, xout_mis.tensor, norm_mis.tensor, 1e-6);
         enc.end();
         _ = try cb.commitAndWait();
 
@@ -2280,7 +2284,7 @@ test "gpu: quickgroup-llm Slice 4 single-owner parity (rmsNormResidual, pagedGqa
         });
         const out = try case.output("out", .bfloat16, &.{ d.B, d.SQ, d.HQ, d.D }, .{ .layout = .packed_no_contract });
 
-        var ledger = try qs.kv.Ledger.init(alloc, .{
+        var ledger = try quickcache.Ledger.init(alloc, .{
             .max_slots = 4,
             .num_pages = @intCast(num_pages),
             .page_size = @intCast(page_size),
@@ -2296,7 +2300,7 @@ test "gpu: quickgroup-llm Slice 4 single-owner parity (rmsNormResidual, pagedGqa
         });
         defer pool.deinit();
 
-        const seqs = [3]qs.kv.SeqHandle{ try pool.open(), try pool.open(), try pool.open() };
+        const seqs = [3]quickcache.SeqHandle{ try pool.open(), try pool.open(), try pool.open() };
 
         const kc_ref = try alloc.alloc(u16, num_pages * page_size * tok_stride);
         defer alloc.free(kc_ref);
@@ -2370,7 +2374,7 @@ test "gpu: quickgroup-llm Slice 4 single-owner parity (rmsNormResidual, pagedGqa
 
         const ref_out = try alloc.alloc(u16, B * SQ * HQ * D);
         defer alloc.free(ref_out);
-        try qs.llm_ref.pagedGqaAttention(
+        try llm_ref.pagedGqaAttention(
             try q.logical(u16),
             kc_ref,
             vc_ref,
@@ -2407,17 +2411,17 @@ test "gpu: quickgroup-llm Slice 4 single-owner parity (rmsNormResidual, pagedGqa
         const SK: usize = @intCast(d.SK);
         const D: usize = @intCast(d.D);
 
-        const q = try case.input("q", .bfloat16, &.{ d.B, d.HQ, d.SQ, d.D }, .{ .layout = LS.fromContract(qs.ext.llm.dense_gqa_attn_contract, .q, .metal) });
-        const k = try case.input("k", .bfloat16, &.{ d.B, d.HKV, d.SK, d.D }, .{ .layout = LS.fromContract(qs.ext.llm.dense_gqa_attn_contract, .k, .metal) });
-        const v = try case.input("v", .bfloat16, &.{ d.B, d.HKV, d.SK, d.D }, .{ .layout = LS.fromContract(qs.ext.llm.dense_gqa_attn_contract, .v, .metal) });
-        const out = try case.output("out", .bfloat16, &.{ d.B, d.HQ, d.SQ, d.D }, .{ .layout = LS.fromContract(qs.ext.llm.dense_gqa_attn_contract, .out, .metal) });
+        const q = try case.input("q", .bfloat16, &.{ d.B, d.HQ, d.SQ, d.D }, .{ .layout = LS.fromContract(llm.dense_gqa_attn_contract, .q, .metal) });
+        const k = try case.input("k", .bfloat16, &.{ d.B, d.HKV, d.SK, d.D }, .{ .layout = LS.fromContract(llm.dense_gqa_attn_contract, .k, .metal) });
+        const v = try case.input("v", .bfloat16, &.{ d.B, d.HKV, d.SK, d.D }, .{ .layout = LS.fromContract(llm.dense_gqa_attn_contract, .v, .metal) });
+        const out = try case.output("out", .bfloat16, &.{ d.B, d.HQ, d.SQ, d.D }, .{ .layout = LS.fromContract(llm.dense_gqa_attn_contract, .out, .metal) });
 
         const q_l = try q.logical(u16);
         const k_l = try k.logical(u16);
         const v_l = try v.logical(u16);
         const ref_out = try std.testing.allocator.alloc(u16, B * HQ * SQ * D);
         defer std.testing.allocator.free(ref_out);
-        try qs.llm_ref.attention(
+        try llm_ref.attention(
             q_l,
             k_l,
             v_l,
@@ -2433,7 +2437,7 @@ test "gpu: quickgroup-llm Slice 4 single-owner parity (rmsNormResidual, pagedGqa
 
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
-        try qs.ext.llm.denseGqaAttention(ctx.dev, &ctx.pipelines, &enc, q.tensor, k.tensor, v.tensor, out.tensor, .{
+        try llm.denseGqaAttention(ctx.dev, &ctx.pipelines, &enc, q.tensor, k.tensor, v.tensor, out.tensor, .{
             .scale = 0.08838835,
             .is_causal = true,
             .causal_offset = 4,
@@ -2559,7 +2563,7 @@ test "gpu: llm Layer 1 explicit fusion and Layer 2 step-recording auto-fusion bi
     }
 
     // 2. Also verify unaligned output buffers (`xo` and `no` offset by +2 bytes) directly on
-    //    `qs.ext.llm.rmsNormResidual` vs unfused `ops.elemwiseBf16(.add)` + `ops.rmsNorm` at H=2048 & H=4096.
+    //    `llm.rmsNormResidual` vs unfused `ops.elemwiseBf16(.add)` + `ops.rmsNorm` at H=2048 & H=4096.
     for ([_]i32{ 2048, 4096 }, 0..) |h_dim, hi| {
         var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x5d9a_82f0 + @as(u64, hi) * 16 });
         defer case.deinit();
@@ -2581,9 +2585,9 @@ test "gpu: llm Layer 1 explicit fusion and Layer 2 step-recording auto-fusion bi
         var cb = try ctx.beginCommandBuffer(false);
         defer cb.release();
         var enc = try cb.beginCompute();
-        try qs.ops.elemwiseBf16(ctx.dev, &ctx.pipelines, &enc, x.tensor, r.tensor, s_un, .add);
-        try qs.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, s_un, w.tensor, n_un, 1e-6, .fast_lossless);
-        try qs.ext.llm.rmsNormResidual(ctx.dev, &ctx.pipelines, &enc, x.tensor, r.tensor, w.tensor, s_fu, n_fu, 1e-6);
+        try ops_host.ops.elemwiseBf16(ctx.dev, &ctx.pipelines, &enc, x.tensor, r.tensor, s_un, .add);
+        try ops_host.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, s_un, w.tensor, n_un, 1e-6, .fast_lossless);
+        try llm.rmsNormResidual(ctx.dev, &ctx.pipelines, &enc, x.tensor, r.tensor, w.tensor, s_fu, n_fu, 1e-6);
         enc.end();
         _ = try cb.commitAndWait();
 
@@ -2744,7 +2748,7 @@ test "gpu: #1123 qs_llm_rope_paged_kv_bf16 exact 0-ULP parity vs f64 llm_ref" {
             .layout = .packed_no_contract,
         });
 
-        var ledger = try qs.kv.Ledger.init(alloc, .{
+        var ledger = try quickcache.Ledger.init(alloc, .{
             .max_slots = 2,
             .num_pages = num_pages,
             .page_size = page_size,
@@ -2810,7 +2814,7 @@ test "gpu: #1123 qs_llm_rope_paged_kv_bf16 exact 0-ULP parity vs f64 llm_ref" {
         const ref_v = try alloc.dupe(u16, init_kv);
         defer alloc.free(ref_v);
 
-        try qs.llm_ref.ropePagedKvAppend(
+        try llm_ref.ropePagedKvAppend(
             try qkv.logical(u16),
             null,
             null,
@@ -2834,7 +2838,7 @@ test "gpu: #1123 qs_llm_rope_paged_kv_bf16 exact 0-ULP parity vs f64 llm_ref" {
         );
         const ref_attn = try alloc.alloc(u16, M * HQ * D);
         defer alloc.free(ref_attn);
-        try qs.llm_ref.pagedGqaAttention(
+        try llm_ref.pagedGqaAttention(
             ref_q,
             ref_k,
             ref_v,
@@ -2902,8 +2906,8 @@ test "gpu: #1123 qs_rope_math.h bf16 sin/cos exact 0-ULP across all 65,536 patte
             want_sin[i] = 0x7fc0;
             want_cos[i] = 0x7fc0;
         } else {
-            want_sin[i] = qs.llm_ref.f64ToBf16(@sin(xf));
-            want_cos[i] = qs.llm_ref.f64ToBf16(@cos(xf));
+            want_sin[i] = llm_ref.f64ToBf16(@sin(xf));
+            want_cos[i] = llm_ref.f64ToBf16(@cos(xf));
         }
     }
 
@@ -2995,7 +2999,7 @@ test "gpu: #225 Lane A KvPool ropePagedAppend + pagedAppend + pagedAttention par
     });
 
     // 1. KvPool + Step.ropePagedAppend + Step.pagedAttention path vs independent llm_ref (0-ULP Q, K, V)
-    var ledger = try qs.kv.Ledger.init(alloc, .{
+    var ledger = try quickcache.Ledger.init(alloc, .{
         .max_slots = 4,
         .num_pages = NUM_PAGES,
         .page_size = PAGE_SIZE,
@@ -3104,7 +3108,7 @@ test "gpu: #225 Lane A KvPool ropePagedAppend + pagedAppend + pagedAttention par
     }
     try pool.readLayerKv(0, std.mem.sliceAsBytes(k_dec_cache.tensor.hostSlice(u16).?), std.mem.sliceAsBytes(v_dec_cache.tensor.hostSlice(u16).?));
 
-    // Independent CPU reference via qs.llm_ref on the exact slot_mapping / block_tables / seq_lens
+    // Independent CPU reference via llm_ref on the exact slot_mapping / block_tables / seq_lens
     const ref_kc = try alloc.dupe(u16, init_kv);
     defer alloc.free(ref_kc);
     const ref_vc = try alloc.dupe(u16, init_kv);
@@ -3116,7 +3120,7 @@ test "gpu: #225 Lane A KvPool ropePagedAppend + pagedAppend + pagedAttention par
     const ref_o_dec = try alloc.alloc(u16, B * S_DEC * HQ * D);
     defer alloc.free(ref_o_dec);
 
-    try qs.llm_ref.ropePagedKvAppend(try qkv_pfx.logical(u16), null, null, &pos_pfx_vals, &slot_pfx_saved, ref_q_pfx, ref_kc, ref_vc, M_pfx, TOTAL_SLOTS, .{
+    try llm_ref.ropePagedKvAppend(try qkv_pfx.logical(u16), null, null, &pos_pfx_vals, &slot_pfx_saved, ref_q_pfx, ref_kc, ref_vc, M_pfx, TOTAL_SLOTS, .{
         .hq = HQ,
         .hkv = HKV,
         .head_dim = D,
@@ -3126,7 +3130,7 @@ test "gpu: #225 Lane A KvPool ropePagedAppend + pagedAppend + pagedAttention par
         .traditional = false,
         .eps = 1e-6,
     });
-    try qs.llm_ref.ropePagedKvAppend(try qkv_dec.logical(u16), null, null, &pos_dec_vals, &slot_dec_saved, ref_q_dec, ref_kc, ref_vc, M_dec, TOTAL_SLOTS, .{
+    try llm_ref.ropePagedKvAppend(try qkv_dec.logical(u16), null, null, &pos_dec_vals, &slot_dec_saved, ref_q_dec, ref_kc, ref_vc, M_dec, TOTAL_SLOTS, .{
         .hq = HQ,
         .hkv = HKV,
         .head_dim = D,
@@ -3136,7 +3140,7 @@ test "gpu: #225 Lane A KvPool ropePagedAppend + pagedAppend + pagedAttention par
         .traditional = false,
         .eps = 1e-6,
     });
-    try qs.llm_ref.pagedGqaAttention(ref_q_dec, ref_kc, ref_vc, &bt_saved, &sl_saved, ref_o_dec, B, S_DEC, HQ, HKV, D, NUM_PAGES, 2, .{
+    try llm_ref.pagedGqaAttention(ref_q_dec, ref_kc, ref_vc, &bt_saved, &sl_saved, ref_o_dec, B, S_DEC, HQ, HKV, D, NUM_PAGES, 2, .{
         .page_size = PAGE_SIZE,
         .scale = scale,
         .is_causal = true,
@@ -3150,7 +3154,7 @@ test "gpu: #225 Lane A KvPool ropePagedAppend + pagedAppend + pagedAttention par
     _ = try pool.end(seq0, 0, null);
     _ = try pool.end(seq1, 0, null);
 
-    // 2. Paged-mode Step.pagedAppend + Step.pagedAttention independently verified against qs.llm_ref
+    // 2. Paged-mode Step.pagedAppend + Step.pagedAttention independently verified against llm_ref
     //    (covers qs_llm_paged_kv_append_bf16 at 0-ULP on K/V cache + untouched slots across non-contiguous pages).
     {
         const k_pa = try case.input("k_pa", .bfloat16, &.{ @intCast(M_pfx), @intCast(HKV), @intCast(D) }, .{ .layout = .packed_no_contract });
@@ -3213,7 +3217,7 @@ test "gpu: #225 Lane A KvPool ropePagedAppend + pagedAppend + pagedAttention par
         }
         try pool.readLayerKv(0, std.mem.sliceAsBytes(k_pa_cache.tensor.hostSlice(u16).?), std.mem.sliceAsBytes(v_pa_cache.tensor.hostSlice(u16).?));
 
-        try qs.llm_ref.pagedGqaAttention(try q_pa.logical(u16), ref_kc, ref_vc, &bt_saved, &sl_saved, ref_o_dec, B, S_DEC, HQ, HKV, D, NUM_PAGES, 2, .{
+        try llm_ref.pagedGqaAttention(try q_pa.logical(u16), ref_kc, ref_vc, &bt_saved, &sl_saved, ref_o_dec, B, S_DEC, HQ, HKV, D, NUM_PAGES, 2, .{
             .page_size = PAGE_SIZE,
             .scale = scale,
             .is_causal = true,
@@ -3311,7 +3315,7 @@ test "gpu: #225 Lane A KvPool GPU copy-on-write bit-exact across layers and shar
     };
 
     {
-        var led = try qs.kv.Ledger.init(alloc, .{
+        var led = try quickcache.Ledger.init(alloc, .{
             .max_slots = 4,
             .num_pages = NUM_PAGES,
             .page_size = PAGE_SIZE,
@@ -3531,13 +3535,13 @@ test "gpu: #225 Lane A KvPool contiguous_mode bit-exact vs ops.kvAppendPairBf16 
     {
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
-        try qs.ops.kvAppendPairBf16(ctx.dev, &ctx.pipelines, &enc, kp_bhsd.tensor, vp_bhsd.tensor, kc_contig.tensor, vc_contig.tensor, 0);
-        try qs.ops.kvAppendPairBf16(ctx.dev, &ctx.pipelines, &enc, kd_bhsd.tensor, vd_bhsd.tensor, kc_contig.tensor, vc_contig.tensor, S_PFX);
+        try ops_host.ops.kvAppendPairBf16(ctx.dev, &ctx.pipelines, &enc, kp_bhsd.tensor, vp_bhsd.tensor, kc_contig.tensor, vc_contig.tensor, 0);
+        try ops_host.ops.kvAppendPairBf16(ctx.dev, &ctx.pipelines, &enc, kd_bhsd.tensor, vd_bhsd.tensor, kc_contig.tensor, vc_contig.tensor, S_PFX);
         var kc_view = kc_contig.tensor;
         var vc_view = vc_contig.tensor;
         kc_view.shape[2] = @intCast(S_PFX + S_DEC);
         vc_view.shape[2] = @intCast(S_PFX + S_DEC);
-        try qs.ext.llm.denseGqaAttention(ctx.dev, &ctx.pipelines, &enc, q_bhsd.tensor, kc_view, vc_view, o_contig.tensor, .{
+        try llm.denseGqaAttention(ctx.dev, &ctx.pipelines, &enc, q_bhsd.tensor, kc_view, vc_view, o_contig.tensor, .{
             .scale = scale,
             .is_causal = true,
             .causal_offset = S_PFX,
@@ -3547,7 +3551,7 @@ test "gpu: #225 Lane A KvPool contiguous_mode bit-exact vs ops.kvAppendPairBf16 
     }
 
     // 2. KvPool contiguous_mode = true path
-    var led = try qs.kv.Ledger.init(alloc, .{
+    var led = try quickcache.Ledger.init(alloc, .{
         .max_slots = @intCast(B),
         .num_pages = @intCast(B),
         .page_size = CAP,
@@ -3615,7 +3619,7 @@ test "gpu: #225 Lane A KvPool contiguous_mode bit-exact vs ops.kvAppendPairBf16 
         defer st.deinit();
         const too_many: [17]i32 = @splat(1);
         try std.testing.expectError(
-            qs.kv.Error.SequenceTooLong,
+            quickcache.Error.SequenceTooLong,
             st.bindKv(&pool, &.{.{ .seq = s0, .append = 17, .tokens = &too_many }}, .{}),
         );
     }
@@ -3631,15 +3635,6 @@ test "gpu: #225 Lane A KvPool contiguous_mode bit-exact vs ops.kvAppendPairBf16 
     try o_contig.expectEqual(u16, got_bhsd);
 
     try case.finish();
-}
-
-test "gpu: #225 kv kernel bounds guards (negative/OOB slot_mapping skip and negative/OOB physical page skip)" {
-    const alloc = std.testing.allocator;
-    var ctx = qs.Context.init(alloc) catch |err| {
-        return handleMissingDevice(err);
-    };
-    defer ctx.deinit();
-    try quickllm.kv_pool.KvPool.verifyKernelBoundsGuardsOnGpuForTest(&ctx, alloc);
 }
 
 test "gpu: #225 Lane B KvPool.replay (full batch, padded B/S inert rows, live GPU CoW, and compactGraphArena)" {
@@ -3667,7 +3662,7 @@ test "gpu: #225 Lane B KvPool.replay (full batch, padded B/S inert rows, live GP
     const acfg: quickllm.kv_pool.PagedAttentionConfig = .{ .scale = scale, .is_causal = true };
 
     const bpp = try quickllm.kv_pool.KvPool.bytesPerPage(.{ .num_layers = 1, .num_kv_heads = HKV, .head_dim = D }, page_size);
-    var led = try qs.kv.Ledger.init(alloc, .{
+    var led = try quickcache.Ledger.init(alloc, .{
         .max_slots = 4,
         .num_pages = num_pages,
         .page_size = page_size,
@@ -3787,7 +3782,7 @@ test "gpu: #225 Lane B KvPool.replay (full batch, padded B/S inert rows, live GP
     defer alloc.free(ref_q1);
     const ref_o1 = try alloc.alloc(u16, CAP_B * 1 * HQ * D);
     defer alloc.free(ref_o1);
-    try qs.llm_ref.ropePagedKvAppend(
+    try llm_ref.ropePagedKvAppend(
         try qkv1.logical(u16),
         null,
         null,
@@ -3800,7 +3795,7 @@ test "gpu: #225 Lane B KvPool.replay (full batch, padded B/S inert rows, live GP
         total_slots,
         .{ .hq = HQ, .hkv = HKV, .head_dim = D, .rope_dims = rope_dims, .rope_theta = 10000.0, .eps = 1e-6 },
     );
-    try qs.llm_ref.pagedGqaAttention(
+    try llm_ref.pagedGqaAttention(
         ref_q1,
         ref_k,
         ref_v,
@@ -3846,7 +3841,7 @@ test "gpu: #225 Lane B KvPool.replay (full batch, padded B/S inert rows, live GP
         _ = try st.wait();
     }
     try pool.readLayerKv(0, std.mem.sliceAsBytes(got_k), std.mem.sliceAsBytes(got_v));
-    try qs.llm_ref.ropePagedKvAppend(
+    try llm_ref.ropePagedKvAppend(
         try qkv2.logical(u16),
         null,
         null,
@@ -3859,7 +3854,7 @@ test "gpu: #225 Lane B KvPool.replay (full batch, padded B/S inert rows, live GP
         total_slots,
         .{ .hq = HQ, .hkv = HKV, .head_dim = D, .rope_dims = rope_dims, .rope_theta = 10000.0, .eps = 1e-6 },
     );
-    try qs.llm_ref.pagedGqaAttention(
+    try llm_ref.pagedGqaAttention(
         ref_q1,
         ref_k,
         ref_v,
@@ -4149,7 +4144,7 @@ test "gpu: Step.linear KGDAG prologue/epilogue dispatch (nax_bf16 & nax_int8) bi
 
 test "gpu: minimal native LLM engine fixture — same source on generic vs tuned recipe produces identical logits and greedy tokens" {
     const alloc = std.testing.allocator;
-    const llm = quickllm.llm;
+    const native = quickllm.llm;
 
     var ctx = qs.Context.init(alloc) catch |err| return handleMissingDevice(err);
     defer ctx.deinit();
@@ -4175,11 +4170,11 @@ test "gpu: minimal native LLM engine fixture — same source on generic vs tuned
 
     const LayerWeights = struct {
         attn_norm: qs.Tensor,
-        qkv_proj: llm.Weight,
-        o_proj: llm.Weight,
+        qkv_proj: native.Weight,
+        o_proj: native.Weight,
         ffn_norm: qs.Tensor,
-        gate_up: llm.Weight,
-        down_proj: llm.Weight,
+        gate_up: native.Weight,
+        down_proj: native.Weight,
     };
 
     const RecipeTuning = struct {
@@ -4193,12 +4188,12 @@ test "gpu: minimal native LLM engine fixture — same source on generic vs tuned
         embed: qs.Tensor,
         layers: [cfg.layers]LayerWeights,
         final_norm: qs.Tensor,
-        lm_head: llm.Weight,
-        ledger: qs.kv.Ledger,
+        lm_head: native.Weight,
+        ledger: quickcache.Ledger,
         kv_pool: quickllm.kv_pool.KvPool,
         scratch: qs.Arena,
 
-        fn requirements() [10]llm.Requirement {
+        fn requirements() [10]native.Requirement {
             return .{
                 .{ .layer = 0, .op = .gather, .dtype = .bfloat16 },
                 .{ .layer = 0, .op = .rms_norm, .dtype = .bfloat16 },
@@ -4221,11 +4216,11 @@ test "gpu: minimal native LLM engine fixture — same source on generic vs tuned
             embed: qs.Tensor,
             layers: [cfg.layers]LayerWeights,
             final_norm: qs.Tensor,
-            lm_head: llm.Weight,
+            lm_head: native.Weight,
         ) !@This() {
             // Mandatory preflight BEFORE allocating persistent KV cache or scratch arena (#111).
             const reqs = requirements();
-            if (llm.preflight(c.dev.vt.kind, c.dev.defaultOrder(), &reqs) != null) {
+            if (native.preflight(c.dev.vt.kind, c.dev.defaultOrder(), &reqs) != null) {
                 return qs.Error.UnsupportedOperation;
             }
             const bpp = try quickllm.kv_pool.KvPool.bytesPerPage(.{
@@ -4233,7 +4228,7 @@ test "gpu: minimal native LLM engine fixture — same source on generic vs tuned
                 .num_kv_heads = cfg.hkv,
                 .head_dim = cfg.head_dim,
             }, cfg.page_size);
-            var led = try qs.kv.Ledger.init(a, .{
+            var led = try quickcache.Ledger.init(a, .{
                 .max_slots = 2,
                 .num_pages = cfg.num_pages,
                 .page_size = cfg.page_size,
@@ -4275,22 +4270,22 @@ test "gpu: minimal native LLM engine fixture — same source on generic vs tuned
             logits_bf16: [cfg.vocab]u16,
             logits_f32: [cfg.vocab]f32,
             greedy_token: i32,
-            stats: llm.FusionStats,
+            stats: native.FusionStats,
         };
 
         /// Same forward pass source executed on BOTH generic and tuned recipes.
         fn forward(
             self: *@This(),
-            seq: qs.kv.SeqHandle,
+            seq: quickcache.SeqHandle,
             tokens: []const i32,
             ids_t: qs.Tensor,
             pos_t: qs.Tensor,
         ) !StepOut {
             const seq_len: i32 = @intCast(tokens.len);
             var step = if (self.tuning.step_fusion)
-                try llm.Step.beginFused(self.ctx, &self.scratch)
+                try native.Step.beginFused(self.ctx, &self.scratch)
             else
-                try llm.Step.begin(self.ctx, &self.scratch);
+                try native.Step.begin(self.ctx, &self.scratch);
             defer step.deinit();
 
             const lease = try step.bindKv(&self.kv_pool, &.{.{
@@ -4444,7 +4439,7 @@ test "gpu: minimal native LLM engine fixture — same source on generic vs tuned
     const used_before_cancel = eng_tuned.scratch.used();
     const free_before_cancel = eng_tuned.kv_pool.stats().free_pages;
     {
-        var cancelled = try llm.Step.beginFused(&ctx, &eng_tuned.scratch);
+        var cancelled = try native.Step.beginFused(&ctx, &eng_tuned.scratch);
         defer cancelled.deinit();
         _ = try cancelled.bindKv(&eng_tuned.kv_pool, &.{.{ .seq = seq_t, .append = 2, .tokens = &.{ 1, 2 } }}, .{});
     }

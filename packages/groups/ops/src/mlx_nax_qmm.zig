@@ -14,9 +14,10 @@
 
 const std = @import("std");
 const op_contract = @import("op_contract");
-const types = @import("types.zig");
-const device = @import("device.zig");
-const encoder = @import("encoder.zig");
+const qs = @import("quicksilver");
+const types = qs.types;
+const device = qs.device;
+const encoder = qs.encoder;
 
 const Error = types.Error;
 const Tensor = types.Tensor;
@@ -28,7 +29,7 @@ const PipelineCache = device.PipelineCache;
 const Encoder = encoder.Encoder;
 const KernelBundle = device.KernelBundle;
 const metal_units = @import("metal_units");
-const precompiled_catalog = @import("precompiled_catalog.zig");
+const precompiled_catalog = qs.precompiled_catalog;
 const mlx_nax_qmm_kernels = metal_units.mlx_nax_qmm_kernels;
 const kg_nax = @import("quickgroup_nax");
 

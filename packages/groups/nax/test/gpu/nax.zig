@@ -3,6 +3,7 @@
 
 const std = @import("std");
 const qs = @import("quicksilver");
+const ops_host = @import("quickgroup_ops_host");
 const test_operands = @import("qs_test_support").test_operands;
 const common = @import("qs_test_support").gpu_common;
 const requireNax = common.requireNax;
@@ -62,7 +63,7 @@ test "gpu: #667 quickgroup-nax qs_mlx_nax_qmm all 33 remaining Q4/Q2 kernels vs 
     defer ctx.deinit();
     try requireNax(ctx.dev.info, "#667 quickgroup-nax qs_mlx_nax_qmm");
     const LS = test_operands.LayoutSpec;
-    const qmm = qs.mlx_nax_qmm;
+    const qmm = ops_host.mlx_nax_qmm;
     const dev_class = qmm.detectDeviceClass(ctx.dev);
     const cores = qmm.gpuCoreCount(ctx.dev);
 
@@ -308,7 +309,7 @@ test "gpu: #667 quickgroup-nax qs_mlx_nax_gemm all 81 thin/fused/splitk kernels 
     var ctx = try qs.Context.init(alloc);
     defer ctx.deinit();
     try requireNax(ctx.dev.info, "#667 quickgroup-nax qs_mlx_nax_gemm");
-    const gemm = qs.mlx_nax_gemm;
+    const gemm = ops_host.mlx_nax_gemm;
     const LS = test_operands.LayoutSpec;
 
     // 1. All 8 thin kernels (sn in {1,2} x aligned_nk in {0,1} x {NN,NT}) + production fused & splitk end-to-end.
@@ -479,39 +480,39 @@ test "gpu: #667 quickgroup-nax splitSdpaMlxNax D=64 and D=128 (causal + non-caus
             defer case.deinit();
             _ = try case.dimsAllow(.{ .B = B, .HQ = HQ, .HKV = HKV, .SQ = SQ, .SK = SK, .D = D }, .{ .one = &.{.B} });
 
-            const sp = qs.mlx_sdpa_stock.planSplitNax(ctx.dev.info, @intCast(B), @intCast(HQ), @intCast(HKV), @intCast(SQ), @intCast(SK), @intCast(D));
+            const sp = ops_host.mlx_sdpa_stock.planSplitNax(ctx.dev.info, @intCast(B), @intCast(HQ), @intCast(HKV), @intCast(SQ), @intCast(SK), @intCast(D));
             const blocks: i32 = @intCast(sp.blocks);
 
             const q = try case.input("q", .bfloat16, &.{ B, HQ, SQ, D }, .{
-                .layout = LS.fromContract(qs.mlx_nax_sdpa.split_sdpa_nax_contract, .q, .metal_nax),
+                .layout = LS.fromContract(ops_host.mlx_nax_sdpa.split_sdpa_nax_contract, .q, .metal_nax),
             });
             const k = try case.input("k", .bfloat16, &.{ B, HKV, SK, D }, .{
-                .layout = LS.fromContract(qs.mlx_nax_sdpa.split_sdpa_nax_contract, .k, .metal_nax),
+                .layout = LS.fromContract(ops_host.mlx_nax_sdpa.split_sdpa_nax_contract, .k, .metal_nax),
             });
             const v = try case.input("v", .bfloat16, &.{ B, HKV, SK, D }, .{
-                .layout = LS.fromContract(qs.mlx_nax_sdpa.split_sdpa_nax_contract, .v, .metal_nax),
+                .layout = LS.fromContract(ops_host.mlx_nax_sdpa.split_sdpa_nax_contract, .v, .metal_nax),
             });
             const partials = try case.scratch("partials", .float32, &.{ B, HQ, SQ, blocks, D }, .{
-                .layout = LS.fromContract(qs.mlx_nax_sdpa.split_sdpa_nax_contract, .partials, .metal_nax),
+                .layout = LS.fromContract(ops_host.mlx_nax_sdpa.split_sdpa_nax_contract, .partials, .metal_nax),
             });
             const sums = try case.scratch("sums", .float32, &.{ B, HQ, SQ, blocks }, .{
-                .layout = LS.fromContract(qs.mlx_nax_sdpa.split_sdpa_nax_contract, .sums, .metal_nax),
+                .layout = LS.fromContract(ops_host.mlx_nax_sdpa.split_sdpa_nax_contract, .sums, .metal_nax),
             });
             const maxs = try case.scratch("maxs", .float32, &.{ B, HQ, SQ, blocks }, .{
-                .layout = LS.fromContract(qs.mlx_nax_sdpa.split_sdpa_nax_contract, .maxs, .metal_nax),
+                .layout = LS.fromContract(ops_host.mlx_nax_sdpa.split_sdpa_nax_contract, .maxs, .metal_nax),
             });
             const o1 = try case.output("o1", .bfloat16, &.{ B, HQ, SQ, D }, .{
-                .layout = LS.fromContract(qs.mlx_nax_sdpa.split_sdpa_nax_contract, .o, .metal_nax),
+                .layout = LS.fromContract(ops_host.mlx_nax_sdpa.split_sdpa_nax_contract, .o, .metal_nax),
             });
             const o2 = try case.output("o2", .bfloat16, &.{ B, HQ, SQ, D }, .{
-                .layout = LS.fromContract(qs.mlx_nax_sdpa.split_sdpa_nax_contract, .o, .metal_nax),
+                .layout = LS.fromContract(ops_host.mlx_nax_sdpa.split_sdpa_nax_contract, .o, .metal_nax),
             });
 
             const scale: f32 = @floatCast(1.0 / @sqrt(@as(f64, @floatFromInt(D))));
             for ([_]*test_operands.Operand{ o1, o2 }) |dst| {
                 var cb = try ctx.beginCommandBuffer(true);
                 var enc = try cb.beginCompute();
-                try qs.mlx_nax_sdpa.splitSdpaMlxNax(
+                try ops_host.mlx_nax_sdpa.splitSdpaMlxNax(
                     ctx.dev,
                     &ctx.pipelines,
                     &enc,

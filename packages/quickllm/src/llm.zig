@@ -8,7 +8,7 @@
 //!   `view` / `slice` (and `Step.view` / `Step.slice`) are zero-copy strided views and return
 //!   `Error.InvalidShape` if a copy would be required.
 //! - **Ownership & lifetimes**: `Tensor` values are non-owning views. Callers own immutable model
-//!   weights and persistent KV (`kv_pool.KvPool` + `qs.kv.Ledger`) or recurrent state buffers, and
+//!   weights and persistent KV (`kv_pool.KvPool` + `quickcache.Ledger`) or recurrent state buffers, and
 //!   must keep `Context`, inputs, weights, and persistent state alive until GPU completion.
 //!   A `Step` borrows `*qs.Context` and an exclusive `*qs.Arena` scratch allocator; every returned
 //!   tensor borrows step scratch and becomes invalid once `Step.finish()` or `Step.deinit()`
@@ -35,9 +35,9 @@
 const std = @import("std");
 const qs = @import("quicksilver");
 const kv_pool = @import("kv_pool.zig");
-const kv = qs.kv;
-const ops = qs.ops;
-const fused = qs.ext.llm;
+const kv = @import("quickcache");
+const ops = @import("quickgroup_ops_host").ops;
+const fused = @import("quickgroup_llm_host").llm;
 const Tensor = qs.Tensor;
 const Error = qs.Error;
 
