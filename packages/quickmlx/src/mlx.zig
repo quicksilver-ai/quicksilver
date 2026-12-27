@@ -24723,15 +24723,23 @@ fn nextPow2(n: u32) u32 {
     return p;
 }
 
+/// Single-owner CPU twin for `qs_f32_bits_to_order_key` (#922, #1190):
+/// maps `-0.0`, `+0.0`, and all f32 subnormals (`(u & 0x7F80_0000) == 0`) to `0x8000_0000`,
+/// and preserves exact IEEE-754 ascending order for all normal and infinite values.
+pub fn f32BitsToOrderKeyMlx(u: u32) u32 {
+    if ((u & 0x7F80_0000) == 0) return 0x8000_0000;
+    return if ((u & 0x8000_0000) != 0) ~u else (u ^ 0x8000_0000);
+}
+
 /// Single-owner CPU twin for `qs_f32_sort_key_mlx` (#922 K01-K03, #1190):
 /// - Any NaN maps to `0xFFFF_FFFF` (sorts last, stably by index).
 /// - `-0.0`, `+0.0`, and all f32 subnormals map to `0x8000_0000` via
-///   `root.llm_ref.f32BitsToOrderKeyMlx` (stable by index, independent of host/GPU DAZ).
+///   `f32BitsToOrderKeyMlx` (stable by index, independent of host/GPU DAZ).
 /// - All other values preserve IEEE-754 ascending order.
 pub fn floatToSortKey(v: f32) u32 {
     const u: u32 = @bitCast(v);
     if ((u & 0x7FFF_FFFF) > 0x7F80_0000) return 0xFFFF_FFFF;
-    return root.llm_ref.f32BitsToOrderKeyMlx(u);
+    return f32BitsToOrderKeyMlx(u);
 }
 
 /// Stock MLX v0.33.0 `gpu_merge_sort` (`mlx/backend/metal/sort.cpp:290-335`) backing

@@ -4,6 +4,8 @@
 const std = @import("std");
 const qs = @import("quicksilver");
 const quickmlx = @import("quickmlx");
+const llm = @import("quickgroup_llm_host").llm;
+const llm_ref = @import("qs_test_support").llm_ref;
 const test_operands = @import("qs_test_support").test_operands;
 const kg_elem = @import("quickgroup_elem");
 const common = @import("qs_test_support").gpu_common;
@@ -1379,15 +1381,15 @@ test "gpu: op_contract GEMM/QMM strided inputs return InvalidShape without GPU w
         var enc = try cb.beginCompute();
         try std.testing.expectError(
             qs.Error.InvalidShape,
-            qs.ext.llm.quantLinear(ctx.dev, &ctx.pipelines, &enc, x_strided.tensor, .{ .format = .bf16_nt, .weight = w_nt.tensor }, y_bad.tensor, .fast_lossless),
+            llm.quantLinear(ctx.dev, &ctx.pipelines, &enc, x_strided.tensor, .{ .format = .bf16_nt, .weight = w_nt.tensor }, y_bad.tensor, .fast_lossless),
         );
         try std.testing.expectError(
             qs.Error.InvalidShape,
-            qs.ext.llm.quantLinear(ctx.dev, &ctx.pipelines, &enc, x_strided.tensor, .{ .format = .bf16_nn, .weight = w_nn.tensor }, y_bad.tensor, .fast_lossless),
+            llm.quantLinear(ctx.dev, &ctx.pipelines, &enc, x_strided.tensor, .{ .format = .bf16_nn, .weight = w_nn.tensor }, y_bad.tensor, .fast_lossless),
         );
         try std.testing.expectError(
             qs.Error.InvalidShape,
-            qs.ext.llm.quantLinear(
+            llm.quantLinear(
                 ctx.dev,
                 &ctx.pipelines,
                 &enc,
@@ -1409,31 +1411,31 @@ test "gpu: op_contract GEMM/QMM strided inputs return InvalidShape without GPU w
         defer case.deinit();
 
         const d = try case.dims(.{ .M = 3, .H = 16 });
-        const x = try case.input("x", .bfloat16, &.{ d.M, d.H }, .{ .layout = LS.fromContract(qs.ext.llm.rms_norm_residual_contract, .x, .metal) });
-        const res = try case.input("res", .bfloat16, &.{ d.M, d.H }, .{ .layout = LS.fromContract(qs.ext.llm.rms_norm_residual_contract, .residual, .metal) });
-        const w_strided_backing = try case.input("w_strided", .bfloat16, &.{d.H * 2}, .{ .layout = LS.fromContract(qs.ext.llm.rms_norm_residual_contract, .weight, .metal) });
+        const x = try case.input("x", .bfloat16, &.{ d.M, d.H }, .{ .layout = LS.fromContract(llm.rms_norm_residual_contract, .x, .metal) });
+        const res = try case.input("res", .bfloat16, &.{ d.M, d.H }, .{ .layout = LS.fromContract(llm.rms_norm_residual_contract, .residual, .metal) });
+        const w_strided_backing = try case.input("w_strided", .bfloat16, &.{d.H * 2}, .{ .layout = LS.fromContract(llm.rms_norm_residual_contract, .weight, .metal) });
         var w_strided_t = w_strided_backing.tensor;
         w_strided_t.shape[0] = d.H;
         w_strided_t.strides[0] = 2;
-        const w_contig = try case.input("w_contig", .bfloat16, &.{d.H}, .{ .layout = LS.fromContract(qs.ext.llm.rms_norm_residual_contract, .weight, .metal) });
-        const x_out = try case.output("x_out", .bfloat16, &.{ d.M, d.H }, .{ .layout = LS.fromContract(qs.ext.llm.rms_norm_residual_contract, .x_out, .metal) });
-        const normed = try case.output("normed", .bfloat16, &.{ d.M, d.H }, .{ .layout = LS.fromContract(qs.ext.llm.rms_norm_residual_contract, .normed, .metal) });
+        const w_contig = try case.input("w_contig", .bfloat16, &.{d.H}, .{ .layout = LS.fromContract(llm.rms_norm_residual_contract, .weight, .metal) });
+        const x_out = try case.output("x_out", .bfloat16, &.{ d.M, d.H }, .{ .layout = LS.fromContract(llm.rms_norm_residual_contract, .x_out, .metal) });
+        const normed = try case.output("normed", .bfloat16, &.{ d.M, d.H }, .{ .layout = LS.fromContract(llm.rms_norm_residual_contract, .normed, .metal) });
 
         var cb_bad = try ctx.beginCommandBuffer(true);
         var enc_bad = try cb_bad.beginCompute();
         try std.testing.expectError(
             qs.Error.InvalidShape,
-            qs.ext.llm.rmsNormResidual(ctx.dev, &ctx.pipelines, &enc_bad, x.tensor, res.tensor, w_strided_t, x_out.tensor, normed.tensor, 1e-5),
+            llm.rmsNormResidual(ctx.dev, &ctx.pipelines, &enc_bad, x.tensor, res.tensor, w_strided_t, x_out.tensor, normed.tensor, 1e-5),
         );
         enc_bad.end();
         _ = try cb_bad.commitAndWait();
         for (x_out.rawBytes()) |b| try std.testing.expectEqual(test_operands.OUTPUT_PAD_BYTE, b);
         for (normed.rawBytes()) |b| try std.testing.expectEqual(test_operands.OUTPUT_PAD_BYTE, b);
 
-        // Contiguous control executes cleanly and matches `qs.llm_ref.rmsNormResidual` on every row & element.
+        // Contiguous control executes cleanly and matches `llm_ref.rmsNormResidual` on every row & element.
         var cb_ok = try ctx.beginCommandBuffer(true);
         var enc_ok = try cb_ok.beginCompute();
-        try qs.ext.llm.rmsNormResidual(ctx.dev, &ctx.pipelines, &enc_ok, x.tensor, res.tensor, w_contig.tensor, x_out.tensor, normed.tensor, 1e-5);
+        try llm.rmsNormResidual(ctx.dev, &ctx.pipelines, &enc_ok, x.tensor, res.tensor, w_contig.tensor, x_out.tensor, normed.tensor, 1e-5);
         enc_ok.end();
         _ = try cb_ok.commitAndWait();
 
@@ -1443,7 +1445,7 @@ test "gpu: op_contract GEMM/QMM strided inputs return InvalidShape without GPU w
         defer std.testing.allocator.free(ref_xout);
         const ref_normed = try std.testing.allocator.alloc(u16, M_u * H_u);
         defer std.testing.allocator.free(ref_normed);
-        try qs.llm_ref.rmsNormResidual(try x.logical(u16), try res.logical(u16), try w_contig.logical(u16), ref_xout, ref_normed, M_u, H_u, 1e-5);
+        try llm_ref.rmsNormResidual(try x.logical(u16), try res.logical(u16), try w_contig.logical(u16), ref_xout, ref_normed, M_u, H_u, 1e-5);
         try x_out.expectEqual(u16, ref_xout);
         try normed.expectBf16Rel(ref_normed, test_operands.BF16_2ULP_REL);
         try case.finish();
@@ -1453,9 +1455,9 @@ test "gpu: op_contract GEMM/QMM strided inputs return InvalidShape without GPU w
         defer case.deinit();
 
         const d = try case.dims(.{ .B = 2, .H = 3, .DK = 8, .DV = 4 });
-        const q = try case.input("q", .bfloat16, &.{ d.B, d.H, d.DK }, .{ .layout = LS.fromContract(qs.ext.llm.gdn_step_contract, .q, .metal) });
-        const k = try case.input("k", .bfloat16, &.{ d.B, d.H, d.DK }, .{ .layout = LS.fromContract(qs.ext.llm.gdn_step_contract, .k, .metal) });
-        const v = try case.input("v", .bfloat16, &.{ d.B, d.H, d.DV }, .{ .layout = LS.fromContract(qs.ext.llm.gdn_step_contract, .v, .metal) });
+        const q = try case.input("q", .bfloat16, &.{ d.B, d.H, d.DK }, .{ .layout = LS.fromContract(llm.gdn_step_contract, .q, .metal) });
+        const k = try case.input("k", .bfloat16, &.{ d.B, d.H, d.DK }, .{ .layout = LS.fromContract(llm.gdn_step_contract, .k, .metal) });
+        const v = try case.input("v", .bfloat16, &.{ d.B, d.H, d.DV }, .{ .layout = LS.fromContract(llm.gdn_step_contract, .v, .metal) });
         // Padded outer-stride 2D views (`.default_inner_unit` -> strides[0] > d.H) rejected by `gdn_step_contract`.
         const d_strided = try case.input("d_strided", .float32, &.{ d.B, d.H }, .{
             .layout = .default_inner_unit,
@@ -1471,37 +1473,37 @@ test "gpu: op_contract GEMM/QMM strided inputs return InvalidShape without GPU w
             bv.* = 0.15 + (srng.nextUnitF32() + 1.0) * 0.35;
         }
         const d_contig = try case.input("d_contig", .float32, &.{ d.B, d.H }, .{
-            .layout = LS.fromContract(qs.ext.llm.gdn_step_contract, .decay, .metal),
+            .layout = LS.fromContract(llm.gdn_step_contract, .decay, .metal),
             .set = .{ .literal_f32 = &d_vals },
         });
         const b_contig = try case.input("b_contig", .float32, &.{ d.B, d.H }, .{
-            .layout = LS.fromContract(qs.ext.llm.gdn_step_contract, .beta, .metal),
+            .layout = LS.fromContract(llm.gdn_step_contract, .beta, .metal),
             .set = .{ .literal_f32 = &b_vals },
         });
-        const state = try case.inout("state", .float32, &.{ d.B, d.H, d.DV, d.DK }, .{ .layout = LS.fromContract(qs.ext.llm.gdn_step_contract, .state, .metal) });
+        const state = try case.inout("state", .float32, &.{ d.B, d.H, d.DV, d.DK }, .{ .layout = LS.fromContract(llm.gdn_step_contract, .state, .metal) });
         const state_before = try std.testing.allocator.dupe(f32, try state.logical(f32));
         defer std.testing.allocator.free(state_before);
-        const out = try case.output("out", .bfloat16, &.{ d.B, d.H, d.DV }, .{ .layout = LS.fromContract(qs.ext.llm.gdn_step_contract, .out, .metal) });
+        const out = try case.output("out", .bfloat16, &.{ d.B, d.H, d.DV }, .{ .layout = LS.fromContract(llm.gdn_step_contract, .out, .metal) });
 
         var cb_bad = try ctx.beginCommandBuffer(true);
         var enc_bad = try cb_bad.beginCompute();
         try std.testing.expectError(
             qs.Error.InvalidShape,
-            qs.ext.llm.gdnStep(ctx.dev, &ctx.pipelines, &enc_bad, q.tensor, k.tensor, v.tensor, d_strided.tensor, b_contig.tensor, state.tensor, out.tensor),
+            llm.gdnStep(ctx.dev, &ctx.pipelines, &enc_bad, q.tensor, k.tensor, v.tensor, d_strided.tensor, b_contig.tensor, state.tensor, out.tensor),
         );
         try std.testing.expectError(
             qs.Error.InvalidShape,
-            qs.ext.llm.gdnStep(ctx.dev, &ctx.pipelines, &enc_bad, q.tensor, k.tensor, v.tensor, d_contig.tensor, b_strided.tensor, state.tensor, out.tensor),
+            llm.gdnStep(ctx.dev, &ctx.pipelines, &enc_bad, q.tensor, k.tensor, v.tensor, d_contig.tensor, b_strided.tensor, state.tensor, out.tensor),
         );
         enc_bad.end();
         _ = try cb_bad.commitAndWait();
         try std.testing.expectEqualSlices(f32, state_before, try state.logical(f32));
         for (out.rawBytes()) |b| try std.testing.expectEqual(test_operands.OUTPUT_PAD_BYTE, b);
 
-        // Contiguous control executes cleanly and matches `qs.llm_ref.gdnStep` on every element of `out` and `state`.
+        // Contiguous control executes cleanly and matches `llm_ref.gdnStep` on every element of `out` and `state`.
         var cb_ok = try ctx.beginCommandBuffer(true);
         var enc_ok = try cb_ok.beginCompute();
-        try qs.ext.llm.gdnStep(ctx.dev, &ctx.pipelines, &enc_ok, q.tensor, k.tensor, v.tensor, d_contig.tensor, b_contig.tensor, state.tensor, out.tensor);
+        try llm.gdnStep(ctx.dev, &ctx.pipelines, &enc_ok, q.tensor, k.tensor, v.tensor, d_contig.tensor, b_contig.tensor, state.tensor, out.tensor);
         enc_ok.end();
         _ = try cb_ok.commitAndWait();
 
@@ -1518,7 +1520,7 @@ test "gpu: op_contract GEMM/QMM strided inputs return InvalidShape without GPU w
         const b_l = try b_contig.logical(f32);
         const ref_out = try std.testing.allocator.alloc(u16, B_u * H_u * DV_u);
         defer std.testing.allocator.free(ref_out);
-        try qs.llm_ref.gdnStep(q_l, k_l, v_l, d_l, b_l, state_before, ref_out, B_u, H_u, DK_u, DV_u);
+        try llm_ref.gdnStep(q_l, k_l, v_l, d_l, b_l, state_before, ref_out, B_u, H_u, DK_u, DV_u);
         const gdn_err = try std.testing.allocator.alloc(f64, B_u * H_u * DV_u * DK_u);
         defer std.testing.allocator.free(gdn_err);
         @memset(gdn_err, 0.0);

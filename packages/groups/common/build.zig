@@ -101,10 +101,16 @@ pub fn build(b: *std.Build) void {
     hdr_mod.addAnonymousImport("qs_nonfinite_h", .{
         .root_source_file = nonfinite_dep.path("qs_nonfinite.h"),
     });
+    const metal_cli_mod = b.addModule("metal_cli", .{
+        .root_source_file = b.path("src/metal_cli.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
     const metal_verify_mod = b.addModule("metal_verify_record", .{
         .root_source_file = b.path("src/metal_verify_record.zig"),
         .target = target,
         .optimize = optimize,
+        .imports = &.{.{ .name = "metal_cli", .module = metal_cli_mod }},
     });
     const smoke_msl_mod = b.addModule("quickgroup_common_smoke_msl", .{
         .root_source_file = b.path("smoke_msl.zig"),
@@ -139,6 +145,11 @@ pub fn build(b: *std.Build) void {
         .root_module = hdr_mod,
     });
     const run_hdr_tests = b.addRunArtifact(hdr_tests);
+    const metal_cli_tests = b.addTest(.{
+        .name = "metal-cli-test",
+        .root_module = metal_cli_mod,
+    });
+    const run_metal_cli_tests = b.addRunArtifact(metal_cli_tests);
     const metal_verify_tests = b.addTest(.{
         .name = "metal-verify-record-test",
         .root_module = metal_verify_mod,
@@ -183,6 +194,7 @@ pub fn build(b: *std.Build) void {
     const test_step = b.step("test", "Run quickgroup-common unit tests");
     test_step.dependOn(&run_unit_tests.step);
     test_step.dependOn(&run_hdr_tests.step);
+    test_step.dependOn(&run_metal_cli_tests.step);
     test_step.dependOn(&run_metal_verify_tests.step);
     test_step.dependOn(&b.addRunArtifact(w64_precise_exe).step);
     test_step.dependOn(&b.addRunArtifact(w64_fast_exe).step);

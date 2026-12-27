@@ -140,3 +140,5 @@ Run these commands in the repository root:
 | `zig build kernel-groups-check -Dprecompile-metal=false` | The files and the manifests of all groups. |
 | `zig build quickgroup-llm-test -Dprecompile-metal=false` | One group, without a GPU. Most READMEs name their command. |
 | `zig build gpu-test -Dprecompile-metal=false` | The Metal kernels on a real GPU. |
+
+The GPU tests of a group are in `packages/groups/<group>/test/gpu/<area>.zig`. `gpu_tests.zig` in the repository root imports each of these files.

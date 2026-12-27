@@ -6,7 +6,7 @@ const Row = root.Row;
 
 const op_args_scope = [_][]const u8{
     "src/ops.zig",
-    "src/ext/llm.zig",
+    "packages/groups/llm/src/llm.zig",
     "packages/quickllm/src/llm.zig",
     "packages/quickllm/src/llm_fusion.zig",
     "src/mlx_nax_gemm.zig",
@@ -604,7 +604,7 @@ test "OA-V1, OA-V1-W, OA-V1-Z2: validate* camel_prefix semantics, witness refusa
         var rep: zc.Report = .{};
         defer rep.deinit(a);
         try zc.rules.checkBytes(a, "src/op_contract/root.zig", "const ValidateWitness = struct { _route_kernels: []const u64 };\n", &single_w, NO_ALLOW, &st, &rep);
-        try zc.rules.checkBytes(a, "src/ext/llm.zig", forge, &single_w, NO_ALLOW, &st, &rep);
+        try zc.rules.checkBytes(a, "packages/groups/llm/src/llm.zig", forge, &single_w, NO_ALLOW, &st, &rep);
         try st.finalize(a, &single_w, NO_ALLOW, &rep);
         try expectSingleFinding(&rep, "OA-V1-W", 1, 61, "forge");
 

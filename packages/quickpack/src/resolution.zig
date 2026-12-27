@@ -441,6 +441,7 @@ pub fn preflight(
                     for (child_m.deps.items) |*child_dep| {
                         if (child_dep.optional) continue;
                         if (!child_dep.matchesEndpoint(triple.backend)) continue;
+                        if (fetcher.skipsSourceOnlyChild(e.archive_kind, e.archive_sha256 != null, child_dep)) continue;
                         const base_id = try manifest.baseIdentitySha256(a, child_dep);
                         defer a.free(base_id);
                         var bound = try fetcher.bindEdgeReplay(a, &sec_view, child_dep, base_id, e.name);

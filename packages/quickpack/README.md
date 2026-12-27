@@ -97,6 +97,8 @@ Add `//folder` for a package inside a larger repository. Add `@version` for one 
 | `qpk scan`, `qpk licenses` | Look for suspicious code, and check the licenses. |
 | `qpk inspect <library>` | Lists the functions of a shared library, with their documentation. |
 | `qpk publish --check`, `qpk publish --apply` | Checks your own package, or publishes it as a [GitHub release](#packages-with-a-github-release). |
+| `qpk config get\|set\|unset\|list` | Sets the SSH key that signs your releases (`publish.signing_key`) and whether to sign by default (`publish.sign`). [Signing](../../docs/QUICKPACK-AUTHORING.md#signing-third-party-releases-git-style-ssh-signing) has the steps. |
+| `qpk trust add\|list\|remove` | Manages the SSH keys of other publishers that you trust. Compare a key's `SHA256:` fingerprint with one from another source before you add it. |
 | `qpk rollback` | Goes back to the previous install, without a network. |
 
 Zig programs can read an installed project with the module `quickpack_lookup` ([src/lookup.zig](src/lookup.zig)). It only reads. `qsrv` uses it.
@@ -137,12 +139,13 @@ An approval covers these files, this command, the patches, the kind of computer 
 
 Run `qpk install`, then commit `quickpack.yaml` and `quickpack.lock`. Do not commit `.quickpack/` and `.qpk-history/`.
 
-The lock also records whether to build. After a plain `qpk lock` or `qpk update` it says "no builds", and `qpk install --frozen` then builds nothing. `qpk install` sets it back.
+The lock also records whether to build. A new lock from `qpk lock` or `qpk update` says "no builds", and `qpk install --frozen` then builds nothing. `qpk install` changes it to "builds". After that, `qpk lock` and `qpk update` keep "builds".
 
-On another computer, run `qpk install --frozen`. It installs exactly what the lock names, and fails if the lock would have to change. Three things must be ready there:
+On another computer, run `qpk install --frozen`. It installs exactly what the lock names, and fails if the lock would have to change. These things must be ready there:
 
 - A package from `path:` is at the same relative place, with the same content.
 - Each build is approved on that computer.
+- For a ready-built package of a third-party publisher, that computer trusts the publisher key. If it does not, `qpk` builds the package from source. See [Signed releases](#signed-releases).
 - The lock covers that kind of computer. If it does not, the error is `NoSectionForBackend`. On that computer, run `qpk lock`, then `qpk install`, and commit the new lock. The entries for other computers stay in it.
 
 ### Packages with a GitHub release
@@ -150,10 +153,98 @@ On another computer, run `qpk install --frozen`. It installs exactly what the lo
 The author of a `github:` package can publish a version as a GitHub release, with `qpk publish --apply`. When you add such a package by its version, `qpk` uses the release:
 
 - It downloads the archive of the release instead of a clone, and checks its SHA-256. A dependency with a `files:` list still uses a clone.
-- If the release has a ready-built archive for your kind of computer, `qpk` does not build the package. To take the source archive instead, add `--from-source` to `qpk lock` or `qpk update`. The lock records the chosen archive, so a later `qpk install` or `qpk install --frozen` replays it without repeating `--from-source`. Passing `--from-source` against a lock that chose a ready-built archive fails closed and prints the relock command.
-- The lock records the tag, archive name and kind (`source` or `prebuilt`), and SHA-256 of the archive. `qpk install --frozen` stops with `RefMoved` if the tag moved or is gone, and with `HashMismatch` if the archive changed.
+- If the release has a ready-built archive for your kind of computer, `qpk` installs it and does not build. For a publisher other than `quicksilver-ai`, a key that you trust must also [sign](#signed-releases) the release.
+- In the lock, the kind `prebuilt` means "use a ready-built archive if one fits". Each computer picks its own archive, or builds from source if none fits.
+- To always build from the source archive, add `--from-source` to `qpk lock` or `qpk update`. The lock then says `source`, and later installs use the source archive without the flag. `qpk install --from-source` with a `prebuilt` lock stops with `LockFlagConflict`. The message names the command that writes a new lock.
+- The lock records the tag, the kind and the SHA-256 of the source archive. Only a `source` lock also records the archive name. `qpk install --frozen` stops with `RefMoved` if the tag moved or is gone, and with `HashMismatch` if the archive changed.
 
-`qpk publish --apply` needs the command `gh` and a clean working tree (`git status` shows nothing). Check out the default branch, and push your commit to it first. In a script, add `--yes`. The command makes a signed tag and pushes it. A published version cannot change, so raise the version to correct a mistake.
+To publish your own package, read [What you need](../../docs/QUICKPACK-AUTHORING.md#what-you-need) in QUICKPACK-AUTHORING.md.
+
+### Signed releases
+
+The publisher is the GitHub account or organization in `github:<publisher>/<repo>`. A third-party publisher is any publisher other than `quicksilver-ai`. A publisher signs each release with its release key. The public half of that key is the publisher key, attached to the release as `release.pub`. A fingerprint is a short text form of a key, such as `SHA256:<base64>`.
+
+A ready-built archive runs no build, so it needs no build approval. The signature check takes the place of that approval. `qpk` checks releases of `quicksilver-ai/*` with a key built into `qpk`. An unknown publisher is a third-party publisher with no key in your trusted keys file, `allowed_signers`. The first time `qpk` would install its ready-built archive, it asks:
+
+```text
+qpk: unknown third-party publisher '<publisher>' (<publisher>/<repo>)
+  key: <keytype> SHA256:<base64>
+  note: a key shipped with the release does not prove who the publisher is;
+        compare this fingerprint against an independent source.
+Trust publisher '<publisher>' (key SHA256:<base64>)? y installs the ready-built package; N builds from source, nothing is lost [y/N]
+```
+
+Compare the fingerprint with the one on the publisher's own channel, for example its website. If they are equal, answer `y`. `qpk` then saves the key and installs the ready-built archive. If they differ, answer `N` and tell the publisher, because somebody else may have published the release. If you cannot find the fingerprint outside GitHub, also answer `N`. `qpk` then builds from source, which needs a build approval and tools such as Zig 0.17.1. It asks again at the next install.
+
+Without a terminal, for example in CI, `qpk` does not ask and builds from source. It prints the fingerprint and two commands that trust it. See [Trust a publisher without the prompt](#trust-a-publisher-without-the-prompt).
+
+#### Trust a publisher without the prompt
+
+In CI, pass the fingerprint from the publisher's own channel on every `qpk` command that downloads. Never copy the fingerprint from the output of `qpk`, because that one comes from the release itself. For example:
+
+```sh
+qpk install --frozen --trust-publisher <publisher>=SHA256:<base64>
+```
+
+`qpk add`, `lock`, `update`, `install` and `approve` accept this flag. `qpk` does not save it. Only the first value for each publisher counts. `qpk` ignores the flag for a publisher that is already in your trusted keys file. With the flag, `qpk` stops if the release has no signature or another key, or if `ssh-keygen` is missing.
+
+The other way is to save the key once on each computer. A CI job that starts with an empty home folder must do this at the start of each job. Get the key line from the publisher's own channel:
+
+```sh
+qpk trust add <publisher> "ssh-ed25519 AAAA..."
+```
+
+You can also use `release.pub` from the release. `<tag>` is the tag on the Releases page of the repository, for example `v1.2.0` or `<package>-v1.2.0`:
+
+```sh
+curl -LO https://github.com/<publisher>/<repo>/releases/download/<tag>/release.pub
+```
+
+First run `ssh-keygen -lf release.pub`. Continue only if its second field is equal to the fingerprint on the publisher's channel. Then run `qpk trust add <publisher> release.pub`. It prints `trusted <publisher> <keytype> SHA256:<base64>`, or `already trusted ...` for a key that is already in the file, with the publisher in lowercase. Check that line too.
+
+The trusted keys file is `~/.config/qpk/allowed_signers`, or `$XDG_CONFIG_HOME/qpk/allowed_signers` if that variable is an absolute path. `qpk trust list` shows each publisher, key type and fingerprint. `qpk trust remove <publisher> --fingerprint SHA256:<base64>` removes one key and prints `removed <n> key(s) for <publisher>`. Check the count: a well-formed but wrong fingerprint gives 0 and no error. A malformed one stops with `qpk trust: invalid --fingerprint`. Without `--fingerprint`, it removes all keys of that publisher.
+
+The checks need `ssh-keygen` from OpenSSH 8.2 or later. `qpk` builds from source without an error in these cases:
+
+- You answer `N`, or there is no terminal.
+- The release of an unknown publisher has no signature, or a signature that does not match `release.pub`.
+- `ssh-keygen` is missing, and the publisher is unknown.
+
+For a trusted publisher, `qpk` checks the signature when it downloads a release, before it uses any archive. This includes the source archive, also with `--from-source`. `qpk install --frozen` downloads and checks every locked release again. A plain `qpk install` does not check packages that are already on your computer, and `--offline` checks nothing.
+
+#### When a signature check fails
+
+If a check fails, `qpk` stops with `InvalidReleaseSignature`. The line before the error names the cause:
+
+- `missing SHA256SUMS.sig`, `SHA256SUMS.sig is not an SSH signature`, `SHA256SUMS.sig verification failed for trusted publisher`, or `signed release.pub digest mismatch`: ask the publisher through its own channel. Do not change your trusted keys, unless the publisher announced on its own channel that it stopped signing. Then run `qpk trust remove <publisher>`.
+- `signed with unrecognized key`: see [When a publisher's key changes](#when-a-publishers-key-changes).
+- `release has no release.pub`, `invalid release.pub`, `release.pub digest mismatch`, or `SHA256SUMS.sig does not match release.pub`: ask the publisher through its own channel.
+- The `--trust-publisher` value does not match: get the fingerprint again from the publisher's channel.
+- `ssh-keygen` is missing: install OpenSSH 8.2 or later.
+- A lock from an older `qpk` names a ready-built archive, and this computer trusts no key: run `qpk trust add`, pass `--trust-publisher`, or run `qpk lock --from-source`.
+
+[QUICKPACK-DESIGN.md](../../docs/QUICKPACK-DESIGN.md#ready-built-packages-1641) gives the details.
+
+#### When a publisher's key changes
+
+A trusted publisher's release signed with another key stops with this message:
+
+```text
+qpk: refusing release for '<publisher>/<repo>': publisher '<publisher>' signed with unrecognized key SHA256:<new> (trusted: SHA256:<old>). After verifying a key rotation out-of-band, run `qpk trust remove <publisher>` and `qpk trust add <publisher> <key>`
+```
+
+Ask the publisher through its own channel whether it changed its key. Then do one of these:
+
+- The publisher did not change its key: change nothing, keep your lock, and tell the publisher. Somebody else may have signed the release.
+- The publisher changed its key: get the new key line from the publisher's channel. Or use `release.pub` of the new release, and check it with `ssh-keygen -lf` as in [Trust a publisher without the prompt](#trust-a-publisher-without-the-prompt). Add the new key with `qpk trust add`. Keep the old key. `qpk` accepts any trusted key of a publisher, so your older locked versions still install. `--trust-publisher` accepts only one exact fingerprint. In CI, change its value in the same commit that moves the lock to a version signed with the new key. Or use `qpk trust add` for both keys during the change, because `qpk` then ignores the flag.
+- The old key was stolen: do these steps now, on every computer and in every CI job:
+  1. Run `qpk trust remove <publisher> --fingerprint SHA256:<old>`. Check that it prints `removed 1 key(s) for <publisher>`, and that `qpk trust list` no longer shows the old fingerprint.
+  2. Change every `--trust-publisher <publisher>=SHA256:<old>` to the new fingerprint. Delete every CI `qpk trust add` line for the old key. Never add both keys.
+  3. Add the new key with `qpk trust add`.
+  4. Run `qpk install --frozen`. It checks every locked release again. A release signed with the old key now stops, also with `--from-source`.
+  5. Move to a version that the publisher signed with the new key: run `qpk update <name>` or change the version in `quickpack.yaml`. Then run `qpk install` and commit the new lock.
+
+Do not run the commands in the error message as written. `qpk trust remove <publisher>` without `--fingerprint` removes every key of the publisher.
 
 ### Install for your user
 
@@ -195,7 +286,7 @@ If `~/.local/bin` is not on your `PATH`, `qpk` adds a line to the start file of 
 
 `qpk` looks for `quickpack.yaml` only in the current folder, not in the folders above it. So run `qpk add` in the main folder of your project. With `--local`, `qpk add` and `qpk install` never install for your user.
 
-Some packages of Quicksilver have a short name, for example `qsrv` in `qpk install qsrv`. The short names are `qsrv`, `quickserve` and `quickdevice`. All three fail today ([#1783](https://github.com/quicksilver-ai/quicksilver/issues/1783), [#1784](https://github.com/quicksilver-ai/quicksilver/issues/1784)). Build these commands from the repository instead: [qsrv](../quickserve/README.md#build-it), [quickdevice](../quickdevice/README.md#commands). [QUICKPACK-DESIGN.md](../../docs/QUICKPACK-DESIGN.md#user-installs-and-commands) has all rules.
+Some packages of Quicksilver have a short name, for example `qsrv` in `qpk install qsrv`. The short names are `qsrv`, `quickserve` and `quickdevice`. All three fail today ([#1784](https://github.com/quicksilver-ai/quicksilver/issues/1784)). Build these commands from the repository instead: [qsrv](../quickserve/README.md#build-it), [quickdevice](../quickdevice/README.md#commands). [QUICKPACK-DESIGN.md](../../docs/QUICKPACK-DESIGN.md#user-installs-and-commands) has all rules.
 
 ### Go back
 
@@ -222,6 +313,7 @@ Some packages of Quicksilver have a short name, for example `qsrv` in `qpk insta
 | `ZigToolchainMissing`, `ZigVersionMismatch` | The package needs Zig 0.17.1 to build. Install exactly this version, as the message shows. |
 | `ForeignCommandExists` | `~/.local/bin` already has a command with this name that belongs to something else. The message names it. Remove or rename it. |
 | `GitHub API rate limit reached` | GitHub accepts no more requests from you for now. Set `GH_TOKEN` to a GitHub token, or try again later. |
+| `InvalidReleaseSignature` | A signature check failed. The line before the error names the cause. See [When a signature check fails](#when-a-signature-check-fails). |
 | `ManifestNotFound` | The current folder has no `quickpack.yaml`. Go to the main folder of your project, or run `qpk init`. |
 | `InvalidSpec` | `qpk` does not know this form, for example `backend:hip`. See [What you can add](#what-you-can-add). |
 | `spdx=MISSING` from `qpk licenses` | A package has no license. For your own project, add `license:` under `package:`. |
