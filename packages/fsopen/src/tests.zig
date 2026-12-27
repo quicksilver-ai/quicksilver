@@ -1100,6 +1100,54 @@ test "fsopen: flock shared/exclusive/try_exclusive, renameExclusiveAtZ, read-onl
     try std.testing.expect(!(try fsopen.removeTreeAt(a, dst_parent.fd, "entryA")));
 }
 
+test "fsopen (#1877): removeTreeViaStagingAt removes only the expected entry and leaves nothing in staging" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const parent = tmp.dir.handle;
+    var staging = try fsopen.createAndOpenDirAt(a, parent, "staging", 0o700);
+    defer staging.close();
+
+    const Fixture = struct {
+        fn make(al: std.mem.Allocator, fd: fsopen.Fd) !fsopen.Dir {
+            var d = try fsopen.createAndOpenDirAt(al, fd, "entry", 0o700);
+            errdefer d.close();
+            var sub = try fsopen.createAndOpenDirAt(al, d.fd, "sub", 0o700);
+            defer sub.close();
+            try fsopen.replaceFile(al, sub.fd, "f", "x", .{ .source = .project, .max_bytes = 0 });
+            // A store entry: read-only down to its root.
+            try fsopen.chmodTreeReadOnlyAt(al, d.fd);
+            return d;
+        }
+        fn expectStagingEmpty(al: std.mem.Allocator, fd: fsopen.Fd) !void {
+            var it = try fsopen.iterate(al, fd);
+            defer it.deinit();
+            try std.testing.expect(try it.next() == null);
+        }
+    };
+
+    try std.testing.expect(!try fsopen.removeTreeViaStagingAt(a, parent, "entry", staging.fd, .any));
+    var first = try Fixture.make(a, parent);
+    defer first.close();
+    // The caller saw something that is not a directory.
+    try std.testing.expect(!try fsopen.removeTreeViaStagingAt(a, parent, "entry", staging.fd, .{ .seen = null }));
+    try std.testing.expect(try fsopen.removeTreeViaStagingAt(a, parent, "entry", staging.fd, .{ .seen = first.fd }));
+    try std.testing.expect(!try fsopen.existsNoFollowAt(a, parent, "entry"));
+
+    // Another process put a new entry under the same name: it stays, with its mode.
+    var second = try Fixture.make(a, parent);
+    defer second.close();
+    try std.testing.expect(!try fsopen.removeTreeViaStagingAt(a, parent, "entry", staging.fd, .{ .seen = first.fd }));
+    try std.testing.expectEqual(@as(u32, 0o555), (try fsopen.fstatFd(second.fd)).mode & 0o777);
+    try std.testing.expect(try fsopen.existsNoFollowAt(a, second.fd, "sub"));
+    try std.testing.expect(try fsopen.removeTreeViaStagingAt(a, parent, "entry", staging.fd, .any));
+
+    try fsopen.replaceFile(a, parent, "entry", "file", .{ .source = .project, .max_bytes = 0 });
+    try std.testing.expect(!try fsopen.removeTreeViaStagingAt(a, parent, "entry", staging.fd, .{ .seen = first.fd }));
+    try std.testing.expect(try fsopen.removeTreeViaStagingAt(a, parent, "entry", staging.fd, .{ .seen = null }));
+    try Fixture.expectStagingEmpty(a, staging.fd);
+}
+
 test "error-path: replaceFileTracked reports rename status across refusal and commit (#1402)" {
     const a = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});

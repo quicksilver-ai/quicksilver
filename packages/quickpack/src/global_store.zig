@@ -23,6 +23,9 @@ const Allocator = std.mem.Allocator;
 
 pub const MARKER_MAX_BYTES: usize = 2048;
 
+/// Renames that a publish tries before it gives up on an entry name.
+const PUBLISH_ATTEMPTS = 8;
+
 pub const Error = error{
     OutOfMemory,
     InvalidHome,
@@ -305,12 +308,19 @@ pub fn ensureGlobalProjectDir(a: Allocator, home_env: home_env_mod.HomeEnv, auto
     return std.fmt.allocPrint(a, "{s}/global", .{anchor.home_path});
 }
 
-pub fn printDamagedOffline(package: []const u8) void {
-    std.debug.print(
-        "qpk: the stored copy of '{s}' is damaged; run `qpk install` without `--offline` to replace it\n",
-        .{package},
-    );
-}
+/// A checked store entry, held open: a copy from `tree` is a copy of what was checked, also if
+/// another process moves the entry away.
+const VerifiedEntry = struct {
+    marker: EntryMarker,
+    tree: fsopen.Dir,
+
+    fn treeSha256(self: *const VerifiedEntry) [64]u8 {
+        return switch (self.marker.kind) {
+            .src => self.marker.prepared_sha256,
+            .built => self.marker.built_tree_sha256.?,
+        };
+    }
+};
 
 pub const GlobalStore = struct {
     allocator: Allocator,
@@ -406,6 +416,16 @@ pub const GlobalStore = struct {
         self.store_dir.close();
     }
 
+    fn bucketDir(self: *const GlobalStore, kind: MarkerKind) ?fsopen.Dir {
+        return switch (kind) {
+            .src => self.src_dir,
+            .built => self.built_dir,
+        };
+    }
+
+    /// Checks marker and full tree digest. The caller owns the returned `tree`.
+    /// `opened` gets the entry's directory in every case, for the caller to close. It stays null if
+    /// there is no entry or the entry is not a directory.
     fn verifyEntryAt(
         self: *const GlobalStore,
         parent_fd: fsopen.Fd,
@@ -413,7 +433,8 @@ pub const GlobalStore = struct {
         expected_kind: MarkerKind,
         key_hex: []const u8,
         expected_prepared: ?*const [64]u8,
-    ) Error!?EntryMarker {
+        opened: *?fsopen.Dir,
+    ) Error!?VerifiedEntry {
         if (!isLowerHex64(key_hex)) return error.PathEscape;
         const st_opt = fsopen.statOptional(self.allocator, parent_fd, key_hex, .{
             .source = .walk,
@@ -430,7 +451,11 @@ pub const GlobalStore = struct {
         };
         if (st_opt == null) return null;
 
-        var entry_dir = fsopen.openDirBeneath(self.allocator, parent_fd, key_hex) catch |err| switch (err) {
+        // Absent here: another install moved a damaged entry away since the check above.
+        const entry_dir = (fsopen.openDirOptional(self.allocator, parent_fd, key_hex, .{
+            .source = .walk,
+            .max_bytes = 0,
+        }) catch |err| switch (err) {
             fsopen.Error.OutOfMemory => return error.OutOfMemory,
             else => {
                 std.debug.print(
@@ -439,8 +464,8 @@ pub const GlobalStore = struct {
                 );
                 return error.StoreCorrupted;
             },
-        };
-        defer entry_dir.close();
+        }) orelse return null;
+        opened.* = entry_dir;
 
         const marker_bytes = fsopen.readAlloc(self.allocator, entry_dir.fd, "marker", .{
             .source = .project,
@@ -491,7 +516,7 @@ pub const GlobalStore = struct {
                 return error.StoreCorrupted;
             },
         };
-        defer tree_dir.close();
+        errdefer tree_dir.close();
 
         const actual_hash = hashTreeFd(self.allocator, tree_dir.fd) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
@@ -514,7 +539,57 @@ pub const GlobalStore = struct {
             );
             return error.StoreCorrupted;
         }
-        return marker;
+        return .{ .marker = marker, .tree = tree_dir };
+    }
+
+    /// Single owner of damaged entries (#1877): every lookup of an install goes through here.
+    /// Returns the checked entry, or null if there is none.
+    /// Online, a damaged entry is moved away and counts as absent, so the package is got again.
+    /// Offline, nothing changes: names the package and the repair, and returns `StoreCorrupted`.
+    fn openOrDropDamaged(
+        self: *const GlobalStore,
+        kind: MarkerKind,
+        key: *const [64]u8,
+        prepared_sha256: *const [64]u8,
+        package: []const u8,
+        offline: bool,
+    ) Error!?VerifiedEntry {
+        const bucket = self.bucketDir(kind) orelse return null;
+        var opened: ?fsopen.Dir = null;
+        defer if (opened) |*d| d.close();
+        return self.verifyEntryAt(bucket.fd, @tagName(kind), kind, key, prepared_sha256, &opened) catch |err| {
+            if (err != error.StoreCorrupted) return err;
+            if (offline) {
+                std.debug.print(
+                    "qpk: the stored copy of '{s}' is damaged; run `qpk install` without `--offline` to replace it\n",
+                    .{package},
+                );
+                return err;
+            }
+            try self.moveDamagedAway(bucket.fd, key, if (opened) |d| d.fd else null, package);
+            return null;
+        };
+    }
+
+    /// Needs the exclusive store lock.
+    fn removeForGc(self: *const GlobalStore, bucket_fd: fsopen.Fd, name: []const u8) Error!void {
+        const staging = self.staging_dir orelse return error.ReadOnlyStore;
+        _ = fsopen.removeTreeViaStagingAt(self.allocator, bucket_fd, name, staging.fd, .any) catch |err| return mapFsErr(err);
+    }
+
+    /// `seen`: the damaged entry, open. If another install has replaced it by now, nothing is removed.
+    fn moveDamagedAway(self: *const GlobalStore, bucket_fd: fsopen.Fd, key: *const [64]u8, seen: ?fsopen.Fd, package: []const u8) Error!void {
+        const removed: fsopen.StorageOutcome(bool) = if (self.staging_dir) |staging|
+            fsopen.classifyStorageResult(
+                bool,
+                fsopen.removeTreeViaStagingAt(self.allocator, bucket_fd, key, staging.fd, .{ .seen = seen }),
+            ) catch |err| return mapFsErr(err)
+        else
+            .{ .blocked = .read_only };
+        std.debug.print("qpk: the stored copy of '{s}' is damaged; {s}\n", .{ package, switch (removed) {
+            .ok => "replacing it",
+            .blocked => "the store cannot be written, so this install does not use it",
+        } });
     }
 
     fn isEntryValidForGc(
@@ -557,55 +632,17 @@ pub const GlobalStore = struct {
         return std.mem.eql(u8, &actual_hash, expected_tree);
     }
 
-    fn cloneVerifiedTree(
-        self: *const GlobalStore,
-        parent_fd: fsopen.Fd,
-        key_hex: []const u8,
-        dst_dir_fd: fsopen.Fd,
-    ) Error!fsopen.CloneMode {
-        var entry_dir = fsopen.openDirBeneath(self.allocator, parent_fd, key_hex) catch |err| return mapFsErr(err);
-        defer entry_dir.close();
-        var tree_dir = fsopen.openDirBeneath(self.allocator, entry_dir.fd, "tree") catch |err| return mapFsErr(err);
-        defer tree_dir.close();
-        return fsopen.cloneOrCopyTreeAt(self.allocator, tree_dir.fd, dst_dir_fd, self.clone_opts) catch |err| return mapFsErr(err);
+    /// For `--offline`: true if `store/src/<prepared_sha256>/` exists and passes the full check.
+    /// A damaged entry of `package` is an error (`openOrDropDamaged`).
+    pub fn hasValidSrcOffline(self: *const GlobalStore, prepared_sha256: *const [64]u8, package: []const u8) Error!bool {
+        var entry = (try self.openOrDropDamaged(.src, prepared_sha256, prepared_sha256, package, true)) orelse return false;
+        entry.tree.close();
+        return true;
     }
 
-    /// Returns true if `store/src/<prepared_sha256>/` exists and passes marker + full tree verification.
-    pub fn hasValidSrc(self: *const GlobalStore, prepared_sha256: *const [64]u8) Error!bool {
-        const src_dir = self.src_dir orelse return false;
-        const marker = try self.verifyEntryAt(src_dir.fd, "src", .src, prepared_sha256, prepared_sha256);
-        return marker != null;
-    }
-
-    /// Looks up `store/src/<prepared_sha256>/`, verifies its marker + full tree digest,
-    /// and CoW-clones (or copies) its `tree/` into empty directory `dst_dir_fd`.
-    pub fn tryCloneSrc(
-        self: *const GlobalStore,
-        prepared_sha256: *const [64]u8,
-        dst_dir_fd: fsopen.Fd,
-    ) Error!LookupOutcome {
-        const src_dir = self.src_dir orelse return .miss;
-        const marker = (try self.verifyEntryAt(src_dir.fd, "src", .src, prepared_sha256, prepared_sha256)) orelse return .miss;
-        const mode = try self.cloneVerifiedTree(src_dir.fd, prepared_sha256, dst_dir_fd);
-        return .{ .hit = .{ .clone_mode = mode, .tree_sha256 = marker.prepared_sha256 } };
-    }
-
-    /// Looks up `store/built/<build_key>/`, verifies its marker (`build_key`, `prepared_sha256`,
-    /// `built_tree_sha256`) + full tree digest, and CoW-clones its `tree/` into `dst_dir_fd`.
-    pub fn tryCloneBuilt(
-        self: *const GlobalStore,
-        build_key: *const [64]u8,
-        prepared_sha256: *const [64]u8,
-        dst_dir_fd: fsopen.Fd,
-    ) Error!LookupOutcome {
-        const built_dir = self.built_dir orelse return .miss;
-        const marker = (try self.verifyEntryAt(built_dir.fd, "built", .built, build_key, prepared_sha256)) orelse return .miss;
-        const mode = try self.cloneVerifiedTree(built_dir.fd, build_key, dst_dir_fd);
-        return .{ .hit = .{ .clone_mode = mode, .tree_sha256 = marker.built_tree_sha256.? } };
-    }
-
-    /// `tryCloneSrc` / `tryCloneBuilt` for an install of `package`: a damaged entry goes through
-    /// `dropDamagedEntry` and then counts as a miss. `prepared_sha256` equals `key` for `.src`.
+    /// Looks up the entry `key` of `package`, checks its marker and full tree digest, and CoW-clones
+    /// (or copies) its `tree/` into the empty directory `dst_dir_fd`. A damaged entry is a miss
+    /// online and an error offline (`openOrDropDamaged`). `prepared_sha256` equals `key` for `.src`.
     pub fn cloneOrDropDamaged(
         self: *const GlobalStore,
         kind: MarkerKind,
@@ -615,45 +652,10 @@ pub const GlobalStore = struct {
         package: []const u8,
         offline: bool,
     ) Error!LookupOutcome {
-        const res = switch (kind) {
-            .src => self.tryCloneSrc(key, dst_dir_fd),
-            .built => self.tryCloneBuilt(key, prepared_sha256, dst_dir_fd),
-        };
-        return res catch |err| {
-            if (err != error.StoreCorrupted) return err;
-            try self.dropDamagedEntry(kind, key, package, offline);
-            return .miss;
-        };
-    }
-
-    /// Single owner of what follows `StoreCorrupted` from a lookup (#1877).
-    /// Online: removes the entry, so the caller gets the package again as on a miss.
-    /// Offline: changes nothing, names the package and the repair, and returns `StoreCorrupted`.
-    pub fn dropDamagedEntry(
-        self: *const GlobalStore,
-        kind: MarkerKind,
-        key: *const [64]u8,
-        package: []const u8,
-        offline: bool,
-    ) Error!void {
-        if (offline) {
-            printDamagedOffline(package);
-            return error.StoreCorrupted;
-        }
-        const bucket = switch (kind) {
-            .src => self.src_dir,
-            .built => self.built_dir,
-        } orelse return;
-        std.debug.print("qpk: the stored copy of '{s}' is damaged; replacing it\n", .{package});
-        const removed = fsopen.classifyStorageResult(
-            bool,
-            fsopen.removeTreeAt(self.allocator, bucket.fd, key),
-        ) catch |err| return mapFsErr(err);
-        switch (removed) {
-            .ok => {},
-            // The caller installs without the store; its publish reports the blocked write.
-            .blocked => {},
-        }
+        var entry = (try self.openOrDropDamaged(kind, key, prepared_sha256, package, offline)) orelse return .miss;
+        defer entry.tree.close();
+        const mode = fsopen.cloneOrCopyTreeAt(self.allocator, entry.tree.fd, dst_dir_fd, self.clone_opts) catch |err| return mapFsErr(err);
+        return .{ .hit = .{ .clone_mode = mode, .tree_sha256 = entry.treeSha256() } };
     }
 
     /// Like `publishSrc`, returning `.blocked` on `EROFS`/`ENOSPC` instead of aborting so
@@ -662,10 +664,9 @@ pub const GlobalStore = struct {
         self: *const GlobalStore,
         prepared_sha256: *const [64]u8,
         src_tree_fd: fsopen.Fd,
+        package: []const u8,
     ) Error!PublishOutcome {
-        if (self.read_only) return .{ .blocked = .read_only };
-        const src_dir = self.src_dir orelse return .{ .blocked = .read_only };
-        return switch (try self.tryPublishCommon(src_dir.fd, "src", .src, prepared_sha256, prepared_sha256, src_tree_fd)) {
+        return switch (try self.tryPublishCommon(.src, prepared_sha256, prepared_sha256, src_tree_fd, package)) {
             .published => .published,
             .blocked => |sb| .{ .blocked = sb },
         };
@@ -675,13 +676,14 @@ pub const GlobalStore = struct {
     /// Design v1.4 publish order: populate `.staging/<tmp>/tree` -> write `marker` ->
     /// chmod children read-only -> recursive fsync -> `renameExclusiveAtZ` (`RENAME_EXCL` /
     /// `RENAME_NOREPLACE`) -> lock down root `0555` + fsync parent.
-    /// On `EEXIST`, discards staging and verifies the winning entry.
+    /// On `EEXIST`, verifies the existing entry: a good one wins and staging is discarded, a damaged
+    /// one is replaced (`openOrDropDamaged`).
     pub fn publishSrc(
         self: *const GlobalStore,
         prepared_sha256: *const [64]u8,
         src_tree_fd: fsopen.Fd,
     ) Error!void {
-        switch (try self.tryPublishSrc(prepared_sha256, src_tree_fd)) {
+        switch (try self.tryPublishSrc(prepared_sha256, src_tree_fd, prepared_sha256)) {
             .published => {},
             .blocked => |sb| return storageBlockToErr(sb),
         }
@@ -694,10 +696,9 @@ pub const GlobalStore = struct {
         build_key: *const [64]u8,
         prepared_sha256: *const [64]u8,
         built_tree_fd: fsopen.Fd,
+        package: []const u8,
     ) Error!PublishBuiltOutcome {
-        if (self.read_only) return .{ .blocked = .read_only };
-        const built_dir = self.built_dir orelse return .{ .blocked = .read_only };
-        return self.tryPublishCommon(built_dir.fd, "built", .built, build_key, prepared_sha256, built_tree_fd);
+        return self.tryPublishCommon(.built, build_key, prepared_sha256, built_tree_fd, package);
     }
 
     /// Atomically publishes `built_tree_fd` into `store/built/<build_key>/` and returns the
@@ -708,7 +709,7 @@ pub const GlobalStore = struct {
         prepared_sha256: *const [64]u8,
         built_tree_fd: fsopen.Fd,
     ) Error![64]u8 {
-        return switch (try self.tryPublishBuilt(build_key, prepared_sha256, built_tree_fd)) {
+        return switch (try self.tryPublishBuilt(build_key, prepared_sha256, built_tree_fd, build_key)) {
             .published => |d| d,
             .blocked => |sb| storageBlockToErr(sb),
         };
@@ -716,14 +717,15 @@ pub const GlobalStore = struct {
 
     fn tryPublishCommon(
         self: *const GlobalStore,
-        target_parent_fd: fsopen.Fd,
-        bucket: []const u8,
         kind: MarkerKind,
         key_hex: *const [64]u8,
         prepared_sha256: *const [64]u8,
         input_tree_fd: fsopen.Fd,
+        package: []const u8,
     ) Error!PublishBuiltOutcome {
         if (!isLowerHex64(key_hex) or !isLowerHex64(prepared_sha256)) return error.PathEscape;
+        if (self.read_only) return .{ .blocked = .read_only };
+        const target_parent = self.bucketDir(kind) orelse return .{ .blocked = .read_only };
         const staging_dir = self.staging_dir orelse return .{ .blocked = .read_only };
 
         const stg_name_res = fsopen.classifyStorageResult(
@@ -778,6 +780,7 @@ pub const GlobalStore = struct {
                 stg_tree_open = false;
                 return .{ .published = prepared_sha256.* };
             }
+            std.debug.print("qpk: the files of '{s}' changed while they were written to the shared store\n", .{package});
             return error.StoreCorrupted;
         }
         stg_tree.close();
@@ -820,29 +823,32 @@ pub const GlobalStore = struct {
 
         const key_z = try self.allocator.dupeSentinel(u8, key_hex, 0);
         defer self.allocator.free(key_z);
-        const ren_res = fsopen.classifyStorageResult(
-            fsopen.RenameExclOutcome,
-            fsopen.renameExclusiveAtZ(staging_dir.fd, stg_name, target_parent_fd, key_z),
-        ) catch |err| return mapFsErr(err);
-        const outcome = switch (ren_res) {
-            .ok => |o| o,
-            .blocked => |sb| return .{ .blocked = sb },
-        };
-        switch (outcome) {
-            .renamed => {
-                keep_staging = true;
-                fsopen.chmodDirNoFollowAtZ(target_parent_fd, key_z, 0o555) catch |err| return mapFsErr(err);
-                _ = fsopen.syncFd(target_parent_fd) catch |err| return mapFsErr(err);
-                return .{ .published = tree_digest };
-            },
-            .already_exists => {
-                const winner = (try self.verifyEntryAt(target_parent_fd, bucket, kind, key_hex, prepared_sha256)) orelse return error.StoreCorrupted;
-                return .{ .published = switch (kind) {
-                    .src => winner.prepared_sha256,
-                    .built => winner.built_tree_sha256.?,
-                } };
-            },
+        // A second try is needed only if the name held a damaged entry or another install just moved one.
+        for (0..PUBLISH_ATTEMPTS) |_| {
+            const ren_res = fsopen.classifyStorageResult(
+                fsopen.RenameExclOutcome,
+                fsopen.renameExclusiveAtZ(staging_dir.fd, stg_name, target_parent.fd, key_z),
+            ) catch |err| return mapFsErr(err);
+            const outcome = switch (ren_res) {
+                .ok => |o| o,
+                .blocked => |sb| return .{ .blocked = sb },
+            };
+            switch (outcome) {
+                .renamed => {
+                    keep_staging = true;
+                    fsopen.chmodFd(stg_entry.fd, 0o555) catch |err| return mapFsErr(err);
+                    _ = fsopen.syncFd(target_parent.fd) catch |err| return mapFsErr(err);
+                    return .{ .published = tree_digest };
+                },
+                .already_exists => {
+                    var winner = (try self.openOrDropDamaged(kind, key_hex, prepared_sha256, package, false)) orelse continue;
+                    winner.tree.close();
+                    return .{ .published = winner.treeSha256() };
+                },
+            }
         }
+        std.debug.print("qpk: the stored copy of '{s}' cannot be replaced; run `qpk store gc`\n", .{package});
+        return error.StoreCorrupted;
     }
 
     /// Opportunistically sweeps orphaned `.staging/` directories ONLY if a non-blocking
@@ -1039,7 +1045,7 @@ pub const GlobalStore = struct {
         defer a.free(key_z);
         switch (fsopen.classifyStorageResult(
             bool,
-            fsopen.removeTreeAt(a, built_dir.fd, build_key),
+            fsopen.removeTreeViaStagingAt(a, built_dir.fd, build_key, staging_dir.fd, .any),
         ) catch |err| return mapFsErr(err)) {
             .ok => {},
             .blocked => |sb| {
@@ -1327,7 +1333,9 @@ pub fn tryReclaimSrcIfUnreferenced(
 
     if (keep_src.contains(prepared_sha256)) return .still_referenced;
 
-    _ = fsopen.removeTreeAt(a, src_dir.fd, prepared_sha256) catch |err| return mapFsErr(err);
+    var staging_dir = fsopen.createAndOpenDirAt(a, store_dir.fd, ".staging", 0o700) catch |err| return mapFsErr(err);
+    defer staging_dir.close();
+    _ = fsopen.removeTreeViaStagingAt(a, src_dir.fd, prepared_sha256, staging_dir.fd, .any) catch |err| return mapFsErr(err);
     _ = fsopen.syncFd(src_dir.fd) catch |err| return mapFsErr(err);
     return .reclaimed;
 }
@@ -1361,7 +1369,7 @@ fn gcBucket(
         const valid = try gs.isEntryValidForGc(bucket_fd, kind, name);
         if (!valid) {
             if (!dry_run) {
-                _ = fsopen.removeTreeAt(a, bucket_fd, name) catch |err| return mapFsErr(err);
+                try gs.removeForGc(bucket_fd, name);
             }
             out_removed.* += 1;
             out_corrupted.* += 1;
@@ -1369,7 +1377,7 @@ fn gcBucket(
         }
         if (remove_all or !keep_keys.contains(name)) {
             if (!dry_run) {
-                _ = fsopen.removeTreeAt(a, bucket_fd, name) catch |err| return mapFsErr(err);
+                try gs.removeForGc(bucket_fd, name);
             }
             out_removed.* += 1;
         } else {
@@ -1415,11 +1423,11 @@ test "global_store: publish, CoW clone, tamper detection, EEXIST winner, and gc"
         // Miss before publish.
         var dst1 = try fsopen.createAndOpenDirAt(a, tmp_dir.fd, "dst1", 0o755);
         defer dst1.close();
-        try std.testing.expectEqual(LookupOutcome.miss, try gs.tryCloneSrc(&prep_sha, dst1.fd));
+        try std.testing.expectEqual(LookupOutcome.miss, try gs.cloneOrDropDamaged(.src, &prep_sha, &prep_sha, dst1.fd, "pkg", true));
 
         // Publish src and clone it out.
         try gs.publishSrc(&prep_sha, src_dir.fd);
-        const hit_src = try gs.tryCloneSrc(&prep_sha, dst1.fd);
+        const hit_src = try gs.cloneOrDropDamaged(.src, &prep_sha, &prep_sha, dst1.fd, "pkg", true);
         switch (hit_src) {
             .hit => |h| try std.testing.expectEqualStrings(&prep_sha, &h.tree_sha256),
             .miss => return error.TestUnexpectedResult,
@@ -1430,7 +1438,7 @@ test "global_store: publish, CoW clone, tamper detection, EEXIST winner, and gc"
         try fsopen.replaceFile(a, dst1.fd, "hello.txt", "mutated in project\n", .{ .source = .project, .max_bytes = 0 });
         var dst2 = try fsopen.createAndOpenDirAt(a, tmp_dir.fd, "dst2", 0o755);
         defer dst2.close();
-        const hit_src2 = try gs.tryCloneSrc(&prep_sha, dst2.fd);
+        const hit_src2 = try gs.cloneOrDropDamaged(.src, &prep_sha, &prep_sha, dst2.fd, "pkg", true);
         switch (hit_src2) {
             .hit => |h| try std.testing.expectEqualStrings(&prep_sha, &h.tree_sha256),
             .miss => return error.TestUnexpectedResult,
@@ -1452,7 +1460,7 @@ test "global_store: publish, CoW clone, tamper detection, EEXIST winner, and gc"
         gs.clone_opts = .{ .force_copy_fallback = true };
         var dst_b = try fsopen.createAndOpenDirAt(a, tmp_dir.fd, "dst_built", 0o755);
         defer dst_b.close();
-        const hit_b = try gs.tryCloneBuilt(&build_key, &prep_sha, dst_b.fd);
+        const hit_b = try gs.cloneOrDropDamaged(.built, &build_key, &prep_sha, dst_b.fd, "pkg", true);
         switch (hit_b) {
             .hit => |h| {
                 try std.testing.expectEqual(fsopen.CloneMode.copy, h.clone_mode);
@@ -1462,7 +1470,7 @@ test "global_store: publish, CoW clone, tamper detection, EEXIST winner, and gc"
         }
         try std.testing.expectEqualStrings(&built_sha, &(try hashTreeFd(a, dst_b.fd)));
 
-        // Tamper a file inside store/built/<build_key>/tree/ -> tryCloneBuilt MUST fail closed with StoreCorrupted!
+        // Tamper a file inside store/built/<build_key>/tree/ -> an offline lookup fails with StoreCorrupted.
         var built_entry = try fsopen.openDirBeneath(a, gs.built_dir.?.fd, &build_key);
         defer built_entry.close();
         try fsopen.chmodTreeWritableAt(a, built_entry.fd);
@@ -1472,7 +1480,7 @@ test "global_store: publish, CoW clone, tamper detection, EEXIST winner, and gc"
 
         var dst_corrupt = try fsopen.createAndOpenDirAt(a, tmp_dir.fd, "dst_corrupt", 0o755);
         defer dst_corrupt.close();
-        try std.testing.expectError(error.StoreCorrupted, gs.tryCloneBuilt(&build_key, &prep_sha, dst_corrupt.fd));
+        try std.testing.expectError(error.StoreCorrupted, gs.cloneOrDropDamaged(.built, &build_key, &prep_sha, dst_corrupt.fd, "pkg", true));
 
         // Leave an orphan staging dir for gc to sweep.
         const orphan = try fsopen.makeTempDirAt(a, gs.staging_dir.?.fd, "s-");
@@ -1619,7 +1627,7 @@ test "error-path: GlobalStore.publishBuilt" {
     try std.testing.expect(runs >= 1);
 }
 
-test "error-path: GlobalStore.tryCloneSrc" {
+test "error-path: GlobalStore.openOrDropDamaged" {
     const qsgate = @import("qsgate");
     const a0 = std.testing.allocator;
     const io = std.testing.io;
@@ -1643,21 +1651,17 @@ test "error-path: GlobalStore.tryCloneSrc" {
         try gs0.publishSrc(&prep_sha, src_dir.fd);
     }
     const runs = try qsgate.run(struct {
-        fn runFn(a: Allocator, he: home_env_mod.HomeEnv, prep: *const [64]u8, tfd: fsopen.Fd) !void {
+        fn runFn(a: Allocator, he: home_env_mod.HomeEnv, prep: *const [64]u8) !void {
             var gs = try GlobalStore.open(a, he, .shared);
             defer gs.close();
-            const dname = try fsopen.makeTempDirAt(a, tfd, "c-");
-            defer a.free(dname);
-            defer fsopen.deleteTreeBestEffortAt(a, tfd, dname);
-            var dst = try fsopen.openDirBeneath(a, tfd, dname);
-            defer dst.close();
-            _ = try GlobalStore.tryCloneSrc(&gs, prep, dst.fd);
+            var entry = (try gs.openOrDropDamaged(.src, prep, prep, "pkg", false)) orelse return error.TestUnexpectedResult;
+            entry.tree.close();
         }
-    }.runFn, .{ home_env, &prep_sha, tmp_dir.fd });
+    }.runFn, .{ home_env, &prep_sha });
     try std.testing.expect(runs >= 1);
 }
 
-test "error-path: GlobalStore.tryCloneBuilt" {
+test "error-path: GlobalStore.removeForGc" {
     const qsgate = @import("qsgate");
     const a0 = std.testing.allocator;
     const io = std.testing.io;
@@ -1676,24 +1680,19 @@ test "error-path: GlobalStore.tryCloneBuilt" {
     defer bdir.close();
     const bkey: [64]u8 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".*;
     const prep: [64]u8 = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".*;
-    {
-        var gs0 = try GlobalStore.open(a0, home_env, .shared);
-        defer gs0.close();
-        _ = try gs0.publishBuilt(&bkey, &prep, bdir.fd);
-    }
+    var gs = try GlobalStore.open(a0, home_env, .exclusive);
+    defer gs.close();
     const runs = try qsgate.run(struct {
-        fn runFn(a: Allocator, he: home_env_mod.HomeEnv, bk: *const [64]u8, pr: *const [64]u8, tfd: fsopen.Fd) !void {
-            var gs = try GlobalStore.open(a, he, .shared);
-            defer gs.close();
-            const dname = try fsopen.makeTempDirAt(a, tfd, "b-");
-            defer a.free(dname);
-            defer fsopen.deleteTreeBestEffortAt(a, tfd, dname);
-            var dst = try fsopen.openDirBeneath(a, tfd, dname);
-            defer dst.close();
-            _ = try GlobalStore.tryCloneBuilt(&gs, bk, pr, dst.fd);
+        fn runFn(a: Allocator, store_ptr: *const GlobalStore, bk: *const [64]u8, pr: *const [64]u8, bfd: fsopen.Fd) !void {
+            // Every run removes a complete entry.
+            _ = try store_ptr.publishBuilt(bk, pr, bfd);
+            var gs_copy = store_ptr.*;
+            gs_copy.allocator = a;
+            try gs_copy.removeForGc(store_ptr.built_dir.?.fd, bk);
         }
-    }.runFn, .{ home_env, &bkey, &prep, tmp_dir.fd });
+    }.runFn, .{ &gs, &bkey, &prep, bdir.fd });
     try std.testing.expect(runs >= 1);
+    try std.testing.expect((try fsopen.statAnyOptional(a0, gs.built_dir.?.fd, &bkey, .{ .source = .walk, .max_bytes = 0 })) == null);
 }
 
 test "error-path: GlobalStore.trySweepStaging" {
@@ -1719,7 +1718,7 @@ test "error-path: GlobalStore.trySweepStaging" {
     try std.testing.expect(runs >= 1);
 }
 
-test "error-path: GlobalStore.hasValidSrc" {
+test "error-path: GlobalStore.hasValidSrcOffline" {
     const qsgate = @import("qsgate");
     const a0 = std.testing.allocator;
     const io = std.testing.io;
@@ -1735,7 +1734,7 @@ test "error-path: GlobalStore.hasValidSrc" {
         fn runFn(a: Allocator, he: home_env_mod.HomeEnv, key: *const [64]u8) !void {
             var gs = try GlobalStore.open(a, he, .shared);
             defer gs.close();
-            _ = try gs.hasValidSrc(key);
+            _ = try gs.hasValidSrcOffline(key, "pkg");
         }
     }.runFn, .{ home_env, &absent });
     try std.testing.expect(runs >= 1);
@@ -1843,7 +1842,7 @@ test "quickpack.global_store: moved built/src entries fail StoreCorrupted on mar
     defer gs.close();
 
     // 1. Publish valid store/built/<key_a>, rename dir to <key_b> (marker.key still <key_a>,
-    //    marker.prepared_sha256 and tree hash still match): tryCloneBuilt(<key_b>) MUST fail StoreCorrupted.
+    //    marker.prepared_sha256 and tree hash still match): a lookup of <key_b> MUST fail StoreCorrupted.
     _ = try gs.publishBuilt(&key_a, &prep, bdir.fd);
     const key_a_z = try a.dupeSentinel(u8, &key_a, 0);
     defer a.free(key_a_z);
@@ -1858,9 +1857,9 @@ test "quickpack.global_store: moved built/src entries fail StoreCorrupted on mar
     defer fsopen.deleteTreeBestEffortAt(a, tmp_dir.fd, dst_name);
     var dst_dir = try fsopen.openDirBeneath(a, tmp_dir.fd, dst_name);
     defer dst_dir.close();
-    try std.testing.expectError(error.StoreCorrupted, gs.tryCloneBuilt(&key_b, &prep, dst_dir.fd));
+    try std.testing.expectError(error.StoreCorrupted, gs.cloneOrDropDamaged(.built, &key_b, &prep, dst_dir.fd, "pkg", true));
 
-    // 2. Publish valid store/src/<src_digest>, rename dir to <key_b>: tryCloneSrc(<key_b>) MUST fail StoreCorrupted.
+    // 2. Publish valid store/src/<src_digest>, rename dir to <key_b>: a lookup of <key_b> MUST fail StoreCorrupted.
     try gs.publishSrc(&src_digest, bdir.fd);
     const src_z = try a.dupeSentinel(u8, &src_digest, 0);
     defer a.free(src_z);
@@ -1868,10 +1867,20 @@ test "quickpack.global_store: moved built/src entries fail StoreCorrupted on mar
         fsopen.RenameExclOutcome.renamed,
         try fsopen.renameExclusiveAtZ(gs.src_dir.?.fd, src_z, gs.src_dir.?.fd, key_b_z),
     );
-    try std.testing.expectError(error.StoreCorrupted, gs.tryCloneSrc(&key_b, dst_dir.fd));
+    try std.testing.expectError(error.StoreCorrupted, gs.cloneOrDropDamaged(.src, &key_b, &key_b, dst_dir.fd, "pkg", true));
 }
 
-test "error-path: GlobalStore.dropDamagedEntry" {
+fn damageBuiltForTest(gs: *const GlobalStore, key: *const [64]u8) !void {
+    const a = std.testing.allocator;
+    var entry = try fsopen.openDirBeneath(a, gs.built_dir.?.fd, key);
+    defer entry.close();
+    try fsopen.chmodTreeWritableAt(a, entry.fd);
+    var tree = try fsopen.openDirBeneath(a, entry.fd, "tree");
+    defer tree.close();
+    try fsopen.replaceFile(a, tree.fd, "a.txt", "damaged\n", .{ .source = .project, .max_bytes = 0 });
+}
+
+test "error-path: GlobalStore.moveDamagedAway" {
     const qsgate = @import("qsgate");
     const a0 = std.testing.allocator;
     const io = std.testing.io;
@@ -1881,18 +1890,47 @@ test "error-path: GlobalStore.dropDamagedEntry" {
     defer a0.free(tmp_abs);
     const home_path = try std.fmt.allocPrint(a0, "{s}/qpk-home", .{tmp_abs});
     defer a0.free(home_path);
+    try tmp.dir.createDirPath(io, "pkg");
+    try tmp.dir.writeFile(io, .{ .sub_path = "pkg/a.txt", .data = "good\n" });
+    var tmp_dir = try fsopen.openDir(a0, fsopen.CWD, tmp_abs, .{ .source = .typed, .max_bytes = 0 });
+    defer tmp_dir.close();
+    var pdir = try fsopen.openDirBeneath(a0, tmp_dir.fd, "pkg");
+    defer pdir.close();
     const key: [64]u8 = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd".*;
-    var gs = try GlobalStore.open(a0, .{ .quickpack_home = home_path }, .shared);
-    defer gs.close();
-    try std.testing.expectError(error.StoreCorrupted, gs.dropDamagedEntry(.built, &key, "pkg", true));
+    // Two installs at once, each with its own store handle and shared lock.
+    var first = try GlobalStore.open(a0, .{ .quickpack_home = home_path }, .shared);
+    defer first.close();
+    var second = try GlobalStore.open(a0, .{ .quickpack_home = home_path }, .shared);
+    defer second.close();
+
+    _ = try first.publishBuilt(&key, &key, pdir.fd);
+    try damageBuiltForTest(&first, &key);
+    var seen: ?fsopen.Dir = null;
+    try std.testing.expectError(error.StoreCorrupted, first.verifyEntryAt(first.built_dir.?.fd, "built", .built, &key, &key, &seen));
+    defer seen.?.close();
+    // The second install repairs the entry before the first one acts on what it saw.
+    try std.testing.expect((try second.openOrDropDamaged(.built, &key, &key, "pkg", false)) == null);
+    _ = try second.publishBuilt(&key, &key, pdir.fd);
+
     const runs = try qsgate.run(struct {
-        fn body(alloc: Allocator, store_ptr: *const GlobalStore, key_p: *const [64]u8) !void {
+        fn body(alloc: Allocator, store_ptr: *const GlobalStore, key_p: *const [64]u8, seen_fd: fsopen.Fd) !void {
             var gs_copy = store_ptr.*;
             gs_copy.allocator = alloc;
-            try gs_copy.dropDamagedEntry(.built, key_p, "pkg", false);
+            // Neither the damaged directory nor "not a directory" is what the name holds now.
+            try gs_copy.moveDamagedAway(store_ptr.built_dir.?.fd, key_p, seen_fd, "pkg");
+            try gs_copy.moveDamagedAway(store_ptr.built_dir.?.fd, key_p, null, "pkg");
         }
-    }.body, .{ &gs, &key });
+    }.body, .{ &first, &key, seen.?.fd });
     try std.testing.expect(runs >= 1);
+    var good = (try first.openOrDropDamaged(.built, &key, &key, "pkg", true)) orelse return error.TestUnexpectedResult;
+    good.tree.close();
+
+    // A publish that finds a damaged entry under its name replaces it.
+    try damageBuiltForTest(&first, &key);
+    _ = try first.publishBuilt(&key, &key, pdir.fd);
+    good = (try first.openOrDropDamaged(.built, &key, &key, "pkg", true)) orelse return error.TestUnexpectedResult;
+    good.tree.close();
+    try std.testing.expectEqual(@as(usize, 0), try sweepDirEntries(a0, first.staging_dir.?.fd, true));
 }
 
 test "error-path: GlobalStore.cloneOrDropDamaged" {
@@ -2046,7 +2084,7 @@ test "error-path: GlobalStore.tryPublishSrc" {
         fn body(alloc: Allocator, store_ptr: *const GlobalStore, d: *const [64]u8, pfd: fsopen.Fd) !void {
             var gs_copy = store_ptr.*;
             gs_copy.allocator = alloc;
-            _ = try gs_copy.tryPublishSrc(d, pfd);
+            _ = try gs_copy.tryPublishSrc(d, pfd, "pkg");
         }
     }.body, .{ &gs, &dig, pdir.fd });
     try std.testing.expect(runs >= 1);
@@ -2076,7 +2114,7 @@ test "error-path: GlobalStore.tryPublishBuilt" {
         fn body(alloc: Allocator, store_ptr: *const GlobalStore, bkey: *const [64]u8, prep: *const [64]u8, pfd: fsopen.Fd) !void {
             var gs_copy = store_ptr.*;
             gs_copy.allocator = alloc;
-            _ = try gs_copy.tryPublishBuilt(bkey, prep, pfd);
+            _ = try gs_copy.tryPublishBuilt(bkey, prep, pfd, "pkg");
         }
     }.body, .{ &gs, &bk, &pr, pdir.fd });
     try std.testing.expect(runs >= 1);
@@ -2126,7 +2164,7 @@ test "error-path: GlobalStore.tryPublishCommon" {
         fn body(alloc: Allocator, store_ptr: *const GlobalStore, d: *const [64]u8, pfd: fsopen.Fd) !void {
             var gs_copy = store_ptr.*;
             gs_copy.allocator = alloc;
-            _ = try gs_copy.tryPublishCommon(gs_copy.src_dir.?.fd, "src", .src, d, d, pfd);
+            _ = try gs_copy.tryPublishCommon(.src, d, d, pfd, "pkg");
         }
     }.body, .{ &gs, &dig, pdir.fd });
     try std.testing.expect(runs >= 1);

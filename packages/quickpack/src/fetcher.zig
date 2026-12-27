@@ -3883,7 +3883,7 @@ pub fn installDepWithOptions(
                 // Under D3, `store/src/<prepared>` always holds the platform-independent source
                 // tree (`H_src`), so when a `github:` release may satisfy this machine with a
                 // ready-built archive (online, not forced to source, not locked `.source`, and
-                // `QPK_GITHUB_API_URL != "off"`), bypass `tryCloneSrc` and select from `release.json`.
+                // `QPK_GITHUB_API_URL != "off"`), bypass `store/src` and select from `release.json`.
                 const api_enabled = if (options.github_api_url) |u| !std.mem.eql(u8, u, "off") else true;
                 const may_use_prebuilt = !options.offline and
                     !force_source and
@@ -3914,9 +3914,11 @@ pub fn installDepWithOptions(
                     dst_dir.close();
                     switch (lookup) {
                         .hit => |h| {
+                            // The store entry was good; this checks the copy in the project.
                             const cloned_digest = try sha256Path(allocator, install_rel);
                             if (!std.mem.eql(u8, &cloned_digest, &locked_prep)) {
-                                return FetchError.StoreCorrupted;
+                                std.debug.print("qpk: the copy of '{s}' from the shared store differs from the stored files\n", .{options.store_name orelse dep.name});
+                                return FetchError.IoFailed;
                             }
                             cloned_from_src_store = true;
                             cloned_prepared_tree = options.offline;
@@ -4768,12 +4770,7 @@ pub fn installDepWithOptions(
                 .miss => {
                     var prep_dir = store.Dir.openPath(allocator, install_rel) catch |err| return hashMapErr(err);
                     defer prep_dir.close();
-                    const pub_out = gs.tryPublishSrc(&prepared, prep_dir.fd) catch |err| {
-                        if (err == error.StoreCorrupted) {
-                            std.debug.print("qpk: shared store entry src/{s} is corrupted; run `qpk store gc`\n", .{&prepared});
-                        }
-                        return mapGlobalStoreErr(err);
-                    };
+                    const pub_out = gs.tryPublishSrc(&prepared, prep_dir.fd, options.store_name orelse dep.name) catch |err| return mapGlobalStoreErr(err);
                     switch (pub_out) {
                         .published => {},
                         .blocked => |sb| {
@@ -5060,12 +5057,7 @@ pub fn installDepWithOptions(
                 if (!options.rebuild) {
                     var built_dir = store.Dir.openPath(allocator, install_rel) catch |err| return hashMapErr(err);
                     defer built_dir.close();
-                    const pub_out = gs.tryPublishBuilt(&bkey, &prepared, built_dir.fd) catch |err| {
-                        if (err == error.StoreCorrupted) {
-                            std.debug.print("qpk: shared store entry built/{s} is corrupted; run `qpk store gc`\n", .{&bkey});
-                        }
-                        return mapGlobalStoreErr(err);
-                    };
+                    const pub_out = gs.tryPublishBuilt(&bkey, &prepared, built_dir.fd, slot_name) catch |err| return mapGlobalStoreErr(err);
                     const winner_digest: [64]u8 = switch (pub_out) {
                         .published => |d| d,
                         .blocked => |sb| blk_pb: {
@@ -5084,7 +5076,7 @@ pub fn installDepWithOptions(
                         var keep_wtmp = false;
                         defer if (!keep_wtmp) fsopen.deleteRelTreeBestEffort(allocator, wtmp);
                         var wtmp_dir = store.Dir.openPath(allocator, wtmp) catch |err| return hashMapErr(err);
-                        const wlookup = gs.tryCloneBuilt(&bkey, &prepared, wtmp_dir.fd) catch |err| {
+                        const wlookup = gs.cloneOrDropDamaged(.built, &bkey, &prepared, wtmp_dir.fd, slot_name, options.offline) catch |err| {
                             wtmp_dir.close();
                             return mapGlobalStoreErr(err);
                         };
@@ -5096,8 +5088,10 @@ pub fn installDepWithOptions(
                                 if (options.clone_mode_reported) |slot| {
                                     if (slot.* == null) slot.* = wh.clone_mode;
                                 }
+                                break :blk_pub wh.tree_sha256;
                             },
-                            .miss => return FetchError.StoreCorrupted,
+                            // The winning entry is gone or was damaged: this project keeps its own build.
+                            .miss => break :blk_pub local_digest,
                         }
                     }
                     break :blk_pub winner_digest;

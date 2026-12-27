@@ -21,7 +21,8 @@ Verifies:
      `$QUICKPACK_HOME/global/.quickpack/...` (never `$QUICKPACK_HOME/store/...`).
   8. Store tamper detection (#1877): a damaged `store/built/` or `store/src/` entry is never used.
      `qpk install` names the package, gets or builds it again and replaces the entry; with
-     `--offline` it fails with `StoreCorrupted`, names the package and changes nothing.
+     `--offline` it fails with `StoreCorrupted`, names the package and changes nothing. Two
+     installs that find the same damaged entry at once both succeed.
   9. `qpk store path` and `qpk store gc [--dry-run] [--all]` sweep orphan `.staging/` dirs,
      retain entries referenced by CWD + `$QUICKPACK_HOME/global/`, and remove everything on `--all`.
  10. Lockfile v4 -> v5 policy matrix:
@@ -411,6 +412,27 @@ def main() -> int:
         damage(demobuild_src, "src.txt")
         run_qpk(qpk, ["install", "--rebuild", "--endpoint", "cpu"], p_on, env)
         assert (demobuild_src / "tree" / "src.txt").read_text() == "source-v1\n"
+
+        # Two projects install the same damaged package at once: both succeed, and the entry is good after.
+        pair = [locked_project(f"proj-dmg-pair-{i}") for i in range(2)]
+        checker = locked_project("proj-dmg-pair-check")
+
+        def install_at(barrier: threading.Barrier, proj: Path) -> subprocess.CompletedProcess[str]:
+            barrier.wait()
+            return run_qpk(qpk, ["install", "--endpoint", "cpu"], proj, env)
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as ex:
+            for _ in range(12):
+                for entry, rel in ((demobuild_built, "out/artifact.txt"), (demobuild_src, "src.txt")):
+                    for proj in (*pair, checker):
+                        run_qpk(qpk, ["clean"], proj, env)
+                    damage(entry, rel)
+                    barrier = threading.Barrier(2)
+                    for f in [ex.submit(install_at, barrier, p) for p in pair]:
+                        f.result()
+                    run_qpk(qpk, ["install", "--offline", "--endpoint", "cpu"], checker, env)
+        for proj in pair:
+            run_qpk(qpk, ["verify", "--endpoint", "cpu"], proj, env)
 
         # `qpk store gc` removes a damaged entry too.
         proj_c = locked_project("proj-c")
