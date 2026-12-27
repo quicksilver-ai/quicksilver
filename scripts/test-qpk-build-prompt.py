@@ -586,6 +586,10 @@ def main():
                 os.setpgid(0, 0)
                 os.tcsetpgrp(0, os.getpid())
                 signal.signal(signal.SIGTTOU, signal.SIG_DFL)
+                # An interactive shell starts a foreground job with SIGINT at its default. This test can run
+                # as a background job of a non-interactive bash (test-qpk-projects.sh), which ignores SIGINT,
+                # and an ignored SIGINT stays ignored across exec, so qpk would never see the Ctrl-C.
+                signal.signal(signal.SIGINT, signal.SIG_DFL)
                 os.execve(
                     qpk,
                     [qpk, "install", "--endpoint", "cpu", "--device", "apple-m4"],
