@@ -179,7 +179,7 @@ bin:
 - A command name has 1 to 128 characters from `A-Z`, `a-z`, `0-9`, `.`, `_` and `-`. It must not be `.`, start with `-`, contain `..`, or be a Git metadata name such as `.git` or `git~1` (`isSafeName` in `packages/quickpack/src/manifest.zig`).
 - A path must not be empty, start with `/` or `-`, or contain `\`, control characters, or empty, `.` or `..` parts (`isSafeRelPath`).
 - qpk refuses a bad name or path, or a repeated name, with `InvalidManifest` when it reads the manifest.
-- Do not name a command `env` or `env.fish`. qpk accepts these names in the manifest, but it writes its own `PATH` files with these names into the same folder.
+- qpk reserves `qpk-env`, `qpk-env.fish`, `env`, and `env.fish` and refuses them as `bin:` command names (`InvalidManifest` / `InvalidBinEntry`).
 - The target must exist after the build, be a regular file and be executable. Otherwise the install stops with `BinTargetNotFound`, `BinTargetNotRegular` or `BinTargetNotExecutable` (`packages/quickpack/src/bin_links.zig`). qpk checks this before it replaces the live install, so a failed check changes nothing. `qpk add` does not check, so the next `qpk install` reports the problem.
 
 qpk reconciles commands only for a [user install](QUICKPACK-DESIGN.md#when-qpk-installs-for-your-user), across every mutating command (`qpk install`, `qpk add -g`, `qpk update -g`, `qpk rollback -g`, `qpk remove`, `qpk uninstall`, `qpk clean -g`). It links only direct dependencies of the user-global manifest, never transitive dependencies. A project install, project `qpk add`, `qpk add --no-install`, `qpk lock`, `qpk approve`, `--no-build`, and `--weight` do not add new command links. qpk ignores the `bin:` map of the root project. For the example above, the user gets the symlink `~/.local/bin/mytool`, which points to `zig-out/bin/mytool` in the installed copy of the package under `$QUICKPACK_HOME/global/.quickpack/`. Across installs, the first package that links a name keeps it. Within one install, a repeated name stops the install. [Package commands](QUICKPACK-DESIGN.md#package-commands-bin) describes the name clashes that qpk refuses, and [PATH and shell start files](QUICKPACK-DESIGN.md#path-and-shell-start-files) the start files that it can edit.
@@ -369,7 +369,7 @@ qpk config set publish.sign true
 
 `qpk` signs only when `publish.sign` is `true`. A release key alone does not sign.
 
-These commands write your global config, `~/.config/qpk/config.yaml`. If `XDG_CONFIG_HOME` is an absolute path, the file is `$XDG_CONFIG_HOME/qpk/config.yaml`. To set a value for one Git repository only, add `--local`. `qpk` then writes `qpk-config.yaml` inside the `.git` folder of the repository, so Git never commits it. A local value replaces the global value. `qpk config list` shows each value and its source, for example `publish.sign=true (local)` or `(global)`.
+These commands write your global config, `~/.config/qpk/config.yaml`. If `XDG_CONFIG_HOME` is an absolute path, the file is `$XDG_CONFIG_HOME/qpk/config.yaml`. To set a value for one Git repository only, add `--local`. `qpk` then writes `qpk-config.yaml` inside the `.git` folder of the repository, so Git never commits it. All worktrees of one clone share this file. A local value replaces the global value. `qpk config list` shows each value and its source, for example `publish.sign=true (local)` or `(global)`.
 
 #### Give users your fingerprint
 
@@ -447,7 +447,7 @@ When you sign with a new key, users who trust only your old key cannot install t
 1. Make the new key, and keep a backup of its private key.
 2. Publish the new fingerprint and the full `.pub` line on your other channel.
 3. Ask users to add the new key with `qpk trust add` and to keep the old key. With the old key, they can still install your older releases.
-4. Tell CI users that `--trust-publisher` accepts only one exact fingerprint. They change its value in the same commit that moves their lock to a version signed with the new key. Or they use `qpk trust add` for both keys during the change.
+4. Tell CI users to pass `--trust-publisher` twice during the change, once with the old and once with the new fingerprint. Or they use `qpk trust add` for both keys.
 5. Wait until your users have added the new key.
 6. Set `publish.signing_key` to the new key. In Case B, run `ssh-add` for the new key first.
 7. If the release key is also your Git signing key, change `user.signingkey`. Add the new `.pub` file on GitHub as a Signing Key.

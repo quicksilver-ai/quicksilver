@@ -6,7 +6,7 @@ This guide covers repository layout, build/test gates, canonical Quickpack (`qpk
 
 | Path | Role |
 | --- | --- |
-| `src/` | Core Quicksilver runtime (`quicksilver` module, `src/ops.zig`, core C ABI `src/c_abi.zig`) |
+| `src/` | Core Quicksilver runtime (`quicksilver` module, core C ABI `src/c_abi.zig`) |
 | `packages/quickmlx/` | MLX-compatible layer (`quickmlx` module) and the root of `libquicksilver` (`src/c_abi.zig`) |
 | `include/` | Public versioned C ABI headers (`quicksilver.h`, `quicksilver_backend.h`, `quicksilver_ext.h`) |
 | `packages/backends/` | Modular GPU backend plugins (`quickmetal`, `quickcuda`, `quickhip`, `quickrdna4`), each with its own `quickpack.yaml` |
@@ -16,7 +16,7 @@ This guide covers repository layout, build/test gates, canonical Quickpack (`qpk
 | `packages/quickengine/` | Standalone copy-out `qs_engine_plugin_init_v2` / `QsModelVtable` v3 C ABI (`include/quickengine.h`) |
 | `packages/quickbatch/`, `quickdraft/`, `quickquant/`, `quickstream/`, `quicktok/` | Companion inference packages (headers under `packages/<name>/include/` where C ABI is exported) |
 | `packages/fsopen/`, `qsgate/`, `qsyaml/`, `qsenv/`, `quickterm/` | Internal infrastructure packages (safe file I/O, OOM fault injection, strict YAML, env allowlist, TTY helpers) |
-| `packages/groups/` | Composable GPU kernel groups (`quickgroup-*`) |
+| `packages/groups/` | Composable GPU kernel groups (`quickgroup-*`) and the operations that dispatch them (`ops/src/ops.zig`, `llm/src/llm.zig`) |
 | `recipes/` | Schema-2 serving recipes (`recipes/<backend>/<device>.yaml`) |
 | `adapters/` | External upstream repository adapter overlays (`qpk adapt`) |
 | `docs/` | Architecture, Quickpack design/authoring/support, backend epics, and environment reference |
@@ -62,7 +62,7 @@ Minimum rules for every Quicksilver package:
    - Model engines export `symbol: qs_engine_plugin_init_v2` (see `packages/quickengine/include/quickengine.h`).
    - GPU backend plugins export `symbol: qs_backend_plugin_init_v3` (see `include/quicksilver_backend.h`, `QS_BACKEND_ABI_VERSION == 8`).
 3. **Optional model weights** (`weights:` section): mark large packs `optional: true`, include `size:` (bytes or human string) and per-file SHA-256 `files:` pins, and set `endpoints:` if a pack is backend-specific. Users install/uninstall on demand via `qpk install --weight <name>` / `qpk uninstall --weight <name>`, or accept the interactive `qsrv` prompt.
-4. **Commands** (`bin:` map, optional): give each command name a path relative to the package, to an executable regular file. A user install (`qpk install` outside a project, or with `-g`) links these commands into `~/.local/bin` (or `$QPK_INSTALL_DIR`). `qpk add` does not. Do not name a command `env` or `env.fish` ([Commands (`bin:`)](docs/QUICKPACK-AUTHORING.md#commands-bin)).
+4. **Commands** (`bin:` map, optional): give each command name a path relative to the package, to an executable regular file. A user install (`qpk install` outside a project, or with `-g`) links these commands into `~/.local/bin` (or `$QPK_INSTALL_DIR`). `qpk add` does not. Do not name a command `qpk-env`, `qpk-env.fish`, `env` or `env.fish`; qpk refuses these names ([Commands (`bin:`)](docs/QUICKPACK-AUTHORING.md#commands-bin)).
 5. **Serving recipes** (`recipes/<backend>/<device>.yaml`): use `recipe.schema: 2`, keep device/weight selection in recipes (`serve.weight`, `serve.engine_options`) rather than hard-coding device defaults in the engine. Verify with `qsrv recipe show --json`.
 6. **Pre-release validation**:
    ```sh

@@ -63,7 +63,7 @@ class GpuNaxTriggerTests(unittest.TestCase):
     def test_gpu_relevant_and_unnamed_paths_queue_lane_b(self) -> None:
         must_queue = [
             "src/metal/qs_ops.metal",
-            "src/ops.zig",
+            "packages/groups/ops/src/ops.zig",
             "src/types.zig",
             "src/backend/registry.zig",
             "src/c/qs_metal.h",

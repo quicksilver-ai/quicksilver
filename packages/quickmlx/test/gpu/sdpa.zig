@@ -5,6 +5,7 @@
 const std = @import("std");
 const qs = @import("quicksilver");
 const quickmlx = @import("quickmlx");
+const ops_host = @import("quickgroup_ops_host");
 const test_operands = @import("qs_test_support").test_operands;
 const common = @import("qs_test_support").gpu_common;
 const checkOptionalNaxSection = common.checkOptionalNaxSection;
@@ -1268,10 +1269,10 @@ fn expectSdpaOwnerMatchesMlx(
     SK: i32,
     D: i32,
     causal_modes: []const bool,
-    expected_tag: std.meta.Tag(qs.mlx_sdpa_stock.StockSdpaPlan),
+    expected_tag: std.meta.Tag(ops_host.mlx_sdpa_stock.StockSdpaPlan),
 ) !void {
     const m = quickmlx.mlx;
-    const stock = qs.mlx_sdpa_stock;
+    const stock = ops_host.mlx_sdpa_stock;
     const b: u32 = @intCast(B);
     const hq: u32 = @intCast(HQ);
     const hkv: u32 = @intCast(HKV);
@@ -1331,7 +1332,7 @@ test "gpu: #562 #1302 mlx_sdpa_stock covers every fused branch and non-NAX routi
     defer ctx.deinit();
     const s = quickmlx.mlx.mlx_default_gpu_stream_new();
     defer _ = quickmlx.mlx.mlx_stream_free(s);
-    const stock = qs.mlx_sdpa_stock;
+    const stock = ops_host.mlx_sdpa_stock;
     const both = [_]bool{ false, true };
     const causal_only = [_]bool{true};
 
@@ -1578,7 +1579,7 @@ test "gpu: #1345 vendored steel_attention_nax bf16 d64, d128, and d256 aligned a
     for (shapes) |sh| {
         var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = sh.seed });
         defer case.deinit();
-        const C = qs.mlx_nax_sdpa.full_sdpa_nax_right_aligned_contract;
+        const C = ops_host.mlx_nax_sdpa.full_sdpa_nax_right_aligned_contract;
         const LS = test_operands.LayoutSpec;
         const q = try case.input("q", .bfloat16, &.{ sh.b, sh.hq, sh.sq, sh.d }, .{ .layout = LS.fromContract(C, .q, .metal_nax) });
         const k = try case.input("k", .bfloat16, &.{ sh.b, sh.hkv, sh.sk, sh.d }, .{ .layout = LS.fromContract(C, .k, .metal_nax) });
@@ -1590,7 +1591,7 @@ test "gpu: #1345 vendored steel_attention_nax bf16 d64, d128, and d256 aligned a
         for ([_]*test_operands.Operand{ o1, o2 }) |out_op| {
             var cb = try ctx.beginCommandBuffer(true);
             var enc = try cb.beginCompute();
-            const stock = qs.mlx_sdpa_stock;
+            const stock = ops_host.mlx_sdpa_stock;
             const sh_s: stock.StockSdpaShape = .{
                 .B = @intCast(sh.b),
                 .H = @intCast(sh.hq),
@@ -1695,8 +1696,8 @@ test "gpu: #1358 masked BF16 NAX SDPA (D=256 bool/bf16 + D=128/96/64) bit-exact 
         const hq: u32 = c.hkv * 2;
         const is_causal = (c.mask_kind == .causal);
         const has_mask = (c.mask_kind != .none and c.mask_kind != .causal);
-        const p1358 = qs.mlx_sdpa_stock.plan(ctx.dev.info, .{ .B = 1, .H = hq, .kvH = c.hkv, .qL = c.sq, .kL = c.sk, .D = c.d, .V_D = c.d, .dtype = .bfloat16 }, .{ .is_causal = is_causal, .has_arr_mask = has_mask });
-        try std.testing.expectEqual(std.meta.Tag(qs.mlx_sdpa_stock.StockSdpaPlan).full_nax, std.meta.activeTag(p1358));
+        const p1358 = ops_host.mlx_sdpa_stock.plan(ctx.dev.info, .{ .B = 1, .H = hq, .kvH = c.hkv, .qL = c.sq, .kL = c.sk, .D = c.d, .V_D = c.d, .dtype = .bfloat16 }, .{ .is_causal = is_causal, .has_arr_mask = has_mask });
+        try std.testing.expectEqual(std.meta.Tag(ops_host.mlx_sdpa_stock.StockSdpaPlan).full_nax, std.meta.activeTag(p1358));
 
         var case = try test_operands.Case.init(&ctx, alloc, .{ .seed = 0x1358_0001 + @as(u64, @intCast(ci)) });
         defer case.deinit();
@@ -2264,9 +2265,9 @@ test "gpu: #1395 NAX D=512 steel_attention_dsplit bit-exact vs Stock MLX 0.33.0"
     const sq: u32 = 1024;
     const sk: u32 = 1024;
     const d: u32 = 512;
-    const sh512: qs.mlx_sdpa_stock.StockSdpaShape = .{ .B = 1, .H = hq, .kvH = hkv, .qL = sq, .kL = sk, .D = d, .V_D = d, .dtype = .bfloat16 };
-    try std.testing.expectEqual(std.meta.Tag(qs.mlx_sdpa_stock.StockSdpaPlan).full_nax, std.meta.activeTag(qs.mlx_sdpa_stock.plan(ctx.dev.info, sh512, .{ .is_causal = true })));
-    try std.testing.expectEqual(std.meta.Tag(qs.mlx_sdpa_stock.StockSdpaPlan).full_nax, std.meta.activeTag(qs.mlx_sdpa_stock.plan(ctx.dev.info, sh512, .{ .has_arr_mask = true })));
+    const sh512: ops_host.mlx_sdpa_stock.StockSdpaShape = .{ .B = 1, .H = hq, .kvH = hkv, .qL = sq, .kL = sk, .D = d, .V_D = d, .dtype = .bfloat16 };
+    try std.testing.expectEqual(std.meta.Tag(ops_host.mlx_sdpa_stock.StockSdpaPlan).full_nax, std.meta.activeTag(ops_host.mlx_sdpa_stock.plan(ctx.dev.info, sh512, .{ .is_causal = true })));
+    try std.testing.expectEqual(std.meta.Tag(ops_host.mlx_sdpa_stock.StockSdpaPlan).full_nax, std.meta.activeTag(ops_host.mlx_sdpa_stock.plan(ctx.dev.info, sh512, .{ .has_arr_mask = true })));
 
     const q_n: usize = @as(usize, hq) * sq * d;
     const k_n: usize = @as(usize, hkv) * sk * d;
@@ -2598,8 +2599,8 @@ test "gpu: #1345 gpt-oss 20B D=64 64x8 prefill sinks/window + L1 masked NAX SDPA
         const has_mask = (c.mode == .bool2d_sinks or c.mode == .bf16_4d_nomask_sinks or c.mode == .bool_4d_nomask_sinks);
         const has_sinks = (c.mode != .bf16_4d_nomask_sinks and c.mode != .bool_4d_nomask_sinks);
         try std.testing.expectEqual(
-            std.meta.Tag(qs.mlx_sdpa_stock.StockSdpaPlan).full_nax,
-            std.meta.activeTag(qs.mlx_sdpa_stock.plan(
+            std.meta.Tag(ops_host.mlx_sdpa_stock.StockSdpaPlan).full_nax,
+            std.meta.activeTag(ops_host.mlx_sdpa_stock.plan(
                 ctx.dev.info,
                 .{ .B = 1, .H = c.hq, .kvH = c.hkv, .qL = c.sq, .kL = c.sk, .D = c.d, .V_D = c.d, .dtype = .bfloat16 },
                 .{ .is_causal = is_causal, .has_arr_mask = has_mask, .has_sinks = has_sinks, .window_size = c.window_size },
@@ -2899,7 +2900,7 @@ test "gpu: #1260 non-NAX bf16 full_steel (all head dims + bool/bf16 masks) and s
     defer ctx.deinit();
 
     const LS = test_operands.LayoutSpec;
-    const stock = qs.mlx_sdpa_stock;
+    const stock = ops_host.mlx_sdpa_stock;
     const C_full = stock.sdpa_stock_full_contract;
     const C_split = stock.sdpa_stock_split_contract;
 

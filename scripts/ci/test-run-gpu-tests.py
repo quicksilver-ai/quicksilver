@@ -675,17 +675,17 @@ class RunGpuTestsUnit(unittest.TestCase):
         mock = write_mock_binary(
             self.td,
             "mock-hd",
-            ["src.gpu_tests.sdpa.test.a", "src.gpu_tests.sdpa.test.hd_skip", "src.gpu_tests.sdpa.test.allow_skip"],
+            ["packages.groups.ops.test.gpu.sdpa.test.a", "packages.groups.ops.test.gpu.sdpa.test.hd_skip", "packages.groups.ops.test.gpu.sdpa.test.allow_skip"],
             [(0, 0, 0), (2, 0, 0), (2, 0, 0)],
         )
         allow = self.td / "allow.txt"
-        allow.write_text("src.gpu_tests.sdpa.test.allow_skip\n", encoding="utf-8")
+        allow.write_text("packages.groups.ops.test.gpu.sdpa.test.allow_skip\n", encoding="utf-8")
         tsv = self.td / "hd.tsv"
         tsv.write_text(
             "# comment\n"
             "kind\tid\tdevice\tremover\n"
             "parity\tmlx_log2\tApple Paravirtual device\t#919\n"
-            "gpu_test\tsrc.gpu_tests.sdpa.test.hd_skip\tM5\t#667\n",
+            "gpu_test\tpackages.groups.ops.test.gpu.sdpa.test.hd_skip\tM5\t#667\n",
             encoding="utf-8",
         )
         res = self._run("--binary", str(mock), "--allowlist", str(allow), "--host-dependent-tsv", str(tsv))
@@ -703,7 +703,7 @@ class RunGpuTestsUnit(unittest.TestCase):
 
         # Overlap between --allowlist and --host-dependent-tsv must fail closed (rc 2).
         allow_dup = self.td / "allow-dup.txt"
-        allow_dup.write_text("src.gpu_tests.sdpa.test.hd_skip\n", encoding="utf-8")
+        allow_dup.write_text("packages.groups.ops.test.gpu.sdpa.test.hd_skip\n", encoding="utf-8")
         res_ov = self._run("--binary", str(mock), "--allowlist", str(allow_dup), "--host-dependent-tsv", str(tsv))
         self.assertEqual(res_ov.returncode, 2)
         self.assertIn("duplicate skip entries", res_ov.stderr)
@@ -716,7 +716,7 @@ class RunGpuTestsUnit(unittest.TestCase):
         bad_hdr.write_text("id\tdevice\tremover\n", encoding="utf-8")
         self.assertEqual(self._run("--binary", str(mock), "--allowlist", str(allow), "--host-dependent-tsv", str(bad_hdr)).returncode, 2)
         bad_kind = self.td / "bad-kind.tsv"
-        bad_kind.write_text("kind\tid\tdevice\tremover\nweird\tsrc.gpu_tests.sdpa.test.hd_skip\tM5\t#667\n", encoding="utf-8")
+        bad_kind.write_text("kind\tid\tdevice\tremover\nweird\tpackages.groups.ops.test.gpu.sdpa.test.hd_skip\tM5\t#667\n", encoding="utf-8")
         self.assertEqual(self._run("--binary", str(mock), "--allowlist", str(allow), "--host-dependent-tsv", str(bad_kind)).returncode, 2)
 
     def test_parity_py_has_the_same_gpu_test_name_pattern(self) -> None:

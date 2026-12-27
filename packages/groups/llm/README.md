@@ -40,4 +40,4 @@ On CUDA and AMD, the operations of this group return `UnsupportedOperation`.
 
 Run `zig build quickgroup-llm-test -Dprecompile-metal=false` in the repository root. It needs no GPU. `zig build gpu-test -Dprecompile-metal=false` runs the kernels and compares them with a CPU version.
 
-The kernels need [common](../common/README.md). The host code also needs the kernel group [elem](../elem/README.md), the Quicksilver runtime and [quickcache](../../quickcache/README.md). [quickllm](../../quickllm/README.md) uses this group.
+The kernels need [common](../common/README.md). The host code also needs the kernel groups [elem](../elem/README.md) and [ops](../ops/README.md), the Quicksilver runtime and [quickcache](../../quickcache/README.md). [quickllm](../../quickllm/README.md) uses this group.

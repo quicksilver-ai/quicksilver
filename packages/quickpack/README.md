@@ -210,7 +210,7 @@ The checks need `ssh-keygen` from OpenSSH 8.2 or later. `qpk` builds from source
 - The release of an unknown publisher has no signature, or a signature that does not match `release.pub`.
 - `ssh-keygen` is missing, and the publisher is unknown.
 
-For a trusted publisher, `qpk` checks the signature when it downloads a release, before it uses any archive. This includes the source archive, also with `--from-source`. `qpk install --frozen` downloads and checks every locked release again. A plain `qpk install` does not check packages that are already on your computer, and `--offline` checks nothing.
+For a trusted publisher, `qpk` checks the signature when it downloads a release, before it uses any archive. This includes the source archive, also with `--from-source`. This check needs a release: for a version with no release, or a release without `release.json` or `SHA256SUMS`, `qpk` still clones the git repository and checks no signature. `qpk install --frozen` downloads and checks every locked release again. A plain `qpk install` does not check packages that are already on your computer, and `--offline` checks nothing.
 
 #### When a signature check fails
 
@@ -241,7 +241,7 @@ Ask the publisher through its own channel whether it changed its key. Then do on
   1. Run `qpk trust remove <publisher> --fingerprint SHA256:<old>`. Check that it prints `removed 1 key(s) for <publisher>`, and that `qpk trust list` no longer shows the old fingerprint.
   2. Change every `--trust-publisher <publisher>=SHA256:<old>` to the new fingerprint. Delete every CI `qpk trust add` line for the old key. Never add both keys.
   3. Add the new key with `qpk trust add`.
-  4. Run `qpk install --frozen`. It checks every locked release again. A release signed with the old key now stops, also with `--from-source`.
+  4. Run `qpk install --frozen`. It checks every locked release again. A release signed with the old key now stops. `qpk lock --from-source` stops on it too.
   5. Move to a version that the publisher signed with the new key: run `qpk update <name>` or change the version in `quickpack.yaml`. Then run `qpk install` and commit the new lock.
 
 Do not run the commands in the error message as written. `qpk trust remove <publisher>` without `--fingerprint` removes every key of the publisher.
@@ -272,7 +272,7 @@ qpk: installed hello-tool -> .quickpack/libs/hello-tool (sha256=d8176f1c671673a1
 qpk: linked command 'hello-tool' -> ~/.local/bin/hello-tool
 qpk: updated shell profile: ~/.zshenv
 To use installed commands in this shell, run:
-  . "$HOME/.local/bin/env"
+  . "$HOME/.local/bin/qpk-env"
 qpk: no project here: installed for your user
 qpk: done (1 package(s) installed, wrote quickpack.lock)
 

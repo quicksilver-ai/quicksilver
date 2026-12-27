@@ -82,6 +82,7 @@ pub const rows = [_]Row{
             "packages/quickweights/src/weights.zig",
             "src/root.zig",
             "src/ext/",
+            "packages/groups/llm/src/",
             "src/pool.zig",
             "src/arena.zig",
             "packages/quickmlx/src/",

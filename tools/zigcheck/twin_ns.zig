@@ -348,7 +348,7 @@ test "error-path: State.init, collectTwinsFromTree, ScanCtx.recordUse, ScanCtx.e
                 .include_tests = false,
                 .rule = .{ .require_twin_namespace = .{
                     .twin_namespace = "mlx_abi",
-                    .modules = &.{.{ .path = "src/ops.zig", .receivers = &.{"ops"} }},
+                    .modules = &.{.{ .path = "packages/groups/ops/src/ops.zig", .receivers = &.{"ops"} }},
                 } },
             }};
             const ops_src: [:0]const u8 =
@@ -359,8 +359,8 @@ test "error-path: State.init, collectTwinsFromTree, ScanCtx.recordUse, ScanCtx.e
             ;
             const mlx_src: [:0]const u8 =
                 \\fn bad() void {
-                \\    ext.ops.sigmoid();
-                \\    @field(ext.ops, "sigmoid")();
+                \\    ops_host.ops.sigmoid();
+                \\    @field(ops_host.ops, "sigmoid")();
                 \\}
                 \\
             ;
@@ -371,7 +371,7 @@ test "error-path: State.init, collectTwinsFromTree, ScanCtx.recordUse, ScanCtx.e
 
             var st = try State.init(a, &rows);
             defer st.deinit(a);
-            try checkFile(a, a, "src/ops.zig", &ops_tree, &rows, &st);
+            try checkFile(a, a, "packages/groups/ops/src/ops.zig", &ops_tree, &rows, &st);
             try checkFile(a, a, "packages/quickmlx/src/mlx.zig", &mlx_tree, &rows, &st);
             var rep: root.Report = .{};
             defer rep.deinit(a);

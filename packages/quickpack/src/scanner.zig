@@ -929,7 +929,13 @@ fn classifyFilePrefix(
 ) ScanError!PrefixDecision {
     if (detectNativeBinaryMagic(first_slice)) |kind| {
         if (real_opt == null or !isTrustedNativeBinary(mode, trust, real_opt.?)) {
-            try report.addFinding(.high, path, 0, "unexpected-native-binary", kind);
+            const detail = try std.fmt.allocPrint(
+                report.allocator,
+                "{s} (no waiver exists; remove from package source or ship binaries in a signed ready-built release asset)",
+                .{kind},
+            );
+            defer report.allocator.free(detail);
+            try report.addFinding(.high, path, 0, "unexpected-native-binary", detail);
         }
         return .skip_binary;
     }
@@ -1668,6 +1674,8 @@ test "#362: detectNativeBinaryMagic and scanPath flag Unix ar static archives (.
     var saw_wasm = false;
     for (rep.findings.items) |f| {
         if (f.severity == .high and std.mem.eql(u8, f.rule, "unexpected-native-binary")) {
+            try std.testing.expect(std.mem.indexOf(u8, f.detail, "no waiver exists") != null);
+            try std.testing.expect(std.mem.indexOf(u8, f.detail, "signed ready-built release asset") != null);
             if (std.mem.endsWith(u8, f.path, "libnative.a")) saw_ar = true;
             if (std.mem.endsWith(u8, f.path, "mod.wasm")) saw_wasm = true;
         }

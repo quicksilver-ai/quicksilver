@@ -1,6 +1,6 @@
 # ops_matmul_core.qkh.hpp
 
-Single-owner composable KGDAG cores and slot hooks for deterministic BF16, affine Q4-G64, and affine Q2-G64 GEMM and GEMV kernels in `quickgroup-ops`. The runtime dispatches the 13 AOT-generated graphs (`qs_fus__ops_*`) from `src/ops.zig` on the `fast_lossless` native routes; the NAX variants live in the `nax` group.
+Single-owner composable KGDAG cores and slot hooks for deterministic BF16, affine Q4-G64, and affine Q2-G64 GEMM and GEMV kernels in `quickgroup-ops`. The runtime dispatches the 13 AOT-generated graphs (`qs_fus__ops_*`) from `packages/groups/ops/src/ops.zig` on the `fast_lossless` native routes; the NAX variants live in the `nax` group.
 
 ## Graph
 
@@ -36,7 +36,7 @@ flowchart LR
 | `ops_q4_g64_gemm*` | bf16 `[M, K]` | - | u32 `[N, K/8]`, bf16 `[N, K/64]` x2 | bf16 `[M, N]` |
 | `ops_q2_g64_gemm*` | bf16 `[M, K]` | - | u32 `[N, K/16]`, bf16 `[N, K/64]` x2 | bf16 `[M, N]` |
 
-Params: derived from `HostParamsType` (`m_dim`, `n_dim`, `k_dim`, 12 bytes, `OpsMatmulParams` in `packages/groups/ops/src/graphs.zig` / `src/ops.zig`), bound at buffer 3 for BF16 graphs and buffer 5 for quantized graphs. The 13 entry names (`qs_fus__ops_*`) are `MATMUL_ENTRIES` in `packages/groups/ops/root.zig`.
+Params: derived from `HostParamsType` (`m_dim`, `n_dim`, `k_dim`, 12 bytes, `OpsMatmulParams` in `packages/groups/ops/src/graphs.zig` / `packages/groups/ops/src/ops.zig`), bound at buffer 3 for BF16 graphs and buffer 5 for quantized graphs. The 13 entry names (`qs_fus__ops_*`) are `MATMUL_ENTRIES` in `packages/groups/ops/root.zig`.
 
 ## Parts that can be swapped
 
@@ -63,7 +63,7 @@ Params: derived from `HostParamsType` (`m_dim`, `n_dim`, `k_dim`, 12 bytes, `Ops
 | `ops_bf16_gemm_nn_tiled` | `OpsBf16TiledNnMatmulCore` (`GemvCore`) | `(ceil(M/32), ceil(N/32), 1)` | `(128, 1, 1)` | `smA`, `smB` `float[32][36]`, 9216 bytes |
 
 - Backends & AOT: emitted by `qs-fusion-gen --device-msl` into `fusion_metal_units.zig`, Metal 3.2 (`.gemv` / `OpsBf16TiledNnMatmulCore`), precompiled in both `.precise` (primary) and `.mlx_stock` (`rt_jit == 0`).
-- Zig dispatch: `dispatchBf16GemmNtDirect`, `dispatchBf16GemmNnDirect`, `dispatchQ4G64GemmDirect`, `dispatchQ2G64GemmDirect` in `src/ops.zig` via `groupOpsMatmulFastBundle` -> `metal_units.findFusion`.
+- Zig dispatch: `dispatchBf16GemmNtDirect`, `dispatchBf16GemmNnDirect`, `dispatchQ4G64GemmDirect`, `dispatchQ2G64GemmDirect` in `packages/groups/ops/src/ops.zig` via `groupOpsMatmulFastBundle` -> `metal_units.findFusion`.
 
 ## Exactness
 
@@ -72,10 +72,10 @@ Params: derived from `HostParamsType` (`m_dim`, `n_dim`, `k_dim`, 12 bytes, `Ops
 
 ## Tests
 
-- `src/gpu_tests/matmul.zig`: full BF16 NT/NN, BM=8, small-N, N=1, tiled NN, Q4-G64, and Q2-G64 parity & 0-ULP row-invariance suites.
+- `packages/groups/ops/test/gpu/matmul.zig`: full BF16 NT/NN, BM=8, small-N, N=1, tiled NN, Q4-G64, and Q2-G64 parity & 0-ULP row-invariance suites.
 - `src/gpu_tests/kernels.zig`: precompiled metallib verification across all generated fusion units and modes.
 - `packages/groups/ops/test/conformance_tests.zig`: single-owner KGDAG entry presence, and that no standalone matmul file is listed.
-- `src/ops.zig`: `ops: every dispatched kernel literal matches quickgroup-ops or quickgroup-nax entries`.
+- `packages/groups/ops/src/ops.zig`: `ops: every dispatched kernel literal matches quickgroup-ops or quickgroup-nax entries`.
 
 ## Limits
 

@@ -13,7 +13,7 @@ Start with the [roadmap](docs/EPIC.md). [docs/ARCHITECTURE.md](docs/ARCHITECTURE
 
 ## Core Runtime and MLX-Compatible ABI
 
-The `quicksilver` module (`src/root.zig`) and the `libquicksilver` library hold the runtime. [ARCHITECTURE.md](docs/ARCHITECTURE.md#1-runtime-layers-and-abstractions) describes its layers. The general operations are in `src/ops.zig`, and the fused LLM operations are in `packages/groups/llm/src/llm.zig`; the `pub fn` declarations in each file give the current set. The module [`quickmlx`](packages/quickmlx/README.md) and the `mlx_*` C exports give partial MLX compatibility ([MLX-compatible ABI](docs/ARCHITECTURE.md#2-mlx-compatible-abi)).
+The `quicksilver` module (`src/root.zig`) and the `libquicksilver` library hold the runtime. [ARCHITECTURE.md](docs/ARCHITECTURE.md#1-runtime-layers-and-abstractions) describes its layers. The general operations are in `packages/groups/ops/src/ops.zig`, and the fused LLM operations are in `packages/groups/llm/src/llm.zig`; the `pub fn` declarations in each file give the current set. The module [`quickmlx`](packages/quickmlx/README.md) and the `mlx_*` C exports give partial MLX compatibility ([MLX-compatible ABI](docs/ARCHITECTURE.md#2-mlx-compatible-abi)).
 
 ## MemPool Warmbuffer
 
@@ -50,20 +50,24 @@ zig build qsrv -Doptimize=ReleaseSafe -Dprecompile-metal=false
 export PATH="$PWD/zig-out/bin:$PATH"
 ```
 
-Then set up a project in a new folder outside the repository, because the repository root has its own `quickpack.yaml`. The example engine is [TurboNAX](https://github.com/davidtai/turbonax), pinned to one commit:
+Then set up a project in a new folder outside the repository, because the repository root has its own `quickpack.yaml`. The example adds the Metal backend and the kernel library [TurboNAX](https://github.com/davidtai/turbonax), pinned to one commit. The build of the Metal backend needs the exact Metal compiler that the repository names. Check it with `scripts/ci/fetch-pinned.sh --verify metal-toolchain` in the repository root, as the [QuickMetal README](packages/backends/quickmetal/README.md#install-with-qpk) shows.
+
+`backend:metal` uses the commit of the Git clone that you built `qpk` in. If you built `qpk` from a download without Git, it uses the branch `main`.
 
 ```sh
 quickdevice init                           # Probe this machine -> ~/.quickdevice/device.yaml (re-run with --force after OS/driver upgrades)
 mkdir ../my-llm-app && cd ../my-llm-app
 qpk init my-llm-app
-qpk add backend:metal                      # Stage quickmetal at the revision qpk was built from (no build)
+qpk add backend:metal                      # Stage quickmetal (no build yet)
 qpk add github:davidtai/turbonax@f509461016512ab5a7fcf97e78a4c15b1a700819
 qpk install                                # Prompts once per version on a TTY, saves a user-global permit, and runs builds (--no-build skips)
 # In headless CI (non-TTY), pre-approve each package first:
 # qpk approve quickmetal --endpoint metal && qpk approve turbonax --endpoint metal && qpk install --allow-builds
 qpk run info
-qsrv recipe show                           # Show the serving recipe selected for this host (e.g. metal/apple10)
+qsrv recipe show                           # Show each serving setting and where it comes from
 ```
+
+TurboNAX at this commit installs no engine library, so `qsrv` has no model to serve in this project. To serve a model, add an engine package and a weight pack, as the [quickserve README](packages/quickserve/README.md) shows.
 
 ## Build and Test
 

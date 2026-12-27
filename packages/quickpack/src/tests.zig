@@ -1180,6 +1180,51 @@ test "quickpack.monorepo: archive limits fail closed before staging and inner st
     try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(std.testing.io, "staging-parent/.staging", .{}));
 }
 
+test "quickpack.archive (#1881): one limit covers the names and the details of a listing" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer alloc.free(root);
+
+    // 600 empty files with names of 200 bytes: a small archive with a long listing.
+    try tmp.dir.createDirPath(io, "pkg");
+    var path_buf: [256]u8 = undefined;
+    for (0..600) |i| {
+        const rel = try std.fmt.bufPrint(&path_buf, "pkg/{d:0>200}", .{i});
+        try tmp.dir.writeFile(io, .{ .sub_path = rel, .data = "" });
+    }
+    const archive = try std.fmt.allocPrint(alloc, "{s}/pkg.tar.gz", .{root});
+    defer alloc.free(archive);
+    var tar_child = try std.process.spawn(io, .{
+        .argv = &.{ "tar", "-czf", archive, "-C", root, "pkg" },
+        .stdin = .ignore,
+        .stdout = .ignore,
+        .stderr = .ignore,
+    });
+    const tar_term = try tar_child.wait(io);
+    try std.testing.expect(switch (tar_term) {
+        .exited => |code| code == 0,
+        else => false,
+    });
+    try std.testing.expect((try tmp.dir.statFile(io, "pkg.tar.gz", .{})).size < 64 * 1024);
+
+    // The names need about 120 KiB and the details about 150 KiB. Each fits into 200 KiB
+    // alone, both together do not.
+    try fetcher.validateArchiveWithLimits(alloc, io, archive, false, .{});
+    try fetcher.validateArchiveWithLimits(alloc, io, archive, false, .{ .max_listing_bytes = 400 * 1024 });
+    try std.testing.expectError(
+        fetcher.FetchError.ArchiveTooLarge,
+        fetcher.validateArchiveWithLimits(alloc, io, archive, false, .{ .max_listing_bytes = 200 * 1024 }),
+    );
+    // The names alone are over the limit.
+    try std.testing.expectError(
+        fetcher.FetchError.ArchiveTooLarge,
+        fetcher.validateArchiveWithLimits(alloc, io, archive, false, .{ .max_listing_bytes = 50 * 1024 }),
+    );
+}
+
 test "quickpack.monorepo: default archive limits install repositories above 4096 entries" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});

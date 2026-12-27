@@ -58,7 +58,7 @@ Only `bind()` increments `pins` and only `complete(token, outcome)` decrements `
   - `open() !SeqHandle`
   - `recordRecurrentCheckpoint(handle, token_pos, state_handle) !void` (`.hybrid` only; refused with `InvalidConfig` on `.attention_only`)
   - `rewind(handle, target_len) !RewindResult` (delegates final restored position to `restore_point.restorePoint`, returning `{ new_len, rewound_tokens, freed_pages, recurrent_handle }`)
-  - `attachPrefixWithCheckpoint(handle, page_ids, request_tokens, checkpoint: ?RecurrentCheckpoint) !RestorePoint` and `attachPrefix(handle, page_ids, request_tokens) !u32` (verifies every token in each candidate page against ledger `committed_tokens` and delegates final restored position to `restore_point.restorePoint`; a `null` checkpoint on `.hybrid` attaches nothing and returns `0`).
+  - `attachPrefixWithCheckpoint(handle, page_ids, request_tokens, checkpoint: ?RecurrentCheckpoint) !RestorePoint` and `attachPrefix(handle, page_ids, request_tokens) !u32` (verifies every token in each candidate page against ledger `committed_tokens` and delegates final restored position to `restore_point.restorePoint`; a `null` checkpoint on `.hybrid` attaches nothing and returns `0`). `attachWholePrefix` has the parameters of `attachPrefixWithCheckpoint` and attaches all of `request_tokens`, or changes nothing and returns `TokenMismatch`.
   - `retainCommittedPages(handle, max_tokens, out_pages) !u32`, `retainRadixPage(page_id) !void`, `releaseRadixPage(page_id) !void`
   - `end(handle, keep_len, out_donated_pages) !EndResult` (`keep_len > 0` returns `ActiveLease` while leases are open and `InvalidState` if `.failed` or faulted).
 - Lease Execution:
@@ -140,5 +140,5 @@ Every row below rests on landed code: the `Ledger` and the lanes in [section 5](
 ## 8. Known Limits
 
 - An external C-ABI executor's own GPU command buffers are opaque to the host ledger; `qb_lease_bind` / `qb_lease_complete` are not built (no caller).
-- Caller-allocated K/V tensors passed to any public attention or KV-append op in `src/ops.zig` or `packages/groups/llm/src/llm.zig`, such as `ops.sdpa` or `ops.kvAppendBf16`, are outside ledger governance.
+- Caller-allocated K/V tensors passed to any public attention or KV-append op in `packages/groups/ops/src/ops.zig` or `packages/groups/llm/src/llm.zig`, such as `ops.sdpa` or `ops.kvAppendBf16`, are outside ledger governance.
 - Kernel out-of-bounds bugs within a shared buffer remain guarded by kernel bounds checks (`S10`).
