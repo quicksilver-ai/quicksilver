@@ -19,11 +19,30 @@ You usually need no backend package. The runtime already contains all four backe
 
 A backend package is the same code as a separate shared library, called a *plugin*. Use a plugin to give a program a newer or changed backend without building the program again. `qpk` projects use plugins, so that each project can choose its version.
 
-## Install with qpk
+## Install with `qpk`
 
-First install [`qpk`](../quickpack/README.md#install-with-qpk) with Homebrew (`brew install quicksilver-ai/tap/qpk`) or the installer script (`curl -fsSL https://raw.githubusercontent.com/quicksilver-ai/quicksilver/main/scripts/install-qpk.sh | sh`).
+### 1. Install `qpk`
 
-In a [`qpk` project](../quickpack/README.md#example), run `qpk add backend:metal`, then `qpk install`. The [quickmetal README](quickmetal/README.md#install-with-qpk) explains the steps. `qpk` also accepts `backend:cuda`, but not HIP or HSA.
+Install [`qpk`](../quickpack/README.md#install) with Homebrew or the signed installer script:
+
+```sh
+# Option A: Homebrew (macOS arm64 and Linux)
+brew install quicksilver-ai/tap/qpk
+
+# Option B: Signed installer script (verifies SHA256SUMS.sig against the pinned key)
+curl -fsSL https://raw.githubusercontent.com/quicksilver-ai/quicksilver/main/scripts/install-qpk.sh | sh
+```
+
+### 2. Add a backend to your `qpk` project
+
+In a [`qpk` project](../quickpack/README.md#example):
+
+```sh
+qpk add backend:metal
+qpk install
+```
+
+See the [quickmetal README](quickmetal/README.md#install-with-qpk) for macOS and Metal toolchain prerequisites. `qpk` also accepts `backend:cuda` on Linux NVIDIA hosts, but not HIP or HSA.
 
 ## Example
 

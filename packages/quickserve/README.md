@@ -16,31 +16,42 @@ Do not use it in these cases:
 
 `qsrv` has no TLS (encrypted connections). If clients connect over a network, put a proxy with TLS in front of it and set `--api-key`.
 
-## Install with qpk
+## Install
 
-First install [`qpk`](../quickpack/README.md#install-with-qpk) with Homebrew or the signed installer script:
+### 1. Install `qpk` (and `quickdevice`)
+
+Install [`qpk`](../quickpack/README.md#install) using Homebrew or the signed installer script:
 
 ```sh
-# Homebrew
+# Option A: Homebrew (macOS arm64 and Linux)
 brew install quicksilver-ai/tap/qpk
 
-# Installer script
+# Option B: Signed installer script (verifies SHA256SUMS.sig against the pinned key)
 curl -fsSL https://raw.githubusercontent.com/quicksilver-ai/quicksilver/main/scripts/install-qpk.sh | sh
 ```
 
-Then install `qsrv` with `qpk`:
+### 2. Install `qsrv`
 
 ```sh
 qpk install qsrv
 ```
 
-While source installs of `qsrv` are being finished ([#1784](https://github.com/quicksilver-ai/quicksilver/issues/1784)), [build `qsrv`](#build-it) from the repository if no ready-built release is available yet.
+Verify the install:
 
-To install an engine and weights for `qsrv` with `qpk`, see [With a real model](#with-a-real-model).
+```sh
+qsrv --help
+```
 
-## Build it
+> While source installs of `qsrv` are finishing ([#1784](https://github.com/quicksilver-ai/quicksilver/issues/1784)), [build `qsrv` from source](#build-from-source) below if no ready-built release is available yet.
 
-You need Zig 0.17.1. Run these commands in the repository root, in this order. The second one downloads the tokenizer code from GitHub. The last one lets your shell find `qsrv`.
+### 3. Serve a model
+
+- **Serve a real model (Qwen4):** Follow the [quicksilver-ai/qwen4 Quickstart](https://github.com/quicksilver-ai/qwen4#quickstart), or install an engine and weight pack in a `qpk` project folder and run `qsrv` in that folder — `qsrv` auto-discovers both.
+- **Try `qsrv` without a GPU:** Follow the self-contained [Example](#example) below.
+
+## Build from source
+
+You need Zig 0.17.1. Run these commands in the repository root, in order (the second downloads the tokenizer adapter from GitHub):
 
 ```sh
 zig build qpk -Doptimize=ReleaseSafe -Dprecompile-metal=false
@@ -176,7 +187,7 @@ A stream that has nothing to send for 15 seconds, for example during a long tool
 
 ## Test and dependents
 
-[Build it](#build-it) first. The tests need the downloaded tokenizer code, but no GPU.
+[Build from source](#build-from-source) first. The tests need the downloaded tokenizer code, but no GPU.
 
 ```sh
 zig build quickserve-test -Dprecompile-metal=false

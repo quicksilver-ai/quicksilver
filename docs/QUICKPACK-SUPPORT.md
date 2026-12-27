@@ -58,7 +58,7 @@ brew install quicksilver-ai/tap/qpk
 curl -fsSL https://raw.githubusercontent.com/quicksilver-ai/quicksilver/main/scripts/install-qpk.sh | sh
 ```
 
-Once `qpk` is installed, install `qsrv` with `qpk install qsrv` (see the [quickserve README](../packages/quickserve/README.md#install-with-qpk)).
+Once `qpk` is installed, install `qsrv` with `qpk install qsrv` (see the [quickserve README](../packages/quickserve/README.md#install)).
 
 ### Publisher key verification
 

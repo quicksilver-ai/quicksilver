@@ -10,33 +10,43 @@ Use it when a program must behave differently on different GPUs, for example on 
 
 `qpk` and `qsrv` already call it. You need the command only to see what they see, or to describe a computer that it does not detect correctly. quickdevice only reports and picks. It does not run anything on the GPU.
 
-## Install with qpk
+## Install
 
-To get the `quickdevice` command, install [`qpk`](../quickpack/README.md#install-with-qpk) with Homebrew or the signed installer script — both install `qpk` and `quickdevice` together:
+### Install the `quickdevice` CLI
+
+`quickdevice` ships alongside [`qpk`](../quickpack/README.md#install). Install both with Homebrew or the signed installer script:
 
 ```sh
-# Homebrew
+# Option A: Homebrew (macOS arm64 and Linux)
 brew install quicksilver-ai/tap/qpk
 
-# Installer script
+# Option B: Signed installer script (verifies SHA256SUMS.sig against the pinned key)
 curl -fsSL https://raw.githubusercontent.com/quicksilver-ai/quicksilver/main/scripts/install-qpk.sh | sh
 ```
 
-To use `quickdevice` as a Zig package or C library, run this in a [`qpk` project](../quickpack/README.md#example):
+Verify the install by probing your hardware:
+
+```sh
+quickdevice probe
+```
+
+> You can also build `quickdevice` from this repository with Zig 0.17.1 (see [Commands](#commands)). Standalone `qpk install quickdevice` is tracked in [#1784](https://github.com/quicksilver-ai/quicksilver/issues/1784).
+
+### Use as a Zig package or C library (via `qpk`)
+
+Run this inside a [`qpk` project](../quickpack/README.md#example):
 
 ```sh
 qpk add --kind lib github:quicksilver-ai/quicksilver//packages/quickdevice
 ```
 
-`qpk` also takes the packages that quickdevice needs, from the same commit, and keeps the folders of the repository. Use this path in your `build.zig.zon`:
+`qpk` also fetches quickdevice's dependencies from the same commit and preserves the repository layout. Point `build.zig.zon` at the installed folder:
 
 ```zig
 .quickdevice = .{ .path = ".quickpack/libs/quickdevice/packages/quickdevice" },
 ```
 
-The [package overview](../README.md#install-a-package-with-qpk) shows how to choose a version, and how to install on another computer.
-
-This gives you the Zig package and the C library. To get the command `quickdevice`, build it as [Commands](#commands) shows: `qpk install quickdevice` does not install the command today ([#1784](https://github.com/quicksilver-ai/quicksilver/issues/1784)).
+See the [package overview](../README.md#install-a-package-with-qpk) to pin a specific commit or replay the lock on another computer.
 
 ## Commands
 

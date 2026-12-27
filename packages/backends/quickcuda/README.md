@@ -6,11 +6,30 @@ quickcuda is the backend for NVIDIA GPUs, on 64-bit Linux. It can open the GPU, 
 
 Use it only to work on the backend itself. The project does not plan new work on CUDA at the moment ([scope](../../../docs/EPIC.md#scope)).
 
-## Install with qpk
+## Install with `qpk`
 
-First install [`qpk`](../../quickpack/README.md#install-with-qpk) with Homebrew (`brew install quicksilver-ai/tap/qpk`) or the installer script (`curl -fsSL https://raw.githubusercontent.com/quicksilver-ai/quicksilver/main/scripts/install-qpk.sh | sh`).
+### 1. Install `qpk`
 
-`qpk add backend:cuda` adds the package to a [`qpk`](../../quickpack/README.md) project. Without a version, it takes the newest one from the branch `main`. On a computer without an NVIDIA GPU, it stops with `NoUsableBackend`.
+Install [`qpk`](../../quickpack/README.md#install) with Homebrew or the signed installer script:
+
+```sh
+# Option A: Homebrew (macOS arm64 and Linux)
+brew install quicksilver-ai/tap/qpk
+
+# Option B: Signed installer script (verifies SHA256SUMS.sig against the pinned key)
+curl -fsSL https://raw.githubusercontent.com/quicksilver-ai/quicksilver/main/scripts/install-qpk.sh | sh
+```
+
+### 2. Add `backend:cuda` to a `qpk` project
+
+On a 64-bit Linux host with an NVIDIA GPU:
+
+```sh
+qpk add backend:cuda
+qpk install
+```
+
+Without a version pin, `qpk` tracks `main`. On a machine without an NVIDIA GPU, `qpk add backend:cuda` stops with `NoUsableBackend`.
 
 ## Check one kernel on your GPU
 

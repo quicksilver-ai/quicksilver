@@ -10,21 +10,28 @@ Use it to set up a project for [`qsrv`](../quickserve/README.md), or to publish 
 
 It is not a general package manager for Zig or C libraries. It installs files and runs their build commands, but it does not change your `build.zig`.
 
-## Install with qpk
+## Install
 
-`qpk` does not install itself. Install a released version of `qpk` (which also installs [`quickdevice`](../quickdevice/README.md)) with Homebrew or the signed installer script:
+Install `qpk` and [`quickdevice`](../quickdevice/README.md) together on macOS (`darwin-arm64`) or Linux (`linux-x86_64`, `linux-arm64`) using Homebrew or the signed installer script:
 
 ```sh
-# Homebrew (macOS arm64 and Linux)
+# Option A: Homebrew (macOS arm64 and Linux)
 brew install quicksilver-ai/tap/qpk
 
-# Installer script (verifies SHA256SUMS.sig against the pinned key)
+# Option B: Signed installer script (verifies SHA256SUMS.sig against the pinned key)
 curl -fsSL https://raw.githubusercontent.com/quicksilver-ai/quicksilver/main/scripts/install-qpk.sh | sh
 ```
 
-See [QUICKPACK-SUPPORT.md](../../docs/QUICKPACK-SUPPORT.md#publisher-key-verification) to check the publisher key manually before running the installer, or build `qpk` from the repository as the next section shows.
+Verify both tools are on your `PATH`:
 
-## Build it
+```sh
+qpk --version
+quickdevice probe
+```
+
+See [QUICKPACK-SUPPORT.md](../../docs/QUICKPACK-SUPPORT.md#publisher-key-verification) to verify the publisher key manually before running the installer.
+
+## Build from source
 
 You need Zig 0.17.1. Run this in the repository root:
 
@@ -32,8 +39,6 @@ You need Zig 0.17.1. Run this in the repository root:
 zig build qpk -Doptimize=ReleaseSafe -Dprecompile-metal=false
 export PATH="$PWD/zig-out/bin:$PATH"
 ```
-
-[QUICKPACK-SUPPORT.md](../../docs/QUICKPACK-SUPPORT.md) describes how to install and check a released version.
 
 ## Example
 
@@ -299,7 +304,7 @@ If `~/.local/bin` is not on your `PATH`, `qpk` adds a line to the start file of 
 
 `qpk` looks for `quickpack.yaml` only in the current folder, not in the folders above it. So run `qpk add` in the main folder of your project. With `--local`, `qpk add` and `qpk install` never install for your user.
 
-Some packages of Quicksilver have a short name, for example `qsrv` in `qpk install qsrv`. The short names are `qsrv`, `quickserve` and `quickdevice`. All three fail today ([#1784](https://github.com/quicksilver-ai/quicksilver/issues/1784)). Build these commands from the repository instead: [qsrv](../quickserve/README.md#build-it), [quickdevice](../quickdevice/README.md#commands). [QUICKPACK-DESIGN.md](../../docs/QUICKPACK-DESIGN.md#user-installs-and-commands) has all rules.
+Some packages of Quicksilver have a short name, for example `qsrv` in `qpk install qsrv`. The short names are `qsrv`, `quickserve` and `quickdevice`. Source installs for all three are being finished ([#1784](https://github.com/quicksilver-ai/quicksilver/issues/1784)); until then, install `quickdevice` alongside `qpk` via Homebrew or the installer script, or build from the repository: [qsrv](../quickserve/README.md#build-from-source), [quickdevice](../quickdevice/README.md#commands). [QUICKPACK-DESIGN.md](../../docs/QUICKPACK-DESIGN.md#user-installs-and-commands) has all rules.
 
 ### Go back
 

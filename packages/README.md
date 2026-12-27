@@ -80,7 +80,7 @@ Without a version, `qpk` takes the newest commit of the branch `main`. To choose
 | quickbatch, quickdraft, quickformats, quickllm, quickmlx, quickquant, quicktok, quickweights, mlx_stock_metal and the kernel groups | Refused, because they are internal parts of this repository. |
 | quickhip, quickrdna4 | Not accepted as a backend. |
 
-For the packages that fail or are refused, clone the repository. To get `qsrv`, [build it](quickserve/README.md#build-it). To use a library, continue with the next section.
+For the packages that fail or are refused, clone the repository. To get `qsrv`, [build it from source](quickserve/README.md#build-from-source). To use a library, continue with the next section.
 
 ## Use a package from your project
 
@@ -212,4 +212,4 @@ flowchart LR
 
 Each README names the command that tests its own package.
 
-`zig build test -Dprecompile-metal=false` in the repository root runs the CPU tests of all packages, except `quickserve-quicktok-test`. It needs Ruby, Python 3 and the tokenizer code. The [quickserve README](quickserve/README.md#build-it) shows how to download that code.
+`zig build test -Dprecompile-metal=false` in the repository root runs the CPU tests of all packages, except `quickserve-quicktok-test`. It needs Ruby, Python 3 and the tokenizer code. The [quickserve README](quickserve/README.md#build-from-source) shows how to download that code.

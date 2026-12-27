@@ -10,7 +10,15 @@ It is not a full terminal library. It has no colors, no cursor control and no pr
 
 ## Install with qpk
 
-First install [`qpk`](../quickpack/README.md#install-with-qpk) with Homebrew (`brew install quicksilver-ai/tap/qpk`) or the installer script (`curl -fsSL https://raw.githubusercontent.com/quicksilver-ai/quicksilver/main/scripts/install-qpk.sh | sh`).
+First install [`qpk`](../quickpack/README.md#install) with Homebrew or the signed installer script:
+
+```sh
+# Option A: Homebrew (macOS arm64 and Linux)
+brew install quicksilver-ai/tap/qpk
+
+# Option B: Signed installer script
+curl -fsSL https://raw.githubusercontent.com/quicksilver-ai/quicksilver/main/scripts/install-qpk.sh | sh
+```
 
 Run this in a [`qpk` project](../quickpack/README.md#example):
 

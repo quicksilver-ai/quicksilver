@@ -12,15 +12,33 @@ If you build your own program with Quicksilver on a Mac, you do not need this pa
 
 ## Install with qpk
 
-You need a Mac with Apple silicon, macOS 27.2 or newer, and Zig 0.17.1. The pinned Metal compiler builds the kernels for macOS 27.2. The build also needs the exact Metal compiler that the repository names. Check it in the Quicksilver repository:
+### Prerequisites
+
+- Apple Silicon Mac running **macOS 27.2 or newer**
+- **Zig 0.17.1**
+- The pinned Metal compiler (check it from the Quicksilver repository root):
 
 ```sh
 scripts/ci/fetch-pinned.sh --verify metal-toolchain
 ```
 
-If the check fails, it prints what it expected. Install that version with Xcode. Or skip `qpk` and [build the plugin yourself](#build-it-yourself) with `-Dprecompile-metal=false`.
+If the check fails, it prints the expected Metal toolchain version to install via Xcode. Without the pinned Metal compiler, skip `qpk` and [build the plugin yourself](#build-it-yourself) with `-Dprecompile-metal=false`.
 
-Then install `qpk` with Homebrew (`brew install quicksilver-ai/tap/qpk`), the installer script (`curl -fsSL https://raw.githubusercontent.com/quicksilver-ai/quicksilver/main/scripts/install-qpk.sh | sh`), or [build it from source](../../quickpack/README.md#build-it). Leave the repository and make a project:
+### 1. Install `qpk`
+
+Install [`qpk`](../../quickpack/README.md#install) with Homebrew or the signed installer script (or [build it from source](../../quickpack/README.md#build-from-source)):
+
+```sh
+# Option A: Homebrew (macOS arm64 and Linux)
+brew install quicksilver-ai/tap/qpk
+
+# Option B: Signed installer script (verifies SHA256SUMS.sig against the pinned key)
+curl -fsSL https://raw.githubusercontent.com/quicksilver-ai/quicksilver/main/scripts/install-qpk.sh | sh
+```
+
+### 2. Add and build `backend:metal` in a project
+
+Leave the repository root and create a project folder:
 
 ```sh
 mkdir my-app && cd my-app
@@ -29,9 +47,9 @@ qpk add backend:metal
 qpk install
 ```
 
-`qpk add` downloads the source. `qpk install` shows the build command and asks for your approval, then builds. In a script, run `qpk approve quickmetal` first.
+`qpk add` downloads the source. `qpk install` displays the build command, asks for approval once on an interactive terminal, and builds `libquickmetal.dylib` into `.quickpack/backends/`. In headless CI, run `qpk approve quickmetal --endpoint metal` before `qpk install --allow-builds`.
 
-The plugin is then in `.quickpack/backends/`. A program that runs in the project folder finds it there. `qpk run` also sets the variable `QUICKSILVER_BACKEND_PATH` for programs in other folders.
+A program started inside the project folder discovers `.quickpack/backends/` automatically. `qpk run` also exports `QUICKSILVER_BACKEND_PATH` for programs run from other folders.
 
 ### Which revision qpk installs
 
