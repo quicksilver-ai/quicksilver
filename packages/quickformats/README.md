@@ -12,7 +12,7 @@ If you want to convert a whole model, use [quickquant](../quickquant/README.md).
 
 ## Install with qpk
 
-`qpk add github:quicksilver-ai/quicksilver//packages/quickformats` downloads the source, but your `build.zig` cannot use it as a dependency, because the package has no `build.zig.zon`. Use a copy of the repository, as the [example](#example) shows.
+`qpk` does not install this package on its own: it is an internal part of this repository. Use a copy of the repository, as the [example](#example) shows.
 
 ## Example
 

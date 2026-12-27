@@ -22,7 +22,7 @@ Use a group directly in these cases:
 
 ## Install with qpk
 
-`qpk` cannot install the kernel groups yet, because no versions of them are published. It can download [common](common/README.md), but you cannot use that one alone. See [#1784](https://github.com/quicksilver-ai/quicksilver/issues/1784). Use a copy of the repository, as the next section shows.
+`qpk` does not install the kernel groups on their own: they are internal parts of this repository. Use a copy of the repository, as the next section shows.
 
 ## Run a kernel through the runtime
 

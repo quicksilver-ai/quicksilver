@@ -10,7 +10,7 @@ To run a model that uses the C interface of MLX, you do not need quickllm. See t
 
 ## Install with qpk
 
-`qpk` cannot install this package yet: its `quickpack.yaml` asks for versions of other packages, and none are published ([#1784](https://github.com/quicksilver-ai/quicksilver/issues/1784)). Use a copy of the repository, as this page shows.
+`qpk` does not install this package on its own: it is an internal part of this repository. Use a copy of the repository, as this page shows.
 
 ## Example
 
