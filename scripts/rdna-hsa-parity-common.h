@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Shared direct-ROCr HSA parity helpers (HSA setup, OOB canary guards, RNG, FP16/BF16/Q8_1 helpers,
 // spread-row selection, and RMS/abs-sum error evaluators) for Quicksilver RDNA kernel parity runners.
-#ifndef QUICKSILVER_RDNA_HSA_PARITY_COMMON_H
-#define QUICKSILVER_RDNA_HSA_PARITY_COMMON_H
+#ifndef RDNA_HSA_PARITY_COMMON_H
+#define RDNA_HSA_PARITY_COMMON_H
 
 #define _GNU_SOURCE
 #include <hsa/hsa.h>
@@ -25,7 +25,7 @@
         }                                                                                              \
     } while (0)
 
-static const uint8_t QS_GUARD_BYTE = 0xA5;
+static const uint8_t PARITY_GUARD_BYTE = 0xA5;
 
 static uint64_t qs_rng_state = 1;
 static inline void rng_seed(uint64_t s) { qs_rng_state = s ? s : 1; }
@@ -210,16 +210,16 @@ static inline void *gpu_alloc(HsaCtx *ctx, size_t n) {
 
 static inline void *gpu_alloc_guarded(HsaCtx *ctx, size_t pay, size_t grd) {
     uint8_t *p = (uint8_t *)gpu_alloc(ctx, pay + grd);
-    memset(p + pay, QS_GUARD_BYTE, grd);
+    memset(p + pay, PARITY_GUARD_BYTE, grd);
     return p;
 }
 
 static inline void check_guard(const char *tag, const void *buf, size_t pay, size_t grd) {
     const uint8_t *g = (const uint8_t *)buf + pay;
     for (size_t i = 0; i < grd; i++) {
-        if (g[i] != QS_GUARD_BYTE) {
+        if (g[i] != PARITY_GUARD_BYTE) {
             fprintf(stderr, "FAIL %-44s OOB WRITE at guard+%zu (got 0x%02x expected 0x%02x)\n",
-                    tag, i, (unsigned)g[i], (unsigned)QS_GUARD_BYTE);
+                    tag, i, (unsigned)g[i], (unsigned)PARITY_GUARD_BYTE);
             exit(1);
         }
     }
