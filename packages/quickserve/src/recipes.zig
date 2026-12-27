@@ -1177,13 +1177,18 @@ pub fn resolveServeConfig(
         var ov = try parseServeBlock(allocator, r.payload_raw, r.path, diag);
         defer ov.deinit(allocator);
 
+        // 0 means "not set" for these three, here and for the flags below.
         if (ov.context) |v| {
-            ctx_val = v;
-            ctx_src = r.name;
+            if (v > 0) {
+                ctx_val = v;
+                ctx_src = r.name;
+            }
         }
         if (ov.max_concurrent) |v| {
-            mc_val = v;
-            mc_src = r.name;
+            if (v > 0) {
+                mc_val = v;
+                mc_src = r.name;
+            }
         }
         if (ov.memory_budget_mb) |v| {
             if (v > 0) {
@@ -1243,12 +1248,16 @@ pub fn resolveServeConfig(
 
     // Apply CLI flags (flags beat env, recipe, and generation_config values).
     if (input.flags.context) |v| {
-        ctx_val = v;
-        ctx_src = "flag";
+        if (v > 0) {
+            ctx_val = v;
+            ctx_src = "flag";
+        }
     }
     if (input.flags.max_concurrent) |v| {
-        mc_val = v;
-        mc_src = "flag";
+        if (v > 0) {
+            mc_val = v;
+            mc_src = "flag";
+        }
     }
     if (input.flags.memory_budget_mb) |v| {
         if (v > 0) {
