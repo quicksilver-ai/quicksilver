@@ -146,8 +146,23 @@ check_tool_versions() {
   grep -Fq "qpk $version" <<< "$qpk_out"
   grep -Fq "quickdevice $device" <<< "$dev_out"
 }
+# Every failed run goes through here: it must end without a Python traceback. The bad cases are
+# collected, so that one run of this test names all of them.
+tracebacks='' wrong_messages='' unexpected_successes=''
+expect_refusal() {
+  local status=0
+  refusal=$("$@" 2>&1) || status=$?
+  printf '%s\n' "$refusal"
+  if [[ $status -eq 0 ]]; then unexpected_successes+=" $case_name"; fi
+  if grep -Fq Traceback <<< "$refusal"; then tracebacks+=" $case_name"; fi
+}
+expect_message() {
+  if grep -Fq -- "$1" <<< "$refusal"; then return; fi
+  echo "$case_name: expected '$1'" >&2
+  wrong_messages+=" $case_name"
+}
 expect_failure() {
-  if install_staged "$@"; then echo "unexpected success: $case_name" >&2; exit 1; fi
+  expect_refusal install_staged "$@"
   for tool in qpk quickdevice; do cmp "$work/$tool" "$QPK_INSTALL_DIR/$tool"; done
 }
 sign_release
@@ -159,7 +174,8 @@ done
 # Force the second activation to fail after replacing the companion.
 rm "$QPK_INSTALL_DIR/qpk"
 mkdir "$QPK_INSTALL_DIR/qpk"
-if install_staged; then echo 'expected activation failure' >&2; exit 1; fi
+case_name=activation-failure
+expect_refusal install_staged
 cmp "$work/quickdevice" "$QPK_INSTALL_DIR/quickdevice"
 rmdir "$QPK_INSTALL_DIR/qpk"
 cp "$work/qpk" "$QPK_INSTALL_DIR/qpk"
@@ -170,34 +186,38 @@ expect_failure
 case_name=signature
 printf bad > "$release/SHA256SUMS.sig"
 expect_failure
+expect_message 'SHA256SUMS is not signed by the publisher key'
 sign_release
 case_name=unpinned-throwaway-key
-if env -u QPK_RELEASE_KEY_SHA256 scripts/install-qpk.sh --release-dir "$release" --version "$version"; then
-  echo "unexpected success: $case_name" >&2; exit 1
-fi
+expect_refusal env -u QPK_RELEASE_KEY_SHA256 scripts/install-qpk.sh --release-dir "$release" --version "$version"
 for tool in qpk quickdevice; do cmp "$work/$tool" "$QPK_INSTALL_DIR/$tool"; done
 case_name=override-env-refused-with-release-dir
-if QPK_RELEASE_KEY_SHA256="$TEST_KEY_SHA256" scripts/install-qpk.sh --release-dir "$release" --version "$version"; then
-  echo "unexpected success: $case_name" >&2; exit 1
-fi
+expect_refusal env QPK_RELEASE_KEY_SHA256="$TEST_KEY_SHA256" scripts/install-qpk.sh --release-dir "$release" --version "$version"
 for tool in qpk quickdevice; do cmp "$work/$tool" "$QPK_INSTALL_DIR/$tool"; done
 case_name=override-env-refused-even-on-stamped-installer
-if QPK_RELEASE_KEY_SHA256="$TEST_KEY_SHA256" install_staged; then
-  echo "unexpected success: $case_name" >&2; exit 1
-fi
-for tool in qpk quickdevice; do cmp "$work/$tool" "$QPK_INSTALL_DIR/$tool"; done
+QPK_RELEASE_KEY_SHA256="$TEST_KEY_SHA256" expect_failure
 case_name=mismatched-key-fingerprint
 BAD_PIN_INSTALLER="$work/install-qpk-bad-pin.sh"
 make_stamped_installer "$BAD_PIN_INSTALLER" "0000000000000000000000000000000000000000000000000000000000000000"
-if "$BAD_PIN_INSTALLER" --release-dir "$release" --version "$version"; then
-  echo "unexpected success: $case_name" >&2; exit 1
-fi
+expect_refusal "$BAD_PIN_INSTALLER" --release-dir "$release" --version "$version"
 for tool in qpk quickdevice; do cmp "$work/$tool" "$QPK_INSTALL_DIR/$tool"; done
 case_name=override-without-release-dir
-if QPK_RELEASE_KEY_SHA256="$TEST_KEY_SHA256" scripts/install-qpk.sh --version "$version"; then
-  echo "unexpected success: $case_name" >&2; exit 1
-fi
+expect_refusal env QPK_RELEASE_KEY_SHA256="$TEST_KEY_SHA256" scripts/install-qpk.sh --version "$version"
 for tool in qpk quickdevice; do cmp "$work/$tool" "$QPK_INSTALL_DIR/$tool"; done
+# The PATH of this run has only what the installer needs before its first step.
+case_name=missing-openssl
+bare_bin="$work/bare-bin"
+mkdir "$bare_bin"
+# shellcheck disable=SC2016  # the written script expands $@
+printf '#!/bin/sh\nexec "%s" "$@"\n' "$(command -v python3)" > "$bare_bin/python3"
+# shellcheck disable=SC2016  # the written script expands $@
+printf '#!/bin/sh\nexec "%s" "$@"\n' "$(command -v uname)" > "$bare_bin/uname"
+chmod +x "$bare_bin/python3" "$bare_bin/uname"
+expect_refusal env PATH="$bare_bin" "$TEST_INSTALLER" --release-dir "$release" --version "$version"
+expect_message 'openssl was not found'
+case_name=missing-curl
+expect_refusal env -u QPK_RELEASE_KEY PATH="$bare_bin" HOME="$work/no-key-home" scripts/install-qpk.sh --version "$version"
+expect_message 'curl was not found'
 case_name=signed-release-pem-mismatch
 openssl rsa -in "$work/other.pem" -pubout -out "$release/release.pem"
 (
@@ -231,6 +251,14 @@ printf '#!/bin/sh\necho "qpk %s"\n' "$version" > "$work/wrong/qpk"
 COPYFILE_DISABLE=1 tar -czf "$release/$name" -C "$work/wrong" qpk quickdevice
 sign_release
 expect_failure
+case_name=program-does-not-run
+# A cut executable keeps its valid header, and the system cannot run it.
+tar -xzOf "zig-out/packages/$name" qpk > "$work/whole-qpk"
+head -c 16384 "$work/whole-qpk" > "$work/wrong/qpk"
+COPYFILE_DISABLE=1 tar -czf "$release/$name" -C "$work/wrong" qpk quickdevice
+sign_release
+expect_failure
+expect_message 'the new qpk does not run on this machine'
 case_name=unsafe-archive
 rm "$work/wrong/qpk"
 ln -s /bin/sh "$work/wrong/qpk"
@@ -239,6 +267,13 @@ sign_release
 expect_failure
 case_name=wrong-toolchain
 ZIG=/usr/bin/false expect_failure --from-source
+expect_message 'source install requires Zig 0.17.1'
+case_name=source-build-fails
+# shellcheck disable=SC2016  # the written script expands $1
+printf '#!/bin/sh\ntest "$1" = version && echo 0.17.1\n' > "$work/zig-no-build"
+chmod +x "$work/zig-no-build"
+ZIG="$work/zig-no-build" expect_failure --from-source
+expect_message 'the build from source failed'
 case_name=missing-provenance-commit
 printf '{"repository":"quicksilver-ai/quicksilver","tag":"qpk-v%s","zig":"0.17.1","quickdevice":"%s"}\n' "$version" "$device" > "$release/provenance.json"
 sign_release
@@ -264,13 +299,9 @@ run_expect_crash() {
 }
 
 case_name=fault-hook-without-release-dir
-if QPK_INSTALL_FAULT=between_tool_renames scripts/install-qpk.sh --version "$version"; then
-  echo "unexpected success: $case_name" >&2; exit 1
-fi
+QPK_INSTALL_FAULT=between_tool_renames expect_refusal scripts/install-qpk.sh --version "$version"
 case_name=invalid-fault-hook
-if QPK_INSTALL_FAULT=bogus install_staged; then
-  echo "unexpected success: $case_name" >&2; exit 1
-fi
+QPK_INSTALL_FAULT=bogus expect_refusal install_staged
 
 # 1. Crash between tool renames during legacy regular-file upgrade must never expose a mixed pair.
 legacy_dir="$work/legacy bin with spaces"
@@ -421,16 +452,10 @@ cp -R "$release" "$bad_pem_dir"
 openssl rsa -in "$work/other.pem" -pubout -out "$bad_pem_dir/release.pem" 2>/dev/null
 bad_home="$work/bad-pem-home"
 mkdir -p "$bad_home"
-bad_pem_rc=0
-bad_pem_err=$(
-  env -u QPK_INSTALL_DIR -u QPK_RELEASE_KEY -u QPK_RELEASE_KEY_SHA256 HOME="$bad_home" SHELL="/bin/sh" PATH="/usr/bin:/bin" \
-    sh -s -- --release-dir "$bad_pem_dir" < "$TEST_INSTALLER" 2>&1
-) || bad_pem_rc=$?
-if [[ "$bad_pem_rc" -eq 0 ]]; then
-  echo "unexpected success: tampered release.pem without QPK_RELEASE_KEY" >&2
-  exit 1
-fi
-grep -Fq "publisher key fingerprint mismatch" <<< "$bad_pem_err"
+case_name=tampered-release-pem
+expect_refusal env -u QPK_INSTALL_DIR -u QPK_RELEASE_KEY -u QPK_RELEASE_KEY_SHA256 HOME="$bad_home" SHELL="/bin/sh" PATH="/usr/bin:/bin" \
+  sh -s -- --release-dir "$bad_pem_dir" < "$TEST_INSTALLER"
+expect_message "publisher key fingerprint mismatch"
 test ! -e "$bad_home/.local/bin/qpk"
 
 # 5b. Multi-page GitHub releases selection using shared >100-entry fixture
@@ -479,56 +504,36 @@ check_tool_versions "$paged_home/.local/bin"
 foreign_pages="$work/releases-pages-foreign"
 mkdir -p "$foreign_pages"
 printf 'HTTP/1.1 200 OK\r\nLink: <https://evil.example/repos/x/y/releases?page=2>; rel="next"\r\n\r\n[]' > "$foreign_pages/page-1.http"
-foreign_rc=0
-foreign_err=$(
-  env -u QPK_INSTALL_DIR -u QPK_RELEASE_KEY -u QPK_RELEASE_KEY_SHA256 HOME="$paged_home" SHELL="/bin/sh" PATH="/usr/bin:/bin" \
-    QPK_RELEASES_JSON_DIR="$foreign_pages" \
-    sh -s -- --release-dir "$release" --no-modify-path < "$TEST_INSTALLER" 2>&1
-) || foreign_rc=$?
-if [[ "$foreign_rc" -eq 0 ]]; then
-  echo "unexpected success: foreign-origin Link rel=next accepted" >&2
-  exit 1
-fi
-grep -Fq "unexpected GitHub pagination Link target" <<< "$foreign_err"
+case_name=foreign-next-page
+expect_refusal env -u QPK_INSTALL_DIR -u QPK_RELEASE_KEY -u QPK_RELEASE_KEY_SHA256 HOME="$paged_home" SHELL="/bin/sh" PATH="/usr/bin:/bin" \
+  QPK_RELEASES_JSON_DIR="$foreign_pages" \
+  sh -s -- --release-dir "$release" --no-modify-path < "$TEST_INSTALLER"
+expect_message "unexpected GitHub pagination Link target"
 
 # Infinite Link: rel="next" loop MUST fail closed at the 50-page cap.
 loop_pages="$work/releases-pages-loop"
 mkdir -p "$loop_pages"
 printf 'HTTP/1.1 200 OK\r\nLink: <https://api.github.com/repos/quicksilver-ai/quicksilver/releases?per_page=100&page=2>; rel="next"\r\n\r\n[{"tag_name":"other-v0.1.0","draft":false,"prerelease":false}]' > "$loop_pages/loop.http"
-loop_rc=0
-loop_err=$(
-  env -u QPK_INSTALL_DIR -u QPK_RELEASE_KEY -u QPK_RELEASE_KEY_SHA256 HOME="$paged_home" SHELL="/bin/sh" PATH="/usr/bin:/bin" \
-    QPK_RELEASES_JSON_DIR="$loop_pages" \
-    sh -s -- --release-dir "$release" --no-modify-path < "$TEST_INSTALLER" 2>&1
-) || loop_rc=$?
-if [[ "$loop_rc" -eq 0 ]]; then
-  echo "unexpected success: infinite Link pagination accepted" >&2
-  exit 1
-fi
-grep -Fq "exceeded cap (50 pages)" <<< "$loop_err"
+case_name=endless-pages
+expect_refusal env -u QPK_INSTALL_DIR -u QPK_RELEASE_KEY -u QPK_RELEASE_KEY_SHA256 HOME="$paged_home" SHELL="/bin/sh" PATH="/usr/bin:/bin" \
+  QPK_RELEASES_JSON_DIR="$loop_pages" \
+  sh -s -- --release-dir "$release" --no-modify-path < "$TEST_INSTALLER"
+expect_message "exceeded cap (50 pages)"
 
 # QPK_RELEASES_JSON_DIR must be refused without --release-dir.
-if QPK_RELEASES_JSON_DIR="$pages_dir" sh -s -- --no-modify-path < scripts/install-qpk.sh >/dev/null 2>&1; then
-  echo "unexpected success: QPK_RELEASES_JSON_DIR without --release-dir" >&2
-  exit 1
-fi
+case_name=releases-json-without-release-dir
+expect_refusal env QPK_RELEASES_JSON_DIR="$pages_dir" sh -s -- --no-modify-path < scripts/install-qpk.sh
 
 # Page set containing only non-qpk tags and drafts fails closed.
 empty_qpk_pages="$work/releases-pages-none"
 mkdir -p "$empty_qpk_pages"
 python3 scripts/test_releases_fixture.py "$empty_qpk_pages" "$version"
 rm -f "$empty_qpk_pages/page-2.json"
-none_rc=0
-none_err=$(
-  env -u QPK_INSTALL_DIR -u QPK_RELEASE_KEY -u QPK_RELEASE_KEY_SHA256 HOME="$paged_home" SHELL="/bin/sh" PATH="/usr/bin:/bin" \
-    QPK_RELEASES_JSON_DIR="$empty_qpk_pages" \
-    sh -s -- --release-dir "$release" --no-modify-path < "$TEST_INSTALLER" 2>&1
-) || none_rc=$?
-if [[ "$none_rc" -eq 0 ]]; then
-  echo "unexpected success: no published qpk-v* release in fixture pages" >&2
-  exit 1
-fi
-grep -Fq "no published qpk-v* release found" <<< "$none_err"
+case_name=no-qpk-release
+expect_refusal env -u QPK_INSTALL_DIR -u QPK_RELEASE_KEY -u QPK_RELEASE_KEY_SHA256 HOME="$paged_home" SHELL="/bin/sh" PATH="/usr/bin:/bin" \
+  QPK_RELEASES_JSON_DIR="$empty_qpk_pages" \
+  sh -s -- --release-dir "$release" --no-modify-path < "$TEST_INSTALLER"
+expect_message "no published qpk-v* release found"
 
 # 5c. Explicit dash run when dash is installed (e.g. Ubuntu CI).
 if command -v dash >/dev/null 2>&1; then
@@ -689,32 +694,20 @@ mkdir -p "$brew_home" "$brew_cellar" "$brew_bin"
 printf '#!/bin/sh\necho "qpk 0.6.0"\n' > "$brew_cellar/qpk"
 chmod +x "$brew_cellar/qpk"
 ln -s "$brew_cellar/qpk" "$brew_bin/qpk"
-brew_rc=0
-brew_err=$(
-  env -u QPK_INSTALL_DIR -u QPK_RELEASE_KEY -u QPK_RELEASE_KEY_SHA256 -u ZDOTDIR -u XDG_CONFIG_HOME -u QPK_NO_MODIFY_PATH \
-    HOME="$brew_home" SHELL="/bin/sh" PATH="$brew_bin:/usr/bin:/bin" \
-    sh -s -- --release-dir "$release" < "$TEST_INSTALLER" 2>&1
-) || brew_rc=$?
-if [[ "$brew_rc" -eq 0 ]]; then
-  echo "expected refusal when Homebrew qpk is on PATH" >&2
-  exit 1
-fi
-grep -Fq "Homebrew" <<< "$brew_err"
+case_name=homebrew-conflict
+expect_refusal env -u QPK_INSTALL_DIR -u QPK_RELEASE_KEY -u QPK_RELEASE_KEY_SHA256 -u ZDOTDIR -u XDG_CONFIG_HOME -u QPK_NO_MODIFY_PATH \
+  HOME="$brew_home" SHELL="/bin/sh" PATH="$brew_bin:/usr/bin:/bin" \
+  sh -s -- --release-dir "$release" < "$TEST_INSTALLER"
+expect_message "Homebrew"
 test ! -e "$brew_home/.local/bin/qpk"
 
 # 6i. Relative QPK_INSTALL_DIR is rejected with the shared rule naming QPK_INSTALL_DIR.
-rel_rc=0
-rel_err=$(
-  env -u QPK_RELEASE_KEY -u QPK_RELEASE_KEY_SHA256 -u ZDOTDIR -u XDG_CONFIG_HOME -u QPK_NO_MODIFY_PATH \
-    HOME="$brew_home" SHELL="/bin/sh" PATH="/usr/bin:/bin" \
-    QPK_INSTALL_DIR="rel/bin" \
-    sh -s -- --release-dir "$release" --no-modify-path < "$TEST_INSTALLER" 2>&1
-) || rel_rc=$?
-if [[ "$rel_rc" -eq 0 ]]; then
-  echo "expected refusal for relative QPK_INSTALL_DIR" >&2
-  exit 1
-fi
-grep -Fq "QPK_INSTALL_DIR must be an absolute path" <<< "$rel_err"
+case_name=relative-install-dir
+expect_refusal env -u QPK_RELEASE_KEY -u QPK_RELEASE_KEY_SHA256 -u ZDOTDIR -u XDG_CONFIG_HOME -u QPK_NO_MODIFY_PATH \
+  HOME="$brew_home" SHELL="/bin/sh" PATH="/usr/bin:/bin" \
+  QPK_INSTALL_DIR="rel/bin" \
+  sh -s -- --release-dir "$release" --no-modify-path < "$TEST_INSTALLER"
+expect_message "QPK_INSTALL_DIR must be an absolute path"
 
 # 6j. Foreign env / env.fish (e.g. uv) are never touched; qpk-env / qpk-env.fish are owned
 #     by qpk (written even with --no-modify-path, replaced when stale/different, and refused
@@ -840,89 +833,49 @@ if [[ "$(id -u)" -ne 0 ]]; then
   ro_dest_home="$work/ro-dest-home"
   mkdir -p "$ro_dest" "$ro_dest_home"
   chmod 555 "$ro_dest"
-  ro_dest_rc=0
-  ro_dest_err=$(
-    env -u QPK_RELEASE_KEY -u QPK_RELEASE_KEY_SHA256 -u ZDOTDIR -u XDG_CONFIG_HOME -u QPK_NO_MODIFY_PATH \
-      HOME="$ro_dest_home" SHELL="/bin/sh" PATH="/usr/bin:/bin" \
-      QPK_INSTALL_DIR="$ro_dest" \
-      sh -s -- --release-dir "$release" --no-modify-path < "$TEST_INSTALLER" 2>&1
-  ) || ro_dest_rc=$?
+  case_name=read-only-install-dir
+  expect_refusal env -u QPK_RELEASE_KEY -u QPK_RELEASE_KEY_SHA256 -u ZDOTDIR -u XDG_CONFIG_HOME -u QPK_NO_MODIFY_PATH \
+    HOME="$ro_dest_home" SHELL="/bin/sh" PATH="/usr/bin:/bin" \
+    QPK_INSTALL_DIR="$ro_dest" \
+    sh -s -- --release-dir "$release" --no-modify-path < "$TEST_INSTALLER"
   chmod 755 "$ro_dest"
-  if [[ "$ro_dest_rc" -eq 0 ]]; then
-    echo "expected failure for read-only QPK_INSTALL_DIR" >&2
-    exit 1
-  fi
-  grep -Fq "$ro_dest" <<< "$ro_dest_err"
-  grep -Fq "QPK_INSTALL_DIR" <<< "$ro_dest_err"
-  if grep -Fq "Traceback" <<< "$ro_dest_err"; then
-    echo "read-only QPK_INSTALL_DIR printed a Python traceback: $ro_dest_err" >&2
-    exit 1
-  fi
+  expect_message "$ro_dest"
+  expect_message "QPK_INSTALL_DIR"
 
   ro_parent="$work/ro-install-parent"
   mkdir -p "$ro_parent"
   chmod 555 "$ro_parent"
   ro_nested="$ro_parent/nested/bin"
-  ro_nested_rc=0
-  ro_nested_err=$(
-    env -u QPK_RELEASE_KEY -u QPK_RELEASE_KEY_SHA256 -u ZDOTDIR -u XDG_CONFIG_HOME -u QPK_NO_MODIFY_PATH \
-      HOME="$ro_dest_home" SHELL="/bin/sh" PATH="/usr/bin:/bin" \
-      QPK_INSTALL_DIR="$ro_nested" \
-      sh -s -- --release-dir "$release" --no-modify-path < "$TEST_INSTALLER" 2>&1
-  ) || ro_nested_rc=$?
+  case_name=read-only-parent
+  expect_refusal env -u QPK_RELEASE_KEY -u QPK_RELEASE_KEY_SHA256 -u ZDOTDIR -u XDG_CONFIG_HOME -u QPK_NO_MODIFY_PATH \
+    HOME="$ro_dest_home" SHELL="/bin/sh" PATH="/usr/bin:/bin" \
+    QPK_INSTALL_DIR="$ro_nested" \
+    sh -s -- --release-dir "$release" --no-modify-path < "$TEST_INSTALLER"
   chmod 755 "$ro_parent"
-  if [[ "$ro_nested_rc" -eq 0 ]]; then
-    echo "expected failure for missing install folder under read-only parent" >&2
-    exit 1
-  fi
-  grep -Fq "$ro_nested" <<< "$ro_nested_err"
-  grep -Fq "QPK_INSTALL_DIR" <<< "$ro_nested_err"
-  if grep -Fq "Traceback" <<< "$ro_nested_err"; then
-    echo "missing install folder under read-only parent printed a Python traceback: $ro_nested_err" >&2
-    exit 1
-  fi
+  expect_message "$ro_nested"
+  expect_message "QPK_INSTALL_DIR"
 
   chmod 555 "$ro_dest"
-  ro_rec_rc=0
-  ro_rec_err=$(
-    env -u QPK_RELEASE_KEY -u QPK_RELEASE_KEY_SHA256 -u ZDOTDIR -u XDG_CONFIG_HOME -u QPK_NO_MODIFY_PATH \
-      HOME="$ro_dest_home" SHELL="/bin/sh" PATH="/usr/bin:/bin" \
-      QPK_INSTALL_DIR="$ro_dest" \
-      sh -s -- --recover < "$TEST_INSTALLER" 2>&1
-  ) || ro_rec_rc=$?
+  case_name=read-only-recover
+  expect_refusal env -u QPK_RELEASE_KEY -u QPK_RELEASE_KEY_SHA256 -u ZDOTDIR -u XDG_CONFIG_HOME -u QPK_NO_MODIFY_PATH \
+    HOME="$ro_dest_home" SHELL="/bin/sh" PATH="/usr/bin:/bin" \
+    QPK_INSTALL_DIR="$ro_dest" \
+    sh -s -- --recover < "$TEST_INSTALLER"
   chmod 755 "$ro_dest"
-  if [[ "$ro_rec_rc" -eq 0 ]]; then
-    echo "expected failure for --recover on read-only QPK_INSTALL_DIR" >&2
-    exit 1
-  fi
-  grep -Fq "$ro_dest" <<< "$ro_rec_err"
-  grep -Fq "QPK_INSTALL_DIR" <<< "$ro_rec_err"
-  if grep -Fq "Traceback" <<< "$ro_rec_err"; then
-    echo "--recover on read-only QPK_INSTALL_DIR printed a Python traceback: $ro_rec_err" >&2
-    exit 1
-  fi
+  expect_message "$ro_dest"
+  expect_message "QPK_INSTALL_DIR"
 
   ro_gens_dest="$work/ro-gens-dest"
   mkdir -p "$ro_gens_dest/.qpk-generations"
   chmod 555 "$ro_gens_dest/.qpk-generations"
-  ro_gens_rc=0
-  ro_gens_err=$(
-    env -u QPK_RELEASE_KEY -u QPK_RELEASE_KEY_SHA256 -u ZDOTDIR -u XDG_CONFIG_HOME -u QPK_NO_MODIFY_PATH \
-      HOME="$ro_dest_home" SHELL="/bin/sh" PATH="/usr/bin:/bin" \
-      QPK_INSTALL_DIR="$ro_gens_dest" \
-      sh -s -- --release-dir "$release" --no-modify-path < "$TEST_INSTALLER" 2>&1
-  ) || ro_gens_rc=$?
+  case_name=read-only-generations
+  expect_refusal env -u QPK_RELEASE_KEY -u QPK_RELEASE_KEY_SHA256 -u ZDOTDIR -u XDG_CONFIG_HOME -u QPK_NO_MODIFY_PATH \
+    HOME="$ro_dest_home" SHELL="/bin/sh" PATH="/usr/bin:/bin" \
+    QPK_INSTALL_DIR="$ro_gens_dest" \
+    sh -s -- --release-dir "$release" --no-modify-path < "$TEST_INSTALLER"
   chmod 755 "$ro_gens_dest/.qpk-generations"
-  if [[ "$ro_gens_rc" -eq 0 ]]; then
-    echo "expected failure for read-only .qpk-generations" >&2
-    exit 1
-  fi
-  grep -Fq "$ro_gens_dest" <<< "$ro_gens_err"
-  grep -Fq "QPK_INSTALL_DIR" <<< "$ro_gens_err"
-  if grep -Fq "Traceback" <<< "$ro_gens_err"; then
-    echo "read-only .qpk-generations printed a Python traceback: $ro_gens_err" >&2
-    exit 1
-  fi
+  expect_message "$ro_gens_dest"
+  expect_message "QPK_INSTALL_DIR"
 fi
 
 # 7. Download fault handling (#1595): never passes --retry to curl; 404 (even with curl exit 0)
@@ -937,9 +890,11 @@ set -eu
 out_file=""
 prev=""
 url=""
+limits=0
 for a in "$@"; do
   case "$a" in
     --retry) echo "unexpected --retry flag" >&2; exit 99 ;;
+    --connect-timeout|--speed-limit|--speed-time) limits=$((limits + 1)) ;;
   esac
   if [ "$prev" = "-o" ]; then out_file="$a"; fi
   prev="$a"
@@ -951,6 +906,13 @@ case "$mode" in
     printf 'not found' > "$out_file"
     printf '404'
     exit 0
+    ;;
+  stall)
+    # curl gives up on a server that sends nothing only with these three limits. Without them it
+    # hangs; here it ends with 97, so that the test does not.
+    printf '000'
+    if [ "$limits" -eq 3 ]; then exit 28; fi
+    exit 97
     ;;
   cut_exit18)
     printf 'truncated' > "$out_file"
@@ -990,59 +952,69 @@ chmod +x "$dl_fake_bin/curl"
 
 # 7a. HTTP 404 with curl exit 0 fails with plain HTTP 404 message (never checksum mismatch).
 printf '404_exit0' > "$dl_state/mode"
-dl404_rc=0
-dl404_err=$(
-  env -u QPK_INSTALL_DIR -u QPK_RELEASE_KEY -u QPK_RELEASE_KEY_SHA256 \
-    HOME="$work/dl404-home" PATH="$dl_fake_bin:/usr/bin:/bin" \
-    DL_MODE_FILE="$dl_state/mode" \
-    sh -s -- --version "$version" --no-modify-path < scripts/install-qpk.sh 2>&1
-) || dl404_rc=$?
-if [[ "$dl404_rc" -eq 0 ]]; then
-  echo "expected failure on HTTP 404" >&2
-  exit 1
-fi
-grep -Fq "HTTP 404" <<< "$dl404_err"
-if grep -Fq "checksum" <<< "$dl404_err"; then
-  echo "HTTP 404 must not turn into a checksum error: $dl404_err" >&2
+case_name=download-404
+expect_refusal env -u QPK_INSTALL_DIR -u QPK_RELEASE_KEY -u QPK_RELEASE_KEY_SHA256 \
+  HOME="$work/dl404-home" PATH="$dl_fake_bin:/usr/bin:/bin" \
+  DL_MODE_FILE="$dl_state/mode" \
+  sh -s -- --version "$version" --no-modify-path < scripts/install-qpk.sh
+expect_message "HTTP 404"
+if grep -Fq "checksum" <<< "$refusal"; then
+  echo "HTTP 404 must not turn into a checksum error: $refusal" >&2
   exit 1
 fi
 
 # 7b. Cut download (curl exit 18) fails with plain curl exit 18 message (never checksum mismatch).
 printf 'cut_exit18' > "$dl_state/mode"
-dl18_rc=0
-dl18_err=$(
-  env -u QPK_INSTALL_DIR -u QPK_RELEASE_KEY -u QPK_RELEASE_KEY_SHA256 \
-    HOME="$work/dl18-home" PATH="$dl_fake_bin:/usr/bin:/bin" \
-    DL_MODE_FILE="$dl_state/mode" \
-    sh -s -- --version "$version" --no-modify-path < scripts/install-qpk.sh 2>&1
-) || dl18_rc=$?
-if [[ "$dl18_rc" -eq 0 ]]; then
-  echo "expected failure on cut download (exit 18)" >&2
+case_name=download-cut
+expect_refusal env -u QPK_INSTALL_DIR -u QPK_RELEASE_KEY -u QPK_RELEASE_KEY_SHA256 \
+  HOME="$work/dl18-home" PATH="$dl_fake_bin:/usr/bin:/bin" \
+  DL_MODE_FILE="$dl_state/mode" \
+  sh -s -- --version "$version" --no-modify-path < scripts/install-qpk.sh
+expect_message "curl exited 18"
+if grep -Fq "checksum" <<< "$refusal"; then
+  echo "cut download must not turn into a checksum error: $refusal" >&2
   exit 1
 fi
-grep -Fq "curl exited 18" <<< "$dl18_err"
-if grep -Fq "checksum" <<< "$dl18_err"; then
-  echo "cut download must not turn into a checksum error: $dl18_err" >&2
-  exit 1
-fi
+
+# 7b2. A server that stops sending ends the download.
+printf 'stall' > "$dl_state/mode"
+case_name=download-stalls
+expect_refusal env -u QPK_INSTALL_DIR -u QPK_RELEASE_KEY -u QPK_RELEASE_KEY_SHA256 \
+  HOME="$work/dl-stall-home" PATH="$dl_fake_bin:/usr/bin:/bin" \
+  DL_MODE_FILE="$dl_state/mode" \
+  sh -s -- --version "$version" --no-modify-path < scripts/install-qpk.sh
+expect_message "curl exited 28"
 
 # 7c. Transient HTTP 503 retries in Python and succeeds (without passing --retry to curl);
 #     stops cleanly at key fingerprint check after downloading release.pem (proving both API
 #     resolution and asset fetch retried and succeeded without --retry).
 printf '503_then_200' > "$dl_state/mode"
 rm -f "$dl_state/count"
-dl503_rc=0
-dl503_err=$(
-  env -u QPK_INSTALL_DIR -u QPK_RELEASE_KEY -u QPK_RELEASE_KEY_SHA256 \
-    HOME="$work/dl503-home" PATH="$dl_fake_bin:/usr/bin:/bin" \
-    DL_MODE_FILE="$dl_state/mode" DL_COUNT_FILE="$dl_state/count" \
-    DL_RELEASE_DIR="$release" DL_VERSION="$version" \
-    sh -s -- --no-modify-path < scripts/install-qpk.sh 2>&1
-) || dl503_rc=$?
-if [[ "$dl503_rc" -eq 0 ]]; then
-  echo "expected test key fingerprint mismatch after download" >&2
+case_name=download-503-once
+expect_refusal env -u QPK_INSTALL_DIR -u QPK_RELEASE_KEY -u QPK_RELEASE_KEY_SHA256 \
+  HOME="$work/dl503-home" PATH="$dl_fake_bin:/usr/bin:/bin" \
+  DL_MODE_FILE="$dl_state/mode" DL_COUNT_FILE="$dl_state/count" \
+  DL_RELEASE_DIR="$release" DL_VERSION="$version" \
+  sh -s -- --no-modify-path < scripts/install-qpk.sh
+expect_message "publisher key fingerprint mismatch"
+test "$(cat "$dl_state/count")" -ge 3
+
+# 8. A macOS older than the programs need is named before one of them runs.
+if [[ "$(uname -s)" == Darwin ]]; then
+  case_name=old-macos
+  old_macos_bin="$work/old-macos-bin"
+  mkdir "$old_macos_bin"
+  printf '#!/bin/sh\necho 14.6.1\n' > "$old_macos_bin/sw_vers"
+  chmod +x "$old_macos_bin/sw_vers"
+  expect_refusal env PATH="$old_macos_bin:$PATH" QPK_INSTALL_DIR="$work/old-macos-install" \
+    "$TEST_INSTALLER" --release-dir "$release" --version "$version" --no-modify-path
+  expect_message "qpk $version needs macOS 15.0 or newer (this machine runs 14.6.1)"
+fi
+
+if [[ -n "$tracebacks$wrong_messages$unexpected_successes" ]]; then
+  echo "unexpected successes:${unexpected_successes:- none}" >&2
+  echo "installer failures with a Python traceback:${tracebacks:- none}" >&2
+  echo "installer failures without the expected message:${wrong_messages:- none}" >&2
   exit 1
 fi
-grep -Fq "publisher key fingerprint mismatch" <<< "$dl503_err"
-test "$(cat "$dl_state/count")" -ge 3
 fi
