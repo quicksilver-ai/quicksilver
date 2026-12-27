@@ -2,7 +2,7 @@
 
 //! `quickbatch` — Production Continuous Batching Scheduler & Slot Pool.
 //!
-//! Standalone serving scheduler package with zero GPU/runtime dependencies and a pinned C ABI v4
+//! Standalone serving scheduler package with zero GPU/runtime dependencies and a pinned C ABI v5
 //! (`include/quickbatch.h`) backed by `qslifecycle` (`Handle` / `SlotTable`), `quickcache`
 //! (`Ledger` / `RadixPrefixCache` / `restorePoint` / `StateKinds`), and `cabi_error`:
 //! - `slot_pool`: strict `free -> prefilling -> decoding -> finishing -> free` slot lifecycle
@@ -43,6 +43,7 @@ pub const RollbackResult = slot_pool.RollbackResult;
 pub const Scheduler = scheduler.Scheduler;
 pub const BatchScheduler = scheduler.Scheduler;
 pub const SchedulerConfig = scheduler.SchedulerConfig;
+pub const MEMORY_BUDGET_NOT_SET = scheduler.MEMORY_BUDGET_NOT_SET;
 pub const postWeightMemoryBudget = scheduler.postWeightMemoryBudget;
 pub const Bill = scheduler.Bill;
 pub const AdmissionVerdict = scheduler.AdmissionVerdict;

@@ -18,7 +18,7 @@ const llm = @import("llm.zig");
 const types = qs.types;
 const buffer_mod = qs.buffer;
 const encoder_mod = qs.encoder;
-const kernels = qs.kv.kernels;
+const kernels = @import("quickgroup_llm_host").kv;
 
 const Allocator = std.mem.Allocator;
 const Error = types.Error;
@@ -366,16 +366,6 @@ pub const KvPool = struct {
     fn vTensorInternal(self: *const KvPool, layer: u32) Error!Tensor {
         if (layer >= self.num_layers) return Error.InvalidShape;
         return self.v_layers[layer].asTensor(&self.layerDims(), self.dtype);
-    }
-
-    /// Test-only entrypoint running `src/kv/kernels.zig` defensive GPU bounds-guard checks
-    /// (negative/OOB `slot_mapping` and negative/OOB physical `block_tables` entries) without
-    /// exposing raw paged KV launchers outside `src/kv/`.
-    pub fn verifyKernelBoundsGuardsOnGpuForTest(ctx: *qs.Context, alloc: std.mem.Allocator) !void {
-        if (comptime !@import("builtin").is_test) {
-            @compileError("verifyKernelBoundsGuardsOnGpuForTest is test-only");
-        }
-        return kernels.verifyBoundsGuardsOnGpuForTest(ctx, alloc);
     }
 
     /// Read-only host snapshot of one layer's K and V cache buffers (`[num_pages, page_size, HKV, D]`).

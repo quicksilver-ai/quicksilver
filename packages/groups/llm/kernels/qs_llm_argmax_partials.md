@@ -54,7 +54,7 @@ None. `ARGMAX_PARTIALS_ENTRIES` in `packages/groups/llm/root.zig` lists the kern
 
 - Grid: `B` threadgroups of 256 threads, one per row.
 - Threadgroup memory: three arrays of 256 `u32`, 3,072 bytes.
-- `groupLlmArgmaxPartialsBundle` in `src/ext/llm.zig` names the source and the math mode for the compiler.
+- `groupLlmArgmaxPartialsBundle` in `packages/groups/llm/src/llm.zig` names the source and the math mode for the compiler.
 
 ## Exactness
 

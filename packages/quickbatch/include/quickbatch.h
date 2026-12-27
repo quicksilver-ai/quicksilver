@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 //
-// Quickbatch Public C ABI v4 — Continuous Batching Scheduler, KV/SSM Slot Pool & Radix Prefix Cache.
+// Quickbatch Public C ABI v5 — Continuous Batching Scheduler, KV/SSM Slot Pool & Radix Prefix Cache.
 // Pinned `extern "C"` ABI with fixed-width layouts for C, C++, Rust, Swift, Python, and Go FFI.
 //
 // Handle & Error Contract:
@@ -21,10 +21,14 @@ extern "C" {
 
 // ── Version, Constants & Status Codes ────────────────────────────────────────
 
-#define QB_ABI_VERSION          4u
+#define QB_ABI_VERSION          5u
 #define QB_MAX_BATCH_SIZE       64u
 #define QB_MAX_DECODE_SHARE_BPS 9000u
 #define QB_HANDLE_INVALID       UINT64_C(0x00000000FFFFFFFF)
+
+// `QbSchedulerConfig.memory_budget_bytes` for "no budget": only the page pool limits the memory.
+// `qb_scheduler_config_default` sets it. 0 means that nothing is left, so every request is refused.
+#define QB_MEMORY_BUDGET_NOT_SET UINT64_C(0xFFFFFFFFFFFFFFFF)
 
 // Declared model state kinds (`QbSchedulerConfig.state_kinds`, `qb_radix_create`, `qb_slot_pool_create`).
 // There is no default; 0 and any value other than these constants are rejected with invalid-arg.
@@ -189,10 +193,10 @@ typedef struct QbSchedulerConfig {
     uint32_t boundary_max_tail;               // offset 32
     uint32_t priority_max_tail;               // offset 36
     uint64_t bytes_per_page;                  // offset 40
-    uint64_t memory_budget_bytes;             // offset 48
+    uint64_t memory_budget_bytes;             // offset 48 (0 = nothing left; QB_MEMORY_BUDGET_NOT_SET = no budget)
     uint64_t radix_max_bytes;                 // offset 56
     uint32_t state_kinds;                     // offset 64 (QB_STATE_ATTENTION_ONLY=1 or QB_STATE_HYBRID=2; 0 invalid)
-    uint32_t abi_version;                     // offset 68 (must equal QB_ABI_VERSION=4)
+    uint32_t abi_version;                     // offset 68 (must equal QB_ABI_VERSION=5)
 } QbSchedulerConfig;                          // size 72
 
 typedef struct QbSubmitRequest {

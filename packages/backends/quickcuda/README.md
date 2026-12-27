@@ -46,14 +46,14 @@ cuda (plugin): UnsupportedOperation
 | Compile CUDA source with NVRTC | Works |
 | Run a kernel through the runtime | Fails when you submit it: `UnsupportedOperation` with the built-in backend, `CommandBufferCommitFailed` with the plugin |
 
-Two operations already have a CUDA kernel: `rmsNorm` in [src/ops.zig](../../../src/ops.zig), and `fusedGateUp` in [src/ext/llm.zig](../../../src/ext/llm.zig). They fail when you submit them. All other operations return `UnsupportedOperation` at once.
+Two operations already have a CUDA kernel: `rmsNorm` in [src/ops.zig](../../../src/ops.zig), and `fusedGateUp` in [packages/groups/llm/src/llm.zig](../../groups/llm/src/llm.zig). They fail when you submit them. All other operations return `UnsupportedOperation` at once.
 
 ## Main files
 
 | File | What it holds |
 | --- | --- |
 | [src/backend/cuda.zig](../../../src/backend/cuda.zig) | The backend. |
-| [src/cuda/](../../../src/cuda/) | The two kernels. |
+| [src/cuda/rmsnorm.cu](../../../src/cuda/rmsnorm.cu), [fused_gate_up.cu](../../groups/llm/src/fused_gate_up.cu) | The two kernels. |
 | [src/plugin.zig](src/plugin.zig) | Exports the backend as a plugin. |
 
 ## Errors

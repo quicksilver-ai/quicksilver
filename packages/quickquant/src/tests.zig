@@ -1274,3 +1274,12 @@ test "quickquant (#1815): SafetensorsWriter.writeToFile atomically replaces and 
         try std.testing.expect(std.mem.indexOf(u8, ent.name, ".fsopen-") == null);
     }
 }
+
+test "quickquant (#1860): formatWriteError distinguishes pre-rename failure from post-rename folder sync failure" {
+    var buf: [256]u8 = undefined;
+    const pre = qq.converter.formatWriteError(&buf, "out.gguf", false, error.FileSizeLimit);
+    try std.testing.expectEqualStrings("qquant convert: failed to write 'out.gguf': FileSizeLimit", pre);
+
+    const post = qq.converter.formatWriteError(&buf, "out.gguf", true, error.Io);
+    try std.testing.expectEqualStrings("qquant convert: 'out.gguf' written, folder sync failed: Io", post);
+}

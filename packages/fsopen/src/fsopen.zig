@@ -31,6 +31,7 @@ pub const Error = error{
     NotRegular,
     Changed,
     TooLarge,
+    FileSizeLimit,
     AccessDenied,
     ReadOnlyFs,
     NoSpace,
@@ -299,6 +300,7 @@ fn mapErrno(err: anytype) Error {
         .ACCES, .PERM => Error.AccessDenied,
         .ROFS => Error.ReadOnlyFs,
         .NOSPC, .DQUOT => Error.NoSpace,
+        .FBIG => Error.FileSizeLimit,
         .NAMETOOLONG => Error.PathEscape,
         .AGAIN => Error.Io,
         else => Error.Io,
@@ -1291,6 +1293,30 @@ fn replaceInParent(
         }, 0o600);
         if (open_res) |fd_opt| {
             if (fd_opt) |fd| {
+                // Hold an exclusive advisory lock on `tmp_fd` across write, sync, and rename so
+                // concurrent stale-temp sweeps never unlink an active temp file, while SIGINT /
+                // SIGKILL releases the lock immediately.
+                const locked = flockTry(fd, true) catch true;
+                if (!locked) {
+                    _ = std.c.close(fd);
+                    allocator.free(candidate);
+                    continue;
+                }
+                const fd_st = fstatFd(fd) catch {
+                    _ = std.c.close(fd);
+                    allocator.free(candidate);
+                    continue;
+                };
+                const path_st = statAtZ(parent_fd, candidate.ptr, false) catch {
+                    _ = std.c.close(fd);
+                    allocator.free(candidate);
+                    continue;
+                };
+                if (path_st.dev != fd_st.dev or path_st.ino != fd_st.ino) {
+                    _ = std.c.close(fd);
+                    allocator.free(candidate);
+                    continue;
+                }
                 tmp_fd = fd;
                 tmp_name_z = candidate;
                 created = true;
@@ -1306,40 +1332,40 @@ fn replaceInParent(
     if (!created) return Error.Io;
     defer allocator.free(tmp_name_z);
 
+    var fd_closed = false;
+    errdefer if (!fd_closed) {
+        _ = std.c.close(tmp_fd);
+    };
     var renamed = false;
     errdefer if (!renamed) {
         _ = c_sys.unlinkat(parent_fd, tmp_name_z.ptr, 0);
     };
 
-    {
-        var fd_closed = false;
-        errdefer if (!fd_closed) {
-            _ = std.c.close(tmp_fd);
-        };
+    // Best-effort cleanup of abandoned (unlocked) crash-leftover temps for this leaf.
+    _ = sweepUnlockedStaleTemps(allocator, parent_fd, leaf, tmp_name_z) catch 0;
 
-        const target_mode: std.c.mode_t = if (existing_mode) |m|
-            @intCast(m & 0o7777)
-        else blk_umask: {
-            const old_mask = c_sys.umask(0o077);
-            _ = c_sys.umask(old_mask);
-            break :blk_umask @intCast((@as(u32, 0o666) & ~@as(u32, @intCast(old_mask))) & 0o7777);
-        };
-        if (c_sys.fchmod(tmp_fd, target_mode) != 0) {
-            return mapErrno(std.posix.errno(@as(c_int, -1)));
-        }
-
-        for (chunks) |chunk| {
-            if (chunk.len > 0) try writeAllFd(tmp_fd, chunk);
-        }
-        _ = try syncFd(tmp_fd);
-        _ = std.c.close(tmp_fd);
-        fd_closed = true;
+    const target_mode: std.c.mode_t = if (existing_mode) |m|
+        @intCast(m & 0o7777)
+    else blk_umask: {
+        const old_mask = c_sys.umask(0o077);
+        _ = c_sys.umask(old_mask);
+        break :blk_umask @intCast((@as(u32, 0o666) & ~@as(u32, @intCast(old_mask))) & 0o7777);
+    };
+    if (c_sys.fchmod(tmp_fd, target_mode) != 0) {
+        return mapErrno(std.posix.errno(@as(c_int, -1)));
     }
+
+    for (chunks) |chunk| {
+        if (chunk.len > 0) try writeAllFd(tmp_fd, chunk);
+    }
+    _ = try syncFd(tmp_fd);
 
     const rrc = c_sys.renameat(parent_fd, tmp_name_z.ptr, parent_fd, leaf_z.ptr);
     if (rrc != 0) return mapErrno(std.posix.errno(rrc));
     renamed = true;
     if (renamed_out) |out| out.* = true;
+    _ = std.c.close(tmp_fd);
+    fd_closed = true;
     _ = try syncFd(parent_fd);
 }
 
@@ -1675,8 +1701,12 @@ fn replaceFileChunksTracked(
     }
 }
 
-/// Removes stale crash-leftover temp files matching `.<leaf[0..min(len,240)]>.fsopen-*` in `parent_fd`.
-pub fn removeStaleTemps(allocator: Allocator, parent_fd: Fd, name: []const u8) Error!usize {
+fn sweepUnlockedStaleTemps(
+    allocator: Allocator,
+    parent_fd: Fd,
+    name: []const u8,
+    skip_name: ?[]const u8,
+) Error!usize {
     if (!isSafePathComponent(name)) return Error.PathEscape;
     const prefix = try std.fmt.allocPrint(allocator, ".{s}.fsopen-", .{tempLeafPrefix(name)});
     defer allocator.free(prefix);
@@ -1691,6 +1721,9 @@ pub fn removeStaleTemps(allocator: Allocator, parent_fd: Fd, name: []const u8) E
     defer it.deinit();
     while (try it.next()) |ent| {
         if (ent.kind == .file and std.mem.startsWith(u8, ent.name, prefix)) {
+            if (skip_name) |sk| {
+                if (std.mem.eql(u8, ent.name, sk)) continue;
+            }
             try to_unlink.ensureUnusedCapacity(allocator, 1);
             to_unlink.appendAssumeCapacity(try allocator.dupe(u8, ent.name));
         }
@@ -1700,11 +1733,33 @@ pub fn removeStaleTemps(allocator: Allocator, parent_fd: Fd, name: []const u8) E
     for (to_unlink.items) |fname| {
         const z = try allocator.dupeSentinel(u8, fname, 0);
         defer allocator.free(z);
+        const cand_fd = openatRaw(parent_fd, z.ptr, .{
+            .ACCMODE = .RDONLY,
+            .NOFOLLOW = true,
+            .CLOEXEC = true,
+            .NONBLOCK = true,
+            .NOCTTY = true,
+        }, 0) catch continue;
+        defer _ = std.c.close(cand_fd);
+        const cst = fstatFd(cand_fd) catch continue;
+        if (cst.kind != .file) continue;
+        // Skip temp files still exclusively locked by an active concurrent writer
+        // (and fail closed if advisory locking is unsupported on this filesystem).
+        const locked = flockTry(cand_fd, true) catch false;
+        if (!locked) continue;
+        const cur = statAtZ(parent_fd, z.ptr, false) catch continue;
+        if (cur.kind != .file or cur.dev != cst.dev or cur.ino != cst.ino) continue;
         if (c_sys.unlinkat(parent_fd, z.ptr, 0) == 0) {
             removed += 1;
         }
     }
     return removed;
+}
+
+/// Removes stale crash-leftover temp files matching `.<leaf[0..min(len,240)]>.fsopen-*` in
+/// `parent_fd`, preserving any temp file currently locked by an active writer.
+pub fn removeStaleTemps(allocator: Allocator, parent_fd: Fd, name: []const u8) Error!usize {
+    return sweepUnlockedStaleTemps(allocator, parent_fd, name, null);
 }
 
 /// Opens `path` read-only with `O_NOFOLLOW | O_CLOEXEC` and flushes it to durable storage.
