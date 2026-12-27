@@ -43,6 +43,7 @@ pub const FetchError = error{
     PathEscape,
     GitMetadataPath,
     SecurityScanFailed,
+    NotStandalonePackage,
     BuildApprovalRequired,
     InvalidVersion,
     VersionResolutionFailed,
@@ -4700,6 +4701,16 @@ pub fn installDepWithOptions(
         nm
     else
         null;
+
+    if (effective_pkg_manifest) |pm| {
+        if (!pm.standalone and !dep.source_only) {
+            std.debug.print(
+                "qpk: '{s}' is an internal package and cannot be installed on its own; its README says how it is used\n",
+                .{pm.name},
+            );
+            return FetchError.NotStandalonePackage;
+        }
+    }
 
     // For non-git sources (`hf`, `url`, `path`), a declared `dep.version` range stays a
     // post-fetch check on the package's declared manifest version (M26). It can only refuse.

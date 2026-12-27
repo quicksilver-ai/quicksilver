@@ -51,6 +51,7 @@ Key conventions:
 - Always use `{ext}` in `library:` so `qpk` resolves `.dylib` on macOS and `.so` on Linux.
 - Declare `package.header` pointing to your umbrella C header (local `#include "..."` files are followed automatically by `qpk inspect`).
 - Document every exported C function or `extern const` symbol with an immediately preceding `//` or `/* ... */` comment (no blank line between the comment and the declaration).
+- Set `package.standalone: false` in a package that only works inside its own repository. `qpk` then refuses to install it and says so. A project can still take its source with `source_only: true` on the dependency.
 
 ### Model Engine Package with Optional Weights & Recipes (`kind: model`)
 

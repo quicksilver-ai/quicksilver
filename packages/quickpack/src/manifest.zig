@@ -28,7 +28,7 @@ pub const MANIFEST_ROOT_KEYS = [_][]const u8{
     "endpoints", "entrypoints", "bin",      "scripts",
 } ++ DepKind.SECTION_KEYS ++ [_][]const u8{"dependencies"};
 pub const PACKAGE_KEYS = [_][]const u8{
-    "name", "version", "description", "license", "publish", "kind", "header", "language", "cli", "tag_prefix",
+    "name", "version", "description", "license", "publish", "standalone", "kind", "header", "language", "cli", "tag_prefix",
 };
 pub const ENTRYPOINT_KEYS = [_][]const u8{ "library", "symbol", "shutdown_symbol", "build", "target", "arch" };
 pub const DEP_KEYS = [_][]const u8{
@@ -1514,6 +1514,8 @@ pub const Manifest = struct {
     package_header: ?[]u8 = null,
     tag_prefix: ?[]u8 = null,
     publishable: bool = true,
+    /// False for a package that only works inside its own repository; qpk refuses to install it (#1784).
+    standalone: bool = true,
     description: ?[]u8 = null,
     license: ?[]u8 = null,
     license_policy: ?license.LicensePolicy = null,
@@ -1728,6 +1730,9 @@ pub const Manifest = struct {
         } else if (root_map.getOptionalBool("publish", null) catch return error.InvalidManifest) |pb| {
             m.publishable = pb;
         }
+        if (pkg_map.getOptionalBool("standalone", null) catch return error.InvalidManifest) |st| {
+            m.standalone = st;
+        }
         if (pkg_map.getOptionalString("description", null) catch return error.InvalidManifest) |d| {
             m.description = try allocator.dupe(u8, d);
         }
@@ -1874,6 +1879,8 @@ pub const Manifest = struct {
             try qsyaml.writeScalar(w, l);
             try w.writeByte('\n');
         }
+
+        if (!self.standalone) try w.writeAll("  standalone: false\n");
 
         if (self.license_policy) |*lp| {
             try lp.serializeInto(w, allocator);
