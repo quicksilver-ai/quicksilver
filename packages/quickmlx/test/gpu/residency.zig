@@ -551,7 +551,7 @@ test "gpu: residency rev3.0 T1b (B1) and T2/Rule 2 (G015): mlx_empty stays idle,
         var cb_f = try ctx_f.beginCommandBuffer(false);
         {
             var enc_f = try cb_f.beginCompute();
-            try qs.ops.fillAny(ctx_f.dev, &ctx_f.pipelines, &enc_f, emp_t, -999.0);
+            try @import("quickgroup_ops_host").ops.fillAny(ctx_f.dev, &ctx_f.pipelines, &enc_f, emp_t, -999.0);
             enc_f.end();
         }
         _ = try cb_f.commitAndWait();

@@ -10,7 +10,7 @@ pub const rows = [_]Row{
     .{
         .id = "MO-1",
         .added_by = "mlx-order-pin",
-        .scope = &.{ "src/", "packages/quickllm/", "packages/quickmlx/", "packages/qs_test_support/", "tools/zigcheck/", "tests/abi_facts_tests.zig" },
+        .scope = &.{ "src/", "packages/quickllm/", "packages/quickmlx/", "packages/groups/llm/src/", "packages/groups/ops/src/","packages/qs_test_support/", "tools/zigcheck/", "tests/abi_facts_tests.zig" },
         .owners = &.{
             .{ .path = "src/types.zig" },
             .{ .path = "src/config.zig" },
@@ -82,11 +82,11 @@ pub const rows = [_]Row{
     .{
         .id = "TG-1",
         .added_by = "mlx-tg-owner",
-        .scope = &.{ "src/", "packages/quickllm/", "packages/quickmlx/", "packages/qs_test_support/", "tools/zigcheck/", "tests/abi_facts_tests.zig" },
+        .scope = &.{ "src/", "packages/quickllm/", "packages/quickmlx/", "packages/groups/", "packages/qs_test_support/", "tools/zigcheck/", "tests/abi_facts_tests.zig" },
         .owners = &.{
-            .{ .path = "src/ops.zig", .decl = "mlxThreadgroupThreads" },
-            .{ .path = "src/ops.zig", .decl = "mlxThreadgroupThreadsWithMax" },
-            .{ .path = "src/ops.zig", .decl = "mlxRequiredThreadgroupThreads" },
+            .{ .path = "packages/groups/ops/src/ops.zig", .decl = "mlxThreadgroupThreads" },
+            .{ .path = "packages/groups/ops/src/ops.zig", .decl = "mlxThreadgroupThreadsWithMax" },
+            .{ .path = "packages/groups/ops/src/ops.zig", .decl = "mlxRequiredThreadgroupThreads" },
         },
         .allow = &.{},
         .include_tests = false,
@@ -103,10 +103,10 @@ pub const rows = [_]Row{
         .rule = .{ .require_twin_namespace = .{
             .twin_namespace = "mlx_abi",
             .modules = &.{
-                .{ .path = "src/ops.zig", .receivers = &.{"ops"} },
+                .{ .path = "packages/groups/ops/src/ops.zig", .receivers = &.{"ops"} },
                 .{ .path = "packages/quickmlx/src/mlx_mxfp.zig", .receivers = &.{"mlx_mxfp"} },
-                .{ .path = "src/mlx_nax_gemm.zig", .receivers = &.{"mlx_nax_gemm"} },
-                .{ .path = "src/mlx_nax_sdpa.zig", .receivers = &.{"mlx_nax_sdpa"} },
+                .{ .path = "packages/groups/ops/src/mlx_nax_gemm.zig", .receivers = &.{"mlx_nax_gemm"} },
+                .{ .path = "packages/groups/ops/src/mlx_nax_sdpa.zig", .receivers = &.{"mlx_nax_sdpa"} },
             },
         } },
     },
@@ -174,7 +174,7 @@ test "live rows MO-1 and MO-2 (#562): ops and mlx_* cannot read the default orde
         "fn sigmoidRoute(dev: *const Device) bool { return dev.env.math_order == .mlx; }\n",
     };
     try std.testing.expectEqual(row1.rule.names_only_in_owners.names.len, bad_reads.len);
-    for ([_][]const u8{ "src/ops.zig", "packages/quickmlx/src/mlx.zig", "src/mlx_nax_qmm.zig" }) |path| {
+    for ([_][]const u8{ "packages/groups/ops/src/ops.zig", "packages/quickmlx/src/mlx.zig", "packages/groups/ops/src/mlx_nax_qmm.zig" }) |path| {
         for (bad_reads) |src| {
             try expectCleanParse(a, src);
             var rep = try zc.checkSource(a, path, src, &single1, NO_ALLOW);
@@ -221,7 +221,7 @@ test "live rows MO-1 and MO-2 (#562): ops and mlx_* cannot read the default orde
             var rep = try zc.checkSource(a, "packages/quickmlx/src/mlx.zig", src, &single2, NO_ALLOW);
             defer rep.deinit(a);
             try std.testing.expect(hasFindingId(&rep, "MO-2"));
-            var r_scope = try zc.checkSource(a, "src/ops.zig", src, &single2, NO_ALLOW);
+            var r_scope = try zc.checkSource(a, "packages/groups/ops/src/ops.zig", src, &single2, NO_ALLOW);
             defer r_scope.deinit(a);
             try std.testing.expect(!hasFindingId(&r_scope, "MO-2"));
         }
@@ -247,7 +247,7 @@ test "live rows MO-1 and MO-2 (#562): ops and mlx_* cannot read the default orde
         };
         for (bad_launches) |src| {
             try expectCleanParse(a, src);
-            var rep = try zc.checkSource(a, "src/ops.zig", src, &single_tg, NO_ALLOW);
+            var rep = try zc.checkSource(a, "packages/groups/ops/src/ops.zig", src, &single_tg, NO_ALLOW);
             defer rep.deinit(a);
             try std.testing.expect(hasFindingId(&rep, "TG-1"));
         }
@@ -258,7 +258,7 @@ test "live rows MO-1 and MO-2 (#562): ops and mlx_* cannot read the default orde
         };
         for (ok_launches) |src| {
             try expectCleanParse(a, src);
-            var rep = try zc.checkSource(a, "src/ops.zig", src, &single_tg, NO_ALLOW);
+            var rep = try zc.checkSource(a, "packages/groups/ops/src/ops.zig", src, &single_tg, NO_ALLOW);
             defer rep.deinit(a);
             try std.testing.expect(!hasFindingId(&rep, "TG-1"));
         }
@@ -314,10 +314,10 @@ test "live row MO-3 (#919): mlx.zig must call .mlx_abi twins instead of native o
             errdefer rep.deinit(alloc);
             var st = try zc.rules.RunState.init(alloc, rows_in, NO_ALLOW);
             defer st.deinit(alloc);
-            try zc.rules.checkBytes(alloc, "src/ops.zig", ops_stub, rows_in, NO_ALLOW, &st, &rep);
+            try zc.rules.checkBytes(alloc, "packages/groups/ops/src/ops.zig", ops_stub, rows_in, NO_ALLOW, &st, &rep);
             try zc.rules.checkBytes(alloc, "packages/quickmlx/src/mlx_mxfp.zig", mxfp_stub, rows_in, NO_ALLOW, &st, &rep);
-            try zc.rules.checkBytes(alloc, "src/mlx_nax_gemm.zig", gemm_stub, rows_in, NO_ALLOW, &st, &rep);
-            try zc.rules.checkBytes(alloc, "src/mlx_nax_sdpa.zig", sdpa_stub, rows_in, NO_ALLOW, &st, &rep);
+            try zc.rules.checkBytes(alloc, "packages/groups/ops/src/mlx_nax_gemm.zig", gemm_stub, rows_in, NO_ALLOW, &st, &rep);
+            try zc.rules.checkBytes(alloc, "packages/groups/ops/src/mlx_nax_sdpa.zig", sdpa_stub, rows_in, NO_ALLOW, &st, &rep);
             try zc.rules.checkBytes(alloc, "packages/quickmlx/src/mlx.zig", mlx_src, rows_in, NO_ALLOW, &st, &rep);
             try st.finalize(alloc, rows_in, NO_ALLOW, &rep);
             return rep;
@@ -328,15 +328,15 @@ test "live row MO-3 (#919): mlx.zig must call .mlx_abi twins instead of native o
     {
         const ok_src =
             \\fn ok() void {
-            \\    ext.ops.mlx_abi.sigmoid();
-            \\    _ = ext.ops.reduceAxisScratchElems();
+            \\    ops_host.ops.mlx_abi.sigmoid();
+            \\    _ = ops_host.ops.reduceAxisScratchElems();
             \\    root.mlx_mxfp.mlx_abi.quant();
             \\    _ = root.mlx_mxfp.Mode.mxfp8;
-            \\    root.mlx_nax_gemm.mlx_abi.bf16GemmMlxNax();
-            \\    root.mlx_nax_sdpa.mlx_abi.fullSdpaMlxNax();
+            \\    ops_host.mlx_nax_gemm.mlx_abi.bf16GemmMlxNax();
+            \\    ops_host.mlx_nax_sdpa.mlx_abi.fullSdpaMlxNax();
             \\}
             \\test "test block exempt" {
-            \\    ext.ops.sigmoid();
+            \\    ops_host.ops.sigmoid();
             \\}
             \\
         ;
@@ -347,11 +347,11 @@ test "live row MO-3 (#919): mlx.zig must call .mlx_abi twins instead of native o
 
     // Negative: direct native call or @field bypass on each of the 4 modules is refused by MO-3.
     const bad_cases = [_][]const u8{
-        "fn bad() void { ext.ops.sigmoid(); }\n",
+        "fn bad() void { ops_host.ops.sigmoid(); }\n",
         "fn bad() void { root.mlx_mxfp.quant(); }\n",
-        "fn bad() void { root.mlx_nax_gemm.bf16GemmMlxNax(); }\n",
-        "fn bad() void { root.mlx_nax_sdpa.fullSdpaMlxNax(); }\n",
-        "fn bad() void { @field(ext.ops, \"sigmoid\")(); }\n",
+        "fn bad() void { ops_host.mlx_nax_gemm.bf16GemmMlxNax(); }\n",
+        "fn bad() void { ops_host.mlx_nax_sdpa.fullSdpaMlxNax(); }\n",
+        "fn bad() void { @field(ops_host.ops, \"sigmoid\")(); }\n",
     };
     for (bad_cases) |bad_src| {
         var rep = try runCase(a, &single3, bad_src);

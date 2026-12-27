@@ -128,7 +128,7 @@ You must say which state your model has. `.attention_only` means a KV cache only
 | `ActiveLease` | A step of this sequence is not complete yet. |
 | `WrongThread` | Another thread made the call. One thread owns a ledger, unless you set `enforce_owner_thread` to false. |
 
-`attachPrefix` compares the tokens page by page and stops at the first difference. It then returns a smaller number, possibly 0, and no error.
+`attachPrefix` compares the tokens page by page and stops at the first difference. It then returns a smaller number, possibly 0, and no error. `attachWholePrefix` attaches all tokens, or changes nothing and returns `TokenMismatch`.
 
 The [KV ownership rules](../../docs/specs/kv-ownership.md) describe the contract in full.
 

@@ -408,8 +408,8 @@ qs_fusion_rmsnorm_q8_f32	qs_fusion_rdna_qwen4_aux.qk.hpp	gpu-test	any
 qs_fusion_rowdot_f32	qs_fusion_rdna_qwen4_aux.qk.hpp	gpu-test	any
 qs_fusion_scale_silu_q8_f32	qs_fusion_rdna_qwen4_aux.qk.hpp	gpu-test	any
 qs_fusion_swiglu_q8_f32	qs_fusion_rdna_qwen4_aux.qk.hpp	gpu-test	any
-qs_gather_mm_bf16	qs_elem_index_sort_quant.qk.hpp	gpu-test	any
-qs_gather_qmm_affine_bf16	qs_elem_index_sort_quant.qk.hpp	gpu-test	any
+qs_fus__elem_gather_mm_bf16	elem_gather_mm_bf16_metal.metal	gpu-test	any
+qs_fus__elem_gather_qmm_affine_bf16	elem_gather_qmm_affine_bf16_metal.metal	gpu-test	any
 qs_kv_append_bf16	qs_ops_layout.qk.hpp	gpu-test	any
 qs_kv_append_pair_bf16	qs_ops_layout.qk.hpp	gpu-test	any
 qs_llm_argmax_partials_f32	qs_llm_argmax_partials.qk.hpp	gpu-test	any

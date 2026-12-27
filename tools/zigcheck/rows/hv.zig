@@ -97,7 +97,7 @@ test "HV-1: refuses offset and stride casts to unsigned indices outside host_vie
     try std.testing.expectEqual(@as(usize, 0), hv1Count(&rep));
 
     // Outside packages/quickmlx/src/ the row does not apply.
-    var rep_out = try zc.checkSource(a, "src/ops.zig", red_cases[0], &single, NO_ALLOW);
+    var rep_out = try zc.checkSource(a, "packages/groups/ops/src/ops.zig", red_cases[0], &single, NO_ALLOW);
     defer rep_out.deinit(a);
     try std.testing.expectEqual(@as(usize, 0), hv1Count(&rep_out));
 }

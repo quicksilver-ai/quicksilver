@@ -7,6 +7,7 @@ const qs = @import("quicksilver");
 const quickllm = @import("quickllm");
 const quickcache = @import("quickcache");
 const ext_llm = @import("quickgroup_llm_host").llm;
+const ops_host = @import("quickgroup_ops_host");
 
 test {
     _ = @import("op_contract_tests.zig");
@@ -887,7 +888,7 @@ test "llm preflight: exhaustive 19,968-tuple comparison against legacy preflight
 
 test "llm preflight: every capability_only built-in is a subset of its launcher OpContract (or named unmigrated ops.* exception)" {
     const llm = quickllm.llm;
-    const ops_mod = qs.ops;
+    const ops_mod = ops_host.ops;
     const DTypeSet = qs.op_contract.DTypeSet;
 
     const Check = struct {
@@ -927,9 +928,9 @@ test "llm preflight: every capability_only built-in is a subset of its launcher 
                         try std.testing.expect(ext_llm.quant_linear_contract.kernels.get(.bf16_nn).len > 0);
                         try std.testing.expect(ext_llm.quant_linear_contract.kernels.get(.q4_g64_affine).len > 0);
                         try expectSubset(caps.dtypes, ext_llm.quant_linear_contract.args.get(.x).dtypes);
-                        try expectSubset(caps.dtypes, qs.ops.bf16_gemm_nt_contract.args.get(.x).dtypes);
-                        try expectSubset(caps.dtypes, qs.ops.bf16_gemm_nn_contract.args.get(.x).dtypes);
-                        try expectSubset(caps.dtypes, qs.ops.q4_g64_gemm_contract.args.get(.x).dtypes);
+                        try expectSubset(caps.dtypes, ops_host.ops.bf16_gemm_nt_contract.args.get(.x).dtypes);
+                        try expectSubset(caps.dtypes, ops_host.ops.bf16_gemm_nn_contract.args.get(.x).dtypes);
+                        try expectSubset(caps.dtypes, ops_host.ops.q4_g64_gemm_contract.args.get(.x).dtypes);
                         try std.testing.expectEqual(llm.stateModeBit(.none), caps.state_modes_mask);
                     },
                     .gated => {

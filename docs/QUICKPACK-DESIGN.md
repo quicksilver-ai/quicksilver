@@ -153,23 +153,24 @@ The command folder is `$HOME/.local/bin`. To use another folder, set `QPK_INSTAL
 
 ### PATH and shell start files
 
-**Ships.** A user install can add a `PATH` line to a shell start file. qpk calls this file a "shell profile" in its output. The qpk installer script, `scripts/install-qpk.sh`, adds the same line. After an install links at least one command, qpk writes `env` and `env.fish` into the command folder if they do not exist. When the command folder is not on `PATH`, qpk adds one line to each start file that the table lists for the shell that `$SHELL` names. It does not add the line twice, and it never removes it. To undo the edit, delete the line from the file.
+**Ships.** A user install can add a `PATH` line to a shell start file. qpk calls this file a "shell profile" in its output. The qpk installer script, `scripts/install-qpk.sh`, adds the same line. After an install links at least one command, qpk writes its own `qpk-env` and `qpk-env.fish` files into the command folder (replacing them whenever their content differs, never touching any existing `env` or `env.fish` owned by other tools). Each file adds the command folder only when `PATH` does not already contain it. When the command folder is not on `PATH`, qpk adds one line to each start file that the table lists for the shell that `$SHELL` names. It matches the line verbatim (so a hand-edited line is not recognized and a second line is added, which is harmless because `qpk-env` checks `PATH`), and it never removes it. To undo the edit, delete the line from the file. Symlinked start files (for example from a dotfile manager) are resolved once and updated when the target is a regular file owned and writable by the user, and qpk prints the real path that was changed; all other paths keep the no-symlink rule.
 
 | Shell | File | Line |
 |---|---|---|
-| zsh | `${ZDOTDIR:-$HOME}/.zshenv` | `. "$HOME/.local/bin/env"` |
-| bash | `~/.profile`, and `~/.bash_profile`, `~/.bash_login` and `~/.bashrc` when they exist | `. "$HOME/.local/bin/env"` |
-| fish | `${XDG_CONFIG_HOME:-~/.config}/fish/conf.d/qpk.fish` | `source "$HOME/.local/bin/env.fish"` |
-| other | `~/.profile` | `. "$HOME/.local/bin/env"` |
+| zsh | `${ZDOTDIR:-$HOME}/.zshenv` | `. "$HOME/.local/bin/qpk-env"` |
+| bash | `~/.profile`, and `~/.bash_profile`, `~/.bash_login` and `~/.bashrc` when they exist | `. "$HOME/.local/bin/qpk-env"` |
+| fish | `${XDG_CONFIG_HOME:-~/.config}/fish/conf.d/qpk.fish` | `source "$HOME/.local/bin/qpk-env.fish"` |
+| other | `~/.profile` | `. "$HOME/.local/bin/qpk-env"` |
 
-With a custom `QPK_INSTALL_DIR`, the line names that folder. qpk creates a missing `$ZDOTDIR` or `fish/conf.d` folder. In two cases qpk prints the line to add and continues:
+With a custom `QPK_INSTALL_DIR`, the line names that folder. qpk creates a missing `$ZDOTDIR` or `fish/conf.d` folder. In these cases qpk prints a note with the line to add and continues without failing the install:
 
-- It has no write permission for the start file or its folder.
-- `ZDOTDIR` or `XDG_CONFIG_HOME` is not an absolute path.
+- `qpk-env` or `qpk-env.fish` is a symlink or other non-regular file, or cannot be written.
+- It has no write permission for the start file (or symlink target) or its folder, or the start file is a dangling symlink or directory.
+- `HOME`, `ZDOTDIR`, or `XDG_CONFIG_HOME` is not an absolute path.
 
 On a read-only file system the command fails, but the install, the lock and `quickpack.yaml` are already written.
 
-To stop the start-file edits, pass `--no-modify-path` to `install`, or set `QPK_NO_MODIFY_PATH` to any non-empty value except `0`, `false` or `no`. qpk ignores letter case in this check. qpk then still writes the `env` files and prints the command that puts the folder on `PATH` in the current shell. `update` has no `--no-modify-path` flag, so only the variable stops its edits.
+To stop the start-file edits, pass `--no-modify-path` to `install`, or set `QPK_NO_MODIFY_PATH` to any non-empty value except `0`, `false` or `no`. qpk ignores letter case in this check. qpk then still writes `qpk-env` and `qpk-env.fish` and prints the command that puts the folder on `PATH` in the current shell. `update` has no `--no-modify-path` flag, so only the variable stops its edits.
 
 ### Zig check
 

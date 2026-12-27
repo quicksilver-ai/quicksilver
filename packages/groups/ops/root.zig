@@ -3,6 +3,9 @@
 
 const common_header = @import("quickgroup_common_header");
 pub const ops_abi = @import("qs_ops_abi.zig");
+/// The generated kernels that the host code of `src/ops.zig` and `src/mlx_nax_qmm.zig` dispatches.
+pub const ops_kernels = @import("ops_kernels.zig");
+pub const mlx_nax_qmm_kernels = @import("mlx_nax_qmm_kernels.zig");
 
 pub const ABI_HEADER_FILE: []const u8 = @embedFile("kernels/qs_ops_abi.h");
 const OPS_ABI_INLINE_HEADER: common_header.InlineHeader = .{
