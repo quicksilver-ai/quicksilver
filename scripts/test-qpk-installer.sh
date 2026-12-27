@@ -137,7 +137,7 @@ sign_release() (
   shasum -a 256 -c SHA256SUMS >/dev/null
 )
 install_staged() {
-  "$TEST_INSTALLER" --release-dir "$release" --version "$version" "$@"
+  "$TEST_INSTALLER" --release-dir "$release" --version "$version"
 }
 check_tool_versions() {
   local dir="$1" qpk_out dev_out
@@ -162,7 +162,7 @@ expect_message() {
   wrong_messages+=" $case_name"
 }
 expect_failure() {
-  expect_refusal install_staged "$@"
+  expect_refusal "$TEST_INSTALLER" --release-dir "$release" --version "$version" "$@"
   for tool in qpk quickdevice; do cmp "$work/$tool" "$QPK_INSTALL_DIR/$tool"; done
 }
 sign_release
