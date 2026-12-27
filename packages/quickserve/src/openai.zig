@@ -73,18 +73,18 @@ pub const InflightTracker = struct {
     pub const RegisterError = Allocator.Error || error{ServerShuttingDown};
 
     ctx: *anyopaque,
-    register_fn: *const fn (ctx: *anyopaque, req_id: u64, bridge: *stream_bridge.RequestBridge) RegisterError!void,
-    confirm_submitted_fn: ?*const fn (ctx: *anyopaque, req_id: u64, bridge: *stream_bridge.RequestBridge) void = null,
+    register_fn: *const fn (ctx: *anyopaque, req_id: u64) RegisterError!void,
+    confirm_submitted_fn: ?*const fn (ctx: *anyopaque, req_id: u64) void = null,
     unregister_fn: *const fn (ctx: *anyopaque, req_id: u64) void,
     client_fd: ?std.posix.fd_t = null,
 
-    pub fn register(self: InflightTracker, req_id: u64, bridge: *stream_bridge.RequestBridge) RegisterError!void {
-        return self.register_fn(self.ctx, req_id, bridge);
+    pub fn register(self: InflightTracker, req_id: u64) RegisterError!void {
+        return self.register_fn(self.ctx, req_id);
     }
 
-    pub fn confirmSubmitted(self: InflightTracker, req_id: u64, bridge: *stream_bridge.RequestBridge) void {
+    pub fn confirmSubmitted(self: InflightTracker, req_id: u64) void {
         if (self.confirm_submitted_fn) |f| {
-            f(self.ctx, req_id, bridge);
+            f(self.ctx, req_id);
         }
     }
 
@@ -1240,7 +1240,7 @@ pub const ActiveGeneration = struct {
 
         const req_id = host.allocRequestId();
         if (tracker) |t| {
-            t.register(req_id, bridge) catch |err| {
+            t.register(req_id) catch |err| {
                 gpa.destroy(bridge);
                 if (lp_ring_opt) |r| gpa.destroy(r);
                 return switch (err) {
@@ -1268,7 +1268,7 @@ pub const ActiveGeneration = struct {
             return .{ .err = mapVerdictError(submit_verdict) };
         }
         if (tracker) |t| {
-            t.confirmSubmitted(req_id, bridge);
+            t.confirmSubmitted(req_id);
         }
 
         var final_diag = diag_ctx;
@@ -1306,7 +1306,6 @@ pub const ActiveGeneration = struct {
     }
 
     pub fn cancelAndDrain(self: *ActiveGeneration) stream_bridge.TerminalState {
-        self.bridge.requestCancel();
         self.host.cancel(self.req_id);
         return self.bridge.waitFinished();
     }
@@ -1343,7 +1342,6 @@ pub const ActiveGeneration = struct {
     }
 
     pub fn deinit(self: *ActiveGeneration) void {
-        self.bridge.requestCancel();
         self.host.cancel(self.req_id);
         const drained = self.bridge.waitFinished();
         if (self.final_terminal == null) self.final_terminal = drained;

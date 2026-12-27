@@ -2608,6 +2608,7 @@ pub fn build(b: *std.Build) void {
                 .{ .name = "qsyaml", .module = core.qsyaml },
                 .{ .name = "quickformats", .module = core.quickformats },
                 .{ .name = "mlx_serve_text", .module = mst_mod },
+                .{ .name = "qsgate", .module = core.qsgate },
             },
         })
     else
@@ -3787,6 +3788,7 @@ pub fn build(b: *std.Build) void {
         });
         const quicktok_tests = addQsTest(b, "quicktok-test", quicktok_test_mod, filters);
         quicktok_test_step.dependOn(&b.addRunArtifact(quicktok_tests).step);
+        quicktok_test_step.dependOn(&b.addRunArtifact(addQsTest(b, "quicktok-unit-test", quicktok_mod, filters)).step);
         test_step.dependOn(quicktok_test_step);
 
         const quicktok_tsan_test_mod = b.createModule(.{
