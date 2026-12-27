@@ -605,7 +605,8 @@ class PackageArguments(unittest.TestCase):
 
     def pin_quickserve(self):
         """Declares `quickserve` as a local path, which the short name `qsrv` stands for."""
-        self.package("local-serve", self.declared("  kind: lib\n", "quickserve", self.BUILD))
+        pkg = self.package("local-serve", self.declared("  kind: lib\n  header: serve.h\n", "quickserve", self.BUILD))
+        (pkg/"serve.h").write_text("int demo_init(void);\n")
         self.manifest.write_text(self.manifest.read_text()+"libs:\n  quickserve:\n    source: path\n    path: ../local-serve\n")
         self.call("lock")
         return self.manifest.read_bytes()
@@ -667,11 +668,36 @@ class PackageArguments(unittest.TestCase):
 
     def test_short_name_reaches_declared_package(self):
         before = self.pin_quickserve()
-        for command in (("lock",), ("approve", "--update"), ("update",), ("why",), ("path",)):
+        for command in (("lock",), ("approve", "--update"), ("update",), ("why",), ("path",), ("inspect",)):
             for name in ("quickserve", "qsrv"):
                 with self.subTest(command=command, name=name):
                     self.call(*command, name)
                     self.assertEqual(self.manifest.read_bytes(), before)
+
+    def test_short_name_reaches_user_package(self):
+        pkg = self.package("quickserve", self.declared("  kind: lib\n", "quickserve"))
+        self.call("install", "-g", f"path:{pkg}")
+        user = Path(self.env["QUICKPACK_HOME"])/"global/quickpack.yaml"
+        before = user.read_bytes()
+        for command in ("install", "update"):
+            for name in ("quickserve", "qsrv"):
+                with self.subTest(command=command, name=name):
+                    self.call(command, "-g", name)
+                    self.assertEqual(user.read_bytes(), before)
+
+    def test_literal_name_wins_over_short_name(self):
+        self.package("other", self.declared("  kind: lib\n", "other"))
+        self.package("local-serve", self.declared("  kind: lib\n", "quickserve"))
+        self.manifest.write_text(self.manifest.read_text()+"libs:\n  quickserve:\n    source: path\n    path: ../local-serve\n"
+                                 "  qsrv:\n    source: path\n    path: ../other\n")
+        self.call("lock")
+        self.call("install")
+        self.call("install", "qsrv")
+        self.assertTrue(self.call("path", "qsrv").stdout.strip().endswith("/libs/qsrv"))
+        self.assertEqual((self.project/".quickpack/libs/qsrv/src.txt").read_text(), "other\n")
+        self.call("remove", "qsrv")
+        self.assertFalse((self.project/".quickpack/libs/qsrv").exists())
+        self.assertEqual((self.project/".quickpack/libs/quickserve/src.txt").read_text(), "local-serve\n")
 
 
 if __name__ == "__main__":
