@@ -228,6 +228,21 @@ pub const MetadataAsset = struct {
     /// `binaries`), unparseable versions, or unattested hardware features render the asset
     /// non-matching (fail-closed -> falls back to source build).
     pub fn matchesHost(self: *const MetadataAsset, host: PrebuiltHost) bool {
+        return self.matchesExceptOsVersion(host) and (self.min_os == null or self.compareHostOs(host) != .lt);
+    }
+
+    /// True if only the host's macOS version is too old for this asset.
+    fn needsNewerMacos(self: *const MetadataAsset, host: PrebuiltHost) bool {
+        return self.matchesExceptOsVersion(host) and self.min_os != null and self.compareHostOs(host) == .lt;
+    }
+
+    /// Compares the host's macOS version with `min_os`; `matchesExceptOsVersion` checked that both parse.
+    fn compareHostOs(self: *const MetadataAsset, host: PrebuiltHost) std.math.Order {
+        const host_v = binary_inspect.parseVersion(host.os_version).?;
+        return binary_inspect.compareVersion(host_v, binary_inspect.parseVersion(self.min_os.?).?);
+    }
+
+    fn matchesExceptOsVersion(self: *const MetadataAsset, host: PrebuiltHost) bool {
         if (!self.is_prebuilt) return false;
         if (self.has_unknown_constraint) return false;
         const os_s = self.os orelse return false;
@@ -238,9 +253,8 @@ pub const MetadataAsset = struct {
         // min_os: required on macOS, disallowed on Linux.
         if (std.mem.eql(u8, os_s, "macos")) {
             const min_os_s = self.min_os orelse return false;
-            const req_v = binary_inspect.parseVersion(min_os_s) orelse return false;
-            const host_v = binary_inspect.parseVersion(host.os_version) orelse return false;
-            if (binary_inspect.compareVersion(host_v, req_v) == .lt) return false;
+            if (binary_inspect.parseVersion(min_os_s) == null) return false;
+            if (binary_inspect.parseVersion(host.os_version) == null) return false;
         } else if (self.min_os != null) {
             return false;
         }
@@ -529,9 +543,16 @@ pub const ReleaseMetadata = struct {
             };
         }
         const src = self.findSourceArchive() orelse return null;
+        var needed_os: ?[]const u8 = null;
+        for (self.assets.items) |*as| {
+            if (as.needsNewerMacos(host)) needed_os = minVersionStr(needed_os, as.min_os);
+        }
         return .{
             .asset = src,
-            .selection_note = try a.dupe(u8, SOURCE_FALLBACK_NO_MATCH_NOTE),
+            .selection_note = if (needed_os) |v|
+                try std.fmt.allocPrint(a, "ready-built package needs macOS {s} or newer (this machine runs macOS {s}): building from source, needs Zig 0.17.1", .{ v, host.os_version })
+            else
+                try a.dupe(u8, SOURCE_FALLBACK_NO_MATCH_NOTE),
         };
     }
 
@@ -3346,10 +3367,31 @@ test "release_fetch (#1641): prebuilt constraint matrix (min_os, gpu_families, a
     {
         var old_os = m5_host;
         old_os.os_version = "26.1";
+        const want_note = "ready-built package needs macOS 26.2 or newer (this machine runs macOS 26.1): building from source, needs Zig 0.17.1";
         var ch = (try qmeta.selectArchiveForHost(a, old_os, false)).?;
         defer ch.deinit(a);
         try std.testing.expect(!ch.asset.is_prebuilt);
-        try std.testing.expectEqualStrings(SOURCE_FALLBACK_NO_MATCH_NOTE, ch.selection_note);
+        try std.testing.expectEqualStrings(want_note, ch.selection_note);
+
+        // A replay of the default lock, which names no archive, does the same.
+        var replay = (try qmeta.selectLockedArchiveForHost(a, null, "qwen4", old_os, false)).?;
+        defer replay.deinit(a);
+        try std.testing.expect(!replay.asset.is_prebuilt);
+        try std.testing.expectEqualStrings(want_note, replay.selection_note);
+
+        // On the wrong GPU, a newer macOS would not help, so the note does not name it.
+        old_os.gpu_family = "apple9";
+        var other_gpu = (try qmeta.selectArchiveForHost(a, old_os, false)).?;
+        defer other_gpu.deinit(a);
+        try std.testing.expectEqualStrings(SOURCE_FALLBACK_NO_MATCH_NOTE, other_gpu.selection_note);
+
+        for ([_][]const u8{ "26.2", "26.2.1", "26.10", "27.0" }) |v| {
+            var new_os = m5_host;
+            new_os.os_version = v;
+            var ok = (try qmeta.selectArchiveForHost(a, new_os, false)).?;
+            defer ok.deinit(a);
+            try std.testing.expect(ok.asset.is_prebuilt);
+        }
     }
 
     // 3. Apple9 -> source fallback.

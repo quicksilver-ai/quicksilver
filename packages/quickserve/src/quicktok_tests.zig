@@ -720,8 +720,14 @@ const ThinkEngineState = struct {
     last_tool_gate_opener: ?[]u32 = null,
     last_tool_gate_think_end: u32 = qe.no_token,
     cancelled: std.atomic.Value(bool) = .init(false),
+    /// Wait before each batch. The tokens then come from a thread of their own, after `submit` returned.
+    batch_delay_ms: u32 = 0,
+    emitter: ?std.Thread = null,
+    /// The server answered a token batch with `.stop`. `cancelled` does not show this: every request ends with a cancel.
+    stopped: std.atomic.Value(bool) = .init(false),
 
     fn deinit(self: *ThinkEngineState) void {
+        if (self.emitter) |t| t.join();
         if (self.last_prompt) |p| self.gpa.free(p);
         if (self.last_tool_gate_opener) |op| self.gpa.free(op);
     }
@@ -773,11 +779,25 @@ fn thinkSubmit(e: *anyopaque, id: u64, req: *const qe.Request, sink: qe.Sink) ca
 
     const prompt_len: u32 = @intCast(prompt.len);
     const want_lp = req.logprobs > 0;
+    if (st.batch_delay_ms == 0) {
+        thinkEmit(st, id, sink, prompt_len, want_lp);
+        return qe.Verdict.ok;
+    }
+    if (st.emitter) |t| t.join();
+    st.emitter = std.Thread.spawn(.{}, thinkEmit, .{ st, id, sink, prompt_len, want_lp }) catch {
+        st.emitter = null;
+        return qe.Verdict.refuse(.failed, "no thread");
+    };
+    return qe.Verdict.ok;
+}
+
+fn thinkEmit(st: *ThinkEngineState, id: u64, sink: qe.Sink, prompt_len: u32, want_lp: bool) void {
     const pref: qe.Event = .{ .kind = .prefilled, .prompt_tokens = prompt_len };
     if (sink.event(sink.ctx, id, &pref) == .go) {
         var lp_buf: [32]qe.Logprob = undefined;
         for (st.emit_batches) |batch| {
             std.debug.assert(batch.len <= lp_buf.len);
+            if (st.batch_delay_ms > 0) st.io.sleep(std.Io.Duration.fromMilliseconds(st.batch_delay_ms), .awake) catch break;
             var ev: qe.Event = .{ .kind = .tokens };
             ev.setTokens(batch);
             if (want_lp) {
@@ -786,7 +806,10 @@ fn thinkSubmit(e: *anyopaque, id: u64, req: *const qe.Request, sink: qe.Sink) ca
                 }
                 ev.setLogprobs(lp_buf[0..batch.len]);
             }
-            if (sink.event(sink.ctx, id, &ev) == .stop) break;
+            if (sink.event(sink.ctx, id, &ev) == .stop) {
+                st.stopped.store(true, .release);
+                break;
+            }
         }
     }
     var fin: qe.Event = .{ .kind = .finished, .reason = st.finish_reason, .prompt_tokens = prompt_len };
@@ -794,7 +817,6 @@ fn thinkSubmit(e: *anyopaque, id: u64, req: *const qe.Request, sink: qe.Sink) ca
         fin.finish_details = qe.encodeStrTrunc(qe.MAX_FINISH_DETAILS_BYTES, d);
     }
     _ = sink.event(sink.ctx, id, &fin);
-    return qe.Verdict.ok;
 }
 
 const think_engine_table: qe.Engine = .{
@@ -2582,7 +2604,11 @@ const HistoryServer = struct {
 
     /// The test starts `thread` itself.
     fn open(self: *HistoryServer, gpa: Allocator, io: std.Io, template: []const u8, prefix_cache: bool) !void {
-        self.qt_tok = try qt.Tokenizer.openJsonBytes(io, gpa, TOOL_CALLS_TOKENIZER_JSON);
+        return self.openWith(gpa, io, template, prefix_cache, TOOL_CALLS_TOKENIZER_JSON, qs.openai.DEFAULT_SSE_KEEP_ALIVE_MS);
+    }
+
+    fn openWith(self: *HistoryServer, gpa: Allocator, io: std.Io, template: []const u8, prefix_cache: bool, tokenizer_json: []const u8, sse_keep_alive_ms: u32) !void {
+        self.qt_tok = try qt.Tokenizer.openJsonBytes(io, gpa, tokenizer_json);
         errdefer self.qt_tok.deinit();
         self.qt_tpl = try qt.Template.open(gpa, template, null);
         errdefer self.qt_tpl.deinit();
@@ -2601,6 +2627,7 @@ const HistoryServer = struct {
             .port = 0,
             .chat_template = .{ .available = &self.chat_tpl },
             .diag_sink = &self.quiet_sink,
+            .sse_keep_alive_ms = sse_keep_alive_ms,
         });
     }
 
@@ -2698,6 +2725,196 @@ test "quickserve+quicktok: history_len stays 0 when the template or the engine g
         defer gpa.free(seen.prompt);
         try std.testing.expect(seen.prompt.len > 0);
         try std.testing.expectEqual(@as(u32, 0), seen.history_len);
+    }
+}
+
+const ONE_TOOL = "\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"get\",\"parameters\":{\"type\":\"object\"}}}]";
+const TWO_CALLS = "</think><tool_call>{\"name\":\"get\",\"arguments\":{\"a\":1}}</tool_call><tool_call>{\"name\":\"get\",\"arguments\":{\"a\":2}}</tool_call>";
+
+test "quickserve+quicktok (#1796): a silent stream gets keep-alive comments, while a tool call is held and before the first token" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var s: HistoryServer = undefined;
+    try s.openWith(gpa, io, QWEN_XML_TOOL_TEMPLATE, false, TOOL_CALLS_TOKENIZER_JSON, 5);
+    s.thread = try std.Thread.spawn(.{}, qs.HttpServer.serve, .{&s.srv});
+    defer s.stop();
+    const ids = try s.qt_tok.encodeAlloc(gpa, TWO_CALLS, .{ .add_special_tokens = false, .encode_special_tokens = false });
+    defer gpa.free(ids);
+    const held = try singleTokenBatchesAlloc(gpa, ids);
+    defer gpa.free(held);
+
+    for ([_]struct { batches: []const []const u32, delay_ms: u32, path: []const u8, body: []const u8, first: []const u8 }{
+        // Tokens arrive all the time, but their text is held until the calls are complete.
+        .{ .batches = held, .delay_ms = 2, .path = "/v1/chat/completions", .body = "\"messages\":[{\"role\":\"user\",\"content\":\"x\"}]," ++ ONE_TOOL, .first = "\"tool_calls\":[" },
+        // No token for a long time.
+        .{ .batches = &.{&.{ 4, 48 }}, .delay_ms = 100, .path = "/v1/chat/completions", .body = "\"messages\":[{\"role\":\"user\",\"content\":\"x\"}]", .first = "\"content\":\"H\"" },
+        .{ .batches = &.{&.{ 4, 48 }}, .delay_ms = 100, .path = "/v1/completions", .body = "\"prompt\":\"x\"", .first = "\"text\":\"" },
+    }) |c| {
+        errdefer std.debug.print("{s} {s}\n", .{ c.path, c.body });
+        s.st.emit_batches = c.batches;
+        s.st.batch_delay_ms = c.delay_ms;
+        const req = try std.fmt.allocPrint(gpa, "{{\"model\":\"qwen4-test\",\"stream\":true,{s}}}", .{c.body});
+        defer gpa.free(req);
+        var r = try postJson(gpa, io, s.srv.boundPort(), c.path, req);
+        defer r.deinit(gpa);
+        try std.testing.expectEqual(@as(u16, 200), r.status);
+        const first = std.mem.indexOf(u8, r.body, c.first) orelse return error.TestUnexpectedResult;
+        try std.testing.expect(std.mem.count(u8, r.body[0..first], ": keep-alive\n\n") >= 2);
+        // Every line is an event, a comment or empty: no comment is inside an event.
+        var lines = std.mem.splitScalar(u8, r.body, '\n');
+        while (lines.next()) |l| try std.testing.expect(l.len == 0 or std.mem.startsWith(u8, l, "data: ") or std.mem.eql(u8, l, ": keep-alive"));
+        try std.testing.expect(std.mem.endsWith(u8, r.body, "data: [DONE]\n\n"));
+    }
+}
+
+/// Counts the request lines of the log.
+const FinishLog = struct {
+    lines: std.atomic.Value(u32) = .init(0),
+    disconnected: std.atomic.Value(u32) = .init(0),
+
+    fn write(ctx: ?*anyopaque, bytes: []const u8) void {
+        const self: *FinishLog = @ptrCast(@alignCast(ctx.?));
+        if (std.mem.indexOf(u8, bytes, "finish=disconnected") != null) _ = self.disconnected.fetchAdd(1, .acq_rel);
+        if (std.mem.indexOf(u8, bytes, "finish=") != null) _ = self.lines.fetchAdd(1, .acq_rel);
+    }
+};
+
+test "quickserve+quicktok (#1796): a client that leaves while it only gets keep-alive comments cancels the engine" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var log: FinishLog = .{};
+    var s: HistoryServer = undefined;
+    try s.openWith(gpa, io, QWEN_XML_TOOL_TEMPLATE, false, TOOL_CALLS_TOKENIZER_JSON, 5);
+    s.quiet_sink = .{ .write_ctx = &log, .write_fn = FinishLog.write };
+    s.thread = try std.Thread.spawn(.{}, qs.HttpServer.serve, .{&s.srv});
+    defer s.stop();
+    // A tool call that stays open for all its tokens.
+    const digits: [400]u8 = comptime @splat('1');
+    const ids = try s.qt_tok.encodeAlloc(gpa, "</think><tool_call>{\"name\":\"get\",\"arguments\":{\"a\":" ++ digits, .{ .add_special_tokens = false, .encode_special_tokens = false });
+    defer gpa.free(ids);
+    const held = try singleTokenBatchesAlloc(gpa, ids);
+    defer gpa.free(held);
+
+    const body = "{\"model\":\"qwen4-test\",\"stream\":true,\"messages\":[{\"role\":\"user\",\"content\":\"x\"}]," ++ ONE_TOOL ++ "}";
+    for ([_]struct { batches: []const []const u32, delay_ms: u32, comments: usize }{
+        // The only token comes long after the client left.
+        .{ .batches = &.{&.{48}}, .delay_ms = 300, .comments = 1 },
+        // Tokens arrive all the time. After eight comments the tool call is open.
+        .{ .batches = held, .delay_ms = 2, .comments = 8 },
+    }, 1..) |c, n| {
+        errdefer std.debug.print("case {d}\n", .{n});
+        s.st.emit_batches = c.batches;
+        s.st.batch_delay_ms = c.delay_ms;
+        s.st.stopped.store(false, .release);
+
+        const addr = std.Io.net.IpAddress{ .ip4 = .loopback(s.srv.boundPort()) };
+        const client = try addr.connect(io, .{ .mode = .stream });
+        {
+            defer client.close(io);
+            var wbuf: [1024]u8 = undefined;
+            var sw = client.writer(io, &wbuf);
+            try sw.interface.print("POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: {d}\r\n\r\n{s}", .{ body.len, body });
+            try sw.interface.flush();
+            var rbuf: [1024]u8 = undefined;
+            var sr = client.reader(io, &rbuf);
+            var seen: std.ArrayList(u8) = .empty;
+            defer seen.deinit(gpa);
+            while (std.mem.count(u8, seen.items, ": keep-alive\n\n") < c.comments) {
+                const avail = try sr.interface.peekGreedy(1);
+                try seen.appendSlice(gpa, avail);
+                sr.interface.toss(avail.len);
+            }
+            // No token text went out before the client left.
+            try std.testing.expect(std.mem.indexOf(u8, seen.items, "tool_calls") == null);
+        }
+
+        const deadline = std.Io.Clock.awake.now(io).toMilliseconds() + 10_000;
+        while (log.lines.load(.acquire) < n) {
+            if (std.Io.Clock.awake.now(io).toMilliseconds() >= deadline) return error.TestUnexpectedResult;
+            io.sleep(std.Io.Duration.fromMilliseconds(5), .awake) catch {};
+        }
+        try std.testing.expect(s.st.stopped.load(.acquire));
+        try std.testing.expectEqual(@as(u32, @intCast(n)), log.disconnected.load(.acquire));
+        s.srv.waitConnectionsDrained();
+    }
+}
+
+test "quickserve+quicktok (#1796): tool call ids do not repeat after a restart" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    defer {
+        var it = seen.keyIterator();
+        while (it.next()) |k| gpa.free(k.*);
+        seen.deinit(gpa);
+    }
+    for (0..2) |_| {
+        var s: HistoryServer = undefined;
+        try s.open(gpa, io, QWEN_XML_TOOL_TEMPLATE, false);
+        s.thread = try std.Thread.spawn(.{}, qs.HttpServer.serve, .{&s.srv});
+        defer s.stop();
+        const ids = try s.qt_tok.encodeAlloc(gpa, TWO_CALLS, .{ .add_special_tokens = false, .encode_special_tokens = false });
+        defer gpa.free(ids);
+        const batches = try singleTokenBatchesAlloc(gpa, ids);
+        defer gpa.free(batches);
+        s.st.emit_batches = batches;
+        for ([_][]const u8{ "false", "true" }) |stream| {
+            const req = try std.fmt.allocPrint(gpa, "{{\"model\":\"qwen4-test\",\"stream\":{s},\"messages\":[{{\"role\":\"user\",\"content\":\"x\"}}],{s}}}", .{ stream, ONE_TOOL });
+            defer gpa.free(req);
+            var r = try postJson(gpa, io, s.srv.boundPort(), "/v1/chat/completions", req);
+            defer r.deinit(gpa);
+            var parts = std.mem.splitSequence(u8, r.body, "\"id\":\"call_");
+            _ = parts.next();
+            while (parts.next()) |p| {
+                const id = try gpa.dupe(u8, p[0 .. std.mem.indexOfScalar(u8, p, '"') orelse return error.TestUnexpectedResult]);
+                errdefer gpa.free(id);
+                const got = try seen.getOrPut(gpa, id);
+                try std.testing.expect(!got.found_existing);
+            }
+        }
+    }
+    // Two servers, two requests each, two calls each.
+    try std.testing.expectEqual(@as(u32, 8), seen.count());
+}
+
+test "quickserve+quicktok (#1796): streaming keeps the logprobs of tokens whose text goes out as a tool call or cleaned" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    for ([_]struct { template: []const u8, tokenizer: []const u8, reply: []const u8, calls: usize, content: []const u8 }{
+        .{ .template = QWEN_XML_TOOL_TEMPLATE, .tokenizer = TOOL_CALLS_TOKENIZER_JSON, .reply = TWO_CALLS, .calls = 2, .content = "" },
+        .{
+            .template = MUSE_ATEM_TOOL_TEMPLATE,
+            .tokenizer = MULTI_DIALECT_SPECIAL_TOKENIZER_JSON,
+            .reply = " to=self<|message|>Plan.<|eom|><|start|>assistant to=user<|message|>No call.<|eot|>",
+            .calls = 0,
+            .content = "No call.",
+        },
+    }) |c| {
+        errdefer std.debug.print("reply {s}\n", .{c.reply});
+        var s: HistoryServer = undefined;
+        try s.openWith(gpa, io, c.template, false, c.tokenizer, qs.openai.DEFAULT_SSE_KEEP_ALIVE_MS);
+        s.thread = try std.Thread.spawn(.{}, qs.HttpServer.serve, .{&s.srv});
+        defer s.stop();
+        const ids = try s.qt_tok.encodeAlloc(gpa, c.reply, .{ .add_special_tokens = false, .encode_special_tokens = false });
+        defer gpa.free(ids);
+        const batches = try singleTokenBatchesAlloc(gpa, ids);
+        defer gpa.free(batches);
+        s.st.emit_batches = batches;
+        const body = "\"model\":\"qwen4-test\",\"logprobs\":true,\"messages\":[{\"role\":\"user\",\"content\":\"x\"}]," ++ ONE_TOOL;
+        var r_ns = try postJson(gpa, io, s.srv.boundPort(), "/v1/chat/completions", "{" ++ body ++ "}");
+        defer r_ns.deinit(gpa);
+        const parsed = try qt.json.parseFromSlice(std.json.Value, gpa, r_ns.body, .{});
+        defer parsed.deinit();
+        const want = parsed.value.object.get("choices").?.array.items[0].object.get("logprobs").?.object.get("content").?.array.items.len;
+        try std.testing.expectEqual(ids.len, want);
+
+        var r_s = try postJson(gpa, io, s.srv.boundPort(), "/v1/chat/completions", "{\"stream\":true," ++ body ++ "}");
+        defer r_s.deinit(gpa);
+        var sse = try collectToolChatSse(gpa, r_s.body);
+        defer sse.deinit(gpa);
+        try std.testing.expectEqual(want, sse.logprob_count);
+        try std.testing.expectEqual(c.calls, sse.tool_call_chunks);
+        try std.testing.expectEqualStrings(c.content, sse.content);
     }
 }
 

@@ -40,6 +40,7 @@ pub const ServerConfig = struct {
     head_read_timeout_ms: u32 = DEFAULT_HEAD_READ_TIMEOUT_MS,
     body_idle_timeout_ms: u32 = DEFAULT_BODY_IDLE_TIMEOUT_MS,
     keep_alive_idle_timeout_ms: u32 = DEFAULT_KEEP_ALIVE_IDLE_TIMEOUT_MS,
+    sse_keep_alive_ms: u32 = openai.DEFAULT_SSE_KEEP_ALIVE_MS,
     api_key: ?[]const u8 = null,
     sampling_defaults: qe.Sampling = .{},
     chat_template: tokenizer.TemplateStatus = .unavailable,
@@ -721,6 +722,7 @@ pub const HttpServer = struct {
             .clock = self.config.diag_clock,
             .footprint = self.config.diag_footprint,
             .sink = self.config.diag_sink orelse &self.default_diag_sink,
+            .sse_keep_alive_ms = self.config.sse_keep_alive_ms,
         };
 
         // POST /tokenize
