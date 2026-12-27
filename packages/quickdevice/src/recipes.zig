@@ -180,37 +180,22 @@ pub fn parseFilenameVariant(path: []const u8) devmatch.ParseError!?[]const u8 {
     return stem[at + 1 ..];
 }
 
-/// Extracts the raw unparsed byte slice of top-level YAML block `<key>:` from `text`.
-/// Starts at the `<key>:` line and extends until the next non-indented top-level key or EOF.
-pub fn extractTopLevelBlockRaw(text: []const u8, key: []const u8) ?[]const u8 {
-    if (key.len == 0) return null;
+/// The raw text of the top-level block whose key is on line `key_line` (from 1), as the YAML parser reported it.
+/// The next line at column 0 that is not a comment ends the block.
+fn topLevelBlockRaw(text: []const u8, key_line: usize) []const u8 {
     var pos: usize = 0;
-    var start_opt: ?usize = null;
-    while (pos < text.len) {
-        const line_end_rel = std.mem.indexOfScalar(u8, text[pos..], '\n');
-        const line_end = if (line_end_rel) |rel| pos + rel else text.len;
-        const next_pos = if (line_end_rel != null) line_end + 1 else text.len;
-        const line = std.mem.trimEnd(u8, text[pos..line_end], "\r");
-
-        if (start_opt == null) {
-            if (line.len > key.len and std.mem.startsWith(u8, line, key) and line[key.len] == ':') {
-                const after = line[key.len + 1 ..];
-                if (after.len == 0 or after[0] == ' ' or after[0] == '\t' or after[0] == '#') {
-                    start_opt = pos;
-                }
-            }
-        } else {
-            // A non-empty, non-comment, column-0 line ends the top-level block.
-            if (line.len > 0 and line[0] != ' ' and line[0] != '\t' and line[0] != '#') {
-                return std.mem.trimEnd(u8, text[start_opt.?..pos], "\r\n");
-            }
+    var start: usize = 0;
+    var line_num: usize = 1;
+    while (pos < text.len) : (line_num += 1) {
+        const next = if (std.mem.indexOfScalarPos(u8, text, pos, '\n')) |nl| nl + 1 else text.len;
+        if (line_num == key_line) {
+            start = pos;
+        } else if (line_num > key_line and std.mem.indexOfScalar(u8, " \t#\r\n", text[pos]) == null) {
+            return std.mem.trimEnd(u8, text[start..pos], "\r\n");
         }
-        pos = next_pos;
+        pos = next;
     }
-    if (start_opt) |s| {
-        return std.mem.trimEnd(u8, text[s..], "\r\n");
-    }
-    return null;
+    return std.mem.trimEnd(u8, text[start..], "\r\n");
 }
 
 fn findKeyLine(map: *const qsyaml.Map, key: []const u8) ?usize {
@@ -337,12 +322,8 @@ fn parseSchema2RecipeDoc(
     }
 
     const payload_raw: []const u8 = if (payload_key) |pk| blk: {
-        if (root_map.get(pk) != null) {
-            if (extractTopLevelBlockRaw(raw, pk)) |slice| {
-                break :blk try prof.dupStr(allocator, slice);
-            }
-        }
-        break :blk "";
+        const line = findKeyLine(root_map, pk) orelse break :blk "";
+        break :blk try prof.dupStr(allocator, topLevelBlockRaw(raw, line));
     } else "";
     errdefer prof.freeStr(allocator, payload_raw);
 

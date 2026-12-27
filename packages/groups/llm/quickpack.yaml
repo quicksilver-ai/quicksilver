@@ -22,6 +22,11 @@ dependencies:
     repo: quicksilver-ai/quicksilver
     subdir: packages/groups/common
     version: "^0.1.0"
+  quickgroup-elem:
+    source: github
+    repo: quicksilver-ai/quicksilver
+    subdir: packages/groups/elem
+    version: "^0.1.0"
   quickgroup-fusion:
     source: github
     repo: quicksilver-ai/quicksilver

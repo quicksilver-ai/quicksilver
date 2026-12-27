@@ -1,15 +1,18 @@
-//! ext.llm and quickllm.llm.Step parity against llm_ref (L1.3, L1.4).
-//! New tests go in the matching src/gpu_tests/<area>.zig file.
+//! Fused LLM operations and quickllm.llm.Step parity against llm_ref (L1.3, L1.4).
+//! gpu_tests.zig imports this file.
 
 const std = @import("std");
 const qs = @import("quicksilver");
 const quickllm = @import("quickllm");
+const quickcache = @import("quickcache");
+const llm = @import("quickgroup_llm_host").llm;
+const llm_ref = @import("qs_test_support").llm_ref;
 const test_operands = @import("qs_test_support").test_operands;
 const common = @import("qs_test_support").gpu_common;
 
 test "gpu: ext.llm fused primitives (rmsNormResidual, swiglu, ropePagedKv + pagedGqa, moeRouteTopK, greedyArgmax, gdnStep, DoubleBufferedScheduler)" {
     const ext = qs.ext;
-    const ref = qs.llm_ref;
+    const ref = llm_ref;
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
 
@@ -24,22 +27,22 @@ test "gpu: ext.llm fused primitives (rmsNormResidual, swiglu, ropePagedKv + page
 
     // 1. rmsNormResidual (M=4, H=256): seeded non-uniform x, res, nw.
     const d_rm = try case.dims(.{ .M = 4, .H = 256 });
-    const x = try case.input("rm_x", .bfloat16, &.{ d_rm.M, d_rm.H }, .{ .layout = LS.fromContract(ext.llm.rms_norm_residual_contract, .x, .metal) });
-    const res = try case.input("rm_res", .bfloat16, &.{ d_rm.M, d_rm.H }, .{ .layout = LS.fromContract(ext.llm.rms_norm_residual_contract, .residual, .metal) });
-    const nw = try case.input("rm_nw", .bfloat16, &.{d_rm.H}, .{ .layout = LS.fromContract(ext.llm.rms_norm_residual_contract, .weight, .metal) });
-    const x_out = try case.output("rm_xout", .bfloat16, &.{ d_rm.M, d_rm.H }, .{ .layout = LS.fromContract(ext.llm.rms_norm_residual_contract, .x_out, .metal) });
-    const normed = try case.output("rm_normed", .bfloat16, &.{ d_rm.M, d_rm.H }, .{ .layout = LS.fromContract(ext.llm.rms_norm_residual_contract, .normed, .metal) });
+    const x = try case.input("rm_x", .bfloat16, &.{ d_rm.M, d_rm.H }, .{ .layout = LS.fromContract(llm.rms_norm_residual_contract, .x, .metal) });
+    const res = try case.input("rm_res", .bfloat16, &.{ d_rm.M, d_rm.H }, .{ .layout = LS.fromContract(llm.rms_norm_residual_contract, .residual, .metal) });
+    const nw = try case.input("rm_nw", .bfloat16, &.{d_rm.H}, .{ .layout = LS.fromContract(llm.rms_norm_residual_contract, .weight, .metal) });
+    const x_out = try case.output("rm_xout", .bfloat16, &.{ d_rm.M, d_rm.H }, .{ .layout = LS.fromContract(llm.rms_norm_residual_contract, .x_out, .metal) });
+    const normed = try case.output("rm_normed", .bfloat16, &.{ d_rm.M, d_rm.H }, .{ .layout = LS.fromContract(llm.rms_norm_residual_contract, .normed, .metal) });
 
     // 2. fusedSwiglu (M=4, 2*I=128 -> I=64): seeded non-uniform rows.
     const d_sw = try case.dims(.{ .M = 4, .I2 = 128, .I = 64 });
-    const gu = try case.input("sw_gu", .bfloat16, &.{ d_sw.M, d_sw.I2 }, .{ .layout = LS.fromContract(ext.llm.fused_gate_up_contract, .gate_up, .metal) });
-    const act = try case.output("sw_act", .bfloat16, &.{ d_sw.M, d_sw.I }, .{ .layout = LS.fromContract(ext.llm.fused_gate_up_contract, .out, .metal) });
+    const gu = try case.input("sw_gu", .bfloat16, &.{ d_sw.M, d_sw.I2 }, .{ .layout = LS.fromContract(llm.fused_gate_up_contract, .gate_up, .metal) });
+    const act = try case.output("sw_act", .bfloat16, &.{ d_sw.M, d_sw.I }, .{ .layout = LS.fromContract(llm.fused_gate_up_contract, .out, .metal) });
 
     // 3. moeRouteTopK (M=3, E=16, K=4): seeded non-uniform rows (distinct top-k per row).
     const d_moe = try case.dims(.{ .M = 3, .E = 16, .K = 4 });
-    const moe_logits = try case.input("moe_logits", .bfloat16, &.{ d_moe.M, d_moe.E }, .{ .layout = LS.fromContract(ext.llm.moe_route_topk_contract, .logits, .metal_f32) });
-    const moe_ids = try case.output("moe_ids", .int32, &.{ d_moe.M, d_moe.K }, .{ .layout = LS.fromContract(ext.llm.moe_route_topk_contract, .out_ids, .metal_f32) });
-    const moe_w = try case.output("moe_w", .float32, &.{ d_moe.M, d_moe.K }, .{ .layout = LS.fromContract(ext.llm.moe_route_topk_contract, .out_weights, .metal_f32) });
+    const moe_logits = try case.input("moe_logits", .bfloat16, &.{ d_moe.M, d_moe.E }, .{ .layout = LS.fromContract(llm.moe_route_topk_contract, .logits, .metal_f32) });
+    const moe_ids = try case.output("moe_ids", .int32, &.{ d_moe.M, d_moe.K }, .{ .layout = LS.fromContract(llm.moe_route_topk_contract, .out_ids, .metal_f32) });
+    const moe_w = try case.output("moe_w", .float32, &.{ d_moe.M, d_moe.K }, .{ .layout = LS.fromContract(llm.moe_route_topk_contract, .out_weights, .metal_f32) });
 
     // 4. greedyArgmax (B=3, V=1024): seeded non-uniform logits + explicit tie at row 0 (100 vs 500 -> must pick 100).
     const d_arg = try case.dims(.{ .B = 3, .V = 1024 });
@@ -52,11 +55,11 @@ test "gpu: ext.llm fused primitives (rmsNormResidual, swiglu, ropePagedKv + page
     lm_host[1024 + 777] = qs.f32ToBf16(8.0);
     lm_host[2048 + 313] = qs.f32ToBf16(9.25);
     const lm_logits = try case.input("lm_logits", .bfloat16, &.{ d_arg.B, d_arg.V }, .{
-        .layout = LS.fromContract(ext.llm.greedy_argmax_contract, .logits, .metal_bf16),
+        .layout = LS.fromContract(llm.greedy_argmax_contract, .logits, .metal_bf16),
         .set = .{ .literal_u16 = lm_host },
     });
-    const arg_ids = try case.output("arg_ids", .int32, &.{d_arg.B}, .{ .layout = LS.fromContract(ext.llm.greedy_argmax_contract, .out_ids, .metal_bf16) });
-    const arg_vals = try case.output("arg_vals", .float32, &.{d_arg.B}, .{ .layout = LS.fromContract(ext.llm.greedy_argmax_contract, .out_vals, .metal_bf16) });
+    const arg_ids = try case.output("arg_ids", .int32, &.{d_arg.B}, .{ .layout = LS.fromContract(llm.greedy_argmax_contract, .out_ids, .metal_bf16) });
+    const arg_vals = try case.output("arg_vals", .float32, &.{d_arg.B}, .{ .layout = LS.fromContract(llm.greedy_argmax_contract, .out_vals, .metal_bf16) });
 
     // 5. Ledger-backed KvPool + Step.ropePagedAppend + Step.pagedAttention via DoubleBufferedScheduler:
     //    B=2, SQ=3, HQ=8, HKV=4, D=64, page_size=5, num_pages=7.
@@ -71,7 +74,7 @@ test "gpu: ext.llm fused primitives (rmsNormResidual, swiglu, ropePagedKv + page
     const kv_M: usize = kv_B * kv_SQ;
     const total_slots: usize = kv_NP * kv_PS;
 
-    var kv_ledger = try qs.kv.Ledger.init(std.testing.allocator, .{
+    var kv_ledger = try quickcache.Ledger.init(std.testing.allocator, .{
         .max_slots = 4,
         .num_pages = @intCast(kv_NP),
         .page_size = @intCast(kv_PS),
@@ -109,9 +112,9 @@ test "gpu: ext.llm fused primitives (rmsNormResidual, swiglu, ropePagedKv + page
 
     // 6. gdnStep (B=2, H=3, DK=32, DV=36): seeded non-uniform q, k, v, decay, beta, and initial state.
     const d_gdn = try case.dims(.{ .B = 2, .H = 3, .DK = 32, .DV = 36 });
-    const gq = try case.input("gdn_q", .bfloat16, &.{ d_gdn.B, d_gdn.H, d_gdn.DK }, .{ .layout = LS.fromContract(ext.llm.gdn_step_contract, .q, .metal) });
-    const gk = try case.input("gdn_k", .bfloat16, &.{ d_gdn.B, d_gdn.H, d_gdn.DK }, .{ .layout = LS.fromContract(ext.llm.gdn_step_contract, .k, .metal) });
-    const gv = try case.input("gdn_v", .bfloat16, &.{ d_gdn.B, d_gdn.H, d_gdn.DV }, .{ .layout = LS.fromContract(ext.llm.gdn_step_contract, .v, .metal) });
+    const gq = try case.input("gdn_q", .bfloat16, &.{ d_gdn.B, d_gdn.H, d_gdn.DK }, .{ .layout = LS.fromContract(llm.gdn_step_contract, .q, .metal) });
+    const gk = try case.input("gdn_k", .bfloat16, &.{ d_gdn.B, d_gdn.H, d_gdn.DK }, .{ .layout = LS.fromContract(llm.gdn_step_contract, .k, .metal) });
+    const gv = try case.input("gdn_v", .bfloat16, &.{ d_gdn.B, d_gdn.H, d_gdn.DV }, .{ .layout = LS.fromContract(llm.gdn_step_contract, .v, .metal) });
     var gdn_rng = test_operands.Rng.init(0x5d9a_2106);
     var gdec_vals: [6]f32 = undefined;
     var gbeta_vals: [6]f32 = undefined;
@@ -120,26 +123,26 @@ test "gpu: ext.llm fused primitives (rmsNormResidual, swiglu, ropePagedKv + page
         bv.* = 0.15 + (gdn_rng.nextUnitF32() + 1.0) * 0.30;
     }
     const gdec = try case.input("gdn_dec", .float32, &.{ d_gdn.B, d_gdn.H }, .{
-        .layout = LS.fromContract(ext.llm.gdn_step_contract, .decay, .metal),
+        .layout = LS.fromContract(llm.gdn_step_contract, .decay, .metal),
         .set = .{ .literal_f32 = &gdec_vals },
     });
     const gbeta = try case.input("gdn_beta", .float32, &.{ d_gdn.B, d_gdn.H }, .{
-        .layout = LS.fromContract(ext.llm.gdn_step_contract, .beta, .metal),
+        .layout = LS.fromContract(llm.gdn_step_contract, .beta, .metal),
         .set = .{ .literal_f32 = &gbeta_vals },
     });
-    const gstate = try case.inout("gdn_state", .float32, &.{ d_gdn.B, d_gdn.H, d_gdn.DV, d_gdn.DK }, .{ .layout = LS.fromContract(ext.llm.gdn_step_contract, .state, .metal) });
+    const gstate = try case.inout("gdn_state", .float32, &.{ d_gdn.B, d_gdn.H, d_gdn.DV, d_gdn.DK }, .{ .layout = LS.fromContract(llm.gdn_step_contract, .state, .metal) });
     const gstate_ref = try std.testing.allocator.dupe(f32, try gstate.logical(f32));
     defer std.testing.allocator.free(gstate_ref);
-    const gout = try case.output("gdn_out", .bfloat16, &.{ d_gdn.B, d_gdn.H, d_gdn.DV }, .{ .layout = LS.fromContract(ext.llm.gdn_step_contract, .out, .metal) });
+    const gout = try case.output("gdn_out", .bfloat16, &.{ d_gdn.B, d_gdn.H, d_gdn.DV }, .{ .layout = LS.fromContract(llm.gdn_step_contract, .out, .metal) });
 
     {
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
-        try ext.llm.rmsNormResidual(ctx.dev, &ctx.pipelines, &enc, x.tensor, res.tensor, nw.tensor, x_out.tensor, normed.tensor, 1e-6);
-        try ext.llm.fusedSwiglu(ctx.dev, &ctx.pipelines, &enc, gu.tensor, act.tensor);
-        try ext.llm.moeRouteTopK(ctx.dev, &ctx.pipelines, &enc, moe_logits.tensor, null, moe_ids.tensor, moe_w.tensor, .{ .top_k = @intCast(d_moe.K) });
-        try ext.llm.greedyArgmax(ctx.dev, &ctx.pipelines, &enc, lm_logits.tensor, arg_ids.tensor, arg_vals.tensor);
-        try ext.llm.gdnStep(ctx.dev, &ctx.pipelines, &enc, gq.tensor, gk.tensor, gv.tensor, gdec.tensor, gbeta.tensor, gstate.tensor, gout.tensor);
+        try llm.rmsNormResidual(ctx.dev, &ctx.pipelines, &enc, x.tensor, res.tensor, nw.tensor, x_out.tensor, normed.tensor, 1e-6);
+        try llm.fusedSwiglu(ctx.dev, &ctx.pipelines, &enc, gu.tensor, act.tensor);
+        try llm.moeRouteTopK(ctx.dev, &ctx.pipelines, &enc, moe_logits.tensor, null, moe_ids.tensor, moe_w.tensor, .{ .top_k = @intCast(d_moe.K) });
+        try llm.greedyArgmax(ctx.dev, &ctx.pipelines, &enc, lm_logits.tensor, arg_ids.tensor, arg_vals.tensor);
+        try llm.gdnStep(ctx.dev, &ctx.pipelines, &enc, gq.tensor, gk.tensor, gv.tensor, gdec.tensor, gbeta.tensor, gstate.tensor, gout.tensor);
         enc.end();
         _ = try cb.commitAndWait();
     }
@@ -176,7 +179,7 @@ test "gpu: ext.llm fused primitives (rmsNormResidual, swiglu, ropePagedKv + page
     try std.testing.expectEqual(@as(u32, @intCast(kv_SQ)), try kv_ledger.seqLen(seq0));
     try std.testing.expectEqual(@as(u32, @intCast(kv_SQ)), try kv_ledger.seqLen(seq1));
 
-    // Verify EVERY element of EVERY output against independent `qs.llm_ref` CPU references
+    // Verify EVERY element of EVERY output against independent `llm_ref` CPU references
     // using analytical Higham floors (no hand-picked constant tolerances).
     // 1. rmsNormResidual
     const ref_xout = try std.testing.allocator.alloc(u16, @intCast(d_rm.M * d_rm.H));
@@ -522,7 +525,7 @@ fn expectF32Near(exp: f32, got: f32, abs_tol: f32, rel_tol: f32) !void {
 }
 
 test "gpu: L1.3 rmsNormResidual and fusedGeglu parity vs llm_ref" {
-    const ref = qs.llm_ref;
+    const ref = llm_ref;
     const LS = test_operands.LayoutSpec;
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
@@ -535,11 +538,11 @@ test "gpu: L1.3 rmsNormResidual and fusedGeglu parity vs llm_ref" {
         const M: usize = @intCast(d.M);
         const H: usize = @intCast(d.H);
 
-        const x = try case.input("x", .bfloat16, &.{ d.M, d.H }, .{ .layout = LS.fromContract(qs.ext.llm.rms_norm_residual_contract, .x, .metal) });
-        const residual = try case.input("residual", .bfloat16, &.{ d.M, d.H }, .{ .layout = LS.fromContract(qs.ext.llm.rms_norm_residual_contract, .residual, .metal) });
-        const weight = try case.input("weight", .bfloat16, &.{d.H}, .{ .layout = LS.fromContract(qs.ext.llm.rms_norm_residual_contract, .weight, .metal) });
-        const x_out = try case.output("x_out", .bfloat16, &.{ d.M, d.H }, .{ .layout = LS.fromContract(qs.ext.llm.rms_norm_residual_contract, .x_out, .metal) });
-        const normed = try case.output("normed", .bfloat16, &.{ d.M, d.H }, .{ .layout = LS.fromContract(qs.ext.llm.rms_norm_residual_contract, .normed, .metal) });
+        const x = try case.input("x", .bfloat16, &.{ d.M, d.H }, .{ .layout = LS.fromContract(llm.rms_norm_residual_contract, .x, .metal) });
+        const residual = try case.input("residual", .bfloat16, &.{ d.M, d.H }, .{ .layout = LS.fromContract(llm.rms_norm_residual_contract, .residual, .metal) });
+        const weight = try case.input("weight", .bfloat16, &.{d.H}, .{ .layout = LS.fromContract(llm.rms_norm_residual_contract, .weight, .metal) });
+        const x_out = try case.output("x_out", .bfloat16, &.{ d.M, d.H }, .{ .layout = LS.fromContract(llm.rms_norm_residual_contract, .x_out, .metal) });
+        const normed = try case.output("normed", .bfloat16, &.{ d.M, d.H }, .{ .layout = LS.fromContract(llm.rms_norm_residual_contract, .normed, .metal) });
 
         const x_orig = try std.testing.allocator.dupe(u16, try x.logical(u16));
         defer std.testing.allocator.free(x_orig);
@@ -549,11 +552,11 @@ test "gpu: L1.3 rmsNormResidual and fusedGeglu parity vs llm_ref" {
         defer std.testing.allocator.free(w_copy);
 
         const x_alias = try case.inout("x_alias", .bfloat16, &.{ d.M, d.H }, .{
-            .layout = LS.fromContract(qs.ext.llm.rms_norm_residual_contract, .x, .metal),
+            .layout = LS.fromContract(llm.rms_norm_residual_contract, .x, .metal),
             .set = .{ .literal_u16 = x_orig },
         });
         const normed_unweighted = try case.output("normed_unweighted", .bfloat16, &.{ d.M, d.H }, .{
-            .layout = LS.fromContract(qs.ext.llm.rms_norm_residual_contract, .normed, .metal),
+            .layout = LS.fromContract(llm.rms_norm_residual_contract, .normed, .metal),
         });
         const strided_w_base = try case.input("strided_w_base", .bfloat16, &.{@intCast(2 * H)}, .{ .layout = .packed_no_contract });
 
@@ -563,9 +566,9 @@ test "gpu: L1.3 rmsNormResidual and fusedGeglu parity vs llm_ref" {
         var strided_weight = strided_w_base.tensor;
         strided_weight.shape[0] = d.H;
         strided_weight.strides[0] = 2;
-        try std.testing.expectError(qs.Error.InvalidShape, qs.ext.llm.rmsNormResidual(ctx.dev, &ctx.pipelines, &enc, x.tensor, residual.tensor, strided_weight, x_out.tensor, normed.tensor, 1e-5));
-        try qs.ext.llm.rmsNormResidual(ctx.dev, &ctx.pipelines, &enc, x.tensor, residual.tensor, weight.tensor, x_out.tensor, normed.tensor, 1e-5);
-        try qs.ext.llm.rmsNormResidual(ctx.dev, &ctx.pipelines, &enc, x_alias.tensor, residual.tensor, null, x_alias.tensor, normed_unweighted.tensor, 1e-5);
+        try std.testing.expectError(qs.Error.InvalidShape, llm.rmsNormResidual(ctx.dev, &ctx.pipelines, &enc, x.tensor, residual.tensor, strided_weight, x_out.tensor, normed.tensor, 1e-5));
+        try llm.rmsNormResidual(ctx.dev, &ctx.pipelines, &enc, x.tensor, residual.tensor, weight.tensor, x_out.tensor, normed.tensor, 1e-5);
+        try llm.rmsNormResidual(ctx.dev, &ctx.pipelines, &enc, x_alias.tensor, residual.tensor, null, x_alias.tensor, normed_unweighted.tensor, 1e-5);
         enc.end();
         _ = try cb.commitAndWait();
 
@@ -607,16 +610,16 @@ test "gpu: L1.3 rmsNormResidual and fusedGeglu parity vs llm_ref" {
             v.* = qs.f32ToBf16(val);
         }
         const gu = try case.input("gu", .bfloat16, &.{ d.M, d.I2 }, .{
-            .layout = LS.fromContract(qs.ext.llm.fused_gate_up_contract, .gate_up, .metal),
+            .layout = LS.fromContract(llm.fused_gate_up_contract, .gate_up, .metal),
             .set = .{ .literal_u16 = gu_host },
         });
         const act = try case.output("act", .bfloat16, &.{ d.M, d.I }, .{
-            .layout = LS.fromContract(qs.ext.llm.fused_gate_up_contract, .out, .metal),
+            .layout = LS.fromContract(llm.fused_gate_up_contract, .out, .metal),
         });
 
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
-        try qs.ext.llm.fusedGeglu(ctx.dev, &ctx.pipelines, &enc, gu.tensor, act.tensor);
+        try llm.fusedGeglu(ctx.dev, &ctx.pipelines, &enc, gu.tensor, act.tensor);
         enc.end();
         _ = try cb.commitAndWait();
 
@@ -646,7 +649,7 @@ test "gpu: L1.3 rmsNormResidual and fusedGeglu parity vs llm_ref" {
 }
 
 test "gpu: L1.3 moeRouteTopK parity vs llm_ref (sigmoid+bias, renorm=false, tie-break, bf16 out)" {
-    const ref = qs.llm_ref;
+    const ref = llm_ref;
     const LS = test_operands.LayoutSpec;
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
@@ -674,22 +677,22 @@ test "gpu: L1.3 moeRouteTopK parity vs llm_ref (sigmoid+bias, renorm=false, tie-
     bias_host[37] = 0.0;
 
     const logits = try case.input("logits", .bfloat16, &.{ d.M, d.E }, .{
-        .layout = LS.fromContract(qs.ext.llm.moe_route_topk_contract, .logits, .metal_f32),
+        .layout = LS.fromContract(llm.moe_route_topk_contract, .logits, .metal_f32),
         .set = .{ .literal_u16 = &logits_host },
     });
     const bias = try case.input("bias", .float32, &.{d.E}, .{
-        .layout = LS.fromContract(qs.ext.llm.moe_route_topk_contract, .bias, .metal_f32),
+        .layout = LS.fromContract(llm.moe_route_topk_contract, .bias, .metal_f32),
         .set = .{ .literal_f32 = &bias_host },
     });
-    const ids = try case.output("ids", .int32, &.{ d.M, d.K }, .{ .layout = LS.fromContract(qs.ext.llm.moe_route_topk_contract, .out_ids, .metal_f32) });
-    const w_f32 = try case.output("w_f32", .float32, &.{ d.M, d.K }, .{ .layout = LS.fromContract(qs.ext.llm.moe_route_topk_contract, .out_weights, .metal_f32) });
-    const ids_bf = try case.output("ids_bf", .int32, &.{ d.M, d.K }, .{ .layout = LS.fromContract(qs.ext.llm.moe_route_topk_contract, .out_ids, .metal_bf16) });
-    const w_bf = try case.output("w_bf", .bfloat16, &.{ d.M, d.K }, .{ .layout = LS.fromContract(qs.ext.llm.moe_route_topk_contract, .out_weights, .metal_bf16) });
+    const ids = try case.output("ids", .int32, &.{ d.M, d.K }, .{ .layout = LS.fromContract(llm.moe_route_topk_contract, .out_ids, .metal_f32) });
+    const w_f32 = try case.output("w_f32", .float32, &.{ d.M, d.K }, .{ .layout = LS.fromContract(llm.moe_route_topk_contract, .out_weights, .metal_f32) });
+    const ids_bf = try case.output("ids_bf", .int32, &.{ d.M, d.K }, .{ .layout = LS.fromContract(llm.moe_route_topk_contract, .out_ids, .metal_bf16) });
+    const w_bf = try case.output("w_bf", .bfloat16, &.{ d.M, d.K }, .{ .layout = LS.fromContract(llm.moe_route_topk_contract, .out_weights, .metal_bf16) });
 
     var cb = try ctx.beginCommandBuffer(true);
     var enc = try cb.beginCompute();
-    try qs.ext.llm.moeRouteTopK(ctx.dev, &ctx.pipelines, &enc, logits.tensor, bias.tensor, ids.tensor, w_f32.tensor, .{ .top_k = K, .use_sigmoid = true, .renorm = false, .route_scale = 1.5 });
-    try qs.ext.llm.moeRouteTopK(ctx.dev, &ctx.pipelines, &enc, logits.tensor, bias.tensor, ids_bf.tensor, w_bf.tensor, .{ .top_k = K, .renorm = true });
+    try llm.moeRouteTopK(ctx.dev, &ctx.pipelines, &enc, logits.tensor, bias.tensor, ids.tensor, w_f32.tensor, .{ .top_k = K, .use_sigmoid = true, .renorm = false, .route_scale = 1.5 });
+    try llm.moeRouteTopK(ctx.dev, &ctx.pipelines, &enc, logits.tensor, bias.tensor, ids_bf.tensor, w_bf.tensor, .{ .top_k = K, .renorm = true });
     enc.end();
     _ = try cb.commitAndWait();
 
@@ -720,7 +723,7 @@ test "gpu: L1.3 moeRouteTopK parity vs llm_ref (sigmoid+bias, renorm=false, tie-
 }
 
 test "gpu: L1.3 ropePagedKvAppend and pagedGqaAttention parity vs llm_ref" {
-    const ref = qs.llm_ref;
+    const ref = llm_ref;
     const alloc = std.testing.allocator;
     var ctx = try qs.Context.init(alloc);
     defer ctx.deinit();
@@ -752,7 +755,7 @@ test "gpu: L1.3 ropePagedKvAppend and pagedGqaAttention parity vs llm_ref" {
         .map = .{ .literal = &[_]i32{ 0, 3, 7, 11, 15 } },
     });
 
-    var led1 = try qs.kv.Ledger.init(alloc, .{
+    var led1 = try quickcache.Ledger.init(alloc, .{
         .max_slots = 4,
         .num_pages = @intCast(num_pages),
         .page_size = @intCast(page_size),
@@ -923,7 +926,7 @@ test "gpu: L1.3 ropePagedKvAppend and pagedGqaAttention parity vs llm_ref" {
     const k_s1 = try case.input("pa_ks1", .bfloat16, &.{ 7, pd.HKV, pd.D }, .{ .layout = .packed_no_contract, .set = .{ .dist = .wide } });
     const v_s1 = try case.input("pa_vs1", .bfloat16, &.{ 7, pd.HKV, pd.D }, .{ .layout = .packed_no_contract });
 
-    var led2 = try qs.kv.Ledger.init(alloc, .{
+    var led2 = try quickcache.Ledger.init(alloc, .{
         .max_slots = 4,
         .num_pages = @intCast(pa_num_pages),
         .page_size = @intCast(page_size),
@@ -958,7 +961,7 @@ test "gpu: L1.3 ropePagedKvAppend and pagedGqaAttention parity vs llm_ref" {
 
     // Append seq0[0..4], then pad[0..4], then seq1[0..4], then seq0[4..9], then seq1[4..7].
     const chunks = [_]struct {
-        seq: qs.kv.SeqHandle,
+        seq: quickcache.SeqHandle,
         k_t: ?qs.Tensor,
         v_t: ?qs.Tensor,
         k_src: ?[]const u16,
@@ -1079,7 +1082,7 @@ test "gpu: L1.3 ropePagedKvAppend and pagedGqaAttention parity vs llm_ref" {
 }
 
 test "gpu: L1.3 gdnStep multi-step parity vs llm_ref" {
-    const ref = qs.llm_ref;
+    const ref = llm_ref;
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
     const LS = test_operands.LayoutSpec;
@@ -1098,14 +1101,14 @@ test "gpu: L1.3 gdnStep multi-step parity vs llm_ref" {
         const DK: usize = @intCast(d.DK);
         const DV: usize = @intCast(d.DV);
 
-        const state = try case.inout("state", .float32, &.{ d.B, d.H, d.DV, d.DK }, .{ .layout = LS.fromContract(qs.ext.llm.gdn_step_contract, .state, .metal) });
+        const state = try case.inout("state", .float32, &.{ d.B, d.H, d.DV, d.DK }, .{ .layout = LS.fromContract(llm.gdn_step_contract, .state, .metal) });
         const ref_state = try std.testing.allocator.dupe(f32, try state.logical(f32));
         defer std.testing.allocator.free(ref_state);
         // Track exact propagated per-element FP32 state error across recurrent steps.
         const state_err = try std.testing.allocator.alloc(f64, B * H * DV * DK);
         defer std.testing.allocator.free(state_err);
         @memset(state_err, 0.0);
-        const out = try case.output("out", .bfloat16, &.{ d.B, d.H, d.DV }, .{ .layout = LS.fromContract(qs.ext.llm.gdn_step_contract, .out, .metal) });
+        const out = try case.output("out", .bfloat16, &.{ d.B, d.H, d.DV }, .{ .layout = LS.fromContract(llm.gdn_step_contract, .out, .metal) });
 
         var scalar_rng = test_operands.Rng.init(cfg.seed ^ 0x1111);
         const step_tags = [_]struct { qn: []const u8, kn: []const u8, vn: []const u8, dn: []const u8, bn: []const u8 }{
@@ -1121,9 +1124,9 @@ test "gpu: L1.3 gdnStep multi-step parity vs llm_ref" {
         defer std.testing.allocator.free(state_floors);
 
         for (step_tags) |st| {
-            const q = try case.input(st.qn, .bfloat16, &.{ d.B, d.H, d.DK }, .{ .layout = LS.fromContract(qs.ext.llm.gdn_step_contract, .q, .metal) });
-            const k = try case.input(st.kn, .bfloat16, &.{ d.B, d.H, d.DK }, .{ .layout = LS.fromContract(qs.ext.llm.gdn_step_contract, .k, .metal) });
-            const v = try case.input(st.vn, .bfloat16, &.{ d.B, d.H, d.DV }, .{ .layout = LS.fromContract(qs.ext.llm.gdn_step_contract, .v, .metal) });
+            const q = try case.input(st.qn, .bfloat16, &.{ d.B, d.H, d.DK }, .{ .layout = LS.fromContract(llm.gdn_step_contract, .q, .metal) });
+            const k = try case.input(st.kn, .bfloat16, &.{ d.B, d.H, d.DK }, .{ .layout = LS.fromContract(llm.gdn_step_contract, .k, .metal) });
+            const v = try case.input(st.vn, .bfloat16, &.{ d.B, d.H, d.DV }, .{ .layout = LS.fromContract(llm.gdn_step_contract, .v, .metal) });
             var dec_vals: [6]f32 = undefined;
             var beta_vals: [6]f32 = undefined;
             for (&dec_vals, &beta_vals) |*dv, *bv| {
@@ -1131,17 +1134,17 @@ test "gpu: L1.3 gdnStep multi-step parity vs llm_ref" {
                 bv.* = 0.10 + (scalar_rng.nextUnitF32() + 1.0) * 0.40;
             }
             const decay = try case.input(st.dn, .float32, &.{ d.B, d.H }, .{
-                .layout = LS.fromContract(qs.ext.llm.gdn_step_contract, .decay, .metal),
+                .layout = LS.fromContract(llm.gdn_step_contract, .decay, .metal),
                 .set = .{ .literal_f32 = &dec_vals },
             });
             const beta = try case.input(st.bn, .float32, &.{ d.B, d.H }, .{
-                .layout = LS.fromContract(qs.ext.llm.gdn_step_contract, .beta, .metal),
+                .layout = LS.fromContract(llm.gdn_step_contract, .beta, .metal),
                 .set = .{ .literal_f32 = &beta_vals },
             });
 
             var cb = try ctx.beginCommandBuffer(true);
             var enc = try cb.beginCompute();
-            try qs.ext.llm.gdnStep(ctx.dev, &ctx.pipelines, &enc, q.tensor, k.tensor, v.tensor, decay.tensor, beta.tensor, state.tensor, out.tensor);
+            try llm.gdnStep(ctx.dev, &ctx.pipelines, &enc, q.tensor, k.tensor, v.tensor, decay.tensor, beta.tensor, state.tensor, out.tensor);
             enc.end();
             _ = try cb.commitAndWait();
 
@@ -1162,7 +1165,7 @@ test "gpu: L1.3 gdnStep multi-step parity vs llm_ref" {
 }
 
 test "gpu: L1.3 quickllm.llm.Step.linear Q4-G64, weight handle rebind and failed-step recovery" {
-    const ref = qs.llm_ref;
+    const ref = llm_ref;
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
 
@@ -1313,7 +1316,7 @@ test "gpu: L1.3 quickllm.llm.Step.linear Q4-G64, weight handle rebind and failed
 }
 
 test "gpu: L1.4 ext.llm fusedSwiglu and fusedGateUp parity vs llm_ref" {
-    const ref = qs.llm_ref;
+    const ref = llm_ref;
     const LS = test_operands.LayoutSpec;
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
@@ -1333,15 +1336,15 @@ test "gpu: L1.4 ext.llm fusedSwiglu and fusedGateUp parity vs llm_ref" {
             v.* = qs.f32ToBf16(val);
         }
         const gu = try case.input("gu", .bfloat16, &.{ d.M, d.I2 }, .{
-            .layout = LS.fromContract(qs.ext.llm.fused_gate_up_contract, .gate_up, .metal),
+            .layout = LS.fromContract(llm.fused_gate_up_contract, .gate_up, .metal),
             .set = .{ .literal_u16 = gu_host },
         });
         const act = try case.output("act", .bfloat16, &.{ d.M, d.I }, .{
-            .layout = LS.fromContract(qs.ext.llm.fused_gate_up_contract, .out, .metal),
+            .layout = LS.fromContract(llm.fused_gate_up_contract, .out, .metal),
         });
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
-        try qs.ext.llm.fusedSwiglu(ctx.dev, &ctx.pipelines, &enc, gu.tensor, act.tensor);
+        try llm.fusedSwiglu(ctx.dev, &ctx.pipelines, &enc, gu.tensor, act.tensor);
         enc.end();
         _ = try cb.commitAndWait();
         const ref_act = try std.testing.allocator.alloc(u16, M * I);
@@ -1366,7 +1369,7 @@ test "gpu: L1.4 ext.llm fusedSwiglu and fusedGateUp parity vs llm_ref" {
 }
 
 test "gpu: L1.4 ext.llm greedyArgmax parity vs llm_ref (bf16 and f32, tie-break)" {
-    const ref = qs.llm_ref;
+    const ref = llm_ref;
     const LS = test_operands.LayoutSpec;
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
@@ -1392,22 +1395,22 @@ test "gpu: L1.4 ext.llm greedyArgmax parity vs llm_ref (bf16 and f32, tie-break)
     logits_f32_host[V + 31] = 3.0;
 
     const logits_bf = try case.input("logits_bf", .bfloat16, &.{ d.B, d.V }, .{
-        .layout = LS.fromContract(qs.ext.llm.greedy_argmax_contract, .logits, .metal_bf16),
+        .layout = LS.fromContract(llm.greedy_argmax_contract, .logits, .metal_bf16),
         .set = .{ .literal_u16 = &logits_bf_host },
     });
     const logits_f32 = try case.input("logits_f32", .float32, &.{ d.B, d.V }, .{
-        .layout = LS.fromContract(qs.ext.llm.greedy_argmax_contract, .logits, .metal_f32),
+        .layout = LS.fromContract(llm.greedy_argmax_contract, .logits, .metal_f32),
         .set = .{ .literal_f32 = &logits_f32_host },
     });
-    const ids = try case.output("ids", .int32, &.{d.B}, .{ .layout = LS.fromContract(qs.ext.llm.greedy_argmax_contract, .out_ids, .metal_bf16) });
-    const vals = try case.output("vals", .float32, &.{d.B}, .{ .layout = LS.fromContract(qs.ext.llm.greedy_argmax_contract, .out_vals, .metal_bf16) });
-    const ids_f32 = try case.output("ids_f32", .int32, &.{d.B}, .{ .layout = LS.fromContract(qs.ext.llm.greedy_argmax_contract, .out_ids, .metal_f32) });
-    const vals_f32 = try case.output("vals_f32", .float32, &.{d.B}, .{ .layout = LS.fromContract(qs.ext.llm.greedy_argmax_contract, .out_vals, .metal_f32) });
+    const ids = try case.output("ids", .int32, &.{d.B}, .{ .layout = LS.fromContract(llm.greedy_argmax_contract, .out_ids, .metal_bf16) });
+    const vals = try case.output("vals", .float32, &.{d.B}, .{ .layout = LS.fromContract(llm.greedy_argmax_contract, .out_vals, .metal_bf16) });
+    const ids_f32 = try case.output("ids_f32", .int32, &.{d.B}, .{ .layout = LS.fromContract(llm.greedy_argmax_contract, .out_ids, .metal_f32) });
+    const vals_f32 = try case.output("vals_f32", .float32, &.{d.B}, .{ .layout = LS.fromContract(llm.greedy_argmax_contract, .out_vals, .metal_f32) });
 
     var cb = try ctx.beginCommandBuffer(true);
     var enc = try cb.beginCompute();
-    try qs.ext.llm.greedyArgmax(ctx.dev, &ctx.pipelines, &enc, logits_bf.tensor, ids.tensor, vals.tensor);
-    try qs.ext.llm.greedyArgmax(ctx.dev, &ctx.pipelines, &enc, logits_f32.tensor, ids_f32.tensor, vals_f32.tensor);
+    try llm.greedyArgmax(ctx.dev, &ctx.pipelines, &enc, logits_bf.tensor, ids.tensor, vals.tensor);
+    try llm.greedyArgmax(ctx.dev, &ctx.pipelines, &enc, logits_f32.tensor, ids_f32.tensor, vals_f32.tensor);
     enc.end();
     _ = try cb.commitAndWait();
 
@@ -1428,7 +1431,7 @@ test "gpu: L1.4 ext.llm greedyArgmax parity vs llm_ref (bf16 and f32, tie-break)
 }
 
 test "gpu: L1.4 ext.llm quantLinear parity vs llm_ref (bf16_nt, bf16_nn, q4_g64)" {
-    const ref = qs.llm_ref;
+    const ref = llm_ref;
     const LS = test_operands.LayoutSpec;
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
@@ -1444,9 +1447,9 @@ test "gpu: L1.4 ext.llm quantLinear parity vs llm_ref (bf16_nt, bf16_nn, q4_g64)
         const N: usize = @intCast(d.N);
         const K: usize = @intCast(d.K);
 
-        const x = try case.input("x", .bfloat16, &.{ d.M, d.K }, .{ .layout = LS.fromContract(qs.ext.llm.quant_linear_contract, .x, .bf16_nt) });
-        const w_nt = try case.input("w_nt", .bfloat16, &.{ d.N, d.K }, .{ .layout = LS.fromContract(qs.ext.llm.quant_linear_contract, .weight, .bf16_nt) });
-        const w_nn = try case.input("w_nn", .bfloat16, &.{ d.K, d.N }, .{ .layout = LS.fromContract(qs.ext.llm.quant_linear_contract, .weight, .bf16_nn) });
+        const x = try case.input("x", .bfloat16, &.{ d.M, d.K }, .{ .layout = LS.fromContract(llm.quant_linear_contract, .x, .bf16_nt) });
+        const w_nt = try case.input("w_nt", .bfloat16, &.{ d.N, d.K }, .{ .layout = LS.fromContract(llm.quant_linear_contract, .weight, .bf16_nt) });
+        const w_nn = try case.input("w_nn", .bfloat16, &.{ d.K, d.N }, .{ .layout = LS.fromContract(llm.quant_linear_contract, .weight, .bf16_nn) });
 
         const codes_h = try std.testing.allocator.alloc(u32, N * (K / 8));
         defer std.testing.allocator.free(codes_h);
@@ -1458,19 +1461,19 @@ test "gpu: L1.4 ext.llm quantLinear parity vs llm_ref (bf16_nt, bf16_nn, q4_g64)
         defer std.testing.allocator.free(biases_h);
         for (biases_h) |*v| v.* = qs.f32ToBf16(rng.nextUnitF32() * 0.5);
 
-        const codes = try case.input("codes", .uint32, &.{ d.N, @intCast(K / 8) }, .{ .layout = LS.fromContract(qs.ext.llm.quant_linear_contract, .weight, .q4_g64_affine), .set = .{ .literal_u32 = codes_h } });
-        const scales = try case.input("scales", .bfloat16, &.{ d.N, @intCast(K / 64) }, .{ .layout = LS.fromContract(qs.ext.llm.quant_linear_contract, .scales, .q4_g64_affine), .set = .{ .literal_u16 = scales_h } });
-        const biases = try case.input("biases", .bfloat16, &.{ d.N, @intCast(K / 64) }, .{ .layout = LS.fromContract(qs.ext.llm.quant_linear_contract, .biases, .q4_g64_affine), .set = .{ .literal_u16 = biases_h } });
+        const codes = try case.input("codes", .uint32, &.{ d.N, @intCast(K / 8) }, .{ .layout = LS.fromContract(llm.quant_linear_contract, .weight, .q4_g64_affine), .set = .{ .literal_u32 = codes_h } });
+        const scales = try case.input("scales", .bfloat16, &.{ d.N, @intCast(K / 64) }, .{ .layout = LS.fromContract(llm.quant_linear_contract, .scales, .q4_g64_affine), .set = .{ .literal_u16 = scales_h } });
+        const biases = try case.input("biases", .bfloat16, &.{ d.N, @intCast(K / 64) }, .{ .layout = LS.fromContract(llm.quant_linear_contract, .biases, .q4_g64_affine), .set = .{ .literal_u16 = biases_h } });
 
-        const y_nt = try case.output("y_nt", .bfloat16, &.{ d.M, d.N }, .{ .layout = LS.fromContract(qs.ext.llm.quant_linear_contract, .y, .bf16_nt) });
-        const y_nn = try case.output("y_nn", .bfloat16, &.{ d.M, d.N }, .{ .layout = LS.fromContract(qs.ext.llm.quant_linear_contract, .y, .bf16_nn) });
-        const y_q4 = try case.output("y_q4", .bfloat16, &.{ d.M, d.N }, .{ .layout = LS.fromContract(qs.ext.llm.quant_linear_contract, .y, .q4_g64_affine) });
+        const y_nt = try case.output("y_nt", .bfloat16, &.{ d.M, d.N }, .{ .layout = LS.fromContract(llm.quant_linear_contract, .y, .bf16_nt) });
+        const y_nn = try case.output("y_nn", .bfloat16, &.{ d.M, d.N }, .{ .layout = LS.fromContract(llm.quant_linear_contract, .y, .bf16_nn) });
+        const y_q4 = try case.output("y_q4", .bfloat16, &.{ d.M, d.N }, .{ .layout = LS.fromContract(llm.quant_linear_contract, .y, .q4_g64_affine) });
 
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
-        try qs.ext.llm.quantLinear(ctx.dev, &ctx.pipelines, &enc, x.tensor, .{ .format = .bf16_nt, .weight = w_nt.tensor }, y_nt.tensor, .fast_lossless);
-        try qs.ext.llm.quantLinear(ctx.dev, &ctx.pipelines, &enc, x.tensor, .{ .format = .bf16_nn, .weight = w_nn.tensor }, y_nn.tensor, .fast_lossless);
-        try qs.ext.llm.quantLinear(ctx.dev, &ctx.pipelines, &enc, x.tensor, .{ .format = .q4_g64_affine, .weight = codes.tensor, .scales = scales.tensor, .biases = biases.tensor }, y_q4.tensor, .fast_lossless);
+        try llm.quantLinear(ctx.dev, &ctx.pipelines, &enc, x.tensor, .{ .format = .bf16_nt, .weight = w_nt.tensor }, y_nt.tensor, .fast_lossless);
+        try llm.quantLinear(ctx.dev, &ctx.pipelines, &enc, x.tensor, .{ .format = .bf16_nn, .weight = w_nn.tensor }, y_nn.tensor, .fast_lossless);
+        try llm.quantLinear(ctx.dev, &ctx.pipelines, &enc, x.tensor, .{ .format = .q4_g64_affine, .weight = codes.tensor, .scales = scales.tensor, .biases = biases.tensor }, y_q4.tensor, .fast_lossless);
         enc.end();
         _ = try cb.commitAndWait();
 
@@ -1524,7 +1527,7 @@ test "gpu: L1.4 ext.llm quantLinear parity vs llm_ref (bf16_nt, bf16_nn, q4_g64)
 }
 
 test "gpu: L1.4 quickllm.llm.Step.rmsNorm, gated, add, gather, cast parity vs llm_ref" {
-    const ref = qs.llm_ref;
+    const ref = llm_ref;
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
     const step_pack: test_operands.LayoutSpec = .packed_no_contract;
@@ -1688,7 +1691,7 @@ test "gpu: L1.4 quickllm.llm.Step.rmsNorm, gated, add, gather, cast parity vs ll
 }
 
 test "gpu: L1.4 quickllm.llm.Step.linear bf16_nt/bf16_nn parity vs llm_ref" {
-    const ref = qs.llm_ref;
+    const ref = llm_ref;
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
     const step_pack: test_operands.LayoutSpec = .packed_no_contract;
@@ -1746,7 +1749,7 @@ test "gpu: L1.4 quickllm.llm.Step.linear bf16_nt/bf16_nn parity vs llm_ref" {
 }
 
 test "gpu: L1.4 quickllm.llm.Step.rope parity vs llm_ref (bf16/f32, neox/traditional, partial dims)" {
-    const ref = qs.llm_ref;
+    const ref = llm_ref;
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
     const LS = test_operands.LayoutSpec;
@@ -1875,7 +1878,7 @@ test "gpu: L1.4 quickllm.llm.Step.rope parity vs llm_ref (bf16/f32, neox/traditi
 }
 
 test "gpu: L1.4 ops.kvAppendPairBf16 and quickllm.llm.Step.attention parity vs llm_ref" {
-    const ref = qs.llm_ref;
+    const ref = llm_ref;
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
     var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x5d9a_0701 });
@@ -2051,7 +2054,7 @@ test "gpu: L1.4 ops.kvAppendPairBf16 and quickllm.llm.Step.attention parity vs l
 }
 
 test "gpu: L1.4 quickllm.llm.Step.groupedLinear, combine, topK, recurrent parity vs llm_ref" {
-    const ref = qs.llm_ref;
+    const ref = llm_ref;
     const LS = test_operands.LayoutSpec;
     const step_pack: test_operands.LayoutSpec = .packed_no_contract;
     var ctx = try qs.Context.init(std.testing.allocator);
@@ -2161,12 +2164,12 @@ test "gpu: L1.4 quickllm.llm.Step.groupedLinear, combine, topK, recurrent parity
 
     // Projection reassociation floor γ_K·Σ|x·w| per output (gather kernels sum K across 8 lanes);
     // combine is a route-order FMA chain of R terms, floor γ_R·Σ|w·x|.
-    const out_g = try case.output("out_g", .bfloat16, &.{ d.T, d.R, d.N }, .{ .layout = LS.fromContract(qs.ext.llm.grouped_contract, .out, .metal_bf16) });
-    const out_c = try case.output("out_c", .bfloat16, &.{ d.T, d.N }, .{ .layout = LS.fromContract(qs.ext.llm.combine_contract, .out, .metal) });
+    const out_g = try case.output("out_g", .bfloat16, &.{ d.T, d.R, d.N }, .{ .layout = LS.fromContract(llm.grouped_contract, .out, .metal_bf16) });
+    const out_c = try case.output("out_c", .bfloat16, &.{ d.T, d.N }, .{ .layout = LS.fromContract(llm.combine_contract, .out, .metal) });
     var cb = try ctx.beginCommandBuffer(true);
     var enc = try cb.beginCompute();
-    try qs.ext.llm.dispatchGrouped(ctx.dev, &ctx.pipelines, &enc, x.tensor, .{ .format = .bf16_nt, .weight = wb.tensor }, ids.tensor, out_g.tensor);
-    try qs.ext.llm.dispatchCombine(ctx.dev, &ctx.pipelines, &enc, out_g.tensor, wts.tensor, out_c.tensor);
+    try llm.dispatchGrouped(ctx.dev, &ctx.pipelines, &enc, x.tensor, .{ .format = .bf16_nt, .weight = wb.tensor }, ids.tensor, out_g.tensor);
+    try llm.dispatchCombine(ctx.dev, &ctx.pipelines, &enc, out_g.tensor, wts.tensor, out_c.tensor);
     enc.end();
     _ = try cb.commitAndWait();
     try out_g.expectBf16Floors(ref_bf, fl_bf, BF16_2ULP_REL);
