@@ -17,20 +17,37 @@ const qsgate = @import("qsgate");
 
 const Allocator = std.mem.Allocator;
 
+// fsopen's `macho.zig` owns the Mach-O and Fat header reader.
+const macho = fsopen.macho;
+pub const MH_MAGIC_64 = macho.MH_MAGIC_64;
+pub const MH_CIGAM_64 = macho.MH_CIGAM_64;
+pub const FAT_MAGIC = macho.FAT_MAGIC;
+pub const FAT_MAGIC_64 = macho.FAT_MAGIC_64;
+pub const CPU_TYPE_X86_64 = macho.CPU_TYPE_X86_64;
+pub const CPU_TYPE_ARM64 = macho.CPU_TYPE_ARM64;
+pub const LC_VERSION_MIN_MACOSX = macho.LC_VERSION_MIN_MACOSX;
+pub const LC_BUILD_VER_CMD = macho.LC_BUILD_VER_CMD;
+pub const MAX_HEADER_BYTES = macho.MAX_HEADER_BYTES;
+pub const MAX_FAT_ARCHES = macho.MAX_FAT_ARCHES;
+pub const VersionTriple = macho.VersionTriple;
+pub const Source = macho.Source;
+pub const decodeFatTableAlloc = macho.decodeFatTableAlloc;
+pub const parseMacho64Header = macho.parseMacho64Header;
+pub const MachoLoadCmdIter = macho.MachoLoadCmdIter;
+const parseFatHeader = macho.parseFatHeader;
+const decodeFatSliceAt = macho.decodeFatSliceAt;
+const decodeMachoVersion = macho.decodeMachoVersion;
+
+fn mapFsErr(err: fsopen.Error) Error {
+    return macho.mapFsErr(err);
+}
+
 // =============================================================================
-// Shared Mach-O / Fat / ELF constants (single owner)
+// Shared Mach-O / ELF constants (single owner)
 // =============================================================================
 
 pub const MH_MAGIC_32: u32 = 0xfeedface;
 pub const MH_CIGAM_32: u32 = 0xcefaedfe;
-pub const MH_MAGIC_64: u32 = 0xfeedfacf;
-pub const MH_CIGAM_64: u32 = 0xcffaedfe;
-pub const FAT_MAGIC: u32 = 0xcafebabe;
-pub const FAT_MAGIC_64: u32 = 0xcafebabf;
-
-pub const CPU_TYPE_X86_64: u32 = 0x01000007;
-pub const CPU_TYPE_ARM64: u32 = 0x0100000c;
-
 pub const MH_EXECUTE: u32 = 2;
 pub const MH_DYLIB: u32 = 6;
 
@@ -44,8 +61,6 @@ pub const LC_CODE_SIGNATURE: u32 = 0x0000001d;
 pub const LC_REEXPORT_DYLIB: u32 = 0x8000001f;
 pub const LC_LAZY_LOAD_DYLIB: u32 = 0x00000020;
 pub const LC_LOAD_UPWARD_DYLIB: u32 = 0x80000023;
-pub const LC_VERSION_MIN_MACOSX: u32 = 0x00000024;
-pub const LC_BUILD_VER_CMD: u32 = 0x00000032;
 
 pub const ELF_MAGIC = "\x7fELF";
 pub const ELFCLASS32: u8 = 1;
@@ -66,11 +81,9 @@ pub const DT_STRSZ: i64 = 10;
 pub const DT_RPATH: i64 = 15;
 pub const DT_RUNPATH: i64 = 29;
 
-pub const MAX_HEADER_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_ELF_PHDRS: u16 = 256;
 pub const MAX_ELF_DYN_ENTRIES: usize = 4096;
 pub const MAX_ELF_STRTAB_BYTES: usize = 4 * 1024 * 1024;
-pub const MAX_FAT_ARCHES: u32 = 16;
 const MAX_BINARY_FILE_BYTES: usize = 1024 * 1024 * 1024;
 
 // =============================================================================
@@ -80,12 +93,6 @@ const MAX_BINARY_FILE_BYTES: usize = 1024 * 1024 * 1024;
 pub const BinaryRole = enum {
     executable,
     shared_library,
-};
-
-pub const VersionTriple = struct {
-    major: u32,
-    minor: u32,
-    patch: u32,
 };
 
 pub const InspectPolicy = struct {
@@ -117,101 +124,9 @@ pub const Error = error{
     DisallowedRpath,
 };
 
-/// Single bounded binary reader abstraction over either an open `fsopen.Fd` or an in-memory slice.
-pub const Source = union(enum) {
-    fd: struct { fd: fsopen.Fd, size: u64 },
-    bytes: []const u8,
-
-    pub fn len(self: Source) u64 {
-        return switch (self) {
-            .fd => |f| f.size,
-            .bytes => |b| b.len,
-        };
-    }
-
-    pub fn readExact(self: Source, offset: u64, dst: []u8) Error!void {
-        const end = std.math.add(u64, offset, dst.len) catch return error.InvalidBinaryHeader;
-        if (end > self.len()) return error.InvalidBinaryHeader;
-        switch (self) {
-            .fd => |f| fsopen.preadExact(f.fd, offset, dst) catch |err| return mapFsErr(err),
-            .bytes => |b| {
-                const start: usize = std.math.cast(usize, offset) orelse return error.InvalidBinaryHeader;
-                const stop: usize = std.math.cast(usize, end) orelse return error.InvalidBinaryHeader;
-                @memcpy(dst, b[start..stop]);
-            },
-        }
-    }
-};
-
 // =============================================================================
 // Shared Mach-O / Fat / ELF walkers (used by inspect.zig, scanner.zig, Gate 3)
 // =============================================================================
-
-pub const FatSlice = struct {
-    cputype: u32,
-    offset: u64,
-    size: u64,
-};
-
-pub const FatHeaderInfo = struct {
-    is_fat64: bool,
-    nfat: u32,
-};
-
-pub fn parseFatHeader(lead: []const u8) ?FatHeaderInfo {
-    if (lead.len < 8) return null;
-    const magic_be = std.mem.readInt(u32, lead[0..4], .big);
-    const is_fat64 = switch (magic_be) {
-        FAT_MAGIC => false,
-        FAT_MAGIC_64 => true,
-        else => return null,
-    };
-    const nfat = std.mem.readInt(u32, lead[4..8], .big);
-    return .{ .is_fat64 = is_fat64, .nfat = nfat };
-}
-
-fn decodeFatSliceAt(table: []const u8, is_fat64: bool, i: usize, total_len: u64) ?FatSlice {
-    const entry_sz: usize = if (is_fat64) 32 else 20;
-    const eoff = i * entry_sz;
-    if (eoff + entry_sz > table.len) return null;
-    const cpu = std.mem.readInt(u32, table[eoff..][0..4], .big);
-    const s_off: u64 = if (is_fat64)
-        std.mem.readInt(u64, table[eoff + 8 ..][0..8], .big)
-    else
-        std.mem.readInt(u32, table[eoff + 8 ..][0..4], .big);
-    const s_sz: u64 = if (is_fat64)
-        std.mem.readInt(u64, table[eoff + 16 ..][0..8], .big)
-    else
-        std.mem.readInt(u32, table[eoff + 12 ..][0..4], .big);
-    const s_end, const ov = @addWithOverflow(s_off, s_sz);
-    if (ov != 0 or s_end > total_len) return null;
-    return .{ .cputype = cpu, .offset = s_off, .size = s_sz };
-}
-
-/// Decodes a Universal/Fat Mach-O slice table from `src`, validating every slice's
-/// bounds against `src.len()`. Caller owns the returned slice.
-pub fn decodeFatTableAlloc(a: Allocator, src: Source, max_arches: u32) Error![]FatSlice {
-    if (src.len() < 8) return error.InvalidBinaryHeader;
-    var lead: [8]u8 = undefined;
-    try src.readExact(0, &lead);
-    const fh = parseFatHeader(&lead) orelse return error.WrongOsOrArch;
-    if (fh.nfat == 0 or fh.nfat > max_arches) return error.InvalidBinaryHeader;
-    const entry_sz: usize = if (fh.is_fat64) 32 else 20;
-    const table_len = std.math.mul(usize, fh.nfat, entry_sz) catch return error.InvalidBinaryHeader;
-    const table_end = std.math.add(u64, 8, table_len) catch return error.InvalidBinaryHeader;
-    if (table_end > src.len()) return error.InvalidBinaryHeader;
-
-    const table = try a.alloc(u8, table_len);
-    defer a.free(table);
-    try src.readExact(8, table);
-
-    const out = try a.alloc(FatSlice, fh.nfat);
-    errdefer a.free(out);
-    for (0..fh.nfat) |i| {
-        out[i] = decodeFatSliceAt(table, fh.is_fat64, i, src.len()) orelse return error.InvalidBinaryHeader;
-    }
-    return out;
-}
 
 /// Checks thin Mach-O 32/64 header magic and `filetype == MH_DYLIB`.
 pub fn isThinMachoDylib(hdr: []const u8) bool {
@@ -245,80 +160,6 @@ pub fn isValidMachoSharedLib(bytes: []const u8, max_arches: u32) bool {
     }
     return true;
 }
-
-pub const Macho64Header = struct {
-    endian: std.builtin.Endian,
-    cputype: u32,
-    filetype: u32,
-    ncmds: u32,
-    sizeofcmds: u32,
-    cmds_end: usize,
-};
-
-pub fn parseMacho64Header(hdr32: []const u8, slice_size: u64) Error!Macho64Header {
-    if (hdr32.len < 32 or slice_size < 32) return error.InvalidBinaryHeader;
-    const magic_le = std.mem.readInt(u32, hdr32[0..4], .little);
-    const endian: std.builtin.Endian = if (magic_le == MH_MAGIC_64)
-        .little
-    else if (magic_le == MH_CIGAM_64)
-        .big
-    else
-        return error.WrongOsOrArch;
-    const cputype = std.mem.readInt(u32, hdr32[4..8], endian);
-    const filetype = std.mem.readInt(u32, hdr32[12..16], endian);
-    const ncmds = std.mem.readInt(u32, hdr32[16..20], endian);
-    const sizeofcmds = std.mem.readInt(u32, hdr32[20..24], endian);
-    const cmds_end_u64 = std.math.add(u64, 32, sizeofcmds) catch return error.InvalidBinaryHeader;
-    if (cmds_end_u64 > slice_size or cmds_end_u64 > MAX_HEADER_BYTES) return error.InvalidBinaryHeader;
-    const cmds_end: usize = std.math.cast(usize, cmds_end_u64) orelse return error.InvalidBinaryHeader;
-    return .{
-        .endian = endian,
-        .cputype = cputype,
-        .filetype = filetype,
-        .ncmds = ncmds,
-        .sizeofcmds = sizeofcmds,
-        .cmds_end = cmds_end,
-    };
-}
-
-pub const MachoLoadCmd = struct {
-    cmd: u32,
-    offset: usize,
-    size: usize,
-};
-
-pub const MachoLoadCmdIter = struct {
-    bytes: []const u8,
-    endian: std.builtin.Endian,
-    cmds_end: usize,
-    remaining: u32,
-    offset: usize = 32,
-
-    pub fn init(bytes: []const u8, hdr: Macho64Header) Error!MachoLoadCmdIter {
-        if (hdr.cmds_end > bytes.len) return error.InvalidBinaryHeader;
-        return .{
-            .bytes = bytes,
-            .endian = hdr.endian,
-            .cmds_end = hdr.cmds_end,
-            .remaining = hdr.ncmds,
-            .offset = 32,
-        };
-    }
-
-    pub fn next(self: *MachoLoadCmdIter) Error!?MachoLoadCmd {
-        if (self.remaining == 0) return null;
-        if (self.offset + 8 > self.cmds_end) return error.InvalidBinaryHeader;
-        const cmd = std.mem.readInt(u32, self.bytes[self.offset..][0..4], self.endian);
-        const cmdsize = std.mem.readInt(u32, self.bytes[self.offset + 4 ..][0..4], self.endian);
-        if (cmdsize < 8) return error.InvalidBinaryHeader;
-        const next_off = std.math.add(usize, self.offset, cmdsize) catch return error.InvalidBinaryHeader;
-        if (next_off > self.cmds_end) return error.InvalidBinaryHeader;
-        const out: MachoLoadCmd = .{ .cmd = cmd, .offset = self.offset, .size = cmdsize };
-        self.offset = next_off;
-        self.remaining -= 1;
-        return out;
-    }
-};
 
 pub const ElfHeaderInfo = struct {
     ei_class: u8,
@@ -499,14 +340,6 @@ fn extractCStringInSlice(buf: []const u8, offset: usize) ?[]const u8 {
     const tail = buf[offset..];
     const nul = std.mem.indexOfScalar(u8, tail, 0) orelse tail.len;
     return tail[0..nul];
-}
-
-fn decodeMachoVersion(packed_ver: u32) VersionTriple {
-    return .{
-        .major = (packed_ver >> 16) & 0xffff,
-        .minor = (packed_ver >> 8) & 0xff,
-        .patch = packed_ver & 0xff,
-    };
 }
 
 // =============================================================================
@@ -773,15 +606,6 @@ pub fn inspectBinarySource(a: Allocator, src: Source, policy: InspectPolicy) Err
 
 pub fn inspectBinaryBytes(a: Allocator, bytes: []const u8, policy: InspectPolicy) Error!InspectResult {
     return inspectBinarySource(a, .{ .bytes = bytes }, policy);
-}
-
-fn mapFsErr(err: fsopen.Error) Error {
-    return switch (err) {
-        fsopen.Error.OutOfMemory => error.OutOfMemory,
-        fsopen.Error.PathEscape, fsopen.Error.IsSymlink => error.PathEscape,
-        fsopen.Error.NotRegular => error.NotRegular,
-        else => error.IoFailed,
-    };
 }
 
 /// Opens `rel_path` beneath `dir_fd` with `fsopen` (`O_NOFOLLOW`, regular-file verified)
@@ -1336,7 +1160,7 @@ test "binary_inspect: inspectBinaryFile validates ELF64 role, DT_NEEDED, DT_RUNP
     }));
 }
 
-test "error-path: decodeFatTableAlloc, parseMacho64Header, parseElfHeader, inspectBinarySource, inspectBinaryBytes, inspectBinaryFile, TestBuilders.buildSyntheticMachoAlloc, TestBuilders.buildSyntheticFatAlloc, TestBuilders.buildSyntheticElfAlloc, TestBuilders.writeAndInspect" {
+test "error-path: parseElfHeader, inspectBinarySource, inspectBinaryBytes, inspectBinaryFile, TestBuilders.buildSyntheticMachoAlloc, TestBuilders.buildSyntheticFatAlloc, TestBuilders.buildSyntheticElfAlloc, TestBuilders.writeAndInspect" {
     const a = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -1369,6 +1193,10 @@ test "error-path: decodeFatTableAlloc, parseMacho64Header, parseElfHeader, inspe
             const slices = try decodeFatTableAlloc(alloc, .{ .bytes = f_bytes }, MAX_FAT_ARCHES);
             defer alloc.free(slices);
             _ = try parseMacho64Header(m_bytes, m_bytes.len);
+            const v15: VersionTriple = .{ .major = 15, .minor = 0, .patch = 0 };
+            if (@import("builtin").cpu.arch == .aarch64) try std.testing.expectEqual(v15, (try macho.readMinMacos(alloc, .{ .bytes = f_bytes })).?);
+            try std.testing.expectEqual(v15, (try macho.readMinMacos(alloc, .{ .bytes = m_bytes })).?);
+            try std.testing.expectError(error.WrongOsOrArch, macho.readMinMacos(alloc, .{ .bytes = e_bytes }));
             _ = try parseElfHeader(e_bytes, e_bytes.len, MAX_ELF_PHDRS);
             try std.testing.expect(isValidMachoSharedLib(m_bytes, MAX_FAT_ARCHES));
             try std.testing.expect(isValidMachoSharedLib(f_bytes, MAX_FAT_ARCHES));
