@@ -8835,7 +8835,7 @@ fn printDamaged(store_root: []const u8, err: anyerror) void {
 // project lock is a regular file so it remains portable through source control.
 /// Reconciles user-scope command links from the live `.quickpack/` tree when in user
 /// scope and either transaction recovery ran or `.qpk-bins-dirty` is present (#1624).
-fn reconcileUserScopeFromLiveStore(
+pub fn reconcileUserScopeFromLiveStore(
     a: Allocator,
     io: std.Io,
     home_env: home_env_mod.HomeEnv,

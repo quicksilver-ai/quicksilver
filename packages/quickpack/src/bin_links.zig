@@ -45,6 +45,7 @@ pub const Error = error{
     BinTargetNotExecutable,
     ForeignCommandExists,
     IoFailed,
+    NoSpace,
 };
 
 pub const SyncResult = struct {
@@ -119,7 +120,7 @@ const BinAnchor = struct {
 fn mapFsErr(err: fsopen.Error, context_path: []const u8) Error {
     if (err == fsopen.Error.OutOfMemory) return error.OutOfMemory;
     std.debug.print("qpk: failed to access '{s}' ({s})\n", .{ context_path, @errorName(err) });
-    return error.IoFailed;
+    return if (err == fsopen.Error.NoSpace) error.NoSpace else error.IoFailed;
 }
 
 fn canonicalPathOrDup(a: Allocator, path: []const u8) Allocator.Error![]u8 {
@@ -643,6 +644,7 @@ fn unwrapOptionalRc(res: RcError!RcUpdateStatus) Error!RcUpdateStatus {
         error.BinTargetNotExecutable => error.BinTargetNotExecutable,
         error.ForeignCommandExists => error.ForeignCommandExists,
         error.IoFailed => error.IoFailed,
+        error.NoSpace => error.NoSpace,
     };
 }
 

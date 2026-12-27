@@ -1875,16 +1875,21 @@ pub fn makeTempDir(allocator: Allocator, parent: []const u8, prefix: []const u8)
     return path;
 }
 
+/// The next name `<prefix><6-hex>` to try. Another process can have the same one.
+fn tempNameAlloc(allocator: Allocator, prefix: []const u8, attempt: u32) Allocator.Error![:0]u8 {
+    const pid: u32 = @bitCast(c_sys.getpid());
+    const seq = g_tmp_seq.fetchAdd(1, .monotonic);
+    const tag: u24 = @truncate((seq ^ (@as(u64, pid) << 8)) +% attempt);
+    return std.fmt.allocPrintSentinel(allocator, "{s}{x:0>6}", .{ prefix, tag }, 0);
+}
+
 /// Creates a unique empty directory `<prefix><6-hex>` directly under `dir_fd` via `mkdirat(2)`
 /// (retrying on `EEXIST`) and returns its leaf name.
 pub fn makeTempDirAt(allocator: Allocator, dir_fd: Fd, prefix: []const u8) Error![:0]u8 {
     if (!isSafePathComponent(prefix)) return Error.PathEscape;
-    const pid: u32 = @bitCast(c_sys.getpid());
     var attempt: u32 = 0;
     while (attempt < 64) : (attempt += 1) {
-        const seq = g_tmp_seq.fetchAdd(1, .monotonic);
-        const tag: u24 = @truncate((seq ^ (@as(u64, pid) << 8)) +% attempt);
-        const candidate = try std.fmt.allocPrintSentinel(allocator, "{s}{x:0>6}", .{ prefix, tag }, 0);
+        const candidate = try tempNameAlloc(allocator, prefix, attempt);
         const rc = c_sys.mkdirat(dir_fd, candidate.ptr, 0o700);
         if (rc == 0) return candidate;
         const e = std.posix.errno(rc);
@@ -1908,12 +1913,9 @@ pub fn createUniqueSymlinkAt(allocator: Allocator, dir_fd: Fd, prefix: []const u
     if (target.len == 0 or std.mem.indexOfScalar(u8, target, 0) != null) return Error.PathEscape;
     const target_z = try allocator.dupeSentinel(u8, target, 0);
     defer allocator.free(target_z);
-    const pid: u32 = @bitCast(c_sys.getpid());
     var attempt: u32 = 0;
     while (attempt < 64) : (attempt += 1) {
-        const seq = g_tmp_seq.fetchAdd(1, .monotonic);
-        const tag: u24 = @truncate((seq ^ (@as(u64, pid) << 8)) +% attempt);
-        const candidate = try std.fmt.allocPrintSentinel(allocator, "{s}{x:0>6}", .{ prefix, tag }, 0);
+        const candidate = try tempNameAlloc(allocator, prefix, attempt);
         const rc = c_sys.symlinkat(target_z.ptr, dir_fd, candidate.ptr);
         if (rc == 0) return candidate;
         const e = std.posix.errno(rc);
@@ -2680,6 +2682,33 @@ pub fn removeTreeAt(allocator: Allocator, parent_fd: Fd, name: []const u8) Error
     return true;
 }
 
+/// Removes everything in directory `dir_fd`, but not the directory itself.
+pub fn removeTreeContentsAt(allocator: Allocator, dir_fd: Fd) Error!void {
+    try removeTreeContentsRec(allocator, dir_fd, 0);
+}
+
+/// Renames `name` to a free name `<prefix><6-hex>` directly under `dst_fd` (same file system) and
+/// returns that name. It creates nothing first, so a full volume does not stop it.
+pub fn moveAsideAt(allocator: Allocator, src_fd: Fd, name: [:0]const u8, dst_fd: Fd, prefix: []const u8) Error![:0]u8 {
+    if (!isSafePathComponent(prefix)) return Error.PathEscape;
+    var attempt: u32 = 0;
+    while (attempt < 64) : (attempt += 1) {
+        const candidate = try tempNameAlloc(allocator, prefix, attempt);
+        errdefer allocator.free(candidate);
+        switch (try renameNewAtZ(src_fd, name, dst_fd, candidate)) {
+            .renamed => return candidate,
+            .already_exists => {},
+            // This file system cannot refuse an existing target, so look first.
+            .unsupported => if (!try existsNoFollowAt(allocator, dst_fd, candidate)) {
+                try renameAtZ(src_fd, name, dst_fd, candidate);
+                return candidate;
+            },
+        }
+        allocator.free(candidate);
+    }
+    return Error.Io;
+}
+
 /// Which entry `removeTreeViaStagingAt` may remove.
 pub const RemoveExpect = union(enum) {
     any,
@@ -2703,7 +2732,7 @@ fn matchesRemoveExpect(parent_fd: Fd, name: [:0]const u8, expect: RemoveExpect) 
 }
 
 /// Removes single-component `name` below `parent_fd` in one step for every other process: moves it
-/// into a new directory below `staging_fd` (same filesystem) and deletes the content there, so
+/// to a free name below `staging_fd` (same filesystem) and deletes it there, so
 /// nobody can open a half-deleted tree under `name`. Returns `false`, and leaves `name` alone, if
 /// it is absent or not the entry that `expect` names.
 /// With `.seen`, content that cannot be deleted stays in staging and is no error.
@@ -2719,30 +2748,27 @@ pub fn removeTreeViaStagingAt(
     defer allocator.free(name_z);
     if (!try matchesRemoveExpect(parent_fd, name_z, expect)) return false;
 
-    const tmp = try makeTempDirAt(allocator, staging_fd, "rm-");
-    defer allocator.free(tmp);
-    var leave_in_staging = false;
-    defer if (!leave_in_staging) deleteTreeBestEffortAt(allocator, staging_fd, tmp);
-    var tmp_dir = try openDirBeneath(allocator, staging_fd, tmp);
-    defer tmp_dir.close();
-
     // A directory must be writable itself to change its parent directory.
     switch (expect) {
         .any => if ((try statAtZ(parent_fd, name_z.ptr, false)).kind == .directory) try chmodDirNoFollowAtZ(parent_fd, name_z, 0o700),
         .seen => |seen| if (seen) |fd| try chmodFd(fd, 0o700),
     }
-    _ = renameExclusiveAtZ(parent_fd, name_z, tmp_dir.fd, "entry") catch |err| {
+    const moved = moveAsideAt(allocator, parent_fd, name_z, staging_fd, "rm-") catch |err| {
         if (!try matchesRemoveExpect(parent_fd, name_z, expect)) return false;
         return err;
     };
-    if (!try matchesRemoveExpect(tmp_dir.fd, "entry", expect)) {
+    defer allocator.free(moved);
+    if (!try matchesRemoveExpect(staging_fd, moved, expect)) {
         // Another process replaced the entry between the check and the move: put its entry back. If
         // that fails or there is a third one by now, it stays in staging: somebody may still read it.
-        leave_in_staging = true;
-        leave_in_staging = try renameExclusiveAtZ(tmp_dir.fd, "entry", parent_fd, name_z) == .already_exists;
+        _ = try renameExclusiveAtZ(staging_fd, moved, parent_fd, name_z);
         return false;
     }
-    if (expect == .any) _ = try removeTreeAt(allocator, staging_fd, tmp);
+    errdefer deleteTreeBestEffortAt(allocator, staging_fd, moved);
+    switch (expect) {
+        .any => _ = try removeTreeAt(allocator, staging_fd, moved),
+        .seen => deleteTreeBestEffortAt(allocator, staging_fd, moved),
+    }
     return true;
 }
 

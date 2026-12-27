@@ -34,6 +34,7 @@ pub fn checkpoint(point: []const u8) !void {
 pub fn temporary(a: Allocator, parent: []const u8) ![:0]u8 {
     return fsopen.makeTempDir(a, parent, "qpk-") catch |err| switch (err) {
         fsopen.Error.OutOfMemory => return error.OutOfMemory,
+        fsopen.Error.NoSpace => return error.NoSpace,
         else => return error.StagingFailed,
     };
 }
@@ -266,14 +267,65 @@ pub fn setCurrent(allocator: Allocator, home: []const u8, target: []const u8) Ge
     );
 }
 
-/// Atomically moves an existing directory `src_name` (below `src_dir_fd`) into
-/// `history_fd` under a unique `.trash-XXXXXX` name and fsyncs parent directories.
-/// Single owner of trashing live stores (`Generation.clearProject`) and history slots (`gc.collect`).
+/// What `trashSlot` removes: a store folder, or a history slot, which holds a store and its own files.
+pub const TrashKind = enum { store, slot };
+
+/// Removes everything in the store folder `name`, its lock file first: without it the store counts as
+/// not installed, or its slot as unfinished, also if qpk is killed right after.
+fn emptyStore(a: Allocator, parent_fd: fsopen.Fd, name: []const u8) !void {
+    var dir = try fsopen.openDirModeTolerantAt(a, parent_fd, name, true);
+    defer dir.close();
+    try fsopen.chmodFd(dir.fd, 0o700);
+    _ = try fsopen.unlinkOptionalAtZ(dir.fd, ".qpk-lock", false);
+    _ = try fsopen.syncFd(dir.fd);
+    try checkpoint("crash:delete-lock");
+    try fsopen.removeTreeContentsAt(a, dir.fd);
+    try checkpoint("crash:delete-contents");
+}
+
+/// Deletes a tree where it stands, for a volume where even a rename finds no space. The caller holds
+/// the exclusive project lock. After a kill at any step, the next `qpk gc` or `qpk clean` finishes:
+/// a slot is then unfinished (`store/` without a lock file) or empty.
+fn deleteInPlace(a: Allocator, parent_fd: fsopen.Fd, name: []const u8, what: TrashKind) !void {
+    if (what == .store) {
+        try emptyStore(a, parent_fd, name);
+    } else {
+        var slot = try fsopen.openDirModeTolerantAt(a, parent_fd, name, true);
+        defer slot.close();
+        const store_st = try fsopen.statAnyOptional(a, slot.fd, "store", .{ .source = .walk, .max_bytes = 0 });
+        if (store_st) |st| if (st.kind == .directory) try emptyStore(a, slot.fd, "store");
+
+        var own_files: std.ArrayListUnmanaged([]const u8) = .empty;
+        {
+            var it = try fsopen.iterate(a, slot.fd);
+            defer it.deinit();
+            while (try it.next()) |ent| {
+                if (!std.mem.eql(u8, ent.name, "store")) try own_files.append(a, try a.dupe(u8, ent.name));
+            }
+        }
+        for (own_files.items) |file| _ = try fsopen.removeTreeAt(a, slot.fd, file);
+        try checkpoint("crash:delete-files");
+        _ = try fsopen.removeTreeAt(a, slot.fd, "store");
+        try checkpoint("crash:delete-store");
+    }
+    _ = try fsopen.removeTreeAt(a, parent_fd, name);
+}
+
+fn moveToTrash(a: Allocator, src_dir_fd: fsopen.Fd, name: [:0]const u8, history_fd: fsopen.Fd) !void {
+    checkpoint("enospc:trash-move") catch return fsopen.Error.NoSpace;
+    _ = try fsopen.moveAsideAt(a, src_dir_fd, name, history_fd, ".trash-");
+}
+
+/// Moves the directory `src_name` (one name below `src_dir_fd`) into `history_fd` under a free
+/// `.trash-XXXXXX` name and fsyncs both parents. It creates nothing, and if the volume is so full
+/// that the rename fails too, it deletes the directory where it is.
+/// Single owner of trashing live stores (`Generation.clearProject`) and history slots (`history.zig`).
 pub fn trashSlot(
     allocator: Allocator,
     src_dir_fd: fsopen.Fd,
     src_name: []const u8,
     history_fd: fsopen.Fd,
+    what: TrashKind,
 ) !void {
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
@@ -284,14 +336,10 @@ pub fn trashSlot(
     if (st.kind == .symlink) return error.PathEscape;
     if (st.kind != .directory) return error.InvalidSlot;
 
-    const trash_name = try fsopen.makeTempDirAt(a, history_fd, ".trash-");
-    var renamed = false;
-    defer if (!renamed) {
-        _ = fsopen.unlinkOptionalAtZ(history_fd, trash_name, true) catch {};
+    moveToTrash(a, src_dir_fd, src_z, history_fd) catch |err| switch (err) {
+        error.NoSpace => try deleteInPlace(a, src_dir_fd, src_name, what),
+        else => return err,
     };
-
-    try fsopen.renameAtZ(src_dir_fd, src_z, history_fd, trash_name);
-    renamed = true;
 
     _ = try fsopen.syncFd(history_fd);
     if (src_dir_fd != history_fd) {
@@ -1678,8 +1726,7 @@ pub const Generation = struct {
             return;
         }
 
-        try checkpoint("enospc:clean");
-        try trashSlot(a, cfg.anchor_fd, cfg.live_rel, hdir.fd);
+        try trashSlot(a, cfg.anchor_fd, cfg.live_rel, hdir.fd, .store);
         sweepTrashBestEffort(a, hdir.fd);
     }
 };
@@ -1749,6 +1796,49 @@ test "activation: durability barrier ordering for private moveDurable and exchan
     try std.testing.expectEqual(expected_method, Observer.methods[2]);
 }
 
+test "error-path: moveToTrash, emptyStore, deleteInPlace" {
+    const qsgate = @import("qsgate");
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer gpa.free(root);
+    try tmp.dir.createDirPath(io, "hist");
+    var root_dir = try fsopen.openDir(gpa, fsopen.CWD, root, .{ .source = .typed, .max_bytes = 0 });
+    defer root_dir.close();
+    var hist_dir = try fsopen.openDir(gpa, root_dir.fd, "hist", .{ .source = .project, .max_bytes = 0 });
+    defer hist_dir.close();
+
+    const runs = try qsgate.run(struct {
+        fn make(io_h: std.Io, dir: std.Io.Dir) !void {
+            try dir.createDirPath(io_h, "slot/store/sub");
+            try dir.writeFile(io_h, .{ .sub_path = "slot/store/.qpk-lock", .data = "x" });
+            try dir.writeFile(io_h, .{ .sub_path = "slot/store/sub/f", .data = "x" });
+            try dir.writeFile(io_h, .{ .sub_path = "slot/digest", .data = "x" });
+        }
+        fn runAll(gate: Allocator, io_h: std.Io, dir: std.Io.Dir, dir_fd: fsopen.Fd, hist_fd: fsopen.Fd) !void {
+            var arena = std.heap.ArenaAllocator.init(gate);
+            defer arena.deinit();
+            const a = arena.allocator();
+            try make(io_h, dir);
+            try emptyStore(a, dir_fd, "slot");
+            try std.testing.expect(!try fsopen.existsNoFollowAt(a, dir_fd, "slot/store"));
+            for ([_]TrashKind{ .slot, .store }) |what| {
+                try make(io_h, dir);
+                try deleteInPlace(a, dir_fd, "slot", what);
+                try std.testing.expect(!try fsopen.existsNoFollowAt(a, dir_fd, "slot"));
+            }
+            try make(io_h, dir);
+            try moveToTrash(a, dir_fd, "slot", hist_fd);
+            try std.testing.expect(!try fsopen.existsNoFollowAt(a, dir_fd, "slot"));
+            try std.testing.expectEqual(@as(usize, 1), try sweepTrash(a, hist_fd));
+        }
+    }.runAll, .{ io, tmp.dir, root_dir.fd, hist_dir.fd });
+    try std.testing.expect(runs >= 2);
+}
+
 test "error-path: checkSymlinkSlot, trashSlot, sweepTrash, Generation.clearProject" {
     const qsgate = @import("qsgate");
     const gpa = std.testing.allocator;
@@ -1769,7 +1859,7 @@ test "error-path: checkSymlinkSlot, trashSlot, sweepTrash, Generation.clearProje
     try tmp.dir.createDirPath(io, "hist");
     var hist_dir = try fsopen.openDir(gpa, root_dir.fd, "hist", .{ .source = .project, .max_bytes = 0 });
     defer hist_dir.close();
-    try std.testing.expectError(error.PathEscape, trashSlot(gpa, root_dir.fd, "sym-slot", hist_dir.fd));
+    try std.testing.expectError(error.PathEscape, trashSlot(gpa, root_dir.fd, "sym-slot", hist_dir.fd, .slot));
 
     // EP-1 OOM sweep across checkSymlinkSlot, trashSlot, sweepTrash (and removeEntryRecursiveNoFollow), clearProject.
     const runs = try qsgate.run(struct {
@@ -1788,21 +1878,17 @@ test "error-path: checkSymlinkSlot, trashSlot, sweepTrash, Generation.clearProje
                 defer {
                     _ = sweepTrash(std.testing.allocator, hdir_fd) catch {};
                     if (fsopen.statOptional(std.testing.allocator, rdir_fd, slot_rel, .{ .source = .project, .max_bytes = 0 }, .directory) catch null != null) {
-                        trashSlot(std.testing.allocator, rdir_fd, slot_rel, hdir_fd) catch {};
+                        trashSlot(std.testing.allocator, rdir_fd, slot_rel, hdir_fd, .slot) catch {};
                         _ = sweepTrash(std.testing.allocator, hdir_fd) catch {};
                     }
                 }
-                try trashSlot(a, rdir_fd, slot_rel, hdir_fd);
+                try trashSlot(a, rdir_fd, slot_rel, hdir_fd, .slot);
                 _ = try sweepTrash(a, hdir_fd);
             }
 
             // 3. Generation.clearProject on a tiny project live dir
             {
-                const proj_live = try std.fmt.allocPrint(std.testing.allocator, "{s}/ep1-live", .{base_root});
-                defer std.testing.allocator.free(proj_live);
-                const proj_hist = try std.fmt.allocPrint(std.testing.allocator, "{s}/ep1-hist", .{base_root});
-                defer std.testing.allocator.free(proj_hist);
-                var ld = try fsopen.makeDirBeneath(std.testing.allocator, fsopen.CWD, proj_live, .{
+                var ld = try fsopen.makeDirBeneath(std.testing.allocator, rdir_fd, "ep1-live", .{
                     .source = .project,
                     .max_bytes = 0,
                 });
@@ -1811,10 +1897,10 @@ test "error-path: checkSymlinkSlot, trashSlot, sweepTrash, Generation.clearProje
                     fn verify(_: Allocator, _: std.Io, _: []const u8, _: []const u8) !void {}
                 };
                 const cfg: JournalConfig = .{
-                    .anchor_fd = fsopen.CWD,
-                    .anchor_path = ".",
-                    .history_rel = proj_hist,
-                    .live_rel = proj_live,
+                    .anchor_fd = rdir_fd,
+                    .anchor_path = base_root,
+                    .history_rel = "ep1-hist",
+                    .live_rel = "ep1-live",
                     .marker_name = ".qpk-lock",
                     .verify_fn = Dummy.verify,
                 };

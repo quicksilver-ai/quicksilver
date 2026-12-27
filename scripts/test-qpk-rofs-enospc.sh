@@ -439,5 +439,125 @@ if [[ -n "$(ls -A "$full_rb_home/store/.staging" 2>/dev/null || true)" ]]; then
 fi
 echo "PASS 7: rebuild-rofs-and-full-store (project v2 committed, old v1 built/<key> intact, .staging/ clean)"
 
-echo "test-qpk-rofs-enospc: ALL 7 REAL-VOLUME CHECKS PASSED"
+# ── Test 8: the commands that free space work on a full volume ──
+# Fills a volume until not even an empty folder fits.
+fill_volume() {
+  local dir="$1/fill" n=0
+  mkdir -p "$dir"
+  dd if=/dev/zero of="$dir/big-$RANDOM" bs=65536 >/dev/null 2>&1 || true
+  dd if=/dev/zero of="$dir/small-$RANDOM" bs=512 >/dev/null 2>&1 || true
+  while mkdir "$dir/d-$RANDOM-$n" 2>/dev/null; do
+    n=$((n + 1))
+    [[ "$n" -lt 50000 ]] || { echo "FAIL 8-setup: cannot fill $1" >&2; exit 1; }
+  done
+}
+full_failed=0
+# Runs qpk in a folder on (or for) a full volume. The command must succeed.
+on_full() {
+  local label="$1" dir="$2" home="$3" out="" rc=0
+  shift 3
+  out=$(HOME="$work/seed-user-home" QUICKPACK_HOME="$home" QPK_INSTALL_DIR="$home-bin" SHELL=/bin/zsh PATH="/usr/bin:/bin" \
+    env -C "$dir" "$qpk" "$@" 2>&1) || rc=$?
+  if [[ "$rc" -ne 0 ]]; then
+    printf 'FAIL 8 %s: qpk %s ended with %s on a full volume:\n%s\n' "$label" "$*" "$rc" "$out" >&2
+    full_failed=1
+  fi
+}
+gone() {
+  local label="$1" path="$2"
+  [[ ! -e "$path" ]] || { echo "FAIL 8 $label: $path is still there" >&2; full_failed=1; }
+}
+count_slots() { find "$1/.qpk-history" -mindepth 1 -maxdepth 1 -name 'qpk-*' | wc -l | tr -d ' '; }
+# Runs qpk while there is still space. A failure here is a fault of the test itself.
+prepare() {
+  local dir="$1" home="$2" out=""
+  shift 2
+  out=$(HOME="$work/seed-user-home" QUICKPACK_HOME="$home" QPK_INSTALL_DIR="$home-bin" SHELL=/bin/zsh PATH="/usr/bin:/bin" \
+    env -C "$dir" "$qpk" "$@" 2>&1) || { printf 'FAIL 8-setup: qpk %s in %s:\n%s\n' "$*" "$dir" "$out" >&2; exit 1; }
+}
+# Installs three generations so that the second one is in a slot that nothing points to.
+three_generations() {
+  local dir="$1" home="$2" changed="$3" gen=""
+  shift 3
+  for gen in 1 2 3; do
+    printf '# generation %s\n' "$gen" >> "$changed"
+    [[ "$gen" != 3 ]] || prepare "$dir" "$home" rollback ${scope[@]+"${scope[@]}"}
+    prepare "$dir" "$home" "$@"
+  done
+}
+
+for fs in HFS+ APFS; do
+  tag=${fs%+}
+  vol="$work/mnt-free-$tag"
+  mkdir -p "$vol"
+  hdiutil create -quiet -size 24m -fs "$fs" -volname "qpkfree$tag" "$work/free-$tag.dmg"
+  hdiutil attach -quiet -nobrowse -mountpoint "$vol" "$work/free-$tag.dmg"
+  mounts+=("$vol")
+
+  # 8a. The shared store on the full volume.
+  store_home="$vol/home"
+  store_app="$work/free-store-app-$tag"
+  mkdir -p "$store_home" "$store_app"
+  cp "$proj_seed/quickpack.yaml" "$store_app/"
+  prepare "$store_app" "$store_home" install --endpoint cpu --no-build
+  fill_volume "$vol"
+  on_full "$fs store gc" "$store_app" "$store_home" store gc --all
+  if [[ -n "$(ls -A "$store_home/store/src")" ]]; then
+    echo "FAIL 8 $fs store gc: the entry is still there" >&2
+    full_failed=1
+  fi
+  rm -rf "$vol/fill"
+  # HFS+ cannot swap two folders, so no project can be on it.
+  [[ "$fs" == APFS ]] || continue
+
+  # 8b. A project on the full volume: gc, then clean.
+  free_pkg="$work/free-pkg-$tag"
+  cp -R "$pkg_dir" "$free_pkg"
+  : > "$free_pkg/notes.txt"
+  app="$vol/app"
+  mkdir -p "$app"
+  printf 'package:\n  name: free-app\n  version: 0.1.0\n  license: Apache-2.0\nlibs:\n  big-pkg:\n    source: path\n    path: %s\n' "$free_pkg" > "$app/quickpack.yaml"
+  scope=()
+  three_generations "$app" "$work/free-home-$tag" "$free_pkg/notes.txt" install --endpoint cpu --no-build
+  slots=$(count_slots "$app")
+  fill_volume "$vol"
+  remove_out=$(HOME="$work/seed-user-home" QUICKPACK_HOME="$work/free-home-$tag" env -C "$app" "$qpk" remove big-pkg 2>&1) && full_failed=1
+  grep -Fq "to free space, run: qpk gc && qpk store gc" <<<"$remove_out" || {
+    printf 'FAIL 8 %s remove: no hint how to free space:\n%s\n' "$fs" "$remove_out" >&2
+    full_failed=1
+  }
+  on_full "$fs gc" "$app" "$work/free-home-$tag" gc
+  [[ "$(count_slots "$app")" -lt "$slots" ]] || { echo "FAIL 8 $fs gc: all $slots slots are still there" >&2; full_failed=1; }
+  on_full "$fs verify" "$app" "$work/free-home-$tag" verify --endpoint cpu
+  fill_volume "$vol"
+  on_full "$fs clean" "$app" "$work/free-home-$tag" clean
+  gone "$fs clean" "$app/.quickpack"
+
+  # 8c. User packages on the full volume: gc with links to repair, then clean.
+  rm -rf "$vol/fill"
+  free_tool="$work/free-tool-$tag"
+  cp -R "$tool_dir" "$free_tool"
+  cp "$pkg_dir/data/blob1.bin" "$free_tool/"
+  mkdir -p "$store_home-bin"
+  scope=(-g)
+  three_generations "$work" "$store_home" "$free_tool/bin/hello.sh" install -g --endpoint cpu --no-modify-path "path:$free_tool"
+  slots=$(count_slots "$store_home/global")
+  printf 'dirty\n' > "$store_home/global/.qpk-bins-dirty"
+  rm -f "$store_home-bin/hello-cmd"
+  fill_volume "$vol"
+  on_full "$fs gc -g" "$work" "$store_home" gc -g
+  [[ "$(count_slots "$store_home/global")" -lt "$slots" ]] || { echo "FAIL 8 $fs gc -g: all $slots slots are still there" >&2; full_failed=1; }
+  # The repair of the links may still find no space. It works once there is some.
+  rm -rf "$vol/fill"
+  prepare "$work" "$store_home" recover -g
+  [[ -L "$store_home-bin/hello-cmd" ]] || { echo "FAIL 8 $fs gc -g: the command link was not repaired" >&2; full_failed=1; }
+  fill_volume "$vol"
+  on_full "$fs clean -g" "$work" "$store_home" clean -g
+  gone "$fs clean -g" "$store_home/global/.quickpack"
+  gone "$fs clean -g" "$store_home-bin/hello-cmd"
+done
+[[ "$full_failed" -eq 0 ]] || exit 1
+echo "PASS 8: gc and clean free space on a full APFS volume, store gc on APFS and HFS+"
+
+echo "test-qpk-rofs-enospc: ALL 8 REAL-VOLUME CHECKS PASSED"
 fi

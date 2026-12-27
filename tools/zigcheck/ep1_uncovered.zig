@@ -113,7 +113,6 @@ pub const quickpack = [_]root.Site{
     .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "writeNoticesFile" },
     .{ .path = "packages/quickpack/src/graph.zig", .decl = "run" },
     .{ .path = "packages/quickpack/src/history.zig", .decl = "collect" },
-    .{ .path = "packages/quickpack/src/history.zig", .decl = "inspect" },
     .{ .path = "packages/quickpack/src/license.zig", .decl = "LicensePolicy.parseFromMap" },
     .{ .path = "packages/quickpack/src/license.zig", .decl = "LicensePolicy.serializeInto" },
     .{ .path = "packages/quickpack/src/license.zig", .decl = "checkPackageLicense" },

@@ -699,10 +699,10 @@ pub const rows = [_]Row{
             },
             .{
                 .site = .{ .path = "packages/quickpack/src/activation.zig", .decl = "trashSlot" },
-                .name = "catch",
+                .name = "switch_arm",
                 .count = 1,
-                .reason = "best-effort cleanup of unused empty .trash-* directory if rename fails",
-                .remover = "none: rename failure cleanup",
+                .reason = "if the rename finds no space, the directory is deleted where it is",
+                .remover = "none: removal on a full volume",
             },
             .{
                 .site = .{ .path = "packages/quickpack/src/adapter.zig", .decl = "AdapterOverlay.validateOverlayFieldDir" },
@@ -1039,6 +1039,20 @@ pub const rows = [_]Row{
                 .count = 1,
                 .reason = "an install repairs a damaged store whose pointer is broken, so the new store starts without a pointer",
                 .remover = "none: repair by a new install",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/history.zig", .decl = "drop" },
+                .name = "switch_arm",
+                .count = 1,
+                .reason = "a pointer that does not fit on a full volume is written after the removal",
+                .remover = "none: removal on a full volume",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/main.zig", .decl = "cmdClean" },
+                .name = "switch_arm",
+                .count = 1,
+                .reason = "a marker that does not fit on a full volume is written after the removal",
+                .remover = "none: removal on a full volume",
             },
             .{
                 .site = .{ .path = "packages/quickpack/src/history.zig", .decl = "sweepTrashNonFatal" },

@@ -2,7 +2,8 @@
 # scripts/ci/run-test scripts/test-qpk-recovery.sh /absolute/path/to/test-qpk
 # Requires Python 3.9+ and a test build implementing QPK_TEST_FAILPOINT.
 # crash:locked (in Generation.open after recover), staged, draft, pending,
-# exchanged, published, before-manifest exit immediately with status 86.
+# exchanged, published, before-manifest, delete-* exit immediately with status 86.
+# enospc:trash-move: the rename into the trash finds no space.
 # enospc:stage, draft, publish return NoSpaceLeft. fail:after-exchange and
 # fail:after-commit return SyncFailed between rename/unlink and trailing fsync.
 set -euo pipefail
@@ -737,31 +738,38 @@ def t15_enospc_gc_and_clean(root):
     slots_before = sorted(p.name for p in hist_dir.iterdir() if p.name.startswith("qpk-"))
     require(len(slots_before) >= 2, f"expected >=2 history slots before gc, got {slots_before}")
 
-    # 1. ENOSPC during `qpk gc` delete preserves live store, history, and passes `qpk verify`.
-    run(("gc",), "enospc:gc-delete")
-    consistent(snap_before_gc)
-    slots_after_fail = sorted(p.name for p in hist_dir.iterdir() if p.name.startswith("qpk-"))
-    require(slots_after_fail == slots_before,
-            f"enospc:gc-delete altered history slots: {slots_before} -> {slots_after_fail}")
-    run(("verify",))
+    # If even the rename finds no space, `gc` deletes the slot where it is. A kill at any step of that
+    # leaves something that the next `gc` finishes.
+    spare = Path("spare-history")
+    shutil.copytree(hist_dir, spare, symlinks=True)
+    full = "enospc:trash-move"
+    for step in ("lock", "contents", "files", "store", None):
+        shutil.rmtree(hist_dir)
+        shutil.copytree(spare, hist_dir, symlinks=True)
+        fault = f"{full},crash:delete-{step}" if step else full
+        proc = start(("gc",), fault)
+        out, _ = proc.communicate(timeout=HANG_LIMIT_S)
+        require(proc.returncode == (86 if step else 0), f"gc with {fault}: rc={proc.returncode}\n{out}")
+        if step:
+            run(("gc",))
+        consistent(snap_before_gc)
+        slots_after_gc = sorted(p.name for p in hist_dir.iterdir() if p.name.startswith("qpk-"))
+        require(len(slots_after_gc) == len(slots_before) - 1,
+                f"gc with {fault} left the unreachable slot: {slots_before} -> {slots_after_gc}")
+        check_previous(True)
+        run(("verify",))
+    print("PASS t15-enospc-gc", flush=True)
 
-    # Re-running `qpk gc` cleanly succeeds and removes the unreachable slot.
-    run(("gc",))
-    consistent(snap_before_gc)
-    slots_after_gc = sorted(p.name for p in hist_dir.iterdir() if p.name.startswith("qpk-"))
-    require(len(slots_after_gc) < len(slots_before),
-            f"clean qpk gc did not remove unreachable slot: {slots_before} -> {slots_after_gc}")
-    run(("verify",))
-    print("PASS t15-enospc-gc-delete", flush=True)
-
-    # 2. ENOSPC during `qpk clean` preserves live `.quickpack/` intact and passes `qpk verify`.
-    run(("clean",), "enospc:clean")
-    consistent(snap_before_gc)
-    run(("verify",))
-
-    # Re-running `qpk clean` removes `.quickpack/` cleanly.
-    run(("clean",))
-    require(not Path(".quickpack").exists(), "qpk clean did not remove .quickpack")
+    # The same for `clean`. The store without its lock file does not count as installed.
+    for step in ("lock", "contents", None):
+        run(install)
+        fault = f"{full},crash:delete-{step}" if step else full
+        proc = start(("clean",), fault)
+        out, _ = proc.communicate(timeout=HANG_LIMIT_S)
+        require(proc.returncode == (86 if step else 0), f"clean with {fault}: rc={proc.returncode}\n{out}")
+        if step:
+            run(("clean",))
+        require(not Path(".quickpack").exists(), f"clean with {fault} did not remove .quickpack")
     print("PASS t15-enospc-clean", flush=True)
 
 

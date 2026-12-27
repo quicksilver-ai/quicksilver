@@ -581,7 +581,7 @@ pub const GlobalStore = struct {
     /// Needs the exclusive store lock.
     fn removeForGc(self: *const GlobalStore, bucket_fd: fsopen.Fd, name: []const u8) Error!void {
         const staging = self.staging_dir orelse return error.ReadOnlyStore;
-        _ = fsopen.removeTreeViaStagingAt(self.allocator, bucket_fd, name, staging.fd, .any) catch |err| return mapFsErr(err);
+        try removeEntryLocked(self.allocator, bucket_fd, name, staging.fd);
     }
 
     /// `seen`: the damaged entry, open. If another install has replaced it by now, nothing is removed.
@@ -1103,6 +1103,23 @@ pub const GlobalStore = struct {
     }
 };
 
+/// Removes a store entry. The caller holds the exclusive store lock. If the volume is so full that
+/// not even the move to staging fits, or there is no staging folder (null), it deletes the entry
+/// where it is: a kill then leaves a damaged entry, which the next `store gc` removes.
+fn removeEntryLocked(a: Allocator, bucket_fd: fsopen.Fd, name: []const u8, staging_fd: ?fsopen.Fd) Error!void {
+    if (staging_fd) |staging| {
+        const moved = fsopen.classifyStorageResult(
+            bool,
+            fsopen.removeTreeViaStagingAt(a, bucket_fd, name, staging, .any),
+        ) catch |err| return mapFsErr(err);
+        switch (moved) {
+            .ok => return,
+            .blocked => |sb| if (sb == .read_only) return error.ReadOnlyStore,
+        }
+    }
+    _ = fsopen.removeTreeAt(a, bucket_fd, name) catch |err| return mapFsErr(err);
+}
+
 fn sweepDirEntries(a: Allocator, dir_fd: fsopen.Fd, dry_run: bool) Error!usize {
     var names: std.ArrayListUnmanaged([]u8) = .empty;
     defer {
@@ -1340,9 +1357,18 @@ pub fn tryReclaimSrcIfUnreferenced(
 
     if (keep_src.contains(prepared_sha256)) return .still_referenced;
 
-    var staging_dir = fsopen.createAndOpenDirAt(a, store_dir.fd, ".staging", 0o700) catch |err| return mapFsErr(err);
-    defer staging_dir.close();
-    _ = fsopen.removeTreeViaStagingAt(a, src_dir.fd, prepared_sha256, staging_dir.fd, .any) catch |err| return mapFsErr(err);
+    var staging_dir: ?fsopen.Dir = switch (fsopen.classifyStorageResult(
+        fsopen.Dir,
+        fsopen.createAndOpenDirAt(a, store_dir.fd, ".staging", 0o700),
+    ) catch |err| return mapFsErr(err)) {
+        .ok => |d| d,
+        .blocked => |sb| switch (sb) {
+            .read_only => return .skipped_read_only,
+            .no_space => null,
+        },
+    };
+    defer if (staging_dir) |*d| d.close();
+    try removeEntryLocked(a, src_dir.fd, prepared_sha256, if (staging_dir) |d| d.fd else null);
     _ = fsopen.syncFd(src_dir.fd) catch |err| return mapFsErr(err);
     return .reclaimed;
 }
@@ -1668,7 +1694,7 @@ test "error-path: GlobalStore.openOrDropDamaged" {
     try std.testing.expect(runs >= 1);
 }
 
-test "error-path: GlobalStore.removeForGc" {
+test "error-path: GlobalStore.removeForGc, removeEntryLocked" {
     const qsgate = @import("qsgate");
     const a0 = std.testing.allocator;
     const io = std.testing.io;
@@ -1696,6 +1722,8 @@ test "error-path: GlobalStore.removeForGc" {
             var gs_copy = store_ptr.*;
             gs_copy.allocator = a;
             try gs_copy.removeForGc(store_ptr.built_dir.?.fd, bk);
+            _ = try store_ptr.publishBuilt(bk, pr, bfd);
+            try removeEntryLocked(a, store_ptr.built_dir.?.fd, bk, null);
         }
     }.runFn, .{ &gs, &bkey, &prep, bdir.fd });
     try std.testing.expect(runs >= 1);
