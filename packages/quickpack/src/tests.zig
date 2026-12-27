@@ -15423,6 +15423,49 @@ test "quickpack.security: runParanoidScanWithWaivers pins text findings only, ne
     }
 }
 
+test "standalone (#1784): an internal package is refused, except as a source_only dependency" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+
+    var plain = try manifest.Manifest.parseFromYaml(a, "package:\n  name: plain\n  version: 0.1.0\n");
+    defer plain.deinit();
+    const plain_out = try plain.serialize(a);
+    defer a.free(plain_out);
+    try std.testing.expect(plain.standalone and std.mem.indexOf(u8, plain_out, "standalone") == null);
+
+    const internal_yaml = "package:\n  name: internal\n  version: 0.1.0\n  standalone: false\n  license: MIT\n";
+    var internal = try manifest.Manifest.parseFromYaml(a, internal_yaml);
+    defer internal.deinit();
+    const internal_out = try internal.serialize(a);
+    defer a.free(internal_out);
+    try std.testing.expect(!internal.standalone and std.mem.indexOf(u8, internal_out, "\n  standalone: false\n") != null);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "internal");
+    try tmp.dir.writeFile(io, .{ .sub_path = "internal/quickpack.yaml", .data = internal_yaml });
+    const app_yaml = try std.fmt.allocPrint(
+        a,
+        "package:\n  name: app\n  version: 0.1.0\nlibs:\n  internal:\n    source: path\n    path: .zig-cache/tmp/{s}/internal\n",
+        .{tmp.sub_path},
+    );
+    defer a.free(app_yaml);
+    var app = try manifest.Manifest.parseFromYaml(a, app_yaml);
+    defer app.deinit();
+    const store_root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/store", .{tmp.sub_path});
+    defer a.free(store_root);
+    const options: fetcher.InstallOptions = .{
+        .store_root = store_root,
+        .run_builds = false,
+        .target_triple = .{ .backend = "cpu", .os = "linux", .arch = "x86_64" },
+    };
+    const dep = &app.deps.items[0];
+    try std.testing.expectError(fetcher.FetchError.NotStandalonePackage, fetcher.installDepWithOptions(a, io, dep, "cpu", options));
+    dep.source_only = true;
+    var entry = try fetcher.installDepWithOptions(a, io, dep, "cpu", options);
+    entry.deinit(a);
+}
+
 test {
     _ = short_names_scan;
 }
