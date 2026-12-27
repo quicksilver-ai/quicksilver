@@ -253,9 +253,8 @@ QS_NF_FUNC float qs_relu_nan_f32(float x) {
 //   - Finite `x` with non-NaN `lo`: matches `qs_fmax_mlx_gt(x, lo)`.
 QS_NF_FUNC float qs_floor_nonfinite_f32(float x, float lo) {
 #if defined(__METAL_VERSION__) && defined(QS_REQUIRE_PRECISE) && !defined(__FAST_MATH__) && !defined(QS_FAST_MATH)
-    const bool x_nan_or_ninf = !(x >= -3.402823466e+38f);
     if (qs_isnan_f32(lo)) return qs_isnan_f32(x) ? x : lo;
-    return ((x > lo) || x_nan_or_ninf) ? x : lo;
+    return ((x > lo) || !(x >= -3.402823466e+38f)) ? x : lo;
 #else
     const qs_nf_u32 ux = qs_nf_f32_to_bits(x);
     const qs_nf_u32 ulo = qs_nf_f32_to_bits(lo);

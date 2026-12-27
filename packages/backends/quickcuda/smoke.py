@@ -101,7 +101,7 @@ def main():
         source_fn.restype = S
         source = source_fn()
     else:
-        source = Path(__file__).resolve().parents[3].joinpath("src/cuda/rmsnorm.cu").read_bytes()
+        source = Path(__file__).resolve().parents[3].joinpath("packages/groups/ops/src/rmsnorm.cu").read_bytes()
     nvrtc = args.nvrtc
     if not nvrtc and os.name == "nt":
         folder = Path(os.environ["CUDA_PATH"]) / "bin"

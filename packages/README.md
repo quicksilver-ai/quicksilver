@@ -38,6 +38,7 @@ These small packages support the others:
 | [qsyaml](qsyaml/README.md) | Reads a small, strict part of YAML. |
 | [qsenv](qsenv/README.md) | Reads the environment variables of Quicksilver. |
 | [qslifecycle](qslifecycle/README.md) | Gives out handles that become invalid when the object is gone. |
+| [quickplan](quickplan/README.md) | Adds up the memory of a model before it loads, and checks it against the budget. |
 | [quickterm](quickterm/README.md) | Asks the user to pick an item from a list. |
 | [qsgate](qsgate/README.md) | Finds memory bugs on error paths, in tests. |
 
@@ -65,7 +66,7 @@ Without a version, `qpk` takes the newest commit of the branch `main`. To choose
 | fsopen, qsenv, qsgate, qslifecycle, qsyaml, quickcache, quickdevice, quickengine, quickstream, quickterm | Works. Each README lists the commands. |
 | quickmetal | Run `qpk add backend:metal`, then `qpk install` to build it. |
 | quickcuda | Run `qpk add backend:cuda` on a computer with an NVIDIA GPU, then `qpk install`. We have not tested this. |
-| qsrv, from quickserve | Fails ([#1783](https://github.com/quicksilver-ai/quicksilver/issues/1783), [#1784](https://github.com/quicksilver-ai/quicksilver/issues/1784)). |
+| qsrv, from quickserve | Fails ([#1784](https://github.com/quicksilver-ai/quicksilver/issues/1784)). |
 | quickbatch, quickdraft, quickllm, quickmlx, quickquant, quicktok, quickweights, mlx_stock_metal and the kernel groups except `common` | Fails ([#1784](https://github.com/quicksilver-ai/quicksilver/issues/1784)). |
 | quickformats, and the kernel group `common` | Downloads the source, but you cannot use it alone. |
 | quickhip, quickrdna4 | Not accepted as a backend. |
@@ -169,6 +170,7 @@ flowchart LR
     quickserve --> qsyaml
     quickserve --> qsenv
     quickserve --> quickterm
+    quickserve --> quickplan
     quickserve -.-> quickengine
     quickserve -.-> quickstream
     quickserve -.-> quicktok
@@ -184,7 +186,9 @@ flowchart LR
     quickdevice --> qsgate
     quickengine --> qslifecycle
     quickengine --> fsopen
+    quickengine --> quickplan
     quickbatch --> quickcache
+    quickbatch --> quickplan
     quickbatch --> quickdevice
     quickbatch --> qslifecycle
     quickcache --> qslifecycle

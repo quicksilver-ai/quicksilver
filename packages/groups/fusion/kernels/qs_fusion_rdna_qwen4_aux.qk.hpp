@@ -9,8 +9,8 @@
 //   5. `qs_fusion_conv4_silu_f32`      : GDN causal depthwise conv1d (k=4, hist=3) + SiLU + B=1..8 ckpts
 //   6. `qs_fusion_ple_gate_f32`        : PLE Layer-1 signed-sqrt-sigmoid gate
 //   7. `qs_fusion_qsa_qk_rope_f32`     : Q/gate split + QK RMSNorm (D=256) + partial NeoX RoPE (64) + KV append
-//   8. `qs_fusion_qsa_iprep_f32`       : QSA indexer Q/K RMSNorm (D=128) + partial RoPE (64)
-//   9. `qs_fusion_qsa_pool_f16`        : QSA indexer 4-key mean pool -> f16 bits
+//   8. `qs_fusion_qsa_iprep_f32`       : QSA indexer Q RMSNorm (D=128) + partial RoPE (64) + raw K cache append
+//   9. `qs_fusion_qsa_pool_f16`        : QSA indexer 4-key mean -> RMSNorm (D=128) -> partial RoPE (64) -> f16 bits
 //  10. `qs_fusion_moe_router_f32`      : softmax[256] + deterministic top-8 + weight renorm
 //  11. `qs_fusion_swiglu_q8_f32`       : silu(gate) * up -> f32 or Q8_1
 //  12. `qs_fusion_rowdot_f32`          : row dot product [B, K] . w[K] -> out[B] (shared expert gate)
@@ -487,7 +487,11 @@ QS_KERNEL qs_fusion_qsa_qk_rope_f32(
 }
 
 // ---------------------------------------------------------------------------
-// 8. QSA Indexer Q/K RMSNorm (D=128) + Partial RoPE (64) (`qs_fusion_qsa_iprep_f32`)
+// 8. QSA Indexer Q RMSNorm (D=128) + Partial RoPE (64) + Raw K Cache Append
+//    (`qs_fusion_qsa_iprep_f32`)
+//    Query heads 0..3: RMSNorm(q_norm) -> partial NeoX RoPE(64) at `pos = p.pos0 + tok`.
+//    Key head 4: store raw (pre-norm, pre-RoPE) key to `ik_cache[pos]`; norm and
+//    RoPE run once per 4-token block in `qs_fusion_qsa_pool_f16` after averaging.
 //    Grid: (B * 5, 1, 1), TG: (128, 1, 1)
 // ---------------------------------------------------------------------------
 QS_KERNEL qs_fusion_qsa_iprep_f32(
@@ -495,8 +499,7 @@ QS_KERNEL qs_fusion_qsa_iprep_f32(
     QS_BUF_OUT(float, iq_out, 1),
     QS_BUF_OUT(float, ik_cache, 2),
     QS_BUF_IN(float, q_norm, 3),
-    QS_BUF_IN(float, k_norm, 4),
-    QS_PARAM(QsQsaIprepParams, p, 5)
+    QS_PARAM(QsQsaIprepParams, p, 4)
     QS_METAL_TG1_TID_ATTRS
 ) {
     QS_SHARED(float, s_red, 128);
@@ -511,8 +514,13 @@ QS_KERNEL qs_fusion_qsa_iprep_f32(
 
     const qs_u32 pos = p.pos0 + tok;
     const float x = iqk_in[((qs_u64)tok * 5u + (qs_u64)h) * 128u + (qs_u64)d];
-    const float w = (h < 4u) ? q_norm[d] : k_norm[d];
+    if (h == 4u) {
+        // `h` is uniform across all 128 threads in the threadgroup (barrier-safe).
+        ik_cache[(qs_u64)pos * 128u + (qs_u64)d] = x;
+        return;
+    }
 
+    const float w = q_norm[d];
     s_red[d] = x * x;
     QS_BARRIER_TG();
     for (qs_u32 off = 64u; off > 0u; off >>= 1u) {
@@ -537,31 +545,61 @@ QS_KERNEL qs_fusion_qsa_iprep_f32(
         out_v = (d < 32u) ? (a * cv - b * sv) : (a * sv + b * cv);
     }
 
-    if (h < 4u) {
-        iq_out[((qs_u64)tok * 4u + (qs_u64)h) * 128u + (qs_u64)d] = out_v;
-    } else {
-        ik_cache[(qs_u64)pos * 128u + (qs_u64)d] = out_v;
-    }
+    iq_out[((qs_u64)tok * 4u + (qs_u64)h) * 128u + (qs_u64)d] = out_v;
 }
 
 // ---------------------------------------------------------------------------
-// 9. QSA Indexer 4-Key Mean Pool -> F16 Bits (`qs_fusion_qsa_pool_f16`)
+// 9. QSA Indexer 4-Key Mean -> RMSNorm (D=128) -> Partial RoPE (64) -> F16 Bits
+//    (`qs_fusion_qsa_pool_f16`)
+//    Matches HF / llama.cpp / mlx-serve / Metal order: mean 4 raw keys in block `blk`,
+//    RMSNorm once with `k_norm`, then partial NeoX RoPE(64) at first member `4 * blk`.
 //    Grid: (n_blocks, 1, 1), TG: (128, 1, 1)
 // ---------------------------------------------------------------------------
 QS_KERNEL qs_fusion_qsa_pool_f16(
     QS_BUF_OUT(qs_u16, ip_f16, 0),
     QS_BUF_IN(float, ik_cache, 1),
-    QS_PARAM(QsQsaPoolF16Params, p, 2)
+    QS_BUF_IN(float, k_norm, 2),
+    QS_PARAM(QsQsaPoolF16Params, p, 3)
     QS_METAL_TG1_TID_ATTRS
 ) {
+    QS_SHARED(float, s_red, 128);
+    QS_SHARED(float, s_normed, 128);
+
     const qs_u32 bi = QS_TG1_IDX();
     const qs_u32 d = QS_THREAD_IDX_FLAT();
     if (bi >= p.n_blocks || d >= 128u) return;
+
     const qs_u32 blk = p.first_block + bi;
     const qs_u64 t0 = (qs_u64)blk * 4u;
     const float sum = (ik_cache[(t0 + 0u) * 128u + (qs_u64)d] + ik_cache[(t0 + 1u) * 128u + (qs_u64)d]) +
                       (ik_cache[(t0 + 2u) * 128u + (qs_u64)d] + ik_cache[(t0 + 3u) * 128u + (qs_u64)d]);
-    ip_f16[(qs_u64)blk * 128u + (qs_u64)d] = qs_aux_f32_to_f16_bits(sum * 0.25f);
+    const float mean = sum * 0.25f;
+
+    s_red[d] = mean * mean;
+    QS_BARRIER_TG();
+    for (qs_u32 off = 64u; off > 0u; off >>= 1u) {
+        if (d < off) s_red[d] = s_red[d] + s_red[d + off];
+        QS_BARRIER_TG();
+    }
+    const float inv_rms = qs_rsqrt_precise(s_red[0] * (1.0f / 128.0f) + p.eps);
+    const float yn = (mean * inv_rms) * k_norm[d];
+    s_normed[d] = yn;
+    QS_BARRIER_TG();
+
+    float out_v = yn;
+    if (d < 64u) {
+        const qs_u32 pair = (d < 32u) ? d : (d - 32u);
+        const float freq = qs_exp_freestanding_f32(-((float)pair * (2.0f / 64.0f)) * qs_aux_log_f32(p.rope_theta));
+        const float angle = (float)t0 * freq;
+        const QsAuxSinCos sc = qs_aux_sincos_f32(angle);
+        const float sv = sc.s;
+        const float cv = sc.c;
+        const float a = s_normed[pair];
+        const float b = s_normed[pair + 32u];
+        out_v = (d < 32u) ? (a * cv - b * sv) : (a * sv + b * cv);
+    }
+
+    ip_f16[(qs_u64)blk * 128u + (qs_u64)d] = qs_aux_f32_to_f16_bits(out_v);
 }
 
 // ---------------------------------------------------------------------------

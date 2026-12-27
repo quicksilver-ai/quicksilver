@@ -932,6 +932,68 @@ test "registry_lifecycle: P38 write-once backend plugin slot returns AlreadyLoad
     try std.testing.expectEqualStrings("fake_hip_first", qs.BackendRegistry.loadedBackendName(.hip).?);
 }
 
+test "registry_lifecycle (#1871): discovery does not run a second library of a loaded kind" {
+    const allocator = std.testing.allocator;
+    const reg = qs.BackendRegistry;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer allocator.free(root);
+    try tmp.dir.createDirPath(std.testing.io, "good");
+    try tmp.dir.createDirPath(std.testing.io, "old");
+
+    reg.clearDiscoveryFailuresForTest();
+    reg.registerCBridgeForTest(.hip, null);
+    defer {
+        reg.clearDiscoveryFailuresForTest();
+        reg.registerCBridgeForTest(.hip, null);
+    }
+    const good_src =
+        \\#include <stddef.h>
+        \\#include "quicksilver_backend.h"
+        \\
+    ++ FAKE_CORE_C_DEFS ++
+        \\static QsBackendVTable g_vt = {
+        \\    .struct_size = sizeof(QsBackendVTable),
+        \\    .kind = QS_BACKEND_HIP,
+        \\    .name = "good_hip",
+        \\    .version = "0.1.0",
+        \\
+    ++ FAKE_CORE_C_FIELDS ++
+        \\};
+        \\
+    ++ FAKE_COPYOUT_INIT;
+    // An old library: it reports another ABI version, and its init leaves a file.
+    const old_src = try std.fmt.allocPrint(allocator,
+        \\#include <stdint.h>
+        \\#include <stdio.h>
+        \\#include "quicksilver_backend.h"
+        \\int qs_backend_plugin_init_v3(QsBackendVTable* out_vt, uint32_t out_cap, uint32_t* out_written, uint32_t* out_abi) {{
+        \\    (void)out_vt; (void)out_cap;
+        \\    FILE* f = fopen("{s}/old_init_ran", "w");
+        \\    if (f) fclose(f);
+        \\    *out_written = sizeof(QsBackendVTable);
+        \\    *out_abi = 3u;
+        \\    return 0;
+        \\}}
+    , .{root});
+    defer allocator.free(old_src);
+    const good_rel = try std.fmt.allocPrint(allocator, "good/libquickhip{s}", .{dylibSuffix()});
+    defer allocator.free(good_rel);
+    const old_rel = try std.fmt.allocPrint(allocator, "old/libquickhip{s}", .{dylibSuffix()});
+    defer allocator.free(old_rel);
+    const good_path = try compileSharedCWithFilename(allocator, &tmp, root, "good_hip.c", good_rel, good_src);
+    defer allocator.free(good_path);
+    const old_path = try compileSharedCWithFilename(allocator, &tmp, root, "old_hip.c", old_rel, old_src);
+    defer allocator.free(old_path);
+
+    try std.testing.expectEqual(@as(usize, 1), reg.scanBackendDirForTest(std.fs.path.dirname(good_path).?));
+    try std.testing.expectEqual(@as(usize, 0), reg.scanBackendDirForTest(std.fs.path.dirname(old_path).?));
+    try std.testing.expectEqualStrings("good_hip", reg.loadedBackendName(.hip).?);
+    _ = try reg.resolveVTable(.hip);
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(std.testing.io, "old_init_ran", .{}));
+}
+
 test "registry_lifecycle: scanBackendDir loads backend extensions in lexicographical order" {
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -3003,6 +3065,27 @@ test "plugin-vtable §5.1 B03 (B1): legacy 2-arg ABI-2 qs_backend_plugin_init is
     try std.testing.expectError(qs.Error.PluginLoadFailed, qs.loadBackendPlugin(nosym_path));
     try std.testing.expect(reg.hasLoadFailure(.cuda));
     try std.testing.expectEqual(@as(?qs.Error, qs.Error.PluginLoadFailed), reg.loadFailureError(.cuda));
+}
+
+test "a backend plugin built for a newer macOS is refused before dlopen, and the message names both versions" {
+    if (comptime builtin.os.tag != .macos) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    const reg = qs.BackendRegistry;
+    reg.clearDiscoveryFailuresForTest();
+    defer reg.clearDiscoveryFailuresForTest();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer allocator.free(root);
+    const path = try compileSharedCExtra(allocator, &tmp, root, "newer_os.c", "libquickcuda.dylib", "int unrelated_fn(void) { return 7; }\n", &.{"-mmacosx-version-min=99.1"});
+    defer allocator.free(path);
+
+    try std.testing.expectError(qs.Error.PluginLoadFailed, reg.loadBackendPlugin(path));
+    const why = reg.lastLoadError();
+    errdefer std.debug.print("{s}\n", .{why});
+    try std.testing.expect(std.mem.startsWith(u8, why, "backend plugin needs macOS 99.1 or newer (this machine runs macOS "));
+    try std.testing.expect(std.mem.endsWith(u8, why, "libquickcuda.dylib"));
 }
 
 test "plugin-vtable §8 (B09): slot pointing at writable data, unmapped page, libc puts, or (macOS) static const is refused" {

@@ -5,6 +5,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const qe = @import("quickengine");
 const qst = @import("quickstream");
+const qd = @import("quickdevice");
 const qs = @import("quickserve");
 
 const Allocator = std.mem.Allocator;
@@ -79,6 +80,7 @@ const FakeEngineState = struct {
     model_name: []const u8 = "fake-llm",
 
     // Stress-test-only delay hooks (0 = disabled, used by #1413 slow-engine / slow-reader tests).
+    prefill_delay_ns: u64 = 0,
     burst_write_delay_ns: u64 = 0,
     reader_delay_ns: u64 = 0,
     reader_delay_calls: std.atomic.Value(u32) = .init(0),
@@ -354,6 +356,10 @@ const FakeEngineState = struct {
             };
             self.deliverFinished(job, &fin);
             return;
+        }
+
+        if (self.prefill_delay_ns > 0) {
+            self.io.sleep(std.Io.Duration.fromNanoseconds(@intCast(self.prefill_delay_ns)), .awake) catch {};
         }
 
         const pre: qe.Event = .{
@@ -1840,14 +1846,14 @@ test "tokenizer: encodeAlloc returns TokenizerOverflow cleanly without double-fr
     try std.testing.expectError(error.TokenizerOverflow, tok.encodeAlloc(gpa, oversized, qs.tokenizer.COMPLETIONS_ENCODE_OPTS));
 }
 
-test "stream_bridge: requestCancel causes Sink.event to return .stop" {
+test "stream_bridge: waitFinished gives the finish details" {
     var bridge = qs.stream_bridge.RequestBridge.init(std.testing.io, null);
-    bridge.requestCancel();
     const s = bridge.sink();
-    const toks = [_]u32{200};
-    var ev: qe.Event = .{ .kind = .tokens };
-    ev.setTokens(&toks);
-    try std.testing.expectEqual(qe.Action.stop, s.event(s.ctx, 1, &ev));
+    var fin: qe.Event = .{ .kind = .finished, .reason = .stop };
+    fin.finish_details = qe.encodeStrTrunc(qe.MAX_FINISH_DETAILS_BYTES, "repetition_loop");
+    _ = s.event(s.ctx, 1, &fin);
+    const term = bridge.waitFinished();
+    try std.testing.expectEqualStrings("repetition_loop", term.finishDetailsSlice().?);
 }
 
 // ── QS-2 Single-Owner Tokenizer Bridge Tests ─────────────────────────────────
@@ -2398,10 +2404,14 @@ test "stop: collectNonStreaming and drainStream cancel and drain engine before A
         };
         defer gen.deinit();
 
-        const summary = try qs.openai.drainStream(arena_state.allocator(), &gen, &tok, &stops, 0, null, SinkEmitter{
+        const drained = qs.openai.drainStream(arena_state.allocator(), &gen, &tok, &stops, 0, null, null, SinkEmitter{
             .arena = arena_state.allocator(),
             .buf = &emitted,
         });
+        const summary = switch (drained) {
+            .ok => |r| r.summary,
+            else => return error.TestUnexpectedResult,
+        };
         try std.testing.expectEqualStrings("Hello, ", emitted.items);
         try std.testing.expectEqualStrings("stop", summary.finish_reason);
         // Assert cancel+drain already completed BEFORE `gen.deinit()` runs.
@@ -4807,6 +4817,51 @@ test "recipes.resolveProjectBackend: LegacyLockfile diagnostic names quickpack.l
     try std.testing.expect(std.mem.indexOf(u8, msg, "qpk lock") != null);
 }
 
+test "recipes.resolveProjectBackend: bad env endpoint and overlay file name variable and value (#1817)" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const proj_path = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(proj_path);
+
+    {
+        var diag_out: qs.recipes.Diagnostic = .{};
+        try std.testing.expectError(
+            error.UnsupportedEndpoint,
+            qs.recipes.resolveProjectBackend(gpa, io, .{
+                .project_dir = proj_path,
+                .env_endpoint = "bogus",
+                .probe_options = .{ .load_overlays = false, .query_metal = false },
+                .diag = &diag_out,
+            }),
+        );
+        const msg = diag_out.message();
+        try std.testing.expect(std.mem.indexOf(u8, msg, qd.devmatch.endpoint_env_name) != null);
+        try std.testing.expect(std.mem.indexOf(u8, msg, "bogus") != null);
+        try std.testing.expect(std.mem.indexOf(u8, msg, "metal") != null);
+        try std.testing.expect(std.mem.indexOf(u8, msg, "cuda") != null);
+        try std.testing.expect(std.mem.indexOf(u8, msg, "cpu") != null);
+    }
+
+    {
+        var diag_out: qs.recipes.Diagnostic = .{};
+        try std.testing.expectError(
+            error.FileNotFound,
+            qs.recipes.resolveProjectBackend(gpa, io, .{
+                .project_dir = proj_path,
+                .probe_options = .{ .overlay_path = "/nope.yaml", .query_metal = false },
+                .diag = &diag_out,
+            }),
+        );
+        const msg = diag_out.message();
+        try std.testing.expect(std.mem.indexOf(u8, msg, qd.devmatch.quickdevice_file_env_name) != null);
+        try std.testing.expect(std.mem.indexOf(u8, msg, "/nope.yaml") != null);
+    }
+}
+
 test "diag.findSiblingExeAlloc: resolves symlinked Homebrew-style bin dirs and symlinked argv0" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
@@ -5714,11 +5769,15 @@ test "http (#1618 point 1): early SSE stream error closes keep-alive connection 
     defer tok.deinit();
     const chat_tpl = makeMockChatTemplate(&fake);
 
+    var log_buf: CaptureLogBuf = .{ .gpa = gpa };
+    defer log_buf.deinit();
+    var log_sink = log_buf.sink();
+
     var srv = try qs.HttpServer.bind(gpa, io, &host, &tok, .{
         .host = "127.0.0.1",
         .port = 0,
         .chat_template = .{ .available = &chat_tpl },
-        .diag_sink = &g_quiet_sink,
+        .diag_sink = &log_sink,
     });
     const port = srv.boundPort();
     const srv_thread = try std.Thread.spawn(.{}, qs.HttpServer.serve, .{&srv});
@@ -5731,15 +5790,19 @@ test "http (#1618 point 1): early SSE stream error closes keep-alive connection 
     const cases = [_]struct { path: []const u8, body: []const u8 }{
         .{
             .path = "/v1/completions",
-            .body = "{\"model\":\"sse-err-model\",\"prompt\":\"hi\",\"stream\":true,\"max_tokens\":4}",
+            .body = "{\"model\":\"sse-err-model\",\"prompt\":\"hi\",\"stream\":true,\"stream_options\":{\"include_usage\":true},\"max_tokens\":4}",
         },
         .{
             .path = "/v1/chat/completions",
-            .body = "{\"model\":\"sse-err-model\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"stream\":true,\"max_tokens\":4}",
+            .body = "{\"model\":\"sse-err-model\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"stream\":true,\"stream_options\":{\"include_usage\":true},\"max_tokens\":4}",
         },
     };
 
     for (cases) |tc| {
+        log_sink.mu.lockUncancelable(io);
+        log_buf.buf.clearRetainingCapacity();
+        log_sink.mu.unlock(io);
+
         const addr = std.Io.net.IpAddress{ .ip4 = .loopback(port) };
         const stream = try addr.connect(io, .{ .mode = .stream });
         defer stream.close(io);
@@ -5757,10 +5820,55 @@ test "http (#1618 point 1): early SSE stream error closes keep-alive connection 
         defer gpa.free(raw);
 
         try std.testing.expect(std.mem.startsWith(u8, raw, "HTTP/1.1 200"));
+        try std.testing.expect(std.mem.endsWith(u8, raw, "0\r\n\r\n"));
         try std.testing.expect(std.mem.indexOf(u8, raw, "data: [DONE]") == null);
+        try std.testing.expect(std.mem.indexOf(u8, raw, "\"usage\":") == null);
         // The server MUST close the connection rather than parsing and serving the pipelined
-        // GET /health onto the unterminated chunked SSE stream.
+        // GET /health onto the chunked SSE stream.
         try std.testing.expect(std.mem.indexOf(u8, raw, "\"status\":\"ok\"") == null);
+
+        // Decode chunked body and verify every data: line parses as JSON, ending with finish_reason="error".
+        const hdr_end = std.mem.indexOf(u8, raw, "\r\n\r\n") orelse return error.TestUnexpectedResult;
+        const decoded = try decodeChunkedBody(gpa, raw[hdr_end + 4 ..]);
+        defer gpa.free(decoded);
+        var last_fr: ?[]const u8 = null;
+        var last_fr_owned: ?[]u8 = null;
+        defer if (last_fr_owned) |s| gpa.free(s);
+        var lines = std.mem.splitScalar(u8, decoded, '\n');
+        while (lines.next()) |line| {
+            if (!std.mem.startsWith(u8, line, "data: ")) continue;
+            const payload = line["data: ".len..];
+            var parsed = try std.json.parseFromSlice(std.json.Value, gpa, payload, .{});
+            defer parsed.deinit();
+            const choices = parsed.value.object.get("choices").?.array.items;
+            if (choices.len > 0) {
+                if (choices[0].object.get("finish_reason")) |fr_v| {
+                    if (fr_v == .string) {
+                        if (last_fr_owned) |old| gpa.free(old);
+                        last_fr_owned = try gpa.dupe(u8, fr_v.string);
+                        last_fr = last_fr_owned;
+                    }
+                }
+            }
+        }
+        try std.testing.expect(last_fr != null);
+        try std.testing.expectEqualStrings("error", last_fr.?);
+
+        // Wait for qsrv: req diagnostic line and verify finish=failed (never stop/disconnected).
+        var tries: usize = 0;
+        var saw_failed = false;
+        while (tries < 200) : (tries += 1) {
+            log_sink.mu.lockUncancelable(io);
+            const has_line = std.mem.indexOf(u8, log_buf.buf.items, "qsrv: req") != null;
+            const is_failed = std.mem.indexOf(u8, log_buf.buf.items, "finish=failed") != null;
+            log_sink.mu.unlock(io);
+            if (has_line) {
+                saw_failed = is_failed;
+                break;
+            }
+            io.sleep(std.Io.Duration.fromMilliseconds(5), .awake) catch {};
+        }
+        try std.testing.expect(saw_failed);
     }
 }
 
@@ -5962,6 +6070,154 @@ test "http (#1618 point 2): unauthenticated GET /health with huge Content-Length
         var r_zero = try sendRawHttp(gpa, io, port, "GET", "/health", "", null);
         defer r_zero.deinit(gpa);
         try std.testing.expectEqual(@as(u16, 200), r_zero.status);
+    }
+}
+
+test "http (#1913): stop() lets a running stream write its cancelled event and closes an idle connection at once" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    for ([_]struct { path: []const u8, body: []const u8 }{
+        .{ .path = "/v1/completions", .body = "{\"model\":\"stop-model\",\"prompt\":\"go\",\"stream\":true}" },
+        .{ .path = "/v1/chat/completions", .body = "{\"model\":\"stop-model\",\"messages\":[{\"role\":\"user\",\"content\":\"go\"}],\"stream\":true}" },
+    }) |c| {
+        errdefer std.debug.print("{s}\n", .{c.path});
+        var fake: FakeEngineState = .{
+            .gpa = gpa,
+            .io = io,
+            .initial_mode = .hold_until_cancel,
+            .context_window = 128,
+            .vocab_size = 512,
+            .caps = .{ .owns_tokenizer = true, .owns_template = true },
+        };
+        g_fake_state = &fake;
+        defer g_fake_state = null;
+        var host = try qs.EngineHost.open(gpa, &fake_engine_table, .{ .model_dir = "m", .served_model_name = "stop-model" }, 1700000000, null);
+        defer host.close();
+        var tok = makeMockTokenizerFor(&fake);
+        defer tok.deinit();
+        const chat_tpl = makeMockChatTemplate(&fake);
+        var log_buf: CaptureLogBuf = .{ .gpa = gpa };
+        defer log_buf.deinit();
+        var log_sink = log_buf.sink();
+
+        // The drain limit is far away, so only an idle connection that closes at once lets the server end in time.
+        var srv = try qs.HttpServer.bind(gpa, io, &host, &tok, .{
+            .host = "127.0.0.1",
+            .port = 0,
+            .chat_template = .{ .available = &chat_tpl },
+            .diag_sink = &log_sink,
+            .shutdown_drain_ms = 60_000,
+        });
+        const addr = std.Io.net.IpAddress{ .ip4 = .loopback(srv.boundPort()) };
+        const srv_thread = try std.Thread.spawn(.{}, qs.HttpServer.serve, .{&srv});
+        var joined = false;
+        defer {
+            srv.stop();
+            if (!joined) srv_thread.join();
+            srv.deinit();
+        }
+
+        const idle = try addr.connect(io, .{ .mode = .stream });
+        defer idle.close(io);
+        var idle_wbuf: [128]u8 = undefined;
+        var idle_w = idle.writer(io, &idle_wbuf);
+        try idle_w.interface.writeAll("GET /health HTTP/1.1\r\nHost: x\r\n\r\n");
+        try idle_w.interface.flush();
+        var idle_rbuf: [512]u8 = undefined;
+        var idle_r = idle.reader(io, &idle_rbuf);
+        try std.testing.expect(std.mem.indexOf(u8, try idle_r.interface.peekGreedy(12), "200 OK") != null);
+
+        const conn = try addr.connect(io, .{ .mode = .stream });
+        defer conn.close(io);
+        var wbuf: [1024]u8 = undefined;
+        var sw = conn.writer(io, &wbuf);
+        try sw.interface.print("POST {s} HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: {d}\r\n\r\n{s}", .{ c.path, c.body.len, c.body });
+        try sw.interface.flush();
+        var rbuf: [2048]u8 = undefined;
+        var sr = conn.reader(io, &rbuf);
+        var raw: std.ArrayList(u8) = .empty;
+        defer raw.deinit(gpa);
+        while (std.mem.indexOf(u8, raw.items, "Hello") == null) {
+            const chunk = try sr.interface.peekGreedy(1);
+            try raw.appendSlice(gpa, chunk);
+            sr.interface.toss(chunk.len);
+        }
+
+        const t0_ms = std.Io.Clock.awake.now(io).toMilliseconds();
+        srv.stop();
+        while (true) {
+            const chunk = sr.interface.peekGreedy(1) catch break;
+            try raw.appendSlice(gpa, chunk);
+            sr.interface.toss(chunk.len);
+        }
+        srv_thread.join();
+        joined = true;
+        try std.testing.expect(std.Io.Clock.awake.now(io).toMilliseconds() - t0_ms < 30_000);
+
+        try std.testing.expect(std.mem.endsWith(u8, raw.items, "0\r\n\r\n"));
+        const cancelled = std.mem.indexOf(u8, raw.items, "\"finish_reason\":\"cancelled\"") orelse return error.TestUnexpectedResult;
+        const done = std.mem.indexOf(u8, raw.items, "data: [DONE]\n\n") orelse return error.TestUnexpectedResult;
+        try std.testing.expect(cancelled < done);
+        try std.testing.expect(std.mem.indexOf(u8, log_buf.buf.items, "finish=cancelled") != null);
+        try fake.expectNoWaitTimeout();
+    }
+}
+
+test "http (#1913): a client that does not read holds up stop() only for the drain time" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var fake: FakeEngineState = .{ .gpa = gpa, .io = io, .initial_mode = .normal };
+    g_fake_state = &fake;
+    defer g_fake_state = null;
+    var host = try qs.EngineHost.open(gpa, &fake_engine_table, .{ .model_dir = "m", .served_model_name = "slow-model" }, 1700000000, null);
+    defer host.close();
+    var tok = makeMockTokenizerFor(&fake);
+    defer tok.deinit();
+    var srv = try qs.HttpServer.bind(gpa, io, &host, &tok, .{
+        .host = "127.0.0.1",
+        .port = 0,
+        .diag_sink = &g_quiet_sink,
+        .shutdown_drain_ms = 100,
+    });
+    const addr = std.Io.net.IpAddress{ .ip4 = .loopback(srv.boundPort()) };
+    const srv_thread = try std.Thread.spawn(.{}, qs.HttpServer.serve, .{&srv});
+    defer {
+        srv.stop();
+        srv_thread.join();
+        srv.deinit();
+    }
+    const conn = try addr.connect(io, .{ .mode = .stream });
+    defer conn.close(io);
+
+    // Send requests and never read. When the server takes no more bytes, it is blocked in the write of an answer.
+    const one = "GET /v1/models HTTP/1.1\r\nHost: x\r\n\r\n";
+    const fd = conn.socket.handle;
+    var sent: usize = 0;
+    while (true) {
+        var pfd = [_]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.OUT, .revents = 0 }};
+        if (try std.posix.poll(&pfd, 1_000) == 0) break;
+        const at = sent % one.len;
+        const rc = std.c.send(fd, one[at..].ptr, one.len - at, std.posix.MSG.DONTWAIT);
+        if (rc < 0) {
+            try std.testing.expectEqual(std.posix.E.AGAIN, std.posix.errno(rc));
+            continue;
+        }
+        sent += @intCast(rc);
+        try std.testing.expect(sent < 256 * 1024 * 1024);
+    }
+
+    srv.stop();
+    const deadline_ms = std.Io.Clock.awake.now(io).toMilliseconds() + 10_000;
+    while (true) {
+        srv.mu.lockUncancelable(io);
+        const left = srv.active_connections;
+        srv.mu.unlock(io);
+        if (left == 0) break;
+        // On failure the client closes first, which ends the blocked write.
+        if (std.Io.Clock.awake.now(io).toMilliseconds() >= deadline_ms) return error.TestUnexpectedResult;
+        io.sleep(std.Io.Duration.fromMilliseconds(5), .awake) catch {};
     }
 }
 
@@ -6437,6 +6693,145 @@ const HttpDumpMockModel = struct {
     }
 };
 
+/// `HttpDumpMockModel` on the real runtime, with a gate before each decode step. `cancel` lets the running step give its
+/// token to the sink before the runtime learns of the cancel. This is the moment in which a sink that answers a cancel
+/// with `.stop` makes the engine finish the request as stopped and keep its prefix.
+const CancelGateModel = struct {
+    var registered: std.atomic.Value(bool) = .init(false);
+    var armed: std.atomic.Value(bool) = .init(false);
+    var steps_allowed: std.atomic.Value(u32) = .init(0);
+    var steps_entered: std.atomic.Value(u32) = .init(0);
+    var freed: std.atomic.Value(u32) = .init(0);
+    var keep_len: std.atomic.Value(u32) = .init(0);
+
+    fn arm() void {
+        steps_allowed.store(0, .release);
+        steps_entered.store(0, .release);
+        freed.store(0, .release);
+        keep_len.store(std.math.maxInt(u32), .release);
+        armed.store(true, .release);
+    }
+
+    fn pause() void {
+        std.testing.io.sleep(std.Io.Duration.fromMilliseconds(1), .awake) catch {};
+    }
+
+    fn probe(model_dir: qe.Str, _: qe.Str, out_v: *qe.Verdict) callconv(.c) bool {
+        if (!std.mem.eql(u8, qe.items(u8, model_dir), "cancel-gate://model")) return false;
+        out_v.* = qe.Verdict.ok;
+        return true;
+    }
+
+    fn freeSlot(raw: *anyopaque, seq: u64, keep: u32, key: u64) callconv(.c) void {
+        keep_len.store(keep, .release);
+        _ = freed.fetchAdd(1, .acq_rel);
+        HttpDumpMockModel.freeSlot(raw, seq, keep, key);
+    }
+
+    fn decodeStep(raw: *anyopaque, seqs: qe.Span(u64), tokens: qe.Span(u32), out_logits: [*]f32, cap: usize, out_len: *usize) callconv(.c) qe.Verdict {
+        const n = steps_entered.fetchAdd(1, .acq_rel) + 1;
+        while (steps_allowed.load(.acquire) < n) pause();
+        return HttpDumpMockModel.decodeStep(raw, seqs, tokens, out_logits, cap, out_len);
+    }
+
+    fn cancel(e: *anyopaque, id: u64) callconv(.c) void {
+        const first = armed.swap(false, .acq_rel);
+        if (first) {
+            steps_allowed.store(1, .release);
+            while (steps_entered.load(.acquire) < 2 and freed.load(.acquire) == 0) pause();
+        }
+        qe.builtin_engine.cancel.?(e, id);
+        if (first) steps_allowed.store(std.math.maxInt(u32), .release);
+    }
+
+    fn vtable() qe.QsModelVtable {
+        var vt = HttpDumpMockModel.vtable();
+        vt.name = qe.QsModelVtable.encodeName("cancel-gate");
+        vt.probe = probe;
+        vt.free_slot = freeSlot;
+        vt.decode_step = decodeStep;
+        return vt;
+    }
+};
+
+test "http: a cancel reaches the engine as a cancel, so it does not keep the prefix of the request" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    if (!CancelGateModel.registered.swap(true, .acq_rel)) {
+        const vt = CancelGateModel.vtable();
+        try std.testing.expectEqual(qe.QS_ENGINE_OK, qe.qs_engine_register_model(&vt));
+    }
+    var table = qe.builtin_engine;
+    table.cancel = CancelGateModel.cancel;
+    var host = try qs.EngineHost.open(gpa, &table, .{ .model_dir = "cancel-gate://model", .served_model_name = "gate-model" }, 1700000000, null);
+    defer host.close();
+    const Tok = struct {
+        fn enc(_: ?*anyopaque, a: Allocator, text: []const u8, _: qs.EncodeOptions) qs.TokenizerError![]u32 {
+            const out = try a.alloc(u32, text.len);
+            @memset(out, 2);
+            return out;
+        }
+        fn bytes(_: ?*anyopaque, _: u32) ?[]const u8 {
+            return "b";
+        }
+    };
+    var tok = qs.Tokenizer.initMock(.{ .encode_fn = Tok.enc, .token_bytes_fn = Tok.bytes });
+    defer tok.deinit();
+
+    // 1. The server cancels after the first token.
+    {
+        CancelGateModel.arm();
+        var gen = switch (qs.openai.ActiveGeneration.start(io, gpa, &host, null, &.{ 2, 5, 3 }, 40, .{ .defaults = .{ .temperature = 0 } }, 0, .{ .sink = &g_quiet_sink })) {
+            .ok => |g| g,
+            .err => return error.TestUnexpectedResult,
+        };
+        defer gen.deinit();
+        try std.testing.expect(gen.bridge.next() == .token);
+        const term = gen.cancelAndDrain();
+        try std.testing.expectEqual(qe.Reason.cancelled, term.reason);
+        try std.testing.expectEqual(@as(u32, 0), CancelGateModel.keep_len.load(.acquire));
+    }
+
+    // 2. The client leaves after the first token.
+    {
+        CancelGateModel.arm();
+        var log_buf: CaptureLogBuf = .{ .gpa = gpa };
+        defer log_buf.deinit();
+        var log_sink = log_buf.sink();
+        var srv = try qs.HttpServer.bind(gpa, io, &host, &tok, .{ .host = "127.0.0.1", .port = 0, .diag_sink = &log_sink });
+        const srv_thread = try std.Thread.spawn(.{}, qs.HttpServer.serve, .{&srv});
+        defer {
+            srv.stop();
+            srv_thread.join();
+            srv.deinit();
+        }
+        {
+            const addr = std.Io.net.IpAddress{ .ip4 = .loopback(srv.boundPort()) };
+            const client = try addr.connect(io, .{ .mode = .stream });
+            defer client.close(io);
+            const body = "{\"model\":\"gate-model\",\"prompt\":[2,5,3],\"max_tokens\":40,\"temperature\":0,\"stream\":true}";
+            var wbuf: [512]u8 = undefined;
+            var sw = client.writer(io, &wbuf);
+            try sw.interface.print("POST /v1/completions HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: {d}\r\n\r\n{s}", .{ body.len, body });
+            try sw.interface.flush();
+            var rbuf: [1024]u8 = undefined;
+            var sr = client.reader(io, &rbuf);
+            var seen: std.ArrayList(u8) = .empty;
+            defer seen.deinit(gpa);
+            while (std.mem.indexOf(u8, seen.items, "\"text\":\"b\"") == null) {
+                const chunk = try sr.interface.peekGreedy(1);
+                try seen.appendSlice(gpa, chunk);
+                sr.interface.toss(chunk.len);
+            }
+        }
+        srv.waitConnectionsDrained();
+        try std.testing.expect(!CancelGateModel.armed.load(.acquire));
+        try std.testing.expectEqual(@as(u32, 1), CancelGateModel.freed.load(.acquire));
+        try std.testing.expectEqual(@as(u32, 0), CancelGateModel.keep_len.load(.acquire));
+        try std.testing.expect(std.mem.indexOf(u8, log_buf.buf.items, "finish=disconnected") != null);
+    }
+}
+
 var http_dump_model_registered: std.atomic.Value(bool) = .init(false);
 
 test "http: end-to-end /v1/completions echo+logprobs writes MSLGT001 prompt logits dump across chunk border" {
@@ -6621,4 +7016,1332 @@ test "cli: --version / -V / version subcommand and output formatting" {
     var buf: [160]u8 = undefined;
     try std.testing.expectEqualStrings("qsrv 0.1.0 (0123456789ab)\n", try qs.cli.formatVersionLine(&buf, "0.1.0", "0123456789ab"));
     try std.testing.expectEqualStrings("qsrv 0.1.0 (unknown)\n", try qs.cli.formatVersionLine(&buf, "0.1.0", "unknown"));
+}
+
+test "http (#1825): malformed request heads return 400 JSON error while incomplete EOF stays silent" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const Raw = struct {
+        fn send(a: Allocator, io_in: std.Io, p: u16, raw_request: []const u8, close_write: bool) ![]u8 {
+            const addr = std.Io.net.IpAddress{ .ip4 = .loopback(p) };
+            const stream = try addr.connect(io_in, .{ .mode = .stream });
+            defer stream.close(io_in);
+            var wbuf: [4096]u8 = undefined;
+            var sw = stream.writer(io_in, &wbuf);
+            try sw.interface.writeAll(raw_request);
+            try sw.interface.flush();
+            if (close_write) _ = std.c.shutdown(stream.socket.handle, std.posix.SHUT.WR);
+            return readWithPollTimeout(a, stream.socket.handle, 1500);
+        }
+    };
+
+    var fake: FakeEngineState = .{ .gpa = gpa, .io = io, .initial_mode = .normal };
+    g_fake_state = &fake;
+    defer g_fake_state = null;
+    var host = try qs.EngineHost.open(gpa, &fake_engine_table, .{
+        .model_dir = "synthetic-model",
+        .served_model_name = "test-model",
+    }, 1700000000, null);
+    defer host.close();
+    var tok = makeMockTokenizerFor(&fake);
+    defer tok.deinit();
+
+    var srv = try qs.HttpServer.bind(gpa, io, &host, &tok, .{
+        .host = "127.0.0.1",
+        .port = 0,
+        .diag_sink = &g_quiet_sink,
+    });
+    const port = srv.boundPort();
+    const srv_thread = try std.Thread.spawn(.{}, qs.HttpServer.serve, .{&srv});
+    defer {
+        srv.stop();
+        srv_thread.join();
+        srv.deinit();
+    }
+
+    const bad_heads = [_][]const u8{
+        "POST /v1/completions HTTP/1.1\r\nHost: x\r\nContent-Length: abc\r\n\r\n",
+        "POST /v1/completions HTTP/1.1\r\nHost: x\r\nContent-Length: 99999999999999999999999999\r\n\r\n",
+        "FOO /health HTTP/1.1\r\nHost: x\r\n\r\n",
+        "GET /health HTTP/2.0\r\nHost: x\r\n\r\n",
+        "POST /v1/completions HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\nContent-Length: 3\r\n\r\n{}",
+    };
+    for (bad_heads) |head| {
+        const raw = try Raw.send(gpa, io, port, head, false);
+        defer gpa.free(raw);
+        try std.testing.expect(std.mem.startsWith(u8, raw, "HTTP/1.1 400"));
+        try std.testing.expect(std.mem.indexOf(u8, raw, "\"error\"") != null);
+    }
+
+    // Incomplete head followed by EOF stays silent and keeps the server alive.
+    {
+        const raw = try Raw.send(gpa, io, port, "GET /health HTTP/1.1\r\nHost: x", true);
+        defer gpa.free(raw);
+        try std.testing.expectEqual(@as(usize, 0), raw.len);
+    }
+
+    var ok = try sendRawHttp(gpa, io, port, "GET", "/health", null, null);
+    defer ok.deinit(gpa);
+    try std.testing.expectEqual(@as(u16, 200), ok.status);
+}
+
+test "http (#1824): bounded request body framing rejects invalid and oversize requests" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const Raw = struct {
+        fn send(a: Allocator, io_in: std.Io, p: u16, raw_request: []const u8) ![]u8 {
+            const addr = std.Io.net.IpAddress{ .ip4 = .loopback(p) };
+            const stream = try addr.connect(io_in, .{ .mode = .stream });
+            defer stream.close(io_in);
+            var wbuf: [4096]u8 = undefined;
+            var sw = stream.writer(io_in, &wbuf);
+            try sw.interface.writeAll(raw_request);
+            try sw.interface.flush();
+            return readWithPollTimeout(a, stream.socket.handle, 1500);
+        }
+    };
+
+    var fake: FakeEngineState = .{ .gpa = gpa, .io = io, .initial_mode = .normal };
+    g_fake_state = &fake;
+    defer g_fake_state = null;
+    var host = try qs.EngineHost.open(gpa, &fake_engine_table, .{
+        .model_dir = "synthetic-model",
+        .served_model_name = "test-model",
+    }, 1700000000, null);
+    defer host.close();
+    var tok = makeMockTokenizerFor(&fake);
+    defer tok.deinit();
+
+    // Use max_body_bytes = 64 so exact limit / limit+1 / multi-chunk boundary tests are crisp.
+    var srv = try qs.HttpServer.bind(gpa, io, &host, &tok, .{
+        .host = "127.0.0.1",
+        .port = 0,
+        .max_body_bytes = 64,
+        .diag_sink = &g_quiet_sink,
+    });
+    const port = srv.boundPort();
+    const srv_thread = try std.Thread.spawn(.{}, qs.HttpServer.serve, .{&srv});
+    defer {
+        srv.stop();
+        srv_thread.join();
+        srv.deinit();
+    }
+
+    // 1. Overflowing and oversize chunk sizes must return 413 (never panic or wrap).
+    const oversize_chunks = [_][]const u8{
+        "POST /v1/completions HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\nContent-Type: application/json\r\n\r\nffffffffffffffff\r\n{",
+        "POST /v1/completions HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\nContent-Type: application/json\r\n\r\nfffffffffffffffe\r\n{",
+        "POST /v1/completions HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\nContent-Type: application/json\r\n\r\n10000000000000000\r\n{",
+        "POST /v1/completions HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\nContent-Type: application/json\r\n\r\n2ffffffffffffffff\r\n{",
+        // 0x41 == 65 == max_body_bytes + 1
+        "POST /v1/completions HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\nContent-Type: application/json\r\n\r\n41\r\n{",
+        // Multi-chunk sum: 32 + 33 = 65 > 64
+        "POST /v1/completions HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\nContent-Type: application/json\r\n\r\n20\r\n01234567890123456789012345678901\r\n21\r\n012345678901234567890123456789012\r\n0\r\n\r\n",
+        // Content-Length boundaries: 65 and maxInt(u64)
+        "POST /v1/completions HTTP/1.1\r\nHost: x\r\nContent-Length: 65\r\nContent-Type: application/json\r\n\r\n{",
+        "POST /v1/completions HTTP/1.1\r\nHost: x\r\nContent-Length: 18446744073709551615\r\nContent-Type: application/json\r\n\r\n{",
+    };
+    for (oversize_chunks) |req_bytes| {
+        const raw = try Raw.send(gpa, io, port, req_bytes);
+        defer gpa.free(raw);
+        try std.testing.expect(std.mem.startsWith(u8, raw, "HTTP/1.1 413"));
+        try std.testing.expect(std.mem.indexOf(u8, raw, "\"error\"") != null);
+    }
+
+    // 2. Malformed chunk framing and conflicting TE+CL return 400 (never panic or misparse).
+    const bad_chunks = [_][]const u8{
+        "POST /v1/completions HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\nContent-Type: application/json\r\n\r\ng\r\n0123456789abcdef\r\n0\r\n\r\n",
+        "POST /v1/completions HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\nContent-Type: application/json\r\n\r\n\r\n",
+        "POST /v1/completions HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\nContent-Type: application/json\r\n\r\nzzzz\r\n",
+        "POST /v1/completions HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\nContent-Type: application/json\r\n\r\nffffffffffffffffz\r\n",
+        "POST /v1/completions HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\nContent-Type: application/json\r\n\r\n2\r\n{}XX0\r\n\r\n",
+        "POST /v1/completions HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\nContent-Length: 2\r\nContent-Type: application/json\r\n\r\n2\r\n{}\r\n0\r\n\r\n",
+        "GET /health HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\nffffffffffffffff\r\n{",
+    };
+    for (bad_chunks) |req_bytes| {
+        const raw = try Raw.send(gpa, io, port, req_bytes);
+        defer gpa.free(raw);
+        try std.testing.expect(std.mem.startsWith(u8, raw, "HTTP/1.1 400"));
+        try std.testing.expect(std.mem.indexOf(u8, raw, "\"error\"") != null);
+    }
+
+    // 3. Valid multi-chunk JSON body (with chunk extension) at <= max_body_bytes succeeds and preserves keep-alive.
+    {
+        const addr = std.Io.net.IpAddress{ .ip4 = .loopback(port) };
+        const stream = try addr.connect(io, .{ .mode = .stream });
+        defer stream.close(io);
+        var wbuf: [4096]u8 = undefined;
+        var sw = stream.writer(io, &wbuf);
+        const body_p1 = "{\"model\":\"test-model\",";
+        const body_p2 = "\"prompt\":\"hi\",\"max_tokens\":1}";
+        try sw.interface.print(
+            "POST /v1/completions HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\nContent-Type: application/json\r\n\r\n{x};ext=1\r\n{s}\r\n{x}\r\n{s}\r\n0\r\n\r\n" ++
+                "GET /health HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n",
+            .{ body_p1.len, body_p1, body_p2.len, body_p2 },
+        );
+        try sw.interface.flush();
+        const raw = try readWithPollTimeout(gpa, stream.socket.handle, 2000);
+        defer gpa.free(raw);
+        try std.testing.expect(std.mem.startsWith(u8, raw, "HTTP/1.1 200"));
+        try std.testing.expect(std.mem.indexOf(u8, raw, "{\"status\":\"ok\"}") != null);
+    }
+
+    // 4. Server remains healthy after all adversarial requests.
+    var health = try sendRawHttp(gpa, io, port, "GET", "/health", null, null);
+    defer health.deinit(gpa);
+    try std.testing.expectEqual(@as(u16, 200), health.status);
+}
+
+test "http (#1824): 401 auth refusal with chunked request closes safely" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var fake: FakeEngineState = .{ .gpa = gpa, .io = io, .initial_mode = .normal };
+    g_fake_state = &fake;
+    defer g_fake_state = null;
+    var host = try qs.EngineHost.open(gpa, &fake_engine_table, .{
+        .model_dir = "synthetic-model",
+        .served_model_name = "test-model",
+    }, 1700000000, null);
+    defer host.close();
+    var tok = makeMockTokenizerFor(&fake);
+    defer tok.deinit();
+
+    var srv = try qs.HttpServer.bind(gpa, io, &host, &tok, .{
+        .host = "127.0.0.1",
+        .port = 0,
+        .api_key = "secret-key",
+        .diag_sink = &g_quiet_sink,
+    });
+    const port = srv.boundPort();
+    const srv_thread = try std.Thread.spawn(.{}, qs.HttpServer.serve, .{&srv});
+    defer {
+        srv.stop();
+        srv_thread.join();
+        srv.deinit();
+    }
+
+    const addr = std.Io.net.IpAddress{ .ip4 = .loopback(port) };
+    const stream = try addr.connect(io, .{ .mode = .stream });
+    defer stream.close(io);
+    var wbuf: [4096]u8 = undefined;
+    var sw = stream.writer(io, &wbuf);
+    try sw.interface.writeAll(
+        "POST /v1/completions HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\nContent-Type: application/json\r\n\r\nffffffffffffffff\r\n{",
+    );
+    try sw.interface.flush();
+    const raw = try readWithPollTimeout(gpa, stream.socket.handle, 1500);
+    defer gpa.free(raw);
+    try std.testing.expect(std.mem.startsWith(u8, raw, "HTTP/1.1 401"));
+
+    var health = try sendRawHttp(gpa, io, port, "GET", "/health", null, null);
+    defer health.deinit(gpa);
+    try std.testing.expectEqual(@as(u16, 200), health.status);
+}
+
+test "http (#1839): read timeouts enforce head total, body pause, silent idle keep-alive, and unlimited replies" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    // Verify default timeout constants match the contract (30 s head, 60 s body pause, 60 s keep-alive).
+    try std.testing.expectEqual(@as(u32, 30_000), qs.http_server.DEFAULT_HEAD_READ_TIMEOUT_MS);
+    try std.testing.expectEqual(@as(u32, 60_000), qs.http_server.DEFAULT_BODY_IDLE_TIMEOUT_MS);
+    try std.testing.expectEqual(@as(u32, 60_000), qs.http_server.DEFAULT_KEEP_ALIVE_IDLE_TIMEOUT_MS);
+
+    var fake: FakeEngineState = .{ .gpa = gpa, .io = io, .initial_mode = .normal };
+    g_fake_state = &fake;
+    defer g_fake_state = null;
+    var host = try qs.EngineHost.open(gpa, &fake_engine_table, .{
+        .model_dir = "synthetic-model",
+        .served_model_name = "test-model",
+    }, 1700000000, null);
+    defer host.close();
+    var tok = makeMockTokenizerFor(&fake);
+    defer tok.deinit();
+
+    var srv = try qs.HttpServer.bind(gpa, io, &host, &tok, .{
+        .host = "127.0.0.1",
+        .port = 0,
+        .head_read_timeout_ms = 100,
+        .body_idle_timeout_ms = 100,
+        .keep_alive_idle_timeout_ms = 100,
+        .diag_sink = &g_quiet_sink,
+    });
+    const port = srv.boundPort();
+    const srv_thread = try std.Thread.spawn(.{}, qs.HttpServer.serve, .{&srv});
+    defer {
+        srv.stop();
+        srv_thread.join();
+        srv.deinit();
+    }
+
+    // 1. Fresh connection that sends 0 bytes closes silently after head timeout (no 408).
+    {
+        const addr = std.Io.net.IpAddress{ .ip4 = .loopback(port) };
+        const stream = try addr.connect(io, .{ .mode = .stream });
+        defer stream.close(io);
+        const raw = try readWithPollTimeout(gpa, stream.socket.handle, 1500);
+        defer gpa.free(raw);
+        try std.testing.expectEqual(@as(usize, 0), raw.len);
+    }
+
+    // 2. Slow partial head (trickling bytes every 50 ms < 100 ms limit across the 100 ms total deadline) gets 408 and closes.
+    {
+        const addr = std.Io.net.IpAddress{ .ip4 = .loopback(port) };
+        const stream = try addr.connect(io, .{ .mode = .stream });
+        defer stream.close(io);
+        var wbuf: [256]u8 = undefined;
+        var sw = stream.writer(io, &wbuf);
+        try sw.interface.writeAll("GET /health HTTP/1.1\r\n");
+        try sw.interface.flush();
+        for (0..3) |_| {
+            io.sleep(std.Io.Duration.fromMilliseconds(50), .awake) catch {};
+            sw.interface.writeAll("X-Slow: 1\r\n") catch break;
+            sw.interface.flush() catch break;
+        }
+        const raw = try readWithPollTimeout(gpa, stream.socket.handle, 1500);
+        defer gpa.free(raw);
+        try std.testing.expect(std.mem.startsWith(u8, raw, "HTTP/1.1 408"));
+        try std.testing.expect(std.mem.indexOf(u8, raw, "\"error\"") != null);
+    }
+
+    // 3. Slow Content-Length body stalling mid-body gets 408 and closes.
+    {
+        const addr = std.Io.net.IpAddress{ .ip4 = .loopback(port) };
+        const stream = try addr.connect(io, .{ .mode = .stream });
+        defer stream.close(io);
+        var wbuf: [256]u8 = undefined;
+        var sw = stream.writer(io, &wbuf);
+        try sw.interface.writeAll(
+            "POST /v1/completions HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: 64\r\n\r\n{\"model\":",
+        );
+        try sw.interface.flush();
+        const raw = try readWithPollTimeout(gpa, stream.socket.handle, 1500);
+        defer gpa.free(raw);
+        try std.testing.expect(std.mem.startsWith(u8, raw, "HTTP/1.1 408"));
+        try std.testing.expect(std.mem.indexOf(u8, raw, "\"error\"") != null);
+    }
+
+    // 4. Slow chunked body stalling mid-body gets 408 and closes.
+    {
+        const addr = std.Io.net.IpAddress{ .ip4 = .loopback(port) };
+        const stream = try addr.connect(io, .{ .mode = .stream });
+        defer stream.close(io);
+        var wbuf: [256]u8 = undefined;
+        var sw = stream.writer(io, &wbuf);
+        try sw.interface.writeAll(
+            "POST /v1/completions HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n9\r\n{\"model\":\r\n",
+        );
+        try sw.interface.flush();
+        const raw = try readWithPollTimeout(gpa, stream.socket.handle, 1500);
+        defer gpa.free(raw);
+        try std.testing.expect(std.mem.startsWith(u8, raw, "HTTP/1.1 408"));
+        try std.testing.expect(std.mem.indexOf(u8, raw, "\"error\"") != null);
+    }
+
+    // 5. Idle keep-alive connection closes silently after keep_alive_idle_timeout_ms (no 408).
+    {
+        const addr = std.Io.net.IpAddress{ .ip4 = .loopback(port) };
+        const stream = try addr.connect(io, .{ .mode = .stream });
+        defer stream.close(io);
+        var wbuf: [256]u8 = undefined;
+        var sw = stream.writer(io, &wbuf);
+        try sw.interface.writeAll("GET /health HTTP/1.1\r\nHost: x\r\n\r\n");
+        try sw.interface.flush();
+        const raw = try readWithPollTimeout(gpa, stream.socket.handle, 1500);
+        defer gpa.free(raw);
+        try std.testing.expect(std.mem.startsWith(u8, raw, "HTTP/1.1 200"));
+        try std.testing.expect(std.mem.indexOf(u8, raw, "408") == null);
+    }
+
+    // 6. Request whose engine answer takes longer than every read limit (260 ms > 100 ms) succeeds 200.
+    fake.prefill_delay_ns = 260 * std.time.ns_per_ms;
+    defer fake.prefill_delay_ns = 0;
+    {
+        var slow_resp = try sendRawHttp(
+            gpa,
+            io,
+            port,
+            "POST",
+            "/v1/completions",
+            "{\"model\":\"test-model\",\"prompt\":\"hi\",\"max_tokens\":2}",
+            null,
+        );
+        defer slow_resp.deinit(gpa);
+        try std.testing.expectEqual(@as(u16, 200), slow_resp.status);
+    }
+    {
+        var slow_stream = try sendRawHttp(
+            gpa,
+            io,
+            port,
+            "POST",
+            "/v1/completions",
+            "{\"model\":\"test-model\",\"prompt\":\"hi\",\"max_tokens\":2,\"stream\":true}",
+            null,
+        );
+        defer slow_stream.deinit(gpa);
+        try std.testing.expectEqual(@as(u16, 200), slow_stream.status);
+        try std.testing.expect(std.mem.indexOf(u8, slow_stream.body, "[DONE]") != null);
+    }
+}
+
+test "http (#1822): server keeps accepting connections after transient EMFILE on accept" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var fake: FakeEngineState = .{ .gpa = gpa, .io = io, .initial_mode = .normal };
+    g_fake_state = &fake;
+    defer g_fake_state = null;
+    var host = try qs.EngineHost.open(gpa, &fake_engine_table, .{
+        .model_dir = "synthetic-model",
+        .served_model_name = "test-model",
+    }, 1700000000, null);
+    defer host.close();
+    var tok = makeMockTokenizerFor(&fake);
+    defer tok.deinit();
+    var srv = try qs.HttpServer.bind(gpa, io, &host, &tok, .{ .host = "127.0.0.1", .port = 0, .diag_sink = &g_quiet_sink });
+    const port = srv.boundPort();
+    const srv_thread = try std.Thread.spawn(.{}, qs.HttpServer.serve, .{&srv});
+    defer {
+        srv.stop();
+        srv_thread.join();
+        srv.deinit();
+    }
+
+    var before = try sendRawHttp(gpa, io, port, "GET", "/health", null, null);
+    defer before.deinit(gpa);
+    try std.testing.expectEqual(@as(u16, 200), before.status);
+
+    const client = std.c.socket(std.c.AF.INET, std.c.SOCK.STREAM, 0);
+    try std.testing.expect(client >= 0);
+    defer _ = std.c.close(client);
+
+    const old_limit = try std.posix.getrlimit(.NOFILE);
+    const target_cur = @min(@as(@TypeOf(old_limit.cur), 256), old_limit.max);
+    try std.posix.setrlimit(.NOFILE, .{ .cur = target_cur, .max = old_limit.max });
+    defer std.posix.setrlimit(.NOFILE, old_limit) catch {};
+
+    {
+        var fillers: [256]std.c.fd_t = undefined;
+        var n: usize = 0;
+        defer for (fillers[0..n]) |fd| {
+            _ = std.c.close(fd);
+        };
+        while (n < fillers.len) : (n += 1) {
+            const fd = std.c.dup(client);
+            if (fd < 0) break;
+            fillers[n] = fd;
+        }
+        // Confirm process FD table is actually exhausted before connecting.
+        try std.testing.expect(n < fillers.len);
+
+        const addr: std.c.sockaddr.in = .{
+            .port = std.mem.nativeToBig(u16, port),
+            .addr = std.mem.nativeToBig(u32, 0x7f000001),
+        };
+        try std.testing.expectEqual(@as(c_int, 0), std.c.connect(client, @ptrCast(&addr), @sizeOf(std.c.sockaddr.in)));
+        var pfd = [_]std.posix.pollfd{.{ .fd = client, .events = std.posix.POLL.IN, .revents = 0 }};
+        _ = try std.posix.poll(&pfd, 300);
+    }
+
+    var after = try sendRawHttp(gpa, io, port, "GET", "/health", null, null);
+    defer after.deinit(gpa);
+    try std.testing.expectEqual(@as(u16, 200), after.status);
+}
+
+test "openai: out of memory while parsing the request JSON is a server error, malformed JSON is not" {
+    var arena_impl = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_impl.deinit();
+    const arena = arena_impl.allocator();
+
+    var fail_index: usize = 0;
+    while (true) : (fail_index += 1) {
+        var failing = std.testing.FailingAllocator.init(arena, .{ .fail_index = fail_index });
+        const res = qs.openai.parseJsonObject(failing.allocator(), "{\"model\":\"m\",\"prompt\":\"a\\nb\",\"stop\":[\"x\",\"y\"]}");
+        if (!failing.has_induced_failure) {
+            try std.testing.expect(res == .ok);
+            break;
+        }
+        try std.testing.expectEqual(std.http.Status.internal_server_error, res.err.status);
+        try std.testing.expectEqualStrings("server_error", res.err.err_type);
+    }
+    try std.testing.expect(fail_index > 0);
+
+    try std.testing.expectEqual(std.http.Status.bad_request, qs.openai.parseJsonObject(arena, "{\"model\":").err.status);
+}
+
+test "http (#1822): classifyAcceptErrno keeps listener alive on transient resource errors" {
+    try std.testing.expectEqual(qs.HttpServer.AcceptAction.retry_immediate, qs.HttpServer.classifyAcceptErrno(.INTR));
+    try std.testing.expectEqual(qs.HttpServer.AcceptAction.ignore_connection, qs.HttpServer.classifyAcceptErrno(.AGAIN));
+    try std.testing.expectEqual(qs.HttpServer.AcceptAction.ignore_connection, qs.HttpServer.classifyAcceptErrno(.CONNABORTED));
+    try std.testing.expectEqual(qs.HttpServer.AcceptAction.ignore_connection, qs.HttpServer.classifyAcceptErrno(.PROTO));
+    try std.testing.expectEqual(qs.HttpServer.AcceptAction.backoff_transient, qs.HttpServer.classifyAcceptErrno(.MFILE));
+    try std.testing.expectEqual(qs.HttpServer.AcceptAction.backoff_transient, qs.HttpServer.classifyAcceptErrno(.NFILE));
+    try std.testing.expectEqual(qs.HttpServer.AcceptAction.backoff_transient, qs.HttpServer.classifyAcceptErrno(.NOBUFS));
+    try std.testing.expectEqual(qs.HttpServer.AcceptAction.backoff_transient, qs.HttpServer.classifyAcceptErrno(.NOMEM));
+    try std.testing.expectEqual(qs.HttpServer.AcceptAction.fatal_listener, qs.HttpServer.classifyAcceptErrno(.BADF));
+    try std.testing.expectEqual(qs.HttpServer.AcceptAction.fatal_listener, qs.HttpServer.classifyAcceptErrno(.INVAL));
+}
+
+test "diag (#1821): hashBinaryFileSha256Hex hashes OS executablePathAlloc directly" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    const self_exe = try std.process.executablePathAlloc(io, gpa);
+    defer gpa.free(self_exe);
+
+    const h1 = qs.diag.hashBinaryFileSha256Hex(gpa, self_exe) orelse return error.TestUnexpectedResult;
+    const h2 = qs.diag.hashBinaryFileSha256Hex(gpa, self_exe) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings(&h1, &h2);
+    for (h1) |c| {
+        try std.testing.expect((c >= '0' and c <= '9') or (c >= 'a' and c <= 'f'));
+    }
+}
+
+test "http (#1876): zero-length bodyless requests and Expect headers keep connection reusable across methods" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var fake: FakeEngineState = .{ .gpa = gpa, .io = io, .initial_mode = .normal };
+    g_fake_state = &fake;
+    defer g_fake_state = null;
+    var host = try qs.EngineHost.open(gpa, &fake_engine_table, .{
+        .model_dir = "synthetic-model",
+        .served_model_name = "test-model",
+    }, 1700000000, null);
+    defer host.close();
+    var tok = makeMockTokenizerFor(&fake);
+    defer tok.deinit();
+
+    var srv = try qs.HttpServer.bind(gpa, io, &host, &tok, .{
+        .host = "127.0.0.1",
+        .port = 0,
+        .diag_sink = &g_quiet_sink,
+    });
+    const port = srv.boundPort();
+    const srv_thread = try std.Thread.spawn(.{}, qs.HttpServer.serve, .{&srv});
+    defer {
+        srv.stop();
+        srv_thread.join();
+        srv.deinit();
+    }
+
+    const Exchange = struct {
+        fn runRaw(a: Allocator, io_arg: std.Io, p: u16, wire: []const u8) ![]u8 {
+            const addr = std.Io.net.IpAddress{ .ip4 = .loopback(p) };
+            const conn = try addr.connect(io_arg, .{ .mode = .stream });
+            defer conn.close(io_arg);
+
+            var wbuf: [1024]u8 = undefined;
+            var sw = conn.writer(io_arg, &wbuf);
+            try sw.interface.writeAll(wire);
+            try sw.interface.flush();
+
+            var rbuf: [2048]u8 = undefined;
+            var sr = conn.reader(io_arg, &rbuf);
+            var out: std.ArrayList(u8) = .empty;
+            errdefer out.deinit(a);
+            while (true) {
+                const chunk = sr.interface.peekGreedy(1) catch break;
+                try out.appendSlice(a, chunk);
+                sr.interface.toss(chunk.len);
+            }
+            return out.toOwnedSlice(a);
+        }
+    };
+
+    // 1. Keep-alive HEAD with Content-Length: 0 on /health, /v1/models, /v1/models/{id}
+    //    followed by a second GET on the same connection: both must return 200 OK.
+    const keep_alive_cases = [_]struct {
+        wire: []const u8,
+        second_body_marker: []const u8,
+    }{
+        .{
+            .wire = "HEAD /health HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\n\r\n" ++
+                "GET /health HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n",
+            .second_body_marker = "\"status\":\"ok\"",
+        },
+        .{
+            .wire = "HEAD /v1/models HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\n\r\n" ++
+                "GET /v1/models HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n",
+            .second_body_marker = "\"object\":\"list\"",
+        },
+        .{
+            .wire = "HEAD /v1/models/test-model HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\n\r\n" ++
+                "GET /v1/models/test-model HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n",
+            .second_body_marker = "\"id\":\"test-model\"",
+        },
+        .{
+            .wire = "GET /health HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\nExpect: 100-continue\r\n\r\n" ++
+                "GET /health HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n",
+            .second_body_marker = "\"status\":\"ok\"",
+        },
+        .{
+            .wire = "HEAD /health HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\nExpect: 100-continue\r\n\r\n" ++
+                "GET /health HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n",
+            .second_body_marker = "\"status\":\"ok\"",
+        },
+    };
+
+    for (keep_alive_cases) |c| {
+        const raw = try Exchange.runRaw(gpa, io, port, c.wire);
+        defer gpa.free(raw);
+        // Must never emit a spurious 100 Continue on bodyless GET/HEAD.
+        try std.testing.expect(std.mem.indexOf(u8, raw, "100 Continue") == null);
+        // Two 200 OK responses on the same connection.
+        const first_200 = std.mem.indexOf(u8, raw, "HTTP/1.1 200 OK") orelse return error.TestUnexpectedResult;
+        const second_200 = std.mem.indexOfPos(u8, raw, first_200 + 1, "HTTP/1.1 200 OK") orelse return error.TestUnexpectedResult;
+        try std.testing.expect(std.mem.indexOfPos(u8, raw, second_200, c.second_body_marker) != null);
+    }
+
+    // 2. Unsupported Expect on GET/HEAD must return 417 Expectation Failed (never silent close).
+    for ([_][]const u8{
+        "GET /health HTTP/1.1\r\nHost: x\r\nExpect: bogus\r\nConnection: close\r\n\r\n",
+        "HEAD /health HTTP/1.1\r\nHost: x\r\nExpect: bogus\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+    }) |wire| {
+        const raw = try Exchange.runRaw(gpa, io, port, wire);
+        defer gpa.free(raw);
+        try std.testing.expect(std.mem.indexOf(u8, raw, "HTTP/1.1 417 Expectation Failed") != null);
+    }
+
+    // 3. POST without a body, with or without Content-Length: 0, answers 400 (invalid JSON).
+    for ([_][]const u8{ "Content-Length: 0\r\n", "" }) |header| {
+        for ([_][]const u8{ "/v1/completions", "/tokenize" }) |path| {
+            const wire = try std.fmt.allocPrint(gpa, "POST {s} HTTP/1.1\r\nHost: x\r\n{s}Connection: close\r\n\r\n", .{ path, header });
+            defer gpa.free(wire);
+            const raw = try Exchange.runRaw(gpa, io, port, wire);
+            defer gpa.free(raw);
+            try std.testing.expect(std.mem.indexOf(u8, raw, "HTTP/1.1 400 Bad Request") != null);
+        }
+    }
+}
+
+test "sse (#1826): SseStream reuses frame and scratch buffers with O(1) memory over 1000 tokens" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    const TrackingAlloc = struct {
+        backing: Allocator,
+        live_bytes: usize = 0,
+        peak_bytes: usize = 0,
+
+        fn allocator(self: *@This()) Allocator {
+            return .{
+                .ptr = self,
+                .vtable = &.{
+                    .alloc = allocFn,
+                    .resize = resizeFn,
+                    .remap = remapFn,
+                    .free = freeFn,
+                },
+            };
+        }
+
+        fn allocFn(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const ptr = self.backing.rawAlloc(len, alignment, ret_addr) orelse return null;
+            self.live_bytes += len;
+            if (self.live_bytes > self.peak_bytes) self.peak_bytes = self.live_bytes;
+            return ptr;
+        }
+
+        fn resizeFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (!self.backing.rawResize(memory, alignment, new_len, ret_addr)) return false;
+            self.live_bytes = self.live_bytes - memory.len + new_len;
+            if (self.live_bytes > self.peak_bytes) self.peak_bytes = self.live_bytes;
+            return true;
+        }
+
+        fn remapFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const ptr = self.backing.rawRemap(memory, alignment, new_len, ret_addr) orelse return null;
+            self.live_bytes = self.live_bytes - memory.len + new_len;
+            if (self.live_bytes > self.peak_bytes) self.peak_bytes = self.live_bytes;
+            return ptr;
+        }
+
+        fn freeFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.live_bytes -= memory.len;
+            self.backing.rawFree(memory, alignment, ret_addr);
+        }
+    };
+
+    var fake: FakeEngineState = .{ .gpa = gpa, .io = io, .initial_mode = .normal };
+    g_fake_state = &fake;
+    defer g_fake_state = null;
+    var host = try qs.EngineHost.open(gpa, &fake_engine_table, .{
+        .model_dir = "m",
+        .served_model_name = "mem-model",
+    }, 1700000000, null);
+    defer host.close();
+    var tok = makeMockTokenizerFor(&fake);
+    defer tok.deinit();
+
+    const kinds = [_]qs.openai.SseKind{ .completions, .chat };
+    for (kinds) |kind| {
+        const head_wire = "POST /v1/completions HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\n\r\n";
+        var in_r = std.Io.Reader.fixed(head_wire);
+        var out_aw: std.Io.Writer.Allocating = .init(gpa);
+        defer out_aw.deinit();
+        var srv = std.http.Server.init(&in_r, &out_aw.writer);
+        var req = try srv.receiveHead();
+
+        const prompt = [_]u32{ 1, 2 };
+        var gen = switch (qs.openai.ActiveGeneration.start(io, gpa, &host, null, &prompt, 4, .{}, 0, .{ .sink = &g_quiet_sink })) {
+            .ok => |g| g,
+            .err => return error.TestUnexpectedResult,
+        };
+        defer gen.deinit();
+
+        var tracker: TrackingAlloc = .{ .backing = gpa };
+        var stream_buf: [4096]u8 = undefined;
+        var sse = qs.openai.SseStream.begin(&req, &gen, tracker.allocator(), &stream_buf, kind, "id-1", 1700000000, "mem-model", false) orelse return error.TestUnexpectedResult;
+        defer sse.deinit();
+
+        const lp: qs.stream_bridge.LogprobSnapshot = .{
+            .token = 200,
+            .logprob = -0.25,
+            .top_count = 2,
+            .top = .{
+                .{ .token = 200, .logprob = -0.25 },
+                .{ .token = 201, .logprob = -1.5 },
+                .{ .token = 0, .logprob = 0.0 },
+                .{ .token = 0, .logprob = 0.0 },
+                .{ .token = 0, .logprob = 0.0 },
+                .{ .token = 0, .logprob = 0.0 },
+                .{ .token = 0, .logprob = 0.0 },
+                .{ .token = 0, .logprob = 0.0 },
+                .{ .token = 0, .logprob = 0.0 },
+                .{ .token = 0, .logprob = 0.0 },
+                .{ .token = 0, .logprob = 0.0 },
+                .{ .token = 0, .logprob = 0.0 },
+                .{ .token = 0, .logprob = 0.0 },
+                .{ .token = 0, .logprob = 0.0 },
+                .{ .token = 0, .logprob = 0.0 },
+                .{ .token = 0, .logprob = 0.0 },
+                .{ .token = 0, .logprob = 0.0 },
+                .{ .token = 0, .logprob = 0.0 },
+                .{ .token = 0, .logprob = 0.0 },
+                .{ .token = 0, .logprob = 0.0 },
+            },
+        };
+
+        var live_at_50: usize = 0;
+        var peak_at_50: usize = 0;
+        for (0..1000) |i| {
+            switch (kind) {
+                .completions => try qs.openai.emitCompletionDelta(&sse, &tok, "Hello", lp, i * 5),
+                .chat => try qs.chat_completions.emitChatDelta(&sse, &tok, null, null, "Hello", lp, 2),
+            }
+            if (i == 50) {
+                live_at_50 = tracker.live_bytes;
+                peak_at_50 = tracker.peak_bytes;
+            }
+        }
+        // Zero per-token memory growth after warmup: frame_buf and scratch arena are reused cleanly.
+        try std.testing.expectEqual(live_at_50, tracker.live_bytes);
+        try std.testing.expectEqual(peak_at_50, tracker.peak_bytes);
+        try std.testing.expect(tracker.peak_bytes < 64 * 1024);
+
+        sse.finish(.{ .completed = .{
+            .finish_reason = "stop",
+            .diag_kind = .stop,
+            .terminal = .{ .reason = .stop, .prompt_tokens = 2 },
+            .prompt_tokens = 2,
+            .completion_tokens = 1000,
+        } });
+        try std.testing.expect(std.mem.endsWith(u8, out_aw.written(), "0\r\n\r\n"));
+    }
+}
+
+test "sse (#1826): SseStream.deinit fails closed with error event and end mark if finish is omitted" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var fake: FakeEngineState = .{ .gpa = gpa, .io = io, .initial_mode = .normal };
+    g_fake_state = &fake;
+    defer g_fake_state = null;
+    var host = try qs.EngineHost.open(gpa, &fake_engine_table, .{
+        .model_dir = "m",
+        .served_model_name = "deinit-model",
+    }, 1700000000, null);
+    defer host.close();
+    var tok = makeMockTokenizerFor(&fake);
+    defer tok.deinit();
+
+    const head_wire = "POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\n\r\n";
+    var in_r = std.Io.Reader.fixed(head_wire);
+    var out_aw: std.Io.Writer.Allocating = .init(gpa);
+    defer out_aw.deinit();
+    var srv = std.http.Server.init(&in_r, &out_aw.writer);
+    var req = try srv.receiveHead();
+
+    var log_buf: CaptureLogBuf = .{ .gpa = gpa };
+    defer log_buf.deinit();
+    var log_sink = log_buf.sink();
+
+    const prompt = [_]u32{ 1, 2 };
+    {
+        var gen = switch (qs.openai.ActiveGeneration.start(io, gpa, &host, null, &prompt, 4, .{}, 0, .{ .sink = &log_sink })) {
+            .ok => |g| g,
+            .err => return error.TestUnexpectedResult,
+        };
+        defer gen.deinit();
+
+        var stream_buf: [4096]u8 = undefined;
+        var sse = qs.openai.SseStream.begin(&req, &gen, gpa, &stream_buf, .chat, "id-deinit", 1700000000, "deinit-model", true) orelse return error.TestUnexpectedResult;
+        defer sse.deinit();
+        try qs.chat_completions.emitChatDelta(&sse, &tok, "assistant", null, "", null, 0);
+        // Intentionally exit scope without calling sse.finish(...)
+    }
+
+    const raw = out_aw.written();
+    try std.testing.expect(!req.head.keep_alive);
+    try std.testing.expect(std.mem.startsWith(u8, raw, "HTTP/1.1 200"));
+    try std.testing.expect(std.mem.indexOf(u8, raw, "\"finish_reason\":\"error\"") != null);
+    try std.testing.expect(std.mem.endsWith(u8, raw, "0\r\n\r\n"));
+    try std.testing.expect(std.mem.indexOf(u8, raw, "data: [DONE]") == null);
+    try std.testing.expect(std.mem.indexOf(u8, raw, "\"usage\":") == null);
+    try std.testing.expect(std.mem.indexOf(u8, log_buf.buf.items, "finish=failed") != null);
+}
+
+test "sse (#1796): a keep-alive comment that cannot be written cancels the engine and ends the request as disconnected" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    // The engine is silent until it is cancelled. There is no client socket to poll (no tracker), so only the failed
+    // write can end the request.
+    var fake: FakeEngineState = .{ .gpa = gpa, .io = io, .initial_mode = .hold_prefill_until_cancel };
+    g_fake_state = &fake;
+    defer g_fake_state = null;
+    var host = try qs.EngineHost.open(gpa, &fake_engine_table, .{ .model_dir = "m" }, 1700000000, null);
+    defer host.close();
+    var tok = makeMockTokenizerFor(&fake);
+    defer tok.deinit();
+
+    var in_r = std.Io.Reader.fixed("POST /v1/completions HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\n\r\n");
+    // Room for the head and some comments, then every write fails.
+    var out_buf: [512]u8 = undefined;
+    var out_w = std.Io.Writer.fixed(&out_buf);
+    var srv = std.http.Server.init(&in_r, &out_w);
+    var req = try srv.receiveHead();
+
+    var log_buf: CaptureLogBuf = .{ .gpa = gpa };
+    defer log_buf.deinit();
+    var log_sink = log_buf.sink();
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const NoEmitter = struct {
+        pub fn emitDelta(_: @This(), _: []const u8, _: []const u8, _: ?qs.stream_bridge.LogprobSnapshot, _: usize) !void {}
+    };
+
+    {
+        var gen = switch (qs.openai.ActiveGeneration.start(io, gpa, &host, null, &.{ 1, 2 }, 4, .{}, 0, .{ .sink = &log_sink, .sse_keep_alive_ms = 2 })) {
+            .ok => |g| g,
+            .err => return error.TestUnexpectedResult,
+        };
+        defer gen.deinit();
+        var stream_buf: [256]u8 = undefined;
+        var sse = qs.openai.SseStream.begin(&req, &gen, gpa, &stream_buf, .completions, "id-ka", 1700000000, "ka-model", false) orelse return error.TestUnexpectedResult;
+        defer sse.deinit();
+        switch (qs.openai.drainStream(arena_state.allocator(), &gen, &tok, &.{}, 0, null, &sse, NoEmitter{})) {
+            .disconnected => |term| sse.finish(.{ .disconnected = term }),
+            else => return error.TestUnexpectedResult,
+        }
+        // The engine was cancelled and drained before `gen.deinit()`.
+        try std.testing.expectEqual(@as(u32, 1), fake.running_cancel_observed.load(.acquire));
+        try std.testing.expectEqual(@as(u32, 1), fake.finished_count.load(.acquire));
+    }
+    try std.testing.expect(std.mem.indexOf(u8, out_w.buffered(), ": keep-alive\n\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out_w.buffered(), "data: ") == null);
+    try std.testing.expect(std.mem.indexOf(u8, log_buf.buf.items, "finish=disconnected") != null);
+    try fake.expectNoWaitTimeout();
+}
+
+/// Fails every allocation from the `fail_index`th one on, or from the moment a test sets `armed`.
+/// Unlike `std.testing.FailingAllocator` it refuses to grow in place, so whether the backing
+/// allocator could do so never moves an index: each growth is one allocation.
+const OomAllocator = struct {
+    child: Allocator,
+    fail_index: usize = std.math.maxInt(usize),
+    armed: bool = false,
+    count: usize = 0,
+    failed: bool = false,
+
+    fn allocator(self: *OomAllocator) Allocator {
+        return .{ .ptr = self, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+    }
+
+    fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {
+        const self: *OomAllocator = @ptrCast(@alignCast(ctx));
+        if (self.armed or self.count >= self.fail_index) {
+            self.failed = true;
+            return null;
+        }
+        self.count += 1;
+        return self.child.rawAlloc(len, alignment, ra);
+    }
+
+    fn resize(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ra: usize) bool {
+        const self: *OomAllocator = @ptrCast(@alignCast(ctx));
+        return new_len <= memory.len and self.child.rawResize(memory, alignment, new_len, ra);
+    }
+
+    fn remap(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ra: usize) ?[*]u8 {
+        const self: *OomAllocator = @ptrCast(@alignCast(ctx));
+        return if (new_len <= memory.len) self.child.rawRemap(memory, alignment, new_len, ra) else null;
+    }
+
+    fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ra: usize) void {
+        const self: *OomAllocator = @ptrCast(@alignCast(ctx));
+        self.child.rawFree(memory, alignment, ra);
+    }
+};
+
+test "sse (#1826): rows 10, 11, 12 OOM during echo/role, drain, and logprobs emit valid JSON error event and finish=failed" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    const Route = enum { completions, chat };
+    const Target = enum { gpa, arena };
+    const Trigger = union(enum) {
+        /// Fail from the nth allocation on.
+        index: usize,
+        /// Fail from the engine submit on: the next gpa allocation is the echo/role event.
+        submit,
+        /// Fail from the first token decode on: the next arena allocation is the splitter's,
+        /// the next gpa allocation is the first token's event.
+        first_token,
+    };
+    const Harness = struct {
+        host: *qs.EngineHost,
+        fake: *FakeEngineState,
+        oom: *OomAllocator = undefined,
+        trigger: Trigger = undefined,
+
+        fn onSubmit(ctx: *anyopaque, _: u32, _: u32, _: u32) ?qe.Verdict {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (self.trigger == .submit) self.oom.armed = true;
+            return null;
+        }
+
+        fn tokenBytes(ctx: ?*anyopaque, token: u32) ?[]const u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            if (self.trigger == .first_token) self.oom.armed = true;
+            return FakeEngineState.tokenBytesLookup(token);
+        }
+
+        /// Run one streamed request. Returns the number of JSON events of a failed stream, null
+        /// for a refusal before HTTP 200, and `error.NoFailure` when no allocation failed.
+        fn run(self: *@This(), route: Route, target: Target, trigger: Trigger) !?usize {
+            const a = std.testing.allocator;
+            var in_r = std.Io.Reader.fixed("POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\n\r\n");
+            var out_aw: std.Io.Writer.Allocating = .init(a);
+            defer out_aw.deinit();
+            var srv = std.http.Server.init(&in_r, &out_aw.writer);
+            var req = try srv.receiveHead();
+
+            var log_buf: CaptureLogBuf = .{ .gpa = a };
+            defer log_buf.deinit();
+            var log_sink = log_buf.sink();
+
+            var arena_impl = std.heap.ArenaAllocator.init(a);
+            defer arena_impl.deinit();
+            var oom: OomAllocator = .{ .child = if (target == .gpa) a else arena_impl.allocator() };
+            if (trigger == .index) oom.fail_index = trigger.index;
+            self.oom = &oom;
+            self.trigger = trigger;
+
+            const use_arena = if (target == .arena) oom.allocator() else arena_impl.allocator();
+            const use_gpa = if (target == .gpa) oom.allocator() else a;
+            var tok = qs.Tokenizer.initMock(.{ .ctx = self, .encode_fn = mockEncode, .token_bytes_fn = tokenBytes });
+            defer tok.deinit();
+            switch (route) {
+                .completions => {
+                    const body = "{\"model\":\"oom-model\",\"prompt\":\"hi\",\"echo\":true,\"logprobs\":2,\"stream\":true,\"stream_options\":{\"include_usage\":true},\"max_tokens\":4}";
+                    qs.openai.handleCompletions(&req, std.testing.io, use_arena, use_gpa, self.host, &tok, body, .{}, null, .{ .sink = &log_sink }, false);
+                },
+                .chat => {
+                    const body = "{\"model\":\"oom-model\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"logprobs\":true,\"top_logprobs\":2,\"stream\":true,\"stream_options\":{\"include_usage\":true},\"max_tokens\":4}";
+                    const tpl = makeMockChatTemplate(self.fake);
+                    qs.chat_completions.handleChatCompletions(&req, std.testing.io, use_arena, use_gpa, self.host, &tok, &tpl, body, .{}, null, .{ .sink = &log_sink });
+                },
+            }
+
+            const raw = out_aw.written();
+            const done = std.mem.indexOf(u8, raw, "data: [DONE]") != null;
+            if (!oom.failed) {
+                try std.testing.expect(done);
+                return error.NoFailure;
+            }
+            errdefer std.debug.print("route={t} target={t} trigger={any} response:\n{s}\n", .{ route, target, trigger, raw });
+            // A failed allocation never ends in a normal answer.
+            try std.testing.expect(!done);
+            if (!std.mem.startsWith(u8, raw, "HTTP/1.1 200")) {
+                try std.testing.expect(std.mem.indexOf(u8, raw, "\"error\":{") != null);
+                return null;
+            }
+
+            try std.testing.expect(!req.head.keep_alive);
+            try std.testing.expect(std.mem.endsWith(u8, raw, "0\r\n\r\n"));
+            try std.testing.expect(std.mem.indexOf(u8, raw, "\"usage\":") == null);
+            try std.testing.expect(std.mem.indexOf(u8, log_buf.buf.items, "finish=failed") != null);
+
+            const hdr_end = std.mem.indexOf(u8, raw, "\r\n\r\n") orelse return error.TestUnexpectedResult;
+            const decoded = try decodeChunkedBody(a, raw[hdr_end + 4 ..]);
+            defer a.free(decoded);
+            var events: usize = 0;
+            var last_is_error = false;
+            var lines = std.mem.splitScalar(u8, decoded, '\n');
+            while (lines.next()) |line| {
+                if (!std.mem.startsWith(u8, line, "data: ")) continue;
+                events += 1;
+                var parsed = try std.json.parseFromSlice(std.json.Value, a, line["data: ".len..], .{});
+                defer parsed.deinit();
+                const choices = parsed.value.object.get("choices").?.array.items;
+                try std.testing.expect(choices.len > 0);
+                const reason: std.json.Value = choices[0].object.get("finish_reason") orelse .null;
+                last_is_error = reason == .string and std.mem.eql(u8, reason.string, "error");
+            }
+            try std.testing.expect(last_is_error);
+            return events;
+        }
+    };
+
+    var fake: FakeEngineState = .{ .gpa = gpa, .io = io, .initial_mode = .normal };
+    g_fake_state = &fake;
+    defer g_fake_state = null;
+    var host = try qs.EngineHost.open(gpa, &fake_engine_table, .{
+        .model_dir = "m",
+        .served_model_name = "oom-model",
+    }, 1700000000, null);
+    defer host.close();
+    var h: Harness = .{ .host = &host, .fake = &fake };
+    fake.on_submit_ctx = &h;
+    fake.on_submit_fn = Harness.onSubmit;
+
+    for ([_]Route{ .completions, .chat }) |route| {
+        // Row 12: the echo/role event fails, so the error event is the only one.
+        try std.testing.expectEqual(@as(?usize, 1), try h.run(route, .gpa, .submit));
+        // Row 11: the echo/role event went out, the first token's logprobs event fails.
+        try std.testing.expectEqual(@as(?usize, 2), try h.run(route, .gpa, .first_token));
+        // Row 10: the same point, but the drain loop's own allocation fails.
+        try std.testing.expectEqual(@as(?usize, 2), try h.run(route, .arena, .first_token));
+
+        // Every other allocation: `run` checks the answer, up to the first request without a failure.
+        for ([_]Target{ .gpa, .arena }) |target| {
+            var index: usize = 0;
+            while (true) : (index += 1) {
+                _ = h.run(route, target, .{ .index = index }) catch |err| switch (err) {
+                    error.NoFailure => break,
+                    else => return err,
+                };
+            }
+        }
+    }
+}
+
+test "sse (#1826): rows 11, 13, 14 tool holdback, post-drain tool parse, and flushHeldAtEof OOM emit error event and finish=failed" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    const Verify = struct {
+        fn assertFailedSse(a: Allocator, raw: []const u8, keep_alive: bool, log_text: []const u8) !void {
+            try std.testing.expect(!keep_alive);
+            try std.testing.expect(std.mem.startsWith(u8, raw, "HTTP/1.1 200"));
+            try std.testing.expect(std.mem.endsWith(u8, raw, "0\r\n\r\n"));
+            try std.testing.expect(std.mem.indexOf(u8, raw, "data: [DONE]") == null);
+            try std.testing.expect(std.mem.indexOf(u8, raw, "\"usage\":") == null);
+            try std.testing.expect(std.mem.indexOf(u8, log_text, "finish=failed") != null);
+
+            const hdr_end = std.mem.indexOf(u8, raw, "\r\n\r\n") orelse return error.TestUnexpectedResult;
+            const decoded = try decodeChunkedBody(a, raw[hdr_end + 4 ..]);
+            defer a.free(decoded);
+
+            var last_fr: ?[]u8 = null;
+            defer if (last_fr) |s| a.free(s);
+            var lines = std.mem.splitScalar(u8, decoded, '\n');
+            while (lines.next()) |line| {
+                if (!std.mem.startsWith(u8, line, "data: ")) continue;
+                var parsed = try std.json.parseFromSlice(std.json.Value, a, line["data: ".len..], .{});
+                defer parsed.deinit();
+                const choices = parsed.value.object.get("choices").?.array.items;
+                try std.testing.expect(choices.len > 0);
+                if (choices[0].object.get("finish_reason")) |fr_v| {
+                    if (fr_v == .string) {
+                        if (last_fr) |old| a.free(old);
+                        last_fr = try a.dupe(u8, fr_v.string);
+                    }
+                }
+            }
+            try std.testing.expect(last_fr != null);
+            try std.testing.expectEqualStrings("error", last_fr.?);
+        }
+    };
+
+    var fake: FakeEngineState = .{ .gpa = gpa, .io = io, .initial_mode = .normal };
+    g_fake_state = &fake;
+    defer g_fake_state = null;
+    var host = try qs.EngineHost.open(gpa, &fake_engine_table, .{
+        .model_dir = "m",
+        .served_model_name = "tool-oom-model",
+    }, 1700000000, null);
+    defer host.close();
+
+    // Case A (Rows 11 + 13): Qwen tool-call tokens held during drain, then parsed post-drain.
+    {
+        const QwenTok = struct {
+            fn tokenBytes(_: ?*anyopaque, tid: u32) ?[]const u8 {
+                return switch (tid) {
+                    200 => "<tool_call>",
+                    201 => "{\"name\":\"ping\",\"arguments\":{}}",
+                    202 => "</tool_call>",
+                    else => "",
+                };
+            }
+        };
+        var tok = qs.Tokenizer.initMock(.{
+            .ctx = @ptrCast(&fake),
+            .encode_fn = mockEncode,
+            .token_bytes_fn = QwenTok.tokenBytes,
+        });
+        defer tok.deinit();
+        const qwen_tpl = qs.ChatTemplate.initMock(.{
+            .ctx = @ptrCast(&fake),
+            .render_fn = mockChatRender,
+            .source_bytes = "<tool_call>",
+        });
+
+        const body = "{\"model\":\"tool-oom-model\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"ping\",\"parameters\":{\"type\":\"object\"}}}],\"stream\":true,\"stream_options\":{\"include_usage\":true},\"max_tokens\":4}";
+        var saw_row11 = false;
+        var saw_parser_fallback = false;
+        var saw_row13 = false;
+        var saw_success = false;
+        var fi: usize = 0;
+        while (fi < 200) : (fi += 1) {
+            const head_wire = "POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\n\r\n";
+            var in_r = std.Io.Reader.fixed(head_wire);
+            var out_aw: std.Io.Writer.Allocating = .init(gpa);
+            defer out_aw.deinit();
+            var srv = std.http.Server.init(&in_r, &out_aw.writer);
+            var req = try srv.receiveHead();
+
+            var log_buf: CaptureLogBuf = .{ .gpa = gpa };
+            defer log_buf.deinit();
+            var log_sink = log_buf.sink();
+
+            var arena_impl = std.heap.ArenaAllocator.init(gpa);
+            defer arena_impl.deinit();
+            var fail_arena: OomAllocator = .{ .child = arena_impl.allocator(), .fail_index = fi };
+
+            qs.chat_completions.handleChatCompletions(&req, io, fail_arena.allocator(), gpa, &host, &tok, &qwen_tpl, body, .{}, null, .{ .sink = &log_sink });
+
+            const raw = out_aw.written();
+            if (std.mem.startsWith(u8, raw, "HTTP/1.1 200")) {
+                if (std.mem.indexOf(u8, raw, "\"finish_reason\":\"tool_calls\"") != null) {
+                    saw_success = true;
+                    break;
+                }
+                if (std.mem.indexOf(u8, raw, "\"finish_reason\":\"stop\"") != null and
+                    std.mem.indexOf(u8, raw, "data: [DONE]") != null)
+                {
+                    // Inner JSON repair in `mlx_serve_text` treats its own allocation failure as
+                    // non-tool text and falls back cleanly to plain content + `[DONE]`.
+                    try std.testing.expect(std.mem.endsWith(u8, raw, "0\r\n\r\n"));
+                    saw_parser_fallback = true;
+                    continue;
+                }
+                try Verify.assertFailedSse(gpa, raw, req.head.keep_alive, log_buf.buf.items);
+                if (saw_parser_fallback) {
+                    saw_row13 = true;
+                } else {
+                    saw_row11 = true;
+                }
+            }
+        }
+        // Must hit both drain/holdback OOM (row 11) and post-drain parseToolCallsFromContentAlloc OOM (row 13)
+        // before reaching full tool_calls success.
+        try std.testing.expect(saw_success);
+        try std.testing.expect(saw_row11);
+        try std.testing.expect(saw_row13);
+    }
+
+    // Case B (Row 14): Muse channel-framed non-tool text held until EOF, then cleaned in flushHeldAtEof.
+    {
+        const MuseTok = struct {
+            fn tokenBytes(_: ?*anyopaque, tid: u32) ?[]const u8 {
+                return switch (tid) {
+                    200 => "<|start|>assistant to=user",
+                    201 => "<|message|>hello ",
+                    202 => "world",
+                    else => "<|eot|>",
+                };
+            }
+        };
+        var tok = qs.Tokenizer.initMock(.{
+            .ctx = @ptrCast(&fake),
+            .encode_fn = mockEncode,
+            .token_bytes_fn = MuseTok.tokenBytes,
+        });
+        defer tok.deinit();
+        const muse_tpl = qs.ChatTemplate.initMock(.{
+            .ctx = @ptrCast(&fake),
+            .render_fn = mockChatRender,
+            .source_bytes = "<atem:function_calls>",
+        });
+
+        const body = "{\"model\":\"tool-oom-model\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"ping\",\"parameters\":{\"type\":\"object\"}}}],\"stream\":true,\"stream_options\":{\"include_usage\":true},\"max_tokens\":4}";
+        var saw_failed_sse: usize = 0;
+        var saw_success = false;
+        var fi: usize = 0;
+        while (fi < 200) : (fi += 1) {
+            const head_wire = "POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\n\r\n";
+            var in_r = std.Io.Reader.fixed(head_wire);
+            var out_aw: std.Io.Writer.Allocating = .init(gpa);
+            defer out_aw.deinit();
+            var srv = std.http.Server.init(&in_r, &out_aw.writer);
+            var req = try srv.receiveHead();
+
+            var log_buf: CaptureLogBuf = .{ .gpa = gpa };
+            defer log_buf.deinit();
+            var log_sink = log_buf.sink();
+
+            var arena_impl = std.heap.ArenaAllocator.init(gpa);
+            defer arena_impl.deinit();
+            var fail_arena: OomAllocator = .{ .child = arena_impl.allocator(), .fail_index = fi };
+
+            qs.chat_completions.handleChatCompletions(&req, io, fail_arena.allocator(), gpa, &host, &tok, &muse_tpl, body, .{}, null, .{ .sink = &log_sink });
+
+            const raw = out_aw.written();
+            if (std.mem.startsWith(u8, raw, "HTTP/1.1 200")) {
+                if (std.mem.indexOf(u8, raw, "\"finish_reason\":\"stop\"") != null and
+                    std.mem.indexOf(u8, raw, "hello world") != null)
+                {
+                    saw_success = true;
+                    break;
+                }
+                try Verify.assertFailedSse(gpa, raw, req.head.keep_alive, log_buf.buf.items);
+                saw_failed_sse += 1;
+            }
+        }
+        try std.testing.expect(saw_success);
+        try std.testing.expect(saw_failed_sse >= 4);
+    }
+}
+
+test "sse (#1826): row 4 engine cancel during stream emits cancelled finish_reason, usage, DONE, and end mark" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    const cases = [_]struct {
+        path: []const u8,
+        body: []const u8,
+        template_src: ?[]const u8,
+    }{
+        .{
+            .path = "/v1/completions",
+            .body = "{\"model\":\"cancel-model\",\"prompt\":\"hi\",\"stream\":true,\"stream_options\":{\"include_usage\":true},\"max_tokens\":16}",
+            .template_src = null,
+        },
+        .{
+            .path = "/v1/chat/completions",
+            .body = "{\"model\":\"cancel-model\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"stream\":true,\"stream_options\":{\"include_usage\":true},\"max_tokens\":16}",
+            .template_src = null,
+        },
+        .{
+            .path = "/v1/chat/completions",
+            .body = "{\"model\":\"cancel-model\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"ping\",\"parameters\":{\"type\":\"object\"}}}],\"stream\":true,\"stream_options\":{\"include_usage\":true},\"max_tokens\":16}",
+            .template_src = "<tool_call>",
+        },
+    };
+
+    for (cases) |c| {
+        var fake: FakeEngineState = .{ .gpa = gpa, .io = io, .initial_mode = .cancel_finish };
+        g_fake_state = &fake;
+        defer g_fake_state = null;
+
+        var host = try qs.EngineHost.open(gpa, &fake_engine_table, .{
+            .model_dir = "m",
+            .served_model_name = "cancel-model",
+        }, 1700000000, null);
+        defer host.close();
+
+        var tok = makeMockTokenizerFor(&fake);
+        defer tok.deinit();
+        const chat_tpl = qs.ChatTemplate.initMock(.{
+            .ctx = @ptrCast(&fake),
+            .render_fn = mockChatRender,
+            .source_bytes = c.template_src,
+        });
+
+        var log_buf: CaptureLogBuf = .{ .gpa = gpa };
+        defer log_buf.deinit();
+        var log_sink = log_buf.sink();
+
+        var srv = try qs.HttpServer.bind(gpa, io, &host, &tok, .{
+            .host = "127.0.0.1",
+            .port = 0,
+            .chat_template = .{ .available = &chat_tpl },
+            .diag_sink = &log_sink,
+        });
+        const port = srv.boundPort();
+        const srv_thread = try std.Thread.spawn(.{}, qs.HttpServer.serve, .{&srv});
+
+        var raw: std.ArrayList(u8) = .empty;
+        defer raw.deinit(gpa);
+
+        {
+            const addr = std.Io.net.IpAddress{ .ip4 = .loopback(port) };
+            const conn = try addr.connect(io, .{ .mode = .stream });
+            defer conn.close(io);
+
+            var wbuf: [1024]u8 = undefined;
+            var sw = conn.writer(io, &wbuf);
+            try sw.interface.print(
+                "POST {s} HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {d}\r\n\r\n{s}",
+                .{ c.path, port, c.body.len, c.body },
+            );
+            try sw.interface.flush();
+
+            var rbuf: [2048]u8 = undefined;
+            var sr = conn.reader(io, &rbuf);
+            while (true) {
+                const chunk = sr.interface.peekGreedy(1) catch break;
+                try raw.appendSlice(gpa, chunk);
+                sr.interface.toss(chunk.len);
+            }
+        }
+
+        srv.stop();
+        srv_thread.join();
+        srv.deinit();
+
+        try fake.expectNoWaitTimeout();
+        try std.testing.expect(std.mem.startsWith(u8, raw.items, "HTTP/1.1 200"));
+        try std.testing.expect(std.mem.endsWith(u8, raw.items, "0\r\n\r\n"));
+
+        const hdr_end = std.mem.indexOf(u8, raw.items, "\r\n\r\n") orelse return error.TestUnexpectedResult;
+        const decoded = try decodeChunkedBody(gpa, raw.items[hdr_end + 4 ..]);
+        defer gpa.free(decoded);
+
+        const pos_cancel = std.mem.indexOf(u8, decoded, "\"finish_reason\":\"cancelled\"") orelse return error.TestUnexpectedResult;
+        const pos_usage = std.mem.indexOf(u8, decoded, "\"usage\":") orelse return error.TestUnexpectedResult;
+        const pos_done = std.mem.indexOf(u8, decoded, "data: [DONE]\n\n") orelse return error.TestUnexpectedResult;
+        try std.testing.expect(pos_cancel < pos_usage);
+        try std.testing.expect(pos_usage < pos_done);
+
+        var lines = std.mem.splitScalar(u8, decoded, '\n');
+        while (lines.next()) |line| {
+            if (!std.mem.startsWith(u8, line, "data: ")) continue;
+            const payload = line["data: ".len..];
+            if (std.mem.eql(u8, payload, "[DONE]")) continue;
+            var parsed = try std.json.parseFromSlice(std.json.Value, gpa, payload, .{});
+            parsed.deinit();
+        }
+
+        try std.testing.expect(std.mem.indexOf(u8, log_buf.buf.items, "finish=cancelled") != null);
+    }
 }

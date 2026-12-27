@@ -590,6 +590,7 @@ pub const GgufFile = struct {
     buf: []const u8,
     mapped: ?[]align(std.heap.page_size_min) const u8 = null,
     version: u32 = 0,
+    header_tensor_count: u64 = 0,
     alignment: u32 = GGUF_DEFAULT_ALIGNMENT,
     data_offset: usize = 0,
     metadata: std.StringHashMapUnmanaged(MetadataValue) = .empty,
@@ -665,6 +666,7 @@ pub const GgufFile = struct {
             .allocator = allocator,
             .buf = buf,
             .version = version,
+            .header_tensor_count = tensor_count_u64,
         };
         errdefer self.deinitMapsOnly();
 
@@ -791,7 +793,7 @@ pub const GgufFile = struct {
             fsopen.Error.NotRegular => error.NotRegularFile,
             fsopen.Error.TooLarge => error.Overflow,
             fsopen.Error.NotFound, fsopen.Error.AccessDenied, fsopen.Error.NotDir, fsopen.Error.IsSymlink, fsopen.Error.PathEscape => error.OpenFailed,
-            fsopen.Error.Changed, fsopen.Error.ReadOnlyFs, fsopen.Error.NoSpace, fsopen.Error.Io => error.MmapFailed,
+            fsopen.Error.Changed, fsopen.Error.ReadOnlyFs, fsopen.Error.NoSpace, fsopen.Error.FileSizeLimit, fsopen.Error.Io => error.MmapFailed,
         };
     }
 
@@ -861,6 +863,11 @@ pub const GgufFile = struct {
 
     pub fn tensorCount(self: *const GgufFile) usize {
         return self.tensors.count();
+    }
+
+    /// Tensor count declared in the GGUF header (populated for both `open` and `openMetadata`).
+    pub fn headerTensorCount(self: *const GgufFile) u64 {
+        return self.header_tensor_count;
     }
 
     pub fn metadataCount(self: *const GgufFile) usize {
@@ -1525,11 +1532,15 @@ pub const GgufWriter = struct {
         return out;
     }
 
-    /// Serialize and write a GGUF v3 file to disk via `std.Io`.
+    /// Serialize and atomically write a GGUF v3 file to disk via `fsopen.replaceFile`.
     pub fn writeToFile(self: *const GgufWriter, allocator: Allocator, io: std.Io, path: []const u8) !void {
+        _ = io;
         const bytes = try self.toBytes(allocator);
         defer allocator.free(bytes);
-        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = bytes });
+        try fsopen.replaceFile(allocator, fsopen.CWD, path, bytes, .{
+            .source = .output,
+            .max_bytes = 0,
+        });
     }
 };
 
@@ -1658,6 +1669,8 @@ test "GgufFile.parseMetadataBuffer tolerates unknown tensor types and reads type
     var meta = try GgufFile.parseMetadataBuffer(a, mutated);
     defer meta.deinit();
     try std.testing.expectEqual(@as(usize, 0), meta.tensorCount());
+    try std.testing.expectEqual(@as(u64, 1), meta.headerTensorCount());
+    try std.testing.expectEqual(@as(u64, 1), full.headerTensorCount());
     try std.testing.expectEqualStrings("llama", meta.getMetadataString("tokenizer.ggml.model").?);
 
     var tok_it = try meta.getMetadata("tokenizer.ggml.tokens").?.array.stringIterator();

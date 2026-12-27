@@ -680,6 +680,7 @@ pub const mlx_take = Wrap("mlx_take", raw.mlx_take).call;
 pub const mlx_take_along_axis = Wrap("mlx_take_along_axis", raw.mlx_take_along_axis).call;
 pub const mlx_put_along_axis = Wrap("mlx_put_along_axis", raw.mlx_put_along_axis).call;
 pub const mlx_scatter_add_axis = Wrap("mlx_scatter_add_axis", raw.mlx_scatter_add_axis).call;
+pub const f32BitsToOrderKeyMlx = raw.f32BitsToOrderKeyMlx;
 pub const floatToSortKey = raw.floatToSortKey;
 pub const mlx_argsort_axis = Wrap("mlx_argsort_axis", raw.mlx_argsort_axis).call;
 pub const mlx_argpartition_axis = Wrap("mlx_argpartition_axis", raw.mlx_argpartition_axis).call;

@@ -410,3 +410,139 @@ if [ "$ver_out" != "$ver_v" ] || [ "$ver_out" != "$ver_sub" ]; then
   exit 1
 fi
 echo "PASS test 6: qsrv --version / -V / version prints '$ver_out'"
+
+# Test 7: an engine package without recipes/ emits one clear startup line on stderr,
+# keeps `recipe show --json` stdout valid JSON, and falls silent once recipes/ is present.
+pkg_proj="$tmp/pkg_no_recipes_proj"
+pkg_eng="$pkg_proj/.quickpack/models/demo"
+mkdir -p "$pkg_eng/lib"
+cp "$tmp/libengine.so" "$pkg_eng/lib/libengine.so"
+cat > "$pkg_eng/quickpack.yaml" <<'YAML'
+package:
+  name: demo
+  version: 0.1.0
+  kind: model
+entrypoints:
+  metal:
+    library: lib/libengine.so
+    symbol: qs_engine_plugin_init_v2
+YAML
+
+t7_err="$tmp/t7-serve.err"
+(
+  cd "$pkg_proj"
+  env -u QPK_DEVICE -u QSRV_RECIPE -u QSRV_MEMORY_BUDGET_MB \
+    QUICKDEVICE_FILE="$tmp/device.yaml" \
+    QUICKSILVER_ENDPOINT=metal \
+    "$qsrv_bin" --engine demo --model "$tmp/nonexistent-model" \
+    --host 127.0.0.1 --port 0 \
+    >"$tmp/t7-serve.out" 2>"$t7_err"
+) || true
+if ! grep -Fq "contains no recipes; using engine defaults" "$t7_err"; then
+  echo "FAIL test 7: missing no-recipes startup note on stderr:" >&2
+  cat "$t7_err" >&2
+  exit 1
+fi
+if [ "$(grep -Fc "contains no recipes" "$t7_err")" -ne 1 ]; then
+  echo "FAIL test 7: expected exactly 1 no-recipes line on stderr:" >&2
+  cat "$t7_err" >&2
+  exit 1
+fi
+
+t7_json="$tmp/t7-show.json"
+t7_json_err="$tmp/t7-show.err"
+(
+  cd "$pkg_proj"
+  env -u QPK_DEVICE -u QSRV_RECIPE -u QSRV_MEMORY_BUDGET_MB \
+    QUICKDEVICE_FILE="$tmp/device.yaml" \
+    QUICKSILVER_ENDPOINT=metal \
+    "$qsrv_bin" recipe show --json --engine demo \
+    >"$t7_json" 2>"$t7_json_err"
+)
+python3 -c 'import json, sys; d = json.load(open(sys.argv[1])); assert d["chain"] == [], d' "$t7_json"
+if ! grep -Fq "contains no recipes; using engine defaults" "$t7_json_err"; then
+  echo "FAIL test 7: recipe show --json missing no-recipes note on stderr:" >&2
+  cat "$t7_json_err" >&2
+  exit 1
+fi
+
+mkdir -p "$pkg_eng/recipes/metal"
+cat > "$pkg_eng/recipes/metal/default.yaml" <<'YAML'
+recipe:
+  schema: 2
+  description: "Demo default"
+target:
+  vendor: apple
+serve:
+  context: 4096
+YAML
+
+t7_with_err="$tmp/t7-with-recipes.err"
+(
+  cd "$pkg_proj"
+  env -u QPK_DEVICE -u QSRV_RECIPE -u QSRV_MEMORY_BUDGET_MB \
+    QUICKDEVICE_FILE="$tmp/device.yaml" \
+    QUICKSILVER_ENDPOINT=metal \
+    "$qsrv_bin" --engine demo --model "$tmp/nonexistent-model" \
+    --host 127.0.0.1 --port 0 \
+    >"$tmp/t7-with-recipes.out" 2>"$t7_with_err"
+) || true
+if grep -Fq "contains no recipes" "$t7_with_err"; then
+  echo "FAIL test 7: unexpected no-recipes note when engine package has recipes:" >&2
+  cat "$t7_with_err" >&2
+  exit 1
+fi
+echo "PASS test 7: qsrv emits one startup line when an engine package has no recipes and stays silent when it does"
+
+# Test 8 (#1817): bad QUICKSILVER_ENDPOINT / QUICKDEVICE_FILE name the env var and its value
+# (and list valid backends for QUICKSILVER_ENDPOINT) instead of blaming project files.
+t8_ep_err="$tmp/t8-endpoint.err"
+t8_ep_rc=0
+(
+  cd "$tmp/empty"
+  env -u QPK_DEVICE -u QSRV_RECIPE -u QUICKDEVICE_FILE \
+    HOME="$tmp/empty" \
+    QUICKSILVER_ENDPOINT=bogus \
+    "$qsrv_bin" recipe show \
+    >"$tmp/t8-endpoint.out" 2>"$t8_ep_err"
+) || t8_ep_rc=$?
+if [ "$t8_ep_rc" -ne 1 ]; then
+  echo "FAIL test 8: expected rc=1 for QUICKSILVER_ENDPOINT=bogus, got $t8_ep_rc" >&2
+  exit 1
+fi
+if ! grep -Fq "QUICKSILVER_ENDPOINT" "$t8_ep_err" || ! grep -Fq "bogus" "$t8_ep_err" || ! grep -Fq "metal" "$t8_ep_err" || ! grep -Fq "cpu" "$t8_ep_err"; then
+  echo "FAIL test 8: QUICKSILVER_ENDPOINT=bogus error missing variable/value/valid backends:" >&2
+  cat "$t8_ep_err" >&2
+  exit 1
+fi
+if grep -Fq "check project manifest" "$t8_ep_err"; then
+  echo "FAIL test 8: QUICKSILVER_ENDPOINT=bogus blamed project manifest:" >&2
+  cat "$t8_ep_err" >&2
+  exit 1
+fi
+
+t8_qd_err="$tmp/t8-quickdevice-file.err"
+t8_qd_rc=0
+(
+  cd "$tmp/empty"
+  env -u QPK_DEVICE -u QSRV_RECIPE -u QUICKSILVER_ENDPOINT \
+    HOME="$tmp/empty" \
+    QUICKDEVICE_FILE=/nope.yaml \
+    "$qsrv_bin" recipe show \
+    >"$tmp/t8-quickdevice-file.out" 2>"$t8_qd_err"
+) || t8_qd_rc=$?
+if [ "$t8_qd_rc" -ne 1 ]; then
+  echo "FAIL test 8: expected rc=1 for QUICKDEVICE_FILE=/nope.yaml, got $t8_qd_rc" >&2
+  exit 1
+fi
+if ! grep -Fq "QUICKDEVICE_FILE" "$t8_qd_err" || ! grep -Fq "/nope.yaml" "$t8_qd_err"; then
+  echo "FAIL test 8: QUICKDEVICE_FILE=/nope.yaml error missing variable/value:" >&2
+  cat "$t8_qd_err" >&2
+  exit 1
+fi
+if grep -Fq "check project manifest" "$t8_qd_err"; then
+  echo "FAIL test 8: QUICKDEVICE_FILE=/nope.yaml blamed project manifest:" >&2
+  cat "$t8_qd_err" >&2
+  exit 1
+fi
+echo "PASS test 8: bad QUICKSILVER_ENDPOINT and QUICKDEVICE_FILE name variable, value, and valid backends"

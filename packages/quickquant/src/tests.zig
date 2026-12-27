@@ -1214,3 +1214,72 @@ test "quickquant converter: refuses 5-D safetensors tensor for GGUF output" {
         qq.converter.convertSafetensorsToGgufBytes(a, &sf, .fp32, "in5d.safetensors"),
     );
 }
+
+test "quickquant (#1815): SafetensorsWriter.writeToFile atomically replaces and refuses symlink/dir targets" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer a.free(root);
+
+    const out_path = try std.fmt.allocPrint(a, "{s}/model.safetensors", .{root});
+    defer a.free(out_path);
+    const link_path = try std.fmt.allocPrint(a, "{s}/link.safetensors", .{root});
+    defer a.free(link_path);
+    const dir_path = try std.fmt.allocPrint(a, "{s}/as_dir.safetensors", .{root});
+    defer a.free(dir_path);
+
+    const v1 = [_]f32{ 1.0, 2.0 };
+    var sw1 = qq.SafetensorsWriter.init(a);
+    defer sw1.deinit();
+    try sw1.addTensor("w", "F32", &.{2}, std.mem.sliceAsBytes(&v1));
+    try sw1.writeToFile(a, io, out_path);
+
+    const v2 = [_]f32{ 3.0, 4.0 };
+    var sw2 = qq.SafetensorsWriter.init(a);
+    defer sw2.deinit();
+    try sw2.addTensor("w", "F32", &.{2}, std.mem.sliceAsBytes(&v2));
+    try sw2.writeToFile(a, io, out_path);
+
+    const expected_v2 = try sw2.toBytes(a);
+    defer a.free(expected_v2);
+    {
+        const got = try tmp.dir.readFileAlloc(io, "model.safetensors", a, .limited(1024 * 1024));
+        defer a.free(got);
+        try std.testing.expectEqualSlices(u8, expected_v2, got);
+    }
+
+    // Refuses symlink leaf (.source = .output) without touching symlink target.
+    const c_sym = struct {
+        extern "c" fn symlink(target: [*:0]const u8, path: [*:0]const u8) c_int;
+    };
+    const link_z = try a.dupeSentinel(u8, link_path, 0);
+    defer a.free(link_z);
+    try std.testing.expectEqual(@as(c_int, 0), c_sym.symlink("model.safetensors", link_z.ptr));
+    try std.testing.expectError(error.IsSymlink, sw1.writeToFile(a, io, link_path));
+    {
+        const got = try tmp.dir.readFileAlloc(io, "model.safetensors", a, .limited(1024 * 1024));
+        defer a.free(got);
+        try std.testing.expectEqualSlices(u8, expected_v2, got);
+    }
+
+    // Refuses directory target.
+    try tmp.dir.createDirPath(io, "as_dir.safetensors");
+    try std.testing.expectError(error.NotRegular, sw1.writeToFile(a, io, dir_path));
+
+    // No stale fsopen temp files remain in the output directory.
+    var it = tmp.dir.iterate();
+    while (try it.next(io)) |ent| {
+        try std.testing.expect(std.mem.indexOf(u8, ent.name, ".fsopen-") == null);
+    }
+}
+
+test "quickquant (#1860): formatWriteError distinguishes pre-rename failure from post-rename folder sync failure" {
+    var buf: [256]u8 = undefined;
+    const pre = qq.converter.formatWriteError(&buf, "out.gguf", false, error.FileSizeLimit);
+    try std.testing.expectEqualStrings("qquant convert: failed to write 'out.gguf': FileSizeLimit", pre);
+
+    const post = qq.converter.formatWriteError(&buf, "out.gguf", true, error.Io);
+    try std.testing.expectEqualStrings("qquant convert: 'out.gguf' written, folder sync failed: Io", post);
+}

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Pinned C ABI v4 for `quickbatch` (`libquickbatch` / any FFI consumer: C, C++, Rust, Swift, Python, Go).
+//! Pinned C ABI v5 for `quickbatch` (`libquickbatch` / any FFI consumer: C, C++, Rust, Swift, Python, Go).
 //!
 //! Exports:
 //! - `qb_last_error`, `qb_version`, `qb_version_string`
@@ -37,16 +37,17 @@ const Err = cabi_error.Slot(QuickbatchErrorTag, 1024);
 
 // ── ABI Version, Constants & Status Codes ────────────────────────────────────
 
-pub const QB_ABI_VERSION: u32 = 4;
+pub const QB_ABI_VERSION: u32 = 5;
 pub const QB_VERSION_MAJOR: u32 = 0;
-pub const QB_VERSION_MINOR: u32 = 4;
+pub const QB_VERSION_MINOR: u32 = 5;
 pub const QB_VERSION_PATCH: u32 = 0;
-pub const QB_VERSION_STRING: [:0]const u8 = "0.4.0";
+pub const QB_VERSION_STRING: [:0]const u8 = "0.5.0";
 
 pub const QB_STATE_ATTENTION_ONLY: u32 = @backingInt(StateKinds.attention_only);
 pub const QB_STATE_HYBRID: u32 = @backingInt(StateKinds.hybrid);
 
 pub const QB_HANDLE_INVALID: u64 = Handle.invalid.toU64();
+pub const QB_MEMORY_BUDGET_NOT_SET: u64 = sched_mod.MEMORY_BUDGET_NOT_SET;
 
 pub const QB_OK: c_int = 0;
 pub const QB_ERR_INVALID_ARG: c_int = -1;

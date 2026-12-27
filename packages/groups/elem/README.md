@@ -6,7 +6,7 @@ This group holds two Metal kernels that multiply by weights. They can use a diff
 
 You do not call it directly. Call `groupedLinear` of `quickllm.llm.Step` ([quickllm](../../quickllm/README.md)). It runs the kernels for BF16 and for 4-bit weights. The [group overview](../README.md#run-a-kernel-through-the-runtime) shows how to run a `Step`.
 
-To read the source, import the module `quickgroup_elem`. `sourceFor(name)` in [root.zig](root.zig) returns the Metal source for the name of a kernel, or `null` for an unknown name.
+To inspect the entry list, import the module `quickgroup_elem`. `GATHER_MM_ENTRIES` and `isEntry(name)` in [root.zig](root.zig) expose the generated KGDAG entry names owned by this group.
 
 ## Install with qpk
 
@@ -14,12 +14,12 @@ To read the source, import the module `quickgroup_elem`. `sourceFor(name)` in [r
 
 ## Kernels
 
-Both are in `qs_elem_index_sort_quant.qk.hpp`. Its [page](kernels/qs_elem_index_sort_quant.md) has the shapes, the parameters and the limits.
+Both are generated from the KGDAG core in `elem_gather_mm_core.qkh.hpp`. Its [page](kernels/elem_gather_mm_core.md) has the shapes, the parameters and the limits.
 
 | Kernel | What it does |
 | --- | --- |
-| `qs_gather_mm_bf16` | Multiplies each row by the BF16 matrix that its index names. |
-| `qs_gather_qmm_affine_bf16` | The same for quantized weights in the format of MLX. |
+| `qs_fus__elem_gather_mm_bf16` | Multiplies each row by the BF16 matrix that its index names. |
+| `qs_fus__elem_gather_qmm_affine_bf16` | The same for quantized weights in the format of MLX. |
 
 ## Limits
 

@@ -4343,6 +4343,18 @@ test "#826 S1: attested features on NAX vs non-NAX hardware and schema-2 loadRec
         for (r.sha256) |ch| try std.testing.expect((ch >= '0' and ch <= '9') or (ch >= 'a' and ch <= 'f'));
     }
 
+    // Every spelling of the key that the YAML parser accepts keeps the block, and the next key ends it.
+    for ([_][]const u8{ "serve:", "\"serve\":", "'serve':", "serve :" }) |key| {
+        errdefer std.debug.print("key {s}\n", .{key});
+        const text = try std.fmt.allocPrint(a, "{s}\n  kv_quant: int8\nrecipe:\n  schema: 2\ntarget:\n  vendor: apple\n  os: macos\n  arch: arm64\n", .{key});
+        defer a.free(text);
+        var one = try qd.loadRecipesWithBuffers(a, io, &.{.{ .path = "recipes/metal/default.yaml", .bytes = text }}, &.{}, "serve", null);
+        defer one.deinit(a);
+        const want = try std.fmt.allocPrint(a, "{s}\n  kv_quant: int8", .{key});
+        defer a.free(want);
+        try std.testing.expectEqualStrings(want, one.recipes[0].payload_raw);
+    }
+
     // NAX Mac with no flags matches the full chain [metal/default, metal/apple10].
     {
         var res = try qd.resolveDevice(a, io, .{
@@ -6099,8 +6111,8 @@ test "#866: qs_device_load_yaml and qs_device_load_file refuse overlay keys and 
         try std.testing.expect(std.mem.indexOf(u8, file_err, c.want_tok) != null);
 
         // Both loaders surface the same `(key: reason)` diagnostic tail from parseCompleteProfile.
-        const yaml_tail = yaml_err[std.mem.indexOf(u8, yaml_err, "parse failed").? ..];
-        const file_tail = file_err[std.mem.indexOf(u8, file_err, "parse failed").? ..];
+        const yaml_tail = yaml_err[std.mem.indexOf(u8, yaml_err, "parse failed").?..];
+        const file_tail = file_err[std.mem.indexOf(u8, file_err, "parse failed").?..];
         try std.testing.expectEqualStrings(file_tail, yaml_tail);
     }
 }
@@ -6514,4 +6526,57 @@ test "quickdevice (#1741): RDNA 4 gfx12 catalog and KFD probe report wmma_int8" 
     try std.testing.expect(hp_uncat.gpus[0].profile.hasFeature("wmma_fp8"));
     try std.testing.expect(hp_uncat.gpus[0].profile.hasFeature("wmma_int8"));
     try std.testing.expect(hp_uncat.gpus[0].profile.hasFeature("wave32"));
+}
+
+test "resolveDevice (#1817): bad env endpoint and overlay path populate choice_out.message" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+
+    var empty_host: qd.probe.HostProbe = .{};
+    {
+        var prompt: qd.BackendChoicePrompt = .{};
+        defer prompt.deinit(a);
+        try std.testing.expectError(error.UnsupportedEndpoint, qd.resolveDevice(a, io, .{
+            .env_endpoint = "bogus",
+            .provided = &.{ "metal", "cuda", "cpu" },
+            .synthetic_host = &empty_host,
+        }, &prompt));
+        try std.testing.expect(std.mem.indexOf(u8, prompt.message, qd.devmatch.endpoint_env_name) != null);
+        try std.testing.expect(std.mem.indexOf(u8, prompt.message, "bogus") != null);
+        try std.testing.expect(std.mem.indexOf(u8, prompt.message, "metal") != null);
+        try std.testing.expect(std.mem.indexOf(u8, prompt.message, "cuda") != null);
+        try std.testing.expect(std.mem.indexOf(u8, prompt.message, "cpu") != null);
+    }
+
+    {
+        var failed_ov: qd.probe.FailedOverlay = .{};
+        defer failed_ov.deinit(a);
+        try std.testing.expectError(error.FileNotFound, qd.probe.probeHostDevices(a, .{
+            .overlay_path = "/nope.yaml",
+            .query_metal = false,
+            .failed_overlay = &failed_ov,
+        }));
+        try std.testing.expectEqual(qd.Origin.environment, failed_ov.source);
+        try std.testing.expectEqualStrings("/nope.yaml", failed_ov.path);
+    }
+
+    {
+        var prompt: qd.BackendChoicePrompt = .{};
+        defer prompt.deinit(a);
+        try std.testing.expectError(error.FileNotFound, qd.resolveDevice(a, io, .{
+            .probe_options = .{ .overlay_path = "/nope.yaml", .query_metal = false },
+        }, &prompt));
+        try std.testing.expect(std.mem.indexOf(u8, prompt.message, qd.devmatch.quickdevice_file_env_name) != null);
+        try std.testing.expect(std.mem.indexOf(u8, prompt.message, "/nope.yaml") != null);
+    }
+
+    {
+        var prompt: qd.BackendChoicePrompt = .{};
+        defer prompt.deinit(a);
+        try std.testing.expectError(error.ProjectOverlayNotCompleteProfile, qd.resolveDevice(a, io, .{
+            .probe_options = .{ .overlay_path = "/tmp/quickdevice.yaml", .query_metal = false },
+        }, &prompt));
+        try std.testing.expect(std.mem.indexOf(u8, prompt.message, qd.devmatch.quickdevice_file_env_name) != null);
+        try std.testing.expect(std.mem.indexOf(u8, prompt.message, "/tmp/quickdevice.yaml") != null);
+    }
 }

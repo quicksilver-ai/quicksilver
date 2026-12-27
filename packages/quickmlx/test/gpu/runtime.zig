@@ -451,13 +451,13 @@ test "gpu: Wave 3B ConcurrentBarrierTracker RAW/WAW/WAR + concatAxis vec16 + mlx
     const upd2_op = try case.mlxInput("upd2", .bfloat16, &.{ d.U_r, d.U_c }, .{});
 
     const cat_a_op = try case.mlxInput("cat_a", .bfloat16, &.{ d.R, d.A }, .{
-        .layout = test_operands.LayoutSpec.fromContract(qs.ops.concat_axis2_contract, .a, .scalar),
+        .layout = test_operands.LayoutSpec.fromContract(@import("quickgroup_ops_host").ops.concat_axis2_contract, .a, .scalar),
     });
     const cat_b_op = try case.mlxInput("cat_b", .bfloat16, &.{ d.R, d.B }, .{
-        .layout = test_operands.LayoutSpec.fromContract(qs.ops.concat_axis2_contract, .b, .scalar),
+        .layout = test_operands.LayoutSpec.fromContract(@import("quickgroup_ops_host").ops.concat_axis2_contract, .b, .scalar),
     });
     const cat_c_op = try case.mlxInput("cat_c", .bfloat16, &.{ d.R, d.C }, .{
-        .layout = test_operands.LayoutSpec.fromContract(qs.ops.concat_axis2_contract, .a, .scalar),
+        .layout = test_operands.LayoutSpec.fromContract(@import("quickgroup_ops_host").ops.concat_axis2_contract, .a, .scalar),
     });
 
     // Seed non-zero starts on BOTH row and col axes while keeping an overlapping WAW region.

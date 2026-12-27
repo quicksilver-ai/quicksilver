@@ -9,6 +9,8 @@
 const std = @import("std");
 const qs = @import("quicksilver");
 const quickmlx = @import("quickmlx");
+const llm = @import("quickgroup_llm_host").llm;
+const llm_ref = @import("qs_test_support").llm_ref;
 const test_operands = @import("qs_test_support").test_operands;
 const common = @import("qs_test_support").gpu_common;
 const requireNax = common.requireNax;
@@ -253,7 +255,7 @@ test "gpu: #922 PR R K02/K03/K06/K05 exact: argsort +-0/subnormals and argmax Na
     }
     try mcase.finish();
 
-    // K05 (PD7): qs.ext.llm.greedyArgmax uses MLX order (picks first NaN: [1, NaN, 2] -> 1, [NaN, 1, 2] -> 0).
+    // K05 (PD7): llm.greedyArgmax uses MLX order (picks first NaN: [1, NaN, 2] -> 1, [NaN, 1, 2] -> 0).
     {
         var ctx = try qs.Context.init(std.testing.allocator);
         defer ctx.deinit();
@@ -270,7 +272,7 @@ test "gpu: #922 PR R K02/K03/K06/K05 exact: argsort +-0/subnormals and argmax Na
 
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
-        try qs.ext.llm.greedyArgmax(ctx.dev, &ctx.pipelines, &enc, logits_op.tensor, ids_op.tensor, vals_op.tensor);
+        try llm.greedyArgmax(ctx.dev, &ctx.pipelines, &enc, logits_op.tensor, ids_op.tensor, vals_op.tensor);
         enc.end();
         _ = try cb.commitAndWait();
 
@@ -375,9 +377,9 @@ test "gpu: #922 PR R A04/A01/A02/A11 red-first: sigmoid f16/strided-f32, SwiGLU,
 
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
-        try qs.ops.elemwiseBroadcast(ctx.dev, &ctx.pipelines, &enc, a_f32_op.tensor, b_f32_op.tensor, silu_f32_out.tensor, .silu_mul);
-        try qs.ext.llm.fusedSwiglu(ctx.dev, &ctx.pipelines, &enc, gu_op.tensor, swi_out.tensor);
-        try qs.ext.llm.fusedGeglu(ctx.dev, &ctx.pipelines, &enc, gu_op.tensor, geg_out.tensor);
+        try @import("quickgroup_ops_host").ops.elemwiseBroadcast(ctx.dev, &ctx.pipelines, &enc, a_f32_op.tensor, b_f32_op.tensor, silu_f32_out.tensor, .silu_mul);
+        try llm.fusedSwiglu(ctx.dev, &ctx.pipelines, &enc, gu_op.tensor, swi_out.tensor);
+        try llm.fusedGeglu(ctx.dev, &ctx.pipelines, &enc, gu_op.tensor, geg_out.tensor);
         enc.end();
         _ = try cb.commitAndWait();
 
@@ -412,7 +414,7 @@ test "gpu: #922 PR R A04/A01/A02/A11 red-first: sigmoid f16/strided-f32, SwiGLU,
     }
 
     // Exhaustive 65,536-pattern bf16 GeGLU parity (#922 PR 3a):
-    // Compares `qs.ext.llm.fusedGeglu` bit-for-bit against the KGDAG `geglu` kernel (Stock MLX
+    // Compares `llm.fusedGeglu` bit-for-bit against the KGDAG `geglu` kernel (Stock MLX
     // `Power()(t, 3)` in `.mlx_safe`) across every bf16 bit pattern 0x0000..0xFFFF (with u=1.0),
     // catching single-vs-double-rounded cube differences (e.g. 0x3F68, 0xBF54, 0xBF68, 0xC008).
     {
@@ -460,7 +462,7 @@ test "gpu: #922 PR R A04/A01/A02/A11 red-first: sigmoid f16/strided-f32, SwiGLU,
 
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
-        try qs.ext.llm.fusedGeglu(ctx.dev, &ctx.pipelines, &enc, gu_op.tensor, qs_out.tensor);
+        try llm.fusedGeglu(ctx.dev, &ctx.pipelines, &enc, gu_op.tensor, qs_out.tensor);
         try quickmlx.mlx.kgdag_compiled.encodeBinaryContig(&ctx, &enc, .geglu, .bfloat16, g_op.tensor, u_op.tensor, stock_out.tensor, N, .{});
         enc.end();
         _ = try cb.commitAndWait();
@@ -473,10 +475,10 @@ test "gpu: #922 PR R A04/A01/A02/A11 red-first: sigmoid f16/strided-f32, SwiGLU,
         try std.testing.expectEqual(@as(u16, 0xBE29), got_stock[0xBF68]);
         try std.testing.expectEqual(@as(u16, 0xBD08), got_stock[0xC008]);
 
-        // Also check CPU `qs.llm_ref.gated(.geglu)` across all non-subnormal patterns.
+        // Also check CPU `llm_ref.gated(.geglu)` across all non-subnormal patterns.
         const ref_cpu = try std.testing.allocator.alloc(u16, N);
         defer std.testing.allocator.free(ref_cpu);
-        try qs.llm_ref.gated(gu_all, ref_cpu, B_ROWS, INTER, .geglu);
+        try llm_ref.gated(gu_all, ref_cpu, B_ROWS, INTER, .geglu);
 
         for (0..N) |i| {
             const want = got_stock[i];

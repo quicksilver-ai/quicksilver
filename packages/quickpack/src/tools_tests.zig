@@ -680,6 +680,29 @@ test "tools (T6): streaming tar_list accepts 1,000,000 entries (>16 MiB) and ref
         .max_entries = 100,
         .env_lookup = tools.EnvLookup.fromMap(&env_map),
     }));
+
+    // #1881: the listing text has a total limit, and text that the caller already holds counts.
+    const len = ok_res.stdout.len;
+    var exact_res = try tools.run(alloc, io, .tar_list, .{
+        .archive_path = "exact_1m.tar",
+        .archive_verbose = true,
+        .max_listing_bytes = len + 5,
+        .listing_bytes_kept = 5,
+        .env_lookup = tools.EnvLookup.fromMap(&env_map),
+    });
+    exact_res.deinit(alloc);
+    // Not `expectError`: on a failure it prints the whole listing.
+    if (tools.run(alloc, io, .tar_list, .{
+        .archive_path = "exact_1m.tar",
+        .archive_verbose = true,
+        .max_listing_bytes = len + 5,
+        .listing_bytes_kept = 6,
+        .env_lookup = tools.EnvLookup.fromMap(&env_map),
+    })) |accepted| {
+        var res = accepted;
+        res.deinit(alloc);
+        return error.TestUnexpectedResult;
+    } else |err| try std.testing.expectEqual(tools.Error.ArchiveTooLarge, err);
 }
 
 test "tools (git-meta I2, #516): build_dep appends git hardening after user GIT_CONFIG_*, sets GIT_CEILING_DIRECTORIES, strips HF_TOKEN, and blocks bare-repo fsmonitor" {

@@ -39,6 +39,8 @@ const bin_links_mod = @import("bin_links.zig");
 const binary_inspect_mod = @import("binary_inspect.zig");
 const publish_release_mod = @import("publish_release.zig");
 const release_fetch_mod = @import("release_fetch.zig");
+const config_mod = @import("config.zig");
+const trust_mod = @import("trust.zig");
 
 comptime {
     _ = store_mod;
@@ -55,6 +57,8 @@ comptime {
     _ = binary_inspect_mod;
     _ = publish_release_mod;
     _ = release_fetch_mod;
+    _ = config_mod;
+    _ = trust_mod;
 }
 
 test "manifest bin: parse, round-trip, and fail-closed validation" {
@@ -1174,6 +1178,51 @@ test "quickpack.monorepo: archive limits fail closed before staging and inner st
         ),
     );
     try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(std.testing.io, "staging-parent/.staging", .{}));
+}
+
+test "quickpack.archive (#1881): one limit covers the names and the details of a listing" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer alloc.free(root);
+
+    // 600 empty files with names of 200 bytes: a small archive with a long listing.
+    try tmp.dir.createDirPath(io, "pkg");
+    var path_buf: [256]u8 = undefined;
+    for (0..600) |i| {
+        const rel = try std.fmt.bufPrint(&path_buf, "pkg/{d:0>200}", .{i});
+        try tmp.dir.writeFile(io, .{ .sub_path = rel, .data = "" });
+    }
+    const archive = try std.fmt.allocPrint(alloc, "{s}/pkg.tar.gz", .{root});
+    defer alloc.free(archive);
+    var tar_child = try std.process.spawn(io, .{
+        .argv = &.{ "tar", "-czf", archive, "-C", root, "pkg" },
+        .stdin = .ignore,
+        .stdout = .ignore,
+        .stderr = .ignore,
+    });
+    const tar_term = try tar_child.wait(io);
+    try std.testing.expect(switch (tar_term) {
+        .exited => |code| code == 0,
+        else => false,
+    });
+    try std.testing.expect((try tmp.dir.statFile(io, "pkg.tar.gz", .{})).size < 64 * 1024);
+
+    // The names need about 120 KiB and the details about 150 KiB. Each fits into 200 KiB
+    // alone, both together do not.
+    try fetcher.validateArchiveWithLimits(alloc, io, archive, false, .{});
+    try fetcher.validateArchiveWithLimits(alloc, io, archive, false, .{ .max_listing_bytes = 400 * 1024 });
+    try std.testing.expectError(
+        fetcher.FetchError.ArchiveTooLarge,
+        fetcher.validateArchiveWithLimits(alloc, io, archive, false, .{ .max_listing_bytes = 200 * 1024 }),
+    );
+    // The names alone are over the limit.
+    try std.testing.expectError(
+        fetcher.FetchError.ArchiveTooLarge,
+        fetcher.validateArchiveWithLimits(alloc, io, archive, false, .{ .max_listing_bytes = 50 * 1024 }),
+    );
 }
 
 test "quickpack.monorepo: default archive limits install repositories above 4096 entries" {
@@ -3590,7 +3639,7 @@ test "quickpack.generation: P04 and P05 retain displaced history slot after post
     const alloc = std.testing.allocator;
     const io = std.testing.io;
     const cwd = std.Io.Dir.cwd();
-    const gc_mod = @import("gc.zig");
+    const gc_mod = @import("history.zig");
 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -3664,7 +3713,8 @@ test "quickpack.generation: P04 and P05 retain displaced history slot after post
     defer alloc.free(rolled_data);
     try std.testing.expectEqualStrings("v1\n", rolled_data);
 
-    // P05: frozen replay with a cold package store and an after-swap failure keeps .qpk-previous resolvable.
+    // P05: frozen replay with a cold package store and an after-swap failure. The displaced store lacks
+    // a package, so nothing may point to it. It was the first generation, so there is no pointer at all.
     try cwd.writeFile(io, .{ .sub_path = "upstream/data", .data = "v1\n" });
     try cwd.deleteTree(io, ".quickpack/libs/fixture");
     {
@@ -3685,16 +3735,13 @@ test "quickpack.generation: P04 and P05 retain displaced history slot after post
             }),
         );
     }
-    // Recover via Generation.open; .qpk-previous must still resolve and gc.collect must succeed.
+    // Recover via Generation.open; gc.collect must succeed and rollback must say that there is nothing.
     {
         var rec = try fetcher.openGenerationWrite(alloc, io, .{}, null);
         defer rec.deinit();
     }
-    const prev_p05 = try cwd.readFileAlloc(io, ".quickpack/.qpk-previous", alloc, .limited(128));
-    defer alloc.free(prev_p05);
-    const slot_p05 = try std.fmt.allocPrint(alloc, ".qpk-history/{s}/store", .{prev_p05});
-    defer alloc.free(slot_p05);
-    _ = try cwd.statFile(io, slot_p05, .{});
+    try std.testing.expectError(error.FileNotFound, cwd.statFile(io, ".quickpack/.qpk-previous", .{}));
+    try std.testing.expectError(error.NoPreviousInstallation, fetcher.rollback(alloc, io, .{}, null));
     _ = try gc_mod.collect(alloc, io, true, .{}, null);
     const frozen_data = try cwd.readFileAlloc(io, ".quickpack/libs/fixture/data", alloc, .limited(64));
     defer alloc.free(frozen_data);
@@ -9591,17 +9638,39 @@ test "lockreader-class DRIFT: rollback refuses malformed history-slot lock with 
         _ = try fetcher.installTransactional(alloc, io, &m, &lf, &.{}, "cpu", .{ .target_triple = manifest.TargetTriple{ .backend = "cpu", .os = "macos", .arch = "arm64" } });
     }
 
-    // Corrupt the history slot's lockfile so rollback must fail closed with LockfileMalformed.
+    // The slot's own `lock` file does not decide what rollback restores (#1801). A broken lock inside
+    // the slot's store changes the digest of the store, so rollback refuses it.
     const slot_id = try cwd.readFileAlloc(io, ".quickpack/.qpk-previous", alloc, .limited(128));
     defer alloc.free(slot_id);
-    const slot_lock_path = try std.fmt.allocPrint(alloc, ".qpk-history/{s}/lock", .{slot_id});
+    const slot_lock_path = try std.fmt.allocPrint(alloc, ".qpk-history/{s}/store/.qpk-lock", .{slot_id});
     defer alloc.free(slot_lock_path);
-    try cwd.writeFile(io, .{
-        .sub_path = slot_lock_path,
-        .data = "version: 99\npackages: {}\n",
-    });
+    const good = try cwd.readFileAlloc(io, slot_lock_path, alloc, .limited(1024 * 1024));
+    defer alloc.free(good);
+    try cwd.writeFile(io, .{ .sub_path = slot_lock_path, .data = "version: 99\npackages: {}\n" });
+    try std.testing.expectError(error.HashMismatch, fetcher.rollback(alloc, io, .{}, null));
 
+    // The same with a digest that fits the broken lock.
+    const slot_store = try std.fmt.allocPrint(alloc, ".qpk-history/{s}/store", .{slot_id});
+    defer alloc.free(slot_store);
+    const hash = try fetcher.sha256Path(alloc, slot_store);
+    const digest = try manifest.formatTreeDigestV2(alloc, &hash);
+    defer alloc.free(digest);
+    const digest_path = try std.fmt.allocPrint(alloc, ".qpk-history/{s}/digest", .{slot_id});
+    defer alloc.free(digest_path);
+    const good_digest = try cwd.readFileAlloc(io, digest_path, alloc, .limited(1024));
+    defer alloc.free(good_digest);
+    try cwd.writeFile(io, .{ .sub_path = digest_path, .data = digest });
     try std.testing.expectError(error.LockfileMalformed, fetcher.rollback(alloc, io, .{}, null));
+
+    const slot_file = try std.fmt.allocPrint(alloc, ".qpk-history/{s}/lock", .{slot_id});
+    defer alloc.free(slot_file);
+    try cwd.writeFile(io, .{ .sub_path = slot_lock_path, .data = good });
+    try cwd.writeFile(io, .{ .sub_path = digest_path, .data = good_digest });
+    try cwd.writeFile(io, .{ .sub_path = slot_file, .data = "version: 99\npackages: {}\n" });
+    try fetcher.rollback(alloc, io, .{}, null);
+    const data = try cwd.readFileAlloc(io, ".quickpack/libs/fixture/data", alloc, .limited(64));
+    defer alloc.free(data);
+    try std.testing.expectEqualStrings("v1\n", data);
 }
 
 test "declaration: QPK_RUNTIME_LIB is reserved against recipe env overrides (R4/D5)" {
@@ -10426,6 +10495,7 @@ test {
     std.testing.refAllDecls(patchsrc);
     std.testing.refAllDecls(recipe);
     std.testing.refAllDecls(activation);
+    std.testing.refAllDecls(@import("history.zig"));
     std.testing.refAllDecls(golden_tests);
     std.testing.refAllDecls(store_mod);
     std.testing.refAllDecls(dep_manifest);
@@ -10816,7 +10886,7 @@ test "license-gate (#273): declaredLicense reads root only and fails on unreadab
 }
 
 test "#466 (P13): gc pin marker is <slot>/.pin outside hashed store and survives rollback" {
-    const gc = @import("gc.zig");
+    const gc = @import("history.zig");
     const alloc = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -12851,7 +12921,7 @@ test "quickpack (#1456): optional weights skipped by default, selective install 
         .inputs_digest = inputs,
         .home_env = home_env,
     });
-    _ = try fetcher.purgeWeightHistoryClones(a, "model_w");
+    _ = try @import("history.zig").drop(a, io, "model_w");
     const rec_m = try global_store.tryReclaimSrcIfUnreferenced(a, home_env, &model_w_hex);
     try std.testing.expectEqual(global_store.ReclaimOutcome.reclaimed, rec_m);
     const rec_a = try global_store.tryReclaimSrcIfUnreferenced(a, home_env, &opt_a_hex);
@@ -13740,7 +13810,7 @@ test "quickpack.fetcher: HF resumable downloads (Range resume, mid-pack skip, 41
 test "quickpack.fetcher: transactional qpk install --weight resumes across deleted txn slots and cleans stale/abandoned partials" {
     const a = std.testing.allocator;
     const io = std.testing.io;
-    const gc = @import("gc.zig");
+    const gc = @import("history.zig");
     const home_env_t = @import("home_env.zig");
     const resolution = @import("resolution.zig");
 

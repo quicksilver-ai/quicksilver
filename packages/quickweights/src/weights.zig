@@ -93,8 +93,9 @@ pub fn lastWeightError() []const u8 {
 }
 
 fn setWeightDiag(comptime fmt: []const u8, args: anytype) void {
-    const s = std.fmt.bufPrint(&tl_weight_diag_buf, fmt, args) catch tl_weight_diag_buf[0..];
-    tl_weight_diag_len = s.len;
+    var w = std.Io.Writer.fixed(&tl_weight_diag_buf);
+    w.print(fmt, args) catch {};
+    tl_weight_diag_len = w.end;
 }
 
 fn clearWeightDiag() void {
@@ -1782,4 +1783,45 @@ test "weights: AlignedWeightArena alignment predicate and mock slab rollover" {
         try std.testing.expectEqualSlices(u8, p3, @as([*]const u8, @ptrCast(t3.hostPtr().?))[0..p3.len]);
     }
     try std.testing.expectEqual(@as(usize, 2), Mock.res_evicts);
+}
+
+test "weights (#1860): setWeightDiag truncates overflow cleanly with no NUL or stale tail" {
+    const alloc = std.testing.allocator;
+    // Start with a short message (leaving NUL bytes in the tail of tl_weight_diag_buf).
+    @memset(&tl_weight_diag_buf, 0);
+    setWeightDiag("short", .{});
+    try std.testing.expectEqualStrings("short", lastWeightError());
+
+    // Case 1: string overflow (>256 bytes) — must contain no NUL and be a prefix of the full message.
+    const long_name: [300]u8 = @splat('A');
+    setWeightDiag("prefix:{s}:tail", .{&long_name});
+    const full1 = try std.fmt.allocPrint(alloc, "prefix:{s}:tail", .{&long_name});
+    defer alloc.free(full1);
+    const got1 = lastWeightError();
+    try std.testing.expect(got1.len > 0 and got1.len <= tl_weight_diag_buf.len);
+    try std.testing.expect(std.mem.indexOfScalar(u8, got1, 0) == null);
+    try std.testing.expect(std.mem.startsWith(u8, full1, got1));
+
+    // Case 2: integer format overflowing the remaining tail after a 250-byte prefix with a zeroed
+    // buffer (catches bufPrint returning the full 256-byte slice with trailing NUL bytes).
+    @memset(&tl_weight_diag_buf, 0);
+    setWeightDiag("short", .{});
+    const p250: [250]u8 = @splat('B');
+    setWeightDiag("{s}:{d}", .{ &p250, @as(u64, 123456789012345) });
+    const full2 = try std.fmt.allocPrint(alloc, "{s}:{d}", .{ &p250, @as(u64, 123456789012345) });
+    defer alloc.free(full2);
+    const got2 = lastWeightError();
+    try std.testing.expect(got2.len > 0 and got2.len <= tl_weight_diag_buf.len);
+    try std.testing.expect(std.mem.indexOfScalar(u8, got2, 0) == null);
+    try std.testing.expect(std.mem.startsWith(u8, full2, got2));
+
+    // Case 3: same integer overflow after a prior 256-byte message (catches stale tail bytes).
+    const stale256: [256]u8 = @splat('Z');
+    setWeightDiag("{s}", .{&stale256});
+    setWeightDiag("short", .{});
+    setWeightDiag("{s}:{d}", .{ &p250, @as(u64, 123456789012345) });
+    const got3 = lastWeightError();
+    try std.testing.expect(got3.len > 0 and got3.len <= tl_weight_diag_buf.len);
+    try std.testing.expect(std.mem.indexOfScalar(u8, got3, 'Z') == null);
+    try std.testing.expect(std.mem.startsWith(u8, full2, got3));
 }

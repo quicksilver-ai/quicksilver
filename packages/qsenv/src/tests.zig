@@ -111,26 +111,25 @@ test "qsenv V2: uint and enum parsers refuse whitespace, suffixes, aliases, boun
 test "qsenv V1+V2+V3: initFromLookup treats unset and empty as default and fails closed with variable name" {
     var diag: qsenv.ParseDiagnostic = .{};
 
-    // V3: empty value ("") for EVERY row yields the exact table default across all images.
-    inline for (.{ qsenv.Image.libquicksilver, qsenv.Image.quickdevice, qsenv.Image.qpk }) |img| {
+    // V3: empty value ("") for EVERY readable row owned by each image yields the exact table default,
+    // and rows not owned by that image are marked unowned (#1821).
+    inline for (.{ qsenv.Image.libquicksilver, qsenv.Image.quickdevice, qsenv.Image.qpk, qsenv.Image.qsrv }) |img| {
         const EmptyLookup = struct {
             fn lookup(_: @This(), _: [:0]const u8) ?[]const u8 {
                 return "";
             }
         };
         const cfg = try qsenv.Config.initForImageFromLookup(img, EmptyLookup{}, EmptyLookup.lookup, &diag);
-        try std.testing.expectEqual(qsenv.Config.defaults.get(.math_order), cfg.get(.math_order));
-        try std.testing.expectEqual(qsenv.Config.defaults.get(.warm_pool_mb), cfg.get(.warm_pool_mb));
-        try std.testing.expectEqual(qsenv.Config.defaults.get(.trace_cuda), cfg.get(.trace_cuda));
-        try std.testing.expectEqual(qsenv.Config.defaults.get(.strict_cow), cfg.get(.strict_cow));
-        try std.testing.expectEqual(true, cfg.get(.mlx_enable_tf32));
-        try std.testing.expectEqual(false, cfg.get(.mlx_disable_compile));
-        try std.testing.expect(cfg.get(.backend_path) == null);
-        try std.testing.expectEqualStrings("max:256", cfg.get(.cuda_rms_threads));
-        try std.testing.expectEqualStrings("/usr/bin:/bin", cfg.get(.path));
-        try std.testing.expect(cfg.get(.home) == null);
-        try std.testing.expect(cfg.get(.quickdevice_file) == null);
-        try std.testing.expect(cfg.get(.quickpack_home) == null);
+        inline for (qsenv.TABLE) |row| {
+            if (comptime row.direction.isReadable()) {
+                if (comptime row.images.contains(img)) {
+                    try std.testing.expect(cfg.isOwnedByLoadedImage(row.id));
+                    try std.testing.expectEqualDeep(qsenv.Config.defaults.get(row.id), cfg.get(row.id));
+                } else {
+                    try std.testing.expect(!cfg.isOwnedByLoadedImage(row.id));
+                }
+            }
+        }
     }
 
     // V1: QUICKSILVER_MATH_ORDER=precise fails closed naming QUICKSILVER_MATH_ORDER.
@@ -478,4 +477,22 @@ test "qsenv: QSRV_MEMORY_BUDGET_MB owned by qsrv image parses uint MiB and fails
         ),
     );
     try std.testing.expectEqualStrings("QSRV_MEMORY_BUDGET_MB", diag.var_name);
+}
+
+test "qsenv (#1821): Config tracks loaded_image so unowned rows cannot be silently read" {
+    const EmptyLookup = struct {
+        fn lookup(_: @This(), _: [:0]const u8) ?[]const u8 {
+            return null;
+        }
+    };
+    const qsrv_cfg = try qsenv.Config.initForImageFromLookup(.qsrv, EmptyLookup{}, EmptyLookup.lookup, null);
+    try std.testing.expectEqual(@as(?qsenv.Image, .qsrv), qsrv_cfg.loaded_image);
+    try std.testing.expect(!qsrv_cfg.isOwnedByLoadedImage(.path));
+    try std.testing.expect(qsrv_cfg.isOwnedByLoadedImage(.endpoint));
+    try std.testing.expect(qsrv_cfg.isOwnedByLoadedImage(.qsrv_recipe));
+
+    const qpk_cfg = try qsenv.Config.initForImageFromLookup(.qpk, EmptyLookup{}, EmptyLookup.lookup, null);
+    try std.testing.expectEqual(@as(?qsenv.Image, .qpk), qpk_cfg.loaded_image);
+    try std.testing.expect(qpk_cfg.isOwnedByLoadedImage(.path));
+    try std.testing.expectEqualStrings("/usr/bin:/bin", qpk_cfg.get(.path));
 }

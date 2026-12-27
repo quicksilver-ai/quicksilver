@@ -6,6 +6,8 @@ const lock_reader = @import("lock_reader.zig");
 const manifest = @import("manifest.zig");
 const fetcher = @import("fetcher.zig");
 const patchsrc = @import("patchsrc.zig");
+const adapter = @import("adapter.zig");
+const approval = @import("approval.zig");
 const store = @import("store.zig");
 const global_store = @import("global_store.zig");
 const home_env_mod = @import("home_env.zig");
@@ -147,10 +149,9 @@ fn reportSection(a: Allocator, sec: *const manifest.LockSection, entry: *const m
     std.debug.print("{s} (unreachable from {s})", .{ entry.name, project });
 }
 
-/// Derives whether `e` should be `built: true` via the single `manifest.deriveEntryBuilt`
-/// decider and fails closed with `error.ResolutionDrift` naming `qpk lock` when the locked
-/// entry's `built` flag disagrees (e.g. a stale lockfile written before `deriveEntryBuilt`).
-pub fn checkEntryBuiltMatches(
+/// `approval.inputsDigest` of the build that the manifests ask for now, or null without a build
+/// command. `install` records it and `verify` compares it, both from the installed files.
+fn buildInputs(
     a: Allocator,
     io: std.Io,
     st: *const store.Store,
@@ -159,7 +160,7 @@ pub fn checkEntryBuiltMatches(
     e: *const manifest.LockEntry,
     pkg: *const store.Dir,
     triple: manifest.TargetTriple,
-) !bool {
+) !?[64]u8 {
     var pkg_m_opt = dep_manifest.effectiveManifest(a, io, pkg, e.adapter) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.InvalidTransitiveManifest,
@@ -211,14 +212,73 @@ pub fn checkEntryBuiltMatches(
         }
     }
 
-    const has_eff_build = manifest.resolveBuildCommand(.{
+    const command = manifest.resolveBuildCommand(.{
         .mode = .install,
         .dep = dep_opt,
         .pkg = if (pkg_m_opt) |*pm| pm else null,
         .endpoint = triple.backend,
         .target_os = triple.os,
-    }) != null;
-    const derived_built = manifest.deriveEntryBuilt(sec.buildMode(), has_eff_build, false);
+    }) orelse return null;
+    const dep = dep_opt orelse return approval.inputsDigest(command, @as(?*const adapter.AdapterOverlay, null));
+    switch (dep.effectiveAdapter()) {
+        .none => return approval.inputsDigest(command, @as(?*const adapter.AdapterOverlay, null)),
+        .overlay => |ov| return approval.inputsDigest(command, @as(?*const adapter.AdapterOverlay, ov)),
+        .recipe_path => |path| {
+            var ov = try adapter.AdapterOverlay.loadOverlayFile(a, io, path);
+            defer ov.deinit(a);
+            return approval.inputsDigest(command, @as(?*const adapter.AdapterOverlay, &ov));
+        },
+    }
+}
+
+/// Fills in the build inputs of each new build in `receipt`. `store_root` holds the new files.
+pub fn recordBuildInputs(
+    a: Allocator,
+    io: std.Io,
+    store_root: []const u8,
+    sec: *const manifest.LockSection,
+    m: ?*const manifest.Manifest,
+    triple: manifest.TargetTriple,
+    receipt: *receipt_mod.Receipt,
+) !void {
+    var opened_st = try store.Store.openRoot(a, store_root);
+    defer opened_st.deinit(a);
+    if (opened_st != .ok) return error.IoFailed;
+    for (receipt.entries.items) |*re| {
+        if (re.build_mode == .prebuilt or re.build_inputs_sha256 != null) continue;
+        const e = sec.findEntry(re.name) orelse return error.InvalidReceipt;
+        var opened_pkg = try opened_st.ok.openPackage(e.kind, e.name);
+        defer opened_pkg.deinit(a);
+        if (opened_pkg != .ok) return error.IoFailed;
+        re.build_inputs_sha256 = try buildInputs(a, io, &opened_st.ok, sec, m, e, &opened_pkg.ok, triple);
+    }
+}
+
+/// False if the files of `e` come from another build command than `inputs`.
+pub fn isBuiltFrom(receipt_opt: ?*const receipt_mod.Receipt, e: *const manifest.LockEntry, inputs: ?[64]u8) bool {
+    const want = inputs orelse return true;
+    const rec = receipt_opt orelse return true;
+    const re = rec.find(e.kind, e.name) orelse return true;
+    const have = re.build_inputs_sha256 orelse return true;
+    return std.mem.eql(u8, &have, &want);
+}
+
+/// Derives whether `e` should be `built: true` via the single `manifest.deriveEntryBuilt`
+/// decider and fails closed with `error.ResolutionDrift` naming `qpk lock` when the locked
+/// entry's `built` flag disagrees (e.g. a stale lockfile written before `deriveEntryBuilt`).
+/// Returns the inputs of the build for `isBuiltFrom`, or null if `e` is not a built entry.
+pub fn checkEntryBuiltMatches(
+    a: Allocator,
+    io: std.Io,
+    st: *const store.Store,
+    sec: *const manifest.LockSection,
+    m_opt: ?*const manifest.Manifest,
+    e: *const manifest.LockEntry,
+    pkg: *const store.Dir,
+    triple: manifest.TargetTriple,
+) !?[64]u8 {
+    const inputs = try buildInputs(a, io, st, sec, m_opt, e, pkg, triple);
+    const derived_built = manifest.deriveEntryBuilt(sec.buildMode(), inputs != null, false);
     if (e.built != derived_built) {
         std.debug.print(
             "qpk: lockfile section '{s}' is out of date for '{s}' (built={}, expected built={}); run `qpk lock` to refresh {s}\n",
@@ -226,7 +286,7 @@ pub fn checkEntryBuiltMatches(
         );
         return error.ResolutionDrift;
     }
-    return derived_built;
+    return if (derived_built) inputs else null;
 }
 
 pub const Replay = enum { warm, stage };
@@ -333,38 +393,21 @@ pub fn preflight(
                 return error.IoFailed;
             },
         };
-        const derived_built = try checkEntryBuiltMatches(a, io, st, sec, m, e, pkg, triple);
-        var digest_out = try fetcher.verifyLockedDigest(a, pkg, e, sec.key, if (rec_opt) |*r| r else null, true);
+        const inputs = try checkEntryBuiltMatches(a, io, st, sec, m, e, pkg, triple);
+        var digest_out = try fetcher.verifyLockedDigest(a, pkg, e, sec.key, if (rec_opt) |*r| r else null);
         defer digest_out.deinit(a);
         switch (digest_out) {
-            .match => {},
+            .match => if (!isBuiltFrom(if (rec_opt) |*r| r else null, e, inputs)) {
+                if (first_missing_idx == null) first_missing_idx = entry_idx;
+                replay = .stage;
+                continue;
+            },
+            .not_built => {
+                if (first_missing_idx == null) first_missing_idx = entry_idx;
+                replay = .stage;
+                continue;
+            },
             .mismatch => {
-                const has_receipt = if (rec_opt) |*r| r.find(e.kind, e.name) != null else false;
-                if (derived_built and !has_receipt) {
-                    var prep_out = try fetcher.verifyLockedDigest(a, pkg, e, sec.key, if (rec_opt) |*r| r else null, false);
-                    defer prep_out.deinit(a);
-                    switch (prep_out) {
-                        .match => {
-                            if (first_missing_idx == null) first_missing_idx = entry_idx;
-                            replay = .stage;
-                            continue;
-                        },
-                        .mismatch => {
-                            const diag = try formatHashMismatchDiagAlloc(a, e.name);
-                            defer a.free(diag);
-                            std.debug.print("{s}\n", .{diag});
-                            return error.HashMismatch;
-                        },
-                        .wrong_type => |issue| {
-                            std.debug.print("qpk install: store path for '{s}' {s} ({s})\n", .{ e.name, issue.reason, issue.path });
-                            return error.PathEscape;
-                        },
-                        .unreadable => |issue| {
-                            std.debug.print("qpk install: store path for '{s}' {s} ({s})\n", .{ e.name, issue.reason, issue.path });
-                            return error.IoFailed;
-                        },
-                    }
-                }
                 const diag = try formatHashMismatchDiagAlloc(a, e.name);
                 defer a.free(diag);
                 std.debug.print("{s}\n", .{diag});
@@ -401,7 +444,7 @@ pub fn preflight(
             const e = &sec.entries.items[(start + offset) % n];
             const expected_hex = try manifest.validateLockedPin(e);
             const in_shared = if (gs_opt) |*gs|
-                try gs.hasValidSrc(expected_hex[0..64])
+                try gs.hasValidSrcOffline(expected_hex[0..64], e.name)
             else
                 false;
             if (!in_shared) {
@@ -441,6 +484,7 @@ pub fn preflight(
                     for (child_m.deps.items) |*child_dep| {
                         if (child_dep.optional) continue;
                         if (!child_dep.matchesEndpoint(triple.backend)) continue;
+                        if (fetcher.skipsSourceOnlyChild(e.archive_kind, e.archive_sha256 != null, child_dep)) continue;
                         const base_id = try manifest.baseIdentitySha256(a, child_dep);
                         defer a.free(base_id);
                         var bound = try fetcher.bindEdgeReplay(a, &sec_view, child_dep, base_id, e.name);
@@ -498,7 +542,7 @@ test "error-path: formatHashMismatchDiagAlloc" {
     try std.testing.expect(runs >= 2);
 }
 
-test "error-path: checkEntryBuiltMatches" {
+test "error-path: checkEntryBuiltMatches, recordBuildInputs" {
     const qsgate = @import("qsgate");
     const gpa = std.testing.allocator;
     const io = std.testing.io;
@@ -545,7 +589,19 @@ test "error-path: checkEntryBuiltMatches" {
                 .built = true,
             };
             const got = try checkEntryBuiltMatches(a, io_h, st, &sec, null, &ok_entry, pkg, triple);
-            try std.testing.expect(got);
+            try std.testing.expect(got != null);
+
+            // The receipt of a build with this command fits; one of another command does not.
+            var rec = receipt_mod.Receipt.init(a);
+            defer rec.deinit();
+            try rec.upsert(.lib, "demo", @splat('a'), @splat('b'), @splat('c'));
+            try std.testing.expect(isBuiltFrom(&rec, &ok_entry, got));
+            var entries = [_]manifest.LockEntry{ok_entry};
+            sec.entries = .fromOwnedSlice(&entries);
+            try recordBuildInputs(a, io_h, sroot, &sec, null, triple, &rec);
+            try std.testing.expect(isBuiltFrom(&rec, &ok_entry, got));
+            rec.entries.items[0].build_inputs_sha256 = @splat('d');
+            try std.testing.expect(!isBuiltFrom(&rec, &ok_entry, got));
 
             var stale_entry = ok_entry;
             stale_entry.built = false;

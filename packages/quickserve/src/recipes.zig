@@ -334,7 +334,7 @@ pub fn loadServeRecipeSetWithEmbeddedDetail(
     var failed_path: ?[]u8 = null;
     defer if (failed_path) |fp| allocator.free(fp);
 
-    return qd.loadRecipesLayered(allocator, io, embedded, pkg_slice, proj_slice, "serve", conflict_out, detail_out, &failed_path) catch |err| {
+    var rset = qd.loadRecipesLayered(allocator, io, embedded, pkg_slice, proj_slice, "serve", conflict_out, detail_out, &failed_path) catch |err| {
         if (detail_out) |slot| {
             if (slot.* == null) {
                 slot.* = failed_path;
@@ -343,6 +343,20 @@ pub fn loadServeRecipeSetWithEmbeddedDetail(
         }
         return err;
     };
+    errdefer rset.deinit(allocator);
+
+    if (warn_writer) |w| {
+        if (engine_pkg_dir) |ed| {
+            if (!rset.has_package_recipes) {
+                if (rset.recipes.len == 0) {
+                    w.print("qsrv: engine package '{s}' contains no recipes; using engine defaults\n", .{ed}) catch {};
+                } else {
+                    w.print("qsrv: engine package '{s}' contains no recipes; using project recipes\n", .{ed}) catch {};
+                }
+            }
+        }
+    }
+    return rset;
 }
 
 /// Load embedded builtin package recipes (when non-empty), `<engine_pkg_dir>/recipes/<backend>/`,
@@ -1154,13 +1168,18 @@ pub fn resolveServeConfig(
         var ov = try parseServeBlock(allocator, r.payload_raw, r.path, diag);
         defer ov.deinit(allocator);
 
+        // 0 means "not set" for these three, here and for the flags below.
         if (ov.context) |v| {
-            ctx_val = v;
-            ctx_src = r.name;
+            if (v > 0) {
+                ctx_val = v;
+                ctx_src = r.name;
+            }
         }
         if (ov.max_concurrent) |v| {
-            mc_val = v;
-            mc_src = r.name;
+            if (v > 0) {
+                mc_val = v;
+                mc_src = r.name;
+            }
         }
         if (ov.memory_budget_mb) |v| {
             if (v > 0) {
@@ -1220,12 +1239,16 @@ pub fn resolveServeConfig(
 
     // Apply CLI flags (flags beat env, recipe, and generation_config values).
     if (input.flags.context) |v| {
-        ctx_val = v;
-        ctx_src = "flag";
+        if (v > 0) {
+            ctx_val = v;
+            ctx_src = "flag";
+        }
     }
     if (input.flags.max_concurrent) |v| {
-        mc_val = v;
-        mc_src = "flag";
+        if (v > 0) {
+            mc_val = v;
+            mc_src = "flag";
+        }
     }
     if (input.flags.memory_budget_mb) |v| {
         if (v > 0) {
@@ -1509,7 +1532,11 @@ pub fn formatStartupLine(
 ) !void {
     const chain_names = try allocator.alloc([]const u8, resolved.chain.len);
     defer allocator.free(chain_names);
-    for (resolved.chain, 0..) |c, i| chain_names[i] = c.name;
+    var from_project = false;
+    for (resolved.chain, 0..) |c, i| {
+        chain_names[i] = c.name;
+        if (c.source == .project) from_project = true;
+    }
 
     const var_names = try allocator.alloc([]const u8, resolved.available_variants.len);
     defer allocator.free(var_names);
@@ -1517,7 +1544,7 @@ pub fn formatStartupLine(
 
     const detail_str: []const u8 = if (resolved.chain.len == 0)
         "chain=none"
-    else if (resolved.chain[resolved.chain.len - 1].source == .project)
+    else if (from_project)
         "source=project"
     else
         "source=package";
@@ -2414,8 +2441,14 @@ pub fn resolveProjectBackend(
 
     var res = opts.resolve_device_fn(allocator, io, base_resolve_opts, &prompt_out) catch |err| switch (err) {
         error.BackendChoiceNeeded => blk: {
-            const pk = opts.picker orelse return error.BackendChoiceNeeded;
-            if (!pk.is_tty) return error.BackendChoiceNeeded;
+            const pk = opts.picker orelse {
+                if (prompt_out.message.len > 0) setDiag(opts.diag, "{s}", .{prompt_out.message});
+                return error.BackendChoiceNeeded;
+            };
+            if (!pk.is_tty) {
+                if (prompt_out.message.len > 0) setDiag(opts.diag, "{s}", .{prompt_out.message});
+                return error.BackendChoiceNeeded;
+            }
 
             var arena = std.heap.ArenaAllocator.init(allocator);
             defer arena.deinit();
@@ -2439,7 +2472,10 @@ pub fn resolveProjectBackend(
                     try pairs.append(aa, .{ .device_id = dc.device_id, .backend = b });
                 }
             }
-            if (items.items.len == 0) return error.BackendChoiceNeeded;
+            if (items.items.len == 0) {
+                if (prompt_out.message.len > 0) setDiag(opts.diag, "{s}", .{prompt_out.message});
+                return error.BackendChoiceNeeded;
+            }
 
             const sections = [_]qterm.ChoiceSection{
                 .{ .heading = "Available backends", .items = items.items },
@@ -2459,9 +2495,15 @@ pub fn resolveProjectBackend(
             var retry_opts = base_resolve_opts;
             retry_opts.warn_malformed_choice = false;
             retry_opts.selected_choice = .{ .device_id = chosen.device_id, .backend = chosen.backend };
-            break :blk try opts.resolve_device_fn(allocator, io, retry_opts, &retry_prompt);
+            break :blk opts.resolve_device_fn(allocator, io, retry_opts, &retry_prompt) catch |retry_err| {
+                if (retry_prompt.message.len > 0) setDiag(opts.diag, "{s}", .{retry_prompt.message});
+                return retry_err;
+            };
         },
-        else => return err,
+        else => {
+            if (prompt_out.message.len > 0) setDiag(opts.diag, "{s}", .{prompt_out.message});
+            return err;
+        },
     };
     errdefer res.deinit(allocator);
 

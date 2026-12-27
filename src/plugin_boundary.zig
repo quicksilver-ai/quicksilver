@@ -19,7 +19,7 @@ pub const rtld_noload_mode = pb.rtld_noload_mode;
 
 fn mapError(err: pb.Error) Error {
     return switch (err) {
-        error.PluginLoadFailed => Error.PluginLoadFailed,
+        error.PluginLoadFailed, error.HostOsTooOld => Error.PluginLoadFailed,
         error.PluginAbiMismatch => Error.PluginAbiMismatch,
     };
 }
@@ -28,9 +28,8 @@ pub fn selfImage() SelfImages {
     return pb.selfImage();
 }
 
-pub fn open(path_z: [:0]const u8) Error!Image {
-    return pb.open(path_z) catch |err| return mapError(err);
-}
+pub const open = pb.open;
+pub const lastOpenError = pb.lastOpenError;
 
 pub fn lookupSymbol(image: Image, sym_z: [:0]const u8) ?*anyopaque {
     return pb.lookupSymbol(image, sym_z);

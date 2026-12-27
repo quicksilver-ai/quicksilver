@@ -195,7 +195,7 @@ typedef struct QsOpen {
     QsStr config_json;
     uint32_t context;
     uint32_t max_concurrent;
-    uint64_t memory_budget;
+    uint64_t memory_budget; /* bytes; 0 = no budget. An engine that needs more must refuse to open. */
     QsStr settings_json;
     QsStr options_json;
     const QsHost* host;
@@ -362,9 +362,9 @@ typedef struct QsStatus {
 
 typedef struct QsMemory {
     uint32_t size;
-    uint64_t active;
-    uint64_t cache;
-    uint64_t peak;
+    uint64_t active; /* bytes reserved until close */
+    uint64_t cache;  /* bytes that trim can free, while they are allocated */
+    uint64_t peak;   /* the most the model reserves; active + cache is below it after a trim */
 } QsMemory;
 
 typedef struct QsBill {
@@ -383,7 +383,10 @@ typedef struct QsEngine {
     /* required lifecycle
        A process runs one model at a time (#1627). While a model is open, `open` returns NULL with a refusal in `out` and
        changes nothing; after `close` returns, the next one can open. A drafter that `open` loads is part of the model.
-       An engine library sees only its own models, so a program must not open models in two of them at once. */
+       An engine library sees only its own models, so a program must not open models in two of them at once.
+       `close` can be called from any thread, more than once and at the same time as other calls. Every `close` returns
+       after the engine has closed. Inside a callback of the engine it returns at once: the engine refuses new work from
+       then on and closes after the callback has returned. To wait for the end, call `close` again outside a callback. */
     bool (*probe)(QsStr model_dir, QsStr config_json, QsVerdict* out);
     QsVerdict (*load_bytes)(const QsOpen* o, uint64_t* bytes);
     void* (*open)(const QsOpen* o, QsInfo* info, QsVerdict* out);

@@ -417,9 +417,9 @@ pub fn qsaTopkRef(
                         const x_ixj = val_arr[ixj];
                         const asc_half = (col & k) == 0;
                         const do_swap = if (asc_half)
-                            (d_col >= ncols) or (d_ixj < ncols and x_col < x_ixj)
+                            (d_col >= ncols) or (d_ixj < ncols and (x_col < x_ixj or (x_col == x_ixj and d_col > d_ixj)))
                         else
-                            (d_ixj >= ncols) or (d_col < ncols and x_col > x_ixj);
+                            (d_ixj >= ncols) or (d_col < ncols and (x_col > x_ixj or (x_col == x_ixj and d_col < d_ixj)));
                         if (do_swap) {
                             idx_arr[col] = d_ixj;
                             idx_arr[ixj] = d_col;
@@ -1250,6 +1250,33 @@ test "quickgroup-rdna-attn: qsaTopkRef mode 0 (dense), mode 1 (bitonic), mode 2 
         try std.testing.expectEqual(@as(u32, 512), sel[0]);
         try std.testing.expectEqual(@as(u32, 1), sel[2]);
         for (0..512) |i| try std.testing.expectEqual(@as(u32, @intCast(i)), sel[4 + i]);
+
+        // Mode 1 mixed higher + tied-at-cutoff scores (nv = 513, 600, 1024):
+        // Higher scores interleaved with exact 0.0 / 1.5 ties force bitonic swaps across
+        // tied columns; lowest index MUST win ties (matching mode 2 radix and Metal O9).
+        var m1_prng = std.Random.DefaultPrng.init(0x5153_4154_4F50_4B31);
+        const m1_rng = m1_prng.random();
+        for ([_]struct { nv: u32, ncols: u32 }{
+            .{ .nv = 513, .ncols = 513 },
+            .{ .nv = 513, .ncols = 768 },
+            .{ .nv = 600, .ncols = 600 },
+            .{ .nv = 1024, .ncols = 1024 },
+        }) |tc| {
+            const st = ((tc.ncols + 63) / 64) * 64;
+            const s_mix = try a.alloc(f32, st);
+            defer a.free(s_mix);
+            @memset(s_mix, -10.0);
+            for (0..tc.nv) |c| {
+                const u = m1_rng.float(f32);
+                s_mix[c] = if (u < 0.35) 0.0 else if (u < 0.55) 1.5 else m1_rng.float(f32) * 10.0;
+            }
+            try qsaTopkRef(s_mix, sel[0..ROW_SEL_STRIDE_U32], tc.nv * 4 - 1, 1, st, tc.ncols);
+            var m1_tie_oracle: [TOPK]u32 = undefined;
+            const m1_tie_ref = try mode2SortOracle(a, s_mix[0..tc.nv], tc.nv, &m1_tie_oracle);
+            try std.testing.expectEqual(m1_tie_ref.n_live, sel[0]);
+            try std.testing.expectEqual(@as(u32, 1), sel[2]);
+            try std.testing.expectEqualSlices(u32, &m1_tie_oracle, sel[4 .. 4 + TOPK]);
+        }
     }
 
     // 3. Mode 2 (radix, nv > 512 && ncols > 1024):

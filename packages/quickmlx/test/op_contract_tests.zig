@@ -6,6 +6,7 @@ const std = @import("std");
 const qs = @import("quicksilver");
 const quickmlx = @import("quickmlx");
 const op_contract = @import("op_contract");
+const llm = @import("quickgroup_llm_host").llm;
 
 const Error = qs.Error;
 const DType = qs.DType;
@@ -55,14 +56,14 @@ test "op_contract T1R: custom_kernel enforces family kernel_id and refuses non-f
         const res_bf = makeBufTensor(0x20000, 0, &.{ 2, 8 }, .bfloat16);
         const xo_bf = makeBufTensor(0x30000, 0, &.{ 2, 8 }, .bfloat16);
         const no_bf = makeBufTensor(0x40000, 0, &.{ 2, 8 }, .bfloat16);
-        const rms_facts: op_contract.Facts(qs.ext.llm.RmsNormResidualArg) = .init(.{
+        const rms_facts: op_contract.Facts(llm.RmsNormResidualArg) = .init(.{
             .x = x_bf.facts(),
             .residual = res_bf.facts(),
             .weight = null,
             .x_out = xo_bf.facts(),
             .normed = no_bf.facts(),
         });
-        const v_rms = try op_contract.validate(&qs.ext.llm.rms_norm_residual_contract, .metal, &rms_facts, {});
+        const v_rms = try op_contract.validate(&llm.rms_norm_residual_contract, .metal, &rms_facts, {});
         CountingMock.resetCounts();
         try std.testing.expectError(Error.UnvalidatedDispatch, enc.bindPipeline(v_rms.ticket(), pso_ck));
         try std.testing.expectEqual(@as(usize, 0), CountingMock.set_kernel_calls);
@@ -209,7 +210,7 @@ test "op_contract T1R: custom_kernel enforces family kernel_id and refuses non-f
 }
 
 test "op_contract: #1358 #1374 1-to-1 MLX v0.33.0 use_split, has_fused_kernel, use_fallback, and single-owner plan" {
-    const stock = qs.mlx_sdpa_stock;
+    const stock = @import("quickgroup_ops_host").mlx_sdpa_stock;
     const makeInfo = struct {
         fn build(backend: qs.backend.BackendKind, name_str: []const u8, arch_str: []const u8, nax: bool, cores: u32) qs.device.DeviceInfo {
             var info: qs.device.DeviceInfo = .{

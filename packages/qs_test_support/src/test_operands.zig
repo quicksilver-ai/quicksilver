@@ -2081,7 +2081,7 @@ test "qs_test_operands: padded layout, contract caps, finite sentinels, and non-
 
     // Contracted strided layout (copy_strided_contract .generic_nd -> .strided).
     const strided_in = try case.input("upd", .uint16, &.{ d.B, d.H, d.S }, .{
-        .layout = LayoutSpec.fromContract(qs.ops.copy_strided_contract, .src, .generic_nd),
+        .layout = LayoutSpec.fromContract(@import("quickgroup_ops_host").ops.copy_strided_contract, .src, .generic_nd),
     });
     try std.testing.expectEqual(op_contract.Layout.strided, try op_contract.layoutOf(strided_in.layout.argFacts(.uint16)));
     try std.testing.expect(strided_in.tensor.strides[2] > 1);
@@ -2093,7 +2093,7 @@ test "qs_test_operands: padded layout, contract caps, finite sentinels, and non-
         std.debug.assert(!@hasDecl(LayoutSpec, "contract"));
     }
     const packed_in = try case.input("gemm_x", .bfloat16, &.{ d.B, d.D }, .{
-        .layout = LayoutSpec.fromContract(qs.ops.bf16_gemm_nn_contract, .x, .fast_n1),
+        .layout = LayoutSpec.fromContract(@import("quickgroup_ops_host").ops.bf16_gemm_nn_contract, .x, .fast_n1),
     });
     try std.testing.expectEqual(op_contract.Layout.row_contiguous, try op_contract.layoutOf(packed_in.layout.argFacts(.bfloat16)));
     try std.testing.expect(packed_in.layout.byte_offset >= 16);

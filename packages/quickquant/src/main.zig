@@ -30,6 +30,19 @@ const USAGE =
     \\
 ;
 
+fn writeConvertOutput(gpa: std.mem.Allocator, out_path: []const u8, bytes: []const u8) void {
+    var renamed = false;
+    fsopen.replaceFileTracked(gpa, fsopen.CWD, out_path, bytes, .{
+        .source = .output,
+        .max_bytes = 0,
+    }, &renamed) catch |err| {
+        var msg_buf: [512]u8 = undefined;
+        const msg = qq.converter.formatWriteError(&msg_buf, out_path, renamed, err);
+        std.debug.print("{s}\n", .{msg});
+        std.process.exit(1);
+    };
+}
+
 pub fn main(init: std.process.Init) !void {
     const gpa = init.gpa;
     const io = init.io;
@@ -85,12 +98,19 @@ pub fn main(init: std.process.Init) !void {
         const path = args[2];
         const gib: f64 = 1024.0 * 1024.0 * 1024.0;
         if (std.mem.endsWith(u8, path, ".gguf")) {
-            var gf = try qq.GgufFile.open(gpa, path);
+            // Only an unknown tensor type may skip the tensor table. A file that is cut off stays an error (#1879).
+            var gf = (qq.GgufFile.open(gpa, path) catch |err| switch (err) {
+                error.InvalidTensorType => qq.GgufFile.openMetadata(gpa, path, .{}),
+                else => err,
+            }) catch |err| {
+                std.debug.print("qquant inspect: failed to open '{s}': {s}\n", .{ path, @errorName(err) });
+                std.process.exit(1);
+            };
             defer gf.deinit();
             std.debug.print("GGUF File: {s}\n", .{path});
             std.debug.print("  Version:         v{d}\n", .{gf.version});
             std.debug.print("  Metadata KVs:    {d}\n", .{gf.metadataCount()});
-            std.debug.print("  Tensors:         {d}\n", .{gf.tensorCount()});
+            std.debug.print("  Tensors:         {d}\n", .{gf.headerTensorCount()});
             if (gf.getMetadataString("general.name")) |gn| {
                 std.debug.print("  Model Name:      {s}\n", .{gn});
             }
@@ -201,18 +221,37 @@ pub fn main(init: std.process.Init) !void {
                 std.process.exit(1);
             }
         }
+        if (fmt_opt != null and plan_opt != null) {
+            std.debug.print("qquant convert: --format and --plan cannot be combined (a plan chooses the format of each tensor)\n", .{});
+            std.process.exit(1);
+        }
         qq.converter.validateConvertOptions(out_path, plan_opt) catch {
             std.debug.print("qquant convert: --plan is not supported for .gguf output (use --format <gguf_fmt> or write .safetensors)\n", .{});
             std.process.exit(1);
         };
+        if (qq.converter.unsupportedConvertFormat(plan_opt, fmt_opt)) |fmt| {
+            std.debug.print("qquant convert: {s} is not supported by the converter yet", .{fmt.name()});
+            if (plan_opt) |p| std.debug.print(" (plan '{s}' uses it)", .{p.name});
+            std.debug.print("\n", .{});
+            std.process.exit(1);
+        }
         var st = try quickweights.SafetensorsFile.openHostReadOnly(gpa, in_path);
         defer st.deinit();
 
+        if (comptime @hasDecl(std.posix, "sigaction") and @hasField(std.posix.SIG, "XFSZ")) {
+            const ign_act: std.posix.Sigaction = .{
+                .handler = .{ .handler = std.posix.SIG.IGN },
+                .mask = std.posix.sigemptyset(),
+                .flags = 0,
+            };
+            std.posix.sigaction(.XFSZ, &ign_act, null);
+        }
+
         if (qq.converter.isGgufOutputPath(out_path)) {
             const target_fmt = fmt_opt orelse .gguf_q4_k;
-            const res = try qq.converter.convertSafetensorsToGgufBytes(gpa, &st, target_fmt, in_path);
+            const res = try qq.converter.convertSafetensorsToGgufBytes(gpa, &st, target_fmt, qq.converter.modelNameFromPath(in_path));
             defer gpa.free(res.bytes);
-            try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = out_path, .data = res.bytes });
+            writeConvertOutput(gpa, out_path, res.bytes);
             std.debug.print("qquant convert (GGUF {s}): {d} quantized, {d} copied, {d} -> {d} bytes, avg SNR={d:.2} dB\n", .{
                 target_fmt.name(),
                 res.report.tensors_converted,
@@ -224,7 +263,7 @@ pub fn main(init: std.process.Init) !void {
         } else {
             const res = try qq.converter.convertSafetensorsBytes(gpa, &st, plan_opt, fmt_opt);
             defer gpa.free(res.bytes);
-            try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = out_path, .data = res.bytes });
+            writeConvertOutput(gpa, out_path, res.bytes);
             std.debug.print("qquant convert (Safetensors): {d} quantized, {d} copied, {d} -> {d} bytes, avg SNR={d:.2} dB\n", .{
                 res.report.tensors_converted,
                 res.report.tensors_copied,

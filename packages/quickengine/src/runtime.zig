@@ -15,6 +15,8 @@ const std = @import("std");
 const qsyaml = @import("qsyaml");
 const pb = @import("plugin_boundary");
 const lifecycle = @import("qslifecycle");
+const quickplan = @import("quickplan");
+const quickcache = @import("quickcache");
 const abi = @import("engine_abi.zig");
 const mv = @import("model_vtable.zig");
 const sampler = @import("sampler.zig");
@@ -29,7 +31,6 @@ var g_model_slot: ModelSlot = .{};
 pub const io = std.Io.Threaded.global_single_threaded.io();
 pub const max_draft_cap: usize = 64;
 pub const max_tool_gate_opener: usize = 256;
-pub const default_context_window: u32 = 8192;
 
 pub fn nowNs() u64 {
     return @intCast(std.Io.Clock.awake.now(io).nanoseconds);
@@ -496,15 +497,27 @@ const RequestInbox = struct {
     }
 
     fn cancel(self: *RequestInbox, id: u64) void {
-        self.mu.lockUncancelable(io);
-        defer self.mu.unlock(io);
-        for (self.reqs.items) |r| {
-            if (r.id == id) {
-                r.cancelled.store(true, .release);
-                break;
+        var removed: ?*Req = null;
+        {
+            self.mu.lockUncancelable(io);
+            defer self.mu.unlock(io);
+            for (self.reqs.items, 0..) |r, idx| {
+                if (r.id == id) {
+                    if (r.state == .waiting) {
+                        removed = self.reqs.orderedRemove(idx);
+                        self.publishStatusLocked();
+                    } else {
+                        r.cancelled.store(true, .release);
+                        self.cond.broadcast(io);
+                    }
+                    break;
+                }
             }
         }
-        self.cond.broadcast(io);
+        if (removed) |r| {
+            r.emitFinished(.cancelled, abi.Verdict.ok);
+            self.freeReq(r);
+        }
     }
 
     fn markClosing(self: *RequestInbox) void {
@@ -619,14 +632,12 @@ pub const EngineRuntime = struct {
     host: abi.Host,
     caps: abi.Caps = .{},
     vocab_size: u32 = 0,
-    context_window: u32 = default_context_window,
+    context_window: u32 = quickplan.DEFAULT_CONTEXT,
     max_concurrent: u32 = 1,
     prefill_chunk_size: u32 = 1,
     max_draft_tokens: u32 = 0,
     embedding_dims: u32 = 0,
     memory_budget: u64 = 0,
-    /// Post-weight remaining KV/transient memory budget (`memory_budget -| post_open_active`, `#1028`).
-    kv_memory_budget_bytes: u64 = 0,
     /// Optional diagnostic KLD prompt-logits dump path (`null` = off, zero cost).
     prompt_logits_dump_path: ?[]u8 = null,
     /// Set if a rollback truncate fails so subsequent dump requests refuse rather than write to an untrusted file.
@@ -645,6 +656,10 @@ pub const EngineRuntime = struct {
     memory_snap: AtomicTriple = .{},
     worker_tid: std.Thread.Id = undefined,
     worker: std.Thread = undefined,
+    /// Set by a close inside a callback on the worker, which then finishes the close itself.
+    worker_finishes_close: bool = false,
+    /// The handle in `EngineHandles`; null for an engine that a Zig program opened directly.
+    handle: ?lifecycle.Handle = null,
 
     const ParsedOpenOptions = struct {
         prompt_logits_dump: ?[]u8 = null,
@@ -764,14 +779,16 @@ pub const EngineRuntime = struct {
 
         // Preflight check BEFORE spawning worker or calling `vtable.open` (#1028): refuse models
         // whose declared `load_bytes` exceeds `o.memory_budget` without loading weights.
-        if (o.memory_budget > 0) {
+        const budget = quickplan.budgetFromOpen(o.memory_budget);
+        if (budget != null) {
             var est_bytes: u64 = 0;
             const lbv = abi.Verdict.accept(vtable.load_bytes.?(o, &est_bytes));
-            if (lbv.isOk() and est_bytes > o.memory_budget) {
+            var msg: quickplan.MessageBuffer = undefined;
+            if (lbv.isOk()) if (quickplan.overBudget(.before_open, est_bytes, budget, &msg)) |why| {
                 if (dump_path_opt) |p| gpa.free(p);
-                out_verdict.* = abi.Verdict.refuse(.failed, "model load_bytes exceeds memory_budget");
+                out_verdict.* = abi.Verdict.named(.failed, why);
                 return null;
-            }
+            };
         }
 
         const rt = gpa.create(EngineRuntime) catch {
@@ -834,7 +851,18 @@ pub const EngineRuntime = struct {
         return rt;
     }
 
+    fn onWorker(self: *const EngineRuntime) bool {
+        return std.Thread.getCurrentId() == self.worker_tid;
+    }
+
     fn workerEntry(self: *EngineRuntime, handshake: *OpenHandshake) void {
+        self.workerRun(handshake);
+        if (!self.worker_finishes_close) return;
+        self.worker.detach();
+        if (self.handle != null) EngineHandles.finishClose(self) else self.finishClose();
+    }
+
+    fn workerRun(self: *EngineRuntime, handshake: *OpenHandshake) void {
         self.worker_tid = std.Thread.getCurrentId();
         const o = handshake.open_args;
 
@@ -864,26 +892,21 @@ pub const EngineRuntime = struct {
             return;
         }
 
-        // Enforce Open.memory_budget against post-load active bytes and record remaining
-        // post-weight KV/transient budget (#1028).
-        var kv_budget_bytes: u64 = 0;
-        if (o.memory_budget > 0) {
+        // Enforce Open.memory_budget against what the model reserved, its cache included (#1028, #1869).
+        const budget = quickplan.budgetFromOpen(o.memory_budget);
+        if (budget != null) {
             var post_open_mem: abi.Memory = .{};
             self.vtable.memory_stats.?(model_handle, &post_open_mem);
-            if (post_open_mem.active > o.memory_budget) {
+            var msg: quickplan.MessageBuffer = undefined;
+            if (quickplan.overBudget(.after_open, post_open_mem.active +| post_open_mem.cache, budget, &msg)) |why| {
                 self.vtable.close.?(model_handle);
-                self.finishOpenHandshake(handshake, false, abi.Verdict.refuse(.failed, "model active memory exceeds memory_budget"));
+                self.finishOpenHandshake(handshake, false, abi.Verdict.named(.failed, why));
                 return;
             }
-            kv_budget_bytes = o.memory_budget -| post_open_mem.active;
         }
 
-        const ctx_win: u32 = if (m_info.context_window > 0)
-            m_info.context_window
-        else if (o.context > 0)
-            o.context
-        else
-            default_context_window;
+        // The open model knows its context length. Work it out only for a model that reports none.
+        const ctx_win: u32 = if (m_info.context_window > 0) m_info.context_window else quickplan.contextLength(o.context, 0);
 
         const model_conc: u32 = @max(m_info.max_concurrent, 1);
         const requested_conc: u32 = if (o.max_concurrent > 0) @min(o.max_concurrent, model_conc) else model_conc;
@@ -933,7 +956,6 @@ pub const EngineRuntime = struct {
         self.max_draft_tokens = draft_cap;
         self.embedding_dims = m_info.embedding_dims;
         self.memory_budget = o.memory_budget;
-        self.kv_memory_budget_bytes = kv_budget_bytes;
         self.eos_owned = eos_owned;
         self.inbox.max_waiting = @max(eff_conc * 4, 16);
 
@@ -991,16 +1013,23 @@ pub const EngineRuntime = struct {
         self.memory_snap.publish(mem.active, mem.cache, mem.peak);
     }
 
+    /// Call it once, after all other calls on this engine have returned: it frees the engine. Inside a callback on the
+    /// engine's own thread it returns at once, and the engine closes after the callback. Do not call it inside the
+    /// callback of a `cancel`. The engine table (`builtin_engine`) has none of these limits.
     pub fn close(self: *EngineRuntime) void {
         if (!self.gate.beginClose()) return;
+        self.inbox.markClosing();
+        if (self.onWorker()) {
+            self.worker_finishes_close = true;
+            return;
+        }
+        self.worker.join();
         self.finishClose();
     }
 
     fn finishClose(self: *EngineRuntime) void {
-        self.inbox.markClosing();
-        self.worker.join();
-        self.gate.waitDrained(io);
         self.destroyOwned();
+        g_model_slot.release();
     }
 
     fn destroyOwned(self: *EngineRuntime) void {
@@ -1008,7 +1037,6 @@ pub const EngineRuntime = struct {
         if (self.eos_owned.len > 0) self.gpa.free(self.eos_owned);
         if (self.prompt_logits_dump_path) |p| self.gpa.free(p);
         self.gpa.destroy(self);
-        g_model_slot.release();
     }
 
     pub fn submit(self: *EngineRuntime, id: u64, r: *const abi.Request, sink: abi.Sink) abi.Verdict {
@@ -1024,7 +1052,7 @@ pub const EngineRuntime = struct {
     }
 
     /// Lock-free atomic snapshot of the last worker-published memory counters.
-    /// Safe from any thread without touching the model or GPU; while the engine is idle,
+    /// Safe from any thread until `close`, without touching the model or GPU; while the engine is idle,
     /// reflects the last snapshot published by the worker (`open`, admission, step, finish, `trim`).
     pub fn memory(self: *const EngineRuntime, out: *abi.Memory) void {
         const snap = self.memory_snap.read();
@@ -1047,7 +1075,7 @@ pub const EngineRuntime = struct {
     ///   eviction) and returns `0` immediately.
     pub fn trim(self: *EngineRuntime, want_bytes: u64) u64 {
         if (self.vtable.trim == null or want_bytes == 0) return 0;
-        if (std.Thread.getCurrentId() == self.worker_tid) {
+        if (self.onWorker()) {
             self.inbox.mu.lockUncancelable(io);
             if (!self.inbox.closing) {
                 self.inbox.deferred_trim_bytes +|= want_bytes;
@@ -1068,7 +1096,7 @@ pub const EngineRuntime = struct {
         return req.freed_bytes;
     }
 
-    /// Safe from any thread while the engine is open: model hooks copy out into host buffers
+    /// Safe from any thread, but it must return before `close` is called: model hooks copy out into host buffers
     /// and return the required length (when `ret > cap`, output was truncated and only `cap`
     /// elements were written; callers MUST check `ret <= cap` before slicing `out_buf`).
     pub fn reportJson(self: *EngineRuntime, what: abi.Report, out_buf: ?[*]u8, cap: usize) usize {
@@ -1080,14 +1108,14 @@ pub const EngineRuntime = struct {
         return 0;
     }
 
-    /// Safe from any thread while the engine is open: tokenizer hooks copy out into host buffers
+    /// Safe from any thread, but it must return before `close` is called: tokenizer hooks copy out into host buffers
     /// and return the required token count (`ret > cap` indicates truncation).
     pub fn tokenize(self: *EngineRuntime, text: abi.Str, specials: bool, out: [*]u32, cap: usize) usize {
         if (self.vtable.tokenize) |f| return f(self.model_handle, text, specials, out, cap);
         return 0;
     }
 
-    /// Safe from any thread while the engine is open: copies token bytes into host buffer
+    /// Safe from any thread, but it must return before `close` is called: copies token bytes into host buffer
     /// and returns the required byte length (`ret > cap` indicates truncation).
     pub fn tokenBytes(self: *EngineRuntime, token: u32, out_buf: ?[*]u8, cap: usize) usize {
         if (self.vtable.token_bytes) |f| {
@@ -1098,7 +1126,7 @@ pub const EngineRuntime = struct {
         return 0;
     }
 
-    /// Safe from any thread while the engine is open: copies chat template into host buffer
+    /// Safe from any thread, but it must return before `close` is called: copies chat template into host buffer
     /// and returns the required byte length (`ret > cap` indicates truncation).
     pub fn chatTemplate(self: *EngineRuntime, out_buf: ?[*]u8, cap: usize) usize {
         if (self.vtable.chat_template) |f| {
@@ -1364,9 +1392,9 @@ pub const EngineRuntime = struct {
 
         const prompt_len: u32 = @intCast(req.prompt.len);
         var eff_cached = @min(cached, prompt_len);
-        // Ensure at least the last prompt token is evaluated so prefill produces next-token logits.
-        if (eff_cached == prompt_len and prompt_len > 0) {
-            eff_cached = prompt_len - 1;
+        const max_restore = quickcache.maxRestoreTokens(prompt_len);
+        if (eff_cached > max_restore) {
+            eff_cached = max_restore;
             const rw_v = abi.Verdict.accept(self.vtable.rewind_slot.?(self.model_handle, slot, eff_cached));
             if (!rw_v.isOk()) {
                 self.vtable.free_slot.?(self.model_handle, slot, 0, req.cache.key);
@@ -1887,9 +1915,19 @@ pub const EngineRuntime = struct {
 const EngineHandles = struct {
     var table: lifecycle.SlotTable(*EngineRuntime) = .{};
 
+    /// The engine that is closing now. A process runs one model at a time, so there is at most one.
+    var close_mu: std.Io.Mutex = .init;
+    var close_cond: std.Io.Condition = .init;
+    var closing: ?lifecycle.Handle = null;
+
+    /// `cancel` calls of this thread that are running, and the engine that a callback in one of them closed.
+    threadlocal var cancel_depth: u32 = 0;
+    threadlocal var closed_in_cancel: ?*EngineRuntime = null;
+
     fn register(rt: *EngineRuntime) error{OutOfMemory}!*anyopaque {
         const h = try table.acquire(std.heap.smp_allocator, rt);
         std.debug.assert(h.toU64() != 0);
+        rt.handle = h;
         return @ptrFromInt(h.toU64());
     }
 
@@ -1910,26 +1948,73 @@ const EngineHandles = struct {
         rt.gate.release(io);
     }
 
-    fn beginCloseCb(slot_rt: **EngineRuntime, _: void) ?*EngineRuntime {
+    const Closer = struct { rt: *EngineRuntime, first: bool, on_worker: bool };
+
+    fn beginCloseCb(slot_rt: **EngineRuntime, h: lifecycle.Handle) Closer {
         const rt = slot_rt.*;
-        if (std.Thread.getCurrentId() == rt.worker_tid) {
-            std.debug.assert(false);
-            return null;
+        const first = rt.gate.beginClose();
+        if (first) {
+            close_mu.lockUncancelable(io);
+            closing = h;
+            close_mu.unlock(io);
         }
-        return if (rt.gate.beginClose()) rt else null;
+        return .{ .rt = rt, .first = first, .on_worker = rt.onWorker() };
     }
 
+    /// The first close refuses new work at once. The rest waits for the worker and for all running calls, so inside a
+    /// callback it must wait until the callback has returned: `cancel` or the worker then does it.
+    /// Every other close waits until the first one has finished, but not inside a callback.
     fn closeHandle(e: *anyopaque) void {
         const h = decode(e);
-        const rt = (table.withLocked(h, {}, beginCloseCb) orelse return) orelse return;
-        // Sole closer: cancel pending work & wake any blocked `trim()` readers, wait for the
-        // worker (which drains all active readers before calling `vtable.close`), retire the
-        // handle generation so stale handles never alias a future engine, then destroy `rt`.
-        rt.inbox.markClosing();
-        rt.worker.join();
+        const found: ?Closer = table.withLocked(h, h, beginCloseCb);
+        if (found) |c| {
+            if (c.first) {
+                c.rt.inbox.markClosing();
+                if (c.on_worker) {
+                    c.rt.worker_finishes_close = true;
+                } else if (cancel_depth > 0) {
+                    closed_in_cancel = c.rt;
+                } else {
+                    c.rt.worker.join();
+                    finishClose(c.rt);
+                }
+                return;
+            }
+            if (c.on_worker) return;
+        }
+        if (cancel_depth > 0) return;
+        close_mu.lockUncancelable(io);
+        defer close_mu.unlock(io);
+        while (closing) |now| {
+            if (!lifecycle.Handle.eql(now, h)) return;
+            close_cond.waitUncancelable(io, &close_mu);
+        }
+    }
+
+    /// The worker has ended or is the caller. Retires the handle generation before `rt` is freed, so that a stale handle
+    /// never finds it, and frees the model slot last.
+    fn finishClose(rt: *EngineRuntime) void {
         rt.gate.waitDrained(io);
-        _ = table.retire(h);
+        _ = table.retire(rt.handle.?);
         rt.destroyOwned();
+        close_mu.lockUncancelable(io);
+        defer close_mu.unlock(io);
+        g_model_slot.release();
+        closing = null;
+        close_cond.broadcast(io);
+    }
+
+    fn cancel(e: *anyopaque, id: u64) void {
+        const rt = acquireLive(e) orelse return;
+        cancel_depth += 1;
+        rt.cancel(id);
+        cancel_depth -= 1;
+        releaseLive(rt);
+        if (cancel_depth > 0) return;
+        const closed = closed_in_cancel orelse return;
+        closed_in_cancel = null;
+        closed.worker.join();
+        finishClose(closed);
     }
 };
 
@@ -1950,11 +2035,12 @@ fn cContextFor(o: *const abi.Open, out: *u32) callconv(.c) abi.Verdict {
     if (!json_v.isOk()) return json_v;
     var v: abi.Verdict = .{};
     const vt = mv.global_registry.findForProbe(o.model_dir, o.config_json, &v) orelse {
-        out.* = if (o.context > 0) o.context else default_context_window;
+        out.* = quickplan.contextLength(o.context, 0);
         return abi.Verdict.ok;
     };
     if (vt.context_for) |cf| return abi.Verdict.accept(cf(o, out));
-    out.* = if (o.context > 0) o.context else default_context_window;
+    // This model names no maximum before it is open.
+    out.* = quickplan.contextLength(o.context, 0);
     return abi.Verdict.ok;
 }
 
@@ -1979,9 +2065,7 @@ fn cSubmit(e: *anyopaque, id: u64, r: *const abi.Request, sink: abi.Sink) callco
 }
 
 fn cCancel(e: *anyopaque, id: u64) callconv(.c) void {
-    const rt = EngineHandles.acquireLive(e) orelse return;
-    defer EngineHandles.releaseLive(rt);
-    rt.cancel(id);
+    EngineHandles.cancel(e, id);
 }
 
 fn cStatus(e: *anyopaque, out: *abi.Status) callconv(.c) void {

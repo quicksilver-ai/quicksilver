@@ -14,6 +14,7 @@
 //!   `{"type":"text","text":"..."}` parts (any other part -> `UnsupportedContentPart`).
 //! - `tool_calls`: parses JSON-string `arguments` into key-order-preserving JSON objects.
 //! - Strips non-template OpenAI fields (`model`, `temperature`, `max_tokens`, `stream`, ...).
+//! - Keeps the role `developer`, as transformers does. A server that wants another role changes the request (`canonicalRole`).
 
 const std = @import("std");
 const qsyaml = @import("qsyaml");
@@ -41,6 +42,27 @@ pub const MAX_TOOL_ARGS_NESTING_DEPTH: usize = MAX_JSON_NESTING_DEPTH - 8;
 
 /// Re-export of the single-owner JSON nesting depth guard in `qsyaml.json` (`JSON-1`).
 pub const checkJsonNestingDepth = qsyaml.json.checkNestingDepth;
+
+/// OpenAI's other name for the role `system` is `developer`. Every other role is itself.
+pub fn canonicalRole(role: []const u8) []const u8 {
+    return if (std.mem.eql(u8, role, "developer")) "system" else role;
+}
+
+/// Checks the type of `chat_template_kwargs` and refuses `tools` in it: tool calls are parsed only for the
+/// top-level `tools` (#1880).
+pub fn validateTemplateKwargs(val: std.json.Value) error{InvalidArg}!void {
+    switch (val) {
+        .null => {},
+        .object => |obj| if ((obj.get("tools") orelse std.json.Value.null) != .null) {
+            diag.set("'tools' is not allowed in 'chat_template_kwargs'; use the top-level field 'tools'");
+            return error.InvalidArg;
+        },
+        else => {
+            diag.set("'chat_template_kwargs' must be an object");
+            return error.InvalidArg;
+        },
+    }
+}
 
 fn normalizeArguments(aa: Allocator, v: std.json.Value) NormalizeError!std.json.Value {
     return switch (v) {
@@ -393,7 +415,7 @@ pub fn normalizeChatRequestAlloc(allocator: Allocator, raw_json: []const u8) Nor
         const first_is_system = norm_msgs.items.len > 0 and
             norm_msgs.items[0] == .object and
             if (norm_msgs.items[0].object.get("role")) |rv|
-                (rv == .string and std.mem.eql(u8, rv.string, "system"))
+                (rv == .string and std.mem.eql(u8, canonicalRole(rv.string), "system"))
             else
                 false;
         if (first_is_system) {
@@ -436,24 +458,18 @@ pub fn normalizeChatRequestAlloc(allocator: Allocator, raw_json: []const u8) Nor
     }
 
     if (root.get("chat_template_kwargs")) |kwargs| {
-        switch (kwargs) {
-            .null => {},
-            .object => |kw_obj| {
-                if (kw_obj.get("continue_final_message")) |cfm| {
-                    try checkContinueFinalMessage(cfm);
+        try validateTemplateKwargs(kwargs);
+        if (kwargs == .object) {
+            if (kwargs.object.get("continue_final_message")) |cfm| {
+                try checkContinueFinalMessage(cfm);
+            }
+            if (kwargs.object.get("documents")) |docs| {
+                if (docs != .null) {
+                    diag.set("'documents' is not supported");
+                    return error.UnsupportedFeature;
                 }
-                if (kw_obj.get("documents")) |docs| {
-                    if (docs != .null) {
-                        diag.set("'documents' is not supported");
-                        return error.UnsupportedFeature;
-                    }
-                }
-                try out.put(aa, "chat_template_kwargs", kwargs);
-            },
-            else => {
-                diag.set("'chat_template_kwargs' must be an object");
-                return error.InvalidArg;
-            },
+            }
+            try out.put(aa, "chat_template_kwargs", kwargs);
         }
     }
 

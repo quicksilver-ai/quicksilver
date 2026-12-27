@@ -237,7 +237,7 @@ pub const TABLE = [_]VarSpec{
         .step_uint = 32,
         .default_path = "max:256",
         .grammar_hint = "<limit>:<threads>,...,max:<threads>",
-        .consumer = "src/config.zig + src/ops.zig (rmsNorm)",
+        .consumer = "src/config.zig + packages/groups/ops/src/ops.zig (rmsNorm)",
         .doc = "RTX 3090 CUDA RMSNorm thread-count formula (1 to 32 rules; other GPUs use 256), validated once on the first library configuration load.",
     },
     .{
@@ -247,7 +247,7 @@ pub const TABLE = [_]VarSpec{
         .images = .{ .libquicksilver = true },
         .default_bool = false,
         .grammar_hint = "`0` \\| `1`",
-        .consumer = "src/ops.zig (rmsNorm CUDA trace)",
+        .consumer = "packages/groups/ops/src/ops.zig (rmsNorm CUDA trace)",
         .doc = "Log CUDA RMSNorm kernel width and thread selection once enabled.",
     },
     .{
@@ -565,9 +565,9 @@ pub const TABLE = [_]VarSpec{
         .os_standard = true,
         .images = .{ .qpk = true },
         .default_path = null,
-        .grammar_hint = "absolute path (if relative, qpk skips the start-file edit and prints a note)",
-        .consumer = "packages/quickpack/src/bin_links.zig",
-        .doc = "Optional XDG config directory (`$XDG_CONFIG_HOME/fish/conf.d/qpk.fish`) honored by `qpk` when adding `~/.local/bin` to fish PATH.",
+        .grammar_hint = "absolute path (if relative: config/trust dir falls back to `$HOME/.config/qpk`; fish start-file edit is skipped with a note)",
+        .consumer = "packages/quickpack/src/bin_links.zig + home_env.zig",
+        .doc = "Optional XDG config directory honored by `qpk` for `$XDG_CONFIG_HOME/qpk/{config.yaml,allowed_signers}` (falls back to `$HOME/.config/qpk` when unset or relative) and `$XDG_CONFIG_HOME/fish/conf.d/qpk.fish` (skipped with a note when relative).",
     },
     .{
         .id = .qpk_github_api_url,
@@ -607,7 +607,7 @@ pub const TABLE = [_]VarSpec{
         .default_path = null,
         .grammar_hint = "path to publisher PEM public key (test builds of qpk or install-qpk.sh)",
         .consumer = "packages/quickpack/src/release_fetch.zig + scripts/install-qpk.sh",
-        .doc = "Path to a local publisher PEM public key. Rejected in release builds of `qpk` (official `quicksilver-ai/*` releases use the compiled-in fingerprint and third-party publishers use `~/.config/qpk/publishers/<owner>.pem`); honored only in `-Dallow-test-release-key=true` test builds of `qpk` and in `scripts/install-qpk.sh` (still verified against `pinned_key_sha256`) (#1641).",
+        .doc = "Path to a local publisher PEM public key. Rejected in release builds of `qpk` (official `quicksilver-ai/*` releases use the compiled-in fingerprint and third-party publishers use `~/.config/qpk/allowed_signers` via `qpk trust add`); honored only in `-Dallow-test-release-key=true` test builds of `qpk` and in `scripts/install-qpk.sh` (still verified against `pinned_key_sha256`) (#1641).",
     },
     .{
         .id = .qpk_release_key_sha256,
@@ -820,6 +820,7 @@ pub fn parseMathOrder(raw: []const u8) Error!MathOrder {
 
 /// Immutable runtime configuration resolved once per image from `TABLE`.
 pub const Config = struct {
+    loaded_image: ?Image = null,
     math_order: MathOrder = defaultValue(.math_order),
     warm_pool_mb: u64 = defaultValue(.warm_pool_mb),
     backend_path: ?[]const u8 = defaultValue(.backend_path),
@@ -911,6 +912,7 @@ pub const Config = struct {
     ) Error!Config {
         if (diag) |d| d.* = .{};
         var cfg: Config = defaults;
+        cfg.loaded_image = img;
         inline for (TABLE) |row| {
             if (comptime (row.direction.isReadable() and row.images.contains(img))) {
                 if (lookupFn(ctx, row.name)) |raw| {
@@ -986,11 +988,27 @@ pub const Config = struct {
         }
     }
 
+    /// Returns true if `id` is owned by the image this `Config` was loaded for (or for `Config.defaults`).
+    pub fn isOwnedByLoadedImage(self: Config, comptime id: VarId) bool {
+        const img = self.loaded_image orelse return true;
+        return specFor(id).images.contains(img);
+    }
+
     /// Type-safe table getter for readable rows. Callers never pass variable names or fallback defaults.
+    /// Fails loudly if called on an image-scoped `Config` for a variable not owned by that image (#1821).
     pub fn get(self: Config, comptime id: VarId) ValueType(id) {
         comptime {
             if (!specFor(id).direction.isReadable()) {
                 @compileError("qsenv.Config.get called on export-only VarId");
+            }
+        }
+        if (self.loaded_image) |img| {
+            if (!specFor(id).images.contains(img)) {
+                std.debug.panic("qsenv.Config.get(.{s}) called on .{s} config which does not load {s}", .{
+                    @tagName(id),
+                    @tagName(img),
+                    specFor(id).name,
+                });
             }
         }
         return switch (id) {

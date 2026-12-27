@@ -19,9 +19,10 @@ Verifies:
   7. `-g` / `--global` (`add -g`, `install -g`, `list -g`, `verify -g`, `path -g`) works from
      an empty directory with no local `quickpack.yaml`, and `qpk path -g` prints
      `$QUICKPACK_HOME/global/.quickpack/...` (never `$QUICKPACK_HOME/store/...`).
-  8. Store tamper detection: mutating a file inside `store/built/<build_key>/tree/` causes
-     a new project's `qpk install` to fail closed with `StoreCorrupted` and a `qpk store gc`
-     hint; `qpk store gc` removes the corrupted entry so the next install succeeds.
+  8. Store tamper detection (#1877): a damaged `store/built/` or `store/src/` entry is never used.
+     `qpk install` names the package, gets or builds it again and replaces the entry; with
+     `--offline` it fails with `StoreCorrupted`, names the package and changes nothing. Two
+     installs that find the same damaged entry at once both succeed.
   9. `qpk store path` and `qpk store gc [--dry-run] [--all]` sweep orphan `.staging/` dirs,
      retain entries referenced by CWD + `$QUICKPACK_HOME/global/`, and remove everything on `--all`.
  10. Lockfile v4 -> v5 policy matrix:
@@ -37,7 +38,7 @@ Verifies:
  14. Dropping `build:` on a package then running filtered `qpk install <pkg>` prunes the
      stale `.qpk-receipt` entry cleanly so `verifyGenerationEntries` and `qpk verify` pass.
  15. Store marker `key == dir name` check: moving a valid `store/built/<keyA>` entry to
-     `store/built/<keyB>` fails closed with `StoreCorrupted` when an install wants `<keyB>`.
+     `store/built/<keyB>` is never used when an install wants `<keyB>`; the install builds again.
 """
 
 import concurrent.futures
@@ -353,26 +354,89 @@ def main() -> int:
         # ── 8 & 9. Store tamper detection -> StoreCorrupted -> healed by `qpk store gc` ──
         store_path_out = run_qpk(qpk, ["store", "path"], empty_dir, env).stdout.strip()
         assert store_path_out == str(qpk_home / "store"), store_path_out
-        built_entries = [p for p in (qpk_home / "store" / "built").iterdir() if p.is_dir()]
-        assert len(built_entries) >= 1
-        # Tamper with the first built entry's artifact.
-        target_built = built_entries[0]
-        # Find the demobuild built entry specifically.
-        demobuild_built = None
-        for be in built_entries:
-            if (be / "tree" / "out" / "artifact.txt").exists():
-                demobuild_built = be
-                break
-        assert demobuild_built is not None
-        make_writable_tree(demobuild_built)
-        (demobuild_built / "tree" / "out" / "artifact.txt").write_text("CORRUPTED-STORE-BYTES\n")
+        # The receipt names the two entries that a "shared-app" project uses.
+        receipt_b = (proj_b / ".quickpack" / ".qpk-receipt").read_text()
 
-        proj_c = root / "proj-c"
-        write_project_manifest(proj_c, "shared-app", pkg_dir)
-        run_qpk(qpk, ["lock", "--endpoint", "cpu"], proj_c, env)
-        bad_c = run_qpk(qpk, ["install", "--endpoint", "cpu"], proj_c, env, check=False)
-        assert bad_c.returncode != 0, "tampered store/built entry MUST fail closed"
-        assert "store corruption detected" in (bad_c.stdout + bad_c.stderr).lower() or "StoreCorrupted" in (bad_c.stdout + bad_c.stderr), bad_c.stderr
+        def receipt_entry(bucket: str, field: str) -> Path:
+            m = re.search(field + r':\s*"?([0-9a-f]{64})"?', receipt_b)
+            assert m, receipt_b
+            return qpk_home / "store" / bucket / m.group(1)
+
+        demobuild_built = receipt_entry("built", "build_key")
+        demobuild_src = receipt_entry("src", "prepared_sha256")
+        assert demobuild_built.is_dir() and demobuild_src.is_dir()
+
+        def damage(entry: Path, rel: str) -> None:
+            make_writable_tree(entry)
+            (entry / "tree" / rel).write_text("CORRUPTED-STORE-BYTES\n")
+
+        def locked_project(name: str) -> Path:
+            proj = root / name
+            write_project_manifest(proj, "shared-app", pkg_dir)
+            # The lock of a finished install: `build_mode: build`, so `--offline` reads the built entry too.
+            shutil.copy(proj_b / "quickpack.lock", proj / "quickpack.lock")
+            return proj
+
+        for label, entry, rel, builds in (
+            ("built", demobuild_built, "out/artifact.txt", 1),
+            ("src", demobuild_src, "src.txt", 0),
+        ):
+            p_off, p_on, p_next = (locked_project(f"proj-dmg-{label}-{n}") for n in ("off", "on", "next"))
+            damage(entry, rel)
+            r = run_qpk(qpk, ["install", "--offline", "--endpoint", "cpu"], p_off, env, check=False)
+            out = r.stdout + r.stderr
+            assert r.returncode != 0 and "StoreCorrupted" in out, out
+            assert "stored copy of 'demobuild' is damaged" in out and "without `--offline`" in out, out
+            assert (entry / "tree" / rel).read_text() == "CORRUPTED-STORE-BYTES\n", "--offline must not change the store"
+
+            before = count_lines(counter)
+            r = run_qpk(qpk, ["install", "--endpoint", "cpu"], p_on, env)
+            assert "stored copy of 'demobuild' is damaged" in r.stdout + r.stderr, r.stderr
+            assert count_lines(counter) == before + builds, f"{label}: {count_lines(counter)} builds, before {before}"
+            run_qpk(qpk, ["verify", "--endpoint", "cpu"], p_on, env)
+
+            # The replaced entry passes the full digest check of an offline install, without a build.
+            r = run_qpk(qpk, ["install", "--offline", "--endpoint", "cpu"], p_next, env)
+            assert "damaged" not in r.stdout + r.stderr, r.stderr
+            assert count_lines(counter) == before + builds
+            run_qpk(qpk, ["verify", "--endpoint", "cpu"], p_next, env)
+
+            # The same project again: it was installed before the damage.
+            damage(entry, rel)
+            r = run_qpk(qpk, ["install", "--endpoint", "cpu"], p_next, env)
+            assert "stored copy of 'demobuild' is damaged" in r.stdout + r.stderr, r.stderr
+            assert count_lines(counter) == before + 2 * builds
+            run_qpk(qpk, ["verify", "--endpoint", "cpu"], p_next, env)
+
+        # `--rebuild` skips the built entry but still reads the source entry.
+        damage(demobuild_src, "src.txt")
+        run_qpk(qpk, ["install", "--rebuild", "--endpoint", "cpu"], p_on, env)
+        assert (demobuild_src / "tree" / "src.txt").read_text() == "source-v1\n"
+
+        # Two projects install the same damaged package at once: both succeed, and the entry is good after.
+        pair = [locked_project(f"proj-dmg-pair-{i}") for i in range(2)]
+        checker = locked_project("proj-dmg-pair-check")
+
+        def install_at(barrier: threading.Barrier, proj: Path) -> subprocess.CompletedProcess[str]:
+            barrier.wait()
+            return run_qpk(qpk, ["install", "--endpoint", "cpu"], proj, env)
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as ex:
+            for _ in range(12):
+                for entry, rel in ((demobuild_built, "out/artifact.txt"), (demobuild_src, "src.txt")):
+                    for proj in (*pair, checker):
+                        run_qpk(qpk, ["clean"], proj, env)
+                    damage(entry, rel)
+                    barrier = threading.Barrier(2)
+                    for f in [ex.submit(install_at, barrier, p) for p in pair]:
+                        f.result()
+                    run_qpk(qpk, ["install", "--offline", "--endpoint", "cpu"], checker, env)
+        for proj in pair:
+            run_qpk(qpk, ["verify", "--endpoint", "cpu"], proj, env)
+
+        # `qpk store gc` removes a damaged entry too.
+        proj_c = locked_project("proj-c")
+        damage(demobuild_built, "out/artifact.txt")
 
         # Also plant an orphan staging dir to verify gc sweeps it.
         orphan_stg = qpk_home / "store" / ".staging" / "s-orphan-test"
@@ -449,7 +513,10 @@ def main() -> int:
         r_mig = run_qpk(qpk, ["lock", "--endpoint", "cpu"], proj_v4, env)
         mig_out = r_mig.stdout + r_mig.stderr
         assert "migrated quickpack.lock from v4 to v5" in mig_out, mig_out
-        assert "\nversion: 5\n" in (proj_v4 / "quickpack.lock").read_text()
+        v5_mig = (proj_v4 / "quickpack.lock").read_text()
+        assert "\nversion: 5\n" in v5_mig
+        # The v4 lock had a built package, so the section keeps builds (#1801).
+        assert "\n    build_mode: build\n" in v5_mig and "\n        built: true\n" in v5_mig, v5_mig
         run_qpk(qpk, ["install", "--endpoint", "cpu"], proj_v4, env)
         run_qpk(qpk, ["verify", "--endpoint", "cpu"], proj_v4, env)
         print("PASS 10: Lockfile v4 -> v5 refusal, read-only allow, and rewrite migration notice")
@@ -500,7 +567,11 @@ def main() -> int:
                 super().__init__(*args, directory=str(served), **kw)
             def log_message(self, format, *args):
                 pass
+            def do_GET(self):
+                requested.append(self.path)
+                super().do_GET()
 
+        requested: list[str] = []
         with http.server.ThreadingHTTPServer(("127.0.0.1", 0), QuietHandler) as server:
             srv_thread = threading.Thread(target=server.serve_forever, daemon=True)
             srv_thread.start()
@@ -559,6 +630,18 @@ def main() -> int:
                 got_art = (p_v2_honest / ".quickpack/libs/up/out/artifact.txt").read_text()
                 assert got_art == "source-v2\n", f"B1 store poisoning: honest v2 project got {got_art!r}"
                 run_qpk(qpk, ["verify", "--endpoint", "cpu"], p_v2_honest, b1_env)
+
+                # #1877: a damaged source copy of a downloaded package is downloaded again.
+                src_v1 = b1_home / "store" / "src" / prep_v1.removeprefix("sha256-tree-v2:")
+                damage(src_v1, "src.txt")
+                run_qpk(qpk, ["clean"], p_v1, b1_env)
+                requested.clear()
+                r_dl = run_qpk(qpk, ["install", "--frozen", "--endpoint", "cpu"], p_v1, b1_env)
+                assert "stored copy of 'up' is damaged" in r_dl.stdout + r_dl.stderr, r_dl.stderr
+                assert requested == ["/v1.tar.gz"], requested
+                assert (src_v1 / "tree" / "src.txt").read_text() == "source-v1\n"
+                assert (p_v1 / "quickpack.lock").read_text() == lock_v1
+                run_qpk(qpk, ["verify", "--endpoint", "cpu"], p_v1, b1_env)
             finally:
                 server.shutdown()
                 srv_thread.join()
@@ -714,10 +797,17 @@ def main() -> int:
         run_qpk(qpk, ["install", "--frozen", "--endpoint", "cpu"], p_n1, env)
         run_qpk(qpk, ["verify", "--endpoint", "cpu"], p_n1, env)
         assert (p_n1 / ".quickpack/.qpk-receipt").exists()
+        # `update pa` keeps the build of the unchanged `pa` (#1801). A changed `pa` is not built, and
+        # its receipt entry goes.
         run_qpk(qpk, ["update", "pa", "--endpoint", "cpu"], p_n1, env)
+        run_qpk(qpk, ["verify", "--endpoint", "cpu"], p_n1, env)
+        (pa_dir / "src.txt").write_text("pa-v2\n")
+        r_upd = run_qpk(qpk, ["update", "pa", "--endpoint", "cpu"], p_n1, env)
+        assert "pa is not built; run `qpk install`" in r_upd.stdout + r_upd.stderr, r_upd.stderr
         assert not (p_n1 / ".quickpack/.qpk-receipt").exists()
         v2 = run_qpk(qpk, ["verify", "--endpoint", "cpu"], p_n1, env, check=False)
-        assert v2.returncode != 0, f"expected verify to fail after --no-build update:\n{v2.stdout}\n{v2.stderr}"
+        assert v2.returncode != 0, f"expected verify to fail for a package that is not built:\n{v2.stdout}\n{v2.stderr}"
+        run_qpk(qpk, ["approve", "pa", "--endpoint", "cpu"], p_n1, env)
         run_qpk(qpk, ["install", "--frozen", "--endpoint", "cpu"], p_n1, env)
         run_qpk(qpk, ["verify", "--endpoint", "cpu"], p_n1, env)
         assert (p_n1 / ".quickpack/.qpk-receipt").exists()
@@ -726,7 +816,7 @@ def main() -> int:
         # ── 15. Marker key == dir name check (global_store.zig:330) ──
         # Produce two distinct valid store/built/<key> entries for the same `prepared_sha256`
         # (via consumer build: overrides), move valid <keyA> to <keyB>, and verify an install
-        # wanting <keyB> fails closed with StoreCorrupted (`marker key mismatch`).
+        # wanting <keyB> refuses the entry (`marker key mismatch`) and builds again.
         home_k = root / "home-keycheck"
         env_k = make_env(home_k)
         proj_k1 = root / "proj-k1"
@@ -777,11 +867,12 @@ def main() -> int:
         os.rename(built_root / key_a, built_root / key_b)
 
         shutil.rmtree(proj_k2 / ".quickpack")
-        r_bad_key = run_qpk(qpk, ["install", "--endpoint", "cpu"], proj_k2, env_k, check=False)
+        r_bad_key = run_qpk(qpk, ["install", "--endpoint", "cpu"], proj_k2, env_k)
         out_bad_key = r_bad_key.stdout + r_bad_key.stderr
-        assert r_bad_key.returncode != 0, f"expected StoreCorrupted on moved built/<key> entry:\n{out_bad_key}"
-        assert "marker key mismatch" in out_bad_key or "corrupted" in out_bad_key.lower(), out_bad_key
-        print("PASS 15: moved store/built/<key> entry refused with StoreCorrupted (marker key mismatch)")
+        assert "marker key mismatch" in out_bad_key, out_bad_key
+        assert (proj_k2 / ".quickpack/libs/demobuild/out/tag.txt").read_text() == "k2\n", "used the build of another key"
+        assert f"build_key={key_b}\n" in (built_root / key_b / "marker").read_text()
+        print("PASS 15: moved store/built/<key> entry refused (marker key mismatch) and built again")
 
         # ── 16. Built shared-library verifier (#1315) still holds on a store/built hit ──
         # Build `demobuild` cleanly into a fresh store (`proj_shlib_a`), then replace

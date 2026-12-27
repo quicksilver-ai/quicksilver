@@ -4280,3 +4280,175 @@ test "quickformats.gguf_iq4_xs: exact llama.cpp/plasm block_iq4_xs decode, GGUF 
     try std.testing.expectEqual(@as(usize, 2), plan.rows);
     try std.testing.expectEqual(@as(usize, 256), plan.width);
 }
+
+test "quickformats (#1879): a manifest override that names a companion tensor is refused" {
+    const a = std.testing.allocator;
+    const weight = "\"w.weight\": {\"format\": \"mxfp4\", \"storage\": \"split_tensors\", \"group_size\": 32, \"scale_dtype\": \"e8m0\", \"zero_point\": \"none\", \"transform\": \"none\", \"pack_order\": \"default\"";
+    const dense = "{\"format\": \"bf16\", \"storage\": \"raw_dense\"}";
+    for ([_]struct { scales: []const u8, manifest: []const u8, bad: ?[]const u8 }{
+        .{ .scales = "w.scales", .manifest = "{" ++ weight ++ "}}", .bad = null },
+        // A companion by its suffix, and one that the manifest itself names.
+        .{ .scales = "w.scales", .manifest = "{" ++ weight ++ "}, \"w.scales\": " ++ dense ++ "}", .bad = "w.scales" },
+        .{ .scales = "w.extra", .manifest = "{" ++ weight ++ ", \"scales\": \"w.extra\"}}", .bad = null },
+        .{ .scales = "w.extra", .manifest = "{" ++ weight ++ ", \"scales\": \"w.extra\"}, \"w.extra\": " ++ dense ++ "}", .bad = "w.extra" },
+        .{ .scales = "w.extra", .manifest = "{\"w.extra\": " ++ dense ++ ", " ++ weight ++ ", \"scales\": \"w.extra\"}}", .bad = "w.extra" },
+    }) |c| {
+        errdefer std.debug.print("{s}\n", .{c.manifest});
+        const header = try std.fmt.allocPrint(a, "{{\"w.weight\": {{\"dtype\": \"U8\", \"shape\": [4, 32], \"data_offsets\": [0, 128]}}, \"{s}\": {{\"dtype\": \"U8\", \"shape\": [4, 2], \"data_offsets\": [128, 136]}}}}", .{c.scales});
+        defer a.free(header);
+        var hdr = try qf.parseHeaderJson(a, header, 136);
+        defer hdr.deinit();
+        var ov = try qf.manifest.parseOverrides(a, c.manifest);
+        defer ov.deinit();
+        var res = try qf.detectSafetensorsSingle(a, &hdr, null, &ov);
+        defer res.deinit();
+        try std.testing.expectEqual(c.bad == null, res.isOk());
+        if (c.bad) |name| try std.testing.expect(hasDiag(res.diagnostics, name, "manifest"));
+    }
+}
+
+test "quickformats (#1879): F8_E8M0 scales are read like the same bytes as U8" {
+    const a = std.testing.allocator;
+    for ([_]struct { format: []const u8, dtype: []const u8, scale: []const u8, ok: bool }{
+        .{ .format = "mxfp4", .dtype = "U8", .scale = "U8", .ok = true },
+        .{ .format = "mxfp4", .dtype = "U8", .scale = "F8_E8M0", .ok = true },
+        .{ .format = "mxfp4", .dtype = "U8", .scale = "F8_E4M3", .ok = false },
+        // This format has no e8m0 scales.
+        .{ .format = "int8_sym", .dtype = "I8", .scale = "F8_E8M0", .ok = false },
+    }) |c| {
+        errdefer std.debug.print("{s} {s}\n", .{ c.format, c.scale });
+        const header = try std.fmt.allocPrint(a, "{{\"w.weight\": {{\"dtype\": \"{s}\", \"shape\": [4, 32], \"data_offsets\": [0, 128]}}, \"w.scales\": {{\"dtype\": \"{s}\", \"shape\": [4, 2], \"data_offsets\": [128, 136]}}}}", .{ c.dtype, c.scale });
+        defer a.free(header);
+        var hdr = try qf.parseHeaderJson(a, header, 136);
+        defer hdr.deinit();
+        const manifest = try std.fmt.allocPrint(a, "{{\"w.weight\": {{\"format\": \"{s}\", \"storage\": \"split_tensors\", \"group_size\": {d}, \"scale_dtype\": \"e8m0\", \"zero_point\": \"{s}\", \"transform\": \"none\", \"pack_order\": \"default\"}}}}", .{
+            c.format,
+            @as(u32, if (c.ok or c.dtype[0] == 'U') 32 else 16),
+            if (c.dtype[0] == 'U') "none" else "symmetric",
+        });
+        defer a.free(manifest);
+        var ov = try qf.manifest.parseOverrides(a, manifest);
+        defer ov.deinit();
+        var res = try qf.detectSafetensorsSingle(a, &hdr, null, &ov);
+        defer res.deinit();
+        try std.testing.expectEqual(c.ok, res.isOk());
+        if (!c.ok) try std.testing.expect(hasDiag(res.diagnostics, "w.weight", "scale_dtype"));
+        if (c.ok) try std.testing.expectEqual(qf.manifest.ScaleDType.e8m0, res.findWeight("w.weight").?.encoding.scale_dtype);
+    }
+
+    // The config of an FP8 checkpoint reaches the same scales through `observeScaleDTypeTag`.
+    var hdr = try qf.parseHeaderJson(a, "{\"w.weight\": {\"dtype\": \"F8_E4M3\", \"shape\": [32, 32], \"data_offsets\": [0, 1024]}, \"w.weight_scale_inv\": {\"dtype\": \"F8_E8M0\", \"shape\": [1, 1], \"data_offsets\": [1024, 1025]}}", 1025);
+    defer hdr.deinit();
+    var cfg = try qf.config_json.Config.parse(a, "{\"quantization_config\": {\"quant_method\": \"fp8\", \"weight_block_size\": [32, 32], \"scale_fmt\": \"ue8m0\"}}");
+    defer cfg.deinit();
+    var res = try qf.detectSafetensorsSingle(a, &hdr, &cfg, null);
+    defer res.deinit();
+    try std.testing.expect(res.isOk());
+}
+
+test "quickformats (#1816): GgufFile.openMetadata reports headerTensorCount for unknown tensor types" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer a.free(root);
+
+    var gw = qf.GgufWriter.init(a);
+    defer gw.deinit();
+    try gw.addMetadataString("general.name", "demo");
+    const payload = [_]u8{ 0x00, 0x00, 0x80, 0x3f };
+    try gw.addTensor(.{ .name = "w", .dims = &.{1}, .ggml_type = .f32, .data = &payload });
+    const base_bytes = try gw.toBytes(a);
+    defer a.free(base_bytes);
+
+    const desc_sig = "\x01\x00\x00\x00\x00\x00\x00\x00w\x01\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00";
+    const desc_off = std.mem.indexOf(u8, base_bytes, desc_sig).?;
+
+    // Control (0 = F32) plus unenumerated GGUF tensor types from #1816: 16 (IQ2_XXS), 27 (I64), 28 (F64).
+    for ([_]u32{ 0, 16, 27, 28 }) |raw_type| {
+        var bytes = try a.dupe(u8, base_bytes);
+        defer a.free(bytes);
+        std.mem.writeInt(u32, bytes[desc_off + 21 ..][0..4], raw_type, .little);
+
+        const fname = try std.fmt.allocPrint(a, "t{d}.gguf", .{raw_type});
+        defer a.free(fname);
+        try tmp.dir.writeFile(io, .{ .sub_path = fname, .data = bytes });
+        const fpath = try std.fmt.allocPrint(a, "{s}/{s}", .{ root, fname });
+        defer a.free(fpath);
+
+        if (raw_type == 0) {
+            var full = try qf.GgufFile.open(a, fpath);
+            defer full.deinit();
+            try std.testing.expectEqual(@as(usize, 1), full.tensorCount());
+            try std.testing.expectEqual(@as(u64, 1), full.headerTensorCount());
+        } else {
+            try std.testing.expectError(error.InvalidTensorType, qf.GgufFile.open(a, fpath));
+        }
+
+        var meta = try qf.GgufFile.openMetadata(a, fpath, .{});
+        defer meta.deinit();
+        try std.testing.expectEqual(@as(usize, 0), meta.tensorCount());
+        try std.testing.expectEqual(@as(u64, 1), meta.headerTensorCount());
+        try std.testing.expectEqualStrings("demo", meta.getMetadataString("general.name").?);
+    }
+}
+
+test "quickformats (#1815): GgufWriter.writeToFile atomically replaces and refuses symlink/dir targets" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer a.free(root);
+
+    const out_path = try std.fmt.allocPrint(a, "{s}/model.gguf", .{root});
+    defer a.free(out_path);
+    const link_path = try std.fmt.allocPrint(a, "{s}/link.gguf", .{root});
+    defer a.free(link_path);
+    const dir_path = try std.fmt.allocPrint(a, "{s}/as_dir.gguf", .{root});
+    defer a.free(dir_path);
+
+    var gw1 = qf.GgufWriter.init(a);
+    defer gw1.deinit();
+    try gw1.addMetadataString("general.name", "v1");
+    const p1 = [_]u8{ 0, 0, 0x80, 0x3f };
+    try gw1.addTensor(.{ .name = "w", .dims = &.{1}, .ggml_type = .f32, .data = &p1 });
+    try gw1.writeToFile(a, io, out_path);
+
+    // Atomic replacement of an existing regular file.
+    var gw2 = qf.GgufWriter.init(a);
+    defer gw2.deinit();
+    try gw2.addMetadataString("general.name", "v2");
+    try gw2.addTensor(.{ .name = "w", .dims = &.{1}, .ggml_type = .f32, .data = &p1 });
+    try gw2.writeToFile(a, io, out_path);
+    {
+        var gf = try qf.GgufFile.open(a, out_path);
+        defer gf.deinit();
+        try std.testing.expectEqualStrings("v2", gf.getMetadataString("general.name").?);
+    }
+
+    // Refuses symlink leaf (.source = .output) without touching symlink target.
+    const c_sym = struct {
+        extern "c" fn symlink(target: [*:0]const u8, path: [*:0]const u8) c_int;
+    };
+    const link_z = try a.dupeSentinel(u8, link_path, 0);
+    defer a.free(link_z);
+    try std.testing.expectEqual(@as(c_int, 0), c_sym.symlink("model.gguf", link_z.ptr));
+    try std.testing.expectError(error.IsSymlink, gw1.writeToFile(a, io, link_path));
+    {
+        var gf = try qf.GgufFile.open(a, out_path);
+        defer gf.deinit();
+        try std.testing.expectEqualStrings("v2", gf.getMetadataString("general.name").?);
+    }
+
+    // Refuses directory target.
+    try tmp.dir.createDirPath(io, "as_dir.gguf");
+    try std.testing.expectError(error.NotRegular, gw1.writeToFile(a, io, dir_path));
+
+    // No stale fsopen temp files remain in the output directory.
+    var it = tmp.dir.iterate();
+    while (try it.next(io)) |ent| {
+        try std.testing.expect(std.mem.indexOf(u8, ent.name, ".fsopen-") == null);
+    }
+}

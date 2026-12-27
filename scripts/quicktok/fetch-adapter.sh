@@ -66,7 +66,19 @@ cp "$repo_root/packages/quicktok/quickpack.lock" "$staging/quickpack.lock"
   if ! "$qpk" verify >/dev/null 2>&1; then
     rm -f .verified.lock
     "$qpk" clean
-    "$qpk" install --frozen
+    # Without --offline qpk asks GitHub for a package with an adapter each time, also when its
+    # shared store has the locked tree, and a slow answer has no time limit. So the stored copy
+    # comes first. It must match the lock's digest, and the verify below checks it again.
+    if ! "$qpk" install --frozen --offline; then
+      echo "fetch-adapter.sh: no usable stored copy, fetching the adapter" >&2
+      if ! "$qpk" install --frozen; then
+        # qpk also refuses to install beside a damaged stored copy. A store of its own for this one
+        # call fetches the adapter anew; the user's store is left as it is, for `qpk store gc`.
+        echo "fetch-adapter.sh: fetching once more without the shared store" >&2
+        fresh_home="$(mktemp -d "${TMPDIR:-/tmp}/qpk-home.XXXXXX")"
+        QUICKPACK_HOME="$fresh_home" "$qpk" install --frozen
+      fi
+    fi
     "$qpk" verify
   fi
   cp quickpack.lock .verified.lock.tmp

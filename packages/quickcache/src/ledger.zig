@@ -459,12 +459,15 @@ pub const Ledger = struct {
     /// Pure read-only pre-check before a `KvPool` allocates GPU buffers (`#409` K11).
     /// Verifies owner thread, open/non-faulted ledger state, queue compatibility, and that no
     /// `KvPool` has ever been bound to this ledger (live or after a prior pool's `deinit`).
-    pub fn checkBindPool(self: *const Ledger, queue_id: u64) Error!void {
+    /// `pool_bytes_per_page` is the size of one page in the pool. Another value in this ledger's config would make every
+    /// memory number of the scheduler and the prefix cache wrong, so it is refused with `InvalidConfig` (#1869).
+    pub fn checkBindPool(self: *const Ledger, queue_id: u64, pool_bytes_per_page: u64) Error!void {
         try self.checkOwnerThread();
         if (self.closed or self.faulted) return Error.InvalidState;
         if (queue_id == 0) return Error.InvalidArgument;
         if (self.queue_bound and self.bound_queue_id != queue_id) return Error.WrongQueue;
         if (self.pool_bound) return Error.InvalidState;
+        if (self.cfg.bytes_per_page != pool_bytes_per_page) return Error.InvalidConfig;
     }
 
     /// Permanently bind this ledger to a single GPU `KvPool` (`pool_id != 0`, `#409` K11).
@@ -1023,6 +1026,29 @@ pub const Ledger = struct {
         request_tokens: []const i32,
         checkpoint: ?RecurrentCheckpoint,
     ) Error!RestorePoint {
+        return self.attachAtLeast(handle, page_ids, request_tokens, checkpoint, 0);
+    }
+
+    /// Like `attachPrefixWithCheckpoint`, but attaches all of `request_tokens` or changes nothing (`TokenMismatch`).
+    pub fn attachWholePrefix(
+        self: *Ledger,
+        handle: SeqHandle,
+        page_ids: []const u32,
+        request_tokens: []const i32,
+        checkpoint: ?RecurrentCheckpoint,
+    ) Error!RestorePoint {
+        return self.attachAtLeast(handle, page_ids, request_tokens, checkpoint, request_tokens.len);
+    }
+
+    fn attachAtLeast(
+        self: *Ledger,
+        handle: SeqHandle,
+        page_ids: []const u32,
+        request_tokens: []const i32,
+        checkpoint: ?RecurrentCheckpoint,
+        min_tokens: usize,
+    ) Error!RestorePoint {
+        const nothing: Error!RestorePoint = if (min_tokens > 0) Error.TokenMismatch else RestorePoint{};
         try self.checkOwnerThread();
         if (self.closed or self.faulted) return Error.InvalidState;
         if (!self.cfg.state_kinds.hasRecurrent()) {
@@ -1037,7 +1063,7 @@ pub const Ledger = struct {
         const ps = self.cfg.page_size;
         const max_candidate_pages = @min(page_ids.len, request_tokens.len / ps);
         if (self.cfg.contiguous_mode and max_candidate_pages > 1) return Error.SequenceTooLong;
-        if (max_candidate_pages == 0) return .{};
+        if (max_candidate_pages == 0) return nothing;
 
         // Validate candidate pages and find longest token-verified prefix before mutating anything.
         var match_pages: usize = 0;
@@ -1055,7 +1081,7 @@ pub const Ledger = struct {
             if (!std.mem.eql(i32, ledger_toks, req_slice)) break;
             match_pages = i + 1;
         }
-        if (match_pages == 0) return .{};
+        if (match_pages == 0) return nothing;
 
         const verified_tokens_u64 = std.math.mul(u64, match_pages, ps) catch return Error.SequenceTooLong;
         if (verified_tokens_u64 > std.math.maxInt(i32)) return Error.SequenceTooLong;
@@ -1064,8 +1090,9 @@ pub const Ledger = struct {
         const cp_buf = [_]RecurrentCheckpoint{checkpoint orelse .{ .token_pos = 0, .state_handle = 0 }};
         const cps: []const RecurrentCheckpoint = if (checkpoint != null) &cp_buf else &.{};
         const rp = restore_point.restorePoint(self.cfg.state_kinds, verified_tokens, cps);
-        if (rp.token_pos == 0) return .{};
+        if (rp.token_pos == 0) return nothing;
         if ((rp.token_pos % ps) != 0) return Error.InvalidArgument;
+        if (rp.token_pos < min_tokens) return Error.TokenMismatch;
 
         const attach_pages: usize = rp.token_pos / ps;
         seq.pages.ensureTotalCapacity(self.allocator, attach_pages) catch return Error.OutOfMemory;
