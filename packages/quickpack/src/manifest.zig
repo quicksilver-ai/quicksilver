@@ -10,7 +10,7 @@ const semver = @import("semver.zig");
 const manifest_schema = @import("manifest_schema.zig");
 const adapter = @import("adapter.zig");
 const license = @import("license.zig");
-const scanner = @import("scanner.zig");
+const SecurityPolicy = @import("security_policy.zig").SecurityPolicy;
 const store = @import("store.zig");
 const dep_manifest = @import("dep_manifest.zig");
 const patchsrc = @import("patchsrc.zig");
@@ -1538,7 +1538,7 @@ pub const Manifest = struct {
     description: ?[]u8 = null,
     license: ?[]u8 = null,
     license_policy: ?license.LicensePolicy = null,
-    security_policy: ?scanner.SecurityPolicy = null,
+    security_policy: ?SecurityPolicy = null,
     endpoints: std.ArrayListUnmanaged([]u8) = .empty,
     entrypoints: EntrypointMap = .empty,
     bin: std.StringArrayHashMapUnmanaged([]u8) = .empty,
@@ -1769,7 +1769,7 @@ pub const Manifest = struct {
 
         if (root_map.get("security")) |sec_val| {
             const sec_map = sec_val.asMap("security", null) catch return error.InvalidManifest;
-            m.security_policy = try scanner.SecurityPolicy.parseFromMap(allocator, sec_map);
+            m.security_policy = try SecurityPolicy.parseFromMap(allocator, sec_map);
         }
 
         if (root_map.getOptionalList("endpoints", null) catch return error.InvalidEndpoint) |eps| {
