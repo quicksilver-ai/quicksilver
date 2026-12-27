@@ -165,10 +165,8 @@ The command folder is `$HOME/.local/bin`. To use another folder, set `QPK_INSTAL
 With a custom `QPK_INSTALL_DIR`, the line names that folder. qpk creates a missing `$ZDOTDIR` or `fish/conf.d` folder. In these cases qpk prints a note with the line to add and continues without failing the install:
 
 - `qpk-env` or `qpk-env.fish` is a symlink or other non-regular file, or cannot be written.
-- It has no write permission for the start file (or symlink target) or its folder, or the start file is a dangling symlink or directory.
+- It cannot write the start file (or symlink target) or its folder, for example on a read-only or full file system, or the start file is a dangling symlink or directory.
 - `HOME`, `ZDOTDIR`, or `XDG_CONFIG_HOME` is not an absolute path.
-
-On a read-only file system the command fails, but the install, the lock and `quickpack.yaml` are already written.
 
 To stop the start-file edits, pass `--no-modify-path` to `install`, or set `QPK_NO_MODIFY_PATH` to any non-empty value except `0`, `false` or `no`. qpk ignores letter case in this check. qpk then still writes `qpk-env` and `qpk-env.fish` and prints the command that puts the folder on `PATH` in the current shell. `update` has no `--no-modify-path` flag, so only the variable stops its edits.
 
