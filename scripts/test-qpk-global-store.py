@@ -1088,6 +1088,45 @@ def main() -> int:
         assert not net_flag.exists()
         print("PASS 17: #1398 qpk clean && qpk install --offline materializes from per-user shared store")
 
+        # ── 18. Two dots inside a file name are fine in the shared store and in its staging folder ──
+        dots_pkg = root / "pkg-dots"
+        (dots_pkg / "sub..dir").mkdir(parents=True)
+        (dots_pkg / "LICENSE").write_text(MIT_LICENSE)
+        (dots_pkg / "a..b").write_text("dots\n")
+        (dots_pkg / "sub..dir" / "c..d").write_text("more\n")
+        dots_home = root / "home-dots"
+        dots_env = make_env(dots_home)
+        proj_dots = root / "proj-dots"
+        write_project_manifest(proj_dots, "dots-app", dots_pkg)
+        run_qpk(qpk, ["install", "--endpoint", "cpu"], proj_dots, dots_env)
+        run_qpk(qpk, ["clean"], proj_dots, dots_env)
+        r_dots = run_qpk(qpk, ["install", "--endpoint", "cpu"], proj_dots, dots_env)
+        assert "materialized from shared store" in (r_dots.stdout + r_dots.stderr), r_dots.stderr
+        assert (proj_dots / ".quickpack/libs/demobuild/a..b").read_text() == "dots\n"
+        assert (proj_dots / ".quickpack/libs/demobuild/sub..dir/c..d").read_text() == "more\n"
+        run_qpk(qpk, ["verify", "--endpoint", "cpu"], proj_dots, dots_env)
+        dots_left = dots_home / "store" / ".staging" / "s-000001"
+        dots_left.mkdir()
+        (dots_left / "a..b").write_text("left by a killed install\n")
+        run_qpk(qpk, ["store", "gc"], proj_dots, dots_env)
+        assert not dots_left.exists(), "store gc kept a staging tree with 'a..b' in it"
+        print("PASS 18: names with two dots inside install through the shared store, and store gc removes them")
+
+        # ── 19. A store folder that is a link is refused, and the message names it ──
+        link_home = root / "home-link"
+        link_home.mkdir()
+        link_target = root / "store-elsewhere"
+        link_target.mkdir()
+        (link_home / "store").symlink_to(link_target)
+        for args in (["install", "--endpoint", "cpu"], ["store", "gc"]):
+            r_link = run_qpk(qpk, args, proj_dots, make_env(link_home), check=False)
+            out_link = r_link.stdout + r_link.stderr
+            assert r_link.returncode != 0, f"qpk {args} accepted a linked store:\n{out_link}"
+            want = f"'{link_home / 'store'}': the store must not be a link"
+            assert out_link.count(want) == 1, f"qpk {args}: expected one line with {want!r}:\n{out_link}"
+        assert not any(link_target.iterdir()), "qpk wrote through the linked store folder"
+        print("PASS 19: a linked store folder is refused with its path")
+
     print("PASS test-qpk-global-store: all #1272 + #1315-item-3 + #1398 checks passed")
     return 0
 
