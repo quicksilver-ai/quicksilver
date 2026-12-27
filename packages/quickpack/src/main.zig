@@ -4307,8 +4307,7 @@ fn cmdClean(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     }
     try activation.Generation.clearProject(ctx.gpa, ctx.io, fetcher.pkg_journal_cfg);
     if (user_scope_gdir) |gdir| {
-        const sres = try bin_links.reconcileGlobalBins(ctx.gpa, ctx.io, ctx.cli_env.homeEnv(), gdir, &.{});
-        try bin_links.clearBinsDirty(ctx.gpa, gdir);
+        const sres = try bin_links.linkAfterCommit(ctx.gpa, ctx.io, ctx.cli_env.homeEnv(), gdir, &.{}, "", true);
         if (sres.unlinked > 0) {
             std.debug.print("qpk: unlinked {d} command(s)\n", .{sres.unlinked});
         }

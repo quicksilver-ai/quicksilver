@@ -12,7 +12,7 @@ if ! command -v python3 >/dev/null 2>&1 || { [ "$(uname -s)" = "Darwin" ] && [ "
   exit 1
 fi
 exec python3 -I - "$@" <<'PY'
-import argparse, errno, fcntl, hashlib, json, os, platform, re, secrets, shutil, stat, subprocess, tarfile, tempfile, time
+import argparse, contextlib, errno, fcntl, hashlib, json, os, platform, re, secrets, shutil, stat, subprocess, sys, tarfile, tempfile, time
 from pathlib import Path
 
 parser = argparse.ArgumentParser(allow_abbrev=False)
@@ -62,7 +62,7 @@ tools = ('qpk', 'quickdevice')
 zig_version = '0.17.1'
 env_no_modify_path = os.getenv('QPK_NO_MODIFY_PATH', '').strip().lower() not in ('', '0', 'false', 'no')
 modify_path = not (args.no_modify_path or env_no_modify_path)
-valid_faults = ('between_tool_renames', 'before_current_swap', 'after_current_swap')
+valid_faults = ('between_tool_renames', 'before_current_swap', 'after_current_swap', 'cleanup_error')
 fault_point = os.getenv('QPK_INSTALL_FAULT')
 if fault_point is not None:
     if fault_point not in valid_faults:
@@ -363,8 +363,9 @@ def fsync_path(path, is_dir=False):
         return
     try:
         sync_fd(fd)
-    except OSError:
-        return
+    except OSError as exc:
+        if exc.errno not in (errno.EINVAL, errno.EROFS, errno.EOPNOTSUPP, errno.ENOTSUP, errno.EBADF):
+            raise
     finally:
         os.close(fd)
 
@@ -509,6 +510,8 @@ def recover_journal():
 
 def maybe_fault(point):
     if fault_point == point:
+        if point == 'cleanup_error':
+            raise OSError(errno.EIO, os.strerror(errno.EIO))
         os._exit(99)
 
 def dest_write_error(exc):
@@ -538,15 +541,28 @@ def open_install_lock():
             f'install-qpk.sh: cannot lock install folder {dest}: {exc.strerror or exc}'
         ) from None
 
-def create_stage_dir():
+late_notes = []
+
+@contextlib.contextmanager
+def stage_dir():
     try:
-        return tempfile.TemporaryDirectory(prefix='.qpk-', dir=dest)
+        tmp = tempfile.TemporaryDirectory(prefix='.qpk-', dir=dest)
     except OSError as exc:
         if exc.errno in (errno.EACCES, errno.EPERM, errno.EROFS):
             raise dest_write_error(exc) from None
         raise SystemExit(
             f'install-qpk.sh: cannot stage installation in {dest}: {exc.strerror or exc}'
         ) from None
+    try:
+        yield tmp.name
+    finally:
+        try:
+            tmp.cleanup()
+        except OSError as exc:
+            late_notes.append(
+                f'qpk: note: could not remove the temporary folder ({exc.strerror or exc}); '
+                f'to repair, run: rm -rf {sh_single_quote(tmp.name)}'
+            )
 
 def activate():
     # Serialize writers under .qpk-install.lock, recover any interrupted journal,
@@ -636,14 +652,22 @@ def activate():
                 write_json_atomic(journal_path, journal)
             maybe_fault('before_current_swap')
             replace_symlink(gen_name, current_link)
-            fsync_path(gens_dir, is_dir=True)
-            maybe_fault('after_current_swap')
-            os.unlink(journal_path)
-            fsync_path(gens_dir, is_dir=True)
-            prune_generations({'current', gen_name})
         except BaseException:
             recover_journal()
             raise
+        # The new version is live: nothing from here on may fail the run (#1809).
+        try:
+            fsync_path(gens_dir, is_dir=True)
+            maybe_fault('after_current_swap')
+            maybe_fault('cleanup_error')
+            os.unlink(journal_path)
+            fsync_path(gens_dir, is_dir=True)
+            prune_generations({'current', gen_name})
+        except OSError as exc:
+            late_notes.append(
+                f'qpk: note: installed, but the cleanup in {gens_dir} failed ({exc.strerror or exc}); '
+                'to repair, run install-qpk.sh --recover with the same QPK_INSTALL_DIR'
+            )
 
 def write_owned_env_file(path, text, mode=0o644):
     # Returns 'updated', 'unchanged', 'nonregular', or a skip_status().
@@ -935,7 +959,7 @@ if args.recover:
 
 check_homebrew_conflict()
 prepare_dest_dir()
-with create_stage_dir() as tmp:
+with stage_dir() as tmp:
     stage = Path(tmp)
     key = explicit_key if explicit_key is not None else fetch('release.pem')
     canonical_pem_sha256 = verify_publisher_key(key)
@@ -1028,12 +1052,11 @@ with create_stage_dir() as tmp:
             data.get('arch') != arch or data.get('provenance', {}).get('arch') != 'host'):
         raise SystemExit('invalid device profile')
     activate()
-print(f'Installed qpk {version} and quickdevice in {dest}')
+lines = [f'Installed qpk {version} and quickdevice in {dest}']
 try:
     posix_env_ok, fish_env_ok, env_notes = write_env_files()
     already_in_path, active_cmd, updated_files, profile_notes = configure_shell_path(posix_env_ok, fish_env_ok)
 except Exception as exc:
-    # qpk is installed: nothing from here on may fail the run (#1809).
     posix_manual_cmd, fish_manual_cmd = manual_path_commands()
     shell_name = Path(os.getenv('SHELL', '')).name
     already_in_path = False
@@ -1041,11 +1064,14 @@ except Exception as exc:
     updated_files = []
     env_notes = []
     profile_notes = [f'qpk: note: skipped shell PATH setup ({exc}); add manually: {active_cmd}']
-for path in updated_files:
-    print(f'qpk: updated shell profile: {path}')
-for note in env_notes + profile_notes:
-    print(note)
+lines += [f'qpk: updated shell profile: {path}' for path in updated_files]
+lines += late_notes + env_notes + profile_notes
 if not already_in_path:
-    print('To use qpk in this shell, run:')
-    print(f'  {active_cmd}')
+    lines += ['To use qpk in this shell, run:', f'  {active_cmd}']
+try:
+    sys.stdout.reconfigure(errors='backslashreplace')
+    print('\n'.join(lines), flush=True)
+except Exception:
+    # The reader is gone. Drop the text, or Python exits with 120 when it flushes again.
+    os.dup2(os.open(os.devnull, os.O_WRONLY), 1)
 PY

@@ -315,6 +315,32 @@ test "$(readlink "$legacy_dir/.qpk-generations/current")" = "$gen_after"
 test "$(find "$legacy_dir/.qpk-generations" -maxdepth 1 -type d -name 'gen-*' | wc -l | tr -d ' ')" = 1
 check_tool_versions "$legacy_dir"
 
+# 2b. Nothing after the generation swap fails the run (#1809): neither a cleanup error nor a
+#     reader that closes the output early.
+case_name=cleanup-error-after-swap
+post_commit_bad=''
+status=0
+cleanup_out=$(QPK_INSTALL_DIR="$legacy_dir" QPK_INSTALL_FAULT=cleanup_error install_staged 2>&1) || status=$?
+if [[ $status -ne 0 ]] || ! grep -Fq 'to repair, run install-qpk.sh --recover' <<< "$cleanup_out" ||
+   [[ "$(readlink "$legacy_dir/.qpk-generations/current")" = "$gen_after" ]]; then
+  post_commit_bad="cleanup error (status $status): $cleanup_out"
+fi
+QPK_INSTALL_DIR="$legacy_dir" scripts/install-qpk.sh --recover
+test ! -e "$legacy_dir/.qpk-generations/journal.json"
+check_tool_versions "$legacy_dir"
+
+case_name=closed-output
+status=0
+QPK_INSTALL_DIR="$legacy_dir" install_staged | head -n 1 >/dev/null || status=$?
+if [[ $status -ne 0 ]]; then
+  post_commit_bad="$post_commit_bad closed output (status $status)"
+fi
+check_tool_versions "$legacy_dir"
+if [[ -n "$post_commit_bad" ]]; then
+  echo "failed after the swap: $post_commit_bad" >&2
+  exit 1
+fi
+
 # 3. Crash between tool links on a fresh install directory leaves no runnable partial pair.
 fresh_dir="$work/fresh bin with spaces"
 mkdir -p "$fresh_dir"
