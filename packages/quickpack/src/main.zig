@@ -1969,7 +1969,7 @@ fn cmdVerify(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
             }
             return err;
         };
-        _ = try resolution.checkEntryBuiltMatches(
+        const inputs = try resolution.checkEntryBuiltMatches(
             allocator,
             io,
             s,
@@ -1982,7 +1982,10 @@ fn cmdVerify(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
         var digest_out = try fetcher.verifyLockedDigest(allocator, pkg, e, active_sec.key, if (rec_opt) |*r| r else null);
         defer digest_out.deinit(allocator);
         switch (digest_out) {
-            .match => {},
+            .match => if (!resolution.isBuiltFrom(if (rec_opt) |*r| r else null, e, inputs)) {
+                std.debug.print("qpk verify: FAIL {s} was built with another build command; run `qpk install`\n", .{e.name});
+                return error.NotBuilt;
+            },
             .not_built => {
                 std.debug.print("qpk verify: FAIL {s} is not built; run `qpk install`\n", .{e.name});
                 return error.NotBuilt;

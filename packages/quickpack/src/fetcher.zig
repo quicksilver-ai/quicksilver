@@ -9732,6 +9732,15 @@ pub fn installTransactional(
             }
         }
         if (stage_receipt.entries.items.len > 0) {
+            const view: manifest.LockSection = .{
+                .key = section_key,
+                .backend = @constCast(triple.backend),
+                .os = @constCast(triple.os),
+                .arch = @constCast(triple.arch),
+                .build_mode = section_mode,
+                .entries = working_lock.entries,
+            };
+            try @import("resolution.zig").recordBuildInputs(a, io, stage, &view, m, triple, &stage_receipt);
             const rec_bytes = try stage_receipt.serialize(a);
             try activation.writeFileDurable(a, io, try childPath(a, stage, receipt_mod.RECEIPT_FILE), rec_bytes);
         } else {

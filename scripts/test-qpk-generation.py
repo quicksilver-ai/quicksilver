@@ -230,6 +230,34 @@ def names_do_not_share_builds(p: Project) -> None:
     p.ok("verify")
 
 
+def lock_with_changed_build(p: Project) -> None:
+    p.depend("a", BUILD)
+    p.install_built("a")
+    p.set_build("a", "echo two > marker")
+    p.ok("approve", "a")
+    p.ok("lock")
+
+
+def verify_after_changed_build(p: Project) -> None:
+    lock_with_changed_build(p)
+    r = p.run("verify")
+    assert r.returncode != 0 and "another build command" in r.stderr, f"verify says: {r.stderr.strip()[-300:]}"
+
+
+def install_after_changed_build(p: Project) -> None:
+    lock_with_changed_build(p)
+    p.ok("install", "--frozen")
+    assert p.file("a", "marker").read_text() == "two\n", "install kept the output of the old build command"
+    p.ok("verify")
+
+
+def path_change_keeps_builds_valid(p: Project) -> None:
+    p.depend("a", BUILD)
+    p.install_built("a")
+    p.env["PATH"] += ":/nonexistent-bin"
+    p.ok("verify")
+
+
 CASES = (
     update_keeps_builds,
     named_update_keeps_builds,
@@ -245,6 +273,9 @@ CASES = (
     pinned_weight_stays,
     user_update_keeps_builds,
     names_do_not_share_builds,
+    verify_after_changed_build,
+    install_after_changed_build,
+    path_change_keeps_builds_valid,
 )
 
 
