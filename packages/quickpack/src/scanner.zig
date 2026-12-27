@@ -2143,6 +2143,33 @@ test "quickpack.scanner (#1956): MZ and CAFEBABE count as a native program only 
     std.mem.writeInt(u32, far[0x3C..0x40], 2 * CHUNK_SIZE, .little);
     far[2 * CHUNK_SIZE ..][0..4].* = "PE\x00\x00".*;
 
+    // 16-bit Windows and OS/2 programs.
+    var ne = other;
+    var le = other;
+    var lx = other;
+    ne[0x80..0x84].* = "NE\x05\x3C".*;
+    le[0x80..0x84].* = "LE\x00\x00".*;
+    lx[0x80..0x84].* = "LX\x00\x00".*;
+    // A DOS program fills its file: one block of 512 bytes, a header of 32 bytes, one relocation.
+    var dos: [512]u8 = @splat(0);
+    dos[0..2].* = "MZ".*;
+    std.mem.writeInt(u16, dos[0x04..0x06], 1, .little);
+    std.mem.writeInt(u16, dos[0x06..0x08], 1, .little);
+    std.mem.writeInt(u16, dos[0x08..0x0A], 2, .little);
+    std.mem.writeInt(u16, dos[0x18..0x1A], 0x1C, .little);
+    // The same header, with one field that no program has.
+    var dos_last = dos;
+    var dos_pages = dos;
+    var dos_header = dos;
+    var dos_image = dos;
+    var dos_reloc = dos;
+    std.mem.writeInt(u16, dos_last[0x02..0x04], 512, .little);
+    std.mem.writeInt(u16, dos_pages[0x04..0x06], 2, .little);
+    std.mem.writeInt(u16, dos_header[0x08..0x0A], 1, .little);
+    std.mem.writeInt(u16, dos_header[0x06..0x08], 0, .little);
+    std.mem.writeInt(u16, dos_image[0x08..0x0A], 33, .little);
+    std.mem.writeInt(u16, dos_reloc[0x06..0x08], 2, .little);
+
     // A universal file with as many entries as a class file has in its version field. The entry that
     // is a program is the last one, and its size is wrong.
     var many: [2048]u8 = @splat(0);
@@ -2162,6 +2189,11 @@ test "quickpack.scanner (#1956): MZ and CAFEBABE count as a native program only 
         .{ .file = "program.exe", .data = &pe, .native = true },
         .{ .file = "last.exe", .data = &last, .native = true },
         .{ .file = "far.exe", .data = far, .native = true },
+        .{ .file = "win16.exe", .data = &ne, .native = true },
+        .{ .file = "driver.vxd", .data = &le, .native = true },
+        .{ .file = "os2.exe", .data = &lx, .native = true },
+        .{ .file = "dos.exe", .data = &dos, .native = true },
+        .{ .file = "tiny.exe", .data = "MZ\x21\x00\x01\x00\x00\x00\x02\x00" ++ zeros[0..23], .native = true },
         // Runs as a shell script on macOS and Linux and unpacks a native program.
         .{ .file = "ape.com", .data = "MZqFpD='\n\x00\n'\n", .native = true },
         .{ .file = "two.dylib", .data = "\xCA\xFE\xBA\xBE\x00\x00\x00\x02" ++ zeros, .native = true },
@@ -2175,6 +2207,11 @@ test "quickpack.scanner (#1956): MZ and CAFEBABE count as a native program only 
         .{ .file = "other.bin", .data = &other, .native = false },
         .{ .file = "outside.bin", .data = &outside, .native = false },
         .{ .file = "cut.bin", .data = &cut, .native = false },
+        .{ .file = "dos-last.bin", .data = &dos_last, .native = false },
+        .{ .file = "dos-pages.bin", .data = &dos_pages, .native = false },
+        .{ .file = "dos-header.bin", .data = &dos_header, .native = false },
+        .{ .file = "dos-image.bin", .data = &dos_image, .native = false },
+        .{ .file = "dos-reloc.bin", .data = &dos_reloc, .native = false },
         .{ .file = "Old.class", .data = "\xCA\xFE\xBA\xBE\x00\x03\x00\x2D" ++ class, .native = false },
         .{ .file = "First.class", .data = "\xCA\xFE\xBA\xBE\x00\x00\x00\x2D" ++ class, .native = false },
         .{ .file = "New.class", .data = "\xCA\xFE\xBA\xBE\x00\x00\x00\x45" ++ class, .native = false },

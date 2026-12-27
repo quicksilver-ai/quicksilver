@@ -135,7 +135,7 @@ const APE_MAGIC = "MZqFpD=";
 /// A Java class file also starts with `FAT_MAGIC`. Its version stands where a universal file has the
 /// number of entries, and the first version was 45.
 const JAVA_FIRST_MAJOR: u32 = 45;
-/// Entries of a universal file that fit in one 16 KiB page.
+/// Entries of a universal file that fit in one 16 KiB page. macOS refuses to run a file with more.
 const MAX_FAT_ENTRIES_CHECKED: usize = (16 * 1024 - 8) / 20;
 
 /// Names the kind of native program or library that `src` holds; null for any other file.
@@ -148,7 +148,7 @@ pub fn nativeBinaryKind(src: Source) Error!?[]const u8 {
     if (std.mem.startsWith(u8, head, AR_MAGIC)) return "ar static archive";
     if (std.mem.startsWith(u8, head, ELF_MAGIC)) return "ELF binary";
     if (std.mem.startsWith(u8, head, WASM_MAGIC)) return "WebAssembly binary";
-    if (std.mem.startsWith(u8, head, APE_MAGIC) or try isPe(src, head)) return "PE/MZ binary";
+    if (std.mem.startsWith(u8, head, APE_MAGIC) or try isMzProgram(src, head)) return "PE/MZ binary";
     if (head.len < 4) return null;
     return switch (std.mem.readInt(u32, head[0..4], .big)) {
         MH_MAGIC_32, MH_CIGAM_32, MH_MAGIC_64, MH_CIGAM_64 => "Mach-O binary",
@@ -166,11 +166,33 @@ fn fourBytesAt(src: Source, offset: u64) Error!?[4]u8 {
     return b;
 }
 
-/// `MZ`, and at 0x3C the offset of the signature `PE\0\0`.
-fn isPe(src: Source, head: []const u8) Error!bool {
-    if (head.len < 64 or !std.mem.startsWith(u8, head, "MZ")) return false;
+/// A program for DOS, Windows or OS/2. All start with `MZ`; the newer ones have at 0x3C the offset of
+/// a second header.
+fn isMzProgram(src: Source, head: []const u8) Error!bool {
+    if (!std.mem.startsWith(u8, head, "MZ")) return false;
+    if (isDosProgram(head, src.len())) return true;
+    if (head.len < 64) return false;
     const signature = try fourBytesAt(src, std.mem.readInt(u32, head[0x3C..0x40], .little)) orelse return false;
-    return std.mem.eql(u8, &signature, "PE\x00\x00");
+    if (std.mem.eql(u8, &signature, "PE\x00\x00")) return true;
+    for ([_][]const u8{ "NE", "LE", "LX" }) |s| {
+        if (std.mem.startsWith(u8, &signature, s)) return true;
+    }
+    return false;
+}
+
+/// True when the sizes in a DOS header agree with each other and with the size of the file.
+fn isDosProgram(head: []const u8, file_size: u64) bool {
+    if (head.len < 28) return false;
+    const last_page_bytes = std.mem.readInt(u16, head[0x02..0x04], .little);
+    const pages: u32 = std.mem.readInt(u16, head[0x04..0x06], .little);
+    const relocations: u32 = std.mem.readInt(u16, head[0x06..0x08], .little);
+    const header_size = 16 * @as(u32, std.mem.readInt(u16, head[0x08..0x0A], .little));
+    const relocation_table: u32 = std.mem.readInt(u16, head[0x18..0x1A], .little);
+    if (last_page_bytes >= 512 or pages == 0) return false;
+    // The last page counts in full when its number of bytes is 0.
+    const image_size = pages * 512 - if (last_page_bytes == 0) 0 else 512 - @as(u32, last_page_bytes);
+    if (image_size > file_size or header_size < 32 or header_size > image_size) return false;
+    return relocations == 0 or relocation_table + relocations * 4 <= header_size;
 }
 
 /// Tells a universal file from a class file. With 45 or more entries, one of them has to lead to a
