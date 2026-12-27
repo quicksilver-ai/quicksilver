@@ -121,3 +121,10 @@ qpk_archive	packages/quickpack
 qpk_archive	packages/quickterm
 qpk_archive	scripts/install-qpk.sh
 qpk_archive	scripts/qpk-paths.tsv
+quickdevice_files	LICENSE
+quickdevice_files	THIRD-PARTY-MLX.txt
+quickdevice_files	packages/fsopen
+quickdevice_files	packages/qsenv
+quickdevice_files	packages/qsgate
+quickdevice_files	packages/qsyaml
+quickdevice_files	packages/quickdevice

@@ -7805,6 +7805,127 @@ test "qpk-tag-verify: full-SHA rev naming annotated tag object is refused with R
     }
 }
 
+test "#1784: files: with subdir: installs a package and its neighbours from one commit" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const tools_mod = @import("tools.zig");
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const repo_dir = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/repo", .{&tmp.sub_path});
+    defer alloc.free(repo_dir);
+    for ([_][]const u8{ "demo", "near", "other" }) |name| {
+        const dir = try std.fmt.allocPrint(alloc, "repo/packages/{s}", .{name});
+        defer alloc.free(dir);
+        try tmp.dir.createDirPath(io, dir);
+        const file = try std.fmt.allocPrint(alloc, "{s}/data.txt", .{dir});
+        defer alloc.free(file);
+        try tmp.dir.writeFile(io, .{ .sub_path = file, .data = name });
+    }
+    try tmp.dir.writeFile(io, .{ .sub_path = "repo/LICENSE", .data = "MIT License\nPermission is hereby granted, free of charge, without restriction.\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "repo/quickpack.yaml", .data = "package:\n  name: mono\n  version: 0.1.0\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "repo/packages/demo/quickpack.yaml", .data = "package:\n  name: demo\n  version: 0.1.0\n  header: demo.h\n" });
+
+    try tools_mod.runVoid(alloc, io, .git_untrusted_meta, .{ .git_args = &.{ "init", "-q", repo_dir }, .ceiling_dir = "." });
+    try tools_mod.runVoid(alloc, io, .git_untrusted_meta, .{ .git_dir = repo_dir, .git_args = &.{ "add", "." }, .ceiling_dir = "." });
+    try tools_mod.runVoid(alloc, io, .git_untrusted_meta, .{
+        .git_dir = repo_dir,
+        .git_args = &.{ "-c", "user.email=test@example.invalid", "-c", "user.name=fixture", "commit", "-qm", "init" },
+        .ceiling_dir = ".",
+    });
+    var head = try tools_mod.run(alloc, io, .git_untrusted_meta, .{ .git_dir = repo_dir, .git_args = &.{ "rev-parse", "HEAD" }, .ceiling_dir = "." });
+    defer head.deinit(alloc);
+    const commit = std.mem.trim(u8, head.stdout, " \t\r\n");
+
+    const real_repo = try std.Io.Dir.cwd().realPathFileAlloc(io, repo_dir, alloc);
+    defer alloc.free(real_repo);
+    const instead_key = try std.fmt.allocPrint(alloc, "url.file://{s}.insteadOf", .{real_repo});
+    defer alloc.free(instead_key);
+    var env_map: std.StringHashMapUnmanaged([]const u8) = .empty;
+    defer env_map.deinit(alloc);
+    try env_map.put(alloc, "PATH", try hostPathForTest());
+    try env_map.put(alloc, "GIT_CONFIG_COUNT", "1");
+    try env_map.put(alloc, "GIT_CONFIG_KEY_0", instead_key);
+    try env_map.put(alloc, "GIT_CONFIG_VALUE_0", "https://github.com/fixture/mono.git");
+
+    const Case = struct { store: []const u8, files: []const []const u8, adapter: bool = false, err: ?fetcher.FetchError = null };
+    var first: ?manifest.LockEntry = null;
+    defer if (first) |*e| e.deinit(alloc);
+    for ([_]Case{
+        .{ .store = "one", .files = &.{ "LICENSE", "packages/demo", "packages/near" } },
+        .{ .store = "two", .files = &.{ "packages/near", "packages/demo", "LICENSE" } },
+        .{ .store = "own-adapter", .files = &.{ "packages/demo", "packages/near" }, .adapter = true },
+        .{ .store = "no-cover", .files = &.{ "LICENSE", "packages/near" }, .err = fetcher.FetchError.InvalidSubdir },
+        .{ .store = "same-start", .files = &.{"packages/dem"}, .err = fetcher.FetchError.InvalidSubdir },
+        .{ .store = "missing", .files = &.{ "packages/demo", "packages/gone" }, .err = fetcher.FetchError.Exited },
+    }) |case| {
+        errdefer std.debug.print("case: {s}\n", .{case.store});
+        const store_dir = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/{s}", .{ &tmp.sub_path, case.store });
+        defer alloc.free(store_dir);
+        // The dependency key is an alias: a commit declares no package name to compare with.
+        var dep: manifest.DepSpec = .{
+            .name = try alloc.dupe(u8, "alias"),
+            .kind = .lib,
+            .source = .github,
+            .repo = try alloc.dupe(u8, "fixture/mono"),
+            .rev = try alloc.dupe(u8, commit),
+            .subdir = try alloc.dupe(u8, "packages/demo"),
+        };
+        defer dep.deinit(alloc);
+        for (case.files) |rel| {
+            const copy = try alloc.dupe(u8, rel);
+            errdefer alloc.free(copy);
+            try dep.files.append(alloc, copy);
+        }
+        if (case.adapter) dep.adapter_overlay = try adapter.AdapterOverlay.parseFromYaml(alloc, "adapter:\n  kind: raw_asset\n");
+
+        const got = fetcher.installDepWithOptions(alloc, io, &dep, "cpu", .{
+            .target_triple = manifest.TargetTriple{ .backend = "cpu", .os = "linux", .arch = "x86_64" },
+            .allow_resolution = true,
+            .github_api_url = "off",
+            .store_root = store_dir,
+            .tool_env = tools_mod.EnvLookup.fromMap(&env_map),
+        });
+        if (case.err) |want| {
+            try std.testing.expectError(want, got);
+            continue;
+        }
+        var entry = try got;
+        errdefer entry.deinit(alloc);
+        try std.testing.expectEqualStrings(commit, entry.commit.?);
+
+        const pkg_rel = try std.fmt.allocPrint(alloc, "{s}/libs/alias", .{case.store});
+        defer alloc.free(pkg_rel);
+        var pkg = try tmp.dir.openDir(io, pkg_rel, .{});
+        defer pkg.close(io);
+        if (case.adapter) {
+            // The consumer's adapter gets the package folder, as for a release closure.
+            try pkg.access(io, "data.txt", .{});
+            try std.testing.expectError(error.FileNotFound, pkg.access(io, "packages", .{}));
+            entry.deinit(alloc);
+            continue;
+        }
+        try pkg.access(io, "packages/near/data.txt", .{});
+        try std.testing.expectError(error.FileNotFound, pkg.access(io, "packages/other", .{}));
+        try std.testing.expectEqualStrings("monorepo_closure", entry.adapter.?);
+        try std.testing.expect(!std.mem.eql(u8, entry.source_sha256.?, entry.prepared_sha256.?));
+
+        // The package's own manifest is in effect, not the one at the root of the repository.
+        const pkg_path = try std.fmt.allocPrint(alloc, "{s}/libs/alias", .{store_dir});
+        defer alloc.free(pkg_path);
+        var pm = (try dep_manifest.effectiveManifestAt(alloc, io, pkg_path, entry.adapter)).?;
+        defer pm.deinit();
+        try std.testing.expectEqualStrings("demo", pm.name);
+        try std.testing.expectEqualStrings("packages/demo/demo.h", pm.package_header.?);
+
+        if (first) |*one| {
+            try std.testing.expectEqualStrings(one.source_sha256.?, entry.source_sha256.?);
+            try std.testing.expectEqualStrings(one.prepared_sha256.?, entry.prepared_sha256.?);
+            entry.deinit(alloc);
+        } else first = entry;
+    }
+}
+
 test "slot-identity PR2: Decision 10 version+rev/tag parse refusals, semver listing helpers, and v3 suffix check" {
     const alloc = std.testing.allocator;
 
