@@ -1574,7 +1574,6 @@ test "S4 project-overrides-package: project file overrides package/embedded reci
             \\  endpoint: metal
             \\serve:
             \\  context: 8192
-            \\  temperature: 0.42
             \\
             ,
         });

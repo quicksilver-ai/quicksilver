@@ -98,6 +98,8 @@ pub const RecipeSet = struct {
     sealed: devmatch.SealedSet = .{ .entries = &.{} },
     /// Non-backend files/subdirectories encountered under a `recipes/` root and skipped per R11.
     skipped: []SkippedEntry = &.{},
+    /// The package layer had a recipe, even if project recipes replaced all of them.
+    has_package_recipes: bool = false,
 
     pub fn deinit(self: *RecipeSet, allocator: Allocator) void {
         for (self.recipes) |*r| r.deinit(allocator);
@@ -535,6 +537,8 @@ pub fn loadRecipesLayered(
         loaded.deinit(allocator);
     }
 
+    var has_package_recipes = embedded.len > 0;
+
     // 1. Embedded package recipes (`source = .package`).
     for (embedded) |buf| {
         try loaded.ensureUnusedCapacity(allocator, 1);
@@ -659,6 +663,7 @@ pub fn loadRecipesLayered(
             rec.source = layer.source;
 
             var replaced_pkg = false;
+            if (layer.source == .package) has_package_recipes = true;
             if (layer.source == .project) {
                 for (loaded.items) |*existing| {
                     if (std.mem.eql(u8, existing.name, rec.name)) {
@@ -686,7 +691,9 @@ pub fn loadRecipesLayered(
         if (skipped.len > 0) allocator.free(skipped);
         return err;
     };
-    return sealLoadedRecipesWithSkipped(allocator, recipes, skipped, conflict_out, seal_detail_out);
+    var rset = try sealLoadedRecipesWithSkipped(allocator, recipes, skipped, conflict_out, seal_detail_out);
+    rset.has_package_recipes = has_package_recipes;
+    return rset;
 }
 
 fn sealLoadedRecipes(
