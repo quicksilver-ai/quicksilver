@@ -3110,6 +3110,29 @@ def main():
         assert open(os.path.join(clb_slot, "marker.txt")).read() == "sibling-helper-ok\n"
         assert os.path.isfile(os.path.join(clb_slot, "out/libclanswer" + (".dylib" if host_os == "macos" else ".so")))
 
+        # The paths in a consumer's `patches:` start at the root of the closure, not at the package folder.
+        for pkg, path, old, new, applies in (
+            ("pkg-layout-cl", "packages/pkg-layout-helper/helper.txt", "sibling-helper-ok", "sibling-patched", True),
+            ("pkg-layout-build", "answer.c", "int cl_answer(void) { return 42; }", "int cl_answer(void) { return 43; }", False),
+        ):
+            c_cl_pt = os.path.join(work, f"consumer-t20-patch-{pkg}")
+            os.makedirs(c_cl_pt)
+            with open(os.path.join(c_cl_pt, "fix.patch"), "w") as f:
+                f.write(f"--- a/{path}\n+++ b/{path}\n@@ -1 +1 @@\n-{old}\n+{new}\n")
+            with open(os.path.join(c_cl_pt, "quickpack.yaml"), "w") as f:
+                f.write(
+                    "package:\n  name: c-t20-patch\n  version: 0.1.0\n  license: Apache-2.0\n"
+                    f"libs:\n  {pkg}:\n    source: github\n    repo: demo/monorepo\n"
+                    f"    subdir: packages/{pkg}\n    version: \"^0.1.0\"\n    patches:\n      - fix.patch\n"
+                )
+            r_pt = run_cmd([qpk, "lock", "--endpoint", "cpu"], cwd=c_cl_pt, env=t20_env, check=False)
+            assert (r_pt.returncode == 0) == applies, r_pt.stderr
+            if applies:
+                run_cmd([qpk, "install", "--frozen", "--endpoint", "cpu"], cwd=c_cl_pt, env=t20_env)
+                assert open(os.path.join(c_cl_pt, ".quickpack/libs", pkg, path)).read() == new + "\n"
+            else:
+                assert "patch error" in r_pt.stderr and "does not exist as a regular file" in r_pt.stderr, r_pt.stderr
+
         # An explicit consumer `adapter:` still wins over the closure's own manifest.
         c_cl_ov = os.path.join(work, "consumer-t20-cl-overlay")
         os.makedirs(c_cl_ov, exist_ok=True)
