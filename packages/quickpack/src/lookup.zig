@@ -22,8 +22,6 @@ const store = @import("store.zig");
 const dep_manifest = @import("dep_manifest.zig");
 const target_triple = @import("target_triple.zig");
 
-pub const binary_inspect = @import("binary_inspect.zig");
-
 const Allocator = std.mem.Allocator;
 
 pub const DepKind = manifest.DepKind;

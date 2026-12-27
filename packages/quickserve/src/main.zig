@@ -464,15 +464,14 @@ pub fn main(init: std.process.Init) !void {
             // Refuse a wrong engine option before a weight pack is installed or loaded (#1656).
             var engine_library: ?qs.EngineLibrary = null;
             if (engine_lib_path) |lib_p| {
-                var load_diag: qs.EngineLibrary.LoadDiag = .{};
-                engine_library = qs.EngineLibrary.loadWithDiag(
-                    gpa,
-                    lib_p,
-                    if (builtin.os.tag == .macos) backend_res.resolution.profile.os_version else "",
-                    io,
-                    &load_diag,
-                ) catch |err| {
-                    std.debug.print("{f}\n", .{load_diag.refusal(lib_p, err)});
+                engine_library = qs.EngineLibrary.load(gpa, lib_p, io) catch |err| {
+                    const why = qs.EngineLibrary.lastLoadError();
+                    if (err == error.HostOsTooOld) {
+                        std.debug.print("qsrv: engine '{s}' {s}\n", .{ lib_p, why });
+                    } else {
+                        std.debug.print("qsrv: failed to open engine '{s}' ({s})\n", .{ lib_p, @errorName(err) });
+                        if (why.len > 0) std.debug.print("qsrv: dlopen: {s}\n", .{why});
+                    }
                     std.process.exit(1);
                 };
                 var schema = readOptionsSchemaOrExit(gpa, &engine_library.?, lib_p);

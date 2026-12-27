@@ -1675,7 +1675,12 @@ pub fn loadBackendPlugin(path_z: [:0]const u8) Error!BackendKind {
         return Error.UnknownBackendLibrary;
     };
 
-    const image = plugin_boundary.open(path_z) catch {
+    const image = plugin_boundary.open(path_z) catch |err| {
+        if (err == error.HostOsTooOld) {
+            var pbuf: [160]u8 = undefined;
+            const prefix = std.fmt.bufPrint(&pbuf, "backend plugin {s}: ", .{plugin_boundary.lastOpenError()}) catch "backend plugin needs a newer macOS: ";
+            return failBackendLoad(declared, &local_diag, prefix, path_z, Error.PluginLoadFailed);
+        }
         return failBackendLoadDefault(declared, &local_diag, path_z, Error.PluginLoadFailed);
     };
     const sym = plugin_boundary.lookupSymbol(image, INIT_SYMBOL_V3) orelse {

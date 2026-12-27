@@ -16,6 +16,8 @@ const fsopen = @import("fsopen");
 pub const Error = error{
     PluginLoadFailed,
     PluginAbiMismatch,
+    /// The library's minimum macOS version is newer than this machine's. `lastOpenError` names both.
+    HostOsTooOld,
 };
 
 pub const Image = struct {
@@ -59,6 +61,11 @@ const darwin_dyld = if (builtin.os.tag == .macos) struct {
     extern "c" fn _dyld_image_count() u32;
     extern "c" fn _dyld_get_image_header(image_index: u32) ?*const anyopaque;
     extern "c" fn _dyld_get_image_name(image_index: u32) ?[*:0]const u8;
+
+    const PLATFORM_MACOS: u32 = 1;
+    const BuildVersion = extern struct { platform: u32, version: u32 };
+    /// The libSystem call behind clang's `@available`.
+    extern "c" fn _availability_version_check(count: u32, versions: [*]const BuildVersion) bool;
 } else struct {};
 
 const linux_dl = if (builtin.os.tag == .linux) struct {
@@ -163,15 +170,43 @@ fn resolveOpenedImageBaseDarwin(path: []const u8, target_stat: fsopen.Stat) usiz
 threadlocal var tl_last_open_err_buf: [512]u8 = undefined;
 threadlocal var tl_last_open_err_len: usize = 0;
 
-/// Returns the `dlerror()` string captured by the most recent `open` call on this thread
-/// (empty if `open` succeeded or failed before `dlopen`).
+/// Why the most recent `open` call on this thread failed: both macOS versions for `HostOsTooOld`,
+/// the `dlerror()` text if `dlopen` failed, else empty.
 pub fn lastOpenError() []const u8 {
     return tl_last_open_err_buf[0..tl_last_open_err_len];
 }
 
+fn hostMacosVersion(buf: []u8) []const u8 {
+    var len: usize = buf.len;
+    if (std.c.sysctlbyname("kern.osproductversion", buf.ptr, &len, null, 0) != 0) return "(unknown version)";
+    return std.mem.sliceTo(buf[0..len], 0);
+}
+
+/// Refuses a library whose minimum macOS version is newer than this machine's. `dlopen` does not:
+/// dyld loads such a library, and it fails later. A file whose minimum cannot be read is left to
+/// `dlopen` to judge.
+fn checkMinMacos(f: *const fsopen.File) Error!void {
+    if (comptime builtin.os.tag != .macos) return;
+    const min = (fsopen.macho.readMinMacos(std.heap.c_allocator, .{ .fd = .{ .fd = f.fd, .size = f.size } }) catch |err| switch (err) {
+        error.OutOfMemory => return Error.PluginLoadFailed,
+        else => return,
+    }) orelse return;
+    const min_packed = (min.major << 16) | (min.minor << 8) | min.patch;
+    if (darwin_dyld._availability_version_check(1, &.{.{ .platform = darwin_dyld.PLATFORM_MACOS, .version = min_packed }})) return;
+
+    var w: std.Io.Writer = .fixed(&tl_last_open_err_buf);
+    var host_buf: [64]u8 = undefined;
+    w.print("needs macOS {d}.{d}", .{ min.major, min.minor }) catch unreachable;
+    if (min.patch != 0) w.print(".{d}", .{min.patch}) catch unreachable;
+    w.print(" or newer (this machine runs macOS {s})", .{hostMacosVersion(&host_buf)}) catch unreachable;
+    tl_last_open_err_len = w.buffered().len;
+    return Error.HostOsTooOld;
+}
+
 /// Preflights `path_z` through `fsopen` (rejecting relative bare names, `@rpath`, FIFOs, and
-/// directories), opens it with `dlopen(RTLD_NOW | RTLD_LOCAL)`, and captures its exact loaded
-/// image base (`dli_fbase`). Never calls any plugin symbol.
+/// directories), refuses a library built for a newer macOS, opens it with
+/// `dlopen(RTLD_NOW | RTLD_LOCAL)`, and captures its exact loaded image base (`dli_fbase`).
+/// Never calls any plugin symbol.
 pub fn open(path_z: [:0]const u8) Error!Image {
     tl_last_open_err_len = 0;
     const path: []const u8 = path_z;
@@ -182,11 +217,11 @@ pub fn open(path_z: [:0]const u8) Error!Image {
         .source = .typed,
         .max_bytes = std.math.maxInt(usize),
     }) catch return Error.PluginLoadFailed;
-    const target_stat = fsopen.fstatFd(f.fd) catch {
-        f.close();
-        return Error.PluginLoadFailed;
+    const target_stat = blk: {
+        defer f.close();
+        try checkMinMacos(&f);
+        break :blk fsopen.fstatFd(f.fd) catch return Error.PluginLoadFailed;
     };
-    f.close();
 
     const handle = dlopen(path_z.ptr, rtld_open_mode) orelse {
         if (dlerror()) |raw_err| {

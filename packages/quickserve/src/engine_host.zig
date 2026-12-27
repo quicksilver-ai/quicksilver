@@ -14,7 +14,6 @@
 const std = @import("std");
 const pb = @import("plugin_boundary");
 const qe = @import("quickengine");
-const qpl = @import("quickpack_lookup");
 const diag = @import("diag.zig");
 
 const Allocator = std.mem.Allocator;
@@ -415,110 +414,17 @@ pub const EngineLibrary = struct {
     /// Set before the first call into the library. From then on it stays loaded until the process ends.
     code_ran: bool = false,
 
-    pub const LoadDiag = struct {
-        required_os_buf: [32]u8 = undefined,
-        required_os_len: usize = 0,
-        host_os_buf: [32]u8 = undefined,
-        host_os_len: usize = 0,
-        dlerror_buf: [512]u8 = undefined,
-        dlerror_len: usize = 0,
-
-        pub fn requiredOs(self: *const LoadDiag) []const u8 {
-            return self.required_os_buf[0..self.required_os_len];
-        }
-
-        pub fn hostOs(self: *const LoadDiag) []const u8 {
-            return self.host_os_buf[0..self.host_os_len];
-        }
-
-        pub fn dlerrorSlice(self: *const LoadDiag) []const u8 {
-            return self.dlerror_buf[0..self.dlerror_len];
-        }
-
-        pub fn setVersionMismatch(self: *LoadDiag, req: []const u8, host: []const u8) void {
-            const rn = @min(req.len, self.required_os_buf.len);
-            @memcpy(self.required_os_buf[0..rn], req[0..rn]);
-            self.required_os_len = rn;
-            const hn = @min(host.len, self.host_os_buf.len);
-            @memcpy(self.host_os_buf[0..hn], host[0..hn]);
-            self.host_os_len = hn;
-        }
-
-        pub fn setDlerror(self: *LoadDiag, msg: []const u8) void {
-            const n = @min(msg.len, self.dlerror_buf.len);
-            @memcpy(self.dlerror_buf[0..n], msg[0..n]);
-            self.dlerror_len = n;
-        }
-
-        pub fn refusal(self: *const LoadDiag, lib_path: []const u8, err: OpenError) Refusal {
-            return .{ .diag = self, .lib_path = lib_path, .err = err };
-        }
-    };
-
-    /// The refusal message for a failed load, printed with `{f}`. It names both macOS versions if the
-    /// host is too old, and has a second line if `dlopen` failed with a `dlerror()` text.
-    pub const Refusal = struct {
-        diag: *const LoadDiag,
-        lib_path: []const u8,
-        err: OpenError,
-
-        pub fn format(self: Refusal, w: *std.Io.Writer) std.Io.Writer.Error!void {
-            if (self.err == error.HostOsTooOld) {
-                try w.print("qsrv: engine '{s}' requires macOS {s} or newer (this machine runs macOS {s})", .{ self.lib_path, self.diag.requiredOs(), self.diag.hostOs() });
-            } else {
-                try w.print("qsrv: failed to open engine '{s}' ({s})", .{ self.lib_path, @errorName(self.err) });
-            }
-            if (self.diag.dlerror_len > 0) try w.print("\nqsrv: dlopen: {s}", .{self.diag.dlerrorSlice()});
-        }
-    };
-
-    /// Checks a Mach-O engine library's `LC_BUILD_VERSION` / `LC_VERSION_MIN_MACOSX` minimum
-    /// macOS version against `host_os_version` (using `binary_inspect`, the single Mach-O header
-    /// parser). Returns `error.HostOsTooOld` when `host_os_version < minos`.
-    pub fn checkMachoMinosForHost(
-        allocator: Allocator,
-        lib_path: []const u8,
-        host_os_version: []const u8,
-        diag_out: ?*LoadDiag,
-    ) error{ HostOsTooOld, OutOfMemory }!void {
-        if (host_os_version.len == 0) return;
-        const host_v = qpl.binary_inspect.parseVersion(host_os_version) orelse return;
-        const req_v = (qpl.binary_inspect.readMachoMinosPath(allocator, lib_path) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => return,
-        }) orelse return;
-        if (qpl.binary_inspect.compareVersion(host_v, req_v) == .lt) {
-            if (diag_out) |d| {
-                var req_buf: [40]u8 = undefined;
-                const req_str = req_v.formatBuf(&req_buf) catch unreachable;
-                d.setVersionMismatch(req_str, host_os_version);
-            }
-            return error.HostOsTooOld;
-        }
-    }
+    /// Why the last `load` on this thread failed, or empty.
+    pub const lastLoadError = pb.lastOpenError;
 
     pub fn load(allocator: Allocator, lib_path: []const u8, io_opt: ?std.Io) OpenError!EngineLibrary {
-        var ignored: LoadDiag = .{};
-        return loadWithDiag(allocator, lib_path, "", io_opt, &ignored);
-    }
-
-    pub fn loadWithDiag(
-        allocator: Allocator,
-        lib_path: []const u8,
-        host_os_version: []const u8,
-        io_opt: ?std.Io,
-        diag_out: *LoadDiag,
-    ) OpenError!EngineLibrary {
-        diag_out.* = .{};
         const t0: i128 = if (io_opt) |io| std.Io.Clock.awake.now(io).nanoseconds else 0;
         if (std.mem.indexOfScalar(u8, lib_path, 0) != null) return error.EngineLoadFailed;
         const path_z = try allocator.dupeSentinel(u8, lib_path, 0);
         defer allocator.free(path_z);
-        // Before `dlopen`: dyld loads a library whose macOS minimum is newer than the host.
-        try checkMachoMinosForHost(allocator, lib_path, host_os_version, diag_out);
-        const image = pb.open(path_z) catch {
-            diag_out.setDlerror(pb.lastOpenError());
-            return error.EngineLoadFailed;
+        const image = pb.open(path_z) catch |err| return switch (err) {
+            error.HostOsTooOld => error.HostOsTooOld,
+            else => error.EngineLoadFailed,
         };
         const t1: i128 = if (io_opt) |io| std.Io.Clock.awake.now(io).nanoseconds else 0;
         return .{ .image = image, .dlopen_ns = @max(t1 - t0, 0) };
@@ -1073,100 +979,3 @@ pub const EngineHost = struct {
         return out;
     }
 };
-
-test "EngineLibrary.loadWithDiag refuses a library that dlopen accepts when its macOS minimum is newer than the host" {
-    if (comptime @import("builtin").os.tag != .macos) return error.SkipZigTest;
-    const a = std.testing.allocator;
-    const io = std.testing.io;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.writeFile(io, .{ .sub_path = "real.c", .data = "int answer(void) { return 42; }\n" });
-    const dir_path = try tmp.dir.realPathFileAlloc(io, ".", a);
-    defer a.free(dir_path);
-    const src_path = try std.fs.path.join(a, &.{ dir_path, "real.c" });
-    defer a.free(src_path);
-    const lib_path = try std.fs.path.join(a, &.{ dir_path, "libreal.dylib" });
-    defer a.free(lib_path);
-    const res = try std.process.run(a, io, .{ .argv = &.{ "cc", "-dynamiclib", "-mmacosx-version-min=15.0", src_path, "-o", lib_path } });
-    defer a.free(res.stdout);
-    defer a.free(res.stderr);
-    errdefer std.debug.print("{s}\n", .{res.stderr});
-    try std.testing.expect(res.term == .exited and res.term.exited == 0);
-
-    var d: EngineLibrary.LoadDiag = .{};
-    try std.testing.expectError(error.HostOsTooOld, EngineLibrary.loadWithDiag(a, lib_path, "14.7", null, &d));
-    try std.testing.expectEqualStrings("15.0", d.requiredOs());
-    try std.testing.expectEqualStrings("14.7", d.hostOs());
-
-    for ([_][]const u8{ "15.0", "15.0.1", "27.2.1", "" }) |host| {
-        const library = try EngineLibrary.loadWithDiag(a, lib_path, host, null, &d);
-        pb.closeUnused(library.image);
-    }
-}
-
-test "EngineLibrary.LoadDiag keeps both versions, the path and dlerror for a long library path" {
-    const long_path: [1000]u8 = @splat('p');
-    const long_dlerror: [512]u8 = @splat('e');
-    var d: EngineLibrary.LoadDiag = .{};
-    d.setVersionMismatch("27.2", "26.2");
-    try std.testing.expectFmt(
-        "qsrv: engine '" ++ long_path ++ "' requires macOS 27.2 or newer (this machine runs macOS 26.2)",
-        "{f}",
-        .{d.refusal(&long_path, error.HostOsTooOld)},
-    );
-
-    d = .{};
-    d.setDlerror(&long_dlerror);
-    try std.testing.expectFmt(
-        "qsrv: failed to open engine '" ++ long_path ++ "' (EngineLoadFailed)\nqsrv: dlopen: " ++ long_dlerror,
-        "{f}",
-        .{d.refusal(&long_path, error.EngineLoadFailed)},
-    );
-}
-
-test "EngineLibrary.loadWithDiag checks the macOS minimum before dlopen and reports dlerror when dlopen fails" {
-    const a = std.testing.allocator;
-    const io = std.testing.io;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    const macho_27_2 = try qpl.binary_inspect.TestBuilders.buildSyntheticMachoAlloc(
-        a,
-        0x0100000c, // CPU_TYPE_ARM64
-        0x6, // MH_DYLIB
-        .{ .major = 27, .minor = 2, .patch = 0 },
-        true,
-        "@rpath/libqwen4.dylib",
-        &.{},
-        &.{},
-    );
-    defer a.free(macho_27_2);
-    try tmp.dir.writeFile(io, .{ .sub_path = "libfake_27_2.dylib", .data = macho_27_2 });
-    const dylib_path = try tmp.dir.realPathFileAlloc(io, "libfake_27_2.dylib", a);
-    defer a.free(dylib_path);
-
-    // 1. Fake host 26.2 against Mach-O minos 27.2 -> HostOsTooOld, and dlopen never ran.
-    var d_old: EngineLibrary.LoadDiag = .{};
-    try std.testing.expectError(
-        error.HostOsTooOld,
-        EngineLibrary.loadWithDiag(a, dylib_path, "26.2", null, &d_old),
-    );
-    try std.testing.expectEqualStrings("27.2", d_old.requiredOs());
-    try std.testing.expectEqualStrings("26.2", d_old.hostOs());
-    try std.testing.expectEqualStrings("", d_old.dlerrorSlice());
-
-    // 2. Direct checkMachoMinosForHost passes when host == 27.2, refuses when host == 26.2.
-    try EngineLibrary.checkMachoMinosForHost(a, dylib_path, "27.2", null);
-    try std.testing.expectError(
-        error.HostOsTooOld,
-        EngineLibrary.checkMachoMinosForHost(a, dylib_path, "26.2", null),
-    );
-
-    // 3. Fake host 27.2 passes the minos check; dlopen fails on the synthetic stub -> EngineLoadFailed + dlerror.
-    var d_ok: EngineLibrary.LoadDiag = .{};
-    try std.testing.expectError(
-        error.EngineLoadFailed,
-        EngineLibrary.loadWithDiag(a, dylib_path, "27.2", null, &d_ok),
-    );
-    try std.testing.expect(d_ok.dlerrorSlice().len > 0);
-}

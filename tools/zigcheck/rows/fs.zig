@@ -1453,13 +1453,6 @@ pub const rows = [_]Row{
                 .remover = "none: audited typed source",
             },
             .{
-                .site = .{ .path = "packages/quickpack/src/binary_inspect.zig", .decl = "readMachoMinosPath" },
-                .name = "typed",
-                .count = 1,
-                .reason = "CLI/engine explicit Mach-O dylib path minos inspection for OS-version refusal",
-                .remover = "none: audited typed source",
-            },
-            .{
                 .site = .{ .path = "packages/fsopen/src/plugin_boundary.zig", .decl = "resolveOpenedImageBaseDarwin" },
                 .name = "typed",
                 .count = 2,

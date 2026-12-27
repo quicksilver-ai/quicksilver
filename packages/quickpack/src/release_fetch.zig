@@ -63,7 +63,6 @@ pub const Error = error{
     TagMoved,
     ArchiveDigestMismatch,
     AmbiguousPrebuiltAsset,
-    HostOsTooOld,
     InvalidReleaseSignature,
     LockFlagConflict,
     CommandFailed,
@@ -224,55 +223,55 @@ pub const MetadataAsset = struct {
         freeBinaryEntries(a, self.binaries);
     }
 
-    pub const HostMatch = enum {
-        match,
-        no_match,
-        /// Every hardware/OS/arch/backend/ABI constraint matched, except `host.os_version < min_os`.
-        host_os_too_old,
-    };
-
     /// Evaluates every `#1641` constraint on a prebuilt asset against `host`.
     /// Unknown keys, missing required fields (`min_os` on macOS, `abi` for backend/model,
     /// `binaries`), unparseable versions, or unattested hardware features render the asset
-    /// `.no_match`. When every other constraint matches on macOS except `host.os_version < min_os`,
-    /// returns `.host_os_too_old` so `selectArchiveForHost` refuses cleanly instead of silently
-    /// falling back to a source build that would fail or JIT-compile on the older OS.
-    pub fn evaluateHostMatch(self: *const MetadataAsset, host: PrebuiltHost) HostMatch {
-        if (!self.is_prebuilt) return .no_match;
-        if (self.has_unknown_constraint) return .no_match;
-        const os_s = self.os orelse return .no_match;
-        const arch_s = self.arch orelse return .no_match;
-        if (!std.mem.eql(u8, os_s, host.os) or !std.mem.eql(u8, arch_s, host.arch)) return .no_match;
-        if (self.binaries.len == 0) return .no_match;
+    /// non-matching (fail-closed -> falls back to source build).
+    pub fn matchesHost(self: *const MetadataAsset, host: PrebuiltHost) bool {
+        return self.matchesExceptOsVersion(host) and (self.min_os == null or self.compareHostOs(host) != .lt);
+    }
 
-        // Validate min_os syntax/presence first (required on macOS, disallowed on Linux);
-        // defer the version comparison until hardware/ABI constraints are verified so a
-        // wrong-GPU or wrong-ABI asset never reports `host_os_too_old`.
-        var macos_too_old = false;
+    /// True if only the host's macOS version is too old for this asset.
+    fn needsNewerMacos(self: *const MetadataAsset, host: PrebuiltHost) bool {
+        return self.matchesExceptOsVersion(host) and self.min_os != null and self.compareHostOs(host) == .lt;
+    }
+
+    /// Compares the host's macOS version with `min_os`; `matchesExceptOsVersion` checked that both parse.
+    fn compareHostOs(self: *const MetadataAsset, host: PrebuiltHost) std.math.Order {
+        const host_v = binary_inspect.parseVersion(host.os_version).?;
+        return binary_inspect.compareVersion(host_v, binary_inspect.parseVersion(self.min_os.?).?);
+    }
+
+    fn matchesExceptOsVersion(self: *const MetadataAsset, host: PrebuiltHost) bool {
+        if (!self.is_prebuilt) return false;
+        if (self.has_unknown_constraint) return false;
+        const os_s = self.os orelse return false;
+        const arch_s = self.arch orelse return false;
+        if (!std.mem.eql(u8, os_s, host.os) or !std.mem.eql(u8, arch_s, host.arch)) return false;
+        if (self.binaries.len == 0) return false;
+
+        // min_os: required on macOS, disallowed on Linux.
         if (std.mem.eql(u8, os_s, "macos")) {
-            const min_os_s = self.min_os orelse return .no_match;
-            const req_v = binary_inspect.parseVersion(min_os_s) orelse return .no_match;
-            const host_v = binary_inspect.parseVersion(host.os_version) orelse return .no_match;
-            if (binary_inspect.compareVersion(host_v, req_v) == .lt) {
-                macos_too_old = true;
-            }
+            const min_os_s = self.min_os orelse return false;
+            if (binary_inspect.parseVersion(min_os_s) == null) return false;
+            if (binary_inspect.parseVersion(host.os_version) == null) return false;
         } else if (self.min_os != null) {
-            return .no_match;
+            return false;
         }
 
         // backend: when specified, must match active backend (exact or `<backend>-*` prefix).
         if (self.backend) |want_b| {
-            if (host.backend.len == 0) return .no_match;
+            if (host.backend.len == 0) return false;
             const eq = std.ascii.eqlIgnoreCase(host.backend, want_b);
             const pfx = host.backend.len > want_b.len and
                 std.ascii.eqlIgnoreCase(host.backend[0..want_b.len], want_b) and
                 host.backend[want_b.len] == '-';
-            if (!eq and !pfx) return .no_match;
+            if (!eq and !pfx) return false;
         }
 
         // gpu_families: when specified, host gpu_family must appear in the list.
         if (self.gpu_families.len > 0) {
-            if (host.gpu_family.len == 0) return .no_match;
+            if (host.gpu_family.len == 0) return false;
             var fam_ok = false;
             for (self.gpu_families) |fam| {
                 if (std.ascii.eqlIgnoreCase(fam, host.gpu_family)) {
@@ -280,54 +279,50 @@ pub const MetadataAsset = struct {
                     break;
                 }
             }
-            if (!fam_ok) return .no_match;
+            if (!fam_ok) return false;
         }
 
         // min_metal: "4.0" requires hardware-attested metal4; "3.2" requires macOS Metal.
         if (self.min_metal) |mm| {
             if (std.mem.eql(u8, mm, "4.0")) {
-                const prof = host.device_profile orelse return .no_match;
-                if (!prof.hasFeature("metal4")) return .no_match;
-                const orig = prof.featureOrigin("metal4") orelse return .no_match;
-                if (!orig.isProbed()) return .no_match;
+                const prof = host.device_profile orelse return false;
+                if (!prof.hasFeature("metal4")) return false;
+                const orig = prof.featureOrigin("metal4") orelse return false;
+                if (!orig.isProbed()) return false;
             } else if (std.mem.eql(u8, mm, "3.2")) {
-                if (!std.mem.eql(u8, host.os, "macos")) return .no_match;
+                if (!std.mem.eql(u8, host.os, "macos")) return false;
                 const is_metal_ep = std.ascii.eqlIgnoreCase(host.backend, "metal") or
                     std.ascii.startsWithIgnoreCase(host.backend, "metal-");
                 const has_metal_ep = if (host.device_profile) |p| p.hasEndpoint("metal") else false;
-                if (!is_metal_ep and !has_metal_ep) return .no_match;
+                if (!is_metal_ep and !has_metal_ep) return false;
             } else {
-                return .no_match;
+                return false;
             }
         }
 
         // required_features: every feature must be present; attested features require live probe provenance.
         if (self.required_features.len > 0) {
-            const prof = host.device_profile orelse return .no_match;
+            const prof = host.device_profile orelse return false;
             for (self.required_features) |feat| {
-                if (!prof.hasFeature(feat)) return .no_match;
+                if (!prof.hasFeature(feat)) return false;
                 if (quickdevice.profile.isAttestedFeature(feat)) {
-                    const orig = prof.featureOrigin(feat) orelse return .no_match;
-                    if (!orig.isProbed()) return .no_match;
+                    const orig = prof.featureOrigin(feat) orelse return false;
+                    if (!orig.isProbed()) return false;
                 }
             }
         }
 
         // abi: required by package kind via the single-owner kind-to-abi rule, plus host version equality.
         if (host.pkg_kind) |pk| {
-            if (!abiShapeMatchesKind(pk, self.abi)) return .no_match;
+            if (!abiShapeMatchesKind(pk, self.abi)) return false;
         }
         if (self.abi) |ab| {
-            if (ab.backend_abi) |v| if (v != host.host_backend_abi) return .no_match;
-            if (ab.engine_abi) |v| if (v != host.host_engine_abi) return .no_match;
-            if (ab.model_abi) |v| if (v != host.host_model_abi) return .no_match;
+            if (ab.backend_abi) |v| if (v != host.host_backend_abi) return false;
+            if (ab.engine_abi) |v| if (v != host.host_engine_abi) return false;
+            if (ab.model_abi) |v| if (v != host.host_model_abi) return false;
         }
 
-        return if (macos_too_old) .host_os_too_old else .match;
-    }
-
-    pub fn matchesHost(self: *const MetadataAsset, host: PrebuiltHost) bool {
-        return self.evaluateHostMatch(host) == .match;
+        return true;
     }
 };
 
@@ -467,30 +462,16 @@ pub const ReleaseMetadata = struct {
             };
         }
         var matched: ?*const MetadataAsset = null;
-        var too_old: ?*const MetadataAsset = null;
         for (self.assets.items) |*as| {
-            switch (as.evaluateHostMatch(host)) {
-                .no_match => continue,
-                .host_os_too_old => {
-                    if (too_old) |prev| {
-                        const prev_v = binary_inspect.parseVersion(prev.min_os.?).?;
-                        const cur_v = binary_inspect.parseVersion(as.min_os.?).?;
-                        if (binary_inspect.compareVersion(cur_v, prev_v) == .lt) too_old = as;
-                    } else {
-                        too_old = as;
-                    }
-                },
-                .match => {
-                    if (matched) |first| {
-                        std.debug.print(
-                            "qpk: ambiguous ready-built release '{s}': both '{s}' and '{s}' match this machine\n",
-                            .{ self.tag, first.name, as.name },
-                        );
-                        return error.AmbiguousPrebuiltAsset;
-                    }
-                    matched = as;
-                },
+            if (!as.matchesHost(host)) continue;
+            if (matched) |first| {
+                std.debug.print(
+                    "qpk: ambiguous ready-built release '{s}': both '{s}' and '{s}' match this machine\n",
+                    .{ self.tag, first.name, as.name },
+                );
+                return error.AmbiguousPrebuiltAsset;
             }
+            matched = as;
         }
         if (matched) |pb| {
             return .{
@@ -498,17 +479,17 @@ pub const ReleaseMetadata = struct {
                 .selection_note = try formatPrebuiltSelectionNoteAlloc(a, pb, host),
             };
         }
-        if (too_old) |pb| {
-            std.debug.print(
-                "qpk: ready-built package '{s}' ({s}) requires macOS {s} or newer (this machine runs macOS {s}); upgrade macOS or pass --from-source to build locally\n",
-                .{ self.package, pb.name, pb.min_os.?, host.os_version },
-            );
-            return error.HostOsTooOld;
-        }
         const src = self.findSourceArchive() orelse return null;
+        var needed_os: ?[]const u8 = null;
+        for (self.assets.items) |*as| {
+            if (as.needsNewerMacos(host)) needed_os = minVersionStr(needed_os, as.min_os);
+        }
         return .{
             .asset = src,
-            .selection_note = try a.dupe(u8, SOURCE_FALLBACK_NO_MATCH_NOTE),
+            .selection_note = if (needed_os) |v|
+                try std.fmt.allocPrint(a, "ready-built package needs macOS {s} or newer (this machine runs macOS {s}): building from source, needs Zig 0.17.1", .{ v, host.os_version })
+            else
+                try a.dupe(u8, SOURCE_FALLBACK_NO_MATCH_NOTE),
         };
     }
 
@@ -3227,57 +3208,35 @@ test "release_fetch (#1641): prebuilt constraint matrix (min_os, gpu_families, a
         try std.testing.expectEqualStrings("ready-built for darwin-arm64 metal apple10", ch.selection_note);
     }
 
-    // 2. macOS 26.1 (< min_os 26.2) -> refuses with HostOsTooOld (no silent source fallback);
-    //    explicit --from-source still selects the source archive.
+    // 2. macOS 26.1 (< min_os 26.2) -> source fallback.
     {
         var old_os = m5_host;
         old_os.os_version = "26.1";
-        try std.testing.expectError(error.HostOsTooOld, qmeta.selectArchiveForHost(a, old_os, false));
+        const want_note = "ready-built package needs macOS 26.2 or newer (this machine runs macOS 26.1): building from source, needs Zig 0.17.1";
+        var ch = (try qmeta.selectArchiveForHost(a, old_os, false)).?;
+        defer ch.deinit(a);
+        try std.testing.expect(!ch.asset.is_prebuilt);
+        try std.testing.expectEqualStrings(want_note, ch.selection_note);
 
-        var ch_src = (try qmeta.selectArchiveForHost(a, old_os, true)).?;
-        defer ch_src.deinit(a);
-        try std.testing.expect(!ch_src.asset.is_prebuilt);
-        try std.testing.expectEqualStrings(SOURCE_FALLBACK_FROM_SOURCE_NOTE, ch_src.selection_note);
-    }
+        // A replay of the default lock, which names no archive, does the same.
+        var replay = (try qmeta.selectLockedArchiveForHost(a, null, "qwen4", old_os, false)).?;
+        defer replay.deinit(a);
+        try std.testing.expect(!replay.asset.is_prebuilt);
+        try std.testing.expectEqualStrings(want_note, replay.selection_note);
 
-    // 2b. Fake host 26.2 against min_os 27.2 refuses with HostOsTooOld; 27.2 matches prebuilt;
-    //     explicit --from-source still works on 26.2; dual-asset (26.2 + 27.2) picks 26.2 on 26.2.
-    {
-        const q27_json =
-            \\{
-            \\  "schema": 1, "package": "qwen4", "version": "0.1.0", "tag": "qwen4-v0.1.0",
-            \\  "commit": "0123456789abcdef0123456789abcdef01234567", "source_archive": "qwen4-0.1.0-source.tar.gz",
-            \\  "assets": [
-            \\    {"name": "qwen4-0.1.0-source.tar.gz", "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", "kind": "source"},
-            \\    {"name": "qwen4-0.1.0-darwin-arm64-metal-apple10.tar.gz", "sha256": "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210", "kind": "prebuilt", "os": "macos", "arch": "arm64", "min_os": "27.2", "backend": "metal", "gpu_families": ["apple10"], "min_metal": "4.0", "required_features": ["metal4", "nax_bf16", "nax_int8"], "abi": {"engine_abi": 2, "model_abi": 3}, "binaries": [{"path": "zig-out/lib/libqwen4.dylib", "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}
-            \\  ]
-            \\}
-        ;
-        var q27 = try parseReleaseMetadataJsonAlloc(a, q27_json);
-        defer q27.deinit(a);
+        // On the wrong GPU, a newer macOS would not help, so the note does not name it.
+        old_os.gpu_family = "apple9";
+        var other_gpu = (try qmeta.selectArchiveForHost(a, old_os, false)).?;
+        defer other_gpu.deinit(a);
+        try std.testing.expectEqualStrings(SOURCE_FALLBACK_NO_MATCH_NOTE, other_gpu.selection_note);
 
-        // Fake host 26.2 -> refused before download (no silent source fallback).
-        try std.testing.expectError(error.HostOsTooOld, q27.selectArchiveForHost(a, m5_host, false));
-
-        // Explicit --from-source on 26.2 -> allowed.
-        var ch_src = (try q27.selectArchiveForHost(a, m5_host, true)).?;
-        defer ch_src.deinit(a);
-        try std.testing.expect(!ch_src.asset.is_prebuilt);
-
-        // Fake host 27.2 -> matches prebuilt.
-        var m5_27 = m5_host;
-        m5_27.os_version = "27.2";
-        var ch_ok = (try q27.selectArchiveForHost(a, m5_27, false)).?;
-        defer ch_ok.deinit(a);
-        try std.testing.expect(ch_ok.asset.is_prebuilt);
-
-        // Wrong GPU (Apple9) on 26.2 -> normal source fallback, NOT HostOsTooOld.
-        var m4_26 = m5_host;
-        m4_26.gpu_family = "apple9";
-        var ch_m4 = (try q27.selectArchiveForHost(a, m4_26, false)).?;
-        defer ch_m4.deinit(a);
-        try std.testing.expect(!ch_m4.asset.is_prebuilt);
-        try std.testing.expectEqualStrings(SOURCE_FALLBACK_NO_MATCH_NOTE, ch_m4.selection_note);
+        for ([_][]const u8{ "26.2", "26.2.1", "26.10", "27.0" }) |v| {
+            var new_os = m5_host;
+            new_os.os_version = v;
+            var ok = (try qmeta.selectArchiveForHost(a, new_os, false)).?;
+            defer ok.deinit(a);
+            try std.testing.expect(ok.asset.is_prebuilt);
+        }
     }
 
     // 3. Apple9 -> source fallback.

@@ -62,6 +62,7 @@ pub const rows = [_]Row{
         .scope = &.{ "src/", "packages/", "tools/zigcheck/", "tests/abi_facts_tests.zig" },
         .owners = &.{
             .{ .path = "packages/quickdevice/src/probe.zig" },
+            .{ .path = "packages/fsopen/src/plugin_boundary.zig", .decl = "hostMacosVersion" },
             .{ .path = "tools/zigcheck/rows/cap.zig", .decl = "rows" },
         },
         .allow = &.{},
@@ -80,6 +81,7 @@ pub const rows = [_]Row{
         .scope = &.{ "src/", "packages/", "tools/zigcheck/", "tests/abi_facts_tests.zig" },
         .owners = &.{
             .{ .path = "packages/quickdevice/src/probe.zig" },
+            .{ .path = "packages/fsopen/src/plugin_boundary.zig", .decl = "hostMacosVersion" },
             .{ .path = "tools/zigcheck/rows/cap.zig", .decl = "rows" },
         },
         .allow = &.{},
