@@ -2864,7 +2864,7 @@ def main():
         # Build supplied closure tarball for pkg-layout-cl.
         cl_tar = os.path.join(work, "pkg-layout-cl-0.1.0-source.tar.gz")
         run_cmd(
-            ["tar", "-C", repo_dir, "-czf", cl_tar, "LICENSE", "packages/pkg-layout-cl", "packages/pkg-layout-helper"],
+            ["tar", "-C", repo_dir, "-czf", cl_tar, "LICENSE", "quickpack.yaml", "packages/pkg-layout-cl", "packages/pkg-layout-helper"],
         )
         r_pub_cl = run_cmd(
             [
@@ -2949,6 +2949,16 @@ def main():
         run_cmd([qpk, "clean"], cwd=c_cl_ok, env=t20_env)
         run_cmd([qpk, "install", "--offline", "--endpoint", "cpu"], cwd=c_cl_ok, env=t20_env)
         assert os.path.isfile(os.path.join(c_cl_ok, ".quickpack/libs/my-cl-alias/packages/pkg-layout-helper/helper.txt"))
+
+        # `qpk add` takes the kind from the package, not from the repository's root quickpack.yaml in the closure.
+        c_cl_add = os.path.join(work, "consumer-t20-cl-add")
+        os.makedirs(c_cl_add)
+        with open(os.path.join(c_cl_add, "quickpack.yaml"), "w") as f:
+            f.write("package:\n  name: c-t20-add\n  version: 0.1.0\n  license: Apache-2.0\n")
+        run_cmd([qpk, "add", "--endpoint", "cpu", "github:demo/monorepo//packages/pkg-layout-cl@^0.1.0"], cwd=c_cl_add, env=t20_env)
+        cl_add_yaml = open(os.path.join(c_cl_add, "quickpack.yaml")).read()
+        assert "\nlibs:\n  pkg-layout-cl:" in cl_add_yaml, cl_add_yaml
+        assert os.path.isdir(os.path.join(c_cl_add, ".quickpack/libs/pkg-layout-cl/packages/pkg-layout-cl"))
 
         # A closure's build command runs in the package folder and can read a sibling.
         pdir_clb = os.path.join(repo_dir, "packages/pkg-layout-build")

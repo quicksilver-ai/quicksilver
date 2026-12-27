@@ -344,7 +344,7 @@ fn cmdAdd(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
         defer probed_entry.deinit(allocator);
         const probed_pkg = try store.packagePath(allocator, probe_root, dep.kind, dep.name);
         defer allocator.free(probed_pkg);
-        var pm_opt = try dep_manifest.loadDepManifestAt(allocator, io, probed_pkg);
+        var pm_opt = try dep_manifest.effectiveManifestAt(allocator, io, probed_pkg, probed_entry.adapter);
         defer if (pm_opt) |*pm| pm.deinit();
         if (pm_opt) |*pm| {
             if (pm.package_kind) |declared_kind| dep.kind = declared_kind;
@@ -2818,8 +2818,13 @@ fn validatePublishPackage(
             return error.NotStandalone;
         }
         break :blk_sa (bz_st != null);
-    } else blk_auto: {
-        const has_bz = try publish_gate.validateStandalonePackage(allocator, pkg_dir_h.fd, &m);
+    } else try publish_gate.validateStandalonePackage(allocator, pkg_dir_h.fd, &m);
+
+    const scan_target_dir = unpacked_archive_path orelse validate_dir;
+    const sec_policy_opt: ?*const scanner.SecurityPolicy = if (m.security_policy) |*sp| sp else null;
+    try fetcher.runParanoidScanWithWaivers(allocator, scan_target_dir, m.name, sec_policy_opt);
+    try release_fetch.verifySourceReleaseTreeHasNoBinaries(allocator, scan_target_dir, m.name);
+    if (source_archive_path == null) {
         try publish_release.buildAndVerifyAutoSourceArchive(
             allocator,
             io,
@@ -2832,13 +2837,7 @@ fn validatePublishPackage(
             stage_dir,
             tools.EnvLookup.fromEnvironMap(env_map),
         );
-        break :blk_auto has_bz;
-    };
-
-    const scan_target_dir = unpacked_archive_path orelse validate_dir;
-    const sec_policy_opt: ?*const scanner.SecurityPolicy = if (m.security_policy) |*sp| sp else null;
-    try fetcher.runParanoidScanWithWaivers(allocator, scan_target_dir, m.name, sec_policy_opt);
-    try release_fetch.verifySourceReleaseTreeHasNoBinaries(allocator, scan_target_dir, m.name);
+    }
 
     const lock_path = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ validate_dir, manifest.LOCK_FILE });
     defer allocator.free(lock_path);

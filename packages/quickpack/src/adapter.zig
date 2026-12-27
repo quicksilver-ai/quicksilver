@@ -1695,7 +1695,7 @@ test "error-path: synthesizeFromMonorepoClosure" {
     const ep = synth.manifest.?.entrypoints.get("default").?;
     try std.testing.expectEqualStrings("packages/subpkg/zig-out/lib/libsubpkg{ext}", ep.library);
     try std.testing.expectEqualStrings(
-        "cd 'packages/subpkg' && zig 'build' '-Dname=it'\"'\"'s'",
+        "cd 'packages/subpkg' && zig 'build' '-Dname=it'\\''s'",
         ep.build.?.by_os.macos.?.shell,
     );
     try std.testing.expectEqualStrings("cd 'packages/subpkg' && make lib", ep.build.?.by_os.linux.?.shell);
