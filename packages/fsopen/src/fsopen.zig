@@ -325,16 +325,24 @@ fn mapPosixOpenErr(err: anyerror) Error {
 
 /// Calls OS `openat` directly so `EROFS`, `ENOSPC`, `EDQUOT`, `EACCES`, and `EPERM`
 /// always map deterministically via `mapErrno` without collapsing into `error.Unexpected`.
+///
+/// macOS can fail with `ENOENT` when several processes create the same new file at once, so an
+/// open with `CREAT` is tried again. The number of tries ends it when the folder itself is gone.
 fn openatRaw(dir_fd: Fd, file_path: [*:0]const u8, flags: std.posix.O, mode: std.posix.mode_t) Error!Fd {
     const openat_sym = if (builtin.os.tag == .linux and builtin.link_libc and @hasDecl(std.posix.system, "openat64"))
         std.posix.system.openat64
     else
         std.posix.system.openat;
+    var create_tries_left: u32 = if (builtin.os.tag == .macos and flags.CREAT) 100 else 0;
     while (true) {
         const rc = openat_sym(dir_fd, file_path, flags, mode);
         const e = std.posix.errno(rc);
         if (e == .SUCCESS) return @intCast(rc);
         if (e == .INTR) continue;
+        if (e == .NOENT and create_tries_left > 0) {
+            create_tries_left -= 1;
+            continue;
+        }
         return mapErrno(e);
     }
 }
