@@ -350,6 +350,12 @@ fn cmdAdd(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     const dep_name = try allocator.dupe(u8, dep.name);
     defer allocator.free(dep_name);
 
+    const replaced: ?[]u8 = if (m.findDepConst(dep_name)) |old|
+        (if (sameSource(old, &dep)) null else try old.formatSourceDisplayAlloc(allocator))
+    else
+        null;
+    defer if (replaced) |r| allocator.free(r);
+
     _ = m.removeDep(dep.name);
     try m.deps.append(allocator, dep);
     dep_owned = false;
@@ -378,6 +384,16 @@ fn cmdAdd(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     } else {
         std.debug.print("qpk: added '{s}' to {s}\n", .{ dep_name, manifest.MANIFEST_FILE });
     }
+    if (replaced) |was| std.debug.print("qpk: replaced '{s}' (was {s}); use --name to keep both\n", .{ dep_name, was });
+}
+
+/// Whether two entries name the same package, whatever version they ask for.
+fn sameSource(a: *const manifest.DepSpec, b: *const manifest.DepSpec) bool {
+    return a.source == b.source and
+        std.mem.eql(u8, a.repo orelse "", b.repo orelse "") and
+        std.mem.eql(u8, a.url orelse "", b.url orelse "") and
+        std.mem.eql(u8, a.path orelse "", b.path orelse "") and
+        std.mem.eql(u8, a.subdir orelse "", b.subdir orelse "");
 }
 
 /// Reads the kind of a new dependency from its package, with the host and trusted publishers

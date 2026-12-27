@@ -3,7 +3,9 @@
 
 const std = @import("std");
 const qs = @import("quicksilver");
+const raw_enc = @import("raw_encoder_vtable");
 const quickmlx = @import("quickmlx");
+const RawEncVt = raw_enc.Table(qs.Error, qs.backend.ReplayCmd, qs.backend.ReplayBind, qs.backend.ReplayPatchTensor);
 const test_operands = @import("qs_test_support").test_operands;
 const fsopen = @import("fsopen");
 const quickweights = @import("quickweights");
@@ -2016,7 +2018,7 @@ test "gpu: residency probe-vs-queue agreement and QS_METAL_MAX_INLINE_BYTES repl
         }
 
         // 2. Live Metal `qs_encoder_replay_batch` rejects inline bytes > `QS_METAL_MAX_INLINE_BYTES` (4096).
-        const replay_batch = qs.backend.metal.vtable.encReplayBatch.?;
+        const replay_batch = RawEncVt.unwrap(qs.backend.metal.vtable._raw_enc_vt).encReplayBatch.?;
         const noop_msl =
             \\#include <metal_stdlib>
             \\using namespace metal;

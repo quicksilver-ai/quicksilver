@@ -84,9 +84,10 @@ pub fn parseSpec(
         dep.subdir = dup;
     }
     if (dep.files.items.len == 0) {
-        const files = short_names.closureFilesFor(&dep);
-        try dep.files.ensureTotalCapacity(a, files.len);
-        for (files) |rel| dep.files.appendAssumeCapacity(try a.dupe(u8, rel));
+        if (short_names.closureEntryFor(&dep)) |entry| {
+            try dep.files.ensureTotalCapacity(a, entry.closure_files.len);
+            for (entry.closure_files) |rel| dep.files.appendAssumeCapacity(try a.dupe(u8, rel));
+        }
     }
     return dep;
 }

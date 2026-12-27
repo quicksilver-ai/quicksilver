@@ -1,0 +1,2 @@
+backends = hip
+modes = precise

@@ -4,6 +4,8 @@
 # 1. `qpk add` takes the package and its neighbours, and keeps the folders of the repository.
 # 2. The installed files are enough to build the library and the command.
 # 3. A second machine installs the same files from the lock, and the lock does not change.
+# 4. qpk builds the library.
+# 5. A later commit brings its own list of neighbours; one that leaves out the package is refused.
 set -euo pipefail
 
 repo_root=$(cd "$(dirname "$0")/.." && pwd)
@@ -82,3 +84,39 @@ grep -q 'monorepo_closure' "$work/pins-before"
 grep -q 'prepared_sha256' "$work/pins-before"
 diff "$work/pins-before" "$work/pins-after"
 echo "PASS 4: qpk builds the library, and the lock pins the same source"
+
+# A later commit needs one more package and has lost one of the old paths. The project still has the
+# list of the first commit in quickpack.yaml; the list in the new commit counts.
+mkdir "$source_repo/scripts"
+{
+  printf 'section_of_a_newer_qpk\tpackages/unknown\n'
+  for path in LICENSE packages/fsopen packages/qsenv packages/qsgate packages/qslifecycle packages/qsyaml packages/quickdevice; do
+    printf 'quickdevice_files\t%s\n' "$path"
+  done
+} > "$source_repo/scripts/qpk-paths.tsv"
+rm "$source_repo/THIRD-PARTY-MLX.txt"
+git -C "$source_repo" add -A
+git -C "$source_repo" -c user.email=test@example.invalid -c user.name=fixture commit -q --no-gpg-sign -m later
+later=$(git -C "$source_repo" rev-parse HEAD)
+use_machine three
+sed "s/$commit/$later/" "$work/one/app/quickpack.yaml" > quickpack.yaml
+grep -q "$later" quickpack.yaml
+grep -q 'THIRD-PARTY-MLX.txt' quickpack.yaml
+"$qpk" lock
+"$qpk" install --no-build
+[ -f "$tree/packages/qslifecycle/build.zig" ] || { echo "FAIL: the list of the new commit was not used" >&2; exit 1; }
+"$qpk" verify
+echo "PASS 5: a later commit brings its own list"
+
+printf 'quickdevice_files\tpackages/fsopen\n' > "$source_repo/scripts/qpk-paths.tsv"
+git -C "$source_repo" add -A
+git -C "$source_repo" -c user.email=test@example.invalid -c user.name=fixture commit -q --no-gpg-sign -m broken
+broken=$(git -C "$source_repo" rev-parse HEAD)
+sed "s/$later/$broken/" quickpack.yaml > next.yaml
+mv next.yaml quickpack.yaml
+if "$qpk" lock > log 2>&1; then
+  echo "FAIL: a list without the package itself was accepted" >&2
+  exit 1
+fi
+grep -q "does not list 'packages/quickdevice'" log
+echo "PASS 6: a list without the package itself is refused"

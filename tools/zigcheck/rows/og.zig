@@ -59,6 +59,7 @@ pub const rows = [_]Row{
             .{ .path = "src/backend/metal.zig" },
             .{ .path = "src/backend/rdna4_hsa.zig" },
             .{ .path = "src/backend/registry.zig" },
+            .{ .path = "src/backend/plugin_export.zig" },
             .{ .path = "src/device.zig" },
             .{ .path = "src/root.zig", .decl = "Context.initFromDeviceAndStream" },
             .{ .path = "src/root.zig", .decl = "Context.commitResidency" },

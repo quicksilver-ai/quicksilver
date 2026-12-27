@@ -4,8 +4,10 @@
 
 const std = @import("std");
 const qs = @import("quicksilver");
+const raw_enc = @import("raw_encoder_vtable");
 const quickmlx = @import("quickmlx");
 const ops_host = @import("quickgroup_ops_host");
+const RawEncVt = raw_enc.Table(qs.Error, qs.backend.ReplayCmd, qs.backend.ReplayBind, qs.backend.ReplayPatchTensor);
 
 test {
     _ = @import("op_contract_tests.zig");
@@ -203,16 +205,18 @@ test "PG-V2b (#531): ConstRing routes residency add/remove/commit through ctx.qu
             .cmdSignalEvent = cmdEv,
             .cmdBeginCompute = cmdBeginComp,
             .cmdBeginComputeConcurrent = null,
-            .encSetKernel = encSetK,
-            .encSetBuffer = encSetB,
-            .encSetBuffers = null,
-            .encReplayBatch = null,
-            .encSetBytes = encSetBy,
-            .encSetSharedMem = encSetSm,
-            .encBarrier = noop1,
-            .encLaunchBlocks = encLaunch,
-            .encLaunchThreads = encLaunch,
-            .encEnd = noop1,
+            ._raw_enc_vt = (&RawEncVt{
+                .encSetKernel = encSetK,
+                .encSetBuffer = encSetB,
+                .encSetBuffers = null,
+                .encReplayBatch = null,
+                .encSetBytes = encSetBy,
+                .encSetSharedMem = encSetSm,
+                .encBarrier = noop1,
+                .encLaunchBlocks = encLaunch,
+                .encLaunchThreads = encLaunch,
+                .encEnd = noop1,
+            }).erase(),
             .cmdAddCompletedHandler = cmdAddCompleted,
             .cmdCommitAsync = cmdCommit,
             .cmdWait = cmdWait,
@@ -830,16 +834,18 @@ test "native ops keep main math mode when setMathOrder(.mlx) is active; mlx_abi 
             .cmdSignalEvent = cmdSigEv,
             .cmdBeginCompute = cmdBeginCompute,
             .cmdBeginComputeConcurrent = cmdBeginCompute,
-            .encSetKernel = encSetKernel,
-            .encSetBuffer = encSetBuffer,
-            .encSetBuffers = encSetBuffers,
-            .encReplayBatch = encReplayBatch,
-            .encSetBytes = encSetBytes,
-            .encSetSharedMem = encSetShared,
-            .encBarrier = encBarrier,
-            .encLaunchBlocks = encLaunchBlocks,
-            .encLaunchThreads = encLaunchThreads,
-            .encEnd = noop1,
+            ._raw_enc_vt = (&RawEncVt{
+                .encSetKernel = encSetKernel,
+                .encSetBuffer = encSetBuffer,
+                .encSetBuffers = encSetBuffers,
+                .encReplayBatch = encReplayBatch,
+                .encSetBytes = encSetBytes,
+                .encSetSharedMem = encSetShared,
+                .encBarrier = encBarrier,
+                .encLaunchBlocks = encLaunchBlocks,
+                .encLaunchThreads = encLaunchThreads,
+                .encEnd = noop1,
+            }).erase(),
             .cmdAddCompletedHandler = cmdAddCompletedHandler,
             .cmdCommitAsync = cmdCommitAsync,
             .cmdWait = cmdWait,
@@ -1044,24 +1050,33 @@ const WindowLog = struct {
     }
 
     vt: qs.backend.VTable = undefined,
+    enc_vt: RawEncVt = undefined,
     engine: wave.WaveEngine = .{ .enabled = true },
     window: Window = undefined,
     enc: qs.Encoder = undefined,
 
     fn start(self: *WindowLog, cap: usize) void {
         log = .empty;
-        self.vt.encSetKernel = setKernel;
-        self.vt.encSetBuffer = setBuffer;
-        self.vt.encSetBytes = setBytes;
-        self.vt.encSetSharedMem = setSharedMem;
-        self.vt.encBarrier = barrier;
-        self.vt.encLaunchBlocks = launch;
-        self.vt.encLaunchThreads = launch;
-        self.vt.encEnd = end;
+        self.enc_vt = .{
+            .encSetKernel = setKernel,
+            .encSetBuffer = setBuffer,
+            .encSetBuffers = null,
+            .encReplayBatch = null,
+            .encSetBytes = setBytes,
+            .encSetSharedMem = setSharedMem,
+            .encBarrier = barrier,
+            .encLaunchBlocks = launch,
+            .encLaunchThreads = launch,
+            .encEnd = end,
+        };
+        self.vt._raw_enc_vt = self.enc_vt.erase();
         self.window.init(&self.vt, &self.engine, cap);
         self.enc.raw = &raw;
         self.enc.vt = &self.vt;
         self.window.open(&self.enc);
+    }
+    fn encOps(self: *const WindowLog) *const RawEncVt {
+        return RawEncVt.unwrap(self.enc.vt._raw_enc_vt);
     }
     fn stop(self: *WindowLog) void {
         self.window.deinit();
@@ -1073,14 +1088,14 @@ const WindowLog = struct {
         self.commands(id, bound);
     }
     fn commands(self: *WindowLog, id: usize, bound: []const usize) void {
-        self.enc.vt.encSetKernel(&raw, @ptrFromInt(id));
-        for (bound, 0..) |b, slot| self.enc.vt.encSetBuffer(&raw, @ptrFromInt(b), 0, @intCast(slot));
+        self.encOps().encSetKernel(&raw, @ptrFromInt(id));
+        for (bound, 0..) |b, slot| self.encOps().encSetBuffer(&raw, @ptrFromInt(b), 0, @intCast(slot));
         const v: u8 = @truncate(id); // gone after this call: the window must have copied it
-        self.enc.vt.encSetBytes(&raw, &v, 1, 9);
-        self.enc.vt.encLaunchThreads(&raw, .{ 1, 1, 1 }, .{ 1, 1, 1 });
+        self.encOps().encSetBytes(&raw, &v, 1, 9);
+        self.encOps().encLaunchThreads(&raw, .{ 1, 1, 1 }, .{ 1, 1, 1 });
     }
     fn close(self: *WindowLog) void {
-        self.enc.vt.encEnd(&raw);
+        self.encOps().encEnd(&raw);
     }
     fn r(b: usize) wave.BufferRef {
         return .{ .buf_raw = b };
@@ -1167,7 +1182,7 @@ test "order window: random programs keep every conflicting pair in order with a 
             for (rs) |*x| x.* = .{ .buf_raw = 16 * (1 + rnd.uintLessThan(usize, 24)), .is_write = false };
             rs[2].is_write = true;
             t.op(@intCast(i + 1), rs, &.{});
-            if (rnd.uintLessThan(u8, 12) == 0) for (0..150) |_| t.enc.vt.encLaunchThreads(&L.raw, .{ 1, 1, 1 }, .{ 1, 1, 1 });
+            if (rnd.uintLessThan(u8, 12) == 0) for (0..150) |_| t.encOps().encLaunchThreads(&L.raw, .{ 1, 1, 1 }, .{ 1, 1, 1 });
         }
         t.close();
         spilled += t.window.n_spilled;
@@ -1458,7 +1473,7 @@ test "order window: the usual program order of an MLP fuses" {
     t.window.noteRead(u);
     t.op(4, &.{ L.r(48), L.r(64), L.w(80) }, &.{}); // act
     try std.testing.expect(t.window.beginAlt(&t.enc, &.{ g, u }));
-    t.enc.vt.encSetKernel(&L.raw, @ptrFromInt(9));
+    t.encOps().encSetKernel(&L.raw, @ptrFromInt(9));
     t.window.endAlt(&t.enc, true);
     ow.noteFreed(g);
     ow.noteFreed(u);
@@ -1506,9 +1521,9 @@ test "order window: an operation that is too large for its record is sent whole,
             else => 90,
         };
         for (0..extra) |i| switch (case) {
-            0 => t.enc.vt.encLaunchThreads(&L.raw, .{ 1, 1, 1 }, .{ 1, 1, 1 }),
-            1 => t.enc.vt.encSetBytes(&L.raw, &big, big.len, 1),
-            else => t.enc.vt.encSetBuffer(&L.raw, @ptrFromInt(16 * (i + 500)), 0, 1),
+            0 => t.encOps().encLaunchThreads(&L.raw, .{ 1, 1, 1 }, .{ 1, 1, 1 }),
+            1 => t.encOps().encSetBytes(&L.raw, &big, big.len, 1),
+            else => t.encOps().encSetBuffer(&L.raw, @ptrFromInt(16 * (i + 500)), 0, 1),
         };
         t.op(3, &.{ L.r(16), L.w(64) }, &.{}); // independent, but it stays behind the large one
         t.close();
@@ -1533,7 +1548,7 @@ test "order window: threadgroup memory of one operation does not reach its new n
     t.start(8);
     defer t.stop();
     t.op(1, &.{L.w(16)}, &.{});
-    t.enc.vt.encSetSharedMem(&L.raw, 128, 3);
+    t.encOps().encSetSharedMem(&L.raw, 128, 3);
     t.op(2, &.{L.w(32)}, &.{});
     t.window.beginDirect(&t.enc);
     try std.testing.expect(t.enc.vt == &t.vt);
@@ -1588,7 +1603,7 @@ test "custom_kernel: CbC reflection encoder invariants (written_slots OR, null r
         try rec.setTensorReadOnly(t_a, 0);
         try rec.setTensor(t_out, 1);
         try std.testing.expectError(qs.Error.UnsupportedOperation, rec.launchThreads(qs.op_contract.mintTestTicket(), .{ 4, 1, 1 }, .{ 4, 1, 1 }));
-        try std.testing.expectEqual(@as(usize, 0), graph.cmds.items.len);
+        try std.testing.expectEqual(@as(usize, 0), graph.cmdCount());
     }
 
     // 2. Inline bind (`setBytes` or `inline_ptr`) of a reflected written slot is refused at bind time.
@@ -1638,11 +1653,11 @@ test "custom_kernel: CbC reflection encoder invariants (written_slots OR, null r
         try rec.setTensorReadOnly(t_b, 2); // both ro -> false
         try rec.setTensor(t_out, 3); // both writable -> true
         try rec.launchThreads(qs.op_contract.mintTestTicket(), .{ 4, 1, 1 }, .{ 4, 1, 1 });
-        try std.testing.expectEqual(@as(usize, 4), graph.bindings.items.len);
-        try std.testing.expect(graph.bindings.items[0].is_write);
-        try std.testing.expect(graph.bindings.items[1].is_write);
-        try std.testing.expect(!graph.bindings.items[2].is_write);
-        try std.testing.expect(graph.bindings.items[3].is_write);
+        try std.testing.expectEqual(@as(usize, 4), graph.bindingCount());
+        try std.testing.expect(graph.bindingAt(0).?.is_write);
+        try std.testing.expect(graph.bindingAt(1).?.is_write);
+        try std.testing.expect(!graph.bindingAt(2).?.is_write);
+        try std.testing.expect(graph.bindingAt(3).?.is_write);
     }
 
     // 4. Dispatch-time guard isolation (`checkCustomKernelDispatchAllowed`): binding inline bytes
@@ -4604,7 +4619,8 @@ test "#1369: captureStart / captureStop route through hal.VTable and QsBackendVT
         v.captureStop = Rec.capStop;
         break :blk v;
     };
-    const exported = reg.exportZigVTable(&vt_src, "0.1.0");
+    const plugin_export = @import("backend_plugin_export");
+    const exported = plugin_export.exportZigVTable(&vt_src, "0.1.0");
     try std.testing.expect(exported.capture_start != null);
     try std.testing.expect(exported.capture_stop != null);
 
@@ -5214,7 +5230,9 @@ test "#1231 Row 5: swallowed stream-drain flush error leaves no ErrFrame or glob
     Stub.vt = qs.backend.stubVTable(.metal);
     Stub.vt.cmdBegin = Stub.noopBegin;
     Stub.vt.cmdBeginCompute = Stub.noopEncoder;
-    Stub.vt.encEnd = Stub.noopEnd;
+    var stub_enc_vt = RawEncVt.unwrap(Stub.vt._raw_enc_vt).*;
+    stub_enc_vt.encEnd = Stub.noopEnd;
+    Stub.vt._raw_enc_vt = stub_enc_vt.erase();
     Stub.vt.cmdSignalEvent = Stub.noopSig;
     Stub.vt.cmdAddCompletedHandler = Stub.noopAddHandler;
     Stub.vt.cmdCommitAsync = Stub.failCommit;

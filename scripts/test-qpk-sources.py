@@ -724,6 +724,15 @@ class PackageArguments(unittest.TestCase):
         self.call("add", "qsrv", "--version", "^2.0.0", reject=True)
         self.assertEqual(self.manifest.read_bytes(), before)
 
+    def test_add_says_what_it_replaces(self):
+        for parent in ("x", "y"):
+            (self.root/parent).mkdir()
+            self.package(f"{parent}/util", self.declared("  kind: lib\n", "util"))
+        said = "replaced 'util' (was path:../x/util); use --name to keep both"
+        self.assertNotIn("replaced", self.call("add", "../x/util").stderr)
+        self.assertNotIn("replaced", self.call("add", "../x/util").stderr)
+        self.assertIn(said, self.call("add", "../y/util").stderr)
+
     def test_short_name_reaches_declared_package(self):
         before = self.pin_quickserve()
         for command in (("lock",), ("approve", "--update"), ("update",), ("why",), ("path",), ("inspect",),
