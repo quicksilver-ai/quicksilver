@@ -534,6 +534,21 @@ fn fetchHfFileList(allocator: Allocator, io: std.Io, hf_base: []const u8, repo: 
     return FetchError.CommandFailed;
 }
 
+/// The download URL of one file. Characters like `#`, `?` and `%` in `path` must not change which file it names.
+fn hfFileUrlAlloc(allocator: Allocator, hf_base: []const u8, repo: []const u8, rev: []const u8, path: []const u8) Allocator.Error![]u8 {
+    var url: std.ArrayListUnmanaged(u8) = .empty;
+    errdefer url.deinit(allocator);
+    try url.print(allocator, "{s}/{s}/resolve/{s}/", .{ hf_base, repo, rev });
+    for (path) |c| {
+        if (std.ascii.isAlphanumeric(c) or std.mem.indexOfScalar(u8, "/-._~", c) != null) {
+            try url.append(allocator, c);
+        } else {
+            try url.print(allocator, "%{X:0>2}", .{c});
+        }
+    }
+    return url.toOwnedSlice(allocator);
+}
+
 /// Downloads a single Hugging Face file into `<partial_dir>/tree/<rel_dest>` via isolated
 /// `<partial_dir>/parts/<sha256(rel_dest)>.part` with:
 /// - Files WITH a cryptographic `expected_sha256` (from `files:` pin map or HF `lfs.oid`):
@@ -5026,12 +5041,12 @@ pub fn installDepWithOptions(
                         if (pf.source_repo) |sr| {
                             const srev = pf.source_rev orelse return FetchError.MissingSourceField;
                             const spath = pf.source_path orelse pf.dest;
-                            const dl_url = try std.fmt.allocPrint(allocator, "{s}/{s}/resolve/{s}/{s}", .{ hf_base, sr, srev, spath });
+                            const dl_url = try hfFileUrlAlloc(allocator, hf_base, sr, srev, spath);
                             defer allocator.free(dl_url);
                             try downloadHfFileResumable(allocator, io, dep.name, partial_dir, partial_dir_handle.fd, pf.dest, dl_url, &pf.sha256, null, HF_EXTRA_FILE_MAX_BYTES, options.tool_env, options.lock_fd);
                         } else {
                             const entry = tree_map.get(pf.dest).?;
-                            const dl_url = try std.fmt.allocPrint(allocator, "{s}/{s}/resolve/{s}/{s}", .{ hf_base, repo, rev, entry.fpath });
+                            const dl_url = try hfFileUrlAlloc(allocator, hf_base, repo, rev, entry.fpath);
                             defer allocator.free(dl_url);
                             try downloadHfFileResumable(allocator, io, dep.name, partial_dir, partial_dir_handle.fd, pf.dest, dl_url, &pf.sha256, entry.max_filesize, entry.max_filesize, options.tool_env, options.lock_fd);
                         }
@@ -5062,7 +5077,7 @@ pub fn installDepWithOptions(
                         matched_files += 1;
 
                         const info = try extractHfTreeItem(dep.name, rel_dest, fpath, item.object);
-                        const dl_url = try std.fmt.allocPrint(allocator, "{s}/{s}/resolve/{s}/{s}", .{ hf_base, repo, rev, info.fpath });
+                        const dl_url = try hfFileUrlAlloc(allocator, hf_base, repo, rev, info.fpath);
                         defer allocator.free(dl_url);
 
                         try downloadHfFileResumable(allocator, io, dep.name, partial_dir, partial_dir_handle.fd, rel_dest, dl_url, info.lfs_oid, info.max_filesize, info.max_filesize, options.tool_env, options.lock_fd);
@@ -10989,6 +11004,19 @@ fn testProbeLowestFd() c_int {
     return fd;
 }
 
+test "error-path: fetchHfFileList" {
+    const qsgate = @import("qsgate");
+    const runs = try qsgate.run(struct {
+        fn work(a: Allocator) !void {
+            // The URL is refused before curl starts.
+            if (fetchHfFileList(a, std.testing.io, "http://example.com", "o/r", "x", .{})) |_| {
+                return error.TestUnexpectedResult;
+            } else |err| if (err != FetchError.InsecureUrl) return err;
+        }
+    }.work, .{});
+    try std.testing.expect(runs >= 2);
+}
+
 test "error-path: HfFileList.addPage" {
     const qsgate = @import("qsgate");
     const base = "https://huggingface.co";
@@ -11013,6 +11041,18 @@ test "error-path: HfFileList.addPage" {
     try std.testing.expectError(FetchError.CommandFailed, list.addPage(gpa, base, body)); // no headers
     try std.testing.expectError(FetchError.IoFailed, list.addPage(gpa, base, "HTTP/2 200 \r\n\r\n{}"));
     try std.testing.expectError(FetchError.InsecureUrl, list.addPage(gpa, "https://example.com", head ++ body));
+}
+
+test "error-path: hfFileUrlAlloc" {
+    const qsgate = @import("qsgate");
+    const runs = try qsgate.run(struct {
+        fn work(a: Allocator) !void {
+            const url = try hfFileUrlAlloc(a, "https://huggingface.co", "o/r", "main", "sub/a#b?c%41 d.json");
+            defer a.free(url);
+            try std.testing.expectEqualStrings("https://huggingface.co/o/r/resolve/main/sub/a%23b%3Fc%2541%20d.json", url);
+        }
+    }.work, .{});
+    try std.testing.expect(runs >= 2);
 }
 
 test "error-path: commitFileListAlloc, checkFileList" {

@@ -1770,6 +1770,8 @@ pub fn isSuccessfulDownloadHttpCode(raw: []const u8, allow_206: bool) bool {
     return code == 200 or (allow_206 and code == 206);
 }
 
+const CURL_FLAGS = [_][]const u8{ "-q", "-fsS", "-g", "-L", "--connect-timeout", "30", "--speed-limit", "1024", "--speed-time", "60" };
+
 /// Runs an external tool according to its comptime `Purpose` policy row.
 pub fn run(allocator: Allocator, io: std.Io, purpose: Purpose, args: Args) Error!RunResult {
     if (purpose == .git_publish_batch) return Error.IoFailed;
@@ -1850,27 +1852,15 @@ pub fn run(allocator: Allocator, io: std.Io, purpose: Purpose, args: Args) Error
                     "--speed-time",
                     "60",
                 }
+            else if (args.include_headers)
+                // Without the last flag, the answer of an HTTPS proxy comes first and looks like the response.
+                &(CURL_FLAGS ++ [_][]const u8{ "-i", "--suppress-connect-headers" })
             else
-                &.{
-                    "-q",
-                    "-fsS",
-                    "-g",
-                    "-L",
-                    "--connect-timeout",
-                    "30",
-                    "--speed-limit",
-                    "1024",
-                    "--speed-time",
-                    "60",
-                };
+                &CURL_FLAGS;
             try argv.appendSlice(allocator, curl_base_flags);
             switch (proto) {
                 .https => try argv.appendSlice(allocator, &.{ "--proto", "=https", "--proto-redir", "=https" }),
                 .loopback_http => try argv.appendSlice(allocator, &.{ "--proto", "=http", "--proto-redir", "=http", "--noproxy", "127.0.0.1" }),
-            }
-            if (purpose == .hf_api and args.include_headers) {
-                // Without the second flag, the answer of an HTTPS proxy comes first and looks like the response.
-                try argv.appendSlice(allocator, &.{ "-i", "--suppress-connect-headers" });
             }
             if (purpose == .hf_download) {
                 if (args.resume_partial) {
