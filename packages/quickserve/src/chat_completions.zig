@@ -491,8 +491,9 @@ fn stripPassthroughMarkersAlloc(
 
 fn textEndFrom(finish_reason: []const u8, stopped_by_seq: bool) tokenizer.TextEnd {
     if (stopped_by_seq) return .stop_string;
+    if (std.mem.eql(u8, finish_reason, "stop")) return .model_stop;
     if (std.mem.eql(u8, finish_reason, "length")) return .length;
-    return .model_stop;
+    return .aborted;
 }
 
 const HeldToolDelta = struct {

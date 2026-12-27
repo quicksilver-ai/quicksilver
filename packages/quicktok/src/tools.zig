@@ -24,6 +24,8 @@ pub const TextEnd = enum {
     length,
     /// Generation was stopped by a client-supplied `stop` string.
     stop_string,
+    /// Any other end, such as a cancelled request.
+    aborted,
 };
 
 /// Result of `parseToolCallsFromContentAlloc`: accepted calls plus any visible text that
@@ -196,13 +198,51 @@ fn stripEmptyAtemWrappersAlloc(allocator: Allocator, text: []const u8) Allocator
     return out.toOwnedSlice(allocator);
 }
 
+/// Length of the Muse header (`[<|start|>][assistant] to=<recipient><|message|>`) that `seg`
+/// starts with; 0 when it starts with none.
+fn museHeaderLen(seg: []const u8) usize {
+    return switch (muse_mod.museThinkOpenerAt(seg)) {
+        .self_opened, .direct => |len| len,
+        .not_muse, .growing => 0,
+    };
+}
+
+fn hasMuseHeader(text: []const u8) bool {
+    var seg_start: usize = 0;
+    while (true) {
+        if (museHeaderLen(text[seg_start..]) > 0) return true;
+        seg_start = std.mem.indexOfPos(u8, text, seg_start + 1, muse_mod.MUSE_START_TAG) orelse return false;
+    }
+}
+
+/// Remove Inkling message framing from the text around accepted calls, one line per message.
+/// Text with no Inkling call marker is returned unchanged.
+fn stripInklingChannelFramingAlloc(allocator: Allocator, text: []const u8) Allocator.Error![]u8 {
+    if (std.mem.indexOf(u8, text, inkling_mod.INKLING_INVOKE_TAG) == null) return allocator.dupe(u8, text);
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    var messages = std.mem.splitSequence(u8, text, inkling_mod.INKLING_MODEL_TAG);
+    while (messages.next()) |message| {
+        const body = try stripMarkersAlloc(allocator, message, &.{
+            inkling_mod.INKLING_TEXT_TAG,
+            inkling_mod.INKLING_INVOKE_TAG,
+            inkling_mod.INKLING_END_TAG,
+        });
+        defer allocator.free(body);
+        const trimmed = std.mem.trim(u8, body, " \t\r\n");
+        if (trimmed.len == 0) continue;
+        if (out.items.len > 0) try out.append(allocator, '\n');
+        try out.appendSlice(allocator, trimmed);
+    }
+    return out.toOwnedSlice(allocator);
+}
+
 /// Remove Muse channel headers (`<|start|>...<|message|>` / leading `to=...<|message|>`)
 /// and end markers (`<|eom|>`, `<|eot|>`) from remaining non-call content so channel
 /// headers never leak when a Muse reply mixes a whole call and a cut/unreadable call.
+/// Text with no Muse segment header is returned unchanged: its markers are the model's own text.
 fn stripMuseChannelFramingAlloc(allocator: Allocator, text: []const u8) Allocator.Error![]u8 {
-    if (std.mem.indexOf(u8, text, muse_mod.MUSE_MSG_TAG) == null or
-        std.mem.indexOf(u8, text, "<|channel|>") != null)
-    {
+    if (!hasMuseHeader(text) or std.mem.indexOf(u8, text, "<|channel|>") != null) {
         return allocator.dupe(u8, text);
     }
     var out: std.ArrayList(u8) = .empty;
@@ -211,10 +251,7 @@ fn stripMuseChannelFramingAlloc(allocator: Allocator, text: []const u8) Allocato
     while (seg_start < text.len) {
         const next = std.mem.indexOfPos(u8, text, seg_start + 1, muse_mod.MUSE_START_TAG) orelse text.len;
         const seg = text[seg_start..next];
-        const body_raw = if (std.mem.indexOf(u8, seg, muse_mod.MUSE_MSG_TAG)) |msg_rel|
-            seg[msg_rel + muse_mod.MUSE_MSG_TAG.len ..]
-        else
-            seg;
+        const body_raw = seg[museHeaderLen(seg)..];
         const no_marks = try stripMarkersAlloc(allocator, body_raw, &.{
             muse_mod.MUSE_START_TAG,
             muse_mod.MUSE_MSG_TAG,
@@ -237,7 +274,7 @@ fn stripMuseChannelFramingAlloc(allocator: Allocator, text: []const u8) Allocato
 /// Remove the byte spans of accepted calls from `src`, preserving prose and any rejected
 /// (cut/unreadable) calls in exact source order. Handles identical/overlapping spans
 /// (such as bare JSON arrays whose elements share one span) by removing each span once,
-/// and strips Muse channel framing so `assistant to=<tool><|message|>` headers never leak.
+/// and strips Muse and Inkling channel framing so message headers never leak.
 fn buildRemainingContentAlloc(
     allocator: Allocator,
     src: []const u8,
@@ -270,8 +307,11 @@ fn buildRemainingContentAlloc(
     }
     const muse_clean = try stripMuseChannelFramingAlloc(allocator, out.items);
     defer allocator.free(muse_clean);
+    const clean = try stripInklingChannelFramingAlloc(allocator, muse_clean);
+    defer allocator.free(clean);
+    const content = try allocator.dupe(u8, std.mem.trim(u8, clean, " \t\r\n"));
     out.deinit(allocator);
-    return allocator.dupe(u8, std.mem.trim(u8, muse_clean, " \t\r\n"));
+    return content;
 }
 
 /// Single extraction and completeness chokepoint for both non-streaming and streaming

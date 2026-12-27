@@ -13,7 +13,7 @@ name: Quicktok
       - 'packages/quickdevice/**'
       - 'packages/fsopen/**'
       - 'scripts/quicktok/**'
-      - 'src/zigcheck/vendored_json.zig'
+      - 'tools/zigcheck/vendored_json.zig'
       - 'scripts/ci/pins.tsv'
       - 'scripts/ci/fetch-pinned.sh'
       - '.github/workflows/quicktok.yml'

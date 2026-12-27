@@ -2866,6 +2866,7 @@ test "quickserve+quicktok (#1796): a cut tool call goes out as text, a finished 
         .{ .name = "the model ends after a complete parameter", .reply = xml_open, .calls = 1, .finish = "tool_calls" },
         .{ .name = "a stop string after a complete parameter", .reply = xml_open ++ "</function>\n</tool_call>", .stop = "</function>", .calls = 0, .finish = "stop", .content = "<parameter=city>Paris" },
         .{ .name = "max_tokens after a complete parameter", .reply = xml_open, .reason = .length, .calls = 0, .finish = "length", .content = "<parameter=city>Paris" },
+        .{ .name = "cancelled after a complete parameter", .reply = xml_open, .reason = .cancelled, .calls = 0, .finish = "cancelled" },
     };
 
     var bad: usize = 0;
@@ -3459,6 +3460,54 @@ const QWEN_NOTHINK_TOOL_TEMPLATE =
     "{%- for message in messages -%}<|im_start|>{{ message.role }}\n{{ message.content }}<|im_end|>\n{%- endfor -%}" ++
     "{%- if add_generation_prompt -%}<|im_start|>assistant\n{%- endif -%}";
 
+/// Sends `reply` (a whole Paris call, then a cut call), not streamed and streamed: the whole call
+/// goes out, and `want_content` is the exact text around it (#1796).
+fn expectWholeThenCutCall(
+    gpa: Allocator,
+    io: std.Io,
+    port: u16,
+    qt_tok: *const qt.Tokenizer,
+    st: *ThinkEngineState,
+    body_ns: []const u8,
+    body_s: []const u8,
+    reply: []const u8,
+    want_content: []const u8,
+) !void {
+    const ids = try qt_tok.encodeAlloc(gpa, reply, .{ .add_special_tokens = false, .encode_special_tokens = false });
+    defer gpa.free(ids);
+    const batches = try singleTokenBatchesAlloc(gpa, ids);
+    defer gpa.free(batches);
+    st.emit_batches = batches;
+    st.finish_reason = .length;
+    defer {
+        st.emit_batches = &.{};
+        st.finish_reason = .stop;
+    }
+
+    var r_ns = try postJson(gpa, io, port, "/v1/chat/completions", body_ns);
+    defer r_ns.deinit(gpa);
+    const parsed = try qt.json.parseFromSlice(std.json.Value, gpa, r_ns.body, .{});
+    defer parsed.deinit();
+    const c0 = parsed.value.object.get("choices").?.array.items[0].object;
+    const msg = c0.get("message").?.object;
+    try std.testing.expectEqualStrings("length", c0.get("finish_reason").?.string);
+    try std.testing.expectEqualStrings(want_content, msg.get("content").?.string);
+    const calls = msg.get("tool_calls").?.array.items;
+    try std.testing.expectEqual(@as(usize, 1), calls.len);
+    const args = calls[0].object.get("function").?.object.get("arguments").?.string;
+    try std.testing.expectEqualStrings("{\"city\":\"Paris\"}", args);
+
+    var r_s = try postJson(gpa, io, port, "/v1/chat/completions", body_s);
+    defer r_s.deinit(gpa);
+    var sse = try collectToolChatSse(gpa, r_s.body);
+    defer sse.deinit(gpa);
+    try std.testing.expect(sse.saw_done);
+    try std.testing.expectEqualStrings("length", sse.finish_reason);
+    try std.testing.expectEqualStrings(want_content, sse.content);
+    try std.testing.expectEqual(@as(usize, 1), sse.tool_call_chunks);
+    try std.testing.expectEqualStrings(args, sse.first_tool_args);
+}
+
 test "quickserve+quicktok (#1668): Muse ATEM and Inkling special-token passthrough, Qwen XML edge cases, and streaming holdback" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
@@ -3604,6 +3653,12 @@ test "quickserve+quicktok (#1668): Muse ATEM and Inkling special-token passthrou
         try std.testing.expectEqualStrings("stop", sse_p.finish_reason);
         try std.testing.expectEqual(@as(usize, 0), sse_p.tool_call_chunks);
         try std.testing.expectEqualStrings("No call needed.", sse_p.content);
+
+        // A2b: Thinking, prose, a whole call and a cut one (#1796).
+        try expectWholeThenCutCall(gpa, io, port, &qt_tok, &st, body_ns, body_s, " to=self<|message|>Plan.<|eom|>" ++
+            "<|start|>assistant to=user<|message|>Checking.<|eom|>" ++
+            "<|start|>assistant to=get_weather<|message|><atem:function_calls><atem:invoke name=\"get_weather\"><atem:parameter name=\"city\">Paris</atem:parameter></atem:invoke></atem:function_calls><|eom|>" ++
+            "<|start|>assistant to=get_weather<|message|><atem:function_calls><atem:invoke name=\"get_weather\"><atem:parameter name=\"city\">Tok", "Checking.\n<atem:function_calls><atem:invoke name=\"get_weather\"><atem:parameter name=\"city\">Tok");
 
         // A3: Requests WITHOUT tools on Muse stay byte-identical (special:true markers skipped, zero tool calls).
         const muse_no_tools_ids = try qt_tok.encodeAlloc(gpa, "<|start|>Hello<|eot|>", enc_sp);
@@ -3782,6 +3837,12 @@ test "quickserve+quicktok (#1668): Muse ATEM and Inkling special-token passthrou
         try std.testing.expectEqualStrings("stop", sse_ip.finish_reason);
         try std.testing.expectEqual(@as(usize, 0), sse_ip.tool_call_chunks);
         try std.testing.expectEqualStrings("Hello from Inkling.", sse_ip.content);
+
+        // B3b: Thinking, prose, a whole call and a cut one (#1796).
+        try expectWholeThenCutCall(gpa, io, port, &qt_tok, &st, body_ns, body_s, "<|message_model|><|content_thinking|>Plan.<|end_message|>" ++
+            "<|message_model|><|content_text|>Checking.<|end_message|>" ++
+            "<|message_model|>get_weather<|content_invoke_tool_json|>{\"name\":\"get_weather\",\"args\":{\"city\":\"Paris\"}}<|end_message|>" ++
+            "<|message_model|>get_weather<|content_invoke_tool_json|>{\"name\":\"get_weather\",\"args\":{\"city\":\"Tok", "Checking.\nget_weather{\"name\":\"get_weather\",\"args\":{\"city\":\"Tok");
 
         // B4: Requests WITHOUT tools on Inkling stay byte-identical (special:true markers skipped).
         const ink_nt_ids = try qt_tok.encodeAlloc(gpa, "<|message_model|><|content_text|>Plain<|end_message|>", enc_sp);
@@ -3990,8 +4051,8 @@ test "quickserve+quicktok (#1668): Muse ATEM and Inkling special-token passthrou
     }
 
     // D. Deeply nested JSON arguments across Qwen XML, Hermes JSON, Muse ATEM, and Inkling
-    //    (streaming and non-streaming): direct JSON calls past 128 drop to text with no special
-    //    tokens leaked; tag-parameter values past 127 stay uncoerced strings.
+    //    (streaming and non-streaming): a call nested past the limit goes out as text in every
+    //    format, with no special tokens leaked.
     {
         var deep_buf: std.ArrayList(u8) = .empty;
         defer deep_buf.deinit(gpa);
@@ -4004,32 +4065,27 @@ test "quickserve+quicktok (#1668): Muse ATEM and Inkling special-token passthrou
             tpl_src: []const u8,
             model: []const u8,
             reply: []u8,
-            expect_string_param: bool,
         };
         const cases = [_]DeepCase{
             .{
                 .tpl_src = QWEN_NOTHINK_TOOL_TEMPLATE,
                 .model = "deep-qwen-xml",
                 .reply = try std.fmt.allocPrint(gpa, "<tool_call>\n<function=edit_file>\n<parameter=edits>{s}</parameter>\n</function>\n</tool_call>", .{deep300}),
-                .expect_string_param = false,
             },
             .{
                 .tpl_src = QWEN_NOTHINK_TOOL_TEMPLATE,
                 .model = "deep-hermes",
                 .reply = try std.fmt.allocPrint(gpa, "<tool_call>{{\"name\":\"edit_file\",\"arguments\":{{\"edits\":{s}}}}}</tool_call>", .{deep300}),
-                .expect_string_param = false,
             },
             .{
                 .tpl_src = MUSE_ATEM_TOOL_TEMPLATE,
                 .model = "deep-muse",
                 .reply = try std.fmt.allocPrint(gpa, "<|start|>assistant to=edit_file<|message|><atem:function_calls><atem:invoke name=\"edit_file\"><atem:parameter name=\"edits\">{s}</atem:parameter></atem:invoke></atem:function_calls><|eot|>", .{deep300}),
-                .expect_string_param = false,
             },
             .{
                 .tpl_src = INKLING_TOOL_TEMPLATE,
                 .model = "deep-inkling",
                 .reply = try std.fmt.allocPrint(gpa, "<|message_model|>edit_file<|content_invoke_tool_json|>{{\"name\":\"edit_file\",\"args\":{{\"edits\":{s}}}}}<|end_message|>", .{deep300}),
-                .expect_string_param = false,
             },
         };
         defer for (cases) |dc| gpa.free(dc.reply);
@@ -4096,28 +4152,16 @@ test "quickserve+quicktok (#1668): Muse ATEM and Inkling special-token passthrou
             defer sse.deinit(gpa);
             try std.testing.expect(sse.saw_done);
 
-            if (dc.expect_string_param) {
-                try std.testing.expectEqualStrings("tool_calls", c0.get("finish_reason").?.string);
-                try std.testing.expectEqualStrings("tool_calls", sse.finish_reason);
-                const tcs = c0.get("message").?.object.get("tool_calls").?.array.items;
-                try std.testing.expectEqual(@as(usize, 1), tcs.len);
-                const args_str = tcs[0].object.get("function").?.object.get("arguments").?.string;
-                try std.testing.expectEqualStrings(args_str, sse.first_tool_args);
-                const args_val = try std.json.parseFromSlice(std.json.Value, gpa, args_str, .{});
-                defer args_val.deinit();
-                try std.testing.expect(args_val.value.object.get("edits").? == .string);
-            } else {
-                try std.testing.expectEqualStrings("stop", c0.get("finish_reason").?.string);
-                try std.testing.expect(c0.get("message").?.object.get("tool_calls") == null);
-                const ns_content = c0.get("message").?.object.get("content").?.string;
-                try std.testing.expect(std.mem.indexOf(u8, ns_content, deep300) != null);
-                try std.testing.expect(std.mem.indexOf(u8, ns_content, "<tool_call>") == null);
-                try std.testing.expect(std.mem.indexOf(u8, ns_content, "<|message|>") == null);
-                try std.testing.expect(std.mem.indexOf(u8, ns_content, "<|content_invoke_tool_json|>") == null);
-                try std.testing.expectEqualStrings("stop", sse.finish_reason);
-                try std.testing.expectEqual(@as(usize, 0), sse.tool_call_chunks);
-                try std.testing.expectEqualStrings(ns_content, sse.content);
-            }
+            try std.testing.expectEqualStrings("stop", c0.get("finish_reason").?.string);
+            try std.testing.expect(c0.get("message").?.object.get("tool_calls") == null);
+            const ns_content = c0.get("message").?.object.get("content").?.string;
+            try std.testing.expect(std.mem.indexOf(u8, ns_content, deep300) != null);
+            try std.testing.expect(std.mem.indexOf(u8, ns_content, "<tool_call>") == null);
+            try std.testing.expect(std.mem.indexOf(u8, ns_content, "<|message|>") == null);
+            try std.testing.expect(std.mem.indexOf(u8, ns_content, "<|content_invoke_tool_json|>") == null);
+            try std.testing.expectEqualStrings("stop", sse.finish_reason);
+            try std.testing.expectEqual(@as(usize, 0), sse.tool_call_chunks);
+            try std.testing.expectEqualStrings(ns_content, sse.content);
         }
     }
 

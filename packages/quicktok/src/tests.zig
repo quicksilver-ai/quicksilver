@@ -1772,6 +1772,32 @@ test "quicktok (#1796): a reply cut at any byte gives the full call or no call" 
             try std.testing.expect(std.mem.indexOf(u8, res.content, "<|eom|>") == null);
         }
     }
+
+    // Inkling: thinking, prose, a whole call and a cut one.
+    {
+        const reply = "<|message_model|><|content_thinking|>Plan.<|end_message|>" ++
+            "<|message_model|><|content_text|>Checking.<|end_message|>" ++
+            "<|message_model|>get_weather<|content_invoke_tool_json|>{\"name\":\"get_weather\",\"args\":{\"city\":\"Paris\"}}<|end_message|>" ++
+            "<|message_model|>get_weather<|content_invoke_tool_json|>{\"name\":\"get_weather\",\"args\":{\"city\":\"Tok";
+        var res = (try qt.parseToolCallsFromContentAlloc(gpa, reply, tools_json, true, .length)) orelse return error.TestUnexpectedResult;
+        defer res.deinit(gpa);
+        try std.testing.expectEqual(@as(usize, 1), res.calls.len);
+        try std.testing.expectEqualStrings("{\"city\":\"Paris\"}", res.calls[0].arguments);
+        try std.testing.expectEqualStrings("Checking.\nget_weather{\"name\":\"get_weather\",\"args\":{\"city\":\"Tok", res.content);
+    }
+}
+
+test "quicktok (#1796): channel markers inside the arguments of a cut call stay in the text" {
+    const gpa = std.testing.allocator;
+    const tools_json =
+        \\[{"type":"function","function":{"name":"get_weather","parameters":{"type":"object","properties":{"city":{"type":"string"}}}}}]
+    ;
+    const cut = "<tool_call>{\"name\":\"get_weather\",\"arguments\":{\"city\":\"a <|message|> b <|end_message|> c";
+    const reply = "<tool_call>{\"name\":\"get_weather\",\"arguments\":{\"city\":\"Paris\"}}</tool_call>\n" ++ cut;
+    var res = (try qt.parseToolCallsFromContentAlloc(gpa, reply, tools_json, true, .length)) orelse return error.TestUnexpectedResult;
+    defer res.deinit(gpa);
+    try std.testing.expectEqual(@as(usize, 1), res.calls.len);
+    try std.testing.expectEqualStrings(cut, res.content);
 }
 
 test "quicktok (#1668): Muse ATEM, Inkling, dialect detection, XML post-coercion hoist, and non-tool channel cleanup" {
