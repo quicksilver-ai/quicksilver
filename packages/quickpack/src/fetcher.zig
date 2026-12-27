@@ -4106,14 +4106,7 @@ pub fn installDepWithOptions(
                             }
                             if (!options.allow_resolution) {
                                 if (options.locked_archive_sha256) |locked_ash| {
-                                    // Under D3, `quickpack.lock` pins the source archive SHA-256;
-                                    // accept legacy pre-D3 locks that pinned the chosen asset's SHA-256
-                                    // only when `locked_archive_name` also matches `sel.asset_name`.
-                                    const matches_source = std.ascii.eqlIgnoreCase(&sel.source_sha256, locked_ash);
-                                    const matches_legacy_named = options.locked_archive_name != null and
-                                        std.mem.eql(u8, options.locked_archive_name.?, sel.asset_name) and
-                                        std.ascii.eqlIgnoreCase(&sel.sha256, locked_ash);
-                                    if (!matches_source and !matches_legacy_named) {
+                                    if (!sel.matchesLockedArchive(options.locked_archive_name, locked_ash)) {
                                         std.debug.print(
                                             "qpk: locked release archive digest mismatch for '{s}' (locked={s}, remote_source={s})\n",
                                             .{ dep.name, locked_ash, sel.source_sha256 },
