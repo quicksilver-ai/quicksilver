@@ -1,5 +1,7 @@
-# Status: NOT VERIFIED ON HARDWARE (pending live Strix Halo HSA parity run; gfx1201 is build-and-inspect only).
-# Generated deterministically from pinned ROCm/plasm `arch/gfx1151/engines/qwen4ctx/pf_gemm/gen/pfgen.py`
+# Status: Wave 1A `gfx1151` FP16 WMMA MoE kernels (`pf_gemm_moe_hgu_*_c2048`, `pf_gemm_moe_hdn_*_c2048`, `pf_gemm_moe_combine_h`) verified on live Strix Halo (`gfx1151`) via direct-ROCr HSA against float64 CPU references (including `C=8192`).
+# Generated deterministically from pinned ROCm/plasm `arch/gfx1151/engines/qwen4ctx/pf_gemm/gen/pfgen.py`:
+#   - Legacy `c512` and decode MoE kernels: commit `03a86340fd07f29eeaeb0d4f21139b60143998b2`.
+#   - Modern FP16 WMMA `c2048` MoE kernels and `pf_gemm_moe_combine_h`: commit `63fd4bb1407148209e4ceb8939e872fa95b6218f`.
 # (`python3 pfgen.py --arch gfx1151 <out> 512` and `python3 pfgen.py --arch gfx1201 <out> 512` using `gfx12_asm.py`).
 # gfx1151 files are modified from upstream pfgen.py output (added explicit `.amdhsa_ieee_mode 0`,
 # `.amdhsa_dx10_clamp 0`, `.amdhsa_float_denorm_mode_32 3`, `.amdhsa_float_denorm_mode_16_64 3`
@@ -36,3 +38,11 @@ kernels/gfx1201/k_moe_gu_q4k_b8_sr_q8.s	ROCm/plasm	03a86340fd07f29eeaeb0d4f21139
 kernels/gfx1201/k_moe_gu_q5k_b8_sr_q8.s	ROCm/plasm	03a86340fd07f29eeaeb0d4f21139b60143998b2	arch/gfx1201/engines/qwen4-dflash2/q4_kernels/k_moe_gu_q5k_b8_sr_q8.asm	MIT	6eb7f6bf50bd5dc91f68d0e49fd00bd64ea1a837c5320200e506d23cbeba200d
 kernels/gfx1201/k_moe_dn_q5k_b8_pipe.s	ROCm/plasm	03a86340fd07f29eeaeb0d4f21139b60143998b2	arch/gfx1201/engines/qwen4/kernels/k_moe_dn_q5k_b8_pipe.asm	MIT	68c492321dd71cd6f0b1d26428e8f1fa55ece233446c2957ff44f8ff6efbfb8d
 kernels/gfx1201/k_moe_dn_q6k_b8_pipe.s	ROCm/plasm	03a86340fd07f29eeaeb0d4f21139b60143998b2	arch/gfx1201/engines/qwen4/kernels/k_moe_dn_q6k_b8_pipe.asm	MIT	d68d0d12f2ec614c12ad9ac08064fb5d27d6038942a87219213fad666447c362
+kernels/gfx1151/pf_gemm_moe_combine_h.s	ROCm/plasm	63fd4bb1407148209e4ceb8939e872fa95b6218f	arch/gfx1151/engines/qwen4ctx/pf_gemm/gen/pfgen.py	MIT	5d4edef3855b3846ac0f0d11d542daa630c4c27113cc1f14153ec965bd410a29
+kernels/gfx1151/pf_gemm_moe_hdn_q5k_c2048.s	ROCm/plasm	63fd4bb1407148209e4ceb8939e872fa95b6218f	arch/gfx1151/engines/qwen4ctx/pf_gemm/gen/pfgen.py	MIT	cd541c53f25b2ad75d25f09fde7fd75c177afd1a652c669c6d2970bd964dea70
+kernels/gfx1151/pf_gemm_moe_hdn_q5k_y16_c2048.s	ROCm/plasm	63fd4bb1407148209e4ceb8939e872fa95b6218f	arch/gfx1151/engines/qwen4ctx/pf_gemm/gen/pfgen.py	MIT	c271e8cc14d4c97f7ba66845a763bcc2dd76d5005e8ca7f648b61215113553d5
+kernels/gfx1151/pf_gemm_moe_hdn_q6k_c2048.s	ROCm/plasm	63fd4bb1407148209e4ceb8939e872fa95b6218f	arch/gfx1151/engines/qwen4ctx/pf_gemm/gen/pfgen.py	MIT	6cd27aeb4f143e9a237255749b798e661e44022d75f667dd04bb9c4b7f1ebc1b
+kernels/gfx1151/pf_gemm_moe_hdn_q6k_y16_c2048.s	ROCm/plasm	63fd4bb1407148209e4ceb8939e872fa95b6218f	arch/gfx1151/engines/qwen4ctx/pf_gemm/gen/pfgen.py	MIT	e56fed9f7b51c8e3e19150a32080eeb17e2cf782bf87a3647ff73c637a1f44f0
+kernels/gfx1151/pf_gemm_moe_hgu_iq4xs_c2048.s	ROCm/plasm	63fd4bb1407148209e4ceb8939e872fa95b6218f	arch/gfx1151/engines/qwen4ctx/pf_gemm/gen/pfgen.py	MIT	55187ddb8236144cf89e5c745984a5a9b45dfb1c034d59d9cff8f5e7a24d762c
+kernels/gfx1151/pf_gemm_moe_hgu_q4k_c2048.s	ROCm/plasm	63fd4bb1407148209e4ceb8939e872fa95b6218f	arch/gfx1151/engines/qwen4ctx/pf_gemm/gen/pfgen.py	MIT	045795528cc1d04b1ca562f1c56677f55a8160157da40e1496c37f95fc0eabce
+kernels/gfx1151/pf_gemm_moe_hgu_q5k_c2048.s	ROCm/plasm	63fd4bb1407148209e4ceb8939e872fa95b6218f	arch/gfx1151/engines/qwen4ctx/pf_gemm/gen/pfgen.py	MIT	761d5f375f838dd23ef655894f73ebbb5ae3ce6f0976406f5279c092a43270e2
