@@ -2742,6 +2742,9 @@ pub fn scanArchiveTree(a: Allocator, tree_path: []const u8, native_files: []cons
         else => return error.InvalidReleaseMetadata,
     };
     defer rep.deinit();
+    var warnings: scanner.WarningPrinter = .{ .allocator = a };
+    defer warnings.deinit();
+    _ = try warnings.print(&rep, label);
     if (rep.high_count > 0) {
         for (rep.findings.items) |f| {
             if (f.severity == .high) {
@@ -2771,8 +2774,14 @@ test "error-path: scanArchiveTree" {
     );
     defer a.free(exe);
     try tmp.dir.writeFile(io, .{ .sub_path = "qpk", .data = exe });
+    // Data that holds a match is only printed (#1928), and the same bytes in a script are refused.
+    const notes = "a.txt\x00\x00 sudo make install\n";
+    try tmp.dir.writeFile(io, .{ .sub_path = "notes.bin", .data = notes });
     const native = [_][]const u8{ "qpk", "qpk", "bin/qpk" };
     try scanArchiveTree(a, root, &native, "demo");
+    try tmp.dir.writeFile(io, .{ .sub_path = "notes.sh", .data = notes });
+    try std.testing.expectError(error.InvalidReleaseMetadata, scanArchiveTree(a, root, &native, "demo"));
+    try tmp.dir.deleteFile(io, "notes.sh");
     try std.testing.expectError(error.InvalidReleaseMetadata, scanArchiveTree(a, root, &.{}, "demo"));
 
     const runs = try qsgate.run(struct {
