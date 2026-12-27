@@ -236,7 +236,7 @@ const STORE_SUBS = [_]Spec{
             .{ .name = "--dry-run", .value = .none },
             .{ .name = "--all", .value = .none },
         },
-        .summary = "Sweep staging dirs, corrupted entries, and unreferenced shared-store entries",
+        .summary = "Remove leftovers, damaged entries, and all entries that neither this project nor your user packages use",
     },
     .{
         .id = .store_path,

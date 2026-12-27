@@ -176,6 +176,7 @@ fn cmdInit(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     const pkg_name = pkg_name_opt orelse "quicksilver-app";
     var m = try manifest.Manifest.initDefault(allocator, pkg_name);
     defer m.deinit();
+    try home_env_mod.refuseQpkHomeAsProject(allocator, ctx.cli_env.homeEnv());
     if (!force) {
         if (fsopen.statNoFollow(allocator, fsopen.CWD, manifest.MANIFEST_FILE)) |_| {
             return refuseExistingManifest();
@@ -4360,6 +4361,11 @@ fn cmdClean(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     _ = parsed;
     const user_scope_gdir = try bin_links.detectUserScopeGlobalDir(ctx.gpa, ctx.io, ctx.cli_env.homeEnv(), ctx.global_dir);
     defer if (user_scope_gdir) |g| ctx.gpa.free(g);
+    try home_env_mod.refuseQpkHomeAsProject(ctx.gpa, ctx.cli_env.homeEnv());
+    if (user_scope_gdir == null and !try fsopen.existsNoFollowAt(ctx.gpa, fsopen.CWD, manifest.MANIFEST_FILE)) {
+        std.debug.print("qpk clean: this folder has no {s}, so it is not a project; nothing was removed\n", .{manifest.MANIFEST_FILE});
+        return error.NotAProject;
+    }
     // The lock covers the command links too, so that they never belong to a later install (#1976).
     var proj_lock = try project_lock.acquireWrite(ctx.gpa, fsopen.CWD, fetcher.HISTORY_DIR, fetcher.HISTORY_DIR);
     defer proj_lock.release();

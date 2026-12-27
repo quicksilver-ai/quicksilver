@@ -148,6 +148,78 @@ else
     note_fail "Cl07" "bare qpk clean did not remove .quickpack/"
 fi
 
+# --- Cl08-Cl13: a project command never replaces or removes the qpk home (#1992) ---
+# Makes a folder that looks like a used qpk home.
+make_qpk_home() {
+    mkdir -p "$1/store/src" "$1/global/.quickpack/libs/tool" "$1/approvals"
+    echo keep >"$1/store/src/entry"
+    echo keep >"$1/approvals/token"
+}
+# In folder $2, with HOME $3 and QUICKPACK_HOME $4 ("" = not set), `qpk $6...` must stop and keep the home $5.
+home_survives() {
+    local id=$1 dir=$2 user_home=$3 qpk_home=$4 real_home=$5
+    shift 5
+    local -a home_env=(env -u QUICKPACK_HOME HOME="$user_home")
+    [ -z "$qpk_home" ] || home_env+=(QUICKPACK_HOME="$qpk_home")
+    cd "$dir"
+    expect_refused "$id" "the folder of qpk itself" "${home_env[@]}" "$qpk" "$@" || true
+    if [ ! -f "$real_home/store/src/entry" ] || [ ! -f "$real_home/approvals/token" ]; then
+        note_fail "$id" "qpk $* lost the qpk home"
+        rm -rf "$real_home"
+        make_qpk_home "$real_home"
+    fi
+}
+printf 'package:\n  name: app\n  version: 0.1.0\n' >"$work/app.yaml"
+
+# Cl08: the default home, in the user's home folder, without and with a quickpack.yaml.
+user_home="$work/user-home"
+make_qpk_home "$user_home/.quickpack"
+home_survives "Cl08a" "$user_home" "$user_home" "" "$user_home/.quickpack" clean
+home_survives "Cl08b" "$user_home" "$user_home" "" "$user_home/.quickpack" init
+cp "$work/app.yaml" "$user_home/quickpack.yaml"
+home_survives "Cl08c" "$user_home" "$user_home" "" "$user_home/.quickpack" clean
+home_survives "Cl08d" "$user_home" "$user_home" "" "$user_home/.quickpack" install --endpoint cpu
+home_survives "Cl08e" "$user_home" "$user_home" "" "$user_home/.quickpack" gc
+
+# Cl09: QUICKPACK_HOME is a link to the .quickpack of this folder.
+linked="$work/linked-home"
+make_qpk_home "$linked/.quickpack"
+cp "$work/app.yaml" "$linked/quickpack.yaml"
+ln -s "$linked/.quickpack" "$work/home-link"
+home_survives "Cl09" "$linked" "$HOME" "$work/home-link" "$linked/.quickpack" clean
+
+# Cl10: the home is deeper in .quickpack, by its own name and through a link into it.
+deep="$work/deep-home"
+make_qpk_home "$deep/.quickpack/a/home"
+cp "$work/app.yaml" "$deep/quickpack.yaml"
+ln -s "$deep/.quickpack/a" "$work/deep-link"
+home_survives "Cl10a" "$deep" "$HOME" "$deep/.quickpack/a/home" "$deep/.quickpack/a/home" clean
+home_survives "Cl10b" "$deep" "$HOME" "$work/deep-link/home" "$deep/.quickpack/a/home" install --endpoint cpu
+
+# Cl11: the home does not exist yet. An install here would create it inside the project store.
+fresh="$work/fresh-home"
+mkdir -p "$fresh"
+cp "$work/app.yaml" "$fresh/quickpack.yaml"
+cd "$fresh"
+expect_refused "Cl11" "the folder of qpk itself" env -u QUICKPACK_HOME HOME="$fresh" "$qpk" install --endpoint cpu || true
+[ ! -e "$fresh/.quickpack" ] || note_fail "Cl11" "the refused install made .quickpack"
+
+# Cl12: clean in a folder that is no project.
+mkdir -p "$work/no-project/.quickpack"
+echo keep >"$work/no-project/.quickpack/file"
+cd "$work/no-project"
+expect_refused "Cl12" "no quickpack.yaml" "$qpk" clean || true
+[ -f .quickpack/file ] || note_fail "Cl12" "qpk clean removed .quickpack of a folder without quickpack.yaml"
+
+# Cl13 positive control: the global project, whose store is inside the home.
+if run_expect_code "Cl13" 0 "$qpk" install -g --endpoint cpu --no-build "path:$clean_proj/pkg_foo" &&
+    run_expect_code "Cl13" 0 "$qpk" clean -g && [ ! -e "$QUICKPACK_HOME/global/.quickpack" ] && [ -d "$QUICKPACK_HOME/store" ]; then
+    note_pass
+else
+    note_fail "Cl13" "qpk clean -g did not remove exactly the store of the global project"
+fi
+cd "$clean_proj"
+
 # --- R02-R04, R06-R08: qpk remove / rm must refuse bad args without mutating yaml/lock/store ---
 rm_proj="$work/rm-proj"
 mkdir -p "$rm_proj"

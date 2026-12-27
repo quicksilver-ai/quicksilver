@@ -691,6 +691,7 @@ def t7_publication_class(root):
     os.chdir(t8_dir)
     locked_sub = t8_dir / ".quickpack" / "locked-sub"
     locked_sub.mkdir(parents=True)
+    manifest_file.write_text("package:\n  name: t8\n")
     (locked_sub / "payload.txt").write_text("cannot-unlink-without-chmod\n")
     os.chmod(locked_sub, 0o500)
     proc = start(("clean",), extra_env=rt_env)
@@ -710,6 +711,7 @@ def t7_publication_class(root):
     t13_dir.mkdir()
     os.chdir(t13_dir)
     (t13_dir / ".quickpack").mkdir()
+    manifest_file.write_text("package:\n  name: t13\n")
     proc = start(("clean",), extra_env=rt_env)
     out, _ = proc.communicate(timeout=HANG_LIMIT_S)
     require(proc.returncode == 0, f"T13 (no history): clean failed: rc={proc.returncode}\n{out}")
