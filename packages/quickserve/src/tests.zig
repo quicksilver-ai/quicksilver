@@ -4625,6 +4625,103 @@ test "#1028: EngineHost.open refuses over-budget model via load_bytes BEFORE cal
     try std.testing.expect(std.mem.indexOf(u8, v.whySlice(), "load_bytes") != null);
 }
 
+test "#1869: EngineHost.open closes an engine that reserved more than the budget, its cache included" {
+    const gpa = std.testing.allocator;
+    const mib = 1024 * 1024;
+
+    const Spy = struct {
+        var closes: usize = 0;
+        var memory_calls: usize = 0;
+        var size_known: bool = true;
+        var handle: u8 = 0;
+
+        fn probe(_: qe.Str, _: qe.Str, out: *qe.Verdict) callconv(.c) bool {
+            out.* = qe.Verdict.ok;
+            return true;
+        }
+        fn loadBytes(_: *const qe.Open, bytes: *u64) callconv(.c) qe.Verdict {
+            if (!size_known) return qe.Verdict.refuse(.failed, "size unknown");
+            bytes.* = 4 * mib; // too low: the open engine holds 8 MiB
+            return qe.Verdict.ok;
+        }
+        fn open(_: *const qe.Open, info: *qe.Info, out: *qe.Verdict) callconv(.c) ?*anyopaque {
+            info.* = .{ .vocab_size = 256, .context_window = 1024, .max_concurrent = 1, .threading = .own_thread };
+            out.* = qe.Verdict.ok;
+            return &handle;
+        }
+        fn close(_: *anyopaque) callconv(.c) void {
+            closes += 1;
+        }
+        fn submit(_: *anyopaque, _: u64, _: *const qe.Request, _: qe.Sink) callconv(.c) qe.Verdict {
+            return qe.Verdict.ok;
+        }
+        fn cancel(_: *anyopaque, _: u64) callconv(.c) void {}
+        fn status(_: *anyopaque, out: *qe.Status) callconv(.c) void {
+            out.* = .{};
+        }
+        fn memory(_: *anyopaque, out: *qe.Memory) callconv(.c) void {
+            memory_calls += 1;
+            out.* = .{ .active = 6 * mib, .cache = 2 * mib, .peak = 8 * mib };
+        }
+        fn reportJson(_: *anyopaque, _: qe.Report, _: ?[*]u8, _: usize) callconv(.c) usize {
+            return 0;
+        }
+        fn trim(_: *anyopaque, _: u64) callconv(.c) u64 {
+            return 0;
+        }
+
+        const table: qe.Engine = .{
+            .size = @sizeOf(qe.Engine),
+            .version = qe.version,
+            .probe = probe,
+            .load_bytes = loadBytes,
+            .open = open,
+            .close = close,
+            .submit = submit,
+            .cancel = cancel,
+            .step = null,
+            .status = status,
+            .memory = memory,
+            .report_json = reportJson,
+            .trim = trim,
+            .media_rows = null,
+            .embed = null,
+            .decide = null,
+            .tokenize = null,
+            .token_bytes = null,
+            .chat_template = null,
+            .render = null,
+            .context_for = null,
+        };
+    };
+
+    // One byte below what the engine holds: refused and closed, also if the engine could not name its size before.
+    for ([_]bool{ true, false }) |size_known| {
+        Spy.size_known = size_known;
+        Spy.closes = 0;
+        var v: qe.Verdict = .{};
+        try std.testing.expectError(error.EngineOpenFailed, qs.EngineHost.open(gpa, &Spy.table, .{
+            .model_dir = "/models/larger-than-it-said",
+            .memory_budget = 8 * mib - 1,
+        }, 0, &v));
+        try std.testing.expectEqual(@as(usize, 1), Spy.closes);
+        var msg: qe.quickplan.MessageBuffer = undefined;
+        try std.testing.expectEqualStrings(qe.quickplan.overBudget(.after_open, 8 * mib, 8 * mib - 1, &msg).?, v.whySlice());
+    }
+
+    // Exactly the budget opens. Without a budget nobody asks. Both also show that a refusal gives the model slot back.
+    for ([_]u64{ 8 * mib, 0 }) |budget| {
+        Spy.closes = 0;
+        Spy.memory_calls = 0;
+        var v: qe.Verdict = .{};
+        var host = try qs.EngineHost.open(gpa, &Spy.table, .{ .model_dir = "/models/fits", .memory_budget = budget }, 0, &v);
+        host.close();
+        try std.testing.expect(v.isOk());
+        try std.testing.expectEqual(@as(usize, 1), Spy.closes);
+        try std.testing.expectEqual(@as(usize, @intFromBool(budget != 0)), Spy.memory_calls);
+    }
+}
+
 test "#1028: EngineHost.openDynamic narrows qs_ext_set_memory_budget BEFORE table.open and resets on error/close" {
     if (builtin.os.tag != .macos and builtin.os.tag != .linux) return;
 
