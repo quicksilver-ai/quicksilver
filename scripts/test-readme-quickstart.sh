@@ -14,7 +14,7 @@ root=$(cd "$(dirname "$0")/.." && pwd)
 # shellcheck source=scripts/ci/test-lib.sh
 source "$root/scripts/ci/test-lib.sh"
 qs_run_python_block python3 -I - "$@" <<'PY'
-import os, platform, re, subprocess, sys, tempfile, threading
+import os, platform, re, signal, subprocess, sys, tempfile, threading, time
 from pathlib import Path
 
 REPO_URL = "https://github.com/quicksilver-ai/quicksilver.git"
@@ -80,24 +80,43 @@ project[interactive[0]] = re.sub(r"^#\s*", "", project[headless[0]])
 del project[headless[0]]
 
 script = out / "quickstart.sh"
-script.write_text("set -euxo pipefail\n" + "\n".join(build + project) + "\n")
+# The README names the toolchain check in its text, not in a block, so it runs first here.
+toolchain_check = "bash scripts/ci/fetch-pinned.sh --verify metal-toolchain"
+script.write_text("set -euxo pipefail\n" + "\n".join([toolchain_check, *build, *project]) + "\n")
 
 home = out / "home"
 home.mkdir()
 env = {k: v for k, v in os.environ.items()
-       if not k.startswith(("XDG_", "QPK_", "QUICKPACK_", "QUICKDEVICE_", "QUICKSILVER_", "QSRV_"))}
+       if k != "ZDOTDIR" and not k.startswith(("XDG_", "QPK_", "QUICKPACK_", "QUICKDEVICE_", "QUICKSILVER_", "QSRV_", "QS_"))}
 env.update(HOME=str(home), ZIG_GLOBAL_CACHE_DIR=str(out / "zig-cache"), LC_ALL="C",
-           GIT_TERMINAL_PROMPT="0", GIT_CONFIG_NOSYSTEM="1")
-with transcript.open("w") as log:
+           GIT_TERMINAL_PROMPT="0", GIT_CONFIG_NOSYSTEM="1", QPK_NO_MODIFY_PATH="1")
+
+def kill_group(proc):
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+
+def stop_on_term(signum, frame):
+    raise SystemExit(f"test-readme-quickstart: stopped by signal {signum}")
+
+signal.signal(signal.SIGTERM, stop_on_term)
+with transcript.open("w", buffering=1) as log:
     proc = subprocess.Popen(["bash", str(script)], cwd=src, env=env, stdin=subprocess.DEVNULL,
-                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-    watchdog = threading.Timer(RUN_LIMIT_S, proc.kill)
+                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                            start_new_session=True)
+    watchdog = threading.Timer(RUN_LIMIT_S, kill_group, (proc,))
     watchdog.start()
-    for line in proc.stdout:
-        sys.stdout.write(line)
-        log.write(line)
-    rc = proc.wait()
-    watchdog.cancel()
+    started = time.monotonic()
+    try:
+        for line in proc.stdout:
+            sys.stdout.write(line)
+            sys.stdout.flush()
+            log.write(f"{time.monotonic() - started:8.1f}s {line}")
+        rc = proc.wait()
+    finally:
+        watchdog.cancel()
+        kill_group(proc)
 if rc != 0:
     fail(f"a quickstart step exited {rc}; the step is the last '+' line in {transcript}")
 
