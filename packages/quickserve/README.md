@@ -135,17 +135,20 @@ When a request fails, the body contains an `error` object with a message:
 
 | Status | Cause |
 | --- | --- |
-| 400 | The `model` field is missing, a parameter is wrong, `n` is not 1, the `response_format` of a chat is not text, or the request has more tokens than the context holds. Also a malformed request line, header or chunked body; for a malformed request line or header, `qsrv` closes the connection. |
+| 400 | The `model` field is missing, a parameter is wrong, `n` is not 1, the `response_format` of a chat is not text, or the request has more tokens than the context holds. Also a malformed request line, header or chunked body, or a body that ends before its `Content-Length`. For these HTTP faults, `qsrv` closes the connection. |
 | 401 | The API key is missing or wrong. |
 | 404 | The `model` field does not name the loaded model, or the route does not exist. |
 | 405 | The route does not accept this HTTP method. |
-| 408 | The request line and headers took more than 30 seconds to arrive, or the body stopped for more than 60 seconds. `qsrv` closes the connection. A new connection that sends nothing for 30 seconds, or a kept-alive connection that sends no next request for 60 seconds, is closed without a response. |
+| 408 | The request line and headers were not complete 30 seconds after their first byte arrived, or the body stopped for more than 60 seconds. `qsrv` closes the connection. A new connection that sends nothing for 30 seconds, or a kept-alive connection that sends no next request for 60 seconds, is closed without a response. |
 | 413 | The body is larger than `--max-body-bytes`, by default 4 MiB. |
-| 431 | The request line and headers do not fit in 16 KiB. `qsrv` closes the connection. |
+| 417 | The `Expect` header has a value other than `100-continue`. |
 | 429 | The queue of the engine is full. Send the request again later. |
+| 431 | The request line and headers do not fit in 16 KiB. `qsrv` closes the connection. |
 | 500 | The engine failed, or a forced `tool_choice` was not fulfilled (`tool_choice_unfulfilled`). |
 | 501 | The weight pack has no chat template. Pass `--chat-template <file>` or use `/v1/completions`. |
 | 503 | The server is stopping, or more than `--max-connections` clients are connected, by default 32. |
+
+If `qsrv` cannot read the whole body of a request, it sends the error and closes the connection.
 
 If a streamed request fails after it has started, the last event has the `finish_reason` `error` and no message, and the connection is closed. If a streamed request is cancelled (for example during server shutdown), the last event has the `finish_reason` `cancelled`.
 
