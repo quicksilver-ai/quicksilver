@@ -1805,6 +1805,24 @@ if [ -x "$qpk_fault" ]; then
         note_fail "enospc-after-publish-1628" "full disk after publish aborted manifest write or left demo-cli unlinked (log: $(tr '\n' ' ' <"$work/enospc.log"))"
     fi
 
+    # 33a2: a failed history cleanup after an install and a failed report after a rollback are notes (#1809).
+    ac_dir="$work/after-commit"
+    mkdir -p "$ac_dir" "$work/ac-home" "$work/ac-qh"
+    printf 'package:\n  name: ac\n  version: 0.1.0\n' >"$ac_dir/quickpack.yaml"
+    ac_run() { (cd "$ac_dir" && HOME="$work/ac-home" QUICKPACK_HOME="$work/ac-qh" "$@"); }
+    if ac_run env QPK_TEST_FAILPOINT=enospc:history-cleanup "$qpk_fault" add "path:$pkg_dir" >"$work/ac1.log" 2>&1 \
+        && grep -Fq 'to repair, run: qpk gc' "$work/ac1.log" \
+        && grep -Fq 'hello-pkg' "$ac_dir/quickpack.yaml" \
+        && ac_run "$qpk" gc >"$work/out.log" 2>&1 \
+        && ac_run "$qpk" remove hello-pkg >"$work/out.log" 2>&1 \
+        && ac_run env QPK_TEST_FAILPOINT=enospc:rollback-report "$qpk_fault" rollback >"$work/ac2.log" 2>&1 \
+        && grep -Fq 'to repair, run: qpk verify' "$work/ac2.log" \
+        && [ -d "$ac_dir/.quickpack/libs/hello-pkg" ]; then
+        note_pass
+    else
+        note_fail "after-commit-notes" "a step after the commit failed the command (log: $(cat "$work"/ac[12].log | tr '\n' ' '))"
+    fi
+
     # 33b: crash between publish and reconcile leaves .qpk-bins-dirty; conflict repeats until cleared;
     #      `qpk recover` reconciles links and clears .qpk-bins-dirty.
     cr_pkg="$work/cr-bin-pkg"
