@@ -2918,6 +2918,75 @@ test "quickserve+quicktok (#1796): streaming keeps the logprobs of tokens whose 
     }
 }
 
+test "quickserve+quicktok (#1907): a tool call written as bare JSON gives the same answer with and without streaming" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var s: HistoryServer = undefined;
+    try s.open(gpa, io, QWEN_XML_TOOL_TEMPLATE, false);
+    s.thread = try std.Thread.spawn(.{}, qs.HttpServer.serve, .{&s.srv});
+    defer s.stop();
+
+    const tools = "\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"parameters\":{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"}},\"required\":[\"city\"]}}}]";
+    const call = "{\"name\":\"get_weather\",\"arguments\":{\"city\":\"Paris\"}}";
+    var failed: usize = 0;
+    for ([_]struct { reply: []const u8, calls: usize, reason: qe.Reason = .stop }{
+        .{ .reply = call, .calls = 1 },
+        .{ .reply = "```json\n" ++ call ++ "\n```", .calls = 1 },
+        // Only the arguments, which match one tool.
+        .{ .reply = "{\"city\":\"Paris\"}", .calls = 1 },
+        .{ .reply = "```json\n{\"city\":\"Paris\"}\n```", .calls = 1 },
+        // Text before the call.
+        .{ .reply = "Sure.\n" ++ call, .calls = 1 },
+        .{ .reply = "[" ++ call ++ "," ++ call ++ "]", .calls = 2 },
+        // JSON that is no call of a declared tool stays text.
+        .{ .reply = "{\"name\":\"Ada\",\"born\":1815}", .calls = 0 },
+        .{ .reply = "```json\n{\"name\":\"Ada\"}\n```", .calls = 0 },
+        // max_tokens cuts the JSON.
+        .{ .reply = "{\"name\":\"get_weather\",\"arguments\":{\"city\":\"Pa", .calls = 0, .reason = .length },
+        .{ .reply = "```json\n{\"name\":\"get_weather\",\"arguments\":{\"city\":\"Paris\"", .calls = 0, .reason = .length },
+    }) |c| {
+        s.st.finish_reason = c.reason;
+        const text = try std.mem.concat(gpa, u8, &.{ "</think>", c.reply });
+        defer gpa.free(text);
+        const ids = try s.qt_tok.encodeAlloc(gpa, text, .{ .add_special_tokens = false, .encode_special_tokens = false });
+        defer gpa.free(ids);
+        const batches = try singleTokenBatchesAlloc(gpa, ids);
+        defer gpa.free(batches);
+        s.st.emit_batches = batches;
+
+        const body = "\"model\":\"qwen4-test\",\"messages\":[{\"role\":\"user\",\"content\":\"x\"}]," ++ tools ++ "}";
+        var r_ns = try postJson(gpa, io, s.srv.boundPort(), "/v1/chat/completions", "{" ++ body);
+        defer r_ns.deinit(gpa);
+        try std.testing.expectEqual(@as(u16, 200), r_ns.status);
+        const parsed = try qt.json.parseFromSlice(std.json.Value, gpa, r_ns.body, .{});
+        defer parsed.deinit();
+        const c0 = parsed.value.object.get("choices").?.array.items[0].object;
+        const msg = c0.get("message").?.object;
+        const ns_calls = if (msg.get("tool_calls")) |v| v.array.items.len else 0;
+        const ns_content = switch (msg.get("content").?) {
+            .string => |t| t,
+            else => "",
+        };
+        const ns_finish = c0.get("finish_reason").?.string;
+
+        var r_s = try postJson(gpa, io, s.srv.boundPort(), "/v1/chat/completions", "{\"stream\":true," ++ body);
+        defer r_s.deinit(gpa);
+        var sse = try collectToolChatSse(gpa, r_s.body);
+        defer sse.deinit(gpa);
+
+        // The JSON also stays in the text, as in mlx-serve.
+        const want_finish = if (c.reason == .length) "length" else if (c.calls > 0) "tool_calls" else "stop";
+        if (ns_calls == c.calls and sse.tool_call_chunks == c.calls and
+            std.mem.eql(u8, ns_content, c.reply) and std.mem.eql(u8, sse.content, c.reply) and
+            std.mem.eql(u8, ns_finish, want_finish) and std.mem.eql(u8, sse.finish_reason, want_finish)) continue;
+        failed += 1;
+        std.debug.print("reply    {s}\n  whole  calls={d} finish={s} content={s}\n  stream calls={d} finish={s} content={s}\n", .{
+            c.reply, ns_calls, ns_finish, ns_content, sse.tool_call_chunks, sse.finish_reason, sse.content,
+        });
+    }
+    try std.testing.expectEqual(@as(usize, 0), failed);
+}
+
 test "quickserve+quicktok (#1668): structured tool_calls (non-stream + SSE parity), schema coercion, parallel_tool_calls, finish_reason, and zero-overhead no-tools fast path" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
