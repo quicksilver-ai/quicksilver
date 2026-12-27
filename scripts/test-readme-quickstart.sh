@@ -14,7 +14,7 @@ root=$(cd "$(dirname "$0")/.." && pwd)
 # shellcheck source=scripts/ci/test-lib.sh
 source "$root/scripts/ci/test-lib.sh"
 qs_run_python_block python3 -I - "$@" <<'PY'
-import os, platform, re, signal, subprocess, sys, tempfile, threading
+import os, platform, re, signal, subprocess, sys, tempfile, threading, time
 from pathlib import Path
 
 REPO_URL = "https://github.com/quicksilver-ai/quicksilver.git"
@@ -80,12 +80,12 @@ project[interactive[0]] = re.sub(r"^#\s*", "", project[headless[0]])
 del project[headless[0]]
 
 script = out / "quickstart.sh"
-script.write_text("PS4='+ [$(date +%H:%M:%S)] '\nset -euxo pipefail\n" + "\n".join(build + project) + "\n")
+script.write_text("set -euxo pipefail\n" + "\n".join(build + project) + "\n")
 
 home = out / "home"
 home.mkdir()
 env = {k: v for k, v in os.environ.items()
-       if k != "ZDOTDIR" and not k.startswith(("XDG_", "QPK_", "QUICKPACK_", "QUICKDEVICE_", "QUICKSILVER_", "QSRV_"))}
+       if k != "ZDOTDIR" and not k.startswith(("XDG_", "QPK_", "QUICKPACK_", "QUICKDEVICE_", "QUICKSILVER_", "QSRV_", "QS_"))}
 env.update(HOME=str(home), ZIG_GLOBAL_CACHE_DIR=str(out / "zig-cache"), LC_ALL="C",
            GIT_TERMINAL_PROMPT="0", GIT_CONFIG_NOSYSTEM="1", QPK_NO_MODIFY_PATH="1")
 
@@ -105,10 +105,11 @@ with transcript.open("w", buffering=1) as log:
                             start_new_session=True)
     watchdog = threading.Timer(RUN_LIMIT_S, kill_group, (proc,))
     watchdog.start()
+    started = time.monotonic()
     for line in proc.stdout:
         sys.stdout.write(line)
         sys.stdout.flush()
-        log.write(line)
+        log.write(f"{time.monotonic() - started:8.1f}s {line}")
     rc = proc.wait()
     watchdog.cancel()
 if rc != 0:
