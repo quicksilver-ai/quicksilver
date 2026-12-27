@@ -163,6 +163,11 @@ fn parseManifestFromGen(allocator: std.mem.Allocator, gen: *const activation.Gen
     };
 }
 
+fn refuseExistingManifest() error{AlreadyExists} {
+    std.debug.print("qpk init: '{s}' already exists (remove it or pass --force to overwrite)\n", .{manifest.MANIFEST_FILE});
+    return error.AlreadyExists;
+}
+
 fn cmdInit(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     const allocator = ctx.gpa;
     const io = ctx.io;
@@ -173,8 +178,7 @@ fn cmdInit(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     defer m.deinit();
     if (!force) {
         if (fsopen.statNoFollow(allocator, fsopen.CWD, manifest.MANIFEST_FILE)) |_| {
-            std.debug.print("qpk init: '{s}' already exists (remove it or pass --force to overwrite)\n", .{manifest.MANIFEST_FILE});
-            return error.AlreadyExists;
+            return refuseExistingManifest();
         } else |err| switch (err) {
             fsopen.Error.NotFound => {},
             else => {
@@ -203,12 +207,17 @@ fn cmdInit(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     const full_yaml = try std.fmt.allocPrint(allocator, "{s}{s}", .{ base_yaml, INIT_ENTRYPOINTS_COMMENT });
     defer allocator.free(full_yaml);
     _ = io;
+    try activation.checkpoint("pause:before-manifest-create");
     var proj_lock = try project_lock.acquireWrite(allocator, fsopen.CWD, fetcher.HISTORY_DIR, fetcher.HISTORY_DIR);
     defer proj_lock.release();
-    try fsopen.replaceFile(allocator, fsopen.CWD, manifest.MANIFEST_FILE, full_yaml, .{
-        .source = .project,
-        .max_bytes = 0,
-    });
+    if (force) {
+        try fsopen.replaceFile(allocator, fsopen.CWD, manifest.MANIFEST_FILE, full_yaml, .{
+            .source = .project,
+            .max_bytes = 0,
+        });
+    } else if (!try fsopen.createNewFile(allocator, fsopen.CWD, manifest.MANIFEST_FILE, full_yaml)) {
+        return refuseExistingManifest();
+    }
     for ([_][]const u8{
         manifest.STORE_DIR ++ "/backends",
         manifest.STORE_DIR ++ "/plugins",
@@ -1209,6 +1218,10 @@ fn runInstallWithGen(
     });
 }
 
+fn printNativeManifest(dir: []const u8) void {
+    std.debug.print("qpk adapt: '{s}' already has a native '{s}'\n", .{ dir, manifest.MANIFEST_FILE });
+}
+
 fn cmdAdapt(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     const allocator = ctx.gpa;
     const io = ctx.io;
@@ -1239,10 +1252,7 @@ fn cmdAdapt(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     defer adapted.deinit(allocator);
 
     if (adapted.kind == .native_quickpack) {
-        std.debug.print("qpk adapt: '{s}' already has a native '{s}'\n", .{
-            dir,
-            manifest.MANIFEST_FILE,
-        });
+        printNativeManifest(dir);
         return;
     }
 
@@ -1253,6 +1263,7 @@ fn cmdAdapt(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     if (adapted.synthesized_yaml) |yaml_text| {
         if (write_manifest) {
             const clean_dir = std.mem.trimEnd(u8, dir, "/");
+            try activation.checkpoint("pause:before-manifest-create");
             var adapt_lock: ?fsopen.FileLock = null;
             defer if (adapt_lock) |*l| l.release();
             if (clean_dir.len > 0) {
@@ -1268,7 +1279,11 @@ fn cmdAdapt(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
                     adapt_lock = try project_lock.acquireWrite(allocator, target_d.fd, fetcher.HISTORY_DIR, hist_disp);
                 }
             }
-            try adapter.writeStandaloneManifest(allocator, io, dir, &adapted);
+            // Only an overlay replaces an existing manifest.
+            if (!try adapter.writeStandaloneManifest(allocator, dir, yaml_text, loaded_ov != null)) {
+                printNativeManifest(dir);
+                return;
+            }
             std.debug.print("qpk adapt: wrote '{s}/{s}' (adapter={s})\n", .{
                 clean_dir,
                 manifest.MANIFEST_FILE,
@@ -4345,11 +4360,15 @@ fn cmdClean(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     _ = parsed;
     const user_scope_gdir = try bin_links.detectUserScopeGlobalDir(ctx.gpa, ctx.io, ctx.cli_env.homeEnv(), ctx.global_dir);
     defer if (user_scope_gdir) |g| ctx.gpa.free(g);
+    // The lock covers the command links too, so that they never belong to a later install (#1976).
+    var proj_lock = try project_lock.acquireWrite(ctx.gpa, fsopen.CWD, fetcher.HISTORY_DIR, fetcher.HISTORY_DIR);
+    defer proj_lock.release();
     if (user_scope_gdir) |gdir| {
         try bin_links.markBinsDirty(ctx.gpa, gdir);
     }
     try activation.Generation.clearProject(ctx.gpa, ctx.io, fetcher.pkg_journal_cfg);
     if (user_scope_gdir) |gdir| {
+        try activation.checkpoint("pause:clean-before-links");
         const sres = try bin_links.linkAfterCommit(ctx.gpa, ctx.io, ctx.cli_env.homeEnv(), gdir, &.{}, "", true);
         if (sres.unlinked > 0) {
             std.debug.print("qpk: unlinked {d} command(s)\n", .{sres.unlinked});

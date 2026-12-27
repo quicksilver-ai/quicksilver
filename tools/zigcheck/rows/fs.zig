@@ -2499,6 +2499,13 @@ pub const rows = [_]Row{
                 .remover = "none: child process pipe",
             },
             .{
+                .site = .{ .path = "packages/quickpack/src/fault_cli.zig", .decl = "inject" },
+                .name = "std.c.raise",
+                .count = 1,
+                .reason = "the fault-injection test program stops itself so that a test can run another command (#1976)",
+                .remover = "none: test-only process control",
+            },
+            .{
                 .site = .{ .path = "packages/quickserve/src/bench_run.zig", .decl = "finishRun" },
                 .name = "std.posix.kill",
                 .count = 2,

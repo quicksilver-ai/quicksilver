@@ -1288,6 +1288,61 @@ test "openLockFileAt, flockTry, pid line, openDirOptional, and existsNoFollowAt 
     try std.testing.expectError(fsopen.Error.IsSymlink, fsopen.openLockFileAt(a, root_dir.fd, ".sym-lock", true));
 }
 
+test "createNewFile: one of several creators wins, and an existing name stays as it is" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root_rel = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer a.free(root_rel);
+    var root_dir = try fsopen.openDir(a, fsopen.CWD, root_rel, .{ .source = .typed, .max_bytes = 0 });
+    defer root_dir.close();
+
+    const creators = 8;
+    const Round = struct {
+        dir_fd: fsopen.Fd,
+        name: []const u8,
+        ready: std.atomic.Value(u32) = .init(0),
+        winner: std.atomic.Value(u32) = .init(0),
+        wins: std.atomic.Value(u32) = .init(0),
+        failed: std.atomic.Value(u32) = .init(0),
+
+        fn create(self: *@This(), id: u8) void {
+            _ = self.ready.fetchAdd(1, .acq_rel);
+            while (self.ready.load(.acquire) < creators) std.atomic.spinLoopHint();
+            const created = fsopen.createNewFile(std.heap.c_allocator, self.dir_fd, self.name, &.{id}) catch {
+                _ = self.failed.fetchAdd(1, .acq_rel);
+                return;
+            };
+            if (!created) return;
+            _ = self.wins.fetchAdd(1, .acq_rel);
+            self.winner.store(id, .release);
+        }
+    };
+    for (0..100) |i| {
+        var name_buf: [16]u8 = undefined;
+        var round: Round = .{ .dir_fd = root_dir.fd, .name = try std.fmt.bufPrint(&name_buf, "new-{d}", .{i}) };
+        var threads: [creators]std.Thread = undefined;
+        for (&threads, 1..) |*t, id| t.* = try std.Thread.spawn(.{}, Round.create, .{ &round, @as(u8, @intCast(id)) });
+        for (threads) |t| t.join();
+        try std.testing.expectEqual(@as(u32, 0), round.failed.load(.acquire));
+        try std.testing.expectEqual(@as(u32, 1), round.wins.load(.acquire));
+        const text = try fsopen.readAlloc(a, root_dir.fd, round.name, .{ .source = .project, .max_bytes = 16 });
+        defer a.free(text);
+        try std.testing.expectEqualSlices(u8, &.{@as(u8, @intCast(round.winner.load(.acquire)))}, text);
+    }
+
+    // A link is an existing name too, also if it points nowhere.
+    try fsopen.createSymlinkAtZ(root_dir.fd, "nowhere", "link");
+    try std.testing.expect(!try fsopen.createNewFile(a, root_dir.fd, "link", "x"));
+    try std.testing.expect(!try fsopen.existsNoFollowAt(a, root_dir.fd, "nowhere"));
+
+    // No temporary file is left.
+    var dir = try std.Io.Dir.cwd().openDir(std.testing.io, root_rel, .{ .iterate = true });
+    defer dir.close(std.testing.io);
+    var it = dir.iterate();
+    while (try it.next(std.testing.io)) |entry| try std.testing.expect(std.mem.indexOf(u8, entry.name, "fsopen-") == null);
+}
+
 test "openLockFileAt and openAndLockAt: every opener gets a lock file that several create at once" {
     const a = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
