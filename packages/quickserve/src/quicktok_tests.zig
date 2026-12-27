@@ -723,6 +723,8 @@ const ThinkEngineState = struct {
     /// Wait before each batch. The tokens then come from a thread of their own, after `submit` returned.
     batch_delay_ms: u32 = 0,
     emitter: ?std.Thread = null,
+    /// The server answered a token batch with `.stop`. `cancelled` does not show this: every request ends with a cancel.
+    stopped: std.atomic.Value(bool) = .init(false),
 
     fn deinit(self: *ThinkEngineState) void {
         if (self.emitter) |t| t.join();
@@ -804,7 +806,10 @@ fn thinkEmit(st: *ThinkEngineState, id: u64, sink: qe.Sink, prompt_len: u32, wan
                 }
                 ev.setLogprobs(lp_buf[0..batch.len]);
             }
-            if (sink.event(sink.ctx, id, &ev) == .stop) break;
+            if (sink.event(sink.ctx, id, &ev) == .stop) {
+                st.stopped.store(true, .release);
+                break;
+            }
         }
     }
     var fin: qe.Event = .{ .kind = .finished, .reason = st.finish_reason, .prompt_tokens = prompt_len };
@@ -2759,6 +2764,78 @@ test "quickserve+quicktok (#1796): a silent stream gets keep-alive comments, whi
         var lines = std.mem.splitScalar(u8, r.body, '\n');
         while (lines.next()) |l| try std.testing.expect(l.len == 0 or std.mem.startsWith(u8, l, "data: ") or std.mem.eql(u8, l, ": keep-alive"));
         try std.testing.expect(std.mem.endsWith(u8, r.body, "data: [DONE]\n\n"));
+    }
+}
+
+/// Counts the request lines of the log.
+const FinishLog = struct {
+    lines: std.atomic.Value(u32) = .init(0),
+    disconnected: std.atomic.Value(u32) = .init(0),
+
+    fn write(ctx: ?*anyopaque, bytes: []const u8) void {
+        const self: *FinishLog = @ptrCast(@alignCast(ctx.?));
+        if (std.mem.indexOf(u8, bytes, "finish=disconnected") != null) _ = self.disconnected.fetchAdd(1, .acq_rel);
+        if (std.mem.indexOf(u8, bytes, "finish=") != null) _ = self.lines.fetchAdd(1, .acq_rel);
+    }
+};
+
+test "quickserve+quicktok (#1796): a client that leaves while it only gets keep-alive comments cancels the engine" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var log: FinishLog = .{};
+    var s: HistoryServer = undefined;
+    try s.openWith(gpa, io, QWEN_XML_TOOL_TEMPLATE, false, TOOL_CALLS_TOKENIZER_JSON, 5);
+    s.quiet_sink = .{ .write_ctx = &log, .write_fn = FinishLog.write };
+    s.thread = try std.Thread.spawn(.{}, qs.HttpServer.serve, .{&s.srv});
+    defer s.stop();
+    // A tool call that stays open for all its tokens.
+    const digits: [400]u8 = comptime @splat('1');
+    const ids = try s.qt_tok.encodeAlloc(gpa, "</think><tool_call>{\"name\":\"get\",\"arguments\":{\"a\":" ++ digits, .{ .add_special_tokens = false, .encode_special_tokens = false });
+    defer gpa.free(ids);
+    const held = try singleTokenBatchesAlloc(gpa, ids);
+    defer gpa.free(held);
+
+    const body = "{\"model\":\"qwen4-test\",\"stream\":true,\"messages\":[{\"role\":\"user\",\"content\":\"x\"}]," ++ ONE_TOOL ++ "}";
+    for ([_]struct { batches: []const []const u32, delay_ms: u32, comments: usize }{
+        // The only token comes long after the client left.
+        .{ .batches = &.{&.{48}}, .delay_ms = 300, .comments = 1 },
+        // Tokens arrive all the time. After eight comments the tool call is open.
+        .{ .batches = held, .delay_ms = 2, .comments = 8 },
+    }, 1..) |c, n| {
+        errdefer std.debug.print("case {d}\n", .{n});
+        s.st.emit_batches = c.batches;
+        s.st.batch_delay_ms = c.delay_ms;
+        s.st.stopped.store(false, .release);
+
+        const addr = std.Io.net.IpAddress{ .ip4 = .loopback(s.srv.boundPort()) };
+        const client = try addr.connect(io, .{ .mode = .stream });
+        {
+            defer client.close(io);
+            var wbuf: [1024]u8 = undefined;
+            var sw = client.writer(io, &wbuf);
+            try sw.interface.print("POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: {d}\r\n\r\n{s}", .{ body.len, body });
+            try sw.interface.flush();
+            var rbuf: [1024]u8 = undefined;
+            var sr = client.reader(io, &rbuf);
+            var seen: std.ArrayList(u8) = .empty;
+            defer seen.deinit(gpa);
+            while (std.mem.count(u8, seen.items, ": keep-alive\n\n") < c.comments) {
+                const avail = try sr.interface.peekGreedy(1);
+                try seen.appendSlice(gpa, avail);
+                sr.interface.toss(avail.len);
+            }
+            // No token text went out before the client left.
+            try std.testing.expect(std.mem.indexOf(u8, seen.items, "tool_calls") == null);
+        }
+
+        const deadline = std.Io.Clock.awake.now(io).toMilliseconds() + 10_000;
+        while (log.lines.load(.acquire) < n) {
+            if (std.Io.Clock.awake.now(io).toMilliseconds() >= deadline) return error.TestUnexpectedResult;
+            io.sleep(std.Io.Duration.fromMilliseconds(5), .awake) catch {};
+        }
+        try std.testing.expect(s.st.stopped.load(.acquire));
+        try std.testing.expectEqual(@as(u32, @intCast(n)), log.disconnected.load(.acquire));
+        s.srv.waitConnectionsDrained();
     }
 }
 
