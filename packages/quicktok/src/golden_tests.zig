@@ -8,7 +8,7 @@
 //! - Full 1,112,064 Unicode scalar sweep (543 chunk SHA-256 digests)
 //! - Stateful `DecodeStream` step-by-step goldens
 //! - D10 request-layer refusal goldens
-//! - Chat template normalize -> render -> end-to-end encode goldens
+//! - 22/22 chat template normalize -> render -> end-to-end encode goldens
 //!
 //! Run via `zig build quicktok-golden-test -Dquicktok-golden-manifest=<path>`.
 

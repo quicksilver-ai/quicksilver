@@ -74,6 +74,7 @@ pub const TemplateLoadError = Error || Allocator.Error || error{
 pub const lastErrorAlloc = diag.lastErrorAlloc;
 pub const MAX_JSON_NESTING_DEPTH = normalize.MAX_JSON_NESTING_DEPTH;
 pub const checkJsonNestingDepth = normalize.checkJsonNestingDepth;
+pub const canonicalRole = normalize.canonicalRole;
 pub const ToolChoice = normalize.ToolChoice;
 pub const ToolDialect = tools.ToolDialect;
 pub const ParsedToolCall = tools.ParsedToolCall;
@@ -2793,14 +2794,6 @@ pub const Template = struct {
         const messages_val = req_obj.get("messages") orelse {
             diag.set("normalized request missing 'messages'");
             return error.InvalidArg;
-        };
-        // A template that does not name the role `developer` gets it as `system`, or it would drop the message or
-        // refuse the request (#1880).
-        const knows_developer = std.mem.indexOf(u8, self.source_bytes, "'developer'") != null or
-            std.mem.indexOf(u8, self.source_bytes, "\"developer\"") != null;
-        if (!knows_developer) for (messages_val.array.items) |*m| {
-            const role = m.object.getPtr("role").?;
-            role.* = .{ .string = normalize.canonicalRole(role.string) };
         };
         const messages_json = try std.json.Stringify.valueAlloc(aa, messages_val, .{});
 

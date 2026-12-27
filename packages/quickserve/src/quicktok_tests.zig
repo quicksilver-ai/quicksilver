@@ -1666,6 +1666,36 @@ test "quickserve+quicktok (#1880): a stop after the reasoning keeps the entries 
     }
 }
 
+test "quickserve+quicktok (#1880): the role developer is the system turn, unless the template knows it" {
+    const gpa = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    const messages = "\"messages\":[{\"role\":\"developer\",\"content\":\"rules\"},{\"role\":\"user\",\"content\":\"hi\"}]";
+    const head = "{% for m in messages %}{% if m.role == 'system' %}S:{{ m.content }};";
+    const user = "{% elif m.role == 'user' %}U:{{ m.content }};";
+    for ([_]struct { tpl: []const u8, want: []const u8 }{
+        .{ .tpl = head ++ user ++ "{% endif %}{% endfor %}", .want = "S:rules;U:hi;" },
+        .{ .tpl = head ++ user ++ "{% else %}{{ raise_exception('unknown role') }}{% endif %}{% endfor %}", .want = "S:rules;U:hi;" },
+        .{ .tpl = head ++ "{% elif m.role == 'developer' %}D:{{ m.content }};" ++ user ++ "{% endif %}{% endfor %}", .want = "D:rules;U:hi;" },
+        .{ .tpl = head ++ "{% elif m.role == \"developer\" %}D:{{ m.content }};" ++ user ++ "{% endif %}{% endfor %}", .want = "D:rules;U:hi;" },
+    }) |c| {
+        errdefer std.debug.print("{s}\n", .{c.tpl});
+        var tpl = try qt.Template.open(gpa, c.tpl, null);
+        defer tpl.deinit();
+        const chat_tpl = qs.ChatTemplate.initQuicktok(&tpl, null);
+        const plain = try chat_tpl.renderSpansAlloc(aa, "{" ++ messages ++ "}", 0, false, .{});
+        try std.testing.expectEqualStrings(c.want, plain.bytes());
+        // The instruction for a forced tool joins the client's system prompt, also under its other name.
+        const rendered = try chat_tpl.renderSpansAlloc(aa, "{" ++ messages ++ ",\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"ping\"}}],\"tool_choice\":\"required\"}", 0, true, .{});
+        const forced = rendered.bytes();
+        try std.testing.expect(std.mem.startsWith(u8, forced, c.want[0.."S:rules".len]));
+        try std.testing.expect(std.mem.indexOf(u8, forced, "ping") != null);
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, forced, "rules"));
+        try std.testing.expectEqual(@as(usize, if (c.want[0] == 'S') 1 else 0), std.mem.count(u8, forced, "S:"));
+    }
+}
+
 test "quickserve+quicktok (#1880): a refusal names the field and the value the client sent" {
     const gpa = std.testing.allocator;
     for ([_]struct { path: []const u8, body: []const u8, param: []const u8, message: []const u8 }{

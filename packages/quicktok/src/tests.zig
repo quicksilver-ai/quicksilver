@@ -2818,31 +2818,13 @@ fn expectLastError(want: []const u8) !void {
     try std.testing.expect(std.mem.indexOf(u8, text, want) != null);
 }
 
-test "quicktok (#1880): the role developer is the system turn, unless the template knows it" {
+test "quicktok (#1880): the template gets the role developer unchanged, as in transformers" {
     const gpa = std.testing.allocator;
-    const messages = "\"messages\":[{\"role\":\"developer\",\"content\":\"rules\"},{\"role\":\"user\",\"content\":\"hi\"}]";
-    const head = "{% for m in messages %}{% if m.role == 'system' %}S:{{ m.content }};";
-    const user = "{% elif m.role == 'user' %}U:{{ m.content }};";
-    for ([_]struct { tpl: []const u8, want: []const u8 }{
-        .{ .tpl = head ++ user ++ "{% endif %}{% endfor %}", .want = "S:rules;U:hi;" },
-        .{ .tpl = head ++ user ++ "{% else %}{{ raise_exception('unknown role') }}{% endif %}{% endfor %}", .want = "S:rules;U:hi;" },
-        .{ .tpl = head ++ "{% elif m.role == 'developer' %}D:{{ m.content }};" ++ user ++ "{% endif %}{% endfor %}", .want = "D:rules;U:hi;" },
-        .{ .tpl = head ++ "{% elif m.role == \"developer\" %}D:{{ m.content }};" ++ user ++ "{% endif %}{% endfor %}", .want = "D:rules;U:hi;" },
-    }) |c| {
-        errdefer std.debug.print("{s}\n", .{c.tpl});
-        var tpl = try qt.Template.open(gpa, c.tpl, null);
-        defer tpl.deinit();
-        const plain = try tpl.renderAlloc(gpa, "{" ++ messages ++ "}", 0);
-        defer gpa.free(plain);
-        try std.testing.expectEqualStrings(c.want, plain);
-        // The instruction for a forced tool joins the client's system prompt, also under its other name.
-        const forced = try tpl.renderAlloc(gpa, "{" ++ messages ++ ",\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"ping\"}}],\"tool_choice\":\"required\"}", 0);
-        defer gpa.free(forced);
-        try std.testing.expect(std.mem.startsWith(u8, forced, c.want[0.."S:rules".len]));
-        try std.testing.expect(std.mem.indexOf(u8, forced, "ping") != null);
-        try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, forced, ":rules") + std.mem.count(u8, forced, "U:hi;"));
-        try std.testing.expectEqual(@as(usize, if (c.want[0] == 'S') 1 else 0), std.mem.count(u8, forced, "S:"));
-    }
+    var tpl = try qt.Template.open(gpa, "{% for m in messages %}{{ m.role }};{% endfor %}", null);
+    defer tpl.deinit();
+    const out = try tpl.renderAlloc(gpa, "{\"messages\":[{\"role\":\"developer\",\"content\":\"rules\"},{\"role\":\"user\",\"content\":\"hi\"}]}", 0);
+    defer gpa.free(out);
+    try std.testing.expectEqualStrings("developer;user;", out);
 }
 
 test "quicktok (#1880): tools inside chat_template_kwargs are refused with the name of the right field" {

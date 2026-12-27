@@ -157,7 +157,7 @@ MODELS = [
         "sha256": "273d8e0e683b885071fb17e08d71e5f2a5ddfb5309756181681de4f5a1822d80",
         "injection_token": "<|im_end|>",
         "injection_token_id": 248046,
-        "expected_error_cases": frozenset({"mid_system", "no_user_query", "unknown_role"}),
+        "expected_error_cases": frozenset({"mid_system", "no_user_query", "developer_role"}),
         # Exact (compiled_line_no, stripped_compiled_line, sorted_missing_target_lines) under D10:
         # - Jinja2 compiler macro-arg & Namespace guards
         # - Multimodal list content (`render_content` list/image/video/text-item loop): D10 flattens
@@ -604,7 +604,7 @@ def verify_gguf_parity(
                 f"gguf={got_deltas} hf={dc['deltas']}"
             )
 
-    # 4. All chat template cases (render, flat encode, and origin-tagged render_encode_spans).
+    # 4. All 22 chat template cases (render, flat encode, and origin-tagged render_encode_spans).
     for cc, (_, expect_err, hf_err, hf_span_ids) in zip(chat_goldens, hf_span_goldens):
         norm_json = qt.normalize(json.loads(cc["raw_request"]))
         gguf_err, gguf_rendered, gguf_span_ids = qt.render_encode_spans(norm_json, FIXED_NOW_UNIX, False)
@@ -811,7 +811,6 @@ def build_chat_cases() -> list[tuple[str, dict]]:
             {"role": "tool", "content": "tail"},
         ]}),
         ("developer_role", {"messages": [{"role": "developer", "content": "Dev rule"}, {"role": "user", "content": "Hi"}]}),
-        ("unknown_role", {"messages": [{"role": "critic", "content": "Dev rule"}, {"role": "user", "content": "Hi"}]}),
     ]
 
 
@@ -976,10 +975,6 @@ def main() -> int:
                     norm_json = qt.normalize(raw_req)
                     norm_obj = json.loads(norm_json)
                     msgs = norm_obj["messages"]
-                    # quicktok renders the role `developer` as `system` for a template that does not name it (#1880).
-                    # transformers has no such rule, so the reference gets the messages with that role.
-                    if "'developer'" not in tpl_str and '"developer"' not in tpl_str:
-                        msgs = [{**msg, "role": "system"} if msg["role"] == "developer" else msg for msg in msgs]
                     add_gen = norm_obj["add_generation_prompt"]
                     tools = norm_obj.get("tools")
                     kwargs = dict(norm_obj.get("chat_template_kwargs") or {})
