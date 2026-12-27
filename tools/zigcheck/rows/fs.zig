@@ -1341,17 +1341,10 @@ pub const rows = [_]Row{
                 .remover = "none: audited entry source",
             },
             .{
-                .site = .{ .path = "packages/quicktok/src/root.zig", .decl = "Template.openFile" },
+                .site = .{ .path = "packages/quicktok/src/root.zig", .decl = "readTemplateFile" },
                 .name = "typed",
                 .count = 1,
                 .reason = "caller-supplied --chat-template file path (allowlist-verified at load)",
-                .remover = "none: audited typed source",
-            },
-            .{
-                .site = .{ .path = "packages/quicktok/src/root.zig", .decl = "Template.openFileForModelDir" },
-                .name = "typed",
-                .count = 1,
-                .reason = "caller-supplied --chat-template file (allowlist-verified at load)",
                 .remover = "none: audited typed source",
             },
             .{

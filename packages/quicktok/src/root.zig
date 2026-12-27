@@ -221,6 +221,15 @@ fn expectStringPatternReplace(obj: std.json.ObjectMap, want_pattern: []const u8,
     }
 }
 
+/// The `type` of one element of a `Sequence` in `tokenizer.json`.
+fn sequenceElementType(element: std.json.ObjectMap, comptime stage: []const u8) Error![]const u8 {
+    if (element.get("type")) |t| {
+        if (t == .string) return t.string;
+    }
+    diag.set("tokenizer.json Sequence " ++ stage ++ " element needs a string 'type'");
+    return error.LoadFailed;
+}
+
 /// Fail-closed validation of `tokenizer.json`'s `normalizer` against the golden-covered table:
 /// - `null` (SmolLM2 / synthetic ByteLevel BPE)
 /// - `{"type": "NFC"}` (Qwen3-0.6B, Qwen3.5-0.8B)
@@ -262,10 +271,9 @@ fn validateNormalizer(n: std.json.Value, meta: *TokenizerMeta) Error!void {
             diag.set("tokenizer.json Sequence normalizer elements must be objects");
             return error.LoadFailed;
         }
-        const t0 = n0.object.get("type") orelse return error.LoadFailed;
-        const t1 = n1.object.get("type") orelse return error.LoadFailed;
-        if (t0 != .string or t1 != .string) return error.LoadFailed;
-        if (!std.mem.eql(u8, t0.string, "Prepend") or !std.mem.eql(u8, t1.string, "Replace")) {
+        const t0 = try sequenceElementType(n0.object, "normalizer");
+        const t1 = try sequenceElementType(n1.object, "normalizer");
+        if (!std.mem.eql(u8, t0, "Prepend") or !std.mem.eql(u8, t1, "Replace")) {
             diag.set("unsupported tokenizer normalizer Sequence (only [Prepend('▁'), Replace(' ' -> '▁')] is supported)");
             return error.UnsupportedFeature;
         }
@@ -345,16 +353,15 @@ fn validatePreTokenizer(pt: std.json.Value, meta: *TokenizerMeta, has_pretokeniz
             diag.set("tokenizer.json Sequence pre_tokenizer elements must be objects");
             return error.LoadFailed;
         }
-        const t0 = p0.object.get("type") orelse return error.LoadFailed;
-        const t1 = p1.object.get("type") orelse return error.LoadFailed;
-        if (t0 != .string or t1 != .string) return error.LoadFailed;
+        const t0 = try sequenceElementType(p0.object, "pre_tokenizer");
+        const t1 = try sequenceElementType(p1.object, "pre_tokenizer");
 
-        if (!std.mem.eql(u8, t1.string, "ByteLevel")) {
-            diag.setFmt("unsupported tokenizer pre_tokenizer Sequence trailing type '{s}'", .{t1.string});
+        if (!std.mem.eql(u8, t1, "ByteLevel")) {
+            diag.setFmt("unsupported tokenizer pre_tokenizer Sequence trailing type '{s}'", .{t1});
             return error.UnsupportedFeature;
         }
 
-        if (std.mem.eql(u8, t0.string, "Split")) {
+        if (std.mem.eql(u8, t0, "Split")) {
             const pat = p0.object.get("pattern") orelse {
                 diag.set("unsupported Split pre_tokenizer: missing 'pattern'");
                 return error.UnsupportedFeature;
@@ -396,7 +403,7 @@ fn validatePreTokenizer(pt: std.json.Value, meta: *TokenizerMeta, has_pretokeniz
             return;
         }
 
-        if (std.mem.eql(u8, t0.string, "Digits")) {
+        if (std.mem.eql(u8, t0, "Digits")) {
             const ind = try expectOptionalBoolField(p0.object, "individual_digits", false);
             if (!ind) {
                 diag.set("unsupported Digits pre_tokenizer (only individual_digits=true is supported)");
@@ -408,7 +415,7 @@ fn validatePreTokenizer(pt: std.json.Value, meta: *TokenizerMeta, has_pretokeniz
             return;
         }
 
-        diag.setFmt("unsupported tokenizer pre_tokenizer Sequence leading type '{s}'", .{t0.string});
+        diag.setFmt("unsupported tokenizer pre_tokenizer Sequence leading type '{s}'", .{t0});
         return error.UnsupportedFeature;
     }
 
@@ -457,15 +464,14 @@ fn validateDecoder(dec: std.json.Value, meta: *TokenizerMeta) Error!void {
             diag.set("tokenizer.json Sequence decoder elements must be objects");
             return error.LoadFailed;
         }
-        const t0 = d0.object.get("type") orelse return error.LoadFailed;
-        const t1 = d1.object.get("type") orelse return error.LoadFailed;
-        const t2 = d2.object.get("type") orelse return error.LoadFailed;
-        const t3 = d3.object.get("type") orelse return error.LoadFailed;
-        if (t0 != .string or t1 != .string or t2 != .string or t3 != .string) return error.LoadFailed;
-        if (!std.mem.eql(u8, t0.string, "Replace") or
-            !std.mem.eql(u8, t1.string, "ByteFallback") or
-            !std.mem.eql(u8, t2.string, "Fuse") or
-            !std.mem.eql(u8, t3.string, "Strip"))
+        const t0 = try sequenceElementType(d0.object, "decoder");
+        const t1 = try sequenceElementType(d1.object, "decoder");
+        const t2 = try sequenceElementType(d2.object, "decoder");
+        const t3 = try sequenceElementType(d3.object, "decoder");
+        if (!std.mem.eql(u8, t0, "Replace") or
+            !std.mem.eql(u8, t1, "ByteFallback") or
+            !std.mem.eql(u8, t2, "Fuse") or
+            !std.mem.eql(u8, t3, "Strip"))
         {
             diag.set("unsupported tokenizer decoder Sequence (only [Replace('▁' -> ' '), ByteFallback, Fuse, Strip(' ', 1, 0)] is supported)");
             return error.UnsupportedFeature;
@@ -2155,18 +2161,40 @@ fn flushByteFallbackRun(
 pub const DecodeStreamImpl = decode_stream.DecodeStreamImpl;
 pub const DecodeStream = decode_stream.DecodeStreamImpl(Tokenizer, Error);
 
+/// Puts the name of a file or directory that could not be read, and the reason, in the last error.
+fn setReadError(path: []const u8, max_bytes: usize, err: fsopen.Error) void {
+    switch (err) {
+        error.TooLarge => diag.setFmt("'{s}' exceeds the {d} MiB limit", .{ path, max_bytes / (1024 * 1024) }),
+        else => diag.setFmt("cannot read '{s}' ({s})", .{ path, @errorName(err) }),
+    }
+}
+
 fn readOptionalEntry(
     allocator: Allocator,
     dir_fd: std.posix.fd_t,
     name: []const u8,
     max_bytes: usize,
-) !?[]u8 {
+) fsopen.Error!?[]u8 {
     return fsopen.readAlloc(allocator, dir_fd, name, .{
         .source = .entry,
         .max_bytes = max_bytes,
     }) catch |err| switch (err) {
         error.NotFound => null,
-        else => return err,
+        else => {
+            setReadError(name, max_bytes, err);
+            return err;
+        },
+    };
+}
+
+/// Read a template file that the user named (`--chat-template <path>`).
+fn readTemplateFile(allocator: Allocator, template_path: []const u8) fsopen.Error![]u8 {
+    return fsopen.readAlloc(allocator, fsopen.CWD, template_path, .{
+        .source = .typed,
+        .max_bytes = MAX_TEMPLATE_BYTES,
+    }) catch |err| {
+        setReadError(template_path, MAX_TEMPLATE_BYTES, err);
+        return err;
     };
 }
 
@@ -2180,7 +2208,10 @@ fn openOptionalSubdir(
         .max_bytes = 0,
     }) catch |err| switch (err) {
         error.NotFound, error.NotDir => null,
-        else => return err,
+        else => {
+            setReadError(name, 0, err);
+            return err;
+        },
     };
 }
 
@@ -2230,7 +2261,10 @@ fn extractTemplateFromConfig(
         .array => |arr| {
             const want = variant_name orelse "default";
             for (arr.items) |item| {
-                if (item != .object) return error.InvalidTokenizerConfig;
+                if (item != .object) {
+                    diag.set("tokenizer_config.json 'chat_template' array elements must be objects");
+                    return error.InvalidTokenizerConfig;
+                }
                 const name_val = item.object.get("name") orelse continue;
                 const tpl_val = item.object.get("template") orelse continue;
                 if (name_val == .string and tpl_val == .string and std.mem.eql(u8, name_val.string, want)) {
@@ -2239,7 +2273,10 @@ fn extractTemplateFromConfig(
             }
             return error.TemplateNotFound;
         },
-        else => error.InvalidTokenizerConfig,
+        else => {
+            diag.set("tokenizer_config.json 'chat_template' must be a string, null or an array of objects");
+            return error.InvalidTokenizerConfig;
+        },
     };
 }
 
@@ -2315,7 +2352,10 @@ const ModelDir = struct {
 
     fn open(allocator: Allocator, model_dir: []const u8) !ModelDir {
         diag.clear();
-        const dir = try fsopen.openDir(allocator, fsopen.CWD, model_dir, .{ .source = .typed, .max_bytes = 0 });
+        const dir = fsopen.openDir(allocator, fsopen.CWD, model_dir, .{ .source = .typed, .max_bytes = 0 }) catch |err| {
+            setReadError(model_dir, 0, err);
+            return err;
+        };
         return .{ .allocator = allocator, .arena = .init(allocator), .dir = dir };
     }
 
@@ -2331,9 +2371,19 @@ const ModelDir = struct {
             const raw = (try readOptionalEntry(aa, self.dir.fd, name, MAX_CONFIG_JSON_BYTES)) orelse continue;
             const parsed = qsyaml.json.parseFromSliceLeaky(std.json.Value, aa, raw, .{}) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
-                else => return error.InvalidTokenizerConfig,
+                error.NestingTooDeep => {
+                    diag.setFmt("{s} exceeds maximum JSON nesting depth (128)", .{name});
+                    return error.InvalidTokenizerConfig;
+                },
+                else => {
+                    diag.setFmt("{s} is not valid JSON", .{name});
+                    return error.InvalidTokenizerConfig;
+                },
             };
-            if (parsed != .object) return error.InvalidTokenizerConfig;
+            if (parsed != .object) {
+                diag.setFmt("{s} root must be a JSON object", .{name});
+                return error.InvalidTokenizerConfig;
+            }
             try copySpecialTokensFromObject(aa, &self.specials, parsed.object);
             // The last file is the config, which also overrides the tokens of the first.
             if (std.mem.eql(u8, name, "tokenizer_config.json")) self.config = parsed.object;
@@ -2499,10 +2549,7 @@ pub const Template = struct {
         template_path: []const u8,
         special_tokens_json: ?[]const u8,
     ) !Template {
-        const raw = try fsopen.readAlloc(allocator, fsopen.CWD, template_path, .{
-            .source = .typed,
-            .max_bytes = MAX_TEMPLATE_BYTES,
-        });
+        const raw = try readTemplateFile(allocator, template_path);
         defer allocator.free(raw);
         return open(allocator, raw, special_tokens_json);
     }
@@ -2580,10 +2627,7 @@ pub const Template = struct {
         var md = try ModelDir.open(allocator, model_dir);
         defer md.deinit();
         try md.readJson();
-        const tpl_bytes = try fsopen.readAlloc(allocator, fsopen.CWD, template_path, .{
-            .source = .typed,
-            .max_bytes = MAX_TEMPLATE_BYTES,
-        });
+        const tpl_bytes = try readTemplateFile(allocator, template_path);
         defer allocator.free(tpl_bytes);
         return openWithSpecialTokens(allocator, &md, tpl_bytes);
     }

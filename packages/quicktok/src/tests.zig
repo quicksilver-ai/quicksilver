@@ -2730,6 +2730,92 @@ test "quicktok (#1800): a split GGUF without its first shard names that file" {
     }
 }
 
+const STALE_ERROR = "left over from an earlier call";
+
+test "quicktok: a model file that cannot be used is named in the error, with the reason" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const big = try gpa.alloc(u8, qt.MAX_TEMPLATE_BYTES + 1);
+    defer gpa.free(big);
+    @memset(big, 'a');
+    const open200: [200]u8 = @splat('[');
+    const close200: [200]u8 = @splat(']');
+
+    const Case = struct {
+        file: []const u8,
+        /// Null: a directory has the name of the file.
+        data: ?[]const u8,
+        variant: ?[]const u8 = null,
+        err: anyerror,
+        text: []const u8,
+    };
+    for ([_]Case{
+        .{ .file = "tokenizer_config.json", .data = "{\"chat_template\":", .err = error.InvalidTokenizerConfig, .text = "tokenizer_config.json is not valid JSON" },
+        .{ .file = "tokenizer_config.json", .data = "[]", .err = error.InvalidTokenizerConfig, .text = "tokenizer_config.json root must be a JSON object" },
+        .{ .file = "tokenizer_config.json", .data = "{\"a\":" ++ open200 ++ close200 ++ "}", .err = error.InvalidTokenizerConfig, .text = "tokenizer_config.json exceeds maximum JSON nesting depth (128)" },
+        .{ .file = "special_tokens_map.json", .data = "[]", .err = error.InvalidTokenizerConfig, .text = "special_tokens_map.json root must be a JSON object" },
+        .{ .file = "tokenizer_config.json", .data = "{\"chat_template\":7}", .err = error.InvalidTokenizerConfig, .text = "tokenizer_config.json 'chat_template' must be" },
+        .{ .file = "tokenizer_config.json", .data = "{\"chat_template\":[1]}", .variant = "tool_use", .err = error.InvalidTokenizerConfig, .text = "tokenizer_config.json 'chat_template' array elements must be objects" },
+        .{ .file = "chat_template.jinja", .data = big, .err = error.TooLarge, .text = "'chat_template.jinja' exceeds the 1 MiB limit" },
+        .{ .file = "tokenizer_config.json", .data = null, .err = error.NotRegular, .text = "cannot read 'tokenizer_config.json' (NotRegular)" },
+    }) |c| {
+        errdefer std.debug.print("{s}: {s}\n", .{ c.file, c.text });
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        if (c.data) |d| {
+            try tmp.dir.writeFile(io, .{ .sub_path = c.file, .data = d });
+        } else {
+            try tmp.dir.createDirPath(io, c.file);
+        }
+        const path = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+        defer gpa.free(path);
+        qt.diag.set(STALE_ERROR);
+        try std.testing.expectError(c.err, qt.Template.openModelDir(gpa, path, c.variant));
+        try expectLastError(c.text);
+    }
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(path);
+    try tmp.dir.createDirPath(io, "tokenizer.json");
+    qt.diag.set(STALE_ERROR);
+    try std.testing.expectError(error.NotRegular, qt.Tokenizer.openModelDir(io, gpa, path));
+    try expectLastError("cannot read 'tokenizer.json' (NotRegular)");
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "big.jinja", .data = big });
+    const big_path = try std.fmt.allocPrint(gpa, "{s}/big.jinja", .{path});
+    defer gpa.free(big_path);
+    qt.diag.set(STALE_ERROR);
+    try std.testing.expectError(error.TooLarge, qt.Template.openFile(gpa, big_path, null));
+    try expectLastError("big.jinja' exceeds the 1 MiB limit");
+    qt.diag.set(STALE_ERROR);
+    try std.testing.expectError(error.TooLarge, qt.Template.openFileForModelDir(gpa, big_path, path));
+    try expectLastError("big.jinja' exceeds the 1 MiB limit");
+
+    const gone = try std.fmt.allocPrint(gpa, "{s}/gone", .{path});
+    defer gpa.free(gone);
+    qt.diag.set(STALE_ERROR);
+    try std.testing.expectError(error.NotFound, qt.Template.openModelDir(gpa, gone, null));
+    try expectLastError("gone' (NotFound)");
+}
+
+test "quicktok: a Sequence element without a type is named in the error" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    for ([_]struct { find: []const u8, put: []const u8, text: []const u8 }{
+        .{ .find = "\"normalizer\": null", .put = "\"normalizer\": {\"type\":\"Sequence\",\"normalizers\":[{\"type\":\"Prepend\"},{}]}", .text = "tokenizer.json Sequence normalizer element needs a string 'type'" },
+        .{ .find = "\"pre_tokenizer\": {", .put = "\"pre_tokenizer\": {\"type\":\"Sequence\",\"pretokenizers\":[{\"type\":7},{}]}, \"unused\": {", .text = "tokenizer.json Sequence pre_tokenizer element needs a string 'type'" },
+        .{ .find = "\"decoder\": {", .put = "\"decoder\": {\"type\":\"Sequence\",\"decoders\":[{\"type\":\"Replace\"},{\"type\":\"ByteFallback\"},{\"type\":\"Fuse\"},{}]}, \"unused\": {", .text = "tokenizer.json Sequence decoder element needs a string 'type'" },
+    }) |c| {
+        const json = try std.mem.replaceOwned(u8, gpa, SYNTHETIC_BPE_SPECIAL_JSON, c.find, c.put);
+        defer gpa.free(json);
+        qt.diag.set(STALE_ERROR);
+        try std.testing.expectError(error.LoadFailed, qt.Tokenizer.openJsonBytes(io, gpa, json));
+        try expectLastError(c.text);
+    }
+}
+
 test "quicktok (#1661): openModelDir GGUF discovery, HF precedence, and fail-closed errors" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
