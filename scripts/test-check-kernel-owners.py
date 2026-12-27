@@ -47,6 +47,7 @@ def main() -> int:
         ("argmax", "packages/groups/elem/kernels/x.qk.hpp", "#define LOCAL_ARGMAX_STEP(a, b) ((a) > (b))\n"),
         ("topk", "packages/groups/llm/kernels/x.qk.hpp", "inline bool local_topk_better(float a, float b) { return a > b; }\n"),
         ("to_bf16", "src/cuda/x.cu", "__device__ unsigned short local_to_bf16(float x) { return 0; }\n"),
+        ("to_bf16", "packages/groups/llm/src/x.cu", "__device__ unsigned short local_to_bf16(float x) { return 0; }\n"),
         ("to_i8", "packages/groups/nax_int8/kernels/x.qkh.hpp", "inline char qs_mxfp4_byte_to_i8x2(uchar b) { return 0; }\n"),
         ("levels", "packages/groups/elem/kernels/x.qk.hpp", "constant float qs_levels[8] = {0.f, .5f, 1.f, 1.5f, 2.f, 3.f, 4.f, 6.f};\n"),
     ]

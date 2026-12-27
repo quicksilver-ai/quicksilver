@@ -3,6 +3,8 @@
 
 const std = @import("std");
 const qs = @import("quicksilver");
+const llm = @import("quickgroup_llm_host").llm;
+const llm_ref = @import("qs_test_support").llm_ref;
 const test_operands = @import("qs_test_support").test_operands;
 
 fn rneClampI8(x: f32) i8 {
@@ -16,7 +18,7 @@ fn rneClampI8(x: f32) i8 {
 fn greedyArgmaxRowRef(row: []const u16) struct { id: i32, val: f32 } {
     var ids: [1]i32 = undefined;
     var vals: [1]f32 = undefined;
-    qs.llm_ref.greedyArgmax(u16, row, &ids, &vals, 1, row.len) catch unreachable;
+    llm_ref.greedyArgmax(u16, row, &ids, &vals, 1, row.len) catch unreachable;
     return .{ .id = ids[0], .val = vals[0] };
 }
 
@@ -430,7 +432,7 @@ test "fusion X1-X5: Metal GPU parity for SplitMix+FWHT256+AbsmaxQuantI8, RowPrep
         try enc.setTensor(out_op.tensor, 2);
         try enc.setValue(g.X5GroupedCombineParams, &p, 3);
         try enc.launchThreadgroups(qs.op_contract.mintTestTicket(), .{ @intCast((total_out + 255) / 256), 1, 1 }, .{ 256, 1, 1 });
-        try qs.ext.llm.dispatchCombine(ctx.dev, &ctx.pipelines, &enc, gin_op.tensor, gw_op.tensor, prod_op.tensor);
+        try llm.dispatchCombine(ctx.dev, &ctx.pipelines, &enc, gin_op.tensor, gw_op.tensor, prod_op.tensor);
         enc.end();
         _ = try cb.commitAndWait();
 
@@ -858,7 +860,7 @@ test "fusion X8-X16: Metal GPU parity for RouteHistogram, FixedPointScatter, Mas
         try case.finish();
     }
 
-    // X14: 256-thread shared-memory tree Argmax verified bit-exact against CPU reference and production `qs.ext.llm.greedyArgmax`
+    // X14: 256-thread shared-memory tree Argmax verified bit-exact against CPU reference and production `llm.greedyArgmax`
     // across ties, tail index, negative rows, leading-NaN row, mid-row NaN (col 137), all-NaN row,
     // and same-thread finite-before-NaN (col 137 finite max, col 393 = 137+256 NaN -> 393).
     {
@@ -917,7 +919,7 @@ test "fusion X8-X16: Metal GPU parity for RouteHistogram, FixedPointScatter, Mas
         try enc.setTensor(ids_op.tensor, 1);
         try enc.setValue(g.X14RowArgmaxParams, &p, 2);
         try enc.launchThreadgroups(qs.op_contract.mintTestTicket(), .{ @intCast(rows), 1, 1 }, .{ 256, 1, 1 });
-        try qs.ext.llm.greedyArgmax(
+        try llm.greedyArgmax(
             ctx.dev,
             &ctx.pipelines,
             &enc,

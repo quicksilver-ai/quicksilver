@@ -3,6 +3,9 @@
 
 const common_header = @import("quickgroup_common_header");
 pub const llm_abi = @import("qs_llm_abi.zig");
+/// The generated kernels that the host code of `src/llm.zig` and `src/kv.zig` dispatches.
+pub const llm_kernels = @import("llm_kernels.zig");
+pub const kv_kernels = @import("kv_kernels.zig");
 
 pub const ARGMAX_PARTIALS_SOURCE: []const u8 = @embedFile("kernels/qs_llm_argmax_partials.qk.hpp");
 pub const TRANSCENDENTAL_CORE_SOURCE: []const u8 = @embedFile("kernels/llm_transcendental_core.qkh.hpp");
@@ -63,7 +66,7 @@ pub const TRANSCENDENTAL_ENTRIES = [_][:0]const u8{
 };
 
 /// Maximum attention/RoPE head dimension supported by `llm_transcendental_core.qkh.hpp`
-/// (`QS_LLM_MAX_HEAD_DIM`, K30 single owner shared by kernel source and `src/ext/llm.zig`).
+/// (`QS_LLM_MAX_HEAD_DIM`, K30 single owner shared by kernel source and `src/llm.zig`).
 pub const MAX_HEAD_DIM: u32 = 256;
 
 /// Single-owner launch ABI constants & param structs re-exported from `qs_llm_abi.zig` (`#519` D1).

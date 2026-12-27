@@ -2,7 +2,7 @@
 //! Host conformance tests for `quickgroup-llm`:
 //! - Verifies compile-time `CORE_MSL` matches `quickgroup_common.assemblePortableMsl` byte-for-byte.
 //! - Verifies every declared entry exists in `CORE_SOURCE` with zero `metal::` usage.
-//! - Exercises the single-owner CPU reference oracle (`quicksilver.llm_ref`) for every moved op
+//! - Exercises the single-owner CPU reference oracle (`qs_test_support.llm_ref`) for every moved op
 //!   (`greedyArgmax` BF16/F32, `gdnStep`, `combine`) on the host in `zig build test`.
 
 const std = @import("std");
@@ -11,6 +11,37 @@ const kg_common = @import("quickgroup_common");
 const kg_llm = @import("quickgroup_llm");
 const fusion = @import("quickgroup_fusion");
 const llm_graphs = @import("llm_graphs");
+const llm = @import("quickgroup_llm_host").llm;
+const llm_ref = @import("qs_test_support").llm_ref;
+
+test {
+    _ = @import("op_contract_tests.zig");
+}
+
+test "quickgroup_llm_host: kernel bundles have the declared math modes and the source bytes of the unit table" {
+    // `llm` bundles resolve generated KGDAG Metal units in their declared math modes,
+    // and fall back to `.precise` on non-Metal backends (with CUDA `fused_gate_up` keeping its `.cu` entry).
+    const core_metal = try llm.groupLlmCoreBundle(.metal, "qs_fus__llm_combine_bf16");
+    try std.testing.expectEqual(qs.types.MathMode.precise, core_metal.math_mode);
+    try core_metal.preflight(.metal);
+    const trans_metal = try llm.groupLlmTranscendentalBundle(.metal, "qs_fus__llm_fused_gate_up_bf16");
+    try std.testing.expectEqual(qs.types.MathMode.mlx_safe, trans_metal.math_mode);
+    try trans_metal.preflight(.metal);
+    const trans_cuda = try llm.groupLlmTranscendentalBundle(.cuda, "qs_llm_fused_gate_up_bf16");
+    try std.testing.expectEqual(qs.types.MathMode.precise, trans_cuda.math_mode);
+    try trans_cuda.preflight(.cuda);
+    try std.testing.expectError(qs.Error.FunctionNotFound, llm.groupLlmCoreBundle(.metal, "qs_nonexistent_llm_core"));
+    try std.testing.expectError(qs.Error.FunctionNotFound, llm.groupLlmTranscendentalBundle(.metal, "qs_nonexistent_llm_trans"));
+
+    // Runtime kernel-group bundle bytes match the table byte-for-byte (KGDAG llm core/transcendental, argmax_partials).
+    const mu = qs.metal_units;
+    const llm_core_b = try llm.groupLlmCoreBundle(.metal, "qs_fus__llm_greedy_argmax_bf16");
+    try std.testing.expectEqualStrings(mu.getFusion("qs_fus__llm_greedy_argmax_bf16").source, llm_core_b.msl_source.?);
+    const llm_ap_b = llm.groupLlmArgmaxPartialsBundle(.metal, "qs_llm_argmax_partials_f32");
+    try std.testing.expectEqualStrings(mu.get(.kg_llm_argmax_partials).source, llm_ap_b.msl_source.?);
+    const llm_tr_b = try llm.groupLlmTranscendentalBundle(.metal, "qs_fus__llm_fused_gate_up_bf16");
+    try std.testing.expectEqualStrings(mu.getFusion("qs_fus__llm_fused_gate_up_bf16").source, llm_tr_b.msl_source.?);
+}
 
 fn expectParamsMatch(comptime HostT: type, comptime GenT: type) !void {
     try std.testing.expectEqual(@sizeOf(GenT), @sizeOf(HostT));
@@ -215,7 +246,7 @@ test "quickgroup-llm: host CPU reference greedyArgmax (bf16 & f32, tie-breaking,
 
     var ids: [2]i32 = undefined;
     var vals: [2]f32 = undefined;
-    try qs.llm_ref.greedyArgmax(u16, &logits_bf16, &ids, &vals, 2, 8);
+    try llm_ref.greedyArgmax(u16, &logits_bf16, &ids, &vals, 2, 8);
     try std.testing.expectEqual(@as(i32, 3), ids[0]);
     try std.testing.expectEqual(@as(f32, 4.5), vals[0]);
     try std.testing.expectEqual(@as(i32, 5), ids[1]);
@@ -226,7 +257,7 @@ test "quickgroup-llm: host CPU reference greedyArgmax (bf16 & f32, tie-breaking,
         -10.0, 3.1415925, 3.1415920, -1.0, 0.0,  2.5,  3.1415925, 1.0,
         -5.0,  -4.0,      -3.0,      -2.0, -1.5, -6.0, -7.0,      -8.0,
     };
-    try qs.llm_ref.greedyArgmax(f32, &logits_f32, &ids, &vals, 2, 8);
+    try llm_ref.greedyArgmax(f32, &logits_f32, &ids, &vals, 2, 8);
     try std.testing.expectEqual(@as(i32, 1), ids[0]);
     try std.testing.expectEqual(@as(f32, 3.1415925), vals[0]);
     try std.testing.expectEqual(@as(i32, 4), ids[1]);
@@ -252,7 +283,7 @@ test "quickgroup-llm: host CPU reference gdnStep updates [B, H, DV, DK] state an
     const beta = [_]f32{ 1.0, 0.5, 1.0, 0.25 };
 
     // Step 1 from zero state: pred = 0, delta = beta * v, s_new = 0.5 * delta, out = DK * s_new = 2 * beta * v.
-    try qs.llm_ref.gdnStep(&q, &k, &v, &decay, &beta, &state, &out, B, H, DK, DV);
+    try llm_ref.gdnStep(&q, &k, &v, &decay, &beta, &state, &out, B, H, DK, DV);
     for (0..B * H) |bh| {
         for (0..DV) |dv| {
             const expected: f32 = 2.0 * beta[bh] * @as(f32, @floatFromInt(dv + 1));
@@ -262,7 +293,7 @@ test "quickgroup-llm: host CPU reference gdnStep updates [B, H, DV, DK] state an
 
     // Step 2 with updated V verifies in-place state decay and recurrence (`s_dec = 0.25`, `pred = 0.5`, `delta = 1.5`, `s_new = 1.0`).
     v[0] = qs.f32ToBf16(2.0);
-    try qs.llm_ref.gdnStep(&q, &k, &v, &decay, &beta, &state, &out, B, H, DK, DV);
+    try llm_ref.gdnStep(&q, &k, &v, &decay, &beta, &state, &out, B, H, DK, DV);
     try std.testing.expectEqual(@as(f32, 1.0), state[0]);
     try std.testing.expectEqual(qs.f32ToBf16(4.0), out[0]);
 }
@@ -279,7 +310,7 @@ test "quickgroup-llm: host CPU reference combine accumulates in route order" {
         0.1, 0.6,  0.3,
     };
     var out: [tokens * width]u16 = undefined;
-    try qs.llm_ref.combine(&x, &weights, &out, tokens, routes, width);
+    try llm_ref.combine(&x, &weights, &out, tokens, routes, width);
 
     for (0..tokens) |t| {
         for (0..width) |c| {
@@ -311,7 +342,7 @@ test "quickgroup-llm: host CPU reference rmsNormResidual (weighted, unweighted, 
     var normed: [M * H]u16 = undefined;
 
     // Both rows sum to all-2.0 -> rms = 2.0, inv_rms = 0.5 -> normed[h] = 1.0 * w[h].
-    try qs.llm_ref.rmsNormResidual(&x, &res, &w, &x_out, &normed, M, H, 0.0);
+    try llm_ref.rmsNormResidual(&x, &res, &w, &x_out, &normed, M, H, 0.0);
     for (0..M) |m| {
         for (0..H) |h| {
             try std.testing.expectEqual(qs.f32ToBf16(2.0), x_out[m * H + h]);
@@ -321,7 +352,7 @@ test "quickgroup-llm: host CPU reference rmsNormResidual (weighted, unweighted, 
 
     // Unweighted in-place (`x_out` aliases `x`).
     var x_ip = x;
-    try qs.llm_ref.rmsNormResidual(&x_ip, &res, null, &x_ip, &normed, M, H, 0.0);
+    try llm_ref.rmsNormResidual(&x_ip, &res, null, &x_ip, &normed, M, H, 0.0);
     for (0..M * H) |i| {
         try std.testing.expectEqual(qs.f32ToBf16(2.0), x_ip[i]);
         try std.testing.expectEqual(qs.f32ToBf16(1.0), normed[i]);
@@ -338,8 +369,8 @@ test "quickgroup-llm: host CPU reference gated (SwiGLU & GeGLU)" {
     };
     var out_sw: [M * I]u16 = undefined;
     var out_ge: [M * I]u16 = undefined;
-    try qs.llm_ref.gated(&pair, &out_sw, M, I, .silu);
-    try qs.llm_ref.gated(&pair, &out_ge, M, I, .geglu);
+    try llm_ref.gated(&pair, &out_sw, M, I, .silu);
+    try llm_ref.gated(&pair, &out_ge, M, I, .geglu);
 
     // g=0 -> 0; g=-90 -> -0.0 (Stock MLX: sigmoid(-90)=+0.0, (-90)*+0.0=-0.0); g=2 -> positive and finite.
     try std.testing.expectEqual(qs.f32ToBf16(0.0), out_sw[0]);
@@ -363,7 +394,7 @@ test "quickgroup-llm: host CPU reference moeRouteTopK (softmax, sigmoid+bias, bf
     var wf32: [M * K]f32 = undefined;
     var wbf16: [M * K]u16 = undefined;
 
-    try qs.llm_ref.moeRouteTopK(&logits, null, &ids, &wf32, M, E, .{
+    try llm_ref.moeRouteTopK(&logits, null, &ids, &wf32, M, E, .{
         .top_k = K,
         .use_sigmoid = false,
         .renorm = true,
@@ -376,7 +407,7 @@ test "quickgroup-llm: host CPU reference moeRouteTopK (softmax, sigmoid+bias, bf
 
     // Sigmoid + bias promoting expert 2 to rank 0.
     const bias = [_]f32{ 0.0, 0.0, 5.0, 0.0, 0.0, 0.0 };
-    try qs.llm_ref.moeRouteTopK(&logits, &bias, &ids, &wf32, M, E, .{
+    try llm_ref.moeRouteTopK(&logits, &bias, &ids, &wf32, M, E, .{
         .top_k = K,
         .use_sigmoid = true,
         .renorm = true,
@@ -386,7 +417,7 @@ test "quickgroup-llm: host CPU reference moeRouteTopK (softmax, sigmoid+bias, bf
     try std.testing.expectEqual(@as(i32, 1), ids[1]);
     try std.testing.expectApproxEqAbs(@as(f32, 2.0), wf32[0] + wf32[1], 1e-5);
 
-    try qs.llm_ref.moeRouteTopKBf16Weights(&logits, null, &ids, &wbf16, M, E, .{
+    try llm_ref.moeRouteTopKBf16Weights(&logits, null, &ids, &wbf16, M, E, .{
         .top_k = K,
         .use_sigmoid = false,
         .renorm = true,
@@ -419,7 +450,7 @@ test "quickgroup-llm: host CPU reference ropePagedKvAppend (partial RoPE, QK-nor
     var k_cache: [total_slots * HKV * D]u16 = @splat(qs.f32ToBf16(9.0));
     var v_cache: [total_slots * HKV * D]u16 = @splat(qs.f32ToBf16(9.0));
 
-    try qs.llm_ref.ropePagedKvAppend(
+    try llm_ref.ropePagedKvAppend(
         &qkv,
         &qw,
         &kw,
@@ -460,7 +491,7 @@ test "quickgroup-llm: host CPU reference pagedGqaAttention sanity (seq_len=0 zer
     const seq_lens = [_]i32{ 3, 0 }; // batch 1 has seq_len=0 -> zeroed output
     var out: [B * SQ * HQ * D]u16 = @splat(qs.f32ToBf16(9.0));
 
-    try qs.llm_ref.pagedGqaAttention(
+    try llm_ref.pagedGqaAttention(
         &q,
         &kc,
         &vc,
@@ -505,14 +536,14 @@ fn simulateArgmaxPartialsTg256(
         for (0..256) |tid| {
             if (tid < n) {
                 var best_bits: u32 = @bitCast(pval[base + tid]);
-                var best_ord: u32 = qs.llm_ref.argmaxPartialsOrd(best_bits);
+                var best_ord: u32 = llm_ref.argmaxPartialsOrd(best_bits);
                 var best_id: u32 = pid[base + tid];
                 var i: usize = tid + 256;
                 while (i < n) : (i += 256) {
                     const bits: u32 = @bitCast(pval[base + i]);
-                    const ord: u32 = qs.llm_ref.argmaxPartialsOrd(bits);
+                    const ord: u32 = llm_ref.argmaxPartialsOrd(bits);
                     const id: u32 = pid[base + i];
-                    if (qs.llm_ref.argmaxPartialsBeats(ord, id, bits, best_ord, best_id, best_bits)) {
+                    if (llm_ref.argmaxPartialsBeats(ord, id, bits, best_ord, best_id, best_bits)) {
                         best_ord = ord;
                         best_id = id;
                         best_bits = bits;
@@ -531,7 +562,7 @@ fn simulateArgmaxPartialsTg256(
                     const o_ord = tg_ord[tid + stride];
                     const o_id = tg_id[tid + stride];
                     const o_bits = tg_bits[tid + stride];
-                    if (qs.llm_ref.argmaxPartialsBeats(o_ord, o_id, o_bits, tg_ord[tid], tg_id[tid], tg_bits[tid])) {
+                    if (llm_ref.argmaxPartialsBeats(o_ord, o_id, o_bits, tg_ord[tid], tg_id[tid], tg_bits[tid])) {
                         tg_ord[tid] = o_ord;
                         tg_id[tid] = o_id;
                         tg_bits[tid] = o_bits;
@@ -557,11 +588,11 @@ fn plantedWrongArgmaxPartialsHighestId(
     for (0..b) |bi| {
         const base = bi * n;
         var best_bits: u32 = @bitCast(pval[base]);
-        var best_ord: u32 = qs.llm_ref.argmaxPartialsOrd(best_bits);
+        var best_ord: u32 = llm_ref.argmaxPartialsOrd(best_bits);
         var best_id: u32 = pid[base];
         for (1..n) |ni| {
             const bits: u32 = @bitCast(pval[base + ni]);
-            const ord: u32 = qs.llm_ref.argmaxPartialsOrd(bits);
+            const ord: u32 = llm_ref.argmaxPartialsOrd(bits);
             const id: u32 = pid[base + ni];
             if (ord > best_ord or (ord == best_ord and id > best_id)) {
                 best_ord = ord;
@@ -626,7 +657,7 @@ test "quickgroup-llm: greedyArgmaxPartials total order (ties, -0/+0, NaN, +/-inf
         const pi = [_]u32{ 0, 0xffff_ffff, 42, 7, 1 };
         var oid: [1]u32 = undefined;
         var oval: [1]f32 = undefined;
-        try qs.llm_ref.greedyArgmaxPartials(&pv, &pi, &oid, &oval, 1, pv.len);
+        try llm_ref.greedyArgmaxPartials(&pv, &pi, &oid, &oval, 1, pv.len);
         try std.testing.expectEqual(@as(u32, 7), oid[0]);
         try std.testing.expectEqual(fbits.u(4.25), fbits.u(oval[0]));
 
@@ -644,13 +675,13 @@ test "quickgroup-llm: greedyArgmaxPartials total order (ties, -0/+0, NaN, +/-inf
         const pi1 = [_]u32{ 2, 5, 0 };
         var oid: [1]u32 = undefined;
         var oval: [1]f32 = undefined;
-        try qs.llm_ref.greedyArgmaxPartials(&pv1, &pi1, &oid, &oval, 1, pv1.len);
+        try llm_ref.greedyArgmaxPartials(&pv1, &pi1, &oid, &oval, 1, pv1.len);
         try std.testing.expectEqual(@as(u32, 2), oid[0]);
         try std.testing.expectEqual(@as(u32, 0x8000_0000), fbits.u(oval[0]));
 
         const pv2 = [_]f32{ pos_zero, neg_zero, -1.0 };
         const pi2 = [_]u32{ 2, 5, 0 };
-        try qs.llm_ref.greedyArgmaxPartials(&pv2, &pi2, &oid, &oval, 1, pv2.len);
+        try llm_ref.greedyArgmaxPartials(&pv2, &pi2, &oid, &oval, 1, pv2.len);
         try std.testing.expectEqual(@as(u32, 2), oid[0]);
         try std.testing.expectEqual(@as(u32, 0x0000_0000), fbits.u(oval[0]));
 
@@ -662,8 +693,8 @@ test "quickgroup-llm: greedyArgmaxPartials total order (ties, -0/+0, NaN, +/-inf
         var oval_a: [1]f32 = undefined;
         var oid_b: [1]u32 = undefined;
         var oval_b: [1]f32 = undefined;
-        try qs.llm_ref.greedyArgmaxPartials(&pv3a, &pi3, &oid_a, &oval_a, 1, 2);
-        try qs.llm_ref.greedyArgmaxPartials(&pv3b, &pi3, &oid_b, &oval_b, 1, 2);
+        try llm_ref.greedyArgmaxPartials(&pv3a, &pi3, &oid_a, &oval_a, 1, 2);
+        try llm_ref.greedyArgmaxPartials(&pv3b, &pi3, &oid_b, &oval_b, 1, 2);
         try std.testing.expectEqual(@as(u32, 9), oid_a[0]);
         try std.testing.expectEqual(@as(u32, 0x0000_0000), fbits.u(oval_a[0]));
         try std.testing.expectEqual(oid_a[0], oid_b[0]);
@@ -677,7 +708,7 @@ test "quickgroup-llm: greedyArgmaxPartials total order (ties, -0/+0, NaN, +/-inf
         const pi = [_]u32{ 0, 0xffff_ffff, 1, 2 };
         var oid: [1]u32 = undefined;
         var oval: [1]f32 = undefined;
-        try qs.llm_ref.greedyArgmaxPartials(&pv, &pi, &oid, &oval, 1, pv.len);
+        try llm_ref.greedyArgmaxPartials(&pv, &pi, &oid, &oval, 1, pv.len);
         try std.testing.expectEqual(@as(u32, 0xffff_ffff), oid[0]);
         try std.testing.expectEqual(fbits.u(neg_inf), fbits.u(oval[0]));
 
@@ -690,7 +721,7 @@ test "quickgroup-llm: greedyArgmaxPartials total order (ties, -0/+0, NaN, +/-inf
         // All-NaN row -> lowest id wins, preserving exact NaN payload.
         const pv_all_nan = [_]f32{ qnan_b, snan, qnan_a };
         const pi_all_nan = [_]u32{ 10, 5, 5 };
-        try qs.llm_ref.greedyArgmaxPartials(&pv_all_nan, &pi_all_nan, &oid, &oval, 1, pv_all_nan.len);
+        try llm_ref.greedyArgmaxPartials(&pv_all_nan, &pi_all_nan, &oid, &oval, 1, pv_all_nan.len);
         try std.testing.expectEqual(@as(u32, 5), oid[0]);
         try std.testing.expectEqual(fbits.u(snan), fbits.u(oval[0])); // 0x7f800001 < 0x7fc00001
     }
@@ -701,19 +732,19 @@ test "quickgroup-llm: greedyArgmaxPartials total order (ties, -0/+0, NaN, +/-inf
         const pi_inf = [_]u32{ 0, 100, 3, 1 };
         var oid: [1]u32 = undefined;
         var oval: [1]f32 = undefined;
-        try qs.llm_ref.greedyArgmaxPartials(&pv_inf, &pi_inf, &oid, &oval, 1, pv_inf.len);
+        try llm_ref.greedyArgmaxPartials(&pv_inf, &pi_inf, &oid, &oval, 1, pv_inf.len);
         try std.testing.expectEqual(@as(u32, 3), oid[0]);
         try std.testing.expectEqual(fbits.u(pos_inf), fbits.u(oval[0]));
 
         const pv_sub = [_]f32{ neg_inf, neg_sub, neg_zero, pos_zero, pos_sub };
         const pi_sub = [_]u32{ 0, 1, 2, 3, 4 };
-        try qs.llm_ref.greedyArgmaxPartials(&pv_sub, &pi_sub, &oid, &oval, 1, pv_sub.len);
+        try llm_ref.greedyArgmaxPartials(&pv_sub, &pi_sub, &oid, &oval, 1, pv_sub.len);
         try std.testing.expectEqual(@as(u32, 4), oid[0]);
         try std.testing.expectEqual(fbits.u(pos_sub), fbits.u(oval[0]));
 
         const pv_neg_sub = [_]f32{ neg_inf, neg_sub, qnan_a };
         const pi_neg_sub = [_]u32{ 0, 77, 1 };
-        try qs.llm_ref.greedyArgmaxPartials(&pv_neg_sub, &pi_neg_sub, &oid, &oval, 1, pv_neg_sub.len);
+        try llm_ref.greedyArgmaxPartials(&pv_neg_sub, &pi_neg_sub, &oid, &oval, 1, pv_neg_sub.len);
         try std.testing.expectEqual(@as(u32, 77), oid[0]);
         try std.testing.expectEqual(fbits.u(neg_sub), fbits.u(oval[0]));
     }
@@ -770,8 +801,8 @@ test "quickgroup-llm: greedyArgmaxPartials total order (ties, -0/+0, NaN, +/-inf
         var tg_id: [3]u32 = undefined;
         var tg_val: [3]f32 = undefined;
 
-        try qs.llm_ref.greedyArgmaxPartials(pv, pi, &ref_id, &ref_val, b, n);
-        try qs.llm_ref.greedyArgmaxPartials(pv_rev, pi_rev, &rev_id, &rev_val, b, n);
+        try llm_ref.greedyArgmaxPartials(pv, pi, &ref_id, &ref_val, b, n);
+        try llm_ref.greedyArgmaxPartials(pv_rev, pi_rev, &rev_id, &rev_val, b, n);
         simulateArgmaxPartialsTg256(pv, pi, &tg_id, &tg_val, b, n);
 
         for (0..b) |bi| {
@@ -787,10 +818,10 @@ test "quickgroup-llm: greedyArgmaxPartials total order (ties, -0/+0, NaN, +/-inf
     var oval_s: [1]f32 = undefined;
     const one_v = [_]f32{1.0};
     const one_i = [_]u32{0};
-    try std.testing.expectError(error.InvalidShape, qs.llm_ref.greedyArgmaxPartials(&one_v, &one_i, &oid_s, &oval_s, 1, 0));
-    try std.testing.expectError(error.InvalidShape, qs.llm_ref.greedyArgmaxPartials(&one_v, &one_i, &oid_s, &oval_s, 1, 2));
-    try std.testing.expectError(error.InvalidShape, qs.llm_ref.greedyArgmaxPartials(&one_v, &one_i, &.{}, &oval_s, 1, 1));
-    try std.testing.expectError(error.InvalidShape, qs.llm_ref.greedyArgmaxPartials(&one_v, &one_i, &oid_s, &.{}, 1, 1));
-    try std.testing.expectError(error.InvalidShape, qs.llm_ref.greedyArgmaxPartials(&one_v, &one_i, &oid_s, &oval_s, std.math.maxInt(usize), 2));
-    try qs.llm_ref.greedyArgmaxPartials(&.{}, &.{}, &.{}, &.{}, 0, 1);
+    try std.testing.expectError(error.InvalidShape, llm_ref.greedyArgmaxPartials(&one_v, &one_i, &oid_s, &oval_s, 1, 0));
+    try std.testing.expectError(error.InvalidShape, llm_ref.greedyArgmaxPartials(&one_v, &one_i, &oid_s, &oval_s, 1, 2));
+    try std.testing.expectError(error.InvalidShape, llm_ref.greedyArgmaxPartials(&one_v, &one_i, &.{}, &oval_s, 1, 1));
+    try std.testing.expectError(error.InvalidShape, llm_ref.greedyArgmaxPartials(&one_v, &one_i, &oid_s, &.{}, 1, 1));
+    try std.testing.expectError(error.InvalidShape, llm_ref.greedyArgmaxPartials(&one_v, &one_i, &oid_s, &oval_s, std.math.maxInt(usize), 2));
+    try llm_ref.greedyArgmaxPartials(&.{}, &.{}, &.{}, &.{}, 0, 1);
 }

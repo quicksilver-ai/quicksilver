@@ -16,6 +16,7 @@ const quickmlx = @import("quickmlx");
 const quickweights = @import("quickweights");
 const quickgroup_elem = @import("quickgroup_elem");
 const quickgroup_llm = @import("quickgroup_llm");
+const quickgroup_llm_host = @import("quickgroup_llm_host");
 const quickgroup_ops = @import("quickgroup_ops");
 const quickgroup_nax = @import("quickgroup_nax");
 const metal_units = @import("metal_units");
@@ -60,8 +61,8 @@ export fn consumerSurfaceCheck() usize {
     // ext + cabi_error
     _ = &qs.ext.Registry.registerKernel;
 
-    // quickgroup_llm -> quickgroup_common_header (nested leaf import)
-    _ = &qs.ext.llm.groupLlmCoreBundle;
+    // quickgroup_llm_host -> quicksilver, quickcache, quickgroup_llm, op_contract and metal_units (nested leaf import)
+    _ = &quickgroup_llm_host.llm.groupLlmCoreBundle;
 
     // backend/metal -> qs_metal_c + precompiled_metallibs
     _ = &qs.backend.metal.vtable;

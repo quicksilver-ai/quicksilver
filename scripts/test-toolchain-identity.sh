@@ -194,11 +194,24 @@ while [ "\$#" -gt 0 ]; do
   esac
 done
 if [ -n "\$out" ]; then
-  if [ -f "\$STATE/tag_metallib_by_air" ]; then
-    printf 'MTLB:%s' "\$(basename "\$air_in")" > "\$out"
-  else
-    printf 'MTLBmock' > "\$out"
-  fi
+  /usr/bin/python3 - "\$out" "\$STATE" "\$air_in" <<'PY'
+import os, pathlib, struct, sys
+out_path, state_dir, air_in = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2]), sys.argv[3]
+plat_str = (state_dir / "sdk_ver").read_text().strip()
+parts = [int(x) for x in plat_str.split(".")]
+pmaj, pmin, ppat = parts[0], parts[1], (parts[2] if len(parts) > 2 else 0)
+name_bytes = (os.path.basename(air_in) if (state_dir / "tag_metallib_by_air").exists() else "mock").encode("utf-8") + b"\x00"
+body = b"NAME" + struct.pack("<H", len(name_bytes)) + name_bytes + struct.pack("<4sHHHHH4s", b"VERS", 8, 2, 9, 4, 0, b"ENDT")
+rec = struct.pack("<I", 4 + len(body)) + body
+hdr = bytearray(88)
+hdr[0:4] = b"MTLB"
+struct.pack_into("<HHH", hdr, 4, 0x8001, 2, 9)
+hdr[11] = 0x81
+struct.pack_into("<HBB", hdr, 12, pmaj, pmin, ppat)
+total = 88 + 4 + len(rec)
+struct.pack_into("<QQQ", hdr, 16, total, 88, len(rec))
+out_path.write_bytes(bytes(hdr) + struct.pack("<I", 1) + rec)
+PY
 fi
 exit 0
 SH

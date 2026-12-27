@@ -833,7 +833,7 @@ test "gpu 36: Wave 23 MathOrder.fast_lossless NAX QMM/GEMM/SDPA repeat determini
     const sv_l = try sv.logical(u16);
     const ref_sdpa = try std.testing.allocator.alloc(u16, sB * sHQ * sSQ * sD);
     defer std.testing.allocator.free(ref_sdpa);
-    try qs.llm_ref.attention(sq_l, sk_l, sv_l, ref_sdpa, sB, sHQ, sHKV, sSQ, sSK, sD, .{
+    try @import("qs_test_support").llm_ref.attention(sq_l, sk_l, sv_l, ref_sdpa, sB, sHQ, sHKV, sSQ, sSK, sD, .{
         .scale = sc,
         .causal = true,
         .causal_offset = @intCast(sSK - sSQ),
