@@ -8912,6 +8912,7 @@ pub fn openGenerationWrite(
     home_env: home_env_mod.HomeEnv,
     explicit_global_dir: ?[]const u8,
 ) !activation.Generation {
+    try home_env_mod.refuseQpkHomeAsProject(a, home_env);
     var gen = try activation.Generation.openWrite(a, io, pkg_journal_cfg);
     errdefer gen.deinit();
     _ = try reconcileUserScopeFromLiveStore(a, io, home_env, explicit_global_dir, gen.recovered);
@@ -8933,6 +8934,7 @@ pub fn recoverProject(
     home_env: home_env_mod.HomeEnv,
     explicit_global_dir: ?[]const u8,
 ) !bool {
+    try home_env_mod.refuseQpkHomeAsProject(a, home_env);
     var gen = try activation.Generation.openWrite(a, io, pkg_journal_cfg);
     defer gen.deinit();
     const bin_reconciled = try reconcileUserScopeFromLiveStore(a, io, home_env, explicit_global_dir, gen.recovered);
