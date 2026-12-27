@@ -496,12 +496,15 @@ class Inputs(unittest.TestCase):
             if name in seen:
                 continue
             seen.add(name)
-            self.assertTrue((packages / name / "build.zig.zon").is_file(), f"packages/{name} is not in the installed package")
+            self.assertTrue((packages / name).is_dir(), f"packages/{name} is not in the installed package")
             for build_file in ("build.zig", "build.zig.zon"):
                 path = packages / name / build_file
                 if path.is_file():
                     todo += re.findall(r'"\.\./([a-z0-9_]+)', path.read_text())
         self.assertGreater(len(seen), 10)
+        # Only the files of the module that quickserve uses, so not the scanner with its attack samples.
+        self.assertTrue((packages / "quickpack/src/lookup.zig").is_file())
+        self.assertFalse((packages / "quickpack/src/scanner.zig").exists())
         self.assertTrue((packages.parent / "recipes").is_dir(), "quickserve embeds ../../recipes")
 
     def test_github_api_curl_failure_prints_diagnostic(self):
