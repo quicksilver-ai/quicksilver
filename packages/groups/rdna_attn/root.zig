@@ -54,7 +54,7 @@ pub const ATTN_PF_KV16_MAX_ROWS: u32 = 2048;
 pub const QK_ROPE_KV16_MAX_ROWS: u32 = 261_111;
 pub const FATTN_KV16_MAX_ROWS: u32 = 2048;
 
-/// 64-byte kernarg ABI for `pf_qsa_fattn_kv16` (mode 0: 3-WMMA hi/lo split flash attention; mode 1: F16 K/V -> hi/lo split).
+/// 64-byte kernarg ABI for `pf_qsa_fattn_kv16` mode 0 (3-WMMA hi/lo split flash attention).
 pub const PfQsaFattnKv16Kernarg = extern struct {
     q_ptr: u64,
     ks_ptr: u64,
@@ -66,6 +66,20 @@ pub const PfQsaFattnKv16Kernarg = extern struct {
     nrows: u32,
     scale_bits: u32,
     mode: u32,
+};
+
+/// 64-byte kernarg ABI for `pf_qsa_fattn_kv16` mode 1 (F16 K/V -> hi/lo split).
+pub const PfQsaFattnKv16SplitKernarg = extern struct {
+    ks_ptr: u64,
+    k_cache_ptr: u64,
+    v_cache_ptr: u64,
+    vs_ptr: u64,
+    reserved4: u64 = 0,
+    reserved5: u64 = 0,
+    first_block: u32,
+    n_blocks: u32,
+    reserved8: u32 = 0,
+    mode: u32 = 1,
 };
 
 /// 80-byte kernarg ABI for `k_qsa_qk_rope_kv16` (Q/K norm + RoPE [theta=1e7] + F16 KV cache write).
@@ -85,6 +99,7 @@ pub const QsaQkRopeKv16Kernarg = extern struct {
 
 comptime {
     if (@sizeOf(PfQsaFattnKv16Kernarg) != 64) @compileError("PfQsaFattnKv16Kernarg must be 64 bytes");
+    if (@sizeOf(PfQsaFattnKv16SplitKernarg) != 64) @compileError("PfQsaFattnKv16SplitKernarg must be 64 bytes");
     if (@sizeOf(QsaQkRopeKv16Kernarg) != 80) @compileError("QsaQkRopeKv16Kernarg must be 80 bytes");
 }
 
@@ -223,6 +238,29 @@ pub fn validatePfQsaFattnKv16Dispatch(
     if (sel_u32_elems < nr * ROW_SEL_STRIDE_U32) return Kv16DispatchError.SelTooSmall;
     if (out_elems < nr * ATTN_Q_ROW_ELEMS) return Kv16DispatchError.OutTooSmall;
     if (gate_elems < nr * ATTN_Q_ROW_ELEMS) return Kv16DispatchError.GateTooSmall;
+}
+
+/// Fail-closed launch validator for `pf_qsa_fattn_kv16` mode 1 (`gfx1151`, F16 K/V -> hi/lo split).
+/// Mode 1 converts whole 4-token blocks `[first_block .. first_block + n_blocks)`, so K and V caches
+/// must be readable up to `(first_block + n_blocks) * 4` rows (up to 3 rows past the last token).
+pub fn validatePfQsaFattnKv16SplitDispatch(
+    first_block: u32,
+    n_blocks: u32,
+    k_cache_f16_elems: usize,
+    v_cache_f16_elems: usize,
+    ks_f16_elems: usize,
+    vs_f16_elems: usize,
+) Kv16DispatchError!void {
+    if (n_blocks == 0) return Kv16DispatchError.ZeroRows;
+    const end_block: u64 = @as(u64, first_block) + @as(u64, n_blocks);
+    // Kernel computes `block = first_block + wg` in u32 and reads 4 whole KV cells per block.
+    if (end_block > std.math.maxInt(u32) or end_block * 4 > std.math.maxInt(u32)) return Kv16DispatchError.PosOverflow;
+    const end_b: usize = @intCast(end_block);
+    const kv_req: usize = end_b * 4 * ATTN_KV_ROW_ELEMS;
+    const split_req: usize = end_b * 4 * 2 * 512; // 4096 f16 elems per block for both KS and VS
+    if (k_cache_f16_elems < kv_req) return Kv16DispatchError.KCacheTooSmall;
+    if (v_cache_f16_elems < kv_req) return Kv16DispatchError.VCacheTooSmall;
+    if (ks_f16_elems < split_req or vs_f16_elems < split_req) return Kv16DispatchError.SplitScratchTooSmall;
 }
 
 /// Number of top blocks selected per query row by `k_qsa_topk`.
@@ -1965,10 +2003,24 @@ test "quickgroup-rdna-attn: Wave 1B KV16 launch validators enforce 64-row k_qsa_
     try std.testing.expectError(Kv16DispatchError.ZeroRows, validateQsaAttnKv16Dispatch(0, 0, big, big, big, big, big, big));
     try std.testing.expectError(Kv16DispatchError.KCacheTooSmall, validateQsaAttnKv16Dispatch(100, 4, big, 103 * ATTN_KV_ROW_ELEMS, big, big, big, big));
 
-    // pf_qsa_fattn_kv16: nrows == 2048 accepted, nrows == 2049 and short KS/VS refused!
+    // pf_qsa_fattn_kv16 mode 0: nrows == 2048 accepted, nrows == 2049 and short KS/VS refused!
     try validatePfQsaFattnKv16Dispatch(1024, 2048, big, big, big, big, big, big);
     try std.testing.expectError(Kv16DispatchError.RowsOverflow, validatePfQsaFattnKv16Dispatch(0, 2049, big, big, big, big, big, big));
     try std.testing.expectError(Kv16DispatchError.SplitScratchTooSmall, validatePfQsaFattnKv16Dispatch(0, 4, big, 4 * 2 * 512 - 1, big, big, big, big));
+
+    // pf_qsa_fattn_kv16 mode 1: whole 4-token blocks [first_block .. first_block + n_blocks);
+    // K/V caches must be readable up to ceil4(total_tokens) (up to 3 rows past last token).
+    const kv_13b = 13 * 4 * ATTN_KV_ROW_ELEMS;
+    const sp_13b = 13 * 4 * 2 * 512;
+    try validatePfQsaFattnKv16SplitDispatch(10, 3, kv_13b, kv_13b, sp_13b, sp_13b);
+    try std.testing.expectError(Kv16DispatchError.ZeroRows, validatePfQsaFattnKv16SplitDispatch(10, 0, big, big, big, big));
+    try std.testing.expectError(Kv16DispatchError.PosOverflow, validatePfQsaFattnKv16SplitDispatch(std.math.maxInt(u32) - 1, 2, big, big, big, big));
+    try std.testing.expectError(Kv16DispatchError.PosOverflow, validatePfQsaFattnKv16SplitDispatch(1 << 30, 1, big, big, big, big));
+    // 49 tokens -> 13 blocks -> 52 KV rows required; 51 rows (or 49 rows) must fail closed!
+    try std.testing.expectError(Kv16DispatchError.KCacheTooSmall, validatePfQsaFattnKv16SplitDispatch(10, 3, 51 * ATTN_KV_ROW_ELEMS, kv_13b, sp_13b, sp_13b));
+    try std.testing.expectError(Kv16DispatchError.VCacheTooSmall, validatePfQsaFattnKv16SplitDispatch(10, 3, kv_13b, 49 * ATTN_KV_ROW_ELEMS, sp_13b, sp_13b));
+    try std.testing.expectError(Kv16DispatchError.SplitScratchTooSmall, validatePfQsaFattnKv16SplitDispatch(10, 3, kv_13b, kv_13b, sp_13b - 1, sp_13b));
+    try std.testing.expectError(Kv16DispatchError.SplitScratchTooSmall, validatePfQsaFattnKv16SplitDispatch(10, 3, kv_13b, kv_13b, sp_13b, sp_13b - 1));
 
     // k_qsa_qk_rope_kv16: nrows > 1820 accepted up to QK_ROPE_KV16_MAX_ROWS, +1 refused!
     try validateQsaQkRopeKv16Dispatch(16384, 2048, big, big, big, big, big, big, big, ATTN_HEAD_DIM, ATTN_HEAD_DIM);

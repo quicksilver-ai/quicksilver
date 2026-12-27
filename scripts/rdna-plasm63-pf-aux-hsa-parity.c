@@ -622,14 +622,15 @@ static void test_qsa_fattn_and_decode(HsaCtx *ctx, int pos0, int nrows, int run_
         }
     }
 
-    // Plant a strongly-aligned winning key on EVERY checked row (blending 0.92 * K[winner] + 0.39 * noise ->
-    // dot ~ 235 -> score = 235 / 16 ~ +14.7, so softmax puts >95% weight on that one winning key!).
+    // Plant a strongly-aligned winning key ONLY on even heads ((h & 1) == 0);
+    // leave odd heads ((h & 1) == 1) with normalized random Q so attention is spread out
+    // across many keys and any skipped/repeated cell visibly changes the output.
     for (int ri = 0; ri < n_chk; ri++) {
         int r = rows[ri];
         uint32_t pos = (uint32_t)(pos0 + r), nv = (pos + 1) >> 2, tail = (pos + 1) & 3;
         uint32_t n_cells = (nv <= 512 ? nv : 512) * 4 + tail;
         uint32_t *srow = sel + (size_t)r * 1024;
-        for (int h = 0; h < 16; h++) {
+        for (int h = 0; h < 16; h += 2) {
             int g = h >> 3;
             // Pick a winning cell across early/mid/late/tail positions
             uint32_t win_ci = (uint32_t)((r * 131 + h * 97) % n_cells);
@@ -646,11 +647,13 @@ static void test_qsa_fattn_and_decode(HsaCtx *ctx, int pos0, int nrows, int run_
         }
     }
 
-    // Independent float64 reference on all checked rows (verifying peaked softmax max_prob > 0.85!)
+    // Independent float64 reference on all checked rows:
+    // - even heads: peaked softmax (assert min_even_peak >= 0.70)
+    // - odd heads: spread-out softmax (assert max_odd_peak < 0.25)
     float scale = 0.0625f;
     uint32_t scale_u32; memcpy(&scale_u32, &scale, 4);
     double *attn_ref = malloc((size_t)n_chk * 16 * 256 * sizeof(double));
-    double min_peak_prob = 1.0;
+    double min_even_peak = 1.0, max_odd_peak = 0.0;
     for (int ri = 0; ri < n_chk; ri++) {
         int r = rows[ri];
         uint32_t pos = (uint32_t)(pos0 + r), nv = (pos + 1) >> 2, tail = (pos + 1) & 3;
@@ -675,7 +678,11 @@ static void test_qsa_fattn_and_decode(HsaCtx *ctx, int pos0, int nrows, int run_
             double sum = 0;
             for (uint32_t ci = 0; ci < n_cells; ci++) { scores[ci] = exp(scores[ci] - mx); sum += scores[ci]; }
             double peak_p = 1.0 / sum;
-            if (peak_p < min_peak_prob) min_peak_prob = peak_p;
+            if ((h & 1) == 0) {
+                if (peak_p < min_even_peak) min_even_peak = peak_p;
+            } else {
+                if (peak_p > max_odd_peak) max_odd_peak = peak_p;
+            }
             for (int d = 0; d < 256; d++) {
                 double o = 0;
                 for (uint32_t ci = 0; ci < n_cells; ci++) o += scores[ci] * f16_to_f64(v_cache16[((size_t)cells[ci] * 2 + g) * 256 + d]);
@@ -684,30 +691,122 @@ static void test_qsa_fattn_and_decode(HsaCtx *ctx, int pos0, int nrows, int run_
         }
         free(cells); free(scores);
     }
-    if (min_peak_prob < 0.70) {
-        fprintf(stderr, "FAIL: peaked attention fixture too flat (min_peak_prob=%.3f < 0.70)\n", min_peak_prob);
+    if (min_even_peak < 0.70) {
+        fprintf(stderr, "FAIL: peaked attention fixture (even heads) too flat (min_even_peak=%.3f < 0.70)\n", min_even_peak);
+        exit(1);
+    }
+    if (max_odd_peak >= 0.25) {
+        fprintf(stderr, "FAIL: spread attention fixture (odd heads) unexpectedly peaked (max_odd_peak=%.3f >= 0.25)\n", max_odd_peak);
         exit(1);
     }
 
     // 1. pf_qsa_fattn_kv16 (mode 1 F16 K/V -> hi/lo split + mode 0 gathered attention)
+    //    Test mode 1 in TWO incremental steps with the split border INSIDE a 4-token block!
+    //    Step 1 converts blocks [0 .. b_split] while tokens >= split_tok still hold poison values;
+    //    Step 2 restores the real K/V tokens [split_tok .. total_kv) and re-converts from non-zero
+    //    first_block = b_split (covering the incomplete border block + all remaining blocks).
     KernInfo k_fa16 = get_kern(ctx, "pf_qsa_fattn_kv16");
-    struct __attribute__((packed)) { uint64_t a0, a1, a2, a3, a4, a5; uint32_t u0, u1, u2, mode; } ka_fa1 = {
-        (uint64_t)KS, (uint64_t)k_cache16, (uint64_t)v_cache16, (uint64_t)VS, 0, 0, 0, (uint32_t)nblocks, 0, 1
+    // Choose a split border inside a 4-token block (split_tok % 4 == 2):
+    // for pos0=1024,nrows=2048 -> split_tok=1538 (b_split=384); for pos0=16384,nrows=64 -> split_tok=16418 (b_split=4104).
+    int split_tok = ((pos0 + nrows / 2) & ~3) + 2;
+    if (split_tok >= total_kv) split_tok = ((total_kv - 2) & ~3) + 2;
+    int b_split = split_tok >> 2;
+    int step1_nblocks = b_split + 1;
+    int step2_first = b_split;
+    int step2_nblocks = nblocks - step2_first;
+    // Save real K/V from split_tok onward and poison those rows during Step 1 to prove Step 2 re-converts b_split!
+    size_t tail_kv_elems = (size_t)(nblocks * 4 - split_tok) * 2 * 256;
+    uint16_t *saved_k = malloc(tail_kv_elems * 2);
+    uint16_t *saved_v = malloc(tail_kv_elems * 2);
+    memcpy(saved_k, k_cache16 + (size_t)split_tok * 2 * 256, tail_kv_elems * 2);
+    memcpy(saved_v, v_cache16 + (size_t)split_tok * 2 * 256, tail_kv_elems * 2);
+    uint16_t poison_f16 = f32_to_f16(500.0f);
+    for (size_t i = 0; i < tail_kv_elems; i++) {
+        k_cache16[(size_t)split_tok * 2 * 256 + i] = poison_f16;
+        v_cache16[(size_t)split_tok * 2 * 256 + i] = poison_f16;
+    }
+    struct __attribute__((packed)) { uint64_t a0, a1, a2, a3, a4, a5; uint32_t u0, u1, u2, mode; } ka_fa1_s1 = {
+        (uint64_t)KS, (uint64_t)k_cache16, (uint64_t)v_cache16, (uint64_t)VS, 0, 0, 0, (uint32_t)step1_nblocks, 0, 1
     };
-    dispatch_sync(ctx, k_fa16, (uint32_t)nblocks, 128, &ka_fa1, k_fa16.karg_sz);
+    dispatch_sync(ctx, k_fa16, (uint32_t)step1_nblocks, 128, &ka_fa1_s1, k_fa16.karg_sz);
+    // Restore real K/V for the second chunk and run mode 1 from non-zero first_block = b_split!
+    memcpy(k_cache16 + (size_t)split_tok * 2 * 256, saved_k, tail_kv_elems * 2);
+    memcpy(v_cache16 + (size_t)split_tok * 2 * 256, saved_v, tail_kv_elems * 2);
+    free(saved_k); free(saved_v);
+    struct __attribute__((packed)) { uint64_t a0, a1, a2, a3, a4, a5; uint32_t u0, u1, u2, mode; } ka_fa1_s2 = {
+        (uint64_t)KS, (uint64_t)k_cache16, (uint64_t)v_cache16, (uint64_t)VS, 0, 0, (uint32_t)step2_first, (uint32_t)step2_nblocks, 0, 1
+    };
+    dispatch_sync(ctx, k_fa16, (uint32_t)step2_nblocks, 128, &ka_fa1_s2, k_fa16.karg_sz);
     struct __attribute__((packed)) {
         uint64_t q, ks, vs, sel, out, gate; uint32_t pos0, nrows, scale_u32, mode;
     } ka_fa0 = { (uint64_t)q_out, (uint64_t)KS, (uint64_t)VS, (uint64_t)sel, (uint64_t)out_fattn16, (uint64_t)gate_out, (uint32_t)pos0, (uint32_t)nrows, scale_u32, 0 };
     dispatch_sync(ctx, k_fa16, (uint32_t)(((nrows + 1) / 2) * 2), 128, &ka_fa0, k_fa16.karg_sz);
 
-    char tag[128];
-    snprintf(tag, sizeof(tag), "pf_qsa_fattn_kv16[%s,peak>=%.2f]", label, min_peak_prob);
+    char tag[160];
+    snprintf(tag, sizeof(tag), "pf_qsa_fattn_kv16[%s,2step@%d,ev>=%.2f,od<=%.2f]", label, split_tok, min_even_peak, max_odd_peak);
     check_guard(tag, out_fattn16, q_pay, grd);
     float *fa_got = malloc((size_t)n_chk * 16 * 256 * 4);
     for (int ri = 0; ri < n_chk; ri++) memcpy(fa_got + (size_t)ri * 16 * 256, out_fattn16 + (size_t)rows[ri] * 16 * 256, 16 * 256 * 4);
     require_pass(tag, eval_err(fa_got, attn_ref, (size_t)n_chk * 16 * 256, 1e-4, 2e-4, 1e-3), (size_t)n_chk * 16 * 256);
 
+    // Also run one-shot mode 1 from block 0 and verify 0-ULP bit-identity against the two-step incremental result!
+    float *out_fattn16_1step = gpu_alloc_guarded(ctx, q_pay, grd);
+    struct __attribute__((packed)) { uint64_t a0, a1, a2, a3, a4, a5; uint32_t u0, u1, u2, mode; } ka_fa1_full = {
+        (uint64_t)KS, (uint64_t)k_cache16, (uint64_t)v_cache16, (uint64_t)VS, 0, 0, 0, (uint32_t)nblocks, 0, 1
+    };
+    dispatch_sync(ctx, k_fa16, (uint32_t)nblocks, 128, &ka_fa1_full, k_fa16.karg_sz);
+    ka_fa0.out = (uint64_t)out_fattn16_1step;
+    dispatch_sync(ctx, k_fa16, (uint32_t)(((nrows + 1) / 2) * 2), 128, &ka_fa0, k_fa16.karg_sz);
+    size_t diff_bits = 0;
+    for (size_t i = 0; i < (size_t)nrows * 16 * 256; i++) {
+        uint32_t a, b; memcpy(&a, &out_fattn16[i], 4); memcpy(&b, &out_fattn16_1step[i], 4);
+        if (a != b) diff_bits++;
+    }
+    if (diff_bits != 0) {
+        fprintf(stderr, "FAIL: two-step mode 1 (border tok=%d, blk=%d) differed from single-pass by %zu elements!\n", split_tok, b_split, diff_bits);
+        exit(1);
+    }
+    printf("PASS pf_qsa_fattn_kv16_2step_bitexact[%s] border_tok=%d b_split=%d diff_bits=0\n", label, split_tok, b_split);
+    hsa_amd_memory_pool_free(out_fattn16_1step);
+
     if (plant_mutant) {
+        // Negative proof A: leave one selected block out of the CPU reference on a spread-out (odd) head
+        // and verify the parity check rejects the mismatch!
+        int ri_m = n_chk - 1, r_m = rows[ri_m], h_m = 1, g_m = h_m >> 3;
+        uint32_t pos_m = (uint32_t)(pos0 + r_m), nv_m = (pos_m + 1) >> 2, tail_m = (pos_m + 1) & 3;
+        uint32_t n_cells_m = (nv_m <= 512 ? nv_m : 512) * 4 + tail_m;
+        uint32_t *srow_m = sel + (size_t)r_m * 1024;
+        double *scores_m = malloc(n_cells_m * sizeof(double));
+        uint32_t *cells_m = malloc(n_cells_m * 4);
+        // Omit selected block index 7 (cells 28..31) from the reference!
+        uint32_t kept = 0;
+        for (uint32_t ci = 0; ci < n_cells_m; ci++) {
+            if (ci >= 28 && ci < 32) continue;
+            if (nv_m <= 512) cells_m[kept++] = ci;
+            else if (ci < 2048) cells_m[kept++] = (srow_m[4 + (ci >> 2)] << 2) + (ci & 3);
+            else cells_m[kept++] = (nv_m << 2) + (ci - 2048);
+        }
+        double mx_m = -1e30;
+        for (uint32_t ci = 0; ci < kept; ci++) {
+            uint32_t c = cells_m[ci];
+            double s = 0;
+            for (int d = 0; d < 256; d++) s += (double)q_out[((size_t)r_m * 16 + h_m) * 256 + d] * f16_to_f64(k_cache16[((size_t)c * 2 + g_m) * 256 + d]);
+            s *= scale; scores_m[ci] = s; if (s > mx_m) mx_m = s;
+        }
+        double sum_m = 0;
+        for (uint32_t ci = 0; ci < kept; ci++) { scores_m[ci] = exp(scores_m[ci] - mx_m); sum_m += scores_m[ci]; }
+        double ref_dropped[256];
+        for (int d = 0; d < 256; d++) {
+            double o = 0;
+            for (uint32_t ci = 0; ci < kept; ci++) o += scores_m[ci] * f16_to_f64(v_cache16[((size_t)cells_m[ci] * 2 + g_m) * 256 + d]);
+            ref_dropped[d] = (o / sum_m) * sig_d(gate_out[((size_t)r_m * 16 + h_m) * 256 + d]);
+        }
+        ErrStats st_drop = eval_err(fa_got + ((size_t)ri_m * 16 + h_m) * 256, ref_dropped, 256, 1e-4, 2e-4, 1e-3);
+        if (st_drop.bad == 0) { fprintf(stderr, "FAIL: omitted selected block on spread head %d unexpectedly PASSED!\n", h_m); exit(1); }
+        printf("PASS dropped_block_spread_head_rejected         row=%d head=%d bad=%zu/256 max=%.3e (expected reject)\n", r_m, h_m, st_drop.bad, st_drop.max_err);
+        free(scores_m); free(cells_m);
+
+        // Negative proof B: planted late-row single-element error
         fa_got[(size_t)(n_chk - 1) * 16 * 256 + 16 * 256 - 1] += 0.5f;
         ErrStats st_late = eval_err(fa_got, attn_ref, (size_t)n_chk * 16 * 256, 1e-4, 2e-4, 1e-3);
         if (st_late.bad == 0) { fprintf(stderr, "FAIL: planted late-row error in pf_qsa_fattn_kv16 unexpectedly PASSED!\n"); exit(1); }

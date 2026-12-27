@@ -5,7 +5,7 @@ This group holds Query-Sparse Attention (QSA) and prefill flash/dense attention 
 ## Status
 
 - **Legacy `03a86340` F32-KV kernels (10 files):** not wired into the standalone Quicksilver runtime and not verified on hardware via this group's standalone runner ([PROVENANCE.tsv](PROVENANCE.tsv)).
-- **Wave 1B `63fd4bb` KV16 QSA kernels (`gfx1151` 3 files, `gfx1201` 3 files — one active kernel per role per chip):** verified on live Strix Halo (`gfx1151`) via `scripts/run-rdna-plasm63-pf-aux-hsa-parity.sh` with RMS-normalized peaked Q/K inputs, a full 2,048-row dense-to-sparse crossing chunk (`pos0=1024`), long-context sparse+tail with gapped random block selections (`pos0=16384`), `k_qsa_qk_rope_kv16` at `nrows=2011 > 1820`, `k_qsa_attn_kv16` at max `nrows=64` (33-chunk split-K), OOB output-tail guards, and planted late-row negative checks; `gfx1201` (3 files) are assembly/disassembly verified.
+- **Wave 1B `63fd4bb` KV16 QSA kernels (`gfx1151` 3 files, `gfx1201` 3 files — one active kernel per role per chip):** verified on live Strix Halo (`gfx1151`) via `scripts/run-rdna-plasm63-pf-aux-hsa-parity.sh` with both peaked (even heads) and spread-out (odd heads) RMS-normalized Q/K inputs, two-step incremental `pf_qsa_fattn_kv16` mode 1 split across an incomplete 4-token block border, a full 2,048-row dense-to-sparse crossing chunk (`pos0=1024`), long-context sparse+tail with gapped random block selections (`pos0=16384`), `k_qsa_qk_rope_kv16` at `nrows=2011 > 1820`, `k_qsa_attn_kv16` at max `nrows=64` (33-chunk split-K), OOB output-tail guards, and planted negative checks (late row + dropped selected block on a spread-out head); `gfx1201` (3 files) are assembly/disassembly verified.
 - The `hip` and `rdna4` endpoints in [quickpack.yaml](quickpack.yaml) are labels only.
 
 ## Install with qpk
@@ -28,14 +28,14 @@ This group holds Query-Sparse Attention (QSA) and prefill flash/dense attention 
 
 [kernels/](kernels/) has one folder per chip (`gfx1151` and `gfx1201`). Exact source hashes are recorded in [PROVENANCE.tsv](PROVENANCE.tsv).
 
-[root.zig](root.zig) holds the CPU references (following each kernel's exact order) and fail-closed launch validators (`validateScoreDispatch`, `validateDispatch`, `validateAttnDispatch`, `validateCombineDispatch`, `validateAttnPfDispatch`, `validateQsaAttnKv16Dispatch`, `validateQsaAttnPfKv16Dispatch`, `validateQsaQkRopeKv16Dispatch`, `validatePfQsaFattnKv16Dispatch`).
+[root.zig](root.zig) holds the CPU references (following each kernel's exact order) and fail-closed launch validators (`validateScoreDispatch`, `validateDispatch`, `validateAttnDispatch`, `validateCombineDispatch`, `validateAttnPfDispatch`, `validateQsaAttnKv16Dispatch`, `validateQsaAttnPfKv16Dispatch`, `validateQsaQkRopeKv16Dispatch`, `validatePfQsaFattnKv16Dispatch`, `validatePfQsaFattnKv16SplitDispatch`).
 
 ## Limits
 
 A block holds 4 tokens and is visible once complete before the query position:
 
 - `k_qsa_attn_kv16`: **`1 <= nrows <= 64`** (`ATTN_KV16_MAX_ROWS`; its fast row division is exact only up to 64 rows — enforced by `validateQsaAttnKv16Dispatch`).
-- `pf_qsa_fattn_kv16`: `1 <= nrows <= 2048` (`FATTN_KV16_MAX_ROWS`); requires persistent `KS` (`nblocks * 4 * 2 * 512` f16) and `VS` (`nblocks * 2 * 2 * 256 * 4` f16) split buffers.
+- `pf_qsa_fattn_kv16`: mode 0 requires `1 <= nrows <= 2048` (`FATTN_KV16_MAX_ROWS`) and persistent `KS` (`nblocks * 4 * 2 * 512` f16) and `VS` (`nblocks * 2 * 2 * 256 * 4` f16) split buffers (`validatePfQsaFattnKv16Dispatch`). Mode 1 converts whole 4-token blocks `[first_block .. first_block + n_blocks)`, so K and V caches must be readable up to `(first_block + n_blocks) * 4` rows (up to 3 rows past the last token), and `KS`/`VS` must cover `first_block + n_blocks` blocks (`validatePfQsaFattnKv16SplitDispatch`). After any KV rewind, callers must re-run mode 1 from the block containing the rewind position.
 - `k_qsa_qk_rope_kv16`: `1 <= nrows <= 261,111` (`QK_ROPE_KV16_MAX_ROWS`, `mul_hi` exact division bound); RoPE base **`theta = 1e7`** is built into the kernel (callers must refuse model configs with any other `rope_theta`).
 - `k_qsa_topk` accepts up to 1,048,560 visible blocks per row; `k_qsa_score` up to 16,777,215.
 - Score rows must be padded to a multiple of 4 floats (`StrideTooSmall` otherwise).
