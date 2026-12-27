@@ -13,40 +13,9 @@ Start with the [roadmap](docs/EPIC.md). [docs/ARCHITECTURE.md](docs/ARCHITECTURE
 
 ## Quickstart (`qpk`, `quickdevice`, and `qsrv`)
 
-### 1. Install `qpk` and `quickdevice`
+To install the released `qpk` and `quickdevice`, see [Install](packages/quickpack/README.md#install) in the quickpack README. `qpk install qsrv` works from qpk 0.7.0 on. It fails with qpk 0.6.0 ([#1784](https://github.com/quicksilver-ai/quicksilver/issues/1784)).
 
-Both methods install `qpk` (package manager) and `quickdevice` (GPU probe and recipe selector) together on macOS (`darwin-arm64`) and Linux (`linux-x86_64`, `linux-arm64`):
-
-```sh
-# Option A: Homebrew (macOS arm64 and Linux)
-brew install quicksilver-ai/tap/qpk
-
-# Option B: Signed installer script (verifies SHA256SUMS.sig against the pinned key)
-curl -fsSL https://raw.githubusercontent.com/quicksilver-ai/quicksilver/main/scripts/install-qpk.sh | sh
-```
-
-Verify the install and probe your hardware:
-
-```sh
-qpk --version
-quickdevice init   # Writes ~/.quickdevice/device.yaml (re-run with --force after OS/driver upgrades)
-quickdevice probe
-```
-
-See [QUICKPACK-SUPPORT.md](docs/QUICKPACK-SUPPORT.md#publisher-key-verification) to verify the publisher key manually before running the installer.
-
-### 2. Install `qsrv`
-
-`qsrv` (Quicksilver's OpenAI-compatible HTTP server) is installed via `qpk`:
-
-```sh
-qpk install qsrv
-```
-
-<details>
-<summary>Building <code>qpk</code>, <code>quickdevice</code>, and <code>qsrv</code> from source (Zig 0.17.1)</summary>
-
-While source installs of `qsrv` are finishing ([#1784](https://github.com/quicksilver-ai/quicksilver/issues/1784)), or if you are developing in this repository, build all three from the repository root (the second command downloads the tokenizer adapter from GitHub):
+This quickstart needs a `qpk` built from this checkout, because `backend:metal` uses the commit that `qpk` was built from. So build the three commands from this repository with Zig 0.17.1. Run these commands in the repository root. The second one downloads the tokenizer code from GitHub.
 
 ```sh
 zig build qpk quickdevice -Doptimize=ReleaseSafe -Dprecompile-metal=false
@@ -55,30 +24,28 @@ zig build qsrv -Doptimize=ReleaseSafe -Dprecompile-metal=false
 export PATH="$PWD/zig-out/bin:$PATH"
 ```
 
-</details>
+Then set up a project in a new folder outside the repository, because the repository root has its own `quickpack.yaml`. The example adds the Metal backend and the kernel library [TurboNAX](https://github.com/davidtai/turbonax), pinned to one commit. The Metal backend needs macOS 27.2 or newer, and its build needs the exact Metal compiler that the repository names. Check it with `scripts/ci/fetch-pinned.sh --verify metal-toolchain` in the repository root, as the [QuickMetal README](packages/backends/quickmetal/README.md#install-with-qpk) shows.
 
-### 3. Serve a model or create a `qpk` project
-
-- **Serve Qwen4 immediately:** Follow the [quicksilver-ai/qwen4 Quickstart](https://github.com/quicksilver-ai/qwen4#quickstart) to run a full Qwen4 engine with `qsrv`.
-- **Serve an existing oMLX workflow on Quicksilver (0MLX):** Install `0mlx` via `brew install quicksilver-ai/tap/0mlx` or follow [quicksilver-ai/omlx (0MLX)](https://github.com/quicksilver-ai/omlx#run-0mlx-on-quicksilver) to run 0MLX over Quicksilver's MLX-compatible Python binding (`libquicksilver`).
-- **Start a new `qpk` project** (in a folder outside this repository, since the repository root has its own `quickpack.yaml`):
+`backend:metal` uses the commit of the Git clone that you built `qpk` in, so that commit must be on GitHub. If you built `qpk` from a download without Git, it uses the branch `main`.
 
 ```sh
+quickdevice init                           # Probe this machine -> ~/.quickdevice/device.yaml (re-run with --force after OS/driver upgrades)
 mkdir ../my-llm-app && cd ../my-llm-app
 qpk init my-llm-app
-qpk add backend:metal          # Adds quickmetal (requires macOS 27.2+ and pinned Metal toolchain)
-qpk install                    # Prompts once per version on a TTY, saves a user-global permit, and builds
-# Headless CI (non-TTY): qpk approve quickmetal --endpoint metal && qpk install --allow-builds
-qsrv recipe show               # Inspect the active device recipe and settings
+qpk add backend:metal                      # Stage quickmetal (no build yet)
+qpk add github:davidtai/turbonax@f509461016512ab5a7fcf97e78a4c15b1a700819
+qpk install                                # Prompts once per version on a TTY, saves a user-global permit, and runs builds (--no-build skips)
+# In headless CI (non-TTY), pre-approve each package first:
+# qpk approve quickmetal --endpoint metal && qpk approve turbonax --endpoint metal && qpk install --allow-builds
+qpk run info
+qsrv recipe show                           # Show each serving setting and where it comes from
 ```
 
-Check the pinned Metal compiler before building `backend:metal` with `scripts/ci/fetch-pinned.sh --verify metal-toolchain` in the repository root (see the [QuickMetal README](packages/backends/quickmetal/README.md#install-with-qpk)). To add a model engine and weights to a project, see the [quickserve README](packages/quickserve/README.md#install).
-
-> `backend:metal` tracks the commit of the Git checkout `qpk` was built from (so that commit must exist on GitHub), or `main` when `qpk` was installed from a release archive.
+TurboNAX at this commit installs no engine library, so `qsrv` has no model to serve in this project. To serve a model, add an engine package and a weight pack, as the [quickserve README](packages/quickserve/README.md) shows. The Qwen4 engine is in the repository [quicksilver-ai/qwen4](https://github.com/quicksilver-ai/qwen4). To run oMLX on Quicksilver's `mlx` package, see the fork [quicksilver-ai/omlx](https://github.com/quicksilver-ai/omlx).
 
 ## Companion Packages (`packages/`)
 
-[packages/README.md](packages/README.md) lists every package with install instructions and examples. [ARCHITECTURE.md](docs/ARCHITECTURE.md#4-the-quick-package-ecosystem) describes the serving stack: `quickpack` (`qpk`), `quickdevice`, `quickserve` (`qsrv`), and `quickengine`.
+[packages/README.md](packages/README.md) lists every package. [ARCHITECTURE.md](docs/ARCHITECTURE.md#4-the-quick-package-ecosystem) describes the packages on the serving path: `quickpack` (`qpk`), `quickdevice`, `quickserve` (`qsrv`) and `quickengine`.
 
 ## Core Runtime and MLX-Compatible ABI
 

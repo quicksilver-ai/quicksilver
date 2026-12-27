@@ -10,15 +10,7 @@ The ledger and the prefix cache never touch the cache data. They work with page 
 
 ## Install with qpk
 
-First install [`qpk`](../quickpack/README.md#install) with Homebrew or the signed installer script:
-
-```sh
-# Option A: Homebrew (macOS arm64 and Linux)
-brew install quicksilver-ai/tap/qpk
-
-# Option B: Signed installer script
-curl -fsSL https://raw.githubusercontent.com/quicksilver-ai/quicksilver/main/scripts/install-qpk.sh | sh
-```
+First [install `qpk`](../quickpack/README.md#install).
 
 This package needs [qslifecycle](../qslifecycle/README.md). Add it first. Run this in a [`qpk` project](../quickpack/README.md#example):
 

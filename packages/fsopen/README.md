@@ -10,15 +10,7 @@ It works on macOS and Linux. For a program that only reads its own files, the Zi
 
 ## Install with qpk
 
-First install [`qpk`](../quickpack/README.md#install) with Homebrew or the signed installer script:
-
-```sh
-# Option A: Homebrew (macOS arm64 and Linux)
-brew install quicksilver-ai/tap/qpk
-
-# Option B: Signed installer script
-curl -fsSL https://raw.githubusercontent.com/quicksilver-ai/quicksilver/main/scripts/install-qpk.sh | sh
-```
+First [install `qpk`](../quickpack/README.md#install).
 
 Run this in a [`qpk` project](../quickpack/README.md#example):
 

@@ -16,42 +16,15 @@ Do not use it in these cases:
 
 `qsrv` has no TLS (encrypted connections). If clients connect over a network, put a proxy with TLS in front of it and set `--api-key`.
 
-## Install
+## Install with qpk
 
-### 1. Install `qpk` (and `quickdevice`)
+Today, [build `qsrv` from source](#build-from-source). The command `qpk install qsrv` fails with qpk 0.6.0, because the packages that it needs have no published versions ([#1784](https://github.com/quicksilver-ai/quicksilver/issues/1784)). It works from qpk 0.7.0 on. To use it then, first [install `qpk`](../quickpack/README.md#install).
 
-Install [`qpk`](../quickpack/README.md#install) using Homebrew or the signed installer script:
-
-```sh
-# Option A: Homebrew (macOS arm64 and Linux)
-brew install quicksilver-ai/tap/qpk
-
-# Option B: Signed installer script (verifies SHA256SUMS.sig against the pinned key)
-curl -fsSL https://raw.githubusercontent.com/quicksilver-ai/quicksilver/main/scripts/install-qpk.sh | sh
-```
-
-### 2. Install `qsrv`
-
-```sh
-qpk install qsrv
-```
-
-Verify the install:
-
-```sh
-qsrv --help
-```
-
-> While source installs of `qsrv` are finishing ([#1784](https://github.com/quicksilver-ai/quicksilver/issues/1784)), [build `qsrv` from source](#build-from-source) below if no ready-built release is available yet.
-
-### 3. Serve a model
-
-- **Serve a real model (Qwen4):** Follow the [quicksilver-ai/qwen4 Quickstart](https://github.com/quicksilver-ai/qwen4#quickstart), or install an engine and weight pack in a `qpk` project folder and run `qsrv` in that folder — `qsrv` auto-discovers both.
-- **Try `qsrv` without a GPU:** Follow the self-contained [Example](#example) below.
+To install an engine and weights for `qsrv` with `qpk`, see [With a real model](#with-a-real-model).
 
 ## Build from source
 
-You need Zig 0.17.1. Run these commands in the repository root, in order (the second downloads the tokenizer adapter from GitHub):
+You need Zig 0.17.1. Run these commands in the repository root, in this order. The second one downloads the tokenizer code from GitHub. The last one lets your shell find `qsrv`.
 
 ```sh
 zig build qpk -Doptimize=ReleaseSafe -Dprecompile-metal=false

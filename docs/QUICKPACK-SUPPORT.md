@@ -48,17 +48,7 @@ The release workflow, [release-qpk.yml](../.github/workflows/release-qpk.yml), a
 
 ### Install `qpk`
 
-Both methods install `qpk` and `quickdevice` together on macOS (`darwin-arm64`) and Linux (`linux-x86_64`, `linux-arm64`):
-
-```sh
-# Homebrew
-brew install quicksilver-ai/tap/qpk
-
-# Signed installer script (verifies SHA256SUMS.sig against the pinned publisher key before unpacking)
-curl -fsSL https://raw.githubusercontent.com/quicksilver-ai/quicksilver/main/scripts/install-qpk.sh | sh
-```
-
-Once `qpk` is installed, install `qsrv` with `qpk install qsrv` (see the [quickserve README](../packages/quickserve/README.md#install)).
+The [quickpack README](../packages/quickpack/README.md#install) shows how to install the released `qpk` and `quickdevice`. To check the publisher key before you run the installer script, see the next section.
 
 ### Publisher key verification
 
