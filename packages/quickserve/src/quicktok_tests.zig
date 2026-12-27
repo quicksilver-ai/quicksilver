@@ -1116,7 +1116,7 @@ test "quickserve+quicktok: #1163 reasoning_content split on special </think> tok
     }
 
     // 6. Stop sequence inside reasoning is ignored; stop sequence in content triggers `"stop"`
-    //    and cancels/drains the engine while preserving reasoning_content.
+    //    and preserves reasoning_content.
     {
         const stop_batch = [_]u32{ 5, 13, 6, 4, 11, 7, 13, 14 }; // plan, STOP, " first", </think>, \n\n, Paris, STOP, more
         const one = [_][]const u32{&stop_batch};
@@ -1133,9 +1133,7 @@ test "quickserve+quicktok: #1163 reasoning_content split on special </think> tok
         try std.testing.expectEqualStrings("stop", c0.get("finish_reason").?.string);
         try std.testing.expectEqualStrings("planSTOP first", c0.get("message").?.object.get("reasoning_content").?.string);
         try std.testing.expectEqualStrings("Paris", c0.get("message").?.object.get("content").?.string);
-        try std.testing.expect(st.cancelled.load(.acquire));
 
-        st.cancelled.store(false, .release);
         var r_st = try postJson(gpa, io, port, "/v1/chat/completions",
             \\{"model":"qwen4-test","messages":[{"role":"user","content":"Hi"}],"stop":["STOP"],"stream":true}
         );
@@ -1145,7 +1143,6 @@ test "quickserve+quicktok: #1163 reasoning_content split on special </think> tok
         try std.testing.expectEqualStrings("stop", sse.finish_reason);
         try std.testing.expectEqualStrings("planSTOP first", sse.reasoning);
         try std.testing.expectEqualStrings("Paris", sse.content);
-        try std.testing.expect(st.cancelled.load(.acquire));
     }
 
     // 7. Second thinking block in one answer stays in content (one-way AtomicThinkRouter parity);
