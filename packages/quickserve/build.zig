@@ -21,7 +21,7 @@ pub fn build(b: *std.Build) void {
         []const u8,
         "quicktok-mlx-serve-dir",
         "Path to materialized mlx_serve_text adapter directory",
-    ) orelse "../../.quickpack/quicktok/.quickpack/libs/mlx_serve_text";
+    ) orelse quicktok_build.defaultAdapterDir(b);
 
     const test_step = b.step("test", "Run headless CPU unit and loopback HTTP tests for quickserve");
     const tsan_step = b.step("tsan-test", "Run quickserve concurrency tests under ThreadSanitizer");

@@ -9,6 +9,7 @@ package:
 
 bin:
   qsrv: zig-out/bin/qsrv
+  qslv: zig-out/bin/qsrv
 
 scripts:
   build: zig build -Doptimize=ReleaseFast
