@@ -124,6 +124,8 @@ When the server does not start:
 | `failed to open engine '…' … no quickengine model backend registered` | The library registered no model when it was loaded. See the [quickengine README](../quickengine/README.md#errors-and-limits). |
 | `failed to open engine '…' (InvalidEngineAbi): legacy qs_engine_v1 ABI is removed; …` | The engine was built with an older version of Quicksilver. Install or build a newer one. |
 | `failed to open engine '…' (EngineSymbolNotFound)` | The file is a library, but not an engine. Check the path. |
+| `engine '…' needs macOS … or newer (this machine runs macOS …)` | The engine library was built for a newer macOS. `qsrv` checks this before it loads the library. Update macOS, or use an engine built for this version. |
+| `failed to open engine '…' (…)` followed by `qsrv: dlopen: …` | The system could not load the library. The second line gives the reason. |
 | `port 8080 is already in use …` | Stop the other server, or pass `--port <port>`. If you have just stopped a `qsrv`, try again after about 30 seconds. |
 | `no --model specified and no '.quickpack/' store found` | Pass `--model <dir>`, or start `qsrv` in a `qpk` project. |
 | `weight directory '…' is missing tokenizer.json` | Add the file `tokenizer.json` of the model to the weight pack. |
