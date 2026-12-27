@@ -3122,6 +3122,8 @@ test "quickserve+quicktok (#1796): a cut tool call goes out as text, a finished 
         reason: qe.Reason = .stop,
         /// The request's stop string; empty: none.
         stop: []const u8 = "",
+        /// Sends `tool_choice: "required"`.
+        required: bool = false,
         calls: usize,
         finish: []const u8,
         /// Text of a cut call that must be in the content.
@@ -3136,7 +3138,10 @@ test "quickserve+quicktok (#1796): a cut tool call goes out as text, a finished 
         .{ .name = "the model ends after a complete parameter", .reply = xml_open, .calls = 1, .finish = "tool_calls" },
         .{ .name = "a stop string after a complete parameter", .reply = xml_open ++ "</function>\n</tool_call>", .stop = "</function>", .calls = 0, .finish = "stop", .content = "<parameter=city>Paris" },
         .{ .name = "max_tokens after a complete parameter", .reply = xml_open, .reason = .length, .calls = 0, .finish = "length", .content = "<parameter=city>Paris" },
-        .{ .name = "cancelled after a complete parameter", .reply = xml_open, .reason = .cancelled, .calls = 0, .finish = "cancelled" },
+        .{ .name = "cancelled after a complete parameter", .reply = xml_open, .reason = .cancelled, .calls = 0, .finish = "cancelled", .content = "<parameter=city>Paris" },
+        .{ .name = "cancelled after a whole call", .reply = paris, .reason = .cancelled, .calls = 1, .finish = "cancelled" },
+        .{ .name = "cancelled in the second call", .reply = paris ++ "\n<tool_call>{\"name\":\"get_weather\",\"arguments\":{\"city\":\"Tok", .reason = .cancelled, .calls = 1, .finish = "cancelled", .content = "\"city\":\"Tok" },
+        .{ .name = "cancelled before the required call is whole", .reply = xml_open, .reason = .cancelled, .required = true, .calls = 0, .finish = "cancelled", .content = "<parameter=city>Paris" },
     };
 
     var bad: usize = 0;
@@ -3153,8 +3158,8 @@ test "quickserve+quicktok (#1796): a cut tool call goes out as text, a finished 
         for ([_]bool{ false, true }) |stream| {
             const body = try std.fmt.allocPrint(
                 gpa,
-                "{{\"model\":\"qwen4-test\",\"stream\":{},\"stop\":[{s}{s}{s}],\"messages\":[{{\"role\":\"user\",\"content\":\"weather\"}}],\"tools\":[{{\"type\":\"function\",\"function\":{{\"name\":\"get_weather\",\"parameters\":{{\"type\":\"object\",\"properties\":{{\"city\":{{\"type\":\"string\"}}}}}}}}}}]}}",
-                .{ stream, if (row.stop.len > 0) "\"" else "", row.stop, if (row.stop.len > 0) "\"" else "" },
+                "{{\"model\":\"qwen4-test\",\"stream\":{},\"tool_choice\":\"{s}\",\"stop\":[{s}{s}{s}],\"messages\":[{{\"role\":\"user\",\"content\":\"weather\"}}],\"tools\":[{{\"type\":\"function\",\"function\":{{\"name\":\"get_weather\",\"parameters\":{{\"type\":\"object\",\"properties\":{{\"city\":{{\"type\":\"string\"}}}}}}}}}}]}}",
+                .{ stream, if (row.required) "required" else "auto", if (row.stop.len > 0) "\"" else "", row.stop, if (row.stop.len > 0) "\"" else "" },
             );
             defer gpa.free(body);
             var r = try postJson(gpa, io, port, "/v1/chat/completions", body);

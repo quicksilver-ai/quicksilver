@@ -231,6 +231,15 @@ fn expectStringPatternReplace(obj: std.json.ObjectMap, want_pattern: []const u8,
     }
 }
 
+/// The `type` of one element of a `Sequence` in `tokenizer.json`.
+fn sequenceElementType(element: std.json.ObjectMap, comptime stage: []const u8) Error![]const u8 {
+    if (element.get("type")) |t| {
+        if (t == .string) return t.string;
+    }
+    diag.set("tokenizer.json Sequence " ++ stage ++ " element needs a string 'type'");
+    return error.LoadFailed;
+}
+
 /// Fail-closed validation of `tokenizer.json`'s `normalizer` against the golden-covered table:
 /// - `null` (SmolLM2 / synthetic ByteLevel BPE)
 /// - `{"type": "NFC"}` (Qwen3-0.6B, Qwen3.5-0.8B)
@@ -272,10 +281,9 @@ fn validateNormalizer(n: std.json.Value, meta: *TokenizerMeta) Error!void {
             diag.set("tokenizer.json Sequence normalizer elements must be objects");
             return error.LoadFailed;
         }
-        const t0 = n0.object.get("type") orelse return error.LoadFailed;
-        const t1 = n1.object.get("type") orelse return error.LoadFailed;
-        if (t0 != .string or t1 != .string) return error.LoadFailed;
-        if (!std.mem.eql(u8, t0.string, "Prepend") or !std.mem.eql(u8, t1.string, "Replace")) {
+        const t0 = try sequenceElementType(n0.object, "normalizer");
+        const t1 = try sequenceElementType(n1.object, "normalizer");
+        if (!std.mem.eql(u8, t0, "Prepend") or !std.mem.eql(u8, t1, "Replace")) {
             diag.set("unsupported tokenizer normalizer Sequence (only [Prepend('▁'), Replace(' ' -> '▁')] is supported)");
             return error.UnsupportedFeature;
         }
@@ -355,16 +363,15 @@ fn validatePreTokenizer(pt: std.json.Value, meta: *TokenizerMeta, has_pretokeniz
             diag.set("tokenizer.json Sequence pre_tokenizer elements must be objects");
             return error.LoadFailed;
         }
-        const t0 = p0.object.get("type") orelse return error.LoadFailed;
-        const t1 = p1.object.get("type") orelse return error.LoadFailed;
-        if (t0 != .string or t1 != .string) return error.LoadFailed;
+        const t0 = try sequenceElementType(p0.object, "pre_tokenizer");
+        const t1 = try sequenceElementType(p1.object, "pre_tokenizer");
 
-        if (!std.mem.eql(u8, t1.string, "ByteLevel")) {
-            diag.setFmt("unsupported tokenizer pre_tokenizer Sequence trailing type '{s}'", .{t1.string});
+        if (!std.mem.eql(u8, t1, "ByteLevel")) {
+            diag.setFmt("unsupported tokenizer pre_tokenizer Sequence trailing type '{s}'", .{t1});
             return error.UnsupportedFeature;
         }
 
-        if (std.mem.eql(u8, t0.string, "Split")) {
+        if (std.mem.eql(u8, t0, "Split")) {
             const pat = p0.object.get("pattern") orelse {
                 diag.set("unsupported Split pre_tokenizer: missing 'pattern'");
                 return error.UnsupportedFeature;
@@ -406,7 +413,7 @@ fn validatePreTokenizer(pt: std.json.Value, meta: *TokenizerMeta, has_pretokeniz
             return;
         }
 
-        if (std.mem.eql(u8, t0.string, "Digits")) {
+        if (std.mem.eql(u8, t0, "Digits")) {
             const ind = try expectOptionalBoolField(p0.object, "individual_digits", false);
             if (!ind) {
                 diag.set("unsupported Digits pre_tokenizer (only individual_digits=true is supported)");
@@ -418,7 +425,7 @@ fn validatePreTokenizer(pt: std.json.Value, meta: *TokenizerMeta, has_pretokeniz
             return;
         }
 
-        diag.setFmt("unsupported tokenizer pre_tokenizer Sequence leading type '{s}'", .{t0.string});
+        diag.setFmt("unsupported tokenizer pre_tokenizer Sequence leading type '{s}'", .{t0});
         return error.UnsupportedFeature;
     }
 
@@ -467,15 +474,14 @@ fn validateDecoder(dec: std.json.Value, meta: *TokenizerMeta) Error!void {
             diag.set("tokenizer.json Sequence decoder elements must be objects");
             return error.LoadFailed;
         }
-        const t0 = d0.object.get("type") orelse return error.LoadFailed;
-        const t1 = d1.object.get("type") orelse return error.LoadFailed;
-        const t2 = d2.object.get("type") orelse return error.LoadFailed;
-        const t3 = d3.object.get("type") orelse return error.LoadFailed;
-        if (t0 != .string or t1 != .string or t2 != .string or t3 != .string) return error.LoadFailed;
-        if (!std.mem.eql(u8, t0.string, "Replace") or
-            !std.mem.eql(u8, t1.string, "ByteFallback") or
-            !std.mem.eql(u8, t2.string, "Fuse") or
-            !std.mem.eql(u8, t3.string, "Strip"))
+        const t0 = try sequenceElementType(d0.object, "decoder");
+        const t1 = try sequenceElementType(d1.object, "decoder");
+        const t2 = try sequenceElementType(d2.object, "decoder");
+        const t3 = try sequenceElementType(d3.object, "decoder");
+        if (!std.mem.eql(u8, t0, "Replace") or
+            !std.mem.eql(u8, t1, "ByteFallback") or
+            !std.mem.eql(u8, t2, "Fuse") or
+            !std.mem.eql(u8, t3, "Strip"))
         {
             diag.set("unsupported tokenizer decoder Sequence (only [Replace('▁' -> ' '), ByteFallback, Fuse, Strip(' ', 1, 0)] is supported)");
             return error.UnsupportedFeature;
@@ -2214,7 +2220,10 @@ fn openOptionalSubdir(
         .max_bytes = 0,
     }) catch |err| switch (err) {
         error.NotFound, error.NotDir => null,
-        else => return err,
+        else => {
+            noteReadError(name, 0, err);
+            return err;
+        },
     };
 }
 
@@ -2349,7 +2358,10 @@ const ModelDir = struct {
 
     fn open(allocator: Allocator, model_dir: []const u8) !ModelDir {
         diag.clear();
-        const dir = try fsopen.openDir(allocator, fsopen.CWD, model_dir, .{ .source = .typed, .max_bytes = 0 });
+        const dir = fsopen.openDir(allocator, fsopen.CWD, model_dir, .{ .source = .typed, .max_bytes = 0 }) catch |err| {
+            noteReadError(model_dir, 0, err);
+            return err;
+        };
         return .{ .allocator = allocator, .arena = .init(allocator), .dir = dir };
     }
 
@@ -2403,8 +2415,12 @@ const ModelDir = struct {
         } else if (try openOptionalSubdir(self.allocator, self.dir.fd, "additional_chat_templates")) |sub_const| {
             var sub = sub_const;
             defer sub.close();
-            const file = try std.fmt.allocPrint(aa, "{s}.jinja", .{name});
-            if (try readOptionalEntry(aa, sub.fd, file, MAX_TEMPLATE_BYTES)) |t| return t;
+            const file = try std.fmt.allocPrint(aa, "additional_chat_templates/{s}.jinja", .{name});
+            const found = readOptionalEntry(aa, sub.fd, std.fs.path.basename(file), MAX_TEMPLATE_BYTES) catch |err| {
+                noteReadError(file, MAX_TEMPLATE_BYTES, err);
+                return err;
+            };
+            if (found) |t| return t;
         }
         return extractTemplateFromConfig(self.config orelse return null, name) catch |err| switch (err) {
             error.TemplateNotFound => null,

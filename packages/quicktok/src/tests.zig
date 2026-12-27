@@ -1646,6 +1646,7 @@ test "quicktok (#1668): vendored mlx-serve tool parsing, schema coercion, parall
         try std.testing.expect((try qt.parseToolCallsFromContentAlloc(gpa, cut_reply, tools_json, true, .length)) == null);
         try std.testing.expect((try qt.parseToolCallsFromContentAlloc(gpa, cut_reply, tools_json, true, .stop_string)) == null);
         try std.testing.expectEqualStrings("length", qt.toolCallFinishReason("length"));
+        try std.testing.expectEqualStrings("cancelled", qt.toolCallFinishReason("cancelled"));
         try std.testing.expectEqualStrings("tool_calls", qt.toolCallFinishReason("stop"));
     }
 
@@ -3013,6 +3014,55 @@ test "quicktok (#1800): a split GGUF without its first shard names that file" {
         const path = try tmp.dir.realPathFileAlloc(io, ".", gpa);
         defer gpa.free(path);
         try std.testing.expectError(error.LoadFailed, qt.Tokenizer.openModelDir(io, gpa, path));
+        try expectLastError(c.text);
+    }
+}
+
+const STALE_ERROR = "left over from an earlier call";
+
+test "quicktok: a model directory that cannot be opened is named in the error" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(path);
+    const gone = try std.fmt.allocPrint(gpa, "{s}/gone", .{path});
+    defer gpa.free(gone);
+    qt.diag.set(STALE_ERROR);
+    try std.testing.expectError(error.NotFound, qt.Template.openModelDir(gpa, gone, null));
+    try expectLastError("/gone (NotFound)");
+
+    // A directory in the place of a template file: the error names the folder too.
+    try tmp.dir.createDirPath(io, "additional_chat_templates/tool_use.jinja");
+    qt.diag.set(STALE_ERROR);
+    try std.testing.expectError(error.NotRegular, qt.Template.openModelDir(gpa, path, "tool_use"));
+    try expectLastError("cannot read additional_chat_templates/tool_use.jinja (NotRegular)");
+    try tmp.dir.deleteTree(io, "additional_chat_templates");
+
+    // A link to itself cannot be opened by any user, root included.
+    try tmp.dir.symLink(io, "additional_chat_templates", "additional_chat_templates", .{});
+    qt.diag.set(STALE_ERROR);
+    if (qt.Template.openModelDir(gpa, path, "tool_use")) |opened| {
+        var tpl = opened;
+        tpl.deinit();
+        return error.TestUnexpectedResult;
+    } else |_| {}
+    try expectLastError("cannot read additional_chat_templates (");
+}
+
+test "quicktok: a Sequence element without a type is named in the error" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    for ([_]struct { find: []const u8, put: []const u8, text: []const u8 }{
+        .{ .find = "\"normalizer\": null", .put = "\"normalizer\": {\"type\":\"Sequence\",\"normalizers\":[{\"type\":\"Prepend\"},{}]}", .text = "tokenizer.json Sequence normalizer element needs a string 'type'" },
+        .{ .find = "\"pre_tokenizer\": {", .put = "\"pre_tokenizer\": {\"type\":\"Sequence\",\"pretokenizers\":[{\"type\":7},{}]}, \"unused\": {", .text = "tokenizer.json Sequence pre_tokenizer element needs a string 'type'" },
+        .{ .find = "\"decoder\": {", .put = "\"decoder\": {\"type\":\"Sequence\",\"decoders\":[{\"type\":\"Replace\"},{\"type\":\"ByteFallback\"},{\"type\":\"Fuse\"},{}]}, \"unused\": {", .text = "tokenizer.json Sequence decoder element needs a string 'type'" },
+    }) |c| {
+        const json = try std.mem.replaceOwned(u8, gpa, SYNTHETIC_BPE_SPECIAL_JSON, c.find, c.put);
+        defer gpa.free(json);
+        qt.diag.set(STALE_ERROR);
+        try std.testing.expectError(error.LoadFailed, qt.Tokenizer.openJsonBytes(io, gpa, json));
         try expectLastError(c.text);
     }
 }

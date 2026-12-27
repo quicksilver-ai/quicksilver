@@ -438,12 +438,15 @@ const ChatSseEmitter = struct {
     }
 };
 
-fn forcedToolSatisfied(forced: tokenizer.ForcedTool, calls_opt: ?[]const tokenizer.ParsedToolCall) bool {
-    const calls = calls_opt orelse return false;
-    if (calls.len == 0) return false;
+/// The reply ended normally without the call that `tool_choice` requires. A reply that was cut or
+/// cancelled is no such failure: it keeps its own finish reason.
+fn forcedToolMissing(forced: tokenizer.ForcedTool, finish_reason: []const u8, calls_opt: ?[]const tokenizer.ParsedToolCall) bool {
+    if (!std.mem.eql(u8, finish_reason, "stop")) return false;
+    const calls = calls_opt orelse return true;
+    if (calls.len == 0) return true;
     return switch (forced) {
-        .any => true,
-        .name => |want| std.mem.eql(u8, calls[0].name, want),
+        .any => false,
+        .name => |want| !std.mem.eql(u8, calls[0].name, want),
     };
 }
 
@@ -1046,16 +1049,6 @@ pub fn handleChatCompletions(
             } });
             return;
         }
-        if (std.mem.eql(u8, drained.summary.finish_reason, "cancelled")) {
-            stream.finish(.{ .completed = .{
-                .finish_reason = drained.summary.finish_reason,
-                .diag_kind = drained.diag_kind,
-                .terminal = drained.terminal,
-                .prompt_tokens = drained.summary.prompt_tokens,
-                .completion_tokens = drained.summary.completion_tokens,
-            } });
-            return;
-        }
 
         const parsed_opt: ?tokenizer.ParsedToolResult = if (tool_emitter.pending.items.len > 0 and
             tokenizer.shouldParseToolCalls(drained.summary.finish_details))
@@ -1077,7 +1070,7 @@ pub fn handleChatCompletions(
         const calls_opt: ?[]tokenizer.ParsedToolCall = if (parsed_opt) |pr| pr.calls else null;
 
         if (chat_req.forced_tool) |ft| {
-            if (!std.mem.eql(u8, drained.summary.finish_reason, "length") and !forcedToolSatisfied(ft, calls_opt)) {
+            if (forcedToolMissing(ft, drained.summary.finish_reason, calls_opt)) {
                 stream.finish(.{ .failed = .{
                     .diag_kind = .failed,
                     .terminal = drained.terminal,
@@ -1166,8 +1159,7 @@ pub fn handleChatCompletions(
     const parsed_tool_calls: ?[]tokenizer.ParsedToolCall = if (parsed_tool_result) |pr| pr.calls else null;
 
     if (chat_req.forced_tool) |ft| {
-        const is_normal_stop = std.mem.eql(u8, collected.finish_reason, "stop");
-        if (is_normal_stop and !forcedToolSatisfied(ft, parsed_tool_calls)) {
+        if (forcedToolMissing(ft, collected.finish_reason, parsed_tool_calls)) {
             openai.respondError(req, arena, .{
                 .status = .internal_server_error,
                 .message = "model did not produce the required tool call for 'tool_choice'",
