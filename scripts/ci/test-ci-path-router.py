@@ -400,6 +400,20 @@ class CiPathRouterTests(unittest.TestCase):
         self.assertEqual((quick["linux_set"], on(quick), quick["run_builds"]), ("quick", {"run_linux_quickpack", "run_linux_fsopen"}, True))
         labeled = self._decide(everything, pr=pr("batch/7-open", labels='["full-linux"]'))
         self.assertEqual((labeled["linux_set"], on(labeled)), ("labeled", on(quick) | long))
+        # The release dry run: with the label, and only for a change to qpk or to a release file.
+        for path, want in (
+            ("packages/quickpack/src/publish_release.zig", True),
+            ("scripts/qpk-paths.tsv", True),
+            ("scripts/install-qpk.sh", True),
+            ("scripts/test_releases_fixture.py", True),
+            (".github/workflows/release-qpk.yml", True),
+            ("packages/quickdevice/src/lib.zig", False),
+            ("scripts/ci/run-test", False),
+        ):
+            with self.subTest(path=path):
+                p = self._decide([path], pr=pr("batch/7-open", labels='["full-linux"]'))
+                self.assertEqual("run_linux_release" in on(p), want, p["linux_reason"])
+                self.assertNotIn("run_linux_release", on(self._decide([path], pr=pr("batch/7-open"))))
         draft = self._decide(everything, pr=pr("batch/7-open", "true", '["full-linux"]'))
         self.assertEqual((draft["linux_set"], on(draft), draft["run_builds"], draft["docs_only"]), ("draft", set(), False, False))
         # Nothing makes it less elsewhere: into main (a merge batch too), without a base branch or a draft flag, or with a similar name.
