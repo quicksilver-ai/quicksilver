@@ -58,53 +58,14 @@ QS_KERNEL qs_fusion_gdn_norm_gate_q8_f32(
 
     QS_SHARED(float, smem, 32);
     const float local_sq = v_out[0] * v_out[0] + v_out[1] * v_out[1] + v_out[2] * v_out[2] + v_out[3] * v_out[3];
-    smem[lane] = local_sq;
-    QS_BARRIER_TG();
-    for (qs_u32 stride = 16u; stride > 0u; stride >>= 1u) {
-        if (lane < stride) {
-            smem[lane] = smem[lane] + smem[lane + stride];
-        }
-        QS_BARRIER_TG();
-    }
-
-    const float inv_rms = qs_rsqrt_precise(smem[0] * (1.0f / 128.0f) + p.eps);
-    QS_BARRIER_TG();
+    const float sum_sq = qs_tg_reduce_sum_f32(smem, lane, 32u, local_sq);
+    const float inv_rms = qs_rsqrt_precise(sum_sq * (1.0f / 128.0f) + p.eps);
     const qs_u64 q8_head_base = (qs_u64)tok * (qs_u64)p.out_q8_row_stride_bytes + (qs_u64)hv * 4u * (qs_u64)QS_BLOCK_BYTES_Q8_1_F32;
 
     for (qs_u32 c = 0u; c < 4u; ++c) {
         const float y = v_out[c] * inv_rms * v_norm[c] * qs_sigmoid_freestanding_f32(v_z[c]);
-        const float xf = qs_q8_1_f32_sanitize_lane(y);
-
-        smem[lane] = qs_fabs(xf);
-        QS_BARRIER_TG();
-        for (qs_u32 stride = 16u; stride > 0u; stride >>= 1u) {
-            if (lane < stride) {
-                const float o = smem[lane + stride];
-                if (o > smem[lane]) smem[lane] = o;
-            }
-            QS_BARRIER_TG();
-        }
-        const QsQ8_1F32Scale sc = qs_q8_1_f32_compute_scale(smem[0]);
-        const qs_i8 q_i = qs_round_rne_clamp_i8(xf * sc.inv);
-        QS_BARRIER_TG();
-
-        smem[lane] = (float)((int)q_i);
-        QS_BARRIER_TG();
-        for (qs_u32 stride = 16u; stride > 0u; stride >>= 1u) {
-            if (lane < stride) {
-                smem[lane] = smem[lane] + smem[lane + stride];
-            }
-            QS_BARRIER_TG();
-        }
-
         const qs_u64 boff = q8_head_base + (qs_u64)c * (qs_u64)QS_BLOCK_BYTES_Q8_1_F32;
-        if (lane == 0u) {
-            QS_GLOBAL_PTR(float) hdr = (QS_GLOBAL_PTR(float))&out_q8[boff];
-            hdr[0] = sc.d;
-            hdr[1] = qs_q8_1_f32_compute_sum(sc.d, smem[0]);
-        }
-        out_q8[boff + 8u + (qs_u64)lane] = (qs_u8)q_i;
-        QS_BARRIER_TG();
+        qs_tg_store_q8_1_f32_block(out_q8, boff, lane, y, smem, true);
     }
 }
 
@@ -255,59 +216,20 @@ QS_KERNEL qs_fusion_hc_comb_norm_q8_f32(
     }
 
     QS_SHARED(float, s_red, 256);
-    s_red[tid] = local_sq;
-    QS_BARRIER_TG();
-    for (qs_u32 stride = 128u; stride > 0u; stride >>= 1u) {
-        if (tid < stride) {
-            s_red[tid] = s_red[tid] + s_red[tid + stride];
-        }
-        QS_BARRIER_TG();
-    }
-
-    const float inv_rms = qs_rsqrt_precise(s_red[0] * (1.0f / 2048.0f) + p.eps);
-    QS_BARRIER_TG();
+    const float sum_sq = qs_tg_reduce_sum_f32(s_red, tid, 256u, local_sq);
+    const float inv_rms = qs_rsqrt_precise(sum_sq * (1.0f / 2048.0f) + p.eps);
     const qs_u64 q8_stream_base = (qs_u64)tgid * 64u * (qs_u64)QS_BLOCK_BYTES_Q8_1_F32;
 
     const qs_u32 sub_id = tid >> 5u;
     const qs_u32 sub_lane = tid & 31u;
-    const qs_u32 sub_base = sub_id * 32u;
 
     for (qs_u32 k = 0u; k < 8u; ++k) {
         const qs_u32 col = k * 256u + tid;
         const float val = (cached[k] * next_norm_w[norm_base + col]) * inv_rms;
         out_xn[stream_base + col] = val;
 
-        const float xf = qs_q8_1_f32_sanitize_lane(val);
-        s_red[tid] = qs_fabs(xf);
-        QS_BARRIER_TG();
-        for (qs_u32 stride = 16u; stride > 0u; stride >>= 1u) {
-            if (sub_lane < stride) {
-                const float o = s_red[sub_base + sub_lane + stride];
-                if (o > s_red[sub_base + sub_lane]) s_red[sub_base + sub_lane] = o;
-            }
-            QS_BARRIER_TG();
-        }
-        const QsQ8_1F32Scale sc = qs_q8_1_f32_compute_scale(s_red[sub_base]);
-        const qs_i8 q_i = qs_round_rne_clamp_i8(xf * sc.inv);
-        QS_BARRIER_TG();
-
-        s_red[tid] = (float)((int)q_i);
-        QS_BARRIER_TG();
-        for (qs_u32 stride = 16u; stride > 0u; stride >>= 1u) {
-            if (sub_lane < stride) {
-                s_red[sub_base + sub_lane] = s_red[sub_base + sub_lane] + s_red[sub_base + sub_lane + stride];
-            }
-            QS_BARRIER_TG();
-        }
-
         const qs_u32 blk = k * 8u + sub_id;
         const qs_u64 boff = q8_stream_base + (qs_u64)blk * (qs_u64)QS_BLOCK_BYTES_Q8_1_F32;
-        if (sub_lane == 0u) {
-            QS_GLOBAL_PTR(float) hdr = (QS_GLOBAL_PTR(float))&out_xn_q8[boff];
-            hdr[0] = sc.d;
-            hdr[1] = qs_q8_1_f32_compute_sum(sc.d, s_red[sub_base]);
-        }
-        out_xn_q8[boff + 8u + (qs_u64)sub_lane] = (qs_u8)q_i;
-        QS_BARRIER_TG();
+        qs_tg_store_q8_1_f32_block(out_xn_q8, boff, sub_lane, val, &s_red[sub_id * 32u], true);
     }
 }
