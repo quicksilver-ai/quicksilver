@@ -112,6 +112,7 @@ const FakeEngineState = struct {
     last_render_has_tools: ?bool = null,
     cancel_count: std.atomic.Value(u32) = .init(0),
     running_cancel_observed: std.atomic.Value(u32) = .init(0),
+    stops_observed: std.atomic.Value(u32) = .init(0),
     finished_count: std.atomic.Value(u32) = .init(0),
 
     mu: std.Io.Mutex = .init,
@@ -680,31 +681,23 @@ const FakeEngineState = struct {
             }
         }
         if (job.mode == .stop_seq and !stopped_early) {
-            // Wait deterministically for the reader to match "END" and call `cancel` (#1413).
-            var cancel_ok = true;
-            {
-                self.mu.lockUncancelable(self.io);
-                defer self.mu.unlock(self.io);
-                const deadline = self.makeDeadline();
-                while (!self.isJobCancelledLocked(job.id)) {
-                    if (!self.waitCondLocked(deadline, "stop_seq: wait for cancel")) {
-                        cancel_ok = false;
-                        break;
-                    }
+            // Generate on until the reader has matched "END" and the sink answers `.stop`. The tokens fit into the ring,
+            // so a full ring cannot be the reason for that answer.
+            reason = .length;
+            for (0..qs.stream_bridge.RING_CAPACITY - seq.len) |_| {
+                if (self.isJobCancelled(job.id)) {
+                    reason = .cancelled;
+                    break;
                 }
+                var ev: qe.Event = .{ .kind = .tokens };
+                ev.setTokens(&.{207});
+                if (job.sink.event(job.sink.ctx, job.id, &ev) == .stop) {
+                    _ = self.stops_observed.fetchAdd(1, .acq_rel);
+                    reason = .stop;
+                    break;
+                }
+                self.io.sleep(std.Io.Duration.fromMilliseconds(5), .awake) catch {};
             }
-            if (!cancel_ok) {
-                const fail_fin: qe.Event = .{
-                    .kind = .finished,
-                    .reason = .failed,
-                    .verdict = qe.Verdict.refuse(.failed, "stop_seq: wait for cancel"),
-                    .prompt_tokens = job.prompt_len,
-                };
-                self.deliverFinished(job, &fail_fin);
-                return;
-            }
-            _ = self.running_cancel_observed.fetchAdd(1, .acq_rel);
-            reason = .cancelled;
         }
         if (emitted >= job.max_tokens and emitted < seq.len) {
             reason = .length;
@@ -1375,10 +1368,10 @@ test "http: SSE streaming with split UTF-8, stop sequence, and stream_options.in
         try std.testing.expect(std.mem.indexOf(u8, r.body, "data: [DONE]\n\n") != null);
     }
 
-    // 2. Stop sequence halts output cleanly before "END", omits "TAIL", and cancels the engine (SSE + non-streaming)
+    // 2. Stop sequence halts output cleanly before "END", omits "TAIL", and stops the engine (SSE + non-streaming)
     try fake.setMode(.stop_seq);
     {
-        const cancel_before = fake.running_cancel_observed.load(.acquire);
+        const stops_before = fake.stops_observed.load(.acquire);
         const req_json =
             \\{"model":"utf8-model","prompt":"go","stream":true,"stop":["END"]}
         ;
@@ -1390,10 +1383,10 @@ test "http: SSE streaming with split UTF-8, stop sequence, and stream_options.in
         try std.testing.expect(std.mem.indexOf(u8, r.body, "TAIL") == null);
         try std.testing.expect(std.mem.indexOf(u8, r.body, "\"finish_reason\":\"stop\"") != null);
         try std.testing.expect(std.mem.indexOf(u8, r.body, "data: [DONE]\n\n") != null);
-        try std.testing.expect(fake.running_cancel_observed.load(.acquire) > cancel_before);
+        try std.testing.expect(fake.stops_observed.load(.acquire) > stops_before);
     }
     {
-        const cancel_before = fake.running_cancel_observed.load(.acquire);
+        const stops_before = fake.stops_observed.load(.acquire);
         const req_json =
             \\{"model":"utf8-model","prompt":"go","stream":false,"stop":["END"]}
         ;
@@ -1404,7 +1397,7 @@ test "http: SSE streaming with split UTF-8, stop sequence, and stream_options.in
         try std.testing.expect(std.mem.indexOf(u8, r.body, "END") == null);
         try std.testing.expect(std.mem.indexOf(u8, r.body, "TAIL") == null);
         try std.testing.expect(std.mem.indexOf(u8, r.body, "\"finish_reason\":\"stop\"") != null);
-        try std.testing.expect(fake.running_cancel_observed.load(.acquire) > cancel_before);
+        try std.testing.expect(fake.stops_observed.load(.acquire) > stops_before);
     }
     try fake.expectNoWaitTimeout();
 }
@@ -2237,10 +2230,10 @@ test "http: /v1/chat/completions host-owned ChatTemplate (sampling, SSE, non-str
         try std.testing.expect(std.mem.indexOf(u8, r.body, "data: [DONE]\n\n") != null);
     }
 
-    // 2c. Stop sequence halts BOTH SSE AND non-streaming chat cleanly, omits tail, and cancels engine
+    // 2c. Stop sequence halts BOTH SSE AND non-streaming chat cleanly, omits tail, and stops the engine
     try fake.setMode(.stop_seq);
     {
-        const cancel_before_sse = fake.running_cancel_observed.load(.acquire);
+        const stops_before_sse = fake.stops_observed.load(.acquire);
         const req_sse =
             \\{"model":"chat-model","messages":[{"role":"user","content":"go"}],"stream":true,"stop":["END"]}
         ;
@@ -2251,9 +2244,9 @@ test "http: /v1/chat/completions host-owned ChatTemplate (sampling, SSE, non-str
         try std.testing.expect(std.mem.indexOf(u8, r_sse.body, "END") == null);
         try std.testing.expect(std.mem.indexOf(u8, r_sse.body, "TAIL") == null);
         try std.testing.expect(std.mem.indexOf(u8, r_sse.body, "\"finish_reason\":\"stop\"") != null);
-        try std.testing.expect(fake.running_cancel_observed.load(.acquire) > cancel_before_sse);
+        try std.testing.expect(fake.stops_observed.load(.acquire) > stops_before_sse);
 
-        const cancel_before_ns = fake.running_cancel_observed.load(.acquire);
+        const stops_before_ns = fake.stops_observed.load(.acquire);
         const req_ns =
             \\{"model":"chat-model","messages":[{"role":"user","content":"go"}],"stream":false,"stop":["END"]}
         ;
@@ -2264,7 +2257,7 @@ test "http: /v1/chat/completions host-owned ChatTemplate (sampling, SSE, non-str
         try std.testing.expect(std.mem.indexOf(u8, r_ns.body, "END") == null);
         try std.testing.expect(std.mem.indexOf(u8, r_ns.body, "TAIL") == null);
         try std.testing.expect(std.mem.indexOf(u8, r_ns.body, "\"finish_reason\":\"stop\"") != null);
-        try std.testing.expect(fake.running_cancel_observed.load(.acquire) > cancel_before_ns);
+        try std.testing.expect(fake.stops_observed.load(.acquire) > stops_before_ns);
     }
 
     // 2d. Ring overflow fails closed: non-streaming -> 500 stream_overflow, SSE -> finish_reason:"error"
@@ -2335,7 +2328,7 @@ test "http: /v1/chat/completions host-owned ChatTemplate (sampling, SSE, non-str
     try fake.expectNoWaitTimeout();
 }
 
-test "stop: collectNonStreaming and drainStream cancel and drain engine before ActiveGeneration.deinit" {
+test "stop: collectNonStreaming and drainStream stop and drain engine before ActiveGeneration.deinit" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
 
@@ -2357,12 +2350,12 @@ test "stop: collectNonStreaming and drainStream cancel and drain engine before A
     const prompt = [_]u32{ 10, 20 };
     const stops = [_][]const u8{"END"};
 
-    // 1. collectNonStreaming must cancel and drain while `gen` is still alive (before `gen.deinit()`).
+    // 1. collectNonStreaming must stop and drain while `gen` is still alive (before `gen.deinit()`).
     {
         var arena_state = std.heap.ArenaAllocator.init(gpa);
         defer arena_state.deinit();
 
-        const before_cancel = fake.running_cancel_observed.load(.acquire);
+        const before_stop = fake.stops_observed.load(.acquire);
         const before_fin = fake.finished_count.load(.acquire);
 
         var gen = switch (qs.openai.ActiveGeneration.start(io, gpa, &host, null, &prompt, 32, .{ .stops = &stops }, 0, .{})) {
@@ -2377,12 +2370,12 @@ test "stop: collectNonStreaming and drainStream cancel and drain engine before A
         };
         try std.testing.expectEqualStrings("Hello, ", collected.text);
         try std.testing.expectEqualStrings("stop", collected.finish_reason);
-        // Assert cancel+drain already completed BEFORE `gen.deinit()` runs.
-        try std.testing.expect(fake.running_cancel_observed.load(.acquire) > before_cancel);
+        // Assert stop+drain already completed BEFORE `gen.deinit()` runs.
+        try std.testing.expect(fake.stops_observed.load(.acquire) > before_stop);
         try std.testing.expect(fake.finished_count.load(.acquire) > before_fin);
     }
 
-    // 2. drainStream must cancel and drain while `gen` is still alive (before `gen.deinit()`).
+    // 2. drainStream must stop and drain while `gen` is still alive (before `gen.deinit()`).
     {
         var arena_state = std.heap.ArenaAllocator.init(gpa);
         defer arena_state.deinit();
@@ -2395,7 +2388,7 @@ test "stop: collectNonStreaming and drainStream cancel and drain engine before A
             }
         };
 
-        const before_cancel = fake.running_cancel_observed.load(.acquire);
+        const before_stop = fake.stops_observed.load(.acquire);
         const before_fin = fake.finished_count.load(.acquire);
 
         var gen = switch (qs.openai.ActiveGeneration.start(io, gpa, &host, null, &prompt, 32, .{ .stops = &stops }, 0, .{})) {
@@ -2414,8 +2407,8 @@ test "stop: collectNonStreaming and drainStream cancel and drain engine before A
         };
         try std.testing.expectEqualStrings("Hello, ", emitted.items);
         try std.testing.expectEqualStrings("stop", summary.finish_reason);
-        // Assert cancel+drain already completed BEFORE `gen.deinit()` runs.
-        try std.testing.expect(fake.running_cancel_observed.load(.acquire) > before_cancel);
+        // Assert stop+drain already completed BEFORE `gen.deinit()` runs.
+        try std.testing.expect(fake.stops_observed.load(.acquire) > before_stop);
         try std.testing.expect(fake.finished_count.load(.acquire) > before_fin);
     }
     try fake.expectNoWaitTimeout();
@@ -3713,7 +3706,7 @@ test "diag: HTTP request lines for stop, failed, overflow, disconnected, pre-sub
         try std.testing.expectEqual(@as(usize, 0), snap.len);
     }
 
-    // 2. Stop-sequence cancel writes one line with finish=stop.
+    // 2. A matched stop sequence writes one line with finish=stop.
     try fake.setMode(.stop_seq);
     {
         var r = try sendRawHttp(gpa, io, port, "POST", "/v1/completions", "{\"model\":\"diag-model\",\"prompt\":\"hi\",\"stop\":[\"END\"]}", null);
@@ -6752,39 +6745,97 @@ const CancelGateModel = struct {
         vt.decode_step = decodeStep;
         return vt;
     }
+
+    const table: qe.Engine = blk: {
+        var t = qe.builtin_engine;
+        t.cancel = cancel;
+        break :blk t;
+    };
+
+    fn openHost(gpa: Allocator) !qs.EngineHost {
+        if (!registered.swap(true, .acq_rel)) {
+            const vt = vtable();
+            try std.testing.expectEqual(qe.QS_ENGINE_OK, qe.qs_engine_register_model(&vt));
+        }
+        return qs.EngineHost.open(gpa, &table, .{ .model_dir = "cancel-gate://model", .served_model_name = "gate-model" }, 1700000000, null);
+    }
+
+    fn startRequest(host: *qs.EngineHost) !qs.openai.ActiveGeneration {
+        return switch (qs.openai.ActiveGeneration.start(std.testing.io, std.testing.allocator, host, null, &.{ 2, 5, 3 }, 40, .{ .defaults = .{ .temperature = 0 } }, 0, .{ .sink = &g_quiet_sink })) {
+            .ok => |g| g,
+            .err => error.TestUnexpectedResult,
+        };
+    }
+
+    fn encode(_: ?*anyopaque, a: Allocator, text: []const u8, _: qs.EncodeOptions) qs.TokenizerError![]u32 {
+        const out = try a.alloc(u32, text.len);
+        @memset(out, 2);
+        return out;
+    }
+
+    fn tokenBytes(_: ?*anyopaque, _: u32) ?[]const u8 {
+        return "b";
+    }
+
+    fn tokenizer() qs.Tokenizer {
+        return qs.Tokenizer.initMock(.{ .encode_fn = encode, .token_bytes_fn = tokenBytes });
+    }
+
+    /// Lets the engine decode on once the reader has ended the request, by a stop or by a cancel.
+    fn openAfterEnd(bridge: *qs.stream_bridge.RequestBridge) void {
+        while (!bridge.stop_requested.load(.acquire)) {
+            if (!armed.load(.acquire)) return;
+            pause();
+        }
+        steps_allowed.store(std.math.maxInt(u32), .release);
+    }
 };
+
+test "stop: a matched stop sequence is a normal end, so the engine keeps the prefix of the request" {
+    const gpa = std.testing.allocator;
+    var host = try CancelGateModel.openHost(gpa);
+    defer host.close();
+    var tok = CancelGateModel.tokenizer();
+    defer tok.deinit();
+    const NullEmitter = struct {
+        pub fn emitDelta(_: @This(), _: []const u8, _: []const u8, _: ?qs.stream_bridge.LogprobSnapshot, _: usize) !void {}
+    };
+
+    for ([_]bool{ false, true }) |stream| {
+        var arena_state = std.heap.ArenaAllocator.init(gpa);
+        defer arena_state.deinit();
+        CancelGateModel.arm();
+        var gen = try CancelGateModel.startRequest(&host);
+        defer gen.deinit();
+        const opener = try std.Thread.spawn(.{}, CancelGateModel.openAfterEnd, .{gen.bridge});
+        if (stream) {
+            const out = qs.openai.drainStream(arena_state.allocator(), &gen, &tok, &.{"b"}, 0, null, null, NullEmitter{});
+            opener.join();
+            try std.testing.expectEqualStrings("stop", out.ok.summary.finish_reason);
+            try std.testing.expectEqual(qe.Reason.stop, out.ok.terminal.reason);
+        } else {
+            const out = qs.openai.collectNonStreaming(arena_state.allocator(), &gen, &tok, &.{"b"}, "", null);
+            opener.join();
+            try std.testing.expectEqualStrings("stop", out.ok.finish_reason);
+            try std.testing.expectEqual(qe.Reason.stop, gen.final_terminal.?.reason);
+        }
+        // The prompt and the first token. The second token was sampled but not decoded.
+        try std.testing.expectEqual(@as(u32, 4), CancelGateModel.keep_len.load(.acquire));
+    }
+}
 
 test "http: a cancel reaches the engine as a cancel, so it does not keep the prefix of the request" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
-    if (!CancelGateModel.registered.swap(true, .acq_rel)) {
-        const vt = CancelGateModel.vtable();
-        try std.testing.expectEqual(qe.QS_ENGINE_OK, qe.qs_engine_register_model(&vt));
-    }
-    var table = qe.builtin_engine;
-    table.cancel = CancelGateModel.cancel;
-    var host = try qs.EngineHost.open(gpa, &table, .{ .model_dir = "cancel-gate://model", .served_model_name = "gate-model" }, 1700000000, null);
+    var host = try CancelGateModel.openHost(gpa);
     defer host.close();
-    const Tok = struct {
-        fn enc(_: ?*anyopaque, a: Allocator, text: []const u8, _: qs.EncodeOptions) qs.TokenizerError![]u32 {
-            const out = try a.alloc(u32, text.len);
-            @memset(out, 2);
-            return out;
-        }
-        fn bytes(_: ?*anyopaque, _: u32) ?[]const u8 {
-            return "b";
-        }
-    };
-    var tok = qs.Tokenizer.initMock(.{ .encode_fn = Tok.enc, .token_bytes_fn = Tok.bytes });
+    var tok = CancelGateModel.tokenizer();
     defer tok.deinit();
 
     // 1. The server cancels after the first token.
     {
         CancelGateModel.arm();
-        var gen = switch (qs.openai.ActiveGeneration.start(io, gpa, &host, null, &.{ 2, 5, 3 }, 40, .{ .defaults = .{ .temperature = 0 } }, 0, .{ .sink = &g_quiet_sink })) {
-            .ok => |g| g,
-            .err => return error.TestUnexpectedResult,
-        };
+        var gen = try CancelGateModel.startRequest(&host);
         defer gen.deinit();
         try std.testing.expect(gen.bridge.next() == .token);
         const term = gen.cancelAndDrain();
