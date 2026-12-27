@@ -9,7 +9,7 @@ Use it to compare formats, to estimate the size of a converted model, or to writ
 Read the limits first if you want a file that another program loads:
 
 - A GGUF file from `qquant` contains the weights but no tokenizer and no model settings.
-- In a Safetensors file from `qquant`, a quantized matrix is stored as raw bytes. Only a program that knows the format can read it. With `--plan`, the file names the plan, but not the format of each matrix.
+- In a Safetensors file from `qquant`, a quantized matrix is stored as raw bytes. Only a program that knows the format can read it. With `--plan`, the file names the plan, but not the format of each matrix. A tensor with more than two dimensions, such as stacked experts, is quantized row by row and keeps its other dimensions.
 
 ## Install with qpk
 
@@ -83,7 +83,7 @@ qquant convert (GGUF gguf_q4_k): 1 quantized, 0 copied, 262144 -> 36864 bytes, a
 | `qquant convert <in> <out>` | Converts a Safetensors file. See the options below. |
 | `qquant eval-kld [--method yaqa\|llamacpp] --ctx <N> --ids <ids.u32> [--text <file>] <ref.dump> <arm.dump>` | Scores two `MSLGT001` prompt-logits dumps against window token IDs (`yaqa` default, or `llamacpp` uint16 16-nat floor) and prints the standard KLD/PPL statistics block to stdout. |
 
-Options of `convert`:
+Options of `convert`. Use `--format` or `--plan`, not both:
 
 | Output | `--format` | `--plan` | Without an option |
 | --- | --- | --- | --- |

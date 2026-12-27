@@ -258,6 +258,14 @@ pub fn isGgufOutputPath(out_path: []const u8) bool {
     return std.mem.endsWith(u8, out_path, ".gguf");
 }
 
+/// The model name for `general.name`: the name of the input file without its folder and without `.safetensors`.
+/// A folder in it would publish a local path, and the output would depend on how the path was typed (#1879).
+pub fn modelNameFromPath(in_path: []const u8) []const u8 {
+    const base = in_path[if (std.mem.lastIndexOfAny(u8, in_path, "/\\")) |i| i + 1 else 0..];
+    const ext = ".safetensors";
+    return if (base.len > ext.len and std.mem.endsWith(u8, base, ext)) base[0 .. base.len - ext.len] else base;
+}
+
 /// Validate `qquant convert` target path and plan options.
 /// GGUF conversion emits a single uniform format and does not apply per-tensor plans,
 /// so passing `--plan` with a `.gguf` output path fails closed instead of silently
@@ -544,8 +552,9 @@ pub fn convertSafetensorsToGgufBytes(
 }
 
 /// Convert a mapped `SafetensorsFile` into a quantized Safetensors v1 binary buffer under `plan`
-/// (or a single uniform `override_fmt`). Quantized 2D tensors are emitted as `U8` packed blocks
-/// (`[rows, row_bytes]`) with format metadata recorded in `"__metadata__"`.
+/// (or a single uniform `override_fmt`). A tensor with two or more dimensions is quantized row by row, so stacked
+/// experts are too. It is emitted as `U8` packed blocks: its shape with `row_bytes` as the last dimension.
+/// Format metadata is recorded in `"__metadata__"`. The sizes are those of `buildQuantPlan` (#1879).
 pub fn convertSafetensorsBytes(
     allocator: Allocator,
     st: *const quickweights.SafetensorsFile,
@@ -582,24 +591,24 @@ pub fn convertSafetensorsBytes(
         }
 
         const is_float = (dt == .bfloat16 or dt == .float16 or dt == .float32);
+        const cols: usize = if (m.ndim > 0) shape_u[m.ndim - 1] else 0;
         const chosen_fmt: qf.QuantFormat = if (override_fmt) |f|
             f
         else if (plan) |p|
-            plans.resolveTensorFormat(p, m.name, m.ndim, if (m.ndim > 0) shape_u[m.ndim - 1] else 0).format
+            plans.resolveTensorFormat(p, m.name, m.ndim, cols).format
         else
             .bf16;
 
         const target_float_dt: ?qs.DType = if (is_float) targetFloatDType(chosen_fmt) else null;
 
-        const do_quant = is_float and m.ndim == 2 and shape_u[0] > 0 and shape_u[1] > 0 and
+        const do_quant = is_float and m.ndim >= 2 and elems > 0 and
             target_float_dt == null and
-            (shape_u[1] % chosen_fmt.blockSize()) == 0;
+            (cols % chosen_fmt.blockSize()) == 0;
 
         if (do_quant) {
             const f32_vals = try decodeFloatTensorToF32(allocator, dt, raw, elems);
             defer allocator.free(f32_vals);
-            const rows = shape_u[0];
-            const cols = shape_u[1];
+            const rows = elems / cols;
             const row_bytes = try qf.serializedBytes(chosen_fmt, cols);
             const packed_len = std.math.mul(usize, rows, row_bytes) catch return error.InvalidShape;
             const packed_buf = try allocator.alloc(u8, packed_len);
@@ -619,9 +628,9 @@ pub fn convertSafetensorsBytes(
                     }
                 }
             }
-            const q_shape = [_]usize{ rows, row_bytes };
+            shape_u[m.ndim - 1] = row_bytes;
             try owned_bufs.ensureUnusedCapacity(allocator, 1);
-            try sw.addTensor(m.name, "U8", &q_shape, packed_buf);
+            try sw.addTensor(m.name, "U8", shape_u[0..m.ndim], packed_buf);
             owned_bufs.appendAssumeCapacity(packed_buf);
             rep.tensors_converted += 1;
             rep.dst_bytes +|= packed_buf.len;

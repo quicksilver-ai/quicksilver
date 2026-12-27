@@ -98,7 +98,11 @@ pub fn main(init: std.process.Init) !void {
         const path = args[2];
         const gib: f64 = 1024.0 * 1024.0 * 1024.0;
         if (std.mem.endsWith(u8, path, ".gguf")) {
-            var gf = qq.GgufFile.openMetadata(gpa, path, .{}) catch |err| {
+            // Only an unknown tensor type may skip the tensor table. A file that is cut off stays an error (#1879).
+            var gf = (qq.GgufFile.open(gpa, path) catch |err| switch (err) {
+                error.InvalidTensorType => qq.GgufFile.openMetadata(gpa, path, .{}),
+                else => err,
+            }) catch |err| {
                 std.debug.print("qquant inspect: failed to open '{s}': {s}\n", .{ path, @errorName(err) });
                 std.process.exit(1);
             };
@@ -217,6 +221,10 @@ pub fn main(init: std.process.Init) !void {
                 std.process.exit(1);
             }
         }
+        if (fmt_opt != null and plan_opt != null) {
+            std.debug.print("qquant convert: --format and --plan cannot be combined (a plan chooses the format of each tensor)\n", .{});
+            std.process.exit(1);
+        }
         qq.converter.validateConvertOptions(out_path, plan_opt) catch {
             std.debug.print("qquant convert: --plan is not supported for .gguf output (use --format <gguf_fmt> or write .safetensors)\n", .{});
             std.process.exit(1);
@@ -235,7 +243,7 @@ pub fn main(init: std.process.Init) !void {
 
         if (qq.converter.isGgufOutputPath(out_path)) {
             const target_fmt = fmt_opt orelse .gguf_q4_k;
-            const res = try qq.converter.convertSafetensorsToGgufBytes(gpa, &st, target_fmt, in_path);
+            const res = try qq.converter.convertSafetensorsToGgufBytes(gpa, &st, target_fmt, qq.converter.modelNameFromPath(in_path));
             defer gpa.free(res.bytes);
             writeConvertOutput(gpa, out_path, res.bytes);
             std.debug.print("qquant convert (GGUF {s}): {d} quantized, {d} copied, {d} -> {d} bytes, avg SNR={d:.2} dB\n", .{

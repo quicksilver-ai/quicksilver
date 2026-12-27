@@ -634,6 +634,57 @@ test "quickquant.converter: InspectSummary.estimateBytes delegates to plans.esti
     }
 }
 
+test "quickquant.converter (#1879): convert writes the sizes that the plan names, for one to four dimensions" {
+    const a = std.testing.allocator;
+    var vals: [4 * 256]f32 = undefined;
+    for (&vals, 0..) |*v, i| v.* = @sin(@as(f32, @floatFromInt(i)) * 0.11) * 1.5;
+    const expert = "model.layers.0.mlp.experts.gate_up_proj.weight";
+    const cases = [_]struct { name: []const u8, shape: []const usize, out_shape: []const i32 }{
+        .{ .name = "model.layers.0.bias", .shape = &.{1024}, .out_shape = &.{1024} },
+        .{ .name = expert, .shape = &.{ 4, 256 }, .out_shape = &.{ 4, 144 } },
+        .{ .name = expert, .shape = &.{ 2, 2, 256 }, .out_shape = &.{ 2, 2, 144 } },
+        .{ .name = expert, .shape = &.{ 2, 1, 2, 256 }, .out_shape = &.{ 2, 1, 2, 144 } },
+        // Rows that are too short for the format keep their dimensions.
+        .{ .name = expert, .shape = &.{ 2, 4, 128 }, .out_shape = &.{ 2, 4, 128 } },
+    };
+    const plan = qq.builtinPlan("hint4l-rp").?;
+    var flat: ?[]u8 = null;
+    defer if (flat) |f| a.free(f);
+    for (cases) |c| {
+        errdefer std.debug.print("{s} {any}\n", .{ c.name, c.shape });
+        var sw = qq.SafetensorsWriter.init(a);
+        defer sw.deinit();
+        try sw.addTensor(c.name, "F32", c.shape, std.mem.sliceAsBytes(&vals));
+        const st_bytes = try sw.toBytes(a);
+        defer a.free(st_bytes);
+        const aligned = try a.alignedAlloc(u8, .fromByteUnits(std.heap.page_size_min), st_bytes.len);
+        defer a.free(aligned);
+        @memcpy(aligned, st_bytes);
+        var sf = try quickweights.SafetensorsFile.parseBuffer(a, aligned, false);
+        defer sf.deinit();
+
+        const entries = try qq.converter.buildQuantPlan(a, &sf, plan);
+        defer a.free(entries);
+        const res = try qq.converter.convertSafetensorsBytes(a, &sf, plan, null);
+        defer a.free(res.bytes);
+        const out_page = try a.alignedAlloc(u8, .fromByteUnits(std.heap.page_size_min), res.bytes.len);
+        defer a.free(out_page);
+        @memcpy(out_page, res.bytes);
+        var out_sf = try quickweights.SafetensorsFile.parseBuffer(a, out_page, false);
+        defer out_sf.deinit();
+
+        const got = out_sf.getBytes(c.name).?;
+        try std.testing.expectEqual(@as(usize, @intCast(entries[0].dst_bytes)), got.len);
+        const m = out_sf.getMeta(c.name).?;
+        try std.testing.expectEqual(c.out_shape.len, @as(usize, m.ndim));
+        for (c.out_shape, 0..) |d, i| try std.testing.expectEqual(@as(i64, d), @as(i64, @intCast(m.shape[i])));
+        // The same rows give the same bytes, however they are stacked.
+        if (entries[0].format == .hint4l_g16_h256) {
+            if (flat) |f| try std.testing.expectEqualSlices(u8, f, got) else flat = try a.dupe(u8, got);
+        }
+    }
+}
+
 test "quickquant.converter (#400): fp16/bf16 format override and plan decisions convert F32 tensors and match buildQuantPlan" {
     const a = std.testing.allocator;
 
