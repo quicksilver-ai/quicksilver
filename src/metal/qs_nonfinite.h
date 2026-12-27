@@ -25,6 +25,8 @@
 //   - Metal simdgroup NaN-propagating reductions (`qs_simd_max_nan_f32`,
 //     `qs_simd_min_nan_f32`) returning canonical `0x7FC00000u` qNaN (matching MLX
 //     reduce max/min).
+//   - Scale of a symmetric int8 block: max of |x| and floor on the bits (`qs_absmax_bits_f32`,
+//     `qs_simd_absmax_f32` on Metal, `qs_floor_scale_f32`).
 //   - DET_I32=2 poison flag (`QS_DET2_POISON_BIT` / `qs_det2_mark_poison`).
 //
 // Strictly C++14 (and C11 on host) compatible; zero RTTI, exceptions, or stack allocas.
@@ -265,6 +267,42 @@ QS_NF_FUNC float qs_floor_nonfinite_f32(float x, float lo) {
 #endif
 }
 
+// ── Max of |x| and the floor of a symmetric int8 scale, on the bits ──
+//
+// For non-negative floats the order of the bits as uint is the order of the values, and every NaN sorts above
+// +Inf, which sorts above every finite value. So one integer max keeps a NaN or an Inf without a test of its own,
+// where `max(float, float)` and `simd_max(float)` drop a NaN. Fast math cannot change it.
+//
+//     uint m = qs_absmax_bits_f32(0u, v0);         // one call per value
+//     m = qs_absmax_bits_f32(m, v1);
+//     const float a = qs_simd_absmax_f32(m);       // Metal: over the simdgroup
+//     const float s = qs_floor_scale_f32(a / 127.0f, 1e-20f);
+
+// Max of `acc` (bits of a max of |x|, start with 0u) and the bits of |x|.
+QS_NF_FUNC qs_nf_u32 qs_absmax_bits_f32(qs_nf_u32 acc, float x) {
+    const qs_nf_u32 u = qs_nf_f32_to_bits(x) & QS_NF_ABS_MASK_F32;
+#if defined(__METAL_VERSION__)
+    return metal::max(acc, u);
+#else
+    return (acc > u) ? acc : u;
+#endif
+}
+
+// `max(q, lo)` for a scale `q` that is +0, positive or NaN, and a floor `lo` that is a positive normal number.
+//   - A NaN or +Inf in `q` passes through.
+//   - Finite `q`: the bits of the float max. A subnormal `q` is below every allowed `lo`, so it does not matter
+//     whether the hardware flushes subnormals.
+//   - `lo` must not be 0 or subnormal: then a subnormal `q` would pass here where a flushing float max returns `lo`.
+QS_NF_FUNC float qs_floor_scale_f32(float q, float lo) {
+    const qs_nf_u32 uq = qs_nf_f32_to_bits(q);
+    const qs_nf_u32 ulo = qs_nf_f32_to_bits(lo);
+#if defined(__METAL_VERSION__)
+    return qs_nf_bits_to_f32(metal::max(uq, ulo));
+#else
+    return qs_nf_bits_to_f32((uq > ulo) ? uq : ulo);
+#endif
+}
+
 // Safe division for masked-empty attention/softmax rows where `denom` may be exact +/-0.0f:
 //   - All NaN, +/-Inf, and +/-0.0f denominator cases are resolved purely on raw IEEE-754
 //     `uint32_t` bits BEFORE `num / denom`, so `-ffast-math` (`nnan`/`ninf`/`arcp`) can never
@@ -316,6 +354,11 @@ QS_NF_FUNC float qs_simd_min_nan_f32(float v) {
     const bool any_nan = metal::simd_any(qs_isnan_f32(v));
     const qs_nf_u32 umin = qs_nf_f32_to_bits(metal::simd_min(v));
     return qs_nf_bits_to_f32(any_nan ? QS_NF_QNAN_BITS_F32 : umin);
+}
+
+// Max over the simdgroup of the bits that `qs_absmax_bits_f32` gives, as a float. NaN in any lane gives NaN.
+QS_NF_FUNC float qs_simd_absmax_f32(qs_nf_u32 lane_bits) {
+    return qs_nf_bits_to_f32(metal::simd_max(lane_bits));
 }
 
 // Atomically OR `QS_DET2_POISON_BIT` into `y_ovf[0]` (device `atomic_uint*` or `uint*`).

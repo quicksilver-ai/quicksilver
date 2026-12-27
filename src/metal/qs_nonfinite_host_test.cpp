@@ -215,6 +215,32 @@ int main() {
     CHECK_BITS(qs_floor_nonfinite_f32(neg_zero, pos_zero), 0x00000000u);
     CHECK_BITS(qs_floor_nonfinite_f32(pos_sub, pos_zero), 0x00000000u);
 
+    // 6c. qs_absmax_bits_f32: |x| on the bits; NaN > Inf > finite, in any order of the calls
+    CHECK_U32(qs_absmax_bits_f32(0u, neg_zero), 0x00000000u);
+    CHECK_U32(qs_absmax_bits_f32(0u, neg_two), 0x40000000u);
+    CHECK_U32(qs_absmax_bits_f32(qs_absmax_bits_f32(0u, neg_two), pos_one), 0x40000000u);
+    CHECK_U32(qs_absmax_bits_f32(qs_absmax_bits_f32(0u, pos_one), neg_two), 0x40000000u);
+    CHECK_U32(qs_absmax_bits_f32(qs_absmax_bits_f32(0u, pos_max), neg_inf), 0x7F800000u);
+    CHECK_U32(qs_absmax_bits_f32(qs_absmax_bits_f32(0u, neg_inf), pos_max), 0x7F800000u);
+    for (size_t i = 0; i < sizeof(nans) / sizeof(nans[0]); ++i) {
+        const uint32_t nan_abs = f2u(nans[i]) & 0x7FFFFFFFu;
+        CHECK_U32(qs_absmax_bits_f32(qs_absmax_bits_f32(0u, nans[i]), pos_inf), nan_abs);
+        CHECK_U32(qs_absmax_bits_f32(qs_absmax_bits_f32(0u, neg_inf), nans[i]), nan_abs);
+        CHECK_U32(qs_absmax_bits_f32(qs_absmax_bits_f32(0u, pos_one), nans[i]), nan_abs);
+    }
+
+    // 6d. qs_floor_scale_f32: the float max for a finite scale and a positive normal floor; NaN and +Inf pass
+    const float floors[] = { pos_norm, eps_lo, pos_one, pos_max };
+    const float scales[] = { pos_zero, pos_sub, hide(u2f(0x007FFFFFu)), pos_norm, eps_lo, pos_one, pos_two, pos_max };
+    for (size_t i = 0; i < sizeof(floors) / sizeof(floors[0]); ++i) {
+        for (size_t j = 0; j < sizeof(scales) / sizeof(scales[0]); ++j) {
+            CHECK_BITS(qs_floor_scale_f32(scales[j], floors[i]), f2u(qs_fmax_mlx_ge(floors[i], scales[j])));
+        }
+        CHECK_BITS(qs_floor_scale_f32(pos_inf, floors[i]), 0x7F800000u);
+        CHECK_BITS(qs_floor_scale_f32(pos_qnan, floors[i]), 0x7FC00000u);
+        CHECK_BITS(qs_floor_scale_f32(pay_nan, floors[i]), 0x7FC12345u);
+    }
+
     // 7. qs_safe_div_or_zero_f32
     //    - Finite num / +/-0.0f -> +0.0f (valid fully masked attention row).
     CHECK_BITS(qs_safe_div_or_zero_f32(pos_two, pos_zero), 0x00000000u);

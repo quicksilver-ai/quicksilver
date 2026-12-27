@@ -321,6 +321,127 @@ test "gpu: qs_relu_nan_f32 and qs_floor_nonfinite_f32 bit-exact across all Metal
     try case.finish();
 }
 
+test "gpu: the int8 scale helpers keep NaN and Inf and give the float max's bits on finite blocks, in all Metal math modes" {
+    const kg_common = @import("quickgroup_common");
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+
+    // One simdgroup per block of 32 lanes x 2 values. `out_float` is the old float form. Each block has its own
+    // floor. A NaN scale is written as the canonical NaN.
+    const probe_body =
+        \\QS_KERNEL qs_gpu_int8_scale_probe(
+        \\    QS_BUF_IN(uint, in_bits, 0),
+        \\    QS_BUF_IN(uint, floor_bits, 1),
+        \\    QS_BUF_OUT(uint, out_new, 2),
+        \\    QS_BUF_OUT(uint, out_float, 3)
+        \\    QS_METAL_ATTRS
+        \\) {
+        \\    const uint blk = QS_BLOCK_IDX_X();
+        \\    const uint lane = QS_HW_LANE_ID();
+        \\    const float v0 = qs_bits_to_f32(in_bits[blk * 64u + lane * 2u]);
+        \\    const float v1 = qs_bits_to_f32(in_bits[blk * 64u + lane * 2u + 1u]);
+        \\    const float lo = qs_bits_to_f32(floor_bits[blk]);
+        \\    const float a = qs_simd_absmax_f32(qs_absmax_bits_f32(qs_absmax_bits_f32(0u, v0), v1));
+        \\    const float s = qs_floor_scale_f32(metal::precise::divide(a, 127.0f), lo);
+        \\    const float fa = metal::simd_max(metal::max(metal::abs(v0), metal::abs(v1)));
+        \\    const float fs = metal::max(metal::precise::divide(fa, 127.0f), lo);
+        \\    if (lane == 0u) {
+        \\        out_new[blk] = qs_isnan_f32(s) ? 0x7FC00000u : qs_f32_to_bits(s);
+        \\        out_float[blk] = qs_f32_to_bits(fs);
+        \\    }
+        \\}
+        \\
+    ;
+    const src = try kg_common.assemblePortableUnits(std.testing.allocator, &.{
+        .{ .name = "qs_kernel.h", .source = kg_common.QS_KERNEL_HEADER },
+        .{ .name = "int8_scale_probe.qk.hpp", .source = probe_body },
+    });
+    defer std.testing.allocator.free(src);
+
+    const VALUES = 64;
+    const SPECIALS = [_]u32{ 0x7FC00000, 0xFFC00000, 0x7F800001, 0x7FC12345, 0x7F800000, 0xFF800000 };
+    const FLOORS = [_]f32{ 1e-20, 1e-12, 1.0, @bitCast(@as(u32, 0x00800000)) };
+    // Magnitudes of the finite blocks: 0, subnormal, the smallest normal, below and above each floor, FLT_MAX.
+    const MAGS = [_]f32{ 0.0, @bitCast(@as(u32, 0x00000001)), @bitCast(@as(u32, 0x007FFFFF)), @bitCast(@as(u32, 0x00800000)), 1e-36, 1e-19, 1e-11, 1.0, 126.9, 1e4, std.math.floatMax(f32) };
+    const N_FINITE = FLOORS.len * MAGS.len;
+    // One special value among finite ones at the first, a middle and the last place, and a block full of it.
+    const N_SPECIAL = SPECIALS.len * 4;
+    const BLOCKS = N_FINITE + N_SPECIAL;
+
+    var in_bits: [BLOCKS * VALUES]u32 = undefined;
+    var floor_bits: [BLOCKS]u32 = undefined;
+    var rng: test_operands.Rng = .init(0x1108_0001);
+    for (0..BLOCKS) |b| {
+        const row = in_bits[b * VALUES ..][0..VALUES];
+        const finite = b < N_FINITE;
+        const mag: f32 = if (finite) MAGS[b % MAGS.len] else 3.0;
+        floor_bits[b] = @bitCast(FLOORS[if (finite) b / MAGS.len else b % FLOORS.len]);
+        for (row) |*v| v.* = @bitCast(mag * rng.nextUnitF32());
+        row[@intCast(rng.nextU64() % VALUES)] = @bitCast(-mag);
+        if (finite) continue;
+        const s = b - N_FINITE;
+        const special = SPECIALS[s / 4];
+        switch (s % 4) {
+            0 => row[0] = special,
+            1 => row[37] = special,
+            2 => row[VALUES - 1] = special,
+            else => @memset(row, special),
+        }
+    }
+
+    // The expected scales, computed here: max(max|x| / 127, floor). A subnormal quotient is below every floor.
+    var want: [BLOCKS]u32 = undefined;
+    for (&want, 0..) |*w, b| {
+        if (b >= N_FINITE) {
+            const is_nan = SPECIALS[(b - N_FINITE) / 4] & 0x7FFFFFFF > 0x7F800000;
+            w.* = if (is_nan) 0x7FC00000 else 0x7F800000;
+            continue;
+        }
+        var a: f32 = 0;
+        for (in_bits[b * VALUES ..][0..VALUES]) |v| a = @max(a, @abs(@as(f32, @bitCast(v))));
+        w.* = @bitCast(@max(a / 127.0, @as(f32, @bitCast(floor_bits[b]))));
+    }
+
+    var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x1108_0002 });
+    defer case.deinit();
+    const in_op = try case.input("in_bits", .uint32, &.{in_bits.len}, .{ .layout = .packed_no_contract, .set = .{ .literal_u32 = &in_bits } });
+    const floor_op = try case.input("floor_bits", .uint32, &.{BLOCKS}, .{ .layout = .packed_no_contract, .set = .{ .literal_u32 = &floor_bits } });
+
+    for ([_]qs.types.MathMode{ .precise, .mlx_safe, .mlx_stock, .fast }) |mode| {
+        const pso = try qs.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, .{
+            .fn_name_z = "qs_gpu_int8_scale_probe",
+            .msl_source = src,
+            .math_mode = mode,
+        });
+        const out_new = try case.output("out_new", .uint32, &.{BLOCKS}, .{ .layout = .packed_no_contract });
+        const out_float = try case.scratch("out_float", .uint32, &.{BLOCKS}, .{ .layout = .packed_no_contract });
+
+        const tt = qs.op_contract.mintTestTicket();
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        try enc.bindPipeline(tt, pso);
+        try enc.setTensorReadOnly(in_op.tensor, 0);
+        try enc.setTensorReadOnly(floor_op.tensor, 1);
+        try enc.setTensor(out_new.tensor, 2);
+        try enc.setTensor(out_float.tensor, 3);
+        try enc.launchThreadgroups(tt, .{ BLOCKS, 1, 1 }, .{ 32, 1, 1 });
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        try out_new.expectEqual(u32, &want);
+        // The float form has the same bits on every finite block, and turns NaN blocks into finite scales. If it
+        // did not lose any NaN, this test would prove nothing.
+        const old = out_float.tensor.hostSlice(u32) orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqualSlices(u32, want[0..N_FINITE], old[0..N_FINITE]);
+        var old_lost: usize = 0;
+        for (N_FINITE..BLOCKS) |b| {
+            if (want[b] == 0x7FC00000 and old[b] & 0x7FFFFFFF < 0x7F800000) old_lost += 1;
+        }
+        try std.testing.expect(old_lost > 0);
+    }
+    try case.finish();
+}
+
 test "gpu: metal_units precompiled metallibs hit on Metal for all declared units and modes (B-T2)" {
     const allocator = std.testing.allocator;
     const kg_common = @import("quickgroup_common");
