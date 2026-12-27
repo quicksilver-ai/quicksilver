@@ -11677,6 +11677,8 @@ test "qpk publication class (T13 & setCurrent): clearProject edge cases and setC
     // 1. clearProject with `.quickpack` and NO `.qpk-history` succeeds and removes `.quickpack`.
     try cwd.createDirPath(io, ".quickpack/sub");
     try cwd.writeFile(io, .{ .sub_path = ".quickpack/sub/f.txt", .data = "hi\n" });
+    var held = try project_lock.acquireWrite(alloc, fsopen.CWD, fetcher.HISTORY_DIR, fetcher.HISTORY_DIR);
+    defer held.release();
     try activation.Generation.clearProject(alloc, io, fetcher.pkg_journal_cfg);
     try std.testing.expect((try fsopen.statAnyOptional(alloc, fsopen.CWD, ".quickpack", .{ .source = .project, .max_bytes = 0 })) == null);
 

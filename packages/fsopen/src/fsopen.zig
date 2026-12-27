@@ -1273,6 +1273,8 @@ fn replaceInParent(
     chunks: []const []const u8,
     existing_mode: ?u32,
     renamed_out: ?*bool,
+    /// Not null: create only. Set to whether the file was created; an existing name stays as it is.
+    created_out: ?*bool,
 ) Error!void {
     if (renamed_out) |out| out.* = false;
     const leaf_z = try allocator.dupeSentinel(u8, leaf, 0);
@@ -1370,13 +1372,57 @@ fn replaceInParent(
     }
     _ = try syncFd(tmp_fd);
 
-    const rrc = c_sys.renameat(parent_fd, tmp_name_z.ptr, parent_fd, leaf_z.ptr);
-    if (rrc != 0) return mapErrno(std.posix.errno(rrc));
+    if (created_out) |out| {
+        const outcome = try renameNewAtZ(parent_fd, tmp_name_z, parent_fd, leaf_z);
+        out.* = switch (outcome) {
+            .renamed => true,
+            .already_exists => false,
+            .unsupported => try writeNewInPlace(parent_fd, leaf_z, chunks, target_mode),
+        };
+        if (outcome != .renamed) _ = c_sys.unlinkat(parent_fd, tmp_name_z.ptr, 0);
+    } else {
+        const rrc = c_sys.renameat(parent_fd, tmp_name_z.ptr, parent_fd, leaf_z.ptr);
+        if (rrc != 0) return mapErrno(std.posix.errno(rrc));
+    }
     renamed = true;
     if (renamed_out) |out| out.* = true;
     _ = std.c.close(tmp_fd);
     fd_closed = true;
     _ = try syncFd(parent_fd);
+}
+
+/// For disks that cannot rename without replacing: only the name appears in one step, so another
+/// process can see the file before all of its text is there.
+fn writeNewInPlace(parent_fd: Fd, leaf_z: [:0]const u8, chunks: []const []const u8, mode: std.c.mode_t) Error!bool {
+    const fd = (try openatRawExcl(parent_fd, leaf_z.ptr, .{
+        .ACCMODE = .WRONLY,
+        .CREAT = true,
+        .EXCL = true,
+        .NOFOLLOW = true,
+        .CLOEXEC = true,
+    }, mode)) orelse return false;
+    defer _ = std.c.close(fd);
+    errdefer _ = c_sys.unlinkat(parent_fd, leaf_z.ptr, 0);
+    for (chunks) |chunk| try writeAllFd(fd, chunk);
+    _ = try syncFd(fd);
+    return true;
+}
+
+/// Creates the file `name` in the folder `anchor_fd` in one step. Returns false and changes nothing
+/// if something with that name exists, also if another process creates it at the same moment.
+pub fn createNewFile(allocator: Allocator, anchor_fd: Fd, name: []const u8, bytes: []const u8) Error!bool {
+    if (!isSafePathComponent(name)) return Error.PathEscape;
+    if (try existsNoFollowAt(allocator, anchor_fd, name)) return false;
+    const parent_fd = if (anchor_fd == CWD)
+        std.posix.openatZ(CWD, ".", DIR_FOLLOW_FLAGS, 0) catch |err| return mapPosixOpenErr(err)
+    else
+        anchor_fd;
+    defer if (anchor_fd == CWD) {
+        _ = std.c.close(parent_fd);
+    };
+    var created = false;
+    try replaceInParent(allocator, parent_fd, name, &.{bytes}, null, null, &created);
+    return created;
 }
 
 /// Atomically writes or replaces a file using temp-file + `fchmod` + `syncFd` + `renameat`
@@ -1701,12 +1747,12 @@ fn replaceFileChunksTracked(
                 Error.NotFound => {},
                 else => return err,
             }
-            return replaceInParent(allocator, tparent_fd, tparts.leaf, chunks, tmode, renamed_out);
+            return replaceInParent(allocator, tparent_fd, tparts.leaf, chunks, tmode, renamed_out, null);
         }
         if (st.kind != .file) return Error.NotRegular;
-        return replaceInParent(allocator, parent_fd, parts.leaf, chunks, st.mode, renamed_out);
+        return replaceInParent(allocator, parent_fd, parts.leaf, chunks, st.mode, renamed_out, null);
     } else |err| switch (err) {
-        Error.NotFound => return replaceInParent(allocator, parent_fd, parts.leaf, chunks, null, renamed_out),
+        Error.NotFound => return replaceInParent(allocator, parent_fd, parts.leaf, chunks, null, renamed_out, null),
         else => return err,
     }
 }
@@ -2160,25 +2206,25 @@ pub const RenameExclOutcome = enum {
     already_exists,
 };
 
-/// Atomically renames single-component `old_name` (under `old_dir_fd`) to `new_name`
-/// (under `new_dir_fd`) ONLY if `new_name` does not already exist:
-/// - macOS: `renameatx_np(..., RENAME_EXCL)`
-/// - Linux: `renameat2(..., RENAME_NOREPLACE)`
-/// Returns `.already_exists` on `EEXIST` without touching the existing destination.
-pub fn renameExclusiveAtZ(
+const RenameNewOutcome = enum { renamed, already_exists, unsupported };
+
+fn renameNewAtZ(
     old_dir_fd: Fd,
     old_name: [:0]const u8,
     new_dir_fd: Fd,
     new_name: [:0]const u8,
-) Error!RenameExclOutcome {
+) Error!RenameNewOutcome {
     if (!isSafePathComponent(old_name) or !isSafePathComponent(new_name)) return Error.PathEscape;
     switch (builtin.os.tag) {
         .macos => {
             const rc = darwin_sys.renameatx_np(old_dir_fd, old_name.ptr, new_dir_fd, new_name.ptr, darwin_sys.RENAME_EXCL);
             if (rc == 0) return .renamed;
             const e = std.posix.errno(rc);
-            if (e == .EXIST) return .already_exists;
-            return mapErrno(e);
+            return switch (e) {
+                .EXIST => .already_exists,
+                .INVAL, .OPNOTSUPP => .unsupported,
+                else => mapErrno(e),
+            };
         },
         .linux => {
             const old_u: usize = @bitCast(@as(isize, old_dir_fd));
@@ -2192,12 +2238,33 @@ pub fn renameExclusiveAtZ(
                 LINUX_RENAME_NOREPLACE,
             );
             const e = std.os.linux.errno(rc);
-            if (e == .SUCCESS) return .renamed;
-            if (e == .EXIST) return .already_exists;
-            return mapErrno(e);
+            return switch (e) {
+                .SUCCESS => .renamed,
+                .EXIST => .already_exists,
+                .INVAL, .NOSYS, .OPNOTSUPP => .unsupported,
+                else => mapErrno(e),
+            };
         },
-        else => return Error.Io,
+        else => return .unsupported,
     }
+}
+
+/// Atomically renames single-component `old_name` (under `old_dir_fd`) to `new_name`
+/// (under `new_dir_fd`) ONLY if `new_name` does not already exist:
+/// - macOS: `renameatx_np(..., RENAME_EXCL)`
+/// - Linux: `renameat2(..., RENAME_NOREPLACE)`
+/// Returns `.already_exists` on `EEXIST` without touching the existing destination.
+pub fn renameExclusiveAtZ(
+    old_dir_fd: Fd,
+    old_name: [:0]const u8,
+    new_dir_fd: Fd,
+    new_name: [:0]const u8,
+) Error!RenameExclOutcome {
+    return switch (try renameNewAtZ(old_dir_fd, old_name, new_dir_fd, new_name)) {
+        .renamed => .renamed,
+        .already_exists => .already_exists,
+        .unsupported => Error.Io,
+    };
 }
 
 /// Creates a single-component child directory under `dir_fd` with `mode` (if absent)
