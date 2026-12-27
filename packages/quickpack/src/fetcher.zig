@@ -6562,6 +6562,7 @@ const GraphResolver = struct {
                     .lock_fd = self.options.lock_fd,
                     .store_root = self.options.store_root,
                     .run_builds = self.options.run_builds,
+                    .reuse_builds = self.options.reuse_builds,
                     .report_skipped_builds = self.options.report_skipped_builds,
                     .approval_remedy = self.options.approval_remedy,
                     .approval_remedy_global = self.options.approval_remedy_global,
@@ -9591,10 +9592,7 @@ pub fn installTransactional(
             opts.prompt_approval = false;
         }
     }
-    if (use_clean_remove and section_mode == .build) {
-        opts.run_builds = true;
-        opts.prompt_approval = false;
-    }
+    // A removal never runs a build of the packages that stay; like `add` and `update` it reuses them.
     opts.reuse_builds = !options.lock_only and options.request == null and !options.report_skipped_builds;
     opts.global_store = if (gs_opt) |*gs| gs else null;
     opts.stage_receipt = &stage_receipt;

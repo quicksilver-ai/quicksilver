@@ -60,7 +60,7 @@ class Project:
         (self.dir / "quickpack.yaml").write_text(text)
 
     def run(self, *args: str) -> subprocess.CompletedProcess:
-        no_target = args[0] in ("gc", "clean", "rollback")
+        no_target = args[0] in ("gc", "clean", "rollback") or "--endpoint" in args
         cmd = [self.qpk, *args, *(() if no_target else ("--endpoint", "cpu"))]
         return subprocess.run(cmd, cwd=self.dir, env=self.env, capture_output=True, text=True, timeout=60)
 
@@ -230,6 +230,35 @@ def names_do_not_share_builds(p: Project) -> None:
     p.ok("verify")
 
 
+def remove_beside_unbuilt(p: Project) -> None:
+    pkg = p.depend("a", BUILD)
+    p.depend("b")
+    p.install_built("a")
+    (pkg / "data").write_text("v2\n")
+    p.ok("update", "a")
+    p.ok("remove", "b")
+    assert p.file("a", "data").read_text() == "v2\n" and not p.file("a", "marker").exists(), "remove b built a"
+
+
+def remove_after_other_target(p: Project) -> None:
+    """The installed files are those of another target, so `remove` installs its own again."""
+    p.depend("a", BUILD)
+    p.depend("b")
+    p.depend("c")
+    p.depend("only-metal")
+    p.deps["libs"]["only-metal"] += "    endpoints: [metal]\n"
+    p.write()
+    p.install_built("a")
+    p.ok("install", "--no-build", "--endpoint", "metal")
+    p.ok("remove", "b")
+    assert p.file("a", "marker").exists(), "remove b lost the build of a"
+    p.ok("verify")
+    p.ok("install", "--no-build", "--endpoint", "metal")
+    (p.root / "home/approvals").rename(p.root / "home/no-approvals")
+    p.ok("remove", "c")
+    assert not p.file("a", "marker").exists(), "remove c used a build without a permit"
+
+
 def lock_with_changed_build(p: Project) -> None:
     p.depend("a", BUILD)
     p.install_built("a")
@@ -273,6 +302,8 @@ CASES = (
     pinned_weight_stays,
     user_update_keeps_builds,
     names_do_not_share_builds,
+    remove_beside_unbuilt,
+    remove_after_other_target,
     verify_after_changed_build,
     install_after_changed_build,
     path_change_keeps_builds_valid,
