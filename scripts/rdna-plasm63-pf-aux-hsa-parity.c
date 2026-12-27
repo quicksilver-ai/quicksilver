@@ -707,7 +707,7 @@ static void test_qsa_fattn_and_decode(HsaCtx *ctx, int pos0, int nrows, int run_
     //    first_block = b_split (covering the incomplete border block + all remaining blocks).
     KernInfo k_fa16 = get_kern(ctx, "pf_qsa_fattn_kv16");
     // Choose a split border inside a 4-token block (split_tok % 4 == 2):
-    // for pos0=1024,nrows=2048 -> split_tok=1538 (b_split=384); for pos0=16384,nrows=64 -> split_tok=16418 (b_split=4104).
+    // for pos0=1024,nrows=2048 -> split_tok=2050 (b_split=512); for pos0=16384,nrows=64 -> split_tok=16418 (b_split=4104).
     int split_tok = ((pos0 + nrows / 2) & ~3) + 2;
     if (split_tok >= total_kv) split_tok = ((total_kv - 2) & ~3) + 2;
     int b_split = split_tok >> 2;

@@ -37,19 +37,21 @@ MOE_KERNELS=(
   pf_gemm_moe_hdn_q5k_y16_c2048
   pf_gemm_moe_hdn_q6k_y16_c2048
   pf_gemm_moe_combine_h
+  pf_moe_group
+  pf_moe_topk
 )
 
 OBJS=()
 for k in "${MATMUL_KERNELS[@]}"; do
   s="$REPO/packages/groups/rdna_matmul/kernels/gfx1151/${k}.s"
-  "$LLVM/llvm-mc" -triple=amdgcn-amd-amdhsa -mcpu=gfx1151 -filetype=obj "$s" -o "$TMP/${k}.o"
+  "$LLVM/llvm-mc" -triple=amdgcn-amd-amdhsa -mcpu=gfx1151 -mattr=+wavefrontsize32 -filetype=obj "$s" -o "$TMP/${k}.o"
   "$LLVM/llvm-objdump" -d --mcpu=gfx1151 "$TMP/${k}.o" > "$TMP/${k}.dis"
   if grep -qiE 'invalid|<unknown>' "$TMP/${k}.dis"; then echo "BAD DECODE in $k" >&2; exit 1; fi
   OBJS+=("$TMP/${k}.o")
 done
 for k in "${MOE_KERNELS[@]}"; do
   s="$REPO/packages/groups/rdna_moe/kernels/gfx1151/${k}.s"
-  "$LLVM/llvm-mc" -triple=amdgcn-amd-amdhsa -mcpu=gfx1151 -filetype=obj "$s" -o "$TMP/${k}.o"
+  "$LLVM/llvm-mc" -triple=amdgcn-amd-amdhsa -mcpu=gfx1151 -mattr=+wavefrontsize32 -filetype=obj "$s" -o "$TMP/${k}.o"
   "$LLVM/llvm-objdump" -d --mcpu=gfx1151 "$TMP/${k}.o" > "$TMP/${k}.dis"
   if grep -qiE 'invalid|<unknown>' "$TMP/${k}.dis"; then echo "BAD DECODE in $k" >&2; exit 1; fi
   OBJS+=("$TMP/${k}.o")
