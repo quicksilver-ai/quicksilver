@@ -18,6 +18,7 @@ const NOT_INSTALLED_MSG = "mlx_serve_text is not installed; run `qpk install` in
 pub const VERIFIED_LOCK_STAMP = ".verified.lock";
 const STAGED_LIB_SUFFIX = ".quickpack/libs/mlx_serve_text";
 /// Where `qpk` puts the tokenizer code beside a package that it installed from this repository.
+/// The layout belongs to `lockInstallPath` in `packages/quickpack/src/store.zig`.
 const INSTALLED_DIR = "../../../mlx_serve_text";
 
 /// The tokenizer code for a package in `packages/<name>` when `-Dquicktok-mlx-serve-dir` is not set. `qpk` writes its manifest
