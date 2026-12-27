@@ -287,7 +287,13 @@ fn cmdAdd(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
         }
     }
 
-    var dep = package_arg.parseSpec(allocator, spec, explicit_name, explicit_kind) catch |err| {
+    if (explicit_subdir) |sd| {
+        if (!manifest.isSafeSubdir(sd)) {
+            std.debug.print("qpk add: invalid --subdir '{s}' (path traversal, absolute path, backslash, NUL, or .git rejected)\n", .{sd});
+            return error.InvalidSubdir;
+        }
+    }
+    var dep = package_arg.parseSpec(allocator, spec, explicit_name, explicit_kind, explicit_subdir) catch |err| {
         if (err == error.UnsupportedBackendRdna) {
             std.debug.print("qpk add: AMD backends are excluded from this release\n", .{});
         } else if (err == error.InvalidSubdir) {
@@ -301,15 +307,6 @@ fn cmdAdd(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     };
     var dep_owned = true;
     errdefer if (dep_owned) dep.deinit(allocator);
-    if (explicit_subdir) |sd| {
-        if (!manifest.isSafeSubdir(sd)) {
-            std.debug.print("qpk add: invalid --subdir '{s}' (path traversal, absolute path, backslash, NUL, or .git rejected)\n", .{sd});
-            return error.InvalidSubdir;
-        }
-        const dup = try allocator.dupe(u8, sd);
-        if (dep.subdir) |old| allocator.free(old);
-        dep.subdir = dup;
-    }
     if (explicit_version) |ver| {
         manifest.applyExplicitSelectors(allocator, &dep.version, &dep.rev, &dep.ref_from_default, ver, null, null) catch |err| {
             if (err == error.ConflictingRevision) {
@@ -917,7 +914,7 @@ fn runInstallWithGen(
         defer names.deinit(allocator);
         for (inline_specs.items) |spec| {
             if (spec.requiresZig()) needs_zig_preflight = true;
-            var dep = package_arg.parseSpec(allocator, spec, null, null) catch |err| {
+            var dep = package_arg.parseSpec(allocator, spec, null, null, null) catch |err| {
                 if (err == error.UnsupportedBackendRdna) {
                     std.debug.print("qpk install: AMD backends are excluded from this release\n", .{});
                 }

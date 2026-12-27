@@ -17,6 +17,8 @@ pub const Entry = struct {
     kind: manifest.DepKind,
     requires_zig: bool,
     description: []const u8,
+    /// Every path of this repository that a build of the package from source reads.
+    closure_files: []const []const u8 = &.{},
 };
 
 pub const TABLE = [_]Entry{
@@ -43,6 +45,7 @@ pub const TABLE = [_]Entry{
         .kind = .lib,
         .requires_zig = true,
         .description = "Hardware capability profile and matcher CLI (`quickdevice`)",
+        .closure_files = &manifest.quickdevice_files,
     },
 };
 
@@ -61,6 +64,18 @@ pub fn expandSpecAlloc(allocator: Allocator, entry: Entry) Allocator.Error![]u8 
         "github:{s}//{s}@{s}",
         .{ manifest_schema.QUICKSILVER_GITHUB_SLUG, entry.subdir, manifest.defaultHostRev() },
     );
+}
+
+/// The `closure_files` of the first-party package that `dep` takes from this repository.
+pub fn closureFilesFor(dep: *const manifest.DepSpec) []const []const u8 {
+    if (dep.source != .github) return &.{};
+    const repo = dep.repo orelse return &.{};
+    if (!std.ascii.eqlIgnoreCase(repo, manifest_schema.QUICKSILVER_GITHUB_SLUG)) return &.{};
+    const subdir = manifest.normalizeRelativeSubdir(dep.subdir orelse return &.{}) orelse return &.{};
+    for (&TABLE) |*entry| {
+        if (std.mem.eql(u8, entry.subdir, subdir)) return entry.closure_files;
+    }
+    return &.{};
 }
 
 pub fn printUnknownShortName(name: []const u8) void {
