@@ -7382,44 +7382,153 @@ test "sse (#1826): SseStream.deinit fails closed with error event and end mark i
     try std.testing.expect(std.mem.indexOf(u8, log_buf.buf.items, "finish=failed") != null);
 }
 
+/// Fails every allocation from the `fail_index`th one on, or from the moment a test sets `armed`.
+/// Unlike `std.testing.FailingAllocator` it refuses to grow in place, so whether the backing
+/// allocator could do so never moves an index: each growth is one allocation.
+const OomAllocator = struct {
+    child: Allocator,
+    fail_index: usize = std.math.maxInt(usize),
+    armed: bool = false,
+    count: usize = 0,
+    failed: bool = false,
+
+    fn allocator(self: *OomAllocator) Allocator {
+        return .{ .ptr = self, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+    }
+
+    fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {
+        const self: *OomAllocator = @ptrCast(@alignCast(ctx));
+        if (self.armed or self.count >= self.fail_index) {
+            self.failed = true;
+            return null;
+        }
+        self.count += 1;
+        return self.child.rawAlloc(len, alignment, ra);
+    }
+
+    fn resize(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ra: usize) bool {
+        const self: *OomAllocator = @ptrCast(@alignCast(ctx));
+        return new_len <= memory.len and self.child.rawResize(memory, alignment, new_len, ra);
+    }
+
+    fn remap(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ra: usize) ?[*]u8 {
+        const self: *OomAllocator = @ptrCast(@alignCast(ctx));
+        return if (new_len <= memory.len) self.child.rawRemap(memory, alignment, new_len, ra) else null;
+    }
+
+    fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ra: usize) void {
+        const self: *OomAllocator = @ptrCast(@alignCast(ctx));
+        self.child.rawFree(memory, alignment, ra);
+    }
+};
+
 test "sse (#1826): rows 10, 11, 12 OOM during echo/role, drain, and logprobs emit valid JSON error event and finish=failed" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
 
-    const Verify = struct {
-        fn assertFailedSse(a: Allocator, raw: []const u8, keep_alive: bool, log_text: []const u8) !usize {
-            try std.testing.expect(!keep_alive);
-            try std.testing.expect(std.mem.startsWith(u8, raw, "HTTP/1.1 200"));
+    const Route = enum { completions, chat };
+    const Target = enum { gpa, arena };
+    const Trigger = union(enum) {
+        /// Fail from the nth allocation on.
+        index: usize,
+        /// Fail from the engine submit on: the next gpa allocation is the echo/role event.
+        submit,
+        /// Fail from the first token decode on: the next arena allocation is the splitter's,
+        /// the next gpa allocation is the first token's event.
+        first_token,
+    };
+    const Harness = struct {
+        host: *qs.EngineHost,
+        fake: *FakeEngineState,
+        oom: *OomAllocator = undefined,
+        trigger: Trigger = undefined,
+
+        fn onSubmit(ctx: *anyopaque, _: u32, _: u32, _: u32) ?qe.Verdict {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (self.trigger == .submit) self.oom.armed = true;
+            return null;
+        }
+
+        fn tokenBytes(ctx: ?*anyopaque, token: u32) ?[]const u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            if (self.trigger == .first_token) self.oom.armed = true;
+            return FakeEngineState.tokenBytesLookup(token);
+        }
+
+        /// Run one streamed request. Returns the number of JSON events of a failed stream, null
+        /// for a refusal before HTTP 200, and `error.NoFailure` when no allocation failed.
+        fn run(self: *@This(), route: Route, target: Target, trigger: Trigger) !?usize {
+            const a = std.testing.allocator;
+            var in_r = std.Io.Reader.fixed("POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\n\r\n");
+            var out_aw: std.Io.Writer.Allocating = .init(a);
+            defer out_aw.deinit();
+            var srv = std.http.Server.init(&in_r, &out_aw.writer);
+            var req = try srv.receiveHead();
+
+            var log_buf: CaptureLogBuf = .{ .gpa = a };
+            defer log_buf.deinit();
+            var log_sink = log_buf.sink();
+
+            var arena_impl = std.heap.ArenaAllocator.init(a);
+            defer arena_impl.deinit();
+            var oom: OomAllocator = .{ .child = if (target == .gpa) a else arena_impl.allocator() };
+            if (trigger == .index) oom.fail_index = trigger.index;
+            self.oom = &oom;
+            self.trigger = trigger;
+
+            const use_arena = if (target == .arena) oom.allocator() else arena_impl.allocator();
+            const use_gpa = if (target == .gpa) oom.allocator() else a;
+            var tok = qs.Tokenizer.initMock(.{ .ctx = self, .encode_fn = mockEncode, .token_bytes_fn = tokenBytes });
+            defer tok.deinit();
+            switch (route) {
+                .completions => {
+                    const body = "{\"model\":\"oom-model\",\"prompt\":\"hi\",\"echo\":true,\"logprobs\":2,\"stream\":true,\"stream_options\":{\"include_usage\":true},\"max_tokens\":4}";
+                    qs.openai.handleCompletions(&req, std.testing.io, use_arena, use_gpa, self.host, &tok, body, .{}, null, .{ .sink = &log_sink }, false);
+                },
+                .chat => {
+                    const body = "{\"model\":\"oom-model\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"logprobs\":true,\"top_logprobs\":2,\"stream\":true,\"stream_options\":{\"include_usage\":true},\"max_tokens\":4}";
+                    const tpl = makeMockChatTemplate(self.fake);
+                    qs.chat_completions.handleChatCompletions(&req, std.testing.io, use_arena, use_gpa, self.host, &tok, &tpl, body, .{}, null, .{ .sink = &log_sink });
+                },
+            }
+
+            const raw = out_aw.written();
+            const done = std.mem.indexOf(u8, raw, "data: [DONE]") != null;
+            if (!oom.failed) {
+                try std.testing.expect(done);
+                return error.NoFailure;
+            }
+            errdefer std.debug.print("route={t} target={t} trigger={any} response:\n{s}\n", .{ route, target, trigger, raw });
+            // A failed allocation never ends in a normal answer.
+            try std.testing.expect(!done);
+            if (!std.mem.startsWith(u8, raw, "HTTP/1.1 200")) {
+                try std.testing.expect(std.mem.indexOf(u8, raw, "\"error\":{") != null);
+                return null;
+            }
+
+            try std.testing.expect(!req.head.keep_alive);
             try std.testing.expect(std.mem.endsWith(u8, raw, "0\r\n\r\n"));
-            try std.testing.expect(std.mem.indexOf(u8, raw, "data: [DONE]") == null);
             try std.testing.expect(std.mem.indexOf(u8, raw, "\"usage\":") == null);
-            try std.testing.expect(std.mem.indexOf(u8, log_text, "finish=failed") != null);
+            try std.testing.expect(std.mem.indexOf(u8, log_buf.buf.items, "finish=failed") != null);
 
             const hdr_end = std.mem.indexOf(u8, raw, "\r\n\r\n") orelse return error.TestUnexpectedResult;
             const decoded = try decodeChunkedBody(a, raw[hdr_end + 4 ..]);
             defer a.free(decoded);
-
-            var data_lines: usize = 0;
-            var last_fr: ?[]u8 = null;
-            defer if (last_fr) |s| a.free(s);
+            var events: usize = 0;
+            var last_is_error = false;
             var lines = std.mem.splitScalar(u8, decoded, '\n');
             while (lines.next()) |line| {
                 if (!std.mem.startsWith(u8, line, "data: ")) continue;
-                data_lines += 1;
+                events += 1;
                 var parsed = try std.json.parseFromSlice(std.json.Value, a, line["data: ".len..], .{});
                 defer parsed.deinit();
                 const choices = parsed.value.object.get("choices").?.array.items;
                 try std.testing.expect(choices.len > 0);
-                if (choices[0].object.get("finish_reason")) |fr_v| {
-                    if (fr_v == .string) {
-                        if (last_fr) |old| a.free(old);
-                        last_fr = try a.dupe(u8, fr_v.string);
-                    }
-                }
+                const reason: std.json.Value = choices[0].object.get("finish_reason") orelse .null;
+                last_is_error = reason == .string and std.mem.eql(u8, reason.string, "error");
             }
-            try std.testing.expect(last_fr != null);
-            try std.testing.expectEqualStrings("error", last_fr.?);
-            return data_lines;
+            try std.testing.expect(last_is_error);
+            return events;
         }
     };
 
@@ -7431,109 +7540,29 @@ test "sse (#1826): rows 10, 11, 12 OOM during echo/role, drain, and logprobs emi
         .served_model_name = "oom-model",
     }, 1700000000, null);
     defer host.close();
-    var tok = makeMockTokenizerFor(&fake);
-    defer tok.deinit();
-    const chat_tpl = makeMockChatTemplate(&fake);
+    var h: Harness = .{ .host = &host, .fake = &fake };
+    fake.on_submit_ctx = &h;
+    fake.on_submit_fn = Harness.onSubmit;
 
-    // 1. Completions with echo=true + logprobs=2 + include_usage=true:
-    //    sweep FailingAllocator over gpa (covers row 12 echo frame OOM and row 11 logprobs OOM)
-    //    and over arena (covers row 10 drainStream/splitter/finish_details OOM).
-    const comp_body = "{\"model\":\"oom-model\",\"prompt\":\"hi\",\"echo\":true,\"logprobs\":2,\"stream\":true,\"stream_options\":{\"include_usage\":true},\"max_tokens\":4}";
-    var saw_comp_row12 = false;
-    var saw_comp_row11 = false;
-    var saw_comp_row10 = false;
+    for ([_]Route{ .completions, .chat }) |route| {
+        // Row 12: the echo/role event fails, so the error event is the only one.
+        try std.testing.expectEqual(@as(?usize, 1), try h.run(route, .gpa, .submit));
+        // Row 11: the echo/role event went out, the first token's logprobs event fails.
+        try std.testing.expectEqual(@as(?usize, 2), try h.run(route, .gpa, .first_token));
+        // Row 10: the same point, but the drain loop's own allocation fails.
+        try std.testing.expectEqual(@as(?usize, 2), try h.run(route, .arena, .first_token));
 
-    for (0..2) |fail_target| {
-        var fi: usize = 0;
-        while (fi < 40) : (fi += 1) {
-            const head_wire = "POST /v1/completions HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\n\r\n";
-            var in_r = std.Io.Reader.fixed(head_wire);
-            var out_aw: std.Io.Writer.Allocating = .init(gpa);
-            defer out_aw.deinit();
-            var srv = std.http.Server.init(&in_r, &out_aw.writer);
-            var req = try srv.receiveHead();
-
-            var log_buf: CaptureLogBuf = .{ .gpa = gpa };
-            defer log_buf.deinit();
-            var log_sink = log_buf.sink();
-
-            var arena_impl = std.heap.ArenaAllocator.init(gpa);
-            defer arena_impl.deinit();
-            var fail_gpa = std.testing.FailingAllocator.init(gpa, .{ .fail_index = fi });
-            var fail_arena = std.testing.FailingAllocator.init(arena_impl.allocator(), .{ .fail_index = fi });
-
-            const use_arena = if (fail_target == 0) arena_impl.allocator() else fail_arena.allocator();
-            const use_gpa = if (fail_target == 0) fail_gpa.allocator() else gpa;
-
-            qs.openai.handleCompletions(&req, io, use_arena, use_gpa, &host, &tok, comp_body, .{}, null, .{ .sink = &log_sink }, false);
-
-            const raw = out_aw.written();
-            if (std.mem.startsWith(u8, raw, "HTTP/1.1 200")) {
-                if (std.mem.indexOf(u8, raw, "data: [DONE]") != null) break;
-                const data_lines = try Verify.assertFailedSse(gpa, raw, req.head.keep_alive, log_buf.buf.items);
-                if (fail_target == 0) {
-                    // data_lines == 1 => failed during row 12 echo chunk before any data chunk emitted.
-                    // data_lines >= 2 => echo chunk emitted cleanly, then failed during row 11 logprobs formatting.
-                    if (data_lines == 1) saw_comp_row12 = true;
-                    if (data_lines >= 2) saw_comp_row11 = true;
-                } else {
-                    saw_comp_row10 = true;
-                }
+        // Every other allocation: `run` checks the answer, up to the first request without a failure.
+        for ([_]Target{ .gpa, .arena }) |target| {
+            var index: usize = 0;
+            while (true) : (index += 1) {
+                _ = h.run(route, target, .{ .index = index }) catch |err| switch (err) {
+                    error.NoFailure => break,
+                    else => return err,
+                };
             }
         }
     }
-    try std.testing.expect(saw_comp_row12);
-    try std.testing.expect(saw_comp_row11);
-    try std.testing.expect(saw_comp_row10);
-
-    // 2. Chat completions with logprobs=true + top_logprobs=2 + include_usage=true:
-    //    sweep FailingAllocator over gpa (covers row 12 initial role chunk OOM and row 11 logprobs OOM)
-    //    and over arena (covers row 10 drainStream/splitter/finish_details OOM).
-    const chat_body = "{\"model\":\"oom-model\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"logprobs\":true,\"top_logprobs\":2,\"stream\":true,\"stream_options\":{\"include_usage\":true},\"max_tokens\":4}";
-    var saw_chat_row12 = false;
-    var saw_chat_row11 = false;
-    var saw_chat_row10 = false;
-
-    for (0..2) |fail_target| {
-        var fi: usize = 0;
-        while (fi < 40) : (fi += 1) {
-            const head_wire = "POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\n\r\n";
-            var in_r = std.Io.Reader.fixed(head_wire);
-            var out_aw: std.Io.Writer.Allocating = .init(gpa);
-            defer out_aw.deinit();
-            var srv = std.http.Server.init(&in_r, &out_aw.writer);
-            var req = try srv.receiveHead();
-
-            var log_buf: CaptureLogBuf = .{ .gpa = gpa };
-            defer log_buf.deinit();
-            var log_sink = log_buf.sink();
-
-            var arena_impl = std.heap.ArenaAllocator.init(gpa);
-            defer arena_impl.deinit();
-            var fail_gpa = std.testing.FailingAllocator.init(gpa, .{ .fail_index = fi });
-            var fail_arena = std.testing.FailingAllocator.init(arena_impl.allocator(), .{ .fail_index = fi });
-
-            const use_arena = if (fail_target == 0) arena_impl.allocator() else fail_arena.allocator();
-            const use_gpa = if (fail_target == 0) fail_gpa.allocator() else gpa;
-
-            qs.chat_completions.handleChatCompletions(&req, io, use_arena, use_gpa, &host, &tok, &chat_tpl, chat_body, .{}, null, .{ .sink = &log_sink });
-
-            const raw = out_aw.written();
-            if (std.mem.startsWith(u8, raw, "HTTP/1.1 200")) {
-                if (std.mem.indexOf(u8, raw, "data: [DONE]") != null) break;
-                const data_lines = try Verify.assertFailedSse(gpa, raw, req.head.keep_alive, log_buf.buf.items);
-                if (fail_target == 0) {
-                    if (data_lines == 1) saw_chat_row12 = true;
-                    if (data_lines >= 2) saw_chat_row11 = true;
-                } else {
-                    saw_chat_row10 = true;
-                }
-            }
-        }
-    }
-    try std.testing.expect(saw_chat_row12);
-    try std.testing.expect(saw_chat_row11);
-    try std.testing.expect(saw_chat_row10);
 }
 
 test "sse (#1826): rows 11, 13, 14 tool holdback, post-drain tool parse, and flushHeldAtEof OOM emit error event and finish=failed" {
@@ -7627,7 +7656,7 @@ test "sse (#1826): rows 11, 13, 14 tool holdback, post-drain tool parse, and flu
 
             var arena_impl = std.heap.ArenaAllocator.init(gpa);
             defer arena_impl.deinit();
-            var fail_arena = std.testing.FailingAllocator.init(arena_impl.allocator(), .{ .fail_index = fi });
+            var fail_arena: OomAllocator = .{ .child = arena_impl.allocator(), .fail_index = fi };
 
             qs.chat_completions.handleChatCompletions(&req, io, fail_arena.allocator(), gpa, &host, &tok, &qwen_tpl, body, .{}, null, .{ .sink = &log_sink });
 
@@ -7703,7 +7732,7 @@ test "sse (#1826): rows 11, 13, 14 tool holdback, post-drain tool parse, and flu
 
             var arena_impl = std.heap.ArenaAllocator.init(gpa);
             defer arena_impl.deinit();
-            var fail_arena = std.testing.FailingAllocator.init(arena_impl.allocator(), .{ .fail_index = fi });
+            var fail_arena: OomAllocator = .{ .child = arena_impl.allocator(), .fail_index = fi };
 
             qs.chat_completions.handleChatCompletions(&req, io, fail_arena.allocator(), gpa, &host, &tok, &muse_tpl, body, .{}, null, .{ .sink = &log_sink });
 
