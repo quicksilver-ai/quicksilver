@@ -45,3 +45,13 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+--------------------------------------------------------------------------------
+ROCm/plasm (https://github.com/ROCm/plasm)
+Commit: 63fd4bb1407148209e4ceb8939e872fa95b6218f
+Files:  kernels/gfx1151/k_df_q8_wmma_i8.s
+Copyright (C) 2026 Advanced Micro Devices, Inc.
+Licensed under the MIT License (same terms as above).
+Generated reproducibly via `scripts/gen-rdna-plasm63-df-wmma.py` with
+`GFX1151_SPEC` precise-FP metadata normalization (`.amdhsa_dx10_clamp 0`,
+`.amdhsa_float_denorm_mode_32 3`, `.amdhsa_float_denorm_mode_16_64 3`).

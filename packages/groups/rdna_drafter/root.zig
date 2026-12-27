@@ -26,6 +26,15 @@ pub const PROVENANCE_MANIFEST: []const u8 = @embedFile("PROVENANCE.tsv");
 pub const NOTICE_TEXT: []const u8 = @embedFile("NOTICE");
 
 pub const PIN_PLASM_PR104: []const u8 = "03a86340fd07f29eeaeb0d4f21139b60143998b2";
+pub const PIN_PLASM_63FD4BB: []const u8 = "63fd4bb1407148209e4ceb8939e872fa95b6218f";
+
+pub const DF_Q8_WMMA_I8_GFX1151_REL: []const u8 = "kernels/gfx1151/k_df_q8_wmma_i8.s";
+pub const DF_Q8_WMMA_I8_GFX1151_ASM: []const u8 = @embedFile("kernels/gfx1151/k_df_q8_wmma_i8.s");
+pub const DF_Q8_WMMA_I8_GFX1151_CONTRACT: hsaco.AsmKernelContract =
+    hsaco.lookupAsmContractComptime(ASM_CONTRACTS_MANIFEST, DF_Q8_WMMA_I8_GFX1151_REL);
+
+pub const DF_Q8_WMMA_MAX_BATCH: u32 = 16;
+pub const DF_Q8_WMMA_MAX_GRID_WG: u32 = (1 << 24) - 1;
 
 pub const DF_NUM_Q_HEADS: u32 = 16;
 pub const DF_NUM_KV_HEADS: u32 = 2;
@@ -103,6 +112,22 @@ pub const DfDynConvKernarg = extern struct {
     batch: u32,
 };
 
+/// 80-byte kernarg ABI for `k_df_q8_wmma_i8` (`gfx1151`, pure INT8-WMMA `Q8_0 x Q8_1` GEMM, `B = 1..16`, Split-K).
+pub const DfQ8WmmaI8Kernarg = extern struct {
+    y_f32: u64,
+    w_q8_0: u64,
+    x_q8_1: u64,
+    n: u32,
+    k: u32,
+    n_tok: u32,
+    y_stride: u32,
+    x_stride: u32,
+    blk32_per_split: u32,
+    split_stride: u32,
+    n_nb: u32,
+    reserved: [24]u8 = @splat(0),
+};
+
 comptime {
     if (@sizeOf(DfCausalGqaKernarg) != 64) @compileError("DfCausalGqaKernarg must be 64 bytes");
     if (@offsetOf(DfCausalGqaKernarg, "ring_begin") != 0x38) @compileError("ring_begin offset mismatch");
@@ -122,6 +147,101 @@ comptime {
     if (@sizeOf(DfDynConvKernarg) != 56) @compileError("DfDynConvKernarg must be 56 bytes");
     if (@offsetOf(DfDynConvKernarg, "side") != 0x30) @compileError("side offset mismatch");
     if (@offsetOf(DfDynConvKernarg, "batch") != 0x34) @compileError("batch offset mismatch");
+
+    if (@sizeOf(DfQ8WmmaI8Kernarg) != 80) @compileError("DfQ8WmmaI8Kernarg must be 80 bytes");
+    if (@offsetOf(DfQ8WmmaI8Kernarg, "n") != 0x18) @compileError("DfQ8WmmaI8Kernarg.n offset mismatch");
+    if (@offsetOf(DfQ8WmmaI8Kernarg, "k") != 0x1C) @compileError("DfQ8WmmaI8Kernarg.k offset mismatch");
+    if (@offsetOf(DfQ8WmmaI8Kernarg, "n_tok") != 0x20) @compileError("DfQ8WmmaI8Kernarg.n_tok offset mismatch");
+    if (@offsetOf(DfQ8WmmaI8Kernarg, "y_stride") != 0x24) @compileError("DfQ8WmmaI8Kernarg.y_stride offset mismatch");
+    if (@offsetOf(DfQ8WmmaI8Kernarg, "x_stride") != 0x28) @compileError("DfQ8WmmaI8Kernarg.x_stride offset mismatch");
+    if (@offsetOf(DfQ8WmmaI8Kernarg, "blk32_per_split") != 0x2C) @compileError("DfQ8WmmaI8Kernarg.blk32_per_split offset mismatch");
+    if (@offsetOf(DfQ8WmmaI8Kernarg, "split_stride") != 0x30) @compileError("DfQ8WmmaI8Kernarg.split_stride offset mismatch");
+    if (@offsetOf(DfQ8WmmaI8Kernarg, "n_nb") != 0x34) @compileError("DfQ8WmmaI8Kernarg.n_nb offset mismatch");
+
+    if (!std.mem.eql(u8, DF_Q8_WMMA_I8_GFX1151_CONTRACT.entry, "k_df_q8_wmma_i8")) @compileError("k_df_q8_wmma_i8 entry mismatch");
+    if (DF_Q8_WMMA_I8_GFX1151_CONTRACT.kernarg_bytes != @sizeOf(DfQ8WmmaI8Kernarg)) @compileError("k_df_q8_wmma_i8 kernarg_bytes mismatch");
+    if (DF_Q8_WMMA_I8_GFX1151_CONTRACT.lds_bytes != 0) @compileError("k_df_q8_wmma_i8 lds_bytes mismatch");
+    if (DF_Q8_WMMA_I8_GFX1151_CONTRACT.wave_size != 32) @compileError("k_df_q8_wmma_i8 wave_size mismatch");
+    if (!DF_Q8_WMMA_I8_GFX1151_CONTRACT.fp_mode.isPreciseCompatible()) @compileError("k_df_q8_wmma_i8 fp_mode mismatch");
+}
+
+pub const DfQ8WmmaDispatchError = error{
+    InvalidN,
+    InvalidK,
+    InvalidBatch,
+    InvalidSplitK,
+    InvalidStride,
+    OffsetOverflow,
+    GridOverflow,
+    YTooSmall,
+    WTooSmall,
+    XTooSmall,
+};
+
+/// Fail-closed launch validator for `k_df_q8_wmma_i8` (`gfx1151`, pure INT8-WMMA `Q8_0 x Q8_1` GEMM).
+/// Enforces shape multiples (`N % 64 == 0`, `K % 32 == 0`), batch bounds (`1 <= n_tok <= 16`),
+/// exact Split-K factorization, `v_rcp_f32` grid ceiling (`< 2^24`), internal 32-bit byte offset bounds,
+/// and output/weight/activation buffer sizes.
+pub fn validateDfQ8WmmaI8Dispatch(
+    n: u32,
+    k: u32,
+    n_tok: u32,
+    y_stride: u32,
+    x_stride: u32,
+    blk32_per_split: u32,
+    split_stride: u32,
+    n_nb: u32,
+    split_k: u32,
+    y_bytes: usize,
+    w_bytes: usize,
+    x_bytes: usize,
+) DfQ8WmmaDispatchError!void {
+    if (n == 0 or (n & 63) != 0 or n_nb != (n >> 6)) return DfQ8WmmaDispatchError.InvalidN;
+    if (k == 0 or (k & 31) != 0) return DfQ8WmmaDispatchError.InvalidK;
+    if (n_tok == 0 or n_tok > DF_Q8_WMMA_MAX_BATCH) return DfQ8WmmaDispatchError.InvalidBatch;
+    if (split_k == 0 or blk32_per_split == 0) return DfQ8WmmaDispatchError.InvalidSplitK;
+    const total_blk32: u64 = @as(u64, k >> 5);
+    if (@as(u64, blk32_per_split) * @as(u64, split_k) != total_blk32) return DfQ8WmmaDispatchError.InvalidSplitK;
+
+    const grid_wg: u64 = @as(u64, n_nb) * @as(u64, split_k);
+    if (grid_wg == 0 or grid_wg > DF_Q8_WMMA_MAX_GRID_WG) return DfQ8WmmaDispatchError.GridOverflow;
+
+    const min_y_stride: u64 = @as(u64, n) * 4;
+    const min_x_stride: u64 = total_blk32 * 40;
+    if (min_y_stride > std.math.maxInt(u32) or min_x_stride > std.math.maxInt(u32)) return DfQ8WmmaDispatchError.OffsetOverflow;
+    if (@as(u64, y_stride) < min_y_stride or (y_stride & 3) != 0) return DfQ8WmmaDispatchError.InvalidStride;
+    if (@as(u64, x_stride) < min_x_stride) return DfQ8WmmaDispatchError.InvalidStride;
+
+    const slice_bytes: u64 = @as(u64, n_tok - 1) * @as(u64, y_stride) + min_y_stride;
+    if (split_k > 1) {
+        if ((split_stride & 3) != 0 or @as(u64, split_stride) < slice_bytes) return DfQ8WmmaDispatchError.InvalidStride;
+    }
+
+    // Internal 32-bit offset limits in `k_df_q8_wmma_i8.s`:
+    //   - `s26 = split_id * split_stride + s24 * 4` (no carry into s5 from s26+s27)
+    //   - `v30 = (n_tok - 1) * y_stride + 15 * 4`
+    //   - `v6  = (n_tok - 1) * x_stride + 40` and `s26 = (split_k - 1) * blk32_per_split * 40`
+    //   - `v4  = 15 * (K / 32) * 34 + 34`
+    const max_y_base_off: u64 = @as(u64, split_k - 1) * @as(u64, split_stride) + @as(u64, n - 16) * 4;
+    const max_y_lane_off: u64 = @as(u64, n_tok - 1) * @as(u64, y_stride) + 60;
+    const max_x_lane_off: u64 = @as(u64, n_tok - 1) * @as(u64, x_stride) + 40;
+    const max_x_split_off: u64 = @as(u64, split_k - 1) * @as(u64, blk32_per_split) * 40;
+    const max_w_lane_off: u64 = 15 * total_blk32 * 34 + 34;
+    if (max_y_base_off > std.math.maxInt(u32) or
+        max_y_lane_off > std.math.maxInt(u32) or
+        max_x_lane_off > std.math.maxInt(u32) or
+        max_x_split_off > std.math.maxInt(u32) or
+        max_w_lane_off > std.math.maxInt(u32))
+    {
+        return DfQ8WmmaDispatchError.OffsetOverflow;
+    }
+
+    const req_y: u64 = @as(u64, split_k - 1) * @as(u64, split_stride) + slice_bytes;
+    const req_w: u64 = @as(u64, n) * total_blk32 * 34;
+    const req_x: u64 = @as(u64, n_tok - 1) * @as(u64, x_stride) + min_x_stride;
+    if (y_bytes < req_y) return DfQ8WmmaDispatchError.YTooSmall;
+    if (w_bytes < req_w) return DfQ8WmmaDispatchError.WTooSmall;
+    if (x_bytes < req_x) return DfQ8WmmaDispatchError.XTooSmall;
 }
 
 pub const DrafterKernelSpec = struct {
@@ -554,11 +674,11 @@ pub fn dfCausalGqaRef(
 
 // ── Tests: Manifest, Provenance (all 12 .s blobs + mutants), and CPU References ──
 
-test "quickgroup-rdna-drafter: manifests, 12 dual-chip contracts, and provenance + tampered mutants" {
+test "quickgroup-rdna-drafter: manifests, 13 contracts, and provenance + tampered mutants" {
     const a = std.testing.allocator;
     try std.testing.expectEqual(@as(usize, 6), DRAFTER_SPECS.len);
 
-    var blobs: [DRAFTER_SPECS.len * 2]hsaco.ProvenanceBlob = undefined;
+    var blobs: [DRAFTER_SPECS.len * 2 + 1]hsaco.ProvenanceBlob = undefined;
     for (DRAFTER_SPECS, 0..) |spec, i| {
         try std.testing.expectEqual(
             common_header.backends_tsv.UnitMathMode.precise,
@@ -571,13 +691,19 @@ test "quickgroup-rdna-drafter: manifests, 12 dual-chip contracts, and provenance
         blobs[i * 2 + 0] = .{ .local_path = spec.gfx1151_rel, .bytes = spec.gfx1151_asm };
         blobs[i * 2 + 1] = .{ .local_path = spec.gfx1201_rel, .bytes = spec.gfx1201_asm };
     }
+    try std.testing.expectEqual(
+        common_header.backends_tsv.UnitMathMode.precise,
+        try common_header.backends_tsv.lookupMathMode(BACKENDS_MANIFEST, DF_Q8_WMMA_I8_GFX1151_REL),
+    );
+    blobs[DRAFTER_SPECS.len * 2] = .{ .local_path = DF_Q8_WMMA_I8_GFX1151_REL, .bytes = DF_Q8_WMMA_I8_GFX1151_ASM };
 
     const pins = [_]hsaco.ProvenancePin{
         .{ .source_repo = "ROCm/plasm", .commit_sha = PIN_PLASM_PR104 },
+        .{ .source_repo = "ROCm/plasm", .commit_sha = PIN_PLASM_63FD4BB },
     };
     try hsaco.verifyProvenanceTsv(&blobs, &pins, PROVENANCE_MANIFEST);
 
-    // Tampered mutant check on first and last blobs.
+    // Tampered mutant check on first and last blobs (includes k_df_q8_wmma_i8).
     for ([_]usize{ 0, blobs.len - 1 }) |bi| {
         var mut_blobs = blobs;
         const dup = try a.dupe(u8, blobs[bi].bytes);
@@ -589,6 +715,31 @@ test "quickgroup-rdna-drafter: manifests, 12 dual-chip contracts, and provenance
             hsaco.verifyProvenanceTsv(&mut_blobs, &pins, PROVENANCE_MANIFEST),
         );
     }
+}
+
+test "quickgroup-rdna-drafter: validateDfQ8WmmaI8Dispatch enforces shape, batch, split-K, and buffer bounds" {
+    const big = std.math.maxInt(usize);
+    // Valid single-split DFlash-2 shape: N=2048, K=10240, B=8, split_k=1
+    try validateDfQ8WmmaI8Dispatch(2048, 10240, 8, 2048 * 4, (10240 / 32) * 40, 10240 / 32, 0, 2048 / 64, 1, 8 * 2048 * 4, 2048 * (10240 / 32) * 34, 8 * (10240 / 32) * 40);
+    // Valid full-vocab output.weight shape: N=248320, K=2048, B=6, split_k=1 (540 MB W_q8_0)
+    try validateDfQ8WmmaI8Dispatch(248320, 2048, 6, 248320 * 4, 64 * 40, 64, 0, 248320 / 64, 1, 6 * 248320 * 4, @as(usize, 248320) * 64 * 34, 6 * 64 * 40);
+    // Valid split_k=4 with padded y_stride & x_stride
+    try validateDfQ8WmmaI8Dispatch(2048, 10240, 16, 2112 * 4, 320 * 40 + 64, 80, 16 * 2112 * 4, 32, 4, 4 * 16 * 2112 * 4, 2048 * 320 * 34, 16 * (320 * 40 + 64));
+
+    // Boundary rejections:
+    try std.testing.expectError(DfQ8WmmaDispatchError.InvalidN, validateDfQ8WmmaI8Dispatch(63, 2048, 8, 256, 2560, 64, 0, 0, 1, big, big, big));
+    try std.testing.expectError(DfQ8WmmaDispatchError.InvalidN, validateDfQ8WmmaI8Dispatch(64, 2048, 8, 256, 2560, 64, 0, 2, 1, big, big, big));
+    try std.testing.expectError(DfQ8WmmaDispatchError.InvalidK, validateDfQ8WmmaI8Dispatch(64, 48, 8, 256, 2560, 1, 0, 1, 1, big, big, big));
+    try std.testing.expectError(DfQ8WmmaDispatchError.InvalidBatch, validateDfQ8WmmaI8Dispatch(64, 2048, 0, 256, 2560, 64, 0, 1, 1, big, big, big));
+    try std.testing.expectError(DfQ8WmmaDispatchError.InvalidBatch, validateDfQ8WmmaI8Dispatch(64, 2048, 17, 256, 2560, 64, 0, 1, 1, big, big, big));
+    try std.testing.expectError(DfQ8WmmaDispatchError.InvalidSplitK, validateDfQ8WmmaI8Dispatch(64, 2048, 8, 256, 2560, 0, 0, 1, 1, big, big, big));
+    try std.testing.expectError(DfQ8WmmaDispatchError.InvalidSplitK, validateDfQ8WmmaI8Dispatch(64, 2048, 8, 256, 2560, 30, 8 * 256, 1, 2, big, big, big));
+    try std.testing.expectError(DfQ8WmmaDispatchError.InvalidStride, validateDfQ8WmmaI8Dispatch(64, 2048, 8, 252, 2560, 64, 0, 1, 1, big, big, big));
+    try std.testing.expectError(DfQ8WmmaDispatchError.InvalidStride, validateDfQ8WmmaI8Dispatch(64, 2048, 8, 256, 2559, 64, 0, 1, 1, big, big, big));
+    try std.testing.expectError(DfQ8WmmaDispatchError.InvalidStride, validateDfQ8WmmaI8Dispatch(64, 2048, 8, 256, 2560, 32, 8 * 256 - 4, 1, 2, big, big, big));
+    try std.testing.expectError(DfQ8WmmaDispatchError.YTooSmall, validateDfQ8WmmaI8Dispatch(64, 2048, 8, 256, 2560, 64, 0, 1, 1, 8 * 256 - 4, big, big));
+    try std.testing.expectError(DfQ8WmmaDispatchError.WTooSmall, validateDfQ8WmmaI8Dispatch(64, 2048, 8, 256, 2560, 64, 0, 1, 1, big, 64 * 64 * 34 - 1, big));
+    try std.testing.expectError(DfQ8WmmaDispatchError.XTooSmall, validateDfQ8WmmaI8Dispatch(64, 2048, 8, 256, 2560, 64, 0, 1, 1, big, big, 8 * 2560 - 1));
 }
 
 test "quickgroup-rdna-drafter: dfDynConvRef, dfGemvB8Ref, dfLmheadTopk16Ref->S2, and dfCausalGqaRef" {
