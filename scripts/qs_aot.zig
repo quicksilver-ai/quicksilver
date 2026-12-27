@@ -2094,7 +2094,7 @@ fn compileOneJob(ctx: *WorkerCtx, idx: usize) void {
         switch (readVerifiedCacheEntry(ctx.allocator, ctx.io, cdir, key)) {
             .hit => |payload| {
                 defer ctx.allocator.free(payload);
-                if (metal_verify_record.cli.verifyMetallibMatchesSdk(payload, expected_min_ver)) |_| {
+                if (metal_verify_record.cli.verifyMetallibInOsRange(payload, expected_min_ver, ctx.id.sdk_version)) |_| {
                     var out_f = ctx.out_dir.createFile(ctx.io, job.lib_filename, .{}) catch {
                         job.err_msg = "failed to write cached metallib output";
                         return;
@@ -2213,11 +2213,11 @@ fn compileOneJob(ctx: *WorkerCtx, idx: usize) void {
         return;
     };
     defer ctx.allocator.free(fresh_bytes);
-    _ = metal_verify_record.cli.verifyMetallibMatchesSdk(fresh_bytes, expected_min_ver) catch |err| {
+    _ = metal_verify_record.cli.verifyMetallibInOsRange(fresh_bytes, expected_min_ver, ctx.id.sdk_version) catch |err| {
         job.err_msg = std.fmt.allocPrint(
             ctx.allocator,
-            "linked metallib failed MTLB SDK version check against '{s}' ({s})",
-            .{ expected_min_ver, @errorName(err) },
+            "linked metallib failed MTLB SDK version check against '{s}'..'{s}' ({s})",
+            .{ expected_min_ver, ctx.id.sdk_version, @errorName(err) },
         ) catch "linked metallib failed MTLB SDK version check";
         return;
     };
