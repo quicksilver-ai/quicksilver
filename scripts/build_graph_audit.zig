@@ -2211,7 +2211,7 @@ fn renderQpkPathsTsv(
     backend_sections: []const RenderedBackendSection,
     qpk_packages: []const []const u8,
     qpk_archive: []const []const u8,
-    quickdevice_files: []const []const u8,
+    package_sections: []const RenderedBackendSection,
 ) []const u8 {
     var out: std.ArrayListUnmanaged(u8) = .empty;
     out.appendSlice(arena,
@@ -2238,10 +2238,13 @@ fn renderQpkPathsTsv(
         out.appendSlice(arena, p) catch @panic("OOM");
         out.append(arena, '\n') catch @panic("OOM");
     }
-    for (quickdevice_files) |p| {
-        out.appendSlice(arena, "quickdevice_files\t") catch @panic("OOM");
-        out.appendSlice(arena, p) catch @panic("OOM");
-        out.append(arena, '\n') catch @panic("OOM");
+    for (package_sections) |sec| {
+        for (sec.paths) |p| {
+            out.appendSlice(arena, sec.section) catch @panic("OOM");
+            out.append(arena, '\t') catch @panic("OOM");
+            out.appendSlice(arena, p) catch @panic("OOM");
+            out.append(arena, '\n') catch @panic("OOM");
+        }
     }
     return out.items;
 }
@@ -2455,7 +2458,10 @@ pub fn addQpkPathsSteps(b: *std.Build, opts: QpkPathsOptions) void {
     const qpk_archive = collapseNestedAndSort(b.allocator, &qpk_arch_set);
 
     // Files that a source install of a package needs beside its own folder, at one commit (#1784).
-    const quickdevice_files = collectPackageClosureFiles(&col, "packages/quickdevice/build.zig.zon");
+    const package_sections = [_]RenderedBackendSection{
+        .{ .section = "quickdevice_files", .paths = collectPackageClosureFiles(&col, "packages/quickdevice/build.zig.zon") },
+        .{ .section = "qsrv_files", .paths = collectPackageClosureFiles(&col, "packages/quickserve/build.zig.zon") },
+    };
 
     if (col.errors.items.len > 0) {
         const fail_step = formatErrorsAndFailStep(b, "qpk-paths audit failed:", col.errors.items);
@@ -2464,7 +2470,7 @@ pub fn addQpkPathsSteps(b: *std.Build, opts: QpkPathsOptions) void {
         return;
     }
 
-    const rendered = renderQpkPathsTsv(b.allocator, backend_sections.items, qpk_packages, qpk_archive, quickdevice_files);
+    const rendered = renderQpkPathsTsv(b.allocator, backend_sections.items, qpk_packages, qpk_archive, &package_sections);
 
     // Wire `qpk-paths-gen`: writes `scripts/qpk-paths.tsv` only when explicitly invoked.
     const wf = b.addWriteFiles();

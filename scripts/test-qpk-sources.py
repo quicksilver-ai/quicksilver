@@ -470,13 +470,12 @@ class Inputs(unittest.TestCase):
         source = Path(__file__).resolve().parent.parent
         repo = self.project.parent / "monorepo-no-tags"
         repo.mkdir()
-        archive = subprocess.run(["git", "archive", "HEAD", "LICENSE", "recipes", "packages"], cwd=source, check=True,
+        archive = subprocess.run(["git", "archive", "HEAD", "LICENSE", "THIRD-PARTY-MLX.txt", "recipes", "packages", "scripts/qpk-paths.tsv"], cwd=source, check=True,
                                  capture_output=True).stdout
         subprocess.run(["tar", "-xf", "-", "-C", repo], input=archive, check=True)
         for manifest in repo.glob("packages/**/quickpack.yaml"):
             # The external tokenizer sources need the network; every dependency inside the repository stays.
-            text = manifest.read_text().split("  mlx_serve_text:\n")[0]
-            manifest.write_text(text.replace("quicksilver-ai/quicksilver", "fixture/monorepo"))
+            manifest.write_text(manifest.read_text().split("  mlx_serve_text:\n")[0])
         git = ["git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false"]
         for args in (["init", "-q"], ["add", "-A", "-f"], ["commit", "-qm", "packages"]):
             subprocess.run([*git, *args], cwd=repo, check=True)
@@ -484,8 +483,8 @@ class Inputs(unittest.TestCase):
 
         env = {**os.environ, "QPK_GITHUB_API_URL": "off", "GIT_ALLOW_PROTOCOL": "file", "GIT_CONFIG_COUNT": "1",
                "GIT_CONFIG_KEY_0": f"url.file://{repo}.insteadOf",
-               "GIT_CONFIG_VALUE_0": "https://github.com/fixture/monorepo.git"}
-        for args in (["add", f"github:fixture/monorepo//packages/quickserve@{commit}"], ["install", "--frozen"], ["verify"]):
+               "GIT_CONFIG_VALUE_0": "https://github.com/quicksilver-ai/quicksilver.git"}
+        for args in (["add", f"github:quicksilver-ai/quicksilver//packages/quickserve@{commit}"], ["install", "--frozen"], ["verify"]):
             r = subprocess.run([qpk, *args], cwd=self.project, env=env, capture_output=True, text=True, timeout=HANG_LIMIT_S)
             said = "\n".join(line for line in r.stderr.splitlines() if line.startswith(("qpk", "error:")))
             self.assertEqual(r.returncode, 0, f"qpk {args[0]}:\n{said[-1500:]}")
