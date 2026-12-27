@@ -155,6 +155,23 @@ pub fn isSafeName(s: []const u8) bool {
     return true;
 }
 
+fn envIdentByte(c: u8) u8 {
+    return if (std.ascii.isAlphanumeric(c)) std.ascii.toUpper(c) else '_';
+}
+
+/// The part of the `QPK_*` variable names of `qpk run` that stands for the dependency `name`.
+pub fn envIdent(a: Allocator, name: []const u8) Allocator.Error![]u8 {
+    const out = try a.dupe(u8, name);
+    for (out) |*c| c.* = envIdentByte(c.*);
+    return out;
+}
+
+fn sameEnvIdent(x: []const u8, y: []const u8) bool {
+    if (x.len != y.len) return false;
+    for (x, y) |cx, cy| if (envIdentByte(cx) != envIdentByte(cy)) return false;
+    return true;
+}
+
 /// Single owner for validating root `package.name` values (#1300).
 /// Called by `Manifest.initDefault` (`qpk init`) and `Manifest.parseFromYaml`.
 pub fn validatePackageName(name: []const u8) error{InvalidName}!void {
@@ -1410,6 +1427,14 @@ pub const DepSpec = struct {
         return false;
     }
 
+    /// Whether some endpoint installs both dependencies.
+    fn sharesEndpoint(self: *const DepSpec, other: *const DepSpec) bool {
+        if (self.endpoints.items.len == 0 or other.endpoints.items.len == 0) return true;
+        for (self.endpoints.items) |ep| if (std.mem.eql(u8, ep, "default") or other.matchesEndpoint(ep)) return true;
+        for (other.endpoints.items) |ep| if (std.mem.eql(u8, ep, "default") or self.matchesEndpoint(ep)) return true;
+        return false;
+    }
+
     /// The single effective adapter view applied by both the installer and
     /// `baseIdentityDigest`. Matches install precedence: an inline `adapter_overlay`
     /// (including an empty `adapter: {}`, which disables Tier 1 native detection)
@@ -1670,6 +1695,21 @@ pub const Manifest = struct {
         return null;
     }
 
+    /// Takes over `dep`, unless it returns an error. Refuses a second dependency with the same name,
+    /// and one whose `qpk run` variables have the same names as those of another dependency.
+    pub fn addDep(self: *Manifest, a: Allocator, dep: DepSpec) !void {
+        for (self.deps.items) |*other| {
+            if (std.mem.eql(u8, other.name, dep.name)) return error.InvalidManifest;
+            if (!sameEnvIdent(other.name, dep.name) or !other.sharesEndpoint(&dep)) continue;
+            std.debug.print(
+                "qpk: '{s}' and '{s}' would get the same variable names in `qpk run`; rename one of the two dependencies\n",
+                .{ other.name, dep.name },
+            );
+            return error.InvalidManifest;
+        }
+        try self.deps.append(a, dep);
+    }
+
     pub fn removeDep(self: *Manifest, name: []const u8) bool {
         for (self.deps.items, 0..) |*d, i| {
             if (std.mem.eql(u8, d.name, name)) {
@@ -1849,14 +1889,12 @@ pub const Manifest = struct {
                     const shorthand = ekv.value_ptr.asString(ekv.key_ptr.*, null) catch return error.InvalidManifest;
                     var dep = try parseShorthandSpec(allocator, shorthand, ekv.key_ptr.*, kind);
                     errdefer dep.deinit(allocator);
-                    if (self.findDepConst(dep.name) != null) return error.InvalidManifest;
-                    try self.deps.append(allocator, dep);
+                    try self.addDep(allocator, dep);
                 },
                 .map => |*dmap| {
                     var dep = try parseDepFromMap(allocator, ekv.key_ptr.*, kind, dmap);
                     errdefer dep.deinit(allocator);
-                    if (self.findDepConst(dep.name) != null) return error.InvalidManifest;
-                    try self.deps.append(allocator, dep);
+                    try self.addDep(allocator, dep);
                 },
                 else => return error.InvalidManifest,
             }
@@ -2570,7 +2608,9 @@ fn isBackendFilesSection(section: []const u8) bool {
     return false;
 }
 
-fn isKnownQpkPathsSection(section: []const u8) bool {
+/// The one list of the sections in `scripts/qpk-paths.tsv`. The build of qpk refuses a table with
+/// any other section; the shell scripts read only the sections that they use.
+pub fn isKnownQpkPathsSection(section: []const u8) bool {
     if (isBackendFilesSection(section)) return true;
     return std.mem.eql(u8, section, "qpk_packages") or std.mem.eql(u8, section, "qpk_archive") or
         std.mem.eql(u8, section, "quickdevice_files") or std.mem.eql(u8, section, "qsrv_files");
@@ -2662,8 +2702,8 @@ pub fn freePathList(a: Allocator, paths: [][]u8) void {
 }
 
 /// The paths of `section` in the table of another commit, or null when it has no such section.
-/// That commit may have sections that this qpk does not know, so only this one is read. The caller
-/// checks the paths.
+/// That commit may have sections, and rows of other forms, that this qpk does not know, so only the
+/// rows of this section are read. The caller checks the paths.
 pub fn sectionPathsAlloc(a: Allocator, raw: []const u8, section: []const u8) error{ OutOfMemory, InvalidQpkPaths }!?[][]u8 {
     var out: std.ArrayListUnmanaged([]u8) = .empty;
     errdefer {
@@ -2674,10 +2714,11 @@ pub fn sectionPathsAlloc(a: Allocator, raw: []const u8, section: []const u8) err
     while (it.next()) |raw_line| {
         const line = std.mem.trimEnd(u8, raw_line, "\r");
         if (line.len == 0 or line[0] == '#') continue;
-        const tab = std.mem.indexOfScalar(u8, line, '\t') orelse return error.InvalidQpkPaths;
-        if (!std.mem.eql(u8, line[0..tab], section)) continue;
+        const name_end = std.mem.indexOfAny(u8, line, "\t ") orelse line.len;
+        if (!std.mem.eql(u8, line[0..name_end], section)) continue;
+        if (name_end == line.len or line[name_end] != '\t') return error.InvalidQpkPaths;
         try out.ensureUnusedCapacity(a, 1);
-        out.appendAssumeCapacity(try a.dupe(u8, line[tab + 1 ..]));
+        out.appendAssumeCapacity(try a.dupe(u8, line[name_end + 1 ..]));
     }
     if (out.items.len == 0) return null;
     return try out.toOwnedSlice(a);
@@ -2685,7 +2726,7 @@ pub fn sectionPathsAlloc(a: Allocator, raw: []const u8, section: []const u8) err
 
 test "error-path: sectionPathsAlloc" {
     const qsgate = @import("qsgate");
-    const raw = "# table\nnew_files\tpackages/x\ndemo_files\tLICENSE\ndemo_files\tpackages/demo\r\n";
+    const raw = "# table\nnew_files\tpackages/x\n[another form]\nnew_files packages/y\ndemo_files\tLICENSE\ndemo_files\tpackages/demo\r\n";
     const runs = try qsgate.run(struct {
         fn body(a: Allocator, text: []const u8) !void {
             const got = (try sectionPathsAlloc(a, text, "demo_files")).?;
@@ -2695,7 +2736,9 @@ test "error-path: sectionPathsAlloc" {
     }.body, .{raw});
     try std.testing.expect(runs >= 2);
     try std.testing.expect((try sectionPathsAlloc(std.testing.allocator, raw, "other_files")) == null);
-    try std.testing.expectError(error.InvalidQpkPaths, sectionPathsAlloc(std.testing.allocator, "demo_files packages/demo\n", "demo_files"));
+    for ([_][]const u8{ "demo_files packages/demo\n", "demo_files\n" }) |bad| {
+        try std.testing.expectError(error.InvalidQpkPaths, sectionPathsAlloc(std.testing.allocator, bad, "demo_files"));
+    }
 }
 
 /// Minimal repository file subsets required to build each modular backend plugin from source
@@ -5042,6 +5085,41 @@ test "hashField frames u64 little-endian length then bytes" {
     expected_h.final(&expected);
 
     try std.testing.expectEqualSlices(u8, &expected, &actual);
+}
+
+test "error-path: envIdent, Manifest.addDep" {
+    const qsgate = @import("qsgate");
+    const gpa = std.testing.allocator;
+    for ([_][]const u8{
+        "libs:\n  foo-bar: path:../a\n  foo_bar: path:../b\n",
+        "libs:\n  Foo: path:../a\n  foo: path:../b\n",
+        // QPK_ENTRY_FOO_BAR_LIB has no kind in it.
+        "libs:\n  foo-bar: path:../a\nkernels:\n  foo.bar: path:../b\n",
+        // `cuda` also covers `cuda-sm86`.
+        "libs:\n  foo-bar:\n    source: path\n    path: ../a\n    endpoints: [cuda]\n" ++
+            "  foo_bar:\n    source: path\n    path: ../b\n    endpoints: [metal, cuda-sm86]\n",
+    }) |bad| {
+        try std.testing.expectError(error.InvalidManifest, Manifest.parseFromYaml(gpa, bad));
+    }
+    // No endpoint installs both of these.
+    const apart = "libs:\n  foo-bar:\n    source: path\n    path: ../a\n    endpoints: [cuda]\n" ++
+        "  foo_bar:\n    source: path\n    path: ../b\n    endpoints: [metal]\n";
+    const runs = try qsgate.run(struct {
+        fn check(a: Allocator, text: []const u8) !void {
+            var m = try Manifest.parseFromYaml(a, text);
+            defer m.deinit();
+            {
+                var dep = try parseShorthandSpec(a, "path:../c", "other", .lib);
+                errdefer dep.deinit(a);
+                try m.addDep(a, dep);
+            }
+            try std.testing.expectEqual(@as(usize, 3), m.deps.items.len);
+            const ident = try envIdent(a, "foo-Bar.2");
+            defer a.free(ident);
+            try std.testing.expectEqualStrings("FOO_BAR_2", ident);
+        }
+    }.check, .{apart});
+    try std.testing.expect(runs >= 2);
 }
 
 test "DepKind.SECTION_KEYS drives manifest sections and fromString" {

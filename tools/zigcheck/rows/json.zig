@@ -3,7 +3,7 @@
 //!
 //! Enforces that all non-test JSON parsing (`std.json.parseFromSlice*`,
 //! `std.json.parseFromTokenSource*`, `std.json.Value.jsonParse*`, and nesting-depth
-//! helpers) goes through the single depth-bounded owner `packages/qsyaml/src/json.zig`.
+//! helpers) goes through the single depth-bounded owner `packages/qsyaml/src/qs_json.zig`.
 
 const root = @import("../root.zig");
 const Row = root.Row;
@@ -14,7 +14,7 @@ pub const rows = [_]Row{
         .added_by = "#1708",
         .scope = &.{ "src/", "packages/", "tools/zigcheck/", "tests/abi_facts_tests.zig" },
         .owners = &.{
-            .{ .path = "packages/qsyaml/src/json.zig" },
+            .{ .path = "packages/qsyaml/src/qs_json.zig" },
         },
         .allow = &.{},
         .include_tests = false,
@@ -30,7 +30,7 @@ pub const rows = [_]Row{
     },
 };
 
-test "JSON-1 (#1708): std.json.parseFromSlice* and depth guards confined to packages/qsyaml/src/json.zig" {
+test "JSON-1 (#1708): std.json.parseFromSlice* and depth guards confined to packages/qsyaml/src/qs_json.zig" {
     const std = @import("std");
     const zc = @import("../root.zig");
     const th = @import("../tests.zig");
@@ -63,7 +63,7 @@ test "JSON-1 (#1708): std.json.parseFromSlice* and depth guards confined to pack
         defer r_bad.deinit(a);
         try std.testing.expect(hasFindingId(&r_bad, "JSON-1"));
 
-        var r_owner = try zc.checkSource(a, "packages/qsyaml/src/json.zig", src, &pair, NO_ALLOW);
+        var r_owner = try zc.checkSource(a, "packages/qsyaml/src/qs_json.zig", src, &pair, NO_ALLOW);
         defer r_owner.deinit(a);
         try std.testing.expect(!hasFindingId(&r_owner, "JSON-1"));
     }

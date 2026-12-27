@@ -1100,6 +1100,59 @@ test "fsopen: flock shared/exclusive/try_exclusive, renameExclusiveAtZ, read-onl
     try std.testing.expect(!(try fsopen.removeTreeAt(a, dst_parent.fd, "entryA")));
 }
 
+test "fsopen: tree walkers accept names with two dots inside and refuse a backslash" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmpRoot(a, &tmp);
+    defer a.free(root);
+    var root_dir = try fsopen.openDir(a, fsopen.CWD, root, .{ .source = .typed, .max_bytes = 0 });
+    defer root_dir.close();
+
+    try tmp.dir.createDirPath(io, "src/sub..dir");
+    try tmp.dir.createDirPath(io, "dst");
+    const names = [_][]const u8{ "a..b", "..c", "d..", "...", "sub..dir/e..f" };
+    for (names) |name| {
+        const path = try std.fmt.allocPrint(a, "src/{s}", .{name});
+        defer a.free(path);
+        try tmp.dir.writeFile(io, .{ .sub_path = path, .data = name });
+    }
+    {
+        var src = try fsopen.openDirBeneath(a, root_dir.fd, "src");
+        defer src.close();
+        var dst = try fsopen.openDirBeneath(a, root_dir.fd, "dst");
+        defer dst.close();
+        _ = try fsopen.cloneOrCopyTreeAt(a, src.fd, dst.fd, .{});
+        for (names) |name| {
+            const got = try fsopen.readAlloc(a, dst.fd, name, .{ .source = .project, .max_bytes = 64 });
+            defer a.free(got);
+            try std.testing.expectEqualStrings(name, got);
+        }
+        try fsopen.syncTreeAt(a, dst.fd);
+        try fsopen.chmodTreeReadOnlyAt(a, dst.fd);
+        try fsopen.chmodTreeWritableAt(a, dst.fd);
+    }
+    try std.testing.expect(try fsopen.removeTreeAt(a, root_dir.fd, "dst"));
+
+    // The entry itself, not only what is in it.
+    var staging = try fsopen.createAndOpenDirAt(a, root_dir.fd, "staging", 0o700);
+    defer staging.close();
+    try tmp.dir.createDirPath(io, "x..y");
+    try std.testing.expect(try fsopen.removeTreeViaStagingAt(a, root_dir.fd, "x..y", staging.fd, .any));
+    try tmp.dir.createDirPath(io, "x..y");
+    try std.testing.expect(try fsopen.removeTreeAt(a, root_dir.fd, "x..y"));
+    try std.testing.expectError(fsopen.Error.PathEscape, fsopen.removeTreeAt(a, root_dir.fd, ".."));
+    try std.testing.expectError(fsopen.Error.PathEscape, fsopen.removeTreeAt(a, root_dir.fd, "../src"));
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/bad\\name", .data = "x" });
+    var src = try fsopen.openDirBeneath(a, root_dir.fd, "src");
+    defer src.close();
+    var dst2 = try fsopen.createAndOpenDirAt(a, root_dir.fd, "dst2", 0o700);
+    defer dst2.close();
+    try std.testing.expectError(fsopen.Error.PathEscape, fsopen.cloneOrCopyTreeAt(a, src.fd, dst2.fd, .{}));
+}
+
 test "fsopen (#1877): removeTreeViaStagingAt removes only the expected entry and leaves nothing in staging" {
     const a = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -1286,6 +1339,61 @@ test "openLockFileAt, flockTry, pid line, openDirOptional, and existsNoFollowAt 
     try fsopen.createSymlinkAtZ(root_dir.fd, ".lock", ".sym-lock");
     try std.testing.expectError(fsopen.Error.IsSymlink, fsopen.openLockFileAt(a, root_dir.fd, ".sym-lock", false));
     try std.testing.expectError(fsopen.Error.IsSymlink, fsopen.openLockFileAt(a, root_dir.fd, ".sym-lock", true));
+}
+
+test "createNewFile: one of several creators wins, and an existing name stays as it is" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root_rel = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer a.free(root_rel);
+    var root_dir = try fsopen.openDir(a, fsopen.CWD, root_rel, .{ .source = .typed, .max_bytes = 0 });
+    defer root_dir.close();
+
+    const creators = 8;
+    const Round = struct {
+        dir_fd: fsopen.Fd,
+        name: []const u8,
+        ready: std.atomic.Value(u32) = .init(0),
+        winner: std.atomic.Value(u32) = .init(0),
+        wins: std.atomic.Value(u32) = .init(0),
+        failed: std.atomic.Value(u32) = .init(0),
+
+        fn create(self: *@This(), id: u8) void {
+            _ = self.ready.fetchAdd(1, .acq_rel);
+            while (self.ready.load(.acquire) < creators) std.atomic.spinLoopHint();
+            const created = fsopen.createNewFile(std.heap.c_allocator, self.dir_fd, self.name, &.{id}) catch {
+                _ = self.failed.fetchAdd(1, .acq_rel);
+                return;
+            };
+            if (!created) return;
+            _ = self.wins.fetchAdd(1, .acq_rel);
+            self.winner.store(id, .release);
+        }
+    };
+    for (0..100) |i| {
+        var name_buf: [16]u8 = undefined;
+        var round: Round = .{ .dir_fd = root_dir.fd, .name = try std.fmt.bufPrint(&name_buf, "new-{d}", .{i}) };
+        var threads: [creators]std.Thread = undefined;
+        for (&threads, 1..) |*t, id| t.* = try std.Thread.spawn(.{}, Round.create, .{ &round, @as(u8, @intCast(id)) });
+        for (threads) |t| t.join();
+        try std.testing.expectEqual(@as(u32, 0), round.failed.load(.acquire));
+        try std.testing.expectEqual(@as(u32, 1), round.wins.load(.acquire));
+        const text = try fsopen.readAlloc(a, root_dir.fd, round.name, .{ .source = .project, .max_bytes = 16 });
+        defer a.free(text);
+        try std.testing.expectEqualSlices(u8, &.{@as(u8, @intCast(round.winner.load(.acquire)))}, text);
+    }
+
+    // A link is an existing name too, also if it points nowhere.
+    try fsopen.createSymlinkAtZ(root_dir.fd, "nowhere", "link");
+    try std.testing.expect(!try fsopen.createNewFile(a, root_dir.fd, "link", "x"));
+    try std.testing.expect(!try fsopen.existsNoFollowAt(a, root_dir.fd, "nowhere"));
+
+    // No temporary file is left.
+    var dir = try std.Io.Dir.cwd().openDir(std.testing.io, root_rel, .{ .iterate = true });
+    defer dir.close(std.testing.io);
+    var it = dir.iterate();
+    while (try it.next(std.testing.io)) |entry| try std.testing.expect(std.mem.indexOf(u8, entry.name, "fsopen-") == null);
 }
 
 test "openLockFileAt and openAndLockAt: every opener gets a lock file that several create at once" {

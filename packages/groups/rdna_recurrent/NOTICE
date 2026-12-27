@@ -11,6 +11,16 @@ digest.
 
 --------------------------------------------------------------------------------
 ROCm/plasm (https://github.com/ROCm/plasm)
+Commit: 63fd4bb1407148209e4ceb8939e872fa95b6218f
+Source: arch/gfx1151/engines/qwen4ctx/gen_pf.py
+        arch/gfx1151/engines/qwen4ctx/gen_pf_hc.py
+Files:  kernels/gfx1151/{pf_gdn_scan_h,pf_conv_c,pf_hc_cn,pf_hc_silu,pf_misc_ple_gate,pf_misc_ple_conv,pf_misc_rowdot,pf_misc_rowcopy}.s
+        kernels/gfx1201/{pf_conv_c,pf_misc_ple_gate,pf_misc_ple_conv,pf_misc_rowdot,pf_misc_rowcopy}.s
+Copyright (C) 2026 Advanced Micro Devices, Inc.
+Licensed under the MIT License (same terms below).
+
+--------------------------------------------------------------------------------
+ROCm/plasm (https://github.com/ROCm/plasm)
 Commit: 03a86340fd07f29eeaeb0d4f21139b60143998b2 (ROCm/plasm PR #104)
 Files:  kernels/gfx1151/pf_gdn_scan.s
         kernels/gfx1201/pf_gdn_scan.s (GFX12 ISA translation of arch/gfx1151/engines/qwen4ctx/pf_gdn_scan.s)

@@ -42,11 +42,7 @@ while IFS=$'\t' read -r sec rel extra; do
     cuda_files) cuda_files+=("$rel") ;;
     hip_files) hip_files+=("$rel") ;;
     rdna4_files) rdna4_files+=("$rel") ;;
-    qpk_packages|qpk_archive|quickdevice_files|qsrv_files) ;;
-    *)
-      echo "check-metal-backend-files: unknown section '$sec' in $paths_tsv" >&2
-      exit 1
-      ;;
+    *) ;; # isKnownQpkPathsSection in packages/quickpack/src/manifest.zig owns the list of sections
   esac
 done < "$paths_tsv"
 [[ "${#metal_files[@]}" -gt 0 ]] || { echo "check-metal-backend-files: no metal_files rows in $paths_tsv" >&2; exit 1; }

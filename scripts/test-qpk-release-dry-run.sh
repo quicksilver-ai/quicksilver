@@ -209,6 +209,8 @@ qpk_archive	packages/quickterm
 qpk_archive	scripts/install-qpk.sh
 qpk_archive	scripts/qpk-paths.tsv
 EOF
+# qpk publish must know every other section of the real table too.
+grep -vE '^(#|qpk_packages|qpk_archive)' "$root/scripts/qpk-paths.tsv" >> "$fx_repo/scripts/qpk-paths.tsv"
 cat > "$fx_repo/packages/quickdevice/quickpack.yaml" <<EOF
 package:
   name: quickdevice
@@ -495,7 +497,7 @@ tar -C "$work/t5g" -czf "$work/t5g.tar.gz" .
 expect_fail "5g-missing-closure-file" "THIRD-PARTY-MLX.txt" \
   env -C "$fx_repo" "$qpk_bin" publish --check --package quickpack --source-archive "$work/t5g.tar.gz"
 
-# 5g2: unknown section in scripts/qpk-paths.tsv -> refused (matches scripts/qpk-source-archive.sh)!
+# 5g2: unknown section in scripts/qpk-paths.tsv -> refused!
 fx_badtsv="$work/fx-bad-tsv"
 cp -R "$fx_repo" "$fx_badtsv"
 printf 'bogus_section\tLICENSE\n' >> "$fx_badtsv/scripts/qpk-paths.tsv"
@@ -728,8 +730,6 @@ echo "PASS 5: all 23 negative/security checks passed (archive traversal/links/du
 # 6. Rehearse qsrv (`packages/quickserve`) with its monorepo closure archive to verify
 #    `publish: true` clears and isolated `qpk publish --check` surfaces the expected
 #    `mlx_serve_text` out-of-band adapter blocker (update once that blocker is resolved).
-qsrv_dir="$work/qsrv-closure"
-mkdir -p "$qsrv_dir"
 # The packages come from the build files: every "../<package>" that quickserve or one of its packages names.
 qsrv_pkgs=(packages/quickserve)
 for ((i = 0; i < ${#qsrv_pkgs[@]}; i++)); do # the list grows during the loop
@@ -737,8 +737,9 @@ for ((i = 0; i < ${#qsrv_pkgs[@]}; i++)); do # the list grows during the loop
     [[ " ${qsrv_pkgs[*]} " == *" packages/$dep "* ]] || qsrv_pkgs+=("packages/$dep")
   done < <(grep -hoE '"\.\./[a-z0-9_]+' "$root/${qsrv_pkgs[i]}/build.zig" "$root/${qsrv_pkgs[i]}/build.zig.zon" | cut -c5- | sort -u)
 done
-tar -C "$root" -cf - LICENSE recipes scripts/qpk-paths.tsv "${qsrv_pkgs[@]}" | tar -C "$qsrv_dir" -xf -
-tar -C "$qsrv_dir" -czf "$work/qsrv-0.1.0-source.tar.gz" .
+# Only committed files: an earlier build leaves folders such as .zig-cache in the working tree.
+git -C "$root" archive --format=tar.gz HEAD -- LICENSE recipes scripts/qpk-paths.tsv "${qsrv_pkgs[@]}" \
+  > "$work/qsrv-0.1.0-source.tar.gz"
 qsrv_out=""
 qsrv_rc=0
 qsrv_out=$("$work/extract-bin/qpk" publish --check --package quickserve --source-archive "$work/qsrv-0.1.0-source.tar.gz" 2>&1) || qsrv_rc=$?

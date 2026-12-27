@@ -273,7 +273,7 @@ pub const rows = [_]Row{
                 .remover = "none: test-only helper in *_tests.zig",
             },
             .{
-                .site = .{ .path = "src/c/objc_no_env_neg_check.zig", .decl = "runFixture" },
+                .site = .{ .path = "src/objc_no_env_neg_check.zig", .decl = "runFixture" },
                 .name = "argv",
                 .count = 7,
                 .reason = "negative compile-check tool invokes zig cc on Objective-C fixture",
