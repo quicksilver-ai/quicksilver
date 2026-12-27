@@ -1285,6 +1285,13 @@ pub const rows = [_]Row{
                 .remover = "none: audited typed source",
             },
             .{
+                .site = .{ .path = "packages/quickserve/src/tokenizer.zig", .decl = "dirIsMissing" },
+                .name = "typed",
+                .count = 1,
+                .reason = "CLI --model / weight directory existence check for the missing-directory diagnostic",
+                .remover = "none: audited typed source",
+            },
+            .{
                 .site = .{ .path = "packages/quickserve/src/openai.zig", .decl = "loadGenerationConfigPartial" },
                 .name = "entry",
                 .count = 1,

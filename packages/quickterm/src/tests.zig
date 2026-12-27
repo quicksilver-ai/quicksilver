@@ -123,6 +123,25 @@ test "quickterm: readChoiceOptional with null default rejects empty Enter and re
     }
 }
 
+test "quickterm: readChoiceOrNone returns null on Enter without a default, and still takes a number or a default" {
+    const gpa = std.testing.allocator;
+    const rows = [_]qt.ChoiceItem{ .{ .label = "a" }, .{ .label = "b" } };
+    const sections = [_]qt.ChoiceSection{.{ .heading = "Rows", .items = &rows }};
+    const cases = [_]struct { input: []const u8, default: ?usize, want: ?usize }{
+        .{ .input = "\n", .default = null, .want = null },
+        .{ .input = "9\n2\n", .default = null, .want = 1 },
+        .{ .input = "\n", .default = 1, .want = 1 },
+    };
+    for (cases) |c| {
+        var r = std.Io.Reader.fixed(c.input);
+        var aw: std.Io.Writer.Allocating = .init(gpa);
+        defer aw.deinit();
+        const sel = try qt.readChoiceOrNone(&r, &aw.writer, "Choose", &sections, c.default);
+        try std.testing.expectEqual(c.want, if (sel) |s| s.flat_index else null);
+        try std.testing.expectEqual(c.default == null, std.mem.indexOf(u8, aw.written(), "Pick [1-2], or press Enter for none: ") != null);
+    }
+}
+
 test "quickterm (#826 S1d golden): qpk backend menu and qsrv recipe menu share exact layout and canonical status-line format" {
     const gpa = std.testing.allocator;
 
