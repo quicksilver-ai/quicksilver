@@ -40,6 +40,7 @@ pub const ServerConfig = struct {
     head_read_timeout_ms: u32 = DEFAULT_HEAD_READ_TIMEOUT_MS,
     body_idle_timeout_ms: u32 = DEFAULT_BODY_IDLE_TIMEOUT_MS,
     keep_alive_idle_timeout_ms: u32 = DEFAULT_KEEP_ALIVE_IDLE_TIMEOUT_MS,
+    sse_keep_alive_ms: u32 = openai.DEFAULT_SSE_KEEP_ALIVE_MS,
     api_key: ?[]const u8 = null,
     sampling_defaults: qe.Sampling = .{},
     chat_template: tokenizer.TemplateStatus = .unavailable,
@@ -131,7 +132,28 @@ pub const HttpServer = struct {
         if (std.c.fcntl(fd, std.posix.F.SETFL, next) < 0) return error.Unexpected;
     }
 
-    fn acceptNonBlocking(listen_fd: std.posix.fd_t) error{AcceptFailed}!?std.Io.net.Stream {
+    pub const AcceptAction = enum {
+        retry_immediate,
+        ignore_connection,
+        backoff_transient,
+        fatal_listener,
+    };
+
+    /// Pure classifier for `accept(2)` errnos (#1822): distinguishes transient resource
+    /// exhaustion (`EMFILE`/`ENFILE`/`ENOBUFS`/`ENOMEM`) and per-connection aborts from
+    /// fatal listener errors so the accept loop never terminates permanently on FD exhaustion.
+    pub fn classifyAcceptErrno(e: anytype) AcceptAction {
+        return switch (e) {
+            .INTR => .retry_immediate,
+            .AGAIN, .CONNABORTED, .PROTO => .ignore_connection,
+            .MFILE, .NFILE, .NOBUFS, .NOMEM => .backoff_transient,
+            else => .fatal_listener,
+        };
+    }
+
+    const ACCEPT_BACKOFF_MS: i32 = 50;
+
+    fn acceptNonBlocking(listen_fd: std.posix.fd_t) error{ TransientResourceExhausted, AcceptFailed }!?std.Io.net.Stream {
         while (true) {
             var storage: std.c.sockaddr.storage = std.mem.zeroes(std.c.sockaddr.storage);
             var sa_len: std.c.socklen_t = @sizeOf(std.c.sockaddr.storage);
@@ -169,10 +191,11 @@ pub const HttpServer = struct {
                     .address = peer_addr,
                 } };
             }
-            switch (std.posix.errno(rc)) {
-                .INTR => continue,
-                .AGAIN, .CONNABORTED => return null,
-                else => return error.AcceptFailed,
+            switch (classifyAcceptErrno(std.posix.errno(rc))) {
+                .retry_immediate => continue,
+                .ignore_connection => return null,
+                .backoff_transient => return error.TransientResourceExhausted,
+                .fatal_listener => return error.AcceptFailed,
             }
         }
     }
@@ -369,7 +392,18 @@ pub const HttpServer = struct {
             if ((pfds[0].revents & (std.posix.POLL.ERR | std.posix.POLL.NVAL)) != 0) break;
             if ((pfds[0].revents & std.posix.POLL.IN) == 0) continue;
 
-            const stream = (acceptNonBlocking(listen_fd) catch break) orelse continue;
+            const stream = (acceptNonBlocking(listen_fd) catch |err| switch (err) {
+                error.TransientResourceExhausted => {
+                    // Back off briefly while polling only `wake_rfd` so the accept loop does not
+                    // busy-spin on the readable listener socket while still reacting immediately to `stop()`.
+                    var wake_pfd = [_]std.posix.pollfd{
+                        .{ .fd = wake_rfd, .events = std.posix.POLL.IN, .revents = 0 },
+                    };
+                    _ = std.posix.poll(&wake_pfd, ACCEPT_BACKOFF_MS) catch {};
+                    continue;
+                },
+                error.AcceptFailed => break,
+            }) orelse continue;
 
             const max_conn = @max(self.config.max_connections, 1);
             const fd = stream.socket.handle;
@@ -547,24 +581,34 @@ pub const HttpServer = struct {
             return;
         };
         const path = stripQuery(raw_target);
-        const content_length = req.head.content_length;
-        const transfer_encoding = req.head.transfer_encoding;
+
+        // Reject unsupported Expect values across all methods/routes before responding so
+        // bodyless GET/HEAD routes return 417 instead of dropping the connection in
+        // `std.http.Server.Request.respond`.
+        if (req.head.expect) |exp| {
+            if (!std.mem.eql(u8, exp, "100-continue")) {
+                openai.respondError(req, arena, .{
+                    .status = .expectation_failed,
+                    .message = "unsupported Expect header",
+                    .err_type = "invalid_request_error",
+                });
+                return;
+            }
+        }
 
         // Fail closed on GET/HEAD requests carrying a body (non-zero Content-Length or chunked
         // Transfer-Encoding) BEFORE routing (including unauthenticated GET /health) so
         // `std.http.Server.Request.discardBody` never blocks draining an arbitrary unread body
         // or panics on truncated/aborted keep-alive bodies.
-        const has_request_body = (content_length != null and content_length.? > 0) or transfer_encoding != .none;
-        if ((method == .GET or method == .HEAD) and has_request_body) {
-            if (content_length) |cl| {
-                if (cl > self.config.max_body_bytes) {
-                    openai.respondError(req, arena, .{
-                        .status = .payload_too_large,
-                        .message = "request body exceeds max_body_bytes limit",
-                        .err_type = "invalid_request_error",
-                    });
-                    return;
-                }
+        const request_body = takeRequestBody(req);
+        if ((method == .GET or method == .HEAD) and request_body != .none) {
+            if (request_body == .length and request_body.length > self.config.max_body_bytes) {
+                openai.respondError(req, arena, .{
+                    .status = .payload_too_large,
+                    .message = "request body exceeds max_body_bytes limit",
+                    .err_type = "invalid_request_error",
+                });
+                return;
             }
             openai.respondError(req, arena, .{
                 .status = .bad_request,
@@ -678,6 +722,7 @@ pub const HttpServer = struct {
             .clock = self.config.diag_clock,
             .footprint = self.config.diag_footprint,
             .sink = self.config.diag_sink orelse &self.default_diag_sink,
+            .sse_keep_alive_ms = self.config.sse_keep_alive_ms,
         };
 
         // POST /tokenize
@@ -690,7 +735,7 @@ pub const HttpServer = struct {
                 });
                 return;
             }
-            const body = readBodyOrRespond(req, deadline_reader, arena, content_length, self.config.max_body_bytes, client_fd) orelse return;
+            const body = readBodyOrRespond(req, deadline_reader, arena, request_body, self.config.max_body_bytes, client_fd) orelse return;
             openai.handleTokenize(req, arena, self.tok, body);
             return;
         }
@@ -705,7 +750,7 @@ pub const HttpServer = struct {
                 });
                 return;
             }
-            const body = readBodyOrRespond(req, deadline_reader, arena, content_length, self.config.max_body_bytes, client_fd) orelse return;
+            const body = readBodyOrRespond(req, deadline_reader, arena, request_body, self.config.max_body_bytes, client_fd) orelse return;
             var comp_diag = diag_ctx;
             comp_diag.t_after_body_wall_ns = std.Io.Clock.awake.now(self.io).nanoseconds;
             openai.handleCompletions(req, self.io, arena, self.allocator, self.host, self.tok, body, self.config.sampling_defaults, self.tracker(client_fd), comp_diag, self.config.prompt_logits_dump_enabled);
@@ -734,7 +779,7 @@ pub const HttpServer = struct {
                     return;
                 },
             };
-            const body = readBodyOrRespond(req, deadline_reader, arena, content_length, self.config.max_body_bytes, client_fd) orelse return;
+            const body = readBodyOrRespond(req, deadline_reader, arena, request_body, self.config.max_body_bytes, client_fd) orelse return;
             var chat_diag = diag_ctx;
             chat_diag.t_after_body_wall_ns = std.Io.Clock.awake.now(self.io).nanoseconds;
             chat_completions.handleChatCompletions(req, self.io, arena, self.allocator, self.host, self.tok, chat_tpl, body, self.config.sampling_defaults, self.tracker(client_fd), chat_diag);
@@ -925,17 +970,38 @@ const ConnectionReadDeadline = struct {
     }
 };
 
+const RequestBody = union(enum) {
+    none,
+    length: u64,
+    chunked,
+};
+
+/// The only place that decides whether a request has a body. For `.none` it also clears the
+/// framing fields of `req.head`, so neither qsrv nor std's `respond` makes a body reader or
+/// sends `100 Continue`.
+fn takeRequestBody(req: *std.http.Server.Request) RequestBody {
+    switch (req.head.transfer_encoding) {
+        .chunked => return .chunked,
+        .none => {},
+    }
+    const length = req.head.content_length orelse 0;
+    if (length > 0) return .{ .length = length };
+    req.head.content_length = null;
+    req.head.expect = null;
+    return .none;
+}
+
 fn readBodyOrRespond(
     req: *std.http.Server.Request,
     deadline_reader: *ConnectionReadDeadline,
     arena: Allocator,
-    content_length: ?u64,
+    request_body: RequestBody,
     max_body_bytes: usize,
     client_fd: std.posix.fd_t,
 ) ?[]u8 {
     deadline_reader.beginRequestBody();
     defer deadline_reader.endRequestRead();
-    return readBodyBounded(req, arena, content_length, max_body_bytes) catch |err| {
+    return readBodyBounded(req, arena, request_body, max_body_bytes) catch |err| {
         if (err == error.ReadFailed and deadline_reader.timeout_kind == .body) {
             openai.respondError(req, arena, .{
                 .status = .request_timeout,
@@ -1134,29 +1200,24 @@ fn readChunkedBodyBounded(
 fn readBodyBounded(
     req: *std.http.Server.Request,
     arena: Allocator,
-    content_length: ?u64,
+    request_body: RequestBody,
     max_body_bytes: usize,
 ) BodyReadError![]u8 {
-    const transfer_encoding = req.head.transfer_encoding;
-    if (transfer_encoding == .chunked) {
-        if (content_length != null) {
-            req.head.keep_alive = false;
-            req.server.reader.state = .closing;
-            return error.BadRequest;
-        }
-        return readChunkedBodyBounded(req, arena, max_body_bytes);
-    }
-    if (transfer_encoding != .none) {
+    const content_length = switch (request_body) {
+        .none => return &.{},
+        .chunked => {
+            if (req.head.content_length != null) {
+                req.head.keep_alive = false;
+                req.server.reader.state = .closing;
+                return error.BadRequest;
+            }
+            return readChunkedBodyBounded(req, arena, max_body_bytes);
+        },
+        .length => |n| n,
+    };
+    if (content_length > max_body_bytes) {
         req.head.keep_alive = false;
-        req.server.reader.state = .closing;
-        return error.BadRequest;
-    }
-
-    if (content_length) |cl| {
-        if (cl > max_body_bytes) {
-            req.head.keep_alive = false;
-            return error.PayloadTooLarge;
-        }
+        return error.PayloadTooLarge;
     }
 
     var transfer_buf: [8192]u8 = undefined;
@@ -1185,11 +1246,9 @@ fn readBodyBounded(
         }
         try out.appendSlice(arena, chunk[0..n]);
     }
-    if (content_length) |cl| {
-        if (out.items.len != cl) {
-            req.head.keep_alive = false;
-            return error.ReadFailed;
-        }
+    if (out.items.len != content_length) {
+        req.head.keep_alive = false;
+        return error.ReadFailed;
     }
     return out.items;
 }

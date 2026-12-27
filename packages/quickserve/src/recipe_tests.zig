@@ -217,6 +217,55 @@ test "S4 T1 & T2 & T9: recipe sets context on matching device only, flags beat r
     try std.testing.expect(std.mem.indexOf(u8, res_flags.options_json, "\"flash\":true") != null);
 }
 
+test "recipes (#1840, #1841): every spelling of serve gives the same values, and 0 never replaces a value" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var apple10 = try makeApple10Profile(gpa, false);
+    defer apple10.deinit(gpa);
+    const head = "recipe:\n  schema: 2\n{s}target:\n  vendor: apple\n  os: macos\n  arch: arm64\n{s}{s}\n{s}";
+
+    for ([_][]const u8{ "serve:", "\"serve\":", "'serve':", "serve :" }) |key| {
+        errdefer std.debug.print("key {s}\n", .{key});
+        const parent = try std.fmt.allocPrint(gpa, head, .{ "", "", key, "  context: 32768\n  max_concurrent: 2\n  engine_options:\n    kv_quant: q8\n" });
+        defer gpa.free(parent);
+        const child = try std.fmt.allocPrint(gpa, head, .{ "  extends: default\n", "  gpu_family: apple10\n", key, "  context: 0\n  max_concurrent: 0\n" });
+        defer gpa.free(child);
+        var rset = try qd.loadRecipesWithBuffers(gpa, io, &.{
+            .{ .path = "recipes/metal/default.yaml", .bytes = parent },
+            .{ .path = "recipes/metal/apple10.yaml", .bytes = child },
+        }, &.{}, "serve", null);
+        defer rset.deinit(gpa);
+        for ([_]?u32{ null, 0 }) |flag| {
+            var res = try qs.recipes.resolveServeConfig(gpa, .{
+                .device = &apple10,
+                .backend = "metal",
+                .set = &rset,
+                .flags = .{ .context = flag, .max_concurrent = flag },
+            }, null);
+            defer res.deinit(gpa);
+            try std.testing.expectEqual(@as(usize, 2), res.chain.len);
+            try std.testing.expectEqual(@as(u32, 32768), res.context);
+            try std.testing.expectEqual(@as(u32, 2), res.max_concurrent);
+            try std.testing.expectEqualStrings("{\"kv_quant\":\"q8\"}", res.options_json);
+            for (res.traces) |t| {
+                if (std.mem.eql(u8, t.key, "context") or std.mem.eql(u8, t.key, "max_concurrent"))
+                    try std.testing.expectEqualStrings("metal/default", t.source);
+            }
+        }
+
+        // The check of a relative path sees the block too.
+        const missing = try std.fmt.allocPrint(gpa, head, .{ "", "", key, "  engine_options:\n    table: ./no-such-file.bin\n" });
+        defer gpa.free(missing);
+        var mset = try qd.loadRecipesWithBuffers(gpa, io, &.{.{ .path = "recipes/metal/default.yaml", .bytes = missing }}, &.{}, "serve", null);
+        defer mset.deinit(gpa);
+        try std.testing.expectError(error.RelativePathMissing, qs.recipes.resolveServeConfig(gpa, .{
+            .device = &apple10,
+            .backend = "metal",
+            .set = &mset,
+        }, null));
+    }
+}
+
 test "S4 T3: unknown serve key, api_key, engine_settings, settings_json, recipe.name, folder/endpoint mismatch, and missing R4 relative path are refused" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
@@ -1558,6 +1607,47 @@ test "S4 project-overrides-package: project file overrides package/embedded reci
         defer res.deinit(gpa);
         try std.testing.expectEqual(@as(u32, 99999), res.context);
         try std.testing.expectEqual(qd.RecipeSource.project, res.chain[1].source);
+    }
+
+    // 2b. Project overrides only an ancestor recipe (`default.yaml`) while the leaf (`apple10.yaml`)
+    //     remains from the package: startup line must still report `source=project` (#1875).
+    {
+        try tmp.dir.createDirPath(io, "repo_parent/recipes/metal");
+        try tmp.dir.writeFile(io, .{ .sub_path = "repo_parent/quickpack.yaml", .data = "name: test-parent\n" });
+        try tmp.dir.writeFile(io, .{
+            .sub_path = "repo_parent/recipes/metal/default.yaml",
+            .data =
+            \\recipe:
+            \\  schema: 2
+            \\target:
+            \\  endpoint: metal
+            \\serve:
+            \\  context: 8192
+            \\
+            ,
+        });
+        const parent_dir = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/repo_parent", .{&tmp.sub_path});
+        defer gpa.free(parent_dir);
+
+        var rset = try qs.recipes.loadServeRecipeSetWithEmbedded(gpa, io, &embedded, null, parent_dir, null);
+        defer rset.deinit(gpa);
+        try std.testing.expectEqual(@as(usize, 2), rset.recipes.len);
+
+        var res = try qs.recipes.resolveServeConfig(gpa, .{
+            .device = &apple10,
+            .backend = "metal",
+            .set = &rset,
+        }, null);
+        defer res.deinit(gpa);
+        try std.testing.expectEqual(@as(usize, 2), res.chain.len);
+        try std.testing.expectEqual(qd.RecipeSource.project, res.chain[0].source);
+        try std.testing.expectEqual(qd.RecipeSource.package, res.chain[1].source);
+
+        var line: std.Io.Writer.Allocating = .init(gpa);
+        defer line.deinit();
+        try qs.recipes.formatStartupLine(gpa, &line.writer, &res);
+        try std.testing.expect(std.mem.indexOf(u8, line.written(), "source=project") != null);
+        try std.testing.expect(std.mem.indexOf(u8, line.written(), "source=package") == null);
     }
 
     // 3. Intra-project duplicate (`apple10.yaml` + `apple10.yml`) STILL fails closed with DuplicateEntry.
@@ -3742,6 +3832,18 @@ test "quickserve: warns in one line when an engine package brings no recipes" {
         defer log_buf.deinit();
         var rset = try qs.recipes.loadServeRecipeSetWithEmbeddedDetail(gpa, io, &.{}, null, null, null, null, &log_buf.writer);
         defer rset.deinit(gpa);
+        try std.testing.expectEqual(@as(usize, 0), log_buf.written().len);
+    }
+
+    // 6. Engine package WITH recipes that are ALL overridden by same-name project recipes -> silent
+    //    (must not emit a false "engine package contains no recipes" notice; #1875).
+    {
+        var log_buf: std.Io.Writer.Allocating = .init(gpa);
+        defer log_buf.deinit();
+        var rset = try qs.recipes.loadServeRecipeSetWithEmbeddedDetail(gpa, io, &.{}, pkg_with_recipes, proj_with_recipes, null, null, &log_buf.writer);
+        defer rset.deinit(gpa);
+        try std.testing.expectEqual(@as(usize, 1), rset.recipes.len);
+        try std.testing.expectEqual(qd.RecipeSource.project, rset.recipes[0].source);
         try std.testing.expectEqual(@as(usize, 0), log_buf.written().len);
     }
 }

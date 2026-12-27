@@ -73,7 +73,7 @@ pub const rows = [_]Row{
     },
     .{
         // Retired Phase 1 `Reservation` token (#1121 P1), scoped to the GPU memory/buffer/weights/
-        // mlx modules (excluding `src/kv/` so unrelated KV lease terminology stays unblocked).
+        // mlx modules (excluding `packages/quickcache/` so unrelated KV lease terminology stays unblocked).
         .id = "MEM-P1a",
         .added_by = "gpu-memory-class-1121-p1",
         .scope = &.{
@@ -82,6 +82,7 @@ pub const rows = [_]Row{
             "packages/quickweights/src/weights.zig",
             "src/root.zig",
             "src/ext/",
+            "packages/groups/llm/src/",
             "src/pool.zig",
             "src/arena.zig",
             "packages/quickmlx/src/",
@@ -286,7 +287,7 @@ test "MEM-P1 / MEM-P1a / MEM-P1b / MEM-P2 / MEM-P2a / MEM-P2b: bans retired P1/P
     }
 
     // 2. MEM-P1a refuses Reservation in memory/buffer/weights/root/ext/pool/arena/mlx, while
-    //    leaving src/kv/ free for unrelated KV reservation types.
+    //    leaving packages/quickcache/ free for unrelated KV reservation types.
     const p1a_rows = [_]zc.Row{mem_p1a};
     {
         const bad_res = "pub const Reservation = struct { bytes: u64 };\n";
@@ -301,7 +302,7 @@ test "MEM-P1 / MEM-P1a / MEM-P1b / MEM-P2 / MEM-P2a / MEM-P2b: bans retired P1/P
         var rep_kv: zc.Report = .{};
         defer rep_kv.deinit(a);
         try zc.rules.checkBytes(a, "src/device_facts.zig", "pub const Lease = struct {};\n", &p1a_rows, NO_ALLOW, &st, &rep_kv);
-        try zc.rules.checkBytes(a, "src/kv/ledger.zig", bad_res, &p1a_rows, NO_ALLOW, &st, &rep_kv);
+        try zc.rules.checkBytes(a, "packages/quickcache/src/ledger.zig", bad_res, &p1a_rows, NO_ALLOW, &st, &rep_kv);
         try st.finalize(a, &p1a_rows, NO_ALLOW, &rep_kv);
         try std.testing.expectEqual(@as(usize, 0), rep_kv.findings.items.len);
     }

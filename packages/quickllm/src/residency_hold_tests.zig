@@ -4,6 +4,7 @@
 const std = @import("std");
 const qs = @import("quicksilver");
 const quickllm = @import("quickllm");
+const quickcache = @import("quickcache");
 const quickweights = @import("quickweights");
 const hal = qs.backend;
 const Error = qs.Error;
@@ -17,6 +18,9 @@ const createFakeHc = fake_backend.createFakeHc;
 const createQueueHc = fake_backend.createQueueHc;
 const sharedFakeFacts = fake_backend.sharedFakeFacts;
 const StepKvTestEnv = fake_backend.StepKvTestEnv;
+
+/// For the pools with one layer, two heads of 16 values and pages of 4 tokens.
+const ONE_LAYER_PAGE_BYTES: u64 = quickllm.kv_pool.KvPool.bytesPerPage(.{ .num_layers = 1, .num_kv_heads = 2, .head_dim = 16 }, 4) catch unreachable;
 
 // ── Test 16: llm.Step checked Busy refusal (no silent mark leak) ─────────────
 
@@ -511,7 +515,7 @@ test "#225 Part 3: Step KV lease normal submit+wait, finish-without-wait, duplic
     var arena2 = try env2.ctx.createArena(16384);
     defer arena2.deinit();
 
-    var ledger = try qs.kv.Ledger.init(alloc, .{
+    var ledger = try quickcache.Ledger.init(alloc, .{
         .max_slots = 4,
         .num_pages = 8,
         .page_size = 4,
@@ -529,7 +533,7 @@ test "#225 Part 3: Step KV lease normal submit+wait, finish-without-wait, duplic
     defer pool.deinit();
 
     // A second KvPool on a different Context/queue MUST fail closed at init with WrongQueue.
-    try std.testing.expectError(qs.kv.Error.WrongQueue, quickllm.kv_pool.KvPool.init(alloc, &env2.ctx, &ledger, .{
+    try std.testing.expectError(quickcache.Error.WrongQueue, quickllm.kv_pool.KvPool.init(alloc, &env2.ctx, &ledger, .{
         .num_layers = 2,
         .num_kv_heads = 2,
         .head_dim = 16,
@@ -554,7 +558,7 @@ test "#225 Part 3: Step KV lease normal submit+wait, finish-without-wait, duplic
         try std.testing.expectEqual(@as(u32, 1), ledger.stats().pinned_pages);
 
         // Duplicate bind on same Step refuses with ActiveLease.
-        try std.testing.expectError(qs.kv.Error.ActiveLease, step.bindKv(&pool, &.{.{ .seq = seq, .append = 1 }}, .{}));
+        try std.testing.expectError(quickcache.Error.ActiveLease, step.bindKv(&pool, &.{.{ .seq = seq, .append = 1 }}, .{}));
 
         // Second Context with a distinct queueId refuses with WrongQueue.
         {
@@ -562,7 +566,7 @@ test "#225 Part 3: Step KV lease normal submit+wait, finish-without-wait, duplic
             const raw_cb2 = FakeBackend.g_last_cb.load(.acquire).?;
             defer std.heap.c_allocator.destroy(raw_cb2);
             defer other_step.deinit();
-            try std.testing.expectError(qs.kv.Error.WrongQueue, other_step.bindKv(&pool, &.{.{ .seq = seq, .append = 1 }}, .{}));
+            try std.testing.expectError(quickcache.Error.WrongQueue, other_step.bindKv(&pool, &.{.{ .seq = seq, .append = 1 }}, .{}));
         }
 
         try step.submit();
@@ -570,7 +574,7 @@ test "#225 Part 3: Step KV lease normal submit+wait, finish-without-wait, duplic
         _ = try step.wait();
 
         try std.testing.expect(!step.hasKvLease());
-        try std.testing.expectEqual(@as(?qs.kv.LeaseView, null), step.kvLeaseView());
+        try std.testing.expectEqual(@as(?quickcache.LeaseView, null), step.kvLeaseView());
         try std.testing.expectEqual(@as(u32, 0), ledger.stats().active_leases);
         try std.testing.expectEqual(@as(u32, 0), ledger.stats().pinned_pages);
         try std.testing.expectEqual(@as(u32, 3), try ledger.seqLen(seq));
@@ -612,7 +616,7 @@ test "#225 Part 3: Step KV lease cancel on unsubmitted finish, failed submit (B1
     var arena = try env.ctx.createArena(16384);
     defer arena.deinit();
 
-    var ledger = try qs.kv.Ledger.init(alloc, .{
+    var ledger = try quickcache.Ledger.init(alloc, .{
         .max_slots = 4,
         .num_pages = 8,
         .page_size = 4,
@@ -670,7 +674,7 @@ test "#225 Part 3: Step KV lease cancel on unsubmitted finish, failed submit (B1
         try std.testing.expect(!step.hasKvLease());
         try std.testing.expectEqual(@as(u32, 0), ledger.stats().active_leases);
         try std.testing.expectEqual(free_before, ledger.stats().free_pages);
-        try std.testing.expectEqual(qs.kv.SeqState.live, try ledger.seqState(seq_b));
+        try std.testing.expectEqual(quickcache.SeqState.live, try ledger.seqState(seq_b));
         try std.testing.expectEqual(@as(u32, 2), try ledger.seqLen(seq_b));
     }
 
@@ -690,7 +694,7 @@ test "#225 Part 3: Step KV lease cancel on unsubmitted finish, failed submit (B1
         try step.finish();
         try std.testing.expect(!step.hasKvLease());
         try std.testing.expectEqual(free_before, ledger.stats().free_pages);
-        try std.testing.expectEqual(qs.kv.SeqState.live, try ledger.seqState(seq_b));
+        try std.testing.expectEqual(quickcache.SeqState.live, try ledger.seqState(seq_b));
         try std.testing.expectEqual(@as(u32, 2), try ledger.seqLen(seq_b));
     }
 
@@ -723,7 +727,7 @@ test "#225 Part 3: Step KV lease cancel on unsubmitted finish, failed submit (B1
         try std.testing.expect(!step1.hasKvLease());
         try std.testing.expectEqual(@as(u32, 0), ledger.stats().active_leases);
         try std.testing.expectEqual(free_before, ledger.stats().free_pages);
-        try std.testing.expectEqual(qs.kv.SeqState.live, try ledger.seqState(seq_b));
+        try std.testing.expectEqual(quickcache.SeqState.live, try ledger.seqState(seq_b));
 
         // A second Step binding seq_b BEFORE step1.deinit() runs sees clean len=2 and commits cleanly.
         var step2 = try quickllm.llm.Step.begin(&env.ctx, &arena);
@@ -778,7 +782,7 @@ test "#225 Part 3: Step KV lease terminal GPU error (!isFaulted) vs Case B delay
         var arena = try env.ctx.createArena(16384);
         defer arena.deinit();
 
-        var ledger = try qs.kv.Ledger.init(alloc, .{
+        var ledger = try quickcache.Ledger.init(alloc, .{
             .max_slots = 4,
             .num_pages = 8,
             .page_size = 4,
@@ -813,7 +817,7 @@ test "#225 Part 3: Step KV lease terminal GPU error (!isFaulted) vs Case B delay
         try std.testing.expect(!ledger.isFaulted());
         try std.testing.expectEqual(@as(u32, 0), ledger.stats().active_leases);
         try std.testing.expectEqual(@as(u32, 0), ledger.stats().pinned_pages);
-        try std.testing.expectEqual(qs.kv.SeqState.failed, try ledger.seqState(seq));
+        try std.testing.expectEqual(quickcache.SeqState.failed, try ledger.seqState(seq));
 
         _ = try pool.end(seq, 0, null);
         try std.testing.expectEqual(@as(u32, 8), ledger.stats().free_pages);
@@ -834,7 +838,7 @@ test "#225 Part 3: Step KV lease terminal GPU error (!isFaulted) vs Case B delay
         var arena2 = try env.ctx.createArena(16384);
         defer arena2.deinit();
 
-        var ledger = try qs.kv.Ledger.init(alloc, .{
+        var ledger = try quickcache.Ledger.init(alloc, .{
             .max_slots = 4,
             .num_pages = 8,
             .page_size = 4,
@@ -893,8 +897,8 @@ test "#225 Part 3: Step KV lease terminal GPU error (!isFaulted) vs Case B delay
         try std.testing.expect(ledger.isFaulted());
         try std.testing.expectEqual(@as(u32, 0), ledger.stats().active_leases);
         try std.testing.expectEqual(free_while_pinned, ledger.stats().free_pages); // Pinned pages quarantined!
-        try std.testing.expectEqual(qs.kv.SeqState.failed, try ledger.seqState(seq1));
-        try std.testing.expectEqual(qs.kv.SeqState.failed, try ledger.seqState(seq2));
+        try std.testing.expectEqual(quickcache.SeqState.failed, try ledger.seqState(seq1));
+        try std.testing.expectEqual(quickcache.SeqState.failed, try ledger.seqState(seq2));
 
         // step2's cmd.wait() returning Ok on the already-faulted ledger must clear kv_lease cleanly (idempotent no-op).
         FakeBackend.g_fail_wait.store(false, .release);
@@ -915,7 +919,7 @@ test "#225 Part 3: Step KV lease terminal GPU error (!isFaulted) vs Case B delay
         var arena = try env.ctx.createArena(16384);
         defer arena.deinit();
 
-        var ledger = try qs.kv.Ledger.init(alloc, .{
+        var ledger = try quickcache.Ledger.init(alloc, .{
             .max_slots = 4,
             .num_pages = 8,
             .page_size = 4,
@@ -963,7 +967,7 @@ test "#225 Part 3: off-owner-thread Step.wait() and Step.finish() return Busy an
     var arena = try env.ctx.createArena(16384);
     defer arena.deinit();
 
-    var ledger = try qs.kv.Ledger.init(alloc, .{
+    var ledger = try quickcache.Ledger.init(alloc, .{
         .max_slots = 4,
         .num_pages = 8,
         .page_size = 4,
@@ -1037,7 +1041,7 @@ test "#225 Lane A: KvPool close (P08), Phase 1 table-alloc rollback, Phase 2 CoW
     var arena = try env.ctx.createArena(65536);
     defer arena.deinit();
 
-    var ledger = try qs.kv.Ledger.init(alloc, .{
+    var ledger = try quickcache.Ledger.init(alloc, .{
         .max_slots = 4,
         .num_pages = 8,
         .page_size = 4,
@@ -1068,7 +1072,7 @@ test "#225 Lane A: KvPool close (P08), Phase 1 table-alloc rollback, Phase 2 CoW
         defer s0.deinit();
         const l0 = try s0.bindKv(&pool, &.{.{ .seq = seq_a, .append = 4, .tokens = &pfx }}, .{});
         // P08: pool.close() MUST refuse while a lease is active.
-        try std.testing.expectError(qs.kv.Error.ActiveLease, pool.close());
+        try std.testing.expectError(quickcache.Error.ActiveLease, pool.close());
         // Out-of-range layer, mismatched lease id, and mismatched pool pointer MUST fail closed.
         const k_in = try arena.allocTensor(&.{ 4, 2, 16 }, .bfloat16);
         const v_in = try arena.allocTensor(&.{ 4, 2, 16 }, .bfloat16);
@@ -1077,7 +1081,7 @@ test "#225 Lane A: KvPool close (P08), Phase 1 table-alloc rollback, Phase 2 CoW
         bad_lease.id = l0.id + 99;
         try std.testing.expectError(Error.InvalidShape, s0.pagedAppend(bad_lease, 0, k_in, v_in));
         {
-            var other_ledger = try qs.kv.Ledger.init(alloc, .{
+            var other_ledger = try quickcache.Ledger.init(alloc, .{
                 .max_slots = 2,
                 .num_pages = 4,
                 .page_size = 4,
@@ -1155,7 +1159,7 @@ test "#225 Lane A: KvPool close (P08), Phase 1 table-alloc rollback, Phase 2 CoW
         try std.testing.expectEqual(@as(?qs.encoder.Phase, null), step.phase());
         try std.testing.expectEqual(@as(u32, 0), ledger.stats().active_leases);
         try std.testing.expectEqual(free_before, ledger.stats().free_pages);
-        try std.testing.expectEqual(qs.kv.SeqState.live, try ledger.seqState(seq_b));
+        try std.testing.expectEqual(quickcache.SeqState.live, try ledger.seqState(seq_b));
         try std.testing.expectEqual(@as(u32, 2), try ledger.seqLen(seq_b));
     }
 
@@ -1177,13 +1181,13 @@ test "#225 Lane A: KvPool close (P08), Phase 1 table-alloc rollback, Phase 2 CoW
     _ = try pool.end(seq_b, 0, null);
     try ledger.releaseRadixPage(pfx_pid);
     try pool.close();
-    try std.testing.expectError(qs.kv.Error.InvalidState, pool.open());
+    try std.testing.expectError(quickcache.Error.InvalidState, pool.open());
     {
         var step = try quickllm.llm.Step.begin(&env.ctx, &arena);
         const cb = FakeBackend.g_last_cb.load(.acquire).?;
         defer std.heap.c_allocator.destroy(cb);
         defer step.deinit();
-        try std.testing.expectError(qs.kv.Error.InvalidState, step.bindKv(&pool, &.{}, .{}));
+        try std.testing.expectError(quickcache.Error.InvalidState, step.bindKv(&pool, &.{}, .{}));
     }
     try ledger.close();
 }
@@ -1199,11 +1203,11 @@ test "#225 Lane A (D01): DoubleBufferedScheduler.submitAsync(*Step) completes KV
     var sched = try qs.ext.DoubleBufferedScheduler(quickllm.llm.Step).initWithContext(&env.ctx, 32768);
     defer sched.deinit();
 
-    var ledger = try qs.kv.Ledger.init(alloc, .{
+    var ledger = try quickcache.Ledger.init(alloc, .{
         .max_slots = 4,
         .num_pages = 8,
         .page_size = 4,
-        .bytes_per_page = 1024,
+        .bytes_per_page = ONE_LAYER_PAGE_BYTES,
         .state_kinds = .attention_only,
         .enforce_owner_thread = true,
     });
@@ -1280,7 +1284,7 @@ test "#225 Lane A (D01): DoubleBufferedScheduler.submitAsync(*Step) completes KV
     try std.testing.expectError(Error.CommandBufferExecutionFailed, sched.waitSlot(1));
     try std.testing.expect(sched.poisoned);
     try std.testing.expectEqual(@as(u32, 0), ledger.stats().active_leases);
-    try std.testing.expectEqual(qs.kv.SeqState.failed, try ledger.seqState(seq1));
+    try std.testing.expectEqual(quickcache.SeqState.failed, try ledger.seqState(seq1));
     try sched.finish();
     try std.testing.expect(sched.deinited);
 
@@ -1306,7 +1310,7 @@ test "#225 Lane A (D01): DoubleBufferedScheduler.submitAsync(*Step) completes KV
         var st_rb = try quickllm.llm.Step.begin(&env.ctx, &rb_arena);
         defer st_rb.deinit();
         _ = try st_rb.bindKv(&pool, &.{.{ .seq = s_rb, .append = 1, .tokens = &.{9} }}, .{});
-        try std.testing.expectError(qs.kv.Error.ActiveLease, pool.readLayerKv(0, kd, vd));
+        try std.testing.expectError(quickcache.Error.ActiveLease, pool.readLayerKv(0, kd, vd));
         try st_rb.finish();
 
         const OffRead = struct {
@@ -1316,7 +1320,7 @@ test "#225 Lane A (D01): DoubleBufferedScheduler.submitAsync(*Step) completes KV
             wrong_thread: bool = false,
             fn run(self: *@This()) void {
                 if (self.p.readLayerKv(0, self.kd, self.vd)) |_| {} else |err| {
-                    self.wrong_thread = (err == qs.kv.Error.WrongThread);
+                    self.wrong_thread = (err == quickcache.Error.WrongThread);
                 }
             }
         };
@@ -1327,7 +1331,7 @@ test "#225 Lane A (D01): DoubleBufferedScheduler.submitAsync(*Step) completes KV
 
         _ = try pool.end(s_rb, 0, null);
         try pool.close();
-        try std.testing.expectError(qs.kv.Error.InvalidState, pool.readLayerKv(0, kd, vd));
+        try std.testing.expectError(quickcache.Error.InvalidState, pool.readLayerKv(0, kd, vd));
     }
     try ledger.close();
 }
@@ -1340,11 +1344,11 @@ test "#225 Lane B (R01/R02/R04): Step.beginCapture, KvPool.replay padding/CoW/re
     try env.initInPlace(alloc);
     defer env.deinit(alloc);
 
-    var ledger = try qs.kv.Ledger.init(alloc, .{
+    var ledger = try quickcache.Ledger.init(alloc, .{
         .max_slots = 4,
         .num_pages = 8,
         .page_size = 4,
-        .bytes_per_page = 1024,
+        .bytes_per_page = ONE_LAYER_PAGE_BYTES,
         .state_kinds = .attention_only,
         .enforce_owner_thread = true,
     });
@@ -1357,11 +1361,11 @@ test "#225 Lane B (R01/R02/R04): Step.beginCapture, KvPool.replay padding/CoW/re
     });
     defer pool.deinit();
 
-    var ledger_other = try qs.kv.Ledger.init(alloc, .{
+    var ledger_other = try quickcache.Ledger.init(alloc, .{
         .max_slots = 2,
         .num_pages = 4,
         .page_size = 4,
-        .bytes_per_page = 1024,
+        .bytes_per_page = ONE_LAYER_PAGE_BYTES,
         .state_kinds = .attention_only,
         .enforce_owner_thread = true,
     });
@@ -1420,7 +1424,7 @@ test "#225 Lane B (R01/R02/R04): Step.beginCapture, KvPool.replay padding/CoW/re
             .reserved_patch_base = 2,
         });
         try std.testing.expect(!cap_step.hasKvLease());
-        try std.testing.expectEqual(@as(?qs.kv.LeaseView, null), cap_step.kvLeaseView());
+        try std.testing.expectEqual(@as(?quickcache.LeaseView, null), cap_step.kvLeaseView());
         try std.testing.expectEqual(@as(u32, 0), ledger.stats().active_leases);
 
         const q_rot = try cap_step.ropePagedAppend(cap_lease, 0, qkv_patch, null, null, pos_patch, rcfg);
@@ -1561,7 +1565,7 @@ test "#225 Lane B (R01/R02/R04): Step.beginCapture, KvPool.replay padding/CoW/re
         defer std.heap.c_allocator.destroy(cb_ovf);
         defer st_ovf.deinit();
         try std.testing.expectError(
-            qs.kv.Error.SequenceTooLong,
+            quickcache.Error.SequenceTooLong,
             pool.replay(&st_ovf, &graph, &.{.{ .seq = seq0, .append = 1, .tokens = &.{18} }}, &live_patches),
         );
         try std.testing.expectEqual(@as(u32, 0), ledger.stats().active_leases);

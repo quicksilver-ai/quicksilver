@@ -228,6 +228,21 @@ pub const MetadataAsset = struct {
     /// `binaries`), unparseable versions, or unattested hardware features render the asset
     /// non-matching (fail-closed -> falls back to source build).
     pub fn matchesHost(self: *const MetadataAsset, host: PrebuiltHost) bool {
+        return self.matchesExceptOsVersion(host) and (self.min_os == null or self.compareHostOs(host) != .lt);
+    }
+
+    /// True if only the host's macOS version is too old for this asset.
+    fn needsNewerMacos(self: *const MetadataAsset, host: PrebuiltHost) bool {
+        return self.matchesExceptOsVersion(host) and self.min_os != null and self.compareHostOs(host) == .lt;
+    }
+
+    /// Compares the host's macOS version with `min_os`; `matchesExceptOsVersion` checked that both parse.
+    fn compareHostOs(self: *const MetadataAsset, host: PrebuiltHost) std.math.Order {
+        const host_v = binary_inspect.parseVersion(host.os_version).?;
+        return binary_inspect.compareVersion(host_v, binary_inspect.parseVersion(self.min_os.?).?);
+    }
+
+    fn matchesExceptOsVersion(self: *const MetadataAsset, host: PrebuiltHost) bool {
         if (!self.is_prebuilt) return false;
         if (self.has_unknown_constraint) return false;
         const os_s = self.os orelse return false;
@@ -238,9 +253,8 @@ pub const MetadataAsset = struct {
         // min_os: required on macOS, disallowed on Linux.
         if (std.mem.eql(u8, os_s, "macos")) {
             const min_os_s = self.min_os orelse return false;
-            const req_v = binary_inspect.parseVersion(min_os_s) orelse return false;
-            const host_v = binary_inspect.parseVersion(host.os_version) orelse return false;
-            if (binary_inspect.compareVersion(host_v, req_v) == .lt) return false;
+            if (binary_inspect.parseVersion(min_os_s) == null) return false;
+            if (binary_inspect.parseVersion(host.os_version) == null) return false;
         } else if (self.min_os != null) {
             return false;
         }
@@ -466,9 +480,16 @@ pub const ReleaseMetadata = struct {
             };
         }
         const src = self.findSourceArchive() orelse return null;
+        var needed_os: ?[]const u8 = null;
+        for (self.assets.items) |*as| {
+            if (as.needsNewerMacos(host)) needed_os = minVersionStr(needed_os, as.min_os);
+        }
         return .{
             .asset = src,
-            .selection_note = try a.dupe(u8, SOURCE_FALLBACK_NO_MATCH_NOTE),
+            .selection_note = if (needed_os) |v|
+                try std.fmt.allocPrint(a, "ready-built package needs macOS {s} or newer (this machine runs macOS {s}): building from source, needs Zig 0.17.1", .{ v, host.os_version })
+            else
+                try a.dupe(u8, SOURCE_FALLBACK_NO_MATCH_NOTE),
         };
     }
 
@@ -561,6 +582,14 @@ pub const SelectedReleaseArchive = struct {
     abi: ?AbiSpec = null,
     binaries: []BinaryEntry = &.{},
     selection_note: []u8 = &.{},
+
+    /// Single owner of the locked `archive_sha256` rule for install replay and `--frozen`.
+    /// The lock pins the source archive, or (pre-D3) the ready-built asset that it names.
+    pub fn matchesLockedArchive(self: *const SelectedReleaseArchive, locked_name: ?[]const u8, locked_sha256: []const u8) bool {
+        if (std.ascii.eqlIgnoreCase(&self.source_sha256, locked_sha256)) return true;
+        const name = locked_name orelse return false;
+        return std.mem.eql(u8, name, self.asset_name) and std.ascii.eqlIgnoreCase(&self.sha256, locked_sha256);
+    }
 
     pub fn deinit(self: *SelectedReleaseArchive, a: Allocator) void {
         a.free(self.tag);
@@ -924,10 +953,6 @@ fn runGithubApiAlloc(
     return res;
 }
 
-fn isOfficialRepoSlug(slug: []const u8) bool {
-    return std.ascii.startsWithIgnoreCase(slug, "quicksilver-ai/");
-}
-
 fn slugOwner(slug: []const u8) ?[]const u8 {
     const slash = std.mem.indexOfScalar(u8, slug, '/') orelse return null;
     if (slash == 0) return null;
@@ -983,7 +1008,7 @@ pub fn verifyReleaseSignature(
     rel_pub_bytes_opt: ?[]const u8,
     tool_env: tools.EnvLookup,
 ) Error!SignatureVerdict {
-    const is_official = isOfficialRepoSlug(repo_slug);
+    const is_official = trust.isOfficialRepoSlug(repo_slug);
     const official_pin: []const u8 = if (comptime builtin.is_test)
         (host.unit_test_official_pin orelse OFFICIAL_RELEASE_KEY_SHA256)
     else
@@ -1003,7 +1028,7 @@ pub fn verifyReleaseSignature(
         }
         if (host.release_key_path != null) {
             std.debug.print(
-                "qpk: QPK_RELEASE_KEY is disabled in release builds; official quicksilver-ai/* releases use the compiled-in fingerprint and third-party publishers use ~/.config/qpk/allowed_signers (`qpk trust add`)\n",
+                "qpk: QPK_RELEASE_KEY is disabled in release builds; official quicksilver-ai/* releases use the compiled-in fingerprint and third-party publishers use ${{XDG_CONFIG_HOME:-~/.config}}/qpk/allowed_signers (`qpk trust add`)\n",
                 .{},
             );
             return error.InvalidReleaseSignature;
@@ -1542,7 +1567,21 @@ pub fn parseReleaseMetadataJsonAlloc(a: Allocator, raw_json: []const u8) Error!R
         .string => |s| s,
         else => return error.InvalidReleaseMetadata,
     };
-    if (pkg_s.len == 0 or ver_s.len == 0 or tag_s.len == 0 or !manifest.isFullCommitSha(commit_s) or !manifest.isSafeName(src_s)) {
+    if (pkg_s.len == 0 or tag_s.len == 0 or !manifest.isFullCommitSha(commit_s)) {
+        return error.InvalidReleaseMetadata;
+    }
+    if (!manifest.isSafeReleaseVersion(ver_s)) {
+        std.debug.print(
+            "qpk: release '{s}' has invalid version '{s}' ({s}); republish without +build metadata and within 128 characters\n",
+            .{ tag_s, ver_s, manifest.PACKAGE_NAME_RULES },
+        );
+        return error.InvalidReleaseMetadata;
+    }
+    if (!manifest.isSafeReleaseAssetName(src_s)) {
+        std.debug.print(
+            "qpk: release '{s}' has invalid source_archive '{s}' ({s}); republish with a shorter safe filename\n",
+            .{ tag_s, src_s, manifest.PACKAGE_NAME_RULES },
+        );
         return error.InvalidReleaseMetadata;
     }
 
@@ -1592,7 +1631,14 @@ pub fn parseReleaseMetadataJsonAlloc(a: Allocator, raw_json: []const u8) Error!R
             .string => |s| s,
             else => return error.InvalidReleaseMetadata,
         };
-        if (!manifest.isSafeName(name_s) or !isLowerHex64(sha_s)) return error.InvalidReleaseMetadata;
+        if (!manifest.isSafeReleaseAssetName(name_s)) {
+            std.debug.print(
+                "qpk: release '{s}' has invalid asset name '{s}' ({s}); republish with a shorter safe filename\n",
+                .{ tag_s, name_s, manifest.PACKAGE_NAME_RULES },
+            );
+            return error.InvalidReleaseMetadata;
+        }
+        if (!isLowerHex64(sha_s)) return error.InvalidReleaseMetadata;
         const is_prebuilt = std.mem.eql(u8, kind_s, "prebuilt");
         if (!is_prebuilt and !std.mem.eql(u8, kind_s, "source")) return error.InvalidReleaseMetadata;
         for (meta.assets.items) |prev| {
@@ -2140,12 +2186,12 @@ pub fn resolveVerifiedArchiveDirect(
     defer if (pem_bytes) |b| a.free(b);
     var pub_bytes: ?[]u8 = null;
     defer if (pub_bytes) |b| a.free(b);
-    if (isOfficialRepoSlug(slug) or (comptime ALLOW_TEST_RELEASE_KEY)) {
+    if (trust.isOfficialRepoSlug(slug) or (comptime ALLOW_TEST_RELEASE_KEY)) {
         const pem_url = try std.fmt.allocPrint(a, "{s}/{s}/release.pem", .{ dl_base, tag });
         defer a.free(pem_url);
         pem_bytes = try fetchOptionalReleaseFileAlloc(a, io, "GitHub release.pem fetch", pem_url, tool_env);
     }
-    if (!isOfficialRepoSlug(slug)) {
+    if (!trust.isOfficialRepoSlug(slug)) {
         const pub_url = try std.fmt.allocPrint(a, "{s}/{s}/release.pub", .{ dl_base, tag });
         defer a.free(pub_url);
         pub_bytes = try fetchOptionalReleaseFileAlloc(a, io, "GitHub release.pub fetch", pub_url, tool_env);
@@ -2288,11 +2334,7 @@ pub fn verifyFrozenEntryReleasePin(
             return error.ArchiveDigestMismatch;
         };
         defer sel.deinit(a);
-        const matches_source = std.ascii.eqlIgnoreCase(&sel.source_sha256, expected_arch_sha);
-        const matches_legacy_named = entry.archive_name != null and
-            std.mem.eql(u8, entry.archive_name.?, sel.asset_name) and
-            std.ascii.eqlIgnoreCase(&sel.sha256, expected_arch_sha);
-        if (!matches_source and !matches_legacy_named) {
+        if (!sel.matchesLockedArchive(entry.archive_name, expected_arch_sha)) {
             std.debug.print(
                 "qpk: frozen pin failed for '{s}': release '{s}' archive digest changed (locked={s}, remote_source={s})\n",
                 .{ entry.name, tag, expected_arch_sha, sel.source_sha256 },
@@ -3191,10 +3233,31 @@ test "release_fetch (#1641): prebuilt constraint matrix (min_os, gpu_families, a
     {
         var old_os = m5_host;
         old_os.os_version = "26.1";
+        const want_note = "ready-built package needs macOS 26.2 or newer (this machine runs macOS 26.1): building from source, needs Zig 0.17.1";
         var ch = (try qmeta.selectArchiveForHost(a, old_os, false)).?;
         defer ch.deinit(a);
         try std.testing.expect(!ch.asset.is_prebuilt);
-        try std.testing.expectEqualStrings(SOURCE_FALLBACK_NO_MATCH_NOTE, ch.selection_note);
+        try std.testing.expectEqualStrings(want_note, ch.selection_note);
+
+        // A replay of the default lock, which names no archive, does the same.
+        var replay = (try qmeta.selectLockedArchiveForHost(a, null, "qwen4", old_os, false)).?;
+        defer replay.deinit(a);
+        try std.testing.expect(!replay.asset.is_prebuilt);
+        try std.testing.expectEqualStrings(want_note, replay.selection_note);
+
+        // On the wrong GPU, a newer macOS would not help, so the note does not name it.
+        old_os.gpu_family = "apple9";
+        var other_gpu = (try qmeta.selectArchiveForHost(a, old_os, false)).?;
+        defer other_gpu.deinit(a);
+        try std.testing.expectEqualStrings(SOURCE_FALLBACK_NO_MATCH_NOTE, other_gpu.selection_note);
+
+        for ([_][]const u8{ "26.2", "26.2.1", "26.10", "27.0" }) |v| {
+            var new_os = m5_host;
+            new_os.os_version = v;
+            var ok = (try qmeta.selectArchiveForHost(a, new_os, false)).?;
+            defer ok.deinit(a);
+            try std.testing.expect(ok.asset.is_prebuilt);
+        }
     }
 
     // 3. Apple9 -> source fallback.
@@ -3747,4 +3810,30 @@ test "release_fetch (#1641): install Gate 3 verifyPrebuiltTreeAgainstManifest di
     );
     // Exact matching model ABI -> passes.
     try verifyPrebuiltTreeAgainstManifest(a, root_abs, &pkg_model, "macos", "arm64", "metal", .{ .engine_abi = 2, .model_abi = 3 }, .{ .engine_abi = 2, .model_abi = 3 }, "15.0", &mod_bins, "qwen4");
+}
+
+test "parseReleaseMetadataJsonAlloc (#1810): refuses +build and >128-char version or asset names" {
+    const a = std.testing.allocator;
+    const build_meta_json =
+        \\{"schema":1,"package":"d","version":"0.1.0+build.1","tag":"d-v0.1.0+build.1","commit":"0123456789abcdef0123456789abcdef01234567","source_archive":"d-0.1.0-source.tar.gz","assets":[{"name":"d-0.1.0-source.tar.gz","sha256":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","kind":"source"}]}
+    ;
+    try std.testing.expectError(error.InvalidReleaseMetadata, parseReleaseMetadataJsonAlloc(a, build_meta_json));
+
+    const long_ver_buf: [129]u8 = @splat('1');
+    const long_ver_json = try std.fmt.allocPrint(
+        a,
+        "{{\"schema\":1,\"package\":\"d\",\"version\":\"{s}\",\"tag\":\"d-v1\",\"commit\":\"0123456789abcdef0123456789abcdef01234567\",\"source_archive\":\"d-0.1.0-source.tar.gz\",\"assets\":[{{\"name\":\"d-0.1.0-source.tar.gz\",\"sha256\":\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\",\"kind\":\"source\"}}]}}",
+        .{&long_ver_buf},
+    );
+    defer a.free(long_ver_json);
+    try std.testing.expectError(error.InvalidReleaseMetadata, parseReleaseMetadataJsonAlloc(a, long_ver_json));
+
+    const long_src_buf: [129]u8 = @splat('a');
+    const long_src_json = try std.fmt.allocPrint(
+        a,
+        "{{\"schema\":1,\"package\":\"d\",\"version\":\"0.1.0\",\"tag\":\"d-v0.1.0\",\"commit\":\"0123456789abcdef0123456789abcdef01234567\",\"source_archive\":\"{s}.tar.gz\",\"assets\":[{{\"name\":\"{s}.tar.gz\",\"sha256\":\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\",\"kind\":\"source\"}}]}}",
+        .{ &long_src_buf, &long_src_buf },
+    );
+    defer a.free(long_src_json);
+    try std.testing.expectError(error.InvalidReleaseMetadata, parseReleaseMetadataJsonAlloc(a, long_src_json));
 }

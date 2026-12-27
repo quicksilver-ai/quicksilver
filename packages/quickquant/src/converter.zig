@@ -2,6 +2,7 @@
 //! converter across ALL 27 `quickquant` formats.
 
 const std = @import("std");
+const fsopen = @import("fsopen");
 const qs = @import("quicksilver");
 const qf = @import("quickformats");
 const quickweights = @import("quickweights");
@@ -11,6 +12,19 @@ const st_writer = @import("safetensors_writer.zig");
 const plans = @import("plans.zig");
 
 const Allocator = std.mem.Allocator;
+
+/// Formats the CLI error message for a failed `fsopen.replaceFileTracked` output write (#1860).
+/// When `renamed` is true, the target file was already atomically replaced and only the
+/// trailing parent-directory sync failed.
+pub fn formatWriteError(buf: []u8, out_path: []const u8, renamed: bool, err: fsopen.Error) []const u8 {
+    var w = std.Io.Writer.fixed(buf);
+    if (renamed) {
+        w.print("qquant convert: '{s}' written, folder sync failed: {s}", .{ out_path, @errorName(err) }) catch {};
+    } else {
+        w.print("qquant convert: failed to write '{s}': {s}", .{ out_path, @errorName(err) }) catch {};
+    }
+    return buf[0..w.end];
+}
 
 pub const InspectSummary = struct {
     num_tensors: usize = 0,
@@ -171,7 +185,7 @@ pub fn quantizeBf16Matrix(
 }
 
 /// Separate-buffer MLX Affine Q4-G64 layout (`weights [N, K/8] u32`, `scales [N, K/64] bf16`, `biases [N, K/64] bf16`)
-/// matching `quicksilver.ops.q4G64Gemm` directly.
+/// matching `quickgroup_ops_host.ops.q4G64Gemm` directly.
 pub const QuantizedQ4Matrix = struct {
     weights_u32: []u32,
     scales_bf16: []u16,
@@ -242,6 +256,14 @@ pub fn quantizeBf16MatrixQ4G64(
 
 pub fn isGgufOutputPath(out_path: []const u8) bool {
     return std.mem.endsWith(u8, out_path, ".gguf");
+}
+
+/// The model name for `general.name`: the name of the input file without its folder and without `.safetensors`.
+/// A folder in it would publish a local path, and the output would depend on how the path was typed (#1879).
+pub fn modelNameFromPath(in_path: []const u8) []const u8 {
+    const base = in_path[if (std.mem.lastIndexOfAny(u8, in_path, "/\\")) |i| i + 1 else 0..];
+    const ext = ".safetensors";
+    return if (base.len > ext.len and std.mem.endsWith(u8, base, ext)) base[0 .. base.len - ext.len] else base;
 }
 
 /// Validate `qquant convert` target path and plan options.

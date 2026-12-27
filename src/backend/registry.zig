@@ -1675,7 +1675,12 @@ pub fn loadBackendPlugin(path_z: [:0]const u8) Error!BackendKind {
         return Error.UnknownBackendLibrary;
     };
 
-    const image = plugin_boundary.open(path_z) catch {
+    const image = plugin_boundary.open(path_z) catch |err| {
+        if (err == error.HostOsTooOld) {
+            var pbuf: [160]u8 = undefined;
+            const prefix = std.fmt.bufPrint(&pbuf, "backend plugin {s}: ", .{plugin_boundary.lastOpenError()}) catch "backend plugin needs a newer macOS: ";
+            return failBackendLoad(declared, &local_diag, prefix, path_z, Error.PluginLoadFailed);
+        }
         return failBackendLoadDefault(declared, &local_diag, path_z, Error.PluginLoadFailed);
     };
     const sym = plugin_boundary.lookupSymbol(image, INIT_SYMBOL_V3) orelse {
@@ -1906,6 +1911,11 @@ fn scanBackendDir(dir_path: []const u8, is_store: bool) usize {
         @memcpy(path_buf[dir_path.len + 1 .. dir_path.len + 1 + name.len], name);
         path_buf[dir_path.len + 1 + name.len] = 0;
         const full_z: [:0]const u8 = path_buf[0 .. dir_path.len + 1 + name.len :0];
+        // Skip it before `open`: a library whose init has run stays in memory (#1871).
+        if (g_c_vtable_loaded[@backingInt(declared_kind)].load(.acquire)) {
+            std.log.warn("backend discovery skipped '{s}': {t}", .{ full_z, Error.AlreadyLoaded });
+            continue;
+        }
         const check_res = if (is_store)
             fsopen.checkLoadableInDir(allocator, dir.fd, name, .{ .source = .walk, .max_bytes = std.math.maxInt(usize) })
         else

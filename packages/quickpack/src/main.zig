@@ -2725,6 +2725,9 @@ fn validatePublishPackage(
     const is_scoped = is_subdir or is_monorepo_root;
     const git_tag = try semver.formatPublishTagAlloc(allocator, m.name, m.tag_prefix, target_ver, is_scoped);
     errdefer allocator.free(git_tag);
+    // Single owner (#1810): refuse +build metadata and >128-char derived source-archive names
+    // up front in both `--check` and `--apply` so publish never emits unreadable releases.
+    try manifest.validatePublishReleaseNames(allocator, m.name, target_ver, source_archive_path);
 
     var all_deps_bundled_in_archive = false;
     var unpacked_archive_dir: ?fsopen.Dir = null;
@@ -2887,9 +2890,17 @@ fn validatePublishPackage(
         return error.LicenseCheckFailed;
     }
 
-    const lic_s = m.license orelse "";
-    if (!std.mem.eql(u8, lic_s, "Apache-2.0")) {
-        std.debug.print("qpk publish: package.license must be Apache-2.0 (found '{s}')\n", .{lic_s});
+    const lic_s = std.mem.trim(u8, m.license orelse "", " \t\r\n");
+    const pub_remote_slug = try publish_release.resolveRemoteRepoSlugAlloc(allocator, io, worktree_top, remote, tools.EnvLookup.fromEnvironMap(env_map));
+    defer if (pub_remote_slug) |s| allocator.free(s);
+    const is_official_repo = if (pub_remote_slug) |s| trust.isOfficialRepoSlug(s) else false;
+    if (is_official_repo) {
+        if (!std.mem.eql(u8, lic_s, "Apache-2.0")) {
+            std.debug.print("qpk publish: package.license must be Apache-2.0 for official quicksilver-ai/* packages (found '{s}')\n", .{lic_s});
+            return error.InvalidLicensePolicy;
+        }
+    } else if (lic_s.len == 0 or license.classifySpdx(lic_s) == .unknown_or_missing) {
+        std.debug.print("qpk publish: package.license must be a valid SPDX license identifier (found '{s}')\n", .{lic_s});
         return error.InvalidLicensePolicy;
     }
 
@@ -3152,7 +3163,7 @@ fn cmdPublish(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     defer if (staged_source_archive) |sa| allocator.free(sa);
     if (source_archive) |raw_arch| {
         const base = std.fs.path.basename(raw_arch);
-        if (!manifest.isSafeName(base) or !std.mem.endsWith(u8, base, ".tar.gz")) {
+        if (!manifest.isSafeReleaseAssetName(base) or !std.mem.endsWith(u8, base, ".tar.gz")) {
             std.debug.print("qpk publish: --source-archive '{s}' must have a safe .tar.gz filename\n", .{raw_arch});
             return error.InvalidAsset;
         }
@@ -3339,6 +3350,14 @@ fn cmdPublish(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
         return error.InvalidArgs;
     }
     if (extra_assets.len > 0 and (check_only or tag_only)) {
+        const remote_slug = try publish_release.resolveRemoteRepoSlugAlloc(
+            allocator,
+            io,
+            wt.top,
+            remote,
+            ctx.cli_env.toolEnv(),
+        );
+        defer if (remote_slug) |s| allocator.free(s);
         try publish_release.validatePublishExtraAssets(
             allocator,
             io,
@@ -3346,10 +3365,27 @@ fn cmdPublish(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
             packages.items[0].version,
             packages.items[0].package_kind,
             packages.items[0].tag_prefix,
+            inspect_root,
+            remote_slug,
             stage_dir,
             extra_assets,
             ctx.cli_env.toolEnv(),
         );
+    }
+    if (check_only) {
+        if (sign_key) |sk| {
+            const check_slug = try publish_release.resolveRemoteRepoSlugAlloc(allocator, io, wt.top, remote, ctx.cli_env.toolEnv());
+            defer if (check_slug) |s| allocator.free(s);
+            var has_release_pem = false;
+            for (extra_assets) |spec| {
+                const raw_path = if (std.mem.indexOfScalar(u8, spec, '=')) |eq| spec[0..eq] else spec;
+                if (std.mem.eql(u8, std.fs.path.basename(raw_path), "release.pem")) {
+                    has_release_pem = true;
+                    break;
+                }
+            }
+            _ = try publish_release.validatePublishSigningKeyForRepo(allocator, sk, check_slug, has_release_pem);
+        }
     }
 
     if (!check_only and !tag_only) {
@@ -4453,6 +4489,10 @@ fn cmdTrustRemove(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
             ),
             trust.Error.InvalidPublisherName => std.debug.print("qpk trust: invalid publisher name '{s}'\n", .{publisher}),
             trust.Error.InvalidTrustOverride => std.debug.print("qpk trust: invalid --fingerprint (expected SHA256:<base64>)\n", .{}),
+            trust.Error.TrustedKeyNotFound => std.debug.print(
+                "qpk trust: no trusted key with fingerprint '{s}' found for publisher '{s}'\n",
+                .{ fp_opt orelse "", publisher },
+            ),
             trust.Error.SshKeygenNotFound => std.debug.print("qpk trust: ssh-keygen (OpenSSH >= 8.2) is required; install openssh-client\n", .{}),
             else => std.debug.print("qpk trust: failed to remove publisher '{s}' ({s})\n", .{ publisher, @errorName(err) }),
         }

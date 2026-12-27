@@ -517,7 +517,7 @@ test "gpu: Readback(f32) over landed Hold with CommandBuffer producer and late G
     const d = try case.dims(.{ .N = 19 });
     const N: usize = @intCast(d.N);
     const fill_tail = try case.output("fill_tail", .float32, &.{d.N}, .{
-        .layout = LS.fromContract(qs.ops.fill_f32_contract, .out, .vec4),
+        .layout = LS.fromContract(@import("quickgroup_ops_host").ops.fill_f32_contract, .out, .vec4),
     });
 
     // 1. Healthy CommandBuffer producer: GPU fills Readback(f32) + guarded output, commitAsync, read() awaits + returns 0-ULP slice.
@@ -528,8 +528,8 @@ test "gpu: Readback(f32) over landed Hold with CommandBuffer producer and late G
     var cb = try ctx.beginCommandBuffer(true);
     errdefer cb.release();
     var enc = try cb.beginCompute();
-    try qs.ops.fillAny(ctx.dev, &ctx.pipelines, &enc, rb_t, 3.25);
-    try qs.ops.fillAny(ctx.dev, &ctx.pipelines, &enc, fill_tail.tensor, 3.25);
+    try @import("quickgroup_ops_host").ops.fillAny(ctx.dev, &ctx.pipelines, &enc, rb_t, 3.25);
+    try @import("quickgroup_ops_host").ops.fillAny(ctx.dev, &ctx.pipelines, &enc, fill_tail.tensor, 3.25);
     rb.attachProducer(.{ .command_buffer = &cb });
     enc.end();
     try cb.commitAsync();
@@ -547,7 +547,7 @@ test "gpu: Readback(f32) over landed Hold with CommandBuffer producer and late G
     var cb2 = try ctx.beginCommandBuffer(true);
     errdefer cb2.release();
     var enc2 = try cb2.beginCompute();
-    try qs.ops.fillAny(ctx.dev, &ctx.pipelines, &enc2, rb2_t, 7.5);
+    try @import("quickgroup_ops_host").ops.fillAny(ctx.dev, &ctx.pipelines, &enc2, rb2_t, 7.5);
     enc2.end();
     try cb2.commitAsync();
     rb2.deinit(); // Drop CPU ref while cb2 is in flight!

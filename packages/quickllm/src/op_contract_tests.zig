@@ -5,6 +5,8 @@
 const std = @import("std");
 const qs = @import("quicksilver");
 const quickllm = @import("quickllm");
+const quickcache = @import("quickcache");
+const llm_host = @import("quickgroup_llm_host");
 
 const Error = qs.Error;
 const Tensor = qs.Tensor;
@@ -85,29 +87,29 @@ test "op_contract T1R: ext/llm ops refuse invalid args, forbidden overlaps, and 
 
         // Fails on main: Metal fusedGateUp previously accepted overlapping gate_up/out.
         CountingMock.resetCounts();
-        try std.testing.expectError(Error.InvalidShape, qs.ext.llm.fusedSwiglu(dev, &cache, &enc, gu, out_alias));
+        try std.testing.expectError(Error.InvalidShape, llm_host.llm.fusedSwiglu(dev, &cache, &enc, gu, out_alias));
         try std.testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
 
         CountingMock.resetCounts();
-        try std.testing.expectError(Error.InvalidShape, qs.ext.llm.fusedGeglu(dev, &cache, &enc, gu_odd, out));
-        try std.testing.expectError(Error.InvalidDType, qs.ext.llm.fusedSwiglu(dev, &cache, &enc, gu_f32, out));
-        try std.testing.expectError(Error.InvalidShape, qs.ext.llm.fusedSwiglu(dev, &cache, &enc, gu_strided, out));
-        try std.testing.expectError(Error.UnsupportedOperation, qs.ext.llm.fusedSwiglu(hip_dev, &cache, &enc, gu, out));
+        try std.testing.expectError(Error.InvalidShape, llm_host.llm.fusedGeglu(dev, &cache, &enc, gu_odd, out));
+        try std.testing.expectError(Error.InvalidDType, llm_host.llm.fusedSwiglu(dev, &cache, &enc, gu_f32, out));
+        try std.testing.expectError(Error.InvalidShape, llm_host.llm.fusedSwiglu(dev, &cache, &enc, gu_strided, out));
+        try std.testing.expectError(Error.UnsupportedOperation, llm_host.llm.fusedSwiglu(hip_dev, &cache, &enc, gu, out));
         try std.testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
 
         // CUDA route checks: unaligned byte_offset, overlapping output, inline tensor, and valid dispatch.
         const out_unaligned = makeBufTensor(0x20000, 1, &.{ 2, 4 }, .bfloat16);
         CountingMock.resetCounts();
-        try std.testing.expectError(Error.InvalidShape, qs.ext.llm.fusedSwiglu(cuda_dev, &cache, &enc, gu, out_unaligned));
-        try std.testing.expectError(Error.InvalidShape, qs.ext.llm.fusedGeglu(cuda_dev, &cache, &enc, gu, out_alias));
+        try std.testing.expectError(Error.InvalidShape, llm_host.llm.fusedSwiglu(cuda_dev, &cache, &enc, gu, out_unaligned));
+        try std.testing.expectError(Error.InvalidShape, llm_host.llm.fusedGeglu(cuda_dev, &cache, &enc, gu, out_alias));
         var inline_buf: [16]u16 = @splat(0);
         const gu_inline = try Tensor.initInline(&inline_buf, &.{ 2, 8 }, .bfloat16);
-        try std.testing.expectError(Error.UnsupportedOperation, qs.ext.llm.fusedSwiglu(cuda_dev, &cache, &enc, gu_inline, out));
+        try std.testing.expectError(Error.UnsupportedOperation, llm_host.llm.fusedSwiglu(cuda_dev, &cache, &enc, gu_inline, out));
         try std.testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
 
         CountingMock.resetCounts();
-        try qs.ext.llm.fusedSwiglu(dev, &cache, &enc, gu, out);
-        try qs.ext.llm.fusedGeglu(cuda_dev, &cache, &enc, gu, out);
+        try llm_host.llm.fusedSwiglu(dev, &cache, &enc, gu, out);
+        try llm_host.llm.fusedGeglu(cuda_dev, &cache, &enc, gu, out);
         try std.testing.expectEqual(@as(usize, 2), CountingMock.dispatch_calls);
         try std.testing.expectEqualStrings("qs_fus__llm_fused_gate_up_bf16", CountingMock.boundPipelines()[0]);
         try std.testing.expectEqualStrings("qs_llm_fused_gate_up_bf16", CountingMock.boundPipelines()[1]);
@@ -149,11 +151,11 @@ test "op_contract T1R: ext/llm ops refuse invalid args, forbidden overlaps, and 
         var kv_arena = try kv_ctx.createArena(65536);
         defer kv_arena.deinit();
 
-        var ledger = try qs.kv.Ledger.init(alloc, .{
+        var ledger = try quickcache.Ledger.init(alloc, .{
             .max_slots = 4,
             .num_pages = 4,
             .page_size = 4,
-            .bytes_per_page = 1024,
+            .bytes_per_page = try quickllm.kv_pool.KvPool.bytesPerPage(.{ .num_layers = 1, .num_kv_heads = 1, .head_dim = 8 }, 4),
             .state_kinds = .attention_only,
             .enforce_owner_thread = true,
         });
@@ -267,11 +269,11 @@ test "op_contract T1R: ext/llm ops refuse invalid args, forbidden overlaps, and 
         var kv_cuda_vt = CountingMock.makeVTable(.cuda);
         var cuda_ctx = try qs.Context.initForTest(alloc, &kv_cuda_vt, kv_facts);
         defer cuda_ctx.deinit();
-        var cuda_ledger = try qs.kv.Ledger.init(alloc, .{
+        var cuda_ledger = try quickcache.Ledger.init(alloc, .{
             .max_slots = 2,
             .num_pages = 4,
             .page_size = 4,
-            .bytes_per_page = 1024,
+            .bytes_per_page = try quickllm.kv_pool.KvPool.bytesPerPage(.{ .num_layers = 1, .num_kv_heads = 1, .head_dim = 8 }, 4),
             .state_kinds = .attention_only,
             .enforce_owner_thread = true,
         });
@@ -284,7 +286,7 @@ test "op_contract T1R: ext/llm ops refuse invalid args, forbidden overlaps, and 
         }));
         try std.testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
         // Ledger remains cleanly unbound because KvPool.init refused before allocating or binding.
-        try cuda_ledger.checkBindPool(cuda_ctx.queueId());
+        try cuda_ledger.checkBindPool(cuda_ctx.queueId(), cuda_ledger.config().bytes_per_page);
         try cuda_ledger.close();
 
         // Direct route-level CUDA 0-dispatch checks for the 3 paged KV kernels (N5 / T1R).
@@ -296,7 +298,7 @@ test "op_contract T1R: ext/llm ops refuse invalid args, forbidden overlaps, and 
         const sl_mock = makeBufTensor(0x2d000, 0, &.{1}, .int32);
         const attn_out_mock = makeBufTensor(0x2e000, 0, &.{ 1, 2, 2, 8 }, .bfloat16);
         CountingMock.resetCounts();
-        try std.testing.expectError(Error.UnsupportedOperation, qs.kv.kernels.dispatchRopePagedAppend(
+        try std.testing.expectError(Error.UnsupportedOperation, llm_host.kv.dispatchRopePagedAppend(
             cuda_dev,
             &cache,
             &enc,
@@ -310,7 +312,7 @@ test "op_contract T1R: ext/llm ops refuse invalid args, forbidden overlaps, and 
             vc_mock,
             .{ .hq = rcfg.hq, .hkv = 1, .head_dim = 8, .rope_dims = rcfg.rope_dims },
         ));
-        try std.testing.expectError(Error.UnsupportedOperation, qs.kv.kernels.dispatchPagedAppend(
+        try std.testing.expectError(Error.UnsupportedOperation, llm_host.kv.dispatchPagedAppend(
             cuda_dev,
             &cache,
             &enc,
@@ -320,7 +322,7 @@ test "op_contract T1R: ext/llm ops refuse invalid args, forbidden overlaps, and 
             kc_mock,
             vc_mock,
         ));
-        try std.testing.expectError(Error.UnsupportedOperation, qs.kv.kernels.dispatchPagedGqaAttention(
+        try std.testing.expectError(Error.UnsupportedOperation, llm_host.kv.dispatchPagedGqaAttention(
             cuda_dev,
             &cache,
             &enc,
@@ -337,7 +339,7 @@ test "op_contract T1R: ext/llm ops refuse invalid args, forbidden overlaps, and 
 
     // 4. moeRouteTopK
     {
-        const cfg: qs.ext.llm.MoeRouteConfig = .{ .top_k = 2 };
+        const cfg: llm_host.llm.MoeRouteConfig = .{ .top_k = 2 };
         const logits = makeBufTensor(0x30000, 0, &.{ 2, 8 }, .bfloat16);
         const bias = makeBufTensor(0x31000, 0, &.{8}, .float32);
         const ids = makeBufTensor(0x32000, 0, &.{ 2, 2 }, .int32);
@@ -347,14 +349,14 @@ test "op_contract T1R: ext/llm ops refuse invalid args, forbidden overlaps, and 
 
         // Fails on main: out_ids overlapping out_weights was not checked.
         CountingMock.resetCounts();
-        try std.testing.expectError(Error.InvalidShape, qs.ext.llm.moeRouteTopK(dev, &cache, &enc, logits, bias, ids, w_alias, cfg));
-        try std.testing.expectError(Error.InvalidDType, qs.ext.llm.moeRouteTopK(dev, &cache, &enc, logits, bias, ids, w_bf16, .{ .top_k = 2, .use_sigmoid = true }));
-        try std.testing.expectError(Error.UnsupportedOperation, qs.ext.llm.moeRouteTopK(cuda_dev, &cache, &enc, logits, bias, ids, w_f32, cfg));
+        try std.testing.expectError(Error.InvalidShape, llm_host.llm.moeRouteTopK(dev, &cache, &enc, logits, bias, ids, w_alias, cfg));
+        try std.testing.expectError(Error.InvalidDType, llm_host.llm.moeRouteTopK(dev, &cache, &enc, logits, bias, ids, w_bf16, .{ .top_k = 2, .use_sigmoid = true }));
+        try std.testing.expectError(Error.UnsupportedOperation, llm_host.llm.moeRouteTopK(cuda_dev, &cache, &enc, logits, bias, ids, w_f32, cfg));
         try std.testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
 
         CountingMock.resetCounts();
-        try qs.ext.llm.moeRouteTopK(dev, &cache, &enc, logits, bias, ids, w_f32, cfg);
-        try qs.ext.llm.moeRouteTopK(dev, &cache, &enc, logits, null, ids, w_bf16, cfg);
+        try llm_host.llm.moeRouteTopK(dev, &cache, &enc, logits, bias, ids, w_f32, cfg);
+        try llm_host.llm.moeRouteTopK(dev, &cache, &enc, logits, null, ids, w_bf16, cfg);
         try std.testing.expectEqual(@as(usize, 2), CountingMock.dispatch_calls);
         try std.testing.expectEqualStrings("qs_fus__llm_moe_route_topk_bf16", CountingMock.boundPipelines()[0]);
         try std.testing.expectEqualStrings("qs_fus__llm_moe_route_topk_bf16_out_bf16", CountingMock.boundPipelines()[1]);
@@ -370,14 +372,14 @@ test "op_contract T1R: ext/llm ops refuse invalid args, forbidden overlaps, and 
 
         // Fails on main: out_ids overlapping out_vals was not checked.
         CountingMock.resetCounts();
-        try std.testing.expectError(Error.InvalidShape, qs.ext.llm.greedyArgmax(dev, &cache, &enc, logits_bf, ids, vals_alias));
-        try std.testing.expectError(Error.InvalidDType, qs.ext.llm.greedyArgmax(dev, &cache, &enc, makeBufTensor(0x40000, 0, &.{ 2, 16 }, .float16), ids, vals));
-        try std.testing.expectError(Error.UnsupportedOperation, qs.ext.llm.greedyArgmax(cuda_dev, &cache, &enc, logits_bf, ids, vals));
+        try std.testing.expectError(Error.InvalidShape, llm_host.llm.greedyArgmax(dev, &cache, &enc, logits_bf, ids, vals_alias));
+        try std.testing.expectError(Error.InvalidDType, llm_host.llm.greedyArgmax(dev, &cache, &enc, makeBufTensor(0x40000, 0, &.{ 2, 16 }, .float16), ids, vals));
+        try std.testing.expectError(Error.UnsupportedOperation, llm_host.llm.greedyArgmax(cuda_dev, &cache, &enc, logits_bf, ids, vals));
         try std.testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
 
         CountingMock.resetCounts();
-        try qs.ext.llm.greedyArgmax(dev, &cache, &enc, logits_bf, ids, vals);
-        try qs.ext.llm.greedyArgmax(dev, &cache, &enc, logits_f32, ids, vals);
+        try llm_host.llm.greedyArgmax(dev, &cache, &enc, logits_bf, ids, vals);
+        try llm_host.llm.greedyArgmax(dev, &cache, &enc, logits_f32, ids, vals);
         try std.testing.expectEqual(@as(usize, 2), CountingMock.dispatch_calls);
         try std.testing.expectEqualStrings("qs_fus__llm_greedy_argmax_bf16", CountingMock.boundPipelines()[0]);
         try std.testing.expectEqualStrings("qs_fus__llm_greedy_argmax_f32", CountingMock.boundPipelines()[1]);
@@ -396,14 +398,14 @@ test "op_contract T1R: ext/llm ops refuse invalid args, forbidden overlaps, and 
         // Fails on main: strided decay and out == v overlap were not checked.
         const decay_strided = makeStridedTensor(0x53000, 0, &.{ 1, 2 }, &.{ 4, 2 }, .float32);
         CountingMock.resetCounts();
-        try std.testing.expectError(Error.InvalidShape, qs.ext.llm.gdnStep(dev, &cache, &enc, q, k, v, decay_strided, beta, state, out));
-        try std.testing.expectError(Error.InvalidShape, qs.ext.llm.gdnStep(dev, &cache, &enc, q, k, v, decay, beta, state, v));
-        try std.testing.expectError(Error.InvalidDType, qs.ext.llm.gdnStep(dev, &cache, &enc, q, k, v, decay, makeBufTensor(0x54000, 0, &.{ 1, 2 }, .bfloat16), state, out));
-        try std.testing.expectError(Error.UnsupportedOperation, qs.ext.llm.gdnStep(cuda_dev, &cache, &enc, q, k, v, decay, beta, state, out));
+        try std.testing.expectError(Error.InvalidShape, llm_host.llm.gdnStep(dev, &cache, &enc, q, k, v, decay_strided, beta, state, out));
+        try std.testing.expectError(Error.InvalidShape, llm_host.llm.gdnStep(dev, &cache, &enc, q, k, v, decay, beta, state, v));
+        try std.testing.expectError(Error.InvalidDType, llm_host.llm.gdnStep(dev, &cache, &enc, q, k, v, decay, makeBufTensor(0x54000, 0, &.{ 1, 2 }, .bfloat16), state, out));
+        try std.testing.expectError(Error.UnsupportedOperation, llm_host.llm.gdnStep(cuda_dev, &cache, &enc, q, k, v, decay, beta, state, out));
         try std.testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
 
         CountingMock.resetCounts();
-        try qs.ext.llm.gdnStep(dev, &cache, &enc, q, k, v, decay, beta, state, out);
+        try llm_host.llm.gdnStep(dev, &cache, &enc, q, k, v, decay, beta, state, out);
         try std.testing.expectEqual(@as(usize, 1), CountingMock.dispatch_calls);
         try std.testing.expectEqualStrings("qs_fus__llm_gdn_step_bf16", CountingMock.boundPipelines()[0]);
     }
@@ -426,23 +428,23 @@ test "op_contract T1R: ext/llm ops refuse invalid args, forbidden overlaps, and 
         const out_bad_m = makeBufTensor(0x66000, 0, &.{ 1, 2, 16 }, .bfloat16);
         const w_zero_e = makeBufTensor(0x61000, 0, &.{ 0, 16, 64 }, .bfloat16);
         CountingMock.resetCounts();
-        try std.testing.expectError(Error.InvalidShape, qs.ext.llm.dispatchGrouped(dev, &cache, &enc, x, .{ .format = .bf16_nt, .weight = w_bf }, ids, out_alias));
-        try std.testing.expectError(Error.InvalidShape, qs.ext.llm.dispatchGrouped(dev, &cache, &enc, x_bad_m, .{ .format = .bf16_nt, .weight = w_bf }, ids, out));
-        try std.testing.expectError(Error.InvalidShape, qs.ext.llm.dispatchGrouped(dev, &cache, &enc, x3_bad_m, .{ .format = .bf16_nt, .weight = w_bf }, ids, out));
-        try std.testing.expectError(Error.InvalidShape, qs.ext.llm.dispatchGrouped(dev, &cache, &enc, x3_bad_r, .{ .format = .bf16_nt, .weight = w_bf }, ids, out));
-        try std.testing.expectError(Error.InvalidShape, qs.ext.llm.dispatchGrouped(dev, &cache, &enc, x, .{ .format = .bf16_nt, .weight = w_bf }, ids, out_bad_m));
-        try std.testing.expectError(Error.InvalidShape, qs.ext.llm.dispatchGrouped(dev, &cache, &enc, x, .{ .format = .bf16_nt, .weight = w_zero_e }, ids, out));
-        try std.testing.expectError(Error.InvalidDType, qs.ext.llm.dispatchGrouped(dev, &cache, &enc, makeBufTensor(0x60000, 0, &.{ 2, 64 }, .float32), .{ .format = .bf16_nt, .weight = w_bf }, ids, out));
-        try std.testing.expectError(Error.InvalidShape, qs.ext.llm.dispatchGrouped(dev, &cache, &enc, x, .{ .format = .q4_g64_affine, .weight = w_q4, .scales = null, .biases = biases }, ids, out));
-        try std.testing.expectError(Error.UnsupportedOperation, qs.ext.llm.dispatchGrouped(cuda_dev, &cache, &enc, x, .{ .format = .bf16_nt, .weight = w_bf }, ids, out));
+        try std.testing.expectError(Error.InvalidShape, llm_host.llm.dispatchGrouped(dev, &cache, &enc, x, .{ .format = .bf16_nt, .weight = w_bf }, ids, out_alias));
+        try std.testing.expectError(Error.InvalidShape, llm_host.llm.dispatchGrouped(dev, &cache, &enc, x_bad_m, .{ .format = .bf16_nt, .weight = w_bf }, ids, out));
+        try std.testing.expectError(Error.InvalidShape, llm_host.llm.dispatchGrouped(dev, &cache, &enc, x3_bad_m, .{ .format = .bf16_nt, .weight = w_bf }, ids, out));
+        try std.testing.expectError(Error.InvalidShape, llm_host.llm.dispatchGrouped(dev, &cache, &enc, x3_bad_r, .{ .format = .bf16_nt, .weight = w_bf }, ids, out));
+        try std.testing.expectError(Error.InvalidShape, llm_host.llm.dispatchGrouped(dev, &cache, &enc, x, .{ .format = .bf16_nt, .weight = w_bf }, ids, out_bad_m));
+        try std.testing.expectError(Error.InvalidShape, llm_host.llm.dispatchGrouped(dev, &cache, &enc, x, .{ .format = .bf16_nt, .weight = w_zero_e }, ids, out));
+        try std.testing.expectError(Error.InvalidDType, llm_host.llm.dispatchGrouped(dev, &cache, &enc, makeBufTensor(0x60000, 0, &.{ 2, 64 }, .float32), .{ .format = .bf16_nt, .weight = w_bf }, ids, out));
+        try std.testing.expectError(Error.InvalidShape, llm_host.llm.dispatchGrouped(dev, &cache, &enc, x, .{ .format = .q4_g64_affine, .weight = w_q4, .scales = null, .biases = biases }, ids, out));
+        try std.testing.expectError(Error.UnsupportedOperation, llm_host.llm.dispatchGrouped(cuda_dev, &cache, &enc, x, .{ .format = .bf16_nt, .weight = w_bf }, ids, out));
         try std.testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
 
         CountingMock.resetCounts();
-        try qs.ext.llm.dispatchGrouped(dev, &cache, &enc, x, .{ .format = .bf16_nt, .weight = w_bf }, ids, out);
-        try qs.ext.llm.dispatchGrouped(dev, &cache, &enc, x, .{ .format = .q4_g64_affine, .weight = w_q4, .scales = scales, .biases = biases }, ids, out);
+        try llm_host.llm.dispatchGrouped(dev, &cache, &enc, x, .{ .format = .bf16_nt, .weight = w_bf }, ids, out);
+        try llm_host.llm.dispatchGrouped(dev, &cache, &enc, x, .{ .format = .q4_g64_affine, .weight = w_q4, .scales = scales, .biases = biases }, ids, out);
         try std.testing.expectEqual(@as(usize, 2), CountingMock.dispatch_calls);
-        try std.testing.expectEqualStrings("qs_gather_mm_bf16", CountingMock.boundPipelines()[0]);
-        try std.testing.expectEqualStrings("qs_gather_qmm_affine_bf16", CountingMock.boundPipelines()[1]);
+        try std.testing.expectEqualStrings("qs_fus__elem_gather_mm_bf16", CountingMock.boundPipelines()[0]);
+        try std.testing.expectEqualStrings("qs_fus__elem_gather_qmm_affine_bf16", CountingMock.boundPipelines()[1]);
     }
 
     // 8. dispatchCombine
@@ -454,24 +456,24 @@ test "op_contract T1R: ext/llm ops refuse invalid args, forbidden overlaps, and 
 
         // Fails on main: dispatchCombine had no validation on dtype, shape, or alias.
         CountingMock.resetCounts();
-        try std.testing.expectError(Error.InvalidShape, qs.ext.llm.dispatchCombine(dev, &cache, &enc, x, w, out_alias));
-        try std.testing.expectError(Error.InvalidShape, qs.ext.llm.dispatchCombine(dev, &cache, &enc, x, makeBufTensor(0x71000, 0, &.{ 1, 2 }, .float32), out));
-        try std.testing.expectError(Error.InvalidShape, qs.ext.llm.dispatchCombine(dev, &cache, &enc, x, makeBufTensor(0x71000, 0, &.{ 2, 3 }, .float32), out));
-        try std.testing.expectError(Error.InvalidShape, qs.ext.llm.dispatchCombine(dev, &cache, &enc, x, w, makeBufTensor(0x72000, 0, &.{ 1, 16 }, .bfloat16)));
-        try std.testing.expectError(Error.InvalidShape, qs.ext.llm.dispatchCombine(dev, &cache, &enc, x, w, makeBufTensor(0x72000, 0, &.{ 2, 8 }, .bfloat16)));
-        try std.testing.expectError(Error.InvalidDType, qs.ext.llm.dispatchCombine(dev, &cache, &enc, x, makeBufTensor(0x71000, 0, &.{ 2, 2 }, .bfloat16), out));
-        try std.testing.expectError(Error.UnsupportedOperation, qs.ext.llm.dispatchCombine(cuda_dev, &cache, &enc, x, w, out));
+        try std.testing.expectError(Error.InvalidShape, llm_host.llm.dispatchCombine(dev, &cache, &enc, x, w, out_alias));
+        try std.testing.expectError(Error.InvalidShape, llm_host.llm.dispatchCombine(dev, &cache, &enc, x, makeBufTensor(0x71000, 0, &.{ 1, 2 }, .float32), out));
+        try std.testing.expectError(Error.InvalidShape, llm_host.llm.dispatchCombine(dev, &cache, &enc, x, makeBufTensor(0x71000, 0, &.{ 2, 3 }, .float32), out));
+        try std.testing.expectError(Error.InvalidShape, llm_host.llm.dispatchCombine(dev, &cache, &enc, x, w, makeBufTensor(0x72000, 0, &.{ 1, 16 }, .bfloat16)));
+        try std.testing.expectError(Error.InvalidShape, llm_host.llm.dispatchCombine(dev, &cache, &enc, x, w, makeBufTensor(0x72000, 0, &.{ 2, 8 }, .bfloat16)));
+        try std.testing.expectError(Error.InvalidDType, llm_host.llm.dispatchCombine(dev, &cache, &enc, x, makeBufTensor(0x71000, 0, &.{ 2, 2 }, .bfloat16), out));
+        try std.testing.expectError(Error.UnsupportedOperation, llm_host.llm.dispatchCombine(cuda_dev, &cache, &enc, x, w, out));
         try std.testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
 
         CountingMock.resetCounts();
-        try qs.ext.llm.dispatchCombine(dev, &cache, &enc, x, w, out);
+        try llm_host.llm.dispatchCombine(dev, &cache, &enc, x, w, out);
         try std.testing.expectEqual(@as(usize, 1), CountingMock.dispatch_calls);
         try std.testing.expectEqualStrings("qs_fus__llm_combine_bf16", CountingMock.boundPipelines()[0]);
     }
 
     // 9. ropePositions
     {
-        const cfg: qs.ext.llm.RopePositionsConfig = .{ .dims = 8 };
+        const cfg: llm_host.llm.RopePositionsConfig = .{ .dims = 8 };
         const x_bf = makeBufTensor(0x80000, 0, &.{ 1, 2, 3, 8 }, .bfloat16);
         const x_f32 = makeBufTensor(0x81000, 0, &.{ 1, 2, 3, 8 }, .float32);
         const pos = makeBufTensor(0x82000, 0, &.{ 1, 3 }, .int32);
@@ -483,18 +485,18 @@ test "op_contract T1R: ext/llm ops refuse invalid args, forbidden overlaps, and 
         const out_partial = makeBufTensor(0x80000, 2, &.{ 1, 2, 3, 8 }, .bfloat16);
         const out_on_pos = makeBufTensor(0x82000, 0, &.{ 1, 2, 3, 8 }, .bfloat16);
         CountingMock.resetCounts();
-        try std.testing.expectError(Error.InvalidShape, qs.ext.llm.ropePositions(dev, &cache, &enc, x_bf, pos, out_partial, cfg));
-        try std.testing.expectError(Error.InvalidShape, qs.ext.llm.ropePositions(dev, &cache, &enc, x_bf, pos, out_on_pos, cfg));
-        try std.testing.expectError(Error.InvalidShape, qs.ext.llm.ropePositions(dev, &cache, &enc, x_bf, pos, out_bf, .{ .dims = 8, .base = std.math.nan(f32) }));
-        try std.testing.expectError(Error.InvalidShape, qs.ext.llm.ropePositions(dev, &cache, &enc, x_bf, pos, out_bf, .{ .dims = 8, .scale = std.math.inf(f32) }));
-        try std.testing.expectError(Error.InvalidDType, qs.ext.llm.ropePositions(dev, &cache, &enc, x_bf, pos, out_f32, cfg));
-        try std.testing.expectError(Error.UnsupportedOperation, qs.ext.llm.ropePositions(cuda_dev, &cache, &enc, x_bf, pos, out_bf, cfg));
+        try std.testing.expectError(Error.InvalidShape, llm_host.llm.ropePositions(dev, &cache, &enc, x_bf, pos, out_partial, cfg));
+        try std.testing.expectError(Error.InvalidShape, llm_host.llm.ropePositions(dev, &cache, &enc, x_bf, pos, out_on_pos, cfg));
+        try std.testing.expectError(Error.InvalidShape, llm_host.llm.ropePositions(dev, &cache, &enc, x_bf, pos, out_bf, .{ .dims = 8, .base = std.math.nan(f32) }));
+        try std.testing.expectError(Error.InvalidShape, llm_host.llm.ropePositions(dev, &cache, &enc, x_bf, pos, out_bf, .{ .dims = 8, .scale = std.math.inf(f32) }));
+        try std.testing.expectError(Error.InvalidDType, llm_host.llm.ropePositions(dev, &cache, &enc, x_bf, pos, out_f32, cfg));
+        try std.testing.expectError(Error.UnsupportedOperation, llm_host.llm.ropePositions(cuda_dev, &cache, &enc, x_bf, pos, out_bf, cfg));
         try std.testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
 
         CountingMock.resetCounts();
-        try qs.ext.llm.ropePositions(dev, &cache, &enc, x_bf, pos, x_bf, cfg);
-        try qs.ext.llm.ropePositions(dev, &cache, &enc, x_bf, pos, out_bf, cfg);
-        try qs.ext.llm.ropePositions(dev, &cache, &enc, x_f32, pos, out_f32, cfg);
+        try llm_host.llm.ropePositions(dev, &cache, &enc, x_bf, pos, x_bf, cfg);
+        try llm_host.llm.ropePositions(dev, &cache, &enc, x_bf, pos, out_bf, cfg);
+        try llm_host.llm.ropePositions(dev, &cache, &enc, x_f32, pos, out_f32, cfg);
         try std.testing.expectEqual(@as(usize, 3), CountingMock.dispatch_calls);
         try std.testing.expectEqual(@as(usize, 3), CountingMock.dispatchedPipelines().len);
         try std.testing.expectEqualStrings("qs_fus__llm_rope_positions_bf16", CountingMock.dispatchedPipelines()[0]);
@@ -509,7 +511,7 @@ test "op_contract T1R: ext/llm ops refuse invalid args, forbidden overlaps, and 
 
     // 10. denseGqaAttention
     {
-        const cfg: qs.ext.llm.DenseAttnConfig = .{ .scale = 0.25 };
+        const cfg: llm_host.llm.DenseAttnConfig = .{ .scale = 0.25 };
         const q = makeBufTensor(0x90000, 0, &.{ 1, 2, 2, 8 }, .bfloat16);
         const k = makeBufTensor(0x91000, 0, &.{ 1, 1, 4, 8 }, .bfloat16);
         const v = makeBufTensor(0x92000, 0, &.{ 1, 1, 4, 8 }, .bfloat16);
@@ -517,20 +519,20 @@ test "op_contract T1R: ext/llm ops refuse invalid args, forbidden overlaps, and 
 
         // Fails on main: out == q overlap was not checked; also covers window rule and non-finite config.
         CountingMock.resetCounts();
-        try std.testing.expectError(Error.InvalidShape, qs.ext.llm.denseGqaAttention(dev, &cache, &enc, q, k, v, q, cfg));
-        try std.testing.expectError(Error.InvalidShape, qs.ext.llm.denseGqaAttention(dev, &cache, &enc, q, k, v, out, .{ .scale = 0.25, .is_causal = false, .window_size = 2 }));
-        try std.testing.expectError(Error.InvalidShape, qs.ext.llm.denseGqaAttention(dev, &cache, &enc, q, k, v, out, .{ .scale = std.math.nan(f32) }));
-        try std.testing.expectError(Error.InvalidShape, qs.ext.llm.denseGqaAttention(dev, &cache, &enc, q, k, v, out, .{ .scale = 0.25, .softcap = std.math.inf(f32) }));
-        try std.testing.expectError(Error.InvalidShape, qs.ext.llm.denseGqaAttention(dev, &cache, &enc, q, k, v, out, .{ .scale = 0.25, .softcap = -1.0 }));
-        try std.testing.expectError(Error.InvalidDType, qs.ext.llm.denseGqaAttention(dev, &cache, &enc, q, k, v, makeBufTensor(0x93000, 0, &.{ 1, 2, 2, 8 }, .float32), cfg));
-        try std.testing.expectError(Error.UnsupportedOperation, qs.ext.llm.denseGqaAttention(cuda_dev, &cache, &enc, q, k, v, out, cfg));
+        try std.testing.expectError(Error.InvalidShape, llm_host.llm.denseGqaAttention(dev, &cache, &enc, q, k, v, q, cfg));
+        try std.testing.expectError(Error.InvalidShape, llm_host.llm.denseGqaAttention(dev, &cache, &enc, q, k, v, out, .{ .scale = 0.25, .is_causal = false, .window_size = 2 }));
+        try std.testing.expectError(Error.InvalidShape, llm_host.llm.denseGqaAttention(dev, &cache, &enc, q, k, v, out, .{ .scale = std.math.nan(f32) }));
+        try std.testing.expectError(Error.InvalidShape, llm_host.llm.denseGqaAttention(dev, &cache, &enc, q, k, v, out, .{ .scale = 0.25, .softcap = std.math.inf(f32) }));
+        try std.testing.expectError(Error.InvalidShape, llm_host.llm.denseGqaAttention(dev, &cache, &enc, q, k, v, out, .{ .scale = 0.25, .softcap = -1.0 }));
+        try std.testing.expectError(Error.InvalidDType, llm_host.llm.denseGqaAttention(dev, &cache, &enc, q, k, v, makeBufTensor(0x93000, 0, &.{ 1, 2, 2, 8 }, .float32), cfg));
+        try std.testing.expectError(Error.UnsupportedOperation, llm_host.llm.denseGqaAttention(cuda_dev, &cache, &enc, q, k, v, out, cfg));
         try std.testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
 
         const q_sq1 = makeBufTensor(0x90000, 0, &.{ 1, 2, 1, 8 }, .bfloat16);
         const out_sq1 = makeBufTensor(0x93000, 0, &.{ 1, 2, 1, 8 }, .bfloat16);
         CountingMock.resetCounts();
-        try qs.ext.llm.denseGqaAttention(dev, &cache, &enc, q, k, v, out, cfg);
-        try qs.ext.llm.denseGqaAttention(dev, &cache, &enc, q_sq1, k, v, out_sq1, .{ .scale = 0.25, .is_causal = false, .window_size = 2 });
+        try llm_host.llm.denseGqaAttention(dev, &cache, &enc, q, k, v, out, cfg);
+        try llm_host.llm.denseGqaAttention(dev, &cache, &enc, q_sq1, k, v, out_sq1, .{ .scale = 0.25, .is_causal = false, .window_size = 2 });
         try std.testing.expectEqual(@as(usize, 2), CountingMock.dispatch_calls);
         try std.testing.expectEqual(@as(usize, 2), CountingMock.dispatchedPipelines().len);
         try std.testing.expectEqualStrings("qs_fus__llm_dense_gqa_attn_bf16", CountingMock.dispatchedPipelines()[0]);
@@ -559,11 +561,11 @@ test "#409 K11: Ledger refuses a second KvPool (live or after pool1.deinit)" {
     var kv_ctx = try qs.Context.initForTest(alloc, &kv_vt, kv_facts);
     defer kv_ctx.deinit();
 
-    var ledger = try qs.kv.Ledger.init(alloc, .{
+    var ledger = try quickcache.Ledger.init(alloc, .{
         .max_slots = 4,
         .num_pages = 4,
         .page_size = 4,
-        .bytes_per_page = 1024,
+        .bytes_per_page = try quickllm.kv_pool.KvPool.bytesPerPage(.{ .num_layers = 1, .num_kv_heads = 1, .head_dim = 8 }, 4),
         .state_kinds = .attention_only,
         .enforce_owner_thread = true,
     });
@@ -587,6 +589,12 @@ test "#409 K11: Ledger refuses a second KvPool (live or after pool1.deinit)" {
         .head_dim = 8,
         .dtype = .float32,
     }));
+    // The ledger counts pages of one layer, so a pool with two layers is refused (#1869).
+    try std.testing.expectError(quickcache.Error.InvalidConfig, quickllm.kv_pool.KvPool.init(alloc, &kv_ctx, &ledger, .{
+        .num_layers = 2,
+        .num_kv_heads = 1,
+        .head_dim = 8,
+    }));
     try std.testing.expect(!ledger.pool_bound);
 
     var pool1 = try quickllm.kv_pool.KvPool.init(alloc, &kv_ctx, &ledger, pool_cfg);
@@ -598,7 +606,7 @@ test "#409 K11: Ledger refuses a second KvPool (live or after pool1.deinit)" {
             tmp.deinit();
             return error.TestExpectedError;
         } else |err| {
-            try std.testing.expectEqual(qs.kv.Error.InvalidState, err);
+            try std.testing.expectEqual(quickcache.Error.InvalidState, err);
         }
     }
     try pool1.close();
@@ -613,7 +621,7 @@ test "#409 K11: Ledger refuses a second KvPool (live or after pool1.deinit)" {
         tmp.deinit();
         return error.TestExpectedError;
     } else |err| {
-        try std.testing.expectEqual(qs.kv.Error.InvalidState, err);
+        try std.testing.expectEqual(quickcache.Error.InvalidState, err);
     }
     try ledger.close();
 }
@@ -654,11 +662,11 @@ test "#409 K12: KvPool.close and deinitChecked refuse while live or capture Step
     var kv_arena = try kv_ctx.createArena(65536);
     defer kv_arena.deinit();
 
-    var ledger = try qs.kv.Ledger.init(alloc, .{
+    var ledger = try quickcache.Ledger.init(alloc, .{
         .max_slots = 2,
         .num_pages = 4,
         .page_size = 4,
-        .bytes_per_page = 1024,
+        .bytes_per_page = try quickllm.kv_pool.KvPool.bytesPerPage(.{ .num_layers = 1, .num_kv_heads = 1, .head_dim = 8 }, 4),
         .state_kinds = .attention_only,
         .enforce_owner_thread = true,
     });
@@ -684,8 +692,8 @@ test "#409 K12: KvPool.close and deinitChecked refuse while live or capture Step
             .reserved_patch_base = 0,
         });
         try std.testing.expectEqual(@as(u32, 1), pool.activeStepBindings());
-        try std.testing.expectError(qs.kv.Error.ActiveLease, pool.close());
-        try std.testing.expectError(qs.kv.Error.ActiveLease, pool.deinitChecked());
+        try std.testing.expectError(quickcache.Error.ActiveLease, pool.close());
+        try std.testing.expectError(quickcache.Error.ActiveLease, pool.deinitChecked());
         try std.testing.expect(!pool.closed);
         try cap.finish();
         try std.testing.expectEqual(@as(u32, 0), pool.activeStepBindings());
@@ -708,8 +716,8 @@ test "#409 K12: KvPool.close and deinitChecked refuse while live or capture Step
         defer st.deinit();
         const lease = try st.bindKv(&pool, &.{.{ .seq = seq, .append = 2, .tokens = &toks2 }}, .{});
         try std.testing.expectEqual(@as(u32, 1), pool.activeStepBindings());
-        try std.testing.expectError(qs.kv.Error.ActiveLease, pool.close());
-        try std.testing.expectError(qs.kv.Error.ActiveLease, pool.deinitChecked());
+        try std.testing.expectError(quickcache.Error.ActiveLease, pool.close());
+        try std.testing.expectError(quickcache.Error.ActiveLease, pool.deinitChecked());
         try std.testing.expect(!pool.closed);
 
         // Pool buffers remain live and usable after refused deinitChecked().
@@ -728,7 +736,7 @@ test "#409 K12: KvPool.close and deinitChecked refuse while live or capture Step
         var moved = try st.submitAndTakeForScheduler(null, 0);
         defer moved.deinit();
         try std.testing.expectEqual(@as(u32, 1), pool.activeStepBindings());
-        try std.testing.expectError(qs.kv.Error.ActiveLease, pool.deinitChecked());
+        try std.testing.expectError(quickcache.Error.ActiveLease, pool.deinitChecked());
         _ = try moved.wait();
         try std.testing.expectEqual(@as(u32, 0), pool.activeStepBindings());
     }

@@ -13,6 +13,7 @@ const op_contract = @import("op_contract");
 const qs = @import("quicksilver");
 const llm = @import("llm.zig");
 const llm_linear = @import("llm_linear.zig");
+const fused = @import("quickgroup_llm_host").llm;
 const kg = qs.kernel_groups;
 const devmatch = kg.devmatch;
 const Error = qs.Error;
@@ -23,7 +24,7 @@ comptime {
     if (std.enums.values(qs.MathOrder).len > 8) {
         @compileError("MathOrder exceeds u8 capability bitmask width");
     }
-    if (std.enums.values(qs.ext.llm.QuantFormat).len > 16) {
+    if (std.enums.values(fused.QuantFormat).len > 16) {
         @compileError("QuantFormat exceeds u16 capability bitmask width");
     }
     if (std.enums.values(llm.StateMode).len > 8) {
@@ -54,7 +55,7 @@ pub fn mathOrderBit(order: qs.MathOrder) u8 {
     return @as(u8, 1) << @intCast(@backingInt(order));
 }
 
-pub fn weightFormatBit(wf: qs.ext.llm.QuantFormat) u16 {
+pub fn weightFormatBit(wf: fused.QuantFormat) u16 {
     return @as(u16, 1) << @intCast(@backingInt(wf));
 }
 
@@ -330,9 +331,9 @@ pub fn preflightWithRegistry(
         }
         const req_op_id: []const u8 = if (is_kgdag_linear) blk: {
             const wf = r.weight_format orelse if (r.linear_prologue == .int8_scales)
-                qs.ext.llm.QuantFormat.int8_b256f
+                fused.QuantFormat.int8_b256f
             else
-                qs.ext.llm.QuantFormat.bf16_nt;
+                fused.QuantFormat.bf16_nt;
             const meta = llm_linear.lookupLinearKernel(wf, r.linear_prologue, r.linear_epilogue, false) orelse {
                 return fail(r, backend, .unsupported_op, "no fused KGDAG linear kernel matches this (weight_format, prologue, epilogue) combination");
             };

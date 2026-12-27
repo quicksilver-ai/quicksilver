@@ -437,7 +437,7 @@ pub fn parseSha256SumsAlloc(a: Allocator, text: []const u8) Error!std.StringArra
         if (line.len < 67 or line[64] != ' ' or line[65] != ' ') return error.InvalidChecksums;
         const hex = line[0..64];
         const name = line[66..];
-        if (!isLowerHex64(hex) or !manifest.isSafeName(name)) return error.InvalidChecksums;
+        if (!isLowerHex64(hex) or !manifest.isSafeReleaseAssetName(name)) return error.InvalidChecksums;
         if (out.get(name) != null) return error.InvalidChecksums;
         const key_dup = try a.dupe(u8, name);
         errdefer a.free(key_dup);
@@ -1388,7 +1388,7 @@ fn extractAndVerifySourceArchiveAgainstOdb(
 ) Error!fsopen.Dir {
     if (reject_out) |out| out.* = .none;
     const base = std.fs.path.basename(archive_path);
-    if (!manifest.isSafeName(base) or !std.mem.endsWith(u8, base, ".tar.gz")) {
+    if (!manifest.isSafeReleaseAssetName(base) or !std.mem.endsWith(u8, base, ".tar.gz")) {
         std.debug.print("qpk publish: {s} '{s}' must have a safe .tar.gz filename\n", .{ archive_label, archive_path });
         return error.InvalidAsset;
     }
@@ -1943,6 +1943,8 @@ fn stageAndValidateExtraAssets(
     expected_pkg_version: []const u8,
     expected_pkg_kind: ?manifest.DepKind,
     expected_tag_prefix: ?[]const u8,
+    repo_root_tree: ?[]const u8,
+    remote_repo_slug: ?[]const u8,
     dist_dir_path: []const u8,
     dist_dir_fd: fsopen.Fd,
     stage_dir: []const u8,
@@ -1954,7 +1956,7 @@ fn stageAndValidateExtraAssets(
         const spec = splitAssetArg(raw_arg);
         if (spec.archive.len == 0) return error.InvalidAsset;
         const base = std.fs.path.basename(spec.archive);
-        if (!manifest.isSafeName(base)) return error.InvalidAsset;
+        if (!manifest.isSafeReleaseAssetName(base)) return error.InvalidAsset;
         for (assets.items) |prev| {
             if (std.mem.eql(u8, prev.name, base)) return error.InvalidAsset;
         }
@@ -2123,6 +2125,39 @@ fn stageAndValidateExtraAssets(
                 else => error.InvalidAsset,
             };
 
+            // B2 (#1784 PR B): single-owner ready-built dependency validation using the real
+            // parsed manifest (`pkg_m`). Any non-`source_only` dependency that end users cannot
+            // resolve (path/unpinned input or same-repo sibling with `publish: false`) is refused.
+            for (pkg_m.deps.items) |*dep| {
+                if (dep.source_only) continue;
+                if (fetcher.releaseInputError(a, dep)) |why| {
+                    std.debug.print(
+                        "qpk publish: prebuilt archive '{s}' declares non-source_only dependency '{s}' that end users cannot resolve ({s}); mark '{s}' with `source_only: true` or replace it with a published dependency\n",
+                        .{ base, dep.name, why, dep.name },
+                    );
+                    return error.InvalidAsset;
+                }
+                if (dep.source == .github and repo_root_tree != null and remote_repo_slug != null and
+                    dep.repo != null and dep.subdir != null and
+                    std.ascii.eqlIgnoreCase(dep.repo.?, remote_repo_slug.?))
+                {
+                    var odb_root = try openTypedDir(a, repo_root_tree.?, false);
+                    defer odb_root.close();
+                    var sib_ident_opt = parseManifestIdentity(a, odb_root.fd, dep.subdir.?, true) catch |err| return switch (err) {
+                        error.OutOfMemory => error.OutOfMemory,
+                        else => error.InvalidAsset,
+                    };
+                    defer if (sib_ident_opt) |*si| si.deinit(a);
+                    if (sib_ident_opt == null or !sib_ident_opt.?.publishable) {
+                        std.debug.print(
+                            "qpk publish: prebuilt archive '{s}' declares same-repo dependency '{s}' ({s}) which is not published (publish: false); mark '{s}' with `source_only: true` in quickpack.yaml or publish it first\n",
+                            .{ base, dep.name, dep.subdir.?, dep.name },
+                        );
+                        return error.InvalidAsset;
+                    }
+                }
+            }
+
             const base_dup = try a.dupe(u8, base);
             errdefer a.free(base_dup);
             try assets.append(a, .{
@@ -2218,6 +2253,8 @@ pub fn validatePublishExtraAssets(
     expected_pkg_version: []const u8,
     expected_pkg_kind: ?manifest.DepKind,
     expected_tag_prefix: ?[]const u8,
+    repo_root_tree: ?[]const u8,
+    remote_repo_slug: ?[]const u8,
     stage_dir: []const u8,
     extra_assets: []const []const u8,
     tool_env: tools.EnvLookup,
@@ -2241,6 +2278,8 @@ pub fn validatePublishExtraAssets(
         expected_pkg_version,
         expected_pkg_kind,
         expected_tag_prefix,
+        repo_root_tree,
+        remote_repo_slug,
         dist_dir_path,
         dist_dir.fd,
         stage_dir,
@@ -2248,6 +2287,45 @@ pub fn validatePublishExtraAssets(
         tool_env,
         &assets,
     );
+}
+
+/// Validates that `--sign-key` is readable and permitted for the target repository.
+///
+/// Third-party publishers must sign releases with an OpenSSH key (`ssh-keygen -t ed25519`)
+/// so `qpk publish` attaches `release.pub` and consumers verify `SHA256SUMS.sig` via
+/// `ssh-keygen -Y verify` (#1550, #1867). OpenSSL PEM keys are reserved for official
+/// `quicksilver-ai/*` releases and require `--asset release.pem`.
+pub fn validatePublishSigningKeyForRepo(
+    a: Allocator,
+    key_path: []const u8,
+    repo_slug_opt: ?[]const u8,
+    has_release_pem: bool,
+) Error!trust.SigningKeyFormat {
+    const key_fmt = trust.detectSigningKeyFormat(a, key_path) catch |err| switch (err) {
+        trust.Error.OutOfMemory => return error.OutOfMemory,
+        else => {
+            std.debug.print("qpk publish: cannot read or recognize signing key '{s}' ({s})\n", .{ key_path, @errorName(err) });
+            return error.CommandFailed;
+        },
+    };
+    if (key_fmt == .openssl_pem) {
+        const is_official = if (repo_slug_opt) |slug| trust.isOfficialRepoSlug(slug) else false;
+        if (!is_official) {
+            std.debug.print(
+                "qpk publish: OpenSSL PEM signing key '{s}' is only supported for official quicksilver-ai/* releases; third-party publishers must sign with an OpenSSH key (generate one with `ssh-keygen -t ed25519`)\n",
+                .{key_path},
+            );
+            return error.CommandFailed;
+        }
+        if (!has_release_pem) {
+            std.debug.print(
+                "qpk publish: OpenSSL PEM signing key '{s}' requires `--asset release.pem` so the signature can be verified\n",
+                .{key_path},
+            );
+            return error.InvalidAsset;
+        }
+    }
+    return key_fmt;
 }
 
 /// Runs Steps 2-5 for ONE package independently: builds archives + metadata + checksums,
@@ -2288,9 +2366,14 @@ pub fn publishPackageRelease(
     {
         const src_archive_name = if (opts.source_archive_path) |supplied| blk_s: {
             const base = std.fs.path.basename(supplied);
-            if (!manifest.isSafeName(base) or !std.mem.endsWith(u8, base, ".tar.gz")) return error.InvalidAsset;
+            if (!manifest.isSafeReleaseAssetName(base) or !std.mem.endsWith(u8, base, ".tar.gz")) return error.InvalidAsset;
             break :blk_s try a.dupe(u8, base);
-        } else try std.fmt.allocPrint(a, "{s}-{s}-source.tar.gz", .{ plan.name, plan.version });
+        } else blk_auto: {
+            const auto_name = try std.fmt.allocPrint(a, "{s}-{s}-source.tar.gz", .{ plan.name, plan.version });
+            errdefer a.free(auto_name);
+            if (!manifest.isSafeReleaseAssetName(auto_name)) return error.InvalidAsset;
+            break :blk_auto auto_name;
+        };
         errdefer a.free(src_archive_name);
         const src_archive_path = try std.fmt.allocPrint(a, "{s}/{s}", .{ dist_dir_path, src_archive_name });
         errdefer a.free(src_archive_path);
@@ -2359,6 +2442,8 @@ pub fn publishPackageRelease(
         plan.version,
         plan.package_kind,
         plan.tag_prefix,
+        plan.repo_root_tree,
+        remote_repo_slug,
         dist_dir_path,
         dist_dir.fd,
         opts.stage_dir,
@@ -2395,13 +2480,14 @@ pub fn publishPackageRelease(
     var ssh_pub_info_opt: ?trust.SshPublicKeyInfo = null;
     defer if (ssh_pub_info_opt) |*info| info.deinit(a);
     if (opts.sign_key) |key_path| {
-        const key_fmt = trust.detectSigningKeyFormat(a, key_path) catch |err| switch (err) {
-            trust.Error.OutOfMemory => return error.OutOfMemory,
-            else => {
-                std.debug.print("qpk publish: cannot read or recognize signing key '{s}' ({s})\n", .{ key_path, @errorName(err) });
-                return error.CommandFailed;
-            },
-        };
+        var has_release_pem = false;
+        for (assets.items) |prev| {
+            if (std.mem.eql(u8, prev.name, "release.pem")) {
+                has_release_pem = true;
+                break;
+            }
+        }
+        const key_fmt = try validatePublishSigningKeyForRepo(a, key_path, remote_repo_slug, has_release_pem);
         sign_fmt_opt = key_fmt;
         if (key_fmt == .ssh) {
             for (assets.items) |prev| {
@@ -3451,11 +3537,11 @@ test "error-path: parsePrebuiltMetaJsonAlloc, validatePrebuiltAssetFilename, che
     const bad_extras = [_][]const u8{tgz_abs};
     try std.testing.expectError(
         error.InvalidAsset,
-        validatePublishExtraAssets(a, io, "demo", "0.1.0", null, null, stage_abs, &bad_extras, .{ .path_override = "/usr/bin:/bin" }),
+        validatePublishExtraAssets(a, io, "demo", "0.1.0", null, null, null, null, stage_abs, &bad_extras, .{ .path_override = "/usr/bin:/bin" }),
     );
 
     // Empty extra_assets passes validatePublishExtraAssets cleanly.
-    try validatePublishExtraAssets(a, io, "demo", "0.1.0", null, null, "/tmp", &.{}, .{});
+    try validatePublishExtraAssets(a, io, "demo", "0.1.0", null, null, null, null, "/tmp", &.{}, .{});
 
     const runs = try qsgate.run(struct {
         fn body(alloc: Allocator, io_arg: std.Io, sha: *const [64]u8, dj: []const AssetSpec, ef: []const []const u8) !void {
@@ -3463,7 +3549,7 @@ test "error-path: parsePrebuiltMetaJsonAlloc, validatePrebuiltAssetFilename, che
             pm.deinit(alloc);
             try validatePrebuiltAssetFilename(alloc, "quickmetal-0.1.0-darwin-arm64-metal.tar.gz", "quickmetal", "0.1.0", null, "macos", "arm64", "metal", ef);
             try checkNoOverlappingPrebuilts(dj);
-            try validatePublishExtraAssets(alloc, io_arg, "demo", "0.1.0", null, null, "/tmp", &.{}, .{});
+            try validatePublishExtraAssets(alloc, io_arg, "demo", "0.1.0", null, null, null, null, "/tmp", &.{}, .{});
         }
     }.body, .{ io, &dummy_sha, &disjoint, empty_fams });
     try std.testing.expect(runs >= 2);
@@ -3551,4 +3637,50 @@ test "extractAndVerifySourceArchiveAgainstOdb (#1808): accepts injected root not
         error.InvalidAsset,
         extractAndVerifySourceArchiveAgainstOdb(a, io, rew_tar, "source archive", u_rew, stage_abs, pkg_abs, repo_abs, ".", .{}, .{}, null),
     );
+}
+
+test "error-path: validatePublishSigningKeyForRepo" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "id_ed25519", .data = "-----BEGIN OPENSSH PRIVATE KEY-----\nAAAA\n-----END OPENSSH PRIVATE KEY-----\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "release.pem", .data = "-----BEGIN PRIVATE KEY-----\nMIIB\n-----END PRIVATE KEY-----\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "garbage.key", .data = "not-a-key\n" });
+
+    const tmp_abs = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(tmp_abs);
+    const ssh_path = try std.fmt.allocPrint(a, "{s}/id_ed25519", .{tmp_abs});
+    defer a.free(ssh_path);
+    const pem_path = try std.fmt.allocPrint(a, "{s}/release.pem", .{tmp_abs});
+    defer a.free(pem_path);
+    const bad_path = try std.fmt.allocPrint(a, "{s}/garbage.key", .{tmp_abs});
+    defer a.free(bad_path);
+
+    // OpenSSH keys are accepted for both third-party and official repos (and unknown/local remotes).
+    try std.testing.expectEqual(trust.SigningKeyFormat.ssh, try validatePublishSigningKeyForRepo(a, ssh_path, "demo/monorepo", false));
+    try std.testing.expectEqual(trust.SigningKeyFormat.ssh, try validatePublishSigningKeyForRepo(a, ssh_path, null, false));
+    try std.testing.expectEqual(trust.SigningKeyFormat.ssh, try validatePublishSigningKeyForRepo(a, ssh_path, "quicksilver-ai/quicksilver", false));
+
+    // OpenSSL PEM keys are refused outside quicksilver-ai/* (even if release.pem is attached).
+    try std.testing.expectError(error.CommandFailed, validatePublishSigningKeyForRepo(a, pem_path, "demo/monorepo", false));
+    try std.testing.expectError(error.CommandFailed, validatePublishSigningKeyForRepo(a, pem_path, "demo/monorepo", true));
+    try std.testing.expectError(error.CommandFailed, validatePublishSigningKeyForRepo(a, pem_path, null, true));
+
+    // Official quicksilver-ai/* OpenSSL PEM requires --asset release.pem.
+    try std.testing.expectError(error.InvalidAsset, validatePublishSigningKeyForRepo(a, pem_path, "quicksilver-ai/quicksilver", false));
+    try std.testing.expectEqual(trust.SigningKeyFormat.openssl_pem, try validatePublishSigningKeyForRepo(a, pem_path, "quicksilver-ai/quicksilver", true));
+    try std.testing.expectEqual(trust.SigningKeyFormat.openssl_pem, try validatePublishSigningKeyForRepo(a, pem_path, "QUICKSILVER-AI/qwen4", true));
+
+    // Unrecognized key fails closed.
+    try std.testing.expectError(error.CommandFailed, validatePublishSigningKeyForRepo(a, bad_path, "demo/monorepo", false));
+
+    // OOM gate (EP-1).
+    const runs = try qsgate.run(struct {
+        fn call(alloc: Allocator, path: []const u8) !void {
+            _ = try validatePublishSigningKeyForRepo(alloc, path, "quicksilver-ai/quicksilver", true);
+        }
+    }.call, .{pem_path});
+    try std.testing.expect(runs >= 1);
 }

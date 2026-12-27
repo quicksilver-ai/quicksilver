@@ -4,7 +4,7 @@
 
 Scope:
   packages/groups/*/kernels/**, packages/groups/*/include/** (except qs_kernel.h),
-  src/metal/**, src/cuda/**.
+  packages/groups/*/src/**, src/metal/**, src/cuda/**.
   - E2 (MLX-verbatim files that do not include qs_kernel.h) are pinned by SHA-256 hash.
 
 Checks (name bans only — no formula-text or literal bans):
@@ -156,6 +156,7 @@ def collect_scope_files(repo_root: pathlib.Path, e2_set: set[str]) -> list[str]:
     for pat in (
         "packages/groups/*/kernels/**/*",
         "packages/groups/*/include/**/*",
+        "packages/groups/*/src/**/*",
         "src/metal/**/*",
         "src/cuda/**/*",
     ):

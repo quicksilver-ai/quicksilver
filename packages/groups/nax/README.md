@@ -32,4 +32,4 @@ To read the source, import the module `quickgroup_nax`. [root.zig](root.zig) has
 
 Run `zig build quickgroup-nax-test -Dprecompile-metal=false` in the repository root. It checks the list of kernels without a GPU. `zig build gpu-test -Dprecompile-metal=false` runs them if the GPU has NAX.
 
-It needs [common](../common/README.md). The Quicksilver runtime uses it.
+It needs [common](../common/README.md). The host code of the kernel group [ops](../ops/README.md) dispatches its kernels.

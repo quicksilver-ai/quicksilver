@@ -2,8 +2,8 @@
 //! Cross-group shared launch ABI definitions (`#519` D1).
 //!
 //! `QsGemmParams` is shared across `quickgroup-ops` (`ops_matmul_core.qkh.hpp`,
-//! `qs_ops_matmul_mlx.qk.hpp`), `quickgroup-nax` (`nax_ops_core.qkh.hpp`), `src/ops.zig`,
-//! and `src/mlx_nax_qmm.zig` (resolving both word-4 `swizzle_log`/`_pad` drift and
+//! `qs_ops_matmul_mlx.qk.hpp`), `quickgroup-nax` (`nax_ops_core.qkh.hpp`), `packages/groups/ops/src/ops.zig`,
+//! and `packages/groups/ops/src/mlx_nax_qmm.zig` (resolving both word-4 `swizzle_log`/`_pad` drift and
 //! the `QsMlxQmvParams`/`QsGemmParams` cross-pair).
 
 const kernel_abi = @import("kernel_abi.zig");

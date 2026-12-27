@@ -347,20 +347,11 @@ pub fn loadServeRecipeSetWithEmbeddedDetail(
 
     if (warn_writer) |w| {
         if (engine_pkg_dir) |ed| {
-            if (embedded.len == 0) {
-                var has_pkg_recipe = false;
-                for (rset.recipes) |r| {
-                    if (r.source == .package) {
-                        has_pkg_recipe = true;
-                        break;
-                    }
-                }
-                if (!has_pkg_recipe) {
-                    if (rset.recipes.len == 0) {
-                        w.print("qsrv: engine package '{s}' contains no recipes; using engine defaults\n", .{ed}) catch {};
-                    } else {
-                        w.print("qsrv: engine package '{s}' contains no recipes; using project recipes\n", .{ed}) catch {};
-                    }
+            if (!rset.has_package_recipes) {
+                if (rset.recipes.len == 0) {
+                    w.print("qsrv: engine package '{s}' contains no recipes; using engine defaults\n", .{ed}) catch {};
+                } else {
+                    w.print("qsrv: engine package '{s}' contains no recipes; using project recipes\n", .{ed}) catch {};
                 }
             }
         }
@@ -1177,13 +1168,18 @@ pub fn resolveServeConfig(
         var ov = try parseServeBlock(allocator, r.payload_raw, r.path, diag);
         defer ov.deinit(allocator);
 
+        // 0 means "not set" for these three, here and for the flags below.
         if (ov.context) |v| {
-            ctx_val = v;
-            ctx_src = r.name;
+            if (v > 0) {
+                ctx_val = v;
+                ctx_src = r.name;
+            }
         }
         if (ov.max_concurrent) |v| {
-            mc_val = v;
-            mc_src = r.name;
+            if (v > 0) {
+                mc_val = v;
+                mc_src = r.name;
+            }
         }
         if (ov.memory_budget_mb) |v| {
             if (v > 0) {
@@ -1243,12 +1239,16 @@ pub fn resolveServeConfig(
 
     // Apply CLI flags (flags beat env, recipe, and generation_config values).
     if (input.flags.context) |v| {
-        ctx_val = v;
-        ctx_src = "flag";
+        if (v > 0) {
+            ctx_val = v;
+            ctx_src = "flag";
+        }
     }
     if (input.flags.max_concurrent) |v| {
-        mc_val = v;
-        mc_src = "flag";
+        if (v > 0) {
+            mc_val = v;
+            mc_src = "flag";
+        }
     }
     if (input.flags.memory_budget_mb) |v| {
         if (v > 0) {
@@ -1532,7 +1532,11 @@ pub fn formatStartupLine(
 ) !void {
     const chain_names = try allocator.alloc([]const u8, resolved.chain.len);
     defer allocator.free(chain_names);
-    for (resolved.chain, 0..) |c, i| chain_names[i] = c.name;
+    var from_project = false;
+    for (resolved.chain, 0..) |c, i| {
+        chain_names[i] = c.name;
+        if (c.source == .project) from_project = true;
+    }
 
     const var_names = try allocator.alloc([]const u8, resolved.available_variants.len);
     defer allocator.free(var_names);
@@ -1540,7 +1544,7 @@ pub fn formatStartupLine(
 
     const detail_str: []const u8 = if (resolved.chain.len == 0)
         "chain=none"
-    else if (resolved.chain[resolved.chain.len - 1].source == .project)
+    else if (from_project)
         "source=project"
     else
         "source=package";

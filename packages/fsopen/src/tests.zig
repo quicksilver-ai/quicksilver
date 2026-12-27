@@ -1100,6 +1100,59 @@ test "fsopen: flock shared/exclusive/try_exclusive, renameExclusiveAtZ, read-onl
     try std.testing.expect(!(try fsopen.removeTreeAt(a, dst_parent.fd, "entryA")));
 }
 
+test "fsopen (#1877): removeTreeViaStagingAt removes only the expected entry and leaves nothing in staging" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmpRoot(a, &tmp);
+    defer a.free(root);
+    // Not `tmp.dir`: on Linux it is opened as a path only, and fsync refuses that.
+    var parent_dir = try fsopen.openDir(a, fsopen.CWD, root, .{ .source = .typed, .max_bytes = 0 });
+    defer parent_dir.close();
+    const parent = parent_dir.fd;
+    var staging = try fsopen.createAndOpenDirAt(a, parent, "staging", 0o700);
+    defer staging.close();
+
+    const Fixture = struct {
+        fn make(al: std.mem.Allocator, fd: fsopen.Fd) !fsopen.Dir {
+            var d = try fsopen.createAndOpenDirAt(al, fd, "entry", 0o700);
+            errdefer d.close();
+            var sub = try fsopen.createAndOpenDirAt(al, d.fd, "sub", 0o700);
+            defer sub.close();
+            try fsopen.replaceFile(al, sub.fd, "f", "x", .{ .source = .project, .max_bytes = 0 });
+            // A store entry: read-only down to its root.
+            try fsopen.chmodTreeReadOnlyAt(al, d.fd);
+            return d;
+        }
+        fn expectStagingEmpty(al: std.mem.Allocator, fd: fsopen.Fd) !void {
+            var it = try fsopen.iterate(al, fd);
+            defer it.deinit();
+            try std.testing.expect(try it.next() == null);
+        }
+    };
+
+    try std.testing.expect(!try fsopen.removeTreeViaStagingAt(a, parent, "entry", staging.fd, .any));
+    var first = try Fixture.make(a, parent);
+    defer first.close();
+    // The caller saw something that is not a directory.
+    try std.testing.expect(!try fsopen.removeTreeViaStagingAt(a, parent, "entry", staging.fd, .{ .seen = null }));
+    try std.testing.expect(try fsopen.removeTreeViaStagingAt(a, parent, "entry", staging.fd, .{ .seen = first.fd }));
+    try std.testing.expect(!try fsopen.existsNoFollowAt(a, parent, "entry"));
+
+    // Another process put a new entry under the same name: it stays, with its mode.
+    var second = try Fixture.make(a, parent);
+    defer second.close();
+    try std.testing.expect(!try fsopen.removeTreeViaStagingAt(a, parent, "entry", staging.fd, .{ .seen = first.fd }));
+    try std.testing.expectEqual(@as(u32, 0o555), (try fsopen.fstatFd(second.fd)).mode & 0o777);
+    try std.testing.expect(try fsopen.existsNoFollowAt(a, second.fd, "sub"));
+    try std.testing.expect(try fsopen.removeTreeViaStagingAt(a, parent, "entry", staging.fd, .any));
+
+    try fsopen.replaceFile(a, parent, "entry", "file", .{ .source = .project, .max_bytes = 0 });
+    try std.testing.expect(!try fsopen.removeTreeViaStagingAt(a, parent, "entry", staging.fd, .{ .seen = first.fd }));
+    try std.testing.expect(try fsopen.removeTreeViaStagingAt(a, parent, "entry", staging.fd, .{ .seen = null }));
+    try Fixture.expectStagingEmpty(a, staging.fd);
+}
+
 test "error-path: replaceFileTracked reports rename status across refusal and commit (#1402)" {
     const a = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -1702,4 +1755,57 @@ test "fsopen: appendChunks creates 0600 regular file, appends across truncation,
     try fsopen.truncateRegular(a, fsopen.CWD, dump_path, 128, policy);
     const st_clamped = try fsopen.statOutput(a, fsopen.CWD, dump_path, policy);
     try std.testing.expectEqual(@as(u64, 1), st_clamped.size);
+}
+
+test "fsopen (#1860): replaceFile sweeps unlocked stale temps while preserving flock-held live temps" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmpRoot(a, &tmp);
+    defer a.free(root);
+
+    var dir = try fsopen.openDir(a, fsopen.CWD, root, .{ .source = .typed, .max_bytes = 0 });
+    defer dir.close();
+
+    // Create one abandoned (unlocked) crash-leftover temp and one actively locked temp.
+    try tmp.dir.writeFile(io, .{ .sub_path = ".target.bin.fsopen-dead01", .data = "abandoned" });
+    try tmp.dir.writeFile(io, .{ .sub_path = ".target.bin.fsopen-live01", .data = "in-flight" });
+    try tmp.dir.writeFile(io, .{ .sub_path = ".other.bin.fsopen-keep01", .data = "other-target" });
+
+    var live_f = try fsopen.openFile(a, dir.fd, ".target.bin.fsopen-live01", .{ .source = .entry, .max_bytes = 64 });
+    var live_closed = false;
+    defer if (!live_closed) live_f.close();
+
+    const c_lock = struct {
+        extern "c" fn flock(fd: c_int, op: c_int) c_int;
+    };
+    const LOCK_EX: c_int = 2;
+    const LOCK_NB: c_int = 4;
+    try std.testing.expectEqual(@as(c_int, 0), c_lock.flock(live_f.fd, LOCK_EX | LOCK_NB));
+
+    // replaceFile on target.bin must sweep the abandoned temp, preserve the locked live temp,
+    // preserve unrelated target temps, and commit target.bin cleanly.
+    try fsopen.replaceFile(a, dir.fd, "target.bin", "fresh-payload", .{ .source = .project, .max_bytes = 0 });
+    try std.testing.expectError(fsopen.Error.NotFound, fsopen.statNoFollow(a, dir.fd, ".target.bin.fsopen-dead01"));
+    _ = try fsopen.statNoFollow(a, dir.fd, ".target.bin.fsopen-live01");
+    _ = try fsopen.statNoFollow(a, dir.fd, ".other.bin.fsopen-keep01");
+
+    // removeStaleTemps must also preserve the locked live temp.
+    try std.testing.expectEqual(@as(usize, 0), try fsopen.removeStaleTemps(a, dir.fd, "target.bin"));
+    _ = try fsopen.statNoFollow(a, dir.fd, ".target.bin.fsopen-live01");
+
+    // Once the live writer exits / closes its fd, the lock is released and the next replaceFile sweeps it.
+    live_f.close();
+    live_closed = true;
+    try fsopen.replaceFile(a, dir.fd, "target.bin", "second-payload", .{ .source = .project, .max_bytes = 0 });
+    try std.testing.expectError(fsopen.Error.NotFound, fsopen.statNoFollow(a, dir.fd, ".target.bin.fsopen-live01"));
+
+    const got = try fsopen.readAlloc(a, dir.fd, "target.bin", .{ .source = .project, .max_bytes = 64 });
+    defer a.free(got);
+    try std.testing.expectEqualStrings("second-payload", got);
+
+    // FileSizeLimit is a process/file limit, not a read-only or full filesystem.
+    try std.testing.expect(!fsopen.isUnwritableFs(fsopen.Error.FileSizeLimit));
+    try std.testing.expectEqual(@as(?fsopen.StorageBlock, null), fsopen.classifyUnwritableFs(fsopen.Error.FileSizeLimit));
 }

@@ -6308,8 +6308,8 @@ test "error-path: Walker.evalNoRawMulInLenGuardRules" {
     const rows = [_]root.Row{.{
         .id = "LLM-REF-LEN-1",
         .added_by = "llm-ref-1140",
-        .scope = &.{"src/llm_ref.zig"},
-        .owners = &.{.{ .path = "src/llm_ref.zig", .decl = "checkedProduct" }},
+        .scope = &.{"packages/qs_test_support/src/llm_ref.zig"},
+        .owners = &.{.{ .path = "packages/qs_test_support/src/llm_ref.zig", .decl = "checkedProduct" }},
         .allow = &.{},
         .include_tests = false,
         .rule = .{ .no_raw_mul_in_len_guard = {} },
@@ -6328,7 +6328,7 @@ test "error-path: Walker.evalNoRawMulInLenGuardRules" {
             var walker: Walker = .{
                 .allocator = a,
                 .scratch = scratch_arena.allocator(),
-                .rel_path = "src/llm_ref.zig",
+                .rel_path = "packages/qs_test_support/src/llm_ref.zig",
                 .tree = t,
                 .rows = rs,
                 .computed_allow = &.{},
@@ -6405,7 +6405,7 @@ test "error-path: Walker.evalNoLiteralLaunchSizeRules" {
     const rows = [_]root.Row{.{
         .id = "TG-1",
         .added_by = "mlx-tg-owner",
-        .scope = &.{"src/ops.zig"},
+        .scope = &.{"packages/groups/ops/src/ops.zig"},
         .owners = &.{},
         .allow = &.{},
         .include_tests = false,
@@ -6425,7 +6425,7 @@ test "error-path: Walker.evalNoLiteralLaunchSizeRules" {
             var walker: Walker = .{
                 .allocator = a,
                 .scratch = scratch_arena.allocator(),
-                .rel_path = "src/ops.zig",
+                .rel_path = "packages/groups/ops/src/ops.zig",
                 .tree = t,
                 .rows = rs,
                 .computed_allow = &.{},

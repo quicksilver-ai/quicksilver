@@ -179,7 +179,7 @@ bin:
 - A command name has 1 to 128 characters from `A-Z`, `a-z`, `0-9`, `.`, `_` and `-`. It must not be `.`, start with `-`, contain `..`, or be a Git metadata name such as `.git` or `git~1` (`isSafeName` in `packages/quickpack/src/manifest.zig`).
 - A path must not be empty, start with `/` or `-`, or contain `\`, control characters, or empty, `.` or `..` parts (`isSafeRelPath`).
 - qpk refuses a bad name or path, or a repeated name, with `InvalidManifest` when it reads the manifest.
-- Do not name a command `env` or `env.fish`. qpk accepts these names in the manifest, but it writes its own `PATH` files with these names into the same folder.
+- qpk reserves `qpk-env`, `qpk-env.fish`, `env`, and `env.fish` and refuses them as `bin:` command names (`InvalidManifest` / `InvalidBinEntry`).
 - The target must exist after the build, be a regular file and be executable. Otherwise the install stops with `BinTargetNotFound`, `BinTargetNotRegular` or `BinTargetNotExecutable` (`packages/quickpack/src/bin_links.zig`). qpk checks this before it replaces the live install, so a failed check changes nothing. `qpk add` does not check, so the next `qpk install` reports the problem.
 
 qpk reconciles commands only for a [user install](QUICKPACK-DESIGN.md#when-qpk-installs-for-your-user), across every mutating command (`qpk install`, `qpk add -g`, `qpk update -g`, `qpk rollback -g`, `qpk remove`, `qpk uninstall`, `qpk clean -g`). It links only direct dependencies of the user-global manifest, never transitive dependencies. A project install, project `qpk add`, `qpk add --no-install`, `qpk lock`, `qpk approve`, `--no-build`, and `--weight` do not add new command links. qpk ignores the `bin:` map of the root project. For the example above, the user gets the symlink `~/.local/bin/mytool`, which points to `zig-out/bin/mytool` in the installed copy of the package under `$QUICKPACK_HOME/global/.quickpack/`. Across installs, the first package that links a name keeps it. Within one install, a repeated name stops the install. [Package commands](QUICKPACK-DESIGN.md#package-commands-bin) describes the name clashes that qpk refuses, and [PATH and shell start files](QUICKPACK-DESIGN.md#path-and-shell-start-files) the start files that it can edit.
@@ -289,41 +289,195 @@ qpk scan .quickpack
 qpk verify
 qpk licenses
 
-# 4. Dry-run ODB publish validation (never pushes)
+# 4. Check that each package in the last commit (HEAD) can be published:
+#    manifest, version, pinned dependencies, lock, security scan, --asset archives,
+#    and whether Git can make the version tags. Reads the committed files, and
+#    the installed packages in .quickpack/ for the license check.
+#    Makes no tag, uploads nothing, does not sign and does not test the release key.
+#    It stops if publish.sign is true and publish.signing_key is not set.
+#    It checks only the --asset archives that you pass, so pass the same ones as for --apply.
 qpk publish --check
+
+# 5. Publish. First check the signing settings (see "Sign your releases").
+qpk config list
+qpk publish --apply
 ```
 
-### Signing Third-Party Releases (Git-Style SSH Signing)
+### Sign your releases
 
-Third-party package publishers sign releases using standard OpenSSH keys (`ssh-keygen -Y sign`, namespace `qpk-release`), modeled on Git's `user.signingkey` and `commit.gpgsign`:
+A signature is a short file that only the holder of a private key can make. Anyone with the matching public key can check it. A fingerprint is a short text form of a public key, such as `SHA256:<base64>`. Your publisher name is the GitHub account or organization that owns the repository, the `<publisher>` in `github:<publisher>/<repo>`.
+
+This page uses two keys:
+
+- The release key signs the release. Every release has the file `SHA256SUMS`, which lists the SHA-256 of each archive. A signed release also has `SHA256SUMS.sig`, the signature of that list, and `release.pub`. `release.pub` is the public half of the release key, the publisher key.
+- The Git signing key signs the Git tag that `qpk publish --apply` makes. This tag signature is separate from the release signature.
+
+#### Why sign
+
+Users install your ready-built archives only from a signed release, and only after they trust your publisher key. A ready-built archive runs no build on the user's computer, so it needs no build approval there. The signature check takes the place of that approval. Without a signature, `qpk` uses only your source archive and builds it on the user's computer. That source archive must contain no ready-built binaries.
+
+#### What you need
+
+- The command `gh`, logged in (`gh auth status`) to an account that can write to the repository. `qpk` uses it to make the release and upload the files.
+- A clean working tree (`git status` shows nothing).
+- Your commit on the default branch of the GitHub repository, pushed.
+- A Git signing key. `qpk publish --apply` runs `git tag -s`, and stops if GitHub does not mark the tag as verified. For an SSH key, run `git config gpg.format ssh` and `git config user.signingkey <key>`. `<key>` is the path of the key file, or of its `.pub` file when `ssh-agent` holds the key. It can be the release key or another key.
+- GitHub's rules for a verified tag: add the `.pub` file of the Git signing key to your GitHub account as a Signing Key (Settings, SSH and GPG keys). Set `user.email` to a verified email address of that account.
+- A release key: an OpenSSH key of type `ssh-ed25519`, `ssh-rsa`, `ecdsa-sha2-nistp256`, `ecdsa-sha2-nistp384`, `ecdsa-sha2-nistp521`, `sk-ssh-ed25519@openssh.com` or `sk-ecdsa-sha2-nistp256@openssh.com`.
+- `ssh-keygen` from OpenSSH 8.2 or later.
+
+#### Make a release key
+
+Use a key only for releases, not your SSH login key. You can also use it as your Git signing key. Make it with the standard OpenSSH command. This is not a `qpk` command:
 
 ```sh
-# Configure once per user (or pass --local for this repo only; stored inside .git/, never committed)
-qpk config set publish.signing_key ~/.ssh/id_ed25519
+ssh-keygen -t ed25519 -C "<publisher> qpk release" -f ~/.ssh/qpk_release_ed25519
+```
+
+`ssh-keygen` asks for a passphrase. If you set one, use Case B in [Configure once](#configure-once). It writes the private key to `~/.ssh/qpk_release_ed25519` and the public key to `~/.ssh/qpk_release_ed25519.pub`. Keep the private key secret. Keep a backup of it in a safe place. If you lose it, you must change your key, and every user must trust the new key.
+
+#### Configure once
+
+Look at the first line of the private key file:
+
+```sh
+head -1 ~/.ssh/qpk_release_ed25519
+```
+
+Then set the release key for your case.
+
+Case A: the first line is `-----BEGIN OPENSSH PRIVATE KEY-----`, and the key has no passphrase. Set the path of the private key:
+
+```sh
+qpk config set publish.signing_key ~/.ssh/qpk_release_ed25519
+```
+
+Case B: the key has a passphrase, or the first line is different, for example `-----BEGIN RSA PRIVATE KEY-----`. Load the key into `ssh-agent`, then set the path of the `.pub` file. If the `.pub` file is missing, make it first with `ssh-keygen -y -f ~/.ssh/qpk_release_ed25519 > ~/.ssh/qpk_release_ed25519.pub`.
+
+```sh
+ssh-add ~/.ssh/qpk_release_ed25519
+qpk config set publish.signing_key ~/.ssh/qpk_release_ed25519.pub
+```
+
+Never set a private key file whose first line is not `-----BEGIN OPENSSH PRIVATE KEY-----`. `qpk` then signs with OpenSSL instead of OpenSSH. It gives no error, but users cannot check that signature.
+
+In both cases, turn signing on:
+
+```sh
 qpk config set publish.sign true
-
-# Publish signs SHA256SUMS and attaches release.pub + SHA256SUMS.sig automatically
-qpk publish --apply --asset ./my-pkg-0.1.0-darwin-arm64.tar.gz
-
-# Override for a single publish:
-qpk publish --apply --sign-key ~/.ssh/other_ed25519
-qpk publish --apply --no-sign
 ```
 
-Consumers manage trusted third-party publisher keys in `~/.config/qpk/allowed_signers`:
+`qpk` signs only when `publish.sign` is `true`. A release key alone does not sign.
+
+These commands write your global config, `~/.config/qpk/config.yaml`. If `XDG_CONFIG_HOME` is an absolute path, the file is `$XDG_CONFIG_HOME/qpk/config.yaml`. To set a value for one Git repository only, add `--local`. `qpk` then writes `qpk-config.yaml` inside the `.git` folder of the repository, so Git never commits it. All worktrees of one clone share this file. A local value replaces the global value. `qpk config list` shows each value and its source, for example `publish.sign=true (local)` or `(global)`.
+
+#### Give users your fingerprint
+
+Do this before your first signed release. Print the fingerprint with OpenSSH:
 
 ```sh
-qpk trust add <publisher> ./publisher.pub   # or inline "ssh-ed25519 AAAA..."
-qpk trust list
-qpk trust remove <publisher>                # or --fingerprint SHA256:...
-
-# Non-interactive scripts may pass an explicit fingerprint without editing allowed_signers:
-qpk install --trust-publisher <publisher>=SHA256:<base64>
+ssh-keygen -lf ~/.ssh/qpk_release_ed25519.pub
 ```
 
-> **Trust warning:** A public key that lives in the same repository or release only proves that the same account uploaded both the key and the archive — it does **not** prove who the publisher is. Compare the `SHA256:...` fingerprint against an independent source (website, key server, or direct channel) before trusting it.
->
-> **Verification scope:** `SHA256SUMS.sig` authenticates the entire `SHA256SUMS` manifest. Whenever a publisher key is known (the compiled-in official `quicksilver-ai` key, an entry in `~/.config/qpk/allowed_signers`, or `--trust-publisher`), `qpk` verifies `SHA256SUMS.sig` before using **any** archive from the release (ready-built or source, including `--from-source` and `patches:`). Without a known key, `qpk` only uses a `kind: "source"` archive that contains no ready-built binaries.
+The output is `<bits> SHA256:<base64> <comment> (<TYPE>)`. The second field is your fingerprint. `qpk` shows users the same `SHA256:<base64>` text when it asks them to trust you. Put the fingerprint and the full line of the `.pub` file on a channel outside the repository and its releases, for example your website.
+
+> **Trust warning:** A public key in the same repository or release only shows that one account uploaded the key and the archives. It does not prove who the publisher is. Users must compare the fingerprint with one from another source before they trust it.
+
+The section [Signed releases](../packages/quickpack/README.md#signed-releases) of the quickpack README shows how users trust your key.
+
+#### Publish
+
+```sh
+qpk publish --apply
+```
+
+Without `--asset`, the release has only your source archive. `qpk` still signs it, but users build it from source. In a script, add `--yes`. A published version cannot change, so raise the version to correct a mistake.
+
+To add ready-built archives, pass each one with `--asset`:
+
+```sh
+qpk publish --apply --asset ./my-pkg-0.1.0-darwin-arm64.tar.gz
+```
+
+Each ready-built archive needs a description file beside it, `<archive>.meta.json`, or `--asset <archive>=<meta.json>`. [QUICKPACK-DESIGN.md](QUICKPACK-DESIGN.md#ready-built-packages-1641) lists its fields.
+
+When it signs, `qpk publish --apply` does these steps:
+
+1. It writes your public key to `release.pub` and lists that file in `SHA256SUMS`.
+2. It signs `SHA256SUMS` with `ssh-keygen -Y sign` in the namespace `qpk-release`. The result is `SHA256SUMS.sig`.
+3. It checks the new signature against `release.pub`.
+4. It uploads `release.pub`, `SHA256SUMS` and `SHA256SUMS.sig` with the release.
+
+When `qpk` signs with an OpenSSH key, it writes `release.pub` itself and refuses a `release.pub` that you pass with `--asset`. To change the signing for one publish:
+
+```sh
+qpk publish --apply --sign-key ~/.ssh/other_ed25519   # signs with this key, also when publish.sign is false
+qpk publish --apply --no-sign                         # does not sign
+```
+
+If `publish.sign` is `true` but `publish.signing_key` is not set, `qpk publish` stops and tells you what to set.
+
+#### Test as a user
+
+After the release, install it as a new user would. Use an empty folder outside the repository and an empty config folder, so that no trusted key applies. A test folder inside the repository makes the working tree dirty, and the next publish stops. On a terminal, first run `qpk add` without the flag:
+
+```sh
+mkdir /tmp/sign-test && cd /tmp/sign-test
+qpk init sign-test
+XDG_CONFIG_HOME="$PWD/config" qpk add github:<publisher>/<repo>@<version>
+```
+
+If one of your ready-built archives matches this computer, `qpk` asks whether to trust you. Check that the fingerprint in the question is equal to the one that you published. Then answer `N`. `qpk` then takes the source archive. In a project, `qpk add` does not build, so it asks nothing more. Next, in another empty folder, test the way that CI uses:
+
+```sh
+mkdir /tmp/sign-test-ci && cd /tmp/sign-test-ci
+qpk init sign-test-ci
+XDG_CONFIG_HOME="$PWD/config" qpk add github:<publisher>/<repo>@<version> \
+  --trust-publisher <publisher>=SHA256:<base64>
+```
+
+For a package in a folder of the repository, write `github:<publisher>/<repo>//<folder>@<version>`. On a computer that matches one of your ready-built archives, `qpk` prints `qpk: <package>: ready-built for ...`. If the signature is missing, wrong, or made with another key, `qpk` stops with `InvalidReleaseSignature`.
+
+#### Change your key
+
+This part is for a release key that was not stolen. For a stolen key, see [If your release key was stolen](#if-your-release-key-was-stolen).
+
+When you sign with a new key, users who trust only your old key cannot install the new release. `qpk` stops for them, also for the source archive. A user can trust more than one key for the same publisher. `qpk trust add` adds a key and keeps the others. So change the key in this order:
+
+1. Make the new key, and keep a backup of its private key.
+2. Publish the new fingerprint and the full `.pub` line on your other channel.
+3. Ask users to add the new key with `qpk trust add` and to keep the old key. With the old key, they can still install your older releases.
+4. Tell CI users to pass `--trust-publisher` twice during the change, once with the old and once with the new fingerprint. Or they use `qpk trust add` for both keys.
+5. Wait until your users have added the new key.
+6. Set `publish.signing_key` to the new key. In Case B, run `ssh-add` for the new key first.
+7. If the release key is also your Git signing key, change `user.signingkey`. Add the new `.pub` file on GitHub as a Signing Key.
+8. Publish the next release.
+
+#### If your release key was stolen
+
+Do these steps yourself at once. Do not wait for users:
+
+1. Make a new key, as in [Make a release key](#make-a-release-key).
+2. On your own channel, publish the new fingerprint and the full `.pub` line. Say that the old fingerprint is revoked.
+3. Set `publish.signing_key` to the new key. In Case B, run `ssh-add` for the new key first.
+4. If the old key was also your Git signing key, delete it on GitHub (Settings, SSH and GPG keys). Set `user.signingkey` to the new key, and add the new `.pub` file on GitHub as a Signing Key.
+5. Publish each version that users still need again, as a new version signed with the new key.
+
+Then tell users to do these steps at once, on every computer and in every CI job:
+
+1. Remove the old key with `qpk trust remove <publisher> --fingerprint SHA256:<old>`. Check that it prints `removed 1 key(s) for <publisher>`. Without `--fingerprint`, `qpk trust remove` also removes the new key if the user already added it.
+2. Change every `--trust-publisher <publisher>=SHA256:<old>` to the new fingerprint. Delete every CI `qpk trust add` line for the old key. Never trust both keys.
+3. Add the new key with `qpk trust add <publisher> "<new .pub line>"`.
+
+After that, every release signed with the old key stops for them at its next download, also locked versions. `qpk install --frozen` checks every locked release at once. Tell users to move to the versions that you published again with the new key.
+
+#### Stop signing
+
+If you stop signing, users who trust your key cannot install your new releases. Announce it on your own channel. Users who confirm it there run `qpk trust remove <publisher>`.
+
+[QUICKPACK-DESIGN.md](QUICKPACK-DESIGN.md#ready-built-packages-1641) gives the rules that `qpk` uses to check signatures.
+
+### Add a package to an app
 
 For consumer apps adding a local or remote package:
 

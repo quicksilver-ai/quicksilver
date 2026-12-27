@@ -29,6 +29,7 @@ tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 
 qs_run_python_block python3 - "$qquant_bin" "$tmp" <<'PY'
+import fcntl
 import json
 import os
 import pathlib
@@ -40,7 +41,7 @@ import sys
 qquant = sys.argv[1]
 tmp = pathlib.Path(sys.argv[2])
 
-# --- #1815: RLIMIT_FSIZE failure must preserve existing output and leave no temp file ---
+# --- #1815 + #1860: RLIMIT_FSIZE failure must preserve existing output, report FileSizeLimit, and leave no temp file ---
 n_elems = 512 * 512
 payload = struct.pack("<f", 0.25) * n_elems
 header = json.dumps(
@@ -75,13 +76,42 @@ for label, name, extra_args in [
         capture_output=True,
         text=True,
     )
+    err_out = r2.stdout + r2.stderr
     assert r2.returncode != 0, f"#1815 {label} unexpectedly succeeded under RLIMIT_FSIZE"
+    assert "FileSizeLimit" in err_out, f"#1860 {label} missing FileSizeLimit in error:\n{err_out}"
+    assert str(dst) in err_out, f"#1860 {label} missing output path in error:\n{err_out}"
     assert dst.read_bytes() == good, (
         f"#1815 {label} destroyed prior output: expected {len(good)} bytes, got {len(dst.read_bytes())}"
     )
     leftovers = [p.name for p in out_dir.iterdir() if p.name != name]
     assert not leftovers, f"#1815 {label} left behind temp/cut files: {leftovers}"
-    print(f"PASS #1815 ({label}): existing {len(good)}B file intact, 0 temp files left")
+    print(f"PASS #1815/#1860 ({label}): FileSizeLimit reported, {len(good)}B file intact, 0 temp files left")
+
+    # #1860 item 1: abandoned (unlocked) crash-leftover temp is swept by the next convert,
+    # while an actively flock-held temp of a concurrent writer is preserved.
+    stale_tmp = out_dir / f".{name}.fsopen-dead01"
+    live_tmp = out_dir / f".{name}.fsopen-live01"
+    stale_tmp.write_bytes(b"abandoned-by-sigkill")
+    live_tmp.write_bytes(b"active-writer")
+    with open(live_tmp, "rb") as live_fh:
+        fcntl.flock(live_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        r3 = subprocess.run(
+            [qquant, "convert", str(src), str(dst), *extra_args],
+            capture_output=True,
+            text=True,
+        )
+        assert r3.returncode == 0, f"#1860 sweep {label} failed: rc={r3.returncode} {r3.stderr}"
+        assert not stale_tmp.exists(), f"#1860 {label} failed to sweep unlocked stale temp {stale_tmp}"
+        assert live_tmp.exists(), f"#1860 {label} deleted actively locked temp {live_tmp}"
+    # Once unlocked, the next convert sweeps live_tmp too.
+    r4 = subprocess.run(
+        [qquant, "convert", str(src), str(dst), *extra_args],
+        capture_output=True,
+        text=True,
+    )
+    assert r4.returncode == 0, f"#1860 post-unlock sweep {label} failed: rc={r4.returncode} {r4.stderr}"
+    assert not live_tmp.exists(), f"#1860 {label} failed to sweep unlocked temp {live_tmp}"
+    print(f"PASS #1860 ({label}): unlocked stale temp swept, locked live temp preserved")
 
 # --- #1816: qquant inspect must accept GGUF files with unknown tensor types ---
 def make_gguf(tensor_type: int) -> bytes:
@@ -113,4 +143,46 @@ bad_out = r_bad.stdout + r_bad.stderr
 assert r_bad.returncode != 0, "#1816 corrupt GGUF unexpectedly succeeded"
 assert str(bad_gguf) in bad_out, f"#1816 error did not name file:\n{bad_out}"
 print("PASS #1816 (corrupt GGUF): non-zero exit and error names file")
+
+# --- #1879: every check runs, so one run shows every failure ---
+failed = []
+
+def check(name: str, ok: bool, detail: object) -> None:
+    print(f"{'PASS' if ok else 'FAIL'} #1879 ({name})")
+    if not ok:
+        failed.append(f"{name}: {detail}")
+
+def run(*args: str, cwd: pathlib.Path = tmp) -> tuple[int, str]:
+    r = subprocess.run([qquant, *args], cwd=cwd, capture_output=True, text=True)
+    return r.returncode, r.stdout + r.stderr
+
+# The output depends on the content of the input and its file name, not on the path the user typed.
+outs = []
+for i, spelling in enumerate(["src.safetensors", "./src.safetensors", str(src)]):
+    rc, out = run("convert", spelling, f"name{i}.gguf", "--format", "gguf_q4_k")
+    assert rc == 0, out
+    outs.append((tmp / f"name{i}.gguf").read_bytes())
+check("same bytes for each spelling of the path", outs[0] == outs[1] == outs[2], [len(o) for o in outs])
+_, shown = run("inspect", "name2.gguf")
+name_line = [l for l in shown.splitlines() if "Model Name:" in l]
+check("general.name is the file name", name_line == ["  Model Name:      src"], name_line)
+
+# A GGUF that ends before or inside its tensor table is an error, as is one without its data.
+whole = make_gguf(0)
+table_at = whole.index(b"demo") + 4
+for label, data, want in [
+    ("no tensor table", whole[:table_at], "TruncatedFile"),
+    ("half a tensor table", whole[: table_at + 30], "TruncatedFile"),
+    ("no tensor data", whole[:-32], "InvalidTensorBounds"),
+]:
+    (tmp / "cut.gguf").write_bytes(data)
+    rc, out = run("inspect", "cut.gguf")
+    check(f"inspect refuses: {label}", rc != 0 and want in out and "cut.gguf" in out, (rc, out))
+
+# A plan and a format contradict each other.
+rc, out = run("convert", "src.safetensors", "both.safetensors", "--format", "fp16", "--plan", "hint4l-rp")
+check("--format with --plan is refused", rc != 0 and "--format" in out and "--plan" in out, (rc, out))
+check("the refusal writes no file", not (tmp / "both.safetensors").exists(), "file exists")
+
+assert not failed, "\n".join(failed)
 PY

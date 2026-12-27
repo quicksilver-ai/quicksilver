@@ -10,10 +10,10 @@
 
 comptime {
     _ = @import("src/gpu_tests/device_nax.zig");
-    _ = @import("src/gpu_tests/copy_elem.zig");
-    _ = @import("src/gpu_tests/norm_reduce.zig");
-    _ = @import("src/gpu_tests/matmul.zig");
-    _ = @import("src/gpu_tests/sdpa.zig");
+    _ = @import("packages/groups/ops/test/gpu/copy_elem.zig");
+    _ = @import("packages/groups/ops/test/gpu/norm_reduce.zig");
+    _ = @import("packages/groups/ops/test/gpu/matmul.zig");
+    _ = @import("packages/groups/ops/test/gpu/sdpa.zig");
     _ = @import("src/gpu_tests/runtime.zig");
     _ = @import("packages/quickmlx/test/gpu/device_info.zig");
     _ = @import("packages/quickmlx/test/gpu/sdpa.zig");
@@ -21,10 +21,12 @@ comptime {
     _ = @import("packages/quickmlx/test/gpu/residency.zig");
     _ = @import("packages/quickmlx/test/gpu/kernels.zig");
     _ = @import("packages/quickmlx/test/gpu/mlx_compat.zig");
-    _ = @import("src/gpu_tests/llm_ext.zig");
-    _ = @import("src/gpu_tests/llm_native.zig");
+    _ = @import("packages/groups/llm/test/gpu/llm_ext.zig");
+    _ = @import("packages/groups/llm/test/gpu/llm_native.zig");
+    _ = @import("packages/groups/llm/test/gpu/kv_bounds.zig");
     _ = @import("src/gpu_tests/residency.zig");
     _ = @import("packages/groups/common/test/gpu/smoke.zig");
+    _ = @import("packages/groups/elem/test/gpu/gather_mm.zig");
     _ = @import("packages/groups/formats/test/gpu/formats.zig");
     _ = @import("packages/groups/llm/test/gpu/argmax_partials.zig");
     _ = @import("packages/groups/nax/test/gpu/nax.zig");
@@ -40,8 +42,8 @@ comptime {
     _ = @import("packages/groups/common/test/gpu/owners.zig");
     _ = @import("packages/quickmlx/test/gpu/mxfp.zig");
     _ = @import("packages/quickmlx/test/gpu/nax_mxfp_codecs_parity.zig");
-    _ = @import("src/gpu_tests/ops_matmul_mlx_parity.zig");
-    _ = @import("src/gpu_tests/ops_mlx_parity.zig");
+    _ = @import("packages/groups/ops/test/gpu/ops_matmul_mlx_parity.zig");
+    _ = @import("packages/groups/ops/test/gpu/ops_mlx_parity.zig");
     // MUST remain last so all GPU tests record their live dispatches before MU-2 verifies them.
     _ = @import("src/gpu_tests/kernel_coverage_gate.zig");
 }

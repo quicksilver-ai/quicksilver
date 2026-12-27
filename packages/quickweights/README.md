@@ -10,6 +10,8 @@ It is only for models that use Quicksilver tensors. It has no C interface.
 
 `SafetensorsFile` opens one Safetensors file, and `ShardedSafetensors` opens a model directory with several. Both map the files into memory, so the GPU reads the weights without a copy. `AlignedWeightArena` holds copies of weights that do not start at a multiple of 128 bytes in the file.
 
+A Safetensors file whose tensor byte ranges overlap, have gaps, start after byte 0, or leave trailing bytes still loads, matching stock MLX. Every tensor byte range is still bounds-checked against the file length.
+
 ## Install with qpk
 
 `qpk` cannot install this package yet: its `quickpack.yaml` asks for versions of other packages, and none are published ([#1784](https://github.com/quicksilver-ai/quicksilver/issues/1784)). Use a copy of the repository, as this page shows.
@@ -92,7 +94,7 @@ All of them are in [src/root.zig](src/root.zig).
 | `validateSafetensorsHeader` | Checks the shape and type of a tensor in the file before you read it. |
 | `materializeFromSafetensorsBytes` | Reads the bytes from the file and writes them in the described form. |
 | `materializeHostF32` | The same for numbers that are `f32` before and after. |
-| `BufferPlan(max)` | One list of GPU buffers for both the size and the allocation. `exactBytes` gives the memory that they need at most. |
+| `BufferPlan(max)` | One list of GPU buffers for both the size and the allocation. `exactBytes` gives the memory that they use in an arena. |
 
 ## Errors and limits
 

@@ -300,6 +300,11 @@ pub const RequestBridge = struct {
     /// Consumer-only: block until the next token is available or the request has finished
     /// and all queued tokens have been drained.
     pub fn next(self: *RequestBridge) PopResult {
+        return self.nextUntil(null).?;
+    }
+
+    /// Like `next`, but returns null when nothing has arrived by `deadline_ns` (`awake` clock).
+    pub fn nextUntil(self: *RequestBridge, deadline_ns: ?i128) ?PopResult {
         while (true) {
             if (self.ring.tryPop()) |ev| {
                 const lp = if (self.logprob_ring) |lpr| lpr.tryPop() else null;
@@ -334,12 +339,20 @@ pub const RequestBridge = struct {
                 }
             }
 
+            var wait_ms: ?i64 = if (self.client_fd != null) CLIENT_DISCONNECT_POLL_MS else null;
+            if (deadline_ns) |deadline| {
+                const left_ns = deadline - std.Io.Clock.awake.now(self.io).nanoseconds;
+                if (left_ns <= 0) return null;
+                const left_ms: i64 = @intCast(@divFloor(left_ns, std.time.ns_per_ms) + 1);
+                wait_ms = @min(wait_ms orelse left_ms, left_ms);
+            }
+
             self.mu.lockUncancelable(self.io);
-            if (self.client_fd != null) {
+            if (wait_ms) |ms| {
                 while (!self.has_update and !self.finished_atomic.load(.acquire) and self.ring.isEmpty()) {
                     self.cond.waitTimeout(self.io, &self.mu, .{
                         .duration = .{
-                            .raw = std.Io.Duration.fromMilliseconds(CLIENT_DISCONNECT_POLL_MS),
+                            .raw = std.Io.Duration.fromMilliseconds(ms),
                             .clock = .awake,
                         },
                     }) catch |err| switch (err) {

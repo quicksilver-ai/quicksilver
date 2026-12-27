@@ -3,7 +3,7 @@
 //! `quickdraft` — Production Deterministic Speculative Decoding & Tree-Drafting Library
 //! for the Quicksilver Ecosystem (`quicksilver-ai/quicksilver`).
 //!
-//! Pure-Zig, zero-server-bloat, 100% deterministic library with a pinned C ABI v3 (`include/quickdraft.h`):
+//! Pure-Zig, zero-server-bloat, 100% deterministic library with a pinned C ABI v4 (`include/quickdraft.h`):
 //! - `tree`: 512-node `TreeDraft`, topological & preorder flattening, causal attention masks (`u8`/`bool`/bitset/`f32`),
 //!   ancestor path tables, path extraction, and longest-accepted-path + bonus-token resolution
 //! - `verify`: Target-match (`verifyGreedy`) & exact Leviathan/SpecInfer stochastic rejection sampling with `Philox4x32`

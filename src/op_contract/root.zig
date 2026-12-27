@@ -113,7 +113,7 @@ pub const LedgerGovernedKernel = struct {
 };
 
 /// Kernels that `ReplayGraph` must not replay without a fresh KV ledger lease (`#225` Lane B).
-/// `src/kv/kernels.zig` owns these kernels and checks at compile time that its contracts match this
+/// `packages/groups/llm/src/kv.zig` owns these kernels and checks at compile time that its contracts match this
 /// table; the table only marks them as governed.
 pub const LEDGER_GOVERNED_KERNELS = [_]LedgerGovernedKernel{
     .{ .name = "qs_fus__llm_kv_cow_copy_bf16", .reserved = &.{} },
