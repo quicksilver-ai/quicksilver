@@ -105,6 +105,36 @@ test "manifest bin: parse, round-trip, and fail-closed validation" {
     ));
 }
 
+test "manifest: an empty adapter survives a rewrite of quickpack.yaml, and its lock fingerprint text stays" {
+    const a = std.testing.allocator;
+    var m = try manifest.Manifest.parseFromYaml(a,
+        \\package:
+        \\  name: demo
+        \\libs:
+        \\  x:
+        \\    source: github
+        \\    repo: org/x
+        \\    adapter: {}
+        \\    patches:
+        \\      - patches/a.patch
+        \\
+    );
+    defer m.deinit();
+
+    const text = try m.serialize(a);
+    defer a.free(text);
+    var again = try manifest.Manifest.parseFromYaml(a, text);
+    defer again.deinit();
+    const dep = again.findDepConst("x").?;
+    try std.testing.expect(dep.effectiveAdapter() == .overlay);
+    try std.testing.expectEqual(@as(usize, 1), dep.patches.items.len);
+
+    // Locks written before this fix cover this text.
+    const covered = try m.serializeForFingerprint(a, true);
+    defer a.free(covered);
+    try std.testing.expect(std.mem.indexOf(u8, covered, "    adapter:\n    patches:\n") != null);
+}
+
 test "quickpack.yaml: parse sections, nested maps, sequences, JSON flow, comments, and round-trip" {
     const sample =
         \\# Project manifest
