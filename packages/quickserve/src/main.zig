@@ -468,12 +468,11 @@ pub fn main(init: std.process.Init) !void {
                 engine_library = qs.EngineLibrary.loadWithDiag(
                     gpa,
                     lib_p,
-                    backend_res.resolution.profile.os_version,
+                    if (builtin.os.tag == .macos) backend_res.resolution.profile.os_version else "",
                     io,
                     &load_diag,
                 ) catch |err| {
-                    var msg_buf: [768]u8 = undefined;
-                    std.debug.print("{s}\n", .{load_diag.formatRefusal(lib_p, err, &msg_buf)});
+                    std.debug.print("{f}\n", .{load_diag.refusal(lib_p, err)});
                     std.process.exit(1);
                 };
                 var schema = readOptionsSchemaOrExit(gpa, &engine_library.?, lib_p);
