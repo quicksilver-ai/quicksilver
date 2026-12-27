@@ -35,6 +35,7 @@ pub const Extent = impl.Extent;
 pub const Rank = impl.Rank;
 pub const LayoutCap = impl.LayoutCap;
 pub const ArgContract = impl.ArgContract;
+pub const requiredAlignBytes = impl.requiredAlignBytes;
 pub const ArgFacts = impl.ArgFacts;
 pub const Facts = impl.Facts;
 pub const Need = impl.Need;

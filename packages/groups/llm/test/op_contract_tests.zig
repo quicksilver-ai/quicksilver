@@ -384,3 +384,39 @@ test "op_contract E01 route-to-kernel table: every route binds only a kernel lis
         try std.testing.expect(matched);
     }
 }
+
+test "op_contract: contract-table alignment probe covers every llm and kv contract argument automatically" {
+    const kv = @import("quickgroup_llm_host").kv;
+    const llm_n = try counting_mock.probeAllModuleContracts(llm);
+    const kv_n = try counting_mock.probeAllModuleContracts(kv);
+    try std.testing.expect(llm_n >= 10);
+    try std.testing.expect(kv_n >= 4);
+
+    // End-to-end dispatcher check on `fusedGateUp`: odd byte_offset refused with 0 dispatches on Metal.
+    CountingMock.resetAll();
+    const vt = CountingMock.makeVTable(.metal);
+    const dev: qs.Device = .{ .vt = &vt, .raw = @ptrFromInt(0x1000), .info = .{}, .env = try qs.config.snapshot() };
+    const stream: qs.Stream = .{ .vt = &vt, .raw = @ptrFromInt(0x2000) };
+    var cache = qs.PipelineCache.init(std.testing.allocator);
+    defer cache.deinit();
+    var cb = try qs.CommandBuffer.begin(stream, true);
+    defer cb.release();
+    var enc = try cb.beginCompute();
+    defer enc.end();
+
+    const gu_ok = makeBufTensor(0x10000, 0, &.{ 2, 16 }, .bfloat16);
+    const out_ok = makeBufTensor(0x20000, 0, &.{ 2, 8 }, .bfloat16);
+    const gu_odd = makeBufTensor(0x10000, 1, &.{ 2, 16 }, .bfloat16);
+    const out_odd = makeBufTensor(0x20000, 1, &.{ 2, 8 }, .bfloat16);
+
+    CountingMock.resetCounts();
+    try std.testing.expectError(Error.InvalidShape, llm.fusedGateUp(dev, &cache, &enc, gu_odd, out_ok, .swiglu));
+    try std.testing.expectError(Error.InvalidShape, llm.fusedGateUp(dev, &cache, &enc, gu_ok, out_odd, .swiglu));
+    try std.testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
+
+    // Aligned non-zero offset succeeds.
+    const gu_al2 = makeBufTensor(0x10000, 2, &.{ 2, 16 }, .bfloat16);
+    const out_al2 = makeBufTensor(0x20000, 2, &.{ 2, 8 }, .bfloat16);
+    try llm.fusedGateUp(dev, &cache, &enc, gu_al2, out_al2, .swiglu);
+    try std.testing.expectEqual(@as(usize, 1), CountingMock.dispatch_calls);
+}

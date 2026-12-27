@@ -97,12 +97,21 @@ test "op_contract T1R: custom_kernel enforces family kernel_id and refuses non-f
         try std.testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
     }
 
-    // Invalid contract inputs: empty outputs, short shape_infos, zero grid, unsupported backend.
+    // Invalid contract inputs: empty outputs, short shape_infos, zero grid, odd byte_offset on input/output, unsupported backend.
     CountingMock.resetCounts();
     try std.testing.expectError(
         Error.InvalidShape,
         quickmlx.custom_kernel.dispatchPsoRw(dev, &cache, &enc, pso_ck, &shape_infos, &.{in0}, &.{}, .{ 16, 1, 1 }, .{ 16, 1, 1 }, null),
     );
+    try std.testing.expectError(
+        Error.InvalidShape,
+        quickmlx.custom_kernel.dispatchPsoRw(dev, &cache, &enc, pso_ck, &shape_infos, &.{makeBufTensor(0x10000, 1, &.{ 2, 8 }, .float32)}, &.{out0}, .{ 16, 1, 1 }, .{ 16, 1, 1 }, null),
+    );
+    try std.testing.expectError(
+        Error.InvalidShape,
+        quickmlx.custom_kernel.dispatchPsoRw(dev, &cache, &enc, pso_ck, &shape_infos, &.{in0}, &.{makeBufTensor(0x20000, 1, &.{ 2, 8 }, .float32)}, .{ 16, 1, 1 }, .{ 16, 1, 1 }, null),
+    );
+    try counting_mock.probeContractAlignment(&quickmlx.custom_kernel.custom_kernel_contract);
     try std.testing.expectError(
         Error.InvalidShape,
         quickmlx.custom_kernel.dispatchPsoRw(dev, &cache, &enc, pso_ck, &.{}, &.{in0}, &.{out0}, .{ 16, 1, 1 }, .{ 16, 1, 1 }, null),

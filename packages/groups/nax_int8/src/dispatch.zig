@@ -1534,5 +1534,58 @@ test "nax_int8 dispatch: op_contract validates dense and GEMV shapes, dtypes, al
     try std.testing.expectEqual(@as(u32, 512), gv.dims.k);
     try op_contract.checkBind(gv.ticket(), op_contract.pipelineKernelId(fusion_gen.nax_int8_gemv_hint4l_g16_m1_bf16_metal_fn));
 
+    // 3. Every multi-byte argument on every GraphId contract rejects odd byte_offset (1) before dims.
+    comptime @setEvalBranchQuota(2_000_000);
+    inline for (std.enums.values(GraphId)) |gid| {
+        const gc = comptime graphContract(gid);
+        const ProbeC = op_contract.OpContract(NaxInt8Arg, NaxInt8Route, *bool, void);
+        const probeDims = struct {
+            fn call(f: *const op_contract.Facts(NaxInt8Arg), called: *bool) op_contract.Error!op_contract.Need(NaxInt8Arg, void) {
+                called.* = true;
+                var elems: std.enums.EnumArray(NaxInt8Arg, u64) = undefined;
+                inline for (std.enums.values(NaxInt8Arg)) |a| {
+                    elems.set(a, if (f.get(a)) |af| try op_contract.checkedElemCount(af) else 0);
+                }
+                return .{ .dims = {}, .elems = elems };
+            }
+        }.call;
+        const pc: ProbeC = comptime .{
+            .args = gc.args,
+            .index = gc.index,
+            .kernels = gc.kernels,
+            .dims = probeDims,
+        };
+        var base: op_contract.Facts(NaxInt8Arg) = undefined;
+        const ones: [op_contract.MAX_DIMS]i32 = @splat(1);
+        inline for (std.enums.values(NaxInt8Arg), 0..) |a, idx| {
+            const sp = gc.args.get(a);
+            const dt = comptime blk: {
+                var best: ?qs.DType = null;
+                for (std.enums.values(qs.DType)) |d| {
+                    if (sp.dtypes.contains(d) and (best == null or d.byteSize() > best.?.byteSize())) best = d;
+                }
+                break :blk best.?;
+            };
+            const t = try qs.Tensor.initContiguous(@ptrFromInt(0x300000 + (idx + 1) * 0x10000), 0, null, ones[0..sp.rank.min], dt);
+            base.set(a, t.facts());
+        }
+        var called = false;
+        _ = try op_contract.validate(&pc, .metal, &base, &called);
+        try std.testing.expect(called);
+        inline for (std.enums.values(NaxInt8Arg), 0..) |a, idx| {
+            const sp = gc.args.get(a);
+            const f = base.get(a).?;
+            const req = op_contract.requiredAlignBytes(sp.dtypes, sp.align_bytes, f.dtype);
+            if (req > 1) {
+                var bad = base;
+                const bt = try qs.Tensor.initContiguous(@ptrFromInt(0x300000 + (idx + 1) * 0x10000), 1, null, ones[0..sp.rank.min], f.dtype);
+                bad.set(a, bt.facts());
+                called = false;
+                try std.testing.expectError(error.InvalidShape, op_contract.validate(&pc, .metal, &bad, &called));
+                try std.testing.expect(!called);
+            }
+        }
+    }
+
     _ = .{ &compileAndValidatePipeline, &encode, &encodeGemv };
 }

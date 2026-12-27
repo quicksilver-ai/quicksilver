@@ -1318,6 +1318,50 @@ fn addOpContractNegChecks(
             ,
         },
         .{
+            .name = "bad_align_non_pow2",
+            .with_core = false,
+            .expected = "align_bytes must be 0 (element size) or a power of two",
+            .src =
+            \\const oc = @import("op_contract");
+            \\const Arg = enum(u8) { x = 0 };
+            \\const Route = enum(u8) { metal = 0 };
+            \\fn dims(_: *const oc.Facts(Arg), _: void) oc.Error!oc.Need(Arg, void) {
+            \\    return .{ .dims = {}, .elems = .init(.{ .x = 1 }) };
+            \\}
+            \\const bad: oc.OpContract(Arg, Route, void, void) = .{
+            \\    .args = .init(.{
+            \\        .x = .{ .role = .buffer_ro, .required = true, .rank = oc.Rank.any, .dtypes = oc.DTypeSet.only(.bfloat16), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null, .align_bytes = 3 },
+            \\    }),
+            \\    .kernels = .init(.{ .metal = &.{"k0"} }),
+            \\    .dims = dims,
+            \\};
+            \\comptime { oc.assertValidDecl(&bad); }
+            \\
+            ,
+        },
+        .{
+            .name = "bad_align_below_dtype",
+            .with_core = false,
+            .expected = "align_bytes cannot be smaller than the argument's minimum element size",
+            .src =
+            \\const oc = @import("op_contract");
+            \\const Arg = enum(u8) { x = 0 };
+            \\const Route = enum(u8) { metal = 0 };
+            \\fn dims(_: *const oc.Facts(Arg), _: void) oc.Error!oc.Need(Arg, void) {
+            \\    return .{ .dims = {}, .elems = .init(.{ .x = 1 }) };
+            \\}
+            \\const bad: oc.OpContract(Arg, Route, void, void) = .{
+            \\    .args = .init(.{
+            \\        .x = .{ .role = .buffer_ro, .required = true, .rank = oc.Rank.any, .dtypes = oc.DTypeSet.only(.bfloat16), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null, .align_bytes = 1 },
+            \\    }),
+            \\    .kernels = .init(.{ .metal = &.{"k0"} }),
+            \\    .dims = dims,
+            \\};
+            \\comptime { oc.assertValidDecl(&bad); }
+            \\
+            ,
+        },
+        .{
             .name = "bad_duplicate_route_kernels",
             .with_core = false,
             .expected = "OpContract duplicate or colliding kernel id in route kernel list",

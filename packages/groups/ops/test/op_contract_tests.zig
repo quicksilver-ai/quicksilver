@@ -2589,3 +2589,67 @@ test "op_contract: #1345 Stock MLX 0.33.0 SDPA 2-pass decision & block count per
     const r_non_metal = stock.forceFusedRefusalReason(non_metal_info, mk(1, 8, 8, 8, 128, 64), false, false, false, false, -1, false, false).?;
     try std.testing.expect(std.mem.indexOf(u8, r_non_metal, "require a GPU") != null);
 }
+
+test "op_contract: contract-table alignment probe covers every ops and mlx_nax contract argument automatically" {
+    const ops_n = try counting_mock.probeAllModuleContracts(ops_host.ops);
+    const gemm_n = try counting_mock.probeAllModuleContracts(ops_host.mlx_nax_gemm);
+    const sdpa_n = try counting_mock.probeAllModuleContracts(ops_host.mlx_nax_sdpa);
+    const qmm_n = try counting_mock.probeAllModuleContracts(ops_host.mlx_nax_qmm);
+    const stock_n = try counting_mock.probeAllModuleContracts(ops_host.mlx_sdpa_stock);
+    try std.testing.expect(ops_n >= 34);
+    try std.testing.expect(gemm_n >= 2);
+    try std.testing.expect(sdpa_n >= 3);
+    try std.testing.expect(qmm_n >= 2);
+    try std.testing.expect(stock_n >= 4);
+
+    // End-to-end dispatcher checks on `ops.rmsNorm` (element alignment) and `mlx_nax_qmm.q4G64Mlx`
+    // (explicit `.align_bytes = 16` on `.scratch`).
+    CountingMock.resetAll();
+    const vt = CountingMock.makeVTable(.metal);
+    const dev: qs.Device = .{
+        .vt = &vt,
+        .raw = @ptrFromInt(0x1000),
+        .info = .{ .backend = .metal, .matrix_accel = .apple_nax },
+        .env = try qs.config.snapshot(),
+    };
+    const stream: qs.Stream = .{ .vt = &vt, .raw = @ptrFromInt(0x2000) };
+    var cache = qs.PipelineCache.init(std.testing.allocator);
+    defer cache.deinit();
+    var cb = try qs.CommandBuffer.begin(stream, true);
+    defer cb.release();
+    var enc = try cb.beginCompute();
+    defer enc.end();
+
+    // 1. `ops.rmsNorm` refuses odd byte_offset on x, weight, or out with 0 dispatches.
+    {
+        const x_ok = makeBufTensor(0x10000, 0, &.{ 2, 16 }, .bfloat16);
+        const w_ok = makeBufTensor(0x20000, 0, &.{16}, .bfloat16);
+        const o_ok = makeBufTensor(0x30000, 0, &.{ 2, 16 }, .bfloat16);
+        CountingMock.resetCounts();
+        try std.testing.expectError(Error.InvalidShape, ops_host.ops.rmsNorm(dev, &cache, &enc, makeBufTensor(0x10000, 1, &.{ 2, 16 }, .bfloat16), w_ok, o_ok, 1e-5, .fast_lossless));
+        try std.testing.expectError(Error.InvalidShape, ops_host.ops.rmsNorm(dev, &cache, &enc, x_ok, makeBufTensor(0x20000, 1, &.{16}, .bfloat16), o_ok, 1e-5, .fast_lossless));
+        try std.testing.expectError(Error.InvalidShape, ops_host.ops.rmsNorm(dev, &cache, &enc, x_ok, w_ok, makeBufTensor(0x30000, 1, &.{ 2, 16 }, .bfloat16), 1e-5, .fast_lossless));
+        try std.testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
+        try ops_host.ops.rmsNorm(dev, &cache, &enc, makeBufTensor(0x10000, 2, &.{ 2, 16 }, .bfloat16), makeBufTensor(0x20000, 2, &.{16}, .bfloat16), makeBufTensor(0x30000, 2, &.{ 2, 16 }, .bfloat16), 1e-5, .fast_lossless);
+        try std.testing.expectEqual(@as(usize, 1), CountingMock.dispatch_calls);
+    }
+
+    // 2. `mlx_nax_qmm.q4G64Mlx` `.scratch` declares `.align_bytes = 16`: refuses offsets 1, 2, 8; accepts 16.
+    {
+        const x_q = makeBufTensor(0x110000, 0, &.{ 64, 2048 }, .bfloat16);
+        const w_q = makeBufTensor(0x120000, 0, &.{ 2048, 256 }, .uint32);
+        const s_q = makeBufTensor(0x130000, 0, &.{ 2048, 32 }, .bfloat16);
+        const b_q = makeBufTensor(0x140000, 0, &.{ 2048, 32 }, .bfloat16);
+        const y_q = makeBufTensor(0x150000, 0, &.{ 64, 2048 }, .bfloat16);
+        for ([_]usize{ 1, 2, 8 }) |bad_off| {
+            CountingMock.resetCounts();
+            const bad_sc = makeBufTensor(0x160000, bad_off, &.{4 * 1024 * 1024}, .uint8);
+            try std.testing.expectError(Error.InvalidShape, ops_host.mlx_nax_qmm.q4G64Mlx(dev, &cache, &enc, x_q, w_q, s_q, b_q, y_q, 64, 2048, 2048, bad_sc, .bf16, .mlx));
+            try std.testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
+        }
+        CountingMock.resetCounts();
+        const ok_sc = makeBufTensor(0x160000, 16, &.{4 * 1024 * 1024}, .uint8);
+        try ops_host.mlx_nax_qmm.q4G64Mlx(dev, &cache, &enc, x_q, w_q, s_q, b_q, y_q, 64, 2048, 2048, ok_sc, .bf16, .mlx);
+        try std.testing.expect(CountingMock.dispatch_calls >= 1);
+    }
+}
