@@ -2666,13 +2666,26 @@ const LockIdentity = struct {
     }
 };
 
-/// Writes the generated root manifest of a closure into `tree`.
+/// The package folder of a git source whose `files:` also list what its build reads from the same
+/// commit. Such a tree keeps the folders of the repository. Null for every other source, and when
+/// no listed path holds the folder.
+fn closureSubdir(dep: *const manifest.DepSpec) ?[]const u8 {
+    if (dep.source != .github and dep.source != .git) return null;
+    const sub = manifest.normalizeRelativeSubdir(dep.subdir orelse return null) orelse return null;
+    for (dep.files.items) |rel| {
+        if (isSameOrInside(sub, manifest.normalizeRelativeSubdir(rel) orelse continue)) return sub;
+    }
+    return null;
+}
+
+/// Writes the generated root manifest of a closure into `tree`. `package_name` is the name that a
+/// release declares; a commit declares none.
 fn writeClosureManifest(
     allocator: Allocator,
     io: std.Io,
     tree: []const u8,
     subdir: []const u8,
-    package_name: []const u8,
+    package_name: ?[]const u8,
 ) FetchError!adapter.AdaptedPackage {
     var adapted = adapter.synthesizeFromMonorepoClosure(allocator, io, tree, subdir, package_name) catch |err| switch (err) {
         error.OutOfMemory => return FetchError.OutOfMemory,
@@ -4059,7 +4072,7 @@ pub fn installDepWithOptions(
     }
 
     if (dep.files.items.len != 0 and (dep.source == .path or dep.source == .git or dep.source == .github)) {
-        if (dep.subdir != null) return FetchError.InvalidSubdir;
+        if (dep.subdir != null and closureSubdir(dep) == null) return FetchError.InvalidSubdir;
         for (dep.files.items, 0..) |rel, i| {
             if (!manifest.isSafeSubdir(rel)) return FetchError.PathEscape;
             for (dep.files.items[0..i]) |prev| {
@@ -4179,8 +4192,8 @@ pub fn installDepWithOptions(
     var cloned_from_src_store = false;
     var cloned_prepared_tree = false;
     var fetched_from_release = false;
-    var release_closure_subdir: ?[]u8 = null;
-    defer if (release_closure_subdir) |s| allocator.free(s);
+    var closure_subdir: ?[]u8 = null;
+    defer if (closure_subdir) |s| allocator.free(s);
     var release_package_name: ?[]u8 = null;
     defer if (release_package_name) |s| allocator.free(s);
     var identity_opt: ?LockIdentity = null;
@@ -4373,7 +4386,7 @@ pub fn installDepWithOptions(
             if (target_ref.len == 0 or target_ref[0] == '-') return FetchError.MissingSourceField;
             const expected = try Expected.parse(bound_sha);
 
-            if (dep.source == .github and dep.files.items.len == 0) {
+            if (dep.source == .github and (dep.files.items.len == 0 or closureSubdir(dep) != null)) {
                 const candidate_tag = eff_bound_tag orelse options.locked_tag;
                 if (candidate_tag) |tag_s| {
                     if (dep.repo) |slug| {
@@ -4570,7 +4583,7 @@ pub fn installDepWithOptions(
                                         src_layout_res.deinit(allocator);
                                     } else {
                                         release_package_name = try allocator.dupe(u8, sel.package_name);
-                                        release_closure_subdir = cs;
+                                        closure_subdir = cs;
                                     }
                                     src_layout_res.closure_subdir = null;
                                 }
@@ -4616,13 +4629,16 @@ pub fn installDepWithOptions(
             }
 
             if (!fetched_from_release) {
+                // As for a release closure, the consumer's adapter works on the package folder.
+                const package_only = dep.files.items.len == 0 or
+                    (closureSubdir(dep) != null and dep.effectiveAdapter() != .none);
                 var verified = try fetchCheckout(
                     allocator,
                     io,
                     git_url,
                     target_ref,
                     expected,
-                    if (dep.files.items.len > 0)
+                    if (!package_only)
                         .{ .files = dep.files.items }
                     else if (dep.subdir) |sd|
                         .{ .subdir = sd }
@@ -4634,8 +4650,9 @@ pub fn installDepWithOptions(
                 );
                 defer verified.deinit(allocator, io);
 
-                if (dep.files.items.len > 0) {
+                if (!package_only) {
                     try copyCheckoutSelection(allocator, io, verified, install_rel, dep.files.items);
+                    if (closureSubdir(dep)) |sub| closure_subdir = try allocator.dupe(u8, sub);
                 } else if (dep.subdir) |sd| {
                     computed_pre_digest = try extractCheckoutSubdir(allocator, io, verified, sd, install_rel, dep.name);
                 } else {
@@ -4970,8 +4987,8 @@ pub fn installDepWithOptions(
 
     if (cloned_prepared_tree) {
         resolved_adapter = options.locked_adapter;
-    } else if (release_closure_subdir) |sub| {
-        adapted_opt = try writeClosureManifest(allocator, io, install_rel, sub, release_package_name.?);
+    } else if (closure_subdir) |sub| {
+        adapted_opt = try writeClosureManifest(allocator, io, install_rel, sub, release_package_name);
         wrote_adapter_files = true;
         resolved_adapter = adapted_opt.?.kind.asString();
     } else {

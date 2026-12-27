@@ -12,25 +12,21 @@ Use it when a program must behave differently on different GPUs, for example on 
 
 ## Install with qpk
 
-This package needs [fsopen](../fsopen/README.md), [qsgate](../qsgate/README.md), [qsyaml](../qsyaml/README.md) and [qsenv](../qsenv/README.md). Add them first. Run this in a [`qpk` project](../quickpack/README.md#example):
+Run this in a [`qpk` project](../quickpack/README.md#example):
 
 ```sh
-qpk add --kind lib github:quicksilver-ai/quicksilver//packages/fsopen
-qpk add --kind lib github:quicksilver-ai/quicksilver//packages/qsgate
-qpk add --kind lib github:quicksilver-ai/quicksilver//packages/qsyaml
-qpk add --kind lib github:quicksilver-ai/quicksilver//packages/qsenv
 qpk add --kind lib github:quicksilver-ai/quicksilver//packages/quickdevice
 ```
 
-Then use the installed folder in your `build.zig.zon`:
+`qpk` also takes the packages that quickdevice needs, from the same commit, and keeps the folders of the repository. Use this path in your `build.zig.zon`:
 
 ```zig
-.quickdevice = .{ .path = ".quickpack/libs/quickdevice" },
+.quickdevice = .{ .path = ".quickpack/libs/quickdevice/packages/quickdevice" },
 ```
 
 The [package overview](../README.md#install-a-package-with-qpk) shows how to choose a version, and how to install on another computer.
 
-This gives you the Zig package. To get the command `quickdevice`, build it as [Commands](#commands) shows: `qpk install quickdevice` fails today ([#1784](https://github.com/quicksilver-ai/quicksilver/issues/1784)).
+This gives you the Zig package and the C library. To get the command `quickdevice`, build it as [Commands](#commands) shows: `qpk install quickdevice` does not install the command today ([#1784](https://github.com/quicksilver-ai/quicksilver/issues/1784)).
 
 ## Commands
 
