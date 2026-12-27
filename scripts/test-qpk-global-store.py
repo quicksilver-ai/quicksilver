@@ -400,6 +400,13 @@ def main() -> int:
             assert count_lines(counter) == before + builds
             run_qpk(qpk, ["verify", "--endpoint", "cpu"], p_next, env)
 
+            # The same project again: it was installed before the damage.
+            damage(entry, rel)
+            r = run_qpk(qpk, ["install", "--endpoint", "cpu"], p_next, env)
+            assert "stored copy of 'demobuild' is damaged" in r.stdout + r.stderr, r.stderr
+            assert count_lines(counter) == before + 2 * builds
+            run_qpk(qpk, ["verify", "--endpoint", "cpu"], p_next, env)
+
         # `--rebuild` skips the built entry but still reads the source entry.
         damage(demobuild_src, "src.txt")
         run_qpk(qpk, ["install", "--rebuild", "--endpoint", "cpu"], p_on, env)
