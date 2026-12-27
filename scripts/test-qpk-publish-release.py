@@ -3125,6 +3125,9 @@ def main():
         assert "adapter: overlay" in open(os.path.join(c_cl_ov, "quickpack.lock")).read()
         run_cmd([qpk, "install", "--frozen", "--endpoint", "cpu"], cwd=c_cl_ov, env=t20_env)
         assert "c-from-consumer" in open(os.path.join(c_cl_ov, ".quickpack/libs/pkg-layout-cl/.quickpack-adapted.yaml")).read()
+        # It works on the package folder, as for a git source with `subdir:`.
+        assert "name: pkg-layout-cl" in open(os.path.join(c_cl_ov, ".quickpack/libs/pkg-layout-cl/quickpack.yaml")).read()
+        assert not os.path.exists(os.path.join(c_cl_ov, ".quickpack/libs/pkg-layout-cl/packages"))
 
         # 20d: Legacy release.json omitting `source_layout` resolves unique match (root or subdir) and refuses 0 matches.
         cl_rel_p = state.asset_path("pkg-layout-cl-v0.1.0", "release.json")
@@ -3187,6 +3190,104 @@ def main():
             with open(cl_sig_p, "wb") as f:
                 f.write(orig_cl_sig)
         print("PASS T20 (#1807): source_layout package_root|closure, hijack prevention, alias preservation, monorepo_closure offline replay, and legacy probe")
+
+        # ── T22 (#1807): one lock for every machine. A trusts the publisher and takes the ready-built archive;
+        # C does not, so it takes the source archive (a closure) ──
+        both_yaml = (
+            "package:\n  name: pkg-layout-both\n  version: 0.1.0\n  kind: lib\n  license: Apache-2.0\n"
+            "bin:\n  both-tool: bin/both-tool\n"
+        )
+        pdir_both = os.path.join(repo_dir, "packages/pkg-layout-both")
+        os.makedirs(pdir_both)
+        with open(os.path.join(pdir_both, "quickpack.yaml"), "w") as f:
+            f.write(both_yaml)
+        run_cmd(["git", "add", "-A"], cwd=repo_dir)
+        run_cmd(["git", "commit", "-m", "add pkg-layout-both"], cwd=repo_dir)
+        run_cmd(["git", "push", "origin", "main"], cwd=repo_dir)
+        both_src = os.path.join(work, "pkg-layout-both-0.1.0-source.tar.gz")
+        run_cmd(["tar", "-C", repo_dir, "-czf", both_src, "LICENSE", "quickpack.yaml", "packages/pkg-layout-both", "packages/pkg-layout-helper"])
+
+        # A ready-built archive with another quickpack.yaml is refused.
+        bad_tar, bad_meta = make_so_prebuilt("pkg-layout-both", "bin/both-tool", both_yaml + "scripts:\n  extra: echo extra\n")
+        r_bad_both = run_cmd(
+            [
+                qpk, "publish", "--check", "--package", "pkg-layout-both",
+                "--source-archive", both_src, "--asset", f"{bad_tar}={bad_meta}",
+            ],
+            cwd=repo_dir,
+            env=base_env,
+            check=False,
+        )
+        assert r_bad_both.returncode != 0 and "differs from the package's quickpack.yaml" in r_bad_both.stderr, r_bad_both.stderr
+
+        both_tar, both_meta = make_so_prebuilt("pkg-layout-both", "bin/both-tool", both_yaml)
+        run_cmd(
+            [
+                qpk, "publish", "--apply", "--yes", "--package", "pkg-layout-both",
+                "--source-archive", both_src, "--asset", f"{both_tar}={both_meta}", "--sign-key", ssh_sign_priv,
+            ],
+            cwd=repo_dir,
+            env=base_env,
+        )
+
+        def both_hosts(case, sha_pin=None):
+            pin = f"    sha256: \"{sha_pin}\"\n" if sha_pin else ""
+            hosts = {}
+            for host in ("a", "c"):
+                env = t14_env.copy()
+                env["HOME"] = os.path.join(work, f"t22-{case}-{host}-user")
+                env["QUICKPACK_HOME"] = os.path.join(work, f"t22-{case}-{host}-home")
+                env.pop("XDG_CONFIG_HOME", None)
+                project = os.path.join(work, f"consumer-t22-{case}-{host}")
+                for d in (env["HOME"], env["QUICKPACK_HOME"], project):
+                    os.makedirs(d)
+                if host == "a":
+                    run_cmd([qpk, "trust", "add", "demo", ssh_sign_pub], env=env)
+                with open(os.path.join(project, "quickpack.yaml"), "w") as f:
+                    f.write(
+                        "package:\n  name: c-t22\n  version: 0.1.0\n  license: Apache-2.0\n"
+                        "libs:\n  pkg-layout-both:\n    source: github\n    repo: demo/monorepo\n"
+                        "    subdir: packages/pkg-layout-both\n    version: \"^0.1.0\"\n" + pin
+                    )
+                hosts[host] = (project, env)
+
+            def lock_text(host):
+                with open(os.path.join(hosts[host][0], "quickpack.lock")) as f:
+                    return f.read()
+
+            for project, env in hosts.values():
+                run_cmd([qpk, "lock", "--endpoint", "cpu"], cwd=project, env=env)
+            locked = lock_text("a")
+            assert locked == lock_text("c"), f"{case}: the lock depends on the machine:\n--- A ---\n{locked}\n--- C ---\n{lock_text('c')}"
+            assert "adapter: monorepo_closure" in locked, locked
+            for step in (["install", "--frozen"], ["verify"], ["install", "--frozen"], ["install"], ["verify"]):
+                for host, (project, env) in hosts.items():
+                    run_cmd([qpk, *step, "--endpoint", "cpu"], cwd=project, env=env)
+                    assert lock_text(host) == locked, f"{case}: qpk {' '.join(step)} on {host} changed the lock:\n{lock_text(host)}"
+            slot = ".quickpack/libs/pkg-layout-both"
+            assert os.path.isfile(os.path.join(hosts["a"][0], slot, "bin/both-tool")), "A did not take the ready-built archive"
+            assert os.path.isdir(os.path.join(hosts["c"][0], slot, "packages/pkg-layout-helper")), "C did not take the source archive"
+            return locked
+
+        both_lock = both_hosts("closure")
+        both_source_sha = re.search(r"^\s+source_sha256: \"?([^\"\n]+)\"?$", both_lock, re.M).group(1)
+        both_hosts("pin", both_source_sha)
+
+        # The same for a release that does not say its layout.
+        both_paths = {n: state.asset_path("pkg-layout-both-v0.1.0", n) for n in ("release.json", "SHA256SUMS", "SHA256SUMS.sig")}
+        both_rel = json.loads(open(both_paths["release.json"], "rb").read())
+        del both_rel["source_layout"], both_rel["source_subdir"]
+        both_rel_bytes = (json.dumps(both_rel, indent=2) + "\n").encode("utf-8")
+        with open(both_paths["release.json"], "wb") as f:
+            f.write(both_rel_bytes)
+        both_sums = open(both_paths["SHA256SUMS"]).read().splitlines()
+        with open(both_paths["SHA256SUMS"], "w") as f:
+            for ln in both_sums:
+                f.write((f"{hashlib.sha256(both_rel_bytes).hexdigest()}  release.json" if ln.endswith("  release.json") else ln) + "\n")
+        os.remove(both_paths["SHA256SUMS.sig"])
+        run_cmd(["ssh-keygen", "-Y", "sign", "-f", ssh_sign_priv, "-n", "qpk-release", both_paths["SHA256SUMS"]])
+        assert both_hosts("legacy") == both_lock
+        print("PASS T22 (#1807): a closure release with a ready-built archive gives one lock on every machine, and a different quickpack.yaml is refused")
 
         # ── T21 (#1844): 6-path source-archive exact-set-equality owner in --check and --apply ──
         # 21a (Finding #5): supplied --source-archive with extra empty dir refused on --check.

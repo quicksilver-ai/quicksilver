@@ -1634,6 +1634,89 @@ fn acceptsMarker(overlay: ?*const AdapterOverlay, marker: AdapterKind) bool {
     return kind == .overlay or kind == marker;
 }
 
+test "a closure's generated manifest keeps every dependency field" {
+    // One host reads the dependencies from the generated manifest, another from the package's own.
+    // Any field lost in between would give the two hosts different locks.
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "packages/demo");
+    const text =
+        \\package:
+        \\  name: demo
+        \\  version: 0.1.0
+        \\  kind: lib
+        \\libs:
+        \\  by_version:
+        \\    source: github
+        \\    repo: acme/tools
+        \\    subdir: packages/by_version
+        \\    version: "^1.2.0"
+        \\    source_only: true
+        \\    sha256: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+        \\    limits:
+        \\      entries: 10
+        \\      bytes: 4096
+        \\    endpoints: [cpu, metal]
+        \\  by_rev:
+        \\    source: github
+        \\    repo: acme/files
+        \\    rev: 0123456789abcdef0123456789abcdef01234567
+        \\    files: [src/a.zig, src/b.zig]
+        \\    adapter:
+        \\      kind: raw_asset
+        \\      language: zig
+        \\      include: src
+        \\  by_git:
+        \\    source: git
+        \\    url: https://example.org/x.git
+        \\    tag: v1.0.0
+        \\    build: make lib
+        \\  by_url:
+        \\    source: url
+        \\    url: https://example.org/x.tar.gz
+        \\    sha256: bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+        \\    entrypoints:
+        \\      default:
+        \\        library: lib/libx{ext}
+        \\        symbol: x_init
+        \\weights:
+        \\  w:
+        \\    source: hf://acme/w@0123456789abcdef0123456789abcdef01234567
+        \\    optional: true
+        \\    size: 16 MiB
+        \\
+    ;
+    try tmp.dir.writeFile(io, .{ .sub_path = "packages/demo/quickpack.yaml", .data = text });
+    const root_path = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer gpa.free(root_path);
+    var synth = try synthesizeFromMonorepoClosure(gpa, io, root_path, "packages/demo", "demo");
+    defer synth.deinit(gpa);
+
+    var own = try manifest.Manifest.parseFromYaml(gpa, text);
+    defer own.deinit();
+    var generated = try manifest.Manifest.parseFromYaml(gpa, synth.synthesized_yaml.?);
+    defer generated.deinit();
+    try std.testing.expectEqual(own.deps.items.len, generated.deps.items.len);
+    for (own.deps.items) |*want| {
+        const got = generated.findDepConst(want.name) orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqual(try manifest.baseIdentityDigest(gpa, want), try manifest.baseIdentityDigest(gpa, got));
+        var want_view: [1]manifest.DepSpec = undefined;
+        var got_view: [1]manifest.DepSpec = undefined;
+        const want_yaml = try own.requestViewForDep(gpa, want, &want_view).serialize(gpa);
+        defer gpa.free(want_yaml);
+        const got_yaml = try generated.requestViewForDep(gpa, got, &got_view).serialize(gpa);
+        defer gpa.free(got_yaml);
+        try std.testing.expectEqualStrings(want_yaml, got_yaml);
+        try std.testing.expectEqual(want.source_only, got.source_only);
+        try std.testing.expectEqual(want.optional, got.optional);
+        try std.testing.expectEqualDeep(want.version, got.version);
+        try std.testing.expectEqualDeep(want.rev, got.rev);
+        try std.testing.expectEqualDeep(want.size, got.size);
+    }
+}
+
 test "error-path: synthesizeFromMonorepoClosure" {
     const qsgate = @import("qsgate");
     const gpa = std.testing.allocator;

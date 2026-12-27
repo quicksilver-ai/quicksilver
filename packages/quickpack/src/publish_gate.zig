@@ -1038,7 +1038,7 @@ pub fn validateStandaloneArchiveCollectRefs(
         }
     }
     if (!has_license) {
-        std.debug.print("qpk publish: {s}: --source-archive is missing root LICENSE file\n", .{pkg_name});
+        std.debug.print("qpk publish: {s}: the source archive is missing root LICENSE file\n", .{pkg_name});
         return error.NotStandalone;
     }
 

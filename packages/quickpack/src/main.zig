@@ -2824,20 +2824,6 @@ fn validatePublishPackage(
     const sec_policy_opt: ?*const scanner.SecurityPolicy = if (m.security_policy) |*sp| sp else null;
     try fetcher.runParanoidScanWithWaivers(allocator, scan_target_dir, m.name, sec_policy_opt);
     try release_fetch.verifySourceReleaseTreeHasNoBinaries(allocator, scan_target_dir, m.name);
-    if (source_archive_path == null) {
-        try publish_release.buildAndVerifyAutoSourceArchive(
-            allocator,
-            io,
-            worktree_top,
-            odb_tree_root,
-            pkg_rel,
-            m.name,
-            commit_sha,
-            gitlinks,
-            stage_dir,
-            tools.EnvLookup.fromEnvironMap(env_map),
-        );
-    }
 
     const lock_path = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ validate_dir, manifest.LOCK_FILE });
     defer allocator.free(lock_path);
@@ -2919,6 +2905,21 @@ fn validatePublishPackage(
     } else if (lic_s.len == 0 or license.classifySpdx(lic_s) == .unknown_or_missing) {
         std.debug.print("qpk publish: package.license must be a valid SPDX license identifier (found '{s}')\n", .{lic_s});
         return error.InvalidLicensePolicy;
+    }
+
+    if (source_archive_path == null) {
+        try publish_release.buildAndVerifyAutoSourceArchive(
+            allocator,
+            io,
+            worktree_top,
+            odb_tree_root,
+            pkg_rel,
+            m.name,
+            commit_sha,
+            gitlinks,
+            stage_dir,
+            tools.EnvLookup.fromEnvironMap(env_map),
+        );
     }
 
     if (has_build_zig) {
@@ -3383,6 +3384,12 @@ fn cmdPublish(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
             ctx.cli_env.toolEnv(),
         );
         defer if (remote_slug) |s| allocator.free(s);
+        const asset_rel = packages.items[0].rel;
+        const asset_pkg_dir = if (std.mem.eql(u8, asset_rel, "."))
+            try allocator.dupe(u8, inspect_root)
+        else
+            try std.fmt.allocPrint(allocator, "{s}/{s}", .{ inspect_root, asset_rel });
+        defer allocator.free(asset_pkg_dir);
         try publish_release.validatePublishExtraAssets(
             allocator,
             io,
@@ -3390,6 +3397,7 @@ fn cmdPublish(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
             packages.items[0].version,
             packages.items[0].package_kind,
             packages.items[0].tag_prefix,
+            asset_pkg_dir,
             inspect_root,
             remote_slug,
             stage_dir,

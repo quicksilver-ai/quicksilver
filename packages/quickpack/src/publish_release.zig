@@ -2156,6 +2156,7 @@ fn stageAndValidateExtraAssets(
     expected_pkg_version: []const u8,
     expected_pkg_kind: ?manifest.DepKind,
     expected_tag_prefix: ?[]const u8,
+    pkg_dir: ?[]const u8,
     repo_root_tree: ?[]const u8,
     remote_repo_slug: ?[]const u8,
     dist_dir_path: []const u8,
@@ -2371,6 +2372,25 @@ fn stageAndValidateExtraAssets(
                 }
             }
 
+            // Last, because the checks above name the exact field. `qpk lock` refuses such a release:
+            // the lock would depend on the archive a machine takes.
+            if (pkg_dir) |pd| {
+                var pdir = try openTypedDir(a, pd, false);
+                defer pdir.close();
+                const src_text = fsopen.readAlloc(a, pdir.fd, manifest.MANIFEST_FILE, .{
+                    .source = .project,
+                    .max_bytes = manifest.manifest_max_bytes,
+                }) catch |err| return mapFsErr(err);
+                defer a.free(src_text);
+                if (!std.mem.eql(u8, src_text, mtext)) {
+                    std.debug.print(
+                        "qpk publish: quickpack.yaml in the prebuilt archive '{s}' differs from the package's quickpack.yaml at the published commit; build the archive again with that file\n",
+                        .{base},
+                    );
+                    return error.InvalidAsset;
+                }
+            }
+
             const base_dup = try a.dupe(u8, base);
             errdefer a.free(base_dup);
             try assets.append(a, .{
@@ -2466,6 +2486,7 @@ pub fn validatePublishExtraAssets(
     expected_pkg_version: []const u8,
     expected_pkg_kind: ?manifest.DepKind,
     expected_tag_prefix: ?[]const u8,
+    pkg_dir: ?[]const u8,
     repo_root_tree: ?[]const u8,
     remote_repo_slug: ?[]const u8,
     stage_dir: []const u8,
@@ -2491,6 +2512,7 @@ pub fn validatePublishExtraAssets(
         expected_pkg_version,
         expected_pkg_kind,
         expected_tag_prefix,
+        pkg_dir,
         repo_root_tree,
         remote_repo_slug,
         dist_dir_path,
@@ -2618,6 +2640,7 @@ pub fn publishPackageRelease(
         plan.version,
         plan.package_kind,
         plan.tag_prefix,
+        plan.pkg_dir,
         plan.repo_root_tree,
         remote_repo_slug,
         dist_dir_path,
@@ -3723,11 +3746,11 @@ test "error-path: parsePrebuiltMetaJsonAlloc, validatePrebuiltAssetFilename, che
     const bad_extras = [_][]const u8{tgz_abs};
     try std.testing.expectError(
         error.InvalidAsset,
-        validatePublishExtraAssets(a, io, "demo", "0.1.0", null, null, null, null, stage_abs, &bad_extras, .{ .path_override = "/usr/bin:/bin" }),
+        validatePublishExtraAssets(a, io, "demo", "0.1.0", null, null, null, null, null, stage_abs, &bad_extras, .{ .path_override = "/usr/bin:/bin" }),
     );
 
     // Empty extra_assets passes validatePublishExtraAssets cleanly.
-    try validatePublishExtraAssets(a, io, "demo", "0.1.0", null, null, null, null, "/tmp", &.{}, .{});
+    try validatePublishExtraAssets(a, io, "demo", "0.1.0", null, null, null, null, null, "/tmp", &.{}, .{});
 
     const runs = try qsgate.run(struct {
         fn body(alloc: Allocator, io_arg: std.Io, sha: *const [64]u8, dj: []const AssetSpec, ef: []const []const u8) !void {
@@ -3735,7 +3758,7 @@ test "error-path: parsePrebuiltMetaJsonAlloc, validatePrebuiltAssetFilename, che
             pm.deinit(alloc);
             try validatePrebuiltAssetFilename(alloc, "quickmetal-0.1.0-darwin-arm64-metal.tar.gz", "quickmetal", "0.1.0", null, "macos", "arm64", "metal", ef);
             try checkNoOverlappingPrebuilts(dj);
-            try validatePublishExtraAssets(alloc, io_arg, "demo", "0.1.0", null, null, null, null, "/tmp", &.{}, .{});
+            try validatePublishExtraAssets(alloc, io_arg, "demo", "0.1.0", null, null, null, null, null, "/tmp", &.{}, .{});
         }
     }.body, .{ io, &dummy_sha, &disjoint, empty_fams });
     try std.testing.expect(runs >= 2);
