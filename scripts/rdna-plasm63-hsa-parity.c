@@ -1,14 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
-// Direct-ROCr HSA parity runner for all 25 gfx1151 Wave 1A ROCm/plasm 63fd4bb prefill GEMM & MoE kernels.
+// Direct-ROCr HSA parity runner for all 22 gfx1151 Wave 1A ROCm/plasm 63fd4bb prefill GEMM & MoE kernels.
 // Self-contained float64 references (no external ROCm/plasm source dependency).
 // - Tests every c2048 kernel at BOTH C=2048 and C=2011 (16 spread rows covering 0..C-1 including first & last).
 // - Tests MoE at C=19 and C=8192 (16 spread tokens across 0..8191 including token 0 & token 8191,
 //   exercising late per-expert slots).
 // - Places a known canary pattern past the end of every output buffer and fails if any guard byte changes.
 // - Reports BOTH output RMS relative error (||got - ref||_2 / ||ref||_2) AND max abs-sum relative error
-//   (max_i |got_i - ref_i| / sum_k |x_k w_k|), compares i8_* side-by-side with bf16_* on identical input,
-//   tests small (0.004), normal (1.0), and large (32.0) input amplitudes, and runs mandatory planted
-//   negative checks (both wrong-kernel and single late-row corruption) that MUST fail comparison.
+//   (max_i |got_i - ref_i| / sum_k |x_k w_k|), tests small (0.004), normal (1.0), and large (32.0) input
+//   amplitudes, and runs mandatory planted negative checks (both wrong-kernel and single late-row
+//   corruption) that MUST fail comparison.
 #define _GNU_SOURCE
 #include <hsa/hsa.h>
 #include <hsa/hsa_ext_amd.h>
@@ -562,14 +562,14 @@ static void test_dense(HsaCtx *ctx, const char *name, int C, int K, int wfmt, in
     free(Xd_chk); free(Xf);
 }
 
-static void test_bf16_vs_i8_pair(HsaCtx *ctx, const char *bf_name, const char *i8_name, int C, int nsegs, const int *segN, uint32_t grid_wg) {
-    KernInfo k_bf = get_kern(ctx, bf_name), k_i8 = get_kern(ctx, i8_name);
+static void test_bf16(HsaCtx *ctx, const char *bf_name, int C, int nsegs, const int *segN, uint32_t grid_wg) {
+    KernInfo k_bf = get_kern(ctx, bf_name);
     int K = 2048;
     float *X = gpu_alloc(ctx, (size_t)C * K * 4);
     rng_seed(0xBF160000ULL ^ (uint64_t)C ^ ((uint64_t)segN[0] << 12));
     for (size_t i = 0; i < (size_t)C * K; i++) X[i] = rng_f(-1.0f, 1.0f);
     uint16_t *W[2] = { 0 };
-    float *Ybf[2] = { 0 }, *Yi8[2] = { 0 };
+    float *Ybf[2] = { 0 };
     size_t y_pay[2] = { 0 }, y_grd[2] = { 0 };
     for (int s = 0; s < nsegs; s++) {
         W[s] = gpu_alloc(ctx, (size_t)segN[s] * K * 2);
@@ -578,26 +578,21 @@ static void test_bf16_vs_i8_pair(HsaCtx *ctx, const char *bf_name, const char *i
         y_grd[s] = (size_t)32 * segN[s] * 4;
         if (y_grd[s] < 4096) y_grd[s] = 4096;
         Ybf[s] = gpu_alloc_guarded(ctx, y_pay[s], y_grd[s]);
-        Yi8[s] = gpu_alloc_guarded(ctx, y_pay[s], y_grd[s]);
     }
     struct __attribute__((packed)) { uint64_t X; uint32_t C, pad; uint64_t W0, Y0, W1, Y1; } ka = {
         (uint64_t)X, (uint32_t)C, 0, (uint64_t)W[0], (uint64_t)Ybf[0], (uint64_t)W[1], (uint64_t)Ybf[1]
     };
     dispatch_sync(ctx, k_bf, grid_wg, 128, &ka, k_bf.karg_sz);
-    ka.Y0 = (uint64_t)Yi8[0]; ka.Y1 = (uint64_t)Yi8[1];
-    dispatch_sync(ctx, k_i8, grid_wg, 128, &ka, k_i8.karg_sz);
 
     int rows[16];
     int n_chk = pick_spread_rows(C, rows, 16);
     for (int s = 0; s < nsegs; s++) {
         int N = segN[s];
-        char t1[128], t2[128];
+        char t1[128];
         snprintf(t1, sizeof(t1), "%s[C=%d,s%d]", bf_name, C, s);
-        snprintf(t2, sizeof(t2), "%s[C=%d,s%d]", i8_name, C, s);
         check_guard(t1, Ybf[s], y_pay[s], y_grd[s]);
-        check_guard(t2, Yi8[s], y_pay[s], y_grd[s]);
         double *Yref = malloc((size_t)n_chk * N * sizeof(double)), *Yabs = malloc((size_t)n_chk * N * sizeof(double));
-        float *Gbf = malloc((size_t)n_chk * N * 4), *Gi8 = malloc((size_t)n_chk * N * 4);
+        float *Gbf = malloc((size_t)n_chk * N * 4);
         for (int n = 0; n < N; n++) {
             for (int r = 0; r < n_chk; r++) {
                 int m = rows[r];
@@ -609,14 +604,12 @@ static void test_bf16_vs_i8_pair(HsaCtx *ctx, const char *bf_name, const char *i
         for (int r = 0; r < n_chk; r++) {
             int m = rows[r];
             memcpy(Gbf + (size_t)r * N, Ybf[s] + (size_t)m * N, (size_t)N * 4);
-            memcpy(Gi8 + (size_t)r * N, Yi8[s] + (size_t)m * N, (size_t)N * 4);
         }
         require_pass(t1, eval_err(Gbf, Yref, Yabs, (size_t)n_chk * N, 1e-4, 1e-4, 1e-4), (size_t)n_chk * N);
-        require_pass(t2, eval_err(Gi8, Yref, Yabs, (size_t)n_chk * N, 1.5e-2, 2e-3, 1e-2), (size_t)n_chk * N);
-        free(Yref); free(Yabs); free(Gbf); free(Gi8);
+        free(Yref); free(Yabs); free(Gbf);
     }
     hsa_amd_memory_pool_free(X);
-    for (int s = 0; s < nsegs; s++) { hsa_amd_memory_pool_free(W[s]); hsa_amd_memory_pool_free(Ybf[s]); hsa_amd_memory_pool_free(Yi8[s]); }
+    for (int s = 0; s < nsegs; s++) { hsa_amd_memory_pool_free(W[s]); hsa_amd_memory_pool_free(Ybf[s]); }
 }
 
 static void test_hc_upmix(HsaCtx *ctx, int C) {
@@ -868,7 +861,7 @@ int main(int argc, char **argv) {
     if (argc < 2) { fprintf(stderr, "Usage: %s <wave1a_gfx1151.hsaco>\n", argv[0]); return 2; }
     HsaCtx ctx;
     hsa_ctx_init(&ctx, argv[1]);
-    printf("=== WAVE 1A GFX1151 DIRECT-ROCr HSA PARITY (25 KERNELS, C=2048 & C=2011, C=8192 MoE, OOB GUARDS, PLANTED MUTANTS) ===\n");
+    printf("=== WAVE 1A GFX1151 DIRECT-ROCr HSA PARITY (22 KERNELS, C=2048 & C=2011, C=8192 MoE, OOB GUARDS, PLANTED MUTANTS) ===\n");
 
     int n_gdn[] = { 12288 }, n_qsa[] = { 8192, 512, 512 }, n_out[] = { 2048 }, n_shgu[] = { 512, 512 };
     int n_ba[] = { 64 }, n_hcdn[] = { 260 }, n_rtr[] = { 256 }, n_ple[] = { 8192, 2048 }, n_idx[] = { 512, 128 };
@@ -904,12 +897,12 @@ int main(int argc, char **argv) {
         test_hc_upmix(&ctx, C);
     }
 
-    // 4. BF16 vs INT8 WMMA c2048 side-by-side on identical inputs (6 kernels, C=2048 & C=2011)
+    // 4. BF16 WMMA c2048 (3 kernels, C=2048 & C=2011)
     for (int ci = 0; ci < 2; ci++) {
         int C = cs[ci];
-        test_bf16_vs_i8_pair(&ctx, "pf_gemm_bf16_router_c2048",  "pf_gemm_i8_router_c2048",  C, 1, n_rtr, 256);
-        test_bf16_vs_i8_pair(&ctx, "pf_gemm_bf16_ple_c2048",     "pf_gemm_i8_ple_c2048",     C, 2, n_ple, 10240);
-        test_bf16_vs_i8_pair(&ctx, "pf_gemm_bf16_indexer_c2048", "pf_gemm_i8_indexer_c2048", C, 2, n_idx, 640);
+        test_bf16(&ctx, "pf_gemm_bf16_router_c2048",  C, 1, n_rtr, 256);
+        test_bf16(&ctx, "pf_gemm_bf16_ple_c2048",     C, 2, n_ple, 10240);
+        test_bf16(&ctx, "pf_gemm_bf16_indexer_c2048", C, 2, n_idx, 640);
     }
 
     // 5. MoE FP16 WMMA c2048 + combine_h (6 kernels, C=19 and C=8192 with spread tokens incl. 0 & 8191)
@@ -921,7 +914,7 @@ int main(int argc, char **argv) {
     // 6. Mandatory planted negative checks (wrong kernel + late-row single-element tamper)
     test_planted_mutants(&ctx);
 
-    printf("ALL 25 WAVE 1A GFX1151 KERNELS (C=2048/2011, C=8192 MoE, OOB GUARDS, PLANTED MUTANTS) PASSED!\n");
+    printf("ALL 22 WAVE 1A GFX1151 KERNELS (C=2048/2011, C=8192 MoE, OOB GUARDS, PLANTED MUTANTS) PASSED!\n");
     hsa_shut_down();
     return 0;
 }

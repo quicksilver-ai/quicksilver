@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
-# Assemble and link all 25 gfx1151 Wave 1A ROCm/plasm 63fd4bb prefill GEMM & MoE kernels from
+# Assemble and link all 22 gfx1151 Wave 1A ROCm/plasm 63fd4bb prefill GEMM & MoE kernels from
 # packages/groups/rdna_{matmul,moe}/kernels/gfx1151/, verify 0 bad decodes and 0 private spills,
-# and run live direct-ROCr HSA parity (including small/normal/large amplitudes, bf16 vs i8 same-input
-# error comparison, and planted wrong-kernel rejection).
+# and run live direct-ROCr HSA parity (including C=2048/2011, C=8192 MoE, small/normal/large
+# amplitudes, OOB output-tail guards, and planted wrong-kernel & late-row rejection).
 set -euo pipefail
 
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
@@ -29,9 +29,6 @@ MATMUL_KERNELS=(
   pf_gemm_bf16_router_c2048
   pf_gemm_bf16_ple_c2048
   pf_gemm_bf16_indexer_c2048
-  pf_gemm_i8_router_c2048
-  pf_gemm_i8_ple_c2048
-  pf_gemm_i8_indexer_c2048
 )
 MOE_KERNELS=(
   pf_gemm_moe_hgu_iq4xs_c2048
