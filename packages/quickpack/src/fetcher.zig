@@ -7337,6 +7337,8 @@ pub const max_archive_uncompressed_bytes: u64 = 16 * 1024 * 1024 * 1024;
 pub const ArchiveLimits = struct {
     max_entries: usize = max_archive_entries,
     max_uncompressed_bytes: u64 = max_archive_uncompressed_bytes,
+    /// Listing text that qpk keeps in memory: the names and the details together.
+    max_listing_bytes: usize = tools.MAX_ARCHIVE_LISTING_BYTES,
 };
 
 /// Effective extraction limits for a dependency: manifest `limits:` overrides
@@ -7378,6 +7380,7 @@ fn validateArchiveWithLimitsAndPolicy(
         .archive_path = path,
         .archive_verbose = false,
         .max_entries = limits.max_entries,
+        .max_listing_bytes = limits.max_listing_bytes,
         .env_lookup = tool_env,
     }) catch |err| {
         if (err == error.ArchiveTooLarge) {
@@ -7390,6 +7393,8 @@ fn validateArchiveWithLimitsAndPolicy(
         .archive_path = path,
         .archive_verbose = true,
         .max_entries = limits.max_entries,
+        .max_listing_bytes = limits.max_listing_bytes,
+        .listing_bytes_kept = names_res.stdout.len,
         .env_lookup = tool_env,
     }) catch |err| {
         if (err == error.ArchiveTooLarge) {
