@@ -789,6 +789,13 @@ pub const rows = [_]Row{
                 .remover = "none: P16 atomic permit replacement",
             },
             .{
+                .site = .{ .path = "packages/quickpack/src/bin_links.zig", .decl = "ensureLineInExistingRcFileImpl" },
+                .name = "catch",
+                .count = 1,
+                .reason = "HOME cannot be opened: a start file that a lookup by name reports as missing is unchanged, every other case keeps the error (#1809)",
+                .remover = "none: optional start file lookup",
+            },
+            .{
                 .site = .{ .path = "packages/quickpack/src/bin_links.zig", .decl = "linkAfterCommit" },
                 .name = "switch_arm",
                 .count = 1,

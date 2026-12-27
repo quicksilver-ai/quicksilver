@@ -1486,19 +1486,23 @@ pub fn linkAfterCommit(
     no_modify_path: bool,
 ) Allocator.Error!SyncResult {
     var linked: ?SyncResult = null;
+    var failed: ?anyerror = null;
     linkAfterCommitImpl(a, io, home_env, global_dir, root_entries, build_path, no_modify_path, &linked) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        else => if (linked == null) {
-            std.debug.print("qpk: note: the packages are updated, but their command links are not ({s}); to repair, run: qpk recover -g\n", .{@errorName(err)});
-        } else {
-            const dir = (try home_env_mod.commandBinDirOptional(a, home_env)) orelse return linked.?;
-            defer a.free(dir);
-            const quoted = try shSingleQuoteAlloc(a, dir);
-            defer a.free(quoted);
-            std.debug.print("qpk: note: skipped shell PATH setup ({s}); add manually: export PATH={s}${{PATH:+:$PATH}}\n", .{ @errorName(err), quoted });
-        },
+        else => failed = err,
     };
-    return linked orelse .{};
+    const err = failed orelse return linked.?;
+    const res = linked orelse {
+        std.debug.print("qpk: note: the packages are updated, but their command links are not ({s}); to repair, run: qpk recover -g\n", .{@errorName(err)});
+        return .{};
+    };
+    if (try home_env_mod.commandBinDirOptional(a, home_env)) |dir| {
+        defer a.free(dir);
+        const quoted = try shSingleQuoteAlloc(a, dir);
+        defer a.free(quoted);
+        std.debug.print("qpk: note: skipped shell PATH setup ({s}); add manually: export PATH={s}${{PATH:+:$PATH}}\n", .{ @errorName(err), quoted });
+    }
+    return res;
 }
 
 fn linkAfterCommitImpl(
@@ -1883,6 +1887,8 @@ test "error-path: linkAfterCommit, linkAfterCommitImpl" {
     const runs = try qsgate.run(struct {
         fn body(alloc: Allocator, io_arg: std.Io, he: home_env_mod.HomeEnv, dir: []const u8) !void {
             _ = try linkAfterCommit(alloc, io_arg, he, dir, &.{}, "", true);
+            var out: ?SyncResult = null;
+            try linkAfterCommitImpl(alloc, io_arg, he, dir, &.{}, "", true, &out);
         }
     }.body, .{ io, good, gdir });
     try std.testing.expect(runs >= 1);
