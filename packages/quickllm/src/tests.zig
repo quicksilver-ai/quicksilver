@@ -4,10 +4,12 @@
 
 const std = @import("std");
 const qs = @import("quicksilver");
+const raw_enc = @import("raw_encoder_vtable");
 const quickllm = @import("quickllm");
 const quickcache = @import("quickcache");
 const ext_llm = @import("quickgroup_llm_host").llm;
 const ops_host = @import("quickgroup_ops_host");
+const RawEncVt = raw_enc.Table(qs.Error, qs.backend.ReplayCmd, qs.backend.ReplayBind, qs.backend.ReplayPatchTensor);
 
 test {
     _ = @import("op_contract_tests.zig");
@@ -235,16 +237,18 @@ test "llm_fusion: headless Step recording, deferral, flush order, OOM safety, an
             .cmdSignalEvent = cmdSigEv,
             .cmdBeginCompute = cmdBeginCompute,
             .cmdBeginComputeConcurrent = cmdBeginCompute,
-            .encSetKernel = encSetKernel,
-            .encSetBuffer = encSetBuffer,
-            .encSetBuffers = encSetBuffers,
-            .encReplayBatch = encReplayBatch,
-            .encSetBytes = encSetBytes,
-            .encSetSharedMem = encSetShared,
-            .encBarrier = encBarrier,
-            .encLaunchBlocks = encLaunchBlocks,
-            .encLaunchThreads = encLaunchThreads,
-            .encEnd = noop1,
+            ._raw_enc_vt = (&RawEncVt{
+                .encSetKernel = encSetKernel,
+                .encSetBuffer = encSetBuffer,
+                .encSetBuffers = encSetBuffers,
+                .encReplayBatch = encReplayBatch,
+                .encSetBytes = encSetBytes,
+                .encSetSharedMem = encSetShared,
+                .encBarrier = encBarrier,
+                .encLaunchBlocks = encLaunchBlocks,
+                .encLaunchThreads = encLaunchThreads,
+                .encEnd = noop1,
+            }).erase(),
             .cmdAddCompletedHandler = cmdAddCompletedHandler,
             .cmdCommitAsync = cmdCommitAsync,
             .cmdWait = cmdWait,
@@ -1251,16 +1255,18 @@ test "native llm: Step.linear comptime KGDAG resolution, metal_units ABI slots, 
                 .cmdWait = cmdWait,
                 .cmdCommitAndWait = cmdCommitAndWait,
                 .cmdRelease = noop1,
-                .encSetKernel = encSetKernel,
-                .encSetBuffer = encSetBuffer,
-                .encSetBuffers = encSetBuffers,
-                .encSetBytes = encSetBytes,
-                .encSetSharedMem = encSetShared,
-                .encBarrier = encBarrier,
-                .encLaunchBlocks = encLaunchBlocks,
-                .encLaunchThreads = encLaunchThreads,
-                .encReplayBatch = encReplayBatch,
-                .encEnd = noop1,
+                ._raw_enc_vt = (&RawEncVt{
+                    .encSetKernel = encSetKernel,
+                    .encSetBuffer = encSetBuffer,
+                    .encSetBuffers = encSetBuffers,
+                    .encSetBytes = encSetBytes,
+                    .encSetSharedMem = encSetShared,
+                    .encBarrier = encBarrier,
+                    .encLaunchBlocks = encLaunchBlocks,
+                    .encLaunchThreads = encLaunchThreads,
+                    .encReplayBatch = encReplayBatch,
+                    .encEnd = noop1,
+                }).erase(),
                 .lastError = lastErr,
             };
         }
@@ -1760,16 +1766,18 @@ test "ext.scheduler: single-recording, abort, overlap, poison/reset, overflow, a
             .cmdSignalEvent = cmdSignalEvent,
             .cmdBeginCompute = cmdBeginCompute,
             .cmdBeginComputeConcurrent = null,
-            .encSetKernel = encSetKernel,
-            .encSetBuffer = encSetBuffer,
-            .encSetBuffers = null,
-            .encReplayBatch = null,
-            .encSetBytes = encSetBytes,
-            .encSetSharedMem = encSetSharedMem,
-            .encBarrier = encBarrier,
-            .encLaunchBlocks = encLaunchBlocks,
-            .encLaunchThreads = encLaunchThreads,
-            .encEnd = encEnd,
+            ._raw_enc_vt = (&RawEncVt{
+                .encSetKernel = encSetKernel,
+                .encSetBuffer = encSetBuffer,
+                .encSetBuffers = null,
+                .encReplayBatch = null,
+                .encSetBytes = encSetBytes,
+                .encSetSharedMem = encSetSharedMem,
+                .encBarrier = encBarrier,
+                .encLaunchBlocks = encLaunchBlocks,
+                .encLaunchThreads = encLaunchThreads,
+                .encEnd = encEnd,
+            }).erase(),
             .cmdAddCompletedHandler = cmdAddCompletedHandler,
             .cmdCommitAsync = cmdCommitAsync,
             .cmdWait = cmdWait,
@@ -2266,16 +2274,18 @@ test "Area 4 Slice B (#392 K01-K07): CommandBuffer full state-event table, zero 
             .cmdSignalEvent = cmdSigEv,
             .cmdBeginCompute = cmdBeginCompute,
             .cmdBeginComputeConcurrent = cmdBeginConcurrent,
-            .encSetKernel = encSetKernel,
-            .encSetBuffer = encSetBuffer,
-            .encSetBuffers = encSetBuffers,
-            .encReplayBatch = encReplayBatch,
-            .encSetBytes = encSetBytes,
-            .encSetSharedMem = encSetShared,
-            .encBarrier = encBarrier,
-            .encLaunchBlocks = encLaunchBlocks,
-            .encLaunchThreads = encLaunchThreads,
-            .encEnd = encEnd,
+            ._raw_enc_vt = (&RawEncVt{
+                .encSetKernel = encSetKernel,
+                .encSetBuffer = encSetBuffer,
+                .encSetBuffers = encSetBuffers,
+                .encReplayBatch = encReplayBatch,
+                .encSetBytes = encSetBytes,
+                .encSetSharedMem = encSetShared,
+                .encBarrier = encBarrier,
+                .encLaunchBlocks = encLaunchBlocks,
+                .encLaunchThreads = encLaunchThreads,
+                .encEnd = encEnd,
+            }).erase(),
             .cmdAddCompletedHandler = cmdAddCompletedHandler,
             .cmdCommitAsync = cmdCommitAsync,
             .cmdWait = cmdWait,
@@ -2557,7 +2567,7 @@ test "Area 4 Slice B (#392 K01-K07): CommandBuffer full state-event table, zero 
         try rec_enc.launchThreadgroups(tt, .{ 2, 1, 1 }, .{ 32, 1, 1 });
         rec_enc.end();
         try std.testing.expectEqual(@as(usize, 0), Counting.calls);
-        try std.testing.expectEqual(@as(usize, 1), graph.cmds.items.len);
+        try std.testing.expectEqual(@as(usize, 1), graph.cmdCount());
 
         // Replay into ended Encoder copy (unbaked AND baked) -> EncoderBeginFailed, 0 backend calls.
         var cb_rep = try qs.CommandBuffer.begin(stream, false);
@@ -2570,7 +2580,7 @@ test "Area 4 Slice B (#392 K01-K07): CommandBuffer full state-event table, zero 
         try std.testing.expectEqual(before_unbaked, Counting.calls);
 
         try graph.bakeReplayBatch();
-        try std.testing.expect(graph.baked_valid);
+        try std.testing.expect(graph.isBaked());
         try std.testing.expectError(qs.Error.EncoderBeginFailed, graph.replay(&enc_ended_copy, &.{}));
         try std.testing.expectEqual(before_unbaked, Counting.calls);
 
@@ -2759,16 +2769,18 @@ test "K01-K06 (#392): old-API lifecycle regression tests (compile and fail on ma
             .cmdSignalEvent = cmdEv,
             .cmdBeginCompute = cmdBeginCompute,
             .cmdBeginComputeConcurrent = cmdBeginCompute,
-            .encSetKernel = encSetK,
-            .encSetBuffer = encSetB,
-            .encSetBuffers = null,
-            .encReplayBatch = null,
-            .encSetBytes = encSetBy,
-            .encSetSharedMem = encSetS,
-            .encBarrier = encBar,
-            .encLaunchBlocks = encLaunch,
-            .encLaunchThreads = encLaunch,
-            .encEnd = encEnd,
+            ._raw_enc_vt = (&RawEncVt{
+                .encSetKernel = encSetK,
+                .encSetBuffer = encSetB,
+                .encSetBuffers = null,
+                .encReplayBatch = null,
+                .encSetBytes = encSetBy,
+                .encSetSharedMem = encSetS,
+                .encBarrier = encBar,
+                .encLaunchBlocks = encLaunch,
+                .encLaunchThreads = encLaunch,
+                .encEnd = encEnd,
+            }).erase(),
             .cmdAddCompletedHandler = cmdAddCompletedHandler,
             .cmdCommitAsync = cmdCommitAsync,
             .cmdWait = cmdWait,
@@ -3038,16 +3050,7 @@ test "readback: discrete VRAM guard, unbound refusal, stream_epoch fault propaga
             .cmdSignalEvent = undefined,
             .cmdBeginCompute = undefined,
             .cmdBeginComputeConcurrent = null,
-            .encSetKernel = undefined,
-            .encSetBuffer = undefined,
-            .encSetBuffers = null,
-            .encReplayBatch = null,
-            .encSetBytes = undefined,
-            .encSetSharedMem = undefined,
-            .encBarrier = undefined,
-            .encLaunchBlocks = undefined,
-            .encLaunchThreads = undefined,
-            .encEnd = undefined,
+            ._raw_enc_vt = qs.backend.stubVTable(.metal)._raw_enc_vt,
             .cmdAddCompletedHandler = undefined,
             .cmdCommitAsync = undefined,
             .cmdWait = undefined,
@@ -3244,9 +3247,9 @@ test "#1155 TensorLoc owner: nested replay buffer+inline patch, bounds/N3, slice
         try rec_in.setTensorReadOnly(neg_t, 0);
         try rec_in.launchThreadgroups(ticket, .{ 1, 1, 1 }, .{ 1, 1, 1 });
 
-        try std.testing.expectEqual(@as(usize, 16), inner.bindings.items[0].offset_or_len);
-        try std.testing.expectEqual(@as(usize, 12), inner.bindings.items[0].span_back);
-        try std.testing.expectEqual(@as(usize, 16), inner.bindings.items[0].span_len);
+        try std.testing.expectEqual(@as(usize, 16), inner.bindingsMutForTest()[0].offset_or_len);
+        try std.testing.expectEqual(@as(usize, 12), inner.bindingsMutForTest()[0].span_back);
+        try std.testing.expectEqual(@as(usize, 16), inner.bindingsMutForTest()[0].span_len);
 
         // 5a. Outer buffer patch at rel_offset=32 (patch_id=4): combined offset_or_len == 48, span preserved!
         var outer_buf_graph = qs.ReplayGraph.init(std.testing.allocator);
@@ -3255,8 +3258,8 @@ test "#1155 TensorLoc owner: nested replay buffer+inline patch, bounds/N3, slice
         try rec_out_buf.attachRecorder(&outer_buf_graph);
         const outer_buf_pt = try (try (try qs.Tensor.initContiguous(buf_raw, 0, &backing, &.{32}, .float32)).withPatch(4)).advanceBytes(32);
         try inner.replay(&rec_out_buf, &.{outer_buf_pt});
-        try std.testing.expectEqual(@as(usize, 1), outer_buf_graph.bindings.items.len);
-        const ob = outer_buf_graph.bindings.items[0];
+        try std.testing.expectEqual(@as(usize, 1), outer_buf_graph.bindingsMutForTest().len);
+        const ob = outer_buf_graph.bindingsMutForTest()[0];
         try std.testing.expectEqual(qs.replay.BindingKind.patch_tensor, ob.kind);
         try std.testing.expectEqual(@as(u16, 4), ob.patch_id);
         try std.testing.expectEqual(@as(usize, 48), ob.offset_or_len);
@@ -3271,7 +3274,7 @@ test "#1155 TensorLoc owner: nested replay buffer+inline patch, bounds/N3, slice
         try rec_out_inl.attachRecorder(&outer_inl_graph);
         const outer_inl_pt = try (try (try qs.Tensor.initInline(&backing, &.{16}, .float32)).withPatch(5)).advanceBytes(8); // 56 B remaining
         try inner.replay(&rec_out_inl, &.{outer_inl_pt});
-        const oi = outer_inl_graph.bindings.items[0];
+        const oi = outer_inl_graph.bindingsMutForTest()[0];
         try std.testing.expectEqual(qs.replay.BindingKind.patch_tensor, oi.kind);
         try std.testing.expectEqual(@as(u16, 5), oi.patch_id);
         try std.testing.expectEqual(@as(usize, 24), oi.offset_or_len);

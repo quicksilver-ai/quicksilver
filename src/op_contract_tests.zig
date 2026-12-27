@@ -4,12 +4,14 @@
 
 const std = @import("std");
 const qs = @import("quicksilver");
+const raw_enc = @import("raw_encoder_vtable");
 const op_contract = @import("op_contract");
 
 const Error = qs.Error;
 const Tensor = qs.Tensor;
 const DType = qs.DType;
 const hal = qs.backend;
+const RawEncVt = raw_enc.Table(Error, hal.ReplayCmd, hal.ReplayBind, hal.ReplayPatchTensor);
 
 const counting_mock = @import("qs_test_support").counting_mock;
 const CountingMock = counting_mock.CountingMock;
@@ -257,8 +259,9 @@ test "op_contract (#1747): zeroed and mismatched tickets are refused at bind, la
     };
     BatchSpy.calls = 0;
 
-    var vt = CountingMock.makeVTable(.metal);
-    vt.encReplayBatch = BatchSpy.replayBatch;
+    var enc_vt = CountingMock.default_raw_enc_vt;
+    enc_vt.encReplayBatch = BatchSpy.replayBatch;
+    const vt = CountingMock.makeVTableWithEnc(.metal, enc_vt.erase());
     const dev: qs.Device = .{ .vt = &vt, .raw = @ptrFromInt(0x1000), .info = .{}, .env = try qs.config.snapshot() };
     const stream: qs.Stream = .{ .vt = &vt, .raw = @ptrFromInt(0x2000) };
 
@@ -362,7 +365,7 @@ test "op_contract (#1747): zeroed and mismatched tickets are refused at bind, la
     CountingMock.resetCounts();
     BatchSpy.calls = 0;
     try graph.bakeReplayBatch();
-    try std.testing.expect(graph.baked_valid);
+    try std.testing.expect(graph.isBaked());
     try graph.replay(&enc, &.{});
     if (comptime !qs.verify_readonly.VERIFY_READONLY_INPUTS) {
         try std.testing.expectEqual(@as(usize, 1), BatchSpy.calls);
@@ -376,58 +379,236 @@ test "op_contract (#1747): zeroed and mismatched tickets are refused at bind, la
         try std.testing.expectEqual(@as(usize, 2), CountingMock.dispatch_calls);
     }
 
-    // 4. Direct cmds.append with a zeroed or wrong-kernel ticket is refused at bakeReplayBatch AND replay.
-    var manual = qs.ReplayGraph.init(std.testing.allocator);
-    defer manual.deinit();
-    try manual.cmds.append(std.testing.allocator, .{
-        .ticket = zero_ticket,
-        .pso = pso_a,
-        .binding_start = 0,
-        .binding_count = 0,
-        .barrier_before = false,
-        .use_threadgroups = true,
-        .grid = .{ 1, 1, 1 },
-        .tg = .{ 32, 1, 1 },
-    });
-    CountingMock.resetCounts();
-    BatchSpy.calls = 0;
-    try std.testing.expectError(Error.UnvalidatedDispatch, manual.bakeReplayBatch());
-    try std.testing.expect(!manual.baked_valid);
-    try std.testing.expectError(Error.UnvalidatedDispatch, manual.replay(&enc, &.{}));
-    try std.testing.expectEqual(@as(usize, 0), CountingMock.set_kernel_calls);
-    try std.testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
-    try std.testing.expectEqual(@as(usize, 0), BatchSpy.calls);
+    // 3b. B3 Seal invariant: `baked_cmds` is produced exclusively by `bakeReplayBatch` (no mutable
+    //     accessor exists, even in tests) and EVERY writer of `cmds`, `bindings`, or `bytes_pool`
+    //     immediately clears `baked_valid` so stale baked batches can never be replayed.
+    comptime {
+        if (@hasDecl(qs.ReplayGraph, "bakedCmdsMutForTest")) {
+            @compileError("ReplayGraph must not expose mutable baked_cmds");
+        }
+    }
+    {
+        var sg = qs.ReplayGraph.init(std.testing.allocator);
+        defer sg.deinit();
+        const cap_raw: *anyopaque = @ptrFromInt(0x10000);
+        const reloc_raw: *anyopaque = @ptrFromInt(0x20000);
+        const t_cap = try qs.Tensor.initContiguous(cap_raw, 0, null, &.{4}, .float32);
 
-    // Tampering baked_cmds[1].pso after bakeReplayBatch is caught before any batch or per-cmd dispatch.
-    CountingMock.resetCounts();
-    BatchSpy.calls = 0;
-    const saved_baked_pso = graph.baked_cmds.items[1].pso;
-    graph.baked_cmds.items[1].pso = pso_b.raw;
-    try std.testing.expectError(Error.UnvalidatedDispatch, graph.replay(&enc, &.{}));
-    try std.testing.expectEqual(@as(usize, 0), BatchSpy.calls);
-    try std.testing.expectEqual(@as(usize, 0), CountingMock.set_kernel_calls);
-    try std.testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
-    graph.baked_cmds.items[1].pso = saved_baked_pso;
+        const seedOne = struct {
+            fn run(g: *qs.ReplayGraph, ticket: op_contract.DispatchTicket, pso: qs.Pipeline, t: qs.Tensor) !void {
+                var cb_s = g.beginCmd();
+                try cb_s.bindTensor(0, t);
+                try cb_s.finish(ticket, pso, .{ 1, 1, 1 }, .{ 32, 1, 1 }, true, false);
+                try g.bakeReplayBatch();
+                try std.testing.expect(g.isBaked());
+            }
+        }.run;
 
-    // Tampering a later cmd's ticket after bakeReplayBatch refuses the entire replay (zero dispatches,
-    // including cmd 0) on both the batch path and the `-Dverify-readonly-inputs=true` per-cmd path.
-    CountingMock.resetCounts();
-    BatchSpy.calls = 0;
-    const saved_ticket_1 = graph.cmds.items[1].ticket;
-    graph.cmds.items[1].ticket = zero_ticket;
-    try std.testing.expectError(Error.UnvalidatedDispatch, graph.replay(&enc, &.{}));
-    try std.testing.expectEqual(@as(usize, 0), BatchSpy.calls);
-    try std.testing.expectEqual(@as(usize, 0), CountingMock.set_kernel_calls);
-    try std.testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
-    graph.cmds.items[1].ticket = saved_ticket_1;
+        // Writer 1: appendRecordedBytes
+        try seedOne(&sg, valid_ticket, pso_a, t_cap);
+        _ = try sg.appendRecordedBytes(&.{ 1, 2, 3, 4 });
+        try std.testing.expect(!sg.isBaked());
 
-    CountingMock.resetCounts();
-    BatchSpy.calls = 0;
-    graph.cmds.items[0].ticket = swapped_ticket;
-    try std.testing.expectError(Error.UnvalidatedDispatch, graph.replay(&enc, &.{}));
-    try std.testing.expectEqual(@as(usize, 0), BatchSpy.calls);
-    try std.testing.expectEqual(@as(usize, 0), CountingMock.set_kernel_calls);
-    try std.testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
+        // Writer 2: appendRecordedCmd
+        try sg.bakeReplayBatch();
+        try std.testing.expect(sg.isBaked());
+        try sg.appendRecordedCmd(valid_ticket, pso_a, &.{}, .{ 1, 1, 1 }, .{ 32, 1, 1 }, 0, 0, false, true);
+        try std.testing.expect(!sg.isBaked());
+
+        // Writer 3: CmdBuilder.bindBytes (even without finish)
+        try sg.bakeReplayBatch();
+        try std.testing.expect(sg.isBaked());
+        {
+            var cb_b = sg.beginCmd();
+            try cb_b.bindBytes(0, &.{ 5, 6, 7, 8 });
+            try std.testing.expect(!sg.isBaked());
+            try cb_b.finish(valid_ticket, pso_a, .{ 1, 1, 1 }, .{ 32, 1, 1 }, true, false);
+        }
+
+        // Writer 4: CmdBuilder.bindTensor / bindTensorReadOnly (even without finish)
+        try sg.bakeReplayBatch();
+        try std.testing.expect(sg.isBaked());
+        {
+            var cb_t = sg.beginCmd();
+            try cb_t.bindTensorReadOnly(0, t_cap);
+            try std.testing.expect(!sg.isBaked());
+            try cb_t.finish(valid_ticket, pso_a, .{ 1, 1, 1 }, .{ 32, 1, 1 }, true, false);
+        }
+
+        // Writer 5: CmdBuilder.bindPatchSlot / bindPatchSlotOffset (even without finish)
+        try sg.bakeReplayBatch();
+        try std.testing.expect(sg.isBaked());
+        {
+            var cb_p = sg.beginCmd();
+            try cb_p.bindPatchSlot(0, 0);
+            try std.testing.expect(!sg.isBaked());
+            try cb_p.finish(valid_ticket, pso_a, .{ 1, 1, 1 }, .{ 32, 1, 1 }, true, false);
+        }
+
+        // Writer 6: CmdBuilder.finish (zero-binding command)
+        try sg.bakeReplayBatch();
+        try std.testing.expect(sg.isBaked());
+        {
+            var cb_f = sg.beginCmd();
+            try cb_f.finish(valid_ticket, pso_a, .{ 1, 1, 1 }, .{ 32, 1, 1 }, true, false);
+            try std.testing.expect(!sg.isBaked());
+        }
+
+        // Writer 7: convertAllocBindingsToPatch
+        try sg.bakeReplayBatch();
+        try std.testing.expect(sg.isBaked());
+        const allocs_patch = [_]qs.replay.ArenaAlloc{.{ .old_off = 0, .size = 256 }};
+        sg.convertAllocBindingsToPatch(cap_raw, &allocs_patch, 0, 1, .{ .raw = cap_raw, .host_ptr = null, .off = 0 });
+        try std.testing.expect(!sg.isBaked());
+
+        // Writer 8: relocateBufferBindings
+        try seedOne(&sg, valid_ticket, pso_a, t_cap);
+        sg.relocateBufferBindings(.{ .raw = cap_raw, .host_ptr = null, .off = 0 }, .{ .raw = reloc_raw, .host_ptr = null, .off = 0 });
+        try std.testing.expect(!sg.isBaked());
+
+        // Writer 9: scheduleConcurrentGraph
+        try sg.bakeReplayBatch();
+        try std.testing.expect(sg.isBaked());
+        const sched_res = try sg.scheduleConcurrentGraph(&allocs_patch, cap_raw, 2, true);
+        defer std.testing.allocator.free(sched_res.cmd_waves);
+        try std.testing.expect(!sg.isBaked());
+
+        // Writer 10: compactGraphArena
+        var arena_dst: qs.Arena = .{
+            .buf = .{
+                .vt = dev.vt,
+                .raw = reloc_raw,
+                .ptr = null,
+                .len = 4096,
+                .domain = .unified_shared,
+            },
+        };
+        try seedOne(&sg, valid_ticket, pso_a, t_cap);
+        var allocs_cmp = [_]qs.replay.ArenaAlloc{.{ .old_off = 0, .size = 256 }};
+        const waves = try std.testing.allocator.alloc(u32, sg.cmdCount());
+        defer std.testing.allocator.free(waves);
+        @memset(waves, 0);
+        _ = try sg.compactGraphArena(&.{}, &allocs_cmp, waves, cap_raw, &arena_dst);
+        try std.testing.expect(!sg.isBaked());
+
+        // Writer 11: invalidateBaked
+        try sg.bakeReplayBatch();
+        try std.testing.expect(sg.isBaked());
+        sg.invalidateBaked();
+        try std.testing.expect(!sg.isBaked());
+
+        // Writer 12: bindingsMutForTest
+        try sg.bakeReplayBatch();
+        try std.testing.expect(sg.isBaked());
+        _ = sg.bindingsMutForTest();
+        try std.testing.expect(!sg.isBaked());
+
+        // Writer 13: clear
+        try sg.bakeReplayBatch();
+        try std.testing.expect(sg.isBaked());
+        sg.clear();
+        try std.testing.expect(!sg.isBaked());
+    }
+
+    // 3c. B2 positive test: `setTestEncoderHooksForTest` installs custom mock encoder hooks
+    //     in test builds without exposing `RawEncoderVTable` in the public API.
+    {
+        const HookProbe = struct {
+            var set_kernel_seen: usize = 0;
+            var launch_seen: usize = 0;
+            fn onSetKernel(_: *anyopaque, _: *anyopaque) void {
+                set_kernel_seen += 1;
+            }
+            fn onLaunch(_: *anyopaque, _: [3]u32, _: [3]u32) void {
+                launch_seen += 1;
+            }
+        };
+        HookProbe.set_kernel_seen = 0;
+        HookProbe.launch_seen = 0;
+        var test_vt = vt;
+        hal.setTestEncoderHooksForTest(&test_vt, .{
+            .encSetKernel = HookProbe.onSetKernel,
+            .encLaunchBlocks = HookProbe.onLaunch,
+            .encLaunchThreads = HookProbe.onLaunch,
+        });
+        const probe_dev = qs.Device{
+            .vt = &test_vt,
+            .raw = dev.raw,
+            .info = dev.info,
+            .env = dev.env,
+        };
+        const probe_pso = try probe_dev.compileKernel(.msl, "", "k1747_allowed", .precise);
+        const probe_stream: qs.Stream = .{ .vt = &test_vt, .raw = @ptrFromInt(0x2000) };
+        var probe_cb = try qs.CommandBuffer.begin(probe_stream, false);
+        defer probe_cb.release();
+        var probe_enc = try probe_cb.beginCompute();
+        defer probe_enc.end();
+        try probe_enc.bindPipeline(valid_ticket, probe_pso);
+        try probe_enc.launchThreadgroups(valid_ticket, .{ 1, 1, 1 }, .{ 32, 1, 1 });
+        try std.testing.expectEqual(@as(usize, 1), HookProbe.set_kernel_seen);
+        try std.testing.expectEqual(@as(usize, 1), HookProbe.launch_seen);
+
+        // `setNoopEncoderHooks` binds static no-op hooks for non-test dry-run mocks (e.g. AOT capture).
+        hal.setNoopEncoderHooks(&test_vt);
+        try std.testing.expect(!test_vt.hasReplayBatch());
+        var noop_cb = try qs.CommandBuffer.begin(probe_stream, false);
+        defer noop_cb.release();
+        var noop_enc = try noop_cb.beginCompute();
+        defer noop_enc.end();
+        try noop_enc.bindPipeline(valid_ticket, probe_pso);
+        try noop_enc.launchThreadgroups(valid_ticket, .{ 1, 1, 1 }, .{ 32, 1, 1 });
+        try std.testing.expectEqual(@as(usize, 1), HookProbe.set_kernel_seen);
+        try std.testing.expectEqual(@as(usize, 1), HookProbe.launch_seen);
+    }
+
+    // 4. ReplayGraph seals cmds/baked_cmds/baked_valid behind opaque state so external code
+    //    cannot append unvalidated commands, read back exempt tickets, or tamper baked commands.
+    comptime {
+        if (@hasField(qs.ReplayGraph, "cmds") or
+            @hasField(qs.ReplayGraph, "baked_cmds") or
+            @hasField(qs.ReplayGraph, "baked_valid") or
+            @hasField(qs.ReplayGraph, "bindings"))
+        {
+            @compileError("ReplayGraph must not expose mutable cmds/baked_cmds/baked_valid/bindings");
+        }
+        if (@hasField(qs.replay.CmdSummary, "ticket")) {
+            @compileError("CmdSummary must not expose DispatchTicket");
+        }
+    }
+    try std.testing.expectError(Error.UnvalidatedDispatch, graph.appendRecordedCmd(
+        zero_ticket,
+        pso_a,
+        &.{},
+        .{ 1, 1, 1 },
+        .{ 32, 1, 1 },
+        0,
+        0,
+        false,
+        true,
+    ));
+    try std.testing.expectError(Error.UnvalidatedDispatch, graph.appendRecordedCmd(
+        swapped_ticket,
+        pso_b,
+        &.{},
+        .{ 1, 1, 1 },
+        .{ 32, 1, 1 },
+        0,
+        0,
+        false,
+        true,
+    ));
+    try std.testing.expectError(Error.UnvalidatedDispatch, graph.appendRecordedCmd(
+        valid_ticket,
+        pso_b,
+        &.{},
+        .{ 1, 1, 1 },
+        .{ 32, 1, 1 },
+        0,
+        0,
+        false,
+        true,
+    ));
+    try std.testing.expectEqual(@as(usize, 2), graph.cmdCount());
 }
 
 test "#225 Lane B (R01/R02): ReplayGraph.replay and replayWithMode refuse KV graphs with zero dispatches" {
@@ -451,8 +632,9 @@ test "#225 Lane B (R01/R02): ReplayGraph.replay and replayWithMode refuse KV gra
     };
     BatchSpy.calls = 0;
 
-    var vt = CountingMock.makeVTable(.metal);
-    vt.encReplayBatch = BatchSpy.replayBatch;
+    var enc_vt = CountingMock.default_raw_enc_vt;
+    enc_vt.encReplayBatch = BatchSpy.replayBatch;
+    const vt = CountingMock.makeVTableWithEnc(.metal, enc_vt.erase());
     const dev: qs.Device = .{ .vt = &vt, .raw = @ptrFromInt(0x1000), .info = .{}, .env = try qs.config.snapshot() };
     const stream: qs.Stream = .{ .vt = &vt, .raw = @ptrFromInt(0x2000) };
 
@@ -501,7 +683,7 @@ test "#225 Lane B (R01/R02): ReplayGraph.replay and replayWithMode refuse KV gra
 
         // 2. Baked fast path MUST also refuse with zero encReplayBatch calls.
         try graph.bakeReplayBatch();
-        try std.testing.expect(graph.baked_valid);
+        try std.testing.expect(graph.isBaked());
         try std.testing.expectError(Error.UnsupportedOperation, graph.replay(&enc, &.{}));
         try std.testing.expectError(Error.UnsupportedOperation, graph.replayWithMode(&enc, &.{}, .none));
         try std.testing.expectEqual(@as(usize, 0), CountingMock.set_kernel_calls);
@@ -516,19 +698,10 @@ test "#225 Lane B (R01/R02): ReplayGraph.replay and replayWithMode refuse KV gra
         try std.testing.expectError(Error.UnsupportedOperation, graph.replay(&rec_enc, &.{}));
         try std.testing.expectEqual(@as(usize, 0), outer.cmdCount());
 
-        // 4. Direct cmds.append bypassing CmdBuilder.finish (has_kv_ops == false) is still caught.
+        // 4. Appending a KV command via appendRecordedCmd (without kv_capture) is still caught.
         var manual = qs.ReplayGraph.init(std.testing.allocator);
         defer manual.deinit();
-        try manual.cmds.append(std.testing.allocator, .{
-            .ticket = tt,
-            .pso = pso_kv,
-            .binding_start = 0,
-            .binding_count = 0,
-            .barrier_before = false,
-            .use_threadgroups = true,
-            .grid = .{ 1, 1, 1 },
-            .tg = .{ 32, 1, 1 },
-        });
+        try manual.appendRecordedCmd(tt, pso_kv, &.{}, .{ 1, 1, 1 }, .{ 32, 1, 1 }, 0, 0, false, true);
         try std.testing.expect(manual.isKvGraph());
         try std.testing.expectError(Error.UnsupportedOperation, manual.replay(&enc, &.{}));
         try std.testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);

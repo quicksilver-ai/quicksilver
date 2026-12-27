@@ -2,6 +2,9 @@
 
 const std = @import("std");
 const qs = @import("quicksilver");
+const raw_enc = @import("raw_encoder_vtable");
+const plugin_export = @import("backend_plugin_export");
+const RawEncVt = raw_enc.Table(qs.Error, qs.backend.ReplayCmd, qs.backend.ReplayBind, qs.backend.ReplayPatchTensor);
 
 test "types: Tensor contiguous shape, strides, reshape, and sliceDim0" {
     const dummy_buf: usize = 0x1000;
@@ -182,9 +185,9 @@ test "replay: command recording, inline bytes pool, and patch slot bounds" {
     try b.finish(qs.op_contract.mintTestTicket(), dummy_pso, .{ 16, 1, 1 }, .{ 64, 1, 1 }, true, false);
 
     try std.testing.expectEqual(@as(usize, 1), g.cmdCount());
-    try std.testing.expectEqual(@as(usize, 3), g.bindings.items.len);
-    try std.testing.expectEqual(@as(usize, 4), g.bytes_pool.items.len);
-    try std.testing.expectEqual(@as(usize, 1024), g.cmds.items[0].tgmem_len);
+    try std.testing.expectEqual(@as(usize, 3), g.bindingCount());
+    try std.testing.expectEqual(@as(usize, 4), g.bytesPoolLen());
+    try std.testing.expectEqual(@as(usize, 1024), g.cmdSummary(0).?.tgmem_len);
     try std.testing.expectError(qs.Error.BufferSlotOverflow, b.bindPatchSlot(31, 0));
 }
 
@@ -649,10 +652,10 @@ test "ext.Registry: op arity caps (31 inputs, 16 outputs) enforced at registerOp
 
 test "backend.registry: QsBackendVTable C ABI exporter and dynamic registration" {
     const reg = qs.BackendRegistry;
-    const metal_c = reg.exportZigVTable(&qs.backend.metal.vtable, "0.1.0");
-    const cuda_c = reg.exportZigVTable(&qs.backend.cuda.vtable, "0.1.0");
-    const rdna4_c = reg.exportZigVTable(&qs.backend.rdna4_hsa.vtable, "0.1.0");
-    const hip_c = reg.exportZigVTable(&qs.backend.hip.vtable, "0.1.0");
+    const metal_c = plugin_export.exportZigVTable(&qs.backend.metal.vtable, "0.1.0");
+    const cuda_c = plugin_export.exportZigVTable(&qs.backend.cuda.vtable, "0.1.0");
+    const rdna4_c = plugin_export.exportZigVTable(&qs.backend.rdna4_hsa.vtable, "0.1.0");
+    const hip_c = plugin_export.exportZigVTable(&qs.backend.hip.vtable, "0.1.0");
 
     try std.testing.expectEqual(@as(u32, @sizeOf(reg.QsBackendVTable)), metal_c.struct_size);
     try std.testing.expectEqual(@as(u8, @backingInt(qs.BackendKind.metal)), metal_c.kind);
@@ -780,16 +783,18 @@ test "VL-E1 R11: C ABI trampoline rejects unknown math mode and memory domain" {
             .cmdSignalEvent = cmdSignalEvent,
             .cmdBeginCompute = cmdBeginCompute,
             .cmdBeginComputeConcurrent = null,
-            .encSetKernel = encSetKernel,
-            .encSetBuffer = encSetBuffer,
-            .encSetBuffers = null,
-            .encReplayBatch = null,
-            .encSetBytes = encSetBytes,
-            .encSetSharedMem = encSetSharedMem,
-            .encBarrier = encBarrier,
-            .encLaunchBlocks = encLaunchBlocks,
-            .encLaunchThreads = encLaunchThreads,
-            .encEnd = encEnd,
+            ._raw_enc_vt = (&RawEncVt{
+                .encSetKernel = encSetKernel,
+                .encSetBuffer = encSetBuffer,
+                .encSetBuffers = null,
+                .encReplayBatch = null,
+                .encSetBytes = encSetBytes,
+                .encSetSharedMem = encSetSharedMem,
+                .encBarrier = encBarrier,
+                .encLaunchBlocks = encLaunchBlocks,
+                .encLaunchThreads = encLaunchThreads,
+                .encEnd = encEnd,
+            }).erase(),
             .cmdAddCompletedHandler = cmdAddCompletedHandler,
             .cmdCommitAsync = cmdCommitAsync,
             .cmdWait = cmdWait,
@@ -798,7 +803,7 @@ test "VL-E1 R11: C ABI trampoline rejects unknown math mode and memory domain" {
             .lastError = lastError,
         };
     };
-    const mock_c = reg.exportZigVTable(&Mock.vtable, "0.1.0");
+    const mock_c = plugin_export.exportZigVTable(&Mock.vtable, "0.1.0");
     const dev: *anyopaque = @ptrFromInt(0x100);
     var ck: reg.QsBackendCompiledKernel = .{};
     // Unknown math mode value (99) must be rejected, not silently decoded as `.fast`.
@@ -925,16 +930,18 @@ test "VL-E1 R13: dynamic backend deviceInit preserves unknown warp_size 0" {
             .cmdSignalEvent = cmdSignalEvent,
             .cmdBeginCompute = cmdBeginCompute,
             .cmdBeginComputeConcurrent = null,
-            .encSetKernel = encSetKernel,
-            .encSetBuffer = encSetBuffer,
-            .encSetBuffers = null,
-            .encReplayBatch = null,
-            .encSetBytes = encSetBytes,
-            .encSetSharedMem = encSetSharedMem,
-            .encBarrier = encBarrier,
-            .encLaunchBlocks = encLaunchBlocks,
-            .encLaunchThreads = encLaunchThreads,
-            .encEnd = encEnd,
+            ._raw_enc_vt = (&RawEncVt{
+                .encSetKernel = encSetKernel,
+                .encSetBuffer = encSetBuffer,
+                .encSetBuffers = null,
+                .encReplayBatch = null,
+                .encSetBytes = encSetBytes,
+                .encSetSharedMem = encSetSharedMem,
+                .encBarrier = encBarrier,
+                .encLaunchBlocks = encLaunchBlocks,
+                .encLaunchThreads = encLaunchThreads,
+                .encEnd = encEnd,
+            }).erase(),
             .cmdAddCompletedHandler = cmdAddCompletedHandler,
             .cmdCommitAsync = cmdCommitAsync,
             .cmdWait = cmdWait,
@@ -943,7 +950,7 @@ test "VL-E1 R13: dynamic backend deviceInit preserves unknown warp_size 0" {
             .lastError = lastError,
         };
     };
-    const make_c = reg.exportZigVTable(&Mock.vtable, "0.1.0");
+    const make_c = plugin_export.exportZigVTable(&Mock.vtable, "0.1.0");
     reg.registerCBridgeForTest(.hip, &make_c);
     defer reg.registerCBridgeForTest(.hip, null);
     var info: qs.DeviceInfo = .{};
@@ -1033,7 +1040,7 @@ test "backend ABI v4 (#1082): written_slots and has_written_slots roundtrip thro
         };
     };
 
-    const exported = reg.exportZigVTable(&Harness.base_vt, "4.0.0");
+    const exported = plugin_export.exportZigVTable(&Harness.base_vt, "4.0.0");
     reg.registerCBridgeForTest(.hip, &exported);
     const dyn_vt = try hal.getVTable(.hip);
     var fc: hal.FnConstants = .{};
@@ -1151,7 +1158,7 @@ test "backend.registry (#427): successful load supersedes earlier per-kind failu
     try std.testing.expectEqual(@as(usize, 2), reg.discoveryFailureCount());
 
     // Step 2: load a valid .metal backend -> supersedes only .metal's failure record.
-    const c_vt = reg.exportZigVTable(&qs.backend.metal.vtable, "0.1.0");
+    const c_vt = plugin_export.exportZigVTable(&qs.backend.metal.vtable, "0.1.0");
     reg.registerCBridgeForTest(.metal, &c_vt);
 
     try std.testing.expect(!reg.hasLoadFailure(.metal));
@@ -1201,8 +1208,9 @@ test "PG-V1 T1/T3/T4 (#531): recording C vtable forwards all 8 new slots, config
         {
             @compileError("graph_* slots must remain deleted from QsBackendVTable (PG-V1 / F9d)");
         }
-        const hal_slots = @typeInfo(hal.VTable).@"struct".field_names.len - 1;
-        if (reg.SLOT_MAP.len != hal_slots) @compileError("SLOT_MAP must match hal.VTable slot count");
+        const hal_slots = (@typeInfo(hal.VTable).@"struct".field_names.len - 2) +
+            @typeInfo(RawEncVt).@"struct".field_names.len;
+        if (reg.SLOT_MAP.len != hal_slots) @compileError("SLOT_MAP must match hal.VTable + RawEncoderVTable slot count");
     }
 
     // Single config-bits validator accepts flags == 0 and rejects every unknown/reserved bit.
@@ -1351,7 +1359,7 @@ test "PG-V1 T1/T3/T4 (#531): recording C vtable forwards all 8 new slots, config
     };
     Rec.reset();
 
-    var rec_c = reg.exportZigVTable(&hal.metal.vtable, "0.2.0");
+    var rec_c = plugin_export.exportZigVTable(&hal.metal.vtable, "0.2.0");
     rec_c.device_init_default = Rec.devInit;
     rec_c.device_release = Rec.devRel;
     rec_c.device_arch_name = Rec.archName;
@@ -1393,7 +1401,7 @@ test "PG-V1 T1/T3/T4 (#531): recording C vtable forwards all 8 new slots, config
 
     // Exported C wrappers guard NULL buffer/replay pointers and cap == 0 cleanly.
     if (comptime @import("builtin").os.tag == .macos) {
-        const exp_metal = reg.exportZigVTable(&hal.metal.vtable, "0.2.0");
+        const exp_metal = plugin_export.exportZigVTable(&hal.metal.vtable, "0.2.0");
         const dummy_h: *anyopaque = @ptrFromInt(0x1010);
         var small_buf: [4]u8 = undefined;
         try std.testing.expectEqual(@as(c_int, -1), exp_metal.device_arch_name.?(dummy_h, null, 16));
@@ -1443,12 +1451,13 @@ test "PG-V1 T1/T3/T4 (#531): recording C vtable forwards all 8 new slots, config
 
     var bufs = [_]*anyopaque{buf_raw};
     var offs = [_]usize{64};
-    try vt.encSetBuffers.?(enc_raw, &bufs, &offs, 3, 1);
+    const vt_enc = RawEncVt.unwrap(vt._raw_enc_vt);
+    try vt_enc.encSetBuffers.?(enc_raw, &bufs, &offs, 3, 1);
     try std.testing.expectEqual(@as(usize, 1), Rec.set_bufs_calls);
     try std.testing.expectEqual(@as(u32, 3), Rec.set_bufs_start);
     try std.testing.expectEqual(@as(u32, 1), Rec.set_bufs_count);
     Rec.set_bufs_rc = reg.QS_BACKEND_RC_SLOT_OVERFLOW;
-    try std.testing.expectError(qs.Error.BufferSlotOverflow, vt.encSetBuffers.?(enc_raw, &bufs, &offs, 31, 1));
+    try std.testing.expectError(qs.Error.BufferSlotOverflow, vt_enc.encSetBuffers.?(enc_raw, &bufs, &offs, 31, 1));
     Rec.set_bufs_rc = reg.QS_BACKEND_RC_OK;
 
     const dummy_cmd = [_]hal.ReplayCmd{.{
@@ -1470,12 +1479,12 @@ test "PG-V1 T1/T3/T4 (#531): recording C vtable forwards all 8 new slots, config
         .slot = 0,
         .kind = 0,
     }};
-    try vt.encReplayBatch.?(enc_raw, &dummy_cmd, 1, &dummy_bind, 1, null, 0, null, 0, reg.QS_BACKEND_BARRIER_SCHEDULED);
+    try vt_enc.encReplayBatch.?(enc_raw, &dummy_cmd, 1, &dummy_bind, 1, null, 0, null, 0, reg.QS_BACKEND_BARRIER_SCHEDULED);
     try std.testing.expectEqual(@as(usize, 1), Rec.replay_calls);
     try std.testing.expectEqual(@as(u32, 1), Rec.replay_n_cmds);
     try std.testing.expectEqual(@as(u32, 1), Rec.replay_n_binds);
     Rec.replay_rc = reg.QS_BACKEND_RC_BAD_SHAPE;
-    try std.testing.expectError(qs.Error.InvalidShape, vt.encReplayBatch.?(enc_raw, &dummy_cmd, 1, &dummy_bind, 1, null, 0, null, 0, 99));
+    try std.testing.expectError(qs.Error.InvalidShape, vt_enc.encReplayBatch.?(enc_raw, &dummy_cmd, 1, &dummy_bind, 1, null, 0, null, 0, 99));
     Rec.replay_rc = reg.QS_BACKEND_RC_OK;
 
     const CbProbe = struct {
@@ -1496,7 +1505,7 @@ test "PG-V1 T1/T3/T4 (#531): recording C vtable forwards all 8 new slots, config
 
     // 3. Round-trip through `exportZigVTable` preserves null vs non-null optional slots and
     //    rejects NULL `QsBackendConfig*` with `QS_BACKEND_INIT_ERR_CONFIG`.
-    const cuda_c = reg.exportZigVTable(&hal.cuda.vtable, "0.1.0");
+    const cuda_c = plugin_export.exportZigVTable(&hal.cuda.vtable, "0.1.0");
     try std.testing.expectEqual(qs.BackendKind.cuda, try reg.validatePluginVTable(&cuda_c, .cuda, null));
     try std.testing.expectEqual(@as(?*const anyopaque, null), @as(?*const anyopaque, @ptrCast(cuda_c.residency_add)));
     try std.testing.expectEqual(@as(?*const anyopaque, null), @as(?*const anyopaque, @ptrCast(cuda_c.cmd_begin_compute_concurrent)));
@@ -1512,8 +1521,8 @@ test "PG-V1 T1/T3/T4 (#531): recording C vtable forwards all 8 new slots, config
     const cuda_dyn = try hal.getVTable(.cuda);
     try std.testing.expect(cuda_dyn.residencyAdd == null);
     try std.testing.expect(cuda_dyn.cmdBeginComputeConcurrent == null);
-    try std.testing.expect(cuda_dyn.encSetBuffers == null);
-    try std.testing.expect(cuda_dyn.encReplayBatch == null);
+    try std.testing.expect(!cuda_dyn.hasSetBuffers());
+    try std.testing.expect(!cuda_dyn.hasReplayBatch());
 
     // All 4 built-in backends refuse unknown `BackendConfig.flags` bits with `InvalidEnvValue`.
     var di: qs.DeviceInfo = .{};
@@ -1681,16 +1690,18 @@ test "PG-V2a T5 (#531): headless recording vtable observes every MemPool and Con
             .cmdSignalEvent = cmdEv,
             .cmdBeginCompute = cmdBeginComp,
             .cmdBeginComputeConcurrent = null,
-            .encSetKernel = encSetK,
-            .encSetBuffer = encSetB,
-            .encSetBuffers = null,
-            .encReplayBatch = null,
-            .encSetBytes = encSetBy,
-            .encSetSharedMem = encSetSm,
-            .encBarrier = noop1,
-            .encLaunchBlocks = encLaunch,
-            .encLaunchThreads = encLaunch,
-            .encEnd = noop1,
+            ._raw_enc_vt = (&RawEncVt{
+                .encSetKernel = encSetK,
+                .encSetBuffer = encSetB,
+                .encSetBuffers = null,
+                .encReplayBatch = null,
+                .encSetBytes = encSetBy,
+                .encSetSharedMem = encSetSm,
+                .encBarrier = noop1,
+                .encLaunchBlocks = encLaunch,
+                .encLaunchThreads = encLaunch,
+                .encEnd = noop1,
+            }).erase(),
             .cmdAddCompletedHandler = cmdAddCompletedHandler,
             .cmdCommitAsync = cmdCommit,
             .cmdWait = cmdWait,
@@ -2023,16 +2034,18 @@ test "PG-V2a (#531): validatePluginVTable refuses every mandatory SLOT_MAP slot 
             .cmdSignalEvent = cmdEv,
             .cmdBeginCompute = create1,
             .cmdBeginComputeConcurrent = create1,
-            .encSetKernel = noop2,
-            .encSetBuffer = encSetBuf,
-            .encSetBuffers = encSetBufs,
-            .encReplayBatch = encReplay,
-            .encSetBytes = encSetBy,
-            .encSetSharedMem = encSetSm,
-            .encBarrier = noop1,
-            .encLaunchBlocks = encLaunch,
-            .encLaunchThreads = encLaunch,
-            .encEnd = noop1,
+            ._raw_enc_vt = (&RawEncVt{
+                .encSetKernel = noop2,
+                .encSetBuffer = encSetBuf,
+                .encSetBuffers = encSetBufs,
+                .encReplayBatch = encReplay,
+                .encSetBytes = encSetBy,
+                .encSetSharedMem = encSetSm,
+                .encBarrier = noop1,
+                .encLaunchBlocks = encLaunch,
+                .encLaunchThreads = encLaunch,
+                .encEnd = noop1,
+            }).erase(),
             .cmdAddCompletedHandler = cmdAddDone,
             .cmdCommitAsync = cmdCommit,
             .cmdWait = cmdWait,
@@ -2043,7 +2056,7 @@ test "PG-V2a (#531): validatePluginVTable refuses every mandatory SLOT_MAP slot 
     };
 
     // 1. Metal: every slot in SLOT_MAP is mandatory; nulling any one must fail naming that slot.
-    const full_metal = reg.exportZigVTable(&Full.metal_vt, "0.2.0");
+    const full_metal = plugin_export.exportZigVTable(&Full.metal_vt, "0.2.0");
     try std.testing.expectEqual(qs.BackendKind.metal, try reg.validatePluginVTable(&full_metal, .metal, null));
     inline for (reg.SLOT_MAP) |row| {
         var bad = full_metal;
@@ -2056,7 +2069,7 @@ test "PG-V2a (#531): validatePluginVTable refuses every mandatory SLOT_MAP slot 
 
     // 2. Non-Metal (CUDA): every non-optional hal.VTable slot is mandatory (must fail naming
     //    that slot), while every optional slot may be NULL without failing validation.
-    const full_cuda = reg.exportZigVTable(&hal.cuda.vtable, "0.2.0");
+    const full_cuda = plugin_export.exportZigVTable(&hal.cuda.vtable, "0.2.0");
     try std.testing.expectEqual(qs.BackendKind.cuda, try reg.validatePluginVTable(&full_cuda, .cuda, null));
     inline for (reg.SLOT_MAP) |row| {
         var mod = full_cuda;
@@ -2558,16 +2571,18 @@ test "hal.KernelBundle: sourceFor precedence, preflight fail-loudly, prebuilt pr
                 .cmdSignalEvent = cmdEv,
                 .cmdBeginCompute = encBegin,
                 .cmdBeginComputeConcurrent = null,
-                .encSetKernel = encSetK,
-                .encSetBuffer = encSetB,
-                .encSetBuffers = null,
-                .encReplayBatch = null,
-                .encSetBytes = encSetBy,
-                .encSetSharedMem = encSetS,
-                .encBarrier = noopRel,
-                .encLaunchBlocks = encLaunch,
-                .encLaunchThreads = encLaunch,
-                .encEnd = noopRel,
+                ._raw_enc_vt = (&RawEncVt{
+                    .encSetKernel = encSetK,
+                    .encSetBuffer = encSetB,
+                    .encSetBuffers = null,
+                    .encReplayBatch = null,
+                    .encSetBytes = encSetBy,
+                    .encSetSharedMem = encSetS,
+                    .encBarrier = noopRel,
+                    .encLaunchBlocks = encLaunch,
+                    .encLaunchThreads = encLaunch,
+                    .encEnd = noopRel,
+                }).erase(),
                 .cmdAddCompletedHandler = cmdAddCompletedHandler,
                 .cmdCommitAsync = cmdCommit,
                 .cmdWait = cmdWait,
@@ -2812,7 +2827,8 @@ test "Area 4 Slice C (#392 F01-F04, F11): translated qs_metal.h facts & qs_encod
     // F01: qs_encoder_set_buffers rejects ranges exceeding QS_METAL_MAX_BUFFERS instead of
     // silently dropping bindings, and rejects null pointers on non-empty valid ranges.
     if (@import("builtin").os.tag == .macos) {
-        const set_bufs = qs.backend.metal.vtable.encSetBuffers.?;
+        const metal_enc_vt = RawEncVt.unwrap(qs.backend.metal.vtable._raw_enc_vt);
+        const set_bufs = metal_enc_vt.encSetBuffers.?;
         const dummy_enc: *anyopaque = @ptrFromInt(0x1000);
         var bufs: [32]*anyopaque = @splat(@ptrFromInt(0x2000));
         var offs: [32]usize = @splat(0);
@@ -2831,7 +2847,7 @@ test "Area 4 Slice C (#392 F01-F04, F11): translated qs_metal.h facts & qs_encod
         try std.testing.expectEqual(@as(c_int, -1), qs.backend.metal.c.C.hot(.qs_encoder_set_buffers, .{ dummy_enc, &bufs, null, 0, 1 }));
         try std.testing.expectEqual(@as(c_int, -2), qs.backend.metal.c.C.hot(.qs_encoder_set_buffers, .{ null, &bufs, &offs, qs.types.MAX_METAL_BUFFERS, 1 }));
         // F02/F03: qs_encoder_replay_batch rejects out-of-range barrier_mode (> QS_METAL_BARRIER_ALL) with QS_METAL_RC_BAD_SHAPE -> InvalidShape.
-        const replay_batch = qs.backend.metal.vtable.encReplayBatch.?;
+        const replay_batch = metal_enc_vt.encReplayBatch.?;
         try std.testing.expectError(qs.Error.InvalidShape, replay_batch(dummy_enc, &.{}, 0, &.{}, 0, null, 0, null, 0, 3));
     }
 
@@ -2866,16 +2882,19 @@ test "Area 4 Slice C (#392 F01-F04, F11): translated qs_metal.h facts & qs_encod
         vt.cmdBegin = OverflowHooks.cmdBegin;
         vt.cmdBeginCompute = OverflowHooks.cmdBeginCompute;
         vt.cmdRelease = OverflowHooks.cmdRelease;
-        vt.encSetKernel = OverflowHooks.encSetPso;
-        vt.encSetBuffer = OverflowHooks.encSetBuffer;
-        vt.encSetBuffers = OverflowHooks.encSetBuffers;
-        vt.encSetBytes = OverflowHooks.encSetBytes;
-        vt.encSetSharedMem = OverflowHooks.encSetSharedMem;
-        vt.encBarrier = OverflowHooks.encBarrier;
-        vt.encLaunchBlocks = OverflowHooks.encDispatchTG;
-        vt.encLaunchThreads = OverflowHooks.encDispatchT;
-        vt.encEnd = OverflowHooks.encEnd;
-        vt.encReplayBatch = null;
+        const enc_vt: RawEncVt = .{
+            .encSetKernel = OverflowHooks.encSetPso,
+            .encSetBuffer = OverflowHooks.encSetBuffer,
+            .encSetBuffers = OverflowHooks.encSetBuffers,
+            .encReplayBatch = null,
+            .encSetBytes = OverflowHooks.encSetBytes,
+            .encSetSharedMem = OverflowHooks.encSetSharedMem,
+            .encBarrier = OverflowHooks.encBarrier,
+            .encLaunchBlocks = OverflowHooks.encDispatchTG,
+            .encLaunchThreads = OverflowHooks.encDispatchT,
+            .encEnd = OverflowHooks.encEnd,
+        };
+        vt._raw_enc_vt = enc_vt.erase();
 
         OverflowHooks.set_bufs_calls = 0;
         var graph = qs.ReplayGraph.init(std.testing.allocator);
@@ -2944,14 +2963,16 @@ test "P0a (#481): Encoder PSO dedup, lock-free live checks, and sticky tgmem res
     vt.cmdBegin = Hooks.cmdBegin;
     vt.cmdBeginCompute = Hooks.cmdBeginCompute;
     vt.cmdRelease = Hooks.cmdRelease;
-    vt.encSetKernel = Hooks.encSetPso;
-    vt.encSetBuffer = Hooks.encSetBuffer;
-    vt.encSetBytes = Hooks.encSetBytes;
-    vt.encSetSharedMem = Hooks.encSetSharedMem;
-    vt.encBarrier = Hooks.encBarrier;
-    vt.encLaunchBlocks = Hooks.encDispatchTG;
-    vt.encLaunchThreads = Hooks.encDispatchT;
-    vt.encEnd = Hooks.encEnd;
+    var enc_vt = RawEncVt.unwrap(vt._raw_enc_vt).*;
+    enc_vt.encSetKernel = Hooks.encSetPso;
+    enc_vt.encSetBuffer = Hooks.encSetBuffer;
+    enc_vt.encSetBytes = Hooks.encSetBytes;
+    enc_vt.encSetSharedMem = Hooks.encSetSharedMem;
+    enc_vt.encBarrier = Hooks.encBarrier;
+    enc_vt.encLaunchBlocks = Hooks.encDispatchTG;
+    enc_vt.encLaunchThreads = Hooks.encDispatchT;
+    enc_vt.encEnd = Hooks.encEnd;
+    vt._raw_enc_vt = enc_vt.erase();
 
     const DevMock = struct {
         var fake_dev: u8 = 0;
@@ -4532,16 +4553,18 @@ test "precompiled_catalog (#1644): compileUnit routes through PipelineCache and 
             .cmdSignalEvent = cmdEv,
             .cmdBeginCompute = cmdEnc,
             .cmdBeginComputeConcurrent = null,
-            .encSetKernel = noop2,
-            .encSetBuffer = setBuf,
-            .encSetBuffers = null,
-            .encReplayBatch = null,
-            .encSetBytes = setBytes,
-            .encSetSharedMem = setShm,
-            .encBarrier = noop1,
-            .encLaunchBlocks = launch,
-            .encLaunchThreads = launch,
-            .encEnd = noop1,
+            ._raw_enc_vt = (&RawEncVt{
+                .encSetKernel = noop2,
+                .encSetBuffer = setBuf,
+                .encSetBuffers = null,
+                .encReplayBatch = null,
+                .encSetBytes = setBytes,
+                .encSetSharedMem = setShm,
+                .encBarrier = noop1,
+                .encLaunchBlocks = launch,
+                .encLaunchThreads = launch,
+                .encEnd = noop1,
+            }).erase(),
             .cmdAddCompletedHandler = addHandler,
             .cmdCommitAsync = commit,
             .cmdWait = wait,
@@ -4863,16 +4886,7 @@ test "encoder: live XOR recording refuses attachRecorder on live encoder and ver
             .cmdSignalEvent = undefined,
             .cmdBeginCompute = undefined,
             .cmdBeginComputeConcurrent = null,
-            .encSetKernel = undefined,
-            .encSetBuffer = undefined,
-            .encSetBuffers = null,
-            .encReplayBatch = null,
-            .encSetBytes = undefined,
-            .encSetSharedMem = undefined,
-            .encBarrier = undefined,
-            .encLaunchBlocks = undefined,
-            .encLaunchThreads = undefined,
-            .encEnd = undefined,
+            ._raw_enc_vt = qs.backend.stubVTable(.metal)._raw_enc_vt,
             .cmdAddCompletedHandler = undefined,
             .cmdCommitAsync = undefined,
             .cmdWait = undefined,
@@ -4975,16 +4989,7 @@ test "pool: setSlcBudget stores static chip SLC budget without quickdevice impor
             .cmdSignalEvent = undefined,
             .cmdBeginCompute = undefined,
             .cmdBeginComputeConcurrent = null,
-            .encSetKernel = undefined,
-            .encSetBuffer = undefined,
-            .encSetBuffers = null,
-            .encReplayBatch = null,
-            .encSetBytes = undefined,
-            .encSetSharedMem = undefined,
-            .encBarrier = undefined,
-            .encLaunchBlocks = undefined,
-            .encLaunchThreads = undefined,
-            .encEnd = undefined,
+            ._raw_enc_vt = qs.backend.stubVTable(.metal)._raw_enc_vt,
             .cmdAddCompletedHandler = undefined,
             .cmdCommitAsync = undefined,
             .cmdWait = undefined,
@@ -5074,16 +5079,7 @@ test "pool option 0 (§4.5.4 Tests 1 & 2): non-blocking parallel CPU scatter und
             .cmdSignalEvent = undefined,
             .cmdBeginCompute = undefined,
             .cmdBeginComputeConcurrent = null,
-            .encSetKernel = undefined,
-            .encSetBuffer = undefined,
-            .encSetBuffers = null,
-            .encReplayBatch = null,
-            .encSetBytes = undefined,
-            .encSetSharedMem = undefined,
-            .encBarrier = undefined,
-            .encLaunchBlocks = undefined,
-            .encLaunchThreads = undefined,
-            .encEnd = undefined,
+            ._raw_enc_vt = qs.backend.stubVTable(.metal)._raw_enc_vt,
             .cmdAddCompletedHandler = undefined,
             .cmdCommitAsync = undefined,
             .cmdWait = undefined,
@@ -5288,16 +5284,7 @@ test "pool: timeline acquireForGpuTimeline prefers open_holds == 0; without one,
             .cmdSignalEvent = undefined,
             .cmdBeginCompute = undefined,
             .cmdBeginComputeConcurrent = null,
-            .encSetKernel = undefined,
-            .encSetBuffer = undefined,
-            .encSetBuffers = null,
-            .encReplayBatch = null,
-            .encSetBytes = undefined,
-            .encSetSharedMem = undefined,
-            .encBarrier = undefined,
-            .encLaunchBlocks = undefined,
-            .encLaunchThreads = undefined,
-            .encEnd = undefined,
+            ._raw_enc_vt = qs.backend.stubVTable(.metal)._raw_enc_vt,
             .cmdAddCompletedHandler = undefined,
             .cmdCommitAsync = undefined,
             .cmdWait = undefined,
@@ -5435,16 +5422,7 @@ test "pool + backend: quickdevice slc_exclusive_bytes wiring and evictToLimitLoc
             .cmdSignalEvent = undefined,
             .cmdBeginCompute = undefined,
             .cmdBeginComputeConcurrent = null,
-            .encSetKernel = undefined,
-            .encSetBuffer = undefined,
-            .encSetBuffers = null,
-            .encReplayBatch = null,
-            .encSetBytes = undefined,
-            .encSetSharedMem = undefined,
-            .encBarrier = undefined,
-            .encLaunchBlocks = undefined,
-            .encLaunchThreads = undefined,
-            .encEnd = undefined,
+            ._raw_enc_vt = qs.backend.stubVTable(.metal)._raw_enc_vt,
             .cmdAddCompletedHandler = undefined,
             .cmdCommitAsync = undefined,
             .cmdWait = undefined,
@@ -5551,16 +5529,7 @@ test "residency #554: HoldContext residency budget, MemPool idle unwiring, memor
             .cmdSignalEvent = undefined,
             .cmdBeginCompute = undefined,
             .cmdBeginComputeConcurrent = null,
-            .encSetKernel = undefined,
-            .encSetBuffer = undefined,
-            .encSetBuffers = null,
-            .encReplayBatch = null,
-            .encSetBytes = undefined,
-            .encSetSharedMem = undefined,
-            .encBarrier = undefined,
-            .encLaunchBlocks = undefined,
-            .encLaunchThreads = undefined,
-            .encEnd = undefined,
+            ._raw_enc_vt = qs.backend.stubVTable(.metal)._raw_enc_vt,
             .cmdAddCompletedHandler = undefined,
             .cmdCommitAsync = undefined,
             .cmdWait = undefined,
@@ -5792,7 +5761,7 @@ test "FnConstants: Device and C exporter route validated *const FnConstants thro
     // Without the slot a non-empty set is refused and never compiled unspecialized.
     try std.testing.expectError(qs.Error.UnsupportedOperation, dev.compileKernelFc(.msl, "s", "k", .precise, &fc));
     try std.testing.expectEqual(@as(u32, 0), Rec.plain);
-    try std.testing.expect(reg.exportZigVTable(&Rec.without_fc, "0.1.0").kernel_compile_fc == null);
+    try std.testing.expect(plugin_export.exportZigVTable(&Rec.without_fc, "0.1.0").kernel_compile_fc == null);
     _ = try dev.compileKernelFc(.msl, "s", "k", .precise, &.none);
     try std.testing.expectEqual(@as(u32, 1), Rec.plain);
 
@@ -5802,7 +5771,7 @@ test "FnConstants: Device and C exporter route validated *const FnConstants thro
     try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(fc.slice()), std.mem.sliceAsBytes(Rec.seen.slice()));
 
     // The C exporter validates raw entries through FnConstants.put and hands the HAL a sorted *const FnConstants.
-    const c_vt = reg.exportZigVTable(&Rec.with_fc_vt, "0.1.0");
+    const c_vt = plugin_export.exportZigVTable(&Rec.with_fc_vt, "0.1.0");
     const compile_fc = c_vt.kernel_compile_fc.?;
     const lang: u8 = @backingInt(qs.KernelLanguage.msl);
     const mm: i32 = @backingInt(qs.MathMode.precise);
@@ -6050,16 +6019,7 @@ test "ReplayGraph: K3 host-address-range overlap orders distinct handles on non-
                 .cmdSignalEvent = undefined,
                 .cmdBeginCompute = undefined,
                 .cmdBeginComputeConcurrent = null,
-                .encSetKernel = undefined,
-                .encSetBuffer = undefined,
-                .encSetBuffers = null,
-                .encReplayBatch = null,
-                .encSetBytes = undefined,
-                .encSetSharedMem = undefined,
-                .encBarrier = undefined,
-                .encLaunchBlocks = undefined,
-                .encLaunchThreads = undefined,
-                .encEnd = undefined,
+                ._raw_enc_vt = qs.backend.stubVTable(.metal)._raw_enc_vt,
                 .cmdAddCompletedHandler = undefined,
                 .cmdCommitAsync = undefined,
                 .cmdWait = undefined,
@@ -6161,10 +6121,10 @@ test "ReplayGraph: K3 host-address-range overlap orders distinct handles on non-
 
         try std.testing.expectEqual(@as(u32, 2), sched.n_waves);
         try std.testing.expectEqualSlices(u32, &.{ 0, 0, 0, 1 }, sched.cmd_waves);
-        try std.testing.expect(!graph.cmds.items[0].barrier_before);
-        try std.testing.expect(!graph.cmds.items[1].barrier_before);
-        try std.testing.expect(!graph.cmds.items[2].barrier_before);
-        try std.testing.expect(graph.cmds.items[3].barrier_before);
+        try std.testing.expect(!graph.cmdSummary(0).?.barrier_before);
+        try std.testing.expect(!graph.cmdSummary(1).?.barrier_before);
+        try std.testing.expect(!graph.cmdSummary(2).?.barrier_before);
+        try std.testing.expect(graph.cmdSummary(3).?.barrier_before);
     }
 
     // Direction B (reverse, non-Metal): write slice -> read whole -> write slice (RAW + WAR + WAW).
@@ -6198,9 +6158,9 @@ test "ReplayGraph: K3 host-address-range overlap orders distinct handles on non-
 
         try std.testing.expectEqual(@as(u32, 3), sched.n_waves);
         try std.testing.expectEqualSlices(u32, &.{ 0, 1, 2 }, sched.cmd_waves);
-        try std.testing.expect(!graph.cmds.items[0].barrier_before);
-        try std.testing.expect(graph.cmds.items[1].barrier_before);
-        try std.testing.expect(graph.cmds.items[2].barrier_before);
+        try std.testing.expect(!graph.cmdSummary(0).?.barrier_before);
+        try std.testing.expect(graph.cmdSummary(1).?.barrier_before);
+        try std.testing.expect(graph.cmdSummary(2).?.barrier_before);
     }
 
     // Direction C (WAW across distinct overlapping handles, non-Metal): write whole -> write slice -> write whole.
@@ -6234,9 +6194,9 @@ test "ReplayGraph: K3 host-address-range overlap orders distinct handles on non-
 
         try std.testing.expectEqual(@as(u32, 3), sched.n_waves);
         try std.testing.expectEqualSlices(u32, &.{ 0, 1, 2 }, sched.cmd_waves);
-        try std.testing.expect(!graph.cmds.items[0].barrier_before);
-        try std.testing.expect(graph.cmds.items[1].barrier_before);
-        try std.testing.expect(graph.cmds.items[2].barrier_before);
+        try std.testing.expect(!graph.cmdSummary(0).?.barrier_before);
+        try std.testing.expect(graph.cmdSummary(1).?.barrier_before);
+        try std.testing.expect(graph.cmdSummary(2).?.barrier_before);
     }
 
     // Direction D (live patch alias guard + B2/B4 replayWithMode refusal):
@@ -6558,16 +6518,7 @@ test "buffer: #1022 WrapCache enclosing-span reuse and reverse-order convergence
             .cmdSignalEvent = undefined,
             .cmdBeginCompute = undefined,
             .cmdBeginComputeConcurrent = null,
-            .encSetKernel = undefined,
-            .encSetBuffer = undefined,
-            .encSetBuffers = null,
-            .encReplayBatch = null,
-            .encSetBytes = undefined,
-            .encSetSharedMem = undefined,
-            .encBarrier = undefined,
-            .encLaunchBlocks = undefined,
-            .encLaunchThreads = undefined,
-            .encEnd = undefined,
+            ._raw_enc_vt = qs.backend.stubVTable(.metal)._raw_enc_vt,
             .cmdAddCompletedHandler = undefined,
             .cmdCommitAsync = undefined,
             .cmdWait = undefined,
@@ -6723,11 +6674,7 @@ test "replay: binding-metadata C-R4 post-schedule output patch slot live alias r
 
         // Convert cap_raw output binding into post-schedule patch slot 1 via core `toPatch`.
         const cap_base: qs.replay.SlotBinding.Base = .{ .raw = cap_raw, .host_ptr = null, .off = 0 };
-        for (graph.bindings.items) |*b| {
-            if (b.kind == .buffer and b.bind_buf == cap_raw) {
-                b.toPatch(1, cap_base);
-            }
-        }
+        graph.convertAllocBindingsToPatch(cap_raw, &allocs, 0, 1, cap_base);
 
         const t_out = try qs.Tensor.initContiguous(h_out, 0, &host_mem, &.{128}, .float32);
         const t_view_of_out = try qs.Tensor.initContiguous(h_out, 64, host_mem[64..].ptr, &.{64}, .float32);
@@ -6765,11 +6712,7 @@ test "replay: binding-metadata C-R4 post-schedule output patch slot live alias r
         defer sched.deinit(std.testing.allocator);
 
         const cap_base: qs.replay.SlotBinding.Base = .{ .raw = cap_raw, .host_ptr = null, .off = 0 };
-        for (graph.bindings.items) |*b| {
-            if (b.kind == .buffer and b.bind_buf == cap_raw) {
-                b.toPatch(0, cap_base);
-            }
-        }
+        graph.convertAllocBindingsToPatch(cap_raw, &allocs, 0, 0, cap_base);
 
         const t_out_dual = try qs.Tensor.initContiguous(h_out, 0, &host_mem, &.{64}, .float32);
         const t_out_safe = try qs.Tensor.initContiguous(h_other, 0, &host_other, &.{64}, .float32);
@@ -6845,13 +6788,14 @@ test "replay: binding-metadata P-W1a/P-W1b resolvePatch, Moves exact span parity
         try enc.launchThreadgroups(ticket, .{ 1, 1, 1 }, .{ 1, 1, 1 });
 
         // Verify patch binding stores zero absolute host range before resolvePatch.
-        try std.testing.expectEqual(qs.replay.BindingKind.patch_tensor, graph.bindings.items[0].kind);
-        try std.testing.expectEqual(@as(usize, 0), graph.bindings.items[0].host_lo);
-        try std.testing.expectEqual(@as(usize, 0), graph.bindings.items[0].host_hi);
-        try std.testing.expectEqual(@as(usize, 256), graph.bindings.items[0].span_len);
+        const b0_before = graph.bindingAt(0).?;
+        try std.testing.expectEqual(qs.replay.BindingKind.patch_tensor, b0_before.kind);
+        try std.testing.expectEqual(@as(usize, 0), b0_before.host_lo);
+        try std.testing.expectEqual(@as(usize, 0), b0_before.host_hi);
+        try std.testing.expectEqual(@as(usize, 256), b0_before.span_len);
 
         const t_live_b_h1 = try qs.Tensor.initContiguous(h1, 64, host_b[64..].ptr, &.{64}, .float32);
-        try graph.bindings.items[0].resolvePatch(t_live_b_h1);
+        try graph.bindingsMutForTest()[0].resolvePatch(t_live_b_h1);
 
         try std.testing.expectError(
             qs.Error.UnsupportedOperation,
@@ -6884,7 +6828,7 @@ test "replay: binding-metadata P-W1a/P-W1b resolvePatch, Moves exact span parity
         try enc.launchThreadgroups(ticket, .{ 1, 1, 1 }, .{ 1, 1, 1 });
 
         const t_live_b_h1 = try qs.Tensor.initContiguous(h1, 0, &host_b, &.{64}, .float32);
-        try graph.bindings.items[0].resolvePatch(t_live_b_h1);
+        try graph.bindingsMutForTest()[0].resolvePatch(t_live_b_h1);
 
         var sched = try graph.scheduleConcurrentGraph(&allocs, cap_raw, 0, true);
         defer sched.deinit(std.testing.allocator);
@@ -7141,16 +7085,7 @@ test "#1514 MemPool.acquireExact: page-exact sizing, exact mark, ledger/residenc
             .cmdSignalEvent = undefined,
             .cmdBeginCompute = undefined,
             .cmdBeginComputeConcurrent = null,
-            .encSetKernel = undefined,
-            .encSetBuffer = undefined,
-            .encSetBuffers = null,
-            .encReplayBatch = null,
-            .encSetBytes = undefined,
-            .encSetSharedMem = undefined,
-            .encBarrier = undefined,
-            .encLaunchBlocks = undefined,
-            .encLaunchThreads = undefined,
-            .encEnd = undefined,
+            ._raw_enc_vt = qs.backend.stubVTable(.metal)._raw_enc_vt,
             .cmdAddCompletedHandler = undefined,
             .cmdCommitAsync = undefined,
             .cmdWait = undefined,
@@ -7354,16 +7289,7 @@ test "#1514 MemPool exact reuse: growing 36-layer cache keeps 0 bytes, repeated 
             .cmdSignalEvent = undefined,
             .cmdBeginCompute = undefined,
             .cmdBeginComputeConcurrent = null,
-            .encSetKernel = undefined,
-            .encSetBuffer = undefined,
-            .encSetBuffers = null,
-            .encReplayBatch = null,
-            .encSetBytes = undefined,
-            .encSetSharedMem = undefined,
-            .encBarrier = undefined,
-            .encLaunchBlocks = undefined,
-            .encLaunchThreads = undefined,
-            .encEnd = undefined,
+            ._raw_enc_vt = qs.backend.stubVTable(.metal)._raw_enc_vt,
             .cmdAddCompletedHandler = undefined,
             .cmdCommitAsync = undefined,
             .cmdWait = undefined,
@@ -7710,11 +7636,13 @@ test "#484 ReplayGraph: bakeReplayBatch promotes divisible dispatchThreads and p
     var vt = qs.backend.stubVTable(.metal);
     vt.cmdBegin = Spy.cmdBegin;
     vt.cmdBeginCompute = Spy.cmdBeginCompute;
-    vt.encEnd = Spy.encEnd;
     vt.cmdRelease = Spy.cmdRelease;
-    vt.encReplayBatch = Spy.encReplayBatch;
-    vt.encLaunchBlocks = Spy.encLaunchBlocks;
-    vt.encLaunchThreads = Spy.encLaunchThreads;
+    var enc_vt = RawEncVt.unwrap(vt._raw_enc_vt).*;
+    enc_vt.encEnd = Spy.encEnd;
+    enc_vt.encReplayBatch = Spy.encReplayBatch;
+    enc_vt.encLaunchBlocks = Spy.encLaunchBlocks;
+    enc_vt.encLaunchThreads = Spy.encLaunchThreads;
+    vt._raw_enc_vt = enc_vt.erase();
 
     var fake_pso_obj: u8 = 0;
     var fake_buf_obj: u8 = 0;
@@ -7758,23 +7686,26 @@ test "#484 ReplayGraph: bakeReplayBatch promotes divisible dispatchThreads and p
     }
 
     try graph.bakeReplayBatch();
-    try std.testing.expect(graph.baked_valid);
-    try std.testing.expectEqual(@as(usize, 3), graph.baked_cmds.items.len);
+    try std.testing.expect(graph.isBaked());
+    try std.testing.expectEqual(@as(usize, 3), graph.bakedCmdCount());
 
     // cmd 0 promoted to dispatchThreadgroups
-    try std.testing.expectEqual(@as(u8, 1), graph.baked_cmds.items[0].use_threadgroups);
-    try std.testing.expectEqual([3]u32{ 4, 2, 1 }, graph.baked_cmds.items[0].grid);
-    try std.testing.expectEqual([3]u32{ 256, 4, 1 }, graph.baked_cmds.items[0].tg);
+    const bc0 = graph.bakedCmdAt(0).?;
+    try std.testing.expectEqual(@as(u8, 1), bc0.use_threadgroups);
+    try std.testing.expectEqual([3]u32{ 4, 2, 1 }, bc0.grid);
+    try std.testing.expectEqual([3]u32{ 256, 4, 1 }, bc0.tg);
     // cmd 1 kept as dispatchThreads (1000 % 256 != 0)
-    try std.testing.expectEqual(@as(u8, 0), graph.baked_cmds.items[1].use_threadgroups);
-    try std.testing.expectEqual([3]u32{ 1000, 1, 1 }, graph.baked_cmds.items[1].grid);
-    try std.testing.expectEqual([3]u32{ 256, 1, 1 }, graph.baked_cmds.items[1].tg);
+    const bc1 = graph.bakedCmdAt(1).?;
+    try std.testing.expectEqual(@as(u8, 0), bc1.use_threadgroups);
+    try std.testing.expectEqual([3]u32{ 1000, 1, 1 }, bc1.grid);
+    try std.testing.expectEqual([3]u32{ 256, 1, 1 }, bc1.tg);
     // cmd 2 clamped tg to (16,1,1) and promoted to dispatchThreadgroups (1,1,1)
-    try std.testing.expectEqual(@as(u8, 1), graph.baked_cmds.items[2].use_threadgroups);
-    try std.testing.expectEqual([3]u32{ 1, 1, 1 }, graph.baked_cmds.items[2].grid);
-    try std.testing.expectEqual([3]u32{ 16, 1, 1 }, graph.baked_cmds.items[2].tg);
+    const bc2 = graph.bakedCmdAt(2).?;
+    try std.testing.expectEqual(@as(u8, 1), bc2.use_threadgroups);
+    try std.testing.expectEqual([3]u32{ 1, 1, 1 }, bc2.grid);
+    try std.testing.expectEqual([3]u32{ 16, 1, 1 }, bc2.tg);
     // Inline patch binding carries recorded span_len (4 bytes) in bytes_pool_off
-    try std.testing.expectEqual(@as(u32, 4), graph.baked_binds.items[1].bytes_pool_off);
+    try std.testing.expectEqual(@as(u32, 4), graph.bakedBindAt(1).?.bytes_pool_off);
 
     // Replay with mixed buffer patch + inline scalar patch MUST hit encReplayBatch (0 fallback dispatches).
     const live_scalar = std.mem.toBytes(@as(f32, 7.25));
@@ -7948,16 +7879,18 @@ test "PipelineCache single-flight: stampede, distinct keys, failure wakeup, fg-o
             .cmdSignalEvent = cmdSignalEvent,
             .cmdBeginCompute = cmdBeginCompute,
             .cmdBeginComputeConcurrent = null,
-            .encSetKernel = encSetKernel,
-            .encSetBuffer = encSetBuffer,
-            .encSetBuffers = null,
-            .encReplayBatch = null,
-            .encSetBytes = encSetBytes,
-            .encSetSharedMem = encSetSharedMem,
-            .encBarrier = encBarrier,
-            .encLaunchBlocks = encLaunchBlocks,
-            .encLaunchThreads = encLaunchThreads,
-            .encEnd = encEnd,
+            ._raw_enc_vt = (&RawEncVt{
+                .encSetKernel = encSetKernel,
+                .encSetBuffer = encSetBuffer,
+                .encSetBuffers = null,
+                .encReplayBatch = null,
+                .encSetBytes = encSetBytes,
+                .encSetSharedMem = encSetSharedMem,
+                .encBarrier = encBarrier,
+                .encLaunchBlocks = encLaunchBlocks,
+                .encLaunchThreads = encLaunchThreads,
+                .encEnd = encEnd,
+            }).erase(),
             .cmdAddCompletedHandler = cmdAddCompletedHandler,
             .cmdCommitAsync = cmdCommitAsync,
             .cmdWait = cmdWait,
@@ -8290,16 +8223,7 @@ test "Device runtimeCompileCountForName (#1697): filters by kernel name, ignores
             .cmdSignalEvent = undefined,
             .cmdBeginCompute = undefined,
             .cmdBeginComputeConcurrent = null,
-            .encSetKernel = undefined,
-            .encSetBuffer = undefined,
-            .encSetBuffers = null,
-            .encReplayBatch = null,
-            .encSetBytes = undefined,
-            .encSetSharedMem = undefined,
-            .encBarrier = undefined,
-            .encLaunchBlocks = undefined,
-            .encLaunchThreads = undefined,
-            .encEnd = undefined,
+            ._raw_enc_vt = qs.backend.stubVTable(.metal)._raw_enc_vt,
             .cmdAddCompletedHandler = undefined,
             .cmdCommitAsync = undefined,
             .cmdWait = undefined,

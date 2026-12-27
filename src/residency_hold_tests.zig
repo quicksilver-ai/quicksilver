@@ -5,10 +5,12 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const qs = @import("quicksilver");
+const raw_enc = @import("raw_encoder_vtable");
 const Hold = qs.Hold;
 const HoldContext = qs.HoldContext;
 const hal = qs.backend;
 const Error = qs.Error;
+const RawEncVt = raw_enc.Table(Error, hal.ReplayCmd, hal.ReplayBind, hal.ReplayPatchTensor);
 
 extern "c" fn usleep(usec: c_uint) c_int;
 
@@ -1186,6 +1188,7 @@ test "residency #528: commitAsync waitForCapacity bounds in-flight CBs to MAX_IN
     };
 
     var vt: hal.VTable = FakeBackend.vt_with_handler;
+    var enc_vt = RawEncVt.unwrap(vt._raw_enc_vt).*;
     vt.bufferAlloc = SlowWorker.bufferAlloc;
     vt.bufferRelease = SlowWorker.bufferRelease;
     vt.eventCreate = SlowWorker.eventCreate;
@@ -1193,8 +1196,9 @@ test "residency #528: commitAsync waitForCapacity bounds in-flight CBs to MAX_IN
     vt.eventValue = SlowWorker.eventValue;
     vt.cmdBegin = SlowWorker.cmdBegin;
     vt.cmdBeginCompute = SlowWorker.cmdBeginCompute;
-    vt.encSetBuffer = SlowWorker.encSetBuffer;
-    vt.encEnd = SlowWorker.encEnd;
+    enc_vt.encSetBuffer = SlowWorker.encSetBuffer;
+    enc_vt.encEnd = SlowWorker.encEnd;
+    vt._raw_enc_vt = enc_vt.erase();
     vt.cmdAddCompletedHandler = SlowWorker.cmdAddCompletedHandler;
     vt.cmdCommitAsync = SlowWorker.cmdCommitAsync;
     vt.cmdRelease = SlowWorker.cmdRelease;
@@ -3558,7 +3562,9 @@ test "#1130: setBufferHeld and setTensorAccess keep bound_inline_mask and custom
     Counter.set_buf_calls = 0;
 
     var vt = FakeBackend.vt_with_handler;
-    vt.encSetBuffer = Counter.encSetBuffer;
+    var enc_vt = RawEncVt.unwrap(vt._raw_enc_vt).*;
+    enc_vt.encSetBuffer = Counter.encSetBuffer;
+    vt._raw_enc_vt = enc_vt.erase();
 
     var stream_raw: u8 = 0;
     var buf_raw: u8 = 0;
