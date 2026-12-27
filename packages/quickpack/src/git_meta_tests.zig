@@ -747,7 +747,7 @@ test "git-meta #11: project-root scan scans .GIT/hooks/x and .git/modules/m/hook
     const abs_root = try makeAbsTmpPath(alloc, io, &tmp.sub_path);
     defer alloc.free(abs_root);
 
-    // Leading NUL bytes + no shebang/extension forces `isProbablyBinary` skip unless recognized as git hook/config.
+    // Leading NUL bytes and no shebang/extension: only a warning unless recognized as git hook/config.
     try tmp.dir.createDirPath(io, "proj_upper/.GIT/hooks");
     try tmp.dir.createDirPath(io, "proj_upper/.GIT/objects");
     try tmp.dir.createDirPath(io, "proj_upper/vendor/.git/objects");
