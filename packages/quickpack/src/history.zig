@@ -295,6 +295,7 @@ pub fn collect(
         defer gen.deinit();
         return collectLocked(allocator, true);
     }
+    try home_env_mod.refuseQpkHomeAsProject(allocator, home_env);
     var gen = try activation.Generation.openWrite(allocator, io, fetcher.pkg_journal_cfg);
     defer gen.deinit();
     if (!gen.holdsWriteLock()) return error.LockRequired;
