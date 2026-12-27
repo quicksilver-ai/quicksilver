@@ -74,11 +74,12 @@ QPK_RELEASE_KEY=./release.pem bash ./install-qpk.sh --version "$VERSION"
 - It checks the SPKI DER SHA-256 of `QPK_RELEASE_KEY` (default `~/.config/qpk/release.pem`) against its pinned fingerprint. Then it verifies `SHA256SUMS.sig`.
 - When `SHA256SUMS` lists `release.pem`, it checks that digest against the trusted key.
 - It verifies the signature and the archive digest before it unpacks anything, and refuses any runtime `QPK_RELEASE_KEY_SHA256` override or `[test-key]` build of `qpk`.
-- Third-party ready-built packages use OpenSSH `ssh-keygen -Y` signatures (`release.pub` + `SHA256SUMS.sig`, namespace `qpk-release`) verified against `~/.config/qpk/allowed_signers` (`qpk trust add|list|remove`). Note that a public key stored in the same repository or release does not prove who the publisher is — compare the `SHA256:...` fingerprint against an independent source before trusting it. On machines without `ssh-keygen` (OpenSSH >= 8.2), unknown third-party releases build from source while trusted publishers fail closed (install `openssh-client` or run `qpk trust remove <publisher>`).
 - `QPK_INSTALL_DIR` replaces the default install directory, `~/.local/bin`. It must be an absolute path. `qpk` links package commands into the same folder.
 - It adds a line that sources `<install directory>/qpk-env` to a shell start file, as `qpk` does for a user install ([PATH and shell start files](QUICKPACK-DESIGN.md#path-and-shell-start-files)). `--no-modify-path` stops this. So does `QPK_NO_MODIFY_PATH` set to any non-empty value except `0`, `false` or `no`.
 - `--from-source` builds from `packages/quickpack` inside the unpacked source archive. It needs the Zig version that the installer names (`zig_version`).
 - It needs Python 3 and OpenSSL, plus curl for remote downloads.
+
+For third-party packages, `qpk` verifies ready-built releases with OpenSSH `ssh-keygen -Y` signatures (`release.pub` + `SHA256SUMS.sig`, namespace `qpk-release`) against `${XDG_CONFIG_HOME:-~/.config}/qpk/allowed_signers` (managed with `qpk trust add|list|remove`, or per-invocation repeatable `--trust-publisher <owner>=SHA256:...`). A public key stored in the same repository or release does not prove who the publisher is — compare the `SHA256:...` fingerprint against an independent source before trusting it. On machines without `ssh-keygen` (OpenSSH >= 8.2), unknown third-party releases build from source while trusted publishers fail closed (install `openssh-client` or run `qpk trust remove <publisher>`).
 
 Always use the `install-qpk.sh` from the release tag that you install. The installer on main refuses any source archive without `packages/quickpack/build.zig`. The 0.6.0 source archive has no such file. To build 0.6.0 from source, use the `install-qpk.sh` of the `qpk-v0.6.0` release. That release does not sign its installer, so compare it with `scripts/install-qpk.sh` at the tag `qpk-v0.6.0` before you run it.
 
@@ -122,7 +123,8 @@ qpk add "https://example.org/LICENSE#sha256=$LICENSE_SHA256" --name terms
 - `qpk licenses` and `qpk publish` check a direct file like any other locked package. With no `licenses:` block, they block a direct file, such as the `LICENSE` file above (`--name terms`), unless qpk detects a permissive license in it. An `SPDX-License-Identifier: MIT` line in the file is one example ([license rules](QUICKPACK-DESIGN.md#fetch-scan-and-build)).
 - The archive form (`archive//subdir`) extracts only the named subdirectory.
 - qpk validates every archive member before extraction. More than 1,000,000 members or more than 16 GiB of uncompressed bytes fails with `ArchiveTooLarge` (`max_archive_entries` and `max_archive_uncompressed_bytes` in `fetcher.zig`).
-- That failure comes after the download staging directory exists, but before qpk creates any extraction staging directory.
+- For that check, qpk keeps the list of the archive's members in memory: once with the names, once with the details. If both together are larger than 512 MiB, qpk stops and fails with `ArchiveTooLarge` (`MAX_ARCHIVE_LISTING_BYTES` in `tools.zig`). `limits:` does not change this limit.
+- These failures come after the download staging directory exists, but before qpk creates any extraction staging directory.
 - When a source needs other bounds, set `limits: {entries: N, bytes: N}` on the dependency in `quickpack.yaml`. qpk validates the values and records them in `quickpack.lock`.
 - qpk copies local directories, so edits to the installed copy do not change the source.
 - After `qpk install <name>`, complete the lock as step 1 of [Upgrade and recover](#upgrade-and-recover) says before a frozen replay.

@@ -572,9 +572,25 @@ def main():
         assert r_br.returncode != 0 and "default branch is 'main'" in r_br.stderr
         print("PASS T1d: non-default branch fails closed")
 
-        # ── T1e: full publish of pkg-a with --sign-key + SSH-signed tag + LICENSE/NOTICE in tarball ──
-        r_pub = run_cmd(
+        # ── T1e: OpenSSL PEM key refused on third-party repo (#1867), OpenSSH key publishes pkg-a ──
+        r_pem_chk = run_cmd(
+            [qpk, "publish", "--check", "--package", "pkg-a", "--sign-key", sign_priv],
+            cwd=repo_dir,
+            env=base_env,
+            check=False,
+        )
+        assert r_pem_chk.returncode != 0 and "OpenSSL PEM" in r_pem_chk.stderr and "ssh-keygen -t ed25519" in r_pem_chk.stderr, r_pem_chk.stderr
+        r_pem_app = run_cmd(
             [qpk, "publish", "--apply", "--yes", "--package", "pkg-a", "--sign-key", sign_priv],
+            cwd=repo_dir,
+            env=base_env,
+            check=False,
+        )
+        assert r_pem_app.returncode != 0 and "OpenSSL PEM" in r_pem_app.stderr and "ssh-keygen -t ed25519" in r_pem_app.stderr, r_pem_app.stderr
+        assert len(state.releases) == 0, "refused OpenSSL PEM publish must not create a release"
+
+        r_pub = run_cmd(
+            [qpk, "publish", "--apply", "--yes", "--package", "pkg-a", "--sign-key", ssh_key],
             cwd=repo_dir,
             env=base_env,
         )
@@ -582,22 +598,33 @@ def main():
         rel_a = state.releases["pkg-a-v0.1.0"]
         assert rel_a["isDraft"] is False
         assert rel_a["targetCommitish"] == head_sha
-        for expected_asset in ["pkg-a-0.1.0-source.tar.gz", "release.json", "SHA256SUMS", "SHA256SUMS.sig"]:
+        for expected_asset in ["pkg-a-0.1.0-source.tar.gz", "release.json", "release.pub", "SHA256SUMS", "SHA256SUMS.sig"]:
             assert expected_asset in rel_a["assets"], f"missing {expected_asset}"
         # Verify signed tag object contains SSH SIGNATURE
         tag_obj = run_cmd(["git", "cat-file", "-p", "refs/tags/pkg-a-v0.1.0"], cwd=repo_dir).stdout
         assert "-----BEGIN SSH SIGNATURE-----" in tag_obj, tag_obj
-        # Verify OpenSSL signature on SHA256SUMS
-        run_cmd([
-            "openssl", "dgst", "-sha256", "-verify", sign_pub,
-            "-signature", rel_a["assets"]["SHA256SUMS.sig"],
-            rel_a["assets"]["SHA256SUMS"],
-        ])
+        # Verify SSH signature on SHA256SUMS against published release.pub
+        t1e_signers = os.path.join(work, "t1e-verify-signers")
+        rel_a_pub = open(rel_a["assets"]["release.pub"], "r", encoding="utf-8").read().strip()
+        with open(t1e_signers, "w", encoding="utf-8") as sf:
+            sf.write(f"demo {rel_a_pub}\n")
+        with open(rel_a["assets"]["SHA256SUMS"], "rb") as sf_in:
+            r_ssh_v = subprocess.run(
+                [
+                    "ssh-keygen", "-Y", "verify",
+                    "-f", t1e_signers, "-I", "demo", "-n", "qpk-release",
+                    "-s", rel_a["assets"]["SHA256SUMS.sig"],
+                ],
+                stdin=sf_in,
+                capture_output=True,
+                text=True,
+            )
+        assert r_ssh_v.returncode == 0, f"ssh-keygen verify failed: {r_ssh_v.stdout}\n{r_ssh_v.stderr}"
         # Verify LICENSE & NOTICE included inside source tarball
         with tarfile.open(rel_a["assets"]["pkg-a-0.1.0-source.tar.gz"], "r:gz") as tf:
             names = [m.name.lstrip("./") for m in tf.getmembers()]
             assert "LICENSE" in names and "NOTICE" in names and "quickpack.yaml" in names, names
-        print("PASS T1e: full publish with SSH-signed tag, LICENSE/NOTICE in tarball, release.json, SHA256SUMS.sig")
+        print("PASS T1e: OpenSSL PEM refused on third-party repo; OpenSSH publish with SSH-signed tag, LICENSE/NOTICE, release.json, release.pub, SHA256SUMS.sig")
 
         # ── T3a: already-public version refused ──
         r_dup = run_cmd([qpk, "publish", "--apply", "--yes", "--package", "pkg-a"], cwd=repo_dir, env=base_env, check=False)
@@ -937,9 +964,11 @@ def main():
             run_cmd(["git", "push", "origin", "main"], cwd=repo_dir)
             t12_commit = run_cmd(["git", "rev-parse", "HEAD"], cwd=repo_dir).stdout.strip()
 
-            # Bind a GitHub-style remote URL (backed locally via repo insteadOf) to verify `--repo demo/monorepo`
-            run_cmd(["git", "remote", "add", "gh_origin", "https://github.com/demo/monorepo.git"], cwd=repo_dir)
-            run_cmd(["git", "config", f"url.file://{remote_dir}.insteadOf", "https://github.com/demo/monorepo.git"], cwd=repo_dir)
+            # Bind an official GitHub-style remote URL (backed locally via repo insteadOf) to verify
+            # `--repo quicksilver-ai/quicksilver`, official OpenSSL PEM `--asset release.pem` requirement,
+            # and end-to-end compatibility with `scripts/install-qpk.sh`.
+            run_cmd(["git", "remote", "add", "gh_origin", "https://github.com/quicksilver-ai/quicksilver.git"], cwd=repo_dir)
+            run_cmd(["git", "config", "--add", f"url.file://{remote_dir}.insteadOf", "https://github.com/quicksilver-ai/quicksilver.git"], cwd=repo_dir)
 
             t12_stage = os.path.join(work, "t12-assets")
             os.makedirs(t12_stage)
@@ -964,15 +993,27 @@ def main():
                 subprocess.check_output(["openssl", "pkey", "-pubin", "-in", rel_pem, "-outform", "DER"])
             ).hexdigest()
 
-            gh_log_before = len(open(gh_log, encoding="utf-8").readlines())
-            run_cmd([
-                qpk, "publish", "--apply", "--yes", "--remote", "gh_origin", "--package", "pkg-qpk",
+            # Official OpenSSL PEM signing without --asset release.pem must fail closed (#1867).
+            r_no_relpem = run_cmd([
+                qpk, "publish", "--check", "--remote", "gh_origin", "--package", "pkg-qpk",
                 "--sign-key", sign_priv,
-                "--asset", bin_tar,
-                "--asset", prov_path,
-                "--asset", inst_copy,
-                "--asset", rel_pem,
-            ], cwd=repo_dir, env=base_env)
+            ], cwd=repo_dir, env=base_env, check=False)
+            assert r_no_relpem.returncode != 0 and "--asset release.pem" in r_no_relpem.stderr, r_no_relpem.stderr
+
+            gh_log_before = len(open(gh_log, encoding="utf-8").readlines())
+            orig_t12_slug = state.repo_slug
+            state.repo_slug = "quicksilver-ai/quicksilver"
+            try:
+                run_cmd([
+                    qpk, "publish", "--apply", "--yes", "--remote", "gh_origin", "--package", "pkg-qpk",
+                    "--sign-key", sign_priv,
+                    "--asset", bin_tar,
+                    "--asset", prov_path,
+                    "--asset", inst_copy,
+                    "--asset", rel_pem,
+                ], cwd=repo_dir, env=base_env)
+            finally:
+                state.repo_slug = orig_t12_slug
             gh_t12_calls = [
                 json.loads(line)
                 for line in open(gh_log, encoding="utf-8").readlines()[gh_log_before:]
@@ -982,7 +1023,7 @@ def main():
             assert len(rel_calls) >= 4, rel_calls
             for c in rel_calls:
                 assert "--repo" in c["args"], c
-                assert c["args"][c["args"].index("--repo") + 1] == "demo/monorepo", c
+                assert c["args"][c["args"].index("--repo") + 1] == "quicksilver-ai/quicksilver", c
                 assert c["GH_REPO"] is None, c
             pub_rel_dir = os.path.join(storage, f"qpk-v{qpk_ver}")
             t12_home = os.path.join(work, "t12-home")
@@ -1650,6 +1691,18 @@ def main():
         # Scriptable --trust-publisher mismatch -> fails closed!
         r_tp_bad = run_cmd([qpk, "lock", "--endpoint", "cpu", "--trust-publisher", f"demo={ssh_other_fp}"], cwd=consumer_tp_flag, env=tp_flag_env, check=False)
         assert r_tp_bad.returncode != 0 and ssh_sign_fp in r_tp_bad.stderr and ssh_other_fp in r_tp_bad.stderr, r_tp_bad.stderr
+        # Repeatable --trust-publisher for the same owner during key rotation (#1867 item 4):
+        # passing old + new fingerprint accepts the release signed by the second key.
+        r_tp_rot = run_cmd(
+            [
+                qpk, "lock", "--endpoint", "cpu",
+                "--trust-publisher", f"demo={ssh_other_fp}",
+                "--trust-publisher", f"demo={ssh_sign_fp}",
+            ],
+            cwd=consumer_tp_flag,
+            env=tp_flag_env,
+        )
+        assert "ready-built for " in r_tp_rot.stderr, r_tp_rot.stderr
 
         # `qpk add --trust-publisher` (Blocking 3): first-contact `add` accepts `--trust-publisher`
         # and installs ready-built without writing `allowed_signers`.
@@ -1684,7 +1737,7 @@ def main():
                 f.write(b"-----BEGIN SSH SIGNATURE-----\nCORRUPT\n-----END SSH SIGNATURE-----\n")
             r_bs = run_cmd([qpk, "lock", "--endpoint", "cpu"], cwd=consumer_bad_sig, env=badsig_env, check=False)
             assert r_bs.returncode != 0, "expected tampered SHA256SUMS.sig to fail closed"
-            assert "SHA256SUMS.sig verification failed" in r_bs.stderr and "qpk trust remove" in r_bs.stderr, r_bs.stderr
+            assert "SHA256SUMS.sig verification failed" in r_bs.stderr and "qpk trust add demo" in r_bs.stderr and "qpk trust remove demo --fingerprint" in r_bs.stderr, r_bs.stderr
             # `--from-source` MUST NOT bypass signature check for a known publisher!
             r_bs_src = run_cmd([qpk, "lock", "--from-source", "--endpoint", "cpu"], cwd=consumer_bad_sig, env=badsig_env, check=False)
             assert r_bs_src.returncode != 0, "expected tampered SHA256SUMS.sig to fail closed even with --from-source"
@@ -1697,7 +1750,7 @@ def main():
             r_wrong_k = run_cmd([qpk, "lock", "--endpoint", "cpu"], cwd=consumer_bad_sig, env=badsig_env, check=False)
             assert r_wrong_k.returncode != 0, "expected wrong SSH key for known publisher to fail closed"
             assert ssh_other_fp in r_wrong_k.stderr and ssh_sign_fp in r_wrong_k.stderr, r_wrong_k.stderr
-            assert "qpk trust remove" in r_wrong_k.stderr, r_wrong_k.stderr
+            assert "qpk trust add demo" in r_wrong_k.stderr and "qpk trust remove demo --fingerprint" in r_wrong_k.stderr, r_wrong_k.stderr
             r_wrong_k_src = run_cmd([qpk, "lock", "--from-source", "--endpoint", "cpu"], cwd=consumer_bad_sig, env=badsig_env, check=False)
             assert r_wrong_k_src.returncode != 0, "expected wrong SSH key for known publisher to fail closed even with --from-source"
             assert ssh_other_fp in r_wrong_k_src.stderr and ssh_sign_fp in r_wrong_k_src.stderr, r_wrong_k_src.stderr
@@ -2157,7 +2210,13 @@ def main():
         r_nossh_unk = run_cmd([qpk, "lock", "--endpoint", "cpu"], cwd=nossh_unk_dir, env=nossh_unk_env)
         assert "ssh-keygen not found" in r_nossh_unk.stderr, r_nossh_unk.stderr
 
-        # 7. `qpk trust remove demo` removes the trusted entry and restores unknown fallback.
+        # 7. `qpk trust remove demo --fingerprint <non-matching>` fails closed without mutating (#1867);
+        #    `qpk trust remove demo` removes the trusted entry and restores unknown fallback.
+        bad_fp = "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        r_tr_rm_miss = run_cmd([qpk, "trust", "remove", "demo", "--fingerprint", bad_fp], env=t14_env, check=False)
+        assert r_tr_rm_miss.returncode != 0, "non-matching --fingerprint must fail closed"
+        assert bad_fp in r_tr_rm_miss.stderr and "demo" in r_tr_rm_miss.stderr, r_tr_rm_miss.stderr
+        assert ssh_sign_fp in run_cmd([qpk, "trust", "list"], env=t14_env).stdout
         r_tr_rm = run_cmd([qpk, "trust", "remove", "demo"], env=t14_env)
         assert "removed 1 key(s)" in r_tr_rm.stdout, r_tr_rm.stdout
         assert run_cmd([qpk, "trust", "list"], env=t14_env).stdout.strip() == ""
@@ -2301,6 +2360,58 @@ def main():
         )
         assert "published pkg-attr-safe-v0.1.0" in r_ok_attr.stdout, r_ok_attr.stdout
         print("PASS T16 (#1808): auto-built source archive rejects .gitattributes export-ignore/export-subst before tag/release and accepts non-mutating .gitattributes")
+
+        # ── T17 (#1865): Concurrent `qpk trust` writers & undecodable-key consistent refusal ──
+        t17_home = os.path.join(work, "t17-trust-home")
+        os.makedirs(t17_home, exist_ok=True)
+        t17_env = base_env.copy()
+        t17_env["HOME"] = t17_home
+        t17_env.pop("XDG_CONFIG_HOME", None)
+        run_cmd([qpk, "trust", "add", "evict-me", ssh_sign_pub], env=t17_env)
+        procs = [
+            subprocess.Popen(
+                [qpk, "trust", "add", f"pub-{i}", ssh_sign_pub if i % 2 == 0 else ssh_other_pub],
+                env=t17_env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            for i in range(6)
+        ]
+        procs.append(
+            subprocess.Popen(
+                [qpk, "trust", "remove", "evict-me"],
+                env=t17_env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+        )
+        for p in procs:
+            out_s, err_s = p.communicate(timeout=300)
+            assert p.returncode == 0, f"concurrent qpk trust failed (rc={p.returncode}): {out_s}\n{err_s}"
+        listed_t17 = run_cmd([qpk, "trust", "list"], env=t17_env).stdout
+        for i in range(6):
+            assert f"pub-{i}\t" in listed_t17, f"lost concurrent entry pub-{i}:\n{listed_t17}"
+        assert "evict-me\t" not in listed_t17, f"removed entry evict-me reappeared:\n{listed_t17}"
+
+        # Corrupt one line with valid base64 that is not a decodable SSH key:
+        # EVERY reader (`trust list`, `trust remove`, `trust remove --fingerprint`) must refuse with line number.
+        as_t17 = os.path.join(t17_home, ".config/qpk/allowed_signers")
+        with open(as_t17, "a", encoding="utf-8") as af:
+            af.write("corrupt ssh-ed25519 AAAAAAAAAAAAAAAAAAAAAAAA\n")
+        for cmd_args in [
+            [qpk, "trust", "list"],
+            [qpk, "trust", "remove", "pub-0"],
+            [qpk, "trust", "remove", "pub-0", "--fingerprint", ssh_sign_fp],
+        ]:
+            r_cor = run_cmd(cmd_args, env=t17_env, check=False)
+            assert r_cor.returncode != 0, f"expected undecodable key refusal for {cmd_args}"
+            assert "line 7" in r_cor.stderr and "undecodable SSH public key" in r_cor.stderr, r_cor.stderr
+
+        print("PASS T17 (#1865): concurrent qpk trust writers, undecodable key refusal")
 
         # ── T18 (#1784 PR B): `source_only: true` skipped on ready-built install, walked on --from-source ──
         pdir_so_rt = os.path.join(repo_dir, "packages/pkg-so-rt")

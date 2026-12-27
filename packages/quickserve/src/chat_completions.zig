@@ -31,6 +31,7 @@ pub const ChatRequest = struct {
     stream: bool = false,
     include_usage: bool = false,
     max_tokens: ?u32 = null,
+    max_tokens_field: openai.MaxTokensField = .max_tokens,
     logprobs: bool = false,
     top_logprobs: u8 = 0,
     sampling: openai.SamplingParams = .{},
@@ -154,15 +155,15 @@ pub fn parseChatRequest(
     }
 
     if (root.get("chat_template_kwargs")) |kv| {
-        switch (kv) {
-            .null, .object => {},
-            else => return .{ .err = .{
+        tokenizer.validateTemplateKwargs(kv) catch {
+            const detail = try tokenizer.lastQuicktokErrorAlloc(arena);
+            return .{ .err = .{
                 .status = .bad_request,
-                .message = "'chat_template_kwargs' must be an object",
+                .message = detail orelse "invalid 'chat_template_kwargs'",
                 .err_type = "invalid_request_error",
                 .param = "chat_template_kwargs",
-            } },
-        }
+            } };
+        };
     }
 
     // response_format (fail closed in v1 unless {"type":"text"})
@@ -203,6 +204,7 @@ pub fn parseChatRequest(
     switch (openai.parsePositiveMaxTokens(root, "max_completion_tokens")) {
         .ok => |mct| if (mct) |v| {
             out.max_tokens = v;
+            out.max_tokens_field = .max_completion_tokens;
         },
         .err => |e| return .{ .err = e },
     }
@@ -266,7 +268,9 @@ fn writeChatLogprobsContent(
         const token_str = try tokenizer.formatLogprobTokenAlloc(arena, piece);
         try w.writeAll("{\"token\":");
         try std.json.Stringify.encodeJsonString(token_str, .{}, w);
-        try w.print(",\"logprob\":{d},\"bytes\":[", .{s.logprob});
+        try w.writeAll(",\"logprob\":");
+        try openai.writeLogprob(w, s.logprob);
+        try w.writeAll(",\"bytes\":[");
         for (piece, 0..) |b, bi| {
             if (bi > 0) try w.writeByte(',');
             try w.print("{d}", .{b});
@@ -279,7 +283,9 @@ fn writeChatLogprobsContent(
             const tp_str = try tokenizer.formatLogprobTokenAlloc(arena, tp);
             try w.writeAll("{\"token\":");
             try std.json.Stringify.encodeJsonString(tp_str, .{}, w);
-            try w.print(",\"logprob\":{d},\"bytes\":[", .{s.top[j].logprob});
+            try w.writeAll(",\"logprob\":");
+            try openai.writeLogprob(w, s.top[j].logprob);
+            try w.writeAll(",\"bytes\":[");
             for (tp, 0..) |b, bi| {
                 if (bi > 0) try w.writeByte(',');
                 try w.print("{d}", .{b});
@@ -432,12 +438,15 @@ const ChatSseEmitter = struct {
     }
 };
 
-fn forcedToolSatisfied(forced: tokenizer.ForcedTool, calls_opt: ?[]const tokenizer.ParsedToolCall) bool {
-    const calls = calls_opt orelse return false;
-    if (calls.len == 0) return false;
+/// The reply ended normally without the call that `tool_choice` requires. A reply that was cut or
+/// cancelled is no such failure: it keeps its own finish reason.
+fn forcedToolMissing(forced: tokenizer.ForcedTool, finish_reason: []const u8, calls_opt: ?[]const tokenizer.ParsedToolCall) bool {
+    if (!std.mem.eql(u8, finish_reason, "stop")) return false;
+    const calls = calls_opt orelse return true;
+    if (calls.len == 0) return true;
     return switch (forced) {
-        .any => true,
-        .name => |want| std.mem.eql(u8, calls[0].name, want),
+        .any => false,
+        .name => |want| !std.mem.eql(u8, calls[0].name, want),
     };
 }
 
@@ -765,7 +774,7 @@ pub fn prepareChatWithClock(
         } };
     };
 
-    const max_tokens = switch (openai.resolveMaxTokens(host.info.context_window, prompt_len_u32, chat_req.max_tokens, "messages")) {
+    const max_tokens = switch (openai.resolveMaxTokens(host.info.context_window, prompt_len_u32, chat_req.max_tokens, chat_req.max_tokens_field, "messages")) {
         .ok => |mt| mt,
         .err => |e| return .{ .err = e },
     };
@@ -1040,16 +1049,6 @@ pub fn handleChatCompletions(
             } });
             return;
         }
-        if (std.mem.eql(u8, drained.summary.finish_reason, "cancelled")) {
-            stream.finish(.{ .completed = .{
-                .finish_reason = drained.summary.finish_reason,
-                .diag_kind = drained.diag_kind,
-                .terminal = drained.terminal,
-                .prompt_tokens = drained.summary.prompt_tokens,
-                .completion_tokens = drained.summary.completion_tokens,
-            } });
-            return;
-        }
 
         const parsed_opt: ?tokenizer.ParsedToolResult = if (tool_emitter.pending.items.len > 0 and
             tokenizer.shouldParseToolCalls(drained.summary.finish_details))
@@ -1071,7 +1070,7 @@ pub fn handleChatCompletions(
         const calls_opt: ?[]tokenizer.ParsedToolCall = if (parsed_opt) |pr| pr.calls else null;
 
         if (chat_req.forced_tool) |ft| {
-            if (!std.mem.eql(u8, drained.summary.finish_reason, "length") and !forcedToolSatisfied(ft, calls_opt)) {
+            if (forcedToolMissing(ft, drained.summary.finish_reason, calls_opt)) {
                 stream.finish(.{ .failed = .{
                     .diag_kind = .failed,
                     .terminal = drained.terminal,
@@ -1160,8 +1159,7 @@ pub fn handleChatCompletions(
     const parsed_tool_calls: ?[]tokenizer.ParsedToolCall = if (parsed_tool_result) |pr| pr.calls else null;
 
     if (chat_req.forced_tool) |ft| {
-        const is_normal_stop = std.mem.eql(u8, collected.finish_reason, "stop");
-        if (is_normal_stop and !forcedToolSatisfied(ft, parsed_tool_calls)) {
+        if (forcedToolMissing(ft, collected.finish_reason, parsed_tool_calls)) {
             openai.respondError(req, arena, .{
                 .status = .internal_server_error,
                 .message = "model did not produce the required tool call for 'tool_choice'",

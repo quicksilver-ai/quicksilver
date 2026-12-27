@@ -83,7 +83,7 @@ qquant convert (GGUF gguf_q4_k): 1 quantized, 0 copied, 262144 -> 36864 bytes, a
 | `qquant convert <in> <out>` | Converts a Safetensors file. See the options below. |
 | `qquant eval-kld [--method yaqa\|llamacpp] --ctx <N> --ids <ids.u32> [--text <file>] <ref.dump> <arm.dump>` | Scores two `MSLGT001` prompt-logits dumps against window token IDs (`yaqa` default, or `llamacpp` uint16 16-nat floor) and prints the standard KLD/PPL statistics block to stdout. |
 
-Options of `convert`:
+Options of `convert`. Use `--format` or `--plan`, not both:
 
 | Output | `--format` | `--plan` | Without an option |
 | --- | --- | --- | --- |

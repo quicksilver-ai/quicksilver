@@ -628,6 +628,14 @@ pub const SelectedReleaseArchive = struct {
     binaries: []BinaryEntry = &.{},
     selection_note: []u8 = &.{},
 
+    /// Single owner of the locked `archive_sha256` rule for install replay and `--frozen`.
+    /// The lock pins the source archive, or (pre-D3) the ready-built asset that it names.
+    pub fn matchesLockedArchive(self: *const SelectedReleaseArchive, locked_name: ?[]const u8, locked_sha256: []const u8) bool {
+        if (std.ascii.eqlIgnoreCase(&self.source_sha256, locked_sha256)) return true;
+        const name = locked_name orelse return false;
+        return std.mem.eql(u8, name, self.asset_name) and std.ascii.eqlIgnoreCase(&self.sha256, locked_sha256);
+    }
+
     pub fn deinit(self: *SelectedReleaseArchive, a: Allocator) void {
         a.free(self.package_name);
         a.free(self.tag);
@@ -992,10 +1000,6 @@ fn runGithubApiAlloc(
     return res;
 }
 
-fn isOfficialRepoSlug(slug: []const u8) bool {
-    return std.ascii.startsWithIgnoreCase(slug, "quicksilver-ai/");
-}
-
 fn slugOwner(slug: []const u8) ?[]const u8 {
     const slash = std.mem.indexOfScalar(u8, slug, '/') orelse return null;
     if (slash == 0) return null;
@@ -1051,7 +1055,7 @@ pub fn verifyReleaseSignature(
     rel_pub_bytes_opt: ?[]const u8,
     tool_env: tools.EnvLookup,
 ) Error!SignatureVerdict {
-    const is_official = isOfficialRepoSlug(repo_slug);
+    const is_official = trust.isOfficialRepoSlug(repo_slug);
     const official_pin: []const u8 = if (comptime builtin.is_test)
         (host.unit_test_official_pin orelse OFFICIAL_RELEASE_KEY_SHA256)
     else
@@ -1071,7 +1075,7 @@ pub fn verifyReleaseSignature(
         }
         if (host.release_key_path != null) {
             std.debug.print(
-                "qpk: QPK_RELEASE_KEY is disabled in release builds; official quicksilver-ai/* releases use the compiled-in fingerprint and third-party publishers use ~/.config/qpk/allowed_signers (`qpk trust add`)\n",
+                "qpk: QPK_RELEASE_KEY is disabled in release builds; official quicksilver-ai/* releases use the compiled-in fingerprint and third-party publishers use ${{XDG_CONFIG_HOME:-~/.config}}/qpk/allowed_signers (`qpk trust add`)\n",
                 .{},
             );
             return error.InvalidReleaseSignature;
@@ -2295,12 +2299,12 @@ pub fn resolveVerifiedArchiveDirect(
     defer if (pem_bytes) |b| a.free(b);
     var pub_bytes: ?[]u8 = null;
     defer if (pub_bytes) |b| a.free(b);
-    if (isOfficialRepoSlug(slug) or (comptime ALLOW_TEST_RELEASE_KEY)) {
+    if (trust.isOfficialRepoSlug(slug) or (comptime ALLOW_TEST_RELEASE_KEY)) {
         const pem_url = try std.fmt.allocPrint(a, "{s}/{s}/release.pem", .{ dl_base, tag });
         defer a.free(pem_url);
         pem_bytes = try fetchOptionalReleaseFileAlloc(a, io, "GitHub release.pem fetch", pem_url, tool_env);
     }
-    if (!isOfficialRepoSlug(slug)) {
+    if (!trust.isOfficialRepoSlug(slug)) {
         const pub_url = try std.fmt.allocPrint(a, "{s}/{s}/release.pub", .{ dl_base, tag });
         defer a.free(pub_url);
         pub_bytes = try fetchOptionalReleaseFileAlloc(a, io, "GitHub release.pub fetch", pub_url, tool_env);
@@ -2443,11 +2447,7 @@ pub fn verifyFrozenEntryReleasePin(
             return error.ArchiveDigestMismatch;
         };
         defer sel.deinit(a);
-        const matches_source = std.ascii.eqlIgnoreCase(&sel.source_sha256, expected_arch_sha);
-        const matches_legacy_named = entry.archive_name != null and
-            std.mem.eql(u8, entry.archive_name.?, sel.asset_name) and
-            std.ascii.eqlIgnoreCase(&sel.sha256, expected_arch_sha);
-        if (!matches_source and !matches_legacy_named) {
+        if (!sel.matchesLockedArchive(entry.archive_name, expected_arch_sha)) {
             std.debug.print(
                 "qpk: frozen pin failed for '{s}': release '{s}' archive digest changed (locked={s}, remote_source={s})\n",
                 .{ entry.name, tag, expected_arch_sha, sel.source_sha256 },
