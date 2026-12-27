@@ -1372,8 +1372,8 @@ pub const rows = [_]Row{
             .{
                 .site = .{ .path = "packages/quickpack/src/scanner.zig", .decl = "scanFileInDir" },
                 .name = "catch",
-                .count = 2,
-                .reason = "records HIGH finding on unreadable file/chunk and continues scanning before non-zero exit",
+                .count = 1,
+                .reason = "records HIGH finding on unreadable file and continues scanning before non-zero exit",
                 .remover = "none: scanner aggregate findings loop (#692)",
             },
             .{

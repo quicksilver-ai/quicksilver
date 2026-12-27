@@ -2030,22 +2030,30 @@ pub fn validateSubdirContained(
 }
 
 /// Runs the paranoid static supply-chain security scanner in package mode (skips nothing)
-/// over `target_path` and fails closed on any HIGH finding.
-pub fn runParanoidScan(allocator: Allocator, target_path: []const u8, dep_name: []const u8) FetchError!void {
-    return scanPackage(allocator, target_path, dep_name, null, null);
+/// over `target_path` and fails closed on any HIGH finding. Findings that do not refuse the package
+/// go to `warnings`; null leaves them to a later scan of the same tree.
+pub fn runParanoidScan(
+    allocator: Allocator,
+    target_path: []const u8,
+    dep_name: []const u8,
+    warnings: ?*scanner.WarningPrinter,
+) FetchError!void {
+    return scanPackage(allocator, target_path, dep_name, null, null, warnings);
 }
 
 /// Runs the paranoid security scanner for `qpk publish` on the root package tree, applying
 /// content-pinned root-only `security.waive:` entries to text-heuristic findings only.
-/// Structural, symlink, special-file, unexpected-binary, bidi, NUL, unsafe/spoofed-weight,
-/// and unreadable/oversized findings are never waived.
+/// Structural, symlink, special-file, unexpected-binary, bidi, unsafe/spoofed-weight,
+/// and unreadable findings are never waived.
 pub fn runParanoidScanWithWaivers(
     allocator: Allocator,
     target_path: []const u8,
     pkg_name: []const u8,
     security_policy: ?*const scanner.SecurityPolicy,
 ) FetchError!void {
-    return scanPackage(allocator, target_path, pkg_name, null, security_policy);
+    var warnings: scanner.WarningPrinter = .{ .allocator = allocator };
+    defer warnings.deinit();
+    return scanPackage(allocator, target_path, pkg_name, null, security_policy, &warnings);
 }
 
 // At most the single declared entrypoint shared library produced by an approved build
@@ -2154,12 +2162,14 @@ fn scanPackage(
     dep_name: []const u8,
     built_library: ?[]const u8,
     security_policy: ?*const scanner.SecurityPolicy,
+    warnings: ?*scanner.WarningPrinter,
 ) FetchError!void {
     var rep = scanner.scanPath(allocator, target_path, .package) catch |err| switch (err) {
         error.OutOfMemory => return FetchError.OutOfMemory,
         else => return FetchError.SecurityScanFailed,
     };
     defer rep.deinit();
+    if (warnings) |w| _ = try w.print(&rep, dep_name);
 
     var waived_flags = try allocator.alloc(bool, rep.findings.items.len);
     defer allocator.free(waived_flags);
@@ -2353,7 +2363,7 @@ pub fn extractSubdirClean(
 
     // Invariant I1 point (a): strip any git metadata at any depth BEFORE scan and hash.
     try admitTree(allocator, install_rel);
-    try runParanoidScan(allocator, install_rel, dep_name);
+    try runParanoidScan(allocator, install_rel, dep_name, null);
 
     // Always preserve monorepo root `LICENSE` & `NOTICE` attribution files when not shipped in subdir.
     license.preserveMonorepoAttribution(allocator, io, staging_root, install_rel) catch return FetchError.IoFailed;
@@ -2978,7 +2988,7 @@ fn extractArchiveRootInStagingWithLimitsAndEnv(
     });
     try admitTree(allocator, install_rel);
     if (!skip_paranoid_scan) {
-        try runParanoidScan(allocator, install_rel, dep_name);
+        try runParanoidScan(allocator, install_rel, dep_name, null);
     }
     return try sha256Path(allocator, install_rel);
 }
@@ -5053,8 +5063,10 @@ pub fn installDepWithOptions(
     const real_install = try realpathAlloc(allocator, install_rel);
     defer allocator.free(real_install);
     try checkNoEscapingSymlinksRec(allocator, install_rel, real_install, 0);
+    var scan_warnings: scanner.WarningPrinter = .{ .allocator = allocator };
+    defer scan_warnings.deinit();
     if (!cloned_from_src_store and !skip_build_prebuilt) {
-        try runParanoidScan(allocator, install_rel, dep.name);
+        try runParanoidScan(allocator, install_rel, dep.name, &scan_warnings);
     }
 
     // Verify SHA-256 BEFORE executing any `build_cmd` or wiring `.dylib`/`.so` plugins!
@@ -5128,7 +5140,7 @@ pub fn installDepWithOptions(
                 try applied_patches.append(allocator, .{ .path = p_path_dup, .sha256 = p_sha_dup });
             }
             // Re-run paranoid scan on the patched dependency directory!
-            try runParanoidScan(allocator, install_rel, dep.name);
+            try runParanoidScan(allocator, install_rel, dep.name, &scan_warnings);
         }
     }
 
@@ -5194,7 +5206,8 @@ pub fn installDepWithOptions(
                 else => FetchError.IoFailed,
             };
             defer shim_res.deinit(allocator);
-            try runParanoidScan(allocator, shim_src, dep.name);
+            // The copy of the shim in the package is scanned below, which prints its warnings.
+            try runParanoidScan(allocator, shim_src, dep.name, null);
 
             const shim_base = if (std.mem.lastIndexOfScalar(u8, shim_src, '/')) |i| shim_src[i + 1 ..] else shim_src;
             if (!manifest.isSafeName(shim_base)) return FetchError.InvalidAdapter;
@@ -5275,7 +5288,7 @@ pub fn installDepWithOptions(
     if (wrote_adapter_files) {
         // The scan after the fetch covers the untouched download; this one covers what qpk wrote since.
         try checkNoEscapingSymlinksRec(allocator, install_rel, real_install, 0);
-        try runParanoidScan(allocator, install_rel, dep.name);
+        try runParanoidScan(allocator, install_rel, dep.name, &scan_warnings);
     }
 
     const effective_build = manifest.resolveBuildCommand(.{
@@ -5595,7 +5608,7 @@ pub fn installDepWithOptions(
                 built_library = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ install_rel, rel });
             }
         }
-        try scanPackage(allocator, install_rel, dep.name, built_library, null);
+        try scanPackage(allocator, install_rel, dep.name, built_library, null, &scan_warnings);
     }
     if (dep.kind == .backend) {
         try validateBackendLibraries(allocator, install_rel, dep, effective_pkg_manifest, active_endpoint, options.target_triple.os);

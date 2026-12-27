@@ -272,7 +272,6 @@ pub const quickpack = [_]root.Site{
     .{ .path = "packages/quickpack/src/runner.zig", .decl = "runScript" },
     .{ .path = "packages/quickpack/src/runner.zig", .decl = "runScriptWithDeclaration" },
     .{ .path = "packages/quickpack/src/runner.zig", .decl = "runScriptWithOverrides" },
-    .{ .path = "packages/quickpack/src/scanner.zig", .decl = "ScanReport.addFinding" },
     .{ .path = "packages/quickpack/src/scanner.zig", .decl = "openRootDirNoFollow" },
     .{ .path = "packages/quickpack/src/scanner.zig", .decl = "scanBytes" },
     .{ .path = "packages/quickpack/src/scanner.zig", .decl = "scanDirFdRec" },
