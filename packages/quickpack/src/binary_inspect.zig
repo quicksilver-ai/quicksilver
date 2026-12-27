@@ -17,7 +17,7 @@ const qsgate = @import("qsgate");
 
 const Allocator = std.mem.Allocator;
 
-// fsopen's `macho.zig` owns the Mach-O and Fat header reader.
+// fsopen's `qs_macho.zig` owns the Mach-O and Fat header reader.
 const macho = fsopen.macho;
 pub const MH_MAGIC_64 = macho.MH_MAGIC_64;
 pub const MH_CIGAM_64 = macho.MH_CIGAM_64;
