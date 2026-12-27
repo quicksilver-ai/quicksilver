@@ -7163,6 +7163,27 @@ test "http (#1822): server keeps accepting connections after transient EMFILE on
     try std.testing.expectEqual(@as(u16, 200), after.status);
 }
 
+test "openai: out of memory while parsing the request JSON is a server error, malformed JSON is not" {
+    var arena_impl = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_impl.deinit();
+    const arena = arena_impl.allocator();
+
+    var fail_index: usize = 0;
+    while (true) : (fail_index += 1) {
+        var failing = std.testing.FailingAllocator.init(arena, .{ .fail_index = fail_index });
+        const res = qs.openai.parseJsonObject(failing.allocator(), "{\"model\":\"m\",\"prompt\":\"a\\nb\",\"stop\":[\"x\",\"y\"]}");
+        if (!failing.has_induced_failure) {
+            try std.testing.expect(res == .ok);
+            break;
+        }
+        try std.testing.expectEqual(std.http.Status.internal_server_error, res.err.status);
+        try std.testing.expectEqualStrings("server_error", res.err.err_type);
+    }
+    try std.testing.expect(fail_index > 0);
+
+    try std.testing.expectEqual(std.http.Status.bad_request, qs.openai.parseJsonObject(arena, "{\"model\":").err.status);
+}
+
 test "http (#1822): classifyAcceptErrno keeps listener alive on transient resource errors" {
     try std.testing.expectEqual(qs.HttpServer.AcceptAction.retry_immediate, qs.HttpServer.classifyAcceptErrno(.INTR));
     try std.testing.expectEqual(qs.HttpServer.AcceptAction.ignore_connection, qs.HttpServer.classifyAcceptErrno(.AGAIN));

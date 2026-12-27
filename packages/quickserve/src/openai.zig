@@ -208,6 +208,11 @@ pub fn parseJsonObject(arena: Allocator, body: []const u8) ParseRootResult {
             .message = "JSON request body exceeds maximum nesting depth (128)",
             .err_type = "invalid_request_error",
         } },
+        error.OutOfMemory => return .{ .err = .{
+            .status = .internal_server_error,
+            .message = "out of memory parsing request",
+            .err_type = "server_error",
+        } },
         else => return .{ .err = .{
             .status = .bad_request,
             .message = "malformed JSON request body",
