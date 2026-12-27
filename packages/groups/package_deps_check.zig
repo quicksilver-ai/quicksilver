@@ -65,7 +65,6 @@ pub const OutsideRead = struct {
 /// neighbour and use it with `b.dependency`; do not add it here. A stale row fails.
 pub const OUTSIDE_READS = [_]OutsideRead{
     .{ .build_rel = "packages/quickpack/build.zig", .path = "../../scripts/qpk-paths.tsv" },
-    .{ .build_rel = "packages/quickserve/build.zig", .path = "../../.quickpack/quicktok/.quickpack/libs/mlx_serve_text" },
     .{ .build_rel = "packages/quickserve/build.zig", .path = "../../recipes" },
     .{ .build_rel = "packages/quickserve/build.zig", .path = "../quickengine/src/root.zig" },
     .{ .build_rel = "packages/quickserve/build.zig", .path = "../quickformats/src/root.zig" },

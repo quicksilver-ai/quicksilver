@@ -5477,6 +5477,24 @@ pub fn installDepWithOptions(
     const ran_build = effective_build != null and effective_run_dep_build;
     var computed_build_key: ?[64]u8 = null;
     var built_hit_digest: ?[64]u8 = null;
+    if (effective_build == null and !skip_build_prebuilt) {
+        const slot_name = options.build_name orelse options.store_name orelse dep.name;
+        const asked = if (options.request) |request|
+            std.mem.eql(u8, request.name, slot_name)
+        else
+            options.run_builds and options.explicit_allow_builds;
+        // An install never runs `scripts.build` of a dependency. The user asked for builds, so say it.
+        const own_build = if (effective_pkg_manifest) |pm| (if (pm.build_script) |*bs| bs.resolveForOs(options.target_triple.os) else null) else null;
+        if (asked) if (own_build) |bcmd| {
+            var cmd_aw: std.Io.Writer.Allocating = .init(allocator);
+            defer cmd_aw.deinit();
+            bcmd.writeDisplay(&cmd_aw.writer) catch return FetchError.OutOfMemory;
+            std.debug.print(
+                "qpk: note: '{s}' has no build that an install can run, so nothing was built; to build it, run `{s}` in its installed folder\n",
+                .{ slot_name, cmd_aw.written() },
+            );
+        };
+    }
     if (effective_build) |bcmd| {
         const slot_name = options.build_name orelse options.store_name orelse dep.name;
         if (!effective_run_dep_build and !skip_build_prebuilt and options.report_skipped_builds and options.request == null) {

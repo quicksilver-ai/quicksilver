@@ -465,6 +465,61 @@ class Inputs(unittest.TestCase):
         for name in ("quickserve", "quicktok", "quickformats"):
             self.assertTrue((self.project / ".quickpack/libs" / name / "quickpack.yaml").is_file(), name)
 
+    def test_quickserve_installs_from_one_commit_without_tags(self):
+        """#1784: a source install at a commit needs no package tag and keeps the folders that the build names."""
+        source = Path(__file__).resolve().parent.parent
+        repo = self.project.parent / "monorepo-no-tags"
+        repo.mkdir()
+        archive = subprocess.run(["git", "archive", "HEAD", "LICENSE", "THIRD-PARTY-MLX.txt", "recipes", "packages", "scripts/qpk-paths.tsv"], cwd=source, check=True,
+                                 capture_output=True).stdout
+        subprocess.run(["tar", "-xf", "-", "-C", repo], input=archive, check=True)
+        for manifest in repo.glob("packages/**/quickpack.yaml"):
+            # The external tokenizer sources need the network; every dependency inside the repository stays.
+            manifest.write_text(manifest.read_text().split("  mlx_serve_text:\n")[0])
+        git = ["git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false"]
+        for args in (["init", "-q"], ["add", "-A", "-f"], ["commit", "-qm", "packages"]):
+            subprocess.run([*git, *args], cwd=repo, check=True)
+        commit = subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo, check=True, capture_output=True, text=True).stdout.strip()
+
+        env = {**os.environ, "QPK_GITHUB_API_URL": "off", "GIT_ALLOW_PROTOCOL": "file", "GIT_CONFIG_COUNT": "1",
+               "GIT_CONFIG_KEY_0": f"url.file://{repo}.insteadOf",
+               "GIT_CONFIG_VALUE_0": "https://github.com/quicksilver-ai/quicksilver.git"}
+        for args in (["add", f"github:quicksilver-ai/quicksilver//packages/quickserve@{commit}"], ["install", "--frozen"], ["verify"]):
+            r = subprocess.run([qpk, *args], cwd=self.project, env=env, capture_output=True, text=True, timeout=HANG_LIMIT_S)
+            said = "\n".join(line for line in r.stderr.splitlines() if line.startswith(("qpk", "error:")))
+            self.assertEqual(r.returncode, 0, f"qpk {args[0]}:\n{said[-1500:]}")
+
+        packages = self.project / ".quickpack/libs/quickserve/packages"
+        seen, todo = set(), ["quickserve"]
+        while todo:
+            name = todo.pop()
+            if name in seen:
+                continue
+            seen.add(name)
+            self.assertTrue((packages / name).is_dir(), f"packages/{name} is not in the installed package")
+            for build_file in ("build.zig", "build.zig.zon"):
+                path = packages / name / build_file
+                if path.is_file():
+                    todo += re.findall(r'"\.\./([a-z0-9_]+)', path.read_text())
+        self.assertGreater(len(seen), 10)
+        # Only the files of the module that quickserve uses, so not the scanner with its attack samples.
+        self.assertTrue((packages / "quickpack/src/lookup.zig").is_file())
+        self.assertFalse((packages / "quickpack/src/scanner.zig").exists())
+        self.assertTrue((packages.parent / "recipes").is_dir(), "quickserve embeds ../../recipes")
+
+        # An install cannot run its build, and says how to build it by hand.
+        note = "'quickserve' has no build that an install can run"
+        for args, code in ((["install", "--allow-builds"], 0), (["approve", "quickserve"], 1)):
+            r = subprocess.run([qpk, *args], cwd=self.project, env=env, capture_output=True, text=True, timeout=HANG_LIMIT_S)
+            self.assertEqual(r.returncode, code, r.stderr[-1500:])
+            said = [line for line in r.stderr.splitlines() if note in line]
+            self.assertEqual(len(said), 1, r.stderr[-1500:])
+            self.assertIn("zig build -Doptimize=ReleaseFast", said[0])
+        # The build looks for the tokenizer where qpk installs it, not in a checkout. This test left it out.
+        r = subprocess.run(["zig", "build"], cwd=packages / "quickserve", env=os.environ, capture_output=True, text=True, timeout=HANG_LIMIT_S)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("mlx_serve_text is not installed; run `qpk install`", r.stderr)
+
     def test_github_api_curl_failure_prints_diagnostic(self):
         """Non-zero curl exit from .github_api prints context, URL, exit code, and stderr (never bare CommandFailed)."""
         repo_dir = self.project.parent / "diag-monorepo"

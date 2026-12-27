@@ -163,22 +163,24 @@ test "package_arg (#1891): the commands leave short names and shorthand specs to
 test "package_arg (#1784): every way to name a first-party package takes its neighbours too" {
     const a = std.testing.allocator;
     const repo = "github:quicksilver-ai/quicksilver";
-    const Case = struct { arg: []const u8, subdir: ?[]const u8 = null, closure: bool };
+    const Case = struct { arg: []const u8, subdir: ?[]const u8 = null, want: []const []const u8 = &.{} };
     for ([_]Case{
-        .{ .arg = "quickdevice", .closure = true },
-        .{ .arg = repo ++ "//packages/quickdevice@main", .closure = true },
-        .{ .arg = repo ++ "@main", .subdir = "packages/quickdevice", .closure = true },
-        .{ .arg = "quickdevice", .subdir = "packages/fsopen", .closure = false },
-        .{ .arg = repo ++ "//packages/fsopen@main", .closure = false },
-        .{ .arg = "github:someone/quicksilver//packages/quickdevice@main", .closure = false },
-        .{ .arg = "path:../quicksilver//packages/quickdevice", .closure = false },
+        .{ .arg = "quickdevice", .want = &manifest.quickdevice_files },
+        .{ .arg = repo ++ "//packages/quickdevice@main", .want = &manifest.quickdevice_files },
+        .{ .arg = repo ++ "@main", .subdir = "packages/quickdevice", .want = &manifest.quickdevice_files },
+        .{ .arg = "qsrv", .want = &manifest.qsrv_files },
+        .{ .arg = "quickserve", .want = &manifest.qsrv_files },
+        .{ .arg = repo ++ "//packages/quickserve@main", .want = &manifest.qsrv_files },
+        .{ .arg = "quickdevice", .subdir = "packages/fsopen" },
+        .{ .arg = repo ++ "//packages/fsopen@main" },
+        .{ .arg = "github:someone/quicksilver//packages/quickdevice@main" },
+        .{ .arg = "path:../quicksilver//packages/quickdevice" },
     }) |case| {
         errdefer std.debug.print("case: {s} subdir={s}\n", .{ case.arg, case.subdir orelse "-" });
         var dep = try parseSpec(a, resolve(null, case.arg).spec, null, null, case.subdir);
         defer dep.deinit(a);
-        const want: []const []const u8 = if (case.closure) &manifest.quickdevice_files else &.{};
-        try std.testing.expectEqual(want.len, dep.files.items.len);
-        for (want, dep.files.items) |w, got| try std.testing.expectEqualStrings(w, got);
+        try std.testing.expectEqual(case.want.len, dep.files.items.len);
+        for (case.want, dep.files.items) |w, got| try std.testing.expectEqualStrings(w, got);
     }
     try std.testing.expectError(error.InvalidSubdir, parseSpec(a, resolve(null, "quickdevice").spec, null, null, "../x"));
 }

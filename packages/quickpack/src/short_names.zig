@@ -39,6 +39,8 @@ pub const TABLE = [_]Entry{
         .kind = .lib,
         .requires_zig = true,
         .description = "OpenAI-compatible HTTP model server CLI (`qsrv`)",
+        .closure_files = &manifest.qsrv_files,
+        .closure_section = "qsrv_files",
     },
     .{
         .short_name = "quickserve",
@@ -47,6 +49,8 @@ pub const TABLE = [_]Entry{
         .kind = .lib,
         .requires_zig = true,
         .description = "OpenAI-compatible HTTP model server CLI (`qsrv`)",
+        .closure_files = &manifest.qsrv_files,
+        .closure_section = "qsrv_files",
     },
     .{
         .short_name = "quickdevice",
