@@ -468,6 +468,8 @@ pub const Args = struct {
     out_status: ?*Status = null,
     /// Curl URL (`hf_api`, `hf_download`, `url_download`).
     url: ?[]const u8 = null,
+    /// Put the response headers before the body in stdout (`hf_api`).
+    include_headers: bool = false,
     /// Output file path (`hf_download`, `url_download`).
     out_path: ?[]const u8 = null,
     /// Optional file size from HF tree JSON (`hf_download` `--max-filesize`).
@@ -1865,6 +1867,10 @@ pub fn run(allocator: Allocator, io: std.Io, purpose: Purpose, args: Args) Error
             switch (proto) {
                 .https => try argv.appendSlice(allocator, &.{ "--proto", "=https", "--proto-redir", "=https" }),
                 .loopback_http => try argv.appendSlice(allocator, &.{ "--proto", "=http", "--proto-redir", "=http", "--noproxy", "127.0.0.1" }),
+            }
+            if (purpose == .hf_api and args.include_headers) {
+                // Without the second flag, the answer of an HTTPS proxy comes first and looks like the response.
+                try argv.appendSlice(allocator, &.{ "-i", "--suppress-connect-headers" });
             }
             if (purpose == .hf_download) {
                 if (args.resume_partial) {

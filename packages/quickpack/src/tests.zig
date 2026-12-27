@@ -15263,6 +15263,132 @@ test "#1523 item 7: pinned foo.part + foo coexist without collision and case-ali
     try std.testing.expectEqualStrings(part_bytes, got_part);
 }
 
+/// A stand-in for the Hugging Face API that returns its file list in pages of two entries.
+const HfPages = struct {
+    root: []const u8,
+    base: []const u8,
+    srv: std.process.Child,
+
+    const REV = "3333333333333333333333333333333333333333";
+    const py =
+        \\import hashlib, http.server, json, os, sys
+        \\from urllib.parse import parse_qs, unquote, urlsplit
+        \\REV = "3333333333333333333333333333333333333333"
+        \\ODD = ["a#b.json", "a?b.json", "a b.json", "a%41.json", "a+b.json", "\u00fc.json"]
+        \\REPOS = {
+        \\    "paged": {n: n.encode() * 3 for n in ["a.json", "b.json", "c.json", "sub/d.json", "z.bin"]},
+        \\    "foreign": {"a.json": b"a", "b.json": b"b"},
+        \\    "endless": {"a.json": b"a"},
+        \\    # "a" and "aA.json" are what an unescaped name asks for.
+        \\    "odd": {**{n: b"right bytes of " + n.encode() for n in ODD}, "a": b"WRONG", "aA.json": b"WRONG"},
+        \\}
+        \\class H(http.server.BaseHTTPRequestHandler):
+        \\    def log_message(self, *args): pass
+        \\    def answer(self, code, body, link=None):
+        \\        self.send_response(code)
+        \\        if link: self.send_header("Link", f'<{link}>; rel="next"')
+        \\        self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
+        \\    def do_GET(self):
+        \\        u = urlsplit(self.path)
+        \\        me = f"http://127.0.0.1:{self.server.server_address[1]}"
+        \\        parts = u.path.split("/")
+        \\        if u.path.startswith("/api/models/org/"):
+        \\            repo = parts[4]
+        \\            start = int(parse_qs(u.query).get("cursor", ["0"])[0])
+        \\            names = sorted(REPOS[repo])
+        \\            size = len(names) if repo == "odd" else 2
+        \\            items = [{"type": "file", "path": n, "size": len(REPOS[repo][n])} for n in names[start:start + size]]
+        \\            link = None
+        \\            if start + size < len(names): link = f"{me}{u.path}?recursive=true&cursor={start + size}"
+        \\            if repo == "foreign": link = f"http://127.0.0.1:1{u.path}?cursor=2"
+        \\            if repo == "endless": link = f"{me}{u.path}?recursive=true&cursor=0"
+        \\            return self.answer(200, json.dumps(items).encode(), link)
+        \\        body = REPOS[parts[2]].get(unquote(u.path.split(f"/resolve/{REV}/", 1)[-1]))
+        \\        self.answer(404, b"") if body is None else self.answer(200, body)
+        \\s = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+        \\with open(sys.argv[1] + ".tmp", "w") as f:
+        \\    f.write(str(s.server_address[1]) + "\n")
+        \\os.replace(sys.argv[1] + ".tmp", sys.argv[1])
+        \\s.serve_forever()
+    ;
+
+    fn start(a: std.mem.Allocator, io: std.Io, root: []const u8) !HfPages {
+        const port_file = try std.fmt.allocPrint(a, "{s}/port.txt", .{root});
+        const script = try std.fmt.allocPrint(a, "{s}/hf_pages.py", .{root});
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = script, .data = py });
+        var srv = try std.process.spawn(io, .{
+            .argv = &.{ "python3", script, port_file },
+            .stdout = .ignore,
+            .stderr = .ignore,
+        });
+        errdefer srv.kill(io);
+        const port = try test_port.waitForPortFile(a, io, port_file);
+        return .{ .root = root, .base = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}", .{port}), .srv = srv };
+    }
+
+    /// Installs `org/<repo>` with the lines of `files` as its `files:` section. Returns the folder.
+    fn install(self: *const HfPages, a: std.mem.Allocator, io: std.Io, repo: []const u8, tag: []const u8, files: []const u8) ![]const u8 {
+        const yaml = try std.fmt.allocPrint(a,
+            \\package:
+            \\  name: hf-pages
+            \\  version: 0.1.0
+            \\weights:
+            \\  w:
+            \\    source: hf://org/{s}@{s}
+            \\    files:
+            \\{s}
+        , .{ repo, REV, files });
+        var m = try manifest.Manifest.parseFromYaml(a, yaml);
+        const store_root = try std.fmt.allocPrint(a, "{s}/store-{s}-{s}", .{ self.root, repo, tag });
+        _ = try fetcher.installDepWithOptions(a, io, &m.deps.items[0], "metal", .{
+            .target_triple = manifest.TargetTriple{ .backend = "metal", .os = "macos", .arch = "arm64" },
+            .store_root = store_root,
+            .hf_api_base = self.base,
+        });
+        return std.fmt.allocPrint(a, "{s}/weights/w", .{store_root});
+    }
+
+    fn expectFile(a: std.mem.Allocator, io: std.Io, dir: []const u8, name: []const u8, want: []const u8) !void {
+        const path = try std.fmt.allocPrint(a, "{s}/{s}", .{ dir, name });
+        const got = std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(1024)) catch |err| {
+            std.debug.print("{s}: {s}\n", .{ name, @errorName(err) });
+            return err;
+        };
+        errdefer std.debug.print("{s}\n", .{name});
+        try std.testing.expectEqualStrings(want, got);
+    }
+
+    fn pinLine(a: std.mem.Allocator, name: []const u8, body: []const u8) ![]const u8 {
+        var digest: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(body, &digest, .{});
+        return std.fmt.allocPrint(a, "      \"{s}\": {s}\n", .{ name, &std.fmt.bytesToHex(digest, .lower) });
+    }
+};
+
+test "hf file list: every page is read, and an incomplete list is refused" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var hf = try HfPages.start(a, io, try tmp.dir.realPathFileAlloc(io, ".", a));
+    defer hf.srv.kill(io);
+
+    const names = [_][]const u8{ "a.json", "b.json", "c.json", "sub/d.json" };
+    const listed = try hf.install(a, io, "paged", "list", "      - \"*.json\"\n      - \"sub/*.json\"\n");
+    for (names) |n| try HfPages.expectFile(a, io, listed, n, try std.mem.concat(a, u8, &.{ n, n, n }));
+
+    const last = "sub/d.jsonsub/d.jsonsub/d.json";
+    const pinned = try hf.install(a, io, "paged", "pin", try HfPages.pinLine(a, "sub/d.json", last));
+    try HfPages.expectFile(a, io, pinned, "sub/d.json", last);
+
+    // The next page is on another server, which must not get the request (it could hold a token).
+    try std.testing.expectError(fetcher.FetchError.InsecureUrl, hf.install(a, io, "foreign", "list", "      - \"*.json\"\n"));
+    // The list never ends.
+    try std.testing.expectError(fetcher.FetchError.CommandFailed, hf.install(a, io, "endless", "list", "      - \"*.json\"\n"));
+}
+
 test "#1523 item 8: exact HF max_filesize cap post-download rejects +1 byte overshoot and chunked overshoot" {
     const a = std.testing.allocator;
     const io = std.testing.io;
