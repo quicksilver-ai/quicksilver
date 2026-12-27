@@ -10526,6 +10526,7 @@ test {
     _ = @import("runner.zig");
     _ = @import("tree_walk.zig");
     _ = @import("publish_gate.zig");
+    _ = @import("security_policy.zig");
 }
 
 comptime {
