@@ -12,7 +12,7 @@ To calculate in BF16, see [nax_bf16](../nax_bf16/README.md).
 
 ## Install with qpk
 
-`qpk` cannot install this package yet: its `quickpack.yaml` asks for versions of other packages, and none are published ([#1784](https://github.com/quicksilver-ai/quicksilver/issues/1784)). Use a copy of the repository. The [kernel groups page](../README.md) shows how to run a kernel.
+`qpk` does not install this package on its own: it is an internal part of this repository. Use a copy of the repository. The [kernel groups page](../README.md) shows how to run a kernel.
 
 ## Example
 

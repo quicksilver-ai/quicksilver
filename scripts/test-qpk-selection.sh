@@ -2579,7 +2579,7 @@ for ln in lines:
     if not skip:
         out.append(ln)
 tampered = "".join(out)
-# Compute canonical manifest serialization matching Manifest.serializeOrder(true).
+# Compute canonical manifest serialization matching Manifest.serializeForFingerprint(true).
 # Read actual manifest to extract b's path.
 m_text = pathlib.Path(sys.argv[2]).read_text()
 b_path = re.search(r"path: (.+)", m_text).group(1).strip()

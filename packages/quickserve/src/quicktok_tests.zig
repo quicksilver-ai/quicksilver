@@ -1116,7 +1116,7 @@ test "quickserve+quicktok: #1163 reasoning_content split on special </think> tok
     }
 
     // 6. Stop sequence inside reasoning is ignored; stop sequence in content triggers `"stop"`
-    //    and cancels/drains the engine while preserving reasoning_content.
+    //    and preserves reasoning_content.
     {
         const stop_batch = [_]u32{ 5, 13, 6, 4, 11, 7, 13, 14 }; // plan, STOP, " first", </think>, \n\n, Paris, STOP, more
         const one = [_][]const u32{&stop_batch};
@@ -1133,9 +1133,7 @@ test "quickserve+quicktok: #1163 reasoning_content split on special </think> tok
         try std.testing.expectEqualStrings("stop", c0.get("finish_reason").?.string);
         try std.testing.expectEqualStrings("planSTOP first", c0.get("message").?.object.get("reasoning_content").?.string);
         try std.testing.expectEqualStrings("Paris", c0.get("message").?.object.get("content").?.string);
-        try std.testing.expect(st.cancelled.load(.acquire));
 
-        st.cancelled.store(false, .release);
         var r_st = try postJson(gpa, io, port, "/v1/chat/completions",
             \\{"model":"qwen4-test","messages":[{"role":"user","content":"Hi"}],"stop":["STOP"],"stream":true}
         );
@@ -1145,7 +1143,6 @@ test "quickserve+quicktok: #1163 reasoning_content split on special </think> tok
         try std.testing.expectEqualStrings("stop", sse.finish_reason);
         try std.testing.expectEqualStrings("planSTOP first", sse.reasoning);
         try std.testing.expectEqualStrings("Paris", sse.content);
-        try std.testing.expect(st.cancelled.load(.acquire));
     }
 
     // 7. Second thinking block in one answer stays in content (one-way AtomicThinkRouter parity);
@@ -2919,6 +2916,120 @@ test "quickserve+quicktok (#1796): streaming keeps the logprobs of tokens whose 
         try std.testing.expectEqual(c.calls, sse.tool_call_chunks);
         try std.testing.expectEqualStrings(c.content, sse.content);
     }
+}
+
+test "quickserve+quicktok (#1907): a tool call written as bare JSON gives the same answer with and without streaming" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var s: HistoryServer = undefined;
+    try s.open(gpa, io, QWEN_XML_TOOL_TEMPLATE, false);
+    s.thread = try std.Thread.spawn(.{}, qs.HttpServer.serve, .{&s.srv});
+    defer s.stop();
+
+    const tools = "\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"parameters\":{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"}},\"required\":[\"city\"]}}}]";
+    const call = "{\"name\":\"get_weather\",\"arguments\":{\"city\":\"Paris\"}}";
+    var failed: usize = 0;
+    for ([_]struct { reply: []const u8, calls: usize, reason: qe.Reason = .stop }{
+        .{ .reply = call, .calls = 1 },
+        .{ .reply = "```json\n" ++ call ++ "\n```", .calls = 1 },
+        // Only the arguments, which match one tool.
+        .{ .reply = "{\"city\":\"Paris\"}", .calls = 1 },
+        .{ .reply = "```json\n{\"city\":\"Paris\"}\n```", .calls = 1 },
+        // Text before the call.
+        .{ .reply = "Sure.\n" ++ call, .calls = 1 },
+        .{ .reply = "[" ++ call ++ "," ++ call ++ "]", .calls = 2 },
+        // JSON that is no call of a declared tool stays text.
+        .{ .reply = "{\"name\":\"Ada\",\"born\":1815}", .calls = 0 },
+        .{ .reply = "```json\n{\"name\":\"Ada\"}\n```", .calls = 0 },
+        // max_tokens cuts the JSON.
+        .{ .reply = "{\"name\":\"get_weather\",\"arguments\":{\"city\":\"Pa", .calls = 0, .reason = .length },
+        .{ .reply = "```json\n{\"name\":\"get_weather\",\"arguments\":{\"city\":\"Paris\"", .calls = 0, .reason = .length },
+    }) |c| {
+        // The JSON also stays in the text, as in mlx-serve.
+        const want_finish = if (c.reason == .length) "length" else if (c.calls > 0) "tool_calls" else "stop";
+        if (!try sameToolAnswer(&s, tools, "</think>", c.reply, c.reason, c.calls, want_finish, c.reply, c.reply)) failed += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 0), failed);
+}
+
+/// Sends `prefix ++ reply` one token at a time, not streamed and streamed. False if an answer is not the wanted one.
+fn sameToolAnswer(
+    s: *HistoryServer,
+    comptime tools: []const u8,
+    prefix: []const u8,
+    reply: []const u8,
+    reason: qe.Reason,
+    calls: usize,
+    finish: []const u8,
+    whole_content: []const u8,
+    stream_content: []const u8,
+) !bool {
+    const gpa = s.st.gpa;
+    s.st.finish_reason = reason;
+    const text = try std.mem.concat(gpa, u8, &.{ prefix, reply });
+    defer gpa.free(text);
+    const ids = try s.qt_tok.encodeAlloc(gpa, text, .{ .add_special_tokens = false, .encode_special_tokens = false });
+    defer gpa.free(ids);
+    const batches = try singleTokenBatchesAlloc(gpa, ids);
+    defer gpa.free(batches);
+    s.st.emit_batches = batches;
+
+    const body = "\"model\":\"qwen4-test\",\"messages\":[{\"role\":\"user\",\"content\":\"x\"}]," ++ tools ++ "}";
+    var r_ns = try postJson(gpa, s.st.io, s.srv.boundPort(), "/v1/chat/completions", "{" ++ body);
+    defer r_ns.deinit(gpa);
+    try std.testing.expectEqual(@as(u16, 200), r_ns.status);
+    const parsed = try qt.json.parseFromSlice(std.json.Value, gpa, r_ns.body, .{});
+    defer parsed.deinit();
+    const c0 = parsed.value.object.get("choices").?.array.items[0].object;
+    const msg = c0.get("message").?.object;
+    const ns_calls = if (msg.get("tool_calls")) |v| v.array.items.len else 0;
+    const ns_content = switch (msg.get("content").?) {
+        .string => |t| t,
+        else => "",
+    };
+    const ns_finish = c0.get("finish_reason").?.string;
+
+    var r_s = try postJson(gpa, s.st.io, s.srv.boundPort(), "/v1/chat/completions", "{\"stream\":true," ++ body);
+    defer r_s.deinit(gpa);
+    var sse = try collectToolChatSse(gpa, r_s.body);
+    defer sse.deinit(gpa);
+
+    if (ns_calls == calls and sse.tool_call_chunks == calls and
+        std.mem.eql(u8, ns_content, whole_content) and std.mem.eql(u8, sse.content, stream_content) and
+        std.mem.eql(u8, ns_finish, finish) and std.mem.eql(u8, sse.finish_reason, finish)) return true;
+    std.debug.print("reply    {s}\n  whole  calls={d} finish={s} content=[{s}]\n  stream calls={d} finish={s} content=[{s}]\n", .{
+        reply, ns_calls, ns_finish, ns_content, sse.tool_call_chunks, sse.finish_reason, sse.content,
+    });
+    return false;
+}
+
+test "quickserve+quicktok (#1907): a stream does not repeat or mix the text it sent before a tagged tool call" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const tools = "\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"parameters\":{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"}},\"required\":[\"city\"]}}}]";
+    const hermes = "A </tool_call> B <tool_call>{\"name\":\"get_weather\",\"arguments\":{\"city\":\"Paris\"}}</tool_call>";
+    const muse = "<|start|>assistant to=get_weather<|message|><atem:function_calls><atem:invoke name=\"get_weather\"><atem:parameter name=\"city\">Paris</atem:parameter></atem:invoke></atem:function_calls><|eot|>";
+    const inkling = "<|message_model|>get_weather<|content_invoke_tool_json|>{\"name\":\"get_weather\",\"args\":{\"city\":\"Paris\"}}<|end_message|>";
+    var failed: usize = 0;
+    for ([_]struct { template: []const u8, tokenizer: []const u8 = MULTI_DIALECT_SPECIAL_TOKENIZER_JSON, reply: []const u8, whole: []const u8, stream: []const u8 }{
+        // A closing tag with no opening tag: an ordinary token, then a special one.
+        .{ .template = QWEN_NOTHINK_TOOL_TEMPLATE, .tokenizer = TOOL_CALLS_TOKENIZER_JSON, .reply = hermes, .whole = "A </tool_call> B", .stream = "A </tool_call> B " },
+        .{ .template = QWEN_NOTHINK_TOOL_TEMPLATE, .reply = hermes, .whole = "A  B", .stream = "A  B" },
+        // Text before the first channel header.
+        .{ .template = MUSE_ATEM_TOOL_TEMPLATE, .reply = "Hi there. " ++ muse, .whole = "Hi there.", .stream = "Hi there. " },
+        .{ .template = MUSE_ATEM_TOOL_TEMPLATE, .reply = "Hi there.<|start|>assistant to=user<|message|>Bye.<|eom|>" ++ muse, .whole = "Hi there.", .stream = "Hi there." },
+        // The visible text is the message after the header, but "Hot " already went out.
+        .{ .template = MUSE_ATEM_TOOL_TEMPLATE, .reply = "Hot <|message|>Hello.<|eom|>" ++ muse, .whole = "Hello.", .stream = "Hot Hello." },
+        .{ .template = INKLING_TOOL_TEMPLATE, .reply = "Hi there. " ++ inkling, .whole = "Hi there. ", .stream = "Hi there. " },
+        .{ .template = INKLING_TOOL_TEMPLATE, .reply = "Hi there.<|message_model|><|content_text|>Bye.<|end_message|>" ++ inkling, .whole = "Hi there.Bye.", .stream = "Hi there.Bye." },
+    }) |c| {
+        var s: HistoryServer = undefined;
+        try s.openWith(gpa, io, c.template, false, c.tokenizer, qs.openai.DEFAULT_SSE_KEEP_ALIVE_MS);
+        s.thread = try std.Thread.spawn(.{}, qs.HttpServer.serve, .{&s.srv});
+        defer s.stop();
+        if (!try sameToolAnswer(&s, tools, "", c.reply, .stop, 1, "tool_calls", c.whole, c.stream)) failed += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 0), failed);
 }
 
 test "quickserve+quicktok (#1668): structured tool_calls (non-stream + SSE parity), schema coercion, parallel_tool_calls, finish_reason, and zero-overhead no-tools fast path" {

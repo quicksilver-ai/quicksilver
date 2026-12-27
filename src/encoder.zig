@@ -1439,9 +1439,10 @@ pub const Encoder = struct {
         }
     }
 
-    fn flushRecordedCmd(self: *Encoder, grid: [3]u32, tg: [3]u32, use_threadgroups: bool) Error!void {
+    fn flushRecordedCmd(self: *Encoder, ticket: op_contract.DispatchTicket, grid: [3]u32, tg: [3]u32, use_threadgroups: bool) Error!void {
         const graph = self.recorder orelse return;
         const pso = self.staged_pso orelse return Error.EncoderBeginFailed;
+        op_contract.checkBind(ticket, pso.kernel_id) catch return Error.UnvalidatedDispatch;
         const custom_ws: ?u32 = if (isCustomKernelId(pso.kernel_id))
             (pso.written_slots orelse return Error.UnsupportedOperation)
         else
@@ -1468,6 +1469,7 @@ pub const Encoder = struct {
             binding_count += 1;
         }
         graph.cmds.append(graph.allocator, .{
+            .ticket = ticket,
             .pso = pso,
             .binding_start = binding_start,
             .binding_count = binding_count,
@@ -1588,7 +1590,7 @@ pub const Encoder = struct {
             self.vt.encLaunchBlocks(raw, grid_tg, tg_threads);
             self.dispatch_tgmem_mask = 0;
         }
-        try self.flushRecordedCmd(grid_tg, tg_threads, true);
+        try self.flushRecordedCmd(ticket, grid_tg, tg_threads, true);
         self.bound_inline_mask = 0;
         self.dispatch_count += 1;
     }
@@ -1618,7 +1620,7 @@ pub const Encoder = struct {
             self.vt.encLaunchThreads(raw, grid_threads, clamped_tg);
             self.dispatch_tgmem_mask = 0;
         }
-        try self.flushRecordedCmd(grid_threads, clamped_tg, false);
+        try self.flushRecordedCmd(ticket, grid_threads, clamped_tg, false);
         self.bound_inline_mask = 0;
         self.dispatch_count += 1;
     }

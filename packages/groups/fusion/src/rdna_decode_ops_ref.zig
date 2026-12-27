@@ -511,3 +511,31 @@ test "rdna_decode_ops: hcCombNormQ8Ref with and without shared expert matches di
         }
     }
 }
+
+test "rdna_decode_ops: shared-memory reduction broadcasts synchronize with QS_BARRIER_TG before overwrite" {
+    const src = standalone_msl.RDNA_DECODE_OPS_SOURCE;
+    const checks = [_]struct { read: []const u8, write: []const u8 }{
+        .{
+            .read = "const float inv_rms = qs_rsqrt_precise(smem[0] * (1.0f / 128.0f) + p.eps);",
+            .write = "smem[lane] = qs_fabs(xf);",
+        },
+        .{
+            .read = "const QsQ8_1F32Scale sc = qs_q8_1_f32_compute_scale(smem[0]);",
+            .write = "smem[lane] = (float)((int)q_i);",
+        },
+        .{
+            .read = "const float inv_rms = qs_rsqrt_precise(s_red[0] * (1.0f / 2048.0f) + p.eps);",
+            .write = "s_red[tid] = qs_fabs(xf);",
+        },
+        .{
+            .read = "const QsQ8_1F32Scale sc = qs_q8_1_f32_compute_scale(s_red[sub_base]);",
+            .write = "s_red[tid] = (float)((int)q_i);",
+        },
+    };
+    for (checks) |ck| {
+        const r_idx = std.mem.indexOf(u8, src, ck.read) orelse return error.TestUnexpectedResult;
+        const w_rel = std.mem.indexOf(u8, src[r_idx..], ck.write) orelse return error.TestUnexpectedResult;
+        const between = src[r_idx .. r_idx + w_rel];
+        try std.testing.expect(std.mem.indexOf(u8, between, "QS_BARRIER_TG();") != null);
+    }
+}

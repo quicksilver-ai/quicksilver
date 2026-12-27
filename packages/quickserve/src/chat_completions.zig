@@ -510,7 +510,7 @@ fn textEndFrom(finish_reason: []const u8, stopped_by_seq: bool) tokenizer.TextEn
 }
 
 const HeldToolDelta = struct {
-    text: []const u8,
+    text_len: usize,
     logprob: ?stream_bridge.LogprobSnapshot,
     offset: usize,
 };
@@ -522,24 +522,38 @@ const HeldToolDelta = struct {
 /// (O(n) total scan). Also holds pure leading whitespace before any content is emitted so
 /// `\n<tool_call>...` matches non-streaming (`content: null`), and holds Muse `<|message|>` /
 /// Inkling `<|content_thinking|>` channel blocks so channel headers/thinking never leak.
+/// Keeps the content of the whole reply, also the part it sent, because the parser at the end reads the
+/// same text as without streaming (#1907).
 const ToolChatSseEmitter = struct {
     arena: Allocator,
     base: ChatSseEmitter,
     dialect: tokenizer.ToolDialect = .qwen,
     passthrough: []const reasoning.PassthroughToken = &.{},
-    pending: std.ArrayList(u8) = .empty,
+    /// The content of the reply so far. `whole[0..sent_len]` went out; `held` describes the rest.
+    whole: std.ArrayList(u8) = .empty,
+    sent_len: usize = 0,
     held: std.ArrayList(HeldToolDelta) = .empty,
     scan: tokenizer.ToolScan = .{},
     holding: bool = false,
     emitted_any_content: bool = false,
 
+    fn pending(self: *const @This()) []const u8 {
+        return self.whole.items[self.sent_len..];
+    }
+
     pub fn flushHeldAsContent(self: *@This()) openai.EmitError!void {
+        var at = self.sent_len;
         for (self.held.items) |h| {
-            if (h.text.len > 0) self.emitted_any_content = true;
-            try self.base.emitDelta("", h.text, h.logprob, h.offset);
+            if (h.text_len > 0) self.emitted_any_content = true;
+            try self.base.emitDelta("", self.whole.items[at..][0..h.text_len], h.logprob, h.offset);
+            at += h.text_len;
         }
+        self.clearHeld();
+    }
+
+    fn clearHeld(self: *@This()) void {
         self.held.clearRetainingCapacity();
-        self.pending.clearRetainingCapacity();
+        self.sent_len = self.whole.items.len;
         self.scan.reset();
         self.holding = false;
     }
@@ -557,8 +571,8 @@ const ToolChatSseEmitter = struct {
     /// never leak into `content`.
     pub fn flushHeldAtEof(self: *@This()) openai.EmitError!void {
         if (self.dialect == .muse or self.dialect == .inkling or self.passthrough.len > 0) {
-            const cleaned = try cleanNonToolFallbackAlloc(self.arena, self.dialect, self.pending.items, self.passthrough);
-            if (std.mem.eql(u8, cleaned, self.pending.items)) {
+            const cleaned = try cleanNonToolFallbackAlloc(self.arena, self.dialect, self.pending(), self.passthrough);
+            if (std.mem.eql(u8, cleaned, self.pending())) {
                 try self.flushHeldAsContent();
                 return;
             }
@@ -567,10 +581,7 @@ const ToolChatSseEmitter = struct {
                 self.emitted_any_content = true;
                 try self.base.emitDelta("", cleaned, null, 0);
             }
-            self.held.clearRetainingCapacity();
-            self.pending.clearRetainingCapacity();
-            self.scan.reset();
-            self.holding = false;
+            self.clearHeld();
             return;
         }
         try self.flushHeldAsContent();
@@ -592,18 +603,18 @@ const ToolChatSseEmitter = struct {
         // markers such as `</tool_call>` or `[ARGS]` before any opener) so `flushHeldAtEof`
         // strips it cleanly and streamed content never leaks special tokens.
         for (self.passthrough) |pt| {
-            if (std.mem.indexOf(u8, self.pending.items, pt.text) != null) return true;
+            if (std.mem.indexOf(u8, self.pending(), pt.text) != null) return true;
         }
         return switch (self.dialect) {
-            .muse => std.mem.indexOf(u8, self.pending.items, "<|message|>") != null or
-                std.mem.indexOf(u8, self.pending.items, "<|start|>") != null or
-                std.mem.indexOf(u8, self.pending.items, "<|eom|>") != null or
-                std.mem.indexOf(u8, self.pending.items, "<|eot|>") != null,
-            .inkling => std.mem.indexOf(u8, self.pending.items, "<|content_thinking|>") != null or
-                std.mem.indexOf(u8, self.pending.items, "<|message_model|>") != null or
-                std.mem.indexOf(u8, self.pending.items, "<|content_text|>") != null or
-                std.mem.indexOf(u8, self.pending.items, "<|end_message|>") != null or
-                (!self.emitted_any_content and isInklingBareNamePrefix(self.pending.items)),
+            .muse => std.mem.indexOf(u8, self.pending(), "<|message|>") != null or
+                std.mem.indexOf(u8, self.pending(), "<|start|>") != null or
+                std.mem.indexOf(u8, self.pending(), "<|eom|>") != null or
+                std.mem.indexOf(u8, self.pending(), "<|eot|>") != null,
+            .inkling => std.mem.indexOf(u8, self.pending(), "<|content_thinking|>") != null or
+                std.mem.indexOf(u8, self.pending(), "<|message_model|>") != null or
+                std.mem.indexOf(u8, self.pending(), "<|content_text|>") != null or
+                std.mem.indexOf(u8, self.pending(), "<|end_message|>") != null or
+                (!self.emitted_any_content and isInklingBareNamePrefix(self.pending())),
             else => false,
         };
     }
@@ -619,21 +630,20 @@ const ToolChatSseEmitter = struct {
             if (reasoning_text.len > 0 or (!self.holding and logprob != null)) {
                 try self.base.emitDelta(reasoning_text, "", logprob, offset);
             } else if (self.holding and logprob != null) {
-                try self.held.append(self.arena, .{ .text = "", .logprob = logprob, .offset = offset });
+                try self.held.append(self.arena, .{ .text_len = 0, .logprob = logprob, .offset = offset });
             }
             return;
         }
         if (reasoning_text.len > 0) {
             try self.base.emitDelta(reasoning_text, "", null, offset);
         }
-        const copy = try self.arena.dupe(u8, content_text);
-        try self.pending.appendSlice(self.arena, copy);
-        try self.held.append(self.arena, .{ .text = copy, .logprob = logprob, .offset = offset });
-        if (!self.emitted_any_content and std.mem.trim(u8, self.pending.items, " \t\r\n").len == 0) {
+        try self.whole.appendSlice(self.arena, content_text);
+        try self.held.append(self.arena, .{ .text_len = content_text.len, .logprob = logprob, .offset = offset });
+        if (!self.emitted_any_content and std.mem.trim(u8, self.pending(), " \t\r\n").len == 0) {
             self.holding = true;
             return;
         }
-        if (self.channelForcesHold() or self.scan.holds(self.pending.items)) {
+        if (self.channelForcesHold() or self.scan.holds(self.pending())) {
             self.holding = true;
         } else {
             try self.flushHeldAsContent();
@@ -1069,11 +1079,11 @@ pub fn handleChatCompletions(
             return;
         }
 
-        const parsed_opt: ?tokenizer.ParsedToolResult = if (tool_emitter.pending.items.len > 0 and
+        const parsed_opt: ?tokenizer.ParsedToolResult = if (tool_emitter.whole.items.len > 0 and
             tokenizer.shouldParseToolCalls(drained.summary.finish_details))
             tokenizer.parseToolCallsFromContentAlloc(
                 arena,
-                tool_emitter.pending.items,
+                tool_emitter.whole.items,
                 chat_req.tools_json,
                 chat_req.allow_parallel_tools,
                 textEndFrom(drained.summary.finish_reason, drained.summary.stopped_by_seq),
@@ -1100,10 +1110,11 @@ pub fn handleChatCompletions(
 
         var final_finish_reason = drained.summary.finish_reason;
         if (parsed_opt) |pr| {
-            const visible = stripPassthroughMarkersAlloc(arena, pr.content, passthrough) catch {
+            const content = stripPassthroughMarkersAlloc(arena, pr.content, passthrough) catch {
                 stream.finish(.{ .failed = .{ .diag_kind = .failed, .terminal = drained.terminal } });
                 return;
             };
+            const visible = tokenizer.unsentContent(content, tool_emitter.whole.items[0..tool_emitter.sent_len]);
             tool_emitter.emitHeldLogprobs() catch |err| {
                 stream.finish(if (err == error.WriteFailed)
                     .{ .disconnected = drained.terminal }

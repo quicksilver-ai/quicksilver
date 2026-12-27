@@ -1,0 +1,382 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+"""An installed generation and its history stay consistent (#1801, #1802).
+
+Each case runs a few qpk commands in a fresh project and then checks what the user has.
+All cases run, also after a failure. Usage: test-qpk-generation.py <path-to-qpk>
+"""
+
+from concurrent.futures import ThreadPoolExecutor
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+LICENSE = "MIT License\nPermission is hereby granted, free of charge, without restriction.\n"
+BUILD = "echo one > marker"
+
+
+class Project:
+    def __init__(self, root: Path, qpk: str):
+        self.qpk, self.root = qpk, root
+        home = root / "home"
+        home.mkdir(parents=True)
+        drop = ("QUICKSILVER_ENDPOINT", "QPK_ENDPOINT")
+        self.env = {k: v for k, v in os.environ.items() if k not in drop}
+        self.env.update(HOME=str(home), QUICKPACK_HOME=str(home), QPK_DEVICE="apple-m4")
+        self.dir = root / "app"
+        self.dir.mkdir()
+        (self.dir / "LICENSE").write_text(LICENSE)
+        self.deps: dict[str, dict[str, str]] = {"libs": {}, "weights": {}}
+
+    def package(self, name: str) -> Path:
+        path = self.root / f"pkg-{name}"
+        path.mkdir()
+        (path / "LICENSE").write_text(LICENSE)
+        (path / "data").write_text("v1\n")
+        (path / "quickpack.yaml").write_text(f"package:\n  name: {name}\n  version: 0.1.0\n  license: MIT\n")
+        return path
+
+    def depend(self, name: str, build: str = "", kind: str = "libs") -> Path:
+        path = self.package(name)
+        self.deps[kind][name] = f"    source: path\n    path: {path}\n"
+        if kind == "weights":
+            self.deps[kind][name] += "    optional: true\n"
+        if build:
+            self.set_build(name, build)
+        self.write()
+        return path
+
+    def set_build(self, name: str, build: str) -> None:
+        self.deps["libs"][name] = self.deps["libs"][name].split("    build:")[0] + f'    build: "{build}"\n'
+        self.write()
+
+    def write(self) -> None:
+        text = "package:\n  name: app\n  version: 0.1.0\n  license: MIT\n"
+        for kind, deps in self.deps.items():
+            if deps:
+                text += f"{kind}:\n" + "".join(f"  {name}:\n{body}" for name, body in deps.items())
+        (self.dir / "quickpack.yaml").write_text(text)
+
+    def run(self, *args: str) -> subprocess.CompletedProcess:
+        no_target = args[0] in ("gc", "clean", "rollback") or "--endpoint" in args
+        cmd = [self.qpk, *args, *(() if no_target else ("--endpoint", "cpu"))]
+        return subprocess.run(cmd, cwd=self.dir, env=self.env, capture_output=True, text=True, timeout=60)
+
+    def ok(self, *args: str) -> None:
+        r = self.run(*args)
+        assert r.returncode == 0, f"qpk {' '.join(args)}: rc {r.returncode}: {(r.stdout + r.stderr).strip()[-300:]}"
+
+    def install_built(self, *names: str) -> None:
+        for name in names:
+            self.ok("approve", name)
+        self.ok("install")
+        for name in names:
+            assert self.file(name, "marker").exists(), f"{name} was not built"
+
+    def file(self, name: str, file: str) -> Path:
+        return self.dir / ".quickpack/libs" / name / file
+
+
+def update_keeps_builds(p: Project) -> None:
+    p.depend("a", BUILD)
+    p.install_built("a")
+    p.ok("update")
+    assert p.file("a", "marker").exists(), "update removed the build of an unchanged package"
+    p.ok("verify")
+
+
+def named_update_keeps_builds(p: Project) -> None:
+    p.depend("a", BUILD)
+    p.install_built("a")
+    p.ok("update", "a")
+    assert p.file("a", "marker").exists(), "update a removed the build of an unchanged package"
+    p.ok("verify")
+
+
+def add_keeps_other_builds(p: Project) -> None:
+    p.depend("a", BUILD)
+    p.depend("x", BUILD)
+    p.install_built("a", "x")
+    p.ok("update", "x")
+    p.ok("add", f"path:{p.package('b')}")
+    assert p.file("a", "marker").exists(), "update x and add b removed the build of a"
+
+
+def verify_says_not_built(p: Project) -> None:
+    r = p.run("verify")
+    out = r.stdout + r.stderr
+    assert r.returncode != 0, "verify accepts a package that is not built"
+    assert "0" * 64 not in out and "qpk install" in out, f"verify says: {out.strip()[-300:]}"
+
+
+def verify_after_no_build(p: Project) -> None:
+    p.depend("a", BUILD)
+    p.install_built("a")
+    p.ok("install", "--no-build")
+    verify_says_not_built(p)
+
+
+def verify_after_add_with_build(p: Project) -> None:
+    p.depend("a", BUILD)
+    p.install_built("a")
+    p.ok("add", f"path:{p.package('b')}", "--build", BUILD)
+    # `add` names the dependency after its folder.
+    assert p.file("pkg-b", "data").exists(), "add did not install the package"
+    assert not p.file("pkg-b", "marker").exists(), "add ran a build"
+    verify_says_not_built(p)
+
+
+def gc_after_first_install(p: Project) -> None:
+    p.depend("a")
+    for _ in range(3):
+        p.ok("install")
+        p.ok("gc")
+
+
+def gc_after_uninstall_weight(p: Project) -> None:
+    p.depend("a")
+    p.depend("w", kind="weights")
+    p.ok("install")
+    p.ok("install", "--weight", "w")
+    p.ok("gc")
+    p.ok("uninstall", "--weight", "w")
+    p.ok("gc", "--dry-run")
+    p.ok("gc")
+
+
+def gc_after_clean(p: Project) -> None:
+    p.depend("a")
+    p.ok("install")
+    p.ok("install")
+    p.ok("clean")
+    p.ok("gc")
+
+
+def rollback_after_lock(p: Project) -> None:
+    pkg = p.depend("a")
+    p.ok("install")
+    (pkg / "data").write_text("v2\n")
+    p.ok("lock")
+    p.ok("install")
+    p.ok("rollback")
+    assert p.file("a", "data").read_text() == "v1\n", "rollback did not restore the older files"
+
+
+def rollback_past_damaged_files(p: Project) -> None:
+    pkg = p.depend("a")
+    p.ok("install")
+    for version in ("v2\n", "v3\n"):
+        (pkg / "data").write_text(version)
+        p.ok("lock")
+        p.ok("install")
+        if version == "v2\n":
+            p.file("a", "data").write_text("damaged\n")
+    p.ok("rollback")
+    assert p.file("a", "data").read_text() == "v1\n", "rollback did not go to the last good files"
+
+
+def missing_older_version(p: Project) -> None:
+    """Older versions of qpk left a pointer to a folder that is gone."""
+    p.depend("a")
+    p.ok("install")
+    (p.dir / ".quickpack/.qpk-previous").write_text("qpk-000000")
+    p.ok("gc")
+    r = p.run("rollback")
+    assert r.returncode != 0 and "NoPreviousInstallation" in r.stderr, r.stderr
+    p.ok("verify")
+    p.ok("install")
+
+
+def pinned_weight_stays(p: Project) -> None:
+    p.depend("a")
+    p.depend("w", kind="weights")
+    p.ok("install")
+    p.ok("install", "--weight", "w")
+    p.ok("add", f"path:{p.package('b')}")
+    slot = p.dir / ".qpk-history" / (p.dir / ".quickpack/.qpk-previous").read_text()
+    assert (slot / "store/weights/w/data").exists(), "the older version has no weight"
+    (slot / ".pin").touch()
+    r = p.run("uninstall", "--weight", "w")
+    assert r.returncode == 0 and "kept the pinned" in r.stderr, r.stderr
+    p.ok("gc")
+    p.ok("rollback")
+    assert (p.dir / ".quickpack/weights/w/data").exists(), "rollback did not go to the pinned version"
+
+
+def offline_weight_matches_patch(p: Project) -> None:
+    p.depend("a")
+    p.depend("w", kind="weights")
+    unpatched = p.deps["weights"]["w"]
+    p.deps["weights"]["w"] = unpatched + "    patches: [fix.patch]\n"
+    p.write()
+
+    def patch(value: str) -> None:
+        (p.dir / "fix.patch").write_text(f"--- a/data\n+++ b/data\n@@ -1,1 +1,1 @@\n-v1\n+{value}\n")
+
+    def refused(what: str, *texts: str) -> None:
+        r = p.run("install", "--weight", "w", "--offline")
+        assert r.returncode != 0, f"offline install accepts {what}"
+        for text in texts:
+            assert text in r.stderr, f"{what}: {r.stderr.strip()[-300:]}"
+        assert lock.read_bytes() == before and not data.exists(), f"{what}: the project changed"
+
+    patch("first")
+    p.ok("install")
+    p.ok("install", "--weight", "w")
+    lock, data = p.dir / "quickpack.lock", p.dir / ".quickpack/weights/w/data"
+    before = lock.read_bytes()
+    p.ok("clean")
+    p.ok("install", "--weight", "w", "--offline")
+    assert data.read_text() == "first\n" and lock.read_bytes() == before, "offline install changed the lock"
+
+    p.ok("clean")
+    patch("second")
+    refused("a changed patch", "PatchDrift", "fix.patch")
+    p.deps["weights"]["w"] = unpatched
+    p.write()
+    refused("a patch that is no longer declared", "ResolutionDrift")
+
+
+def user_update_keeps_builds(p: Project) -> None:
+    p.ok("add", "-g", "--no-install", f"path:{p.package('a')}", "--build", BUILD)
+    p.ok("approve", "-g", "pkg-a")
+    p.ok("install", "-g")
+    marker = p.root / "home/global/.quickpack/libs/pkg-a/marker"
+    assert marker.exists(), "install -g did not build"
+    p.ok("update", "-g")
+    assert marker.exists(), "update -g removed the build of an unchanged package"
+
+
+def names_do_not_share_builds(p: Project) -> None:
+    pkg = p.depend("a", BUILD)
+    p.deps["libs"]["b"] = f"    source: path\n    path: {pkg}\n"
+    p.set_build("b", "echo two > marker")
+    p.install_built("a", "b")
+    want = {name: p.file(name, "marker").read_text() for name in ("a", "b")}
+    assert want == {"a": "one\n", "b": "two\n"}, f"install built {want}"
+    p.ok("update")
+    for name, text in want.items():
+        marker = p.file(name, "marker")
+        assert not marker.exists() or marker.read_text() == text, f"{name} got the build of the other name"
+    p.ok("install")
+    p.ok("verify")
+
+
+def remove_beside_unbuilt(p: Project) -> None:
+    pkg = p.depend("a", BUILD)
+    p.depend("b")
+    p.install_built("a")
+    (pkg / "data").write_text("v2\n")
+    p.ok("update", "a")
+    p.ok("remove", "b")
+    assert p.file("a", "data").read_text() == "v2\n" and not p.file("a", "marker").exists(), "remove b built a"
+
+
+def remove_after_other_target(p: Project) -> None:
+    """The installed files are those of another target, so `remove` installs its own again."""
+    p.depend("a", BUILD)
+    p.depend("b")
+    p.depend("c")
+    p.depend("only-metal")
+    p.deps["libs"]["only-metal"] += "    endpoints: [metal]\n"
+    p.write()
+    p.install_built("a")
+    p.ok("install", "--no-build", "--endpoint", "metal")
+    p.ok("remove", "b")
+    assert p.file("a", "marker").exists(), "remove b lost the build of a"
+    p.ok("verify")
+    p.ok("install", "--no-build", "--endpoint", "metal")
+    (p.root / "home/approvals").rename(p.root / "home/no-approvals")
+    p.ok("remove", "c")
+    assert not p.file("a", "marker").exists(), "remove c used a build without a permit"
+
+
+def add_with_another_kind(p: Project) -> None:
+    p.depend("a")
+    pkg = p.package("x")
+    p.ok("install")
+    p.ok("add", f"path:{pkg}", "--name", "x")
+    manifest = pkg / "quickpack.yaml"
+    manifest.write_text(manifest.read_text() + "  kind: model\n")
+    p.ok("add", f"path:{pkg}", "--name", "x")
+    store = p.dir / ".quickpack"
+    assert (store / "models/x/data").exists() and not (store / "libs/x").exists(), "the old folder of x is still there"
+    p.ok("verify")
+
+
+def lock_with_changed_build(p: Project) -> None:
+    p.depend("a", BUILD)
+    p.install_built("a")
+    p.set_build("a", "echo two > marker")
+    p.ok("approve", "a")
+    p.ok("lock")
+
+
+def verify_after_changed_build(p: Project) -> None:
+    lock_with_changed_build(p)
+    r = p.run("verify")
+    assert r.returncode != 0 and "another build command" in r.stderr, f"verify says: {r.stderr.strip()[-300:]}"
+
+
+def install_after_changed_build(p: Project) -> None:
+    lock_with_changed_build(p)
+    p.ok("install", "--frozen")
+    assert p.file("a", "marker").read_text() == "two\n", "install kept the output of the old build command"
+    p.ok("verify")
+
+
+def path_change_keeps_builds_valid(p: Project) -> None:
+    p.depend("a", BUILD)
+    p.install_built("a")
+    p.env["PATH"] += ":/nonexistent-bin"
+    p.ok("verify")
+
+
+CASES = (
+    update_keeps_builds,
+    named_update_keeps_builds,
+    add_keeps_other_builds,
+    verify_after_no_build,
+    verify_after_add_with_build,
+    gc_after_first_install,
+    gc_after_uninstall_weight,
+    gc_after_clean,
+    rollback_after_lock,
+    rollback_past_damaged_files,
+    missing_older_version,
+    pinned_weight_stays,
+    offline_weight_matches_patch,
+    user_update_keeps_builds,
+    names_do_not_share_builds,
+    remove_beside_unbuilt,
+    remove_after_other_target,
+    add_with_another_kind,
+    verify_after_changed_build,
+    install_after_changed_build,
+    path_change_keeps_builds_valid,
+)
+
+
+def main() -> int:
+    if len(sys.argv) != 2:
+        print("usage: test-qpk-generation.py <path-to-qpk>", file=sys.stderr)
+        return 2
+    qpk = str(Path(sys.argv[1]).resolve())
+    failed = 0
+    with tempfile.TemporaryDirectory(prefix="qpk-generation-") as td, ThreadPoolExecutor(4) as pool:
+        runs = [(case, pool.submit(case, Project(Path(td).resolve() / case.__name__, qpk))) for case in CASES]
+        for case, run in runs:
+            try:
+                run.result()
+                print(f"PASS {case.__name__}")
+            except (AssertionError, OSError, subprocess.TimeoutExpired) as e:
+                failed += 1
+                print(f"FAIL {case.__name__}: {e}")
+    print(f"{len(CASES) - failed} of {len(CASES)} cases pass")
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

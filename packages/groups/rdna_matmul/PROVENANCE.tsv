@@ -15,6 +15,7 @@
 # `.amdhsa_dx10_clamp 0`, `.amdhsa_float_denorm_mode_32 3`, `.amdhsa_float_denorm_mode_16_64 3`
 # immediately before `.end_amdhsa_kernel` to match Quicksilver's `GFX1151_SPEC` precise FP contract).
 # Decode kernels (`k_gemv_*`, `k_hc_up_mix_b8`, `k_lmhead_*`, `k_shexp_gu_*`) gfx1151 files are modified from upstream translator output (forward_progress 1 -> 0).
+# `k_gemv_q8_b8_exact.s` (gfx1151 + gfx1201) combines `k_gemv_q8.asm`'s exact Wave32 4-lane/block arithmetic and reduction order with `k_gemv_q8_b8_fast.asm`'s 48-byte B=8 kernarg ABI for 0-ULP M=1 vs M=2..8 row invariance.
 local_path	source_repo	commit_sha	source_path	license	sha256
 kernels/gfx1151/pf_gemm_bf16_indexer_c512.s	ROCm/plasm	03a86340fd07f29eeaeb0d4f21139b60143998b2	arch/gfx1151/engines/qwen4ctx/pf_gemm/gen/pfgen.py	MIT	5b458cc9ee6c076d8db5799e0b436af0c8467e0c5c3de2046c3461b3713fbda3
 kernels/gfx1201/pf_gemm_bf16_indexer_c512.s	ROCm/plasm	03a86340fd07f29eeaeb0d4f21139b60143998b2	arch/gfx1151/engines/qwen4ctx/pf_gemm/gen/pfgen.py	MIT	931b232a2338b8429bf7ac09668a59bcdf3eaa60223d893812e3261790db239b
@@ -56,6 +57,7 @@ kernels/gfx1151/k_gemv_q4_0_b8_fast.s	ROCm/plasm	03a86340fd07f29eeaeb0d4f21139b6
 kernels/gfx1151/k_gemv_q4_0_b8_k512.s	ROCm/plasm	03a86340fd07f29eeaeb0d4f21139b60143998b2	arch/gfx1201/engines/qwen4/kernels/k_gemv_q4_0_b8_k512.asm	MIT	39499f6fcfde6321e73e7646962523dd4ec87dd3f5d2f7c3e488b478527e5c94
 kernels/gfx1151/k_gemv_q4_0.s	ROCm/plasm	03a86340fd07f29eeaeb0d4f21139b60143998b2	arch/gfx1201/engines/qwen4/kernels/k_gemv_q4_0.asm	MIT	e1b1968c8b5ac39c5db1100ac8ea4a31ecadc823de832280f0884f66fd96bc13
 kernels/gfx1151/k_gemv_q8_b8_fast.s	ROCm/plasm	03a86340fd07f29eeaeb0d4f21139b60143998b2	arch/gfx1201/engines/qwen4/kernels/k_gemv_q8_b8_fast.asm	MIT	0773c80bedec673a4d21fb21d1985c40fa7eface1bd8332616875ab523123918
+kernels/gfx1151/k_gemv_q8_b8_exact.s	ROCm/plasm	03a86340fd07f29eeaeb0d4f21139b60143998b2	arch/gfx1201/engines/qwen4/kernels/k_gemv_q8.asm	MIT	e23850ba828a6ceb2eb20192f05ce588ae2d0730353d151bcb65d1cc41cc1ca1
 kernels/gfx1151/k_gemv_q8_b8_k256.s	ROCm/plasm	03a86340fd07f29eeaeb0d4f21139b60143998b2	arch/gfx1201/engines/qwen4/kernels/k_gemv_q8_b8_k256.asm	MIT	5e2f6d69049f32c31f162617672e07c0c8c1dfa78c0c0cb8bdd16560a3b49d86
 kernels/gfx1151/k_gemv_q8_b8_k8192.s	ROCm/plasm	03a86340fd07f29eeaeb0d4f21139b60143998b2	arch/gfx1201/engines/qwen4/kernels/k_gemv_q8_b8_k8192.asm	MIT	ca7a63308c5fb862b87db766b0aa112ea33a0c9596d8e2216ea19326174866a4
 kernels/gfx1151/k_gemv_q8.s	ROCm/plasm	03a86340fd07f29eeaeb0d4f21139b60143998b2	arch/gfx1201/engines/qwen4/kernels/k_gemv_q8.asm	MIT	495582c5d5e2c5aed32cd4f555d445fcb620c7060188a7e2f5472b4ebdf556f8
@@ -69,6 +71,7 @@ kernels/gfx1201/k_gemv_q4_0_b8_fast.s	ROCm/plasm	03a86340fd07f29eeaeb0d4f21139b6
 kernels/gfx1201/k_gemv_q4_0_b8_k512.s	ROCm/plasm	03a86340fd07f29eeaeb0d4f21139b60143998b2	arch/gfx1201/engines/qwen4/kernels/k_gemv_q4_0_b8_k512.asm	MIT	e1a9e8d7dbe47c8c9667b4361e5c0181fc8c6226bacd78b1a41b39fb197f5927
 kernels/gfx1201/k_gemv_q4_0.s	ROCm/plasm	03a86340fd07f29eeaeb0d4f21139b60143998b2	arch/gfx1201/engines/qwen4/kernels/k_gemv_q4_0.asm	MIT	f9ffb3eebaf1e68addb7da591d11dcf14665d9223e70b5ede9d8c5d0cea3f320
 kernels/gfx1201/k_gemv_q8_b8_fast.s	ROCm/plasm	03a86340fd07f29eeaeb0d4f21139b60143998b2	arch/gfx1201/engines/qwen4/kernels/k_gemv_q8_b8_fast.asm	MIT	987642496893d2b7f93c50cf1fcc5a4b33ee59b9ffce6c6fc2ca303d8efdbeaa
+kernels/gfx1201/k_gemv_q8_b8_exact.s	ROCm/plasm	03a86340fd07f29eeaeb0d4f21139b60143998b2	arch/gfx1201/engines/qwen4/kernels/k_gemv_q8.asm	MIT	521be6e6896f769aec810aed9a826d3254178ffed23334dee55e5e271f9a0ef5
 kernels/gfx1201/k_gemv_q8_b8_k256.s	ROCm/plasm	03a86340fd07f29eeaeb0d4f21139b60143998b2	arch/gfx1201/engines/qwen4/kernels/k_gemv_q8_b8_k256.asm	MIT	2cf8309dcee489ed682b493ddb26c685dd030fa6058bfcd3e2429c23130d488c
 kernels/gfx1201/k_gemv_q8_b8_k8192.s	ROCm/plasm	03a86340fd07f29eeaeb0d4f21139b60143998b2	arch/gfx1201/engines/qwen4/kernels/k_gemv_q8_b8_k8192.asm	MIT	fca0a2bb29115eaea26ec999283f83b50a5957faf1409aa3b228aad4dc88817b
 kernels/gfx1201/k_gemv_q8.s	ROCm/plasm	03a86340fd07f29eeaeb0d4f21139b60143998b2	arch/gfx1201/engines/qwen4/kernels/k_gemv_q8.asm	MIT	cecbf8ebd515e995fe303e066d9119e5417e40b1df55a1d4c054e47ddc1535d0

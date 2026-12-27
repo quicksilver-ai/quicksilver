@@ -42,6 +42,7 @@ kernels/gfx1151/k_gemv_q4_0_b8_fast.s	gfx1151	k_gemv_q4_0_b8_fast	64	48	48	-	32	
 kernels/gfx1151/k_gemv_q4_0_b8_k512.s	gfx1151	k_gemv_q4_0_b8_k512	0	48	48	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
 kernels/gfx1151/k_gemv_q4_0.s	gfx1151	k_gemv_q4_0	0	32	32	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
 kernels/gfx1151/k_gemv_q8_b8_fast.s	gfx1151	k_gemv_q8_b8_fast	64	48	48	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
+kernels/gfx1151/k_gemv_q8_b8_exact.s	gfx1151	k_gemv_q8_b8_exact	0	48	48	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
 kernels/gfx1151/k_gemv_q8_b8_k256.s	gfx1151	k_gemv_q8_b8_k256	0	48	48	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
 kernels/gfx1151/k_gemv_q8_b8_k8192.s	gfx1151	k_gemv_q8_b8_k8192	256	48	48	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
 kernels/gfx1151/k_gemv_q8.s	gfx1151	k_gemv_q8	0	32	24	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
@@ -55,6 +56,7 @@ kernels/gfx1201/k_gemv_q4_0_b8_fast.s	gfx1201	k_gemv_q4_0_b8_fast	64	48	48	-	32	
 kernels/gfx1201/k_gemv_q4_0_b8_k512.s	gfx1201	k_gemv_q4_0_b8_k512	0	48	48	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
 kernels/gfx1201/k_gemv_q4_0.s	gfx1201	k_gemv_q4_0	0	32	32	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
 kernels/gfx1201/k_gemv_q8_b8_fast.s	gfx1201	k_gemv_q8_b8_fast	64	48	48	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
+kernels/gfx1201/k_gemv_q8_b8_exact.s	gfx1201	k_gemv_q8_b8_exact	0	48	48	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
 kernels/gfx1201/k_gemv_q8_b8_k256.s	gfx1201	k_gemv_q8_b8_k256	0	48	48	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
 kernels/gfx1201/k_gemv_q8_b8_k8192.s	gfx1201	k_gemv_q8_b8_k8192	256	48	48	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
 kernels/gfx1201/k_gemv_q8.s	gfx1201	k_gemv_q8	0	32	24	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x

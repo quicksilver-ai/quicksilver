@@ -87,7 +87,7 @@ Add `//folder` for a package inside a larger repository. Add `@version` for one 
 | `qpk lock` | Writes a new lock and downloads the packages. Run it after you edit `quickpack.yaml` by hand. Run `qpk install` afterwards to build them. |
 | `qpk install` | Installs and builds what the lock names, without optional weights. |
 | `qpk install --weight <name>` | Installs weights that the project marks as optional. `qpk uninstall --weight <name>` removes them again. |
-| `qpk update` | Moves to the newest versions that the list allows. Run `qpk install` afterwards to build them. |
+| `qpk update` | Moves to the newest versions that the list allows. It keeps the builds of unchanged packages and names the others. Run `qpk install` afterwards to build them. |
 | `qpk verify` | Compares the installed files with the lock, for this kind of computer. |
 | `qpk approve <name>` | Allows the build command of one package. |
 | `qpk --version` | Prints the version, and the commit that `qpk` was built from. |
@@ -204,7 +204,7 @@ First run `ssh-keygen -lf release.pub`. Continue only if its second field is equ
 
 The trusted keys file is `~/.config/qpk/allowed_signers`, or `$XDG_CONFIG_HOME/qpk/allowed_signers` if that variable is an absolute path. `qpk trust list` shows each publisher, key type and fingerprint. `qpk trust remove <publisher> --fingerprint SHA256:<base64>` removes one key and prints `removed 1 key(s) for <publisher>`. If the publisher has no key with that fingerprint, it stops with `qpk trust: no trusted key with fingerprint '<fingerprint>' found for publisher '<publisher>'`. A malformed one stops with `qpk trust: invalid --fingerprint`. Without `--fingerprint`, it removes all keys of that publisher.
 
-`qpk` refuses a trusted keys file with a bad line. Each command that reads the file stops and names the line, for example `qpk trust: refusing allowed_signers line 3: undecodable SSH public key for '<publisher>'`. Fix or delete that line in a text editor. Each line must be exactly `<publisher> <keytype> <base64>`.
+`qpk` refuses a trusted keys file with a bad line. Each command that reads the file stops and names the line, for example `qpk trust: refusing allowed_signers line 3: undecodable SSH public key for '<publisher>'`. Fix or delete that line in a text editor. Each key line must be exactly `<publisher> <keytype> <base64>`. Empty lines and lines that start with `#` are allowed.
 
 The checks need `ssh-keygen` from OpenSSH 8.2 or later. `qpk` builds from source without an error in these cases:
 

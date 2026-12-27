@@ -67,11 +67,10 @@ Without a version, `qpk` takes the newest commit of the branch `main`. To choose
 | quickmetal | Run `qpk add backend:metal`, then `qpk install` to build it. |
 | quickcuda | Run `qpk add backend:cuda` on a computer with an NVIDIA GPU, then `qpk install`. We have not tested this. |
 | qsrv, from quickserve | Fails ([#1784](https://github.com/quicksilver-ai/quicksilver/issues/1784)). |
-| quickbatch, quickdraft, quickllm, quickmlx, quickquant, quicktok, quickweights, mlx_stock_metal and the kernel groups except `common` | Fails ([#1784](https://github.com/quicksilver-ai/quicksilver/issues/1784)). |
-| quickformats, and the kernel group `common` | Downloads the source, but you cannot use it alone. |
+| quickbatch, quickdraft, quickformats, quickllm, quickmlx, quickquant, quicktok, quickweights, mlx_stock_metal and the kernel groups | Refused, because they are internal parts of this repository. |
 | quickhip, quickrdna4 | Not accepted as a backend. |
 
-For the packages that fail, clone the repository. To get `qsrv`, [build it](quickserve/README.md#build-it). To use a library, continue with the next section.
+For the packages that fail or are refused, clone the repository. To get `qsrv`, [build it](quickserve/README.md#build-it). To use a library, continue with the next section.
 
 ## Use a package from your project
 

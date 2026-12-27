@@ -730,26 +730,14 @@ echo "PASS 5: all 23 negative/security checks passed (archive traversal/links/du
 #    `mlx_serve_text` out-of-band adapter blocker (update once that blocker is resolved).
 qsrv_dir="$work/qsrv-closure"
 mkdir -p "$qsrv_dir"
-qsrv_paths=(
-  LICENSE
-  recipes
-  packages/quickserve
-  packages/quickengine
-  packages/quickstream
-  packages/quickformats
-  packages/quicktok
-  packages/fsopen
-  packages/qsyaml
-  packages/qsenv
-  packages/qsgate
-  packages/qslifecycle
-  packages/quickdevice
-  packages/quickpack
-  packages/quickplan
-  packages/quickterm
-  scripts/qpk-paths.tsv
-)
-tar -C "$root" -cf - "${qsrv_paths[@]}" | tar -C "$qsrv_dir" -xf -
+# The packages come from the build files: every "../<package>" that quickserve or one of its packages names.
+qsrv_pkgs=(packages/quickserve)
+for ((i = 0; i < ${#qsrv_pkgs[@]}; i++)); do # the list grows during the loop
+  while IFS= read -r dep; do
+    [[ " ${qsrv_pkgs[*]} " == *" packages/$dep "* ]] || qsrv_pkgs+=("packages/$dep")
+  done < <(grep -hoE '"\.\./[a-z0-9_]+' "$root/${qsrv_pkgs[i]}/build.zig" "$root/${qsrv_pkgs[i]}/build.zig.zon" | cut -c5- | sort -u)
+done
+tar -C "$root" -cf - LICENSE recipes scripts/qpk-paths.tsv "${qsrv_pkgs[@]}" | tar -C "$qsrv_dir" -xf -
 tar -C "$qsrv_dir" -czf "$work/qsrv-0.1.0-source.tar.gz" .
 qsrv_out=""
 qsrv_rc=0

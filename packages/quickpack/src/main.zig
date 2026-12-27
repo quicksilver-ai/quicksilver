@@ -31,11 +31,12 @@ const tools = @import("tools.zig");
 const cli_args = @import("cli_args.zig");
 const graph = @import("graph.zig");
 const patch_command = @import("patch_command.zig");
-const gc_mod = @import("gc.zig");
+const history = @import("history.zig");
 const global_store = @import("global_store.zig");
 const project_lock = @import("project_lock.zig");
 const receipt_mod = @import("receipt.zig");
 const inspect_mod = @import("inspect.zig");
+const package_arg = @import("package_arg.zig");
 const short_names = @import("short_names.zig");
 const zig_preflight = @import("zig_preflight.zig");
 const bin_links = @import("bin_links.zig");
@@ -238,19 +239,46 @@ fn cmdAdd(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     const explicit_ep = parsed.get("--endpoint");
     const no_install = parsed.has("--no-install");
 
-    const short_entry = short_names.lookup(spec_str);
-    const expanded_short: ?[]u8 = if (short_entry) |se|
-        try short_names.expandSpecAlloc(allocator, se)
-    else
-        null;
-    defer if (expanded_short) |es| allocator.free(es);
-    const effective_spec = expanded_short orelse spec_str;
+    const trust_pubs = try parseCliTrustPublishers(ctx, parsed);
+    defer trust.freeTrustOverrides(ctx.gpa, trust_pubs);
+
+    var gen = try fetcher.openGenerationWrite(allocator, io, ctx.cli_env.homeEnv(), ctx.global_dir);
+    defer gen.deinit();
+
+    var m = try parseManifestFromGen(allocator, &gen);
+    defer m.deinit();
+
+    // With `--name`, the user asks for an entry of that name, whatever is declared already.
+    const spec: package_arg.Spec = switch (package_arg.resolve(if (explicit_name == null) &m else null, spec_str)) {
+        .spec => |s| s,
+        .unknown => .{ .text = spec_str },
+        .declared => |name| {
+            const pin = try m.findDepConst(name).?.formatSourceDisplayAlloc(allocator);
+            defer allocator.free(pin);
+            std.debug.print(
+                "qpk add: '{s}' is already declared as {s}; to replace it, run `qpk remove {s}` first, or `qpk add` with the full package spec\n",
+                .{ name, pin, name },
+            );
+            if (explicit_kind != null or explicit_subdir != null or explicit_version != null or explicit_sha != null or explicit_build != null) {
+                return error.InvalidArgs;
+            }
+            if (no_install) return;
+            return runInstallWithGen(ctx, &gen, &m, null, .{
+                .mode = .install,
+                .explicit_ep = explicit_ep,
+                .no_modify_path = parsed.has("--no-modify-path"),
+                .trust_publishers = trust_pubs,
+                .allow_tty_trust_prompt = true,
+                .local_only = parsed.has("--local"),
+                .positionals = &.{name},
+            });
+        },
+    };
 
     if (!no_install) {
         const gh_api_off = if (ctx.cli_env.cfg.get(.qpk_github_api_url)) |u| std.mem.eql(u8, u, "off") else false;
-        const is_github_candidate = (short_entry != null or std.mem.startsWith(u8, effective_spec, "github:") or std.mem.startsWith(u8, effective_spec, "backend:")) and !gh_api_off;
-        const needs_zig = ((short_entry != null and short_entry.?.requires_zig) or
-            std.mem.startsWith(u8, effective_spec, "backend:") or
+        const is_github_candidate = (spec.short != null or spec.isBackend() or std.mem.startsWith(u8, spec.text, "github:")) and !gh_api_off;
+        const needs_zig = (spec.requiresZig() or
             (explicit_build != null and zig_preflight.commandUsesZig(explicit_build.?))) and !is_github_candidate;
         if (needs_zig) {
             const fb_bin = try home_env_mod.commandBinDirOptional(allocator, ctx.cli_env.homeEnv());
@@ -259,13 +287,13 @@ fn cmdAdd(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
         }
     }
 
-    var gen = try fetcher.openGenerationWrite(allocator, io, ctx.cli_env.homeEnv(), ctx.global_dir);
-    defer gen.deinit();
-
-    var m = try parseManifestFromGen(allocator, &gen);
-    defer m.deinit();
-
-    var dep = manifest.parseShorthandSpec(allocator, effective_spec, explicit_name, explicit_kind) catch |err| {
+    if (explicit_subdir) |sd| {
+        if (!manifest.isSafeSubdir(sd)) {
+            std.debug.print("qpk add: invalid --subdir '{s}' (path traversal, absolute path, backslash, NUL, or .git rejected)\n", .{sd});
+            return error.InvalidSubdir;
+        }
+    }
+    var dep = package_arg.parseSpec(allocator, spec, explicit_name, explicit_kind, explicit_subdir) catch |err| {
         if (err == error.UnsupportedBackendRdna) {
             std.debug.print("qpk add: AMD backends are excluded from this release\n", .{});
         } else if (err == error.InvalidSubdir) {
@@ -279,15 +307,6 @@ fn cmdAdd(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     };
     var dep_owned = true;
     errdefer if (dep_owned) dep.deinit(allocator);
-    if (explicit_subdir) |sd| {
-        if (!manifest.isSafeSubdir(sd)) {
-            std.debug.print("qpk add: invalid --subdir '{s}' (path traversal, absolute path, backslash, NUL, or .git rejected)\n", .{sd});
-            return error.InvalidSubdir;
-        }
-        const dup = try allocator.dupe(u8, sd);
-        if (dep.subdir) |old| allocator.free(old);
-        dep.subdir = dup;
-    }
     if (explicit_version) |ver| {
         manifest.applyExplicitSelectors(allocator, &dep.version, &dep.rev, &dep.ref_from_default, ver, null, null) catch |err| {
             if (err == error.ConflictingRevision) {
@@ -315,40 +334,17 @@ fn cmdAdd(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
         existing_lock.deinit();
     }
 
-    // When `--kind` was not specified on a `path` spec, inspect its `quickpack.yaml`
-    // directly (zero network, works both with and without `--no-install`).
-    if (explicit_kind == null and dep.source == .path) {
-        try dep_manifest.applyDeclaredPathKind(allocator, io, &dep);
-    }
-
-    // When `--kind` was not specified on a `git`/`github` spec (excluding `backend:*`),
-    // inspect the fetched package's `package.kind` in a disposable staging dir before
-    // writing `quickpack.yaml` (#1399).
-    if (explicit_kind == null and !no_install and (dep.source == .git or dep.source == .github) and !std.mem.startsWith(u8, spec_str, "backend:")) {
-        const hist = fetcher.pkg_journal_cfg.history_rel;
-        var hdir = try fsopen.makeDirBeneath(allocator, fsopen.CWD, hist, .{ .source = .project, .max_bytes = 0 });
-        hdir.close();
-        const probe_root = try activation.temporary(allocator, hist);
-        defer allocator.free(probe_root);
-        defer fsopen.deleteRelTreeBestEffort(allocator, probe_root);
-        var probed_entry = try fetcher.installDepWithOptions(allocator, io, &dep, "default", .{
-            .allow_resolution = true,
-            .store_root = probe_root,
-            .run_builds = false,
-            .enforce_approval = false,
-            .target_triple = .{ .backend = "default", .os = "linux", .arch = "x86_64" },
-            .tool_env = ctx.cli_env.toolEnv(),
-            .home_env = ctx.cli_env.homeEnv(),
-            .github_api_url = ctx.cli_env.cfg.get(.qpk_github_api_url),
+    if (explicit_kind == null) {
+        if (no_install and package_arg.kindNeedsFetch(&dep)) {
+            if (spec.short == null) std.debug.print(
+                "qpk add: --no-install does not download '{s}', so its kind is not known; added as '{s}' (pass --kind to change it)\n",
+                .{ dep.name, dep.kind.sectionPrefix() },
+            );
+        } else try applyDeclaredKind(ctx, &m, &dep, .{
+            .mode = .resolve_add,
+            .explicit_ep = explicit_ep,
+            .trust_publishers = trust_pubs,
         });
-        defer probed_entry.deinit(allocator);
-        const probed_pkg = try store.packagePath(allocator, probe_root, dep.kind, dep.name);
-        defer allocator.free(probed_pkg);
-        var pm_opt = try dep_manifest.loadDepManifestAt(allocator, io, probed_pkg);
-        defer if (pm_opt) |*pm| pm.deinit();
-        if (pm_opt) |*pm| {
-            if (pm.package_kind) |declared_kind| dep.kind = declared_kind;
-        }
     }
 
     const dep_name = try allocator.dupe(u8, dep.name);
@@ -365,8 +361,6 @@ fn cmdAdd(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
             std.debug.print("qpk: no project here: added for your user\n", .{});
         }
     } else {
-        const trust_pubs = try parseCliTrustPublishers(ctx, parsed);
-        defer trust.freeTrustOverrides(ctx.gpa, trust_pubs);
         const names = [_][]const u8{dep_name};
         try runInstallWithGen(ctx, &gen, &m, proposed, .{
             .mode = .resolve_add,
@@ -376,7 +370,6 @@ fn cmdAdd(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
             .allow_tty_trust_prompt = true,
             .local_only = parsed.has("--local"),
             .positionals = &names,
-            .inline_already_expanded = true,
             .source_spec = spec_str,
         });
     }
@@ -387,15 +380,34 @@ fn cmdAdd(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     }
 }
 
-/// Resolves a CLI dependency argument to a declared manifest dependency name,
-/// checking the literal argument first and then a short-name alias's package name
-/// (e.g. `qsrv` -> declared `quickserve`).
-fn findDeclaredDepOrAlias(m: *const manifest.Manifest, arg: []const u8) ?[]const u8 {
-    if (m.findDepConst(arg) != null) return arg;
-    if (short_names.lookup(arg)) |se| {
-        if (m.findDepConst(se.package_name) != null) return se.package_name;
-    }
-    return null;
+/// Reads the kind of a new dependency from its package, with the host and trusted publishers
+/// of the install that follows.
+fn applyDeclaredKind(ctx: *Ctx, m: *manifest.Manifest, dep: *manifest.DepSpec, opts: InstallOptions) !void {
+    if (!package_arg.kindNeedsFetch(dep)) return package_arg.applyDeclaredKind(ctx.gpa, ctx.io, dep, null);
+    var rc = try target_context.resolveTargetContext(ctx.gpa, ctx.io, ctx.cli_env.targetEnv(), m, opts.explicit_ep, opts.explicit_dev);
+    defer rc.deinit(ctx.gpa);
+    const triple = rc.triple();
+    try package_arg.applyDeclaredKind(ctx.gpa, ctx.io, dep, .{
+        // `qpk install` refuses a branch, tag or range without a lock, so it must not fetch one here.
+        .allow_resolution = opts.mode != .install,
+        .target_triple = triple,
+        .tool_env = ctx.cli_env.toolEnv(),
+        .home_env = ctx.cli_env.homeEnv(),
+        .github_api_url = ctx.cli_env.cfg.get(.qpk_github_api_url),
+        .from_source = opts.from_source,
+        // The install that follows asks about a new publisher; this download never does.
+        .prebuilt_host = prebuiltHostFromCtx(ctx, triple, &rc.probe.device_profile, opts.trust_publishers, false),
+    });
+}
+
+/// For commands that read the project: the declared name behind a package argument.
+fn declaredNameInProject(ctx: *Ctx, arg: []const u8) ![]const u8 {
+    if (package_arg.resolve(null, arg) == .unknown) return arg;
+    var gen = try fetcher.openGenerationRead(ctx.gpa, ctx.io);
+    defer gen.deinit();
+    var m_opt = try parseOptionalManifest(ctx.gpa, &gen);
+    defer if (m_opt) |*m| m.deinit();
+    return package_arg.declaredName(if (m_opt) |*m| m else null, arg);
 }
 
 fn cmdRemove(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
@@ -425,7 +437,7 @@ fn cmdRemove(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     defer m.deinit();
     const user_scope_gdir = try bin_links.detectUserScopeGlobalDir(allocator, io, ctx.cli_env.homeEnv(), ctx.global_dir);
     defer if (user_scope_gdir) |g| allocator.free(g);
-    const effective_name: []const u8 = findDeclaredDepOrAlias(&m, dep_name) orelse dep_name;
+    const effective_name = package_arg.declaredName(&m, dep_name);
     const removed_kind: manifest.DepKind = if (m.findDepConst(effective_name)) |d| d.kind else {
         if (user_scope_gdir) |gdir| {
             const stale_unlinked = try bin_links.removePackageBins(allocator, ctx.cli_env.homeEnv(), gdir, .lib, effective_name);
@@ -465,6 +477,12 @@ fn cmdRemove(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
             for (provided_backends) |pb| allocator.free(pb);
             if (provided_backends.len > 0) allocator.free(provided_backends);
         }
+        const cmd_dir = try home_env_mod.commandBinDirOptional(allocator, ctx.cli_env.homeEnv());
+        defer if (cmd_dir) |d| allocator.free(d);
+        const build_path = try zig_preflight.buildPathWithFallback(allocator, ctx.cli_env.buildPath(), cmd_dir);
+        defer if (build_path) |p| allocator.free(p);
+        var tool_env = ctx.cli_env.toolEnv();
+        if (build_path) |p| tool_env.path_override = p;
         _ = try fetcher.installTransactionalWithGen(allocator, io, &gen, &m, lock, &.{}, triple.backend, .{
             .remove_root = if (has_current_sec) effective_name else null,
             .preserve_section_build_mode = has_current_sec,
@@ -475,9 +493,9 @@ fn cmdRemove(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
             .use_shared_store = true,
             .provided_backends = @ptrCast(provided_backends),
             .inputs_digest = inputs,
-            .tool_env = ctx.cli_env.toolEnv(),
+            .tool_env = tool_env,
             .home_env = ctx.cli_env.homeEnv(),
-            .build_path = ctx.cli_env.buildPath(),
+            .build_path = build_path orelse ctx.cli_env.buildPath(),
             .github_api_url = ctx.cli_env.cfg.get(.qpk_github_api_url),
             .prebuilt_host = prebuiltHostFromCtx(ctx, triple, &rc.probe.device_profile, &.{}, false),
             .explicit_global_dir = ctx.global_dir,
@@ -520,12 +538,13 @@ fn cmdUninstall(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
 fn cmdUninstallWeight(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     const allocator = ctx.gpa;
     const io = ctx.io;
+    const cmd: []const u8 = if (parsed.spec.id == .remove) "remove" else "uninstall";
     const weight_name = parsed.get("--weight") orelse {
-        std.debug.print("qpk uninstall: missing required --weight <name>\n", .{});
+        std.debug.print("qpk {s}: missing required --weight <name>\n", .{cmd});
         return error.InvalidArgs;
     };
     if (!manifest.isSafeName(weight_name)) {
-        std.debug.print("qpk uninstall: invalid weight name '{s}'\n", .{weight_name});
+        std.debug.print("qpk {s}: invalid weight name '{s}'\n", .{ cmd, weight_name });
         return error.InvalidArgs;
     }
     const explicit_ep = parsed.get("--endpoint");
@@ -540,8 +559,8 @@ fn cmdUninstallWeight(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     if (m.findDepConst(weight_name)) |dep| {
         if (dep.kind == .weight and !dep.optional) {
             std.debug.print(
-                "qpk uninstall --weight: '{s}' is a required (non-optional) weight in {s}; use `qpk remove {s}` or mark it `optional: true`\n",
-                .{ weight_name, manifest.MANIFEST_FILE, weight_name },
+                "qpk {s} --weight: '{s}' is a required (non-optional) weight in {s}; use `qpk remove {s}` or mark it `optional: true`\n",
+                .{ cmd, weight_name, manifest.MANIFEST_FILE, weight_name },
             );
             return error.InvalidArgs;
         }
@@ -558,7 +577,8 @@ fn cmdUninstallWeight(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     recipe.printDeviceSummaryLine(triple, &rc.probe);
 
     const sec = lock.sectionFor(triple) orelse {
-        std.debug.print("qpk uninstall --weight: weight '{s}' is not installed (no lock section for {s}/{s}/{s})\n", .{
+        std.debug.print("qpk {s} --weight: weight '{s}' is not installed (no lock section for {s}/{s}/{s})\n", .{
+            cmd,
             weight_name,
             triple.backend,
             triple.os,
@@ -567,11 +587,12 @@ fn cmdUninstallWeight(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
         return error.UnknownDependency;
     };
     const existing_entry = sec.findEntry(weight_name) orelse {
-        std.debug.print("qpk uninstall --weight: weight '{s}' is not installed\n", .{weight_name});
+        std.debug.print("qpk {s} --weight: weight '{s}' is not installed\n", .{ cmd, weight_name });
         return error.UnknownDependency;
     };
     if (existing_entry.kind != .weight) {
-        std.debug.print("qpk uninstall --weight: '{s}' is installed as '{s}', not a weight\n", .{
+        std.debug.print("qpk {s} --weight: '{s}' is installed as '{s}', not a weight\n", .{
+            cmd,
             weight_name,
             existing_entry.kind.sectionPrefix(),
         });
@@ -581,8 +602,8 @@ fn cmdUninstallWeight(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     if (try fetcher.findRequiredWeightOwnerInModels(allocator, io, lock, weight_name)) |owner_model| {
         defer allocator.free(owner_model);
         std.debug.print(
-            "qpk uninstall --weight: '{s}' is a required (non-optional) weight of installed model '{s}'\n",
-            .{ weight_name, owner_model },
+            "qpk {s} --weight: '{s}' is a required (non-optional) weight of installed model '{s}'\n",
+            .{ cmd, weight_name, owner_model },
         );
         return error.InvalidArgs;
     }
@@ -601,6 +622,12 @@ fn cmdUninstallWeight(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
         for (provided_backends) |pb| allocator.free(pb);
         if (provided_backends.len > 0) allocator.free(provided_backends);
     }
+    const cmd_dir = try home_env_mod.commandBinDirOptional(allocator, ctx.cli_env.homeEnv());
+    defer if (cmd_dir) |d| allocator.free(d);
+    const build_path = try zig_preflight.buildPathWithFallback(allocator, ctx.cli_env.buildPath(), cmd_dir);
+    defer if (build_path) |p| allocator.free(p);
+    var tool_env = ctx.cli_env.toolEnv();
+    if (build_path) |p| tool_env.path_override = p;
 
     _ = try fetcher.installTransactionalWithGen(allocator, io, &gen, &m, lock, &.{}, triple.backend, .{
         .remove_weight = weight_name,
@@ -612,9 +639,9 @@ fn cmdUninstallWeight(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
         .use_shared_store = true,
         .provided_backends = @ptrCast(provided_backends),
         .inputs_digest = inputs,
-        .tool_env = ctx.cli_env.toolEnv(),
+        .tool_env = tool_env,
         .home_env = ctx.cli_env.homeEnv(),
-        .build_path = ctx.cli_env.buildPath(),
+        .build_path = build_path orelse ctx.cli_env.buildPath(),
         .github_api_url = ctx.cli_env.cfg.get(.qpk_github_api_url),
         .prebuilt_host = prebuiltHostFromCtx(ctx, triple, &rc.probe.device_profile, &.{}, false),
     });
@@ -624,7 +651,14 @@ fn cmdUninstallWeight(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
         return;
     }
 
-    _ = try fetcher.purgeWeightHistoryClones(allocator, weight_name);
+    const what = try std.fmt.allocPrint(allocator, "uninstalled weight '{s}', but older copies may still use disk space", .{weight_name});
+    defer allocator.free(what);
+    try fetcher.afterCommit(freeWeightSpace(ctx, weight_name, prepared_hex_opt), what, "qpk gc && qpk store gc");
+}
+
+fn freeWeightSpace(ctx: *Ctx, weight_name: []const u8, prepared_hex_opt: ?[64]u8) !void {
+    const allocator = ctx.gpa;
+    _ = try history.drop(allocator, ctx.io, weight_name);
 
     if (prepared_hex_opt) |hex| {
         const outcome = try global_store.tryReclaimSrcIfUnreferenced(allocator, ctx.cli_env.homeEnv(), &hex);
@@ -665,7 +699,6 @@ const InstallOptions = struct {
     rebuild: bool = false,
     request: ?@import("approval.zig").Request = null,
     positionals: []const []const u8 = &.{},
-    inline_already_expanded: bool = false,
     source_spec: ?[]const u8 = null,
 };
 
@@ -751,56 +784,23 @@ fn cmdApprove(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
             .request = .{ .name = arg },
         });
     }
-    if (manifest.looksLikeShorthandSpec(arg)) {
-        const specs = [_][]const u8{arg};
-        return runInstall(ctx, .{
-            .mode = .resolve_add,
-            .explicit_ep = parsed.get("--endpoint"),
-            .explicit_dev = parsed.get("--device"),
-            .trust_publishers = trust_pubs,
-            .allow_tty_trust_prompt = true,
-            .request = .{ .name = "", .include_transitive = true },
-            .positionals = &specs,
-        });
-    }
-    if (short_names.lookup(arg) != null) {
-        var gen = try fetcher.openGenerationWrite(ctx.gpa, ctx.io, ctx.cli_env.homeEnv(), ctx.global_dir);
-        defer gen.deinit();
-        var m_opt = try parseOptionalManifest(ctx.gpa, &gen);
-        defer if (m_opt) |*m| m.deinit();
-        const declared_name: ?[]const u8 = if (m_opt) |*m| findDeclaredDepOrAlias(m, arg) else null;
-        if (declared_name == null) {
-            const specs = [_][]const u8{arg};
-            return runInstallWithGen(ctx, &gen, if (m_opt) |*m| m else null, null, .{
-                .mode = .resolve_add,
-                .explicit_ep = parsed.get("--endpoint"),
-                .explicit_dev = parsed.get("--device"),
-                .trust_publishers = trust_pubs,
-                .allow_tty_trust_prompt = true,
-                .request = .{ .name = "", .include_transitive = true },
-                .positionals = &specs,
-            });
-        }
-        return runInstallWithGen(ctx, &gen, if (m_opt) |*m| m else null, null, .{
-            .mode = .install,
-            .explicit_ep = parsed.get("--endpoint"),
-            .explicit_dev = parsed.get("--device"),
-            .trust_publishers = trust_pubs,
-            .allow_tty_trust_prompt = true,
-            .request = .{ .name = declared_name.? },
-        });
-    }
-    if (!manifest.isSafeName(arg)) {
+    if (package_arg.resolve(null, arg) == .unknown and !manifest.isSafeName(arg)) {
         std.debug.print("qpk approve: invalid dependency name '{s}'\n", .{arg});
         return error.InvalidArgs;
     }
-    return runInstall(ctx, .{
-        .mode = .install,
+    var gen = try fetcher.openGenerationWrite(ctx.gpa, ctx.io, ctx.cli_env.homeEnv(), ctx.global_dir);
+    defer gen.deinit();
+    var m = try parseManifestFromGen(ctx.gpa, &gen);
+    defer m.deinit();
+    const is_spec = package_arg.resolve(&m, arg) == .spec;
+    return runInstallWithGen(ctx, &gen, &m, null, .{
+        .mode = if (is_spec) .resolve_add else .install,
         .explicit_ep = parsed.get("--endpoint"),
         .explicit_dev = parsed.get("--device"),
         .trust_publishers = trust_pubs,
         .allow_tty_trust_prompt = true,
-        .request = .{ .name = arg },
+        .request = if (is_spec) .{ .name = "", .include_transitive = true } else .{ .name = arg },
+        .positionals = if (is_spec) &.{arg} else &.{},
     });
 }
 
@@ -834,16 +834,13 @@ fn runInstallWithGen(
 
     var filter_names: std.ArrayListUnmanaged([]const u8) = .empty;
     defer filter_names.deinit(allocator);
-    var inline_specs: std.ArrayListUnmanaged([]const u8) = .empty;
+    var inline_specs: std.ArrayListUnmanaged(package_arg.Spec) = .empty;
     defer inline_specs.deinit(allocator);
+    const has_args = opts.positionals.len != 0;
 
-    for (opts.positionals) |arg| {
-        if (!opts.inline_already_expanded and !allow_update and mode != .lock and manifest.looksLikeShorthandSpec(arg)) {
-            try inline_specs.append(allocator, arg);
-        } else if (mode == .lock and manifest.looksLikeShorthandSpec(arg)) {
-            return error.InvalidArgs;
-        } else {
-            try filter_names.append(allocator, arg);
+    if (mode == .lock) {
+        for (opts.positionals) |arg| {
+            if (manifest.looksLikeShorthandSpec(arg)) return error.InvalidArgs;
         }
     }
 
@@ -852,10 +849,10 @@ fn runInstallWithGen(
         std.debug.print("qpk: --allow-builds cannot be used with resolving commands (lock, add, update); lock first, then run `qpk install --allow-builds`\n", .{});
         return error.InvalidArgs;
     }
-    if (mode == .lock and (frozen or offline or inline_specs.items.len != 0 or request != null)) return error.InvalidArgs;
-    if (request != null and (allow_builds or frozen or offline or (filter_names.items.len != 0 and mode != .resolve_add))) return error.InvalidArgs;
+    if (mode == .lock and (frozen or offline or request != null)) return error.InvalidArgs;
+    if (request != null and (allow_builds or frozen or offline or (has_args and mode != .resolve_add))) return error.InvalidArgs;
     if (opts.weight_name) |wname| {
-        if (mode != .install or frozen or request != null or inline_specs.items.len != 0 or filter_names.items.len != 0) {
+        if (mode != .install or frozen or request != null or has_args) {
             std.debug.print("qpk install --weight: cannot be combined with positional packages or --frozen\n", .{});
             return error.InvalidArgs;
         }
@@ -865,7 +862,7 @@ fn runInstallWithGen(
         }
     }
     const locked_mode = (frozen or offline) and opts.weight_name == null;
-    if (locked_mode and (allow_update or inline_specs.items.len != 0 or filter_names.items.len != 0)) return error.InvalidArgs;
+    if (locked_mode and (allow_update or has_args)) return error.InvalidArgs;
     const reader_cmd: lock_reader.Command = switch (mode) {
         .install => if (request != null) .approve else if (locked_mode) .install_locked else .install,
         .lock => .lock,
@@ -880,32 +877,31 @@ fn runInstallWithGen(
     defer if (owned_m) |*om| om.deinit();
     const m: *manifest.Manifest = preloaded_m orelse &owned_m.?;
 
-    // Expand first-party short names (e.g. `qpk install qsrv`) into inline pinned specs
-    // when not already present by that exact name in `quickpack.yaml`.
-    var expanded_short_specs: std.ArrayListUnmanaged([]u8) = .empty;
-    defer {
-        for (expanded_short_specs.items) |s| allocator.free(s);
-        expanded_short_specs.deinit(allocator);
-    }
-    var needs_zig_preflight = false;
-    if (!opts.inline_already_expanded and !allow_update and mode != .lock and filter_names.items.len > 0) {
-        var remaining_filters: std.ArrayListUnmanaged([]const u8) = .empty;
-        errdefer remaining_filters.deinit(allocator);
-        for (filter_names.items) |arg| {
-            if (m.findDepConst(arg) == null) {
-                if (short_names.lookup(arg)) |entry| {
-                    const expanded = try short_names.expandSpecAlloc(allocator, entry);
-                    errdefer allocator.free(expanded);
-                    try expanded_short_specs.append(allocator, expanded);
-                    try inline_specs.append(allocator, expanded);
-                    if (entry.requires_zig) needs_zig_preflight = true;
-                    continue;
-                }
-            }
-            try remaining_filters.append(allocator, arg);
+    // `lock` and `update` take only names; a name that is not declared is refused below.
+    const takes_specs = mode == .install or mode == .resolve_add;
+    for (opts.positionals) |arg| {
+        switch (package_arg.resolve(m, arg)) {
+            .declared => |name| try filter_names.append(allocator, name),
+            .unknown => try filter_names.append(allocator, arg),
+            .spec => |spec| if (takes_specs)
+                try inline_specs.append(allocator, spec)
+            else
+                try filter_names.append(allocator, arg),
         }
-        filter_names.deinit(allocator);
-        filter_names = remaining_filters;
+    }
+    if (request) |*r| r.name = package_arg.declaredName(m, r.name);
+    var needs_zig_preflight = false;
+    const fb_bin_dir = try home_env_mod.commandBinDirOptional(allocator, ctx.cli_env.homeEnv());
+    defer if (fb_bin_dir) |b| allocator.free(b);
+    const gh_api_off = if (ctx.cli_env.cfg.get(.qpk_github_api_url)) |u| std.mem.eql(u8, u, "off") else false;
+    const eager_github_zig = opts.from_source or gh_api_off;
+    // The kind of a new package comes from a download, so a missing Zig is reported before it.
+    if (eager_github_zig and mode == .install and request == null and !no_build) {
+        for (inline_specs.items) |spec| {
+            if (!spec.requiresZig()) continue;
+            _ = try zig_preflight.ensurePinnedZig(allocator, io, ctx.cli_env.toolEnv(), fb_bin_dir);
+            break;
+        }
     }
 
     // Resolve inline specs in memory and write `quickpack.yaml` only after commit.
@@ -917,15 +913,15 @@ fn runInstallWithGen(
         var names: std.StringHashMapUnmanaged(void) = .empty;
         defer names.deinit(allocator);
         for (inline_specs.items) |spec| {
-            if (std.mem.startsWith(u8, spec, "backend:")) needs_zig_preflight = true;
-            var dep = manifest.parseShorthandSpec(allocator, spec, null, null) catch |err| {
+            if (spec.requiresZig()) needs_zig_preflight = true;
+            var dep = package_arg.parseSpec(allocator, spec, null, null, null) catch |err| {
                 if (err == error.UnsupportedBackendRdna) {
                     std.debug.print("qpk install: AMD backends are excluded from this release\n", .{});
                 }
                 return err;
             };
             errdefer dep.deinit(allocator);
-            try dep_manifest.applyDeclaredPathKind(allocator, io, &dep);
+            try applyDeclaredKind(ctx, m, &dep, opts);
             if ((try names.getOrPut(allocator, dep.name)).found_existing) return error.DuplicateDependency;
             try filter_names.append(allocator, dep.name);
             if (request != null and request.?.name.len == 0) {
@@ -1040,20 +1036,23 @@ fn runInstallWithGen(
         }
     } else {
         inputs = try resolution.prepare(m);
+        if (offline) {
+            // Only `--weight` gets here. Its files come from the shared store by the digest in the
+            // lock, so the manifest and the patches must still be those of the lock (#1940). The
+            // other packages stay as they are; the store need not hold them.
+            const fm = try resolution.checkFingerprint(&lf, m, triple, null, "qpk");
+            _ = try resolution.preflight(io, &lf, fm.section, m, triple, fm.expected, false, null);
+        }
     }
 
     // Run the pre-download Zig version check ONLY when builds will actually execute
     // (never on a warm locked store replay or `--no-build`), and before any network fetch.
-    // Also augment build PATH identically for `qpk approve` and `qpk install` when `zig`
-    // lives in `~/.local/bin` (off `PATH`) so approval digests always match.
-    var augmented_build_path: ?[]u8 = null;
-    defer if (augmented_build_path) |p| allocator.free(p);
+    // Every command uses the same build PATH when `zig` lives in `~/.local/bin` (off `PATH`), so
+    // that permits match and `add` and `update` find the builds of `install`.
     var effective_tool_env = ctx.cli_env.toolEnv();
-    const fb_bin_dir = try home_env_mod.commandBinDirOptional(allocator, ctx.cli_env.homeEnv());
-    defer if (fb_bin_dir) |b| allocator.free(b);
+    const augmented_build_path = try zig_preflight.buildPathWithFallback(allocator, ctx.cli_env.buildPath(), fb_bin_dir);
+    defer if (augmented_build_path) |p| allocator.free(p);
     if (effective_run_builds and resolved_weight == null) {
-        const gh_api_off = if (ctx.cli_env.cfg.get(.qpk_github_api_url)) |u| std.mem.eql(u8, u, "off") else false;
-        const eager_github_zig = opts.from_source or gh_api_off;
         if (needs_zig_preflight and !eager_github_zig) {
             // Short-name `github:` installs may resolve to a ready-built archive that needs no Zig;
             // `fetcher.zig` runs `ensurePinnedZig` immediately before building if it falls back to source (#1641).
@@ -1084,12 +1083,7 @@ fn runInstallWithGen(
         }
     }
     if ((effective_run_builds or request != null) and resolved_weight == null) {
-        if (try zig_preflight.fallbackBinDirHasZig(allocator, ctx.cli_env.buildPath(), fb_bin_dir)) {
-            if (fb_bin_dir) |b| {
-                augmented_build_path = try std.fmt.allocPrint(allocator, "{s}:{s}", .{ b, ctx.cli_env.buildPath() });
-                effective_tool_env.path_override = augmented_build_path.?;
-            }
-        }
+        if (augmented_build_path) |p| effective_tool_env.path_override = p;
     }
 
     const provided_backends = try m.providedBackendsAlloc(allocator);
@@ -1598,11 +1592,12 @@ fn cmdInspect(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
                 };
             }
         }
-    } else if (target_opt) |dep_name| {
-        if (!manifest.isSafeName(dep_name)) {
-            std.debug.print("qpk inspect: invalid target name '{s}'\n", .{dep_name});
+    } else if (target_opt) |target| {
+        if (!manifest.isSafeName(target)) {
+            std.debug.print("qpk inspect: invalid target name '{s}'\n", .{target});
             return error.InvalidArgs;
         }
+        const dep_name = try declaredNameInProject(ctx, target);
         target_label_owned = try allocator.dupe(u8, dep_name);
 
         var gen = try fetcher.openGenerationRead(allocator, io);
@@ -1962,7 +1957,7 @@ fn cmdVerify(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
             }
             return err;
         };
-        _ = try resolution.checkEntryBuiltMatches(
+        const inputs = try resolution.checkEntryBuiltMatches(
             allocator,
             io,
             s,
@@ -1972,10 +1967,17 @@ fn cmdVerify(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
             pkg,
             triple,
         );
-        var digest_out = try fetcher.verifyLockedDigest(allocator, pkg, e, active_sec.key, if (rec_opt) |*r| r else null, true);
+        var digest_out = try fetcher.verifyLockedDigest(allocator, pkg, e, active_sec.key, if (rec_opt) |*r| r else null);
         defer digest_out.deinit(allocator);
         switch (digest_out) {
-            .match => {},
+            .match => if (!resolution.isBuiltFrom(if (rec_opt) |*r| r else null, e, inputs)) {
+                std.debug.print("qpk verify: FAIL {s} was built with another build command; run `qpk install`\n", .{e.name});
+                return error.NotBuilt;
+            },
+            .not_built => {
+                std.debug.print("qpk verify: FAIL {s} is not built; run `qpk install`\n", .{e.name});
+                return error.NotBuilt;
+            },
             .mismatch => |mm| {
                 std.debug.print("qpk verify: FAIL {s} ({s}): expected {s}, got {s}\n", .{ e.name, pkg.path, mm.expected, mm.actual });
                 return error.HashMismatch;
@@ -2119,10 +2121,11 @@ fn verifyEntryDigest(
     pkg: *const store.Dir,
     rec_opt: ?*const receipt_mod.Receipt,
 ) !void {
-    var digest_out = try fetcher.verifyLockedDigest(allocator, pkg, e, section_key, rec_opt, true);
+    var digest_out = try fetcher.verifyLockedDigest(allocator, pkg, e, section_key, rec_opt);
     defer digest_out.deinit(allocator);
     switch (digest_out) {
-        .match => {},
+        // The callers read the source of the package, which is complete without a build.
+        .match, .not_built => {},
         .mismatch => |mm| {
             printDigestMismatch(cmd, e, mm);
             return error.HashMismatch;
@@ -2637,6 +2640,8 @@ fn validatePublishPackage(
     env_map: *const std.process.Environ.Map,
     stage_dir: []const u8,
     worktree_top: []const u8,
+    commit_sha: []const u8,
+    gitlinks: []const []const u8,
     remote: []const u8,
     odb_tree_root: []const u8,
     pkg_rel: []const u8,
@@ -2746,6 +2751,7 @@ fn validatePublishPackage(
             target_ver,
             git_tag,
             is_scoped,
+            gitlinks,
             stage_dir,
             arch_path,
             tool_env,
@@ -2902,6 +2908,21 @@ fn validatePublishPackage(
     } else if (lic_s.len == 0 or license.classifySpdx(lic_s) == .unknown_or_missing) {
         std.debug.print("qpk publish: package.license must be a valid SPDX license identifier (found '{s}')\n", .{lic_s});
         return error.InvalidLicensePolicy;
+    }
+
+    if (source_archive_path == null) {
+        try publish_release.buildAndVerifyAutoSourceArchive(
+            allocator,
+            io,
+            worktree_top,
+            odb_tree_root,
+            pkg_rel,
+            m.name,
+            commit_sha,
+            gitlinks,
+            stage_dir,
+            tools.EnvLookup.fromEnvironMap(env_map),
+        );
     }
 
     if (has_build_zig) {
@@ -3189,6 +3210,11 @@ fn cmdPublish(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
 
     const inspect_root = try std.fmt.allocPrint(allocator, "{s}/tree", .{stage_dir});
     defer allocator.free(inspect_root);
+    var gitlinks: std.ArrayList([]u8) = .empty;
+    defer {
+        for (gitlinks.items) |g| allocator.free(g);
+        gitlinks.deinit(allocator);
+    }
     try publish_odb.extractCommitTreeFromOdb(
         allocator,
         io,
@@ -3197,6 +3223,7 @@ fn cmdPublish(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
         wt.head,
         inspect_root,
         &discovered,
+        &gitlinks,
     );
 
     if (discovered.items.len == 0) {
@@ -3294,6 +3321,8 @@ fn cmdPublish(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
             env_map,
             stage_dir,
             wt.top,
+            wt.head,
+            gitlinks.items,
             remote,
             inspect_root,
             rel,
@@ -3358,6 +3387,12 @@ fn cmdPublish(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
             ctx.cli_env.toolEnv(),
         );
         defer if (remote_slug) |s| allocator.free(s);
+        const asset_rel = packages.items[0].rel;
+        const asset_pkg_dir = if (std.mem.eql(u8, asset_rel, "."))
+            try allocator.dupe(u8, inspect_root)
+        else
+            try std.fmt.allocPrint(allocator, "{s}/{s}", .{ inspect_root, asset_rel });
+        defer allocator.free(asset_pkg_dir);
         try publish_release.validatePublishExtraAssets(
             allocator,
             io,
@@ -3365,6 +3400,7 @@ fn cmdPublish(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
             packages.items[0].version,
             packages.items[0].package_kind,
             packages.items[0].tag_prefix,
+            asset_pkg_dir,
             inspect_root,
             remote_slug,
             stage_dir,
@@ -3867,10 +3903,10 @@ fn scanLockedEntries(
                 continue;
             },
         };
-        var digest_out = try fetcher.verifyLockedDigest(gpa, pkg, le, section_key, &rec, true);
+        var digest_out = try fetcher.verifyLockedDigest(gpa, pkg, le, section_key, &rec);
         defer digest_out.deinit(gpa);
         switch (digest_out) {
-            .match => {},
+            .match, .not_built => {},
             .mismatch => |mm| {
                 printDigestMismatch("qpk scan", le, mm);
                 std.debug.print("[HIGH] {s} (digest-mismatch): HashMismatch against locked target section\n", .{pkg.path});
@@ -3891,14 +3927,18 @@ fn scanLockedEntries(
 
 fn verifyStoreTrusted(
     gpa: std.mem.Allocator,
+    io: std.Io,
     store_root_path: []const u8,
     entries: []const manifest.LockEntry,
     target_os: []const u8,
+    section: ?*const manifest.LockSection,
+    project: ?*const manifest.Manifest,
     trusted_files: *std.StringHashMapUnmanaged(void),
 ) !void {
     const wired_kinds = [_]manifest.DepKind{ .backend, .kernel };
-    try fetcher.verifyGenerationEntries(gpa, manifest.STORE_DIR, entries, target_os, &wired_kinds, true);
+    try fetcher.verifyGenerationEntries(gpa, manifest.STORE_DIR, entries, target_os, &wired_kinds);
     try fetcher.runtimeLibrariesEntries(gpa, store_root_path, entries, target_os, null, trusted_files);
+    if (section) |sec| try fetcher.trustAcceptedNativeFiles(gpa, io, store_root_path, sec, project, trusted_files);
 }
 
 /// Single owner for `qpk scan` lockfile validation and verified-store native trust.
@@ -3974,7 +4014,8 @@ fn buildScanTrust(
     }
 
     const verify_ok = blk_v: {
-        verifyStoreTrusted(gpa, store_root_path, sel.entries, sel.target_os, &out.trusted_files) catch |err| {
+        const section = if (sel.section_key) |key| lf.findSection(key) else null;
+        verifyStoreTrusted(gpa, io, store_root_path, sel.entries, sel.target_os, section, m_opt, &out.trusted_files) catch |err| {
             if (err == error.OutOfMemory) return err;
             clearTrustedSet(gpa, &out.trusted_files);
             std.debug.print("qpk scan: store verification failed ({s}); trusting no store binaries\n", .{@errorName(err)});
@@ -4152,7 +4193,7 @@ fn cmdVersion(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
 
 fn cmdGc(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     const dry = parsed.has("--dry-run");
-    const report = try gc_mod.collect(ctx.gpa, ctx.io, dry, ctx.cli_env.homeEnv(), ctx.global_dir);
+    const report = try history.collect(ctx.gpa, ctx.io, dry, ctx.cli_env.homeEnv(), ctx.global_dir);
     std.debug.print("qpk gc: eligible={d} removed={d} kept={d}\n", .{ report.eligible, report.removed, report.kept });
 }
 
@@ -4177,11 +4218,11 @@ fn cmdTree(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
 }
 
 fn cmdWhy(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
-    return graph.run(ctx.gpa, ctx.io, .why, parsed.positional(0).?, null, ctx.cli_env.targetEnv(), null);
+    return graph.run(ctx.gpa, ctx.io, .why, try declaredNameInProject(ctx, parsed.positional(0).?), null, ctx.cli_env.targetEnv(), null);
 }
 
 fn cmdPath(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
-    return graph.run(ctx.gpa, ctx.io, .path, parsed.positional(0).?, parsed.get("--from"), ctx.cli_env.targetEnv(), ctx.global_dir);
+    return graph.run(ctx.gpa, ctx.io, .path, try declaredNameInProject(ctx, parsed.positional(0).?), parsed.get("--from"), ctx.cli_env.targetEnv(), ctx.global_dir);
 }
 
 fn cmdStorePath(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
@@ -4209,9 +4250,9 @@ fn cmdStoreGc(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
 }
 
 fn runPatchOp(ctx: *Ctx, op: patch_command.Op, parsed: *const cli_args.Parsed) anyerror!void {
-    const dep = parsed.positional(0).?;
+    const dep_arg = parsed.positional(0).?;
     const target_or_path = parsed.positional(1);
-    if (!manifest.isSafeName(dep)) return error.InvalidArgs;
+    if (!manifest.isSafeName(dep_arg)) return error.InvalidArgs;
     var gen = if (op == .list)
         try fetcher.openGenerationRead(ctx.gpa, ctx.io)
     else
@@ -4219,6 +4260,7 @@ fn runPatchOp(ctx: *Ctx, op: patch_command.Op, parsed: *const cli_args.Parsed) a
     defer gen.deinit();
     var project = try parseManifestFromGen(ctx.gpa, &gen);
     defer project.deinit();
+    const dep = package_arg.declaredName(&project, dep_arg);
     var res = try patch_command.run(ctx.gpa, ctx.io, &gen, &project, op, dep, target_or_path, ctx.cli_env.targetEnv());
     defer res.deinit(ctx.gpa);
     if (res.mutated) {
@@ -4292,8 +4334,7 @@ fn cmdClean(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     }
     try activation.Generation.clearProject(ctx.gpa, ctx.io, fetcher.pkg_journal_cfg);
     if (user_scope_gdir) |gdir| {
-        const sres = try bin_links.reconcileGlobalBins(ctx.gpa, ctx.io, ctx.cli_env.homeEnv(), gdir, &.{});
-        try bin_links.clearBinsDirty(ctx.gpa, gdir);
+        const sres = try bin_links.linkAfterCommit(ctx.gpa, ctx.io, ctx.cli_env.homeEnv(), gdir, &.{}, "", true);
         if (sres.unlinked > 0) {
             std.debug.print("qpk: unlinked {d} command(s)\n", .{sres.unlinked});
         }
@@ -4652,7 +4693,7 @@ fn enterGlobalProjectIfRequested(
     // inline specs or known first-party short names.
     const auto_init = parsed.spec.id == .add or ((parsed.spec.id == .install or parsed.spec.id == .approve) and blk_in: {
         for (parsed.positionals.items) |pos| {
-            if (manifest.looksLikeShorthandSpec(pos) or short_names.lookup(pos) != null) break :blk_in true;
+            if (package_arg.resolve(null, pos) == .spec) break :blk_in true;
         }
         break :blk_in false;
     });
