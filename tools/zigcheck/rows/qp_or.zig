@@ -1363,13 +1363,6 @@ pub const rows = [_]Row{
                 .remover = "none: scanner structured read-error result",
             },
             .{
-                .site = .{ .path = "packages/quickpack/src/scanner.zig", .decl = "realpathAlloc" },
-                .name = "catch",
-                .count = 1,
-                .reason = "returns null on allocation failure in scanner realpath helper",
-                .remover = "none: scanner path normalization helper",
-            },
-            .{
                 .site = .{ .path = "packages/quickpack/src/scanner.zig", .decl = "scanDirFdRec" },
                 .name = "catch",
                 .count = 3,
