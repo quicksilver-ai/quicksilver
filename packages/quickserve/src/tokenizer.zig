@@ -111,6 +111,14 @@ pub const DecodeStream = union(enum) {
         };
     }
 
+    /// Whether tokens were fed whose text is not returned yet (an incomplete character).
+    pub fn holdsText(self: *const DecodeStream) bool {
+        return switch (self.*) {
+            .quicktok => |*ds| ds.holds_text,
+            .mock => false,
+        };
+    }
+
     /// Reset rolling decode state when crossing a `<think>` / `</think>` control-token boundary.
     pub fn reset(self: *DecodeStream) void {
         switch (self.*) {
@@ -283,6 +291,10 @@ pub const Tokenizer = union(enum) {
 pub const ToolChoice = qt.ToolChoice;
 pub const ToolDialect = qt.ToolDialect;
 pub const ParsedToolCall = qt.ParsedToolCall;
+pub const ReadStatus = qt.ReadStatus;
+pub const CallSpan = qt.CallSpan;
+pub const TextEnd = qt.TextEnd;
+pub const ParsedToolResult = qt.ParsedToolResult;
 pub const ForcedTool = qt.ForcedTool;
 pub const ToolScan = qt.ToolScan;
 pub const detectToolDialect = qt.detectToolDialect;
@@ -296,6 +308,8 @@ pub const streamShouldBufferForTools = qt.streamShouldBufferForTools;
 pub const toolCallFinishReason = qt.toolCallFinishReason;
 pub const shouldParseToolCalls = qt.shouldParseToolCalls;
 pub const forcedToolOpenerAlloc = qt.forcedToolOpenerAlloc;
+
+pub const validateTemplateKwargs = qt.validateTemplateKwargs;
 
 pub fn validateToolChoice(val: std.json.Value) TemplateRenderError!ToolChoice {
     return qt.validateToolChoice(val) catch |err| switch (err) {

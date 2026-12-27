@@ -14,8 +14,8 @@ libs:
     version: "^0.1.0"
   mlx_serve_text:
     source: github
-    repo: ddalcu/mlx-serve
-    rev: "22aff56d1b93977a0e9df19c7b7681f4598f1280"
+    repo: davidtai/mlx-serve
+    rev: "7ccc619333f4962356de669edf7d13526c1c7c16"
     files:
       - src/sdk/tokenizer
       - src/sdk/grammar

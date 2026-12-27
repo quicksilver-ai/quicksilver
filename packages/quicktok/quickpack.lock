@@ -6,124 +6,124 @@ sections:
     os: linux
     arch: arm64
     build_mode: no-build
-    resolution: "7d06c44cb4e7d52115937a544312755d76629127c33e3c355662dbb091efa24f"
+    resolution: "e8bf29a06132027a4423d3f0e209b29f37932fd11e8d5f5ab2805efec36c248c"
     packages:
       mlx_serve_text:
         kind: libs
         source: github
-        resolved: git+https://github.com/ddalcu/mlx-serve.git
-        base_identity_sha256: qpk-base-inputs-v1:af4ef64b49f81fffd4f4968a1b41343e83588469d17a6c1098c6f52b1df09020
-        commit: 22aff56d1b93977a0e9df19c7b7681f4598f1280
+        resolved: git+https://github.com/davidtai/mlx-serve.git
+        base_identity_sha256: qpk-base-inputs-v1:539a4737427b22d54f4898835f20b5fe95caa82e05f877515b7bde9a01790c73
+        commit: 7ccc619333f4962356de669edf7d13526c1c7c16
         adapter: raw_asset
         install_path: .quickpack/libs/mlx_serve_text
-        source_sha256: sha256-tree-v2:8d3171b762c173d83e0ede23070ef34617d0470790402f66832d61fcd16c5fc3
-        prepared_sha256: sha256-tree-v2:865550d8af59b87de752e1c6267fae1013f4479b98a68f45d8471f0134b6ebcc
+        source_sha256: sha256-tree-v2:c91b22b7dfe5efb7d241477a21807514f6fd014c29544905dbd606bba2987b6a
+        prepared_sha256: sha256-tree-v2:fefe92edbd63a39aa44f2fbf14d1e310f0bcca903a24e1632930da329ff2d5ad
         edges:
           - from: root:quicktok
-            want: rev:22aff56d1b93977a0e9df19c7b7681f4598f1280
-            request_sha256: 801aa0320fc45a61f1eb8b749f8a2d5c16523ea5c0f7bc8ce4b1e2d5a59b577f
+            want: rev:7ccc619333f4962356de669edf7d13526c1c7c16
+            request_sha256: ac6ede0cbbf39f2d35d293a233f82cc819acc8eb9d82626a0122a09c626843d1
   cpu/linux/x86_64:
     backend: cpu
     os: linux
     arch: x86_64
     build_mode: no-build
-    resolution: "eebb9a09c32f9f176317e53328ac606931b98cf56125ff241836b77e303f84e2"
+    resolution: "22b91da3840a15e7f758e2600a41531ce3b49d4ee58934941d43cab4b68554f4"
     packages:
       mlx_serve_text:
         kind: libs
         source: github
-        resolved: git+https://github.com/ddalcu/mlx-serve.git
-        base_identity_sha256: qpk-base-inputs-v1:af4ef64b49f81fffd4f4968a1b41343e83588469d17a6c1098c6f52b1df09020
-        commit: 22aff56d1b93977a0e9df19c7b7681f4598f1280
+        resolved: git+https://github.com/davidtai/mlx-serve.git
+        base_identity_sha256: qpk-base-inputs-v1:539a4737427b22d54f4898835f20b5fe95caa82e05f877515b7bde9a01790c73
+        commit: 7ccc619333f4962356de669edf7d13526c1c7c16
         adapter: raw_asset
         install_path: .quickpack/libs/mlx_serve_text
-        source_sha256: sha256-tree-v2:8d3171b762c173d83e0ede23070ef34617d0470790402f66832d61fcd16c5fc3
-        prepared_sha256: sha256-tree-v2:865550d8af59b87de752e1c6267fae1013f4479b98a68f45d8471f0134b6ebcc
+        source_sha256: sha256-tree-v2:c91b22b7dfe5efb7d241477a21807514f6fd014c29544905dbd606bba2987b6a
+        prepared_sha256: sha256-tree-v2:fefe92edbd63a39aa44f2fbf14d1e310f0bcca903a24e1632930da329ff2d5ad
         edges:
           - from: root:quicktok
-            want: rev:22aff56d1b93977a0e9df19c7b7681f4598f1280
-            request_sha256: 2fcffbeee52000d7a2fa1dbd92d353c85f45021e41b942c810ec373efd10720a
+            want: rev:7ccc619333f4962356de669edf7d13526c1c7c16
+            request_sha256: 21a8b0320bbe1c4d84f72b358cc1d84108cee6845c58568b7c8301b21b0e0f53
   cpu/macos/arm64:
     backend: cpu
     os: macos
     arch: arm64
     build_mode: no-build
-    resolution: "5e7e5a3d33da2546f655db2d4eb7337a35284bab1b4bd5c42a39df7cb4ac7357"
+    resolution: "f4fc143102024d592909c7b753b1ecc750e7d324c900c494825e30ac2d1db040"
     packages:
       mlx_serve_text:
         kind: libs
         source: github
-        resolved: git+https://github.com/ddalcu/mlx-serve.git
-        base_identity_sha256: qpk-base-inputs-v1:af4ef64b49f81fffd4f4968a1b41343e83588469d17a6c1098c6f52b1df09020
-        commit: 22aff56d1b93977a0e9df19c7b7681f4598f1280
+        resolved: git+https://github.com/davidtai/mlx-serve.git
+        base_identity_sha256: qpk-base-inputs-v1:539a4737427b22d54f4898835f20b5fe95caa82e05f877515b7bde9a01790c73
+        commit: 7ccc619333f4962356de669edf7d13526c1c7c16
         adapter: raw_asset
         install_path: .quickpack/libs/mlx_serve_text
-        source_sha256: sha256-tree-v2:8d3171b762c173d83e0ede23070ef34617d0470790402f66832d61fcd16c5fc3
-        prepared_sha256: sha256-tree-v2:865550d8af59b87de752e1c6267fae1013f4479b98a68f45d8471f0134b6ebcc
+        source_sha256: sha256-tree-v2:c91b22b7dfe5efb7d241477a21807514f6fd014c29544905dbd606bba2987b6a
+        prepared_sha256: sha256-tree-v2:fefe92edbd63a39aa44f2fbf14d1e310f0bcca903a24e1632930da329ff2d5ad
         edges:
           - from: root:quicktok
-            want: rev:22aff56d1b93977a0e9df19c7b7681f4598f1280
-            request_sha256: d34f541c2259b2398970bbd8d35a7271e8670b94ad9268aaf4aae2082db08c24
+            want: rev:7ccc619333f4962356de669edf7d13526c1c7c16
+            request_sha256: f03130432405a355b7623d7dd74fe9f96a523fd9a12c02f5e2d4022751872771
   cuda/linux/arm64:
     backend: cuda
     os: linux
     arch: arm64
     build_mode: no-build
-    resolution: "77646a6e4041a65b0bcc62f45d9a3297d3cb52761892c7408ea7be102c90062a"
+    resolution: "bc29d5235b36b3e427c735da75de31f498a0eeb04b76eef1bcc739b457d57824"
     packages:
       mlx_serve_text:
         kind: libs
         source: github
-        resolved: git+https://github.com/ddalcu/mlx-serve.git
-        base_identity_sha256: qpk-base-inputs-v1:af4ef64b49f81fffd4f4968a1b41343e83588469d17a6c1098c6f52b1df09020
-        commit: 22aff56d1b93977a0e9df19c7b7681f4598f1280
+        resolved: git+https://github.com/davidtai/mlx-serve.git
+        base_identity_sha256: qpk-base-inputs-v1:539a4737427b22d54f4898835f20b5fe95caa82e05f877515b7bde9a01790c73
+        commit: 7ccc619333f4962356de669edf7d13526c1c7c16
         adapter: raw_asset
         install_path: .quickpack/libs/mlx_serve_text
-        source_sha256: sha256-tree-v2:8d3171b762c173d83e0ede23070ef34617d0470790402f66832d61fcd16c5fc3
-        prepared_sha256: sha256-tree-v2:865550d8af59b87de752e1c6267fae1013f4479b98a68f45d8471f0134b6ebcc
+        source_sha256: sha256-tree-v2:c91b22b7dfe5efb7d241477a21807514f6fd014c29544905dbd606bba2987b6a
+        prepared_sha256: sha256-tree-v2:fefe92edbd63a39aa44f2fbf14d1e310f0bcca903a24e1632930da329ff2d5ad
         edges:
           - from: root:quicktok
-            want: rev:22aff56d1b93977a0e9df19c7b7681f4598f1280
-            request_sha256: 6eb19ff17b8f94d9891f477b7834b2842bbaca25aa5e65a5ad13f7c9083a0285
+            want: rev:7ccc619333f4962356de669edf7d13526c1c7c16
+            request_sha256: 2c5b84eaeaa1bee15e16a90f0db497b598ee306f34138345b1c2b283d568b851
   cuda/linux/x86_64:
     backend: cuda
     os: linux
     arch: x86_64
     build_mode: no-build
-    resolution: "661af3bf81d93174b02a245f86b6b2974e68cd1eb7fe31a87746cbcb619f9de0"
+    resolution: "f6c4524189a73d1763913cf8c4ca80bbf12c469ab973232361ccbcb5218f7ba4"
     packages:
       mlx_serve_text:
         kind: libs
         source: github
-        resolved: git+https://github.com/ddalcu/mlx-serve.git
-        base_identity_sha256: qpk-base-inputs-v1:af4ef64b49f81fffd4f4968a1b41343e83588469d17a6c1098c6f52b1df09020
-        commit: 22aff56d1b93977a0e9df19c7b7681f4598f1280
+        resolved: git+https://github.com/davidtai/mlx-serve.git
+        base_identity_sha256: qpk-base-inputs-v1:539a4737427b22d54f4898835f20b5fe95caa82e05f877515b7bde9a01790c73
+        commit: 7ccc619333f4962356de669edf7d13526c1c7c16
         adapter: raw_asset
         install_path: .quickpack/libs/mlx_serve_text
-        source_sha256: sha256-tree-v2:8d3171b762c173d83e0ede23070ef34617d0470790402f66832d61fcd16c5fc3
-        prepared_sha256: sha256-tree-v2:865550d8af59b87de752e1c6267fae1013f4479b98a68f45d8471f0134b6ebcc
+        source_sha256: sha256-tree-v2:c91b22b7dfe5efb7d241477a21807514f6fd014c29544905dbd606bba2987b6a
+        prepared_sha256: sha256-tree-v2:fefe92edbd63a39aa44f2fbf14d1e310f0bcca903a24e1632930da329ff2d5ad
         edges:
           - from: root:quicktok
-            want: rev:22aff56d1b93977a0e9df19c7b7681f4598f1280
-            request_sha256: 8fbf53fc729abc91992ef60096b9111bbb735ea990b114f7d76106a7262e2290
+            want: rev:7ccc619333f4962356de669edf7d13526c1c7c16
+            request_sha256: 293dca7e2e131ce68a5e2a65a5a48052e110a199cacb7097d2888d1abe63cae3
   metal/macos/arm64:
     backend: metal
     os: macos
     arch: arm64
     build_mode: no-build
-    resolution: "abd468dab946ac1a6b9ad22ae53230ba5999309145e2c7953e20564489058076"
+    resolution: "22829993b2151eff077041f644a29a69f3a00446230680802a87c5590c762d96"
     packages:
       mlx_serve_text:
         kind: libs
         source: github
-        resolved: git+https://github.com/ddalcu/mlx-serve.git
-        base_identity_sha256: qpk-base-inputs-v1:af4ef64b49f81fffd4f4968a1b41343e83588469d17a6c1098c6f52b1df09020
-        commit: 22aff56d1b93977a0e9df19c7b7681f4598f1280
+        resolved: git+https://github.com/davidtai/mlx-serve.git
+        base_identity_sha256: qpk-base-inputs-v1:539a4737427b22d54f4898835f20b5fe95caa82e05f877515b7bde9a01790c73
+        commit: 7ccc619333f4962356de669edf7d13526c1c7c16
         adapter: raw_asset
         install_path: .quickpack/libs/mlx_serve_text
-        source_sha256: sha256-tree-v2:8d3171b762c173d83e0ede23070ef34617d0470790402f66832d61fcd16c5fc3
-        prepared_sha256: sha256-tree-v2:865550d8af59b87de752e1c6267fae1013f4479b98a68f45d8471f0134b6ebcc
+        source_sha256: sha256-tree-v2:c91b22b7dfe5efb7d241477a21807514f6fd014c29544905dbd606bba2987b6a
+        prepared_sha256: sha256-tree-v2:fefe92edbd63a39aa44f2fbf14d1e310f0bcca903a24e1632930da329ff2d5ad
         edges:
           - from: root:quicktok
-            want: rev:22aff56d1b93977a0e9df19c7b7681f4598f1280
-            request_sha256: 147991451047c0fd19ba558158c497962bd68660d6fa168ace83c0d335653fc2
+            want: rev:7ccc619333f4962356de669edf7d13526c1c7c16
+            request_sha256: a246a80d938122a63ace6480065d156abf575c7cb269caafb5e5452a1fc66c9d
