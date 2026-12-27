@@ -298,6 +298,7 @@ typedef struct QsRequest {
     const QsToolGate* tool_gate;
     QsCacheHint cache;
     bool background;
+    /* A JSON object, or empty. submit refuses text that is not valid, an unknown name and a wrong type. */
     QsStr options_json;
     bool no_drafts;
     bool prompt_logprobs;
