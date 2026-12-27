@@ -632,6 +632,7 @@ test "nonfinite_lint: ignores comments, strings, member ops, declarations, numer
         \\    float d = qs_safe_div_or_zero_f32(fl, mn);
         \\    float sm = qs_simd_max_nan_f32(qs_simd_min_nan_f32(d));
         \\    float sm2 = qs_simd32_max_mlx_f32(qs_simd32_min_mlx_f32(sm));
+        \\    sm2 += qs_floor_scale_f32(qs_simd_absmax_f32(qs_absmax_bits_f32(qs_abs_bits_f32(x), y)), 1e-20f);
         \\    out[idx] = nan_flag ? neg_inf : sm2 + float(lo_i) + v;
         \\}
         \\
