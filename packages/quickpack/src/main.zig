@@ -367,7 +367,7 @@ fn cmdAdd(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     defer if (replaced) |r| allocator.free(r);
 
     _ = m.removeDep(dep.name);
-    try m.deps.append(allocator, dep);
+    try m.addDep(allocator, dep);
     dep_owned = false;
     const proposed = try m.serialize(allocator);
     defer allocator.free(proposed);
@@ -955,7 +955,7 @@ fn runInstallWithGen(
                 request.?.name = approved_spec_dep_name.?;
             }
             _ = m.removeDep(dep.name);
-            try m.deps.append(allocator, dep);
+            try m.addDep(allocator, dep);
         }
         if (request == null) {
             inline_proposed = try m.serialize(allocator);

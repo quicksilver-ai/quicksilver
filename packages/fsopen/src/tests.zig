@@ -1100,6 +1100,59 @@ test "fsopen: flock shared/exclusive/try_exclusive, renameExclusiveAtZ, read-onl
     try std.testing.expect(!(try fsopen.removeTreeAt(a, dst_parent.fd, "entryA")));
 }
 
+test "fsopen: tree walkers accept names with two dots inside and refuse a backslash" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmpRoot(a, &tmp);
+    defer a.free(root);
+    var root_dir = try fsopen.openDir(a, fsopen.CWD, root, .{ .source = .typed, .max_bytes = 0 });
+    defer root_dir.close();
+
+    try tmp.dir.createDirPath(io, "src/sub..dir");
+    try tmp.dir.createDirPath(io, "dst");
+    const names = [_][]const u8{ "a..b", "..c", "d..", "...", "sub..dir/e..f" };
+    for (names) |name| {
+        const path = try std.fmt.allocPrint(a, "src/{s}", .{name});
+        defer a.free(path);
+        try tmp.dir.writeFile(io, .{ .sub_path = path, .data = name });
+    }
+    {
+        var src = try fsopen.openDirBeneath(a, root_dir.fd, "src");
+        defer src.close();
+        var dst = try fsopen.openDirBeneath(a, root_dir.fd, "dst");
+        defer dst.close();
+        _ = try fsopen.cloneOrCopyTreeAt(a, src.fd, dst.fd, .{});
+        for (names) |name| {
+            const got = try fsopen.readAlloc(a, dst.fd, name, .{ .source = .project, .max_bytes = 64 });
+            defer a.free(got);
+            try std.testing.expectEqualStrings(name, got);
+        }
+        try fsopen.syncTreeAt(a, dst.fd);
+        try fsopen.chmodTreeReadOnlyAt(a, dst.fd);
+        try fsopen.chmodTreeWritableAt(a, dst.fd);
+    }
+    try std.testing.expect(try fsopen.removeTreeAt(a, root_dir.fd, "dst"));
+
+    // The entry itself, not only what is in it.
+    var staging = try fsopen.createAndOpenDirAt(a, root_dir.fd, "staging", 0o700);
+    defer staging.close();
+    try tmp.dir.createDirPath(io, "x..y");
+    try std.testing.expect(try fsopen.removeTreeViaStagingAt(a, root_dir.fd, "x..y", staging.fd, .any));
+    try tmp.dir.createDirPath(io, "x..y");
+    try std.testing.expect(try fsopen.removeTreeAt(a, root_dir.fd, "x..y"));
+    try std.testing.expectError(fsopen.Error.PathEscape, fsopen.removeTreeAt(a, root_dir.fd, ".."));
+    try std.testing.expectError(fsopen.Error.PathEscape, fsopen.removeTreeAt(a, root_dir.fd, "../src"));
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/bad\\name", .data = "x" });
+    var src = try fsopen.openDirBeneath(a, root_dir.fd, "src");
+    defer src.close();
+    var dst2 = try fsopen.createAndOpenDirAt(a, root_dir.fd, "dst2", 0o700);
+    defer dst2.close();
+    try std.testing.expectError(fsopen.Error.PathEscape, fsopen.cloneOrCopyTreeAt(a, src.fd, dst2.fd, .{}));
+}
+
 test "fsopen (#1877): removeTreeViaStagingAt removes only the expected entry and leaves nothing in staging" {
     const a = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});

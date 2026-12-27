@@ -1356,6 +1356,13 @@ pub const rows = [_]Row{
                 .remover = "none: single lock reader parent-dir delegation",
             },
             .{
+                .site = .{ .path = "packages/quickpack/src/scanner.zig", .decl = "classifyFile" },
+                .name = "catch",
+                .count = 1,
+                .reason = "records HIGH finding on unreadable file and continues scanning before non-zero exit",
+                .remover = "none: scanner aggregate findings loop (#692)",
+            },
+            .{
                 .site = .{ .path = "packages/quickpack/src/scanner.zig", .decl = "readChunk" },
                 .name = "catch",
                 .count = 1,

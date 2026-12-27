@@ -52,6 +52,7 @@ Key conventions:
 - Declare `package.header` pointing to your umbrella C header (local `#include "..."` files are followed automatically by `qpk inspect`).
 - Document every exported C function or `extern const` symbol with an immediately preceding `//` or `/* ... */` comment (no blank line between the comment and the declaration).
 - Set `package.standalone: false` in a package that only works inside its own repository. `qpk` then refuses to install it and says so. A project can still take its source with `source_only: true` on the dependency.
+- In a project, `files:` on a Git dependency lists the paths of the repository to install. For Quicksilver's own packages, the list in the installed commit (`scripts/qpk-paths.tsv`) replaces it. `qpk` does not install other paths that you add there, and prints a note for each one.
 
 ### Model Engine Package with Optional Weights & Recipes (`kind: model`)
 

@@ -479,6 +479,76 @@ fn extractHfTreeItem(dep_name: []const u8, rel_dest: []const u8, fpath: []const 
     };
 }
 
+/// Hugging Face lists the files of a repository in pages.
+const MAX_HF_LIST_PAGES: usize = 100;
+
+/// The complete file list of a Hugging Face repository at one commit.
+const HfFileList = struct {
+    /// These point into `pages`.
+    items: std.ArrayListUnmanaged(std.json.Value) = .empty,
+    pages: std.ArrayListUnmanaged(std.json.Parsed(std.json.Value)) = .empty,
+
+    fn deinit(self: *HfFileList, allocator: Allocator) void {
+        for (self.pages.items) |*p| p.deinit();
+        self.pages.deinit(allocator);
+        self.items.deinit(allocator);
+    }
+
+    /// Adds one response, headers included. Returns the URL of the next page, or null after the last one.
+    fn addPage(self: *HfFileList, allocator: Allocator, hf_base: []const u8, raw: []const u8) FetchError!?[]u8 {
+        const resp = release_fetch.parseHttpResponse(raw) catch |err| return mapReleaseFetchErr(err);
+        if (resp.status_code != 200) return FetchError.CommandFailed;
+        if (resp.next_link) |next| release_fetch.validateNextPageUrl(hf_base, next) catch |err| {
+            std.debug.print("qpk: the next page of the Hugging Face file list is on another server: '{s}'\n", .{next});
+            return mapReleaseFetchErr(err);
+        };
+
+        var page = qsyaml.json.parseFromSlice(std.json.Value, allocator, resp.body, .{}) catch |err| switch (err) {
+            error.OutOfMemory => return FetchError.OutOfMemory,
+            else => return FetchError.IoFailed,
+        };
+        {
+            errdefer page.deinit();
+            if (page.value != .array) return FetchError.IoFailed;
+            try self.pages.append(allocator, page);
+        }
+        try self.items.appendSlice(allocator, page.value.array.items);
+        return if (resp.next_link) |next| try allocator.dupe(u8, next) else null;
+    }
+};
+
+/// Reads the file list to its end, so that a caller never installs a part of the files.
+fn fetchHfFileList(allocator: Allocator, io: std.Io, hf_base: []const u8, repo: []const u8, rev: []const u8, tool_env: tools.EnvLookup) FetchError!HfFileList {
+    var list: HfFileList = .{};
+    errdefer list.deinit(allocator);
+    var url = try std.fmt.allocPrint(allocator, "{s}/api/models/{s}/tree/{s}?recursive=true", .{ hf_base, repo, rev });
+    defer allocator.free(url);
+    for (0..MAX_HF_LIST_PAGES) |_| {
+        var res = try tools.run(allocator, io, .hf_api, .{ .url = url, .include_headers = true, .env_lookup = tool_env });
+        defer res.deinit(allocator);
+        const next = (try list.addPage(allocator, hf_base, res.stdout)) orelse return list;
+        allocator.free(url);
+        url = next;
+    }
+    std.debug.print("qpk: the Hugging Face file list of '{s}' has more than {d} pages\n", .{ repo, MAX_HF_LIST_PAGES });
+    return FetchError.CommandFailed;
+}
+
+/// The download URL of one file. Characters like `#`, `?` and `%` in `path` must not change which file it names.
+fn hfFileUrlAlloc(allocator: Allocator, hf_base: []const u8, repo: []const u8, rev: []const u8, path: []const u8) Allocator.Error![]u8 {
+    var url: std.ArrayListUnmanaged(u8) = .empty;
+    errdefer url.deinit(allocator);
+    try url.print(allocator, "{s}/{s}/resolve/{s}/", .{ hf_base, repo, rev });
+    for (path) |c| {
+        if (std.ascii.isAlphanumeric(c) or std.mem.indexOfScalar(u8, "/-._~", c) != null) {
+            try url.append(allocator, c);
+        } else {
+            try url.print(allocator, "%{X:0>2}", .{c});
+        }
+    }
+    return url.toOwnedSlice(allocator);
+}
+
 /// Downloads a single Hugging Face file into `<partial_dir>/tree/<rel_dest>` via isolated
 /// `<partial_dir>/parts/<sha256(rel_dest)>.part` with:
 /// - Files WITH a cryptographic `expected_sha256` (from `files:` pin map or HF `lfs.oid`):
@@ -2694,6 +2764,21 @@ fn fileListHolds(files: []const []u8, subdir: []const u8) bool {
     return false;
 }
 
+/// Names the paths under `files:` that the commit's own list `own` leaves out. A path of qpk's
+/// built-in list was not added by the user, so it needs no note.
+fn noteDroppedFiles(dep: *const manifest.DepSpec, own: []const []u8) void {
+    const entry = short_names.closureEntryFor(dep) orelse return;
+    next: for (dep.files.items) |rel| {
+        const path = manifest.normalizeRelativeSubdir(rel) orelse continue;
+        if (fileListHolds(own, path)) continue;
+        for (entry.closure_files) |known| if (std.mem.eql(u8, known, path)) continue :next;
+        std.debug.print(
+            "qpk: {s}: '{s}' under files: is not installed; the commit has its own list of paths ({s})\n",
+            .{ dep.name, path, manifest.QPK_PATHS_FILE },
+        );
+    }
+}
+
 fn checkFileList(files: []const []u8) FetchError!void {
     for (files, 0..) |rel, i| {
         if (!manifest.isSafeSubdir(rel)) return FetchError.PathEscape;
@@ -4833,6 +4918,7 @@ pub fn installDepWithOptions(
                 defer verified.deinit(allocator, io);
 
                 if (!package_only) {
+                    if (verified.own_files) |own| noteDroppedFiles(dep, own);
                     try copyCheckoutSelection(allocator, io, verified, install_rel, verified.own_files orelse dep.files.items);
                     if (closureSubdir(dep)) |sub| closure_subdir = try allocator.dupe(u8, sub);
                 } else if (dep.subdir) |sd| {
@@ -4911,28 +4997,15 @@ pub fn installDepWithOptions(
                 }
 
                 if (dep.pinned_files.items.len > 0) {
-                    var parsed_opt: ?std.json.Parsed(std.json.Value) = null;
-                    defer if (parsed_opt) |*p| p.deinit();
+                    var list: HfFileList = .{};
+                    defer list.deinit(allocator);
                     var tree_map: std.StringHashMapUnmanaged(HfTreeItem) = .empty;
                     defer tree_map.deinit(allocator);
 
                     if (need_main_tree) {
-                        const api_url = try std.fmt.allocPrint(allocator, "{s}/api/models/{s}/tree/{s}?recursive=true", .{ hf_base, repo, rev });
-                        defer allocator.free(api_url);
+                        list = try fetchHfFileList(allocator, io, hf_base, repo, rev, options.tool_env);
 
-                        var tree_res = try tools.run(allocator, io, .hf_api, .{
-                            .url = api_url,
-                            .env_lookup = options.tool_env,
-                        });
-                        defer tree_res.deinit(allocator);
-
-                        parsed_opt = qsyaml.json.parseFromSlice(std.json.Value, allocator, tree_res.stdout, .{}) catch |err| switch (err) {
-                            error.OutOfMemory => return FetchError.OutOfMemory,
-                            else => return FetchError.IoFailed,
-                        };
-                        if (parsed_opt.?.value != .array) return FetchError.IoFailed;
-
-                        for (parsed_opt.?.value.array.items) |item| {
+                        for (list.items.items) |item| {
                             if (item != .object) continue;
                             const typ = item.object.get("type") orelse continue;
                             if (typ != .string or !std.mem.eql(u8, typ.string, "file")) continue;
@@ -4984,36 +5057,23 @@ pub fn installDepWithOptions(
                         if (pf.source_repo) |sr| {
                             const srev = pf.source_rev orelse return FetchError.MissingSourceField;
                             const spath = pf.source_path orelse pf.dest;
-                            const dl_url = try std.fmt.allocPrint(allocator, "{s}/{s}/resolve/{s}/{s}", .{ hf_base, sr, srev, spath });
+                            const dl_url = try hfFileUrlAlloc(allocator, hf_base, sr, srev, spath);
                             defer allocator.free(dl_url);
                             try downloadHfFileResumable(allocator, io, dep.name, partial_dir, partial_dir_handle.fd, pf.dest, dl_url, &pf.sha256, null, HF_EXTRA_FILE_MAX_BYTES, options.tool_env, options.lock_fd);
                         } else {
                             const entry = tree_map.get(pf.dest).?;
-                            const dl_url = try std.fmt.allocPrint(allocator, "{s}/{s}/resolve/{s}/{s}", .{ hf_base, repo, rev, entry.fpath });
+                            const dl_url = try hfFileUrlAlloc(allocator, hf_base, repo, rev, entry.fpath);
                             defer allocator.free(dl_url);
                             try downloadHfFileResumable(allocator, io, dep.name, partial_dir, partial_dir_handle.fd, pf.dest, dl_url, &pf.sha256, entry.max_filesize, entry.max_filesize, options.tool_env, options.lock_fd);
                         }
                     }
                 } else {
                     // Query Hugging Face recursive tree API for the file list at the immutable commit `rev`.
-                    const api_url = try std.fmt.allocPrint(allocator, "{s}/api/models/{s}/tree/{s}?recursive=true", .{ hf_base, repo, rev });
-                    defer allocator.free(api_url);
-
-                    var tree_res = try tools.run(allocator, io, .hf_api, .{
-                        .url = api_url,
-                        .env_lookup = options.tool_env,
-                    });
-                    defer tree_res.deinit(allocator);
-
-                    var parsed = qsyaml.json.parseFromSlice(std.json.Value, allocator, tree_res.stdout, .{}) catch |err| switch (err) {
-                        error.OutOfMemory => return FetchError.OutOfMemory,
-                        else => return FetchError.IoFailed,
-                    };
-                    defer parsed.deinit();
-                    if (parsed.value != .array) return FetchError.IoFailed;
+                    var list = try fetchHfFileList(allocator, io, hf_base, repo, rev, options.tool_env);
+                    defer list.deinit(allocator);
 
                     var matched_files: usize = 0;
-                    for (parsed.value.array.items) |item| {
+                    for (list.items.items) |item| {
                         if (item != .object) continue;
                         const typ = item.object.get("type") orelse continue;
                         if (typ != .string or !std.mem.eql(u8, typ.string, "file")) continue;
@@ -5033,7 +5093,7 @@ pub fn installDepWithOptions(
                         matched_files += 1;
 
                         const info = try extractHfTreeItem(dep.name, rel_dest, fpath, item.object);
-                        const dl_url = try std.fmt.allocPrint(allocator, "{s}/{s}/resolve/{s}/{s}", .{ hf_base, repo, rev, info.fpath });
+                        const dl_url = try hfFileUrlAlloc(allocator, hf_base, repo, rev, info.fpath);
                         defer allocator.free(dl_url);
 
                         try downloadHfFileResumable(allocator, io, dep.name, partial_dir, partial_dir_handle.fd, rel_dest, dl_url, info.lfs_oid, info.max_filesize, info.max_filesize, options.tool_env, options.lock_fd);
@@ -10960,6 +11020,57 @@ fn testProbeLowestFd() c_int {
     const fd = std.c.dup(0);
     if (fd >= 0) _ = std.c.close(fd);
     return fd;
+}
+
+test "error-path: fetchHfFileList" {
+    const qsgate = @import("qsgate");
+    const runs = try qsgate.run(struct {
+        fn work(a: Allocator) !void {
+            // The URL is refused before curl starts.
+            if (fetchHfFileList(a, std.testing.io, "http://example.com", "o/r", "x", .{})) |_| {
+                return error.TestUnexpectedResult;
+            } else |err| if (err != FetchError.InsecureUrl) return err;
+        }
+    }.work, .{});
+    try std.testing.expect(runs >= 2);
+}
+
+test "error-path: HfFileList.addPage" {
+    const qsgate = @import("qsgate");
+    const base = "https://huggingface.co";
+    const head = "HTTP/2 200 \r\nlink: <https://huggingface.co/api/models/o/r/tree/x?cursor=2>; rel=\"next\"\r\n\r\n";
+    const body = "[{\"type\":\"file\",\"path\":\"a.json\",\"size\":1}]";
+    const runs = try qsgate.run(struct {
+        fn work(a: Allocator) !void {
+            var list: HfFileList = .{};
+            defer list.deinit(a);
+            const next = (try list.addPage(a, base, head ++ body)).?;
+            defer a.free(next);
+            if (!std.mem.endsWith(u8, next, "cursor=2")) return error.TestUnexpectedResult;
+            if (try list.addPage(a, base, "HTTP/2 200 \r\n\r\n" ++ body) != null) return error.TestUnexpectedResult;
+            if (list.items.items.len != 2) return error.TestUnexpectedResult;
+        }
+    }.work, .{});
+    try std.testing.expect(runs >= 2);
+
+    const gpa = std.testing.allocator;
+    var list: HfFileList = .{};
+    defer list.deinit(gpa);
+    try std.testing.expectError(FetchError.CommandFailed, list.addPage(gpa, base, body)); // no headers
+    try std.testing.expectError(FetchError.IoFailed, list.addPage(gpa, base, "HTTP/2 200 \r\n\r\n{}"));
+    try std.testing.expectError(FetchError.InsecureUrl, list.addPage(gpa, "https://example.com", head ++ body));
+}
+
+test "error-path: hfFileUrlAlloc" {
+    const qsgate = @import("qsgate");
+    const runs = try qsgate.run(struct {
+        fn work(a: Allocator) !void {
+            const url = try hfFileUrlAlloc(a, "https://huggingface.co", "o/r", "main", "sub/a#b?c%41 d.json");
+            defer a.free(url);
+            try std.testing.expectEqualStrings("https://huggingface.co/o/r/resolve/main/sub/a%23b%3Fc%2541%20d.json", url);
+        }
+    }.work, .{});
+    try std.testing.expect(runs >= 2);
 }
 
 test "error-path: commitFileListAlloc, checkFileList" {

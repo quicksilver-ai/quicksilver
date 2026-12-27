@@ -137,6 +137,7 @@ test "tools (T1, T2, #504): HF fetch passes HF_TOKEN only via -K - stdin, never 
         \\    printf '{{"sha":"{s}"}}\n'
         \\    ;;
         \\  */api/models/*/tree/*)
+        \\    printf 'HTTP/2 200 \r\n\r\n'
         \\    printf '[{{"type":"file","path":"LICENSE","size":12}},{{"type":"file","path":"weights.bin","size":9}}]\n'
         \\    ;;
         \\  */resolve/*/LICENSE)
@@ -1531,6 +1532,7 @@ test "fetcher (B2, R1 #1595): fake-curl cut-200 preserves .part and resumes with
         \\done
         \\case "$url" in
         \\  */api/models/*/tree/*)
+        \\    printf 'HTTP/2 200 \r\n\r\n'
         \\    printf '[{{"type":"file","path":"w.bin","size":20}}]\n'
         \\    exit 0
         \\    ;;

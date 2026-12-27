@@ -347,7 +347,12 @@ pub const GlobalStore = struct {
         const store_res = fsopen.classifyStorageResult(
             fsopen.Dir,
             fsopen.createAndOpenDirAt(a, anchor.dir.fd, "store", 0o700),
-        ) catch |err| return mapFsErr(err);
+        ) catch |err| {
+            if (err == fsopen.Error.IsSymlink) {
+                std.debug.print("qpk: cannot use '{s}/store': the store must not be a link\n", .{anchor.home_path});
+            }
+            return mapFsErr(err);
+        };
         var store_dir = switch (store_res) {
             .ok => |d| d,
             .blocked => |sb| return .{ .blocked = sb },
