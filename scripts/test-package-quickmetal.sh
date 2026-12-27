@@ -71,7 +71,7 @@ with open(archive, "rb") as f:
 assert meta["sha256"] == h.hexdigest(), f"archive sha mismatch: {meta['sha256']} vs {h.hexdigest()}"
 assert meta["os"] == "macos"
 assert meta["arch"] == "arm64"
-assert meta["min_os"] == "15.0"
+assert meta["min_os"] == "27.2"
 assert meta["backend"] == "metal"
 assert meta["min_metal"] == "3.2"
 assert meta["abi"] == {"backend_abi": want_abi}
@@ -125,6 +125,11 @@ typedef struct {
     char version[32];
     uint64_t pad[4];
 } FakeBackendVTable;
+/* Minimal valid macOS 64-bit MTLB archive header (FileSize=96, fn_off=88, fn_sz=8, Platform=27.2). */
+__attribute__((used)) static const uint8_t qs_test_mtlb_27_2[96] = {
+    'M','T','L','B', 0x01,0x80, 0x02,0x00, 0x09,0x00, 0x00, 0x81, 27,0, 2,0,
+    96,0,0,0,0,0,0,0, 88,0,0,0,0,0,0,0, 8,0,0,0,0,0,0,0,
+};
 int qs_backend_plugin_init_v3(void* out_vt, uint32_t out_cap, uint32_t* out_written, uint32_t* out_abi_version) {
     if (!out_vt || !out_written || !out_abi_version || out_cap < sizeof(FakeBackendVTable)) return -1;
     FakeBackendVTable vt;
@@ -136,11 +141,39 @@ int qs_backend_plugin_init_v3(void* out_vt, uint32_t out_cap, uint32_t* out_writ
     memcpy(out_vt, &vt, sizeof(vt));
     *out_written = (uint32_t)sizeof(FakeBackendVTable);
     *out_abi_version = ${BACKEND_ABI}u;
-    return 0;
+    return (int)qs_test_mtlb_27_2[0] == 'M' ? 0 : -1;
 }
 EOF
 
-cat > "$FIXTURES/stub_bad_abi.c" <<EOF
+cat > "$FIXTURES/stub_bad_mtlb.c" <<EOF
+#include <stdint.h>
+#include <string.h>
+typedef struct {
+    uint32_t struct_size;
+    uint8_t kind;
+    char name[64];
+    char version[32];
+    uint64_t pad[4];
+} FakeBackendVTable;
+/* Mismatched macOS 26.2 MTLB header inside a 27.2 dylib. */
+__attribute__((used)) static const uint8_t qs_test_mtlb_26_2[96] = {
+    'M','T','L','B', 0x01,0x80, 0x02,0x00, 0x09,0x00, 0x00, 0x81, 26,0, 2,0,
+    96,0,0,0,0,0,0,0, 88,0,0,0,0,0,0,0, 8,0,0,0,0,0,0,0,
+};
+int qs_backend_plugin_init_v3(void* out_vt, uint32_t out_cap, uint32_t* out_written, uint32_t* out_abi_version) {
+    if (!out_vt || !out_written || !out_abi_version || out_cap < sizeof(FakeBackendVTable)) return -1;
+    FakeBackendVTable vt;
+    memset(&vt, 0, sizeof(vt));
+    vt.struct_size = (uint32_t)sizeof(FakeBackendVTable);
+    vt.kind = 0u;
+    memcpy(out_vt, &vt, sizeof(vt));
+    *out_written = (uint32_t)sizeof(FakeBackendVTable);
+    *out_abi_version = ${BACKEND_ABI}u;
+    return (int)qs_test_mtlb_26_2[0] == 'M' ? 0 : -1;
+}
+EOF
+
+cat > "$FIXTURES/stub_no_mtlb.c" <<EOF
 #include <stdint.h>
 #include <string.h>
 typedef struct {
@@ -158,8 +191,35 @@ int qs_backend_plugin_init_v3(void* out_vt, uint32_t out_cap, uint32_t* out_writ
     vt.kind = 0u;
     memcpy(out_vt, &vt, sizeof(vt));
     *out_written = (uint32_t)sizeof(FakeBackendVTable);
-    *out_abi_version = 7u;
+    *out_abi_version = ${BACKEND_ABI}u;
     return 0;
+}
+EOF
+
+cat > "$FIXTURES/stub_bad_abi.c" <<EOF
+#include <stdint.h>
+#include <string.h>
+typedef struct {
+    uint32_t struct_size;
+    uint8_t kind;
+    char name[64];
+    char version[32];
+    uint64_t pad[4];
+} FakeBackendVTable;
+__attribute__((used)) static const uint8_t qs_test_mtlb_27_2[96] = {
+    'M','T','L','B', 0x01,0x80, 0x02,0x00, 0x09,0x00, 0x00, 0x81, 27,0, 2,0,
+    96,0,0,0,0,0,0,0, 88,0,0,0,0,0,0,0, 8,0,0,0,0,0,0,0,
+};
+int qs_backend_plugin_init_v3(void* out_vt, uint32_t out_cap, uint32_t* out_written, uint32_t* out_abi_version) {
+    if (!out_vt || !out_written || !out_abi_version || out_cap < sizeof(FakeBackendVTable)) return -1;
+    FakeBackendVTable vt;
+    memset(&vt, 0, sizeof(vt));
+    vt.struct_size = (uint32_t)sizeof(FakeBackendVTable);
+    vt.kind = 0u;
+    memcpy(out_vt, &vt, sizeof(vt));
+    *out_written = (uint32_t)sizeof(FakeBackendVTable);
+    *out_abi_version = 7u;
+    return (int)qs_test_mtlb_27_2[0] == 'M' ? 0 : -1;
 }
 EOF
 
@@ -173,6 +233,10 @@ typedef struct {
     char version[32];
     uint64_t pad[4];
 } FakeBackendVTable;
+__attribute__((used)) static const uint8_t qs_test_mtlb_27_2[96] = {
+    'M','T','L','B', 0x01,0x80, 0x02,0x00, 0x09,0x00, 0x00, 0x81, 27,0, 2,0,
+    96,0,0,0,0,0,0,0, 88,0,0,0,0,0,0,0, 8,0,0,0,0,0,0,0,
+};
 int qs_backend_plugin_init_v3(void* out_vt, uint32_t out_cap, uint32_t* out_written, uint32_t* out_abi_version) {
     if (!out_vt || !out_written || !out_abi_version || out_cap < sizeof(FakeBackendVTable)) return -1;
     FakeBackendVTable vt;
@@ -182,22 +246,28 @@ int qs_backend_plugin_init_v3(void* out_vt, uint32_t out_cap, uint32_t* out_writ
     memcpy(out_vt, &vt, sizeof(vt));
     *out_written = (uint32_t)sizeof(FakeBackendVTable);
     *out_abi_version = ${BACKEND_ABI}u;
-    return 0;
+    return (int)qs_test_mtlb_27_2[0] == 'M' ? 0 : -1;
 }
 EOF
 
-/usr/bin/cc -dynamiclib -target arm64-apple-macos15.0 \
+/usr/bin/cc -dynamiclib -target arm64-apple-macos27.2 \
   -install_name @rpath/libquickmetal.dylib \
   -o "$FIXTURES/libquickmetal_ok.dylib" "$FIXTURES/stub_ok.c"
-/usr/bin/cc -dynamiclib -target arm64-apple-macos15.0 \
+/usr/bin/cc -dynamiclib -target arm64-apple-macos27.2 \
   -install_name /tmp/leaked/build/libquickmetal.dylib \
   -o "$FIXTURES/libquickmetal_bad_id.dylib" "$FIXTURES/stub_ok.c"
-/usr/bin/cc -dynamiclib -target arm64-apple-macos15.0 \
+/usr/bin/cc -dynamiclib -target arm64-apple-macos27.2 \
   -install_name @rpath/libquickmetal.dylib \
   -o "$FIXTURES/libquickmetal_bad_abi.dylib" "$FIXTURES/stub_bad_abi.c"
-/usr/bin/cc -dynamiclib -target arm64-apple-macos15.0 \
+/usr/bin/cc -dynamiclib -target arm64-apple-macos27.2 \
   -install_name @rpath/libquickmetal.dylib \
   -o "$FIXTURES/libquickmetal_bad_kind.dylib" "$FIXTURES/stub_bad_kind.c"
+/usr/bin/cc -dynamiclib -target arm64-apple-macos27.2 \
+  -install_name @rpath/libquickmetal.dylib \
+  -o "$FIXTURES/libquickmetal_bad_mtlb.dylib" "$FIXTURES/stub_bad_mtlb.c"
+/usr/bin/cc -dynamiclib -target arm64-apple-macos27.2 \
+  -install_name @rpath/libquickmetal.dylib \
+  -o "$FIXTURES/libquickmetal_no_mtlb.dylib" "$FIXTURES/stub_no_mtlb.c"
 
 qs_run_python_block python3 - "$FIXTURES" <<'PY'
 import pathlib, sys
@@ -249,8 +319,9 @@ arc1="$OUT1/quickmetal-${VERSION}-darwin-arm64-metal.tar.gz"
 arc2="$OUT2/quickmetal-${VERSION}-darwin-arm64-metal.tar.gz"
 if [ "$rc" -eq 0 ] && [ "$rc2" -eq 0 ] \
    && cmp "$arc1" "$arc2" \
-   && grep -Fqx -- "-Dtarget=aarch64-macos.15.0" "$ARGS_LOG" \
+   && grep -Fqx -- "-Dtarget=aarch64-macos.27.2" "$ARGS_LOG" \
    && grep -Fqx -- "-Dprecompile-metal=true" "$ARGS_LOG" \
+   && grep -Fq "verified 1 embedded AOT MTLB kernel archive(s) at macOS 27.2" <<< "$out" \
    && grep -Fq "zero-Zig/zero-Xcode dlopen smoke PASS (abi=${BACKEND_ABI}, kind=0," <<< "$out"; then
   qs_run_python_block python3 - "$arc1" "${arc1}.meta.json" "$BACKEND_ABI" <<'PY'
 import hashlib, json, sys, tarfile
@@ -259,7 +330,7 @@ meta = json.loads(open(meta_p, "r", encoding="utf-8").read())
 allowed_top = {"name", "sha256", "os", "arch", "min_os", "backend", "min_metal", "abi", "binaries", "toolchain"}
 assert set(meta.keys()) == allowed_top, f"unexpected keys: {set(meta.keys())}"
 assert meta["os"] == "macos" and meta["arch"] == "arm64"
-assert meta["min_os"] == "15.0" and meta["backend"] == "metal" and meta["min_metal"] == "3.2"
+assert meta["min_os"] == "27.2" and meta["backend"] == "metal" and meta["min_metal"] == "3.2"
 assert meta["abi"] == {"backend_abi": want_abi}
 assert len(meta["binaries"]) == 1 and meta["binaries"][0]["path"] == "zig-out/lib/libquickmetal.dylib"
 with tarfile.open(arc, "r:gz") as tf:
@@ -336,7 +407,7 @@ else
   fail "Q3b path-traversal dependency refusal" "rc=$rc out=$out"
 fi
 
-# Q4: LC_BUILD_VERSION minos > 15.0 fails closed.
+# Q4: LC_BUILD_VERSION minos != 27.2 fails closed (both lower 26.2 and higher 28.0).
 MOCK_BAD_MINOS="$TMP/mock-bad-minos"
 mkdir -p "$MOCK_BAD_MINOS"
 cat > "$MOCK_BAD_MINOS/otool" <<'SH'
@@ -347,7 +418,7 @@ if [ "$1" = "-l" ]; then
   cmdsize 32
  platform 1
     minos 26.2
-      sdk 26.2
+      sdk 27.2
    ntools 1
       cmd LC_CODE_SIGNATURE
 EOF
@@ -361,10 +432,10 @@ rc=0
 out="$(PATH="$MOCK_BAD_MINOS:$PATH" ZIG="$FAKE_ZIG" FAKE_ZIG_DYLIB="$FIXTURES/libquickmetal_ok.dylib" \
   bash "$SANDBOX/scripts/package-quickmetal.sh" --out-dir "$OUT_Q4" darwin-arm64-metal 2>&1)" || rc=$?
 if [ "$rc" -ne 0 ] && [ ! -e "$OUT_Q4/quickmetal-${VERSION}-darwin-arm64-metal.tar.gz" ] \
-   && grep -Fq "exceeds min_os '15.0'" <<< "$out"; then
-  pass "Q4 LC_BUILD_VERSION minos 26.2 > 15.0 refused"
+   && grep -Fq "minos is '26.2', expected '27.2'" <<< "$out"; then
+  pass "Q4 LC_BUILD_VERSION minos 26.2 != 27.2 refused"
 else
-  fail "Q4 minos > 15.0 refusal" "rc=$rc out=$out"
+  fail "Q4 minos != 27.2 refusal" "rc=$rc out=$out"
 fi
 
 # Q5: missing LC_CODE_SIGNATURE fails closed.
@@ -377,8 +448,8 @@ if [ "$1" = "-l" ]; then
       cmd LC_BUILD_VERSION
   cmdsize 32
  platform 1
-    minos 15.0
-      sdk 26.2
+    minos 27.2
+      sdk 27.2
    ntools 1
 EOF
   exit 0
@@ -431,8 +502,8 @@ if [ "$1" = "-l" ]; then
       cmd LC_BUILD_VERSION
   cmdsize 32
  platform 1
-    minos 15.0
-      sdk 26.2
+    minos 27.2
+      sdk 27.2
    ntools 1
       cmd LC_RPATH
   cmdsize 32
@@ -465,8 +536,8 @@ if [ "$1" = "-l" ]; then
       cmd LC_BUILD_VERSION
   cmdsize 32
  platform 1
-    minos 15.0
-      sdk 26.2
+    minos 27.2
+      sdk 27.2
    ntools 1
       cmd LC_RPATH
   cmdsize 32
@@ -545,6 +616,30 @@ if [ "$rc" -ne 0 ] && [ ! -e "$OUT_Q11/quickmetal-${VERSION}-darwin-arm64-metal.
   pass "Q11 wrong backend kind refused by standalone C dlopen smoke"
 else
   fail "Q11 wrong backend kind refusal" "rc=$rc out=$out"
+fi
+
+# Q12: embedded AOT MTLB archive with mismatched platform version (26.2 != 27.2) fails closed.
+OUT_Q12="$TMP/out-q12"
+rc=0
+out="$(ZIG="$FAKE_ZIG" FAKE_ZIG_DYLIB="$FIXTURES/libquickmetal_bad_mtlb.dylib" \
+  bash "$SANDBOX/scripts/package-quickmetal.sh" --out-dir "$OUT_Q12" darwin-arm64-metal 2>&1)" || rc=$?
+if [ "$rc" -ne 0 ] && [ ! -e "$OUT_Q12/quickmetal-${VERSION}-darwin-arm64-metal.tar.gz" ] \
+   && grep -Fq "embedded AOT MTLB kernel archive platform version mismatch: found ['26.2'], expected 27.2" <<< "$out"; then
+  pass "Q12 mismatched embedded MTLB platform version (26.2 != 27.2) refused"
+else
+  fail "Q12 mismatched MTLB version refusal" "rc=$rc out=$out"
+fi
+
+# Q13: dylib with zero embedded MTLB archives fails closed (catches accidental -Dprecompile-metal=false).
+OUT_Q13="$TMP/out-q13"
+rc=0
+out="$(ZIG="$FAKE_ZIG" FAKE_ZIG_DYLIB="$FIXTURES/libquickmetal_no_mtlb.dylib" \
+  bash "$SANDBOX/scripts/package-quickmetal.sh" --out-dir "$OUT_Q13" darwin-arm64-metal 2>&1)" || rc=$?
+if [ "$rc" -ne 0 ] && [ ! -e "$OUT_Q13/quickmetal-${VERSION}-darwin-arm64-metal.tar.gz" ] \
+   && grep -Fq "contains 0 embedded AOT MTLB kernel archives" <<< "$out"; then
+  pass "Q13 dylib with 0 embedded MTLB archives refused"
+else
+  fail "Q13 missing MTLB refusal" "rc=$rc out=$out"
 fi
 fi
 

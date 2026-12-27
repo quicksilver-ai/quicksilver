@@ -12,6 +12,7 @@
 //!   dylib dependencies, clean `LC_ID_DYLIB`/`LC_RPATH`, and ELF `PT_DYNAMIC` hygiene).
 
 const std = @import("std");
+const builtin = @import("builtin");
 const fsopen = @import("fsopen");
 const qsgate = @import("qsgate");
 
@@ -86,6 +87,14 @@ pub const VersionTriple = struct {
     major: u32,
     minor: u32,
     patch: u32,
+
+    /// Formats `major.minor` when `patch == 0`, else `major.minor.patch`.
+    pub fn formatBuf(self: VersionTriple, buf: []u8) std.fmt.BufPrintError![]const u8 {
+        if (self.patch == 0) {
+            return std.fmt.bufPrint(buf, "{d}.{d}", .{ self.major, self.minor });
+        }
+        return std.fmt.bufPrint(buf, "{d}.{d}.{d}", .{ self.major, self.minor, self.patch });
+    }
 };
 
 pub const InspectPolicy = struct {
@@ -797,6 +806,72 @@ pub fn inspectBinaryFile(
     return inspectBinarySource(a, .{ .fd = .{ .fd = f.fd, .size = f.size } }, policy);
 }
 
+fn readMachoThinSliceMinos(a: Allocator, src: Source, slice_off: u64, slice_size: u64) Error!?VersionTriple {
+    var hdr32: [32]u8 = undefined;
+    try src.readExact(slice_off, &hdr32);
+    const hdr = try parseMacho64Header(&hdr32, slice_size);
+    const hdr_buf = try a.alloc(u8, hdr.cmds_end);
+    defer a.free(hdr_buf);
+    try src.readExact(slice_off, hdr_buf);
+
+    var minos: ?VersionTriple = null;
+    var iter = try MachoLoadCmdIter.init(hdr_buf, hdr);
+    while (try iter.next()) |lc| {
+        switch (lc.cmd) {
+            LC_BUILD_VER_CMD => {
+                if (lc.size < 24) return error.InvalidBinaryHeader;
+                const packed_v = std.mem.readInt(u32, hdr_buf[lc.offset + 12 ..][0..4], hdr.endian);
+                minos = decodeMachoVersion(packed_v);
+            },
+            LC_VERSION_MIN_MACOSX => {
+                if (lc.size < 16) return error.InvalidBinaryHeader;
+                if (minos == null) {
+                    const packed_v = std.mem.readInt(u32, hdr_buf[lc.offset + 8 ..][0..4], hdr.endian);
+                    minos = decodeMachoVersion(packed_v);
+                }
+            },
+            else => {},
+        }
+    }
+    return minos;
+}
+
+/// Reads the Mach-O minimum macOS deployment version (`LC_BUILD_VERSION` or
+/// `LC_VERSION_MIN_MACOSX`) from a thin or fat Mach-O `Source` without enforcing
+/// signing or install-name policies.
+pub fn readMachoMinosSource(a: Allocator, src: Source) Error!?VersionTriple {
+    const file_len = src.len();
+    if (file_len < 32) return error.InvalidBinaryHeader;
+    var lead: [32]u8 = undefined;
+    try src.readExact(0, &lead);
+    if (parseFatHeader(&lead) != null) {
+        const slices = try decodeFatTableAlloc(a, src, MAX_FAT_ARCHES);
+        defer a.free(slices);
+        const want_cpu: u32 = if (comptime builtin.cpu.arch == .aarch64) CPU_TYPE_ARM64 else CPU_TYPE_X86_64;
+        for (slices) |sl| {
+            if (sl.cputype == want_cpu) {
+                return readMachoThinSliceMinos(a, src, sl.offset, sl.size);
+            }
+        }
+        if (slices.len > 0) {
+            return readMachoThinSliceMinos(a, src, slices[0].offset, slices[0].size);
+        }
+        return null;
+    }
+    return readMachoThinSliceMinos(a, src, 0, file_len);
+}
+
+/// Reads the Mach-O minimum macOS deployment version from a file at `path` using bounded
+/// `fsopen` header reads (never loads the entire dylib into memory).
+pub fn readMachoMinosPath(a: Allocator, path: []const u8) Error!?VersionTriple {
+    var f = fsopen.openFile(a, fsopen.CWD, path, .{
+        .source = .typed,
+        .max_bytes = MAX_BINARY_FILE_BYTES,
+    }) catch |err| return mapFsErr(err);
+    defer f.close();
+    return readMachoMinosSource(a, .{ .fd = .{ .fd = f.fd, .size = f.size } });
+}
+
 // =============================================================================
 // Synthetic binary builders & unit tests (all reject tests exercise inspectBinaryFile)
 // =============================================================================
@@ -1328,7 +1403,7 @@ test "binary_inspect: inspectBinaryFile validates ELF64 role, DT_NEEDED, DT_RUNP
     }));
 }
 
-test "error-path: decodeFatTableAlloc, parseMacho64Header, parseElfHeader, inspectBinarySource, inspectBinaryBytes, inspectBinaryFile, TestBuilders.buildSyntheticMachoAlloc, TestBuilders.buildSyntheticFatAlloc, TestBuilders.buildSyntheticElfAlloc, TestBuilders.writeAndInspect" {
+test "error-path: VersionTriple.formatBuf, decodeFatTableAlloc, parseMacho64Header, parseElfHeader, inspectBinarySource, inspectBinaryBytes, inspectBinaryFile, readMachoMinosSource, readMachoMinosPath, TestBuilders.buildSyntheticMachoAlloc, TestBuilders.buildSyntheticFatAlloc, TestBuilders.buildSyntheticElfAlloc, TestBuilders.writeAndInspect" {
     const a = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -1339,7 +1414,13 @@ test "error-path: decodeFatTableAlloc, parseMacho64Header, parseElfHeader, inspe
     defer root_dir.close();
 
     const runs = try qsgate.run(struct {
-        fn body(alloc: Allocator, dir_fd: fsopen.Fd) !void {
+        fn body(alloc: Allocator, dir_fd: fsopen.Fd, root_path: []const u8) !void {
+            var vbuf: [32]u8 = undefined;
+            const v_s = try (VersionTriple{ .major = 27, .minor = 2, .patch = 0 }).formatBuf(&vbuf);
+            try std.testing.expectEqualStrings("27.2", v_s);
+            const vp_s = try (VersionTriple{ .major = 27, .minor = 2, .patch = 1 }).formatBuf(&vbuf);
+            try std.testing.expectEqualStrings("27.2.1", vp_s);
+
             const m_bytes = try TestBuilders.buildSyntheticMachoAlloc(
                 alloc,
                 CPU_TYPE_ARM64,
@@ -1365,6 +1446,10 @@ test "error-path: decodeFatTableAlloc, parseMacho64Header, parseElfHeader, inspe
             try std.testing.expect(isValidMachoSharedLib(m_bytes, MAX_FAT_ARCHES));
             try std.testing.expect(isValidMachoSharedLib(f_bytes, MAX_FAT_ARCHES));
             try std.testing.expect(isValidElfSharedLib(e_bytes, MAX_ELF_PHDRS));
+            const mv_thin = (try readMachoMinosSource(alloc, .{ .bytes = m_bytes })).?;
+            try std.testing.expectEqual(@as(u32, 15), mv_thin.major);
+            const mv_fat = (try readMachoMinosSource(alloc, .{ .bytes = f_bytes })).?;
+            try std.testing.expectEqual(@as(u32, 15), mv_fat.major);
             _ = try inspectBinaryBytes(alloc, m_bytes, .{
                 .expected_os = "macos",
                 .expected_arch = "arm64",
@@ -1399,7 +1484,11 @@ test "error-path: decodeFatTableAlloc, parseMacho64Header, parseElfHeader, inspe
                 .role = .shared_library,
                 .max_minos = .{ .major = 15, .minor = 0, .patch = 0 },
             });
+            const demo_abs = try std.fs.path.join(alloc, &.{ root_path, "demo.dylib" });
+            defer alloc.free(demo_abs);
+            const mv_path = (try readMachoMinosPath(alloc, demo_abs)).?;
+            try std.testing.expectEqual(@as(u32, 15), mv_path.major);
         }
-    }.body, .{root_dir.fd});
+    }.body, .{ root_dir.fd, root_abs });
     try std.testing.expect(runs >= 4);
 }

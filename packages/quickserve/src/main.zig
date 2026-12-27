@@ -464,8 +464,16 @@ pub fn main(init: std.process.Init) !void {
             // Refuse a wrong engine option before a weight pack is installed or loaded (#1656).
             var engine_library: ?qs.EngineLibrary = null;
             if (engine_lib_path) |lib_p| {
-                engine_library = qs.EngineLibrary.load(gpa, lib_p, io) catch |err| {
-                    std.debug.print("qsrv: failed to open engine '{s}' ({s})\n", .{ lib_p, @errorName(err) });
+                var load_diag: qs.EngineLibrary.LoadDiag = .{};
+                engine_library = qs.EngineLibrary.loadWithDiag(
+                    gpa,
+                    lib_p,
+                    backend_res.resolution.profile.os_version,
+                    io,
+                    &load_diag,
+                ) catch |err| {
+                    var msg_buf: [768]u8 = undefined;
+                    std.debug.print("{s}\n", .{load_diag.formatRefusal(lib_p, err, &msg_buf)});
                     std.process.exit(1);
                 };
                 var schema = readOptionsSchemaOrExit(gpa, &engine_library.?, lib_p);

@@ -41,6 +41,7 @@ pub const rows = [_]Row{
             .names_only_in_owners = .{
                 .names = &.{
                     .{ .exact = "dlopen" },
+                    .{ .exact = "dlerror" },
                     .{ .exact = "dlmopen" },
                     .{ .exact = "dlopen_preflight" },
                     .{ .exact = "dlopen_from" },
@@ -240,6 +241,7 @@ test "PG-V3 T7 (#531/#776): PLG-DLOPEN and PLG-METAL-C refuse non-owner loader a
 
         const bad_cases = [_]struct { path: []const u8, src: []const u8 }{
             .{ .path = "src/device.zig", .src = bad_dlopen },
+            .{ .path = "src/device.zig", .src = "extern \"c\" fn dlerror() ?[*:0]const u8;\npub fn f() ?[*:0]const u8 { return dlerror(); }\n" },
             .{ .path = "src/device.zig", .src = "extern \"c\" fn dlmopen(c_long, [*:0]const u8, c_int) ?*anyopaque;\npub fn f() ?*anyopaque { return dlmopen(0, \"x\", 0); }\n" },
             .{ .path = "src/device.zig", .src = "extern \"c\" fn dlopen_preflight([*:0]const u8) bool;\npub fn f() bool { return dlopen_preflight(\"x\"); }\n" },
             .{ .path = "src/device.zig", .src = "extern \"c\" fn dlopen_from([*:0]const u8, c_int, ?*anyopaque) ?*anyopaque;\npub fn f() ?*anyopaque { return dlopen_from(\"x\", 0, null); }\n" },

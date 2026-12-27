@@ -50,6 +50,7 @@ pub const rtld_open_mode: c_int = RTLD_NOW | RTLD_LOCAL;
 pub const rtld_noload_mode: c_int = RTLD_NOW | RTLD_NOLOAD | RTLD_LOCAL;
 
 extern "c" fn dlopen(path: ?[*:0]const u8, mode: c_int) ?*anyopaque;
+extern "c" fn dlerror() ?[*:0]const u8;
 extern "c" fn dlsym(handle: ?*anyopaque, symbol: [*:0]const u8) ?*anyopaque;
 extern "c" fn dlclose(handle: ?*anyopaque) c_int;
 extern "c" fn dladdr(addr: ?*const anyopaque, info: *DlInfo) c_int;
@@ -159,10 +160,20 @@ fn resolveOpenedImageBaseDarwin(path: []const u8, target_stat: fsopen.Stat) usiz
     return 0;
 }
 
+threadlocal var tl_last_open_err_buf: [512]u8 = undefined;
+threadlocal var tl_last_open_err_len: usize = 0;
+
+/// Returns the `dlerror()` string captured by the most recent `open` call on this thread
+/// (empty if `open` succeeded or failed before `dlopen`).
+pub fn lastOpenError() []const u8 {
+    return tl_last_open_err_buf[0..tl_last_open_err_len];
+}
+
 /// Preflights `path_z` through `fsopen` (rejecting relative bare names, `@rpath`, FIFOs, and
 /// directories), opens it with `dlopen(RTLD_NOW | RTLD_LOCAL)`, and captures its exact loaded
 /// image base (`dli_fbase`). Never calls any plugin symbol.
 pub fn open(path_z: [:0]const u8) Error!Image {
+    tl_last_open_err_len = 0;
     const path: []const u8 = path_z;
     if (path.len == 0 or path[0] == '@' or std.mem.indexOfScalar(u8, path, '/') == null) {
         return Error.PluginLoadFailed;
@@ -177,7 +188,15 @@ pub fn open(path_z: [:0]const u8) Error!Image {
     };
     f.close();
 
-    const handle = dlopen(path_z.ptr, rtld_open_mode) orelse return Error.PluginLoadFailed;
+    const handle = dlopen(path_z.ptr, rtld_open_mode) orelse {
+        if (dlerror()) |raw_err| {
+            const msg = std.mem.span(raw_err);
+            const n = @min(msg.len, tl_last_open_err_buf.len);
+            @memcpy(tl_last_open_err_buf[0..n], msg[0..n]);
+            tl_last_open_err_len = n;
+        }
+        return Error.PluginLoadFailed;
+    };
 
     const base: usize = if (comptime builtin.os.tag == .macos)
         resolveOpenedImageBaseDarwin(path, target_stat)
