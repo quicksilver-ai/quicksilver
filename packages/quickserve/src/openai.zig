@@ -1067,7 +1067,11 @@ pub const DiagContext = struct {
     clock: diag.Clock = diag.Clock.monotonic(),
     footprint: diag.FootprintReader = diag.FootprintReader.system(),
     sink: ?*diag.LogSink = null,
+    sse_keep_alive_ms: u32 = DEFAULT_SSE_KEEP_ALIVE_MS,
 };
+
+/// Longest silence of an SSE stream. Proxies close a silent connection, nginx after 60 s by default.
+pub const DEFAULT_SSE_KEEP_ALIVE_MS: u32 = 15_000;
 
 fn finishKindFromTerminal(term: stream_bridge.TerminalState, stopped_by_seq: bool) diag.FinishKind {
     if (term.overflowed and !stopped_by_seq) return .overflow;
@@ -1630,8 +1634,8 @@ pub const DrainOutcome = union(enum) {
 ///   running at most once, and is the sole writer of `gen.finish` on the SSE path.
 /// - `deinit()` fails closed (`finish(.{ .failed = .{ .diag_kind = .failed } })`) if a caller
 ///   returns early without calling `finish()`, and uses zero heap allocation on the error path.
-/// - Strictly single-threaded (handler thread only; `writeEvent()` also serves as the seam for
-///   future handler-thread keep-alive comments).
+/// - Writes a comment line when the stream was silent for `sse_keep_alive_ms` (#1796).
+/// - Strictly single-threaded (handler thread only).
 pub const SseStream = struct {
     req: *std.http.Server.Request,
     gen: *ActiveGeneration,
@@ -1644,6 +1648,7 @@ pub const SseStream = struct {
     model: []const u8,
     include_usage: bool,
     ended: bool = false,
+    last_write_ns: i128,
 
     pub const FrameCtx = struct {
         writer: *std.Io.Writer,
@@ -1686,7 +1691,17 @@ pub const SseStream = struct {
             .created = created,
             .model = model,
             .include_usage = include_usage,
+            .last_write_ns = std.Io.Clock.awake.now(gen.io).nanoseconds,
         };
+    }
+
+    fn keepAliveDeadline(self: *const SseStream) i128 {
+        return self.last_write_ns + @as(i128, self.gen.diag_ctx.sse_keep_alive_ms) * std.time.ns_per_ms;
+    }
+
+    fn keepAliveIfDue(self: *SseStream) error{WriteFailed}!void {
+        if (std.Io.Clock.awake.now(self.gen.io).nanoseconds < self.keepAliveDeadline()) return;
+        try self.writeEvent(": keep-alive\n\n");
     }
 
     pub fn beginFrame(self: *SseStream) FrameCtx {
@@ -1709,6 +1724,7 @@ pub const SseStream = struct {
         self.bw.writer.writeAll(frame) catch return error.WriteFailed;
         self.bw.writer.flush() catch return error.WriteFailed;
         self.bw.flush() catch return error.WriteFailed;
+        self.last_write_ns = std.Io.Clock.awake.now(self.gen.io).nanoseconds;
     }
 
     /// Flush the completed event currently buffered in `frame_buf` and reset both reusable buffers.
@@ -1850,6 +1866,7 @@ pub const SseStream = struct {
 /// Single-owner SSE streaming drain loop driven by the same `ChatReasoningSplitter` as
 /// `collectNonStreaming`. Never writes `gen.finish`; returns a typed `DrainOutcome` carrying
 /// `TerminalState` so `SseStream.finish()` is the sole writer of `gen.finish` (#1826).
+/// `stream` gets the keep-alive comments; null if there is no HTTP stream.
 pub fn drainStream(
     arena: Allocator,
     gen: *ActiveGeneration,
@@ -1857,9 +1874,10 @@ pub fn drainStream(
     stops: []const []const u8,
     initial_emitted_bytes: usize,
     think_split: ?reasoning_mod.ThinkSplitConfig,
+    stream: ?*SseStream,
     emitter: anytype,
 ) DrainOutcome {
-    return drainStreamWithPassthrough(arena, gen, tok, stops, initial_emitted_bytes, think_split, &.{}, emitter);
+    return drainStreamWithPassthrough(arena, gen, tok, stops, initial_emitted_bytes, think_split, &.{}, stream, emitter);
 }
 
 /// Sends the text of one step with the entries that leave with it: the first one with the text, the others in chunks of
@@ -1881,6 +1899,7 @@ pub fn drainStreamWithPassthrough(
     initial_emitted_bytes: usize,
     think_split: ?reasoning_mod.ThinkSplitConfig,
     passthrough_tokens: []const reasoning_mod.PassthroughToken,
+    stream: ?*SseStream,
     emitter: anytype,
 ) DrainOutcome {
     var splitter = reasoning_mod.ChatReasoningSplitter.initWithPassthrough(arena, tok, stops, think_split, passthrough_tokens) catch {
@@ -1895,7 +1914,10 @@ pub fn drainStreamWithPassthrough(
     var terminal: stream_bridge.TerminalState = .{};
 
     while (true) {
-        switch (gen.bridge.next()) {
+        // Checked on every turn: tokens can arrive for minutes while the emitter holds their text.
+        if (stream) |s| s.keepAliveIfDue() catch return .{ .disconnected = gen.cancelAndDrain() };
+        const popped = gen.bridge.nextUntil(if (stream) |s| s.keepAliveDeadline() else null) orelse continue;
+        switch (popped) {
             .token => |tok_ev| {
                 gen.recordToken();
                 completion_tokens += 1;
@@ -2466,7 +2488,7 @@ pub fn handleCompletions(
             .stream = &stream,
             .tok = tok,
         };
-        switch (drainStream(arena, &gen, tok, comp_req.sampling.stops, initial_emitted, null, emitter)) {
+        switch (drainStream(arena, &gen, tok, comp_req.sampling.stops, initial_emitted, null, &stream, emitter)) {
             .ok => |res| {
                 if (std.mem.eql(u8, res.summary.finish_reason, "error")) {
                     stream.finish(.{ .failed = .{

@@ -3067,6 +3067,27 @@ test "plugin-vtable §5.1 B03 (B1): legacy 2-arg ABI-2 qs_backend_plugin_init is
     try std.testing.expectEqual(@as(?qs.Error, qs.Error.PluginLoadFailed), reg.loadFailureError(.cuda));
 }
 
+test "a backend plugin built for a newer macOS is refused before dlopen, and the message names both versions" {
+    if (comptime builtin.os.tag != .macos) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    const reg = qs.BackendRegistry;
+    reg.clearDiscoveryFailuresForTest();
+    defer reg.clearDiscoveryFailuresForTest();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer allocator.free(root);
+    const path = try compileSharedCExtra(allocator, &tmp, root, "newer_os.c", "libquickcuda.dylib", "int unrelated_fn(void) { return 7; }\n", &.{"-mmacosx-version-min=99.1"});
+    defer allocator.free(path);
+
+    try std.testing.expectError(qs.Error.PluginLoadFailed, reg.loadBackendPlugin(path));
+    const why = reg.lastLoadError();
+    errdefer std.debug.print("{s}\n", .{why});
+    try std.testing.expect(std.mem.startsWith(u8, why, "backend plugin needs macOS 99.1 or newer (this machine runs macOS "));
+    try std.testing.expect(std.mem.endsWith(u8, why, "libquickcuda.dylib"));
+}
+
 test "plugin-vtable §8 (B09): slot pointing at writable data, unmapped page, libc puts, or (macOS) static const is refused" {
     const allocator = std.testing.allocator;
     const reg = qs.BackendRegistry;

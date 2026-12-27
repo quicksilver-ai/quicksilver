@@ -231,6 +231,13 @@ pub const rows = [_]Row{
                 .remover = "none: qsrv delegates weight installs to qpk",
             },
             .{
+                .site = .{ .path = "packages/quickserve/src/quicktok_tests.zig", .decl = "thinkSubmit" },
+                .name = "spawn",
+                .count = 1,
+                .reason = "test-only engine sends its tokens slowly from a std.Thread (not a child process)",
+                .remover = "none: test-only fake engine helper",
+            },
+            .{
                 .site = .{ .path = "packages/quickserve/src/tests.zig", .decl = "fakeOpen" },
                 .name = "spawn",
                 .count = 1,
