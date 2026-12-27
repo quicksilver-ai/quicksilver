@@ -1876,6 +1876,45 @@ fn addOpContractNegChecks(
             \\
             ,
         },
+        .{
+            .name = "public_api_enc_audit_catches_hidden_struct_method",
+            .expected = "public API exposes QsBackendVTable value at hidden_method.get() -> return.leak() -> return",
+            .src =
+            \\const qs = @import("quicksilver");
+            \\const plugin_export = @import("backend_plugin_export");
+            \\const audit = @import("public_api_enc_audit");
+            \\const Hidden = struct {
+            \\    pub fn leak(comptime vt: *const qs.backend.VTable) qs.BackendRegistry.QsBackendVTable {
+            \\        return plugin_export.exportZigVTable(vt, "0.0.0");
+            \\    }
+            \\};
+            \\const HiddenMethodMod = struct {
+            \\    pub fn get() Hidden {
+            \\        return .{};
+            \\    }
+            \\};
+            \\comptime { audit.assertModuleClean(HiddenMethodMod, "hidden_method"); }
+            \\
+            ,
+        },
+        .{
+            .name = "public_api_enc_audit_catches_struct_fn_ptr_field",
+            .expected = "public API exposes QsBackendVTable value at fn_ptr_field.get() -> return.leak*() -> return",
+            .src =
+            \\const qs = @import("quicksilver");
+            \\const audit = @import("public_api_enc_audit");
+            \\const Wrapper = struct {
+            \\    leak: *const fn () qs.BackendRegistry.QsBackendVTable,
+            \\};
+            \\const FnPtrFieldMod = struct {
+            \\    pub fn get() Wrapper {
+            \\        unreachable;
+            \\    }
+            \\};
+            \\comptime { audit.assertModuleClean(FnPtrFieldMod, "fn_ptr_field"); }
+            \\
+            ,
+        },
     };
     for (planted_cases) |pc| {
         const src_file = wf.add(b.fmt("{s}.zig", .{pc.name}), pc.src);
@@ -6658,11 +6697,15 @@ pub fn build(b: *std.Build) void {
 
         var mod_idx: usize = 0;
         var saw_quicksilver = false;
+        var saw_quicktok = false;
+        var saw_quickserve = false;
         var it = b.modules.iterator();
         while (it.next()) |entry| {
             const mname = entry.key_ptr.*;
             const mptr = entry.value_ptr.*;
             if (std.mem.eql(u8, mname, "quicksilver")) saw_quicksilver = true;
+            if (std.mem.eql(u8, mname, "quicktok")) saw_quicktok = true;
+            if (std.mem.eql(u8, mname, "quickserve")) saw_quickserve = true;
             const alias = b.fmt("pub_mod_{d}", .{mod_idx});
             audit_runner_mod.addImport(alias, mptr);
             src_buf.appendSlice(b.allocator, b.fmt("    audit.assertModuleClean(@import(\"{s}\"), \"{s}\");\n", .{ alias, mname })) catch @panic("OOM");
@@ -6670,6 +6713,12 @@ pub fn build(b: *std.Build) void {
         }
         if (!saw_quicksilver or mod_idx == 0) {
             @panic("public-api-enc-audit discovered no quicksilver b.addModule root");
+        }
+        if (quicktok_mod_opt != null and !saw_quicktok) {
+            @panic("public-api-enc-audit missed registered quicktok module");
+        }
+        if (quickserve_mod_opt != null and !saw_quickserve) {
+            @panic("public-api-enc-audit missed registered quickserve module");
         }
         src_buf.appendSlice(b.allocator, "}\n") catch @panic("OOM");
         audit_runner_mod.root_source_file = audit_wf.add("public_api_enc_audit_all.zig", src_buf.items);

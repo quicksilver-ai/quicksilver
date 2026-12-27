@@ -68,9 +68,9 @@ fn isForbiddenEncHookFnPtr(comptime T: type) bool {
 }
 
 const Visited = struct {
-    ns: [8192]type = undefined,
+    ns: [16384]type = undefined,
     ns_len: usize = 0,
-    val: [8192]type = undefined,
+    val: [16384]type = undefined,
     val_len: usize = 0,
 
     fn markNs(self: *Visited, comptime T: type) bool {
@@ -94,6 +94,35 @@ const Visited = struct {
     }
 };
 
+fn isStdlibNamespace(comptime T: type) bool {
+    const name = @typeName(T);
+    return std.mem.eql(u8, name, "std") or
+        std.mem.startsWith(u8, name, "std.") or
+        std.mem.eql(u8, name, "builtin") or
+        std.mem.startsWith(u8, name, "builtin.") or
+        std.mem.startsWith(u8, name, "atomic.") or
+        std.mem.startsWith(u8, name, "array_list.") or
+        std.mem.startsWith(u8, name, "hash_map.") or
+        std.mem.startsWith(u8, name, "multi_array_list.") or
+        std.mem.startsWith(u8, name, "segmented_list.") or
+        std.mem.startsWith(u8, name, "doubly_linked_list.") or
+        std.mem.startsWith(u8, name, "singly_linked_list.") or
+        std.mem.startsWith(u8, name, "priority_queue.") or
+        std.mem.startsWith(u8, name, "bounded_array.") or
+        std.mem.startsWith(u8, name, "bit_set.") or
+        std.mem.startsWith(u8, name, "enums.") or
+        std.mem.startsWith(u8, name, "mem.") or
+        std.mem.startsWith(u8, name, "heap.") or
+        std.mem.startsWith(u8, name, "Io.") or
+        std.mem.startsWith(u8, name, "fs.") or
+        std.mem.startsWith(u8, name, "os.") or
+        std.mem.startsWith(u8, name, "Thread.") or
+        std.mem.startsWith(u8, name, "Random.") or
+        std.mem.startsWith(u8, name, "json.") or
+        std.mem.startsWith(u8, name, "fmt.") or
+        std.mem.startsWith(u8, name, "posix.");
+}
+
 fn checkForbiddenValueType(comptime T: type, comptime path: []const u8, visited: *Visited) void {
     if (T == RawEncVt) {
         @compileError("public API exposes RawEncoderVTable at " ++ path);
@@ -114,17 +143,27 @@ fn checkForbiddenValueType(comptime T: type, comptime path: []const u8, visited:
             }
         },
         .array => |a| checkForbiddenValueType(a.child, path ++ "[]", visited),
+        .@"fn" => |f| {
+            if (f.return_type) |Ret| {
+                checkForbiddenValueType(Ret, path ++ "() -> return", visited);
+            }
+        },
         .@"struct" => |s| {
             if (!visited.markVal(T)) return;
             inline for (s.field_names, s.field_types) |fname, FType| {
                 checkForbiddenValueType(FType, path ++ "." ++ fname, visited);
             }
+            walkNamespace(T, path, visited);
         },
         .@"union" => |u| {
             if (!visited.markVal(T)) return;
             inline for (u.field_names, u.field_types) |fname, FType| {
                 checkForbiddenValueType(FType, path ++ "." ++ fname, visited);
             }
+            walkNamespace(T, path, visited);
+        },
+        .@"enum", .@"opaque" => {
+            walkNamespace(T, path, visited);
         },
         else => {},
     }
@@ -153,7 +192,7 @@ fn walkNamespace(comptime Ns: type, comptime path: []const u8, visited: *Visited
     if (Ns == RawEncVt) {
         @compileError("public API exports RawEncoderVTable type at " ++ path);
     }
-    if (comptime std.mem.eql(u8, @typeName(Ns), "std") or std.mem.startsWith(u8, @typeName(Ns), "std.")) return;
+    if (comptime isStdlibNamespace(Ns)) return;
     const decl_names = switch (@typeInfo(Ns)) {
         .@"struct" => |s| s.decl_names,
         .@"enum" => |e| e.decl_names,
@@ -175,7 +214,7 @@ fn walkNamespace(comptime Ns: type, comptime path: []const u8, visited: *Visited
 /// expose no `RawEncoderVTable`, no `QsBackendVTable` value, and no raw encoder hook fn pointer.
 pub fn assertModuleClean(comptime Root: type, comptime root_name: []const u8) void {
     comptime {
-        @setEvalBranchQuota(2_000_000);
+        @setEvalBranchQuota(10_000_000);
         var visited: Visited = .{};
         walkNamespace(Root, root_name, &visited);
     }

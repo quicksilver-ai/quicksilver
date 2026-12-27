@@ -497,7 +497,13 @@ test "op_contract (#1747): zeroed and mismatched tickets are refused at bind, la
         sg.invalidateBaked();
         try std.testing.expect(!sg.isBaked());
 
-        // Writer 12: clear
+        // Writer 12: bindingsMutForTest
+        try sg.bakeReplayBatch();
+        try std.testing.expect(sg.isBaked());
+        _ = sg.bindingsMutForTest();
+        try std.testing.expect(!sg.isBaked());
+
+        // Writer 13: clear
         try sg.bakeReplayBatch();
         try std.testing.expect(sg.isBaked());
         sg.clear();
@@ -539,6 +545,18 @@ test "op_contract (#1747): zeroed and mismatched tickets are refused at bind, la
         defer probe_enc.end();
         try probe_enc.bindPipeline(valid_ticket, probe_pso);
         try probe_enc.launchThreadgroups(valid_ticket, .{ 1, 1, 1 }, .{ 32, 1, 1 });
+        try std.testing.expectEqual(@as(usize, 1), HookProbe.set_kernel_seen);
+        try std.testing.expectEqual(@as(usize, 1), HookProbe.launch_seen);
+
+        // `setNoopEncoderHooks` binds static no-op hooks for non-test dry-run mocks (e.g. AOT capture).
+        hal.setNoopEncoderHooks(&test_vt);
+        try std.testing.expect(!test_vt.hasReplayBatch());
+        var noop_cb = try qs.CommandBuffer.begin(probe_stream, false);
+        defer noop_cb.release();
+        var noop_enc = try noop_cb.beginCompute();
+        defer noop_enc.end();
+        try noop_enc.bindPipeline(valid_ticket, probe_pso);
+        try noop_enc.launchThreadgroups(valid_ticket, .{ 1, 1, 1 }, .{ 32, 1, 1 });
         try std.testing.expectEqual(@as(usize, 1), HookProbe.set_kernel_seen);
         try std.testing.expectEqual(@as(usize, 1), HookProbe.launch_seen);
     }

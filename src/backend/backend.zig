@@ -619,6 +619,13 @@ pub fn setTestEncoderHooksForTest(vt: *VTable, comptime hooks: TestEncoderHooks)
     vt._raw_enc_vt = Storage.table.erase();
 }
 
+/// Install built-in no-op compute-encoder hooks onto a mock `VTable` (for non-test dry-run
+/// tools such as build-time AOT kernel capture). Write-only: binds the static internal no-op
+/// stub table and never exposes `RawEncoderVTable` or any callable hook pointer.
+pub fn setNoopEncoderHooks(vt: *VTable) void {
+    vt._raw_enc_vt = stubVTable(.metal)._raw_enc_vt;
+}
+
 pub const registry = @import("registry.zig");
 pub const metal = @import("metal.zig");
 pub const cuda = @import("cuda.zig");

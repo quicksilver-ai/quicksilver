@@ -675,6 +675,7 @@ pub const ReplayGraph = struct {
             }
         }
         const st = self.stateMut() orelse return &.{};
+        st.baked_valid = false;
         return st.bindings.items;
     }
 
