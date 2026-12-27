@@ -118,7 +118,8 @@ while [ "\$#" -gt 0 ]; do
   esac
 done
 if [ -n "\$out" ]; then
-  /usr/bin/python3 - "\$out" "\$STATE" <<'PY'
+  # The system python3 does not start with the fake DEVELOPER_DIR of this test.
+  env -u DEVELOPER_DIR /usr/bin/python3 - "\$out" "\$STATE" <<'PY'
 import pathlib, struct, sys
 out_path, state_dir = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
 ver_file = state_dir / "metallib_plat_ver"

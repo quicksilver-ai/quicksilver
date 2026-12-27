@@ -519,7 +519,7 @@ pub const SlotPool = struct {
     // ── Prefix Attach, Prefill, Decode & Unified Rollback (Ledger-Backed) ────
 
     /// Attach restored prefix KV pages from `RadixPrefixCache` to a freshly-acquired `.prefilling`
-    /// slot via `Ledger.attachPrefixWithCheckpoint` (token-verified, atomic refcount update).
+    /// slot via `Ledger.attachWholePrefix`: all `cached_tokens` or, with an error, no change.
     pub fn attachPrefixPages(
         self: *SlotPool,
         handle: Handle,
@@ -545,18 +545,14 @@ pub const SlotPool = struct {
         else
             null;
 
-        const rp = self.ledger.attachPrefixWithCheckpoint(
+        const rp = self.ledger.attachWholePrefix(
             s.seq,
             cached_pages,
             s.tokens.items[0..cached_tokens],
             cp,
         ) catch |err| return mapLedgerErr(err);
 
-        if (cached_tokens > 0 and rp.token_pos != cached_tokens) {
-            return Error.InvalidConfig;
-        }
-
-        s.shared_prefix_pages = @intCast(cached_pages.len);
+        s.shared_prefix_pages = rp.token_pos / self.cfg.page_size;
         s.prefix_pin = prefix_pin;
         s.cached_prefix_tokens = rp.token_pos;
         s.prefilled_tokens = rp.token_pos;

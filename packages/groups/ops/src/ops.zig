@@ -4,10 +4,11 @@
 const std = @import("std");
 const op_contract = @import("op_contract");
 const kg_ops = @import("quickgroup_ops");
-const types = @import("types.zig");
-const device = @import("device.zig");
-const encoder = @import("encoder.zig");
-const cuda_tuning = @import("cuda/tuning.zig");
+const qs = @import("quicksilver");
+const types = qs.types;
+const device = qs.device;
+const encoder = qs.encoder;
+const cuda_tuning = @import("cuda_tuning.zig");
 const mlx_nax_qmm = @import("mlx_nax_qmm.zig");
 const mlx_nax_gemm = @import("mlx_nax_gemm.zig");
 const mlx_nax_sdpa = @import("mlx_nax_sdpa.zig");
@@ -21,10 +22,10 @@ const PipelineCache = device.PipelineCache;
 const Encoder = encoder.Encoder;
 const KernelBundle = device.KernelBundle;
 const metal_units = @import("metal_units");
-const precompiled_catalog = @import("precompiled_catalog.zig");
+const precompiled_catalog = qs.precompiled_catalog;
 const ops_kernels = metal_units.ops_kernels;
 
-pub const CUDA_RMS_NORM = @embedFile("cuda/rmsnorm.cu");
+pub const CUDA_RMS_NORM = @embedFile("rmsnorm.cu");
 
 /// Single-owner launch ABI structs, op enums, and TG width re-exported from `quickgroup-ops` (`#519` D1).
 pub const ops_abi = kg_ops.ops_abi;

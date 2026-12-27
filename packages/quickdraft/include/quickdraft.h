@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 //
-// Quickdraft Public C ABI v3 — Speculative Decoding, Tree Drafting, EV Width Planning & B=64 Pool (`libquickdraft`).
+// Quickdraft Public C ABI v4 — Speculative Decoding, Tree Drafting, EV Width Planning & B=64 Pool (`libquickdraft`).
 // 100% deterministic, zero-UB, pinned struct layouts usable from C, C++, Zig, Rust, Python (ctypes/cffi), and Swift.
 //
 // ABI & Handle/Error Contract:
-// - ABI v3 (`QD_ABI_VERSION == 3`, package 0.3.0) is a hard breaking change with no v2
+// - ABI v4 (`QD_ABI_VERSION == 4`, package 0.4.0) is a hard breaking change with no v3
 //   compatibility shims. Every dynamically loaded or FFI caller MUST call
 //   `qd_check_abi(QD_ABI_VERSION)` and verify `QD_OK` before passing any struct
 //   (`QdPlannerConfig`, `QdSlotConfig`, `QdVerifyResult`, ...) or calling any other `qd_*` function.
@@ -23,11 +23,14 @@
 extern "C" {
 #endif
 
-#define QD_ABI_VERSION        3u
+#define QD_ABI_VERSION        4u
 #define QD_MAX_TREE_NODES     512u
 #define QD_MAX_TRACKED_DEPTH  16u
 #define QD_MAX_POOL_SLOTS     64u
 #define QD_HANDLE_INVALID     UINT64_C(0x00000000FFFFFFFF)
+
+// `max_emit` of `qd_verify_greedy` and `qd_verify_stochastic_vocab` for "no limit".
+#define QD_EMIT_NO_LIMIT      SIZE_MAX
 
 // Status codes returned by `qd_*` functions.
 #define QD_OK                 0
@@ -109,7 +112,7 @@ typedef struct QdPlannerConfig {
     uint8_t  max_pooled_width;
     uint8_t  max_solo_width;
     uint8_t  _pad[2];
-    uint32_t abi_version; // offset 28 (must equal QD_ABI_VERSION=3)
+    uint32_t abi_version; // offset 28 (must equal QD_ABI_VERSION=4)
 } QdPlannerConfig;
 
 // Size: 24 bytes, Align: 4.
@@ -145,7 +148,7 @@ typedef struct QdSlotConfig {
     int32_t  anchor_token;
     uint8_t  drafter_kind;
     uint8_t  _pad[3];
-    uint32_t abi_version; // offset 16 (must equal QD_ABI_VERSION=3)
+    uint32_t abi_version; // offset 16 (must equal QD_ABI_VERSION=4)
 } QdSlotConfig;
 
 // Size: 784 bytes, Align: 8.
@@ -185,7 +188,7 @@ typedef struct QdDFlash2Config {
     float    edge_weight;
     float    temperature;
     uint32_t _pad;
-    uint32_t abi_version; // offset 28 (must equal QD_ABI_VERSION=3)
+    uint32_t abi_version; // offset 28 (must equal QD_ABI_VERSION=4)
 } QdDFlash2Config;
 
 // Size: 32 bytes, Align: 4 (additive ABI v3).
@@ -200,7 +203,7 @@ typedef struct QdMtpConfig {
     uint32_t min_depth;
     uint32_t max_depth;
     uint32_t _pad1;
-    uint32_t abi_version; // offset 28 (must equal QD_ABI_VERSION=3)
+    uint32_t abi_version; // offset 28 (must equal QD_ABI_VERSION=4)
 } QdMtpConfig;
 
 // Size: 64 bytes, Align: 4 (additive ABI v3).
@@ -225,7 +228,7 @@ typedef struct QdRoundSessionConfig {
     uint8_t  every_round;
     uint8_t  defer_prompt_index;
     uint8_t  _pad[2];
-    uint32_t abi_version; // offset 60 (must equal QD_ABI_VERSION=3)
+    uint32_t abi_version; // offset 60 (must equal QD_ABI_VERSION=4)
 } QdRoundSessionConfig;
 
 // Size: 16 bytes, Align: 4 (additive ABI v3).
@@ -285,7 +288,7 @@ const char* qd_last_error(void);
 uint32_t    qd_version(void);
 uint32_t    qd_abi_version(void);
 // Required first call for FFI/dynamic callers: pass `QD_ABI_VERSION` and require `QD_OK` before
-// invoking any other `qd_*` entrypoint or passing ABI-versioned structs (ABI v3 is a hard break).
+// invoking any other `qd_*` entrypoint or passing ABI-versioned structs (ABI v4 is a hard break).
 int32_t     qd_check_abi(uint32_t caller_abi_version);
 const char* qd_version_string(void);
 
@@ -307,6 +310,9 @@ bool     qd_tree_is_linear_chain(const QdTree* tree);
 int32_t  qd_tree_fill_gdn_table(const QdTree* tree, int32_t* out_table, size_t cap);
 
 // ── Deterministic Verification (`qd_verify_*`) ───────────────────────────────
+
+// `max_emit` is the most tokens that one call may emit, the bonus token included. 0 means that no
+// token is left: the call returns `QD_ERR_INVALID_SHAPE`. Pass `QD_EMIT_NO_LIMIT` for no limit.
 
 float   qd_verify_philox_uniform(uint64_t request_id, uint64_t round_id, uint32_t sub_index);
 

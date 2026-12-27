@@ -2,12 +2,13 @@
 //! Headless conformance tests for `quickgroup-nax`:
 //! - Every declared static NAX entry exists uniquely in its single-owner Metal 4.0 unit.
 //! - Shared GEMM primitives and split-K/fused templates define their expected implementation symbols.
-//! - Host modules (`qs.ops`, `qs.mlx_nax_gemm`, `qs.mlx_nax_sdpa`, `qs.mlx_nax_qmm`) point directly at
+//! - Host modules (`ops_host.ops`, `ops_host.mlx_nax_gemm`, `ops_host.mlx_nax_sdpa`, `ops_host.mlx_nax_qmm`) point directly at
 //!   the single-owner `quickgroup-nax` bytes.
 //! - `backends.tsv` declares every moved unit as Metal-only `.precise`.
 
 const std = @import("std");
 const qs = @import("quicksilver");
+const ops_host = @import("quickgroup_ops_host");
 const kg_nax = @import("quickgroup_nax");
 const fusion = @import("quickgroup_fusion");
 const nax_graphs = @import("nax_graphs");
@@ -27,7 +28,7 @@ fn hasKernelDef(msl: []const u8, entry: []const u8, buf: []u8) !bool {
 
 test "quickgroup-nax: all 65 static NAX entries, manifests, templates, and host bindings are single-owner" {
     try std.testing.expect(!@hasDecl(kg_nax, "NAX_OPS_MSL"));
-    try std.testing.expect(!@hasDecl(qs.ops, "NAX_OPS_MSL"));
+    try std.testing.expect(!@hasDecl(ops_host.ops, "NAX_OPS_MSL"));
     try std.testing.expect(std.mem.indexOf(u8, kg_nax.PACKAGE_MANIFEST, "name: quickgroup-nax") != null);
     try std.testing.expect(std.mem.indexOf(u8, kg_nax.BACKENDS_MANIFEST, "kernels/qs_nax_ops.metal") == null);
     try std.testing.expect(std.mem.indexOf(u8, kg_nax.BACKENDS_MANIFEST, "kernels/qs_mlx_nax_gemm.metal\tmetal\tprecise") != null);
@@ -38,16 +39,16 @@ test "quickgroup-nax: all 65 static NAX entries, manifests, templates, and host 
     try std.testing.expect(std.mem.indexOf(u8, kg_nax.BACKENDS_MANIFEST, "kernels/qs_mlx_nax_qmm.metal\tmetal\tprecise") != null);
 
     // Host modules embed the exact single-owner bytes from quickgroup-nax / metal_units.
-    try std.testing.expectEqualStrings(kg_nax.GEMM_THIN_MSL, qs.mlx_nax_gemm.THIN_SOURCE);
-    try std.testing.expectEqualStrings(qs.metal_units.get(.qs_mlx_nax_gemm_splitk).source, qs.mlx_nax_gemm.SPLITK_SOURCE);
-    try std.testing.expectEqualStrings(qs.metal_units.get(.qs_mlx_nax_gemm_fused).source, qs.mlx_nax_gemm.FUSED_SOURCE);
-    try std.testing.expectEqualStrings(qs.metal_units.get(.qs_mlx_nax_splitk_accum).source, qs.mlx_nax_gemm.SPLITK_ACCUM_SOURCE);
-    try std.testing.expect(std.mem.startsWith(u8, qs.mlx_nax_gemm.SPLITK_SOURCE, kg_nax.GEMM_COMMON_MSL));
-    try std.testing.expect(std.mem.indexOf(u8, qs.mlx_nax_gemm.SPLITK_SOURCE, kg_nax.GEMM_SPLITK_MSL) != null);
-    try std.testing.expect(std.mem.startsWith(u8, qs.mlx_nax_gemm.FUSED_SOURCE, kg_nax.GEMM_COMMON_MSL));
-    try std.testing.expect(std.mem.indexOf(u8, qs.mlx_nax_gemm.FUSED_SOURCE, kg_nax.GEMM_FUSED_MSL) != null);
-    try std.testing.expectEqualStrings(kg_nax.SDPA_MSL, qs.mlx_nax_sdpa.SOURCE);
-    try std.testing.expectEqualStrings(kg_nax.QMM_MSL, qs.mlx_nax_qmm.SOURCE);
+    try std.testing.expectEqualStrings(kg_nax.GEMM_THIN_MSL, ops_host.mlx_nax_gemm.THIN_SOURCE);
+    try std.testing.expectEqualStrings(qs.metal_units.get(.qs_mlx_nax_gemm_splitk).source, ops_host.mlx_nax_gemm.SPLITK_SOURCE);
+    try std.testing.expectEqualStrings(qs.metal_units.get(.qs_mlx_nax_gemm_fused).source, ops_host.mlx_nax_gemm.FUSED_SOURCE);
+    try std.testing.expectEqualStrings(qs.metal_units.get(.qs_mlx_nax_splitk_accum).source, ops_host.mlx_nax_gemm.SPLITK_ACCUM_SOURCE);
+    try std.testing.expect(std.mem.startsWith(u8, ops_host.mlx_nax_gemm.SPLITK_SOURCE, kg_nax.GEMM_COMMON_MSL));
+    try std.testing.expect(std.mem.indexOf(u8, ops_host.mlx_nax_gemm.SPLITK_SOURCE, kg_nax.GEMM_SPLITK_MSL) != null);
+    try std.testing.expect(std.mem.startsWith(u8, ops_host.mlx_nax_gemm.FUSED_SOURCE, kg_nax.GEMM_COMMON_MSL));
+    try std.testing.expect(std.mem.indexOf(u8, ops_host.mlx_nax_gemm.FUSED_SOURCE, kg_nax.GEMM_FUSED_MSL) != null);
+    try std.testing.expectEqualStrings(kg_nax.SDPA_MSL, ops_host.mlx_nax_sdpa.SOURCE);
+    try std.testing.expectEqualStrings(kg_nax.QMM_MSL, ops_host.mlx_nax_qmm.SOURCE);
 
     // Single-owner AOT precompile table points directly at quickgroup-nax bytes.
     try std.testing.expectEqualStrings(kg_nax.GEMM_THIN_MSL, qs.metal_units.get(.qs_mlx_nax_gemm_thin).source);
@@ -105,18 +106,18 @@ test "quickgroup-nax: all 65 static NAX entries, manifests, templates, and host 
 }
 
 test "quickgroup-nax: all NAX launch ABI structs are single-owner Zig-generated (#519 D1)" {
-    try std.testing.expect(qs.ops.QsGemmParams == kg_nax.QsGemmParams);
-    try std.testing.expect(qs.mlx_nax_qmm.QsGemmParams == kg_nax.QsGemmParams);
-    try std.testing.expect(qs.mlx_nax_gemm.QsMlxGemmParams == kg_nax.gemm_abi.QsMlxGemmParams);
-    try std.testing.expect(qs.mlx_nax_gemm.QsMlxSplitKParams == kg_nax.gemm_abi.QsMlxSplitKParams);
-    try std.testing.expect(qs.mlx_nax_gemm.QsMlxSplitKAccumParams == kg_nax.gemm_abi.QsMlxSplitKAccumParams);
-    try std.testing.expect(qs.mlx_nax_qmm.QsMlxQmmParams == kg_nax.qmm_abi.QsMlxQmmParams);
-    try std.testing.expect(qs.mlx_nax_qmm.QsMlxQmmSplitKAccumParams == kg_nax.qmm_abi.QsMlxQmmSplitKAccumParams);
-    try std.testing.expect(qs.mlx_nax_qmm.QsMlxQuantizeRowsParams == kg_nax.qmm_abi.QsMlxQuantizeRowsParams);
-    try std.testing.expect(qs.mlx_nax_qmm.QsMlxQmvParams == kg_nax.qmm_abi.QsMlxQmvParams);
-    try std.testing.expect(qs.mlx_nax_qmm.QsMlxCopyParams == kg_nax.qmm_abi.QsMlxCopyParams);
-    try std.testing.expect(qs.mlx_nax_sdpa.QsMlxAttnParams == kg_nax.sdpa_abi.QsMlxAttnParams);
-    try std.testing.expect(qs.mlx_nax_sdpa.QsMlxSplitReduceParams == kg_nax.sdpa_abi.QsMlxSplitReduceParams);
+    try std.testing.expect(ops_host.ops.QsGemmParams == kg_nax.QsGemmParams);
+    try std.testing.expect(ops_host.mlx_nax_qmm.QsGemmParams == kg_nax.QsGemmParams);
+    try std.testing.expect(ops_host.mlx_nax_gemm.QsMlxGemmParams == kg_nax.gemm_abi.QsMlxGemmParams);
+    try std.testing.expect(ops_host.mlx_nax_gemm.QsMlxSplitKParams == kg_nax.gemm_abi.QsMlxSplitKParams);
+    try std.testing.expect(ops_host.mlx_nax_gemm.QsMlxSplitKAccumParams == kg_nax.gemm_abi.QsMlxSplitKAccumParams);
+    try std.testing.expect(ops_host.mlx_nax_qmm.QsMlxQmmParams == kg_nax.qmm_abi.QsMlxQmmParams);
+    try std.testing.expect(ops_host.mlx_nax_qmm.QsMlxQmmSplitKAccumParams == kg_nax.qmm_abi.QsMlxQmmSplitKAccumParams);
+    try std.testing.expect(ops_host.mlx_nax_qmm.QsMlxQuantizeRowsParams == kg_nax.qmm_abi.QsMlxQuantizeRowsParams);
+    try std.testing.expect(ops_host.mlx_nax_qmm.QsMlxQmvParams == kg_nax.qmm_abi.QsMlxQmvParams);
+    try std.testing.expect(ops_host.mlx_nax_qmm.QsMlxCopyParams == kg_nax.qmm_abi.QsMlxCopyParams);
+    try std.testing.expect(ops_host.mlx_nax_sdpa.QsMlxAttnParams == kg_nax.sdpa_abi.QsMlxAttnParams);
+    try std.testing.expect(ops_host.mlx_nax_sdpa.QsMlxSplitReduceParams == kg_nax.sdpa_abi.QsMlxSplitReduceParams);
 
     // Raw `.metal` sources contain zero hand-copied parameter struct definitions.
     try std.testing.expect(std.mem.indexOf(u8, kg_nax.GEMM_COMMON_SOURCE, "struct QsMlxGemmParams") == null);

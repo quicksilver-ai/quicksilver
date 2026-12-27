@@ -13,6 +13,7 @@ name: Quicktok
       - 'packages/quickdevice/**'
       - 'packages/fsopen/**'
       - 'scripts/quicktok/**'
+      - 'tools/zigcheck/vendored_json.zig'
       - 'scripts/ci/pins.tsv'
       - 'scripts/ci/fetch-pinned.sh'
       - '.github/workflows/quicktok.yml'
@@ -201,8 +202,14 @@ jobs:
           fi
           grep -Fq -- "mlx_serve_text adapter not fetched; run scripts/quicktok/fetch-adapter.sh" "$RUNNER_TEMP/missing-adapter.err"
 
+          if zig build zigcheck-vendored-json -Dprecompile-metal=false 2>"$RUNNER_TEMP/missing-vendored-json.err"; then
+            echo "ERROR: zigcheck-vendored-json unexpectedly succeeded without materialized mlx_serve_text adapter"
+            exit 1
+          fi
+
           zig build qpk -Doptimize=ReleaseFast
           bash scripts/quicktok/fetch-adapter.sh ./zig-out/bin/qpk
+          zig build zigcheck-vendored-json -Dprecompile-metal=false
 
       - name: Download verified HF golden bundle
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4

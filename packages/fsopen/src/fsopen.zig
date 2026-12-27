@@ -122,6 +122,7 @@ pub const Stat = struct {
     dev: u64,
     ino: u64,
     mode: u32,
+    uid: u32 = 0,
 };
 
 pub const File = struct {
@@ -363,7 +364,7 @@ fn statAtZ(dir_fd: Fd, name_z: [*:0]const u8, follow: bool) Error!Stat {
             dir_fd,
             name_z,
             flags,
-            .{ .TYPE = true, .MODE = true, .INO = true, .SIZE = true },
+            .{ .TYPE = true, .MODE = true, .INO = true, .SIZE = true, .UID = true },
             &stx,
         );
         const e = std.os.linux.errno(rc);
@@ -374,6 +375,7 @@ fn statAtZ(dir_fd: Fd, name_z: [*:0]const u8, follow: bool) Error!Stat {
             .dev = (@as(u64, stx.dev_major) << 32) | stx.dev_minor,
             .ino = stx.ino,
             .mode = stx.mode,
+            .uid = stx.uid,
         };
     } else {
         var st: std.c.Stat = undefined;
@@ -387,6 +389,7 @@ fn statAtZ(dir_fd: Fd, name_z: [*:0]const u8, follow: bool) Error!Stat {
             .dev = @bitCast(@as(i64, st.dev)),
             .ino = @intCast(st.ino),
             .mode = mode_u32,
+            .uid = @intCast(st.uid),
         };
     }
 }
@@ -399,7 +402,7 @@ pub fn fstatFd(fd: Fd) Error!Stat {
             fd,
             "",
             std.os.linux.AT.EMPTY_PATH,
-            .{ .TYPE = true, .MODE = true, .INO = true, .SIZE = true },
+            .{ .TYPE = true, .MODE = true, .INO = true, .SIZE = true, .UID = true },
             &stx,
         );
         const e = std.os.linux.errno(rc);
@@ -410,6 +413,7 @@ pub fn fstatFd(fd: Fd) Error!Stat {
             .dev = (@as(u64, stx.dev_major) << 32) | stx.dev_minor,
             .ino = stx.ino,
             .mode = stx.mode,
+            .uid = stx.uid,
         };
     } else {
         var st: std.c.Stat = undefined;
@@ -423,6 +427,7 @@ pub fn fstatFd(fd: Fd) Error!Stat {
             .dev = @bitCast(@as(i64, st.dev)),
             .ino = @intCast(st.ino),
             .mode = mode_u32,
+            .uid = @intCast(st.uid),
         };
     }
 }
@@ -1082,7 +1087,7 @@ pub fn excludeRangeFromForkWith(
 ) bool {
     if (len == 0) return true;
     const aligned_len = std.mem.alignForward(usize, len, std.heap.pageSize());
-    const rc = minherit_fn(@constCast(@ptrCast(ptr)), aligned_len, macos_vm.VM_INHERIT_NONE);
+    const rc = minherit_fn(@ptrCast(@constCast(ptr)), aligned_len, macos_vm.VM_INHERIT_NONE);
     if (rc != 0) {
         const err: c_int = if (comptime builtin.os.tag == .macos) std.c._errno().* else 0;
         if (!warn_state.warned.swap(true, .acq_rel)) {

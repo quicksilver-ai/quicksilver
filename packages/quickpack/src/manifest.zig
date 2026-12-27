@@ -127,6 +127,14 @@ pub const SourceKind = enum {
     }
 };
 
+/// Reserved command names owned by Quickpack's PATH setup (plus legacy `env`/`env.fish`).
+pub fn isReservedBinName(s: []const u8) bool {
+    return std.mem.eql(u8, s, "qpk-env") or
+        std.mem.eql(u8, s, "qpk-env.fish") or
+        std.mem.eql(u8, s, "env") or
+        std.mem.eql(u8, s, "env.fish");
+}
+
 /// Maximum byte length of a safe single-component package, version, or release asset name.
 pub const MAX_SAFE_NAME_LEN: usize = 128;
 
@@ -1766,7 +1774,7 @@ pub const Manifest = struct {
             var bit = bin_map.entries.iterator();
             while (bit.next()) |kv| {
                 const cmd_name = kv.key_ptr.*;
-                if (!isSafeName(cmd_name)) return error.InvalidManifest;
+                if (!isSafeName(cmd_name) or isReservedBinName(cmd_name)) return error.InvalidManifest;
                 if (m.bin.contains(cmd_name)) return error.InvalidManifest;
                 const rel_path = kv.value_ptr.asString(cmd_name, null) catch return error.InvalidManifest;
                 if (!isSafeRelPath(rel_path)) return error.InvalidManifest;

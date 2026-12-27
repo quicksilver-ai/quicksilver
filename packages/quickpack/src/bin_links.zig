@@ -328,8 +328,8 @@ fn validatePackageBinsInRoot(
     while (bit.next()) |kv| {
         const cmd_name = kv.key_ptr.*;
         const rel_target = kv.value_ptr.*;
-        if (!manifest.isSafeName(cmd_name) or !manifest.isSafeRelPath(rel_target)) {
-            std.debug.print("qpk: invalid bin entry '{s}: {s}' in package '{s}'\n", .{ cmd_name, rel_target, pkg_name });
+        if (!manifest.isSafeName(cmd_name) or manifest.isReservedBinName(cmd_name) or !manifest.isSafeRelPath(rel_target)) {
+            std.debug.print("qpk: invalid or reserved bin entry '{s}: {s}' in package '{s}'\n", .{ cmd_name, rel_target, pkg_name });
             return error.InvalidBinEntry;
         }
 
@@ -562,7 +562,7 @@ fn shSingleQuoteAlloc(a: Allocator, s: []const u8) Allocator.Error![]u8 {
     try out.append(a, '\'');
     for (s) |c| {
         if (c == '\'') {
-            try out.appendSlice(a, "'\"'\"'");
+            try out.appendSlice(a, "'\\''");
         } else {
             try out.append(a, c);
         }
@@ -611,20 +611,22 @@ fn binDirIsOnPath(a: Allocator, canon_bin_dir: []const u8, path_env: []const u8)
 const RcUpdateStatus = enum {
     updated,
     unchanged,
+    refused_nonregular,
     readonly,
     no_space,
 };
 
 const RcError = Error || error{ ReadOnlyRc, NoSpaceRc };
 
-/// Single optional-PATH/rc error classifier (#1628): accepts `fsopen.isUnwritableFs`
-/// (`ReadOnlyFs | NoSpace`) plus `AccessDenied` (local to the optional shell-profile
-/// writer only — `fsopen.isUnwritableFs` itself never treats `AccessDenied` as ROFS).
+/// Single post-commit non-fatal boundary (#1628, #1809): once an install is committed,
+/// only `OutOfMemory` may propagate out of optional PATH/env/start-file helpers; every
+/// filesystem error maps to a non-fatal status so committed installs and `quickpack.yaml`
+/// updates never abort.
 fn mapRcFsErr(err: fsopen.Error, path: []const u8) RcError {
+    _ = path;
     if (err == fsopen.Error.OutOfMemory) return error.OutOfMemory;
     if (err == fsopen.Error.NoSpace) return error.NoSpaceRc;
-    if (err == fsopen.Error.ReadOnlyFs or err == fsopen.Error.AccessDenied) return error.ReadOnlyRc;
-    return mapFsErr(err, path);
+    return error.ReadOnlyRc;
 }
 
 /// Single owner converting `ReadOnlyRc` / `NoSpaceRc` into non-fatal `RcUpdateStatus`
@@ -644,12 +646,30 @@ fn unwrapOptionalRc(res: RcError!RcUpdateStatus) Error!RcUpdateStatus {
     };
 }
 
-fn ensureOptionalEnvFileImpl(a: Allocator, dir_fd: fsopen.Fd, dir_path: []const u8, file_name: []const u8, contents: []const u8) RcError!RcUpdateStatus {
-    const existing = fsopen.statOptional(a, dir_fd, file_name, .{
-        .source = .project,
+fn ensureOptionalEnvFileImpl(
+    a: Allocator,
+    dir_fd: fsopen.Fd,
+    dir_path: []const u8,
+    file_name: []const u8,
+    contents: []const u8,
+) RcError!RcUpdateStatus {
+    const existing = fsopen.statAnyOptional(a, dir_fd, file_name, .{
+        .source = .entry,
         .max_bytes = 0,
-    }, .file) catch |err| return mapRcFsErr(err, dir_path);
-    if (existing != null) return .unchanged;
+    }) catch |err| return mapRcFsErr(err, dir_path);
+    if (existing) |st| {
+        if (st.kind != .file) return .refused_nonregular;
+        if (st.size == contents.len) {
+            const raw = fsopen.readOptional(a, dir_fd, file_name, .{
+                .source = .project,
+                .max_bytes = contents.len,
+            }) catch |err| return mapRcFsErr(err, dir_path);
+            if (raw) |bytes| {
+                defer a.free(bytes);
+                if (std.mem.eql(u8, bytes, contents)) return .unchanged;
+            }
+        }
+    }
     fsopen.replaceFile(a, dir_fd, file_name, contents, .{
         .source = .project,
         .max_bytes = 0,
@@ -657,7 +677,13 @@ fn ensureOptionalEnvFileImpl(a: Allocator, dir_fd: fsopen.Fd, dir_path: []const 
     return .updated;
 }
 
-fn ensureOptionalEnvFile(a: Allocator, dir_fd: fsopen.Fd, dir_path: []const u8, file_name: []const u8, contents: []const u8) Error!RcUpdateStatus {
+fn ensureOptionalEnvFile(
+    a: Allocator,
+    dir_fd: fsopen.Fd,
+    dir_path: []const u8,
+    file_name: []const u8,
+    contents: []const u8,
+) Error!RcUpdateStatus {
     return unwrapOptionalRc(ensureOptionalEnvFileImpl(a, dir_fd, dir_path, file_name, contents));
 }
 
@@ -671,82 +697,143 @@ fn ensureBashExtraRcFilesImpl(a: Allocator, home: []const u8, posix_cmd: []const
         var hdir = hd_val;
         defer hdir.close();
         for (extra_bash) |bname| {
-            const exists = fsopen.statOptional(a, hdir.fd, bname, .{ .source = .project, .max_bytes = 0 }, .file) catch |err| return mapRcFsErr(err, home);
+            const exists = fsopen.statAnyOptional(a, hdir.fd, bname, .{ .source = .entry, .max_bytes = 0 }) catch |err| return mapRcFsErr(err, home);
             if (exists == null) continue;
-            const bst = try ensureLineInRcFile(a, home, bname, posix_cmd);
-            reportRcStatus(home, bname, bst, posix_cmd);
+            var actual_path: ?[]u8 = null;
+            defer if (actual_path) |ap| a.free(ap);
+            const bst = try ensureLineInRcFile(a, home, bname, posix_cmd, &actual_path);
+            reportRcStatus(home, bname, actual_path, bst, posix_cmd);
         }
     }
     return .unchanged;
 }
 
-fn reportRcStatus(dir_prefix: []const u8, file_name: []const u8, st: RcUpdateStatus, manual_cmd: []const u8) void {
+fn reportRcStatus(dir_prefix: []const u8, file_name: []const u8, actual_path: ?[]const u8, st: RcUpdateStatus, manual_cmd: []const u8) void {
     const clean_dir = std.mem.trimEnd(u8, dir_prefix, "/");
     switch (st) {
-        .updated => std.debug.print("qpk: updated shell profile: {s}/{s}\n", .{ clean_dir, file_name }),
-        .unchanged => {},
+        .updated => {
+            if (actual_path) |ap| {
+                std.debug.print("qpk: updated shell profile: {s}\n", .{ap});
+            } else {
+                std.debug.print("qpk: updated shell profile: {s}/{s}\n", .{ clean_dir, file_name });
+            }
+        },
+        .unchanged, .refused_nonregular => {},
         .readonly => std.debug.print("qpk: note: skipped read-only shell profile {s}/{s}; add manually: {s}\n", .{ clean_dir, file_name, manual_cmd }),
         .no_space => std.debug.print("qpk: note: skipped shell profile {s}/{s} (no space left on device); add manually: {s}\n", .{ clean_dir, file_name, manual_cmd }),
     }
 }
 
-fn ensureLineInRcFileImpl(a: Allocator, parent_dir_path: []const u8, file_name: []const u8, line: []const u8) RcError!RcUpdateStatus {
-    if (parent_dir_path.len == 0 or !std.fs.path.isAbsolute(parent_dir_path)) return error.ReadOnlyRc;
-    var pdir = fsopen.makeDirBeneath(a, fsopen.CWD, parent_dir_path, .{
-        .source = .typed,
-        .max_bytes = 0,
-    }) catch |err| return mapRcFsErr(err, parent_dir_path);
-    defer pdir.close();
+fn ensureLineInRcFileImpl(
+    a: Allocator,
+    parent_dir_path: []const u8,
+    file_name: []const u8,
+    line: []const u8,
+    actual_path_out: ?*?[]u8,
+) RcError!RcUpdateStatus {
+    var cur_dir_path: []const u8 = parent_dir_path;
+    var cur_leaf: []const u8 = file_name;
+    var target_canon_opt: ?[]u8 = null;
+    defer if (target_canon_opt) |tc| a.free(tc);
+    var followed = false;
+    const caller_uid: u32 = @intCast(std.c.geteuid());
 
-    const existing_opt = fsopen.readOptional(a, pdir.fd, file_name, .{
-        .source = .project,
-        .max_bytes = 512 * 1024,
-    }) catch |err| return mapRcFsErr(err, parent_dir_path);
-    defer if (existing_opt) |ex| a.free(ex);
+    while (true) {
+        if (cur_dir_path.len == 0 or !std.fs.path.isAbsolute(cur_dir_path)) return error.ReadOnlyRc;
+        var pdir = fsopen.makeDirBeneath(a, fsopen.CWD, cur_dir_path, .{
+            .source = .typed,
+            .max_bytes = 0,
+        }) catch |err| return mapRcFsErr(err, cur_dir_path);
+        defer pdir.close();
 
-    if (existing_opt) |existing| {
-        var lines = std.mem.splitScalar(u8, existing, '\n');
-        while (lines.next()) |raw_l| {
-            const trimmed = std.mem.trim(u8, raw_l, " \t\r");
-            if (std.mem.eql(u8, trimmed, line)) return .unchanged;
+        const st_any = fsopen.statAnyOptional(a, pdir.fd, cur_leaf, .{
+            .source = .entry,
+            .max_bytes = 0,
+        }) catch |err| return mapRcFsErr(err, cur_dir_path);
+        if (st_any) |st| {
+            if (st.kind == .symlink and !followed) {
+                const full_path = try std.fmt.allocPrint(a, "{s}/{s}", .{ std.mem.trimEnd(u8, cur_dir_path, "/"), cur_leaf });
+                defer a.free(full_path);
+                const canon_opt = fsopen.canonicalPathOptional(a, full_path) catch |err| return mapRcFsErr(err, cur_dir_path);
+                const canon = canon_opt orelse return error.ReadOnlyRc;
+                target_canon_opt = canon;
+                const t_parent = std.fs.path.dirname(canon) orelse return error.ReadOnlyRc;
+                const t_leaf = std.fs.path.basename(canon);
+                if (t_leaf.len == 0) return error.ReadOnlyRc;
+                cur_dir_path = t_parent;
+                cur_leaf = t_leaf;
+                followed = true;
+                continue;
+            }
+            if (st.kind != .file) return error.ReadOnlyRc;
+            if (st.uid != caller_uid) return error.ReadOnlyRc;
+        } else if (followed) {
+            return error.ReadOnlyRc;
         }
-        const st_opt = fsopen.statOptional(a, pdir.fd, file_name, .{
+
+        const existing_opt = fsopen.readOptional(a, pdir.fd, cur_leaf, .{
+            .source = .project,
+            .max_bytes = 512 * 1024,
+        }) catch |err| return mapRcFsErr(err, cur_dir_path);
+        defer if (existing_opt) |ex| a.free(ex);
+
+        if (existing_opt) |existing| {
+            var lines = std.mem.splitScalar(u8, existing, '\n');
+            while (lines.next()) |raw_l| {
+                const trimmed = std.mem.trim(u8, raw_l, " \t\r");
+                if (std.mem.eql(u8, trimmed, line)) return .unchanged;
+            }
+            const st_opt = fsopen.statOptional(a, pdir.fd, cur_leaf, .{
+                .source = .project,
+                .max_bytes = 0,
+            }, .file) catch |err| return mapRcFsErr(err, cur_dir_path);
+            if (st_opt) |st| {
+                if ((st.mode & 0o222) == 0 or st.uid != caller_uid) return error.ReadOnlyRc;
+            }
+            const needs_nl = existing.len > 0 and existing[existing.len - 1] != '\n';
+            const next_bytes = if (needs_nl)
+                try std.fmt.allocPrint(a, "{s}\n{s}\n", .{ existing, line })
+            else
+                try std.fmt.allocPrint(a, "{s}{s}\n", .{ existing, line });
+            defer a.free(next_bytes);
+            fsopen.replaceFile(a, pdir.fd, cur_leaf, next_bytes, .{
+                .source = .project,
+                .max_bytes = 0,
+            }) catch |err| return mapRcFsErr(err, cur_dir_path);
+            if (followed) {
+                if (actual_path_out) |out_slot| {
+                    out_slot.* = target_canon_opt;
+                    target_canon_opt = null;
+                }
+            }
+            return .updated;
+        }
+
+        const fresh = try std.fmt.allocPrint(a, "{s}\n", .{line});
+        defer a.free(fresh);
+        fsopen.replaceFile(a, pdir.fd, cur_leaf, fresh, .{
             .source = .project,
             .max_bytes = 0,
-        }, .file) catch |err| return mapRcFsErr(err, parent_dir_path);
-        if (st_opt) |st| {
-            if ((st.mode & 0o222) == 0) return error.ReadOnlyRc;
-        }
-        const needs_nl = existing.len > 0 and existing[existing.len - 1] != '\n';
-        const next_bytes = if (needs_nl)
-            try std.fmt.allocPrint(a, "{s}\n{s}\n", .{ existing, line })
-        else
-            try std.fmt.allocPrint(a, "{s}{s}\n", .{ existing, line });
-        defer a.free(next_bytes);
-        fsopen.replaceFile(a, pdir.fd, file_name, next_bytes, .{
-            .source = .project,
-            .max_bytes = 0,
-        }) catch |err| return mapRcFsErr(err, parent_dir_path);
+        }) catch |err| return mapRcFsErr(err, cur_dir_path);
         return .updated;
     }
-
-    const fresh = try std.fmt.allocPrint(a, "{s}\n", .{line});
-    defer a.free(fresh);
-    fsopen.replaceFile(a, pdir.fd, file_name, fresh, .{
-        .source = .project,
-        .max_bytes = 0,
-    }) catch |err| return mapRcFsErr(err, parent_dir_path);
-    return .updated;
 }
 
-fn ensureLineInRcFile(a: Allocator, parent_dir_path: []const u8, file_name: []const u8, line: []const u8) Error!RcUpdateStatus {
-    return unwrapOptionalRc(ensureLineInRcFileImpl(a, parent_dir_path, file_name, line));
+fn ensureLineInRcFile(
+    a: Allocator,
+    parent_dir_path: []const u8,
+    file_name: []const u8,
+    line: []const u8,
+    actual_path_out: ?*?[]u8,
+) Error!RcUpdateStatus {
+    return unwrapOptionalRc(ensureLineInRcFileImpl(a, parent_dir_path, file_name, line, actual_path_out));
 }
 
 /// Ensures `QPK_INSTALL_DIR` / `$HOME/.local/bin` is wired into the user's shell PATH
-/// using the same env files (`env`, `env.fish`) and idempotent start-file convention as
-/// `scripts/install-qpk.sh` (#1550). Existing `env` / `env.fish` files (such as uv's)
-/// are preserved untouched. Honors `--no-modify-path` and `QPK_NO_MODIFY_PATH`.
+/// using Quickpack-owned `qpk-env` / `qpk-env.fish` files and idempotent start-file lines
+/// matching `scripts/install-qpk.sh` (#1550, #1819). Any existing `env` / `env.fish` owned
+/// by other tools (such as uv) is never read or modified. Honors `--no-modify-path` and
+/// `QPK_NO_MODIFY_PATH`.
 pub fn ensureBinDirOnPath(
     a: Allocator,
     home_env: home_env_mod.HomeEnv,
@@ -756,12 +843,33 @@ pub fn ensureBinDirOnPath(
     var anchor = (try openBinDir(a, home_env, true)) orelse return;
     defer anchor.deinit(a);
 
-    // Create `env` and `env.fish` only if absent so existing shared `~/.local/bin/env`
-    // files (such as uv's) are never overwritten. Optional PATH helper writes never abort
-    // a committed `qpk install -g` on EROFS/ENOSPC/EACCES (#1628).
+    const home_opt: ?[]const u8 = if (home_env.home) |h|
+        if (h.len > 0 and std.fs.path.isAbsolute(h)) h else null
+    else
+        null;
+    const is_default_bin = if (home_opt) |h| blk_def: {
+        const default_bin_raw = try std.fmt.allocPrint(a, "{s}/.local/bin", .{std.mem.trimEnd(u8, h, "/")});
+        defer a.free(default_bin_raw);
+        const default_bin_canon = try canonicalPathOrDup(a, default_bin_raw);
+        defer a.free(default_bin_canon);
+        break :blk_def std.mem.eql(u8, anchor.canon_bin_path, default_bin_canon);
+    } else false;
+
+    const sh_q = try shSingleQuoteAlloc(a, anchor.canon_bin_path);
+    defer a.free(sh_q);
+    const posix_manual_cmd = try std.fmt.allocPrint(a, "export PATH={s}${{PATH:+:$PATH}}", .{sh_q});
+    defer a.free(posix_manual_cmd);
+
+    const fish_q = try fishSingleQuoteAlloc(a, anchor.canon_bin_path);
+    defer a.free(fish_q);
+    const fish_manual_cmd = try std.fmt.allocPrint(a, "set -gx PATH {s} $PATH", .{fish_q});
+    defer a.free(fish_manual_cmd);
+
+    // Quickpack owns `qpk-env` and `qpk-env.fish`: write them exactly and replace when
+    // content differs; refuse symlinks/non-regular files with a non-fatal note. Never touch
+    // foreign `env` / `env.fish` files. Optional PATH writes never abort a committed install (#1628).
+    var posix_env_ok = true;
     {
-        const sh_q = try shSingleQuoteAlloc(a, anchor.canon_bin_path);
-        defer a.free(sh_q);
         const posix_env = try std.fmt.allocPrint(
             a,
             \\#!/bin/sh
@@ -778,18 +886,24 @@ pub fn ensureBinDirOnPath(
             .{ sh_q, sh_q },
         );
         defer a.free(posix_env);
-        const env_st = try ensureOptionalEnvFile(a, anchor.dir.fd, anchor.bin_path, "env", posix_env);
-        if (env_st == .readonly or env_st == .no_space) {
+        const env_st = try ensureOptionalEnvFile(a, anchor.dir.fd, anchor.bin_path, "qpk-env", posix_env);
+        if (env_st == .refused_nonregular) {
+            posix_env_ok = false;
             std.debug.print(
-                "qpk: note: skipped writing {s}/env ({s})\n",
-                .{ anchor.bin_path, if (env_st == .readonly) "read-only" else "no space left on device" },
+                "qpk: note: refused to overwrite non-regular file {s}/qpk-env; add manually: {s}\n",
+                .{ anchor.bin_path, posix_manual_cmd },
+            );
+        } else if (env_st == .readonly or env_st == .no_space) {
+            posix_env_ok = false;
+            std.debug.print(
+                "qpk: note: skipped writing {s}/qpk-env ({s}); add manually: {s}\n",
+                .{ anchor.bin_path, if (env_st == .readonly) "read-only" else "no space left on device", posix_manual_cmd },
             );
         }
     }
 
+    var fish_env_ok = true;
     {
-        const fish_q = try fishSingleQuoteAlloc(a, anchor.canon_bin_path);
-        defer a.free(fish_q);
         const fish_env = try std.fmt.allocPrint(
             a,
             \\# Add Quickpack bin directory to PATH if not already present.
@@ -801,11 +915,18 @@ pub fn ensureBinDirOnPath(
             .{ fish_q, fish_q },
         );
         defer a.free(fish_env);
-        const fish_st = try ensureOptionalEnvFile(a, anchor.dir.fd, anchor.bin_path, "env.fish", fish_env);
-        if (fish_st == .readonly or fish_st == .no_space) {
+        const fish_st = try ensureOptionalEnvFile(a, anchor.dir.fd, anchor.bin_path, "qpk-env.fish", fish_env);
+        if (fish_st == .refused_nonregular) {
+            fish_env_ok = false;
             std.debug.print(
-                "qpk: note: skipped writing {s}/env.fish ({s})\n",
-                .{ anchor.bin_path, if (fish_st == .readonly) "read-only" else "no space left on device" },
+                "qpk: note: refused to overwrite non-regular file {s}/qpk-env.fish; add manually: {s}\n",
+                .{ anchor.bin_path, fish_manual_cmd },
+            );
+        } else if (fish_st == .readonly or fish_st == .no_space) {
+            fish_env_ok = false;
+            std.debug.print(
+                "qpk: note: skipped writing {s}/qpk-env.fish ({s}); add manually: {s}\n",
+                .{ anchor.bin_path, if (fish_st == .readonly) "read-only" else "no space left on device", fish_manual_cmd },
             );
         }
     }
@@ -813,18 +934,10 @@ pub fn ensureBinDirOnPath(
     const already_in_path = try binDirIsOnPath(a, anchor.canon_bin_path, path_env);
     if (already_in_path) return;
 
-    const home = home_env.home orelse return;
-    if (home.len == 0 or !std.fs.path.isAbsolute(home)) return;
-    const default_bin_raw = try std.fmt.allocPrint(a, "{s}/.local/bin", .{std.mem.trimEnd(u8, home, "/")});
-    defer a.free(default_bin_raw);
-    const default_bin_canon = try canonicalPathOrDup(a, default_bin_raw);
-    defer a.free(default_bin_canon);
-
-    const is_default_bin = std.mem.eql(u8, anchor.canon_bin_path, default_bin_canon);
     const posix_cmd = if (is_default_bin)
-        try a.dupe(u8, ". \"$HOME/.local/bin/env\"")
+        try a.dupe(u8, ". \"$HOME/.local/bin/qpk-env\"")
     else blk_pc: {
-        const env_path = try std.fmt.allocPrint(a, "{s}/env", .{anchor.canon_bin_path});
+        const env_path = try std.fmt.allocPrint(a, "{s}/qpk-env", .{anchor.canon_bin_path});
         defer a.free(env_path);
         const escaped = try shDoubleQuoteInnerAlloc(a, env_path);
         defer a.free(escaped);
@@ -833,9 +946,9 @@ pub fn ensureBinDirOnPath(
     defer a.free(posix_cmd);
 
     const fish_cmd = if (is_default_bin)
-        try a.dupe(u8, "source \"$HOME/.local/bin/env.fish\"")
+        try a.dupe(u8, "source \"$HOME/.local/bin/qpk-env.fish\"")
     else blk_fc: {
-        const env_path = try std.fmt.allocPrint(a, "{s}/env.fish", .{anchor.canon_bin_path});
+        const env_path = try std.fmt.allocPrint(a, "{s}/qpk-env.fish", .{anchor.canon_bin_path});
         defer a.free(env_path);
         const quoted = try fishSingleQuoteAlloc(a, env_path);
         defer a.free(quoted);
@@ -845,38 +958,56 @@ pub fn ensureBinDirOnPath(
 
     const shell_raw = home_env.shell orelse "";
     const shell_name = std.fs.path.basename(shell_raw);
-    const active_cmd = if (std.mem.eql(u8, shell_name, "fish")) fish_cmd else posix_cmd;
+    const active_is_fish = std.mem.eql(u8, shell_name, "fish");
+    const active_env_ok = if (active_is_fish) fish_env_ok else posix_env_ok;
+    const active_cmd = if (active_is_fish)
+        (if (fish_env_ok) fish_cmd else fish_manual_cmd)
+    else
+        (if (posix_env_ok) posix_cmd else posix_manual_cmd);
 
-    if (!home_env_mod.shouldSkipPathModify(home_env, cli_no_modify_path)) {
-        if (std.mem.eql(u8, shell_name, "zsh")) {
-            const zdot = home_env.zdotdir orelse home;
-            if (!std.fs.path.isAbsolute(zdot)) {
-                std.debug.print("qpk: note: skipped shell profile update because ZDOTDIR is not an absolute path ('{s}'); add manually: {s}\n", .{ zdot, posix_cmd });
+    if (active_env_ok and !home_env_mod.shouldSkipPathModify(home_env, cli_no_modify_path)) {
+        if (home_opt) |home| {
+            if (std.mem.eql(u8, shell_name, "zsh")) {
+                const zdot = home_env.zdotdir orelse home;
+                if (!std.fs.path.isAbsolute(zdot)) {
+                    std.debug.print("qpk: note: skipped shell profile update because ZDOTDIR is not an absolute path ('{s}'); add manually: {s}\n", .{ zdot, posix_cmd });
+                } else {
+                    var actual_path: ?[]u8 = null;
+                    defer if (actual_path) |ap| a.free(ap);
+                    const st = try ensureLineInRcFile(a, zdot, ".zshenv", posix_cmd, &actual_path);
+                    reportRcStatus(zdot, ".zshenv", actual_path, st, posix_cmd);
+                }
+            } else if (std.mem.eql(u8, shell_name, "bash")) {
+                var actual_path: ?[]u8 = null;
+                defer if (actual_path) |ap| a.free(ap);
+                const st_prof = try ensureLineInRcFile(a, home, ".profile", posix_cmd, &actual_path);
+                reportRcStatus(home, ".profile", actual_path, st_prof, posix_cmd);
+                _ = try unwrapOptionalRc(ensureBashExtraRcFilesImpl(a, home, posix_cmd));
+            } else if (active_is_fish) {
+                const xdg_base = home_env.xdg_config_home orelse blk_xdg: {
+                    break :blk_xdg try std.fmt.allocPrint(a, "{s}/.config", .{std.mem.trimEnd(u8, home, "/")});
+                };
+                defer if (home_env.xdg_config_home == null) a.free(xdg_base);
+                if (!std.fs.path.isAbsolute(xdg_base)) {
+                    std.debug.print("qpk: note: skipped shell profile update because XDG_CONFIG_HOME is not an absolute path ('{s}'); add manually: {s}\n", .{ xdg_base, fish_cmd });
+                } else {
+                    const conf_d = try std.fmt.allocPrint(a, "{s}/fish/conf.d", .{std.mem.trimEnd(u8, xdg_base, "/")});
+                    defer a.free(conf_d);
+                    // Creates missing parent `conf.d` (matching `scripts/install-qpk.sh`), falling back to a note on any fs error.
+                    var actual_path: ?[]u8 = null;
+                    defer if (actual_path) |ap| a.free(ap);
+                    const st_fish = try ensureLineInRcFile(a, conf_d, "qpk.fish", fish_cmd, &actual_path);
+                    reportRcStatus(conf_d, "qpk.fish", actual_path, st_fish, fish_cmd);
+                }
             } else {
-                const st = try ensureLineInRcFile(a, zdot, ".zshenv", posix_cmd);
-                reportRcStatus(zdot, ".zshenv", st, posix_cmd);
-            }
-        } else if (std.mem.eql(u8, shell_name, "bash")) {
-            const st_prof = try ensureLineInRcFile(a, home, ".profile", posix_cmd);
-            reportRcStatus(home, ".profile", st_prof, posix_cmd);
-            _ = try unwrapOptionalRc(ensureBashExtraRcFilesImpl(a, home, posix_cmd));
-        } else if (std.mem.eql(u8, shell_name, "fish")) {
-            const xdg_base = home_env.xdg_config_home orelse blk_xdg: {
-                break :blk_xdg try std.fmt.allocPrint(a, "{s}/.config", .{std.mem.trimEnd(u8, home, "/")});
-            };
-            defer if (home_env.xdg_config_home == null) a.free(xdg_base);
-            if (!std.fs.path.isAbsolute(xdg_base)) {
-                std.debug.print("qpk: note: skipped shell profile update because XDG_CONFIG_HOME is not an absolute path ('{s}'); add manually: {s}\n", .{ xdg_base, fish_cmd });
-            } else {
-                const conf_d = try std.fmt.allocPrint(a, "{s}/fish/conf.d", .{std.mem.trimEnd(u8, xdg_base, "/")});
-                defer a.free(conf_d);
-                // Creates missing parent `conf.d` (matching `scripts/install-qpk.sh`), falling back to a note on EROFS/ENOSPC/EACCES.
-                const st_fish = try ensureLineInRcFile(a, conf_d, "qpk.fish", fish_cmd);
-                reportRcStatus(conf_d, "qpk.fish", st_fish, fish_cmd);
+                var actual_path: ?[]u8 = null;
+                defer if (actual_path) |ap| a.free(ap);
+                const st_sh = try ensureLineInRcFile(a, home, ".profile", posix_cmd, &actual_path);
+                reportRcStatus(home, ".profile", actual_path, st_sh, posix_cmd);
             }
         } else {
-            const st_sh = try ensureLineInRcFile(a, home, ".profile", posix_cmd);
-            reportRcStatus(home, ".profile", st_sh, posix_cmd);
+            const raw_home = home_env.home orelse "";
+            std.debug.print("qpk: note: skipped shell profile update because HOME is not an absolute path ('{s}'); add manually: {s}\n", .{ raw_home, active_cmd });
         }
     }
 
@@ -1675,7 +1806,7 @@ test "error-path: syncPackageBins, validateStagedGlobalBins, reconcileGlobalBins
             const q3 = try fishSingleQuoteAlloc(alloc, "a'b");
             alloc.free(q3);
             _ = try binDirIsOnPath(alloc, env_arg.install_dir.?, p_env);
-            _ = try ensureLineInRcFile(alloc, env_arg.home.?, ".profile", ". \"$HOME/.local/bin/env\"");
+            _ = try ensureLineInRcFile(alloc, env_arg.home.?, ".profile", ". \"$HOME/.local/bin/qpk-env\"", null);
         }
     }.body, .{ io, he, global_dir, &pm_a_v2, dual_path });
     try std.testing.expect(runs >= 1);
@@ -1692,13 +1823,31 @@ test "error-path: ensureOptionalEnvFile, unwrapOptionalRc" {
     var d = try fsopen.openDir(a, fsopen.CWD, tmp_abs, .{ .source = .typed, .max_bytes = 0 });
     defer d.close();
 
-    // First write -> .updated; second write -> .unchanged (never overwrites existing).
-    try std.testing.expectEqual(RcUpdateStatus.updated, try ensureOptionalEnvFile(a, d.fd, tmp_abs, "env", "export PATH=1\n"));
-    try std.testing.expectEqual(RcUpdateStatus.unchanged, try ensureOptionalEnvFile(a, d.fd, tmp_abs, "env", "export PATH=2\n"));
-    reportRcStatus(tmp_abs, ".profile", .updated, ". \"$HOME/.local/bin/env\"");
-    reportRcStatus(tmp_abs, ".profile", .unchanged, ". \"$HOME/.local/bin/env\"");
-    reportRcStatus(tmp_abs, ".profile", .readonly, ". \"$HOME/.local/bin/env\"");
-    reportRcStatus(tmp_abs, ".profile", .no_space, ". \"$HOME/.local/bin/env\"");
+    // First write -> .updated; identical second write -> .unchanged; differing regular file -> .updated; symlink -> .refused_nonregular.
+    try std.testing.expectEqual(RcUpdateStatus.updated, try ensureOptionalEnvFile(a, d.fd, tmp_abs, "qpk-env", "export PATH=1\n"));
+    try std.testing.expectEqual(RcUpdateStatus.unchanged, try ensureOptionalEnvFile(a, d.fd, tmp_abs, "qpk-env", "export PATH=1\n"));
+    try std.testing.expectEqual(RcUpdateStatus.updated, try ensureOptionalEnvFile(a, d.fd, tmp_abs, "qpk-env", "export PATH=2\n"));
+    const dl_name = try fsopen.createUniqueSymlinkAt(a, d.fd, "qpk-env-link-", "/nonexistent/target");
+    defer a.free(dl_name);
+    try std.testing.expectEqual(RcUpdateStatus.refused_nonregular, try ensureOptionalEnvFile(a, d.fd, tmp_abs, dl_name, "export PATH=2\n"));
+    // Reserved bin command names (#1819).
+    try std.testing.expect(manifest.isReservedBinName("qpk-env"));
+    try std.testing.expect(manifest.isReservedBinName("qpk-env.fish"));
+    try std.testing.expect(manifest.isReservedBinName("env"));
+    try std.testing.expect(manifest.isReservedBinName("env.fish"));
+    try std.testing.expect(!manifest.isReservedBinName("qpk-tool"));
+    // Shared shSingleQuoteAlloc matches install-qpk.sh ('\'').
+    {
+        const q = try shSingleQuoteAlloc(a, "a'b");
+        defer a.free(q);
+        try std.testing.expectEqualStrings("'a'\\''b'", q);
+    }
+    reportRcStatus(tmp_abs, ".profile", null, .updated, ". \"$HOME/.local/bin/qpk-env\"");
+    reportRcStatus(tmp_abs, ".profile", "/tmp/real-profile", .updated, ". \"$HOME/.local/bin/qpk-env\"");
+    reportRcStatus(tmp_abs, ".profile", null, .unchanged, ". \"$HOME/.local/bin/qpk-env\"");
+    reportRcStatus(tmp_abs, ".profile", null, .refused_nonregular, ". \"$HOME/.local/bin/qpk-env\"");
+    reportRcStatus(tmp_abs, ".profile", null, .readonly, ". \"$HOME/.local/bin/qpk-env\"");
+    reportRcStatus(tmp_abs, ".profile", null, .no_space, ". \"$HOME/.local/bin/qpk-env\"");
 
     // Read-only directory -> .readonly (not fatal).
     if (std.c.geteuid() != 0) {
@@ -1706,19 +1855,19 @@ test "error-path: ensureOptionalEnvFile, unwrapOptionalRc" {
         defer ro.close();
         _ = std.c.fchmod(ro.fd, 0o500);
         defer _ = std.c.fchmod(ro.fd, 0o700);
-        try std.testing.expectEqual(RcUpdateStatus.readonly, try ensureOptionalEnvFile(a, ro.fd, tmp_abs, "env", "x\n"));
+        try std.testing.expectEqual(RcUpdateStatus.readonly, try ensureOptionalEnvFile(a, ro.fd, tmp_abs, "qpk-env", "x\n"));
     }
 
     // OOM coverage across ensureOptionalEnvFile, ensureOptionalEnvFileImpl, ensureBashExtraRcFilesImpl, unwrapOptionalRc.
     try std.testing.expectEqual(RcUpdateStatus.readonly, try unwrapOptionalRc(error.ReadOnlyRc));
     try std.testing.expectEqual(RcUpdateStatus.no_space, try unwrapOptionalRc(error.NoSpaceRc));
     try std.testing.expectError(error.IoFailed, unwrapOptionalRc(error.IoFailed));
-    _ = try unwrapOptionalRc(ensureBashExtraRcFilesImpl(a, tmp_abs, ". \"$HOME/.local/bin/env\""));
+    _ = try unwrapOptionalRc(ensureBashExtraRcFilesImpl(a, tmp_abs, ". \"$HOME/.local/bin/qpk-env\""));
     const runs = try qsgate.run(struct {
         fn body(alloc: Allocator, fd: fsopen.Fd, p: []const u8) !void {
-            _ = try ensureOptionalEnvFile(alloc, fd, p, "env", "x\n");
-            _ = try ensureOptionalEnvFile(alloc, fd, p, "env2", "y\n");
-            _ = try unwrapOptionalRc(ensureBashExtraRcFilesImpl(alloc, p, ". \"$HOME/.local/bin/env\""));
+            _ = try ensureOptionalEnvFile(alloc, fd, p, "qpk-env", "x\n");
+            _ = try ensureOptionalEnvFile(alloc, fd, p, "qpk-env2", "y\n");
+            _ = try unwrapOptionalRc(ensureBashExtraRcFilesImpl(alloc, p, ". \"$HOME/.local/bin/qpk-env\""));
         }
     }.body, .{ d.fd, tmp_abs });
     try std.testing.expect(runs >= 1);
@@ -1742,7 +1891,7 @@ test "error-path: ensureOptionalEnvFileImpl" {
     defer d.close();
     const runs = try qsgate.run(struct {
         fn body(alloc: Allocator, fd: fsopen.Fd, p: []const u8) !void {
-            _ = try ensureOptionalEnvFileImpl(alloc, fd, p, "env-impl", "x\n");
+            _ = try ensureOptionalEnvFileImpl(alloc, fd, p, "qpk-env-impl", "x\n");
         }
     }.body, .{ d.fd, tmp_abs });
     try std.testing.expect(runs >= 1);

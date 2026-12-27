@@ -237,7 +237,7 @@ pub const TABLE = [_]VarSpec{
         .step_uint = 32,
         .default_path = "max:256",
         .grammar_hint = "<limit>:<threads>,...,max:<threads>",
-        .consumer = "src/config.zig + src/ops.zig (rmsNorm)",
+        .consumer = "src/config.zig + packages/groups/ops/src/ops.zig (rmsNorm)",
         .doc = "RTX 3090 CUDA RMSNorm thread-count formula (1 to 32 rules; other GPUs use 256), validated once on the first library configuration load.",
     },
     .{
@@ -247,7 +247,7 @@ pub const TABLE = [_]VarSpec{
         .images = .{ .libquicksilver = true },
         .default_bool = false,
         .grammar_hint = "`0` \\| `1`",
-        .consumer = "src/ops.zig (rmsNorm CUDA trace)",
+        .consumer = "packages/groups/ops/src/ops.zig (rmsNorm CUDA trace)",
         .doc = "Log CUDA RMSNorm kernel width and thread selection once enabled.",
     },
     .{

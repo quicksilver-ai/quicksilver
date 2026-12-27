@@ -192,4 +192,4 @@ The risk register moved to [Metal safety rules in the code today](METAL-EPIC.md#
 | QSA | Query-Sparse Attention, an attention layer in Qwen4. |
 | PSO | Pipeline state object: a compiled GPU compute pipeline (`MTLComputePipelineState` on Metal). |
 | MPP | `MetalPerformancePrimitives`, the Metal 4 library that reaches the NAX matrix units. |
-| E_d | The number of draft rows that the strided slice copies out of each batch row ([ops.zig](../src/ops.zig), `stridedSliceCopyBf16`). |
+| E_d | The number of draft rows that the strided slice copies out of each batch row ([ops.zig](../packages/groups/ops/src/ops.zig), `stridedSliceCopyBf16`). |
