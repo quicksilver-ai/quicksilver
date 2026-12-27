@@ -973,7 +973,8 @@ PY
 fi
 
 # 20e. Parity on symlinked, dangling-symlink, read-only-target, and directory start files:
-#      writable symlink is followed and appended byte-identically; dangling/ro/dir skip with note.
+#      writable symlink to a non-UTF-8 file is followed and appended byte-identically;
+#      dangling/ro/dir skip with note.
 if [ "$parity_ok" -eq 1 ]; then
     sym_inst_home="$parity_root/sym-rc-inst"
     sym_qpk_home="$parity_root/sym-rc-qpk"
@@ -981,8 +982,8 @@ if [ "$parity_ok" -eq 1 ]; then
     sym_dots="$parity_root/sym-rc-dots"
     rm -rf "$sym_inst_home" "$sym_qpk_home" "$sym_qpk_qh" "$sym_dots"
     mkdir -p "$sym_inst_home/.local/bin" "$sym_qpk_home" "$sym_qpk_qh" "$sym_dots"
-    printf '# shared dotfile\n' >"$sym_dots/inst-zshenv"
-    printf '# shared dotfile\n' >"$sym_dots/qpk-zshenv"
+    printf '# shared dotfile caf\351\n' >"$sym_dots/inst-zshenv"
+    printf '# shared dotfile caf\351\n' >"$sym_dots/qpk-zshenv"
     ln -s "$sym_dots/inst-zshenv" "$sym_inst_home/.zshenv"
     ln -s "$sym_dots/qpk-zshenv" "$sym_qpk_home/.zshenv"
     if ! qs_run_python_block python3 - "$repo_root/scripts/install-qpk.sh" "$sym_inst_home" "$sym_dots/inst-zshenv" <<'PY'

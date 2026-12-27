@@ -810,17 +810,19 @@ def ensure_line_in_rc(rc_path, line):
             st = os.stat(target)
             if not stat.S_ISREG(st.st_mode) or st.st_uid != caller_uid:
                 return 'readonly', rc_path
-            existing = target.read_text(encoding='utf-8')
+            existing = target.read_bytes()
         except OSError:
             return 'readonly', rc_path
-        if any(existing_line.strip() == line for existing_line in existing.splitlines()):
+        # Bytes, like bin_links.zig: a start file need not be UTF-8.
+        line_bytes = os.fsencode(line)
+        if any(existing_line.strip(b' \t\r') == line_bytes for existing_line in existing.split(b'\n')):
             return 'unchanged', target
         if not os.access(target, os.W_OK):
             return 'readonly', rc_path
-        prefix = '' if (not existing or existing.endswith('\n')) else '\n'
+        prefix = b'' if (not existing or existing.endswith(b'\n')) else b'\n'
         try:
-            with open(target, 'a', encoding='utf-8') as out:
-                out.write(prefix + line + '\n')
+            with open(target, 'ab') as out:
+                out.write(prefix + line_bytes + b'\n')
                 out.flush()
                 sync_fd(out.fileno())
             return 'updated', target
@@ -1040,7 +1042,8 @@ print(f'Installed qpk {version} and quickdevice in {dest}')
 try:
     posix_env_ok, fish_env_ok, env_notes = write_env_files()
     already_in_path, active_cmd, updated_files, profile_notes = configure_shell_path(posix_env_ok, fish_env_ok)
-except (OSError, RuntimeError) as exc:
+except Exception as exc:
+    # qpk is installed: nothing from here on may fail the run (#1809).
     posix_manual_cmd, fish_manual_cmd = manual_path_commands()
     shell_name = Path(os.getenv('SHELL', '')).name
     already_in_path = False
