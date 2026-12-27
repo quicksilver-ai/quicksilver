@@ -2459,6 +2459,10 @@ fn stageAndValidateExtraAssets(
             const has_qpk_bin_root = is_qpk_named_tar and
                 (fsopen.statOptional(a, pdir.fd, "qpk", .{ .source = .project, .max_bytes = 0 }, .file) catch |err| return mapFsErr(err)) != null;
             if (!has_manifest and (has_qpk_bin_sub or has_qpk_bin_root)) {
+                release_fetch.scanArchiveTree(a, probe_dir, &.{ "qpk", "quickdevice", "bin/qpk", "bin/quickdevice" }, base) catch |err| return switch (err) {
+                    release_fetch.Error.OutOfMemory => error.OutOfMemory,
+                    else => error.InvalidAsset,
+                };
                 const base_dup = try a.dupe(u8, base);
                 errdefer a.free(base_dup);
                 try assets.append(a, .{
