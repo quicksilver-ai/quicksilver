@@ -8258,6 +8258,17 @@ test "Device runtimeCompileCountForName (#1697): filters by kernel name, ignores
     st.record("bg_overflow_4");
     try std.testing.expectError(error.RuntimeCompileLogOverflow, dev.runtimeCompileCountForName(mark, "target_k"));
 
+    // The catalog counts a compile that it cannot check as a miss. It is not certain, so a debug build does not panic.
+    {
+        const cat = qs.precompiled_catalog;
+        const source = qs.metal_units.get(.kg_ops_copy).source;
+        const before = cat.missCount();
+        try std.testing.expect(cat.checkJitLogForTest(dev, mark, source, .precise, "target_k", true));
+        try std.testing.expectEqual(before + 1, cat.missCount());
+        try std.testing.expect(!cat.checkJitLogForTest(dev, dev.markRuntimeCompiles(), source, .precise, "target_k", true));
+        try std.testing.expectEqual(before + 1, cat.missCount());
+    }
+
     // Overlong kernel name fails closed.
     const too_long: [256]u8 = @splat('k');
     try std.testing.expectError(error.RuntimeCompileNameTooLong, dev.runtimeCompileCountForName(dev.markRuntimeCompiles(), &too_long));

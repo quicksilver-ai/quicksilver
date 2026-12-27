@@ -41,6 +41,7 @@ const publish_release_mod = @import("publish_release.zig");
 const release_fetch_mod = @import("release_fetch.zig");
 const config_mod = @import("config.zig");
 const trust_mod = @import("trust.zig");
+const user_file_mod = @import("user_file.zig");
 
 comptime {
     _ = store_mod;
@@ -59,6 +60,7 @@ comptime {
     _ = release_fetch_mod;
     _ = config_mod;
     _ = trust_mod;
+    _ = user_file_mod;
 }
 
 test "manifest bin: parse, round-trip, and fail-closed validation" {
