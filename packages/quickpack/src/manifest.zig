@@ -2662,8 +2662,8 @@ pub fn freePathList(a: Allocator, paths: [][]u8) void {
 }
 
 /// The paths of `section` in the table of another commit, or null when it has no such section.
-/// That commit may have sections that this qpk does not know, so only this one is read. The caller
-/// checks the paths.
+/// That commit may have sections, and rows of other forms, that this qpk does not know, so only the
+/// rows of this section are read. The caller checks the paths.
 pub fn sectionPathsAlloc(a: Allocator, raw: []const u8, section: []const u8) error{ OutOfMemory, InvalidQpkPaths }!?[][]u8 {
     var out: std.ArrayListUnmanaged([]u8) = .empty;
     errdefer {
@@ -2674,10 +2674,11 @@ pub fn sectionPathsAlloc(a: Allocator, raw: []const u8, section: []const u8) err
     while (it.next()) |raw_line| {
         const line = std.mem.trimEnd(u8, raw_line, "\r");
         if (line.len == 0 or line[0] == '#') continue;
-        const tab = std.mem.indexOfScalar(u8, line, '\t') orelse return error.InvalidQpkPaths;
-        if (!std.mem.eql(u8, line[0..tab], section)) continue;
+        const name_end = std.mem.indexOfAny(u8, line, "\t ") orelse line.len;
+        if (!std.mem.eql(u8, line[0..name_end], section)) continue;
+        if (name_end == line.len or line[name_end] != '\t') return error.InvalidQpkPaths;
         try out.ensureUnusedCapacity(a, 1);
-        out.appendAssumeCapacity(try a.dupe(u8, line[tab + 1 ..]));
+        out.appendAssumeCapacity(try a.dupe(u8, line[name_end + 1 ..]));
     }
     if (out.items.len == 0) return null;
     return try out.toOwnedSlice(a);
@@ -2685,7 +2686,7 @@ pub fn sectionPathsAlloc(a: Allocator, raw: []const u8, section: []const u8) err
 
 test "error-path: sectionPathsAlloc" {
     const qsgate = @import("qsgate");
-    const raw = "# table\nnew_files\tpackages/x\ndemo_files\tLICENSE\ndemo_files\tpackages/demo\r\n";
+    const raw = "# table\nnew_files\tpackages/x\n[another form]\nnew_files packages/y\ndemo_files\tLICENSE\ndemo_files\tpackages/demo\r\n";
     const runs = try qsgate.run(struct {
         fn body(a: Allocator, text: []const u8) !void {
             const got = (try sectionPathsAlloc(a, text, "demo_files")).?;
@@ -2695,7 +2696,9 @@ test "error-path: sectionPathsAlloc" {
     }.body, .{raw});
     try std.testing.expect(runs >= 2);
     try std.testing.expect((try sectionPathsAlloc(std.testing.allocator, raw, "other_files")) == null);
-    try std.testing.expectError(error.InvalidQpkPaths, sectionPathsAlloc(std.testing.allocator, "demo_files packages/demo\n", "demo_files"));
+    for ([_][]const u8{ "demo_files packages/demo\n", "demo_files\n" }) |bad| {
+        try std.testing.expectError(error.InvalidQpkPaths, sectionPathsAlloc(std.testing.allocator, bad, "demo_files"));
+    }
 }
 
 /// Minimal repository file subsets required to build each modular backend plugin from source

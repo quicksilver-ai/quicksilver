@@ -2694,6 +2694,21 @@ fn fileListHolds(files: []const []u8, subdir: []const u8) bool {
     return false;
 }
 
+/// Names the paths under `files:` that the commit's own list `own` leaves out. A path of qpk's
+/// built-in list was not added by the user, so it needs no note.
+fn noteDroppedFiles(dep: *const manifest.DepSpec, own: []const []u8) void {
+    const entry = short_names.closureEntryFor(dep) orelse return;
+    next: for (dep.files.items) |rel| {
+        const path = manifest.normalizeRelativeSubdir(rel) orelse continue;
+        if (fileListHolds(own, path)) continue;
+        for (entry.closure_files) |known| if (std.mem.eql(u8, known, path)) continue :next;
+        std.debug.print(
+            "qpk: {s}: '{s}' under files: is not installed; the commit has its own list of paths ({s})\n",
+            .{ dep.name, path, manifest.QPK_PATHS_FILE },
+        );
+    }
+}
+
 fn checkFileList(files: []const []u8) FetchError!void {
     for (files, 0..) |rel, i| {
         if (!manifest.isSafeSubdir(rel)) return FetchError.PathEscape;
@@ -4833,6 +4848,7 @@ pub fn installDepWithOptions(
                 defer verified.deinit(allocator, io);
 
                 if (!package_only) {
+                    if (verified.own_files) |own| noteDroppedFiles(dep, own);
                     try copyCheckoutSelection(allocator, io, verified, install_rel, verified.own_files orelse dep.files.items);
                     if (closureSubdir(dep)) |sub| closure_subdir = try allocator.dupe(u8, sub);
                 } else if (dep.subdir) |sd| {
