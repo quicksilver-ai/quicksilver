@@ -1358,6 +1358,19 @@ fn wrapBuildSpecForSubdirAlloc(a: Allocator, subdir: []const u8, bs: *const mani
     };
 }
 
+fn sameRepository(x: *const manifest.DepSpec, y: *const manifest.DepSpec) bool {
+    if (x.source != y.source) return false;
+    return switch (x.source) {
+        .github => std.ascii.eqlIgnoreCase(x.repo orelse return false, y.repo orelse return false),
+        .git => std.mem.eql(
+            u8,
+            std.mem.trimEnd(u8, x.url orelse return false, "/"),
+            std.mem.trimEnd(u8, y.url orelse return false, "/"),
+        ),
+        else => false,
+    };
+}
+
 /// The manifest of the package in the closure that satisfies `dep`, or null. `dep` must ask for the
 /// repository of `origin`, for a build only, and for nothing else than a version.
 fn buildNeighbour(
@@ -1367,15 +1380,7 @@ fn buildNeighbour(
     dep: *const manifest.DepSpec,
     origin: *const manifest.DepSpec,
 ) !?manifest.Manifest {
-    if (!dep.source_only or dep.source != origin.source) return null;
-    switch (dep.source) {
-        .github => if (!std.ascii.eqlIgnoreCase(dep.repo orelse return null, origin.repo orelse return null)) return null,
-        .git => {
-            const want = std.mem.trimEnd(u8, dep.url orelse return null, "/");
-            if (!std.mem.eql(u8, want, std.mem.trimEnd(u8, origin.url orelse return null, "/"))) return null;
-        },
-        else => return null,
-    }
+    if (!dep.source_only or !sameRepository(dep, origin)) return null;
     if (dep.rev != null and !dep.ref_from_default) return null;
     if (dep.sha256 != null or dep.build_cmd != null or dep.effectiveAdapter() != .none or
         dep.patches.items.len > 0 or dep.files.items.len > 0) return null;
@@ -1410,7 +1415,8 @@ fn buildNeighbour(
 /// Removes from `m` the `source_only` dependencies that the closure already holds, and adds what
 /// those need from other places, also as `source_only`. A machine that takes a ready-built archive
 /// skips every `source_only` dependency, so both kinds of machine write the same lock. A dependency
-/// without `source_only` stays for the same reason.
+/// without `source_only` stays for the same reason. Conflicts are looked for at the end, so the
+/// order of the dependencies does not matter.
 fn dropBuildNeighbours(
     a: Allocator,
     io: std.Io,
@@ -1446,28 +1452,38 @@ fn dropBuildNeighbours(
             // Only libs and kernels take part in a build from source.
             if (need.kind != .lib and need.kind != .kernel) continue;
             var copy = try need.clone(a);
-            var owned = true;
-            errdefer if (owned) copy.deinit(a);
+            errdefer copy.deinit(a);
             copy.source_only = true;
-
-            var inside = try buildNeighbour(a, io, closure_dir, &copy, origin);
-            if (inside) |*pm| pm.deinit() else if (m.findDepConst(copy.name)) |have| {
-                const same = std.mem.eql(u8, &try manifest.baseIdentityDigest(a, have), &try manifest.baseIdentityDigest(a, &copy)) and
-                    optionalEql(have.version, copy.version) and optionalEql(have.rev, copy.rev);
-                if (!same) {
-                    std.debug.print(
-                        "qpk: '{s}' and '{s}' in one closure ask for different sources of '{s}'\n",
-                        .{ m.name, neighbour.name, copy.name },
-                    );
-                    return error.InvalidAdapter;
-                }
-                owned = false;
-                copy.deinit(a);
-                continue;
-            }
             try m.deps.append(a, copy);
-            owned = false;
         }
+    }
+
+    var k: usize = 0;
+    while (k < m.deps.items.len) {
+        const dep = &m.deps.items[k];
+        if (dep.source_only and sameRepository(dep, origin)) {
+            const subdir = manifest.normalizeRelativeSubdir(dep.subdir orelse "") orelse "";
+            if (seen.contains(subdir)) {
+                std.debug.print(
+                    "qpk: the closure of '{s}' holds '{s}', but a package in it asks for a different copy\n",
+                    .{ m.name, subdir },
+                );
+                return error.InvalidAdapter;
+            }
+        }
+        const first = m.findDepConst(dep.name).?;
+        if (first == dep) {
+            k += 1;
+            continue;
+        }
+        const same = std.mem.eql(u8, &try manifest.baseIdentityDigest(a, first), &try manifest.baseIdentityDigest(a, dep)) and
+            optionalEql(first.version, dep.version) and optionalEql(first.rev, dep.rev);
+        if (!same) {
+            std.debug.print("qpk: packages in the closure of '{s}' ask for different sources of '{s}'\n", .{ m.name, dep.name });
+            return error.InvalidAdapter;
+        }
+        var twice = m.deps.orderedRemove(k);
+        twice.deinit(a);
     }
 }
 
@@ -1827,7 +1843,7 @@ test "error-path: buildNeighbour, dropBuildNeighbours" {
             "demo", "package:\n  name: demo\n  version: 1.0.0\nlibs:\n" ++
                 "  near:\n" ++ inside ++ "    subdir: packages/near\n    version: \"^1.0.0\"\n    source_only: true\n" ++
                 "  runtime:\n" ++ inside ++ "    subdir: packages/runtime\n    version: \"^1.0.0\"\n" ++
-                "  too_new:\n" ++ inside ++ "    subdir: packages/far\n    version: \"^9.0.0\"\n    source_only: true\n" ++
+                "  too_new:\n" ++ inside ++ "    subdir: packages/runtime\n    version: \"^9.0.0\"\n    source_only: true\n" ++
                 "  not_here:\n" ++ inside ++ "    subdir: packages/not_here\n    version: \"^1.0.0\"\n    source_only: true\n",
         },
         .{ "near", "package:\n  name: near\n  version: 1.2.0\n" ++ near_uses ++ ext ++ "weights:\n  w:\n    source: hf://acme/w@0123456789abcdef0123456789abcdef01234567\n" },
@@ -1884,6 +1900,36 @@ test "error-path: buildNeighbour, dropBuildNeighbours" {
         .data = "package:\n  name: far\n  version: 1.0.0\nlibs:\n  ext:\n    source: github\n    repo: acme/ext\n    rev: 89abcdef0123456789abcdef0123456789abcdef\n",
     });
     try std.testing.expectError(error.InvalidAdapter, synthesizeFromMonorepoClosure(gpa, io, root, "packages/demo", "demo", &origin));
+
+    // The result is the same in both orders of the package's own dependencies.
+    try tmp.dir.writeFile(io, .{ .sub_path = "packages/far/quickpack.yaml", .data = files[3][1] });
+    const own_near = "  near:\n" ++ inside ++ "    subdir: packages/near\n    source_only: true\n";
+    const own_far = "  far:\n" ++ inside ++ "    subdir: packages/far\n    version: \"^1.0.0\"\n    source_only: true\n";
+    const cases = [_]struct { need: []const u8, ok: bool }{
+        .{ .need = "  far:\n" ++ inside ++ "    subdir: packages/far\n    version: \"^9.0.0\"\n", .ok = false },
+        .{ .need = "  demo:\n" ++ inside ++ "    subdir: packages/demo\n    version: \"^9.0.0\"\n", .ok = false },
+        // Only the name is that of a package in the closure.
+        .{ .need = "  far:\n    source: github\n    repo: acme/far\n    rev: 0123456789abcdef0123456789abcdef01234567\n", .ok = true },
+    };
+    for (cases) |case| {
+        const near_yaml = try std.fmt.allocPrint(gpa, "package:\n  name: near\n  version: 1.0.0\nlibs:\n{s}", .{case.need});
+        defer gpa.free(near_yaml);
+        try tmp.dir.writeFile(io, .{ .sub_path = "packages/near/quickpack.yaml", .data = near_yaml });
+        for ([_][]const u8{ own_near ++ own_far, own_far ++ own_near }) |own| {
+            const demo_yaml = try std.fmt.allocPrint(gpa, "package:\n  name: demo\n  version: 1.0.0\nlibs:\n{s}", .{own});
+            defer gpa.free(demo_yaml);
+            try tmp.dir.writeFile(io, .{ .sub_path = "packages/demo/quickpack.yaml", .data = demo_yaml });
+            const got = synthesizeFromMonorepoClosure(gpa, io, root, "packages/demo", "demo", &origin);
+            if (!case.ok) {
+                try std.testing.expectError(error.InvalidAdapter, got);
+                continue;
+            }
+            var closure = try got;
+            defer closure.deinit(gpa);
+            try std.testing.expectEqual(@as(usize, 1), closure.manifest.?.deps.items.len);
+            try std.testing.expectEqualStrings("acme/far", closure.manifest.?.findDepConst("far").?.repo.?);
+        }
+    }
 }
 
 test "error-path: synthesizeFromMonorepoClosure" {
