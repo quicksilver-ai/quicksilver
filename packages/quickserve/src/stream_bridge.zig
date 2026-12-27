@@ -9,6 +9,8 @@
 //!    `Action.stop` so only the stalled request terminates without blocking the batch.
 //! 3. `Sink.ctx` (`*RequestBridge`) stays alive until `finished` is observed by the consumer
 //!    (via `waitFinished()`), guaranteeing zero use-after-free even on mid-stream disconnects.
+//! 4. `Action.stop` means a full ring or an invalid event, never a cancel. Only `EngineHost.cancel`
+//!    cancels a request: an engine keeps the prefix of a stopped request, but not of a cancelled one.
 
 const std = @import("std");
 const pb = @import("plugin_boundary");
@@ -99,7 +101,6 @@ pub const RequestBridge = struct {
     want_logprobs: bool = false,
     client_fd: ?std.posix.fd_t = null,
 
-    cancel_requested: std.atomic.Value(bool) = .init(false),
     overflowed: std.atomic.Value(bool) = .init(false),
     finished_atomic: std.atomic.Value(bool) = .init(false),
 
@@ -165,12 +166,6 @@ pub const RequestBridge = struct {
         };
     }
 
-    /// Signal the engine callback to stop emitting further rounds for this request.
-    /// Safe to call from any thread (HTTP writer, shutdown controller).
-    pub fn requestCancel(self: *RequestBridge) void {
-        self.cancel_requested.store(true, .release);
-    }
-
     fn wakeConsumer(self: *RequestBridge) void {
         self.mu.lockUncancelable(self.io);
         self.has_update = true;
@@ -212,12 +207,9 @@ pub const RequestBridge = struct {
                 self.has_update = true;
                 self.cond.signal(self.io);
                 self.mu.unlock(self.io);
-                return if (self.cancel_requested.load(.acquire)) .stop else .go;
+                return .go;
             },
             .tokens => {
-                if (self.cancel_requested.load(.acquire)) {
-                    return .stop;
-                }
                 self.mu.lockUncancelable(self.io);
                 const already_failed = self.invalid_event_failed;
                 self.mu.unlock(self.io);
@@ -265,7 +257,7 @@ pub const RequestBridge = struct {
                 if (toks.len > 0) {
                     self.wakeConsumer();
                 }
-                return if (self.cancel_requested.load(.acquire)) .stop else .go;
+                return .go;
             },
             .finished => {
                 self.mu.lockUncancelable(self.io);
@@ -292,13 +284,14 @@ pub const RequestBridge = struct {
                 const already_failed = self.invalid_event_failed;
                 self.mu.unlock(self.io);
                 if (already_failed) return .stop;
-                return if (self.cancel_requested.load(.acquire)) .stop else .go;
+                return .go;
             },
         }
     }
 
     /// Consumer-only: block until the next token is available or the request has finished
-    /// and all queued tokens have been drained.
+    /// and all queued tokens have been drained. After `.client_disconnected` the caller cancels
+    /// the request in the engine (`ActiveGeneration.cancelAndDrain`).
     pub fn next(self: *RequestBridge) PopResult {
         return self.nextUntil(null).?;
     }
@@ -318,25 +311,11 @@ pub const RequestBridge = struct {
                     const lp = if (self.logprob_ring) |lpr| lpr.tryPop() else null;
                     return .{ .token = .{ .ev = ev, .logprob = lp } };
                 }
-                self.mu.lockUncancelable(self.io);
-                const term: TerminalState = .{
-                    .reason = self.finish_reason,
-                    .verdict = self.finish_verdict,
-                    .prompt_tokens = self.prompt_tokens,
-                    .cached_tokens = self.cached_tokens,
-                    .overflowed = self.overflowed.load(.acquire),
-                    .stats = self.finish_stats,
-                    .finish_details = self.finish_details,
-                };
-                self.mu.unlock(self.io);
-                return .{ .finished = term };
+                return .{ .finished = self.waitFinished() };
             }
 
             if (self.client_fd) |fd| {
-                if (isClientDisconnected(fd)) {
-                    self.requestCancel();
-                    return .client_disconnected;
-                }
+                if (isClientDisconnected(fd)) return .client_disconnected;
             }
 
             var wait_ms: ?i64 = if (self.client_fd != null) CLIENT_DISCONNECT_POLL_MS else null;
@@ -359,7 +338,6 @@ pub const RequestBridge = struct {
                         error.Timeout => break,
                         error.Canceled => {
                             self.mu.unlock(self.io);
-                            self.requestCancel();
                             return .client_disconnected;
                         },
                     };
@@ -388,6 +366,7 @@ pub const RequestBridge = struct {
             .cached_tokens = self.cached_tokens,
             .overflowed = self.overflowed.load(.acquire),
             .stats = self.finish_stats,
+            .finish_details = self.finish_details,
         };
         self.mu.unlock(self.io);
         return term;

@@ -2312,16 +2312,34 @@ test "#1028: EngineRuntime.open refuses over-budget models BEFORE calling vtable
     var v: abi.Verdict = .{};
     try std.testing.expect(eng.open.?(&o_tight, &info, &v) == null);
     try std.testing.expectEqual(abi.Verdict.Code.failed, v.code);
-    try std.testing.expect(std.mem.indexOf(u8, v.whySlice(), "load_bytes") != null);
+    try std.testing.expectEqualStrings("model load_bytes (16777216 bytes) exceeds memory_budget (8388608 bytes)", v.whySlice());
     try std.testing.expectEqual(@as(?*MockModel, null), MockModel.last_opened.load(.acquire));
 
-    // 16 MiB budget fits 16 MiB load_bytes and 16 MiB active, and opens cleanly.
-    var o_fit = o_tight;
-    o_fit.memory_budget = 16 * 1024 * 1024;
+    // 16 MiB fits load_bytes, but the open model also holds 4096 bytes of cache. It is closed again (#1869).
+    var o_cache = o_tight;
+    o_cache.memory_budget = 16 * 1024 * 1024;
     v = .{};
-    const handle = eng.open.?(&o_fit, &info, &v) orelse return error.OpenFailed;
-    try std.testing.expect(MockModel.last_opened.load(.acquire) != null);
-    eng.close.?(handle);
+    try std.testing.expect(eng.open.?(&o_cache, &info, &v) == null);
+    try std.testing.expectEqualStrings("model memory after open (16781312 bytes) exceeds memory_budget (16777216 bytes)", v.whySlice());
+    try std.testing.expectEqual(@as(?*MockModel, null), MockModel.last_opened.load(.acquire));
+
+    // With room for the cache, and with 0 ("no budget"), it opens cleanly.
+    for ([_]u64{ 16 * 1024 * 1024 + 4096, 0 }) |budget| {
+        var o_fit = o_tight;
+        o_fit.memory_budget = budget;
+        v = .{};
+        const handle = eng.open.?(&o_fit, &info, &v) orelse return error.OpenFailed;
+        try std.testing.expect(MockModel.last_opened.load(.acquire) != null);
+        eng.close.?(handle);
+    }
+
+    // Without a model, a request that names no context gets the default.
+    var o_ctx = o_tight;
+    o_ctx.model_dir = abi.Str.of("other://nope");
+    o_ctx.context = 0;
+    var ctx: u32 = 0;
+    try std.testing.expect(eng.contextFor().?(&o_ctx, &ctx).isOk());
+    try std.testing.expectEqual(qe.quickplan.DEFAULT_CONTEXT, ctx);
 }
 
 test "#409 E01: post-close calls, double close, and stale handle after slot reuse fail closed" {

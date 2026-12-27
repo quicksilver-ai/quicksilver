@@ -229,6 +229,12 @@ pub fn main(init: std.process.Init) !void {
             std.debug.print("qquant convert: --plan is not supported for .gguf output (use --format <gguf_fmt> or write .safetensors)\n", .{});
             std.process.exit(1);
         };
+        if (qq.converter.unsupportedConvertFormat(plan_opt, fmt_opt)) |fmt| {
+            std.debug.print("qquant convert: {s} is not supported by the converter yet", .{fmt.name()});
+            if (plan_opt) |p| std.debug.print(" (plan '{s}' uses it)", .{p.name});
+            std.debug.print("\n", .{});
+            std.process.exit(1);
+        }
         var st = try quickweights.SafetensorsFile.openHostReadOnly(gpa, in_path);
         defer st.deinit();
 

@@ -295,6 +295,85 @@ test "quickbatch.scheduler (#406): stale slot handle rejected even after cancel 
     try std.testing.expectError(error.StaleHandle, sched.commitDecode(live_h, &.{101}, false, 0));
 }
 
+/// Runs `prompt` as request 1 to its end, so that its full pages are cached. Then gives the first step of the same
+/// prompt as request 2.
+fn firstStepOfRepeatedPrompt(kinds: qc.StateKinds, prompt: []const i32) !qb.StepPlan {
+    var sched = try qb.Scheduler.init(std.testing.allocator, .{
+        .max_batch_size = 4,
+        .total_kv_pages = 64,
+        .page_size = 4,
+        .bytes_per_page = 1024,
+        .max_prefill_chunk_tokens = 64,
+        .interleave_prefill_chunk_tokens = 64,
+        .state_kinds = kinds,
+    });
+    defer sched.deinit();
+    const ssm: u64 = if (kinds == .hybrid) 0xAA else 0;
+
+    try sched.submit(.{ .request_id = 1, .prompt_tokens = prompt, .max_new_tokens = 1 });
+    const prefill = try sched.planNextStep();
+    try sched.commitPrefill(prefill.items[0].slot_handle, @intCast(prompt.len), ssm);
+    const decode = try sched.planNextStep();
+    try std.testing.expect(try sched.commitDecode(decode.items[0].slot_handle, &.{99}, true, ssm));
+
+    try sched.submit(.{ .request_id = 2, .prompt_tokens = prompt, .max_new_tokens = 2 });
+    return sched.planNextStep();
+}
+
+test "quickbatch.scheduler: a cached prompt still runs its last token" {
+    const prompt = [_]i32{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17 };
+
+    // The whole prompt of 8 tokens is cached (2 pages of 4). The first new token needs the logits of the last
+    // prompt token, so that token must run.
+    const plan = try firstStepOfRepeatedPrompt(.attention_only, prompt[0..8]);
+    try std.testing.expectEqual(qb.StepKind.prefill_chunk, plan.stepKind());
+    try std.testing.expectEqual(@as(u32, 4), plan.items[0].token_offset);
+    try std.testing.expectEqual(@as(u32, 4), plan.items[0].token_count);
+    try std.testing.expectEqual(@as(u32, 4), plan.items[0].cache_restore_offset);
+
+    for ([_]qc.StateKinds{ .attention_only, .hybrid }) |kinds| {
+        for (1..prompt.len + 1) |len| {
+            const p = try firstStepOfRepeatedPrompt(kinds, prompt[0..len]);
+            try std.testing.expectEqual(qb.StepKind.prefill_chunk, p.stepKind());
+            try std.testing.expect(p.items[0].token_count > 0);
+            try std.testing.expectEqual(@as(u32, @intCast(len)), p.items[0].token_offset + p.items[0].token_count);
+        }
+    }
+}
+
+test "quickbatch.scheduler: running the last page of a cached prompt again loses no page" {
+    var sched = try qb.Scheduler.init(std.testing.allocator, .{
+        .max_batch_size = 2,
+        .total_kv_pages = 16,
+        .page_size = 4,
+        .bytes_per_page = 1024,
+        .max_prefill_chunk_tokens = 64,
+        .interleave_prefill_chunk_tokens = 64,
+        .state_kinds = .attention_only,
+    });
+    defer sched.deinit();
+
+    const prompt = [_]i32{ 1, 2, 3, 4, 5, 6, 7, 8 };
+    for (1..4) |id| {
+        try sched.submit(.{ .request_id = id, .prompt_tokens = &prompt, .max_new_tokens = 1 });
+        const prefill = try sched.planNextStep();
+        const item = prefill.items[0];
+        try std.testing.expectEqual(@as(u32, if (id == 1) 0 else 4), item.token_offset);
+        try sched.commitPrefill(item.slot_handle, item.token_count, 0);
+        const decode = try sched.planNextStep();
+        try std.testing.expect(try sched.commitDecode(decode.items[0].slot_handle, &.{99}, true, 0));
+
+        // The cache holds the 2 prompt pages once, and every other page is free.
+        const st = sched.stats();
+        try std.testing.expectEqual(@as(u32, 2), st.cached_pages);
+        try std.testing.expectEqual(@as(u32, 14), st.free_pages);
+        try std.testing.expectEqual(@as(u64, 0), st.live_reserved_bytes);
+    }
+
+    _ = try sched.evictFromCache(std.math.maxInt(u64));
+    try std.testing.expectEqual(@as(u32, 16), sched.stats().free_pages);
+}
+
 test "quickbatch.scheduler: chunked prefill + decode interleaving (count & wall-time decode share)" {
     var sched = try qb.Scheduler.init(std.testing.allocator, .{
         .max_batch_size = 8,
@@ -312,30 +391,28 @@ test "quickbatch.scheduler: chunked prefill + decode interleaving (count & wall-
     });
     defer sched.deinit();
 
-    // Seed a 16-token prompt into the radix cache so Request 2 enters `.decoding` immediately.
-    const warm_p: [16]i32 = @splat(7);
-    try sched.submit(.{ .request_id = 1, .prompt_tokens = &warm_p, .max_new_tokens = 1 });
-    const seed_pre = try sched.planNextStep();
-    try sched.commitPrefill(seed_pre.items[0].slot_handle, 16, 0);
-    const seed_dec = try sched.planNextStep();
-    _ = try sched.commitDecode(seed_dec.items[0].slot_handle, &.{99}, true, 0);
-
-    // Submit Request 2 (100% cache hit -> straight to `.decoding`, speculative enabled)
-    // and Request 3 (1500-token cold prefill).
-    const long_p: [1500]i32 = @splat(42);
+    // Request 2 (speculative enabled) runs its prompt and one decode round alone, so it is decoding.
+    const short_p: [16]i32 = @splat(7);
     try sched.submit(.{
         .request_id = 2,
-        .prompt_tokens = &warm_p,
+        .prompt_tokens = &short_p,
         .max_new_tokens = 10,
         .speculative_enabled = true,
     });
+    const seed_pre = try sched.planNextStep();
+    try sched.commitPrefill(seed_pre.items[0].slot_handle, 16, 0);
+    const seed_dec = try sched.planNextStep();
+    try std.testing.expect(!try sched.commitDecode(seed_dec.items[0].slot_handle, &.{99}, false, 0));
+
+    // Then Request 3 arrives with a 1500-token cold prefill.
+    const long_p: [1500]i32 = @splat(42);
     try sched.submit(.{
         .request_id = 3,
         .prompt_tokens = &long_p,
         .max_new_tokens = 4,
     });
 
-    // Step 1: Both admit (Req 2 -> decoding, Req 3 -> prefilling). No decode owed yet -> prefill_chunk
+    // Step 1: Req 3 is admitted (Req 2 decoding, Req 3 prefilling). No decode owed yet -> prefill_chunk
     // capped at `interleave_prefill_chunk_tokens` (512, NOT 2048) because Req 2 is decoding!
     const p1 = try sched.planNextStep();
     try std.testing.expectEqual(qb.StepKind.prefill_chunk, p1.stepKind());
@@ -1024,14 +1101,24 @@ test "quickbatch (#1023): hybrid mid-edge prefix hit truncates KV to SSM checkpo
     try std.testing.expectEqual(@as(u32, 8), r_ssm);
     try std.testing.expectEqualSlices(i32, &cold_out, &cached_out);
 
-    // 4. Exact checkpointed node boundary match (all 16 tokens of P2) -> ZERO truncation, full 16 restored!
+    // 4. The whole of P2 is cached. Its last token must run, so the checkpoint at 16 is too far: 8 is restored.
     var cold_p2: [6]i32 = undefined;
     ToyHybridModel.runCold(&p2, &cold_p2);
     var cached_p2: [6]i32 = undefined;
     try model.runScheduled(alloc, &sched, 4, &p2, &cached_p2, &page_kv, &r_kv, &r_ssm);
+    try std.testing.expectEqual(@as(u32, 8), r_kv);
+    try std.testing.expectEqual(@as(u32, 8), r_ssm);
+    try std.testing.expectEqualSlices(i32, &cold_p2, &cached_p2);
+
+    // 5. One more token after P2: the checkpoint at 16 is an exact node boundary, so all 16 tokens are restored.
+    const p5 = p2 ++ [_]i32{77};
+    var cold_p5: [6]i32 = undefined;
+    ToyHybridModel.runCold(&p5, &cold_p5);
+    var cached_p5: [6]i32 = undefined;
+    try model.runScheduled(alloc, &sched, 5, &p5, &cached_p5, &page_kv, &r_kv, &r_ssm);
     try std.testing.expectEqual(@as(u32, 16), r_kv);
     try std.testing.expectEqual(@as(u32, 16), r_ssm);
-    try std.testing.expectEqualSlices(i32, &cold_p2, &cached_p2);
+    try std.testing.expectEqualSlices(i32, &cold_p5, &cached_p5);
 }
 
 test "quickbatch (#1023): hybrid rollback clamps KV length and pages to surviving SSM checkpoint" {
@@ -1791,7 +1878,6 @@ test "#1028: SchedulerConfig.withPostWeightBudget narrows KV budget by weights +
         .state_kinds = .attention_only,
     };
     // 100 KiB total - (80 KiB weights + 12 KiB scratch) = 8 KiB remaining.
-    try std.testing.expectEqual(@as(u64, 8192), qb.postWeightMemoryBudget(100 * 1024, 80 * 1024, 12 * 1024));
     const narrowed = base.withPostWeightBudget(100 * 1024, 80 * 1024, 12 * 1024);
     try std.testing.expectEqual(@as(u64, 8192), narrowed.memory_budget_bytes);
 

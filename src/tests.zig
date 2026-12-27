@@ -5179,17 +5179,19 @@ test "pool option 0 (§4.5.4 Tests 1 & 2): non-blocking parallel CPU scatter und
     const refs_before_wait = hc.refCountForTest();
 
     const Releaser = struct {
-        fn run(ctx_hc: *qs.HoldContext, act: *std.atomic.Value(usize), wait_refs: u32) void {
-            // Deterministically wait until `MemPool.acquireImpl` has snapshotted `dropEpoch()`
-            // and retained `ctx_hc` (`refs == wait_refs + 1`) before calling `waitForDropAfter`.
+        fn run(p: *qs.MemPool, ctx_hc: *qs.HoldContext, act: *std.atomic.Value(usize), wait_refs: u32) void {
+            // `MemPool.acquireImpl` retains `ctx_hc` under its lock, before it checks the pressure.
             while (ctx_hc.refCountForTest() <= wait_refs) {
                 std.Thread.yield() catch std.atomic.spinLoopHint();
             }
+            // It first unlocks after it has seen the pressure and read `dropEpoch()`. This call takes
+            // the same lock, so the pressure ends only after the pool has decided to wait.
+            _ = p.backpressureWaitCount();
             act.store(0, .release);
             ctx_hc.endHandler();
         }
     };
-    const rel_t = try std.Thread.spawn(.{}, Releaser.run, .{ hc, &active_bytes, refs_before_wait });
+    const rel_t = try std.Thread.spawn(.{}, Releaser.run, .{ &pool, hc, &active_bytes, refs_before_wait });
     defer rel_t.join();
 
     const pb_big = try pool.acquireForGpu(BIG_BYTES);

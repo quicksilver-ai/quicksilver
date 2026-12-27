@@ -16,6 +16,7 @@ pub const backend = @import("backend/backend.zig");
 pub const qd_observe = @import("qd_observe");
 pub const capability = @import("capability");
 pub const quickdevice = @import("quickdevice");
+pub const quickplan = @import("quickplan");
 pub const qsenv = @import("qsenv");
 pub const config = @import("config.zig");
 pub const version = @import("version.zig");
@@ -305,12 +306,6 @@ pub const Context = struct {
     pub fn applyMemoryBudget(self: *Context, budget_bytes: u64) u64 {
         const led = self.hold_ctx.ledger orelse return budget_bytes;
         return led.setExternalBudget(budget_bytes);
-    }
-
-    /// Post-weight remaining headroom for KV/transient scheduling (`QbSchedulerConfig.memory_budget_bytes`):
-    /// `ledger.allocHeadroom() -| fixed_scratch_bytes`.
-    pub fn postWeightMemoryBudget(self: *const Context, fixed_scratch_bytes: u64) u64 {
-        return self.hold_ctx.allocHeadroom() -| fixed_scratch_bytes;
     }
 };
 

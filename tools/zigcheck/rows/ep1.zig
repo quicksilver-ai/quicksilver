@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Row family `ep1` (EP-1-quickpack, EP-1-qsyaml, EP-1-quickdevice, EP-1-quickformats, EP-1-groups, EP-1-zigcheck) and its tests.
+//! Row family `ep1` (EP-1-quickpack, EP-1-qsyaml, EP-1-quickdevice, EP-1-quickformats, EP-1-quicktok, EP-1-quickserve, EP-1-groups, EP-1-zigcheck) and its tests.
 
 const ep1_uncovered = @import("../ep1_uncovered.zig");
 const root = @import("../root.zig");
@@ -92,6 +92,49 @@ pub const rows = [_]Row{
                     "packages/quickformats/src/codec_edge_red_tests.zig",
                 },
                 .uncovered = &ep1_uncovered.quickformats,
+            },
+        },
+    },
+    .{
+        .id = "EP-1-quicktok",
+        .added_by = "#1912",
+        .scope = &.{"packages/quicktok/src/"},
+        .rule = .{
+            .error_path_coverage = .{
+                .package_name = "quicktok",
+                .test_roots = &.{
+                    "packages/quicktok/src/root.zig",
+                    "packages/quicktok/src/tests.zig",
+                    "packages/quicktok/src/golden_tests.zig",
+                },
+                .test_support = &.{
+                    "packages/quicktok/src/tests.zig",
+                    "packages/quicktok/src/golden_tests.zig",
+                },
+                .uncovered = &ep1_uncovered.quicktok,
+            },
+        },
+    },
+    .{
+        .id = "EP-1-quickserve",
+        .added_by = "#1912",
+        .scope = &.{"packages/quickserve/src/"},
+        .rule = .{
+            .error_path_coverage = .{
+                .package_name = "quickserve",
+                .test_roots = &.{
+                    "packages/quickserve/src/root.zig",
+                    "packages/quickserve/src/tests.zig",
+                    "packages/quickserve/src/quicktok_tests.zig",
+                },
+                .test_support = &.{
+                    "packages/quickserve/src/tests.zig",
+                    "packages/quickserve/src/quicktok_tests.zig",
+                    "packages/quickserve/src/recipe_tests.zig",
+                    "packages/quickserve/src/bench_tests.zig",
+                    "packages/quickserve/src/engine_options_tests.zig",
+                },
+                .uncovered = &ep1_uncovered.quickserve,
             },
         },
     },
@@ -578,13 +621,15 @@ test "EP-1 listing & ratchet: force edges, named-test rejection, test_support im
 
 test "EP-1 live rows: shrink-only exact uncovered length pins" {
     const std = @import("std");
-    // Shrink-only exact pins for the six EP-1 package uncovered lists (#962).
+    // Shrink-only exact pins for the eight EP-1 package uncovered lists (#962).
     // Covering, deleting, or de-triggering a unit triggers ZC-STALE until its entry is removed
     // from `ep1_uncovered.zig` and the pin below is lowered by 1.
     try std.testing.expectEqual(@as(usize, 375), ep1_uncovered.quickpack.len);
     try std.testing.expectEqual(@as(usize, 31), ep1_uncovered.qsyaml.len);
     try std.testing.expectEqual(@as(usize, 120), ep1_uncovered.quickdevice.len);
     try std.testing.expectEqual(@as(usize, 52), ep1_uncovered.quickformats.len);
+    try std.testing.expectEqual(@as(usize, 76), ep1_uncovered.quicktok.len);
+    try std.testing.expectEqual(@as(usize, 117), ep1_uncovered.quickserve.len);
     try std.testing.expectEqual(@as(usize, 30), ep1_uncovered.groups_codegen.len);
     try std.testing.expectEqual(@as(usize, 60), ep1_uncovered.zigcheck.len);
 }

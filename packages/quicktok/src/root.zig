@@ -2929,3 +2929,7 @@ pub const Template = struct {
         self.* = undefined;
     }
 };
+
+test {
+    _ = tools;
+}

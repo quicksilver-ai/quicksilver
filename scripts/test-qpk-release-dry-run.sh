@@ -745,6 +745,7 @@ qsrv_paths=(
   packages/qslifecycle
   packages/quickdevice
   packages/quickpack
+  packages/quickplan
   packages/quickterm
   scripts/qpk-paths.tsv
 )
