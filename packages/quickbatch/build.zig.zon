@@ -14,5 +14,6 @@
         .qslifecycle = .{ .path = "../qslifecycle" },
         .quickcache = .{ .path = "../quickcache" },
         .quickdevice = .{ .path = "../quickdevice" },
+        .quickplan = .{ .path = "../quickplan" },
     },
 }
