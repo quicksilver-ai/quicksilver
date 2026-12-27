@@ -2196,6 +2196,11 @@ fn addModuleFiles(col: *QpkPathsCollector, start_rel: []const u8, set: *std.Stri
     }
 }
 
+/// Paths in `packages/quicktok/build.zig` that exist only where `qpk` installed the package, so the repository has no file to list.
+fn isInstalledTreePath(path: []const u8) bool {
+    return std.mem.eql(u8, path, "../../../mlx_serve_text") or std.mem.eql(u8, path, "../../.quickpack-adapted.yaml");
+}
+
 /// Derives the complete same-commit repository file closure for a standalone package
 /// (`packages/<pkg>/build.zig.zon`) by walking its transitive `.zon` path dependencies
 /// AND scanning every visited package's `build.zig` AST for `"../..."` relative sibling
@@ -2238,6 +2243,7 @@ fn collectPackageClosureFiles(
                 const lit_slice = ast.tokenSlice(@intCast(ti));
                 const parsed = std.zig.string_literal.parseAlloc(col.arena, lit_slice) catch continue;
                 if (!std.mem.startsWith(u8, parsed, "../")) continue;
+                if (isInstalledTreePath(parsed)) continue;
                 const norm = normalizeJoinedRelPath(col.arena, dir_rel, parsed) orelse {
                     col.failf("qpk-paths: relative path '{s}' in '{s}' escapes repo root", .{ parsed, bz_rel });
                     continue;
