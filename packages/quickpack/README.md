@@ -87,7 +87,7 @@ Add `//folder` for a package inside a larger repository. Add `@version` for one 
 | `qpk lock` | Writes a new lock and downloads the packages. Run it after you edit `quickpack.yaml` by hand. Run `qpk install` afterwards to build them. |
 | `qpk install` | Installs and builds what the lock names, without optional weights. |
 | `qpk install --weight <name>` | Installs weights that the project marks as optional. `qpk uninstall --weight <name>` removes them again. |
-| `qpk update` | Moves to the newest versions that the list allows. Run `qpk install` afterwards to build them. |
+| `qpk update` | Moves to the newest versions that the list allows. It keeps the builds of unchanged packages and names the others. Run `qpk install` afterwards to build them. |
 | `qpk verify` | Compares the installed files with the lock, for this kind of computer. |
 | `qpk approve <name>` | Allows the build command of one package. |
 | `qpk --version` | Prints the version, and the commit that `qpk` was built from. |

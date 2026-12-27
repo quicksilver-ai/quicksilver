@@ -513,7 +513,10 @@ def main() -> int:
         r_mig = run_qpk(qpk, ["lock", "--endpoint", "cpu"], proj_v4, env)
         mig_out = r_mig.stdout + r_mig.stderr
         assert "migrated quickpack.lock from v4 to v5" in mig_out, mig_out
-        assert "\nversion: 5\n" in (proj_v4 / "quickpack.lock").read_text()
+        v5_mig = (proj_v4 / "quickpack.lock").read_text()
+        assert "\nversion: 5\n" in v5_mig
+        # The v4 lock had a built package, so the section keeps builds (#1801).
+        assert "\n    build_mode: build\n" in v5_mig and "\n        built: true\n" in v5_mig, v5_mig
         run_qpk(qpk, ["install", "--endpoint", "cpu"], proj_v4, env)
         run_qpk(qpk, ["verify", "--endpoint", "cpu"], proj_v4, env)
         print("PASS 10: Lockfile v4 -> v5 refusal, read-only allow, and rewrite migration notice")
@@ -794,10 +797,17 @@ def main() -> int:
         run_qpk(qpk, ["install", "--frozen", "--endpoint", "cpu"], p_n1, env)
         run_qpk(qpk, ["verify", "--endpoint", "cpu"], p_n1, env)
         assert (p_n1 / ".quickpack/.qpk-receipt").exists()
+        # `update pa` keeps the build of the unchanged `pa` (#1801). A changed `pa` is not built, and
+        # its receipt entry goes.
         run_qpk(qpk, ["update", "pa", "--endpoint", "cpu"], p_n1, env)
+        run_qpk(qpk, ["verify", "--endpoint", "cpu"], p_n1, env)
+        (pa_dir / "src.txt").write_text("pa-v2\n")
+        r_upd = run_qpk(qpk, ["update", "pa", "--endpoint", "cpu"], p_n1, env)
+        assert "pa is not built; run `qpk install`" in r_upd.stdout + r_upd.stderr, r_upd.stderr
         assert not (p_n1 / ".quickpack/.qpk-receipt").exists()
         v2 = run_qpk(qpk, ["verify", "--endpoint", "cpu"], p_n1, env, check=False)
-        assert v2.returncode != 0, f"expected verify to fail after --no-build update:\n{v2.stdout}\n{v2.stderr}"
+        assert v2.returncode != 0, f"expected verify to fail for a package that is not built:\n{v2.stdout}\n{v2.stderr}"
+        run_qpk(qpk, ["approve", "pa", "--endpoint", "cpu"], p_n1, env)
         run_qpk(qpk, ["install", "--frozen", "--endpoint", "cpu"], p_n1, env)
         run_qpk(qpk, ["verify", "--endpoint", "cpu"], p_n1, env)
         assert (p_n1 / ".quickpack/.qpk-receipt").exists()

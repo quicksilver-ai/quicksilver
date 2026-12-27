@@ -1919,15 +1919,20 @@ if (cd "$bs_dir" && HOME="$bs_home" QUICKPACK_HOME="$bs_qh" "$qpk" approve proj-
             bs_ok=0; note_fail "build-state-update" "unfiltered update drifted lockfile or broke warm/cold --frozen"
         fi
     fi
-    # 34d. `rollback`: built -> `--no-build` -> `rollback` restores built slot; second `rollback` to unbuilt slot refuses.
+    # 34d. `rollback`: built -> `--no-build` -> `rollback` restores the built generation. A rollback to one that
+    #      is not built works too, says so, and the next `install` builds it (#1801).
     if [ "$bs_ok" -eq 1 ]; then
-        rb_unbuilt_rc=0
         if (cd "$bs_dir" && HOME="$bs_home" QUICKPACK_HOME="$bs_qh" "$qpk" install --no-build >"$work/out.log" 2>&1) \
             && (cd "$bs_dir" && HOME="$bs_home" QUICKPACK_HOME="$bs_qh" "$qpk" rollback >"$work/out.log" 2>&1) \
             && [ -f "$bs_dir/.quickpack/libs/proj-built-lib/built/artifact.txt" ]; then
-            (cd "$bs_dir" && HOME="$bs_home" QUICKPACK_HOME="$bs_qh" "$qpk" rollback >"$work/bs-rb2.log" 2>&1) || rb_unbuilt_rc=$?
-            if [ "$rb_unbuilt_rc" -eq 0 ]; then
-                bs_ok=0; note_fail "build-state-rollback-unbuilt" "rollback into unbuilt slot with built: true unexpectedly succeeded"
+            if ! ( (cd "$bs_dir" && HOME="$bs_home" QUICKPACK_HOME="$bs_qh" "$qpk" install --no-build >"$work/out.log" 2>&1) \
+                && (cd "$bs_dir" && HOME="$bs_home" QUICKPACK_HOME="$bs_qh" "$qpk" install >"$work/out.log" 2>&1) \
+                && (cd "$bs_dir" && HOME="$bs_home" QUICKPACK_HOME="$bs_qh" "$qpk" rollback >"$work/bs-rb2.log" 2>&1) \
+                && grep -Fq 'proj-built-lib is not built; run `qpk install`' "$work/bs-rb2.log" \
+                && [ ! -e "$bs_dir/.quickpack/libs/proj-built-lib/built/artifact.txt" ] \
+                && (cd "$bs_dir" && HOME="$bs_home" QUICKPACK_HOME="$bs_qh" "$qpk" install >"$work/out.log" 2>&1) \
+                && [ -f "$bs_dir/.quickpack/libs/proj-built-lib/built/artifact.txt" ] ); then
+                bs_ok=0; note_fail "build-state-rollback-unbuilt" "rollback to a generation that is not built failed or did not say so"
             fi
         else
             bs_ok=0; note_fail "build-state-rollback" "rollback from --no-build to built generation failed"
