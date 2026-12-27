@@ -118,11 +118,23 @@ const Alt = struct {
     }
 };
 
+const WINDOW_RAW_ENC_VT: RawEncVt = .{
+    .encSetKernel = encSetKernel,
+    .encSetBuffer = encSetBuffer,
+    .encSetBuffers = null, // batched paths take the per-command calls instead
+    .encReplayBatch = null,
+    .encSetBytes = encSetBytes,
+    .encSetSharedMem = encSetSharedMem,
+    .encBarrier = encBarrier,
+    .encLaunchBlocks = encLaunchBlocks,
+    .encLaunchThreads = encLaunchThreads,
+    .encEnd = encEnd,
+};
+
 pub const Window = struct {
     real: *const VTable,
-    real_enc: *const RawEncVt,
+    _real_enc: *const root.backend.OpaqueEncoderVTable,
     table: VTable,
-    enc_table: RawEncVt,
     engine: *wave.WaveEngine,
     /// Operations held back. 0 is off, and the encoder keeps the backend's table. A stream that encodes eagerly sets it.
     cap: usize = 0,
@@ -155,28 +167,20 @@ pub const Window = struct {
     n_fused: u64 = 0,
     n_alt_dropped: u64 = 0,
 
+    inline fn realEnc(self: *const Window) *const RawEncVt {
+        return RawEncVt.unwrap(self._real_enc);
+    }
+
     pub fn init(self: *Window, real: *const VTable, engine: *wave.WaveEngine, cap: usize) void {
-        const real_enc = RawEncVt.unwrap(real._raw_enc_vt);
         self.* = .{
             .real = real,
-            .real_enc = real_enc,
+            ._real_enc = real._raw_enc_vt,
             .table = real.*,
-            .enc_table = real_enc.*,
             .engine = engine,
             .cap = @min(cap, MAX_CAP),
         };
         for (&self.order, 0..) |*o, i| o.* = @intCast(i);
-        self.enc_table.encSetKernel = encSetKernel;
-        self.enc_table.encSetBuffer = encSetBuffer;
-        self.enc_table.encSetBuffers = null; // batched paths take the per-command calls instead
-        self.enc_table.encReplayBatch = null;
-        self.enc_table.encSetBytes = encSetBytes;
-        self.enc_table.encSetSharedMem = encSetSharedMem;
-        self.enc_table.encBarrier = encBarrier;
-        self.enc_table.encLaunchBlocks = encLaunchBlocks;
-        self.enc_table.encLaunchThreads = encLaunchThreads;
-        self.enc_table.encEnd = encEnd;
-        self.table._raw_enc_vt = self.enc_table.erase();
+        self.table._raw_enc_vt = WINDOW_RAW_ENC_VT.erase();
     }
 
     pub fn deinit(self: *Window) void {
@@ -243,7 +247,7 @@ pub const Window = struct {
     fn clearSharedMem(self: *Window) void {
         while (self.shared_mask != 0) {
             const slot: u5 = @intCast(@ctz(self.shared_mask));
-            self.real_enc.encSetSharedMem(self.raw.?, 0, slot);
+            self.realEnc().encSetSharedMem(self.raw.?, 0, slot);
             self.shared_mask &= self.shared_mask - 1;
         }
     }
@@ -295,7 +299,7 @@ pub const Window = struct {
 
     /// A barrier that no declared access asked for.
     fn fence(self: *Window) void {
-        self.real_enc.encBarrier(self.raw.?);
+        self.realEnc().encBarrier(self.raw.?);
         self.engine.barrier_count += 1;
         self.engine.reset();
         self.n_barriers += 1;
@@ -486,7 +490,7 @@ pub const Window = struct {
     fn emit(self: *Window, op: *const Op) void {
         const raw = self.raw.?;
         if (self.engine.prepareOp(op.refSlice())) {
-            self.real_enc.encBarrier(raw);
+            self.realEnc().encBarrier(raw);
             self.n_barriers += 1;
         }
         self.clearSharedMem();
@@ -501,17 +505,17 @@ pub const Window = struct {
     fn send(self: *Window, op: *const Op) void {
         const raw = self.raw.?;
         for (op.cmds[0..op.n_cmds]) |c| switch (c) {
-            .kernel => |k| self.real_enc.encSetKernel(raw, k),
-            .buffer => |b| self.real_enc.encSetBuffer(raw, b.buf, b.offset, b.slot),
-            .bytes => |b| self.real_enc.encSetBytes(raw, op.bytes[b.start..].ptr, b.len, b.slot),
+            .kernel => |k| self.realEnc().encSetKernel(raw, k),
+            .buffer => |b| self.realEnc().encSetBuffer(raw, b.buf, b.offset, b.slot),
+            .bytes => |b| self.realEnc().encSetBytes(raw, op.bytes[b.start..].ptr, b.len, b.slot),
             .shared => |s| {
-                self.real_enc.encSetSharedMem(raw, s.len, s.slot);
+                self.realEnc().encSetSharedMem(raw, s.len, s.slot);
                 const bit = @as(u32, 1) << @intCast(s.slot);
                 if (s.len > 0) self.shared_mask |= bit else self.shared_mask &= ~bit;
             },
-            .barrier => self.real_enc.encBarrier(raw),
-            .blocks => |d| self.real_enc.encLaunchBlocks(raw, d.grid, d.block),
-            .threads => |d| self.real_enc.encLaunchThreads(raw, d.grid, d.block),
+            .barrier => self.realEnc().encBarrier(raw),
+            .blocks => |d| self.realEnc().encLaunchBlocks(raw, d.grid, d.block),
+            .threads => |d| self.realEnc().encLaunchThreads(raw, d.grid, d.block),
         };
     }
 
@@ -550,12 +554,12 @@ fn windowOf(enc: *anyopaque) *Window {
 
 fn encSetKernel(enc: *anyopaque, kernel: *anyopaque) void {
     const w = windowOf(enc);
-    if (!w.record(.{ .kernel = kernel })) w.real_enc.encSetKernel(enc, kernel);
+    if (!w.record(.{ .kernel = kernel })) w.realEnc().encSetKernel(enc, kernel);
 }
 
 fn encSetBuffer(enc: *anyopaque, buf: *anyopaque, offset: usize, slot: u32) void {
     const w = windowOf(enc);
-    if (!w.record(.{ .buffer = .{ .buf = buf, .offset = offset, .slot = slot } })) w.real_enc.encSetBuffer(enc, buf, offset, slot);
+    if (!w.record(.{ .buffer = .{ .buf = buf, .offset = offset, .slot = slot } })) w.realEnc().encSetBuffer(enc, buf, offset, slot);
 }
 
 fn encSetBytes(enc: *anyopaque, ptr: *const anyopaque, len: usize, slot: u32) void {
@@ -575,30 +579,30 @@ fn encSetBytes(enc: *anyopaque, ptr: *const anyopaque, len: usize, slot: u32) vo
             return;
         }
     }
-    w.real_enc.encSetBytes(enc, ptr, len, slot);
+    w.realEnc().encSetBytes(enc, ptr, len, slot);
 }
 
 fn encSetSharedMem(enc: *anyopaque, len: usize, slot: u32) void {
     const w = windowOf(enc);
     if (w.record(.{ .shared = .{ .len = len, .slot = slot } })) return;
-    w.real_enc.encSetSharedMem(enc, len, slot);
+    w.realEnc().encSetSharedMem(enc, len, slot);
     const bit = @as(u32, 1) << @intCast(slot);
     if (len > 0) w.shared_mask |= bit else w.shared_mask &= ~bit;
 }
 
 fn encBarrier(enc: *anyopaque) void {
     const w = windowOf(enc);
-    if (!w.record(.barrier)) w.real_enc.encBarrier(enc);
+    if (!w.record(.barrier)) w.realEnc().encBarrier(enc);
 }
 
 fn encLaunchBlocks(enc: *anyopaque, grid: [3]u32, block: [3]u32) void {
     const w = windowOf(enc);
-    if (!w.record(.{ .blocks = .{ .grid = grid, .block = block } })) w.real_enc.encLaunchBlocks(enc, grid, block);
+    if (!w.record(.{ .blocks = .{ .grid = grid, .block = block } })) w.realEnc().encLaunchBlocks(enc, grid, block);
 }
 
 fn encLaunchThreads(enc: *anyopaque, grid: [3]u32, block: [3]u32) void {
     const w = windowOf(enc);
-    if (!w.record(.{ .threads = .{ .grid = grid, .block = block } })) w.real_enc.encLaunchThreads(enc, grid, block);
+    if (!w.record(.{ .threads = .{ .grid = grid, .block = block } })) w.realEnc().encLaunchThreads(enc, grid, block);
 }
 
 fn encEnd(enc: *anyopaque) void {
@@ -606,5 +610,5 @@ fn encEnd(enc: *anyopaque) void {
     w.flush();
     w.raw = null;
     g_open = null;
-    w.real_enc.encEnd(enc);
+    w.realEnc().encEnd(enc);
 }

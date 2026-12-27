@@ -10,6 +10,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const qs = @import("quicksilver");
 const quickmlx = @import("quickmlx");
+const plugin_export = @import("backend_plugin_export");
 
 test "ENV-O L1+L7: lastError then Context.init then discoverBackendsChecked loads plugin with zero failures" {
     // 1. Pre-object `lastError()` runs first in a fresh process with a real plugin on
@@ -100,7 +101,7 @@ test "ENV-O L6: Device.initDefault twice succeeds with zero backend config flags
         fn devRel(_: ?*anyopaque) callconv(.c) void {}
     };
     const base_vt = if (comptime builtin.os.tag == .macos) &qs.backend.metal.vtable else &qs.backend.cuda.vtable;
-    var c_vt = reg.exportZigVTable(base_vt, "0.1.0");
+    var c_vt = plugin_export.exportZigVTable(base_vt, "0.1.0");
     c_vt.device_init_default = MockC.devInit;
     c_vt.device_release = MockC.devRel;
     reg.registerCBridgeForTest(default_kind, &c_vt);

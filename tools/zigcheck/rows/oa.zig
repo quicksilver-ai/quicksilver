@@ -327,6 +327,7 @@ pub const rows = [_]Row{
             .{ .path = "src/backend/hip.zig" },
             .{ .path = "src/backend/rdna4_hsa.zig" },
             .{ .path = "src/backend/registry.zig" },
+            .{ .path = "src/backend/plugin_export.zig" },
         },
         .allow = &.{
             .{
@@ -784,6 +785,7 @@ test "OA-V1, OA-V1-W, OA-V1-Z2: validate* camel_prefix semantics, witness refusa
             "src/backend/rdna4_hsa.zig",
             "packages/quickmlx/src/order_window.zig",
             "src/backend/registry.zig",
+            "src/backend/plugin_export.zig",
         };
         const bad_z2_cases = [_]struct { src: []const u8, col: u32 }{
             .{ .src = "pub fn bad(vt: anytype, r: anytype, p: anytype) void { vt.encSetKernel(r, p); }\n", .col = 59 },

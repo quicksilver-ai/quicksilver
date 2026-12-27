@@ -3,6 +3,7 @@
 const std = @import("std");
 const qs = @import("quicksilver");
 const raw_enc = @import("raw_encoder_vtable");
+const plugin_export = @import("backend_plugin_export");
 const RawEncVt = raw_enc.Table(qs.Error, qs.backend.ReplayCmd, qs.backend.ReplayBind, qs.backend.ReplayPatchTensor);
 
 test "types: Tensor contiguous shape, strides, reshape, and sliceDim0" {
@@ -651,10 +652,10 @@ test "ext.Registry: op arity caps (31 inputs, 16 outputs) enforced at registerOp
 
 test "backend.registry: QsBackendVTable C ABI exporter and dynamic registration" {
     const reg = qs.BackendRegistry;
-    const metal_c = reg.exportZigVTable(&qs.backend.metal.vtable, "0.1.0");
-    const cuda_c = reg.exportZigVTable(&qs.backend.cuda.vtable, "0.1.0");
-    const rdna4_c = reg.exportZigVTable(&qs.backend.rdna4_hsa.vtable, "0.1.0");
-    const hip_c = reg.exportZigVTable(&qs.backend.hip.vtable, "0.1.0");
+    const metal_c = plugin_export.exportZigVTable(&qs.backend.metal.vtable, "0.1.0");
+    const cuda_c = plugin_export.exportZigVTable(&qs.backend.cuda.vtable, "0.1.0");
+    const rdna4_c = plugin_export.exportZigVTable(&qs.backend.rdna4_hsa.vtable, "0.1.0");
+    const hip_c = plugin_export.exportZigVTable(&qs.backend.hip.vtable, "0.1.0");
 
     try std.testing.expectEqual(@as(u32, @sizeOf(reg.QsBackendVTable)), metal_c.struct_size);
     try std.testing.expectEqual(@as(u8, @backingInt(qs.BackendKind.metal)), metal_c.kind);
@@ -802,7 +803,7 @@ test "VL-E1 R11: C ABI trampoline rejects unknown math mode and memory domain" {
             .lastError = lastError,
         };
     };
-    const mock_c = reg.exportZigVTable(&Mock.vtable, "0.1.0");
+    const mock_c = plugin_export.exportZigVTable(&Mock.vtable, "0.1.0");
     const dev: *anyopaque = @ptrFromInt(0x100);
     var ck: reg.QsBackendCompiledKernel = .{};
     // Unknown math mode value (99) must be rejected, not silently decoded as `.fast`.
@@ -949,7 +950,7 @@ test "VL-E1 R13: dynamic backend deviceInit preserves unknown warp_size 0" {
             .lastError = lastError,
         };
     };
-    const make_c = reg.exportZigVTable(&Mock.vtable, "0.1.0");
+    const make_c = plugin_export.exportZigVTable(&Mock.vtable, "0.1.0");
     reg.registerCBridgeForTest(.hip, &make_c);
     defer reg.registerCBridgeForTest(.hip, null);
     var info: qs.DeviceInfo = .{};
@@ -1039,7 +1040,7 @@ test "backend ABI v4 (#1082): written_slots and has_written_slots roundtrip thro
         };
     };
 
-    const exported = reg.exportZigVTable(&Harness.base_vt, "4.0.0");
+    const exported = plugin_export.exportZigVTable(&Harness.base_vt, "4.0.0");
     reg.registerCBridgeForTest(.hip, &exported);
     const dyn_vt = try hal.getVTable(.hip);
     var fc: hal.FnConstants = .{};
@@ -1157,7 +1158,7 @@ test "backend.registry (#427): successful load supersedes earlier per-kind failu
     try std.testing.expectEqual(@as(usize, 2), reg.discoveryFailureCount());
 
     // Step 2: load a valid .metal backend -> supersedes only .metal's failure record.
-    const c_vt = reg.exportZigVTable(&qs.backend.metal.vtable, "0.1.0");
+    const c_vt = plugin_export.exportZigVTable(&qs.backend.metal.vtable, "0.1.0");
     reg.registerCBridgeForTest(.metal, &c_vt);
 
     try std.testing.expect(!reg.hasLoadFailure(.metal));
@@ -1358,7 +1359,7 @@ test "PG-V1 T1/T3/T4 (#531): recording C vtable forwards all 8 new slots, config
     };
     Rec.reset();
 
-    var rec_c = reg.exportZigVTable(&hal.metal.vtable, "0.2.0");
+    var rec_c = plugin_export.exportZigVTable(&hal.metal.vtable, "0.2.0");
     rec_c.device_init_default = Rec.devInit;
     rec_c.device_release = Rec.devRel;
     rec_c.device_arch_name = Rec.archName;
@@ -1400,7 +1401,7 @@ test "PG-V1 T1/T3/T4 (#531): recording C vtable forwards all 8 new slots, config
 
     // Exported C wrappers guard NULL buffer/replay pointers and cap == 0 cleanly.
     if (comptime @import("builtin").os.tag == .macos) {
-        const exp_metal = reg.exportZigVTable(&hal.metal.vtable, "0.2.0");
+        const exp_metal = plugin_export.exportZigVTable(&hal.metal.vtable, "0.2.0");
         const dummy_h: *anyopaque = @ptrFromInt(0x1010);
         var small_buf: [4]u8 = undefined;
         try std.testing.expectEqual(@as(c_int, -1), exp_metal.device_arch_name.?(dummy_h, null, 16));
@@ -1504,7 +1505,7 @@ test "PG-V1 T1/T3/T4 (#531): recording C vtable forwards all 8 new slots, config
 
     // 3. Round-trip through `exportZigVTable` preserves null vs non-null optional slots and
     //    rejects NULL `QsBackendConfig*` with `QS_BACKEND_INIT_ERR_CONFIG`.
-    const cuda_c = reg.exportZigVTable(&hal.cuda.vtable, "0.1.0");
+    const cuda_c = plugin_export.exportZigVTable(&hal.cuda.vtable, "0.1.0");
     try std.testing.expectEqual(qs.BackendKind.cuda, try reg.validatePluginVTable(&cuda_c, .cuda, null));
     try std.testing.expectEqual(@as(?*const anyopaque, null), @as(?*const anyopaque, @ptrCast(cuda_c.residency_add)));
     try std.testing.expectEqual(@as(?*const anyopaque, null), @as(?*const anyopaque, @ptrCast(cuda_c.cmd_begin_compute_concurrent)));
@@ -2055,7 +2056,7 @@ test "PG-V2a (#531): validatePluginVTable refuses every mandatory SLOT_MAP slot 
     };
 
     // 1. Metal: every slot in SLOT_MAP is mandatory; nulling any one must fail naming that slot.
-    const full_metal = reg.exportZigVTable(&Full.metal_vt, "0.2.0");
+    const full_metal = plugin_export.exportZigVTable(&Full.metal_vt, "0.2.0");
     try std.testing.expectEqual(qs.BackendKind.metal, try reg.validatePluginVTable(&full_metal, .metal, null));
     inline for (reg.SLOT_MAP) |row| {
         var bad = full_metal;
@@ -2068,7 +2069,7 @@ test "PG-V2a (#531): validatePluginVTable refuses every mandatory SLOT_MAP slot 
 
     // 2. Non-Metal (CUDA): every non-optional hal.VTable slot is mandatory (must fail naming
     //    that slot), while every optional slot may be NULL without failing validation.
-    const full_cuda = reg.exportZigVTable(&hal.cuda.vtable, "0.2.0");
+    const full_cuda = plugin_export.exportZigVTable(&hal.cuda.vtable, "0.2.0");
     try std.testing.expectEqual(qs.BackendKind.cuda, try reg.validatePluginVTable(&full_cuda, .cuda, null));
     inline for (reg.SLOT_MAP) |row| {
         var mod = full_cuda;
@@ -5760,7 +5761,7 @@ test "FnConstants: Device and C exporter route validated *const FnConstants thro
     // Without the slot a non-empty set is refused and never compiled unspecialized.
     try std.testing.expectError(qs.Error.UnsupportedOperation, dev.compileKernelFc(.msl, "s", "k", .precise, &fc));
     try std.testing.expectEqual(@as(u32, 0), Rec.plain);
-    try std.testing.expect(reg.exportZigVTable(&Rec.without_fc, "0.1.0").kernel_compile_fc == null);
+    try std.testing.expect(plugin_export.exportZigVTable(&Rec.without_fc, "0.1.0").kernel_compile_fc == null);
     _ = try dev.compileKernelFc(.msl, "s", "k", .precise, &.none);
     try std.testing.expectEqual(@as(u32, 1), Rec.plain);
 
@@ -5770,7 +5771,7 @@ test "FnConstants: Device and C exporter route validated *const FnConstants thro
     try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(fc.slice()), std.mem.sliceAsBytes(Rec.seen.slice()));
 
     // The C exporter validates raw entries through FnConstants.put and hands the HAL a sorted *const FnConstants.
-    const c_vt = reg.exportZigVTable(&Rec.with_fc_vt, "0.1.0");
+    const c_vt = plugin_export.exportZigVTable(&Rec.with_fc_vt, "0.1.0");
     const compile_fc = c_vt.kernel_compile_fc.?;
     const lang: u8 = @backingInt(qs.KernelLanguage.msl);
     const mm: i32 = @backingInt(qs.MathMode.precise);

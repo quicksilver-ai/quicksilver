@@ -1126,7 +1126,8 @@ test "nax_bf16 dispatch: C-plugin compile with unreported static TG memory fails
 
     Mock.compile_calls = 0;
     Mock.reported_static_tg = 20480;
-    const c_vt = reg.exportZigVTable(&Mock.vtable, "0.1.0");
+    const plugin_export = @import("backend_plugin_export");
+    const c_vt = plugin_export.exportZigVTable(&Mock.vtable, "0.1.0");
     reg.registerCBridgeForTest(.metal, &c_vt);
     defer reg.registerCBridgeForTest(.metal, null);
 

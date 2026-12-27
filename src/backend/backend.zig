@@ -564,6 +564,61 @@ pub const VTable = struct {
     }
 };
 
+/// Test-only mock compute-encoder hook overrides for `setTestEncoderHooksForTest` (`#1747` PR 2, B2).
+/// Fields left `null` fall back to `stubVTable(.metal)` no-op hooks (optional `encSetBuffers`
+/// and `encReplayBatch` remain `null` unless provided). This type is write-only via
+/// `setTestEncoderHooksForTest` and is never returned by any public API.
+pub const TestEncoderHooks = struct {
+    encSetKernel: ?*const fn (enc: *anyopaque, kernel: *anyopaque) void = null,
+    encSetBuffer: ?*const fn (enc: *anyopaque, buf: *anyopaque, offset: usize, slot: u32) void = null,
+    encSetBuffers: ?*const fn (enc: *anyopaque, bufs: [*]const *anyopaque, offsets: [*]const usize, start_slot: u32, count: u32) Error!void = null,
+    encReplayBatch: ?*const fn (
+        enc: *anyopaque,
+        cmds: [*]const ReplayCmd,
+        n_cmds: u32,
+        binds: [*]const ReplayBind,
+        n_binds: u32,
+        bytes_pool: ?[*]const u8,
+        bytes_pool_len: usize,
+        patches: ?[*]const ReplayPatchTensor,
+        n_patches: u32,
+        barrier_mode: u8,
+    ) Error!void = null,
+    encSetBytes: ?*const fn (enc: *anyopaque, ptr: *const anyopaque, len: usize, slot: u32) void = null,
+    encSetSharedMem: ?*const fn (enc: *anyopaque, len: usize, slot: u32) void = null,
+    encBarrier: ?*const fn (enc: *anyopaque) void = null,
+    encLaunchBlocks: ?*const fn (enc: *anyopaque, grid: [3]u32, block: [3]u32) void = null,
+    encLaunchThreads: ?*const fn (enc: *anyopaque, grid: [3]u32, block: [3]u32) void = null,
+    encEnd: ?*const fn (enc: *anyopaque) void = null,
+};
+
+/// Test-only helper: install custom mock compute-encoder hooks onto a `VTable` (`#1747` PR 2, B2).
+/// Refused at compile time outside `builtin.is_test`, so served/production builds cannot construct
+/// or replace raw compute-encoder dispatch tables.
+pub fn setTestEncoderHooksForTest(vt: *VTable, comptime hooks: TestEncoderHooks) void {
+    comptime {
+        if (!builtin.is_test) {
+            @compileError("setTestEncoderHooksForTest is only available in test builds (`builtin.is_test`)");
+        }
+    }
+    const base = comptime RawEncoderVTable.unwrap(stubVTable(.metal)._raw_enc_vt).*;
+    const Storage = struct {
+        const table: RawEncoderVTable = .{
+            .encSetKernel = hooks.encSetKernel orelse base.encSetKernel,
+            .encSetBuffer = hooks.encSetBuffer orelse base.encSetBuffer,
+            .encSetBuffers = hooks.encSetBuffers,
+            .encReplayBatch = hooks.encReplayBatch,
+            .encSetBytes = hooks.encSetBytes orelse base.encSetBytes,
+            .encSetSharedMem = hooks.encSetSharedMem orelse base.encSetSharedMem,
+            .encBarrier = hooks.encBarrier orelse base.encBarrier,
+            .encLaunchBlocks = hooks.encLaunchBlocks orelse base.encLaunchBlocks,
+            .encLaunchThreads = hooks.encLaunchThreads orelse base.encLaunchThreads,
+            .encEnd = hooks.encEnd orelse base.encEnd,
+        };
+    };
+    vt._raw_enc_vt = Storage.table.erase();
+}
+
 pub const registry = @import("registry.zig");
 pub const metal = @import("metal.zig");
 pub const cuda = @import("cuda.zig");

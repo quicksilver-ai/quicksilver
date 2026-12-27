@@ -33687,8 +33687,13 @@ pub fn getFastMetalKernelDeclaredWriteInputs(kernel_ctx: ?*anyopaque) ext.Error!
 }
 
 /// Test-only helper: mark a `KernelBox` as applied to exercise post-apply declaration refusal
-/// without requiring a Metal GPU device.
+/// without requiring a Metal GPU device. Refused outside `builtin.is_test`.
 pub fn markFastMetalKernelAppliedForTest(kernel_ctx: ?*anyopaque) ext.Error!void {
+    comptime {
+        if (!builtin.is_test) {
+            @compileError("markFastMetalKernelAppliedForTest is only available in test builds (`builtin.is_test`)");
+        }
+    }
     const raw = kernel_ctx orelse return ext.Error.InvalidShape;
     const kb: *KernelBox = @ptrCast(@alignCast(raw));
     _ = std.c.pthread_mutex_lock(&kb.pso_mu);

@@ -349,8 +349,12 @@ pub const CmdSummary = struct {
 };
 
 /// Private sealed backing state for `ReplayGraph` (`#1747` PR 2).
-/// Stored behind an opaque pointer (`ReplayGraph._state`) so external callers cannot read back
-/// `DispatchTicket`s from recorded commands or mutate any recorded/baked command or binding field.
+/// Stored behind an opaque pointer (`ReplayGraph._state`) so callers using the public API
+/// cannot read back `DispatchTicket`s from recorded commands or mutate any recorded/baked
+/// command or binding field. Every writer of `cmds`, `bindings`, or `bytes_pool` clears
+/// `baked_valid` so `baked_cmds`/`baked_binds` are produced exclusively by `bakeReplayBatch`.
+/// Threat model (aligned with `DispatchTicket`): stops mistakes and field edits across the public
+/// API; does not defend against deliberate same-process memory casts of `_state`.
 const SealedState = struct {
     cmds: std.ArrayListUnmanaged(DispatchCmd) = .empty,
     bindings: std.ArrayListUnmanaged(SlotBinding) = .empty,
@@ -437,18 +441,6 @@ fn deriveBakedCmd(cmd: DispatchCmd, total_bindings: usize) ?hal.ReplayCmd {
         .tgmem_len = cmd.tgmem_len,
         .tgmem_idx = cmd.tgmem_idx,
     };
-}
-
-fn bakedCmdMatches(a: hal.ReplayCmd, b: hal.ReplayCmd) bool {
-    return a.pso == b.pso and
-        a.binding_start == b.binding_start and
-        a.binding_count == b.binding_count and
-        a.barrier_before == b.barrier_before and
-        a.use_threadgroups == b.use_threadgroups and
-        a.grid[0] == b.grid[0] and a.grid[1] == b.grid[1] and a.grid[2] == b.grid[2] and
-        a.tg[0] == b.tg[0] and a.tg[1] == b.tg[1] and a.tg[2] == b.tg[2] and
-        a.tgmem_len == b.tgmem_len and
-        a.tgmem_idx == b.tgmem_idx;
 }
 
 pub const KvCaptureMeta = struct {
@@ -666,16 +658,6 @@ pub const ReplayGraph = struct {
         return st.baked_cmds.items;
     }
 
-    pub fn bakedCmdsMutForTest(self: *ReplayGraph) []hal.ReplayCmd {
-        comptime {
-            if (!@import("builtin").is_test) {
-                @compileError("ReplayGraph.bakedCmdsMutForTest is test-only");
-            }
-        }
-        const st = self.stateMut() orelse return &.{};
-        return st.baked_cmds.items;
-    }
-
     pub fn bakedBindsForTest(self: *const ReplayGraph) []const hal.ReplayBind {
         comptime {
             if (!@import("builtin").is_test) {
@@ -699,6 +681,7 @@ pub const ReplayGraph = struct {
     /// Controlled inline-bytes pool append for `Encoder` capture recording.
     pub fn appendRecordedBytes(self: *ReplayGraph, bytes: []const u8) Error!u32 {
         const st = try self.ensureState();
+        st.baked_valid = false;
         const pool_off: u32 = @intCast(st.bytes_pool.items.len);
         st.bytes_pool.appendSlice(self.allocator, bytes) catch return Error.OutOfMemory;
         return pool_off;
@@ -907,6 +890,7 @@ pub const ReplayGraph = struct {
             if (self.binding_count == std.math.maxInt(u8)) return Error.BufferSlotOverflow;
             if (data.len == 0 or data.len > types.MAX_INLINE_BYTES) return Error.InvalidShape;
             const st = try self.graph.ensureState();
+            st.baked_valid = false;
             const pool_off: u32 = @intCast(st.bytes_pool.items.len);
             const sb = try SlotBinding.fromInlineBytes(slot, pool_off, data.len);
             st.bytes_pool.appendSlice(self.graph.allocator, data) catch return Error.OutOfMemory;
@@ -927,6 +911,7 @@ pub const ReplayGraph = struct {
             if (t.patchId() != null or t.mtlBuf() != null) {
                 const sb = try SlotBinding.fromTensor(slot, is_write, t);
                 const st = try self.graph.ensureState();
+                st.baked_valid = false;
                 st.bindings.append(self.graph.allocator, sb) catch return Error.OutOfMemory;
                 self.binding_count += 1;
                 return;
@@ -943,6 +928,7 @@ pub const ReplayGraph = struct {
             if (slot >= types.MAX_METAL_BUFFERS) return Error.BufferSlotOverflow;
             if (self.binding_count == std.math.maxInt(u8)) return Error.BufferSlotOverflow;
             const st = try self.graph.ensureState();
+            st.baked_valid = false;
             st.bindings.append(self.graph.allocator, .{
                 .slot = slot,
                 .kind = .patch_tensor,
@@ -1203,15 +1189,8 @@ pub const ReplayGraph = struct {
         try enc.checkLive();
         try self.checkLive(patch_tensors, barrier_mode, enc.vt.kind);
         const st = self.stateConst() orelse return;
-        const verify_baked = st.baked_valid and st.baked_cmds.items.len == st.cmds.items.len;
-        for (st.cmds.items, 0..) |cmd, ci| {
+        for (st.cmds.items) |cmd| {
             op_contract.checkBind(cmd.ticket, cmd.pso.kernel_id) catch return Error.UnvalidatedDispatch;
-            if (verify_baked) {
-                const expected = deriveBakedCmd(cmd, st.bindings.items.len) orelse return Error.UnvalidatedDispatch;
-                if (!bakedCmdMatches(st.baked_cmds.items[ci], expected)) {
-                    return Error.UnvalidatedDispatch;
-                }
-            }
         }
         if (enc.raw != null) {
             for (patch_tensors) |pt| {

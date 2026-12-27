@@ -1,15 +1,24 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Quicksilver-only internal exemption for raw compute-encoder vtable dispatch (`#1747` PR 2).
 //!
-//! This module is NEVER exported via `b.addModule` or `src/root.zig` (`quicksilver`), so external
-//! packages importing `quicksilver` cannot construct, unwrap, or invoke raw compute-encoder
+//! This module is NEVER exported via `b.addModule` or `src/root.zig` (`quicksilver`), so callers
+//! using the public API cannot inadvertently construct, unwrap, or invoke raw compute-encoder
 //! backend hooks (`encSetKernel`, `encSetBuffer`, `encSetBuffers`, `encReplayBatch`,
 //! `encSetBytes`, `encSetSharedMem`, `encBarrier`, `encLaunchBlocks`, `encLaunchThreads`,
 //! `encEnd`). Within Quicksilver itself, `zigcheck` rule `OA-V1-Z2` confines access strictly
-//! to the declared encoder, replay, backend, and order-window owners.
+//! to the declared encoder, replay, backend, plugin-export, and order-window owners.
+//!
+//! Threat model (aligned with `DispatchTicket`): this boundary stops mistakes, accidental raw
+//! dispatch, and edited/copied public vtable fields across packages. It does not defend against
+//! deliberate same-process memory casts (`@ptrCast` of `_raw_enc_vt`), `dlsym` of a loaded backend
+//! plugin's `qs_backend_plugin_init_v3` C symbol, or test-only helpers compiled under
+//! `builtin.is_test`. Stock MLX custom kernels (`mlx_fast_metal_kernel_apply` and its CUDA
+//! equivalent, guarded by `validateCustomWriteInputs`) remain the one sanctioned runtime
+//! exemption that launches caller-supplied kernel source.
 
 /// Opaque type-erased pointer target carried by `hal.VTable._raw_enc_vt`.
-/// External callers cannot dereference or unwrap this handle because `Table` is not exported.
+/// Public callers cannot dereference or unwrap this handle without a deliberate unsafe cast
+/// because `Table` is not exported.
 pub const OpaqueEncoderVTable = opaque {};
 
 pub fn Table(

@@ -19,6 +19,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const qs = @import("quicksilver");
 const raw_enc = @import("raw_encoder_vtable");
+const plugin_export = @import("backend_plugin_export");
 const RawEncVt = raw_enc.Table(qs.Error, qs.backend.ReplayCmd, qs.backend.ReplayBind, qs.backend.ReplayPatchTensor);
 const quickweights = @import("quickweights");
 const ext = qs.ext;
@@ -1687,7 +1688,7 @@ test "PG-V1 T2 (#531): missing mandatory C slot refused with PluginAbiMismatch n
     // T2a: Metal-kind vtable missing `residency_add` (or any of the 8 Metal-required slots)
     // is refused by `validatePluginVTable` with `PluginAbiMismatch` naming the exact slot.
     if (comptime builtin.os.tag == .macos) {
-        var metal_c = reg.exportZigVTable(&qs.backend.metal.vtable, "0.2.0");
+        var metal_c = plugin_export.exportZigVTable(&qs.backend.metal.vtable, "0.2.0");
         try std.testing.expectEqual(qs.BackendKind.metal, try reg.validatePluginVTable(&metal_c, .metal, null));
 
         metal_c.residency_add = null;
@@ -1700,7 +1701,7 @@ test "PG-V1 T2 (#531): missing mandatory C slot refused with PluginAbiMismatch n
         try std.testing.expect(std.mem.indexOf(u8, diag, "metal") != null);
 
         // ABI-3 Metal plugin missing `kernel_compile_fc` is refused at load naming `kernel_compile_fc`.
-        var metal_no_fc = reg.exportZigVTable(&qs.backend.metal.vtable, "0.2.0");
+        var metal_no_fc = plugin_export.exportZigVTable(&qs.backend.metal.vtable, "0.2.0");
         metal_no_fc.kernel_compile_fc = null;
         diag_buf = @splat(0);
         try std.testing.expectError(qs.Error.PluginAbiMismatch, reg.validatePluginVTable(&metal_no_fc, .metal, &diag_buf));
@@ -2594,7 +2595,7 @@ test "#776 / B16: dynamic C bridge copy-out last_error, 1024B error buffer, and 
             return cap + 9999;
         }
     };
-    var c_vt_err = reg.exportZigVTable(&hal.cuda.vtable, "0.1.0");
+    var c_vt_err = plugin_export.exportZigVTable(&hal.cuda.vtable, "0.1.0");
     c_vt_err.last_error = &EmptyAndUntermErrBridge.lastErrEmpty;
     reg.registerCBridgeForTest(.cuda, &c_vt_err);
     defer reg.registerCBridgeForTest(.cuda, null);
@@ -2624,7 +2625,7 @@ test "#776 / B16: dynamic C bridge copy-out last_error, 1024B error buffer, and 
             break :blk v;
         };
     };
-    const exp_vt = reg.exportZigVTable(&LongErrStub.vt, "0.1.0");
+    const exp_vt = plugin_export.exportZigVTable(&LongErrStub.vt, "0.1.0");
     var err_buf: [1024]u8 = @splat(0xaa);
     const got_len = exp_vt.last_error.?(&err_buf, err_buf.len);
     try std.testing.expectEqual(@as(usize, 600), got_len);
@@ -3590,7 +3591,7 @@ test "#826 S1 (REPEAT): runtime backend resolution diagnoses exact resolved kind
             try std.testing.expectEqual(@as(u32, 1), hal.defaultProbeCallCountForTest());
         }
 
-        const c_vt = reg.exportZigVTable(&hal.cuda.vtable, "0.1.0");
+        const c_vt = plugin_export.exportZigVTable(&hal.cuda.vtable, "0.1.0");
         reg.registerCBridgeForTest(.cuda, &c_vt);
         defer reg.registerCBridgeForTest(.cuda, null);
         for (0..2) |_| {
@@ -3976,7 +3977,7 @@ test "NAX PR2 B3 (#858): production cfg.metal_language_version == 0 computes hos
     MockB3.releases = 0;
     MockB3.force_mismatch = false;
 
-    var c_vt = reg.exportZigVTable(&qs.backend.metal.vtable, "0.1.0");
+    var c_vt = plugin_export.exportZigVTable(&qs.backend.metal.vtable, "0.1.0");
     c_vt.device_init_default = MockB3.devInit;
     c_vt.device_release = MockB3.devRel;
     reg.registerCBridgeForTest(.metal, &c_vt);

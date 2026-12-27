@@ -4619,7 +4619,8 @@ test "#1369: captureStart / captureStop route through hal.VTable and QsBackendVT
         v.captureStop = Rec.capStop;
         break :blk v;
     };
-    const exported = reg.exportZigVTable(&vt_src, "0.1.0");
+    const plugin_export = @import("backend_plugin_export");
+    const exported = plugin_export.exportZigVTable(&vt_src, "0.1.0");
     try std.testing.expect(exported.capture_start != null);
     try std.testing.expect(exported.capture_stop != null);
 
