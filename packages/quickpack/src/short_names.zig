@@ -19,7 +19,17 @@ pub const Entry = struct {
     description: []const u8,
     /// Every path of this repository that a build of the package from source reads.
     closure_files: []const []const u8 = &.{},
+    /// Section of `scripts/qpk-paths.tsv` with that list. An install reads it from its own commit.
+    closure_section: ?[]const u8 = null,
 };
+
+comptime {
+    for (TABLE) |entry| {
+        if ((entry.closure_files.len > 0) != (entry.closure_section != null)) {
+            @compileError("short name '" ++ entry.short_name ++ "': set closure_files and closure_section together");
+        }
+    }
+}
 
 pub const TABLE = [_]Entry{
     .{
@@ -48,6 +58,7 @@ pub const TABLE = [_]Entry{
         .requires_zig = true,
         .description = "Hardware capability profile and matcher CLI (`quickdevice`)",
         .closure_files = &manifest.quickdevice_files,
+        .closure_section = "quickdevice_files",
     },
 };
 
@@ -68,16 +79,16 @@ pub fn expandSpecAlloc(allocator: Allocator, entry: Entry) Allocator.Error![]u8 
     );
 }
 
-/// The `closure_files` of the first-party package that `dep` takes from this repository.
-pub fn closureFilesFor(dep: *const manifest.DepSpec) []const []const u8 {
-    if (dep.source != .github) return &.{};
-    const repo = dep.repo orelse return &.{};
-    if (!std.ascii.eqlIgnoreCase(repo, manifest_schema.QUICKSILVER_GITHUB_SLUG)) return &.{};
-    const subdir = manifest.normalizeRelativeSubdir(dep.subdir orelse return &.{}) orelse return &.{};
+/// The first-party package with a closure that `dep` takes from this repository, or null.
+pub fn closureEntryFor(dep: *const manifest.DepSpec) ?*const Entry {
+    if (dep.source != .github) return null;
+    const repo = dep.repo orelse return null;
+    if (!std.ascii.eqlIgnoreCase(repo, manifest_schema.QUICKSILVER_GITHUB_SLUG)) return null;
+    const subdir = manifest.normalizeRelativeSubdir(dep.subdir orelse return null) orelse return null;
     for (&TABLE) |*entry| {
-        if (std.mem.eql(u8, entry.subdir, subdir)) return entry.closure_files;
+        if (entry.closure_section != null and std.mem.eql(u8, entry.subdir, subdir)) return entry;
     }
-    return &.{};
+    return null;
 }
 
 pub fn printUnknownShortName(name: []const u8) void {
