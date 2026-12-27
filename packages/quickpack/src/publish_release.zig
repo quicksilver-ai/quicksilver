@@ -1404,10 +1404,21 @@ fn compareArchiveTreeToCommitOdb(
         }
     }
     if (dir_rel.len > 0 and !saw_entry) {
-        std.debug.print(
-            "qpk publish: {s} contains empty directory '{s}', which does not exist at the tagged commit\n",
-            .{ archive_label, dir_rel },
-        );
+        // The commit has this directory, so it has files there. Name the first one, not the directory.
+        var committed: RequiredArchiveFiles = .{};
+        defer committed.deinit(a);
+        try committed.addOdbPath(a, odb_root_fd, dir_rel, dir_rel, &.{}, archive_label);
+        var first: ?[]const u8 = null;
+        var files = committed.paths.keyIterator();
+        while (files.next()) |k| {
+            if (first == null or std.mem.lessThan(u8, k.*, first.?)) first = k.*;
+        }
+        if (first) |file| {
+            std.debug.print("qpk publish: {s} is missing committed file '{s}'\n", .{ archive_label, file });
+        } else {
+            // A submodule is an empty directory in the extracted commit.
+            std.debug.print("qpk publish: {s} contains empty directory '{s}'\n", .{ archive_label, dir_rel });
+        }
         return error.InvalidAsset;
     }
 }
