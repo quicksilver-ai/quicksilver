@@ -6405,7 +6405,7 @@ test "error-path: Walker.evalNoLiteralLaunchSizeRules" {
     const rows = [_]root.Row{.{
         .id = "TG-1",
         .added_by = "mlx-tg-owner",
-        .scope = &.{"src/ops.zig"},
+        .scope = &.{"packages/groups/ops/src/ops.zig"},
         .owners = &.{},
         .allow = &.{},
         .include_tests = false,
@@ -6425,7 +6425,7 @@ test "error-path: Walker.evalNoLiteralLaunchSizeRules" {
             var walker: Walker = .{
                 .allocator = a,
                 .scratch = scratch_arena.allocator(),
-                .rel_path = "src/ops.zig",
+                .rel_path = "packages/groups/ops/src/ops.zig",
                 .tree = t,
                 .rows = rs,
                 .computed_allow = &.{},

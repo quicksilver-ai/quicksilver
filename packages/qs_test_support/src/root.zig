@@ -5,6 +5,7 @@ pub const test_operands = @import("test_operands.zig");
 pub const gpu_common = @import("gpu_common.zig");
 pub const counting_mock = @import("counting_mock.zig");
 pub const llm_ref = @import("llm_ref.zig");
+pub const rms_reference = @import("rms_reference.zig");
 
 test {
     _ = @import("llm_ref_tests.zig");

@@ -7191,6 +7191,124 @@ test "diag (#1821): hashBinaryFileSha256Hex hashes OS executablePathAlloc direct
     }
 }
 
+test "http (#1876): zero-length bodyless requests and Expect headers keep connection reusable across methods" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var fake: FakeEngineState = .{ .gpa = gpa, .io = io, .initial_mode = .normal };
+    g_fake_state = &fake;
+    defer g_fake_state = null;
+    var host = try qs.EngineHost.open(gpa, &fake_engine_table, .{
+        .model_dir = "synthetic-model",
+        .served_model_name = "test-model",
+    }, 1700000000, null);
+    defer host.close();
+    var tok = makeMockTokenizerFor(&fake);
+    defer tok.deinit();
+
+    var srv = try qs.HttpServer.bind(gpa, io, &host, &tok, .{
+        .host = "127.0.0.1",
+        .port = 0,
+        .diag_sink = &g_quiet_sink,
+    });
+    const port = srv.boundPort();
+    const srv_thread = try std.Thread.spawn(.{}, qs.HttpServer.serve, .{&srv});
+    defer {
+        srv.stop();
+        srv_thread.join();
+        srv.deinit();
+    }
+
+    const Exchange = struct {
+        fn runRaw(a: Allocator, io_arg: std.Io, p: u16, wire: []const u8) ![]u8 {
+            const addr = std.Io.net.IpAddress{ .ip4 = .loopback(p) };
+            const conn = try addr.connect(io_arg, .{ .mode = .stream });
+            defer conn.close(io_arg);
+
+            var wbuf: [1024]u8 = undefined;
+            var sw = conn.writer(io_arg, &wbuf);
+            try sw.interface.writeAll(wire);
+            try sw.interface.flush();
+
+            var rbuf: [2048]u8 = undefined;
+            var sr = conn.reader(io_arg, &rbuf);
+            var out: std.ArrayList(u8) = .empty;
+            errdefer out.deinit(a);
+            while (true) {
+                const chunk = sr.interface.peekGreedy(1) catch break;
+                try out.appendSlice(a, chunk);
+                sr.interface.toss(chunk.len);
+            }
+            return out.toOwnedSlice(a);
+        }
+    };
+
+    // 1. Keep-alive HEAD with Content-Length: 0 on /health, /v1/models, /v1/models/{id}
+    //    followed by a second GET on the same connection: both must return 200 OK.
+    const keep_alive_cases = [_]struct {
+        wire: []const u8,
+        second_body_marker: []const u8,
+    }{
+        .{
+            .wire = "HEAD /health HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\n\r\n" ++
+                "GET /health HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n",
+            .second_body_marker = "\"status\":\"ok\"",
+        },
+        .{
+            .wire = "HEAD /v1/models HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\n\r\n" ++
+                "GET /v1/models HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n",
+            .second_body_marker = "\"object\":\"list\"",
+        },
+        .{
+            .wire = "HEAD /v1/models/test-model HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\n\r\n" ++
+                "GET /v1/models/test-model HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n",
+            .second_body_marker = "\"id\":\"test-model\"",
+        },
+        .{
+            .wire = "GET /health HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\nExpect: 100-continue\r\n\r\n" ++
+                "GET /health HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n",
+            .second_body_marker = "\"status\":\"ok\"",
+        },
+        .{
+            .wire = "HEAD /health HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\nExpect: 100-continue\r\n\r\n" ++
+                "GET /health HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n",
+            .second_body_marker = "\"status\":\"ok\"",
+        },
+    };
+
+    for (keep_alive_cases) |c| {
+        const raw = try Exchange.runRaw(gpa, io, port, c.wire);
+        defer gpa.free(raw);
+        // Must never emit a spurious 100 Continue on bodyless GET/HEAD.
+        try std.testing.expect(std.mem.indexOf(u8, raw, "100 Continue") == null);
+        // Two 200 OK responses on the same connection.
+        const first_200 = std.mem.indexOf(u8, raw, "HTTP/1.1 200 OK") orelse return error.TestUnexpectedResult;
+        const second_200 = std.mem.indexOfPos(u8, raw, first_200 + 1, "HTTP/1.1 200 OK") orelse return error.TestUnexpectedResult;
+        try std.testing.expect(std.mem.indexOfPos(u8, raw, second_200, c.second_body_marker) != null);
+    }
+
+    // 2. Unsupported Expect on GET/HEAD must return 417 Expectation Failed (never silent close).
+    for ([_][]const u8{
+        "GET /health HTTP/1.1\r\nHost: x\r\nExpect: bogus\r\nConnection: close\r\n\r\n",
+        "HEAD /health HTTP/1.1\r\nHost: x\r\nExpect: bogus\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+    }) |wire| {
+        const raw = try Exchange.runRaw(gpa, io, port, wire);
+        defer gpa.free(raw);
+        try std.testing.expect(std.mem.indexOf(u8, raw, "HTTP/1.1 417 Expectation Failed") != null);
+    }
+
+    // 3. POST without a body, with or without Content-Length: 0, answers 400 (invalid JSON).
+    for ([_][]const u8{ "Content-Length: 0\r\n", "" }) |header| {
+        for ([_][]const u8{ "/v1/completions", "/tokenize" }) |path| {
+            const wire = try std.fmt.allocPrint(gpa, "POST {s} HTTP/1.1\r\nHost: x\r\n{s}Connection: close\r\n\r\n", .{ path, header });
+            defer gpa.free(wire);
+            const raw = try Exchange.runRaw(gpa, io, port, wire);
+            defer gpa.free(raw);
+            try std.testing.expect(std.mem.indexOf(u8, raw, "HTTP/1.1 400 Bad Request") != null);
+        }
+    }
+}
+
 test "sse (#1826): SseStream reuses frame and scratch buffers with O(1) memory over 1000 tokens" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;

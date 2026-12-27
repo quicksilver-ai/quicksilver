@@ -1344,7 +1344,7 @@ pub const rows = [_]Row{
                 .site = .{ .path = "packages/quicktok/src/root.zig", .decl = "readTemplateFile" },
                 .name = "typed",
                 .count = 1,
-                .reason = "caller-supplied --chat-template file path (allowlist-verified at load)",
+                .reason = "caller-supplied --chat-template file (allowlist-verified at load)",
                 .remover = "none: audited typed source",
             },
             .{

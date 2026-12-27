@@ -377,7 +377,7 @@ test "gpu: #922 PR R A04/A01/A02/A11 red-first: sigmoid f16/strided-f32, SwiGLU,
 
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
-        try qs.ops.elemwiseBroadcast(ctx.dev, &ctx.pipelines, &enc, a_f32_op.tensor, b_f32_op.tensor, silu_f32_out.tensor, .silu_mul);
+        try @import("quickgroup_ops_host").ops.elemwiseBroadcast(ctx.dev, &ctx.pipelines, &enc, a_f32_op.tensor, b_f32_op.tensor, silu_f32_out.tensor, .silu_mul);
         try llm.fusedSwiglu(ctx.dev, &ctx.pipelines, &enc, gu_op.tensor, swi_out.tensor);
         try llm.fusedGeglu(ctx.dev, &ctx.pipelines, &enc, gu_op.tensor, geg_out.tensor);
         enc.end();

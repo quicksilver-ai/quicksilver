@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Single-owner host/device launch ABI for `quickgroup-elem` (`qs_elem_index_sort_quant.qk.hpp`, #519 D1).
+//! Single-owner host/device launch ABI for `quickgroup-elem` (`elem_gather_mm_core.qkh.hpp`, #519 D1).
 
 const kernel_abi = @import("quickgroup_common_header").kernel_abi;
 const op_contract = @import("op_contract");

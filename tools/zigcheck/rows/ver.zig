@@ -185,7 +185,7 @@ test "live row VER-1: kill version constant bypasses" {
             defer state_src.deinit(a);
             var report_src: zc.Report = .{};
             defer report_src.deinit(a);
-            try zc.rules.checkBytes(a, "src/ops.zig", "const VERSION = \"0.1.0\";\n", &ver_rows, NO_ALLOW, &state_src, &report_src);
+            try zc.rules.checkBytes(a, "packages/groups/ops/src/ops.zig", "const VERSION = \"0.1.0\";\n", &ver_rows, NO_ALLOW, &state_src, &report_src);
             try std.testing.expectEqual(@as(usize, 1), report_src.findings.items.len);
             try std.testing.expectEqualStrings("VER-1", report_src.findings.items[0].row_id);
         }

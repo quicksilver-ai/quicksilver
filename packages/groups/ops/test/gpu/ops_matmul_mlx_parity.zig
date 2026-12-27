@@ -8,6 +8,7 @@
 
 const std = @import("std");
 const qs = @import("quicksilver");
+const ops_host = @import("quickgroup_ops_host");
 const quickmlx = @import("quickmlx");
 const test_operands = @import("qs_test_support").test_operands;
 
@@ -186,7 +187,7 @@ fn runWideCase(
 
     var cb = try ctx.beginCommandBuffer(true);
     var enc = try cb.beginCompute();
-    try qs.ops.gemvWideBatchedMlx(
+    try ops_host.ops.gemvWideBatchedMlx(
         ctx.dev,
         &ctx.pipelines,
         &enc,
@@ -261,7 +262,7 @@ fn runGemvNoTransCase(
 
             var cb = try ctx.beginCommandBuffer(true);
             var enc = try cb.beginCompute();
-            try qs.ops.bf16GemvMlx(
+            try ops_host.ops.bf16GemvMlx(
                 ctx.dev,
                 &ctx.pipelines,
                 &enc,
@@ -338,7 +339,7 @@ fn runGemvTransCase(
 
             var cb = try ctx.beginCommandBuffer(true);
             var enc = try cb.beginCompute();
-            try qs.ops.bf16GemvMlx(
+            try ops_host.ops.bf16GemvMlx(
                 ctx.dev,
                 &ctx.pipelines,
                 &enc,
@@ -377,20 +378,20 @@ test "gpu: #667 qs_ops_matmul_mlx15 dot_product (K=1031) bit-exact vs Stock MLX 
     defer std.testing.allocator.free(b_h);
 
     const a = try case.input("a", .bfloat16, &.{ d.M, d.K }, .{
-        .layout = test_operands.LayoutSpec.fromContract(qs.ops.bf16_dot_product_mlx_contract, .a, .metal),
+        .layout = test_operands.LayoutSpec.fromContract(ops_host.ops.bf16_dot_product_mlx_contract, .a, .metal),
         .set = .{ .literal_u16 = a_h },
     });
     const b = try case.input("b", .bfloat16, &.{ d.K, d.N }, .{
-        .layout = test_operands.LayoutSpec.fromContract(qs.ops.bf16_dot_product_mlx_contract, .b, .metal),
+        .layout = test_operands.LayoutSpec.fromContract(ops_host.ops.bf16_dot_product_mlx_contract, .b, .metal),
         .set = .{ .literal_u16 = b_h },
     });
     const out = try case.output("out", .bfloat16, &.{ d.M, d.N }, .{
-        .layout = test_operands.LayoutSpec.fromContract(qs.ops.bf16_dot_product_mlx_contract, .out, .metal),
+        .layout = test_operands.LayoutSpec.fromContract(ops_host.ops.bf16_dot_product_mlx_contract, .out, .metal),
     });
 
     var cb = try ctx.beginCommandBuffer(true);
     var enc = try cb.beginCompute();
-    try qs.ops.bf16DotProductMlx(ctx.dev, &ctx.pipelines, &enc, a.tensor, b.tensor, out.tensor, @intCast(d.K));
+    try ops_host.ops.bf16DotProductMlx(ctx.dev, &ctx.pipelines, &enc, a.tensor, b.tensor, out.tensor, @intCast(d.K));
     enc.end();
     _ = try cb.commitAndWait();
 
@@ -519,7 +520,7 @@ test "gpu: #667 quickgroup-ops gemvt_bm1_bn2_tn4 and f32 gemv_wide (nv2..4 kl16/
 
                 var cb = try ctx.beginCommandBuffer(true);
                 var enc = try cb.beginCompute();
-                try qs.ops.bf16GemvMlx(
+                try ops_host.ops.bf16GemvMlx(
                     ctx.dev,
                     &ctx.pipelines,
                     &enc,

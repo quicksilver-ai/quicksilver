@@ -74,6 +74,7 @@ pub const TemplateLoadError = Error || Allocator.Error || error{
 pub const lastErrorAlloc = diag.lastErrorAlloc;
 pub const MAX_JSON_NESTING_DEPTH = normalize.MAX_JSON_NESTING_DEPTH;
 pub const checkJsonNestingDepth = normalize.checkJsonNestingDepth;
+pub const canonicalRole = normalize.canonicalRole;
 pub const ToolChoice = normalize.ToolChoice;
 pub const ToolDialect = tools.ToolDialect;
 pub const ParsedToolCall = tools.ParsedToolCall;
@@ -2414,8 +2415,12 @@ const ModelDir = struct {
         } else if (try openOptionalSubdir(self.allocator, self.dir.fd, "additional_chat_templates")) |sub_const| {
             var sub = sub_const;
             defer sub.close();
-            const file = try std.fmt.allocPrint(aa, "{s}.jinja", .{name});
-            if (try readOptionalEntry(aa, sub.fd, file, MAX_TEMPLATE_BYTES)) |t| return t;
+            const file = try std.fmt.allocPrint(aa, "additional_chat_templates/{s}.jinja", .{name});
+            const found = readOptionalEntry(aa, sub.fd, std.fs.path.basename(file), MAX_TEMPLATE_BYTES) catch |err| {
+                noteReadError(file, MAX_TEMPLATE_BYTES, err);
+                return err;
+            };
+            if (found) |t| return t;
         }
         return extractTemplateFromConfig(self.config orelse return null, name) catch |err| switch (err) {
             error.TemplateNotFound => null,
@@ -2805,14 +2810,6 @@ pub const Template = struct {
         const messages_val = req_obj.get("messages") orelse {
             diag.set("normalized request missing 'messages'");
             return error.InvalidArg;
-        };
-        // A template that does not name the role `developer` gets it as `system`, or it would drop the message or
-        // refuse the request (#1880).
-        const knows_developer = std.mem.indexOf(u8, self.source_bytes, "'developer'") != null or
-            std.mem.indexOf(u8, self.source_bytes, "\"developer\"") != null;
-        if (!knows_developer) for (messages_val.array.items) |*m| {
-            const role = m.object.getPtr("role").?;
-            role.* = .{ .string = normalize.canonicalRole(role.string) };
         };
         const messages_json = try std.json.Stringify.valueAlloc(aa, messages_val, .{});
 

@@ -5,6 +5,7 @@
 
 const std = @import("std");
 const qs = @import("quicksilver");
+const ops_host = @import("quickgroup_ops_host");
 const quickmlx = @import("quickmlx");
 const test_operands = @import("qs_test_support").test_operands;
 const common = @import("qs_test_support").gpu_common;
@@ -604,7 +605,7 @@ test "gpu: #667 qs_ops_mlx12 sigmoid_mlx_f32 bit-exact vs Stock MLX 0.33.0" {
     defer ctx.deinit();
     try common.requireRecordedHostFamily(
         ctx.dev.info,
-        "src.gpu_tests.ops_mlx_parity.test.gpu: #667 qs_ops_mlx12 sigmoid_mlx_f32 bit-exact vs Stock MLX 0.33.0",
+        "packages.groups.ops.test.gpu.ops_mlx_parity.test.gpu: #667 qs_ops_mlx12 sigmoid_mlx_f32 bit-exact vs Stock MLX 0.33.0",
     );
 
     var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x0667_0101 });
@@ -616,16 +617,16 @@ test "gpu: #667 qs_ops_mlx12 sigmoid_mlx_f32 bit-exact vs Stock MLX 0.33.0" {
     for (0..24) |i| in_vals[8 + i] = @as(f32, 4.0) * ndF32(0x516001, i);
 
     const src = try case.input("src", .float32, &.{32}, .{
-        .layout = test_operands.LayoutSpec.fromContract(qs.ops.sigmoid_contract, .src, .metal_mlx_f32),
+        .layout = test_operands.LayoutSpec.fromContract(ops_host.ops.sigmoid_contract, .src, .metal_mlx_f32),
         .set = .{ .literal_f32 = &in_vals },
     });
     const dst = try case.output("dst", .float32, &.{32}, .{
-        .layout = test_operands.LayoutSpec.fromContract(qs.ops.sigmoid_contract, .dst, .metal_mlx_f32),
+        .layout = test_operands.LayoutSpec.fromContract(ops_host.ops.sigmoid_contract, .dst, .metal_mlx_f32),
     });
 
     var cb = try ctx.beginCommandBuffer(true);
     var enc = try cb.beginCompute();
-    try qs.ops.sigmoid(ctx.dev, &ctx.pipelines, &enc, src.tensor, dst.tensor, .mlx);
+    try ops_host.ops.sigmoid(ctx.dev, &ctx.pipelines, &enc, src.tensor, dst.tensor, .mlx);
     enc.end();
     _ = try cb.commitAndWait();
 
@@ -638,7 +639,7 @@ test "gpu: #667 qs_ops_mlx12 rope_mlx + rope_dynamic_mlx (bf16 + f32, NeoX + tra
     defer ctx.deinit();
     try common.requireRecordedHostFamily(
         ctx.dev.info,
-        "src.gpu_tests.ops_mlx_parity.test.gpu: #667 qs_ops_mlx12 rope_mlx + rope_dynamic_mlx (bf16 + f32, NeoX + traditional + large offset) bit-exact vs Stock MLX 0.33.0",
+        "packages.groups.ops.test.gpu.ops_mlx_parity.test.gpu: #667 qs_ops_mlx12 rope_mlx + rope_dynamic_mlx (bf16 + f32, NeoX + traditional + large offset) bit-exact vs Stock MLX 0.33.0",
     );
 
     var x_f: [2 * 2 * 3 * 24]f32 = undefined;
@@ -709,37 +710,37 @@ test "gpu: #667 qs_ops_mlx12 rope_mlx + rope_dynamic_mlx (bf16 + f32, NeoX + tra
         defer case.deinit();
 
         const x_bf_op = try case.input("x_bf", .bfloat16, &.{ 2, 2, 3, 24 }, .{
-            .layout = test_operands.LayoutSpec.fromContract(qs.ops.rope_contract, .x, .metal_mlx_bf16),
+            .layout = test_operands.LayoutSpec.fromContract(ops_host.ops.rope_contract, .x, .metal_mlx_bf16),
             .set = .{ .literal_u16 = &x_bf },
         });
         const x_f_op = try case.input("x_f32", .float32, &.{ 2, 2, 3, 24 }, .{
-            .layout = test_operands.LayoutSpec.fromContract(qs.ops.rope_contract, .x, .metal_mlx_f32),
+            .layout = test_operands.LayoutSpec.fromContract(ops_host.ops.rope_contract, .x, .metal_mlx_f32),
             .set = .{ .literal_f32 = &x_f },
         });
         const off_op = try case.input("offsets", .int32, &.{2}, .{
-            .layout = test_operands.LayoutSpec.fromContract(qs.ops.rope_dynamic_contract, .offsets, .metal_mlx_bf16),
+            .layout = test_operands.LayoutSpec.fromContract(ops_host.ops.rope_dynamic_contract, .offsets, .metal_mlx_bf16),
             .set = .{ .literal_i32 = &md.offs },
         });
 
         const out_bf = try case.output("out_bf", .bfloat16, &.{ 2, 2, 3, 24 }, .{
-            .layout = test_operands.LayoutSpec.fromContract(qs.ops.rope_contract, .out, .metal_mlx_bf16),
+            .layout = test_operands.LayoutSpec.fromContract(ops_host.ops.rope_contract, .out, .metal_mlx_bf16),
         });
         const out_f32 = try case.output("out_f32", .float32, &.{ 2, 2, 3, 24 }, .{
-            .layout = test_operands.LayoutSpec.fromContract(qs.ops.rope_contract, .out, .metal_mlx_f32),
+            .layout = test_operands.LayoutSpec.fromContract(ops_host.ops.rope_contract, .out, .metal_mlx_f32),
         });
         const out_dyn_bf = try case.output("out_dyn_bf", .bfloat16, &.{ 2, 2, 3, 24 }, .{
-            .layout = test_operands.LayoutSpec.fromContract(qs.ops.rope_dynamic_contract, .out, .metal_mlx_bf16),
+            .layout = test_operands.LayoutSpec.fromContract(ops_host.ops.rope_dynamic_contract, .out, .metal_mlx_bf16),
         });
         const out_dyn_f32 = try case.output("out_dyn_f32", .float32, &.{ 2, 2, 3, 24 }, .{
-            .layout = test_operands.LayoutSpec.fromContract(qs.ops.rope_dynamic_contract, .out, .metal_mlx_f32),
+            .layout = test_operands.LayoutSpec.fromContract(ops_host.ops.rope_dynamic_contract, .out, .metal_mlx_f32),
         });
 
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
-        try qs.ops.rope(ctx.dev, &ctx.pipelines, &enc, x_bf_op.tensor, out_bf.tensor, 16, md.trad, md.static_base, md.static_scale, md.static_offset, .mlx);
-        try qs.ops.rope(ctx.dev, &ctx.pipelines, &enc, x_f_op.tensor, out_f32.tensor, 16, md.trad, md.static_base, md.static_scale, md.static_offset, .mlx);
-        try qs.ops.ropeDynamic(ctx.dev, &ctx.pipelines, &enc, x_bf_op.tensor, off_op.tensor, out_dyn_bf.tensor, 16, md.trad, md.dyn_base, md.dyn_scale, .mlx);
-        try qs.ops.ropeDynamic(ctx.dev, &ctx.pipelines, &enc, x_f_op.tensor, off_op.tensor, out_dyn_f32.tensor, 16, md.trad, md.dyn_base, md.dyn_scale, .mlx);
+        try ops_host.ops.rope(ctx.dev, &ctx.pipelines, &enc, x_bf_op.tensor, out_bf.tensor, 16, md.trad, md.static_base, md.static_scale, md.static_offset, .mlx);
+        try ops_host.ops.rope(ctx.dev, &ctx.pipelines, &enc, x_f_op.tensor, out_f32.tensor, 16, md.trad, md.static_base, md.static_scale, md.static_offset, .mlx);
+        try ops_host.ops.ropeDynamic(ctx.dev, &ctx.pipelines, &enc, x_bf_op.tensor, off_op.tensor, out_dyn_bf.tensor, 16, md.trad, md.dyn_base, md.dyn_scale, .mlx);
+        try ops_host.ops.ropeDynamic(ctx.dev, &ctx.pipelines, &enc, x_f_op.tensor, off_op.tensor, out_dyn_f32.tensor, 16, md.trad, md.dyn_base, md.dyn_scale, .mlx);
         enc.end();
         _ = try cb.commitAndWait();
 
@@ -836,7 +837,7 @@ test "gpu: #667 qs_ops_mlx12 softmax_mlx (bf16 fast, bf16 precise, f32 precise) 
     defer ctx.deinit();
     try common.requireRecordedHostFamily(
         ctx.dev.info,
-        "src.gpu_tests.ops_mlx_parity.test.gpu: #667 qs_ops_mlx12 softmax_mlx (bf16 fast, bf16 precise, f32 precise) bit-exact vs Stock MLX 0.33.0",
+        "packages.groups.ops.test.gpu.ops_mlx_parity.test.gpu: #667 qs_ops_mlx12 softmax_mlx (bf16 fast, bf16 precise, f32 precise) bit-exact vs Stock MLX 0.33.0",
     );
 
     var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x0667_0401 });
@@ -857,28 +858,28 @@ test "gpu: #667 qs_ops_mlx12 softmax_mlx (bf16 fast, bf16 precise, f32 precise) 
     };
 
     const in_bf = try case.input("in_bf", .bfloat16, &.{ 3, 137 }, .{
-        .layout = test_operands.LayoutSpec.fromContract(qs.ops.softmax_axis_contract, .src, .mlx_row),
+        .layout = test_operands.LayoutSpec.fromContract(ops_host.ops.softmax_axis_contract, .src, .mlx_row),
         .set = .{ .literal_u16 = &sm_bf },
     });
     const in_f32 = try case.input("in_f32", .float32, &.{ 3, 137 }, .{
-        .layout = test_operands.LayoutSpec.fromContract(qs.ops.softmax_axis_contract, .src, .mlx_row),
+        .layout = test_operands.LayoutSpec.fromContract(ops_host.ops.softmax_axis_contract, .src, .mlx_row),
         .set = .{ .literal_f32 = &sm_f },
     });
     const out_bf_fast = try case.output("out_bf_fast", .bfloat16, &.{ 3, 137 }, .{
-        .layout = test_operands.LayoutSpec.fromContract(qs.ops.softmax_axis_contract, .dst, .mlx_row),
+        .layout = test_operands.LayoutSpec.fromContract(ops_host.ops.softmax_axis_contract, .dst, .mlx_row),
     });
     const out_bf_prec = try case.output("out_bf_prec", .bfloat16, &.{ 3, 137 }, .{
-        .layout = test_operands.LayoutSpec.fromContract(qs.ops.softmax_axis_contract, .dst, .mlx_row),
+        .layout = test_operands.LayoutSpec.fromContract(ops_host.ops.softmax_axis_contract, .dst, .mlx_row),
     });
     const out_f32_prec = try case.output("out_f32_prec", .float32, &.{ 3, 137 }, .{
-        .layout = test_operands.LayoutSpec.fromContract(qs.ops.softmax_axis_contract, .dst, .mlx_row),
+        .layout = test_operands.LayoutSpec.fromContract(ops_host.ops.softmax_axis_contract, .dst, .mlx_row),
     });
 
     var cb = try ctx.beginCommandBuffer(true);
     var enc = try cb.beginCompute();
-    try qs.ops.softmaxAxisPrecise(ctx.dev, &ctx.pipelines, &enc, in_bf.tensor, out_bf_fast.tensor, 1, false, .mlx);
-    try qs.ops.softmaxAxisPrecise(ctx.dev, &ctx.pipelines, &enc, in_bf.tensor, out_bf_prec.tensor, 1, true, .mlx);
-    try qs.ops.softmaxAxisPrecise(ctx.dev, &ctx.pipelines, &enc, in_f32.tensor, out_f32_prec.tensor, 1, true, .mlx);
+    try ops_host.ops.softmaxAxisPrecise(ctx.dev, &ctx.pipelines, &enc, in_bf.tensor, out_bf_fast.tensor, 1, false, .mlx);
+    try ops_host.ops.softmaxAxisPrecise(ctx.dev, &ctx.pipelines, &enc, in_bf.tensor, out_bf_prec.tensor, 1, true, .mlx);
+    try ops_host.ops.softmaxAxisPrecise(ctx.dev, &ctx.pipelines, &enc, in_f32.tensor, out_f32_prec.tensor, 1, true, .mlx);
     enc.end();
     _ = try cb.commitAndWait();
 

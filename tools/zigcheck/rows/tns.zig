@@ -119,18 +119,18 @@ pub const rows = [_]Row{
         // routes strictly to Stock MLX kernels or fails closed naming the missing kernel.
         .id = "MLX-FALLBACK-1",
         .added_by = "no-silent-fallback-1484",
-        .scope = &.{ "packages/quickmlx/src/", "src/mlx_sdpa_stock.zig", "src/ops.zig" },
+        .scope = &.{ "packages/quickmlx/src/", "packages/groups/ops/src/mlx_sdpa_stock.zig", "packages/groups/ops/src/ops.zig" },
         .owners = &.{
-            .{ .path = "src/ops.zig", .decl = "Bf16GemmNtRoute" },
-            .{ .path = "src/ops.zig", .decl = "bf16_gemm_nt_contract" },
-            .{ .path = "src/ops.zig", .decl = "bf16GemmNtRoute" },
-            .{ .path = "src/ops.zig", .decl = "bf16GemmNtWithCaller" },
-            .{ .path = "src/ops.zig", .decl = "dispatchBf16GemmNtDirect" },
-            .{ .path = "src/ops.zig", .decl = "Bf16GemmNnRoute" },
-            .{ .path = "src/ops.zig", .decl = "bf16_gemm_nn_contract" },
-            .{ .path = "src/ops.zig", .decl = "bf16GemmNnRoute" },
-            .{ .path = "src/ops.zig", .decl = "bf16GemmNnWithCaller" },
-            .{ .path = "src/ops.zig", .decl = "dispatchBf16GemmNnDirect" },
+            .{ .path = "packages/groups/ops/src/ops.zig", .decl = "Bf16GemmNtRoute" },
+            .{ .path = "packages/groups/ops/src/ops.zig", .decl = "bf16_gemm_nt_contract" },
+            .{ .path = "packages/groups/ops/src/ops.zig", .decl = "bf16GemmNtRoute" },
+            .{ .path = "packages/groups/ops/src/ops.zig", .decl = "bf16GemmNtWithCaller" },
+            .{ .path = "packages/groups/ops/src/ops.zig", .decl = "dispatchBf16GemmNtDirect" },
+            .{ .path = "packages/groups/ops/src/ops.zig", .decl = "Bf16GemmNnRoute" },
+            .{ .path = "packages/groups/ops/src/ops.zig", .decl = "bf16_gemm_nn_contract" },
+            .{ .path = "packages/groups/ops/src/ops.zig", .decl = "bf16GemmNnRoute" },
+            .{ .path = "packages/groups/ops/src/ops.zig", .decl = "bf16GemmNnWithCaller" },
+            .{ .path = "packages/groups/ops/src/ops.zig", .decl = "dispatchBf16GemmNnDirect" },
         },
         .allow = &.{},
         .include_tests = false,
@@ -158,7 +158,7 @@ pub const rows = [_]Row{
         },
     },
     .{
-        // Single Stock MLX SDPA chooser owner (#1302): only `src/mlx_sdpa_stock.zig` may define
+        // Single Stock MLX SDPA chooser owner (#1302): only `packages/groups/ops/src/mlx_sdpa_stock.zig` may define
         // or reference Stock MLX SDPA routing/decision predicates outside tests. Both
         // `mlx_fast_scaled_dot_product_attention` and stand-in hooks call `mlx_sdpa_stock.plan`,
         // `mlx_sdpa_stock.scratch`, and `mlx_sdpa_stock.dispatchFused`.
@@ -166,11 +166,11 @@ pub const rows = [_]Row{
         .added_by = "sdpa-single-chooser-1302",
         .scope = &.{ "src/", "packages/", "tools/zigcheck/", "tests/abi_facts_tests.zig" },
         .owners = &.{
-            .{ .path = "src/mlx_sdpa_stock.zig" },
+            .{ .path = "packages/groups/ops/src/mlx_sdpa_stock.zig" },
         },
         .allow = &.{
             .{
-                .site = .{ .path = "src/mlx_nax_sdpa.zig", .decl = "splitSdpaNaxDims" },
+                .site = .{ .path = "packages/groups/ops/src/mlx_nax_sdpa.zig", .decl = "splitSdpaNaxDims" },
                 .name = "planSplitNax",
                 .count = 1,
                 .reason = "native splitSdpaMlxNax reuses single-owner split-NAX block calculation",
@@ -467,8 +467,8 @@ test "MLX-FALLBACK-1 rejects silent *_fallback routes and legacy SDPA wrappers i
     // Negative fixtures: any new *_fallback route variant/helper or legacy SDPA wrapper in MLX compat must fail.
     const reds = [_]struct { path: []const u8, src: []const u8 }{
         .{ .path = "packages/quickmlx/src/stock_route.zig", .src = "pub const R = enum { fused, custom_fallback };\n" },
-        .{ .path = "src/mlx_sdpa_stock.zig", .src = "pub const Plan = enum { full_nax, portable_fallback };\n" },
-        .{ .path = "src/ops.zig", .src = "pub fn sdpaMlxMapWithOpts() u8 { const wide_fallback: u8 = 1; return wide_fallback; }\n" },
+        .{ .path = "packages/groups/ops/src/mlx_sdpa_stock.zig", .src = "pub const Plan = enum { full_nax, portable_fallback };\n" },
+        .{ .path = "packages/groups/ops/src/ops.zig", .src = "pub fn sdpaMlxMapWithOpts() u8 { const wide_fallback: u8 = 1; return wide_fallback; }\n" },
         .{ .path = "packages/quickmlx/src/mlx.zig", .src = "fn sdpa() void { _ = sdpaMlxBf16KernelWithOpts(); }\n" },
         .{ .path = "packages/quickmlx/src/mlx.zig", .src = "fn qmm() void { _ = gatherDequantizeSelected(); }\n" },
     };
@@ -492,7 +492,7 @@ test "MLX-FALLBACK-1 rejects silent *_fallback routes and legacy SDPA wrappers i
     defer rep.deinit(a);
     var st = try zc.rules.RunState.init(a, &single, NO_ALLOW);
     defer st.deinit(a);
-    try zc.rules.checkBytes(a, "src/mlx_sdpa_stock.zig", green_stock, &single, NO_ALLOW, &st, &rep);
+    try zc.rules.checkBytes(a, "packages/groups/ops/src/mlx_sdpa_stock.zig", green_stock, &single, NO_ALLOW, &st, &rep);
     try zc.rules.checkBytes(a, "packages/quickmlx/src/stock_route.zig", green_test, &single, NO_ALLOW, &st, &rep);
     try std.testing.expectEqual(@as(usize, 0), rep.findings.items.len);
 }
@@ -512,9 +512,9 @@ test "live row SDPA-CHOOSER-1 (#1302): only mlx_sdpa_stock.zig owns Stock MLX SD
     const single = [_]zc.Row{row};
 
     const reds = [_]struct { path: []const u8, src: []const u8 }{
-        .{ .path = "src/ops.zig", .src = "pub fn pick() bool { return use_split(); }\n" },
+        .{ .path = "packages/groups/ops/src/ops.zig", .src = "pub fn pick() bool { return use_split(); }\n" },
         .{ .path = "packages/quickmlx/src/mlx.zig", .src = "fn pick() u8 { return stockSdpaChoice(); }\n" },
-        .{ .path = "src/mlx_nax_sdpa.zig", .src = "pub fn pick() bool { return shouldUseSplitNax(); }\n" },
+        .{ .path = "packages/groups/ops/src/mlx_nax_sdpa.zig", .src = "pub fn pick() bool { return shouldUseSplitNax(); }\n" },
     };
     for (reds) |c| {
         try expectCleanParse(a, c.src);
@@ -529,6 +529,6 @@ test "live row SDPA-CHOOSER-1 (#1302): only mlx_sdpa_stock.zig owns Stock MLX SD
     defer rep.deinit(a);
     var st = try zc.rules.RunState.init(a, &single, NO_ALLOW);
     defer st.deinit(a);
-    try zc.rules.checkBytes(a, "src/mlx_sdpa_stock.zig", green_owner, &single, NO_ALLOW, &st, &rep);
+    try zc.rules.checkBytes(a, "packages/groups/ops/src/mlx_sdpa_stock.zig", green_owner, &single, NO_ALLOW, &st, &rep);
     try std.testing.expectEqual(@as(usize, 0), rep.findings.items.len);
 }

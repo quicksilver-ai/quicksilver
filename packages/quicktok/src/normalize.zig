@@ -14,7 +14,7 @@
 //!   `{"type":"text","text":"..."}` parts (any other part -> `UnsupportedContentPart`).
 //! - `tool_calls`: parses JSON-string `arguments` into key-order-preserving JSON objects.
 //! - Strips non-template OpenAI fields (`model`, `temperature`, `max_tokens`, `stream`, ...).
-//! - Keeps the role `developer`. Only the render step knows if the template has it (`canonicalRole`).
+//! - Keeps the role `developer`, as transformers does. A server that wants another role changes the request (`canonicalRole`).
 
 const std = @import("std");
 const qsyaml = @import("qsyaml");

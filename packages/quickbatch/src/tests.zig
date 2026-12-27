@@ -1173,6 +1173,36 @@ test "quickbatch (#1023): pure restorePoint policy, zero-checkpoint hybrid miss,
     try std.testing.expectEqual(@as(u64, 0xA001), cm.ssm_checkpoint_id);
 }
 
+test "quickbatch.slot_pool: attachPrefixPages attaches all cached tokens or changes nothing" {
+    var pool = try qb.SlotPool.init(std.testing.allocator, .{
+        .max_slots = 4,
+        .total_pages = 16,
+        .page_size = 4,
+        .bytes_per_page = 1024,
+        .state_kinds = .attention_only,
+    });
+    defer pool.deinit();
+    const cached = [_]i32{ 1, 2, 3, 4, 5, 6, 7, 8 };
+    const seed = try pool.acquire(99, &cached, 4, 1, 0);
+    try pool.advancePrefill(seed, 8, 0);
+    var pids: [2]u32 = undefined;
+    try std.testing.expectEqual(@as(u32, 2), try pool.ledger.retainCommittedPages(try pool.seqHandle(seed), 8, &pids));
+    defer for (pids) |pid| pool.ledger.releaseRadixPage(pid) catch {};
+    try pool.releaseImmediate(seed);
+
+    // The second page differs from the prompt, so only the first one would match.
+    const h = try pool.acquire(1, &.{ 1, 2, 3, 4, 5, 6, 7, 99 }, 4, 1, 0);
+    try std.testing.expectError(qb.slot_pool.Error.InvalidConfig, pool.attachPrefixPages(h, &pids, 8, Handle.invalid, 0));
+    try std.testing.expectEqual(@as(u32, 0), try pool.kvLen(h));
+    try std.testing.expectEqual(@as(u32, 1), pool.pageRefCount(pids[0]));
+    // The slot is still fresh: the part that matches can be attached.
+    try pool.attachPrefixPages(h, pids[0..1], 4, Handle.invalid, 0);
+    try std.testing.expectEqual(@as(u32, 4), try pool.kvLen(h));
+    try std.testing.expectEqual(@as(u32, 2), pool.pageRefCount(pids[0]));
+    try pool.releaseImmediate(h);
+    try std.testing.expectEqual(@as(u32, 1), pool.pageRefCount(pids[0]));
+}
+
 test "quickbatch (#1023): attention_only refuses non-zero SSM ids on all 4 entry points; hybrid attachPrefixPages refuses ssm=0" {
     const a = std.testing.allocator;
     const p4 = [_]i32{ 1, 2, 3, 4 };

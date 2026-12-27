@@ -210,7 +210,7 @@ test "op_contract T1R: custom_kernel enforces family kernel_id and refuses non-f
 }
 
 test "op_contract: #1358 #1374 1-to-1 MLX v0.33.0 use_split, has_fused_kernel, use_fallback, and single-owner plan" {
-    const stock = qs.mlx_sdpa_stock;
+    const stock = @import("quickgroup_ops_host").mlx_sdpa_stock;
     const makeInfo = struct {
         fn build(backend: qs.backend.BackendKind, name_str: []const u8, arch_str: []const u8, nax: bool, cores: u32) qs.device.DeviceInfo {
             var info: qs.device.DeviceInfo = .{

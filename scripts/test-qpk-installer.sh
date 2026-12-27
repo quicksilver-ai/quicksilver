@@ -368,8 +368,8 @@ test "$(find "$legacy_dir/.qpk-generations" -maxdepth 1 -type d -name 'gen-*' | 
 check_tool_versions "$legacy_dir"
 
 # 5. Zero-arg / piped plain `sh` install (downloads/reads release.pem from release dir and checks pinned fingerprint).
-expected_posix_line=". \"\$HOME/.local/bin/env\""
-expected_fish_line="source \"\$HOME/.local/bin/env.fish\""
+expected_posix_line=". \"\$HOME/.local/bin/qpk-env\""
+expected_fish_line="source \"\$HOME/.local/bin/qpk-env.fish\""
 pipe_home="$work/pipe-home"
 mkdir -p "$pipe_home"
 pipe_out=$(
@@ -379,8 +379,10 @@ pipe_out=$(
 )
 grep -Fq "Installed qpk $version and quickdevice in $pipe_home/.local/bin" <<< "$pipe_out"
 grep -Fq "$expected_posix_line" <<< "$pipe_out"
-test -f "$pipe_home/.local/bin/env"
-test -f "$pipe_home/.local/bin/env.fish"
+test -f "$pipe_home/.local/bin/qpk-env"
+test -f "$pipe_home/.local/bin/qpk-env.fish"
+test ! -e "$pipe_home/.local/bin/env"
+test ! -e "$pipe_home/.local/bin/env.fish"
 grep -Fxq "$expected_posix_line" "$pipe_home/.profile"
 check_tool_versions "$pipe_home/.local/bin"
 # Fresh POSIX sh sourcing ~/.profile finds qpk on PATH.
@@ -551,7 +553,7 @@ env -u QPK_INSTALL_DIR -u QPK_RELEASE_KEY -u QPK_RELEASE_KEY_SHA256 -u XDG_CONFI
 grep -Fxq "$expected_posix_line" "$zdot_dir/.zshenv"
 test ! -e "$zdot_home/.zshenv"
 
-# 6c. bash (~/.profile + existing ~/.bashrc, non-existent ~/.bash_profile stays absent).
+# 6c. bash (~/.profile + existing ~/.bashrc, non-existent ~/.bash_profile stays absent) + idempotent second run.
 bash_home="$work/bash-home"
 mkdir -p "$bash_home"
 printf '# existing bashrc\n' > "$bash_home/.bashrc"
@@ -563,8 +565,19 @@ grep -Fxq "$expected_posix_line" "$bash_home/.bashrc"
 test ! -e "$bash_home/.bash_profile"
 bash_ver=$(env HOME="$bash_home" PATH="/usr/bin:/bin" bash -lc 'qpk --version' 2>&1)
 grep -Fq "qpk $version" <<< "$bash_ver"
+bash_out2=$(
+  env -u QPK_INSTALL_DIR -u QPK_RELEASE_KEY -u QPK_RELEASE_KEY_SHA256 -u ZDOTDIR -u XDG_CONFIG_HOME -u QPK_NO_MODIFY_PATH \
+    HOME="$bash_home" SHELL="/bin/bash" PATH="/usr/bin:/bin" \
+    sh -s -- --release-dir "$release" < "$TEST_INSTALLER"
+)
+test "$(grep -Fxc "$expected_posix_line" "$bash_home/.profile")" = 1
+test "$(grep -Fxc "$expected_posix_line" "$bash_home/.bashrc")" = 1
+if grep -Fq "Updated shell profile:" <<< "$bash_out2"; then
+  echo "second bash run unexpectedly modified profile" >&2
+  exit 1
+fi
 
-# 6d. fish (conf.d/qpk.fish).
+# 6d. fish (conf.d/qpk.fish) + idempotent second run + optional live fish check + SHELL unset fallback.
 fish_home="$work/fish-home"
 mkdir -p "$fish_home"
 fish_out=$(
@@ -574,7 +587,28 @@ fish_out=$(
 )
 grep -Fq "$expected_fish_line" <<< "$fish_out"
 grep -Fxq "$expected_fish_line" "$fish_home/.config/fish/conf.d/qpk.fish"
-grep -Fq "set -gx PATH" "$fish_home/.local/bin/env.fish"
+grep -Fq "set -gx PATH" "$fish_home/.local/bin/qpk-env.fish"
+fish_out2=$(
+  env -u QPK_INSTALL_DIR -u QPK_RELEASE_KEY -u QPK_RELEASE_KEY_SHA256 -u ZDOTDIR -u XDG_CONFIG_HOME -u QPK_NO_MODIFY_PATH \
+    HOME="$fish_home" SHELL="/usr/bin/fish" PATH="/usr/bin:/bin" \
+    sh -s -- --release-dir "$release" < "$TEST_INSTALLER"
+)
+test "$(grep -Fxc "$expected_fish_line" "$fish_home/.config/fish/conf.d/qpk.fish")" = 1
+if grep -Fq "Updated shell profile:" <<< "$fish_out2"; then
+  echo "second fish run unexpectedly modified profile" >&2
+  exit 1
+fi
+if command -v fish >/dev/null 2>&1; then
+  # shellcheck disable=SC2016  # fish expands $HOME inside -c
+  fish_ver=$(env HOME="$fish_home" PATH="/usr/bin:/bin" fish -c 'source "$HOME/.config/fish/conf.d/qpk.fish"; qpk --version' 2>&1)
+  grep -Fq "qpk $version" <<< "$fish_ver"
+fi
+unset_shell_home="$work/unset-shell-home"
+mkdir -p "$unset_shell_home"
+env -u SHELL -u QPK_INSTALL_DIR -u QPK_RELEASE_KEY -u QPK_RELEASE_KEY_SHA256 -u ZDOTDIR -u XDG_CONFIG_HOME -u QPK_NO_MODIFY_PATH \
+  HOME="$unset_shell_home" PATH="/usr/bin:/bin" \
+  sh -s -- --release-dir "$release" < "$TEST_INSTALLER" >/dev/null
+grep -Fxq "$expected_posix_line" "$unset_shell_home/.profile"
 
 # 6e. Already in PATH: no start file created or modified.
 inpath_home="$work/inpath-home"
@@ -655,6 +689,215 @@ if [[ "$rel_rc" -eq 0 ]]; then
   exit 1
 fi
 grep -Fq "QPK_INSTALL_DIR must be an absolute path" <<< "$rel_err"
+
+# 6j. Foreign env / env.fish (e.g. uv) are never touched; qpk-env / qpk-env.fish are owned
+#     by qpk (written even with --no-modify-path, replaced when stale/different, and refused
+#     with a non-fatal manual-PATH note if symlinked). Symlinked start files are followed (#1819).
+env_keep_home="$work/env-keep-home"
+mkdir -p "$env_keep_home/.local/bin"
+printf '# custom tool posix env\nexport FOO=bar\n' > "$env_keep_home/.local/bin/env"
+printf '# custom tool fish env\nset -gx FOO bar\n' > "$env_keep_home/.local/bin/env.fish"
+# shellcheck disable=SC2016  # literal $PATH in stale qpk-env fixture
+printf '# stale qpk-env from moved home\nexport PATH="/old/home/.local/bin:$PATH"\n' > "$env_keep_home/.local/bin/qpk-env"
+cp "$env_keep_home/.local/bin/env" "$work/env-keep-orig"
+cp "$env_keep_home/.local/bin/env.fish" "$work/env-keep-orig.fish"
+env -u QPK_INSTALL_DIR -u QPK_RELEASE_KEY -u QPK_RELEASE_KEY_SHA256 -u ZDOTDIR -u XDG_CONFIG_HOME -u QPK_NO_MODIFY_PATH \
+  HOME="$env_keep_home" SHELL="/bin/zsh" PATH="/usr/bin:/bin" \
+  sh -s -- --release-dir "$release" --no-modify-path < "$TEST_INSTALLER" >/dev/null
+cmp "$work/env-keep-orig" "$env_keep_home/.local/bin/env"
+cmp "$work/env-keep-orig.fish" "$env_keep_home/.local/bin/env.fish"
+grep -Fq "$env_keep_home/.local/bin" "$env_keep_home/.local/bin/qpk-env"
+test -f "$env_keep_home/.local/bin/qpk-env.fish"
+test ! -e "$env_keep_home/.zshenv"
+
+# Symlinked start file (~/.zshenv -> dotfiles/zshenv) is followed and updated (printing real path); foreign env stays untouched.
+mkdir -p "$work/dotfiles"
+printf '# dotfile zshenv\n' > "$work/dotfiles/zshenv"
+ln -s "$work/dotfiles/zshenv" "$env_keep_home/.zshenv"
+sym_rc_out=$(
+  env -u QPK_INSTALL_DIR -u QPK_RELEASE_KEY -u QPK_RELEASE_KEY_SHA256 -u ZDOTDIR -u XDG_CONFIG_HOME -u QPK_NO_MODIFY_PATH \
+    HOME="$env_keep_home" SHELL="/bin/zsh" PATH="/usr/bin:/bin" \
+    sh -s -- --release-dir "$release" < "$TEST_INSTALLER"
+)
+cmp "$work/env-keep-orig" "$env_keep_home/.local/bin/env"
+cmp "$work/env-keep-orig.fish" "$env_keep_home/.local/bin/env.fish"
+test -L "$env_keep_home/.zshenv"
+grep -Fxq "$expected_posix_line" "$work/dotfiles/zshenv"
+grep -Fq "Updated shell profile: $work/dotfiles/zshenv" <<< "$sym_rc_out"
+
+# Symlink at qpk-env is refused with a non-fatal note and manual export PATH command (not wired into .zshenv).
+sym_env_home="$work/sym-qpk-env-home"
+mkdir -p "$sym_env_home/.local/bin"
+ln -s "$work/does-not-exist" "$sym_env_home/.local/bin/qpk-env"
+sym_env_out=$(
+  env -u QPK_INSTALL_DIR -u QPK_RELEASE_KEY -u QPK_RELEASE_KEY_SHA256 -u ZDOTDIR -u XDG_CONFIG_HOME -u QPK_NO_MODIFY_PATH \
+    HOME="$sym_env_home" SHELL="/bin/zsh" PATH="/usr/bin:/bin" \
+    sh -s -- --release-dir "$release" < "$TEST_INSTALLER"
+)
+test -L "$sym_env_home/.local/bin/qpk-env"
+test ! -e "$sym_env_home/.zshenv"
+grep -Fq "refused to overwrite non-regular file" <<< "$sym_env_out"
+grep -Fq "$sym_env_home/.local/bin/qpk-env" <<< "$sym_env_out"
+grep -Fq "export PATH=" <<< "$sym_env_out"
+if grep -Fq "$expected_posix_line" <<< "$sym_env_out"; then
+  echo "symlinked qpk-env should not tell user to source broken qpk-env: $sym_env_out" >&2
+  exit 1
+fi
+check_tool_versions "$sym_env_home/.local/bin"
+
+# 6k. Relative ZDOTDIR (zsh), relative XDG_CONFIG_HOME (fish), and relative/empty HOME
+#     never write into CWD (#1819).
+rel_zdot_home="$work/rel-zdot-home"
+rel_zdot_cwd="$work/rel-zdot-cwd"
+mkdir -p "$rel_zdot_home" "$rel_zdot_cwd"
+rel_zdot_out=$(
+  cd "$rel_zdot_cwd"
+  env -u QPK_INSTALL_DIR -u QPK_RELEASE_KEY -u QPK_RELEASE_KEY_SHA256 -u XDG_CONFIG_HOME -u QPK_NO_MODIFY_PATH \
+    HOME="$rel_zdot_home" ZDOTDIR="rel" SHELL="/bin/zsh" PATH="/usr/bin:/bin" \
+    sh -s -- --release-dir "$release" < "$TEST_INSTALLER"
+)
+test -z "$(ls -A "$rel_zdot_cwd")"
+test ! -e "$rel_zdot_home/.zshenv"
+grep -Fq "ZDOTDIR" <<< "$rel_zdot_out"
+grep -Fq "$expected_posix_line" <<< "$rel_zdot_out"
+check_tool_versions "$rel_zdot_home/.local/bin"
+
+rel_xdg_home="$work/rel-xdg-home"
+rel_xdg_cwd="$work/rel-xdg-cwd"
+mkdir -p "$rel_xdg_home" "$rel_xdg_cwd"
+rel_xdg_out=$(
+  cd "$rel_xdg_cwd"
+  env -u QPK_INSTALL_DIR -u QPK_RELEASE_KEY -u QPK_RELEASE_KEY_SHA256 -u ZDOTDIR -u QPK_NO_MODIFY_PATH \
+    HOME="$rel_xdg_home" XDG_CONFIG_HOME="rel" SHELL="/usr/bin/fish" PATH="/usr/bin:/bin" \
+    sh -s -- --release-dir "$release" < "$TEST_INSTALLER"
+)
+test -z "$(ls -A "$rel_xdg_cwd")"
+test ! -e "$rel_xdg_home/.config/fish/conf.d/qpk.fish"
+grep -Fq "XDG_CONFIG_HOME" <<< "$rel_xdg_out"
+grep -Fq "$expected_fish_line" <<< "$rel_xdg_out"
+check_tool_versions "$rel_xdg_home/.local/bin"
+
+rel_home_cwd="$work/rel-home-cwd"
+mkdir -p "$rel_home_cwd"
+for bad_home in "rel" ""; do
+  bad_home_rc=0
+  bad_home_err=$(
+    cd "$rel_home_cwd"
+    env -u QPK_INSTALL_DIR -u QPK_RELEASE_KEY -u QPK_RELEASE_KEY_SHA256 -u ZDOTDIR -u XDG_CONFIG_HOME -u QPK_NO_MODIFY_PATH \
+      HOME="$bad_home" SHELL="/bin/zsh" PATH="/usr/bin:/bin" \
+      sh -s -- --release-dir "$release" --no-modify-path < "$TEST_INSTALLER" 2>&1
+  ) || bad_home_rc=$?
+  if [[ "$bad_home_rc" -eq 0 ]]; then
+    echo "expected refusal for HOME='$bad_home' when QPK_INSTALL_DIR is unset" >&2
+    exit 1
+  fi
+  grep -Fq "HOME must be an absolute path" <<< "$bad_home_err"
+  test -z "$(ls -A "$rel_home_cwd")"
+done
+
+rel_home_custom_dest="$work/rel-home-custom-dest"
+mkdir -p "$rel_home_custom_dest"
+rel_home_custom_out=$(
+  cd "$rel_home_cwd"
+  env -u QPK_RELEASE_KEY -u QPK_RELEASE_KEY_SHA256 -u ZDOTDIR -u XDG_CONFIG_HOME -u QPK_NO_MODIFY_PATH \
+    HOME="rel" QPK_INSTALL_DIR="$rel_home_custom_dest" SHELL="/bin/zsh" PATH="/usr/bin:/bin" \
+    sh -s -- --release-dir "$release" < "$TEST_INSTALLER"
+)
+test -z "$(ls -A "$rel_home_cwd")"
+grep -Fq "HOME is not an absolute path" <<< "$rel_home_custom_out"
+check_tool_versions "$rel_home_custom_dest"
+
+# 6l. Non-writable install folder (or unwritable .qpk-generations) fails cleanly without
+#     a Python traceback and names the folder (#1820).
+if [[ "$(id -u)" -ne 0 ]]; then
+  ro_dest="$work/ro-install-dir"
+  ro_dest_home="$work/ro-dest-home"
+  mkdir -p "$ro_dest" "$ro_dest_home"
+  chmod 555 "$ro_dest"
+  ro_dest_rc=0
+  ro_dest_err=$(
+    env -u QPK_RELEASE_KEY -u QPK_RELEASE_KEY_SHA256 -u ZDOTDIR -u XDG_CONFIG_HOME -u QPK_NO_MODIFY_PATH \
+      HOME="$ro_dest_home" SHELL="/bin/sh" PATH="/usr/bin:/bin" \
+      QPK_INSTALL_DIR="$ro_dest" \
+      sh -s -- --release-dir "$release" --no-modify-path < "$TEST_INSTALLER" 2>&1
+  ) || ro_dest_rc=$?
+  chmod 755 "$ro_dest"
+  if [[ "$ro_dest_rc" -eq 0 ]]; then
+    echo "expected failure for read-only QPK_INSTALL_DIR" >&2
+    exit 1
+  fi
+  grep -Fq "$ro_dest" <<< "$ro_dest_err"
+  grep -Fq "QPK_INSTALL_DIR" <<< "$ro_dest_err"
+  if grep -Fq "Traceback" <<< "$ro_dest_err"; then
+    echo "read-only QPK_INSTALL_DIR printed a Python traceback: $ro_dest_err" >&2
+    exit 1
+  fi
+
+  ro_parent="$work/ro-install-parent"
+  mkdir -p "$ro_parent"
+  chmod 555 "$ro_parent"
+  ro_nested="$ro_parent/nested/bin"
+  ro_nested_rc=0
+  ro_nested_err=$(
+    env -u QPK_RELEASE_KEY -u QPK_RELEASE_KEY_SHA256 -u ZDOTDIR -u XDG_CONFIG_HOME -u QPK_NO_MODIFY_PATH \
+      HOME="$ro_dest_home" SHELL="/bin/sh" PATH="/usr/bin:/bin" \
+      QPK_INSTALL_DIR="$ro_nested" \
+      sh -s -- --release-dir "$release" --no-modify-path < "$TEST_INSTALLER" 2>&1
+  ) || ro_nested_rc=$?
+  chmod 755 "$ro_parent"
+  if [[ "$ro_nested_rc" -eq 0 ]]; then
+    echo "expected failure for missing install folder under read-only parent" >&2
+    exit 1
+  fi
+  grep -Fq "$ro_nested" <<< "$ro_nested_err"
+  grep -Fq "QPK_INSTALL_DIR" <<< "$ro_nested_err"
+  if grep -Fq "Traceback" <<< "$ro_nested_err"; then
+    echo "missing install folder under read-only parent printed a Python traceback: $ro_nested_err" >&2
+    exit 1
+  fi
+
+  chmod 555 "$ro_dest"
+  ro_rec_rc=0
+  ro_rec_err=$(
+    env -u QPK_RELEASE_KEY -u QPK_RELEASE_KEY_SHA256 -u ZDOTDIR -u XDG_CONFIG_HOME -u QPK_NO_MODIFY_PATH \
+      HOME="$ro_dest_home" SHELL="/bin/sh" PATH="/usr/bin:/bin" \
+      QPK_INSTALL_DIR="$ro_dest" \
+      sh -s -- --recover < "$TEST_INSTALLER" 2>&1
+  ) || ro_rec_rc=$?
+  chmod 755 "$ro_dest"
+  if [[ "$ro_rec_rc" -eq 0 ]]; then
+    echo "expected failure for --recover on read-only QPK_INSTALL_DIR" >&2
+    exit 1
+  fi
+  grep -Fq "$ro_dest" <<< "$ro_rec_err"
+  grep -Fq "QPK_INSTALL_DIR" <<< "$ro_rec_err"
+  if grep -Fq "Traceback" <<< "$ro_rec_err"; then
+    echo "--recover on read-only QPK_INSTALL_DIR printed a Python traceback: $ro_rec_err" >&2
+    exit 1
+  fi
+
+  ro_gens_dest="$work/ro-gens-dest"
+  mkdir -p "$ro_gens_dest/.qpk-generations"
+  chmod 555 "$ro_gens_dest/.qpk-generations"
+  ro_gens_rc=0
+  ro_gens_err=$(
+    env -u QPK_RELEASE_KEY -u QPK_RELEASE_KEY_SHA256 -u ZDOTDIR -u XDG_CONFIG_HOME -u QPK_NO_MODIFY_PATH \
+      HOME="$ro_dest_home" SHELL="/bin/sh" PATH="/usr/bin:/bin" \
+      QPK_INSTALL_DIR="$ro_gens_dest" \
+      sh -s -- --release-dir "$release" --no-modify-path < "$TEST_INSTALLER" 2>&1
+  ) || ro_gens_rc=$?
+  chmod 755 "$ro_gens_dest/.qpk-generations"
+  if [[ "$ro_gens_rc" -eq 0 ]]; then
+    echo "expected failure for read-only .qpk-generations" >&2
+    exit 1
+  fi
+  grep -Fq "$ro_gens_dest" <<< "$ro_gens_err"
+  grep -Fq "QPK_INSTALL_DIR" <<< "$ro_gens_err"
+  if grep -Fq "Traceback" <<< "$ro_gens_err"; then
+    echo "read-only .qpk-generations printed a Python traceback: $ro_gens_err" >&2
+    exit 1
+  fi
+fi
 
 # 7. Download fault handling (#1595): never passes --retry to curl; 404 (even with curl exit 0)
 #    and cut downloads (curl exit 18) fail with plain download messages (never checksum mismatch);
