@@ -1847,12 +1847,18 @@ pub const Manifest = struct {
     }
 
     pub fn serialize(self: *const Manifest, allocator: Allocator) ![]u8 {
-        return self.serializeOrder(allocator, true);
+        return self.serializeFor(allocator, .file, true);
     }
 
+    /// The project text that a lock's resolution digest covers. A package field that does not
+    /// change the resolution is left out, so that adding it keeps existing locks valid.
     /// `sort_lists` false reproduces the declaration-order serialization used
     /// by locks written before unordered lists were canonicalized.
-    pub fn serializeOrder(self: *const Manifest, allocator: Allocator, sort_lists: bool) ![]u8 {
+    pub fn serializeForFingerprint(self: *const Manifest, allocator: Allocator, sort_lists: bool) ![]u8 {
+        return self.serializeFor(allocator, .fingerprint, sort_lists);
+    }
+
+    fn serializeFor(self: *const Manifest, allocator: Allocator, purpose: enum { file, fingerprint }, sort_lists: bool) ![]u8 {
         var aw: std.Io.Writer.Allocating = .init(allocator);
         errdefer aw.deinit();
         const w = &aw.writer;
@@ -1880,7 +1886,7 @@ pub const Manifest = struct {
             try w.writeByte('\n');
         }
 
-        if (!self.standalone) try w.writeAll("  standalone: false\n");
+        if (purpose == .file and !self.standalone) try w.writeAll("  standalone: false\n");
 
         if (self.license_policy) |*lp| {
             try lp.serializeInto(w, allocator);
@@ -4206,7 +4212,7 @@ pub const LockSection = struct {
         recipes: [32]u8,
         sort_lists: bool,
     ) ![64]u8 {
-        const project = try m.serializeOrder(a, sort_lists);
+        const project = try m.serializeForFingerprint(a, sort_lists);
         defer a.free(project);
         const packages = try serializeEntriesCanonical(a, self.entries.items);
         defer a.free(packages);
@@ -5126,6 +5132,42 @@ test "error-path: Manifest.providedBackendsAlloc" {
             }
         }
     }.providedBackends, .{&m});
+    try std.testing.expect(runs >= 2);
+}
+
+test "error-path: Manifest.serialize, Manifest.serializeForFingerprint, Manifest.serializeFor" {
+    const qsgate = @import("qsgate");
+    const gpa = std.testing.allocator;
+    var m = try Manifest.parseFromYaml(gpa,
+        \\package:
+        \\  name: oom-app
+        \\  version: 0.1.0
+        \\  standalone: false
+        \\libs:
+        \\  dep:
+        \\    source: path
+        \\    path: ../dep
+        \\
+    );
+    defer m.deinit();
+    // Only the file has the field: a lock written before the project added it stays valid (#1784).
+    const file = try m.serialize(gpa);
+    defer gpa.free(file);
+    try std.testing.expect(std.mem.indexOf(u8, file, "\n  standalone: false\n") != null);
+    const covered = try m.serializeForFingerprint(gpa, true);
+    defer gpa.free(covered);
+    m.standalone = true;
+    const without_field = try m.serialize(gpa);
+    defer gpa.free(without_field);
+    try std.testing.expectEqualStrings(without_field, covered);
+
+    const runs = try qsgate.run(struct {
+        fn serializeAll(a: Allocator, man: *const Manifest) !void {
+            a.free(try Manifest.serialize(man, a));
+            a.free(try Manifest.serializeForFingerprint(man, a, false));
+            a.free(try Manifest.serializeFor(man, a, .file, false));
+        }
+    }.serializeAll, .{&m});
     try std.testing.expect(runs >= 2);
 }
 
