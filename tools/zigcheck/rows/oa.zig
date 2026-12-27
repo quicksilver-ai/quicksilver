@@ -224,6 +224,7 @@ pub const rows = [_]Row{
             .{ .path = "src/encoder.zig" },
             .{ .path = "packages/quickmlx/src/mlx.zig" },
             .{ .path = "src/op_contract/root.zig" },
+            .{ .path = "src/op_contract/public.zig" },
             .{ .path = "src/replay.zig" },
         },
         .include_tests = false,
@@ -292,15 +293,18 @@ pub const rows = [_]Row{
         .scope = &.{""},
         .owners = &.{
             .{ .path = "src/op_contract/root.zig" },
+            .{ .path = "src/op_contract/public.zig" },
         },
         .include_tests = false,
         .rule = .{
             .names_only_in_owners = .{
                 .names = &.{
                     .{ .exact = "_route_kernels" },
+                    .{ .exact = "_origin" },
                     .{ .exact = "_witness" },
                     .{ .exact = "ValidateWitness" },
                     .{ .exact = "dispatch_ticket_kernels" },
+                    .{ .exact = "dispatch_ticket_origin" },
                     .{ .exact = "mintTestTicket" },
                 },
             },
@@ -603,15 +607,18 @@ test "OA-V1, OA-V1-W, OA-V1-Z2: validate* camel_prefix semantics, witness refusa
         defer st.deinit(a);
         var rep: zc.Report = .{};
         defer rep.deinit(a);
-        try zc.rules.checkBytes(a, "src/op_contract/root.zig", "const ValidateWitness = struct { _route_kernels: []const u64 };\n", &single_w, NO_ALLOW, &st, &rep);
+        try zc.rules.checkBytes(a, "src/op_contract/root.zig", "const ValidateWitness = struct { _route_kernels: []const u64, _origin: ?*const u8 };\n", &single_w, NO_ALLOW, &st, &rep);
+        try zc.rules.checkBytes(a, "src/op_contract/public.zig", "pub const ok = 1;\n", &single_w, NO_ALLOW, &st, &rep);
         try zc.rules.checkBytes(a, "packages/groups/llm/src/llm.zig", forge, &single_w, NO_ALLOW, &st, &rep);
         try st.finalize(a, &single_w, NO_ALLOW, &rep);
         try expectSingleFinding(&rep, "OA-V1-W", 1, 61, "forge");
 
-        // Each restricted ticket field / mint name in OA-V1-W is caught outside `src/op_contract/root.zig`.
+        // Each restricted ticket field / mint name in OA-V1-W is caught outside `src/op_contract/{root,public}.zig`.
         const bad_w_cases = [_]struct { src: []const u8, col: u32 }{
             .{ .src = "pub fn f() T { return .{ .dispatch_ticket_kernels = null }; }\n", .col = 27 },
+            .{ .src = "pub fn f() T { return .{ .dispatch_ticket_origin = null }; }\n", .col = 27 },
             .{ .src = "pub fn f(v: anytype) void { _ = v._route_kernels; }\n", .col = 35 },
+            .{ .src = "pub fn f(v: anytype) void { _ = v._origin; }\n", .col = 35 },
             .{ .src = "pub fn f() void { _ = oc.mintTestTicket(); }\n", .col = 26 },
         };
         for (bad_w_cases) |c| {
@@ -620,12 +627,13 @@ test "OA-V1, OA-V1-W, OA-V1-Z2: validate* camel_prefix semantics, witness refusa
             var r_w: zc.Report = .{};
             defer r_w.deinit(a);
             try zc.rules.checkBytes(a, "src/op_contract/root.zig", "pub const ok = 1;\n", &single_w, NO_ALLOW, &st_w, &r_w);
+            try zc.rules.checkBytes(a, "src/op_contract/public.zig", "pub const ok = 1;\n", &single_w, NO_ALLOW, &st_w, &r_w);
             try zc.rules.checkBytes(a, "packages/groups/ops/src/ops.zig", c.src, &single_w, NO_ALLOW, &st_w, &r_w);
             try st_w.finalize(a, &single_w, NO_ALLOW, &r_w);
             try expectSingleFinding(&r_w, "OA-V1-W", 1, c.col, "f");
         }
 
-        // OA-V1-T allows DispatchTicket in all 4 owners and refuses it in op files.
+        // OA-V1-T allows DispatchTicket in all 5 owners and refuses it in op files.
         const single_t = [_]zc.Row{oa_t.?};
         const dt_src = "pub fn f(t: op_contract.DispatchTicket) void { _ = t; }\n";
         {
@@ -633,7 +641,7 @@ test "OA-V1, OA-V1-W, OA-V1-Z2: validate* camel_prefix semantics, witness refusa
             defer st_t.deinit(a);
             var r_t: zc.Report = .{};
             defer r_t.deinit(a);
-            for ([_][]const u8{ "src/encoder.zig", "packages/quickmlx/src/mlx.zig", "src/op_contract/root.zig", "src/replay.zig" }) |owner_p| {
+            for ([_][]const u8{ "src/encoder.zig", "packages/quickmlx/src/mlx.zig", "src/op_contract/root.zig", "src/op_contract/public.zig", "src/replay.zig" }) |owner_p| {
                 try zc.rules.checkBytes(a, owner_p, dt_src, &single_t, NO_ALLOW, &st_t, &r_t);
             }
             try st_t.finalize(a, &single_t, NO_ALLOW, &r_t);
@@ -644,7 +652,7 @@ test "OA-V1, OA-V1-W, OA-V1-Z2: validate* camel_prefix semantics, witness refusa
             defer st_t.deinit(a);
             var r_bad_t: zc.Report = .{};
             defer r_bad_t.deinit(a);
-            for ([_][]const u8{ "src/encoder.zig", "packages/quickmlx/src/mlx.zig", "src/op_contract/root.zig", "src/replay.zig" }) |owner_p| {
+            for ([_][]const u8{ "src/encoder.zig", "packages/quickmlx/src/mlx.zig", "src/op_contract/root.zig", "src/op_contract/public.zig", "src/replay.zig" }) |owner_p| {
                 try zc.rules.checkBytes(a, owner_p, "pub const ok = 1;\n", &single_t, NO_ALLOW, &st_t, &r_bad_t);
             }
             try zc.rules.checkBytes(a, "packages/groups/ops/src/ops.zig", dt_src, &single_t, NO_ALLOW, &st_t, &r_bad_t);
