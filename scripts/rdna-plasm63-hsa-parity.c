@@ -4,9 +4,10 @@
 // Self-contained float64 references (no external ROCm/plasm source dependency).
 // - Tests every c2048 kernel at BOTH C=2048 and C=2011 (16 spread rows covering 0..C-1 including first & last).
 // - Tests pf_moe_topk & pf_moe_group across C=1..16384 (ties, skewed experts, identical runs, multi-block
-//   1024-token boundaries, bit-exact group check, OOB guards, and planted swap/mismatch negative checks).
-// - Tests ALL 3 MoE expert quant pairs (iq4xs+q5k, q4k+q5k, q5k+q6k) at C=19 and C=8192 (feeding GPU
-//   pf_moe_group output directly into hgu -> hdn -> combine_h, verifying 16 spread tokens incl. 0 & 8191).
+//   1024-token boundaries, bit-exact group check, OOB guards, and planted topk-perturb & group-swap negative checks).
+// - Tests MoE expert quant pairs at C=19 (iq4xs+q5k, q4k+q6k, q5k+q5k) and at C=8192 (iq4xs+q5k, q4k+q5k,
+//   q5k+q6k), feeding GPU pf_moe_group output directly into hgu -> hdn -> combine_h and verifying 16 spread
+//   tokens including 0 and C-1.
 // - Places a known canary pattern past the end of every output buffer and fails if any guard byte changes.
 // - Reports BOTH output RMS relative error (||got - ref||_2 / ||ref||_2) AND max abs-sum relative error
 //   (max_i |got_i - ref_i| / sum_k |x_k w_k|), tests small (0.004), normal (1.0), and large (32.0) input
@@ -462,7 +463,7 @@ static void test_moe_topk_and_group(HsaCtx *ctx) {
         for (int r = 0; r < C; r++) {
             for (int e = 0; e < E; e++) logits[(size_t)r * E + e] = rng_f(-4.0f, 4.0f);
         }
-        // Plant deterministic ties on row 0 and row C-1 (lower expert index must win).
+        // Plant deterministic ties on row 0 and row C-1 (the halving tree decides tie order).
         for (int ti = 0; ti < 2; ti++) {
             int r = (ti == 0) ? 0 : (C - 1);
             for (int e = 0; e < E; e++) logits[(size_t)r * E + e] = -12.0f;
@@ -527,6 +528,18 @@ static void test_moe_topk_and_group(HsaCtx *ctx) {
             }
         }
         printf("PASS %-48s rows=%-6d exact_ids=1 max_w_err=%.3e\n", t_tk, C, max_w_err);
+
+        // Planted negative check for pf_moe_topk at C=16384: boosting expert 7 on row C-1 MUST flip top-1!
+        if (C == 16384) {
+            logits[(size_t)(C - 1) * E + 7] = 10.0f;
+            dispatch_sync(ctx, k_topk, grid_tk, 256, &ka_tk, k_topk.karg_sz);
+            if (ids_g[(size_t)(C - 1) * 8 + 0] == tie_exp[0]) {
+                fprintf(stderr, "FAIL: planted logit boost in pf_moe_topk C=16384 unexpectedly PASSED!\n");
+                exit(1);
+            }
+            printf("PASS planted_pf_moe_topk_c16384_perturb_rejected  got_top0=%u expected_ne=%u (expected reject)\n",
+                   ids_g[(size_t)(C - 1) * 8 + 0], tie_exp[0]);
+        }
 
         // 2. Test pf_moe_group on mixed uniform + skewed-12 + identical-row routing (BIT-EXACT!).
         uint32_t *grp_ids = gpu_alloc(ctx, (size_t)slots * 4);

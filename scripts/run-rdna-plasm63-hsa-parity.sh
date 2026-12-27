@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
-# Assemble and link all 22 gfx1151 Wave 1A ROCm/plasm 63fd4bb prefill GEMM & MoE kernels from
-# packages/groups/rdna_{matmul,moe}/kernels/gfx1151/, verify 0 bad decodes and 0 private spills,
-# and run live direct-ROCr HSA parity (including C=2048/2011, C=8192 MoE, small/normal/large
-# amplitudes, OOB output-tail guards, and planted wrong-kernel & late-row rejection).
+# Assemble and link all 24 gfx1151 Wave 1A + Wave 1.5 ROCm/plasm 63fd4bb prefill GEMM, MoE, and
+# MoE-routing (`pf_moe_group`, `pf_moe_topk`) kernels from packages/groups/rdna_{matmul,moe}/kernels/gfx1151/,
+# verify 0 bad decodes and 0 private spills, and run live direct-ROCr HSA parity (C=2048/2011, C=1..16384
+# routing, all 3 MoE pairs at C=8192, small/normal/large amplitudes, OOB output-tail guards, and planted
+# wrong-kernel, late-row, routing-swap, and topk-perturb rejection).
 set -euo pipefail
 
 REPO="$(cd "$(dirname "$0")/.." && pwd)"

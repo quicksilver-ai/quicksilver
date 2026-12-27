@@ -6,7 +6,7 @@ A model with a *mixture of experts* (MoE) has many small networks, the experts, 
 
 ## When to use it
 
-Use it to study or to test the kernels. The runtime of Quicksilver cannot run them. Only the six `63fd4bb` prefill kernels have a recorded run on AMD hardware, on a Strix Halo (`scripts/run-rdna-plasm63-hsa-parity.sh`).
+Use it to study or to test the kernels. The runtime of Quicksilver cannot run them. Only the eight `63fd4bb` prefill kernels have a recorded run on AMD hardware, on a Strix Halo (`scripts/run-rdna-plasm63-hsa-parity.sh`).
 
 The group has no public Zig module. Only its own tests import it.
 
@@ -16,7 +16,7 @@ The group has no public Zig module. Only its own tests import it.
 
 ## Kernels
 
-Each of the 15 older kernels (`c512` prefill, `pf_gemm_moe_combine` and decode) has two source files: one in [kernels/gfx1151/](kernels/gfx1151/) for `gfx1151` (Strix Halo), and one in [kernels/gfx1201/](kernels/gfx1201/) for `gfx1201` (RDNA 4). The six `63fd4bb` prefill kernels have only a `gfx1151` file.
+Each of the 15 older kernels (`c512` prefill, `pf_gemm_moe_combine` and decode) has two source files: one in [kernels/gfx1151/](kernels/gfx1151/) for `gfx1151` (Strix Halo), and one in [kernels/gfx1201/](kernels/gfx1201/) for `gfx1201` (RDNA 4). The eight `63fd4bb` prefill kernels have only a `gfx1151` file.
 
 An expert has three weight matrices: *gate*, *up* and *down*. The name of a kernel shows the weight format, for example `q5k` for the GGUF format Q5_K.
 

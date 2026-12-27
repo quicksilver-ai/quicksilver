@@ -542,7 +542,62 @@ pub const MoeRefError = error{
     OutOfMemory,
 };
 
-/// Single-owner exact CPU reference for `pf_moe_group` (`ROCm/plasm` `63fd4bb`, `1 <= C <= 16384`):
+/// Shared exact count + exclusive-prefix-sum + ascending-token scatter core used by both
+/// `pfMoeGroupPlasm63Ref` (`1 <= C <= 16384`, `einfo[0..512]` only) and `pfMoeGroupRef`
+/// (`1 <= C <= 512`, plus `c512` tile worklists).
+fn pfMoeGroupCore(
+    topk_ids: []const u32,
+    topk_w: []const f32,
+    c: usize,
+    einfo: []u32,
+    slot_tok: []u32,
+    slot_w: []f32,
+    tok_slot: []u32,
+    cnt_out: *[NUM_EXPERTS]u32,
+    off_out: *[NUM_EXPERTS]u32,
+) MoeRefError!void {
+    const total_pairs = c * TOP_K_EXPERTS;
+    if (topk_ids.len < total_pairs or topk_w.len < total_pairs or
+        einfo.len < NUM_EXPERTS * 2 or slot_tok.len < total_pairs or
+        slot_w.len < total_pairs or tok_slot.len < total_pairs)
+    {
+        return MoeRefError.BufferTooSmall;
+    }
+
+    cnt_out.* = @splat(0);
+    for (0..c) |t| {
+        for (0..TOP_K_EXPERTS) |j| {
+            const e = topk_ids[t * TOP_K_EXPERTS + j];
+            if (e >= NUM_EXPERTS) return MoeRefError.InvalidExpertId;
+            for (0..j) |prev| {
+                if (topk_ids[t * TOP_K_EXPERTS + prev] == e) return MoeRefError.DuplicateExpertForToken;
+            }
+            cnt_out[e] += 1;
+        }
+    }
+
+    var acc: u32 = 0;
+    for (0..NUM_EXPERTS) |e| {
+        off_out[e] = acc;
+        acc += cnt_out[e];
+        einfo[2 * e + 0] = off_out[e];
+        einfo[2 * e + 1] = cnt_out[e];
+    }
+
+    var fill: [NUM_EXPERTS]u32 = @splat(0);
+    for (0..c) |t| {
+        for (0..TOP_K_EXPERTS) |j| {
+            const e = topk_ids[t * TOP_K_EXPERTS + j];
+            const s = off_out[e] + fill[e];
+            fill[e] += 1;
+            slot_tok[s] = @intCast(t);
+            slot_w[s] = topk_w[t * TOP_K_EXPERTS + j];
+            tok_slot[t * TOP_K_EXPERTS + j] = s;
+        }
+    }
+}
+
+/// Exact CPU reference for `pf_moe_group` (`ROCm/plasm` `63fd4bb`, `1 <= C <= 16384`):
 /// writes `einfo[0..512]` (`{ u32 off, u32 cnt }[256]`) and groups `(token, expert)` pairs in exact
 /// ascending token order per expert without touching legacy `c512` `tiles_16/tiles_32` worklists.
 pub fn pfMoeGroupPlasm63Ref(
@@ -555,46 +610,9 @@ pub fn pfMoeGroupPlasm63Ref(
     tok_slot: []u32,
 ) MoeRefError!void {
     if (c == 0 or c > MAX_PREFILL_MOE_ROUTE_CHUNK) return MoeRefError.InvalidChunkSize;
-    const total_pairs = c * TOP_K_EXPERTS;
-    if (topk_ids.len < total_pairs or topk_w.len < total_pairs or
-        einfo.len < NUM_EXPERTS * 2 or slot_tok.len < total_pairs or
-        slot_w.len < total_pairs or tok_slot.len < total_pairs)
-    {
-        return MoeRefError.BufferTooSmall;
-    }
-
-    var cnt: [NUM_EXPERTS]u32 = @splat(0);
-    for (0..c) |t| {
-        for (0..TOP_K_EXPERTS) |j| {
-            const e = topk_ids[t * TOP_K_EXPERTS + j];
-            if (e >= NUM_EXPERTS) return MoeRefError.InvalidExpertId;
-            for (0..j) |prev| {
-                if (topk_ids[t * TOP_K_EXPERTS + prev] == e) return MoeRefError.DuplicateExpertForToken;
-            }
-            cnt[e] += 1;
-        }
-    }
-
+    var cnt: [NUM_EXPERTS]u32 = undefined;
     var off: [NUM_EXPERTS]u32 = undefined;
-    var acc: u32 = 0;
-    for (0..NUM_EXPERTS) |e| {
-        off[e] = acc;
-        acc += cnt[e];
-        einfo[2 * e + 0] = off[e];
-        einfo[2 * e + 1] = cnt[e];
-    }
-
-    var fill: [NUM_EXPERTS]u32 = @splat(0);
-    for (0..c) |t| {
-        for (0..TOP_K_EXPERTS) |j| {
-            const e = topk_ids[t * TOP_K_EXPERTS + j];
-            const s = off[e] + fill[e];
-            fill[e] += 1;
-            slot_tok[s] = @intCast(t);
-            slot_w[s] = topk_w[t * TOP_K_EXPERTS + j];
-            tok_slot[t * TOP_K_EXPERTS + j] = s;
-        }
-    }
+    try pfMoeGroupCore(topk_ids, topk_w, c, einfo, slot_tok, slot_w, tok_slot, &cnt, &off);
 }
 
 /// Single-owner CPU reference for `pf_moe_topk` (`ROCm/plasm` `63fd4bb`, `1 <= C <= 16384`):
@@ -658,9 +676,9 @@ pub fn pfMoeTopkRef(
     }
 }
 
-/// Single-owner exact CPU reference for `pf_gemm_moe_group_c512`:
-/// groups `(token, expert)` pairs in ascending token order per expert and builds both dynamic
-/// M-tile worklists (`tiles_16` at `+0x1000`, `tiles_32` at `+0x3000`, counts at `+0x0800/+0x0804`).
+/// Exact CPU reference for `pf_gemm_moe_group_c512`:
+/// delegates count/prefix/scatter to `pfMoeGroupCore` and appends both dynamic M-tile worklists
+/// (`tiles_16` at `+0x1000`, `tiles_32` at `+0x3000`, counts at `+0x0800/+0x0804`).
 pub fn pfMoeGroupRef(
     topk_ids: []const u32,
     topk_w: []const f32,
@@ -671,46 +689,10 @@ pub fn pfMoeGroupRef(
     tok_slot: []u32,
 ) MoeRefError!void {
     if (c == 0 or c > MAX_PREFILL_CHUNK) return MoeRefError.InvalidChunkSize;
-    const total_pairs = c * TOP_K_EXPERTS;
-    if (topk_ids.len < total_pairs or topk_w.len < total_pairs or
-        einfo.len < EINFO_U32_LEN or slot_tok.len < total_pairs or
-        slot_w.len < total_pairs or tok_slot.len < total_pairs)
-    {
-        return MoeRefError.BufferTooSmall;
-    }
-
-    var cnt: [NUM_EXPERTS]u32 = @splat(0);
-    for (0..c) |t| {
-        for (0..TOP_K_EXPERTS) |j| {
-            const e = topk_ids[t * TOP_K_EXPERTS + j];
-            if (e >= NUM_EXPERTS) return MoeRefError.InvalidExpertId;
-            for (0..j) |prev| {
-                if (topk_ids[t * TOP_K_EXPERTS + prev] == e) return MoeRefError.DuplicateExpertForToken;
-            }
-            cnt[e] += 1;
-        }
-    }
-
+    if (einfo.len < EINFO_U32_LEN) return MoeRefError.BufferTooSmall;
+    var cnt: [NUM_EXPERTS]u32 = undefined;
     var off: [NUM_EXPERTS]u32 = undefined;
-    var acc: u32 = 0;
-    for (0..NUM_EXPERTS) |e| {
-        off[e] = acc;
-        acc += cnt[e];
-        einfo[2 * e + 0] = off[e];
-        einfo[2 * e + 1] = cnt[e];
-    }
-
-    var fill: [NUM_EXPERTS]u32 = @splat(0);
-    for (0..c) |t| {
-        for (0..TOP_K_EXPERTS) |j| {
-            const e = topk_ids[t * TOP_K_EXPERTS + j];
-            const s = off[e] + fill[e];
-            fill[e] += 1;
-            slot_tok[s] = @intCast(t);
-            slot_w[s] = topk_w[t * TOP_K_EXPERTS + j];
-            tok_slot[t * TOP_K_EXPERTS + j] = s;
-        }
-    }
+    try pfMoeGroupCore(topk_ids, topk_w, c, einfo, slot_tok, slot_w, tok_slot, &cnt, &off);
 
     // Dynamic M-tile worklists for BM=16 (+0x1000) and BM=32 (+0x3000).
     inline for (.{
@@ -1241,7 +1223,7 @@ test "quickgroup-rdna-moe: plasm63 pf_moe_topk + pf_moe_group CPU reference (tie
     var prng = std.Random.DefaultPrng.init(0x5153_524f_5554_4531);
     const rng = prng.random();
     for (logits) |*v| v.* = (rng.float(f32) - 0.5) * 6.0;
-    // Plant an exact 4-way tie on row 0 among experts {5, 17, 130, 250}: lower indices must win in order.
+    // Plant an exact 4-way tie on row 0 among experts {5, 17, 130, 250}: the halving tree decides tie order.
     for (0..NUM_EXPERTS) |e| logits[e] = -10.0;
     logits[5] = 4.0;
     logits[17] = 4.0;

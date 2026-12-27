@@ -875,12 +875,13 @@ int main(int argc, char **argv) {
     // 1. GDN + conv_c: very short chunks (N=1, N=2 verifying partial old-state carry!) + full N=2048 & N=2011
     test_gdn_and_conv(&ctx, 1, 1);
     test_gdn_and_conv(&ctx, 2, 1);
-    test_gdn_and_conv(&ctx, 2048, 0);
+    test_gdn_and_conv(&ctx, 2048, 1);
     test_gdn_and_conv(&ctx, 2011, 1);
 
-    // 2. PLE conv: very short chunks (N=1, N=8 verifying partial 9-row state carry!) + N=2011
+    // 2. PLE conv: very short chunks (N=1, N=8 verifying partial 9-row state carry!) + full N=2048 & N=2011
     test_ple_conv_short_or_long(&ctx, 1);
     test_ple_conv_short_or_long(&ctx, 8);
+    test_ple_conv_short_or_long(&ctx, 2048);
     test_ple_conv_short_or_long(&ctx, 2011);
 
     // 3. HC combine+norm, hc_silu, ple_gate, rowdot, rowcopy at N=2048 & N=2011
