@@ -1575,13 +1575,8 @@ pub fn synthesizeFromMonorepoClosure(
         sub_m.build_script = wrapped;
     }
 
-    if (sub_m.security_policy) |*sp| {
-        for (sp.waive.items) |*wv| {
-            const prefixed = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ norm_sub, wv.path });
-            allocator.free(wv.path);
-            wv.path = prefixed;
-        }
-    }
+    // Paths under `security.waive:` already start at the root of the closure, as a package in a
+    // subfolder of its repository writes them for `qpk publish`.
 
     const yaml_out = try serializeWithKindAndHeaderAlloc(allocator, &sub_m);
     errdefer allocator.free(yaml_out);
@@ -1946,7 +1941,7 @@ test "error-path: synthesizeFromMonorepoClosure" {
         \\      linux: make lib
         \\security:
         \\  waive:
-        \\    - path: tools/setup.sh
+        \\    - path: packages/subpkg/tools/setup.sh
         \\      sha256: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
         \\      reason: reviewed
         \\
