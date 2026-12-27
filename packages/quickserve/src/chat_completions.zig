@@ -291,9 +291,9 @@ fn writeChatLogprobsContent(
     try w.writeAll("]}");
 }
 
-fn writeChatSseChunk(
-    arena: Allocator,
-    bw: *std.http.BodyWriter,
+fn formatChatSseChunk(
+    scratch: Allocator,
+    w: *std.Io.Writer,
     tok: *const tokenizer.Tokenizer,
     id: []const u8,
     created: i64,
@@ -305,7 +305,6 @@ fn writeChatSseChunk(
     top_logprobs_limit: u8,
     finish_reason: ?[]const u8,
 ) !void {
-    const w = &bw.writer;
     try w.writeAll("data: {\"id\":");
     try std.json.Stringify.encodeJsonString(id, .{}, w);
     try w.print(",\"object\":\"chat.completion.chunk\",\"created\":{d},\"model\":", .{created});
@@ -331,7 +330,7 @@ fn writeChatSseChunk(
     try w.writeAll("},\"logprobs\":");
     if (logprob) |lp| {
         const snaps = [_]stream_bridge.LogprobSnapshot{lp};
-        try writeChatLogprobsContent(arena, w, tok, &snaps, top_logprobs_limit);
+        try writeChatLogprobsContent(scratch, w, tok, &snaps, top_logprobs_limit);
     } else {
         try w.writeAll("null");
     }
@@ -342,29 +341,25 @@ fn writeChatSseChunk(
         try w.writeAll("null");
     }
     try w.writeAll("}]}\n\n");
-    try bw.writer.flush();
-    try bw.flush();
 }
 
-fn writeChatUsageSseChunk(
-    bw: *std.http.BodyWriter,
-    id: []const u8,
-    created: i64,
-    model: []const u8,
-    prompt_tokens: u32,
-    completion_tokens: u32,
-) !void {
-    const w = &bw.writer;
-    try w.writeAll("data: {\"id\":");
-    try std.json.Stringify.encodeJsonString(id, .{}, w);
-    try w.print(",\"object\":\"chat.completion.chunk\",\"created\":{d},\"model\":", .{created});
-    try std.json.Stringify.encodeJsonString(model, .{}, w);
-    try w.print(
-        ",\"choices\":[],\"usage\":{{\"prompt_tokens\":{d},\"completion_tokens\":{d},\"total_tokens\":{d}}}}}\n\n",
-        .{ prompt_tokens, completion_tokens, @as(u64, prompt_tokens) + completion_tokens },
-    );
-    try bw.writer.flush();
-    try bw.flush();
+pub fn emitChatDelta(
+    stream: *openai.SseStream,
+    tok: *const tokenizer.Tokenizer,
+    role: ?[]const u8,
+    reasoning_content: ?[]const u8,
+    content: ?[]const u8,
+    logprob: ?stream_bridge.LogprobSnapshot,
+    top_logprobs_limit: u8,
+) openai.EmitError!void {
+    const f = stream.beginFrame();
+    formatChatSseChunk(f.scratch, f.writer, tok, stream.id, stream.created, stream.model, role, reasoning_content, content, logprob, top_logprobs_limit, null) catch |err| {
+        stream.abortFrame();
+        return switch (err) {
+            error.OutOfMemory, error.WriteFailed => error.OutOfMemory,
+        };
+    };
+    try stream.flushFrame();
 }
 
 fn writeToolCallObject(
@@ -386,34 +381,33 @@ fn writeToolCallObject(
     try w.writeAll("}}");
 }
 
-fn writeChatToolCallSseChunk(
-    bw: *std.http.BodyWriter,
-    id: []const u8,
-    created: i64,
-    model: []const u8,
+fn emitChatToolCallDelta(
+    stream: *openai.SseStream,
     index: usize,
     call_id: []const u8,
     tc: tokenizer.ParsedToolCall,
-) !void {
-    const w = &bw.writer;
-    try w.writeAll("data: {\"id\":");
-    try std.json.Stringify.encodeJsonString(id, .{}, w);
-    try w.print(",\"object\":\"chat.completion.chunk\",\"created\":{d},\"model\":", .{created});
-    try std.json.Stringify.encodeJsonString(model, .{}, w);
-    try w.writeAll(",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[");
-    try writeToolCallObject(w, index, call_id, tc);
-    try w.writeAll("]},\"logprobs\":null,\"finish_reason\":null}]}\n\n");
-    try bw.writer.flush();
-    try bw.flush();
+) openai.EmitError!void {
+    const f = stream.beginFrame();
+    const ok = blk: {
+        f.writer.writeAll("data: {\"id\":") catch break :blk false;
+        std.json.Stringify.encodeJsonString(stream.id, .{}, f.writer) catch break :blk false;
+        f.writer.print(",\"object\":\"chat.completion.chunk\",\"created\":{d},\"model\":", .{stream.created}) catch break :blk false;
+        std.json.Stringify.encodeJsonString(stream.model, .{}, f.writer) catch break :blk false;
+        f.writer.writeAll(",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[") catch break :blk false;
+        writeToolCallObject(f.writer, index, call_id, tc) catch break :blk false;
+        f.writer.writeAll("]},\"logprobs\":null,\"finish_reason\":null}]}\n\n") catch break :blk false;
+        break :blk true;
+    };
+    if (!ok) {
+        stream.abortFrame();
+        return error.OutOfMemory;
+    }
+    try stream.flushFrame();
 }
 
 const ChatSseEmitter = struct {
-    arena: Allocator,
-    bw: *std.http.BodyWriter,
+    stream: *openai.SseStream,
     tok: *const tokenizer.Tokenizer,
-    id: []const u8,
-    created: i64,
-    model: []const u8,
     has_think_split: bool,
     top_logprobs_limit: u8,
 
@@ -423,7 +417,7 @@ const ChatSseEmitter = struct {
         content_text: []const u8,
         logprob: ?stream_bridge.LogprobSnapshot,
         _: usize,
-    ) !void {
+    ) openai.EmitError!void {
         const rc_opt: ?[]const u8 = if (reasoning_text.len > 0) reasoning_text else null;
         // Preserve `"delta":{"content":""}` on held logprob chunks for models without a
         // `<think>`/`</think>` pair; emit `"delta":{}` for think-pair models so boundary
@@ -434,7 +428,7 @@ const ChatSseEmitter = struct {
             ""
         else
             null;
-        try writeChatSseChunk(self.arena, self.bw, self.tok, self.id, self.created, self.model, null, rc_opt, c_opt, logprob, self.top_logprobs_limit, null);
+        try emitChatDelta(self.stream, self.tok, null, rc_opt, c_opt, logprob, self.top_logprobs_limit);
     }
 };
 
@@ -510,6 +504,7 @@ const HeldToolDelta = struct {
 /// `\n<tool_call>...` matches non-streaming (`content: null`), and holds Muse `<|message|>` /
 /// Inkling `<|content_thinking|>` channel blocks so channel headers/thinking never leak.
 const ToolChatSseEmitter = struct {
+    arena: Allocator,
     base: ChatSseEmitter,
     dialect: tokenizer.ToolDialect = .qwen,
     passthrough: []const reasoning.PassthroughToken = &.{},
@@ -519,7 +514,7 @@ const ToolChatSseEmitter = struct {
     holding: bool = false,
     emitted_any_content: bool = false,
 
-    pub fn flushHeldAsContent(self: *@This()) !void {
+    pub fn flushHeldAsContent(self: *@This()) openai.EmitError!void {
         for (self.held.items) |h| {
             if (h.text.len > 0) self.emitted_any_content = true;
             try self.base.emitDelta("", h.text, h.logprob, h.offset);
@@ -533,9 +528,9 @@ const ToolChatSseEmitter = struct {
     /// Flush held deltas at end-of-stream when no tool calls parsed, stripping any
     /// passed-through special tokens and Muse/Inkling channel framing so special tokens
     /// never leak into `content`.
-    pub fn flushHeldAtEof(self: *@This()) !void {
+    pub fn flushHeldAtEof(self: *@This()) openai.EmitError!void {
         if (self.dialect == .muse or self.dialect == .inkling or self.passthrough.len > 0) {
-            const cleaned = try cleanNonToolFallbackAlloc(self.base.arena, self.dialect, self.pending.items, self.passthrough);
+            const cleaned = try cleanNonToolFallbackAlloc(self.arena, self.dialect, self.pending.items, self.passthrough);
             if (std.mem.eql(u8, cleaned, self.pending.items)) {
                 try self.flushHeldAsContent();
                 return;
@@ -591,21 +586,21 @@ const ToolChatSseEmitter = struct {
         content_text: []const u8,
         logprob: ?stream_bridge.LogprobSnapshot,
         offset: usize,
-    ) !void {
+    ) openai.EmitError!void {
         if (content_text.len == 0) {
             if (reasoning_text.len > 0 or (!self.holding and logprob != null)) {
                 try self.base.emitDelta(reasoning_text, "", logprob, offset);
             } else if (self.holding and logprob != null) {
-                try self.held.append(self.base.arena, .{ .text = "", .logprob = logprob, .offset = offset });
+                try self.held.append(self.arena, .{ .text = "", .logprob = logprob, .offset = offset });
             }
             return;
         }
         if (reasoning_text.len > 0) {
             try self.base.emitDelta(reasoning_text, "", null, offset);
         }
-        const copy = try self.base.arena.dupe(u8, content_text);
-        try self.pending.appendSlice(self.base.arena, copy);
-        try self.held.append(self.base.arena, .{ .text = copy, .logprob = logprob, .offset = offset });
+        const copy = try self.arena.dupe(u8, content_text);
+        try self.pending.appendSlice(self.arena, copy);
+        try self.held.append(self.arena, .{ .text = copy, .logprob = logprob, .offset = offset });
         if (!self.emitted_any_content and std.mem.trim(u8, self.pending.items, " \t\r\n").len == 0) {
             self.holding = true;
             return;
@@ -961,151 +956,181 @@ pub fn handleChatCompletions(
     const passthrough = resolveDialectPassthrough(tok, active_dialect, &pt_buf);
 
     if (chat_req.stream) {
-        var stream_completed = false;
-        defer if (!stream_completed) {
-            // Never keep a connection alive after an unterminated chunked SSE response.
-            req.head.keep_alive = false;
-        };
-
         var stream_buf: [4096]u8 = undefined;
-        var bw = req.respondStreaming(&stream_buf, .{
-            .respond_options = .{
-                .status = .ok,
-                .extra_headers = &.{
-                    .{ .name = "content-type", .value = "text/event-stream; charset=utf-8" },
-                    .{ .name = "cache-control", .value = "no-cache" },
-                    .{ .name = "x-accel-buffering", .value = "no" },
-                },
-            },
-        }) catch {
-            gen.finish = .disconnected;
-            return;
-        };
+        var stream = openai.SseStream.begin(
+            req,
+            &gen,
+            gpa,
+            &stream_buf,
+            .chat,
+            chat_id,
+            created,
+            chat_req.model,
+            chat_req.include_usage,
+        ) orelse return;
+        defer stream.deinit();
 
         // OpenAI chat SSE begins with an assistant role delta chunk.
-        writeChatSseChunk(arena, &bw, tok, chat_id, created, chat_req.model, "assistant", null, "", null, chat_req.top_logprobs, null) catch {
-            gen.finish = .disconnected;
+        emitChatDelta(&stream, tok, "assistant", null, "", null, chat_req.top_logprobs) catch |err| {
+            stream.finish(if (err == error.WriteFailed)
+                .{ .disconnected = null }
+            else
+                .{ .failed = .{ .diag_kind = .failed } });
             return;
         };
 
         const base_emitter: ChatSseEmitter = .{
-            .arena = arena,
-            .bw = &bw,
+            .stream = &stream,
             .tok = tok,
-            .id = chat_id,
-            .created = created,
-            .model = chat_req.model,
             .has_think_split = think_split != null,
             .top_logprobs_limit = chat_req.top_logprobs,
         };
 
-        var summary: openai.StreamSummary = undefined;
-        var final_finish_reason: []const u8 = "stop";
         if (!parse_tools_active) {
             // Zero-overhead fast path when no tools are active (or template dialect is unknown):
             // no buffering, no text scanning, byte-identical output.
-            summary = openai.drainStream(arena, &gen, tok, chat_req.sampling.stops, 0, think_split, base_emitter) catch return;
-            final_finish_reason = summary.finish_reason;
-        } else {
-            var tool_emitter: ToolChatSseEmitter = .{
-                .base = base_emitter,
-                .dialect = active_dialect,
-                .passthrough = passthrough,
-            };
-            summary = openai.drainStreamWithPassthrough(arena, &gen, tok, chat_req.sampling.stops, 0, think_split, passthrough, &tool_emitter) catch return;
-            final_finish_reason = summary.finish_reason;
-
-            // Preserve engine failure or cancellation before inspecting tool calls.
-            const engine_aborted = std.mem.eql(u8, summary.finish_reason, "error") or
-                std.mem.eql(u8, summary.finish_reason, "cancelled");
-            const parsed_opt: ?tokenizer.ParsedToolResult = if (!engine_aborted and
-                tool_emitter.pending.items.len > 0 and
-                tokenizer.shouldParseToolCalls(summary.finish_details))
-                tokenizer.parseToolCallsFromContentAlloc(
-                    arena,
-                    tool_emitter.pending.items,
-                    chat_req.tools_json,
-                    chat_req.allow_parallel_tools,
-                    textEndFrom(summary.finish_reason, summary.stopped_by_seq),
-                ) catch return
-            else
-                null;
-            const calls_opt: ?[]tokenizer.ParsedToolCall = if (parsed_opt) |pr| pr.calls else null;
-
-            var forced_tool_unfulfilled = false;
-            if (!engine_aborted) {
-                if (chat_req.forced_tool) |ft| {
-                    if (!std.mem.eql(u8, summary.finish_reason, "length") and !forcedToolSatisfied(ft, calls_opt)) {
-                        // Follow quickserve's single stream-failure contract (README):
-                        // fall through to the shared `finish_reason: "error"` closing sequence below.
-                        gen.finish = .failed;
-                        final_finish_reason = "error";
-                        forced_tool_unfulfilled = true;
+            switch (openai.drainStream(arena, &gen, tok, chat_req.sampling.stops, 0, think_split, base_emitter)) {
+                .ok => |res| {
+                    if (std.mem.eql(u8, res.summary.finish_reason, "error")) {
+                        stream.finish(.{ .failed = .{
+                            .diag_kind = res.diag_kind,
+                            .terminal = res.terminal,
+                        } });
+                    } else {
+                        stream.finish(.{ .completed = .{
+                            .finish_reason = res.summary.finish_reason,
+                            .diag_kind = res.diag_kind,
+                            .terminal = res.terminal,
+                            .prompt_tokens = res.summary.prompt_tokens,
+                            .completion_tokens = res.summary.completion_tokens,
+                        } });
                     }
-                }
+                },
+                .server_error => |term| stream.finish(.{ .failed = .{
+                    .diag_kind = .failed,
+                    .terminal = term,
+                } }),
+                .disconnected => |term| stream.finish(.{ .disconnected = term }),
             }
-
-            if (!forced_tool_unfulfilled) {
-                if (parsed_opt) |pr| {
-                    const visible = stripPassthroughMarkersAlloc(arena, pr.content, passthrough) catch {
-                        gen.finish = .failed;
-                        return;
-                    };
-                    if (visible.len > 0) {
-                        writeChatSseChunk(arena, &bw, tok, chat_id, created, chat_req.model, null, null, visible, null, chat_req.top_logprobs, null) catch {
-                            gen.finish = .disconnected;
-                            return;
-                        };
-                    }
-                    for (pr.calls, 0..) |tc, idx| {
-                        var call_id_buf: [48]u8 = undefined;
-                        const call_id = std.fmt.bufPrint(&call_id_buf, "call_{d}_{d}", .{ gen.req_id, idx }) catch "call_0_0";
-                        writeChatToolCallSseChunk(&bw, chat_id, created, chat_req.model, idx, call_id, tc) catch {
-                            gen.finish = .disconnected;
-                            return;
-                        };
-                    }
-                    final_finish_reason = tokenizer.toolCallFinishReason(summary.finish_reason);
-                } else if (!engine_aborted and tool_emitter.held.items.len > 0) {
-                    tool_emitter.flushHeldAtEof() catch {
-                        gen.finish = .disconnected;
-                        return;
-                    };
-                }
-            }
+            return;
         }
 
-        writeChatSseChunk(arena, &bw, tok, chat_id, created, chat_req.model, null, null, null, null, chat_req.top_logprobs, final_finish_reason) catch {
-            gen.finish = .disconnected;
-            return;
+        var tool_emitter: ToolChatSseEmitter = .{
+            .arena = arena,
+            .base = base_emitter,
+            .dialect = active_dialect,
+            .passthrough = passthrough,
         };
-        if (std.mem.eql(u8, final_finish_reason, "error")) {
-            openai.endFailedSseStream(req, &bw, &gen);
+        const drained = switch (openai.drainStreamWithPassthrough(arena, &gen, tok, chat_req.sampling.stops, 0, think_split, passthrough, &tool_emitter)) {
+            .ok => |res| res,
+            .server_error => |term| {
+                stream.finish(.{ .failed = .{ .diag_kind = .failed, .terminal = term } });
+                return;
+            },
+            .disconnected => |term| {
+                stream.finish(.{ .disconnected = term });
+                return;
+            },
+        };
+
+        if (std.mem.eql(u8, drained.summary.finish_reason, "error")) {
+            stream.finish(.{ .failed = .{
+                .diag_kind = drained.diag_kind,
+                .terminal = drained.terminal,
+            } });
             return;
         }
-        if (chat_req.include_usage) {
-            writeChatUsageSseChunk(&bw, chat_id, created, chat_req.model, summary.prompt_tokens, summary.completion_tokens) catch {
-                gen.finish = .disconnected;
+        if (std.mem.eql(u8, drained.summary.finish_reason, "cancelled")) {
+            stream.finish(.{ .completed = .{
+                .finish_reason = drained.summary.finish_reason,
+                .diag_kind = drained.diag_kind,
+                .terminal = drained.terminal,
+                .prompt_tokens = drained.summary.prompt_tokens,
+                .completion_tokens = drained.summary.completion_tokens,
+            } });
+            return;
+        }
+
+        const parsed_opt: ?tokenizer.ParsedToolResult = if (tool_emitter.pending.items.len > 0 and
+            tokenizer.shouldParseToolCalls(drained.summary.finish_details))
+            tokenizer.parseToolCallsFromContentAlloc(
+                arena,
+                tool_emitter.pending.items,
+                chat_req.tools_json,
+                chat_req.allow_parallel_tools,
+                textEndFrom(drained.summary.finish_reason, drained.summary.stopped_by_seq),
+            ) catch {
+                stream.finish(.{ .failed = .{
+                    .diag_kind = .failed,
+                    .terminal = drained.terminal,
+                } });
+                return;
+            }
+        else
+            null;
+        const calls_opt: ?[]tokenizer.ParsedToolCall = if (parsed_opt) |pr| pr.calls else null;
+
+        if (chat_req.forced_tool) |ft| {
+            if (!std.mem.eql(u8, drained.summary.finish_reason, "length") and !forcedToolSatisfied(ft, calls_opt)) {
+                stream.finish(.{ .failed = .{
+                    .diag_kind = .failed,
+                    .terminal = drained.terminal,
+                } });
+                return;
+            }
+        }
+
+        var final_finish_reason = drained.summary.finish_reason;
+        if (parsed_opt) |pr| {
+            const visible = stripPassthroughMarkersAlloc(arena, pr.content, passthrough) catch {
+                stream.finish(.{ .failed = .{ .diag_kind = .failed, .terminal = drained.terminal } });
+                return;
+            };
+            if (visible.len > 0) {
+                emitChatDelta(&stream, tok, null, null, visible, null, chat_req.top_logprobs) catch |err| {
+                    stream.finish(if (err == error.WriteFailed)
+                        .{ .disconnected = drained.terminal }
+                    else
+                        .{ .failed = .{ .diag_kind = .failed, .terminal = drained.terminal } });
+                    return;
+                };
+            }
+            for (pr.calls, 0..) |tc, idx| {
+                var call_id_buf: [48]u8 = undefined;
+                const call_id = std.fmt.bufPrint(&call_id_buf, "call_{d}_{d}", .{ gen.req_id, idx }) catch "call_0_0";
+                emitChatToolCallDelta(&stream, idx, call_id, tc) catch |err| {
+                    stream.finish(if (err == error.WriteFailed)
+                        .{ .disconnected = drained.terminal }
+                    else
+                        .{ .failed = .{ .diag_kind = .failed, .terminal = drained.terminal } });
+                    return;
+                };
+            }
+            final_finish_reason = tokenizer.toolCallFinishReason(drained.summary.finish_reason);
+        } else if (tool_emitter.held.items.len > 0) {
+            tool_emitter.flushHeldAtEof() catch |err| {
+                stream.finish(if (err == error.WriteFailed)
+                    .{ .disconnected = drained.terminal }
+                else
+                    .{ .failed = .{ .diag_kind = .failed, .terminal = drained.terminal } });
                 return;
             };
         }
-        bw.writer.writeAll("data: [DONE]\n\n") catch {
-            gen.finish = .disconnected;
-            return;
-        };
-        bw.end() catch {
-            gen.finish = .disconnected;
-            return;
-        };
-        stream_completed = true;
+
+        stream.finish(.{ .completed = .{
+            .finish_reason = final_finish_reason,
+            .diag_kind = drained.diag_kind,
+            .terminal = drained.terminal,
+            .prompt_tokens = drained.summary.prompt_tokens,
+            .completion_tokens = drained.summary.completion_tokens,
+        } });
         return;
     }
 
     const collected = switch (if (!parse_tools_active)
         openai.collectNonStreaming(arena, &gen, tok, chat_req.sampling.stops, "", think_split)
     else
-        openai.collectNonStreamingWithPassthrough(arena, &gen, tok, chat_req.sampling.stops, "", think_split, passthrough))
-    {
+        openai.collectNonStreamingWithPassthrough(arena, &gen, tok, chat_req.sampling.stops, "", think_split, passthrough)) {
         .ok => |c| c,
         .err => |e| {
             openai.respondError(req, arena, e);
