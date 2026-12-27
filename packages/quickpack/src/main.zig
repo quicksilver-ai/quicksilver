@@ -1039,6 +1039,13 @@ fn runInstallWithGen(
         }
     } else {
         inputs = try resolution.prepare(m);
+        if (offline) {
+            // Only `--weight` gets here. Its files come from the shared store by the digest in the
+            // lock, so the manifest and the patches must still be those of the lock (#1940). The
+            // other packages stay as they are; the store need not hold them.
+            const fm = try resolution.checkFingerprint(&lf, m, triple, null, "qpk");
+            _ = try resolution.preflight(io, &lf, fm.section, m, triple, fm.expected, false, null);
+        }
     }
 
     // Run the pre-download Zig version check ONLY when builds will actually execute
