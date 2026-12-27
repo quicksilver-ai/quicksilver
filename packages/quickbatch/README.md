@@ -131,7 +131,7 @@ prefill step: 1, requests: 1, tokens: 3
 
 ## How it works
 
-- A request waits until a slot and enough cache pages are free. Requests with a higher priority usually go first, and a request that waits for a long time moves up. While another prompt is being processed, a short prompt can go before both.
+- A request waits until a slot and enough cache pages are free. Requests with a higher priority usually go first. While another prompt is being processed, a short prompt can go before them. A request that has waited for a long time goes before both.
 - Prompts are processed in parts. Between two parts, the scheduler gives running requests decode steps, so they do not stall.
 - When a request ends, its full cache pages stay available until the memory is needed. A later request with the same start reuses them and has less prompt work. A model with recurrent state can reuse them only where you recorded a checkpoint.
 
