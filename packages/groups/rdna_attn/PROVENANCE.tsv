@@ -1,4 +1,4 @@
-# Status: NOT VERIFIED ON HARDWARE (pending live Strix Halo HSA parity run; gfx1201 is build-and-inspect only).
+# Status: Legacy 03a86340 kernels NOT VERIFIED ON HARDWARE via standalone runner; Wave 1B 63fd4bb gfx1151 kernels VERIFIED ON LIVE STRIX HALO via scripts/run-rdna-plasm63-pf-aux-hsa-parity.sh (gfx1201 is build-and-inspect only).
 # `kernels/gfx1151/qsa_score.s` is verbatim from upstream (`sha256` matches upstream).
 # `kernels/gfx1151/qsa_topk.s` (upstream sha256 a638242a1b24cff590d60a69526ae5698fdc469f15130f145a2051d0223eed41) adds
 # deterministic lowest-index tie-breaking `(score DESC, index ASC)` in mode 1 bitonic sort to match mode 2 radix and Metal O9.
@@ -7,6 +7,9 @@
 # derived GFX12 ISA translations produced by upstream `arch/gfx1151/engines/qwen4ctx/gfx12_asm.py` at the pinned commit
 # (with the same mode 1 lowest-index tie-breaking fix in `qsa_topk.s`);
 # their `sha256` columns record the local file digests.
+# Wave 1B (`63fd4bb`) files are generated deterministically by `scripts/gen-rdna-plasm63-pf-aux.py` from upstream
+# `gen_pf_qsa_fattn.py`, `gen_qsa_attn_pf_i8.py`, `gen_pf.py`, `qsa_{qk_rope,attn,attn_pf}.s` (`QSA_KV_F16=1`, inlined
+# rope includes, `_kv16` entry symbols), and `gfx12_asm.py`.
 local_path	source_repo	commit_sha	source_path	license	sha256
 kernels/gfx1151/qsa_topk.s	ROCm/plasm	03a86340fd07f29eeaeb0d4f21139b60143998b2	arch/gfx1151/engines/qwen4ctx/qsa_topk.s	MIT	e24b96f6334a62669fba542fea1621f872d6d62c1223fca49f74c9550a853bf7
 kernels/gfx1201/qsa_topk.s	ROCm/plasm	03a86340fd07f29eeaeb0d4f21139b60143998b2	arch/gfx1151/engines/qwen4ctx/qsa_topk.s	MIT	ebf25f22bf758a8a4544564ff0c25c9ad12951d55e889ef97c32aabb27da6cd1
@@ -18,3 +21,9 @@ kernels/gfx1151/qsa_combine.s	ROCm/plasm	03a86340fd07f29eeaeb0d4f21139b60143998b
 kernels/gfx1201/qsa_combine.s	ROCm/plasm	03a86340fd07f29eeaeb0d4f21139b60143998b2	arch/gfx1151/engines/qwen4ctx/qsa_combine.s	MIT	5ae40dcacc39986ee83637e8520369aea8309b20697aea53134e4fd12a06ca2a
 kernels/gfx1151/qsa_attn_pf.s	ROCm/plasm	03a86340fd07f29eeaeb0d4f21139b60143998b2	arch/gfx1151/engines/qwen4ctx/qsa_attn_pf.s	MIT	d01851f32cca460661a1d8e1cdcb13898f0016bd770886a9388866cad125b984
 kernels/gfx1201/qsa_attn_pf.s	ROCm/plasm	03a86340fd07f29eeaeb0d4f21139b60143998b2	arch/gfx1151/engines/qwen4ctx/qsa_attn_pf.s	MIT	91475eb4336d06b0c0d55fca79568730a9e41674695af27451c9bb154f6f023f
+kernels/gfx1151/pf_qsa_fattn_kv16.s	ROCm/plasm	63fd4bb1407148209e4ceb8939e872fa95b6218f	arch/gfx1151/engines/qwen4ctx/gen_pf_qsa_fattn.py	MIT	01116946a304c89175f04f29e5ac671ee5f7a31e8eb341180c9d113f227862d4
+kernels/gfx1151/qsa_qk_rope_kv16.s	ROCm/plasm	63fd4bb1407148209e4ceb8939e872fa95b6218f	arch/gfx1151/engines/qwen4ctx/qsa_qk_rope.s	MIT	ca011e8425b7c61edde7f7bed1d284da7e94fd838e922ebd81912b7dec760b11
+kernels/gfx1151/qsa_attn_kv16.s	ROCm/plasm	63fd4bb1407148209e4ceb8939e872fa95b6218f	arch/gfx1151/engines/qwen4ctx/qsa_attn.s	MIT	e715176fd40072b31954d8c43205c0bdcf1613f158d67e627510ec376bd6d209
+kernels/gfx1201/qsa_qk_rope_kv16.s	ROCm/plasm	63fd4bb1407148209e4ceb8939e872fa95b6218f	arch/gfx1151/engines/qwen4ctx/qsa_qk_rope.s	MIT	a6faccdb7fc926e7be6ec8210b9700b47bf871e75f6369d91818b1b23fc9ff16
+kernels/gfx1201/qsa_attn_kv16.s	ROCm/plasm	63fd4bb1407148209e4ceb8939e872fa95b6218f	arch/gfx1151/engines/qwen4ctx/qsa_attn.s	MIT	0b8fb73bd3282d2507ed7c56f43dfcc6028a4aa104a9d38d518b4b492a162a1d
+kernels/gfx1201/qsa_attn_pf_kv16.s	ROCm/plasm	63fd4bb1407148209e4ceb8939e872fa95b6218f	arch/gfx1151/engines/qwen4ctx/qsa_attn_pf.s	MIT	aff5b4eb1cd6383298a44dc9bd42fc2009f2a2e1489638738570766f74d2eb79
