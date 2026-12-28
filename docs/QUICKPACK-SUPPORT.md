@@ -140,6 +140,7 @@ qpk add "https://example.org/LICENSE#sha256=$LICENSE_SHA256" --name terms
 - For that check, qpk keeps the list of the archive's members in memory: once with the names, once with the details. If both together are larger than 512 MiB, qpk stops and fails with `ArchiveTooLarge` (`MAX_ARCHIVE_LISTING_BYTES` in `tools.zig`). `limits:` does not change this limit.
 - These failures come after the download staging directory exists, but before qpk creates any extraction staging directory.
 - When a source needs other bounds, set `limits: {entries: N, bytes: N}` on the dependency in `quickpack.yaml`. qpk validates the values and records them in `quickpack.lock`.
+- An archive, a commit or a Hugging Face repository must not hold two names that differ only in upper and lower case, such as `Data` and `data`. qpk refuses it with `PathEscape` on every machine and names both, because the default disk of a Mac treats them as one (`one_tree.zig`). For letters outside `a` to `z`, qpk refuses such a pair only on a machine whose disk treats the two as one. Of a commit, only these count: the files that the package takes, and names that differ from the selected paths only in upper and lower case.
 - qpk copies local directories, so edits to the installed copy do not change the source.
 - After `qpk install <name>`, complete the lock as step 1 of [Upgrade and recover](#upgrade-and-recover) says before a frozen replay.
 
@@ -160,7 +161,7 @@ The rehearsal and these acceptance tests do not certify arbitrary upstream build
 
 ## Signed MLX Python wheels (`mlx-v*-qs.*`)
 
-Prebuilt Apple Silicon wheels for Quicksilver's drop-in `mlx` Python package (`mlx-0.33.0+quicksilver.<N>-cp3{11,12,13}-cp3{11,12,13}-macosx_27_0_arm64.whl`) are built and published by `.github/workflows/release-mlx-wheel.yml` on annotated `mlx-v<ver>-qs.<N>` tags. Each wheel bundles Zig-stripped `libquicksilver.dylib` (`aarch64-macos.27.2`), enforces macOS 27.2+ in both Mach-O `minos` and `mlx/__init__.py` before native libraries load, and requires a passing whole-suite `omlx-suite-receipt.json` on the exact release commit and wheel SHA-256 before publish.
+Prebuilt Apple Silicon wheels for Quicksilver's drop-in `mlx` Python package (`mlx-0.33.0+quicksilver.<N>-cp3{11,12,13}-cp3{11,12,13}-macosx_27_0_arm64.whl`) are built and published by `.github/workflows/release-mlx-wheel.yml` on annotated `mlx-v<ver>-qs.<N>` tags. Each wheel bundles Zig-stripped `libquicksilver.dylib` (`aarch64-macos.27.2`), enforces macOS 27.2+ in both Mach-O `minos` and `mlx/__init__.py` before native libraries load, and requires a passing multi-ABI `omlx-suite-receipt.json` on the exact release commit and wheel SHA-256s before publish (full oMLX compatibility suite on `cp312`, full MLX Python parity suite plus oMLX model-loading tests on `cp311`/`cp313`, and `bindings/mlx/tests/smoke_test.py selfcheck` on all three).
 
 The `qpk-release` GitHub environment deployment branch/tag policy must allow `mlx-v*-qs.*` alongside `qpk-v*` and `qsrv-v*`.
 

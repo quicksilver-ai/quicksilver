@@ -3,13 +3,13 @@
 # Copyright 2026 Quicksilver Contributors (Apache-2.0)
 # Generates Quicksilver Wave 1B AMDGPU assembly units from ROCm/plasm 63fd4bb
 # (Copyright (C) 2026 Advanced Micro Devices, Inc., MIT License).
-"""Reproducibly generate or verify all 19 Wave 1B ROCm/plasm 63fd4bb auxiliary prefill & KV16 QSA `.s` files.
+"""Reproducibly generate or verify all 20 Wave 1B + MTP-pack ROCm/plasm 63fd4bb auxiliary prefill & KV16 QSA `.s` files.
 
 Covers:
-  - `packages/groups/rdna_recurrent` (13 units: 8 `gfx1151`, 5 `gfx1201`):
+  - `packages/groups/rdna_recurrent` (14 units: 8 `gfx1151`, 6 `gfx1201`):
     - `gfx1151`: `pf_gdn_scan_h`, `pf_conv_c`, `pf_hc_cn`, `pf_hc_silu`,
       `pf_misc_{ple_gate,ple_conv,rowdot,rowcopy}`
-    - `gfx1201`: `pf_conv_c`, `pf_misc_{ple_gate,ple_conv,rowdot,rowcopy}`
+    - `gfx1201`: `pf_conv_c`, `pf_misc_{ple_gate,ple_conv,rowdot,rowcopy,mtp_pack}`
   - `packages/groups/rdna_attn` (6 units: 3 `gfx1151`, 3 `gfx1201`):
     - `gfx1151`: `pf_qsa_fattn_kv16` (prefill), `qsa_attn_kv16` (decode split-KV),
       `qsa_qk_rope_kv16` (Q/K norm + RoPE + F16 KV write)
@@ -62,6 +62,7 @@ GEN_PF_RECURRENT_G12 = [
     "pf_misc_ple_conv",
     "pf_misc_rowdot",
     "pf_misc_rowcopy",
+    "pf_misc_mtp_pack",
 ]
 
 GEN_PF_HC_G11 = [
@@ -170,7 +171,7 @@ def main() -> int:
 
     repo_root = Path(__file__).resolve().parent.parent
     outputs = generate_all(args.plasm_dir.resolve())
-    assert len(outputs) == 19, f"Expected 19 Wave 1B .s files, got {len(outputs)}"
+    assert len(outputs) == 20, f"Expected 20 Wave 1B + MTP-pack .s files, got {len(outputs)}"
 
     mismatches = 0
     for rel, content in sorted(outputs.items()):

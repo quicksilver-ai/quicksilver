@@ -1366,19 +1366,16 @@ test "residency #528: terminal GPU fault drops holds and keeps context healthy; 
     }
 }
 
-// ── Test 21 (Residency rev 2.7 D3 Test 2 & Mutant 4): built-in CUDA/HIP/rdna4 hook refusal + zero-hold CB hook ──
+// ── Test 21 (Residency rev 2.7 D3 Test 2 & Mutant 4): built-in HIP hook refusal + zero-hold CB hook ──
 
-test "residency #528 (D3): built-in CUDA/HIP/rdna4 hooks refuse commits cleanly and zero-hold CBs still install the hook" {
+test "residency #528 (D3): a backend without a completion hook refuses commits cleanly and zero-hold CBs still install the hook" {
     const DummyCb = struct {
         fn onDone(_: ?*anyopaque, _: c_int) callconv(.c) void {}
     };
 
-    // Part A: built-in CUDA and HIP `cmdAddCompletedHandler` return UnsupportedOperation
-    // (CUDA records "no completion hook (#295)" in lastError), and committing via CommandBuffer
-    // leaves 0 open holds, 0 GPU holds, 0 inflight_handlers, and 0 leaked CmdState slots.
-    // (`rdna4_hsa` implements live completion hooks as of #310, verified in `src/backend/rdna4_hsa.zig`.)
-    try std.testing.expectError(Error.UnsupportedOperation, hal.cuda.vtable.cmdAddCompletedHandler(@ptrFromInt(0x1), DummyCb.onDone, null));
-    try std.testing.expect(std.mem.indexOf(u8, hal.cuda.vtable.lastError(), "no completion hook (#295)") != null);
+    // Part A: built-in HIP `cmdAddCompletedHandler` returns UnsupportedOperation, and committing
+    // via CommandBuffer leaves 0 open holds, 0 GPU holds, 0 inflight_handlers, and 0 leaked CmdState slots.
+    // (`rdna4_hsa` and `cuda` have completion hooks, tested in `src/backend/{rdna4_hsa,cuda}.zig`.)
     try std.testing.expectError(Error.UnsupportedOperation, hal.hip.vtable.cmdAddCompletedHandler(@ptrFromInt(0x1), DummyCb.onDone, null));
 
     {
@@ -1387,10 +1384,10 @@ test "residency #528 (D3): built-in CUDA/HIP/rdna4 hooks refuse commits cleanly 
         defer hc.destroy();
         const slots_before = qs.encoder.cmdStatesLiveCountForTest();
 
-        var cuda_like_vt = FakeBackend.vt_with_handler;
-        cuda_like_vt.kind = .cuda;
-        cuda_like_vt.cmdAddCompletedHandler = hal.cuda.vtable.cmdAddCompletedHandler;
-        const stream: qs.Stream = .{ .vt = &cuda_like_vt, .raw = @ptrFromInt(0x2000) };
+        var hip_like_vt = FakeBackend.vt_with_handler;
+        hip_like_vt.kind = .hip;
+        hip_like_vt.cmdAddCompletedHandler = hal.hip.vtable.cmdAddCompletedHandler;
+        const stream: qs.Stream = .{ .vt = &hip_like_vt, .raw = @ptrFromInt(0x2000) };
 
         const Res = struct {
             hold: Hold,

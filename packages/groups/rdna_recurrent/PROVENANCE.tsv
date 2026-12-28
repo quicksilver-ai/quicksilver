@@ -1,4 +1,4 @@
-# Status: Legacy 03a86340 kernels NOT VERIFIED ON HARDWARE via standalone runner; Wave 1B 63fd4bb gfx1151 kernels VERIFIED ON LIVE STRIX HALO via scripts/run-rdna-plasm63-pf-aux-hsa-parity.sh (gfx1201 is build-and-inspect only).
+# Status: Legacy 03a86340 kernels NOT VERIFIED ON HARDWARE via standalone runner; Wave 1B 63fd4bb gfx1151 kernels VERIFIED ON LIVE STRIX HALO via scripts/run-rdna-plasm63-pf-aux-hsa-parity.sh; 63fd4bb gfx1201 decode/MTP kernels VERIFIED ON LIVE R9700 via scripts/run-rdna-plasm63-gfx1201-parity.sh.
 # `kernels/gfx1151/pf_gdn_scan.s` is modified from upstream (forward_progress 1 -> 0 to match GFX1151_SPEC); its `sha256` records the local file digest.
 # `kernels/gfx1201/pf_gdn_scan.s` is a derived GFX12 ISA translation produced by upstream
 # `arch/gfx1151/engines/qwen4ctx/gfx12_asm.py` at the pinned commit; its `sha256` records
@@ -31,3 +31,7 @@ kernels/gfx1151/k_dec_hc_comb_norm.s	ROCm/plasm	63fd4bb1407148209e4ceb8939e872fa
 kernels/gfx1151/pf_misc_mtp_pack.s	ROCm/plasm	63fd4bb1407148209e4ceb8939e872fa95b6218f	arch/gfx1151/engines/qwen4ctx/gen_pf.py	MIT	cefd2a761eb22b51859b9f6a687d53cd6a8e43d3fdf959ecc240e80ce0c039f0
 kernels/gfx1151/k_delta128_b4_fast.s	ROCm/plasm	63fd4bb1407148209e4ceb8939e872fa95b6218f	arch/gfx1201/engines/qwen4/kernels/k_delta128_b4_fast.asm	MIT	57e129c217239e5ced84ed89ad5e482d71373325823e82683586b6eae81f616c
 kernels/gfx1151/k_dec_hc_norm.s	ROCm/plasm	63fd4bb1407148209e4ceb8939e872fa95b6218f	arch/gfx1151/engines/qwen4ctx/dec_hc_norm.s	MIT	4679614c2b1c30e873283882d9c31a9877ee40d489983dc155d715df4ce7131b
+kernels/gfx1201/k_delta128_b4_fast.s	ROCm/plasm	63fd4bb1407148209e4ceb8939e872fa95b6218f	arch/gfx1201/engines/qwen4/kernels/k_delta128_b4_fast.asm	MIT	bd67615f86a9c3c3f625a8d5b43adef20153315f3f42528b502625f0bbc4f161
+kernels/gfx1201/k_hc_comb_norm.s	ROCm/plasm	63fd4bb1407148209e4ceb8939e872fa95b6218f	arch/gfx1201/engines/qwen4/kernels/k_hc_comb_norm.asm	MIT	8523c2f81f1c59768f333ec562d645b1d2b72fbc99e78792e57c9dd11aaf89e6
+kernels/gfx1201/k_hc_norm.s	ROCm/plasm	63fd4bb1407148209e4ceb8939e872fa95b6218f	arch/gfx1201/engines/qwen4/kernels/k_hc_norm.asm	MIT	2b104e46b5253164a84b724d581ffd3d7013be628e31e7e10b76c0096c4130cc
+kernels/gfx1201/pf_misc_mtp_pack.s	ROCm/plasm	63fd4bb1407148209e4ceb8939e872fa95b6218f	arch/gfx1151/engines/qwen4ctx/gen_pf.py	MIT	162343b7cc78e86920538ff9f6f76fc319354340651f01375cf0f28c6184be93

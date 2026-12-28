@@ -4,6 +4,7 @@ const Error = @import("../types.zig").Error;
 const H = *anyopaque;
 const Z = [*:0]const u8;
 pub const Driver = struct {
+    cuGetErrorName: *const fn (c_int, *?Z) callconv(.c) c_int,
     cuInit: *const fn (u32) callconv(.c) c_int,
     cuDeviceGet: *const fn (*c_int, c_int) callconv(.c) c_int,
     cuDriverGetVersion: *const fn (*c_int) callconv(.c) c_int,
@@ -28,6 +29,10 @@ pub const Driver = struct {
     cuModuleGetFunction: *const fn (*H, H, Z) callconv(.c) c_int,
     cuFuncGetAttribute: *const fn (*c_int, c_int, H) callconv(.c) c_int,
     cuFuncGetParamInfo: *const fn (H, usize, *usize, *usize) callconv(.c) c_int,
+    cuEventCreate: *const fn (*H, u32) callconv(.c) c_int,
+    cuEventDestroy_v2: *const fn (H) callconv(.c) c_int,
+    cuEventRecord: *const fn (H, H) callconv(.c) c_int,
+    cuEventSynchronize: *const fn (H) callconv(.c) c_int,
     cuLaunchKernel: *const fn (H, u32, u32, u32, u32, u32, u32, u32, H, [*]const *const anyopaque, ?H) callconv(.c) c_int,
 };
 

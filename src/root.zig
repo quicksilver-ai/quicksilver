@@ -325,5 +325,6 @@ test {
     _ = types;
     _ = plugin_boundary;
     _ = backend.rdna4_hsa;
+    _ = backend.cuda;
     _ = backend.metal;
 }

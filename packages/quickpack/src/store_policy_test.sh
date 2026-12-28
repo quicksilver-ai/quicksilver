@@ -537,7 +537,7 @@ reject_fast "$qpk" resolve foo
 grep -q NotRegular log
 rm quickpack.yaml
 
-# QP12: `qpk init` refuses symlinked quickpack.yaml (with or without --force) and symlinked `.quickpack` (no write-through).
+# QP12: `qpk init` refuses symlinked quickpack.yaml, symlinked `.gitignore` (with or without --force), and symlinked `.quickpack` (no write-through).
 mkdir -p "$work/fs2-init" "$work/fs2-outside"
 printf 'keep-victim\n' > "$work/fs2-outside/victim.txt"
 cd "$work/fs2-init"
@@ -548,6 +548,16 @@ reject_fast "$qpk" init --force demo
 grep -q IsSymlink log
 grep -Fxq keep-victim "$work/fs2-outside/victim.txt"
 unlink quickpack.yaml
+ln -s "$work/fs2-outside/victim.txt" .gitignore
+reject_fast "$qpk" init demo
+grep -q IsSymlink log
+test ! -e quickpack.yaml
+grep -Fxq keep-victim "$work/fs2-outside/victim.txt"
+reject_fast "$qpk" init --force demo
+grep -q IsSymlink log
+test ! -e quickpack.yaml
+grep -Fxq keep-victim "$work/fs2-outside/victim.txt"
+unlink .gitignore
 ln -s "$work/fs2-outside" .quickpack
 reject_fast "$qpk" init demo
 grep -q IsSymlink log

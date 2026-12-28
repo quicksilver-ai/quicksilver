@@ -307,6 +307,13 @@ pub const rows = [_]Row{
                 .reason = "std.Thread.spawn for parallel pread file-load worker pool (#1422), not a child process",
                 .remover = "none: in-process OS worker threads",
             },
+            .{
+                .site = .{ .path = "src/backend/cuda.zig", .decl = "Completer.start" },
+                .name = "spawn",
+                .count = 1,
+                .reason = "std.Thread.spawn for the completion thread of one CUDA stream (#309), not a child process",
+                .remover = "none: in-process OS worker thread",
+            },
         },
         .include_tests = false,
         .rule = .{
