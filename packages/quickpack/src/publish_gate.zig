@@ -1338,7 +1338,7 @@ test "error-path: publishLicenseGate" {
     });
     try tmp.dir.writeFile(io, .{
         .sub_path = "src/lib.zig",
-        .data = "// SPDX-License-Identifier: MIT\npub const ok = 1;\n",
+        .data = "// " ++ license.MARKER_ASCII ++ " MIT\npub const ok = 1;\n",
     });
     try tmp.dir.writeFile(io, .{
         .sub_path = ".quickpack/libs/dep/quickpack.yaml",

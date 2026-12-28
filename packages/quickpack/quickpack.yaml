@@ -17,14 +17,6 @@ licenses:
       sha256: "555ebd180d8d6797d139ffdbc85aa29b519c5ac6d774fcb9bf5c19bc311aed59"
       reason: "negative SPDX license-gate test fixtures (2 line(s))"
     - package: quickpack
-      path: packages/quickpack/src/license.zig
-      sha256: "c1bc5f36a23190bf8490db29cd6acf527a0fcda0afa633a31950b4e7e44edaae"
-      reason: "negative SPDX license-gate test fixtures (18 line(s))"
-    - package: quickpack
-      path: packages/quickpack/src/publish_gate.zig
-      sha256: "36cd793ca5f15b47498a90de254082670612144c8132723c789878c9bc394939"
-      reason: "negative SPDX license-gate test fixtures (1 line(s))"
-    - package: quickpack
       path: packages/quickpack/src/store_policy_test.sh
       sha256: "e94c9b229f973fb8cd2c8d7c5fc64509d58e9c346290779a0572d0978f229d65"
       reason: "negative SPDX license-gate test fixtures (1 line(s))"

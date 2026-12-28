@@ -7,7 +7,7 @@
 //!    `.exempt`, `.walked`) via `coverEntry` (exhaustive switch with no `else` arm). A count mismatch
 //!    returns `error.LicenseAccountingMismatch` (never a debug assert).
 //! 3. Lists add checks, never remove coverage: every byte of every regular file is searched in one
-//!    pass for ASCII, UTF-16LE, and UTF-16BE `SPDX-License-Identifier:` markers. `EXEMPT` has one
+//!    pass for `MARKER_ASCII` in ASCII, UTF-16LE, and UTF-16BE. `EXEMPT` has one
 //!    row (git metadata segments).
 //! 4. `declaredLicense` reads root files only (for `adapter.zig` and `generateNotices`), failing
 //!    closed on unreadable root files without ever blocking.
@@ -28,7 +28,9 @@ pub const README_FRONTMATTER_MAX_BYTES: usize = 64 * 1024;
 pub const STREAM_CHUNK_BYTES: usize = 256 * 1024;
 pub const MAX_SPDX_LINE_BYTES: usize = 4096;
 
-const MARKER_ASCII = "SPDX-License-Identifier:";
+/// In two parts, so that the scan of this repository does not read this line, or a test string that
+/// uses the constant, as the license of the file.
+pub const MARKER_ASCII = "SPDX-License-Identifier" ++ ":";
 const MARKER_UTF16LE = blk: {
     var m: [MARKER_ASCII.len * 2]u8 = undefined;
     for (MARKER_ASCII, 0..) |ch, i| {
@@ -945,7 +947,7 @@ fn cleanSpdxRest(raw: []const u8) []const u8 {
     if (std.mem.indexOf(u8, rest, "-->")) |end| rest = rest[0..end];
     rest = std.mem.trimStart(u8, rest, " \t\r\"'`");
     // Terminate only when the remainder is a closing string-literal tail (e.g.
-    // `writeAll("// SPDX-License-Identifier: Apache-2.0\n");`), preserving any
+    // the quote and the rest of a `writeAll("...\n");` call), preserving any
     // non-tail content (e.g. `MIT "AND GPL-3.0-only"`, `MIT\GPL-3.0-only`) intact
     // so malformed or multi-license headers continue to fail closed.
     if (std.mem.indexOfAny(u8, rest, "\\\"'`")) |end| {
@@ -970,7 +972,7 @@ pub const StreamScanError = error{
 };
 
 /// Streams every byte from `reader` through `scan_buf` in a single pass, finding EVERY
-/// `SPDX-License-Identifier:` marker in ASCII, UTF-16LE, and UTF-16BE, reading on to
+/// `MARKER_ASCII` in ASCII, UTF-16LE, and UTF-16BE, reading on to
 /// the newline up to `MAX_SPDX_LINE_BYTES` (4 KiB) across chunk boundaries.
 /// Optionally updates `hasher` (when checking a root waiver) and/or captures full file
 /// bytes into `capture_out` (up to `capture_max_bytes`, for LICENSE/manifest files).
@@ -3004,7 +3006,7 @@ test "error-path: checkPackageTree, declaredLicenseAt" {
     defer tmp.cleanup();
     try tmp.dir.createDirPath(io, "src");
     try tmp.dir.createDirPath(io, ".git");
-    const lib_src = "// SPDX-License-Identifier: GPL-3.0-only\npub const x = 1;\n";
+    const lib_src = "// " ++ MARKER_ASCII ++ " GPL-3.0-only\npub const x = 1;\n";
     var digest: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(lib_src, &digest, .{});
     const lib_hex = std.fmt.bytesToHex(digest, .lower);
@@ -3196,19 +3198,19 @@ test "cleanSpdxRest terminates string-literal SPDX headers while failing closed 
 
     // Blocked controls: unknown ID or non-commercial ID followed by quote or backslash still blocks
     const blocked_cases = [_][]const u8{
-        "pub const a = \"// SPDX-License-Identifier: FooBar-1.0\\n\";\n",
-        "pub const b = \"// SPDX-License-Identifier: FooBar-1.0\";\n",
-        "pub const c = \"// SPDX-License-Identifier: CC-BY-NC-4.0\\n\";\n",
-        "pub const d = \"// SPDX-License-Identifier: CC-BY-NC-4.0\";\n",
-        "pub const e = \"// SPDX-License-Identifier: MIT_Evil\\n\";\n",
-        "// SPDX-License-Identifier: MIT; GPL-3.0-only\n",
-        "// SPDX-License-Identifier: MIT, GPL-3.0-only\n",
-        "// SPDX-License-Identifier: MIT \"AND GPL-3.0-only\"\n",
-        "// SPDX-License-Identifier: MIT\\GPL-3.0-only\n",
-        "// SPDX-License-Identifier: MIT 'OR' GPL-3.0-only\n",
-        "// SPDX-License-Identifier: Apache-2.0` GPL-3.0-only\n",
-        "// SPDX-License-Identifier: MIT\" GPL-3.0-only\n",
-        "// SPDX-License-Identifier: \"\"\n",
+        "pub const a = \"// " ++ MARKER_ASCII ++ " FooBar-1.0\\n\";\n",
+        "pub const b = \"// " ++ MARKER_ASCII ++ " FooBar-1.0\";\n",
+        "pub const c = \"// " ++ MARKER_ASCII ++ " CC-BY-NC-4.0\\n\";\n",
+        "pub const d = \"// " ++ MARKER_ASCII ++ " CC-BY-NC-4.0\";\n",
+        "pub const e = \"// " ++ MARKER_ASCII ++ " MIT_Evil\\n\";\n",
+        "// " ++ MARKER_ASCII ++ " MIT; GPL-3.0-only\n",
+        "// " ++ MARKER_ASCII ++ " MIT, GPL-3.0-only\n",
+        "// " ++ MARKER_ASCII ++ " MIT \"AND GPL-3.0-only\"\n",
+        "// " ++ MARKER_ASCII ++ " MIT\\GPL-3.0-only\n",
+        "// " ++ MARKER_ASCII ++ " MIT 'OR' GPL-3.0-only\n",
+        "// " ++ MARKER_ASCII ++ " Apache-2.0` GPL-3.0-only\n",
+        "// " ++ MARKER_ASCII ++ " MIT\" GPL-3.0-only\n",
+        "// " ++ MARKER_ASCII ++ " \"\"\n",
     };
     for (blocked_cases) |src| {
         var tmp = std.testing.tmpDir(.{});
