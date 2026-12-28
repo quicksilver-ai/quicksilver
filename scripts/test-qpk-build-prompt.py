@@ -269,6 +269,44 @@ def main():
         assert "\x08" not in cmd_lines[0], f"4c raw BS byte leaked to TTY: {cmd_lines[0]!r}"
         assert not (proj_spoof / ".quickpack" / "libs" / "spoof_pkg" / "pwned.txt").exists()
 
+        # 4d. Every other place that shows a command uses the same form (#2041).
+        shown = "true #\\r\\b\\xc3\\xa9"
+        yaml_command = '"true #\\r\\b\u00e9"'
+        note_pkg = work / "note_pkg"
+        shutil.copytree(spoof_pkg, note_pkg)
+        (note_pkg / "quickpack.yaml").write_text(
+            "package:\n  name: note_pkg\n  version: 0.1.0\n  kind: lib\n  license: MIT\n"
+            f"scripts:\n  build: {yaml_command}\n",
+            encoding="utf-8",
+        )
+        proj_show = work / "proj_show"
+        proj_show.mkdir()
+        show_manifest = (
+            "package:\n  name: proj_show\n  version: 0.1.0\n"
+            f"scripts:\n  build: {yaml_command}\n  prego: {yaml_command}\n  go: {yaml_command}\n  postgo: {yaml_command}\n"
+            "libs:\n"
+            f"  spoof_pkg:\n    source: path\n    path: {spoof_pkg}\n    endpoints: [cpu]\n    build: {yaml_command}\n"
+            f"  note_pkg:\n    source: path\n    path: {note_pkg}\n    endpoints: [cpu]\n"
+        )
+        (proj_show / "quickpack.yaml").write_text(show_manifest, encoding="utf-8")
+        target = ["--endpoint", "cpu", "--device", "apple-m4"]
+        places = [
+            (["lock", *target], []),
+            (["approve", "spoof_pkg", *target], [f"spoof_pkg build {shown} ("]),
+            (["install", "--allow-builds", *target], [f"run `{shown}` in its installed folder"]),
+            (["list", *target], [f"  {name}: {shown}" for name in ("build", "prego", "go", "postgo")]),
+            (["run", *target, "go"], [f"qpk> [{name}] {shown}" for name in ("prego", "go", "postgo")]),
+            (["build", *target], [f"qpk> [build] {shown}"]),
+        ]
+        wrong = []
+        for args, wanted in places:
+            r = subprocess.run([qpk, *args], cwd=proj_show, env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=HANG_LIMIT_S)
+            out = r.stdout + r.stderr
+            assert r.returncode == 0, f"4d {args}: rc={r.returncode}\n{out!r}"
+            wrong += [f"{args}: no {w!r} in {out!r}" for w in wanted if w.encode() not in out]
+            wrong += [f"{args}: raw byte {b!r}" for b in (b"\r", b"\x08", b"\xc3\xa9") if b in out]
+        assert not wrong, "4d:\n" + "\n".join(wrong)
+
         # 7. Verify, frozen, and offline replay succeed without --allow-builds; --frozen --no-build fails.
         r = run_no_tty([qpk, "verify", "--endpoint", "cpu", "--device", "apple-m4"], proj_a, env)
         assert r.returncode == 0, f"verify after build failed: {r.stderr}"

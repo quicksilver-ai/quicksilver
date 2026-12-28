@@ -1576,9 +1576,9 @@ pub fn synthesizeFromMonorepoClosure(
         }
     }
     for (sub_m.scripts.items) |*sc| {
-        const wrapped = try wrapShellCmdForSubdirAlloc(allocator, norm_sub, sc.cmd);
-        allocator.free(sc.cmd);
-        sc.cmd = wrapped;
+        const wrapped = try wrapShellCmdForSubdirAlloc(allocator, norm_sub, sc.script_text);
+        allocator.free(sc.script_text);
+        sc.script_text = wrapped;
     }
     if (sub_m.build_script) |*bs| {
         const wrapped = try wrapBuildSpecForSubdirAlloc(allocator, norm_sub, bs);

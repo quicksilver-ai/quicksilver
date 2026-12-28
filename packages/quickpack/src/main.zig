@@ -200,7 +200,7 @@ fn cmdInit(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
         errdefer allocator.free(script_cmd);
         try m.scripts.append(allocator, .{
             .name = script_name,
-            .cmd = script_cmd,
+            .script_text = script_cmd,
         });
     }
     const base_yaml = try m.serialize(allocator);
@@ -3760,14 +3760,9 @@ fn cmdList(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     const script_count = m.scripts.items.len + @as(usize, if (m.build_script != null) 1 else 0);
     if (script_count > 0) {
         std.debug.print("Scripts ({d}):\n", .{script_count});
-        if (m.build_script) |*bs| {
-            var bs_aw: std.Io.Writer.Allocating = .init(allocator);
-            defer bs_aw.deinit();
-            try bs.writeYamlField(&bs_aw.writer, "  ", "build");
-            std.debug.print("{s}", .{bs_aw.written()});
-        }
-        for (m.scripts.items) |s| {
-            std.debug.print("  {s}: {s}\n", .{ s.name, s.cmd });
+        if (m.build_script) |*bs| std.debug.print("  build:{f}\n", .{bs});
+        for (m.scripts.items) |*s| {
+            std.debug.print("  {f}: {f}\n", .{ manifest.ScreenText{ .text = s.name }, s.command() });
         }
     }
 }
