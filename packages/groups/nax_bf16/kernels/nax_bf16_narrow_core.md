@@ -51,12 +51,12 @@ Both narrow graphs are listed in `packages/groups/nax_bf16/src/graphs.zig` and i
 
 ## Dispatch
 
-- Grid: `planDispatch` returns `.{ ceilDivPos(n, sel.tile.bn), ceilDivPos(m, sel.tile.bm), 1 }`; `narrowLaunchGeometry` in `packages/groups/nax_bf16/src/root.zig` returns `(ceilDiv(n, tile.bn), ceilDiv(m, tile.bm), 1)`. All narrow graphs use `BN = 64, BM = 16, BK = 32, NSG = 4, WM = 1, WN = 2, SPLIT_K = 2`; a `comptime` block in `packages/groups/nax_bf16/src/dispatch.zig` fails the build if a `narrow_bm16` entry drifts from `bm == 16`, `split_k == 2`.
+- Grid: `planDispatch` returns `.{ ceilDivPos(n, sel.tile.bn), ceilDivPos(m, sel.tile.bm), 1 }`. All narrow graphs use `BN = 64, BM = 16, BK = 32, NSG = 4, WM = 1, WN = 2, SPLIT_K = 2`; a `comptime` block in `packages/groups/nax_bf16/src/dispatch.zig` fails the build if a `narrow_bm16` entry drifts from `bm == 16`, `split_k == 2`.
 - Threadgroup: `planDispatch` returns `tg = .{ SIMD_WIDTH, sel.tile.nsg, 1 }`, that is `(32, 4, 1)`, 128 threads (two K-slices of two N-slices, `sg_k = sg / WN`, `sg_n = sg % WN`).
 - Threadgroup memory (`NaxBf16NarrowDecodeCore::smem_bytes<Binding>()`): direct path `16u` for `SPLIT_K == 1`, else `((SPLIT_K - 1) * BM * BN * 4 + 15) & ~15` = 4,096 bytes; TGP-staged path the larger of `2 * BN * tgp_stride(FG) * 2` and the reduction buffer, rounded up to 16. `QS_STATIC_ASSERT(smem_bytes<Binding>() <= 16384u, ...)` (compile time) covers every path.
 - Template arguments: `Tile` fields (`BM`, `BN`, `FG`, `NSG`, `WM`, `WN`, `SPLIT_K`, `TRANSPOSE_B`, `ALIGN_M/N/K`); no function constants.
 - Chips: Apple GPU with Metal 4.0 NAX matrix units; `METAL_ONLY_BACKEND`; `encode` and `compileAndValidatePipeline` return `error.UnsupportedOperation` when `dev.vt.kind != .metal or !dev.info.supportsNax()`.
-- Zig dispatch: `planDispatch`, `encode`, `compileAndValidatePipeline` in `packages/groups/nax_bf16/src/dispatch.zig`; `narrowLaunchGeometry` in `packages/groups/nax_bf16/src/root.zig`. Generated entries are `qs_fus__nax_bf16_narrow_*`.
+- Zig dispatch: `planDispatch`, `encode`, `compileAndValidatePipeline` in `packages/groups/nax_bf16/src/dispatch.zig`. Generated entries are `qs_fus__nax_bf16_narrow_*`.
 
 ## Exactness
 

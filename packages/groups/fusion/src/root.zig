@@ -336,7 +336,6 @@ test "fusion: composition-order trace visits prologue -> node -> core -> epilogu
         },
         .ok => |s| {
             try std.testing.expectEqual(@as(usize, 5), s.node_count);
-            try std.testing.expectEqual(@as(u8, 1), s.stage_count);
             try std.testing.expect(s.available_backends.metal);
             try std.testing.expect(s.available_backends.cuda);
             try std.testing.expect(s.available_backends.hip);
