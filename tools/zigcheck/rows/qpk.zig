@@ -961,7 +961,7 @@ test "QPK-MANIFEST-1: a command does not write a whole new text over a manifest"
     for ([_]struct { []const u8, usize }{
         .{ "fn f(g: anytype, m: anytype) !void { try g.writeManifest(try m.serialize()); }\n", 1 },
         .{ "fn f(g: anytype, m: anytype) !void { try g.writeManifest(try m.fileTextAlloc()); }\n", 1 },
-        .{ "fn f(g: anytype, m: anytype) !void { try g.writeManifest(try editedManifestAlloc(g, m)); }\n", 0 },
+        .{ "fn f(g: anytype, m: anytype) !void { try g.writeManifest(try manifest_edit.proposeAlloc(g, m)); }\n", 0 },
     }) |case| {
         try th.expectCleanParse(a, case[0]);
         var r = try zc.checkSource(a, "packages/quickpack/src/main.zig", case[0], &single, th.NO_ALLOW);

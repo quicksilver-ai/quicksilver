@@ -3490,7 +3490,7 @@ test "quickpack.activation: durable fsync ordering, Generation outcomes (P02/P03
 
     activation.sync_observer = null;
 
-    // 2. Verify Generation lifecycle: open/recover, publish outcomes, P02/P03, legacy epoch journal, writeManifest.
+    // 2. Verify Generation lifecycle: open/recover, publish outcomes, P02/P03, legacy epoch journal, writeManifestTracked.
     const hist = try std.fmt.allocPrint(alloc, "{s}/hist", .{root});
     defer alloc.free(hist);
     const live_dir = try std.fmt.allocPrint(alloc, "{s}/live", .{root});
@@ -3550,7 +3550,7 @@ test "quickpack.activation: durable fsync ordering, Generation outcomes (P02/P03
     const journal_path = try std.fmt.allocPrint(alloc, "{s}/journal", .{hist});
     defer alloc.free(journal_path);
 
-    // (a) Clean publish gen1 -> .committed, no epoch file created, writeManifest succeeds.
+    // (a) Clean publish gen1 -> .committed, no epoch file created, writeManifestTracked succeeds.
     const stage1 = try activation.temporary(alloc, hist);
     defer alloc.free(stage1);
     try Helpers.writeGen(alloc, io, stage1, "gen1");
@@ -3561,7 +3561,8 @@ test "quickpack.activation: durable fsync ordering, Generation outcomes (P02/P03
         const res = g1.publish(stage1, .{ .replace = .{ .bytes = "gen1" } });
         try std.testing.expectEqual(activation.Generation.Outcome.committed, res.outcome);
         try std.testing.expect(res.err == null);
-        try g1.writeManifest("package:\n  name: gen1\n");
+        var renamed = false;
+        try g1.writeManifestTracked("package:\n  name: gen1\n", &renamed);
     }
     const ext1 = try cwd.readFileAlloc(io, ext_lock, alloc, .limited(64));
     defer alloc.free(ext1);
@@ -3581,7 +3582,8 @@ test "quickpack.activation: durable fsync ordering, Generation outcomes (P02/P03
         const res = g2.publishWithHooks(stage2, .{ .replace = .{ .bytes = "gen2" } }, .{ .on_crash_pending = Helpers.abort });
         try std.testing.expectEqual(activation.Generation.Outcome.not_started, res.outcome);
         try std.testing.expectEqual(error.SimulatedCrash, res.err.?);
-        try std.testing.expectError(error.PublishNotCommitted, g2.writeManifest("should-not-write"));
+        var renamed = false;
+        try std.testing.expectError(error.PublishNotCommitted, g2.writeManifestTracked("should-not-write", &renamed));
     }
     {
         var rec = try activation.Generation.openWrite(alloc, io, cfg);

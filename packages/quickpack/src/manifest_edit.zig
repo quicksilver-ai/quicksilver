@@ -7,12 +7,14 @@
 //! its own text back: the result must be the old manifest with these changes, in every field.
 
 const std = @import("std");
+const activation = @import("activation.zig");
 const manifest = @import("manifest.zig");
 const manifest_schema = @import("manifest_schema.zig");
 const qsyaml = @import("qsyaml");
 
 const Allocator = std.mem.Allocator;
 const DepSpec = manifest.DepSpec;
+const Generation = activation.Generation;
 const Manifest = manifest.Manifest;
 
 /// The text `current` with the changes that lead from the manifest `base` to `target`. `current` is
@@ -43,6 +45,79 @@ pub fn editAlloc(a: Allocator, current: []const u8, base: *const Manifest, targe
         text = try step(s, text, after_text, old, dep);
     }
     return a.dupe(u8, text);
+}
+
+/// The new text for the manifest that `gen` has read, for the changes that made `m` of it.
+pub fn proposeAlloc(a: Allocator, gen: *const Generation, m: *const Manifest) ![]u8 {
+    const text = (try gen.manifest()) orelse return error.ManifestNotFound;
+    var base = try Manifest.parseFromYaml(a, text);
+    defer base.deinit();
+    return editAlloc(a, text, &base, m);
+}
+
+/// Writes `proposed` from `proposeAlloc`. If somebody saved the file after `gen` read it, the same
+/// change goes into that text.
+pub fn write(a: Allocator, gen: *const Generation, proposed: []const u8, renamed: *bool) !void {
+    const before = (try gen.manifest()) orelse return error.ManifestNotFound;
+    const now = try gen.currentManifestAlloc();
+    defer if (now) |n| gen.allocator.free(n);
+    const current = now orelse before;
+    if (std.mem.eql(u8, current, before)) return gen.writeManifestTracked(proposed, renamed);
+    var base = try Manifest.parseFromYaml(a, before);
+    defer base.deinit();
+    var target = try Manifest.parseFromYaml(a, proposed);
+    defer target.deinit();
+    const both = editAlloc(a, current, &base, &target) catch |err| {
+        if (err != error.OutOfMemory) std.debug.print(
+            "qpk: {s} changed while this command ran, and qpk cannot put its own change into the new file; the file stays as you saved it, so run the command again\n",
+            .{manifest.MANIFEST_FILE},
+        );
+        return err;
+    };
+    defer a.free(both);
+    try gen.writeManifestTracked(both, renamed);
+    std.debug.print("qpk: {s} changed while this command ran; it has both changes now, run `qpk install`\n", .{manifest.MANIFEST_FILE});
+}
+
+/// Whether two entries name the same package, whatever version they ask for.
+pub fn sameSource(x: *const DepSpec, y: *const DepSpec) bool {
+    return x.source == y.source and
+        std.mem.eql(u8, x.repo orelse "", y.repo orelse "") and
+        std.mem.eql(u8, x.url orelse "", y.url orelse "") and
+        std.mem.eql(u8, x.path orelse "", y.path orelse "") and
+        std.mem.eql(u8, x.subdir orelse "", y.subdir orelse "");
+}
+
+/// Gives `dep` the kind that the project has for this package, which a package without a kind of its
+/// own keeps. Returns whether the project declares it.
+pub fn startFromDeclaredKind(m: *const Manifest, dep: *DepSpec) bool {
+    const old = m.findDepConst(dep.name) orelse return false;
+    if (!sameSource(old, dep)) return false;
+    dep.kind = old.kind;
+    return true;
+}
+
+/// Puts `dep` into `m`, which owns it from then on, unless this returns an error. For another version
+/// of the same package, what the project set for it stays.
+pub fn putDep(a: Allocator, m: *Manifest, dep: *DepSpec, own_build: bool) !void {
+    if (m.findDepConst(dep.name)) |old| if (sameSource(old, dep)) try keepSettings(a, dep, old, own_build);
+    _ = m.removeDep(dep.name);
+    try m.addDep(a, dep.*);
+}
+
+/// Gives `dep` the settings of `old`, except its version and, with `own_build`, its build. The checksum
+/// stays only with the version that it belongs to.
+fn keepSettings(a: Allocator, dep: *DepSpec, old: *const DepSpec, own_build: bool) !void {
+    var kept = try old.clone(a);
+    defer kept.deinit(a);
+    inline for (.{ "archive_limits", "optional", "source_only", "size", "endpoints", "adapter_recipe", "adapter_overlay", "patches", "entrypoints" }) |field| {
+        std.mem.swap(@TypeOf(@field(dep, field)), &@field(dep, field), &@field(kept, field));
+    }
+    const same_version = same(dep.version, old.version) and same(dep.rev, old.rev);
+    if (same_version and dep.sha256 == null) std.mem.swap(?[]u8, &dep.sha256, &kept.sha256);
+    if (!own_build) std.mem.swap(@TypeOf(dep.build_cmd), &dep.build_cmd, &kept.build_cmd);
+    if (kept.files.items.len > 0) std.mem.swap(@TypeOf(dep.files), &dep.files, &kept.files);
+    if (kept.pinned_files.items.len > 0) std.mem.swap(@TypeOf(dep.pinned_files), &dep.pinned_files, &kept.pinned_files);
 }
 
 /// One dependency: `old` becomes `new`. Null means that there is none. It is an error if `text` has
@@ -617,7 +692,103 @@ test "an entry of `dependencies:` stays there beside `assets:`" {
     try std.testing.expectEqualStrings("dependencies:\n  d:\n    source: github\n    repo: acme/d\n    rev: v2\nassets:\n  e: ../e\n", got);
 }
 
-test "error-path: editAlloc, editedBy" {
+/// Another version of `one` in the manifest of `TEST_FILE`, with a checksum for the old one.
+fn anotherVersion(a: Allocator, spec: []const u8) !Manifest {
+    const text = try std.mem.replaceOwned(u8, a, TEST_FILE, "        tag: v1.0.0\n", "        rev: v1\n        sha256: " ++ "ab" ** 32 ++ "\n");
+    defer a.free(text);
+    var m = try Manifest.parseFromYaml(a, text);
+    errdefer m.deinit();
+    var dep = try manifest.parseShorthandSpec(a, spec, "one", .asset);
+    errdefer dep.deinit(a);
+    try std.testing.expect(startFromDeclaredKind(&m, &dep));
+    try putDep(a, &m, &dep, false);
+    return m;
+}
+
+test "another version of a declared package keeps its settings, and its checksum only for the same version" {
+    const a = std.testing.allocator;
+    for ([_]struct { []const u8, bool }{ .{ "github:acme/one@v1", true }, .{ "github:acme/one@v2", false } }) |case| {
+        var m = try anotherVersion(a, case[0]);
+        defer m.deinit();
+        const dep = m.findDepConst("one").?;
+        try std.testing.expectEqual(manifest.DepKind.lib, dep.kind);
+        try std.testing.expectEqual(@as(usize, 1), dep.patches.items.len);
+        try std.testing.expectEqual(case[1], dep.sha256 != null);
+    }
+}
+
+test "error-path: anotherVersion" {
+    const qsgate = @import("qsgate");
+    const runs = try qsgate.run(struct {
+        fn body(a: Allocator) !void {
+            var m = try anotherVersion(a, "github:acme/one@v2");
+            m.deinit();
+        }
+    }.body, .{});
+    try std.testing.expect(runs >= 2);
+}
+
+/// Adds a dependency to `TEST_FILE` in the project of `cfg`, while somebody else saves the file.
+fn addWhileSaved(a: Allocator, io: std.Io, cfg: activation.JournalConfig) !void {
+    var renamed = false;
+    {
+        var gen = try Generation.openWrite(a, io, cfg);
+        defer gen.deinit();
+        try gen.writeManifestTracked(TEST_FILE, &renamed);
+    }
+    var gen = try Generation.openWrite(a, io, cfg);
+    defer gen.deinit();
+    var m = try Manifest.parseFromYaml(a, (try gen.manifest()).?);
+    defer m.deinit();
+    try test_changes.addLib(&m);
+    const proposed = try proposeAlloc(a, &gen, &m);
+    defer a.free(proposed);
+    try gen.writeManifestTracked(TEST_FILE ++ "# saved in between\n", &renamed);
+    try write(a, &gen, proposed, &renamed);
+}
+
+test "error-path: addWhileSaved" {
+    const fsopen = @import("fsopen");
+    const qsgate = @import("qsgate");
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer gpa.free(root);
+    var dir = try fsopen.openDir(gpa, fsopen.CWD, root, .{ .source = .typed, .max_bytes = 0 });
+    defer dir.close();
+    const cfg: activation.JournalConfig = .{
+        .anchor_fd = dir.fd,
+        .anchor_path = root,
+        .live_rel = ".quickpack",
+        .history_rel = ".qpk-history",
+        .marker_name = ".marker",
+        .external_target = manifest.LOCK_FILE,
+        .manifest_target = manifest.MANIFEST_FILE,
+        .verify_fn = struct {
+            fn verify(_: Allocator, _: std.Io, _: []const u8, _: []const u8) !void {}
+        }.verify,
+    };
+
+    try addWhileSaved(gpa, io, cfg);
+    {
+        var gen = try Generation.openRead(gpa, io, cfg);
+        defer gen.deinit();
+        const text = (try gen.manifest()).?;
+        try std.testing.expect(std.mem.indexOf(u8, text, "    two:\n        source: path\n") != null);
+        try std.testing.expect(std.mem.endsWith(u8, text, "# saved in between\n"));
+    }
+
+    const runs = try qsgate.run(struct {
+        fn body(a: Allocator, io_h: std.Io, jcfg: activation.JournalConfig) !void {
+            try addWhileSaved(a, io_h, jcfg);
+        }
+    }.body, .{ io, cfg });
+    try std.testing.expect(runs >= 2);
+}
+
+test "error-path: editedBy" {
     const qsgate = @import("qsgate");
     for ([_]*const fn (*Manifest) anyerror!void{ test_changes.patchShort, test_changes.newVersion, test_changes.otherKind }) |change| {
         const runs = try qsgate.run(struct {
