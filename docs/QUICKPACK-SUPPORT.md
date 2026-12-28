@@ -160,7 +160,7 @@ The rehearsal and these acceptance tests do not certify arbitrary upstream build
 
 ## Signed MLX Python wheels (`mlx-v*-qs.*`)
 
-Prebuilt Apple Silicon wheels for Quicksilver's drop-in `mlx` Python package (`mlx-0.33.0+quicksilver.<N>-cp3{11,12,13}-cp3{11,12,13}-macosx_27_0_arm64.whl`) are built and published by `.github/workflows/release-mlx-wheel.yml` on annotated `mlx-v<ver>-qs.<N>` tags. Each wheel bundles Zig-stripped `libquicksilver.dylib` (`aarch64-macos.27.2`), enforces macOS 27.2+ in both Mach-O `minos` and `mlx/__init__.py` before native libraries load, and requires a passing whole-suite `omlx-suite-receipt.json` on the exact release commit and wheel SHA-256 before publish.
+Prebuilt Apple Silicon wheels for Quicksilver's drop-in `mlx` Python package (`mlx-0.33.0+quicksilver.<N>-cp3{11,12,13}-cp3{11,12,13}-macosx_27_0_arm64.whl`) are built and published by `.github/workflows/release-mlx-wheel.yml` on annotated `mlx-v<ver>-qs.<N>` tags. Each wheel bundles Zig-stripped `libquicksilver.dylib` (`aarch64-macos.27.2`), enforces macOS 27.2+ in both Mach-O `minos` and `mlx/__init__.py` before native libraries load, and requires a passing multi-ABI `omlx-suite-receipt.json` on the exact release commit and wheel SHA-256s before publish (full oMLX compatibility suite on `cp312`, full MLX Python parity suite plus oMLX model-loading tests on `cp311`/`cp313`, and `bindings/mlx/tests/smoke_test.py selfcheck` on all three).
 
 The `qpk-release` GitHub environment deployment branch/tag policy must allow `mlx-v*-qs.*` alongside `qpk-v*` and `qsrv-v*`.
 
