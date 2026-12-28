@@ -84,6 +84,17 @@ pub const Elf64Header = extern struct {
     e_shstrndx: u16,
 };
 
+pub const Elf64ProgramHeader = extern struct {
+    p_type: u32,
+    p_flags: u32,
+    p_offset: u64,
+    p_vaddr: u64,
+    p_paddr: u64,
+    p_filesz: u64,
+    p_memsz: u64,
+    p_align: u64,
+};
+
 pub const Elf64SectionHeader = extern struct {
     sh_name: u32,
     sh_type: u32,
@@ -99,6 +110,7 @@ pub const Elf64SectionHeader = extern struct {
 
 comptime {
     std.debug.assert(@sizeOf(Elf64Header) == 64);
+    std.debug.assert(@sizeOf(Elf64ProgramHeader) == 56);
     std.debug.assert(@sizeOf(Elf64SectionHeader) == 64);
 }
 

@@ -179,19 +179,10 @@ test "CUDA driver: the completion thread frees the stream and the device after e
 
 /// Compiles `source` to a cubin for the GPU's own architecture, as `nvcc -cubin` does at build time.
 fn cubinOf(source: [*:0]const u8, arch: [*:0]const u8) ![]u8 {
-    const lib = cuda.api.open(&.{ "libnvrtc.so.12", "libnvrtc.so.13", "libnvrtc.so" }) catch return error.NoNvrtc;
-    defer cuda.api.close(lib);
-    const rtc = cuda.api.bind(cuda.api.CubinCompiler, lib) catch return error.NoNvrtc;
-    var prog: *anyopaque = undefined;
-    try expectEqual(0, rtc.nvrtcCreateProgram(&prog, source, "cubin.cu", 0, null, null));
-    defer _ = rtc.nvrtcDestroyProgram(&prog);
-    try expectEqual(0, rtc.nvrtcCompileProgram(prog, 1, &.{arch}));
-    var size: usize = 0;
-    try expectEqual(0, rtc.nvrtcGetCUBINSize(prog, &size));
-    const cubin = try std.testing.allocator.alloc(u8, size);
-    errdefer std.testing.allocator.free(cubin);
-    try expectEqual(0, rtc.nvrtcGetCUBIN(prog, cubin.ptr));
-    return cubin;
+    return cuda.compileCubinWithNvrtc(std.testing.allocator, source, arch) catch |err| switch (err) {
+        error.UnsupportedOperation => return error.NoNvrtc,
+        else => return err,
+    };
 }
 
 test "CUDA driver: two kernels of one cubin run, and a kernel outlives the other" {

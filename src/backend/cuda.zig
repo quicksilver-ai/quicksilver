@@ -6,7 +6,7 @@ const types = @import("../types.zig");
 const hal = @import("backend.zig");
 const raw_enc = @import("raw_encoder_vtable");
 const RawEncVt = raw_enc.Table(Error, hal.ReplayCmd, hal.ReplayBind, hal.ReplayPatchTensor);
-pub const api = @import("cuda_api.zig");
+const api = @import("cuda_api.zig");
 const check = api.check;
 const Error = types.Error;
 const H = *anyopaque;
@@ -368,8 +368,10 @@ const Module = struct {
     }
 };
 
-/// The driver takes an image without its length. Refuse one whose tables or sections end past the
-/// buffer, so that a truncated file cannot make the driver read other memory.
+/// The driver takes an image without its length. Refuse one whose tables, segments or sections
+/// end past the buffer, so that a truncated file cannot make the driver read other memory.
+/// Core cannot import `packages/quickpack`, so this keeps a minimal bounds-only ELF64 check here
+/// rather than depending on quickpack's full inspector.
 fn checkCubin(image: []const u8) Error!void {
     const bad = error.PipelineCompileFailed;
     if (image.len < @sizeOf(api.Elf64Header) or !std.mem.eql(u8, image[0..4], "\x7fELF"))
@@ -377,9 +379,18 @@ fn checkCubin(image: []const u8) Error!void {
     const h = std.mem.bytesToValue(api.Elf64Header, image[0..@sizeOf(api.Elf64Header)]);
     if (image[api.elf_ei_class] != api.elf_class_64 or image[api.elf_ei_data] != api.elf_data_2lsb or h.e_machine != api.elf_machine_cuda)
         return api.fail(bad, "not a cubin: the ELF file is not for a CUDA GPU", .{});
-    if (h.e_shentsize != @sizeOf(api.Elf64SectionHeader) or !inside(image, h.e_shoff, @as(u64, h.e_shnum) * h.e_shentsize) or
+    if ((h.e_shnum == 0 and h.e_shoff != 0) or
+        (h.e_shnum != 0 and h.e_shentsize != @sizeOf(api.Elf64SectionHeader)) or
+        !inside(image, h.e_shoff, @as(u64, h.e_shnum) * h.e_shentsize) or
+        (h.e_phnum != 0 and h.e_phentsize != @sizeOf(api.Elf64ProgramHeader)) or
         !inside(image, h.e_phoff, @as(u64, h.e_phnum) * h.e_phentsize))
         return api.fail(bad, "truncated cubin: a table ends past the file", .{});
+    for (0..h.e_phnum) |i| {
+        const at: usize = @intCast(h.e_phoff + i * h.e_phentsize);
+        const ph = std.mem.bytesToValue(api.Elf64ProgramHeader, image[at..][0..@sizeOf(api.Elf64ProgramHeader)]);
+        if (!inside(image, ph.p_offset, ph.p_filesz))
+            return api.fail(bad, "truncated cubin: segment {d} ends past the file", .{i});
+    }
     for (0..h.e_shnum) |i| {
         const at: usize = @intCast(h.e_shoff + i * h.e_shentsize);
         const sh = std.mem.bytesToValue(api.Elf64SectionHeader, image[at..][0..@sizeOf(api.Elf64SectionHeader)]);
@@ -407,6 +418,26 @@ const Kernel = struct {
 };
 pub fn nvrtcCompileFlags(mode: types.MathMode) Error![]const [*:0]const u8 {
     return (try math_mode.spec(mode, .nvrtc)).c_flags;
+}
+
+/// Compiles CUDA C source directly to a CUBIN for `arch` (e.g. `"--gpu-architecture=sm_120"`)
+/// via NVRTC. Used by hardware driver tests so `cuda_api` stays private to this backend.
+pub fn compileCubinWithNvrtc(allocator: std.mem.Allocator, source: [*:0]const u8, arch: [*:0]const u8) Error![]u8 {
+    const lib = try api.open(&.{ "libnvrtc.so.12", "libnvrtc.so.13", "libnvrtc.so" });
+    defer api.close(lib);
+    const rtc = try api.bind(api.CubinCompiler, lib);
+    const failed = error.PipelineCompileFailed;
+    var prog: H = undefined;
+    try check(rtc.nvrtcCreateProgram(&prog, source, "cubin.cu", 0, null, null), "nvrtcCreateProgram", failed);
+    defer _ = rtc.nvrtcDestroyProgram(&prog);
+    const opts = [_][*:0]const u8{arch};
+    try check(rtc.nvrtcCompileProgram(prog, 1, &opts), "nvrtcCompileProgram", failed);
+    var size: usize = 0;
+    try check(rtc.nvrtcGetCUBINSize(prog, &size), "nvrtcGetCUBINSize", failed);
+    const cubin = allocator.alloc(u8, size) catch return error.OutOfMemory;
+    errdefer allocator.free(cubin);
+    try check(rtc.nvrtcGetCUBIN(prog, cubin.ptr), "nvrtcGetCUBIN", failed);
+    return cubin;
 }
 
 fn kernelRelease(p: H) void { release(as(Kernel,p)); }
@@ -808,8 +839,19 @@ const FakeDriver = struct {
     var contexts_released: std.atomic.Value(u32) = .init(0);
     var stream_syncs: u32 = 0;
     var token: u8 = 0;
+    var pinned_token: [64]u8 = @splat(0);
     var modules: i32 = 0;
     var module_loads: u32 = 0;
+    var device_allocs: u32 = 0;
+    var device_frees: u32 = 0;
+    var device_live: i32 = 0;
+    var host_allocs: u32 = 0;
+    var host_frees: u32 = 0;
+    var pinned_live: i32 = 0;
+    var host_registers: u32 = 0;
+    var host_unregisters: u32 = 0;
+    var registered_live: i32 = 0;
+    var get_dev_ptr_status: c_int = 0;
 
     fn loadModule(out: *H,_: [*]const u8) callconv(.c) c_int { out.* = &token; modules += 1; module_loads += 1; return 0; }
     fn unloadModule(_: H) callconv(.c) c_int { modules -= 1; return 0; }
@@ -817,10 +859,32 @@ const FakeDriver = struct {
     fn getFunction(out: *H,_: H,name: [*:0]const u8) callconv(.c) c_int { out.* = &token; return if (name[0] == 'k') 0 else 500; }
     fn functionAttribute(out: *c_int,_: c_int,_: H) callconv(.c) c_int { out.* = 1024; return 0; }
     fn noParams(_: H,_: usize,_: *usize,_: *usize) callconv(.c) c_int { return 1; }
+    fn memAlloc(out: *u64, _: usize) callconv(.c) c_int { out.* = 0x1000; device_allocs += 1; device_live += 1; return 0; }
+    fn memAllocManaged(out: *u64, _: usize, _: u32) callconv(.c) c_int { out.* = @intFromPtr(&pinned_token); device_allocs += 1; device_live += 1; return 0; }
+    fn memFree(_: u64) callconv(.c) c_int { device_frees += 1; device_live -= 1; return 0; }
+    fn memHostAlloc(out: *?*anyopaque, _: usize, _: u32) callconv(.c) c_int { out.* = &pinned_token; host_allocs += 1; pinned_live += 1; return 0; }
+    fn memFreeHost(_: *anyopaque) callconv(.c) c_int { host_frees += 1; pinned_live -= 1; return 0; }
+    fn memHostRegister(_: *anyopaque, _: usize, _: u32) callconv(.c) c_int { host_registers += 1; registered_live += 1; return 0; }
+    fn memHostUnregister(_: *anyopaque) callconv(.c) c_int { host_unregisters += 1; registered_live -= 1; return 0; }
+    fn memHostGetDevicePointer(out: *u64, ptr: *anyopaque, _: u32) callconv(.c) c_int {
+        if (get_dev_ptr_status != 0) return get_dev_ptr_status;
+        out.* = @intFromPtr(ptr);
+        return 0;
+    }
 
     fn reset() void {
         modules = 0;
         module_loads = 0;
+        device_allocs = 0;
+        device_frees = 0;
+        device_live = 0;
+        host_allocs = 0;
+        host_frees = 0;
+        pinned_live = 0;
+        host_registers = 0;
+        host_unregisters = 0;
+        registered_live = 0;
+        get_dev_ptr_status = 0;
         gate.store(true,.release);
         sync_status = 0;
         launch_status = 0;
@@ -870,6 +934,14 @@ const FakeDriver = struct {
         cu.cuModuleGetFunction = getFunction;
         cu.cuFuncGetAttribute = functionAttribute;
         cu.cuFuncGetParamInfo = noParams;
+        cu.cuMemAlloc_v2 = memAlloc;
+        cu.cuMemAllocManaged = memAllocManaged;
+        cu.cuMemFree_v2 = memFree;
+        cu.cuMemHostAlloc = memHostAlloc;
+        cu.cuMemFreeHost = memFreeHost;
+        cu.cuMemHostRegister_v2 = memHostRegister;
+        cu.cuMemHostUnregister = memHostUnregister;
+        cu.cuMemHostGetDevicePointer_v2 = memHostGetDevicePointer;
         const d = try alloc.create(Device);
         d.* = .{.driver=null,.cu=cu,.ordinal=0,.ctx=&token,.major=12,.minor=1,.warp=32};
         return d;
@@ -887,6 +959,9 @@ const FakeDriver = struct {
         }
         try std.testing.expectEqual(@as(i32,0),events.load(.acquire));
         try std.testing.expectEqual(@as(i32,0),streams.load(.acquire));
+        try std.testing.expectEqual(@as(i32,0),device_live);
+        try std.testing.expectEqual(@as(i32,0),pinned_live);
+        try std.testing.expectEqual(@as(i32,0),registered_live);
     }
 };
 const HandlerLog = struct {
@@ -1074,8 +1149,101 @@ test "cuda: a cubin that is cut short, foreign or asked for precise maths never 
     var huge = good;
     @memset(huge[@offsetOf(api.Elf64Header,"e_shoff")..][0..8],0xff);
     try std.testing.expectError(error.PipelineCompileFailed,compile(d,.cubin,&huge,"k1",.fast));
+    // Extended section numbering escape (`e_shnum == 0` with non-zero `e_shoff`) is refused.
+    var ext_shnum = good;
+    std.mem.writeInt(u16, ext_shnum[@offsetOf(api.Elf64Header, "e_shnum")..][0..2], 0, .little);
+    try std.testing.expectError(error.PipelineCompileFailed, compile(d, .cubin, &ext_shnum, "k1", .fast));
+    // Program header entry size mismatch (`e_phnum > 0` with `e_phentsize != 56`) is refused.
+    var bad_phent = good;
+    std.mem.writeInt(u64, bad_phent[@offsetOf(api.Elf64Header, "e_phoff")..][0..8], @sizeOf(api.Elf64Header), .little);
+    std.mem.writeInt(u16, bad_phent[@offsetOf(api.Elf64Header, "e_phentsize")..][0..2], 32, .little);
+    std.mem.writeInt(u16, bad_phent[@offsetOf(api.Elf64Header, "e_phnum")..][0..2], 1, .little);
+    try std.testing.expectError(error.PipelineCompileFailed, compile(d, .cubin, &bad_phent, "k1", .fast));
+    // Program header segment whose `[p_offset, p_offset + p_filesz)` ends past the image is refused.
+    var with_ph: [@sizeOf(api.Elf64Header) + @sizeOf(api.Elf64ProgramHeader) + @sizeOf(api.Elf64SectionHeader) + 8]u8 = @splat(0);
+    {
+        var h = std.mem.zeroes(api.Elf64Header);
+        h.e_ident[0..4].* = "\x7fELF".*;
+        h.e_ident[api.elf_ei_class] = api.elf_class_64;
+        h.e_ident[api.elf_ei_data] = api.elf_data_2lsb;
+        h.e_machine = api.elf_machine_cuda;
+        h.e_phoff = @sizeOf(api.Elf64Header);
+        h.e_phentsize = @sizeOf(api.Elf64ProgramHeader);
+        h.e_phnum = 1;
+        h.e_shoff = @sizeOf(api.Elf64Header) + @sizeOf(api.Elf64ProgramHeader);
+        h.e_shentsize = @sizeOf(api.Elf64SectionHeader);
+        h.e_shnum = 1;
+        var ph = std.mem.zeroes(api.Elf64ProgramHeader);
+        ph.p_offset = @sizeOf(api.Elf64Header) + @sizeOf(api.Elf64ProgramHeader) + @sizeOf(api.Elf64SectionHeader);
+        ph.p_filesz = 16; // 8 bytes past the end of `with_ph`
+        var sh = std.mem.zeroes(api.Elf64SectionHeader);
+        sh.sh_type = api.elf_sht_progbits;
+        sh.sh_offset = ph.p_offset;
+        sh.sh_size = 8;
+        with_ph = std.mem.toBytes(h) ++ std.mem.toBytes(ph) ++ std.mem.toBytes(sh) ++ @as([8]u8, @splat(0));
+    }
+    try std.testing.expectError(error.PipelineCompileFailed, compile(d, .cubin, &with_ph, "k1", .fast));
     try std.testing.expectError(error.PipelineCompileFailed,compile(d,.cubin,&good,"k1",.precise));
     try std.testing.expectEqual(@as(u32,0),FakeDriver.module_loads);
+    // Fixing `p_filesz` to stay in bounds allows the cubin with a program header to load.
+    std.mem.writeInt(u64, with_ph[@sizeOf(api.Elf64Header) + @offsetOf(api.Elf64ProgramHeader, "p_filesz")..][0..8], 8, .little);
+    const k_ok = try compile(d, .cubin, &with_ph, "k1", .fast);
+    kernelRelease(k_ok.raw);
+    try std.testing.expectEqual(@as(u32, 1), FakeDriver.module_loads);
+    try std.testing.expectEqual(@as(i32, 0), FakeDriver.modules);
+    deviceRelease(d);
+    try FakeDriver.expectAllFreed();
+}
+
+test "cuda: pinned and wrapped host buffers return host pointers, unwind on failure, and call matching free" {
+    const d = try FakeDriver.device();
+
+    // Zero-length allocations and wraps are refused before calling the driver.
+    var backing: [64]u8 = @splat(0);
+    try std.testing.expectError(error.InvalidShape, bufferAlloc(d, 0, .host_pinned));
+    try std.testing.expectError(error.InvalidShape, wrapHost(d, &backing, 0));
+
+    // Device-local buffer calls cuMemFree_v2 on release and exposes null host_ptr.
+    const dev_buf = try bufferAlloc(d, 64, .device_local);
+    try std.testing.expect(dev_buf.host_ptr == null);
+    try std.testing.expectEqual(@as(i32, 1), FakeDriver.device_live);
+    bufferRelease(dev_buf.raw);
+    try std.testing.expectEqual(@as(u32, 1), FakeDriver.device_frees);
+    try std.testing.expectEqual(@as(u32, 0), FakeDriver.host_frees);
+    try std.testing.expectEqual(@as(u32, 0), FakeDriver.host_unregisters);
+
+    // Host-pinned buffer exposes non-null host_ptr and calls cuMemFreeHost on release.
+    const pinned = try bufferAlloc(d, 64, .host_pinned);
+    try std.testing.expectEqual(@as(?[*]u8, @ptrCast(&FakeDriver.pinned_token)), pinned.host_ptr);
+    try std.testing.expectEqual(@as(i32, 1), FakeDriver.pinned_live);
+
+    // Wrapped host memory registers in place and calls cuMemHostUnregister on release.
+    const wrapped = try wrapHost(d, &backing, backing.len);
+    try std.testing.expectEqual(@as(i32, 1), FakeDriver.registered_live);
+
+    bufferRelease(pinned.raw);
+    try std.testing.expectEqual(@as(u32, 1), FakeDriver.host_frees);
+    try std.testing.expectEqual(@as(u32, 1), FakeDriver.device_frees);
+    try std.testing.expectEqual(@as(u32, 0), FakeDriver.host_unregisters);
+
+    bufferRelease(wrapped);
+    try std.testing.expectEqual(@as(u32, 1), FakeDriver.host_unregisters);
+    try std.testing.expectEqual(@as(u32, 1), FakeDriver.host_frees);
+    try std.testing.expectEqual(@as(u32, 1), FakeDriver.device_frees);
+
+    // Failure in cuMemHostGetDevicePointer_v2 unwinds cuMemHostAlloc via cuMemFreeHost.
+    FakeDriver.get_dev_ptr_status = 1;
+    try std.testing.expectError(error.BufferAllocFailed, bufferAlloc(d, 64, .host_pinned));
+    try std.testing.expectEqual(@as(u32, 2), FakeDriver.host_allocs);
+    try std.testing.expectEqual(@as(u32, 2), FakeDriver.host_frees);
+    try std.testing.expectEqual(@as(i32, 0), FakeDriver.pinned_live);
+
+    // Failure in cuMemHostGetDevicePointer_v2 unwinds cuMemHostRegister_v2 via cuMemHostUnregister.
+    try std.testing.expectError(error.BufferWrapFailed, wrapHost(d, &backing, backing.len));
+    try std.testing.expectEqual(@as(u32, 2), FakeDriver.host_registers);
+    try std.testing.expectEqual(@as(u32, 2), FakeDriver.host_unregisters);
+    try std.testing.expectEqual(@as(i32, 0), FakeDriver.registered_live);
+
     deviceRelease(d);
     try FakeDriver.expectAllFreed();
 }
