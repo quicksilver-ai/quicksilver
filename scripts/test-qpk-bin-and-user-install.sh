@@ -2340,5 +2340,24 @@ else
     note_fail "qslv-second-link" "qsrv and qslv were not linked to one file, or not both removed"
 fi
 
+# After a change of QPK_INSTALL_DIR, uninstall also removes the links in the old folder, and only
+# the links that qpk made there (#2029).
+move_home="$work/move-home"
+move_qh="$work/move-qh"
+move_old="$work/move-old"
+move_new="$work/move-new"
+mkdir -p "$move_home" "$move_qh" "$move_old" "$move_new"
+if (cd "$empty_cwd" && HOME="$move_home" QUICKPACK_HOME="$move_qh" QPK_INSTALL_DIR="$move_old" \
+    "$qpk" install "path:$pkg_dir" >"$work/out.log" 2>&1) \
+    && [ -L "$move_old/hello-cmd" ] \
+    && ln -s "$(readlink "$move_old/hello-cmd")" "$move_old/my-own" \
+    && (cd "$empty_cwd" && HOME="$move_home" QUICKPACK_HOME="$move_qh" QPK_INSTALL_DIR="$move_new" \
+        "$qpk" uninstall hello-pkg >"$work/out.log" 2>&1) \
+    && [ ! -L "$move_old/hello-cmd" ] && [ -L "$move_old/my-own" ]; then
+    note_pass
+else
+    note_fail "changed-install-dir" "the link in the old folder stayed, or a link of the user went"
+fi
+
 echo "test-qpk-bin-and-user-install: $pass_count passed, $fail_count failed"
 [ "$fail_count" -eq 0 ]

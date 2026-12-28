@@ -73,6 +73,7 @@ scripts/test-qpk-generation.py	ci:ci.yml:quickpack-projects-linux,ci:release-qpk
 scripts/test-qpk-global-store.py	ci:ci.yml:quickpack-projects-linux,ci:release-qpk.yml:stage	always	quickpack	-
 scripts/test-qpk-graph.sh	ci:ci.yml:quickpack-projects-linux,ci:release-qpk.yml:stage	always	quickpack	-
 scripts/test-qpk-inspect.sh	ci:ci.yml:quickpack-projects-linux,ci:release-qpk.yml:stage	always	quickpack	-
+scripts/test-qpk-installer-stop.py	ci:ci.yml:quickpack-projects-linux,ci:release-qpk.yml:stage	always	quickpack	-
 scripts/test-qpk-installer.sh	ci:release-qpk.yml:stage	always	quickpack	-
 scripts/test-qpk-license-gate.sh	ci:ci.yml:quickpack-projects-linux,ci:release-qpk.yml:stage	always	quickpack	-
 scripts/test-qpk-licenses.sh	ci:ci.yml:quickpack-projects-linux,ci:release-qpk.yml:stage	always	quickpack	-

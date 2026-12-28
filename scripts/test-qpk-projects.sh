@@ -39,6 +39,7 @@ group_rest() {
   scripts/ci/run-test scripts/test-qpk-boundary.sh "$qpk"
   scripts/ci/run-test scripts/test-qpk-optional-read-class.sh "$qpk"
   scripts/ci/run-test scripts/test-package-qpk.sh
+  scripts/ci/run-test scripts/test-qpk-installer-stop.py
   scripts/ci/run-test scripts/test-qpk-unknown-device-prompt.py "$qpk"
   scripts/ci/run-test scripts/test-qpk-build-prompt.py "$qpk"
   scripts/ci/run-test scripts/test-qpk-global-store.py "$qpk"

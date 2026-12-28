@@ -269,6 +269,123 @@ fn targetBelongsToPrefix(target: []const u8, logical_prefix: []const u8, canon_p
     return false;
 }
 
+/// Removes the command `cmd_name` in the open folder `dir_path` if it is a link that still points
+/// into this store. Anything that a user put in its place stays. Returns whether it was removed.
+fn unlinkIfOurs(
+    a: Allocator,
+    dir_fd: fsopen.Fd,
+    dir_path: []const u8,
+    cmd_name: []const u8,
+    store_prefix: []const u8,
+    canon_store_prefix: ?[]const u8,
+) Error!bool {
+    const st_opt = fsopen.statAnyOptional(a, dir_fd, cmd_name, .{
+        .source = .entry,
+        .max_bytes = 0,
+    }) catch |err| return mapFsErr(err, dir_path);
+    const st = st_opt orelse return false;
+    if (st.kind != .symlink) return false;
+    const link_target = fsopen.readLinkAt(a, dir_fd, cmd_name) catch |err| return mapFsErr(err, dir_path);
+    defer a.free(link_target);
+    if (!targetBelongsToPrefix(link_target, store_prefix, canon_store_prefix)) return false;
+    const name_z = try a.dupeSentinel(u8, cmd_name, 0);
+    defer a.free(name_z);
+    return fsopen.unlinkOptionalAtZ(dir_fd, name_z, false) catch |err| return mapFsErr(err, dir_path);
+}
+
+/// Opens a command folder that the ledger names. Null, with a note, if it is gone or cannot be opened.
+fn openRecordedDir(a: Allocator, path: []const u8) Allocator.Error!?fsopen.Dir {
+    var reason: []const u8 = "it does not exist";
+    const dir = fsopen.openDirOptional(a, fsopen.CWD, path, .{ .source = .typed, .max_bytes = 0 }) catch |err| blk: {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
+        reason = @errorName(err);
+        break :blk null;
+    };
+    if (dir == null) std.debug.print("qpk: note: command links that qpk made in {s} can still be there; qpk cannot open this folder ({s})\n", .{ path, reason });
+    return dir;
+}
+
+/// Goes through the folders of `ledger` other than `current`, where `QPK_INSTALL_DIR` pointed before.
+/// Removes the links of the package `owner` (null: of every package), except a command that `keep`
+/// gives to the same package. Adds to `next` every record that stays: also one whose folder cannot be
+/// opened, so that a later command can try again.
+fn unlinkInOtherDirs(
+    a: Allocator,
+    ledger: *const Ledger,
+    current: []const u8,
+    owner: ?[]const u8,
+    keep: ?*const std.StringHashMapUnmanaged([]const u8),
+    store_prefix: []const u8,
+    canon_store_prefix: ?[]const u8,
+    next: *Ledger,
+) Error!usize {
+    var removed: usize = 0;
+    const entries = ledger.entries.items;
+    next_dir: for (entries, 0..) |first, i| {
+        if (std.mem.eql(u8, first.bin_dir, current)) continue;
+        for (entries[0..i]) |e| if (std.mem.eql(u8, e.bin_dir, first.bin_dir)) continue :next_dir;
+
+        var dir: ?fsopen.Dir = null;
+        defer if (dir) |*d| d.close();
+        var tried = false;
+        var here: usize = 0;
+        for (entries[i..]) |e| {
+            if (!std.mem.eql(u8, e.bin_dir, first.bin_dir)) continue;
+            const of_other = if (owner) |o| !std.mem.eql(u8, o, e.pkg_name) else false;
+            const wanted = if (keep) |k| (if (k.get(e.cmd_name)) |o| std.mem.eql(u8, o, e.pkg_name) else false) else false;
+            if (!of_other and !wanted) {
+                if (!tried) dir = try openRecordedDir(a, first.bin_dir);
+                tried = true;
+                if (dir) |d| {
+                    if (try unlinkIfOurs(a, d.fd, first.bin_dir, e.cmd_name, store_prefix, canon_store_prefix)) here += 1;
+                    continue;
+                }
+            }
+            try next.addEntry(a, e.pkg_name, e.cmd_name, e.bin_dir);
+        }
+        if (here > 0) _ = fsopen.syncFd(dir.?.fd) catch |err| return mapFsErr(err, first.bin_dir);
+        removed += here;
+    }
+    return removed;
+}
+
+/// Removes every recorded link of the package `owner` (null: of every package), in every folder.
+fn unlinkRecorded(
+    a: Allocator,
+    home_env: home_env_mod.HomeEnv,
+    global_dir: []const u8,
+    ledger: *const Ledger,
+    anchor_opt: ?*const BinAnchor,
+    owner: ?[]const u8,
+    store_prefix: []const u8,
+    canon_store_prefix: ?[]const u8,
+) Error!SyncResult {
+    // Without the folder, its links are gone too, and only their records are left.
+    const current = if (anchor_opt) |anchor| try a.dupe(u8, anchor.canon_bin_path) else blk: {
+        const path = (try home_env_mod.commandBinDirOptional(a, home_env)) orelse break :blk try a.dupe(u8, "");
+        defer a.free(path);
+        break :blk try canonicalPathOrDup(a, path);
+    };
+    defer a.free(current);
+
+    var next: Ledger = .{};
+    defer next.deinit(a);
+    const elsewhere = try unlinkInOtherDirs(a, ledger, current, owner, null, store_prefix, canon_store_prefix, &next);
+    var here: usize = 0;
+    for (ledger.entries.items) |e| {
+        if (!std.mem.eql(u8, e.bin_dir, current)) continue;
+        if (owner) |o| if (!std.mem.eql(u8, o, e.pkg_name)) {
+            try next.addEntry(a, e.pkg_name, e.cmd_name, e.bin_dir);
+            continue;
+        };
+        const anchor = anchor_opt orelse continue;
+        if (try unlinkIfOurs(a, anchor.dir.fd, anchor.bin_path, e.cmd_name, store_prefix, canon_store_prefix)) here += 1;
+    }
+    if (next.entries.items.len != ledger.entries.items.len) try saveLedger(a, global_dir, &next);
+    if (here > 0) _ = fsopen.syncFd(anchor_opt.?.dir.fd) catch |err| return mapFsErr(err, anchor_opt.?.bin_path);
+    return .{ .unlinked = here + elsewhere };
+}
+
 /// Removes only command symlinks recorded for `pkg_name` at `canon_bin_dir` in `ledger`
 /// that are not in `keep_bins` (and still checks that each slot is a symlink pointing
 /// inside `store_prefix` before unlinking so user-replaced files are never deleted).
@@ -288,21 +405,7 @@ fn removeRecordedStaleLinksForPackage(
         if (keep_bins) |kb| {
             if (kb.get(entry.cmd_name) != null) continue;
         }
-        const st_opt = fsopen.statAnyOptional(a, anchor.dir.fd, entry.cmd_name, .{
-            .source = .entry,
-            .max_bytes = 0,
-        }) catch |err| return mapFsErr(err, anchor.bin_path);
-        const st = st_opt orelse continue;
-        if (st.kind != .symlink) continue;
-
-        const link_target = fsopen.readLinkAt(a, anchor.dir.fd, entry.cmd_name) catch |err| return mapFsErr(err, anchor.bin_path);
-        defer a.free(link_target);
-        if (!targetBelongsToPrefix(link_target, store_prefix, canon_store_prefix)) continue;
-
-        const name_z = try a.dupeSentinel(u8, entry.cmd_name, 0);
-        defer a.free(name_z);
-        const did_unlink = fsopen.unlinkOptionalAtZ(anchor.dir.fd, name_z, false) catch |err| return mapFsErr(err, anchor.bin_path);
-        if (did_unlink) removed += 1;
+        if (try unlinkIfOurs(a, anchor.dir.fd, anchor.bin_path, entry.cmd_name, store_prefix, canon_store_prefix)) removed += 1;
     }
     return removed;
 }
@@ -447,41 +550,18 @@ pub fn syncPackageBins(
     defer a.free(pkg_prefix);
 
     const has_bins = if (pkg_manifest_opt) |pm| pm.bin.count() > 0 else false;
-    var anchor = (try openBinDir(a, home_env, has_bins)) orelse return .{};
-    defer anchor.deinit(a);
+    var anchor_opt = try openBinDir(a, home_env, has_bins);
+    defer if (anchor_opt) |*anc| anc.deinit(a);
 
     var ledger = try loadLedgerAlloc(a, global_dir);
     defer ledger.deinit(a);
 
     if (!has_bins) {
-        const unlinked = try removeRecordedStaleLinksForPackage(
-            a,
-            &anchor,
-            &ledger,
-            pkg_name,
-            store_prefix,
-            canon_store_prefix,
-            null,
-        );
-        var next_ledger: Ledger = .{};
-        defer next_ledger.deinit(a);
-        var ledger_changed = false;
-        for (ledger.entries.items) |e| {
-            if (std.mem.eql(u8, e.pkg_name, pkg_name) and std.mem.eql(u8, e.bin_dir, anchor.canon_bin_path)) {
-                ledger_changed = true;
-                continue;
-            }
-            try next_ledger.addEntry(a, e.pkg_name, e.cmd_name, e.bin_dir);
-        }
-        if (ledger_changed) {
-            try saveLedger(a, global_dir, &next_ledger);
-        }
-        if (unlinked > 0) {
-            _ = fsopen.syncFd(anchor.dir.fd) catch |err| return mapFsErr(err, anchor.bin_path);
-        }
-        return .{ .linked = 0, .unlinked = unlinked };
+        const here = if (anchor_opt) |*anc| anc else null;
+        return unlinkRecorded(a, home_env, global_dir, &ledger, here, pkg_name, store_prefix, canon_store_prefix);
     }
 
+    const anchor = anchor_opt.?;
     const pm = pkg_manifest_opt.?;
 
     // Phase 1: Validate every declared bin target, ownership record, and destination before mutating anything.
@@ -1298,58 +1378,8 @@ pub fn reconcileGlobalBins(
     defer if (anchor_opt) |*anc| anc.deinit(a);
 
     if (!has_desired) {
-        var unlinked: usize = 0;
-        var ledger_changed = false;
-        var next_ledger: Ledger = .{};
-        defer next_ledger.deinit(a);
-        if (anchor_opt) |*anchor| {
-            for (ledger.entries.items) |entry| {
-                if (!std.mem.eql(u8, entry.bin_dir, anchor.canon_bin_path)) {
-                    try next_ledger.addEntry(a, entry.pkg_name, entry.cmd_name, entry.bin_dir);
-                    continue;
-                }
-                ledger_changed = true;
-                const st_opt = fsopen.statAnyOptional(a, anchor.dir.fd, entry.cmd_name, .{
-                    .source = .entry,
-                    .max_bytes = 0,
-                }) catch |err| return mapFsErr(err, anchor.bin_path);
-                const st = st_opt orelse continue;
-                if (st.kind != .symlink) continue;
-                const link_target = fsopen.readLinkAt(a, anchor.dir.fd, entry.cmd_name) catch |err| return mapFsErr(err, anchor.bin_path);
-                defer a.free(link_target);
-                if (!targetBelongsToPrefix(link_target, store_prefix, canon_store_prefix)) continue;
-                const name_z = try a.dupeSentinel(u8, entry.cmd_name, 0);
-                defer a.free(name_z);
-                if (fsopen.unlinkOptionalAtZ(anchor.dir.fd, name_z, false) catch |err| return mapFsErr(err, anchor.bin_path)) {
-                    unlinked += 1;
-                }
-            }
-            if (ledger_changed) {
-                try saveLedger(a, global_dir, &next_ledger);
-            }
-            if (unlinked > 0) {
-                _ = fsopen.syncFd(anchor.dir.fd) catch |err| return mapFsErr(err, anchor.bin_path);
-            }
-        } else if (ledger.entries.items.len > 0) {
-            // Bin directory no longer exists on disk: clear stale entries for the current bin_dir if known.
-            const bin_opt = try home_env_mod.commandBinDirOptional(a, home_env);
-            defer if (bin_opt) |b| a.free(b);
-            if (bin_opt) |bp| {
-                const canon_bp = try canonicalPathOrDup(a, bp);
-                defer a.free(canon_bp);
-                for (ledger.entries.items) |entry| {
-                    if (std.mem.eql(u8, entry.bin_dir, canon_bp)) {
-                        ledger_changed = true;
-                        continue;
-                    }
-                    try next_ledger.addEntry(a, entry.pkg_name, entry.cmd_name, entry.bin_dir);
-                }
-                if (ledger_changed) {
-                    try saveLedger(a, global_dir, &next_ledger);
-                }
-            }
-        }
-        return .{ .linked = 0, .unlinked = unlinked };
+        const here = if (anchor_opt) |*anc| anc else null;
+        return unlinkRecorded(a, home_env, global_dir, &ledger, here, null, store_prefix, canon_store_prefix);
     }
 
     const anchor = &anchor_opt.?;
@@ -1440,29 +1470,14 @@ pub fn reconcileGlobalBins(
     for (ledger.entries.items) |entry| {
         if (!std.mem.eql(u8, entry.bin_dir, anchor.canon_bin_path)) continue;
         if (desired_cmds.get(entry.cmd_name) != null) continue;
-        const st_opt = fsopen.statAnyOptional(a, anchor.dir.fd, entry.cmd_name, .{
-            .source = .entry,
-            .max_bytes = 0,
-        }) catch |err| return mapFsErr(err, anchor.bin_path);
-        const st = st_opt orelse continue;
-        if (st.kind != .symlink) continue;
-        const link_target = fsopen.readLinkAt(a, anchor.dir.fd, entry.cmd_name) catch |err| return mapFsErr(err, anchor.bin_path);
-        defer a.free(link_target);
-        if (!targetBelongsToPrefix(link_target, store_prefix, canon_store_prefix)) continue;
-        const name_z = try a.dupeSentinel(u8, entry.cmd_name, 0);
-        defer a.free(name_z);
-        if (fsopen.unlinkOptionalAtZ(anchor.dir.fd, name_z, false) catch |err| return mapFsErr(err, anchor.bin_path)) {
-            unlinked += 1;
-        }
+        if (try unlinkIfOurs(a, anchor.dir.fd, anchor.bin_path, entry.cmd_name, store_prefix, canon_store_prefix)) unlinked += 1;
     }
 
-    // Phase 5: Persist exact final ledger atomically.
+    // Phase 5: Persist exact final ledger atomically. In the folders that were used before, a link
+    // stays while its package is installed and still has that command.
     var next_ledger: Ledger = .{};
     defer next_ledger.deinit(a);
-    for (ledger.entries.items) |e| {
-        if (std.mem.eql(u8, e.bin_dir, anchor.canon_bin_path)) continue;
-        try next_ledger.addEntry(a, e.pkg_name, e.cmd_name, e.bin_dir);
-    }
+    unlinked += try unlinkInOtherDirs(a, &ledger, anchor.canon_bin_path, null, &desired_cmds, store_prefix, canon_store_prefix, &next_ledger);
     for (desired.items) |d| {
         try next_ledger.addEntry(a, d.pkg_name, d.cmd_name, anchor.canon_bin_path);
     }
@@ -1867,6 +1882,83 @@ test "error-path: syncPackageBins, validateStagedGlobalBins, reconcileGlobalBins
         }
     }.body, .{ io, he, global_dir, &pm_a_v2, dual_path });
     try std.testing.expect(runs >= 1);
+}
+
+test "error-path: unlinkIfOurs, openRecordedDir, unlinkInOtherDirs, unlinkRecorded" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+    const gdir = try std.fmt.allocPrint(a, "{s}/global", .{root});
+    defer a.free(gdir);
+    const old_dir = try std.fmt.allocPrint(a, "{s}/old", .{root});
+    defer a.free(old_dir);
+    const new_dir = try std.fmt.allocPrint(a, "{s}/new", .{root});
+    defer a.free(new_dir);
+    const old_env: home_env_mod.HomeEnv = .{ .home = root, .install_dir = old_dir };
+    const new_env: home_env_mod.HomeEnv = .{ .home = root, .install_dir = new_dir };
+
+    var manifests: [2]manifest.Manifest = undefined;
+    for ([_][]const u8{ "one", "two" }, &manifests, 0..) |name, *m, i| {
+        errdefer for (manifests[0..i]) |*done| done.deinit();
+        const folder = try std.fmt.allocPrint(a, "global/.quickpack/libs/{s}", .{name});
+        defer a.free(folder);
+        try tmp.dir.createDirPath(io, folder);
+        const file = try std.fmt.allocPrint(a, "{s}/cmd", .{folder});
+        defer a.free(file);
+        try tmp.dir.writeFile(io, .{ .sub_path = file, .data = "#!/bin/sh\n", .flags = .{ .permissions = std.Io.File.Permissions.fromMode(0o755) } });
+        const text = try std.fmt.allocPrint(a, "package:\n  name: {s}\n  version: 0.1.0\nbin:\n  {s}-cmd: cmd\n  {s}-other: cmd\n", .{ name, name, name });
+        defer a.free(text);
+        m.* = try manifest.Manifest.parseFromYaml(a, text);
+    }
+    defer for (&manifests) |*m| m.deinit();
+
+    const there = struct {
+        fn has(alloc: Allocator, dir_path: []const u8, name: []const u8) !bool {
+            var dir = (try fsopen.openDirOptional(alloc, fsopen.CWD, dir_path, .{ .source = .typed, .max_bytes = 0 })) orelse return false;
+            defer dir.close();
+            return (try fsopen.statAnyOptional(alloc, dir.fd, name, .{ .source = .entry, .max_bytes = 0 })) != null;
+        }
+    }.has;
+
+    // Both packages have links in the old folder. The user replaced one of them by a file.
+    for ([_][]const u8{ "one", "two" }, &manifests) |name, *m| _ = try syncPackageBins(a, old_env, gdir, .lib, name, m);
+    try tmp.dir.deleteFile(io, "old/one-other");
+    try tmp.dir.writeFile(io, .{ .sub_path = "old/one-other", .data = "mine" });
+
+    // An uninstall with another folder removes the links of its package in the old one, and only those.
+    try std.testing.expectEqual(@as(usize, 1), try removePackageBins(a, new_env, gdir, .lib, "one"));
+    try std.testing.expect(!try there(a, old_dir, "one-cmd"));
+    try std.testing.expect(try there(a, old_dir, "one-other"));
+    try std.testing.expect(try there(a, old_dir, "two-cmd"));
+
+    // The old folder is gone for now: its records stay, and the next command removes the links.
+    try fsopen.renameAtZ(tmp.dir.handle, "old", tmp.dir.handle, "away");
+    try std.testing.expectEqual(@as(usize, 0), (try reconcileGlobalBins(a, io, new_env, gdir, &.{})).unlinked);
+    try fsopen.renameAtZ(tmp.dir.handle, "away", tmp.dir.handle, "old");
+    try std.testing.expect(try there(a, old_dir, "two-cmd"));
+    try std.testing.expectEqual(@as(usize, 2), (try reconcileGlobalBins(a, io, new_env, gdir, &.{})).unlinked);
+    try std.testing.expect(!try there(a, old_dir, "two-cmd"));
+
+    const runs = try qsgate.run(struct {
+        fn body(alloc: Allocator, first: home_env_mod.HomeEnv, second: home_env_mod.HomeEnv, dir: []const u8, m: *const manifest.Manifest) !void {
+            _ = try syncPackageBins(alloc, first, dir, .lib, "two", m);
+            var ledger = try loadLedgerAlloc(alloc, dir);
+            defer ledger.deinit(alloc);
+            if (try openRecordedDir(alloc, first.install_dir.?)) |d| {
+                var opened = d;
+                defer opened.close();
+                _ = try unlinkIfOurs(alloc, opened.fd, first.install_dir.?, "two-other", dir, null);
+            }
+            var next: Ledger = .{};
+            defer next.deinit(alloc);
+            _ = try unlinkInOtherDirs(alloc, &ledger, second.install_dir.?, "two", null, dir, null, &next);
+            _ = try unlinkRecorded(alloc, second, dir, &ledger, null, null, dir, null);
+        }
+    }.body, .{ old_env, new_env, gdir, &manifests[1] });
+    try std.testing.expect(runs >= 2);
 }
 
 test "error-path: linkAfterCommit, linkAfterCommitImpl" {

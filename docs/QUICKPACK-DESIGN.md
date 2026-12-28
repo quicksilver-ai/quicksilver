@@ -160,7 +160,7 @@ The command folder is `$HOME/.local/bin`. To use another folder, set `QPK_INSTAL
 - a symlink that points outside `$QUICKPACK_HOME/global/.quickpack/`;
 - a symlink into that folder that the ledger does not record for this package.
 
-`qpk remove` and `qpk uninstall` delete only the links that the ledger records for the package ([bin_links.zig](../packages/quickpack/src/bin_links.zig)).
+`qpk remove` and `qpk uninstall` delete only the links that the ledger records for the package ([bin_links.zig](../packages/quickpack/src/bin_links.zig)). The ledger also records the folder of each link. After a change of `QPK_INSTALL_DIR`, these commands also delete the recorded links in the old folder. If qpk cannot open that folder, it prints a note and keeps the records.
 
 ### PATH and shell start files
 
