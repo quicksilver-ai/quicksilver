@@ -139,15 +139,15 @@ fn step(s: Allocator, text: []const u8, after_text: []const u8, old: ?*const Dep
     var want = here.*;
     var only_settings = true;
     var rest_is_ours = true;
-    inline for (@typeInfo(DepSpec).@"struct".fields) |f| {
-        const to = @field(dep, f.name);
-        const is_new = same(@field(theirs, f.name), to);
-        if (same(@field(o, f.name), to)) {
+    inline for (@typeInfo(DepSpec).@"struct".field_names) |field| {
+        const to = @field(dep, field);
+        const is_new = same(@field(theirs, field), to);
+        if (same(@field(o, field), to)) {
             rest_is_ours = rest_is_ours and is_new;
         } else {
-            if (!is_new and !same(@field(theirs, f.name), @field(o, f.name))) return error.ManifestChangedMeanwhile;
-            @field(want, f.name) = to;
-            only_settings = only_settings and comptime isSetting(f.name);
+            if (!is_new and !same(@field(theirs, field), @field(o, field))) return error.ManifestChangedMeanwhile;
+            @field(want, field) = to;
+            only_settings = only_settings and comptime isSetting(field);
         }
     }
     if (!same(o.version, dep.version) or !same(o.rev, dep.rev)) want.ref_from_default = false;
@@ -179,9 +179,9 @@ fn firstDifference(s: Allocator, text: []const u8, was: *const Manifest, name: [
         if (err == error.OutOfMemory) return error.OutOfMemory;
         return @errorName(err);
     };
-    inline for (@typeInfo(Manifest).@"struct".fields) |f| {
-        if (comptime std.mem.eql(u8, f.name, "deps")) continue;
-        if (!same(@field(was, f.name), @field(got, f.name))) return f.name;
+    inline for (@typeInfo(Manifest).@"struct".field_names) |field| {
+        if (comptime std.mem.eql(u8, field, "deps")) continue;
+        if (!same(@field(was, field), @field(got, field))) return field;
     }
     for (was.deps.items) |*dep| {
         if (std.mem.eql(u8, dep.name, name)) continue;
@@ -192,8 +192,8 @@ fn firstDifference(s: Allocator, text: []const u8, was: *const Manifest, name: [
     }
     const found = got.findDepConst(name) orelse return if (want == null) null else name;
     const dep = want orelse return name;
-    inline for (@typeInfo(DepSpec).@"struct".fields) |f| {
-        if (!same(@field(dep, f.name), @field(found, f.name))) return f.name;
+    inline for (@typeInfo(DepSpec).@"struct".field_names) |field| {
+        if (!same(@field(dep, field), @field(found, field))) return field;
     }
     return null;
 }
@@ -224,7 +224,7 @@ fn same(x: anytype, y: @TypeOf(x)) bool {
             }
             // A list: its capacity does not count.
             if (@hasField(T, "items")) return same(x.items, y.items);
-            inline for (info.fields) |f| if (!same(@field(x, f.name), @field(y, f.name))) return false;
+            inline for (info.field_names) |field| if (!same(@field(x, field), @field(y, field))) return false;
             return true;
         },
         else => return x == y,
@@ -710,7 +710,7 @@ test "an entry of `dependencies:` stays there beside `assets:`" {
 
 /// Another version of `one` in the manifest of `TEST_FILE`, with a checksum for the old one.
 fn anotherVersion(a: Allocator, spec: []const u8) !Manifest {
-    const text = try std.mem.replaceOwned(u8, a, TEST_FILE, "        tag: v1.0.0\n", "        rev: v1\n        sha256: " ++ "ab" ** 32 ++ "\n");
+    const text = try std.mem.replaceOwned(u8, a, TEST_FILE, "        tag: v1.0.0\n", "        rev: v1\n        sha256: abababababababababababababababababababababababababababababababab\n");
     defer a.free(text);
     var m = try Manifest.parseFromYaml(a, text);
     errdefer m.deinit();
