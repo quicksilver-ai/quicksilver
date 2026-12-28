@@ -278,8 +278,11 @@ pub const SuffixIndex = struct {
             const new_grams = new_len - @max(self.toks.items.len, NGRAM);
             self.next.ensureUnusedCapacity(self.allocator, @intCast(new_grams)) catch return LookupError.OutOfMemory;
         }
+        if (self.passage.at != null) {
+            self.replaced.ensureUnusedCapacity(self.allocator, @intCast(ids.len)) catch return LookupError.OutOfMemory;
+        }
         for (ids) |id| {
-            try self.follow(id);
+            self.followAssumeCapacity(id);
             self.toks.appendAssumeCapacity(id);
             const n = self.toks.items.len;
             if (n <= NGRAM) continue;
@@ -291,12 +294,12 @@ pub const SuffixIndex = struct {
         }
     }
 
-    fn follow(self: *SuffixIndex, id: u32) LookupError!void {
+    fn followAssumeCapacity(self: *SuffixIndex, id: u32) void {
         if (self.passage.at == null) return;
         self.passage = self.passage.after(&self.replaced, self.toks.items, id);
         const c = self.passage.changed orelse return;
         if (!self.passage.sure()) return;
-        self.replaced.put(self.allocator, c.old, c.new) catch return LookupError.OutOfMemory;
+        self.replaced.putAssumeCapacity(c.old, c.new);
         self.passage.changed = null;
     }
 
@@ -306,32 +309,22 @@ pub const SuffixIndex = struct {
         return at < self.toks.items.len and self.passage.sure();
     }
 
-    /// The reply's likely continuation after `t1` (not yet committed): that of the passage it copies,
-    /// with the tokens it replaced there, or of an earlier occurrence that agrees `min_suffix` tokens
-    /// back and is the passage from then on. Ask about the token that is committed next.
-    /// Ported verbatim from `mlx-serve` `src/engines/mlx/spec/mtp_lookup.zig:Index.copyAfter`.
+    /// The reply's likely continuation after `t1` (not yet committed): that of the passage it copies, with the tokens it
+    /// replaced there, or of an earlier occurrence that agrees `min_suffix` tokens back and is the passage from then on.
+    /// Ask about the token that is committed next.
     pub fn copyAfter(self: *SuffixIndex, t1: u32, max_draft: u32, min_suffix: u32) ?SuffixMatch {
         const toks = self.toks.items;
         var p = self.passage.after(&self.replaced, toks, t1);
         if (p.at == null or p.at.? >= toks.len or !p.sure() or p.suffix < min_suffix) {
             const m = self.matchBest(t1, max_draft) orelse return null;
-            if (m.suffix < min_suffix or m.start == 0 or m.suffix == 0) return null;
+            if (m.suffix < min_suffix) return null;
             self.passage = .{ .at = m.start - 1, .suffix = m.suffix - 1 };
             p = self.passage.after(&self.replaced, toks, t1);
         }
-        const at = p.at orelse return null;
-        if (at >= toks.len) return null;
-        const from = toks[at..];
+        const from = toks[p.at.?..];
         const n = @min(from.len, max_draft, MAX_COPY);
-        if (n == 0) return null;
         for (self.copy[0..n], from[0..n]) |*id, old| id.* = p.read(&self.replaced, old);
-        return .{ .draft = self.copy[0..n], .start = at, .suffix = p.suffix };
-    }
-
-    /// Mutable variant of `copyAfter` that flushes any deferred prompt first.
-    pub fn copyAfterFlush(self: *SuffixIndex, t1: u32, max_draft: u32, min_suffix: u32) LookupError!?SuffixMatch {
-        try self.flushDeferredPrompt();
-        return self.copyAfter(t1, max_draft, min_suffix);
+        return .{ .draft = self.copy[0..n], .start = p.at.?, .suffix = p.suffix };
     }
 
     fn rebuildIndexAssumeCapacity(self: *SuffixIndex) void {
@@ -402,7 +395,7 @@ pub const SuffixIndex = struct {
         try self.flushDeferredPrompt();
         const clamped_max: u32 = @min(max_draft, @as(u32, @intCast(tree_mod.MAX_TREE_NODES - 1)));
         const t1: u32 = @bitCast(anchor_token);
-        const m = self.copyAfter(t1, clamped_max, min_suffix) orelse {
+        const m = self.matchBest(t1, clamped_max) orelse {
             out_tree.reset(anchor_token);
             return null;
         };

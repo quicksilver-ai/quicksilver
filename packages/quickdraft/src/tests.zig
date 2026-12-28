@@ -3236,6 +3236,7 @@ test "quickdraft.session: MIN_SUFFIX=8, decoupled copy_max_drafts > native_block
             .max_tokens = 64,
             .context_window = 1024,
             .raw_block = 5, // native_block = 4 MTP drafts
+            .copy_rule = .mtp_lookup,
             .copy_max_drafts = 14, // asks up to 14, but ladder only timed up to 7
             .first_token = 107,
             .ladder = lad,
@@ -3249,6 +3250,23 @@ test "quickdraft.session: MIN_SUFFIX=8, decoupled copy_max_drafts > native_block
         try std.testing.expectEqual(@as(u32, 8), p1.copy.suffix);
         // Ordinary match (suffix=8 < 16) caps at MAX_DRAFT=7 (> native_block=4!).
         try std.testing.expectEqual(@as(u32, 7), p1.copy.drafts);
+
+        // Default `.copy_stats` keeps the exact pre-PR behavior (requires STRONG_SUFFIX=16, stateless matchBest):
+        // the exact same suffix=8 prompt must NOT copy and must NOT engage Passage!
+        var default_sess = try qd.RoundSession.init(std.testing.allocator, .{
+            .prompt_len = 31,
+            .max_tokens = 64,
+            .context_window = 1024,
+            .raw_block = 5,
+            .first_token = 107,
+            .ladder = lad,
+            .prompt_tokens = &prompt,
+            .defer_prompt_index = false,
+        });
+        defer default_sess.deinit();
+        const dp1 = try default_sess.planRound();
+        try std.testing.expect(dp1 == .draft);
+        try std.testing.expect(default_sess.lookup.passage.at == null);
     }
 
     // 2. Weak copy rounds are pruned when lookup_ema drops below mtp_ema rate; driftStep recovers later.
@@ -3266,6 +3284,7 @@ test "quickdraft.session: MIN_SUFFIX=8, decoupled copy_max_drafts > native_block
             .max_tokens = 64,
             .context_window = 1024,
             .raw_block = 5,
+            .copy_rule = .mtp_lookup,
             .copy_max_drafts = 7,
             .first_token = 107,
             .ladder = lad,
@@ -3303,6 +3322,7 @@ test "quickdraft.session: MIN_SUFFIX=8, decoupled copy_max_drafts > native_block
             .max_tokens = 32,
             .context_window = 1024,
             .raw_block = 5,
+            .copy_rule = .mtp_lookup,
             .copy_max_drafts = 7,
             .first_token = target[0],
             .eos_tokens = &.{999},
@@ -3372,6 +3392,7 @@ test "quickdraft.session: MIN_SUFFIX=8, decoupled copy_max_drafts > native_block
             .max_tokens = 64,
             .context_window = 1024,
             .raw_block = 5, // 4 MTP drafts
+            .copy_rule = .mtp_lookup,
             .copy_max_drafts = 14,
             .first_token = 115,
             .ladder = lad,
@@ -3396,4 +3417,67 @@ test "quickdraft.session: MIN_SUFFIX=8, decoupled copy_max_drafts > native_block
         try std.testing.expectEqual(@as(u32, 26), p2.copy.suffix);
         try std.testing.expectEqual(qd.lookup.MAX_DRAFT_STRONG, p2.copy.drafts);
     }
+}
+
+test "quickdraft.lookup copy: extend is atomic on OOM (FailingAllocator at every allocation index)" {
+    // Exercise an extend() that grows toks/prev/next AND learns a replacement (replaced.put) while
+    // failing every possible allocation index 0..N. On every OutOfMemory, toks.len, next.count(),
+    // prev.items.len, passage, and replaced.count() must remain completely unchanged.
+    const commit_seq = [_]u32{ 17, 1, 70, 2, 3, 70, 4, 70, 5, 70, 6, 8, 9 };
+    var saw_oom = false;
+    var fail_idx: usize = 0;
+    while (fail_idx < 64) : (fail_idx += 1) {
+        var fa = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = std.math.maxInt(usize) });
+        var idx = qd.SuffixIndex.init(fa.allocator());
+        defer idx.deinit();
+
+        const quote = [qd.lookup.MIN_SUFFIX]u32{ 10, 11, 12, 13, 14, 15, 16, 17 };
+        const passage = [_]u32{ 1, 7, 2, 3, 7, 4, 7, 5, 7, 6, 8, 9 };
+        try idx.extend(&quote);
+        try idx.extend(&passage);
+        try idx.extend(quote[0 .. quote.len - 1]);
+        // Engage passage cursor via copyAfter(17) so extend(&commit_seq) will follow() and learn 7->70.
+        try std.testing.expect(idx.copyAfter(17, 4, qd.lookup.MIN_SUFFIX) != null);
+
+        const toks_before = idx.toks.items.len;
+        const next_before = idx.next.count();
+        const prev_before = idx.prev.items.len;
+        const passage_before = idx.passage;
+        const replaced_before = idx.replaced.count();
+
+        const base_allocs = fa.alloc_index;
+        fa.fail_index = base_allocs + fail_idx;
+        if (idx.extend(&commit_seq)) |_| {
+            // Reached past the last allocation needed by extend(&commit_seq): verify success and stop.
+            try std.testing.expectEqual(toks_before + commit_seq.len, idx.toks.items.len);
+            try std.testing.expectEqual(@as(usize, 1), idx.replaced.count());
+            break;
+        } else |err| {
+            try std.testing.expectEqual(qd.LookupError.OutOfMemory, err);
+            saw_oom = true;
+            try std.testing.expectEqual(toks_before, idx.toks.items.len);
+            try std.testing.expectEqual(next_before, idx.next.count());
+            try std.testing.expectEqual(prev_before, idx.prev.items.len);
+            try std.testing.expectEqual(passage_before, idx.passage);
+            try std.testing.expectEqual(replaced_before, idx.replaced.count());
+        }
+    }
+    try std.testing.expect(saw_oom);
+}
+
+test "quickdraft.lookup: copyAheadTree stays stateless (does not engage passage or cap at MAX_COPY)" {
+    var idx = qd.SuffixIndex.init(std.testing.allocator);
+    defer idx.deinit();
+    var prompt: [50]u32 = undefined;
+    for (0..8) |i| prompt[i] = @intCast(100 + i);
+    for (0..24) |i| prompt[8 + i] = @intCast(200 + i);
+    for (0..7) |i| prompt[32 + i] = @intCast(100 + i);
+    try idx.extend(prompt[0..39]);
+
+    var tree: qd.TreeDraft = .{};
+    const m = (try idx.copyAheadTree(107, 20, qd.lookup.MIN_SUFFIX, &tree)).?;
+    try std.testing.expectEqual(@as(usize, 20), m.draft.len);
+    try std.testing.expectEqual(@as(u16, 21), tree.len);
+    try std.testing.expect(idx.passage.at == null);
+    try std.testing.expectEqual(@as(usize, 0), idx.replaced.count());
 }

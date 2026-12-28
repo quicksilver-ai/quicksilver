@@ -128,7 +128,6 @@ pub const BatchDraftPool = drafters.BatchDraftPool;
 
 pub const LookupError = lookup.LookupError;
 pub const LookupCosts = lookup.LookupCosts;
-pub const Passage = lookup.Passage;
 pub const SuffixMatch = lookup.SuffixMatch;
 pub const TailLookupMatch = lookup.TailLookupMatch;
 pub const SuffixIndexConfig = lookup.SuffixIndexConfig;
@@ -153,7 +152,7 @@ pub const SpecArm = session.SpecArm;
 pub const SamplingProfile = session.SamplingProfile;
 pub const SessionPolicy = session.SessionPolicy;
 pub const FinishReason = session.FinishReason;
-pub const CopyGateMode = session.CopyGateMode;
+pub const CopyRule = session.CopyRule;
 pub const RoundPlan = session.RoundPlan;
 pub const SinkCommitPlan = session.SinkCommitPlan;
 pub const RoundSessionConfig = session.RoundSessionConfig;
