@@ -6,7 +6,7 @@ This group holds one kernel that converts numbers on the GPU. It turns 32-bit fl
 
 ## When to use it
 
-Most readers do not need it, because the runtime does not run this kernel. Use it as tested code to start from when you write a kernel for this format.
+Most readers do not need it, because the runtime does not run this kernel. To write `q8_1_f32` blocks in your own kernel, call `qs_tg_store_q8_1_f32_block` from [common](../common/README.md)'s `qs_kernel.h`. This kernel calls its `_last_use` form, which leaves out the last barrier. Use that form only when no thread writes the shared buffer after the call.
 
 To convert numbers on the CPU, use [quickformats](../../quickformats/README.md). It supports more formats, and the kernel here gives the same bits.
 
@@ -14,7 +14,7 @@ This group has no public Zig module.
 
 ## Install with qpk
 
-`qpk` cannot install this package yet: its `quickpack.yaml` asks for versions of other packages, and none are published ([#1784](https://github.com/quicksilver-ai/quicksilver/issues/1784)). Use a copy of the repository. The [kernel groups page](../README.md) shows how to run a kernel.
+`qpk` does not install this package on its own: it is an internal part of this repository. Use a copy of the repository. The [kernel groups page](../README.md) shows how to run a kernel.
 
 ## The kernel
 

@@ -1310,6 +1310,13 @@ pub const ActiveGeneration = struct {
         return self.bridge.waitFinished();
     }
 
+    /// Ends the request after a matched stop sequence. This is a normal end and not a cancel, so the engine may keep
+    /// the prefix for the next turn. The engine learns of it when it delivers its next tokens.
+    pub fn stopAndDrain(self: *ActiveGeneration) stream_bridge.TerminalState {
+        self.bridge.requestStop();
+        return self.bridge.waitFinished();
+    }
+
     /// Snapshot the diagnostic request record using the current terminal state (shared by
     /// `deinit` and `qsrv bench`).
     pub fn snapshotRecord(self: *const ActiveGeneration, t_end_ns: i128, peak_bytes: ?u64) diag.RequestRecord {
@@ -1408,7 +1415,7 @@ const HeldLogprobs = struct {
 
 /// Single-owner non-streaming drain loop: decodes tokens via `reasoning_mod.ChatReasoningSplitter`
 /// (stateful `DecodeStream`, optional `<think>`/`</think>` token-ID split, UTF-8 framing, and
-/// stop-sequence matching with engine cancel+drain), and fails closed on ring overflow, decode
+/// stop-sequence matching with engine stop+drain), and fails closed on ring overflow, decode
 /// failure, or engine failure.
 pub fn collectNonStreaming(
     arena: Allocator,
@@ -1492,7 +1499,7 @@ pub fn collectNonStreamingWithPassthrough(
                 }
                 if (delta.stop_matched) {
                     stopped_by_seq = true;
-                    terminal = gen.cancelAndDrain();
+                    terminal = gen.stopAndDrain();
                     break;
                 }
             },
@@ -1664,9 +1671,13 @@ pub const SseStream = struct {
         model: []const u8,
         include_usage: bool,
     ) ?SseStream {
+        // HTTP/1.0 has no chunks: there the close of the connection ends the answer.
+        const http_1_0 = req.head.version == .@"HTTP/1.0";
+        if (http_1_0) req.head.keep_alive = false;
         const bw = req.respondStreaming(stream_buf, .{
             .respond_options = .{
                 .status = .ok,
+                .transfer_encoding = if (http_1_0) .none else null,
                 .extra_headers = &.{
                     .{ .name = "content-type", .value = "text/event-stream; charset=utf-8" },
                     .{ .name = "cache-control", .value = "no-cache" },
@@ -1937,7 +1948,7 @@ pub fn drainStreamWithPassthrough(
                 };
                 if (delta.stop_matched) {
                     stopped_by_seq = true;
-                    terminal = gen.cancelAndDrain();
+                    terminal = gen.stopAndDrain();
                     break;
                 }
             },

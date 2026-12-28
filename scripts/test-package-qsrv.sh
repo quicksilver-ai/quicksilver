@@ -220,6 +220,20 @@ PY
     fail "U4 unsupported target" "expected non-zero rc"
   fi
 
+  # U4b: a manifest without the second command name `qslv`, or with another target, is refused.
+  cp "$SANDBOX/packages/quickserve/quickpack.yaml" "$TMP/quickpack.yaml.orig"
+  for edit in '/^  qslv:/d' 's|^  qslv:.*|  qslv: zig-out/bin/qslv|'; do
+    sed "$edit" "$TMP/quickpack.yaml.orig" > "$SANDBOX/packages/quickserve/quickpack.yaml"
+    rc=0
+    u4b_log="$(ZIG="$FAKE_ZIG" FAKE_BIN_SRC="$FIXTURES/elf-x86_64" bash "$SANDBOX/scripts/package-qsrv.sh" --qpk "$FAKE_QPK" --out-dir "$TMP/out-u4b" linux-x86_64 2>&1)" || rc=$?
+    if [ "$rc" -ne 0 ] && grep -Fq "expected bin.qslv: zig-out/bin/qsrv" <<< "$u4b_log"; then
+      pass "U4b manifest with wrong bin.qslv rejected ($edit)"
+    else
+      fail "U4b manifest with wrong bin.qslv ($edit)" "rc=$rc log=$u4b_log"
+    fi
+  done
+  mv "$TMP/quickpack.yaml.orig" "$SANDBOX/packages/quickserve/quickpack.yaml"
+
   # U5: stale/corrupt adapter cannot be bypassed even when load.zig already exists.
   out_u5="$TMP/out-u5"
   rc=0

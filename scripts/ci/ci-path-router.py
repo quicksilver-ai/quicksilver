@@ -1882,12 +1882,20 @@ def _plan_linux_jobs(files: list[str]) -> tuple[bool, bool, bool, bool, str]:
 
 FULL_LINUX_LABEL = "full-linux"
 
+# A labelled pull request that changes one of these also runs the Quickpack release dry run.
+RELEASE_DRY_RUN_GLOBS: tuple[str, ...] = (
+    "packages/quickpack/**",
+    "scripts/*qpk*",
+    "scripts/*release*",
+    ".github/workflows/release-qpk.yml",
+)
+
 
 def linux_set_for(base_ref: str, draft: str, labels: list[str]) -> str:
     """How much of the Linux set a pull request runs. Only the base branch can make it less than `complete`, never a label.
 
     complete  into main, a merge batch included, or anything unclear: every Linux job
-    labeled   into batch/**, with the label full-linux, which asks for the merge: by changed paths, without the release dry run
+    labeled   into batch/**, with the label full-linux, which asks for the merge: by changed paths; the release dry run only for RELEASE_DRY_RUN_GLOBS
     quick     into batch/**, still in review: the same without the TSan, Quickpack project and MG-1 jobs
     draft     a draft into batch/**: only the fast gate
     """
@@ -1967,7 +1975,7 @@ def decide(
         if linux_set == "complete":
             run_linux_qpk = run_linux_fsopen = run_linux_tsan = run_linux_mg1 = run_linux_projects = run_linux_release = True
         elif linux_set == "labeled":
-            run_linux_release = False
+            run_linux_release = any(match_any_glob(p, RELEASE_DRY_RUN_GLOBS) for p in files)
         elif linux_set == "quick":
             run_linux_tsan = run_linux_mg1 = run_linux_projects = run_linux_release = False
         elif linux_set == "draft":

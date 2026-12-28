@@ -138,6 +138,7 @@ test "gpu: CustomKernel (MLX-compatible body + template + shape_infos) & ReplayG
     defer gen.deinit(std.testing.allocator);
     const pso = try quickmlx.custom_kernel.compileGenerated(ctx.dev, &ctx.pipelines, &gen, .fast);
 
+    const tt = qs.op_contract.mintTestTicket();
     var graph = qs.ReplayGraph.init(std.testing.allocator);
     defer graph.deinit();
     var cmd = graph.beginCmd();
@@ -145,7 +146,7 @@ test "gpu: CustomKernel (MLX-compatible body + template + shape_infos) & ReplayG
     try cmd.bindBytes(1, std.mem.sliceAsBytes(a.shape[0..2]));
     try cmd.bindTensor(2, b);
     try cmd.bindPatchSlot(3, 0); // patched output tensor!
-    try cmd.finish(pso, .{ 256, 1, 1 }, .{ 64, 1, 1 }, false, false);
+    try cmd.finish(tt, pso, .{ 256, 1, 1 }, .{ 64, 1, 1 }, false, false);
 
     {
         var cb = try ctx.beginCommandBuffer(true);

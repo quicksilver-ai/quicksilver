@@ -58,6 +58,9 @@ NON_TABLE_EXACT = {
     "QS_MATH_MLX_STOCK",
     # QsThreading enum constant in packages/quickengine/include/quickengine.h
     "QS_THREADING_OWN_THREAD",
+    # QsVerdictCode enum constants in packages/quickengine/include/quickengine.h
+    "QS_VERDICT_OK",
+    "QS_VERDICT_UNSUPPORTED",
     # Standalone installer & release-qpk.yml packaging variables
     "QPK_ARCHIVE",
     "QPK_INSTALL_DIR",

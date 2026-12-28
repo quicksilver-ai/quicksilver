@@ -163,6 +163,11 @@ fn parseManifestFromGen(allocator: std.mem.Allocator, gen: *const activation.Gen
     };
 }
 
+fn refuseExistingManifest() error{AlreadyExists} {
+    std.debug.print("qpk init: '{s}' already exists (remove it or pass --force to overwrite)\n", .{manifest.MANIFEST_FILE});
+    return error.AlreadyExists;
+}
+
 fn cmdInit(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     const allocator = ctx.gpa;
     const io = ctx.io;
@@ -171,10 +176,10 @@ fn cmdInit(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     const pkg_name = pkg_name_opt orelse "quicksilver-app";
     var m = try manifest.Manifest.initDefault(allocator, pkg_name);
     defer m.deinit();
+    try home_env_mod.refuseQpkHomeAsProject(allocator, ctx.cli_env.homeEnv());
     if (!force) {
         if (fsopen.statNoFollow(allocator, fsopen.CWD, manifest.MANIFEST_FILE)) |_| {
-            std.debug.print("qpk init: '{s}' already exists (remove it or pass --force to overwrite)\n", .{manifest.MANIFEST_FILE});
-            return error.AlreadyExists;
+            return refuseExistingManifest();
         } else |err| switch (err) {
             fsopen.Error.NotFound => {},
             else => {
@@ -203,12 +208,17 @@ fn cmdInit(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     const full_yaml = try std.fmt.allocPrint(allocator, "{s}{s}", .{ base_yaml, INIT_ENTRYPOINTS_COMMENT });
     defer allocator.free(full_yaml);
     _ = io;
+    try activation.checkpoint("pause:before-manifest-create");
     var proj_lock = try project_lock.acquireWrite(allocator, fsopen.CWD, fetcher.HISTORY_DIR, fetcher.HISTORY_DIR);
     defer proj_lock.release();
-    try fsopen.replaceFile(allocator, fsopen.CWD, manifest.MANIFEST_FILE, full_yaml, .{
-        .source = .project,
-        .max_bytes = 0,
-    });
+    if (force) {
+        try fsopen.replaceFile(allocator, fsopen.CWD, manifest.MANIFEST_FILE, full_yaml, .{
+            .source = .project,
+            .max_bytes = 0,
+        });
+    } else if (!try fsopen.createNewFile(allocator, fsopen.CWD, manifest.MANIFEST_FILE, full_yaml)) {
+        return refuseExistingManifest();
+    }
     for ([_][]const u8{
         manifest.STORE_DIR ++ "/backends",
         manifest.STORE_DIR ++ "/plugins",
@@ -286,7 +296,13 @@ fn cmdAdd(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
         }
     }
 
-    var dep = package_arg.parseSpec(allocator, spec, explicit_name, explicit_kind) catch |err| {
+    if (explicit_subdir) |sd| {
+        if (!manifest.isSafeSubdir(sd)) {
+            std.debug.print("qpk add: invalid --subdir '{s}' (path traversal, absolute path, backslash, NUL, or .git rejected)\n", .{sd});
+            return error.InvalidSubdir;
+        }
+    }
+    var dep = package_arg.parseSpec(allocator, spec, explicit_name, explicit_kind, explicit_subdir) catch |err| {
         if (err == error.UnsupportedBackendRdna) {
             std.debug.print("qpk add: AMD backends are excluded from this release\n", .{});
         } else if (err == error.InvalidSubdir) {
@@ -300,15 +316,6 @@ fn cmdAdd(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     };
     var dep_owned = true;
     errdefer if (dep_owned) dep.deinit(allocator);
-    if (explicit_subdir) |sd| {
-        if (!manifest.isSafeSubdir(sd)) {
-            std.debug.print("qpk add: invalid --subdir '{s}' (path traversal, absolute path, backslash, NUL, or .git rejected)\n", .{sd});
-            return error.InvalidSubdir;
-        }
-        const dup = try allocator.dupe(u8, sd);
-        if (dep.subdir) |old| allocator.free(old);
-        dep.subdir = dup;
-    }
     if (explicit_version) |ver| {
         manifest.applyExplicitSelectors(allocator, &dep.version, &dep.rev, &dep.ref_from_default, ver, null, null) catch |err| {
             if (err == error.ConflictingRevision) {
@@ -353,8 +360,14 @@ fn cmdAdd(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     const dep_name = try allocator.dupe(u8, dep.name);
     defer allocator.free(dep_name);
 
+    const replaced: ?[]u8 = if (m.findDepConst(dep_name)) |old|
+        (if (sameSource(old, &dep)) null else try old.formatSourceDisplayAlloc(allocator))
+    else
+        null;
+    defer if (replaced) |r| allocator.free(r);
+
     _ = m.removeDep(dep.name);
-    try m.deps.append(allocator, dep);
+    try m.addDep(allocator, dep);
     dep_owned = false;
     const proposed = try m.serialize(allocator);
     defer allocator.free(proposed);
@@ -381,6 +394,16 @@ fn cmdAdd(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     } else {
         std.debug.print("qpk: added '{s}' to {s}\n", .{ dep_name, manifest.MANIFEST_FILE });
     }
+    if (replaced) |was| std.debug.print("qpk: replaced '{s}' (was {s}); use --name to keep both\n", .{ dep_name, was });
+}
+
+/// Whether two entries name the same package, whatever version they ask for.
+fn sameSource(a: *const manifest.DepSpec, b: *const manifest.DepSpec) bool {
+    return a.source == b.source and
+        std.mem.eql(u8, a.repo orelse "", b.repo orelse "") and
+        std.mem.eql(u8, a.url orelse "", b.url orelse "") and
+        std.mem.eql(u8, a.path orelse "", b.path orelse "") and
+        std.mem.eql(u8, a.subdir orelse "", b.subdir orelse "");
 }
 
 /// Reads the kind of a new dependency from its package, with the host and trusted publishers
@@ -921,7 +944,7 @@ fn runInstallWithGen(
         defer names.deinit(allocator);
         for (inline_specs.items) |spec| {
             if (spec.requiresZig()) needs_zig_preflight = true;
-            var dep = package_arg.parseSpec(allocator, spec, null, null) catch |err| {
+            var dep = package_arg.parseSpec(allocator, spec, null, null, null) catch |err| {
                 if (err == error.UnsupportedBackendRdna) {
                     std.debug.print("qpk install: AMD backends are excluded from this release\n", .{});
                 }
@@ -936,7 +959,7 @@ fn runInstallWithGen(
                 request.?.name = approved_spec_dep_name.?;
             }
             _ = m.removeDep(dep.name);
-            try m.deps.append(allocator, dep);
+            try m.addDep(allocator, dep);
         }
         if (request == null) {
             inline_proposed = try m.serialize(allocator);
@@ -1043,6 +1066,13 @@ fn runInstallWithGen(
         }
     } else {
         inputs = try resolution.prepare(m);
+        if (offline) {
+            // Only `--weight` gets here. Its files come from the shared store by the digest in the
+            // lock, so the manifest and the patches must still be those of the lock (#1940). The
+            // other packages stay as they are; the store need not hold them.
+            const fm = try resolution.checkFingerprint(&lf, m, triple, null, "qpk");
+            _ = try resolution.preflight(io, &lf, fm.section, m, triple, fm.expected, false, null);
+        }
     }
 
     // Run the pre-download Zig version check ONLY when builds will actually execute
@@ -1193,6 +1223,10 @@ fn runInstallWithGen(
     });
 }
 
+fn printNativeManifest(dir: []const u8) void {
+    std.debug.print("qpk adapt: '{s}' already has a native '{s}'\n", .{ dir, manifest.MANIFEST_FILE });
+}
+
 fn cmdAdapt(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     const allocator = ctx.gpa;
     const io = ctx.io;
@@ -1223,10 +1257,7 @@ fn cmdAdapt(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     defer adapted.deinit(allocator);
 
     if (adapted.kind == .native_quickpack) {
-        std.debug.print("qpk adapt: '{s}' already has a native '{s}'\n", .{
-            dir,
-            manifest.MANIFEST_FILE,
-        });
+        printNativeManifest(dir);
         return;
     }
 
@@ -1237,6 +1268,7 @@ fn cmdAdapt(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     if (adapted.synthesized_yaml) |yaml_text| {
         if (write_manifest) {
             const clean_dir = std.mem.trimEnd(u8, dir, "/");
+            try activation.checkpoint("pause:before-manifest-create");
             var adapt_lock: ?fsopen.FileLock = null;
             defer if (adapt_lock) |*l| l.release();
             if (clean_dir.len > 0) {
@@ -1252,7 +1284,11 @@ fn cmdAdapt(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
                     adapt_lock = try project_lock.acquireWrite(allocator, target_d.fd, fetcher.HISTORY_DIR, hist_disp);
                 }
             }
-            try adapter.writeStandaloneManifest(allocator, io, dir, &adapted);
+            // Only an overlay replaces an existing manifest.
+            if (!try adapter.writeStandaloneManifest(allocator, dir, yaml_text, loaded_ov != null)) {
+                printNativeManifest(dir);
+                return;
+            }
             std.debug.print("qpk adapt: wrote '{s}/{s}' (adapter={s})\n", .{
                 clean_dir,
                 manifest.MANIFEST_FILE,
@@ -2640,6 +2676,8 @@ fn validatePublishPackage(
     env_map: *const std.process.Environ.Map,
     stage_dir: []const u8,
     worktree_top: []const u8,
+    commit_sha: []const u8,
+    gitlinks: []const []const u8,
     remote: []const u8,
     odb_tree_root: []const u8,
     pkg_rel: []const u8,
@@ -2749,6 +2787,7 @@ fn validatePublishPackage(
             target_ver,
             git_tag,
             is_scoped,
+            gitlinks,
             stage_dir,
             arch_path,
             tool_env,
@@ -2905,6 +2944,21 @@ fn validatePublishPackage(
     } else if (lic_s.len == 0 or license.classifySpdx(lic_s) == .unknown_or_missing) {
         std.debug.print("qpk publish: package.license must be a valid SPDX license identifier (found '{s}')\n", .{lic_s});
         return error.InvalidLicensePolicy;
+    }
+
+    if (source_archive_path == null) {
+        try publish_release.buildAndVerifyAutoSourceArchive(
+            allocator,
+            io,
+            worktree_top,
+            odb_tree_root,
+            pkg_rel,
+            m.name,
+            commit_sha,
+            gitlinks,
+            stage_dir,
+            tools.EnvLookup.fromEnvironMap(env_map),
+        );
     }
 
     if (has_build_zig) {
@@ -3192,6 +3246,11 @@ fn cmdPublish(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
 
     const inspect_root = try std.fmt.allocPrint(allocator, "{s}/tree", .{stage_dir});
     defer allocator.free(inspect_root);
+    var gitlinks: std.ArrayList([]u8) = .empty;
+    defer {
+        for (gitlinks.items) |g| allocator.free(g);
+        gitlinks.deinit(allocator);
+    }
     try publish_odb.extractCommitTreeFromOdb(
         allocator,
         io,
@@ -3200,6 +3259,7 @@ fn cmdPublish(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
         wt.head,
         inspect_root,
         &discovered,
+        &gitlinks,
     );
 
     if (discovered.items.len == 0) {
@@ -3297,6 +3357,8 @@ fn cmdPublish(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
             env_map,
             stage_dir,
             wt.top,
+            wt.head,
+            gitlinks.items,
             remote,
             inspect_root,
             rel,
@@ -3361,6 +3423,12 @@ fn cmdPublish(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
             ctx.cli_env.toolEnv(),
         );
         defer if (remote_slug) |s| allocator.free(s);
+        const asset_rel = packages.items[0].rel;
+        const asset_pkg_dir = if (std.mem.eql(u8, asset_rel, "."))
+            try allocator.dupe(u8, inspect_root)
+        else
+            try std.fmt.allocPrint(allocator, "{s}/{s}", .{ inspect_root, asset_rel });
+        defer allocator.free(asset_pkg_dir);
         try publish_release.validatePublishExtraAssets(
             allocator,
             io,
@@ -3368,6 +3436,7 @@ fn cmdPublish(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
             packages.items[0].version,
             packages.items[0].package_kind,
             packages.items[0].tag_prefix,
+            asset_pkg_dir,
             inspect_root,
             remote_slug,
             stage_dir,
@@ -3894,14 +3963,18 @@ fn scanLockedEntries(
 
 fn verifyStoreTrusted(
     gpa: std.mem.Allocator,
+    io: std.Io,
     store_root_path: []const u8,
     entries: []const manifest.LockEntry,
     target_os: []const u8,
+    section: ?*const manifest.LockSection,
+    project: ?*const manifest.Manifest,
     trusted_files: *std.StringHashMapUnmanaged(void),
 ) !void {
     const wired_kinds = [_]manifest.DepKind{ .backend, .kernel };
     try fetcher.verifyGenerationEntries(gpa, manifest.STORE_DIR, entries, target_os, &wired_kinds);
     try fetcher.runtimeLibrariesEntries(gpa, store_root_path, entries, target_os, null, trusted_files);
+    if (section) |sec| try fetcher.trustAcceptedNativeFiles(gpa, io, store_root_path, sec, project, trusted_files);
 }
 
 /// Single owner for `qpk scan` lockfile validation and verified-store native trust.
@@ -3977,7 +4050,8 @@ fn buildScanTrust(
     }
 
     const verify_ok = blk_v: {
-        verifyStoreTrusted(gpa, store_root_path, sel.entries, sel.target_os, &out.trusted_files) catch |err| {
+        const section = if (sel.section_key) |key| lf.findSection(key) else null;
+        verifyStoreTrusted(gpa, io, store_root_path, sel.entries, sel.target_os, section, m_opt, &out.trusted_files) catch |err| {
             if (err == error.OutOfMemory) return err;
             clearTrustedSet(gpa, &out.trusted_files);
             std.debug.print("qpk scan: store verification failed ({s}); trusting no store binaries\n", .{@errorName(err)});
@@ -4291,11 +4365,20 @@ fn cmdClean(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     _ = parsed;
     const user_scope_gdir = try bin_links.detectUserScopeGlobalDir(ctx.gpa, ctx.io, ctx.cli_env.homeEnv(), ctx.global_dir);
     defer if (user_scope_gdir) |g| ctx.gpa.free(g);
+    try home_env_mod.refuseQpkHomeAsProject(ctx.gpa, ctx.cli_env.homeEnv());
+    if (user_scope_gdir == null and !try fsopen.existsNoFollowAt(ctx.gpa, fsopen.CWD, manifest.MANIFEST_FILE)) {
+        std.debug.print("qpk clean: this folder has no {s}, so it is not a project; nothing was removed\n", .{manifest.MANIFEST_FILE});
+        return error.NotAProject;
+    }
+    // The lock covers the command links too, so that they never belong to a later install (#1976).
+    var proj_lock = try project_lock.acquireWrite(ctx.gpa, fsopen.CWD, fetcher.HISTORY_DIR, fetcher.HISTORY_DIR);
+    defer proj_lock.release();
     if (user_scope_gdir) |gdir| {
         try bin_links.markBinsDirty(ctx.gpa, gdir);
     }
     try activation.Generation.clearProject(ctx.gpa, ctx.io, fetcher.pkg_journal_cfg);
     if (user_scope_gdir) |gdir| {
+        try activation.checkpoint("pause:clean-before-links");
         const sres = try bin_links.linkAfterCommit(ctx.gpa, ctx.io, ctx.cli_env.homeEnv(), gdir, &.{}, "", true);
         if (sres.unlinked > 0) {
             std.debug.print("qpk: unlinked {d} command(s)\n", .{sres.unlinked});

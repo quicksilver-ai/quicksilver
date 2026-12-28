@@ -9,8 +9,8 @@
 //!    `Action.stop` so only the stalled request terminates without blocking the batch.
 //! 3. `Sink.ctx` (`*RequestBridge`) stays alive until `finished` is observed by the consumer
 //!    (via `waitFinished()`), guaranteeing zero use-after-free even on mid-stream disconnects.
-//! 4. `Action.stop` means a full ring or an invalid event, never a cancel. Only `EngineHost.cancel`
-//!    cancels a request: an engine keeps the prefix of a stopped request, but not of a cancelled one.
+//! 4. `Action.stop` means a matched stop sequence, a full ring or an invalid event, never a cancel. Only
+//!    `EngineHost.cancel` cancels a request: an engine keeps the prefix of a stopped request, but not of a cancelled one.
 
 const std = @import("std");
 const pb = @import("plugin_boundary");
@@ -103,6 +103,7 @@ pub const RequestBridge = struct {
 
     overflowed: std.atomic.Value(bool) = .init(false),
     finished_atomic: std.atomic.Value(bool) = .init(false),
+    stop_requested: std.atomic.Value(bool) = .init(false),
 
     mu: std.Io.Mutex = .init,
     cond: std.Io.Condition = .init,
@@ -166,6 +167,11 @@ pub const RequestBridge = struct {
         };
     }
 
+    /// Consumer-only: the text is complete. The next tokens are dropped and answered with `.stop`.
+    pub fn requestStop(self: *RequestBridge) void {
+        self.stop_requested.store(true, .release);
+    }
+
     fn wakeConsumer(self: *RequestBridge) void {
         self.mu.lockUncancelable(self.io);
         self.has_update = true;
@@ -213,7 +219,7 @@ pub const RequestBridge = struct {
                 self.mu.lockUncancelable(self.io);
                 const already_failed = self.invalid_event_failed;
                 self.mu.unlock(self.io);
-                if (already_failed) return .stop;
+                if (already_failed or self.stop_requested.load(.acquire)) return .stop;
                 const toks = ev.tokensSlice();
                 const lps = ev.logprobsSlice();
                 for (toks, 0..) |tok_id, i| {

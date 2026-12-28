@@ -224,6 +224,7 @@ pub const rows = [_]Row{
             .{ .path = "src/encoder.zig" },
             .{ .path = "packages/quickmlx/src/mlx.zig" },
             .{ .path = "src/op_contract/root.zig" },
+            .{ .path = "src/op_contract/public.zig" },
             .{ .path = "src/replay.zig" },
         },
         .include_tests = false,
@@ -292,15 +293,18 @@ pub const rows = [_]Row{
         .scope = &.{""},
         .owners = &.{
             .{ .path = "src/op_contract/root.zig" },
+            .{ .path = "src/op_contract/public.zig" },
         },
         .include_tests = false,
         .rule = .{
             .names_only_in_owners = .{
                 .names = &.{
                     .{ .exact = "_route_kernels" },
+                    .{ .exact = "_origin" },
                     .{ .exact = "_witness" },
                     .{ .exact = "ValidateWitness" },
                     .{ .exact = "dispatch_ticket_kernels" },
+                    .{ .exact = "dispatch_ticket_origin" },
                     .{ .exact = "mintTestTicket" },
                 },
             },
@@ -317,11 +321,13 @@ pub const rows = [_]Row{
             // Holds back and reorders commands that `Encoder` has already validated (#579).
             .{ .path = "packages/quickmlx/src/order_window.zig" },
             .{ .path = "src/backend/backend.zig" },
+            .{ .path = "src/backend/raw_encoder_vtable.zig" },
             .{ .path = "src/backend/metal.zig" },
             .{ .path = "src/backend/cuda.zig" },
             .{ .path = "src/backend/hip.zig" },
             .{ .path = "src/backend/rdna4_hsa.zig" },
             .{ .path = "src/backend/registry.zig" },
+            .{ .path = "src/backend/plugin_export.zig" },
         },
         .allow = &.{
             .{
@@ -341,6 +347,27 @@ pub const rows = [_]Row{
             .{
                 .site = .{ .path = "packages/quickmlx/test/tests.zig", .decl = "WindowLog.start" },
                 .name = "encLaunchThreads",
+                .count = 1,
+                .reason = "order window test helper outside test block in test suite file",
+                .remover = "none: test-only mock helper",
+            },
+            .{
+                .site = .{ .path = "packages/quickmlx/test/tests.zig", .decl = "WindowLog.start" },
+                .name = "encReplayBatch",
+                .count = 1,
+                .reason = "order window test helper outside test block in test suite file",
+                .remover = "none: test-only mock helper",
+            },
+            .{
+                .site = .{ .path = "packages/quickmlx/test/tests.zig", .decl = "WindowLog.start" },
+                .name = "_raw_enc_vt",
+                .count = 1,
+                .reason = "order window test helper outside test block in test suite file",
+                .remover = "none: test-only mock helper",
+            },
+            .{
+                .site = .{ .path = "packages/quickmlx/test/tests.zig", .decl = "WindowLog.encOps" },
+                .name = "_raw_enc_vt",
                 .count = 1,
                 .reason = "order window test helper outside test block in test suite file",
                 .remover = "none: test-only mock helper",
@@ -381,30 +408,44 @@ pub const rows = [_]Row{
                 .remover = "none: test-only mock helper",
             },
             .{
-                .site = .{ .path = "packages/qs_test_support/src/counting_mock.zig", .decl = "CountingMock.makeVTable" },
+                .site = .{ .path = "packages/qs_test_support/src/counting_mock.zig", .decl = "CountingMock.default_raw_enc_vt" },
                 .name = "encLaunchBlocks",
                 .count = 2,
                 .reason = "test mock vtable helper outside test block in test suite file",
                 .remover = "none: test-only mock helper",
             },
             .{
-                .site = .{ .path = "packages/qs_test_support/src/counting_mock.zig", .decl = "CountingMock.makeVTable" },
+                .site = .{ .path = "packages/qs_test_support/src/counting_mock.zig", .decl = "CountingMock.default_raw_enc_vt" },
                 .name = "encLaunchThreads",
                 .count = 2,
                 .reason = "test mock vtable helper outside test block in test suite file",
                 .remover = "none: test-only mock helper",
             },
             .{
-                .site = .{ .path = "packages/qs_test_support/src/counting_mock.zig", .decl = "CountingMock.makeVTable" },
+                .site = .{ .path = "packages/qs_test_support/src/counting_mock.zig", .decl = "CountingMock.default_raw_enc_vt" },
                 .name = "encReplayBatch",
                 .count = 1,
                 .reason = "test mock vtable helper outside test block in test suite file",
                 .remover = "none: test-only mock helper",
             },
             .{
-                .site = .{ .path = "packages/qs_test_support/src/counting_mock.zig", .decl = "CountingMock.makeVTable" },
+                .site = .{ .path = "packages/qs_test_support/src/counting_mock.zig", .decl = "CountingMock.default_raw_enc_vt" },
                 .name = "encSetKernel",
                 .count = 2,
+                .reason = "test mock vtable helper outside test block in test suite file",
+                .remover = "none: test-only mock helper",
+            },
+            .{
+                .site = .{ .path = "packages/qs_test_support/src/counting_mock.zig", .decl = "CountingMock.makeVTable" },
+                .name = "_raw_enc_vt",
+                .count = 1,
+                .reason = "test mock vtable helper outside test block in test suite file",
+                .remover = "none: test-only mock helper",
+            },
+            .{
+                .site = .{ .path = "packages/qs_test_support/src/counting_mock.zig", .decl = "CountingMock.makeVTableWithEnc" },
+                .name = "_raw_enc_vt",
+                .count = 1,
                 .reason = "test mock vtable helper outside test block in test suite file",
                 .remover = "none: test-only mock helper",
             },
@@ -454,6 +495,20 @@ pub const rows = [_]Row{
                 .site = .{ .path = "packages/qs_test_support/src/fake_backend.zig", .decl = "FakeBackend.vt_with_handler" },
                 .name = "encSetKernel",
                 .count = 2,
+                .reason = "test mock vtable helper outside test block in test suite file",
+                .remover = "none: test-only mock helper",
+            },
+            .{
+                .site = .{ .path = "packages/qs_test_support/src/fake_backend.zig", .decl = "FakeBackend.vt_with_handler" },
+                .name = "_raw_enc_vt",
+                .count = 1,
+                .reason = "test mock vtable helper outside test block in test suite file",
+                .remover = "none: test-only mock helper",
+            },
+            .{
+                .site = .{ .path = "packages/quickmlx/test/slice_a_epoch_tests.zig", .decl = "FakeGpuBackend.VTABLE_WITH_HANDLER" },
+                .name = "_raw_enc_vt",
+                .count = 1,
                 .reason = "test mock vtable helper outside test block in test suite file",
                 .remover = "none: test-only mock helper",
             },
@@ -511,6 +566,8 @@ pub const rows = [_]Row{
         .rule = .{
             .names_only_in_owners = .{
                 .names = &.{
+                    .{ .exact = "RawEncoderVTable" },
+                    .{ .exact = "_raw_enc_vt" },
                     .{ .exact = "encSetKernel" },
                     .{ .exact = "encReplayBatch" },
                     .{ .exact = "encLaunchBlocks" },
@@ -603,15 +660,18 @@ test "OA-V1, OA-V1-W, OA-V1-Z2: validate* camel_prefix semantics, witness refusa
         defer st.deinit(a);
         var rep: zc.Report = .{};
         defer rep.deinit(a);
-        try zc.rules.checkBytes(a, "src/op_contract/root.zig", "const ValidateWitness = struct { _route_kernels: []const u64 };\n", &single_w, NO_ALLOW, &st, &rep);
+        try zc.rules.checkBytes(a, "src/op_contract/root.zig", "const ValidateWitness = struct { _route_kernels: []const u64, _origin: ?*const u8 };\n", &single_w, NO_ALLOW, &st, &rep);
+        try zc.rules.checkBytes(a, "src/op_contract/public.zig", "pub const ok = 1;\n", &single_w, NO_ALLOW, &st, &rep);
         try zc.rules.checkBytes(a, "packages/groups/llm/src/llm.zig", forge, &single_w, NO_ALLOW, &st, &rep);
         try st.finalize(a, &single_w, NO_ALLOW, &rep);
         try expectSingleFinding(&rep, "OA-V1-W", 1, 61, "forge");
 
-        // Each restricted ticket field / mint name in OA-V1-W is caught outside `src/op_contract/root.zig`.
+        // Each restricted ticket field / mint name in OA-V1-W is caught outside `src/op_contract/{root,public}.zig`.
         const bad_w_cases = [_]struct { src: []const u8, col: u32 }{
             .{ .src = "pub fn f() T { return .{ .dispatch_ticket_kernels = null }; }\n", .col = 27 },
+            .{ .src = "pub fn f() T { return .{ .dispatch_ticket_origin = null }; }\n", .col = 27 },
             .{ .src = "pub fn f(v: anytype) void { _ = v._route_kernels; }\n", .col = 35 },
+            .{ .src = "pub fn f(v: anytype) void { _ = v._origin; }\n", .col = 35 },
             .{ .src = "pub fn f() void { _ = oc.mintTestTicket(); }\n", .col = 26 },
         };
         for (bad_w_cases) |c| {
@@ -620,12 +680,13 @@ test "OA-V1, OA-V1-W, OA-V1-Z2: validate* camel_prefix semantics, witness refusa
             var r_w: zc.Report = .{};
             defer r_w.deinit(a);
             try zc.rules.checkBytes(a, "src/op_contract/root.zig", "pub const ok = 1;\n", &single_w, NO_ALLOW, &st_w, &r_w);
+            try zc.rules.checkBytes(a, "src/op_contract/public.zig", "pub const ok = 1;\n", &single_w, NO_ALLOW, &st_w, &r_w);
             try zc.rules.checkBytes(a, "packages/groups/ops/src/ops.zig", c.src, &single_w, NO_ALLOW, &st_w, &r_w);
             try st_w.finalize(a, &single_w, NO_ALLOW, &r_w);
             try expectSingleFinding(&r_w, "OA-V1-W", 1, c.col, "f");
         }
 
-        // OA-V1-T allows DispatchTicket in all 4 owners and refuses it in op files.
+        // OA-V1-T allows DispatchTicket in all 5 owners and refuses it in op files.
         const single_t = [_]zc.Row{oa_t.?};
         const dt_src = "pub fn f(t: op_contract.DispatchTicket) void { _ = t; }\n";
         {
@@ -633,7 +694,7 @@ test "OA-V1, OA-V1-W, OA-V1-Z2: validate* camel_prefix semantics, witness refusa
             defer st_t.deinit(a);
             var r_t: zc.Report = .{};
             defer r_t.deinit(a);
-            for ([_][]const u8{ "src/encoder.zig", "packages/quickmlx/src/mlx.zig", "src/op_contract/root.zig", "src/replay.zig" }) |owner_p| {
+            for ([_][]const u8{ "src/encoder.zig", "packages/quickmlx/src/mlx.zig", "src/op_contract/root.zig", "src/op_contract/public.zig", "src/replay.zig" }) |owner_p| {
                 try zc.rules.checkBytes(a, owner_p, dt_src, &single_t, NO_ALLOW, &st_t, &r_t);
             }
             try st_t.finalize(a, &single_t, NO_ALLOW, &r_t);
@@ -644,7 +705,7 @@ test "OA-V1, OA-V1-W, OA-V1-Z2: validate* camel_prefix semantics, witness refusa
             defer st_t.deinit(a);
             var r_bad_t: zc.Report = .{};
             defer r_bad_t.deinit(a);
-            for ([_][]const u8{ "src/encoder.zig", "packages/quickmlx/src/mlx.zig", "src/op_contract/root.zig", "src/replay.zig" }) |owner_p| {
+            for ([_][]const u8{ "src/encoder.zig", "packages/quickmlx/src/mlx.zig", "src/op_contract/root.zig", "src/op_contract/public.zig", "src/replay.zig" }) |owner_p| {
                 try zc.rules.checkBytes(a, owner_p, "pub const ok = 1;\n", &single_t, NO_ALLOW, &st_t, &r_bad_t);
             }
             try zc.rules.checkBytes(a, "packages/groups/ops/src/ops.zig", dt_src, &single_t, NO_ALLOW, &st_t, &r_bad_t);
@@ -717,15 +778,19 @@ test "OA-V1, OA-V1-W, OA-V1-Z2: validate* camel_prefix semantics, witness refusa
         const z2_owners = [_][]const u8{
             "src/encoder.zig",
             "src/backend/backend.zig",
+            "src/backend/raw_encoder_vtable.zig",
             "src/backend/metal.zig",
             "src/backend/cuda.zig",
             "src/backend/hip.zig",
             "src/backend/rdna4_hsa.zig",
             "packages/quickmlx/src/order_window.zig",
             "src/backend/registry.zig",
+            "src/backend/plugin_export.zig",
         };
         const bad_z2_cases = [_]struct { src: []const u8, col: u32 }{
             .{ .src = "pub fn bad(vt: anytype, r: anytype, p: anytype) void { vt.encSetKernel(r, p); }\n", .col = 59 },
+            .{ .src = "pub fn bad(vt: anytype) void { _ = vt._raw_enc_vt; }\n", .col = 39 },
+            .{ .src = "pub fn bad() void { _ = RawEncoderVTable; }\n", .col = 25 },
             .{ .src = "pub fn bad(vt: anytype) void { _ = vt.encReplayBatch; }\n", .col = 39 },
             .{ .src = "pub fn bad(vt: anytype, r: anytype) void { vt.encLaunchBlocks(r, .{1,1,1}, .{1,1,1}); }\n", .col = 47 },
             .{ .src = "pub fn bad(vt: anytype, r: anytype) void { vt.encLaunchThreads(r, .{1,1,1}, .{1,1,1}); }\n", .col = 47 },

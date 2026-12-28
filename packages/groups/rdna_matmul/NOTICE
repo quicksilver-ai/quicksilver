@@ -12,6 +12,17 @@ upstream path, license, and local file SHA-256 digest.
 
 --------------------------------------------------------------------------------
 ROCm/plasm (https://github.com/ROCm/plasm)
+Commit: 63fd4bb1407148209e4ceb8939e872fa95b6218f
+Source: arch/gfx1151/engines/qwen4ctx/pf_gemm/gen/pfgen.py
+        arch/gfx1151/engines/qwen4ctx/gfx12_asm.py
+Files:  kernels/gfx1151/pf_gemm_{h16o_gdn_in,h16_qsa_in,h16_out,h16_shexp_gu,h16a_shexp_dn}_c2048.s
+        kernels/gfx1151/pf_gemm_{h16o_gdn_in_q8,h16_qsa_in_q8,h16_out_q8,h16_shexp_gu_q8,h16a_shexp_dn_q8}_c2048.s (derived from build_dense16 with native Q8_0 decode)
+        kernels/gfx1151/pf_gemm_{ba,hc_dn,hc_upmix,bf16_router,bf16_ple,bf16_indexer}_c2048.s
+Copyright (C) 2026 Advanced Micro Devices, Inc.
+Licensed under the MIT License (same terms below).
+
+--------------------------------------------------------------------------------
+ROCm/plasm (https://github.com/ROCm/plasm)
 Commit: 03a86340fd07f29eeaeb0d4f21139b60143998b2 (ROCm/plasm PR #104)
 Source: arch/gfx1151/engines/qwen4ctx/pf_gemm/gen/pfgen.py
         arch/gfx1151/engines/qwen4ctx/gfx12_asm.py

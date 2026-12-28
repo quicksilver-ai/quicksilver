@@ -16,6 +16,8 @@
 
 const types = @import("../types.zig");
 const hal = @import("backend.zig");
+const raw_enc = @import("raw_encoder_vtable");
+const RawEncVt = raw_enc.Table(Error, hal.ReplayCmd, hal.ReplayBind, hal.ReplayPatchTensor);
 const Error = types.Error;
 const MathMode = types.MathMode;
 
@@ -122,16 +124,18 @@ pub const vtable: hal.VTable = .{
     .cmdSignalEvent = unimplCmdEv,
     .cmdBeginCompute = unimplEncBegin,
     .cmdBeginComputeConcurrent = null,
-    .encSetKernel = noopSetKernel,
-    .encSetBuffer = noopSetBuf,
-    .encSetBuffers = null,
-    .encReplayBatch = null,
-    .encSetBytes = noopSetBytes,
-    .encSetSharedMem = noopSetShared,
-    .encBarrier = noopBarrier,
-    .encLaunchBlocks = noopLaunch,
-    .encLaunchThreads = noopLaunch,
-    .encEnd = noopRelease,
+    ._raw_enc_vt = (&RawEncVt{
+        .encSetKernel = noopSetKernel,
+        .encSetBuffer = noopSetBuf,
+        .encSetBuffers = null,
+        .encReplayBatch = null,
+        .encSetBytes = noopSetBytes,
+        .encSetSharedMem = noopSetShared,
+        .encBarrier = noopBarrier,
+        .encLaunchBlocks = noopLaunch,
+        .encLaunchThreads = noopLaunch,
+        .encEnd = noopRelease,
+    }).erase(),
     .cmdAddCompletedHandler = unimplAddCompletedHandler,
     .cmdCommitAsync = unimplCommit,
     .cmdWait = unimplWait,

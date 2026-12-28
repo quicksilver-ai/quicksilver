@@ -2727,9 +2727,6 @@ test "gpu: single-flight stampede compiles a missing kernel once across threads 
     }
     var ts_wait: std.c.timespec = .{ .sec = 0, .nsec = 1_000_000 };
     _ = std.c.nanosleep(&ts_wait, null);
-    var t0: std.c.timespec = undefined;
-    var t1: std.c.timespec = undefined;
-    _ = std.c.clock_gettime(.MONOTONIC, &t0);
     const fg_pipe = try qs.precompiled_catalog.compileUnitFc(&ctx.pipelines,
         ctx.dev,
         .msl,
@@ -2738,13 +2735,10 @@ test "gpu: single-flight stampede compiles a missing kernel once across threads 
         .mlx_safe,
         &.none,
     );
-    _ = std.c.clock_gettime(.MONOTONIC, &t1);
     bg_t.join();
     try expectEqual(@as(?qs.Error, null), bg_w.err);
     try expectEqual(bg_w.pipe.?.raw, fg_pipe.raw);
     try expectEqual(@as(u64, 1), try ctx.dev.runtimeCompileCountForName(rt_mark_bg, "qs_sf_gpu_bg_join_unique_k"));
-    const wait_ns = (@as(i64, t1.sec) - @as(i64, t0.sec)) * 1_000_000_000 + (@as(i64, t1.nsec) - @as(i64, t0.nsec));
-    try std.testing.expect(wait_ns >= 0);
 }
 
 test "gpu: dropped prebuilt variant compiled on demand matches prebuilt KGDAG bits and second run adds zero compiles" {

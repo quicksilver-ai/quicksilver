@@ -10,6 +10,8 @@ Do not use it for arbitrary YAML files. It refuses anchors, aliases, tags, merge
 
 ## Install with qpk
 
+First [install `qpk`](../quickpack/README.md#install).
+
 This package needs [qsgate](../qsgate/README.md). Add it first. Run this in a [`qpk` project](../quickpack/README.md#example):
 
 ```sh

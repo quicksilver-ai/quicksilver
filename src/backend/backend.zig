@@ -10,6 +10,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const raw_enc = @import("raw_encoder_vtable");
 pub const catalog = @import("backend_catalog");
 pub const math_mode = @import("math_mode");
 pub const quickdevice = @import("quickdevice");
@@ -460,6 +461,9 @@ pub const ReplayPatchTensor = extern struct {
     inline_len: usize = 0,
 };
 
+pub const OpaqueEncoderVTable = raw_enc.OpaqueEncoderVTable;
+const RawEncoderVTable = raw_enc.Table(Error, ReplayCmd, ReplayBind, ReplayPatchTensor);
+
 /// Backend VTable: 1-to-1 portable abstraction over Apple Metal, NVIDIA CUDA, and AMD ROCm/HIP.
 /// Every hot-path operation maps directly to a single native GPU API call (zero dynamic allocation).
 /// No field carries a `= null` default so every vtable literal must name every slot explicitly.
@@ -532,27 +536,10 @@ pub const VTable = struct {
     cmdSignalEvent: *const fn (cmd: *anyopaque, ev: *anyopaque, value: u64) Error!void,
     cmdBeginCompute: *const fn (cmd: *anyopaque) Error!*anyopaque,
     cmdBeginComputeConcurrent: ?*const fn (cmd: *anyopaque) Error!*anyopaque,
-    encSetKernel: *const fn (enc: *anyopaque, kernel: *anyopaque) void,
-    encSetBuffer: *const fn (enc: *anyopaque, buf: *anyopaque, offset: usize, slot: u32) void,
-    encSetBuffers: ?*const fn (enc: *anyopaque, bufs: [*]const *anyopaque, offsets: [*]const usize, start_slot: u32, count: u32) Error!void,
-    encReplayBatch: ?*const fn (
-        enc: *anyopaque,
-        cmds: [*]const ReplayCmd,
-        n_cmds: u32,
-        binds: [*]const ReplayBind,
-        n_binds: u32,
-        bytes_pool: ?[*]const u8,
-        bytes_pool_len: usize,
-        patches: ?[*]const ReplayPatchTensor,
-        n_patches: u32,
-        barrier_mode: u8,
-    ) Error!void,
-    encSetBytes: *const fn (enc: *anyopaque, ptr: *const anyopaque, len: usize, slot: u32) void,
-    encSetSharedMem: *const fn (enc: *anyopaque, len: usize, slot: u32) void,
-    encBarrier: *const fn (enc: *anyopaque) void,
-    encLaunchBlocks: *const fn (enc: *anyopaque, grid: [3]u32, block: [3]u32) void,
-    encLaunchThreads: *const fn (enc: *anyopaque, grid: [3]u32, block: [3]u32) void,
-    encEnd: *const fn (enc: *anyopaque) void,
+    /// Opaque handle to raw compute-encoder dispatch hooks (`#1747` PR 2).
+    /// External packages importing `quicksilver` cannot dereference or call raw encoder
+    /// dispatch hooks; only Quicksilver's internal `raw_encoder_vtable` exemption unwraps this.
+    _raw_enc_vt: *const OpaqueEncoderVTable,
     cmdAddCompletedHandler: *const fn (cmd: *anyopaque, fn_ptr: CmdCompletedFn, ctx: ?*anyopaque) Error!void,
     cmdCommitAsync: *const fn (cmd: *anyopaque) Error!void,
     /// Polls for at most `spin_ns` before it blocks; 0 blocks at once. The caller owns the policy
@@ -565,7 +552,79 @@ pub const VTable = struct {
     cmdRelease: *const fn (cmd: *anyopaque) void,
 
     lastError: *const fn () []const u8,
+
+    /// Read-only capability query: true iff this backend provides single-call batch replay.
+    pub fn hasReplayBatch(self: *const VTable) bool {
+        return RawEncoderVTable.unwrap(self._raw_enc_vt).encReplayBatch != null;
+    }
+
+    /// Read-only capability query: true iff this backend provides multi-slot buffer binding.
+    pub fn hasSetBuffers(self: *const VTable) bool {
+        return RawEncoderVTable.unwrap(self._raw_enc_vt).encSetBuffers != null;
+    }
 };
+
+/// Test-only mock compute-encoder hook overrides for `setTestEncoderHooksForTest` (`#1747` PR 2, B2).
+/// Fields left `null` fall back to `stubVTable(.metal)` no-op hooks (optional `encSetBuffers`
+/// and `encReplayBatch` remain `null` unless provided). This type is write-only via
+/// `setTestEncoderHooksForTest` and is never returned by any public API.
+pub const TestEncoderHooks = struct {
+    encSetKernel: ?*const fn (enc: *anyopaque, kernel: *anyopaque) void = null,
+    encSetBuffer: ?*const fn (enc: *anyopaque, buf: *anyopaque, offset: usize, slot: u32) void = null,
+    encSetBuffers: ?*const fn (enc: *anyopaque, bufs: [*]const *anyopaque, offsets: [*]const usize, start_slot: u32, count: u32) Error!void = null,
+    encReplayBatch: ?*const fn (
+        enc: *anyopaque,
+        cmds: [*]const ReplayCmd,
+        n_cmds: u32,
+        binds: [*]const ReplayBind,
+        n_binds: u32,
+        bytes_pool: ?[*]const u8,
+        bytes_pool_len: usize,
+        patches: ?[*]const ReplayPatchTensor,
+        n_patches: u32,
+        barrier_mode: u8,
+    ) Error!void = null,
+    encSetBytes: ?*const fn (enc: *anyopaque, ptr: *const anyopaque, len: usize, slot: u32) void = null,
+    encSetSharedMem: ?*const fn (enc: *anyopaque, len: usize, slot: u32) void = null,
+    encBarrier: ?*const fn (enc: *anyopaque) void = null,
+    encLaunchBlocks: ?*const fn (enc: *anyopaque, grid: [3]u32, block: [3]u32) void = null,
+    encLaunchThreads: ?*const fn (enc: *anyopaque, grid: [3]u32, block: [3]u32) void = null,
+    encEnd: ?*const fn (enc: *anyopaque) void = null,
+};
+
+/// Test-only helper: install custom mock compute-encoder hooks onto a `VTable` (`#1747` PR 2, B2).
+/// Refused at compile time outside `builtin.is_test`, so served/production builds cannot construct
+/// or replace raw compute-encoder dispatch tables.
+pub fn setTestEncoderHooksForTest(vt: *VTable, comptime hooks: TestEncoderHooks) void {
+    comptime {
+        if (!builtin.is_test) {
+            @compileError("setTestEncoderHooksForTest is only available in test builds (`builtin.is_test`)");
+        }
+    }
+    const base = comptime RawEncoderVTable.unwrap(stubVTable(.metal)._raw_enc_vt).*;
+    const Storage = struct {
+        const table: RawEncoderVTable = .{
+            .encSetKernel = hooks.encSetKernel orelse base.encSetKernel,
+            .encSetBuffer = hooks.encSetBuffer orelse base.encSetBuffer,
+            .encSetBuffers = hooks.encSetBuffers,
+            .encReplayBatch = hooks.encReplayBatch,
+            .encSetBytes = hooks.encSetBytes orelse base.encSetBytes,
+            .encSetSharedMem = hooks.encSetSharedMem orelse base.encSetSharedMem,
+            .encBarrier = hooks.encBarrier orelse base.encBarrier,
+            .encLaunchBlocks = hooks.encLaunchBlocks orelse base.encLaunchBlocks,
+            .encLaunchThreads = hooks.encLaunchThreads orelse base.encLaunchThreads,
+            .encEnd = hooks.encEnd orelse base.encEnd,
+        };
+    };
+    vt._raw_enc_vt = Storage.table.erase();
+}
+
+/// Install built-in no-op compute-encoder hooks onto a mock `VTable` (for non-test dry-run
+/// tools such as build-time AOT kernel capture). Write-only: binds the static internal no-op
+/// stub table and never exposes `RawEncoderVTable` or any callable hook pointer.
+pub fn setNoopEncoderHooks(vt: *VTable) void {
+    vt._raw_enc_vt = stubVTable(.metal)._raw_enc_vt;
+}
 
 pub const registry = @import("registry.zig");
 pub const metal = @import("metal.zig");
@@ -993,16 +1052,18 @@ pub fn stubVTable(kind: BackendKind) VTable {
         .cmdSignalEvent = &Stub.cmdEventOp,
         .cmdBeginCompute = &Stub.cmdBeginCompute,
         .cmdBeginComputeConcurrent = null,
-        .encSetKernel = &Stub.encSetKernel,
-        .encSetBuffer = &Stub.encSetBuffer,
-        .encSetBuffers = null,
-        .encReplayBatch = null,
-        .encSetBytes = &Stub.encSetBytes,
-        .encSetSharedMem = &Stub.encSetSharedMem,
-        .encBarrier = &Stub.encBarrier,
-        .encLaunchBlocks = &Stub.encLaunch,
-        .encLaunchThreads = &Stub.encLaunch,
-        .encEnd = &Stub.encEnd,
+        ._raw_enc_vt = comptime (&RawEncoderVTable{
+            .encSetKernel = &Stub.encSetKernel,
+            .encSetBuffer = &Stub.encSetBuffer,
+            .encSetBuffers = null,
+            .encReplayBatch = null,
+            .encSetBytes = &Stub.encSetBytes,
+            .encSetSharedMem = &Stub.encSetSharedMem,
+            .encBarrier = &Stub.encBarrier,
+            .encLaunchBlocks = &Stub.encLaunch,
+            .encLaunchThreads = &Stub.encLaunch,
+            .encEnd = &Stub.encEnd,
+        }).erase(),
         .cmdAddCompletedHandler = &Stub.cmdAddCompletedHandler,
         .cmdCommitAsync = &Stub.cmdCommitAsync,
         .cmdWait = &Stub.cmdTiming,

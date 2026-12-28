@@ -10,7 +10,7 @@ const semver = @import("semver.zig");
 const manifest_schema = @import("manifest_schema.zig");
 const adapter = @import("adapter.zig");
 const license = @import("license.zig");
-const scanner = @import("scanner.zig");
+const SecurityPolicy = @import("security_policy.zig").SecurityPolicy;
 const store = @import("store.zig");
 const dep_manifest = @import("dep_manifest.zig");
 const patchsrc = @import("patchsrc.zig");
@@ -152,6 +152,23 @@ pub fn isSafeName(s: []const u8) bool {
     for (s) |c| {
         if (!(std.ascii.isAlphanumeric(c) or c == '_' or c == '-' or c == '.')) return false;
     }
+    return true;
+}
+
+fn envIdentByte(c: u8) u8 {
+    return if (std.ascii.isAlphanumeric(c)) std.ascii.toUpper(c) else '_';
+}
+
+/// The part of the `QPK_*` variable names of `qpk run` that stands for the dependency `name`.
+pub fn envIdent(a: Allocator, name: []const u8) Allocator.Error![]u8 {
+    const out = try a.dupe(u8, name);
+    for (out) |*c| c.* = envIdentByte(c.*);
+    return out;
+}
+
+fn sameEnvIdent(x: []const u8, y: []const u8) bool {
+    if (x.len != y.len) return false;
+    for (x, y) |cx, cy| if (envIdentByte(cx) != envIdentByte(cy)) return false;
     return true;
 }
 
@@ -310,6 +327,17 @@ pub fn isSafeSubdir(p: []const u8) bool {
         }
     }
     return true;
+}
+
+/// Normalizes a relative `subdir` by stripping leading `./` prefixes and trailing `/`
+/// suffixes, then validating the canonical form through the single owner `isSafeSubdir`.
+/// Returns `null` if the result is empty or invalid (#1807).
+pub fn normalizeRelativeSubdir(p: []const u8) ?[]const u8 {
+    var s = p;
+    while (std.mem.startsWith(u8, s, "./")) s = s[2..];
+    while (s.len > 0 and s[s.len - 1] == '/') s = s[0 .. s.len - 1];
+    if (!isSafeSubdir(s)) return null;
+    return s;
 }
 
 fn decodeFilePath(a: Allocator, path: []const u8) ![]u8 {
@@ -1399,6 +1427,14 @@ pub const DepSpec = struct {
         return false;
     }
 
+    /// Whether some endpoint installs both dependencies.
+    fn sharesEndpoint(self: *const DepSpec, other: *const DepSpec) bool {
+        if (self.endpoints.items.len == 0 or other.endpoints.items.len == 0) return true;
+        for (self.endpoints.items) |ep| if (std.mem.eql(u8, ep, "default") or other.matchesEndpoint(ep)) return true;
+        for (other.endpoints.items) |ep| if (std.mem.eql(u8, ep, "default") or self.matchesEndpoint(ep)) return true;
+        return false;
+    }
+
     /// The single effective adapter view applied by both the installer and
     /// `baseIdentityDigest`. Matches install precedence: an inline `adapter_overlay`
     /// (including an empty `adapter: {}`, which disables Tier 1 native detection)
@@ -1519,7 +1555,12 @@ pub const Manifest = struct {
     has_explicit_name: bool = false,
     has_explicit_version: bool = false,
     package_kind: ?DepKind = null,
+    /// `package.kind` as written; `package_kind` is null for a word that qpk does not know.
+    package_kind_text: ?[]u8 = null,
     package_header: ?[]u8 = null,
+    /// Not used by qpk; kept so that `serialize` writes them back.
+    package_language: ?[]u8 = null,
+    package_cli: ?[]u8 = null,
     tag_prefix: ?[]u8 = null,
     publishable: bool = true,
     /// False for a package that only works inside its own repository; qpk refuses to install it (#1784).
@@ -1527,7 +1568,7 @@ pub const Manifest = struct {
     description: ?[]u8 = null,
     license: ?[]u8 = null,
     license_policy: ?license.LicensePolicy = null,
-    security_policy: ?scanner.SecurityPolicy = null,
+    security_policy: ?SecurityPolicy = null,
     endpoints: std.ArrayListUnmanaged([]u8) = .empty,
     entrypoints: EntrypointMap = .empty,
     bin: std.StringArrayHashMapUnmanaged([]u8) = .empty,
@@ -1549,7 +1590,10 @@ pub const Manifest = struct {
         const a = self.allocator;
         a.free(self.name);
         if (self.version) |v| a.free(v);
+        if (self.package_kind_text) |k| a.free(k);
         if (self.package_header) |h| a.free(h);
+        if (self.package_language) |l| a.free(l);
+        if (self.package_cli) |c| a.free(c);
         if (self.tag_prefix) |tp| a.free(tp);
         if (self.description) |d| a.free(d);
         if (self.license) |l| a.free(l);
@@ -1651,6 +1695,21 @@ pub const Manifest = struct {
         return null;
     }
 
+    /// Takes over `dep`, unless it returns an error. Refuses a second dependency with the same name,
+    /// and one whose `qpk run` variables have the same names as those of another dependency.
+    pub fn addDep(self: *Manifest, a: Allocator, dep: DepSpec) !void {
+        for (self.deps.items) |*other| {
+            if (std.mem.eql(u8, other.name, dep.name)) return error.InvalidManifest;
+            if (!sameEnvIdent(other.name, dep.name) or !other.sharesEndpoint(&dep)) continue;
+            std.debug.print(
+                "qpk: '{s}' and '{s}' would get the same variable names in `qpk run`; rename one of the two dependencies\n",
+                .{ other.name, dep.name },
+            );
+            return error.InvalidManifest;
+        }
+        try self.deps.append(a, dep);
+    }
+
     pub fn removeDep(self: *Manifest, name: []const u8) bool {
         for (self.deps.items, 0..) |*d, i| {
             if (std.mem.eql(u8, d.name, name)) {
@@ -1706,6 +1765,7 @@ pub const Manifest = struct {
                     .lib
                 else
                     DepKind.fromString(pk);
+                m.package_kind_text = try allocator.dupe(u8, pk);
             }
             if (pm.getOptionalString("header", null) catch return error.InvalidManifest) |hdr| {
                 if (!isSafeRelPath(hdr)) return error.InvalidManifest;
@@ -1715,8 +1775,12 @@ pub const Manifest = struct {
                 if (!isSafeName(tp)) return error.InvalidManifest;
                 m.tag_prefix = try allocator.dupe(u8, tp);
             }
-            _ = pm.getOptionalString("language", null) catch return error.InvalidManifest;
-            _ = pm.getOptionalString("cli", null) catch return error.InvalidManifest;
+            if (pm.getOptionalString("language", null) catch return error.InvalidManifest) |lang| {
+                m.package_language = try allocator.dupe(u8, lang);
+            }
+            if (pm.getOptionalString("cli", null) catch return error.InvalidManifest) |cli| {
+                m.package_cli = try allocator.dupe(u8, cli);
+            }
             break :blk_pm pm;
         } else root_map;
 
@@ -1758,7 +1822,7 @@ pub const Manifest = struct {
 
         if (root_map.get("security")) |sec_val| {
             const sec_map = sec_val.asMap("security", null) catch return error.InvalidManifest;
-            m.security_policy = try scanner.SecurityPolicy.parseFromMap(allocator, sec_map);
+            m.security_policy = try SecurityPolicy.parseFromMap(allocator, sec_map);
         }
 
         if (root_map.getOptionalList("endpoints", null) catch return error.InvalidEndpoint) |eps| {
@@ -1825,14 +1889,12 @@ pub const Manifest = struct {
                     const shorthand = ekv.value_ptr.asString(ekv.key_ptr.*, null) catch return error.InvalidManifest;
                     var dep = try parseShorthandSpec(allocator, shorthand, ekv.key_ptr.*, kind);
                     errdefer dep.deinit(allocator);
-                    if (self.findDepConst(dep.name) != null) return error.InvalidManifest;
-                    try self.deps.append(allocator, dep);
+                    try self.addDep(allocator, dep);
                 },
                 .map => |*dmap| {
                     var dep = try parseDepFromMap(allocator, ekv.key_ptr.*, kind, dmap);
                     errdefer dep.deinit(allocator);
-                    if (self.findDepConst(dep.name) != null) return error.InvalidManifest;
-                    try self.deps.append(allocator, dep);
+                    try self.addDep(allocator, dep);
                 },
                 else => return error.InvalidManifest,
             }
@@ -1894,7 +1956,29 @@ pub const Manifest = struct {
             try w.writeByte('\n');
         }
 
-        if (purpose == .file and !self.standalone) try w.writeAll("  standalone: false\n");
+        if (purpose == .file) {
+            for ([_]struct { []const u8, ?[]const u8 }{
+                .{ "kind", self.package_kind_text },
+                .{ "header", self.package_header },
+                .{ "language", self.package_language },
+                .{ "cli", self.package_cli },
+            }) |field| {
+                const value = field[1] orelse continue;
+                try w.print("  {s}: ", .{field[0]});
+                try qsyaml.writeScalar(w, value);
+                try w.writeByte('\n');
+            }
+            if (!self.publishable) try w.writeAll("  publish: false\n");
+            if (!self.standalone) try w.writeAll("  standalone: false\n");
+            if (self.endpoints.items.len > 0) {
+                try w.writeAll("\nendpoints:\n");
+                for (self.endpoints.items) |ep| {
+                    try w.writeAll("  - ");
+                    try qsyaml.writeScalar(w, ep);
+                    try w.writeByte('\n');
+                }
+            }
+        }
 
         if (self.license_policy) |*lp| {
             try lp.serializeInto(w, allocator);
@@ -2049,7 +2133,14 @@ pub const Manifest = struct {
                     try w.writeByte('\n');
                 } else if (d.adapter_overlay) |*ov| {
                     try w.writeAll("    adapter:\n");
+                    const body_start = aw.written().len;
                     try ov.serializeInto(w, allocator, "    ");
+                    // Without a body, `adapter:` reads back as null, which the parser refuses. The
+                    // fingerprint keeps that text, so that existing locks stay valid.
+                    if (purpose == .file and aw.written().len == body_start) {
+                        w.undo(1);
+                        try w.writeAll(" {}\n");
+                    }
                 }
                 if (d.patches.items.len > 0) {
                     try w.writeAll("    patches:\n");
@@ -2523,9 +2614,12 @@ fn isBackendFilesSection(section: []const u8) bool {
     return false;
 }
 
-fn isKnownQpkPathsSection(section: []const u8) bool {
+/// The one list of the sections in `scripts/qpk-paths.tsv`. The build of qpk refuses a table with
+/// any other section; the shell scripts read only the sections that they use.
+pub fn isKnownQpkPathsSection(section: []const u8) bool {
     if (isBackendFilesSection(section)) return true;
-    return std.mem.eql(u8, section, "qpk_packages") or std.mem.eql(u8, section, "qpk_archive");
+    return std.mem.eql(u8, section, "qpk_packages") or std.mem.eql(u8, section, "qpk_archive") or
+        std.mem.eql(u8, section, "quickdevice_files") or std.mem.eql(u8, section, "qsrv_files");
 }
 
 fn validateQpkPathsSectionCount(raw: []const u8, section: []const u8) ?usize {
@@ -2606,6 +2700,53 @@ fn parseQpkPathsSectionComptime(comptime raw: []const u8, comptime section: []co
     return out;
 }
 
+pub const QPK_PATHS_FILE = "scripts/qpk-paths.tsv";
+
+pub fn freePathList(a: Allocator, paths: [][]u8) void {
+    for (paths) |p| a.free(p);
+    a.free(paths);
+}
+
+/// The paths of `section` in the table of another commit, or null when it has no such section.
+/// That commit may have sections, and rows of other forms, that this qpk does not know, so only the
+/// rows of this section are read. The caller checks the paths.
+pub fn sectionPathsAlloc(a: Allocator, raw: []const u8, section: []const u8) error{ OutOfMemory, InvalidQpkPaths }!?[][]u8 {
+    var out: std.ArrayListUnmanaged([]u8) = .empty;
+    errdefer {
+        for (out.items) |p| a.free(p);
+        out.deinit(a);
+    }
+    var it = std.mem.splitScalar(u8, raw, '\n');
+    while (it.next()) |raw_line| {
+        const line = std.mem.trimEnd(u8, raw_line, "\r");
+        if (line.len == 0 or line[0] == '#') continue;
+        const name_end = std.mem.indexOfAny(u8, line, "\t ") orelse line.len;
+        if (!std.mem.eql(u8, line[0..name_end], section)) continue;
+        if (name_end == line.len or line[name_end] != '\t') return error.InvalidQpkPaths;
+        try out.ensureUnusedCapacity(a, 1);
+        out.appendAssumeCapacity(try a.dupe(u8, line[name_end + 1 ..]));
+    }
+    if (out.items.len == 0) return null;
+    return try out.toOwnedSlice(a);
+}
+
+test "error-path: sectionPathsAlloc" {
+    const qsgate = @import("qsgate");
+    const raw = "# table\nnew_files\tpackages/x\n[another form]\nnew_files packages/y\ndemo_files\tLICENSE\ndemo_files\tpackages/demo\r\n";
+    const runs = try qsgate.run(struct {
+        fn body(a: Allocator, text: []const u8) !void {
+            const got = (try sectionPathsAlloc(a, text, "demo_files")).?;
+            defer freePathList(a, got);
+            if (got.len != 2 or !std.mem.eql(u8, got[1], "packages/demo")) return error.TestUnexpectedResult;
+        }
+    }.body, .{raw});
+    try std.testing.expect(runs >= 2);
+    try std.testing.expect((try sectionPathsAlloc(std.testing.allocator, raw, "other_files")) == null);
+    for ([_][]const u8{ "demo_files packages/demo\n", "demo_files\n" }) |bad| {
+        try std.testing.expectError(error.InvalidQpkPaths, sectionPathsAlloc(std.testing.allocator, bad, "demo_files"));
+    }
+}
+
 /// Minimal repository file subsets required to build each modular backend plugin from source
 /// (`zig build quick<backend> -Doptimize=ReleaseFast`) without importing unrelated packages
 /// or the root `quickpack.yaml`.
@@ -2615,6 +2756,10 @@ pub const metal_backend_files = parseQpkPathsSectionComptime(@embedFile("qpk_pat
 pub const cuda_backend_files = parseQpkPathsSectionComptime(@embedFile("qpk_paths_tsv"), "cuda_files");
 pub const hip_backend_files = parseQpkPathsSectionComptime(@embedFile("qpk_paths_tsv"), "hip_files");
 pub const rdna4_backend_files = parseQpkPathsSectionComptime(@embedFile("qpk_paths_tsv"), "rdna4_files");
+
+/// Files that build a command package from source at one commit, in the same generated table.
+pub const quickdevice_files = parseQpkPathsSectionComptime(@embedFile("qpk_paths_tsv"), "quickdevice_files");
+pub const qsrv_files = parseQpkPathsSectionComptime(@embedFile("qpk_paths_tsv"), "qsrv_files");
 
 pub fn backendFilesForKind(kind: backend_catalog.Kind) []const []const u8 {
     return switch (kind) {
@@ -4947,6 +5092,41 @@ test "hashField frames u64 little-endian length then bytes" {
     try std.testing.expectEqualSlices(u8, &expected, &actual);
 }
 
+test "error-path: envIdent, Manifest.addDep" {
+    const qsgate = @import("qsgate");
+    const gpa = std.testing.allocator;
+    for ([_][]const u8{
+        "libs:\n  foo-bar: path:../a\n  foo_bar: path:../b\n",
+        "libs:\n  Foo: path:../a\n  foo: path:../b\n",
+        // QPK_ENTRY_FOO_BAR_LIB has no kind in it.
+        "libs:\n  foo-bar: path:../a\nkernels:\n  foo.bar: path:../b\n",
+        // `cuda` also covers `cuda-sm86`.
+        "libs:\n  foo-bar:\n    source: path\n    path: ../a\n    endpoints: [cuda]\n" ++
+            "  foo_bar:\n    source: path\n    path: ../b\n    endpoints: [metal, cuda-sm86]\n",
+    }) |bad| {
+        try std.testing.expectError(error.InvalidManifest, Manifest.parseFromYaml(gpa, bad));
+    }
+    // No endpoint installs both of these.
+    const apart = "libs:\n  foo-bar:\n    source: path\n    path: ../a\n    endpoints: [cuda]\n" ++
+        "  foo_bar:\n    source: path\n    path: ../b\n    endpoints: [metal]\n";
+    const runs = try qsgate.run(struct {
+        fn check(a: Allocator, text: []const u8) !void {
+            var m = try Manifest.parseFromYaml(a, text);
+            defer m.deinit();
+            {
+                var dep = try parseShorthandSpec(a, "path:../c", "other", .lib);
+                errdefer dep.deinit(a);
+                try m.addDep(a, dep);
+            }
+            try std.testing.expectEqual(@as(usize, 3), m.deps.items.len);
+            const ident = try envIdent(a, "foo-Bar.2");
+            defer a.free(ident);
+            try std.testing.expectEqualStrings("FOO_BAR_2", ident);
+        }
+    }.check, .{apart});
+    try std.testing.expect(runs >= 2);
+}
+
 test "DepKind.SECTION_KEYS drives manifest sections and fromString" {
     const a = std.testing.allocator;
     comptime std.debug.assert(DepKind.SECTION_KEYS.len == DepKind.ALL.len);
@@ -5155,7 +5335,16 @@ test "error-path: Manifest.serialize, Manifest.serializeForFingerprint, Manifest
         \\package:
         \\  name: oom-app
         \\  version: 0.1.0
+        \\  description: "An app"
+        \\  license: MIT
+        \\  tag_prefix: oom
+        \\  kind: library
+        \\  header: include/oom.h
+        \\  language: zig
+        \\  cli: oom
+        \\  publish: false
         \\  standalone: false
+        \\endpoints: [metal, cuda]
         \\libs:
         \\  dep:
         \\    source: path
@@ -5163,16 +5352,47 @@ test "error-path: Manifest.serialize, Manifest.serializeForFingerprint, Manifest
         \\
     );
     defer m.deinit();
-    // Only the file has the field: a lock written before the project added it stays valid (#1784).
+    // `qpk add` and `qpk remove` rewrite the file, so it keeps every field of `package:`.
     const file = try m.serialize(gpa);
     defer gpa.free(file);
-    try std.testing.expect(std.mem.indexOf(u8, file, "\n  standalone: false\n") != null);
+    for (PACKAGE_KEYS) |key| {
+        const line = try std.fmt.allocPrint(gpa, "\n  {s}: ", .{key});
+        defer gpa.free(line);
+        if (std.mem.indexOf(u8, file, line) == null) {
+            std.debug.print("package.{s} is not in the written file:\n{s}", .{ key, file });
+            return error.TestExpectedEqual;
+        }
+    }
+    try std.testing.expect(std.mem.indexOf(u8, file, "\n  kind: library\n") != null);
+    var back = try Manifest.parseFromYaml(gpa, file);
+    defer back.deinit();
+    try std.testing.expect(!back.publishable and !back.standalone and back.package_kind.? == .lib);
+    try std.testing.expectEqual(@as(usize, 2), back.endpoints.items.len);
+    const again = try back.serialize(gpa);
+    defer gpa.free(again);
+    try std.testing.expectEqualStrings(file, again);
+
+    // Only the file has the fields that do not change the resolution: a lock written before the
+    // project added one stays valid (#1784).
     const covered = try m.serializeForFingerprint(gpa, true);
     defer gpa.free(covered);
-    m.standalone = true;
-    const without_field = try m.serialize(gpa);
-    defer gpa.free(without_field);
-    try std.testing.expectEqualStrings(without_field, covered);
+    var plain = try Manifest.parseFromYaml(gpa,
+        \\package:
+        \\  name: oom-app
+        \\  version: 0.1.0
+        \\  description: "An app"
+        \\  license: MIT
+        \\  tag_prefix: oom
+        \\libs:
+        \\  dep:
+        \\    source: path
+        \\    path: ../dep
+        \\
+    );
+    defer plain.deinit();
+    const without_fields = try plain.serialize(gpa);
+    defer gpa.free(without_fields);
+    try std.testing.expectEqualStrings(without_fields, covered);
 
     const runs = try qsgate.run(struct {
         fn serializeAll(a: Allocator, man: *const Manifest) !void {

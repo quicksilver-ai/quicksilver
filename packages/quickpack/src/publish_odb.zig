@@ -33,6 +33,15 @@ const OdbBlob = struct {
     rel_path: []const u8,
 };
 
+/// The first gitlink at or below `rel` (`""` is the repository root), or null.
+pub fn findGitlinkUnderPath(gitlinks: []const []const u8, rel: []const u8) ?[]const u8 {
+    for (gitlinks) |gl| {
+        if (rel.len == 0 or std.mem.eql(u8, gl, rel)) return gl;
+        if (std.mem.startsWith(u8, gl, rel) and gl[rel.len] == '/') return gl;
+    }
+    return null;
+}
+
 pub fn extractCommitTreeFromOdb(
     allocator: Allocator,
     io: std.Io,
@@ -41,6 +50,7 @@ pub fn extractCommitTreeFromOdb(
     commit_sha: []const u8,
     dest_dir: []const u8,
     discovered_manifests_out: *std.ArrayList([]u8),
+    gitlinks_out: *std.ArrayList([]u8),
 ) !void {
     try std.Io.Dir.cwd().createDirPath(io, dest_dir);
     errdefer std.Io.Dir.cwd().deleteTree(io, dest_dir) catch {};
@@ -75,7 +85,12 @@ pub fn extractCommitTreeFromOdb(
         const obj_type = meta_it.next() orelse return error.CommandFailed;
         const oid = meta_it.next() orelse return error.CommandFailed;
         if (meta_it.next() != null) return error.CommandFailed;
-        if (std.mem.eql(u8, obj_type, "commit")) continue;
+        if (std.mem.eql(u8, obj_type, "commit")) {
+            const gl = try allocator.dupe(u8, rel_path);
+            errdefer allocator.free(gl);
+            try gitlinks_out.append(allocator, gl);
+            continue;
+        }
         if (!std.mem.eql(u8, obj_type, "blob")) return error.CommandFailed;
         if (!manifest.isFullCommitSha(oid)) return error.CommandFailed;
 

@@ -556,7 +556,7 @@ pub fn syncPackageBins(
     return .{ .linked = linked, .unlinked = unlinked };
 }
 
-fn shSingleQuoteAlloc(a: Allocator, s: []const u8) Allocator.Error![]u8 {
+pub fn shSingleQuoteAlloc(a: Allocator, s: []const u8) Allocator.Error![]u8 {
     var out: std.ArrayListUnmanaged(u8) = .empty;
     errdefer out.deinit(a);
     try out.append(a, '\'');

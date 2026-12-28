@@ -17,7 +17,19 @@ pub const Entry = struct {
     kind: manifest.DepKind,
     requires_zig: bool,
     description: []const u8,
+    /// Every path of this repository that a build of the package from source reads.
+    closure_files: []const []const u8 = &.{},
+    /// Section of `scripts/qpk-paths.tsv` with that list. An install reads it from its own commit.
+    closure_section: ?[]const u8 = null,
 };
+
+comptime {
+    for (TABLE) |entry| {
+        if ((entry.closure_files.len > 0) != (entry.closure_section != null)) {
+            @compileError("short name '" ++ entry.short_name ++ "': set closure_files and closure_section together");
+        }
+    }
+}
 
 pub const TABLE = [_]Entry{
     .{
@@ -27,6 +39,16 @@ pub const TABLE = [_]Entry{
         .kind = .lib,
         .requires_zig = true,
         .description = "OpenAI-compatible HTTP model server CLI (`qsrv`)",
+        .closure_files = &manifest.qsrv_files,
+        .closure_section = "qsrv_files",
+    },
+    .{
+        .short_name = "qslv",
+        .package_name = "quickserve",
+        .subdir = "packages/quickserve",
+        .kind = .lib,
+        .requires_zig = true,
+        .description = "Second name of `qsrv`",
     },
     .{
         .short_name = "quickserve",
@@ -35,6 +57,8 @@ pub const TABLE = [_]Entry{
         .kind = .lib,
         .requires_zig = true,
         .description = "OpenAI-compatible HTTP model server CLI (`qsrv`)",
+        .closure_files = &manifest.qsrv_files,
+        .closure_section = "qsrv_files",
     },
     .{
         .short_name = "quickdevice",
@@ -43,6 +67,8 @@ pub const TABLE = [_]Entry{
         .kind = .lib,
         .requires_zig = true,
         .description = "Hardware capability profile and matcher CLI (`quickdevice`)",
+        .closure_files = &manifest.quickdevice_files,
+        .closure_section = "quickdevice_files",
     },
 };
 
@@ -61,6 +87,18 @@ pub fn expandSpecAlloc(allocator: Allocator, entry: Entry) Allocator.Error![]u8 
         "github:{s}//{s}@{s}",
         .{ manifest_schema.QUICKSILVER_GITHUB_SLUG, entry.subdir, manifest.defaultHostRev() },
     );
+}
+
+/// The first-party package with a closure that `dep` takes from this repository, or null.
+pub fn closureEntryFor(dep: *const manifest.DepSpec) ?*const Entry {
+    if (dep.source != .github) return null;
+    const repo = dep.repo orelse return null;
+    if (!std.ascii.eqlIgnoreCase(repo, manifest_schema.QUICKSILVER_GITHUB_SLUG)) return null;
+    const subdir = manifest.normalizeRelativeSubdir(dep.subdir orelse return null) orelse return null;
+    for (&TABLE) |*entry| {
+        if (entry.closure_section != null and std.mem.eql(u8, entry.subdir, subdir)) return entry;
+    }
+    return null;
 }
 
 pub fn printUnknownShortName(name: []const u8) void {
@@ -82,6 +120,10 @@ test "error-path: expandSpecAlloc" {
     try std.testing.expectEqualStrings("packages/quickserve", qsrv.subdir);
     try std.testing.expect(qsrv.requires_zig);
     try std.testing.expect(lookup("nonexistent_short_name") == null);
+
+    const qslv = lookup("qslv") orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings(qsrv.package_name, qslv.package_name);
+    try std.testing.expectEqualStrings(qsrv.subdir, qslv.subdir);
 
     const spec = try expandSpecAlloc(a, qsrv);
     defer a.free(spec);

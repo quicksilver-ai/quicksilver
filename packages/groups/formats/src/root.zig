@@ -77,13 +77,14 @@ test "quickgroup-formats: support matrix, exact Metal attrs, and launch geometry
     try std.testing.expectEqual(QUANT_ENTRIES.len, QUANT_SUPPORT_MATRIX.len);
     // Zero unused 6-arg QS_METAL_ATTRS in format quantize kernels.
     try std.testing.expect(std.mem.indexOf(u8, FORMATS_QUANT_SOURCE, "QS_METAL_ATTRS") == null);
-    // Single-owner Q8_1 F32 quantize helpers live in qs_kernel.h (zero local scale/inv duplication, #1120/#922).
+    // Single-owner Q8_1 F32 quantize helpers live in qs_kernel.h (zero local scale/inv or loop duplication, #1120/#922).
     try std.testing.expect(std.mem.indexOf(u8, kg_common.QS_KERNEL_HEADER, "qs_q8_1_f32_sanitize_lane(") != null);
     try std.testing.expect(std.mem.indexOf(u8, kg_common.QS_KERNEL_HEADER, "qs_q8_1_f32_compute_scale(") != null);
     try std.testing.expect(std.mem.indexOf(u8, kg_common.QS_KERNEL_HEADER, "qs_q8_1_f32_compute_sum(") != null);
-    try std.testing.expect(std.mem.indexOf(u8, FORMATS_QUANT_SOURCE, "qs_q8_1_f32_sanitize_lane(") != null);
-    try std.testing.expect(std.mem.indexOf(u8, FORMATS_QUANT_SOURCE, "qs_q8_1_f32_compute_scale(") != null);
-    try std.testing.expect(std.mem.indexOf(u8, FORMATS_QUANT_SOURCE, "qs_q8_1_f32_compute_sum(") != null);
+    try std.testing.expect(std.mem.indexOf(u8, kg_common.QS_KERNEL_HEADER, "qs_tg_store_q8_1_f32_block_last_use(") != null);
+    try std.testing.expect(std.mem.indexOf(u8, FORMATS_QUANT_SOURCE, "qs_tg_store_q8_1_f32_block_last_use(") != null);
+    try std.testing.expect(std.mem.indexOf(u8, FORMATS_QUANT_SOURCE, ">>= 1u") == null);
+    try std.testing.expect(std.mem.indexOf(u8, FORMATS_QUANT_SOURCE, "qs_q8_1_f32_compute_scale(") == null);
     try std.testing.expect(std.mem.indexOf(u8, FORMATS_QUANT_SOURCE, "0x3C010204") == null);
     try std.testing.expect(std.mem.indexOf(u8, FORMATS_QUANT_SOURCE, "precise_div_f32(") == null);
     for (QUANT_SUPPORT_MATRIX) |row| {

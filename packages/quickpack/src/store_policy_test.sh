@@ -735,6 +735,9 @@ libs:
   p:
     source: path
     path: upstream
+  built:
+    source: path
+    path: lib_src
 backends:
   be:
     source: path
@@ -747,10 +750,38 @@ backends:
           symbol: ok
           build: "cc -fPIC $scan_link be.c -o libquickmetal.$scan_suffix"
 YAML
+mkdir -p "$work/scan589/lib_src"
+cp "$work/scan589/LICENSE" "$work/scan589/lib_src/LICENSE"
+printf 'int built(void) { return 7; }\n' > "$work/scan589/lib_src/built.c"
+cat > "$work/scan589/lib_src/quickpack.yaml" <<YAML
+package:
+  name: built
+  version: 0.1.0
+  kind: lib
+  license: MIT
+entrypoints:
+  default:
+    library: out/libbuilt{ext}
+    symbol: built
+    build: "mkdir -p out && cc -fPIC $scan_link built.c -o out/libbuilt.$scan_suffix"
+YAML
 cd "$work/scan589"
 proj_real=$(pwd -P)
 "$qpk" approve be --endpoint cpu
+"$qpk" approve built --endpoint cpu
 "$qpk" install --endpoint cpu --allow-builds
+
+# #1958: the scan accepts the declared library that the approved build of a lib made, and only
+# while the package is as the install left it.
+built_lib="$proj_real/.quickpack/libs/built/out/libbuilt.$scan_suffix"
+[ -f "$built_lib" ]
+"$qpk" scan .quickpack >log 2>&1
+cp "$built_lib" ".quickpack/libs/built/out/other.$scan_suffix"
+reject_code 2 "$qpk" scan .quickpack
+grep -Fq "$proj_real/.quickpack/libs/built/out/other.$scan_suffix (unexpected-native-binary)" log
+grep -Fq "$built_lib (unexpected-native-binary)" log
+rm ".quickpack/libs/built/out/other.$scan_suffix"
+"$qpk" scan .quickpack >log 2>&1
 
 # Test 6: verified store trusts wired backend copy + source; flags unwired binary
 # in plugins/ and .quickpack/bin/, and single-package scan flags backend library.

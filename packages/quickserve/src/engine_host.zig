@@ -533,7 +533,7 @@ pub const EngineHost = struct {
         if (quickplan.budgetFromOpen(cfg.memory_budget)) |budget| {
             var est_bytes: u64 = 0;
             const lbv = qe.Verdict.accept(table.load_bytes.?(&open_args, &est_bytes));
-            if (lbv.isOk()) try refuseOverBudget(est_bytes, budget, host_state, out_verdict);
+            if (lbv.isOk()) try refuseOverBudget(.before_open, est_bytes,budget, host_state, out_verdict);
         }
 
         const handle = table.open.?(&open_args, &raw_info, &verdict) orelse {
@@ -563,6 +563,14 @@ pub const EngineHost = struct {
                 ov.* = qe.Verdict.refuse(.unsupported, "quickserve requires Threading.own_thread engine");
             }
             return error.UnsupportedThreading;
+        }
+
+        // What the engine reserved counts, not what it said before (#1869). quickengine's runtime checks this too, but an engine
+        // can bring its own runtime. A v1 plugin is not checked: it reports measured counters, not what it reserved.
+        if (quickplan.budgetFromOpen(cfg.memory_budget)) |budget| {
+            var mem: qe.Memory = .{};
+            table.memory.?(handle, &mem);
+            try refuseOverBudget(.after_open, mem.active +| mem.cache, budget, host_state, out_verdict);
         }
 
         const chosen_name: []const u8 = blk: {
@@ -595,10 +603,10 @@ pub const EngineHost = struct {
         };
     }
 
-    /// Refuses the open before anything is loaded if the engine needs more memory than the budget.
-    fn refuseOverBudget(bytes: u64, budget: u64, host_state: *HostCallbackState, out_verdict: ?*qe.Verdict) OpenError!void {
+    /// Refuses the open if the engine needs more memory than the budget. After open, the caller's `errdefer` closes the engine.
+    fn refuseOverBudget(check: quickplan.BudgetCheck, bytes: u64, budget: u64, host_state: *HostCallbackState, out_verdict: ?*qe.Verdict) OpenError!void {
         var msg: quickplan.MessageBuffer = undefined;
-        const why = quickplan.overBudget(.before_open, bytes, budget, &msg) orelse return;
+        const why = quickplan.overBudget(check, bytes, budget, &msg) orelse return;
         host_state.opening.store(false, .release);
         if (out_verdict) |ov| ov.* = qe.Verdict.named(.failed, why);
         return error.EngineOpenFailed;
@@ -636,7 +644,7 @@ pub const EngineHost = struct {
         if (quickplan.budgetFromOpen(cfg.memory_budget)) |budget| {
             var est_bytes: u64 = 0;
             const lbv = V1CompatAdapter.copyVerdict(v1_tbl.load_bytes.?(&v1_open, &est_bytes));
-            if (lbv.isOk()) try refuseOverBudget(est_bytes, budget, host_state, out_verdict);
+            if (lbv.isOk()) try refuseOverBudget(.before_open, est_bytes,budget, host_state, out_verdict);
         }
 
         var raw_v1_info: qe.v1.Info = .{};
@@ -942,23 +950,6 @@ pub const EngineHost = struct {
                     .waiting = s1.waiting,
                     .decode_tps = s1.decode_tps,
                     .prefill_tps = s1.prefill_tps,
-                };
-            },
-        }
-        return out;
-    }
-
-    pub fn memory(self: *const EngineHost) qe.Memory {
-        var out: qe.Memory = .{};
-        switch (self.dispatch) {
-            .v2 => |t| t.memory.?(self.handle, &out),
-            .v1_compat => |a| {
-                var m1: qe.v1.Memory = .{};
-                a.table.memory.?(self.handle, &m1);
-                out = .{
-                    .active = m1.active,
-                    .cache = m1.cache,
-                    .peak = m1.peak,
                 };
             },
         }

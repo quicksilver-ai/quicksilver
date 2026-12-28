@@ -24,14 +24,6 @@ const tools = @import("tools.zig");
 
 const Allocator = std.mem.Allocator;
 
-fn toEnvIdent(allocator: Allocator, name: []const u8) ![]u8 {
-    const out = try allocator.alloc(u8, name.len);
-    for (name, 0..) |c, i| {
-        out[i] = if (std.ascii.isAlphanumeric(c)) std.ascii.toUpper(c) else '_';
-    }
-    return out;
-}
-
 fn runShellCommand(
     allocator: Allocator,
     io: std.Io,
@@ -302,7 +294,7 @@ fn runScriptImpl(
         // Dependencies excluded by `endpoints:` are not installed for this backend,
         // so their env vars and entrypoints must not be exported either.
         if (!d.matchesEndpoint(active_endpoint)) continue;
-        const up = try toEnvIdent(allocator, d.name);
+        const up = try manifest.envIdent(allocator, d.name);
         defer allocator.free(up);
         const key = try std.fmt.allocPrint(allocator, "{s}{s}", .{ d.kind.envPrefix(), up });
         defer allocator.free(key);

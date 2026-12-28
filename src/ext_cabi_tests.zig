@@ -1036,8 +1036,7 @@ const HeadlessMlxFixture = struct {
     };
 
     fn baseVTable() qs.backend.VTable {
-        var v: qs.backend.VTable = undefined;
-        v.kind = .cuda;
+        var v: qs.backend.VTable = qs.backend.stubVTable(.cuda);
         v.deviceRelease = devRelease;
         v.streamRelease = streamRelease;
         v.bufferRelease = bufRelease;

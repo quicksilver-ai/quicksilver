@@ -281,17 +281,11 @@ pub fn lookupAsmContract(
     return HsacoError.ContractNotFound;
 }
 
-pub fn lookupAsmContractComptime(
-    comptime tsv_bytes: []const u8,
-    comptime target_rel_path: []const u8,
-) AsmKernelContract {
-    @setEvalBranchQuota(100_000);
+pub fn parseAsmContractsComptime(comptime tsv_bytes: []const u8) []const AsmKernelContract {
     comptime {
-        var seen_paths: [256][]const u8 = undefined;
-        var seen_chips: [256][]const u8 = undefined;
-        var seen_entries: [256][]const u8 = undefined;
+        @setEvalBranchQuota(5_000_000);
+        var rows: [512]AsmKernelContract = undefined;
         var seen_count: usize = 0;
-        var found: ?AsmKernelContract = null;
         var saw_header = false;
         var lines = std.mem.splitScalar(u8, tsv_bytes, '\n');
         while (lines.next()) |raw_line| {
@@ -308,23 +302,41 @@ pub fn lookupAsmContractComptime(
                 @compileError("malformed asm_contracts.tsv row: " ++ @errorName(err));
             };
             for (0..seen_count) |si| {
-                if (std.mem.eql(u8, seen_paths[si], row.rel_path)) {
+                if (std.mem.eql(u8, rows[si].rel_path, row.rel_path)) {
                     @compileError("duplicate rel_path in asm_contracts.tsv");
                 }
-                if (std.mem.eql(u8, seen_chips[si], row.chip) and std.mem.eql(u8, seen_entries[si], row.entry)) {
+                if (std.mem.eql(u8, rows[si].chip, row.chip) and std.mem.eql(u8, rows[si].entry, row.entry)) {
                     @compileError("duplicate (chip, entry) in asm_contracts.tsv");
                 }
             }
-            seen_paths[seen_count] = row.rel_path;
-            seen_chips[seen_count] = row.chip;
-            seen_entries[seen_count] = row.entry;
+            rows[seen_count] = row;
             seen_count += 1;
-            if (std.mem.eql(u8, row.rel_path, target_rel_path)) {
-                found = row;
-            }
         }
         if (!saw_header or seen_count == 0) @compileError("empty or headerless asm_contracts.tsv");
-        return found orelse @compileError("target rel_path not found in asm_contracts.tsv: " ++ target_rel_path);
+        const final = rows[0..seen_count].*;
+        return &final;
+    }
+}
+
+pub fn findAsmContractComptime(
+    comptime rows: []const AsmKernelContract,
+    comptime target_rel_path: []const u8,
+) AsmKernelContract {
+    comptime {
+        for (rows) |row| {
+            if (std.mem.eql(u8, row.rel_path, target_rel_path)) return row;
+        }
+        @compileError("target rel_path not found in asm_contracts.tsv: " ++ target_rel_path);
+    }
+}
+
+pub fn lookupAsmContractComptime(
+    comptime tsv_bytes: []const u8,
+    comptime target_rel_path: []const u8,
+) AsmKernelContract {
+    comptime {
+        const rows = parseAsmContractsComptime(tsv_bytes);
+        return findAsmContractComptime(rows, target_rel_path);
     }
 }
 

@@ -18,11 +18,21 @@ Do not use it in these cases:
 
 ## Install with qpk
 
-The command for this is `qpk install qsrv`. It fails today because the packages that it needs have no published versions ([#1784](https://github.com/quicksilver-ai/quicksilver/issues/1784)). Until that is fixed, [build `qsrv`](#build-it) from the repository.
+Today, [build `qsrv` from source](#build-from-source). The command `qpk install qsrv` fails with qpk 0.6.0, because the packages that it needs have no published versions ([#1784](https://github.com/quicksilver-ai/quicksilver/issues/1784)). It works from qpk 0.7.0 on. To use it then, first [install `qpk`](../quickpack/README.md#install). From qpk 0.7.0 on, it also links `qslv`, a second name of `qsrv`; qpk 0.6.0 does not know that name.
+
+A `qpk` built from `main` can also download the source of one commit into your project, and you build it there. For this you need that `qpk`, Zig 0.17.1 and a project that `qpk init` made. Replace `<commit>` with a full commit of the branch `main`. `qpk` also downloads the tokenizer code. It does not run the build for you.
+
+```sh
+qpk add github:quicksilver-ai/quicksilver//packages/quickserve@<commit>
+cd .quickpack/libs/quickserve/packages/quickserve
+zig build -Doptimize=ReleaseFast
+```
+
+The program is `zig-out/bin/qsrv` in that folder. The next `qpk install` can replace the folder, so copy the program to another place.
 
 To install an engine and weights for `qsrv` with `qpk`, see [With a real model](#with-a-real-model).
 
-## Build it
+## Build from source
 
 You need Zig 0.17.1. Run these commands in the repository root, in this order. The second one downloads the tokenizer code from GitHub. The last one lets your shell find `qsrv`.
 
@@ -152,7 +162,7 @@ When a request fails, the body contains an `error` object with a message:
 
 If `qsrv` cannot read the whole body of a request, it sends the error and closes the connection.
 
-A stream that has nothing to send for 15 seconds, for example during a long tool call, gets the comment line `: keep-alive`, so that a proxy does not close it. Clients of server-sent events ignore comment lines. If a streamed request fails after it has started, the last event has the `finish_reason` `error` and no message, and the connection is closed. If the engine cancels a request, the reply has the `finish_reason` `cancelled`, with and without streaming. A tool call that the model had finished is still sent, and other text stays in `content`. A graceful stop of the server does not send this last event yet: the stream ends without it ([#1913](https://github.com/quicksilver-ai/quicksilver/issues/1913)).
+A stream that has nothing to send for 15 seconds, for example during a long tool call, gets the comment line `: keep-alive`, so that a proxy does not close it. Clients of server-sent events ignore comment lines. If a streamed request fails after it has started, the last event has the `finish_reason` `error` and no message, and the connection is closed. If the engine cancels a request, the reply has the `finish_reason` `cancelled`, with and without streaming. A tool call that the model had finished is still sent, and other text stays in `content`. A graceful stop of the server cancels running requests the same way, so their streams also end with `cancelled`.
 
 `qsrv` cancels an in-flight request if the client closes or half-closes (`shutdown(SHUT_WR)`) its TCP connection while waiting for generation (matching nginx). `GET` and `HEAD` requests with a non-empty body or `Transfer-Encoding: chunked` are refused and close the connection. Pressing Ctrl-C once starts a graceful drain: idle connections close at once, and running requests are cancelled and have 10 seconds to write the end of their answer. A second `SIGINT` or `SIGTERM` exits immediately (`130` / `143`).
 
@@ -160,7 +170,7 @@ A stream that has nothing to send for 15 seconds, for example during a long tool
 
 ## Test and dependents
 
-[Build it](#build-it) first. The tests need the downloaded tokenizer code, but no GPU.
+[Build from source](#build-from-source) first. The tests need the downloaded tokenizer code, but no GPU.
 
 ```sh
 zig build quickserve-test -Dprecompile-metal=false

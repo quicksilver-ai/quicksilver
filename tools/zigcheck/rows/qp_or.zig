@@ -1356,18 +1356,18 @@ pub const rows = [_]Row{
                 .remover = "none: single lock reader parent-dir delegation",
             },
             .{
+                .site = .{ .path = "packages/quickpack/src/scanner.zig", .decl = "classifyFile" },
+                .name = "catch",
+                .count = 1,
+                .reason = "records HIGH finding on unreadable file and continues scanning before non-zero exit",
+                .remover = "none: scanner aggregate findings loop (#692)",
+            },
+            .{
                 .site = .{ .path = "packages/quickpack/src/scanner.zig", .decl = "readChunk" },
                 .name = "catch",
                 .count = 1,
                 .reason = "returns ReadChunkResult with failed=true so scanner emits HIGH finding and exits non-zero",
                 .remover = "none: scanner structured read-error result",
-            },
-            .{
-                .site = .{ .path = "packages/quickpack/src/scanner.zig", .decl = "realpathAlloc" },
-                .name = "catch",
-                .count = 1,
-                .reason = "returns null on allocation failure in scanner realpath helper",
-                .remover = "none: scanner path normalization helper",
             },
             .{
                 .site = .{ .path = "packages/quickpack/src/scanner.zig", .decl = "scanDirFdRec" },
@@ -1379,16 +1379,9 @@ pub const rows = [_]Row{
             .{
                 .site = .{ .path = "packages/quickpack/src/scanner.zig", .decl = "scanFileInDir" },
                 .name = "catch",
-                .count = 3,
-                .reason = "records HIGH finding on unreadable file/chunk and continues scanning before non-zero exit",
+                .count = 1,
+                .reason = "records HIGH finding on unreadable file and continues scanning before non-zero exit",
                 .remover = "none: scanner aggregate findings loop (#692)",
-            },
-            .{
-                .site = .{ .path = "packages/quickpack/src/scanner.zig", .decl = "NamedFiles.addFromDir" },
-                .name = "catch",
-                .count = 2,
-                .reason = "a manifest that cannot be read or parsed names no file; the loader refuses such a package, so nothing in it is run (#1928)",
-                .remover = "none: scanner text-or-data decision",
             },
             .{
                 .site = .{ .path = "packages/quickpack/src/scanner.zig", .decl = "scanPathWithTrust" },

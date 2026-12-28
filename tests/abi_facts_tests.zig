@@ -884,10 +884,10 @@ test "backend_catalog (#787): single-owner backend names match manifests, plugin
         try std.testing.expect(ep_count >= 1);
 
         // 4. `plugin.zig` exists at the catalog-derived path and exports the init symbol
-        //    through the single-owner `reg.exportPluginInit` helper (no duplicated body/name).
+        //    through the single-owner `plugin_export.exportPluginInit` helper (no duplicated body/name).
         const plugin_src = try cwd.readFileAlloc(io, entry.plugin_src, allocator, .limited(1024 * 1024));
         defer allocator.free(plugin_src);
-        try std.testing.expect(std.mem.indexOf(u8, plugin_src, "reg.exportPluginInit(") != null);
+        try std.testing.expect(std.mem.indexOf(u8, plugin_src, "plugin_export.exportPluginInit(") != null);
         try std.testing.expect(std.mem.indexOf(u8, plugin_src, "pub export fn qs_backend_plugin_init") == null);
     }
 
@@ -916,13 +916,14 @@ test "backend_catalog (#787): single-owner backend names match manifests, plugin
     }
 
     // `exportZigVTable` derives the exact canonical catalog name for every backend kind.
+    const plugin_export = @import("backend_plugin_export");
     inline for ([_]struct { vt: *const qs.backend.VTable, kind: catalog.Kind }{
         .{ .vt = &qs.backend.metal.vtable, .kind = .metal },
         .{ .vt = &qs.backend.cuda.vtable, .kind = .cuda },
         .{ .vt = &qs.backend.hip.vtable, .kind = .hip },
         .{ .vt = &qs.backend.rdna4_hsa.vtable, .kind = .rdna4_hsa },
     }) |pair| {
-        const exp = reg.exportZigVTable(pair.vt, "0.0.0");
+        const exp = plugin_export.exportZigVTable(pair.vt, "0.0.0");
         try std.testing.expectEqualStrings(catalog.byKind(pair.kind).lib_name, std.mem.sliceTo(&exp.name, 0));
     }
 

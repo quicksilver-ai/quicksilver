@@ -4,6 +4,8 @@ const std = @import("std");
 const math_mode = @import("math_mode");
 const types = @import("../types.zig");
 const hal = @import("backend.zig");
+const raw_enc = @import("raw_encoder_vtable");
+const RawEncVt = raw_enc.Table(Error, hal.ReplayCmd, hal.ReplayBind, hal.ReplayPatchTensor);
 const api = @import("cuda_api.zig");
 const check = api.check;
 const Error = types.Error;
@@ -484,9 +486,18 @@ pub const vtable: hal.VTable = .{
     .eventCreate=eventCreate,.eventRelease=eventRelease,.eventValue=eventValue,.eventSignalCpu=signalCpu,
     .cmdBegin=cmdBegin,.cmdWaitEvent=waitEvent,.cmdSignalEvent=signalEvent,.cmdBeginCompute=beginCompute,
     .cmdBeginComputeConcurrent=null,
-    .encSetKernel=setKernel,.encSetBuffer=setBuffer,.encSetBuffers=null,.encReplayBatch=null,.encSetBytes=setBytes,.encSetSharedMem=setShared,
-    .encBarrier=noop, // CUDA stream order serializes these launches.
-    .encLaunchBlocks=launch,.encLaunchThreads=launchThreads,.encEnd=end,
+    ._raw_enc_vt = (&RawEncVt{
+        .encSetKernel = setKernel,
+        .encSetBuffer = setBuffer,
+        .encSetBuffers = null,
+        .encReplayBatch = null,
+        .encSetBytes = setBytes,
+        .encSetSharedMem = setShared,
+        .encBarrier = noop, // CUDA stream order serializes these launches.
+        .encLaunchBlocks = launch,
+        .encLaunchThreads = launchThreads,
+        .encEnd = end,
+    }).erase(),
     .cmdAddCompletedHandler=noCompletionHook,
     .cmdCommitAsync=commit,.cmdWait=wait,.cmdCommitAndWait=commitWait,.cmdRelease=cmdRelease,
     .lastError=api.lastError,

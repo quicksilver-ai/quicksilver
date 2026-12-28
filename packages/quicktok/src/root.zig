@@ -91,6 +91,7 @@ pub const cleanNonToolTextAlloc = tools.cleanNonToolTextAlloc;
 pub const freeParsedToolCalls = tools.freeParsedToolCalls;
 pub const parseToolCallsFromContentAlloc = tools.parseToolCallsFromContentAlloc;
 pub const visibleToolPreamble = tools.visibleToolPreamble;
+pub const unsentContent = tools.unsentContent;
 pub const streamShouldBufferForTools = tools.streamShouldBufferForTools;
 pub const toolCallFinishReason = tools.toolCallFinishReason;
 pub const shouldParseToolCalls = tools.shouldParseToolCalls;

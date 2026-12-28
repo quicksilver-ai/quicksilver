@@ -11,37 +11,11 @@ Quicksilver is a multi-backend GPU compute runtime for large language model (LLM
 
 Start with the [roadmap](docs/EPIC.md). [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) describes the code on main: the runtime layers, the [backend status](docs/ARCHITECTURE.md#backend-status), the C ABI, the packages and the build commands. [docs/ENVIRONMENT.md](docs/ENVIRONMENT.md) lists the environment variables. [docs/DESIGN.md](docs/DESIGN.md) records the original design of 2026-12-14 and its reasons; it does not describe main today. The [Qwen4 port](docs/QWEN4-PORT.md) covers the Qwen4 plugin and its Metal-only fallback policy.
 
-## Core Runtime and MLX-Compatible ABI
-
-The `quicksilver` module (`src/root.zig`) and the `libquicksilver` library hold the runtime. [ARCHITECTURE.md](docs/ARCHITECTURE.md#1-runtime-layers-and-abstractions) describes its layers. The general operations are in `packages/groups/ops/src/ops.zig`, and the fused LLM operations are in `packages/groups/llm/src/llm.zig`; the `pub fn` declarations in each file give the current set. The module [`quickmlx`](packages/quickmlx/README.md) and the `mlx_*` C exports give partial MLX compatibility ([MLX-compatible ABI](docs/ARCHITECTURE.md#2-mlx-compatible-abi)).
-
-## MemPool Warmbuffer
-
-Quicksilver's `MemPool` includes a generic, budgeted **Warmbuffer** pre-allocator. It pre-allocates size-class slabs and touches every host VM page of each slab. The stride is `Device.pageSize()`, 16 KiB on Apple Silicon, and `WARM_PAGE_STRIDE` is the fallback when the page size is unavailable. It then commits Metal `MTLResidencySet` entries in a single batch. This moves the `newBufferWithLength` calls, residency ioctls and macOS VM zero-fill page faults out of the first request. It works for any model or caller, without per-plugin `mlx_zeros` workarounds.
-
-- **Environment Variable**:
-  - `QUICKSILVER_WARM_POOL_MB` sets the startup budget. [docs/ENVIRONMENT.md](docs/ENVIRONMENT.md) gives its grammar and default.
-- **Zig API**:
-  - `qs.MemPool.warmBufferPool(budget_bytes)` / `qs.MemPool.warmSpecs(specs, budget_bytes)` using `qs.MemPool.WarmSpec` (`{ .bytes, .count }`).
-  - `quickmlx.mlx.prewarmPool(budget_bytes)` / `quickmlx.mlx.prewarmPoolSpecs(specs, budget_bytes)`.
-- **C ABI** (`include/quicksilver_ext.h`):
-  - `size_t qs_mlx_prewarm_pool(size_t budget_bytes);` initializes the runtime if needed and returns the total bytes warmed (`0` on error or when `budget_bytes == 0`).
-- **Tuning Guidance**:
-  - Keep the default budget for a low idle memory footprint and fast cold-start decode.
-  - Set `QUICKSILVER_WARM_POOL_MB=128`–`512` (or call `qs_mlx_prewarm_pool` / `prewarmPoolSpecs`) for long-context prefill servers to pre-warm `32 MiB` / `64 MiB` slabs.
-  - Set `QUICKSILVER_WARM_POOL_MB=0` for short-lived CLI tools or memory-constrained tests where startup allocation should be skipped.
-
-## Modular GPU Backend Extensions (`packages/backends/`)
-
-Quickpack 0.6.0 accepts the `backend:<name>` shorthands that the [backend status](docs/ARCHITECTURE.md#backend-status) table marks Yes. `qpk install` runs declared builds by default after prompting once per version on an interactive TTY (and saves a user-global permit; `--no-build` skips builds), caching verified sources and built outputs in the per-user read-only store (`~/.quickpack/store/`, materialized via copy-on-write clone; `--local` opts out, `--rebuild` forces a fresh build, and `qpk store gc|path` manages the cache). Pass `-g`/`--global` on project commands (`add`, `install`, `list`, `verify`, `path`, `remove`) to operate on the user-global project at `~/.quickpack/global/`. In headless CI, pre-approve each package with `qpk approve` and run `qpk install --allow-builds`, as in the [Quickstart](#quickstart-qpk-quickdevice-and-qsrv). [QUICKPACK-SUPPORT.md](docs/QUICKPACK-SUPPORT.md#upgrade-and-recover) gives the approval rules. The [QuickMetal](packages/backends/quickmetal/README.md) and [QuickCUDA](packages/backends/quickcuda/README.md) READMEs explain how to build and test those plugins.
-
-## Companion Packages (`packages/`)
-
-[ARCHITECTURE.md](docs/ARCHITECTURE.md#4-the-quick-package-ecosystem) describes the packages on the serving path: `quickpack` (`qpk`), `quickdevice`, `quickserve` (`qsrv`) and `quickengine`.
-
 ## Quickstart (`qpk`, `quickdevice`, and `qsrv`)
 
-`qpk install qsrv` and `qpk install quickdevice` fail today ([#1784](https://github.com/quicksilver-ai/quicksilver/issues/1784)). Build the three commands from this repository with Zig 0.17.1. Run these commands in the repository root. The second one downloads the tokenizer code from GitHub.
+To install the released `qpk` and `quickdevice`, see [Install](packages/quickpack/README.md#install) in the quickpack README. `qpk install qsrv` works from qpk 0.7.0 on. It fails with qpk 0.6.0 ([#1784](https://github.com/quicksilver-ai/quicksilver/issues/1784)).
+
+This quickstart needs a `qpk` built from this checkout, because `backend:metal` uses the commit that `qpk` was built from. So build the three commands from this repository with Zig 0.17.1. Run these commands in the repository root. The second one downloads the tokenizer code from GitHub.
 
 ```sh
 zig build qpk quickdevice -Doptimize=ReleaseSafe -Dprecompile-metal=false
@@ -67,7 +41,35 @@ qpk run info
 qsrv recipe show                           # Show each serving setting and where it comes from
 ```
 
-TurboNAX at this commit installs no engine library, so `qsrv` has no model to serve in this project. To serve a model, add an engine package and a weight pack, as the [quickserve README](packages/quickserve/README.md) shows.
+TurboNAX at this commit installs no engine library, so `qsrv` has no model to serve in this project. To serve a model, add an engine package and a weight pack, as the [quickserve README](packages/quickserve/README.md) shows. The Qwen4 engine is in the repository [quicksilver-ai/qwen4](https://github.com/quicksilver-ai/qwen4). To run oMLX on Quicksilver's `mlx` package, see the fork [quicksilver-ai/omlx](https://github.com/quicksilver-ai/omlx).
+
+## Companion Packages (`packages/`)
+
+[packages/README.md](packages/README.md) lists every package. [ARCHITECTURE.md](docs/ARCHITECTURE.md#4-the-quick-package-ecosystem) describes the packages on the serving path: `quickpack` (`qpk`), `quickdevice`, `quickserve` (`qsrv`) and `quickengine`.
+
+## Core Runtime and MLX-Compatible ABI
+
+The `quicksilver` module (`src/root.zig`) and the `libquicksilver` library hold the runtime. [ARCHITECTURE.md](docs/ARCHITECTURE.md#1-runtime-layers-and-abstractions) describes its layers. The general operations are in `packages/groups/ops/src/ops.zig`, and the fused LLM operations are in `packages/groups/llm/src/llm.zig`; the `pub fn` declarations in each file give the current set. The module [`quickmlx`](packages/quickmlx/README.md) and the `mlx_*` C exports give partial MLX compatibility ([MLX-compatible ABI](docs/ARCHITECTURE.md#2-mlx-compatible-abi)).
+
+## MemPool Warmbuffer
+
+Quicksilver's `MemPool` includes a generic, budgeted **Warmbuffer** pre-allocator. It pre-allocates size-class slabs and touches every host VM page of each slab. The stride is `Device.pageSize()`, 16 KiB on Apple Silicon, and `WARM_PAGE_STRIDE` is the fallback when the page size is unavailable. It then commits Metal `MTLResidencySet` entries in a single batch. This moves the `newBufferWithLength` calls, residency ioctls and macOS VM zero-fill page faults out of the first request. It works for any model or caller, without per-plugin `mlx_zeros` workarounds.
+
+- **Environment Variable**:
+  - `QUICKSILVER_WARM_POOL_MB` sets the startup budget. [docs/ENVIRONMENT.md](docs/ENVIRONMENT.md) gives its grammar and default.
+- **Zig API**:
+  - `qs.MemPool.warmBufferPool(budget_bytes)` / `qs.MemPool.warmSpecs(specs, budget_bytes)` using `qs.MemPool.WarmSpec` (`{ .bytes, .count }`).
+  - `quickmlx.mlx.prewarmPool(budget_bytes)` / `quickmlx.mlx.prewarmPoolSpecs(specs, budget_bytes)`.
+- **C ABI** (`include/quicksilver_ext.h`):
+  - `size_t qs_mlx_prewarm_pool(size_t budget_bytes);` initializes the runtime if needed and returns the total bytes warmed (`0` on error or when `budget_bytes == 0`).
+- **Tuning Guidance**:
+  - Keep the default budget for a low idle memory footprint and fast cold-start decode.
+  - Set `QUICKSILVER_WARM_POOL_MB=128`–`512` (or call `qs_mlx_prewarm_pool` / `prewarmPoolSpecs`) for long-context prefill servers to pre-warm `32 MiB` / `64 MiB` slabs.
+  - Set `QUICKSILVER_WARM_POOL_MB=0` for short-lived CLI tools or memory-constrained tests where startup allocation should be skipped.
+
+## Modular GPU Backend Extensions (`packages/backends/`)
+
+Quickpack 0.6.0 accepts the `backend:<name>` shorthands that the [backend status](docs/ARCHITECTURE.md#backend-status) table marks Yes. `qpk install` runs declared builds by default after prompting once per version on an interactive TTY (and saves a user-global permit; `--no-build` skips builds), caching verified sources and built outputs in the per-user read-only store (`~/.quickpack/store/`, materialized via copy-on-write clone; `--local` opts out, `--rebuild` forces a fresh build, and `qpk store gc|path` manages the cache). Pass `-g`/`--global` on project commands (`add`, `install`, `list`, `verify`, `path`, `remove`) to operate on the user-global project at `~/.quickpack/global/`. In headless CI, pre-approve each package with `qpk approve` and run `qpk install --allow-builds`, as in the [Quickstart](#quickstart-qpk-quickdevice-and-qsrv). [QUICKPACK-SUPPORT.md](docs/QUICKPACK-SUPPORT.md#upgrade-and-recover) gives the approval rules. The [QuickMetal](packages/backends/quickmetal/README.md) and [QuickCUDA](packages/backends/quickcuda/README.md) READMEs explain how to build and test those plugins.
 
 ## Build and Test
 

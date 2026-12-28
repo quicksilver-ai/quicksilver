@@ -42,6 +42,22 @@ pub const ParsedToolResult = struct {
     }
 };
 
+/// The part of `content` that a stream still has to send after it sent `sent`. `content` is the visible text of the
+/// whole reply. It can end before `sent` does: at a call, or at trailing whitespace. If it does not continue `sent`
+/// (the parser took a later message), all of it is still to send.
+pub fn unsentContent(content: []const u8, sent: []const u8) []const u8 {
+    if (sent.len == 0) return content;
+    const ws = " \t\r\n";
+    const all = std.mem.trimStart(u8, content, ws);
+    const out = std.mem.trimStart(u8, sent, ws);
+    if (std.mem.startsWith(u8, out, all)) return "";
+    // The parser can replace the whitespace between two parts.
+    for ([_][]const u8{ out, std.mem.trimEnd(u8, out, ws) }) |head| {
+        if (std.mem.startsWith(u8, all, head)) return all[head.len..];
+    }
+    return content;
+}
+
 const muse_mod = mlx_serve_text.muse;
 const inkling_mod = mlx_serve_text.inkling;
 
@@ -564,6 +580,20 @@ pub fn forcedToolOpenerAlloc(
 ) Allocator.Error!?[]u8 {
     if (detectToolDialect(template_src) == .none) return null;
     return mlx_serve_text.tools_choice.forcedToolOpener(allocator, template_src, forced);
+}
+
+test "unsentContent: only the text after the sent part" {
+    for ([_][3][]const u8{
+        .{ "{\"a\":1}", "", "{\"a\":1}" },
+        .{ "{\"a\":1}", "{\"a\"", ":1}" },
+        // The visible text ends before the sent text does.
+        .{ "Sure.", "Sure.\n", "" },
+        // The parser trimmed the start that was sent.
+        .{ "Hi <cut>", "\n\nHi ", "<cut>" },
+        .{ "Hi\n<cut>", "Hi ", "\n<cut>" },
+        // The visible text is a later message.
+        .{ "Hello.", "Hot ", "Hello." },
+    }) |c| try std.testing.expectEqualStrings(c[2], unsentContent(c[0], c[1]));
 }
 
 test "error-path: takeToolCallsAlloc" {
