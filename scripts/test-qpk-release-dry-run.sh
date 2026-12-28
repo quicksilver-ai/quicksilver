@@ -730,16 +730,7 @@ echo "PASS 5: all 23 negative/security checks passed (archive traversal/links/du
 # 6. Rehearse qsrv (`packages/quickserve`) with its monorepo closure archive to verify
 #    `publish: true` clears and isolated `qpk publish --check` surfaces the expected
 #    `mlx_serve_text` out-of-band adapter blocker (update once that blocker is resolved).
-# The packages come from the build files: every "../<package>" that quickserve or one of its packages names.
-qsrv_pkgs=(packages/quickserve)
-for ((i = 0; i < ${#qsrv_pkgs[@]}; i++)); do # the list grows during the loop
-  while IFS= read -r dep; do
-    [[ " ${qsrv_pkgs[*]} " == *" packages/$dep "* ]] || qsrv_pkgs+=("packages/$dep")
-  done < <(grep -hoE '"\.\./[a-z0-9_]+' "$root/${qsrv_pkgs[i]}/build.zig" "$root/${qsrv_pkgs[i]}/build.zig.zon" | cut -c5- | sort -u)
-done
-# Only committed files: an earlier build leaves folders such as .zig-cache in the working tree.
-git -C "$root" archive --format=tar.gz HEAD -- LICENSE recipes scripts/qpk-paths.tsv "${qsrv_pkgs[@]}" \
-  > "$work/qsrv-0.1.0-source.tar.gz"
+scripts/qpk-source-archive.sh --package=quickserve "$work/qsrv-0.1.0-source.tar.gz"
 qsrv_out=""
 qsrv_rc=0
 qsrv_out=$("$work/extract-bin/qpk" publish --check --package quickserve --source-archive "$work/qsrv-0.1.0-source.tar.gz" 2>&1) || qsrv_rc=$?
@@ -747,7 +738,7 @@ if [[ "$qsrv_rc" -eq 0 ]]; then
   echo "FAIL: expected qsrv isolated closure rehearsal to surface mlx_serve_text out-of-band adapter blocker (got rc=0)" >&2
   exit 1
 fi
-grep -Fq "mlx_serve_text" <<<"$qsrv_out" || {
+grep -Fq "packages/quicktok/build.zig contains path escaping source archive ('../../../mlx_serve_text')" <<<"$qsrv_out" || {
   echo "FAIL: unexpected qsrv rehearsal failure (rc=$qsrv_rc): $qsrv_out" >&2
   exit 1
 }

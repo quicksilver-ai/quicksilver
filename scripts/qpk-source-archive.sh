@@ -2,7 +2,7 @@
 # Copyright 2026 Quicksilver AI
 # SPDX-License-Identifier: Apache-2.0
 #
-# Single owner of the Quickpack (qpk) release source-archive path list.
+# Single owner of the source-archive path lists of the Quickpack (qpk) and quickserve (qsrv) releases.
 # Called by .github/workflows/release-qpk.yml and scripts/test-qpk-installer.sh
 # (--prefix, --print-packages, --check-workflow) so every release archive,
 # workflow trigger filter, and isolation check uses the exact same package closure.
@@ -14,6 +14,7 @@ paths_tsv="$repo_root/scripts/qpk-paths.tsv"
 [[ -f "$paths_tsv" ]] || { echo "qpk-source-archive: missing $paths_tsv" >&2; exit 1; }
 
 paths=()
+qsrv_paths=()
 qpk_packages=()
 while IFS=$'\t' read -r sec rel extra; do
   [[ -z "$sec" || "$sec" == \#* ]] && continue
@@ -24,15 +25,17 @@ while IFS=$'\t' read -r sec rel extra; do
   case "$sec" in
     qpk_archive) paths+=("$rel") ;;
     qpk_packages) qpk_packages+=("$rel") ;;
+    qsrv_files) qsrv_paths+=("$rel") ;;
     *) ;; # isKnownQpkPathsSection in packages/quickpack/src/manifest.zig owns the list of sections
   esac
 done < "$paths_tsv"
 
 [[ "${#paths[@]}" -gt 0 ]] || { echo "qpk-source-archive: no qpk_archive entries in $paths_tsv" >&2; exit 1; }
+[[ "${#qsrv_paths[@]}" -gt 0 ]] || { echo "qpk-source-archive: no qsrv_files entries in $paths_tsv" >&2; exit 1; }
 [[ "${#qpk_packages[@]}" -gt 0 ]] || { echo "qpk-source-archive: no qpk_packages entries in $paths_tsv" >&2; exit 1; }
 
 usage() {
-  echo "usage: scripts/qpk-source-archive.sh [--prefix=<dir/>] <out.tar.gz> | --print-packages | --check-workflow [workflow.yml]" >&2
+  echo "usage: scripts/qpk-source-archive.sh [--package=quickpack|quickserve] [--prefix=<dir/>] <out.tar.gz> | --print-packages | --check-workflow [workflow.yml]" >&2
   exit 2
 }
 
@@ -111,6 +114,16 @@ for item in paths:
     missing=1
   fi
   exit "$missing"
+fi
+
+if [[ "$1" == --package=* ]]; then
+  case "${1#--package=}" in
+    quickpack) ;;
+    quickserve) paths=("${qsrv_paths[@]}") ;;
+    *) usage ;;
+  esac
+  shift
+  [[ $# -ge 1 ]] || usage
 fi
 
 prefix_val=""
