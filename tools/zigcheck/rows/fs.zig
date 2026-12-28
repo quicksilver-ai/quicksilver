@@ -137,6 +137,8 @@ pub const ALLOWED_STD_PATHS = [_]root.StdPathEntry{
     .{ .path = "process.spawn", .kind = .member },
     .{ .path = "process.replace", .kind = .member },
     .{ .path = "process.Child", .kind = .constant },
+    .{ .path = "process.SpawnOptions", .kind = .constant },
+    .{ .path = "process.SpawnError", .kind = .constant },
     .{ .path = "process.Init", .kind = .type },
 
     // std.c (D2 fd-only & non-FS libc carve-outs; path operations stay denied).
@@ -190,6 +192,7 @@ pub const ALLOWED_STD_PATHS = [_]root.StdPathEntry{
     .{ .path = "posix.POLL", .kind = .constant },
     .{ .path = "posix.SHUT", .kind = .constant },
     .{ .path = "posix.SIG", .kind = .constant },
+    .{ .path = "posix.SA", .kind = .constant },
     .{ .path = "posix.PATH_MAX", .kind = .constant },
     .{ .path = "posix.STDERR_FILENO", .kind = .constant },
     .{ .path = "posix.STDOUT_FILENO", .kind = .constant },
@@ -2266,6 +2269,36 @@ pub const rows = [_]Row{
                 .remover = "none: test-only helper",
             },
             .{
+                .site = .{ .path = "packages/quickpack/src/program.zig", .decl = "onSignal" },
+                .name = "std.c._errno",
+                .count = 2,
+                .reason = "a signal handler keeps the errno of the code that it interrupts",
+                .remover = "none: signal handler",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/program.zig", .decl = "openTerminal" },
+                .name = "std.c.open",
+                .count = 1,
+                .reason = "opens /dev/tty to ask who is in front of the terminal; fsopen refuses devices",
+                .remover = "none: terminal, not a file",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/program.zig", .decl = "pipeIsClosed" },
+                .name = "std.Io.File",
+                .count = 1,
+                .allow_type = true,
+                .reason = "reads the rest of a pipe of a child process",
+                .remover = "none: subprocess pipe handle",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/program.zig", .decl = "Program.deinit" },
+                .name = "std.Io.File",
+                .count = 1,
+                .allow_type = true,
+                .reason = "closes the pipes of a child process",
+                .remover = "none: subprocess pipe handle",
+            },
+            .{
                 .site = .{ .path = "packages/quickpack/src/tools.zig", .decl = "BatchPipe.stdoutFile" },
                 .name = "std.Io.File",
                 .count = 1,
@@ -2778,6 +2811,27 @@ pub const rows = [_]Row{
             .{ .site = .{ .path = "packages/quickserve/src/bench_cool.zig", .decl = "IOHIDServiceClientCopyEvent" }, .name = "IOHIDServiceClientCopyEvent", .count = 1, .reason = BENCH_COOL_REASON, .remover = BENCH_COOL_REMOVER },
             .{ .site = .{ .path = "packages/quickserve/src/bench_cool.zig", .decl = "IOHIDEventGetFloatValue" }, .name = "IOHIDEventGetFloatValue", .count = 1, .reason = BENCH_COOL_REASON, .remover = BENCH_COOL_REMOVER },
             .{
+                .site = .{ .path = "packages/quickpack/src/program.zig", .decl = "c.getpgrp" },
+                .name = "getpgrp",
+                .count = 1,
+                .reason = "asks whether our process group is in front of the terminal (#2028)",
+                .remover = "none: the one owner of process groups and the terminal (TL-2)",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/program.zig", .decl = "c.tcgetpgrp" },
+                .name = "tcgetpgrp",
+                .count = 1,
+                .reason = "asks whether our process group is in front of the terminal (#2028)",
+                .remover = "none: the one owner of process groups and the terminal (TL-2)",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/program.zig", .decl = "c.tcsetpgrp" },
+                .name = "tcsetpgrp",
+                .count = 1,
+                .reason = "gives the terminal to a script after `fg`, and takes it back (#2028)",
+                .remover = "none: the one owner of process groups and the terminal (TL-2)",
+            },
+            .{
                 .site = .{ .path = "packages/quickmlx/src/compile_groups_test.zig", .decl = "mlx_oracle_primitive" },
                 .name = "mlx_oracle_primitive",
                 .count = 1,
@@ -3144,12 +3198,13 @@ test "FS-1, FS-2, FS-D: live table invariants and FS-1 red/green fixtures" {
     // +4 Darwin pthread QoS override externs in PipelineCache for single-flight bg->fg promotion;
     // mlx_oracle_{primitive,plan} are the entry points of the mx.compile grouping test, #1351;
     // +1 qs_gpu_test_before_each, the hook of the GPU test runner;
-    // +5 usleep and pthread externs: the residency tests are three files and a shared fake backend, #1644).
+    // +5 usleep and pthread externs: the residency tests are three files and a shared fake backend, #1644;
+    // +3 process group and terminal calls of program.zig, #2028).
     try std.testing.expectEqual(@as(usize, 1), fsn5_live.scope.len);
     try std.testing.expectEqualStrings("", fsn5_live.scope[0]);
     try std.testing.expect(!fsn5_live.include_tests);
     try std.testing.expectEqual(@as(usize, 6), fsn5_live.rule.extern_gate.owner_rows.len);
-    try std.testing.expectEqual(@as(usize, 46), fsn5_live.allow.len);
+    try std.testing.expectEqual(@as(usize, 49), fsn5_live.allow.len);
     var fsn5_follow_up_count: usize = 0;
     for (fsn5_live.allow) |al| {
         try std.testing.expect(al.name != null and al.name.?.len > 0);

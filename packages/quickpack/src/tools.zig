@@ -9,6 +9,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const fsopen = @import("fsopen");
 const declaration = @import("declaration.zig");
+const program = @import("program.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -20,7 +21,7 @@ pub const Error = error{
     TimedOut,
     /// Git got no data, or got it too slowly, also in a second try if there was one.
     Stalled,
-    /// Git, or its ssh, wanted to ask something on the terminal.
+    /// A program wanted to ask something on a terminal that it may not use.
     WantsTerminal,
     ArchiveTooLarge,
     InsecureUrl,
@@ -127,10 +128,8 @@ pub const PurposeSpec = struct {
     /// When true, normal non-zero exits (and for `.runner_script`, signals) return `RunResult`
     /// with `.status` instead of printing a generic error banner and returning `Error.Exited`.
     return_nonzero_status: bool = false,
-    /// When true, spawn the child as leader of its own process group (`pgid = 0`) and kill
-    /// the whole process group after the child exits so background grandchildren in the
-    /// group cannot outlive the command and write into the staged tree during or after scan.
-    isolate_process_group: bool = false,
+    /// Says what the program may do with the terminal and what happens to it at a stop (`program.zig`).
+    kind: program.Kind,
     stdout_mode: StdoutMode = .discard,
     deadline_ms: ?u64 = null,
     /// For git rows that change a repository: end git when it shows no sign of life for this long,
@@ -177,6 +176,7 @@ const MAX_PARENT_GIT_CONFIG: usize = 256;
 pub const SPEC_TABLE = std.EnumArray(Purpose, PurposeSpec).init(.{
     .hf_api = .{
         .tool = "curl",
+        .kind = .work,
         .env_policy = .curl,
         .uses_hf_secret = true,
         .stdout_mode = .{ .bytes = DEFAULT_STDOUT_CAP },
@@ -184,6 +184,7 @@ pub const SPEC_TABLE = std.EnumArray(Purpose, PurposeSpec).init(.{
     },
     .hf_download = .{
         .tool = "curl",
+        .kind = .work,
         .env_policy = .curl,
         .uses_hf_secret = true,
         .stdout_mode = .discard,
@@ -191,6 +192,7 @@ pub const SPEC_TABLE = std.EnumArray(Purpose, PurposeSpec).init(.{
     },
     .url_download = .{
         .tool = "curl",
+        .kind = .work,
         .env_policy = .curl,
         .uses_hf_secret = false,
         .stdout_mode = .discard,
@@ -198,6 +200,7 @@ pub const SPEC_TABLE = std.EnumArray(Purpose, PurposeSpec).init(.{
     },
     .github_api = .{
         .tool = "curl",
+        .kind = .work,
         .env_policy = .curl,
         .uses_hf_secret = false,
         .return_nonzero_status = true,
@@ -206,16 +209,16 @@ pub const SPEC_TABLE = std.EnumArray(Purpose, PurposeSpec).init(.{
     },
     .git_untrusted_fetch = .{
         .tool = "git",
+        .kind = .work,
         .env_policy = .git_fetch,
         .uses_hf_secret = false,
         .stdout_mode = .discard,
         .deadline_ms = null,
-        // Git's helper for HTTP does not end with git, and it keeps the connection open.
-        .isolate_process_group = true,
         .stall_ms = GIT_STALL_MS,
     },
     .git_untrusted_meta = .{
         .tool = "git",
+        .kind = .work,
         .env_policy = .git_fetch,
         .uses_hf_secret = false,
         .stdout_mode = .{ .bytes = DEFAULT_STDOUT_CAP },
@@ -223,6 +226,7 @@ pub const SPEC_TABLE = std.EnumArray(Purpose, PurposeSpec).init(.{
     },
     .git_publish = .{
         .tool = "git",
+        .kind = .work,
         .env_policy = .git_publish,
         .uses_hf_secret = false,
         .return_nonzero_status = true,
@@ -231,6 +235,7 @@ pub const SPEC_TABLE = std.EnumArray(Purpose, PurposeSpec).init(.{
     },
     .git_publish_remote = .{
         .tool = "git",
+        .kind = .user,
         .env_policy = .git_publish_remote,
         .uses_hf_secret = false,
         .return_nonzero_status = true,
@@ -239,6 +244,7 @@ pub const SPEC_TABLE = std.EnumArray(Purpose, PurposeSpec).init(.{
     },
     .gh_release = .{
         .tool = "gh",
+        .kind = .user,
         .env_policy = .gh_release,
         .uses_hf_secret = false,
         .return_nonzero_status = true,
@@ -247,6 +253,7 @@ pub const SPEC_TABLE = std.EnumArray(Purpose, PurposeSpec).init(.{
     },
     .tar_create = .{
         .tool = "tar",
+        .kind = .work,
         .env_policy = .tar_create,
         .uses_hf_secret = false,
         .return_nonzero_status = true,
@@ -255,6 +262,7 @@ pub const SPEC_TABLE = std.EnumArray(Purpose, PurposeSpec).init(.{
     },
     .openssl_sign = .{
         .tool = "openssl",
+        .kind = .user,
         .env_policy = .minimal,
         .uses_hf_secret = false,
         .return_nonzero_status = true,
@@ -263,6 +271,7 @@ pub const SPEC_TABLE = std.EnumArray(Purpose, PurposeSpec).init(.{
     },
     .ssh_keygen_sign = .{
         .tool = "ssh-keygen",
+        .kind = .user,
         .env_policy = .ssh_sign,
         .uses_hf_secret = false,
         .return_nonzero_status = true,
@@ -271,6 +280,7 @@ pub const SPEC_TABLE = std.EnumArray(Purpose, PurposeSpec).init(.{
     },
     .ssh_keygen_verify = .{
         .tool = "ssh-keygen",
+        .kind = .work,
         .env_policy = .ssh_verify,
         .uses_hf_secret = false,
         .return_nonzero_status = true,
@@ -280,6 +290,7 @@ pub const SPEC_TABLE = std.EnumArray(Purpose, PurposeSpec).init(.{
     // Streaming `git cat-file --batch` row for ODB commit extraction (`openBatch` only).
     .git_publish_batch = .{
         .tool = "git",
+        .kind = .work,
         .env_policy = .git_publish,
         .uses_hf_secret = false,
         .stdout_mode = .discard,
@@ -287,6 +298,7 @@ pub const SPEC_TABLE = std.EnumArray(Purpose, PurposeSpec).init(.{
     },
     .tar_list = .{
         .tool = "tar",
+        .kind = .work,
         .env_policy = .minimal,
         .uses_hf_secret = false,
         .stdout_mode = .stream_entries,
@@ -294,6 +306,7 @@ pub const SPEC_TABLE = std.EnumArray(Purpose, PurposeSpec).init(.{
     },
     .zip_list = .{
         .tool = "unzip",
+        .kind = .work,
         .env_policy = .minimal,
         .uses_hf_secret = false,
         .stdout_mode = .stream_entries,
@@ -301,6 +314,7 @@ pub const SPEC_TABLE = std.EnumArray(Purpose, PurposeSpec).init(.{
     },
     .tar_extract = .{
         .tool = "tar",
+        .kind = .work,
         .env_policy = .minimal,
         .uses_hf_secret = false,
         .stdout_mode = .discard,
@@ -308,6 +322,7 @@ pub const SPEC_TABLE = std.EnumArray(Purpose, PurposeSpec).init(.{
     },
     .zip_extract = .{
         .tool = "unzip",
+        .kind = .work,
         .env_policy = .minimal,
         .uses_hf_secret = false,
         .stdout_mode = .discard,
@@ -315,6 +330,7 @@ pub const SPEC_TABLE = std.EnumArray(Purpose, PurposeSpec).init(.{
     },
     .copy_fs = .{
         .tool = "cp",
+        .kind = .work,
         .env_policy = .minimal,
         .uses_hf_secret = false,
         .stdout_mode = .discard,
@@ -322,24 +338,25 @@ pub const SPEC_TABLE = std.EnumArray(Purpose, PurposeSpec).init(.{
     },
     .build_dep = .{
         .tool = "/bin/sh",
+        .kind = .work,
         .env_policy = .build,
         .uses_hf_secret = false,
         .inherit_stdio = true,
-        .isolate_process_group = true,
         .stdout_mode = .discard,
         .deadline_ms = null,
     },
     .build_dep_argv = .{
         .tool = "",
+        .kind = .work,
         .env_policy = .build,
         .uses_hf_secret = false,
         .inherit_stdio = true,
-        .isolate_process_group = true,
         .stdout_mode = .discard,
         .deadline_ms = null,
     },
     .zig_build_runtime = .{
         .tool = "zig",
+        .kind = .work,
         .env_policy = .build,
         .uses_hf_secret = false,
         .inherit_stdio = true,
@@ -348,6 +365,7 @@ pub const SPEC_TABLE = std.EnumArray(Purpose, PurposeSpec).init(.{
     },
     .zig_version = .{
         .tool = "zig",
+        .kind = .work,
         .env_policy = .minimal,
         .uses_hf_secret = false,
         .stdout_mode = .{ .bytes = 256 },
@@ -357,6 +375,7 @@ pub const SPEC_TABLE = std.EnumArray(Purpose, PurposeSpec).init(.{
     // pass the user's environment plus qpk's exports. `runner.zig` is the sole caller.
     .runner_script = .{
         .tool = "/bin/sh",
+        .kind = .user,
         .env_policy = .script,
         .uses_hf_secret = false,
         .inherit_stdin = true,
@@ -367,6 +386,7 @@ pub const SPEC_TABLE = std.EnumArray(Purpose, PurposeSpec).init(.{
     },
     .runner_argv = .{
         .tool = "",
+        .kind = .user,
         .env_policy = .script,
         .uses_hf_secret = false,
         .inherit_stdin = true,
@@ -990,14 +1010,6 @@ pub fn isToolAvailable(allocator: Allocator, purpose: Purpose, env_lookup: EnvLo
     return false;
 }
 
-fn setNonBlocking(fd: std.posix.fd_t) void {
-    const flags = std.c.fcntl(fd, std.posix.F.GETFL, @as(c_int, 0));
-    if (flags < 0) return;
-    const OInt = @typeInfo(std.posix.O).@"struct".backing_integer.?;
-    const o_nonblock: c_int = @intCast(@as(OInt, @bitCast(std.posix.O{ .NONBLOCK = true })));
-    _ = std.c.fcntl(fd, std.posix.F.SETFL, flags | o_nonblock);
-}
-
 /// Fixed-size ring buffer retaining the LAST `STDERR_TAIL_CAP` (8 KiB) bytes of stderr
 /// so long warning streams cannot crowd out the final error message.
 const StderrTail = struct {
@@ -1075,220 +1087,6 @@ fn printFailureStderr(tool: []const u8, stderr_tail: *const StderrTail, status: 
     stderr_tail.printTail();
 }
 
-var g_active_pgid: std.atomic.Value(i32) = .init(0);
-var g_caught_signal: std.atomic.Value(u8) = .init(0);
-
-fn caughtSignalCode(sig: std.posix.SIG) u8 {
-    return switch (sig) {
-        .INT => 1,
-        .TERM => 2,
-        .HUP => 3,
-        else => 0,
-    };
-}
-
-fn caughtSignalFromCode(code: u8) std.posix.SIG {
-    return switch (code) {
-        1 => .INT,
-        2 => .TERM,
-        3 => .HUP,
-        else => .TERM,
-    };
-}
-
-fn forwardChildSignalHandler(sig: std.posix.SIG) callconv(.c) void {
-    const code = caughtSignalCode(sig);
-    if (code != 0) {
-        _ = g_caught_signal.cmpxchgStrong(0, code, .release, .monotonic);
-    }
-    const pgid = g_active_pgid.load(.acquire);
-    if (pgid > 0) {
-        _ = std.posix.system.kill(-@as(std.posix.pid_t, @intCast(pgid)), sig);
-    }
-}
-
-const ForwardedSignals = [_]std.posix.SIG{ .INT, .TERM, .HUP };
-
-const ChildSignalGuard = struct {
-    active: bool = false,
-    installed: [ForwardedSignals.len]bool = .{ false, false, false },
-    prev: [ForwardedSignals.len]std.posix.Sigaction = undefined,
-
-    fn install(enable: bool) ChildSignalGuard {
-        var guard: ChildSignalGuard = .{};
-        if (!enable) return guard;
-        g_active_pgid.store(0, .release);
-        g_caught_signal.store(0, .release);
-        const sa: std.posix.Sigaction = .{
-            .handler = .{ .handler = forwardChildSignalHandler },
-            .mask = std.posix.sigemptyset(),
-            .flags = 0, // no SA_RESTART so poll(2) / waitpid(2) wake immediately on signal
-        };
-        for (ForwardedSignals, 0..) |sig, i| {
-            var old: std.posix.Sigaction = undefined;
-            std.posix.sigaction(sig, &sa, &old);
-            if (old.handler.handler == std.posix.SIG.IGN) {
-                // Respect caller-ignored signals (e.g., nohup SIGHUP).
-                std.posix.sigaction(sig, &old, null);
-                continue;
-            }
-            guard.prev[i] = old;
-            guard.installed[i] = true;
-        }
-        guard.active = true;
-        return guard;
-    }
-
-    fn setPgid(self: *const ChildSignalGuard, pgid: std.posix.pid_t) void {
-        if (!self.active) return;
-        g_active_pgid.store(@intCast(pgid), .release);
-    }
-
-    fn restore(self: *ChildSignalGuard) void {
-        if (!self.active) return;
-        g_active_pgid.store(0, .release);
-        for (ForwardedSignals, 0..) |sig, i| {
-            if (self.installed[i]) {
-                std.posix.sigaction(sig, &self.prev[i], null);
-                self.installed[i] = false;
-            }
-        }
-        self.active = false;
-    }
-};
-
-fn terminateChildGroupAndExit(
-    child: *std.process.Child,
-    io: std.Io,
-    pgid: ?std.posix.pid_t,
-    sig_code: u8,
-) noreturn {
-    const sig = caughtSignalFromCode(sig_code);
-    if (pgid) |p| {
-        // Forward the caught signal to the child's process group, wait briefly for a clean
-        // exit, then force-kill and reap the leader and drain any surviving descendants.
-        _ = std.posix.system.kill(-p, sig);
-        var waited: usize = 0;
-        while (waited < 400) : (waited += 1) {
-            if (child.id) |pid| {
-                var raw_status: c_int = 0;
-                const w = std.c.waitpid(pid, &raw_status, std.posix.W.NOHANG);
-                if (w == pid or (w < 0 and std.posix.errno(w) != .INTR)) {
-                    child.id = null;
-                }
-            }
-            if (child.id == null) break;
-            const req: std.c.timespec = .{ .sec = 0, .nsec = 5 * std.time.ns_per_ms };
-            _ = std.c.nanosleep(&req, null);
-        }
-        killHardAndReap(child, io, true);
-        killProcessGroupAndDrain(p);
-    } else {
-        killHardAndReap(child, io, false);
-    }
-    exitBySignal(sig);
-}
-
-/// Ends qpk with the signal that it caught.
-fn exitBySignal(sig: std.posix.SIG) noreturn {
-    g_active_pgid.store(0, .release);
-    const dfl: std.posix.Sigaction = .{
-        .handler = .{ .handler = std.posix.SIG.DFL },
-        .mask = std.posix.sigemptyset(),
-        .flags = 0,
-    };
-    std.posix.sigaction(sig, &dfl, null);
-    _ = std.c.pthread_kill(std.c.pthread_self(), sig);
-    std.process.exit(@intCast(128 + @backingInt(sig)));
-}
-
-fn killProcessGroupAndDrain(pgid: std.posix.pid_t) void {
-    // Kill every surviving descendant in the child's process group and poll briefly
-    // until ESRCH so no background child in the build's process group can write to
-    // the staged directory while `admitTree` / `scanPackage` / tree-hash run.
-    var attempt: usize = 0;
-    while (attempt < 50) : (attempt += 1) {
-        const rc = std.posix.system.kill(-pgid, .KILL);
-        if (std.posix.errno(rc) == .SRCH) return;
-        const req: std.c.timespec = .{ .sec = 0, .nsec = 5 * std.time.ns_per_ms };
-        _ = std.c.nanosleep(&req, null);
-    }
-}
-
-fn killHardAndReap(child: *std.process.Child, io: std.Io, own_pgid: bool) void {
-    if (child.stdin) |f| {
-        f.close(io);
-        child.stdin = null;
-    }
-    if (child.stdout) |f| {
-        f.close(io);
-        child.stdout = null;
-    }
-    if (child.stderr) |f| {
-        f.close(io);
-        child.stderr = null;
-    }
-    if (child.id) |pid| {
-        if (own_pgid) {
-            // Child was spawned with pgid=0 (leader of its own process group); kill the whole group
-            // so background grandchildren cannot survive a timeout or early abort.
-            _ = std.posix.system.kill(-pid, .KILL);
-        }
-        _ = std.posix.system.kill(pid, .KILL);
-        var raw_status: c_int = 0;
-        while (true) {
-            const w = std.c.waitpid(pid, &raw_status, 0);
-            if (w >= 0) break;
-            if (std.posix.errno(w) != .INTR) break;
-        }
-        child.id = null;
-    }
-}
-
-/// Whether no process of the group is left. `CONT` does nothing to a process that runs.
-fn groupIsGone(pgid: std.posix.pid_t) bool {
-    return std.posix.errno(std.posix.system.kill(-pgid, .CONT)) == .SRCH;
-}
-
-/// Reads the rest of a pipe of the child. Returns whether every process that held its other end has
-/// closed it. In a container whose first process does not collect ended ones, they stay in the group
-/// for ever, but their pipes are closed.
-fn pipeIsClosed(fd: std.posix.fd_t) bool {
-    var buf: [4096]u8 = undefined;
-    while (true) {
-        const n = std.c.read(fd, &buf, buf.len);
-        if (n == 0) return true;
-        if (n < 0) return false;
-    }
-}
-
-/// Asks the group of the child to end, so that git removes its lock files, and ends it hard if it does
-/// not do so in time. Git alone is not enough: its helper lives on, and holds the connection and
-/// perhaps a lock file. Returns whether the whole group ended without force.
-fn endGroupAndReap(child: *std.process.Child, pgid: std.posix.pid_t, io: std.Io, grace_ms: u64) bool {
-    _ = std.posix.system.kill(-pgid, .TERM);
-    // A process that stands still gets the first signal only when it goes on.
-    _ = std.posix.system.kill(-pgid, .CONT);
-    var ended = false;
-    const end = std.Io.Timestamp.now(io, .awake).nanoseconds + @as(i96, grace_ms) * std.time.ns_per_ms;
-    while (!ended and std.Io.Timestamp.now(io, .awake).nanoseconds < end) {
-        if (child.id != null) {
-            var raw_status: c_int = 0;
-            const w = std.c.waitpid(pgid, &raw_status, std.posix.W.NOHANG);
-            if (w == pgid) child.id = null;
-            if (w < 0 and std.posix.errno(w) != .INTR) break;
-        }
-        const out_closed = if (child.stdout) |f| pipeIsClosed(f.handle) else true;
-        const err_closed = if (child.stderr) |f| pipeIsClosed(f.handle) else true;
-        ended = child.id == null and (groupIsGone(pgid) or (out_closed and err_closed));
-        const req: std.c.timespec = .{ .sec = 0, .nsec = 5 * std.time.ns_per_ms };
-        if (!ended) _ = std.c.nanosleep(&req, null);
-    }
-    killHardAndReap(child, io, true);
-    killProcessGroupAndDrain(pgid);
-    return ended;
-}
-
 const Stall = struct {
     limit_ms: u64,
     /// The checkout that git works on.
@@ -1338,92 +1136,14 @@ fn termToStatus(term: std.process.Child.Term) Status {
     };
 }
 
-fn rawToStatus(raw_status: c_int) Status {
-    const raw: u32 = @bitCast(raw_status);
-    if (std.posix.W.IFEXITED(raw)) return .{ .exited = std.posix.W.EXITSTATUS(raw) };
-    if (std.posix.W.IFSIGNALED(raw)) return .{ .signaled = @backingInt(std.posix.W.TERMSIG(raw)) };
-    if (std.posix.W.IFSTOPPED(raw)) return .{ .stopped = @backingInt(std.posix.W.STOPSIG(raw)) };
-    return .{ .unknown = raw };
+fn startError(err: program.Program.StartError) Error {
+    return switch (err) {
+        error.FileNotFound, error.AccessDenied, error.PermissionDenied, error.InvalidExe, error.IsDir, error.NotDir => Error.ToolNotFound,
+        error.OutOfMemory => Error.OutOfMemory,
+        else => Error.IoFailed,
+    };
 }
 
-fn waitWithDeadline(child: *std.process.Child, io: std.Io, deadline_ns: ?i96, own_pgid: bool) Error!Status {
-    if (deadline_ns == null and !own_pgid) {
-        const term = child.wait(io) catch return Error.IoFailed;
-        return termToStatus(term);
-    }
-    const pid = child.id orelse return Error.IoFailed;
-    if (deadline_ns == null) {
-        // Blocking waitpid without SA_RESTART so a forwarded SIGINT/SIGTERM/SIGHUP breaks out
-        // immediately via EINTR instead of being swallowed by std.process.Child.wait.
-        while (true) {
-            const caught = g_caught_signal.load(.acquire);
-            if (caught != 0) terminateChildGroupAndExit(child, io, pid, caught);
-            var raw_status: c_int = 0;
-            const wres = std.c.waitpid(pid, &raw_status, 0);
-            if (wres == pid) {
-                if (child.stdin) |f| {
-                    f.close(io);
-                    child.stdin = null;
-                }
-                if (child.stdout) |f| {
-                    f.close(io);
-                    child.stdout = null;
-                }
-                if (child.stderr) |f| {
-                    f.close(io);
-                    child.stderr = null;
-                }
-                child.id = null;
-                return rawToStatus(raw_status);
-            }
-            if (wres < 0) {
-                if (std.posix.errno(wres) == .INTR) continue;
-                return Error.IoFailed;
-            }
-        }
-    }
-    const dl = deadline_ns.?;
-    while (true) {
-        if (own_pgid) {
-            const caught = g_caught_signal.load(.acquire);
-            if (caught != 0) terminateChildGroupAndExit(child, io, pid, caught);
-        }
-        var raw_status: c_int = 0;
-        const wres = std.c.waitpid(pid, &raw_status, std.posix.W.NOHANG);
-        if (wres == pid) {
-            // Reaped child ourselves: clear handles so `defer killHardAndReap` is a no-op.
-            if (child.stdin) |f| {
-                f.close(io);
-                child.stdin = null;
-            }
-            if (child.stdout) |f| {
-                f.close(io);
-                child.stdout = null;
-            }
-            if (child.stderr) |f| {
-                f.close(io);
-                child.stderr = null;
-            }
-            child.id = null;
-            return rawToStatus(raw_status);
-        }
-        if (wres < 0) {
-            if (std.posix.errno(wres) == .INTR) continue;
-            return Error.IoFailed;
-        }
-        const now = std.Io.Timestamp.now(io, .awake).nanoseconds;
-        if (now >= dl) {
-            killHardAndReap(child, io, own_pgid);
-            return Error.TimedOut;
-        }
-        const rem_ns = dl - now;
-        const sleep_ms: i64 = @intCast(@max(@as(i96, 1), @min(@divTrunc(rem_ns, std.time.ns_per_ms) + 1, 20)));
-        const req: std.c.timespec = .{ .sec = 0, .nsec = @intCast(sleep_ms * std.time.ns_per_ms) };
-        _ = std.c.nanosleep(&req, null);
-    }
-}
-
-/// Private process spawner: sole call site of `std.process.spawn` in qpk (shared by `run` and `openBatch`).
 fn spawnAndRun(
     allocator: Allocator,
     io: std.Io,
@@ -1436,7 +1156,7 @@ fn spawnAndRun(
     inherit_stdio: bool,
     return_nonzero_status: bool,
     allow_signal_status: bool,
-    isolate_process_group: bool,
+    kind: program.Kind,
     inherit_lock_fd: ?fsopen.Fd,
     stdout_mode: StdoutMode,
     listing: ListingLimits,
@@ -1449,17 +1169,13 @@ fn spawnAndRun(
         .inherit => .inherit,
         .path => |p| .{ .path = p },
     };
-    const own_pgid = isolate_process_group or deadline_ms != null;
-    var sig_guard = ChildSignalGuard.install(own_pgid);
-    defer sig_guard.restore();
-
     var inherit_buf = [_]@TypeOf(fsopen.asInheritFile(0)){undefined};
     const inherit_files = if (inherit_lock_fd) |lfd| blk_if: {
         inherit_buf[0] = fsopen.asInheritFile(lfd);
         break :blk_if inherit_buf[0..1];
     } else inherit_buf[0..0];
 
-    var child = std.process.spawn(io, .{
+    var running = program.Program.start(io, kind, .{
         .argv = argv,
         .environ_map = child_env,
         .cwd = child_cwd,
@@ -1467,33 +1183,15 @@ fn spawnAndRun(
         .stdout = if (inherit_stdio) .inherit else .pipe,
         .stderr = if (inherit_stdio) .inherit else .pipe,
         .inherit_files = inherit_files,
-        .pgid = if (own_pgid) 0 else null,
-    }) catch |err| switch (err) {
-        error.FileNotFound, error.AccessDenied, error.PermissionDenied, error.InvalidExe, error.IsDir, error.NotDir => return Error.ToolNotFound,
-        error.OutOfMemory => return Error.OutOfMemory,
-        else => return Error.IoFailed,
-    };
-    const child_pgid = child.id;
-    // LIFO defer order: killHardAndReap reaps the leader first so killProcessGroupAndDrain
-    // immediately observes ESRCH instead of spinning on a zombie leader.
-    defer if (isolate_process_group) {
-        if (child_pgid) |pgid| killProcessGroupAndDrain(pgid);
-    };
-    defer killHardAndReap(&child, io, own_pgid);
+    }) catch |err| return startError(err);
+    defer running.deinit();
+    const child = &running.process;
 
-    if (child_pgid) |pgid| {
-        sig_guard.setPgid(pgid);
-        if (own_pgid) {
-            const caught = g_caught_signal.load(.acquire);
-            if (caught != 0) terminateChildGroupAndExit(&child, io, pgid, caught);
-        }
-    }
+    if (child.stdin) |f| program.setNonBlocking(f.handle);
+    if (child.stdout) |f| program.setNonBlocking(f.handle);
+    if (child.stderr) |f| program.setNonBlocking(f.handle);
 
-    if (child.stdin) |f| setNonBlocking(f.handle);
-    if (child.stdout) |f| setNonBlocking(f.handle);
-    if (child.stderr) |f| setNonBlocking(f.handle);
-
-    const start_ns = std.Io.Timestamp.now(io, .awake).nanoseconds;
+    const start_ns = running.now();
     var waiting_for_stdout_ready = builtin.is_test and defer_deadline_until_stdout and deadline_ms != null;
     // Bounded safety cap while awaiting the child's readiness byte so a wedged test child cannot hang.
     const ready_handshake_cap_ms: u64 = 10_000;
@@ -1503,9 +1201,7 @@ fn spawnAndRun(
         null;
 
     var last_sign_ns = start_ns;
-    var last_look_ns = start_ns;
     var pack_bytes: u64 = 0;
-    var ended_status: ?Status = null;
 
     var stdout_buf: std.ArrayListUnmanaged(u8) = .empty;
     errdefer stdout_buf.deinit(allocator);
@@ -1524,25 +1220,21 @@ fn spawnAndRun(
     var scratch: [16384]u8 = undefined;
 
     while (child.stdin != null or child.stdout != null or child.stderr != null) {
-        if (own_pgid) {
-            const caught = g_caught_signal.load(.acquire);
-            if (caught != 0) terminateChildGroupAndExit(&child, io, child_pgid, caught);
-        }
-        var poll_timeout: i32 = -1;
+        var poll_timeout: ?i96 = null;
         if (deadline_ns) |dl| {
-            const now = std.Io.Timestamp.now(io, .awake).nanoseconds;
+            const now = running.now();
             if (now >= dl) {
-                killHardAndReap(&child, io, own_pgid);
+                running.kill();
                 if (out_status) |st| st.* = .timed_out;
                 printFailureStderr(tool_label, &stderr_tail, .timed_out);
                 return Error.TimedOut;
             }
             const rem_ms = @divTrunc(dl - now, std.time.ns_per_ms);
-            poll_timeout = @intCast(@max(@as(i96, 1), @min(rem_ms, 500)));
+            poll_timeout = @max(1, @min(rem_ms, 500));
         }
-        if (stall) |s| poll_timeout = @intCast(@max(1, @min(s.limit_ms / 4, 500)));
+        if (stall) |s| poll_timeout = @max(1, @min(s.limit_ms / 4, 500));
 
-        var fds: [3]std.posix.pollfd = undefined;
+        var fds: [4]std.posix.pollfd = undefined;
         var nfds: usize = 0;
         var stdin_idx: ?usize = null;
         var stdout_idx: ?usize = null;
@@ -1564,39 +1256,18 @@ fn spawnAndRun(
             nfds += 1;
         }
 
-        const ready = std.posix.poll(fds[0..nfds], poll_timeout) catch continue;
+        const ready = running.poll(fds[0 .. nfds + 1], poll_timeout);
         if (stall) |s| {
-            const now = std.Io.Timestamp.now(io, .awake).nanoseconds;
+            const now = running.now();
             const before = pack_bytes;
             if (ready == 0) pack_bytes = try s.packBytes(allocator);
-            if (ready == 0) if (child.id) |pid| {
-                var raw_status: c_int = 0;
-                if (std.c.waitpid(pid, &raw_status, std.posix.W.NOHANG | std.posix.W.UNTRACED) == pid) {
-                    const seen = rawToStatus(raw_status);
-                    if (seen == .stopped) {
-                        // A group in the background that reads from the terminal is stopped as a whole.
-                        _ = endGroupAndReap(&child, child_pgid.?, io, @min(s.limit_ms, 5000));
-                        return Error.WantsTerminal;
-                    }
-                    // Git has ended, and a helper still holds the pipes.
-                    ended_status = seen;
-                    child.id = null;
-                }
-            };
-            // Much longer than one `poll`: qpk itself was stopped (Ctrl-Z), and git could not be seen.
-            const paused = now - last_look_ns > 5 * std.time.ns_per_s;
-            last_look_ns = now;
-            if (ready > 0 or pack_bytes != before or paused or !s.counts()) {
+            if (ready > 0 or pack_bytes != before or !s.counts()) {
                 last_sign_ns = now;
             } else if (now - last_sign_ns >= @as(i96, s.limit_ms) * std.time.ns_per_ms) {
-                s.killed = !endGroupAndReap(&child, child_pgid.?, io, @min(s.limit_ms, 5000));
+                s.killed = !running.endWithin(@min(s.limit_ms, 5000));
                 if (out_status) |st| st.* = .timed_out;
                 return Error.Stalled;
             }
-        }
-        if (own_pgid) {
-            const caught = g_caught_signal.load(.acquire);
-            if (caught != 0) terminateChildGroupAndExit(&child, io, child_pgid, caught);
         }
 
         if (stdin_idx) |idx| {
@@ -1644,7 +1315,7 @@ fn spawnAndRun(
                     if (n_rc > 0) {
                         if (builtin.is_test and waiting_for_stdout_ready) {
                             waiting_for_stdout_ready = false;
-                            deadline_ns = std.Io.Timestamp.now(io, .awake).nanoseconds +
+                            deadline_ns = running.now() +
                                 @as(i96, deadline_ms.?) * std.time.ns_per_ms;
                         }
                         const chunk = scratch[0..@intCast(n_rc)];
@@ -1652,7 +1323,7 @@ fn spawnAndRun(
                             .discard => {},
                             .bytes => |cap| {
                                 if (stdout_buf.items.len + chunk.len > cap) {
-                                    killHardAndReap(&child, io, own_pgid);
+                                    running.kill();
                                     std.debug.print("qpk: {s} stdout exceeded limit of {d} bytes\n", .{ tool_label, cap });
                                     stderr_tail.printTail();
                                     return Error.OutputTooLarge;
@@ -1661,7 +1332,7 @@ fn spawnAndRun(
                             },
                             .stream_entries => {
                                 if (listing.kept_bytes +| stdout_buf.items.len +| chunk.len > listing.max_bytes) {
-                                    killHardAndReap(&child, io, own_pgid);
+                                    running.kill();
                                     std.debug.print("qpk: the listing of archive '{s}' exceeded the limit of {d} bytes\n", .{ listing.archive_path, listing.max_bytes });
                                     stderr_tail.printTail();
                                     return Error.ArchiveTooLarge;
@@ -1672,7 +1343,7 @@ fn spawnAndRun(
                                         cur_line_len = 0;
                                         has_partial_line = false;
                                         if (entry_count > listing.max_entries) {
-                                            killHardAndReap(&child, io, own_pgid);
+                                            running.kill();
                                             std.debug.print("qpk: {s} archive listing exceeded {d} entries\n", .{ tool_label, listing.max_entries });
                                             stderr_tail.printTail();
                                             return Error.ArchiveTooLarge;
@@ -1681,7 +1352,7 @@ fn spawnAndRun(
                                         cur_line_len += 1;
                                         has_partial_line = true;
                                         if (cur_line_len > MAX_ARCHIVE_LINE_BYTES) {
-                                            killHardAndReap(&child, io, own_pgid);
+                                            running.kill();
                                             std.debug.print("qpk: {s} archive listing line exceeded {d} bytes\n", .{ tool_label, MAX_ARCHIVE_LINE_BYTES });
                                             stderr_tail.printTail();
                                             return Error.OutputTooLarge;
@@ -1695,7 +1366,7 @@ fn spawnAndRun(
                         if (stdout_mode == .stream_entries and has_partial_line) {
                             entry_count += 1;
                             if (entry_count > listing.max_entries) {
-                                killHardAndReap(&child, io, own_pgid);
+                                running.kill();
                                 std.debug.print("qpk: {s} archive listing exceeded {d} entries\n", .{ tool_label, listing.max_entries });
                                 stderr_tail.printTail();
                                 return Error.ArchiveTooLarge;
@@ -1707,13 +1378,7 @@ fn spawnAndRun(
                     } else {
                         const e = std.posix.errno(n_rc);
                         if (e == .AGAIN) break;
-                        if (e == .INTR) {
-                            if (own_pgid) {
-                                const caught = g_caught_signal.load(.acquire);
-                                if (caught != 0) terminateChildGroupAndExit(&child, io, child_pgid, caught);
-                            }
-                            continue;
-                        }
+                        if (e == .INTR) continue;
                         child.stdout.?.close(io);
                         child.stdout = null;
                         break;
@@ -1736,13 +1401,7 @@ fn spawnAndRun(
                     } else {
                         const e = std.posix.errno(n_rc);
                         if (e == .AGAIN) break;
-                        if (e == .INTR) {
-                            if (own_pgid) {
-                                const caught = g_caught_signal.load(.acquire);
-                                if (caught != 0) terminateChildGroupAndExit(&child, io, child_pgid, caught);
-                            }
-                            continue;
-                        }
+                        if (e == .INTR) continue;
                         child.stderr.?.close(io);
                         child.stderr = null;
                         break;
@@ -1752,17 +1411,26 @@ fn spawnAndRun(
         }
     }
 
-    const status = ended_status orelse waitWithDeadline(&child, io, deadline_ns, own_pgid) catch |err| {
-        if (err == Error.TimedOut) {
+    const status = termToStatus(running.wait(deadline_ns) catch |err| switch (err) {
+        error.TimedOut => {
             if (out_status) |st| st.* = .timed_out;
             printFailureStderr(tool_label, &stderr_tail, .timed_out);
-        }
-        return err;
-    };
-    if (own_pgid) {
-        const caught = g_caught_signal.load(.acquire);
-        if (caught != 0) terminateChildGroupAndExit(&child, io, child_pgid, caught);
-    }
+            return Error.TimedOut;
+        },
+        error.AskedForInput => {
+            std.debug.print("qpk: {s} wants to ask on the terminal and cannot do so here: {s}\n", .{
+                tool_label,
+                if (kind == .user)
+                    "qpk does not run in front of a terminal"
+                else if (std.mem.eql(u8, tool_label, "git"))
+                    "load a key with a passphrase into ssh-agent, or connect to a new host once with ssh, and run the command again"
+                else
+                    "builds and downloads cannot ask questions",
+            });
+            stderr_tail.printTail();
+            return Error.WantsTerminal;
+        },
+    });
     if (out_status) |st| st.* = status;
 
     switch (status) {
@@ -1807,14 +1475,12 @@ fn spawnAndRun(
 }
 
 /// Streaming bidirectional pipe handle for `.git_publish_batch` (`git cat-file --batch`).
-/// The child runs in its own process group (`pgid=0`); `deinit` kills the entire group
-/// and reaps the child if `finish` was not already reached cleanly.
+/// `deinit` ends git if `finish` was not already reached cleanly.
 pub const BatchPipe = struct {
-    child: std.process.Child,
-    io: std.Io,
+    running: program.Program,
 
     pub fn writeStdinAll(self: *BatchPipe, bytes: []const u8) Error!void {
-        const sin = self.child.stdin orelse return Error.IoFailed;
+        const sin = self.running.process.stdin orelse return Error.IoFailed;
         var off: usize = 0;
         while (off < bytes.len) {
             var old_act: std.posix.Sigaction = undefined;
@@ -1839,21 +1505,28 @@ pub const BatchPipe = struct {
     }
 
     pub fn stdoutFile(self: *BatchPipe) Error!std.Io.File {
-        return self.child.stdout orelse Error.IoFailed;
+        return self.running.process.stdout orelse Error.IoFailed;
+    }
+
+    /// Waits until git answers or ends. A read of `stdoutFile` alone does not see a stop signal.
+    pub fn awaitReply(self: *BatchPipe) Error!void {
+        const out = try self.stdoutFile();
+        var fds: [2]std.posix.pollfd = undefined;
+        fds[0] = .{ .fd = out.handle, .events = std.posix.POLL.IN, .revents = 0 };
+        while (self.running.poll(&fds, null) == 0) {}
     }
 
     pub fn finish(self: *BatchPipe) Error!Status {
-        if (self.child.stdin) |f| {
-            f.close(self.io);
-            self.child.stdin = null;
+        if (self.running.process.stdin) |f| {
+            f.close(self.running.io);
+            self.running.process.stdin = null;
         }
-        const term = self.child.wait(self.io) catch return Error.IoFailed;
-        self.child.id = null;
+        const term = self.running.wait(null) catch return Error.IoFailed;
         return termToStatus(term);
     }
 
     pub fn deinit(self: *BatchPipe) void {
-        killHardAndReap(&self.child, self.io, true);
+        self.running.deinit();
     }
 };
 
@@ -1899,20 +1572,15 @@ pub fn openBatch(allocator: Allocator, io: std.Io, comptime purpose: Purpose, ar
         .inherit => .inherit,
         .path => |p| .{ .path = p },
     };
-    const child = std.process.spawn(io, .{
+    const running = program.Program.start(io, spec.kind, .{
         .argv = argv.items,
         .environ_map = &child_env,
         .cwd = child_cwd,
         .stdin = .pipe,
         .stdout = .pipe,
         .stderr = .ignore,
-        .pgid = 0,
-    }) catch |err| switch (err) {
-        error.FileNotFound, error.AccessDenied, error.PermissionDenied, error.InvalidExe, error.IsDir, error.NotDir => return Error.ToolNotFound,
-        error.OutOfMemory => return Error.OutOfMemory,
-        else => return Error.IoFailed,
-    };
-    return .{ .child = child, .io = io };
+    }) catch |err| return startError(err);
+    return .{ .running = running };
 }
 
 /// Parses a 3-digit HTTP status code emitted by `curl -w %{http_code}`.
@@ -2168,7 +1836,7 @@ pub fn run(allocator: Allocator, io: std.Io, purpose: Purpose, args: Args) Error
             spec.inherit_stdio,
             return_nonzero,
             purpose == .runner_script or purpose == .runner_argv,
-            spec.isolate_process_group,
+            spec.kind,
             if (purpose == .hf_download) args.inherit_lock_fd else null,
             effective_stdout_mode,
             .{
@@ -2182,13 +1850,6 @@ pub fn run(allocator: Allocator, io: std.Io, purpose: Purpose, args: Args) Error
             builtin.is_test and args.test_deadline_after_stdout and args.test_deadline_ms != null,
             args.out_status,
         )) |r| break r else |err| {
-            // The handler has passed the signal on to the group, which is gone now.
-            const caught = g_caught_signal.load(.acquire);
-            if (stall != null and caught != 0) exitBySignal(caughtSignalFromCode(caught));
-            if (err == Error.WantsTerminal) std.debug.print(
-                "qpk: git wants to ask on the terminal, for example for a passphrase or a new host key, and cannot do so here. Load the key into ssh-agent, or connect to the host once with ssh, and run the command again.\n",
-                .{},
-            );
             if (err != Error.Stalled) return err;
             const s = &stall.?;
             if (s.tries > 1 or s.killed) return err;
@@ -2249,7 +1910,7 @@ test "error-path: spawnAndRun" {
             false,
             true,
             false,
-            false,
+            .work,
             null,
             .{ .bytes = 1024 },
             .{},
@@ -2277,7 +1938,7 @@ test "error-path: spawnAndRun" {
                 false,
                 true,
                 false,
-                false,
+                .work,
                 null,
                 .{ .bytes = 1024 },
                 .{},

@@ -12,18 +12,23 @@ if ! command -v python3 >/dev/null 2>&1 || { [ "$(uname -s)" = "Darwin" ] && [ "
   exit 1
 fi
 exec python3 -I - "$@" <<'PY'
-import argparse, contextlib, errno, fcntl, hashlib, json, os, platform, re, secrets, shutil, stat, subprocess, sys, tarfile, tempfile, time
+import argparse, contextlib, errno, fcntl, hashlib, json, os, platform, re, secrets, shutil, signal, stat, subprocess, sys, tarfile, tempfile, time
 from pathlib import Path
 
 def end_in_one_line(kind, exc, trace):
     # Python calls this for every exception that nothing else handles, except SystemExit.
     if issubclass(kind, KeyboardInterrupt):
-        status, text = 130, 'stopped'
+        status, text = 128 + (exc.args[0] if exc.args else signal.SIGINT), 'stopped'
     else:
         status, text = 1, f'unexpected error: {kind.__name__}: ' + ' '.join(str(exc).split())
     print(f'install-qpk.sh: {text}', file=sys.stderr, flush=True)
     os._exit(status)
 sys.excepthook = end_in_one_line
+def stop(signum, frame):
+    raise KeyboardInterrupt(signum)
+for signum in (signal.SIGTERM, signal.SIGHUP):
+    if signal.getsignal(signum) != signal.SIG_IGN:
+        signal.signal(signum, stop)
 
 parser =argparse.ArgumentParser(allow_abbrev=False)
 parser.add_argument('--version')
@@ -90,10 +95,17 @@ if releases_json_dir_env is not None and not args.release_dir:
 
 def run_tool(problem, cmd, check=True, **options):
     # Every program that the installer starts goes through here: a failure ends in one line that
-    # starts with `problem`, never in a traceback.
+    # starts with `problem`, never in a traceback. A stopped installer leaves none of them running:
+    # each has a process group of its own, which ends with it (packages/quickpack/src/program.zig).
     name = Path(cmd[0]).name
     try:
-        res = subprocess.run(cmd, **options)
+        with subprocess.Popen(cmd, preexec_fn=os.setpgrp, **options) as proc:
+            try:
+                out, err = proc.communicate()
+            except BaseException:
+                os.killpg(proc.pid, signal.SIGKILL)
+                raise
+        res = subprocess.CompletedProcess(cmd, proc.returncode, out, err)
     except FileNotFoundError:
         raise SystemExit(f'install-qpk.sh: {problem}: {name} was not found') from None
     except OSError as exc:

@@ -11,6 +11,7 @@ pub const rows = [_]Row{
         .scope = &.{ "packages/", "src/", "tools/zigcheck/", "tests/abi_facts_tests.zig" },
         .owners = &.{
             .{ .path = "packages/quickpack/src/tools.zig" },
+            .{ .path = "packages/quickpack/src/program.zig" },
         },
         .allow = &.{
             .{
@@ -218,13 +219,6 @@ pub const rows = [_]Row{
             },
             .{
                 .site = .{ .path = "packages/quickserve/src/main.zig", .decl = "runQpkInstallWeight" },
-                .name = "spawn",
-                .count = 1,
-                .reason = "delegates opt-in weight pack download to qpk install --weight after explicit TTY [y/N] confirmation (#1456)",
-                .remover = "none: qsrv delegates weight installs to qpk",
-            },
-            .{
-                .site = .{ .path = "packages/quickserve/src/main.zig", .decl = "runQpkInstallWeight" },
                 .name = "argv",
                 .count = 1,
                 .reason = "passes qpk install --weight <name> [--endpoint <ep>] argv after explicit TTY [y/N] confirmation (#1456)",
@@ -343,7 +337,59 @@ pub const rows = [_]Row{
             },
         },
     },
+    .{
+        .id = "TL-2",
+        .added_by = "#2028",
+        .scope = &.{ "packages/quickpack/src/", "packages/quickserve/src/" },
+        .owners = &.{
+            .{ .path = "packages/quickpack/src/program.zig" },
+        },
+        .include_tests = false,
+        .rule = .{
+            .names_only_in_owners = .{
+                .names = &.{
+                    .{ .exact = "pgid" },
+                    .{ .exact = "setpgid" },
+                    .{ .exact = "setpgrp" },
+                    .{ .exact = "setsid" },
+                    .{ .exact = "getpgrp" },
+                    .{ .exact = "killpg" },
+                    .{ .exact = "tcgetpgrp" },
+                    .{ .exact = "tcsetpgrp" },
+                },
+            },
+        },
+    },
 };
+
+test "live row TL-2: only program.zig sets the process group and the terminal of a program" {
+    const std = @import("std");
+    const zc = @import("../root.zig");
+    const NO_ALLOW = @import("../tests.zig").NO_ALLOW;
+    const a = std.testing.allocator;
+    const only = for (zc.table.rows) |row| {
+        if (std.mem.eql(u8, row.id, "TL-2")) break [_]zc.Row{row};
+    } else return error.MissingTlRow;
+    const bad = [_][]const u8{
+        "pub fn f(start: anytype) void { start(.{ .pgid = 0 }); }\n",
+        "extern \"c\" fn setpgid(p: c_int, g: c_int) c_int;\npub fn f() void { _ = setpgid(0, 0); }\n",
+        "extern \"c\" fn tcsetpgrp(fd: c_int, g: c_int) c_int;\npub fn f() void { _ = tcsetpgrp(0, 0); }\n",
+    };
+    for ([_]struct { []const u8, bool }{
+        .{ "packages/quickpack/src/tools.zig", true },
+        .{ "packages/quickserve/src/main.zig", true },
+        .{ "packages/quickpack/src/program.zig", false },
+    }) |case| {
+        for (bad) |code| {
+            var state = try zc.rules.RunState.init(a, &only, NO_ALLOW);
+            defer state.deinit(a);
+            var report: zc.Report = .{};
+            defer report.deinit(a);
+            try zc.rules.checkBytes(a, case[0], code, &only, NO_ALLOW, &state, &report);
+            try std.testing.expectEqual(case[1], report.findings.items.len > 0);
+        }
+    }
+}
 
 test "live row TL-1: kill unauthorized process-spawn entry points" {
     const std = @import("std");
@@ -361,9 +407,10 @@ test "live row TL-1: kill unauthorized process-spawn entry points" {
             if (std.mem.eql(u8, row.id, "TL-1")) tl_row = row;
         }
         const tl = tl_row orelse return error.MissingTlRow;
-        try std.testing.expectEqual(@as(usize, 1), tl.owners.len);
+        try std.testing.expectEqual(@as(usize, 2), tl.owners.len);
         try std.testing.expectEqualStrings("packages/quickpack/src/tools.zig", tl.owners[0].path);
-        try std.testing.expect(tl.owners[0].decl == null);
+        try std.testing.expectEqualStrings("packages/quickpack/src/program.zig", tl.owners[1].path);
+        for (tl.owners) |owner| try std.testing.expect(owner.decl == null);
         try std.testing.expectEqual(@as(usize, 4), tl.scope.len);
         try std.testing.expectEqualStrings("packages/", tl.scope[0]);
         try std.testing.expectEqualStrings("src/", tl.scope[1]);

@@ -3317,6 +3317,7 @@ pub fn build(b: *std.Build) void {
                 .{ .name = "quicktok", .module = quicktok_mod },
                 .{ .name = "quickdevice", .module = qdev_mod },
                 .{ .name = "quickpack_lookup", .module = qpl_mod },
+                .{ .name = "quickpack_program", .module = qpk_dep_opt.?.module("quickpack_program") },
                 .{ .name = "quickterm", .module = quickterm_mod },
                 .{ .name = "qsenv", .module = core.qsenv },
                 .{ .name = "qsrv_build_opts", .module = qsrv_build_opts_mod },
