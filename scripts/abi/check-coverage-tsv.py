@@ -42,8 +42,8 @@ def check_parity_kinds(coverage_path: Path, cases_path: Path = DEFAULT_CASES) ->
     n_none = 0
     for line_no, raw in enumerate(cov_lines[1:], start=2):
         cols = raw.split("\t")
-        if len(cols) != 9:
-            sys.exit(f"{coverage_path}:{line_no}: expected 9 columns, got {len(cols)}")
+        if len(cols) != 8:
+            sys.exit(f"{coverage_path}:{line_no}: expected 8 columns, got {len(cols)}")
         sym, exp, pkind = cols[0], cols[3], cols[7]
         if exp == "missing":
             want = "none"

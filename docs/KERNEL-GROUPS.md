@@ -184,7 +184,7 @@ Zig owns the launch parameters of the Metal and portable group kernels: the para
 A fusion graph is a Zig value that the compiler checks at `comptime`. It has three layers.
 
 1. A core is the main loop. Its kind is one of `GemvCore`, `MapCore`, `RopeCore` and `MatmulCore` (`tree.Root` in `fusion/src/tree.zig`). Many C++ implementations share one kind.
-2. A core has named slots. GEMV and matmul cores have `act_prepass`, `act`, `weight`, `k_fold` and `store`, and of these `weight` and `store` are required. A map core has `in` and `store`. A rope core has one optional `epilogue` slot.
+2. A core has named slots. GEMV and matmul cores have `act_prepass`, `act`, `weight`, `k_fold` and `store`, and of these `weight` and `store` are required. They also have the optional index slots `lhs_index` and `rhs_index`. A map core has `in` and `store`, and the optional index slots `src_index` and `dst_index`. An index slot holds a node that turns coordinates into an index or offset (`GemvIndexSlots` and `MapIndexSlots` in `fusion/src/tree.zig`). A rope core has one optional `epilogue` slot.
 3. A node fills a slot. A node can have its own `prologue` and `epilogue` nodes, so a slot can hold a chain.
 
 A graph (`tree.Graph`) is one root core (`single`), or one of two composites. A `two_stage` graph runs two dispatches in order, with a shared scratch buffer. A `horizontal` graph runs several sibling cores in one launch, and each gets its own range of threadgroups.
@@ -232,7 +232,7 @@ A rule failure names the parent, child, slot, rule and reason. A missing backend
 
 ### Build matrices and math mode
 
-A graph compiles only through an entry in a build matrix (`AotMatrixEntry` in `fusion/src/graphs.zig`). There are two kinds of matrix, `PHASE1_AOT_MATRIX` and `DEVICE_SMOKE_GRAPHS`. The `src/graphs.zig` of `fusion`, `nax_bf16`, `nax_int8`, `nax` and `ops` each have one of each kind. Nobody writes these lists by hand. `gen_table.collectAotMatrix` and `gen_table.collectDeviceGraphs` (`fusion/src/gen_table.zig`) collect every `pub const graph_<name>: tree.Graph` of the file, in declaration order:
+A graph compiles only through an entry in a build matrix (`AotMatrixEntry` in `fusion/src/graphs.zig`). There are two kinds of matrix, `PHASE1_AOT_MATRIX` and `DEVICE_SMOKE_GRAPHS`. The `src/graphs.zig` of `fusion`, `nax_bf16`, `nax_int8`, `nax`, `ops`, `elem` and `llm` each have one of each kind. Nobody writes these lists by hand. `gen_table.collectAotMatrix` and `gen_table.collectDeviceGraphs` (`fusion/src/gen_table.zig`) collect every `pub const graph_<name>: tree.Graph` of the file, in declaration order:
 
 - The file's `GROUP_DEFAULTS` gives each graph its tag, math order, backends and math modes.
 - A graph that needs other values declares `pub const meta_<name>: gen_table.GraphMeta` beside it. Each field that `meta_<name>` sets replaces the default.
@@ -244,7 +244,7 @@ The generator joins the matrices of each kind into one list:
 - `PHASE1_AOT_MATRIX` drives the C++14 host headers. Its rows for CUDA, HIP and RDNA 4 all carry the `smoke` tag. No fused kernel runs on those backends.
 - `DEVICE_SMOKE_GRAPHS` drives the Metal device sources. Despite its name, the joined list holds graphs of every tag. The `fusion` list holds `smoke`, `qwen4` and `mlx_abi` entries. A graph with `emit_device = false` is only in `PHASE1_AOT_MATRIX`. In each file, `validateMatrices` requires each entry to also be in that file's `PHASE1_AOT_MATRIX`, with the same backend and tag.
 
-An entry that lists math modes is precompiled in each of them. The `ops` matmul graphs list `precise` and `mlx_stock`. The `nax` graphs and the other `ops` graphs list `mlx_safe` and `mlx_stock`. For every other entry, `math_mode.pipelineMathMode` (in `src/backend/math_mode.zig`, re-exported by `contract.zig`) sets the one math mode. It uses `math_mode.groupMathMode(group)` when the tag has an override, and `math_mode.fromOrder(order)` otherwise:
+An entry that lists math modes is precompiled in each of them. The `ops` matmul graphs list `precise` and `mlx_stock`. The `nax` and `elem` graphs and the other `ops` graphs list `mlx_safe` and `mlx_stock`. For every other entry, `math_mode.pipelineMathMode` (in `src/backend/math_mode.zig`, re-exported by `contract.zig`) sets the one math mode. It uses `math_mode.groupMathMode(group)` when the tag has an override, and `math_mode.fromOrder(order)` otherwise:
 
 - Entries tagged `qwen4`, `nax_int8` or `mlx_abi` compile in `mlx_safe` mode (`MTLMathModeSafe` with FP contraction ON).
 - Entries tagged `native_precise` compile in `precise` mode. The `ops` matmul graphs carry it.
@@ -262,7 +262,7 @@ The generator writes each fused kernel's source into the Zig build cache. Its ou
 
 ```mermaid
 flowchart TD
-  graphs["src/graphs.zig of fusion, nax_bf16, nax_int8,<br/>nax, ops<br/>nodes, graphs, build matrices"]
+  graphs["src/graphs.zig of fusion, nax_bf16, nax_int8,<br/>nax, ops, elem, llm<br/>nodes, graphs, build matrices"]
   hooks["*.qkh.hpp cores and hooks<br/>listed in each composable group's units.zig"]
   header["common/include/qs_kernel.h"]
   gen["qs-fusion-gen<br/>comptime: run the rules, derive Params"]

@@ -54,7 +54,7 @@ This writes the source of every Metal unit to `zig-out/metal_units_dump/`. The f
 
 ## Limits
 
-- A graph cannot use the calculation order of MLX, so its results can differ from MLX in the last bits.
+- Only the graphs in [src/mlx_compiled_graphs.zig](src/mlx_compiled_graphs.zig) and [src/mlx_graphs.zig](src/mlx_graphs.zig) use the calculation order of MLX and give its bits: the elementwise chains of `mlx_compile`, the GDN decay steps, and the 4-bit `gate`, `up` and SwiGLU of an MLP. The results of other graphs can differ from MLX in the last bits.
 - For CUDA and AMD, the generator only writes headers that are compiled as a check. No fused kernel runs there.
 
 ## Test and dependents
