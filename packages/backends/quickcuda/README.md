@@ -44,7 +44,7 @@ cuda (plugin): UnsupportedOperation
 | Open the GPU, read its name and memory | Works |
 | Reserve GPU memory, copy data to and from it | Works |
 | Compile CUDA source with NVRTC | Works |
-| Run a kernel through the runtime | Submits it and completes it on a separate thread. Tested with a fake driver only, not yet on a GPU |
+| Run a kernel through the runtime | Submits it and completes it on a separate thread. Tested on an RTX 5090 |
 
 Two operations already have a CUDA kernel: `rmsNorm` in [packages/groups/ops/src/ops.zig](../../groups/ops/src/ops.zig), and `fusedGateUp` in [packages/groups/llm/src/llm.zig](../../groups/llm/src/llm.zig). All other operations return `UnsupportedOperation` at once.
 
