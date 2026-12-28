@@ -823,6 +823,33 @@ assert p.returncode != 0 and 'narrowing project overlay' in (p.stdout + p.stderr
 p = subprocess.run([qd_bin, 'check', '--no-metal', '--file', 'quickdevice.yaml', '--recipe', cpu_rec], cwd=t8_dir, env=ov_env, capture_output=True, text=True, timeout=HANG_LIMIT_S)
 assert p.returncode != 0 and 'narrowing project overlay' in (p.stdout + p.stderr), (p.returncode, p.stdout, p.stderr)
 
+# A misspelled key is refused in every kind of device file, and the message names the file and the key (#2021).
+t9_dir = os.path.join(ov_base, 't9')
+t9_home = os.path.join(ov_base, 't9-home')
+os.makedirs(os.path.join(t9_home, '.quickdevice'), exist_ok=True)
+os.makedirs(t9_dir, exist_ok=True)
+with open(os.path.join(t9_dir, 'quickpack.yaml'), 'w') as fh:
+    fh.write('package:\n  name: t9\n  version: 0.1.0\n')
+t9_env = {'HOME': t9_home, 'PATH': os.environ['PATH']}
+t9_user = os.path.join(t9_home, '.quickdevice', 'device.yaml')
+t9_file = os.path.join(t9_dir, 'env.yaml')
+t9_probe = [[qd_bin, 'probe', '--no-metal'], [qd_bin, 'show', '--no-metal'], [qd_bin, 'check', '--no-metal', '--recipe', cpu_rec]]
+t9_cases = (
+    (t9_user, {}, t9_probe + [[qpk, 'list']]),
+    (os.path.join(t9_dir, 'quickdevice.yaml'), {}, t9_probe + [[qpk, 'list']]),
+    (t9_file, {'QUICKDEVICE_FILE': t9_file}, t9_probe),
+    (t9_file, {}, [[qd_bin, 'show', '--file', t9_file], [qpk, 'list', '--device', t9_file]]),
+)
+for path, extra, commands in t9_cases:
+    with open(path, 'w') as fh:
+        fh.write('recommended_working_set_byte: 68719476736\n')
+    for command in commands:
+        p = subprocess.run(command, cwd=t9_dir, env=dict(t9_env, **extra), capture_output=True, text=True, timeout=HANG_LIMIT_S)
+        assert p.returncode != 0, (command, path, p.stdout, p.stderr)
+        for want in (os.path.basename(path), "'recommended_working_set_byte'", 'unknown key'):
+            assert want in p.stderr, (command, path, want, p.stderr)
+    os.unlink(path)
+
 # README quickstart + qpk overlay note (#826 S1c F3):
 qs_dir = os.path.join(ov_base, 'quickstart')
 qs_home = os.path.join(ov_base, 'quickstart-home')

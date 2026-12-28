@@ -255,40 +255,7 @@ pub fn resolveDevice(
         probe_opts.failed_overlay = &failed_ov;
         owned_host = probe.probeHostDevices(allocator, probe_opts) catch |err| {
             if (choice_out) |co| {
-                if (failed_ov.path.len > 0) {
-                    if (failed_ov.source == .environment) {
-                        co.message = switch (err) {
-                            error.FileNotFound => try std.fmt.allocPrint(
-                                allocator,
-                                "{s}='{s}' not found",
-                                .{ devmatch.quickdevice_file_env_name, failed_ov.path },
-                            ),
-                            error.ProjectOverlayNotCompleteProfile => try std.fmt.allocPrint(
-                                allocator,
-                                "{s}='{s}' cannot point to a project overlay named 'quickdevice.yaml'",
-                                .{ devmatch.quickdevice_file_env_name, failed_ov.path },
-                            ),
-                            else => try std.fmt.allocPrint(
-                                allocator,
-                                "{s}='{s}' failed to load ({s})",
-                                .{ devmatch.quickdevice_file_env_name, failed_ov.path, @errorName(err) },
-                            ),
-                        };
-                    } else {
-                        co.message = switch (err) {
-                            error.FileNotFound => try std.fmt.allocPrint(
-                                allocator,
-                                "device overlay '{s}' not found",
-                                .{failed_ov.path},
-                            ),
-                            else => try std.fmt.allocPrint(
-                                allocator,
-                                "device overlay '{s}' failed to load ({s})",
-                                .{ failed_ov.path, @errorName(err) },
-                            ),
-                        };
-                    }
-                }
+                if (failed_ov.err != null) co.message = try std.fmt.allocPrint(allocator, "{f}", .{&failed_ov});
             }
             return err;
         };
