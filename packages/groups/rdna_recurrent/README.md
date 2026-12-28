@@ -5,7 +5,7 @@ This group holds Gated DeltaNet (GDN, `head_dim = 128`, 32 V-heads grouped 2:1 o
 ## Status
 
 - **Legacy `03a86340` kernels (`pf_gdn_scan`, `k_delta128_*`):** not wired into the standalone Quicksilver runtime and not verified on hardware via this group's standalone runner ([PROVENANCE.tsv](PROVENANCE.tsv)).
-- **Wave 1B `63fd4bb` `gfx1151` kernels (8 files):** verified on live Strix Halo (`gfx1151`) via `scripts/run-rdna-plasm63-pf-aux-hsa-parity.sh` at full chunk sizes (`N=2048` and `N=2011`) with OOB output-tail guards and planted late-row negative checks; `gfx1201` (5 files) are assembly/disassembly verified.
+- **Wave 1B `63fd4bb` `gfx1151` kernels (8 files) & Wave 2A `k_dec_hc_comb_norm` (1 file):** verified on live Strix Halo (`gfx1151`) via `scripts/run-rdna-plasm63-pf-aux-hsa-parity.sh` and `scripts/run-rdna-plasm63-dec-wave2a-hsa-parity.sh` (0-ULP `B=1 == B=4 == B=8`, `rms_rel <= 6.2e-8`, OOB guards); `gfx1201` (5 files) are assembly/disassembly verified.
 - The `hip` and `rdna4` endpoints in [quickpack.yaml](quickpack.yaml) are labels only.
 
 ## Install with qpk
@@ -24,6 +24,8 @@ This group holds Gated DeltaNet (GDN, `head_dim = 128`, 32 V-heads grouped 2:1 o
 | `pf_misc_ple_conv` | `gfx1151`, `gfx1201` | 0 B | 48 B | 32 | PLE dilated conv4 + SiLU residual add (mode 0) and 9-row state carry (mode 1). |
 | `pf_misc_rowdot` | `gfx1151`, `gfx1201` | 0 B | 24 B | 32 | F32 row dot product (`K=2048`). |
 | `pf_misc_rowcopy` | `gfx1151`, `gfx1201` | 0 B | 32 B | 32 | Strided 16-byte vector row copy. |
+| `k_dec_hc_comb_norm` | `gfx1151` | 1,024 B | 64 B | 32 | Wave 2A fused decode HC combine (`shexp=0` or `shexp!=0`) + grouped RMSNorm (`eps=1e-6`) + Q8_1 (`3.3-4.3x` faster than `qs_fusion`, 0-ULP `B=1==B=4==B=8`). |
+| `pf_misc_mtp_pack` | `gfx1151` | 0 B | 24 B | 32 | Wave 2B MTP `eh_proj` row packer `[e_q8(t) \| h_q8(t, c)]` (bit-exact across `N=1..2048`). |
 | `pf_gdn_scan` | `gfx1151`, `gfx1201` | 20,736 B | 72 B | 32 | Legacy chunked prefill GDN recurrence scan (`C <= 512`). |
 | `k_delta128_b8_fast` | `gfx1151`, `gfx1201` | 0 B | 128 B | 32 | Batch-8 speculative-verify GDN step with per-token state checkpoints. |
 | `k_delta128_b8_sparse` | `gfx1151`, `gfx1201` | 0 B | 128 B | 32 | Batch-8 sparse-checkpoint GDN step with rollback replay. |
@@ -37,7 +39,7 @@ This group holds Gated DeltaNet (GDN, `head_dim = 128`, 32 V-heads grouped 2:1 o
 
 ## Verification
 
-- `zig build quickgroup-rdna-recurrent-test -Dprecompile-metal=false` checks all 21 `asm_contracts.tsv` rows, `PROVENANCE.tsv` SHA-256 digests and mutant checks, launch validator bounds, and kernel-order CPU references without a GPU.
+- `zig build quickgroup-rdna-recurrent-test -Dprecompile-metal=false` checks all 30 `asm_contracts.tsv` rows, `PROVENANCE.tsv` SHA-256 digests and mutant checks, launch validator bounds, and kernel-order CPU references without a GPU.
 - `python3 scripts/gen-rdna-plasm63-pf-aux.py --plasm-dir <plasm-63fd4bb> --check` regenerates and byte-compares all 19 Wave 1B `.s` files (`rdna_recurrent` + `rdna_attn`).
 - `scripts/run-rdna-plasm63-pf-aux-hsa-parity.sh` runs live Strix Halo (`gfx1151`) direct-ROCr HSA parity on all 11 `gfx1151` Wave 1B kernels at `N=2048`, `N=2011`, and short-tail chunks (`N=1, 2` for GDN/conv; `N=1, 8` for PLE conv) with OOB output-tail guards and planted late-row negative checks.
 - `qs-kg-validate hsaco` checks assembled and linked code objects under pinned LLVM 19.1.1.

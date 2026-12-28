@@ -1,11 +1,14 @@
-// SPDX-License-Identifier: Apache-2.0
-// Lifted from ROCm/plasm 03a86340 (arch/gfx1201/engines/qwen4/kernels/k_gemv_bf16_b8_fast.asm) for gfx1151
-// Verified via plasm_isa.py + LLVM 19.1.1 (vopd_llvm19_splits=0)
+// Copyright (C) 2026 Advanced Micro Devices, Inc.
+// SPDX-License-Identifier: MIT
+// Translated from ROCm/plasm 63fd4bb (arch/gfx1201/engines/qwen4/kernels/k_gemv_bf16_b8_fast.asm) for gfx1151.
 .amdgcn_target "amdgcn-amd-amdhsa--gfx1151"
 .text
 .globl k_gemv_bf16_b8_fast
 .p2align 8
 .type k_gemv_bf16_b8_fast,@function
+; translated from gfx1201 by arch/gfx1151/translate/plasm_isa.py for gfx1151
+.text
+.p2align 8
 k_gemv_bf16_b8_fast:
   s_load_b256 s[4:11], s[0:1], 0x0
   s_load_b64 s[24:25], s[0:1], 0x20
@@ -286,21 +289,23 @@ k_gemv_bf16_b8_fast:
   global_store_b32 v10, v9, s[4:5]
 .LK_000650:
   s_endpgm
-.Lk_gemv_bf16_b8_fast_end:
-.size k_gemv_bf16_b8_fast, .Lk_gemv_bf16_b8_fast_end-k_gemv_bf16_b8_fast
+
+.Lfunc_end_k_gemv_bf16_b8_fast:
+    .size k_gemv_bf16_b8_fast, .Lfunc_end_k_gemv_bf16_b8_fast-k_gemv_bf16_b8_fast
 
 .rodata
 .p2align 6
 .amdhsa_kernel k_gemv_bf16_b8_fast
+    .amdhsa_group_segment_fixed_size 128
+    .amdhsa_private_segment_fixed_size 0
+    .amdhsa_kernarg_size 48
     .amdhsa_user_sgpr_kernarg_segment_ptr 1
     .amdhsa_system_sgpr_workgroup_id_x 1
-    .amdhsa_kernarg_size 48
-    .amdhsa_group_segment_fixed_size 128
     .amdhsa_wavefront_size32 1
-    .amdhsa_next_free_vgpr 40
-    .amdhsa_next_free_sgpr 40
-    .amdhsa_float_denorm_mode_32 3
-    .amdhsa_float_denorm_mode_16_64 3
     .amdhsa_ieee_mode 0
     .amdhsa_dx10_clamp 0
+    .amdhsa_float_denorm_mode_32 3
+    .amdhsa_float_denorm_mode_16_64 3
+    .amdhsa_next_free_vgpr 40
+    .amdhsa_next_free_sgpr 40
 .end_amdhsa_kernel

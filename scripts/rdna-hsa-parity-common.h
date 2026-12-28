@@ -266,6 +266,13 @@ static inline double dispatch_sync(HsaCtx *ctx, KernInfo ki, uint32_t grid_wg, u
     return (t1.tv_sec - t0.tv_sec) * 1e6 + (t1.tv_nsec - t0.tv_nsec) * 1e-3;
 }
 
+static inline double bench_us(HsaCtx *ctx, KernInfo ki, uint32_t grid_wgs, uint32_t wg_x, const void *ka_src, size_t ka_sz, int iters) {
+    for (int w = 0; w < 5; w++) (void)dispatch_sync(ctx, ki, grid_wgs, wg_x, ka_src, ka_sz);
+    double sum = 0.0;
+    for (int i = 0; i < iters; i++) sum += dispatch_sync(ctx, ki, grid_wgs, wg_x, ka_src, ka_sz);
+    return sum / (double)iters;
+}
+
 typedef struct { double rms_rel, max_err; size_t bad; } ErrStats;
 
 static inline ErrStats eval_err(const float *got, const double *ref, size_t n, double rms_lim, double atol, double rtol) {

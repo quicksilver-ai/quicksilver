@@ -40,3 +40,7 @@ kernels/gfx1151/pf_gemm_moe_hgu_q4k_c2048.s	gfx1151	pf_gemm_moe_hgu_q4k_c2048	36
 kernels/gfx1151/pf_gemm_moe_hgu_q5k_c2048.s	gfx1151	pf_gemm_moe_hgu_q5k_c2048	36864	56	242	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
 kernels/gfx1151/pf_moe_group.s	gfx1151	pf_moe_group	53248	56	88	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
 kernels/gfx1151/pf_moe_topk.s	gfx1151	pf_moe_topk	0	32	48	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
+kernels/gfx1151/k_dec_router_dedup.s	gfx1151	k_dec_router_dedup	128	56	64	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
+kernels/gfx1151/k_dec_moe_dn_q5k_b128.s	gfx1151	k_dec_moe_dn_q5k_b128	0	64	128	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
+kernels/gfx1151/k_dec_moe_dn_q6k_b128.s	gfx1151	k_dec_moe_dn_q6k_b128	0	64	128	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
+kernels/gfx1151/k_router_dedup_b8.s	gfx1151	k_router_dedup_b8	256	56	24	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x

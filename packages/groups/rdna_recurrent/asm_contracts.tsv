@@ -25,3 +25,12 @@ kernels/gfx1201/pf_misc_ple_gate.s	gfx1201	pf_misc_ple_gate	32	32	32	-	32	r32=0,
 kernels/gfx1201/pf_misc_ple_conv.s	gfx1201	pf_misc_ple_conv	0	48	88	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
 kernels/gfx1201/pf_misc_rowdot.s	gfx1201	pf_misc_rowdot	0	24	136	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
 kernels/gfx1201/pf_misc_rowcopy.s	gfx1201	pf_misc_rowcopy	0	32	8	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
+kernels/gfx1151/k_dec_hc_comb_norm.s	gfx1151	k_dec_hc_comb_norm	1024	64	128	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
+kernels/gfx1151/pf_misc_mtp_pack.s	gfx1151	pf_misc_mtp_pack	0	24	8	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
+kernels/gfx1151/k_delta128_b4_fast.s	gfx1151	k_delta128_b4_fast	0	96	98	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
+kernels/gfx1151/k_dec_hc_norm.s	gfx1151	k_dec_hc_norm	1024	40	128	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
+kernels/gfx1151/k_dec_hc_pre_mix.s	gfx1151	k_dec_hc_pre_mix	0	32	32	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
+kernels/gfx1151/k_dec_quant_q8_1.s	gfx1151	k_dec_quant_q8_1	0	24	16	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
+kernels/gfx1151/k_dec_scale_silu.s	gfx1151	k_dec_scale_silu	0	24	32	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
+kernels/gfx1151/k_dec_swiglu.s	gfx1151	k_dec_swiglu	0	40	24	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
+kernels/gfx1151/k_gdn_norm_gate_q8.s	gfx1151	k_gdn_norm_gate_q8	0	96	28	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
