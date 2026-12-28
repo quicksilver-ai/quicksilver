@@ -100,6 +100,96 @@ pub fn effectiveManifestAt(
     return effectiveManifest(a, io, &dir, adapter_kind);
 }
 
+/// Where an installed package comes from, as far as its own `path:` dependencies need it.
+pub const PackageOrigin = struct {
+    source: manifest.SourceKind,
+    /// The local folder, for `source == .path`.
+    path: ?[]const u8 = null,
+    subdir: ?[]const u8 = null,
+    adapter_kind: ?[]const u8 = null,
+
+    pub fn ofEntry(e: *const manifest.LockEntry) PackageOrigin {
+        const prefix = "path:";
+        return .{
+            .source = e.source,
+            .path = if (e.source == .path and std.mem.startsWith(u8, e.resolved, prefix)) e.resolved[prefix.len..] else null,
+            .subdir = e.subdir,
+            .adapter_kind = e.adapter,
+        };
+    }
+};
+
+/// The one rule for local folders that a package names in its manifest `m`: only a package that is
+/// itself a local folder may do that, and the names start at its own folder. They are rewritten
+/// here to start at the project. Every reader of an installed package's dependencies calls this
+/// right after loading; the installer refuses a local folder without `path_anchored`.
+pub fn anchorPaths(a: Allocator, m: *manifest.Manifest, origin: PackageOrigin) Allocator.Error!void {
+    // qpk wrote this manifest from the adapter of whoever declared the package. Its paths are
+    // already checked and start at the project.
+    const from_adapter = prefersAdapted(origin.adapter_kind) and
+        adapter.AdapterKind.fromString(origin.adapter_kind.?) != .monorepo_closure;
+    if (from_adapter) {
+        for (m.deps.items) |*dep| dep.path_anchored = true;
+        return;
+    }
+    if (origin.source != .path) return;
+    const root = origin.path orelse return;
+    const folder = try std.fs.path.resolvePosix(a, &.{ root, origin.subdir orelse "." });
+    defer a.free(folder);
+    for (m.deps.items) |*dep| {
+        if (dep.source == .path) try anchorPath(a, folder, &dep.path);
+        if (dep.adapter_overlay) |*ov| for (ov.extra_deps.items) |*extra| {
+            if (extra.source == .path) try anchorPath(a, folder, &extra.path);
+        };
+        dep.path_anchored = true;
+    }
+}
+
+fn anchorPath(a: Allocator, folder: []const u8, slot: *?[]u8) Allocator.Error!void {
+    const own = slot.* orelse return;
+    // The installer refuses these two as they are.
+    if (own.len == 0 or own[0] == '-') return;
+    const from_project = try std.fs.path.resolvePosix(a, &.{ folder, own });
+    a.free(own);
+    slot.* = from_project;
+}
+
+test "error-path: anchorPaths, anchorPath" {
+    const qsgate = @import("qsgate");
+    const gpa = std.testing.allocator;
+    const yaml = "package:\n  name: pkg\nlibs:\n" ++
+        "  near:\n    source: path\n    path: ../near\n" ++
+        "  far:\n    source: path\n    path: /abs/far\n" ++
+        "  other:\n    source: github\n    repo: acme/other\n    adapter:\n      build: make\n" ++
+        "      extra_deps:\n        helper:\n          source: path\n          path: helper\n";
+    const cases = [_]struct { origin: PackageOrigin, near: []const u8, helper: []const u8, ok: bool }{
+        .{ .origin = .{ .source = .path, .path = "../work/pkg" }, .near = "../work/near", .helper = "../work/pkg/helper", .ok = true },
+        .{ .origin = .{ .source = .path, .path = "/work", .subdir = "sub/pkg" }, .near = "/work/sub/near", .helper = "/work/sub/pkg/helper", .ok = true },
+        .{ .origin = .{ .source = .github, .adapter_kind = "overlay" }, .near = "../near", .helper = "helper", .ok = true },
+        .{ .origin = .{ .source = .github }, .near = "../near", .helper = "helper", .ok = false },
+        .{ .origin = .{ .source = .github, .adapter_kind = "monorepo_closure" }, .near = "../near", .helper = "helper", .ok = false },
+    };
+    for (cases) |case| {
+        var m = try manifest.Manifest.parseFromYaml(gpa, yaml);
+        defer m.deinit();
+        try anchorPaths(gpa, &m, case.origin);
+        for (m.deps.items) |dep| try std.testing.expectEqual(case.ok, dep.path_anchored);
+        try std.testing.expectEqualStrings(case.near, m.findDepConst("near").?.path.?);
+        try std.testing.expectEqualStrings("/abs/far", m.findDepConst("far").?.path.?);
+        try std.testing.expectEqualStrings(case.helper, m.findDepConst("other").?.adapter_overlay.?.extra_deps.items[0].path.?);
+    }
+
+    const runs = try qsgate.run(struct {
+        fn body(a: Allocator, text: []const u8) !void {
+            var m = try manifest.Manifest.parseFromYaml(a, text);
+            defer m.deinit();
+            try anchorPaths(a, &m, .{ .source = .path, .path = "../work/pkg" });
+            try anchorPath(a, "x", &m.findDep("near").?.path);
+        }
+    }.body, .{yaml});
+    try std.testing.expect(runs >= 2);
+}
+
 /// Loads `<dir>/quickpack.yaml`, falling back to `<dir>/.quickpack-adapted.yaml`,
 /// or `null` if neither exists.
 pub fn loadDepManifestNoIo(a: Allocator, dir: *const store.Dir) !?manifest.Manifest {

@@ -334,6 +334,82 @@ def path_change_keeps_builds_valid(p: Project) -> None:
     p.ok("verify")
 
 
+def git(folder: Path, *args: str) -> str:
+    ident = ("-c", "user.name=fixture", "-c", "user.email=fixture@example.invalid", "-c", "commit.gpgsign=false")
+    return subprocess.run(["git", *ident, *args], cwd=folder, check=True, capture_output=True, text=True).stdout.strip()
+
+
+def depend_on_commit(p: Project, dep: Path) -> None:
+    """Adds the folder `dep` as a dependency that comes from a commit on GitHub."""
+    git(dep, "init", "-q", "-b", "main")
+    git(dep, "add", "-A")
+    git(dep, "commit", "-qm", "one")
+    p.env.update(
+        QPK_GITHUB_API_URL="off",
+        GIT_CONFIG_COUNT="1",
+        GIT_CONFIG_KEY_0=f"url.file://{dep}.insteadOf",
+        GIT_CONFIG_VALUE_0="https://github.com/acme/dep.git",
+    )
+    p.deps["libs"]["dep"] = f"    source: github\n    repo: acme/dep\n    rev: {git(dep, 'rev-parse', 'HEAD')}\n"
+    p.write()
+
+
+def local_folder_of_a_package(p: Project) -> None:
+    """A package in a local folder names its neighbour from its own folder."""
+    p.package("near")
+    dep = p.depend("dep")
+    manifest = dep / "quickpack.yaml"
+    manifest.write_text(manifest.read_text() + "libs:\n  near:\n    source: path\n    path: ../pkg-near\n")
+    p.ok("install")
+    assert p.file("near", "data").exists(), "the neighbour is not installed"
+    lock = (p.dir / "quickpack.lock").read_bytes()
+    p.ok("install", "--frozen")
+    p.ok("clean")
+    p.ok("install", "--frozen")
+    p.ok("verify")
+    assert (p.dir / "quickpack.lock").read_bytes() == lock, "a frozen install changed the lock"
+
+
+def local_folder_of_a_fetched_package(p: Project) -> None:
+    (p.dir / "mine").mkdir()
+    (p.dir / "mine/data").write_text("of the project\n")
+    dep = p.package("dep")
+    manifest = dep / "quickpack.yaml"
+    manifest.write_text(manifest.read_text() + "libs:\n  other:\n    source: path\n    path: mine\n")
+    depend_on_commit(p, dep)
+    r = p.run("install")
+    assert r.returncode != 0 and "refusing 'other'" in r.stderr, f"install says: {r.stderr.strip()[-300:]}"
+    assert not p.file("other", "data").exists(), "a folder of the project was installed"
+
+
+def publish_needs_the_locked_files(p: Project) -> None:
+    depend_on_commit(p, p.package("dep"))
+    p.deps["libs"]["dep"] += "    patches: [fix.patch]\n"
+    p.write()
+    patch, manifest = p.dir / "fix.patch", p.dir / "quickpack.yaml"
+    patch.write_text("--- a/data\n+++ b/data\n@@ -1,1 +1,1 @@\n-v1\n+first\n")
+    p.ok("install")
+    p.ok("notices", "--write")
+    (p.dir / ".gitignore").write_text(".quickpack/\n.qpk-history/\n")
+    git(p.dir, "init", "-q", "-b", "main")
+
+    def publish(change: str) -> subprocess.CompletedProcess:
+        git(p.dir, "add", "-A")
+        git(p.dir, "commit", "-qm", change)
+        return p.run("publish", "--check")
+
+    r = publish("first")
+    assert r.returncode == 0, f"publish refuses a project that matches its lock: {r.stderr.strip()[-400:]}"
+    good = patch.read_text()
+    patch.write_text(good.replace("first", "second"))
+    r = publish("another patch")
+    assert r.returncode != 0 and "PatchDrift" in r.stderr, f"a changed patch: {r.stderr.strip()[-400:]}"
+    patch.write_text(good)
+    manifest.write_text(manifest.read_text().replace("version: 0.1.0", "version: 0.2.0"))
+    r = publish("another version")
+    assert r.returncode != 0 and "run `qpk lock`" in r.stderr, f"a changed manifest: {r.stderr.strip()[-400:]}"
+
+
 CASES = (
     update_keeps_builds,
     named_update_keeps_builds,
@@ -356,6 +432,9 @@ CASES = (
     verify_after_changed_build,
     install_after_changed_build,
     path_change_keeps_builds_valid,
+    local_folder_of_a_package,
+    local_folder_of_a_fetched_package,
+    publish_needs_the_locked_files,
 )
 
 

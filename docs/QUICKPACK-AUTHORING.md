@@ -55,6 +55,8 @@ Key conventions:
 - Document every exported C function or `extern const` symbol with an immediately preceding `//` or `/* ... */` comment (no blank line between the comment and the declaration).
 - Set `package.standalone: false` in a package that only works inside its own repository. `qpk` then refuses to install it and says so. A project can still take its source with `source_only: true` on the dependency.
 - In a project, `files:` on a Git dependency lists the paths of the repository to install. For Quicksilver's own packages, the list in the installed commit (`scripts/qpk-paths.tsv`) replaces it. `qpk` does not install other paths that you add there, and prints a note for each one.
+- A dependency with `source: path` works in your own project, and in a package that is itself a local folder. There the path starts at the folder of that package. `qpk` refuses it in every other package.
+- After each change of `quickpack.yaml`, the version included, run `qpk lock` and commit `quickpack.lock`. `qpk publish` makes the same check as `qpk install --frozen` on the files of the commit, and stops if the manifest or a patch does not match the lock.
 
 ### Model Engine Package with Optional Weights & Recipes (`kind: model`)
 

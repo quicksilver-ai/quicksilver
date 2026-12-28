@@ -85,6 +85,18 @@ pub fn checkFingerprint(
     fixed_builds: ?bool,
     command: []const u8,
 ) !FingerprintMatch {
+    return checkFingerprintInDir(lf, m, triple, fixed_builds, command, fsopen.CWD);
+}
+
+/// `checkFingerprint` for the project in the folder `project_fd`.
+pub fn checkFingerprintInDir(
+    lf: *const manifest.Lockfile,
+    m: *manifest.Manifest,
+    triple: manifest.TargetTriple,
+    fixed_builds: ?bool,
+    command: []const u8,
+    project_fd: fsopen.Fd,
+) !FingerprintMatch {
     const a = lf.allocator;
     try lock_reader.requireCurrentVersion(lf, command, manifest.LOCK_FILE);
 
@@ -105,7 +117,7 @@ pub fn checkFingerprint(
         _ = try manifest.validateLockedPin(e);
     }
 
-    if (try sec.checkFingerprintInDir(a, m, fsopen.CWD, fixed_builds)) |hit| {
+    if (try sec.checkFingerprintInDir(a, m, project_fd, fixed_builds)) |hit| {
         return .{
             .expected = hit.expected,
             .inputs = hit.inputs,
@@ -187,6 +199,8 @@ fn buildInputs(
                 else => return error.InvalidTransitiveManifest,
             };
             if (parent_m_opt) |*pm| {
+                errdefer pm.deinit();
+                try dep_manifest.anchorPaths(a, pm, .ofEntry(parent_entry));
                 var matched_idx: ?usize = null;
                 for (pm.deps.items, 0..) |*child_dep, idx| {
                     if (std.mem.eql(u8, child_dep.name, e.name)) {
@@ -291,20 +305,17 @@ pub fn checkEntryBuiltMatches(
 
 pub const Replay = enum { warm, stage };
 
-/// Only absence permits a cold install. Check every remaining object and patch
-/// in `sec` before allowing the caller to stage anything, even after the first miss.
-/// On a warm replay, read each installed package manifest from the store and
-/// verify every transitive edge by `bindEdge` rule 2.
-pub fn preflight(
-    io: std.Io,
+/// The part of `preflight` that needs only the project in the folder `project_fd`: its own
+/// dependencies match `sec`, every pin is valid, and every patch file is the locked one.
+/// `qpk publish` runs it on the files of the commit.
+pub fn preflightProject(
     lf: *const manifest.Lockfile,
     sec: *const manifest.LockSection,
     m: *const manifest.Manifest,
     triple: manifest.TargetTriple,
     expected: [64]u8,
-    offline: bool,
-    shared_store_home_opt: ?home_env_mod.HomeEnv,
-) !Replay {
+    project_fd: fsopen.Fd,
+) !void {
     const a = lf.allocator;
     try lock_reader.requireCurrentVersion(lf, "qpk", manifest.LOCK_FILE);
     const locked = sec.resolution orelse {
@@ -336,6 +347,44 @@ pub fn preflight(
         const entry_key = entry.slotKey() orelse return error.UnboundEdge;
         if (!std.mem.eql(u8, &want_key, &entry_key)) return error.UnboundEdge;
     }
+    for (sec.entries.items) |*e| {
+        _ = try manifest.validateLockedPin(e);
+        for (e.patches.items) |patch| {
+            const outcome = try patchsrc.verifyLockedPatch(a, project_fd, patch.path, patch.sha256);
+            if (outcome != .ok) {
+                patchsrc.printMismatch("qpk: ", patch.path);
+                std.debug.print(": sha256={s} for ", .{patch.sha256});
+                try reportSection(a, sec, e, m.name);
+                std.debug.print("\n", .{});
+                return error.PatchDrift;
+            }
+        }
+    }
+}
+
+/// Only absence permits a cold install. Check every remaining object and patch
+/// in `sec` before allowing the caller to stage anything, even after the first miss.
+/// On a warm replay, read each installed package manifest from the store and
+/// verify every transitive edge by `bindEdge` rule 2.
+pub fn preflight(
+    io: std.Io,
+    lf: *const manifest.Lockfile,
+    sec: *const manifest.LockSection,
+    m: *const manifest.Manifest,
+    triple: manifest.TargetTriple,
+    expected: [64]u8,
+    offline: bool,
+    shared_store_home_opt: ?home_env_mod.HomeEnv,
+) !Replay {
+    const a = lf.allocator;
+    try preflightProject(lf, sec, m, triple, expected, fsopen.CWD);
+
+    // Borrowed single-section Lockfile view for `bindEdgeReplay` (never deinit'd).
+    const sec_view: manifest.Lockfile = .{
+        .allocator = a,
+        .entries = sec.entries,
+        .resolution = sec.resolution,
+    };
 
     var replay: Replay = .warm;
     var first_missing_idx: ?usize = null;
@@ -359,17 +408,6 @@ pub fn preflight(
         null;
     defer if (rec_opt) |*r| r.deinit();
     for (sec.entries.items, 0..) |*e, entry_idx| {
-        _ = try manifest.validateLockedPin(e);
-        for (e.patches.items) |patch| {
-            const outcome = try patchsrc.verifyLockedPatch(a, fsopen.CWD, patch.path, patch.sha256);
-            if (outcome != .ok) {
-                patchsrc.printMismatch("qpk: ", patch.path);
-                std.debug.print(": sha256={s} for ", .{patch.sha256});
-                try reportSection(a, sec, e, m.name);
-                std.debug.print("\n", .{});
-                return error.PatchDrift;
-            }
-        }
         const st = st_opt orelse {
             if (first_missing_idx == null) first_missing_idx = entry_idx;
             replay = .stage;
@@ -481,6 +519,7 @@ pub fn preflight(
                 };
                 defer if (child_m_opt) |*cm| cm.deinit();
                 if (child_m_opt) |*child_m| {
+                    try dep_manifest.anchorPaths(a, child_m, .ofEntry(e));
                     for (child_m.deps.items) |*child_dep| {
                         if (child_dep.optional) continue;
                         if (!child_dep.matchesEndpoint(triple.backend)) continue;
@@ -540,6 +579,56 @@ test "error-path: formatHashMismatchDiagAlloc" {
         }
     }.runDiag, .{});
     try std.testing.expect(runs >= 2);
+}
+
+test "error-path: checkFingerprintInDir, preflightProject" {
+    const qsgate = @import("qsgate");
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "fix.patch", .data = "one\n" });
+    const root = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer gpa.free(root);
+    var project = try fsopen.openDir(gpa, fsopen.CWD, root, .{ .source = .typed, .max_bytes = 0 });
+    defer project.close();
+
+    var m = try manifest.Manifest.parseFromYaml(gpa, "package:\n  name: app\n  version: 0.1.0\n");
+    defer m.deinit();
+    var lf = manifest.Lockfile.init(gpa);
+    defer lf.deinit();
+    const triple: manifest.TargetTriple = .{ .backend = "cpu", .os = "macos", .arch = "arm64" };
+    try lf.upsertSection(try manifest.LockSection.initCopy(gpa, "cpu/macos/arm64", "cpu", "macos", "arm64"));
+    const sec = lf.findSectionMut("cpu/macos/arm64").?;
+    var patches: std.ArrayListUnmanaged(manifest.LockedPatch) = .empty;
+    try patches.append(gpa, .{ .path = try gpa.dupe(u8, "fix.patch"), .sha256 = try gpa.dupe(u8, &fsopen.sha256BytesHex("one\n")) });
+    try sec.entries.append(gpa, .{
+        .name = try gpa.dupe(u8, "dep"),
+        .kind = .lib,
+        .source = .path,
+        .resolved = try gpa.dupe(u8, "path:../dep"),
+        .base_identity_sha256 = try gpa.dupe(u8, manifest.BASE_INPUTS_PREFIX ++ "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"),
+        .patches = patches,
+        .sha256 = try gpa.dupe(u8, manifest.TREE_DIGEST_PREFIX ++ "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+    });
+    sec.resolution = try sec.fingerprint(gpa, &m, false, try manifest.LockSection.prepareInputsInDir(&m, project.fd));
+
+    const runs = try qsgate.run(struct {
+        fn body(a: Allocator, lock: *const manifest.Lockfile, project_m: *manifest.Manifest, t: manifest.TargetTriple, fd: fsopen.Fd) !void {
+            var view = lock.*;
+            view.allocator = a;
+            const fm = try checkFingerprintInDir(&view, project_m, t, null, "qpk publish", fd);
+            try preflightProject(&view, fm.section, project_m, t, fm.expected, fd);
+        }
+    }.body, .{ &lf, &m, triple, project.fd });
+    try std.testing.expect(runs >= 2);
+
+    // The patch in the project folder is not the locked one any more.
+    try tmp.dir.writeFile(io, .{ .sub_path = "fix.patch", .data = "two\n" });
+    const fm = try checkFingerprintInDir(&lf, &m, triple, null, "qpk publish", project.fd);
+    try std.testing.expectError(error.PatchDrift, preflightProject(&lf, fm.section, &m, triple, fm.expected, project.fd));
+    sec.resolution = @splat('0');
+    try std.testing.expectError(error.ResolutionDrift, checkFingerprintInDir(&lf, &m, triple, null, "qpk publish", project.fd));
 }
 
 test "error-path: checkEntryBuiltMatches, recordBuildInputs" {

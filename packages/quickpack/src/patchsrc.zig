@@ -121,7 +121,7 @@ pub fn readWithMaxAndHook(
     max_bytes: usize,
     on_fs_access: ?*usize,
 ) Error!Result {
-    if (!manifest.isSafeRelPath(path)) return Error.InvalidPatchPath;
+    if (!manifest.isSafeSubdir(path)) return Error.InvalidPatchPath;
 
     if (on_fs_access) |cnt| cnt.* += 1;
     const bytes = fsopen.readAlloc(allocator, project_fd, path, .{
@@ -213,6 +213,47 @@ test "patchsrc: lexical L3 refuses absolute and traversal paths with zero filesy
         readWithHook(a, fsopen.CWD, "../escape.patch", &fs_calls),
     );
     try std.testing.expectEqual(@as(usize, 0), fs_calls);
+}
+
+test "one path rule for the files that a manifest names" {
+    const a = std.testing.allocator;
+    const long: [513]u8 = @splat('a');
+    const cases = [_]struct { path: []const u8, ok: bool }{
+        .{ .path = "patches/fix.patch", .ok = true },
+        .{ .path = ".github/fix.patch", .ok = true },
+        .{ .path = "../fix.patch", .ok = false },
+        .{ .path = "a:b", .ok = false },
+        .{ .path = "a/.git/b", .ok = false },
+        .{ .path = "a/GIT~1/b", .ok = false },
+        .{ .path = &long, .ok = false },
+    };
+    for (cases) |case| {
+        inline for (.{
+            "patches:\n      - \"{s}\"",
+            "patches:\n      - path: \"{s}\"",
+            "patches:\n      - path: fix.patch\n        replace: \"{s}\"",
+            "adapter: \"{s}\"",
+            "adapter:\n      shim: \"{s}\"",
+        }) |form| {
+            const field = try std.fmt.allocPrint(a, form, .{case.path});
+            defer a.free(field);
+            const yaml = try std.fmt.allocPrint(a, "package:\n  name: app\nlibs:\n  dep:\n    source: path\n    path: dep\n    {s}\n", .{field});
+            defer a.free(yaml);
+            if (manifest.Manifest.parseFromYaml(a, yaml)) |m_val| {
+                var m = m_val;
+                m.deinit();
+                if (!case.ok) std.debug.print("accepted: {s}\n", .{field});
+                try std.testing.expect(case.ok);
+            } else |err| {
+                if (case.ok) return err;
+            }
+        }
+        if (!case.ok) {
+            var fs_calls: usize = 0;
+            try std.testing.expectError(Error.InvalidPatchPath, readWithHook(a, fsopen.CWD, case.path, &fs_calls));
+            try std.testing.expectEqual(@as(usize, 0), fs_calls);
+        }
+    }
 }
 
 test "patchsrc: refuses FIFO, oversize > 16 MiB, and symlinks at leaf or subdir" {

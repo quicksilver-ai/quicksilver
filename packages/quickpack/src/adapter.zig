@@ -396,6 +396,11 @@ pub const AdapterOverlay = struct {
         self.extra_deps.deinit(a);
     }
 
+    pub fn namesLocalFolder(self: *const AdapterOverlay) bool {
+        for (self.extra_deps.items) |*ed| if (ed.source == .path) return true;
+        return false;
+    }
+
     /// Returns indices into `self.extra_deps` sorted by `ExtraDep.order` (total order
     /// over all fields). Shared by serialization, synthesis, and `baseIdentityDigest`.
     pub fn sortedExtraDepIndices(self: *const AdapterOverlay, a: Allocator) Allocator.Error![]usize {
@@ -497,8 +502,8 @@ pub const AdapterOverlay = struct {
             ov.header = try a.dupe(u8, s);
         }
         if (map.getOptionalNullableString("shim", null) catch return error.InvalidAdapter) |s| {
-            if (!manifest.isSafeRelPath(s)) return error.InvalidAdapter;
             if (manifest.hasGitMetadataSegment(s)) return error.GitMetadataPath;
+            if (!manifest.isSafeSubdir(s)) return error.InvalidAdapter;
             ov.shim = try a.dupe(u8, s);
         }
         if (map.get("env")) |env_val| {
@@ -1326,7 +1331,7 @@ fn wrapBuildCommandForSubdirAlloc(a: Allocator, subdir: []const u8, bc: *const m
             defer cmd.deinit(a);
             for (args, 0..) |arg, idx| {
                 if (idx > 0) try cmd.append(a, ' ');
-                // Unquoted, so `zig_preflight.commandUsesZig` still recognizes it.
+                // Unquoted. This text is part of each saved build approval, so it must not change.
                 if (idx == 0 and std.mem.eql(u8, arg, "zig")) {
                     try cmd.appendSlice(a, "zig");
                     continue;

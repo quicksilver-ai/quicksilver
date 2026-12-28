@@ -188,7 +188,7 @@ For `qpk install`, these packages need Zig:
 - a package that you name by short name;
 - a `backend:` spec;
 - a `github:quicksilver-ai/quicksilver` dependency whose subdir is `packages/quickserve` or `packages/quickdevice`;
-- a dependency whose `build:` in your `quickpack.yaml` runs `zig`.
+- a dependency whose `build:` in your `quickpack.yaml` names `zig`: a word of the command is `zig` or a path that ends in `/zig`.
 
 qpk does not check a third-party package that declares its Zig build only in its own `quickpack.yaml`. That build fails later if Zig is missing. qpk uses the first `zig` it finds, on `PATH` first and then in the command folder. A wrong version on `PATH` fails, even if the command folder has Zig 0.17.1. If qpk finds no `zig`, it stops with `ZigToolchainMissing`. If it finds another version, it stops with `ZigVersionMismatch`. In both cases it prints how to install Zig. When qpk finds Zig only in the command folder, it puts that folder first on the build `PATH`.
 

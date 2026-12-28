@@ -264,7 +264,7 @@ pub fn isSafePatchSourcePath(p: []const u8) bool {
     if (rest.len == 0) return false;
     var it = std.mem.splitScalar(u8, rest, '/');
     while (it.next()) |seg| {
-        if (seg.len == 0 or std.mem.eql(u8, seg, ".") or std.mem.eql(u8, seg, "..")) return false;
+        if (seg.len == 0 or std.mem.eql(u8, seg, ".") or std.mem.eql(u8, seg, "..") or isGitMetadataSegment(seg)) return false;
     }
     return true;
 }
@@ -310,6 +310,7 @@ pub fn hasGitMetadataSegment(p: []const u8) bool {
 /// Validates safe monorepo/archive `subdir` paths strictly against path traversal and git pathspec injection:
 /// rejects empty/overlong paths, leading `/` or `-`, `\`, NUL/control chars, `:`, empty segments (`//` or trailing `/`),
 /// `.` / `..` segments, and `.git` metadata directory targeting (case-insensitive, trailing dots/spaces, and `git~<digits>`).
+/// It is also the one rule for the files that a manifest or a lock names: `patches:`, `adapter:` and `shim:`.
 pub fn isSafeSubdir(p: []const u8) bool {
     if (p.len == 0 or p.len > 512) return false;
     if (p[0] == '/' or p[0] == '-') return false;
@@ -492,6 +493,25 @@ pub const BuildCommandView = union(enum) {
         };
     }
 
+    /// True when any word of the command is `zig` or a path to a file named `zig`. This is the one
+    /// rule for the Zig version check. It can also match a plain argument, which only adds a check.
+    pub fn usesZig(self: BuildCommandView) bool {
+        return switch (self) {
+            .shell => |cmd| textNamesZig(cmd),
+            .exec => |args| for (args) |arg| {
+                if (textNamesZig(arg)) break true;
+            } else false,
+        };
+    }
+
+    fn textNamesZig(text: []const u8) bool {
+        var words = std.mem.tokenizeAny(u8, text, " \t\r\n;&|(){}<>'\"`$=\\");
+        while (words.next()) |word| {
+            if (std.mem.eql(u8, std.fs.path.basenamePosix(word), "zig")) return true;
+        }
+        return false;
+    }
+
     /// Feeds the command into the single `command` slot of `qpk-build-v4` (#1274).
     /// - `.shell`: hashed identically to legacy `hashField(h, cmd)` (zero permit churn).
     /// - `.exec`: domain-tagged `"argv\x00"` + length-framed args inside one length-prefixed
@@ -613,20 +633,6 @@ pub const BuildCommand = union(enum) {
         }
     }
 
-    pub fn usesZig(self: *const BuildCommand) bool {
-        switch (self.*) {
-            .shell => |s| {
-                const trimmed = std.mem.trim(u8, s, " \t\r\n");
-                return std.mem.eql(u8, trimmed, "zig") or
-                    std.mem.startsWith(u8, trimmed, "zig ") or
-                    std.mem.indexOf(u8, trimmed, " zig ") != null or
-                    std.mem.indexOf(u8, trimmed, "&& zig ") != null or
-                    std.mem.indexOf(u8, trimmed, "; zig ") != null;
-            },
-            .exec => |args| return args.len > 0 and std.mem.eql(u8, args[0], "zig"),
-        }
-    }
-
     pub fn hashTagged(self: *const BuildCommand, h: *std.crypto.hash.sha2.Sha256, tag: []const u8) void {
         switch (self.*) {
             .shell => |s| hashTaggedBytes(h, tag, s),
@@ -658,10 +664,10 @@ pub const BuildSpec = union(enum) {
 
     pub fn usesZig(self: *const BuildSpec) bool {
         return switch (self.*) {
-            .direct => |*c| c.usesZig(),
-            .by_os => |*m| (if (m.macos) |*c| c.usesZig() else false) or
-                (if (m.linux) |*c| c.usesZig() else false) or
-                (if (m.default) |*c| c.usesZig() else false),
+            .direct => |*c| c.view().usesZig(),
+            .by_os => |*m| (if (m.macos) |*c| c.view().usesZig() else false) or
+                (if (m.linux) |*c| c.view().usesZig() else false) or
+                (if (m.default) |*c| c.view().usesZig() else false),
         };
     }
 
@@ -1220,7 +1226,7 @@ pub fn parsePatchList(a: Allocator, list: []const qsyaml.Node, dst: *std.ArrayLi
         switch (item) {
             .scalar => {
                 const p_str = item.asString("patches", null) catch return error.InvalidPatch;
-                if (!isSafeRelPath(p_str)) return error.InvalidPatch;
+                if (!isSafeSubdir(p_str)) return error.InvalidPatch;
                 const p_d = try a.dupe(u8, p_str);
                 errdefer a.free(p_d);
                 try dst.append(a, .{ .path = p_d, .replace = null });
@@ -1231,10 +1237,10 @@ pub fn parsePatchList(a: Allocator, list: []const qsyaml.Node, dst: *std.ArrayLi
                 const s_opt = pmap.getOptionalString("src", null) catch return error.InvalidPatch;
                 if (p_opt != null and s_opt != null) return error.InvalidPatch;
                 const p_str = p_opt orelse s_opt orelse return error.InvalidPatch;
-                if (!isSafeRelPath(p_str)) return error.InvalidPatch;
+                if (!isSafeSubdir(p_str)) return error.InvalidPatch;
                 const rep_opt = pmap.getOptionalString("replace", null) catch return error.InvalidPatch;
                 if (rep_opt) |rs| {
-                    if (!isSafeRelPath(rs)) return error.InvalidPatch;
+                    if (!isSafeSubdir(rs)) return error.InvalidPatch;
                 }
                 const p_d = try a.dupe(u8, p_str);
                 errdefer a.free(p_d);
@@ -1320,6 +1326,9 @@ pub const DepSpec = struct {
     /// Build-time dependency needed only when building the declaring package from source (#1784).
     /// Skipped (not fetched, built, or locked) when the parent package is satisfied by a ready-built archive.
     source_only: bool = false,
+    /// Set by `dep_manifest.anchorPaths`: `path` and the local folders of the adapter are ones that
+    /// the declaring package may name, relative to the project. The installer refuses others.
+    path_anchored: bool = false,
     size: ?[]u8 = null,
     endpoints: std.ArrayListUnmanaged([]u8) = .empty,
     adapter_recipe: ?[]u8 = null,
@@ -1362,6 +1371,7 @@ pub const DepSpec = struct {
             .archive_limits = self.archive_limits,
             .optional = self.optional,
             .source_only = self.source_only,
+            .path_anchored = self.path_anchored,
         };
         errdefer out.deinit(a);
         if (self.size) |s| out.size = try a.dupe(u8, s);
@@ -2366,7 +2376,7 @@ fn parseDepFromMap(
         switch (ad_val.*) {
             .scalar => {
                 const recipe = ad_val.asString("adapter", null) catch return error.InvalidAdapter;
-                if (!isSafeRelPath(recipe)) return error.InvalidAdapter;
+                if (!isSafeSubdir(recipe)) return error.InvalidAdapter;
                 try setOptDup(a, &dep.adapter_recipe, recipe);
             },
             .map => |*amap| {
@@ -3918,10 +3928,10 @@ fn parsePackagesMap(
                 const pm = item.asMap("patches", null) catch return error.InvalidLockfile;
                 pm.expectOnly(&LOCK_PATCH_KEYS, null) catch return error.InvalidLockfile;
                 const pp = pm.getString("path", null) catch return error.InvalidLockfile;
-                if (schema == .v4 or schema == .v5) {
-                    if (!isSafeRelPath(pp)) return error.InvalidPatch;
-                } else {
-                    if (!isSafePatchSourcePath(pp)) return error.InvalidPatch;
+                const safe = if (schema == .v4 or schema == .v5) isSafeSubdir(pp) else isSafePatchSourcePath(pp);
+                if (!safe) {
+                    std.debug.print("qpk: {s}: the path of a patch of '{s}' is not allowed; rename the patch file, change it in quickpack.yaml and run `qpk lock`\n", .{ LOCK_FILE, name });
+                    return error.InvalidPatch;
                 }
                 const ps = pm.getString("sha256", null) catch return error.InvalidLockfile;
                 if (!validDigest(ps)) return error.InvalidLockfile;
@@ -5432,6 +5442,34 @@ test "error-path: validatePackageName" {
         }
     }.runCheck, .{});
     try std.testing.expect(runs >= 2);
+}
+
+test "a build command that names zig in any form gets the Zig version check" {
+    const View = BuildCommandView;
+    var wrong: usize = 0;
+    for ([_]struct { View, bool }{
+        .{ .{ .shell = "zig build -Doptimize=ReleaseFast" }, true },
+        .{ .{ .shell = "mkdir -p out && zig build" }, true },
+        .{ .{ .shell = "sh -c 'zig build'" }, true },
+        .{ .{ .shell = "(zig build)" }, true },
+        .{ .{ .shell = "make;zig build" }, true },
+        .{ .{ .shell = "make\nzig build" }, true },
+        .{ .{ .shell = "/opt/tools/zig build" }, true },
+        .{ .{ .shell = "CC=\"zig cc\" make" }, true },
+        .{ .{ .exec = &.{ "zig", "build" } }, true },
+        .{ .{ .exec = &.{ "/opt/tools/zig", "build" } }, true },
+        .{ .{ .exec = &.{ "env", "zig", "build" } }, true },
+        .{ .{ .exec = &.{ "sh", "-c", "zig build" } }, true },
+        .{ .{ .shell = "make -j4" }, false },
+        .{ .{ .shell = "cp zig-out/lib/a.zig zigzag" }, false },
+        .{ .{ .exec = &.{ "make", "zig-out" } }, false },
+        .{ .{ .exec = &.{} }, false },
+    }, 0..) |row, i| {
+        if (row[0].usesZig() == row[1]) continue;
+        wrong += 1;
+        std.debug.print("row {d}: usesZig is not {}\n", .{ i, row[1] });
+    }
+    try std.testing.expectEqual(@as(usize, 0), wrong);
 }
 
 test "error-path: BuildCommand.parseFromNode, BuildCommand.clone, BuildSpec.parseFromNode, BuildSpec.clone, BuildSpec.fromShellAlloc" {

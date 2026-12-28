@@ -1552,46 +1552,21 @@ test "quickpack.transitive: 3-package DAG, diamond match, diamond conflict, 2-no
         .data = "pub const b_ver = \"1.3.0\";\n",
     });
 
-    const pkg_a_yaml = try std.fmt.allocPrint(
-        alloc,
-        "package:\n  name: pkg_a\n  version: 1.0.0\n  license: MIT\nlibs:\n  pkg_b:\n    source: path\n    path: {s}/repos/pkg_b\n    version: \"^1.2.0\"\n",
-        .{root},
-    );
-    defer alloc.free(pkg_a_yaml);
+    const pkg_a_yaml = "package:\n  name: pkg_a\n  version: 1.0.0\n  license: MIT\nlibs:\n  pkg_b:\n    source: path\n    path: ../pkg_b\n    version: \"^1.2.0\"\n";
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "repos/pkg_a/quickpack.yaml", .data = pkg_a_yaml });
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "repos/pkg_a/src/a.zig", .data = "pub const a = 1;\n" });
 
-    const pkg_c_yaml = try std.fmt.allocPrint(
-        alloc,
-        "package:\n  name: pkg_c\n  version: 1.0.0\n  license: MIT\nlibs:\n  pkg_b:\n    source: path\n    path: {s}/repos/pkg_b\n    version: \">=1.0.0 <1.5.0\"\n",
-        .{root},
-    );
-    defer alloc.free(pkg_c_yaml);
+    const pkg_c_yaml = "package:\n  name: pkg_c\n  version: 1.0.0\n  license: MIT\nlibs:\n  pkg_b:\n    source: path\n    path: ../pkg_b\n    version: \">=1.0.0 <1.5.0\"\n";
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "repos/pkg_c/quickpack.yaml", .data = pkg_c_yaml });
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "repos/pkg_c/src/c.zig", .data = "pub const c = 2;\n" });
 
-    const pkg_conflict_yaml = try std.fmt.allocPrint(
-        alloc,
-        "package:\n  name: pkg_conflict\n  version: 1.0.0\n  license: MIT\nlibs:\n  pkg_b:\n    source: path\n    path: {s}/repos/pkg_b\n    version: \"^2.0.0\"\n",
-        .{root},
-    );
-    defer alloc.free(pkg_conflict_yaml);
+    const pkg_conflict_yaml = "package:\n  name: pkg_conflict\n  version: 1.0.0\n  license: MIT\nlibs:\n  pkg_b:\n    source: path\n    path: ../pkg_b\n    version: \"^2.0.0\"\n";
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "repos/pkg_conflict/quickpack.yaml", .data = pkg_conflict_yaml });
 
-    const cyc_a_yaml = try std.fmt.allocPrint(
-        alloc,
-        "package:\n  name: cyc_a\n  version: 1.0.0\n  license: MIT\nlibs:\n  cyc_b:\n    source: path\n    path: {s}/repos/cyc_b\n    version: \"^1.0.0\"\n",
-        .{root},
-    );
-    defer alloc.free(cyc_a_yaml);
+    const cyc_a_yaml = "package:\n  name: cyc_a\n  version: 1.0.0\n  license: MIT\nlibs:\n  cyc_b:\n    source: path\n    path: ../cyc_b\n    version: \"^1.0.0\"\n";
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "repos/cyc_a/quickpack.yaml", .data = cyc_a_yaml });
 
-    const cyc_b_yaml = try std.fmt.allocPrint(
-        alloc,
-        "package:\n  name: cyc_b\n  version: 1.1.0\n  license: MIT\nlibs:\n  cyc_a:\n    source: path\n    path: {s}/repos/cyc_a\n    version: \"^1.0.0\"\n",
-        .{root},
-    );
-    defer alloc.free(cyc_b_yaml);
+    const cyc_b_yaml = "package:\n  name: cyc_b\n  version: 1.1.0\n  license: MIT\nlibs:\n  cyc_a:\n    source: path\n    path: ../cyc_a\n    version: \"^1.0.0\"\n";
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "repos/cyc_b/quickpack.yaml", .data = cyc_b_yaml });
 
     // 1. 3-package DAG + Diamond match (`app -> pkg_a -> pkg_b`, `app -> pkg_c -> pkg_b`).
@@ -9371,7 +9346,7 @@ test "#953: dep target: refused, triple-only Lock v4 sections, earlier-v4 policy
         defer alloc.free(data_p);
         try cwd.writeFile(io, .{ .sub_path = data_p, .data = pkg_name });
     }
-    const parent_yaml = try std.fmt.allocPrint(alloc,
+    const parent_yaml =
         \\package:
         \\  name: parent
         \\  version: 1.0.0
@@ -9379,11 +9354,10 @@ test "#953: dep target: refused, triple-only Lock v4 sections, earlier-v4 policy
         \\kernels:
         \\  trans_metal:
         \\    source: path
-        \\    path: {s}/trans_metal
+        \\    path: ../trans_metal
         \\    endpoints: [metal]
         \\
-    , .{pkgs_root});
-    defer alloc.free(parent_yaml);
+    ;
     const parent_m_path = try std.fmt.allocPrint(alloc, "{s}/parent/quickpack.yaml", .{pkgs_root});
     defer alloc.free(parent_m_path);
     try cwd.writeFile(io, .{ .sub_path = parent_m_path, .data = parent_yaml });
