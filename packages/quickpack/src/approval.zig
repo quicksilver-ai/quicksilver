@@ -31,6 +31,12 @@ pub const Request = struct {
         try self.digests.append(a, token);
     }
 
+    /// Forgets the builds of a pass that is started again.
+    pub fn clear(self: *Request) void {
+        self.digest = null;
+        self.digests.clearRetainingCapacity();
+    }
+
     pub fn recordedSlice(self: *const Request) []const [64]u8 {
         if (self.digests.items.len > 0) return self.digests.items;
         if (self.digest) |*d| return @as(*const [1][64]u8, d)[0..];

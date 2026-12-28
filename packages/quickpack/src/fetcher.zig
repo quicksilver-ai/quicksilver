@@ -1287,6 +1287,8 @@ pub const InstallOptions = struct {
     /// Internal: optional out-slot populated with the missing 64-hex digest on offline `StoreMiss`
     /// so `GraphResolver` can emit the full forward dependency chain without truncation.
     offline_miss_digest: ?*[64]u8 = null,
+    /// Internal: what the fetch learned about the files, for `mayServe`.
+    facts: ?*SlotFacts = null,
 };
 
 fn parentDirOf(path: []const u8) []const u8 {
@@ -3398,6 +3400,41 @@ pub const ByteSource = enum {
     unsigned_allowed,
 };
 
+/// What this run knows about the files of a package. The default is for files that were there before.
+pub const SlotFacts = struct {
+    /// They came from a release whose signature this run verified.
+    verified_release: bool = false,
+    /// The package is not made to be used on its own.
+    internal: bool = false,
+};
+
+/// What a dependency asks of files that it did not fetch itself.
+const SlotNeed = struct {
+    signed_release: bool,
+    /// False for `source_only`, which may use an internal package.
+    standalone: bool,
+
+    fn of(dep: *const manifest.DepSpec, source: ByteSource) SlotNeed {
+        return .{ .signed_release = source == .signed_release, .standalone = !dep.source_only };
+    }
+};
+
+/// The one rule for reuse (#1550): files serve a dependency only if it could have fetched them itself.
+/// Otherwise the result would depend on the order of the dependencies.
+fn mayServe(facts: SlotFacts, need: SlotNeed) enum { yes, not_signed, not_standalone } {
+    if (need.signed_release and !facts.verified_release) return .not_signed;
+    if (need.standalone and facts.internal) return .not_standalone;
+    return .yes;
+}
+
+fn refuseInternal(name: []const u8) FetchError {
+    std.debug.print(
+        "qpk: '{s}' is an internal package and cannot be installed on its own; its README says how it is used\n",
+        .{name},
+    );
+    return FetchError.NotStandalonePackage;
+}
+
 /// The `owner/repo` on GitHub that a git dependency names, for `github:` and git URLs alike.
 fn publisherSlug(dep: *const manifest.DepSpec) ?[]const u8 {
     return switch (dep.source) {
@@ -4489,14 +4526,15 @@ pub fn installDepWithOptions(
     const eff_commit: ?[]const u8 = if (bound) |b| b.commit else null;
     const eff_fetch_ref: ?[]const u8 = if (bound) |b| b.fetch_ref else null;
     const eff_bound_tag: ?[]const u8 = if (bound) |b| b.tag else null;
-    const needs_signed_release = if (bound) |b| b.source == .signed_release else false;
+    const need: SlotNeed = .of(dep, if (bound) |b| b.source else .unsigned_allowed);
+    var facts: SlotFacts = .{};
     // The repository whose releases may hold this package. A git URL counts only when the edge or
     // the lock says so, because an unknown publisher's git URL always means the git checkout.
     const release_slug: ?[]const u8 = if (!releaseCanHold(dep))
         null
     else if (dep.source == .github)
         dep.repo
-    else if (needs_signed_release or options.locked_archive_sha256 != null)
+    else if (need.signed_release or options.locked_archive_sha256 != null)
         publisherSlug(dep)
     else
         null;
@@ -4604,7 +4642,7 @@ pub fn installDepWithOptions(
                 const eligible = if (options.offline)
                     true
                 else
-                    (!needs_signed_release and
+                    (mayServe(facts, need) != .not_signed and
                         !may_use_prebuilt and
                         std.mem.eql(u8, &locked_src, &locked_prep) and
                         options.locked_adapter == null and
@@ -4816,7 +4854,8 @@ pub fn installDepWithOptions(
                         if (sel_opt) |*sel| {
                             defer sel.deinit(allocator);
                             // The key was known when the edge was bound, but is gone now.
-                            if (needs_signed_release and !sel.signature_verified)
+                            facts.verified_release = sel.signature_verified;
+                            if (mayServe(facts, need) == .not_signed)
                                 return refuseUnsignedSource(dep, slug, tag_s, bound_sha, "has a release whose signature was not verified");
                             if (sel.selection_note.len > 0) {
                                 std.debug.print("qpk: {s}: {s}\n", .{ dep.name, sel.selection_note });
@@ -5011,7 +5050,7 @@ pub fn installDepWithOptions(
             }
 
             if (!fetched_from_release) {
-                if (needs_signed_release)
+                if (mayServe(facts, need) == .not_signed)
                     return refuseUnsignedSource(dep, release_slug orelse git_url, eff_bound_tag orelse target_ref, bound_sha, missing_release);
                 // As for a release closure, the consumer's adapter works on the package folder.
                 const package_only = dep.files.items.len == 0 or
@@ -5432,14 +5471,10 @@ pub fn installDepWithOptions(
         null;
 
     if (effective_pkg_manifest) |pm| {
-        if (!pm.standalone and !dep.source_only) {
-            std.debug.print(
-                "qpk: '{s}' is an internal package and cannot be installed on its own; its README says how it is used\n",
-                .{pm.name},
-            );
-            return FetchError.NotStandalonePackage;
-        }
+        facts.internal = !pm.standalone;
+        if (mayServe(facts, need) == .not_standalone) return refuseInternal(pm.name);
     }
+    if (options.facts) |out| out.* = facts;
 
     // For non-git sources (`hf`, `url`, `path`), a declared `dep.version` range stays a
     // post-fetch check on the package's declared manifest version (M26). It can only refuse.
@@ -5974,6 +6009,7 @@ const ResolvedNode = struct {
     /// Declared package manifest SemVer string, used ONLY for non-git (`path`/`url`/`hf`)
     /// post-fetch M26 range checks — never for git/github slot identity or sharing.
     non_git_declared_version: ?[]u8 = null,
+    facts: SlotFacts = .{},
     requirements: std.ArrayListUnmanaged(DepRequirement) = .empty,
 
     fn deinit(self: *ResolvedNode, a: Allocator) void {
@@ -6256,6 +6292,7 @@ const CachedSlot = struct {
     non_git_declared_version: ?[]u8 = null,
     /// The package name in the build key, if the tree is a finished build.
     built_as: ?[]u8 = null,
+    facts: SlotFacts = .{},
 
     fn deinit(self: *CachedSlot, a: Allocator) void {
         if (self.built_as) |n| a.free(n);
@@ -6322,8 +6359,13 @@ const GraphResolver = struct {
     /// Receipt entries of ready-built and reused packages captured during walk-cache fetches and promoted on `materializeWinningWalk`.
     walk_cache_receipt: ?receipt_mod.Receipt = null,
     walks_run: usize = 0,
+    /// Slots (by hex slot key) that need a signed release, with its tag, because one of their
+    /// dependencies does. It only grows, so the walks that it starts again come to an end.
+    signed_slots: std.StringHashMapUnmanaged([]u8) = .empty,
 
     // Per-walk mutable state (cleared on each restart walk):
+    /// A slot joined `signed_slots` after this walk had filled it from elsewhere.
+    start_over: bool = false,
     walk_lock: manifest.Lockfile,
     frames: std.ArrayListUnmanaged(Frame) = .empty,
     resolved_nodes: std.StringArrayHashMapUnmanaged(ResolvedNode) = .empty,
@@ -6374,11 +6416,27 @@ const GraphResolver = struct {
         self.conflict_groups.clearRetainingCapacity();
         self.installed_count = 0;
         self.needs_escalation = false;
+        self.start_over = false;
+        if (self.options.request) |request| request.clear();
+    }
+
+    fn walkStopped(self: *const GraphResolver) bool {
+        return self.needs_escalation or self.start_over;
     }
 
     fn deinit(self: *GraphResolver) void {
         const a = self.allocator;
+        // The recorded builds belong to the caller.
+        self.options.request = null;
         self.clearWalkState();
+        {
+            var sit = self.signed_slots.iterator();
+            while (sit.next()) |kv| {
+                a.free(kv.key_ptr.*);
+                a.free(kv.value_ptr.*);
+            }
+            self.signed_slots.deinit(a);
+        }
         self.walk_lock.deinit();
         self.frames.deinit(a);
         self.resolved_nodes.deinit(a);
@@ -6916,9 +6974,90 @@ const GraphResolver = struct {
         return dir;
     }
 
+    /// Notes that the slot needs the signed release behind `tag`, and starts the walk again.
+    fn requireSignedSlot(self: *GraphResolver, slot_key_hex: []const u8, tag: []const u8) Allocator.Error!void {
+        const a = self.allocator;
+        try self.signed_slots.ensureUnusedCapacity(a, 1);
+        const key = try a.dupe(u8, slot_key_hex);
+        errdefer a.free(key);
+        const tag_d = try a.dupe(u8, tag);
+        if (self.signed_slots.fetchRemove(slot_key_hex)) |old| {
+            a.free(old.key);
+            a.free(old.value);
+        }
+        self.signed_slots.putAssumeCapacity(key, tag_d);
+        self.start_over = true;
+    }
+
+    /// The manifest of a package in `store_root`, as its adapter shows it.
+    fn slotManifest(self: *const GraphResolver, store_root: []const u8, kind: manifest.DepKind, slot_name: []const u8, adapter_kind: ?[]const u8) FetchError!?manifest.Manifest {
+        const a = self.allocator;
+        var opened_stage = try store.Store.openRoot(a, store_root);
+        defer opened_stage.deinit(a);
+        const stage_store = switch (opened_stage) {
+            .ok => |*s| s,
+            .wrong_type => return FetchError.PathEscape,
+            .missing, .unreadable => return FetchError.IoFailed,
+        };
+        var opened_pkg = try stage_store.openPackage(kind, slot_name);
+        defer opened_pkg.deinit(a);
+        const pkg_dir = switch (opened_pkg) {
+            .ok => |*d| d,
+            .wrong_type => return FetchError.PathEscape,
+            .missing, .unreadable => return FetchError.IoFailed,
+        };
+        return dep_manifest.effectiveManifest(a, self.io, pkg_dir, adapter_kind) catch |err| switch (err) {
+            error.OutOfMemory => FetchError.OutOfMemory,
+            error.InvalidSubdir => FetchError.InvalidSubdir,
+            error.InvalidVersion => FetchError.InvalidVersion,
+            else => FetchError.InvalidTransitiveManifest,
+        };
+    }
+
+    /// Options for a fetch into the resolver's cache, where a slot is stored under its key.
+    fn cacheFetchOptions(self: *GraphResolver, bound: *const BoundEdge, cache_root: []const u8, slot_key_hex: []const u8, build_name: []const u8) InstallOptions {
+        return .{
+            .store_name = slot_key_hex,
+            .bound = bound,
+            .publishers = self.knownPublishers(),
+            .allow_update = self.options.allow_update,
+            .allow_resolution = self.options.allow_resolution and self.options.expected_fingerprint == null,
+            .expected_fingerprint = self.options.expected_fingerprint,
+            .hf_api_base = self.options.hf_api_base,
+            .hf_partial_dir = self.options.hf_partial_dir,
+            .lock_fd = self.options.lock_fd,
+            .store_root = cache_root,
+            .run_builds = false,
+            .build_name = build_name,
+            .report_skipped_builds = self.options.report_skipped_builds,
+            .approval_remedy = self.options.approval_remedy,
+            .approval_remedy_global = self.options.approval_remedy_global,
+            .approval_remedy_update = self.options.approval_remedy_update,
+            .enforce_approval = self.options.enforce_approval,
+            .request = null,
+            .target_triple = self.options.target_triple,
+            .section_key = self.options.section_key,
+            .sort_lists = self.options.sort_lists,
+            .inputs_digest = self.options.inputs_digest,
+            .tool_env = self.options.tool_env,
+            .home_env = self.options.home_env,
+            .build_path = self.options.build_path,
+            .git_listings = self.gitListings(),
+            .hf_revisions = self.hfRevisions(),
+            .release_listings = self.releaseListings(),
+            .global_store = self.options.global_store,
+            .offline = self.options.offline,
+            .clone_mode_reported = self.options.clone_mode_reported,
+            .github_api_url = self.options.github_api_url,
+            .from_source = self.options.from_source,
+            .prebuilt_host = self.options.prebuilt_host,
+            .section_build_mode = self.options.section_build_mode,
+        };
+    }
+
     fn drain(self: *GraphResolver) FetchError!void {
         while (self.frames.items.len > 0) {
-            if (self.needs_escalation) return;
+            if (self.walkStopped()) return;
             const frame = &self.frames.items[self.frames.items.len - 1];
             if (frame.next == frame.project.deps.items.len) {
                 frame.deinit(self.allocator);
@@ -7046,6 +7185,13 @@ const GraphResolver = struct {
         }
 
         const slot_key = manifest.slotKeyDigest(base_id, bound.commit);
+        const slot_key_hex_arr = std.fmt.bytesToHex(slot_key, .lower);
+        const slot_key_hex: []const u8 = &slot_key_hex_arr;
+        if (self.signed_slots.get(slot_key_hex)) |tag| {
+            bound.source = .signed_release;
+            if (bound.tag == null) bound.tag = try a.dupe(u8, tag);
+        }
+        const need: SlotNeed = .of(dep, bound.source);
         var buf: [128]u8 = undefined;
         const chosen = try self.slot(dep, base_id, slot_key, requester_from, want, is_transitive, &buf);
         const key: []const u8 = switch (chosen) {
@@ -7065,6 +7211,38 @@ const GraphResolver = struct {
         if (self.resolved_nodes.getPtr(key)) |existing| {
             // Non-git M26 check: even when sharing an existing path/url/hf slot, a declared range must hold.
             try self.checkNonGitRangeOnExisting(dep, existing, requester_from);
+            // A replay installs what the lock names, so only a resolution asks.
+            if (allow_res) {
+                if (existing.kept) {
+                    // A kept package was there before this run, so find out what is asked about it.
+                    var kept_m = try self.slotManifest(self.options.store_root, dep.kind, key, dep_manifest.adapterKindForEntry(&self.walk_lock, null, dep, key));
+                    if (kept_m) |*m| {
+                        defer m.deinit();
+                        existing.facts.internal = !m.standalone;
+                    }
+                    if (mayServe(existing.facts, need) == .not_signed) {
+                        // The signed release must hold the same files: a partial run never changes the
+                        // lock entry of a package that the user did not name.
+                        const kept_entry = self.walk_lock.findEntry(key) orelse return FetchError.IoFailed;
+                        var options = self.cacheFetchOptions(&bound, try self.ensureStagedCacheRoot(), slot_key_hex, key);
+                        options.facts = &existing.facts;
+                        var signed = try installDepWithOptions(a, self.io, dep, self.active_endpoint, options);
+                        defer signed.deinit(a);
+                        if (!optStrEql(signed.prepared_sha256, kept_entry.prepared_sha256)) {
+                            std.debug.print(
+                                "qpk: the signed release of '{s}' holds other files than the installed package; run `qpk update` to take the signed files\n",
+                                .{key},
+                            );
+                            return FetchError.HashMismatch;
+                        }
+                    }
+                }
+                switch (mayServe(existing.facts, need)) {
+                    .yes => {},
+                    .not_signed => return self.requireSignedSlot(slot_key_hex, bound.tag orelse return FetchError.UnboundEdge),
+                    .not_standalone => return refuseInternal(dep.name),
+                }
+            }
             try existing.appendRequirement(a, requester_from, want);
             const locked = self.walk_lock.findEntryMut(key) orelse return FetchError.IoFailed;
             const edge_from = try a.dupe(u8, requester_from);
@@ -7104,8 +7282,6 @@ const GraphResolver = struct {
             });
         }
 
-        const slot_key_hex_arr = std.fmt.bytesToHex(slot_key, .lower);
-        const slot_key_hex: []const u8 = &slot_key_hex_arr;
         const use_walk_cache = allow_res and !self.options.run_builds and self.options.request == null and self.options.install_weight == null;
 
         // Extract locked `prepared_sha256` / `source_sha256` from the snapshot for the exact
@@ -7156,6 +7332,7 @@ const GraphResolver = struct {
         var manifest_store_root: []const u8 = self.options.store_root;
         var manifest_pkg_name: []const u8 = key;
         var offline_miss_digest: [64]u8 = @splat('0');
+        var facts: SlotFacts = .{};
 
         if (use_walk_cache) {
             const cache_root = try self.ensureStagedCacheRoot();
@@ -7165,15 +7342,18 @@ const GraphResolver = struct {
             // the source only.
             var reuse_builds = self.options.reuse_builds;
             if (self.staged_cache.getPtr(slot_key_hex)) |cached| {
-                if (cached.built_as) |n| if (!std.mem.eql(u8, n, key)) {
-                    reuse_builds = false;
+                const other_name = if (cached.built_as) |n| !std.mem.eql(u8, n, key) else false;
+                if (other_name) reuse_builds = false;
+                // The fetch of this dependency decides again, and refuses if it must.
+                if (other_name or mayServe(cached.facts, need) != .yes) {
                     var dropped = self.staged_cache.fetchRemove(slot_key_hex).?;
                     a.free(dropped.key);
                     dropped.value.deinit(a);
-                };
+                }
             }
             if (self.staged_cache.getPtr(slot_key_hex)) |cached| {
                 // Reuse staged tree across restart walks (0 extra fetches/scans/hashes)!
+                facts = cached.facts;
                 lock_ent = try cached.entry.clone(a);
                 lock_owned = true;
                 const new_name = try a.dupe(u8, key);
@@ -7191,54 +7371,20 @@ const GraphResolver = struct {
                 if (self.walk_cache_receipt == null) {
                     self.walk_cache_receipt = receipt_mod.Receipt.init(a);
                 }
-                var staged = installDepWithOptions(a, self.io, dep, self.active_endpoint, .{
-                    .store_name = slot_key_hex,
-                    .bound = &bound,
-                    .publishers = self.knownPublishers(),
-                    .allow_update = self.options.allow_update,
-                    .allow_resolution = allow_res,
-                    .expected_fingerprint = self.options.expected_fingerprint,
-                    .hf_api_base = self.options.hf_api_base,
-                    .hf_partial_dir = self.options.hf_partial_dir,
-                    .lock_fd = self.options.lock_fd,
-                    .store_root = cache_root,
-                    .run_builds = false,
-                    .reuse_builds = reuse_builds,
-                    .build_name = key,
-                    .report_skipped_builds = self.options.report_skipped_builds,
-                    .approval_remedy = self.options.approval_remedy,
-                    .approval_remedy_global = self.options.approval_remedy_global,
-                    .approval_remedy_update = self.options.approval_remedy_update,
-                    .enforce_approval = self.options.enforce_approval,
-                    .request = null,
-                    .target_triple = self.options.target_triple,
-                    .section_key = self.options.section_key,
-                    .sort_lists = self.options.sort_lists,
-                    .inputs_digest = self.options.inputs_digest,
-                    .tool_env = self.options.tool_env,
-                    .home_env = self.options.home_env,
-                    .build_path = self.options.build_path,
-                    .git_listings = self.gitListings(),
-                    .hf_revisions = self.hfRevisions(),
-                    .release_listings = self.releaseListings(),
-                    .global_store = self.options.global_store,
-                    .offline = self.options.offline,
-                    .stage_receipt = &self.walk_cache_receipt.?,
-                    .clone_mode_reported = self.options.clone_mode_reported,
-                    .locked_prepared_sha256 = locked_prep,
-                    .locked_source_sha256 = locked_src,
-                    .locked_adapter = locked_adapter,
-                    .github_api_url = self.options.github_api_url,
-                    .from_source = self.options.from_source,
-                    .prebuilt_host = self.options.prebuilt_host,
-                    .locked_tag = locked_tag,
-                    .locked_archive_name = locked_archive_name,
-                    .locked_archive_kind = locked_archive_kind,
-                    .locked_archive_sha256 = locked_archive_sha,
-                    .section_build_mode = self.options.section_build_mode,
-                    .locked_built = locked_built,
-                    .offline_miss_digest = &offline_miss_digest,
-                }) catch |err| {
+                var options = self.cacheFetchOptions(&bound, cache_root, slot_key_hex, key);
+                options.reuse_builds = reuse_builds;
+                options.stage_receipt = &self.walk_cache_receipt.?;
+                options.locked_prepared_sha256 = locked_prep;
+                options.locked_source_sha256 = locked_src;
+                options.locked_adapter = locked_adapter;
+                options.locked_tag = locked_tag;
+                options.locked_archive_name = locked_archive_name;
+                options.locked_archive_kind = locked_archive_kind;
+                options.locked_archive_sha256 = locked_archive_sha;
+                options.locked_built = locked_built;
+                options.offline_miss_digest = &offline_miss_digest;
+                options.facts = &facts;
+                var staged = installDepWithOptions(a, self.io, dep, self.active_endpoint, options) catch |err| {
                     if (err == FetchError.StoreMiss) self.reportOfflineStoreMiss(&offline_miss_digest, requester_from, key);
                     return err;
                 };
@@ -7271,6 +7417,7 @@ const GraphResolver = struct {
                     .entry = staged,
                     .non_git_declared_version = ngv,
                     .built_as = built_as,
+                    .facts = facts,
                 });
             }
         } else {
@@ -7285,8 +7432,14 @@ const GraphResolver = struct {
                 null;
             defer if (direct_cache_key) |dk| a.free(dk);
 
+            if (direct_cache_key) |dk| if (self.staged_cache.getPtr(dk)) |cached| if (mayServe(cached.facts, need) != .yes) {
+                var dropped = self.staged_cache.fetchRemove(dk).?;
+                a.free(dropped.key);
+                dropped.value.deinit(a);
+            };
             if (direct_cache_key != null and self.staged_cache.getPtr(direct_cache_key.?) != null) {
                 const cached = self.staged_cache.getPtr(direct_cache_key.?).?;
+                facts = cached.facts;
                 lock_ent = try cached.entry.clone(a);
                 lock_owned = true;
                 if (cached.non_git_declared_version) |v| non_git_ver = try a.dupe(u8, v);
@@ -7348,6 +7501,7 @@ const GraphResolver = struct {
                     .section_build_mode = self.options.section_build_mode,
                     .locked_built = locked_built,
                     .offline_miss_digest = &offline_miss_digest,
+                    .facts = &facts,
                 }) catch |err| {
                     if (err == FetchError.StoreMiss) self.reportOfflineStoreMiss(&offline_miss_digest, requester_from, key);
                     return err;
@@ -7371,6 +7525,7 @@ const GraphResolver = struct {
                     try self.staged_cache.put(a, ck, .{
                         .entry = ent_copy,
                         .non_git_declared_version = ngv_copy,
+                        .facts = facts,
                     });
                 }
             }
@@ -7419,6 +7574,7 @@ const GraphResolver = struct {
                 .source = dep.source,
                 .kept = false,
                 .non_git_declared_version = non_git_ver,
+                .facts = facts,
             };
         };
         non_git_ver = null;
@@ -7458,28 +7614,7 @@ const GraphResolver = struct {
 
         // Inspect staged package's manifest for transitive deps.
         const child_adapter_kind = dep_manifest.adapterKindForEntry(&self.walk_lock, null, dep, key);
-        var child_manifest_opt: ?manifest.Manifest = blk_cm: {
-            var opened_stage = try store.Store.openRoot(a, manifest_store_root);
-            defer opened_stage.deinit(a);
-            const stage_store = switch (opened_stage) {
-                .ok => |*s| s,
-                .wrong_type => return FetchError.PathEscape,
-                .missing, .unreadable => return FetchError.IoFailed,
-            };
-            var opened_pkg = try stage_store.openPackage(dep.kind, manifest_pkg_name);
-            defer opened_pkg.deinit(a);
-            const pkg_dir = switch (opened_pkg) {
-                .ok => |*d| d,
-                .wrong_type => return FetchError.PathEscape,
-                .missing, .unreadable => return FetchError.IoFailed,
-            };
-            break :blk_cm dep_manifest.effectiveManifest(a, self.io, pkg_dir, child_adapter_kind) catch |err| switch (err) {
-                error.OutOfMemory => return FetchError.OutOfMemory,
-                error.InvalidSubdir => return FetchError.InvalidSubdir,
-                error.InvalidVersion => return FetchError.InvalidVersion,
-                else => return FetchError.InvalidTransitiveManifest,
-            };
-        };
+        var child_manifest_opt = try self.slotManifest(manifest_store_root, dep.kind, manifest_pkg_name, child_adapter_kind);
         if (child_manifest_opt) |*child_m| {
             errdefer child_m.deinit();
             try self.frames.append(a, .{
@@ -7512,7 +7647,7 @@ const GraphResolver = struct {
                 return FetchError.UnsupportedEndpoint;
             }
             try self.visitDep(sw.dep, sw.requester_from, sw.requester_slot_key, sw.is_transitive, false, null);
-            if (self.needs_escalation) return;
+            if (self.walkStopped()) return;
             std.mem.reverse(Frame, self.frames.items);
             try self.drain();
             return;
@@ -7543,7 +7678,7 @@ const GraphResolver = struct {
             }
             endpoint_matched += 1;
             try self.visitDep(d, root_from, ROOT_SLOT_KEY, false, false, null);
-            if (self.needs_escalation) return;
+            if (self.walkStopped()) return;
         }
         if (self.walk_filter.len == 0 and self.options.remove_root == null and self.options.remove_weight == null and
             required_root_count > 0 and endpoint_matched == 0)
@@ -7804,6 +7939,7 @@ const GraphResolver = struct {
         while (true) {
             try self.runSingleWalk();
             if (self.needs_escalation) return .{ .escalate = true };
+            if (self.start_over) continue;
 
             // Step 2 & 3: Pinned rule first, computed from LIVE edges of this walk only.
             var next_tier_a: CommitMap = .empty;
@@ -13118,6 +13254,92 @@ test "GraphResolver: Bug 4 companion — SemVer range edge whose group tier (a) 
     try std.testing.expect(resolver.walks_run >= 2);
     const picked = out_lock.findEntry("pkg_c") orelse return error.TestUnexpectedResult;
     try std.testing.expectEqualStrings(c1, picked.commit.?);
+}
+
+test "mayServe: reused files must meet every need of the dependency (#1550)" {
+    for ([_]bool{ false, true }) |verified| for ([_]bool{ false, true }) |internal| {
+        const facts: SlotFacts = .{ .verified_release = verified, .internal = internal };
+        try std.testing.expect(mayServe(facts, .{ .signed_release = false, .standalone = false }) == .yes);
+        try std.testing.expect((mayServe(facts, .{ .signed_release = true, .standalone = false }) == .yes) == verified);
+        try std.testing.expect((mayServe(facts, .{ .signed_release = false, .standalone = true }) == .yes) == !internal);
+        try std.testing.expect((mayServe(facts, .{ .signed_release = true, .standalone = true }) == .yes) == (verified and !internal));
+    };
+}
+
+test "error-path: GraphResolver.requireSignedSlot, GraphResolver.slotManifest" {
+    const qsgate = @import("qsgate");
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+
+    // An internal package that one dependency may use and the other may not: refused in both orders.
+    try tmp.dir.createDirPath(io, "inner");
+    try tmp.dir.writeFile(io, .{ .sub_path = "inner/quickpack.yaml", .data = "package:\n  name: inner\n  version: 0.1.0\n  license: MIT\n  standalone: false\n" });
+    for ([_][]const u8{ "may", "may_not" }, [_][]const u8{ "    source_only: true\n", "" }) |name, flag| {
+        try tmp.dir.createDirPath(io, name);
+        const sub = try std.fmt.allocPrint(a, "{s}/quickpack.yaml", .{name});
+        defer a.free(sub);
+        const text = try std.fmt.allocPrint(a, "package:\n  name: {s}\n  version: 0.1.0\n  license: MIT\nlibs:\n  inner:\n    source: path\n    path: {s}/inner\n{s}", .{ name, root, flag });
+        defer a.free(text);
+        try tmp.dir.writeFile(io, .{ .sub_path = sub, .data = text });
+    }
+    const Resolve = struct {
+        fn init(alloc: Allocator, m: *const manifest.Manifest, store_root: []const u8) GraphResolver {
+            return .{
+                .allocator = alloc,
+                .io = std.testing.io,
+                .root_manifest = m,
+                .active_endpoint = "cpu",
+                .options = .{
+                    .allow_resolution = true,
+                    .store_root = store_root,
+                    .target_triple = .{ .backend = "cpu", .os = "linux", .arch = "x86_64" },
+                },
+                .snapshot = manifest.Lockfile.init(alloc),
+                .walk_filter = &.{},
+                .update_filter = &.{},
+                .walk_lock = manifest.Lockfile.init(alloc),
+            };
+        }
+    };
+    const store_root = try std.fmt.allocPrint(a, "{s}/store", .{root});
+    defer a.free(store_root);
+    for ([_][2][]const u8{ .{ "may", "may_not" }, .{ "may_not", "may" }, .{ "may", "may" } }) |names| {
+        const same = std.mem.eql(u8, names[0], names[1]);
+        const yaml = try std.fmt.allocPrint(a, "package:\n  name: app\n  version: 0.1.0\nlibs:\n  first:\n    source: path\n    path: {s}/{s}\n  second:\n    source: path\n    path: {s}/{s}\n", .{ root, names[0], root, names[1] });
+        defer a.free(yaml);
+        var m = try manifest.Manifest.parseFromYaml(a, yaml);
+        defer m.deinit();
+        var resolver = Resolve.init(a, &m, store_root);
+        defer resolver.deinit();
+        var out_lock = manifest.Lockfile.init(a);
+        defer out_lock.deinit();
+        const got = resolver.execute(&out_lock);
+        if (same) _ = try got else try std.testing.expectError(FetchError.NotStandalonePackage, got);
+    }
+
+    try tmp.dir.createDirPath(io, "store/libs/inner");
+    try tmp.dir.writeFile(io, .{ .sub_path = "store/libs/inner/quickpack.yaml", .data = "package:\n  name: inner\n  version: 0.1.0\n  standalone: false\n" });
+    var empty_m = try manifest.Manifest.parseFromYaml(a, "package:\n  name: app\n  version: 0.1.0\n");
+    defer empty_m.deinit();
+    const runs = try qsgate.run(struct {
+        fn body(alloc: Allocator, m: *const manifest.Manifest, sroot: []const u8) !void {
+            var resolver = Resolve.init(alloc, m, sroot);
+            defer resolver.deinit();
+            // A second tag for the same slot replaces the first.
+            for ([_][]const u8{ "v1", "v2" }) |tag| try GraphResolver.requireSignedSlot(&resolver, "slot", tag);
+            try std.testing.expectEqualStrings("v2", resolver.signed_slots.get("slot").?);
+            try std.testing.expect(resolver.walkStopped());
+
+            var inner = (try GraphResolver.slotManifest(&resolver, sroot, .lib, "inner", null)).?;
+            defer inner.deinit();
+            try std.testing.expect(!inner.standalone);
+        }
+    }.body, .{ &empty_m, store_root });
+    try std.testing.expect(runs >= 2);
 }
 
 test "error-path: bindEdge, bindEdgeReplay, resolvedByteSource" {

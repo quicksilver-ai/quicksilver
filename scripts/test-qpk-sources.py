@@ -477,9 +477,9 @@ class Inputs(unittest.TestCase):
             # The external tokenizer sources need the network; every dependency inside the repository stays.
             manifest.write_text(manifest.read_text().split("  mlx_serve_text:\n")[0])
         git = ["git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false"]
-        for args in (["init", "-q"], ["add", "-A", "-f"], ["commit", "-qm", "packages"]):
+        for args in (["init", "-q", "-b", "main"], ["add", "-A", "-f"], ["commit", "-qm", "packages"]):
             subprocess.run([*git, *args], cwd=repo, check=True)
-        commit = subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo, check=True, capture_output=True, text=True).stdout.strip()
+        commit =subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo, check=True, capture_output=True, text=True).stdout.strip()
 
         env = {**os.environ, "QPK_GITHUB_API_URL": "off", "GIT_ALLOW_PROTOCOL": "file", "GIT_CONFIG_COUNT": "1",
                "GIT_CONFIG_KEY_0": f"url.file://{repo}.insteadOf",
@@ -488,6 +488,15 @@ class Inputs(unittest.TestCase):
             r = subprocess.run([qpk, *args], cwd=self.project, env=env, capture_output=True, text=True, timeout=HANG_LIMIT_S)
             said = "\n".join(line for line in r.stderr.splitlines() if line.startswith(("qpk", "error:")))
             self.assertEqual(r.returncode, 0, f"qpk {args[0]}:\n{said[-1500:]}")
+
+        # The commit must be named: a branch of a known publisher is refused, also for such a package.
+        manifest = (self.project / "quickpack.yaml").read_bytes()
+        r = subprocess.run([qpk, "add", "github:quicksilver-ai/quicksilver//packages/quickdevice@main"], cwd=self.project,
+                           env=env, capture_output=True, text=True, timeout=HANG_LIMIT_S)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("'main' is not a signed release", r.stderr)
+        self.assertIn(f"rev: {commit}", r.stderr)
+        self.assertEqual((self.project / "quickpack.yaml").read_bytes(), manifest)
 
         packages = self.project / ".quickpack/libs/quickserve/packages"
         seen, todo = set(), ["quickserve"]
