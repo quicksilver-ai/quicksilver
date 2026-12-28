@@ -198,7 +198,7 @@ echo "PASS 3: prepare-qpk-release.sh fails closed on --no-verify-bin, mismatched
 qsrv_version=$(awk '/^  version: / {print $2; exit}' packages/quickserve/quickpack.yaml)
 qsrv_dist="$work/qsrv-dist"
 mkdir -p "$qsrv_dist"
-python3 - "$qsrv_dist" "$qsrv_version" "$dist/qpk-$version-$host_target.tar.gz" <<'PY'
+qs_run_python_block python3 - "$qsrv_dist" "$qsrv_version" "$dist/qpk-$version-$host_target.tar.gz" <<'PY'
 import hashlib
 import json
 import pathlib
