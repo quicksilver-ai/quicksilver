@@ -41,7 +41,7 @@ qpk run info
 qsrv recipe show                           # Show each serving setting and where it comes from
 ```
 
-TurboNAX at this commit installs no engine library, so `qsrv` has no model to serve in this project. To serve a model, add an engine package and a weight pack, as the [quickserve README](packages/quickserve/README.md) shows. The Qwen4 engine is in the repository [quicksilver-ai/qwen4](https://github.com/quicksilver-ai/qwen4). To run oMLX on Quicksilver's `mlx` package, see the fork [quicksilver-ai/omlx](https://github.com/quicksilver-ai/omlx).
+TurboNAX at this commit installs no engine library, so `qsrv` has no model to serve in this project. To serve a model, add an engine package and a weight pack, as the [quickserve README](packages/quickserve/README.md) shows. The Qwen4 engine is in the repository [quicksilver-ai/qwen4](https://github.com/quicksilver-ai/qwen4). To run oMLX on Quicksilver's `mlx` package, see the fork [quicksilver-ai/omlx](https://github.com/quicksilver-ai/omlx). On an Apple Silicon Mac with macOS 15 or newer, `brew install quicksilver-ai/tap/zeromlx` installs it as the command `0mlx`; that install runs on stock MLX until you follow the steps in the fork's README.
 
 ## Companion Packages (`packages/`)
 

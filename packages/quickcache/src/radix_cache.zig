@@ -169,6 +169,8 @@ pub const RadixPrefixCache = struct {
         state_kinds: StateKinds,
     ) Error!RadixPrefixCache {
         if (page_size == 0 or bytes_per_page == 0 or !state_kinds.isValid()) return Error.InvalidConfig;
+        // `cached_pages` is a u32. With this bound, no byte count of the cache can overflow.
+        _ = std.math.mul(u64, std.math.maxInt(u32), bytes_per_page) catch return Error.InvalidConfig;
         return .{
             .allocator = allocator,
             .page_size = page_size,

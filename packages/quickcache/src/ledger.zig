@@ -362,6 +362,7 @@ pub const Ledger = struct {
         }
         const total_slots = std.math.mul(u64, cfg.num_pages, cfg.page_size) catch return Error.InvalidConfig;
         if (total_slots > std.math.maxInt(i32)) return Error.InvalidConfig;
+        _ = std.math.mul(u64, cfg.num_pages, cfg.bytes_per_page) catch return Error.InvalidConfig;
 
         const slots = allocator.alloc(SeqRecord, cfg.max_slots) catch return Error.OutOfMemory;
         errdefer allocator.free(slots);

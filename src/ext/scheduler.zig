@@ -111,13 +111,10 @@ pub fn DoubleBufferedScheduler(comptime Job: type) type {
         /// Checked teardown: drains all in-flight steps before releasing arenas and event.
         /// Returns `Error.Busy` (leaving `inflight`, `arenas`, and `event` intact) if any in-flight
         /// step cannot drain on the current thread (e.g. off a bound KV ledger's owner thread).
+        /// Any other error is that of a round that failed and that nobody waited for. The teardown is complete then.
         pub fn finish(self: *Self) Error!void {
-            self.drainAll() catch |err| switch (err) {
-                Error.Busy => return Error.Busy,
-                else => {
-                    if (self.inflight[0] != null or self.inflight[1] != null) return Error.Busy;
-                },
-            };
+            const drained = self.drainAll();
+            drained catch |err| if (err == Error.Busy) return Error.Busy;
             if (self.inflight[0] != null or self.inflight[1] != null) return Error.Busy;
             self.recording_slot = null;
             if (!self.deinited) {
@@ -126,6 +123,7 @@ pub fn DoubleBufferedScheduler(comptime Job: type) type {
                 self.arenas[0].deinit();
                 self.arenas[1].deinit();
             }
+            return drained;
         }
 
         /// Teardown: drains all in-flight steps and frees arenas and event. Never frees arenas or
