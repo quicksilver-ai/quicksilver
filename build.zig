@@ -5644,7 +5644,6 @@ pub fn build(b: *std.Build) void {
         .imports = &.{
             .{ .name = "quicksilver", .module = qs_mod },
             .{ .name = "quickgroup_catalog", .module = core.quickgroup_catalog.? },
-            .{ .name = "quickgroup_common", .module = kg_common_mod },
             .{ .name = "quickgroup_fusion", .module = kg_fusion_pkg_mod },
             .{ .name = "qs_fusion_generated", .module = kg_fusion_generated_pkg_mod },
         },
@@ -5658,7 +5657,6 @@ pub fn build(b: *std.Build) void {
             .{ .name = "quicksilver", .module = qs_test_mod },
             .{ .name = "quickgroup_catalog", .module = core.test_quickgroup_catalog.? },
             .{ .name = "backend_plugin_export", .module = core.backend_plugin_export_test },
-            .{ .name = "quickgroup_common", .module = kg_common_mod },
             .{ .name = "quickgroup_fusion", .module = kg_fusion_test_pkg_mod },
             .{ .name = "qs_fusion_generated", .module = kg_fusion_generated_test_mod },
         },
