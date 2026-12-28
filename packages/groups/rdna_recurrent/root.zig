@@ -23,6 +23,7 @@ pub const PF_GDN_SCAN_GFX1151_ASM: []const u8 = @embedFile("kernels/gfx1151/pf_g
 pub const PF_GDN_SCAN_GFX1201_ASM: []const u8 = @embedFile("kernels/gfx1201/pf_gdn_scan.s");
 pub const K_DELTA128_B8_FAST_GFX1151_ASM: []const u8 = @embedFile("kernels/gfx1151/k_delta128_b8_fast.s");
 pub const K_DELTA128_B8_FAST_GFX1201_ASM: []const u8 = @embedFile("kernels/gfx1201/k_delta128_b8_fast.s");
+pub const K_DELTA128_B4_FAST_GFX1151_ASM: []const u8 = @embedFile("kernels/gfx1151/k_delta128_b4_fast.s");
 pub const K_DELTA128_B8_SPARSE_GFX1151_ASM: []const u8 = @embedFile("kernels/gfx1151/k_delta128_b8_sparse.s");
 pub const K_DELTA128_B8_SPARSE_GFX1201_ASM: []const u8 = @embedFile("kernels/gfx1201/k_delta128_b8_sparse.s");
 pub const K_DELTA128_CB_GFX1151_ASM: []const u8 = @embedFile("kernels/gfx1151/k_delta128_cb.s");
@@ -42,6 +43,12 @@ pub const PF_MISC_PLE_GATE_GFX1201_ASM: []const u8 = @embedFile("kernels/gfx1201
 pub const PF_MISC_PLE_CONV_GFX1201_ASM: []const u8 = @embedFile("kernels/gfx1201/pf_misc_ple_conv.s");
 pub const PF_MISC_ROWDOT_GFX1201_ASM: []const u8 = @embedFile("kernels/gfx1201/pf_misc_rowdot.s");
 pub const PF_MISC_ROWCOPY_GFX1201_ASM: []const u8 = @embedFile("kernels/gfx1201/pf_misc_rowcopy.s");
+// Modern ROCm/plasm 63fd4bb Wave 2A fused decode HC combine + grouped RMSNorm + Q8_1 (gfx1151).
+pub const K_DEC_HC_COMB_NORM_GFX1151_ASM: []const u8 = @embedFile("kernels/gfx1151/k_dec_hc_comb_norm.s");
+// Modern ROCm/plasm 63fd4bb Wave 2B MTP eh_proj input packer (gfx1151).
+pub const PF_MISC_MTP_PACK_GFX1151_ASM: []const u8 = @embedFile("kernels/gfx1151/pf_misc_mtp_pack.s");
+pub const K_DEC_HC_NORM_GFX1151_ASM: []const u8 = @embedFile("kernels/gfx1151/k_dec_hc_norm.s");
+pub const K_GDN_NORM_GATE_Q8_GFX1151_ASM: []const u8 = @embedFile("kernels/gfx1151/k_gdn_norm_gate_q8.s");
 
 pub const PIN_PLASM_PR104: []const u8 = "03a86340fd07f29eeaeb0d4f21139b60143998b2";
 pub const PIN_PLASM_63FD4BB: []const u8 = "63fd4bb1407148209e4ceb8939e872fa95b6218f";
@@ -98,11 +105,35 @@ pub const PfHcSiluKernarg = extern struct {
     pad: u32 = 0,
 };
 
+/// 64-byte kernarg ABI for `k_dec_hc_comb_norm` (`ROCm/plasm` `63fd4bb`, `gfx1151`, `eps = 1e-6f`).
+/// Computes in-place `res_hc[t,c] += (block_out[t] [+ sig(shexp_gate[t]) * shexp_out[t]]) * 2*sig(0.25*inject[t,c])`,
+/// then `out_xn[t,c] = res_hc[t,c] * norm_w[c] * rsqrt(mean(res_hc[t,c]^2) + 1e-6)` and Q8_1 `out_xn_q8`.
+pub const DecHcCombNormKernarg = extern struct {
+    res_hc_ptr: u64,
+    block_out_ptr: u64,
+    inject_ptr: u64,
+    shexp_out_ptr: u64,
+    shexp_gate_ptr: u64,
+    next_norm_w_ptr: u64,
+    out_xn_ptr: u64,
+    out_xn_q8_ptr: u64,
+};
+
+/// 24-byte kernarg ABI for `pf_misc_mtp_pack` (`ROCm/plasm` `63fd4bb`, `gfx1151`):
+/// packs `eh[t*4 + c] = [e_q8(t) (2560 B) | h_q8(t, c) (2560 B)]` for `blk.40` MTP `eh_proj`.
+pub const PfMiscMtpPackKernarg = extern struct {
+    eh_ptr: u64,
+    e_q8_ptr: u64,
+    h_q8_ptr: u64,
+};
+
 comptime {
     if (@sizeOf(PfGdnScanHKernarg) != 96) @compileError("PfGdnScanHKernarg must be 96 bytes");
     if (@sizeOf(PfConvCKernarg) != 40) @compileError("PfConvCKernarg must be 40 bytes");
     if (@sizeOf(PfHcCnKernarg) != 96) @compileError("PfHcCnKernarg must be 96 bytes");
     if (@sizeOf(PfHcSiluKernarg) != 24) @compileError("PfHcSiluKernarg must be 24 bytes");
+    if (@sizeOf(DecHcCombNormKernarg) != 64) @compileError("DecHcCombNormKernarg must be 64 bytes");
+    if (@sizeOf(PfMiscMtpPackKernarg) != 24) @compileError("PfMiscMtpPackKernarg must be 24 bytes");
 }
 
 pub const PF_GDN_SCAN_H_GFX1151_CONTRACT: hsaco.AsmKernelContract =
@@ -131,6 +162,10 @@ pub const PF_MISC_ROWDOT_GFX1201_CONTRACT: hsaco.AsmKernelContract =
     hsaco.lookupAsmContractComptime(ASM_CONTRACTS_MANIFEST, "kernels/gfx1201/pf_misc_rowdot.s");
 pub const PF_MISC_ROWCOPY_GFX1201_CONTRACT: hsaco.AsmKernelContract =
     hsaco.lookupAsmContractComptime(ASM_CONTRACTS_MANIFEST, "kernels/gfx1201/pf_misc_rowcopy.s");
+pub const K_DEC_HC_COMB_NORM_GFX1151_CONTRACT: hsaco.AsmKernelContract =
+    hsaco.lookupAsmContractComptime(ASM_CONTRACTS_MANIFEST, "kernels/gfx1151/k_dec_hc_comb_norm.s");
+pub const PF_MISC_MTP_PACK_GFX1151_CONTRACT: hsaco.AsmKernelContract =
+    hsaco.lookupAsmContractComptime(ASM_CONTRACTS_MANIFEST, "kernels/gfx1151/pf_misc_mtp_pack.s");
 
 /// Exact launch limits for Wave 1B fused prefill recurrent / HC / conv kernels.
 pub const GDN_SCAN_H_MAX_TOKENS: u32 = 2048;
@@ -326,9 +361,14 @@ pub const DELTA128_CB_GFX1151_CONTRACT: hsaco.AsmKernelContract =
     hsaco.lookupAsmContractComptime(ASM_CONTRACTS_MANIFEST, "kernels/gfx1151/k_delta128_cb.s");
 pub const DELTA128_CB_GFX1201_CONTRACT: hsaco.AsmKernelContract =
     hsaco.lookupAsmContractComptime(ASM_CONTRACTS_MANIFEST, "kernels/gfx1201/k_delta128_cb.s");
+pub const DELTA128_B4_FAST_GFX1151_CONTRACT: hsaco.AsmKernelContract =
+    hsaco.lookupAsmContractComptime(ASM_CONTRACTS_MANIFEST, "kernels/gfx1151/k_delta128_b4_fast.s");
 
 comptime {
     @setEvalBranchQuota(500_000);
+    if (DELTA128_B4_FAST_GFX1151_CONTRACT.kernarg_bytes != 96) @compileError("delta128_b4_fast kernarg mismatch");
+    if (DELTA128_B4_FAST_GFX1151_CONTRACT.lds_bytes != 0) @compileError("delta128_b4_fast lds must be 0");
+    if (!DELTA128_B4_FAST_GFX1151_CONTRACT.fp_mode.isPreciseCompatible()) @compileError("delta128_b4_fast fp_mode mismatch");
     for ([_]hsaco.AsmKernelContract{ PF_GDN_SCAN_GFX1151_CONTRACT, PF_GDN_SCAN_GFX1201_CONTRACT }) |c| {
         if (c.kernarg_bytes != @sizeOf(PfGdnScanKernarg)) @compileError("pf_gdn_scan kernarg mismatch");
         if (c.lds_bytes != LDS_BYTES) @compileError("pf_gdn_scan lds mismatch");
@@ -773,6 +813,11 @@ test "quickgroup-rdna-recurrent: manifests, dual-chip contracts (gfx1151 + gfx12
         "kernels/gfx1201/pf_misc_ple_conv.s",
         "kernels/gfx1201/pf_misc_rowdot.s",
         "kernels/gfx1201/pf_misc_rowcopy.s",
+        "kernels/gfx1151/k_dec_hc_comb_norm.s",
+        "kernels/gfx1151/pf_misc_mtp_pack.s",
+        "kernels/gfx1151/k_delta128_b4_fast.s",
+        "kernels/gfx1151/k_dec_hc_norm.s",
+        "kernels/gfx1151/k_gdn_norm_gate_q8.s",
     }) |rel| {
         try std.testing.expectEqual(
             common_header.backends_tsv.UnitMathMode.precise,
@@ -786,6 +831,11 @@ test "quickgroup-rdna-recurrent: manifests, dual-chip contracts (gfx1151 + gfx12
     try std.testing.expectEqualStrings("pf_hc_cn", PF_HC_CN_GFX1151_CONTRACT.entry);
     try std.testing.expectEqual(@as(u32, 1024), PF_HC_CN_GFX1151_CONTRACT.lds_bytes);
     try std.testing.expectEqualStrings("pf_conv_c", PF_CONV_C_GFX1201_CONTRACT.entry);
+    try std.testing.expectEqualStrings("k_dec_hc_comb_norm", K_DEC_HC_COMB_NORM_GFX1151_CONTRACT.entry);
+    try std.testing.expectEqual(@as(u32, 1024), K_DEC_HC_COMB_NORM_GFX1151_CONTRACT.lds_bytes);
+    try std.testing.expectEqual(@as(u32, 64), K_DEC_HC_COMB_NORM_GFX1151_CONTRACT.kernarg_bytes);
+    try std.testing.expectEqualStrings("pf_misc_mtp_pack", PF_MISC_MTP_PACK_GFX1151_CONTRACT.entry);
+    try std.testing.expectEqual(@as(u32, 24), PF_MISC_MTP_PACK_GFX1151_CONTRACT.kernarg_bytes);
 
     const blobs = [_]hsaco.ProvenanceBlob{
         .{ .local_path = "kernels/gfx1151/pf_gdn_scan.s", .bytes = PF_GDN_SCAN_GFX1151_ASM },
@@ -809,6 +859,11 @@ test "quickgroup-rdna-recurrent: manifests, dual-chip contracts (gfx1151 + gfx12
         .{ .local_path = "kernels/gfx1201/pf_misc_ple_conv.s", .bytes = PF_MISC_PLE_CONV_GFX1201_ASM },
         .{ .local_path = "kernels/gfx1201/pf_misc_rowdot.s", .bytes = PF_MISC_ROWDOT_GFX1201_ASM },
         .{ .local_path = "kernels/gfx1201/pf_misc_rowcopy.s", .bytes = PF_MISC_ROWCOPY_GFX1201_ASM },
+        .{ .local_path = "kernels/gfx1151/k_dec_hc_comb_norm.s", .bytes = K_DEC_HC_COMB_NORM_GFX1151_ASM },
+        .{ .local_path = "kernels/gfx1151/pf_misc_mtp_pack.s", .bytes = PF_MISC_MTP_PACK_GFX1151_ASM },
+        .{ .local_path = "kernels/gfx1151/k_delta128_b4_fast.s", .bytes = K_DELTA128_B4_FAST_GFX1151_ASM },
+        .{ .local_path = "kernels/gfx1151/k_dec_hc_norm.s", .bytes = K_DEC_HC_NORM_GFX1151_ASM },
+        .{ .local_path = "kernels/gfx1151/k_gdn_norm_gate_q8.s", .bytes = K_GDN_NORM_GATE_Q8_GFX1151_ASM },
     };
     const pins = [_]hsaco.ProvenancePin{
         .{ .source_repo = "ROCm/plasm", .commit_sha = PIN_PLASM_PR104 },

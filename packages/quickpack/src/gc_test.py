@@ -72,6 +72,17 @@ class Collection(unittest.TestCase):
         self.assertTrue((self.history / "qpk-YYYYYY").is_symlink())
         self.assertTrue((self.live / ".qpk-lock").exists())
 
+    def test_empty_slot_goes_and_unknown_slot_is_named(self):
+        empty = self.history / "qpk-ZZZZZZ"
+        empty.mkdir()
+        unknown = self.history / "qpk-XXXXXX"
+        unknown.mkdir()
+        (unknown / "user").touch()
+        said = self.gc().stderr.decode()
+        self.assertFalse(empty.exists())
+        self.assertTrue((unknown / "user").exists())
+        self.assertIn("kept .qpk-history/qpk-XXXXXX: it has no store/", said)
+
     def test_real_rollbacks_after_collection(self):
         project = self.root / "project"
         upstream = project / "upstream"

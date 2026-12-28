@@ -17,8 +17,8 @@ const store_mod = @import("store.zig");
 const Allocator = std.mem.Allocator;
 const root = fetcher.HISTORY_DIR;
 const live = manifest.STORE_DIR;
-const pointer_name = ".qpk-previous";
-const lock_name = ".qpk-lock";
+const pointer_name = store_mod.PREVIOUS_NAME;
+const lock_name = store_mod.LOCK_NAME;
 const hf_partial_dir_name = fetcher.HF_PARTIAL_DIR_NAME;
 
 pub const Report = struct {
@@ -34,6 +34,8 @@ const Slot = struct {
     keep: bool,
     published: bool = false,
     legacy_store_pin: bool = false,
+    /// Holds files but no `store/`: not from a finished install, and maybe the user's.
+    unknown: bool = false,
 };
 
 const Slots = std.StringArrayHashMapUnmanaged(Slot);
@@ -146,7 +148,7 @@ pub fn discardIfEmpty(gpa: Allocator, slot: []const u8) !void {
     }
     var dir = try fsopen.openDir(a, fsopen.CWD, root, .{ .source = .project, .max_bytes = 0 });
     defer dir.close();
-    try activation.trashSlot(a, dir.fd, std.fs.path.basename(slot), dir.fd);
+    try activation.trashSlot(a, dir.fd, std.fs.path.basename(slot), dir.fd, .slot);
     sweepTrashNonFatal(a, dir.fd);
 }
 
@@ -188,7 +190,9 @@ pub fn drop(gpa: Allocator, io: std.Io, name: []const u8) !usize {
     }
     if (gone.count() == 0) return 0;
 
-    // Move the pointer first. A crash after that leaves slots that `gc` removes.
+    // Move the pointer first. A crash after that leaves slots that `gc` removes. Only if the new
+    // pointer does not fit on the volume, it is written after the removal.
+    var late_pointer: ?[]const u8 = null;
     if (try isInstalled(a)) {
         const first = try head(a);
         var stays = first;
@@ -202,15 +206,27 @@ pub fn drop(gpa: Allocator, io: std.Io, name: []const u8) !usize {
         }
         const path = try child(a, live, pointer_name);
         if (stays) |id| {
-            if (!std.mem.eql(u8, id, first.?)) try activation.writeFileDurable(a, io, path, id);
+            if (!std.mem.eql(u8, id, first.?)) movePointerFirst(a, io, path, id) catch |err| switch (err) {
+                error.NoSpace => late_pointer = id,
+                else => return err,
+            };
         } else if (first != null) {
             _ = try fsopen.unlinkOptionalAtZ(fsopen.CWD, path, false);
         }
     }
 
-    for (gone.keys()) |id| try activation.trashSlot(a, dir.fd, id, dir.fd);
+    for (gone.keys()) |id| try activation.trashSlot(a, dir.fd, id, dir.fd, .slot);
     _ = try activation.sweepTrash(a, dir.fd);
+    if (late_pointer) |id| {
+        try activation.checkpoint("crash:pointer-late");
+        try activation.writeFileDurable(a, io, try child(a, live, pointer_name), id);
+    }
     return gone.count();
+}
+
+fn movePointerFirst(a: Allocator, io: std.Io, path: [:0]const u8, id: []const u8) !void {
+    activation.checkpoint("enospc:pointer-first") catch return error.NoSpace;
+    try activation.writeFileDurable(a, io, path, id);
 }
 
 /// Marks a chain. It ends at a slot without a pointer, or at a slot that is gone.
@@ -234,14 +250,22 @@ fn protect(slots: *Slots, start: ?[]const u8) void {
 // slot and protects the generation now in that slot, and the displaced store
 // can point to its own slot, so reachability starts exclusively from real
 // roots, never from every predecessor reference.
-fn inspect(a: Allocator, path: [:0]const u8, reclaim_unpublished: bool) !Slot {
+fn inspect(a: Allocator, path: [:0]const u8) !Slot {
     var slot = Slot{ .path = path, .parent = null, .keep = true, .published = false };
     const store = try child(a, path, "store");
-    if (try kind(a, store) != .directory) return slot;
+    if (try kind(a, store) != .directory) {
+        var dir = try fsopen.openDir(a, fsopen.CWD, path, .{ .source = .project, .max_bytes = 0 });
+        defer dir.close();
+        var it = try fsopen.iterate(a, dir.fd);
+        defer it.deinit();
+        slot.unknown = try it.next() != null;
+        // An empty slot is what a killed command leaves.
+        slot.keep = slot.unknown;
+        return slot;
+    }
     slot.parent = try pointer(a, store);
     const has_lock = (try kind(a, try child(a, store, lock_name))) == .file;
     slot.published = has_lock;
-    if (!has_lock and !reclaim_unpublished) return slot;
     // Any entry in `<slot>/` other than `store`, `lock`, or `digest` — including
     // `<slot>/.pin` — keeps the slot retained.
     var dir = try fsopen.openDir(a, fsopen.CWD, path, .{ .source = .project, .max_bytes = 0 });
@@ -274,14 +298,24 @@ pub fn collect(
     home_env: home_env_mod.HomeEnv,
     explicit_global_dir: ?[]const u8,
 ) !Report {
-    var gen = if (dry_run)
-        try fetcher.openGenerationRead(allocator, io)
-    else
-        try fetcher.openGenerationWrite(allocator, io, home_env, explicit_global_dir);
+    if (dry_run) {
+        var gen = try fetcher.openGenerationRead(allocator, io);
+        defer gen.deinit();
+        return collectLocked(allocator, true);
+    }
+    var gen = try fetcher.openGenerationWriteLinksLater(allocator, io, home_env);
     defer gen.deinit();
-    if (!dry_run and !gen.holdsWriteLock()) return error.LockRequired;
-    const reclaim_unpublished = dry_run or gen.holdsWriteLock();
+    if (!gen.holdsWriteLock()) return error.LockRequired;
+    const report = try collectLocked(allocator, false);
+    // Unlike other commands, first make space: the repair of command links writes files. If the disk
+    // is still full, the removal stands, and `.qpk-bins-dirty` stays for the next repair.
+    const repaired = fetcher.reconcileUserScopeFromLiveStore(allocator, io, home_env, explicit_global_dir, gen.recovered);
+    try fetcher.afterCommit(if (repaired) |_| {} else |err| err, "could not repair the command links", "qpk recover -g");
+    return report;
+}
 
+/// The caller holds the project lock: exclusive, or shared for a dry run.
+fn collectLocked(allocator: Allocator, dry_run: bool) !Report {
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -343,7 +377,7 @@ pub fn collect(
             if (entry.kind != .directory or !validId(entry.name)) continue;
             const id = try a.dupe(u8, entry.name);
             const path = try child(a, root, id);
-            const inspected = try inspect(a, path, reclaim_unpublished);
+            const inspected = try inspect(a, path);
             if (inspected.published) published += 1;
             try slots.put(a, id, inspected);
         }
@@ -368,6 +402,9 @@ pub fn collect(
         const slot = entry.value_ptr.*;
         if (slot.keep) {
             report.kept += 1;
+            if (slot.unknown) {
+                std.debug.print("qpk gc: kept {s}: it has no store/, so it may hold your own files; delete it yourself if you do not need it\n", .{slot.path});
+            }
             continue;
         }
         report.eligible += 1;
@@ -375,8 +412,7 @@ pub fn collect(
             std.debug.print("qpk gc: note: ignoring legacy {s}/store/.pin; pins now live at {s}/.pin\n", .{ slot.path, slot.path });
         }
         if (!dry_run) {
-            try activation.checkpoint("enospc:gc-delete");
-            try activation.trashSlot(a, dir.fd, entry.key_ptr.*, dir.fd);
+            try activation.trashSlot(a, dir.fd, entry.key_ptr.*, dir.fd, .slot);
             report.removed += 1;
         }
         std.debug.print("qpk gc: {s} {s}\n", .{ if (dry_run) "would remove" else "removed", slot.path });
@@ -385,7 +421,7 @@ pub fn collect(
     return report;
 }
 
-test "error-path: isPublished, head, isInstalled, displaced, discardIfEmpty, next, drop" {
+test "error-path: isPublished, head, isInstalled, displaced, discardIfEmpty, next, drop, movePointerFirst, collectLocked" {
     const qsgate = @import("qsgate");
     const gpa = std.testing.allocator;
     const io = std.testing.io;
@@ -464,9 +500,19 @@ test "error-path: isPublished, head, isInstalled, displaced, discardIfEmpty, nex
             }
             try displaced(a, io_in, "stage", Project.slot);
             try Project.expectPointer(io_in, dir, "stage/" ++ pointer_name, "qpk-SLOT01");
+            // Only the empty slot is a leftover. A slot with files but no store may be the user's.
+            try dir.createDirPath(io_in, root ++ "/qpk-EMPTY1");
+            try dir.createDirPath(io_in, root ++ "/qpk-USER01");
+            try dir.writeFile(io_in, .{ .sub_path = root ++ "/qpk-USER01/mine", .data = "x" });
+            const report = try collectLocked(a, true);
+            try std.testing.expectEqual(Report{ .eligible = 1, .kept = 4 }, report);
             try discardIfEmpty(a, Project.slot);
             try std.testing.expectEqual(@as(usize, 1), try drop(a, io_in, "w"));
             try Project.expectPointer(io_in, dir, live ++ "/" ++ pointer_name, "qpk-OLD001");
+            var arena = std.heap.ArenaAllocator.init(a);
+            defer arena.deinit();
+            try movePointerFirst(arena.allocator(), io_in, live ++ "/" ++ pointer_name, "qpk-SLOT01");
+            try Project.expectPointer(io_in, dir, live ++ "/" ++ pointer_name, "qpk-SLOT01");
         }
     }.check, .{ io, cwd });
     try std.testing.expect(runs >= 2);

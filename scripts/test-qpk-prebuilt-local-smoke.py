@@ -691,7 +691,7 @@ def main() -> None:
         qpk_rel_dir = os.path.join(rel_root, f"qpk-v{qpk_ver}")
         os.makedirs(qpk_rel_dir, exist_ok=True)
         shutil.copyfile(os.path.join(pkg_stage, qpk_arc_name), os.path.join(qpk_rel_dir, qpk_arc_name))
-        qpk_src_name = f"qpk-{qpk_ver}-source.tar.gz"
+        qpk_src_name = f"quickpack-{qpk_ver}-source.tar.gz"
         make_minimal_source_archive(repo_root, work, "packages/quickpack", os.path.join(qpk_rel_dir, qpk_src_name))
         shutil.copyfile(os.path.join(repo_root, "scripts/install-qpk.sh"), os.path.join(qpk_rel_dir, "install-qpk.sh"))
         with open(os.path.join(repo_root, "scripts/install-qpk.sh"), "r", encoding="utf-8") as f:

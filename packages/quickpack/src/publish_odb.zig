@@ -5,6 +5,7 @@
 //! and large blobs stream directly to disk with bounded memory.
 
 const std = @import("std");
+const fsopen = @import("fsopen");
 const manifest = @import("manifest.zig");
 const tools = @import("tools.zig");
 
@@ -53,7 +54,7 @@ pub fn extractCommitTreeFromOdb(
     gitlinks_out: *std.ArrayList([]u8),
 ) !void {
     try std.Io.Dir.cwd().createDirPath(io, dest_dir);
-    errdefer std.Io.Dir.cwd().deleteTree(io, dest_dir) catch {};
+    errdefer fsopen.deleteRelTreeBestEffort(allocator, dest_dir);
 
     var ls_res = try tools.run(allocator, io, .git_publish, .{
         .git_dir = repo_dir,

@@ -946,12 +946,109 @@ test "quickgroup-fusion: headPickTop4x64 total order (ties, -0/+0, NaN, +/-inf),
     try headPickTop4x64(&.{}, &.{}, &.{}, 0, 1);
 }
 
+/// Single-owner CPU reference for `qs_fusion_embed_q5k_idx_f32` (`Q5_K` `176 B / 256 elems`).
+pub fn embedQ5kIdx(
+    out_f32: []f32,
+    w_q5k: []const u8,
+    raw_tid: i32,
+    vocab: usize,
+    dim: usize,
+) Error!void {
+    if (vocab == 0 or dim == 0 or (dim & 255) != 0) return Error.InvalidShape;
+    const n_blocks = dim / 256;
+    const row_bytes = n_blocks * 176;
+    if (w_q5k.len < vocab * row_bytes) return Error.InvalidShape;
+    if (out_f32.len < dim) return Error.OutputTooSmall;
+
+    const tid: usize = if (raw_tid >= 0 and @as(usize, @intCast(raw_tid)) < vocab) @intCast(raw_tid) else 0;
+    for (0..n_blocks) |bi| {
+        const b = w_q5k[tid * row_bytes + bi * 176 ..];
+        const d: f32 = @floatCast(@as(f16, @bitCast(std.mem.readInt(u16, b[0..2], .little))));
+        const dmin: f32 = @floatCast(@as(f16, @bitCast(std.mem.readInt(u16, b[2..4], .little))));
+        const sc = b[4..16];
+        const qh = b[16..48];
+        const qs = b[48..176];
+
+        var is: usize = 0;
+        var hb1: u8 = 1;
+        var hb2: u8 = 2;
+        for (0..4) |j| {
+            const sc0: u8 = if (is < 4) (sc[is] & 63) else ((sc[is + 4] & 0x0F) | ((sc[is - 4] >> 6) << 4));
+            const mn0: u8 = if (is < 4) (sc[is + 4] & 63) else ((sc[is + 4] >> 4) | ((sc[is] >> 6) << 4));
+            const sc1: u8 = if (is + 1 < 4) (sc[is + 1] & 63) else ((sc[is + 5] & 0x0F) | ((sc[is - 3] >> 6) << 4));
+            const mn1: u8 = if (is + 1 < 4) (sc[is + 5] & 63) else ((sc[is + 5] >> 4) | ((sc[is + 1] >> 6) << 4));
+            const d1 = d * @as(f32, @floatFromInt(sc0));
+            const m1 = dmin * @as(f32, @floatFromInt(mn0));
+            const d2 = d * @as(f32, @floatFromInt(sc1));
+            const m2 = dmin * @as(f32, @floatFromInt(mn1));
+            for (0..32) |l| {
+                const qbyte = qs[j * 32 + l];
+                const qh_l = qh[l];
+                const lo_q: u32 = @as(u32, qbyte & 0x0F) + if ((qh_l & hb1) != 0) @as(u32, 16) else 0;
+                const hi_q: u32 = @as(u32, qbyte >> 4) + if ((qh_l & hb2) != 0) @as(u32, 16) else 0;
+                const dst_off = bi * 256 + j * 64 + l;
+                out_f32[dst_off] = d1 * @as(f32, @floatFromInt(lo_q)) - m1;
+                out_f32[dst_off + 32] = d2 * @as(f32, @floatFromInt(hi_q)) - m2;
+            }
+            is += 2;
+            hb1 <<= 2;
+            hb2 <<= 2;
+        }
+    }
+}
+
 test "rdna_routing_ref (#519 D1): standalone routing ABI structs and qs_routing_abi.h are single-owner Zig-generated" {
     try std.testing.expectEqualStrings(routing_abi.PORTABLE_HEADER, standalone_msl.ROUTING_ABI_HEADER_DISK);
     try std.testing.expect(std.mem.indexOf(u8, standalone_msl.MOE_GROUP_DEDUP_SOURCE, "struct QsMoeGroupParams") == null);
     try std.testing.expect(std.mem.indexOf(u8, standalone_msl.MOE_GROUP_DEDUP_SOURCE, "struct QsMoeDedupParams") == null);
     try std.testing.expect(std.mem.indexOf(u8, standalone_msl.HEAD_PICK_SOURCE, "struct QsHeadPickTopHParams") == null);
     try std.testing.expect(std.mem.indexOf(u8, standalone_msl.HEAD_PICK_SOURCE, "struct QsHeadPickTop4x64Params") == null);
+    try std.testing.expect(std.mem.indexOf(u8, standalone_msl.HEAD_PICK_SOURCE, "struct QsEmbedQ5kIdxParams") == null);
     try std.testing.expect(std.mem.indexOf(u8, standalone_msl.MOE_GROUP_DEDUP_MSL, routing_abi.PORTABLE_HEADER) != null);
     try std.testing.expect(std.mem.indexOf(u8, standalone_msl.HEAD_PICK_MSL, routing_abi.PORTABLE_HEADER) != null);
+}
+
+test "rdna_routing_ref: embedQ5kIdx full 256-value block verification and OOB clamp" {
+    // B6: embedQ5kIdx full 256-value block verification across all 8 sub-blocks (is < 4 and is >= 4) + qh high bits + OOB clamp.
+    const vocab: usize = 3;
+    const dim: usize = 256;
+    var w_q5k: [vocab * 176]u8 = @splat(0);
+    // Populate row 1 with deterministic non-trivial d, dmin, 8 distinct 6-bit scales/mins, qh bits, and qs nibbles.
+    const r1 = w_q5k[176 .. 2 * 176];
+    std.mem.writeInt(u16, r1[0..2], @bitCast(@as(f16, 0.5)), .little); // d = 0.5
+    std.mem.writeInt(u16, r1[2..4], @bitCast(@as(f16, 0.25)), .little); // dmin = 0.25
+    const sc_vals = [8]u8{ 3, 7, 15, 31, 40, 50, 55, 62 };
+    const mn_vals = [8]u8{ 1, 2, 4, 8, 17, 25, 33, 49 };
+    for (0..4) |i| {
+        r1[4 + i] = (sc_vals[i] & 63) | ((sc_vals[i + 4] >> 4) << 6);
+        r1[8 + i] = (mn_vals[i] & 63) | ((mn_vals[i + 4] >> 4) << 6);
+        r1[12 + i] = (sc_vals[i + 4] & 0x0F) | ((mn_vals[i + 4] & 0x0F) << 4);
+    }
+    for (0..32) |l| {
+        r1[16 + l] = @truncate(l * 9 + 5); // qh bitmask across all 8 sub-blocks
+        for (0..4) |j| {
+            const lo: u8 = @truncate((l + j * 3) & 0x0F);
+            const hi: u8 = @truncate((l * 5 + j + 1) & 0x0F);
+            r1[48 + j * 32 + l] = lo | (hi << 4);
+        }
+    }
+    var emb_out: [dim]f32 = undefined;
+    try embedQ5kIdx(&emb_out, &w_q5k, 1, vocab, dim);
+    for (0..4) |j| {
+        for (0..32) |l| {
+            const qbyte = r1[48 + j * 32 + l];
+            const qh_l = r1[16 + l];
+            const lo_q: f32 = @floatFromInt(@as(u32, qbyte & 0x0F) + if ((qh_l & (@as(u8, 1) << @intCast(j * 2))) != 0) @as(u32, 16) else 0);
+            const hi_q: f32 = @floatFromInt(@as(u32, qbyte >> 4) + if ((qh_l & (@as(u8, 1) << @intCast(j * 2 + 1))) != 0) @as(u32, 16) else 0);
+            const exp_lo = (0.5 * @as(f32, @floatFromInt(sc_vals[j * 2]))) * lo_q - (0.25 * @as(f32, @floatFromInt(mn_vals[j * 2])));
+            const exp_hi = (0.5 * @as(f32, @floatFromInt(sc_vals[j * 2 + 1]))) * hi_q - (0.25 * @as(f32, @floatFromInt(mn_vals[j * 2 + 1])));
+            try std.testing.expectEqual(exp_lo, emb_out[j * 64 + l]);
+            try std.testing.expectEqual(exp_hi, emb_out[j * 64 + 32 + l]);
+        }
+    }
+    // Out-of-range or negative token IDs clamp cleanly to row 0 (all zeros).
+    try embedQ5kIdx(&emb_out, &w_q5k, -1, vocab, dim);
+    for (emb_out) |v| try std.testing.expectEqual(@as(f32, 0.0), v);
+    try embedQ5kIdx(&emb_out, &w_q5k, @intCast(vocab), vocab, dim);
+    for (emb_out) |v| try std.testing.expectEqual(@as(f32, 0.0), v);
 }

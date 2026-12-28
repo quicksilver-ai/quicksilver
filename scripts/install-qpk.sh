@@ -1034,8 +1034,14 @@ with stage_dir() as tmp:
     proof = json.loads(verified('provenance.json').read_text())
     if (proof['repository'], proof['tag'], proof['zig']) != (repo, tag, zig_version):
         raise SystemExit('release provenance mismatch')
-    flavor = 'source' if args.from_source else target
-    archive = verified(f'qpk-{version}-{flavor}.tar.gz')
+    name = f'qpk-{version}-{target}.tar.gz'
+    if args.from_source:
+        # The signed list names the source archive: quickpack-<version>-... from 0.7.0 on, qpk-<version>-... before.
+        sources = [n for n in (f'quickpack-{version}-source.tar.gz', f'qpk-{version}-source.tar.gz') if n in hashes]
+        if len(sources) != 1:
+            raise SystemExit(f'expected one source archive in the release, found {len(sources)}')
+        name = sources[0]
+    archive = verified(name)
     if args.from_source:
         commit = proof.get('commit')
         if not isinstance(commit, str) or not re.fullmatch(r'[0-9a-fA-F]{40}|[0-9a-fA-F]{64}', commit):

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Row family `qpk` (QPK-1, QPK-4, QPK-TARGET-1, QPK-LOCK-1, QPK-LOCK-2, QPK-LOCK-3, QPK-STORE-1, QPK-STORE-2, QPK-STORE-3, QPK-ARGV-1) and its tests.
+//! Row family `qpk` (QPK-1, QPK-4, QPK-TARGET-1, QPK-LOCK-1, QPK-LOCK-2, QPK-LOCK-3, QPK-STORE-1, QPK-STORE-2, QPK-STORE-3, QPK-ARGV-1, QPK-CMD-1) and its tests.
 
 const root = @import("../root.zig");
 const Row = root.Row;
@@ -279,8 +279,8 @@ pub const rows = [_]Row{
             .{
                 .site = .{ .path = "packages/quickpack/src/main.zig", .decl = "cmdVerify" },
                 .name = "STORE_DIR",
-                .count = 3,
-                .reason = "diagnostic label and runtimeLibrariesForSectionCmd argument",
+                .count = 1,
+                .reason = "passes store root name to fetcher.verifySection",
                 .remover = "none: verify display and owner helper call",
             },
             .{
@@ -301,7 +301,7 @@ pub const rows = [_]Row{
                 .site = .{ .path = "packages/quickpack/src/main.zig", .decl = "verifyStoreTrusted" },
                 .name = "STORE_DIR",
                 .count = 1,
-                .reason = "passes store root name to fetcher.verifyGenerationEntries",
+                .reason = "passes store root name to fetcher.verifySection",
                 .remover = "none: passes store root to owner helper",
             },
             .{
@@ -451,6 +451,126 @@ pub const rows = [_]Row{
                     .{ .exact = "argv" },
                     .{ .exact = "minimal" },
                     .{ .exact = "Minimal" },
+                },
+            },
+        },
+    },
+    // #2041: the raw text of a command stays in `manifest.zig`. Everybody else prints the view with `{f}`.
+    .{
+        .id = "QPK-CMD-1",
+        .added_by = "command-display-2041",
+        .scope = &.{"packages/quickpack/src/"},
+        .owners = &.{
+            .{ .path = "packages/quickpack/src/manifest.zig" },
+            // `exec` is the executable bit of a test file here.
+            .{ .path = "packages/quickpack/src/patcher_cases.zig" },
+            .{ .path = "packages/quickpack/src/patcher_table_test.zig" },
+        },
+        .allow = &.{
+            .{
+                .site = .{ .path = "packages/quickpack/src/runner.zig", .decl = "runBuildCommand" },
+                .name = "shell",
+                .reason = "hands the command to the shell",
+                .remover = "none: runs the command",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/runner.zig", .decl = "runBuildCommand" },
+                .name = "exec",
+                .reason = "hands the arguments to the program",
+                .remover = "none: runs the command",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "installDepWithOptions" },
+                .name = "shell",
+                .reason = "hands the command to the shell",
+                .remover = "none: runs the command",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "installDepWithOptions" },
+                .name = "exec",
+                .reason = "hands the arguments to the program",
+                .remover = "none: runs the command",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/adapter.zig", .decl = "wrapBuildCommandForSubdirAlloc" },
+                .name = "shell",
+                .count = 3,
+                .reason = "makes the command of a closure from the one of the package",
+                .remover = "none: writes a manifest",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/adapter.zig", .decl = "wrapBuildCommandForSubdirAlloc" },
+                .name = "exec",
+                .reason = "makes the command of a closure from the one of the package",
+                .remover = "none: writes a manifest",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/adapter.zig", .decl = "synthesizeFromMonorepoClosure" },
+                .name = "script_text",
+                .count = 3,
+                .reason = "makes the scripts of a closure from those of the package",
+                .remover = "none: writes a manifest",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/adapter.zig", .decl = "ExtraDep.fromDepSpec" },
+                .name = "legacyShell",
+                .reason = "copies the command into an adapter",
+                .remover = "none: writes a manifest",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/approval.zig", .decl = "digest" },
+                .name = "shell",
+                .reason = "makes the view that the permit digest reads",
+                .remover = "none: digest input",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/main.zig", .decl = "cmdAdd" },
+                .name = "shell",
+                .reason = "makes the view of --build for the Zig check",
+                .remover = "none: makes a view",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/main.zig", .decl = "cmdInit" },
+                .name = "script_text",
+                .reason = "writes the first script of a new manifest",
+                .remover = "none: writes a manifest",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/main.zig", .decl = "cmdResolve" },
+                .name = "writeYamlField",
+                .reason = "`qpk resolve` prints YAML for programs",
+                .remover = "none: output for programs",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/main.zig", .decl = "CliEnv.homeEnv" },
+                .name = "shell",
+                .count = 2,
+                .reason = "the login shell of the user, not a command",
+                .remover = "none: another meaning",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/home_env.zig", .decl = "HomeEnv" },
+                .name = "shell",
+                .reason = "the login shell of the user, not a command",
+                .remover = "none: another meaning",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/bin_links.zig", .decl = "ensureBinDirOnPath" },
+                .name = "shell",
+                .reason = "the login shell of the user, not a command",
+                .remover = "none: another meaning",
+            },
+        },
+        .include_tests = false,
+        .rule = .{
+            .names_only_in_owners = .{
+                .names = &.{
+                    .{ .exact = "shell" },
+                    .{ .exact = "exec" },
+                    .{ .exact = "script_text" },
+                    .{ .exact = "legacyShell" },
+                    .{ .exact = "writeYamlField" },
+                    .{ .exact = "writeYamlInline" },
                 },
             },
         },
@@ -768,6 +888,38 @@ test "QPK-4: Lockfile.decodeForReader is restricted to lock_reader.zig and its m
         defer r_on.deinit(a);
         try expectSingleFinding(&r_on, "QPK-4", 1, 76, "mutant");
     }
+}
+
+test "QPK-CMD-1: the raw text of a command is refused outside its owner" {
+    const std = @import("std");
+    const zc = @import("../root.zig");
+    const th = @import("../tests.zig");
+    const a = std.testing.allocator;
+    var row = th.findLiveRow("QPK-CMD-1") orelse return error.MissingRow;
+    // Entries for files that this test does not read count as stale.
+    row.owners = &.{};
+    row.allow = &.{};
+    const single = [_]zc.Row{row};
+    const path = "packages/quickpack/src/graph.zig";
+    for ([_][]const u8{
+        "fn f(p: anytype, c: anytype) void { p(\"{s}\", .{c.shell}); }\n",
+        "fn f(p: anytype, c: anytype) void { switch (c) { .exec => |args| p(\"{s}\", .{args[0]}), else => {} } }\n",
+        "fn f(p: anytype, s: anytype) void { p(\"{s}\", .{s.script_text}); }\n",
+        "fn f(p: anytype, b: anytype) void { p(\"{s}\", .{b.legacyShell().?}); }\n",
+        "fn f(w: anytype, b: anytype) !void { try b.writeYamlField(w, \"\", \"build\"); }\n",
+        "fn f(w: anytype, c: anytype) !void { try c.writeYamlInline(w); }\n",
+    }) |planted| {
+        try th.expectCleanParse(a, planted);
+        var r = try zc.checkSource(a, path, planted, &single, th.NO_ALLOW);
+        defer r.deinit(a);
+        try std.testing.expectEqual(@as(usize, 1), r.findings.items.len);
+        try std.testing.expectEqualStrings("QPK-CMD-1", r.findings.items[0].row_id);
+    }
+    const good = "fn f(p: anytype, s: anytype) void { p(\"{f}\", .{s.command()}); }\n";
+    try th.expectCleanParse(a, good);
+    var ok = try zc.checkSource(a, path, good, &single, th.NO_ALLOW);
+    defer ok.deinit(a);
+    try std.testing.expectEqual(@as(usize, 0), ok.findings.items.len);
 }
 
 test "live rows QPK-LOCK-1/2/3, QPK-TARGET-1 (#953 R5/R6): ban device-profile & target-predicate routes in lock/selection files" {

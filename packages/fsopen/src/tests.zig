@@ -1100,6 +1100,39 @@ test "fsopen: flock shared/exclusive/try_exclusive, renameExclusiveAtZ, read-onl
     try std.testing.expect(!(try fsopen.removeTreeAt(a, dst_parent.fd, "entryA")));
 }
 
+test "fsopen: deleteTreePath removes read-only folders and accepts a missing path" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmpRoot(a, &tmp);
+    defer a.free(root);
+    const tree = try std.fmt.allocPrint(a, "{s}/tree", .{root});
+    defer a.free(tree);
+    const no_parent = try std.fmt.allocPrint(a, "{s}/missing/tree", .{root});
+    defer a.free(no_parent);
+
+    try tmp.dir.createDirPath(io, "tree/locked/inner");
+    try tmp.dir.writeFile(io, .{ .sub_path = "tree/locked/inner/file", .data = "x" });
+    {
+        var dir = try fsopen.openDir(a, fsopen.CWD, tree, .{ .source = .typed, .max_bytes = 0 });
+        defer dir.close();
+        try fsopen.chmodTreeReadOnlyAt(a, dir.fd);
+    }
+    try fsopen.deleteTreePath(a, tree);
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "tree", .{}));
+    try fsopen.deleteTreePath(a, tree);
+    try fsopen.deleteTreePath(a, no_parent);
+
+    // A link is removed, not followed.
+    try tmp.dir.createDirPath(io, "kept");
+    try tmp.dir.writeFile(io, .{ .sub_path = "kept/file", .data = "x" });
+    try tmp.dir.symLink(io, "kept", "tree", .{});
+    try fsopen.deleteTreePath(a, tree);
+    try tmp.dir.access(io, "kept/file", .{});
+    try std.testing.expectError(fsopen.Error.PathEscape, fsopen.deleteTreePath(a, "/"));
+}
+
 test "fsopen: treeMode gives a stored tree the digest of the copy that was stored, for every mode" {
     const tm = fsopen.treeMode;
     for (0..0o10000) |m| {
