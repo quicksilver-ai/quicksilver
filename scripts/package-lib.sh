@@ -78,15 +78,21 @@ qs_pkg_verify_binary_header() {
   return 1
 }
 
-# Verifies Mach-O `LC_BUILD_VERSION` `minos` against `expected_minos` using `op` (`eq` or `le`).
+# Verifies that the Mach-O `LC_BUILD_VERSION` names macOS (platform 1), and its `minos` against
+# `expected_minos` using `op` (`eq` or `le`).
 # Optionally accepts pre-captured `otool -l` output in `$6` to avoid running `otool -l` twice.
 qs_pkg_verify_macho_minos() {
   local caller="$1" label="$2" bin="$3" op="$4" expected="$5" otool_out="${6:-}"
   if [[ -z "$otool_out" ]]; then
     otool_out="$(otool -l "$bin")"
   fi
-  local minos=""
+  local minos="" platform=""
   minos="$(awk '/cmd LC_BUILD_VERSION/,/ntools/ { if ($1 == "minos") { print $2; exit } }' <<< "$otool_out")"
+  platform="$(awk '/cmd LC_BUILD_VERSION/,/ntools/ { if ($1 == "platform") { print $2; exit } }' <<< "$otool_out")"
+  if [[ "$platform" != "1" ]]; then
+    echo "${caller}: ${label} is built for platform '${platform:-missing}', expected 1 (macOS)" >&2
+    return 1
+  fi
   case "$op" in
     eq)
       if [[ "$minos" != "$expected" ]]; then
