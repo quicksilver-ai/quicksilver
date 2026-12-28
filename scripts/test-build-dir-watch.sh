@@ -138,8 +138,9 @@ fi
 echo "PASS T4: root build.zig invalidated configure cache on recipes add/delete (existing & new backend dir)"
 
 # ── T5: Standalone packages/quickserve/build.zig recipes/ add & delete ───────
+checkout_adapter="-Dquicktok-mlx-serve-dir=../../.quickpack/quicktok/.quickpack/libs/mlx_serve_text"
 cd "$WORK/packages/quickserve"
-cfg_qs0="$(zig build --print-configuration-path)"
+cfg_qs0="$(zig build "$checkout_adapter" --print-configuration-path)"
 case "$cfg_qs0" in
   .zig-cache/c/*|*/.zig-cache/c/*) ;;
   *)
@@ -152,7 +153,7 @@ printf 'recipe:\n  schema: 2\n' > "$WORK/recipes/metal/probe_1591_qs.yaml"
 mkdir -p "$WORK/recipes/hip"
 printf 'recipe:\n  schema: 2\n' > "$WORK/recipes/hip/probe_1591_qs_hip.yaml"
 
-zig build --print-configuration > "$TMP_REAL/cfg_qs_add.zon"
+zig build "$checkout_adapter" --print-configuration > "$TMP_REAL/cfg_qs_add.zon"
 if ! grep -Fq "recipes/metal/probe_1591_qs.yaml" "$TMP_REAL/cfg_qs_add.zon"; then
   echo "FAIL T5: quickserve build.zig missed added recipes/metal/probe_1591_qs.yaml" >&2
   exit 1
@@ -163,7 +164,7 @@ if ! grep -Fq "recipes/hip/probe_1591_qs_hip.yaml" "$TMP_REAL/cfg_qs_add.zon"; t
 fi
 
 rm -rf "$WORK/recipes/metal/probe_1591_qs.yaml" "$WORK/recipes/hip"
-zig build --print-configuration > "$TMP_REAL/cfg_qs_del.zon"
+zig build "$checkout_adapter" --print-configuration > "$TMP_REAL/cfg_qs_del.zon"
 if grep -Fq "probe_1591_qs" "$TMP_REAL/cfg_qs_del.zon"; then
   echo "FAIL T5: quickserve build.zig retained deleted recipes in cached configuration" >&2
   exit 1
@@ -183,14 +184,14 @@ for pair in \
 do
   dir="${pair%%:*}"
   step="${pair##*:}"
-  out="$(cd "$dir" && zig build "$step" 2>&1 || true)"
+  out="$(cd "$dir" && zig build "$step" "$checkout_adapter" 2>&1 || true)"
   if ! grep -Fq "mlx_serve_text adapter is out of date; run scripts/quicktok/fetch-adapter.sh" <<< "$out"; then
     echo "FAIL T6: expected out-of-date adapter message in $dir ($step), got: $out" >&2
     exit 1
   fi
 done
 rm -rf "$WORK/.quickpack/quicktok"
-out_missing="$(cd "$WORK/packages/quicktok" && zig build test 2>&1 || true)"
+out_missing="$(cd "$WORK/packages/quicktok" && zig build test "$checkout_adapter" 2>&1 || true)"
 if ! grep -Fq "mlx_serve_text adapter not fetched; run scripts/quicktok/fetch-adapter.sh" <<< "$out_missing"; then
   echo "FAIL T6: expected not-fetched adapter message, got: $out_missing" >&2
   exit 1

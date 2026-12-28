@@ -94,9 +94,11 @@ esac
 manifest_path="packages/quickserve/quickpack.yaml"
 notices_path="packages/quicktok/THIRD_PARTY_NOTICES.md"
 quicktok_lock="packages/quicktok/quickpack.lock"
+psf_path="packages/quickserve/src/bench_prompts/LICENSE-PSF.txt"
 [[ -f "$manifest_path" ]] || { echo "package-qsrv: missing $manifest_path" >&2; exit 1; }
 [[ -f LICENSE ]] || { echo "package-qsrv: missing root LICENSE" >&2; exit 1; }
 [[ -f "$notices_path" ]] || { echo "package-qsrv: missing $notices_path (required for compiled-in mlx-serve code)" >&2; exit 1; }
+[[ -f "$psf_path" ]] || { echo "package-qsrv: missing $psf_path (required for the CPython sources in the benchmark prompts)" >&2; exit 1; }
 [[ -f "$quicktok_lock" ]] || { echo "package-qsrv: missing $quicktok_lock" >&2; exit 1; }
 
 version="$(awk '/^  version: / {print $2; exit}' "$manifest_path")"
@@ -161,8 +163,9 @@ mkdir -p "$pkg_root/zig-out/bin"
 cp "$manifest_path" "$pkg_root/quickpack.yaml"
 cp LICENSE "$pkg_root/LICENSE"
 cp "$notices_path" "$pkg_root/THIRD_PARTY_NOTICES.md"
+cp "$psf_path" "$pkg_root/LICENSE-PSF.txt"
 cp "$built_bin" "$pkg_root/zig-out/bin/qsrv"
-chmod 0644 "$pkg_root/quickpack.yaml" "$pkg_root/LICENSE" "$pkg_root/THIRD_PARTY_NOTICES.md"
+chmod 0644 "$pkg_root/quickpack.yaml" "$pkg_root/LICENSE" "$pkg_root/LICENSE-PSF.txt" "$pkg_root/THIRD_PARTY_NOTICES.md"
 chmod 0755 "$pkg_root/zig-out/bin/qsrv"
 
 staged_bin="$pkg_root/zig-out/bin/qsrv"
@@ -186,7 +189,7 @@ extracted="$stage/extracted"
 mkdir -p "$extracted"
 tar -xzf "$stage/$archive" -C "$extracted"
 qs_pkg_verify_extracted_exact package-qsrv "$pkg_root" "$extracted" \
-  LICENSE THIRD_PARTY_NOTICES.md quickpack.yaml zig-out/bin/qsrv
+  LICENSE LICENSE-PSF.txt THIRD_PARTY_NOTICES.md quickpack.yaml zig-out/bin/qsrv
 
 # Zero-Zig, zero-Xcode, empty-HOME smoke test on matching native host.
 if [[ "$host_key" == "Darwin-arm64" && "$target" == "darwin-arm64" ]] ||

@@ -17,14 +17,6 @@ licenses:
       sha256: "555ebd180d8d6797d139ffdbc85aa29b519c5ac6d774fcb9bf5c19bc311aed59"
       reason: "negative SPDX license-gate test fixtures (2 line(s))"
     - package: quickpack
-      path: packages/quickpack/src/license.zig
-      sha256: "c1bc5f36a23190bf8490db29cd6acf527a0fcda0afa633a31950b4e7e44edaae"
-      reason: "negative SPDX license-gate test fixtures (18 line(s))"
-    - package: quickpack
-      path: packages/quickpack/src/publish_gate.zig
-      sha256: "36cd793ca5f15b47498a90de254082670612144c8132723c789878c9bc394939"
-      reason: "negative SPDX license-gate test fixtures (1 line(s))"
-    - package: quickpack
       path: packages/quickpack/src/store_policy_test.sh
       sha256: "e94c9b229f973fb8cd2c8d7c5fc64509d58e9c346290779a0572d0978f229d65"
       reason: "negative SPDX license-gate test fixtures (1 line(s))"
@@ -38,18 +30,24 @@ security:
     - path: packages/quickpack/skills/quickpack/SKILL.md
       sha256: "ea17a0f2519de1fba42f07d0c2662a6e6c7e2cb97b12d0eab5573cbca3cd3245"
       reason: "self-hosted scanner rules/docs/negative test fixtures (8 text finding(s))"
+    - path: packages/quickpack/src/config.zig
+      sha256: "20a8e5a0f67a73f608479254d63a2fea198d769c6e98050494511ca8fa0e7f8d"
+      reason: "test strings that name a signing key path (4 text finding(s))"
     - path: packages/quickpack/src/git_meta_tests.zig
       sha256: "555ebd180d8d6797d139ffdbc85aa29b519c5ac6d774fcb9bf5c19bc311aed59"
       reason: "self-hosted scanner rules/docs/negative test fixtures (10 text finding(s))"
     - path: packages/quickpack/src/patcher.zig
       sha256: "a49b3e4cd437bc03b1b0aa93ffb20b527c9411c5a6fa05752b6c4ec12a99a2c7"
       reason: "self-hosted scanner rules/docs/negative test fixtures (2 text finding(s))"
-    - path: packages/quickpack/src/patchsrc.zig
-      sha256: "d0311834f25dc3f4a1c9b8b03a49390d701895fb3630531e50a6c6d308316e36"
-      reason: "self-hosted scanner rules/docs/negative test fixtures (2 text finding(s))"
+    - path: packages/quickpack/src/release_fetch.zig
+      sha256: "0e2bc5d913480ff6b1b941804cf80b1d54168988dee5ae3f33f84b5eded60d68"
+      reason: "test string for the scan of a release archive (1 text finding(s))"
     - path: packages/quickpack/src/scanner.zig
       sha256: "5e564bc4b11f03582462ddd44166ea966c9b57c0e062a93790f1483bf062f460"
       reason: "self-hosted scanner rules/docs/negative test fixtures (40 text finding(s))"
+    - path: packages/quickpack/src/short_names_scan.zig
+      sha256: "f3838caee53b1e781f4270cdec1a6742de60823fe95862ba3c5c1a7379a6d323"
+      reason: "test string for a package that the scan refuses (1 text finding(s))"
     - path: packages/quickpack/src/store_policy_test.sh
       sha256: "e94c9b229f973fb8cd2c8d7c5fc64509d58e9c346290779a0572d0978f229d65"
       reason: "self-hosted scanner rules/docs/negative test fixtures (4 text finding(s))"

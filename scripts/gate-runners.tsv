@@ -79,6 +79,7 @@ scripts/test-qpk-metal.sh	ci:ci.yml:macos-ci:cpu,ci:ci.yml:quickpack-projects-li
 scripts/test-qpk-migration.sh	ci:ci.yml:quickpack-projects-linux,ci:release-qpk.yml:stage	always	quickpack	-
 scripts/test-qpk-notices-symlink.sh	ci:ci.yml:quickpack-projects-linux,ci:release-qpk.yml:stage	always	quickpack	-
 scripts/test-qpk-optional-read-class.sh	ci:ci.yml:quickpack-projects-linux,ci:release-qpk.yml:stage	always	quickpack	-
+scripts/test-qpk-own-archives.sh	ci:ci.yml:quickpack-release-linux,ci:release-qpk.yml:stage	always	quickpack	-
 scripts/test-qpk-patch-differential.py	ci:ci.yml:quickpack-linux	always	quickpack	-
 scripts/test-qpk-patches.sh	ci:ci.yml:quickpack-projects-linux,ci:release-qpk.yml:stage	always	quickpack	-
 scripts/test-qpk-prebuilt-local-smoke.py	manual	-	quickpack	Release rehearsal on an Apple Silicon Mac: ready-built packages install from a local release folder without Zig or Xcode

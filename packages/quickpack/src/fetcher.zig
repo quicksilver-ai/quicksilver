@@ -2790,7 +2790,7 @@ fn checkFileList(files: []const []u8) FetchError!void {
 
 /// Writes the generated root manifest of a closure into `tree`. `package_name` is the name that a
 /// release declares; a commit declares none. `origin` is the dependency that `tree` was fetched for.
-fn writeClosureManifest(
+pub fn writeClosureManifest(
     allocator: Allocator,
     io: std.Io,
     tree: []const u8,
@@ -3431,6 +3431,102 @@ pub fn bindEdgeReplay(
     );
 }
 
+/// A package whose versions are git tags.
+const TagSource = struct {
+    source: manifest.SourceKind,
+    name: []const u8,
+    subdir: ?[]const u8,
+    /// `owner/name`, for `.github`.
+    repo: ?[]const u8,
+    git_url: []const u8,
+};
+
+/// The tags that a version range of one package may choose from.
+const CandidateTags = struct {
+    /// Lines of `git ls-remote`. Belongs to the listing cache, or is `owned_listing`.
+    listing: []const u8,
+    owned_listing: ?[]u8 = null,
+    /// Tag prefixes that the releases name for the package (e.g. `qpk` for `quickpack`).
+    extra_prefixes: [][]u8 = &.{},
+    scopes: std.ArrayListUnmanaged([]const u8) = .empty,
+    allow_unscoped: bool,
+
+    fn deinit(self: *CandidateTags, a: Allocator) void {
+        if (self.owned_listing) |l| a.free(l);
+        for (self.extra_prefixes) |p| a.free(p);
+        if (self.extra_prefixes.len > 0) a.free(self.extra_prefixes);
+        self.scopes.deinit(a);
+    }
+
+    /// The highest tag that satisfies every range, only among `commits` if given.
+    fn select(
+        self: *const CandidateTags,
+        a: Allocator,
+        ranges: []const []const u8,
+        commits: ?[]const []const u8,
+        peers: []const semver.Range,
+    ) FetchError!?semver.TagMatch {
+        return semver.selectTagForCommitsScoped(a, self.listing, ranges, self.scopes.items, commits, peers, self.allow_unscoped) catch |err| switch (err) {
+            error.OutOfMemory => FetchError.OutOfMemory,
+            else => FetchError.InvalidVersion,
+        };
+    }
+};
+
+/// The one owner of which tags a package has and which prefixes name them. `bindEdge` and the restart after a
+/// conflict must choose from the same tags; otherwise the restart proposes a tag that `bindEdge` never takes (#2023).
+///
+/// Release-first (#1549): if a GitHub repository has public releases of the package, only their tags count
+/// (no drafts, no prereleases), with the `package.tag_prefix` that the releases name.
+fn candidateTagsAlloc(
+    a: Allocator,
+    io: std.Io,
+    src: TagSource,
+    git_listings: *GitListingCache,
+    release_listings: ?*release_fetch.ReleaseListingCache,
+    github_api_url: ?[]const u8,
+    tool_env: tools.EnvLookup,
+) FetchError!CandidateTags {
+    var out: CandidateTags = .{
+        .listing = try git_listings.getOrFetch(a, io, src.git_url, tool_env),
+        .allow_unscoped = src.subdir == null,
+    };
+    errdefer out.deinit(a);
+    var scope_buf: [2][]const u8 = undefined;
+    const scope_names = depScopeNames(src.name, src.subdir, &scope_buf);
+    try out.scopes.appendSlice(a, scope_names);
+    if (src.source != .github) return out;
+    const slug = src.repo orelse return out;
+
+    var owned_rels: ?[]release_fetch.PublicRelease = null;
+    defer if (owned_rels) |rels| release_fetch.freePublicReleases(a, rels);
+    const rels_opt: ?[]const release_fetch.PublicRelease = if (release_listings) |rc|
+        (rc.getOrFetch(a, io, slug, github_api_url, tool_env) catch |err| return mapReleaseFetchErr(err))
+    else blk: {
+        owned_rels = release_fetch.fetchPublicReleasesAlloc(a, io, slug, github_api_url, tool_env) catch |err| return mapReleaseFetchErr(err);
+        break :blk owned_rels;
+    };
+    const rels = rels_opt orelse return out;
+    out.extra_prefixes = try release_fetch.collectReleaseTagPrefixesForPackageAlloc(a, rels, scope_names);
+    for (out.extra_prefixes) |p| try out.scopes.append(a, p);
+    out.owned_listing = try release_fetch.filterListingByPublicReleasesAlloc(a, out.listing, rels, out.scopes.items, out.allow_unscoped);
+    if (out.owned_listing) |l| out.listing = l;
+    return out;
+}
+
+/// True when `range` asks for a quickpack release before 0.7.0. Nothing in those releases says that they
+/// are quickpack, so `candidateTagsAlloc` does not find them (#2023).
+fn fitsOldQuickpack(a: Allocator, dep: *const manifest.DepSpec, listing: []const u8, range: []const u8) FetchError!bool {
+    if (!short_names.isFirstPartyFolder(dep, "packages/quickpack")) return false;
+    var names: [1][]const u8 = undefined;
+    var all: CandidateTags = .{ .listing = listing, .scopes = .initBuffer(&names), .allow_unscoped = false };
+    all.scopes.appendAssumeCapacity("qpk");
+    var match = (try all.select(a, &.{range}, null, &.{})) orelse return false;
+    defer match.deinit(a);
+    const version = semver.Version.parse(match.version) catch return FetchError.InvalidVersion;
+    return version.major == 0 and version.minor < 7;
+}
+
 /// Single owner for binding an edge to exactly one commit before `slot()` runs:
 /// - Rule 1: Self-pinned edges (path, url+sha256, full-SHA git/github/hf `rev:`) bind in any mode with 0 network.
 /// - Rule 2: Replay mode (`allow_resolution == false`): matching snapshot record gives commit; else `UnboundEdge`.
@@ -3555,8 +3651,6 @@ pub fn bindEdge(
 
     // Rule 4: Resolution mode, `.github` / `.git` range edge (`dep.version != null`).
     const ver_range = dep.version.?;
-    var scope_buf: [2][]const u8 = undefined;
-    const scope_names = depScopeNames(dep.name, dep.subdir, &scope_buf);
 
     const valid_mrec: ?MatchedRecord = if (!tiers.update_skip) blk_mr: {
         const mr = findMatchingRecord(allocator, snapshot, dep, base_id, from) orelse break :blk_mr null;
@@ -3585,53 +3679,18 @@ pub fn bindEdge(
 
     const git_url = try depCloneUrlAlloc(allocator, dep);
     defer allocator.free(git_url);
-    const raw_ls_out = try git_listings.getOrFetch(allocator, io, git_url, tool_env);
-    // Release-first SemVer resolution (#1549): when a `github:` repo has public releases,
-    // prefer tags that have a public release (ignoring drafts/prereleases) and also include
-    // any custom `package.tag_prefix` scopes advertised by those releases (e.g. `qpk` for `quickpack`).
-    var release_filtered_ls: ?[]u8 = null;
-    defer if (release_filtered_ls) |fl| allocator.free(fl);
-    var extra_prefixes: [][]u8 = &.{};
-    defer {
-        for (extra_prefixes) |p| allocator.free(p);
-        if (extra_prefixes.len > 0) allocator.free(extra_prefixes);
-    }
-    var eff_scope_list: std.ArrayListUnmanaged([]const u8) = .empty;
-    defer eff_scope_list.deinit(allocator);
-    try eff_scope_list.appendSlice(allocator, scope_names);
-    const allow_unscoped = dep.subdir == null;
-    if (dep.source == .github) {
-        if (dep.repo) |slug| {
-            var owned_pub_rels: ?[]release_fetch.PublicRelease = null;
-            defer if (owned_pub_rels) |rels| release_fetch.freePublicReleases(allocator, rels);
-            const pub_rels_opt: ?[]const release_fetch.PublicRelease = if (tiers.release_listings) |rc|
-                (rc.getOrFetch(allocator, io, slug, tiers.github_api_url, tool_env) catch |err| return mapReleaseFetchErr(err))
-            else blk_rels: {
-                owned_pub_rels = release_fetch.fetchPublicReleasesAlloc(allocator, io, slug, tiers.github_api_url, tool_env) catch |err| return mapReleaseFetchErr(err);
-                break :blk_rels owned_pub_rels;
-            };
-            if (pub_rels_opt) |rels| {
-                extra_prefixes = try release_fetch.collectReleaseTagPrefixesForPackageAlloc(allocator, rels, scope_names);
-                for (extra_prefixes) |p| try eff_scope_list.append(allocator, p);
-                release_filtered_ls = try release_fetch.filterListingByPublicReleasesAlloc(
-                    allocator,
-                    raw_ls_out,
-                    rels,
-                    eff_scope_list.items,
-                    allow_unscoped,
-                );
-            }
-        }
-    }
-    const ls_out = release_filtered_ls orelse raw_ls_out;
-    const eff_scopes = eff_scope_list.items;
+    var candidates = try candidateTagsAlloc(allocator, io, .{
+        .source = dep.source,
+        .name = dep.name,
+        .subdir = dep.subdir,
+        .repo = dep.repo,
+        .git_url = git_url,
+    }, git_listings, tiers.release_listings, tiers.github_api_url, tool_env);
+    defer candidates.deinit(allocator);
 
     // Tier (a): pinned commits of the group (snapshot rev/HEAD + restart-computed commits).
     if (tiers.tier_a.len > 0) {
-        var match_a = semver.selectTagForCommitsScoped(allocator, ls_out, &.{ver_range}, eff_scopes, tiers.tier_a, &.{}, allow_unscoped) catch |err| switch (err) {
-            error.OutOfMemory => return FetchError.OutOfMemory,
-            else => return FetchError.InvalidVersion,
-        };
+        var match_a = try candidates.select(allocator, &.{ver_range}, tiers.tier_a, &.{});
         if (match_a) |*m_tag| {
             defer m_tag.deinit(allocator);
             const commit_l = try lowerHexAlloc(allocator, m_tag.commit_sha);
@@ -3666,10 +3725,7 @@ pub fn bindEdge(
 
     // Tier (b): commits of the group's snapshot slots (including v2 migration candidates).
     if (tiers.tier_b.len > 0) {
-        var match_b = semver.selectTagForCommitsScoped(allocator, ls_out, &.{ver_range}, eff_scopes, tiers.tier_b, &.{}, allow_unscoped) catch |err| switch (err) {
-            error.OutOfMemory => return FetchError.OutOfMemory,
-            else => return FetchError.InvalidVersion,
-        };
+        var match_b = try candidates.select(allocator, &.{ver_range}, tiers.tier_b, &.{});
         if (match_b) |*m_tag| {
             defer m_tag.deinit(allocator);
             const commit_l = try lowerHexAlloc(allocator, m_tag.commit_sha);
@@ -3688,10 +3744,7 @@ pub fn bindEdge(
 
     // Tier (c): bindings made in this run only, without a matching record.
     if (tiers.tier_c.len > 0) {
-        var match_c = semver.selectTagForCommitsScoped(allocator, ls_out, &.{ver_range}, eff_scopes, tiers.tier_c, &.{}, allow_unscoped) catch |err| switch (err) {
-            error.OutOfMemory => return FetchError.OutOfMemory,
-            else => return FetchError.InvalidVersion,
-        };
+        var match_c = try candidates.select(allocator, &.{ver_range}, tiers.tier_c, &.{});
         if (match_c) |*m_tag| {
             defer m_tag.deinit(allocator);
             const commit_l = try lowerHexAlloc(allocator, m_tag.commit_sha);
@@ -3709,10 +3762,7 @@ pub fn bindEdge(
     }
 
     // Fallback: peers (pending range edges of the group without a matching record), then highest version.
-    var match_fb = semver.selectTagForCommitsScoped(allocator, ls_out, &.{ver_range}, eff_scopes, null, tiers.peers, allow_unscoped) catch |err| switch (err) {
-        error.OutOfMemory => return FetchError.OutOfMemory,
-        else => return FetchError.InvalidVersion,
-    };
+    var match_fb = try candidates.select(allocator, &.{ver_range}, null, tiers.peers);
     if (match_fb) |*m_tag| {
         defer m_tag.deinit(allocator);
         const commit_l = try lowerHexAlloc(allocator, m_tag.commit_sha);
@@ -3733,6 +3783,9 @@ pub fn bindEdge(
         ver_range,
         dep.name,
     });
+    if (try fitsOldQuickpack(allocator, dep, try git_listings.getOrFetch(allocator, io, git_url, tool_env), ver_range)) {
+        std.debug.print("qpk: quickpack releases before 0.7.0 cannot be used as a dependency; use version \"^0.7.0\"\n", .{});
+    }
     return FetchError.VersionResolutionFailed;
 }
 
@@ -3937,7 +3990,7 @@ fn stageSelection(
 
 /// The paths that the table in the checkout `stage_dir` lists for the package in `subdir`, or null
 /// when it has no such list. A list with an unsafe path, or without the package itself, is refused.
-fn commitFileListAlloc(a: Allocator, stage_dir: []const u8, section: []const u8, subdir: []const u8) FetchError!?[][]u8 {
+pub fn commitFileListAlloc(a: Allocator, stage_dir: []const u8, section: []const u8, subdir: []const u8) FetchError!?[][]u8 {
     var dir = store.Dir.openPath(a, stage_dir) catch |err| return hashMapErr(err);
     defer dir.close();
     const text = (fsopen.readOptional(a, dir.fd, manifest.QPK_PATHS_FILE, .{
@@ -6067,6 +6120,7 @@ const LiveEdge = struct {
     requester_slot_key: [32]u8,
     dep_name: []u8,
     subdir: ?[]u8 = null,
+    repo: ?[]u8 = null,
     git_url: ?[]u8 = null,
     source: manifest.SourceKind,
     /// When non-null, this live edge is a SemVer range edge.
@@ -6074,10 +6128,22 @@ const LiveEdge = struct {
     /// When non-null (and `range == null`), this live edge is a pinned (`rev:`/`head`) edge bound to this commit.
     pinned_commit: ?[]u8 = null,
 
+    /// Null if the edge has no git repository.
+    fn tagSource(self: *const LiveEdge) ?TagSource {
+        return .{
+            .source = self.source,
+            .name = self.dep_name,
+            .subdir = self.subdir,
+            .repo = self.repo,
+            .git_url = self.git_url orelse return null,
+        };
+    }
+
     fn deinit(self: *LiveEdge, a: Allocator) void {
         a.free(self.group);
         a.free(self.dep_name);
         if (self.subdir) |s| a.free(s);
+        if (self.repo) |r| a.free(r);
         if (self.git_url) |u| a.free(u);
         if (self.range) |r| a.free(r);
         if (self.pinned_commit) |c| a.free(c);
@@ -6705,6 +6771,8 @@ const GraphResolver = struct {
         errdefer a.free(dn_dup);
         const sd_dup = if (dep.subdir) |s| try a.dupe(u8, s) else null;
         errdefer if (sd_dup) |s| a.free(s);
+        const repo_dup = if (dep.repo) |r| try a.dupe(u8, r) else null;
+        errdefer if (repo_dup) |r| a.free(r);
         const url_dup: ?[]u8 = if (dep.source == .github or dep.source == .git)
             try depCloneUrlAlloc(a, dep)
         else
@@ -6720,6 +6788,7 @@ const GraphResolver = struct {
             .requester_slot_key = requester_slot_key,
             .dep_name = dn_dup,
             .subdir = sd_dup,
+            .repo = repo_dup,
             .git_url = url_dup,
             .source = dep.source,
             .range = range_dup,
@@ -7433,11 +7502,10 @@ const GraphResolver = struct {
             count += 1;
             if (le.range) |ver_range| {
                 if (le.source != .github and le.source != .git) continue;
-                const url = le.git_url orelse return false;
-                const ls_out = try self.gitListings().getOrFetch(a, self.io, url, self.options.tool_env);
-                var scope_buf: [2][]const u8 = undefined;
-                const scope_names = depScopeNames(le.dep_name, le.subdir, &scope_buf);
-                var m = semver.selectTagForCommitsScoped(a, ls_out, &.{ver_range}, scope_names, &.{commit}, &.{}, le.subdir == null) catch return false;
+                const src = le.tagSource() orelse return false;
+                var candidates = try candidateTagsAlloc(a, self.io, src, self.gitListings(), self.releaseListings(), self.options.github_api_url, self.options.tool_env);
+                defer candidates.deinit(a);
+                var m = try candidates.select(a, &.{ver_range}, &.{commit}, &.{});
                 if (m) |*tm| {
                     tm.deinit(a);
                 } else {
@@ -7456,17 +7524,13 @@ const GraphResolver = struct {
         const a = self.allocator;
         var ranges: std.ArrayListUnmanaged([]const u8) = .empty;
         defer ranges.deinit(a);
-        var git_url: ?[]const u8 = null;
-        var dep_name: ?[]const u8 = null;
-        var subdir: ?[]const u8 = null;
+        var edge: ?*const LiveEdge = null;
         var pinned_commit: ?[]const u8 = null;
 
         for (self.live_edges.items) |*le| {
             if (!std.mem.eql(u8, le.group, group)) continue;
             if (le.source != .github and le.source != .git) return null;
-            git_url = le.git_url;
-            dep_name = le.dep_name;
-            subdir = le.subdir;
+            edge = le;
             if (le.range) |r| {
                 try ranges.append(a, r);
             } else if (le.pinned_commit) |pc| {
@@ -7478,19 +7542,14 @@ const GraphResolver = struct {
                 }
             }
         }
-        const url = git_url orelse return null;
-        const dn = dep_name orelse return null;
+        const live = edge orelse return null;
         if (ranges.items.len == 0) return null;
 
-        const ls_out = try self.gitListings().getOrFetch(a, self.io, url, self.options.tool_env);
-        var scope_buf: [2][]const u8 = undefined;
-        const scope_names = depScopeNames(dn, subdir, &scope_buf);
+        const src = live.tagSource() orelse return null;
+        var candidates = try candidateTagsAlloc(a, self.io, src, self.gitListings(), self.releaseListings(), self.options.github_api_url, self.options.tool_env);
+        defer candidates.deinit(a);
         const allowed: ?[]const []const u8 = if (pinned_commit) |pc| &.{pc} else null;
-
-        var m_opt = semver.selectTagForCommitsScoped(a, ls_out, ranges.items, scope_names, allowed, &.{}, subdir == null) catch |err| switch (err) {
-            error.OutOfMemory => return FetchError.OutOfMemory,
-            else => return null,
-        };
+        var m_opt = try candidates.select(a, ranges.items, allowed, &.{});
         if (m_opt) |*tm| {
             defer tm.deinit(a);
             return try lowerHexAlloc(a, tm.commit_sha);
@@ -11832,6 +11891,319 @@ test "#962: fetcher GraphResolver.execute restart_commits, tier_a swap, and seen
         try std.testing.expectEqual(fa.allocated_bytes, fa.freed_bytes);
     }
     _ = cwd;
+}
+
+test "#2023: a singleton restart chooses among the released tags that bindEdge chooses among" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_abs = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(tmp_abs);
+    try tmp.dir.createDirPath(io, "dep_b");
+
+    const commits = [_][]const u8{
+        "1111111111111111111111111111111111111111",
+        "5555555555555555555555555555555555555555",
+        "9999999999999999999999999999999999999999",
+    };
+    const digest = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    const url = "https://github.com/o/r.git";
+    // The project is locked to 1.0.0, and dep_b now wants 1.5.0 or later. 1.9.0 has a tag but no release.
+    const Case = struct { subdir: ?[]const u8, prefix: []const u8 };
+    var failed: usize = 0;
+    for ([_]Case{
+        .{ .subdir = null, .prefix = "" },
+        // The tags have a prefix that only the source archive in the release connects to the package.
+        .{ .subdir = "packages/pkg_c", .prefix = "custom-" },
+    }) |case| {
+        const subdir_line = if (case.subdir) |s| try std.fmt.allocPrint(gpa, "    subdir: {s}\n", .{s}) else try gpa.dupe(u8, "");
+        defer gpa.free(subdir_line);
+        const dep_yaml = try std.fmt.allocPrint(gpa,
+            \\package:
+            \\  name: dep_b
+            \\  version: 0.1.0
+            \\  license: MIT
+            \\kernels:
+            \\  pkg_c:
+            \\    source: github
+            \\    repo: o/r
+            \\    version: ">=1.5.0"
+            \\{s}
+        , .{subdir_line});
+        defer gpa.free(dep_yaml);
+        try tmp.dir.writeFile(io, .{ .sub_path = "dep_b/quickpack.yaml", .data = dep_yaml });
+        const root_yaml = try std.fmt.allocPrint(gpa,
+            \\package:
+            \\  name: app
+            \\  version: 0.1.0
+            \\kernels:
+            \\  pkg_c:
+            \\    source: github
+            \\    repo: o/r
+            \\    version: ">=1.0.0"
+            \\{s}libs:
+            \\  dep_b:
+            \\    source: path
+            \\    path: {s}/dep_b
+            \\
+        , .{ subdir_line, tmp_abs });
+        defer gpa.free(root_yaml);
+        var root_m = try manifest.Manifest.parseFromYaml(gpa, root_yaml);
+        defer root_m.deinit();
+        const base_id = try manifest.baseIdentitySha256(gpa, &root_m.deps.items[0]);
+        defer gpa.free(base_id);
+
+        const listing = try std.fmt.allocPrint(gpa, "{s}\trefs/tags/{s}v1.0.0\n{s}\trefs/tags/{s}v1.5.0\n{s}\trefs/tags/{s}v1.9.0\n", .{
+            commits[0], case.prefix, commits[1], case.prefix, commits[2], case.prefix,
+        });
+        defer gpa.free(listing);
+        const releases = try std.fmt.allocPrint(gpa,
+            \\[{{"tag_name": "{s}v1.0.0", "draft": false, "prerelease": false, "assets": [
+            \\   {{"name": "pkg_c-1.0.0-source.tar.gz", "browser_download_url": "http://127.0.0.1:1/a"}}]}},
+            \\ {{"tag_name": "{s}v1.5.0", "draft": false, "prerelease": false, "assets": [
+            \\   {{"name": "pkg_c-1.5.0-source.tar.gz", "browser_download_url": "http://127.0.0.1:1/b"}}]}}]
+        , .{ case.prefix, case.prefix });
+        defer gpa.free(releases);
+        const tag_100 = try std.fmt.allocPrint(gpa, "{s}v1.0.0", .{case.prefix});
+        defer gpa.free(tag_100);
+        const tag_150 = try std.fmt.allocPrint(gpa, "{s}v1.5.0", .{case.prefix});
+        defer gpa.free(tag_150);
+
+        const Run = struct {
+            io: std.Io,
+            tmp_abs: []const u8,
+            m: *const manifest.Manifest,
+            base_id: []const u8,
+            subdir: ?[]const u8,
+            commits: []const []const u8,
+            listing: []const u8,
+            releases: []const u8,
+            tag_100: []const u8,
+            tag_150: []const u8,
+
+            fn entryAlloc(f: @This(), a: Allocator, name: []const u8, commit: []const u8) !manifest.LockEntry {
+                const name_d = try a.dupe(u8, name);
+                errdefer a.free(name_d);
+                const resolved = try a.dupe(u8, "git+" ++ url);
+                errdefer a.free(resolved);
+                const base_d = try a.dupe(u8, f.base_id);
+                errdefer a.free(base_d);
+                const commit_d = try a.dupe(u8, commit);
+                errdefer a.free(commit_d);
+                const subdir_d = if (f.subdir) |s| try a.dupe(u8, s) else null;
+                errdefer if (subdir_d) |s| a.free(s);
+                return .{
+                    .name = name_d,
+                    .kind = .kernel,
+                    .source = .github,
+                    .resolved = resolved,
+                    .subdir = subdir_d,
+                    .base_identity_sha256 = base_d,
+                    .commit = commit_d,
+                    .sha256 = try a.dupe(u8, manifest.TREE_DIGEST_PREFIX ++ digest),
+                };
+            }
+
+            fn call(f: @This(), a: Allocator) !void {
+                const store_root = try std.fmt.allocPrint(a, "{s}/store", .{f.tmp_abs});
+                defer a.free(store_root);
+                const cache_root = try std.fmt.allocPrint(a, "{s}/cache", .{f.tmp_abs});
+                defer a.free(cache_root);
+                const cwd = std.Io.Dir.cwd();
+                cwd.deleteTree(f.io, store_root) catch {};
+                cwd.deleteTree(f.io, cache_root) catch {};
+                try cwd.createDirPath(f.io, cache_root);
+
+                var resolver: GraphResolver = .{
+                    .allocator = a,
+                    .io = f.io,
+                    .root_manifest = f.m,
+                    .active_endpoint = "cpu",
+                    .options = .{
+                        .allow_resolution = true,
+                        .store_root = store_root,
+                        .run_builds = false,
+                        .target_triple = .{ .backend = "cpu", .os = "linux", .arch = "x86_64" },
+                    },
+                    .snapshot = manifest.Lockfile.init(a),
+                    .walk_filter = &.{},
+                    .update_filter = &.{},
+                    .walk_lock = manifest.Lockfile.init(a),
+                };
+                defer resolver.deinit();
+                resolver.staged_cache_root = try a.dupe(u8, cache_root);
+
+                {
+                    var locked = try f.entryAlloc(a, "pkg_c", f.commits[0]);
+                    errdefer locked.deinit(a);
+                    locked.tag = try a.dupe(u8, f.tag_100);
+                    locked.archive_sha256 = try a.dupe(u8, digest);
+                    const from = try a.dupe(u8, "root:app");
+                    errdefer a.free(from);
+                    const want = try a.dupe(u8, ">=1.0.0");
+                    errdefer a.free(want);
+                    const tag = try a.dupe(u8, f.tag_100);
+                    errdefer a.free(tag);
+                    try resolver.snapshot.entries.ensureUnusedCapacity(a, 1);
+                    try locked.addEdge(a, .{ .from = from, .want = want, .tag = tag });
+                    resolver.snapshot.entries.appendAssumeCapacity(locked);
+                }
+                {
+                    try resolver.owned_git_listings.entries.ensureUnusedCapacity(a, 1);
+                    const key = try a.dupe(u8, url);
+                    errdefer a.free(key);
+                    resolver.owned_git_listings.entries.putAssumeCapacity(key, try a.dupe(u8, f.listing));
+                }
+                {
+                    const rels = try release_fetch.parsePublicReleasesJsonAlloc(a, f.releases);
+                    errdefer release_fetch.freePublicReleases(a, rels);
+                    try resolver.owned_release_listings.entries.ensureUnusedCapacity(a, 1);
+                    const api = (try release_fetch.resolveGithubApiBase(null)).?;
+                    const key = try std.fmt.allocPrint(a, "{s}\x00o/r", .{api});
+                    resolver.owned_release_listings.entries.putAssumeCapacity(key, .{ .releases = rels });
+                }
+                for (f.commits) |commit| {
+                    const key_hex = std.fmt.bytesToHex(manifest.slotKeyDigest(f.base_id, commit), .lower);
+                    const dir = try std.fmt.allocPrint(a, "{s}/kernels/{s}", .{ cache_root, &key_hex });
+                    defer a.free(dir);
+                    try cwd.createDirPath(f.io, dir);
+                    const file = try std.fmt.allocPrint(a, "{s}/data.txt", .{dir});
+                    defer a.free(file);
+                    try cwd.writeFile(f.io, .{ .sub_path = file, .data = "pkg-c\n" });
+                    var entry = try f.entryAlloc(a, &key_hex, commit);
+                    errdefer entry.deinit(a);
+                    try resolver.staged_cache.ensureUnusedCapacity(a, 1);
+                    const key = try a.dupe(u8, &key_hex);
+                    resolver.staged_cache.putAssumeCapacity(key, .{ .entry = entry });
+                }
+
+                var out_lock = manifest.Lockfile.init(a);
+                defer out_lock.deinit();
+                _ = try resolver.execute(&out_lock);
+
+                var slots: usize = 0;
+                for (out_lock.entries.items) |*e| {
+                    if (e.kind != .kernel) continue;
+                    slots += 1;
+                    try std.testing.expectEqualStrings(f.commits[1], e.commit.?);
+                    try std.testing.expectEqual(@as(usize, 2), e.edges.items.len);
+                    for (e.edges.items) |ed| try std.testing.expectEqualStrings(f.tag_150, ed.tag.?);
+                }
+                try std.testing.expectEqual(@as(usize, 1), slots);
+            }
+        };
+        const run: Run = .{
+            .io = io,
+            .tmp_abs = tmp_abs,
+            .m = &root_m,
+            .base_id = base_id,
+            .subdir = case.subdir,
+            .commits = &commits,
+            .listing = listing,
+            .releases = releases,
+            .tag_100 = tag_100,
+            .tag_150 = tag_150,
+        };
+        run.call(gpa) catch |err| {
+            std.debug.print("case with the tag prefix '{s}': {s}\n", .{ case.prefix, @errorName(err) });
+            failed += 1;
+            continue;
+        };
+
+        // Out of memory at any point: nothing leaks, no other version is chosen, and it is never reported as a conflict.
+        var probe = std.testing.FailingAllocator.init(gpa, .{});
+        try run.call(probe.allocator());
+        for (0..probe.alloc_index) |fail_idx| {
+            var fa = std.testing.FailingAllocator.init(gpa, .{ .fail_index = fail_idx });
+            run.call(fa.allocator()) catch |err| switch (err) {
+                error.TestExpectedEqual, FetchError.DependencyVersionConflict => return err,
+                else => {},
+            };
+            try std.testing.expectEqual(fa.allocated_bytes, fa.freed_bytes);
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 0), failed);
+}
+
+test "error-path: fitsOldQuickpack" {
+    const qsgate = @import("qsgate");
+    const runs = try qsgate.run(struct {
+        fn runCheck(a: Allocator) !void {
+            const listing =
+                "1111111111111111111111111111111111111111\trefs/tags/qpk-v0.6.0\n" ++
+                "2222222222222222222222222222222222222222\trefs/tags/qpk-v0.8.0\n";
+            var dep: manifest.DepSpec = .{
+                .name = @constCast("quickpack"),
+                .source = .github,
+                .repo = @constCast("quicksilver-ai/quicksilver"),
+                .subdir = @constCast("packages/quickpack"),
+            };
+            for ([_]struct { []const u8, bool }{
+                .{ "^0.6.0", true },
+                // A version that is not there, and one that has a tag but no release.
+                .{ "^0.7.0", false },
+                .{ "^0.8.0", false },
+            }) |row| {
+                try std.testing.expectEqual(row[1], try fitsOldQuickpack(a, &dep, listing, row[0]));
+            }
+            dep.subdir = @constCast("packages/quickserve");
+            try std.testing.expect(!try fitsOldQuickpack(a, &dep, listing, "^0.6.0"));
+        }
+    }.runCheck, .{});
+    try std.testing.expect(runs >= 2);
+}
+
+test "error-path: candidateTagsAlloc, CandidateTags.select" {
+    const qsgate = @import("qsgate");
+    const runs = try qsgate.run(struct {
+        fn runCheck(a: Allocator, io: std.Io) !void {
+            var git: GitListingCache = .{};
+            defer git.deinit(a);
+            var releases: release_fetch.ReleaseListingCache = .{};
+            defer releases.deinit(a);
+            const url = "https://github.com/o/r.git";
+            {
+                const key = try a.dupe(u8, url);
+                errdefer a.free(key);
+                const listing = try a.dupe(u8, "1111111111111111111111111111111111111111\trefs/tags/x-v1.0.0\n" ++
+                    "2222222222222222222222222222222222222222\trefs/tags/x-v1.1.0\n");
+                errdefer a.free(listing);
+                try git.entries.put(a, key, listing);
+            }
+            {
+                const rels = try release_fetch.parsePublicReleasesJsonAlloc(a,
+                    \\[{"tag_name": "x-v1.0.0", "draft": false, "prerelease": false, "assets": [
+                    \\  {"name": "p-1.0.0-source.tar.gz", "browser_download_url": "http://127.0.0.1:1/a"}]}]
+                );
+                errdefer release_fetch.freePublicReleases(a, rels);
+                const api = (try release_fetch.resolveGithubApiBase(null)).?;
+                const key = try std.fmt.allocPrint(a, "{s}\x00o/r", .{api});
+                errdefer a.free(key);
+                try releases.entries.put(a, key, .{ .releases = rels });
+            }
+            var src: TagSource = .{ .source = .github, .name = "p", .subdir = "packages/p", .repo = "o/r", .git_url = url };
+            {
+                var tags = try candidateTagsAlloc(a, io, src, &git, &releases, null, .{});
+                defer tags.deinit(a);
+                var match = (try tags.select(a, &.{"^1.0.0"}, null, &.{})) orelse return error.TestUnexpectedResult;
+                defer match.deinit(a);
+                try std.testing.expectEqualStrings("x-v1.0.0", match.tag);
+                if (tags.select(a, &.{"no range"}, null, &.{})) |_| {
+                    return error.TestUnexpectedResult;
+                } else |err| switch (err) {
+                    FetchError.OutOfMemory => return err,
+                    else => try std.testing.expectEqual(FetchError.InvalidVersion, err),
+                }
+            }
+            // A plain git source has no releases, so nothing names the prefix.
+            src.source = .git;
+            var tags = try candidateTagsAlloc(a, io, src, &git, &releases, null, .{});
+            defer tags.deinit(a);
+            try std.testing.expect(try tags.select(a, &.{"^1.0.0"}, null, &.{}) == null);
+        }
+    }.runCheck, .{std.testing.io});
+    try std.testing.expect(runs >= 2);
 }
 
 test "error-path: collectKindWiringMap, runtimeLibrariesEntries" {

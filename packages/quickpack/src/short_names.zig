@@ -92,13 +92,32 @@ pub fn expandSpecAlloc(allocator: Allocator, entry: Entry) Allocator.Error![]u8 
 /// The first-party package with a closure that `dep` takes from this repository, or null.
 pub fn closureEntryFor(dep: *const manifest.DepSpec) ?*const Entry {
     if (dep.source != .github) return null;
-    const repo = dep.repo orelse return null;
+    return closureEntryAt(dep.repo orelse return null, dep.subdir orelse return null);
+}
+
+/// The first-party package with a closure in folder `raw_subdir` of the GitHub repository `repo`, or null.
+pub fn closureEntryAt(repo: []const u8, raw_subdir: []const u8) ?*const Entry {
     if (!std.ascii.eqlIgnoreCase(repo, manifest_schema.QUICKSILVER_GITHUB_SLUG)) return null;
-    const subdir = manifest.normalizeRelativeSubdir(dep.subdir orelse return null) orelse return null;
+    const subdir = manifest.normalizeRelativeSubdir(raw_subdir) orelse return null;
     for (&TABLE) |*entry| {
         if (entry.closure_section != null and std.mem.eql(u8, entry.subdir, subdir)) return entry;
     }
     return null;
+}
+
+/// True when `dep` takes `folder` of this repository.
+pub fn isFirstPartyFolder(dep: *const manifest.DepSpec, folder: []const u8) bool {
+    if (dep.source != .github) return false;
+    if (!std.ascii.eqlIgnoreCase(dep.repo orelse return false, manifest_schema.QUICKSILVER_GITHUB_SLUG)) return false;
+    return std.mem.eql(u8, manifest.normalizeRelativeSubdir(dep.subdir orelse return false) orelse return false, folder);
+}
+
+test "isFirstPartyFolder" {
+    var dep: manifest.DepSpec = .{ .name = @constCast("q"), .repo = @constCast("Quicksilver-AI/quicksilver"), .subdir = @constCast("./packages/quickpack/") };
+    try std.testing.expect(isFirstPartyFolder(&dep, "packages/quickpack"));
+    try std.testing.expect(!isFirstPartyFolder(&dep, "packages/quickserve"));
+    dep.repo = @constCast("someone/quicksilver");
+    try std.testing.expect(!isFirstPartyFolder(&dep, "packages/quickpack"));
 }
 
 pub fn printUnknownShortName(name: []const u8) void {

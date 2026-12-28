@@ -231,4 +231,4 @@ jobs:
           zig build quicktok-tsan-test --test-timeout 30m
           zig build quicktok-golden-test -Dquicktok-golden-manifest="$GOLDEN_DIR/golden_manifest.json" --test-timeout 30m
           zig build quickserve quickserve-quicktok-test quickserve-quicktok-tsan-test --test-timeout 30m
-          (cd packages/quicktok && zig build test tsan-test golden-test --cache-dir "$RUNNER_TEMP/quicktok-pkg-cache" --test-timeout 30m -Dquicktok-golden-manifest="$GOLDEN_DIR/golden_manifest.json")
+          (cd packages/quicktok && zig build test tsan-test golden-test --cache-dir "$RUNNER_TEMP/quicktok-pkg-cache" --test-timeout 30m -Dquicktok-mlx-serve-dir=../../.quickpack/quicktok/.quickpack/libs/mlx_serve_text -Dquicktok-golden-manifest="$GOLDEN_DIR/golden_manifest.json")
