@@ -3469,6 +3469,15 @@ const CandidateTags = struct {
             else => FetchError.InvalidVersion,
         };
     }
+
+    /// The highest version of all, if it is newer than `version`.
+    fn newerThanAlloc(self: *const CandidateTags, a: Allocator, version: []const u8) FetchError!?[]u8 {
+        const range = try std.fmt.allocPrint(a, ">{s}", .{version});
+        defer a.free(range);
+        var match = (try self.select(a, &.{range}, null, &.{})) orelse return null;
+        defer match.deinit(a);
+        return try a.dupe(u8, match.version);
+    }
 };
 
 /// The one owner of which tags a package has and which prefixes name them. `bindEdge` and the restart after a
@@ -3763,6 +3772,12 @@ pub fn bindEdge(
     var match_fb = try candidates.select(allocator, &.{ver_range}, null, tiers.peers);
     if (match_fb) |*m_tag| {
         defer m_tag.deinit(allocator);
+        if (short_names.releasedEntryFor(dep)) |entry| {
+            if (try candidates.newerThanAlloc(allocator, m_tag.version)) |newer| {
+                defer allocator.free(newer);
+                std.debug.print("qpk: {s} {s} is out, but not in the range '{s}'; upgrade qpk to install it as '{s}'\n", .{ entry.package_name, newer, ver_range, entry.short_name });
+            }
+        }
         const commit_l = try lowerHexAlloc(allocator, m_tag.commit_sha);
         errdefer allocator.free(commit_l);
         const tag_d = try allocator.dupe(u8, m_tag.tag);
@@ -3783,6 +3798,12 @@ pub fn bindEdge(
     });
     if (try fitsOldQuickpack(allocator, dep, try git_listings.getOrFetch(allocator, io, git_url, tool_env), ver_range)) {
         std.debug.print("qpk: quickpack releases before 0.7.0 cannot be used as a dependency; use version \"^0.7.0\"\n", .{});
+    }
+    if (short_names.releasedEntryFor(dep)) |entry| {
+        std.debug.print(
+            "qpk: {s} has no release yet that this qpk can install. To build it from source, see https://github.com/{s}/blob/main/{s}/README.md#build-from-source\n",
+            .{ entry.short_name, dep.repo.?, entry.subdir },
+        );
     }
     return FetchError.VersionResolutionFailed;
 }
@@ -12220,6 +12241,27 @@ test "error-path: fitsOldQuickpack" {
             }
             dep.subdir = @constCast("packages/quickserve");
             try std.testing.expect(!try fitsOldQuickpack(a, &dep, listing, "^0.6.0"));
+        }
+    }.runCheck, .{});
+    try std.testing.expect(runs >= 2);
+}
+
+test "error-path: CandidateTags.newerThanAlloc" {
+    const qsgate = @import("qsgate");
+    const runs = try qsgate.run(struct {
+        fn runCheck(a: Allocator) !void {
+            var names: [1][]const u8 = undefined;
+            var all: CandidateTags = .{
+                .listing = "1111111111111111111111111111111111111111\trefs/tags/qsrv-v0.1.4\n" ++
+                    "2222222222222222222222222222222222222222\trefs/tags/qsrv-v0.2.0\n",
+                .scopes = .initBuffer(&names),
+                .allow_unscoped = false,
+            };
+            all.scopes.appendAssumeCapacity("qsrv");
+            const newer = (try all.newerThanAlloc(a, "0.1.4")) orelse return error.TestUnexpectedResult;
+            defer a.free(newer);
+            try std.testing.expectEqualStrings("0.2.0", newer);
+            try std.testing.expectEqual(null, try all.newerThanAlloc(a, "0.2.0"));
         }
     }.runCheck, .{});
     try std.testing.expect(runs >= 2);

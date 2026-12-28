@@ -134,7 +134,12 @@ qpk creates the user-global manifest for `add`, and for `install` when an argume
 
 ### Short names
 
-**Ships.** A short name replaces the full spec of a first-party package ([short_names.zig](../packages/quickpack/src/short_names.zig)). `qsrv`, `qslv` and `quickserve` stand for `packages/quickserve`, and `quickdevice` stands for `packages/quickdevice`. qpk expands a short name to `github:quicksilver-ai/quicksilver//<subdir>@<commit>`. The commit is the one that the running `qpk` was built from, or `main` when qpk was built outside a Git checkout. `qpk --version` prints this commit.
+**Ships.** A short name replaces the full spec of a first-party package ([short_names.zig](../packages/quickpack/src/short_names.zig)). `qsrv`, `qslv` and `quickserve` stand for `packages/quickserve`, and `quickdevice` stands for `packages/quickdevice`. qpk expands a short name to `github:quicksilver-ai/quicksilver//<subdir>@<reference>`:
+
+- For `qsrv`, `qslv` and `quickserve`, the reference is a version range, `^0.1.0`. qpk takes the newest signed release in that range, and from it the archive for your computer. Before the first release, qpk stops and names the page for a build from source. When a newer release exists outside the range, qpk prints one line about it; a newer qpk installs that release.
+- For `quickdevice`, which has no release of its own, the reference is the commit that the running `qpk` was built from, or `main` when qpk was built outside a Git checkout. `qpk --version` prints this commit.
+
+To get quickserve from one commit, write the full spec with that commit.
 
 One rule holds for every command that takes a package argument ([package_arg.zig](../packages/quickpack/src/package_arg.zig)). A dependency in the manifest wins: first one with exactly that name, then the one that the short name stands for. So with a declared `quickserve`, `qsrv` means that dependency, unless another one is named `qsrv`. Only `add`, `install` and `approve` expand a short name that the manifest does not declare.
 
