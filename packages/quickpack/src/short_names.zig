@@ -5,10 +5,8 @@
 //! Any unknown short name lists every entry in `TABLE`.
 
 const std = @import("std");
-const qsgate = @import("qsgate");
 const manifest = @import("manifest.zig");
 const manifest_schema = @import("manifest_schema.zig");
-const Allocator = std.mem.Allocator;
 
 pub const Entry = struct {
     short_name: []const u8,
@@ -82,23 +80,6 @@ pub const TABLE = [_]Entry{
     },
 };
 
-pub fn lookup(name: []const u8) ?Entry {
-    for (TABLE) |entry| {
-        if (std.mem.eql(u8, entry.short_name, name)) return entry;
-    }
-    return null;
-}
-
-/// Expands a first-party short name to a `github:` shorthand spec: with its `release_range`, or else
-/// with the host commit compiled into this `qpk` binary (`qpk_build_opts.host_metal_backend_rev`).
-pub fn expandSpecAlloc(allocator: Allocator, entry: Entry) Allocator.Error![]u8 {
-    return std.fmt.allocPrint(
-        allocator,
-        "github:{s}//{s}@{s}",
-        .{ manifest_schema.QUICKSILVER_GITHUB_SLUG, entry.subdir, entry.release_range orelse manifest.defaultHostRev() },
-    );
-}
-
 /// The first-party package with a closure that `dep` takes from this repository, or null.
 pub fn closureEntryFor(dep: *const manifest.DepSpec) ?*const Entry {
     if (dep.source != .github) return null;
@@ -147,39 +128,4 @@ pub fn printUnknownShortName(name: []const u8) void {
         "Or pass a full package spec (e.g. github:<owner>/<repo>, path:<dir>, hf://<org>/<repo>).\n",
         .{},
     );
-}
-
-test "error-path: expandSpecAlloc" {
-    const a = std.testing.allocator;
-    const qsrv = lookup("qsrv") orelse return error.TestUnexpectedResult;
-    try std.testing.expectEqualStrings("quickserve", qsrv.package_name);
-    try std.testing.expectEqualStrings("packages/quickserve", qsrv.subdir);
-    try std.testing.expect(qsrv.requires_zig);
-    try std.testing.expect(lookup("nonexistent_short_name") == null);
-
-    const qslv = lookup("qslv") orelse return error.TestUnexpectedResult;
-    try std.testing.expectEqualStrings(qsrv.package_name, qslv.package_name);
-    try std.testing.expectEqualStrings(qsrv.subdir, qslv.subdir);
-
-    const released = "github:quicksilver-ai/quicksilver//packages/quickserve@" ++ QUICKSERVE_RANGE;
-    const commit = "github:quicksilver-ai/quicksilver//packages/quickdevice@" ++ comptime manifest.defaultHostRev();
-    for ([_]struct { []const u8, []const u8 }{
-        .{ "qsrv", released },
-        .{ "qslv", released },
-        .{ "quickserve", released },
-        .{ "quickdevice", commit },
-    }) |row| {
-        const spec = try expandSpecAlloc(a, lookup(row[0]).?);
-        defer a.free(spec);
-        try std.testing.expectEqualStrings(row[1], spec);
-    }
-    try std.testing.expectEqual(@as(usize, 4), TABLE.len);
-
-    const runs = try qsgate.run(struct {
-        fn body(alloc: Allocator, entry: Entry) !void {
-            const s = try expandSpecAlloc(alloc, entry);
-            alloc.free(s);
-        }
-    }.body, .{qsrv});
-    try std.testing.expect(runs >= 1);
 }
