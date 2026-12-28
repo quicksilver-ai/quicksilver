@@ -15,7 +15,17 @@ exec python3 -I - "$@" <<'PY'
 import argparse, contextlib, errno, fcntl, hashlib, json, os, platform, re, secrets, shutil, stat, subprocess, sys, tarfile, tempfile, time
 from pathlib import Path
 
-parser = argparse.ArgumentParser(allow_abbrev=False)
+def end_in_one_line(kind, exc, trace):
+    # Python calls this for every exception that nothing else handles, except SystemExit.
+    if issubclass(kind, KeyboardInterrupt):
+        status, text = 130, 'stopped'
+    else:
+        status, text = 1, f'unexpected error: {kind.__name__}: ' + ' '.join(str(exc).split())
+    print(f'install-qpk.sh: {text}', file=sys.stderr, flush=True)
+    os._exit(status)
+sys.excepthook = end_in_one_line
+
+parser =argparse.ArgumentParser(allow_abbrev=False)
 parser.add_argument('--version')
 parser.add_argument('--release-dir', type=Path)
 parser.add_argument('--from-source', action='store_true')
