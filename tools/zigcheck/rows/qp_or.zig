@@ -803,20 +803,6 @@ pub const rows = [_]Row{
                 .remover = "none: SAFE optional dep manifest owner",
             },
             .{
-                .site = .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "GraphResolver.commitSatisfiesAllLiveEdges" },
-                .name = "catch",
-                .count = 1,
-                .reason = "returns false from predicate when SemVer tag check fails for candidate commit",
-                .remover = "none: resolver predicate helper",
-            },
-            .{
-                .site = .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "GraphResolver.computeSingletonRestartCommitAlloc" },
-                .name = "switch_arm",
-                .count = 1,
-                .reason = "returns null when no singleton restart commit candidate can be selected",
-                .remover = "none: resolver restart heuristic",
-            },
-            .{
                 .site = .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "GraphResolver.isKeptEdge" },
                 .name = "catch",
                 .count = 1,

@@ -27,7 +27,7 @@ qpk="$root/zig-out/bin/qpk"
 slug_url=https://github.com/quicksilver-ai/quicksilver.git
 work=$(mktemp -d "${TMPDIR:-/tmp}/test-qpk-own-archives.XXXXXX")
 pids=()
-trap 'for p in ${pids[@]+"${pids[@]}"}; do kill "$p" 2>/dev/null || true; done; wait || true; rm -rf "$work"' EXIT
+trap 'for p in ${pids[@]+"${pids[@]}"}; do kill "$p" 2>/dev/null || true; done; wait || true; chmod -R u+rwx "$work" 2>/dev/null || true; rm -rf "$work"' EXIT
 
 fail() {
   echo "FAIL: $1" >&2
@@ -126,6 +126,29 @@ for package in quickserve quickpack; do
   echo "PASS: qpk publish --check accepts the source archive of $package ($tag)"
   i=$((i + 1))
 done
+
+# An installation from the commit has the same files as the archive, so both ways to get qsrv from source agree.
+# Only the manifest that qpk writes into the root of an installed closure is not in the archive.
+app="$work/app"
+mkdir -p "$app" "$work/home" "$work/archive-tree"
+(
+  cd "$app"
+  export HOME="$work/home" QUICKPACK_HOME="$work/home/qpk" QPK_NO_MODIFY_PATH=1 QPK_GITHUB_API_URL=off
+  export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="url.file://$work/real.insteadOf" GIT_CONFIG_VALUE_0="$slug_url"
+  printf 'package:\n  name: app\n  version: 0.1.0\n  license: Apache-2.0\n' >quickpack.yaml
+  "$qpk" add --no-install "github:quicksilver-ai/quicksilver//packages/quickserve@$(git -C "$work/real" rev-parse HEAD)"
+  "$qpk" lock
+  "$qpk" install --no-build
+) >"$work/app.txt" 2>&1 || { cat "$work/app.txt" >&2; fail "quickserve does not install from its commit"; }
+installed=$(find "$app/.quickpack" -maxdepth 2 -type d -name quickserve)
+[[ -d "$installed" ]] || { cat "$work/app.txt" >&2; fail "no installed quickserve in $app/.quickpack"; }
+[[ -f "$installed/.quickpack-adapted.yaml" ]] || fail "the installed closure has no root manifest"
+tar -xzf "$work"/quickserve-real/quickserve-*-source.tar.gz -C "$work/archive-tree"
+diff -r --exclude=.quickpack-adapted.yaml "$work/archive-tree" "$installed" >"$work/diff.txt" || {
+  head -n 20 "$work/diff.txt" >&2
+  fail "the archive of quickserve and an installation from the same commit differ"
+}
+echo "PASS: an installation of quickserve from the commit has the files of its source archive"
 
 out="$work/quickserve-unreachable.txt"
 [[ "${rcs[2]}" -ne 0 ]] || fail "a pinned commit that does not exist was accepted"

@@ -1891,7 +1891,9 @@ FULL_LINUX_LABEL = "full-linux"
 # A labelled pull request that changes one of these also runs the Quickpack release dry run.
 RELEASE_DRY_RUN_GLOBS: tuple[str, ...] = (
     "packages/quickpack/**",
+    "packages/quickserve/quickpack.yaml",
     "scripts/*qpk*",
+    "scripts/*qsrv*",
     "scripts/*release*",
     ".github/workflows/release-qpk.yml",
 )

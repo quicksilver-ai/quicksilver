@@ -3070,8 +3070,36 @@ test "error-path: validateGithubApiBase, resolveGithubApiBase, validateNextPageU
         defer a.free(none);
         try std.testing.expectEqual(@as(usize, 0), none.len);
     }
+    // The files of a 0.7.0 release, as scripts/rehearse-qpk-release.py checks them. "quickserve" is another package.
+    {
+        const published =
+            \\[{"tag_name": "qpk-v0.7.0", "draft": false, "prerelease": false, "assets": [
+            \\  {"name": "install-qpk.sh", "browser_download_url": "http://127.0.0.1:1/a"},
+            \\  {"name": "provenance.json", "browser_download_url": "http://127.0.0.1:1/b"},
+            \\  {"name": "qpk-0.7.0-darwin-arm64.tar.gz", "browser_download_url": "http://127.0.0.1:1/c"},
+            \\  {"name": "qpk-0.7.0-linux-arm64.tar.gz", "browser_download_url": "http://127.0.0.1:1/d"},
+            \\  {"name": "qpk-0.7.0-linux-x86_64.tar.gz", "browser_download_url": "http://127.0.0.1:1/e"},
+            \\  {"name": "quickpack-0.7.0-source.tar.gz", "browser_download_url": "http://127.0.0.1:1/f"},
+            \\  {"name": "release.json", "browser_download_url": "http://127.0.0.1:1/g"},
+            \\  {"name": "release.pem", "browser_download_url": "http://127.0.0.1:1/h"},
+            \\  {"name": "SHA256SUMS", "browser_download_url": "http://127.0.0.1:1/i"},
+            \\  {"name": "SHA256SUMS.sig", "browser_download_url": "http://127.0.0.1:1/j"}
+            \\]}]
+        ;
+        const new = try parsePublicReleasesJsonAlloc(a, published);
+        defer freePublicReleases(a, new);
+        for ([_]struct { []const u8, usize }{ .{ "quickpack", 1 }, .{ "quickserve", 0 } }) |row| {
+            const found = try collectReleaseTagPrefixesForPackageAlloc(a, new, &.{row[0]});
+            defer {
+                for (found) |p| a.free(p);
+                a.free(found);
+            }
+            try std.testing.expectEqual(row[1], found.len);
+            for (found) |p| try std.testing.expectEqualStrings("qpk", p);
+        }
+    }
 
-    const filtered =(try filterListingByPublicReleasesAlloc(a, sample_ls, rels, &.{"demo"}, false)).?;
+    const filtered = (try filterListingByPublicReleasesAlloc(a, sample_ls, rels, &.{"demo"}, false)).?;
     defer a.free(filtered);
     try std.testing.expect(std.mem.indexOf(u8, filtered, "demo-v0.2.0") == null);
     try std.testing.expect(std.mem.indexOf(u8, filtered, "demo-v0.3.0-rc.1") == null);
