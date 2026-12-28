@@ -101,6 +101,7 @@ pub const EnvPolicy = enum {
     git_publish_remote,
     gh_release,
     tar_create,
+    tar_read,
     ssh_sign,
     ssh_verify,
     build,
@@ -270,7 +271,7 @@ pub const SPEC_TABLE = std.EnumArray(Purpose, PurposeSpec).init(.{
     },
     .tar_list = .{
         .tool = "tar",
-        .env_policy = .minimal,
+        .env_policy = .tar_read,
         .uses_hf_secret = false,
         .stdout_mode = .stream_entries,
         .deadline_ms = null,
@@ -284,7 +285,7 @@ pub const SPEC_TABLE = std.EnumArray(Purpose, PurposeSpec).init(.{
     },
     .tar_extract = .{
         .tool = "tar",
-        .env_policy = .minimal,
+        .env_policy = .tar_read,
         .uses_hf_secret = false,
         .stdout_mode = .discard,
         .deadline_ms = null,
@@ -856,6 +857,12 @@ fn buildChildEnv(
         .tar_create => {
             try copyAllowlistedKeys(&env, args.env_lookup, &MINIMAL_ALLOW_KEYS);
             try env.put("COPYFILE_DISABLE", "1");
+        },
+        .tar_read => {
+            try copyAllowlistedKeys(&env, args.env_lookup, &MINIMAL_ALLOW_KEYS);
+            // The tar of a Mac hides members named `._*` and applies them to the file beside them.
+            // One archive gives one tree on every machine, so they are files here as well.
+            try env.put("TAR_READER_OPTIONS", "tar:!mac-ext");
         },
         .ssh_sign => {
             try copyAllowlistedKeys(&env, args.env_lookup, &MINIMAL_ALLOW_KEYS);
