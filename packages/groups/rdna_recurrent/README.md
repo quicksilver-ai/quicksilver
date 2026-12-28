@@ -39,7 +39,7 @@ This group holds Gated DeltaNet (GDN, `head_dim = 128`, 32 V-heads grouped 2:1 o
 
 ## Verification
 
-- `zig build quickgroup-rdna-recurrent-test -Dprecompile-metal=false` checks all 30 `asm_contracts.tsv` rows, `PROVENANCE.tsv` SHA-256 digests and mutant checks, launch validator bounds, and kernel-order CPU references without a GPU.
+- `zig build quickgroup-rdna-recurrent-test -Dprecompile-metal=false` checks all 26 `asm_contracts.tsv` rows, `PROVENANCE.tsv` SHA-256 digests and mutant checks, launch validator bounds, and kernel-order CPU references without a GPU.
 - `python3 scripts/gen-rdna-plasm63-pf-aux.py --plasm-dir <plasm-63fd4bb> --check` regenerates and byte-compares all 19 Wave 1B `.s` files (`rdna_recurrent` + `rdna_attn`).
 - `scripts/run-rdna-plasm63-pf-aux-hsa-parity.sh` runs live Strix Halo (`gfx1151`) direct-ROCr HSA parity on all 11 `gfx1151` Wave 1B kernels at `N=2048`, `N=2011`, and short-tail chunks (`N=1, 2` for GDN/conv; `N=1, 8` for PLE conv) with OOB output-tail guards and planted late-row negative checks.
 - `qs-kg-validate hsaco` checks assembled and linked code objects under pinned LLVM 19.1.1.

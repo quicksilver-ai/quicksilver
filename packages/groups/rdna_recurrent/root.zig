@@ -48,10 +48,6 @@ pub const K_DEC_HC_COMB_NORM_GFX1151_ASM: []const u8 = @embedFile("kernels/gfx11
 // Modern ROCm/plasm 63fd4bb Wave 2B MTP eh_proj input packer (gfx1151).
 pub const PF_MISC_MTP_PACK_GFX1151_ASM: []const u8 = @embedFile("kernels/gfx1151/pf_misc_mtp_pack.s");
 pub const K_DEC_HC_NORM_GFX1151_ASM: []const u8 = @embedFile("kernels/gfx1151/k_dec_hc_norm.s");
-pub const K_DEC_HC_PRE_MIX_GFX1151_ASM: []const u8 = @embedFile("kernels/gfx1151/k_dec_hc_pre_mix.s");
-pub const K_DEC_QUANT_Q8_1_GFX1151_ASM: []const u8 = @embedFile("kernels/gfx1151/k_dec_quant_q8_1.s");
-pub const K_DEC_SCALE_SILU_GFX1151_ASM: []const u8 = @embedFile("kernels/gfx1151/k_dec_scale_silu.s");
-pub const K_DEC_SWIGLU_GFX1151_ASM: []const u8 = @embedFile("kernels/gfx1151/k_dec_swiglu.s");
 pub const K_GDN_NORM_GATE_Q8_GFX1151_ASM: []const u8 = @embedFile("kernels/gfx1151/k_gdn_norm_gate_q8.s");
 
 pub const PIN_PLASM_PR104: []const u8 = "03a86340fd07f29eeaeb0d4f21139b60143998b2";
@@ -821,10 +817,6 @@ test "quickgroup-rdna-recurrent: manifests, dual-chip contracts (gfx1151 + gfx12
         "kernels/gfx1151/pf_misc_mtp_pack.s",
         "kernels/gfx1151/k_delta128_b4_fast.s",
         "kernels/gfx1151/k_dec_hc_norm.s",
-        "kernels/gfx1151/k_dec_hc_pre_mix.s",
-        "kernels/gfx1151/k_dec_quant_q8_1.s",
-        "kernels/gfx1151/k_dec_scale_silu.s",
-        "kernels/gfx1151/k_dec_swiglu.s",
         "kernels/gfx1151/k_gdn_norm_gate_q8.s",
     }) |rel| {
         try std.testing.expectEqual(
@@ -871,10 +863,6 @@ test "quickgroup-rdna-recurrent: manifests, dual-chip contracts (gfx1151 + gfx12
         .{ .local_path = "kernels/gfx1151/pf_misc_mtp_pack.s", .bytes = PF_MISC_MTP_PACK_GFX1151_ASM },
         .{ .local_path = "kernels/gfx1151/k_delta128_b4_fast.s", .bytes = K_DELTA128_B4_FAST_GFX1151_ASM },
         .{ .local_path = "kernels/gfx1151/k_dec_hc_norm.s", .bytes = K_DEC_HC_NORM_GFX1151_ASM },
-        .{ .local_path = "kernels/gfx1151/k_dec_hc_pre_mix.s", .bytes = K_DEC_HC_PRE_MIX_GFX1151_ASM },
-        .{ .local_path = "kernels/gfx1151/k_dec_quant_q8_1.s", .bytes = K_DEC_QUANT_Q8_1_GFX1151_ASM },
-        .{ .local_path = "kernels/gfx1151/k_dec_scale_silu.s", .bytes = K_DEC_SCALE_SILU_GFX1151_ASM },
-        .{ .local_path = "kernels/gfx1151/k_dec_swiglu.s", .bytes = K_DEC_SWIGLU_GFX1151_ASM },
         .{ .local_path = "kernels/gfx1151/k_gdn_norm_gate_q8.s", .bytes = K_GDN_NORM_GATE_Q8_GFX1151_ASM },
     };
     const pins = [_]hsaco.ProvenancePin{

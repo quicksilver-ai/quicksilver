@@ -948,16 +948,6 @@ test "quickgroup-fusion: headPickTop4x64 total order (ties, -0/+0, NaN, +/-inf),
     try headPickTop4x64(&.{}, &.{}, &.{}, 0, 1);
 }
 
-/// Exact IEEE-754 round-to-nearest-even matching `qs_rint_rne` / `rintf` / `v_rndne_f32`.
-pub fn rintRne(x: f32) f32 {
-    if (!std.math.isFinite(x)) return x;
-    const fl = @floor(x);
-    const frac = x - fl;
-    if (frac > 0.5) return fl + 1.0;
-    if (frac < 0.5) return fl;
-    return if (@mod(fl, 2.0) == 0.0) fl else fl + 1.0;
-}
-
 /// Single-owner CPU reference for `qs_fusion_embed_q5k_idx_f32` (`Q5_K` `176 B / 256 elems`).
 pub fn embedQ5kIdx(
     out_f32: []f32,
@@ -1020,15 +1010,7 @@ test "rdna_routing_ref (#519 D1): standalone routing ABI structs and qs_routing_
     try std.testing.expect(std.mem.indexOf(u8, standalone_msl.HEAD_PICK_MSL, routing_abi.PORTABLE_HEADER) != null);
 }
 
-test "rdna_routing_ref: embedQ5kIdx full 256-value block verification and rintRne ties" {
-    // B7: IEEE-754 round-to-nearest-even tie checks (0.5 -> 0, 1.5 -> 2, 2.5 -> 2, matching GPU qs_rint_rne).
-    try std.testing.expectEqual(@as(f32, 0.0), rintRne(0.5));
-    try std.testing.expectEqual(@as(f32, 2.0), rintRne(1.5));
-    try std.testing.expectEqual(@as(f32, 2.0), rintRne(2.5));
-    try std.testing.expectEqual(@as(f32, 0.0), rintRne(-0.5));
-    try std.testing.expectEqual(@as(f32, -2.0), rintRne(-1.5));
-    try std.testing.expectEqual(@as(f32, -2.0), rintRne(-2.5));
-
+test "rdna_routing_ref: embedQ5kIdx full 256-value block verification and OOB clamp" {
     // B6: embedQ5kIdx full 256-value block verification across all 8 sub-blocks (is < 4 and is >= 4) + qh high bits + OOB clamp.
     const vocab: usize = 3;
     const dim: usize = 256;

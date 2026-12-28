@@ -41,6 +41,16 @@ REQ_FP_LINES = (
 
 def normalize_gfx1151(asm_text: str) -> str:
     out = re.sub(r"^[ \t]*\.amdhsa_forward_progress[ \t]+1[ \t]*\n", "", asm_text, flags=re.MULTILINE)
+    # LLVM 19 (CI clang-19) does not accept True16 `.l`/`.h` VGPR subregister suffixes on gfx1151:
+    # - `.l` suffixes on `_e32` encode identically without `.l`.
+    # - `.h` suffix on `v_cmp_le_u16_e32` in `.Lbis` uses dead scratch VGPR `v47` for `>> 16`.
+    out = re.sub(r"\bv_cvt_f32_f16_e32\s+(v\d+),\s*(v\d+)\.l\b", r"v_cvt_f32_f16_e32 \1, \2", out)
+    out = re.sub(r"\bv_cmp_le_u16_e32\s+(vcc_lo,\s*s\d+,\s*v\d+)\.l\b", r"v_cmp_le_u16_e32 \1", out)
+    out = re.sub(
+        r"([ \t]*)v_cmp_le_u16_e32\s+(vcc_lo,\s*s\d+),\s*(v\d+)\.h\b",
+        r"\1v_lshrrev_b32_e32 v47, 16, \3\n\1v_cmp_le_u16_e32 \2, v47",
+        out,
+    )
     add = "".join(line for line in REQ_FP_LINES if line.strip() not in out)
     if add:
         if ".end_amdhsa_kernel" not in out:

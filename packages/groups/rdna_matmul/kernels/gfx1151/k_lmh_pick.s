@@ -114,7 +114,7 @@ k_lmh_pick:
     global_load_u16 v33, v22, s[42:43] offset:576
     global_load_b128 v[28:31], v22, s[42:43] offset:578
     s_waitcnt vmcnt(0)
-    v_cvt_f32_f16_e32 v32, v32.l
+    v_cvt_f32_f16_e32 v32, v32
     v_and_b32_e32 v34, 0xf0f0f0f, v24
     v_lshrrev_b32_e32 v38, 4, v24
     v_and_b32_e32 v38, 0xf0f0f0f, v38
@@ -138,7 +138,7 @@ k_lmh_pick:
     v_cvt_f32_i32_e32 v42, v42
     v_fma_f32 v42, v42, v2, v3
     v_mul_f32_e32 v42, v32, v42
-    v_cvt_f32_f16_e32 v33, v33.l
+    v_cvt_f32_f16_e32 v33, v33
     v_and_b32_e32 v34, 0xf0f0f0f, v28
     v_lshrrev_b32_e32 v38, 4, v28
     v_and_b32_e32 v38, 0xf0f0f0f, v38

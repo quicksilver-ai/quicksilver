@@ -711,11 +711,9 @@ pub const DECODE_MATMUL_PLASM63_SPECS = [_]DecodeMatmulSingleChipSpec{
     .{ .entry = "k_gemv_q8_b4_k256", .kernarg_bytes = 72, .lds_bytes = 3328, .wg_size = 256, .rel_path = "kernels/gfx1151/k_gemv_q8_b4_k256.s", .asm_src = @embedFile("kernels/gfx1151/k_gemv_q8_b4_k256.s") },
     .{ .entry = "k_dec_q8hc_k8192", .kernarg_bytes = 48, .lds_bytes = 128, .wg_size = 256, .rel_path = "kernels/gfx1151/k_dec_q8hc_k8192.s", .asm_src = @embedFile("kernels/gfx1151/k_dec_q8hc_k8192.s") },
     .{ .entry = "k_gemv_q4_0_b4_fast", .kernarg_bytes = 48, .lds_bytes = 0, .wg_size = 64, .rel_path = "kernels/gfx1151/k_gemv_q4_0_b4_fast.s", .asm_src = @embedFile("kernels/gfx1151/k_gemv_q4_0_b4_fast.s") },
-    .{ .entry = "k_gemv_q8_b4_fast", .kernarg_bytes = 48, .lds_bytes = 32, .wg_size = 64, .rel_path = "kernels/gfx1151/k_gemv_q8_b4_fast.s", .asm_src = @embedFile("kernels/gfx1151/k_gemv_q8_b4_fast.s") },
     .{ .entry = "k_lmh_screen_b1", .kernarg_bytes = 56, .lds_bytes = 128, .wg_size = 128, .rel_path = "kernels/gfx1151/k_lmh_screen_b1.s", .asm_src = @embedFile("kernels/gfx1151/k_lmh_screen_b1.s") },
     .{ .entry = "k_lmh_pick", .kernarg_bytes = 64, .lds_bytes = 0, .wg_size = 32, .rel_path = "kernels/gfx1151/k_lmh_pick.s", .asm_src = @embedFile("kernels/gfx1151/k_lmh_pick.s") },
     .{ .entry = "k_gemv_bf16_b4_fast", .kernarg_bytes = 48, .lds_bytes = 64, .wg_size = 128, .rel_path = "kernels/gfx1151/k_gemv_bf16_b4_fast.s", .asm_src = @embedFile("kernels/gfx1151/k_gemv_bf16_b4_fast.s") },
-    .{ .entry = "k_gemv_q4_0_b4", .kernarg_bytes = 48, .lds_bytes = 0, .wg_size = 32, .rel_path = "kernels/gfx1151/k_gemv_q4_0_b4.s", .asm_src = @embedFile("kernels/gfx1151/k_gemv_q4_0_b4.s") },
     .{ .entry = "k_gemv_q5k_b4", .kernarg_bytes = 48, .lds_bytes = 0, .wg_size = 32, .rel_path = "kernels/gfx1151/k_gemv_q5k_b4.s", .asm_src = @embedFile("kernels/gfx1151/k_gemv_q5k_b4.s") },
     .{ .entry = "k_head_pick_toph", .kernarg_bytes = 48, .lds_bytes = 8208, .wg_size = 64, .rel_path = "kernels/gfx1151/k_head_pick_toph.s", .asm_src = @embedFile("kernels/gfx1151/k_head_pick_toph.s") },
 };
@@ -1311,12 +1309,12 @@ pub fn decodeLmheadR128Ref(
 
 // ── Tests: Manifest, Provenance (all 62 .s blobs + mutants), and CPU Reference Checks ──
 
-test "quickgroup-rdna-matmul: manifests, 105 contracts (74 dual-chip + 20 pf + 11 dec/draft-lmh plasm63), and provenance + tampered mutants" {
+test "quickgroup-rdna-matmul: manifests, 103 contracts (74 dual-chip + 20 pf + 9 dec/draft-lmh plasm63), and provenance + tampered mutants" {
     const a = std.testing.allocator;
     try std.testing.expectEqual(@as(usize, 23), PREFILL_MATMUL_SPECS.len);
     try std.testing.expectEqual(@as(usize, 14), DECODE_MATMUL_SPECS.len);
     try std.testing.expectEqual(@as(usize, 20), PREFILL_MATMUL_PLASM63_SPECS.len);
-    try std.testing.expectEqual(@as(usize, 11), DECODE_MATMUL_PLASM63_SPECS.len);
+    try std.testing.expectEqual(@as(usize, 9), DECODE_MATMUL_PLASM63_SPECS.len);
 
     var blobs: [(PREFILL_MATMUL_SPECS.len + DECODE_MATMUL_SPECS.len) * 2 + PREFILL_MATMUL_PLASM63_SPECS.len + DECODE_MATMUL_PLASM63_SPECS.len]hsaco.ProvenanceBlob = undefined;
     var idx: usize = 0;

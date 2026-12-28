@@ -77,7 +77,8 @@ k_gemv_q4_0_b4_fast:
     s_waitcnt vmcnt(3)
 .Lrow2048:
     v_cvt_f32_f16_e64 v142, v90
-    v_cvt_f32_f16_e64 v143, v94.h
+    v_lshrrev_b32_e64 v143, 16, v94
+    v_cvt_f32_f16_e64 v143, v143
     v_alignbit_b32 v126, v91, v90, 16
     v_alignbit_b32 v130, v91, v90, 20
     v_alignbit_b32 v138, v95, v95, 4
@@ -332,7 +333,8 @@ k_gemv_q4_0_b4_fast:
     s_waitcnt vmcnt(6)
 .Lrow4096:
     v_cvt_f32_f16_e64 v142, v90
-    v_cvt_f32_f16_e64 v143, v94.h
+    v_lshrrev_b32_e64 v143, 16, v94
+    v_cvt_f32_f16_e64 v143, v143
     v_alignbit_b32 v126, v91, v90, 16
     v_alignbit_b32 v130, v91, v90, 20
     v_alignbit_b32 v138, v95, v95, 4
@@ -410,7 +412,8 @@ k_gemv_q4_0_b4_fast:
     v_fma_f32 v154, v142, v144, 0
     v_fma_f32 v155, v143, v145, 0
     v_cvt_f32_f16_e64 v142, v99
-    v_cvt_f32_f16_e64 v143, v103.h
+    v_lshrrev_b32_e64 v143, 16, v103
+    v_cvt_f32_f16_e64 v143, v143
     v_alignbit_b32 v126, v100, v99, 16
     v_alignbit_b32 v130, v100, v99, 20
     v_alignbit_b32 v138, v104, v104, 4

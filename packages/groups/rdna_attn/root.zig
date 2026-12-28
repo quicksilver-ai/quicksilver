@@ -75,6 +75,17 @@ pub fn qsaScoreGridX(is_gfx1151: bool, nrows: u32, nv_max: u32) Kv16DispatchErro
     return col_wgs;
 }
 
+/// Single-owner launch grid rule for `k_qsa_iprep` (`wg_x = 256`, `gfx1151`, `ROCm/plasm 63fd4bb`):
+/// - `1 <= nrows <= 8`: single workgroup (`grid_x = 1`), supports arbitrary `pos0` (including non-multiple-of-4).
+/// - `nrows > 8` (batched prefill): `grid_x = ceil(nrows / 8)` WGs; requires `pos0 % 4 == 0` so every
+///   4-token pooled block belongs to one workgroup (fails closed with `error.PosOverflow` otherwise).
+pub fn qsaIprepGridX(nrows: u32, pos0: u32) Kv16DispatchError!u32 {
+    if (nrows == 0) return Kv16DispatchError.ZeroRows;
+    if (nrows <= 8) return 1;
+    if ((pos0 & 3) != 0) return Kv16DispatchError.PosOverflow;
+    return (nrows + 7) / 8;
+}
+
 /// 64-byte kernarg ABI for `pf_qsa_fattn_kv16` mode 0 (3-WMMA hi/lo split flash attention).
 pub const PfQsaFattnKv16Kernarg = extern struct {
     q_ptr: u64,
@@ -2075,4 +2086,12 @@ test "quickgroup-rdna-attn: Wave 1B KV16 launch validators enforce 64-row k_qsa_
     // gfx1201 (QSA_SCORE_FLAT) always uses flat grid even for nrows > 8.
     try std.testing.expectEqual(@as(u32, 5), try qsaScoreGridX(false, 9, 600));
     try std.testing.expectEqual(@as(u32, 5), try qsaScoreGridX(false, 512, 600));
+
+    // D2: k_qsa_iprep single-owner grid rule (1 WG for nrows<=8 at any pos0; ceil(nrows/8) for nrows>8 requiring pos0 % 4 == 0).
+    try std.testing.expectEqual(@as(u32, 1), try qsaIprepGridX(1, 21));
+    try std.testing.expectEqual(@as(u32, 1), try qsaIprepGridX(8, 23));
+    try std.testing.expectEqual(@as(u32, 2), try qsaIprepGridX(9, 20));
+    try std.testing.expectEqual(@as(u32, 3), try qsaIprepGridX(20, 0));
+    try std.testing.expectError(Kv16DispatchError.ZeroRows, qsaIprepGridX(0, 0));
+    try std.testing.expectError(Kv16DispatchError.PosOverflow, qsaIprepGridX(9, 21));
 }

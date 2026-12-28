@@ -40,7 +40,7 @@ k_lmh_screen_b1:
     s_load_b64 s[64:65], s[16:17], 0x28
     s_load_b256 s[72:79], s[16:17], 0x30
     v_perm_b32 v32, 0, v4, 0x0c0c000c
-    v_cvt_f32_f16_e32 v32, v32.l
+    v_cvt_f32_f16_e32 v32, v32
     v_and_b32_e32 v24, 0x3030303, v8
     v_lshrrev_b32_e32 v25, 2, v8
     v_and_b32_e32 v25, 0x3030303, v25
@@ -72,7 +72,7 @@ k_lmh_screen_b1:
     s_load_b64 s[24:25], s[16:17], 0x50
     s_load_b256 s[32:39], s[16:17], 0x58
     v_perm_b32 v32, 0, v4, 0x0c0c010c
-    v_cvt_f32_f16_e32 v32, v32.l
+    v_cvt_f32_f16_e32 v32, v32
     v_and_b32_e32 v24, 0x3030303, v10
     v_lshrrev_b32_e32 v25, 2, v10
     v_and_b32_e32 v25, 0x3030303, v25
@@ -104,7 +104,7 @@ k_lmh_screen_b1:
     s_load_b64 s[64:65], s[16:17], 0x78
     s_load_b256 s[72:79], s[16:17], 0x80
     v_perm_b32 v32, 0, v4, 0x0c0c020c
-    v_cvt_f32_f16_e32 v32, v32.l
+    v_cvt_f32_f16_e32 v32, v32
     v_and_b32_e32 v24, 0x3030303, v12
     v_lshrrev_b32_e32 v25, 2, v12
     v_and_b32_e32 v25, 0x3030303, v25
@@ -136,7 +136,7 @@ k_lmh_screen_b1:
     s_load_b64 s[24:25], s[16:17], 0xa0
     s_load_b256 s[32:39], s[16:17], 0xa8
     v_perm_b32 v32, 0, v4, 0x0c0c030c
-    v_cvt_f32_f16_e32 v32, v32.l
+    v_cvt_f32_f16_e32 v32, v32
     v_and_b32_e32 v24, 0x3030303, v14
     v_lshrrev_b32_e32 v25, 2, v14
     v_and_b32_e32 v25, 0x3030303, v25
@@ -180,7 +180,7 @@ k_lmh_screen_b1:
     s_load_b64 s[64:65], s[16:17], 0xc8
     s_load_b256 s[72:79], s[16:17], 0xd0
     v_perm_b32 v32, 0, v6, 0x0c0c000c
-    v_cvt_f32_f16_e32 v32, v32.l
+    v_cvt_f32_f16_e32 v32, v32
     v_and_b32_e32 v24, 0x3030303, v16
     v_lshrrev_b32_e32 v25, 2, v16
     v_and_b32_e32 v25, 0x3030303, v25
@@ -212,7 +212,7 @@ k_lmh_screen_b1:
     s_load_b64 s[24:25], s[16:17], 0xf0
     s_load_b256 s[32:39], s[16:17], 0xf8
     v_perm_b32 v32, 0, v6, 0x0c0c010c
-    v_cvt_f32_f16_e32 v32, v32.l
+    v_cvt_f32_f16_e32 v32, v32
     v_and_b32_e32 v24, 0x3030303, v18
     v_lshrrev_b32_e32 v25, 2, v18
     v_and_b32_e32 v25, 0x3030303, v25
@@ -244,7 +244,7 @@ k_lmh_screen_b1:
     s_load_b64 s[64:65], s[16:17], 0x118
     s_load_b256 s[72:79], s[16:17], 0x120
     v_perm_b32 v32, 0, v6, 0x0c0c020c
-    v_cvt_f32_f16_e32 v32, v32.l
+    v_cvt_f32_f16_e32 v32, v32
     v_and_b32_e32 v24, 0x3030303, v20
     v_lshrrev_b32_e32 v25, 2, v20
     v_and_b32_e32 v25, 0x3030303, v25
@@ -279,7 +279,7 @@ k_lmh_screen_b1:
     s_load_b256 s[32:39], s[16:17], 0x148
 .Lno_spf:
     v_perm_b32 v32, 0, v6, 0x0c0c030c
-    v_cvt_f32_f16_e32 v32, v32.l
+    v_cvt_f32_f16_e32 v32, v32
     v_and_b32_e32 v24, 0x3030303, v22
     v_lshrrev_b32_e32 v25, 2, v22
     v_and_b32_e32 v25, 0x3030303, v25
@@ -882,139 +882,171 @@ k_lmh_screen_b1:
 .Lbis:
     s_or_b32 s26, s20, s23
     v_mov_b32_e32 v46, 0
-    v_cmp_le_u16_e32 vcc_lo, s26, v48.l
+    v_cmp_le_u16_e32 vcc_lo, s26, v48
     v_add_co_ci_u32_e32 v46, vcc_lo, 0, v46, vcc_lo
-    v_cmp_le_u16_e32 vcc_lo, s26, v48.h
+    v_lshrrev_b32_e32 v47, 16, v48
+    v_cmp_le_u16_e32 vcc_lo, s26, v47
     v_add_co_ci_u32_e32 v46, vcc_lo, 0, v46, vcc_lo
-    v_cmp_le_u16_e32 vcc_lo, s26, v49.l
+    v_cmp_le_u16_e32 vcc_lo, s26, v49
     v_add_co_ci_u32_e32 v46, vcc_lo, 0, v46, vcc_lo
-    v_cmp_le_u16_e32 vcc_lo, s26, v49.h
+    v_lshrrev_b32_e32 v47, 16, v49
+    v_cmp_le_u16_e32 vcc_lo, s26, v47
     v_add_co_ci_u32_e32 v46, vcc_lo, 0, v46, vcc_lo
-    v_cmp_le_u16_e32 vcc_lo, s26, v50.l
+    v_cmp_le_u16_e32 vcc_lo, s26, v50
     v_add_co_ci_u32_e32 v46, vcc_lo, 0, v46, vcc_lo
-    v_cmp_le_u16_e32 vcc_lo, s26, v50.h
+    v_lshrrev_b32_e32 v47, 16, v50
+    v_cmp_le_u16_e32 vcc_lo, s26, v47
     v_add_co_ci_u32_e32 v46, vcc_lo, 0, v46, vcc_lo
-    v_cmp_le_u16_e32 vcc_lo, s26, v51.l
+    v_cmp_le_u16_e32 vcc_lo, s26, v51
     v_add_co_ci_u32_e32 v46, vcc_lo, 0, v46, vcc_lo
-    v_cmp_le_u16_e32 vcc_lo, s26, v51.h
+    v_lshrrev_b32_e32 v47, 16, v51
+    v_cmp_le_u16_e32 vcc_lo, s26, v47
     v_add_co_ci_u32_e32 v46, vcc_lo, 0, v46, vcc_lo
-    v_cmp_le_u16_e32 vcc_lo, s26, v52.l
+    v_cmp_le_u16_e32 vcc_lo, s26, v52
     v_add_co_ci_u32_e32 v46, vcc_lo, 0, v46, vcc_lo
-    v_cmp_le_u16_e32 vcc_lo, s26, v52.h
+    v_lshrrev_b32_e32 v47, 16, v52
+    v_cmp_le_u16_e32 vcc_lo, s26, v47
     v_add_co_ci_u32_e32 v46, vcc_lo, 0, v46, vcc_lo
-    v_cmp_le_u16_e32 vcc_lo, s26, v53.l
+    v_cmp_le_u16_e32 vcc_lo, s26, v53
     v_add_co_ci_u32_e32 v46, vcc_lo, 0, v46, vcc_lo
-    v_cmp_le_u16_e32 vcc_lo, s26, v53.h
+    v_lshrrev_b32_e32 v47, 16, v53
+    v_cmp_le_u16_e32 vcc_lo, s26, v47
     v_add_co_ci_u32_e32 v46, vcc_lo, 0, v46, vcc_lo
-    v_cmp_le_u16_e32 vcc_lo, s26, v54.l
+    v_cmp_le_u16_e32 vcc_lo, s26, v54
     v_add_co_ci_u32_e32 v46, vcc_lo, 0, v46, vcc_lo
-    v_cmp_le_u16_e32 vcc_lo, s26, v54.h
+    v_lshrrev_b32_e32 v47, 16, v54
+    v_cmp_le_u16_e32 vcc_lo, s26, v47
     v_add_co_ci_u32_e32 v46, vcc_lo, 0, v46, vcc_lo
-    v_cmp_le_u16_e32 vcc_lo, s26, v55.l
+    v_cmp_le_u16_e32 vcc_lo, s26, v55
     v_add_co_ci_u32_e32 v46, vcc_lo, 0, v46, vcc_lo
-    v_cmp_le_u16_e32 vcc_lo, s26, v55.h
+    v_lshrrev_b32_e32 v47, 16, v55
+    v_cmp_le_u16_e32 vcc_lo, s26, v47
     v_add_co_ci_u32_e32 v46, vcc_lo, 0, v46, vcc_lo
     s_cmp_le_u32 s21, 512
     s_cbranch_scc1 .Lcnt_done
-    v_cmp_le_u16_e32 vcc_lo, s26, v56.l
+    v_cmp_le_u16_e32 vcc_lo, s26, v56
     v_add_co_ci_u32_e32 v46, vcc_lo, 0, v46, vcc_lo
-    v_cmp_le_u16_e32 vcc_lo, s26, v56.h
+    v_lshrrev_b32_e32 v47, 16, v56
+    v_cmp_le_u16_e32 vcc_lo, s26, v47
     v_add_co_ci_u32_e32 v46, vcc_lo, 0, v46, vcc_lo
-    v_cmp_le_u16_e32 vcc_lo, s26, v57.l
+    v_cmp_le_u16_e32 vcc_lo, s26, v57
     v_add_co_ci_u32_e32 v46, vcc_lo, 0, v46, vcc_lo
-    v_cmp_le_u16_e32 vcc_lo, s26, v57.h
+    v_lshrrev_b32_e32 v47, 16, v57
+    v_cmp_le_u16_e32 vcc_lo, s26, v47
     v_add_co_ci_u32_e32 v46, vcc_lo, 0, v46, vcc_lo
-    v_cmp_le_u16_e32 vcc_lo, s26, v58.l
+    v_cmp_le_u16_e32 vcc_lo, s26, v58
     v_add_co_ci_u32_e32 v46, vcc_lo, 0, v46, vcc_lo
-    v_cmp_le_u16_e32 vcc_lo, s26, v58.h
+    v_lshrrev_b32_e32 v47, 16, v58
+    v_cmp_le_u16_e32 vcc_lo, s26, v47
     v_add_co_ci_u32_e32 v46, vcc_lo, 0, v46, vcc_lo
-    v_cmp_le_u16_e32 vcc_lo, s26, v59.l
+    v_cmp_le_u16_e32 vcc_lo, s26, v59
     v_add_co_ci_u32_e32 v46, vcc_lo, 0, v46, vcc_lo
-    v_cmp_le_u16_e32 vcc_lo, s26, v59.h
+    v_lshrrev_b32_e32 v47, 16, v59
+    v_cmp_le_u16_e32 vcc_lo, s26, v47
     v_add_co_ci_u32_e32 v46, vcc_lo, 0, v46, vcc_lo
-    v_cmp_le_u16_e32 vcc_lo, s26, v60.l
+    v_cmp_le_u16_e32 vcc_lo, s26, v60
     v_add_co_ci_u32_e32 v46, vcc_lo, 0, v46, vcc_lo
-    v_cmp_le_u16_e32 vcc_lo, s26, v60.h
+    v_lshrrev_b32_e32 v47, 16, v60
+    v_cmp_le_u16_e32 vcc_lo, s26, v47
     v_add_co_ci_u32_e32 v46, vcc_lo, 0, v46, vcc_lo
-    v_cmp_le_u16_e32 vcc_lo, s26, v61.l
+    v_cmp_le_u16_e32 vcc_lo, s26, v61
     v_add_co_ci_u32_e32 v46, vcc_lo, 0, v46, vcc_lo
-    v_cmp_le_u16_e32 vcc_lo, s26, v61.h
+    v_lshrrev_b32_e32 v47, 16, v61
+    v_cmp_le_u16_e32 vcc_lo, s26, v47
     v_add_co_ci_u32_e32 v46, vcc_lo, 0, v46, vcc_lo
-    v_cmp_le_u16_e32 vcc_lo, s26, v62.l
+    v_cmp_le_u16_e32 vcc_lo, s26, v62
     v_add_co_ci_u32_e32 v46, vcc_lo, 0, v46, vcc_lo
-    v_cmp_le_u16_e32 vcc_lo, s26, v62.h
+    v_lshrrev_b32_e32 v47, 16, v62
+    v_cmp_le_u16_e32 vcc_lo, s26, v47
     v_add_co_ci_u32_e32 v46, vcc_lo, 0, v46, vcc_lo
-    v_cmp_le_u16_e32 vcc_lo, s26, v63.l
+    v_cmp_le_u16_e32 vcc_lo, s26, v63
     v_add_co_ci_u32_e32 v46, vcc_lo, 0, v46, vcc_lo
-    v_cmp_le_u16_e32 vcc_lo, s26, v63.h
+    v_lshrrev_b32_e32 v47, 16, v63
+    v_cmp_le_u16_e32 vcc_lo, s26, v47
     v_add_co_ci_u32_e32 v46, vcc_lo, 0, v46, vcc_lo
     s_cmp_le_u32 s21, 1024
     s_cbranch_scc1 .Lcnt_done
-    v_cmp_le_u16_e32 vcc_lo, s26, v64.l
+    v_cmp_le_u16_e32 vcc_lo, s26, v64
     v_add_co_ci_u32_e32 v46, vcc_lo, 0, v46, vcc_lo
-    v_cmp_le_u16_e32 vcc_lo, s26, v64.h
+    v_lshrrev_b32_e32 v47, 16, v64
+    v_cmp_le_u16_e32 vcc_lo, s26, v47
     v_add_co_ci_u32_e32 v46, vcc_lo, 0, v46, vcc_lo
-    v_cmp_le_u16_e32 vcc_lo, s26, v65.l
+    v_cmp_le_u16_e32 vcc_lo, s26, v65
     v_add_co_ci_u32_e32 v46, vcc_lo, 0, v46, vcc_lo
-    v_cmp_le_u16_e32 vcc_lo, s26, v65.h
+    v_lshrrev_b32_e32 v47, 16, v65
+    v_cmp_le_u16_e32 vcc_lo, s26, v47
     v_add_co_ci_u32_e32 v46, vcc_lo, 0, v46, vcc_lo
-    v_cmp_le_u16_e32 vcc_lo, s26, v66.l
+    v_cmp_le_u16_e32 vcc_lo, s26, v66
     v_add_co_ci_u32_e32 v46, vcc_lo, 0, v46, vcc_lo
-    v_cmp_le_u16_e32 vcc_lo, s26, v66.h
+    v_lshrrev_b32_e32 v47, 16, v66
+    v_cmp_le_u16_e32 vcc_lo, s26, v47
     v_add_co_ci_u32_e32 v46, vcc_lo, 0, v46, vcc_lo
-    v_cmp_le_u16_e32 vcc_lo, s26, v67.l
+    v_cmp_le_u16_e32 vcc_lo, s26, v67
     v_add_co_ci_u32_e32 v46, vcc_lo, 0, v46, vcc_lo
-    v_cmp_le_u16_e32 vcc_lo, s26, v67.h
+    v_lshrrev_b32_e32 v47, 16, v67
+    v_cmp_le_u16_e32 vcc_lo, s26, v47
     v_add_co_ci_u32_e32 v46, vcc_lo, 0, v46, vcc_lo
-    v_cmp_le_u16_e32 vcc_lo, s26, v68.l
+    v_cmp_le_u16_e32 vcc_lo, s26, v68
     v_add_co_ci_u32_e32 v46, vcc_lo, 0, v46, vcc_lo
-    v_cmp_le_u16_e32 vcc_lo, s26, v68.h
+    v_lshrrev_b32_e32 v47, 16, v68
+    v_cmp_le_u16_e32 vcc_lo, s26, v47
     v_add_co_ci_u32_e32 v46, vcc_lo, 0, v46, vcc_lo
-    v_cmp_le_u16_e32 vcc_lo, s26, v69.l
+    v_cmp_le_u16_e32 vcc_lo, s26, v69
     v_add_co_ci_u32_e32 v46, vcc_lo, 0, v46, vcc_lo
-    v_cmp_le_u16_e32 vcc_lo, s26, v69.h
+    v_lshrrev_b32_e32 v47, 16, v69
+    v_cmp_le_u16_e32 vcc_lo, s26, v47
     v_add_co_ci_u32_e32 v46, vcc_lo, 0, v46, vcc_lo
-    v_cmp_le_u16_e32 vcc_lo, s26, v70.l
+    v_cmp_le_u16_e32 vcc_lo, s26, v70
     v_add_co_ci_u32_e32 v46, vcc_lo, 0, v46, vcc_lo
-    v_cmp_le_u16_e32 vcc_lo, s26, v70.h
+    v_lshrrev_b32_e32 v47, 16, v70
+    v_cmp_le_u16_e32 vcc_lo, s26, v47
     v_add_co_ci_u32_e32 v46, vcc_lo, 0, v46, vcc_lo
-    v_cmp_le_u16_e32 vcc_lo, s26, v71.l
+    v_cmp_le_u16_e32 vcc_lo, s26, v71
     v_add_co_ci_u32_e32 v46, vcc_lo, 0, v46, vcc_lo
-    v_cmp_le_u16_e32 vcc_lo, s26, v71.h
+    v_lshrrev_b32_e32 v47, 16, v71
+    v_cmp_le_u16_e32 vcc_lo, s26, v47
     v_add_co_ci_u32_e32 v46, vcc_lo, 0, v46, vcc_lo
     s_cmp_le_u32 s21, 1536
     s_cbranch_scc1 .Lcnt_done
-    v_cmp_le_u16_e32 vcc_lo, s26, v72.l
+    v_cmp_le_u16_e32 vcc_lo, s26, v72
     v_add_co_ci_u32_e32 v46, vcc_lo, 0, v46, vcc_lo
-    v_cmp_le_u16_e32 vcc_lo, s26, v72.h
+    v_lshrrev_b32_e32 v47, 16, v72
+    v_cmp_le_u16_e32 vcc_lo, s26, v47
     v_add_co_ci_u32_e32 v46, vcc_lo, 0, v46, vcc_lo
-    v_cmp_le_u16_e32 vcc_lo, s26, v73.l
+    v_cmp_le_u16_e32 vcc_lo, s26, v73
     v_add_co_ci_u32_e32 v46, vcc_lo, 0, v46, vcc_lo
-    v_cmp_le_u16_e32 vcc_lo, s26, v73.h
+    v_lshrrev_b32_e32 v47, 16, v73
+    v_cmp_le_u16_e32 vcc_lo, s26, v47
     v_add_co_ci_u32_e32 v46, vcc_lo, 0, v46, vcc_lo
-    v_cmp_le_u16_e32 vcc_lo, s26, v74.l
+    v_cmp_le_u16_e32 vcc_lo, s26, v74
     v_add_co_ci_u32_e32 v46, vcc_lo, 0, v46, vcc_lo
-    v_cmp_le_u16_e32 vcc_lo, s26, v74.h
+    v_lshrrev_b32_e32 v47, 16, v74
+    v_cmp_le_u16_e32 vcc_lo, s26, v47
     v_add_co_ci_u32_e32 v46, vcc_lo, 0, v46, vcc_lo
-    v_cmp_le_u16_e32 vcc_lo, s26, v75.l
+    v_cmp_le_u16_e32 vcc_lo, s26, v75
     v_add_co_ci_u32_e32 v46, vcc_lo, 0, v46, vcc_lo
-    v_cmp_le_u16_e32 vcc_lo, s26, v75.h
+    v_lshrrev_b32_e32 v47, 16, v75
+    v_cmp_le_u16_e32 vcc_lo, s26, v47
     v_add_co_ci_u32_e32 v46, vcc_lo, 0, v46, vcc_lo
-    v_cmp_le_u16_e32 vcc_lo, s26, v76.l
+    v_cmp_le_u16_e32 vcc_lo, s26, v76
     v_add_co_ci_u32_e32 v46, vcc_lo, 0, v46, vcc_lo
-    v_cmp_le_u16_e32 vcc_lo, s26, v76.h
+    v_lshrrev_b32_e32 v47, 16, v76
+    v_cmp_le_u16_e32 vcc_lo, s26, v47
     v_add_co_ci_u32_e32 v46, vcc_lo, 0, v46, vcc_lo
-    v_cmp_le_u16_e32 vcc_lo, s26, v77.l
+    v_cmp_le_u16_e32 vcc_lo, s26, v77
     v_add_co_ci_u32_e32 v46, vcc_lo, 0, v46, vcc_lo
-    v_cmp_le_u16_e32 vcc_lo, s26, v77.h
+    v_lshrrev_b32_e32 v47, 16, v77
+    v_cmp_le_u16_e32 vcc_lo, s26, v47
     v_add_co_ci_u32_e32 v46, vcc_lo, 0, v46, vcc_lo
-    v_cmp_le_u16_e32 vcc_lo, s26, v78.l
+    v_cmp_le_u16_e32 vcc_lo, s26, v78
     v_add_co_ci_u32_e32 v46, vcc_lo, 0, v46, vcc_lo
-    v_cmp_le_u16_e32 vcc_lo, s26, v78.h
+    v_lshrrev_b32_e32 v47, 16, v78
+    v_cmp_le_u16_e32 vcc_lo, s26, v47
     v_add_co_ci_u32_e32 v46, vcc_lo, 0, v46, vcc_lo
-    v_cmp_le_u16_e32 vcc_lo, s26, v79.l
+    v_cmp_le_u16_e32 vcc_lo, s26, v79
     v_add_co_ci_u32_e32 v46, vcc_lo, 0, v46, vcc_lo
-    v_cmp_le_u16_e32 vcc_lo, s26, v79.h
+    v_lshrrev_b32_e32 v47, 16, v79
+    v_cmp_le_u16_e32 vcc_lo, s26, v47
     v_add_co_ci_u32_e32 v46, vcc_lo, 0, v46, vcc_lo
 .Lcnt_done:
     v_add_nc_u32_dpp v46, v46, v46 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf

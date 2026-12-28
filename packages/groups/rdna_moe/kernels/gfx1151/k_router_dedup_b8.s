@@ -1,5 +1,6 @@
 // Copyright (C) 2026 Advanced Micro Devices, Inc.
 // SPDX-License-Identifier: MIT
+// Modified from ROCm/plasm 63fd4bb (arch/gfx1201/engines/qwen4/kernels/k_router_dedup_b8.asm): hand-modified gfx1151 DPP/permlanex16 variant.
 // Fast gfx1151 k_router_dedup_b8: 0-ULP identical to ROCm/plasm k_router_dedup_b8 (B=1..8).
 // Uses v_permlanex16_b32 + DPP for softmax, top-8, wave32 parallel dedup, and bitonic sort.
 .amdgcn_target "amdgcn-amd-amdhsa--gfx1151"

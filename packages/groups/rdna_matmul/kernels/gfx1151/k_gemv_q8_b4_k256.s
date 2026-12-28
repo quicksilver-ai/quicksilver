@@ -258,7 +258,7 @@ k_gemv_q8_b4_k256:
     ds_load_b64     v[42:43], v1 offset:984
     ds_load_b64     v[44:45], v1 offset:992
     s_waitcnt       vmcnt(0) lgkmcnt(0)
-    v_cvt_f32_f16_e32 v46, v46.l
+    v_cvt_f32_f16_e32 v46, v46
     v_dot4_i32_iu8  v1, v47, v11, 0 neg_lo:[1,1,0]
     v_dot4_i32_iu8  v1, v48, v12, v1 neg_lo:[1,1,0]
     v_dot4_i32_iu8  v1, v49, v13, v1 neg_lo:[1,1,0]
@@ -303,7 +303,7 @@ k_gemv_q8_b4_k256:
     v_cvt_f32_i32_e32 v1, v1
     v_mul_f32_e32   v2, v46, v37
     v_mul_f32_e32   v85, v2, v1
-    v_cvt_f32_f16_e32 v55, v55.l
+    v_cvt_f32_f16_e32 v55, v55
     v_dot4_i32_iu8  v1, v56, v11, 0 neg_lo:[1,1,0]
     v_dot4_i32_iu8  v1, v57, v12, v1 neg_lo:[1,1,0]
     v_dot4_i32_iu8  v1, v58, v13, v1 neg_lo:[1,1,0]
@@ -348,7 +348,7 @@ k_gemv_q8_b4_k256:
     v_cvt_f32_i32_e32 v1, v1
     v_mul_f32_e32   v2, v55, v37
     v_mul_f32_e32   v89, v2, v1
-    v_cvt_f32_f16_e32 v64, v64.l
+    v_cvt_f32_f16_e32 v64, v64
     v_dot4_i32_iu8  v1, v65, v11, 0 neg_lo:[1,1,0]
     v_dot4_i32_iu8  v1, v66, v12, v1 neg_lo:[1,1,0]
     v_dot4_i32_iu8  v1, v67, v13, v1 neg_lo:[1,1,0]
@@ -393,7 +393,7 @@ k_gemv_q8_b4_k256:
     v_cvt_f32_i32_e32 v1, v1
     v_mul_f32_e32   v2, v64, v37
     v_mul_f32_e32   v93, v2, v1
-    v_cvt_f32_f16_e32 v73, v73.l
+    v_cvt_f32_f16_e32 v73, v73
     v_dot4_i32_iu8  v1, v74, v11, 0 neg_lo:[1,1,0]
     v_dot4_i32_iu8  v1, v75, v12, v1 neg_lo:[1,1,0]
     v_dot4_i32_iu8  v1, v76, v13, v1 neg_lo:[1,1,0]

@@ -6,7 +6,7 @@ This group holds dense matrix-multiply kernels for AMD GPUs (`gfx1151` Strix Hal
 
 - **Legacy `c512` and decode kernels (`03a86340`):** not wired into the standalone Quicksilver runtime and not verified on hardware via this group's standalone runner ([PROVENANCE.tsv](PROVENANCE.tsv)).
 - **Wave 1A `c2048` `gfx1151` kernels (`63fd4bb`, 16 files):** verified on live Strix Halo (`gfx1151`) via `scripts/run-rdna-plasm63-hsa-parity.sh` against float64 CPU references (including small/normal/large input amplitudes, OOB guard canaries, and planted wrong-kernel & late-row negative checks).
-- **Wave 2A–2R decode `gfx1151` kernels (`63fd4bb`, 11 files):** `k_gemv_bf16`, `k_gemv_q8_b4_k256`, `k_dec_q8hc_k8192`, `k_gemv_q4_0_b4_fast`, `k_gemv_q8_b4_fast`, `k_gemv_bf16_b4_fast`, `k_gemv_q4_0_b4`, `k_gemv_q5k_b4`, plus **MTP 64K draft-only** screen kernels (`k_lmh_screen_b1`, `k_lmh_pick`, `k_head_pick_toph` — used exclusively for speculative drafts verified by the full exact target LM head; never used by plain, greedy-verify, or sampled target paths).
+- **Wave 2A–2R decode `gfx1151` kernels (`63fd4bb`, 9 files):** `k_gemv_bf16`, `k_gemv_q8_b4_k256`, `k_dec_q8hc_k8192`, `k_gemv_q4_0_b4_fast`, `k_gemv_bf16_b4_fast`, `k_gemv_q5k_b4`, plus **MTP 64K draft-only** screen kernels (`k_lmh_screen_b1`, `k_lmh_pick`, `k_head_pick_toph` — used exclusively for speculative drafts verified by the full exact target LM head; never used by plain, greedy-verify, or sampled target paths).
 - The `hip` and `rdna4` endpoints in [quickpack.yaml](quickpack.yaml) are labels only.
 
 ## Install with qpk
@@ -15,9 +15,9 @@ This group holds dense matrix-multiply kernels for AMD GPUs (`gfx1151` Strix Hal
 
 ## Kernels
 
-Covers 23 dual-chip `c512` prefill GEMMs, 14 dual-chip decode GEMVs, 20 `gfx1151` modern `c2048` prefill kernels (including 4 `blk.40` MTP `Q5_K` kernels), and 11 `gfx1151` modern Wave 2A–2R decode & MTP draft-only LM-head screen kernels (`Q4_0`, native `Q8_0`, `Q5_K`, `BF16`, 2-bit draft-only screen; 105 assembly units total):
+Covers 23 dual-chip `c512` prefill GEMMs, 14 dual-chip decode GEMVs, 20 `gfx1151` modern `c2048` prefill kernels (including 4 `blk.40` MTP `Q5_K` kernels), and 9 `gfx1151` modern Wave 2A–2R decode & MTP draft-only LM-head screen kernels (`Q4_0`, native `Q8_0`, `Q5_K`, `BF16`, 2-bit draft-only screen; 103 assembly units total):
 
-- Modern `gfx1151` Wave 2A–2R decode & MTP draft-only LM-head screen kernels (`63fd4bb`): `k_gemv_bf16`, `k_gemv_q8_b4_k256`, `k_dec_q8hc_k8192`, `k_gemv_q4_0_b4_fast`, `k_gemv_q8_b4_fast`, `k_gemv_bf16_b4_fast`, `k_gemv_q4_0_b4`, `k_gemv_q5k_b4`, and **drafts-only** `k_lmh_screen_b1` + `k_lmh_pick` + `k_head_pick_toph` (175 us 64K MTP draft head; drafts are always verified by the exact full-vocab target LM head)
+- Modern `gfx1151` Wave 2A–2R decode & MTP draft-only LM-head screen kernels (`63fd4bb`): `k_gemv_bf16`, `k_gemv_q8_b4_k256`, `k_dec_q8hc_k8192`, `k_gemv_q4_0_b4_fast`, `k_gemv_bf16_b4_fast`, `k_gemv_q5k_b4`, and **drafts-only** `k_lmh_screen_b1` + `k_lmh_pick` + `k_head_pick_toph` (175 us 64K MTP draft head; drafts are always verified by the exact full-vocab target LM head)
 
 - Modern `gfx1151` FP16 WMMA `c2048` (`Q4_0` and native `Q8_0` weights; weight `d * q` and activation `d * q` are each rounded to FP16 once before FP32 WMMA accumulation): `pf_gemm_h16o_gdn_in{,_q8}_c2048`, `pf_gemm_h16_qsa_in{,_q8}_c2048`, `pf_gemm_h16_out{,_q8}_c2048`, `pf_gemm_h16_shexp_gu{,_q8}_c2048`, `pf_gemm_h16a_shexp_dn{,_q8}_c2048`
 - Modern `gfx1151` `Q8_0` & fused HC `c2048`: `pf_gemm_ba_c2048`, `pf_gemm_hc_dn_c2048`, `pf_gemm_hc_upmix_c2048`
@@ -27,7 +27,7 @@ Covers 23 dual-chip `c512` prefill GEMMs, 14 dual-chip decode GEMVs, 20 `gfx1151
 
 ## Verification
 
-- `zig build quickgroup-rdna-matmul-test -Dprecompile-metal=false` checks all 105 `asm_contracts.tsv` rows, `PROVENANCE.tsv` SHA-256 digests and mutant checks, and `f64`-accumulated CPU references (`pfGemmQ8Ref`, `pfGemmBf16Ref`, `pfGemmSwigluQ8Ref`, `pfGemmH16SwigluF16SigmaRef`, `pfGemmH16ARef`, `pfGemmHcUpmixRef`) without a GPU.
+- `zig build quickgroup-rdna-matmul-test -Dprecompile-metal=false` checks all 103 `asm_contracts.tsv` rows, `PROVENANCE.tsv` SHA-256 digests and mutant checks, and `f64`-accumulated CPU references (`pfGemmQ8Ref`, `pfGemmBf16Ref`, `pfGemmSwigluQ8Ref`, `pfGemmH16SwigluF16SigmaRef`, `pfGemmH16ARef`, `pfGemmHcUpmixRef`) without a GPU.
 - `python3 scripts/gen-rdna-plasm63-dec-wave2a.py --plasm-dir <plasm-63fd4bb> --check` and `python3 scripts/gen-rdna-plasm63-lmh-screen.py --plasm-dir <plasm-63fd4bb> --check` regenerate and byte-compare all Wave 2A/2B `.s` files; `scripts/run-rdna-plasm63-dec-wave2a-hsa-parity.sh` and `scripts/run-rdna-plasm63-lmh-screen-hsa-parity.sh` run live Strix Halo HSA parity and `#204` 0-ULP bit-identity checks.
 - `python3 scripts/gen-rdna-plasm63-pf-wmma.py --plasm-dir <plasm-63fd4bb> --check` regenerates and byte-compares all 22 Wave 1A `.s` files (`rdna_matmul` + `rdna_moe`).
 - `scripts/run-rdna-plasm63-hsa-parity.sh` runs live Strix Halo (`gfx1151`) direct-ROCr HSA parity on all 22 `gfx1151` Wave 1A kernels at full chunk sizes (`C=2048` and `C=2011`, checking 16 spread rows including first and last, plus canary guard bytes after every output buffer), including:

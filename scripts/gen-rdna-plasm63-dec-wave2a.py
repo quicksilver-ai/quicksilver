@@ -39,6 +39,15 @@ PIN_SHA = "63fd4bb1407148209e4ceb8939e872fa95b6218f"
 
 def normalize_gfx1151(asm_text: str) -> str:
     out = re.sub(r"^[ \t]*\.amdhsa_forward_progress[ \t]+1[ \t]*\n", "", asm_text, flags=re.MULTILINE)
+    # LLVM 19 (CI clang-19) does not accept True16 `.l`/`.h` VGPR subregister suffixes on gfx1151:
+    # - `v_cvt_f32_f16_e32 vD, vS.l` encodes identically to `v_cvt_f32_f16_e32 vD, vS`.
+    # - `v_cvt_f32_f16_e64 vD, vS.h` shifts high half into `vD` before converting (0 extra VGPRs).
+    out = re.sub(r"\bv_cvt_f32_f16_e32\s+(v\d+),\s*(v\d+)\.l\b", r"v_cvt_f32_f16_e32 \1, \2", out)
+    out = re.sub(
+        r"([ \t]*)v_cvt_f32_f16_e64\s+(v\d+),\s*(v\d+)\.h\b",
+        r"\1v_lshrrev_b32_e64 \2, 16, \3\n\1v_cvt_f32_f16_e64 \2, \2",
+        out,
+    )
     for req in (
         ".amdhsa_ieee_mode 0",
         ".amdhsa_dx10_clamp 0",

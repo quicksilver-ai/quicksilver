@@ -43,7 +43,7 @@ k_dec_q8hc_k8192:
     global_load_b128 v[42:45], v4, s[28:29] offset:2
     global_load_b128 v[46:49], v4, s[28:29] offset:18
     s_waitcnt vmcnt(0)
-    v_cvt_f32_f16_e32 v41, v41.l
+    v_cvt_f32_f16_e32 v41, v41
     v_dot4_i32_iu8 v1, v42, v6, 0 neg_lo:[1,1,0]
     v_dot4_i32_iu8 v1, v43, v7, v1 neg_lo:[1,1,0]
     v_dot4_i32_iu8 v1, v44, v8, v1 neg_lo:[1,1,0]
