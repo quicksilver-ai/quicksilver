@@ -419,7 +419,7 @@ pub const rows = [_]Row{
             .{
                 .site = .{ .path = "packages/quickpack/src/tools.zig", .decl = "SPEC_TABLE" },
                 .name = "minimal",
-                .count = 7,
+                .count = 5,
                 .reason = "EnvPolicy.minimal enum value in child-process tool table",
                 .remover = "none: unrelated enum tag in tools.zig",
             },

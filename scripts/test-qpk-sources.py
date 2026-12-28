@@ -259,6 +259,33 @@ class Inputs(unittest.TestCase):
                 server.shutdown()
                 thread.join()
 
+    def test_archive_keeps_mac_metadata_files(self):
+        """Members named `._*` are files on every machine, also where tar would hide them."""
+        served = self.lib.parent
+        # The start of a file that a Mac writes beside `a.txt`: magic number, version, home system.
+        mac = bytes.fromhex("0005160700020000") + b"Mac OS X        " + bytes(2)
+        members = {"LICENSE": (self.lib/"LICENSE").read_bytes(), "._a.txt": mac, "a.txt": b"a\n", "._b.txt": b"text\n", "b.txt": b"b\n"}
+        with tarfile.open(served/"mac.tar.gz", "w:gz") as out:
+            for name, body in members.items():
+                info = tarfile.TarInfo(f"pkg/{name}")
+                info.size = len(body)
+                out.addfile(info, io.BytesIO(body))
+        sha = hashlib.sha256((served/"mac.tar.gz").read_bytes()).hexdigest()
+
+        def serve(*args, **kw):
+            return http.server.SimpleHTTPRequestHandler(*args, directory=served, **kw)
+
+        with http.server.ThreadingHTTPServer(("127.0.0.1", 0), serve) as server:
+            thread = threading.Thread(target=server.serve_forever)
+            thread.start()
+            try:
+                self.call("add", f"http://127.0.0.1:{server.server_port}/mac.tar.gz//pkg", "--name", "mac", "--sha256", sha)
+            finally:
+                server.shutdown()
+                thread.join()
+        installed = self.project/self.call("path", "mac")
+        self.assertEqual({f.name: f.read_bytes() for f in installed.iterdir() if f.name != ".quickpack-adapted.yaml"}, members)
+
     def test_archive_default_limits(self):
         """Default limits admit repositories above 4096 entries."""
         served = self.lib.parent
