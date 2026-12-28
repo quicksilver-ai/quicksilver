@@ -19,6 +19,7 @@ const qsgate = @import("qsgate");
 const quickdevice = @import("quickdevice");
 const quickterm = @import("quickterm");
 const binary_inspect = @import("binary_inspect.zig");
+const dep_manifest = @import("dep_manifest.zig");
 const fetcher = @import("fetcher.zig");
 const manifest = @import("manifest.zig");
 const publish_gate = @import("publish_gate.zig");
@@ -2347,6 +2348,8 @@ fn stageAndValidateExtraAssets(
             // B2 (#1784 PR B): single-owner ready-built dependency validation using the real
             // parsed manifest (`pkg_m`). Any non-`source_only` dependency that end users cannot
             // resolve (path/unpinned input or same-repo sibling with `publish: false`) is refused.
+            // The archive must also hold every file that the manifest names for these dependencies.
+            try dep_manifest.bindToPackage(a, &pkg_m, .{ .source = .github }, cdir.fd);
             for (pkg_m.deps.items) |*dep| {
                 if (dep.source_only) continue;
                 if (fetcher.releaseInputError(a, dep)) |why| {
@@ -2356,6 +2359,10 @@ fn stageAndValidateExtraAssets(
                     );
                     return error.InvalidAsset;
                 }
+                dep_manifest.checkDeclaredByPackage(dep, pkg_m.name) catch {
+                    std.debug.print("qpk publish: prebuilt archive '{s}' cannot be installed\n", .{base});
+                    return error.InvalidAsset;
+                };
                 if (dep.source == .github and repo_root_tree != null and remote_repo_slug != null and
                     dep.repo != null and dep.subdir != null and
                     std.ascii.eqlIgnoreCase(dep.repo.?, remote_repo_slug.?))

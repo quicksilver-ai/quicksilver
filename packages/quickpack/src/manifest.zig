@@ -38,6 +38,8 @@ pub const DEP_KEYS = [_][]const u8{
     "endpoints",   "target",             "adapter",  "patches",     "files",
     "entrypoints", "endpoint_overrides",
 };
+/// `files_from` is a key that only qpk writes, into the manifest that it generates for a closure.
+const GENERATED_DEP_KEYS = DEP_KEYS ++ [_][]const u8{"files_from"};
 pub const PATCH_MAP_KEYS = [_][]const u8{ "path", "src", "replace" };
 pub const LIMITS_KEYS = [_][]const u8{ "entries", "bytes" };
 
@@ -1350,6 +1352,34 @@ pub const PinnedFile = struct {
     }
 };
 
+/// A file that a package names for one of its dependencies, with the content that it has in the
+/// tree of that package. `dep_manifest.bindToPackage` makes them.
+pub const LocalFile = struct {
+    path: []u8,
+    bytes: []u8,
+    sha256: [64]u8,
+
+    pub fn init(a: Allocator, path: []const u8, bytes: []const u8) Allocator.Error!LocalFile {
+        const own_path = try a.dupe(u8, path);
+        errdefer a.free(own_path);
+        return .{ .path = own_path, .bytes = try a.dupe(u8, bytes), .sha256 = fsopen.sha256BytesHex(bytes) };
+    }
+
+    pub fn deinit(self: *LocalFile, a: Allocator) void {
+        a.free(self.path);
+        a.free(self.bytes);
+    }
+};
+
+pub const UnusableFile = struct {
+    path: []u8,
+    why: anyerror,
+
+    fn deinit(self: *UnusableFile, a: Allocator) void {
+        a.free(self.path);
+    }
+};
+
 pub const DepSpec = struct {
     name: []u8,
     kind: DepKind = .asset,
@@ -1368,9 +1398,19 @@ pub const DepSpec = struct {
     /// Build-time dependency needed only when building the declaring package from source (#1784).
     /// Skipped (not fetched, built, or locked) when the parent package is satisfied by a ready-built archive.
     source_only: bool = false,
-    /// Set by `dep_manifest.anchorPaths`: `path` and the local folders of the adapter are ones that
+    /// Set by `dep_manifest.bindToPackage`: `path` and the local folders of the adapter are ones that
     /// the declaring package may name, relative to the project. The installer refuses others.
     path_anchored: bool = false,
+    /// The patches and the adapter shim, as the declaring package has them. Empty for a dependency
+    /// of the project itself, whose files are read from the project.
+    local_files: std.ArrayListUnmanaged(LocalFile) = .empty,
+    /// Only in a manifest that qpk generates for a closure: the folder of the closure where the
+    /// patches and the adapter shim of this dependency are. It is not part of the identity, because
+    /// a machine with the ready-built package reads the package's own manifest, without it.
+    files_from: ?[]u8 = null,
+    /// Set by `dep_manifest.bindToPackage`: a file that the package names and has, but that qpk
+    /// cannot use. It is an error only if this dependency is installed.
+    unusable_file: ?UnusableFile = null,
     size: ?[]u8 = null,
     endpoints: std.ArrayListUnmanaged([]u8) = .empty,
     adapter_recipe: ?[]u8 = null,
@@ -1401,6 +1441,10 @@ pub const DepSpec = struct {
         self.files.deinit(a);
         for (self.pinned_files.items) |*pf| pf.deinit(a);
         self.pinned_files.deinit(a);
+        for (self.local_files.items) |*file| file.deinit(a);
+        self.local_files.deinit(a);
+        if (self.files_from) |s| a.free(s);
+        if (self.unusable_file) |*file| file.deinit(a);
         deinitEntrypointMap(&self.entrypoints, a);
     }
 
@@ -1447,6 +1491,13 @@ pub const DepSpec = struct {
             errdefer pfc.deinit(a);
             try out.pinned_files.append(a, pfc);
         }
+        for (self.local_files.items) |*file| {
+            var own = try LocalFile.init(a, file.path, file.bytes);
+            errdefer own.deinit(a);
+            try out.local_files.append(a, own);
+        }
+        if (self.files_from) |s| out.files_from = try a.dupe(u8, s);
+        if (self.unusable_file) |file| out.unusable_file = .{ .path = try a.dupe(u8, file.path), .why = file.why };
         var ep_it = self.entrypoints.iterator();
         while (ep_it.next()) |kv| {
             const k = try a.dupe(u8, kv.key_ptr.*);
@@ -1460,6 +1511,36 @@ pub const DepSpec = struct {
 
     pub fn resolveEntrypoint(self: *const DepSpec, endpoint: []const u8) ?EntrypointSpec {
         return resolveEntrypointFromMap(&self.entrypoints, endpoint);
+    }
+
+    /// Whether the declaration names a patch, an adapter file or a shim.
+    pub fn namesLocalFiles(self: *const DepSpec) bool {
+        if (self.patches.items.len > 0) return true;
+        return switch (self.effectiveAdapter()) {
+            .none => false,
+            .overlay => |ov| ov.shim != null,
+            .recipe_path => true,
+        };
+    }
+
+    pub fn findLocalFile(self: *const DepSpec, path: []const u8) ?*const LocalFile {
+        for (self.local_files.items) |*file| if (std.mem.eql(u8, file.path, path)) return file;
+        return null;
+    }
+
+    /// The first file that the declaring package names for this dependency but does not have, or
+    /// null. Only for a dependency that went through `dep_manifest.bindToPackage`.
+    pub fn missingLocalFile(self: *const DepSpec) ?[]const u8 {
+        for (self.patches.items) |*p| if (self.findLocalFile(p.path) == null) return p.path;
+        switch (self.effectiveAdapter()) {
+            .none => return null,
+            .overlay => |ov| {
+                const shim = ov.shim orelse return null;
+                return if (self.findLocalFile(shim) == null) shim else null;
+            },
+            // `bindToPackage` puts the content of an adapter file that exists in `adapter_overlay`.
+            .recipe_path => |path| return path,
+        }
     }
 
     /// Returns true when this dependency applies to `active_endpoint`.
@@ -1774,6 +1855,15 @@ pub const Manifest = struct {
     }
 
     pub fn parseFromYaml(allocator: Allocator, text: []const u8) !Manifest {
+        return parse(allocator, text, &DEP_KEYS);
+    }
+
+    /// For the content of `ADAPTED_MANIFEST_FILE`, which qpk writes.
+    pub fn parseGenerated(allocator: Allocator, text: []const u8) !Manifest {
+        return parse(allocator, text, &GENERATED_DEP_KEYS);
+    }
+
+    fn parse(allocator: Allocator, text: []const u8, dep_keys: []const []const u8) !Manifest {
         var doc = qsyaml.parse(allocator, text, .{ .max_bytes = manifest_max_bytes }) catch |err| {
             return if (err == error.EmptyDocument) error.InvalidManifest else err;
         };
@@ -1925,14 +2015,14 @@ pub const Manifest = struct {
         }
 
         for (DepKind.ALL) |kind| {
-            try m.parseDepSection(allocator, root_map, kind.sectionPrefix(), kind);
+            try m.parseDepSection(allocator, root_map, kind.sectionPrefix(), kind, dep_keys);
         }
-        try m.parseDepSection(allocator, root_map, "dependencies", .asset);
+        try m.parseDepSection(allocator, root_map, "dependencies", .asset, dep_keys);
 
         return m;
     }
 
-    fn parseDepSection(self: *Manifest, allocator: Allocator, root_map: *const qsyaml.Map, key: []const u8, kind: DepKind) !void {
+    fn parseDepSection(self: *Manifest, allocator: Allocator, root_map: *const qsyaml.Map, key: []const u8, kind: DepKind, dep_keys: []const []const u8) !void {
         const tbl = (root_map.getOptionalMap(key, null) catch return error.InvalidManifest) orelse return;
         var ent_it = tbl.entries.iterator();
         while (ent_it.next()) |ekv| {
@@ -1944,7 +2034,7 @@ pub const Manifest = struct {
                     try self.addDep(allocator, dep);
                 },
                 .map => |*dmap| {
-                    var dep = try parseDepFromMap(allocator, ekv.key_ptr.*, kind, dmap);
+                    var dep = try parseDepFromMap(allocator, ekv.key_ptr.*, kind, dmap, dep_keys);
                     errdefer dep.deinit(allocator);
                     try self.addDep(allocator, dep);
                 },
@@ -2170,6 +2260,11 @@ pub const Manifest = struct {
                 if (d.source_only) {
                     try w.writeAll("    source_only: true\n");
                 }
+                if (d.files_from) |folder| {
+                    try w.writeAll("    files_from: ");
+                    try qsyaml.writeScalar(w, folder);
+                    try w.writeByte('\n');
+                }
                 if (d.size) |sz| {
                     try w.writeAll("    size: ");
                     try qsyaml.writeScalar(w, sz);
@@ -2271,13 +2366,14 @@ fn parseDepFromMap(
     name: []const u8,
     default_kind: DepKind,
     entries: *const qsyaml.Map,
+    allowed_keys: []const []const u8,
 ) !DepSpec {
     if (isGitMetadataSegment(name)) {
         std.debug.print("qpk: refusing dependency '{s}': git metadata name is not allowed\n", .{name});
         return error.GitMetadataPath;
     }
     if (!isSafeName(name)) return error.InvalidName;
-    entries.expectOnly(&DEP_KEYS, null) catch return error.InvalidManifest;
+    entries.expectOnly(allowed_keys, null) catch return error.InvalidManifest;
     if (entries.get("target") != null) {
         std.debug.print(
             "qpk: dependency '{s}': `target:` on a dependency is not supported: qpk installs every dependency for the backend; put device-specific choices in a recipe (`recipes/<backend>/<device>.yaml`)\n",
@@ -2383,6 +2479,10 @@ fn parseDepFromMap(
             return error.InvalidManifest;
         }
         dep.source_only = so_v;
+    }
+    if (entries.getOptionalString("files_from", null) catch return error.InvalidManifest) |folder| {
+        if (!isSafeSubdir(folder)) return error.InvalidManifest;
+        try setOptDup(a, &dep.files_from, folder);
     }
     if (entries.get("size")) |sz_node| {
         if (!sz_node.isNull()) {
@@ -3247,6 +3347,12 @@ pub const LockEntry = struct {
         return true;
     }
 
+    /// The patches whose files are in the project. A patch that a package declares is in the tree of
+    /// that package, which the lock pins, and its content is part of the entry's identity.
+    pub fn projectPatches(self: *const LockEntry) []const LockedPatch {
+        return if (self.isTransitive()) &.{} else self.patches.items;
+    }
+
     pub fn rootEdge(self: *const LockEntry) ?*const LockEdge {
         for (self.edges.items) |*edge| {
             if (edge.isRoot()) return edge;
@@ -3566,8 +3672,9 @@ fn hashEntrypointMap(
 /// - Adapter `extra_deps[].version` and `rev` are included because they are the
 ///   synthetic dependencies' inputs written into `.quickpack-adapted.yaml` (not the
 ///   parent edge's selectors), ordered with `AdapterOverlay.sortedExtraDepIndices`.
-/// - `ref_from_default`, `applied_recipe`, and patch file *content* digests are
-///   intentionally excluded: neither `ref_from_default` nor `applied_recipe` changes
+/// - The content of `local_files` is included: two packages can name different files by one path.
+/// - `ref_from_default`, `applied_recipe`, and the content digests of the project's own patch files
+///   are intentionally excluded: neither `ref_from_default` nor `applied_recipe` changes
 ///   installed bytes, patch content SHA-256 digests are locked per entry in
 ///   `LockEntry.patches` (verified bit-for-bit by `preflight`/`verify`), and active
 ///   recipe file digests are pinned in `Lockfile.resolution` and `approval.digest`
@@ -3707,6 +3814,14 @@ pub fn baseIdentityDigest(a: Allocator, dep: *const DepSpec) Allocator.Error![32
     }
 
     try hashEntrypointMap(&h, a, "entrypoints", &dep.entrypoints);
+
+    if (dep.local_files.items.len > 0) {
+        hashTaggedU64(&h, "local_files", dep.local_files.items.len);
+        for (dep.local_files.items) |*file| {
+            hashField(&h, file.path);
+            hashField(&h, &file.sha256);
+        }
+    }
 
     var digest: [32]u8 = undefined;
     h.final(&digest);
@@ -5372,6 +5487,49 @@ test "error-path: Manifest.providedBackendsAlloc" {
             }
         }
     }.providedBackends, .{&m});
+    try std.testing.expect(runs >= 2);
+}
+
+test "error-path: Manifest.parseFromYaml, Manifest.parseGenerated, Manifest.parse" {
+    const qsgate = @import("qsgate");
+    const text = "package:\n  name: app\nlibs:\n  dep:\n    source: github\n    repo: acme/dep\n    files_from: packages/demo\n    patches: [fix.patch]\n";
+    try std.testing.expectError(error.InvalidManifest, Manifest.parse(std.testing.allocator, text, &DEP_KEYS));
+    const runs = try qsgate.run(struct {
+        fn body(a: Allocator, yaml: []const u8) !void {
+            var m = try Manifest.parseGenerated(a, yaml);
+            defer m.deinit();
+            try std.testing.expectEqualStrings("packages/demo", m.deps.items[0].files_from.?);
+            var again = try Manifest.parse(a, yaml, &GENERATED_DEP_KEYS);
+            defer again.deinit();
+
+            // One dependency for each way to name a source.
+            var all = try Manifest.parseFromYaml(a,
+                \\package:
+                \\  name: app
+                \\libs:
+                \\  range:
+                \\    repo: acme/range//sub
+                \\    version: "^1.2.0"
+                \\    patches: [one.patch, {path: two.txt, replace: src/two.txt}]
+                \\    entrypoints:
+                \\      cpu: {library: "lib/r{ext}", symbol: r_init, build: make}
+                \\  tagged: {source: github, repo: acme/tagged, tag: v1.0.0}
+                \\  short: github:acme/short@^2.0.0
+                \\  literal: github:acme/literal//sub@v3
+                \\  folder: file:///work/a%20b
+                \\  archive: {url: "https://example.org/a.tar.gz//sub"}
+                \\
+            );
+            defer all.deinit();
+            try std.testing.expectEqualStrings("refs/tags/v1.0.0", all.findDepConst("tagged").?.rev.?);
+            try std.testing.expectEqualStrings("^2.0.0", all.findDepConst("short").?.version.?);
+            try std.testing.expectEqualStrings("/work/a b", all.findDepConst("folder").?.path.?);
+            try std.testing.expectEqual(@as(usize, 2), all.findDepConst("range").?.patches.items.len);
+            var unnamed = try parseShorthandSpec(a, "github:acme/Some.Name", null, null);
+            defer unnamed.deinit(a);
+            try std.testing.expectEqualStrings("some_name", unnamed.name);
+        }
+    }.body, .{text});
     try std.testing.expect(runs >= 2);
 }
 

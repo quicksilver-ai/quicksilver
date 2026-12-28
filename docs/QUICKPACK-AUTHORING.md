@@ -56,6 +56,8 @@ Key conventions:
 - Set `package.standalone: false` in a package that only works inside its own repository. `qpk` then refuses to install it and says so. A project can still take its source with `source_only: true` on the dependency.
 - In a project, `files:` on a Git dependency lists the paths of the repository to install. For Quicksilver's own packages, the list in the installed commit (`scripts/qpk-paths.tsv`) replaces it. `qpk` does not install other paths that you add there, and prints a note for each one.
 - A dependency with `source: path` works in your own project, and in a package that is itself a local folder. There the path starts at the folder of that package. `qpk` refuses it in every other package.
+- Patches, adapter files and shims that your package names for a dependency are files of your package. Commit them, and put them into each ready-built archive, unless the dependency has `source_only: true`. `qpk` never looks for them in the project of the user.
+- The adapter that your package gives a dependency may set variables for its build, and the user sees them before the approval. It may not set variables that decide which programs, libraries or caches the build uses, for example `PATH`, `HOME`, `DEVELOPER_DIR`, `GIT_*` or `ZIG_*`.
 - After each change of `quickpack.yaml`, the version included, run `qpk lock` and commit `quickpack.lock`. `qpk publish` makes the same check as `qpk install --frozen` on the files of the commit, and stops if the manifest or a patch does not match the lock.
 
 ### Model Engine Package with Optional Weights & Recipes (`kind: model`)

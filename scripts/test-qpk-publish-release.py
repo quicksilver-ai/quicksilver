@@ -2509,20 +2509,23 @@ def main():
         run_cmd(["git", "commit", "-m", "add pkg-so-pb and pkg-so-missing for #1784 PR B"], cwd=repo_dir)
         run_cmd(["git", "push", "origin", "main"], cwd=repo_dir)
 
-        def make_so_prebuilt(pkg_name: str, bin_rel: str, manifest_text: str):
+        def make_so_prebuilt(pkg_name: str, bin_rel: str, manifest_text: str, files={}):
             st_dir = os.path.join(work, f"so-pb-stage-{pkg_name}-{hashlib.sha256(manifest_text.encode()).hexdigest()[:8]}")
             os.makedirs(os.path.join(st_dir, os.path.dirname(bin_rel)), exist_ok=True)
             with open(os.path.join(st_dir, "quickpack.yaml"), "w") as f:
                 f.write(manifest_text)
             with open(os.path.join(st_dir, "LICENSE"), "w") as f:
                 f.write(APACHE_TEXT)
+            for rel, text in files.items():
+                with open(os.path.join(st_dir, rel), "w") as f:
+                    f.write(text)
             bpath = os.path.join(st_dir, bin_rel)
             shutil.copyfile(os.path.join(pb_stage, "zig-out/bin/pkg-prebuilt-cli"), bpath)
             os.chmod(bpath, 0o755)
             bsha = hashlib.sha256(open(bpath, "rb").read()).hexdigest()
             aname = f"{pkg_name}-0.1.0-{host_plat}.tar.gz"
             atar = os.path.join(st_dir, aname)
-            run_cmd(["tar", "-C", st_dir, "-czf", atar, "LICENSE", "quickpack.yaml", bin_rel])
+            run_cmd(["tar", "-C", st_dir, "-czf", atar, "LICENSE", "quickpack.yaml", bin_rel, *files])
             asha = hashlib.sha256(open(atar, "rb").read()).hexdigest()
             mobj = {
                 "schema": 1,
@@ -2553,6 +2556,18 @@ def main():
         )
         assert r_bad_pub.returncode != 0 and "source_only: true" in r_bad_pub.stderr and "untagged-build-lib" in r_bad_pub.stderr, (
             f"B2 publish --check must refuse non-source_only publish:false sibling: rc={r_bad_pub.returncode}\n{r_bad_pub.stderr}"
+        )
+
+        # An archive must hold each file that its manifest names for a dependency that users install.
+        no_file_tar, no_file_meta = make_so_prebuilt("pkg-so-pb", "bin/so-tool", so_manifest + "    patches: [gone.patch]\n")
+        r_no_file = run_cmd(
+            [qpk, "publish", "--check", "--package", "pkg-so-pb", "--asset", f"{no_file_tar}={no_file_meta}"],
+            cwd=repo_dir,
+            env=base_env,
+            check=False,
+        )
+        assert r_no_file.returncode != 0 and "names the file 'gone.patch'" in r_no_file.stderr, (
+            f"publish --check must refuse an archive without a named file: rc={r_no_file.returncode}\n{r_no_file.stderr}"
         )
 
         # Publish pkg-so-rt (runtime dep signed with ssh_sign_priv so demo trust verifies both).
@@ -3234,11 +3249,17 @@ def main():
         both_yaml = (
             "package:\n  name: pkg-layout-both\n  version: 0.1.0\n  kind: lib\n  license: Apache-2.0\n"
             "bin:\n  both-tool: bin/both-tool\n"
+            # The files that it names for its dependency are its own on both machines.
+            "libs:\n  pkg-layout-pr:\n    source: github\n    repo: demo/monorepo\n    subdir: packages/pkg-layout-pr\n"
+            "    version: \"^0.1.0\"\n    endpoints: [cpu]\n    patches: [fix.patch]\n"
         )
+        both_files = {"fix.patch": "--- a/origin.txt\n+++ b/origin.txt\n@@ -1 +1 @@\n-real-package-root\n+patched-by-both\n"}
         pdir_both = os.path.join(repo_dir, "packages/pkg-layout-both")
         os.makedirs(pdir_both)
         with open(os.path.join(pdir_both, "quickpack.yaml"), "w") as f:
             f.write(both_yaml)
+        with open(os.path.join(pdir_both, "fix.patch"), "w") as f:
+            f.write(both_files["fix.patch"])
         run_cmd(["git", "add", "-A"], cwd=repo_dir)
         run_cmd(["git", "commit", "-m", "add pkg-layout-both"], cwd=repo_dir)
         run_cmd(["git", "push", "origin", "main"], cwd=repo_dir)
@@ -3246,7 +3267,7 @@ def main():
         run_cmd(["tar", "-C", repo_dir, "-czf", both_src, "LICENSE", "quickpack.yaml", "packages/pkg-layout-both", "packages/pkg-layout-helper"])
 
         # A ready-built archive with another quickpack.yaml is refused.
-        bad_tar, bad_meta = make_so_prebuilt("pkg-layout-both", "bin/both-tool", both_yaml + "scripts:\n  extra: echo extra\n")
+        bad_tar, bad_meta = make_so_prebuilt("pkg-layout-both", "bin/both-tool", both_yaml + "scripts:\n  extra: echo extra\n", both_files)
         r_bad_both = run_cmd(
             [
                 qpk, "publish", "--check", "--package", "pkg-layout-both",
@@ -3258,7 +3279,7 @@ def main():
         )
         assert r_bad_both.returncode != 0 and "differs from the package's quickpack.yaml" in r_bad_both.stderr, r_bad_both.stderr
 
-        both_tar, both_meta = make_so_prebuilt("pkg-layout-both", "bin/both-tool", both_yaml)
+        both_tar, both_meta = make_so_prebuilt("pkg-layout-both", "bin/both-tool", both_yaml, both_files)
         run_cmd(
             [
                 qpk, "publish", "--apply", "--yes", "--package", "pkg-layout-both",
@@ -3299,10 +3320,13 @@ def main():
             assert locked == lock_text("c"), f"{case}: the lock depends on the machine:\n--- A ---\n{locked}\n--- C ---\n{lock_text('c')}"
             assert "adapter: monorepo_closure" in locked, locked
             # The scan accepts the declared program of a ready-built package, as the install did (#1958).
-            for step in (["install", "--frozen"], ["verify"], ["install", "--frozen"], ["install"], ["verify"], ["scan", ".quickpack"]):
+            for step in (["install", "--frozen"], ["verify"], ["install", "--frozen"], ["install"], ["verify"], ["lock"], ["scan", ".quickpack"]):
                 for host, (project, env) in hosts.items():
                     run_cmd([qpk, *step, "--endpoint", "cpu"], cwd=project, env=env)
                     assert lock_text(host) == locked, f"{case}: qpk {' '.join(step)} on {host} changed the lock:\n{lock_text(host)}"
+            for host, (project, env) in hosts.items():
+                with open(os.path.join(project, ".quickpack/libs/pkg-layout-pr/origin.txt")) as f:
+                    assert f.read() == "patched-by-both\n", f"{case}: {host} has not applied the patch of the package"
             slot = ".quickpack/libs/pkg-layout-both"
             assert os.path.isfile(os.path.join(hosts["a"][0], slot, "bin/both-tool")), "A did not take the ready-built archive"
             assert os.path.isdir(os.path.join(hosts["c"][0], slot, "packages/pkg-layout-helper")), "C did not take the source archive"
