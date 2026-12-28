@@ -1964,19 +1964,25 @@ const VerifyCommand = struct {
     section: *const manifest.LockSection,
     project: ?*const manifest.Manifest,
     triple: manifest.TargetTriple,
+    /// The build inputs of the package that is checked now; null if it is not built.
+    inputs: ?[64]u8 = null,
     ok: usize = 0,
+
+    pub fn beforeDigest(self: *VerifyCommand, st: *const store.Store, e: *const manifest.LockEntry, dir: *const store.Dir) !void {
+        const resolution = @import("resolution.zig");
+        self.inputs = try resolution.checkEntryBuiltMatches(self.ctx.gpa, self.ctx.io, st, self.section, self.project, e, dir, self.triple);
+    }
 
     pub fn package(self: *VerifyCommand, found: fetcher.VerifiedPackage) !void {
         const resolution = @import("resolution.zig");
         const allocator = self.ctx.gpa;
         const e = found.entry;
         const expected_hex = try manifest.validateLockedPin(e);
-        const inputs = try resolution.checkEntryBuiltMatches(allocator, self.ctx.io, found.st, self.section, self.project, e, found.dir, self.triple);
         if (found.not_built) {
             std.debug.print("qpk verify: FAIL {s} is not built; run `qpk install`\n", .{e.name});
             return error.NotBuilt;
         }
-        if (!resolution.isBuiltFrom(found.receipt, e, inputs)) {
+        if (!resolution.isBuiltFrom(found.receipt, e, self.inputs)) {
             std.debug.print("qpk verify: FAIL {s} was built with another build command; run `qpk install`\n", .{e.name});
             return error.NotBuilt;
         }

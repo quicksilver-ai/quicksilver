@@ -85,6 +85,7 @@ pub const RUNTIME_LINK = "runtime";
 pub const LOCK_NAME = ".qpk-lock";
 /// Names the history slot of the store before this one.
 pub const PREVIOUS_NAME = ".qpk-previous";
+pub const RECEIPT_NAME = ".qpk-receipt";
 
 /// What qpk puts at the top of a store beside the folders of the package kinds. The verifier and the
 /// clean-up of a new store treat every other name as left over.
@@ -94,7 +95,7 @@ const TOP_NAMES = [_][]const u8{
     RUNTIME_LINK,
     LOCK_NAME,
     PREVIOUS_NAME,
-    @import("receipt.zig").RECEIPT_FILE,
+    RECEIPT_NAME,
 };
 
 pub fn isTopName(name: []const u8) bool {

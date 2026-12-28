@@ -8843,9 +8843,7 @@ pub const SectionCheck = struct {
 
 /// A package that `verifySection` accepted.
 pub const VerifiedPackage = struct {
-    st: *const store.Store,
     entry: *const manifest.LockEntry,
-    dir: *const store.Dir,
     receipt: *const receipt_mod.Receipt,
     /// The files are the checked source, and the build that the lock wants did not run yet.
     not_built: bool,
@@ -8854,8 +8852,9 @@ pub const VerifiedPackage = struct {
 /// The one check of a store against a lock section (#953 R2), for install, rollback, recovery,
 /// `qpk verify` and `qpk scan`: every package is there and has its digest, no link leads out of it, it
 /// holds no Git metadata, and the store holds nothing between or beside the packages.
-/// `visitor` is `{}`, or a pointer with `fn package(self, VerifiedPackage) !void` for the checks that
-/// only one command makes.
+/// `visitor` is `{}`, or a pointer for the checks that only one command makes: `beforeDigest(st,
+/// entry, dir)`, where a lock that is out of date is named before its digest fails, and
+/// `package(VerifiedPackage)`.
 pub fn verifySection(
     a: Allocator,
     root: []const u8,
@@ -8923,6 +8922,7 @@ pub fn verifySection(
                 check.fail("{s} ({s}): git metadata entry found inside installed package; reinstall with `qpk lock && qpk install`", .{ e.name, pkg.path });
             return err;
         };
+        if (@TypeOf(visitor) != void) try visitor.beforeDigest(st, e, pkg);
         var digest_out = try verifyLockedDigest(a, pkg, e, check.section, &rec);
         defer digest_out.deinit(a);
         switch (digest_out) {
@@ -8941,9 +8941,7 @@ pub fn verifySection(
             },
         }
         if (@TypeOf(visitor) != void) try visitor.package(.{
-            .st = st,
             .entry = e,
-            .dir = pkg,
             .receipt = &rec,
             .not_built = digest_out == .not_built,
         });

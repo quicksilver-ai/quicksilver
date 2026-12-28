@@ -14,7 +14,7 @@ const manifest = @import("manifest.zig");
 
 const Allocator = std.mem.Allocator;
 
-pub const RECEIPT_FILE = ".qpk-receipt";
+pub const RECEIPT_FILE = @import("store.zig").RECEIPT_NAME;
 pub const RECEIPT_FORMAT: i64 = 1;
 pub const RECEIPT_MAX_BYTES: usize = 2 * 1024 * 1024;
 
