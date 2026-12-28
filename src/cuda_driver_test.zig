@@ -318,7 +318,7 @@ test "CUDA driver: dynamic shared memory above 48 KiB, thread-block clusters, PD
     const out_host = out_buf.sliceAs(u32, 64).?;
     @memset(out_host, 0);
     const PtrArgs = extern struct { dst: u64, n: u32, _pad: u32 = 0 };
-    const pargs: PtrArgs = .{ .dst = cuda.bufferDeviceAddress(out_buf.raw), .n = 64 };
+    const pargs: PtrArgs = .{ .dst = try cuda.bufferDeviceAddress(out_buf), .n = 64 };
     try expect(pargs.dst != 0);
     {
         var cmd = try Command.beginWithHoldContext(stream, false, hc);
@@ -356,7 +356,7 @@ test "CUDA driver: dynamic shared memory above 48 KiB, thread-block clusters, PD
     defer prod_k.deinit();
     var cons_k = try dev.compileKernel(.cubin, cl_cubin, "cluster_cons", .fast);
     defer cons_k.deinit();
-    try cuda.setKernelLaunchAttrs(cons_k.raw, .{
+    try cuda.setKernelLaunchAttrs(cons_k, .{
         .cluster_dim = .{ 8, 1, 1 },
         .programmatic_dependent_launch = true,
     });
@@ -383,6 +383,6 @@ test "CUDA driver: dynamic shared memory above 48 KiB, thread-block clusters, PD
     // 3. 2D TMA tensor map encoding (used by GDN mid-chain state tiles).
     var tma_buf = try Buffer.allocDomainWithHoldContext(dev, 128 * 128 * @sizeOf(f32), .device_local, hc);
     defer tma_buf.deinit();
-    const tmap = try cuda.encodeTensorMap2D(dev.raw, 7, cuda.bufferDeviceAddress(tma_buf.raw), 128, 128, 128 * 4, 128, 128);
+    const tmap = try cuda.encodeTensorMap2D(dev, cuda.CU_TENSOR_MAP_DATA_TYPE_FLOAT32, tma_buf, 0, 128, 128, 128 * 4, 128, 128);
     try expect(tmap.opaque_words[0] != 0 or tmap.opaque_words[1] != 0);
 }

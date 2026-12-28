@@ -45,9 +45,21 @@ pub const Driver = struct {
 };
 
 pub const TensorMap = extern struct {
-    opaque_words: [16]u64 align(128) = @splat(0),
+    opaque_words: [16]u64 align(64) = @splat(0),
 };
+pub const CU_TENSOR_MAP_DATA_TYPE_UINT8: c_int = 0;
+pub const CU_TENSOR_MAP_DATA_TYPE_UINT16: c_int = 1;
+pub const CU_TENSOR_MAP_DATA_TYPE_UINT32: c_int = 2;
+pub const CU_TENSOR_MAP_DATA_TYPE_INT32: c_int = 3;
+pub const CU_TENSOR_MAP_DATA_TYPE_UINT64: c_int = 4;
+pub const CU_TENSOR_MAP_DATA_TYPE_INT64: c_int = 5;
+pub const CU_TENSOR_MAP_DATA_TYPE_FLOAT16: c_int = 6;
 pub const CU_TENSOR_MAP_DATA_TYPE_FLOAT32: c_int = 7;
+pub const CU_TENSOR_MAP_DATA_TYPE_FLOAT64: c_int = 8;
+pub const CU_TENSOR_MAP_DATA_TYPE_BFLOAT16: c_int = 9;
+pub const CU_TENSOR_MAP_DATA_TYPE_FLOAT32_FTZ: c_int = 10;
+pub const CU_TENSOR_MAP_DATA_TYPE_TFLOAT32: c_int = 11;
+pub const CU_TENSOR_MAP_DATA_TYPE_TFLOAT32_FTZ: c_int = 12;
 pub const CU_TENSOR_MAP_INTERLEAVE_NONE: c_int = 0;
 pub const CU_TENSOR_MAP_SWIZZLE_NONE: c_int = 0;
 pub const CU_TENSOR_MAP_L2_PROMOTION_L2_256B: c_int = 3;
@@ -77,7 +89,7 @@ pub const LaunchConfig = extern struct {
 
 comptime {
     std.debug.assert(@sizeOf(TensorMap) == 128);
-    std.debug.assert(@alignOf(TensorMap) == 128);
+    std.debug.assert(@alignOf(TensorMap) == 64);
     std.debug.assert(@sizeOf(LaunchAttribute) == 72);
     std.debug.assert(@alignOf(LaunchAttribute) == 8);
     std.debug.assert(@offsetOf(LaunchAttribute, "value") == 8);
