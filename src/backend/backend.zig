@@ -60,10 +60,10 @@ pub const BackendKind = enum(u8) {
 pub const MatrixAccel = enum(u8) {
     none = 0,
     apple_simdgroup = 1,
-    apple_nax = 2,        // Apple M5 (Apple10) Metal 4.0 MPP matmul2d
-    nvidia_wmma = 3,      // NVIDIA Tensor Cores (WMMA / MMA / WGMMA)
-    amd_rdna4_wmma = 4,   // AMD RDNA 4 (GFX12) Wave32 WMMA v2 (FP8/BF16/FP16/INT8)
-    amd_mfma = 5,         // AMD CDNA (MI300X) Wave64 MFMA
+    apple_nax = 2, // Apple M5 (Apple10) Metal 4.0 MPP matmul2d
+    nvidia_wmma = 3, // NVIDIA Tensor Cores (WMMA / MMA / WGMMA)
+    amd_rdna4_wmma = 4, // AMD RDNA 4 (GFX12) Wave32 WMMA v2 (FP8/BF16/FP16/INT8)
+    amd_mfma = 5, // AMD CDNA (MI300X) Wave64 MFMA
 };
 
 pub const MemoryDomain = enum(u8) {
@@ -291,7 +291,7 @@ pub const PrecompiledEntry = extern struct {
         return .{
             .source_sha256 = source_sha256,
             .lang_ver = lang_ver,
-            .math_mode = @intFromEnum(mode),
+            .math_mode = @backingInt(mode),
         };
     }
 };
@@ -502,6 +502,13 @@ pub const VTable = struct {
     eventSignalCpu: *const fn (ev: *anyopaque, value: u64) void,
 
     // Command Stream & Dispatch Encoding
+    /// Begins a command buffer on `stream`. When `unretained` is `true`, bound buffers/kernels are
+    /// not retained by the command buffer and, on `rdna4_hsa`, streaming submission is enabled:
+    /// - The GPU may start executing before `cmdCommitAsync`; all host-written inputs must be ready
+    ///   before the first launch and remain unmodified until completion.
+    /// - On mid-encode failure, earlier launches have already run so device state they wrote has changed.
+    /// - While open, no other buffer may submit on `stream` (same thread returns an error; other threads wait).
+    /// - `cmdBegin(stream, true)` and `cmdCommitAsync` / `cmdRelease` must run on the same thread.
     cmdBegin: *const fn (stream: *anyopaque, unretained: bool) Error!*anyopaque,
     cmdWaitEvent: *const fn (cmd: *anyopaque, ev: *anyopaque, value: u64) Error!void,
     cmdSignalEvent: *const fn (cmd: *anyopaque, ev: *anyopaque, value: u64) Error!void,

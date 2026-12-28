@@ -1523,15 +1523,7 @@ fn stageLaunch(c: *Command, grid_blocks: [3]u32, block: [3]u32, barrier_override
         var ka_ptr: ?*anyopaque = null;
         if (m.total > 0) {
             const alloc_sz = std.mem.alignForward(usize, @max(m.total, KERNARG_SLAB_ALIGN), KERNARG_SLAB_ALIGN);
-            var slab = c.kernarg_slab orelse blk: {
-                const fresh = c.stream.acquireKernargSlab(@max(STREAM_KERNARG_SLAB_BYTES, alloc_sz)) catch |err| {
-                    c.failure = err;
-                    return;
-                };
-                c.kernarg_slab = fresh;
-                c.stream_slab_off = 0;
-                break :blk fresh;
-            };
+            var slab = c.kernarg_slab.?;
             if (c.stream_slab_off + alloc_sz > slab.cap) {
                 c.extra_slabs.append(c.arena.allocator(), slab) catch {
                     c.failure = Error.OutOfMemory;
