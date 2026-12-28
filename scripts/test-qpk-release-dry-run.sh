@@ -727,43 +727,4 @@ grep -Fq "unused waiver packages/quickpack/src/nonexistent_unused.zig" <<<"$unus
 }
 echo "PASS 5: all 23 negative/security checks passed (archive traversal/links/dups/modes/closure/build, foreign libs, --package dup/bad/non-UTF-8, stale/unused waivers)"
 
-# 6. qsrv (`packages/quickserve`): the check builds the real source archive as an install lays it out,
-#    with mlx_serve_text from its pinned commit (needs the network).
-qsrv_version=$(awk '/^  version: / {print $2; exit}' packages/quickserve/quickpack.yaml)
-qsrv_arc="qsrv-$qsrv_version-source.tar.gz"
-scripts/qpk-source-archive.sh --package=quickserve "$work/$qsrv_arc"
-qsrv_out=$("$qpk_bin" publish --check --package quickserve --source-archive "$work/$qsrv_arc" 2>&1) || {
-  echo "FAIL: qpk publish --check refuses the qsrv source archive: $qsrv_out" >&2
-  exit 1
-}
-grep -Fq "ok qsrv-v$qsrv_version" <<<"$qsrv_out" || {
-  echo "FAIL: no 'ok qsrv-v$qsrv_version' from qpk publish --check: $qsrv_out" >&2
-  exit 1
-}
-
-# The real quickpack archive too: step 4 uses a small stand-in, which hides a stale waiver in quickpack.yaml.
-"$qpk_bin" publish --check --package quickpack --source-archive "$dist/qpk-$version-source.tar.gz" >"$work/qpk-check.txt" 2>&1 || {
-  echo "FAIL: qpk publish --check refuses the quickpack source archive: $(cat "$work/qpk-check.txt")" >&2
-  exit 1
-}
-
-# 6b: a pinned commit that cannot be fetched stops the check, and does not look like a failed build.
-fx_pin="$work/fx-qsrv-pin"
-git clone -q "$root" "$fx_pin"
-git -C "$fx_pin" remote set-url origin https://github.com/quicksilver-ai/quicksilver.git
-python3 - "$fx_pin/packages/quicktok/quickpack.yaml" <<'PY'
-import re
-import sys
-
-path = sys.argv[1]
-text, n = re.subn(r'(?m)^    rev: "[0-9a-f]{40}"$', '    rev: "' + "0" * 39 + '1"', open(path).read())
-assert n == 1, f"expected one pinned commit in {path}, found {n}"
-open(path, "w").write(text)
-PY
-git -C "$fx_pin" -c user.name=Test -c user.email=test@example.invalid commit -q --no-gpg-sign -am "unreachable pin"
-"$fx_pin/scripts/qpk-source-archive.sh" --package=quickserve "$work/t6b-$qsrv_arc"
-expect_fail "6b-unreachable-pin" "cannot fetch 'mlx_serve_text', which its source needs" \
-  env -C "$fx_pin" "$qpk_bin" publish --check --package quickserve --source-archive "$work/t6b-$qsrv_arc"
-echo "PASS 6: qpk publish --check accepts the qsrv and quickpack source archives, and refuses one whose pinned commit cannot be fetched"
-
 echo "test-qpk-release-dry-run: ALL CHECKS PASSED"
