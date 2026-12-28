@@ -477,6 +477,7 @@ refusal_cases = retired_alias_cases + [
     ('quoted_int', 'vram_gb: "64"\nendpoints: [metal]\n', 'vram_gb', ['integer']),
     ('bad_schema', 'schema_version: 2\nendpoints: [metal]\n', 'schema_version', ['schema_version']),
     ('capabilities', 'capabilities: [metal4]\nendpoints: [metal]\n', 'capabilities', ['features']),
+    ('unknown_scalar', 'recommended_working_set_byte: 68719476736\nendpoints: [metal]\n', 'recommended_working_set_byte', ['unknown key']),
 ]
 
 for idx, (slug, text, want_key, want_msg_tokens) in enumerate(refusal_cases):
@@ -498,10 +499,10 @@ for idx, (slug, text, want_key, want_msg_tokens) in enumerate(refusal_cases):
         assert tok in m_qd.group(2), (slug, 'quickdevice msg missing token', tok, m_qd.group(2))
         assert tok in m_qpk.group(2), (slug, 'qpk msg missing token', tok, m_qpk.group(2))
 
-# Cross-tool acceptance parity: overrides: null, unknown scalar key, sole device: wrapper.
+# Cross-tool acceptance parity: overrides: null, optional scalar key, sole device: wrapper.
 for idx, (slug, text) in enumerate([
     ('overrides_null', 'schema_version: 1\ndevice_id: parity-dev\nvendor: apple\nos: macos\narch: arm64\nendpoints: [metal]\noverrides: null\n'),
-    ('unknown_scalar', 'schema_version: 1\ndevice_id: parity-dev\nvendor: apple\nos: macos\narch: arm64\nendpoints: [metal]\nslc_exclusive_bytes: 67108864\n'),
+    ('optional_scalar', 'schema_version: 1\ndevice_id: parity-dev\nvendor: apple\nos: macos\narch: arm64\nendpoints: [metal]\nslc_exclusive_bytes: 67108864\n'),
     ('device_wrapper', 'device:\n  schema_version: 1\n  device_id: parity-dev\n  vendor: apple\n  os: macos\n  arch: arm64\n  endpoints: [metal]\n'),
 ]):
     fpath = os.path.join(p620_dir, f'a{idx:02d}.yaml')
@@ -842,6 +843,15 @@ with open(os.path.join(qs_dir, 'quickdevice.yaml'), 'w') as fh:
 p = subprocess.run([qpk, 'install'], cwd=qs_dir, env=qs_env, capture_output=True, text=True, timeout=HANG_LIMIT_S)
 assert p.returncode == 0, (p.returncode, p.stdout, p.stderr)
 assert 'project overlay ./quickdevice.yaml' in p.stderr, (p.stdout, p.stderr)
+
+# #2021: a key that quickdevice does not read stops every command that applies the overlay.
+with open(os.path.join(qs_dir, 'quickdevice.yaml'), 'w') as fh:
+    fh.write('recommended_working_set_byte: 68719476736\n')
+for cmd in ([qd_bin, 'probe', '--no-metal'], [qd_bin, 'show', '--no-metal'],
+            [qd_bin, 'check', '--no-metal', '--recipe', cpu_rec], [qpk, 'install']):
+    p = subprocess.run(cmd, cwd=qs_dir, env=qs_env, capture_output=True, text=True, timeout=HANG_LIMIT_S)
+    want = "'./quickdevice.yaml' failed to load (key 'recommended_working_set_byte'): unknown key"
+    assert p.returncode != 0 and want in p.stderr, (cmd, p.returncode, p.stdout, p.stderr)
 
 print('qpk/quickdevice parity checks passed')
 PY

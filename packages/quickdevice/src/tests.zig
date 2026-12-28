@@ -2493,6 +2493,52 @@ test "c_abi last_error: qs_device_probe clears on success and qs_device_load_fil
     try std.testing.expect(trimmed_prof.provenance.name == .environment);
 }
 
+test "#2021: a refused key in any overlay file is named with its file, also by qs_device_probe" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+    try tmp.dir.createDirPath(io, ".quickdevice");
+
+    const orig_cwd = try std.process.currentPathAlloc(io, a);
+    defer a.free(orig_cwd);
+    try std.testing.expectEqual(@as(c_int, 0), std.c.chdir(root.ptr));
+    defer _ = std.c.chdir(orig_cwd.ptr);
+
+    const bad_docs = [_]struct { text: []const u8, detail: []const u8 }{
+        .{ .text = "recommended_working_set_byte: 68719476736\n", .detail = "(key 'recommended_working_set_byte'): unknown key" },
+        .{ .text = "memory_gb: 64\n", .detail = "(key 'memory_gb'): retired alias 'memory_gb' is not allowed; use vram_gb" },
+        .{ .text = "device: apple-m5\n", .detail = "(key 'device'): scalar 'device' is not allowed; use device_id" },
+    };
+    for ([_][]const u8{ ".quickdevice/device.yaml", "quickdevice.yaml", "env.yaml" }) |file| {
+        for (bad_docs) |bad| {
+            try tmp.dir.writeFile(io, .{ .sub_path = file, .data = bad.text });
+            var prompt: qd.BackendChoicePrompt = .{};
+            defer prompt.deinit(a);
+            if (qd.resolveDevice(a, io, .{ .probe_options = .{
+                .query_metal = false,
+                .home = root,
+                .overlay_path = if (std.mem.eql(u8, file, "env.yaml")) file else null,
+            } }, &prompt)) |resolved| {
+                var res = resolved;
+                res.deinit(a);
+                return error.TestUnexpectedResult;
+            } else |_| {}
+            try std.testing.expect(std.mem.indexOf(u8, prompt.message, file) != null);
+            try std.testing.expect(std.mem.endsWith(u8, prompt.message, bad.detail));
+
+            if (std.mem.eql(u8, file, "quickdevice.yaml")) {
+                try std.testing.expect(qd.c_abi.qs_device_probe(qd.c_abi.PROBE_NO_METAL) == null);
+                try std.testing.expect(std.mem.indexOf(u8, lastErrSlice(), "./quickdevice.yaml") != null);
+                try std.testing.expect(std.mem.endsWith(u8, lastErrSlice(), bad.detail));
+            }
+        }
+        try tmp.dir.deleteFile(io, file);
+    }
+}
+
 test "c_abi last_error: qs_device_load_yaml clears on success and sets error on every failure" {
     seedStaleError();
     const h = qd.c_abi.qs_device_load_yaml(M5_ULTRA_YAML.ptr, M5_ULTRA_YAML.len) orelse {

@@ -1334,7 +1334,12 @@ pub fn declareProjectOverlayRefusalMsg(allocator: Allocator) Allocator.Error![]u
 
 // ── Overlay Discovery & Unified `probeHost` Entry Point ──────────────────────
 
-fn loadOverlayWithSource(allocator: Allocator, path: []const u8, origin: prof.Origin) !?yaml.ProfileOverlay {
+fn loadOverlayWithSource(
+    allocator: Allocator,
+    path: []const u8,
+    origin: prof.Origin,
+    diag: ?*yaml.ProfileDiagnostic,
+) !?yaml.ProfileOverlay {
     const raw = (switch (origin) {
         .user => fsopen.readAlloc(allocator, fsopen.CWD, path, .{ .source = .home_config, .max_bytes = 1024 * 1024 }),
         .project => fsopen.readAlloc(allocator, fsopen.CWD, path, .{ .source = .project, .max_bytes = 1024 * 1024 }),
@@ -1344,12 +1349,12 @@ fn loadOverlayWithSource(allocator: Allocator, path: []const u8, origin: prof.Or
         else => return err,
     };
     defer allocator.free(raw);
-    const ov = try yaml.parseOverlayYaml(allocator, raw);
+    const ov = try yaml.parseOverlayYamlWithMode(allocator, raw, .overlay, diag);
     return ov;
 }
 
 pub fn loadOverlayFileIfExists(allocator: Allocator, path: []const u8) !?yaml.ProfileOverlay {
-    return loadOverlayWithSource(allocator, path, .explicit);
+    return loadOverlayWithSource(allocator, path, .explicit, null);
 }
 
 fn summarizeOverlayDelta(
@@ -1454,8 +1459,9 @@ fn applyOverlayPathIfExists(
     path: []const u8,
     source: prof.Origin,
     note_out: ?*std.ArrayListUnmanaged(u8),
+    diag: ?*yaml.ProfileDiagnostic,
 ) !void {
-    const ov_opt = try loadOverlayWithSource(allocator, path, source);
+    const ov_opt = try loadOverlayWithSource(allocator, path, source, diag);
     if (ov_opt == null and (source == .environment or source == .explicit)) return error.FileNotFound;
     if (ov_opt) |ov_val| {
         var ov = ov_val;
@@ -2108,10 +2114,34 @@ pub fn buildMacOsHostProbeWithTotal(
 pub const FailedOverlay = struct {
     source: prof.Origin = .host,
     path: []const u8 = "",
+    diag: yaml.ProfileDiagnostic = .{},
 
     pub fn deinit(self: *FailedOverlay, allocator: Allocator) void {
         prof.freeStr(allocator, self.path);
         self.* = .{};
+    }
+
+    /// Text for the user about a failed probe: the overlay file, and the refused key when there is one.
+    /// Only the name of `err` when no overlay failed.
+    pub fn describe(self: *const FailedOverlay, allocator: Allocator, err: anyerror) Allocator.Error![]u8 {
+        if (self.path.len == 0) return allocator.dupe(u8, @errorName(err));
+        const file = if (self.source == .environment)
+            try std.fmt.allocPrint(allocator, "{s}='{s}'", .{ devmatch.quickdevice_file_env_name, self.path })
+        else
+            try std.fmt.allocPrint(allocator, "device overlay '{s}'", .{self.path});
+        defer allocator.free(file);
+        if (self.diag.hasMessage()) {
+            return std.fmt.allocPrint(allocator, "{s} failed to load (key '{s}'): {s}", .{ file, self.diag.key(), self.diag.reason() });
+        }
+        return switch (err) {
+            error.FileNotFound => std.fmt.allocPrint(allocator, "{s} not found", .{file}),
+            error.ProjectOverlayNotCompleteProfile => std.fmt.allocPrint(
+                allocator,
+                "{s} cannot point to a project overlay named '{s}'",
+                .{ file, project_overlay_name },
+            ),
+            else => std.fmt.allocPrint(allocator, "{s} failed to load ({s})", .{ file, @errorName(err) }),
+        };
     }
 
     fn record(self: *FailedOverlay, allocator: Allocator, source: prof.Origin, path: []const u8) void {
@@ -2121,6 +2151,25 @@ pub const FailedOverlay = struct {
     }
 };
 
+test "error-path: FailedOverlay.describe" {
+    _ = try @import("qsgate").run(struct {
+        fn run(allocator: Allocator) !void {
+            var keyed: FailedOverlay = .{ .source = .user, .path = "/h/device.yaml" };
+            keyed.diag.set("memory_gb", "unknown key");
+            const cases = [_]struct { failed: FailedOverlay, want: []const u8 }{
+                .{ .failed = .{}, .want = "TooLarge" },
+                .{ .failed = .{ .source = .environment, .path = "/env.yaml" }, .want = "QUICKDEVICE_FILE='/env.yaml' failed to load (TooLarge)" },
+                .{ .failed = keyed, .want = "device overlay '/h/device.yaml' failed to load (key 'memory_gb'): unknown key" },
+            };
+            for (&cases) |*c| {
+                const msg = try c.failed.describe(allocator, error.TooLarge);
+                defer allocator.free(msg);
+                try std.testing.expectEqualStrings(c.want, msg);
+            }
+        }
+    }.run, .{});
+}
+
 fn applyOverlaysToProfile(
     allocator: Allocator,
     profile: *DeviceProfile,
@@ -2128,6 +2177,7 @@ fn applyOverlaysToProfile(
     note_out: ?*std.ArrayListUnmanaged(u8),
     failed_out: ?*FailedOverlay,
 ) !void {
+    const diag = if (failed_out) |fo| &fo.diag else null;
     if (options.load_overlays) {
         // Check `QUICKDEVICE_FILE` leaf name BEFORE loading any overlay (#366/#687 Nit 3) so
         // `QUICKDEVICE_FILE=quickdevice.yaml` gets the overlay refusal rather than UntrustedOverlayElevation.
@@ -2140,12 +2190,12 @@ fn applyOverlaysToProfile(
         }
         if (try userOverlayPath(allocator, options.home)) |user_path| {
             defer allocator.free(user_path);
-            applyOverlayPathIfExists(allocator, profile, user_path, .user, note_out) catch |err| {
+            applyOverlayPathIfExists(allocator, profile, user_path, .user, note_out, diag) catch |err| {
                 if (failed_out) |fo| fo.record(allocator, .user, user_path);
                 return err;
             };
         }
-        applyOverlayPathIfExists(allocator, profile, project_overlay_name, .project, note_out) catch |err| {
+        applyOverlayPathIfExists(allocator, profile, project_overlay_name, .project, note_out, diag) catch |err| {
             if (failed_out) |fo| fo.record(allocator, .project, "./" ++ project_overlay_name);
             return err;
         };
@@ -2153,7 +2203,7 @@ fn applyOverlaysToProfile(
         if (options.overlay_path) |env_path| {
             const trimmed = std.mem.trim(u8, env_path, " \t\r\n");
             if (trimmed.len > 0) {
-                applyOverlayPathIfExists(allocator, profile, trimmed, .environment, note_out) catch |err| {
+                applyOverlayPathIfExists(allocator, profile, trimmed, .environment, note_out, diag) catch |err| {
                     if (failed_out) |fo| fo.record(allocator, .environment, trimmed);
                     return err;
                 };
@@ -2162,7 +2212,7 @@ fn applyOverlaysToProfile(
     }
 
     if (options.explicit_overlay_path) |exp_path| {
-        applyOverlayPathIfExists(allocator, profile, exp_path, .explicit, note_out) catch |err| {
+        applyOverlayPathIfExists(allocator, profile, exp_path, .explicit, note_out, diag) catch |err| {
             if (failed_out) |fo| fo.record(allocator, .explicit, exp_path);
             return err;
         };

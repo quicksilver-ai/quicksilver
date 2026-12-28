@@ -101,7 +101,8 @@ const char* qs_device_last_error(void);
 
 uint32_t qs_device_abi_version(void);
 
-/* Probe the current host hardware (and optionally overlay declared quickdevice.yaml). */
+/* Probe the current host hardware (and optionally overlay declared quickdevice.yaml).
+ * Returns NULL when an overlay is refused; the last error then names the file and the key. */
 QsDeviceHandle* qs_device_probe(uint32_t flags);
 
 /* Parse a complete device profile YAML document in memory (schema_version 1, canonical keys;

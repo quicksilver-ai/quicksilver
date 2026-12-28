@@ -149,14 +149,20 @@ fn implProbe(flags: u32) AbiError!*QsDeviceHandle {
     const alloc = std.heap.c_allocator;
     const load_overlays = (flags & PROBE_NO_OVERLAY) == 0;
     const env_cfg = if (load_overlays) try loadQuickdeviceEnv() else qsenv.Config.defaults;
+    var failed: probe.FailedOverlay = .{};
+    defer failed.deinit(alloc);
     const opts: probe.ProbeOptions = .{
         .query_metal = (flags & PROBE_NO_METAL) == 0,
         .load_overlays = load_overlays,
         .home = if (load_overlays) env_cfg.get(.home) else null,
         .overlay_path = if (load_overlays) env_cfg.get(.quickdevice_file) else null,
+        .failed_overlay = &failed,
     };
     const p = probe.probeHost(alloc, opts) catch |err| {
-        Err.setFmt("qs_device_probe: {s}", .{@errorName(err)});
+        if (failed.describe(alloc, err)) |msg| {
+            defer alloc.free(msg);
+            Err.setFmt("qs_device_probe: {s}", .{msg});
+        } else |_| Err.setFmt("qs_device_probe: {s}", .{@errorName(err)});
         return switch (err) {
             error.OutOfMemory => error.OutOfMemory,
             else => error.ProbeErr,

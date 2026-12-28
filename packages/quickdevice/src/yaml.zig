@@ -71,7 +71,8 @@ pub const ProfileDiagnostic = struct {
 
     pub fn set(self: *ProfileDiagnostic, k: []const u8, r: []const u8) void {
         const kn = @min(k.len, self.key_buf.len);
-        @memcpy(self.key_buf[0..kn], k[0..kn]);
+        // The key comes from the file: an escaped line break must not reach the terminal.
+        for (self.key_buf[0..kn], k[0..kn]) |*out, c| out.* = if (std.ascii.isControl(c)) '?' else c;
         self.key_len = kn;
         const rn = @min(r.len, self.reason_buf.len);
         @memcpy(self.reason_buf[0..rn], r[0..rn]);
@@ -118,7 +119,7 @@ fn retiredAliasGuidance(k: []const u8) ?[]const u8 {
     return null;
 }
 
-const ParseMode = enum {
+pub const ParseMode = enum {
     overlay,
     complete,
 };
@@ -300,7 +301,9 @@ pub fn parseOverlayYaml(allocator: Allocator, text: []const u8) YamlError!Profil
     return parseOverlayYamlWithMode(allocator, text, .overlay, null);
 }
 
-fn parseOverlayYamlWithMode(
+/// Single reader of device files. Every key is read by one branch, or the file is refused and `diag` names the key.
+/// A new key needs a higher `CURRENT_SCHEMA_VERSION`, so that an older reader refuses the file for its version.
+pub fn parseOverlayYamlWithMode(
     allocator: Allocator,
     text: []const u8,
     mode: ParseMode,
@@ -350,16 +353,26 @@ fn parseOverlayYamlWithMode(
                     return YamlError.InvalidYaml;
                 },
                 .scalar => {
-                    if (mode == .complete) {
-                        setDiag(diag, "device", "scalar 'device' is not allowed; use device_id");
-                        return YamlError.InvalidYaml;
-                    }
-                    break :blk root_map;
+                    setDiag(diag, "device", "scalar 'device' is not allowed; use device_id");
+                    return YamlError.InvalidYaml;
                 },
             }
         }
         break :blk root_map;
     };
+
+    // Read first: a file of another version is refused for its version, not for a key that is new in it.
+    if (map.get("schema_version")) |val| {
+        const v = val.asInt(u32, "schema_version", null) catch |e| {
+            setDiag(diag, "schema_version", "schema_version must be a plain integer");
+            return mapQsyamlError(e);
+        };
+        if (v != prof.CURRENT_SCHEMA_VERSION) {
+            setUnsupportedSchemaVersionDiag(diag);
+            return YamlError.InvalidValue;
+        }
+        ov.schema_version = v;
+    }
 
     var it = map.entries.iterator();
     while (it.next()) |kv| {
@@ -367,15 +380,7 @@ fn parseOverlayYamlWithMode(
         const val = kv.value_ptr;
 
         if (std.mem.eql(u8, key, "schema_version")) {
-            const v = val.asInt(u32, key, null) catch |e| {
-                setDiag(diag, key, "schema_version must be a plain integer");
-                return mapQsyamlError(e);
-            };
-            if (v != prof.CURRENT_SCHEMA_VERSION) {
-                setUnsupportedSchemaVersionDiag(diag);
-                return YamlError.InvalidValue;
-            }
-            ov.schema_version = v;
+            continue;
         } else if (std.mem.eql(u8, key, "name")) {
             const s = val.asString(key, null) catch |e| {
                 setDiag(diag, key, "must be a string");
@@ -580,17 +585,18 @@ fn parseOverlayYamlWithMode(
         } else if (std.mem.eql(u8, key, "capabilities")) {
             setDiag(diag, key, "capabilities is not a profile key; use features");
             return YamlError.InvalidValue;
-        } else if (mode == .complete and retiredAliasGuidance(key) != null) {
-            setDiag(diag, key, retiredAliasGuidance(key).?);
+        } else if (retiredAliasGuidance(key)) |guidance| {
+            setDiag(diag, key, guidance);
             return YamlError.InvalidValue;
         } else switch (val.*) {
-            // Refuse unread map/list sections (e.g. `gpu:`, `memory:`, `host:`, `hardware:`)
-            // instead of silently dropping their fields.
             .map, .list => {
                 setDiag(diag, key, "unsupported map or list section; use flat top-level fields");
                 return YamlError.InvalidYaml;
             },
-            .scalar, .null_ => {},
+            .scalar, .null_ => {
+                setDiag(diag, key, "unknown key");
+                return YamlError.InvalidValue;
+            },
         }
     }
 
@@ -1333,6 +1339,100 @@ test "#620 (Test 1): serializeYaml -> parseCompleteProfile round-trip preserves 
             try std.testing.expectEqualStrings(o1.value, o2.value);
         }
     }
+}
+
+test "#2021: both modes read every known key and refuse every other key by name" {
+    const alloc = std.testing.allocator;
+    const modes = [_]ParseMode{ .overlay, .complete };
+
+    inline for (@typeInfo(ProfileOverlay).@"struct".field_names) |known| {
+        if (comptime std.mem.endsWith(u8, known, "_set")) continue;
+        for (modes) |mode| {
+            var known_diag: ProfileDiagnostic = .{};
+            if (parseOverlayYamlWithMode(alloc, known ++ ": 1\n", mode, &known_diag)) |parsed| {
+                var ov = parsed;
+                ov.deinit(alloc);
+            } else |_| try std.testing.expect(!std.mem.eql(u8, known_diag.reason(), "unknown key"));
+
+            for (0..known.len) |i| {
+                const typo = try std.mem.concat(alloc, u8, &.{ known[0..i], known[i + 1 ..] });
+                defer alloc.free(typo);
+                const doc_txt = try std.fmt.allocPrint(alloc, "{s}: 1\n", .{typo});
+                defer alloc.free(doc_txt);
+                var diag: ProfileDiagnostic = .{};
+                try std.testing.expectError(YamlError.InvalidValue, parseOverlayYamlWithMode(alloc, doc_txt, mode, &diag));
+                try std.testing.expectEqualStrings(typo, diag.key());
+            }
+        }
+    }
+
+    for (modes) |mode| {
+        for (RETIRED_ALIASES) |entry| {
+            const doc_txt = try std.fmt.allocPrint(alloc, "{s}: 1\n", .{entry.alias});
+            defer alloc.free(doc_txt);
+            var diag: ProfileDiagnostic = .{};
+            try std.testing.expectError(YamlError.InvalidValue, parseOverlayYamlWithMode(alloc, doc_txt, mode, &diag));
+            try std.testing.expectEqualStrings(entry.alias, diag.key());
+            try std.testing.expectEqualStrings(entry.guidance, diag.reason());
+        }
+
+        for ([_][]const u8{ "", " ~", " null", " 68719476736" }) |value| {
+            const doc_txt = try std.fmt.allocPrint(alloc, "recommended_working_set_byte:{s}\n", .{value});
+            defer alloc.free(doc_txt);
+            var diag: ProfileDiagnostic = .{};
+            try std.testing.expectError(YamlError.InvalidValue, parseOverlayYamlWithMode(alloc, doc_txt, mode, &diag));
+            try std.testing.expectEqualStrings("recommended_working_set_byte", diag.key());
+        }
+
+        var control_diag: ProfileDiagnostic = .{};
+        try std.testing.expectError(YamlError.InvalidValue, parseOverlayYamlWithMode(alloc, "\"a\\rb\": 1\n", mode, &control_diag));
+        try std.testing.expectEqualStrings("a?b", control_diag.key());
+
+        var device_diag: ProfileDiagnostic = .{};
+        try std.testing.expectError(YamlError.InvalidYaml, parseOverlayYamlWithMode(alloc, "device: apple-m5\n", mode, &device_diag));
+        try std.testing.expectEqualStrings("device", device_diag.key());
+
+        // A file from a newer quickdevice is refused for its version, not for a key that is new in it.
+        var version_diag: ProfileDiagnostic = .{};
+        try std.testing.expectError(YamlError.InvalidValue, parseOverlayYamlWithMode(alloc, "key_of_v2: 1\nschema_version: 2\n", mode, &version_diag));
+        try std.testing.expectEqualStrings("schema_version", version_diag.key());
+        try std.testing.expectEqualStrings(UNSUPPORTED_SCHEMA_VERSION_MSG, version_diag.reason());
+    }
+}
+
+test "#2021: a written profile with every field set is read back in both modes" {
+    const alloc = std.testing.allocator;
+    var p: DeviceProfile = .{ .standalone = true, .source = .declared };
+    defer p.deinit(alloc);
+    inline for (std.enums.values(prof.ScalarField)) |f| {
+        const value: prof.ScalarFieldType(f) = switch (prof.ScalarFieldType(f)) {
+            []const u8 => "x",
+            Vendor => .apple,
+            Arch => .arm64,
+            Os => .macos,
+            bool => true,
+            else => if (f == .page_size) 16384 else 7,
+        };
+        try p.setField(alloc, f, value, .declared);
+    }
+    try p.addEndpoint(alloc, "metal");
+    try p.addFeature(alloc, "bf16");
+    try p.addTag(alloc, "t1");
+    try p.setOverride(alloc, "KEY", "v");
+
+    const written = try serializeYaml(alloc, &p);
+    defer alloc.free(written);
+    inline for (std.enums.values(prof.ScalarField)) |f| {
+        try std.testing.expect(std.mem.indexOf(u8, written, "\n" ++ @tagName(f) ++ ": ") != null);
+    }
+
+    var ov = try parseOverlayYaml(alloc, written);
+    defer ov.deinit(alloc);
+    var read_back = try parseCompleteProfile(alloc, written, null);
+    defer read_back.deinit(alloc);
+    const rewritten = try serializeYaml(alloc, &read_back);
+    defer alloc.free(rewritten);
+    try std.testing.expectEqualStrings(written, rewritten);
 }
 
 test "#620 (Test 3 & Test 4): overlay remove_tags works and complete mode refuses overlays, aliases, and invalid shapes with diagnostics" {

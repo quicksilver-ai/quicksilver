@@ -184,12 +184,15 @@ remove_features:
   - metal4
 ```
 
+A device file with a key that quickdevice does not know, or with an old name such as `memory_gb`, is refused. The message names the file and the key. The names under `overrides` are free and are not checked. Quicksilver itself reads only `QUICKSILVER_ENDPOINT` there, and only in a file for `qpk --device` or `quickdevice check --file`, not in the three files above.
+
 No file can raise the memory that was detected. A file may only lower `max_buffer_bytes` and `recommended_working_set_bytes`. No file can add the features `metal4`, `nax_int8` and `nax_bf16` either: the computer itself must report them.
 
 ## Errors
 
 | Error | What to do |
 | --- | --- |
+| `unknown key` | A device file has a key that quickdevice does not know. Correct the spelling, or remove the line. |
 | `UntrustedOverlayElevation` | The project's `quickdevice.yaml` adds or changes something. Remove that line, or put it in the user file. |
 | `OverlayCapacityElevation` | A device file raises a memory limit, or its memory size differs from the detected one. Remove that line. |
 | `MissingFallback` | You passed a recipe without the recipe that it extends. Pass both to `check`. |
