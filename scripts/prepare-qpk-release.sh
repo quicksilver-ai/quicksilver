@@ -2,10 +2,15 @@
 # Copyright 2026 Quicksilver AI
 # SPDX-License-Identifier: Apache-2.0
 #
-# Single owner of Quickpack (qpk) release asset assembly & pre-publish validation.
+# Single owner of the release assembly & pre-publish validation of quickpack (tag qpk-v*) and
+# quickserve (tag qsrv-v*), and of which tag belongs to which package.
 # Called by BOTH `rehearse-publish` (workflow_dispatch dry_run) and `publish`
-# (qpk-v* tag push) in `.github/workflows/release-qpk.yml` so rehearsal and real
+# (tag push) in `.github/workflows/release-qpk.yml` so rehearsal and real
 # publishing always assemble and verify the exact same release files.
+#
+# --publish-args gets the arguments for `qpk publish`, one per line: the package, the source archive
+# and every asset. The qpk that publishes is the one in the qpk archives of the same run: they are in
+# --dist for quickpack and in --qpk-dist for quickserve.
 set -euo pipefail
 
 usage() {
@@ -15,10 +20,15 @@ usage:
     --dist <dir> \
     --native-json <file> \
     --bin-dir <dir> \
-    [--tag <qpk-vX.Y.Z>] \
+    [--package <quickpack|quickserve>] \
+    [--qpk-dist <dir>] \
+    [--publish-args <file>] \
+    [--tag <qpk-vX.Y.Z|qsrv-vX.Y.Z>] \
     [--host-target <linux-x86_64|linux-arm64|darwin-arm64>] \
     [--public-pem-file <file>] \
     [--summary <file>]
+
+  scripts/prepare-qpk-release.sh --print-package --tag <qpk-vX.Y.Z|qsrv-vX.Y.Z>
 
   scripts/prepare-qpk-release.sh --print-waivers \
     [--qpk <bin>] \
@@ -28,6 +38,7 @@ EOF
 }
 
 print_waivers=0
+print_package=0
 qpk_bin="zig-out/bin/qpk"
 waiver_archive=""
 dist=""
@@ -37,15 +48,22 @@ explicit_tag=""
 host_target="linux-x86_64"
 public_pem_file=""
 summary_file=""
+package=""
+qpk_dist=""
+publish_args_file=""
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --print-waivers) print_waivers=1; shift ;;
+    --print-package) print_package=1; shift ;;
     --qpk) qpk_bin="${2:-}"; shift 2 ;;
     --archive) waiver_archive="${2:-}"; shift 2 ;;
     --dist) dist="${2:-}"; shift 2 ;;
     --native-json) native_json="${2:-}"; shift 2 ;;
     --bin-dir) bin_dir="${2:-}"; shift 2 ;;
+    --package) package="${2:-}"; shift 2 ;;
+    --qpk-dist) qpk_dist="${2:-}"; shift 2 ;;
+    --publish-args) publish_args_file="${2:-}"; shift 2 ;;
     --tag) explicit_tag="${2:-}"; shift 2 ;;
     --host-target) host_target="${2:-}"; shift 2 ;;
     --public-pem-file) public_pem_file="${2:-}"; shift 2 ;;
@@ -202,10 +220,6 @@ PY
   exit 0
 fi
 
-[[ -n "$dist" && -n "$native_json" && -n "$bin_dir" ]] || usage
-[[ -d "$dist" ]] || { echo "prepare-qpk-release: missing dist dir: $dist" >&2; exit 1; }
-[[ -f "$native_json" ]] || { echo "prepare-qpk-release: missing native.json: $native_json" >&2; exit 1; }
-
 sha256_file() {
   if command -v sha256sum >/dev/null 2>&1; then
     sha256sum "$1" | awk '{print $1}'
@@ -222,23 +236,50 @@ sha256_stdin() {
   fi
 }
 
-manifest_ver=$(awk '/^  version: / {print $2; exit}' packages/quickpack/quickpack.yaml)
-[[ "$manifest_ver" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || {
-  echo "prepare-qpk-release: invalid quickpack.yaml version: '$manifest_ver'" >&2
-  exit 1
+version_of() {
+  local ver
+  ver=$(awk '/^  version: / {print $2; exit}' "packages/$1/quickpack.yaml")
+  [[ "$ver" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || {
+    echo "prepare-qpk-release: invalid version '$ver' in packages/$1/quickpack.yaml" >&2
+    return 1
+  }
+  echo "$ver"
 }
 
-if [[ -n "$explicit_tag" ]]; then
-  tag_ver="${explicit_tag#qpk-v}"
-  if [[ "$explicit_tag" != "qpk-v$manifest_ver" || ! "$tag_ver" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-    echo "prepare-qpk-release: tag '$explicit_tag' disagrees with packages/quickpack/quickpack.yaml version '$manifest_ver'" >&2
-    exit 1
-  fi
-  tag="$explicit_tag"
-else
-  tag="qpk-v$manifest_ver"
+# The tag says which package it releases. Without a tag (a rehearsal), --package does.
+case "$explicit_tag" in
+  "") tag_package="${package:-quickpack}" ;;
+  qpk-v*) tag_package=quickpack ;;
+  qsrv-v*) tag_package=quickserve ;;
+  *) echo "prepare-qpk-release: tag '$explicit_tag' belongs to no package that this script releases" >&2; exit 1 ;;
+esac
+package="${package:-$tag_package}"
+[[ "$package" == "$tag_package" ]] || {
+  echo "prepare-qpk-release: tag '$explicit_tag' releases $tag_package, not $package" >&2
+  exit 1
+}
+case "$package" in
+  quickpack) prefix=qpk ;;
+  quickserve) prefix=qsrv ;;
+  *) echo "prepare-qpk-release: unknown package '$package'" >&2; exit 1 ;;
+esac
+version=$(version_of "$package")
+tag="$prefix-v$version"
+if [[ -n "$explicit_tag" && "$explicit_tag" != "$tag" ]]; then
+  echo "prepare-qpk-release: tag '$explicit_tag' disagrees with packages/$package/quickpack.yaml version '$version'" >&2
+  exit 1
 fi
-version="$manifest_ver"
+if [[ "$print_package" -eq 1 ]]; then
+  [[ -n "$explicit_tag" ]] || usage
+  echo "$package"
+  exit 0
+fi
+qpk_ver=$(version_of quickpack)
+qpk_dist="${qpk_dist:-$dist}"
+
+[[ -n "$dist" && -n "$native_json" && -n "$bin_dir" ]] || usage
+[[ -d "$dist" ]] || { echo "prepare-qpk-release: missing dist dir: $dist" >&2; exit 1; }
+[[ -f "$native_json" ]] || { echo "prepare-qpk-release: missing native.json: $native_json" >&2; exit 1; }
 
 device_ver=$(awk '/^  version: / {print $2; exit}' packages/quickdevice/quickpack.yaml)
 [[ "$device_ver" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || {
@@ -265,9 +306,48 @@ grep -Fq "$pinned" docs/QUICKPACK-SUPPORT.md || {
   exit 1
 }
 
-scripts/qpk-source-archive.sh "$dist/quickpack-$version-source.tar.gz"
-git show HEAD:scripts/install-qpk.sh > "$dist/install-qpk.sh"
-chmod 0755 "$dist/install-qpk.sh"
+source_archive="$package-$version-source.tar.gz"
+archives=("$prefix-$version-darwin-arm64.tar.gz" "$prefix-$version-linux-arm64.tar.gz" "$prefix-$version-linux-x86_64.tar.gz")
+# Nothing else may be in the folder, above all no archive of another package.
+own_files=("${archives[@]}" "$source_archive" provenance.json release.pem)
+if [[ "$package" == quickpack ]]; then
+  own_files+=(install-qpk.sh)
+else
+  own_files+=("${archives[@]/%/.meta.json}")
+fi
+for path in "$dist"/*; do
+  name="${path##*/}"
+  case " ${own_files[*]} " in *" $name "*) continue ;; esac
+  echo "prepare-qpk-release: '$name' does not belong to a release of $package" >&2
+  exit 1
+done
+
+scripts/qpk-source-archive.sh --package="$package" "$dist/$source_archive"
+other_assets=(provenance.json)
+if [[ "$package" == quickpack ]]; then
+  git show HEAD:scripts/install-qpk.sh > "$dist/install-qpk.sh"
+  chmod 0755 "$dist/install-qpk.sh"
+  other_assets+=(install-qpk.sh)
+else
+  # package-qsrv.sh writes a receipt beside each archive. `qpk publish` reads it for the platform.
+  python3 - "$dist" "${archives[@]}" <<'PY'
+import hashlib
+import json
+import pathlib
+import sys
+
+dist = pathlib.Path(sys.argv[1])
+for name in sys.argv[2:]:
+    try:
+        meta = json.loads((dist / f"{name}.meta.json").read_text())
+        digest = hashlib.sha256((dist / name).read_bytes()).hexdigest()
+    except FileNotFoundError as err:
+        sys.exit(f"prepare-qpk-release: missing {err.filename}")
+    os_label = {"macos": "darwin", "linux": "linux"}.get(meta["os"])
+    if meta["name"] != name or meta["sha256"] != digest or not name.endswith(f"-{os_label}-{meta['arch']}.tar.gz"):
+        sys.exit(f"prepare-qpk-release: {name}.meta.json does not describe {name}")
+PY
+fi
 
 repo_slug="${GITHUB_REPOSITORY:-quicksilver-ai/quicksilver}"
 commit_sha=$(git rev-parse HEAD)
@@ -286,19 +366,15 @@ jq -n --slurpfile native "$native_json" \
   '{$repository,$tag,$commit,$quickdevice,$run,zig:"0.17.1",native:$native[0]}' > "$dist/provenance.json"
 jq -e '.repository and .tag and .commit and .quickdevice and .zig == "0.17.1" and .native' "$dist/provenance.json" >/dev/null
 
-expected_tarballs=(
-  "qpk-$version-darwin-arm64.tar.gz"
-  "qpk-$version-linux-arm64.tar.gz"
-  "qpk-$version-linux-x86_64.tar.gz"
-  "quickpack-$version-source.tar.gz"
-)
+expected_tarballs=("${archives[@]}" "$source_archive")
 for name in "${expected_tarballs[@]}"; do
   path="$dist/$name"
   [[ -s "$path" ]] || { echo "prepare-qpk-release: missing or empty archive: $path" >&2; exit 1; }
   tar -tzf "$path" >/dev/null || { echo "prepare-qpk-release: corrupt archive: $path" >&2; exit 1; }
 done
-[[ -s "$dist/provenance.json" ]] || { echo "prepare-qpk-release: missing provenance.json" >&2; exit 1; }
-[[ -s "$dist/install-qpk.sh" ]] || { echo "prepare-qpk-release: missing install-qpk.sh" >&2; exit 1; }
+for name in "${other_assets[@]}"; do
+  [[ -s "$dist/$name" ]] || { echo "prepare-qpk-release: missing $name" >&2; exit 1; }
+done
 
 if [[ -n "$public_pem_file" ]]; then
   [[ -s "$public_pem_file" ]] || { echo "prepare-qpk-release: missing or empty public PEM file: $public_pem_file" >&2; exit 1; }
@@ -309,16 +385,20 @@ if [[ -n "$public_pem_file" ]]; then
     echo "::error::QPK_RELEASE_PUBLIC_PEM fingerprint ($actual) disagrees with scripts/install-qpk.sh pin ($pinned)" >&2
     exit 1
   fi
+  other_assets+=(release.pem)
+elif [[ -e "$dist/release.pem" ]]; then
+  echo "prepare-qpk-release: $dist/release.pem was not made by this script" >&2
+  exit 1
 fi
 
 mkdir -p "$bin_dir"
-host_archive="$dist/qpk-$version-$host_target.tar.gz"
+host_archive="$qpk_dist/qpk-$qpk_ver-$host_target.tar.gz"
 [[ -s "$host_archive" ]] || { echo "prepare-qpk-release: missing host archive: $host_archive" >&2; exit 1; }
 tar -xzf "$host_archive" -C "$bin_dir"
 [[ -x "$bin_dir/qpk" ]] || { echo "prepare-qpk-release: extracted qpk binary missing or not executable in $bin_dir" >&2; exit 1; }
 got_ver=$("$bin_dir/qpk" --version 2>&1)
-if ! grep -Fq "qpk $version" <<<"$got_ver"; then
-  echo "prepare-qpk-release: extracted qpk --version ('$got_ver') disagrees with version '$version'" >&2
+if ! grep -Fq "qpk $qpk_ver" <<<"$got_ver"; then
+  echo "prepare-qpk-release: extracted qpk --version ('$got_ver') disagrees with version '$qpk_ver'" >&2
   exit 1
 fi
 if [[ "$got_ver" == *"[test-key]"* ]]; then
@@ -326,14 +406,18 @@ if [[ "$got_ver" == *"[test-key]"* ]]; then
   exit 1
 fi
 
-summary_assets=("${expected_tarballs[@]}" "provenance.json" "install-qpk.sh")
-if [[ -f "$dist/release.pem" ]]; then
-  summary_assets+=("release.pem")
+summary_assets=("${expected_tarballs[@]}" "${other_assets[@]}")
+
+if [[ -n "$publish_args_file" ]]; then
+  {
+    printf '%s\n' --package "$package" --source-archive "$dist/$source_archive"
+    for name in "${archives[@]}" "${other_assets[@]}"; do printf '%s\n' --asset "$dist/$name"; done
+  } > "$publish_args_file"
 fi
 
 if [[ -n "$summary_file" ]]; then
   {
-    echo "### Quickpack release assembly ($tag @ \`${commit_sha:0:12}\`)"
+    echo "### Release assembly of $package ($tag @ \`${commit_sha:0:12}\`)"
     echo ""
     echo "| Asset | Bytes | SHA-256 |"
     echo "| --- | ---: | --- |"

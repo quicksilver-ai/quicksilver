@@ -303,34 +303,61 @@ sys.exit(2)
     os.chmod(gh_path, 0o755)
 
 
+def mirror_tokenizer(repo: str, work: str) -> dict[str, str]:
+    """Fetches the one package that the source of qsrv needs from another repository, at its pinned commit.
+
+    Returns the environment that sends git to the local copy. So this is the only access to a network, and
+    `qpk publish` runs with GIT_ALLOW_PROTOCOL=file like for quickpack.
+    """
+    with open(os.path.join(repo, "packages/quicktok/quickpack.yaml"), "r", encoding="utf-8") as f:
+        text = f.read()
+    found = re.findall(r'(?m)^  mlx_serve_text:\n    source: github\n    repo: (\S+)\n(?:    .*\n)*?    rev: "([0-9a-f]{40})"$', text)
+    assert len(found) == 1, f"expected one pinned mlx_serve_text in packages/quicktok/quickpack.yaml, found {found}"
+    slug, commit = found[0]
+    url = f"https://github.com/{slug}.git"
+    mirror = os.path.join(work, "mlx-serve-text.git")
+    run_cmd(["git", "init", "-q", "--bare", mirror])
+    run_cmd(["git", "fetch", "-q", "--depth", "1", url, commit], cwd=mirror)
+    # git names a commit by the hash of its content, so this is the pinned content.
+    assert run_cmd(["git", "rev-parse", "FETCH_HEAD"], cwd=mirror).stdout.strip() == commit
+    run_cmd(["git", "update-ref", "refs/heads/main", commit], cwd=mirror)
+    run_cmd(["git", "config", "uploadpack.allowAnySHA1InWant", "true"], cwd=mirror)
+    return {
+        "GIT_CONFIG_COUNT": "1",
+        "GIT_CONFIG_KEY_0": f"url.file://{mirror}.insteadOf",
+        "GIT_CONFIG_VALUE_0": url,
+    }
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--repo", required=True, help="Checked-out repository root")
-    parser.add_argument("--dist", required=True, help="Prepared release dist directory")
+    parser.add_argument("--publish-args", required=True, help="File from prepare-qpk-release.sh --publish-args, without release.pem")
     parser.add_argument("--qpk", required=True, help="Path to freshly packaged host qpk binary")
     parser.add_argument("--target", required=True, choices=["linux-x86_64", "linux-arm64", "darwin-arm64"])
     args = parser.parse_args()
 
     repo = os.path.abspath(args.repo)
-    dist = os.path.abspath(args.dist)
     qpk = os.path.abspath(args.qpk)
     assert os.access(qpk, os.X_OK), f"missing executable qpk: {qpk}"
 
+    # The same arguments as in the real publish: package, source archive, assets.
+    with open(args.publish_args, "r", encoding="utf-8") as f:
+        publish_args = f.read().splitlines()
+    assert len(publish_args) % 2 == 0, publish_args
+    values = {"--package": [], "--source-archive": [], "--asset": []}
+    for flag, value in zip(publish_args[::2], publish_args[1::2]):
+        values[flag].append(value)
+    (package,), (src_archive,) = values["--package"], values["--source-archive"]
+    prepared = {os.path.basename(p): p for p in [src_archive, *values["--asset"]]}
+    assert "release.pem" not in prepared, "a rehearsal signs with its own key"
+    for p in prepared.values():
+        assert os.path.isfile(p) and os.path.getsize(p) > 0, f"missing prepared asset: {p}"
+
     qpk_ver = parse_yaml_version(os.path.join(repo, "packages/quickpack/quickpack.yaml"))
     qd_ver = parse_yaml_version(os.path.join(repo, "packages/quickdevice/quickpack.yaml"))
-    tag = f"qpk-v{qpk_ver}"
-
-    prepared_assets = [
-        f"qpk-{qpk_ver}-darwin-arm64.tar.gz",
-        f"qpk-{qpk_ver}-linux-arm64.tar.gz",
-        f"qpk-{qpk_ver}-linux-x86_64.tar.gz",
-        f"quickpack-{qpk_ver}-source.tar.gz",
-        "provenance.json",
-        "install-qpk.sh",
-    ]
-    for name in prepared_assets:
-        p = os.path.join(dist, name)
-        assert os.path.isfile(p) and os.path.getsize(p) > 0, f"missing prepared asset: {p}"
+    pkg_ver = parse_yaml_version(os.path.join(repo, "packages", package, "quickpack.yaml"))
+    tag = {"quickpack": f"qpk-v{pkg_ver}", "quickserve": f"qsrv-v{pkg_ver}"}[package]
 
     work = os.path.realpath(tempfile.mkdtemp(prefix="qpk-release-rehearsal."))
     srv = None
@@ -370,15 +397,19 @@ def main():
         )
         head_sha = run_cmd(["git", "rev-parse", "HEAD"], cwd=clone_dir).stdout.strip()
 
-        # 3. Run `qpk publish --check --package quickpack --source-archive ...` on the isolated clone.
+        # 3. Run `qpk publish --check --source-archive ...` on the isolated clone. git reads local files only.
         chk_env = os.environ.copy()
         chk_env["HOME"] = os.path.join(work, "home")
         chk_env["QUICKPACK_HOME"] = os.path.join(work, "qpk-home")
         os.makedirs(chk_env["HOME"], exist_ok=True)
         os.makedirs(chk_env["QUICKPACK_HOME"], exist_ok=True)
-        src_archive = os.path.join(dist, f"quickpack-{qpk_ver}-source.tar.gz")
+        if package == "quickserve":
+            chk_env.update(mirror_tokenizer(repo, work))
+        chk_env["GIT_ALLOW_PROTOCOL"] = "file"
+        r_net = run_cmd(["git", "ls-remote", "https://github.com/someone/else.git"], cwd=work, env=chk_env, check=False)
+        assert r_net.returncode != 0 and "transport 'https' not allowed" in r_net.stderr, r_net.stderr
         r_chk = run_cmd(
-            [qpk, "publish", "--check", "--package", "quickpack", "--source-archive", src_archive],
+            [qpk, "publish", "--check", "--package", package, "--source-archive", src_archive],
             cwd=clone_dir,
             env=chk_env,
             check=False,
@@ -395,7 +426,7 @@ def main():
         assert f"ok {tag}" in r_chk.stdout, r_chk.stdout
         print(f"rehearse-qpk-release: PASS --check --source-archive ({tag})")
 
-        # 4. Start loopback stand-in + mock gh and execute the exact 7-asset `qpk publish --apply`.
+        # 4. Start loopback stand-in + mock gh and execute the exact `qpk publish --apply`.
         storage = os.path.join(work, "standin-storage")
         os.makedirs(storage)
         state = RehearsalState("quicksilver-ai/quicksilver", storage, bare_remote)
@@ -410,20 +441,9 @@ def main():
         pub_env["PATH"] = mock_bin + ":" + pub_env.get("PATH", "/usr/bin:/bin")
         pub_env["QPK_GITHUB_API_URL"] = f"http://127.0.0.1:{port}"
         pub_env["GH_TOKEN"] = "ghs_rehearsal_ephemeral_token"
-        pub_env["GIT_ALLOW_PROTOCOL"] = "file"
 
         r_pub = run_cmd(
-            [
-                qpk, "publish", "--apply", "--yes", "--package", "quickpack",
-                "--source-archive", src_archive,
-                "--sign-key", sign_priv,
-                "--asset", os.path.join(dist, f"qpk-{qpk_ver}-darwin-arm64.tar.gz"),
-                "--asset", os.path.join(dist, f"qpk-{qpk_ver}-linux-arm64.tar.gz"),
-                "--asset", os.path.join(dist, f"qpk-{qpk_ver}-linux-x86_64.tar.gz"),
-                "--asset", os.path.join(dist, "provenance.json"),
-                "--asset", os.path.join(dist, "install-qpk.sh"),
-                "--asset", rel_pem,
-            ],
+            [qpk, "publish", "--apply", "--yes", *publish_args, "--sign-key", sign_priv, "--asset", rel_pem],
             cwd=clone_dir,
             env=pub_env,
             check=False,
@@ -444,25 +464,12 @@ def main():
         assert rel is not None and rel["isDraft"] is False, rel
         assert rel["targetCommitish"] == head_sha, rel
 
-        # One source archive.
-        expected_uploaded = sorted(
-            [
-                f"qpk-{qpk_ver}-darwin-arm64.tar.gz",
-                f"qpk-{qpk_ver}-linux-arm64.tar.gz",
-                f"qpk-{qpk_ver}-linux-x86_64.tar.gz",
-                f"quickpack-{qpk_ver}-source.tar.gz",
-                "provenance.json",
-                "install-qpk.sh",
-                "release.pem",
-                "release.json",
-                "SHA256SUMS",
-                "SHA256SUMS.sig",
-            ]
-        )
+        # What prepare-qpk-release.sh lists, and what qpk adds. test-qpk-release-dry-run.sh checks that list.
+        expected_uploaded = sorted([*prepared, "release.pem", "release.json", "SHA256SUMS", "SHA256SUMS.sig"])
         got_uploaded = sorted(rel["assets"].keys())
         assert got_uploaded == expected_uploaded, f"asset set mismatch:\n  got:      {got_uploaded}\n  expected: {expected_uploaded}"
 
-        # Verify OpenSSL signature + SHA256SUMS + release.json digests against uploaded files and dist inputs.
+        # Verify OpenSSL signature + SHA256SUMS + release.json digests against uploaded and prepared files.
         run_cmd([
             "openssl", "dgst", "-sha256", "-verify", rel_pem,
             "-signature", rel["assets"]["SHA256SUMS.sig"],
@@ -481,12 +488,17 @@ def main():
                 continue
             assert fname in sums_map, f"missing {fname} in SHA256SUMS"
             assert sums_map[fname] == sha256_file(rel["assets"][fname]), f"SHA256SUMS mismatch for {fname}"
-        for fname in prepared_assets:
-            assert sums_map[fname] == sha256_file(os.path.join(dist, fname)), f"uploaded {fname} differs from prepared dist"
+        for fname, path in prepared.items():
+            assert sums_map[fname] == sha256_file(path), f"uploaded {fname} differs from the prepared one"
 
         meta = json.load(open(rel["assets"]["release.json"], "r", encoding="utf-8"))
-        assert meta["schema"] == 1 and meta["tag"] == tag and meta["commit"] == head_sha, meta
-        print(f"rehearse-qpk-release: PASS loopback publish ({len(got_uploaded)} assets, SHA256SUMS + sig verified)")
+        assert meta["schema"] == 1 and meta["package"] == package and meta["tag"] == tag and meta["commit"] == head_sha, meta
+        print(f"rehearse-qpk-release: PASS loopback publish of {tag} ({len(got_uploaded)} assets, SHA256SUMS + sig verified)")
+        if package != "quickpack":
+            # What a user gets from such a release: scripts/test-qsrv-install.py.
+            hosts = sorted((a["os"], a["arch"]) for a in meta["assets"] if a["kind"] == "prebuilt")
+            assert hosts == [("linux", "arm64"), ("linux", "x86_64"), ("macos", "arm64")], meta["assets"]
+            return
 
         # 5. Install from the staged stand-in release directory with install-qpk.sh --release-dir.
         # First verify the unmodified installer refuses the ephemeral rehearsal key (both bare and
@@ -502,7 +514,7 @@ def main():
         inst_env.pop("QPK_RELEASE_KEY", None)
         inst_env.pop("QPK_RELEASE_KEY_SHA256", None)
 
-        unmod_inst = os.path.join(dist, "install-qpk.sh")
+        unmod_inst = prepared["install-qpk.sh"]
         r_unmod_bare = run_cmd(
             ["sh", unmod_inst, "--release-dir", rel_dir, "--no-modify-path"],
             env=inst_env,
