@@ -2593,7 +2593,7 @@ def main():
             edges = [t15l_edge("pkg-four", f"rev: {three_head}"), t15l_edge("pkg-four", 'version: "^0.1.0"')]
             inner = ""
             for i, edge in enumerate(edges if order == "named-first" else edges[::-1]):
-                folder = os.path.join(work, f"t15l-approve-{order}-{i}")
+                folder = os.path.join(work, f"t15l-approve-{order}-part-{i}")
                 t15l_write(folder, f"part-{i}", edge)
                 inner += f"  part-{i}:\n    source: path\n    path: {folder}\n"
             project = t15l_project(f"approve-{order}", inner)
