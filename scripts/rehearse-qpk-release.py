@@ -324,7 +324,7 @@ def main():
         f"qpk-{qpk_ver}-darwin-arm64.tar.gz",
         f"qpk-{qpk_ver}-linux-arm64.tar.gz",
         f"qpk-{qpk_ver}-linux-x86_64.tar.gz",
-        f"qpk-{qpk_ver}-source.tar.gz",
+        f"quickpack-{qpk_ver}-source.tar.gz",
         "provenance.json",
         "install-qpk.sh",
     ]
@@ -376,7 +376,7 @@ def main():
         chk_env["QUICKPACK_HOME"] = os.path.join(work, "qpk-home")
         os.makedirs(chk_env["HOME"], exist_ok=True)
         os.makedirs(chk_env["QUICKPACK_HOME"], exist_ok=True)
-        src_archive = os.path.join(dist, f"qpk-{qpk_ver}-source.tar.gz")
+        src_archive = os.path.join(dist, f"quickpack-{qpk_ver}-source.tar.gz")
         r_chk = run_cmd(
             [qpk, "publish", "--check", "--package", "quickpack", "--source-archive", src_archive],
             cwd=clone_dir,
@@ -444,13 +444,13 @@ def main():
         assert rel is not None and rel["isDraft"] is False, rel
         assert rel["targetCommitish"] == head_sha, rel
 
-        # Single source archive (qpk-<ver>-source.tar.gz only; NO duplicate quickpack-<ver>-source.tar.gz).
+        # One source archive.
         expected_uploaded = sorted(
             [
                 f"qpk-{qpk_ver}-darwin-arm64.tar.gz",
                 f"qpk-{qpk_ver}-linux-arm64.tar.gz",
                 f"qpk-{qpk_ver}-linux-x86_64.tar.gz",
-                f"qpk-{qpk_ver}-source.tar.gz",
+                f"quickpack-{qpk_ver}-source.tar.gz",
                 "provenance.json",
                 "install-qpk.sh",
                 "release.pem",

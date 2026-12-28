@@ -1526,7 +1526,7 @@ pub fn collectReleaseTagPrefixesForPackageAlloc(
                 matches_pkg = false;
                 break;
             }
-            const expected_src = try std.fmt.allocPrint(a, "{s}-{s}-source.tar.gz", .{ scope, ver_str });
+            const expected_src = try manifest.sourceArchiveNameAlloc(a, scope, ver_str);
             defer a.free(expected_src);
             if (rel.findAsset(expected_src) != null) {
                 matches_pkg = true;
@@ -3048,7 +3048,30 @@ test "error-path: validateGithubApiBase, resolveGithubApiBase, validateNextPageU
     try std.testing.expectEqual(@as(usize, 1), extra_prefixes.len);
     try std.testing.expectEqualStrings("qpk", extra_prefixes[0]);
 
-    const filtered = (try filterListingByPublicReleasesAlloc(a, sample_ls, rels, &.{"demo"}, false)).?;
+    // #2023: the published qpk-v0.6.0 names its source archive after the tag prefix and has no release.json,
+    // so nothing in it says that it is a release of quickpack.
+    {
+        const published =
+            \\[{"tag_name": "qpk-v0.6.0", "draft": false, "prerelease": false, "assets": [
+            \\  {"name": "install-qpk.sh", "browser_download_url": "http://127.0.0.1:1/a"},
+            \\  {"name": "provenance.json", "browser_download_url": "http://127.0.0.1:1/b"},
+            \\  {"name": "qpk-0.6.0-darwin-arm64.tar.gz", "browser_download_url": "http://127.0.0.1:1/c"},
+            \\  {"name": "qpk-0.6.0-linux-arm64.tar.gz", "browser_download_url": "http://127.0.0.1:1/d"},
+            \\  {"name": "qpk-0.6.0-linux-x86_64.tar.gz", "browser_download_url": "http://127.0.0.1:1/e"},
+            \\  {"name": "qpk-0.6.0-source.tar.gz", "browser_download_url": "http://127.0.0.1:1/f"},
+            \\  {"name": "release.pem", "browser_download_url": "http://127.0.0.1:1/g"},
+            \\  {"name": "SHA256SUMS", "browser_download_url": "http://127.0.0.1:1/h"},
+            \\  {"name": "SHA256SUMS.sig", "browser_download_url": "http://127.0.0.1:1/i"}
+            \\]}]
+        ;
+        const old = try parsePublicReleasesJsonAlloc(a, published);
+        defer freePublicReleases(a, old);
+        const none = try collectReleaseTagPrefixesForPackageAlloc(a, old, &.{"quickpack"});
+        defer a.free(none);
+        try std.testing.expectEqual(@as(usize, 0), none.len);
+    }
+
+    const filtered =(try filterListingByPublicReleasesAlloc(a, sample_ls, rels, &.{"demo"}, false)).?;
     defer a.free(filtered);
     try std.testing.expect(std.mem.indexOf(u8, filtered, "demo-v0.2.0") == null);
     try std.testing.expect(std.mem.indexOf(u8, filtered, "demo-v0.3.0-rc.1") == null);

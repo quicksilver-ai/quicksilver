@@ -45,10 +45,11 @@ copy() {
 
 # check <package> <copy>: the output goes to $work/<package>-<copy>.txt
 check() {
-  local package="$1" repo="$work/$2" dir="$work/$1-$2"
+  local package="$1" repo="$work/$2" dir="$work/$1-$2" archive
+  archive="$dir/$package-$(awk '/^  version: / {print $2; exit}' "$repo/packages/$package/quickpack.yaml")-source.tar.gz"
   mkdir -p "$dir"
-  "$repo/scripts/qpk-source-archive.sh" --package="$package" "$dir/$package-source.tar.gz"
-  (cd "$repo" && "$qpk" publish --check --package "$package" --source-archive "$dir/$package-source.tar.gz") >"$dir.txt" 2>&1
+  "$repo/scripts/qpk-source-archive.sh" --package="$package" "$archive"
+  (cd "$repo" && "$qpk" publish --check --package "$package" --source-archive "$archive") >"$dir.txt" 2>&1
 }
 
 tag_of() {

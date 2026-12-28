@@ -3733,6 +3733,9 @@ pub fn bindEdge(
         ver_range,
         dep.name,
     });
+    if (short_names.isFirstPartyFolder(dep, "packages/quickpack")) {
+        std.debug.print("qpk: quickpack releases before 0.7.0 cannot be used as a dependency; use version \"^0.7.0\"\n", .{});
+    }
     return FetchError.VersionResolutionFailed;
 }
 

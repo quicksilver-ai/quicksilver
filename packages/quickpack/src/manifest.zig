@@ -223,26 +223,35 @@ pub fn validatePublishReleaseNames(
         }
         return error.InvalidVersion;
     }
-    const src_name = if (supplied_source_archive) |supplied|
-        try a.dupe(u8, std.fs.path.basename(supplied))
-    else
-        try std.fmt.allocPrint(a, "{s}-{s}-source.tar.gz", .{ pkg_name, canonical_ver });
+    const src_name = try sourceArchiveNameAlloc(a, pkg_name, canonical_ver);
     defer a.free(src_name);
-    if (!isSafeReleaseAssetName(src_name) or !std.mem.endsWith(u8, src_name, ".tar.gz")) {
-        const src_label = if (supplied_source_archive != null) "source archive name" else "derived source archive name";
+    if (!isSafeReleaseAssetName(src_name)) {
         if (src_name.len > MAX_SAFE_NAME_LEN) {
             std.debug.print(
-                "qpk publish: {s} '{s}' for '{s}' is too long ({d} bytes; max {d} bytes)\n",
-                .{ src_label, src_name, pkg_name, src_name.len, MAX_SAFE_NAME_LEN },
+                "qpk publish: source archive name '{s}' for '{s}' is too long ({d} bytes; max {d} bytes)\n",
+                .{ src_name, pkg_name, src_name.len, MAX_SAFE_NAME_LEN },
             );
         } else {
             std.debug.print(
-                "qpk publish: {s} '{s}' for '{s}' is not a safe release asset name ({s})\n",
-                .{ src_label, src_name, pkg_name, PACKAGE_NAME_RULES },
+                "qpk publish: source archive name '{s}' for '{s}' is not a safe release asset name ({s})\n",
+                .{ src_name, pkg_name, PACKAGE_NAME_RULES },
             );
         }
         return error.InvalidAsset;
     }
+    if (supplied_source_archive) |supplied| {
+        const got = std.fs.path.basename(supplied);
+        if (!std.mem.eql(u8, got, src_name)) {
+            std.debug.print("qpk publish: --source-archive '{s}' must be named '{s}', because qpk finds the releases of a package by that name\n", .{ got, src_name });
+            return error.InvalidAsset;
+        }
+    }
+}
+
+/// The one name of the source archive in a release of `pkg_name`. A version range finds the tags of a
+/// package with a `tag_prefix` by this name, so a release under another name cannot be found (#2023).
+pub fn sourceArchiveNameAlloc(a: Allocator, pkg_name: []const u8, version: []const u8) Allocator.Error![]u8 {
+    return std.fmt.allocPrint(a, "{s}-{s}-source.tar.gz", .{ pkg_name, version });
 }
 
 /// Validates safe lowercase endpoint identifiers (`default`, `metal`, `rdna4`, `rdna4-gfx1201`, `cuda`, `hip`, `cpu`):
@@ -5855,7 +5864,7 @@ test "error-path: parsePinnedFilesMap, PinnedFile.clone" {
     try std.testing.expect(runs >= 2);
 }
 
-test "error-path: validatePublishReleaseNames" {
+test "error-path: validatePublishReleaseNames, sourceArchiveNameAlloc" {
     const qsgate = @import("qsgate");
     const gpa = std.testing.allocator;
     try validatePublishReleaseNames(gpa, "demo", "0.1.0", null);
@@ -5871,10 +5880,16 @@ test "error-path: validatePublishReleaseNames" {
         error.InvalidAsset,
         validatePublishReleaseNames(gpa, long_name, "0.1.0", null),
     );
+    // Only the one name that the reader looks for (#2023).
+    for ([_][]const u8{ "/tmp/tag-0.1.0-source.tar.gz", "demo-0.2.0-source.tar.gz", "demo-source.tar.gz", "demo-0.1.0-source.tgz" }) |other| {
+        try std.testing.expectError(error.InvalidAsset, validatePublishReleaseNames(gpa, "demo", "0.1.0", other));
+    }
     const runs = try qsgate.run(struct {
         fn body(a: Allocator) !void {
             try validatePublishReleaseNames(a, "demo", "0.1.0", null);
-            try validatePublishReleaseNames(a, "demo", "0.1.0", "/tmp/demo-0.1.0-source.tar.gz");
+            const name = try sourceArchiveNameAlloc(a, "demo", "0.1.0");
+            defer a.free(name);
+            try validatePublishReleaseNames(a, "demo", "0.1.0", name);
         }
     }.body, .{});
     try std.testing.expect(runs >= 2);

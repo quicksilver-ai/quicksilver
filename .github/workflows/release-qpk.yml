@@ -317,7 +317,7 @@ jobs:
           printf '%s\n' "$PRIVATE_PEM" > "$sign_key"
           chmod 0600 "$sign_key"
           "$RUNNER_TEMP/qpk-bin/qpk" publish --apply --yes --package quickpack \
-            --source-archive "$dist/qpk-$version-source.tar.gz" \
+            --source-archive "$dist/quickpack-$version-source.tar.gz" \
             --sign-key "$sign_key" \
             --asset "$dist/qpk-$version-darwin-arm64.tar.gz" \
             --asset "$dist/qpk-$version-linux-arm64.tar.gz" \

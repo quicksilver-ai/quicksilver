@@ -105,7 +105,7 @@ scripts/prepare-qpk-release.sh \
   --host-target "$host_target" \
   --summary "$summary"
 
-grep -Fq "qpk-$version-source.tar.gz" "$summary"
+grep -Fq "quickpack-$version-source.tar.gz" "$summary"
 grep -Fq "provenance.json" "$summary"
 grep -Fq "install-qpk.sh" "$summary"
 test -x "$work/extract-bin/qpk"
@@ -361,7 +361,7 @@ cp "$dist/provenance.json" "$fx_dist/provenance.json"
 cp "$dist/install-qpk.sh" "$fx_dist/install-qpk.sh"
 git -C "$fx_repo" archive --format=tar.gz HEAD -- \
   LICENSE THIRD-PARTY-MLX.txt packages/quickpack packages/quickdevice packages/quickterm scripts/install-qpk.sh scripts/qpk-paths.tsv \
-  > "$fx_dist/qpk-$version-source.tar.gz"
+  > "$fx_dist/quickpack-$version-source.tar.gz"
 
 python3 scripts/rehearse-qpk-release.py \
   --repo "$fx_repo" \
@@ -377,7 +377,7 @@ fi
 echo "PASS 4: rehearse-qpk-release.py end-to-end loopback rehearsal (including isolated zig build) passed with zero repo mutations"
 
 # 5. Comprehensive negative & security checks on `qpk publish --source-archive`, `--package`, and `security.waive`.
-src_arc="$fx_dist/qpk-$version-source.tar.gz"
+src_arc="$fx_dist/quickpack-$version-source.tar.gz"
 qpk_bin="$work/extract-bin/qpk"
 
 expect_fail() {
@@ -396,6 +396,32 @@ expect_fail() {
     exit 1
   fi
 }
+
+# 5-name: publish refuses every name but the one that a version range looks for (#2023).
+cp "$src_arc" "$work/qpk-$version-source.tar.gz"
+expect_fail "5-name" "must be named 'quickpack-$version-source.tar.gz'" \
+  env -C "$fx_repo" "$qpk_bin" publish --check --package quickpack --source-archive "$work/qpk-$version-source.tar.gz"
+
+# The archives below are named after their case. This stand-in for qpk gives each its real name first, so
+# that the case is refused for its own reason. The archive is always the last argument.
+cat > "$work/named-qpk" <<SH
+#!/usr/bin/env bash
+set -euo pipefail
+args=("\$@")
+last=\$((\${#args[@]} - 1))
+for ((i = 0; i < last; i++)); do
+  [[ "\${args[\$i]}" == --package ]] || continue
+  package="\${args[\$((i + 1))]}"
+  package_version="$version"
+  [[ "\$package" == quickpack ]] || package_version=0.1.0
+  dir=\$(mktemp -d "$work/named.XXXXXX")
+  cp "\${args[\$last]}" "\$dir/\$package-\$package_version-source.tar.gz"
+  args[\$last]="\$dir/\$package-\$package_version-source.tar.gz"
+done
+exec "$work/extract-bin/qpk" "\${args[@]}"
+SH
+chmod +x "$work/named-qpk"
+qpk_bin="$work/named-qpk"
 
 # 5a: --source-archive without --package -> refused.
 expect_fail "5a-no-package" "--source-archive requires --package" \

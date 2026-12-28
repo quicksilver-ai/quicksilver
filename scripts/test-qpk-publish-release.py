@@ -3377,7 +3377,8 @@ def main():
         os.makedirs(os.path.join(empty_stage, "packages/pkg-layout-cl/extra-empty-dir"), exist_ok=True)
         shutil.copyfile(os.path.join(repo_dir, "LICENSE"), os.path.join(empty_stage, "LICENSE"))
         shutil.copyfile(os.path.join(pdir_cl, "quickpack.yaml"), os.path.join(empty_stage, "packages/pkg-layout-cl/quickpack.yaml"))
-        empty_tar = os.path.join(work, "pkg-layout-cl-empty-source.tar.gz")
+        empty_tar = os.path.join(empty_stage + "-out", "pkg-layout-cl-0.1.0-source.tar.gz")
+        os.makedirs(empty_stage + "-out")
         run_cmd(["tar", "-C", empty_stage, "-czf", empty_tar, "."])
         r_empty_chk = run_cmd(
             [qpk, "publish", "--check", "--package", "pkg-layout-cl", "--source-archive", empty_tar],

@@ -2798,17 +2798,9 @@ pub fn publishPackageRelease(
     // Step 2: Emit the single `.source` `.tar.gz` archive: the caller-supplied `--source-archive`
     // or the archive from `buildAndVerifyAutoSourceArchive`, both verified before this call.
     {
-        const src_archive_name = if (opts.source_archive_path) |supplied| blk_s: {
-            const base = std.fs.path.basename(supplied);
-            if (!manifest.isSafeReleaseAssetName(base) or !std.mem.endsWith(u8, base, ".tar.gz")) return error.InvalidAsset;
-            break :blk_s try a.dupe(u8, base);
-        } else blk_auto: {
-            const auto_name = try std.fmt.allocPrint(a, "{s}-{s}-source.tar.gz", .{ plan.name, plan.version });
-            errdefer a.free(auto_name);
-            if (!manifest.isSafeReleaseAssetName(auto_name)) return error.InvalidAsset;
-            break :blk_auto auto_name;
-        };
+        const src_archive_name = try manifest.sourceArchiveNameAlloc(a, plan.name, plan.version);
         errdefer a.free(src_archive_name);
+        if (!manifest.isSafeReleaseAssetName(src_archive_name)) return error.InvalidAsset;
         const src_archive_path = try std.fmt.allocPrint(a, "{s}/{s}", .{ dist_dir_path, src_archive_name });
         errdefer a.free(src_archive_path);
 
