@@ -1140,7 +1140,11 @@ class CiPathRouterTests(unittest.TestCase):
         wf = REPO_ROOT / ".github" / "workflows"
         texts = {p.name: p.read_text(encoding="utf-8") for p in sorted(wf.glob("*.yml"))}
         mac = {name for name, text in texts.items() if re.search(r"macos_arm64|xcode-|macos-\d|macos-latest|self-hosted", re.sub(r"(?m)^\s*#.*$", "", text))}
-        self.assertEqual(mac - {"darkbloom-route.yml"}, {"air-equiv.yml", "ci.yml", "quicktok.yml", "release-qpk.yml"}, "a new workflow uses a Mac")
+        self.assertEqual(
+            mac - {"darkbloom-route.yml"},
+            {"air-equiv.yml", "ci.yml", "quicktok.yml", "release-mlx-wheel.yml", "release-qpk.yml"},
+            "a new workflow uses a Mac",
+        )
 
         def job(name: str, job_id: str) -> str:
             m = re.search(rf"(?ms)^  {re.escape(job_id)}:\n(.*?)(?=^  [a-zA-Z0-9_-]+:\n|\Z)", texts[name])
@@ -1160,6 +1164,8 @@ class CiPathRouterTests(unittest.TestCase):
         self.assertIn("    if: ${{ " + release + " }}\n", job("release-qpk.yml", "route-mac"))
         self.assertIn("fromJSON((" + release + ")\n", job("release-qpk.yml", "stage"))
         self.assertIn("(" + release + ") }}\n", job("release-qpk.yml", "qualify"))
+        self.assertIn("    if: ${{ " + release + " }}\n", job("release-mlx-wheel.yml", "route-mac"))
+        self.assertNotIn("branches:", texts["release-mlx-wheel.yml"])
 
     def test_24_release_workflows_and_dist_scripts_never_enable_aot_cache(self):
         # Release builds must never enable the qs-aot metallib disk cache (#1427 Step 3).
@@ -1167,6 +1173,9 @@ class CiPathRouterTests(unittest.TestCase):
         rel_text = rel_wf.read_text(encoding="utf-8")
         self.assertIn('QS_AOT_CACHE_DIR: "off"', rel_text)
         self.assertNotIn("qs-aot-metallib-cache", rel_text)
+        mlx_rel_text = (REPO_ROOT / ".github" / "workflows" / "release-mlx-wheel.yml").read_text(encoding="utf-8")
+        self.assertIn('QS_AOT_CACHE_DIR: "off"', mlx_rel_text)
+        self.assertNotIn("qs-aot-metallib-cache", mlx_rel_text)
         for line in rel_text.splitlines():
             if "QS_AOT_CACHE_DIR" in line:
                 self.assertIn("off", line, f"release-qpk.yml must keep QS_AOT_CACHE_DIR off: {line!r}")

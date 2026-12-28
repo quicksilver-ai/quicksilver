@@ -13,6 +13,10 @@
 # --dist for quickpack and in --qpk-dist for quickserve.
 set -euo pipefail
 
+script_dir="$(cd "$(dirname "$0")" && pwd)"
+# shellcheck source=scripts/release-lib.sh
+source "$script_dir/release-lib.sh"
+
 usage() {
   cat >&2 <<'EOF'
 usage:
@@ -221,19 +225,11 @@ PY
 fi
 
 sha256_file() {
-  if command -v sha256sum >/dev/null 2>&1; then
-    sha256sum "$1" | awk '{print $1}'
-  else
-    shasum -a 256 "$1" | awk '{print $1}'
-  fi
+  qs_release_sha256_file "$1"
 }
 
 sha256_stdin() {
-  if command -v sha256sum >/dev/null 2>&1; then
-    sha256sum | awk '{print $1}'
-  else
-    shasum -a 256 | awk '{print $1}'
-  fi
+  qs_release_sha256_stdin
 }
 
 version_of() {
@@ -297,24 +293,7 @@ device_ver=$(awk '/^  version: / {print $2; exit}' packages/quickdevice/quickpac
   exit 1
 }
 
-key_file_pin=$(tr -d '[:space:]' < packages/quickpack/release-key.sha256)
-[[ "$key_file_pin" =~ ^[0-9a-f]{64}$ ]] || {
-  echo "prepare-qpk-release: invalid fingerprint in packages/quickpack/release-key.sha256: '$key_file_pin'" >&2
-  exit 1
-}
-pinned=$(awk -F"'" '/^pinned_key_sha256 = / {print $2; exit}' scripts/install-qpk.sh)
-[[ "$pinned" =~ ^[0-9a-f]{64}$ ]] || {
-  echo "prepare-qpk-release: invalid pinned_key_sha256 in scripts/install-qpk.sh: '$pinned'" >&2
-  exit 1
-}
-if [[ "$pinned" != "$key_file_pin" ]]; then
-  echo "prepare-qpk-release: scripts/install-qpk.sh ($pinned) disagrees with packages/quickpack/release-key.sha256 ($key_file_pin)" >&2
-  exit 1
-fi
-grep -Fq "$pinned" docs/QUICKPACK-SUPPORT.md || {
-  echo "prepare-qpk-release: docs/QUICKPACK-SUPPORT.md does not match pinned_key_sha256 ($pinned)" >&2
-  exit 1
-}
+pinned=$(qs_release_verify_pinned_key_consistency prepare-qpk-release ".")
 
 source_archive="$package-$version-source.tar.gz"
 archives=("$prefix-$version-darwin-arm64.tar.gz" "$prefix-$version-linux-arm64.tar.gz" "$prefix-$version-linux-x86_64.tar.gz")
@@ -393,14 +372,7 @@ for name in "${other_assets[@]}"; do
 done
 
 if [[ -n "$public_pem_file" ]]; then
-  [[ -s "$public_pem_file" ]] || { echo "prepare-qpk-release: missing or empty public PEM file: $public_pem_file" >&2; exit 1; }
-  openssl pkey -pubin -in "$public_pem_file" -outform PEM -out "$dist/release.pem"
-  [[ -s "$dist/release.pem" ]] || { echo "prepare-qpk-release: failed to emit release.pem" >&2; exit 1; }
-  actual=$(openssl pkey -pubin -in "$dist/release.pem" -outform DER | sha256_stdin)
-  if [[ "$actual" != "$pinned" ]]; then
-    echo "::error::QPK_RELEASE_PUBLIC_PEM fingerprint ($actual) disagrees with scripts/install-qpk.sh pin ($pinned)" >&2
-    exit 1
-  fi
+  qs_release_emit_verified_public_pem prepare-qpk-release "$public_pem_file" "$dist/release.pem" "$pinned"
   other_assets+=(release.pem)
 elif [[ -e "$dist/release.pem" ]]; then
   echo "prepare-qpk-release: $dist/release.pem was not made by this script" >&2
@@ -432,18 +404,11 @@ if [[ -n "$publish_args_file" ]]; then
 fi
 
 if [[ -n "$summary_file" ]]; then
-  {
-    echo "### Release assembly of $package ($tag @ \`${commit_sha:0:12}\`)"
-    echo ""
-    echo "| Asset | Bytes | SHA-256 |"
-    echo "| --- | ---: | --- |"
-    for name in "${summary_assets[@]}"; do
-      path="$dist/$name"
-      bytes=$(wc -c < "$path" | tr -d ' ')
-      digest=$(sha256_file "$path")
-      echo "| \`$name\` | $bytes | \`$digest\` |"
-    done
-  } >> "$summary_file"
+  qs_release_write_summary_table \
+    "Release assembly of $package ($tag @ \`${commit_sha:0:12}\`)" \
+    "$dist" \
+    "$summary_file" \
+    "${summary_assets[@]}"
 fi
 
 echo "prepare-qpk-release: verified $tag (${#summary_assets[@]} assets, commit ${commit_sha:0:12})"

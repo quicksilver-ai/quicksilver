@@ -148,6 +148,12 @@ pub fn build(b: *std.Build) void {
         .root_module = qpk_patch_probe_mod,
     });
 
+    const qpk_release_sums_mod = createQpkModule(b, b.path("src/release_sums_cli.zig"), target, optimize, quickdevice_mod, backend_catalog_mod, qsyaml_mod, fsopen_mod, qsenv_mod, qsgate_mod, quickterm_mod, build_opts_mod, false);
+    const qpk_release_sums_exe = b.addExecutable(.{
+        .name = "qpk-release-sums",
+        .root_module = qpk_release_sums_mod,
+    });
+
     const qpk_short_names_scan_mod = createQpkModule(b, b.path("src/short_names_scan.zig"), target, optimize, quickdevice_mod, backend_catalog_mod, qsyaml_mod, fsopen_mod, qsenv_mod, qsgate_mod, quickterm_mod, build_opts_mod, false);
     const qpk_short_names_scan_exe = b.addExecutable(.{
         .name = "qpk-short-names-scan",
@@ -227,7 +233,7 @@ pub fn build(b: *std.Build) void {
     qpk_e4_api_mod.addAnonymousImport("qpk_paths_tsv", .{
         .root_source_file = b.path("../../scripts/qpk-paths.tsv"),
     });
-    inline for (.{ qpk_mod, qpk_patch_probe_mod, qpk_fault_mod, qpk_lookup_mod, qpk_test_mod, qpk_e4_api_mod }) |m| {
+    inline for (.{ qpk_mod, qpk_patch_probe_mod, qpk_release_sums_mod, qpk_fault_mod, qpk_lookup_mod, qpk_test_mod, qpk_e4_api_mod }) |m| {
         m.addImport("qpk_trust_opts", trust_opts_mod);
         m.addAnonymousImport("official_release_key_sha256", .{
             .root_source_file = b.path("release-key.sha256"),
@@ -258,6 +264,7 @@ pub fn build(b: *std.Build) void {
     // Named lazy paths for root forwarding without duplicating the module graph.
     b.addNamedLazyPath("qpk-cli", qpk_exe.getEmittedBin());
     b.addNamedLazyPath("qpk-patch-probe", qpk_patch_probe_exe.getEmittedBin());
+    b.addNamedLazyPath("qpk-release-sums", qpk_release_sums_exe.getEmittedBin());
     b.addNamedLazyPath("qpk-short-names-scan", qpk_short_names_scan_exe.getEmittedBin());
     b.addNamedLazyPath("quickdevice-cli", qd_dep.namedLazyPath("quickdevice-cli"));
 
@@ -277,6 +284,9 @@ pub fn build(b: *std.Build) void {
 
     const patch_probe_step = b.step("qpk-patch-probe", "Build the non-shipped patcher differential-test probe");
     patch_probe_step.dependOn(&b.addInstallArtifact(qpk_patch_probe_exe, .{}).step);
+
+    const release_sums_step = b.step("qpk-release-sums", "Build the non-shipped single-owner SHA256SUMS/sig helper");
+    release_sums_step.dependOn(&b.addInstallArtifact(qpk_release_sums_exe, .{}).step);
 
     const fault_cli_step = b.step("fault-cli", "Build the non-shipped fault-injection CLI for recovery tests");
     fault_cli_step.dependOn(&b.addInstallArtifact(qpk_fault_exe, .{}).step);

@@ -157,3 +157,18 @@ The CI rehearsal uploads one receipt per platform. The installer test, `scripts/
 To test crash and full-disk handling, run `scripts/ci/run-test scripts/check-qpk-recovery.sh`. [QUICKPACK-VERIFICATION.md](QUICKPACK-VERIFICATION.md#ci) says what it builds and runs.
 
 The rehearsal and these acceptance tests do not certify arbitrary upstream builds. They do not cover native AMD or NVIDIA hardware. They do not test isolation between incompatible native libraries in one process.
+
+## Signed MLX Python wheels (`mlx-v*-qs.*`)
+
+Prebuilt Apple Silicon wheels for Quicksilver's drop-in `mlx` Python package (`mlx-0.33.0+quicksilver.<N>-cp3{11,12,13}-cp3{11,12,13}-macosx_27_0_arm64.whl`) are built and published by `.github/workflows/release-mlx-wheel.yml` on annotated `mlx-v<ver>-qs.<N>` tags. Each wheel bundles Zig-stripped `libquicksilver.dylib` (`aarch64-macos.27.2`), enforces macOS 27.2+ in both Mach-O `minos` and `mlx/__init__.py` before native libraries load, and requires a passing whole-suite `omlx-suite-receipt.json` on the exact release commit and wheel SHA-256 before publish.
+
+The `qpk-release` GitHub environment deployment branch/tag policy must allow `mlx-v*-qs.*` alongside `qpk-v*` and `qsrv-v*`.
+
+Verify a downloaded wheel release against the pinned publisher key in `packages/quickpack/release-key.sha256` (the same key used for `qpk` and `qsrv`):
+
+```sh
+openssl pkey -pubin -in release.pem -outform DER | shasum -a 256
+# Must match packages/quickpack/release-key.sha256
+openssl dgst -sha256 -verify release.pem -signature SHA256SUMS.sig SHA256SUMS
+shasum -a 256 -c SHA256SUMS
+```

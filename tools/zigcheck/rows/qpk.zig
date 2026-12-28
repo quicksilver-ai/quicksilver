@@ -389,6 +389,20 @@ pub const rows = [_]Row{
                 .remover = "none: standalone non-shipped test probe binary",
             },
             .{
+                .site = .{ .path = "packages/quickpack/src/release_sums_cli.zig", .decl = "main" },
+                .name = "minimal",
+                .count = 1,
+                .reason = "non-shipped single-owner SHA256SUMS/sig helper entry point reads its CLI flags",
+                .remover = "none: standalone non-shipped release helper binary",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/release_sums_cli.zig", .decl = "main" },
+                .name = "toSlice",
+                .count = 1,
+                .reason = "non-shipped single-owner SHA256SUMS/sig helper entry point reads its CLI flags",
+                .remover = "none: standalone non-shipped release helper binary",
+            },
+            .{
                 .site = .{ .path = "packages/quickpack/src/git_meta_tests.zig", .decl = "buildTestArchive" },
                 .name = "argv",
                 .count = 1,

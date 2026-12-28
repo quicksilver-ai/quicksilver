@@ -1,0 +1,290 @@
+name: Release MLX Wheels
+# Builds and publishes signed prebuilt macOS arm64 wheels for `mlx-0.33.0+quicksilver.<N>`
+# (cp311, cp312, cp313, wheel tag `macosx_27_0_arm64`, Mach-O minos & runtime guard 27.2)
+# on annotated `mlx-v*-qs.*` tags.
+# Shares key-pin verification & `release.pem` via `scripts/release-lib.sh` and `SHA256SUMS` /
+# `SHA256SUMS.sig` via the single Zig owner `qpk-release-sums` (`packages/quickpack/src/release_sums.zig`).
+"on":
+  push:
+    tags: ['mlx-v*-qs.*']
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Rehearse wheel build, oMLX suite verification, and unsigned release assembly without publishing"
+        type: boolean
+        default: true
+      tag:
+        description: "Dry-run tag name to validate (e.g. mlx-v0.33.0-qs.1)"
+        type: string
+        default: "mlx-v0.33.0-qs.1"
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash -eo pipefail {0}
+
+jobs:
+  route-mac:
+    if: ${{ github.event_name == 'workflow_dispatch' || github.ref_type == 'tag' }}
+    uses: ./.github/workflows/darkbloom-route.yml
+    permissions: {}
+    with:
+      lanes: |
+        darwin-arm64 macos_arm64 xcode-27
+
+  build-wheels:
+    needs: [route-mac]
+    if: ${{ !cancelled() && needs.route-mac.result == 'success' }}
+    timeout-minutes: 120
+    runs-on: ${{ fromJSON(needs.route-mac.outputs.routes || '{}')['darwin-arm64'] || 'xcode-27' }}
+    env:
+      QS_AOT_CACHE_DIR: "off"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+
+      - name: Resolve build number from tag
+        id: tag-info
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          DRY_RUN_TAG: ${{ inputs.tag }}
+        run: |
+          release_tag="$REF_NAME"
+          if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
+            release_tag="$DRY_RUN_TAG"
+          fi
+          if [[ ! "$release_tag" =~ ^mlx-v([0-9]+\.[0-9]+\.[0-9]+)-qs\.([1-9][0-9]*)$ ]]; then
+            echo "::error::invalid release tag '$release_tag' (expected mlx-vX.Y.Z-qs.N)"
+            exit 1
+          fi
+          echo "release_tag=$release_tag" >> "$GITHUB_OUTPUT"
+          echo "mlx_ver=${BASH_REMATCH[1]}" >> "$GITHUB_OUTPUT"
+          echo "qs_build=${BASH_REMATCH[2]}" >> "$GITHUB_OUTPUT"
+
+      - name: Resolve pinned Zig cache key (darwin-arm64)
+        id: zig-pin
+        run: |
+          zig_sha=$(bash scripts/ci/fetch-pinned.sh --sha256 zig)
+          zig_cache_dir=$(bash scripts/ci/fetch-pinned.sh --cache-dir zig)
+          echo "zig_sha=${zig_sha}" >> "$GITHUB_OUTPUT"
+          echo "zig_cache_dir=${zig_cache_dir}" >> "$GITHUB_OUTPUT"
+
+      - name: Cache pinned Zig download (darwin-arm64)
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ steps.zig-pin.outputs.zig_cache_dir }}
+          key: qs-darwin-arm64-zig-${{ steps.zig-pin.outputs.zig_sha }}
+
+      - name: Verify Darwin-arm64 host, Metal toolchain, and pinned Zig 0.17.1
+        timeout-minutes: 10
+        env:
+          CONFIGURED_PIN: ${{ vars.QPK_ZIG_MAC_ARM64_SHA256 }}
+        run: |
+          test "$(uname -s)-$(uname -m)" = "Darwin-arm64"
+          SHA256=$(bash "$GITHUB_WORKSPACE/scripts/ci/fetch-pinned.sh" --sha256 zig)
+          if [[ -n "$CONFIGURED_PIN" && "$CONFIGURED_PIN" != "$SHA256" ]]; then
+            echo "::error::Repository Zig pin disagrees with reviewed distribution checksum"
+            exit 1
+          fi
+          cd "$(mktemp -d "$RUNNER_TEMP/mlx-wheel-zig.XXXXXX")"
+          bash "$GITHUB_WORKSPACE/scripts/ci/fetch-pinned.sh" zig zig.tar.xz
+          tar -xf zig.tar.xz
+          echo "$PWD/zig-aarch64-macos-0.17.1" >> "$GITHUB_PATH"
+          bash "$GITHUB_WORKSPACE/scripts/ci/fetch-pinned.sh" --verify metal-toolchain
+
+      - name: Pre-fetch pinned wheel build dependencies (mlx-metal, cpython 3.11-3.13, nanobind)
+        timeout-minutes: 15
+        run: |
+          cache_root="${RUNNER_TOOL_CACHE:-$RUNNER_TEMP/tool-cache}"
+          mkdir -p "$cache_root"
+          echo "RUNNER_TOOL_CACHE=$cache_root" >> "$GITHUB_ENV"
+          export RUNNER_TOOL_CACHE="$cache_root"
+          prefetch_dir="$(mktemp -d "$RUNNER_TEMP/mlx-wheel-prefetch.XXXXXX")"
+          trap 'rm -rf "$prefetch_dir"' EXIT
+          bash "$GITHUB_WORKSPACE/scripts/ci/fetch-pinned.sh" mlx-metal "$prefetch_dir/mlx-metal.whl"
+          bash "$GITHUB_WORKSPACE/scripts/ci/fetch-pinned.sh" cpython-3.11 "$prefetch_dir/cpython-3.11.tar.gz"
+          bash "$GITHUB_WORKSPACE/scripts/ci/fetch-pinned.sh" cpython-3.12 "$prefetch_dir/cpython-3.12.tar.gz"
+          bash "$GITHUB_WORKSPACE/scripts/ci/fetch-pinned.sh" cpython-3.13 "$prefetch_dir/cpython-3.13.tar.gz"
+          bash "$GITHUB_WORKSPACE/scripts/ci/fetch-pinned.sh" nanobind-3.1.0 "$prefetch_dir/nanobind-3.1.0.whl"
+
+      - name: Build and self-check mlx-0.33.0+quicksilver wheels (cp311, cp312, cp313)
+        timeout-minutes: 60
+        env:
+          WHEEL_BUILD_NUM: ${{ steps.tag-info.outputs.qs_build }}
+        run: |
+          test "$(zig version)" = 0.17.1
+          scripts/package-mlx-wheel.sh \
+            --out-dir "$PWD/zig-out/packages/mlx-wheels" \
+            --pythons 3.11,3.12,3.13 \
+            --qs-build "$WHEEL_BUILD_NUM"
+
+      - name: Verify whole oMLX compatibility suite on exact built cp312 wheel
+        timeout-minutes: 45
+        env:
+          MLX_VER: ${{ steps.tag-info.outputs.mlx_ver }}
+          WHEEL_BUILD_NUM: ${{ steps.tag-info.outputs.qs_build }}
+        run: |
+          whl="$PWD/zig-out/packages/mlx-wheels/mlx-${MLX_VER}+quicksilver.${WHEEL_BUILD_NUM}-cp312-cp312-macosx_27_0_arm64.whl"
+          scripts/verify-mlx-wheel-omlx-suite.sh \
+            --wheel "$whl" \
+            --commit "$GITHUB_SHA" \
+            --out-receipt "$PWD/zig-out/packages/mlx-wheels/omlx-suite-receipt.json" \
+            --out-log "$PWD/zig-out/packages/mlx-wheels/omlx-main.log"
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: mlx-wheels-darwin-arm64
+          path: |
+            zig-out/packages/mlx-wheels/*.whl
+            zig-out/packages/mlx-wheels/*.whl.meta.json
+            zig-out/packages/mlx-wheels/omlx-suite-receipt.json
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: mlx-omlx-suite-log-darwin-arm64
+          path: zig-out/packages/mlx-wheels/omlx-main.log
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: mlx-unstripped-dylib-darwin-arm64
+          path: zig-out/packages/mlx-wheels/libquicksilver-unstripped.dylib
+          if-no-files-found: error
+
+  rehearse-publish:
+    needs: [build-wheels]
+    if: ${{ !cancelled() && needs.build-wheels.result == 'success' && github.event_name == 'workflow_dispatch' && inputs.dry_run }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Resolve pinned Zig cache key (linux-x86_64)
+        id: zig-pin
+        run: |
+          zig_sha=$(bash scripts/ci/fetch-pinned.sh --sha256 zig)
+          zig_cache_dir=$(bash scripts/ci/fetch-pinned.sh --cache-dir zig)
+          echo "zig_sha=${zig_sha}" >> "$GITHUB_OUTPUT"
+          echo "zig_cache_dir=${zig_cache_dir}" >> "$GITHUB_OUTPUT"
+      - name: Cache pinned Zig download (linux-x86_64)
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ steps.zig-pin.outputs.zig_cache_dir }}
+          key: qs-linux-x86_64-zig-${{ steps.zig-pin.outputs.zig_sha }}
+      - name: Install pinned Zig 0.17.1 and build single-owner qpk-release-sums
+        timeout-minutes: 10
+        env:
+          CONFIGURED_PIN: ${{ vars.QPK_ZIG_LINUX_X64_SHA256 }}
+        run: |
+          SHA256=$(bash "$GITHUB_WORKSPACE/scripts/ci/fetch-pinned.sh" --sha256 zig)
+          if [[ -n "$CONFIGURED_PIN" && "$CONFIGURED_PIN" != "$SHA256" ]]; then
+            echo "::error::Repository Zig pin disagrees with reviewed distribution checksum"
+            exit 1
+          fi
+          cd "$(mktemp -d "$RUNNER_TEMP/mlx-wheel-zig.XXXXXX")"
+          bash "$GITHUB_WORKSPACE/scripts/ci/fetch-pinned.sh" zig zig.tar.xz
+          tar -xf zig.tar.xz
+          echo "$PWD/zig-x86_64-linux-0.17.1" >> "$GITHUB_PATH"
+      - name: Build single-owner qpk-release-sums helper
+        timeout-minutes: 10
+        run: zig build qpk-release-sums -Doptimize=ReleaseFast -Dprecompile-metal=false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: mlx-wheels-darwin-arm64
+          path: ${{ runner.temp }}/mlx-wheels-dist
+      - name: Rehearse wheel release assembly and PEP 427 verification (read-only, no secrets)
+        env:
+          DRY_RUN_TAG: ${{ inputs.tag }}
+        run: |
+          scripts/prepare-mlx-wheel-release.sh \
+            --dist "$RUNNER_TEMP/mlx-wheels-dist" \
+            --tag "$DRY_RUN_TAG" \
+            --omlx-receipt "$RUNNER_TEMP/mlx-wheels-dist/omlx-suite-receipt.json" \
+            --sums-tool "$GITHUB_WORKSPACE/zig-out/bin/qpk-release-sums" \
+            --summary "$GITHUB_STEP_SUMMARY"
+
+  publish:
+    if: github.event_name == 'push' && github.ref_type == 'tag' && startsWith(github.ref, 'refs/tags/mlx-v') && github.repository == 'quicksilver-ai/quicksilver'
+    needs: [build-wheels]
+    runs-on: ubuntu-24.04
+    # Restrict this environment to protected qpk-v*, qsrv-v*, and mlx-v*-qs.* tags and require reviewer approval.
+    environment: qpk-release
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Resolve pinned Zig cache key (linux-x86_64)
+        id: zig-pin
+        run: |
+          zig_sha=$(bash scripts/ci/fetch-pinned.sh --sha256 zig)
+          zig_cache_dir=$(bash scripts/ci/fetch-pinned.sh --cache-dir zig)
+          echo "zig_sha=${zig_sha}" >> "$GITHUB_OUTPUT"
+          echo "zig_cache_dir=${zig_cache_dir}" >> "$GITHUB_OUTPUT"
+      - name: Cache pinned Zig download (linux-x86_64)
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ steps.zig-pin.outputs.zig_cache_dir }}
+          key: qs-linux-x86_64-zig-${{ steps.zig-pin.outputs.zig_sha }}
+      - name: Install pinned Zig 0.17.1
+        timeout-minutes: 10
+        env:
+          CONFIGURED_PIN: ${{ vars.QPK_ZIG_LINUX_X64_SHA256 }}
+        run: |
+          SHA256=$(bash "$GITHUB_WORKSPACE/scripts/ci/fetch-pinned.sh" --sha256 zig)
+          if [[ -n "$CONFIGURED_PIN" && "$CONFIGURED_PIN" != "$SHA256" ]]; then
+            echo "::error::Repository Zig pin disagrees with reviewed distribution checksum"
+            exit 1
+          fi
+          cd "$(mktemp -d "$RUNNER_TEMP/mlx-wheel-zig.XXXXXX")"
+          bash "$GITHUB_WORKSPACE/scripts/ci/fetch-pinned.sh" zig zig.tar.xz
+          tar -xf zig.tar.xz
+          echo "$PWD/zig-x86_64-linux-0.17.1" >> "$GITHUB_PATH"
+      - name: Build single-owner qpk-release-sums helper
+        timeout-minutes: 10
+        run: zig build qpk-release-sums -Doptimize=ReleaseFast -Dprecompile-metal=false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: mlx-wheels-darwin-arm64
+          path: ${{ runner.temp }}/mlx-wheels-dist
+      - name: Verify checked-out release tag is annotated
+        run: |
+          tag_type="$(git cat-file -t "refs/tags/$GITHUB_REF_NAME")"
+          test "$tag_type" = "tag"
+      - name: Verify wheels, oMLX receipt, and sign + publish mlx wheels to GitHub Releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PRIVATE_PEM: ${{ secrets.QPK_SIGNING_KEY_PEM }}
+          PUBLIC_PEM: ${{ vars.QPK_RELEASE_PUBLIC_PEM }}
+        run: |
+          pub_pem="$RUNNER_TEMP/qpk-public.pem"
+          sign_key="$RUNNER_TEMP/qpk-sign.pem"
+          trap 'rm -f "$pub_pem" "$sign_key"' EXIT
+          printf '%s\n' "$PUBLIC_PEM" > "$pub_pem"
+          # Verify wheels, oMLX suite receipt, and public key pin BEFORE writing private key to disk.
+          scripts/prepare-mlx-wheel-release.sh \
+            --dist "$RUNNER_TEMP/mlx-wheels-dist" \
+            --tag "$GITHUB_REF_NAME" \
+            --omlx-receipt "$RUNNER_TEMP/mlx-wheels-dist/omlx-suite-receipt.json" \
+            --public-pem-file "$pub_pem" \
+            --verify-only
+          printf '%s\n' "$PRIVATE_PEM" > "$sign_key"
+          chmod 0600 "$sign_key"
+          scripts/prepare-mlx-wheel-release.sh \
+            --dist "$RUNNER_TEMP/mlx-wheels-dist" \
+            --tag "$GITHUB_REF_NAME" \
+            --omlx-receipt "$RUNNER_TEMP/mlx-wheels-dist/omlx-suite-receipt.json" \
+            --sums-tool "$GITHUB_WORKSPACE/zig-out/bin/qpk-release-sums" \
+            --public-pem-file "$pub_pem" \
+            --sign-key-file "$sign_key" \
+            --summary "$GITHUB_STEP_SUMMARY" \
+            --publish

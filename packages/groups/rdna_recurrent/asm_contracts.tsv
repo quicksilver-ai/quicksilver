@@ -29,4 +29,3 @@ kernels/gfx1151/k_dec_hc_comb_norm.s	gfx1151	k_dec_hc_comb_norm	1024	64	128	-	32
 kernels/gfx1151/pf_misc_mtp_pack.s	gfx1151	pf_misc_mtp_pack	0	24	8	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
 kernels/gfx1151/k_delta128_b4_fast.s	gfx1151	k_delta128_b4_fast	0	96	98	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
 kernels/gfx1151/k_dec_hc_norm.s	gfx1151	k_dec_hc_norm	1024	40	128	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
-kernels/gfx1151/k_gdn_norm_gate_q8.s	gfx1151	k_gdn_norm_gate_q8	0	96	28	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
