@@ -62,7 +62,6 @@ const darwin_dyld = if (builtin.os.tag == .macos) struct {
     extern "c" fn _dyld_get_image_header(image_index: u32) ?*const anyopaque;
     extern "c" fn _dyld_get_image_name(image_index: u32) ?[*:0]const u8;
 
-    const PLATFORM_MACOS: u32 = 1;
     const BuildVersion = extern struct { platform: u32, version: u32 };
     /// The libSystem call behind clang's `@available`.
     extern "c" fn _availability_version_check(count: u32, versions: [*]const BuildVersion) bool;
@@ -171,7 +170,7 @@ threadlocal var tl_last_open_err_buf: [512]u8 = undefined;
 threadlocal var tl_last_open_err_len: usize = 0;
 
 /// Why the most recent `open` call on this thread failed: both macOS versions for `HostOsTooOld`,
-/// the `dlerror()` text if `dlopen` failed, else empty.
+/// a sentence for a library of another platform, the `dlerror()` text if `dlopen` failed, else empty.
 pub fn lastOpenError() []const u8 {
     return tl_last_open_err_buf[0..tl_last_open_err_len];
 }
@@ -182,17 +181,24 @@ fn hostMacosVersion(buf: []u8) []const u8 {
     return std.mem.sliceTo(buf[0..len], 0);
 }
 
-/// Refuses a library whose minimum macOS version is newer than this machine's. `dlopen` does not:
-/// dyld loads such a library, and it fails later. A file whose minimum cannot be read is left to
-/// `dlopen` to judge.
-fn checkMinMacos(f: *const fsopen.File) Error!void {
+/// Refuses a library built for another platform than macOS, and one whose minimum macOS version is
+/// newer than this machine's. `dlopen` does not refuse the second: dyld loads such a library, and it
+/// fails later. A file whose build version cannot be read is left to `dlopen` to judge.
+fn checkBuildVersion(f: *const fsopen.File) Error!void {
     if (comptime builtin.os.tag != .macos) return;
-    const min = (fsopen.macho.readMinMacos(std.heap.c_allocator, .{ .fd = .{ .fd = f.fd, .size = f.size } }) catch |err| switch (err) {
+    const build = (fsopen.macho.readBuildVersion(std.heap.c_allocator, .{ .fd = .{ .fd = f.fd, .size = f.size } }) catch |err| switch (err) {
         error.OutOfMemory => return Error.PluginLoadFailed,
         else => return,
     }) orelse return;
+    if (build.platform != fsopen.macho.PLATFORM_MACOS) {
+        const why = "the library is built for another Apple platform, not for macOS";
+        @memcpy(tl_last_open_err_buf[0..why.len], why);
+        tl_last_open_err_len = why.len;
+        return Error.PluginLoadFailed;
+    }
+    const min = build.minos;
     const min_packed = (min.major << 16) | (min.minor << 8) | min.patch;
-    if (darwin_dyld._availability_version_check(1, &.{.{ .platform = darwin_dyld.PLATFORM_MACOS, .version = min_packed }})) return;
+    if (darwin_dyld._availability_version_check(1, &.{.{ .platform = fsopen.macho.PLATFORM_MACOS, .version = min_packed }})) return;
 
     var w: std.Io.Writer = .fixed(&tl_last_open_err_buf);
     var host_buf: [64]u8 = undefined;
@@ -204,7 +210,7 @@ fn checkMinMacos(f: *const fsopen.File) Error!void {
 }
 
 /// Preflights `path_z` through `fsopen` (rejecting relative bare names, `@rpath`, FIFOs, and
-/// directories), refuses a library built for a newer macOS, opens it with
+/// directories), refuses a library built for a newer macOS or another platform, opens it with
 /// `dlopen(RTLD_NOW | RTLD_LOCAL)`, and captures its exact loaded image base (`dli_fbase`).
 /// Never calls any plugin symbol.
 pub fn open(path_z: [:0]const u8) Error!Image {
@@ -219,7 +225,7 @@ pub fn open(path_z: [:0]const u8) Error!Image {
     }) catch return Error.PluginLoadFailed;
     const target_stat = blk: {
         defer f.close();
-        try checkMinMacos(&f);
+        try checkBuildVersion(&f);
         break :blk fsopen.fstatFd(f.fd) catch return Error.PluginLoadFailed;
     };
 

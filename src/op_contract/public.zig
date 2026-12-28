@@ -35,6 +35,7 @@ pub const Extent = impl.Extent;
 pub const Rank = impl.Rank;
 pub const LayoutCap = impl.LayoutCap;
 pub const ArgContract = impl.ArgContract;
+pub const requiredAlignBytes = impl.requiredAlignBytes;
 pub const ArgFacts = impl.ArgFacts;
 pub const Facts = impl.Facts;
 pub const Need = impl.Need;
@@ -58,6 +59,8 @@ pub const SdpaDims = impl.SdpaDims;
 pub const sdpaDims = impl.sdpaDims;
 pub const SdpaDimsAsym = impl.SdpaDimsAsym;
 pub const sdpaDimsAsym = impl.sdpaDimsAsym;
+pub const checkByteOffsetAligned = impl.checkByteOffsetAligned;
+pub const checkElementAligned = impl.checkElementAligned;
 pub const isByteOffsetAligned = impl.isByteOffsetAligned;
 pub const byteOffset = impl.byteOffset;
 pub const checkStridedAccess = impl.checkStridedAccess;
@@ -70,6 +73,8 @@ pub const overlaps = impl.overlaps;
 pub const isExactSameView = impl.isExactSameView;
 pub const assertValidDecl = impl.assertValidDecl;
 pub const validate = impl.validate;
+pub const isOpContractType = impl.isOpContractType;
+pub const probeContractAlignment = impl.probeContractAlignment;
 
 test "op_contract public surface hides internal exemption mints and shares DispatchTicket type" {
     const std = @import("std");

@@ -229,6 +229,7 @@ sections:
           - from: "root:locked-app"
             want: "rev:${GPL_SHA}"
 YAML
+python3 "$repo/scripts/ci/seal-fixture-lock.py" .
 git_fixture . add quickpack.yaml quickpack.lock LICENSE
 cp quickpack.lock .quickpack/.qpk-lock
 git_fixture . commit -qm init

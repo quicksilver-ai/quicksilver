@@ -18,6 +18,7 @@ const metal_units = @import("metal_units");
 const op_contract = @import("op_contract");
 const ext = @import("quicksilver").ext;
 const root = @import("quicksilver");
+const catalog = @import("quickgroup_catalog");
 const stock_kernel = @import("stock_kernel.zig");
 
 pub const BinaryOp = enum {
@@ -621,7 +622,7 @@ fn encodeBinaryWithContract(
     const ticket = v.ticket();
 
     const key = pipelineKey(op, &plan);
-    const pso = try root.precompiled_catalog.compileUnit(&ctx.pipelines, ctx.dev, .msl, key.source, key.name, key.math_mode);
+    const pso = try catalog.precompiled_catalog.compileUnit(&ctx.pipelines, ctx.dev, .msl, key.source, key.name, key.math_mode);
     try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(at, 0);
     try enc.setTensorReadOnly(bt, 1);

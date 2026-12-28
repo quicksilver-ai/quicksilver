@@ -11,6 +11,7 @@ const metal_units = @import("metal_units");
 const op_contract = @import("op_contract");
 const ext = @import("quicksilver").ext;
 const root = @import("quicksilver");
+const catalog = @import("quickgroup_catalog");
 const stock_binary = @import("stock_binary.zig");
 
 pub const BlockedDType = enum {
@@ -144,7 +145,7 @@ pub fn encodeScaleCopy(
                 .q_offset = q_offset,
             });
             const ticket = v.ticket();
-            const pso = try root.precompiled_catalog.compileUnitFc(&ctx.pipelines,
+            const pso = try catalog.precompiled_catalog.compileUnitFc(&ctx.pipelines,
                 ctx.dev,
                 .msl,
                 metal_units.get(.kg_ops_mlx_scaled_dot_product_attention).source,
@@ -237,7 +238,7 @@ pub fn encodeCausalMask(
                 .columns = columns,
             });
             const ticket = v.ticket();
-            const pso = try root.precompiled_catalog.compileUnitFc(&ctx.pipelines,
+            const pso = try catalog.precompiled_catalog.compileUnitFc(&ctx.pipelines,
                 ctx.dev,
                 .msl,
                 metal_units.get(.kg_ops_mlx_scaled_dot_product_attention).source,

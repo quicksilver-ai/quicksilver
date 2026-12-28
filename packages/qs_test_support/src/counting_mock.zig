@@ -308,3 +308,16 @@ pub fn makeStridedTensor(buf_addr: usize, offset: usize, dims: []const i32, stri
     for (strides, 0..) |s, i| t.strides[i] = s;
     return t;
 }
+
+/// Discovers and probes every `pub const` `OpContract` declaration in `Mod` regardless of name.
+pub fn probeAllModuleContracts(comptime Mod: type) !usize {
+    comptime @setEvalBranchQuota(2_000_000);
+    var count: usize = 0;
+    inline for (@typeInfo(Mod).@"struct".decl_names) |decl_name| {
+        if (comptime qs.op_contract.isOpContractType(@TypeOf(@field(Mod, decl_name)))) {
+            try qs.op_contract.probeContractAlignment(&@field(Mod, decl_name));
+            count += 1;
+        }
+    }
+    return count;
+}

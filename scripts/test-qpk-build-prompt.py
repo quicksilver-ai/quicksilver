@@ -36,6 +36,7 @@ Verifies:
        for the declared target OS) is refused.
 """
 
+import errno
 import os
 import platform
 import pty
@@ -595,7 +596,12 @@ def main():
                     [qpk, "install", "--endpoint", "cpu", "--device", "apple-m4"],
                     child_env,
                 )
-            os.setpgid(c_pid, c_pid)
+            # As a shell does it: both sides set the group, and the parent may be too late.
+            try:
+                os.setpgid(c_pid, c_pid)
+            except OSError as e:
+                if e.errno not in (errno.EACCES, errno.ESRCH):
+                    raise
             _, st = os.waitpid(c_pid, 0)
             os.write(1, f"\n[qpk_wait_status={st}]\n".encode())
             # Keep the session leader alive like an interactive shell until the test finishes

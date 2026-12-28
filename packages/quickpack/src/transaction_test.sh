@@ -76,7 +76,7 @@ package:
 libs:
   child:
     source: path
-    path: nested
+    path: ../nested
     build: "echo approved > marker"
 YAML
 "$qpk" install --no-build

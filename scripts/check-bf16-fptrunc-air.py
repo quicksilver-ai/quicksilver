@@ -3,7 +3,7 @@
 """Global AIR gate for runtime float->bfloat conversions (`fptrunc ... bfloat`, #1328).
 
 Scans every compiled Metal kernel function across all precompiled metallibs built from
-`src/metal_units.zig` (`zig build precompile-metallibs -Dprecompile-metal=true`).
+`packages/quickgroup-catalog/src/metal_units.zig` (`zig build precompile-metallibs -Dprecompile-metal=true`).
 
 One plain rule:
   Any compiled Metal kernel containing `fptrunc ... bfloat` (scalar or vector) FAILS

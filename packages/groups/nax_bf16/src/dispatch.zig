@@ -16,6 +16,7 @@
 
 const std = @import("std");
 const qs = @import("quicksilver");
+const catalog = @import("quickgroup_catalog");
 const fusion = @import("quickgroup_fusion");
 const fusion_gen = @import("qs_fusion_generated");
 
@@ -412,7 +413,7 @@ pub fn compileAndValidatePipeline(
     if (dev.vt.kind != .metal or !dev.info.supportsNax()) {
         return error.UnsupportedOperation;
     }
-    const pso = try qs.precompiled_catalog.compileUnitBundle(cache, dev, kernelBundle(selection.graph_id));
+    const pso = try catalog.precompiled_catalog.compileUnitBundle(cache, dev, kernelBundle(selection.graph_id));
     const metrics = psoMetrics(pso);
     try validatePsoOccupancy(metrics, selection.occupancy);
     return .{
@@ -1239,4 +1240,10 @@ test "nax_bf16 dispatch: op_contract validates dense and narrow contracts headle
         .weight_format = .mlx_q4_g64,
         .epilogue = .residual_add,
     }));
+
+    // Every GraphId contract rejects unaligned byte_offset before dims.
+    inline for (std.enums.values(GraphId)) |gid| {
+        const gc = comptime graphContract(gid);
+        try op_contract.probeContractAlignment(&gc);
+    }
 }

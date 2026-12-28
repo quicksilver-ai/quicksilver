@@ -281,6 +281,18 @@ test "an engine built for a newer macOS is refused before dlopen, and the reason
         } else {
             _ = try library;
             try std.testing.expectEqualStrings("", qs.EngineLibrary.lastLoadError());
+
+            // The same library, marked as built for iOS (platform 2), is refused before dlopen too.
+            const bytes = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, lib_path, gpa, .limited(1024 * 1024));
+            defer gpa.free(bytes);
+            const build_version_macos = [_]u8{ 0x32, 0, 0, 0, 32, 0, 0, 0, 1, 0, 0, 0 };
+            const at = std.mem.indexOf(u8, bytes, &build_version_macos) orelse return error.TestUnexpectedResult;
+            bytes[at + 8] = 2;
+            try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "libengine-ios.dylib", .data = bytes });
+            const ios_path = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/libengine-ios.dylib", .{&tmp.sub_path});
+            defer gpa.free(ios_path);
+            try std.testing.expectError(error.EngineLoadFailed, qs.EngineLibrary.load(gpa, ios_path, null));
+            try std.testing.expectEqualStrings("the library is built for another Apple platform, not for macOS", qs.EngineLibrary.lastLoadError());
         }
     }
 }

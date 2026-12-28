@@ -13,6 +13,7 @@ const metal_units = @import("metal_units");
 const op_contract = @import("op_contract");
 const ext = @import("quicksilver").ext;
 const root = @import("quicksilver");
+const catalog = @import("quickgroup_catalog");
 const stock_route = @import("stock_route.zig");
 
 pub const FloatDType = stock_route.FloatDType;
@@ -370,7 +371,7 @@ const SEG_NAX_KERNELS: [36][:0]const u8 = blk: {
     break :blk out;
 };
 
-const seg_contract: op_contract.OpContract(SegArg, SegRoute, SegDims, SegDims) = .{
+pub const seg_contract: op_contract.OpContract(SegArg, SegRoute, SegDims, SegDims) = .{
     .args = .init(.{
         .a = stridedArg(SegRoute, .buffer_ro, true, FLOAT_DTYPES),
         .b = stridedArg(SegRoute, .buffer_ro, true, FLOAT_DTYPES),
@@ -415,7 +416,7 @@ pub fn encodeSegmentedMm(
         .dtype = dtype,
     });
     const fc = plan.fnConstants();
-    const pso = try root.precompiled_catalog.compileUnitFc(&ctx.pipelines,
+    const pso = try catalog.precompiled_catalog.compileUnitFc(&ctx.pipelines,
         ctx.dev,
         .msl,
         metal_units.get(plan.unit).source,
@@ -747,15 +748,15 @@ fn maskedContract(comptime kernels: []const [:0]const u8) op_contract.OpContract
     };
 }
 
-const masked_gemv_f32_contract = maskedContract(&MASKED_GEMV_F32);
-const masked_gemv_f16_contract = maskedContract(&MASKED_GEMV_F16);
-const masked_gemv_bf16_contract = maskedContract(&MASKED_GEMV_BF16);
-const masked_steel32_f32_contract = maskedContract(&MASKED_STEEL32_F32);
-const masked_steel64_f32_contract = maskedContract(&MASKED_STEEL64_F32);
-const masked_steel32_f16_contract = maskedContract(&MASKED_STEEL32_F16);
-const masked_steel64_f16_contract = maskedContract(&MASKED_STEEL64_F16);
-const masked_steel32_bf16_contract = maskedContract(&MASKED_STEEL32_BF16);
-const masked_steel64_bf16_contract = maskedContract(&MASKED_STEEL64_BF16);
+pub const masked_gemv_f32_contract = maskedContract(&MASKED_GEMV_F32);
+pub const masked_gemv_f16_contract = maskedContract(&MASKED_GEMV_F16);
+pub const masked_gemv_bf16_contract = maskedContract(&MASKED_GEMV_BF16);
+pub const masked_steel32_f32_contract = maskedContract(&MASKED_STEEL32_F32);
+pub const masked_steel64_f32_contract = maskedContract(&MASKED_STEEL64_F32);
+pub const masked_steel32_f16_contract = maskedContract(&MASKED_STEEL32_F16);
+pub const masked_steel64_f16_contract = maskedContract(&MASKED_STEEL64_F16);
+pub const masked_steel32_bf16_contract = maskedContract(&MASKED_STEEL32_BF16);
+pub const masked_steel64_bf16_contract = maskedContract(&MASKED_STEEL64_BF16);
 
 pub const BlockMaskedEncodeArgs = struct {
     dtype: FloatDType,
@@ -830,7 +831,7 @@ pub fn encodeBlockMaskedMm(
 
     switch (plan) {
         .gemv_masked => |gp| {
-            const pso = try root.precompiled_catalog.compileUnitFc(&ctx.pipelines,
+            const pso = try catalog.precompiled_catalog.compileUnitFc(&ctx.pipelines,
                 ctx.dev,
                 .msl,
                 metal_units.get(.kg_ops_mlx_gemv_masked).source,
@@ -887,7 +888,7 @@ pub fn encodeBlockMaskedMm(
             try enc.launchThreadgroups(v.ticket(), gp.grid, gp.group_dims);
         },
         .steel_masked => |sp| {
-            const pso = try root.precompiled_catalog.compileUnitFc(&ctx.pipelines,
+            const pso = try catalog.precompiled_catalog.compileUnitFc(&ctx.pipelines,
                 ctx.dev,
                 .msl,
                 metal_units.get(.kg_ops_mlx_steel_gemm_masked).source,
@@ -1255,7 +1256,7 @@ fn offsetsDims(_: *const op_contract.Facts(OffsetsArg), d: OffsetsDims) op_contr
     return .{ .dims = d, .elems = .init(.{ .indices = d.m, .offsets = d.e }) };
 }
 
-const offsets_contract: op_contract.OpContract(OffsetsArg, OffsetsRoute, OffsetsDims, OffsetsDims) = .{
+pub const offsets_contract: op_contract.OpContract(OffsetsArg, OffsetsRoute, OffsetsDims, OffsetsDims) = .{
     .args = .init(.{
         .indices = contigArg(OffsetsRoute, .buffer_ro, true, op_contract.DTypeSet.only(.uint32)),
         .offsets = contigArg(OffsetsRoute, .buffer_wo, true, op_contract.DTypeSet.only(.int32)),
@@ -1312,7 +1313,7 @@ const GATHER_RHS_NAX_KERNELS: [18][:0]const u8 = blk: {
     break :blk out;
 };
 
-const gather_rhs_contract: op_contract.OpContract(GatherRhsArg, GatherRhsRoute, GatherRhsDims, GatherRhsDims) = .{
+pub const gather_rhs_contract: op_contract.OpContract(GatherRhsArg, GatherRhsRoute, GatherRhsDims, GatherRhsDims) = .{
     .args = .init(.{
         .a = stridedArg(GatherRhsRoute, .buffer_ro, true, FLOAT_DTYPES),
         .b = stridedArg(GatherRhsRoute, .buffer_ro, true, FLOAT_DTYPES),
@@ -1424,7 +1425,7 @@ const GATHER_STEEL_KERNELS: [60][:0]const u8 = blk: {
     break :blk out;
 };
 
-const gather_gen_contract: op_contract.OpContract(GatherGenArg, GatherGenRoute, GatherGenDims, GatherGenDims) = .{
+pub const gather_gen_contract: op_contract.OpContract(GatherGenArg, GatherGenRoute, GatherGenDims, GatherGenDims) = .{
     .args = .init(.{
         .a = stridedArg(GatherGenRoute, .buffer_ro, true, FLOAT_DTYPES),
         .b = stridedArg(GatherGenRoute, .buffer_ro, true, FLOAT_DTYPES),
@@ -1445,7 +1446,7 @@ const gather_gen_contract: op_contract.OpContract(GatherGenArg, GatherGenRoute, 
 pub fn encodeGatherMmOffsets(ctx: *root.Context, enc: *ext.Encoder, indices_u32: ext.Tensor, offsets_i32: ext.Tensor, m: u32, e: u32) ext.Error!void {
     const facts: op_contract.Facts(OffsetsArg) = .init(.{ .indices = indices_u32.facts(), .offsets = offsets_i32.facts() });
     const v = try op_contract.validate(&offsets_contract, .offsets, &facts, .{ .m = m, .e = e });
-    const pso = try root.precompiled_catalog.compileUnitFc(&ctx.pipelines, ctx.dev, .msl, metal_units.get(.kg_ops_mlx_gather_mm_offsets).source, "gather_mm_offsets", .mlx_stock, &.none);
+    const pso = try catalog.precompiled_catalog.compileUnitFc(&ctx.pipelines, ctx.dev, .msl, metal_units.get(.kg_ops_mlx_gather_mm_offsets).source, "gather_mm_offsets", .mlx_stock, &.none);
     const m_i32: i32 = @intCast(m);
     try enc.bindPipeline(v.ticket(), pso);
     try enc.setTensorReadOnly(indices_u32, 0);
@@ -1487,7 +1488,7 @@ pub fn encodeGatherMmRhs(
     });
 
     const fc = plan.fnConstants();
-    const rhs_pso = try root.precompiled_catalog.compileUnitFc(&ctx.pipelines,
+    const rhs_pso = try catalog.precompiled_catalog.compileUnitFc(&ctx.pipelines,
         ctx.dev,
         .msl,
         metal_units.get(plan.unit).source,
@@ -1567,7 +1568,7 @@ pub fn encodeGatherMv(
         .out_elems = out_elems,
         .dtype = dtype,
     });
-    const pso = try root.precompiled_catalog.compileUnitFc(&ctx.pipelines,
+    const pso = try catalog.precompiled_catalog.compileUnitFc(&ctx.pipelines,
         ctx.dev,
         .msl,
         metal_units.get(.kg_ops_mlx_all_gemv).source,
@@ -1656,7 +1657,7 @@ pub fn encodeGatherMmSteel(
         .dtype = dtype,
     });
     const fc = plan.fnConstants();
-    const pso = try root.precompiled_catalog.compileUnitFc(&ctx.pipelines,
+    const pso = try catalog.precompiled_catalog.compileUnitFc(&ctx.pipelines,
         ctx.dev,
         .msl,
         metal_units.get(.kg_ops_mlx_steel_gemm_gather).source,
@@ -1733,7 +1734,7 @@ pub fn encodeGatherMmWide(
         .dtype = dtype,
     });
     const fc = plan.fnConstants();
-    const pso = try root.precompiled_catalog.compileUnitFc(&ctx.pipelines,
+    const pso = try catalog.precompiled_catalog.compileUnitFc(&ctx.pipelines,
         ctx.dev,
         .msl,
         metal_units.get(.kg_ops_mlx_all_gemv).source,

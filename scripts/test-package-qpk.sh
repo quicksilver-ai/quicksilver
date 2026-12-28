@@ -249,7 +249,7 @@ if [ "$HOST_KEY" = "Darwin-arm64" ]; then
 cat <<EOF
       cmd LC_BUILD_VERSION
   cmdsize 32
- platform 1
+ platform ${MOCK_PLATFORM:-1}
     minos ${MOCK_MINOS:-27.0}
       sdk ${MOCK_SDK:-27.2}
    ntools 1
@@ -283,6 +283,17 @@ SH
     pass "P8b package-qpk.sh darwin-arm64 accepts minos 15.0 with distinct sdk 27.2 for both binaries"
   else
     fail "P8b package-qpk.sh darwin-arm64 must accept minos 15.0" "out=$out_ok"
+  fi
+
+  # P8c: the right minos for another platform (iOS, 2) is refused before writing the archive.
+  rm -rf "$SANDBOX/zig-out"
+  rc_p=0
+  out_p="$(PATH="$OTOOL_BIN:$NO_FILE_BIN" MOCK_PLATFORM="2" MOCK_MINOS="15.0" ZIG="$FAKE_ZIG" FAKE_ZIG_BIN="$FIXTURES/macho-arm64" \
+    "$NO_FILE_BIN/bash" "$SANDBOX/scripts/package-qpk.sh" darwin-arm64 2>&1)" || rc_p=$?
+  if [ "$rc_p" -ne 0 ] && [ ! -e "$native_archive" ] && grep -Fq "is built for platform '2', expected 1 (macOS)" <<< "$out_p"; then
+    pass "P8c package-qpk.sh darwin-arm64 refuses a binary built for another platform"
+  else
+    fail "P8c package-qpk.sh darwin-arm64 must refuse another platform" "rc=$rc_p out=$out_p"
   fi
 fi
 fi

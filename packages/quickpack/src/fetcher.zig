@@ -1145,6 +1145,8 @@ pub const SelectedWeight = struct {
 pub const InstallOptions = struct {
     /// Store slot name for `installDepWithOptions` (defaults to `dep.name`).
     store_name: ?[]const u8 = null,
+    /// The dependency comes from the manifest of a package, not from the project's own.
+    declared_by_package: bool = false,
     /// Pre-bound commit from `bindEdge` (always set by `GraphResolver`).
     bound_commit: ?[]const u8 = null,
     /// Pre-bound fetch ref from `bindEdge` (`refs/tags/<t>`, `refs/heads/<b>`, `HEAD`, or commit SHA).
@@ -2890,13 +2892,6 @@ fn effectivePrebuiltHost(options: InstallOptions, kind: manifest.DepKind) releas
         .backend = options.target_triple.backend,
         .pkg_kind = kind,
         .home_env = options.home_env,
-    };
-}
-
-fn buildCommandUsesZig(bcmd: manifest.BuildCommandView) bool {
-    return switch (bcmd) {
-        .shell => |s| zig_preflight.commandUsesZig(s),
-        .exec => |exec_parts| exec_parts.len > 0 and std.mem.eql(u8, std.fs.path.basename(exec_parts[0]), "zig"),
     };
 }
 
@@ -5218,6 +5213,10 @@ pub fn installDepWithOptions(
                 error.ReservedOutputKey => return FetchError.ReservedOutputKey,
                 else => return FetchError.InvalidAdapter,
             };
+            if (options.declared_by_package and loaded_recipe_overlay.?.namesLocalFolder()) {
+                std.debug.print("qpk: refusing the adapter of '{s}': the adapter file of a package cannot use a local folder as a dependency\n", .{options.build_name orelse dep.name});
+                return FetchError.PathEscape;
+            }
             break :blk_rec &loaded_recipe_overlay.?;
         },
     };
@@ -5588,7 +5587,7 @@ pub fn installDepWithOptions(
                     }
                     return FetchError.StoreMiss;
                 }
-                if (buildCommandUsesZig(bcmd)) {
+                if (bcmd.usesZig()) {
                     const fb_bin = try home_env_mod.commandBinDirOptional(allocator, options.home_env);
                     defer if (fb_bin) |b| allocator.free(b);
                     _ = zig_preflight.ensurePinnedZig(allocator, io, options.tool_env, fb_bin) catch |err| return switch (err) {
@@ -6828,6 +6827,7 @@ const GraphResolver = struct {
             reportUnsupportedEndpoint(dep, self.active_endpoint);
             return;
         }
+        if (is_transitive) try dep_manifest.checkDeclaredByPackage(dep, dep.name);
         if (dep.subdir) |sd| {
             if (!manifest.isSafeSubdir(sd)) return FetchError.InvalidSubdir;
         }
@@ -7071,6 +7071,7 @@ const GraphResolver = struct {
                     .run_builds = false,
                     .reuse_builds = reuse_builds,
                     .build_name = key,
+                    .declared_by_package = is_transitive,
                     .report_skipped_builds = self.options.report_skipped_builds,
                     .approval_remedy = self.options.approval_remedy,
                     .approval_remedy_global = self.options.approval_remedy_global,
@@ -7166,6 +7167,7 @@ const GraphResolver = struct {
             } else {
                 lock_ent = installDepWithOptions(a, self.io, dep, self.active_endpoint, .{
                     .store_name = key,
+                    .declared_by_package = is_transitive,
                     .bound_commit = bound.commit,
                     .bound_fetch_ref = bound.fetch_ref,
                     .allow_update = self.options.allow_update,
@@ -7350,6 +7352,12 @@ const GraphResolver = struct {
         };
         if (child_manifest_opt) |*child_m| {
             errdefer child_m.deinit();
+            try dep_manifest.anchorPaths(a, child_m, .{
+                .source = dep.source,
+                .path = dep.path,
+                .subdir = dep.subdir,
+                .adapter_kind = child_adapter_kind,
+            });
             try self.frames.append(a, .{
                 .project = child_m.*,
                 .parent = key_owned,
@@ -9893,6 +9901,9 @@ pub fn resolveDeclaredWeightForInstall(
             var model_m_opt = try dep_manifest.effectiveManifest(a, io, pkg_dir, adapter_kind);
             defer if (model_m_opt) |*mm| mm.deinit();
             if (model_m_opt) |*mm| {
+                if (lf.sectionFor(triple)) |sec| {
+                    if (sec.findEntry(slot_name)) |e| try dep_manifest.anchorPaths(a, mm, .ofEntry(e));
+                }
                 for (mm.deps.items) |*cd| {
                     if (cd.kind == .weight) {
                         try manifest.appendUniqueOwnedStr(a, &available, cd.name);

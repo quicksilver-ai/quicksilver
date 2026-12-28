@@ -121,7 +121,7 @@ pub fn readWithMaxAndHook(
     max_bytes: usize,
     on_fs_access: ?*usize,
 ) Error!Result {
-    if (!manifest.isSafeRelPath(path)) return Error.InvalidPatchPath;
+    if (!manifest.isSafeSubdir(path)) return Error.InvalidPatchPath;
 
     if (on_fs_access) |cnt| cnt.* += 1;
     const bytes = fsopen.readAlloc(allocator, project_fd, path, .{

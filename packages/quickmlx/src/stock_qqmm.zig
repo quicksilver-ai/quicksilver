@@ -14,6 +14,7 @@ const metal_units = @import("metal_units");
 const op_contract = @import("op_contract");
 const ext = @import("quicksilver").ext;
 const root = @import("quicksilver");
+const catalog = @import("quickgroup_catalog");
 const stock_kernel = @import("stock_kernel.zig");
 const stock_route = @import("stock_route.zig");
 
@@ -233,7 +234,7 @@ fn fpQuantArg(role: op_contract.OperandRole, required: bool, dtypes: op_contract
     };
 }
 
-const fp_quant_contract: op_contract.OpContract(FpQuantArg, FpQuantRoute, FpQuantDims, FpQuantDims) = .{
+pub const fp_quant_contract: op_contract.OpContract(FpQuantArg, FpQuantRoute, FpQuantDims, FpQuantDims) = .{
     .args = .init(.{
         .in = fpQuantArg(.buffer_ro, true, FLOATS),
         .global_scale = fpQuantArg(.buffer_ro, false, .only(.float32)),
@@ -297,7 +298,7 @@ pub fn encodeFpQuantize(
         mode.bits(),
         @intFromBool(has_gs),
     });
-    const pso = try root.precompiled_catalog.compileUnitFc(&ctx.pipelines,
+    const pso = try catalog.precompiled_catalog.compileUnitFc(&ctx.pipelines,
         ctx.dev,
         .msl,
         metal_units.get(.kg_ops_mlx_all_fp_quantized).source,
@@ -335,7 +336,7 @@ fn fpQdqArg(role: op_contract.OperandRole, required: bool, dtypes: op_contract.D
     };
 }
 
-const fp_qdq_contract: op_contract.OpContract(FpQdqArg, FpQdqRoute, FpQuantDims, FpQuantDims) = .{
+pub const fp_qdq_contract: op_contract.OpContract(FpQdqArg, FpQdqRoute, FpQuantDims, FpQuantDims) = .{
     .args = .init(.{
         .in = fpQdqArg(.buffer_ro, true, FLOATS),
         .global_scale = fpQdqArg(.buffer_ro, false, .only(.float32)),
@@ -391,7 +392,7 @@ pub fn encodeFpQuantizeDequantize(
         mode.bits(),
         @intFromBool(has_gs),
     });
-    const pso = try root.precompiled_catalog.compileUnitFc(&ctx.pipelines,
+    const pso = try catalog.precompiled_catalog.compileUnitFc(&ctx.pipelines,
         ctx.dev,
         .msl,
         metal_units.get(.kg_ops_mlx_all_fp_quantized).source,
@@ -761,7 +762,7 @@ fn qqmmDimsCheck(facts: *const op_contract.Facts(QqmmArg), d: QqmmDims) op_contr
     };
 }
 
-const qqmm_contract: op_contract.OpContract(QqmmArg, QqmmPath, QqmmDims, QqmmDims) = .{
+pub const qqmm_contract: op_contract.OpContract(QqmmArg, QqmmPath, QqmmDims, QqmmDims) = .{
     .args = .init(.{
         .w = qqmmArg(.buffer_ro, true, .only(.uint32)),
         .scales = qqmmArg(.buffer_ro, true, .only(.uint8)),
@@ -815,7 +816,7 @@ const SplitKAccumArg = enum { partials, y };
 const SplitKAccumRoute = enum { accum };
 const SplitKAccumDims = struct { m: u32, n: u32, split_k: u32, dtype: FloatDType };
 
-const splitk_accum_contract: op_contract.OpContract(SplitKAccumArg, SplitKAccumRoute, SplitKAccumDims, SplitKAccumDims) = .{
+pub const splitk_accum_contract: op_contract.OpContract(SplitKAccumArg, SplitKAccumRoute, SplitKAccumDims, SplitKAccumDims) = .{
     .args = .init(.{
         .partials = .{
             .role = .buffer_ro,
@@ -876,7 +877,7 @@ pub fn encodeQqmm(ctx: *root.Context, enc: *ext.Encoder, p: *const QqmmPlan, o: 
         .out = dst.facts(),
     });
     const v = try op_contract.validate(&qqmm_contract, p.path, &facts, .{ .plan = p });
-    const pso = try root.precompiled_catalog.compileUnitFc(&ctx.pipelines,
+    const pso = try catalog.precompiled_catalog.compileUnitFc(&ctx.pipelines,
         ctx.dev,
         .msl,
         metal_units.get(p.unit()).source,
@@ -900,7 +901,7 @@ pub fn encodeQqmm(ctx: *root.Context, enc: *ext.Encoder, p: *const QqmmPlan, o: 
             .bfloat16 => "steel_gemm_splitk_accum_bfloat16_float32",
             .float32 => "steel_gemm_splitk_accum_float32_float32",
         };
-        break :blk try root.precompiled_catalog.compileUnitFc(&ctx.pipelines,
+        break :blk try catalog.precompiled_catalog.compileUnitFc(&ctx.pipelines,
             ctx.dev,
             .msl,
             metal_units.get(.kg_ops_mlx_all_steel_gemm_splitk).source,
@@ -1063,7 +1064,7 @@ fn gatherArg(role: op_contract.OperandRole, required: bool, dtypes: op_contract.
     };
 }
 
-const gather_contract: op_contract.OpContract(GatherArg, GatherPath, GatherDims, GatherDims) = .{
+pub const gather_contract: op_contract.OpContract(GatherArg, GatherPath, GatherDims, GatherDims) = .{
     .args = .init(.{
         .w = gatherArg(.buffer_ro, true, .only(.uint32), .strided),
         .scales = gatherArg(.buffer_ro, true, .only(.uint8), .strided),
@@ -1122,7 +1123,7 @@ const OffsetsArg = enum { indices, offsets };
 const OffsetsRoute = enum { offsets };
 const OffsetsDims = struct { m: u32, e: u32 };
 
-const offsets_contract: op_contract.OpContract(OffsetsArg, OffsetsRoute, OffsetsDims, OffsetsDims) = .{
+pub const offsets_contract: op_contract.OpContract(OffsetsArg, OffsetsRoute, OffsetsDims, OffsetsDims) = .{
     .args = .init(.{
         .indices = .{
             .role = .buffer_ro,
@@ -1192,7 +1193,7 @@ pub fn encodeGatherQqmm(ctx: *root.Context, enc: *ext.Encoder, p: *const GatherQ
         fc.putBool(201, p.align_n) catch return ext.Error.InvalidShape;
         fc.putBool(202, p.align_k) catch return ext.Error.InvalidShape;
     }
-    const pso = try root.precompiled_catalog.compileUnitFc(&ctx.pipelines,
+    const pso = try catalog.precompiled_catalog.compileUnitFc(&ctx.pipelines,
         ctx.dev,
         .msl,
         metal_units.get(p.unit()).source,
@@ -1209,7 +1210,7 @@ pub fn encodeGatherQqmm(ctx: *root.Context, enc: *ext.Encoder, p: *const GatherQ
             .offsets = offsets.facts(),
         });
         const off_v = try op_contract.validate(&offsets_contract, .offsets, &off_facts, .{ .m = c.b, .e = c.e });
-        const off_pso = try root.precompiled_catalog.compileUnitFc(&ctx.pipelines,
+        const off_pso = try catalog.precompiled_catalog.compileUnitFc(&ctx.pipelines,
             ctx.dev,
             .msl,
             metal_units.get(.kg_ops_mlx_gather_mm_offsets).source,

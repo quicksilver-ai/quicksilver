@@ -871,22 +871,22 @@ package:
   name: r3-publish-multi
   version: 1.0.0
   license: Apache-2.0
-libs:
-  common_lib:
-    source: github
-    repo: quicksilver-ai/quicksilver
-    rev: "${PIN_SHA}"
 kernels:
-  metal_kernel:
-    source: github
-    repo: quicksilver-ai/quicksilver
-    rev: "${PIN_SHA}"
-    endpoints: [metal]
   cuda_kernel:
     source: github
     repo: quicksilver-ai/quicksilver
     rev: "${PIN_SHA}"
     endpoints: [cuda]
+  metal_kernel:
+    source: github
+    repo: quicksilver-ai/quicksilver
+    rev: "${PIN_SHA}"
+    endpoints: [metal]
+libs:
+  common_lib:
+    source: github
+    repo: quicksilver-ai/quicksilver
+    rev: "${PIN_SHA}"
 YAML
   cat > quickpack.lock <<YAML
 version: 5
@@ -950,6 +950,7 @@ sections:
           - from: "root:r3-publish-multi"
             want: "rev:${PIN_SHA}"
 YAML
+  python3 "$repo_root/scripts/ci/seal-fixture-lock.py" .
   # Mirror installed store digest in `.quickpack/.qpk-lock` (both sections match on-disk
   # `common_lib` while `quickpack.lock` pins `OTHER_TREE_SHA` under cuda) and commit
   # generated `THIRD_PARTY_NOTICES.md` for metal so publish's notices parity check passes.
@@ -959,7 +960,7 @@ YAML
   git -c user.name=fixture -c user.email=fixture@example.invalid add quickpack.yaml quickpack.lock LICENSE THIRD_PARTY_NOTICES.md .quickpack/.qpk-lock .quickpack/libs/common_lib/LICENSE .quickpack/kernels/metal_kernel/LICENSE
   git -c user.name=fixture -c user.email=fixture@example.invalid commit -qm init
 
-  "$qpk" publish --check --device "$work/profiles/apple9.yaml" >"$work/cmd.log" 2>&1
+  run_qpk_quiet "$qpk" publish --check --device "$work/profiles/apple9.yaml"
   grep -Fq "sections not covered: cuda/linux/x86_64" "$work/cmd.log"
   grep -Fq "ok v1.0.0 (.)" "$work/cmd.log"
 
