@@ -1943,6 +1943,8 @@ pub fn coverRegularFileWithReader(
         if (policy.?.findMatchingWaiver(ctx.package_name, entry.rel_path, &hex)) |w| {
             waived = true;
             try ctx.report.addAppliedWaiver(w);
+        } else {
+            std.debug.print("qpk: the license waiver for '{s}' does not apply, because the file has changed; its sha256 is now {s}\n", .{ entry.rel_path, hex });
         }
     }
 

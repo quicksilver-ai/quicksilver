@@ -680,6 +680,20 @@ pub fn ensurePublishPreflight(
 
     if (default_info.sha) |remote_sha| {
         if (!std.mem.eql(u8, remote_sha, head_sha)) {
+            // The branch can have moved since the checkout, and git cannot compare with a commit it does not have.
+            var fetch_res = tools.run(a, io, .git_publish_remote, .{
+                .git_dir = worktree_top,
+                .git_args = &.{ "fetch", "--quiet", "--no-tags", remote, remote_sha },
+                .env_lookup = tool_env,
+            }) catch |err| return mapToolsErr(err);
+            defer fetch_res.deinit(a);
+            if (!runOk(fetch_res)) {
+                std.debug.print(
+                    "qpk publish --apply: cannot fetch commit {s} of '{s}/{s}' to compare it with HEAD: {s}\n",
+                    .{ remote_sha, remote, default_info.branch, std.mem.trim(u8, fetch_res.stderr, " \t\r\n") },
+                );
+                return error.CommandFailed;
+            }
             var anc_res = tools.run(a, io, .git_publish_remote, .{
                 .git_dir = worktree_top,
                 .git_args = &.{ "merge-base", "--is-ancestor", head_sha, remote_sha },
@@ -2747,6 +2761,8 @@ pub fn validatePublishSigningKeyForRepo(
     return key_fmt;
 }
 
+const DELETE_DRAFT_ADVICE = "qpk publish: a draft resumes only with the files it was made with; delete the draft release '{s}', then publish again (in CI: run all jobs again)\n";
+
 /// Runs Steps 2-5 for ONE package independently: builds archives + metadata + checksums,
 /// checks remote tag/release state, creates & pushes signed annotated tag, creates/resumes
 /// draft release, uploads assets, re-downloads & verifies every digest, and flips public.
@@ -3086,16 +3102,16 @@ pub fn publishPackageRelease(
                     }
                     const exp_sha = matched_expected orelse {
                         std.debug.print(
-                            "qpk publish: existing draft '{s}' contains unexpected asset '{s}'\n",
-                            .{ plan.tag, entry.name },
+                            "qpk publish: existing draft '{s}' contains unexpected asset '{s}'\n" ++ DELETE_DRAFT_ADVICE,
+                            .{ plan.tag, entry.name, plan.tag },
                         );
                         return error.ReleaseAssetMismatch;
                     };
                     const got_sha = try hashFileInDir(a, pre_dir.fd, entry.name);
                     if (!std.mem.eql(u8, &got_sha, &exp_sha)) {
                         std.debug.print(
-                            "qpk publish: existing draft '{s}' asset '{s}' digest differs (draft={s}, local={s})\n",
-                            .{ plan.tag, entry.name, got_sha, exp_sha },
+                            "qpk publish: existing draft '{s}' asset '{s}' digest differs (draft={s}, local={s})\n" ++ DELETE_DRAFT_ADVICE,
+                            .{ plan.tag, entry.name, got_sha, exp_sha, plan.tag },
                         );
                         return error.ReleaseAssetMismatch;
                     }
