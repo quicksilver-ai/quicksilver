@@ -246,11 +246,21 @@ version_of() {
   echo "$ver"
 }
 
+# `qpk publish` reads the same field.
+tag_prefix_of() {
+  local prefix
+  prefix=$(awk '/^  tag_prefix: / {print $2; exit}' "packages/$1/quickpack.yaml")
+  [[ -n "$prefix" ]] || { echo "prepare-qpk-release: no tag_prefix in packages/$1/quickpack.yaml" >&2; return 1; }
+  echo "$prefix"
+}
+
 # The tag says which package it releases. Without a tag (a rehearsal), --package does.
+qpk_prefix=$(tag_prefix_of quickpack)
+qsrv_prefix=$(tag_prefix_of quickserve)
 case "$explicit_tag" in
   "") tag_package="${package:-quickpack}" ;;
-  qpk-v*) tag_package=quickpack ;;
-  qsrv-v*) tag_package=quickserve ;;
+  "$qpk_prefix"-v*) tag_package=quickpack ;;
+  "$qsrv_prefix"-v*) tag_package=quickserve ;;
   *) echo "prepare-qpk-release: tag '$explicit_tag' belongs to no package that this script releases" >&2; exit 1 ;;
 esac
 package="${package:-$tag_package}"
@@ -259,8 +269,8 @@ package="${package:-$tag_package}"
   exit 1
 }
 case "$package" in
-  quickpack) prefix=qpk ;;
-  quickserve) prefix=qsrv ;;
+  quickpack) prefix=$qpk_prefix ;;
+  quickserve) prefix=$qsrv_prefix ;;
   *) echo "prepare-qpk-release: unknown package '$package'" >&2; exit 1 ;;
 esac
 version=$(version_of "$package")
@@ -328,15 +338,18 @@ if [[ "$package" == quickpack ]]; then
   git show HEAD:scripts/install-qpk.sh > "$dist/install-qpk.sh"
   chmod 0755 "$dist/install-qpk.sh"
   other_assets+=(install-qpk.sh)
+  native=$(cat "$native_json")
 else
   # package-qsrv.sh writes a receipt beside each archive. `qpk publish` reads it for the platform.
-  python3 - "$dist" "${archives[@]}" <<'PY'
+  # The digests checked here go into provenance.json. The receipts in --native-json are about the qpk archives.
+  native=$(python3 - "$dist" "${archives[@]}" <<'PY'
 import hashlib
 import json
 import pathlib
 import sys
 
 dist = pathlib.Path(sys.argv[1])
+native = {}
 for name in sys.argv[2:]:
     try:
         meta = json.loads((dist / f"{name}.meta.json").read_text())
@@ -346,7 +359,10 @@ for name in sys.argv[2:]:
     os_label = {"macos": "darwin", "linux": "linux"}.get(meta["os"])
     if meta["name"] != name or meta["sha256"] != digest or not name.endswith(f"-{os_label}-{meta['arch']}.tar.gz"):
         sys.exit(f"prepare-qpk-release: {name}.meta.json does not describe {name}")
+    native[f"{os_label}-{meta['arch']}"] = {"archive_sha256": digest}
+print(json.dumps(native, sort_keys=True))
 PY
+)
 fi
 
 repo_slug="${GITHUB_REPOSITORY:-quicksilver-ai/quicksilver}"
@@ -357,13 +373,13 @@ else
   run_url="local-dry-run"
 fi
 
-jq -n --slurpfile native "$native_json" \
+jq -n --argjson native "$native" \
   --arg repository "$repo_slug" \
   --arg tag "$tag" \
   --arg commit "$commit_sha" \
   --arg quickdevice "$device_ver" \
   --arg run "$run_url" \
-  '{$repository,$tag,$commit,$quickdevice,$run,zig:"0.17.1",native:$native[0]}' > "$dist/provenance.json"
+  '{$repository,$tag,$commit,$quickdevice,$run,zig:"0.17.1",$native}' > "$dist/provenance.json"
 jq -e '.repository and .tag and .commit and .quickdevice and .zig == "0.17.1" and .native' "$dist/provenance.json" >/dev/null
 
 expected_tarballs=("${archives[@]}" "$source_archive")

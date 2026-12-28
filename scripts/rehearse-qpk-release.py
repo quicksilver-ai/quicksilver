@@ -41,12 +41,13 @@ def sha256_file(path: str) -> str:
     return h.hexdigest()
 
 
-def parse_yaml_version(path: str) -> str:
+def package_field(repo: str, package: str, field: str) -> str:
+    path = os.path.join(repo, "packages", package, "quickpack.yaml")
     with open(path, "r", encoding="utf-8") as f:
         for line in f:
-            if line.startswith("  version: "):
+            if line.startswith(f"  {field}: "):
                 return line.split()[1].strip()
-    raise AssertionError(f"missing package version in {path}")
+    raise AssertionError(f"missing package {field} in {path}")
 
 
 class RehearsalState:
@@ -317,7 +318,7 @@ def mirror_tokenizer(repo: str, work: str) -> dict[str, str]:
     url = f"https://github.com/{slug}.git"
     mirror = os.path.join(work, "mlx-serve-text.git")
     run_cmd(["git", "init", "-q", "--bare", mirror])
-    run_cmd(["git", "fetch", "-q", "--depth", "1", url, commit], cwd=mirror)
+    run_cmd(["git", "fetch", "-q", "--depth", "1", url, commit], cwd=mirror, env={**os.environ, "GIT_ALLOW_PROTOCOL": "https"})
     # git names a commit by the hash of its content, so this is the pinned content.
     assert run_cmd(["git", "rev-parse", "FETCH_HEAD"], cwd=mirror).stdout.strip() == commit
     run_cmd(["git", "update-ref", "refs/heads/main", commit], cwd=mirror)
@@ -354,10 +355,9 @@ def main():
     for p in prepared.values():
         assert os.path.isfile(p) and os.path.getsize(p) > 0, f"missing prepared asset: {p}"
 
-    qpk_ver = parse_yaml_version(os.path.join(repo, "packages/quickpack/quickpack.yaml"))
-    qd_ver = parse_yaml_version(os.path.join(repo, "packages/quickdevice/quickpack.yaml"))
-    pkg_ver = parse_yaml_version(os.path.join(repo, "packages", package, "quickpack.yaml"))
-    tag = {"quickpack": f"qpk-v{pkg_ver}", "quickserve": f"qsrv-v{pkg_ver}"}[package]
+    qpk_ver = package_field(repo, "quickpack", "version")
+    qd_ver = package_field(repo, "quickdevice", "version")
+    tag = f"{package_field(repo, package, 'tag_prefix')}-v{package_field(repo, package, 'version')}"
 
     work = os.path.realpath(tempfile.mkdtemp(prefix="qpk-release-rehearsal."))
     srv = None

@@ -223,6 +223,23 @@ expect_args "$work/qsrv-args.txt" "$qsrv_dist" quickserve "quickserve-$qsrv_vers
   "qsrv-$qsrv_version-darwin-arm64.tar.gz" "qsrv-$qsrv_version-linux-arm64.tar.gz" "qsrv-$qsrv_version-linux-x86_64.tar.gz" \
   provenance.json
 test -x "$work/extract-bin-qsrv/qpk"
+# The provenance names the archives of its own release: here the digests of the qsrv archives.
+qs_run_python_block python3 - "$qsrv_dist" "qsrv-$qsrv_version" "$dist/provenance.json" "$work/native.json" <<'PY'
+import hashlib
+import json
+import pathlib
+import sys
+
+dist, stem = pathlib.Path(sys.argv[1]), sys.argv[2]
+got = json.loads((dist / "provenance.json").read_text())["native"]
+want = {
+    target: {"archive_sha256": hashlib.sha256((dist / f"{stem}-{target}.tar.gz").read_bytes()).hexdigest()}
+    for target in ("darwin-arm64", "linux-arm64", "linux-x86_64")
+}
+assert got == want, got
+of_qpk = json.loads(pathlib.Path(sys.argv[3]).read_text())["native"]
+assert of_qpk == json.loads(pathlib.Path(sys.argv[4]).read_text()), of_qpk
+PY
 [[ "$(scripts/prepare-qpk-release.sh --print-package --tag "qsrv-v$qsrv_version")" == quickserve ]]
 [[ "$(scripts/prepare-qpk-release.sh --print-package --tag "qpk-v$version")" == quickpack ]]
 
@@ -240,7 +257,6 @@ refuse_qsrv unknown-tag "belongs to no package" "$qsrv_dist" --tag "quickmetal-v
 refuse_qsrv other-package "releases quickserve, not quickpack" "$qsrv_dist" --tag "qsrv-v$qsrv_version" --package quickpack
 refuse_qsrv unknown-package "unknown package 'quicktok'" "$qsrv_dist" --package quicktok
 refuse_qsrv wrong-version "disagrees with packages/quickserve/quickpack.yaml" "$qsrv_dist" --tag "qsrv-v99.0.0"
-refuse_qsrv qpk-version-on-qsrv "disagrees with packages/quickserve/quickpack.yaml" "$qsrv_dist" --tag "qsrv-v$version"
 bad_dist="$work/qsrv-dist-bad"
 cp -R "$qsrv_dist" "$bad_dist"
 cp "$dist/qpk-$version-$host_target.tar.gz" "$bad_dist/"
@@ -249,7 +265,10 @@ rm "$bad_dist/qpk-$version-$host_target.tar.gz"
 cp "$bad_dist/qsrv-$qsrv_version-linux-arm64.tar.gz.meta.json" "$bad_dist/qsrv-$qsrv_version-linux-x86_64.tar.gz.meta.json"
 refuse_qsrv wrong-receipt "does not describe" "$bad_dist" --package quickserve
 rm "$bad_dist/qsrv-$qsrv_version-linux-x86_64.tar.gz.meta.json"
-refuse_qsrv no-receipt "missing" "$bad_dist" --package quickserve
+refuse_qsrv no-receipt "qsrv-$qsrv_version-linux-x86_64.tar.gz.meta.json" "$bad_dist" --package quickserve
+mkdir "$work/qpk-dist-bad"
+cp "$dist"/* "$qsrv_dist/qsrv-$qsrv_version-linux-arm64.tar.gz" "$work/qpk-dist-bad/"
+refuse_qsrv foreign-archive-for-qpk "'qsrv-$qsrv_version-linux-arm64.tar.gz' does not belong to a release of quickpack" "$work/qpk-dist-bad" --package quickpack
 echo "PASS 3a: prepare-qpk-release.sh assembles a release of quickserve and refuses a wrong tag, package, archive or receipt"
 
 # 3b. Verify prepare-qpk-release.sh --print-waivers prints archive-relative pins + findings and NEVER modifies quickpack.yaml.
