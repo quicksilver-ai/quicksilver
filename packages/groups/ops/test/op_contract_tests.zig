@@ -2596,11 +2596,11 @@ test "op_contract: contract-table alignment probe covers every ops and mlx_nax c
     const sdpa_n = try counting_mock.probeAllModuleContracts(ops_host.mlx_nax_sdpa);
     const qmm_n = try counting_mock.probeAllModuleContracts(ops_host.mlx_nax_qmm);
     const stock_n = try counting_mock.probeAllModuleContracts(ops_host.mlx_sdpa_stock);
-    try std.testing.expect(ops_n >= 34);
-    try std.testing.expect(gemm_n >= 2);
-    try std.testing.expect(sdpa_n >= 3);
-    try std.testing.expect(qmm_n >= 2);
-    try std.testing.expect(stock_n >= 4);
+    try std.testing.expectEqual(@as(usize, 34), ops_n);
+    try std.testing.expectEqual(@as(usize, 2), gemm_n);
+    try std.testing.expectEqual(@as(usize, 3), sdpa_n);
+    try std.testing.expectEqual(@as(usize, 2), qmm_n);
+    try std.testing.expectEqual(@as(usize, 4), stock_n);
 
     // End-to-end dispatcher checks on `ops.rmsNorm` (element alignment) and `mlx_nax_qmm.q4G64Mlx`
     // (explicit `.align_bytes = 16` on `.scratch`).

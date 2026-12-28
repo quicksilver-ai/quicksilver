@@ -389,8 +389,8 @@ test "op_contract: contract-table alignment probe covers every llm and kv contra
     const kv = @import("quickgroup_llm_host").kv;
     const llm_n = try counting_mock.probeAllModuleContracts(llm);
     const kv_n = try counting_mock.probeAllModuleContracts(kv);
-    try std.testing.expect(llm_n >= 10);
-    try std.testing.expect(kv_n >= 4);
+    try std.testing.expectEqual(@as(usize, 10), llm_n);
+    try std.testing.expectEqual(@as(usize, 4), kv_n);
 
     // End-to-end dispatcher check on `fusedGateUp`: odd byte_offset refused with 0 dispatches on Metal.
     CountingMock.resetAll();

@@ -502,15 +502,15 @@ test "op_contract: #1358 #1374 1-to-1 MLX v0.33.0 use_split, has_fused_kernel, u
 
 test "op_contract: contract-table alignment probe covers every quickmlx module contract automatically" {
     const sr = quickmlx.mlx.stock_route;
-    try std.testing.expect((try counting_mock.probeAllModuleContracts(quickmlx.custom_kernel)) >= 1);
-    try std.testing.expect((try counting_mock.probeAllModuleContracts(quickmlx.mlx_mxfp)) >= 2);
-    try std.testing.expect((try counting_mock.probeAllModuleContracts(quickmlx.mlx.stock_fft)) >= 1);
-    try std.testing.expect((try counting_mock.probeAllModuleContracts(quickmlx.mlx.stock_gather_qmm)) >= 1);
-    try std.testing.expect((try counting_mock.probeAllModuleContracts(quickmlx.mlx.stock_matmul_ext)) >= 13);
-    try std.testing.expect((try counting_mock.probeAllModuleContracts(quickmlx.mlx.stock_qqmm)) >= 6);
-    try std.testing.expect((try counting_mock.probeAllModuleContracts(sr)) >= 21);
+    try std.testing.expectEqual(@as(usize, 1), try counting_mock.probeAllModuleContracts(quickmlx.custom_kernel));
+    try std.testing.expectEqual(@as(usize, 2), try counting_mock.probeAllModuleContracts(quickmlx.mlx_mxfp));
+    try std.testing.expectEqual(@as(usize, 1), try counting_mock.probeAllModuleContracts(quickmlx.mlx.stock_fft));
+    try std.testing.expectEqual(@as(usize, 1), try counting_mock.probeAllModuleContracts(quickmlx.mlx.stock_gather_qmm));
+    try std.testing.expectEqual(@as(usize, 13), try counting_mock.probeAllModuleContracts(quickmlx.mlx.stock_matmul_ext));
+    try std.testing.expectEqual(@as(usize, 6), try counting_mock.probeAllModuleContracts(quickmlx.mlx.stock_qqmm));
+    try std.testing.expectEqual(@as(usize, 21), try counting_mock.probeAllModuleContracts(sr));
     inline for (std.enums.values(sr.FloatDType)) |fdt| {
-        try std.testing.expect((try counting_mock.probeAllModuleContracts(sr.MatmulContracts(fdt))) >= 6);
+        try std.testing.expectEqual(@as(usize, 6), try counting_mock.probeAllModuleContracts(sr.MatmulContracts(fdt)));
     }
-    try std.testing.expect((try counting_mock.probeAllModuleContracts(sr.Complex64MatmulContracts)) >= 4);
+    try std.testing.expectEqual(@as(usize, 4), try counting_mock.probeAllModuleContracts(sr.Complex64MatmulContracts));
 }
