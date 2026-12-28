@@ -476,6 +476,13 @@ pub const computed_allow = [_]Allow{
         .remover = "ZC2 / c_abi_symbols",
     },
     .{
+        .site = .{ .path = "packages/quickmlx/src/c_abi.zig", .decl = "cFunctions" },
+        .name = "@field",
+        .count = 1,
+        .reason = "comptime list of the mlx_* function types that a test compares with the mlx-c headers (#2063)",
+        .remover = "none: completeness check of the mlx_* export list",
+    },
+    .{
         .site = .{ .path = "packages/quickmlx/src/compile_trace.zig", .decl = "declared" },
         .name = "@field",
         .count = 2,

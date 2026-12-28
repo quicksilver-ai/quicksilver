@@ -5927,8 +5927,10 @@ pub fn build(b: *std.Build) void {
             .{ .name = "build_options", .module = opts.createModule() },
         },
     });
+    c_abi_test_mod.addAnonymousImport("mlx-c.tsv", .{ .root_source_file = b.path("scripts/abi/mlx-c.tsv") });
     const c_abi_tests = addQsTest(b, "quicksilver-c-abi-test", c_abi_test_mod, filters);
-    test_step.dependOn(&b.addRunArtifact(c_abi_tests).step);
+    const run_c_abi_tests = b.addRunArtifact(c_abi_tests);
+    test_step.dependOn(&run_c_abi_tests.step);
 
     // Per-export C-ABI last-error tests + build-time artifact symbol audit for `libquicksilver`.
     const ext_cabi_test_opts = b.addOptions();
@@ -6047,6 +6049,7 @@ pub fn build(b: *std.Build) void {
     run_mlx_cabi_audit.addArg("--mlx-abi");
     test_step.dependOn(&run_mlx_cabi_audit.step);
     const cabi_audit_step = b.step("cabi-audit", "Audit libquicksilver (default and -Dexport-mlx-abi=true) and libquickengine exported symbols");
+    cabi_audit_step.dependOn(&run_c_abi_tests.step);
     cabi_audit_step.dependOn(&run_ext_cabi_audit_unit_tests.step);
     cabi_audit_step.dependOn(&run_ext_cabi_audit.step);
     cabi_audit_step.dependOn(&run_mlx_cabi_audit.step);

@@ -160,7 +160,7 @@ The library always exports the Quicksilver C ABI. `src/c_abi.zig` owns the core 
 
 `zig build cabi-audit` checks these exports. It audits the symbol table of the built library, and checks every `qs_*` prototype in `include/quicksilver_ext.h` against the Zig signature. `zig build test` runs the same audit.
 
-With `-Dexport-mlx-abi=true`, the library also exports a partial `mlx_*` C ABI. The flag defaults to `false`, so a plugin loaded into a `libmlxc` host has no duplicate symbols. `packages/quickmlx/src/exports.zig` owns the `mlx_*` set. `packages/quickmlx/src/c_abi.zig` adds local extensions, such as `mlx_slice_update_inplace` and `mlx_empty`. `scripts/check-mlx-abi.sh` checks the set. After you change native functions, run `python3 scripts/abi/generate.py --write` and review the generated exports against the pinned header manifest.
+With `-Dexport-mlx-abi=true`, the library also exports a partial `mlx_*` C ABI. The flag defaults to `false`, so a plugin loaded into a `libmlxc` host has no duplicate symbols. `packages/quickmlx/src/exports.zig` owns the `mlx_*` set. `packages/quickmlx/src/c_abi.zig` adds local extensions, such as `mlx_slice_update_inplace` and `mlx_empty`. `scripts/check-mlx-abi.sh` checks the set. When you add a native function that `mlx-c` has, add its name to `exports.zig`. `zig build cabi-audit` runs a test in `c_abi.zig` that compares the names and the function types with the pinned header manifest (`scripts/abi/mlx-c.tsv`).
 
 `QS_DTYPE_BFLOAT16` is `11` in `include/quicksilver_ext.h`, but `mlx_dtype` gives `bfloat16` the value `12`. The compatibility layer maps between them.
 
