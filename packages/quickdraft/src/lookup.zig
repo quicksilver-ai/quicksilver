@@ -29,6 +29,8 @@ pub const MAX_DRAFT_STRONG: u32 = 14;
 /// A 16-token agreement marks a quoted/copied span.
 pub const STRONG_SUFFIX: u32 = 16;
 pub const SUFFIX_CAP: u32 = 64;
+/// Longest copy a lookup drafts.
+pub const MAX_COPY: usize = 16;
 /// Maximum earlier occurrences `matchBest` compares per query.
 pub const CANDIDATES: u32 = 8;
 /// Per-draft MTP head cost, in `verifyCost` units; lookup drafts are free.
@@ -72,10 +74,52 @@ pub fn driftStep(ema: f32) f32 {
 
 /// Borrowed continuation match from `SuffixIndex`.
 pub const SuffixMatch = struct {
-    /// Borrowed slice into `SuffixIndex.toks` (invalidated by subsequent mutating calls).
+    /// Borrowed slice into `SuffixIndex.toks` or `SuffixIndex.copy` (invalidated by subsequent mutating/copy calls).
     draft: []const u32,
-    /// Number of tokens the matched site and current tail agree on going back (capped at `SUFFIX_CAP`).
+    /// Where the draft starts in the index.
+    start: usize = 0,
+    /// Number of tokens the matched site and current tail agree on going back.
+    /// `matchBest` stops counting at `SUFFIX_CAP`; a followed `Passage` counts on, replaced tokens included.
     suffix: u32,
+};
+
+/// The earlier passage a reply copies, followed past a single token the reply replaces, as a rename does.
+/// Ported verbatim from `mlx-serve` `src/engines/mlx/spec/mtp_lookup.zig:Passage`.
+pub const Passage = struct {
+    /// Where in the index the reply's next token is expected. Null when it copies nothing.
+    at: ?usize = null,
+    suffix: u32 = 0,
+    /// The last token that differed, until `SURE` after it agree: an insertion or a deletion does not get that far.
+    changed: ?struct { old: u32, new: u32, agreed: u32 = 0 } = null,
+
+    pub const SURE: u32 = 2;
+    pub const Replaced = std.AutoHashMapUnmanaged(u32, u32);
+
+    fn read(p: *const Passage, known: *const Replaced, old: u32) u32 {
+        if (p.changed) |c| if (c.old == old) return c.new;
+        return known.get(old) orelse old;
+    }
+
+    fn sure(p: *const Passage) bool {
+        return if (p.changed) |c| c.agreed >= SURE else true;
+    }
+
+    /// The passage after the reply's token `id`.
+    fn after(p: *const Passage, known: *const Replaced, toks: []const u32, id: u32) Passage {
+        const at = p.at orelse return .{};
+        if (at >= toks.len) return .{};
+        const old = toks[at];
+        var next: Passage = .{ .at = at + 1, .suffix = p.suffix + 1, .changed = p.changed };
+        if (p.read(known, old) == id) {
+            // The new token again where it always stood says nothing: after a deletion a run of it agrees too.
+            if (next.changed) |*c| c.agreed += @intFromBool(old != c.new);
+        } else {
+            if (!p.sure()) return .{};
+            // A replaced token that comes back as it was is known at once.
+            next.changed = .{ .old = old, .new = id, .agreed = if (old == id) SURE else 0 };
+        }
+        return next;
+    }
 };
 
 /// Result of a variable-order tail lookup (`lookupTail`, used by the `qd_ngram_*` C ABI).
@@ -102,6 +146,10 @@ pub const SuffixIndex = struct {
     allocator: std.mem.Allocator,
     cfg: SuffixIndexConfig = .{},
     toks: std.ArrayList(u32) = .empty,
+    passage: Passage = .{},
+    /// What the reply wrote in place of a token of the passages it copied.
+    replaced: Passage.Replaced = .empty,
+    copy: [MAX_COPY]u32 = undefined,
     /// 4-gram -> position of the token after its latest occurrence.
     next: std.AutoHashMapUnmanaged(u128, u32) = .empty,
     /// Position of the token after an earlier occurrence of the same 4-gram, by position of the later one.
@@ -123,6 +171,7 @@ pub const SuffixIndex = struct {
     }
 
     pub fn deinit(self: *SuffixIndex) void {
+        self.replaced.deinit(self.allocator);
         self.toks.deinit(self.allocator);
         self.next.deinit(self.allocator);
         self.prev.deinit(self.allocator);
@@ -130,6 +179,8 @@ pub const SuffixIndex = struct {
     }
 
     pub fn reset(self: *SuffixIndex) void {
+        self.passage = .{};
+        self.replaced.clearRetainingCapacity();
         self.toks.clearRetainingCapacity();
         self.next.clearRetainingCapacity();
         self.prev.clearRetainingCapacity();
@@ -186,6 +237,8 @@ pub const SuffixIndex = struct {
         if (ids.len == 0) return;
         if (self.cfg.max_tokens) |cap| {
             if (cap == 0) {
+                self.passage = .{};
+                self.replaced.clearRetainingCapacity();
                 self.toks.clearRetainingCapacity();
                 self.next.clearRetainingCapacity();
                 self.prev.clearRetainingCapacity();
@@ -210,6 +263,9 @@ pub const SuffixIndex = struct {
                     self.toks.shrinkRetainingCapacity(keep_old);
                     self.toks.appendSliceAssumeCapacity(ids);
                 }
+                // Indices shifted on eviction: drop any stale passage cursor cleanly.
+                self.passage = .{};
+                self.replaced.clearRetainingCapacity();
                 self.rebuildIndexAssumeCapacity();
                 return;
             }
@@ -222,7 +278,11 @@ pub const SuffixIndex = struct {
             const new_grams = new_len - @max(self.toks.items.len, NGRAM);
             self.next.ensureUnusedCapacity(self.allocator, @intCast(new_grams)) catch return LookupError.OutOfMemory;
         }
+        if (self.passage.at != null) {
+            self.replaced.ensureUnusedCapacity(self.allocator, @intCast(ids.len)) catch return LookupError.OutOfMemory;
+        }
         for (ids) |id| {
+            self.followAssumeCapacity(id);
             self.toks.appendAssumeCapacity(id);
             const n = self.toks.items.len;
             if (n <= NGRAM) continue;
@@ -232,6 +292,39 @@ pub const SuffixIndex = struct {
             self.prev.items[n - 1] = if (gop.found_existing) gop.value_ptr.* else none;
             gop.value_ptr.* = @intCast(n - 1);
         }
+    }
+
+    fn followAssumeCapacity(self: *SuffixIndex, id: u32) void {
+        if (self.passage.at == null) return;
+        self.passage = self.passage.after(&self.replaced, self.toks.items, id);
+        const c = self.passage.changed orelse return;
+        if (!self.passage.sure()) return;
+        self.replaced.putAssumeCapacity(c.old, c.new);
+        self.passage.changed = null;
+    }
+
+    /// Whether the committed reply copies an earlier passage that goes on.
+    pub fn copying(self: *const SuffixIndex) bool {
+        const at = self.passage.at orelse return false;
+        return at < self.toks.items.len and self.passage.sure();
+    }
+
+    /// The reply's likely continuation after `t1` (not yet committed): that of the passage it copies, with the tokens it
+    /// replaced there, or of an earlier occurrence that agrees `min_suffix` tokens back and is the passage from then on.
+    /// Ask about the token that is committed next.
+    pub fn copyAfter(self: *SuffixIndex, t1: u32, max_draft: u32, min_suffix: u32) ?SuffixMatch {
+        const toks = self.toks.items;
+        var p = self.passage.after(&self.replaced, toks, t1);
+        if (p.at == null or p.at.? >= toks.len or !p.sure() or p.suffix < min_suffix) {
+            const m = self.matchBest(t1, max_draft) orelse return null;
+            if (m.suffix < min_suffix) return null;
+            self.passage = .{ .at = m.start - 1, .suffix = m.suffix - 1 };
+            p = self.passage.after(&self.replaced, toks, t1);
+        }
+        const from = toks[p.at.?..];
+        const n = @min(from.len, max_draft, MAX_COPY);
+        for (self.copy[0..n], from[0..n]) |*id, old| id.* = p.read(&self.replaced, old);
+        return .{ .draft = self.copy[0..n], .start = p.at.?, .suffix = p.suffix };
     }
 
     fn rebuildIndexAssumeCapacity(self: *SuffixIndex) void {
@@ -258,7 +351,7 @@ pub const SuffixIndex = struct {
         const t = toks[toks.len - (NGRAM - 1) ..];
         const p: usize = self.next.get(key(t[0], t[1], t[2], t1)) orelse return null;
         const suffix = agreement(toks, p, t1);
-        return .{ .draft = toks[p..@min(p + max_draft, toks.len)], .suffix = suffix };
+        return .{ .draft = toks[p..@min(p + max_draft, toks.len)], .start = p, .suffix = suffix };
     }
 
     /// `match` over the last `CANDIDATES` occurrences of the 4-gram: the occurrence agreeing
@@ -396,7 +489,7 @@ pub const SuffixIndex = struct {
         while (seen < CANDIDATES) : (seen += 1) {
             const suffix = agreement(toks, p, t1);
             if (best == null or suffix > best.?.suffix) {
-                best = .{ .draft = toks[p..@min(p + max_draft, toks.len)], .suffix = suffix };
+                best = .{ .draft = toks[p..@min(p + max_draft, toks.len)], .start = p, .suffix = suffix };
             }
             if (suffix >= SUFFIX_CAP or p >= self.prev.items.len or self.prev.items[p] == none) break;
             p = self.prev.items[p];
