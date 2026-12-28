@@ -1771,6 +1771,9 @@ pub fn isSuccessfulDownloadHttpCode(raw: []const u8, allow_206: bool) bool {
 }
 
 const CURL_FLAGS = [_][]const u8{ "-q", "-fsS", "-g", "-L", "--connect-timeout", "30", "--speed-limit", "1024", "--speed-time", "60" };
+/// For the response headers in the output. Without the second flag, the answer of an HTTPS proxy comes first and looks
+/// like the response.
+const CURL_HEADER_FLAGS = [_][]const u8{ "-i", "--suppress-connect-headers" };
 
 /// Runs an external tool according to its comptime `Purpose` policy row.
 pub fn run(allocator: Allocator, io: std.Io, purpose: Purpose, args: Args) Error!RunResult {
@@ -1835,10 +1838,7 @@ pub fn run(allocator: Allocator, io: std.Io, purpose: Purpose, args: Args) Error
             // `.github_api` omits `-f` and adds `-i` so `release_fetch.zig` distinguishes HTTP 404
             // from 403/5xx (fail-closed) and follows `Link: <...>; rel="next"` pagination headers.
             const curl_base_flags: []const []const u8 = if (purpose == .github_api)
-                &.{
-                    "-q",
-                    "-sS",
-                    "-i",
+                &([_][]const u8{ "-q", "-sS" } ++ CURL_HEADER_FLAGS ++ [_][]const u8{
                     "-g",
                     "-L",
                     "-H",
@@ -1851,10 +1851,9 @@ pub fn run(allocator: Allocator, io: std.Io, purpose: Purpose, args: Args) Error
                     "1024",
                     "--speed-time",
                     "60",
-                }
+                })
             else if (args.include_headers)
-                // Without the last flag, the answer of an HTTPS proxy comes first and looks like the response.
-                &(CURL_FLAGS ++ [_][]const u8{ "-i", "--suppress-connect-headers" })
+                &(CURL_FLAGS ++ CURL_HEADER_FLAGS)
             else
                 &CURL_FLAGS;
             try argv.appendSlice(allocator, curl_base_flags);

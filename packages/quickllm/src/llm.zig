@@ -715,6 +715,7 @@ pub const Step = struct {
     /// restores the scratch arena mark. Returns `Error.Busy` (preserving `self.mark` and
     /// `self.step_kv_lease`) if called off the ledger's owner thread or if another uncommitted
     /// command buffer still holds `scratch`.
+    /// If the submitted work failed and `wait` has not reported it, `finish` returns that error after the teardown.
     pub fn finish(self: *Step) Error!void {
         if (self.capture_graph) |g| {
             if (self.capture_active) {
@@ -757,6 +758,7 @@ pub const Step = struct {
             try self.scratch.restore(m);
             self.mark = null;
         }
+        if (wait_res) |res| _ = try res;
     }
 
     /// Cancels unsubmitted work. A submitted step must drain before arena reuse.
