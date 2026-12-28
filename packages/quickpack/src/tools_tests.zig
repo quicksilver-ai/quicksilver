@@ -1798,6 +1798,8 @@ test "tools (#1549): github_api GH_TOKEN wins over GITHUB_TOKEN, empty GH_TOKEN 
         \\printf '%s\n' "$@" > "{s}/curl.argv"
         \\env > "{s}/curl.env"
         \\cat > "{s}/curl.stdin"
+        \\# Like curl behind an HTTPS proxy: its answer comes first, unless the flag is there.
+        \\case " $* " in *" --suppress-connect-headers "*) ;; *) printf 'HTTP/1.1 200 Connection established\r\n\r\n' ;; esac
         \\printf 'HTTP/1.1 200 OK\r\n\r\n[]'
         \\
     , .{ abs_root, abs_root, abs_root });
@@ -1822,6 +1824,7 @@ test "tools (#1549): github_api GH_TOKEN wins over GITHUB_TOKEN, empty GH_TOKEN 
             .env_lookup = lookup,
         });
         defer res.deinit(a);
+        try std.testing.expectEqualStrings("HTTP/1.1 200 OK\r\n\r\n[]", res.stdout);
 
         const stdin_txt = try tmp.dir.readFileAlloc(io, "curl.stdin", a, .limited(4096));
         defer a.free(stdin_txt);
