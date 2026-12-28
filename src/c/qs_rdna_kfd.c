@@ -1,6 +1,8 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: Apache-2.0 AND MIT
+// Copyright 2026 Quicksilver Contributors (Apache-2.0)
+// Ported from ROCm/plasm 63fd4bb (Copyright (C) 2026 Advanced Micro Devices, Inc., MIT License).
 // Direct Linux x86_64 AMDKFD PM4 compute-queue syscall shim for RDNA 3.5 (gfx1151) and RDNA 4 (gfx1201).
-// Uses public Linux kernel UAPI (include/uapi/linux/kfd_ioctl.h, include/uapi/drm/amdgpu_drm.h) verbatim from ROCm/plasm 63fd4bb.
+// Uses public Linux kernel UAPI (include/uapi/linux/kfd_ioctl.h, include/uapi/drm/amdgpu_drm.h).
 
 #if defined(__linux__) && defined(__x86_64__)
 
@@ -20,6 +22,10 @@
 #include <time.h>
 #include <unistd.h>
 
+#ifndef MAP_FIXED_NOREPLACE
+#define MAP_FIXED_NOREPLACE 0x100000
+#endif
+
 #define QS_AMDKFD_IOC_CREATE_QUEUE            0xc0604b02U
 #define QS_AMDKFD_IOC_DESTROY_QUEUE           0xc0084b03U
 #define QS_AMDKFD_IOC_CREATE_EVENT            0xc0204b08U
@@ -36,6 +42,7 @@
 #define QS_KFD_IOC_EVENT_MEMORY               8U
 #define QS_KFD_IOC_WAIT_RESULT_COMPLETE       0U
 #define QS_KFD_QUEUE_TYPE_COMPUTE             0U
+#define QS_KFD_HEAP_FB_PUBLIC                 1ULL
 
 #define QS_KFD_MEM_MMIO_REMAP                 0x00000010U
 #define QS_KFD_MEM_COHERENT                   0x04000000U
@@ -50,7 +57,6 @@
 #define QS_AMDGPU_VA_OP_MAP                   1U
 #define QS_AMDGPU_VA_OP_UNMAP                 2U
 #define QS_AMDGPU_VM_PAGE_READABLE            (1U << 1)
-
 
 typedef struct {
     uint32_t drm_fd;
@@ -176,59 +182,51 @@ static int find_prop_u64(const char *text, const char *key, uint64_t *out) {
     return 0;
 }
 
-int qs_kfd_probe_gfx1151(qs_kfd_node_props_t *out) {
-    char path[160];
-    char buf[8192];
-    if (!out) return 0;
-    for (unsigned idx = 0; idx < 64; ++idx) {
-        snprintf(path, sizeof(path), "/sys/class/kfd/kfd/topology/nodes/%u/gpu_id", idx);
-        if (read_small_file(path, buf, 64) <= 0) break;
-        unsigned long gid = strtoul(buf, NULL, 10);
-        if (gid == 0) continue;
+// Lookup marketing name from standard libdrm amdgpu.ids using the DRM render node's PCI device & revision,
+// matching libdrm_amdgpu / ROCr HSA_AMD_AGENT_INFO_PRODUCT_NAME without hardcoding board names.
+static void lookup_amdgpu_product_name(uint32_t drm_render_minor, char out[64]) {
+    out[0] = '\0';
+    char path[128], buf[64];
+    snprintf(path, sizeof(path), "/sys/class/drm/renderD%u/device/device", drm_render_minor);
+    if (read_small_file(path, buf, sizeof(buf)) <= 0) return;
+    unsigned long dev_id = strtoul(buf, NULL, 16);
+    snprintf(path, sizeof(path), "/sys/class/drm/renderD%u/device/revision", drm_render_minor);
+    if (read_small_file(path, buf, sizeof(buf)) <= 0) return;
+    unsigned long rev_id = strtoul(buf, NULL, 16);
 
-        snprintf(path, sizeof(path), "/sys/class/kfd/kfd/topology/nodes/%u/properties", idx);
-        if (read_small_file(path, buf, sizeof(buf)) <= 0) continue;
-
-        uint64_t gfxv = 0;
-        if (!find_prop_u64(buf, "gfx_target_version", &gfxv) || gfxv != 110501ULL) continue;
-
-        uint64_t cwsr_size = 0, ctl_stack = 0, num_xcc = 1, simd_count = 0, simd_per_cu = 2;
-        uint64_t render_minor = 0, loc_id = 0, domain = 0;
-        if (!find_prop_u64(buf, "cwsr_size", &cwsr_size)) return 0;
-        if (!find_prop_u64(buf, "ctl_stack_size", &ctl_stack)) return 0;
-        (void)find_prop_u64(buf, "num_xcc", &num_xcc);
-        if (num_xcc == 0) num_xcc = 1;
-        if (!find_prop_u64(buf, "simd_count", &simd_count)) return 0;
-        (void)find_prop_u64(buf, "simd_per_cu", &simd_per_cu);
-        if (simd_per_cu == 0) simd_per_cu = 2;
-        if (!find_prop_u64(buf, "drm_render_minor", &render_minor)) return 0;
-        (void)find_prop_u64(buf, "location_id", &loc_id);
-        (void)find_prop_u64(buf, "domain", &domain);
-
-        memset(out, 0, sizeof(*out));
-        out->gpu_id = (uint32_t)gid;
-        out->gfx_ver = (uint32_t)gfxv;
-        out->cwsr_size = (uint32_t)cwsr_size;
-        out->ctl_stack_size = (uint32_t)ctl_stack;
-        out->num_xcc = (uint32_t)num_xcc;
-        out->simd_count = (uint32_t)simd_count;
-        out->simd_per_cu = (uint32_t)simd_per_cu;
-        out->drm_render_minor = (uint32_t)render_minor;
-        out->location_id = (uint32_t)loc_id;
-        out->domain = (uint32_t)domain;
-
-        snprintf(path, sizeof(path), "/sys/class/kfd/kfd/topology/nodes/%u/mem_banks/0/properties", idx);
-        if (read_small_file(path, buf, 1024) > 0) {
-            uint64_t sz = 0;
-            if (find_prop_u64(buf, "size_in_bytes", &sz)) {
-                out->mem_bytes = sz;
-            }
-        }
-        return 1;
+    static const char *const k_ids_paths[] = {
+        "/usr/share/libdrm/amdgpu.ids",
+        "/usr/local/share/libdrm/amdgpu.ids",
+        "/opt/rocm/share/libdrm/amdgpu.ids",
+    };
+    FILE *fp = NULL;
+    for (size_t i = 0; i < sizeof(k_ids_paths) / sizeof(k_ids_paths[0]); ++i) {
+        fp = fopen(k_ids_paths[i], "r");
+        if (fp) break;
     }
-    return 0;
-}
+    if (!fp) return;
 
+    char line[256];
+    while (fgets(line, sizeof(line), fp)) {
+        if (line[0] == '#' || line[0] == '\n') continue;
+        unsigned int d = 0, r = 0;
+        char *c1 = strchr(line, ',');
+        if (!c1) continue;
+        char *c2 = strchr(c1 + 1, ',');
+        if (!c2) continue;
+        if (sscanf(line, "%x", &d) != 1 || sscanf(c1 + 1, "%x", &r) != 1) continue;
+        if (d == (unsigned int)dev_id && r == (unsigned int)rev_id) {
+            const char *name = c2 + 1;
+            while (*name == ' ' || *name == '\t') ++name;
+            size_t n = strcspn(name, "\r\n");
+            if (n >= 64) n = 63;
+            memcpy(out, name, n);
+            out[n] = '\0';
+            break;
+        }
+    }
+    fclose(fp);
+}
 
 int qs_kfd_probe_rdna(int device_ordinal, qs_kfd_node_props_t *out) {
     char path[160];
@@ -281,11 +279,15 @@ int qs_kfd_probe_rdna(int device_ordinal, qs_kfd_node_props_t *out) {
 
         snprintf(path, sizeof(path), "/sys/class/kfd/kfd/topology/nodes/%u/mem_banks/0/properties", idx);
         if (read_small_file(path, buf, 1024) > 0) {
-            uint64_t sz = 0;
+            uint64_t sz = 0, heap_type = 0;
             if (find_prop_u64(buf, "size_in_bytes", &sz)) {
                 out->mem_bytes = sz;
             }
+            if (find_prop_u64(buf, "heap_type", &heap_type) && heap_type == QS_KFD_HEAP_FB_PUBLIC) {
+                out->large_bar = 1;
+            }
         }
+        lookup_amdgpu_product_name(out->drm_render_minor, out->product_name);
         return 1;
     }
     return 0;
@@ -419,16 +421,6 @@ void qs_kfd_unmap_hdp(int fd_kfd, void *ptr, uint64_t handle) {
     }
 }
 
-int qs_kfd_open_and_acquire_vm(
-    uint32_t drm_render_minor,
-    uint32_t gpu_id,
-    int *out_fd_kfd,
-    int *out_fd_drm,
-    int *out_errno
-) {
-    return qs_kfd_open_and_acquire_vm_ex(drm_render_minor, gpu_id, 0, out_fd_kfd, out_fd_drm, out_errno);
-}
-
 int qs_kfd_create_mem_event(int fd_kfd, uint32_t *out_event_id) {
     qs_kfd_create_event_args_t ev;
     memset(&ev, 0, sizeof(ev));
@@ -548,8 +540,9 @@ int qs_kfd_alloc_at(
     if (ioctl(fd_kfd, (unsigned long)QS_AMDKFD_IOC_ALLOC_MEMORY_OF_GPU, &a) != 0) return -1;
 
     if (map_cpu) {
-        void *p = mmap((void *)(uintptr_t)va, size, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, fd_drm, (off_t)a.mmap_offset);
+        void *p = mmap((void *)(uintptr_t)va, size, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED_NOREPLACE, fd_drm, (off_t)a.mmap_offset);
         if (p == MAP_FAILED || (uint64_t)(uintptr_t)p != va) {
+            if (p != MAP_FAILED) (void)munmap(p, size);
             qs_kfd_free_mem_args_t f = { a.handle };
             (void)ioctl(fd_kfd, (unsigned long)QS_AMDKFD_IOC_FREE_MEMORY_OF_GPU, &f);
             return -2;

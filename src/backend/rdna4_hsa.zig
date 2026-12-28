@@ -181,7 +181,6 @@ const Device = struct {
     lib_image: ?plugin_boundary.Image = null,
     rt: hsa.HsaRuntime = undefined,
     kfd: ?*kfd_pm4.Context = null,
-    kfd_submit_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER,
     gpu: hsa.Agent = .{},
     cpu: hsa.Agent = .{},
     kernarg_region: hsa.Region = .{},
@@ -502,9 +501,12 @@ fn deviceInitDefault(cfg: hal.BackendConfig, out_info: *hal.DeviceInfo) Error!H 
             },
         };
         if (dev_ord_opt) |dev_ord| {
-            const kfd_opt = kfd_pm4.Context.tryInitOrdinal(dev_ord, out_info) catch |err| {
-                std.log.warn("rdna4_hsa: direct KFD PM4 init failed ({s}): {s}", .{ @errorName(err), hsa.lastError() });
-                if (transport == .pm4) return err;
+            var acquired_vm = false;
+            const kfd_opt = kfd_pm4.Context.tryInitOrdinal(dev_ord, out_info, &acquired_vm) catch |err| {
+                std.log.warn("rdna4_hsa: direct KFD PM4 init failed (acquired_vm={}, err={s}): {s}", .{ acquired_vm, @errorName(err), hsa.lastError() });
+                // Once AMDKFD_IOC_ACQUIRE_VM has bound the process mm_struct, ROCr hsa_init() cannot
+                // acquire the VM (returns HSA_STATUS_ERROR_OUT_OF_RESOURCES); fail closed with the clear PM4 error.
+                if (transport == .pm4 or acquired_vm) return err;
                 return initWithLiveHsa(cfg, out_info);
             };
             if (kfd_opt) |kfd| {
@@ -1372,8 +1374,8 @@ const Command = struct {
         if (c.stream.stream_owner_tid.load(.acquire) == tid) {
             return hsa.fail(Error.CommandBufferCommitFailed, "streaming command buffer already open on this thread", .{});
         }
-        if (c.stream.d.kfd != null) {
-            _ = std.c.pthread_mutex_lock(&c.stream.d.kfd_submit_mu);
+        if (c.stream.d.kfd) |kfd| {
+            try kfd.tryAcquireSubmit(tid);
         }
         _ = std.c.pthread_mutex_lock(&c.stream.submit_mu);
         c.stream.stream_owner_tid.store(tid, .release);
@@ -1385,8 +1387,8 @@ const Command = struct {
             c.stream_locked = false;
             c.stream.stream_owner_tid.store(0, .release);
             _ = std.c.pthread_mutex_unlock(&c.stream.submit_mu);
-            if (c.stream.d.kfd != null) {
-                _ = std.c.pthread_mutex_unlock(&c.stream.d.kfd_submit_mu);
+            if (c.stream.d.kfd) |kfd| {
+                kfd.releaseSubmit();
             }
         }
     }
@@ -1483,7 +1485,7 @@ const Command = struct {
         if (c.kfd_fence_seq != 0) {
             const d = c.stream.d;
             const kfd = d.kfd.?;
-            const done = kfd.waitFence(c.kfd_fence_seq, c.kfd_fence_wptr, d.dispatch_timeout_ns, false);
+            const done = kfd.waitFence(c.kfd_fence_seq, c.kfd_fence_wptr, d.dispatch_timeout_ns, spin_ns, false, false);
             c.end_ns = monotonicNs();
             c.completed = true;
             if (!done) {
@@ -2032,7 +2034,8 @@ fn cmdCommitAsync(p: H) Error!void {
     }
     if (c.failure) |err| return err;
     const s = c.stream;
-    if (s.stream_owner_tid.load(.acquire) == Stream.currentThreadTag()) {
+    const tid = Stream.currentThreadTag();
+    if (s.stream_owner_tid.load(.acquire) == tid or (s.d.kfd != null and s.d.kfd.?.isSubmitOwnedBy(tid))) {
         c.failure = hsa.fail(Error.CommandBufferCommitFailed, "cannot commit normal command buffer on thread with open streaming command buffer", .{});
         return c.failure.?;
     }
@@ -2061,8 +2064,8 @@ fn cmdCommitAsync(p: H) Error!void {
     }
 
     if (d.kfd) |kfd| {
-        _ = std.c.pthread_mutex_lock(&d.kfd_submit_mu);
-        defer _ = std.c.pthread_mutex_unlock(&d.kfd_submit_mu);
+        try kfd.tryAcquireSubmit(tid);
+        defer kfd.releaseSubmit();
         _ = std.c.pthread_mutex_lock(&s.submit_mu);
         defer _ = std.c.pthread_mutex_unlock(&s.submit_mu);
 

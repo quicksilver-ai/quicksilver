@@ -1,19 +1,23 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: Apache-2.0 AND MIT
+// Copyright 2026 Quicksilver Contributors (Apache-2.0)
+// Ported from ROCm/plasm 63fd4bb (Copyright (C) 2026 Advanced Micro Devices, Inc., MIT License).
 //! Direct Linux AMDKFD PM4 Compute-Queue Transport for AMD RDNA 3.5 (`gfx1151`, Strix Halo) and
-//! RDNA 4 (`gfx1201`, Radeon AI PRO R9700).
+//! RDNA 4 (`gfx1201`, Navi 48 / Radeon AI PRO R9700).
 //!
-//! Ported verbatim from `ROCm/plasm` `63fd4bb` (`arch/gfx1151/runtime/kfd.asm` + `arch/gfx1201/runtime/kfd.asm`,
+//! Ported from `ROCm/plasm` `63fd4bb` (`arch/gfx1151/runtime/kfd.asm` + `arch/gfx1201/runtime/kfd.asm`,
 //! MIT-licensed AMD reference) using ONLY public Linux kernel UAPI (`include/uapi/linux/kfd_ioctl.h`,
 //! `include/uapi/drm/amdgpu_drm.h`, `amdgpu/nvd.h`, `gc_11_5_0_offset.h`):
 //!   - Direct `KFD_QUEUE_TYPE_COMPUTE` (PM4) ring buffer with SH register caching (`COMPUTE_PGM_LO/HI`,
-//!     `COMPUTE_PGM_RSRC1/2`, `COMPUTE_NUM_THREAD_X/Y/Z`) and auto-kick at dispatch #16 & every 64.
+//!     `COMPUTE_PGM_RSRC1/2`, per-kernel `COMPUTE_PGM_RSRC3` on gfx12, `COMPUTE_NUM_THREAD_X/Y/Z`)
+//!     and auto-kick at dispatch #16 & every 64.
 //!   - Dependent inter-dispatch barriers emit `CS_PARTIAL_FLUSH + ACQUIRE_MEM(SEQ|GL1_INV|GLV_INV|GLK_INV|GLK_WB)`
 //!     (`0x000103C0` on gfx11.5; `0x000101C0` on gfx12) — avoiding ROCr AQL MEC GL2 cache flushes while preserving strict L1/L0/scalar
 //!     coherency across dependent shaders and full `GL2_WB|GL2_INV` (`0x0001C3F1`) at batch boundaries.
 //!   - Direct ELF64 HSACO loader (`PT_LOAD` segments in executable unified GPUVM + `.kd` symbol table;
-//!     relocations refused fail-closed).
-//!   - On discrete `gfx1201`, handles PCIe HDP flush on doorbell kick, DRM syncobj + `AMDGPU_GEM_VA` fence
-//!     synchronization for GPUVM mappings, and `ROCR_VISIBLE_DEVICES` ordinal selection.
+//!     relocations and integer overflows refused fail-closed).
+//!   - On discrete `gfx1201`, requires Large-BAR (`HSA_HEAPTYPE_FRAME_BUFFER_PUBLIC`) before `ACQUIRE_VM`,
+//!     requires HDP flush page (`KFD_MEM_MMIO_REMAP`, cleanly unmapped/freed on teardown), runs DRM syncobj +
+//!     `AMDGPU_GEM_VA` timeline fence before `ACQUIRE_VM`, and supports `ROCR_VISIBLE_DEVICES` numeric ordinal selection.
 //!   - Pure PM4 ring encoder & ELF64 parser compile and unit-test headlessly on every OS/arch; live
 //!     `/dev/kfd` ioctls are gated to 64-bit Linux (`gfx1151` / `gfx1201`) with automatic ROCr HSA AQL fallback.
 
@@ -28,24 +32,8 @@ const Error = types.Error;
 const alloc = std.heap.c_allocator;
 
 // ============================================================================
-// Public Linux AMDKFD UAPI Constants & PM4 Encodings (gfx11.5 / RDNA 3.5)
+// Public Linux AMDKFD Memory Flags & PM4 Encodings (gfx11.5 / gfx12)
 // ============================================================================
-
-pub const AMDKFD_IOC_CREATE_QUEUE: u32 = 0xc0604b02;
-pub const AMDKFD_IOC_DESTROY_QUEUE: u32 = 0xc0084b03;
-pub const AMDKFD_IOC_CREATE_EVENT: u32 = 0xc0204b08;
-pub const AMDKFD_IOC_DESTROY_EVENT: u32 = 0x40084b09;
-pub const AMDKFD_IOC_RESET_EVENT: u32 = 0x40084b0b;
-pub const AMDKFD_IOC_WAIT_EVENTS: u32 = 0xc0184b0c;
-pub const AMDKFD_IOC_ACQUIRE_VM: u32 = 0x40084b15;
-pub const AMDKFD_IOC_ALLOC_MEMORY_OF_GPU: u32 = 0xc0284b16;
-pub const AMDKFD_IOC_FREE_MEMORY_OF_GPU: u32 = 0x40084b17;
-pub const AMDKFD_IOC_MAP_MEMORY_TO_GPU: u32 = 0xc0184b18;
-pub const AMDKFD_IOC_UNMAP_MEMORY_FROM_GPU: u32 = 0xc0184b19;
-pub const AMDKFD_IOC_RUNTIME_ENABLE: u32 = 0xc0104b25;
-
-pub const KFD_IOC_EVENT_MEMORY: u32 = 8;
-pub const KFD_IOC_WAIT_RESULT_COMPLETE: u32 = 0;
 
 pub const KFD_MEM_VRAM: u32 = 0x0000_0001;
 pub const KFD_MEM_GTT: u32 = 0x0000_0002;
@@ -61,8 +49,6 @@ pub const KFD_ALLOC_GTT_EXEC: u32 = KFD_ALLOC_GTT_COHERENT | KFD_MEM_EXECUTABLE;
 pub const KFD_ALLOC_VRAM_PUBLIC: u32 = KFD_MEM_VRAM | KFD_MEM_WRITABLE | KFD_MEM_PUBLIC | KFD_MEM_NO_SUBSTITUTE;
 pub const KFD_ALLOC_VRAM_EXEC: u32 = KFD_ALLOC_VRAM_PUBLIC | KFD_MEM_EXECUTABLE;
 pub const KFD_ALLOC_CWSR: u32 = KFD_MEM_GTT | KFD_MEM_WRITABLE | KFD_MEM_EXECUTABLE | KFD_MEM_COHERENT;
-
-pub const KFD_QUEUE_TYPE_COMPUTE: u32 = 0;
 
 pub const KFD_RING_BYTES: usize = 0x80000; // 512 KiB = 131,072 dwords
 pub const KFD_RING_DWORDS: usize = KFD_RING_BYTES / 4;
@@ -125,6 +111,7 @@ pub const KernelDesc = struct {
     entry_va_shr8: u64,
     rsrc1: u32,
     rsrc2_base: u32,
+    rsrc3: u32 = 0x0000_0010,
     static_lds: u32,
     private_seg: u32,
     kernarg_size: u32,
@@ -150,6 +137,7 @@ pub const Pm4Ring = struct {
     hdp_ptr: ?*volatile u32 = null,
 
     wptr: u64 = 0,
+    last_published_wptr: u64 = 0,
     ring_floor: u64 = 0,
     fence_seq: u64 = 0,
     queued_disps: u32 = 0,
@@ -201,6 +189,7 @@ pub const Pm4Ring = struct {
         r[31] = PM4_GCR_SYS_GFX115;
 
         self.wptr = 32;
+        self.last_published_wptr = 0;
         self.ring_floor = 0;
         self.queued_disps = 0;
         self.last_desc_va = 0;
@@ -210,15 +199,23 @@ pub const Pm4Ring = struct {
         self.last_bz = 1;
     }
 
+    /// Publishes `self.wptr` to the GPU (caller MUST hold `Context.submit_mu`).
     pub fn kick(self: *Pm4Ring) void {
+        self.last_published_wptr = self.wptr;
+        self.ringDoorbellPublished();
+    }
+
+    /// Flushes HDP (on discrete gfx12) and rings the doorbell ONLY with `last_published_wptr`
+    /// so concurrent waiters never publish half-encoded dispatches early (caller MUST hold `Context.submit_mu`).
+    pub fn ringDoorbellPublished(self: *Pm4Ring) void {
         storeFence();
         if (self.hdp_ptr) |hdp| {
             hdp.* = 1;
             storeFence();
         }
-        self.wptr_ptr.* = self.wptr;
+        self.wptr_ptr.* = self.last_published_wptr;
         storeFence();
-        self.doorbell_ptr.* = self.wptr;
+        self.doorbell_ptr.* = self.last_published_wptr;
         storeFence();
     }
 
@@ -320,6 +317,13 @@ pub const Pm4Ring = struct {
             b[n + 2] = kd.rsrc1;
             b[n + 3] = rsrc2;
             n += 4;
+
+            if (self.is_gfx12) {
+                b[n + 0] = PM4_SET_SH_REG_1;
+                b[n + 1] = SH_COMPUTE_PGM_RSRC3;
+                b[n + 2] = kd.rsrc3;
+                n += 3;
+            }
         }
 
         // COMPUTE_USER_DATA_0/1 = kernarg_va
@@ -463,7 +467,9 @@ pub fn parseHsacoElf(a: std.mem.Allocator, bytes: []const u8) Error!ParsedHsaco 
 
     var max_vaddr_end: u64 = 0;
     for (0..e_phnum) |i| {
-        const off: usize = std.math.cast(usize, e_phoff + @as(u64, i) * e_phentsize) orelse return Error.PipelineCompileFailed;
+        const ph_step = std.math.mul(u64, @as(u64, i), e_phentsize) catch return Error.PipelineCompileFailed;
+        const ph_off64 = std.math.add(u64, e_phoff, ph_step) catch return Error.PipelineCompileFailed;
+        const off: usize = std.math.cast(usize, ph_off64) orelse return Error.PipelineCompileFailed;
         const p_type = try readIntAt(u32, bytes, off + 0);
         if (p_type != 1) continue; // PT_LOAD
         const p_offset = try readIntAt(u64, bytes, off + 8);
@@ -490,7 +496,9 @@ pub fn parseHsacoElf(a: std.mem.Allocator, bytes: []const u8) Error!ParsedHsaco 
     var sym_is_dynsym = false;
 
     for (0..e_shnum) |i| {
-        const off: usize = std.math.cast(usize, e_shoff + @as(u64, i) * e_shentsize) orelse return Error.PipelineCompileFailed;
+        const sh_step = std.math.mul(u64, @as(u64, i), e_shentsize) catch return Error.PipelineCompileFailed;
+        const sh_off64 = std.math.add(u64, e_shoff, sh_step) catch return Error.PipelineCompileFailed;
+        const off: usize = std.math.cast(usize, sh_off64) orelse return Error.PipelineCompileFailed;
         const sh_type = try readIntAt(u32, bytes, off + 4);
         const sh_offset = try readIntAt(u64, bytes, off + 24);
         const sh_size = try readIntAt(u64, bytes, off + 32);
@@ -510,7 +518,9 @@ pub fn parseHsacoElf(a: std.mem.Allocator, bytes: []const u8) Error!ParsedHsaco 
     if (sym_sh_sz == 0 or sym_sh_entsize < 24 or sym_sh_link >= e_shnum) return Error.PipelineCompileFailed;
     if (sym_sh_off > bytes.len or bytes.len - sym_sh_off < sym_sh_sz) return Error.PipelineCompileFailed;
 
-    const str_hdr_off: usize = std.math.cast(usize, e_shoff + @as(u64, sym_sh_link) * e_shentsize) orelse return Error.PipelineCompileFailed;
+    const str_step = std.math.mul(u64, @as(u64, sym_sh_link), e_shentsize) catch return Error.PipelineCompileFailed;
+    const str_hdr_off64 = std.math.add(u64, e_shoff, str_step) catch return Error.PipelineCompileFailed;
+    const str_hdr_off: usize = std.math.cast(usize, str_hdr_off64) orelse return Error.PipelineCompileFailed;
     const str_off = std.math.cast(usize, try readIntAt(u64, bytes, str_hdr_off + 24)) orelse return Error.PipelineCompileFailed;
     const str_sz = std.math.cast(usize, try readIntAt(u64, bytes, str_hdr_off + 32)) orelse return Error.PipelineCompileFailed;
     if (str_off > bytes.len or bytes.len - str_off < str_sz or str_sz == 0) return Error.PipelineCompileFailed;
@@ -523,13 +533,15 @@ pub fn parseHsacoElf(a: std.mem.Allocator, bytes: []const u8) Error!ParsedHsaco 
 
     const n_syms = sym_sh_sz / sym_sh_entsize;
     for (0..n_syms) |si| {
-        const entry_off = sym_sh_off + si * sym_sh_entsize;
+        const entry_step = std.math.mul(usize, si, sym_sh_entsize) catch return Error.PipelineCompileFailed;
+        const entry_off = std.math.add(usize, sym_sh_off, entry_step) catch return Error.PipelineCompileFailed;
         const st_name = try readIntAt(u32, bytes, entry_off + 0);
         const st_value = try readIntAt(u64, bytes, entry_off + 8);
         if (st_name == 0 or st_name >= strtab_copy.len) continue;
         const name_slice = std.mem.sliceTo(strtab_copy[st_name..], 0);
         if (!std.mem.endsWith(u8, name_slice, ".kd")) continue;
-        if (st_value + 64 > max_vaddr_end) return Error.PipelineCompileFailed;
+        const kd_end = std.math.add(u64, st_value, 64) catch return Error.PipelineCompileFailed;
+        if (kd_end > max_vaddr_end) return Error.PipelineCompileFailed;
         symbols.append(a, .{ .name = name_slice, .vaddr = st_value }) catch return Error.OutOfMemory;
     }
 
@@ -547,6 +559,7 @@ pub fn decodeKernelDescriptor(desc_va: u64, desc_bytes: *const [64]u8) Error!Ker
     const priv = std.mem.readInt(u32, desc_bytes[4..8], .little);
     const ka_sz = std.mem.readInt(u32, desc_bytes[8..12], .little);
     const entry_off = std.mem.readInt(i64, desc_bytes[16..24], .little);
+    const rsrc3 = std.mem.readInt(u32, desc_bytes[44..48], .little);
     const rsrc1 = std.mem.readInt(u32, desc_bytes[48..52], .little);
     const rsrc2 = std.mem.readInt(u32, desc_bytes[52..56], .little);
     const kcp = std.mem.readInt(u16, desc_bytes[56..58], .little);
@@ -557,9 +570,13 @@ pub fn decodeKernelDescriptor(desc_va: u64, desc_bytes: *const [64]u8) Error!Ker
     if (lds > 65536) {
         return hsa.fail(Error.PipelineCompileFailed, "PM4 kernel descriptor static LDS ({d}) exceeds 64 KiB", .{lds});
     }
-    // Require Wave32 (bit 10) + kernarg pointer only (`rsrc2 & 0x3F == 0x04`, `USER_SGPR_COUNT=2`).
+    // Require Wave32 (bit 10) + ENABLE_SGPR_KERNARG_SEGMENT_PTR (bit 3) ONLY (`kcp & 0x003F == 0x0008`),
+    // paired with `USER_SGPR_COUNT = 2` (`rsrc2 & 0x3F == 0x04`).
     if ((kcp & 0x0400) == 0) {
         return hsa.fail(Error.PipelineCompileFailed, "PM4 kernel descriptor is not Wave32 (kcp=0x{x})", .{kcp});
+    }
+    if ((kcp & 0x003F) != 0x0008) {
+        return hsa.fail(Error.PipelineCompileFailed, "PM4 kernel descriptor user-SGPR flags unsupported (kcp=0x{x}, expected kernarg-ptr only)", .{kcp});
     }
     if ((rsrc2 & 0x3F) != 0x04) {
         return hsa.fail(Error.PipelineCompileFailed, "PM4 kernel descriptor requires unsupported SGPR setup (rsrc2=0x{x})", .{rsrc2});
@@ -576,6 +593,7 @@ pub fn decodeKernelDescriptor(desc_va: u64, desc_bytes: *const [64]u8) Error!Ker
         .entry_va_shr8 = entry_va >> 8,
         .rsrc1 = rsrc1,
         .rsrc2_base = rsrc2,
+        .rsrc3 = rsrc3,
         .static_lds = lds,
         .private_seg = priv,
         .kernarg_size = ka_sz,
@@ -628,16 +646,34 @@ pub const Context = struct {
     cwsr_mem: GpuAlloc = .{ .va = 0, .size = 0, .handle = 0, .cpu_mapped = false },
 
     alloc_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER,
+    /// Process-wide ring lock owned by the singleton `Context` (protects `pm4` writes, doorbells,
+    /// `ring_floor`, and `ring_stalled` across all `Device` and `Stream` handles).
+    submit_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER,
+    submit_owner_tid: std.atomic.Value(usize) = .init(0),
     va_cursor: u64 = 0x0000_0010_0240_0000,
 
     pm4: Pm4Ring = undefined,
     ring_stalled: bool = false,
     last_fault_va: u64 = 0,
 
-    pub const ProbeResult = enum {
-        unsupported,
-        ready,
-    };
+    pub fn isSubmitOwnedBy(self: *const Context, tid: usize) bool {
+        return tid != 0 and self.submit_owner_tid.load(.acquire) == tid;
+    }
+
+    /// Acquires the process-wide PM4 ring lock, failing closed instead of self-deadlocking when
+    /// the calling thread already holds it via an open streaming command buffer on any stream.
+    pub fn tryAcquireSubmit(self: *Context, tid: usize) Error!void {
+        if (self.isSubmitOwnedBy(tid)) {
+            return hsa.fail(Error.CommandBufferCommitFailed, "KFD PM4 queue already locked by an open streaming command buffer on this thread", .{});
+        }
+        _ = std.c.pthread_mutex_lock(&self.submit_mu);
+        self.submit_owner_tid.store(tid, .release);
+    }
+
+    pub fn releaseSubmit(self: *Context) void {
+        self.submit_owner_tid.store(0, .release);
+        _ = std.c.pthread_mutex_unlock(&self.submit_mu);
+    }
 
     fn allocAt(self: *Context, va: u64, size: usize, flags: u32, map_cpu: bool) Error!GpuAlloc {
         if (comptime !is_linux_x64) return Error.BackendUnavailable;
@@ -683,44 +719,75 @@ pub const Context = struct {
         return fault_va;
     }
 
-    pub fn waitFence(self: *Context, seq: u64, end_wptr: u64, timeout_ns: u64, check_fault_fast: bool) bool {
-        if (comptime !is_linux_x64) return false;
+    /// Waits for completion fence `seq` up to `timeout_ns`.
+    /// All mutations to `pm4.ring_floor`, `ring_stalled`, and periodic doorbell re-knocks take
+    /// `submit_mu` (unless `already_holds_submit_mu`) and ONLY publish `pm4.last_published_wptr`
+    /// (with HDP flush on discrete gfx12), never an in-progress `pm4.wptr`.
+    /// Spins tightly for `max(spin_ns, 256 us)` for low-latency decode batches, then yields with
+    /// 50 us sleeps during multi-millisecond prefill waits so idle host cores are not pegged.
+    pub fn waitFence(
+        self: *Context,
+        seq: u64,
+        end_wptr: u64,
+        timeout_ns: u64,
+        spin_ns: u64,
+        check_fault_fast: bool,
+        already_holds_submit_mu: bool,
+    ) bool {
         const start_ns = monotonicNs();
         const deadline_ns = start_ns + @as(i128, timeout_ns);
+        const spin_budget_ns: i128 = @max(@as(i128, spin_ns), 256 * std.time.ns_per_us);
+        const spin_until_ns = start_ns + spin_budget_ns;
         var iter: u64 = 0;
         while (true) {
             if (@atomicLoad(u64, @volatileCast(self.pm4.sig_ptr), .acquire) >= seq) {
+                if (!already_holds_submit_mu) _ = std.c.pthread_mutex_lock(&self.submit_mu);
+                defer if (!already_holds_submit_mu) {
+                    _ = std.c.pthread_mutex_unlock(&self.submit_mu);
+                };
                 self.pm4.markReclaimed(end_wptr);
                 self.ring_stalled = false;
                 return true;
             }
             iter += 1;
-            if ((iter & 0xFFFFF) == 0) {
-                // Periodic doorbell re-knock matching kfd.asm:1540-1544
-                self.pm4.doorbell_ptr.* = self.pm4.wptr;
-                storeFence();
+            const now_ns = monotonicNs();
+            if ((iter & 0xFFFF) == 0 or now_ns >= spin_until_ns) {
+                if ((iter & 0xFFFFF) == 0 or now_ns >= deadline_ns) {
+                    if (!already_holds_submit_mu) _ = std.c.pthread_mutex_lock(&self.submit_mu);
+                    self.pm4.ringDoorbellPublished();
+                    if (!already_holds_submit_mu) _ = std.c.pthread_mutex_unlock(&self.submit_mu);
+                }
                 if (check_fault_fast and self.checkVmFault(0) != 0) {
+                    if (!already_holds_submit_mu) _ = std.c.pthread_mutex_lock(&self.submit_mu);
                     self.ring_stalled = true;
+                    if (!already_holds_submit_mu) _ = std.c.pthread_mutex_unlock(&self.submit_mu);
                     return false;
                 }
-                if (monotonicNs() >= deadline_ns) {
+                if (now_ns >= deadline_ns) {
                     _ = self.checkVmFault(0);
+                    if (!already_holds_submit_mu) _ = std.c.pthread_mutex_lock(&self.submit_mu);
                     self.ring_stalled = true;
+                    if (!already_holds_submit_mu) _ = std.c.pthread_mutex_unlock(&self.submit_mu);
                     return false;
+                }
+                if (now_ns >= spin_until_ns) {
+                    var req: std.c.timespec = .{ .sec = 0, .nsec = 50_000 };
+                    _ = std.c.nanosleep(&req, null);
+                    continue;
                 }
             }
             std.atomic.spinLoopHint();
         }
     }
 
-    /// Synchronously drains all queued PM4 dispatches (used when ring needs reclaim mid-CB).
+    /// Synchronously drains all queued PM4 dispatches (caller MUST already hold `submit_mu`).
     pub fn syncBlocking(self: *Context, timeout_ns: u64) Error!void {
         if (self.ring_stalled) return Error.CommandBufferExecutionFailed;
         const f = self.pm4.emitFenceAndKick() orelse return Error.CommandBufferCommitFailed;
-        if (!self.waitFence(f.seq, f.end_wptr, timeout_ns, false)) {
+        if (!self.waitFence(f.seq, f.end_wptr, timeout_ns, 256 * std.time.ns_per_us, false, true)) {
             return hsa.fail(Error.CommandBufferExecutionFailed, "KFD PM4 sync timeout (rptr={d} wptr={d} sig={d} want={d} fault=0x{x})", .{
                 self.pm4.rptr_ptr.*,
-                self.pm4.wptr,
+                self.pm4.last_published_wptr,
                 self.pm4.sig_ptr.*,
                 f.seq,
                 self.last_fault_va,
@@ -782,21 +849,20 @@ pub const Context = struct {
     var g_ctx: ?*Context = null;
     var g_info: hal.DeviceInfo = undefined;
 
-    /// Probes for Strix Halo (`gfx1151`) and initializes (or reuses the process-scoped) direct
-    /// `/dev/kfd` PM4 compute queue. Linux `amdkfd` binds `kfd_process` + `ACQUIRE_VM` to the
-    /// process `mm_struct` until exit (a second `ACQUIRE_VM` after close returns `EBUSY`), so
-    /// reusing the verified queue across `Device` open/close cycles (e.g., `planLoadBytes` ->
-    /// `RdnaExecutor.init`) matches `libhsakmt` and preserves Note 5 pre-allocation queue start.
-    /// Returns `null` when not on 64-bit Linux `gfx1151` (caller falls back to ROCr HSA AQL).
-    pub fn tryInit(out_info: *hal.DeviceInfo) Error!?*Context {
-        return tryInitOrdinal(-1, out_info);
-    }
-    pub fn tryInitOrdinal(device_ordinal: c_int, out_info: *hal.DeviceInfo) Error!?*Context {
+    /// Probes for Strix Halo (`gfx1151`) or RDNA 4 (`gfx1201`) and initializes (or reuses the
+    /// process-scoped) direct `/dev/kfd` PM4 compute queue. All pre-flight checks (topology match,
+    /// CWSR bounds, Large-BAR on discrete `gfx1201`, and device openability) run BEFORE
+    /// `AMDKFD_IOC_ACQUIRE_VM`. Sets `acquired_vm.* = true` once `ACQUIRE_VM` succeeds in this
+    /// process (after which Linux `amdkfd` keeps the VM bound to `mm_struct` until exit, so ROCr
+    /// `hsa_init()` cannot succeed and callers MUST fail closed with the direct PM4 error).
+    pub fn tryInitOrdinal(device_ordinal: c_int, out_info: *hal.DeviceInfo, acquired_vm: *bool) Error!?*Context {
+        acquired_vm.* = false;
         if (comptime !is_linux_x64) return null;
         _ = std.c.pthread_mutex_lock(&g_ctx_mu);
         defer _ = std.c.pthread_mutex_unlock(&g_ctx_mu);
 
         if (g_ctx) |existing| {
+            acquired_vm.* = true;
             if (existing.ring_stalled) {
                 return hsa.fail(Error.CommandBufferExecutionFailed, "cached KFD PM4 queue is stalled after prior GPU fault/timeout", .{});
             }
@@ -807,12 +873,19 @@ pub const Context = struct {
         var np: kfd_c.qs_kfd_node_props_t = undefined;
         if (kfd_c.qs_kfd_probe_rdna(device_ordinal, &np) == 0) return null;
         const is_gfx12 = (np.gfx_ver == 120001);
+        // Discrete gfx1201 requires Large-BAR (HSA_HEAPTYPE_FRAME_BUFFER_PUBLIC) so all VRAM
+        // allocations are CPU-visible; reject BEFORE ACQUIRE_VM so auto can fall back cleanly.
+        if (is_gfx12 and np.large_bar == 0) {
+            std.log.warn("rdna_kfd_pm4: gfx1201 node gpu_id={d} lacks Large-BAR (non-public VRAM); refusing direct PM4 before ACQUIRE_VM", .{np.gpu_id});
+            return null;
+        }
 
         const cu_num: u64 = @as(u64, np.simd_count) / @as(u64, np.simd_per_cu) / @as(u64, np.num_xcc);
         const dbg_size: u64 = std.mem.alignForward(u64, cu_num * WAVES_PER_CU_GFX11 * DEBUGGER_BYTES_PER_WAVE, 64);
         const cwsr_total: usize = @intCast(std.mem.alignForward(u64, (@as(u64, np.cwsr_size) + dbg_size) * @as(u64, np.num_xcc), 4096));
         if (cwsr_total == 0 or cwsr_total > KFD_CWSR_WINDOW) {
-            return hsa.fail(Error.BackendUnavailable, "KFD CWSR size {d} exceeds window {d}", .{ cwsr_total, KFD_CWSR_WINDOW });
+            std.log.warn("rdna_kfd_pm4: KFD CWSR size {d} exceeds window {d}; refusing direct PM4 before ACQUIRE_VM", .{ cwsr_total, KFD_CWSR_WINDOW });
+            return null;
         }
 
         var fd_kfd: c_int = -1;
@@ -823,6 +896,7 @@ pub const Context = struct {
         if (open_rc != 0) {
             return hsa.fail(Error.BackendUnavailable, "AMDKFD_IOC_ACQUIRE_VM failed (rc={d}, errno={d}, gpu_id={d})", .{ open_rc, sys_errno, np.gpu_id });
         }
+        acquired_vm.* = true;
 
         const ctx = alloc.create(Context) catch {
             kfd_c.qs_kfd_close(fd_drm);
@@ -897,11 +971,12 @@ pub const Context = struct {
         var hdp_ptr_opt: ?*volatile u32 = null;
         if (is_gfx12) {
             var hdp_h: u64 = 0;
-            if (kfd_c.qs_kfd_map_hdp(fd_kfd, np.gpu_id, gpuvm_base + 0x0220_0000, &hdp_h)) |hp| {
-                ctx.hdp_map = hp;
-                ctx.hdp_handle = hdp_h;
-                hdp_ptr_opt = @ptrCast(@alignCast(hp));
-            }
+            const hp = kfd_c.qs_kfd_map_hdp(fd_kfd, np.gpu_id, gpuvm_base + 0x0220_0000, &hdp_h) orelse {
+                return hsa.fail(Error.QueueCreateFailed, "KFD HDP MMIO remap page unavailable on discrete gfx1201; refusing PM4 without HDP flush", .{});
+            };
+            ctx.hdp_map = hp;
+            ctx.hdp_handle = hdp_h;
+            hdp_ptr_opt = @ptrCast(@alignCast(hp));
         }
         ctx.pm4 = .{
             .ring = @ptrFromInt(va_ring),
@@ -922,11 +997,11 @@ pub const Context = struct {
             return hsa.fail(Error.QueueCreateFailed, "KFD PM4 map-time GPU VM fault va=0x{x}", .{ctx.last_fault_va});
         }
         const f = ctx.pm4.emitFenceAndKick() orelse return Error.QueueCreateFailed;
-        if (!ctx.waitFence(f.seq, f.end_wptr, 5 * std.time.ns_per_s, true)) {
+        if (!ctx.waitFence(f.seq, f.end_wptr, 5 * std.time.ns_per_s, 256 * std.time.ns_per_us, true, true)) {
             return hsa.fail(Error.QueueCreateFailed, "KFD PM4 startup fence failed (fault=0x{x})", .{ctx.last_fault_va});
         }
 
-        // Populate DeviceInfo matching rdna4_hsa.zig conventions.
+        // Populate DeviceInfo matching rdna4_hsa.zig AQL conventions identically.
         var info: hal.DeviceInfo = .{
             .backend = .rdna4_hsa,
             .memory_size_bytes = @intCast(np.mem_bytes),
@@ -936,11 +1011,13 @@ pub const Context = struct {
             .api_version = (1 << 16) | 1,
             .gpu_core_count = @intCast(cu_num * @as(u64, np.num_xcc)),
             .has_unified_memory = !is_gfx12,
-            .matrix_accel = .none,
+            .matrix_accel = if (is_gfx12) .amd_rdna4_wmma else .none,
         };
-        const pname: []const u8 = if (is_gfx12) "AMD Radeon AI PRO R9700 (KFD PM4)" else "AMD Radeon 8060S Graphics (KFD PM4)";
-        @memcpy(info.name_buf[0..pname.len], pname);
-        info.name_len = pname.len;
+        const probed_name = std.mem.sliceTo(&np.product_name, 0);
+        const pname: []const u8 = if (probed_name.len > 0) probed_name else if (is_gfx12) "AMD gfx1201" else "AMD gfx1151";
+        const pname_len = @min(pname.len, info.name_buf.len);
+        @memcpy(info.name_buf[0..pname_len], pname[0..pname_len]);
+        info.name_len = pname_len;
         const arch: []const u8 = if (is_gfx12) "gfx1201" else "gfx1151";
         @memcpy(info.arch_name_buf[0..arch.len], arch);
         info.arch_name_len = arch.len;
@@ -1121,9 +1198,23 @@ test "rdna_kfd_pm4: decodeKernelDescriptor enforces Wave32, zero scratch, and US
     // Non-Wave32 must fail closed.
     std.mem.writeInt(u16, kd_bytes[56..58], 0x0008, .little);
     try std.testing.expectError(Error.PipelineCompileFailed, decodeKernelDescriptor(0x10_0400_1000, &kd_bytes));
+
+    // Missing ENABLE_SGPR_KERNARG_SEGMENT_PTR must fail closed (N3).
+    std.mem.writeInt(u16, kd_bytes[56..58], 0x0400, .little);
+    try std.testing.expectError(Error.PipelineCompileFailed, decodeKernelDescriptor(0x10_0400_1000, &kd_bytes));
+
+    // Unsupported extra user SGPR flag (e.g. DISPATCH_PTR) must fail closed (N3).
+    std.mem.writeInt(u16, kd_bytes[56..58], 0x040A, .little);
+    try std.testing.expectError(Error.PipelineCompileFailed, decodeKernelDescriptor(0x10_0400_1000, &kd_bytes));
+
+    // RSRC3 is decoded from descriptor offset +44 (N2).
+    std.mem.writeInt(u32, kd_bytes[44..48], 0x0000_0030, .little);
+    std.mem.writeInt(u16, kd_bytes[56..58], 0x0408, .little);
+    const kd2 = try decodeKernelDescriptor(0x10_0400_1000, &kd_bytes);
+    try std.testing.expectEqual(@as(u32, 0x0000_0030), kd2.rsrc3);
 }
 
-test "rdna_kfd_pm4: gfx1201 PM4 emits GFX12 CS_FLUSH, GCR_BAR, RELEASE_MEM, and HDP flush" {
+test "rdna_kfd_pm4: gfx1201 PM4 emits GFX12 RSRC3, CS_FLUSH, GCR_BAR, RELEASE_MEM, and HDP flush" {
     var ring_buf: [256]u32 = @splat(0);
     var wptr_mem: u64 = 0;
     var rptr_mem: u64 = 0;
@@ -1148,11 +1239,16 @@ test "rdna_kfd_pm4: gfx1201 PM4 emits GFX12 CS_FLUSH, GCR_BAR, RELEASE_MEM, and 
         .entry_va_shr8 = 0x10_0400_1000 >> 8,
         .rsrc1 = 0xE00F_001D,
         .rsrc2_base = 0x84,
+        .rsrc3 = 0x0000_0030,
         .static_lds = 0,
         .private_seg = 0,
         .kernarg_size = 48,
     };
     try std.testing.expect(ring.tryEnqueue(kd, 0x10_0500_0000, .{ 4, 1, 1 }, .{ 128, 1, 1 }, 0, .none, true));
+    // Verify per-kernel RSRC3 packet emitted on gfx1201 after PGM_LO/HI (4) + RSRC1/2 (4) following initial ACQUIRE(8).
+    try std.testing.expectEqual(PM4_SET_SH_REG_1, ring_buf[8 + 4 + 4 + 0]);
+    try std.testing.expectEqual(SH_COMPUTE_PGM_RSRC3, ring_buf[8 + 4 + 4 + 1]);
+    try std.testing.expectEqual(@as(u32, 0x0000_0030), ring_buf[8 + 4 + 4 + 2]);
     const bar_start: usize = @intCast(ring.wptr);
     try std.testing.expect(ring.tryEnqueue(kd, 0x10_0500_0040, .{ 4, 1, 1 }, .{ 128, 1, 1 }, 0, .bar, true));
     try std.testing.expectEqual(PM4_EVENT_WRITE_CS_FLUSH, ring_buf[bar_start + 0]);
@@ -1163,4 +1259,166 @@ test "rdna_kfd_pm4: gfx1201 PM4 emits GFX12 CS_FLUSH, GCR_BAR, RELEASE_MEM, and 
     try std.testing.expectEqual(@as(u32, 1), hdp_mem);
     try std.testing.expectEqual(PM4_CS_PARTIAL_FLUSH_DW_GFX12, ring_buf[@intCast(f.end_wptr - 9)]);
     try std.testing.expectEqual(PM4_RELEASE_MEM_DW1_GFX12, ring_buf[@intCast(f.end_wptr - 7)]);
+}
+
+fn buildSyntheticHsacoElf(a: std.mem.Allocator, add_rela: bool) ![]u8 {
+    // Layout:
+    //   0x000..0x040: ELF64 header (64 B)
+    //   0x040..0x078: 1 Phdr PT_LOAD (56 B, vaddr=0, file_off=0x200, filesz=0x100, memsz=0x100)
+    //   0x080..0x180: 4 Shdrs (64 B each): [0] NULL, [1] SHT_DYNSYM(11), [2] SHT_STRTAB(3), [3] optional SHT_RELA(4)
+    //   0x180..0x1B0: symtab (2 * 24 B = 48 B): [0] null, [1] "my_kern.kd" at st_value=0x40
+    //   0x1C0..0x1E0: strtab ("\0my_kern.kd\0")
+    //   0x200..0x300: PT_LOAD payload (256 B)
+    const total: usize = 0x300;
+    const buf = try a.alloc(u8, total);
+    @memset(buf, 0);
+    buf[0] = 0x7f;
+    buf[1] = 'E';
+    buf[2] = 'L';
+    buf[3] = 'F';
+    buf[4] = 2; // ELFCLASS64
+    buf[5] = 1; // ELFDATA2LSB
+    std.mem.writeInt(u16, buf[18..20], 224, .little); // EM_AMDGPU
+    std.mem.writeInt(u64, buf[32..40], 0x40, .little); // e_phoff
+    std.mem.writeInt(u64, buf[40..48], 0x80, .little); // e_shoff
+    std.mem.writeInt(u16, buf[54..56], 56, .little); // e_phentsize
+    std.mem.writeInt(u16, buf[56..58], 1, .little); // e_phnum
+    std.mem.writeInt(u16, buf[58..60], 64, .little); // e_shentsize
+    std.mem.writeInt(u16, buf[60..62], if (add_rela) 4 else 3, .little); // e_shnum
+
+    // Phdr 0: PT_LOAD
+    const ph = buf[0x40..0x78];
+    std.mem.writeInt(u32, ph[0..4], 1, .little);
+    std.mem.writeInt(u64, ph[8..16], 0x200, .little);
+    std.mem.writeInt(u64, ph[16..24], 0x0, .little);
+    std.mem.writeInt(u64, ph[32..40], 0x100, .little);
+    std.mem.writeInt(u64, ph[40..48], 0x100, .little);
+
+    // Shdr 1: SHT_DYNSYM (off=0x180, sz=48, link=2, entsize=24)
+    const sh1 = buf[0x80 + 64 .. 0x80 + 128];
+    std.mem.writeInt(u32, sh1[4..8], 11, .little);
+    std.mem.writeInt(u64, sh1[24..32], 0x180, .little);
+    std.mem.writeInt(u64, sh1[32..40], 48, .little);
+    std.mem.writeInt(u32, sh1[40..44], 2, .little);
+    std.mem.writeInt(u64, sh1[56..64], 24, .little);
+
+    // Shdr 2: SHT_STRTAB (off=0x1C0, sz=32)
+    const sh2 = buf[0x80 + 128 .. 0x80 + 192];
+    std.mem.writeInt(u32, sh2[4..8], 3, .little);
+    std.mem.writeInt(u64, sh2[24..32], 0x1C0, .little);
+    std.mem.writeInt(u64, sh2[32..40], 32, .little);
+
+    if (add_rela) {
+        const sh3 = buf[0x80 + 192 .. 0x80 + 256];
+        std.mem.writeInt(u32, sh3[4..8], 4, .little); // SHT_RELA
+        std.mem.writeInt(u64, sh3[32..40], 24, .little);
+    }
+
+    // Sym 1: st_name=1 ("my_kern.kd"), st_value=0x40
+    const sym1 = buf[0x180 + 24 .. 0x180 + 48];
+    std.mem.writeInt(u32, sym1[0..4], 1, .little);
+    std.mem.writeInt(u64, sym1[8..16], 0x40, .little);
+
+    // Strtab: "\0my_kern.kd\0"
+    const sname = "my_kern.kd";
+    @memcpy(buf[0x1C1 .. 0x1C1 + sname.len], sname);
+    return buf;
+}
+
+test "rdna_kfd_pm4: parseHsacoElf parses valid ELF64 and rejects truncated, relocated, and overflowing ELFs" {
+    const a = std.testing.allocator;
+    const good = try buildSyntheticHsacoElf(a, false);
+    defer a.free(good);
+
+    var parsed = try parseHsacoElf(a, good);
+    defer parsed.deinit(a);
+    try std.testing.expectEqual(@as(usize, 0x100), parsed.image_span);
+    try std.testing.expectEqual(@as(?u64, 0x40), parsed.findKdVaddr("my_kern"));
+    try std.testing.expectEqual(@as(?u64, null), parsed.findKdVaddr("missing"));
+
+    // Truncated ELF fails closed.
+    try std.testing.expectError(Error.PipelineCompileFailed, parseHsacoElf(a, good[0..32]));
+    try std.testing.expectError(Error.PipelineCompileFailed, parseHsacoElf(a, good[0..0x240]));
+
+    // Relocations (SHT_RELA) fail closed.
+    const rela = try buildSyntheticHsacoElf(a, true);
+    defer a.free(rela);
+    try std.testing.expectError(Error.PipelineCompileFailed, parseHsacoElf(a, rela));
+
+    // Overflowing e_phoff + i * e_phentsize fails closed without panic.
+    const ovf_ph = try a.dupe(u8, good);
+    defer a.free(ovf_ph);
+    std.mem.writeInt(u64, ovf_ph[32..40], std.math.maxInt(u64) - 8, .little);
+    std.mem.writeInt(u16, ovf_ph[56..58], 2, .little);
+    try std.testing.expectError(Error.PipelineCompileFailed, parseHsacoElf(a, ovf_ph));
+
+    // Overflowing e_shoff + i * e_shentsize fails closed without panic.
+    const ovf_sh = try a.dupe(u8, good);
+    defer a.free(ovf_sh);
+    std.mem.writeInt(u64, ovf_sh[40..48], std.math.maxInt(u64) - 8, .little);
+    try std.testing.expectError(Error.PipelineCompileFailed, parseHsacoElf(a, ovf_sh));
+
+    // Overflowing st_value + 64 fails closed without panic.
+    const ovf_sym = try a.dupe(u8, good);
+    defer a.free(ovf_sym);
+    std.mem.writeInt(u64, ovf_sym[0x180 + 24 + 8 .. 0x180 + 24 + 16], std.math.maxInt(u64) - 16, .little);
+    try std.testing.expectError(Error.PipelineCompileFailed, parseHsacoElf(a, ovf_sym));
+}
+
+test "rdna_kfd_pm4: full ring reclaim, cross-stream submit lock refusal, and waitFence published-wptr safety" {
+    var ring_buf: [256]u32 = @splat(0);
+    var wptr_mem: u64 = 0;
+    var rptr_mem: u64 = 0;
+    var db_mem: u64 = 0;
+    var sig_mem: u64 = 0;
+    var hdp_mem: u32 = 0;
+
+    var ctx: Context = .{};
+    ctx.pm4 = .{
+        .ring = @ptrCast(&ring_buf),
+        .ring_dwords = ring_buf.len,
+        .ring_mask = ring_buf.len - 1,
+        .wptr_ptr = @ptrCast(&wptr_mem),
+        .rptr_ptr = @ptrCast(&rptr_mem),
+        .doorbell_ptr = @ptrCast(&db_mem),
+        .sig_ptr = @ptrCast(&sig_mem),
+        .sig_va = 0x10_0030_0000,
+        .is_gfx12 = true,
+        .hdp_ptr = @ptrCast(&hdp_mem),
+    };
+    ctx.pm4.emitInitPackets();
+
+    // Full ring returns null from ringTake until markReclaimed advances ring_floor.
+    ctx.pm4.wptr = 192;
+    ctx.pm4.ring_floor = 0;
+    try std.testing.expect(ctx.pm4.ringTake(KFD_RING_RESERVE_DW) == null);
+    ctx.pm4.markReclaimed(192);
+    try std.testing.expect(ctx.pm4.ringTake(KFD_RING_RESERVE_DW) != null);
+
+    // B1/B2: Context owns submit_mu; second acquire by the same thread fails closed instead of deadlocking.
+    try ctx.tryAcquireSubmit(0x1234);
+    try std.testing.expect(ctx.isSubmitOwnedBy(0x1234));
+    try std.testing.expectError(Error.CommandBufferCommitFailed, ctx.tryAcquireSubmit(0x1234));
+    ctx.releaseSubmit();
+    try std.testing.expect(!ctx.isSubmitOwnedBy(0x1234));
+    try ctx.tryAcquireSubmit(0x1234);
+    ctx.releaseSubmit();
+
+    // B3: waitFence publishes ONLY last_published_wptr (with HDP flush), never half-encoded wptr.
+    const f = ctx.pm4.emitFenceAndKick().?;
+    const published = f.end_wptr;
+    ctx.pm4.wptr = published + 17; // simulate another CB mid-encoding!
+    hdp_mem = 0;
+    db_mem = 0;
+    // Timeout path: must set ring_stalled, flush HDP, and ring ONLY `published` (never `published + 17`).
+    try std.testing.expect(!ctx.waitFence(f.seq, f.end_wptr, 1 * std.time.ns_per_ms, 0, false, false));
+    try std.testing.expect(ctx.ring_stalled);
+    try std.testing.expectEqual(@as(u32, 1), hdp_mem);
+    try std.testing.expectEqual(published, db_mem);
+
+    // Completion path: when sig reaches seq, waitFence clears ring_stalled and advances ring_floor.
+    sig_mem = f.seq;
+    try std.testing.expect(ctx.waitFence(f.seq, f.end_wptr, 5 * std.time.ns_per_ms, 0, false, false));
+    try std.testing.expect(!ctx.ring_stalled);
+    try std.testing.expectEqual(f.end_wptr, ctx.pm4.ring_floor);
 }
