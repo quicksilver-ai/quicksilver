@@ -120,7 +120,7 @@ mkdir -p "$FIXTURES"
 
 # A small valid macOS metallib: header (88 bytes), function count 1, one record with AIR version 2.9.
 cat > "$FIXTURES/mtlb.h" <<'EOF'
-#define QS_TEST_MTLB(name, major, minor, patch)                                                      \
+#define MTLB_FIXTURE(name, major, minor, patch)                                                      \
     __attribute__((used)) static const uint8_t name[114] = {                                         \
         'M', 'T', 'L', 'B', 0x01, 0x80, 2, 0, 9, 0, 0, 0x81, major, 0, minor, patch,                 \
         [16] = 114, [24] = 88, [32] = 22, [88] = 1, [92] = 22, [96] = 'V', 'E', 'R', 'S', 8, 0,      \
@@ -138,7 +138,7 @@ typedef struct {
     uint64_t pad[4];
 } FakeBackendVTable;
 #include "mtlb.h"
-QS_TEST_MTLB(qs_test_mtlb_27_2, 27, 2, 0);
+MTLB_FIXTURE(qs_test_mtlb_27_2, 27, 2, 0);
 int qs_backend_plugin_init_v3(void* out_vt, uint32_t out_cap, uint32_t* out_written, uint32_t* out_abi_version) {
     if (!out_vt || !out_written || !out_abi_version || out_cap < sizeof(FakeBackendVTable)) return -1;
     FakeBackendVTable vt;
@@ -166,7 +166,7 @@ typedef struct {
 } FakeBackendVTable;
 /* Mismatched macOS 26.2 MTLB header inside a 27.2 dylib. */
 #include "mtlb.h"
-QS_TEST_MTLB(qs_test_mtlb_26_2, 26, 2, 0);
+MTLB_FIXTURE(qs_test_mtlb_26_2, 26, 2, 0);
 int qs_backend_plugin_init_v3(void* out_vt, uint32_t out_cap, uint32_t* out_written, uint32_t* out_abi_version) {
     if (!out_vt || !out_written || !out_abi_version || out_cap < sizeof(FakeBackendVTable)) return -1;
     FakeBackendVTable vt;
@@ -214,7 +214,7 @@ typedef struct {
     uint64_t pad[4];
 } FakeBackendVTable;
 #include "mtlb.h"
-QS_TEST_MTLB(qs_test_mtlb_27_2, 27, 2, 0);
+MTLB_FIXTURE(qs_test_mtlb_27_2, 27, 2, 0);
 int qs_backend_plugin_init_v3(void* out_vt, uint32_t out_cap, uint32_t* out_written, uint32_t* out_abi_version) {
     if (!out_vt || !out_written || !out_abi_version || out_cap < sizeof(FakeBackendVTable)) return -1;
     FakeBackendVTable vt;
@@ -239,7 +239,7 @@ typedef struct {
     uint64_t pad[4];
 } FakeBackendVTable;
 #include "mtlb.h"
-QS_TEST_MTLB(qs_test_mtlb_27_2, 27, 2, 0);
+MTLB_FIXTURE(qs_test_mtlb_27_2, 27, 2, 0);
 int qs_backend_plugin_init_v3(void* out_vt, uint32_t out_cap, uint32_t* out_written, uint32_t* out_abi_version) {
     if (!out_vt || !out_written || !out_abi_version || out_cap < sizeof(FakeBackendVTable)) return -1;
     FakeBackendVTable vt;
@@ -271,7 +271,7 @@ EOF
 /usr/bin/cc -dynamiclib -target arm64-apple-macos27.2 \
   -install_name @rpath/libquickmetal.dylib \
   -o "$FIXTURES/libquickmetal_no_mtlb.dylib" "$FIXTURES/stub_no_mtlb.c"
-sed 's/QS_TEST_MTLB(qs_test_mtlb_27_2, 27, 2, 0)/QS_TEST_MTLB(qs_test_mtlb_27_2, 27, 2, 1)/' \
+sed 's/MTLB_FIXTURE(qs_test_mtlb_27_2, 27, 2, 0)/MTLB_FIXTURE(qs_test_mtlb_27_2, 27, 2, 1)/' \
   "$FIXTURES/stub_ok.c" > "$FIXTURES/stub_patch_mtlb.c"
 /usr/bin/cc -dynamiclib -target arm64-apple-macos27.2 \
   -install_name @rpath/libquickmetal.dylib \
