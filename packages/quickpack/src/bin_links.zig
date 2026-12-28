@@ -31,10 +31,8 @@ pub const LEDGER_FILE: []const u8 = ".qpk-bin-links.tsv";
 pub const DIRTY_MARKER_FILE: []const u8 = ".qpk-bins-dirty";
 const LEDGER_MAX_BYTES: usize = 2 * 1024 * 1024;
 
-pub const RootBinTarget = struct {
-    kind: manifest.DepKind,
-    name: []const u8,
-};
+/// The lock entry of a package whose commands qpk links. The entry says which manifest counts (#2061).
+pub const RootBinTarget = *const manifest.LockEntry;
 
 pub const Error = error{
     OutOfMemory,
@@ -1119,7 +1117,7 @@ pub fn extractRootEntriesAlloc(a: Allocator, entries: []const manifest.LockEntry
     errdefer list.deinit(a);
     for (entries) |*e| {
         if (e.rootEdge() == null) continue;
-        try list.append(a, .{ .kind = e.kind, .name = e.name });
+        try list.append(a, e);
     }
     return list.toOwnedSlice(a);
 }
@@ -1128,7 +1126,7 @@ pub fn extractRootEntriesAlloc(a: Allocator, entries: []const manifest.LockEntry
 /// `.quickpack/` and `quickpack.lock` are published (#1624). Never filters to a subset of roots.
 pub fn validateStagedGlobalBins(
     a: Allocator,
-    io: std.Io,
+    _: std.Io,
     home_env: home_env_mod.HomeEnv,
     global_dir: []const u8,
     stage_root: []const u8,
@@ -1174,7 +1172,7 @@ pub fn validateStagedGlobalBins(
         }, .directory);
         if (exists_opt == null) continue;
 
-        var pm_opt = try dep_manifest.loadDepManifestAt(a, io, pkg_stage_path);
+        var pm_opt = try dep_manifest.installedManifestAt(a, pkg_stage_path, re);
         defer if (pm_opt) |*pm| pm.deinit();
         const pm = if (pm_opt) |*p| p else continue;
         if (pm.bin.count() == 0) continue;
@@ -1221,7 +1219,7 @@ const DesiredBinLink = struct {
 /// symlink without touching user-owned files.
 pub fn reconcileGlobalBins(
     a: Allocator,
-    io: std.Io,
+    _: std.Io,
     home_env: home_env_mod.HomeEnv,
     global_dir: []const u8,
     root_entries: []const RootBinTarget,
@@ -1276,7 +1274,7 @@ pub fn reconcileGlobalBins(
             a.free(pkg_root);
             continue;
         }
-        var pm_opt = try dep_manifest.loadDepManifestAt(a, io, pkg_rel);
+        var pm_opt = try dep_manifest.installedManifestAt(a, pkg_rel, re);
         if (pm_opt) |*pm| {
             if (pm.bin.count() == 0) {
                 pm.deinit();

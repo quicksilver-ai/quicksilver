@@ -3549,7 +3549,7 @@ pub const LockEntry = struct {
                 .ok => |*d| d,
                 .missing, .wrong_type, .unreadable => return null,
             };
-            var pm = (@import("dep_manifest.zig").effectiveManifestNoIo(a, pkg, self.adapter) catch |err| switch (err) {
+            var pm = (@import("dep_manifest.zig").installedManifest(a, pkg, self) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => return null,
             }) orelse return null;

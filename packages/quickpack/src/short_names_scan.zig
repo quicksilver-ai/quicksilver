@@ -113,7 +113,7 @@ fn checkReleaseRanges(a: Allocator, repo_root: []const u8, entries: []const shor
         defer a.free(path);
         var dir = try store.Dir.openPath(a, path);
         defer dir.close();
-        var m = (try dep_manifest.loadDepManifestNoIo(a, &dir)) orelse return error.ReleaseRangeMismatch;
+        var m = (try dep_manifest.sourceManifest(a, &dir)) orelse return error.ReleaseRangeMismatch;
         defer m.deinit();
         const version = m.version orelse "";
         if (std.mem.startsWith(u8, range, "^") and std.mem.eql(u8, range[1..], version)) continue;

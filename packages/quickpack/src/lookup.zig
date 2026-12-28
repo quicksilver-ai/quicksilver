@@ -563,8 +563,8 @@ fn listEntrypointPackagesInScope(
         defer pkg_dir.close();
 
         const dep_opt: ?*const manifest.DepSpec = if (proj_manifest_opt) |*pm| pm.findDepConst(name) else null;
-        const adapter_kind = dep_manifest.adapterKindForEntry(lf_ptr, null, dep_opt, name);
-        var ep_opt = dep_manifest.loadDepEntrypoint(a, io, dep_opt, &pkg_dir, endpoint, os_name, adapter_kind) catch |err| switch (err) {
+        const ref = dep_manifest.findPackageRef(lf_ptr, dep_manifest.sectionKeyForBackend(lf_ptr, endpoint, os_name), dep_opt, name);
+        var ep_opt = dep_manifest.loadDepEntrypoint(a, io, dep_opt, &pkg_dir, endpoint, os_name, ref) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.FileTooBig => return error.FileTooBig,
             error.PathEscape => return error.PathEscape,
@@ -793,8 +793,9 @@ pub fn resolveEntrypoint(
                 defer lf_read.deinit(alloc);
                 const lf_ptr: ?*const manifest.Lockfile = if (lf_read.wasPresent()) &lf_read.lock else null;
 
-                const adapter_kind = dep_manifest.adapterKindForEntry(lf_ptr, null, dep_opt, ctx.name);
-                var ep = (dep_manifest.loadDepEntrypoint(alloc, ctx.io, dep_opt, &pkg_dir, ctx.endpoint, backend_catalog.osNameFromTag(builtin.os.tag), adapter_kind) catch |err| switch (err) {
+                const os_name = backend_catalog.osNameFromTag(builtin.os.tag);
+                const ref = dep_manifest.findPackageRef(lf_ptr, dep_manifest.sectionKeyForBackend(lf_ptr, ctx.endpoint, os_name), dep_opt, ctx.name);
+                var ep = (dep_manifest.loadDepEntrypoint(alloc, ctx.io, dep_opt, &pkg_dir, ctx.endpoint, os_name, ref) catch |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
                     error.FileTooBig => return error.FileTooBig,
                     error.PathEscape => return error.PathEscape,

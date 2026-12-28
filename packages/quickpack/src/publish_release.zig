@@ -1917,7 +1917,7 @@ pub fn completeInstallLayout(
         defer entry.deinit(a);
         const dep_path = try store.packagePath(a, store_root, dep.kind, dep.name);
         defer a.free(dep_path);
-        var dep_manifest_opt = dep_manifest.effectiveManifestAt(a, io, dep_path, entry.adapter) catch |err| switch (err) {
+        var dep_manifest_opt = dep_manifest.installedManifestAt(a, dep_path, &entry) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return error.InvalidAsset,
         };

@@ -2387,5 +2387,28 @@ else
     note_fail "subfolder-package-command-kept" "a second install did not keep the command"
 fi
 
+# A package whose own quickpack.yaml cannot be read is refused by name, before anything is installed.
+mkdir -p "$sub_repo/packages/broken"
+echo 'Apache License, Version 2.0' >"$sub_repo/packages/broken/LICENSE"
+printf 'package:\n  name: "broken\n' >"$sub_repo/packages/broken/quickpack.yaml"
+git -C "$sub_repo" add -A
+git -C "$sub_repo" -c user.email=test@example.invalid -c user.name=fixture commit -q --no-gpg-sign -m broken
+cat >"$sub_qh/global/quickpack.yaml" <<YAML
+package:
+  name: global
+  version: 0.1.0
+libs:
+  broken:
+    source: git
+    url: https://example.invalid/subtool.git
+    rev: "$(git -C "$sub_repo" rev-parse HEAD)"
+    subdir: packages/broken
+YAML
+if sub_qpk lock -g; then
+    note_fail "broken-package-manifest" "a package with an unreadable quickpack.yaml was accepted"
+elif assert_contains "broken-package-manifest" "cannot read quickpack.yaml of 'broken'"; then
+    note_pass
+fi
+
 echo "test-qpk-bin-and-user-install: $pass_count passed, $fail_count failed"
 [ "$fail_count" -eq 0 ]

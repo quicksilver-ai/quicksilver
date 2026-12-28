@@ -1379,7 +1379,7 @@ fn sameRepository(x: *const manifest.DepSpec, y: *const manifest.DepSpec) bool {
 /// repository of `origin`, for a build only, and for nothing else than a version.
 fn buildNeighbour(
     a: Allocator,
-    io: std.Io,
+    _: std.Io,
     closure_dir: []const u8,
     dep: *const manifest.DepSpec,
     origin: *const manifest.DepSpec,
@@ -1397,7 +1397,7 @@ fn buildNeighbour(
         else => return error.InvalidAdapter,
     };
     if (st == null) return null;
-    var found = (@import("dep_manifest.zig").loadDepManifestAt(a, io, dir) catch |err| switch (err) {
+    var found = (@import("dep_manifest.zig").sourceManifestAt(a, dir) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.PathEscape => return error.PathEscape,
         else => return error.InvalidAdapter,
@@ -1523,7 +1523,7 @@ pub fn synthesizeFromMonorepoClosure(
     const sub_dir = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ clean_dir, norm_sub });
     defer allocator.free(sub_dir);
 
-    var sub_m = (dep_manifest.loadDepManifestAt(allocator, io, sub_dir) catch |err| switch (err) {
+    var sub_m = (dep_manifest.sourceManifestAt(allocator, sub_dir) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.PathEscape => return error.PathEscape,
         else => return error.InvalidAdapter,

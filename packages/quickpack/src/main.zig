@@ -628,7 +628,7 @@ fn cmdUninstallWeight(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
         return error.InvalidKind;
     }
 
-    if (try fetcher.findRequiredWeightOwnerInModels(allocator, io, lock, weight_name)) |owner_model| {
+    if (try fetcher.findRequiredWeightOwnerInModels(allocator, lock, sec.key, weight_name)) |owner_model| {
         defer allocator.free(owner_model);
         std.debug.print(
             "qpk {s} --weight: '{s}' is a required (non-optional) weight of installed model '{s}'\n",
@@ -1365,8 +1365,8 @@ fn cmdResolve(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
                                 .ok => |*p| {
                                     const section_key = try triple.formatKeyAlloc(allocator);
                                     defer allocator.free(section_key);
-                                    const adapter_kind = dep_manifest.adapterKindForEntry(&lf, section_key, d, d.name);
-                                    resolved_opt = dep_manifest.loadDepEntrypoint(allocator, io, d, p, triple.backend, triple.os, adapter_kind) catch |err| {
+                                    const ref = dep_manifest.findPackageRef(&lf, section_key, d, d.name);
+                                    resolved_opt = dep_manifest.loadDepEntrypoint(allocator, io, d, p, triple.backend, triple.os, ref) catch |err| {
                                         if (err == error.IoFailed) {
                                             std.debug.print("qpk resolve: package '{s}' ({s}) is not readable\n", .{ d.name, p.path });
                                         } else if (err == error.PathEscape) {
@@ -1421,9 +1421,10 @@ fn cmdResolve(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
                                 return error.IoFailed;
                             },
                         };
-                        const dep_adapter_kind = dep_manifest.adapterKindForEntry(&lf, null, null, dep_name);
                         const ep_for_dep: []const u8 = if (active_endpoint_owned) |ae| ae else blk_dep_ep: {
-                            var pkg_m_opt = dep_manifest.effectiveManifest(allocator, io, pkg, dep_adapter_kind) catch |err| {
+                            // The target, and with it the lock section, is not known yet.
+                            const any_ref = dep_manifest.findPackageRef(&lf, null, null, dep_name);
+                            var pkg_m_opt = dep_manifest.packageManifest(allocator, pkg, any_ref) catch |err| {
                                 if (err == error.IoFailed) {
                                     std.debug.print("qpk resolve: package '{s}' ({s}) is not readable\n", .{ dep_name, pkg.path });
                                 } else if (err == error.PathEscape) {
@@ -1447,7 +1448,9 @@ fn cmdResolve(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
                             active_os_owned = try allocator.dupe(u8, triple.os);
                             break :blk_dep_ep active_endpoint_owned.?;
                         };
-                        const found_ep_opt = dep_manifest.loadDepEntrypoint(allocator, io, null, pkg, ep_for_dep, active_os_owned.?, dep_adapter_kind) catch |err| {
+                        const section_key = dep_manifest.sectionKeyForBackend(&lf, ep_for_dep, active_os_owned.?);
+                        const ref = dep_manifest.findPackageRef(&lf, section_key, null, dep_name);
+                        const found_ep_opt = dep_manifest.loadDepEntrypoint(allocator, io, null, pkg, ep_for_dep, active_os_owned.?, ref) catch |err| {
                             if (err == error.IoFailed) {
                                 std.debug.print("qpk resolve: package '{s}' ({s}) is not readable\n", .{ dep_name, pkg.path });
                             } else if (err == error.PathEscape) {
@@ -1474,7 +1477,7 @@ fn cmdResolve(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
         }
     } else {
         var m = blk_rm: {
-            if (dep_manifest.loadDepManifestAt(allocator, io, ".")) |maybe_m| {
+            if (dep_manifest.sourceManifestAt(allocator, ".")) |maybe_m| {
                 if (maybe_m) |loaded| break :blk_rm loaded;
             } else |err| return err;
             break :blk_rm parseManifestFromGen(allocator, &gen) catch |err| {
@@ -1710,8 +1713,8 @@ fn cmdInspect(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
             };
             defer if (section_key_opt) |sk| allocator.free(sk);
 
-            const adapter_kind = dep_manifest.adapterKindForEntry(&lf, section_key_opt, root_dep, dep_name);
-            var pkg_m_opt = try dep_manifest.effectiveManifest(allocator, io, pkg, adapter_kind);
+            const ref = dep_manifest.findPackageRef(&lf, section_key_opt, root_dep, dep_name);
+            var pkg_m_opt = try dep_manifest.packageManifest(allocator, pkg, ref);
             defer if (pkg_m_opt) |*pm| pm.deinit();
 
             var active_os_owned: []u8 = undefined;
@@ -1756,7 +1759,7 @@ fn cmdInspect(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
                 }
             }
 
-            if (try dep_manifest.loadDepEntrypoint(allocator, io, root_dep, pkg, endpoint_owned.?, active_os_owned, adapter_kind)) |ep_val| {
+            if (try dep_manifest.loadDepEntrypoint(allocator, io, root_dep, pkg, endpoint_owned.?, active_os_owned, ref)) |ep_val| {
                 var ep = ep_val;
                 defer ep.deinit(allocator);
                 binary_path_owned = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ pkg.path, ep.library });
@@ -1799,7 +1802,7 @@ fn cmdInspect(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
         defer gen.deinit();
 
         var m = blk_rm: {
-            if (try dep_manifest.loadDepManifestAt(allocator, io, ".")) |loaded| break :blk_rm loaded;
+            if (try dep_manifest.sourceManifestAt(allocator, ".")) |loaded| break :blk_rm loaded;
             break :blk_rm try parseManifestFromGen(allocator, &gen);
         };
         defer m.deinit();
