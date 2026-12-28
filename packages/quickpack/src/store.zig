@@ -16,7 +16,7 @@ const Fd = fsopen.Fd;
 pub const OpenError = error{ NotInstalled, PathEscape, IoFailed };
 pub const ReadError = OpenError || error{ FileTooBig, OutOfMemory };
 
-pub const STORE_LOCK_DISPLAY_PATH = manifest.STORE_DIR ++ "/.qpk-lock";
+pub const STORE_LOCK_DISPLAY_PATH = manifest.STORE_DIR ++ "/" ++ LOCK_NAME;
 
 pub fn isStoreDirName(entry_name: []const u8) bool {
     return std.mem.eql(u8, entry_name, manifest.STORE_DIR);
@@ -79,6 +79,50 @@ pub const Which = union(enum) {
     /// Slot directory name under `.qpk-history` (for example `qpk-XXXXXX`).
     stage: []const u8,
 };
+
+pub const BIN_DIR = "bin";
+pub const RUNTIME_LINK = "runtime";
+pub const LOCK_NAME = ".qpk-lock";
+/// Names the history slot of the store before this one.
+pub const PREVIOUS_NAME = ".qpk-previous";
+pub const RECEIPT_NAME = ".qpk-receipt";
+
+/// What qpk puts at the top of a store beside the folders of the package kinds. The verifier and the
+/// clean-up of a new store treat every other name as left over.
+const TOP_NAMES = [_][]const u8{
+    FlatDir.plugins.name(),
+    BIN_DIR,
+    RUNTIME_LINK,
+    LOCK_NAME,
+    PREVIOUS_NAME,
+    RECEIPT_NAME,
+};
+
+pub fn isTopName(name: []const u8) bool {
+    for (manifest.DepKind.ALL) |kind| {
+        if (std.mem.eql(u8, name, kind.sectionPrefix())) return true;
+    }
+    for (TOP_NAMES) |known| {
+        if (std.mem.eql(u8, name, known)) return true;
+    }
+    return false;
+}
+
+/// Finder writes this file into every folder that it shows. It is no error beside or between packages.
+pub fn isFinderFile(name: []const u8, kind: fsopen.Kind) bool {
+    return kind == .file and std.mem.eql(u8, name, ".DS_Store");
+}
+
+test "store: isTopName knows every name that qpk writes, and no work folder" {
+    for ([_][]const u8{
+        "backends", "weights",       "kernels",      "models",        "libs", "assets", "plugins", "bin",
+        "runtime",  ".qpk-lock",     ".qpk-receipt", ".qpk-previous",
+    }) |name| try std.testing.expect(isTopName(name));
+    for ([_][]const u8{ ".staging", ".partial", ".DS_Store", "lib", "Bin", "" }) |name| try std.testing.expect(!isTopName(name));
+    try std.testing.expect(isFinderFile(".DS_Store", .file));
+    try std.testing.expect(!isFinderFile(".DS_Store", .directory));
+    try std.testing.expect(!isFinderFile(".DS_Store", .symlink));
+}
 
 pub const FlatDir = enum {
     backends,

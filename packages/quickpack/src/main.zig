@@ -222,7 +222,7 @@ fn cmdInit(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     for ([_][]const u8{
         manifest.STORE_DIR ++ "/backends",
         manifest.STORE_DIR ++ "/plugins",
-        manifest.STORE_DIR ++ "/bin",
+        manifest.STORE_DIR ++ "/" ++ store.BIN_DIR,
     }) |sub| {
         var d = try fsopen.makeDirBeneath(allocator, fsopen.CWD, sub, .{
             .source = .project,
@@ -509,7 +509,7 @@ fn cmdRemove(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
         defer if (build_path) |p| allocator.free(p);
         var tool_env = ctx.cli_env.toolEnv();
         if (build_path) |p| tool_env.path_override = p;
-        _ = try fetcher.installTransactionalWithGen(allocator, io, &gen, &m, lock, &.{}, triple.backend, .{
+        _ = fetcher.installTransactionalWithGen(allocator, io, &gen, &m, lock, &.{}, triple.backend, .{
             .remove_root = if (has_current_sec) effective_name else null,
             .preserve_section_build_mode = has_current_sec,
             .allow_resolution = !has_current_sec,
@@ -526,7 +526,10 @@ fn cmdRemove(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
             .prebuilt_host = prebuiltHostFromCtx(ctx, triple, &rc.probe.device_profile, &.{}, false),
             .explicit_global_dir = ctx.global_dir,
             .approval_remedy_global = user_scope_gdir != null,
-        });
+        }) catch |err| {
+            if (err == error.NoSpace) sayHowToFreeSpace();
+            return err;
+        };
         try fetcher.checkpoint("crash:before-manifest");
         try fetcher.checkpoint("enospc:manifest-write");
     } else if (user_scope_gdir) |gdir| {
@@ -655,7 +658,7 @@ fn cmdUninstallWeight(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     var tool_env = ctx.cli_env.toolEnv();
     if (build_path) |p| tool_env.path_override = p;
 
-    _ = try fetcher.installTransactionalWithGen(allocator, io, &gen, &m, lock, &.{}, triple.backend, .{
+    _ = fetcher.installTransactionalWithGen(allocator, io, &gen, &m, lock, &.{}, triple.backend, .{
         .remove_weight = weight_name,
         .preserve_section_build_mode = true,
         .allow_resolution = false,
@@ -670,7 +673,10 @@ fn cmdUninstallWeight(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
         .build_path = build_path orelse ctx.cli_env.buildPath(),
         .github_api_url = ctx.cli_env.cfg.get(.qpk_github_api_url),
         .prebuilt_host = prebuiltHostFromCtx(ctx, triple, &rc.probe.device_profile, &.{}, false),
-    });
+    }) catch |err| {
+        if (err == error.NoSpace) sayHowToFreeSpace();
+        return err;
+    };
 
     if (keep_cache) {
         std.debug.print("qpk: uninstalled weight '{s}' (kept shared-store cache; run `qpk store gc` to reclaim disk space)\n", .{weight_name});
@@ -680,6 +686,11 @@ fn cmdUninstallWeight(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     const what = try std.fmt.allocPrint(allocator, "uninstalled weight '{s}', but older copies may still use disk space", .{weight_name});
     defer allocator.free(what);
     try fetcher.afterCommit(freeWeightSpace(ctx, weight_name, prepared_hex_opt), what, "qpk gc && qpk store gc");
+}
+
+/// A removal builds a new generation first, so that a failure changes nothing. That needs space.
+fn sayHowToFreeSpace() void {
+    std.debug.print("qpk: no space left on the disk, and a removal needs some first; to free space, run: qpk gc && qpk store gc\n", .{});
 }
 
 fn freeWeightSpace(ctx: *Ctx, weight_name: []const u8, prepared_hex_opt: ?[64]u8) !void {
@@ -1885,24 +1896,6 @@ fn cmdVerify(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
         try parseOptionalManifest(allocator, &gen);
     defer if (m_opt) |*m| m.deinit();
 
-    // A symlinked store always fails PathEscape. A missing store is fine only
-    // when the lock has no packages (checked before the loop); with entries it
-    // fails as NotInstalled.
-    var opened_st = try store.Store.openOptional(allocator, ".", .live);
-    defer opened_st.deinit(allocator);
-    const st_opt: ?*const store.Store = switch (opened_st) {
-        .ok => |*s| s,
-        .missing => null,
-        .wrong_type => |issue| {
-            std.debug.print("qpk verify: FAIL {s}: store path {s} ({s})\n", .{ manifest.STORE_DIR, issue.reason, issue.path });
-            return error.PathEscape;
-        },
-        .unreadable => |issue| {
-            std.debug.print("qpk verify: FAIL {s}: store path {s} ({s})\n", .{ manifest.STORE_DIR, issue.reason, issue.path });
-            return error.IoFailed;
-        },
-    };
-
     var tc = try target_context.resolveTargetContext(
         allocator,
         io,
@@ -1950,78 +1943,48 @@ fn cmdVerify(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
         }
     }
 
-    var rec_opt: ?receipt_mod.Receipt = if (st_opt) |s|
-        receipt_mod.Receipt.readOptionalFromStoreFd(allocator, s.fd) catch |err| {
-            std.debug.print("qpk verify: FAIL invalid .quickpack/{s}: {s}\n", .{ receipt_mod.RECEIPT_FILE, @errorName(err) });
-            return err;
-        }
-    else
-        null;
-    defer if (rec_opt) |*r| r.deinit();
+    var own: VerifyCommand = .{
+        .ctx = ctx,
+        .section = active_sec,
+        .project = if (m_opt) |*m| m else null,
+        .triple = triple,
+    };
+    try fetcher.verifySection(allocator, manifest.STORE_DIR, active_sec.entries.items, active_sec.os, .{
+        .cmd = "qpk verify",
+        .section = active_sec.key,
+        .libraries = true,
+        .top_level = .refuse,
+    }, &own);
+    std.debug.print("qpk verify: all {d} package(s) verified bit-for-bit.\n", .{own.ok});
+}
 
-    var ok: usize = 0;
-    for (active_sec.entries.items) |*e| {
+/// What `qpk verify` checks beside `fetcher.verifySection`: the build and the locked patches.
+const VerifyCommand = struct {
+    ctx: *Ctx,
+    section: *const manifest.LockSection,
+    project: ?*const manifest.Manifest,
+    triple: manifest.TargetTriple,
+    /// The build inputs of the package that is checked now; null if it is not built.
+    inputs: ?[64]u8 = null,
+    ok: usize = 0,
+
+    pub fn beforeDigest(self: *VerifyCommand, st: *const store.Store, e: *const manifest.LockEntry, dir: *const store.Dir) !void {
+        const resolution = @import("resolution.zig");
+        self.inputs = try resolution.checkEntryBuiltMatches(self.ctx.gpa, self.ctx.io, st, self.section, self.project, e, dir, self.triple);
+    }
+
+    pub fn package(self: *VerifyCommand, found: fetcher.VerifiedPackage) !void {
+        const resolution = @import("resolution.zig");
+        const allocator = self.ctx.gpa;
+        const e = found.entry;
         const expected_hex = try manifest.validateLockedPin(e);
-        const s = st_opt orelse {
-            std.debug.print("qpk verify: FAIL {s}: package folder is not installed\n", .{e.name});
-            return error.NotInstalled;
-        };
-        var opened_pkg = try s.openPackage(e.kind, e.name);
-        defer opened_pkg.deinit(allocator);
-        const pkg = switch (opened_pkg) {
-            .ok => |*d| d,
-            .missing => {
-                std.debug.print("qpk verify: FAIL {s}: package folder is not installed\n", .{e.name});
-                return error.NotInstalled;
-            },
-            .wrong_type => |issue| {
-                std.debug.print("qpk verify: FAIL {s}: package folder {s} ({s})\n", .{ e.name, issue.reason, issue.path });
-                return error.PathEscape;
-            },
-            .unreadable => |issue| {
-                std.debug.print("qpk verify: FAIL {s}: package folder {s} ({s})\n", .{ e.name, issue.reason, issue.path });
-                return error.IoFailed;
-            },
-        };
-        fetcher.assertNoGitMetadataFd(allocator, pkg.fd) catch |err| {
-            if (err == fetcher.FetchError.GitMetadataPath) {
-                std.debug.print("qpk verify: FAIL {s} ({s}): git metadata entry found inside installed package; reinstall with `qpk lock && qpk install`\n", .{ e.name, pkg.path });
-            }
-            return err;
-        };
-        const inputs = try resolution.checkEntryBuiltMatches(
-            allocator,
-            io,
-            s,
-            active_sec,
-            if (m_opt) |*m| m else null,
-            e,
-            pkg,
-            triple,
-        );
-        var digest_out = try fetcher.verifyLockedDigest(allocator, pkg, e, active_sec.key, if (rec_opt) |*r| r else null);
-        defer digest_out.deinit(allocator);
-        switch (digest_out) {
-            .match => if (!resolution.isBuiltFrom(if (rec_opt) |*r| r else null, e, inputs)) {
-                std.debug.print("qpk verify: FAIL {s} was built with another build command; run `qpk install`\n", .{e.name});
-                return error.NotBuilt;
-            },
-            .not_built => {
-                std.debug.print("qpk verify: FAIL {s} is not built; run `qpk install`\n", .{e.name});
-                return error.NotBuilt;
-            },
-            .mismatch => |mm| {
-                std.debug.print("qpk verify: FAIL {s} ({s}): expected {s}, got {s}\n", .{ e.name, pkg.path, mm.expected, mm.actual });
-                return error.HashMismatch;
-            },
-            .wrong_type => |issue| {
-                std.debug.print("qpk verify: FAIL {s}: {s} {s}\n", .{ e.name, issue.path, issue.reason });
-                return error.PathEscape;
-            },
-            .unreadable => |issue| {
-                std.debug.print("qpk verify: FAIL {s}: {s} {s}\n", .{ e.name, issue.path, issue.reason });
-                return error.IoFailed;
-            },
+        if (found.not_built) {
+            std.debug.print("qpk verify: FAIL {s} is not built; run `qpk install`\n", .{e.name});
+            return error.NotBuilt;
+        }
+        if (!resolution.isBuiltFrom(found.receipt, e, self.inputs)) {
+            std.debug.print("qpk verify: FAIL {s} was built with another build command; run `qpk install`\n", .{e.name});
+            return error.NotBuilt;
         }
         // Verify every locked patch file bit-for-bit through the single patchsrc owner.
         // Missing, unreadable, symlinked, oversize, and tampered patches all produce one
@@ -2050,11 +2013,9 @@ fn cmdVerify(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
         });
         if (e.patches.items.len > 0) std.debug.print(", patches={d}", .{e.patches.items.len});
         std.debug.print(")\n", .{});
-        ok += 1;
+        self.ok += 1;
     }
-    try fetcher.runtimeLibrariesForSectionCmd(allocator, manifest.STORE_DIR, active_sec, "qpk verify");
-    std.debug.print("qpk verify: all {d} package(s) verified bit-for-bit.\n", .{ok});
-}
+};
 
 const SelectedLockSection = struct {
     entries: []const manifest.LockEntry,
@@ -3233,7 +3194,7 @@ fn cmdPublish(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
 
     const stage_dir = try makeTempPublishDir(allocator, io, env_map);
     defer {
-        std.Io.Dir.cwd().deleteTree(io, stage_dir) catch {};
+        fsopen.deleteRelTreeBestEffort(allocator, stage_dir);
         allocator.free(stage_dir);
     }
 
@@ -3990,7 +3951,7 @@ fn verifyStoreTrusted(
     trusted_files: *std.StringHashMapUnmanaged(void),
 ) !void {
     const wired_kinds = [_]manifest.DepKind{ .backend, .kernel };
-    try fetcher.verifyGenerationEntries(gpa, manifest.STORE_DIR, entries, target_os, &wired_kinds);
+    try fetcher.verifySection(gpa, manifest.STORE_DIR, entries, target_os, .{ .kinds = &wired_kinds }, {});
     try fetcher.runtimeLibrariesEntries(gpa, store_root_path, entries, target_os, null, trusted_files);
     if (section) |sec| try fetcher.trustAcceptedNativeFiles(gpa, io, store_root_path, sec, project, trusted_files);
 }
@@ -4391,11 +4352,17 @@ fn cmdClean(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     // The lock covers the command links too, so that they never belong to a later install (#1976).
     var proj_lock = try project_lock.acquireWrite(ctx.gpa, fsopen.CWD, fetcher.HISTORY_DIR, fetcher.HISTORY_DIR);
     defer proj_lock.release();
+    var marked = true;
     if (user_scope_gdir) |gdir| {
-        try bin_links.markBinsDirty(ctx.gpa, gdir);
+        bin_links.markBinsDirty(ctx.gpa, gdir) catch |err| switch (err) {
+            // `clean` makes space, so the marker comes after the removal then.
+            error.NoSpace => marked = false,
+            else => return err,
+        };
     }
     try activation.Generation.clearProject(ctx.gpa, ctx.io, fetcher.pkg_journal_cfg);
     if (user_scope_gdir) |gdir| {
+        if (!marked) try fetcher.afterCommit(bin_links.markBinsDirty(ctx.gpa, gdir), "could not mark the command links for repair", "qpk clean -g");
         try activation.checkpoint("pause:clean-before-links");
         const sres = try bin_links.linkAfterCommit(ctx.gpa, ctx.io, ctx.cli_env.homeEnv(), gdir, &.{}, "", true);
         if (sres.unlinked > 0) {

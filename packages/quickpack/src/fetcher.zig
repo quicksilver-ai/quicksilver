@@ -797,11 +797,7 @@ fn downloadHfFileResumable(
 }
 
 fn deleteRelTreeFsopen(allocator: Allocator, rel_path: []const u8) FetchError!void {
-    const parent = parentDirOf(rel_path);
-    const leaf = std.fs.path.basename(rel_path);
-    var pdir = store.Dir.openPath(allocator, parent) catch |err| return hashMapErr(err);
-    defer pdir.close();
-    _ = fsopen.removeTreeAt(allocator, pdir.fd, leaf) catch |err| return hashMapFsErr(err);
+    fsopen.deleteTreePath(allocator, rel_path) catch |err| return hashMapFsErr(err);
 }
 
 fn movePartialTreeToInstall(allocator: Allocator, partial_dir_fd: fsopen.Fd, dst_rel: []const u8) FetchError!void {
@@ -1164,6 +1160,10 @@ pub const InstallOptions = struct {
     /// Persistent root directory for resumable Hugging Face partial downloads outside transaction slots.
     /// Set to `HF_PARTIAL_ROOT` by `installTransactional`; standalone callers default to `<store_root>/.partial`.
     hf_partial_dir: ?[]const u8 = null,
+    /// Where builds run. A child of a build can live on and make its `$HOME` again at any time, so no
+    /// path that a build gets may lie in a store that goes live. Set by `installTransactional`;
+    /// standalone callers default to `<store_root>/.staging`.
+    build_dir: ?[]const u8 = null,
     /// Optional held project lock fd inherited by `.hf_download` (`curl`) children (#1522).
     lock_fd: ?fsopen.Fd = null,
     /// Override `.quickpack` store root directory (defaults to `manifest.STORE_DIR`).
@@ -2393,9 +2393,9 @@ pub fn makeUniqueStagingDirIn(
     staging_counter += 1;
     const dir = try std.fmt.allocPrint(allocator, "{s}/{s}-{s}-{d}", .{ staging_parent, prefix, dep_name, seq });
     errdefer allocator.free(dir);
-    cwd.deleteTree(io, dir) catch {};
+    try deleteRelTreeFsopen(allocator, dir);
     cwd.createDirPath(io, dir) catch return FetchError.IoFailed;
-    errdefer cwd.deleteTree(io, dir) catch {};
+    errdefer fsopen.deleteRelTreeBestEffort(allocator, dir);
     try restrictStagingMode(allocator, dir);
     return dir;
 }
@@ -2422,8 +2422,8 @@ pub fn extractSubdirClean(
     if (std.mem.lastIndexOfScalar(u8, install_rel, '/')) |slash| {
         cwd.createDirPath(io, install_rel[0..slash]) catch return FetchError.IoFailed;
     }
-    cwd.deleteTree(io, install_rel) catch {};
-    errdefer cwd.deleteTree(io, install_rel) catch {};
+    try deleteRelTreeFsopen(allocator, install_rel);
+    errdefer fsopen.deleteRelTreeBestEffort(allocator, install_rel);
     try tools.runVoid(allocator, io, .copy_fs, .{
         .copy_mode = .recursive_no_deref,
         .copy_src = src_sub,
@@ -2508,15 +2508,13 @@ pub fn extractArchiveSubdirInStagingWithLimits(
     if (!manifest.isSafeSubdir(subdir)) return FetchError.InvalidSubdir;
     const kind = detectArchiveKind(archive_path) orelse return FetchError.UnsupportedArchive;
 
-    const cwd = std.Io.Dir.cwd();
-
     // Validate the entire archive before any staging or extraction. A link in
     // another package may exist, but no member may write through it.
     try validateArchiveWithLimits(allocator, io, archive_path, kind == .zip, limits);
     defer pruneEmptyDir(allocator, staging_parent);
     const stage_dir = try makeUniqueStagingDirIn(allocator, io, staging_parent, "arc", dep_name);
     defer allocator.free(stage_dir);
-    defer cwd.deleteTree(io, stage_dir) catch {};
+    defer fsopen.deleteRelTreeBestEffort(allocator, stage_dir);
 
     switch (kind) {
         .tar_gz => try tools.runVoid(allocator, io, .tar_extract, .{ .archive_path = archive_path, .extract_dir = stage_dir, .tar_extract_kind = .tar_gz }),
@@ -3801,9 +3799,9 @@ pub const VerifiedCheckout = struct {
     own_files: ?[][]u8 = null,
     moved: bool = false,
 
-    pub fn deinit(self: *VerifiedCheckout, allocator: Allocator, io: std.Io) void {
+    pub fn deinit(self: *VerifiedCheckout, allocator: Allocator) void {
         if (!self.moved) {
-            std.Io.Dir.cwd().deleteTree(io, self.dir) catch {};
+            fsopen.deleteRelTreeBestEffort(allocator, self.dir);
         }
         allocator.free(self.dir);
         allocator.free(self.commit);
@@ -4028,7 +4026,6 @@ fn fetchCheckout(
     staging_parent: []const u8,
     tool_env: tools.EnvLookup,
 ) FetchError!VerifiedCheckout {
-    const cwd = std.Io.Dir.cwd();
     const prefix: []const u8 = switch (shape) {
         .files => "selected",
         .subdir, .full => "git",
@@ -4039,7 +4036,7 @@ fn fetchCheckout(
 
     const stage_dir = try makeUniqueStagingDirIn(allocator, io, staging_parent, prefix, dep_name);
     errdefer allocator.free(stage_dir);
-    errdefer cwd.deleteTree(io, stage_dir) catch {};
+    errdefer fsopen.deleteRelTreeBestEffort(allocator, stage_dir);
     const stage_ceil = parentDirOf(stage_dir);
 
     const staged: Staged = switch (shape) {
@@ -4071,7 +4068,7 @@ fn fetchCheckout(
             } else |_| {}
 
             if (!sparse_ok) {
-                cwd.deleteTree(io, stage_dir) catch {};
+                try deleteRelTreeFsopen(allocator, stage_dir);
                 try tools.runVoid(allocator, io, .git_untrusted_fetch, .{ .git_args = &.{ "clone", "--depth", "1", "--", git_url, stage_dir }, .ceiling_dir = stage_ceil, .env_lookup = tool_env });
                 try fetchAndDetachRef(allocator, io, stage_dir, stage_ceil, target_ref, tool_env);
             }
@@ -4121,7 +4118,7 @@ fn moveCheckoutInto(
     if (std.mem.lastIndexOfScalar(u8, install_rel, '/')) |slash| {
         cwd.createDirPath(io, install_rel[0..slash]) catch return FetchError.IoFailed;
     }
-    cwd.deleteTree(io, install_rel) catch {};
+    try deleteRelTreeFsopen(allocator, install_rel);
     const src_z = try allocator.dupeSentinel(u8, verified.dir, 0);
     defer allocator.free(src_z);
     const dst_z = try allocator.dupeSentinel(u8, install_rel, 0);
@@ -4134,7 +4131,7 @@ fn moveCheckoutInto(
 // relative to the root so includes still work. No command from upstream runs.
 pub fn copySelection(a: Allocator, io: std.Io, src: []const u8, dst: []const u8, paths: []const []u8) FetchError!void {
     const cwd = std.Io.Dir.cwd();
-    cwd.deleteTree(io, dst) catch return FetchError.IoFailed;
+    try deleteRelTreeFsopen(a, dst);
     cwd.createDirPath(io, dst) catch return FetchError.IoFailed;
     for (paths) |rel| {
         patcher.validateTargetContained(a, src, rel) catch return FetchError.PathEscape;
@@ -4451,7 +4448,7 @@ pub fn installDepWithOptions(
     defer allocator.free(backends_dir);
     const plugins_dir = try store.flatPath(allocator, store_root, .plugins);
     defer allocator.free(plugins_dir);
-    const bin_dir = try store.storeSubPath(allocator, store_root, "bin");
+    const bin_dir = try store.storeSubPath(allocator, store_root, store.BIN_DIR);
     defer allocator.free(bin_dir);
     const staging_parent = try store.storeSubPath(allocator, store_root, ".staging");
     defer allocator.free(staging_parent);
@@ -4632,7 +4629,7 @@ pub fn installDepWithOptions(
                 const parent_real = try realpathAlloc(allocator, parent_dir);
                 defer allocator.free(parent_real);
                 if (std.mem.eql(u8, source_real, parent_real) or isStrictlyInside(parent_real, source_real)) return FetchError.PathEscape;
-                cwd.deleteTree(io, install_rel) catch return FetchError.IoFailed;
+                try deleteRelTreeFsopen(allocator, install_rel);
                 if (fkind == .file) {
                     cwd.createDirPath(io, install_rel) catch return FetchError.IoFailed;
                     const dest = try childPath(allocator, install_rel, std.fs.path.basename(src_p));
@@ -4671,14 +4668,14 @@ pub fn installDepWithOptions(
                 if (detectArchiveKind(base_name) == null) return FetchError.UnsupportedArchive;
                 const dl_stage = try makeUniqueStagingDirIn(allocator, io, staging_parent, "url", dep.name);
                 defer allocator.free(dl_stage);
-                defer cwd.deleteTree(io, dl_stage) catch {};
+                defer fsopen.deleteRelTreeBestEffort(allocator, dl_stage);
 
                 const archive_file = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ dl_stage, base_name });
                 defer allocator.free(archive_file);
                 try downloadVerified(allocator, io, url, archive_file, expected, options.tool_env);
                 computed_pre_digest = try extractArchiveSubdirInStagingWithLimits(allocator, io, archive_file, subdir, install_rel, dep.name, staging_parent, archiveLimitsFor(dep));
             } else {
-                cwd.deleteTree(io, install_rel) catch {};
+                try deleteRelTreeFsopen(allocator, install_rel);
                 cwd.createDirPath(io, install_rel) catch return FetchError.IoFailed;
                 const dest_file = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ install_rel, base_name });
                 url_dest_file = dest_file;
@@ -4960,7 +4957,7 @@ pub fn installDepWithOptions(
                     staging_parent,
                     options.tool_env,
                 );
-                defer verified.deinit(allocator, io);
+                defer verified.deinit(allocator);
 
                 if (!package_only) {
                     if (verified.own_files) |own| noteDroppedFiles(dep, own);
@@ -5632,7 +5629,9 @@ pub fn installDepWithOptions(
                 // into a fresh `build_clean` directory that the build process (and any detached
                 // background child) never saw, delete `build_work`, and then scan, hash, and
                 // publish only `build_clean`.
-                const build_work = try makeUniqueStagingDirIn(allocator, io, staging_parent, "bwork", dep.name);
+                const build_parent = options.build_dir orelse staging_parent;
+                defer pruneEmptyDir(allocator, build_parent);
+                const build_work = try makeUniqueStagingDirIn(allocator, io, build_parent, "bwork", dep.name);
                 defer allocator.free(build_work);
                 defer fsopen.deleteRelTreeBestEffort(allocator, build_work);
                 {
@@ -5643,9 +5642,9 @@ pub fn installDepWithOptions(
                     _ = fsopen.cloneOrCopyTreeAt(allocator, prep_dir_h.fd, work_dir_h.fd, .{ .preserve_relative_symlinks = true }) catch |err| return hashMapFsErr(err);
                 }
 
-                const scratch = try makeUniqueStagingDirIn(allocator, io, staging_parent, "build", dep.name);
+                const scratch = try makeUniqueStagingDirIn(allocator, io, build_parent, "build", dep.name);
                 defer allocator.free(scratch);
-                defer cwd.deleteTree(io, scratch) catch {};
+                defer fsopen.deleteRelTreeBestEffort(allocator, scratch);
                 const home = try realpathAlloc(allocator, scratch);
                 defer allocator.free(home);
                 var extra_env: std.ArrayListUnmanaged(tools.ExtraEnvPair) = .empty;
@@ -6329,7 +6328,7 @@ const GraphResolver = struct {
         }
         if (self.walk_cache_receipt) |*wrec| wrec.deinit();
         if (self.staged_cache_root) |dir| {
-            std.Io.Dir.cwd().deleteTree(self.io, dir) catch {};
+            fsopen.deleteRelTreeBestEffort(a, dir);
             a.free(dir);
         }
     }
@@ -7113,6 +7112,7 @@ const GraphResolver = struct {
                     .expected_fingerprint = self.options.expected_fingerprint,
                     .hf_api_base = self.options.hf_api_base,
                     .hf_partial_dir = self.options.hf_partial_dir,
+                    .build_dir = self.options.build_dir,
                     .lock_fd = self.options.lock_fd,
                     .store_root = cache_root,
                     .run_builds = false,
@@ -7222,6 +7222,7 @@ const GraphResolver = struct {
                     .expected_fingerprint = self.options.expected_fingerprint,
                     .hf_api_base = self.options.hf_api_base,
                     .hf_partial_dir = self.options.hf_partial_dir,
+                    .build_dir = self.options.build_dir,
                     .lock_fd = self.options.lock_fd,
                     .store_root = self.options.store_root,
                     .run_builds = self.options.run_builds,
@@ -7667,7 +7668,7 @@ const GraphResolver = struct {
             defer a.free(parent_dir);
 
             cwd.createDirPath(self.io, parent_dir) catch return FetchError.IoFailed;
-            cwd.deleteTree(self.io, dst_dir) catch return FetchError.IoFailed;
+            try deleteRelTreeFsopen(a, dst_dir);
             try tools.runVoid(a, self.io, .copy_fs, .{
                 .copy_mode = .recursive_no_deref,
                 .copy_src = src_dir,
@@ -8699,7 +8700,7 @@ pub const pkg_journal_cfg: activation.JournalConfig = .{
     .anchor_path = ".",
     .history_rel = history,
     .live_rel = manifest.STORE_DIR,
-    .marker_name = ".qpk-lock",
+    .marker_name = store.LOCK_NAME,
     .external_target = manifest.LOCK_FILE,
     .manifest_target = manifest.MANIFEST_FILE,
     .verify_fn = verifyPackagePayload,
@@ -8753,6 +8754,7 @@ fn storeHasExtraPackages(
             }
             return true;
         }) |ent| {
+            if (store.isFinderFile(ent.name, ent.kind)) continue;
             // Flat wired backend shared libraries (`backends/lib*.dylib|.so`) are
             // verified strictly against `entries` by `runtimeLibrariesEntries`.
             if (kind == .backend and ent.kind != .directory) {
@@ -8786,18 +8788,6 @@ fn storeHasExtraPackages(
         }
     }
     return false;
-}
-
-fn verifyStoreHasNoExtraPackages(
-    a: Allocator,
-    st: *const store.Store,
-    entries: []const manifest.LockEntry,
-    target_os: []const u8,
-    report_unexpected: bool,
-) !void {
-    if (try storeHasExtraPackages(a, st, entries, target_os, report_unexpected)) {
-        return error.HashMismatch;
-    }
 }
 
 /// Returns true iff the live `.quickpack` store matches `entries` (no packages outside
@@ -8837,26 +8827,191 @@ fn liveStoreMatchesTargetSection(
     return true;
 }
 
-/// #953 R2: a lock section verifies against `root` iff every declared entry verifies,
-/// the store holds no package outside that section (so a zero-entry section passes only
-/// for an empty store), and all flat runtime libraries match.
-fn verifySectionAgainstStore(
+/// The first entry at the top of a store that qpk does not put there, or null. The caller frees it.
+fn leftoverAtTop(a: Allocator, store_fd: fsopen.Fd) FetchError!?[]u8 {
+    var it = store.iterateFd(a, store_fd) catch |err| return hashMapErr(err);
+    defer it.deinit();
+    while (try nextDirEntry(&it)) |ent| {
+        if (!store.isTopName(ent.name) and !store.isFinderFile(ent.name, ent.kind)) return try a.dupe(u8, ent.name);
+    }
+    return null;
+}
+
+/// Removes what `leftoverAtTop` finds from a new store before it goes live: work folders of this run,
+/// and what an older qpk left in the store that this one was copied from.
+fn dropLeftoversAtTop(a: Allocator, stage: []const u8) FetchError!void {
+    var dir = store.Dir.openPath(a, stage) catch |err| return hashMapErr(err);
+    defer dir.close();
+    while (try leftoverAtTop(a, dir.fd)) |name| {
+        defer a.free(name);
+        _ = fsopen.removeTreeAt(a, dir.fd, name) catch |err| return hashMapFsErr(err);
+    }
+}
+
+test "error-path: leftoverAtTop, dropLeftoversAtTop" {
+    const qsgate = @import("qsgate");
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/store", .{&tmp.sub_path});
+    defer std.testing.allocator.free(root);
+    const runs = try qsgate.run(struct {
+        fn body(a: Allocator, stage: []const u8, dir: std.Io.Dir, io_in: std.Io) !void {
+            dir.createDirPath(io_in, "store/.staging/build-a-1") catch return error.TestUnexpectedResult;
+            dir.createDirPath(io_in, "store/.partial") catch return error.TestUnexpectedResult;
+            dir.createDirPath(io_in, "store/libs/a") catch return error.TestUnexpectedResult;
+            dir.writeFile(io_in, .{ .sub_path = "store/.qpk-lock", .data = "x" }) catch return error.TestUnexpectedResult;
+            dir.writeFile(io_in, .{ .sub_path = "store/.DS_Store", .data = "x" }) catch return error.TestUnexpectedResult;
+            try dropLeftoversAtTop(a, stage);
+            var opened = store.Dir.openPath(a, stage) catch |err| return hashMapErr(err);
+            defer opened.close();
+            try std.testing.expectEqual(@as(?[]u8, null), try leftoverAtTop(a, opened.fd));
+            for ([_][]const u8{ "store/libs/a", "store/.qpk-lock", "store/.DS_Store" }) |kept| {
+                dir.access(io_in, kept, .{}) catch return error.TestUnexpectedResult;
+            }
+        }
+    }.body, .{ root, tmp.dir, io });
+    try std.testing.expect(runs >= 3);
+}
+
+/// How `verifySection` checks a store.
+pub const SectionCheck = struct {
+    /// What to do about an entry at the top of the store that qpk does not put there. Rollback and
+    /// recovery allow it: qpk 0.6.0 can have published a work folder, and no lookup reads one.
+    top_level: enum { allow, refuse } = .allow,
+    /// Only the packages of these kinds, and no search for extra packages.
+    kinds: ?[]const manifest.DepKind = null,
+    /// Print each entry that the section does not name.
+    report_extra: bool = true,
+    /// Also compare the flat runtime libraries.
+    libraries: bool = false,
+    /// Print each failure as `<cmd>: FAIL ...`.
+    cmd: ?[]const u8 = null,
+    /// The key of the section, for messages.
+    section: ?[]const u8 = null,
+
+    fn fail(self: SectionCheck, comptime fmt: []const u8, args: anytype) void {
+        if (self.cmd) |cmd| std.debug.print("{s}: FAIL " ++ fmt ++ "\n", .{cmd} ++ args);
+    }
+};
+
+/// A package that `verifySection` accepted.
+pub const VerifiedPackage = struct {
+    entry: *const manifest.LockEntry,
+    receipt: *const receipt_mod.Receipt,
+    /// The files are the checked source, and the build that the lock wants did not run yet.
+    not_built: bool,
+};
+
+/// The one check of a store against a lock section (#953 R2), for install, rollback, recovery,
+/// `qpk verify` and `qpk scan`: every package is there and has its digest, no link leads out of it, it
+/// holds no Git metadata, and the store holds nothing between or beside the packages.
+/// `visitor` is `{}`, or a pointer for the checks that only one command makes: `beforeDigest(st,
+/// entry, dir)`, where a lock that is out of date is named before its digest fails, and
+/// `package(VerifiedPackage)`.
+pub fn verifySection(
     a: Allocator,
     root: []const u8,
     entries: []const manifest.LockEntry,
     target_os: []const u8,
-    report_unexpected: bool,
+    check: SectionCheck,
+    visitor: anytype,
 ) !void {
-    try verifyGenerationEntries(a, root, entries, target_os, &manifest.DepKind.ALL);
     var opened_st = try store.Store.openRoot(a, root);
     defer opened_st.deinit(a);
-    switch (opened_st) {
-        .ok => |*st| try verifyStoreHasNoExtraPackages(a, st, entries, target_os, report_unexpected),
-        .missing => {},
-        .wrong_type => return error.PathEscape,
-        .unreadable => return error.IoFailed,
+    const st = switch (opened_st) {
+        .ok => |*s| s,
+        .missing => {
+            for (entries) |e| {
+                if (!kindMatchesFilter(e.kind, check.kinds)) continue;
+                check.fail("{s}: package folder is not installed", .{e.name});
+                return if (check.cmd != null) error.NotInstalled else error.HashMismatch;
+            }
+            return;
+        },
+        .wrong_type => |issue| {
+            check.fail("{s}: store path {s} ({s})", .{ root, issue.reason, issue.path });
+            return error.PathEscape;
+        },
+        .unreadable => |issue| {
+            check.fail("{s}: store path {s} ({s})", .{ root, issue.reason, issue.path });
+            return error.IoFailed;
+        },
+    };
+    var rec = receipt_mod.Receipt.readOptionalFromStoreFd(a, st.fd) catch |err| {
+        check.fail("invalid {s}/{s}: {s}", .{ root, receipt_mod.RECEIPT_FILE, @errorName(err) });
+        return err;
+    };
+    defer rec.deinit();
+    for (entries) |*e| {
+        if (!kindMatchesFilter(e.kind, check.kinds)) continue;
+        var opened_pkg = try st.openPackage(e.kind, e.name);
+        defer opened_pkg.deinit(a);
+        const pkg = switch (opened_pkg) {
+            .ok => |*d| d,
+            .missing => {
+                check.fail("{s}: package folder is not installed", .{e.name});
+                return error.NotInstalled;
+            },
+            .wrong_type => |issue| {
+                check.fail("{s}: package folder {s} ({s})", .{ e.name, issue.reason, issue.path });
+                return error.PathEscape;
+            },
+            .unreadable => |issue| {
+                check.fail("{s}: package folder {s} ({s})", .{ e.name, issue.reason, issue.path });
+                return error.IoFailed;
+            },
+        };
+        // The real path of the package folder is the root that no link may leave.
+        const fs_path = try store.packagePath(a, root, e.kind, e.name);
+        defer a.free(fs_path);
+        const real = try realpathAlloc(a, fs_path);
+        defer a.free(real);
+        checkNoEscapingSymlinksDir(a, pkg, real, "", 0) catch |err| {
+            if (err == FetchError.PathEscape) check.fail("{s} ({s}): a link leads out of the package, or to nothing", .{ e.name, pkg.path });
+            return err;
+        };
+        assertNoGitMetadataFd(a, pkg.fd) catch |err| {
+            if (err == FetchError.GitMetadataPath)
+                check.fail("{s} ({s}): git metadata entry found inside installed package; reinstall with `qpk lock && qpk install`", .{ e.name, pkg.path });
+            return err;
+        };
+        if (@TypeOf(visitor) != void) try visitor.beforeDigest(st, e, pkg);
+        var digest_out = try verifyLockedDigest(a, pkg, e, check.section, &rec);
+        defer digest_out.deinit(a);
+        switch (digest_out) {
+            .match, .not_built => {},
+            .mismatch => |mm| {
+                check.fail("{s} ({s}): expected {s}, got {s}", .{ e.name, pkg.path, mm.expected, mm.actual });
+                return error.HashMismatch;
+            },
+            .wrong_type => |issue| {
+                check.fail("{s}: {s} {s}", .{ e.name, issue.path, issue.reason });
+                return error.PathEscape;
+            },
+            .unreadable => |issue| {
+                check.fail("{s}: {s} {s}", .{ e.name, issue.path, issue.reason });
+                return error.IoFailed;
+            },
+        }
+        if (@TypeOf(visitor) != void) try visitor.package(.{
+            .entry = e,
+            .receipt = &rec,
+            .not_built = digest_out == .not_built,
+        });
     }
-    try runtimeLibrariesEntries(a, root, entries, target_os, null, null);
+    if (check.kinds == null and try storeHasExtraPackages(a, st, entries, target_os, check.report_extra)) {
+        check.fail("{s} holds files that the lock does not name; run `qpk install`", .{root});
+        return error.HashMismatch;
+    }
+    if (check.top_level == .refuse) {
+        if (try leftoverAtTop(a, st.fd)) |name| {
+            defer a.free(name);
+            check.fail("unexpected entry '{s}' in {s} (an older qpk can have left it); run `qpk install` to rebuild", .{ name, root });
+            return error.HashMismatch;
+        }
+    }
+    if (check.libraries) try runtimeLibrariesImpl(a, root, entries, target_os, null, null, check.cmd);
 }
 
 /// Prints any unexpected store entries against the first section when multi-section
@@ -8898,12 +9053,12 @@ const InstalledSection = struct {
 /// The section of `lf` that describes the files in `store_root`. A store holds one section (#953 R2).
 fn installedSection(a: Allocator, store_root: []const u8, lf: *const manifest.Lockfile, report: bool) !InstalledSection {
     if (lf.isLegacy()) {
-        try verifySectionAgainstStore(a, store_root, lf.entries.items, backend_catalog.osNameFromTag(builtin.os.tag), report);
+        try verifySection(a, store_root, lf.entries.items, backend_catalog.osNameFromTag(builtin.os.tag), .{ .report_extra = report, .libraries = true }, {});
         return .{ .entries = lf.entries.items, .key = null };
     }
     const single = lf.sections.items.len <= 1;
     for (lf.sections.items) |*sec| {
-        verifySectionAgainstStore(a, store_root, sec.entries.items, sec.os, report and single) catch |err| switch (err) {
+        verifySection(a, store_root, sec.entries.items, sec.os, .{ .report_extra = report and single, .libraries = true }, {}) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => continue,
         };
@@ -8959,7 +9114,7 @@ fn printDamaged(store_root: []const u8, err: anyerror) void {
 // project lock is a regular file so it remains portable through source control.
 /// Reconciles user-scope command links from the live `.quickpack/` tree when in user
 /// scope and either transaction recovery ran or `.qpk-bins-dirty` is present (#1624).
-fn reconcileUserScopeFromLiveStore(
+pub fn reconcileUserScopeFromLiveStore(
     a: Allocator,
     io: std.Io,
     home_env: home_env_mod.HomeEnv,
@@ -9027,17 +9182,24 @@ fn reconcileUserScopeFromLiveStore(
     return true;
 }
 
-/// Opens the project generation for writing: acquires exclusive `LOCK_EX` on
-/// `.qpk-history/.lock`, runs crash recovery if pending, reconciles user-scope
-/// command links when recovery ran or `.qpk-bins-dirty` is set, then reads lock & manifest.
+/// The one place that opens the project generation for writing: acquires exclusive `LOCK_EX` on
+/// `.qpk-history/.lock`, runs crash recovery if pending, then reads lock & manifest. The caller
+/// repairs the command links (`reconcileUserScopeFromLiveStore`): `qpk gc` first makes space for
+/// that, every other command uses `openGenerationWrite`.
+pub fn openGenerationWriteLinksLater(a: Allocator, io: std.Io, home_env: home_env_mod.HomeEnv) !activation.Generation {
+    try home_env_mod.refuseQpkHomeAsProject(a, home_env);
+    return activation.Generation.openWrite(a, io, pkg_journal_cfg);
+}
+
+/// Opens the project generation for writing, and reconciles user-scope command links when recovery
+/// ran or `.qpk-bins-dirty` is set.
 pub fn openGenerationWrite(
     a: Allocator,
     io: std.Io,
     home_env: home_env_mod.HomeEnv,
     explicit_global_dir: ?[]const u8,
 ) !activation.Generation {
-    try home_env_mod.refuseQpkHomeAsProject(a, home_env);
-    var gen = try activation.Generation.openWrite(a, io, pkg_journal_cfg);
+    var gen = try openGenerationWriteLinksLater(a, io, home_env);
     errdefer gen.deinit();
     _ = try reconcileUserScopeFromLiveStore(a, io, home_env, explicit_global_dir, gen.recovered);
     return gen;
@@ -9058,8 +9220,7 @@ pub fn recoverProject(
     home_env: home_env_mod.HomeEnv,
     explicit_global_dir: ?[]const u8,
 ) !bool {
-    try home_env_mod.refuseQpkHomeAsProject(a, home_env);
-    var gen = try activation.Generation.openWrite(a, io, pkg_journal_cfg);
+    var gen = try openGenerationWriteLinksLater(a, io, home_env);
     defer gen.deinit();
     const bin_reconciled = try reconcileUserScopeFromLiveStore(a, io, home_env, explicit_global_dir, gen.recovered);
     if (gen.recovered) {
@@ -9512,103 +9673,19 @@ fn kindMatchesFilter(kind: manifest.DepKind, kinds: ?[]const manifest.DepKind) b
 }
 
 pub fn verifyGeneration(a: Allocator, root: []const u8, lf: *const manifest.Lockfile) !void {
-    return verifyGenerationKinds(a, root, lf, null);
-}
-
-/// The lock describes the files of this generation. A package may still wait for its build.
-pub fn verifyGenerationEntries(
-    a: Allocator,
-    root: []const u8,
-    entries: []const manifest.LockEntry,
-    target_os: []const u8,
-    kinds: ?[]const manifest.DepKind,
-) !void {
-    var sec_buf = [_]manifest.LockSection{.{
-        .key = @constCast(""),
-        .backend = @constCast(""),
-        .os = @constCast(target_os),
-        .arch = @constCast(""),
-    }};
-    var sec_list = std.ArrayListUnmanaged(manifest.LockSection).initBuffer(&sec_buf);
-    sec_list.items.len = sec_buf.len;
-    const view: manifest.Lockfile = .{
-        .allocator = a,
-        .entries = borrowedEntryList(entries),
-        .sections = sec_list,
-    };
-    return verifyGenerationKinds(a, root, &view, kinds);
-}
-
-pub fn verifyGenerationKinds(
-    a: Allocator,
-    root: []const u8,
-    lf: *const manifest.Lockfile,
-    kinds: ?[]const manifest.DepKind,
-) !void {
-    const entries = lf.defaultEntries();
-    var opened_st = try store.Store.openRoot(a, root);
-    defer opened_st.deinit(a);
-    const st = switch (opened_st) {
-        .ok => |*s| s,
-        .missing => {
-            for (entries) |e| {
-                if (kindMatchesFilter(e.kind, kinds)) return error.HashMismatch;
-            }
-            return;
-        },
-        .wrong_type => return error.PathEscape,
-        .unreadable => return error.IoFailed,
-    };
-    var rec = receipt_mod.Receipt.readOptionalFromStoreFd(a, st.fd) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.PathEscape => return error.PathEscape,
-        error.InvalidReceipt => return error.InvalidReceipt,
-        error.IoFailed => return error.IoFailed,
-    };
-    defer rec.deinit();
-    for (entries) |e| {
-        if (!kindMatchesFilter(e.kind, kinds)) continue;
-        var opened_pkg = try st.openPackage(e.kind, e.name);
-        defer opened_pkg.deinit(a);
-        const pkg = switch (opened_pkg) {
-            .ok => |*d| d,
-            .missing => return error.NotInstalled,
-            .wrong_type => return error.PathEscape,
-            .unreadable => return error.IoFailed,
-        };
-        // The realpath of the package folder is the containment root for the
-        // in-package escaping-symlink check (kept; different invariant).
-        const fs_path = try store.packagePath(a, root, e.kind, e.name);
-        defer a.free(fs_path);
-        const real = try realpathAlloc(a, fs_path);
-        defer a.free(real);
-        try checkNoEscapingSymlinksDir(a, pkg, real, "", 0);
-        try assertNoGitMetadataFd(a, pkg.fd);
-        var digest_out = try verifyLockedDigest(a, pkg, &e, null, &rec);
-        defer digest_out.deinit(a);
-        switch (digest_out) {
-            .match, .not_built => {},
-            .mismatch => return error.HashMismatch,
-            .wrong_type => return error.PathEscape,
-            .unreadable => return error.IoFailed,
-        }
-    }
-    if (kinds == null) {
-        try verifyStoreHasNoExtraPackages(a, st, entries, lockfileDefaultOs(lf), true);
-    }
+    return verifySection(a, root, lf.defaultEntries(), lockfileDefaultOs(lf), .{}, {});
 }
 
 // Compute reachability from project edges, not reference counts. An orphaned
 // cycle can still have positive inbound counts at every node.
-fn pruneStore(a: Allocator, io: std.Io, lf: *manifest.Lockfile, project: []const u8, removed: []const []const u8, stage: []const u8) !usize {
+fn pruneStore(a: Allocator, lf: *manifest.Lockfile, project: []const u8, removed: []const []const u8, stage: []const u8) !usize {
     try detachRoots(a, lf, project, removed);
-    const cwd = std.Io.Dir.cwd();
     for (lf.entries.items) |*e| {
         if (e.edges.items.len == 0) {
             if (!manifest.isSafeName(e.name)) return error.InvalidPath;
             const path = try store.packagePath(a, stage, e.kind, e.name);
             defer a.free(path);
-            try cwd.deleteTree(io, path);
+            try deleteRelTreeFsopen(a, path);
         }
     }
     const before = lf.entries.items.len;
@@ -10026,7 +10103,7 @@ pub fn resolveDeclaredWeightForInstall(
 
 fn resetStageClean(a: Allocator, io: std.Io, stage: [:0]const u8, live_runtime: []const u8) !void {
     const cwd = std.Io.Dir.cwd();
-    cwd.deleteTree(io, stage) catch return error.IoFailed;
+    try deleteRelTreeFsopen(a, stage);
     try cwd.createDirPath(io, stage);
     if (statKindNoFollow(a, live_runtime) == .symlink)
         try tools.runVoid(a, io, .copy_fs, .{
@@ -10077,7 +10154,6 @@ pub fn installTransactional(
     var scratch = std.heap.ArenaAllocator.init(allocator);
     defer scratch.deinit();
     const a = scratch.allocator();
-    const cwd = std.Io.Dir.cwd();
     var hdir = fsopen.makeDirBeneath(a, fsopen.CWD, history, .{ .source = .project, .max_bytes = 0 }) catch |err| switch (err) {
         fsopen.Error.IsSymlink, fsopen.Error.PathEscape, fsopen.Error.NotDir => return error.PathEscape,
         else => return err,
@@ -10103,7 +10179,7 @@ pub fn installTransactional(
     const stage = try childPath(a, slot, "store");
     var retain = false;
     defer {
-        if (!retain) cwd.deleteTree(io, slot) catch {};
+        if (!retain) fsopen.deleteRelTreeBestEffort(a, slot);
     }
 
     const triple = options.target_triple;
@@ -10154,7 +10230,7 @@ pub fn installTransactional(
 
     // Start from pristine sources on every full install, including local
     // dependencies whose patches have already been applied in the live tree.
-    const live_runtime = try std.fmt.allocPrint(a, "{s}/runtime", .{manifest.STORE_DIR});
+    const live_runtime = try store.storeSubPath(a, manifest.STORE_DIR, store.RUNTIME_LINK);
     defer a.free(live_runtime);
     var stage_receipt = receipt_mod.Receipt.init(allocator);
     defer stage_receipt.deinit();
@@ -10243,6 +10319,8 @@ pub fn installTransactional(
     var opts = options;
     opts.store_root = stage;
     opts.hf_partial_dir = HF_PARTIAL_ROOT;
+    // The name makes a later run remove what a child of a build leaves here (`sweepTrash`).
+    opts.build_dir = try std.fmt.allocPrint(a, "{s}/.trash-build-{s}", .{ HISTORY_DIR, std.fs.path.basename(slot) });
     opts.lock_fd = gen.lockFd();
     opts.enforce_approval = true;
     opts.target_triple = triple;
@@ -10277,7 +10355,7 @@ pub fn installTransactional(
     var did_full_walk = !is_partial;
 
     const count = if (options.remove_root != null and !use_clean_remove)
-        try pruneStore(a, io, &working_lock, m.name, &.{options.remove_root.?}, stage)
+        try pruneStore(a, &working_lock, m.name, &.{options.remove_root.?}, stage)
     else if (is_weight_remove and !use_clean_remove)
         try pruneWeight(a, &working_lock, m.name, options.remove_weight.?, stage)
     else blk_run: {
@@ -10324,7 +10402,7 @@ pub fn installTransactional(
     if (did_full_walk) {
         working_lock.pruneUnvisited();
     } else if (options.remove_root == null and !is_weight_remove) {
-        _ = try pruneStore(a, io, &working_lock, m.name, &.{}, stage);
+        _ = try pruneStore(a, &working_lock, m.name, &.{}, stage);
         // The stage is a copy of the installed store. An entry that has another kind now leaves
         // its old folder there.
         if (prior_sec_opt) |ps| for (ps.entries.items) |*was| {
@@ -10381,7 +10459,7 @@ pub fn installTransactional(
     try checkpoint("enospc:copy-extract");
 
     // Prune receipt entries for removed, unvisited, or no-longer-built packages and write
-    // `stage/.qpk-receipt` BEFORE `verifyGenerationEntries` so every built package is verified
+    // `stage/.qpk-receipt` BEFORE `verifySection` so every built package is verified
     // against the receipt and non-built packages carry no stale receipt entry.
     {
         var ri = stage_receipt.entries.items.len;
@@ -10435,7 +10513,8 @@ pub fn installTransactional(
     }
 
     try runtimeLibrariesEntries(allocator, stage, working_lock.entries.items, triple.os, io, null);
-    try verifyGenerationEntries(allocator, stage, working_lock.entries.items, triple.os, null);
+    try dropLeftoversAtTop(allocator, stage);
+    try verifySection(allocator, stage, working_lock.entries.items, triple.os, .{ .top_level = .refuse }, {});
     if (!options.lock_only and !options.report_skipped_builds) _ = printNotBuilt("qpk", working_lock.entries.items, &stage_receipt);
 
     // Remove any stale `.quickpack/THIRD_PARTY_NOTICES.md` carried over from an older store
@@ -10586,7 +10665,7 @@ pub fn installTransactional(
         return count;
     }
 
-    try activation.writeFileDurable(a, io, try childPath(a, stage, ".qpk-lock"), lock);
+    try activation.writeFileDurable(a, io, try childPath(a, stage, store.LOCK_NAME), lock);
     // Recovery puts these bytes back if the new generation turns out to be broken.
     var prior_lock_path: ?[]const u8 = null;
     if (old) |bytes| {
@@ -13361,7 +13440,7 @@ test "afterCommit: every error but OutOfMemory is a note (#1809)" {
     try std.testing.expectError(error.OutOfMemory, afterCommit(error.OutOfMemory, "oom", "x"));
 }
 
-test "error-path: openGenerationWrite, openGenerationRead, recoverProject, reconcileUserScopeFromLiveStore, publishGeneration, runPostPublishStoreMaintenance, discardUnusedSlot, reportRollback, extractArchiveRootInStagingWithLimits, extractVerifiedTarballToDir, validateArchiveWithLimits, validateArchiveWithLimitsAndEnv, validateMembersWithLimits, verifyFrozenSectionReleasePins" {
+test "error-path: openGenerationWriteLinksLater, openGenerationWrite, openGenerationRead, recoverProject, reconcileUserScopeFromLiveStore, publishGeneration, runPostPublishStoreMaintenance, discardUnusedSlot, reportRollback, extractArchiveRootInStagingWithLimits, extractVerifiedTarballToDir, validateArchiveWithLimits, validateArchiveWithLimitsAndEnv, validateMembersWithLimits, verifyFrozenSectionReleasePins" {
     const qsgate = @import("qsgate");
     const gpa = std.testing.allocator;
     const io = std.testing.io;
@@ -13378,6 +13457,8 @@ test "error-path: openGenerationWrite, openGenerationRead, recoverProject, recon
     const runs = try qsgate.run(struct {
         fn runAll(a: Allocator, io_h: std.Io) !void {
             {
+                var gwl = try openGenerationWriteLinksLater(a, io_h, .{});
+                gwl.deinit();
                 var gwe = try openGenerationWrite(a, io_h, .{}, null);
                 defer gwe.deinit();
                 try runPostPublishStoreMaintenance(a, a, .{}, false, &.{});
