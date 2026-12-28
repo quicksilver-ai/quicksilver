@@ -4664,7 +4664,7 @@ fn prebuiltHostFromCtx(
 
 fn depRequiresZigPreflight(dep: *const manifest.DepSpec) bool {
     if (dep.build_cmd) |*bc| {
-        if (bc.usesZig()) return true;
+        if (bc.any(manifest.BuildCommandView.usesZig)) return true;
     }
     // For first-party Quicksilver packages whose `build:` lives inside the remote repo
     // manifest, match strictly on exact `(source == .github, repo, subdir)` — never on

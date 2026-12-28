@@ -493,24 +493,65 @@ pub const BuildCommandView = union(enum) {
         };
     }
 
-    /// True when any word of the command is `zig` or a path to a file named `zig`. This is the one
-    /// rule for the Zig version check. It can also match a plain argument, which only adds a check.
+    /// True when the command runs Zig: `zig`, or a path to a file named `zig`, before one of the Zig
+    /// commands, anywhere in the text. A folder or an argument named `zig` does not count.
     pub fn usesZig(self: BuildCommandView) bool {
-        return switch (self) {
-            .shell => |cmd| textNamesZig(cmd),
-            .exec => |args| for (args) |arg| {
-                if (textNamesZig(arg)) break true;
-            } else false,
-        };
+        return self.runsZig(null);
     }
 
-    fn textNamesZig(text: []const u8) bool {
-        var words = std.mem.tokenizeAny(u8, text, " \t\r\n;&|(){}<>'\"`$=\\");
-        while (words.next()) |word| {
-            if (std.mem.eql(u8, std.fs.path.basenamePosix(word), "zig")) return true;
+    pub fn runsZigBuild(self: BuildCommandView) bool {
+        return self.runsZig("build");
+    }
+
+    /// The one rule that finds Zig in a build command, for the version check and for `qpk publish`.
+    fn runsZig(self: BuildCommandView, command: ?[]const u8) bool {
+        var after_zig = false;
+        switch (self) {
+            .shell => |text| return scanForZig(text, command, &after_zig),
+            .exec => |args| for (args) |arg| {
+                if (scanForZig(arg, command, &after_zig)) return true;
+            },
         }
         return false;
     }
+
+    fn scanForZig(text: []const u8, command: ?[]const u8, after_zig: *bool) bool {
+        const between = " \t\r'\"\\{}<>=";
+        const ends_command = ";&|()`\n";
+        var i: usize = 0;
+        while (i < text.len) {
+            const c = text[i];
+            if (c == '\\' and i + 1 < text.len and text[i + 1] == '\n') {
+                i += 2;
+            } else if (std.mem.indexOfScalar(u8, between, c) != null) {
+                i += 1;
+            } else if (std.mem.indexOfScalar(u8, ends_command, c) != null) {
+                after_zig.* = false;
+                i += 1;
+            } else {
+                const end = std.mem.indexOfAnyPos(u8, text, i, between ++ ends_command) orelse text.len;
+                const word = text[i..end];
+                if (after_zig.*) {
+                    if (command) |want| {
+                        if (std.mem.eql(u8, word, want)) return true;
+                    } else if (word[0] == '$') {
+                        return true; // The command is in a variable.
+                    } else for (ZIG_COMMANDS) |name| {
+                        if (std.mem.eql(u8, word, name)) return true;
+                    }
+                }
+                after_zig.* = std.mem.eql(u8, std.fs.path.basenamePosix(word), "zig");
+                i = end;
+            }
+        }
+        return false;
+    }
+
+    const ZIG_COMMANDS = [_][]const u8{
+        "build", "build-exe", "build-lib", "build-obj", "test", "test-obj", "run",     "ast-check", "fmt", "reduce", "translate-c",
+        "ar",    "cc",        "c++",       "dlltool",   "lib",  "ranlib",   "objcopy", "rc",        "env", "fetch",  "init",
+        "libc",  "std",       "targets",   "version",   "zen",  "help",
+    };
 
     /// Feeds the command into the single `command` slot of `qpk-build-v4` (#1274).
     /// - `.shell`: hashed identically to legacy `hashField(h, cmd)` (zero permit churn).
@@ -662,12 +703,13 @@ pub const BuildSpec = union(enum) {
 
     pub const OS_KEYS = [_][]const u8{ "macos", "linux", "default" };
 
-    pub fn usesZig(self: *const BuildSpec) bool {
+    /// Whether `matches` holds for the command, or for the one of any system.
+    pub fn any(self: *const BuildSpec, matches: *const fn (BuildCommandView) bool) bool {
         return switch (self.*) {
-            .direct => |*c| c.view().usesZig(),
-            .by_os => |*m| (if (m.macos) |*c| c.view().usesZig() else false) or
-                (if (m.linux) |*c| c.view().usesZig() else false) or
-                (if (m.default) |*c| c.view().usesZig() else false),
+            .direct => |*c| matches(c.view()),
+            .by_os => |*m| (if (m.macos) |*c| matches(c.view()) else false) or
+                (if (m.linux) |*c| matches(c.view()) else false) or
+                (if (m.default) |*c| matches(c.view()) else false),
         };
     }
 
@@ -3930,7 +3972,7 @@ fn parsePackagesMap(
                 const pp = pm.getString("path", null) catch return error.InvalidLockfile;
                 const safe = if (schema == .v4 or schema == .v5) isSafeSubdir(pp) else isSafePatchSourcePath(pp);
                 if (!safe) {
-                    std.debug.print("qpk: {s}: the path of a patch of '{s}' is not allowed; rename the patch file, change it in quickpack.yaml and run `qpk lock`\n", .{ LOCK_FILE, name });
+                    std.debug.print("qpk: {s}: the path of a patch of '{s}' is not allowed; rename the patch file, write its new path into quickpack.yaml and into quickpack.lock, and run `qpk lock`\n", .{ LOCK_FILE, name });
                     return error.InvalidPatch;
                 }
                 const ps = pm.getString("sha256", null) catch return error.InvalidLockfile;
@@ -5444,9 +5486,15 @@ test "error-path: validatePackageName" {
     try std.testing.expect(runs >= 2);
 }
 
-test "a build command that names zig in any form gets the Zig version check" {
+test "a build command that runs zig in any form gets the Zig version check" {
     const View = BuildCommandView;
     var wrong: usize = 0;
+    const no_zig: View = .{ .shell = "make -C zig && cp -r zig out; cd zig; build" };
+    try std.testing.expect(!no_zig.usesZig() and !no_zig.runsZigBuild());
+    const compiler: View = .{ .exec = &.{ "env", "zig", "cc", "build" } };
+    try std.testing.expect(compiler.usesZig() and !compiler.runsZigBuild());
+    const nested: View = .{ .exec = &.{ "sh", "-c", "cd src && /opt/tools/zig \\\n build" } };
+    try std.testing.expect(nested.usesZig() and nested.runsZigBuild());
     for ([_]struct { View, bool }{
         .{ .{ .shell = "zig build -Doptimize=ReleaseFast" }, true },
         .{ .{ .shell = "mkdir -p out && zig build" }, true },

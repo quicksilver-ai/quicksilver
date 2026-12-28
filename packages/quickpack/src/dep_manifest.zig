@@ -122,7 +122,7 @@ pub const PackageOrigin = struct {
 /// The one rule for local folders that a package names in its manifest `m`: only a package that is
 /// itself a local folder may do that, and the names start at its own folder. They are rewritten
 /// here to start at the project. Every reader of an installed package's dependencies calls this
-/// right after loading; the installer refuses a local folder without `path_anchored`.
+/// right after loading, and `checkDeclaredByPackage` before it uses a dependency.
 pub fn anchorPaths(a: Allocator, m: *manifest.Manifest, origin: PackageOrigin) Allocator.Error!void {
     // qpk wrote this manifest from the adapter of whoever declared the package. Its paths are
     // already checked and start at the project.
@@ -154,7 +154,16 @@ fn anchorPath(a: Allocator, folder: []const u8, slot: *?[]u8) Allocator.Error!vo
     slot.* = from_project;
 }
 
-test "error-path: anchorPaths, anchorPath" {
+/// The one check of what a package asks for its dependency `dep`, after `anchorPaths`. The graph walk
+/// and the frozen replay call it for every edge, also when the dependency is already installed.
+pub fn checkDeclaredByPackage(dep: *const manifest.DepSpec, name: []const u8) error{PathEscape}!void {
+    const local_folder = dep.source == .path or if (dep.adapter_overlay) |*ov| ov.namesLocalFolder() else false;
+    if (!local_folder or dep.path_anchored) return;
+    std.debug.print("qpk: refusing '{s}': only your own project, or a package that is itself a local folder, may use a local folder as a dependency\n", .{name});
+    return error.PathEscape;
+}
+
+test "error-path: anchorPaths, anchorPath, checkDeclaredByPackage" {
     const qsgate = @import("qsgate");
     const gpa = std.testing.allocator;
     const yaml = "package:\n  name: pkg\nlibs:\n" ++
@@ -173,7 +182,10 @@ test "error-path: anchorPaths, anchorPath" {
         var m = try manifest.Manifest.parseFromYaml(gpa, yaml);
         defer m.deinit();
         try anchorPaths(gpa, &m, case.origin);
-        for (m.deps.items) |dep| try std.testing.expectEqual(case.ok, dep.path_anchored);
+        for (m.deps.items) |*dep| {
+            const checked = checkDeclaredByPackage(dep, dep.name);
+            if (case.ok) try checked else try std.testing.expectError(error.PathEscape, checked);
+        }
         try std.testing.expectEqualStrings(case.near, m.findDepConst("near").?.path.?);
         try std.testing.expectEqualStrings("/abs/far", m.findDepConst("far").?.path.?);
         try std.testing.expectEqualStrings(case.helper, m.findDepConst("other").?.adapter_overlay.?.extra_deps.items[0].path.?);
@@ -184,6 +196,7 @@ test "error-path: anchorPaths, anchorPath" {
             var m = try manifest.Manifest.parseFromYaml(a, text);
             defer m.deinit();
             try anchorPaths(a, &m, .{ .source = .path, .path = "../work/pkg" });
+            for (m.deps.items) |*dep| try checkDeclaredByPackage(dep, dep.name);
             try anchorPath(a, "x", &m.findDep("near").?.path);
         }
     }.body, .{yaml});

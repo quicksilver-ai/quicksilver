@@ -4335,12 +4335,6 @@ pub fn installDepWithOptions(
     if (dep.subdir) |sd| {
         if (!manifest.isSafeSubdir(sd)) return FetchError.InvalidSubdir;
     }
-    if (options.declared_by_package and !dep.path_anchored and
-        (dep.source == .path or if (dep.adapter_overlay) |*ov| ov.namesLocalFolder() else false))
-    {
-        std.debug.print("qpk: refusing '{s}': only your own project, or a package that is itself a local folder, may use a local folder as a dependency\n", .{options.build_name orelse dep.name});
-        return FetchError.PathEscape;
-    }
 
     if (dep.files.items.len != 0 and (dep.source == .path or dep.source == .git or dep.source == .github)) {
         if (dep.subdir != null and closureSubdir(dep) == null) return FetchError.InvalidSubdir;
@@ -6836,6 +6830,7 @@ const GraphResolver = struct {
             reportUnsupportedEndpoint(dep, self.active_endpoint);
             return;
         }
+        if (is_transitive) try dep_manifest.checkDeclaredByPackage(dep, dep.name);
         if (dep.subdir) |sd| {
             if (!manifest.isSafeSubdir(sd)) return FetchError.InvalidSubdir;
         }

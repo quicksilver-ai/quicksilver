@@ -248,6 +248,53 @@ test "one path rule for the files that a manifest names" {
                 if (case.ok) return err;
             }
         }
+
+        const lock = try std.fmt.allocPrint(a,
+            \\version: 5
+            \\sections:
+            \\  cpu/linux/x86_64:
+            \\    backend: cpu
+            \\    os: linux
+            \\    arch: x86_64
+            \\    build_mode: no-build
+            \\    resolution: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+            \\    packages:
+            \\      dep:
+            \\        kind: libs
+            \\        source: path
+            \\        resolved: path:dep
+            \\        base_identity_sha256: qpk-base-inputs-v1:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+            \\        patches:
+            \\          - path: "{s}"
+            \\            sha256: cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
+            \\        install_path: .quickpack/libs/dep
+            \\        prepared_sha256: sha256-tree-v2:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd
+            \\        edges:
+            \\          - from: root:app
+            \\            want: head
+            \\
+        , .{case.path});
+        defer a.free(lock);
+        if (manifest.Lockfile.decodeForReader(a, lock)) |lf_val| {
+            var lf = lf_val;
+            lf.deinit();
+            try std.testing.expect(case.ok);
+        } else |err| {
+            if (case.ok) return err;
+        }
+
+        // `qpk patch add`: an allowed path gets as far as opening the file, which does not exist.
+        var m = try manifest.Manifest.parseFromYaml(a, "package:\n  name: app\nlibs:\n  dep:\n    source: path\n    path: dep\n");
+        defer m.deinit();
+        const added = @import("patch_command.zig").run(a, std.testing.io, undefined, &m, .add, "dep", case.path, undefined);
+        if (case.ok) {
+            try std.testing.expectError(error.NotFound, added);
+        } else if (added) |_| {
+            return error.TestUnexpectedResult;
+        } else |err| {
+            try std.testing.expect(err != error.NotFound);
+        }
+
         if (!case.ok) {
             var fs_calls: usize = 0;
             try std.testing.expectError(Error.InvalidPatchPath, readWithHook(a, fsopen.CWD, case.path, &fs_calls));

@@ -520,33 +520,79 @@ pub fn preflight(
                 defer if (child_m_opt) |*cm| cm.deinit();
                 if (child_m_opt) |*child_m| {
                     try dep_manifest.anchorPaths(a, child_m, .ofEntry(e));
-                    for (child_m.deps.items) |*child_dep| {
-                        if (child_dep.optional) continue;
-                        if (!child_dep.matchesEndpoint(triple.backend)) continue;
-                        if (fetcher.skipsSourceOnlyChild(e.archive_kind, e.archive_sha256 != null, child_dep)) continue;
-                        const base_id = try manifest.baseIdentitySha256(a, child_dep);
-                        defer a.free(base_id);
-                        var bound = try fetcher.bindEdgeReplay(a, &sec_view, child_dep, base_id, e.name);
-                        defer bound.deinit(a);
-                        const want_key = manifest.slotKeyDigest(base_id, bound.commit);
-                        var found_slot = false;
-                        for (sec.entries.items) |*cand| {
-                            const ck = cand.slotKey() orelse continue;
-                            if (std.mem.eql(u8, &ck, &want_key) and cand.hasRequester(e.name)) {
-                                found_slot = true;
-                                break;
-                            }
-                        }
-                        if (!found_slot) {
-                            std.debug.print("qpk: unbound transitive edge '{s}' from '{s}' (UnboundEdge); run `qpk lock` first\n", .{ child_dep.name, e.name });
-                            return error.UnboundEdge;
-                        }
-                    }
+                    try replayPackageEdges(a, &sec_view, e, child_m, triple.backend);
                 }
             }
         }
     }
     return replay;
+}
+
+/// Each dependency that the manifest `m` of the installed package `e` asks for is allowed and has
+/// its entry in the section `lock`.
+fn replayPackageEdges(
+    a: Allocator,
+    lock: *const manifest.Lockfile,
+    e: *const manifest.LockEntry,
+    m: *const manifest.Manifest,
+    backend: []const u8,
+) !void {
+    for (m.deps.items) |*dep| {
+        if (dep.optional) continue;
+        if (!dep.matchesEndpoint(backend)) continue;
+        if (fetcher.skipsSourceOnlyChild(e.archive_kind, e.archive_sha256 != null, dep)) continue;
+        try dep_manifest.checkDeclaredByPackage(dep, dep.name);
+        const base_id = try manifest.baseIdentitySha256(a, dep);
+        defer a.free(base_id);
+        var bound = try fetcher.bindEdgeReplay(a, lock, dep, base_id, e.name);
+        defer bound.deinit(a);
+        const want_key = manifest.slotKeyDigest(base_id, bound.commit);
+        for (lock.entries.items) |*cand| {
+            const key = cand.slotKey() orelse continue;
+            if (std.mem.eql(u8, &key, &want_key) and cand.hasRequester(e.name)) break;
+        } else {
+            std.debug.print("qpk: unbound transitive edge '{s}' from '{s}' (UnboundEdge); run `qpk lock` first\n", .{ dep.name, e.name });
+            return error.UnboundEdge;
+        }
+    }
+}
+
+test "error-path: replayPackageEdges" {
+    const qsgate = @import("qsgate");
+    const gpa = std.testing.allocator;
+    var lf = manifest.Lockfile.init(gpa);
+    defer lf.deinit();
+    var m = try manifest.Manifest.parseFromYaml(gpa, "package:\n  name: pkg\nlibs:\n  near:\n    source: path\n    path: ../near\n");
+    defer m.deinit();
+    const digest = manifest.TREE_DIGEST_PREFIX ++ "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    try lf.entries.append(gpa, .{
+        .name = try gpa.dupe(u8, "pkg"),
+        .kind = .lib,
+        .source = .github,
+        .resolved = try gpa.dupe(u8, "git+https://github.com/acme/pkg.git"),
+        .sha256 = try gpa.dupe(u8, digest),
+    });
+    try lf.entries.append(gpa, .{
+        .name = try gpa.dupe(u8, "near"),
+        .kind = .lib,
+        .source = .path,
+        .resolved = try gpa.dupe(u8, "path:../near"),
+        .base_identity_sha256 = try manifest.baseIdentitySha256(gpa, &m.deps.items[0]),
+        .sha256 = try gpa.dupe(u8, digest),
+    });
+    const want = try manifest.formatEdgeWantAlloc(gpa, &m.deps.items[0]);
+    try lf.entries.items[1].addEdge(gpa, .{ .from = try gpa.dupe(u8, "pkg"), .want = want });
+    const pkg = &lf.entries.items[0];
+
+    // The lock has the entry, but a package from GitHub may not name a local folder.
+    try std.testing.expectError(error.PathEscape, replayPackageEdges(gpa, &lf, pkg, &m, "cpu"));
+    m.deps.items[0].path_anchored = true;
+    const runs = try qsgate.run(struct {
+        fn body(a: Allocator, lock: *const manifest.Lockfile, project_m: *const manifest.Manifest) !void {
+            try replayPackageEdges(a, lock, &lock.entries.items[0], project_m, "cpu");
+        }
+    }.body, .{ &lf, &m });
+    try std.testing.expect(runs >= 2);
 }
 
 /// Decides whether `qpk verify` permits a resolved lock section with 0 entries.
