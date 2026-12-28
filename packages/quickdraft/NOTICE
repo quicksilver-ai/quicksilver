@@ -1,0 +1,42 @@
+Quicksilver `quickdraft` Third-Party Notices
+
+This package is licensed under the Apache License, Version 2.0, and incorporates
+or adapts speculative-decoding logic from the following open-source project:
+
+--------------------------------------------------------------------------------
+mlx-serve (https://github.com/ddalcu/mlx-serve)
+Copyright (c) 2026 David Dalcu
+Licensed under the MIT License (below).
+
+Ported / adapted components in `packages/quickdraft/src/`:
+- `lookup.zig`: 4-gram suffix index, `Passage` single-token replacement tracking,
+  `copyAfter`, `copying`, `matchBest`, `tailAgreement`, `emaStep`, `driftStep`,
+  and `gate` (from `src/engines/mlx/spec/mtp_lookup.zig`); stateless PLD helpers
+  `lastSite`, `PldLookup`, `ngramRepeatScore`, `tailMatchFraction`, `backedCopy`,
+  and `tailWindow` (from `src/sdk/spec/pld_index.zig`).
+- `rounds.zig` & `session.zig`: round-cost ladder, `Calibration`, `CopyStats`,
+  `RoundAcceptance`, `RoundController`, `DepthBounds`, and EMA/streak lookup
+  gating (from `src/sdk/spec/rounds.zig`, `src/engines/mlx/spec/mtp_depth_bounds.zig`,
+  and `src/engines/mlx/spec/mtp/chain.zig`).
+- `drafters.zig`: best-first marginal-EV tree allocation (from `buildBestFirstTreeEv`).
+
+--------------------------------------------------------------------------------
+MIT License Text (applies to MIT-licensed upstream components above):
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
