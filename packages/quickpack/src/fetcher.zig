@@ -5155,42 +5155,28 @@ pub fn installDepWithOptions(
         applied_patches.deinit(allocator);
     }
     if (dep.patches.items.len > 0) {
-        if (cloned_prepared_tree) {
-            // Patches are already applied in the verified `store/src/<prepared_sha256>` tree;
-            // re-hash local patch files to record exact `applied_patches` without re-applying.
-            for (dep.patches.items) |*pref| {
-                var psrc = patchsrc.read(allocator, fsopen.CWD, pref.path) catch |err| return switch (err) {
-                    patchsrc.Error.OutOfMemory => FetchError.OutOfMemory,
-                    patchsrc.Error.PathEscape, patchsrc.Error.NotRegular => FetchError.PathEscape,
-                    else => FetchError.PatchFailed,
-                };
-                defer psrc.deinit(allocator);
-                var digest: [32]u8 = undefined;
-                std.crypto.hash.sha2.Sha256.hash(psrc.bytes, &digest, .{});
-                const p_sha = std.fmt.bytesToHex(digest, .lower);
-                const p_path_dup = try allocator.dupe(u8, pref.path);
-                errdefer allocator.free(p_path_dup);
-                const p_sha_dup = try allocator.dupe(u8, &p_sha);
-                errdefer allocator.free(p_sha_dup);
-                try applied_patches.append(allocator, .{ .path = p_path_dup, .sha256 = p_sha_dup });
-            }
-        } else {
-            for (dep.patches.items) |*pref| {
-                const p_sha = patcher.applyPatchRef(allocator, io, install_rel, pref, dep.name) catch |err| switch (err) {
-                    patcher.PatchError.OutOfMemory => return FetchError.OutOfMemory,
-                    patcher.PatchError.PatchTargetEscape => return FetchError.PathEscape,
-                    patcher.PatchError.PatchSecurityScanFailed => return FetchError.SecurityScanFailed,
-                    else => return FetchError.PatchFailed,
-                };
-                const p_path_dup = try allocator.dupe(u8, pref.path);
-                errdefer allocator.free(p_path_dup);
-                const p_sha_dup = try allocator.dupe(u8, &p_sha);
-                errdefer allocator.free(p_sha_dup);
-                try applied_patches.append(allocator, .{ .path = p_path_dup, .sha256 = p_sha_dup });
-            }
-            // Re-run paranoid scan on the patched dependency directory!
-            try runParanoidScan(allocator, install_rel, dep.name, &scan_warnings);
+        for (dep.patches.items) |*pref| {
+            var psrc = patchsrc.readDeclared(allocator, dep, pref.path, patchsrc.MAX_PATCH_BYTES, options.declared_by_package) catch |err| return switch (err) {
+                patchsrc.Error.OutOfMemory => FetchError.OutOfMemory,
+                patchsrc.Error.PathEscape, patchsrc.Error.NotRegular => FetchError.PathEscape,
+                else => FetchError.PatchFailed,
+            };
+            defer psrc.deinit(allocator);
+            // The verified `store/src/<prepared_sha256>` tree already has the patches.
+            if (!cloned_prepared_tree) patcher.applyPatchBytes(allocator, io, install_rel, pref, psrc.bytes, dep.name) catch |err| switch (err) {
+                patcher.PatchError.OutOfMemory => return FetchError.OutOfMemory,
+                patcher.PatchError.PatchTargetEscape => return FetchError.PathEscape,
+                patcher.PatchError.PatchSecurityScanFailed => return FetchError.SecurityScanFailed,
+                else => return FetchError.PatchFailed,
+            };
+            const p_path_dup = try allocator.dupe(u8, pref.path);
+            errdefer allocator.free(p_path_dup);
+            const p_sha_dup = try allocator.dupe(u8, &psrc.sha256);
+            errdefer allocator.free(p_sha_dup);
+            try applied_patches.append(allocator, .{ .path = p_path_dup, .sha256 = p_sha_dup });
         }
+        // Re-run paranoid scan on the patched dependency directory!
+        if (!cloned_prepared_tree) try runParanoidScan(allocator, install_rel, dep.name, &scan_warnings);
     }
 
     // Package Adapter Layer (Tier 1 native -> Tier 2 explicit overlay/recipe -> Tier 3 auto-detection).
@@ -5203,6 +5189,8 @@ pub fn installDepWithOptions(
         .none => null,
         .overlay => |ov| ov,
         .recipe_path => |overlay_path| blk_rec: {
+            // `dep_manifest.checkDeclaredByPackage` has refused a missing file with a message.
+            if (options.declared_by_package) return FetchError.InvalidTransitiveManifest;
             loaded_recipe_overlay = adapter.AdapterOverlay.loadOverlayFile(allocator, io, overlay_path) catch |err| switch (err) {
                 error.OutOfMemory => return FetchError.OutOfMemory,
                 error.GitMetadataPath => return FetchError.GitMetadataPath,
@@ -5210,10 +5198,6 @@ pub fn installDepWithOptions(
                 error.ReservedOutputKey => return FetchError.ReservedOutputKey,
                 else => return FetchError.InvalidAdapter,
             };
-            if (options.declared_by_package and loaded_recipe_overlay.?.namesLocalFolder()) {
-                std.debug.print("qpk: refusing the adapter of '{s}': the adapter file of a package cannot use a local folder as a dependency\n", .{options.build_name orelse dep.name});
-                return FetchError.PathEscape;
-            }
             break :blk_rec &loaded_recipe_overlay.?;
         },
     };
@@ -5243,24 +5227,21 @@ pub fn installDepWithOptions(
         };
         const adapted = &adapted_opt.?;
 
-        // If the overlay specifies a local ABI shim file, read it from the project dir through
-        // `patchsrc` (`.field`, no-follow at every segment), refuse git metadata segments,
-        // paranoid-scan, and write the opened bytes.
+        // If the overlay specifies a local ABI shim file, read it through `patchsrc` (`.field`,
+        // no-follow at every segment), refuse git metadata segments, write the opened bytes, and
+        // paranoid-scan the copy.
         if (adapted.shim) |shim_src| {
-            if (!manifest.isSafeRelPath(shim_src)) return FetchError.InvalidAdapter;
             if (manifest.hasGitMetadataSegment(shim_src)) {
                 std.debug.print("qpk: refusing adapter shim '{s}' for '{s}': git metadata path is not allowed\n", .{ shim_src, dep.name });
                 return FetchError.GitMetadataPath;
             }
-            var shim_res = patchsrc.readWithMax(allocator, fsopen.CWD, shim_src, 4 * 1024 * 1024) catch |err| return switch (err) {
+            var shim_res = patchsrc.readDeclared(allocator, dep, shim_src, patchsrc.MAX_SHIM_BYTES, options.declared_by_package) catch |err| return switch (err) {
                 patchsrc.Error.OutOfMemory => FetchError.OutOfMemory,
                 patchsrc.Error.NotFound, patchsrc.Error.InvalidPatchPath => FetchError.InvalidAdapter,
                 patchsrc.Error.PathEscape, patchsrc.Error.NotRegular => FetchError.PathEscape,
                 else => FetchError.IoFailed,
             };
             defer shim_res.deinit(allocator);
-            // The copy of the shim in the package is scanned below, which prints its warnings.
-            try runParanoidScan(allocator, shim_src, dep.name, null);
 
             const shim_base = if (std.mem.lastIndexOfScalar(u8, shim_src, '/')) |i| shim_src[i + 1 ..] else shim_src;
             if (!manifest.isSafeName(shim_base)) return FetchError.InvalidAdapter;
@@ -5270,6 +5251,8 @@ pub fn installDepWithOptions(
             var shim_dir_h = fsopen.openDir(allocator, fsopen.CWD, shim_dir, .{ .source = .typed, .max_bytes = 0 }) catch |err| return hashMapFsErr(err);
             defer shim_dir_h.close();
             fsopen.replaceFile(allocator, shim_dir_h.fd, shim_base, shim_res.bytes, .{ .source = .project, .max_bytes = 0 }) catch |err| return hashMapFsErr(err);
+            // The scan of the whole package below prints its warnings.
+            try runParanoidScan(allocator, shim_dir, dep.name, null);
             wrote_adapter_files = true;
         }
 
@@ -5513,19 +5496,22 @@ pub fn installDepWithOptions(
         const bcmd_display = cmd_disp_aw.written();
 
         if (options.request != null or (options.enforce_approval and effective_run_dep_build)) {
+            const build_info: approval.PromptInfo = .{
+                .name = slot_name,
+                .section_key = sec_key,
+                .source_digest = &pre_digest,
+                .command = bcmd_display,
+                .env = if (overlay_ptr) |ov| &ov.env else null,
+            };
             if (options.request) |request| {
                 if (request.include_transitive or std.mem.eql(u8, request.name, slot_name)) {
                     try request.record(allocator, token);
-                    std.debug.print("qpk: {s} build {s} ({s})\n", .{ slot_name, bcmd_display, &token });
+                    const text = try approval.describeAlloc(allocator, build_info, &token);
+                    defer allocator.free(text);
+                    std.debug.print("{s}", .{text});
                 }
             } else {
-                const prompt_info: ?approval.PromptInfo = if (options.prompt_approval) .{
-                    .name = slot_name,
-                    .section_key = sec_key,
-                    .source_digest = &pre_digest,
-                    .command = bcmd_display,
-                } else null;
-                approval.ensureApproved(allocator, io, options.home_env, token, prompt_info) catch |err| switch (err) {
+                approval.ensureApproved(allocator, io, options.home_env, token, if (options.prompt_approval) build_info else null) catch |err| switch (err) {
                     error.OutOfMemory => return FetchError.OutOfMemory,
                     else => {
                         if (options.approval_remedy) |remedy| {
@@ -6826,7 +6812,7 @@ const GraphResolver = struct {
             reportUnsupportedEndpoint(dep, self.active_endpoint);
             return;
         }
-        if (is_transitive) try dep_manifest.checkDeclaredByPackage(dep, dep.name);
+        if (is_transitive) try dep_manifest.checkDeclaredByPackage(dep, requester_from);
         if (dep.subdir) |sd| {
             if (!manifest.isSafeSubdir(sd)) return FetchError.InvalidSubdir;
         }
@@ -7344,21 +7330,25 @@ const GraphResolver = struct {
                 .wrong_type => return FetchError.PathEscape,
                 .missing, .unreadable => return FetchError.IoFailed,
             };
-            break :blk_cm dep_manifest.effectiveManifest(a, self.io, pkg_dir, child_adapter_kind) catch |err| switch (err) {
+            var loaded = dep_manifest.effectiveManifest(a, self.io, pkg_dir, child_adapter_kind) catch |err| switch (err) {
                 error.OutOfMemory => return FetchError.OutOfMemory,
                 error.InvalidSubdir => return FetchError.InvalidSubdir,
                 error.InvalidVersion => return FetchError.InvalidVersion,
                 else => return FetchError.InvalidTransitiveManifest,
             };
+            if (loaded) |*child_m| {
+                errdefer child_m.deinit();
+                try dep_manifest.bindToPackage(a, child_m, .{
+                    .source = dep.source,
+                    .path = dep.path,
+                    .subdir = dep.subdir,
+                    .adapter_kind = child_adapter_kind,
+                }, pkg_dir.fd);
+            }
+            break :blk_cm loaded;
         };
         if (child_manifest_opt) |*child_m| {
             errdefer child_m.deinit();
-            try dep_manifest.anchorPaths(a, child_m, .{
-                .source = dep.source,
-                .path = dep.path,
-                .subdir = dep.subdir,
-                .adapter_kind = child_adapter_kind,
-            });
             try self.frames.append(a, .{
                 .project = child_m.*,
                 .parent = key_owned,
@@ -9979,7 +9969,7 @@ pub fn resolveDeclaredWeightForInstall(
             defer if (model_m_opt) |*mm| mm.deinit();
             if (model_m_opt) |*mm| {
                 if (lf.sectionFor(triple)) |sec| {
-                    if (sec.findEntry(slot_name)) |e| try dep_manifest.anchorPaths(a, mm, .ofEntry(e));
+                    if (sec.findEntry(slot_name)) |e| try dep_manifest.bindToPackage(a, mm, .ofEntry(e), pkg_dir.fd);
                 }
                 for (mm.deps.items) |*cd| {
                     if (cd.kind == .weight) {
@@ -10561,6 +10551,16 @@ pub fn installTransactional(
         if (options.expected_fingerprint) |expected| {
             if (new_section.resolution == null or !std.mem.eql(u8, &expected, &new_section.resolution.?)) {
                 if (prior_sec_opt) |ps| {
+                    for (new_section.entries.items) |*ne| {
+                        if (ne.patches.items.len == 0 or ne.projectPatches().len > 0) continue;
+                        const identity = ne.base_identity_sha256 orelse continue;
+                        for (ps.entries.items) |*oe| {
+                            if (std.mem.eql(u8, oe.base_identity_sha256 orelse continue, identity)) break;
+                        } else std.debug.print(
+                            "qpk: {s} does not have the patches that a package gives '{s}' (an older qpk does not record them); run `qpk lock`\n",
+                            .{ manifest.LOCK_FILE, ne.name },
+                        );
+                    }
                     for (new_section.entries.items) |*ne| {
                         const oe = ps.findEntry(ne.name) orelse continue;
                         const kind = ne.adapter orelse continue;

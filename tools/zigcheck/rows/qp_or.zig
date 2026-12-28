@@ -326,13 +326,6 @@ pub const rows = [_]Row{
                 .remover = "none: patch capture error mapping",
             },
             .{
-                .site = .{ .path = "packages/quickpack/src/patcher.zig", .decl = "applyPatchRefWithHook" },
-                .name = "NotFound",
-                .count = 1,
-                .reason = "maps patchsrc.Error.NotFound to PatchError.InvalidPatchPath",
-                .remover = "none: patcher error mapping",
-            },
-            .{
                 .site = .{ .path = "packages/quickpack/src/patcher.zig", .decl = "mapFsTargetErr" },
                 .name = "NotDir",
                 .count = 1,
@@ -1347,6 +1340,20 @@ pub const rows = [_]Row{
                 .count = 1,
                 .reason = "test-only fixture helper returns false when package dir does not exist",
                 .remover = "none: test helper in *_test.zig",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/dep_manifest.zig", .decl = "inlineAdapterFile" },
+                .name = "switch_arm",
+                .count = 1,
+                .reason = "records the error in DepSpec.unusable_file; checkDeclaredByPackage refuses the dependency if it is installed",
+                .remover = "none: an unusable file is an error of one dependency, not of its package",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/dep_manifest.zig", .decl = "readOwn" },
+                .name = "switch_arm",
+                .count = 1,
+                .reason = "records the error in DepSpec.unusable_file; checkDeclaredByPackage refuses the dependency if it is installed",
+                .remover = "none: an unusable file is an error of one dependency, not of its package",
             },
             .{
                 .site = .{ .path = "packages/quickpack/src/patchsrc.zig", .decl = "verifyLockedPatch" },
