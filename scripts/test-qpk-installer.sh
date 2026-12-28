@@ -150,10 +150,10 @@ check_tool_versions() {
 # collected, so that one run of this test names all of them.
 tracebacks='' wrong_messages='' unexpected_successes=''
 expect_refusal() {
-  local status=0
-  refusal=$("$@" 2>&1) || status=$?
+  refusal_status=0
+  refusal=$("$@" 2>&1) || refusal_status=$?
   printf '%s\n' "$refusal"
-  if [[ $status -eq 0 ]]; then unexpected_successes+=" $case_name"; fi
+  if [[ $refusal_status -eq 0 ]]; then unexpected_successes+=" $case_name"; fi
   if grep -Fq Traceback <<< "$refusal"; then tracebacks+=" $case_name"; fi
 }
 expect_message() {
@@ -218,6 +218,11 @@ expect_message 'openssl was not found'
 case_name=missing-curl
 expect_refusal env -u QPK_RELEASE_KEY PATH="$bare_bin" HOME="$work/no-key-home" scripts/install-qpk.sh --version "$version"
 expect_message 'curl was not found'
+case_name=missing-release-file
+mv "$release/SHA256SUMS.sig" "$work/SHA256SUMS.sig"
+expect_failure
+expect_message 'install-qpk.sh: unexpected error: FileNotFoundError: '
+mv "$work/SHA256SUMS.sig" "$release/SHA256SUMS.sig"
 case_name=signed-release-pem-mismatch
 openssl rsa -in "$work/other.pem" -pubout -out "$release/release.pem"
 (
@@ -914,6 +919,12 @@ case "$mode" in
     if [ "$limits" -eq 3 ]; then exit 28; fi
     exit 97
     ;;
+  ctrl_c)
+    # The parent is the Python process of the installer.
+    kill -INT "$PPID"
+    printf '000'
+    exit 28
+    ;;
   cut_exit18)
     printf 'truncated' > "$out_file"
     printf '200'
@@ -984,6 +995,16 @@ expect_refusal env -u QPK_INSTALL_DIR -u QPK_RELEASE_KEY -u QPK_RELEASE_KEY_SHA2
   DL_MODE_FILE="$dl_state/mode" \
   sh -s -- --version "$version" --no-modify-path < scripts/install-qpk.sh
 expect_message "curl exited 28"
+
+# 7b3. Ctrl-C ends the run in one line, with the usual status 130.
+printf 'ctrl_c' > "$dl_state/mode"
+case_name=ctrl-c
+expect_refusal env -u QPK_INSTALL_DIR -u QPK_RELEASE_KEY -u QPK_RELEASE_KEY_SHA256 \
+  HOME="$work/dl-ctrl-c-home" PATH="$dl_fake_bin:/usr/bin:/bin" \
+  DL_MODE_FILE="$dl_state/mode" \
+  sh -s -- --version "$version" --no-modify-path < scripts/install-qpk.sh
+expect_message "install-qpk.sh: stopped"
+if [[ $refusal_status -ne 130 ]]; then wrong_messages+=" $case_name(status $refusal_status)"; fi
 
 # 7c. Transient HTTP 503 retries in Python and succeeds (without passing --retry to curl);
 #     stops cleanly at key fingerprint check after downloading release.pem (proving both API
