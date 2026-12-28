@@ -525,6 +525,20 @@ fn checkWriteParseRoundTrip(s: []const u8) !bool {
         try std.testing.expectEqualStrings(s, try dr.root.asString(null, null));
     }
 
+    // Inside a flow list, between two other items.
+    {
+        var fw: std.Io.Writer.Allocating = .init(alloc);
+        defer fw.deinit();
+        try fw.writer.writeAll("k: [a, ");
+        try qsyaml.writeFlowScalar(&fw.writer, s);
+        try fw.writer.writeAll(", b]\n");
+        var df = try qsyaml.parse(alloc, fw.written(), .{});
+        defer df.deinit();
+        const lf = try (try df.asMap(null)).getList("k", null);
+        try std.testing.expectEqual(@as(usize, 3), lf.len);
+        try std.testing.expectEqualStrings(s, try lf[1].asString(null, null));
+    }
+
     // 5. Explicit writeQuotedString as value: `k: <writeQuotedString(s)>\n`
     const q_doc = try std.fmt.allocPrint(alloc, "k: {s}\n", .{qw.written()});
     defer alloc.free(q_doc);

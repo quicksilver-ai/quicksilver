@@ -632,6 +632,10 @@ pub const BuildCommandView = union(enum) {
     }
 };
 
+/// What a manifest text is for. The fingerprint text is part of every lock: it never changes, also
+/// where the parser would refuse it.
+pub const TextUse = enum { file, fingerprint };
+
 /// Owned single build command: either a legacy shell string or an explicit argument vector.
 pub const BuildCommand = union(enum) {
     shell: []u8,
@@ -701,14 +705,17 @@ pub const BuildCommand = union(enum) {
         }
     }
 
-    pub fn writeYamlInline(self: *const BuildCommand, w: *std.Io.Writer) !void {
+    pub fn writeYamlInline(self: *const BuildCommand, w: *std.Io.Writer, use: TextUse) !void {
         switch (self.*) {
             .shell => |s| try qsyaml.writeScalar(w, s),
             .exec => |args| {
                 try w.writeByte('[');
                 for (args, 0..) |arg, i| {
                     if (i > 0) try w.writeAll(", ");
-                    try qsyaml.writeScalar(w, arg);
+                    switch (use) {
+                        .file => try qsyaml.writeFlowScalar(w, arg),
+                        .fingerprint => try qsyaml.writeScalar(w, arg),
+                    }
                 }
                 try w.writeByte(']');
             },
@@ -833,13 +840,13 @@ pub const BuildSpec = union(enum) {
         };
     }
 
-    pub fn writeYamlField(self: *const BuildSpec, w: *std.Io.Writer, indent: []const u8, key: []const u8) !void {
+    pub fn writeYamlField(self: *const BuildSpec, w: *std.Io.Writer, indent: []const u8, key: []const u8, use: TextUse) !void {
         switch (self.*) {
             .direct => |*c| {
                 try w.writeAll(indent);
                 try qsyaml.writeScalar(w, key);
                 try w.writeAll(": ");
-                try c.writeYamlInline(w);
+                try c.writeYamlInline(w, use);
                 try w.writeByte('\n');
             },
             .by_os => |*m| {
@@ -848,17 +855,17 @@ pub const BuildSpec = union(enum) {
                 try w.writeAll(":\n");
                 if (m.default) |*c| {
                     try w.print("{s}  default: ", .{indent});
-                    try c.writeYamlInline(w);
+                    try c.writeYamlInline(w, use);
                     try w.writeByte('\n');
                 }
                 if (m.linux) |*c| {
                     try w.print("{s}  linux: ", .{indent});
-                    try c.writeYamlInline(w);
+                    try c.writeYamlInline(w, use);
                     try w.writeByte('\n');
                 }
                 if (m.macos) |*c| {
                     try w.print("{s}  macos: ", .{indent});
-                    try c.writeYamlInline(w);
+                    try c.writeYamlInline(w, use);
                     try w.writeByte('\n');
                 }
             },
@@ -1197,6 +1204,7 @@ pub fn writeSortedEntrypoints(
     allocator: Allocator,
     map: *const EntrypointMap,
     base_indent: []const u8,
+    use: TextUse,
 ) !void {
     const n = map.count();
     if (n == 0) return;
@@ -1237,7 +1245,7 @@ pub fn writeSortedEntrypoints(
         if (spec.build) |*bc| {
             const sub_indent = try std.fmt.allocPrint(allocator, "{s}    ", .{base_indent});
             defer allocator.free(sub_indent);
-            try bc.writeYamlField(w, sub_indent, "build");
+            try bc.writeYamlField(w, sub_indent, "build", use);
         }
     }
 }
@@ -2117,6 +2125,29 @@ pub const Manifest = struct {
         return self.serializeFor(allocator, .file, true);
     }
 
+    /// The text that a command writes into a project's `quickpack.yaml`. A command gets it before it
+    /// changes anything. It is an error if qpk cannot read this text back as the same manifest.
+    pub fn fileTextAlloc(self: *const Manifest, allocator: Allocator) ![]u8 {
+        const text = try self.serializeFor(allocator, .file, true);
+        errdefer allocator.free(text);
+        var back = parseFromYaml(allocator, text) catch |err| {
+            if (err == error.OutOfMemory) return error.OutOfMemory;
+            std.debug.print("qpk: nothing changed: the new {s} would not be readable ({s})\n", .{ MANIFEST_FILE, @errorName(err) });
+            return error.ManifestNotReadBack;
+        };
+        defer back.deinit();
+        const again = try back.serializeFor(allocator, .file, true);
+        defer allocator.free(again);
+        if (std.mem.eql(u8, text, again)) return text;
+        var want = std.mem.splitScalar(u8, text, '\n');
+        var got = std.mem.splitScalar(u8, again, '\n');
+        const line = while (want.next()) |line| {
+            if (!std.mem.eql(u8, line, got.next() orelse "")) break line;
+        } else "";
+        std.debug.print("qpk: nothing changed: the new {s} would not mean the same (at '{f}')\n", .{ MANIFEST_FILE, ScreenText{ .text = std.mem.trim(u8, line, " ") } });
+        return error.ManifestNotReadBack;
+    }
+
     /// The project text that a lock's resolution digest covers. A package field that does not
     /// change the resolution is left out, so that adding it keeps existing locks valid.
     /// `sort_lists` false reproduces the declaration-order serialization used
@@ -2125,7 +2156,7 @@ pub const Manifest = struct {
         return self.serializeFor(allocator, .fingerprint, sort_lists);
     }
 
-    fn serializeFor(self: *const Manifest, allocator: Allocator, purpose: enum { file, fingerprint }, sort_lists: bool) ![]u8 {
+    fn serializeFor(self: *const Manifest, allocator: Allocator, purpose: TextUse, sort_lists: bool) ![]u8 {
         var aw: std.Io.Writer.Allocating = .init(allocator);
         errdefer aw.deinit();
         const w = &aw.writer;
@@ -2178,16 +2209,20 @@ pub const Manifest = struct {
         }
 
         if (self.license_policy) |*lp| {
+            const start = aw.written().len;
             try lp.serializeInto(w, allocator);
+            try closeBlock(&aw, start + "\nlicenses:\n".len, purpose);
         }
 
         if (self.security_policy) |*sp| {
+            const start = aw.written().len;
             try sp.serializeInto(w, allocator);
+            try closeBlock(&aw, start + "\nsecurity:\n".len, purpose);
         }
 
         if (self.entrypoints.count() > 0) {
             try w.writeAll("\nentrypoints:\n");
-            try writeSortedEntrypoints(w, allocator, &self.entrypoints, "");
+            try writeSortedEntrypoints(w, allocator, &self.entrypoints, "", purpose);
         }
 
         if (self.bin.count() > 0) {
@@ -2229,7 +2264,7 @@ pub const Manifest = struct {
             for (order) |si| {
                 const s = self.scripts.items[si];
                 if (!emitted_build and std.mem.lessThan(u8, "build", s.name)) {
-                    try self.build_script.?.writeYamlField(w, "  ", "build");
+                    try self.build_script.?.writeYamlField(w, "  ", "build", purpose);
                     emitted_build = true;
                 }
                 try w.writeAll("  ");
@@ -2239,7 +2274,7 @@ pub const Manifest = struct {
                 try w.writeByte('\n');
             }
             if (!emitted_build) {
-                try self.build_script.?.writeYamlField(w, "  ", "build");
+                try self.build_script.?.writeYamlField(w, "  ", "build", purpose);
             }
         }
 
@@ -2302,7 +2337,7 @@ pub const Manifest = struct {
                     try w.writeByte('\n');
                 }
                 if (d.build_cmd) |*bc| {
-                    try bc.writeYamlField(w, "    ", "build");
+                    try bc.writeYamlField(w, "    ", "build", purpose);
                 }
                 if (d.archive_limits) |limits| {
                     try w.writeAll("    limits:\n");
@@ -2336,13 +2371,8 @@ pub const Manifest = struct {
                 } else if (d.adapter_overlay) |*ov| {
                     try w.writeAll("    adapter:\n");
                     const body_start = aw.written().len;
-                    try ov.serializeInto(w, allocator, "    ");
-                    // Without a body, `adapter:` reads back as null, which the parser refuses. The
-                    // fingerprint keeps that text, so that existing locks stay valid.
-                    if (purpose == .file and aw.written().len == body_start) {
-                        w.undo(1);
-                        try w.writeAll(" {}\n");
-                    }
+                    try ov.serializeInto(w, allocator, "    ", purpose);
+                    try closeBlock(&aw, body_start, purpose);
                 }
                 if (d.patches.items.len > 0) {
                     try w.writeAll("    patches:\n");
@@ -2401,7 +2431,7 @@ pub const Manifest = struct {
                 }
                 if (d.entrypoints.count() > 0) {
                     try w.writeAll("    entrypoints:\n");
-                    try writeSortedEntrypoints(w, allocator, &d.entrypoints, "    ");
+                    try writeSortedEntrypoints(w, allocator, &d.entrypoints, "    ", purpose);
                 }
             }
         }
@@ -2409,6 +2439,14 @@ pub const Manifest = struct {
         return aw.toOwnedSlice();
     }
 };
+
+/// Ends a block whose body starts at `body_start`. Without a body, `key:` reads back as null, which
+/// the parser refuses, so a file gets `key: {}`.
+fn closeBlock(aw: *std.Io.Writer.Allocating, body_start: usize, use: TextUse) !void {
+    if (use == .fingerprint or aw.written().len != body_start) return;
+    aw.writer.undo(1);
+    try aw.writer.writeAll(" {}\n");
+}
 
 fn setOptDup(a: Allocator, slot: *?[]u8, value: []const u8) !void {
     const dup = try a.dupe(u8, value);
@@ -5585,6 +5623,56 @@ test "error-path: Manifest.parseFromYaml, Manifest.parseGenerated, Manifest.pars
             try std.testing.expectEqualStrings("some_name", unnamed.name);
         }
     }.body, .{text});
+    try std.testing.expect(runs >= 2);
+}
+
+test "error-path: Manifest.fileTextAlloc, closeBlock" {
+    const qsgate = @import("qsgate");
+    const gpa = std.testing.allocator;
+    // A manifest that no file can hold, for each of the two checks.
+    for ([_][]const u8{ "../a", "a/b//c" }) |repo| {
+        var m = try Manifest.parseFromYaml(gpa, "package:\n  name: app\nlibs:\n  dep:\n    source: github\n    repo: a/b\n");
+        defer m.deinit();
+        const dep = &m.deps.items[0];
+        if (repo[0] == '.') {
+            dep.subdir = try gpa.dupe(u8, repo);
+        } else try setOptDup(gpa, &dep.repo, repo);
+        try std.testing.expectError(error.ManifestNotReadBack, m.fileTextAlloc(gpa));
+    }
+    const text = "package:\n  name: app\nlicenses: {}\nsecurity:\n  waive: []\nscripts:\n  build: [cc, \"-DURL=a:b\", \"x, y\"]\n" ++
+        "entrypoints:\n  cpu:\n    library: l.so\n    build:\n      linux: [cc, \"a:b\"]\n" ++
+        "libs:\n  dep:\n    source: github\n    repo: a/b\n    build: [\"https://example.org/x\"]\n    adapter: {}\n";
+    var m = try Manifest.parseFromYaml(gpa, text);
+    defer m.deinit();
+    const file = try m.fileTextAlloc(gpa);
+    defer gpa.free(file);
+    var back = try Manifest.parseFromYaml(gpa, file);
+    defer back.deinit();
+    try std.testing.expect(back.license_policy != null and back.security_policy != null);
+    try std.testing.expectEqualStrings("-DURL=a:b", back.build_script.?.direct.exec[1]);
+    try std.testing.expectEqualStrings("a:b", back.entrypoints.get("cpu").?.build.?.by_os.linux.?.exec[1]);
+    try std.testing.expectEqualStrings("https://example.org/x", back.deps.items[0].build_cmd.?.direct.exec[0]);
+
+    // Existing locks cover these texts.
+    const covered = try m.serializeForFingerprint(gpa, true);
+    defer gpa.free(covered);
+    for ([_][]const u8{ "\nlicenses:\n\nsecurity:\n\n", "    build: [https://example.org/x]\n    adapter:\n", "      linux: [cc, a:b]\n", "  build: [cc, -DURL=a:b, \"x, y\"]\n" }) |part| {
+        std.testing.expect(std.mem.indexOf(u8, covered, part) != null) catch |err| {
+            std.debug.print("not in the text for the lock: {s}\n{s}\n", .{ part, covered });
+            return err;
+        };
+    }
+
+    const runs = try qsgate.run(struct {
+        fn body(a: Allocator, one: *const Manifest) !void {
+            a.free(try Manifest.fileTextAlloc(one, a));
+            var aw: std.Io.Writer.Allocating = .init(a);
+            defer aw.deinit();
+            try aw.writer.writeAll("key:\n");
+            try closeBlock(&aw, aw.written().len, .file);
+            try std.testing.expectEqualStrings("key: {}\n", aw.written());
+        }
+    }.body, .{&m});
     try std.testing.expect(runs >= 2);
 }
 
