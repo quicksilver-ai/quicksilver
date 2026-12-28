@@ -153,6 +153,7 @@ pub const SamplingProfile = session.SamplingProfile;
 pub const SessionPolicy = session.SessionPolicy;
 pub const FinishReason = session.FinishReason;
 pub const CopyRule = session.CopyRule;
+pub const DraftShape = session.DraftShape;
 pub const RoundPlan = session.RoundPlan;
 pub const SinkCommitPlan = session.SinkCommitPlan;
 pub const RoundSessionConfig = session.RoundSessionConfig;
