@@ -378,15 +378,13 @@ fn cmdAdd(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     }
 
     if (explicit_kind == null) {
-        const same_package = if (m.findDepConst(dep.name)) |old| (if (sameSource(old, &dep)) old else null) else null;
-        if (no_install and same_package != null) {
-            dep.kind = same_package.?.kind;
-        } else if (no_install and package_arg.kindNeedsFetch(&dep)) {
+        const declared = startFromDeclaredKind(&m, &dep);
+        if (no_install and !declared and package_arg.kindNeedsFetch(&dep)) {
             if (spec.short == null) std.debug.print(
                 "qpk add: --no-install does not download '{s}', so its kind is not known; added as '{s}' (pass --kind to change it)\n",
                 .{ dep.name, dep.kind.sectionPrefix() },
             );
-        } else if (spec.short == null) try applyDeclaredKind(ctx, &m, &dep, .{
+        } else if (spec.short == null and !(no_install and declared)) try applyDeclaredKind(ctx, &m, &dep, .{
             .mode = .resolve_add,
             .explicit_ep = explicit_ep,
             .trust_publishers = trust_pubs,
@@ -402,10 +400,7 @@ fn cmdAdd(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
         null;
     defer if (replaced) |r| allocator.free(r);
 
-    // Only another version of the same package: what the project set for it stays.
-    if (m.findDepConst(dep_name)) |old| if (sameSource(old, &dep)) try keepSettings(allocator, &dep, old, explicit_build != null);
-    _ = m.removeDep(dep.name);
-    try m.addDep(allocator, dep);
+    try putDep(allocator, &m, &dep, explicit_build != null);
     dep_owned = false;
     const proposed = try editedManifestAlloc(allocator, &gen, &m);
     defer allocator.free(proposed);
@@ -445,13 +440,34 @@ fn sameSource(a: *const manifest.DepSpec, b: *const manifest.DepSpec) bool {
         std.mem.eql(u8, a.subdir orelse "", b.subdir orelse "");
 }
 
-/// Gives `dep` the settings of `old`, except its version, its checksum and, with `own_build`, its build.
+/// Gives `dep` the kind that the project has for this package, which a package without a kind of its
+/// own keeps. Returns whether the project declares it.
+fn startFromDeclaredKind(m: *const manifest.Manifest, dep: *manifest.DepSpec) bool {
+    const old = m.findDepConst(dep.name) orelse return false;
+    if (!sameSource(old, dep)) return false;
+    dep.kind = old.kind;
+    return true;
+}
+
+/// Puts `dep` into `m`, which owns it from then on. For another version of the same package, what the
+/// project set for it stays.
+fn putDep(a: std.mem.Allocator, m: *manifest.Manifest, dep: *manifest.DepSpec, own_build: bool) !void {
+    if (m.findDepConst(dep.name)) |old| if (sameSource(old, dep)) try keepSettings(a, dep, old, own_build);
+    _ = m.removeDep(dep.name);
+    try m.addDep(a, dep.*);
+}
+
+/// Gives `dep` the settings of `old`, except its version and, with `own_build`, its build. The checksum
+/// stays only with the version that it belongs to.
 fn keepSettings(a: std.mem.Allocator, dep: *manifest.DepSpec, old: *const manifest.DepSpec, own_build: bool) !void {
     var kept = try old.clone(a);
     defer kept.deinit(a);
     inline for (.{ "archive_limits", "optional", "source_only", "size", "endpoints", "adapter_recipe", "adapter_overlay", "patches", "entrypoints" }) |field| {
         std.mem.swap(@TypeOf(@field(dep, field)), &@field(dep, field), &@field(kept, field));
     }
+    const same_version = std.mem.eql(u8, dep.version orelse "", old.version orelse "") and
+        std.mem.eql(u8, dep.rev orelse "", old.rev orelse "");
+    if (same_version and dep.sha256 == null) std.mem.swap(?[]u8, &dep.sha256, &kept.sha256);
     if (!own_build) std.mem.swap(@TypeOf(dep.build_cmd), &dep.build_cmd, &kept.build_cmd);
     if (kept.files.items.len > 0) std.mem.swap(@TypeOf(dep.files), &dep.files, &kept.files);
     if (kept.pinned_files.items.len > 0) std.mem.swap(@TypeOf(dep.pinned_files), &dep.pinned_files, &kept.pinned_files);
@@ -1014,15 +1030,17 @@ fn runInstallWithGen(
             if (spec.short) |entry| {
                 // The table knows its kind. A version range needs a look at the releases, as in `qpk add`.
                 if (entry.release_range != null) short_name_resolves = true;
-            } else try applyDeclaredKind(ctx, m, &dep, opts);
+            } else {
+                _ = startFromDeclaredKind(m, &dep);
+                try applyDeclaredKind(ctx, m, &dep, opts);
+            }
             if ((try names.getOrPut(allocator, dep.name)).found_existing) return error.DuplicateDependency;
             try filter_names.append(allocator, dep.name);
             if (request != null and request.?.name.len == 0) {
                 approved_spec_dep_name = try allocator.dupe(u8, dep.name);
                 request.?.name = approved_spec_dep_name.?;
             }
-            _ = m.removeDep(dep.name);
-            try m.addDep(allocator, dep);
+            try putDep(allocator, m, &dep, false);
         }
         if (request == null) {
             inline_proposed = try editedManifestAlloc(allocator, gen, m);

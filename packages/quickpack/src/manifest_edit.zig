@@ -26,6 +26,12 @@ pub fn editAlloc(a: Allocator, current: []const u8, base: *const Manifest, targe
     const before = try Manifest.parseFromYaml(s, try base.fileTextAlloc(s));
     const after_text = try target.fileTextAlloc(s);
     const after = try Manifest.parseFromYaml(s, after_text);
+    // The writer cannot tell a commit that qpk filled in from one that the person asked for.
+    for (before.deps.items) |*dep| {
+        const now = target.findDepConst(dep.name) orelse continue;
+        const pinned = base.findDepConst(dep.name).?.ref_from_default and !now.ref_from_default;
+        if (pinned and same(dep.rev, now.rev)) dep.rev = null;
+    }
 
     var text = current;
     for (before.deps.items) |*dep| {
@@ -39,28 +45,54 @@ pub fn editAlloc(a: Allocator, current: []const u8, base: *const Manifest, targe
     return a.dupe(u8, text);
 }
 
-/// One dependency: `old` becomes `new`. Null means that there is none.
+/// One dependency: `old` becomes `new`. Null means that there is none. It is an error if `text` has
+/// something else than `old` or `new` where the two differ: somebody else changed the same thing.
 fn step(s: Allocator, text: []const u8, after_text: []const u8, old: ?*const DepSpec, new: ?*const DepSpec) ![]const u8 {
     const name = (new orelse old.?).name;
     const was = try Manifest.parseFromYaml(s, text);
     const made: Edits = .{ .s = s, .text = text, .after = try Text.init(s, after_text) };
+    const dep = new orelse return checked(s, try made.remove(name), &was, name, null);
+    const here = was.findDepConst(name) orelse {
+        if (old != null) return error.ManifestChangedMeanwhile;
+        return checked(s, try made.put(dep), &was, name, dep);
+    };
+    // `here` as qpk's own writer puts it, like `old` and `new`.
+    const written = try Manifest.parseFromYaml(s, try was.fileTextAlloc(s));
+    const theirs = written.findDepConst(name).?;
+    const o = old orelse return if (same(theirs.*, dep.*)) text else error.ManifestChangedMeanwhile;
+
+    var want = here.*;
+    var only_settings = true;
+    var rest_is_ours = true;
+    inline for (@typeInfo(DepSpec).@"struct".fields) |f| {
+        const to = @field(dep, f.name);
+        const is_new = same(@field(theirs, f.name), to);
+        if (same(@field(o, f.name), to)) {
+            rest_is_ours = rest_is_ours and is_new;
+        } else {
+            if (!is_new and !same(@field(theirs, f.name), @field(o, f.name))) return error.ManifestChangedMeanwhile;
+            @field(want, f.name) = to;
+            only_settings = only_settings and comptime isSetting(f.name);
+        }
+    }
+    if (!same(o.version, dep.version) or !same(o.rev, dep.rev)) want.ref_from_default = false;
 
     // First only the settings that differ. If the entry has a form where that does not work, all of it.
-    if (new) |dep| if (old) |o| if (was.findDepConst(name)) |here| {
-        var want = here.*;
-        inline for (@typeInfo(DepSpec).@"struct".fields) |f| {
-            if (!same(@field(o, f.name), @field(dep, f.name))) @field(want, f.name) = @field(dep, f.name);
-        }
-        if (!same(o.version, dep.version) or !same(o.rev, dep.rev)) want.ref_from_default = false;
-        if (try made.settings(o, dep)) |edited| {
-            if (try isExpected(s, edited, &was, name, &want)) return edited;
-        }
+    if (only_settings) if (try made.settings(o, dep)) |edited| {
+        if (try isExpected(s, edited, &was, name, &want)) return edited;
     };
-    const edited = if (new) |dep| try made.put(dep) else try made.remove(name);
-    if (edited) |result| if (try isExpected(s, result, &was, name, new)) return result;
+    if (!rest_is_ours) return error.ManifestChangedMeanwhile;
+    var whole = dep.*;
+    whole.ref_from_default = only_settings and want.ref_from_default;
+    return checked(s, try made.put(dep), &was, name, &whole);
+}
+
+/// `edited`, if it is what `isExpected` asks for.
+fn checked(s: Allocator, edited: ?[]const u8, was: *const Manifest, name: []const u8, want: ?*const DepSpec) ![]const u8 {
+    if (edited) |text| if (try isExpected(s, text, was, name, want)) return text;
     std.debug.print(
-        "qpk: nothing changed: qpk cannot change '{s}' in this {s} without a change to something else; write its section over several lines, or edit it by hand\n",
-        .{ name, manifest.MANIFEST_FILE },
+        "qpk: {s} stays as it is: qpk cannot change '{s}' in it without a change to something else; write the entry and its section over several lines, or edit it by hand\n",
+        .{ manifest.MANIFEST_FILE, name },
     );
     return error.ManifestNotEditable;
 }
@@ -242,9 +274,6 @@ const Edits = struct {
 
     /// Changes only the keys of the settings that differ between `old` and `new`.
     fn settings(self: *const Edits, old: *const DepSpec, new: *const DepSpec) !?[]const u8 {
-        inline for (@typeInfo(DepSpec).@"struct".fields) |f| {
-            if (comptime !isSetting(f.name)) if (!same(@field(old, f.name), @field(new, f.name))) return null;
-        }
         const theirs = self.after.section(new.name).?.map.get(new.name).?.map;
         var text = self.text;
         inline for (SETTINGS) |setting| {
@@ -311,7 +340,7 @@ const Edits = struct {
     fn put(self: *const Edits, dep: *const DepSpec) !?[]const u8 {
         var file = try Text.init(self.s, self.text);
         if (file.root.flow) return null;
-        const key = sectionFor(&file, dep.kind);
+        const key = sectionFor(&file, dep);
         if (file.section(dep.name)) |section| {
             if (section.map.flow) return null;
             if (std.mem.eql(u8, section.key, key)) {
@@ -338,11 +367,13 @@ const Edits = struct {
         return try file.lines.splice(self.s, section.span.end_line + 1, section.span.end_line + 1, try self.entry(dep, cols[0], cols[1]));
     }
 
-    /// `dependencies:` is an older name of `assets:`; a file that has only this one keeps it.
-    fn sectionFor(file: *const Text, kind: manifest.DepKind) []const u8 {
-        const own = kind.sectionPrefix();
-        if (kind == .asset and file.root.get(own) == null and file.root.get("dependencies") != null) return "dependencies";
-        return own;
+    /// `dependencies:` is an older name of `assets:`. An entry there stays there, and a file that has
+    /// only this section keeps it.
+    fn sectionFor(file: *const Text, dep: *const DepSpec) []const u8 {
+        const own = dep.kind.sectionPrefix();
+        const older = file.root.get("dependencies") orelse return own;
+        const stays = older.* == .map and older.map.contains(dep.name);
+        return if (dep.kind == .asset and (stays or file.root.get(own) == null)) "dependencies" else own;
     }
 
     fn remove(self: *const Edits, name: []const u8) !?[]const u8 {
@@ -518,6 +549,72 @@ test "a file that changed in between keeps both changes" {
     defer a.free(got);
     try std.testing.expect(std.mem.indexOf(u8, got, "  data: ../other   # moved\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, got, "    two:\n        source: path\n") != null);
+}
+
+test "a file that changed in between in the same place is an error" {
+    const a = std.testing.allocator;
+    const c = test_changes;
+    const cases = [_]struct { change: *const fn (*Manifest) anyerror!void, old: []const u8, new: []const u8 }{
+        // Another version, no entry any more, another entry with the name of the new one.
+        .{ .change = c.newVersion, .old = "tag: v1.0.0", .new = "tag: v3.0.0" },
+        .{ .change = c.patchShort, .old = "    short: github:acme/short\n", .new = "" },
+        .{ .change = c.addLib, .old = "    short: ", .new = "    two: github:acme/two\n    short: " },
+        // The whole entry is written again, and it has a new setting.
+        .{ .change = c.otherSource, .old = "        tag: v1.0.0\n", .new = "        tag: v1.0.0\n        endpoints: [cpu]\n" },
+    };
+    for (cases, 0..) |case, i| {
+        errdefer std.debug.print("case {d}\n", .{i});
+        var base = try Manifest.parseFromYaml(a, TEST_FILE);
+        defer base.deinit();
+        var target = try Manifest.parseFromYaml(a, TEST_FILE);
+        defer target.deinit();
+        try case.change(&target);
+        const now = try std.mem.replaceOwned(u8, a, TEST_FILE, case.old, case.new);
+        defer a.free(now);
+        try std.testing.expect(!std.mem.eql(u8, now, TEST_FILE));
+        try std.testing.expectError(error.ManifestChangedMeanwhile, editAlloc(a, now, &base, &target));
+    }
+}
+
+test "a version that qpk filled in stays out of the file until the person asks for one" {
+    const a = std.testing.allocator;
+    const change = struct {
+        fn patch(m: *Manifest) !void {
+            const path = try m.allocator.dupe(u8, "m.patch");
+            errdefer m.allocator.free(path);
+            try m.findDep("m").?.patches.append(m.allocator, .{ .path = path });
+        }
+        fn pin(m: *Manifest) !void {
+            m.findDep("m").?.ref_from_default = false;
+        }
+    };
+    const text = "backends:\n  m: backend:metal\n";
+    const patched = try editedBy(a, text, change.patch);
+    defer a.free(patched);
+    try std.testing.expectEqualStrings("backends:\n  m:\n    source: \"backend:metal\"\n    patches:\n      - m.patch\n", patched);
+    // This form needs a whole new entry, which would name the version.
+    try std.testing.expectError(error.ManifestNotEditable, editedBy(a, "backends:\n  m: {source: \"backend:metal\"}\n", change.patch));
+
+    const pinned = try editedBy(a, text, change.pin);
+    defer a.free(pinned);
+    try std.testing.expect(std.mem.startsWith(u8, pinned, "backends:\n  m:\n    source: \"backend:metal\"\n    rev: "));
+    var back = try Manifest.parseFromYaml(a, pinned);
+    defer back.deinit();
+    try std.testing.expect(!back.findDepConst("m").?.ref_from_default);
+}
+
+test "an entry of `dependencies:` stays there beside `assets:`" {
+    const a = std.testing.allocator;
+    const change = struct {
+        fn version(m: *Manifest) !void {
+            const dep = m.findDep("d").?;
+            m.allocator.free(dep.rev.?);
+            dep.rev = try m.allocator.dupe(u8, "v2");
+        }
+    }.version;
+    const got = try editedBy(a, "dependencies:\n  d: github:acme/d@v1\nassets:\n  e: ../e\n", change);
+    defer a.free(got);
+    try std.testing.expectEqualStrings("dependencies:\n  d:\n    source: github\n    repo: acme/d\n    rev: v2\nassets:\n  e: ../e\n", got);
 }
 
 test "error-path: editAlloc, editedBy" {

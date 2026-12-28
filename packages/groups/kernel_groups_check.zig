@@ -26,6 +26,7 @@
 //!         and `qs_kernel.h` wrapper definitions are allowlisted with exact call counts.
 //!         (`packages/mlx_stock_metal/jit/utils_preamble.metal` is pinned verbatim by SHA-256
 //!         by per-file `*.sha256` sidecars under `packages/mlx_stock_metal/` and verified by `scripts/check-mlx-stock-metal.py`.)
+
 //!   - R6: Kernel sources under `packages/groups/` and `src/metal/` (excluding the single-owner
 //!         `src/metal/qs_nonfinite.h`) must not call raw non-finite-unsafe `max`/`min`/`fmax`/
 //!         `fmin`/`clamp`/`isnan`/`isfinite`/`simd_max`/`simd_min` outside an explicit,
@@ -2035,7 +2036,7 @@ fn checkRawQsKernelHeaderFile(rel_path: []const u8, bytes: []const u8, quiet: bo
         }
         const is_raw_ref = std.mem.indexOf(u8, effective, "common/include/qs_kernel.h") != null or
             (std.mem.startsWith(u8, rel_path, "packages/groups/common/") and
-                std.mem.indexOf(u8, effective, "include/qs_kernel.h") != null);
+            std.mem.indexOf(u8, effective, "include/qs_kernel.h") != null);
         if (is_raw_ref) {
             if (first_line == 0) first_line = line_no;
             ref_count += 1;
@@ -4465,16 +4466,22 @@ test "kernel-groups-check: R7 refuses raw disk packages/groups/common/include/qs
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
         try seedValidFixtureTree(a, tmp.dir.handle);
-        try writeTmpFile(a, tmp.dir.handle, "repo/build.zig",
+        try writeTmpFile(
+            a,
+            tmp.dir.handle,
+            "repo/build.zig",
             \\// comment mentioning packages/groups/common/include/qs_kernel.h
             \\const raw = @embedFile("packages/groups/common/include/qs_kernel.h");
             \\
         );
         try runFixtureCheck(a, tmp.dir.handle, &FIXTURE_GROUPS, &FIXTURE_METAL_UNITS, FIXTURE_ALLOWLIST);
 
-        try writeTmpFile(a, tmp.dir.handle, "repo/build.zig",
+        try writeTmpFile(
+            a,
+            tmp.dir.handle,
+            "repo/build.zig",
             \\const raw = @embedFile("packages/groups/common/include/qs_kernel.h");
-            \\const extra = b.path("packages/groups/common/include/qs_kernel.h");
+            \\const extra =b.path("packages/groups/common/include/qs_kernel.h");
             \\
         );
         try std.testing.expectError(

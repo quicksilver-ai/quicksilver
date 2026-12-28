@@ -508,6 +508,22 @@ def settings_stay_at_another_version(p: Project) -> None:
     assert len(changed) == 1, f"more than the version changed: {changed}"
 
 
+def declared_package_again_changes_nothing(p: Project) -> None:
+    """`qpk add` and `qpk install` with the spec of a declared package keep its entry, byte for byte."""
+    manifest = p.dir / "quickpack.yaml"
+    dep = p.package("dep")
+    (p.dir / "fix.patch").write_text(patch_text("first"))
+    p.write()
+    manifest.write_text(
+        manifest.read_text() + f"libs:\n  # mine\n  pkg-dep:\n    path: '{dep}'   # next door\n    patches: [fix.patch]\n"
+    )
+    before = manifest.read_text()
+    for step in (("add", "--no-install"), ("add",), ("install",)):
+        p.ok(*step, f"path:{dep}")
+        assert manifest.read_text() == before, f"{step}:\n{manifest.read_text()}"
+    assert p.file("pkg-dep", "data").read_text() == "first\n", "the patch is gone"
+
+
 def edit_during_the_install_stays(p: Project) -> None:
     """A build saves quickpack.yaml while qpk installs, as a person can in an editor."""
     manifest = p.dir / "quickpack.yaml"
@@ -868,6 +884,7 @@ CASES = (
     rewrite_stays_readable,
     manifests_of_this_repository_stay_readable,
     settings_stay_at_another_version,
+    declared_package_again_changes_nothing,
     edit_during_the_install_stays,
     closure_lock_of_an_older_qpk_stays,
     package_patch_in_an_older_lock,
