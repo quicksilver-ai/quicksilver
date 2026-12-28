@@ -506,6 +506,13 @@ fn deviceInitDefault(cfg: hal.BackendConfig, out_info: *hal.DeviceInfo) Error!H 
                 std.log.warn("rdna4_hsa: direct KFD PM4 init failed (acquired_vm={}, err={s}): {s}", .{ acquired_vm, @errorName(err), hsa.lastError() });
                 // Once AMDKFD_IOC_ACQUIRE_VM has bound the process mm_struct, ROCr hsa_init() cannot
                 // acquire the VM (returns HSA_STATUS_ERROR_OUT_OF_RESOURCES); fail closed with the clear PM4 error.
+                if (acquired_vm and transport == .auto) {
+                    var detail_buf: [512]u8 = undefined;
+                    const prev = hsa.lastError();
+                    const n = @min(prev.len, detail_buf.len);
+                    @memcpy(detail_buf[0..n], prev[0..n]);
+                    return hsa.fail(err, "direct KFD PM4 init failed after AMDKFD_IOC_ACQUIRE_VM (ROCr fallback unavailable in this process; set QUICKSILVER_RDNA_BACKEND=aql to use ROCr HSA): {s}", .{detail_buf[0..n]});
+                }
                 if (transport == .pm4 or acquired_vm) return err;
                 return initWithLiveHsa(cfg, out_info);
             };

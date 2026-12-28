@@ -19,7 +19,10 @@
 //!     requires HDP flush page (`KFD_MEM_MMIO_REMAP`, cleanly unmapped/freed on teardown), runs DRM syncobj +
 //!     `AMDGPU_GEM_VA` timeline fence before `ACQUIRE_VM`, and supports `ROCR_VISIBLE_DEVICES` numeric ordinal selection.
 //!   - Pure PM4 ring encoder & ELF64 parser compile and unit-test headlessly on every OS/arch; live
-//!     `/dev/kfd` ioctls are gated to 64-bit Linux (`gfx1151` / `gfx1201`) with automatic ROCr HSA AQL fallback.
+//!     `/dev/kfd` ioctls are gated to 64-bit Linux (`gfx1151` / `gfx1201`). Under `auto`, ROCr HSA AQL
+//!     fallback applies only to pre-`AMDKFD_IOC_ACQUIRE_VM` rejection (unsupported chip, missing Large-BAR
+//!     on `gfx1201`, CWSR bounds, non-numeric `ROCR_VISIBLE_DEVICES`, or unopenable `/dev/kfd`/`renderD`);
+//!     once `ACQUIRE_VM` succeeds, any later PM4 init error fails closed (set `QUICKSILVER_RDNA_BACKEND=aql`).
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -470,6 +473,7 @@ pub fn parseHsacoElf(a: std.mem.Allocator, bytes: []const u8) Error!ParsedHsaco 
         const ph_step = std.math.mul(u64, @as(u64, i), e_phentsize) catch return Error.PipelineCompileFailed;
         const ph_off64 = std.math.add(u64, e_phoff, ph_step) catch return Error.PipelineCompileFailed;
         const off: usize = std.math.cast(usize, ph_off64) orelse return Error.PipelineCompileFailed;
+        if (off > bytes.len or bytes.len - off < e_phentsize) return Error.PipelineCompileFailed;
         const p_type = try readIntAt(u32, bytes, off + 0);
         if (p_type != 1) continue; // PT_LOAD
         const p_offset = try readIntAt(u64, bytes, off + 8);
@@ -499,6 +503,7 @@ pub fn parseHsacoElf(a: std.mem.Allocator, bytes: []const u8) Error!ParsedHsaco 
         const sh_step = std.math.mul(u64, @as(u64, i), e_shentsize) catch return Error.PipelineCompileFailed;
         const sh_off64 = std.math.add(u64, e_shoff, sh_step) catch return Error.PipelineCompileFailed;
         const off: usize = std.math.cast(usize, sh_off64) orelse return Error.PipelineCompileFailed;
+        if (off > bytes.len or bytes.len - off < e_shentsize) return Error.PipelineCompileFailed;
         const sh_type = try readIntAt(u32, bytes, off + 4);
         const sh_offset = try readIntAt(u64, bytes, off + 24);
         const sh_size = try readIntAt(u64, bytes, off + 32);
@@ -521,6 +526,7 @@ pub fn parseHsacoElf(a: std.mem.Allocator, bytes: []const u8) Error!ParsedHsaco 
     const str_step = std.math.mul(u64, @as(u64, sym_sh_link), e_shentsize) catch return Error.PipelineCompileFailed;
     const str_hdr_off64 = std.math.add(u64, e_shoff, str_step) catch return Error.PipelineCompileFailed;
     const str_hdr_off: usize = std.math.cast(usize, str_hdr_off64) orelse return Error.PipelineCompileFailed;
+    if (str_hdr_off > bytes.len or bytes.len - str_hdr_off < e_shentsize) return Error.PipelineCompileFailed;
     const str_off = std.math.cast(usize, try readIntAt(u64, bytes, str_hdr_off + 24)) orelse return Error.PipelineCompileFailed;
     const str_sz = std.math.cast(usize, try readIntAt(u64, bytes, str_hdr_off + 32)) orelse return Error.PipelineCompileFailed;
     if (str_off > bytes.len or bytes.len - str_off < str_sz or str_sz == 0) return Error.PipelineCompileFailed;
@@ -535,6 +541,7 @@ pub fn parseHsacoElf(a: std.mem.Allocator, bytes: []const u8) Error!ParsedHsaco 
     for (0..n_syms) |si| {
         const entry_step = std.math.mul(usize, si, sym_sh_entsize) catch return Error.PipelineCompileFailed;
         const entry_off = std.math.add(usize, sym_sh_off, entry_step) catch return Error.PipelineCompileFailed;
+        if (entry_off > bytes.len or bytes.len - entry_off < sym_sh_entsize) return Error.PipelineCompileFailed;
         const st_name = try readIntAt(u32, bytes, entry_off + 0);
         const st_value = try readIntAt(u64, bytes, entry_off + 8);
         if (st_name == 0 or st_name >= strtab_copy.len) continue;
@@ -1352,11 +1359,17 @@ test "rdna_kfd_pm4: parseHsacoElf parses valid ELF64 and rejects truncated, relo
     std.mem.writeInt(u16, ovf_ph[56..58], 2, .little);
     try std.testing.expectError(Error.PipelineCompileFailed, parseHsacoElf(a, ovf_ph));
 
-    // Overflowing e_shoff + i * e_shentsize fails closed without panic.
+    // Overflowing e_shoff + i * e_shentsize AND near-maxInt e_shoff (off + 4) fail closed without panic (F2).
     const ovf_sh = try a.dupe(u8, good);
     defer a.free(ovf_sh);
     std.mem.writeInt(u64, ovf_sh[40..48], std.math.maxInt(u64) - 8, .little);
     try std.testing.expectError(Error.PipelineCompileFailed, parseHsacoElf(a, ovf_sh));
+    std.mem.writeInt(u64, ovf_sh[40..48], std.math.maxInt(u64) - 2, .little);
+    try std.testing.expectError(Error.PipelineCompileFailed, parseHsacoElf(a, ovf_sh));
+
+    // Near-maxInt e_phoff (off + 8) also fails closed without panic.
+    std.mem.writeInt(u64, ovf_ph[32..40], std.math.maxInt(u64) - 2, .little);
+    try std.testing.expectError(Error.PipelineCompileFailed, parseHsacoElf(a, ovf_ph));
 
     // Overflowing st_value + 64 fails closed without panic.
     const ovf_sym = try a.dupe(u8, good);
