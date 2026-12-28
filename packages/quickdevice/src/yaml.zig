@@ -71,7 +71,8 @@ pub const ProfileDiagnostic = struct {
 
     pub fn set(self: *ProfileDiagnostic, k: []const u8, r: []const u8) void {
         const kn = @min(k.len, self.key_buf.len);
-        @memcpy(self.key_buf[0..kn], k[0..kn]);
+        // The key comes from the file: an escaped line break must not reach the terminal.
+        for (self.key_buf[0..kn], k[0..kn]) |*out, c| out.* = if (std.ascii.isControl(c)) '?' else c;
         self.key_len = kn;
         const rn = @min(r.len, self.reason_buf.len);
         @memcpy(self.reason_buf[0..rn], r[0..rn]);
@@ -359,21 +360,26 @@ pub fn parseOverlayYamlWithMode(
         break :blk root_map;
     };
 
+    // Read first: a file of another version is refused for its version, not for a key that is new in it.
+    if (map.get("schema_version")) |val| {
+        const v = val.asInt(u32, "schema_version", null) catch |e| {
+            setDiag(diag, "schema_version", "schema_version must be a plain integer");
+            return mapQsyamlError(e);
+        };
+        if (v != prof.CURRENT_SCHEMA_VERSION) {
+            setUnsupportedSchemaVersionDiag(diag);
+            return YamlError.InvalidValue;
+        }
+        ov.schema_version = v;
+    }
+
     var it = map.entries.iterator();
     while (it.next()) |kv| {
         const key = kv.key_ptr.*;
         const val = kv.value_ptr;
 
         if (std.mem.eql(u8, key, "schema_version")) {
-            const v = val.asInt(u32, key, null) catch |e| {
-                setDiag(diag, key, "schema_version must be a plain integer");
-                return mapQsyamlError(e);
-            };
-            if (v != prof.CURRENT_SCHEMA_VERSION) {
-                setUnsupportedSchemaVersionDiag(diag);
-                return YamlError.InvalidValue;
-            }
-            ov.schema_version = v;
+            continue;
         } else if (std.mem.eql(u8, key, "name")) {
             const s = val.asString(key, null) catch |e| {
                 setDiag(diag, key, "must be a string");
@@ -1425,7 +1431,7 @@ test "#2021: every known key with one letter missing is refused by name in both 
         for (0..known.len) |drop| {
             const wrong = try std.mem.concat(alloc, u8, &.{ known[0..drop], known[drop + 1 ..] });
             defer alloc.free(wrong);
-            for ([_][]const u8{ "1", "text", "" }) |value| {
+            for ([_][]const u8{ "1", "text", "", "~", "null" }) |value| {
                 const doc_txt = try std.fmt.allocPrint(alloc, "schema_version: 1\n{s}: {s}\n", .{ wrong, value });
                 defer alloc.free(doc_txt);
                 for ([_]ParseMode{ .overlay, .complete }) |mode| {
@@ -1443,5 +1449,15 @@ test "#2021: every known key with one letter missing is refused by name in both 
         var diag: ProfileDiagnostic = .{};
         try std.testing.expectError(YamlError.InvalidYaml, parseOverlayYamlWithMode(alloc, "device: apple-m5\n", mode, &diag));
         try std.testing.expectEqualStrings("device", diag.key());
+
+        var control_diag: ProfileDiagnostic = .{};
+        try std.testing.expectError(YamlError.InvalidValue, parseOverlayYamlWithMode(alloc, "\"a\\rb\": 1\n", mode, &control_diag));
+        try std.testing.expectEqualStrings("a?b", control_diag.key());
+
+        // A file from a newer quickdevice is refused for its version, not for a key that is new in it.
+        var version_diag: ProfileDiagnostic = .{};
+        try std.testing.expectError(YamlError.InvalidValue, parseOverlayYamlWithMode(alloc, "key_of_v2: 1\nschema_version: 2\n", mode, &version_diag));
+        try std.testing.expectEqualStrings("schema_version", version_diag.key());
+        try std.testing.expectEqualStrings(UNSUPPORTED_SCHEMA_VERSION_MSG, version_diag.reason());
     }
 }
