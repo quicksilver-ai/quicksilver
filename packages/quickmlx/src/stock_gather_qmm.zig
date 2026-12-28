@@ -13,6 +13,7 @@ const metal_units = @import("metal_units");
 const op_contract = @import("op_contract");
 const ext = @import("quicksilver").ext;
 const root = @import("quicksilver");
+const catalog = @import("quickgroup_catalog");
 const stock_matmul_ext = @import("stock_matmul_ext.zig");
 const stock_route = @import("stock_route.zig");
 
@@ -282,7 +283,7 @@ pub fn encode(ctx: *root.Context, enc: *ext.Encoder, p: *const Plan, o: Operands
         fc.putBool(201, p.align_n) catch return ext.Error.InvalidShape;
         fc.putBool(202, p.align_k) catch return ext.Error.InvalidShape;
     }
-    const pso = try root.precompiled_catalog.compileUnitFc(&ctx.pipelines, ctx.dev, .msl, metal_units.get(p.unit()).source, p.kernel_name.sliceZ(), .mlx_stock, &fc);
+    const pso = try catalog.precompiled_catalog.compileUnitFc(&ctx.pipelines, ctx.dev, .msl, metal_units.get(p.unit()).source, p.kernel_name.sliceZ(), .mlx_stock, &fc);
     const k: i32 = @intCast(c.k);
     const n: i32 = @intCast(c.n);
 

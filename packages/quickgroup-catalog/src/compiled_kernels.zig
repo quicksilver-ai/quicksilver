@@ -3,7 +3,7 @@
 //! `packages/quickmlx/src/kgdag_compiled.zig` and `packages/quickmlx/src/stock_fused_qmm.zig`
 //! when `-Dexport-mlx-abi=true`.
 //!
-//! Imported directly by both `build.zig` and `src/metal_units.zig`.
+//! Imported directly by both `build.zig` and `packages/quickgroup-catalog/src/metal_units.zig`.
 //! Plain builds (`-Dexport-mlx-abi=false`) omit this set completely.
 //!
 //! Every entry here is justified by live model dispatch counts on Qwen4 35B,

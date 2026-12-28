@@ -18,6 +18,7 @@ const metal_units = @import("metal_units");
 const op_contract = @import("op_contract");
 const ext = @import("quicksilver").ext;
 const root = @import("quicksilver");
+const catalog = @import("quickgroup_catalog");
 const stock_binary = @import("stock_binary.zig");
 const stock_kernel = @import("stock_kernel.zig");
 
@@ -403,7 +404,7 @@ fn dispatchCopyAuthorized(
     dynamic_o_off: ?ext.Tensor,
     ticket: anytype,
 ) ext.Error!void {
-    const pso = try root.precompiled_catalog.compileUnitFc(&ctx.pipelines,
+    const pso = try catalog.precompiled_catalog.compileUnitFc(&ctx.pipelines,
         ctx.dev,
         .msl,
         metal_units.get(.kg_ops_mlx_copy).source,

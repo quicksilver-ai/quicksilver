@@ -23,6 +23,7 @@ const metal_units = @import("metal_units");
 const op_contract = @import("op_contract");
 const ext = @import("quicksilver").ext;
 const root = @import("quicksilver");
+const catalog = @import("quickgroup_catalog");
 const stock_binary = @import("stock_binary.zig");
 const stock_kernel = @import("stock_kernel.zig");
 const stock_reduce = @import("stock_reduce.zig");
@@ -1390,7 +1391,7 @@ pub fn encodeGather(
     }
 
     const unit_id = plan.backing.precompiled;
-    const pso = try root.precompiled_catalog.compileUnit(&ctx.pipelines,
+    const pso = try catalog.precompiled_catalog.compileUnit(&ctx.pipelines,
         ctx.dev,
         .msl,
         metal_units.get(unit_id).source,
@@ -1489,7 +1490,7 @@ pub fn encodeGatherAxis(
         return bindAndLaunchGatherAxisWithTicket(enc, jit_ticket, pso, src_t, idx_t, out_t, src_meta, idx_meta, plan);
     }
 
-    const pso = try root.precompiled_catalog.compileUnit(&ctx.pipelines,
+    const pso = try catalog.precompiled_catalog.compileUnit(&ctx.pipelines,
         ctx.dev,
         .msl,
         metal_units.get(plan.backing.precompiled).source,
@@ -1602,7 +1603,7 @@ pub fn encodeScatterAxis(
         return bindAndLaunchScatterAxisWithTicket(enc, jit_ticket, pso, upd_t, idx_t, out_t, upd_meta, idx_meta, out_axis_size, plan);
     }
 
-    const pso = try root.precompiled_catalog.compileUnit(&ctx.pipelines,
+    const pso = try catalog.precompiled_catalog.compileUnit(&ctx.pipelines,
         ctx.dev,
         .msl,
         metal_units.get(plan.backing.precompiled).source,
@@ -1740,7 +1741,7 @@ pub fn encodeScatter(
         return bindAndLaunchScatterWithTicket(enc, jit_ticket, pso, upd_t, idx_tensors, out_t, upd_meta, out_meta, idx_metas, axes, plan);
     }
 
-    const pso = try root.precompiled_catalog.compileUnit(&ctx.pipelines,
+    const pso = try catalog.precompiled_catalog.compileUnit(&ctx.pipelines,
         ctx.dev,
         .msl,
         metal_units.get(plan.backing.precompiled).source,
@@ -1780,7 +1781,7 @@ pub fn encodeMaskedScatter(
     src_meta: ArrayMeta,
     plan: *const MaskedScatterPlan,
 ) ext.Error!void {
-    const pso = try root.precompiled_catalog.compileUnit(&ctx.pipelines,
+    const pso = try catalog.precompiled_catalog.compileUnit(&ctx.pipelines,
         ctx.dev,
         .msl,
         metal_units.get(plan.unit).source,
@@ -1862,7 +1863,7 @@ pub fn encodeSliceUpdateOp(
         const pso = try ctx.pipelines.getOrCompileLang(ctx.dev, .msl, src_msl, plan.kernel_name.sliceZ(), .mlx_stock);
         return bindAndLaunchSliceUpdateOp(enc, jit_ticket, pso, upd_t, out_t, out_offset, plan);
     }
-    const pso = try root.precompiled_catalog.compileUnit(&ctx.pipelines,
+    const pso = try catalog.precompiled_catalog.compileUnit(&ctx.pipelines,
         ctx.dev,
         .msl,
         metal_units.get(plan.backing.precompiled).source,

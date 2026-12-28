@@ -8,6 +8,7 @@
 
 const std = @import("std");
 const qs = @import("quicksilver");
+const catalog = @import("quickgroup_catalog");
 const ops_host = @import("quickgroup_ops_host");
 const kg_nax = @import("quickgroup_nax");
 const fusion = @import("quickgroup_fusion");
@@ -40,9 +41,9 @@ test "quickgroup-nax: all 65 static NAX entries, manifests, templates, and host 
 
     // Host modules embed the exact single-owner bytes from quickgroup-nax / metal_units.
     try std.testing.expectEqualStrings(kg_nax.GEMM_THIN_MSL, ops_host.mlx_nax_gemm.THIN_SOURCE);
-    try std.testing.expectEqualStrings(qs.metal_units.get(.qs_mlx_nax_gemm_splitk).source, ops_host.mlx_nax_gemm.SPLITK_SOURCE);
-    try std.testing.expectEqualStrings(qs.metal_units.get(.qs_mlx_nax_gemm_fused).source, ops_host.mlx_nax_gemm.FUSED_SOURCE);
-    try std.testing.expectEqualStrings(qs.metal_units.get(.qs_mlx_nax_splitk_accum).source, ops_host.mlx_nax_gemm.SPLITK_ACCUM_SOURCE);
+    try std.testing.expectEqualStrings(catalog.metal_units.get(.qs_mlx_nax_gemm_splitk).source, ops_host.mlx_nax_gemm.SPLITK_SOURCE);
+    try std.testing.expectEqualStrings(catalog.metal_units.get(.qs_mlx_nax_gemm_fused).source, ops_host.mlx_nax_gemm.FUSED_SOURCE);
+    try std.testing.expectEqualStrings(catalog.metal_units.get(.qs_mlx_nax_splitk_accum).source, ops_host.mlx_nax_gemm.SPLITK_ACCUM_SOURCE);
     try std.testing.expect(std.mem.startsWith(u8, ops_host.mlx_nax_gemm.SPLITK_SOURCE, kg_nax.GEMM_COMMON_MSL));
     try std.testing.expect(std.mem.indexOf(u8, ops_host.mlx_nax_gemm.SPLITK_SOURCE, kg_nax.GEMM_SPLITK_MSL) != null);
     try std.testing.expect(std.mem.startsWith(u8, ops_host.mlx_nax_gemm.FUSED_SOURCE, kg_nax.GEMM_COMMON_MSL));
@@ -51,9 +52,9 @@ test "quickgroup-nax: all 65 static NAX entries, manifests, templates, and host 
     try std.testing.expectEqualStrings(kg_nax.QMM_MSL, ops_host.mlx_nax_qmm.SOURCE);
 
     // Single-owner AOT precompile table points directly at quickgroup-nax bytes.
-    try std.testing.expectEqualStrings(kg_nax.GEMM_THIN_MSL, qs.metal_units.get(.qs_mlx_nax_gemm_thin).source);
-    try std.testing.expectEqualStrings(kg_nax.SDPA_MSL, qs.metal_units.get(.qs_mlx_nax_sdpa).source);
-    try std.testing.expectEqualStrings(kg_nax.QMM_MSL, qs.metal_units.get(.qs_mlx_nax_qmm).source);
+    try std.testing.expectEqualStrings(kg_nax.GEMM_THIN_MSL, catalog.metal_units.get(.qs_mlx_nax_gemm_thin).source);
+    try std.testing.expectEqualStrings(kg_nax.SDPA_MSL, catalog.metal_units.get(.qs_mlx_nax_sdpa).source);
+    try std.testing.expectEqualStrings(kg_nax.QMM_MSL, catalog.metal_units.get(.qs_mlx_nax_qmm).source);
 
     // Template files contain their shared primitives and entry templates.
     try std.testing.expect(std.mem.indexOf(u8, kg_nax.GEMM_COMMON_MSL, "#define QS_INSTANTIATE_KERNEL") != null);
@@ -84,9 +85,9 @@ test "quickgroup-nax: all 65 static NAX entries, manifests, templates, and host 
     for (kg_nax.NAX_OPS_ENTRIES) |entry| {
         const gop = try seen.getOrPut(entry);
         try std.testing.expect(!gop.found_existing);
-        const fu = qs.metal_units.findFusion(entry) orelse return error.MissingGeneratedFusionUnit;
+        const fu = catalog.metal_units.findFusion(entry) orelse return error.MissingGeneratedFusionUnit;
         try std.testing.expect(fu.is_generated);
-        try std.testing.expectEqual(qs.metal_units.MetalStd.metal4_0, fu.metal_std);
+        try std.testing.expectEqual(catalog.metal_units.MetalStd.metal4_0, fu.metal_std);
         try std.testing.expectEqual(@as(usize, 2), fu.modes.len);
         try std.testing.expectEqual(qs.MathMode.mlx_safe, fu.modes[0]);
         try std.testing.expectEqual(qs.MathMode.mlx_stock, fu.modes[1]);

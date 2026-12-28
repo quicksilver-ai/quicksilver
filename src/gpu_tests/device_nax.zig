@@ -3,6 +3,7 @@
 
 const std = @import("std");
 const qs = @import("quicksilver");
+const catalog = @import("quickgroup_catalog");
 const ops_host = @import("quickgroup_ops_host");
 const test_operands = @import("qs_test_support").test_operands;
 const common = @import("qs_test_support").gpu_common;
@@ -18,14 +19,14 @@ const handleMissingDevice = common.handleMissingDevice;
 const hostRefQ4G64 = common.hostRefQ4G64;
 
 test "gpu: fresh-process first plain PipelineCache.getOrCompileBundle hits AOT with zero runtime compiles (#1644)" {
-    if (comptime !qs.precompiled_catalog.precompile_enabled) return error.SkipZigTest;
+    if (comptime !catalog.precompiled_catalog.precompile_enabled) return error.SkipZigTest;
 
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
 
     // Runs as Test #1 before any `precompiled_catalog.compileUnit*` call in this process,
     // simulating an out-of-tree caller invoking `PipelineCache.getOrCompileBundle` directly.
-    const copy_src = qs.metal_units.get(.kg_ops_copy).source;
+    const copy_src = catalog.metal_units.get(.kg_ops_copy).source;
     const rt_mark = ctx.dev.markRuntimeCompiles();
     _ = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
         .fn_name_z = "qs_embed_take_bf16",

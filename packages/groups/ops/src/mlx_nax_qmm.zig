@@ -15,6 +15,7 @@
 const std = @import("std");
 const op_contract = @import("op_contract");
 const qs = @import("quicksilver");
+const catalog = @import("quickgroup_catalog");
 const types = qs.types;
 const device = qs.device;
 const encoder = qs.encoder;
@@ -29,7 +30,7 @@ const PipelineCache = device.PipelineCache;
 const Encoder = encoder.Encoder;
 const KernelBundle = device.KernelBundle;
 const metal_units = @import("metal_units");
-const precompiled_catalog = qs.precompiled_catalog;
+const precompiled_catalog = catalog.precompiled_catalog;
 const mlx_nax_qmm_kernels = metal_units.mlx_nax_qmm_kernels;
 const kg_nax = @import("quickgroup_nax");
 

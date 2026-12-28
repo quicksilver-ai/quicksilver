@@ -5,7 +5,7 @@
 const std = @import("std");
 const types = @import("quicksilver").types;
 const device = @import("quicksilver").device;
-const precompiled_catalog = @import("quicksilver").precompiled_catalog;
+const precompiled_catalog = @import("quickgroup_catalog").precompiled_catalog;
 const encoder = @import("quicksilver").encoder;
 const op_contract = @import("op_contract");
 

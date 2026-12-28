@@ -3,6 +3,7 @@
 
 const std = @import("std");
 const qs = @import("quicksilver");
+const catalog = @import("quickgroup_catalog");
 const quickllm = @import("quickllm");
 const quickcache = @import("quickcache");
 const llm = @import("quickgroup_llm_host").llm;
@@ -4118,8 +4119,8 @@ test "gpu: Step.linear KGDAG prologue/epilogue dispatch (nax_bf16 & nax_int8) bi
     try std.testing.expectEqual(@as(u32, 13), st.enc.dispatch_count);
     try std.testing.expectEqual(@as(u32, 9), st.fusionStats().fusions_applied);
     if (precompiled_metallibs.precompile_enabled) {
-        var linear_names: [qs.metal_units.llm_linear_kernels.USED_KERNELS.len][]const u8 = undefined;
-        for (qs.metal_units.llm_linear_kernels.USED_KERNELS, 0..) |name, idx| linear_names[idx] = name;
+        var linear_names: [catalog.metal_units.llm_linear_kernels.USED_KERNELS.len][]const u8 = undefined;
+        for (catalog.metal_units.llm_linear_kernels.USED_KERNELS, 0..) |name, idx| linear_names[idx] = name;
         try std.testing.expectEqual(@as(u64, 0), try ctx.dev.runtimeCompileCountForNames(rt_mark, &linear_names));
     }
     try st.submit();
