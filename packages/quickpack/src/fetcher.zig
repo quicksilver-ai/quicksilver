@@ -2055,20 +2055,12 @@ pub fn checkNoEscapingSymlinksDir(
     }
 }
 
-/// Strictly validates that `<staging_root>/<subdir>`:
-/// 1. passes `manifest.isSafeSubdir(subdir)`,
-/// 2. has zero symlink components along the path from `staging_root` to `subdir`,
-/// 3. exists as a directory whose `realpath` stays strictly inside `realpath(staging_root)`, and
-/// 4. contains zero symlinks escaping `<staging_root>/<subdir>`.
-/// Returns the owned joined path `<staging_root>/<subdir>`.
-pub fn validateSubdirContained(
-    allocator: Allocator,
-    staging_root: []const u8,
-    subdir: []const u8,
-) FetchError![]u8 {
+/// Returns the owned path `<root>/<subdir>` of a folder that no link leads to: every part of
+/// `subdir` is a real folder.
+fn subdirWithoutLinksAlloc(allocator: Allocator, root: []const u8, subdir: []const u8) FetchError![]u8 {
     if (!manifest.isSafeSubdir(subdir)) return FetchError.InvalidSubdir;
 
-    const clean_root = std.mem.trimEnd(u8, staging_root, "/");
+    const clean_root = std.mem.trimEnd(u8, root, "/");
     if (clean_root.len == 0) return FetchError.IoFailed;
 
     var cur = try allocator.dupe(u8, clean_root);
@@ -2085,7 +2077,24 @@ pub fn validateSubdirContained(
         if (fkind == .symlink) return FetchError.PathEscape;
         if (fkind != .directory) return FetchError.SubdirNotFound;
     }
+    return cur;
+}
 
+/// Strictly validates that `<staging_root>/<subdir>`:
+/// 1. passes `manifest.isSafeSubdir(subdir)`,
+/// 2. has zero symlink components along the path from `staging_root` to `subdir`,
+/// 3. exists as a directory whose `realpath` stays strictly inside `realpath(staging_root)`, and
+/// 4. contains zero symlinks escaping `<staging_root>/<subdir>`.
+/// Returns the owned joined path `<staging_root>/<subdir>`.
+pub fn validateSubdirContained(
+    allocator: Allocator,
+    staging_root: []const u8,
+    subdir: []const u8,
+) FetchError![]u8 {
+    const cur = try subdirWithoutLinksAlloc(allocator, staging_root, subdir);
+    errdefer allocator.free(cur);
+
+    const clean_root = std.mem.trimEnd(u8, staging_root, "/");
     const real_root = try realpathAlloc(allocator, clean_root);
     defer allocator.free(real_root);
     const real_sub = try realpathAlloc(allocator, cur);
@@ -2809,6 +2818,98 @@ pub fn writeClosureManifest(
         else => return FetchError.IoFailed,
     };
     return adapted;
+}
+
+/// Where a shell build runs, and what it runs. A command `cd '<folder>' && <rest>`, as qpk writes it
+/// for a closure, starts in that folder, so that every path that qpk gives to the build is relative
+/// to it. It never runs from another folder: a bad folder stops the build.
+const ShellBuild = struct {
+    /// Owned.
+    dir: []u8,
+    /// Points into the build text.
+    cmd: []const u8,
+
+    fn deinit(self: *const ShellBuild, a: Allocator) void {
+        a.free(self.dir);
+    }
+
+    fn of(a: Allocator, tree: []const u8, text: []const u8, dep_name: []const u8) FetchError!ShellBuild {
+        const split = try adapter.splitSubdirCmdAlloc(a, text) orelse
+            return .{ .dir = try a.dupe(u8, tree), .cmd = text };
+        defer a.free(split.subdir);
+
+        // Only the place of the build uses the normal form. The text of locks and approvals stays.
+        var short: []const u8 = std.mem.trimEnd(u8, split.subdir, "/");
+        while (std.mem.startsWith(u8, short, "./")) short = short[2..];
+        if (std.mem.eql(u8, short, ".")) return .{ .dir = try a.dupe(u8, tree), .cmd = split.cmd };
+        const folder = manifest.normalizeRelativeSubdir(split.subdir) orelse split.subdir;
+        const dir = subdirWithoutLinksAlloc(a, tree, folder) catch |err| {
+            if (err != FetchError.OutOfMemory) std.debug.print(
+                "qpk: cannot build '{s}': '{s}' must be a folder of the package, and no part of its path can be a link\n",
+                .{ dep_name, split.subdir },
+            );
+            return err;
+        };
+        return .{ .dir = dir, .cmd = split.cmd };
+    }
+};
+
+test "error-path: ShellBuild.of, subdirWithoutLinksAlloc" {
+    const qsgate = @import("qsgate");
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "tree/packages/real");
+    try tmp.dir.createDirPath(io, "outside/real");
+    try tmp.dir.writeFile(io, .{ .sub_path = "tree/packages/file", .data = "x" });
+    try tmp.dir.symLink(io, "real", "tree/packages/link", .{});
+    try tmp.dir.symLink(io, "../outside", "tree/away", .{});
+    const tree = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/tree", .{&tmp.sub_path});
+    defer gpa.free(tree);
+
+    for ([_][2][]const u8{
+        .{ "cd 'packages/real' && make lib", "/tree/packages/real" },
+        .{ "cd './packages/real' && make lib", "/tree/packages/real" },
+        .{ "cd 'packages/real/' && make lib", "/tree/packages/real" },
+        .{ "cd '.' && make lib", "/tree" },
+        .{ "cd './' && make lib", "/tree" },
+    }) |row| {
+        const run = try ShellBuild.of(gpa, tree, row[0], "p");
+        defer run.deinit(gpa);
+        try std.testing.expect(std.mem.endsWith(u8, run.dir, row[1]));
+        try std.testing.expectEqualStrings("make lib", run.cmd);
+    }
+
+    // Any other text runs as it is written, at the root of the package.
+    for ([_][]const u8{ "make lib", "cd packages/real && make lib" }) |text| {
+        const plain = try ShellBuild.of(gpa, tree, text, "p");
+        defer plain.deinit(gpa);
+        try std.testing.expectEqualStrings(tree, plain.dir);
+        try std.testing.expectEqualStrings(text, plain.cmd);
+    }
+
+    for ([_]struct { []const u8, FetchError }{
+        .{ "cd 'packages/link' && make", FetchError.PathEscape },
+        .{ "cd 'away/real' && make", FetchError.PathEscape },
+        .{ "cd 'packages/file' && make", FetchError.SubdirNotFound },
+        .{ "cd 'packages/none' && make", FetchError.SubdirNotFound },
+        .{ "cd './packages/link/' && make", FetchError.PathEscape },
+        .{ "cd '../outside' && make", FetchError.InvalidSubdir },
+        .{ "cd './packages/../../outside' && make", FetchError.InvalidSubdir },
+        .{ "cd 'packages//real' && make", FetchError.InvalidSubdir },
+        .{ "cd '/tmp' && make", FetchError.InvalidSubdir },
+        .{ "cd '' && make", FetchError.InvalidSubdir },
+    }) |row| try std.testing.expectError(row[1], ShellBuild.of(gpa, tree, row[0], "p"));
+
+    const runs = try qsgate.run(struct {
+        fn body(a: Allocator, root: []const u8) !void {
+            const got = try ShellBuild.of(a, root, "cd 'packages/real' && make", "p");
+            got.deinit(a);
+            a.free(try subdirWithoutLinksAlloc(a, root, "packages/real"));
+        }
+    }.body, .{tree});
+    try std.testing.expect(runs >= 2);
 }
 
 fn readPackageManifestBytes(allocator: Allocator, dir_path: []const u8) FetchError![]u8 {
@@ -5742,14 +5843,18 @@ pub fn installDepWithOptions(
                     while (it.next()) |kv| try extra_env.append(allocator, .{ .key = kv.key_ptr.*, .value = kv.value_ptr.* });
                 }
                 switch (bcmd) {
-                    .shell => |cmd_str| try tools.runVoid(allocator, io, .build_dep, .{
-                        .cwd = .{ .path = build_work },
-                        .build_cmd = cmd_str,
-                        .build_home = home,
-                        .ceiling_dir = parentDirOf(build_work),
-                        .extra_env = extra_env.items,
-                        .env_lookup = options.tool_env,
-                    }),
+                    .shell => |cmd_str| {
+                        const run = try ShellBuild.of(allocator, build_work, cmd_str, dep.name);
+                        defer run.deinit(allocator);
+                        try tools.runVoid(allocator, io, .build_dep, .{
+                            .cwd = .{ .path = run.dir },
+                            .build_cmd = run.cmd,
+                            .build_home = home,
+                            .ceiling_dir = parentDirOf(build_work),
+                            .extra_env = extra_env.items,
+                            .env_lookup = options.tool_env,
+                        });
+                    },
                     .exec => |exec_slice| try tools.runVoid(allocator, io, .build_dep_argv, .{
                         .cwd = .{ .path = build_work },
                         .build_argv = exec_slice,
