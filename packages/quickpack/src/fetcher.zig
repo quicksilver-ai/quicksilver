@@ -63,6 +63,8 @@ pub const FetchError = error{
     Signaled,
     OutputTooLarge,
     TimedOut,
+    Stalled,
+    WantsTerminal,
     InsecureUrl,
     InvalidSecret,
     ReservedEnvKey,
@@ -4004,6 +4006,11 @@ fn verifyCheckout(
     };
 }
 
+/// Whether another way to fetch would end in the same way.
+fn noOtherWay(err: FetchError) bool {
+    return err == error.Stalled or err == error.WantsTerminal;
+}
+
 fn unshallowAndCheckout(
     allocator: Allocator,
     io: std.Io,
@@ -4025,7 +4032,7 @@ fn unshallowAndCheckout(
             .env_lookup = tool_env,
         });
         return;
-    } else |_| {}
+    } else |err| if (noOtherWay(err)) return err;
     try tools.runVoid(allocator, io, .git_untrusted_fetch, .{
         .git_dir = stage_dir,
         .git_args = &.{ "fetch", "--unshallow", "origin" },
@@ -4069,7 +4076,8 @@ fn fetchAndDetachRef(
             .ceiling_dir = stage_ceil,
             .env_lookup = tool_env,
         });
-    } else |_| {
+    } else |err| {
+        if (noOtherWay(err)) return err;
         try unshallowAndCheckout(allocator, io, stage_dir, stage_ceil, target_ref, tool_env);
     }
 }
@@ -4188,6 +4196,20 @@ pub fn commitFileListAlloc(a: Allocator, stage_dir: []const u8, section: []const
     return list;
 }
 
+/// `url` for a message: the host and the path, without a user name or a password.
+fn urlWithoutUser(url: []const u8) []const u8 {
+    const host = if (std.mem.indexOf(u8, url, "://")) |i| i + 3 else return url;
+    const host_end = std.mem.indexOfScalarPos(u8, url, host, '/') orelse url.len;
+    const user_end = std.mem.lastIndexOfScalar(u8, url[host..host_end], '@') orelse return url[host..];
+    return url[host + user_end + 1 ..];
+}
+
+test "a message names a repository without the user" {
+    try std.testing.expectEqualStrings("example.org/a/b@c.git", urlWithoutUser("https://me:key@example.org/a/b@c.git"));
+    try std.testing.expectEqualStrings("example.org/a.git", urlWithoutUser("https://example.org/a.git"));
+    try std.testing.expectEqualStrings("git@example.org:a.git", urlWithoutUser("git@example.org:a.git"));
+}
+
 /// Single entry and exit for all untrusted git dependency fetches (full, subdir sparse/non-sparse,
 /// and `files:`). Creates a private staging directory, deletes it on any error, executes the route
 /// strategy into staging so HEAD resolves to the fetched commit, and calls `verifyCheckout` once.
@@ -4227,21 +4249,22 @@ fn fetchCheckout(
                         if (std.mem.eql(u8, target_ref, "HEAD")) {
                             if (tools.runVoid(allocator, io, .git_untrusted_fetch, .{ .git_dir = stage_dir, .git_args = &.{ "checkout", "--detach" }, .ceiling_dir = stage_ceil, .env_lookup = tool_env })) {
                                 sparse_ok = true;
-                            } else |_| {}
+                            } else |err| if (noOtherWay(err)) return err;
                         } else {
                             if (tools.runVoid(allocator, io, .git_untrusted_fetch, .{ .git_dir = stage_dir, .git_args = &.{ "fetch", "--depth", "1", "--filter=blob:none", "origin", "--", target_ref }, .ceiling_dir = stage_ceil, .env_lookup = tool_env })) {
                                 if (tools.runVoid(allocator, io, .git_untrusted_fetch, .{ .git_dir = stage_dir, .git_args = &.{ "checkout", "--detach", "FETCH_HEAD" }, .ceiling_dir = stage_ceil, .env_lookup = tool_env })) {
                                     sparse_ok = true;
-                                } else |_| {}
-                            } else |_| {
+                                } else |err| if (noOtherWay(err)) return err;
+                            } else |err| {
+                                if (noOtherWay(err)) return err;
                                 if (unshallowAndCheckout(allocator, io, stage_dir, stage_ceil, target_ref, tool_env)) {
                                     sparse_ok = true;
-                                } else |_| {}
+                                } else |unshallow_err| if (noOtherWay(unshallow_err)) return unshallow_err;
                             }
                         }
                     } else |_| {}
                 } else |_| {}
-            } else |_| {}
+            } else |err| if (noOtherWay(err)) return err;
 
             if (!sparse_ok) {
                 try deleteRelTreeFsopen(allocator, stage_dir);
@@ -5119,7 +5142,7 @@ pub fn installDepWithOptions(
                 // As for a release closure, the consumer's adapter works on the package folder.
                 const package_only = dep.files.items.len == 0 or
                     (closureSubdir(dep) != null and dep.effectiveAdapter() != .none);
-                var verified = try fetchCheckout(
+                var verified = fetchCheckout(
                     allocator,
                     io,
                     git_url,
@@ -5137,7 +5160,13 @@ pub fn installDepWithOptions(
                     dep.name,
                     staging_parent,
                     options.tool_env,
-                );
+                ) catch |err| {
+                    if (err == error.Stalled) std.debug.print(
+                        "qpk: cannot fetch '{s}': the connection to {s} brings no data, or is too slow. Check the network and run the command again.\n",
+                        .{ dep.name, urlWithoutUser(git_url) },
+                    );
+                    return err;
+                };
                 defer verified.deinit(allocator);
 
                 if (!package_only) {

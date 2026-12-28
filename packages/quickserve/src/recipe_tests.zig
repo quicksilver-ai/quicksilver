@@ -1323,7 +1323,7 @@ test "S4 probe-options: resolveProjectBackend forwards probe_options (overlay_pa
         .sub_path = "home/.quickdevice/device.yaml",
         .data =
         \\device:
-        \\  schema: 2
+        \\  schema_version: 1
         \\  memory_bandwidth_gbs: 555
         \\
         ,
@@ -1332,7 +1332,7 @@ test "S4 probe-options: resolveProjectBackend forwards probe_options (overlay_pa
         .sub_path = "env-overlay.yaml",
         .data =
         \\device:
-        \\  schema: 2
+        \\  schema_version: 1
         \\  memory_bandwidth_gbs: 777
         \\
         ,

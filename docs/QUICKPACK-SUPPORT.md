@@ -141,6 +141,7 @@ qpk add "https://example.org/LICENSE#sha256=$LICENSE_SHA256" --name terms
 - These failures come after the download staging directory exists, but before qpk creates any extraction staging directory.
 - When a source needs other bounds, set `limits: {entries: N, bytes: N}` on the dependency in `quickpack.yaml`. qpk validates the values and records them in `quickpack.lock`.
 - An archive, a commit or a Hugging Face repository must not hold two names that differ only in upper and lower case, such as `Data` and `data`. qpk refuses it with `PathEscape` on every machine and names both, because the default disk of a Mac treats them as one (`one_tree.zig`). For letters outside `a` to `z`, qpk refuses such a pair only on a machine whose disk treats the two as one. Of a commit, only these count: the files that the package takes, and names that differ from the selected paths only in upper and lower case.
+- Files named `._*` in a tar archive, which a Mac writes for extra file data, are installed as files on every machine. qpk 0.7.0 and older left them out on a Mac. If `qpk install` then reports another digest for such a package, run `qpk update` once.
 - qpk copies local directories, so edits to the installed copy do not change the source.
 - After `qpk install <name>`, complete the lock as step 1 of [Upgrade and recover](#upgrade-and-recover) says before a frozen replay.
 

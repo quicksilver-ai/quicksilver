@@ -18,6 +18,10 @@ pub const Error = error{
     Signaled,
     OutputTooLarge,
     TimedOut,
+    /// Git got no data, or got it too slowly, also in a second try if there was one.
+    Stalled,
+    /// Git, or its ssh, wanted to ask something on the terminal.
+    WantsTerminal,
     ArchiveTooLarge,
     InsecureUrl,
     InvalidSecret,
@@ -101,6 +105,7 @@ pub const EnvPolicy = enum {
     git_publish_remote,
     gh_release,
     tar_create,
+    tar_read,
     ssh_sign,
     ssh_verify,
     build,
@@ -129,6 +134,9 @@ pub const PurposeSpec = struct {
     isolate_process_group: bool = false,
     stdout_mode: StdoutMode = .discard,
     deadline_ms: ?u64 = null,
+    /// For git rows that change a repository: end git when it shows no sign of life for this long,
+    /// or when its transfer is too slow (`GIT_LOW_SPEED`), and try once more.
+    stall_ms: ?u64 = null,
 };
 
 pub const DEFAULT_STDOUT_CAP: usize = 16 * 1024 * 1024;
@@ -151,6 +159,15 @@ const ListingLimits = struct {
     kept_bytes: usize = 0,
 };
 pub const NON_DOWNLOAD_DEADLINE_MS: u64 = 120 * 1000;
+/// The slowest transfer over HTTP that git accepts, in bytes per second over 60 seconds. GitHub
+/// sometimes serves one connection at little more than 1 KB/s, where a fetch takes hours and a new
+/// connection takes seconds. So the first try of a fetch wants more, and the second try, for a line
+/// that really is that slow, does not.
+const GIT_LOW_SPEED = "1024";
+const GIT_FIRST_LOW_SPEED = "16384";
+/// How long git may show no sign of life, for whatever reason. Git hands on data in packets of up to
+/// 64 KB, and one packet takes 64 seconds at `GIT_LOW_SPEED`.
+pub const GIT_STALL_MS: u64 = 120 * 1000;
 pub const MAX_HF_TOKEN_BYTES: usize = 4096;
 /// Headroom added to HF tree JSON file sizes for curl's `--max-filesize` because `curl -L`
 /// enforces `--max-filesize` against intermediate HTTP 302 redirect response bodies as well as
@@ -196,6 +213,9 @@ pub const SPEC_TABLE = std.EnumArray(Purpose, PurposeSpec).init(.{
         .uses_hf_secret = false,
         .stdout_mode = .discard,
         .deadline_ms = null,
+        // Git's helper for HTTP does not end with git, and it keeps the connection open.
+        .isolate_process_group = true,
+        .stall_ms = GIT_STALL_MS,
     },
     .git_untrusted_meta = .{
         .tool = "git",
@@ -270,7 +290,7 @@ pub const SPEC_TABLE = std.EnumArray(Purpose, PurposeSpec).init(.{
     },
     .tar_list = .{
         .tool = "tar",
-        .env_policy = .minimal,
+        .env_policy = .tar_read,
         .uses_hf_secret = false,
         .stdout_mode = .stream_entries,
         .deadline_ms = null,
@@ -284,7 +304,7 @@ pub const SPEC_TABLE = std.EnumArray(Purpose, PurposeSpec).init(.{
     },
     .tar_extract = .{
         .tool = "tar",
-        .env_policy = .minimal,
+        .env_policy = .tar_read,
         .uses_hf_secret = false,
         .stdout_mode = .discard,
         .deadline_ms = null,
@@ -531,6 +551,13 @@ pub const Args = struct {
     /// (ignored in non-test builds). Lets timeout tests wait on a child readiness handshake
     /// before the deadline clock begins, eliminating spawn-latency races.
     test_deadline_after_stdout: bool = false,
+    /// Test-only override of `stall_ms` (ignored in non-test builds).
+    test_stall_ms: ?u64 = null,
+    /// Test-only: the limit counts for try N only when this has reached N, so that a slow machine
+    /// does not end git before the test server is silent.
+    test_stall_gate: ?*const std.atomic.Value(u32) = null,
+    /// Test-only override of git's seconds for a slow transfer.
+    test_low_speed_time: ?[]const u8 = null,
 };
 
 pub const UrlProto = enum {
@@ -814,8 +841,8 @@ fn buildChildEnv(
             try writeGitConfigEntries(&env, git_cfg.items);
 
             try env.put("GIT_TERMINAL_PROMPT", "0");
-            try env.put("GIT_HTTP_LOW_SPEED_LIMIT", "1024");
-            try env.put("GIT_HTTP_LOW_SPEED_TIME", "60");
+            try env.put("GIT_HTTP_LOW_SPEED_LIMIT", if (spec.stall_ms != null) GIT_FIRST_LOW_SPEED else GIT_LOW_SPEED);
+            try env.put("GIT_HTTP_LOW_SPEED_TIME", if (builtin.is_test) args.test_low_speed_time orelse "60" else "60");
             if (args.ceiling_dir) |cdir| {
                 const resolved = try resolveCeilingDirAlloc(allocator, cdir);
                 defer allocator.free(resolved);
@@ -856,6 +883,12 @@ fn buildChildEnv(
         .tar_create => {
             try copyAllowlistedKeys(&env, args.env_lookup, &MINIMAL_ALLOW_KEYS);
             try env.put("COPYFILE_DISABLE", "1");
+        },
+        .tar_read => {
+            try copyAllowlistedKeys(&env, args.env_lookup, &MINIMAL_ALLOW_KEYS);
+            // The tar of a Mac hides members named `._*` and applies them to the file beside them.
+            // One archive gives one tree on every machine, so they are files here as well.
+            try env.put("TAR_READER_OPTIONS", "tar:!mac-ext");
         },
         .ssh_sign => {
             try copyAllowlistedKeys(&env, args.env_lookup, &MINIMAL_ALLOW_KEYS);
@@ -1030,7 +1063,13 @@ const StderrTail = struct {
         if (self.truncated) {
             std.debug.print("... [earlier stderr truncated; showing last {d} bytes]\n", .{trimmed.len});
         }
-        std.debug.print("{s}\n", .{trimmed});
+        var lines = std.mem.splitScalar(u8, trimmed, '\n');
+        while (lines.next()) |line| {
+            // Of a progress line that a tool wrote again and again, only the last state.
+            const last = std.mem.trimEnd(u8, line, "\r");
+            const from = if (std.mem.lastIndexOfScalar(u8, last, '\r')) |i| i + 1 else 0;
+            std.debug.print("{s}\n", .{last[from..]});
+        }
     }
 };
 
@@ -1139,7 +1178,7 @@ fn terminateChildGroupAndExit(
         // exit, then force-kill and reap the leader and drain any surviving descendants.
         _ = std.posix.system.kill(-p, sig);
         var waited: usize = 0;
-        while (waited < 40) : (waited += 1) {
+        while (waited < 400) : (waited += 1) {
             if (child.id) |pid| {
                 var raw_status: c_int = 0;
                 const w = std.c.waitpid(pid, &raw_status, std.posix.W.NOHANG);
@@ -1156,6 +1195,11 @@ fn terminateChildGroupAndExit(
     } else {
         killHardAndReap(child, io, false);
     }
+    exitBySignal(sig);
+}
+
+/// Ends qpk with the signal that it caught.
+fn exitBySignal(sig: std.posix.SIG) noreturn {
     g_active_pgid.store(0, .release);
     const dfl: std.posix.Sigaction = .{
         .handler = .{ .handler = std.posix.SIG.DFL },
@@ -1210,6 +1254,90 @@ fn killHardAndReap(child: *std.process.Child, io: std.Io, own_pgid: bool) void {
     }
 }
 
+/// Whether no process of the group is left. `CONT` does nothing to a process that runs.
+fn groupIsGone(pgid: std.posix.pid_t) bool {
+    return std.posix.errno(std.posix.system.kill(-pgid, .CONT)) == .SRCH;
+}
+
+/// Reads the rest of a pipe of the child. Returns whether every process that held its other end has
+/// closed it. In a container whose first process does not collect ended ones, they stay in the group
+/// for ever, but their pipes are closed.
+fn pipeIsClosed(fd: std.posix.fd_t) bool {
+    var buf: [4096]u8 = undefined;
+    while (true) {
+        const n = std.c.read(fd, &buf, buf.len);
+        if (n == 0) return true;
+        if (n < 0) return false;
+    }
+}
+
+/// Asks the group of the child to end, so that git removes its lock files, and ends it hard if it does
+/// not do so in time. Git alone is not enough: its helper lives on, and holds the connection and
+/// perhaps a lock file. Returns whether the whole group ended without force.
+fn endGroupAndReap(child: *std.process.Child, pgid: std.posix.pid_t, io: std.Io, grace_ms: u64) bool {
+    _ = std.posix.system.kill(-pgid, .TERM);
+    // A process that stands still gets the first signal only when it goes on.
+    _ = std.posix.system.kill(-pgid, .CONT);
+    var ended = false;
+    const end = std.Io.Timestamp.now(io, .awake).nanoseconds + @as(i96, grace_ms) * std.time.ns_per_ms;
+    while (!ended and std.Io.Timestamp.now(io, .awake).nanoseconds < end) {
+        if (child.id != null) {
+            var raw_status: c_int = 0;
+            const w = std.c.waitpid(pgid, &raw_status, std.posix.W.NOHANG);
+            if (w == pgid) child.id = null;
+            if (w < 0 and std.posix.errno(w) != .INTR) break;
+        }
+        const out_closed = if (child.stdout) |f| pipeIsClosed(f.handle) else true;
+        const err_closed = if (child.stderr) |f| pipeIsClosed(f.handle) else true;
+        ended = child.id == null and (groupIsGone(pgid) or (out_closed and err_closed));
+        const req: std.c.timespec = .{ .sec = 0, .nsec = 5 * std.time.ns_per_ms };
+        if (!ended) _ = std.c.nanosleep(&req, null);
+    }
+    killHardAndReap(child, io, true);
+    killProcessGroupAndDrain(pgid);
+    return ended;
+}
+
+const Stall = struct {
+    limit_ms: u64,
+    /// The checkout that git works on.
+    checkout: []const u8,
+    /// Set when git had to be killed. Its lock file or its half-made folder can still be there, so a
+    /// second try would fail with a message about them.
+    killed: bool = false,
+    /// Set when git ended by itself because the transfer was too slow.
+    slow: bool = false,
+    tries: u32 = 1,
+    gate: ?*const std.atomic.Value(u32) = null,
+
+    /// curl's text for a transfer below `GIT_HTTP_LOW_SPEED_LIMIT`. Git hands it on.
+    const SLOW_TEXT = "Operation too slow";
+
+    /// Whether the limit counts already. Always, outside tests.
+    fn counts(self: *const Stall) bool {
+        const gate = self.gate orelse return true;
+        return gate.load(.acquire) >= self.tries;
+    }
+
+    /// The size of the packs in the checkout, which grows while git receives one, also when git
+    /// reports no progress.
+    fn packBytes(self: *const Stall, a: Allocator) Allocator.Error!u64 {
+        const path = try std.fmt.allocPrint(a, "{s}/.git/objects/pack", .{self.checkout});
+        defer a.free(path);
+        return readPackBytes(a, path) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else 0;
+    }
+
+    fn readPackBytes(a: Allocator, path: []const u8) fsopen.Error!u64 {
+        var dir = (try fsopen.openDirOptional(a, fsopen.CWD, path, .{ .source = .typed, .max_bytes = 0 })) orelse return 0;
+        defer dir.close();
+        var it = try fsopen.iterate(a, dir.fd);
+        defer it.deinit();
+        var total: u64 = 0;
+        while (try it.next()) |entry| total +|= (try fsopen.statNoFollow(a, dir.fd, entry.name)).size;
+        return total;
+    }
+};
+
 fn termToStatus(term: std.process.Child.Term) Status {
     return switch (term) {
         .exited => |code| .{ .exited = code },
@@ -1217,6 +1345,14 @@ fn termToStatus(term: std.process.Child.Term) Status {
         .stopped => |sig| .{ .stopped = @backingInt(sig) },
         .unknown => |raw| .{ .unknown = raw },
     };
+}
+
+fn rawToStatus(raw_status: c_int) Status {
+    const raw: u32 = @bitCast(raw_status);
+    if (std.posix.W.IFEXITED(raw)) return .{ .exited = std.posix.W.EXITSTATUS(raw) };
+    if (std.posix.W.IFSIGNALED(raw)) return .{ .signaled = @backingInt(std.posix.W.TERMSIG(raw)) };
+    if (std.posix.W.IFSTOPPED(raw)) return .{ .stopped = @backingInt(std.posix.W.STOPSIG(raw)) };
+    return .{ .unknown = raw };
 }
 
 fn waitWithDeadline(child: *std.process.Child, io: std.Io, deadline_ns: ?i96, own_pgid: bool) Error!Status {
@@ -1247,11 +1383,7 @@ fn waitWithDeadline(child: *std.process.Child, io: std.Io, deadline_ns: ?i96, ow
                     child.stderr = null;
                 }
                 child.id = null;
-                const u_status: u32 = @bitCast(raw_status);
-                if (std.posix.W.IFEXITED(u_status)) return .{ .exited = std.posix.W.EXITSTATUS(u_status) };
-                if (std.posix.W.IFSIGNALED(u_status)) return .{ .signaled = @backingInt(std.posix.W.TERMSIG(u_status)) };
-                if (std.posix.W.IFSTOPPED(u_status)) return .{ .stopped = @backingInt(std.posix.W.STOPSIG(u_status)) };
-                return .{ .unknown = u_status };
+                return rawToStatus(raw_status);
             }
             if (wres < 0) {
                 if (std.posix.errno(wres) == .INTR) continue;
@@ -1282,11 +1414,7 @@ fn waitWithDeadline(child: *std.process.Child, io: std.Io, deadline_ns: ?i96, ow
                 child.stderr = null;
             }
             child.id = null;
-            const u_status: u32 = @bitCast(raw_status);
-            if (std.posix.W.IFEXITED(u_status)) return .{ .exited = std.posix.W.EXITSTATUS(u_status) };
-            if (std.posix.W.IFSIGNALED(u_status)) return .{ .signaled = @backingInt(std.posix.W.TERMSIG(u_status)) };
-            if (std.posix.W.IFSTOPPED(u_status)) return .{ .stopped = @backingInt(std.posix.W.STOPSIG(u_status)) };
-            return .{ .unknown = u_status };
+            return rawToStatus(raw_status);
         }
         if (wres < 0) {
             if (std.posix.errno(wres) == .INTR) continue;
@@ -1322,6 +1450,7 @@ fn spawnAndRun(
     stdout_mode: StdoutMode,
     listing: ListingLimits,
     deadline_ms: ?u64,
+    stall: ?*Stall,
     defer_deadline_until_stdout: bool,
     out_status: ?*Status,
 ) Error!RunResult {
@@ -1382,6 +1511,11 @@ fn spawnAndRun(
     else
         null;
 
+    var last_sign_ns = start_ns;
+    var last_look_ns = start_ns;
+    var pack_bytes: u64 = 0;
+    var ended_status: ?Status = null;
+
     var stdout_buf: std.ArrayListUnmanaged(u8) = .empty;
     errdefer stdout_buf.deinit(allocator);
     var stderr_tail: StderrTail = .{};
@@ -1415,6 +1549,7 @@ fn spawnAndRun(
             const rem_ms = @divTrunc(dl - now, std.time.ns_per_ms);
             poll_timeout = @intCast(@max(@as(i96, 1), @min(rem_ms, 500)));
         }
+        if (stall) |s| poll_timeout = @intCast(@max(1, @min(s.limit_ms / 4, 500)));
 
         var fds: [3]std.posix.pollfd = undefined;
         var nfds: usize = 0;
@@ -1438,7 +1573,36 @@ fn spawnAndRun(
             nfds += 1;
         }
 
-        _ = std.posix.poll(fds[0..nfds], poll_timeout) catch continue;
+        const ready = std.posix.poll(fds[0..nfds], poll_timeout) catch continue;
+        if (stall) |s| {
+            const now = std.Io.Timestamp.now(io, .awake).nanoseconds;
+            const before = pack_bytes;
+            if (ready == 0) pack_bytes = try s.packBytes(allocator);
+            if (ready == 0) if (child.id) |pid| {
+                var raw_status: c_int = 0;
+                if (std.c.waitpid(pid, &raw_status, std.posix.W.NOHANG | std.posix.W.UNTRACED) == pid) {
+                    const seen = rawToStatus(raw_status);
+                    if (seen == .stopped) {
+                        // A group in the background that reads from the terminal is stopped as a whole.
+                        _ = endGroupAndReap(&child, child_pgid.?, io, @min(s.limit_ms, 5000));
+                        return Error.WantsTerminal;
+                    }
+                    // Git has ended, and a helper still holds the pipes.
+                    ended_status = seen;
+                    child.id = null;
+                }
+            };
+            // Much longer than one `poll`: qpk itself was stopped (Ctrl-Z), and git could not be seen.
+            const paused = now - last_look_ns > 5 * std.time.ns_per_s;
+            last_look_ns = now;
+            if (ready > 0 or pack_bytes != before or paused or !s.counts()) {
+                last_sign_ns = now;
+            } else if (now - last_sign_ns >= @as(i96, s.limit_ms) * std.time.ns_per_ms) {
+                s.killed = !endGroupAndReap(&child, child_pgid.?, io, @min(s.limit_ms, 5000));
+                if (out_status) |st| st.* = .timed_out;
+                return Error.Stalled;
+            }
+        }
         if (own_pgid) {
             const caught = g_caught_signal.load(.acquire);
             if (caught != 0) terminateChildGroupAndExit(&child, io, child_pgid, caught);
@@ -1597,7 +1761,7 @@ fn spawnAndRun(
         }
     }
 
-    const status = waitWithDeadline(&child, io, deadline_ns, own_pgid) catch |err| {
+    const status = ended_status orelse waitWithDeadline(&child, io, deadline_ns, own_pgid) catch |err| {
         if (err == Error.TimedOut) {
             if (out_status) |st| st.* = .timed_out;
             printFailureStderr(tool_label, &stderr_tail, .timed_out);
@@ -1613,6 +1777,12 @@ fn spawnAndRun(
     switch (status) {
         .exited => |code| {
             if (code != 0 and !return_nonzero_status) {
+                if (stall) |s| {
+                    const text = try stderr_tail.toOwnedSlice(allocator);
+                    defer allocator.free(text);
+                    s.slow = std.mem.indexOf(u8, text, Stall.SLOW_TEXT) != null;
+                    if (s.slow) return Error.Stalled;
+                }
                 printFailureStderr(tool_label, &stderr_tail, status);
                 return Error.Exited;
             }
@@ -1891,7 +2061,15 @@ pub fn run(allocator: Allocator, io: std.Io, purpose: Purpose, args: Args) Error
             if (args.git_dir) |gd| {
                 try argv.appendSlice(allocator, &.{ "-C", gd });
             }
-            try argv.appendSlice(allocator, args.git_args);
+            var watched = purpose == .git_untrusted_fetch;
+            for (args.git_args) |arg| {
+                try argv.append(allocator, arg);
+                // The progress of clone, fetch and checkout is a sign of life (`spawnAndRun`).
+                if (watched and !std.mem.startsWith(u8, arg, "-")) {
+                    try argv.append(allocator, "--progress");
+                    watched = false;
+                }
+            }
         },
         .git_publish => {
             try argv.appendSlice(allocator, &GIT_PUBLISH_ARGV_FLAGS);
@@ -1979,31 +2157,55 @@ pub fn run(allocator: Allocator, io: std.Io, purpose: Purpose, args: Args) Error
 
     const return_nonzero = spec.return_nonzero_status or (capture_download_http_code and args.out_status != null);
 
-    var res = try spawnAndRun(
-        allocator,
-        io,
-        effective_tool,
-        argv.items,
-        args.cwd,
-        &child_env,
-        effective_stdin,
-        spec.inherit_stdin,
-        spec.inherit_stdio,
-        return_nonzero,
-        purpose == .runner_script or purpose == .runner_argv,
-        spec.isolate_process_group,
-        if (purpose == .hf_download) args.inherit_lock_fd else null,
-        effective_stdout_mode,
-        .{
-            .archive_path = args.archive_path orelse "",
-            .max_entries = effective_max_entries,
-            .max_bytes = args.max_listing_bytes,
-            .kept_bytes = args.listing_bytes_kept,
-        },
-        deadline_ms,
-        builtin.is_test and args.test_deadline_after_stdout and args.test_deadline_ms != null,
-        args.out_status,
-    );
+    var stall: ?Stall = if (spec.stall_ms) |ms| .{
+        .limit_ms = if (builtin.is_test) args.test_stall_ms orelse ms else ms,
+        // `git clone` names its new folder last.
+        .checkout = args.git_dir orelse if (args.git_args.len > 0) args.git_args[args.git_args.len - 1] else return Error.IoFailed,
+        .gate = if (builtin.is_test) args.test_stall_gate else null,
+    } else null;
+
+    var res = while (true) {
+        if (spawnAndRun(
+            allocator,
+            io,
+            effective_tool,
+            argv.items,
+            args.cwd,
+            &child_env,
+            effective_stdin,
+            spec.inherit_stdin,
+            spec.inherit_stdio,
+            return_nonzero,
+            purpose == .runner_script or purpose == .runner_argv,
+            spec.isolate_process_group,
+            if (purpose == .hf_download) args.inherit_lock_fd else null,
+            effective_stdout_mode,
+            .{
+                .archive_path = args.archive_path orelse "",
+                .max_entries = effective_max_entries,
+                .max_bytes = args.max_listing_bytes,
+                .kept_bytes = args.listing_bytes_kept,
+            },
+            deadline_ms,
+            if (stall) |*s| s else null,
+            builtin.is_test and args.test_deadline_after_stdout and args.test_deadline_ms != null,
+            args.out_status,
+        )) |r| break r else |err| {
+            // The handler has passed the signal on to the group, which is gone now.
+            const caught = g_caught_signal.load(.acquire);
+            if (stall != null and caught != 0) exitBySignal(caughtSignalFromCode(caught));
+            if (err == Error.WantsTerminal) std.debug.print(
+                "qpk: git wants to ask on the terminal, for example for a passphrase or a new host key, and cannot do so here. Load the key into ssh-agent, or connect to the host once with ssh, and run the command again.\n",
+                .{},
+            );
+            if (err != Error.Stalled) return err;
+            const s = &stall.?;
+            if (s.tries > 1 or s.killed) return err;
+            s.tries += 1;
+            try child_env.put("GIT_HTTP_LOW_SPEED_LIMIT", GIT_LOW_SPEED);
+            std.debug.print("qpk: the connection of git {s}; trying once more\n", .{if (s.slow) "is very slow" else "brings no data"});
+        }
+    };
 
     // Judge download success by HTTP status in addition to curl's exit code: curl 8.14.1
     // exits 0 on HTTP 416 with `-C -`, and any non-200/206 status must fail closed.
@@ -2061,6 +2263,7 @@ test "error-path: spawnAndRun" {
             .{ .bytes = 1024 },
             .{},
             10_000,
+            null,
             false,
             null,
         );
@@ -2088,12 +2291,37 @@ test "error-path: spawnAndRun" {
                 .{ .bytes = 1024 },
                 .{},
                 10_000,
+                null,
                 false,
                 null,
             );
             res.deinit(a);
         }
     }.runCapture, .{ io, &env });
+    try std.testing.expect(runs >= 2);
+}
+
+test "error-path: Stall.packBytes, Stall.readPackBytes" {
+    const qsgate = @import("qsgate");
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    const stall: Stall = .{ .limit_ms = 1, .checkout = root };
+    try std.testing.expectEqual(@as(u64, 0), try stall.packBytes(gpa));
+    try tmp.dir.createDirPath(io, ".git/objects/pack");
+    try tmp.dir.writeFile(io, .{ .sub_path = ".git/objects/pack/a", .data = "123" });
+    try tmp.dir.writeFile(io, .{ .sub_path = ".git/objects/pack/b", .data = "4567" });
+    const runs = try qsgate.run(struct {
+        fn body(a: Allocator, s: *const Stall) !void {
+            try std.testing.expectEqual(@as(u64, 7), try s.packBytes(a));
+            const path = try std.fmt.allocPrint(a, "{s}/.git/objects/pack", .{s.checkout});
+            defer a.free(path);
+            try std.testing.expectEqual(@as(u64, 7), try Stall.readPackBytes(a, path));
+        }
+    }.body, .{&stall});
     try std.testing.expect(runs >= 2);
 }
 
