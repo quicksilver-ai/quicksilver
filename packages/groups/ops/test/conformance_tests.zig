@@ -6,6 +6,7 @@
 
 const std = @import("std");
 const qs = @import("quicksilver");
+const catalog = @import("quickgroup_catalog");
 const kg_ops = @import("quickgroup_ops");
 const fusion = @import("quickgroup_fusion");
 const ops_graphs = @import("ops_graphs");
@@ -65,9 +66,9 @@ test "quickgroup-ops: all declared unit entries are unique, present in unit MSL,
     for (kg_ops.MATMUL_ENTRIES) |entry| {
         const gop = try seen.getOrPut(entry);
         try std.testing.expect(!gop.found_existing);
-        const fu = qs.metal_units.findFusion(entry) orelse return error.MissingGeneratedFusionUnit;
+        const fu = catalog.metal_units.findFusion(entry) orelse return error.MissingGeneratedFusionUnit;
         try std.testing.expect(fu.is_generated);
-        try std.testing.expectEqual(qs.metal_units.MetalStd.metal3_2, fu.metal_std);
+        try std.testing.expectEqual(catalog.metal_units.MetalStd.metal3_2, fu.metal_std);
         try std.testing.expectEqual(@as(usize, 2), fu.modes.len);
         try std.testing.expectEqual(qs.MathMode.precise, fu.modes[0]);
         try std.testing.expectEqual(qs.MathMode.mlx_stock, fu.modes[1]);
@@ -78,9 +79,9 @@ test "quickgroup-ops: all declared unit entries are unique, present in unit MSL,
     for (kg_ops.NORM_REDUCE_ENTRIES) |entry| {
         const gop = try seen.getOrPut(entry);
         try std.testing.expect(!gop.found_existing);
-        const fu = qs.metal_units.findFusion(entry) orelse return error.MissingGeneratedFusionUnit;
+        const fu = catalog.metal_units.findFusion(entry) orelse return error.MissingGeneratedFusionUnit;
         try std.testing.expect(fu.is_generated);
-        try std.testing.expectEqual(qs.metal_units.MetalStd.metal3_2, fu.metal_std);
+        try std.testing.expectEqual(catalog.metal_units.MetalStd.metal3_2, fu.metal_std);
         try std.testing.expectEqual(@as(usize, 2), fu.modes.len);
         try std.testing.expectEqual(qs.MathMode.mlx_safe, fu.modes[0]);
         try std.testing.expectEqual(qs.MathMode.mlx_stock, fu.modes[1]);
@@ -134,7 +135,7 @@ test "quickgroup-ops: qs_ops_abi.h matches Zig leaf byte-for-byte with zero hand
     try std.testing.expect(!@hasDecl(ops_host.ops, "QsReduceParams"));
     // Pin #519 single-owner QS_OPS_TG_WIDTH & QS_REDUCE_OP_* in generated ops_norm_reduce units.
     for (kg_ops.NORM_REDUCE_ENTRIES) |entry| {
-        const fu = qs.metal_units.findFusion(entry) orelse return error.MissingGeneratedFusionUnit;
+        const fu = catalog.metal_units.findFusion(entry) orelse return error.MissingGeneratedFusionUnit;
         try std.testing.expect(std.mem.indexOf(u8, fu.source, kg_ops.ops_abi.OPS_CONSTS_HEADER) != null);
         try std.testing.expect(std.mem.indexOf(u8, fu.source, "OpsNormReduceConst") == null);
     }

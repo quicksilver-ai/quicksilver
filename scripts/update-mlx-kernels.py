@@ -22,7 +22,7 @@ import tempfile
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 PKG = ROOT / "packages" / "mlx_stock_metal"
 KERNELS = pathlib.Path("mlx/backend/metal/kernels")
-UNITS = ROOT / "src" / "metal_units.zig"
+UNITS = ROOT / "packages" / "quickgroup-catalog" / "src" / "metal_units.zig"
 REV = re.compile(r"(?m)^(\s*rev:\s*)([0-9a-f]{40})$")
 
 

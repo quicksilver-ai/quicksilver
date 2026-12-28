@@ -3,6 +3,7 @@
 
 const std = @import("std");
 const qs = @import("quicksilver");
+const catalog = @import("quickgroup_catalog");
 const test_operands = @import("qs_test_support").test_operands;
 
 test "gpu: quickgroup-formats Metal bit-exact parity on served shapes against quickformats CPU reference" {
@@ -135,7 +136,7 @@ test "gpu: quickgroup-formats Metal bit-exact parity on served shapes against qu
 
         const p: kg_fmt.Q8_1F32QuantParams = .{ .num_elems = total_elems };
         const geo = kg_fmt.launchGeometryQ8_1F32(total_elems);
-        const pso = try qs.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, .{
+        const pso = try catalog.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, .{
             .fn_name_z = "qs_fmt_quant_q8_1_f32",
             .msl_source = quant_msl,
             .math_mode = .precise,

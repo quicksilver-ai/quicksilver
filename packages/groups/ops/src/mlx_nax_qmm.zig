@@ -15,6 +15,7 @@
 const std = @import("std");
 const op_contract = @import("op_contract");
 const qs = @import("quicksilver");
+const catalog = @import("quickgroup_catalog");
 const types = qs.types;
 const device = qs.device;
 const encoder = qs.encoder;
@@ -29,7 +30,7 @@ const PipelineCache = device.PipelineCache;
 const Encoder = encoder.Encoder;
 const KernelBundle = device.KernelBundle;
 const metal_units = @import("metal_units");
-const precompiled_catalog = qs.precompiled_catalog;
+const precompiled_catalog = catalog.precompiled_catalog;
 const mlx_nax_qmm_kernels = metal_units.mlx_nax_qmm_kernels;
 const kg_nax = @import("quickgroup_nax");
 
@@ -754,7 +755,7 @@ fn mlxQmmDimsImpl(
     var inter_off: usize = 0;
     if (needed > 0) {
         const scf = facts.get(.scratch) orelse return error.InvalidShape;
-        if (scf.buffer_id == 0 or !op_contract.isByteOffsetAligned(scf, 16)) {
+        if (scf.buffer_id == 0) {
             return error.InvalidShape;
         }
         const elem_b: u64 = @intCast(scf.dtype.byteSize());
@@ -865,6 +866,7 @@ fn makeQmmArgsContract(comptime Route: type) std.enums.EnumArray(MlxQmmArg, op_c
             .layout = rc_all,
             .extent = .at_least,
             .in_place_with = null,
+            .align_bytes = 16,
         },
     });
 }

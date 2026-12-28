@@ -4,6 +4,7 @@
 
 const std = @import("std");
 const qs = @import("quicksilver");
+const catalog = @import("quickgroup_catalog");
 const raw_enc = @import("raw_encoder_vtable");
 const quickllm = @import("quickllm");
 const quickcache = @import("quickcache");
@@ -1071,7 +1072,7 @@ test "native llm: Step.linear comptime KGDAG resolution, metal_units ABI slots, 
     qs.types.setMathOrder(.fast_lossless);
 
     const llm = quickllm.llm;
-    const mu = qs.metal_units;
+    const mu = catalog.metal_units;
 
     // 1. Comptime kernel resolution across both nax_bf16 and nax_int8, plus comptime refusal of unsupported pairs.
     comptime {

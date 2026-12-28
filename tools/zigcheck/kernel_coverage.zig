@@ -2,7 +2,7 @@
 //! `MU-2`: Precompiled Metal kernel GPU-test coverage gate (#667).
 //!
 //! Enforces 100% coverage of every Quicksilver-authored precompiled Metal kernel declared in
-//! `src/metal_units.zig` (static units with `is_stock_mlx == false`, including Quicksilver-written
+//! `packages/quickgroup-catalog/src/metal_units.zig` (static units with `is_stock_mlx == false`, including Quicksilver-written
 //! `source = flatten` units such as `qs_mlx_compiled_act.metal` and `qs_mlx_compiled_extra.metal`,
 //! plus all generated KGDAG fusion units) against `tools/zigcheck/kernel_gpu_coverage.tsv`.
 //!
@@ -527,7 +527,7 @@ pub fn checkUnitsAndTsv(
                 .{ entry.key_ptr.*, entry.value_ptr.*, COVERAGE_TSV_PATH, entry.key_ptr.*, entry.value_ptr.* },
             );
             defer allocator.free(msg);
-            try report.addFinding(allocator, "src/metal_units.zig", 1, 1, "MU-2", msg, entry.key_ptr.*);
+            try report.addFinding(allocator, "packages/quickgroup-catalog/src/metal_units.zig", 1, 1, "MU-2", msg, entry.key_ptr.*);
         }
     }
 }
@@ -541,7 +541,7 @@ pub fn checkRepoFiles(
     // Only run whole-repo metal_units bijection when checking the actual Quicksilver tree.
     var has_metal_units = false;
     for (walked) |f| {
-        if (std.mem.eql(u8, f.rel_path, "src/metal_units.zig")) {
+        if (std.mem.eql(u8, f.rel_path, "packages/quickgroup-catalog/src/metal_units.zig")) {
             has_metal_units = true;
             break;
         }

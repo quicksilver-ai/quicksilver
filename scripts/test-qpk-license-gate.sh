@@ -97,6 +97,10 @@ sections:
 PY
 }
 
+seal_lock() {
+    python3 "$repo_root/scripts/ci/seal-fixture-lock.py" "$1"
+}
+
 APACHE_TEXT="Apache License
 Version 2.0, January 2004
 http://www.apache.org/licenses/LICENSE-2.0"
@@ -328,9 +332,11 @@ commit_pub_repo() {
 
 # Create a publishable git repo at $1 with a locked MIT dependency in .quickpack/libs/dep
 # and matching committed THIRD_PARTY_NOTICES.md + matching .quickpack/.qpk-lock (D6(b') + D4(a)).
+# $3 is an optional `licenses:` section, in the form that `qpk` writes (starts with a newline).
 make_pub_dep_repo() {
     local dir="$1"
     local vec="$2"
+    local policy="${3:-}"
     mkdir -p "$dir/.quickpack/libs/dep"
     printf '%s\n' "$APACHE_TEXT" > "$dir/LICENSE"
     printf 'pub const ok = 1;\n' > "$dir/lib.zig"
@@ -338,7 +344,7 @@ make_pub_dep_repo() {
 package:
   name: pub-dep-app
   version: 1.0.0
-  license: Apache-2.0
+  license: Apache-2.0${policy}
 libs:
   dep:
     source: github
@@ -350,6 +356,7 @@ YAML
     local dep_sha
     dep_sha=$(tree_sha_of "$dir/.quickpack/libs/dep")
     make_v4_github_lock pub-dep-app libs dep quicksilver-ai/quicksilver "$PIN_SHA" "$dep_sha" > "$dir/quickpack.lock"
+    seal_lock "$dir"
     cp "$dir/quickpack.lock" "$dir/.quickpack/.qpk-lock"
 
     # Generate valid UTF-8 notices BEFORE planting unreadable/symlink/UTF-16 vectors so
@@ -362,6 +369,7 @@ YAML
             *)
                 dep_sha=$(tree_sha_of "$dir/.quickpack/libs/dep")
                 make_v4_github_lock pub-dep-app libs dep quicksilver-ai/quicksilver "$PIN_SHA" "$dep_sha" > "$dir/quickpack.lock"
+                seal_lock "$dir"
                 cp "$dir/quickpack.lock" "$dir/.quickpack/.qpk-lock"
                 ;;
         esac
@@ -436,17 +444,12 @@ YAML
     fi
 
     ddir="$work/dep-$vec"
-    make_pub_dep_repo "$ddir" "$vec"
     if [[ "$vec" == "E03b" ]]; then
-        cat >> "$ddir/quickpack.yaml" <<'YAML'
-licenses:
-  allow_unknown: true
-YAML
-        git_fixture "$ddir" add quickpack.yaml
-        git_fixture "$ddir" commit -qm "enable allow_unknown for E03b boundary check"
+        make_pub_dep_repo "$ddir" "$vec" $'\nlicenses:\n  allow_unknown: true'
         expect_blocked "${vec}-dep-publish" "$ddir" "GPL-3.0-only" "$qpk" publish --check
         expect_blocked "${vec}-dep-licenses" "$ddir" "GPL-3.0-only" "$qpk" licenses
     else
+        make_pub_dep_repo "$ddir" "$vec"
         expect_blocked "${vec}-dep-publish" "$ddir" "$needle" "$qpk" publish --check
         expect_blocked "${vec}-dep-licenses" "$ddir" "$needle" "$qpk" licenses
     fi
@@ -481,23 +484,7 @@ expect_blocked "FIFO-dep-licenses" "$ddir_fifo" "trap.fifo" "$qpk" licenses
 
 # ── 3. D4/D5: allow: ["*"] and allow_unknown do NOT waive refusals (E15/E12/FIFO) ─
 wild_dir="$work/wild-refusal"
-make_pub_dep_repo "$wild_dir" "E15"
-cat > "$wild_dir/quickpack.yaml" <<YAML
-package:
-  name: pub-dep-app
-  version: 1.0.0
-  license: Apache-2.0
-licenses:
-  allow: ["*"]
-  allow_unknown: true
-libs:
-  dep:
-    source: github
-    repo: quicksilver-ai/quicksilver
-    rev: "${PIN_SHA}"
-YAML
-git_fixture "$wild_dir" add quickpack.yaml
-git_fixture "$wild_dir" commit -qm "allow wildcard"
+make_pub_dep_repo "$wild_dir" "E15" $'\nlicenses:\n  allow_unknown: true\n  allow:\n    - "*"'
 expect_blocked "D4-wild-refusal-publish" "$wild_dir" "link.c" "$qpk" publish --check
 expect_blocked "D4-wild-refusal-licenses" "$wild_dir" "link.c" "$qpk" licenses
 
@@ -520,6 +507,7 @@ licenses:
 YAML
 w1_dep_sha=$(tree_sha_of "$w1_dir/.quickpack/libs/dep")
 make_v4_github_lock pub-dep-app libs dep quicksilver-ai/quicksilver "$PIN_SHA" "$w1_dep_sha" > "$w1_dir/quickpack.lock"
+seal_lock "$w1_dir"
 cp "$w1_dir/quickpack.lock" "$w1_dir/.quickpack/.qpk-lock"
 git_fixture "$w1_dir" add quickpack.lock
 git_fixture "$w1_dir" commit -qm "lock W1 dep digest"
@@ -646,6 +634,7 @@ YAML
 printf '%s\n' "$GPL_TEXT" > "$w_lic/.quickpack/weights/modelw/LICENSE"
 printf 'weights-bytes\n' > "$w_lic/.quickpack/weights/modelw/model.safetensors"
 make_v4_github_lock weights-app weights modelw quicksilver-ai/quicksilver "$PIN_SHA" "$TREE_SHA_A" > "$w_lic/quickpack.lock"
+seal_lock "$w_lic"
 cp "$w_lic/quickpack.lock" "$w_lic/.quickpack/.qpk-lock"
 (cd "$w_lic" && "$qpk" notices --write >/dev/null 2>&1) || true
 git_fixture "$w_lic" init -q -b main
@@ -681,6 +670,7 @@ with open(sys.argv[1], "wb") as f:
     f.write(b"// SPDX-License-Identifier: GPL-3.0-only\n")
 PY
 make_v4_github_lock sparse-app weights sparsew quicksilver-ai/quicksilver "$PIN_SHA" "$TREE_SHA_A" > "$w_sparse/quickpack.lock"
+seal_lock "$w_sparse"
 cp "$w_sparse/quickpack.lock" "$w_sparse/.quickpack/.qpk-lock"
 (cd "$w_sparse" && "$qpk" notices --write >/dev/null 2>&1) || true
 git_fixture "$w_sparse" init -q -b main
@@ -871,6 +861,7 @@ tsec_dir="$work/tsec-metal-cuda"
 make_pub_dep_repo "$tsec_dir" ""
 tsec_metal_sha=$(tree_sha_of "$tsec_dir/.quickpack/libs/dep")
 make_metal_cuda_lock pub-dep-app libs dep quicksilver-ai/quicksilver "$PIN_SHA" "$tsec_metal_sha" "$TREE_SHA_B" > "$tsec_dir/quickpack.lock"
+seal_lock "$tsec_dir"
 cp "$tsec_dir/quickpack.lock" "$tsec_dir/.quickpack/.qpk-lock"
 (cd "$tsec_dir" && "$qpk" notices --write --endpoint metal --device apple-m4 >/dev/null 2>&1)
 git_fixture "$tsec_dir" add quickpack.lock THIRD_PARTY_NOTICES.md

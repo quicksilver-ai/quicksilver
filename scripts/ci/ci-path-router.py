@@ -625,7 +625,7 @@ HUB_FILES = frozenset({
     "packages/quickmlx/src/mlx.zig",
     "packages/quickmlx/src/stock_route.zig",
     "packages/quickmlx/src/exports.zig",
-    "src/metal_units.zig",
+    "packages/quickgroup-catalog/src/metal_units.zig",
     "build.zig",
 })
 
@@ -1056,7 +1056,7 @@ def _find_line_span(lines: list[str], start_pat: re.Pattern[str], end_pat: re.Pa
 def _analyze_metal_units(
     repo: pathlib.Path, base_sha: str, head_sha: str
 ) -> tuple[bool, set[str], str]:
-    rel = "src/metal_units.zig"
+    rel = "packages/quickgroup-catalog/src/metal_units.zig"
     diff_text = _git_diff_u0(repo, base_sha, head_sha, rel)
     if diff_text is None:
         return False, set(), f"{rel}: diff unavailable"
@@ -1551,7 +1551,7 @@ def _plan_pr_scopes(
                     return full(why)
                 parity_exports.update(exps)
                 families.update(fams)
-            elif hp == "src/metal_units.zig":
+            elif hp == "packages/quickgroup-catalog/src/metal_units.zig":
                 ok, fams, why = _analyze_metal_units(repo, left_sha, head_sha)
                 if not ok:
                     return full(why)
@@ -1750,7 +1750,8 @@ LINUX_GPU_OP_ONLY_GLOBS: tuple[str, ...] = (
     "packages/quickllm/src/llm.zig",
     "packages/quickllm/src/llm_*.zig",
     "packages/quickweights/src/weights.zig",
-    "src/metal_units.zig",
+    "packages/quickgroup-catalog/src/metal_units.zig",
+    "packages/quickgroup-catalog/src/llm_linear_kernels.zig",
     "src/gpu_tests/**",
     "packages/quickmlx/test/gpu/**",
     "packages/quickmlx/src/stock_*.zig",
@@ -1778,7 +1779,12 @@ LINUX_TSAN_GLOBS: tuple[str, ...] = (
     "src/backend/**",
     "src/c/**",
     "packages/quickmlx/**",
-    "src/compiled_kernels.zig",
+    "packages/quickgroup-catalog/src/compiled_kernels.zig",
+    "packages/quickgroup-catalog/src/precompiled_catalog.zig",
+    "packages/quickgroup-catalog/src/aot_hook.zig",
+    "packages/quickgroup-catalog/src/root.zig",
+    "packages/quickgroup-catalog/test/**",
+    "src/aot_hook*.zig",
     "src/*_jit_preamble.metal",
     "src/buffer*.zig",
     "src/encoder*.zig",

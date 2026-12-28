@@ -265,6 +265,7 @@ libs:
     rev: "5576a7e4a1b0c6f0d9e8f7a6b5c4d3e2f1a0b9c8"
 YAML
 make_v3_github_lock pubmiss fixture quicksilver-ai/quicksilver 5576a7e4a1b0c6f0d9e8f7a6b5c4d3e2f1a0b9c8 sha256-tree-v2:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa > "$work/pub_missing/quickpack.lock"
+python3 "$repo_root/scripts/ci/seal-fixture-lock.py" "$work/pub_missing"
 git -C "$work/pub_missing" init -q -b main
 git -C "$work/pub_missing" -c commit.gpgsign=false -c user.name=fixture -c user.email=fixture add -A
 git -C "$work/pub_missing" -c commit.gpgsign=false -c user.name=fixture -c user.email=fixture commit -qm init
@@ -383,6 +384,7 @@ print("sha256-tree-v2:" + h.hexdigest())
 PY
 )
 make_v3_github_lock subapp subdep quicksilver-ai/quicksilver 5576a7e4a1b0c6f0d9e8f7a6b5c4d3e2f1a0b9c8 "$subdep_tree_sha" > packages/sub/quickpack.lock
+python3 "$repo_root/scripts/ci/seal-fixture-lock.py" packages/sub
 cp packages/sub/quickpack.lock packages/sub/.quickpack/.qpk-lock
 (cd packages/sub && "$qpk" notices --write --endpoint metal --device apple-m4 >/dev/null 2>&1)
 git init -q -b main

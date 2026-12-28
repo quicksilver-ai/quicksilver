@@ -3,6 +3,7 @@
 
 const std = @import("std");
 const qs = @import("quicksilver");
+const catalog = @import("quickgroup_catalog");
 const test_operands = @import("qs_test_support").test_operands;
 const common = @import("qs_test_support").gpu_common;
 const checkOptionalNaxSection = common.checkOptionalNaxSection;
@@ -36,7 +37,7 @@ test "nax_bf16: swappable epilogues (residual, bias, silu) across dense NT and M
     defer ctx.deinit();
     if (!try checkOptionalNaxSection(ctx.dev.info, "nax_bf16 swappable epilogues parity")) return;
 
-    const pso_nt_res = qs.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, .{
+    const pso_nt_res = catalog.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, .{
         .fn_name_z = fusion_gen.nax_bf16_gemm_nt_residual_bf16_metal_fn,
         .msl_source = fusion_gen.nax_bf16_gemm_nt_residual_bf16_metal_msl,
         .math_mode = fusion_gen.nax_bf16_gemm_nt_residual_bf16_metal_math_mode,
@@ -44,7 +45,7 @@ test "nax_bf16: swappable epilogues (residual, bias, silu) across dense NT and M
         std.debug.print("[quicksilver] nax_bf16 NT+residual compile error: {s}\n", .{qs.lastError()});
         return err;
     };
-    const pso_nt_bias = qs.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, .{
+    const pso_nt_bias = catalog.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, .{
         .fn_name_z = fusion_gen.nax_bf16_gemm_nt_bias_bf16_metal_fn,
         .msl_source = fusion_gen.nax_bf16_gemm_nt_bias_bf16_metal_msl,
         .math_mode = fusion_gen.nax_bf16_gemm_nt_bias_bf16_metal_math_mode,
@@ -52,7 +53,7 @@ test "nax_bf16: swappable epilogues (residual, bias, silu) across dense NT and M
         std.debug.print("[quicksilver] nax_bf16 NT+bias compile error: {s}\n", .{qs.lastError()});
         return err;
     };
-    const pso_q4_res = qs.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, .{
+    const pso_q4_res = catalog.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, .{
         .fn_name_z = fusion_gen.nax_bf16_gemm_q4_g64_residual_bf16_metal_fn,
         .msl_source = fusion_gen.nax_bf16_gemm_q4_g64_residual_bf16_metal_msl,
         .math_mode = fusion_gen.nax_bf16_gemm_q4_g64_residual_bf16_metal_math_mode,
@@ -60,7 +61,7 @@ test "nax_bf16: swappable epilogues (residual, bias, silu) across dense NT and M
         std.debug.print("[quicksilver] nax_bf16 Q4_G64+residual compile error: {s}\n", .{qs.lastError()});
         return err;
     };
-    const pso_q4_silu = qs.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, .{
+    const pso_q4_silu = catalog.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, .{
         .fn_name_z = fusion_gen.nax_bf16_gemm_q4_g64_silu_bf16_metal_fn,
         .msl_source = fusion_gen.nax_bf16_gemm_q4_g64_silu_bf16_metal_msl,
         .math_mode = fusion_gen.nax_bf16_gemm_q4_g64_silu_bf16_metal_math_mode,
@@ -462,12 +463,12 @@ test "nax_bf16: narrow BM=16 in-TG Split-K decode core GPU parity across M=1,5,1
     defer ctx.deinit();
     if (!try checkOptionalNaxSection(ctx.dev.info, "nax_bf16 narrow decode parity")) return;
 
-    const pso_nt_res = try qs.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, .{
+    const pso_nt_res = try catalog.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, .{
         .fn_name_z = fusion_gen.nax_bf16_narrow_nt_residual_bf16_metal_fn,
         .msl_source = fusion_gen.nax_bf16_narrow_nt_residual_bf16_metal_msl,
         .math_mode = fusion_gen.nax_bf16_narrow_nt_residual_bf16_metal_math_mode,
     });
-    const pso_q4_silu = try qs.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, .{
+    const pso_q4_silu = try catalog.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, .{
         .fn_name_z = fusion_gen.nax_bf16_narrow_q4_g64_silu_bf16_metal_fn,
         .msl_source = fusion_gen.nax_bf16_narrow_q4_g64_silu_bf16_metal_msl,
         .math_mode = fusion_gen.nax_bf16_narrow_q4_g64_silu_bf16_metal_math_mode,
@@ -788,7 +789,7 @@ test "nax_bf16: typed runtime dispatch and live Metal PSO occupancy-floor gate a
 
     // 3. Standard BM=64: MLX Q4_G64 + Residual (0-ULP bit-exact vs direct dispatch).
     {
-        const pso_ref = try qs.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, .{
+        const pso_ref = try catalog.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, .{
             .fn_name_z = fusion_gen.nax_bf16_gemm_q4_g64_residual_bf16_metal_fn,
             .msl_source = fusion_gen.nax_bf16_gemm_q4_g64_residual_bf16_metal_msl,
             .math_mode = fusion_gen.nax_bf16_gemm_q4_g64_residual_bf16_metal_math_mode,

@@ -22,6 +22,7 @@ const metal_units = @import("metal_units");
 const op_contract = @import("op_contract");
 const ext = @import("quicksilver").ext;
 const root = @import("quicksilver");
+const catalog = @import("quickgroup_catalog");
 
 pub const MAX_DIMS: usize = ext.types.MAX_DIMS;
 pub const REDUCE_N_READS: usize = 4; // mlx/backend/metal/kernels/defines.h:15
@@ -1090,7 +1091,7 @@ fn encodeInitWithContract(
 
     var name_buf: [96]u8 = undefined;
     const kn = formatKernelName(&name_buf, .init_only, op, out_dt, false, 1);
-    const pso = try root.precompiled_catalog.compileUnitFc(&ctx.pipelines,
+    const pso = try catalog.precompiled_catalog.compileUnitFc(&ctx.pipelines,
         ctx.dev,
         .msl,
         metal_units.get(.kg_ops_mlx_all_reduce).source,
@@ -1156,7 +1157,7 @@ fn encodePassWithContract(
         const contract = comptime stockReduceContract(op, in_dt, false);
         break :blk_s try op_contract.validate(&contract, .stock, &facts, .{ .out_elems = out_elems });
     };
-    const pso = try root.precompiled_catalog.compileUnitFc(&ctx.pipelines,
+    const pso = try catalog.precompiled_catalog.compileUnitFc(&ctx.pipelines,
         ctx.dev,
         .msl,
         metal_units.get(.kg_ops_mlx_all_reduce).source,
@@ -1192,7 +1193,7 @@ pub fn encodeInitComplex64Reduce(
 
             var name_buf: [96]u8 = undefined;
             const kn = formatKernelNameStr(&name_buf, .init_only, comptime_op, "complex64", false, 1);
-            const pso = try root.precompiled_catalog.compileUnitFc(&ctx.pipelines,
+            const pso = try catalog.precompiled_catalog.compileUnitFc(&ctx.pipelines,
                 ctx.dev,
                 .msl,
                 metal_units.get(.kg_ops_mlx_all_reduce).source,
@@ -1236,7 +1237,7 @@ fn bindAndPrepare(
                     const contract = comptime stockComplexReduceContract(comptime_op, false);
                     break :blk_s try op_contract.validate(&contract, .stock, &facts, .{ .out_elems = out_elems });
                 };
-                const pso = try root.precompiled_catalog.compileUnitFc(&ctx.pipelines,
+                const pso = try catalog.precompiled_catalog.compileUnitFc(&ctx.pipelines,
                     ctx.dev,
                     .msl,
                     metal_units.get(.kg_ops_mlx_all_reduce).source,

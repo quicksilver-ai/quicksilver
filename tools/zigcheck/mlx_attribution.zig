@@ -83,6 +83,7 @@ pub fn isAuditedMetalFile(rel_path: []const u8) bool {
 
     const under_kernel_roots =
         std.mem.startsWith(u8, rel_path, "packages/groups/") or
+        std.mem.startsWith(u8, rel_path, "packages/quickgroup-catalog/") or
         std.mem.startsWith(u8, rel_path, "packages/quickmlx/") or
         std.mem.startsWith(u8, rel_path, "src/");
     if (!under_kernel_roots) return false;
@@ -298,7 +299,7 @@ pub fn checkRepoTree(
 ) !void {
     var has_metal_units = false;
     for (zig_files) |f| {
-        if (std.mem.eql(u8, f.rel_path, "src/metal_units.zig")) {
+        if (std.mem.eql(u8, f.rel_path, "packages/quickgroup-catalog/src/metal_units.zig")) {
             has_metal_units = true;
             break;
         }
@@ -482,7 +483,7 @@ test "error-path: checkRepoTree" {
                 .bytes = @constCast("// Matches sdpa_vector.h\n"),
             });
             const zig_files = [_]walk.WalkedFile{.{
-                .rel_path = @constCast("src/metal_units.zig"),
+                .rel_path = @constCast("packages/quickgroup-catalog/src/metal_units.zig"),
                 .bytes = @constCast(""),
             }};
             var dirs = [_][]u8{@constCast("bindings/python")};

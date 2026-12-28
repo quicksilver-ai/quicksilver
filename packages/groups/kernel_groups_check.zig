@@ -10,7 +10,7 @@
 //!         `kernels/**/*.metal`, and `kernels/<chip>/*.s`, excluding `.h` includes) equal
 //!         `backends.tsv` rows when the file exists (groups without `backends.tsv` default to
 //!         all backends + `precise` for `.qk.hpp`/`.metal`, and fail closed on any `.s` unit).
-//!   - R2b: Each static unit in `src/metal_units.zig` declares the exact math mode of its
+//!   - R2b: Each static unit in `packages/quickgroup-catalog/src/metal_units.zig` declares the exact math mode of its
 //!          `backends.tsv` row (or `precise` for a group with no `backends.tsv`).
 //!   - R3: `G/quickpack.yaml` `endpoints:` equals the union of `G`'s unit backends (generated
 //!         `manifest.tsv` for composable headers, `backends.tsv` / default-all for standalone
@@ -2737,7 +2737,7 @@ pub fn checkTree(
         };
     }
 
-    // ── R2b: verify `src/metal_units.zig` matches `backends.tsv`, `common/include`, and `manifest.tsv` generated units ──
+    // ── R2b: verify `packages/quickgroup-catalog/src/metal_units.zig` matches `backends.tsv`, `common/include`, and `manifest.tsv` generated units ──
     for (metal_units) |mu| {
         var match_count: usize = 0;
         var expected_mode: btsv.UnitMathMode = .precise;
@@ -2773,7 +2773,7 @@ pub fn checkTree(
         if (match_count == 0) {
             logFail(
                 q,
-                "[kernel-groups-check] R2b FAIL src/metal_units.zig: unit '{s}' not found in any kernel group or generated manifest\n",
+                "[kernel-groups-check] R2b FAIL packages/quickgroup-catalog/src/metal_units.zig: unit '{s}' not found in any kernel group or generated manifest\n",
                 .{mu.name},
             );
             recordErr(&first_err, error.UnknownMetalUnit);
@@ -2782,7 +2782,7 @@ pub fn checkTree(
         if (match_count > 1) {
             logFail(
                 q,
-                "[kernel-groups-check] R2b FAIL src/metal_units.zig: unit '{s}' matches {d} kernel-group files\n",
+                "[kernel-groups-check] R2b FAIL packages/quickgroup-catalog/src/metal_units.zig: unit '{s}' matches {d} kernel-group files\n",
                 .{ mu.name, match_count },
             );
             recordErr(&first_err, error.AmbiguousMetalUnit);
@@ -2794,7 +2794,7 @@ pub fn checkTree(
                 const actual = if (mu.modes.len > 0) mu.modes[0] else "<empty>";
                 logFail(
                     q,
-                    "[kernel-groups-check] R2b FAIL src/metal_units.zig: generated unit '{s}' has mode '{s}' (count={d}), expected manifest modes (count={d})\n",
+                    "[kernel-groups-check] R2b FAIL packages/quickgroup-catalog/src/metal_units.zig: generated unit '{s}' has mode '{s}' (count={d}), expected manifest modes (count={d})\n",
                     .{ mu.name, actual, mu.modes.len, gu.modes.len },
                 );
                 recordErr(&first_err, error.MetalUnitMathModeMismatch);
@@ -2803,7 +2803,7 @@ pub fn checkTree(
                 if (!std.mem.eql(u8, ms, gu.metal_std)) {
                     logFail(
                         q,
-                        "[kernel-groups-check] R2b FAIL src/metal_units.zig: generated unit '{s}' has metal_std '{s}', expected '{s}'\n",
+                        "[kernel-groups-check] R2b FAIL packages/quickgroup-catalog/src/metal_units.zig: generated unit '{s}' has metal_std '{s}', expected '{s}'\n",
                         .{ mu.name, ms, gu.metal_std },
                     );
                     recordErr(&first_err, error.MetalUnitStdMismatch);
@@ -2822,7 +2822,7 @@ pub fn checkTree(
             const actual = if (mu.modes.len > 0) mu.modes[0] else "<empty>";
             logFail(
                 q,
-                "[kernel-groups-check] R2b FAIL src/metal_units.zig: unit '{s}' (group '{s}') has mode '{s}' (count={d}), expected '{s}' (optional 'fast', then optional 'mlx_stock' only)\n",
+                "[kernel-groups-check] R2b FAIL packages/quickgroup-catalog/src/metal_units.zig: unit '{s}' (group '{s}') has mode '{s}' (count={d}), expected '{s}' (optional 'fast', then optional 'mlx_stock' only)\n",
                 .{ mu.name, matched_src, actual, mu.modes.len, expected_mode.name() },
             );
             recordErr(&first_err, error.MetalUnitMathModeMismatch);
@@ -2834,7 +2834,7 @@ pub fn checkTree(
             if (!gu.matched) {
                 logFail(
                     q,
-                    "[kernel-groups-check] R2b FAIL src/metal_units.zig: generated fusion unit '{s}' ({s}) missing from single metal_units list (#851)\n",
+                    "[kernel-groups-check] R2b FAIL packages/quickgroup-catalog/src/metal_units.zig: generated fusion unit '{s}' ({s}) missing from single metal_units list (#851)\n",
                     .{ gu.name, gu.metal_std },
                 );
                 recordErr(&first_err, error.MissingGeneratedMetalUnit);

@@ -10,6 +10,7 @@
 
 const std = @import("std");
 const qs = @import("quicksilver");
+const catalog = @import("quickgroup_catalog");
 const fusion = @import("quickgroup_fusion");
 const fusion_gen = @import("qs_fusion_generated");
 
@@ -603,7 +604,7 @@ pub fn compileAndValidatePipeline(
     if (dev.vt.kind != .metal or !dev.info.supportsNax()) {
         return error.UnsupportedOperation;
     }
-    const pso = try qs.precompiled_catalog.compileUnitBundle(cache, dev, kernelBundle(selection.graph_id));
+    const pso = try catalog.precompiled_catalog.compileUnitBundle(cache, dev, kernelBundle(selection.graph_id));
     const metrics = psoMetrics(pso);
     try validatePsoOccupancy(metrics, selection.occupancy);
     return .{
@@ -1533,6 +1534,12 @@ test "nax_int8 dispatch: op_contract validates dense and GEMV shapes, dtypes, al
     try std.testing.expectEqual(@as(u32, 71), gv.dims.n);
     try std.testing.expectEqual(@as(u32, 512), gv.dims.k);
     try op_contract.checkBind(gv.ticket(), op_contract.pipelineKernelId(fusion_gen.nax_int8_gemv_hint4l_g16_m1_bf16_metal_fn));
+
+    // 3. Every GraphId contract rejects unaligned byte_offset before dims.
+    inline for (std.enums.values(GraphId)) |gid| {
+        const gc = comptime graphContract(gid);
+        try op_contract.probeContractAlignment(&gc);
+    }
 
     _ = .{ &compileAndValidatePipeline, &encode, &encodeGemv };
 }

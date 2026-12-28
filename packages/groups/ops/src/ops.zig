@@ -5,6 +5,7 @@ const std = @import("std");
 const op_contract = @import("op_contract");
 const kg_ops = @import("quickgroup_ops");
 const qs = @import("quicksilver");
+const catalog = @import("quickgroup_catalog");
 const types = qs.types;
 const device = qs.device;
 const encoder = qs.encoder;
@@ -22,7 +23,7 @@ const PipelineCache = device.PipelineCache;
 const Encoder = encoder.Encoder;
 const KernelBundle = device.KernelBundle;
 const metal_units = @import("metal_units");
-const precompiled_catalog = qs.precompiled_catalog;
+const precompiled_catalog = catalog.precompiled_catalog;
 const ops_kernels = metal_units.ops_kernels;
 
 pub const CUDA_RMS_NORM = @embedFile("rmsnorm.cu");
@@ -646,21 +647,12 @@ fn rmsNormDims(
     facts: *const op_contract.Facts(RmsNormArg),
     route: RmsNormRoute,
 ) op_contract.Error!op_contract.Need(RmsNormArg, RmsNormDims) {
+    _ = route;
     const xf = facts.get(.x) orelse return error.InvalidShape;
-    const of = facts.get(.out) orelse return error.InvalidShape;
     const H = try op_contract.checkedPosDimU32(xf.shape[xf.ndim - 1]);
     const total = try op_contract.checkedElemCount(xf);
     const M_u64 = total / H;
     if (M_u64 > op_contract.index_limit) return error.InvalidShape;
-    if (route == .cuda) {
-        const align_bytes = xf.dtype.byteSize();
-        if (!op_contract.isByteOffsetAligned(xf, align_bytes) or !op_contract.isByteOffsetAligned(of, align_bytes)) {
-            return error.InvalidShape;
-        }
-        if (facts.get(.weight)) |wf| {
-            if (!op_contract.isByteOffsetAligned(wf, align_bytes)) return error.InvalidShape;
-        }
-    }
     return .{
         .dims = .{ .M = @intCast(M_u64), .H = H },
         .elems = .init(.{
@@ -3267,6 +3259,7 @@ fn concatAxisDims(
         const inf = inp.facts();
         if (inf.dtype != of.dtype) return error.InvalidDType;
         if (inf.ndim != of.ndim) return error.InvalidShape;
+        try op_contract.checkElementAligned(inf);
         if ((try op_contract.layoutOf(inf)) != .row_contiguous) return error.InvalidShape;
         _ = try op_contract.computeSpan(inf);
         if (try op_contract.overlaps(inf, of)) return error.InvalidShape;

@@ -17,7 +17,8 @@ const kg_llm = @import("quickgroup_llm");
 const kg_elem = @import("quickgroup_elem");
 const metal_units = @import("metal_units");
 const qs = @import("quicksilver");
-const precompiled_catalog = qs.precompiled_catalog;
+const catalog = @import("quickgroup_catalog");
+const precompiled_catalog = catalog.precompiled_catalog;
 const ext_llm_kernels = metal_units.ext_llm_kernels;
 const types = qs.types;
 const device = qs.device;
@@ -302,9 +303,6 @@ fn fusedGateUpDims(
         if (of.ndim != gf.ndim or of.shape[last] != @as(i32, @intCast(I)) or
             !std.mem.eql(i32, gf.shape[0..last], of.shape[0..last]))
         {
-            return error.InvalidShape;
-        }
-        if (!op_contract.isByteOffsetAligned(gf, 2) or !op_contract.isByteOffsetAligned(of, 2)) {
             return error.InvalidShape;
         }
     }

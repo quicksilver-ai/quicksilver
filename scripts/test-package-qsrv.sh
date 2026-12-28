@@ -312,6 +312,7 @@ fi
 if [[ "${1:-}" == "-l" ]]; then
   echo "Load command 0"
   echo "      cmd LC_BUILD_VERSION"
+  echo " platform 1"
   if [[ "${FAKE_OTOOL_CASE:-}" == "hi-minos" ]]; then
     echo "    minos 15.2"
   else

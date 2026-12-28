@@ -4,6 +4,7 @@
 
 const std = @import("std");
 const qs = @import("quicksilver");
+const catalog = @import("quickgroup_catalog");
 const quickmlx = @import("quickmlx");
 const fusion = @import("quickgroup_fusion");
 const test_operands = @import("qs_test_support").test_operands;
@@ -87,7 +88,7 @@ fn compiledKernels(comptime dt: []const u8, comptime t: []const u8) []const u8 {
 /// MLX's flattened `utils.h`, `unary_ops.h`, `binary_ops.h`, `ternary_ops.h` prelude.
 const COMPILED_SRC: []const u8 = blk: {
     @setEvalBranchQuota(20_000);
-    break :blk qs.metal_units.COMPILED_JIT_PREAMBLE_MSL ++ compiledKernels("bf16", "bfloat16_t") ++ compiledKernels("f16", "float16_t");
+    break :blk catalog.metal_units.COMPILED_JIT_PREAMBLE_MSL ++ compiledKernels("bf16", "bfloat16_t") ++ compiledKernels("f16", "float16_t");
 };
 
 const Compiled = enum { swiglu, gelu1, gelu2, gelu3 };
@@ -202,7 +203,7 @@ fn encodeElems(enc: *qs.Encoder, dt: Dt, pso: qs.Pipeline, ins: []const qs.Tenso
 }
 
 fn compile(ctx: *qs.Context, source: []const u8, name: [:0]const u8) !qs.Pipeline {
-    return qs.precompiled_catalog.compileUnitFc(&ctx.pipelines, ctx.dev, .msl, source, name, .mlx_safe, &.none) catch |err| {
+    return catalog.precompiled_catalog.compileUnitFc(&ctx.pipelines, ctx.dev, .msl, source, name, .mlx_safe, &.none) catch |err| {
         std.debug.print("[quicksilver] {s}: {s}\n", .{ name, qs.lastError() });
         return err;
     };
@@ -471,7 +472,7 @@ const StockRefParams = extern struct {
 /// Vendored MLX 0.33.0 operator functor reference (verbatim `utils.h`/`unary_ops.h`/`binary_ops.h`
 /// functors in `.mlx_safe`) covering all 25 prebuilt chains; real stock MLX parity is checked
 /// separately by `scripts/abi/cases/compile.tsv` and the unfused `mlx_*` closure tests below.
-const MLX_FUNCTOR_REF_SRC: []const u8 = qs.metal_units.COMPILED_JIT_PREAMBLE_MSL ++ qs.kernel_abi.mslStruct(StockRefParams) ++
+const MLX_FUNCTOR_REF_SRC: []const u8 = catalog.metal_units.COMPILED_JIT_PREAMBLE_MSL ++ qs.kernel_abi.mslStruct(StockRefParams) ++
     \\template <typename T>
     \\METAL_FUNC T ref_u1(T x, uint op) {
     \\  switch (op) {
@@ -1070,7 +1071,7 @@ test "fusion_mlx: Q4 SwiGLU dispatcher has the kernels, slots and parameters of 
     for (fusion.mlx_references.Q4_PAIR_REFS, fused.KERNELS) |r, k| {
         try std.testing.expectEqualStrings(r.matmul, k.matmul);
         try std.testing.expectEqualStrings(r.graph_id, k.name["qs_fus__".len..]);
-        const unit = qs.metal_units.fusionUnitFor(k.name).?;
+        const unit = catalog.metal_units.fusionUnitFor(k.name).?;
         try std.testing.expectEqualSlices(qs.math_mode.MathMode, &.{.mlx_safe}, unit.modes);
     }
     inline for (.{ g.graph_q4_swiglu_nax_bf16, g.graph_q4_swiglu_nax_f16, g.graph_q4_swiglu_qmv_bf16, g.graph_q4_swiglu_qmv_f16 }) |graph| {
@@ -1210,7 +1211,7 @@ test "fusion_mlx: Q4 SwiGLU store has MLX's bits for every gate pattern, and ski
         const wrong_line = "v = T(float(gate) * float(sigmoid) * float(up.v));";
         const kernel = try std.mem.replaceOwned(u8, a, ELEM_KERNEL, "STORE", store);
         defer a.free(kernel);
-        const source = try std.mem.concat(a, u8, &.{ qs.metal_units.fusionUnitFor(unit_name).?.source, kernel });
+        const source = try std.mem.concat(a, u8, &.{ catalog.metal_units.fusionUnitFor(unit_name).?.source, kernel });
         defer a.free(source);
         try std.testing.expectEqual(@as(usize, 0), try storeMismatches(&ctx, dt, source));
 

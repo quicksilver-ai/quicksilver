@@ -748,3 +748,12 @@ test "#409 K12: KvPool.close and deinitChecked refuse while live or capture Step
     try pool.deinitChecked();
     try ledger.close();
 }
+
+test "op_contract: contract-table alignment probe covers every quickllm KgdagLinearId contract" {
+    const op_contract = qs.op_contract;
+    const linear_mod = quickllm.llm.linear_mod;
+    inline for (std.enums.values(linear_mod.KgdagLinearId)) |kid| {
+        const c = comptime linear_mod.kgdagLinearContract(kid);
+        try op_contract.probeContractAlignment(&c);
+    }
+}

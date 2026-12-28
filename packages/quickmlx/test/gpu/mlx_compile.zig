@@ -3,6 +3,7 @@
 
 const std = @import("std");
 const qs = @import("quicksilver");
+const catalog = @import("quickgroup_catalog");
 const m = @import("quickmlx").mlx;
 const test_operands = @import("qs_test_support").test_operands;
 
@@ -2706,7 +2707,7 @@ test "gpu: single-flight stampede compiles a missing kernel once across threads 
                 _ = qos.pthread_set_qos_class_self_np(0x11, 0); // QOS_CLASS_UTILITY
             }
             self.started.store(true, .release);
-            self.pipe = qs.precompiled_catalog.compileUnitFcBackground(&self.ctx.pipelines,
+            self.pipe = catalog.precompiled_catalog.compileUnitFcBackground(&self.ctx.pipelines,
                 self.ctx.dev,
                 .msl,
                 self.src,
@@ -2727,7 +2728,7 @@ test "gpu: single-flight stampede compiles a missing kernel once across threads 
     }
     var ts_wait: std.c.timespec = .{ .sec = 0, .nsec = 1_000_000 };
     _ = std.c.nanosleep(&ts_wait, null);
-    const fg_pipe = try qs.precompiled_catalog.compileUnitFc(&ctx.pipelines,
+    const fg_pipe = try catalog.precompiled_catalog.compileUnitFc(&ctx.pipelines,
         ctx.dev,
         .msl,
         unique_bg_src,

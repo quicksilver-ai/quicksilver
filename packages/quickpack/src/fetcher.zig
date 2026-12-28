@@ -1146,6 +1146,8 @@ pub const SelectedWeight = struct {
 pub const InstallOptions = struct {
     /// Store slot name for `installDepWithOptions` (defaults to `dep.name`).
     store_name: ?[]const u8 = null,
+    /// The dependency comes from the manifest of a package, not from the project's own.
+    declared_by_package: bool = false,
     /// Result of `bindEdge` (always set by `GraphResolver`).
     bound: ?*const BoundEdge = null,
     /// When true (`qpk update`), skips snapshot records under the update set and re-resolves.
@@ -1590,7 +1592,7 @@ fn parallelHashWorker(ctx: *ParallelHashCtx) void {
 /// Hash a directory tree through an open directory handle. Every entry is
 /// opened relative to the handle without following symlinks (file opens use
 /// O_NOFOLLOW | O_NONBLOCK and fstat S_IFREG). Fields entering the digest are
-/// identical to the path-based walk: rel, kind, mode & 0o7757, content hash or
+/// identical to the path-based walk: rel, kind, mode (`fsopen.treeMode`), content hash or
 /// link text.
 pub fn hashTreeFd(allocator: Allocator, root_fd: std.posix.fd_t) FetchError![64]u8 {
     return hashTreeFdMode(allocator, root_fd, false, PARALLEL_HASH_MIN_BYTES);
@@ -1692,6 +1694,7 @@ fn hashTreeFdMode(
         }
     }
 
+    const mode_use: fsopen.TreeModeUse = if (restore_owner_write) .digest_of_stored else .digest;
     var h = std.crypto.hash.sha2.Sha256.init(.{});
     var file_cursor: usize = 0;
     for (entries.items) |entry| {
@@ -1702,11 +1705,8 @@ fn hashTreeFdMode(
                     file_cursor += 1;
                     break :blk r;
                 } else try hashRelFile(allocator, root_fd, entry.rel);
-                // Preserve owner/group/other/exec/world-write/special mode bits while
-                // remaining portable across umask 0022 and 0002 (group-write bit 0o020).
                 // The mode is the one fstat gives on the opened fd.
-                const eff_mode: u32 = if (restore_owner_write) (rf.mode | 0o200) else rf.mode;
-                const norm_mode: u32 = eff_mode & 0o7757;
+                const norm_mode = fsopen.treeMode(rf.mode, false, mode_use);
                 var mbuf: [16]u8 = undefined;
                 const mstr = std.fmt.bufPrint(&mbuf, "{o}", .{norm_mode}) catch unreachable;
                 h.update("F\x00");
@@ -1727,8 +1727,7 @@ fn hashTreeFdMode(
                 h.update("\n");
             },
             .dir => {
-                const eff_mode: u32 = if (restore_owner_write) (entry.mode | 0o200) else entry.mode;
-                const norm_mode: u32 = eff_mode & 0o7757;
+                const norm_mode = fsopen.treeMode(entry.mode, true, mode_use);
                 var mbuf: [16]u8 = undefined;
                 const mstr = std.fmt.bufPrint(&mbuf, "{o}", .{norm_mode}) catch unreachable;
                 h.update("D\x00");
@@ -2901,13 +2900,6 @@ fn effectivePrebuiltHost(options: InstallOptions, kind: manifest.DepKind) releas
         .backend = options.target_triple.backend,
         .pkg_kind = kind,
         .home_env = options.home_env,
-    };
-}
-
-fn buildCommandUsesZig(bcmd: manifest.BuildCommandView) bool {
-    return switch (bcmd) {
-        .shell => |s| zig_preflight.commandUsesZig(s),
-        .exec => |exec_parts| exec_parts.len > 0 and std.mem.eql(u8, std.fs.path.basename(exec_parts[0]), "zig"),
     };
 }
 
@@ -5383,6 +5375,10 @@ pub fn installDepWithOptions(
                 error.ReservedOutputKey => return FetchError.ReservedOutputKey,
                 else => return FetchError.InvalidAdapter,
             };
+            if (options.declared_by_package and loaded_recipe_overlay.?.namesLocalFolder()) {
+                std.debug.print("qpk: refusing the adapter of '{s}': the adapter file of a package cannot use a local folder as a dependency\n", .{options.build_name orelse dep.name});
+                return FetchError.PathEscape;
+            }
             break :blk_rec &loaded_recipe_overlay.?;
         },
     };
@@ -5749,7 +5745,7 @@ pub fn installDepWithOptions(
                     }
                     return FetchError.StoreMiss;
                 }
-                if (buildCommandUsesZig(bcmd)) {
+                if (bcmd.usesZig()) {
                     const fb_bin = try home_env_mod.commandBinDirOptional(allocator, options.home_env);
                     defer if (fb_bin) |b| allocator.free(b);
                     _ = zig_preflight.ensurePinnedZig(allocator, io, options.tool_env, fb_bin) catch |err| return switch (err) {
@@ -7014,9 +7010,10 @@ const GraphResolver = struct {
     }
 
     /// Options for a fetch into the resolver's cache, where a slot is stored under its key.
-    fn cacheFetchOptions(self: *GraphResolver, bound: *const BoundEdge, cache_root: []const u8, slot_key_hex: []const u8, build_name: []const u8) InstallOptions {
+    fn cacheFetchOptions(self: *GraphResolver, bound: *const BoundEdge, cache_root: []const u8, slot_key_hex: []const u8, build_name: []const u8, declared_by_package: bool) InstallOptions {
         return .{
             .store_name = slot_key_hex,
+            .declared_by_package = declared_by_package,
             .bound = bound,
             .publishers = self.knownPublishers(),
             .allow_update = self.options.allow_update,
@@ -7098,6 +7095,7 @@ const GraphResolver = struct {
             reportUnsupportedEndpoint(dep, self.active_endpoint);
             return;
         }
+        if (is_transitive) try dep_manifest.checkDeclaredByPackage(dep, dep.name);
         if (dep.subdir) |sd| {
             if (!manifest.isSafeSubdir(sd)) return FetchError.InvalidSubdir;
         }
@@ -7223,7 +7221,7 @@ const GraphResolver = struct {
                         // The signed release must hold the same files: a partial run never changes the
                         // lock entry of a package that the user did not name.
                         const kept_entry = self.walk_lock.findEntry(key) orelse return FetchError.IoFailed;
-                        var options = self.cacheFetchOptions(&bound, try self.ensureStagedCacheRoot(), slot_key_hex, key);
+                        var options = self.cacheFetchOptions(&bound, try self.ensureStagedCacheRoot(), slot_key_hex, key, is_transitive);
                         options.facts = &existing.facts;
                         var signed = try installDepWithOptions(a, self.io, dep, self.active_endpoint, options);
                         defer signed.deinit(a);
@@ -7371,7 +7369,7 @@ const GraphResolver = struct {
                 if (self.walk_cache_receipt == null) {
                     self.walk_cache_receipt = receipt_mod.Receipt.init(a);
                 }
-                var options = self.cacheFetchOptions(&bound, cache_root, slot_key_hex, key);
+                var options = self.cacheFetchOptions(&bound, cache_root, slot_key_hex, key, is_transitive);
                 options.reuse_builds = reuse_builds;
                 options.stage_receipt = &self.walk_cache_receipt.?;
                 options.locked_prepared_sha256 = locked_prep;
@@ -7452,6 +7450,7 @@ const GraphResolver = struct {
             } else {
                 lock_ent = installDepWithOptions(a, self.io, dep, self.active_endpoint, .{
                     .store_name = key,
+                    .declared_by_package = is_transitive,
                     .bound = &bound,
                     .publishers = self.knownPublishers(),
                     .allow_update = self.options.allow_update,
@@ -7617,6 +7616,12 @@ const GraphResolver = struct {
         var child_manifest_opt = try self.slotManifest(manifest_store_root, dep.kind, manifest_pkg_name, child_adapter_kind);
         if (child_manifest_opt) |*child_m| {
             errdefer child_m.deinit();
+            try dep_manifest.anchorPaths(a, child_m, .{
+                .source = dep.source,
+                .path = dep.path,
+                .subdir = dep.subdir,
+                .adapter_kind = child_adapter_kind,
+            });
             try self.frames.append(a, .{
                 .project = child_m.*,
                 .parent = key_owned,
@@ -10166,6 +10171,9 @@ pub fn resolveDeclaredWeightForInstall(
             var model_m_opt = try dep_manifest.effectiveManifest(a, io, pkg_dir, adapter_kind);
             defer if (model_m_opt) |*mm| mm.deinit();
             if (model_m_opt) |*mm| {
+                if (lf.sectionFor(triple)) |sec| {
+                    if (sec.findEntry(slot_name)) |e| try dep_manifest.anchorPaths(a, mm, .ofEntry(e));
+                }
                 for (mm.deps.items) |*cd| {
                     if (cd.kind == .weight) {
                         try manifest.appendUniqueOwnedStr(a, &available, cd.name);

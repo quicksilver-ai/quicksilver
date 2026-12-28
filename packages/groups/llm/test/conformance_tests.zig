@@ -7,6 +7,7 @@
 
 const std = @import("std");
 const qs = @import("quicksilver");
+const catalog = @import("quickgroup_catalog");
 const kg_common = @import("quickgroup_common");
 const kg_llm = @import("quickgroup_llm");
 const fusion = @import("quickgroup_fusion");
@@ -34,7 +35,7 @@ test "quickgroup_llm_host: kernel bundles have the declared math modes and the s
     try std.testing.expectError(qs.Error.FunctionNotFound, llm.groupLlmTranscendentalBundle(.metal, "qs_nonexistent_llm_trans"));
 
     // Runtime kernel-group bundle bytes match the table byte-for-byte (KGDAG llm core/transcendental, argmax_partials).
-    const mu = qs.metal_units;
+    const mu = catalog.metal_units;
     const llm_core_b = try llm.groupLlmCoreBundle(.metal, "qs_fus__llm_greedy_argmax_bf16");
     try std.testing.expectEqualStrings(mu.getFusion("qs_fus__llm_greedy_argmax_bf16").source, llm_core_b.msl_source.?);
     const llm_ap_b = llm.groupLlmArgmaxPartialsBundle(.metal, "qs_llm_argmax_partials_f32");
@@ -88,18 +89,18 @@ test "quickgroup-llm: static argmax_partials unit, KGDAG entries, ABI layout, an
     // All 6 core + 9 transcendental KGDAG entries are precompiled in metal_units with exact modes.
     var sig_buf: [160]u8 = undefined;
     for (kg_llm.CORE_ENTRIES) |entry| {
-        const fu = qs.metal_units.findFusion(entry) orelse return error.MissingGeneratedFusionUnit;
+        const fu = catalog.metal_units.findFusion(entry) orelse return error.MissingGeneratedFusionUnit;
         try std.testing.expect(fu.is_generated);
-        try std.testing.expectEqual(qs.metal_units.MetalStd.metal3_2, fu.metal_std);
+        try std.testing.expectEqual(catalog.metal_units.MetalStd.metal3_2, fu.metal_std);
         try std.testing.expectEqual(@as(usize, 1), fu.modes.len);
         try std.testing.expectEqual(qs.MathMode.precise, fu.modes[0]);
         const sig = try std.fmt.bufPrint(&sig_buf, "QS_KERNEL {s}(", .{entry});
         try std.testing.expect(std.mem.indexOf(u8, fu.source, sig) != null);
     }
     for (kg_llm.TRANSCENDENTAL_ENTRIES) |entry| {
-        const fu = qs.metal_units.findFusion(entry) orelse return error.MissingGeneratedFusionUnit;
+        const fu = catalog.metal_units.findFusion(entry) orelse return error.MissingGeneratedFusionUnit;
         try std.testing.expect(fu.is_generated);
-        try std.testing.expectEqual(qs.metal_units.MetalStd.metal3_2, fu.metal_std);
+        try std.testing.expectEqual(catalog.metal_units.MetalStd.metal3_2, fu.metal_std);
         try std.testing.expectEqual(@as(usize, 1), fu.modes.len);
         try std.testing.expectEqual(qs.MathMode.mlx_safe, fu.modes[0]);
         const sig = try std.fmt.bufPrint(&sig_buf, "QS_KERNEL {s}(", .{entry});
@@ -107,19 +108,19 @@ test "quickgroup-llm: static argmax_partials unit, KGDAG entries, ABI layout, an
     }
 
     // Pin build-generated KGDAG Params structs and key buffer slot layouts to the graph ABIs.
-    try expectParamsMatch(qs.metal_units.LlmArgmaxParams, llm_graphs.LlmArgmaxParams);
-    try expectParamsMatch(qs.metal_units.LlmGdnStepParams, llm_graphs.LlmGdnStepParams);
-    try expectParamsMatch(qs.metal_units.LlmCombineParams, llm_graphs.LlmCombineParams);
-    try expectParamsMatch(qs.metal_units.LlmPagedAppendParams, llm_graphs.LlmPagedAppendParams);
-    try expectParamsMatch(qs.metal_units.LlmKvCowCopyParams, llm_graphs.LlmKvCowCopyParams);
-    try expectParamsMatch(qs.metal_units.LlmGateUpParams, llm_graphs.LlmGateUpParams);
-    try expectParamsMatch(qs.metal_units.LlmMoeRouteF32Params, llm_graphs.LlmMoeRouteF32Params);
-    try expectParamsMatch(qs.metal_units.LlmMoeRouteBf16Params, llm_graphs.LlmMoeRouteBf16Params);
-    try expectParamsMatch(qs.metal_units.LlmRopePagedKvParams, llm_graphs.LlmRopePagedKvParams);
-    try expectParamsMatch(qs.metal_units.LlmRopePositionsParams, llm_graphs.LlmRopePositionsParams);
-    try expectParamsMatch(qs.metal_units.LlmPagedGqaAttnParams, llm_graphs.LlmPagedGqaAttnParams);
-    try expectParamsMatch(qs.metal_units.LlmDenseGqaAttnParams, llm_graphs.LlmDenseGqaAttnParams);
-    try expectParamsMatch(qs.metal_units.LlmRmsNormResidualParams, llm_graphs.LlmRmsNormResidualParams);
+    try expectParamsMatch(catalog.metal_units.LlmArgmaxParams, llm_graphs.LlmArgmaxParams);
+    try expectParamsMatch(catalog.metal_units.LlmGdnStepParams, llm_graphs.LlmGdnStepParams);
+    try expectParamsMatch(catalog.metal_units.LlmCombineParams, llm_graphs.LlmCombineParams);
+    try expectParamsMatch(catalog.metal_units.LlmPagedAppendParams, llm_graphs.LlmPagedAppendParams);
+    try expectParamsMatch(catalog.metal_units.LlmKvCowCopyParams, llm_graphs.LlmKvCowCopyParams);
+    try expectParamsMatch(catalog.metal_units.LlmGateUpParams, llm_graphs.LlmGateUpParams);
+    try expectParamsMatch(catalog.metal_units.LlmMoeRouteF32Params, llm_graphs.LlmMoeRouteF32Params);
+    try expectParamsMatch(catalog.metal_units.LlmMoeRouteBf16Params, llm_graphs.LlmMoeRouteBf16Params);
+    try expectParamsMatch(catalog.metal_units.LlmRopePagedKvParams, llm_graphs.LlmRopePagedKvParams);
+    try expectParamsMatch(catalog.metal_units.LlmRopePositionsParams, llm_graphs.LlmRopePositionsParams);
+    try expectParamsMatch(catalog.metal_units.LlmPagedGqaAttnParams, llm_graphs.LlmPagedGqaAttnParams);
+    try expectParamsMatch(catalog.metal_units.LlmDenseGqaAttnParams, llm_graphs.LlmDenseGqaAttnParams);
+    try expectParamsMatch(catalog.metal_units.LlmRmsNormResidualParams, llm_graphs.LlmRmsNormResidualParams);
 
     const pa_abi = comptime fusion.params.deriveRootAbiLayout(llm_graphs.graph_llm_paged_kv_append_bf16.single, .metal);
     try std.testing.expectEqual(@as(usize, 5), pa_abi.buffers.len);
