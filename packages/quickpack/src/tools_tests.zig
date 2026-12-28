@@ -619,15 +619,29 @@ test "tools (T5, T7): Exited(3), Signaled(SIGTERM), ToolNotFound, OutputTooLarge
     try std.testing.expectEqual(tools.Status.timed_out, st_to);
 }
 
-test "a git fetch that gets no data ends, also its helper, after a second try" {
+test "a git fetch that gets no data, or gets it too slowly, ends, also its helper, after a second try" {
     // Answers as a git server of one commit, and goes silent after the first bytes of the pack.
     const SilentGitServer = struct {
         srv: std.Io.net.Server,
         io: std.Io,
+        /// The first pack does not stop: it goes on at about 4 KB per second.
+        first_is_slow: bool,
         stop: std.atomic.Value(bool) = .init(false),
         packs_begun: std.atomic.Value(u32) = .init(0),
-        /// Connections that the client ended while the server was silent.
+        /// The number of the last pack in which the server went silent.
+        silent: std.atomic.Value(u32) = .init(0),
+        /// Connections of a pack that the client ended.
         ended: std.atomic.Value(u32) = .init(0),
+
+        /// Sends the pack slowly until the client ends the connection.
+        fn trickle(self: *@This(), fd: std.posix.fd_t) void {
+            send(fd, "fff0\x01");
+            while (!self.stop.load(.acquire)) {
+                var pfd = [_]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 }};
+                if ((std.posix.poll(&pfd, 100) catch return) > 0) return;
+                send(fd, &@as([400]u8, @splat('x')));
+            }
+        }
 
         const COMMIT = "1111111111111111111111111111111111111111";
         const SHALLOW = "0034shallow " ++ COMMIT ++ "0000";
@@ -672,7 +686,8 @@ test "a git fetch that gets no data ends, also its helper, after a second try" {
                     }
                     if (std.mem.endsWith(u8, req, "0009done\n")) {
                         send(fd, get ++ "result\r\n\r\n" ++ SHALLOW ++ "0008NAK\n0011\x01PACK\x00\x00\x00\x02\x00\x00\x11\xe3");
-                        _ = self.packs_begun.fetchAdd(1, .acq_rel);
+                        const pack = self.packs_begun.fetchAdd(1, .acq_rel) + 1;
+                        if (self.first_is_slow and pack == 1) self.trickle(fd) else self.silent.store(pack, .release);
                         if (self.wait(fd) and std.c.read(fd, &buf, buf.len) <= 0) _ = self.ended.fetchAdd(1, .acq_rel);
                         break;
                     }
@@ -693,45 +708,58 @@ test "a git fetch that gets no data ends, also its helper, after a second try" {
     defer alloc.free(root);
     try tools.runVoid(alloc, io, .git_untrusted_meta, .{ .git_args = &.{ "init", "-q", root }, .ceiling_dir = root });
 
-    const bind_addr: std.Io.net.IpAddress = .{ .ip4 = .loopback(0) };
-    var server: SilentGitServer = .{ .srv = try bind_addr.listen(io, .{ .reuse_address = false }), .io = io };
-    defer server.srv.deinit(io);
-    const url = try std.fmt.allocPrint(alloc, "http://127.0.0.1:{d}/x.git", .{server.srv.socket.address.getPort()});
-    defer alloc.free(url);
-    const thread = try std.Thread.spawn(.{}, SilentGitServer.serve, .{&server});
-    {
-        defer {
-            server.stop.store(true, .release);
-            thread.join();
+    for ([_]bool{ false, true }) |first_is_slow| {
+        errdefer std.debug.print("first try slow: {}\n", .{first_is_slow});
+        const bind_addr: std.Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+        var server: SilentGitServer = .{
+            .srv = try bind_addr.listen(io, .{ .reuse_address = false }),
+            .io = io,
+            .first_is_slow = first_is_slow,
+        };
+        defer server.srv.deinit(io);
+        const url = try std.fmt.allocPrint(alloc, "http://127.0.0.1:{d}/x.git", .{server.srv.socket.address.getPort()});
+        defer alloc.free(url);
+        const thread = try std.Thread.spawn(.{}, SilentGitServer.serve, .{&server});
+        {
+            defer {
+                server.stop.store(true, .release);
+                thread.join();
+            }
+            var status: tools.Status = .{ .exited = 0 };
+            try std.testing.expectError(tools.Error.Stalled, tools.run(alloc, io, .git_untrusted_fetch, .{
+                .git_dir = root,
+                .git_args = &.{ "fetch", "--depth=1", "--", url, "main" },
+                .ceiling_dir = root,
+                .out_status = &status,
+                .test_stall_ms = 1000,
+                .test_stall_gate = &server.silent,
+                // Git itself ends the slow try, and must not end the silent ones here.
+                .test_low_speed_time = if (first_is_slow) "2" else "60",
+            }));
+            if (!first_is_slow) try std.testing.expectEqual(tools.Status.timed_out, status);
+            // The server learns a moment later that the helper is gone.
+            for (0..500) |_| {
+                if (server.ended.load(.acquire) == 2) break;
+                try std.Io.sleep(io, .fromMilliseconds(10), .awake);
+            }
         }
-        var status: tools.Status = .{ .exited = 0 };
-        try std.testing.expectError(tools.Error.Stalled, tools.run(alloc, io, .git_untrusted_fetch, .{
-            .git_dir = root,
-            .git_args = &.{ "fetch", "--depth=1", "--", url, "main" },
-            .ceiling_dir = root,
-            .out_status = &status,
-            .test_stall_ms = 1000,
-        }));
-        try std.testing.expectEqual(tools.Status.timed_out, status);
-        // The server learns a moment later that the helper is gone.
-        for (0..200) |_| {
-            if (server.ended.load(.acquire) == 2) break;
-            try std.Io.sleep(io, .fromMilliseconds(10), .awake);
-        }
+        try std.testing.expectEqual(@as(u32, 2), server.packs_begun.load(.acquire));
+        try std.testing.expectEqual(@as(u32, 2), server.ended.load(.acquire));
+        // The next command finds no lock of the ended ones.
+        try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, ".git/shallow.lock", .{}));
     }
-    try std.testing.expectEqual(@as(u32, 2), server.packs_begun.load(.acquire));
-    try std.testing.expectEqual(@as(u32, 2), server.ended.load(.acquire));
-    // The next command finds no lock of the ended ones.
-    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, ".git/shallow.lock", .{}));
 }
 
-test "git that still moves has no limit, and git that got no data has a second try" {
+test "git that still moves has no limit, and git that got no data, or got it too slowly, has a second try" {
     // The shell text of a stand-in for git, how often it must run, and whether the command must fail.
     const cases = [_]struct { body: []const u8, runs: usize, stalled: bool = false }{
         // Progress, and a pack that grows without a word.
-        .{ .body = "for i in 1 2 3 4 5 6 7 8; do printf 'Receiving %s\\r' $i >&2; sleep 0.25; done", .runs = 1 },
-        .{ .body = "for i in 1 2 3 4 5 6 7 8; do echo x >> .git/objects/pack/tmp_pack; sleep 0.25; done", .runs = 1 },
+        .{ .body = "for i in $(seq 12); do printf 'Receiving %s\\r' $i >&2; sleep 0.25; done", .runs = 1 },
+        .{ .body = "for i in $(seq 12); do echo x >> .git/objects/pack/tmp_pack; sleep 0.25; done", .runs = 1 },
         .{ .body = "[ $(wc -l < runs) = 2 ] || exec sleep 20", .runs = 2 },
+        // The texts of git for a fetch and for a lookup. The second try accepts a slower line.
+        .{ .body = "[ $GIT_HTTP_LOW_SPEED_LIMIT = 1024 ] || { echo 'error: RPC failed; curl 28 Operation too slow. Less than 16384 bytes/sec transferred the last 60 seconds' >&2; exit 128; }", .runs = 2 },
+        .{ .body = "echo \"fatal: unable to access 'x': Operation too slow. Less than 1024 bytes/sec\" >&2; exit 128", .runs = 2, .stalled = true },
         // Git that had to be killed can leave a lock file: no second try.
         .{ .body = "trap '' TERM; for i in $(seq 100); do sleep 0.2; done", .runs = 1, .stalled = true },
     };
@@ -761,7 +789,7 @@ test "git that still moves has no limit, and git that got no data has a second t
             .git_dir = root,
             .git_args = &.{ "--literal-pathspecs", "fetch", "origin" },
             .env_lookup = tools.EnvLookup.fromMap(&env_map),
-            .test_stall_ms = 1000,
+            .test_stall_ms = 2000,
         });
         if (case.stalled) try std.testing.expectError(tools.Error.Stalled, result) else try result;
         const runs = try tmp.dir.readFileAlloc(io, "runs", alloc, .limited(4096));

@@ -18,7 +18,7 @@ pub const Error = error{
     Signaled,
     OutputTooLarge,
     TimedOut,
-    /// Git got no data for `GIT_STALL_MS`, also in a second try if there was one.
+    /// Git got no data, or got it too slowly, also in a second try if there was one.
     Stalled,
     ArchiveTooLarge,
     InsecureUrl,
@@ -132,7 +132,7 @@ pub const PurposeSpec = struct {
     stdout_mode: StdoutMode = .discard,
     deadline_ms: ?u64 = null,
     /// For git rows that change a repository: end git when it shows no sign of life for this long,
-    /// and try once more. A slow transfer that still moves has no limit.
+    /// or when its transfer is too slow (`GIT_LOW_SPEED`), and try once more.
     stall_ms: ?u64 = null,
 };
 
@@ -154,9 +154,15 @@ const ListingLimits = struct {
     kept_bytes: usize = 0,
 };
 pub const NON_DOWNLOAD_DEADLINE_MS: u64 = 120 * 1000;
-/// Git has its own limit for a slow transfer (`GIT_HTTP_LOW_SPEED_TIME`), but it does not always
-/// fire: on ARM64 Linux a fetch waited for minutes on a connection that brought nothing.
-pub const GIT_STALL_MS: u64 = 60 * 1000;
+/// The slowest transfer over HTTP that git accepts, in bytes per second over 60 seconds. GitHub
+/// sometimes serves one connection at little more than 1 KB/s, where a fetch takes hours and a new
+/// connection takes seconds. So the first try of a fetch wants more, and the second try, for a line
+/// that really is that slow, does not.
+const GIT_LOW_SPEED = "1024";
+const GIT_FIRST_LOW_SPEED = "16384";
+/// How long git may show no sign of life, for whatever reason. Git hands on data in packets of up to
+/// 64 KB, and one packet takes 64 seconds at `GIT_LOW_SPEED`.
+pub const GIT_STALL_MS: u64 = 120 * 1000;
 pub const MAX_HF_TOKEN_BYTES: usize = 4096;
 /// Headroom added to HF tree JSON file sizes for curl's `--max-filesize` because `curl -L`
 /// enforces `--max-filesize` against intermediate HTTP 302 redirect response bodies as well as
@@ -540,6 +546,11 @@ pub const Args = struct {
     test_deadline_after_stdout: bool = false,
     /// Test-only override of `stall_ms` (ignored in non-test builds).
     test_stall_ms: ?u64 = null,
+    /// Test-only: the limit counts for try N only when this has reached N, so that a slow machine
+    /// does not end git before the test server is silent.
+    test_stall_gate: ?*const std.atomic.Value(u32) = null,
+    /// Test-only override of git's seconds for a slow transfer.
+    test_low_speed_time: ?[]const u8 = null,
 };
 
 pub const UrlProto = enum {
@@ -823,8 +834,8 @@ fn buildChildEnv(
             try writeGitConfigEntries(&env, git_cfg.items);
 
             try env.put("GIT_TERMINAL_PROMPT", "0");
-            try env.put("GIT_HTTP_LOW_SPEED_LIMIT", "1024");
-            try env.put("GIT_HTTP_LOW_SPEED_TIME", "60");
+            try env.put("GIT_HTTP_LOW_SPEED_LIMIT", if (spec.stall_ms != null) GIT_FIRST_LOW_SPEED else GIT_LOW_SPEED);
+            try env.put("GIT_HTTP_LOW_SPEED_TIME", if (builtin.is_test) args.test_low_speed_time orelse "60" else "60");
             if (args.ceiling_dir) |cdir| {
                 const resolved = try resolveCeilingDirAlloc(allocator, cdir);
                 defer allocator.free(resolved);
@@ -1255,6 +1266,19 @@ const Stall = struct {
     /// Set when git had to be killed. Its lock file or its half-made folder can still be there, so a
     /// second try would fail with a message about them.
     killed: bool = false,
+    /// Set when git ended by itself because the transfer was too slow.
+    slow: bool = false,
+    tries: u32 = 1,
+    gate: ?*const std.atomic.Value(u32) = null,
+
+    /// curl's text for a transfer below `GIT_HTTP_LOW_SPEED_LIMIT`. Git hands it on.
+    const SLOW_TEXT = "Operation too slow";
+
+    /// Whether the limit counts already. Always, outside tests.
+    fn counts(self: *const Stall) bool {
+        const gate = self.gate orelse return true;
+        return gate.load(.acquire) >= self.tries;
+    }
 
     /// The size of the packs in the checkout, which grows while git receives one, also when git
     /// reports no progress.
@@ -1513,7 +1537,7 @@ fn spawnAndRun(
             const now = std.Io.Timestamp.now(io, .awake).nanoseconds;
             const before = pack_bytes;
             if (ready == 0) pack_bytes = try s.packBytes(allocator);
-            if (ready > 0 or pack_bytes != before) {
+            if (ready > 0 or pack_bytes != before or !s.counts()) {
                 last_sign_ns = now;
             } else if (now - last_sign_ns >= @as(i96, s.limit_ms) * std.time.ns_per_ms) {
                 s.killed = !endAndReap(&child, io, @min(s.limit_ms, 5000));
@@ -1695,6 +1719,12 @@ fn spawnAndRun(
     switch (status) {
         .exited => |code| {
             if (code != 0 and !return_nonzero_status) {
+                if (stall) |s| {
+                    const text = try stderr_tail.toOwnedSlice(allocator);
+                    defer allocator.free(text);
+                    s.slow = std.mem.indexOf(u8, text, Stall.SLOW_TEXT) != null;
+                    if (s.slow) return Error.Stalled;
+                }
                 printFailureStderr(tool_label, &stderr_tail, status);
                 return Error.Exited;
             }
@@ -2073,9 +2103,9 @@ pub fn run(allocator: Allocator, io: std.Io, purpose: Purpose, args: Args) Error
         .limit_ms = if (builtin.is_test) args.test_stall_ms orelse ms else ms,
         // `git clone` names its new folder last.
         .checkout = args.git_dir orelse if (args.git_args.len > 0) args.git_args[args.git_args.len - 1] else return Error.IoFailed,
+        .gate = if (builtin.is_test) args.test_stall_gate else null,
     } else null;
 
-    var second = false;
     var res = while (true) {
         if (spawnAndRun(
             allocator,
@@ -2103,9 +2133,12 @@ pub fn run(allocator: Allocator, io: std.Io, purpose: Purpose, args: Args) Error
             builtin.is_test and args.test_deadline_after_stdout and args.test_deadline_ms != null,
             args.out_status,
         )) |r| break r else |err| {
-            if (err != Error.Stalled or second or stall.?.killed) return err;
-            second = true;
-            std.debug.print("qpk: git got no data for {d} seconds; trying once more\n", .{stall.?.limit_ms / 1000});
+            if (err != Error.Stalled) return err;
+            const s = &stall.?;
+            if (s.tries > 1 or s.killed) return err;
+            s.tries += 1;
+            try child_env.put("GIT_HTTP_LOW_SPEED_LIMIT", GIT_LOW_SPEED);
+            std.debug.print("qpk: the connection of git {s}; trying once more\n", .{if (s.slow) "is very slow" else "brings no data"});
         }
     };
 
