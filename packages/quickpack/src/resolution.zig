@@ -200,7 +200,7 @@ fn buildInputs(
             };
             if (parent_m_opt) |*pm| {
                 errdefer pm.deinit();
-                try dep_manifest.anchorPaths(a, pm, .ofEntry(parent_entry));
+                try dep_manifest.bindToPackage(a, pm, .ofEntry(parent_entry), parent_pkg.fd);
                 var matched_idx: ?usize = null;
                 for (pm.deps.items, 0..) |*child_dep, idx| {
                     if (std.mem.eql(u8, child_dep.name, e.name)) {
@@ -238,6 +238,8 @@ fn buildInputs(
         .none => return approval.inputsDigest(command, @as(?*const adapter.AdapterOverlay, null)),
         .overlay => |ov| return approval.inputsDigest(command, @as(?*const adapter.AdapterOverlay, ov)),
         .recipe_path => |path| {
+            // The file is missing in the package that names it, so the build cannot come from it.
+            if (owned_parent_m != null) return error.InvalidTransitiveManifest;
             var ov = try adapter.AdapterOverlay.loadOverlayFile(a, io, path);
             defer ov.deinit(a);
             return approval.inputsDigest(command, @as(?*const adapter.AdapterOverlay, &ov));
@@ -349,7 +351,7 @@ pub fn preflightProject(
     }
     for (sec.entries.items) |*e| {
         _ = try manifest.validateLockedPin(e);
-        for (e.patches.items) |patch| {
+        for (e.projectPatches()) |patch| {
             const outcome = try patchsrc.verifyLockedPatch(a, project_fd, patch.path, patch.sha256);
             if (outcome != .ok) {
                 patchsrc.printMismatch("qpk: ", patch.path);
@@ -519,7 +521,7 @@ pub fn preflight(
                 };
                 defer if (child_m_opt) |*cm| cm.deinit();
                 if (child_m_opt) |*child_m| {
-                    try dep_manifest.anchorPaths(a, child_m, .ofEntry(e));
+                    try dep_manifest.bindToPackage(a, child_m, .ofEntry(e), pkg.fd);
                     try replayPackageEdges(a, &sec_view, e, child_m, triple.backend);
                 }
             }
@@ -657,6 +659,7 @@ test "error-path: checkFingerprintInDir, preflightProject" {
         .patches = patches,
         .sha256 = try gpa.dupe(u8, manifest.TREE_DIGEST_PREFIX ++ "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
     });
+    try sec.entries.items[0].addEdge(gpa, .{ .from = try gpa.dupe(u8, "root:app"), .want = try gpa.dupe(u8, "head") });
     sec.resolution = try sec.fingerprint(gpa, &m, false, try manifest.LockSection.prepareInputsInDir(&m, project.fd));
 
     const runs = try qsgate.run(struct {
@@ -673,6 +676,10 @@ test "error-path: checkFingerprintInDir, preflightProject" {
     try tmp.dir.writeFile(io, .{ .sub_path = "fix.patch", .data = "two\n" });
     const fm = try checkFingerprintInDir(&lf, &m, triple, null, "qpk publish", project.fd);
     try std.testing.expectError(error.PatchDrift, preflightProject(&lf, fm.section, &m, triple, fm.expected, project.fd));
+    // Declared by a package, the patch is a file of that package. The project's file does not count.
+    sec.entries.items[0].edges.items[0].from[0] = 'x';
+    try std.testing.expectEqual(@as(usize, 0), sec.entries.items[0].projectPatches().len);
+    sec.entries.items[0].edges.items[0].from[0] = 'r';
     sec.resolution = @splat('0');
     try std.testing.expectError(error.ResolutionDrift, checkFingerprintInDir(&lf, &m, triple, null, "qpk publish", project.fd));
 }

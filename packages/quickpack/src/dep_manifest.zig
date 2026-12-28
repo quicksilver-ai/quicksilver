@@ -5,6 +5,7 @@ const std = @import("std");
 const fsopen = @import("fsopen");
 const adapter = @import("adapter.zig");
 const manifest = @import("manifest.zig");
+const patchsrc = @import("patchsrc.zig");
 const store = @import("store.zig");
 
 const Allocator = std.mem.Allocator;
@@ -119,11 +120,104 @@ pub const PackageOrigin = struct {
     }
 };
 
+/// Total size of the files that one package may name for its dependencies.
+const MAX_BOUND_BYTES: usize = 64 * 1024 * 1024;
+
+pub const BindError = error{ OutOfMemory, PathEscape, GitMetadataPath, InvalidAdapter };
+
+/// The one rule for files and folders that a package names in its manifest `m`: they belong to that
+/// package. Patches, adapter files and shims are read here from its tree `pkg_fd`, and travel with
+/// the dependency. Local folders are anchored by `anchorPaths`. Every reader of an installed
+/// package's dependencies calls this right after loading. A missing file is no error yet, because a
+/// ready-built package may leave out what only its build needs; `checkDeclaredByPackage` refuses it.
+pub fn bindToPackage(a: Allocator, m: *manifest.Manifest, origin: PackageOrigin, pkg_fd: fsopen.Fd) BindError!void {
+    for (m.deps.items) |*dep| try inlineAdapterFile(a, dep, pkg_fd);
+    try anchorPaths(a, m, origin);
+    var left: usize = MAX_BOUND_BYTES;
+    for (m.deps.items) |*dep| {
+        for (dep.patches.items) |*p| try bindFile(a, dep, p.path, patchsrc.MAX_PATCH_BYTES, &left, pkg_fd);
+        if (dep.adapter_overlay) |*ov| if (ov.shim) |shim| try bindFile(a, dep, shim, patchsrc.MAX_SHIM_BYTES, &left, pkg_fd);
+    }
+}
+
+/// Replaces an `adapter:` file of `dep` by its content, so that no later step reads the file.
+pub fn inlineAdapterFile(a: Allocator, dep: *manifest.DepSpec, pkg_fd: fsopen.Fd) BindError!void {
+    const path = switch (dep.effectiveAdapter()) {
+        .recipe_path => |path| path,
+        else => return,
+    };
+    var src = (try readOwn(a, dep, path, adapter.adapter_max_bytes, pkg_fd)) orelse return;
+    defer src.deinit(a);
+    dep.adapter_overlay = adapter.AdapterOverlay.parseFromYamlAt(a, src.bytes, path) catch |err| return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.GitMetadataPath => error.GitMetadataPath,
+        else => error.InvalidAdapter,
+    };
+    a.free(dep.adapter_recipe.?);
+    dep.adapter_recipe = null;
+}
+
+fn bindFile(a: Allocator, dep: *manifest.DepSpec, path: []const u8, max_bytes: usize, left: *usize, pkg_fd: fsopen.Fd) BindError!void {
+    if (dep.findLocalFile(path) != null) return;
+    var src = (try readOwn(a, dep, path, @min(max_bytes, left.*), pkg_fd)) orelse return;
+    defer src.deinit(a);
+    left.* -= src.bytes.len;
+    var file = try manifest.LocalFile.init(a, path, src.bytes);
+    errdefer file.deinit(a);
+    try dep.local_files.append(a, file);
+}
+
+/// Null if the package has no such file.
+fn readOwn(a: Allocator, dep: *const manifest.DepSpec, path: []const u8, max_bytes: usize, pkg_fd: fsopen.Fd) BindError!?patchsrc.Result {
+    const from_root = try std.fmt.allocPrint(a, "{s}{s}{s}", .{ dep.files_from orelse "", if (dep.files_from != null) "/" else "", path });
+    defer a.free(from_root);
+    return patchsrc.readOptional(a, pkg_fd, from_root, max_bytes) catch |err| {
+        if (err == patchsrc.Error.OutOfMemory) return error.OutOfMemory;
+        std.debug.print("qpk: a package names a file for '{s}' that qpk cannot use: {s} ({s})\n", .{ dep.name, path, @errorName(err) });
+        return error.PathEscape;
+    };
+}
+
+/// Variables that decide which programs, libraries and caches a build uses.
+const RESERVED_ENV = [_][]const u8{
+    "PATH",                    "HOME",          "TMPDIR",     "SHELL",         "ENV",        "BASH_ENV",    "IFS",     "XDG_CACHE_HOME",
+    "XDG_CONFIG_HOME",         "DEVELOPER_DIR", "SDKROOT",    "TOOLCHAINS",    "CARGO_HOME", "RUSTUP_HOME", "RUSTC",   "RUSTC_WRAPPER",
+    "RUSTC_WORKSPACE_WRAPPER", "PYTHONPATH",    "PYTHONHOME", "PYTHONSTARTUP", "PERL5LIB",   "PERL5OPT",    "RUBYLIB", "RUBYOPT",
+    "NODE_PATH",               "NODE_OPTIONS",
+};
+const RESERVED_ENV_PREFIXES = [_][]const u8{ "GIT_", "SSH_", "ZIG_", "LD_", "DYLD_", "CCACHE_", "SCCACHE_" };
+
+/// Whether the adapter of a package's dependency may not set the variable `key`. The project's own
+/// adapters may set it.
+fn isReservedEnv(key: []const u8) bool {
+    for (RESERVED_ENV) |name| if (std.ascii.eqlIgnoreCase(key, name)) return true;
+    for (RESERVED_ENV_PREFIXES) |prefix| if (std.ascii.startsWithIgnoreCase(key, prefix)) return true;
+    return false;
+}
+
+/// The one check of what a package asks for its dependency `dep`, after `bindToPackage`. The graph
+/// walk and the frozen replay call it for every edge, also when the dependency is already installed,
+/// and `qpk publish` calls it for the package itself. `name` is for the messages.
+pub fn checkDeclaredByPackage(dep: *const manifest.DepSpec, name: []const u8) error{ PathEscape, InvalidTransitiveManifest, ReservedEnvKey }!void {
+    const local_folder = dep.source == .path or if (dep.adapter_overlay) |*ov| ov.namesLocalFolder() else false;
+    if (local_folder and !dep.path_anchored) {
+        std.debug.print("qpk: refusing '{s}': only your own project, or a package that is itself a local folder, may use a local folder as a dependency\n", .{name});
+        return error.PathEscape;
+    }
+    if (dep.missingLocalFile()) |path| {
+        std.debug.print("qpk: refusing '{s}': the package that asks for it does not have the file '{s}'\n", .{ name, path });
+        return error.InvalidTransitiveManifest;
+    }
+    if (dep.adapter_overlay) |*ov| for (ov.env.keys()) |key| if (isReservedEnv(key)) {
+        std.debug.print("qpk: refusing '{s}': the adapter that a package gives it may not set '{s}'\n", .{ name, key });
+        return error.ReservedEnvKey;
+    };
+}
+
 /// The one rule for local folders that a package names in its manifest `m`: only a package that is
 /// itself a local folder may do that, and the names start at its own folder. They are rewritten
-/// here to start at the project. Every reader of an installed package's dependencies calls this
-/// right after loading, and `checkDeclaredByPackage` before it uses a dependency.
-pub fn anchorPaths(a: Allocator, m: *manifest.Manifest, origin: PackageOrigin) Allocator.Error!void {
+/// here to start at the project; `checkDeclaredByPackage` refuses the others.
+fn anchorPaths(a: Allocator, m: *manifest.Manifest, origin: PackageOrigin) Allocator.Error!void {
     // qpk wrote this manifest from the adapter of whoever declared the package. Its paths are
     // already checked and start at the project.
     const from_adapter = prefersAdapted(origin.adapter_kind) and
@@ -154,16 +248,7 @@ fn anchorPath(a: Allocator, folder: []const u8, slot: *?[]u8) Allocator.Error!vo
     slot.* = from_project;
 }
 
-/// The one check of what a package asks for its dependency `dep`, after `anchorPaths`. The graph walk
-/// and the frozen replay call it for every edge, also when the dependency is already installed.
-pub fn checkDeclaredByPackage(dep: *const manifest.DepSpec, name: []const u8) error{PathEscape}!void {
-    const local_folder = dep.source == .path or if (dep.adapter_overlay) |*ov| ov.namesLocalFolder() else false;
-    if (!local_folder or dep.path_anchored) return;
-    std.debug.print("qpk: refusing '{s}': only your own project, or a package that is itself a local folder, may use a local folder as a dependency\n", .{name});
-    return error.PathEscape;
-}
-
-test "error-path: anchorPaths, anchorPath, checkDeclaredByPackage" {
+test "error-path: anchorPaths, anchorPath" {
     const qsgate = @import("qsgate");
     const gpa = std.testing.allocator;
     const yaml = "package:\n  name: pkg\nlibs:\n" ++
@@ -200,6 +285,70 @@ test "error-path: anchorPaths, anchorPath, checkDeclaredByPackage" {
             try anchorPath(a, "x", &m.findDep("near").?.path);
         }
     }.body, .{yaml});
+    try std.testing.expect(runs >= 2);
+}
+
+test "error-path: bindToPackage, inlineAdapterFile, bindFile, readOwn, checkDeclaredByPackage" {
+    const qsgate = @import("qsgate");
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "fix.patch", .data = "one\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "shim.c", .data = "int shim;\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "adapter.yaml", .data = "kind: make\nshim: shim.c\nenv:\n  MODE: fast\n" });
+    try tmp.dir.symLink(io, "fix.patch", "link.patch", .{});
+    const yaml = "package:\n  name: pkg\nlibs:\n" ++
+        "  whole:\n    source: github\n    repo: acme/whole\n    patches: [fix.patch]\n    adapter: adapter.yaml\n" ++
+        "  lacks:\n    source: github\n    repo: acme/lacks\n    patches: [none.patch]\n" ++
+        "  recipe:\n    source: github\n    repo: acme/recipe\n    adapter: none.yaml\n" ++
+        "  env:\n    source: github\n    repo: acme/env\n    adapter:\n      build: make\n      env:\n        Path: x\n";
+    const origin: PackageOrigin = .{ .source = .github };
+
+    var m = try manifest.Manifest.parseFromYaml(gpa, yaml);
+    defer m.deinit();
+    const whole = m.findDep("whole").?;
+    const unbound = try manifest.baseIdentityDigest(gpa, whole);
+    try bindToPackage(gpa, &m, origin, tmp.dir.handle);
+    try std.testing.expectEqual(@as(?[]u8, null), whole.adapter_recipe);
+    try std.testing.expectEqualStrings("fast", whole.adapter_overlay.?.env.get("MODE").?);
+    try std.testing.expectEqualStrings("one\n", whole.findLocalFile("fix.patch").?.bytes);
+    try std.testing.expectEqualStrings("int shim;\n", whole.findLocalFile("shim.c").?.bytes);
+    try checkDeclaredByPackage(whole, "whole");
+    try std.testing.expectError(error.InvalidTransitiveManifest, checkDeclaredByPackage(m.findDep("lacks").?, "lacks"));
+    try std.testing.expectError(error.InvalidTransitiveManifest, checkDeclaredByPackage(m.findDep("recipe").?, "recipe"));
+    try std.testing.expectError(error.ReservedEnvKey, checkDeclaredByPackage(m.findDep("env").?, "env"));
+
+    // The content is part of the identity: with another patch it is another dependency.
+    const bound = try manifest.baseIdentityDigest(gpa, whole);
+    try std.testing.expect(!std.mem.eql(u8, &unbound, &bound));
+    try tmp.dir.writeFile(io, .{ .sub_path = "fix.patch", .data = "two\n" });
+    var other = try manifest.Manifest.parseFromYaml(gpa, yaml);
+    defer other.deinit();
+    try bindToPackage(gpa, &other, origin, tmp.dir.handle);
+    try std.testing.expect(!std.mem.eql(u8, &bound, &try manifest.baseIdentityDigest(gpa, other.findDep("whole").?)));
+
+    var linked = try manifest.Manifest.parseFromYaml(gpa, "package:\n  name: pkg\nlibs:\n  dep:\n    source: github\n    repo: acme/dep\n    patches: [link.patch]\n");
+    defer linked.deinit();
+    try std.testing.expectError(error.PathEscape, bindToPackage(gpa, &linked, origin, tmp.dir.handle));
+    const dep = linked.findDep("dep").?;
+    var left: usize = 2;
+    try std.testing.expectError(error.PathEscape, bindFile(gpa, dep, "fix.patch", 100, &left, tmp.dir.handle));
+
+    const runs = try qsgate.run(struct {
+        fn body(a: Allocator, text: []const u8, fd: fsopen.Fd) !void {
+            var one = try manifest.Manifest.parseFromYaml(a, text);
+            defer one.deinit();
+            const d = one.findDep("whole").?;
+            try inlineAdapterFile(a, d, fd);
+            var room: usize = 100;
+            try bindFile(a, d, "fix.patch", 100, &room, fd);
+            var src = (try readOwn(a, d, "shim.c", 100, fd)).?;
+            defer src.deinit(a);
+            try bindToPackage(a, &one, .{ .source = .github }, fd);
+            try checkDeclaredByPackage(d, "whole");
+        }
+    }.body, .{ yaml, tmp.dir.handle });
     try std.testing.expect(runs >= 2);
 }
 

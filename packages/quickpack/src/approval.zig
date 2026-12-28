@@ -155,7 +155,39 @@ pub const PromptInfo = struct {
     section_key: []const u8,
     source_digest: []const u8,
     command: []const u8,
+    /// The variables that the adapter sets for the build. The permit covers them.
+    env: ?*const std.StringArrayHashMapUnmanaged([]u8) = null,
 };
+
+fn writeEnv(w: *std.Io.Writer, env_opt: ?*const std.StringArrayHashMapUnmanaged([]u8)) !void {
+    const env = env_opt orelse return;
+    var it = env.iterator();
+    while (it.next()) |kv| {
+        try w.writeAll("\n  env:     ");
+        try writeSafeTerminal(w, kv.key_ptr.*);
+        try w.writeByte('=');
+        try writeSafeTerminal(w, kv.value_ptr.*);
+    }
+}
+
+/// What `qpk approve` prints for a build that it approves: the command, the permit, and each
+/// variable that the permit covers.
+pub fn describeAlloc(a: Allocator, info: PromptInfo, token: *const [64]u8) Allocator.Error![]u8 {
+    var aw: std.Io.Writer.Allocating = .init(a);
+    defer aw.deinit();
+    writeDescription(&aw.writer, info, token) catch return error.OutOfMemory;
+    return aw.toOwnedSlice();
+}
+
+fn writeDescription(w: *std.Io.Writer, info: PromptInfo, token: *const [64]u8) !void {
+    try w.writeAll("qpk: ");
+    try writeSafeTerminal(w, info.name);
+    try w.writeAll(" build ");
+    try writeSafeTerminal(w, info.command);
+    try w.print(" ({s})", .{token});
+    try writeEnv(w, info.env);
+    try w.writeByte('\n');
+}
 
 /// Verifies a valid permit exists for `token`, or (when `prompt_info` is non-null on an
 /// interactive TTY) prompts once and persists the permit on approval. Fails closed with
@@ -178,7 +210,7 @@ pub fn ensureApproved(
         return error.InvalidPermit;
     }
     if (prompt_info) |info| {
-        if (try promptBuildOnTty(io, info.name, info.section_key, info.source_digest, info.command, &token)) {
+        if (try promptBuildOnTty(io, info, &token)) {
             try check(a, io, home_env, token, true);
             return;
         }
@@ -216,25 +248,23 @@ pub fn promptBuildApproval(
     reader: ?*std.Io.Reader,
     writer: ?*std.Io.Writer,
     is_tty: bool,
-    name: []const u8,
-    section_key: []const u8,
-    source_digest: []const u8,
-    command: []const u8,
+    info: PromptInfo,
     token: *const [64]u8,
 ) !bool {
     if (!is_tty) return false;
     const r = reader orelse return false;
     const w = writer orelse return false;
-    const src_short = source_digest[0..@min(source_digest.len, 16)];
+    const src_short = info.source_digest[0..@min(info.source_digest.len, 16)];
     const tok_short = token[0..16];
     try w.writeAll("qpk: first-time build for '");
-    try writeSafeTerminal(w, name);
+    try writeSafeTerminal(w, info.name);
     try w.writeAll("' (target ");
-    try writeSafeTerminal(w, section_key);
+    try writeSafeTerminal(w, info.section_key);
     try w.writeAll(")\n  source:  ");
     try writeSafeTerminal(w, src_short);
     try w.writeAll("\n  command: ");
-    try writeSafeTerminal(w, command);
+    try writeSafeTerminal(w, info.command);
+    try writeEnv(w, info.env);
     try w.writeAll("\n  permit:  ");
     try writeSafeTerminal(w, tok_short);
     try w.writeAll("\nApprove and run this build? [y/N] ");
@@ -247,10 +277,7 @@ pub fn promptBuildApproval(
 /// Interactive TTY wrapper requiring both stdin and stderr to be TTYs (via `quickterm`).
 pub fn promptBuildOnTty(
     io: std.Io,
-    name: []const u8,
-    section_key: []const u8,
-    source_digest: []const u8,
-    command: []const u8,
+    info: PromptInfo,
     token: *const [64]u8,
 ) !bool {
     if (!quickterm.stdinIsTty() or !quickterm.isTty(std.Io.File.stderr().handle)) return false;
@@ -258,7 +285,7 @@ pub fn promptBuildOnTty(
     var out_buf: [1024]u8 = undefined;
     var stdin_r = std.Io.File.stdin().reader(io, &in_buf);
     var stderr_w = std.Io.File.stderr().writerStreaming(io, &out_buf);
-    return promptBuildApproval(&stdin_r.interface, &stderr_w.interface, true, name, section_key, source_digest, command, token);
+    return promptBuildApproval(&stdin_r.interface, &stderr_w.interface, true, info, token);
 }
 
 test "approval: parseYesNoAnswer and promptBuildApproval fail closed on non-TTY or decline" {
@@ -275,12 +302,14 @@ test "approval: parseYesNoAnswer and promptBuildApproval fail closed on non-TTY 
 
     const tok: [64]u8 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".*;
 
+    const info: PromptInfo = .{ .name = "quickmetal", .section_key = "metal/macos/arm64", .source_digest = "abc1234567890def", .command = "zig build quickmetal" };
+
     // Non-TTY must always fail closed even if stdin would say "y\n".
     {
         var r = std.Io.Reader.fixed("y\n");
         var out_buf: [512]u8 = undefined;
         var w = std.Io.Writer.fixed(&out_buf);
-        try std.testing.expect(!try promptBuildApproval(&r, &w, false, "quickmetal", "metal/macos/arm64", "abc1234567890def", "zig build quickmetal", &tok));
+        try std.testing.expect(!try promptBuildApproval(&r, &w, false, info, &tok));
         try std.testing.expectEqual(@as(usize, 0), w.end);
     }
     // TTY "y\n" approves and prints command/source/permit.
@@ -288,7 +317,7 @@ test "approval: parseYesNoAnswer and promptBuildApproval fail closed on non-TTY 
         var r = std.Io.Reader.fixed("y\n");
         var out_buf: [512]u8 = undefined;
         var w = std.Io.Writer.fixed(&out_buf);
-        try std.testing.expect(try promptBuildApproval(&r, &w, true, "quickmetal", "metal/macos/arm64", "abc1234567890def", "zig build quickmetal", &tok));
+        try std.testing.expect(try promptBuildApproval(&r, &w, true, info, &tok));
         const printed = w.buffered();
         try std.testing.expect(std.mem.indexOf(u8, printed, "quickmetal") != null);
         try std.testing.expect(std.mem.indexOf(u8, printed, "zig build quickmetal") != null);
@@ -299,7 +328,7 @@ test "approval: parseYesNoAnswer and promptBuildApproval fail closed on non-TTY 
         var r = std.Io.Reader.fixed(inp);
         var out_buf: [512]u8 = undefined;
         var w = std.Io.Writer.fixed(&out_buf);
-        try std.testing.expect(!try promptBuildApproval(&r, &w, true, "quickmetal", "metal/macos/arm64", "abc1234567890def", "zig build quickmetal", &tok));
+        try std.testing.expect(!try promptBuildApproval(&r, &w, true, info, &tok));
     }
     // Control bytes (\r, \b, ESC, C1, Unicode bidi) must be escaped so a manifest cannot spoof the prompt.
     {
@@ -307,13 +336,36 @@ test "approval: parseYesNoAnswer and promptBuildApproval fail closed on non-TTY 
         var r = std.Io.Reader.fixed("n\n");
         var out_buf: [1024]u8 = undefined;
         var w = std.Io.Writer.fixed(&out_buf);
-        try std.testing.expect(!try promptBuildApproval(&r, &w, true, "evil", "cpu/macos/arm64", "abc1234567890def", spoof_cmd, &tok));
+        try std.testing.expect(!try promptBuildApproval(&r, &w, true, .{ .name = "evil", .section_key = "cpu/macos/arm64", .source_digest = "abc1234567890def", .command = spoof_cmd }, &tok));
         const printed = w.buffered();
         try std.testing.expect(std.mem.indexOfScalar(u8, printed, '\r') == null);
         try std.testing.expect(std.mem.indexOfScalar(u8, printed, 0x08) == null);
         try std.testing.expect(std.mem.indexOfScalar(u8, printed, 0x1b) == null);
         try std.testing.expect(std.mem.indexOf(u8, printed, "printf OWNED > pwned; true #\\r  command: true\\b\\x1b[2K\\xc2\\x9b\\xe2\\x80\\xae") != null);
     }
+}
+
+test "error-path: describeAlloc" {
+    const qsgate = @import("qsgate");
+    const tok: [64]u8 = @splat('a');
+    const runs = try qsgate.run(struct {
+        fn body(a: Allocator, token: *const [64]u8) !void {
+            var env: std.StringArrayHashMapUnmanaged([]u8) = .empty;
+            defer env.deinit(a);
+            try env.put(a, "MODE", @constCast("fast\r"));
+            const info: PromptInfo = .{ .name = "dep", .section_key = "cpu/linux/x86_64", .source_digest = "abc", .command = "make\x1b", .env = &env };
+            const text = try describeAlloc(a, info, token);
+            defer a.free(text);
+            const want = "qpk: dep build make\\x1b (" ++ @as([64]u8, @splat('a')) ++ ")\n  env:     MODE=fast\\r\n";
+            try std.testing.expectEqualStrings(want, text);
+            var r = std.Io.Reader.fixed("y\n");
+            var out_buf: [512]u8 = undefined;
+            var w = std.Io.Writer.fixed(&out_buf);
+            try std.testing.expect(try promptBuildApproval(&r, &w, true, info, token));
+            try std.testing.expect(std.mem.indexOf(u8, w.buffered(), "\n  env:     MODE=fast\\r\n") != null);
+        }
+    }.body, .{&tok});
+    try std.testing.expect(runs >= 2);
 }
 
 test "approval: qpk-build-v4 digest is stable across projects and revokes on any input change" {

@@ -403,7 +403,7 @@ def patched_commit(p: Project) -> None:
     depend_on_commit(p, p.package("dep"))
     p.deps["libs"]["dep"] += "    patches: [fix.patch]\n"
     p.write()
-    (p.dir / "fix.patch").write_text("--- a/data\n+++ b/data\n@@ -1,1 +1,1 @@\n-v1\n+first\n")
+    (p.dir / "fix.patch").write_text(patch_text("first"))
 
 
 # Written by the qpk of commit 26d79f92f for `patched_commit`.
@@ -464,6 +464,81 @@ def refused_path_in_a_lock(p: Project) -> None:
     p.ok("install", "--frozen")
 
 
+def patch_text(value: str) -> str:
+    return f"--- a/data\n+++ b/data\n@@ -1,1 +1,1 @@\n-v1\n+{value}\n"
+
+
+def package_with_files(p: Project, extra: str = "") -> Path:
+    """The local package `dep` patches `other` with a file that the project has too, with other content."""
+    p.package("other")
+    dep = p.depend("dep")
+    manifest = dep / "quickpack.yaml"
+    manifest.write_text(
+        manifest.read_text() + "libs:\n  other:\n    source: path\n    path: ../pkg-other\n    patches: [fix.patch]\n" + extra
+    )
+    (dep / "fix.patch").write_text(patch_text("of the package"))
+    (p.dir / "fix.patch").write_text(patch_text("of the project"))
+    return dep
+
+
+def files_of_a_package(p: Project) -> None:
+    dep = package_with_files(p, "    adapter: other.yaml\n")
+    (dep / "other.yaml").write_text("kind: raw_asset\nshim: shim.c\n")
+    (dep / "shim.c").write_text("int of_the_package;\n")
+    (p.dir / "shim.c").write_text("int of_the_project;\n")
+    p.ok("install")
+    assert p.file("other", "data").read_text() == "of the package\n", "the patch is not the one of the package"
+    shim = p.file("other", ".quickpack-shim/shim.c")
+    assert shim.read_text() == "int of_the_package;\n", "the shim is not the one of the package"
+    lock = (p.dir / "quickpack.lock").read_bytes()
+    (p.dir / "fix.patch").unlink()
+    (p.dir / "shim.c").unlink()
+    p.ok("verify")
+    p.ok("install", "--frozen")
+    p.ok("clean")
+    p.ok("install", "--frozen")
+    p.ok("verify")
+    assert (p.dir / "quickpack.lock").read_bytes() == lock, "a frozen install changed the lock"
+
+
+def missing_file_of_a_package(p: Project) -> None:
+    dep = package_with_files(p)
+    (dep / "fix.patch").unlink()
+    r = p.run("install")
+    assert r.returncode != 0 and "does not have the file 'fix.patch'" in r.stderr, f"install says: {r.stderr.strip()[-300:]}"
+
+
+def project_and_package_patch_one_dependency(p: Project) -> None:
+    dep = package_with_files(p)
+    other = dep.parent / "pkg-other"
+    p.deps["libs"]["other"] = f"    source: path\n    path: {other}\n    patches: [fix.patch]\n"
+    p.write()
+    p.ok("install")
+    found = sorted(f.read_text() for f in (p.dir / ".quickpack/libs").glob("other*/data"))
+    assert found == ["of the package\n", "of the project\n"], f"installed copies: {found}"
+    p.ok("verify")
+    p.ok("clean")
+    p.ok("install", "--frozen")
+    p.ok("verify")
+    (p.dir / "fix.patch").write_text(patch_text("changed"))
+    r = p.run("verify")
+    assert r.returncode != 0 and "does not match quickpack.lock" in r.stderr, f"a changed patch: {r.stderr.strip()[-300:]}"
+
+
+def settings_of_a_package(p: Project) -> None:
+    """The user sees what a package sets for the build of its dependency, and some settings are refused."""
+    adapter = "    build: echo one > marker\n    adapter:\n      kind: raw_asset\n      env:\n        MODE: fast\n"
+    dep = package_with_files(p, adapter)
+    r = p.run("approve", "other")
+    assert r.returncode == 0 and "env:     MODE=fast" in r.stderr, f"approve says: {(r.stdout + r.stderr).strip()[-300:]}"
+    p.ok("install")
+    assert p.file("other", "marker").exists(), "other was not built"
+    manifest = dep / "quickpack.yaml"
+    manifest.write_text(manifest.read_text().replace("MODE: fast", "TMPDIR: fast"))
+    r = p.run("install")
+    assert r.returncode != 0 and "may not set 'TMPDIR'" in r.stderr, f"install says: {r.stderr.strip()[-300:]}"
+
+
 def publish_needs_the_locked_files(p: Project) -> None:
     depend_on_commit(p, p.package("dep"))
     p.deps["libs"]["dep"] += "    patches: [fix.patch]\n"
@@ -519,6 +594,10 @@ CASES = (
     shared_local_folder_of_a_fetched_package,
     lock_of_an_older_qpk_stays,
     refused_path_in_a_lock,
+    files_of_a_package,
+    missing_file_of_a_package,
+    project_and_package_patch_one_dependency,
+    settings_of_a_package,
     publish_needs_the_locked_files,
 )
 

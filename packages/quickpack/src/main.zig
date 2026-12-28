@@ -2026,7 +2026,7 @@ fn cmdVerify(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
         // Verify every locked patch file bit-for-bit through the single patchsrc owner.
         // Missing, unreadable, symlinked, oversize, and tampered patches all produce one
         // unified L1 diagnostic without leaking on-disk hashes or existence.
-        for (e.patches.items) |lp| {
+        for (e.projectPatches()) |lp| {
             const outcome = try patchsrc.verifyLockedPatch(allocator, fsopen.CWD, lp.path, lp.sha256);
             switch (outcome) {
                 .ok => {},
@@ -2757,6 +2757,13 @@ fn validatePublishPackage(
             std.debug.print("qpk publish: dependency '{s}' refused: {s}\n", .{ dep.name, why });
             return error.UnpinnedDependency;
         }
+    }
+    {
+        // An install of this package makes the same checks.
+        var as_installed = try manifest.Manifest.parseFromYaml(allocator, mtext);
+        defer as_installed.deinit();
+        try dep_manifest.bindToPackage(allocator, &as_installed, .{ .source = .github }, pkg_dir_h.fd);
+        for (as_installed.deps.items) |*dep| try dep_manifest.checkDeclaredByPackage(dep, dep.name);
     }
 
     const is_scoped = is_subdir or is_monorepo_root;

@@ -2555,6 +2555,18 @@ def main():
             f"B2 publish --check must refuse non-source_only publish:false sibling: rc={r_bad_pub.returncode}\n{r_bad_pub.stderr}"
         )
 
+        # An archive must hold each file that its manifest names for a dependency that users install.
+        no_file_tar, no_file_meta = make_so_prebuilt("pkg-so-pb", "bin/so-tool", so_manifest + "    patches: [gone.patch]\n")
+        r_no_file = run_cmd(
+            [qpk, "publish", "--check", "--package", "pkg-so-pb", "--asset", f"{no_file_tar}={no_file_meta}"],
+            cwd=repo_dir,
+            env=base_env,
+            check=False,
+        )
+        assert r_no_file.returncode != 0 and "does not have the file 'gone.patch'" in r_no_file.stderr, (
+            f"publish --check must refuse an archive without a named file: rc={r_no_file.returncode}\n{r_no_file.stderr}"
+        )
+
         # Publish pkg-so-rt (runtime dep signed with ssh_sign_priv so demo trust verifies both).
         r_pub_so_rt = run_cmd(
             [qpk, "publish", "--apply", "--yes", "--package", "pkg-so-rt", "--sign-key", ssh_sign_priv],

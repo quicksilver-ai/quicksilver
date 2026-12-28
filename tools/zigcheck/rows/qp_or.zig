@@ -333,13 +333,6 @@ pub const rows = [_]Row{
                 .remover = "none: patch capture error mapping",
             },
             .{
-                .site = .{ .path = "packages/quickpack/src/patcher.zig", .decl = "applyPatchRefWithHook" },
-                .name = "NotFound",
-                .count = 1,
-                .reason = "maps patchsrc.Error.NotFound to PatchError.InvalidPatchPath",
-                .remover = "none: patcher error mapping",
-            },
-            .{
                 .site = .{ .path = "packages/quickpack/src/patcher.zig", .decl = "mapFsTargetErr" },
                 .name = "NotDir",
                 .count = 1,

@@ -1196,7 +1196,6 @@ pub fn detectAndSynthesize(
             }
         }
         if (ov.shim) |sh| {
-            if (!manifest.isSafeRelPath(sh)) return error.InvalidAdapter;
             const d = try allocator.dupe(u8, sh);
             if (shim_owned) |old| allocator.free(old);
             shim_owned = d;
@@ -1459,6 +1458,7 @@ fn dropBuildNeighbours(
             var copy = try need.clone(a);
             errdefer copy.deinit(a);
             copy.source_only = true;
+            try setFilesFolder(a, &copy, closure_dir, subdir);
             try m.deps.append(a, copy);
         }
     }
@@ -1482,7 +1482,8 @@ fn dropBuildNeighbours(
             continue;
         }
         const same = std.mem.eql(u8, &try manifest.baseIdentityDigest(a, first), &try manifest.baseIdentityDigest(a, dep)) and
-            optionalEql(first.version, dep.version) and optionalEql(first.rev, dep.rev);
+            optionalEql(first.version, dep.version) and optionalEql(first.rev, dep.rev) and
+            optionalEql(first.files_from, dep.files_from);
         if (!same) {
             std.debug.print("qpk: packages in the closure of '{s}' ask for different sources of '{s}'\n", .{ m.name, dep.name });
             return error.InvalidAdapter;
@@ -1490,6 +1491,18 @@ fn dropBuildNeighbours(
         var twice = m.deps.orderedRemove(k);
         twice.deinit(a);
     }
+}
+
+/// Records that a package in `folder` of the closure names the files of `dep`: the synthesized
+/// manifest is at the root of the closure, the files are not. An adapter file becomes its content.
+fn setFilesFolder(a: Allocator, dep: *manifest.DepSpec, closure_dir: []const u8, folder: []const u8) !void {
+    if (!dep.namesLocalFiles()) return;
+    const own_folder = try a.dupe(u8, folder);
+    if (dep.files_from) |old| a.free(old);
+    dep.files_from = own_folder;
+    var closure = try @import("store.zig").Dir.openPath(a, closure_dir);
+    defer closure.close();
+    try @import("dep_manifest.zig").inlineAdapterFile(a, dep, closure.fd);
 }
 
 fn optionalEql(x: ?[]const u8, y: ?[]const u8) bool {
@@ -1536,6 +1549,7 @@ pub fn synthesizeFromMonorepoClosure(
             return error.InvalidAdapter;
         }
     }
+    for (sub_m.deps.items) |*dep| try setFilesFolder(allocator, dep, clean_dir, norm_sub);
     if (origin) |o| try dropBuildNeighbours(allocator, io, clean_dir, norm_sub, &sub_m, o);
 
     if (sub_m.package_header) |ph| {
@@ -1936,6 +1950,71 @@ test "error-path: buildNeighbour, dropBuildNeighbours" {
             try std.testing.expectEqualStrings("acme/far", closure.manifest.?.findDepConst("far").?.repo.?);
         }
     }
+}
+
+test "error-path: setFilesFolder" {
+    // One machine reads the generated manifest of a closure, another the package's own manifest from
+    // a ready-built archive. Both must find the same files and give the dependency one identity.
+    const qsgate = @import("qsgate");
+    const dep_manifest = @import("dep_manifest.zig");
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const inside = "    source: github\n    repo: acme/mono\n";
+    const uses = "    source: github\n    repo: acme/ext\n    rev: 0123456789abcdef0123456789abcdef01234567\n    patches: [fix.patch]\n    adapter: ext.yaml\n";
+    const demo = "package:\n  name: demo\n  version: 1.0.0\nlibs:\n  mine:\n" ++ uses ++
+        "  near:\n" ++ inside ++ "    subdir: packages/near\n    source_only: true\n";
+    const near = "package:\n  name: near\n  version: 1.0.0\nlibs:\n  theirs:\n" ++ uses;
+    for ([_][2][]const u8{ .{ "demo", demo }, .{ "near", near } }) |pkg| {
+        const folder = try std.fmt.allocPrint(gpa, "packages/{s}", .{pkg[0]});
+        defer gpa.free(folder);
+        try tmp.dir.createDirPath(io, folder);
+        var dir = try tmp.dir.openDir(io, folder, .{});
+        defer dir.close(io);
+        try dir.writeFile(io, .{ .sub_path = "quickpack.yaml", .data = pkg[1] });
+        try dir.writeFile(io, .{ .sub_path = "fix.patch", .data = pkg[0] });
+        try dir.writeFile(io, .{ .sub_path = "shim.c", .data = "int shim;\n" });
+        try dir.writeFile(io, .{ .sub_path = "ext.yaml", .data = "kind: make\nshim: shim.c\n" });
+    }
+    const root = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer gpa.free(root);
+    var origin_m = try manifest.Manifest.parseFromYaml(gpa, "package:\n  name: app\nlibs:\n  demo:\n" ++ inside ++ "    subdir: packages/demo\n");
+    defer origin_m.deinit();
+    var synth = try synthesizeFromMonorepoClosure(gpa, io, root, "packages/demo", "demo", &origin_m.deps.items[0]);
+    defer synth.deinit(gpa);
+
+    var generated = try manifest.Manifest.parseFromYaml(gpa, synth.synthesized_yaml.?);
+    defer generated.deinit();
+    try dep_manifest.bindToPackage(gpa, &generated, .{ .source = .github, .adapter_kind = "monorepo_closure" }, tmp.dir.handle);
+    const mine = generated.findDep("mine").?;
+    const theirs = generated.findDep("theirs").?;
+    for ([_]*const manifest.DepSpec{ mine, theirs }) |dep| try dep_manifest.checkDeclaredByPackage(dep, dep.name);
+    try std.testing.expectEqualStrings("demo", mine.findLocalFile("fix.patch").?.bytes);
+    try std.testing.expectEqualStrings("near", theirs.findLocalFile("fix.patch").?.bytes);
+
+    var own = try manifest.Manifest.parseFromYaml(gpa, demo);
+    defer own.deinit();
+    var own_dir = try tmp.dir.openDir(io, "packages/demo", .{});
+    defer own_dir.close(io);
+    try dep_manifest.bindToPackage(gpa, &own, .{ .source = .github }, own_dir.handle);
+    try std.testing.expectEqual(
+        try manifest.baseIdentityDigest(gpa, own.findDep("mine").?),
+        try manifest.baseIdentityDigest(gpa, mine),
+    );
+
+    const runs = try qsgate.run(struct {
+        fn body(a: Allocator, dir: []const u8, text: []const u8) !void {
+            var m = try manifest.Manifest.parseFromYaml(a, text);
+            defer m.deinit();
+            const dep = m.findDep("mine").?;
+            try setFilesFolder(a, dep, dir, "packages/demo");
+            var copy = try dep.clone(a);
+            defer copy.deinit(a);
+            try std.testing.expectEqualStrings("packages/demo", copy.files_from.?);
+        }
+    }.body, .{ root, demo });
+    try std.testing.expect(runs >= 2);
 }
 
 test "error-path: synthesizeFromMonorepoClosure" {
