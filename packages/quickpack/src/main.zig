@@ -1166,12 +1166,16 @@ fn runInstallWithGen(
     }
 
     // A partial run cannot take other files for a package that it keeps, but these steps can.
-    const take_signed_files = if (resolved_weight != null)
-        try allocator.dupe(u8, "set `rev:` to the commit of the installed package in the entry of the weight")
-    else if (mode == .update)
-        try std.fmt.allocPrint(allocator, "run `qpk update{s}` without a name", .{gflag})
-    else
-        try std.fmt.allocPrint(allocator, "add the package with `qpk add{s} --no-install`, then run `qpk lock{s}` and `qpk install{s}`", .{ gflag, gflag, gflag });
+    const take_signed_files = if (opts.weight_name) |wname|
+        try std.fmt.allocPrint(allocator, "To keep the installed files, declare '{s}' in {s} with `rev:` set to that commit, then run the same command again", .{ wname, manifest.MANIFEST_FILE })
+    else switch (mode) {
+        .update => try std.fmt.allocPrint(allocator, "To take the signed files, run `qpk update{s}` without a name", .{gflag}),
+        .resolve_add => if (request != null)
+            try std.fmt.allocPrint(allocator, "To take the signed files, run `qpk add{s} --no-install {s}`, then `qpk lock{s}` and `qpk install{s}`", .{ gflag, opts.positionals[0], gflag, gflag })
+        else
+            try std.fmt.allocPrint(allocator, "To take the signed files, run the same `qpk add` again with `--no-install`, then `qpk lock{s}` and `qpk install{s}`", .{ gflag, gflag }),
+        .lock, .install => try std.fmt.allocPrint(allocator, "To take the signed files, run `qpk lock{s}` without a name, then `qpk install{s}`", .{ gflag, gflag }),
+    };
     defer allocator.free(take_signed_files);
 
     const installed = try fetcher.installTransactionalWithGen(

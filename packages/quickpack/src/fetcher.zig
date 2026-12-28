@@ -1289,8 +1289,8 @@ pub const InstallOptions = struct {
     offline_miss_digest: ?*[64]u8 = null,
     /// Internal: what the fetch learned about the files, for `mayServe`.
     facts: ?*SlotFacts = null,
-    /// What the user can do if a kept package must change to the files of its signed release.
-    take_signed_files: []const u8 = "run `qpk update`",
+    /// What the user can do if a dependency needs the signed release of a kept package with other files.
+    take_signed_files: []const u8 = "To take the signed files, run `qpk update` without a name",
 };
 
 fn parentDirOf(path: []const u8) []const u8 {
@@ -7230,7 +7230,7 @@ const GraphResolver = struct {
                         if (!optStrEql(signed.prepared_sha256, kept_entry.prepared_sha256)) {
                             std.debug.print(
                                 "qpk: '{s}' in '{s}' needs the signed release, which holds other files than the installed package at commit {s}\n" ++
-                                    "  To take the signed files for every package that uses it, {s}.\n",
+                                    "  {s}.\n",
                                 .{ dep.name, manifest.displayFrom(requester_from), bound.commit orelse "unknown", self.options.take_signed_files },
                             );
                             return FetchError.HashMismatch;

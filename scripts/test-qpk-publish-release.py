@@ -2585,15 +2585,15 @@ def main():
             before = t15l_lock_text(project)
             other = os.path.join(work, "t15l-kept-other-new")
             t15l_write(other, "local-new", t15l_edge("pkg-three", 'version: "^0.1.0"'))
-            r = t15l_run(project, known, "add", "--name", "local-new", other, refused=("'pkg-three' in 'local-new' needs the signed release", three_head))
+            add = ("add", "--name", "local-new", other)
+            r = t15l_run(project, known, *add, refused=("'pkg-three' in 'local-new' needs the signed release", three_head))
             assert t15l_lock_text(project) == before and "archive_sha256:" not in before
             t15l_run(project, known, "install", "--frozen")
-            # The printed steps, word for word.
-            steps = [step.split() for step in re.findall(r"`(qpk [^`]+)`", r.stderr)]
-            assert steps == [["qpk", "add", "--no-install"], ["qpk", "lock"], ["qpk", "install"]], r.stderr
-            t15l_run(project, known, *steps[0][1:], "--name", "local-new", other)
-            for step in steps[1:]:
-                t15l_run(project, known, *step[1:])
+            # The printed steps, and nothing else.
+            assert "run the same `qpk add` again with `--no-install`, then `qpk lock` and `qpk install`." in r.stderr, r.stderr
+            t15l_run(project, known, *add, "--no-install")
+            t15l_run(project, known, "lock")
+            t15l_run(project, known, "install")
             assert "tag: pkg-three-v0.1.0" in t15l_lock_text(project) and "archive_sha256:" in t15l_lock_text(project)
             t15l_run(project, known, "verify")
 
@@ -2605,13 +2605,65 @@ def main():
             t15l_run(project, known, "lock")
             t15l_run(project, known, "install")
             t15l_write(os.path.join(work, "t15l-kept-update-1"), "local-1", t15l_edge("pkg-three", 'version: "^0.1.0"'))
-            r = t15l_run(project, known, "update", "local-1", refused=("'pkg-three' in 'local-1' needs the signed release", "`qpk update` without a name"))
-            assert re.findall(r"`(qpk [^`]+)`", r.stderr) == ["qpk update"], r.stderr
-            t15l_run(project, known, "update")
-            assert "tag: pkg-three-v0.1.0" in t15l_lock_text(project)
+            before = t15l_lock_text(project)
+            needs = "'pkg-three' in 'local-1' needs the signed release"
+            t15l_run(project, known, "update", "local-1", refused=(needs, "run `qpk update` without a name."))
+            t15l_run(project, known, "lock", "local-1", refused=(needs, "run `qpk lock` without a name, then `qpk install`."))
+            for step in ("update", "lock"):
+                with open(os.path.join(project, "quickpack.lock"), "w") as f:
+                    f.write(before)
+                t15l_run(project, known, step)
+                assert "tag: pkg-three-v0.1.0" in t15l_lock_text(project), step
+                t15l_run(project, known, "install")
             t15l_run(project, known, "install", "--frozen")
 
         t15l_case("kept package in an update", kept_package_update)
+
+        def kept_package_approve():
+            project = t15l_project("kept-approve", t15l_edge("pkg-three", f"rev: {three_head}"))
+            t15l_run(project, known, "install")
+            other = os.path.join(work, "t15l-kept-approve-new")
+            t15l_write(other, "local-new", t15l_edge("pkg-three", 'version: "^0.1.0"'))
+            r = t15l_run(project, known, "approve", f"path:{other}", refused=("needs the signed release",))
+            steps = re.findall(r"`(qpk [^`]+)`", r.stderr)
+            assert steps == [f"qpk add --no-install path:{other}", "qpk lock", "qpk install"], r.stderr
+            for step in steps:
+                t15l_run(project, known, *step.split()[1:])
+            assert "tag: pkg-three-v0.1.0" in t15l_lock_text(project)
+
+        t15l_case("kept package in an approval", kept_package_approve)
+
+        # A weight that a model already brought in, at a commit from git.
+        def kept_weight():
+            model = os.path.join(work, "t15l-kept-weight-model")
+            t15l_write(model, "model", t15l_edge("pkg-three", f"rev: {three_head}"))
+            with open(os.path.join(model, "quickpack.yaml")) as f:
+                text = f.read()
+            with open(os.path.join(model, "quickpack.yaml"), "w") as f:
+                f.write(text.replace("libs:\n", "weights:\n"))
+            project = os.path.join(work, "consumer-t15l-kept-weight")
+            os.makedirs(project)
+            path = os.path.join(project, "quickpack.yaml")
+            with open(path, "w") as f:
+                f.write(
+                    "package:\n  name: consumer\n  version: 0.1.0\n  license: Apache-2.0\n"
+                    f"models:\n  model:\n    source: path\n    path: {model}\nweights:\n"
+                    + t15l_edge("pkg-three", 'version: "^0.1.0"') + "    optional: true\n"
+                )
+            t15l_run(project, known, "lock")
+            t15l_run(project, known, "install")
+            weight = ("install", "--weight", "pkg-three")
+            t15l_run(project, known, *weight, refused=(
+                f"needs the signed release, which holds other files than the installed package at commit {three_head}",
+                "declare 'pkg-three' in quickpack.yaml with `rev:` set to that commit, then run the same command again.",
+            ))
+            with open(path) as f:
+                text = f.read()
+            with open(path, "w") as f:
+                f.write(text.replace('version: "^0.1.0"', f"rev: {three_head}"))
+            t15l_run(project, known, *weight)
+
+        t15l_case("kept weight", kept_weight)
 
         # A yes at the trust prompt counts for other packages from the next command. The first package has
         # a lock record, so nothing asks about its publisher before the prompt.
