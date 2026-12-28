@@ -180,8 +180,6 @@ pub const RoundSession = struct {
     lookup_ema: f32 = @floatFromInt(lookup_mod.MAX_DRAFT),
     /// Online EMA of accepted drafts per `.draft` round (prior = `0`, matches `mlx-serve`).
     mtp_ema: f32 = 0.0,
-    /// True once at least one `.draft` round has been observed into `mtp_ema`.
-    mtp_ema_seen: bool = false,
     /// True when the latest `.copy` round accepted every drafted token (`streak` escalates to cap).
     lookup_streak: bool = false,
     anchor: i32,
@@ -418,17 +416,13 @@ pub const RoundSession = struct {
                         }
                     },
                     .mtp_lookup => {
-                        const raw_copy_cap = self.depth_bounds.lookupCap(@min(self.copy_max_drafts, rounds_mod.MAX_DRAFTS, budget));
-                        var copy_cap: u32 = 0;
-                        for (1..raw_copy_cap + 1) |k| {
-                            if (std.math.isFinite(ctl.ladder.copies[k]) and ctl.ladder.copies[k] > 0) {
-                                copy_cap = @intCast(k);
-                            } else {
-                                break;
-                            }
-                        }
-                        const found: ?lookup_mod.SuffixMatch = if (copy_cap > 0)
-                            self.lookup.copyAfter(@bitCast(self.anchor), copy_cap, self.copy_min_suffix)
+                        // Exact `mlx-serve` `mtp/chain.zig:341-354` inputs: `lookup_cap` is clamped only
+                        // to what verify can run (`copy_max_drafts`), `budget` is passed as `remaining`,
+                        // untimed `ladder.copies[k]` stay `null` so `lookup.gate` uses its `verifyCost`
+                        // fit scaled by the measured unit, and `mtp_ema` starts at 0 with no fallback.
+                        const lookup_cap = self.depth_bounds.lookupCap(@min(self.copy_max_drafts, lookup_mod.MAX_DRAFT_STRONG));
+                        const found: ?lookup_mod.SuffixMatch = if (lookup_cap > 0)
+                            self.lookup.copyAfter(@bitCast(self.anchor), lookup_cap, self.copy_min_suffix)
                         else
                             null;
 
@@ -441,27 +435,20 @@ pub const RoundSession = struct {
                         else
                             null;
                         var costs: lookup_mod.LookupCosts = .{ .mtp_ms = mtp_ms };
-                        const timed_hi = @min(copy_cap, lookup_mod.MAX_DRAFT_STRONG);
-                        for (1..timed_hi + 1) |k| {
+                        for (1..lookup_cap + 1) |k| {
                             const ms = ctl.ladder.copies[k];
                             if (std.math.isFinite(ms) and ms > 0) costs.lookup_ms[k] = ms;
                         }
-                        const effective_mtp_ema: f32 = if (mtp_width == 0)
-                            0.0
-                        else if (self.mtp_ema_seen)
-                            self.mtp_ema
-                        else
-                            @max(drafted_choice.tokens - 1.0, 0.0);
                         const gated_k = lookup_mod.gate(
                             found,
-                            copy_cap,
+                            budget,
                             self.lookup_ema,
-                            effective_mtp_ema,
+                            if (mtp_width > 0) self.mtp_ema else 0.0,
                             mtp_width,
                             self.lookup_streak,
                             costs,
                         );
-                        if (gated_k > 0 and gated_k >= self.depth_bounds.floorFor(copy_cap)) {
+                        if (gated_k > 0 and gated_k >= self.depth_bounds.floorFor(lookup_cap)) {
                             const f = found.?;
                             const take: usize = @min(@as(usize, gated_k), f.draft.len);
                             if (take > 0) {
@@ -605,7 +592,6 @@ pub const RoundSession = struct {
             },
             .draft => {
                 self.mtp_ema = lookup_mod.emaStep(self.mtp_ema, acc);
-                self.mtp_ema_seen = true;
                 self.lookup_ema = lookup_mod.driftStep(self.lookup_ema);
                 switch (self.policy) {
                     .controlled => |*ctl| ctl.acc.observe(@max(verified_drafts, 1), acc),

@@ -3222,7 +3222,7 @@ test "quickdraft.session: MIN_SUFFIX=8, decoupled copy_max_drafts > native_block
         var lad = try qd.RoundLadder.parseFixed(
             "10.0;10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25;12,13,14,15,16",
         );
-        // Untimed slots above 7 stay +inf; RoundSession must never pick an untimed +inf slot.
+        // Leave slots 8..14 untimed (+inf) to verify suffix=8 caps at MAX_DRAFT=7 and uses timed copies[7].
         for (8..qd.rounds.MAX_ROWS) |k| lad.copies[k] = std.math.inf(f32);
 
         // Prompt has 8-token match [100..107] followed by [200..215], ending with [100..106]; anchor=107 completes suffix=8.
@@ -3295,7 +3295,6 @@ test "quickdraft.session: MIN_SUFFIX=8, decoupled copy_max_drafts > native_block
 
         // Simulate strong MTP EMA (3.8 accepted / 16ms = 0.30 tok/ms) vs weak lookup EMA (1.0 accepted / 13ms = 0.15 tok/ms).
         sess.mtp_ema = 3.8;
-        sess.mtp_ema_seen = true;
         sess.lookup_ema = 1.0;
         sess.lookup_streak = false;
         const p = try sess.planRound();
@@ -3416,6 +3415,94 @@ test "quickdraft.session: MIN_SUFFIX=8, decoupled copy_max_drafts > native_block
         try std.testing.expect(p2 == .copy);
         try std.testing.expectEqual(@as(u32, 26), p2.copy.suffix);
         try std.testing.expectEqual(qd.lookup.MAX_DRAFT_STRONG, p2.copy.drafts);
+    }
+
+    // 5. Upstream `mlx-serve` `mtp/chain.zig:341-354` replay parity:
+    //    `RoundSession(.mtp_lookup)` produces the exact same `k` at every round as calling
+    //    `lookup.gate()` directly with upstream's EMAs (`lookup_ema=7.0`, `mtp_ema=0.0`,
+    //    `streak=false`), `remaining = budget`, and untimed `+inf` slots falling back to
+    //    `verifyCost(k+1) * unit`.
+    {
+        var lad = try qd.RoundLadder.parseFixed(
+            "10.0;10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25;12,13,14,15,16",
+        );
+        // Leave copy widths 8..14 untimed (+inf) so gate uses its built-in `verifyCost * unit` fit.
+        for (8..qd.rounds.MAX_ROWS) |k| lad.copies[k] = std.math.inf(f32);
+
+        // Prompt: [100..115] (16 tokens) + [200..239] (40 tokens) + [100..114] (15 tokens)
+        var prompt: [71]u32 = undefined;
+        for (0..16) |i| prompt[i] = @intCast(100 + i);
+        for (0..40) |i| prompt[16 + i] = @intCast(200 + i);
+        for (0..15) |i| prompt[56 + i] = @intCast(100 + i);
+
+        var sess = try qd.RoundSession.init(std.testing.allocator, .{
+            .prompt_len = 71,
+            .max_tokens = 64,
+            .context_window = 1024,
+            .raw_block = 5, // native_block = 4
+            .copy_rule = .mtp_lookup,
+            .copy_max_drafts = qd.lookup.MAX_DRAFT_STRONG, // verify can run up to 14
+            .first_token = 115,
+            .ladder = lad,
+            .prompt_tokens = &prompt,
+            .defer_prompt_index = false,
+        });
+        defer sess.deinit();
+
+        // Independent shadow of upstream `mlx-serve` `mtp/chain.zig` state:
+        var ref_idx = qd.SuffixIndex.init(std.testing.allocator);
+        defer ref_idx.deinit();
+        try ref_idx.extend(&prompt);
+        var ref_lookup_ema: f32 = @floatFromInt(qd.lookup.MAX_DRAFT);
+        var ref_mtp_ema: f32 = 0.0;
+        var ref_streak: bool = false;
+        var ref_costs: qd.LookupCosts = .{ .mtp_ms = lad.drafts[4] };
+        for (1..8) |k| ref_costs.lookup_ms[k] = lad.copies[k]; // 8..14 stay null -> verifyCost fit
+
+        // Round 1 (cold mtp_ema=0, suffix=16, untimed k=9 -> verifyCost fit):
+        const m1 = ref_idx.copyAfter(115, qd.lookup.MAX_DRAFT_STRONG, qd.lookup.MIN_SUFFIX);
+        const want_k1 = qd.lookup.gate(m1, sess.roundBudget(), ref_lookup_ema, ref_mtp_ema, 4, ref_streak, ref_costs);
+        const p1 = try sess.planRound();
+        try std.testing.expectEqual(@as(u32, 9), want_k1);
+        try std.testing.expect(p1 == .copy);
+        try std.testing.expectEqual(want_k1, p1.copy.drafts);
+
+        // Full accept of all 9 drafts -> streak=true, commit [115, 200..208], next anchor=209:
+        const acc1 = [_]i32{ 200, 201, 202, 203, 204, 205, 206, 207, 208 };
+        _ = try sess.commitSpec(&p1, &acc1, 209, 9, &.{});
+        try ref_idx.extend(&.{ 115, 200, 201, 202, 203, 204, 205, 206, 207, 208 });
+        ref_streak = true;
+        ref_lookup_ema = qd.lookup.emaStep(ref_lookup_ema, 9);
+
+        // Round 2 (streak=true, untimed k=14 -> verifyCost fit escalates to MAX_DRAFT_STRONG=14):
+        const m2 = ref_idx.copyAfter(209, qd.lookup.MAX_DRAFT_STRONG, qd.lookup.MIN_SUFFIX);
+        const want_k2 = qd.lookup.gate(m2, sess.roundBudget(), ref_lookup_ema, ref_mtp_ema, 4, ref_streak, ref_costs);
+        const p2 = try sess.planRound();
+        try std.testing.expectEqual(qd.lookup.MAX_DRAFT_STRONG, want_k2);
+        try std.testing.expect(p2 == .copy);
+        try std.testing.expectEqual(want_k2, p2.copy.drafts);
+
+        // Partial accept (1 draft accepted: 210, bonus 900 breaks match) -> streak=false:
+        _ = try sess.commitSpec(&p2, &.{210}, 900, 14, &.{});
+        try ref_idx.extend(&.{ 209, 210 });
+        ref_streak = false;
+        ref_lookup_ema = qd.lookup.emaStep(ref_lookup_ema, 1);
+
+        // Round 3 (anchor=900 has no match -> .draft, accept 4 -> mtp_ema rises & lookup_ema drifts):
+        const m3 = ref_idx.copyAfter(900, qd.lookup.MAX_DRAFT_STRONG, qd.lookup.MIN_SUFFIX);
+        const want_k3 = qd.lookup.gate(m3, sess.roundBudget(), ref_lookup_ema, ref_mtp_ema, 4, ref_streak, ref_costs);
+        const p3 = try sess.planRound();
+        try std.testing.expectEqual(@as(u32, 0), want_k3);
+        try std.testing.expect(p3 == .draft);
+        _ = try sess.commitSpec(&p3, &.{ 100, 101, 102, 103 }, 104, 4, &.{});
+        try ref_idx.extend(&.{ 900, 100, 101, 102, 103 });
+        ref_mtp_ema = qd.lookup.emaStep(ref_mtp_ema, 4);
+        ref_lookup_ema = qd.lookup.driftStep(ref_lookup_ema);
+
+        // Confirm exact float parity of EMAs and streak between RoundSession and upstream shadow:
+        try std.testing.expectEqual(ref_lookup_ema, sess.lookup_ema);
+        try std.testing.expectEqual(ref_mtp_ema, sess.mtp_ema);
+        try std.testing.expectEqual(ref_streak, sess.lookup_streak);
     }
 }
 
