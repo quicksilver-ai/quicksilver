@@ -1127,6 +1127,31 @@ def main() -> int:
         assert not any(link_target.iterdir()), "qpk wrote through the linked store folder"
         print("PASS 19: a linked store folder is refused with its path")
 
+        # ── 20. A build that lets others write a file or a folder is still found in the store ──
+        open_pkg = root / "pkg-open-modes"
+        open_count = root / "open-modes.count"
+        make_buildable_pkg(open_pkg, open_count)
+        open_yaml = open_pkg / "quickpack.yaml"
+        open_yaml.write_text(open_yaml.read_text().replace(
+            "&& echo x >>", "&& mkdir -p out/open && chmod 777 out/open && chmod 666 out/artifact.txt && echo x >>"))
+        assert "chmod 777" in open_yaml.read_text()
+        open_env = make_env(root / "home-open-modes")
+        proj_open = root / "proj-open-modes"
+        write_project_manifest(proj_open, "open-modes-app", open_pkg)
+        run_qpk(qpk, ["lock", "--endpoint", "cpu"], proj_open, open_env)
+        run_qpk(qpk, ["approve", "demobuild", "--endpoint", "cpu"], proj_open, open_env)
+        run_qpk(qpk, ["install", "--endpoint", "cpu"], proj_open, open_env)
+        built_open = proj_open / ".quickpack/libs/demobuild/out"
+        want_modes = [(stat.S_IMODE((built_open / n).stat().st_mode), n) for n in ("open", "artifact.txt")]
+        assert want_modes == [(0o757, "open"), (0o646, "artifact.txt")] or want_modes == [(0o777, "open"), (0o666, "artifact.txt")], want_modes
+        for args in (["install", "--endpoint", "cpu"], ["install", "--offline", "--endpoint", "cpu"]):
+            run_qpk(qpk, ["clean"], proj_open, open_env)
+            r_open = run_qpk(qpk, args, proj_open, open_env)
+            assert "damaged" not in r_open.stderr and "corruption" not in r_open.stderr, r_open.stderr
+            assert count_lines(open_count) == 1, f"qpk {args} did not use the stored build ({count_lines(open_count)} builds)"
+            run_qpk(qpk, ["verify", "--endpoint", "cpu"], proj_open, open_env)
+        print("PASS 20: a stored build keeps its digest when others may write some of its files")
+
     print("PASS test-qpk-global-store: all #1272 + #1315-item-3 + #1398 checks passed")
     return 0
 
