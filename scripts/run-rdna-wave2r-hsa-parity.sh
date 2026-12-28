@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
-# Assemble and link all 10 Wave 2D-2R gfx1151 ROCm/plasm 63fd4bb kernels + their baseline
+# Assemble and link all 7 kept Wave 2D-2R gfx1151 ROCm/plasm 63fd4bb kernels + their baseline
 # counterparts + Form A fusion/formats baselines, verify 0 bad decodes and 0 private spills,
 # and run live direct-ROCr HSA parity, B=1==B=b, OOB guard, and A B B A timing on Strix Halo.
 set -euo pipefail
@@ -12,19 +12,15 @@ TMP="$(mktemp -d "${TMPDIR:-/tmp}/qs-wave2r-hsa.XXXXXX")"
 trap 'rm -rf "$TMP"' EXIT
 
 SOURCES=(
-  # 10 Wave 2D-2R kernels under test (4 rdna_attn + 2 rdna_matmul + 1 rdna_moe + 3 rdna_recurrent)
+  # 7 kept Wave 2D-2R kernels under test (2 rdna_attn + 2 rdna_matmul + 1 rdna_moe + 2 rdna_recurrent)
   "packages/groups/rdna_attn/kernels/gfx1151/qsa_score.s"
-  "packages/groups/rdna_attn/kernels/gfx1151/k_qsa_iprep.s"
-  "packages/groups/rdna_attn/kernels/gfx1151/k_qsa_combine_q8.s"
   "packages/groups/rdna_attn/kernels/gfx1151/k_qsa_attn_pf_i8_kv16.s"
   "packages/groups/rdna_matmul/kernels/gfx1151/k_gemv_bf16_b4_fast.s"
   "packages/groups/rdna_matmul/kernels/gfx1151/k_gemv_q5k_b4.s"
   "packages/groups/rdna_moe/kernels/gfx1151/k_router_dedup_b8.s"
   "packages/groups/rdna_recurrent/kernels/gfx1151/k_dec_hc_norm.s"
   "packages/groups/rdna_recurrent/kernels/gfx1151/k_delta128_b4_fast.s"
-  "packages/groups/rdna_recurrent/kernels/gfx1151/k_gdn_norm_gate_q8.s"
   # Existing baseline asm kernels compared against Wave 2D-2R
-  "packages/groups/rdna_attn/kernels/gfx1151/qsa_combine.s"
   "packages/groups/rdna_attn/kernels/gfx1151/pf_qsa_fattn_kv16.s"
   "packages/groups/rdna_matmul/kernels/gfx1151/k_gemv_bf16_b8_fast.s"
   "packages/groups/rdna_matmul/kernels/gfx1151/k_gemv_q5k.s"

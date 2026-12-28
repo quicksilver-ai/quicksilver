@@ -5,10 +5,9 @@
 # (Copyright (C) 2026 Advanced Micro Devices, Inc., MIT License).
 """Reproducibly generate or verify Wave 2D-2R gfx1151 `.s` files from ROCm/plasm 63fd4bb.
 
-Upstream-generated / verbatim files (4, regenerated & byte-checked against pinned 63fd4bb):
+Upstream-generated / verbatim files (3, regenerated & byte-checked against pinned 63fd4bb):
   - `packages/groups/rdna_attn/kernels/gfx1151/`:
     - `qsa_score.s`              (`qsa_score.s`, batched nrows>8 + flat nrows<=8 QSA indexer scorer)
-    - `k_qsa_iprep.s`            (`qsa_iprep.s` with inlined `qsa_rope{,_tab}.inc`, QSA indexer prep + pool)
     - `k_qsa_attn_pf_i8_kv16.s`  (`gen_qsa_attn_pf_i8.py --kv16`, FP16-WMMA QSA prefill attention)
   - `packages/groups/rdna_recurrent/kernels/gfx1151/`:
     - `k_dec_hc_norm.s`          (`gen_dec.py`, native HC RMSNorm + optional Q8_1)
@@ -17,15 +16,13 @@ Translated via upstream `arch/gfx1151/translate/plasm_isa.py` (1, instruction st
 against `build/isa/work/qwen4/k_delta128_b4_fast/k.gfx11.s` when present):
   - `packages/groups/rdna_recurrent/kernels/gfx1151/k_delta128_b4_fast.s`
 
-Hand-modified gfx1151 derivatives (6, explicitly marked `Modified from ROCm/plasm 63fd4bb` in
+Hand-modified gfx1151 derivatives (4, explicitly marked `Modified from ROCm/plasm 63fd4bb` in
 their file headers and verified on live Strix Halo hardware by `scripts/run-rdna-wave2r-hsa-parity.sh`
 and `scripts/run-rdna-plasm63-lmh-screen-hsa-parity.sh`):
-  - `packages/groups/rdna_attn/kernels/gfx1151/k_qsa_combine_q8.s`
   - `packages/groups/rdna_matmul/kernels/gfx1151/k_gemv_bf16_b4_fast.s`
   - `packages/groups/rdna_matmul/kernels/gfx1151/k_gemv_q5k_b4.s`
   - `packages/groups/rdna_matmul/kernels/gfx1151/k_head_pick_toph.s`
   - `packages/groups/rdna_moe/kernels/gfx1151/k_router_dedup_b8.s`
-  - `packages/groups/rdna_recurrent/kernels/gfx1151/k_gdn_norm_gate_q8.s`
 
 Usage:
   python3 scripts/gen-rdna-plasm63-dec-wave2r.py --plasm-dir /path/to/plasm --check
@@ -50,12 +47,10 @@ REQ_FP_LINES = (
 )
 
 HAND_MODIFIED_FILES = (
-    "packages/groups/rdna_attn/kernels/gfx1151/k_qsa_combine_q8.s",
     "packages/groups/rdna_matmul/kernels/gfx1151/k_gemv_bf16_b4_fast.s",
     "packages/groups/rdna_matmul/kernels/gfx1151/k_gemv_q5k_b4.s",
     "packages/groups/rdna_matmul/kernels/gfx1151/k_head_pick_toph.s",
     "packages/groups/rdna_moe/kernels/gfx1151/k_router_dedup_b8.s",
-    "packages/groups/rdna_recurrent/kernels/gfx1151/k_gdn_norm_gate_q8.s",
 )
 
 
@@ -103,16 +98,6 @@ def generate_all(plasm_dir: Path) -> dict[str, str]:
         outputs["packages/groups/rdna_attn/kernels/gfx1151/qsa_score.s"] = normalize_gfx1151(
             (qwen4ctx / "qsa_score.s").read_text()
         )
-        iprep_txt = (qwen4ctx / "qsa_iprep.s").read_text()
-        iprep_txt = iprep_txt.replace(
-            '.include "qsa_rope.inc"',
-            "// --- inlined qsa_rope.inc ---\n" + (qwen4ctx / "qsa_rope.inc").read_text() + "\n// --- end qsa_rope.inc ---",
-        )
-        iprep_txt = iprep_txt.replace(
-            '.include "qsa_rope_tab.inc"',
-            "// --- inlined qsa_rope_tab.inc ---\n" + (qwen4ctx / "qsa_rope_tab.inc").read_text() + "\n// --- end qsa_rope_tab.inc ---",
-        )
-        outputs["packages/groups/rdna_attn/kernels/gfx1151/k_qsa_iprep.s"] = normalize_gfx1151(iprep_txt)
 
         i8_out = tmp / "k_qsa_attn_pf_i8_kv16.s"
         subprocess.check_call(
@@ -145,7 +130,7 @@ def main() -> int:
     repo_root = Path(__file__).resolve().parent.parent
     plasm_dir = args.plasm_dir.resolve()
     outputs = generate_all(plasm_dir)
-    assert len(outputs) == 4, f"Expected 4 Wave 2D-2R upstream .s files, got {len(outputs)}"
+    assert len(outputs) == 3, f"Expected 3 Wave 2D-2R upstream .s files, got {len(outputs)}"
 
     mismatches = 0
     for rel, content in sorted(outputs.items()):
@@ -175,7 +160,7 @@ def main() -> int:
                 mismatches += 1
         else:
             print(f"SKIP: k_delta128_b4_fast translated artifact not present at {translated_ref}")
-        # Verify all 6 hand-modified gfx1151 files carry explicit Modified provenance headers.
+        # Verify all 4 hand-modified gfx1151 files carry explicit Modified provenance headers.
         for rel in HAND_MODIFIED_FILES:
             p = repo_root / rel
             if not p.exists():

@@ -5370,7 +5370,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(kg_rdna_sampling_step);
 
     // Native AMD RDNA assembly attention group (#207).
-    const kg_rdna_attn_mod = b.createModule(.{
+    const kg_rdna_attn_mod = b.addModule("quickgroup_rdna_attn", .{
         .root_source_file = b.path("packages/groups/rdna_attn/root.zig"),
         .target = target,
         .optimize = optimize,

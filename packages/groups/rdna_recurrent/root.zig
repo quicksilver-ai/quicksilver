@@ -48,7 +48,6 @@ pub const K_DEC_HC_COMB_NORM_GFX1151_ASM: []const u8 = @embedFile("kernels/gfx11
 // Modern ROCm/plasm 63fd4bb Wave 2B MTP eh_proj input packer (gfx1151).
 pub const PF_MISC_MTP_PACK_GFX1151_ASM: []const u8 = @embedFile("kernels/gfx1151/pf_misc_mtp_pack.s");
 pub const K_DEC_HC_NORM_GFX1151_ASM: []const u8 = @embedFile("kernels/gfx1151/k_dec_hc_norm.s");
-pub const K_GDN_NORM_GATE_Q8_GFX1151_ASM: []const u8 = @embedFile("kernels/gfx1151/k_gdn_norm_gate_q8.s");
 
 pub const PIN_PLASM_PR104: []const u8 = "03a86340fd07f29eeaeb0d4f21139b60143998b2";
 pub const PIN_PLASM_63FD4BB: []const u8 = "63fd4bb1407148209e4ceb8939e872fa95b6218f";
@@ -817,7 +816,6 @@ test "quickgroup-rdna-recurrent: manifests, dual-chip contracts (gfx1151 + gfx12
         "kernels/gfx1151/pf_misc_mtp_pack.s",
         "kernels/gfx1151/k_delta128_b4_fast.s",
         "kernels/gfx1151/k_dec_hc_norm.s",
-        "kernels/gfx1151/k_gdn_norm_gate_q8.s",
     }) |rel| {
         try std.testing.expectEqual(
             common_header.backends_tsv.UnitMathMode.precise,
@@ -863,7 +861,6 @@ test "quickgroup-rdna-recurrent: manifests, dual-chip contracts (gfx1151 + gfx12
         .{ .local_path = "kernels/gfx1151/pf_misc_mtp_pack.s", .bytes = PF_MISC_MTP_PACK_GFX1151_ASM },
         .{ .local_path = "kernels/gfx1151/k_delta128_b4_fast.s", .bytes = K_DELTA128_B4_FAST_GFX1151_ASM },
         .{ .local_path = "kernels/gfx1151/k_dec_hc_norm.s", .bytes = K_DEC_HC_NORM_GFX1151_ASM },
-        .{ .local_path = "kernels/gfx1151/k_gdn_norm_gate_q8.s", .bytes = K_GDN_NORM_GATE_Q8_GFX1151_ASM },
     };
     const pins = [_]hsaco.ProvenancePin{
         .{ .source_repo = "ROCm/plasm", .commit_sha = PIN_PLASM_PR104 },
