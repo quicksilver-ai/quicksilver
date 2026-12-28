@@ -33,13 +33,59 @@ pub const Driver = struct {
     cuModuleUnload: *const fn (H) callconv(.c) c_int,
     cuModuleGetFunction: *const fn (*H, H, Z) callconv(.c) c_int,
     cuFuncGetAttribute: *const fn (*c_int, c_int, H) callconv(.c) c_int,
+    cuFuncSetAttribute: *const fn (H, c_int, c_int) callconv(.c) c_int,
     cuFuncGetParamInfo: *const fn (H, usize, *usize, *usize) callconv(.c) c_int,
     cuEventCreate: *const fn (*H, u32) callconv(.c) c_int,
     cuEventDestroy_v2: *const fn (H) callconv(.c) c_int,
     cuEventRecord: *const fn (H, H) callconv(.c) c_int,
     cuEventSynchronize: *const fn (H) callconv(.c) c_int,
     cuLaunchKernel: *const fn (H, u32, u32, u32, u32, u32, u32, u32, H, [*]const *const anyopaque, ?H) callconv(.c) c_int,
+    cuLaunchKernelEx: *const fn (*const LaunchConfig, H, [*]const *const anyopaque, ?H) callconv(.c) c_int,
+    cuTensorMapEncodeTiled: *const fn (*TensorMap, c_int, u32, u64, [*]const u64, [*]const u64, [*]const u32, [*]const u32, c_int, c_int, c_int, c_int) callconv(.c) c_int,
 };
+
+pub const TensorMap = extern struct {
+    opaque_words: [16]u64 align(128) = @splat(0),
+};
+pub const CU_TENSOR_MAP_DATA_TYPE_FLOAT32: c_int = 7;
+pub const CU_TENSOR_MAP_INTERLEAVE_NONE: c_int = 0;
+pub const CU_TENSOR_MAP_SWIZZLE_NONE: c_int = 0;
+pub const CU_TENSOR_MAP_L2_PROMOTION_L2_256B: c_int = 3;
+pub const CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE: c_int = 0;
+
+pub const CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES: c_int = 8;
+pub const CU_FUNC_ATTRIBUTE_NON_PORTABLE_CLUSTER_SIZE_ALLOWED: c_int = 14;
+pub const CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION: c_int = 4;
+pub const CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION: c_int = 6;
+
+pub const LaunchAttribute = extern struct {
+    id: c_int = 0,
+    _pad: c_int = 0,
+    value: [64]u8 align(8) = @splat(0),
+};
+
+pub const LaunchConfig = extern struct {
+    grid: [3]u32,
+    block: [3]u32,
+    shared_mem_bytes: u32,
+    _pad0: u32 = 0,
+    stream: H,
+    attrs: ?[*]const LaunchAttribute,
+    num_attrs: u32,
+    _pad1: u32 = 0,
+};
+
+comptime {
+    std.debug.assert(@sizeOf(TensorMap) == 128);
+    std.debug.assert(@alignOf(TensorMap) == 128);
+    std.debug.assert(@sizeOf(LaunchAttribute) == 72);
+    std.debug.assert(@alignOf(LaunchAttribute) == 8);
+    std.debug.assert(@offsetOf(LaunchAttribute, "value") == 8);
+    std.debug.assert(@sizeOf(LaunchConfig) == 56);
+    std.debug.assert(@offsetOf(LaunchConfig, "stream") == 32);
+    std.debug.assert(@offsetOf(LaunchConfig, "attrs") == 40);
+    std.debug.assert(@offsetOf(LaunchConfig, "num_attrs") == 48);
+}
 
 pub const Compiler = struct {
     nvrtcCreateProgram: *const fn (*H, Z, Z, c_int, ?H, ?H) callconv(.c) c_int,
