@@ -2410,6 +2410,98 @@ fn cmdNotices(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     }
 }
 
+fn cmdCitations(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
+    const allocator = ctx.gpa;
+    const io = ctx.io;
+    const write_file = parsed.has("--write");
+    const out_path = parsed.get("--write") orelse license.CITATIONS_FILE;
+    const explicit_ep = parsed.get("--endpoint");
+    const explicit_dev = parsed.get("--device");
+
+    var gen = if (write_file)
+        try fetcher.openGenerationWrite(allocator, io, ctx.cli_env.homeEnv(), ctx.global_dir)
+    else
+        try fetcher.openGenerationRead(allocator, io);
+    defer gen.deinit();
+
+    var m_opt: ?manifest.Manifest = try parseOptionalManifest(allocator, &gen);
+    defer if (m_opt) |*m| m.deinit();
+    var lf = try lock_reader.readFromGeneration(allocator, &gen, lock_reader.policyFor(.citations));
+    defer lf.deinit();
+
+    const sel = try selectTargetLockSection(
+        allocator,
+        io,
+        ctx.cli_env.targetEnv(),
+        if (m_opt) |*m| m else null,
+        explicit_ep,
+        explicit_dev,
+        &lf,
+        "qpk citations",
+        true,
+    );
+    const entries = sel.entries;
+
+    const proj_name = if (m_opt) |*m| m.name else "quicksilver-app";
+    const proj_ver: ?[]const u8 = if (m_opt) |*m| m.version else null;
+    var opened_st = try store.Store.open(allocator, ".", .live);
+    defer opened_st.deinit(allocator);
+    const st = switch (opened_st) {
+        .ok => |*s| s,
+        .missing => {
+            std.debug.print("qpk citations: package store not installed (run `qpk install` first)\n", .{});
+            return error.NotInstalled;
+        },
+        .wrong_type => |issue| {
+            std.debug.print("qpk citations: store path {s} ({s})\n", .{ issue.reason, issue.path });
+            return error.PathEscape;
+        },
+        .unreadable => |issue| {
+            std.debug.print("qpk citations: store path {s} ({s})\n", .{ issue.reason, issue.path });
+            return error.IoFailed;
+        },
+    };
+    const citations_md = try manifest.generateCitationsForEntries(
+        allocator,
+        io,
+        st,
+        proj_name,
+        proj_ver,
+        if (m_opt) |*m| m else null,
+        entries,
+    );
+    defer allocator.free(citations_md);
+    var rec = try receipt_mod.Receipt.readOptionalFromStoreFd(allocator, st.fd);
+    defer rec.deinit();
+    for (entries) |*e| {
+        var opened_pkg = try st.openPackage(e.kind, e.name);
+        defer opened_pkg.deinit(allocator);
+        const pkg = switch (opened_pkg) {
+            .ok => |*d| d,
+            .missing => {
+                std.debug.print("qpk citations: package '{s}' is not installed\n", .{e.name});
+                return error.NotInstalled;
+            },
+            .wrong_type => |issue| {
+                std.debug.print("qpk citations: package folder for '{s}' is not accessible ({s}) ({s})\n", .{ e.name, issue.reason, issue.path });
+                return error.PathEscape;
+            },
+            .unreadable => |issue| {
+                std.debug.print("qpk citations: package folder for '{s}' {s} ({s})\n", .{ e.name, issue.reason, issue.path });
+                return error.IoFailed;
+            },
+        };
+        try verifyEntryDigest(allocator, "qpk citations", sel.section_key, e, pkg, &rec);
+    }
+
+    if (write_file) {
+        try fetcher.writeNoticesFile(allocator, out_path, citations_md);
+        std.debug.print("qpk citations: wrote '{s}' ({d} package(s))\n", .{ out_path, entries.len });
+    } else {
+        try std.Io.File.stdout().writeStreamingAll(io, citations_md);
+    }
+}
+
 fn runPublishGit(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -2685,6 +2777,7 @@ fn validatePublishPackage(
     worktree_pkg_dir: []const u8,
     is_subdir: bool,
     is_monorepo_root: bool,
+    check_only: bool,
 ) !PublishValidation {
     const mpath = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ validate_dir, manifest.MANIFEST_FILE });
     defer allocator.free(mpath);
@@ -2938,11 +3031,47 @@ fn validatePublishPackage(
         .entries = pub_entries,
         .section_key = pub_section_key,
         .policy = policy_opt,
+        .manifest_opt = &m,
         .mode = .publish,
     });
     defer gate.deinit();
     gate.print(.publish);
     if (gate.isBlocked()) {
+        // On `qpk publish --apply`, when the only gate failure is missing/stale committed
+        // `THIRD_PARTY_NOTICES.md` or `CITATIONS.md`, refresh them safely in the working tree
+        // (via `fsopen.replaceFile`, refusing symlinks) so the user can commit and re-run.
+        if (!check_only and gate.blocked_count == 0 and gate.missing_count == 0 and !gate.store_mismatch and
+            (gate.notices_mismatch or gate.citations_mismatch))
+        {
+            if (fetcher.syncProjectAttributionFiles(
+                allocator,
+                io,
+                worktree_pkg_dir,
+                m.name,
+                m.version,
+                &m,
+                pst,
+                pub_entries,
+                false,
+            )) |sync_res| {
+                if (sync_res.notices_written or sync_res.citations_written) {
+                    std.debug.print(
+                        "qpk publish: refreshed{s}{s} in '{s}'; commit the updated file(s) and re-run `qpk publish --apply`\n",
+                        .{
+                            if (sync_res.notices_written) " THIRD_PARTY_NOTICES.md" else "",
+                            if (sync_res.citations_written) " CITATIONS.md" else "",
+                            worktree_pkg_dir,
+                        },
+                    );
+                }
+            } else |sync_err| {
+                std.debug.print(
+                    "qpk publish: could not auto-refresh attribution files in '{s}' ({s})\n",
+                    .{ worktree_pkg_dir, @errorName(sync_err) },
+                );
+                return error.LicenseCheckFailed;
+            }
+        }
         return error.LicenseCheckFailed;
     }
 
@@ -3384,6 +3513,7 @@ fn cmdPublish(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
             wt_pkg_path,
             is_sub,
             is_mroot,
+            check_only,
         ) catch |err| {
             std.debug.print("error: {s}: qpk publish validation failed ({s})\n", .{ rel, @errorName(err) });
             had_errors = true;
@@ -4628,6 +4758,7 @@ fn handlerFor(id: cli_args.CommandId) Handler {
         .scan => cmdScan,
         .licenses => cmdLicenses,
         .notices => cmdNotices,
+        .citations => cmdCitations,
         .publish => cmdPublish,
         .skill_print => cmdSkillPrint,
         .skill_install => cmdSkillInstall,

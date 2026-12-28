@@ -250,3 +250,158 @@ test "golden: THIRD_PARTY_NOTICES.md output is byte-identical" {
     defer a.free(notices);
     try std.testing.expectEqualStrings(GOLDEN_NOTICES, notices);
 }
+
+const GOLDEN_CITATIONS =
+    \\# Citations
+    \\
+    \\Generated automatically by `quickpack` (`qpk`) for **golden-app@0.4.0**.
+    \\
+    \\## Summary
+    \\
+    \\| Package | Version | Kind | Scope | Source | Citation Source |
+    \\| --- | --- | --- | --- | --- | --- |
+    \\| `alpha` | `1.2.3` | `kernels` | direct | `git+https://example.org/alpha.git@main` | `CITATION.cff` |
+    \\| `beta` | `1.2.3` | `libs` | transitive | `path:../beta` | `README.md (BibTeX)` |
+    \\| `delta` | `1.2.3` | `weights` | direct | `url:https://example.org/delta.tar.gz` | `quickpack.yaml` |
+    \\| `gamma` | `1.2.3` | `backends` | direct | `path:../gamma` | `fallback` |
+    \\
+    \\---
+    \\
+    \\## alpha
+    \\
+    \\- Kind: `kernels` (direct)
+    \\- Version: `1.2.3`
+    \\- Source: `git+https://example.org/alpha.git@main`
+    \\- Commit: `0123456789abcdef0123456789abcdef01234567`
+    \\- Content SHA-256: `0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef`
+    \\
+    \\### CITATION.cff
+    \\
+    \\```yaml
+    \\cff-version: 1.2.0
+    \\title: Alpha Kernels
+    \\```
+    \\
+    \\## beta
+    \\
+    \\- Kind: `libs` (transitive)
+    \\- Version: `1.2.3`
+    \\- Source: `path:../beta`
+    \\- Content SHA-256: `1111111111111111111111111111111111111111111111111111111111111111`
+    \\
+    \\### BibTeX (`README.md`)
+    \\
+    \\```bibtex
+    \\@article{beta2026,
+    \\  title = {Beta Library},
+    \\  year = {2026}
+    \\}
+    \\```
+    \\
+    \\## delta
+    \\
+    \\- Kind: `weights` (direct)
+    \\- Version: `1.2.3`
+    \\- Source: `url:https://example.org/delta.tar.gz`
+    \\- Content SHA-256: `3333333333333333333333333333333333333333333333333333333333333333`
+    \\
+    \\### Citation (`quickpack.yaml`)
+    \\
+    \\```text
+    \\Delta Authors (2026). Delta Weights.
+    \\```
+    \\
+    \\### BibTeX (`quickpack.yaml`)
+    \\
+    \\```bibtex
+    \\@misc{delta2026, title={Delta Weights}}
+    \\```
+    \\
+    \\## gamma
+    \\
+    \\- Kind: `backends` (direct)
+    \\- Version: `1.2.3`
+    \\- Source: `path:../gamma`
+    \\- Content SHA-256: `2222222222222222222222222222222222222222222222222222222222222222`
+    \\
+    \\### Reference (auto-generated)
+    \\
+    \\```bibtex
+    \\@software{gamma,
+    \\  title = {gamma},
+    \\  version = {1.2.3},
+    \\  url = {path:../gamma},
+    \\  note = {Kind: backends; SHA-256: 2222222222222222}
+    \\}
+    \\```
+    \\
+;
+
+test "golden: CITATIONS.md output is byte-identical" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer a.free(root);
+    try tmp.dir.createDirPath(io, "store/kernels/alpha");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "store/kernels/alpha/CITATION.cff",
+        .data = "cff-version: 1.2.0\ntitle: Alpha Kernels\n",
+    });
+    try tmp.dir.createDirPath(io, "store/libs/beta");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "store/libs/beta/README.md",
+        .data = "# Beta\n\n```bibtex\n@article{beta2026,\n  title = {Beta Library},\n  year = {2026}\n}\n```\n",
+    });
+    try tmp.dir.createDirPath(io, "store/backends/gamma");
+    try tmp.dir.createDirPath(io, "store/weights/delta");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "store/weights/delta/quickpack.yaml",
+        .data = "package:\n  name: delta\n  version: 1.2.3\n  license: BSD-3-Clause\n  citation: \"Delta Authors (2026). Delta Weights.\"\n  bibtex: \"@misc{delta2026, title={Delta Weights}}\"\n",
+    });
+    const store_path = try std.fmt.allocPrint(a, "{s}/store", .{root});
+    defer a.free(store_path);
+    const d0 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    var lf = manifest.Lockfile.init(a);
+    defer lf.deinit();
+    const entries = [_]struct {
+        name: []const u8,
+        kind: manifest.DepKind,
+        resolved: []const u8,
+        commit: ?[]const u8,
+        transitive: bool,
+        sha: []const u8,
+    }{
+        .{ .name = "beta", .kind = .lib, .resolved = "path:../beta", .commit = null, .transitive = true, .sha = "1111111111111111111111111111111111111111111111111111111111111111" },
+        .{ .name = "alpha", .kind = .kernel, .resolved = "git+https://example.org/alpha.git@main", .commit = "0123456789abcdef0123456789abcdef01234567", .transitive = false, .sha = d0 },
+        .{ .name = "gamma", .kind = .backend, .resolved = "path:../gamma", .commit = null, .transitive = false, .sha = "2222222222222222222222222222222222222222222222222222222222222222" },
+        .{ .name = "delta", .kind = .weight, .resolved = "url:https://example.org/delta.tar.gz", .commit = null, .transitive = false, .sha = "3333333333333333333333333333333333333333333333333333333333333333" },
+    };
+    for (entries) |e| {
+        try lf.entries.append(a, .{
+            .name = try a.dupe(u8, e.name),
+            .kind = e.kind,
+            .source = .path,
+            .resolved = try a.dupe(u8, e.resolved),
+            .base_identity_sha256 = try a.dupe(u8, manifest.BASE_INPUTS_PREFIX ++ d0),
+            .commit = if (e.commit) |c| try a.dupe(u8, c) else null,
+            .sha256 = try a.dupe(u8, e.sha),
+            .edges = blk: {
+                var list: std.ArrayListUnmanaged(manifest.LockEdge) = .empty;
+                try list.append(a, .{
+                    .from = try a.dupe(u8, if (e.transitive) "alpha" else "root:golden-app"),
+                    .want = try a.dupe(u8, "^1.0.0"),
+                    .tag = try a.dupe(u8, "v1.2.3"),
+                });
+                break :blk list;
+            },
+        });
+    }
+    const store_mod = @import("store.zig");
+    var opened_st = try store_mod.Store.openRoot(a, store_path);
+    defer opened_st.deinit(a);
+    const citations = try lf.generateCitations(a, io, &opened_st.ok, "golden-app", "0.4.0", null);
+    defer a.free(citations);
+    try std.testing.expectEqualStrings(GOLDEN_CITATIONS, citations);
+}

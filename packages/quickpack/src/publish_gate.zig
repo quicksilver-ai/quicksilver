@@ -40,6 +40,8 @@ pub const GateOptions = struct {
     /// Optional Lock v4 section key when `entries` comes from a sectioned lockfile.
     section_key: ?[]const u8 = null,
     policy: ?*const license.LicensePolicy,
+    /// Optional root manifest for dependency-level citation/bibtex overrides in `CITATIONS.md`.
+    manifest_opt: ?*const manifest.Manifest = null,
     mode: Mode,
     /// When true in `.report` mode (e.g. `qpk licenses -g`), skips auditing the synthetic
     /// global container root itself (which has no project `LICENSE`) while still auditing
@@ -71,6 +73,9 @@ pub const GateReport = struct {
     notices_checked: bool = false,
     notices_mismatch: bool = false,
     notices_reason: ?[]u8 = null,
+    citations_checked: bool = false,
+    citations_mismatch: bool = false,
+    citations_reason: ?[]u8 = null,
     blocked_count: usize = 0,
     missing_count: usize = 0,
 
@@ -81,10 +86,11 @@ pub const GateReport = struct {
         self.deps.deinit(self.allocator);
         if (self.store_mismatch_reason) |r| self.allocator.free(r);
         if (self.notices_reason) |r| self.allocator.free(r);
+        if (self.citations_reason) |r| self.allocator.free(r);
     }
 
     pub fn isBlocked(self: *const GateReport) bool {
-        return self.blocked_count > 0 or self.missing_count > 0 or self.store_mismatch or self.notices_mismatch;
+        return self.blocked_count > 0 or self.missing_count > 0 or self.store_mismatch or self.notices_mismatch or self.citations_mismatch;
     }
 
     pub fn print(self: *const GateReport, mode: Mode) void {
@@ -229,6 +235,9 @@ pub const GateReport = struct {
         }
         if (self.notices_mismatch) {
             std.debug.print("qpk publish: {s}\n", .{self.notices_reason orelse "THIRD_PARTY_NOTICES.md is out of date — run `qpk notices --write` and commit"});
+        }
+        if (self.citations_mismatch) {
+            std.debug.print("qpk publish: {s}\n", .{self.citations_reason orelse "CITATIONS.md is out of date — run `qpk citations --write` and commit"});
         }
     }
 };
@@ -592,16 +601,63 @@ pub fn publishLicenseGate(
         }
     }
 
-    // Step 3 (D4(a) + N6): In `.publish` mode, verify committed `THIRD_PARTY_NOTICES.md` parity.
-    // When locked dependencies exist, `THIRD_PARTY_NOTICES.md` must exist and match `generateNotices`.
-    // When 0 locked dependencies exist, an absent file passes, while any committed leftover
-    // `THIRD_PARTY_NOTICES.md` must match `generateNoticesEmpty` (stale notices refused).
+    // Step 3 (D4(a) + N6 + #2035): In `.publish` mode, verify committed `THIRD_PARTY_NOTICES.md`
+    // and `CITATIONS.md` parity.
+    // When locked dependencies exist, both files must exist and match generated output.
+    // When 0 locked dependencies exist, absent files pass, while any committed leftover
+    // file must match its canonical empty output (stale attribution files refused).
     if (opts.mode == .publish and gate.blocked_count == 0 and !gate.store_mismatch) {
         gate.notices_checked = true;
-        const committed_opt = fsopen.readOptional(allocator, opts.project_dir.fd, "THIRD_PARTY_NOTICES.md", .{
+        if (fsopen.readOptional(allocator, opts.project_dir.fd, license.NOTICES_FILE, .{
             .source = .project,
             .max_bytes = license.LICENSE_FILE_MAX_BYTES,
-        }) catch |err| switch (err) {
+        })) |committed_opt| {
+            defer if (committed_opt) |c| allocator.free(c);
+
+            if (opts.entries.len == 0) {
+                if (committed_opt) |committed| {
+                    const expected_empty = try license.generateNoticesEmpty(
+                        allocator,
+                        opts.project_name,
+                        opts.project_version,
+                    );
+                    defer allocator.free(expected_empty);
+                    if (!std.mem.eql(u8, committed, expected_empty)) {
+                        gate.notices_mismatch = true;
+                        gate.notices_reason = try allocator.dupe(
+                            u8,
+                            "THIRD_PARTY_NOTICES.md at HEAD is out of date for 0 locked dependencies — remove it or run `qpk notices --write` and commit",
+                        );
+                    }
+                }
+            } else {
+                const expected_notices = try manifest.generateNoticesForEntries(
+                    allocator,
+                    io,
+                    opts.store_opt.?,
+                    opts.project_name,
+                    opts.project_version,
+                    opts.entries,
+                );
+                defer allocator.free(expected_notices);
+
+                if (committed_opt) |committed| {
+                    if (!std.mem.eql(u8, committed, expected_notices)) {
+                        gate.notices_mismatch = true;
+                        gate.notices_reason = try allocator.dupe(
+                            u8,
+                            "THIRD_PARTY_NOTICES.md at HEAD does not match locked dependencies — run `qpk notices --write` and commit",
+                        );
+                    }
+                } else {
+                    gate.notices_mismatch = true;
+                    gate.notices_reason = try allocator.dupe(
+                        u8,
+                        "THIRD_PARTY_NOTICES.md is missing at HEAD — run `qpk notices --write` and commit",
+                    );
+                }
+            }
+        } else |err| switch (err) {
             fsopen.Error.OutOfMemory => return error.OutOfMemory,
             else => {
                 gate.notices_mismatch = true;
@@ -609,53 +665,69 @@ pub fn publishLicenseGate(
                     u8,
                     "THIRD_PARTY_NOTICES.md is unreadable or not a regular file — run `qpk notices --write` and commit",
                 );
-                return gate;
             },
-        };
-        defer if (committed_opt) |c| allocator.free(c);
+        }
 
-        if (opts.entries.len == 0) {
-            if (committed_opt) |committed| {
-                const expected_empty = try license.generateNoticesEmpty(
-                    allocator,
-                    opts.project_name,
-                    opts.project_version,
-                );
-                defer allocator.free(expected_empty);
-                if (!std.mem.eql(u8, committed, expected_empty)) {
-                    gate.notices_mismatch = true;
-                    gate.notices_reason = try allocator.dupe(
-                        u8,
-                        "THIRD_PARTY_NOTICES.md at HEAD is out of date for 0 locked dependencies — remove it or run `qpk notices --write` and commit",
-                    );
-                }
-            }
-        } else {
-            const expected_notices = try manifest.generateNoticesForEntries(
-                allocator,
-                io,
-                opts.store_opt.?,
-                opts.project_name,
-                opts.project_version,
-                opts.entries,
-            );
-            defer allocator.free(expected_notices);
+        gate.citations_checked = true;
+        if (fsopen.readOptional(allocator, opts.project_dir.fd, license.CITATIONS_FILE, .{
+            .source = .project,
+            .max_bytes = license.LICENSE_FILE_MAX_BYTES,
+        })) |committed_cit_opt| {
+            defer if (committed_cit_opt) |c| allocator.free(c);
 
-            if (committed_opt) |committed| {
-                if (!std.mem.eql(u8, committed, expected_notices)) {
-                    gate.notices_mismatch = true;
-                    gate.notices_reason = try allocator.dupe(
-                        u8,
-                        "THIRD_PARTY_NOTICES.md at HEAD does not match locked dependencies — run `qpk notices --write` and commit",
+            if (opts.entries.len == 0) {
+                if (committed_cit_opt) |committed| {
+                    const expected_empty = try license.generateCitationsEmpty(
+                        allocator,
+                        opts.project_name,
+                        opts.project_version,
                     );
+                    defer allocator.free(expected_empty);
+                    if (!std.mem.eql(u8, committed, expected_empty)) {
+                        gate.citations_mismatch = true;
+                        gate.citations_reason = try allocator.dupe(
+                            u8,
+                            "CITATIONS.md at HEAD is out of date for 0 locked dependencies — remove it or run `qpk citations --write` and commit",
+                        );
+                    }
                 }
             } else {
-                gate.notices_mismatch = true;
-                gate.notices_reason = try allocator.dupe(
-                    u8,
-                    "THIRD_PARTY_NOTICES.md is missing at HEAD — run `qpk notices --write` and commit",
+                const expected_citations = try manifest.generateCitationsForEntries(
+                    allocator,
+                    io,
+                    opts.store_opt.?,
+                    opts.project_name,
+                    opts.project_version,
+                    opts.manifest_opt,
+                    opts.entries,
                 );
+                defer allocator.free(expected_citations);
+
+                if (committed_cit_opt) |committed| {
+                    if (!std.mem.eql(u8, committed, expected_citations)) {
+                        gate.citations_mismatch = true;
+                        gate.citations_reason = try allocator.dupe(
+                            u8,
+                            "CITATIONS.md at HEAD does not match locked dependencies — run `qpk citations --write` and commit",
+                        );
+                    }
+                } else {
+                    gate.citations_mismatch = true;
+                    gate.citations_reason = try allocator.dupe(
+                        u8,
+                        "CITATIONS.md is missing at HEAD — run `qpk citations --write` and commit",
+                    );
+                }
             }
+        } else |err| switch (err) {
+            fsopen.Error.OutOfMemory => return error.OutOfMemory,
+            else => {
+                gate.citations_mismatch = true;
+                gate.citations_reason = try allocator.dupe(
+                    u8,
+                    "CITATIONS.md is unreadable or not a regular file — run `qpk citations --write` and commit",
+                );
+            },
         }
     }
 
@@ -1344,6 +1416,9 @@ test "error-path: publishLicenseGate" {
     const notices = try manifest.generateNoticesForEntries(gpa, io, st, "demo", "0.1.0", entries);
     defer gpa.free(notices);
     try tmp.dir.writeFile(io, .{ .sub_path = "THIRD_PARTY_NOTICES.md", .data = notices });
+    const citations = try manifest.generateCitationsForEntries(gpa, io, st, "demo", "0.1.0", null, entries);
+    defer gpa.free(citations);
+    try tmp.dir.writeFile(io, .{ .sub_path = "CITATIONS.md", .data = citations });
 
     const opts: GateOptions = .{
         .project_name = "demo",
@@ -1360,7 +1435,31 @@ test "error-path: publishLicenseGate" {
         defer base.deinit();
         try std.testing.expect(!base.isBlocked());
         try std.testing.expect(base.notices_checked);
+        try std.testing.expect(base.citations_checked);
     }
+
+    // Missing CITATIONS.md blocks publish with citations_mismatch while notices still match.
+    try tmp.dir.deleteFile(io, "CITATIONS.md");
+    {
+        var missing_cit = try publishLicenseGate(gpa, io, opts);
+        defer missing_cit.deinit();
+        try std.testing.expect(missing_cit.isBlocked());
+        try std.testing.expect(!missing_cit.notices_mismatch);
+        try std.testing.expect(missing_cit.citations_mismatch);
+    }
+    // Stale 1-byte drifted CITATIONS.md blocks publish with citations_mismatch.
+    const drifted_cit = try std.fmt.allocPrint(gpa, "{s} ", .{citations});
+    defer gpa.free(drifted_cit);
+    try tmp.dir.writeFile(io, .{ .sub_path = "CITATIONS.md", .data = drifted_cit });
+    {
+        var drift_cit = try publishLicenseGate(gpa, io, opts);
+        defer drift_cit.deinit();
+        try std.testing.expect(drift_cit.isBlocked());
+        try std.testing.expect(!drift_cit.notices_mismatch);
+        try std.testing.expect(drift_cit.citations_mismatch);
+    }
+    // Restore valid CITATIONS.md for OOM gate loop below.
+    try tmp.dir.writeFile(io, .{ .sub_path = "CITATIONS.md", .data = citations });
 
     const runs = try qsgate.run(struct {
         fn runGate(a: Allocator, io_h: std.Io, proj_root: []const u8, lock_entries: []const manifest.LockEntry) !void {

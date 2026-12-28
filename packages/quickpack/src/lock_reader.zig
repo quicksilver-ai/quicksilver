@@ -80,6 +80,7 @@ pub const Command = enum {
     list,
     licenses,
     notices,
+    citations,
     patch_edit,
     rollback,
 };
@@ -107,6 +108,7 @@ pub fn policyFor(cmd: Command) Policy {
         .list => .{ .command = "qpk list", .missing = .empty, .legacy_v1 = .allow, .earlier_v4 = .refuse, .v4 = .allow },
         .licenses => .{ .command = "qpk licenses", .missing = .empty, .legacy_v1 = .allow, .earlier_v4 = .refuse, .v4 = .allow },
         .notices => .{ .command = "qpk notices", .missing = .empty, .legacy_v1 = .allow, .earlier_v4 = .refuse, .v4 = .allow },
+        .citations => .{ .command = "qpk citations", .missing = .empty, .legacy_v1 = .allow, .earlier_v4 = .refuse, .v4 = .allow },
         .patch_edit => .{ .command = "qpk patch edit", .missing = .refuse, .missing_hint = " (install the dependency first)", .legacy_v1 = .refuse, .earlier_v4 = .refuse, .v4 = .refuse },
         .rollback => .{
             .command = "qpk rollback",

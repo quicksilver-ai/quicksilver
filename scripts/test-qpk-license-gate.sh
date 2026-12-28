@@ -359,9 +359,10 @@ YAML
     seal_lock "$dir"
     cp "$dir/quickpack.lock" "$dir/.quickpack/.qpk-lock"
 
-    # Generate valid UTF-8 notices BEFORE planting unreadable/symlink/UTF-16 vectors so
-    # notices generation or embedded-NUL scanning on THIRD_PARTY_NOTICES.md never masks gate tests.
+    # Generate valid UTF-8 notices and citations BEFORE planting unreadable/symlink/UTF-16 vectors so
+    # attribution generation or embedded-NUL scanning never masks gate tests.
     (cd "$dir" && "$qpk" notices --write >/dev/null 2>&1) || true
+    (cd "$dir" && "$qpk" citations --write >/dev/null 2>&1) || true
     if [[ -n "$vec" ]]; then
         plant_vector "$dir/.quickpack/libs/dep" "$vec" "MIT"
         case "$vec" in
@@ -380,6 +381,9 @@ YAML
     git_fixture "$dir" add .gitignore quickpack.yaml quickpack.lock LICENSE lib.zig
     if [[ -f "$dir/THIRD_PARTY_NOTICES.md" ]]; then
         git_fixture "$dir" add THIRD_PARTY_NOTICES.md
+    fi
+    if [[ -f "$dir/CITATIONS.md" ]]; then
+        git_fixture "$dir" add CITATIONS.md
     fi
     git_fixture "$dir" commit -qm init
 }
@@ -637,11 +641,15 @@ make_v4_github_lock weights-app weights modelw quicksilver-ai/quicksilver "$PIN_
 seal_lock "$w_lic"
 cp "$w_lic/quickpack.lock" "$w_lic/.quickpack/.qpk-lock"
 (cd "$w_lic" && "$qpk" notices --write >/dev/null 2>&1) || true
+(cd "$w_lic" && "$qpk" citations --write >/dev/null 2>&1) || true
 git_fixture "$w_lic" init -q -b main
 printf '.quickpack/\n' > "$w_lic/.gitignore"
 git_fixture "$w_lic" add .gitignore quickpack.yaml quickpack.lock LICENSE
 if [[ -f "$w_lic/THIRD_PARTY_NOTICES.md" ]]; then
     git_fixture "$w_lic" add THIRD_PARTY_NOTICES.md
+fi
+if [[ -f "$w_lic/CITATIONS.md" ]]; then
+    git_fixture "$w_lic" add CITATIONS.md
 fi
 git_fixture "$w_lic" commit -qm init
 expect_blocked "SCOPE-weights-gpl-license-publish" "$w_lic" "modelw" "$qpk" publish --check
@@ -673,11 +681,15 @@ make_v4_github_lock sparse-app weights sparsew quicksilver-ai/quicksilver "$PIN_
 seal_lock "$w_sparse"
 cp "$w_sparse/quickpack.lock" "$w_sparse/.quickpack/.qpk-lock"
 (cd "$w_sparse" && "$qpk" notices --write >/dev/null 2>&1) || true
+(cd "$w_sparse" && "$qpk" citations --write >/dev/null 2>&1) || true
 git_fixture "$w_sparse" init -q -b main
 printf '.quickpack/\n' > "$w_sparse/.gitignore"
 git_fixture "$w_sparse" add .gitignore quickpack.yaml quickpack.lock LICENSE
 if [[ -f "$w_sparse/THIRD_PARTY_NOTICES.md" ]]; then
     git_fixture "$w_sparse" add THIRD_PARTY_NOTICES.md
+fi
+if [[ -f "$w_sparse/CITATIONS.md" ]]; then
+    git_fixture "$w_sparse" add CITATIONS.md
 fi
 git_fixture "$w_sparse" commit -qm init
 expect_blocked "SCOPE-weights-3gib-sparse-publish" "$w_sparse" "shard-00001.safetensors" "$qpk" publish --check
@@ -707,8 +719,10 @@ else
     pass_count=$((pass_count + 1))
 fi
 
-# 6h. D4(a) + N6: Committed THIRD_PARTY_NOTICES.md matches -> passes; edit 1 byte -> fails with `qpk notices --write`;
-#     leftover stale THIRD_PARTY_NOTICES.md on a 0-dep package -> fails publish --check.
+# 6h. D4(a) + N6 + #2035: Committed THIRD_PARTY_NOTICES.md & CITATIONS.md match -> passes;
+#     edit 1 byte -> fails with `qpk notices --write` / `qpk citations --write`;
+#     publish --apply auto-refreshes stale working-tree files before requiring commit;
+#     leftover stale THIRD_PARTY_NOTICES.md or CITATIONS.md on a 0-dep package -> fails publish --check.
 notices_dir="$work/scope-notices"
 make_pub_dep_repo "$notices_dir" ""
 expect_pass "SCOPE-notices-match-publish" "$notices_dir" "$qpk" publish --check
@@ -717,11 +731,33 @@ git_fixture "$notices_dir" add THIRD_PARTY_NOTICES.md
 git_fixture "$notices_dir" commit -qm "drift 1 byte in notices"
 expect_blocked "SCOPE-notices-drift-publish" "$notices_dir" "qpk notices --write" "$qpk" publish --check
 
+# publish --apply refreshes stale working-tree notices and tells the user to commit before tagging.
+expect_blocked "SCOPE-notices-apply-refresh" "$notices_dir" "refreshed THIRD_PARTY_NOTICES.md" "$qpk" publish --apply --tag-only
+git_fixture "$notices_dir" add THIRD_PARTY_NOTICES.md
+git_fixture "$notices_dir" commit -qm "commit refreshed notices"
+expect_pass "SCOPE-notices-after-refresh-publish" "$notices_dir" "$qpk" publish --check
+
+# Drift 1 byte in CITATIONS.md -> publish --check blocks; publish --apply auto-refreshes working tree.
+printf ' ' >> "$notices_dir/CITATIONS.md"
+git_fixture "$notices_dir" add CITATIONS.md
+git_fixture "$notices_dir" commit -qm "drift 1 byte in citations"
+expect_blocked "SCOPE-citations-drift-publish" "$notices_dir" "qpk citations --write" "$qpk" publish --check
+expect_blocked "SCOPE-citations-apply-refresh" "$notices_dir" "refreshed CITATIONS.md" "$qpk" publish --apply --tag-only
+git_fixture "$notices_dir" add CITATIONS.md
+git_fixture "$notices_dir" commit -qm "commit refreshed citations"
+expect_pass "SCOPE-citations-after-refresh-publish" "$notices_dir" "$qpk" publish --check
+
 zero_notices="$work/scope-notices-zero-deps"
 make_pub_tree_repo "$zero_notices"
 printf '# Third-Party Software Notices\n\nStale leftover notice from removed dep.\n' > "$zero_notices/THIRD_PARTY_NOTICES.md"
 commit_pub_repo "$zero_notices"
 expect_blocked "SCOPE-notices-stale-zero-deps-publish" "$zero_notices" "THIRD_PARTY_NOTICES.md" "$qpk" publish --check
+
+zero_citations="$work/scope-citations-zero-deps"
+make_pub_tree_repo "$zero_citations"
+printf '# Citations\n\nStale leftover citation from removed dep.\n' > "$zero_citations/CITATIONS.md"
+commit_pub_repo "$zero_citations"
+expect_blocked "SCOPE-citations-stale-zero-deps-publish" "$zero_citations" "CITATIONS.md" "$qpk" publish --check
 
 # 6i. N5: Empty SPDX value (`SPDX-License-Identifier:` with nothing after `:`) -> recorded as UNKNOWN and blocked.
 empty_spdx="$work/scope-empty-spdx"
@@ -864,10 +900,11 @@ make_metal_cuda_lock pub-dep-app libs dep quicksilver-ai/quicksilver "$PIN_SHA" 
 seal_lock "$tsec_dir"
 cp "$tsec_dir/quickpack.lock" "$tsec_dir/.quickpack/.qpk-lock"
 (cd "$tsec_dir" && "$qpk" notices --write --endpoint metal --device apple-m4 >/dev/null 2>&1)
-git_fixture "$tsec_dir" add quickpack.lock THIRD_PARTY_NOTICES.md
+(cd "$tsec_dir" && "$qpk" citations --write --endpoint metal --device apple-m4 >/dev/null 2>&1)
+git_fixture "$tsec_dir" add quickpack.lock THIRD_PARTY_NOTICES.md CITATIONS.md
 git_fixture "$tsec_dir" commit -qm "metal+cuda lock with distinct digests"
 
-for sub_cmd in "publish --check" "licenses" "notices" "scan"; do
+for sub_cmd in "publish --check" "licenses" "notices" "citations" "scan"; do
     tlog="$work/tsec-4a-${sub_cmd%% *}.log"
     trc=0
     # shellcheck disable=SC2086
@@ -882,8 +919,8 @@ for sub_cmd in "publish --check" "licenses" "notices" "scan"; do
     fi
 done
 
-# 7b. Missing target section (`--endpoint cpu --device apple-m4`): ALL four commands refuse with NoSectionForBackend.
-for sub_cmd in "publish --check" "licenses" "notices" "scan"; do
+# 7b. Missing target section (`--endpoint cpu --device apple-m4`): ALL five commands refuse with NoSectionForBackend.
+for sub_cmd in "publish --check" "licenses" "notices" "citations" "scan"; do
     # shellcheck disable=SC2086
     expect_blocked "T-SEC-4b-${sub_cmd%% *}" "$tsec_dir" "no lock section for cpu/macos/arm64" "$qpk" $sub_cmd --endpoint cpu --device apple-m4
 done

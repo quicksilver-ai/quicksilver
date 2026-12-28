@@ -2378,6 +2378,129 @@ pub fn writeNoticesFile(allocator: Allocator, path: []const u8, data: []const u8
     return fsopen.replaceFile(allocator, pdir.fd, leaf, data, .{ .source = .project, .max_bytes = 0 });
 }
 
+fn readNoticesFileOptional(allocator: Allocator, path: []const u8) fsopen.Error!?[]u8 {
+    if (path.len == 0 or std.mem.indexOfScalar(u8, path, 0) != null) return fsopen.Error.PathEscape;
+    if (path[0] != '/') {
+        return fsopen.readOptional(allocator, fsopen.CWD, path, .{
+            .source = .project,
+            .max_bytes = license.LICENSE_FILE_MAX_BYTES,
+        });
+    }
+    var segs = std.mem.splitScalar(u8, path[1..], '/');
+    while (segs.next()) |seg| {
+        if (std.mem.eql(u8, seg, "..")) return fsopen.Error.PathEscape;
+    }
+    if (path[path.len - 1] == '/') return fsopen.Error.NotRegular;
+    const slash = std.mem.lastIndexOfScalar(u8, path, '/') orelse return fsopen.Error.PathEscape;
+    const parent = if (slash == 0) "/" else path[0..slash];
+    const leaf = path[slash + 1 ..];
+    if (!fsopen.isSafePathComponent(leaf)) return fsopen.Error.PathEscape;
+    var pdir = try fsopen.openDir(allocator, fsopen.CWD, parent, .{ .source = .typed, .max_bytes = 0 });
+    defer pdir.close();
+    return fsopen.readOptional(allocator, pdir.fd, leaf, .{
+        .source = .project,
+        .max_bytes = license.LICENSE_FILE_MAX_BYTES,
+    });
+}
+
+/// Writes `data` to `path` via `writeNoticesFile` only when the existing regular file is
+/// missing or differs byte-for-byte (preserving mtime on no-op refreshes). Symlinks and
+/// non-regular files fail closed without touching the target.
+pub fn writeFileIfChanged(allocator: Allocator, path: []const u8, data: []const u8) fsopen.Error!bool {
+    const existing = try readNoticesFileOptional(allocator, path);
+    defer if (existing) |e| allocator.free(e);
+    if (existing) |cur| {
+        if (std.mem.eql(u8, cur, data)) return false;
+    }
+    try writeNoticesFile(allocator, path, data);
+    return true;
+}
+
+pub const AttributionSyncResult = struct {
+    notices_written: bool = false,
+    citations_written: bool = false,
+};
+
+fn joinProjectRootFileAlloc(allocator: Allocator, project_root: []const u8, fname: []const u8) Allocator.Error![]u8 {
+    const clean = std.mem.trimEnd(u8, project_root, "/");
+    if (clean.len == 0 or std.mem.eql(u8, clean, ".")) return allocator.dupe(u8, fname);
+    return std.fmt.allocPrint(allocator, "{s}/{s}", .{ clean, fname });
+}
+
+/// Single owner for refreshing `THIRD_PARTY_NOTICES.md` and `CITATIONS.md` in a project
+/// directory (`project_root` = `"."` or absolute worktree package path).
+/// - When `entries.len > 0`, generates both files deterministically and writes each only when changed.
+/// - When `entries.len == 0`, updates an existing regular file to the canonical empty form
+///   (and leaves absent files absent unless `create_if_empty` is true).
+pub fn syncProjectAttributionFiles(
+    allocator: Allocator,
+    io: std.Io,
+    project_root: []const u8,
+    project_name: []const u8,
+    project_version: ?[]const u8,
+    manifest_opt: ?*const manifest.Manifest,
+    st_opt: ?*const store.Store,
+    entries: []const manifest.LockEntry,
+    create_if_empty: bool,
+) !AttributionSyncResult {
+    const notices_path = try joinProjectRootFileAlloc(allocator, project_root, license.NOTICES_FILE);
+    defer allocator.free(notices_path);
+    const citations_path = try joinProjectRootFileAlloc(allocator, project_root, license.CITATIONS_FILE);
+    defer allocator.free(citations_path);
+
+    var res: AttributionSyncResult = .{};
+
+    if (entries.len == 0) {
+        const existing_notices = try readNoticesFileOptional(allocator, notices_path);
+        defer if (existing_notices) |e| allocator.free(e);
+        if (existing_notices != null or create_if_empty) {
+            const expected = try license.generateNoticesEmpty(allocator, project_name, project_version);
+            defer allocator.free(expected);
+            if (existing_notices == null or !std.mem.eql(u8, existing_notices.?, expected)) {
+                try writeNoticesFile(allocator, notices_path, expected);
+                res.notices_written = true;
+            }
+        }
+
+        const existing_citations = try readNoticesFileOptional(allocator, citations_path);
+        defer if (existing_citations) |e| allocator.free(e);
+        if (existing_citations != null or create_if_empty) {
+            const expected = try license.generateCitationsEmpty(allocator, project_name, project_version);
+            defer allocator.free(expected);
+            if (existing_citations == null or !std.mem.eql(u8, existing_citations.?, expected)) {
+                try writeNoticesFile(allocator, citations_path, expected);
+                res.citations_written = true;
+            }
+        }
+        return res;
+    }
+
+    const st = st_opt orelse return error.NotInstalled;
+    const notices_md = try manifest.generateNoticesForEntries(
+        allocator,
+        io,
+        st,
+        project_name,
+        project_version,
+        entries,
+    );
+    defer allocator.free(notices_md);
+    const citations_md = try manifest.generateCitationsForEntries(
+        allocator,
+        io,
+        st,
+        project_name,
+        project_version,
+        manifest_opt,
+        entries,
+    );
+    defer allocator.free(citations_md);
+
+    res.notices_written = try writeFileIfChanged(allocator, notices_path, notices_md);
+    res.citations_written = try writeFileIfChanged(allocator, citations_path, citations_md);
+    return res;
+}
+
 pub fn makeUniqueStagingDirIn(
     allocator: Allocator,
     io: std.Io,
@@ -10387,8 +10510,8 @@ pub fn installTransactional(
     try verifyGenerationEntries(allocator, stage, working_lock.entries.items, triple.os, null);
     if (!options.lock_only and !options.report_skipped_builds) _ = printNotBuilt("qpk", working_lock.entries.items, &stage_receipt);
 
-    // Remove any stale `.quickpack/THIRD_PARTY_NOTICES.md` carried over from an older store
-    // (notices are generated at `qpk notices` / `qpk publish`, never written during install).
+    // Remove any stale `.quickpack/THIRD_PARTY_NOTICES.md` or `.quickpack/CITATIONS.md`
+    // carried over from an older store (attribution files live at the project root, never inside `.quickpack/`).
     {
         var opened_stage = try store.Store.openRoot(a, stage);
         defer opened_stage.deinit(a);
@@ -10398,11 +10521,13 @@ pub fn installTransactional(
             .wrong_type => return FetchError.PathEscape,
             .unreadable => return FetchError.IoFailed,
         };
-        const stale_notices = fsopen.statOptional(a, stage_store.fd, "THIRD_PARTY_NOTICES.md", .{ .source = .project, .max_bytes = 0 }, .file) catch {
-            return storeErr(store.OpenError.IoFailed);
-        };
-        if (stale_notices != null) {
-            try unlinkatWithWritableParent(stage_store.fd, "THIRD_PARTY_NOTICES.md", false);
+        for ([_][:0]const u8{ license.NOTICES_FILE, license.CITATIONS_FILE }) |stale_name| {
+            const stale_attr = fsopen.statOptional(a, stage_store.fd, stale_name, .{ .source = .project, .max_bytes = 0 }, .file) catch {
+                return storeErr(store.OpenError.IoFailed);
+            };
+            if (stale_attr != null) {
+                try unlinkatWithWritableParent(stage_store.fd, stale_name, false);
+            }
         }
     }
 
@@ -13073,5 +13198,37 @@ test "error-path: openGenerationWrite, openGenerationRead, recoverProject, recon
             try verifyFrozenSectionReleasePins(a, io_h, &empty_sec, .{ .os = "macos", .arch = "arm64", .backend = "cpu" }, false, null, .{});
         }
     }.runAll, .{io});
+    try std.testing.expect(runs >= 2);
+}
+
+test "error-path: readNoticesFileOptional, writeFileIfChanged, joinProjectRootFileAlloc, syncProjectAttributionFiles" {
+    const qsgate = @import("qsgate");
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root_abs = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root_abs);
+    const out_file = try std.fmt.allocPrint(gpa, "{s}/sample.md", .{root_abs});
+    defer gpa.free(out_file);
+
+    try std.testing.expect(try writeFileIfChanged(gpa, out_file, "hello\n"));
+    try std.testing.expect(!(try writeFileIfChanged(gpa, out_file, "hello\n")));
+    try std.testing.expect(try writeFileIfChanged(gpa, out_file, "updated\n"));
+    const read_back = (try readNoticesFileOptional(gpa, out_file)).?;
+    defer gpa.free(read_back);
+    try std.testing.expectEqualStrings("updated\n", read_back);
+
+    const runs = try qsgate.run(struct {
+        fn body(a: Allocator, io_h: std.Io, proj_root: []const u8, file_p: []const u8) !void {
+            const joined = try joinProjectRootFileAlloc(a, proj_root, license.CITATIONS_FILE);
+            a.free(joined);
+            const cur = try readNoticesFileOptional(a, file_p);
+            if (cur) |c| a.free(c);
+            _ = try writeFileIfChanged(a, file_p, "updated\n");
+            _ = try syncProjectAttributionFiles(a, io_h, proj_root, "demo", "0.1.0", null, null, &.{}, true);
+        }
+    }.body, .{ io, root_abs, out_file });
     try std.testing.expect(runs >= 2);
 }
