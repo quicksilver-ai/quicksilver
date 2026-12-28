@@ -24,7 +24,6 @@ pub const MoeGroupParams = routing_abi.MoeGroupParams;
 pub const MoeDedupParams = routing_abi.MoeDedupParams;
 pub const HeadPickTopHParams = routing_abi.HeadPickTopHParams;
 pub const HeadPickTop4x64Params = routing_abi.HeadPickTop4x64Params;
-pub const HeadVerifyParams = routing_abi.HeadVerifyParams;
 pub const PackW2BitQ8Params = routing_abi.PackW2BitQ8Params;
 
 // ── 1. Deterministic MoE Grouping + M-Tile Worklists (`pf_gemm_moe_group`) ──
