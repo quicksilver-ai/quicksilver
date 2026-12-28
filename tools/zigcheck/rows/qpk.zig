@@ -1009,7 +1009,7 @@ test "QPK-MANIFEST-1: a command does not write a whole new text over a manifest"
         try th.expectCleanParse(a, case[0]);
         var r = try zc.checkSource(a, "packages/quickpack/src/main.zig", case[0], &single, th.NO_ALLOW);
         defer r.deinit(a);
-        try std.testing.expectEqual(case[1], r.findings.items.len);
+        try std.testing.expectEqual(case[1], th.countFindings(&r, row.id));
     }
 }
 
@@ -1029,7 +1029,7 @@ test "QPK-MANIFEST-2: only manifest_edit writes a new text into quickpack.yaml" 
     }) |case| {
         var r = try zc.checkSource(a, case[0], source, &single, th.NO_ALLOW);
         defer r.deinit(a);
-        try std.testing.expectEqual(case[1], r.findings.items.len);
+        try std.testing.expectEqual(case[1], th.countFindings(&r, row.id));
     }
 }
 
@@ -1052,7 +1052,7 @@ test "QPK-MANIFEST-3: a direct replace of quickpack.yaml is refused in every fil
             defer a.free(path);
             var r = try zc.checkSource(a, path, case[0], &single, th.NO_ALLOW);
             defer r.deinit(a);
-            try std.testing.expectEqual(case[1], r.findings.items.len);
+            try std.testing.expectEqual(case[1], th.countFindings(&r, row.id));
         }
     }
 }

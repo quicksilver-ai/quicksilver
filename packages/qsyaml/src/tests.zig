@@ -473,7 +473,7 @@ test "qsyaml: Psych ScalarScanner separator-stripped ints, symbols, and timestam
 
 test "a key knows the last line of its value" {
     const text = "a: 1  # c\n" ++ // 1
-        "b:\n- x\n- y: 1\n  z: 2\n\n# after b\n" ++ // 2 to 7
+        "b:\n- x\n- w: 1\n  z: 2\n\n# after b\n" ++ // 2 to 7
         "c:\n  # first\n  d: {k: [1, 2]}\n  e: |\n    # text\n\n    more\n\n  # after e\n" ++ // 8 to 16
         "f: |+\n  x\n\n" ++ // 17 to 19
         "g:\n  - |-\n    x\n\n  -\n    h: 1\n" ++ // 20 to 25

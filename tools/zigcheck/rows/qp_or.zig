@@ -319,6 +319,13 @@ pub const rows = [_]Row{
                 .remover = "none: notices preflight check",
             },
             .{
+                .site = .{ .path = "packages/quickpack/src/manifest_edit.zig", .decl = "textOf" },
+                .name = "ManifestNotFound",
+                .count = 1,
+                .reason = "emits domain ManifestNotFound when there is no quickpack.yaml to change",
+                .remover = "none: domain absent error producer",
+            },
+            .{
                 .site = .{ .path = "packages/quickpack/src/patch_command.zig", .decl = "capture" },
                 .name = "NotDir",
                 .count = 2,
@@ -1263,6 +1270,13 @@ pub const rows = [_]Row{
                 .count = 1,
                 .reason = "best-effort display version lookup returns null on non-OOM manifest errors",
                 .remover = "none: CLI display-only version helper",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/manifest_edit.zig", .decl = "firstDifference" },
+                .name = "catch",
+                .count = 1,
+                .reason = "an edited text that qpk cannot read is a difference, named by its error; `checked` refuses it",
+                .remover = "none: the comparison reports, its caller refuses",
             },
             .{
                 .site = .{ .path = "packages/quickpack/src/patch_probe.zig", .decl = "main" },

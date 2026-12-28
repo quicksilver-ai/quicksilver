@@ -49,16 +49,20 @@ pub fn editAlloc(a: Allocator, current: []const u8, base: *const Manifest, targe
 
 /// The new text for the manifest that `gen` has read, for the changes that made `m` of it.
 pub fn proposeAlloc(a: Allocator, gen: *const Generation, m: *const Manifest) ![]u8 {
-    const text = (try gen.manifest()) orelse return error.ManifestNotFound;
+    const text = try textOf(gen);
     var base = try Manifest.parseFromYaml(a, text);
     defer base.deinit();
     return editAlloc(a, text, &base, m);
 }
 
+fn textOf(gen: *const Generation) ![]const u8 {
+    return (try gen.manifest()) orelse error.ManifestNotFound;
+}
+
 /// Writes `proposed` from `proposeAlloc`. If somebody saved the file after `gen` read it, the same
 /// change goes into that text.
 pub fn write(a: Allocator, gen: *const Generation, proposed: []const u8, renamed: *bool) !void {
-    const before = (try gen.manifest()) orelse return error.ManifestNotFound;
+    const before = try textOf(gen);
     const now = try gen.currentManifestAlloc();
     defer if (now) |n| gen.allocator.free(n);
     const current = now orelse before;
@@ -111,7 +115,8 @@ fn keepSettings(a: Allocator, dep: *DepSpec, old: *const DepSpec, own_build: boo
     var kept = try old.clone(a);
     defer kept.deinit(a);
     inline for (.{ "archive_limits", "optional", "source_only", "size", "endpoints", "adapter_recipe", "adapter_overlay", "patches", "entrypoints" }) |field| {
-        std.mem.swap(@TypeOf(@field(dep, field)), &@field(dep, field), &@field(kept, field));
+        const own = fieldPtr(dep, field);
+        std.mem.swap(@TypeOf(own.*), own, fieldPtr(&kept, field));
     }
     const same_version = same(dep.version, old.version) and same(dep.rev, old.rev);
     if (same_version and dep.sha256 == null) std.mem.swap(?[]u8, &dep.sha256, &kept.sha256);
@@ -140,13 +145,14 @@ fn step(s: Allocator, text: []const u8, after_text: []const u8, old: ?*const Dep
     var only_settings = true;
     var rest_is_ours = true;
     inline for (@typeInfo(DepSpec).@"struct".field_names) |field| {
-        const to = @field(dep, field);
-        const is_new = same(@field(theirs, field), to);
-        if (same(@field(o, field), to)) {
-            rest_is_ours = rest_is_ours and is_new;
+        const from = fieldPtr(o, field).*;
+        const to = fieldPtr(dep, field).*;
+        const now = fieldPtr(theirs, field).*;
+        if (same(from, to)) {
+            rest_is_ours = rest_is_ours and same(now, to);
         } else {
-            if (!is_new and !same(@field(theirs, field), @field(o, field))) return error.ManifestChangedMeanwhile;
-            @field(want, field) = to;
+            if (!same(now, to) and !same(now, from)) return error.ManifestChangedMeanwhile;
+            fieldPtr(&want, field).* = to;
             only_settings = only_settings and isSetting(field);
         }
     }
@@ -181,7 +187,7 @@ fn firstDifference(s: Allocator, text: []const u8, was: *const Manifest, name: [
     };
     inline for (@typeInfo(Manifest).@"struct".field_names) |field| {
         if (comptime std.mem.eql(u8, field, "deps")) continue;
-        if (!same(@field(was, field), @field(got, field))) return field;
+        if (!same(fieldPtr(was, field).*, fieldPtr(&got, field).*)) return field;
     }
     for (was.deps.items) |*dep| {
         if (std.mem.eql(u8, dep.name, name)) continue;
@@ -193,16 +199,20 @@ fn firstDifference(s: Allocator, text: []const u8, was: *const Manifest, name: [
     const found = got.findDepConst(name) orelse return if (want == null) null else name;
     const dep = want orelse return name;
     inline for (@typeInfo(DepSpec).@"struct".field_names) |field| {
-        if (!same(@field(dep, field), @field(found, field))) return field;
+        if (!same(fieldPtr(dep, field).*, fieldPtr(found, field).*)) return field;
     }
     return null;
 }
 
+/// The field `name` of the struct or union that `x` points to.
+fn fieldPtr(x: anytype, comptime name: []const u8) @TypeOf(&@field(x, name)) {
+    return &@field(x, name);
+}
+
 /// Equal in every field. A new field of any of these types takes part without a change here.
 fn same(x: anytype, y: @TypeOf(x)) bool {
-    const T = @TypeOf(x);
-    if (T == Allocator) return true;
-    switch (@typeInfo(T)) {
+    if (@TypeOf(x) == Allocator) return true;
+    switch (@typeInfo(@TypeOf(x))) {
         .void => return true,
         .optional => return if (x) |v| same(v, y orelse return false) else y == null,
         .pointer, .array => {
@@ -213,18 +223,18 @@ fn same(x: anytype, y: @TypeOf(x)) bool {
         .@"union" => {
             if (std.meta.activeTag(x) != std.meta.activeTag(y)) return false;
             switch (x) {
-                inline else => |v, tag| return same(v, @field(y, @tagName(tag))),
+                inline else => |v, tag| return same(v, fieldPtr(&y, @tagName(tag)).*),
             }
         },
         .@"struct" => |info| {
-            if (@hasDecl(T, "getPtr")) {
+            if (@hasDecl(@TypeOf(x), "getPtr")) {
                 if (x.count() != y.count()) return false;
                 for (x.keys(), x.values()) |k, v| if (!same(v, y.get(k) orelse return false)) return false;
                 return true;
             }
             // A list: its capacity does not count.
-            if (@hasField(T, "items")) return same(x.items, y.items);
-            inline for (info.field_names) |field| if (!same(@field(x, field), @field(y, field))) return false;
+            if (@hasField(@TypeOf(x), "items")) return same(x.items, y.items);
+            inline for (info.field_names) |field| if (!same(fieldPtr(&x, field).*, fieldPtr(&y, field).*)) return false;
             return true;
         },
         else => return x == y,
@@ -361,11 +371,11 @@ const Edits = struct {
         var text = self.text;
         inline for (SETTINGS) |setting| {
             const changed = inline for (setting.fields) |f| {
-                if (!same(@field(old, f), @field(new, f))) break true;
+                if (!same(fieldPtr(old, f).*, fieldPtr(new, f).*)) break true;
             } else false;
             // A new `version:` takes the place of the old `rev:`, and the other way round.
             const gone = comptime std.mem.eql(u8, setting.fields[0], "version") or std.mem.eql(u8, setting.fields[0], "rev");
-            if (changed and !(gone and @field(new, setting.fields[0]) == null)) {
+            if (changed and !(gone and fieldPtr(new, setting.fields[0]).* == null)) {
                 const file = try Text.init(self.s, text);
                 const section = file.section(new.name) orelse return null;
                 if (section.map.flow) return null;
@@ -806,12 +816,13 @@ test "error-path: addWhileSaved" {
 
 test "error-path: editedBy" {
     const qsgate = @import("qsgate");
-    for ([_]*const fn (*Manifest) anyerror!void{ test_changes.patchShort, test_changes.newVersion, test_changes.otherKind }) |change| {
-        const runs = try qsgate.run(struct {
-            fn body(a: Allocator, how: *const fn (*Manifest) anyerror!void) !void {
-                a.free(try editedBy(a, TEST_FILE, how));
+    const runs = try qsgate.run(struct {
+        fn body(a: Allocator) !void {
+            for ([_]*const fn (*Manifest) anyerror!void{ test_changes.patchShort, test_changes.newVersion, test_changes.otherKind }) |change| {
+                const got = try editedBy(a, TEST_FILE, change);
+                a.free(got);
             }
-        }.body, .{change});
-        try std.testing.expect(runs >= 2);
-    }
+        }
+    }.body, .{});
+    try std.testing.expect(runs >= 2);
 }
