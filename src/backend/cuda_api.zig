@@ -51,6 +51,57 @@ pub const Compiler = struct {
     nvrtcGetPTX: *const fn (H, [*]u8) callconv(.c) c_int,
 };
 
+pub const CubinCompiler = struct {
+    nvrtcCreateProgram: *const fn (*H, Z, Z, c_int, ?H, ?H) callconv(.c) c_int,
+    nvrtcDestroyProgram: *const fn (*H) callconv(.c) c_int,
+    nvrtcCompileProgram: *const fn (H, c_int, [*]const Z) callconv(.c) c_int,
+    nvrtcGetCUBINSize: *const fn (H, *usize) callconv(.c) c_int,
+    nvrtcGetCUBIN: *const fn (H, [*]u8) callconv(.c) c_int,
+};
+
+pub const elf_ei_class: usize = 4;
+pub const elf_ei_data: usize = 5;
+pub const elf_class_64: u8 = 2;
+pub const elf_data_2lsb: u8 = 1;
+pub const elf_machine_cuda: u16 = 190;
+pub const elf_sht_progbits: u32 = 1;
+pub const elf_sht_nobits: u32 = 8;
+
+pub const Elf64Header = extern struct {
+    e_ident: [16]u8,
+    e_type: u16,
+    e_machine: u16,
+    e_version: u32,
+    e_entry: u64,
+    e_phoff: u64,
+    e_shoff: u64,
+    e_flags: u32,
+    e_ehsize: u16,
+    e_phentsize: u16,
+    e_phnum: u16,
+    e_shentsize: u16,
+    e_shnum: u16,
+    e_shstrndx: u16,
+};
+
+pub const Elf64SectionHeader = extern struct {
+    sh_name: u32,
+    sh_type: u32,
+    sh_flags: u64,
+    sh_addr: u64,
+    sh_offset: u64,
+    sh_size: u64,
+    sh_link: u32,
+    sh_info: u32,
+    sh_addralign: u64,
+    sh_entsize: u64,
+};
+
+comptime {
+    std.debug.assert(@sizeOf(Elf64Header) == 64);
+    std.debug.assert(@sizeOf(Elf64SectionHeader) == 64);
+}
+
 threadlocal var message: [2048]u8 = @splat(0);
 pub fn lastError() []const u8 {
     return std.mem.sliceTo(&message, 0);

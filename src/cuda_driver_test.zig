@@ -179,19 +179,10 @@ test "CUDA driver: the completion thread frees the stream and the device after e
 
 /// Compiles `source` to a cubin for the GPU's own architecture, as `nvcc -cubin` does at build time.
 fn cubinOf(source: [*:0]const u8, arch: [*:0]const u8) ![]u8 {
-    const Rtc = struct {
-        nvrtcCreateProgram: *const fn (*?*anyopaque, [*:0]const u8, [*:0]const u8, c_int, ?*anyopaque, ?*anyopaque) callconv(.c) c_int,
-        nvrtcCompileProgram: *const fn (?*anyopaque, c_int, [*]const [*:0]const u8) callconv(.c) c_int,
-        nvrtcGetCUBINSize: *const fn (?*anyopaque, *usize) callconv(.c) c_int,
-        nvrtcGetCUBIN: *const fn (?*anyopaque, [*]u8) callconv(.c) c_int,
-        nvrtcDestroyProgram: *const fn (*?*anyopaque) callconv(.c) c_int,
-    };
-    const lib = std.c.dlopen("libnvrtc.so", .{ .LAZY = true }) orelse return error.NoNvrtc;
-    defer _ = std.c.dlclose(lib);
-    var rtc: Rtc = undefined;
-    inline for (comptime std.meta.fieldNames(Rtc)) |name|
-        @field(rtc, name) = @ptrCast(@alignCast(std.c.dlsym(lib, name) orelse return error.NoNvrtc));
-    var prog: ?*anyopaque = null;
+    const lib = cuda.api.open(&.{ "libnvrtc.so.12", "libnvrtc.so.13", "libnvrtc.so" }) catch return error.NoNvrtc;
+    defer cuda.api.close(lib);
+    const rtc = cuda.api.bind(cuda.api.CubinCompiler, lib) catch return error.NoNvrtc;
+    var prog: *anyopaque = undefined;
     try expectEqual(0, rtc.nvrtcCreateProgram(&prog, source, "cubin.cu", 0, null, null));
     defer _ = rtc.nvrtcDestroyProgram(&prog);
     try expectEqual(0, rtc.nvrtcCompileProgram(prog, 1, &.{arch}));

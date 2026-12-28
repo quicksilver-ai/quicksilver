@@ -6,7 +6,7 @@ const types = @import("../types.zig");
 const hal = @import("backend.zig");
 const raw_enc = @import("raw_encoder_vtable");
 const RawEncVt = raw_enc.Table(Error, hal.ReplayCmd, hal.ReplayBind, hal.ReplayPatchTensor);
-const api = @import("cuda_api.zig");
+pub const api = @import("cuda_api.zig");
 const check = api.check;
 const Error = types.Error;
 const H = *anyopaque;
@@ -372,20 +372,18 @@ const Module = struct {
 /// buffer, so that a truncated file cannot make the driver read other memory.
 fn checkCubin(image: []const u8) Error!void {
     const bad = error.PipelineCompileFailed;
-    const elf = std.elf;
-    if (image.len < @sizeOf(elf.Elf64_Ehdr) or !std.mem.eql(u8, image[0..4], "\x7fELF"))
+    if (image.len < @sizeOf(api.Elf64Header) or !std.mem.eql(u8, image[0..4], "\x7fELF"))
         return api.fail(bad, "not a cubin: no ELF header", .{});
-    const h = std.mem.bytesToValue(elf.Elf64_Ehdr, image[0..@sizeOf(elf.Elf64_Ehdr)]);
-    const em_cuda = 190;
-    if (image[elf.EI.CLASS] != elf.ELFCLASS64 or image[elf.EI.DATA] != elf.ELFDATA2LSB or @backingInt(h.e_machine) != em_cuda)
+    const h = std.mem.bytesToValue(api.Elf64Header, image[0..@sizeOf(api.Elf64Header)]);
+    if (image[api.elf_ei_class] != api.elf_class_64 or image[api.elf_ei_data] != api.elf_data_2lsb or h.e_machine != api.elf_machine_cuda)
         return api.fail(bad, "not a cubin: the ELF file is not for a CUDA GPU", .{});
-    if (h.e_shentsize != @sizeOf(elf.Elf64_Shdr) or !inside(image, h.e_shoff, @as(u64, h.e_shnum) * h.e_shentsize) or
+    if (h.e_shentsize != @sizeOf(api.Elf64SectionHeader) or !inside(image, h.e_shoff, @as(u64, h.e_shnum) * h.e_shentsize) or
         !inside(image, h.e_phoff, @as(u64, h.e_phnum) * h.e_phentsize))
         return api.fail(bad, "truncated cubin: a table ends past the file", .{});
     for (0..h.e_shnum) |i| {
         const at: usize = @intCast(h.e_shoff + i * h.e_shentsize);
-        const sh = std.mem.bytesToValue(elf.Elf64_Shdr, image[at..][0..@sizeOf(elf.Elf64_Shdr)]);
-        if (sh.sh_type != elf.SHT_NOBITS and !inside(image, sh.sh_offset, sh.sh_size))
+        const sh = std.mem.bytesToValue(api.Elf64SectionHeader, image[at..][0..@sizeOf(api.Elf64SectionHeader)]);
+        if (sh.sh_type != api.elf_sht_nobits and !inside(image, sh.sh_offset, sh.sh_size))
             return api.fail(bad, "truncated cubin: section {d} ends past the file", .{i});
     }
 }
@@ -1028,19 +1026,18 @@ test "cuda: a completion handler cannot wait or commit on its own stream, and ha
 }
 
 /// An ELF header and one section that covers `body` bytes after the section table.
-fn fakeCubin(comptime body: usize) [@sizeOf(std.elf.Elf64_Ehdr) + @sizeOf(std.elf.Elf64_Shdr) + body]u8 {
-    const elf = std.elf;
-    var h = std.mem.zeroes(elf.Elf64_Ehdr);
+fn fakeCubin(comptime body: usize) [@sizeOf(api.Elf64Header) + @sizeOf(api.Elf64SectionHeader) + body]u8 {
+    var h = std.mem.zeroes(api.Elf64Header);
     h.e_ident[0..4].* = "\x7fELF".*;
-    h.e_ident[elf.EI.CLASS] = elf.ELFCLASS64;
-    h.e_ident[elf.EI.DATA] = elf.ELFDATA2LSB;
-    h.e_machine = @fromBackingInt(190);
-    h.e_shoff = @sizeOf(elf.Elf64_Ehdr);
-    h.e_shentsize = @sizeOf(elf.Elf64_Shdr);
+    h.e_ident[api.elf_ei_class] = api.elf_class_64;
+    h.e_ident[api.elf_ei_data] = api.elf_data_2lsb;
+    h.e_machine = api.elf_machine_cuda;
+    h.e_shoff = @sizeOf(api.Elf64Header);
+    h.e_shentsize = @sizeOf(api.Elf64SectionHeader);
     h.e_shnum = 1;
-    var sh = std.mem.zeroes(elf.Elf64_Shdr);
-    sh.sh_type = elf.SHT_PROGBITS;
-    sh.sh_offset = @sizeOf(elf.Elf64_Ehdr) + @sizeOf(elf.Elf64_Shdr);
+    var sh = std.mem.zeroes(api.Elf64SectionHeader);
+    sh.sh_type = api.elf_sht_progbits;
+    sh.sh_offset = @sizeOf(api.Elf64Header) + @sizeOf(api.Elf64SectionHeader);
     sh.sh_size = body;
     return std.mem.toBytes(h) ++ std.mem.toBytes(sh) ++ @as([body]u8,@splat(0));
 }
@@ -1072,10 +1069,10 @@ test "cuda: a cubin that is cut short, foreign or asked for precise maths never 
     const good = fakeCubin(8);
     for (0..good.len) |n| try std.testing.expectError(error.PipelineCompileFailed,compile(d,.cubin,good[0..n],"k1",.fast));
     var foreign = good;
-    foreign[@offsetOf(std.elf.Elf64_Ehdr,"e_machine")] = 62; // x86-64
+    foreign[@offsetOf(api.Elf64Header,"e_machine")] = 62; // x86-64
     try std.testing.expectError(error.PipelineCompileFailed,compile(d,.cubin,&foreign,"k1",.fast));
     var huge = good;
-    @memset(huge[@offsetOf(std.elf.Elf64_Ehdr,"e_shoff")..][0..8],0xff);
+    @memset(huge[@offsetOf(api.Elf64Header,"e_shoff")..][0..8],0xff);
     try std.testing.expectError(error.PipelineCompileFailed,compile(d,.cubin,&huge,"k1",.fast));
     try std.testing.expectError(error.PipelineCompileFailed,compile(d,.cubin,&good,"k1",.precise));
     try std.testing.expectEqual(@as(u32,0),FakeDriver.module_loads);
