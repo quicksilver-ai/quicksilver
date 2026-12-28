@@ -218,7 +218,7 @@ pub const HttpServer = struct {
                 .retry_immediate => continue,
                 .ignore_connection => return .none,
                 .backoff_transient => return .{ .failed = null },
-                .log_and_backoff => return .{ .failed = std.enums.tagName(std.posix.E, e) orelse "unknown error" },
+                .log_and_backoff => return .{ .failed = std.enums.tagName(@TypeOf(e), e) orelse "unknown error" },
             }
         }
     }

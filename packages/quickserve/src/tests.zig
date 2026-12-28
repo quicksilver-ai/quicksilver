@@ -6079,6 +6079,7 @@ test "http (#1618 point 2): unauthenticated GET /health with huge Content-Length
         .port = 0,
         .max_connections = 2,
         .max_body_bytes = 4096,
+        .finish_idle_timeout_ms = 100,
         .api_key = "secret-key",
         .diag_sink = &g_quiet_sink,
     });
@@ -6127,6 +6128,8 @@ test "http (#1618 point 2): unauthenticated GET /health with huge Content-Length
     try std.testing.expect(containsIgnoreCase(r1, "connection: close"));
     try std.testing.expect(std.mem.startsWith(u8, r2, "HTTP/1.1 400"));
     try std.testing.expect(containsIgnoreCase(r2, "connection: close"));
+    // s1 and s2 stay open, but the server gives their slots back after `finish_idle_timeout_ms` (#1969).
+    try waitForConnectionCount(&srv, 0);
 
     // Attacker 3: small non-zero Content-Length on GET /health must also fail closed immediately.
     const s3 = try addr.connect(io, .{ .mode = .stream });
@@ -6145,8 +6148,7 @@ test "http (#1618 point 2): unauthenticated GET /health with huge Content-Length
         try std.testing.expect(containsIgnoreCase(r3, "connection: close"));
     }
 
-    // Even with s1/s2/s3 client FDs still open locally, the server must have closed its side
-    // and freed both connection slots so an authenticated client succeeds immediately.
+    // With s1 and s2 still open locally, an authenticated client succeeds.
     {
         var r_auth = try sendRawHttp(gpa, io, port, "GET", "/v1/models", null, "secret-key");
         defer r_auth.deinit(gpa);
@@ -8591,17 +8593,11 @@ const ConnServer = struct {
     }
 
     fn liveConnections(self: *ConnServer) u32 {
-        self.srv.mu.lockUncancelable(std.testing.io);
-        defer self.srv.mu.unlock(std.testing.io);
-        return self.srv.active_connections;
+        return connectionCount(&self.srv);
     }
 
     fn waitForConnections(self: *ConnServer, want: u32) !void {
-        const deadline_ms = testNowMs() + 5_000;
-        while (self.liveConnections() != want) {
-            if (testNowMs() >= deadline_ms) return error.TestUnexpectedResult;
-            testSleepMs(2);
-        }
+        return waitForConnectionCount(&self.srv, want);
     }
 
     fn waitHealthy(self: *ConnServer, limit_ms: i64) !void {
@@ -8614,6 +8610,20 @@ const ConnServer = struct {
         return error.TestUnexpectedResult;
     }
 };
+
+fn connectionCount(srv: *qs.HttpServer) u32 {
+    srv.mu.lockUncancelable(std.testing.io);
+    defer srv.mu.unlock(std.testing.io);
+    return srv.active_connections;
+}
+
+fn waitForConnectionCount(srv: *qs.HttpServer, want: u32) !void {
+    const deadline_ms = testNowMs() + 5_000;
+    while (connectionCount(srv) != want) {
+        if (testNowMs() >= deadline_ms) return error.TestUnexpectedResult;
+        testSleepMs(2);
+    }
+}
 
 fn testNowMs() i64 {
     return std.Io.Clock.awake.now(std.testing.io).toMilliseconds();

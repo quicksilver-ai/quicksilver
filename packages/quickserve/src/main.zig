@@ -84,7 +84,8 @@ fn handleStopLimit(_: std.posix.SIG) callconv(.c) void {
     const line = std.fmt.comptimePrint("qsrv: stop took longer than {d} s; ending with unfinished requests\n", .{STOP_LIMIT_S});
     // Only if stderr takes the line at once.
     var pfd = [_]std.posix.pollfd{.{ .fd = std.posix.STDERR_FILENO, .events = std.posix.POLL.OUT, .revents = 0 }};
-    if (std.c.poll(&pfd, 1, 0) > 0 and (pfd[0].revents & std.posix.POLL.OUT) != 0) {
+    const ready = std.posix.poll(&pfd, 0) catch 0;
+    if (ready > 0 and (pfd[0].revents & std.posix.POLL.OUT) != 0) {
         _ = std.c.write(std.posix.STDERR_FILENO, line, line.len);
     }
     std.c._exit(1);

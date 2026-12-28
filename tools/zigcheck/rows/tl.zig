@@ -224,7 +224,7 @@ pub const rows = [_]Row{
                 .remover = "none: std.Thread.spawn worker thread",
             },
             .{
-                .site = .{ .path = "packages/quickserve/src/tests.zig", .decl = "ConnServer.start" },
+                .site = .{ .path = "packages/quickserve/src/tests.zig", .decl = "ConnServer.startNamed" },
                 .name = "spawn",
                 .count = 1,
                 .reason = "test-only server thread uses std.Thread.spawn (not a child process)",
