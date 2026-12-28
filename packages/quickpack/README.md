@@ -154,9 +154,9 @@ $ qpk install
 qpk: done (2 package(s) installed, wrote quickpack.lock)
 ```
 
-`qpk approve` shows the command but does not ask. Read the `build:` line first. It is in the package's `quickpack.yaml`. For a `backend:` package, it is in your own `quickpack.yaml`.
+`qpk approve` shows the command but does not ask. Read the `build:` line first. It is in the package's `quickpack.yaml`. For a `backend:` package, it is in your own `quickpack.yaml`. If an [adapter](../../docs/QUICKPACK-ADAPTERS.md) sets variables for the build, the question of `qpk install` and the output of `qpk approve` also show each variable, on its own `env:` line.
 
-An approval covers these files, this command, the patches, the kind of computer and the variable `PATH`. If one of them changes, `qpk` needs a new approval. An approval is valid for all projects that use the same `~/.quickpack` folder, or the same `QUICKPACK_HOME`.
+An approval covers these files, this command, the patches, the variables of the adapter, the kind of computer and the variable `PATH`. If one of them changes, `qpk` needs a new approval. An approval is valid for all projects that use the same `~/.quickpack` folder, or the same `QUICKPACK_HOME`.
 
 ### Share a project
 
