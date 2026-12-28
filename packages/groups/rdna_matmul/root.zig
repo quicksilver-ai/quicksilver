@@ -2,7 +2,7 @@
 //! `quickgroup-rdna-matmul` — Native AMD RDNA assembly matrix multiplication kernels (#207).
 //!
 //! Covers Qwen4 chunked prefill GEMMs (`C <= 512`) for `gfx1151` (Strix Halo, RDNA 3.5) and
-//! `gfx1201` (RDNA 4, build-and-inspect only until physical RDNA 4 hardware is available).
+//! `gfx1201` (RDNA 4; 63fd4bb decode kernels verified on live R9700 hardware via `scripts/run-rdna-plasm63-gfx1201-parity.sh`).
 
 const std = @import("std");
 const common_header = @import("quickgroup_common_header");
@@ -716,6 +716,17 @@ pub const DECODE_MATMUL_PLASM63_SPECS = [_]DecodeMatmulSingleChipSpec{
     .{ .entry = "k_gemv_bf16_b4_fast", .kernarg_bytes = 48, .lds_bytes = 64, .wg_size = 128, .rel_path = "kernels/gfx1151/k_gemv_bf16_b4_fast.s", .asm_src = @embedFile("kernels/gfx1151/k_gemv_bf16_b4_fast.s") },
     .{ .entry = "k_gemv_q5k_b4", .kernarg_bytes = 48, .lds_bytes = 0, .wg_size = 32, .rel_path = "kernels/gfx1151/k_gemv_q5k_b4.s", .asm_src = @embedFile("kernels/gfx1151/k_gemv_q5k_b4.s") },
     .{ .entry = "k_head_pick_toph", .kernarg_bytes = 48, .lds_bytes = 8208, .wg_size = 64, .rel_path = "kernels/gfx1151/k_head_pick_toph.s", .asm_src = @embedFile("kernels/gfx1151/k_head_pick_toph.s") },
+    // Modern `ROCm/plasm` `63fd4bb` `gfx1201` decode GEMV & LM-head kernels (R9700 parity).
+    // IMPORTANT (4-row contract): every `*_b4*` kernel below ALWAYS reads 4 input rows and writes
+    // 4 output rows at `0..3 * stride` regardless of active `B <= 4`; callers MUST size input and
+    // output buffers for at least 4 rows (for `k_lmhead_q4_0_b4_r128`, 4 partial-value and 4
+    // partial-index rows of `n_chunks` entries each). BF16 projections (`K % 1024 == 0`) use
+    // `k_gemv_bf16_b8_fast` uniformly across `B = 1..8` on `gfx1201` so row arithmetic is identical
+    // across plain, MTP=3, and DFlash-2 decode.
+    .{ .entry = "k_gemv_q4_0_b4_fast", .kernarg_bytes = 48, .lds_bytes = 32, .wg_size = 64, .rel_path = "kernels/gfx1201/k_gemv_q4_0_b4_fast.s", .asm_src = @embedFile("kernels/gfx1201/k_gemv_q4_0_b4_fast.s") },
+    .{ .entry = "k_gemv_q8_b4_fast", .kernarg_bytes = 48, .lds_bytes = 32, .wg_size = 64, .rel_path = "kernels/gfx1201/k_gemv_q8_b4_fast.s", .asm_src = @embedFile("kernels/gfx1201/k_gemv_q8_b4_fast.s") },
+    .{ .entry = "k_gemv_q8_b4_k8192", .kernarg_bytes = 48, .lds_bytes = 128, .wg_size = 256, .rel_path = "kernels/gfx1201/k_gemv_q8_b4_k8192.s", .asm_src = @embedFile("kernels/gfx1201/k_gemv_q8_b4_k8192.s") },
+    .{ .entry = "k_lmhead_q4_0_b4_r128", .kernarg_bytes = 48, .lds_bytes = 4096, .wg_size = 64, .rel_path = "kernels/gfx1201/k_lmhead_q4_0_b4_r128.s", .asm_src = @embedFile("kernels/gfx1201/k_lmhead_q4_0_b4_r128.s") },
 };
 
 comptime {
@@ -1309,12 +1320,12 @@ pub fn decodeLmheadR128Ref(
 
 // ── Tests: Manifest, Provenance (all 62 .s blobs + mutants), and CPU Reference Checks ──
 
-test "quickgroup-rdna-matmul: manifests, 103 contracts (74 dual-chip + 20 pf + 9 dec/draft-lmh plasm63), and provenance + tampered mutants" {
+test "quickgroup-rdna-matmul: manifests, 107 contracts (74 dual-chip + 20 pf + 13 dec/draft-lmh plasm63), and provenance + tampered mutants" {
     const a = std.testing.allocator;
     try std.testing.expectEqual(@as(usize, 23), PREFILL_MATMUL_SPECS.len);
     try std.testing.expectEqual(@as(usize, 14), DECODE_MATMUL_SPECS.len);
     try std.testing.expectEqual(@as(usize, 20), PREFILL_MATMUL_PLASM63_SPECS.len);
-    try std.testing.expectEqual(@as(usize, 9), DECODE_MATMUL_PLASM63_SPECS.len);
+    try std.testing.expectEqual(@as(usize, 13), DECODE_MATMUL_PLASM63_SPECS.len);
 
     var blobs: [(PREFILL_MATMUL_SPECS.len + DECODE_MATMUL_SPECS.len) * 2 + PREFILL_MATMUL_PLASM63_SPECS.len + DECODE_MATMUL_PLASM63_SPECS.len]hsaco.ProvenanceBlob = undefined;
     var idx: usize = 0;

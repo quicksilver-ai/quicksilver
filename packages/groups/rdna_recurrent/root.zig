@@ -2,8 +2,9 @@
 //! `quickgroup-rdna-recurrent` — Native AMD RDNA assembly recurrent / Gated DeltaNet kernels
 //! (`pf_gdn_scan`, #207).
 //!
-//! Covers `gfx1151` (Strix Halo, RDNA 3.5) and `gfx1201` (RDNA 4, build-and-inspect only until
-//! physical RDNA 4 hardware is available).
+//! Covers `gfx1151` (Strix Halo, RDNA 3.5) and `gfx1201` (RDNA 4; 63fd4bb decode/MTP kernels
+//! verified on live R9700 hardware via `scripts/run-rdna-plasm63-gfx1201-parity.sh`; legacy `03a86340`
+//! prefill kernels build-and-inspect only).
 
 const std = @import("std");
 const common_header = @import("quickgroup_common_header");
@@ -48,6 +49,14 @@ pub const K_DEC_HC_COMB_NORM_GFX1151_ASM: []const u8 = @embedFile("kernels/gfx11
 // Modern ROCm/plasm 63fd4bb Wave 2B MTP eh_proj input packer (gfx1151).
 pub const PF_MISC_MTP_PACK_GFX1151_ASM: []const u8 = @embedFile("kernels/gfx1151/pf_misc_mtp_pack.s");
 pub const K_DEC_HC_NORM_GFX1151_ASM: []const u8 = @embedFile("kernels/gfx1151/k_dec_hc_norm.s");
+// Modern ROCm/plasm 63fd4bb R9700 (gfx1201) decode/MTP recurrent & HC kernels.
+// IMPORTANT (4-row contract): `k_delta128_b4_fast` ALWAYS processes 4 consecutive token rows and
+// writes 4 state checkpoints (`out[0..3]` and `s_ckpt[0..3]`) regardless of active `B <= 4`;
+// callers MUST size input, output, and checkpoint buffers for at least 4 rows.
+pub const K_DELTA128_B4_FAST_GFX1201_ASM: []const u8 = @embedFile("kernels/gfx1201/k_delta128_b4_fast.s");
+pub const K_HC_COMB_NORM_GFX1201_ASM: []const u8 = @embedFile("kernels/gfx1201/k_hc_comb_norm.s");
+pub const K_HC_NORM_GFX1201_ASM: []const u8 = @embedFile("kernels/gfx1201/k_hc_norm.s");
+pub const PF_MISC_MTP_PACK_GFX1201_ASM: []const u8 = @embedFile("kernels/gfx1201/pf_misc_mtp_pack.s");
 
 pub const PIN_PLASM_PR104: []const u8 = "03a86340fd07f29eeaeb0d4f21139b60143998b2";
 pub const PIN_PLASM_63FD4BB: []const u8 = "63fd4bb1407148209e4ceb8939e872fa95b6218f";
@@ -165,6 +174,14 @@ pub const K_DEC_HC_COMB_NORM_GFX1151_CONTRACT: hsaco.AsmKernelContract =
     hsaco.lookupAsmContractComptime(ASM_CONTRACTS_MANIFEST, "kernels/gfx1151/k_dec_hc_comb_norm.s");
 pub const PF_MISC_MTP_PACK_GFX1151_CONTRACT: hsaco.AsmKernelContract =
     hsaco.lookupAsmContractComptime(ASM_CONTRACTS_MANIFEST, "kernels/gfx1151/pf_misc_mtp_pack.s");
+pub const K_DELTA128_B4_FAST_GFX1201_CONTRACT: hsaco.AsmKernelContract =
+    hsaco.lookupAsmContractComptime(ASM_CONTRACTS_MANIFEST, "kernels/gfx1201/k_delta128_b4_fast.s");
+pub const K_HC_COMB_NORM_GFX1201_CONTRACT: hsaco.AsmKernelContract =
+    hsaco.lookupAsmContractComptime(ASM_CONTRACTS_MANIFEST, "kernels/gfx1201/k_hc_comb_norm.s");
+pub const K_HC_NORM_GFX1201_CONTRACT: hsaco.AsmKernelContract =
+    hsaco.lookupAsmContractComptime(ASM_CONTRACTS_MANIFEST, "kernels/gfx1201/k_hc_norm.s");
+pub const PF_MISC_MTP_PACK_GFX1201_CONTRACT: hsaco.AsmKernelContract =
+    hsaco.lookupAsmContractComptime(ASM_CONTRACTS_MANIFEST, "kernels/gfx1201/pf_misc_mtp_pack.s");
 
 /// Exact launch limits for Wave 1B fused prefill recurrent / HC / conv kernels.
 pub const GDN_SCAN_H_MAX_TOKENS: u32 = 2048;
@@ -816,6 +833,10 @@ test "quickgroup-rdna-recurrent: manifests, dual-chip contracts (gfx1151 + gfx12
         "kernels/gfx1151/pf_misc_mtp_pack.s",
         "kernels/gfx1151/k_delta128_b4_fast.s",
         "kernels/gfx1151/k_dec_hc_norm.s",
+        "kernels/gfx1201/k_delta128_b4_fast.s",
+        "kernels/gfx1201/k_hc_comb_norm.s",
+        "kernels/gfx1201/k_hc_norm.s",
+        "kernels/gfx1201/pf_misc_mtp_pack.s",
     }) |rel| {
         try std.testing.expectEqual(
             common_header.backends_tsv.UnitMathMode.precise,
@@ -834,6 +855,14 @@ test "quickgroup-rdna-recurrent: manifests, dual-chip contracts (gfx1151 + gfx12
     try std.testing.expectEqual(@as(u32, 64), K_DEC_HC_COMB_NORM_GFX1151_CONTRACT.kernarg_bytes);
     try std.testing.expectEqualStrings("pf_misc_mtp_pack", PF_MISC_MTP_PACK_GFX1151_CONTRACT.entry);
     try std.testing.expectEqual(@as(u32, 24), PF_MISC_MTP_PACK_GFX1151_CONTRACT.kernarg_bytes);
+    try std.testing.expectEqualStrings("k_delta128_b4_fast", K_DELTA128_B4_FAST_GFX1201_CONTRACT.entry);
+    try std.testing.expectEqual(@as(u32, 96), K_DELTA128_B4_FAST_GFX1201_CONTRACT.kernarg_bytes);
+    try std.testing.expectEqualStrings("k_hc_comb_norm", K_HC_COMB_NORM_GFX1201_CONTRACT.entry);
+    try std.testing.expectEqual(@as(u32, 1024), K_HC_COMB_NORM_GFX1201_CONTRACT.lds_bytes);
+    try std.testing.expectEqualStrings("k_hc_norm", K_HC_NORM_GFX1201_CONTRACT.entry);
+    try std.testing.expectEqual(@as(u32, 1024), K_HC_NORM_GFX1201_CONTRACT.lds_bytes);
+    try std.testing.expectEqualStrings("pf_misc_mtp_pack", PF_MISC_MTP_PACK_GFX1201_CONTRACT.entry);
+    try std.testing.expectEqual(@as(u32, 24), PF_MISC_MTP_PACK_GFX1201_CONTRACT.kernarg_bytes);
 
     const blobs = [_]hsaco.ProvenanceBlob{
         .{ .local_path = "kernels/gfx1151/pf_gdn_scan.s", .bytes = PF_GDN_SCAN_GFX1151_ASM },
@@ -861,6 +890,10 @@ test "quickgroup-rdna-recurrent: manifests, dual-chip contracts (gfx1151 + gfx12
         .{ .local_path = "kernels/gfx1151/pf_misc_mtp_pack.s", .bytes = PF_MISC_MTP_PACK_GFX1151_ASM },
         .{ .local_path = "kernels/gfx1151/k_delta128_b4_fast.s", .bytes = K_DELTA128_B4_FAST_GFX1151_ASM },
         .{ .local_path = "kernels/gfx1151/k_dec_hc_norm.s", .bytes = K_DEC_HC_NORM_GFX1151_ASM },
+        .{ .local_path = "kernels/gfx1201/k_delta128_b4_fast.s", .bytes = K_DELTA128_B4_FAST_GFX1201_ASM },
+        .{ .local_path = "kernels/gfx1201/k_hc_comb_norm.s", .bytes = K_HC_COMB_NORM_GFX1201_ASM },
+        .{ .local_path = "kernels/gfx1201/k_hc_norm.s", .bytes = K_HC_NORM_GFX1201_ASM },
+        .{ .local_path = "kernels/gfx1201/pf_misc_mtp_pack.s", .bytes = PF_MISC_MTP_PACK_GFX1201_ASM },
     };
     const pins = [_]hsaco.ProvenancePin{
         .{ .source_repo = "ROCm/plasm", .commit_sha = PIN_PLASM_PR104 },

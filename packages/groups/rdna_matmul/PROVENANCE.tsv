@@ -1,5 +1,5 @@
 # Status:
-#   - Legacy `c512` and decode kernels (`03a86340`): NOT VERIFIED ON HARDWARE in this standalone group (gfx1201 is build-and-inspect except `k_gemv_q8_b8_exact`).
+#   - Legacy `c512` and decode kernels (`03a86340`): NOT VERIFIED ON HARDWARE in this standalone group (modern 63fd4bb gfx1201 decode kernels + 8-row counterparts are verified on live R9700 via `scripts/run-rdna-plasm63-gfx1201-parity.sh`).
 #   - Wave 1A `c2048` `gfx1151` kernels (16 files, `63fd4bb`): verified on live Strix Halo (`gfx1151`) via `scripts/run-rdna-plasm63-hsa-parity.sh`.
 # Generated deterministically from pinned ROCm/plasm `arch/gfx1151/engines/qwen4ctx/pf_gemm/gen/pfgen.py`:
 #   - Legacy `c512` and decode kernels: commit `03a86340fd07f29eeaeb0d4f21139b60143998b2` (`python3 pfgen.py --arch <chip> <out> 512`).
@@ -127,3 +127,7 @@ kernels/gfx1151/pf_gemm_mtp_kv_c2048.s	ROCm/plasm	63fd4bb1407148209e4ceb8939e872
 kernels/gfx1151/k_gemv_bf16_b4_fast.s	ROCm/plasm	63fd4bb1407148209e4ceb8939e872fa95b6218f	arch/gfx1201/engines/qwen4/kernels/k_gemv_bf16_b8_fast.asm	MIT	db253ebdf0dd87effdf00d7e69c75e9d5afc14d6dddd713df2daefc3c431947d
 kernels/gfx1151/k_gemv_q5k_b4.s	ROCm/plasm	63fd4bb1407148209e4ceb8939e872fa95b6218f	arch/gfx1201/engines/qwen4/kernels/k_gemv_q5k.asm	MIT	6ffa6fc63bce65a76cf0f69edffb6fdb7e99ce10c6b307289a9c877f0b37fc2c
 kernels/gfx1151/k_head_pick_toph.s	ROCm/plasm	63fd4bb1407148209e4ceb8939e872fa95b6218f	arch/gfx1201/engines/qwen4/kernels/k_head_pick_toph.asm	MIT	276b9dc1481de612ddc89111ea34b027b61b17a9c2a9d83281a12cee445ae8bc
+kernels/gfx1201/k_gemv_q4_0_b4_fast.s	ROCm/plasm	63fd4bb1407148209e4ceb8939e872fa95b6218f	arch/gfx1201/engines/qwen4/kernels/k_gemv_q4_0_b4_fast.asm	MIT	a9074578ed42f3c6a7a58bca6d4b7a884c1078b69d7d9d35bcd896b96d0395ab
+kernels/gfx1201/k_gemv_q8_b4_fast.s	ROCm/plasm	63fd4bb1407148209e4ceb8939e872fa95b6218f	arch/gfx1201/engines/qwen4/kernels/k_gemv_q8_b4_fast.asm	MIT	497db68bfb3b1ae9a6bc849a0e6fdf4e361c5c2d5cb86bb33aaf463fdf2f6284
+kernels/gfx1201/k_gemv_q8_b4_k8192.s	ROCm/plasm	63fd4bb1407148209e4ceb8939e872fa95b6218f	arch/gfx1201/engines/qwen4/kernels/k_gemv_q8_b4_k8192.asm	MIT	49f85c1362f3146e2bb0138c8593934887f1eb203cc2c62d88a5e401bd29a6aa
+kernels/gfx1201/k_lmhead_q4_0_b4_r128.s	ROCm/plasm	63fd4bb1407148209e4ceb8939e872fa95b6218f	arch/gfx1201/engines/qwen4/kernels/k_lmhead_q4_0_b4_r128.asm	MIT	1ddf1a01970129b6a0e85d855b35adec8c4a6bd2140cf52fcf5b53119af2419c
