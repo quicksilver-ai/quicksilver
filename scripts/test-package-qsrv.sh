@@ -80,7 +80,7 @@ else:
 assert len(meta["binaries"]) == 1 and meta["binaries"][0]["path"] == "zig-out/bin/qsrv", meta
 with tarfile.open(arc, "r:gz") as tf:
     names = sorted(m.name for m in tf.getmembers())
-    assert names == ["LICENSE", "THIRD_PARTY_NOTICES.md", "quickpack.yaml", "zig-out/bin/qsrv"], names
+    assert names == ["LICENSE", "LICENSE-PSF.txt", "THIRD_PARTY_NOTICES.md", "quickpack.yaml", "zig-out/bin/qsrv"], names
     bin_bytes = tf.extractfile("zig-out/bin/qsrv").read()
     assert hashlib.sha256(bin_bytes).hexdigest() == meta["binaries"][0]["sha256"]
 PY
@@ -93,7 +93,8 @@ else
   trap 'chmod -R u+rwx "$TMP" 2>/dev/null || true; rm -rf "$TMP"' EXIT
 
   SANDBOX="$TMP/repo"
-  mkdir -p "$SANDBOX/scripts/quicktok" "$SANDBOX/packages/quickserve" "$SANDBOX/packages/quicktok" \
+  PSF=packages/quickserve/src/bench_prompts/LICENSE-PSF.txt
+  mkdir -p "$SANDBOX/scripts/quicktok" "$SANDBOX/$(dirname "$PSF")" "$SANDBOX/packages/quicktok" \
            "$SANDBOX/.quickpack/quicktok/.quickpack/libs/mlx_serve_text/src/sdk/tokenizer"
   cp "$ROOT/scripts/package-qsrv.sh" "$SANDBOX/scripts/package-qsrv.sh"
   cp "$ROOT/scripts/package-lib.sh" "$SANDBOX/scripts/package-lib.sh"
@@ -102,6 +103,7 @@ else
   cp "$ROOT/packages/quicktok/quickpack.lock" "$SANDBOX/packages/quicktok/quickpack.lock"
   cp "$ROOT/packages/quicktok/THIRD_PARTY_NOTICES.md" "$SANDBOX/packages/quicktok/THIRD_PARTY_NOTICES.md"
   cp "$ROOT/LICENSE" "$SANDBOX/LICENSE"
+  cp "$ROOT/$PSF" "$SANDBOX/$PSF"
   printf '// stub\n' > "$SANDBOX/.quickpack/quicktok/.quickpack/libs/mlx_serve_text/src/sdk/tokenizer/load.zig"
 
   FAKE_QPK="$TMP/fake-qpk"
@@ -184,7 +186,7 @@ assert m["binaries"][0]["path"] == "zig-out/bin/qsrv", m
 assert m["toolchain"]["mlx_serve_text"] == want_mlx, m
 with tarfile.open(arc, "r:gz") as tf:
     names = sorted(mem.name for mem in tf.getmembers())
-    assert names == ["LICENSE", "THIRD_PARTY_NOTICES.md", "quickpack.yaml", "zig-out/bin/qsrv"], names
+    assert names == ["LICENSE", "LICENSE-PSF.txt", "THIRD_PARTY_NOTICES.md", "quickpack.yaml", "zig-out/bin/qsrv"], names
 PY
     pass "U1 linux-x86_64 verifies adapter, packs THIRD_PARTY_NOTICES.md, and records mlx_serve_text commit"
   else
@@ -255,6 +257,17 @@ PY
     pass "U6 missing mlx_serve_text commit fails closed"
   else
     fail "U6 missing mlx_serve_text commit" "rc=$rc log=$u6_log"
+  fi
+
+  # U6b: the program holds CPython sources (the benchmark prompts), so no archive without their licence.
+  mv "$SANDBOX/$PSF" "$TMP/LICENSE-PSF.orig"
+  rc=0
+  u6b_log="$(ZIG="$FAKE_ZIG" FAKE_BIN_SRC="$FIXTURES/elf-x86_64" bash "$SANDBOX/scripts/package-qsrv.sh" --qpk "$FAKE_QPK" --out-dir "$TMP/out-u6b" linux-x86_64 2>&1)" || rc=$?
+  mv "$TMP/LICENSE-PSF.orig" "$SANDBOX/$PSF"
+  if [ "$rc" -ne 0 ] && grep -Fq "missing $PSF" <<< "$u6b_log"; then
+    pass "U6b missing LICENSE-PSF.txt fails closed"
+  else
+    fail "U6b missing LICENSE-PSF.txt" "rc=$rc log=$u6b_log"
   fi
 
   # U7: single-owner resolve-git-rev.sh verifies repo root and falls back to `unknown`

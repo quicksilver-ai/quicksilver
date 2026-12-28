@@ -2778,13 +2778,17 @@ fn validatePublishPackage(
     defer if (unpacked_archive_dir) |*ud| ud.close();
     var unpacked_archive_path: ?[]u8 = null;
     defer if (unpacked_archive_path) |up| allocator.free(up);
-    var closure_entry: ?*const short_names.Entry = null;
+    const tool_env = tools.EnvLookup.fromEnvironMap(env_map);
+    const origin_slug = try publish_release.resolveRemoteRepoSlugAlloc(allocator, io, worktree_top, remote, tool_env);
+    defer if (origin_slug) |s| allocator.free(s);
+    const closure_entry = if (origin_slug) |s| short_names.closureEntryAt(s, pkg_rel) else null;
+    // The automatic archive holds one package folder, not the files that an installation gets.
+    if (closure_entry) |entry| if (source_archive_path == null) {
+        std.debug.print("qpk publish: {s}: use --source-archive with the files of '{s}' in scripts/qpk-paths.tsv\n", .{ m.name, entry.closure_section.? });
+        return error.NotStandalone;
+    };
 
-    const has_build_zig =if (source_archive_path) |arch_path| blk_sa: {
-        const tool_env = tools.EnvLookup.fromEnvironMap(env_map);
-        const origin_slug = try publish_release.resolveRemoteRepoSlugAlloc(allocator, io, worktree_top, remote, tool_env);
-        defer if (origin_slug) |s| allocator.free(s);
-        if (origin_slug) |s| closure_entry = short_names.closureEntryAt(s, pkg_rel);
+    const has_build_zig = if (source_archive_path) |arch_path| blk_sa: {
         try publish_release.verifySuppliedSourceArchive(
             allocator,
             io,
@@ -2944,9 +2948,7 @@ fn validatePublishPackage(
     }
 
     const lic_s = std.mem.trim(u8, m.license orelse "", " \t\r\n");
-    const pub_remote_slug = try publish_release.resolveRemoteRepoSlugAlloc(allocator, io, worktree_top, remote, tools.EnvLookup.fromEnvironMap(env_map));
-    defer if (pub_remote_slug) |s| allocator.free(s);
-    const is_official_repo = if (pub_remote_slug) |s| trust.isOfficialRepoSlug(s) else false;
+    const is_official_repo = if (origin_slug) |s| trust.isOfficialRepoSlug(s) else false;
     if (is_official_repo) {
         if (!std.mem.eql(u8, lic_s, "Apache-2.0")) {
             std.debug.print("qpk publish: package.license must be Apache-2.0 for official quicksilver-ai/* packages (found '{s}')\n", .{lic_s});

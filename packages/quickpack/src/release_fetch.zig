@@ -3117,7 +3117,7 @@ test "error-path: validateGithubApiBase, resolveGithubApiBase, validateNextPageU
         const multi_rels = try parsePublicReleasesJsonAlloc(a,
             \\[
             \\  {"tag_name":"pkgA-v1.0.0","draft":false,"prerelease":false,"assets":[]},
-            \\  {"tag_name":"qpk-v0.7.0","draft":false,"prerelease":false,"assets":[{"name":"qpk-0.7.0-source.tar.gz","browser_download_url":"https://github.com/o/r/releases/download/qpk-v0.7.0/qpk-0.7.0-source.tar.gz"}]}
+            \\  {"tag_name":"qpk-v0.7.0","draft":false,"prerelease":false,"assets":[{"name":"quickpack-0.7.0-source.tar.gz","browser_download_url":"https://github.com/o/r/releases/download/qpk-v0.7.0/quickpack-0.7.0-source.tar.gz"}]}
             \\]
         );
         defer freePublicReleases(a, multi_rels);

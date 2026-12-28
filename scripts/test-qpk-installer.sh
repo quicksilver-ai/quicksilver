@@ -244,7 +244,15 @@ case_name=two-source-archives
 cp "$source_archive" "$release/qpk-$version-source.tar.gz"
 sign_release
 expect_failure --from-source
+expect_message 'expected one source archive in the release, found 2'
+case_name=no-source-archive
+# An archive of another package does not count.
 rm "$release/qpk-$version-source.tar.gz"
+mv "$source_archive" "$release/quickserve-$version-source.tar.gz"
+sign_release
+expect_failure --from-source
+expect_message 'expected one source archive in the release, found 0'
+mv "$release/quickserve-$version-source.tar.gz" "$source_archive"
 sign_release
 case_name=partial
 head -c 40 "zig-out/packages/$name" > "$release/$name"

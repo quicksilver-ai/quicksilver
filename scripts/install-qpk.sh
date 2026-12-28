@@ -1037,7 +1037,7 @@ with stage_dir() as tmp:
     name = f'qpk-{version}-{target}.tar.gz'
     if args.from_source:
         # The signed list names the source archive: quickpack-<version>-... from 0.7.0 on, qpk-<version>-... before.
-        sources = [n for n in hashes if re.fullmatch(r'[a-z0-9._-]+-source\.tar\.gz', n)]
+        sources = [n for n in (f'quickpack-{version}-source.tar.gz', f'qpk-{version}-source.tar.gz') if n in hashes]
         if len(sources) != 1:
             raise SystemExit(f'expected one source archive in the release, found {len(sources)}')
         name = sources[0]

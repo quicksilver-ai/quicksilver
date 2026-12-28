@@ -3514,6 +3514,19 @@ fn candidateTagsAlloc(
     return out;
 }
 
+/// True when `range` asks for a quickpack release before 0.7.0. Nothing in those releases says that they
+/// are quickpack, so `candidateTagsAlloc` does not find them (#2023).
+fn fitsOldQuickpack(a: Allocator, dep: *const manifest.DepSpec, listing: []const u8, range: []const u8) FetchError!bool {
+    if (!short_names.isFirstPartyFolder(dep, "packages/quickpack")) return false;
+    var names: [1][]const u8 = undefined;
+    var all: CandidateTags = .{ .listing = listing, .scopes = .initBuffer(&names), .allow_unscoped = false };
+    all.scopes.appendAssumeCapacity("qpk");
+    var match = (try all.select(a, &.{range}, null, &.{})) orelse return false;
+    defer match.deinit(a);
+    const version = semver.Version.parse(match.version) catch return FetchError.InvalidVersion;
+    return version.major == 0 and version.minor < 7;
+}
+
 /// Single owner for binding an edge to exactly one commit before `slot()` runs:
 /// - Rule 1: Self-pinned edges (path, url+sha256, full-SHA git/github/hf `rev:`) bind in any mode with 0 network.
 /// - Rule 2: Replay mode (`allow_resolution == false`): matching snapshot record gives commit; else `UnboundEdge`.
@@ -3677,7 +3690,7 @@ pub fn bindEdge(
 
     // Tier (a): pinned commits of the group (snapshot rev/HEAD + restart-computed commits).
     if (tiers.tier_a.len > 0) {
-        var match_a = try candidates.select(allocator,&.{ver_range}, tiers.tier_a, &.{});
+        var match_a = try candidates.select(allocator, &.{ver_range}, tiers.tier_a, &.{});
         if (match_a) |*m_tag| {
             defer m_tag.deinit(allocator);
             const commit_l = try lowerHexAlloc(allocator, m_tag.commit_sha);
@@ -3712,7 +3725,7 @@ pub fn bindEdge(
 
     // Tier (b): commits of the group's snapshot slots (including v2 migration candidates).
     if (tiers.tier_b.len > 0) {
-        var match_b = try candidates.select(allocator,&.{ver_range}, tiers.tier_b, &.{});
+        var match_b = try candidates.select(allocator, &.{ver_range}, tiers.tier_b, &.{});
         if (match_b) |*m_tag| {
             defer m_tag.deinit(allocator);
             const commit_l = try lowerHexAlloc(allocator, m_tag.commit_sha);
@@ -3731,7 +3744,7 @@ pub fn bindEdge(
 
     // Tier (c): bindings made in this run only, without a matching record.
     if (tiers.tier_c.len > 0) {
-        var match_c = try candidates.select(allocator,&.{ver_range}, tiers.tier_c, &.{});
+        var match_c = try candidates.select(allocator, &.{ver_range}, tiers.tier_c, &.{});
         if (match_c) |*m_tag| {
             defer m_tag.deinit(allocator);
             const commit_l = try lowerHexAlloc(allocator, m_tag.commit_sha);
@@ -3749,7 +3762,7 @@ pub fn bindEdge(
     }
 
     // Fallback: peers (pending range edges of the group without a matching record), then highest version.
-    var match_fb = try candidates.select(allocator,&.{ver_range}, null, tiers.peers);
+    var match_fb = try candidates.select(allocator, &.{ver_range}, null, tiers.peers);
     if (match_fb) |*m_tag| {
         defer m_tag.deinit(allocator);
         const commit_l = try lowerHexAlloc(allocator, m_tag.commit_sha);
@@ -3770,7 +3783,7 @@ pub fn bindEdge(
         ver_range,
         dep.name,
     });
-    if (short_names.isFirstPartyFolder(dep, "packages/quickpack")) {
+    if (try fitsOldQuickpack(allocator, dep, try git_listings.getOrFetch(allocator, io, git_url, tool_env), ver_range)) {
         std.debug.print("qpk: quickpack releases before 0.7.0 cannot be used as a dependency; use version \"^0.7.0\"\n", .{});
     }
     return FetchError.VersionResolutionFailed;
@@ -12111,6 +12124,34 @@ test "#2023: a singleton restart chooses among the released tags that bindEdge c
         }
     }
     try std.testing.expectEqual(@as(usize, 0), failed);
+}
+
+test "error-path: fitsOldQuickpack" {
+    const qsgate = @import("qsgate");
+    const runs = try qsgate.run(struct {
+        fn runCheck(a: Allocator) !void {
+            const listing =
+                "1111111111111111111111111111111111111111\trefs/tags/qpk-v0.6.0\n" ++
+                "2222222222222222222222222222222222222222\trefs/tags/qpk-v0.8.0\n";
+            var dep: manifest.DepSpec = .{
+                .name = @constCast("quickpack"),
+                .source = .github,
+                .repo = @constCast("quicksilver-ai/quicksilver"),
+                .subdir = @constCast("packages/quickpack"),
+            };
+            for ([_]struct { []const u8, bool }{
+                .{ "^0.6.0", true },
+                // A version that is not there, and one that has a tag but no release.
+                .{ "^0.7.0", false },
+                .{ "^0.8.0", false },
+            }) |row| {
+                try std.testing.expectEqual(row[1], try fitsOldQuickpack(a, &dep, listing, row[0]));
+            }
+            dep.subdir = @constCast("packages/quickserve");
+            try std.testing.expect(!try fitsOldQuickpack(a, &dep, listing, "^0.6.0"));
+        }
+    }.runCheck, .{});
+    try std.testing.expect(runs >= 2);
 }
 
 test "error-path: candidateTagsAlloc, CandidateTags.select" {

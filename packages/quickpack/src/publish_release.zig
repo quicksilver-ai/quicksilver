@@ -1903,6 +1903,11 @@ pub fn completeInstallLayout(
             std.debug.print("qpk publish: {s}: its source needs '{s}', which is refused: {s}\n", .{ pkg_name, dep.name, why });
             return error.InvalidAsset;
         }
+        // A range would choose a version on the day of the release.
+        if (dep.version != null) {
+            std.debug.print("qpk publish: {s}: its source needs '{s}' with a version range; pin a full commit with rev:\n", .{ pkg_name, dep.name });
+            return error.InvalidAsset;
+        }
         var entry = fetcher.installDepWithOptions(a, io, dep, "cpu", .{
             .target_triple = .{
                 .backend = "cpu",
@@ -1910,7 +1915,7 @@ pub fn completeInstallLayout(
                 .arch = if (builtin.cpu.arch == .aarch64) "arm64" else @tagName(builtin.cpu.arch),
             },
             .store_root = store_root,
-            .allow_resolution = true,
+            .allow_resolution = false,
             .tool_env = tool_env,
         }) catch |err| switch (err) {
             fetcher.FetchError.OutOfMemory => return error.OutOfMemory,
@@ -1959,6 +1964,7 @@ test "error-path: completeInstallLayout" {
         // A package that cannot be fetched stops the check before any build.
         .{ .yaml = outside ++ "0123456789abcdef0123456789abcdef01234567\n", .build = "", .want = error.CommandFailed },
         .{ .yaml = outside ++ "main\n", .build = "", .want = error.InvalidAsset },
+        .{ .yaml = yaml ++ "libs:\n  outside:\n    source: github\n    repo: someone/outside\n    version: \"^1.0.0\"\n", .build = "", .want = error.InvalidAsset },
     }, 0..) |case, i| {
         errdefer std.debug.print("case {d}\n", .{i});
         try tmp.dir.writeFile(io, .{ .sub_path = pkg_dir ++ "/quickpack.yaml", .data = case.yaml });
@@ -3294,7 +3300,7 @@ test "error-path: formatReleaseJsonAlloc, formatSha256SumsAlloc, parseSha256Sums
     try std.testing.expectEqualStrings("macos", parseAssetPlatform("qpk-0.7.0-darwin-arm64.tar.gz").os.?);
     try std.testing.expectEqualStrings("arm64", parseAssetPlatform("qpk-0.7.0-darwin-arm64.tar.gz").arch.?);
     try std.testing.expectEqualStrings("linux", parseAssetPlatform("qpk-0.7.0-linux-x86_64.tar.gz").os.?);
-    try std.testing.expect(parseAssetPlatform("qpk-0.7.0-source.tar.gz").os == null);
+    try std.testing.expect(parseAssetPlatform("quickpack-0.7.0-source.tar.gz").os == null);
 
     try std.testing.expectEqualStrings("quicksilver-ai/quicksilver", parseGithubRepoSlugFromRemoteUrl("https://github.com/quicksilver-ai/quicksilver.git").?);
     try std.testing.expectEqualStrings("quicksilver-ai/quicksilver", parseGithubRepoSlugFromRemoteUrl("git@github.com:quicksilver-ai/quicksilver.git").?);
