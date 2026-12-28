@@ -4481,7 +4481,7 @@ test "kernel-groups-check: R7 refuses raw disk packages/groups/common/include/qs
             tmp.dir.handle,
             "repo/build.zig",
             \\const raw = @embedFile("packages/groups/common/include/qs_kernel.h");
-            \\const extra =b.path("packages/groups/common/include/qs_kernel.h");
+            \\const extra = b.path("packages/groups/common/include/qs_kernel.h");
             \\
         );
         try std.testing.expectError(

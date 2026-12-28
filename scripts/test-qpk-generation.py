@@ -537,6 +537,15 @@ def edit_during_the_install_stays(p: Project) -> None:
     p.ok("list")
 
 
+def deleted_manifest_stays_deleted(p: Project) -> None:
+    manifest = p.dir / "quickpack.yaml"
+    p.depend("a", f"rm -f {manifest}; {BUILD}")
+    p.ok("approve", "a")
+    r = p.run("install", "a", f"path:{p.package('b')}")
+    assert r.returncode != 0 and "was deleted while this command ran" in r.stderr, r.stderr[-600:]
+    assert not manifest.exists(), "qpk wrote the deleted file again"
+
+
 def manifests_of_this_repository_stay_readable(p: Project) -> None:
     repo = Path(__file__).resolve().parents[1]
     other = p.package("other")
@@ -888,6 +897,7 @@ CASES = (
     settings_stay_at_another_version,
     declared_package_again_changes_nothing,
     edit_during_the_install_stays,
+    deleted_manifest_stays_deleted,
     closure_lock_of_an_older_qpk_stays,
     package_patch_in_an_older_lock,
     refused_path_in_a_lock,

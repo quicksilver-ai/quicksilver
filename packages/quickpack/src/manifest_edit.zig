@@ -4,7 +4,8 @@
 //! `editAlloc` is the only way in which `qpk add`, `remove`, `patch` and `install <spec>` make the new
 //! text. It finds the dependencies that differ between two manifests and changes only their lines.
 //! Comments, the order, the quotes and the keys that qpk does not know stay as they are. It then reads
-//! its own text back: the result must be the old manifest with these changes, in every field.
+//! its own text back: the result must be the old manifest with these changes, in every field. It only
+//! takes out lines that the command has read, so what somebody saves in between is never lost silently.
 
 const std = @import("std");
 const activation = @import("activation.zig");
@@ -17,14 +18,15 @@ const DepSpec = manifest.DepSpec;
 const Generation = activation.Generation;
 const Manifest = manifest.Manifest;
 
-/// The text `current` with the changes that lead from the manifest `base` to `target`. `current` is
-/// the text of `base`, or a later one that somebody else changed in between.
-pub fn editAlloc(a: Allocator, current: []const u8, base: *const Manifest, target: *const Manifest) ![]u8 {
+/// The text `current` with the changes that lead from the text `read` to the manifest `target`.
+/// `current` is `read`, or a later text that somebody else saved in between.
+pub fn editAlloc(a: Allocator, current: []const u8, read: []const u8, target: *const Manifest) ![]u8 {
     var arena: std.heap.ArenaAllocator = .init(a);
     defer arena.deinit();
     const s = arena.allocator();
 
     // Both go through the writer once, so that they differ only where the command changed something.
+    const base = try Manifest.parseFromYaml(s, read);
     const before = try Manifest.parseFromYaml(s, try base.fileTextAlloc(s));
     const after_text = try target.fileTextAlloc(s);
     const after = try Manifest.parseFromYaml(s, after_text);
@@ -35,24 +37,22 @@ pub fn editAlloc(a: Allocator, current: []const u8, base: *const Manifest, targe
         if (pinned and same(dep.rev, now.rev)) dep.rev = null;
     }
 
-    var text = current;
+    var made: Edits = .{ .s = s, .text = current, .read = try .init(s, read), .after = try .init(s, after_text) };
     for (before.deps.items) |*dep| {
-        if (after.findDepConst(dep.name) == null) text = try step(s, text, after_text, dep, null);
+        if (after.findDepConst(dep.name) == null) made.text = try step(&made, dep, null);
     }
     for (after.deps.items) |*dep| {
         const old = before.findDepConst(dep.name);
         if (old) |o| if (same(o.*, dep.*)) continue;
-        text = try step(s, text, after_text, old, dep);
+        made.text = try step(&made, old, dep);
     }
-    return a.dupe(u8, text);
+    return a.dupe(u8, made.text);
 }
 
 /// The new text for the manifest that `gen` has read, for the changes that made `m` of it.
 pub fn proposeAlloc(a: Allocator, gen: *const Generation, m: *const Manifest) ![]u8 {
     const text = try textOf(gen);
-    var base = try Manifest.parseFromYaml(a, text);
-    defer base.deinit();
-    return editAlloc(a, text, &base, m);
+    return editAlloc(a, text, text, m);
 }
 
 fn textOf(gen: *const Generation) ![]const u8 {
@@ -65,13 +65,14 @@ pub fn write(a: Allocator, gen: *const Generation, proposed: []const u8, renamed
     const before = try textOf(gen);
     const now = try gen.currentManifestAlloc();
     defer if (now) |n| gen.allocator.free(n);
-    const current = now orelse before;
+    const current = now orelse {
+        std.debug.print("qpk: {s} was deleted while this command ran, so qpk did not write its change\n", .{manifest.MANIFEST_FILE});
+        return error.ManifestChangedMeanwhile;
+    };
     if (std.mem.eql(u8, current, before)) return gen.writeManifestTracked(proposed, renamed);
-    var base = try Manifest.parseFromYaml(a, before);
-    defer base.deinit();
     var target = try Manifest.parseFromYaml(a, proposed);
     defer target.deinit();
-    const both = editAlloc(a, current, &base, &target) catch |err| {
+    const both = editAlloc(a, current, before, &target) catch |err| {
         if (err != error.OutOfMemory) std.debug.print(
             "qpk: {s} changed while this command ran, and qpk cannot put its own change into the new file; the file stays as you saved it, so run the command again\n",
             .{manifest.MANIFEST_FILE},
@@ -110,27 +111,37 @@ pub fn putDep(a: Allocator, m: *Manifest, dep: *DepSpec, own_build: bool) !void 
 }
 
 /// Gives `dep` the settings of `old`, except its version and, with `own_build`, its build. The checksum
-/// stays only with the version that it belongs to.
+/// stays only with the version that it belongs to. A pinned file says also which files to download, so
+/// for another version it is an error, unless the file comes from another repository.
 fn keepSettings(a: Allocator, dep: *DepSpec, old: *const DepSpec, own_build: bool) !void {
+    const same_version = same(dep.version, old.version) and same(dep.rev, old.rev);
+    if (!same_version) for (old.pinned_files.items) |*file| {
+        if (file.source_repo != null) continue;
+        std.debug.print(
+            "qpk: '{s}' has a checksum for '{s}' in `files:`, and it belongs to the version in {s}; change the version and the checksums there by hand\n",
+            .{ old.name, file.dest, manifest.MANIFEST_FILE },
+        );
+        return error.PinnedFilesOfAnotherVersion;
+    };
     var kept = try old.clone(a);
     defer kept.deinit(a);
     inline for (.{ "archive_limits", "optional", "source_only", "size", "endpoints", "adapter_recipe", "adapter_overlay", "patches", "entrypoints" }) |field| {
         const own = fieldPtr(dep, field);
         std.mem.swap(@TypeOf(own.*), own, fieldPtr(&kept, field));
     }
-    const same_version = same(dep.version, old.version) and same(dep.rev, old.rev);
     if (same_version and dep.sha256 == null) std.mem.swap(?[]u8, &dep.sha256, &kept.sha256);
     if (!own_build) std.mem.swap(@TypeOf(dep.build_cmd), &dep.build_cmd, &kept.build_cmd);
     if (kept.files.items.len > 0) std.mem.swap(@TypeOf(dep.files), &dep.files, &kept.files);
     if (kept.pinned_files.items.len > 0) std.mem.swap(@TypeOf(dep.pinned_files), &dep.pinned_files, &kept.pinned_files);
 }
 
-/// One dependency: `old` becomes `new`. Null means that there is none. It is an error if `text` has
-/// something else than `old` or `new` where the two differ: somebody else changed the same thing.
-fn step(s: Allocator, text: []const u8, after_text: []const u8, old: ?*const DepSpec, new: ?*const DepSpec) ![]const u8 {
+/// The text of `made` where one dependency, `old`, becomes `new`. Null means that there is none. It is
+/// an error if the text has something else than `old` or `new` where the two differ: somebody else
+/// changed the same thing. A change of another setting of the same dependency stays beside this one.
+fn step(made: *const Edits, old: ?*const DepSpec, new: ?*const DepSpec) ![]const u8 {
+    const s = made.s;
     const name = (new orelse old.?).name;
-    const was = try Manifest.parseFromYaml(s, text);
-    const made: Edits = .{ .s = s, .text = text, .after = try Text.init(s, after_text) };
+    const was = try Manifest.parseFromYaml(s, made.text);
     const dep = new orelse return checked(s, try made.remove(name), &was, name, null);
     const here = was.findDepConst(name) orelse {
         if (old != null) return error.ManifestChangedMeanwhile;
@@ -138,19 +149,19 @@ fn step(s: Allocator, text: []const u8, after_text: []const u8, old: ?*const Dep
     };
     // `here` as qpk's own writer puts it, like `old` and `new`.
     const written = try Manifest.parseFromYaml(s, try was.fileTextAlloc(s));
-    const theirs = written.findDepConst(name).?;
-    const o = old orelse return if (same(theirs.*, dep.*)) text else error.ManifestChangedMeanwhile;
+    var theirs = written.findDepConst(name).?.*;
+    // `editAlloc` leaves a filled-in commit out of `old` when the command asks for this commit.
+    if (here.ref_from_default and old != null and old.?.rev == null) theirs.rev = null;
+    if (same(theirs, dep.*)) return made.text;
+    const o = old orelse return error.ManifestChangedMeanwhile;
 
     var want = here.*;
     var only_settings = true;
-    var rest_is_ours = true;
     inline for (@typeInfo(DepSpec).@"struct".field_names) |field| {
         const from = fieldPtr(o, field).*;
         const to = fieldPtr(dep, field).*;
-        const now = fieldPtr(theirs, field).*;
-        if (same(from, to)) {
-            rest_is_ours = rest_is_ours and same(now, to);
-        } else {
+        const now = fieldPtr(&theirs, field).*;
+        if (!same(from, to)) {
             if (!same(now, to) and !same(now, from)) return error.ManifestChangedMeanwhile;
             fieldPtr(&want, field).* = to;
             only_settings = only_settings and isSetting(field);
@@ -159,10 +170,9 @@ fn step(s: Allocator, text: []const u8, after_text: []const u8, old: ?*const Dep
     if (!same(o.version, dep.version) or !same(o.rev, dep.rev)) want.ref_from_default = false;
 
     // First only the settings that differ. If the entry has a form where that does not work, all of it.
-    if (only_settings) if (try made.settings(o, dep)) |edited| {
+    if (only_settings) if (try made.settings(o, &theirs, dep)) |edited| {
         if (try firstDifference(s, edited, &was, name, &want) == null) return edited;
     };
-    if (!rest_is_ours) return error.ManifestChangedMeanwhile;
     var whole = dep.*;
     whole.ref_from_default = only_settings and want.ref_from_default;
     return checked(s, try made.put(dep), &was, name, &whole);
@@ -289,6 +299,13 @@ const Text = struct {
         }
         return null;
     }
+
+    /// The lines of the key `key` of `node` with its value, without the last line end. Empty if there is none.
+    fn linesOf(self: *const Text, node: *const qsyaml.Node, key: []const u8) []const u8 {
+        if (node.* != .map) return "";
+        const span = spanOf(&node.map, key) orelse return "";
+        return std.mem.trimEnd(u8, self.lines.bytes[self.lines.at(span.line)..self.lines.at(span.end_line + 1)], "\r\n");
+    }
 };
 
 const Section = struct {
@@ -328,12 +345,32 @@ fn isSetting(name: []const u8) bool {
     return false;
 }
 
-/// Makes a new text from `text` by whole lines. `after` is the text of qpk's own writer, where the lines
-/// of each new entry come from. A null result means that this way does not work for the form of the file.
+/// Makes a new text from `text` by whole lines. `read` is the text that the command has read. `after` is
+/// the text of qpk's own writer, where the lines of each new entry come from. A null result means that
+/// this way does not work for the form of the file.
 const Edits = struct {
     s: Allocator,
     text: []const u8,
+    read: Text,
     after: Text,
+
+    /// Before the lines of `name` in `file` go: an error if the command has read other lines there.
+    fn entryAsRead(self: *const Edits, file: *const Text, name: []const u8) !void {
+        const key = file.section(name).?.key;
+        const then = self.read.section(name) orelse return error.ManifestChangedMeanwhile;
+        if (!std.mem.eql(u8, key, then.key)) return error.ManifestChangedMeanwhile;
+        const lines = file.linesOf(file.root.get(key).?, name);
+        if (!std.mem.eql(u8, lines, self.read.linesOf(self.read.root.get(key).?, name))) return error.ManifestChangedMeanwhile;
+    }
+
+    /// The same for the lines of `keys` in the entry `name`.
+    fn keysAsRead(self: *const Edits, file: *const Text, name: []const u8, keys: []const []const u8) !void {
+        const now = file.section(name).?.map.get(name).?;
+        const then = (self.read.section(name) orelse return error.ManifestChangedMeanwhile).map.get(name).?;
+        for (keys) |key| {
+            if (!std.mem.eql(u8, file.linesOf(now, key), self.read.linesOf(then, key))) return error.ManifestChangedMeanwhile;
+        }
+    }
 
     /// Lines `first` to `last` of qpk's own text, with `indent` in place of `from` spaces.
     fn taken(self: *const Edits, first: usize, last: usize, from: usize, indent: usize) ![]const u8 {
@@ -365,13 +402,15 @@ const Edits = struct {
         return .{ outer, outer + 2 };
     }
 
-    /// Changes only the keys of the settings that differ between `old` and `new`.
-    fn settings(self: *const Edits, old: *const DepSpec, new: *const DepSpec) !?[]const u8 {
-        const theirs = self.after.section(new.name).?.map.get(new.name).?.map;
+    /// Changes only the keys of the settings that differ between `old` and `new`, and that the text does
+    /// not have like `new` already. `now` is the entry that the text has.
+    fn settings(self: *const Edits, old: *const DepSpec, now: *const DepSpec, new: *const DepSpec) !?[]const u8 {
+        const ours = self.after.section(new.name).?.map.get(new.name).?.map;
         var text = self.text;
         inline for (SETTINGS) |setting| {
             const changed = inline for (setting.fields) |f| {
-                if (!same(fieldPtr(old, f).*, fieldPtr(new, f).*)) break true;
+                const to = fieldPtr(new, f).*;
+                if (!same(fieldPtr(old, f).*, to) and !same(fieldPtr(now, f).*, to)) break true;
             } else false;
             // A new `version:` takes the place of the old `rev:`, and the other way round.
             const gone = comptime std.mem.eql(u8, setting.fields[0], "version") or std.mem.eql(u8, setting.fields[0], "rev");
@@ -382,15 +421,17 @@ const Edits = struct {
                 const span = spanOf(section.map, new.name).?;
                 const node = section.map.get(new.name).?;
                 const cols = columns(section);
-                const lines = spanOf(&theirs, setting.keys[0]);
+                const lines = spanOf(&ours, setting.keys[0]);
                 switch (node.*) {
                     .map => |*map| {
                         if (map.flow) return null;
+                        try self.keysAsRead(&file, new.name, setting.keys);
                         text = try self.setKeys(&file, map, span, setting.keys, lines);
                     },
                     // `name: <short form>` becomes a block that keeps the short form.
                     .scalar => |scalar| {
                         const own = lines orelse return null;
+                        try self.entryAsRead(&file, new.name);
                         var source: std.Io.Writer.Allocating = .init(self.s);
                         const w = &source.writer;
                         try w.splatByteAll(' ', cols[0]);
@@ -437,6 +478,7 @@ const Edits = struct {
         if (file.section(dep.name)) |section| {
             if (section.map.flow) return null;
             if (std.mem.eql(u8, section.key, key)) {
+                try self.entryAsRead(&file, dep.name);
                 const span = spanOf(section.map, dep.name).?;
                 const cols = columns(section);
                 return try file.lines.splice(self.s, span.line, span.end_line + 1, try self.entry(dep, cols[0], cols[1]));
@@ -452,8 +494,13 @@ const Edits = struct {
         }
         const section: Section = .init(file.root, key);
         if (section.map.count() == 0) {
-            // `libs: {}`
-            return try file.lines.splice(self.s, section.span.line, section.span.end_line + 1, try std.mem.concat(self.s, u8, &.{ key, ":\n", try self.entry(dep, 2, 4) }));
+            // `libs: {}   # a comment`: the braces go, the comment stays.
+            const line = bytes[file.lines.at(section.span.line)..file.lines.at(section.span.line + 1)];
+            const open = std.mem.indexOfScalar(u8, line, '{') orelse return null;
+            const close = std.mem.indexOfScalarPos(u8, line, open, '}') orelse return null;
+            return try file.lines.splice(self.s, section.span.line, section.span.end_line + 1, try std.mem.concat(self.s, u8, &.{
+                std.mem.trimEnd(u8, line[0..open], " "), std.mem.trimEnd(u8, line[close + 1 ..], "\r\n"), "\n", try self.entry(dep, 2, 4),
+            }));
         }
         if (section.map.flow) return null;
         const cols = columns(section);
@@ -473,6 +520,7 @@ const Edits = struct {
         const file = try Text.init(self.s, self.text);
         const section = file.section(name) orelse return self.text;
         if (file.root.flow or section.map.flow) return null;
+        try self.entryAsRead(&file, name);
         const span = spanOf(section.map, name).?;
         const text = try file.lines.splice(self.s, span.line, span.end_line + 1, "");
         if (section.map.count() > 1) return text;
@@ -509,12 +557,10 @@ const TEST_FILE =
 
 /// Runs `change` on the manifest of `text` and returns the new text.
 fn editedBy(a: Allocator, text: []const u8, change: *const fn (*Manifest) anyerror!void) ![]u8 {
-    var base = try Manifest.parseFromYaml(a, text);
-    defer base.deinit();
     var target = try Manifest.parseFromYaml(a, text);
     defer target.deinit();
     try change(&target);
-    return editAlloc(a, text, &base, &target);
+    return editAlloc(a, text, text, &target);
 }
 
 const test_changes = struct {
@@ -618,6 +664,7 @@ test "forms of quickpack.yaml that need more than a new line" {
         .{ "libs:\n  short: github:acme/short", c.patchShort, "libs:\n  short:\n    source: \"github:acme/short\"\n    patches:\n      - s.patch\n" },
         .{ "libs: {}", c.addLib, "libs:\n  two:\n    source: path\n    path: ../two\n" },
         .{ "libs:   # mine\n  one: ../one\n", c.removeOne, "libs: {}   # mine\n" },
+        .{ "libs: {}   # mine\n", c.addLib, "libs:   # mine\n  two:\n    source: path\n    path: ../two\n" },
         // An entry on one line gets a new form, but keeps what it means.
         .{ "libs:\n  one: {repo: acme/one, rev: v1, endpoints: [cpu]}\n", c.newVersion, "libs:\n  one:\n    source: github\n    repo: acme/one\n    version: ^2.0.0\n    endpoints:\n      - cpu\n" },
         .{ "libs:\n  one: github:acme/one@v1\n", c.newVersion, "libs:\n  one:\n    source: github\n    repo: acme/one\n    version: ^2.0.0\n" },
@@ -637,19 +684,32 @@ test "forms of quickpack.yaml that need more than a new line" {
 
 test "a file that changed in between keeps both changes" {
     const a = std.testing.allocator;
-    var base = try Manifest.parseFromYaml(a, TEST_FILE);
-    defer base.deinit();
-    var target = try Manifest.parseFromYaml(a, TEST_FILE);
-    defer target.deinit();
-    try test_changes.addLib(&target);
-    const now = try std.mem.replaceOwned(u8, a, TEST_FILE, "  data: ../data\n", "  data: ../other   # moved\n");
-    defer a.free(now);
-    const got = try editAlloc(a, now, &base, &target);
-    defer a.free(got);
+    const c = test_changes;
     const last = "    short: github:acme/short\n";
-    const want = try std.mem.replaceOwned(u8, a, now, last, last ++ "    two:\n        source: path\n        path: ../two\n");
-    defer a.free(want);
-    try std.testing.expectEqualStrings(want, got);
+    const tag = "        tag: v1.0.0\n";
+    const version = "        version: ^2.0.0\n";
+    // Somebody saves `new` for `old`, and qpk then makes `to` of `from`.
+    const cases = [_]struct { change: *const fn (*Manifest) anyerror!void, old: []const u8, new: []const u8, from: []const u8, to: []const u8 }{
+        .{ .change = c.addLib, .old = "  data: ../data\n", .new = "  data: ../other   # moved\n", .from = last, .to = last ++ "    two:\n        source: path\n        path: ../two\n" },
+        .{ .change = c.removeData, .old = "# only assets\n", .new = "# all assets\n", .from = "dependencies:\n  data: ../data\n", .to = "dependencies: {}\n" },
+        // Another setting of the same entry.
+        .{ .change = c.newVersion, .old = "        - a.patch\n", .new = "        - a.patch\n        endpoints: [cpu]\n", .from = tag, .to = version },
+        // The same change: the lines stay as the person wrote them.
+        .{ .change = c.newVersion, .old = tag, .new = "        version: ^2.0.0   # mine\n", .from = version, .to = version },
+    };
+    for (cases, 0..) |case, i| {
+        errdefer std.debug.print("case {d}\n", .{i});
+        var target = try Manifest.parseFromYaml(a, TEST_FILE);
+        defer target.deinit();
+        try case.change(&target);
+        const now = try std.mem.replaceOwned(u8, a, TEST_FILE, case.old, case.new);
+        defer a.free(now);
+        const got = try editAlloc(a, now, TEST_FILE, &target);
+        defer a.free(got);
+        const want = try std.mem.replaceOwned(u8, a, now, case.from, case.to);
+        defer a.free(want);
+        try std.testing.expectEqualStrings(want, got);
+    }
 }
 
 test "a file that changed in between in the same place is an error" {
@@ -662,18 +722,26 @@ test "a file that changed in between in the same place is an error" {
         .{ .change = c.addLib, .old = "    short: ", .new = "    two: github:acme/two\n    short: " },
         // The whole entry is written again, and it has a new setting.
         .{ .change = c.otherSource, .old = "        tag: v1.0.0\n", .new = "        tag: v1.0.0\n        endpoints: [cpu]\n" },
+        // The entry goes, and it has another version, source or section now.
+        .{ .change = c.removeOne, .old = "tag: v1.0.0", .new = "tag: v3.0.0" },
+        .{ .change = c.removeData, .old = "data: ../data", .new = "data: ../other" },
+        .{ .change = c.removeData, .old = "dependencies:", .new = "assets:" },
+        // Only a comment is new, in lines that would go.
+        .{ .change = c.removeOne, .old = "tag: v1.0.0", .new = "tag: v1.0.0   # needed" },
+        .{ .change = c.otherKind, .old = "tag: v1.0.0", .new = "tag: v1.0.0   # needed" },
+        .{ .change = c.otherSource, .old = "tag: v1.0.0", .new = "tag: v1.0.0   # needed" },
+        .{ .change = c.newVersion, .old = "tag: v1.0.0", .new = "tag: v1.0.0   # needed" },
+        .{ .change = c.patchShort, .old = "github:acme/short", .new = "github:acme/short   # needed" },
     };
     for (cases, 0..) |case, i| {
         errdefer std.debug.print("case {d}\n", .{i});
-        var base = try Manifest.parseFromYaml(a, TEST_FILE);
-        defer base.deinit();
         var target = try Manifest.parseFromYaml(a, TEST_FILE);
         defer target.deinit();
         try case.change(&target);
         const now = try std.mem.replaceOwned(u8, a, TEST_FILE, case.old, case.new);
         defer a.free(now);
         try std.testing.expect(!std.mem.eql(u8, now, TEST_FILE));
-        try std.testing.expectError(error.ManifestChangedMeanwhile, editAlloc(a, now, &base, &target));
+        try std.testing.expectError(error.ManifestChangedMeanwhile, editAlloc(a, now, TEST_FILE, &target));
     }
 }
 
@@ -740,6 +808,154 @@ test "another version of a declared package keeps its settings, and its checksum
         try std.testing.expectEqual(manifest.DepKind.lib, dep.kind);
         try std.testing.expectEqual(@as(usize, 1), dep.patches.items.len);
         try std.testing.expectEqual(case[1], dep.sha256 != null);
+    }
+}
+
+test "the checksums of pinned files stay only for the same version" {
+    const a = std.testing.allocator;
+    const sha = "abababababababababababababababababababababababababababababababab";
+    const own = "a.json: " ++ sha;
+    const other = "a.json: {source: \"hf://org/x@" ++ sha[0..40] ++ "\", sha256: " ++ sha ++ "}";
+    for ([_]struct { file: []const u8, spec: []const u8, refused: bool }{
+        .{ .file = own, .spec = "hf://org/w@v1", .refused = false },
+        .{ .file = own, .spec = "hf://org/w@v2", .refused = true },
+        .{ .file = other, .spec = "hf://org/w@v2", .refused = false },
+    }) |case| {
+        const text = try std.mem.concat(a, u8, &.{ "weights:\n  w:\n    source: hf\n    repo: org/w\n    rev: v1\n    files:\n      ", case.file, "\n" });
+        defer a.free(text);
+        var m = try Manifest.parseFromYaml(a, text);
+        defer m.deinit();
+        var dep = try manifest.parseShorthandSpec(a, case.spec, "w", .weight);
+        if (case.refused) {
+            defer dep.deinit(a);
+            try std.testing.expectError(error.PinnedFilesOfAnotherVersion, putDep(a, &m, &dep, false));
+            try std.testing.expectEqualStrings("v1", m.findDepConst("w").?.rev.?);
+        } else {
+            try putDep(a, &m, &dep, false);
+            try std.testing.expectEqual(@as(usize, 1), m.findDepConst("w").?.pinned_files.items.len);
+        }
+    }
+}
+
+/// A value for every field of `Manifest` and `DepSpec` that a project's file can set.
+const FULL_FILE =
+    \\package:
+    \\  name: app
+    \\  version: 0.1.0
+    \\  kind: lib
+    \\  header: include/app.h
+    \\  language: zig
+    \\  cli: app
+    \\  tag_prefix: app
+    \\  publish: false
+    \\  standalone: false
+    \\  description: "An app: with a colon"
+    \\  license: MIT
+    \\licenses:
+    \\  check: false
+    \\  allow: [MIT]
+    \\  deny: [GPL-3.0-only]
+    \\  allow_unknown: true
+    \\  allow_copyleft: true
+    \\  waive: [{package: one, path: LICENSE, sha256: abababababababababababababababababababababababababababababababab, reason: read}]
+    \\security:
+    \\  waive: [{path: bin/x, sha256: abababababababababababababababababababababababababababababababab, reason: read}]
+    \\endpoints: [cpu, metal]
+    \\entrypoints:
+    \\  cpu: {library: l.so, symbol: l_init, shutdown_symbol: l_end, build: [cc, "a:b"]}
+    \\bin: {tool: bin/tool}
+    \\scripts: {build: make, test: make test}
+    \\libs:
+    \\  one:
+    \\    source: git
+    \\    repo: acme/one
+    \\    url: "https://example.org/one.git"
+    \\    subdir: sub
+    \\    version: ^1.2.0
+    \\    sha256: abababababababababababababababababababababababababababababababab
+    \\    build: {default: make, linux: [make, "x, y"], macos: make mac}
+    \\    limits: {entries: 10, bytes: 20}
+    \\    source_only: true
+    \\    size: 24 GiB
+    \\    endpoints: [cpu, metal]
+    \\    adapter:
+    \\      kind: cmake
+    \\      language: cpp
+    \\      build: make
+    \\      library: l.so
+    \\      symbol: l_init
+    \\      shutdown_symbol: l_end
+    \\      include: include
+    \\      header: l.h
+    \\      shim: shim.c
+    \\      env: {CFLAGS: -O2}
+    \\      entrypoints: {cpu: {library: l.so}}
+    \\      extra_deps:
+    \\        near: {kind: kernel, source: github, repo: acme/near, subdir: sub, version: "^1.0.0", build: make}
+    \\    patches: [b.patch, {path: a.txt, replace: src/a.txt}]
+    \\    files: [a.txt, b.txt]
+    \\    entrypoints: {cpu: {library: l.so, build: {linux: make}}}
+    \\  two: {source: path, path: ../two, rev: v1, adapter: two.yaml}
+    \\weights:
+    \\  w:
+    \\    source: hf
+    \\    repo: org/w
+    \\    rev: main
+    \\    optional: true
+    \\    files:
+    \\      a.json: abababababababababababababababababababababababababababababababab
+    \\      b.json: {source: "hf://org/x@abababababababababababababababababababab", sha256: abababababababababababababababababababababababababababababababab, path: c.json}
+    \\
+;
+
+/// The fields of `DepSpec` that no entry of a project's file sets on its own, so the writer leaves them out.
+const NOT_IN_A_FILE = [_][]const u8{
+    // qpk filled the commit in; `step` looks at the parsed file for it.
+    "ref_from_default",
+    // `dep_manifest.bindToPackage` sets them, on the dependencies of an installed package.
+    "path_anchored",
+    "local_files",
+    "unusable_file",
+    // Only in the manifest that qpk generates for a closure.
+    "files_from",
+};
+
+fn isInFile(field: []const u8) bool {
+    for (NOT_IN_A_FILE) |name| if (std.mem.eql(u8, name, field)) return false;
+    return true;
+}
+
+test "every field of a manifest survives qpk's own writer" {
+    const a = std.testing.allocator;
+    var m = try Manifest.parseFromYaml(a, FULL_FILE);
+    defer m.deinit();
+    const text = try m.fileTextAlloc(a);
+    defer a.free(text);
+    var back = try Manifest.parseFromYaml(a, text);
+    defer back.deinit();
+
+    // `editAlloc` compares two manifests after this way, so a field that gets lost here changes silently.
+    const empty: Manifest = .{ .allocator = a, .name = &.{} };
+    inline for (@typeInfo(Manifest).@"struct".field_names) |field| {
+        errdefer std.debug.print("field {s}\n", .{field});
+        const value = fieldPtr(&m, field).*;
+        if (std.mem.eql(u8, field, "deps")) {
+            try std.testing.expectEqual(m.deps.items.len, back.deps.items.len);
+        } else if (!std.mem.eql(u8, field, "allocator")) {
+            try std.testing.expect(!same(value, fieldPtr(&empty, field).*));
+            try std.testing.expect(same(value, fieldPtr(&back, field).*));
+        }
+    }
+    const none: DepSpec = .{ .name = &.{} };
+    inline for (@typeInfo(DepSpec).@"struct".field_names) |field| {
+        errdefer std.debug.print("dependency field {s}\n", .{field});
+        var set = false;
+        for (m.deps.items) |*dep| {
+            const value = fieldPtr(dep, field).*;
+            set = set or !same(value, fieldPtr(&none, field).*);
+            try std.testing.expect(same(value, fieldPtr(back.findDepConst(dep.name).?, field).*));
+        }
+        try std.testing.expectEqual(isInFile(field), set);
     }
 }
 
