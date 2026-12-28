@@ -548,7 +548,7 @@ test "store (#586): runtimeLibraries write and verify modes preserve exact flat 
     try fetcher.runtimeLibraries(a, store_root, &lf, null);
 }
 
-test "store (#589): verifyGenerationKinds filters by kind and verifyRuntimeLibrariesTrusted records exact real paths" {
+test "store (#589): verifySection filters by kind and verifyRuntimeLibrariesTrusted records exact real paths" {
     const a = std.testing.allocator;
     const io = std.testing.io;
     const suffix = if (builtin.os.tag == .macos) ".dylib" else ".so";
@@ -596,7 +596,8 @@ test "store (#589): verifyGenerationKinds filters by kind and verifyRuntimeLibra
     try tmp.dir.writeFile(io, .{ .sub_path = ".quickpack/libs/lib_one/a.txt", .data = "CHANGED\n" });
     try std.testing.expectError(error.HashMismatch, fetcher.verifyGeneration(a, store_root, &lf));
     const wired_kinds = [_]manifest.DepKind{ .backend, .kernel };
-    try fetcher.verifyGenerationKinds(a, store_root, &lf, &wired_kinds);
+    const os = @tagName(@import("builtin").os.tag);
+    try fetcher.verifySection(a, store_root, lf.entries.items, os, .{ .kinds = &wired_kinds }, {});
 
     var trusted: std.StringHashMapUnmanaged(void) = .empty;
     defer {
@@ -616,9 +617,9 @@ test "store (#589): verifyGenerationKinds filters by kind and verifyRuntimeLibra
     try std.testing.expect(trusted.contains(flat_real));
     try std.testing.expect(trusted.contains(src_real));
 
-    // Mutating the backend package fails verifyGenerationKinds too.
+    // Mutating the backend package fails the check of these kinds too.
     try tmp.dir.writeFile(io, .{ .sub_path = ".quickpack/backends/be_one/extra.txt", .data = "TAMPER\n" });
-    try std.testing.expectError(error.HashMismatch, fetcher.verifyGenerationKinds(a, store_root, &lf, &wired_kinds));
+    try std.testing.expectError(error.HashMismatch, fetcher.verifySection(a, store_root, lf.entries.items, os, .{ .kinds = &wired_kinds }, {}));
 }
 
 test "store (#1086): Opened outcomes and verifyLockedDigest classify missing, wrong_type, unreadable, mismatch" {

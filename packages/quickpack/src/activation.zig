@@ -1662,7 +1662,7 @@ pub const Generation = struct {
         defer live_dir.close();
 
         // Pre-check destination kind before creating history or staging anything.
-        checkSymlinkSlot(a, live_dir.fd, "runtime") catch |err| {
+        checkSymlinkSlot(a, live_dir.fd, store.RUNTIME_LINK) catch |err| {
             return .{ .outcome = .not_started, .err = err };
         };
 
@@ -1681,7 +1681,7 @@ pub const Generation = struct {
             ".trash-",
             live_dir.fd,
             live_path,
-            "runtime",
+            store.RUNTIME_LINK,
             target,
             false,
             "crash:pin-staged",

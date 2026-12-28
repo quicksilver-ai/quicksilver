@@ -116,10 +116,10 @@ pub const rows = [_]Row{
                 .remover = "none: fetcher store error mapper",
             },
             .{
-                .site = .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "verifyGenerationKinds" },
+                .site = .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "verifySection" },
                 .name = "NotInstalled",
-                .count = 1,
-                .reason = "returns NotInstalled when a locked package is absent during generation kind verification",
+                .count = 2,
+                .reason = "returns NotInstalled when a locked package is absent from the store",
                 .remover = "none: generation verification error mapping",
             },
             .{
@@ -275,13 +275,6 @@ pub const rows = [_]Row{
                 .count = 1,
                 .reason = "formats user-facing message on ManifestNotFound before returning error",
                 .remover = "none: CLI error message formatting",
-            },
-            .{
-                .site = .{ .path = "packages/quickpack/src/main.zig", .decl = "cmdVerify" },
-                .name = "NotInstalled",
-                .count = 2,
-                .reason = "reports uninstalled locked package and returns error.NotInstalled in qpk verify",
-                .remover = "none: verify command store lookup",
             },
             .{
                 .site = .{ .path = "packages/quickpack/src/main.zig", .decl = "parseManifestFromGen" },

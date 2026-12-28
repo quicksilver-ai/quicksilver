@@ -523,7 +523,7 @@ pub const rows = [_]Row{
                 .remover = "none: containment realpath",
             },
             .{
-                .site = .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "verifyGenerationKinds" },
+                .site = .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "verifySection" },
                 .name = "realpathAlloc",
                 .count = 1,
                 .reason = "containment realpath check on extracted/installed store path",

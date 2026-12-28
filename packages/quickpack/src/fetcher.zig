@@ -4399,7 +4399,7 @@ pub fn installDepWithOptions(
     defer allocator.free(backends_dir);
     const plugins_dir = try store.flatPath(allocator, store_root, .plugins);
     defer allocator.free(plugins_dir);
-    const bin_dir = try store.storeSubPath(allocator, store_root, "bin");
+    const bin_dir = try store.storeSubPath(allocator, store_root, store.BIN_DIR);
     defer allocator.free(bin_dir);
     const staging_parent = try store.storeSubPath(allocator, store_root, ".staging");
     defer allocator.free(staging_parent);
@@ -8646,7 +8646,7 @@ pub const pkg_journal_cfg: activation.JournalConfig = .{
     .anchor_path = ".",
     .history_rel = history,
     .live_rel = manifest.STORE_DIR,
-    .marker_name = ".qpk-lock",
+    .marker_name = store.LOCK_NAME,
     .external_target = manifest.LOCK_FILE,
     .manifest_target = manifest.MANIFEST_FILE,
     .verify_fn = verifyPackagePayload,
@@ -8700,6 +8700,7 @@ fn storeHasExtraPackages(
             }
             return true;
         }) |ent| {
+            if (store.isFinderFile(ent.name, ent.kind)) continue;
             // Flat wired backend shared libraries (`backends/lib*.dylib|.so`) are
             // verified strictly against `entries` by `runtimeLibrariesEntries`.
             if (kind == .backend and ent.kind != .directory) {
@@ -8733,18 +8734,6 @@ fn storeHasExtraPackages(
         }
     }
     return false;
-}
-
-fn verifyStoreHasNoExtraPackages(
-    a: Allocator,
-    st: *const store.Store,
-    entries: []const manifest.LockEntry,
-    target_os: []const u8,
-    report_unexpected: bool,
-) !void {
-    if (try storeHasExtraPackages(a, st, entries, target_os, report_unexpected)) {
-        return error.HashMismatch;
-    }
 }
 
 /// Returns true iff the live `.quickpack` store matches `entries` (no packages outside
@@ -8784,26 +8773,193 @@ fn liveStoreMatchesTargetSection(
     return true;
 }
 
-/// #953 R2: a lock section verifies against `root` iff every declared entry verifies,
-/// the store holds no package outside that section (so a zero-entry section passes only
-/// for an empty store), and all flat runtime libraries match.
-fn verifySectionAgainstStore(
+/// The first entry at the top of a store that qpk does not put there, or null. The caller frees it.
+fn leftoverAtTop(a: Allocator, store_fd: fsopen.Fd) FetchError!?[]u8 {
+    var it = store.iterateFd(a, store_fd) catch |err| return hashMapErr(err);
+    defer it.deinit();
+    while (try nextDirEntry(&it)) |ent| {
+        if (!store.isTopName(ent.name) and !store.isFinderFile(ent.name, ent.kind)) return try a.dupe(u8, ent.name);
+    }
+    return null;
+}
+
+/// Removes what `leftoverAtTop` finds from a new store before it goes live: work folders of this run,
+/// and what an older qpk left in the store that this one was copied from.
+fn dropLeftoversAtTop(a: Allocator, stage: []const u8) FetchError!void {
+    var dir = store.Dir.openPath(a, stage) catch |err| return hashMapErr(err);
+    defer dir.close();
+    while (try leftoverAtTop(a, dir.fd)) |name| {
+        defer a.free(name);
+        _ = fsopen.removeTreeAt(a, dir.fd, name) catch |err| return hashMapFsErr(err);
+    }
+}
+
+test "error-path: leftoverAtTop, dropLeftoversAtTop" {
+    const qsgate = @import("qsgate");
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/store", .{&tmp.sub_path});
+    defer std.testing.allocator.free(root);
+    const runs = try qsgate.run(struct {
+        fn body(a: Allocator, stage: []const u8, dir: std.Io.Dir, io_in: std.Io) !void {
+            dir.createDirPath(io_in, "store/.staging/build-a-1") catch return error.TestUnexpectedResult;
+            dir.createDirPath(io_in, "store/.partial") catch return error.TestUnexpectedResult;
+            dir.createDirPath(io_in, "store/libs/a") catch return error.TestUnexpectedResult;
+            dir.writeFile(io_in, .{ .sub_path = "store/.qpk-lock", .data = "x" }) catch return error.TestUnexpectedResult;
+            dir.writeFile(io_in, .{ .sub_path = "store/.DS_Store", .data = "x" }) catch return error.TestUnexpectedResult;
+            try dropLeftoversAtTop(a, stage);
+            var opened = store.Dir.openPath(a, stage) catch |err| return hashMapErr(err);
+            defer opened.close();
+            try std.testing.expectEqual(@as(?[]u8, null), try leftoverAtTop(a, opened.fd));
+            for ([_][]const u8{ "store/libs/a", "store/.qpk-lock", "store/.DS_Store" }) |kept| {
+                dir.access(io_in, kept, .{}) catch return error.TestUnexpectedResult;
+            }
+        }
+    }.body, .{ root, tmp.dir, io });
+    try std.testing.expect(runs >= 3);
+}
+
+/// How `verifySection` checks a store.
+pub const SectionCheck = struct {
+    /// What to do about an entry at the top of the store that qpk does not put there. Rollback and
+    /// recovery allow it: qpk 0.6.0 can have published a work folder, and no lookup reads one.
+    top_level: enum { allow, refuse } = .allow,
+    /// Only the packages of these kinds, and no search for extra packages.
+    kinds: ?[]const manifest.DepKind = null,
+    /// Print each entry that the section does not name.
+    report_extra: bool = true,
+    /// Also compare the flat runtime libraries.
+    libraries: bool = false,
+    /// Print each failure as `<cmd>: FAIL ...`.
+    cmd: ?[]const u8 = null,
+    /// The key of the section, for messages.
+    section: ?[]const u8 = null,
+
+    fn fail(self: SectionCheck, comptime fmt: []const u8, args: anytype) void {
+        if (self.cmd) |cmd| std.debug.print("{s}: FAIL " ++ fmt ++ "\n", .{cmd} ++ args);
+    }
+};
+
+/// A package that `verifySection` accepted.
+pub const VerifiedPackage = struct {
+    st: *const store.Store,
+    entry: *const manifest.LockEntry,
+    dir: *const store.Dir,
+    receipt: *const receipt_mod.Receipt,
+    /// The files are the checked source, and the build that the lock wants did not run yet.
+    not_built: bool,
+};
+
+/// The one check of a store against a lock section (#953 R2), for install, rollback, recovery,
+/// `qpk verify` and `qpk scan`: every package is there and has its digest, no link leads out of it, it
+/// holds no Git metadata, and the store holds nothing between or beside the packages.
+/// `visitor` is `{}`, or a pointer with `fn package(self, VerifiedPackage) !void` for the checks that
+/// only one command makes.
+pub fn verifySection(
     a: Allocator,
     root: []const u8,
     entries: []const manifest.LockEntry,
     target_os: []const u8,
-    report_unexpected: bool,
+    check: SectionCheck,
+    visitor: anytype,
 ) !void {
-    try verifyGenerationEntries(a, root, entries, target_os, &manifest.DepKind.ALL);
     var opened_st = try store.Store.openRoot(a, root);
     defer opened_st.deinit(a);
-    switch (opened_st) {
-        .ok => |*st| try verifyStoreHasNoExtraPackages(a, st, entries, target_os, report_unexpected),
-        .missing => {},
-        .wrong_type => return error.PathEscape,
-        .unreadable => return error.IoFailed,
+    const st = switch (opened_st) {
+        .ok => |*s| s,
+        .missing => {
+            for (entries) |e| {
+                if (!kindMatchesFilter(e.kind, check.kinds)) continue;
+                check.fail("{s}: package folder is not installed", .{e.name});
+                return if (check.cmd != null) error.NotInstalled else error.HashMismatch;
+            }
+            return;
+        },
+        .wrong_type => |issue| {
+            check.fail("{s}: store path {s} ({s})", .{ root, issue.reason, issue.path });
+            return error.PathEscape;
+        },
+        .unreadable => |issue| {
+            check.fail("{s}: store path {s} ({s})", .{ root, issue.reason, issue.path });
+            return error.IoFailed;
+        },
+    };
+    var rec = receipt_mod.Receipt.readOptionalFromStoreFd(a, st.fd) catch |err| {
+        check.fail("invalid {s}/{s}: {s}", .{ root, receipt_mod.RECEIPT_FILE, @errorName(err) });
+        return err;
+    };
+    defer rec.deinit();
+    for (entries) |*e| {
+        if (!kindMatchesFilter(e.kind, check.kinds)) continue;
+        var opened_pkg = try st.openPackage(e.kind, e.name);
+        defer opened_pkg.deinit(a);
+        const pkg = switch (opened_pkg) {
+            .ok => |*d| d,
+            .missing => {
+                check.fail("{s}: package folder is not installed", .{e.name});
+                return error.NotInstalled;
+            },
+            .wrong_type => |issue| {
+                check.fail("{s}: package folder {s} ({s})", .{ e.name, issue.reason, issue.path });
+                return error.PathEscape;
+            },
+            .unreadable => |issue| {
+                check.fail("{s}: package folder {s} ({s})", .{ e.name, issue.reason, issue.path });
+                return error.IoFailed;
+            },
+        };
+        // The real path of the package folder is the root that no link may leave.
+        const fs_path = try store.packagePath(a, root, e.kind, e.name);
+        defer a.free(fs_path);
+        const real = try realpathAlloc(a, fs_path);
+        defer a.free(real);
+        checkNoEscapingSymlinksDir(a, pkg, real, "", 0) catch |err| {
+            if (err == FetchError.PathEscape) check.fail("{s} ({s}): a link leads out of the package, or to nothing", .{ e.name, pkg.path });
+            return err;
+        };
+        assertNoGitMetadataFd(a, pkg.fd) catch |err| {
+            if (err == FetchError.GitMetadataPath)
+                check.fail("{s} ({s}): git metadata entry found inside installed package; reinstall with `qpk lock && qpk install`", .{ e.name, pkg.path });
+            return err;
+        };
+        var digest_out = try verifyLockedDigest(a, pkg, e, check.section, &rec);
+        defer digest_out.deinit(a);
+        switch (digest_out) {
+            .match, .not_built => {},
+            .mismatch => |mm| {
+                check.fail("{s} ({s}): expected {s}, got {s}", .{ e.name, pkg.path, mm.expected, mm.actual });
+                return error.HashMismatch;
+            },
+            .wrong_type => |issue| {
+                check.fail("{s}: {s} {s}", .{ e.name, issue.path, issue.reason });
+                return error.PathEscape;
+            },
+            .unreadable => |issue| {
+                check.fail("{s}: {s} {s}", .{ e.name, issue.path, issue.reason });
+                return error.IoFailed;
+            },
+        }
+        if (@TypeOf(visitor) != void) try visitor.package(.{
+            .st = st,
+            .entry = e,
+            .dir = pkg,
+            .receipt = &rec,
+            .not_built = digest_out == .not_built,
+        });
     }
-    try runtimeLibrariesEntries(a, root, entries, target_os, null, null);
+    if (check.kinds == null and try storeHasExtraPackages(a, st, entries, target_os, check.report_extra)) {
+        check.fail("{s} holds files that the lock does not name; run `qpk install`", .{root});
+        return error.HashMismatch;
+    }
+    if (check.top_level == .refuse) {
+        if (try leftoverAtTop(a, st.fd)) |name| {
+            defer a.free(name);
+            check.fail("unexpected entry '{s}' in {s} (an older qpk can have left it); run `qpk install` to rebuild", .{ name, root });
+            return error.HashMismatch;
+        }
+    }
+    if (check.libraries) try runtimeLibrariesImpl(a, root, entries, target_os, null, null, check.cmd);
 }
 
 /// Prints any unexpected store entries against the first section when multi-section
@@ -8845,12 +9001,12 @@ const InstalledSection = struct {
 /// The section of `lf` that describes the files in `store_root`. A store holds one section (#953 R2).
 fn installedSection(a: Allocator, store_root: []const u8, lf: *const manifest.Lockfile, report: bool) !InstalledSection {
     if (lf.isLegacy()) {
-        try verifySectionAgainstStore(a, store_root, lf.entries.items, backend_catalog.osNameFromTag(builtin.os.tag), report);
+        try verifySection(a, store_root, lf.entries.items, backend_catalog.osNameFromTag(builtin.os.tag), .{ .report_extra = report, .libraries = true }, {});
         return .{ .entries = lf.entries.items, .key = null };
     }
     const single = lf.sections.items.len <= 1;
     for (lf.sections.items) |*sec| {
-        verifySectionAgainstStore(a, store_root, sec.entries.items, sec.os, report and single) catch |err| switch (err) {
+        verifySection(a, store_root, sec.entries.items, sec.os, .{ .report_extra = report and single, .libraries = true }, {}) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => continue,
         };
@@ -9459,90 +9615,7 @@ fn kindMatchesFilter(kind: manifest.DepKind, kinds: ?[]const manifest.DepKind) b
 }
 
 pub fn verifyGeneration(a: Allocator, root: []const u8, lf: *const manifest.Lockfile) !void {
-    return verifyGenerationKinds(a, root, lf, null);
-}
-
-/// The lock describes the files of this generation. A package may still wait for its build.
-pub fn verifyGenerationEntries(
-    a: Allocator,
-    root: []const u8,
-    entries: []const manifest.LockEntry,
-    target_os: []const u8,
-    kinds: ?[]const manifest.DepKind,
-) !void {
-    var sec_buf = [_]manifest.LockSection{.{
-        .key = @constCast(""),
-        .backend = @constCast(""),
-        .os = @constCast(target_os),
-        .arch = @constCast(""),
-    }};
-    var sec_list = std.ArrayListUnmanaged(manifest.LockSection).initBuffer(&sec_buf);
-    sec_list.items.len = sec_buf.len;
-    const view: manifest.Lockfile = .{
-        .allocator = a,
-        .entries = borrowedEntryList(entries),
-        .sections = sec_list,
-    };
-    return verifyGenerationKinds(a, root, &view, kinds);
-}
-
-pub fn verifyGenerationKinds(
-    a: Allocator,
-    root: []const u8,
-    lf: *const manifest.Lockfile,
-    kinds: ?[]const manifest.DepKind,
-) !void {
-    const entries = lf.defaultEntries();
-    var opened_st = try store.Store.openRoot(a, root);
-    defer opened_st.deinit(a);
-    const st = switch (opened_st) {
-        .ok => |*s| s,
-        .missing => {
-            for (entries) |e| {
-                if (kindMatchesFilter(e.kind, kinds)) return error.HashMismatch;
-            }
-            return;
-        },
-        .wrong_type => return error.PathEscape,
-        .unreadable => return error.IoFailed,
-    };
-    var rec = receipt_mod.Receipt.readOptionalFromStoreFd(a, st.fd) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.PathEscape => return error.PathEscape,
-        error.InvalidReceipt => return error.InvalidReceipt,
-        error.IoFailed => return error.IoFailed,
-    };
-    defer rec.deinit();
-    for (entries) |e| {
-        if (!kindMatchesFilter(e.kind, kinds)) continue;
-        var opened_pkg = try st.openPackage(e.kind, e.name);
-        defer opened_pkg.deinit(a);
-        const pkg = switch (opened_pkg) {
-            .ok => |*d| d,
-            .missing => return error.NotInstalled,
-            .wrong_type => return error.PathEscape,
-            .unreadable => return error.IoFailed,
-        };
-        // The realpath of the package folder is the containment root for the
-        // in-package escaping-symlink check (kept; different invariant).
-        const fs_path = try store.packagePath(a, root, e.kind, e.name);
-        defer a.free(fs_path);
-        const real = try realpathAlloc(a, fs_path);
-        defer a.free(real);
-        try checkNoEscapingSymlinksDir(a, pkg, real, "", 0);
-        try assertNoGitMetadataFd(a, pkg.fd);
-        var digest_out = try verifyLockedDigest(a, pkg, &e, null, &rec);
-        defer digest_out.deinit(a);
-        switch (digest_out) {
-            .match, .not_built => {},
-            .mismatch => return error.HashMismatch,
-            .wrong_type => return error.PathEscape,
-            .unreadable => return error.IoFailed,
-        }
-    }
-    if (kinds == null) {
-        try verifyStoreHasNoExtraPackages(a, st, entries, lockfileDefaultOs(lf), true);
-    }
+    return verifySection(a, root, lf.defaultEntries(), lockfileDefaultOs(lf), .{}, {});
 }
 
 // Compute reachability from project edges, not reference counts. An orphaned
@@ -10096,7 +10169,7 @@ pub fn installTransactional(
 
     // Start from pristine sources on every full install, including local
     // dependencies whose patches have already been applied in the live tree.
-    const live_runtime = try std.fmt.allocPrint(a, "{s}/runtime", .{manifest.STORE_DIR});
+    const live_runtime = try store.storeSubPath(a, manifest.STORE_DIR, store.RUNTIME_LINK);
     defer a.free(live_runtime);
     var stage_receipt = receipt_mod.Receipt.init(allocator);
     defer stage_receipt.deinit();
@@ -10323,7 +10396,7 @@ pub fn installTransactional(
     try checkpoint("enospc:copy-extract");
 
     // Prune receipt entries for removed, unvisited, or no-longer-built packages and write
-    // `stage/.qpk-receipt` BEFORE `verifyGenerationEntries` so every built package is verified
+    // `stage/.qpk-receipt` BEFORE `verifySection` so every built package is verified
     // against the receipt and non-built packages carry no stale receipt entry.
     {
         var ri = stage_receipt.entries.items.len;
@@ -10377,7 +10450,8 @@ pub fn installTransactional(
     }
 
     try runtimeLibrariesEntries(allocator, stage, working_lock.entries.items, triple.os, io, null);
-    try verifyGenerationEntries(allocator, stage, working_lock.entries.items, triple.os, null);
+    try dropLeftoversAtTop(allocator, stage);
+    try verifySection(allocator, stage, working_lock.entries.items, triple.os, .{ .top_level = .refuse }, {});
     if (!options.lock_only and !options.report_skipped_builds) _ = printNotBuilt("qpk", working_lock.entries.items, &stage_receipt);
 
     // Remove any stale `.quickpack/THIRD_PARTY_NOTICES.md` carried over from an older store
@@ -10518,7 +10592,7 @@ pub fn installTransactional(
         return count;
     }
 
-    try activation.writeFileDurable(a, io, try childPath(a, stage, ".qpk-lock"), lock);
+    try activation.writeFileDurable(a, io, try childPath(a, stage, store.LOCK_NAME), lock);
     // Recovery puts these bytes back if the new generation turns out to be broken.
     var prior_lock_path: ?[]const u8 = null;
     if (old) |bytes| {

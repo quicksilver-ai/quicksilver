@@ -222,7 +222,7 @@ fn cmdInit(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     for ([_][]const u8{
         manifest.STORE_DIR ++ "/backends",
         manifest.STORE_DIR ++ "/plugins",
-        manifest.STORE_DIR ++ "/bin",
+        manifest.STORE_DIR ++ "/" ++ store.BIN_DIR,
     }) |sub| {
         var d = try fsopen.makeDirBeneath(allocator, fsopen.CWD, sub, .{
             .source = .project,
@@ -1896,25 +1896,7 @@ fn cmdVerify(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
         try parseOptionalManifest(allocator, &gen);
     defer if (m_opt) |*m| m.deinit();
 
-    // A symlinked store always fails PathEscape. A missing store is fine only
-    // when the lock has no packages (checked before the loop); with entries it
-    // fails as NotInstalled.
-    var opened_st = try store.Store.openOptional(allocator, ".", .live);
-    defer opened_st.deinit(allocator);
-    const st_opt: ?*const store.Store = switch (opened_st) {
-        .ok => |*s| s,
-        .missing => null,
-        .wrong_type => |issue| {
-            std.debug.print("qpk verify: FAIL {s}: store path {s} ({s})\n", .{ manifest.STORE_DIR, issue.reason, issue.path });
-            return error.PathEscape;
-        },
-        .unreadable => |issue| {
-            std.debug.print("qpk verify: FAIL {s}: store path {s} ({s})\n", .{ manifest.STORE_DIR, issue.reason, issue.path });
-            return error.IoFailed;
-        },
-    };
-
-    var tc = try target_context.resolveTargetContext(
+    var tc =try target_context.resolveTargetContext(
         allocator,
         io,
         ctx.cli_env.targetEnv(),
@@ -1961,78 +1943,42 @@ fn cmdVerify(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
         }
     }
 
-    var rec_opt: ?receipt_mod.Receipt = if (st_opt) |s|
-        receipt_mod.Receipt.readOptionalFromStoreFd(allocator, s.fd) catch |err| {
-            std.debug.print("qpk verify: FAIL invalid .quickpack/{s}: {s}\n", .{ receipt_mod.RECEIPT_FILE, @errorName(err) });
-            return err;
-        }
-    else
-        null;
-    defer if (rec_opt) |*r| r.deinit();
+    var own: VerifyCommand = .{
+        .ctx = ctx,
+        .section = active_sec,
+        .project = if (m_opt) |*m| m else null,
+        .triple = triple,
+    };
+    try fetcher.verifySection(allocator, manifest.STORE_DIR, active_sec.entries.items, active_sec.os, .{
+        .cmd = "qpk verify",
+        .section = active_sec.key,
+        .libraries = true,
+        .top_level = .refuse,
+    }, &own);
+    std.debug.print("qpk verify: all {d} package(s) verified bit-for-bit.\n", .{own.ok});
+}
 
-    var ok: usize = 0;
-    for (active_sec.entries.items) |*e| {
+/// What `qpk verify` checks beside `fetcher.verifySection`: the build and the locked patches.
+const VerifyCommand = struct {
+    ctx: *Ctx,
+    section: *const manifest.LockSection,
+    project: ?*const manifest.Manifest,
+    triple: manifest.TargetTriple,
+    ok: usize = 0,
+
+    pub fn package(self: *VerifyCommand, found: fetcher.VerifiedPackage) !void {
+        const resolution = @import("resolution.zig");
+        const allocator = self.ctx.gpa;
+        const e = found.entry;
         const expected_hex = try manifest.validateLockedPin(e);
-        const s = st_opt orelse {
-            std.debug.print("qpk verify: FAIL {s}: package folder is not installed\n", .{e.name});
-            return error.NotInstalled;
-        };
-        var opened_pkg = try s.openPackage(e.kind, e.name);
-        defer opened_pkg.deinit(allocator);
-        const pkg = switch (opened_pkg) {
-            .ok => |*d| d,
-            .missing => {
-                std.debug.print("qpk verify: FAIL {s}: package folder is not installed\n", .{e.name});
-                return error.NotInstalled;
-            },
-            .wrong_type => |issue| {
-                std.debug.print("qpk verify: FAIL {s}: package folder {s} ({s})\n", .{ e.name, issue.reason, issue.path });
-                return error.PathEscape;
-            },
-            .unreadable => |issue| {
-                std.debug.print("qpk verify: FAIL {s}: package folder {s} ({s})\n", .{ e.name, issue.reason, issue.path });
-                return error.IoFailed;
-            },
-        };
-        fetcher.assertNoGitMetadataFd(allocator, pkg.fd) catch |err| {
-            if (err == fetcher.FetchError.GitMetadataPath) {
-                std.debug.print("qpk verify: FAIL {s} ({s}): git metadata entry found inside installed package; reinstall with `qpk lock && qpk install`\n", .{ e.name, pkg.path });
-            }
-            return err;
-        };
-        const inputs = try resolution.checkEntryBuiltMatches(
-            allocator,
-            io,
-            s,
-            active_sec,
-            if (m_opt) |*m| m else null,
-            e,
-            pkg,
-            triple,
-        );
-        var digest_out = try fetcher.verifyLockedDigest(allocator, pkg, e, active_sec.key, if (rec_opt) |*r| r else null);
-        defer digest_out.deinit(allocator);
-        switch (digest_out) {
-            .match => if (!resolution.isBuiltFrom(if (rec_opt) |*r| r else null, e, inputs)) {
-                std.debug.print("qpk verify: FAIL {s} was built with another build command; run `qpk install`\n", .{e.name});
-                return error.NotBuilt;
-            },
-            .not_built => {
-                std.debug.print("qpk verify: FAIL {s} is not built; run `qpk install`\n", .{e.name});
-                return error.NotBuilt;
-            },
-            .mismatch => |mm| {
-                std.debug.print("qpk verify: FAIL {s} ({s}): expected {s}, got {s}\n", .{ e.name, pkg.path, mm.expected, mm.actual });
-                return error.HashMismatch;
-            },
-            .wrong_type => |issue| {
-                std.debug.print("qpk verify: FAIL {s}: {s} {s}\n", .{ e.name, issue.path, issue.reason });
-                return error.PathEscape;
-            },
-            .unreadable => |issue| {
-                std.debug.print("qpk verify: FAIL {s}: {s} {s}\n", .{ e.name, issue.path, issue.reason });
-                return error.IoFailed;
-            },
+        const inputs = try resolution.checkEntryBuiltMatches(allocator, self.ctx.io, found.st, self.section, self.project, e, found.dir, self.triple);
+        if (found.not_built) {
+            std.debug.print("qpk verify: FAIL {s} is not built; run `qpk install`\n", .{e.name});
+            return error.NotBuilt;
+        }
+        if (!resolution.isBuiltFrom(found.receipt, e, inputs)) {
+            std.debug.print("qpk verify: FAIL {s} was built with another build command; run `qpk install`\n", .{e.name});
+            return error.NotBuilt;
         }
         // Verify every locked patch file bit-for-bit through the single patchsrc owner.
         // Missing, unreadable, symlinked, oversize, and tampered patches all produce one
@@ -2061,11 +2007,9 @@ fn cmdVerify(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
         });
         if (e.patches.items.len > 0) std.debug.print(", patches={d}", .{e.patches.items.len});
         std.debug.print(")\n", .{});
-        ok += 1;
+        self.ok += 1;
     }
-    try fetcher.runtimeLibrariesForSectionCmd(allocator, manifest.STORE_DIR, active_sec, "qpk verify");
-    std.debug.print("qpk verify: all {d} package(s) verified bit-for-bit.\n", .{ok});
-}
+};
 
 const SelectedLockSection = struct {
     entries: []const manifest.LockEntry,
@@ -3979,7 +3923,7 @@ fn verifyStoreTrusted(
     trusted_files: *std.StringHashMapUnmanaged(void),
 ) !void {
     const wired_kinds = [_]manifest.DepKind{ .backend, .kernel };
-    try fetcher.verifyGenerationEntries(gpa, manifest.STORE_DIR, entries, target_os, &wired_kinds);
+    try fetcher.verifySection(gpa, manifest.STORE_DIR, entries, target_os, .{ .kinds = &wired_kinds }, {});
     try fetcher.runtimeLibrariesEntries(gpa, store_root_path, entries, target_os, null, trusted_files);
     if (section) |sec| try fetcher.trustAcceptedNativeFiles(gpa, io, store_root_path, sec, project, trusted_files);
 }

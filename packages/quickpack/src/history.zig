@@ -17,8 +17,8 @@ const store_mod = @import("store.zig");
 const Allocator = std.mem.Allocator;
 const root = fetcher.HISTORY_DIR;
 const live = manifest.STORE_DIR;
-const pointer_name = ".qpk-previous";
-const lock_name = ".qpk-lock";
+const pointer_name = store_mod.PREVIOUS_NAME;
+const lock_name = store_mod.LOCK_NAME;
 const hf_partial_dir_name = fetcher.HF_PARTIAL_DIR_NAME;
 
 pub const Report = struct {
