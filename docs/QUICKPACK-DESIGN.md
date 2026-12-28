@@ -92,7 +92,7 @@ A build runs in an isolated disposable scratch directory as the calling user, in
 - `--local` opts out of the shared store for an install. On `add` and `install` it also turns off the user install described in [User installs and commands](#user-installs-and-commands).
 - `--rebuild` forces a fresh build and updates the project receipt. When the store is in use and no other install holds its lock, it also refreshes the shared store entry.
 - `-g`/`--global` operates on the user-global project under `$QUICKPACK_HOME/global/`.
-- `qpk store gc [--dry-run] [--all]` removes unused store entries, and `qpk store path` prints the store path.
+- `qpk store gc [--dry-run] [--all]` keeps only the store entries that the project in the current folder and the user packages use. It removes all other entries, also those that only other projects use. `--all` removes every entry. `qpk store path` prints the store path.
 
 An install builds the new [generation](#terms) in a new [stage](#terms) and writes `.quickpack/.qpk-receipt` when at least one package was built. It then swaps the stage with the [live store](#terms) and leaves the earlier store in a [slot](#terms). The install writes no `THIRD_PARTY_NOTICES.md`, and it removes an old copy from the stage (`installTransactional` in [fetcher.zig](../packages/quickpack/src/fetcher.zig)). Earlier generations stay in slots under `.qpk-history/` for rollback until `qpk gc` removes them. An interrupted Hugging Face download stays in `.qpk-history/.partial/`, outside the slots. Downloads follow these rules ([fetcher.zig](../packages/quickpack/src/fetcher.zig)):
 
