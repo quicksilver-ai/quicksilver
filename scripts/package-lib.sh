@@ -89,7 +89,8 @@ qs_pkg_verify_macho_minos() {
   local minos="" platform=""
   minos="$(awk '/cmd LC_BUILD_VERSION/,/ntools/ { if ($1 == "minos") { print $2; exit } }' <<< "$otool_out")"
   platform="$(awk '/cmd LC_BUILD_VERSION/,/ntools/ { if ($1 == "platform") { print $2; exit } }' <<< "$otool_out")"
-  if [[ "$platform" != "1" ]]; then
+  # `otool -l` prints the number, `otool -lv` the name.
+  if [[ "$platform" != "1" && "$platform" != "MACOS" ]]; then
     echo "${caller}: ${label} is built for platform '${platform:-missing}', expected 1 (macOS)" >&2
     return 1
   fi

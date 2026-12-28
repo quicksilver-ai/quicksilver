@@ -274,16 +274,19 @@ SH
   fi
 
   # P8b: passing case — minos 15.0 with distinct sdk 27.2 passes the minos gate for both binaries.
-  rm -rf "$SANDBOX/zig-out"
-  out_ok="$(PATH="$OTOOL_BIN:$NO_FILE_BIN" MOCK_MINOS="15.0" MOCK_SDK="27.2" ZIG="$FAKE_ZIG" FAKE_ZIG_BIN="$FIXTURES/macho-arm64" \
-    "$NO_FILE_BIN/bash" "$SANDBOX/scripts/package-qpk.sh" darwin-arm64 2>&1)" || true
-  if grep -Fq "qpk: minos 15.0" <<< "$out_ok" \
-     && grep -Fq "quickdevice: minos 15.0" <<< "$out_ok" \
-     && ! grep -Fq "minos is" <<< "$out_ok"; then
-    pass "P8b package-qpk.sh darwin-arm64 accepts minos 15.0 with distinct sdk 27.2 for both binaries"
-  else
-    fail "P8b package-qpk.sh darwin-arm64 must accept minos 15.0" "out=$out_ok"
-  fi
+  # The platform is accepted as a number and as a name.
+  for platform in 1 MACOS; do
+    rm -rf "$SANDBOX/zig-out"
+    out_ok="$(PATH="$OTOOL_BIN:$NO_FILE_BIN" MOCK_PLATFORM="$platform" MOCK_MINOS="15.0" MOCK_SDK="27.2" ZIG="$FAKE_ZIG" FAKE_ZIG_BIN="$FIXTURES/macho-arm64" \
+      "$NO_FILE_BIN/bash" "$SANDBOX/scripts/package-qpk.sh" darwin-arm64 2>&1)" || true
+    if grep -Fq "qpk: minos 15.0" <<< "$out_ok" \
+       && grep -Fq "quickdevice: minos 15.0" <<< "$out_ok" \
+       && ! grep -Fq "minos is" <<< "$out_ok"; then
+      pass "P8b package-qpk.sh darwin-arm64 accepts platform ${platform} and minos 15.0 with distinct sdk 27.2 for both binaries"
+    else
+      fail "P8b package-qpk.sh darwin-arm64 must accept platform ${platform} and minos 15.0" "out=$out_ok"
+    fi
+  done
 
   # P8c: the right minos for another platform (iOS, 2) is refused before writing the archive.
   rm -rf "$SANDBOX/zig-out"
