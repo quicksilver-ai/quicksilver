@@ -111,13 +111,21 @@ fn mapSubdirErr(err: fsopen.Error, name: []const u8) Error {
     return mapFsErr(err);
 }
 
+/// What to do about a folder of the store that is not there.
+const MissingSubdir = enum { make, leave };
+
+/// Null: the folder is not there, and it stays so (`.leave`, or a read-only disk in `.shared` mode).
 fn openSubdirForLockMode(
     a: Allocator,
     store_dir_fd: fsopen.Fd,
     name: []const u8,
     lock_mode: fsopen.LockMode,
+    missing: MissingSubdir,
     read_only: *bool,
 ) Error!?fsopen.Dir {
+    if (missing == .leave) {
+        return fsopen.openDirOptional(a, store_dir_fd, name, .{ .source = .walk, .max_bytes = 0 }) catch |err| return mapSubdirErr(err, name);
+    }
     if (lock_mode == .shared) {
         const res = fsopen.classifyStorageResult(
             fsopen.Dir,
@@ -352,60 +360,40 @@ pub const GlobalStore = struct {
     /// Opens `$QUICKPACK_HOME/store/` returning `.blocked` on `EROFS` / `ENOSPC` instead of
     /// failing (never swallows `AccessDenied`, `PathEscape`, `OutOfMemory`, or `IoFailed`; #1628).
     pub fn openOptionalOnStorageBlock(a: Allocator, home_env: home_env_mod.HomeEnv, lock_mode: fsopen.LockMode) Error!OpenOutcome {
-        const home_res = try openHomeDir(a, home_env);
-        var anchor = switch (home_res) {
-            .ok => |anc| anc,
-            .blocked => |sb| return .{ .blocked = sb },
+        const gs = openEvery(a, home_env, lock_mode, .make) catch |err| {
+            return .{ .blocked = storageBlockOf(err) orelse return err };
         };
+        return .{ .opened = gs };
+    }
+
+    /// All steps of opening the store. It returns each error as it is: the callers decide in one
+    /// place what a read-only or a full disk means.
+    fn openEvery(a: Allocator, home_env: home_env_mod.HomeEnv, lock_mode: fsopen.LockMode, missing: MissingSubdir) Error!GlobalStore {
+        var anchor = try openHomeDirStrict(a, home_env);
         defer anchor.deinit(a);
 
-        const store_res = fsopen.classifyStorageResult(
-            fsopen.Dir,
-            fsopen.createAndOpenDirAt(a, anchor.dir.fd, "store", 0o700),
-        ) catch |err| {
+        var store_dir = fsopen.createAndOpenDirAt(a, anchor.dir.fd, "store", 0o700) catch |err| {
             if (err == fsopen.Error.IsSymlink) {
                 std.debug.print("qpk: cannot use '{s}/store': the store must not be a link\n", .{anchor.home_path});
             }
             return mapFsErr(err);
         };
-        var store_dir = switch (store_res) {
-            .ok => |d| d,
-            .blocked => |sb| return .{ .blocked = sb },
-        };
         errdefer store_dir.close();
         fsopen.tryChmodFd(store_dir.fd, 0o700);
 
-        var read_only = false;
-        const lock_res = fsopen.classifyStorageResult(
-            ?fsopen.FileLock,
-            fsopen.openAndLockAt(a, store_dir.fd, ".lock", lock_mode),
-        ) catch |err| return mapFsErr(err);
-        var lock: ?fsopen.FileLock = switch (lock_res) {
-            .ok => |lk_opt| lk_opt,
-            .blocked => |sb| {
-                store_dir.close();
-                return .{ .blocked = sb };
-            },
-        };
-        if (lock == null) {
-            if (lock_mode == .shared) {
-                // `openAndLockAt(..., .shared)` returns `null` ONLY on `EROFS` when `.lock` is absent.
-                read_only = true;
-            } else {
-                store_dir.close();
-                return error.IoFailed;
-            }
-        }
+        var lock = fsopen.openAndLockAt(a, store_dir.fd, ".lock", lock_mode) catch |err| return mapFsErr(err);
         errdefer if (lock) |*l| l.release();
+        // `openAndLockAt(..., .shared)` returns `null` ONLY on `EROFS` when `.lock` is absent.
+        if (lock == null and lock_mode != .shared) return error.IoFailed;
+        var read_only = lock == null;
 
-        var src_dir = try openSubdirForLockMode(a, store_dir.fd, "src", lock_mode, &read_only);
+        var src_dir = try openSubdirForLockMode(a, store_dir.fd, "src", lock_mode, missing, &read_only);
         errdefer if (src_dir) |*d| d.close();
-        var built_dir = try openSubdirForLockMode(a, store_dir.fd, "built", lock_mode, &read_only);
+        var built_dir = try openSubdirForLockMode(a, store_dir.fd, "built", lock_mode, missing, &read_only);
         errdefer if (built_dir) |*d| d.close();
-        var staging_dir = try openSubdirForLockMode(a, store_dir.fd, ".staging", lock_mode, &read_only);
-        errdefer if (staging_dir) |*d| d.close();
+        const staging_dir = try openSubdirForLockMode(a, store_dir.fd, ".staging", lock_mode, missing, &read_only);
 
-        return .{ .opened = .{
+        return .{
             .allocator = a,
             .store_dir = store_dir,
             .src_dir = src_dir,
@@ -413,7 +401,7 @@ pub const GlobalStore = struct {
             .staging_dir = staging_dir,
             .lock = lock,
             .read_only = read_only,
-        } };
+        };
     }
 
     /// Opens `$QUICKPACK_HOME/store/` anchored via `fsopen` (`0700` owner-only) and acquires
@@ -1036,12 +1024,12 @@ pub fn gcStore(
     remove_all: bool,
 ) Error!GcReport {
     // Keep `.exclusive` when the store is writable so dry-run counts are snapshot-consistent;
-    // fall back to `.shared` ONLY when `dry_run` hits a read-only mount (`EROFS`, where no
-    // writer can mutate the store anyway; #1628).
+    // fall back to `.shared` ONLY when `dry_run` hits a read-only or a full disk (#1628). A dry
+    // run needs no folder that is not there, so it makes none.
     var gs = switch (try GlobalStore.openOptionalOnStorageBlock(a, home_env, .exclusive)) {
         .opened => |s| s,
-        .blocked => |sb| if (dry_run and sb == .read_only)
-            try GlobalStore.open(a, home_env, .shared)
+        .blocked => |sb| if (dry_run)
+            try GlobalStore.openEvery(a, home_env, .shared, .leave)
         else
             return storageBlockToErr(sb),
     };
@@ -1878,7 +1866,7 @@ test "error-path: openSubdirForLockMode" {
     const runs = try qsgate.run(struct {
         fn body(alloc: Allocator, sfd: fsopen.Fd) !void {
             var ro = false;
-            if (try openSubdirForLockMode(alloc, sfd, "src", .shared, &ro)) |*d| {
+            if (try openSubdirForLockMode(alloc, sfd, "src", .shared, .make, &ro)) |*d| {
                 var md = d.*;
                 md.close();
             }

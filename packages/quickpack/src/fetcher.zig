@@ -1158,6 +1158,10 @@ pub const InstallOptions = struct {
     /// Persistent root directory for resumable Hugging Face partial downloads outside transaction slots.
     /// Set to `HF_PARTIAL_ROOT` by `installTransactional`; standalone callers default to `<store_root>/.partial`.
     hf_partial_dir: ?[]const u8 = null,
+    /// Where builds run. A child of a build can live on and make its `$HOME` again at any time, so no
+    /// path that a build gets may lie in a store that goes live. Set by `installTransactional`;
+    /// standalone callers default to `<store_root>/.staging`.
+    build_dir: ?[]const u8 = null,
     /// Optional held project lock fd inherited by `.hf_download` (`curl`) children (#1522).
     lock_fd: ?fsopen.Fd = null,
     /// Override `.quickpack` store root directory (defaults to `manifest.STORE_DIR`).
@@ -5595,7 +5599,9 @@ pub fn installDepWithOptions(
                 // into a fresh `build_clean` directory that the build process (and any detached
                 // background child) never saw, delete `build_work`, and then scan, hash, and
                 // publish only `build_clean`.
-                const build_work = try makeUniqueStagingDirIn(allocator, io, staging_parent, "bwork", dep.name);
+                const build_parent = options.build_dir orelse staging_parent;
+                defer pruneEmptyDir(allocator, build_parent);
+                const build_work = try makeUniqueStagingDirIn(allocator, io, build_parent, "bwork", dep.name);
                 defer allocator.free(build_work);
                 defer fsopen.deleteRelTreeBestEffort(allocator, build_work);
                 {
@@ -5606,7 +5612,7 @@ pub fn installDepWithOptions(
                     _ = fsopen.cloneOrCopyTreeAt(allocator, prep_dir_h.fd, work_dir_h.fd, .{ .preserve_relative_symlinks = true }) catch |err| return hashMapFsErr(err);
                 }
 
-                const scratch = try makeUniqueStagingDirIn(allocator, io, staging_parent, "build", dep.name);
+                const scratch = try makeUniqueStagingDirIn(allocator, io, build_parent, "build", dep.name);
                 defer allocator.free(scratch);
                 defer fsopen.deleteRelTreeBestEffort(allocator, scratch);
                 const home = try realpathAlloc(allocator, scratch);
@@ -7059,6 +7065,7 @@ const GraphResolver = struct {
                     .expected_fingerprint = self.options.expected_fingerprint,
                     .hf_api_base = self.options.hf_api_base,
                     .hf_partial_dir = self.options.hf_partial_dir,
+                    .build_dir = self.options.build_dir,
                     .lock_fd = self.options.lock_fd,
                     .store_root = cache_root,
                     .run_builds = false,
@@ -7166,6 +7173,7 @@ const GraphResolver = struct {
                     .expected_fingerprint = self.options.expected_fingerprint,
                     .hf_api_base = self.options.hf_api_base,
                     .hf_partial_dir = self.options.hf_partial_dir,
+                    .build_dir = self.options.build_dir,
                     .lock_fd = self.options.lock_fd,
                     .store_root = self.options.store_root,
                     .run_builds = self.options.run_builds,
@@ -10259,6 +10267,8 @@ pub fn installTransactional(
     var opts = options;
     opts.store_root = stage;
     opts.hf_partial_dir = HF_PARTIAL_ROOT;
+    // The name makes a later run remove what a child of a build leaves here (`sweepTrash`).
+    opts.build_dir = try std.fmt.allocPrint(a, "{s}/.trash-build-{s}", .{ HISTORY_DIR, std.fs.path.basename(slot) });
     opts.lock_fd = gen.lockFd();
     opts.enforce_approval = true;
     opts.target_triple = triple;

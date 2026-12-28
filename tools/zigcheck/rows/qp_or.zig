@@ -1153,6 +1153,13 @@ pub const rows = [_]Row{
                 .remover = "none: single owner of damaged store entries",
             },
             .{
+                .site = .{ .path = "packages/quickpack/src/global_store.zig", .decl = "GlobalStore.openOptionalOnStorageBlock" },
+                .name = "catch",
+                .count = 1,
+                .reason = "#1628: storageBlockOf names a read-only or full disk as .blocked; every other error propagates",
+                .remover = "none: edge of the optional store",
+            },
+            .{
                 .site = .{ .path = "packages/quickpack/src/global_store.zig", .decl = "GlobalStore.tryPublishSrc" },
                 .name = "catch",
                 .count = 1,

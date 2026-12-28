@@ -222,6 +222,54 @@ if [[ -n "$(ls -A "$small_qpk_home/store/.staging" 2>/dev/null || true)" ]]; the
 fi
 echo "PASS 4: full-store-halfway-write (warned on ENOSPC mid-write, zero partial store entries, project verified)"
 
+# A store without one of its folders, on a volume so full that `mkdir` fails.
+for missing in .staging src; do
+  rm -rf "${small_qpk_home:?}/store/$missing"
+  qs_run_python_block python3 - "$small_store_mnt" <<'PY'
+import errno, os, sys
+mnt = sys.argv[1]
+def full(step):
+    try:
+        step()
+    except OSError as e:
+        if e.errno != errno.ENOSPC:
+            raise
+        return True
+    return False
+def grow(size):
+    with open(os.path.join(mnt, "last.bin"), "ab", buffering=0) as f:
+        f.write(b"\0" * size)
+for size in (65536, 4096, 512):
+    while not full(lambda: grow(size)):
+        pass
+# Empty files fill the index of the volume, which has room of its own.
+start = len(os.listdir(mnt))
+for i in range(start, start + 100000):
+    if full(lambda: open(os.path.join(mnt, f"{i:06d}" + "x" * 200), "x").close()):
+        break
+if not full(lambda: os.mkdir(os.path.join(mnt, "probe"))):
+    sys.exit("the volume still has room for a folder")
+PY
+  proj_gap="$work/proj-gap-$missing"
+  mkdir -p "$proj_gap"
+  cp "$proj_seed/quickpack.yaml" "$proj_gap/"
+  gap_rc=0
+  gap_out=$(HOME="$work/seed-user-home" QUICKPACK_HOME="$small_qpk_home" \
+    env -C "$proj_gap" "$qpk" install --endpoint cpu --no-build 2>&1) || gap_rc=$?
+  if [[ "$gap_rc" -ne 0 ]] || ! grep -Fq "shared store unavailable (no space left on device)" <<<"$gap_out"; then
+    printf 'FAIL 4d: install without store/%s on a full volume (exit %s):\n%s\n' "$missing" "$gap_rc" "$gap_out" >&2
+    exit 1
+  fi
+  HOME="$work/seed-user-home" QUICKPACK_HOME="$small_qpk_home" \
+    env -C "$proj_gap" "$qpk" verify --endpoint cpu >/dev/null
+  gap_out=$(HOME="$work/seed-user-home" QUICKPACK_HOME="$small_qpk_home" \
+    env -C "$proj_gap" "$qpk" store gc --dry-run 2>&1) || {
+    printf 'FAIL 4e: store gc --dry-run without store/%s on a full volume:\n%s\n' "$missing" "$gap_out" >&2
+    exit 1
+  }
+done
+echo "PASS 4d: full-store-missing-folder (install goes on without the shared store, gc --dry-run works)"
+
 # ── Test 5: rofs-and-full-home-global-install ──
 ro_home_src="$work/ro-home-src"
 mkdir -p "$ro_home_src"
