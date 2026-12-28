@@ -3258,7 +3258,7 @@ fn concatAxisDims(
         const inf = inp.facts();
         if (inf.dtype != of.dtype) return error.InvalidDType;
         if (inf.ndim != of.ndim) return error.InvalidShape;
-        if ((inf.byte_offset & (inf.dtype.byteSize() - 1)) != 0) return error.InvalidShape;
+        try op_contract.checkElementAligned(inf);
         if ((try op_contract.layoutOf(inf)) != .row_contiguous) return error.InvalidShape;
         _ = try op_contract.computeSpan(inf);
         if (try op_contract.overlaps(inf, of)) return error.InvalidShape;

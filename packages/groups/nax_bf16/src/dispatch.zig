@@ -1240,56 +1240,9 @@ test "nax_bf16 dispatch: op_contract validates dense and narrow contracts headle
         .epilogue = .residual_add,
     }));
 
-    // Every multi-byte argument on every GraphId contract rejects odd byte_offset (1) before dims.
-    comptime @setEvalBranchQuota(2_000_000);
+    // Every GraphId contract rejects unaligned byte_offset before dims.
     inline for (std.enums.values(GraphId)) |gid| {
         const gc = comptime graphContract(gid);
-        const ProbeC = op_contract.OpContract(NaxBf16Arg, NaxBf16Route, *bool, void);
-        const probeDims = struct {
-            fn call(f: *const op_contract.Facts(NaxBf16Arg), called: *bool) op_contract.Error!op_contract.Need(NaxBf16Arg, void) {
-                called.* = true;
-                var elems: std.enums.EnumArray(NaxBf16Arg, u64) = undefined;
-                inline for (std.enums.values(NaxBf16Arg)) |a| {
-                    elems.set(a, if (f.get(a)) |af| try op_contract.checkedElemCount(af) else 0);
-                }
-                return .{ .dims = {}, .elems = elems };
-            }
-        }.call;
-        const pc: ProbeC = comptime .{
-            .args = gc.args,
-            .index = gc.index,
-            .kernels = gc.kernels,
-            .dims = probeDims,
-        };
-        var base: op_contract.Facts(NaxBf16Arg) = undefined;
-        const ones: [op_contract.MAX_DIMS]i32 = @splat(1);
-        inline for (std.enums.values(NaxBf16Arg), 0..) |a, idx| {
-            const sp = comptime gc.args.get(a);
-            const dt = comptime blk: {
-                var best: ?qs.DType = null;
-                for (std.enums.values(qs.DType)) |d| {
-                    if (sp.dtypes.contains(d) and (best == null or d.byteSize() > best.?.byteSize())) best = d;
-                }
-                break :blk best.?;
-            };
-            const t = try qs.Tensor.initContiguous(@ptrFromInt(0x400000 + (idx + 1) * 0x10000), 0, null, ones[0..sp.rank.min], dt);
-            base.set(a, t.facts());
-        }
-        var called = false;
-        _ = try op_contract.validate(&pc, .metal, &base, &called);
-        try std.testing.expect(called);
-        inline for (std.enums.values(NaxBf16Arg), 0..) |a, idx| {
-            const sp = comptime gc.args.get(a);
-            const f = base.get(a).?;
-            const req = op_contract.requiredAlignBytes(sp.dtypes, sp.align_bytes, f.dtype);
-            if (req > 1) {
-                var bad = base;
-                const bt = try qs.Tensor.initContiguous(@ptrFromInt(0x400000 + (idx + 1) * 0x10000), 1, null, ones[0..sp.rank.min], f.dtype);
-                bad.set(a, bt.facts());
-                called = false;
-                try std.testing.expectError(error.InvalidShape, op_contract.validate(&pc, .metal, &bad, &called));
-                try std.testing.expect(!called);
-            }
-        }
+        try op_contract.probeContractAlignment(&gc);
     }
 }

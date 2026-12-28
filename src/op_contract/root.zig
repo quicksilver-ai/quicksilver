@@ -461,6 +461,7 @@ pub inline fn requiredAlignBytes(
     actual_dtype: DType,
 ) usize {
     const static_align: ?usize = comptime blk: {
+        @setEvalBranchQuota(10_000);
         const req: usize = align_bytes;
         if (req >= dtypes.maxByteSize()) break :blk req;
         if (dtypes.uniformByteSize()) |sz| break :blk @max(sz, req);
@@ -854,6 +855,19 @@ pub fn sdpaDimsAsym(qf: ArgFacts, kf: ArgFacts, vf: ArgFacts, of: ArgFacts) Erro
     };
 }
 
+/// Refuses a bound tensor whose `byte_offset` is not a multiple of `req_align` (a power of two).
+pub inline fn checkByteOffsetAligned(f: ArgFacts, req_align: usize) Error!void {
+    if (req_align > 1 and (f.byte_offset & (req_align - 1)) != 0) {
+        return Error.InvalidShape;
+    }
+}
+
+/// Refuses a bound tensor whose `byte_offset` is not a multiple of its element size.
+/// Used by variadic `dims` callbacks (`concat`, `custom_kernel`) for slices outside fixed `Arg` slots.
+pub inline fn checkElementAligned(f: ArgFacts) Error!void {
+    return checkByteOffsetAligned(f, f.dtype.byteSize());
+}
+
 /// True iff `f.byte_offset` is a multiple of `alignment` (`alignment > 0`).
 pub fn isByteOffsetAligned(f: ArgFacts, alignment: usize) bool {
     if (alignment == 0) return false;
@@ -1145,9 +1159,7 @@ pub fn validate(
         const spec = comptime contract.args.get(arg);
         if (facts.get(arg)) |f| {
             const req_align = requiredAlignBytes(spec.dtypes, spec.align_bytes, f.dtype);
-            if (req_align > 1 and (f.byte_offset & (req_align - 1)) != 0) {
-                return Error.InvalidShape;
-            }
+            try checkByteOffsetAligned(f, req_align);
             if (!spec.rank.contains(f.ndim)) return Error.InvalidShape;
             const actual = try layoutOf(f);
             const cap = spec.layout.get(route);
@@ -1216,6 +1228,174 @@ pub fn validate(
             ._origin = sealValidatedTag(rk),
         },
     };
+}
+
+// ── Contract-Table Alignment Probe (Test Support) ────────────────────────────
+
+/// True iff `T` is an `OpContract(...)` instantiation.
+pub fn isOpContractType(comptime T: type) bool {
+    return switch (@typeInfo(T)) {
+        .@"struct" => @hasDecl(T, "ArgType") and
+            @hasDecl(T, "RouteType") and
+            @hasDecl(T, "ScalarsType") and
+            @hasDecl(T, "DimsType") and
+            @hasField(T, "args") and
+            @hasField(T, "kernels") and
+            @hasField(T, "dims"),
+        else => false,
+    };
+}
+
+fn makeProbeFacts(buf_id: usize, byte_offset: usize, ndim: usize, dt: DType) ArgFacts {
+    var shape: [MAX_DIMS]i32 = @splat(0);
+    var strides: [MAX_DIMS]i64 = @splat(0);
+    for (0..ndim) |d| {
+        shape[d] = 1;
+        strides[d] = 1;
+    }
+    return .{
+        .dtype = dt,
+        .ndim = @intCast(ndim),
+        .shape = shape,
+        .strides = strides,
+        .buffer_id = buf_id,
+        .byte_offset = byte_offset,
+    };
+}
+
+/// Automatically derives negative and positive byte-offset alignment tests from a contract's
+/// `ArgContract` table so any newly added argument is covered without a hand-written list.
+pub fn probeContractAlignment(comptime contract_ptr: anytype) !void {
+    comptime @setEvalBranchQuota(2_000_000);
+    const Contract = @typeInfo(@TypeOf(contract_ptr)).pointer.child;
+    const Arg = Contract.ArgType;
+    const Route = Contract.RouteType;
+    const arg_vals = std.enums.values(Arg);
+    const contract = contract_ptr.*;
+
+    const ProbeContract = OpContract(Arg, Route, *bool, void);
+    const probe_dims = struct {
+        fn call(f: *const Facts(Arg), called: *bool) Error!Need(Arg, void) {
+            called.* = true;
+            var elems: std.enums.EnumArray(Arg, u64) = undefined;
+            inline for (arg_vals) |a| {
+                elems.set(a, if (f.get(a)) |af| try checkedElemCount(af) else 0);
+            }
+            return .{ .dims = {}, .elems = elems };
+        }
+    }.call;
+
+    const probe_contract: ProbeContract = comptime .{
+        .args = contract.args,
+        .index = contract.index,
+        .kernels = contract.kernels,
+        .dims = probe_dims,
+    };
+
+    const DTypeMode = enum { widest, narrowest_gt1, narrowest_any };
+    const chooseDTypes = comptime struct {
+        fn rootIdx(idx: u8) u8 {
+            var cur = idx;
+            var steps: usize = 0;
+            while (steps < arg_vals.len) : (steps += 1) {
+                const a: Arg = @fromBackingInt(@intCast(cur));
+                const next = contract.args.get(a).dtype_as orelse return cur;
+                cur = next;
+            }
+            @compileError("OpContract dtype_as cycle detected");
+        }
+
+        fn pickForMode(mode: DTypeMode) [arg_vals.len]DType {
+            @setEvalBranchQuota(2_000_000);
+            var masks: [arg_vals.len]DTypeSet = @splat(DTypeSet.any);
+            for (arg_vals) |a| {
+                const r = rootIdx(@backingInt(a));
+                masks[r] = masks[r].intersect(contract.args.get(a).dtypes);
+            }
+            var chosen: [arg_vals.len]DType = undefined;
+            for (arg_vals, 0..) |a, i| {
+                const r = rootIdx(@backingInt(a));
+                const set = masks[r];
+                var best: ?DType = null;
+                for (std.enums.values(DType)) |dt| {
+                    if (!set.contains(dt)) continue;
+                    switch (mode) {
+                        .widest => {
+                            if (best == null or dt.byteSize() > best.?.byteSize()) best = dt;
+                        },
+                        .narrowest_gt1 => {
+                            if (dt.byteSize() > 1 and (best == null or dt.byteSize() < best.?.byteSize())) best = dt;
+                        },
+                        .narrowest_any => {
+                            if (best == null or dt.byteSize() < best.?.byteSize()) best = dt;
+                        },
+                    }
+                }
+                if (best == null) {
+                    for (std.enums.values(DType)) |dt| {
+                        if (set.contains(dt)) {
+                            best = dt;
+                            break;
+                        }
+                    }
+                }
+                chosen[i] = best orelse @compileError("OpContract empty dtype_as intersection");
+            }
+            return chosen;
+        }
+    };
+
+    inline for ([_]DTypeMode{ .widest, .narrowest_gt1, .narrowest_any }) |mode| {
+        const dtypes = comptime chooseDTypes.pickForMode(mode);
+        var base_facts: Facts(Arg) = undefined;
+        inline for (arg_vals, 0..) |arg, i| {
+            const spec = comptime contract.args.get(arg);
+            const buf_addr: usize = 0x100000 + (i + 1) * 0x10000;
+            base_facts.set(arg, makeProbeFacts(buf_addr, 0, spec.rank.min, dtypes[i]));
+        }
+
+        inline for (std.enums.values(Route)) |route| {
+            var called = false;
+            _ = try validate(&probe_contract, route, &base_facts, &called);
+            try std.testing.expect(called);
+
+            inline for (arg_vals, 0..) |arg, i| {
+                const spec = comptime contract.args.get(arg);
+                const dt = dtypes[i];
+                const req_align = requiredAlignBytes(spec.dtypes, spec.align_bytes, dt);
+                const buf_addr: usize = 0x100000 + (i + 1) * 0x10000;
+                if (req_align > 1) {
+                    var bad1 = base_facts;
+                    bad1.set(arg, makeProbeFacts(buf_addr, 1, spec.rank.min, dt));
+                    called = false;
+                    try std.testing.expectError(Error.InvalidShape, validate(&probe_contract, route, &bad1, &called));
+                    try std.testing.expect(!called);
+
+                    if (req_align > 2) {
+                        var bad_half = base_facts;
+                        bad_half.set(arg, makeProbeFacts(buf_addr, req_align / 2, spec.rank.min, dt));
+                        called = false;
+                        try std.testing.expectError(Error.InvalidShape, validate(&probe_contract, route, &bad_half, &called));
+                        try std.testing.expect(!called);
+                    }
+
+                    if (spec.align_bytes > dt.byteSize()) {
+                        var bad_elem = base_facts;
+                        bad_elem.set(arg, makeProbeFacts(buf_addr, dt.byteSize(), spec.rank.min, dt));
+                        called = false;
+                        try std.testing.expectError(Error.InvalidShape, validate(&probe_contract, route, &bad_elem, &called));
+                        try std.testing.expect(!called);
+                    }
+
+                    var ok_aligned = base_facts;
+                    ok_aligned.set(arg, makeProbeFacts(buf_addr, req_align, spec.rank.min, dt));
+                    called = false;
+                    _ = try validate(&probe_contract, route, &ok_aligned, &called);
+                    try std.testing.expect(called);
+                }
+            }
+        }
+    }
 }
 
 // ── Unit Tests ───────────────────────────────────────────────────────────────

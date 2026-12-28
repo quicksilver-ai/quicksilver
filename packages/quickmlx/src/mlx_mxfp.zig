@@ -181,7 +181,7 @@ fn layoutAll(comptime Route: type, comptime cap: op_contract.Layout) op_contract
 
 const DEQUANT_ARG = enum { w, scales, global_scale, out };
 const QuantDequantScalars = struct { rows: u32, K: u32, mode: Mode };
-const dequant_contract = op_contract.OpContract(DEQUANT_ARG, Mode, QuantDequantScalars, void){
+pub const dequant_contract = op_contract.OpContract(DEQUANT_ARG, Mode, QuantDequantScalars, void){
     .args = .init(.{
         .w = .{ .role = .buffer_ro, .required = true, .rank = .at_least_1, .dtypes = op_contract.DTypeSet.fromSlice(&.{ .uint32, .uint8 }), .dtype_as = null, .layout = layoutAll(Mode, .row_contiguous), .extent = .at_least, .in_place_with = null },
         .scales = .{ .role = .buffer_ro, .required = true, .rank = .at_least_1, .dtypes = op_contract.DTypeSet.only(.uint8), .dtype_as = null, .layout = layoutAll(Mode, .row_contiguous), .extent = .at_least, .in_place_with = null },
@@ -225,7 +225,7 @@ const dequant_contract = op_contract.OpContract(DEQUANT_ARG, Mode, QuantDequantS
 };
 
 const QUANT_ARG = enum { x, w_q, scales, global_scale };
-const quant_contract = op_contract.OpContract(QUANT_ARG, Mode, QuantDequantScalars, void){
+pub const quant_contract = op_contract.OpContract(QUANT_ARG, Mode, QuantDequantScalars, void){
     .args = .init(.{
         .x = .{ .role = .buffer_ro, .required = true, .rank = .at_least_1, .dtypes = op_contract.DTypeSet.all_floats, .dtype_as = null, .layout = layoutAll(Mode, .row_contiguous), .extent = .at_least, .in_place_with = null },
         .w_q = .{ .role = .buffer_wo, .required = true, .rank = .at_least_1, .dtypes = op_contract.DTypeSet.fromSlice(&.{ .uint32, .uint8 }), .dtype_as = null, .layout = layoutAll(Mode, .row_contiguous), .extent = .at_least, .in_place_with = null },

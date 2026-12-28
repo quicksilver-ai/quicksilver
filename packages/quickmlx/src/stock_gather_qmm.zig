@@ -210,7 +210,7 @@ fn dims(facts: *const op_contract.Facts(Arg), d: Dims) op_contract.Error!op_cont
     }) };
 }
 
-const contract: op_contract.OpContract(Arg, Path, Dims, Dims) = .{
+pub const contract: op_contract.OpContract(Arg, Path, Dims, Dims) = .{
     .args = .init(.{
         .w = arg(.buffer_ro, true, .only(.uint32), .strided),
         .scales = arg(.buffer_ro, true, SCALES, .strided),

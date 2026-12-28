@@ -1221,7 +1221,7 @@ fn customKernelDims(
         // for custom Metal kernels using 64-bit `ulong` byte indexing over multi-GB lookup tables.
         comptime std.debug.assert(@TypeOf(in_t.shape[0]) == i32);
         const in_f = in_t.facts();
-        if ((in_f.byte_offset & (in_f.dtype.byteSize() - 1)) != 0) return error.InvalidShape;
+        try op_contract.checkElementAligned(in_f);
         _ = try op_contract.computeSpanWithLimit(in_f, std.math.maxInt(u64));
         slots += 1;
         if (s.shape_infos) |sis| {
@@ -1235,7 +1235,7 @@ fn customKernelDims(
     var out0_elems: u64 = 0;
     for (s.outputs, 0..) |out_t, i| {
         const out_f = out_t.facts();
-        if ((out_f.byte_offset & (out_f.dtype.byteSize() - 1)) != 0) return error.InvalidShape;
+        try op_contract.checkElementAligned(out_f);
         const sp = try op_contract.computeSpan(out_f);
         if (i == 0) out0_elems = sp.elems;
         slots += 1;
