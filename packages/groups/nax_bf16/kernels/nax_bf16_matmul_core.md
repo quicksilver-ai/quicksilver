@@ -53,12 +53,12 @@ Swap the loader or the store hook for a quantized loader or a different epilogue
 
 ## Dispatch
 
-- Grid: `planDispatch` returns `.{ ceilDivPos(n, sel.tile.bn), ceilDivPos(m, sel.tile.bm), 1 }`. `launchGeometry` in `packages/groups/nax_bf16/src/root.zig` returns `(tn, tm, tile.split_k)` for `tile.swz == 0`, and a flat `grid_x = tm * tn * tile.split_k` for `tile.swz > 0`, which the core un-swizzles from `QS_BLOCK_IDX_X()`. All 4 `nax_bf16_gemm_*` (`NaxBf16MatmulCore`) graphs use `swz = 0`, `split_k = 1`, `BM = 64, BN = 64, BK = 32, NSG = 4, WM = 2, WN = 2`; a `comptime` block in `packages/groups/nax_bf16/src/dispatch.zig` fails the build if a `SUPPORTED_COMPOSITIONS` entry drifts in `bm`, `bn`, `bk`, `nsg` or `split_k`, or in its occupancy contract. It does not check `swz`, `WM` or `WN`.
-- Threadgroup: `planDispatch` returns `tg = .{ SIMD_WIDTH, sel.tile.nsg, 1 }`, that is `(32, 4, 1)`, 128 threads. `launchGeometry` gives `tg_x = tile.nsg * 32`.
+- Grid: `planDispatch` returns `.{ ceilDivPos(n, sel.tile.bn), ceilDivPos(m, sel.tile.bm), 1 }`. The core can also un-swizzle a flat grid from `QS_BLOCK_IDX_X()` (`SWZ > 0`), but `planDispatch` does not launch one, so a graph with `swz != 0` fails the build. All 4 `nax_bf16_gemm_*` (`NaxBf16MatmulCore`) graphs use `swz = 0`, `split_k = 1`, `BM = 64, BN = 64, BK = 32, NSG = 4, WM = 2, WN = 2`; a `comptime` block in `packages/groups/nax_bf16/src/dispatch.zig` fails the build if a `SUPPORTED_COMPOSITIONS` entry drifts in `bm`, `bn`, `bk`, `nsg` or `split_k`, or in its occupancy contract. It does not check `WM` or `WN`.
+- Threadgroup: `planDispatch` returns `tg = .{ SIMD_WIDTH, sel.tile.nsg, 1 }`, that is `(32, 4, 1)`, 128 threads.
 - Threadgroup memory: `smem_bytes<Binding>()` is `16u` on the direct-tensor path and `(2u * BN * tgp_stride(FG) * 2u + 15u) & ~15u` on the TGP-staged path. Only the TGP-staged path has `QS_STATIC_ASSERT(smem_bytes<Binding>() <= 16384u, ...)` (compile time); `validatePsoOccupancy` returns `error.ThreadgroupSramExceeded` at runtime when the PSO's static threadgroup memory is above `MAX_STATIC_TG_SRAM_BYTES` (16,384).
 - Template arguments: `Tile` fields from the graph (`BM`, `BN`, `FG`, `NSG`, `WM`, `WN`, `TRANSPOSE_B`, `ALIGN_M/N/K`, `SWZ`, `COMPTIME_N/K`); no function constants.
 - Chips: Apple GPU with Metal 4.0 NAX matrix units. The graph is `METAL_ONLY_BACKEND`; `encode` and `compileAndValidatePipeline` return `error.UnsupportedOperation` when `dev.vt.kind != .metal or !dev.info.supportsNax()`.
-- Zig dispatch: `planDispatch`, `encode`, `compileAndValidatePipeline` and `validatePsoOccupancy` in `packages/groups/nax_bf16/src/dispatch.zig`; `launchGeometry` in `packages/groups/nax_bf16/src/root.zig`. Generated entries are `qs_fus__nax_bf16_gemm_*`.
+- Zig dispatch: `planDispatch`, `encode`, `compileAndValidatePipeline` and `validatePsoOccupancy` in `packages/groups/nax_bf16/src/dispatch.zig`. Generated entries are `qs_fus__nax_bf16_gemm_*`.
 
 ## Exactness
 

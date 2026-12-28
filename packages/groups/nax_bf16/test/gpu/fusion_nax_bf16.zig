@@ -134,8 +134,8 @@ test "nax_bf16: swappable epilogues (residual, bias, silu) across dense NT and M
         const op_y_bias_det = try case.output("y_bias_det", .bfloat16, &.{ @intCast(M), @intCast(N) }, .{ .layout = .packed_no_contract });
 
         const params: nax_bf16.NaxBf16GemmParams = .{ .m_dim = sh.m, .n_dim = sh.n, .k_dim = sh.k };
-        const geom_res = nax_bf16.launchGeometry(nax_bf16.graph_gemm_nt_residual_bf16.single.matmul.tile_config, sh.m, sh.n);
-        const geom_bias = nax_bf16.launchGeometry(nax_bf16.graph_gemm_nt_bias_bf16.single.matmul.tile_config, sh.m, sh.n);
+        const plan_res = try nax_bf16.dispatch.planDispatch(.matmul_bm64, .dense_bf16_nt, .residual_add, sh.m, sh.n, sh.k);
+        const plan_bias = try nax_bf16.dispatch.planDispatch(.matmul_bm64, .dense_bf16_nt, .bias_add, sh.m, sh.n, sh.k);
 
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
@@ -146,7 +146,7 @@ test "nax_bf16: swappable epilogues (residual, bias, silu) across dense NT and M
             try enc.setTensorReadOnly(op_res.tensor, fusionBufSlot(nax_bf16.graph_gemm_nt_residual_bf16.single, "residual"));
             try enc.setTensor(dst, fusionBufSlot(nax_bf16.graph_gemm_nt_residual_bf16.single, "y_out"));
             try enc.setValue(nax_bf16.NaxBf16GemmParams, &params, fusionParamsSlot(nax_bf16.graph_gemm_nt_residual_bf16.single));
-            try enc.launchThreadgroups(tt, .{ geom_res.grid_x, geom_res.grid_y, geom_res.grid_z }, .{ geom_res.tg_x, geom_res.tg_y, geom_res.tg_z });
+            try enc.launchThreadgroups(tt, plan_res.grid, plan_res.tg);
         }
         inline for (.{ op_y_bias.tensor, op_y_bias_det.tensor }) |dst| {
             try enc.bindPipeline(tt, pso_nt_bias);
@@ -155,7 +155,7 @@ test "nax_bf16: swappable epilogues (residual, bias, silu) across dense NT and M
             try enc.setTensorReadOnly(op_bias.tensor, fusionBufSlot(nax_bf16.graph_gemm_nt_bias_bf16.single, "bias"));
             try enc.setTensor(dst, fusionBufSlot(nax_bf16.graph_gemm_nt_bias_bf16.single, "y_out"));
             try enc.setValue(nax_bf16.NaxBf16GemmParams, &params, fusionParamsSlot(nax_bf16.graph_gemm_nt_bias_bf16.single));
-            try enc.launchThreadgroups(tt, .{ geom_bias.grid_x, geom_bias.grid_y, geom_bias.grid_z }, .{ geom_bias.tg_x, geom_bias.tg_y, geom_bias.tg_z });
+            try enc.launchThreadgroups(tt, plan_bias.grid, plan_bias.tg);
         }
         enc.end();
         _ = try cb.commitAndWait();
@@ -259,8 +259,8 @@ test "nax_bf16: swappable epilogues (residual, bias, silu) across dense NT and M
         const op_y_silu_det = try case.output("y_silu_det", .bfloat16, &.{ @intCast(M), @intCast(N) }, .{ .layout = .packed_no_contract });
 
         const params: nax_bf16.NaxBf16GemmParams = .{ .m_dim = sh.m, .n_dim = sh.n, .k_dim = sh.k };
-        const geom_res = nax_bf16.launchGeometry(nax_bf16.graph_gemm_q4_g64_residual_bf16.single.matmul.tile_config, sh.m, sh.n);
-        const geom_silu = nax_bf16.launchGeometry(nax_bf16.graph_gemm_q4_g64_silu_bf16.single.matmul.tile_config, sh.m, sh.n);
+        const plan_res = try nax_bf16.dispatch.planDispatch(.matmul_bm64, .mlx_q4_g64, .residual_add, sh.m, sh.n, sh.k);
+        const plan_silu = try nax_bf16.dispatch.planDispatch(.matmul_bm64, .mlx_q4_g64, .silu, sh.m, sh.n, sh.k);
 
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
@@ -273,7 +273,7 @@ test "nax_bf16: swappable epilogues (residual, bias, silu) across dense NT and M
             try enc.setTensorReadOnly(op_res.tensor, fusionBufSlot(nax_bf16.graph_gemm_q4_g64_residual_bf16.single, "residual"));
             try enc.setTensor(dst, fusionBufSlot(nax_bf16.graph_gemm_q4_g64_residual_bf16.single, "y_out"));
             try enc.setValue(nax_bf16.NaxBf16GemmParams, &params, fusionParamsSlot(nax_bf16.graph_gemm_q4_g64_residual_bf16.single));
-            try enc.launchThreadgroups(tt, .{ geom_res.grid_x, geom_res.grid_y, geom_res.grid_z }, .{ geom_res.tg_x, geom_res.tg_y, geom_res.tg_z });
+            try enc.launchThreadgroups(tt, plan_res.grid, plan_res.tg);
         }
         inline for (.{ op_y_silu.tensor, op_y_silu_det.tensor }) |dst| {
             try enc.bindPipeline(tt, pso_q4_silu);
@@ -283,7 +283,7 @@ test "nax_bf16: swappable epilogues (residual, bias, silu) across dense NT and M
             try enc.setTensorReadOnly(op_wb.tensor, fusionBufSlot(nax_bf16.graph_gemm_q4_g64_silu_bf16.single, "w_biases"));
             try enc.setTensor(dst, fusionBufSlot(nax_bf16.graph_gemm_q4_g64_silu_bf16.single, "y_out"));
             try enc.setValue(nax_bf16.NaxBf16GemmParams, &params, fusionParamsSlot(nax_bf16.graph_gemm_q4_g64_silu_bf16.single));
-            try enc.launchThreadgroups(tt, .{ geom_silu.grid_x, geom_silu.grid_y, geom_silu.grid_z }, .{ geom_silu.tg_x, geom_silu.tg_y, geom_silu.tg_z });
+            try enc.launchThreadgroups(tt, plan_silu.grid, plan_silu.tg);
         }
         enc.end();
         _ = try cb.commitAndWait();
@@ -552,7 +552,8 @@ test "nax_bf16: narrow BM=16 in-TG Split-K decode core GPU parity across M=1,5,1
         const op_y_silu2 = try case.output("y_silu2", .bfloat16, &.{ @intCast(M), @intCast(N) }, .{ .layout = .packed_no_contract });
 
         const p: nax_bf16.NaxBf16GemmParams = .{ .m_dim = sh.m, .n_dim = sh.n, .k_dim = sh.k };
-        const geom = nax_bf16.narrowLaunchGeometry(nax_bf16.graph_narrow_nt_residual_bf16.single.matmul.tile_config, sh.m, sh.n);
+        const plan_res = try nax_bf16.dispatch.planDispatch(.narrow_bm16, .dense_bf16_nt, .residual_add, sh.m, sh.n, sh.k);
+        const plan_silu = try nax_bf16.dispatch.planDispatch(.narrow_bm16, .mlx_q4_g64, .silu, sh.m, sh.n, sh.k);
 
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
@@ -563,7 +564,7 @@ test "nax_bf16: narrow BM=16 in-TG Split-K decode core GPU parity across M=1,5,1
             try enc.setTensorReadOnly(op_res.tensor, fusionBufSlot(nax_bf16.graph_narrow_nt_residual_bf16.single, "residual"));
             try enc.setTensor(dst, fusionBufSlot(nax_bf16.graph_narrow_nt_residual_bf16.single, "y_out"));
             try enc.setValue(nax_bf16.NaxBf16GemmParams, &p, fusionParamsSlot(nax_bf16.graph_narrow_nt_residual_bf16.single));
-            try enc.launchThreadgroups(tt, .{ geom.grid_x, geom.grid_y, geom.grid_z }, .{ geom.tg_x, geom.tg_y, geom.tg_z });
+            try enc.launchThreadgroups(tt, plan_res.grid, plan_res.tg);
         }
         inline for (.{ op_y_silu1.tensor, op_y_silu2.tensor }) |dst| {
             try enc.bindPipeline(tt, pso_q4_silu);
@@ -573,7 +574,7 @@ test "nax_bf16: narrow BM=16 in-TG Split-K decode core GPU parity across M=1,5,1
             try enc.setTensorReadOnly(op_b_q4.tensor, fusionBufSlot(nax_bf16.graph_narrow_q4_g64_silu_bf16.single, "w_biases"));
             try enc.setTensor(dst, fusionBufSlot(nax_bf16.graph_narrow_q4_g64_silu_bf16.single, "y_out"));
             try enc.setValue(nax_bf16.NaxBf16GemmParams, &p, fusionParamsSlot(nax_bf16.graph_narrow_q4_g64_silu_bf16.single));
-            try enc.launchThreadgroups(tt, .{ geom.grid_x, geom.grid_y, geom.grid_z }, .{ geom.tg_x, geom.tg_y, geom.tg_z });
+            try enc.launchThreadgroups(tt, plan_silu.grid, plan_silu.tg);
         }
         enc.end();
         _ = try cb.commitAndWait();
@@ -644,7 +645,7 @@ test "nax_bf16: narrow BM=16 in-TG Split-K decode core GPU parity across M=1,5,1
         });
         const op_y = try case.output("y", .bfloat16, &.{ @intCast(M), @intCast(N) }, .{ .layout = .packed_no_contract });
         const p: nax_bf16.NaxBf16GemmParams = .{ .m_dim = sh.m, .n_dim = sh.n, .k_dim = sh.k };
-        const geom = nax_bf16.narrowLaunchGeometry(nax_bf16.graph_narrow_nt_residual_bf16.single.matmul.tile_config, sh.m, sh.n);
+        const plan_res = try nax_bf16.dispatch.planDispatch(.narrow_bm16, .dense_bf16_nt, .residual_add, sh.m, sh.n, sh.k);
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
         try enc.bindPipeline(tt, pso_nt_res);
@@ -653,7 +654,7 @@ test "nax_bf16: narrow BM=16 in-TG Split-K decode core GPU parity across M=1,5,1
         try enc.setTensorReadOnly(op_res.tensor, fusionBufSlot(nax_bf16.graph_narrow_nt_residual_bf16.single, "residual"));
         try enc.setTensor(op_y.tensor, fusionBufSlot(nax_bf16.graph_narrow_nt_residual_bf16.single, "y_out"));
         try enc.setValue(nax_bf16.NaxBf16GemmParams, &p, fusionParamsSlot(nax_bf16.graph_narrow_nt_residual_bf16.single));
-        try enc.launchThreadgroups(tt, .{ geom.grid_x, geom.grid_y, geom.grid_z }, .{ geom.tg_x, geom.tg_y, geom.tg_z });
+        try enc.launchThreadgroups(tt, plan_res.grid, plan_res.tg);
         enc.end();
         _ = try cb.commitAndWait();
         const got = try op_y.logical(u16);
@@ -844,7 +845,7 @@ test "nax_bf16: typed runtime dispatch and live Metal PSO occupancy-floor gate a
         const op_y_ref = try case.output("y_ref", .bfloat16, &.{ @intCast(M), @intCast(N) }, .{ .layout = .packed_no_contract });
 
         const ref_params: nax_bf16.NaxBf16GemmParams = .{ .m_dim = @intCast(M), .n_dim = @intCast(N), .k_dim = @intCast(K) };
-        const ref_geom = nax_bf16.launchGeometry(nax_bf16.graph_gemm_q4_g64_residual_bf16.single.matmul.tile_config, @intCast(M), @intCast(N));
+        const ref_plan = try disp.planDispatch(.matmul_bm64, .mlx_q4_g64, .residual_add, @intCast(M), @intCast(N), @intCast(K));
 
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
@@ -857,7 +858,7 @@ test "nax_bf16: typed runtime dispatch and live Metal PSO occupancy-floor gate a
         try enc.setTensorReadOnly(op_res.tensor, fusionBufSlot(nax_bf16.graph_gemm_q4_g64_residual_bf16.single, "residual"));
         try enc.setTensor(op_y_ref.tensor, fusionBufSlot(nax_bf16.graph_gemm_q4_g64_residual_bf16.single, "y_out"));
         try enc.setValue(nax_bf16.NaxBf16GemmParams, &ref_params, fusionParamsSlot(nax_bf16.graph_gemm_q4_g64_residual_bf16.single));
-        try enc.launchThreadgroups(tt, .{ ref_geom.grid_x, ref_geom.grid_y, ref_geom.grid_z }, .{ ref_geom.tg_x, ref_geom.tg_y, ref_geom.tg_z });
+        try enc.launchThreadgroups(tt, ref_plan.grid, ref_plan.tg);
         enc.end();
         _ = try cb.commitAndWait();
 

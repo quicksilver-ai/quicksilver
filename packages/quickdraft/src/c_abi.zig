@@ -457,7 +457,7 @@ fn fromDrafterErr(err: drafters_mod.DrafterError) ApiError {
 fn fromSessionErr(err: session_mod.SessionError) ApiError {
     return switch (err) {
         error.OutOfMemory => error.Alloc,
-        error.InvalidConfig => error.InvalidArg,
+        error.InvalidConfig, error.UnsupportedDraftShape => error.InvalidArg,
         error.InvalidState => error.InvalidState,
         error.InvalidShape => error.InvalidShape,
     };

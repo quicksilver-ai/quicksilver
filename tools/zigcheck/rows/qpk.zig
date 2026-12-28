@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Row family `qpk` (QPK-1, QPK-4, QPK-TARGET-1, QPK-LOCK-1, QPK-LOCK-2, QPK-LOCK-3, QPK-STORE-1, QPK-STORE-2, QPK-STORE-3, QPK-ARGV-1, QPK-CMD-1) and its tests.
+//! Row family `qpk` (QPK-1, QPK-4, QPK-TARGET-1, QPK-LOCK-1, QPK-LOCK-2, QPK-LOCK-3, QPK-STORE-1, QPK-STORE-2, QPK-STORE-3, QPK-ARGV-1, QPK-CMD-1, QPK-MANIFEST-1) and its tests.
 
 const root = @import("../root.zig");
 const Row = root.Row;
@@ -454,6 +454,14 @@ pub const rows = [_]Row{
                 },
             },
         },
+    },
+    // #2054: a command writes only a `quickpack.yaml` that `Manifest.fileTextAlloc` has read back.
+    .{
+        .id = "QPK-MANIFEST-1",
+        .added_by = "manifest-reads-back-2054",
+        .scope = &.{"packages/quickpack/src/main.zig"},
+        .include_tests = false,
+        .rule = .{ .names_only_in_owners = .{ .names = &.{.{ .exact = "serialize" }} } },
     },
     // #2041: the raw text of a command stays in `manifest.zig`. Everybody else prints the view with `{f}`.
     .{
@@ -920,6 +928,24 @@ test "QPK-CMD-1: the raw text of a command is refused outside its owner" {
     var ok = try zc.checkSource(a, path, good, &single, th.NO_ALLOW);
     defer ok.deinit(a);
     try std.testing.expectEqual(@as(usize, 0), ok.findings.items.len);
+}
+
+test "QPK-MANIFEST-1: a command does not write a manifest text that nobody has read back" {
+    const std = @import("std");
+    const zc = @import("../root.zig");
+    const th = @import("../tests.zig");
+    const a = std.testing.allocator;
+    const row = th.findLiveRow("QPK-MANIFEST-1") orelse return error.MissingRow;
+    const single = [_]zc.Row{row};
+    for ([_]struct { []const u8, usize }{
+        .{ "fn f(g: anytype, m: anytype) !void { try g.writeManifest(try m.serialize()); }\n", 1 },
+        .{ "fn f(g: anytype, m: anytype) !void { try g.writeManifest(try m.fileTextAlloc()); }\n", 0 },
+    }) |case| {
+        try th.expectCleanParse(a, case[0]);
+        var r = try zc.checkSource(a, "packages/quickpack/src/main.zig", case[0], &single, th.NO_ALLOW);
+        defer r.deinit(a);
+        try std.testing.expectEqual(case[1], r.findings.items.len);
+    }
 }
 
 test "live rows QPK-LOCK-1/2/3, QPK-TARGET-1 (#953 R5/R6): ban device-profile & target-predicate routes in lock/selection files" {

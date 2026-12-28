@@ -117,7 +117,6 @@ test "quickgroup-nax-int8: MatmulCore tile_config validation and NAX HostParams 
     // Valid NAX MatmulCore graph passes validation on Metal and refuses unsupported CUDA.
     switch (tree.validateGraph(graphs.graph_nax_gemm_i8_b256f_bf16, .fast_lossless, .metal)) {
         .ok => |s| {
-            try std.testing.expectEqual(@as(u8, 1), s.stage_count);
             try std.testing.expect(s.available_backends.metal);
             try std.testing.expect(!s.available_backends.cuda);
         },

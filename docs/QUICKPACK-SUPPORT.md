@@ -33,18 +33,18 @@ This page covers qpk 0.6.0 (`packages/quickpack/quickpack.yaml`) and Quickdevice
 | linux-x86_64 | 16965952114 | `5122928bee5dc076479df568d9d040bd775da584b7bc94b854b687f5ea902ded` |
 | linux-arm64 | 16965439011 | `4645ac39dfcd05f8ccd271a710a3beab5af483540d4dd2c062f10bbe27c95b37` |
 
-The release workflow, [release-qpk.yml](../.github/workflows/release-qpk.yml), applies these rules:
+The release workflow, [release-qpk.yml](../.github/workflows/release-qpk.yml), releases two packages. A tag `qpk-v<version>` releases `qpk`, and a tag `qsrv-v<version>` releases `qsrv`. Every run builds and tests both, so an error in one also stops a release of the other. `scripts/prepare-qpk-release.sh` alone decides which package a tag means and which files its release holds. The workflow applies these rules:
 
 - A release needs passing receipts from the same run, attempt and commit (`scripts/verify-qpk-receipts.py`). Rerun all jobs together when you repeat qualification.
-- The `qualify` job and the `publish` job both run `scripts/verify-qpk-receipts.py`. The `publish` job records that output in `provenance.json`.
+- The `qualify` job and the `publish` job both run `scripts/verify-qpk-receipts.py`. In a release of `qpk`, the `publish` job records that output in `provenance.json`. In a release of `qsrv`, `provenance.json` holds the digests of the `qsrv` archives.
 - `scripts/ci/pins.tsv` pins the Zig distribution hashes. If you set the repository variables `QPK_ZIG_MAC_ARM64_SHA256`, `QPK_ZIG_LINUX_X64_SHA256` and `QPK_ZIG_LINUX_ARM64_SHA256`, each must match its pin.
 - Set the secret `QPK_SIGNING_KEY_PEM` and the variable `QPK_RELEASE_PUBLIC_PEM` on the protected `qpk-release` environment.
 - In the `publish` job, `scripts/prepare-qpk-release.sh` writes `dist/release.pem` from `QPK_RELEASE_PUBLIC_PEM`. It checks the key's SPKI SHA-256 against the pin in `scripts/install-qpk.sh`.
-- The job then runs `qpk publish --apply --package quickpack` with `--source-archive`, `--sign-key` and one `--asset` for each other file. `qpk publish` writes `release.json` and `SHA256SUMS`, and signs `SHA256SUMS`. `SHA256SUMS` covers each native archive, the source archive, `provenance.json`, `install-qpk.sh`, `release.pem` and `release.json`. Before any upload, `qpk publish` checks `SHA256SUMS.sig` against `release.pem` with `openssl dgst -verify`.
-- A manual start of the workflow has the input `dry_run`, which is on by default. A dry run assembles the release files and rehearses `qpk publish` and the installer against a local stand-in for GitHub (`scripts/rehearse-qpk-release.py`). It tags and publishes nothing. Only a pushed `qpk-v*` tag runs the `publish` job.
+- The job then runs `qpk publish --apply` with the package of the tag, `--source-archive`, `--sign-key` and one `--asset` for each other file. The `qpk` that publishes comes from the same run. `qpk publish` writes `release.json` and `SHA256SUMS`, and signs `SHA256SUMS`. `SHA256SUMS` covers each native archive, the source archive, `provenance.json`, `release.pem`, `release.json` and, for `qpk`, `install-qpk.sh`. Before any upload, `qpk publish` checks `SHA256SUMS.sig` against `release.pem` with `openssl dgst -verify`.
+- A manual start of the workflow has the input `dry_run`, which is on by default. A dry run assembles the release files of both packages and rehearses `qpk publish` for both against a local stand-in for GitHub (`scripts/rehearse-qpk-release.py`). For `qpk` it also runs `install-qpk.sh` on the result. `scripts/test-qsrv-install.py` tests `qpk install qsrv` on each host. A dry run tags and publishes nothing. Only a pushed `qpk-v*` or `qsrv-v*` tag runs the `publish` job.
 - The release holds `SHA256SUMS`, `SHA256SUMS.sig` and every file that `SHA256SUMS` lists.
 - If the `publish` job stops after it made the draft release, rerun only that job. A new run of all jobs builds other archives, so `qpk publish` refuses the old draft. Delete the draft first, then run all jobs again.
-- Before you cut the next release tag, change the deployment tag policy of the `qpk-release` environment from the single tag `qpk-v0.6.0` to the pattern `qpk-v*`. This is a manual repository setting.
+- Before you cut the next release tag, change the deployment tag policy of the `qpk-release` environment from the single tag `qpk-v0.6.0` to the patterns `qpk-v*` and `qsrv-v*`, and protect both patterns with the same tag rule. These are manual repository settings.
 - CI artifacts expire under the repository retention settings.
 
 ### Install `qpk`
@@ -72,6 +72,13 @@ grep -E '  (install-qpk\.sh|release\.pem)$' SHA256SUMS | shasum -a 256 -c -
 
 # VERSION is the release version: the tag without the qpk-v prefix.
 QPK_RELEASE_KEY=./release.pem bash ./install-qpk.sh --version "$VERSION"
+```
+
+A `qsrv` release has the same key and no installer script. Its archives are `qsrv-<version>-darwin-arm64.tar.gz`, `qsrv-<version>-linux-arm64.tar.gz`, `qsrv-<version>-linux-x86_64.tar.gz` and `quickserve-<version>-source.tar.gz`. `qpk install qsrv` checks the key, the signature and the archive digest itself. To check a downloaded archive by hand, check `release.pem` as above, then run:
+
+```sh
+openssl dgst -sha256 -verify release.pem -signature SHA256SUMS.sig SHA256SUMS
+shasum -a 256 --ignore-missing -c SHA256SUMS
 ```
 
 `scripts/install-qpk.sh` works as follows:

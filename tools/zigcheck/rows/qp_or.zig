@@ -1537,7 +1537,54 @@ pub const rows = [_]Row{
             },
         },
     },
+    .{
+        // `dep.unusable_file = .{ .path = try a.dupe(...) }` freed a path that was never written when memory ran
+        // out. Tests with a failing allocator passed on arm64 and crashed on x86_64.
+        .id = "QP-LIT-1",
+        .added_by = "#2011",
+        .scope = &.{ "packages/quickpack/src/", "packages/quickserve/src/", "packages/quickdevice/src/" },
+        .rule = .no_try_in_assigned_literal,
+    },
 };
+
+test "QP-LIT-1: refuses a try inside a literal that is assigned to a field" {
+    const std = @import("std");
+    const zc = @import("../root.zig");
+    const th = @import("../tests.zig");
+    const a = std.testing.allocator;
+    const single = [_]zc.Row{th.findLiveRow("QP-LIT-1") orelse return error.MissingQpLit1Row};
+    const path = "packages/quickpack/src/fixture.zig";
+    for ([_][]const u8{
+        "fn f(d: anytype, a: anytype) !void { d.x = .{ .p = try a.dupe() }; }\n",
+        "fn f(d: anytype, a: anytype) !void { d.x = .{\n    .n = 1,\n    .p = try a.dupe(),\n}; }\n",
+        "fn f(d: anytype, a: anytype) !void { d.x = .{ .y = .{ .p = try a.dupe() } }; }\n",
+        "fn f(d: anytype, a: anytype) !void { d.x = T{ .p = try a.dupe() }; }\n",
+        "fn f(d: anytype, a: anytype) !void { d.* = .{ .p = try a.dupe() }; }\n",
+        "fn f(d: anytype, a: anytype) !void { d.x = .{ .p = a.dupe() catch return error.OutOfMemory }; }\n",
+    }) |bad| {
+        try th.expectCleanParse(a, bad);
+        var r = try zc.checkSource(a, path, bad, &single, th.NO_ALLOW);
+        defer r.deinit(a);
+        try std.testing.expectEqual(@as(usize, 1), r.findings.items.len);
+        try std.testing.expectEqualStrings("QP-LIT-1", r.findings.items[0].row_id);
+        try std.testing.expectEqualStrings("f", r.findings.items[0].decl);
+    }
+    const good =
+        \\fn f(d: anytype, a: anytype) !void {
+        \\    const p = try a.dupe();
+        \\    d.x = .{ .p = p };
+        \\    d.y = try .init(a);
+        \\    d.z = try a.dupe();
+        \\    const own: T = .{ .p = try a.dupe() };
+        \\    try d.list.append(a, .{ .p = own.p });
+        \\}
+        \\
+    ;
+    try th.expectCleanParse(a, good);
+    var r = try zc.checkSource(a, path, good, &single, th.NO_ALLOW);
+    defer r.deinit(a);
+    try std.testing.expectEqual(@as(usize, 0), r.findings.items.len);
+}
 
 test "QP-OR-1: catches every errno-level and domain absent marker in packages/quickpack/src/ and passes fsopen optional reads" {
     const std = @import("std");

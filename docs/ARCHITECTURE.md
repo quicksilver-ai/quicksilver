@@ -148,7 +148,7 @@ This command builds `zig-out/lib/libquicksilver.dylib` on macOS or `zig-out/lib/
 
 ### Which kernels the `mlx_*` layer runs
 
-The `mlx_*` layer must run MLX 0.33.0's own Metal kernels, from the vendored source in `packages/mlx_stock_metal`, chosen by MLX's own selection rules. Since #1454, every operation does. The routes in `packages/quickmlx/src/stock_*.zig` follow MLX's C++ code function by function. [Issue #1369](https://github.com/quicksilver-ai/quicksilver/issues/1369) tracks the known differences that remain.
+The `mlx_*` layer must run MLX 0.33.0's own Metal kernels, from the vendored source in `packages/mlx_stock_metal`, chosen by MLX's own selection rules. Since #1454, every operation does, with one exception: the order window of the eager stream can send one fused kernel in place of a 4-bit `gate` and `up` matmul and their SwiGLU, or of `gelu_approx(a) * b`. That kernel gives the same bits as the separate MLX kernels (`packages/quickmlx/src/fusion_match.zig`). The routes in `packages/quickmlx/src/stock_*.zig` follow MLX's C++ code function by function. [Issue #1369](https://github.com/quicksilver-ai/quicksilver/issues/1369) tracks the known differences that remain.
 
 - A Quicksilver kernel may stay on this path only when it is measured faster and bit-identical, with a speed table and bit proof for each kernel.
 - A PR that routes an operation to the stock kernel must also delete the Quicksilver kernel it replaces from the `mlx_*` path.
@@ -166,7 +166,7 @@ With `-Dexport-mlx-abi=true`, the library also exports a partial `mlx_*` C ABI. 
 
 ### Zig and language bindings
 
-Zig consumers import the `quickmlx` module and use `quickmlx.mlx` (`packages/quickmlx/src/mlx.zig`), with no `libmlxc` link. `packages/quickmlx/src/c_abi.zig` exports most of these functions under their own names. A few C exports use C adapters whose signatures differ from the Zig functions. [METAL-EPIC.md](METAL-EPIC.md#mlx-c-compatibility-gate) names them. Safetensors loading is in `packages/quickweights/src/weights.zig`.
+Zig consumers import the `quickmlx` module and use `quickmlx.mlx` (`packages/quickmlx/src/api.zig`, which opens the error frame of each function in `mlx.zig`), with no `libmlxc` link. `packages/quickmlx/src/c_abi.zig` exports most of these functions under their own names. A few C exports use C adapters whose signatures differ from the Zig functions. [METAL-EPIC.md](METAL-EPIC.md#mlx-c-compatibility-gate) names them. Safetensors loading is in `packages/quickweights/src/weights.zig`.
 
 - `bindings/swift/` is a Swift Package Manager wrapper over `include/quicksilver.h`.
 - `bindings/python/` is a Python `ctypes` wrapper over `libquicksilver`.

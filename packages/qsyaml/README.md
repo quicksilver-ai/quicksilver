@@ -97,7 +97,7 @@ All of them are in [src/qsyaml.zig](src/qsyaml.zig).
 | `getString`, `getInt`, `getBool`, `getMap`, `getList` | Read a key that must exist and must not be null. |
 | `getOptional…`, `getNullable…` | The same, for a key that may be absent, or that may be null. |
 | `Diagnostic` | Line, column, key and reason of the last refusal. |
-| `writeScalar`, `writeQuotedString` | Write one string so that `parse` reads the same string back. They refuse most control characters and invalid UTF-8 with `UnrepresentableScalar`. |
+| `writeScalar`, `writeFlowScalar`, `writeQuotedString` | Write one string so that `parse` reads the same string back. Use `writeFlowScalar` for an item inside `[...]` or `{...}`. They refuse most control characters and invalid UTF-8 with `UnrepresentableScalar`. |
 
 The package reads bytes, not files. Your program opens the file.
 
