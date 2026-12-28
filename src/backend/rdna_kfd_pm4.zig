@@ -701,16 +701,49 @@ pub const Context = struct {
     pm4: Pm4Ring = undefined,
     /// Highest ring position (`end_wptr`) whose wait timed out. Queue is stalled while
     /// `pm4.readSignal() < failed_at`. Never cleared by software; recovers only if the GPU
-    /// catches up past `failed_at` (while `vm_faulted` stays permanently fatal).
+    /// catches up past `failed_at` (while `vm_faulted` and `abandoned_unfenced` stay permanently
+    /// fatal until process exit).
     failed_at: std.atomic.Value(u64) = .init(0),
     vm_faulted: std.atomic.Value(bool) = .init(false),
+    /// Permanently disables this PM4 queue until process exit when a command buffer with launches
+    /// already in the ring ends without a fence that was waited for or reported as status `-2`
+    /// (B1: prevents late ring recovery from executing abandoned packets into released holds).
+    abandoned_unfenced: std.atomic.Value(bool) = .init(false),
     last_fault_va: std.atomic.Value(u64) = .init(0),
 
+    /// Marks the queue permanently dead until process exit because a command buffer left unfenced
+    /// launches in the PM4 ring without a waited/status-`-2` fence. Single owner for B1.
+    pub fn markAbandonedUnfenced(self: *Context) void {
+        self.abandoned_unfenced.store(true, .release);
+    }
+
     pub fn isStalledOrFaulted(self: *const Context) bool {
-        if (self.vm_faulted.load(.acquire)) return true;
+        if (self.vm_faulted.load(.acquire) or self.abandoned_unfenced.load(.acquire)) return true;
         const fa = self.failed_at.load(.acquire);
         if (fa == 0) return false;
         return self.pm4.readSignal() < fa;
+    }
+
+    pub fn failIfStalledOrFaulted(self: *const Context) Error!void {
+        if (self.abandoned_unfenced.load(.acquire)) {
+            return hsa.fail(
+                Error.CommandBufferExecutionFailed,
+                "KFD PM4 queue permanently disabled after unfenced launches were abandoned (restart process or set QUICKSILVER_RDNA_BACKEND=aql)",
+                .{},
+            );
+        }
+        if (self.isStalledOrFaulted()) {
+            return hsa.fail(
+                Error.CommandBufferExecutionFailed,
+                "KFD PM4 queue is stalled or faulted (sig={d} failed_at={d} vm_fault={} fault=0x{x})",
+                .{
+                    self.pm4.readSignal(),
+                    self.failed_at.load(.acquire),
+                    self.vm_faulted.load(.acquire),
+                    self.lastFaultVa(),
+                },
+            );
+        }
     }
 
     pub fn lastFaultVa(self: *const Context) u64 {
@@ -861,14 +894,7 @@ pub const Context = struct {
         _ = std.c.pthread_mutex_lock(&self.ring_mu);
         defer _ = std.c.pthread_mutex_unlock(&self.ring_mu);
 
-        if (self.isStalledOrFaulted()) {
-            return hsa.fail(Error.CommandBufferExecutionFailed, "KFD PM4 queue is stalled or faulted (sig={d} failed_at={d} vm_fault={} fault=0x{x})", .{
-                self.pm4.readSignal(),
-                self.failed_at.load(.acquire),
-                self.vm_faulted.load(.acquire),
-                self.lastFaultVa(),
-            });
-        }
+        try self.failIfStalledOrFaulted();
 
         const needed_sig = self.pm4.appendNeededSig();
         if (self.pm4.readSignal() < needed_sig) {
@@ -894,14 +920,7 @@ pub const Context = struct {
         _ = std.c.pthread_mutex_lock(&self.ring_mu);
         defer _ = std.c.pthread_mutex_unlock(&self.ring_mu);
 
-        if (self.isStalledOrFaulted()) {
-            return hsa.fail(Error.CommandBufferExecutionFailed, "KFD PM4 queue is stalled or faulted (sig={d} failed_at={d} vm_fault={} fault=0x{x})", .{
-                self.pm4.readSignal(),
-                self.failed_at.load(.acquire),
-                self.vm_faulted.load(.acquire),
-                self.lastFaultVa(),
-            });
-        }
+        try self.failIfStalledOrFaulted();
         if (self.pm4.last_fence_wptr > 0 and self.pm4.wptr == self.pm4.last_fence_wptr) {
             return self.pm4.last_fence_wptr;
         }
@@ -960,9 +979,7 @@ pub const Context = struct {
 
         if (g_ctx) |existing| {
             acquired_vm.* = true;
-            if (existing.isStalledOrFaulted()) {
-                return hsa.fail(Error.CommandBufferExecutionFailed, "cached KFD PM4 queue is stalled after prior GPU fault/timeout", .{});
-            }
+            try existing.failIfStalledOrFaulted();
             out_info.* = g_info;
             return existing;
         }

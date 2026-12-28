@@ -1425,10 +1425,12 @@ const Command = struct {
         const d = s.d;
         if (d.kfd) |kfd| {
             const pos = kfd.fence(d.dispatch_timeout_ns) catch {
+                kfd.markAbandonedUnfenced();
                 c.timed_out = true;
                 return;
             };
             if (!kfd.wait(pos, d.dispatch_timeout_ns, 256 * std.time.ns_per_us, false)) {
+                kfd.markAbandonedUnfenced();
                 c.timed_out = true;
                 return;
             }
@@ -1785,7 +1787,10 @@ fn stageLaunch(c: *Command, grid_blocks: [3]u32, block: [3]u32, barrier_override
             const bar: kfd_pm4.BarrierKind = if (is_first) .sys else if (barrier_before) .bar else .none;
             const ka_va: u64 = if (ka_ptr) |kp| @intFromPtr(kp) else 0;
             kfd.append(k.kfd_desc, ka_va, grid_blocks, block, c.bindings.shared, bar, true, d.dispatch_timeout_ns) catch |err| {
-                if (c.streamed_count > 0) c.timed_out = true;
+                if (c.streamed_count > 0) {
+                    kfd.markAbandonedUnfenced();
+                    c.timed_out = true;
+                }
                 c.failure = err;
                 return;
             };
@@ -2007,6 +2012,7 @@ fn cmdCommitAsync(p: H) Error!void {
         const d = s.d;
         if (d.kfd) |kfd| {
             const pos = kfd.fence(d.dispatch_timeout_ns) catch |err| {
+                kfd.markAbandonedUnfenced();
                 c.timed_out = true;
                 c.failure = err;
                 return err;
@@ -2075,10 +2081,10 @@ fn cmdCommitAsync(p: H) Error!void {
         _ = std.c.pthread_mutex_lock(&s.submit_mu);
         defer _ = std.c.pthread_mutex_unlock(&s.submit_mu);
 
-        if (kfd.isStalledOrFaulted()) {
-            c.failure = hsa.fail(Error.CommandBufferExecutionFailed, "KFD PM4 queue is stalled or faulted (fault=0x{x})", .{kfd.lastFaultVa()});
-            return c.failure.?;
-        }
+        kfd.failIfStalledOrFaulted() catch |err| {
+            c.failure = err;
+            return err;
+        };
 
         var slab_bytes: ?[*]u8 = null;
         if (total_ka_bytes > 0) {
@@ -2106,6 +2112,7 @@ fn cmdCommitAsync(p: H) Error!void {
             const blk = [3]u32{ launch.block[0], launch.block[1], launch.block[2] };
             kfd.append(launch.kernel.kfd_desc, ka_va, launch.grid_blocks, blk, launch.dynamic_lds, bar, true, d.dispatch_timeout_ns) catch |err| {
                 if (li > 0) {
+                    kfd.markAbandonedUnfenced();
                     c.timed_out = true;
                 } else {
                     c.releasePooledResources();
@@ -2115,6 +2122,7 @@ fn cmdCommitAsync(p: H) Error!void {
             };
         }
         const pos = kfd.fence(d.dispatch_timeout_ns) catch |err| {
+            kfd.markAbandonedUnfenced();
             c.timed_out = true;
             c.failure = err;
             return err;
@@ -4611,6 +4619,184 @@ test "rdna4_hsa pm4 locking T20: timeout reports completion status -2 and retain
         try std.testing.expectEqual(@as(c_int, -2), rec.status);
         try std.testing.expectEqual(@as(usize, 0), s_ptr.free_slabs.items.len);
     }
+}
+
+test "rdna4_hsa pm4 locking T21: B1 two contexts; unfenced streaming launch abandoned on timeout keeps queue permanently dead after GPU catches up" {
+    try runBounded(2000, struct {
+        fn body() !void {
+            const h = try FakePm4Harness.init(.{ .timeout_ns = 70 * std.time.ns_per_ms, .paused = true });
+            defer h.deinit(true);
+            const s1 = try h.makeStream(2);
+            defer streamRelease(s1);
+
+            // Context 1 submits A while GPU is paused.
+            const c1 = try pm4SubmitNormal(s1, h.kern, 1);
+
+            // Context 2 opens streaming B and puts 1 launch into the PM4 ring.
+            const dev2 = try h.makeExtraDevice(70 * std.time.ns_per_ms);
+            defer {
+                as(Device, dev2).kfd = null;
+                deviceRelease(dev2);
+            }
+            const k2 = try FakePm4Harness.makeKernelForDev(dev2);
+            defer kernelRelease(k2);
+            const s2 = try streamCreate(dev2);
+            defer streamRelease(s2);
+            {
+                const buf = try alloc.alignedAlloc(u8, comptime std.mem.Alignment.fromByteUnits(4096), 512 * 1024);
+                try h.slabs_to_free.append(alloc, buf);
+                try as(Stream, s2).free_slabs.append(alloc, .{
+                    .ptr = @ptrCast(buf.ptr),
+                    .cap = buf.len,
+                    .kfd_alloc = .{ .va = @intFromPtr(buf.ptr), .size = buf.len, .handle = 0, .cpu_mapped = false },
+                });
+            }
+            const c2 = try cmdBegin(s2, true);
+            try pm4EncodeDispatch(c2, k2, 2);
+
+            // Context 1 times out waiting for A.
+            try std.testing.expectError(Error.CommandBufferExecutionFailed, cmdWait(c1, 0));
+
+            // Context 2's next launch sees stalled queue and fails; commit fails (core would free holds).
+            try pm4EncodeDispatch(c2, k2, 3);
+            try std.testing.expectError(Error.CommandBufferExecutionFailed, cmdCommitAsync(c2));
+            cmdRelease(c2);
+
+            // GPU now catches up and completes c1's late fence (sig >= failed_at).
+            h.paused.store(false, .release);
+            const wait_start = monotonicNs();
+            while (h.fences_executed.load(.acquire) < 1 and monotonicNs() - wait_start < 500 * std.time.ns_per_ms) {
+                var ts = std.c.timespec{ .sec = 0, .nsec = 1 * std.time.ns_per_ms };
+                _ = std.c.nanosleep(&ts, null);
+            }
+            try std.testing.expect(h.fences_executed.load(.acquire) >= 1);
+
+            // Fresh Context 3 MUST STILL BE REFUSED because Context 2 left unfenced launches in the ring!
+            const dev3 = try h.makeExtraDevice(100 * std.time.ns_per_ms);
+            defer {
+                as(Device, dev3).kfd = null;
+                deviceRelease(dev3);
+            }
+            const k3 = try FakePm4Harness.makeKernelForDev(dev3);
+            defer kernelRelease(k3);
+            const s3 = try streamCreate(dev3);
+            defer streamRelease(s3);
+            {
+                const buf = try alloc.alignedAlloc(u8, comptime std.mem.Alignment.fromByteUnits(4096), 512 * 1024);
+                try h.slabs_to_free.append(alloc, buf);
+                try as(Stream, s3).free_slabs.append(alloc, .{
+                    .ptr = @ptrCast(buf.ptr),
+                    .cap = buf.len,
+                    .kfd_alloc = .{ .va = @intFromPtr(buf.ptr), .size = buf.len, .handle = 0, .cpu_mapped = false },
+                });
+            }
+            const c3 = try cmdBegin(s3, false);
+            defer cmdRelease(c3);
+            try pm4EncodeDispatch(c3, k3, 4);
+            try std.testing.expectError(Error.CommandBufferExecutionFailed, cmdCommitAsync(c3));
+        }
+    }.body);
+}
+
+test "rdna4_hsa pm4 locking T22: B1 ring-full timeout mid normal commit keeps queue permanently dead after GPU catches up" {
+    try runBounded(2000, struct {
+        fn body() !void {
+            const h = try FakePm4Harness.init(.{ .ring_dwords = 256, .timeout_ns = 70 * std.time.ns_per_ms, .paused = true });
+            defer h.deinit(true);
+            const s1 = try h.makeStream(2);
+            defer streamRelease(s1);
+
+            // Normal CB with enough dispatches to put li>0 into the 256-DW ring then hit ring-full timeout.
+            const c1 = try cmdBegin(s1, false);
+            for (0..12) |i| {
+                try pm4EncodeDispatch(c1, h.kern, @intCast(i + 1));
+            }
+            try std.testing.expectError(Error.CommandBufferExecutionFailed, cmdCommitAsync(c1));
+            cmdRelease(c1);
+
+            // Unpause GPU so the internal mid-ring fence arrives and drains the ring (sig >= failed_at).
+            h.paused.store(false, .release);
+            const wait_start = monotonicNs();
+            while (h.fences_executed.load(.acquire) < 1 and monotonicNs() - wait_start < 500 * std.time.ns_per_ms) {
+                var ts = std.c.timespec{ .sec = 0, .nsec = 1 * std.time.ns_per_ms };
+                _ = std.c.nanosleep(&ts, null);
+            }
+            try std.testing.expect(h.fences_executed.load(.acquire) >= 1);
+
+            // Fresh context MUST STILL BE REFUSED because c1 abandoned unfenced launches in the ring!
+            const dev2 = try h.makeExtraDevice(100 * std.time.ns_per_ms);
+            defer {
+                as(Device, dev2).kfd = null;
+                deviceRelease(dev2);
+            }
+            const k2 = try FakePm4Harness.makeKernelForDev(dev2);
+            defer kernelRelease(k2);
+            const s2 = try streamCreate(dev2);
+            defer streamRelease(s2);
+            {
+                const buf = try alloc.alignedAlloc(u8, comptime std.mem.Alignment.fromByteUnits(4096), 512 * 1024);
+                try h.slabs_to_free.append(alloc, buf);
+                try as(Stream, s2).free_slabs.append(alloc, .{
+                    .ptr = @ptrCast(buf.ptr),
+                    .cap = buf.len,
+                    .kfd_alloc = .{ .va = @intFromPtr(buf.ptr), .size = buf.len, .handle = 0, .cpu_mapped = false },
+                });
+            }
+            const c2 = try cmdBegin(s2, false);
+            defer cmdRelease(c2);
+            try pm4EncodeDispatch(c2, k2, 99);
+            try std.testing.expectError(Error.CommandBufferExecutionFailed, cmdCommitAsync(c2));
+        }
+    }.body);
+}
+
+test "rdna4_hsa pm4 locking T23: B1 drain timeout on uncommitted streaming release keeps queue permanently dead after GPU catches up" {
+    try runBounded(2000, struct {
+        fn body() !void {
+            const h = try FakePm4Harness.init(.{ .timeout_ns = 70 * std.time.ns_per_ms, .paused = true });
+            defer h.deinit(true);
+            const s1 = try h.makeStream(1);
+            defer streamRelease(s1);
+
+            // Streaming CB puts 1 launch in ring, then is released uncommitted while GPU is paused.
+            const c1 = try cmdBegin(s1, true);
+            try pm4EncodeDispatch(c1, h.kern, 1);
+            cmdRelease(c1);
+
+            // Unpause GPU so drain's fence completes late (sig >= failed_at).
+            h.paused.store(false, .release);
+            const wait_start = monotonicNs();
+            while (h.fences_executed.load(.acquire) < 1 and monotonicNs() - wait_start < 500 * std.time.ns_per_ms) {
+                var ts = std.c.timespec{ .sec = 0, .nsec = 1 * std.time.ns_per_ms };
+                _ = std.c.nanosleep(&ts, null);
+            }
+            try std.testing.expect(h.fences_executed.load(.acquire) >= 1);
+
+            // Fresh context MUST STILL BE REFUSED because uncommitted streaming drain timed out!
+            const dev2 = try h.makeExtraDevice(100 * std.time.ns_per_ms);
+            defer {
+                as(Device, dev2).kfd = null;
+                deviceRelease(dev2);
+            }
+            const k2 = try FakePm4Harness.makeKernelForDev(dev2);
+            defer kernelRelease(k2);
+            const s2 = try streamCreate(dev2);
+            defer streamRelease(s2);
+            {
+                const buf = try alloc.alignedAlloc(u8, comptime std.mem.Alignment.fromByteUnits(4096), 512 * 1024);
+                try h.slabs_to_free.append(alloc, buf);
+                try as(Stream, s2).free_slabs.append(alloc, .{
+                    .ptr = @ptrCast(buf.ptr),
+                    .cap = buf.len,
+                    .kfd_alloc = .{ .va = @intFromPtr(buf.ptr), .size = buf.len, .handle = 0, .cpu_mapped = false },
+                });
+            }
+            const c2 = try cmdBegin(s2, false);
+            defer cmdRelease(c2);
+            try pm4EncodeDispatch(c2, k2, 2);
+            try std.testing.expectError(Error.CommandBufferExecutionFailed, cmdCommitAsync(c2));
+        }
+    }.body);
 }
 
 // ============================================================================
