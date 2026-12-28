@@ -27,7 +27,7 @@ pub const Entry = struct {
 };
 
 /// The version of `packages/quickserve/quickpack.yaml`. It is written here because the source archive of
-/// qpk does not hold that file. A test compares the two.
+/// qpk does not hold that file. `zig build qpk-short-names-scan` compares the two.
 const QUICKSERVE_RANGE = "^0.1.0";
 
 comptime {
@@ -161,12 +161,7 @@ test "error-path: expandSpecAlloc" {
     try std.testing.expectEqualStrings(qsrv.package_name, qslv.package_name);
     try std.testing.expectEqualStrings(qsrv.subdir, qslv.subdir);
 
-    const quickserve_yaml = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, "packages/quickserve/quickpack.yaml", a, .limited(64 * 1024));
-    defer a.free(quickserve_yaml);
-    var quickserve = try manifest.Manifest.parseFromYaml(a, quickserve_yaml);
-    defer quickserve.deinit();
-    const released = try std.fmt.allocPrint(a, "github:quicksilver-ai/quicksilver//packages/quickserve@^{s}", .{quickserve.version.?});
-    defer a.free(released);
+    const released = "github:quicksilver-ai/quicksilver//packages/quickserve@" ++ QUICKSERVE_RANGE;
     const commit = "github:quicksilver-ai/quicksilver//packages/quickdevice@" ++ comptime manifest.defaultHostRev();
     for ([_]struct { []const u8, []const u8 }{
         .{ "qsrv", released },
