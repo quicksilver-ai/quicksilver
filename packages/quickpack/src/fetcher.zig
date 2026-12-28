@@ -3937,7 +3937,7 @@ fn stageSelection(
 
 /// The paths that the table in the checkout `stage_dir` lists for the package in `subdir`, or null
 /// when it has no such list. A list with an unsafe path, or without the package itself, is refused.
-fn commitFileListAlloc(a: Allocator, stage_dir: []const u8, section: []const u8, subdir: []const u8) FetchError!?[][]u8 {
+pub fn commitFileListAlloc(a: Allocator, stage_dir: []const u8, section: []const u8, subdir: []const u8) FetchError!?[][]u8 {
     var dir = store.Dir.openPath(a, stage_dir) catch |err| return hashMapErr(err);
     defer dir.close();
     const text = (fsopen.readOptional(a, dir.fd, manifest.QPK_PATHS_FILE, .{

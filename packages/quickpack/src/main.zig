@@ -2781,6 +2781,9 @@ fn validatePublishPackage(
 
     const has_build_zig = if (source_archive_path) |arch_path| blk_sa: {
         const tool_env = tools.EnvLookup.fromEnvironMap(env_map);
+        const origin_slug = try publish_release.resolveRemoteRepoSlugAlloc(allocator, io, worktree_top, remote, tool_env);
+        defer if (origin_slug) |s| allocator.free(s);
+        const closure_entry = if (origin_slug) |s| short_names.closureEntryAt(s, pkg_rel) else null;
         try publish_release.verifySuppliedSourceArchive(
             allocator,
             io,
@@ -2790,6 +2793,7 @@ fn validatePublishPackage(
             target_ver,
             git_tag,
             is_scoped,
+            if (closure_entry) |entry| entry.closure_section else null,
             gitlinks,
             stage_dir,
             arch_path,
@@ -2806,15 +2810,7 @@ fn validatePublishPackage(
         if (m.deps.items.len == 0) {
             all_deps_bundled_in_archive = true;
         } else {
-            const remote_repo_slug = try publish_release.resolveRemoteRepoSlugAlloc(
-                allocator,
-                io,
-                worktree_top,
-                remote,
-                tool_env,
-            );
-            defer if (remote_repo_slug) |s| allocator.free(s);
-            if (remote_repo_slug) |slug| {
+            if (origin_slug) |slug| {
                 var bundled = true;
                 for (m.deps.items) |*dep| {
                     if (dep.source != .github or dep.patches.items.len > 0) {

@@ -436,19 +436,19 @@ tar -C "$work/t5f" -czf "$work/t5f.tar.gz" .
 expect_fail "5f-missing-sibling-file" "packages/quickdevice/src/lib.zig" \
   env -C "$fx_repo" "$qpk_bin" publish --check --package quickpack --source-archive "$work/t5f.tar.gz"
 
-# 5f2: non-qpk_packages package (packages/quickserve, NOT listed in scripts/qpk-paths.tsv)
+# 5f2: a package without a list of its own (packages/server, NOT listed in scripts/qpk-paths.tsv)
 #   referencing a ../ sibling -> complete archive passes, and removing one sibling file MUST fail
 #   via the ../ sibling completeness loop (independently of qpk-paths.tsv)!
 fx_extra="$work/fx-non-qpk-pkg"
 cp -R "$fx_repo" "$fx_extra"
-mkdir -p "$fx_extra/packages/quickserve/src"
-cat > "$fx_extra/packages/quickserve/quickpack.yaml" <<'EOF'
+mkdir -p "$fx_extra/packages/server/src"
+cat > "$fx_extra/packages/server/quickpack.yaml" <<'EOF'
 package:
   name: quickserve
   version: 0.1.0
   license: Apache-2.0
 EOF
-cat > "$fx_extra/packages/quickserve/build.zig.zon" <<'EOF'
+cat > "$fx_extra/packages/server/build.zig.zon" <<'EOF'
 .{
     .name = .quickserve,
     .version = "0.1.0",
@@ -459,7 +459,7 @@ cat > "$fx_extra/packages/quickserve/build.zig.zon" <<'EOF'
     .paths = .{ "build.zig", "build.zig.zon", "src" },
 }
 EOF
-cat > "$fx_extra/packages/quickserve/build.zig" <<'EOF'
+cat > "$fx_extra/packages/server/build.zig" <<'EOF'
 const std = @import("std");
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
@@ -475,13 +475,13 @@ pub fn build(b: *std.Build) void {
     b.installArtifact(exe);
 }
 EOF
-cat > "$fx_extra/packages/quickserve/src/main.zig" <<'EOF'
+cat > "$fx_extra/packages/server/src/main.zig" <<'EOF'
 const qd = @import("quickdevice");
 pub fn main() void { _ = qd.device_ok; }
 EOF
-git -C "$fx_extra" add packages/quickserve
-git -C "$fx_extra" commit -q --no-gpg-sign -m "add quickserve outside qpk-paths.tsv"
-git -C "$fx_extra" archive --format=tar.gz HEAD -- LICENSE packages/quickserve packages/quickdevice \
+git -C "$fx_extra" add packages/server
+git -C "$fx_extra" commit -q --no-gpg-sign -m "add a package outside qpk-paths.tsv"
+git -C "$fx_extra" archive --format=tar.gz HEAD -- LICENSE packages/server packages/quickdevice \
   > "$work/t5f2-ok.tar.gz"
 env -C "$fx_extra" "$qpk_bin" publish --check --package quickserve --source-archive "$work/t5f2-ok.tar.gz" >/dev/null
 mkdir -p "$work/t5f2-bad" && tar -xzf "$work/t5f2-ok.tar.gz" -C "$work/t5f2-bad"

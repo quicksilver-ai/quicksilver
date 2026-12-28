@@ -1297,6 +1297,33 @@ const RequiredArchiveFiles = struct {
             }
         }
     }
+
+    /// Refuses a file of the archive that is not one of these files.
+    fn verifyNothingElse(
+        self: *const RequiredArchiveFiles,
+        a: Allocator,
+        dir_fd: fsopen.Fd,
+        dir_rel: []const u8,
+        archive_label: []const u8,
+    ) Error!void {
+        var it = fsopen.iterate(a, dir_fd) catch |err| return mapFsErr(err);
+        defer it.deinit();
+        while (it.next() catch |err| return mapFsErr(err)) |entry| {
+            const child_rel = try joinRel(a, dir_rel, entry.name);
+            defer a.free(child_rel);
+            if (entry.kind == .directory) {
+                var sub = fsopen.openDir(a, dir_fd, entry.name, .{ .source = .walk, .max_bytes = 0 }) catch |err| return mapFsErr(err);
+                defer sub.close();
+                try self.verifyNothingElse(a, sub.fd, child_rel, archive_label);
+            } else if (!self.paths.contains(child_rel)) {
+                std.debug.print(
+                    "qpk publish: {s} contains '{s}', which {s} does not list for this package\n",
+                    .{ archive_label, child_rel, manifest.QPK_PATHS_FILE },
+                );
+                return error.InvalidAsset;
+            }
+        }
+    }
 };
 
 fn joinRel(a: Allocator, prefix: []const u8, name: []const u8) Allocator.Error![]u8 {
@@ -1671,6 +1698,7 @@ pub fn verifySuppliedSourceArchive(
     pkg_version: []const u8,
     expected_tag: []const u8,
     is_scoped: bool,
+    closure_section: ?[]const u8,
     gitlinks: []const []const u8,
     stage_dir: []const u8,
     archive_path: []const u8,
@@ -1685,6 +1713,7 @@ pub fn verifySuppliedSourceArchive(
         pkg_version,
         expected_tag,
         is_scoped,
+        closure_section,
         gitlinks,
         stage_dir,
         archive_path,
@@ -1703,6 +1732,7 @@ fn verifySuppliedSourceArchiveWithLimits(
     pkg_version: []const u8,
     expected_tag: []const u8,
     is_scoped: bool,
+    closure_section: ?[]const u8,
     gitlinks: []const []const u8,
     stage_dir: []const u8,
     archive_path: []const u8,
@@ -1719,7 +1749,19 @@ fn verifySuppliedSourceArchiveWithLimits(
     var required: RequiredArchiveFiles = .{};
     defer required.deinit(a);
     const clean_rel = cleanOdbRel(pkg_rel);
-    try required.addOdbPath(a, odb_root.fd, clean_rel, clean_rel, gitlinks, "--source-archive");
+    const own_list: ?[][]u8 = if (closure_section) |section|
+        fetcher.commitFileListAlloc(a, odb_tree_root, section, clean_rel) catch |err| switch (err) {
+            fetcher.FetchError.OutOfMemory => return error.OutOfMemory,
+            else => return error.InvalidAsset,
+        }
+    else
+        null;
+    defer if (own_list) |list| manifest.freePathList(a, list);
+    if (own_list) |list| {
+        for (list) |rel| try required.addOdbPath(a, odb_root.fd, rel, rel, gitlinks, "--source-archive");
+    } else {
+        try required.addOdbPath(a, odb_root.fd, clean_rel, clean_rel, gitlinks, "--source-archive");
+    }
 
     // 1-2. Single verification owner: safe tar extraction + byte/mode parity against commit ODB
     //      + completeness of every committed file under pkg_rel (#1753, #1808).
@@ -1738,6 +1780,7 @@ fn verifySuppliedSourceArchiveWithLimits(
         reject_out,
     );
     defer unpack_dir.close();
+    if (own_list != null) try required.verifyNothingElse(a, unpack_dir.fd, "", "--source-archive");
 
     // 3. Manifest inside the unpacked archive must match package name, version, and tag.
     const arch_mpath = if (pkg_rel.len == 0 or std.mem.eql(u8, pkg_rel, "."))
@@ -1788,9 +1831,10 @@ fn verifySuppliedSourceArchiveWithLimits(
         error.NotStandalone => return error.NotStandalone,
         else => return error.IoFailed,
     };
-    for (ref_paths.items) |rp| {
+    // A package with its own list is complete by that list, which may name single files of a neighbour.
+    if (own_list == null) for (ref_paths.items) |rp| {
         try verifyOdbPathPresentInArchive(a, odb_root.fd, unpack_dir.fd, rp, gitlinks, "--source-archive");
-    }
+    };
     try verifyQpkPathsClosurePresentInArchive(a, odb_root.fd, unpack_dir.fd, pkg_rel, gitlinks);
 }
 
@@ -3257,7 +3301,7 @@ test "error-path: formatReleaseJsonAlloc, formatSha256SumsAlloc, parseSha256Sums
             } else |err| {
                 if (err == error.OutOfMemory) return error.OutOfMemory;
             }
-            if (verifySuppliedSourceArchive(alloc, io_h, p.repo_root_tree, p.rel, p.name, p.version, p.tag, true, &.{}, stage_root, "/nonexistent/src.tar.gz", .{ .path_override = "/nonexistent" })) |_| {} else |err| {
+            if (verifySuppliedSourceArchive(alloc, io_h, p.repo_root_tree, p.rel, p.name, p.version, p.tag, true, null, &.{}, stage_root, "/nonexistent/src.tar.gz", .{ .path_override = "/nonexistent" })) |_| {} else |err| {
                 if (err == error.OutOfMemory) return error.OutOfMemory;
             }
             if (buildDeterministicSourceArchive(alloc, io_h, ".", p.rel, p.commit, stage_root, "/nonexistent/out.tar.gz", .{ .path_override = "/nonexistent" })) |_| {} else |err| {
@@ -3322,6 +3366,7 @@ test "verifySuppliedSourceArchive accepts valid closure and rejects manifest mis
         "0.1.0",
         "demo-v0.1.0",
         true,
+        null,
         &.{},
         stage_ok,
         arc_abs,
@@ -3340,6 +3385,7 @@ test "verifySuppliedSourceArchive accepts valid closure and rejects manifest mis
             "0.2.0",
             "demo-v0.2.0",
             true,
+            null,
             &.{},
             stage_bad,
             arc_abs,
@@ -3380,6 +3426,67 @@ test "verifySuppliedSourceArchive accepts valid closure and rejects manifest mis
     defer _ = std.c.close(pkg_sub.fd);
     fsopen.tryChmodFd(pkg_sub.fd, 0o2755);
     try compareArchiveTreeToCommitOdb(a, sgid_d.fd, odb_d.fd, "", null, "--source-archive");
+}
+
+test "verifySuppliedSourceArchive compares a package that has its own list with that list" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    for ([_][]const u8{ "odb/packages/demo", "odb/packages/near/src", "odb/scripts" }) |dir| try tmp.dir.createDirPath(io, dir);
+    for ([_][2][]const u8{
+        .{ "odb/LICENSE", "Apache-2.0\n" },
+        .{ "odb/packages/demo/quickpack.yaml", "package:\n  name: demo\n  version: 0.1.0\n  license: Apache-2.0\n" },
+        .{ "odb/packages/demo/build.zig", "pub const near = \"../near/src/used.zig\";\npub const dir = \"../near\";\n" },
+        .{ "odb/packages/near/src/used.zig", "pub const used = 1;\n" },
+        .{ "odb/packages/near/src/unused.zig", "pub const unused = 1;\n" },
+        .{ "odb/scripts/qpk-paths.tsv", "qsrv_files\tLICENSE\nqsrv_files\tpackages/demo\nqsrv_files\tpackages/near/src/used.zig\n" },
+    }) |file| try tmp.dir.writeFile(io, .{ .sub_path = file[0], .data = file[1] });
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+    const odb = try std.fmt.allocPrint(a, "{s}/odb", .{root});
+    defer a.free(odb);
+
+    const Case = struct { files: []const []const u8, section: ?[]const u8, ok: bool };
+    for ([_]Case{
+        .{ .files = &.{ "LICENSE", "packages/demo", "packages/near/src/used.zig" }, .section = "qsrv_files", .ok = true },
+        // Without a list the whole neighbour is needed.
+        .{ .files = &.{ "LICENSE", "packages/demo", "packages/near/src/used.zig" }, .section = null, .ok = false },
+        .{ .files = &.{ "LICENSE", "packages/demo", "packages/near" }, .section = null, .ok = true },
+        .{ .files = &.{ "LICENSE", "packages/demo", "packages/near" }, .section = "qsrv_files", .ok = false },
+        .{ .files = &.{ "LICENSE", "packages/demo/quickpack.yaml", "packages/near/src/used.zig" }, .section = "qsrv_files", .ok = false },
+        // A commit whose table has no such section keeps the rule of whole neighbours.
+        .{ .files = &.{ "LICENSE", "packages/demo", "packages/near" }, .section = "quickdevice_files", .ok = true },
+    }, 0..) |case, i| {
+        const arc = try std.fmt.allocPrint(a, "{s}/demo-{d}.tar.gz", .{ root, i });
+        defer a.free(arc);
+        const stage = try std.fmt.allocPrint(a, "{s}/stage-{d}", .{ root, i });
+        defer a.free(stage);
+        var stage_d = try openTypedDir(a, stage, true);
+        stage_d.close();
+        var args: std.ArrayListUnmanaged([]const u8) = .empty;
+        defer args.deinit(a);
+        try args.appendSlice(a, &.{ "-czf", arc });
+        try args.appendSlice(a, case.files);
+        var made = try tools.run(a, io, .tar_create, .{ .cwd = .{ .path = odb }, .tool_args = args.items, .env_lookup = .{ .path_override = "/usr/bin:/bin" } });
+        defer made.deinit(a);
+        try std.testing.expect(runOk(made));
+        const got = verifySuppliedSourceArchive(a, io, odb, "packages/demo", "demo", "0.1.0", "demo-v0.1.0", true, case.section, &.{}, stage, arc, .{ .path_override = "/usr/bin:/bin" });
+        errdefer std.debug.print("case {d}\n", .{i});
+        if (case.ok) try got else try std.testing.expectError(error.InvalidAsset, got);
+    }
+
+    var odb_d = try openTypedDir(a, odb, false);
+    defer odb_d.close();
+    const runs = try qsgate.run(struct {
+        fn body(alloc: Allocator, fd: fsopen.Fd) !void {
+            var all: RequiredArchiveFiles = .{};
+            defer all.deinit(alloc);
+            try all.addOdbPath(alloc, fd, "", "", &.{}, "--source-archive");
+            try all.verifyNothingElse(alloc, fd, "", "--source-archive");
+        }
+    }.body, .{odb_d.fd});
+    try std.testing.expect(runs >= 2);
 }
 
 test "verifySuppliedSourceArchive (#1753): enforces entry/byte limits, sticky/setuid/setgid, and .git refusals" {
@@ -3426,6 +3533,7 @@ test "verifySuppliedSourceArchive (#1753): enforces entry/byte limits, sticky/se
             "0.1.0",
             "demo-v0.1.0",
             true,
+            null,
             &.{},
             stage_entries,
             arc_abs,
@@ -3452,6 +3560,7 @@ test "verifySuppliedSourceArchive (#1753): enforces entry/byte limits, sticky/se
             "0.1.0",
             "demo-v0.1.0",
             true,
+            null,
             &.{},
             stage_bytes,
             arc_abs,
@@ -3511,6 +3620,7 @@ test "verifySuppliedSourceArchive (#1753): enforces entry/byte limits, sticky/se
                 "0.1.0",
                 "demo-v0.1.0",
                 true,
+                null,
                 &.{},
                 stage_abs,
                 mode_arc,
@@ -3558,6 +3668,7 @@ test "verifySuppliedSourceArchive (#1753): enforces entry/byte limits, sticky/se
             "0.1.0",
             "demo-v0.1.0",
             true,
+            null,
             &.{},
             stage_git,
             git_arc,
@@ -3984,7 +4095,7 @@ test "error-path: sourceLayoutForPublish, buildAndVerifyAutoSourceArchive" {
     try std.testing.expect(runOk(mk_empty));
     try std.testing.expectError(
         error.InvalidAsset,
-        verifySuppliedSourceArchive(a, io, odb_abs, "packages/demo", "demo", "0.1.0", "demo-v0.1.0", true, &.{}, stage_abs, sup_empty_tar, .{}),
+        verifySuppliedSourceArchive(a, io, odb_abs, "packages/demo", "demo", "0.1.0", "demo-v0.1.0", true, null, &.{}, stage_abs, sup_empty_tar, .{}),
     );
 
     // 3c. Finding #2: gitlink inside pkg_rel refused; unrelated gitlink outside pkg_rel allowed.
@@ -4004,16 +4115,16 @@ test "error-path: sourceLayoutForPublish, buildAndVerifyAutoSourceArchive" {
     const pkg_gitlinks = [_][]const u8{"packages/demo/vendor/sub"};
     try std.testing.expectError(
         error.InvalidAsset,
-        verifySuppliedSourceArchive(a, io, odb_abs, "packages/demo", "demo", "0.1.0", "demo-v0.1.0", true, &pkg_gitlinks, stage_abs, sup_good_tar, .{}),
+        verifySuppliedSourceArchive(a, io, odb_abs, "packages/demo", "demo", "0.1.0", "demo-v0.1.0", true, null, &pkg_gitlinks, stage_abs, sup_good_tar, .{}),
     );
     const other_gitlinks = [_][]const u8{"packages/unrelated/sub"};
-    try verifySuppliedSourceArchive(a, io, odb_abs, "packages/demo", "demo", "0.1.0", "demo-v0.1.0", true, &other_gitlinks, stage_abs, sup_good_tar, .{});
+    try verifySuppliedSourceArchive(a, io, odb_abs, "packages/demo", "demo", "0.1.0", "demo-v0.1.0", true, null, &other_gitlinks, stage_abs, sup_good_tar, .{});
 
     // 3d. Finding #4: committed symlink inside pkg_rel refused on supplied archive.
     try tmp.dir.symLink(io, "quickpack.yaml", "odb/packages/demo/link.txt", .{});
     try std.testing.expectError(
         error.InvalidAsset,
-        verifySuppliedSourceArchive(a, io, odb_abs, "packages/demo", "demo", "0.1.0", "demo-v0.1.0", true, &.{}, stage_abs, sup_good_tar, .{}),
+        verifySuppliedSourceArchive(a, io, odb_abs, "packages/demo", "demo", "0.1.0", "demo-v0.1.0", true, null, &.{}, stage_abs, sup_good_tar, .{}),
     );
     try tmp.dir.deleteFile(io, "odb/packages/demo/link.txt");
 
@@ -4021,7 +4132,7 @@ test "error-path: sourceLayoutForPublish, buildAndVerifyAutoSourceArchive" {
     const runs = try qsgate.run(struct {
         fn body(alloc: Allocator, io_h: std.Io, odb_p: []const u8, st_p: []const u8, tar_p: []const u8) !void {
             _ = try sourceLayoutForPublish("packages/demo", true);
-            if (verifySuppliedSourceArchive(alloc, io_h, odb_p, "packages/demo", "demo", "0.1.0", "demo-v0.1.0", true, &.{}, st_p, tar_p, .{ .path_override = "/nonexistent" })) |_| {} else |err| {
+            if (verifySuppliedSourceArchive(alloc, io_h, odb_p, "packages/demo", "demo", "0.1.0", "demo-v0.1.0", true, null, &.{}, st_p, tar_p, .{ .path_override = "/nonexistent" })) |_| {} else |err| {
                 if (err == error.OutOfMemory) return err;
             }
             if (buildAndVerifyAutoSourceArchive(alloc, io_h, odb_p, odb_p, "packages/demo", "demo", "0123456789abcdef0123456789abcdef01234567", &.{}, st_p, .{ .path_override = "/nonexistent" })) |_| {} else |err| {
