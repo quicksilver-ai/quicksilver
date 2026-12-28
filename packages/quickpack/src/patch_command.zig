@@ -170,6 +170,8 @@ pub fn run(a: std.mem.Allocator, io: std.Io, gen: *const activation.Generation, 
     const remove = op == .remove;
     const path = if (edit) try std.fmt.allocPrint(a, "patches/{s}/{s}", .{ name, arg_path }) else try a.dupe(u8, arg_path);
     defer a.free(path);
+    // The manifest could not be read again with another path.
+    if (!remove and !manifest.isSafeSubdir(path)) return error.InvalidArgs;
     for (refs.items, 0..) |ref, i| {
         if (!eq(u8, ref.path, path)) continue;
         if (remove) {

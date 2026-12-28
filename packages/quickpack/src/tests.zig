@@ -63,6 +63,94 @@ comptime {
     _ = user_file_mod;
 }
 
+test "one path rule for the files that a manifest names" {
+    const a = std.testing.allocator;
+    const long: [513]u8 = @splat('a');
+    const cases = [_]struct { path: []const u8, ok: bool }{
+        .{ .path = "patches/fix.patch", .ok = true },
+        .{ .path = ".github/fix.patch", .ok = true },
+        .{ .path = "../fix.patch", .ok = false },
+        .{ .path = "a:b", .ok = false },
+        .{ .path = "a/.git/b", .ok = false },
+        .{ .path = "a/GIT~1/b", .ok = false },
+        .{ .path = &long, .ok = false },
+    };
+    for (cases) |case| {
+        inline for (.{
+            "patches:\n      - \"{s}\"",
+            "patches:\n      - path: \"{s}\"",
+            "patches:\n      - path: fix.patch\n        replace: \"{s}\"",
+            "adapter: \"{s}\"",
+            "adapter:\n      shim: \"{s}\"",
+        }) |form| {
+            const field = try std.fmt.allocPrint(a, form, .{case.path});
+            defer a.free(field);
+            const yaml = try std.fmt.allocPrint(a, "package:\n  name: app\nlibs:\n  dep:\n    source: path\n    path: dep\n    {s}\n", .{field});
+            defer a.free(yaml);
+            if (manifest.Manifest.parseFromYaml(a, yaml)) |m_val| {
+                var m = m_val;
+                m.deinit();
+                if (!case.ok) std.debug.print("accepted: {s}\n", .{field});
+                try std.testing.expect(case.ok);
+            } else |err| {
+                if (case.ok) return err;
+            }
+        }
+
+        const lock = try std.fmt.allocPrint(a,
+            \\version: 5
+            \\sections:
+            \\  cpu/linux/x86_64:
+            \\    backend: cpu
+            \\    os: linux
+            \\    arch: x86_64
+            \\    build_mode: no-build
+            \\    resolution: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+            \\    packages:
+            \\      dep:
+            \\        kind: libs
+            \\        source: path
+            \\        resolved: path:dep
+            \\        base_identity_sha256: qpk-base-inputs-v1:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+            \\        patches:
+            \\          - path: "{s}"
+            \\            sha256: cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
+            \\        install_path: .quickpack/libs/dep
+            \\        prepared_sha256: sha256-tree-v2:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd
+            \\        edges:
+            \\          - from: root:app
+            \\            want: head
+            \\
+        , .{case.path});
+        defer a.free(lock);
+        if (manifest.Lockfile.decodeForReader(a, lock)) |lf_val| {
+            var lf = lf_val;
+            lf.deinit();
+            try std.testing.expect(case.ok);
+        } else |err| {
+            if (case.ok) return err;
+        }
+
+        // `qpk patch add`: an allowed path gets as far as opening the file, which does not exist.
+        var m = try manifest.Manifest.parseFromYaml(a, "package:\n  name: app\nlibs:\n  dep:\n    source: path\n    path: dep\n");
+        defer m.deinit();
+        const added = @import("patch_command.zig").run(a, std.testing.io, undefined, &m, .add, "dep", case.path, undefined);
+        if (case.ok) {
+            try std.testing.expectError(error.NotFound, added);
+        } else if (added) |_| {
+            return error.TestUnexpectedResult;
+        } else |err| {
+            try std.testing.expect(err != error.NotFound);
+        }
+
+        if (!case.ok) {
+            var fs_calls: usize = 0;
+            try std.testing.expectError(patchsrc.Error.InvalidPatchPath, patchsrc.readWithHook(a, fsopen.CWD, case.path, &fs_calls));
+            try std.testing.expectEqual(@as(usize, 0), fs_calls);
+        }
+    }
+}
+
 test "manifest bin: parse, round-trip, and fail-closed validation" {
     const a = std.testing.allocator;
     const sample =
@@ -1552,46 +1640,21 @@ test "quickpack.transitive: 3-package DAG, diamond match, diamond conflict, 2-no
         .data = "pub const b_ver = \"1.3.0\";\n",
     });
 
-    const pkg_a_yaml = try std.fmt.allocPrint(
-        alloc,
-        "package:\n  name: pkg_a\n  version: 1.0.0\n  license: MIT\nlibs:\n  pkg_b:\n    source: path\n    path: {s}/repos/pkg_b\n    version: \"^1.2.0\"\n",
-        .{root},
-    );
-    defer alloc.free(pkg_a_yaml);
+    const pkg_a_yaml = "package:\n  name: pkg_a\n  version: 1.0.0\n  license: MIT\nlibs:\n  pkg_b:\n    source: path\n    path: ../pkg_b\n    version: \"^1.2.0\"\n";
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "repos/pkg_a/quickpack.yaml", .data = pkg_a_yaml });
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "repos/pkg_a/src/a.zig", .data = "pub const a = 1;\n" });
 
-    const pkg_c_yaml = try std.fmt.allocPrint(
-        alloc,
-        "package:\n  name: pkg_c\n  version: 1.0.0\n  license: MIT\nlibs:\n  pkg_b:\n    source: path\n    path: {s}/repos/pkg_b\n    version: \">=1.0.0 <1.5.0\"\n",
-        .{root},
-    );
-    defer alloc.free(pkg_c_yaml);
+    const pkg_c_yaml = "package:\n  name: pkg_c\n  version: 1.0.0\n  license: MIT\nlibs:\n  pkg_b:\n    source: path\n    path: ../pkg_b\n    version: \">=1.0.0 <1.5.0\"\n";
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "repos/pkg_c/quickpack.yaml", .data = pkg_c_yaml });
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "repos/pkg_c/src/c.zig", .data = "pub const c = 2;\n" });
 
-    const pkg_conflict_yaml = try std.fmt.allocPrint(
-        alloc,
-        "package:\n  name: pkg_conflict\n  version: 1.0.0\n  license: MIT\nlibs:\n  pkg_b:\n    source: path\n    path: {s}/repos/pkg_b\n    version: \"^2.0.0\"\n",
-        .{root},
-    );
-    defer alloc.free(pkg_conflict_yaml);
+    const pkg_conflict_yaml = "package:\n  name: pkg_conflict\n  version: 1.0.0\n  license: MIT\nlibs:\n  pkg_b:\n    source: path\n    path: ../pkg_b\n    version: \"^2.0.0\"\n";
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "repos/pkg_conflict/quickpack.yaml", .data = pkg_conflict_yaml });
 
-    const cyc_a_yaml = try std.fmt.allocPrint(
-        alloc,
-        "package:\n  name: cyc_a\n  version: 1.0.0\n  license: MIT\nlibs:\n  cyc_b:\n    source: path\n    path: {s}/repos/cyc_b\n    version: \"^1.0.0\"\n",
-        .{root},
-    );
-    defer alloc.free(cyc_a_yaml);
+    const cyc_a_yaml = "package:\n  name: cyc_a\n  version: 1.0.0\n  license: MIT\nlibs:\n  cyc_b:\n    source: path\n    path: ../cyc_b\n    version: \"^1.0.0\"\n";
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "repos/cyc_a/quickpack.yaml", .data = cyc_a_yaml });
 
-    const cyc_b_yaml = try std.fmt.allocPrint(
-        alloc,
-        "package:\n  name: cyc_b\n  version: 1.1.0\n  license: MIT\nlibs:\n  cyc_a:\n    source: path\n    path: {s}/repos/cyc_a\n    version: \"^1.0.0\"\n",
-        .{root},
-    );
-    defer alloc.free(cyc_b_yaml);
+    const cyc_b_yaml = "package:\n  name: cyc_b\n  version: 1.1.0\n  license: MIT\nlibs:\n  cyc_a:\n    source: path\n    path: ../cyc_a\n    version: \"^1.0.0\"\n";
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "repos/cyc_b/quickpack.yaml", .data = cyc_b_yaml });
 
     // 1. 3-package DAG + Diamond match (`app -> pkg_a -> pkg_b`, `app -> pkg_c -> pkg_b`).
@@ -9371,7 +9434,7 @@ test "#953: dep target: refused, triple-only Lock v4 sections, earlier-v4 policy
         defer alloc.free(data_p);
         try cwd.writeFile(io, .{ .sub_path = data_p, .data = pkg_name });
     }
-    const parent_yaml = try std.fmt.allocPrint(alloc,
+    const parent_yaml =
         \\package:
         \\  name: parent
         \\  version: 1.0.0
@@ -9379,11 +9442,10 @@ test "#953: dep target: refused, triple-only Lock v4 sections, earlier-v4 policy
         \\kernels:
         \\  trans_metal:
         \\    source: path
-        \\    path: {s}/trans_metal
+        \\    path: ../trans_metal
         \\    endpoints: [metal]
         \\
-    , .{pkgs_root});
-    defer alloc.free(parent_yaml);
+    ;
     const parent_m_path = try std.fmt.allocPrint(alloc, "{s}/parent/quickpack.yaml", .{pkgs_root});
     defer alloc.free(parent_m_path);
     try cwd.writeFile(io, .{ .sub_path = parent_m_path, .data = parent_yaml });
