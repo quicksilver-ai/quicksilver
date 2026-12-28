@@ -2996,6 +2996,7 @@ pub fn build(b: *std.Build) void {
         .root_module = kg_fusion_gen_mod,
     });
     const export_mlx_abi = b.option(bool, "export-mlx-abi", "Export drop-in mlx_* C ABI symbols alongside qs_ext_* (default false)") orelse false;
+    const strip_lib = b.option(bool, "strip", "Strip debug symbols from libquicksilver (default false)");
 
     // Production subset manifest assembled directly from each runtime owner's zero-import
     // `*_kernels.zig` file (zero copied lists in build.zig). Plain builds emit only the 32
@@ -5847,6 +5848,7 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/c_abi.zig"),
         .target = target,
         .optimize = optimize,
+        .strip = strip_lib,
         .link_libc = true,
         .imports = &.{
             .{ .name = "quicksilver", .module = qs_mod },
@@ -5857,6 +5859,7 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("packages/quickmlx/src/c_abi.zig"),
         .target = target,
         .optimize = optimize,
+        .strip = strip_lib,
         .link_libc = true,
         .imports = &.{
             .{ .name = "quicksilver", .module = qs_mod },

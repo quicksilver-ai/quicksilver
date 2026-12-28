@@ -3,6 +3,7 @@
 #
 #   bindings/mlx/build.sh --mlx-c <checkout> --python <python3> [--qs <libquicksilver.dylib>]
 #                         [--stock <oracle stage>] [--dtype-rules <tsv>] [--out <dir>] [--jobs N]
+#                         [--macos-min <X.Y>] [--quicksilver-commit <sha>]
 #
 # --mlx-c   a clean mlx-c checkout at the commit scripts/check-mlx-abi.sh pins (headers only).
 # --python  the Python the package is for; it must have nanobind 3.1.0 installed.
@@ -22,7 +23,7 @@
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 repo=$(cd "$here/../.." && pwd)
-mlxc="" python="" qs="" stock="" out="$here/build" rules="$repo/packages/quickmlx/src/dtype_rules.tsv" jobs=$(sysctl -n hw.ncpu 2>/dev/null || echo 4)
+mlxc="" python="" qs="" stock="" out="$here/build" rules="$repo/packages/quickmlx/src/dtype_rules.tsv" jobs=$(sysctl -n hw.ncpu 2>/dev/null || echo 4) macos_min="" qs_commit=""
 while [[ $# -gt 0 ]]; do
   case $1 in
     --mlx-c) mlxc=$2; shift 2 ;;
@@ -32,9 +33,17 @@ while [[ $# -gt 0 ]]; do
     --out) out=$2; [[ -n $out ]] || { echo "build.sh: --out must not be empty" >&2; exit 2; }; shift 2 ;;
     --dtype-rules) rules=$2; shift 2 ;;
     --jobs) jobs=$2; shift 2 ;;
+    --macos-min) macos_min=$2; shift 2 ;;
+    --quicksilver-commit) qs_commit=$2; shift 2 ;;
     *) echo "build.sh: unknown argument $1" >&2; exit 2 ;;
   esac
 done
+if [[ -n $macos_min && ! $macos_min =~ ^[0-9]+\.[0-9]+$ ]]; then
+  echo "build.sh: --macos-min must match X.Y (got '$macos_min')" >&2; exit 2
+fi
+if [[ -n $qs_commit && ! $qs_commit =~ ^[0-9a-f]{40}$ ]]; then
+  echo "build.sh: --quicksilver-commit must be a 40-char lowercase hex SHA (got '$qs_commit')" >&2; exit 2
+fi
 [[ -n $mlxc && -n $python ]] || { sed -n 2,17p "$0" >&2; exit 2; }
 [[ -n $qs || -n $stock ]] || { echo "build.sh: give --qs and/or --stock" >&2; exit 2; }
 
@@ -86,6 +95,11 @@ else
 fi
 common=(-std=c++20 -O2 -fPIC -fvisibility=hidden -fno-strict-aliasing -fno-stack-protector
   -DNB_DOMAIN=mlx -I"$py_inc" -I"$nb/include" -I"$nb/ext/robin_map/include")
+link_flags=()
+if [[ -n $macos_min ]]; then
+  common+=("-mmacosx-version-min=$macos_min")
+  link_flags+=("-mmacosx-version-min=$macos_min")
+fi
 # vendor/mlx/fft.h includes "array.h" relative to itself; the last -I resolves it to ours.
 layer=("${common[@]}" -I"$here/include" -I"$here/vendor" -I"$here/src" -I"$out/gen" -I"$mlxc" -I"$here/include/mlx"
   -Wno-deprecated-declarations)
@@ -133,7 +147,7 @@ while IFS=$'\t' read -r _ o _; do objs+=("$o"); done < "$jobs_file"
 # libquicksilver directly is not possible: it exports ___dso_handle, which the linker then
 # binds instead of the extension's own (C++ static destructors fail to link).
 core="$obj/core$ext"
-clang++ -bundle -o "$core" "${objs[@]}" -Wl,@"$nb/cmake/darwin-ld-cpython.sym"
+clang++ -bundle "${link_flags[@]+"${link_flags[@]}"}" -o "$core" "${objs[@]}" -Wl,@"$nb/cmake/darwin-ld-cpython.sym"
 
 # package <backend> <version> <lib dir> <libs...>: <out>/<backend>/mlx and its mlx-<version>.dist-info,
 # so importlib.metadata.version("mlx") reports the version mx.__version__ reports.
@@ -159,13 +173,27 @@ package() {
     cp "$repo/LICENSE" "$pkg/LICENSE"
     cp "$repo/THIRD-PARTY-MLX.txt" "$pkg/THIRD-PARTY-MLX.txt"
   fi
-  printf 'Metadata-Version: 2.1\nName: mlx\nVersion: %s\nSummary: MLX Python API over the mlx-c ABI (%s)\n' \
-    "$version" "$backend" > "$di/METADATA"
+  {
+    printf 'Metadata-Version: 2.1\nName: mlx\nVersion: %s\nSummary: MLX Python API over the mlx-c ABI (%s)\n' \
+      "$version" "$backend"
+    if [[ $backend == qs && -n $qs_commit ]]; then
+      printf 'Project-URL: Quicksilver-Commit, https://github.com/quicksilver-ai/quicksilver/commit/%s\n' "$qs_commit"
+      printf '\nBuilt from quicksilver-ai/quicksilver commit %s.\n' "$qs_commit"
+    fi
+  } > "$di/METADATA"
   echo mlx > "$di/top_level.txt"
   # WHEEL makes the dist-info complete for installers and `pip check` (PEP 427). The extension
   # is built for this interpreter and platform, so the package is not pure Python.
+  local wheel_tag
+  if [[ -n $macos_min ]]; then
+    local py_tag
+    py_tag=$("$python" -I -c 'import sys; print("cp%d%d" % sys.version_info[:2])')
+    wheel_tag="${py_tag}-${py_tag}-macosx_${macos_min//./_}_$(uname -m)"
+  else
+    wheel_tag=$("$python" -I -c 'import sysconfig,sys; v="cp%d%d"%sys.version_info[:2]; p=sysconfig.get_platform().replace("-","_").replace(".","_"); print(f"{v}-{v}-{p}")')
+  fi
   printf 'Wheel-Version: 1.0\nGenerator: bindings/mlx/build.sh\nRoot-Is-Purelib: false\nTag: %s\n' \
-    "$("$python" -I -c 'import sysconfig,sys; v="cp%d%d"%sys.version_info[:2]; p=sysconfig.get_platform().replace("-","_").replace(".","_"); print(f"{v}-{v}-{p}")')" > "$di/WHEEL"
+    "$wheel_tag" > "$di/WHEEL"
   (cd "$out/$backend" && find mlx "$(basename "$di")" -type f | LC_ALL=C sort | sed 's/$/,,/') > "$di/RECORD"
   echo "build.sh: $pkg ($version)"
 }
