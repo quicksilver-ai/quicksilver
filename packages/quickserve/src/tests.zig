@@ -8541,3 +8541,359 @@ test "sse (#1826): row 4 engine cancel during stream emits cancelled finish_reas
         try std.testing.expect(std.mem.indexOf(u8, log_buf.buf.items, "finish=cancelled") != null);
     }
 }
+
+// ── The life of a connection (#1969) ────────────────────────────────────────
+
+/// A server with the fake engine, for tests of slow, stopped and normal clients.
+const ConnServer = struct {
+    fake: FakeEngineState,
+    host: qs.EngineHost,
+    tok: qs.Tokenizer,
+    srv: qs.HttpServer,
+    thread: std.Thread,
+
+    fn start(self: *ConnServer, mode: FakeEngineMode, config: qs.ServerConfig) !void {
+        const gpa = std.testing.allocator;
+        const io = std.testing.io;
+        self.fake = .{ .gpa = gpa, .io = io, .initial_mode = mode };
+        g_fake_state = &self.fake;
+        errdefer g_fake_state = null;
+        self.host = try qs.EngineHost.open(gpa, &fake_engine_table, .{ .model_dir = "m", .served_model_name = "conn-model" }, 1700000000, null);
+        errdefer self.host.close();
+        self.tok = makeMockTokenizerFor(&self.fake);
+        errdefer self.tok.deinit();
+        var cfg = config;
+        cfg.port = 0;
+        if (cfg.diag_sink == null) cfg.diag_sink = &g_quiet_sink;
+        self.srv = try qs.HttpServer.bind(gpa, io, &self.host, &self.tok, cfg);
+        errdefer self.srv.deinit();
+        self.thread = try std.Thread.spawn(.{}, qs.HttpServer.serve, .{&self.srv});
+    }
+
+    fn stop(self: *ConnServer) void {
+        self.srv.stop();
+        self.thread.join();
+        self.srv.deinit();
+        self.tok.deinit();
+        self.host.close();
+        g_fake_state = null;
+    }
+
+    fn port(self: *const ConnServer) u16 {
+        return self.srv.boundPort();
+    }
+
+    fn liveConnections(self: *ConnServer) u32 {
+        self.srv.mu.lockUncancelable(std.testing.io);
+        defer self.srv.mu.unlock(std.testing.io);
+        return self.srv.active_connections;
+    }
+
+    fn waitForConnections(self: *ConnServer, want: u32) !void {
+        const deadline_ms = testNowMs() + 5_000;
+        while (self.liveConnections() != want) {
+            if (testNowMs() >= deadline_ms) return error.TestUnexpectedResult;
+            testSleepMs(2);
+        }
+    }
+
+    /// Gives every open connection a small send buffer, so that a client that does not read soon stops its writes.
+    fn shrinkSendBuffers(self: *ConnServer) !void {
+        self.srv.mu.lockUncancelable(std.testing.io);
+        defer self.srv.mu.unlock(std.testing.io);
+        for (self.srv.live_sockets.items) |conn| try setSocketBuffer(conn.fd, std.c.SO.SNDBUF);
+    }
+
+    fn waitHealthy(self: *ConnServer, limit_ms: i64) !void {
+        const deadline_ms = testNowMs() + limit_ms;
+        while (testNowMs() < deadline_ms) : (testSleepMs(20)) {
+            var r = sendRawHttp(std.testing.allocator, std.testing.io, self.port(), "GET", "/health", null, null) catch continue;
+            defer r.deinit(std.testing.allocator);
+            if (r.status == 200) return;
+        }
+        return error.TestUnexpectedResult;
+    }
+};
+
+fn testNowMs() i64 {
+    return std.Io.Clock.awake.now(std.testing.io).toMilliseconds();
+}
+
+fn testSleepMs(ms: i64) void {
+    std.testing.io.sleep(std.Io.Duration.fromMilliseconds(ms), .awake) catch {};
+}
+
+fn setSocketBuffer(fd: std.c.fd_t, option: u32) !void {
+    const bytes: c_int = 4096;
+    if (std.c.setsockopt(fd, std.c.SOL.SOCKET, option, &bytes, @sizeOf(c_int)) != 0) return error.TestUnexpectedResult;
+}
+
+const ConnClient = struct {
+    fd: std.c.fd_t,
+
+    fn open(port: u16, small_buffer: bool) !ConnClient {
+        const fd = std.c.socket(std.c.AF.INET, std.c.SOCK.STREAM, 0);
+        if (fd < 0) return error.TestUnexpectedResult;
+        errdefer _ = std.c.close(fd);
+        if (small_buffer) try setSocketBuffer(fd, std.c.SO.RCVBUF);
+        const addr: std.c.sockaddr.in = .{ .port = std.mem.nativeToBig(u16, port), .addr = std.mem.nativeToBig(u32, 0x7f000001) };
+        if (std.c.connect(fd, @ptrCast(&addr), @sizeOf(std.c.sockaddr.in)) != 0) return error.TestUnexpectedResult;
+        return .{ .fd = fd };
+    }
+
+    fn close(self: ConnClient) void {
+        _ = std.c.close(self.fd);
+    }
+
+    fn sendAll(self: ConnClient, bytes: []const u8) !void {
+        var off: usize = 0;
+        while (off < bytes.len) {
+            const rc = std.c.send(self.fd, bytes[off..].ptr, bytes.len - off, std.posix.MSG.NOSIGNAL);
+            if (rc <= 0) return error.ClientSendFailed;
+            off += @intCast(rc);
+        }
+    }
+
+    /// Reads until the server closes or `timeout_ms` has passed.
+    fn readAll(self: ConnClient, timeout_ms: i32) ![]u8 {
+        return readWithPollTimeout(std.testing.allocator, self.fd, timeout_ms);
+    }
+
+    /// Sends requests and never reads, until the server takes no more or closes.
+    fn sendUntilBlocked(self: ConnClient) !void {
+        const one = "GET /v1/models HTTP/1.1\r\nHost: x\r\n\r\n";
+        var sent: usize = 0;
+        while (sent < 256 * 1024 * 1024) {
+            var pfd = [_]std.posix.pollfd{.{ .fd = self.fd, .events = std.posix.POLL.OUT, .revents = 0 }};
+            if (try std.posix.poll(&pfd, 100) == 0) return;
+            const at = sent % one.len;
+            const rc = std.c.send(self.fd, one[at..].ptr, one.len - at, std.posix.MSG.DONTWAIT | std.posix.MSG.NOSIGNAL);
+            if (rc < 0) {
+                if (std.posix.errno(rc) == .AGAIN) continue;
+                return;
+            }
+            sent += @intCast(rc);
+        }
+        return error.TestUnexpectedResult;
+    }
+};
+
+test "connection (#1969): a client that sends its whole body first gets every refusal" {
+    const gpa = std.testing.allocator;
+    var server: ConnServer = undefined;
+    try server.start(.normal, .{ .api_key = "secret-key" });
+    defer server.stop();
+
+    const body = try gpa.alloc(u8, 5 * 1024 * 1024);
+    defer gpa.free(body);
+    @memset(body, 'x');
+    const good_key = "Authorization: Bearer secret-key\r\n";
+    const small = 2 * 1024 * 1024;
+    for ([_]struct { status: []const u8, target: []const u8, auth: []const u8, len: usize }{
+        .{ .status = "401", .target = "/v1/completions", .auth = "", .len = small },
+        .{ .status = "404", .target = "/v1/nothing", .auth = good_key, .len = small },
+        .{ .status = "405", .target = "/v1/models", .auth = good_key, .len = small },
+        .{ .status = "501", .target = "/v1/chat/completions", .auth = good_key, .len = small },
+        .{ .status = "413", .target = "/v1/completions", .auth = good_key, .len = body.len },
+    }) |c| for (0..3) |_| {
+        errdefer std.debug.print("lost the {s}\n", .{c.status});
+        const client = try ConnClient.open(server.port(), false);
+        defer client.close();
+        var head_buf: [256]u8 = undefined;
+        try client.sendAll(try std.fmt.bufPrint(&head_buf, "POST {s} HTTP/1.1\r\nHost: x\r\n{s}Content-Length: {d}\r\n\r\n", .{ c.target, c.auth, c.len }));
+        try client.sendAll(body[0..c.len]);
+        const raw = try client.readAll(5_000);
+        defer gpa.free(raw);
+        try std.testing.expect(raw.len > 12);
+        try std.testing.expectEqualStrings(c.status, raw["HTTP/1.1 ".len..][0..3]);
+        try std.testing.expect(std.mem.endsWith(u8, raw, "}}\n"));
+    };
+}
+
+test "connection (#1969): a client over the connection limit that sends its whole body first gets the 503" {
+    const gpa = std.testing.allocator;
+    var server: ConnServer = undefined;
+    try server.start(.normal, .{ .max_connections = 1 });
+    defer server.stop();
+    const holder = try ConnClient.open(server.port(), false);
+    defer holder.close();
+    try server.waitForConnections(1);
+
+    const body = try gpa.alloc(u8, 2 * 1024 * 1024);
+    defer gpa.free(body);
+    @memset(body, 'x');
+    for (0..3) |_| {
+        const client = try ConnClient.open(server.port(), false);
+        defer client.close();
+        var head_buf: [128]u8 = undefined;
+        try client.sendAll(try std.fmt.bufPrint(&head_buf, "POST /v1/completions HTTP/1.1\r\nHost: x\r\nContent-Length: {d}\r\n\r\n", .{body.len}));
+        try client.sendAll(body);
+        const raw = try client.readAll(5_000);
+        defer gpa.free(raw);
+        try std.testing.expect(std.mem.startsWith(u8, raw, "HTTP/1.1 503"));
+        try std.testing.expect(std.mem.indexOf(u8, raw, "server_busy") != null);
+    }
+}
+
+test "connection (#1969): a slow HTTP/1.0 client gets its whole stream" {
+    const gpa = std.testing.allocator;
+    var server: ConnServer = undefined;
+    try server.start(.normal, .{});
+    defer server.stop();
+    server.fake.prefill_delay_ns = 200 * std.time.ns_per_ms;
+
+    const client = try ConnClient.open(server.port(), false);
+    defer client.close();
+    const body = "{\"model\":\"conn-model\",\"prompt\":\"hello\",\"stream\":true}";
+    try client.sendAll(std.fmt.comptimePrint("POST /v1/completions HTTP/1.0\r\nContent-Length: {d}\r\n\r\n{s}", .{ body.len, body }));
+    // Some old clients end the body with an extra line end. It arrives while the request runs, so qsrv does not read it.
+    testSleepMs(50);
+    try client.sendAll("\r\n");
+    testSleepMs(600);
+    const raw = try client.readAll(5_000);
+    defer gpa.free(raw);
+    try std.testing.expect(std.mem.endsWith(u8, raw, "data: [DONE]\n\n"));
+}
+
+test "connection (#1969): clients that never read lose their slots after the write limit" {
+    var server: ConnServer = undefined;
+    try server.start(.normal, .{ .max_connections = 2, .write_stall_timeout_ms = 200, .shutdown_drain_ms = 200 });
+    defer server.stop();
+
+    const first = try ConnClient.open(server.port(), true);
+    defer first.close();
+    const second = try ConnClient.open(server.port(), true);
+    defer second.close();
+    try server.waitForConnections(2);
+    try server.shrinkSendBuffers();
+    try first.sendUntilBlocked();
+    try second.sendUntilBlocked();
+    try server.waitHealthy(5_000);
+}
+
+test "connection (#1969): a stream that its client does not read is cancelled after the write limit" {
+    var log_buf: CaptureLogBuf = .{ .gpa = std.testing.allocator };
+    defer log_buf.deinit();
+    var log_sink = log_buf.sink();
+    var server: ConnServer = undefined;
+    try server.start(.hold_until_cancel, .{ .write_stall_timeout_ms = 200, .shutdown_drain_ms = 200, .sse_keep_alive_ms = 1, .diag_sink = &log_sink });
+    var stopped = false;
+    defer if (!stopped) server.stop();
+
+    const client = try ConnClient.open(server.port(), true);
+    defer client.close();
+    try server.waitForConnections(1);
+    try server.shrinkSendBuffers();
+    const body = "{\"model\":\"conn-model\",\"prompt\":\"go\",\"stream\":true}";
+    try client.sendAll(std.fmt.comptimePrint("POST /v1/completions HTTP/1.1\r\nHost: x\r\nContent-Length: {d}\r\n\r\n{s}", .{ body.len, body }));
+    // The fake engine ends the request itself after `WAIT_TIMEOUT_MS`, which is later than this.
+    const deadline_ms = testNowMs() + 10_000;
+    while (server.liveConnections() != 0) : (testSleepMs(10)) {
+        if (testNowMs() >= deadline_ms) return error.TestUnexpectedResult;
+    }
+    try server.fake.expectNoWaitTimeout();
+    server.stop();
+    stopped = true;
+    try std.testing.expect(std.mem.indexOf(u8, log_buf.buf.items, "finish=disconnected") != null);
+}
+
+test "connection (#1969): a client that reads slowly for longer than every limit gets the whole answer" {
+    const gpa = std.testing.allocator;
+    var server: ConnServer = undefined;
+    try server.start(.normal, .{
+        .head_read_timeout_ms = 1_000,
+        .body_idle_timeout_ms = 1_000,
+        .body_total_timeout_ms = 1_000,
+        .keep_alive_idle_timeout_ms = 1_000,
+        .write_stall_timeout_ms = 1_000,
+        .finish_idle_timeout_ms = 200,
+        .finish_total_timeout_ms = 400,
+    });
+    defer server.stop();
+
+    const client = try ConnClient.open(server.port(), true);
+    defer client.close();
+    try server.waitForConnections(1);
+    try server.shrinkSendBuffers();
+    const text: [60_000]u8 = @splat('a');
+    var head_buf: [160]u8 = undefined;
+    try client.sendAll(try std.fmt.bufPrint(&head_buf, "POST /tokenize HTTP/1.1\r\nHost: x\r\nConnection: close\r\nContent-Length: {d}\r\n\r\n{{\"content\":\"", .{text.len + "{\"content\":\"\"}".len}));
+    try client.sendAll(&text);
+    try client.sendAll("\"}");
+
+    const t0_ms = testNowMs();
+    var raw: std.ArrayList(u8) = .empty;
+    defer raw.deinit(gpa);
+    var chunk: [4096]u8 = undefined;
+    while (true) {
+        const rc = std.c.read(client.fd, &chunk, chunk.len);
+        if (rc <= 0) break;
+        try raw.appendSlice(gpa, chunk[0..@intCast(rc)]);
+        testSleepMs(50);
+    }
+    try std.testing.expect(testNowMs() - t0_ms > 1_500);
+    const sep = std.mem.indexOf(u8, raw.items, "\r\n\r\n") orelse return error.TestUnexpectedResult;
+    const answer = try std.json.parseFromSlice(std.json.Value, gpa, raw.items[sep + 4 ..], .{});
+    defer answer.deinit();
+    try std.testing.expectEqual(text.len, answer.value.object.get("tokens").?.array.items.len);
+}
+
+test "connection (#1969): a stream that is silent for longer than the write limit goes on" {
+    const gpa = std.testing.allocator;
+    var server: ConnServer = undefined;
+    try server.start(.normal, .{ .write_stall_timeout_ms = 100 });
+    defer server.stop();
+    server.fake.prefill_delay_ns = 500 * std.time.ns_per_ms;
+
+    var r = try sendRawHttp(gpa, std.testing.io, server.port(), "POST", "/v1/completions", "{\"model\":\"conn-model\",\"prompt\":\"hi\",\"stream\":true}", null);
+    defer r.deinit(gpa);
+    try std.testing.expectEqual(@as(u16, 200), r.status);
+    try std.testing.expect(std.mem.indexOf(u8, r.body, "[DONE]") != null);
+}
+
+test "connection (#1969): a body that sends one byte before each pause limit ends at the total limit" {
+    const gpa = std.testing.allocator;
+    var server: ConnServer = undefined;
+    try server.start(.normal, .{ .body_idle_timeout_ms = 2_000, .body_total_timeout_ms = 500 });
+    defer server.stop();
+
+    const client = try ConnClient.open(server.port(), false);
+    defer client.close();
+    try client.sendAll("POST /v1/completions HTTP/1.1\r\nHost: x\r\nContent-Length: 1000\r\n\r\n");
+    var answered = false;
+    for (0..60) |_| {
+        try client.sendAll("x");
+        var pfd = [_]std.posix.pollfd{.{ .fd = client.fd, .events = std.posix.POLL.IN, .revents = 0 }};
+        if (try std.posix.poll(&pfd, 50) > 0) {
+            answered = true;
+            break;
+        }
+    }
+    try std.testing.expect(answered);
+    const raw = try client.readAll(5_000);
+    defer gpa.free(raw);
+    try std.testing.expect(std.mem.startsWith(u8, raw, "HTTP/1.1 408"));
+}
+
+test "connection (#1969): stop() during the error answer to a body does not lose the answer" {
+    const gpa = std.testing.allocator;
+    var server: ConnServer = undefined;
+    try server.start(.normal, .{ .max_body_bytes = 1024 });
+    defer server.stop();
+
+    const body = try gpa.alloc(u8, 5 * 1024 * 1024);
+    defer gpa.free(body);
+    @memset(body, 'x');
+    const client = try ConnClient.open(server.port(), false);
+    defer client.close();
+    var head_buf: [128]u8 = undefined;
+    try client.sendAll(try std.fmt.bufPrint(&head_buf, "POST /v1/completions HTTP/1.1\r\nHost: x\r\nContent-Length: {d}\r\n\r\n", .{body.len}));
+    var pfd = [_]std.posix.pollfd{.{ .fd = client.fd, .events = std.posix.POLL.IN, .revents = 0 }};
+    try std.testing.expectEqual(@as(usize, 1), try std.posix.poll(&pfd, 5_000));
+    server.srv.stop();
+    try client.sendAll(body);
+    const raw = try client.readAll(5_000);
+    defer gpa.free(raw);
+    try std.testing.expect(std.mem.startsWith(u8, raw, "HTTP/1.1 413"));
+    try std.testing.expect(std.mem.endsWith(u8, raw, "}}\n"));
+}
