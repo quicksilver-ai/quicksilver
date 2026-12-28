@@ -8835,17 +8835,18 @@ test "connection (#1969): a stream that its client does not read is cancelled af
 
 test "connection (#1969): a client that reads slowly for longer than every limit gets the whole answer" {
     const gpa = std.testing.allocator;
-    // Larger than the socket buffers, so qsrv waits for the client again and again.
-    const model_name = try gpa.alloc(u8, 2 * 1024 * 1024);
+    // Larger than the socket buffers, so qsrv waits for the client again and again. One such wait took up to 500 ms on
+    // macOS, because the kernel reports what the client has read only in large steps. The limits are well above that.
+    const model_name = try gpa.alloc(u8, 4 * 1024 * 1024);
     defer gpa.free(model_name);
     @memset(model_name, 'm');
     var server: ConnServer = undefined;
     try server.startNamed(model_name, .normal, .{
-        .head_read_timeout_ms = 500,
-        .body_idle_timeout_ms = 500,
-        .body_total_timeout_ms = 500,
-        .keep_alive_idle_timeout_ms = 500,
-        .write_stall_timeout_ms = 500,
+        .head_read_timeout_ms = 2_000,
+        .body_idle_timeout_ms = 2_000,
+        .body_total_timeout_ms = 2_000,
+        .keep_alive_idle_timeout_ms = 2_000,
+        .write_stall_timeout_ms = 2_000,
         .finish_idle_timeout_ms = 200,
         .finish_total_timeout_ms = 400,
     });
@@ -8857,7 +8858,7 @@ test "connection (#1969): a client that reads slowly for longer than every limit
     const t0_ms = testNowMs();
     const raw = try client.readSlowly(15);
     defer gpa.free(raw);
-    try std.testing.expect(testNowMs() - t0_ms > 1_500);
+    try std.testing.expect(testNowMs() - t0_ms > 3_000);
     try std.testing.expect(std.mem.indexOf(u8, raw, model_name) != null);
     try std.testing.expect(std.mem.endsWith(u8, raw, "}]}\n"));
 }

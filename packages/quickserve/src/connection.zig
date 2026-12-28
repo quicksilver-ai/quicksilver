@@ -198,7 +198,9 @@ pub const Connection = struct {
         n.* += 1;
     }
 
-    /// Sends at least one byte, or fails after `write_stall_ms` in which the client took none.
+    /// Sends at least one byte, or fails after `write_stall_ms` in which the socket took none. The kernel reports what a
+    /// slow client has read only in large steps (up to about 440 KB measured on macOS), so a much shorter limit than the
+    /// default would also cut clients that do read.
     fn send(self: *Connection, iov: []const std.posix.iovec_const) error{WriteFailed}!usize {
         if (self.write_failed) return error.WriteFailed;
         errdefer self.write_failed = true;
@@ -225,8 +227,8 @@ pub const Connection = struct {
             if (was_writable) self.io.sleep(std.Io.Duration.fromMilliseconds(5), .awake) catch {};
             const wait_ms = self.leftMs(deadline_ns);
             if (wait_ms == 0) return error.WriteFailed;
-            if (!(self.poll(std.posix.POLL.OUT, wait_ms) catch return error.WriteFailed)) return error.WriteFailed;
-            was_writable = true;
+            // At the limit the loop still tries once more: Linux can take bytes before `poll` says so.
+            was_writable = self.poll(std.posix.POLL.OUT, wait_ms) catch return error.WriteFailed;
         }
     }
 };
