@@ -529,7 +529,9 @@ def edit_during_the_install_stays(p: Project) -> None:
     manifest = p.dir / "quickpack.yaml"
     p.depend("a", f"echo '# saved in between' >> {manifest}; {BUILD}")
     p.ok("approve", "a")
-    p.ok("install", f"path:{p.package('b')}")
+    # A spec alone installs only its own package, so `a` is named too.
+    p.ok("install", "a", f"path:{p.package('b')}")
+    assert p.file("a", "marker").exists(), "a was not built, so nothing saved the file in between"
     text = manifest.read_text()
     assert "# saved in between\n" in text and "pkg-b" in text, text
     p.ok("list")
