@@ -471,7 +471,7 @@ pub fn resolveLibraryPathAlloc(
 // ── Build Commands & Per-OS Build Specs (#1274) ──────────────────────────────
 
 /// Text from a manifest, for the screen: print it with `{f}`. Everything except printable ASCII is
-/// written as a visible escape.
+/// written as a visible escape, and a backslash is doubled, so two texts never look the same.
 pub const ScreenText = struct {
     text: []const u8,
 
@@ -482,7 +482,8 @@ pub const ScreenText = struct {
                 '\n' => try w.writeAll("\\n"),
                 '\t' => try w.writeAll("\\t"),
                 0x08 => try w.writeAll("\\b"),
-                0x20...0x7e => try w.writeByte(b),
+                '\\' => try w.writeAll("\\\\"),
+                0x20...'\\' - 1, '\\' + 1...0x7e => try w.writeByte(b),
                 else => try w.print("\\x{x:0>2}", .{b}),
             }
         }
@@ -611,7 +612,7 @@ pub const BuildCommandView = union(enum) {
                     }
                     try w.writeByte('"');
                     for (arg) |*c| {
-                        if (c.* == '"' or c.* == '\\') try w.writeByte('\\');
+                        if (c.* == '"') try w.writeByte('\\');
                         try w.print("{f}", .{ScreenText{ .text = c[0..1] }});
                     }
                     try w.writeByte('"');
@@ -867,7 +868,7 @@ pub const BuildSpec = union(enum) {
         }
     }
 
-    pub fn hashTagged(self: *const BuildSpec, h:*std.crypto.hash.sha2.Sha256, tag: []const u8) void {
+    pub fn hashTagged(self: *const BuildSpec, h: *std.crypto.hash.sha2.Sha256, tag: []const u8) void {
         switch (self.*) {
             .direct => |*c| c.hashTagged(h, tag),
             .by_os => |*m| {
@@ -5697,6 +5698,9 @@ test "a command has one form on the screen" {
         defer std.testing.allocator.free(shown);
         for (shown) |b| try std.testing.expect(b >= 0x20 and b < 0x7f);
     }
+    try std.testing.expectFmt("a\\nb", "{f}", .{BuildCommandView{ .shell = "a\nb" }});
+    try std.testing.expectFmt("a\\\\nb", "{f}", .{BuildCommandView{ .shell = "a\\nb" }});
+    try std.testing.expectFmt("[\"a\\nb\", \"a\\\\nb\"]", "{f}", .{BuildCommandView{ .exec = &.{ "a\nb", "a\\nb" } }});
     var spec: BuildSpec = .{ .by_os = .{} };
     defer spec.deinit(std.testing.allocator);
     spec.by_os.macos = .{ .shell = try std.testing.allocator.dupe(u8, "make a\nmake b") };
