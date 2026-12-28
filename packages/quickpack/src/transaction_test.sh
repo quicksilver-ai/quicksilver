@@ -497,3 +497,82 @@ if [[ -n "$read_only_bad" ]]; then
   echo "read-only folders:$read_only_bad" >&2
   exit 1
 fi
+
+# `qpk verify` finds everything that install, rollback and recovery refuse: a package that the lock
+# does not name, a file between the packages, and a link that leads out of its package.
+mkdir "$work/verify-extra"
+cd "$work/verify-extra"
+mkdir -p pkgs/kept
+cp ../upstream-license pkgs/kept/LICENSE
+echo kept > pkgs/kept/data
+printf 'package:\n  name: kept\n  version: 0.1.0\n  kind: lib\n  license: MIT\n' > pkgs/kept/quickpack.yaml
+"$qpk" init verify-extra
+"$qpk" add path:pkgs/kept
+"$qpk" verify
+verify_bad=''
+refused_by_verify() {
+  local out status=0
+  out=$("$qpk" verify 2>&1) || status=$?
+  printf '%s\n' "$out"
+  if [[ $status -eq 0 ]] || ! grep -Fq "$2" <<< "$out"; then verify_bad+=" $1"; fi
+}
+mkdir -p .quickpack/libs/extra
+echo x > .quickpack/libs/extra/data
+refused_by_verify extra-package "libs/extra"
+rm -r .quickpack/libs/extra
+mkdir -p .quickpack/kernels
+echo x > .quickpack/kernels/stray
+refused_by_verify stray-file "kernels/stray"
+rm .quickpack/kernels/stray
+"$qpk" verify
+
+# qpk 0.6.0 can have published a work folder. Every command that makes a new store drops it, a
+# rollback to that store still works, and a file of the Finder is no error.
+leave_work_folder() {
+  mkdir -p .quickpack/.staging/build-old-1/left
+  echo x > .quickpack/.staging/build-old-1/left/file
+  chmod 555 .quickpack/.staging/build-old-1/left
+}
+leave_work_folder
+refused_by_verify work-folder "unexpected entry '.staging'"
+"$qpk" install || verify_bad+=' install-with-work-folder'
+"$qpk" verify || verify_bad+=' verify-after-install'
+mkdir -p pkgs/second
+cp ../upstream-license pkgs/second/LICENSE
+printf 'package:\n  name: second\n  version: 0.1.0\n  kind: lib\n  license: MIT\n' > pkgs/second/quickpack.yaml
+leave_work_folder
+"$qpk" add path:pkgs/second || verify_bad+=' add-with-work-folder'
+"$qpk" verify || verify_bad+=' verify-after-add'
+"$qpk" rollback || verify_bad+=' rollback-to-work-folder'
+test -e .quickpack/.staging || verify_bad+=' rollback-did-not-test-anything'
+"$qpk" install || verify_bad+=' install-after-rollback'
+"$qpk" verify || verify_bad+=' verify-after-rollback'
+"$qpk" add path:pkgs/second || verify_bad+=' add-again'
+leave_work_folder
+"$qpk" remove second || verify_bad+=' remove-with-work-folder'
+"$qpk" verify || verify_bad+=' verify-after-remove'
+echo x > .quickpack/.DS_Store
+echo x > .quickpack/libs/.DS_Store
+"$qpk" verify || verify_bad+=' finder-file'
+rm .quickpack/.DS_Store .quickpack/libs/.DS_Store
+
+# The lock gets the digest of the tree with the link, so only the check for links can refuse it.
+ln -s ../../../pkgs/kept/data .quickpack/libs/kept/outside
+link_status=0
+link_out=$("$qpk" verify 2>&1) || link_status=$?
+printf '%s\n' "$link_out"
+test "$link_status" -ne 0
+if grep -Fq ', got ' <<< "$link_out"; then
+  # The line reads: expected sha256-tree-v2:<hash>, got <hash>
+  want=$(sed -n 's/.*expected sha256-tree-v2:\([0-9a-f]*\), got.*/\1/p' <<< "$link_out")
+  got=$(sed -n 's/.*, got \([0-9a-f]*\).*/\1/p' <<< "$link_out")
+  test "${#want}" -eq 64
+  test "${#got}" -eq 64
+  sed "s/$want/$got/g" quickpack.lock > lock.new
+  mv lock.new quickpack.lock
+fi
+refused_by_verify link-out-of-package "a link leads out of the package"
+if [[ -n "$verify_bad" ]]; then
+  echo "qpk verify accepts:$verify_bad" >&2
+  exit 1
+fi
