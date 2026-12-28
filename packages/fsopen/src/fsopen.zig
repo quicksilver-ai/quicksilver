@@ -2333,6 +2333,31 @@ fn copyFileHandleStream(src_fd: Fd, dst_fd: Fd) Error!void {
     }
 }
 
+pub const TreeModeUse = enum {
+    /// What the digest of a tree covers.
+    digest,
+    /// The same for a tree in the shared store, where the owner's write bits were taken away.
+    digest_of_stored,
+    /// A copy that its owner can change.
+    copy,
+    /// A tree in the shared store: nobody changes it by accident.
+    stored,
+};
+
+/// The single owner of the permission bits of package trees. Copying, storing and hashing must agree
+/// on them, or a stored tree does not match its own digest: for every mode,
+/// `stored` after `copy` has the same `digest_of_stored` as the copy.
+/// Group-write is left out everywhere, because it depends on the umask.
+pub fn treeMode(mode: u32, is_dir: bool, use: TreeModeUse) u32 {
+    const kept = mode & 0o7757;
+    return switch (use) {
+        .digest => kept,
+        .digest_of_stored => kept | 0o200,
+        .copy => kept | @as(u32, if (is_dir) 0o700 else 0o600),
+        .stored => (kept & ~@as(u32, 0o200)) | @as(u32, if (is_dir) 0o500 else 0o400),
+    };
+}
+
 fn cloneOrCopyFileAt(
     src_dir_fd: Fd,
     dst_dir_fd: Fd,
@@ -2340,10 +2365,7 @@ fn cloneOrCopyFileAt(
     src_mode: u32,
     opts: CloneOptions,
 ) Error!CloneMode {
-    // Preserve group/other/exec permission bits (masked to `0o7757`, matching `sha256-tree-v2`)
-    // while ensuring owner read+write (`0o600`) so cloned project files remain writable and
-    // retain exact mode parity across `0o600`, `0o644`, `0o700`, `0o755`, etc.
-    const writable_mode: u32 = ((src_mode & 0o7757) | 0o600) & 0o7757;
+    const writable_mode = treeMode(src_mode, false, .copy);
 
     if (!opts.force_copy_fallback and builtin.os.tag == .macos) {
         const rc = darwin_sys.clonefileat(src_dir_fd, name_z.ptr, dst_dir_fd, name_z.ptr, darwin_sys.CLONE_NOFOLLOW);
@@ -2417,7 +2439,7 @@ fn cloneOrCopyTreeRec(
         defer allocator.free(name_z);
         switch (ent.kind) {
             .directory => {
-                const dir_mode: u32 = ((ent.stat.mode & 0o7757) | 0o700) & 0o7757;
+                const dir_mode = treeMode(ent.stat.mode, true, .copy);
                 const mk_rc = c_sys.mkdirat(dst_dir_fd, name_z.ptr, @intCast(dir_mode));
                 if (mk_rc != 0) return mapErrno(std.posix.errno(mk_rc));
                 const sub_src = std.posix.openatZ(src_dir_fd, name_z.ptr, DIR_NOFOLLOW_FLAGS, 0) catch |err| return mapPosixOpenErr(err);
@@ -2455,7 +2477,7 @@ fn cloneOrCopyTreeRec(
 /// absolute symlinks; by default refuses all symlinks, or recreates relative symlinks verbatim
 /// when `opts.preserve_relative_symlinks` is true (callers verify tree containment separately
 /// via `admitTree`, `checkNoEscapingSymlinksRec`, and digest checks). Destination files and
-/// directories preserve `0o7757` permission bits with owner write enabled.
+/// directories get the mode that `treeMode` gives for `.copy`.
 pub fn cloneOrCopyTreeAt(
     allocator: Allocator,
     src_dir_fd: Fd,
@@ -2486,11 +2508,9 @@ fn chmodTreeReadOnlyRec(allocator: Allocator, dir_fd: Fd, depth: usize) Error!vo
                 const sub = std.posix.openatZ(dir_fd, name_z.ptr, DIR_NOFOLLOW_FLAGS, 0) catch |err| return mapPosixOpenErr(err);
                 defer _ = std.c.close(sub);
                 try chmodTreeReadOnlyRec(allocator, sub, depth + 1);
-                const ro_dir_mode: u32 = ((ent.stat.mode & 0o7555) | 0o500) & 0o7555;
-                try chmodFd(sub, ro_dir_mode);
+                try chmodFd(sub, treeMode(ent.stat.mode, true, .stored));
             },
             .file => {
-                const ro_mode: u32 = ((ent.stat.mode & 0o7555) | 0o400) & 0o7555;
                 const fd = std.posix.openatZ(dir_fd, name_z.ptr, .{
                     .ACCMODE = .RDONLY,
                     .NOFOLLOW = true,
@@ -2501,7 +2521,7 @@ fn chmodTreeReadOnlyRec(allocator: Allocator, dir_fd: Fd, depth: usize) Error!vo
                 defer _ = std.c.close(fd);
                 const st = try fstatFd(fd);
                 if (st.kind != .file) return Error.NotRegular;
-                try chmodFd(fd, ro_mode);
+                try chmodFd(fd, treeMode(ent.stat.mode, false, .stored));
             },
             .symlink => {},
             .other => return Error.NotRegular,
@@ -2509,16 +2529,15 @@ fn chmodTreeReadOnlyRec(allocator: Allocator, dir_fd: Fd, depth: usize) Error!vo
     }
 }
 
-/// Recursively sets every regular file in `dir_fd` read-only (`0444`, or `0555` if executable)
-/// and every subdirectory `0555` (post-order). Leaves `dir_fd` itself writable so it can be
+/// Recursively gives every regular file and subdirectory in `dir_fd` the `.stored` mode of
+/// `treeMode`: read-only for its owner and group (post-order). Leaves `dir_fd` itself writable so it can be
 /// renamed across parent directories (which updates `..`); call `chmodFd(dir_fd, 0o555)` or
 /// `chmodDirNoFollowAtZ` after the rename. Refuses symlinks.
 pub fn chmodTreeChildrenReadOnlyAt(allocator: Allocator, dir_fd: Fd) Error!void {
     try chmodTreeReadOnlyRec(allocator, dir_fd, 0);
 }
 
-/// Recursively sets every regular file in `dir_fd` read-only (`0444`, or `0555` if executable)
-/// and every directory `0555` (post-order, including `dir_fd` itself). Refuses symlinks.
+/// Like `chmodTreeChildrenReadOnlyAt`, and then sets `dir_fd` itself to `0555`.
 pub fn chmodTreeReadOnlyAt(allocator: Allocator, dir_fd: Fd) Error!void {
     try chmodTreeReadOnlyRec(allocator, dir_fd, 0);
     try chmodFd(dir_fd, 0o555);

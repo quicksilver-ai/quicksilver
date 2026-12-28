@@ -1100,6 +1100,26 @@ test "fsopen: flock shared/exclusive/try_exclusive, renameExclusiveAtZ, read-onl
     try std.testing.expect(!(try fsopen.removeTreeAt(a, dst_parent.fd, "entryA")));
 }
 
+test "fsopen: treeMode gives a stored tree the digest of the copy that was stored, for every mode" {
+    const tm = fsopen.treeMode;
+    for (0..0o10000) |m| {
+        const mode: u32 = @intCast(m);
+        for ([_]bool{ false, true }) |is_dir| {
+            const copy = tm(mode, is_dir, .copy);
+            const stored = tm(copy, is_dir, .stored);
+            try std.testing.expectEqual(tm(copy, is_dir, .digest), tm(stored, is_dir, .digest_of_stored));
+            // Taken out of the store again, it is the same copy.
+            try std.testing.expectEqual(copy, tm(stored, is_dir, .copy));
+            try std.testing.expectEqual(@as(u32, 0), stored & 0o220);
+            try std.testing.expectEqual(@as(u32, if (is_dir) 0o700 else 0o600), copy & @as(u32, if (is_dir) 0o700 else 0o600));
+        }
+    }
+    // Locks hold these digests, so the bits in them must not change.
+    try std.testing.expectEqual(@as(u32, 0o7757), tm(0o7777, false, .digest));
+    try std.testing.expectEqual(@as(u32, 0o444), tm(0o644, false, .stored));
+    try std.testing.expectEqual(@as(u32, 0o555), tm(0o775, true, .stored));
+}
+
 test "fsopen: tree walkers accept names with two dots inside and refuse a backslash" {
     const a = std.testing.allocator;
     const io = std.testing.io;
