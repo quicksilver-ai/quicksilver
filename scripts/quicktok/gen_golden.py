@@ -912,16 +912,20 @@ def main() -> int:
                 "Hello world! 😀 Việt Nam 日本語",
                 "  leading spaces and \nnewlines\twith emoji 👍🏽",
             ]
+            py_tok.encode_special_tokens = False
+            stream_ids = [(repr(s), py_tok.encode(s, add_special_tokens=True).ids) for s in stream_samples]
+            # Byte tokens on both sides of an added token (SentencePiece vocabularies only).
+            byte_ids = [py_tok.token_to_id(t) for t in ("<0xE4>", "<0x61>")]
+            if None not in byte_ids:
+                stream_ids.append(("byte tokens around an added token", [byte_ids[0], m["injection_token_id"], byte_ids[1]]))
             for skip_sp in (True, False):
-                py_tok.encode_special_tokens = False
-                for sample in stream_samples:
-                    ids = py_tok.encode(sample, add_special_tokens=True).ids
+                for sample, ids in stream_ids:
                     py_ds = tokenizers.decoders.DecodeStream(skip_special_tokens=skip_sp)
                     py_deltas = [(py_ds.step(py_tok, tid) or "") for tid in ids]
                     qt_deltas = qt.decode_stream_steps(ids, skip_sp)
                     if py_deltas != qt_deltas:
                         raise AssertionError(
-                            f"{m['name']} DecodeStream(skip={skip_sp}) mismatch on {sample!r}:\n  py={py_deltas}\n  qt={qt_deltas}"
+                            f"{m['name']} DecodeStream(skip={skip_sp}) mismatch on {sample}:\n  py={py_deltas}\n  qt={qt_deltas}"
                         )
                     stream_goldens.append({
                         "skip_special_tokens": skip_sp,
