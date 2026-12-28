@@ -57,7 +57,10 @@ pub const KFD_RING_BYTES: usize = 0x80000; // 512 KiB = 131,072 dwords
 pub const KFD_RING_DWORDS: usize = KFD_RING_BYTES / 4;
 pub const KFD_RING_MASK_DW: usize = KFD_RING_DWORDS - 1;
 pub const KFD_RING_CHUNK_DW: usize = 64;
-pub const KFD_RING_RESERVE_DW: usize = 2 * KFD_RING_CHUNK_DW;
+pub const KFD_RING_DISPATCH_MAX_DW: usize = 35;
+pub const KFD_RING_FENCE_DW: usize = 10;
+pub const KFD_RING_RESERVE_DW: usize = 192; // covers DISPATCH_MAX_DW (35) + wrap pad (<=63) + FENCE_DW (10)
+pub const KFD_DOORBELL_REKNOCK_NS: i128 = 10 * std.time.ns_per_ms;
 pub const KFD_CWSR_WINDOW: usize = 0x0200_0000; // 32 MiB
 pub const KFD_DOORBELL_SLICE: usize = 0x2000; // 8 KiB
 pub const WAVES_PER_CU_GFX11: u64 = 32;
@@ -141,14 +144,25 @@ pub const Pm4Ring = struct {
 
     wptr: u64 = 0,
     last_published_wptr: u64 = 0,
-    ring_floor: u64 = 0,
-    fence_seq: u64 = 0,
+    last_fence_wptr: u64 = 0,
     queued_disps: u32 = 0,
     last_desc_va: u64 = 0,
     last_lds_bytes: u32 = 0xFFFF_FFFF,
     last_bx: u32 = 0,
     last_by: u32 = 1,
     last_bz: u32 = 1,
+
+    pub fn readSignal(self: *const Pm4Ring) u64 {
+        return @atomicLoad(u64, @volatileCast(self.sig_ptr), .acquire);
+    }
+
+    pub fn chunkDwords(self: *const Pm4Ring) usize {
+        return @min(KFD_RING_CHUNK_DW, self.ring_dwords / 4);
+    }
+
+    pub fn reserveDwords(self: *const Pm4Ring) usize {
+        return @min(KFD_RING_RESERVE_DW, self.ring_dwords / 2);
+    }
 
     pub fn emitInitPackets(self: *Pm4Ring) void {
         const r = self.ring;
@@ -193,7 +207,7 @@ pub const Pm4Ring = struct {
 
         self.wptr = 32;
         self.last_published_wptr = 0;
-        self.ring_floor = 0;
+        self.last_fence_wptr = 0;
         self.queued_disps = 0;
         self.last_desc_va = 0;
         self.last_lds_bytes = 0xFFFF_FFFF;
@@ -202,14 +216,15 @@ pub const Pm4Ring = struct {
         self.last_bz = 1;
     }
 
-    /// Publishes `self.wptr` to the GPU (caller MUST hold `Context.submit_mu`).
+    /// Publishes `self.wptr` to the GPU (caller MUST hold `Context.ring_mu`).
     pub fn kick(self: *Pm4Ring) void {
         self.last_published_wptr = self.wptr;
         self.ringDoorbellPublished();
     }
 
-    /// Flushes HDP (on discrete gfx12) and rings the doorbell ONLY with `last_published_wptr`
-    /// so concurrent waiters never publish half-encoded dispatches early (caller MUST hold `Context.submit_mu`).
+    /// Flushes HDP (on discrete gfx12: store fence, write 1, full fence) and rings the doorbell
+    /// ONLY with `last_published_wptr` so concurrent waiters never publish half-encoded dispatches
+    /// early (caller MUST hold `Context.ring_mu`).
     pub fn ringDoorbellPublished(self: *Pm4Ring) void {
         storeFence();
         if (self.hdp_ptr) |hdp| {
@@ -222,30 +237,57 @@ pub const Pm4Ring = struct {
         storeFence();
     }
 
-    /// Reserves a contiguous `KFD_RING_CHUNK_DW`-dword window in the ring (padding the tail with
-    /// `PM4_NOP_1DW` on wrap). Returns `null` if the ring lacks room (caller must sync to reclaim).
-    pub fn ringTake(self: *Pm4Ring, reserve_dw: usize) ?struct { base: [*]volatile u32, start_wptr: u64 } {
+    /// Computes the wrap-padded `wptr` when the ring tail has fewer than `contiguous_dw` dwords.
+    pub fn paddedWptr(self: *const Pm4Ring, contiguous_dw: usize) u64 {
+        const pos: usize = @intCast(self.wptr & self.ring_mask);
+        if (pos > self.ring_dwords - contiguous_dw) {
+            return self.wptr + (self.ring_dwords - pos);
+        }
+        return self.wptr;
+    }
+
+    /// Minimum GPU signal position (`end_wptr`) required before writing a dispatch plus its
+    /// trailing fence headroom (accounting for wrap-boundary NOP padding).
+    pub fn appendNeededSig(self: *const Pm4Ring) u64 {
+        const pw = self.paddedWptr(self.chunkDwords());
+        const limit: u64 = @as(u64, self.ring_dwords) - 1;
+        return (pw + @as(u64, self.reserveDwords())) -| limit;
+    }
+
+    /// Minimum GPU signal position (`end_wptr`) required before writing a 10-DW fence packet
+    /// (accounting for wrap-boundary NOP padding).
+    pub fn fenceNeededSig(self: *const Pm4Ring) u64 {
+        const pw = self.paddedWptr(KFD_RING_FENCE_DW);
+        const limit: u64 = @as(u64, self.ring_dwords) - 1;
+        return (pw + @as(u64, KFD_RING_FENCE_DW)) -| limit;
+    }
+
+    /// Reserves a contiguous `contiguous_dw`-dword window in the ring (padding the tail with
+    /// `PM4_NOP_1DW` on wrap). Returns `null` if the live GPU signal has not yet reached the
+    /// required reclaim position.
+    pub fn ringTake(self: *Pm4Ring, contiguous_dw: usize, reserve_dw: usize) ?struct { base: [*]volatile u32, start_wptr: u64 } {
         var cur = self.wptr;
         var pos: usize = @intCast(cur & self.ring_mask);
         var pad_dw: usize = 0;
-        if (pos > self.ring_dwords - KFD_RING_CHUNK_DW) {
+        if (pos > self.ring_dwords - contiguous_dw) {
             pad_dw = self.ring_dwords - pos;
         }
-        if (cur < self.ring_floor) return null;
-        const need = std.math.add(u64, cur - self.ring_floor, @as(u64, reserve_dw + pad_dw + KFD_RING_CHUNK_DW)) catch return null;
-        if (need > self.ring_dwords - 1) return null;
+        const pw = cur + pad_dw;
+        const limit: u64 = @as(u64, self.ring_dwords) - 1;
+        const needed = (pw + @as(u64, reserve_dw)) -| limit;
+        if (self.readSignal() < needed) return null;
         if (pad_dw > 0) {
             for (0..pad_dw) |i| {
                 self.ring[pos + i] = PM4_NOP_1DW;
             }
-            cur += pad_dw;
+            cur = pw;
             pos = 0;
         }
         return .{ .base = self.ring + pos, .start_wptr = cur };
     }
 
     /// Appends one direct PM4 compute dispatch into the ring. Returns `false` if the ring needs a
-    /// reclaim sync first (`ringTake` returned `null`).
+    /// reclaim wait first (`ringTake` returned `null`).
     pub fn tryEnqueue(
         self: *Pm4Ring,
         kd: KernelDesc,
@@ -256,7 +298,7 @@ pub const Pm4Ring = struct {
         barrier: BarrierKind,
         auto_kick: bool,
     ) bool {
-        const slot = self.ringTake(KFD_RING_RESERVE_DW) orelse return false;
+        const slot = self.ringTake(self.chunkDwords(), self.reserveDwords()) orelse return false;
         const b = slot.base;
         var n: usize = 0;
 
@@ -301,7 +343,7 @@ pub const Pm4Ring = struct {
             },
         }
 
-        // SH register cache: COMPUTE_PGM_LO/HI + RSRC1/2
+        // SH register cache: COMPUTE_PGM_LO/HI + RSRC1/2 (+ RSRC3 on gfx12)
         const eff_lds: u32 = kd.static_lds + dynamic_lds;
         if (kd.desc_va != self.last_desc_va or eff_lds != self.last_lds_bytes) {
             self.last_desc_va = kd.desc_va;
@@ -367,17 +409,20 @@ pub const Pm4Ring = struct {
         self.queued_disps += 1;
         if (auto_kick and (self.queued_disps == 16 or (self.queued_disps & 63) == 0)) {
             self.kick();
+        } else if (self.is_gfx12) {
+            // A2: explicit store fence before ring_mu unlock so any subsequent thread ringing
+            // the doorbell + flushing HDP observes all CPU writes to the ring buffer first.
+            storeFence();
         }
         return true;
     }
 
-    /// Appends `CS_PARTIAL_FLUSH + RELEASE_MEM` writing monotonic `fence_seq` to `sig_va`, kicks the
-    /// doorbell, and returns the target `fence_seq` to wait for.
-    pub fn emitFenceAndKick(self: *Pm4Ring) ?struct { seq: u64, end_wptr: u64 } {
-        const slot = self.ringTake(0) orelse return null;
+    /// Appends `CS_PARTIAL_FLUSH + RELEASE_MEM` writing its own monotonic 64-bit `end_wptr`
+    /// directly to `sig_va`, kicks the doorbell, and returns `end_wptr`.
+    pub fn emitFenceAndKick(self: *Pm4Ring) ?u64 {
+        const slot = self.ringTake(KFD_RING_FENCE_DW, KFD_RING_FENCE_DW) orelse return null;
         const b = slot.base;
-        self.fence_seq += 1;
-        const seq = self.fence_seq;
+        const end_wptr: u64 = slot.start_wptr + KFD_RING_FENCE_DW;
 
         b[0] = PM4_EVENT_WRITE_CS_FLUSH;
         b[1] = if (self.is_gfx12) PM4_CS_PARTIAL_FLUSH_DW_GFX12 else PM4_CS_PARTIAL_FLUSH_DW;
@@ -387,20 +432,15 @@ pub const Pm4Ring = struct {
         b[4] = PM4_RELEASE_MEM_DW2;
         b[5] = @truncate(self.sig_va);
         b[6] = @truncate(self.sig_va >> 32);
-        b[7] = @truncate(seq);
-        b[8] = @truncate(seq >> 32);
+        b[7] = @truncate(end_wptr);
+        b[8] = @truncate(end_wptr >> 32);
         b[9] = 0;
 
-        self.wptr = slot.start_wptr + 10;
+        self.wptr = end_wptr;
+        self.last_fence_wptr = end_wptr;
         self.queued_disps = 0;
         self.kick();
-        return .{ .seq = seq, .end_wptr = self.wptr };
-    }
-
-    pub fn markReclaimed(self: *Pm4Ring, end_wptr: u64) void {
-        if (end_wptr > self.ring_floor) {
-            self.ring_floor = end_wptr;
-        }
+        return end_wptr;
     }
 };
 
@@ -653,33 +693,28 @@ pub const Context = struct {
     cwsr_mem: GpuAlloc = .{ .va = 0, .size = 0, .handle = 0, .cpu_mapped = false },
 
     alloc_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER,
-    /// Process-wide ring lock owned by the singleton `Context` (protects `pm4` writes, doorbells,
-    /// `ring_floor`, and `ring_stalled` across all `Device` and `Stream` handles).
-    submit_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER,
-    submit_owner_tid: std.atomic.Value(usize) = .init(0),
+    /// Short-lived ring lock owned solely by `Context` (acquired and released inside `append`
+    /// and `fence`, NEVER held across caller code and NEVER blocked on by `wait`).
+    ring_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER,
     va_cursor: u64 = 0x0000_0010_0240_0000,
 
     pm4: Pm4Ring = undefined,
-    ring_stalled: bool = false,
-    last_fault_va: u64 = 0,
+    /// Highest ring position (`end_wptr`) whose wait timed out. Queue is stalled while
+    /// `pm4.readSignal() < failed_at`. Never cleared by software; recovers only if the GPU
+    /// catches up past `failed_at` (while `vm_faulted` stays permanently fatal).
+    failed_at: std.atomic.Value(u64) = .init(0),
+    vm_faulted: std.atomic.Value(bool) = .init(false),
+    last_fault_va: std.atomic.Value(u64) = .init(0),
 
-    pub fn isSubmitOwnedBy(self: *const Context, tid: usize) bool {
-        return tid != 0 and self.submit_owner_tid.load(.acquire) == tid;
+    pub fn isStalledOrFaulted(self: *const Context) bool {
+        if (self.vm_faulted.load(.acquire)) return true;
+        const fa = self.failed_at.load(.acquire);
+        if (fa == 0) return false;
+        return self.pm4.readSignal() < fa;
     }
 
-    /// Acquires the process-wide PM4 ring lock, failing closed instead of self-deadlocking when
-    /// the calling thread already holds it via an open streaming command buffer on any stream.
-    pub fn tryAcquireSubmit(self: *Context, tid: usize) Error!void {
-        if (self.isSubmitOwnedBy(tid)) {
-            return hsa.fail(Error.CommandBufferCommitFailed, "KFD PM4 queue already locked by an open streaming command buffer on this thread", .{});
-        }
-        _ = std.c.pthread_mutex_lock(&self.submit_mu);
-        self.submit_owner_tid.store(tid, .release);
-    }
-
-    pub fn releaseSubmit(self: *Context) void {
-        self.submit_owner_tid.store(0, .release);
-        _ = std.c.pthread_mutex_unlock(&self.submit_mu);
+    pub fn lastFaultVa(self: *const Context) u64 {
+        return self.last_fault_va.load(.acquire);
     }
 
     fn allocAt(self: *Context, va: u64, size: usize, flags: u32, map_cpu: bool) Error!GpuAlloc {
@@ -722,87 +757,97 @@ pub const Context = struct {
         if (comptime !is_linux_x64) return 0;
         if (!self.mem_event_ok) return 0;
         const fault_va = kfd_c.qs_kfd_check_vm_fault(self.fd_kfd, self.mem_event_id, timeout_ms);
-        if (fault_va != 0) self.last_fault_va = fault_va;
+        if (fault_va != 0) {
+            self.last_fault_va.store(fault_va, .release);
+            self.vm_faulted.store(true, .release);
+        }
         return fault_va;
     }
 
-    /// Waits for completion fence `seq` up to `timeout_ns`.
-    /// All mutations to `pm4.ring_floor`, `ring_stalled`, and periodic doorbell re-knocks take
-    /// `submit_mu` (unless `already_holds_submit_mu`) and ONLY publish `pm4.last_published_wptr`
-    /// (with HDP flush on discrete gfx12), never an in-progress `pm4.wptr`.
-    /// Spins tightly for `max(spin_ns, 256 us)` for low-latency decode batches, then yields with
-    /// 50 us sleeps during multi-millisecond prefill waits so idle host cores are not pegged.
-    pub fn waitFence(
-        self: *Context,
-        seq: u64,
-        end_wptr: u64,
-        timeout_ns: u64,
-        spin_ns: u64,
-        check_fault_fast: bool,
-        already_holds_submit_mu: bool,
-    ) bool {
+    /// Waits for GPU signal to reach `target_pos` while the caller ALREADY holds `ring_mu`
+    /// (used only inside `append`/`fence` when the ring is full). Re-rings `last_published_wptr`
+    /// with `gfx1201` HDP flush every 10 ms by wall clock.
+    fn waitRingSpaceLocked(self: *Context, target_pos: u64, timeout_ns: u64) Error!void {
         const start_ns = monotonicNs();
         const deadline_ns = start_ns + @as(i128, timeout_ns);
-        const spin_budget_ns: i128 = @max(@as(i128, spin_ns), 256 * std.time.ns_per_us);
-        const spin_until_ns = start_ns + spin_budget_ns;
-        var iter: u64 = 0;
+        const spin_until_ns = start_ns + 256 * std.time.ns_per_us;
+        var next_rering_ns = start_ns + KFD_DOORBELL_REKNOCK_NS;
         while (true) {
-            if (@atomicLoad(u64, @volatileCast(self.pm4.sig_ptr), .acquire) >= seq) {
-                if (!already_holds_submit_mu) _ = std.c.pthread_mutex_lock(&self.submit_mu);
-                defer if (!already_holds_submit_mu) {
-                    _ = std.c.pthread_mutex_unlock(&self.submit_mu);
-                };
-                self.pm4.markReclaimed(end_wptr);
-                self.ring_stalled = false;
-                return true;
-            }
-            iter += 1;
+            if (self.pm4.readSignal() >= target_pos) return;
             const now_ns = monotonicNs();
-            if ((iter & 0xFFFF) == 0 or now_ns >= spin_until_ns) {
-                if ((iter & 0xFFFFF) == 0 or now_ns >= deadline_ns) {
-                    if (!already_holds_submit_mu) _ = std.c.pthread_mutex_lock(&self.submit_mu);
-                    self.pm4.ringDoorbellPublished();
-                    if (!already_holds_submit_mu) _ = std.c.pthread_mutex_unlock(&self.submit_mu);
-                }
-                if (check_fault_fast and self.checkVmFault(0) != 0) {
-                    if (!already_holds_submit_mu) _ = std.c.pthread_mutex_lock(&self.submit_mu);
-                    self.ring_stalled = true;
-                    if (!already_holds_submit_mu) _ = std.c.pthread_mutex_unlock(&self.submit_mu);
-                    return false;
-                }
-                if (now_ns >= deadline_ns) {
-                    _ = self.checkVmFault(0);
-                    if (!already_holds_submit_mu) _ = std.c.pthread_mutex_lock(&self.submit_mu);
-                    self.ring_stalled = true;
-                    if (!already_holds_submit_mu) _ = std.c.pthread_mutex_unlock(&self.submit_mu);
-                    return false;
-                }
-                if (now_ns >= spin_until_ns) {
-                    var req: std.c.timespec = .{ .sec = 0, .nsec = 50_000 };
-                    _ = std.c.nanosleep(&req, null);
-                    continue;
-                }
+            if (now_ns >= next_rering_ns) {
+                next_rering_ns = now_ns + KFD_DOORBELL_REKNOCK_NS;
+                self.pm4.ringDoorbellPublished();
+            }
+            if (now_ns >= deadline_ns) {
+                _ = self.checkVmFault(0);
+                _ = self.failed_at.fetchMax(target_pos, .acq_rel);
+                return hsa.fail(Error.CommandBufferExecutionFailed, "KFD PM4 ring space timeout (rptr={d} wptr={d} sig={d} want={d} fault=0x{x})", .{
+                    self.pm4.rptr_ptr.*,
+                    self.pm4.last_published_wptr,
+                    self.pm4.readSignal(),
+                    target_pos,
+                    self.lastFaultVa(),
+                });
+            }
+            if (now_ns >= spin_until_ns) {
+                var req: std.c.timespec = .{ .sec = 0, .nsec = 50_000 };
+                _ = std.c.nanosleep(&req, null);
+                continue;
             }
             std.atomic.spinLoopHint();
         }
     }
 
-    /// Synchronously drains all queued PM4 dispatches (caller MUST already hold `submit_mu`).
-    pub fn syncBlocking(self: *Context, timeout_ns: u64) Error!void {
-        if (self.ring_stalled) return Error.CommandBufferExecutionFailed;
-        const f = self.pm4.emitFenceAndKick() orelse return Error.CommandBufferCommitFailed;
-        if (!self.waitFence(f.seq, f.end_wptr, timeout_ns, 256 * std.time.ns_per_us, false, true)) {
-            return hsa.fail(Error.CommandBufferExecutionFailed, "KFD PM4 sync timeout (rptr={d} wptr={d} sig={d} want={d} fault=0x{x})", .{
-                self.pm4.rptr_ptr.*,
-                self.pm4.last_published_wptr,
-                self.pm4.sig_ptr.*,
-                f.seq,
-                self.last_fault_va,
-            });
+    /// Waits for completion position `target_pos` up to `timeout_ns`.
+    /// NEVER blocks on `ring_mu`: reads the monotonic 64-bit GPU `RELEASE_MEM` signal atomically,
+    /// and attempts a non-blocking `pthread_mutex_trylock(&ring_mu)` every 10 ms by wall clock to
+    /// re-ring `last_published_wptr` (with `gfx1201` HDP write-1 flush) if a doorbell was lost.
+    /// Never clears `failed_at`; raises `failed_at` via atomic `fetchMax` on timeout.
+    pub fn wait(
+        self: *Context,
+        target_pos: u64,
+        timeout_ns: u64,
+        spin_ns: u64,
+        check_fault_fast: bool,
+    ) bool {
+        const start_ns = monotonicNs();
+        const deadline_ns = start_ns + @as(i128, timeout_ns);
+        const spin_budget_ns: i128 = @max(@as(i128, spin_ns), 256 * std.time.ns_per_us);
+        const spin_until_ns = start_ns + spin_budget_ns;
+        var next_rering_ns = start_ns + KFD_DOORBELL_REKNOCK_NS;
+        while (true) {
+            if (self.pm4.readSignal() >= target_pos) return true;
+            const now_ns = monotonicNs();
+            if (now_ns >= next_rering_ns) {
+                next_rering_ns = now_ns + KFD_DOORBELL_REKNOCK_NS;
+                if (std.c.pthread_mutex_trylock(&self.ring_mu) == .SUCCESS) {
+                    self.pm4.ringDoorbellPublished();
+                    _ = std.c.pthread_mutex_unlock(&self.ring_mu);
+                }
+            }
+            if (check_fault_fast and self.checkVmFault(0) != 0) {
+                _ = self.failed_at.fetchMax(target_pos, .acq_rel);
+                return false;
+            }
+            if (now_ns >= deadline_ns) {
+                _ = self.checkVmFault(0);
+                _ = self.failed_at.fetchMax(target_pos, .acq_rel);
+                return false;
+            }
+            if (now_ns >= spin_until_ns) {
+                var req: std.c.timespec = .{ .sec = 0, .nsec = 50_000 };
+                _ = std.c.nanosleep(&req, null);
+                continue;
+            }
+            std.atomic.spinLoopHint();
         }
     }
 
-    pub fn enqueue(
+    /// Appends one dispatch under the short-lived `ring_mu`. If the ring is full, reclaims by
+    /// waiting for an existing fence (`last_fence_wptr >= needed_sig`) without emitting a new
+    /// fence, or emits one internal fence and waits when all older work belongs to open buffers.
+    pub fn append(
         self: *Context,
         kd: KernelDesc,
         kernarg_va: u64,
@@ -813,15 +858,60 @@ pub const Context = struct {
         auto_kick: bool,
         timeout_ns: u64,
     ) Error!void {
-        if (self.ring_stalled) return Error.CommandBufferExecutionFailed;
-        if (self.pm4.tryEnqueue(kd, kernarg_va, grid_blocks, block, dynamic_lds, barrier, auto_kick)) {
-            return;
+        _ = std.c.pthread_mutex_lock(&self.ring_mu);
+        defer _ = std.c.pthread_mutex_unlock(&self.ring_mu);
+
+        if (self.isStalledOrFaulted()) {
+            return hsa.fail(Error.CommandBufferExecutionFailed, "KFD PM4 queue is stalled or faulted (sig={d} failed_at={d} vm_fault={} fault=0x{x})", .{
+                self.pm4.readSignal(),
+                self.failed_at.load(.acquire),
+                self.vm_faulted.load(.acquire),
+                self.lastFaultVa(),
+            });
         }
-        // One bounded ring reclaim attempt, matching kfd_ring_submit (kfd.asm:1173-1197).
-        try self.syncBlocking(timeout_ns);
+
+        const needed_sig = self.pm4.appendNeededSig();
+        if (self.pm4.readSignal() < needed_sig) {
+            if (self.pm4.last_fence_wptr >= needed_sig) {
+                try self.waitRingSpaceLocked(needed_sig, timeout_ns);
+            } else {
+                const mid_pos = self.pm4.emitFenceAndKick() orelse {
+                    return hsa.fail(Error.CommandBufferExecutionFailed, "KFD PM4 ring lacks headroom for reclaim fence", .{});
+                };
+                try self.waitRingSpaceLocked(mid_pos, timeout_ns);
+            }
+        }
         if (!self.pm4.tryEnqueue(kd, kernarg_va, grid_blocks, block, dynamic_lds, barrier, auto_kick)) {
-            return hsa.fail(Error.CommandBufferCommitFailed, "KFD PM4 ring full after reclaim", .{});
+            return hsa.fail(Error.CommandBufferExecutionFailed, "KFD PM4 ring full after reclaim", .{});
         }
+    }
+
+    /// Emits a completion fence (`RELEASE_MEM` writing its own `end_wptr`) and kicks the doorbell
+    /// under the short-lived `ring_mu`. Implements A1: if nothing was appended since the previous
+    /// fence (`wptr == last_fence_wptr`), returns `last_fence_wptr` directly; if the ring lacks
+    /// room for a fence after wrap padding, waits for an earlier fence first.
+    pub fn fence(self: *Context, timeout_ns: u64) Error!u64 {
+        _ = std.c.pthread_mutex_lock(&self.ring_mu);
+        defer _ = std.c.pthread_mutex_unlock(&self.ring_mu);
+
+        if (self.isStalledOrFaulted()) {
+            return hsa.fail(Error.CommandBufferExecutionFailed, "KFD PM4 queue is stalled or faulted (sig={d} failed_at={d} vm_fault={} fault=0x{x})", .{
+                self.pm4.readSignal(),
+                self.failed_at.load(.acquire),
+                self.vm_faulted.load(.acquire),
+                self.lastFaultVa(),
+            });
+        }
+        if (self.pm4.last_fence_wptr > 0 and self.pm4.wptr == self.pm4.last_fence_wptr) {
+            return self.pm4.last_fence_wptr;
+        }
+        const needed_sig = self.pm4.fenceNeededSig();
+        if (self.pm4.readSignal() < needed_sig) {
+            try self.waitRingSpaceLocked(needed_sig, timeout_ns);
+        }
+        return self.pm4.emitFenceAndKick() orelse {
+            return hsa.fail(Error.CommandBufferExecutionFailed, "KFD PM4 ring full emitting fence", .{});
+        };
     }
 
     pub fn loadHsaco(self: *Context, bytes: []const u8) Error!*HsacoModule {
@@ -870,7 +960,7 @@ pub const Context = struct {
 
         if (g_ctx) |existing| {
             acquired_vm.* = true;
-            if (existing.ring_stalled) {
+            if (existing.isStalledOrFaulted()) {
                 return hsa.fail(Error.CommandBufferExecutionFailed, "cached KFD PM4 queue is stalled after prior GPU fault/timeout", .{});
             }
             out_info.* = g_info;
@@ -1001,11 +1091,13 @@ pub const Context = struct {
 
         // Check for immediate map-time VM fault + verify startup fence (kfd.asm:780-795).
         if (ctx.checkVmFault(20) != 0) {
-            return hsa.fail(Error.QueueCreateFailed, "KFD PM4 map-time GPU VM fault va=0x{x}", .{ctx.last_fault_va});
+            return hsa.fail(Error.QueueCreateFailed, "KFD PM4 map-time GPU VM fault va=0x{x}", .{ctx.lastFaultVa()});
         }
-        const f = ctx.pm4.emitFenceAndKick() orelse return Error.QueueCreateFailed;
-        if (!ctx.waitFence(f.seq, f.end_wptr, 5 * std.time.ns_per_s, 256 * std.time.ns_per_us, true, true)) {
-            return hsa.fail(Error.QueueCreateFailed, "KFD PM4 startup fence failed (fault=0x{x})", .{ctx.last_fault_va});
+        const start_pos = ctx.fence(5 * std.time.ns_per_s) catch {
+            return hsa.fail(Error.QueueCreateFailed, "KFD PM4 startup fence emit failed", .{});
+        };
+        if (!ctx.wait(start_pos, 5 * std.time.ns_per_s, 256 * std.time.ns_per_us, true)) {
+            return hsa.fail(Error.QueueCreateFailed, "KFD PM4 startup fence failed (fault=0x{x})", .{ctx.lastFaultVa()});
         }
 
         // Populate DeviceInfo matching rdna4_hsa.zig AQL conventions identically.
@@ -1149,24 +1241,26 @@ test "rdna_kfd_pm4: init packets, BAR vs SYS vs NOBAR GCR masks, SH reg cache, a
     try std.testing.expectEqual(@as(u64, 79 + 9), ring.wptr);
     try std.testing.expectEqual(PM4_SET_SH_REG_2, ring_buf[79]);
 
-    // Fence: CS_FLUSH(2) + RELEASE_MEM(8) = 10 dw, writes wptr & doorbell!
-    const f = ring.emitFenceAndKick().?;
-    try std.testing.expectEqual(@as(u64, 1), f.seq);
-    try std.testing.expectEqual(@as(u64, 98), f.end_wptr);
+    // Fence: CS_FLUSH(2) + RELEASE_MEM(8) = 10 dw, writes end_wptr (98) to sig_va, wptr & doorbell!
+    const end_pos = ring.emitFenceAndKick().?;
+    try std.testing.expectEqual(@as(u64, 98), end_pos);
+    try std.testing.expectEqual(@as(u64, 98), ring.last_fence_wptr);
     try std.testing.expectEqual(@as(u64, 98), wptr_mem);
     try std.testing.expectEqual(@as(u64, 98), db_mem);
     try std.testing.expectEqual(PM4_RELEASE_MEM_HDR, ring_buf[88 + 2]);
     try std.testing.expectEqual(PM4_RELEASE_MEM_DW1, ring_buf[88 + 3]);
     try std.testing.expectEqual(PM4_RELEASE_MEM_DW2, ring_buf[88 + 4]);
+    try std.testing.expectEqual(@as(u32, 98), ring_buf[88 + 7]);
+    try std.testing.expectEqual(@as(u32, 0), ring_buf[88 + 8]);
     try std.testing.expectEqual(@as(u32, 0), ring.queued_disps);
 }
 
-test "rdna_kfd_pm4: ring wrap pads tail with PM4_NOP_1DW and respects ring_floor" {
+test "rdna_kfd_pm4: ring wrap pads tail with PM4_NOP_1DW and respects live GPU signal" {
     var ring_buf: [256]u32 = @splat(0);
     var wptr_mem: u64 = 0;
     var rptr_mem: u64 = 0;
     var db_mem: u64 = 0;
-    var sig_mem: u64 = 0;
+    var sig_mem: u64 = 200;
     var ring: Pm4Ring = .{
         .ring = @ptrCast(&ring_buf),
         .ring_dwords = ring_buf.len,
@@ -1177,9 +1271,8 @@ test "rdna_kfd_pm4: ring wrap pads tail with PM4_NOP_1DW and respects ring_floor
         .sig_ptr = @ptrCast(&sig_mem),
         .sig_va = 0x10_0030_0000,
         .wptr = 220,
-        .ring_floor = 200,
     };
-    const slot = ring.ringTake(0).?;
+    const slot = ring.ringTake(ring.chunkDwords(), ring.reserveDwords()).?;
     try std.testing.expectEqual(@as(u64, 256), slot.start_wptr);
     for (220..256) |i| {
         try std.testing.expectEqual(PM4_NOP_1DW, ring_buf[i]);
@@ -1261,11 +1354,11 @@ test "rdna_kfd_pm4: gfx1201 PM4 emits GFX12 RSRC3, CS_FLUSH, GCR_BAR, RELEASE_ME
     try std.testing.expectEqual(PM4_EVENT_WRITE_CS_FLUSH, ring_buf[bar_start + 0]);
     try std.testing.expectEqual(PM4_CS_PARTIAL_FLUSH_DW_GFX12, ring_buf[bar_start + 1]);
     try std.testing.expectEqual(PM4_GCR_BAR_GFX12, ring_buf[bar_start + 9]);
-    const f = ring.emitFenceAndKick().?;
-    try std.testing.expectEqual(@as(u64, 1), f.seq);
+    const end_pos = ring.emitFenceAndKick().?;
+    try std.testing.expectEqual(ring.wptr, end_pos);
     try std.testing.expectEqual(@as(u32, 1), hdp_mem);
-    try std.testing.expectEqual(PM4_CS_PARTIAL_FLUSH_DW_GFX12, ring_buf[@intCast(f.end_wptr - 9)]);
-    try std.testing.expectEqual(PM4_RELEASE_MEM_DW1_GFX12, ring_buf[@intCast(f.end_wptr - 7)]);
+    try std.testing.expectEqual(PM4_CS_PARTIAL_FLUSH_DW_GFX12, ring_buf[@intCast(end_pos - 9)]);
+    try std.testing.expectEqual(PM4_RELEASE_MEM_DW1_GFX12, ring_buf[@intCast(end_pos - 7)]);
 }
 
 fn buildSyntheticHsacoElf(a: std.mem.Allocator, add_rela: bool) ![]u8 {
@@ -1378,7 +1471,7 @@ test "rdna_kfd_pm4: parseHsacoElf parses valid ELF64 and rejects truncated, relo
     try std.testing.expectError(Error.PipelineCompileFailed, parseHsacoElf(a, ovf_sym));
 }
 
-test "rdna_kfd_pm4: full ring reclaim, cross-stream submit lock refusal, and waitFence published-wptr safety" {
+test "rdna_kfd_pm4: full ring reclaim, failed_at recovery, and lock-free wait published-wptr safety" {
     var ring_buf: [256]u32 = @splat(0);
     var wptr_mem: u64 = 0;
     var rptr_mem: u64 = 0;
@@ -1401,37 +1494,32 @@ test "rdna_kfd_pm4: full ring reclaim, cross-stream submit lock refusal, and wai
     };
     ctx.pm4.emitInitPackets();
 
-    // Full ring returns null from ringTake until markReclaimed advances ring_floor.
+    // Full ring returns null from ringTake until GPU signal advances past needed_sig.
     ctx.pm4.wptr = 192;
-    ctx.pm4.ring_floor = 0;
-    try std.testing.expect(ctx.pm4.ringTake(KFD_RING_RESERVE_DW) == null);
-    ctx.pm4.markReclaimed(192);
-    try std.testing.expect(ctx.pm4.ringTake(KFD_RING_RESERVE_DW) != null);
+    sig_mem = 0;
+    try std.testing.expect(ctx.pm4.ringTake(ctx.pm4.chunkDwords(), ctx.pm4.reserveDwords()) == null);
+    sig_mem = 192;
+    try std.testing.expect(ctx.pm4.ringTake(ctx.pm4.chunkDwords(), ctx.pm4.reserveDwords()) != null);
 
-    // B1/B2: Context owns submit_mu; second acquire by the same thread fails closed instead of deadlocking.
-    try ctx.tryAcquireSubmit(0x1234);
-    try std.testing.expect(ctx.isSubmitOwnedBy(0x1234));
-    try std.testing.expectError(Error.CommandBufferCommitFailed, ctx.tryAcquireSubmit(0x1234));
-    ctx.releaseSubmit();
-    try std.testing.expect(!ctx.isSubmitOwnedBy(0x1234));
-    try ctx.tryAcquireSubmit(0x1234);
-    ctx.releaseSubmit();
-
-    // B3: waitFence publishes ONLY last_published_wptr (with HDP flush), never half-encoded wptr.
-    const f = ctx.pm4.emitFenceAndKick().?;
-    const published = f.end_wptr;
-    ctx.pm4.wptr = published + 17; // simulate another CB mid-encoding!
+    // Wait publishes ONLY last_published_wptr (with gfx12 HDP write-1 flush) on 10 ms re-ring,
+    // raises failed_at on timeout, and recovers automatically once sig >= failed_at.
+    ctx.pm4.wptr = 32;
+    sig_mem = 0;
+    const published = try ctx.fence(5 * std.time.ns_per_ms);
+    ctx.pm4.wptr = published + 17; // simulate another submit mid-write
     hdp_mem = 0;
     db_mem = 0;
-    // Timeout path: must set ring_stalled, flush HDP, and ring ONLY `published` (never `published + 17`).
-    try std.testing.expect(!ctx.waitFence(f.seq, f.end_wptr, 1 * std.time.ns_per_ms, 0, false, false));
-    try std.testing.expect(ctx.ring_stalled);
+    try std.testing.expect(!ctx.wait(published, 15 * std.time.ns_per_ms, 0, false));
+    try std.testing.expect(ctx.isStalledOrFaulted());
     try std.testing.expectEqual(@as(u32, 1), hdp_mem);
     try std.testing.expectEqual(published, db_mem);
 
-    // Completion path: when sig reaches seq, waitFence clears ring_stalled and advances ring_floor.
-    sig_mem = f.seq;
-    try std.testing.expect(ctx.waitFence(f.seq, f.end_wptr, 5 * std.time.ns_per_ms, 0, false, false));
-    try std.testing.expect(!ctx.ring_stalled);
-    try std.testing.expectEqual(f.end_wptr, ctx.pm4.ring_floor);
+    // Completion path: once GPU writes sig == published, wait returns true and queue recovers.
+    sig_mem = published;
+    try std.testing.expect(ctx.wait(published, 5 * std.time.ns_per_ms, 0, false));
+    try std.testing.expect(!ctx.isStalledOrFaulted());
+
+    // VM fault stays permanently fatal even after sig advances.
+    ctx.vm_faulted.store(true, .release);
+    try std.testing.expect(ctx.isStalledOrFaulted());
 }
