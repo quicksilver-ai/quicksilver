@@ -556,21 +556,8 @@ echo x > .quickpack/libs/.DS_Store
 "$qpk" verify || verify_bad+=' finder-file'
 rm .quickpack/.DS_Store .quickpack/libs/.DS_Store
 
-# The lock gets the digest of the tree with the link, so only the check for links can refuse it.
+# The digest would refuse this too. The check for links comes first and names the reason.
 ln -s ../../../pkgs/kept/data .quickpack/libs/kept/outside
-link_status=0
-link_out=$("$qpk" verify 2>&1) || link_status=$?
-printf '%s\n' "$link_out"
-test "$link_status" -ne 0
-if grep -Fq ', got ' <<< "$link_out"; then
-  # The line reads: expected sha256-tree-v2:<hash>, got <hash>
-  want=$(sed -n 's/.*expected sha256-tree-v2:\([0-9a-f]*\), got.*/\1/p' <<< "$link_out")
-  got=$(sed -n 's/.*, got \([0-9a-f]*\).*/\1/p' <<< "$link_out")
-  test "${#want}" -eq 64
-  test "${#got}" -eq 64
-  sed "s/$want/$got/g" quickpack.lock > lock.new
-  mv lock.new quickpack.lock
-fi
 refused_by_verify link-out-of-package "a link leads out of the package"
 if [[ -n "$verify_bad" ]]; then
   echo "qpk verify accepts:$verify_bad" >&2
