@@ -20,6 +20,7 @@ const scanner = @import("scanner.zig");
 const semver = @import("semver.zig");
 const adapter = @import("adapter.zig");
 const license = @import("license.zig");
+const one_tree = @import("one_tree.zig");
 const approval = @import("approval.zig");
 const home_env_mod = @import("home_env.zig");
 const patcher = @import("patcher.zig");
@@ -2510,7 +2511,7 @@ pub fn extractArchiveSubdirInStagingWithLimits(
 
     // Validate the entire archive before any staging or extraction. A link in
     // another package may exist, but no member may write through it.
-    try validateArchiveWithLimits(allocator, io, archive_path, kind == .zip, limits);
+    const listed = try validateArchiveWithLimitsAndPolicy(allocator, io, archive_path, kind == .zip, limits, false, .{}, null);
     defer pruneEmptyDir(allocator, staging_parent);
     const stage_dir = try makeUniqueStagingDirIn(allocator, io, staging_parent, "arc", dep_name);
     defer allocator.free(stage_dir);
@@ -2523,6 +2524,7 @@ pub fn extractArchiveSubdirInStagingWithLimits(
         .tar => try tools.runVoid(allocator, io, .tar_extract, .{ .archive_path = archive_path, .extract_dir = stage_dir, .tar_extract_kind = .tar }),
         .zip => try tools.runVoid(allocator, io, .zip_extract, .{ .archive_path = archive_path, .extract_dir = stage_dir }),
     }
+    try one_tree.checkUnpacked(allocator, stage_dir, .files, listed);
 
     return try extractSubdirClean(allocator, io, stage_dir, subdir, install_rel, dep_name);
 }
@@ -2966,6 +2968,7 @@ pub const ArchiveRejectKind = enum {
     absolute_member,
     unsafe_member,
     duplicate_member,
+    joined_names,
     git_metadata,
     empty_archive,
     listing_mismatch,
@@ -3040,7 +3043,7 @@ fn extractArchiveRootInStagingWithLimitsAndEnv(
 ) FetchError![64]u8 {
     const kind = detectArchiveKind(archive_path) orelse return FetchError.UnsupportedArchive;
 
-    try validateArchiveWithLimitsAndPolicy(allocator, io, archive_path, kind == .zip, limits, strict_release, tool_env, reject_out);
+    const listed = try validateArchiveWithLimitsAndPolicy(allocator, io, archive_path, kind == .zip, limits, strict_release, tool_env, reject_out);
     defer pruneEmptyDir(allocator, staging_parent);
     const stage_dir = try makeUniqueStagingDirIn(allocator, io, staging_parent, "relarc", dep_name);
     defer allocator.free(stage_dir);
@@ -3053,6 +3056,10 @@ fn extractArchiveRootInStagingWithLimitsAndEnv(
         .tar => try tools.runVoid(allocator, io, .tar_extract, .{ .archive_path = archive_path, .extract_dir = stage_dir, .tar_extract_kind = .tar, .env_lookup = tool_env }),
         .zip => try tools.runVoid(allocator, io, .zip_extract, .{ .archive_path = archive_path, .extract_dir = stage_dir, .env_lookup = tool_env }),
     }
+    one_tree.checkUnpacked(allocator, stage_dir, .files, listed) catch |err| {
+        if (err == error.PathEscape) setArchiveReject(reject_out, .joined_names);
+        return err;
+    };
 
     try deleteRelTreeFsopen(allocator, install_rel);
     try tools.runVoid(allocator, io, .copy_fs, .{
@@ -4004,7 +4011,54 @@ fn stageSelection(
         if (license.isLicenseFileName(name) or license.isNoticeFileName(name)) try args.append(a, name);
     }
     try tools.runVoid(a, io, .git_untrusted_fetch, .{ .git_dir = stage_dir, .git_args = args.items, .ceiling_dir = ceil, .env_lookup = tool_env });
+    if (selection.own_list != null) try args.append(a, manifest.QPK_PATHS_FILE);
+    try checkCheckout(a, io, stage_dir, ceil, args.items[4..], "", tool_env);
     return .{ .dir = stage_dir, .own_files = own_files };
+}
+
+/// Holds the checkout in `stage_dir` to the names that the commit has for `paths` (all when empty).
+/// Names that differ from such a path only in case count too, so every machine refuses them.
+/// With a `subdir` only that folder counts: git may have checked out more beside it.
+fn checkCheckout(
+    a: Allocator,
+    io: std.Io,
+    stage_dir: []const u8,
+    ceil: []const u8,
+    paths: []const []const u8,
+    subdir: []const u8,
+    tool_env: tools.EnvLookup,
+) FetchError!void {
+    var names_res = try tools.run(a, io, .git_untrusted_meta, .{ .git_dir = stage_dir, .git_args = &.{ "ls-tree", "-r", "-z", "--name-only", "HEAD" }, .ceiling_dir = ceil, .env_lookup = tool_env });
+    defer names_res.deinit(a);
+    var set: one_tree.PathSet = .init(a);
+    defer set.deinit();
+    var found = paths.len == 0;
+    var other_case: ?[]const u8 = null;
+    var it = std.mem.tokenizeScalar(u8, names_res.stdout, 0);
+    while (it.next()) |name| {
+        var touched = paths.len == 0;
+        for (paths) |path| {
+            if (!one_tree.touches(name, path)) continue;
+            touched = true;
+            if (isSameOrInside(name, path)) found = true else other_case = name;
+        }
+        if (touched) try set.add(name);
+    }
+    if (!found) {
+        // The copy of the package reports a folder that the commit does not have.
+        const name = other_case orelse return;
+        std.debug.print("qpk: the commit has '{f}', but not '{f}'\n", .{ manifest.ScreenText{ .text = name }, manifest.ScreenText{ .text = subdir } });
+        return FetchError.SubdirNotFound;
+    }
+    if (set.count() == 0) return;
+    if (subdir.len == 0) return one_tree.checkUnpacked(a, stage_dir, .checkout, set.count());
+    // The set also holds `subdir` itself and the folders above it.
+    const inside = set.count() - (std.mem.countScalar(u8, subdir, '/') + 1);
+    // `subdir` is a link or a file, so the commit lists nothing in it. The copy of the package decides.
+    if (inside == 0) return;
+    const dir = try std.fmt.allocPrint(a, "{s}/{s}", .{ stage_dir, subdir });
+    defer a.free(dir);
+    try one_tree.checkUnpacked(a, dir, .checkout, inside);
 }
 
 /// The paths that the table in the checkout `stage_dir` lists for the package in `subdir`, or null
@@ -4103,6 +4157,11 @@ fn fetchCheckout(
     };
 
     errdefer if (staged.own_files) |list| manifest.freePathList(allocator, list);
+    switch (shape) {
+        .files => {},
+        .subdir => |subdir| try checkCheckout(allocator, io, stage_dir, stage_ceil, &.{subdir}, subdir, tool_env),
+        .full => try checkCheckout(allocator, io, stage_dir, stage_ceil, &.{}, "", tool_env),
+    }
     var verified = try verifyCheckout(allocator, io, staged, expected, target_ref, tool_env);
     verified.own_files = staged.own_files;
     return verified;
@@ -5059,6 +5118,8 @@ pub fn installDepWithOptions(
                     }
                 }
 
+                var hf_paths: one_tree.PathSet = .init(allocator);
+                defer hf_paths.deinit();
                 if (dep.pinned_files.items.len > 0) {
                     var list: HfFileList = .{};
                     defer list.deinit(allocator);
@@ -5103,6 +5164,7 @@ pub fn installDepWithOptions(
                     // Pre-validate that every pinned main-repo file exists in the tree and that any LFS
                     // oid matches the manifest SHA-256 BEFORE downloading multi-GiB weights.
                     for (dep.pinned_files.items) |pf| {
+                        try hf_paths.add(pf.dest);
                         if (pf.source_repo != null) continue;
                         const entry = tree_map.get(pf.dest) orelse {
                             std.debug.print("qpk: pinned Hugging Face file '{s}' not found in '{s}@{s}' for '{s}'\n", .{ pf.dest, repo, rev, dep.name });
@@ -5154,6 +5216,7 @@ pub fn installDepWithOptions(
 
                         if (!matchesAnyPattern(dep.files.items, rel_dest)) continue;
                         matched_files += 1;
+                        try hf_paths.add(rel_dest);
 
                         const info = try extractHfTreeItem(dep.name, rel_dest, fpath, item.object);
                         const dl_url = try hfFileUrlAlloc(allocator, hf_base, repo, rev, info.fpath);
@@ -5165,6 +5228,10 @@ pub fn installDepWithOptions(
                         return if (dep.subdir != null) FetchError.SubdirNotFound else FetchError.IoFailed;
                     }
                 }
+
+                const partial_tree = try std.fmt.allocPrint(allocator, "{s}/tree", .{partial_dir});
+                defer allocator.free(partial_tree);
+                try one_tree.checkUnpacked(allocator, partial_tree, .files, hf_paths.count());
 
                 // Atomically move verified `tree/` out of the partial dir into `install_rel`
                 // (O(1) same-filesystem rename via no-follow `partial_dir_handle.fd`),
@@ -8073,9 +8140,10 @@ pub fn validateArchiveWithLimits(a: Allocator, io: std.Io, path: []const u8, zip
 }
 
 pub fn validateArchiveWithLimitsAndEnv(a: Allocator, io: std.Io, path: []const u8, zip: bool, limits: ArchiveLimits, tool_env: tools.EnvLookup) FetchError!void {
-    return validateArchiveWithLimitsAndPolicy(a, io, path, zip, limits, false, tool_env, null);
+    _ = try validateArchiveWithLimitsAndPolicy(a, io, path, zip, limits, false, tool_env, null);
 }
 
+/// Returns the number of paths that the archive must give, for `one_tree.checkUnpacked`.
 fn validateArchiveWithLimitsAndPolicy(
     a: Allocator,
     io: std.Io,
@@ -8085,7 +8153,7 @@ fn validateArchiveWithLimitsAndPolicy(
     strict_release: bool,
     tool_env: tools.EnvLookup,
     reject_out: ?*ArchiveRejectKind,
-) FetchError!void {
+) FetchError!usize {
     if (reject_out) |ro| ro.* = .none;
     if (path.len == 0 or path[0] == '-') {
         if (reject_out) |ro| ro.* = .unsafe_member;
@@ -8119,7 +8187,7 @@ fn validateArchiveWithLimitsAndPolicy(
         return err;
     };
     defer listing_res.deinit(a);
-    try validateMembersWithLimitsAndPolicyDiag(a, names_res.stdout, listing_res.stdout, zip, limits, strict_release, reject_out);
+    return validateMembersWithLimitsAndPolicyDiag(a, names_res.stdout, listing_res.stdout, zip, limits, strict_release, reject_out);
 }
 
 fn validateMembers(a: Allocator, names: []const u8, listing: []const u8, zip: bool) FetchError!void {
@@ -8285,7 +8353,7 @@ fn validateMembersWithLimitsAndPolicy(
     limits: ArchiveLimits,
     strict_release: bool,
 ) FetchError!void {
-    return validateMembersWithLimitsAndPolicyDiag(a, names, listing, zip, limits, strict_release, null);
+    _ = try validateMembersWithLimitsAndPolicyDiag(a, names, listing, zip, limits, strict_release, null);
 }
 
 fn setArchiveReject(reject_out: ?*ArchiveRejectKind, kind: ArchiveRejectKind) void {
@@ -8300,10 +8368,12 @@ fn validateMembersWithLimitsAndPolicyDiag(
     limits: ArchiveLimits,
     strict_release: bool,
     reject_out: ?*ArchiveRejectKind,
-) FetchError!void {
+) FetchError!usize {
     setArchiveReject(reject_out, .none);
     var entries: std.StringArrayHashMapUnmanaged(u8) = .empty;
     defer entries.deinit(a);
+    var paths_seen: one_tree.PathSet = .init(a);
+    defer paths_seen.deinit();
     var total_bytes: u64 = 0;
     var entry_count: usize = 0;
     var lines = std.mem.tokenizeScalar(u8, listing, '\n');
@@ -8384,6 +8454,10 @@ fn validateMembersWithLimitsAndPolicyDiag(
             return error.ArchiveTooLarge;
         }
         if (is_root_dir) continue;
+        paths_seen.add(name) catch |err| {
+            if (err == error.PathEscape) setArchiveReject(reject_out, .joined_names);
+            return err;
+        };
         try entries.put(a, name, kind);
     }
     if (paths.next() != null) {
@@ -8404,6 +8478,7 @@ fn validateMembersWithLimitsAndPolicyDiag(
             }
         }
     }
+    return paths_seen.count();
 }
 
 test "Q3 archive rejects traversal, link descendants, duplicate paths and oversized listings" {
@@ -11247,6 +11322,39 @@ test "error-path: hfFileUrlAlloc" {
             try std.testing.expectEqualStrings("https://huggingface.co/o/r/resolve/main/sub/a%23b%3Fc%2541%20d.json", url);
         }
     }.work, .{});
+    try std.testing.expect(runs >= 2);
+}
+
+test "error-path: checkCheckout" {
+    const qsgate = @import("qsgate");
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const repo = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/repo", .{&tmp.sub_path});
+    defer gpa.free(repo);
+    const script =
+        \\git init -q "$1"; cd "$1"; mkdir -p sub/a other; echo 1 > sub/a/x; echo 2 > other/y; ln -s sub link; git add .
+        \\git -c user.name=t -c user.email=t@example.invalid -c commit.gpgsign=false commit -qm x
+        \\echo 3 > other/more
+    ;
+    const made = try std.process.run(gpa, io, .{ .argv = &.{ "/bin/sh", "-ec", script, "sh", repo } });
+    defer gpa.free(made.stdout);
+    defer gpa.free(made.stderr);
+    try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, made.term);
+
+    // `other/more` is not in the commit.
+    try std.testing.expectError(FetchError.PathEscape, checkCheckout(gpa, io, repo, parentDirOf(repo), &.{}, "", .{}));
+    try checkCheckout(gpa, io, repo, parentDirOf(repo), &.{"missing"}, "missing", .{});
+    try checkCheckout(gpa, io, repo, parentDirOf(repo), &.{"sub/a"}, "sub/a", .{});
+    try checkCheckout(gpa, io, repo, parentDirOf(repo), &.{"link"}, "link", .{});
+    // A disk that ignores case would open `sub` for it.
+    try std.testing.expectError(FetchError.SubdirNotFound, checkCheckout(gpa, io, repo, parentDirOf(repo), &.{"SUB"}, "SUB", .{}));
+    const runs = try qsgate.run(struct {
+        fn body(a: Allocator, io_h: std.Io, dir: []const u8) !void {
+            try checkCheckout(a, io_h, dir, parentDirOf(dir), &.{"sub"}, "sub", .{});
+        }
+    }.body, .{ io, repo });
     try std.testing.expect(runs >= 2);
 }
 
