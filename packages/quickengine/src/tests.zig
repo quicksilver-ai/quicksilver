@@ -3694,6 +3694,36 @@ test "quickengine (#1668): Request.tool_gate forces opener at token 0 and after 
         try std.testing.expectEqual(@as(u32, 5), sink.tokens[0]);
         try std.testing.expectEqual(@as(u32, 0), ToolGateSpecModel.g_draft_calls.load(.acquire));
     }
+
+    // 6. A seed gives the same text with and without drafts, also after the forced opener.
+    for ([_]u32{ 1, 2 }) |think_end_step| {
+        ToolGateSpecModel.g_emit_think_end_on_step.store(think_end_step, .release);
+        const tg: abi.ToolGate = .{
+            .opener = abi.span(u32, &ToolGateSpecModel.opener_toks),
+            .names = .{},
+            .think_end = ToolGateSpecModel.think_end_tok,
+        };
+        var accepted_think_end: usize = 0;
+        for (0..32) |seed| {
+            var plain = CollectedReq{};
+            var drafted = CollectedReq{};
+            for ([_]*CollectedReq{ &plain, &drafted }, 0..) |sink, i| {
+                try std.testing.expect(rt.submit(110 + i, &.{
+                    .prompt = abi.span(u32, &prompt),
+                    .max_tokens = 20,
+                    .sampling = .{ .temperature = 3, .seed = seed, .seeded = true },
+                    .no_drafts = sink == &plain,
+                    .tool_gate = &tg,
+                }, sink.sink()).isOk());
+                sink.waitFinished();
+            }
+            try std.testing.expectEqualSlices(u32, plain.tokens[0..plain.n_tokens], drafted.tokens[0..drafted.n_tokens]);
+            try std.testing.expectEqual(plain.reason, drafted.reason);
+            if (drafted.stats.accepted >= think_end_step and drafted.n_tokens > think_end_step and
+                drafted.tokens[think_end_step] == ToolGateSpecModel.think_end_tok) accepted_think_end += 1;
+        }
+        try std.testing.expect(accepted_think_end > 0);
+    }
 }
 
 test "cancelled waiting requests leave the queue while another request runs" {
