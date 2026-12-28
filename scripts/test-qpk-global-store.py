@@ -313,6 +313,65 @@ def main() -> int:
         run_qpk(qpk, ["verify", "--endpoint", "cpu"], proj_late, env)
         print("PASS 4: isolated scratch build blocks setsid detached child late writes (including open fd)")
 
+        # ── 4b. A child that makes its folders below $HOME again and again, as Python does for its cache ──
+        home_pkg = root / "pkg-home-child"
+        home_pkg.mkdir()
+        (home_pkg / "LICENSE").write_text(MIT_LICENSE)
+        home_stop = root / "home-child-stop"
+        home_done = root / "home-child-done"
+        home_spawner = root / "spawn-home-child.py"
+        home_spawner.write_text(
+            "import os, pathlib, subprocess, sys, time\n"
+            f"stop, done = pathlib.Path({str(home_stop)!r}), pathlib.Path({str(home_done)!r})\n"
+            "if sys.argv[1:] == ['--child']:\n"
+            "    late = os.path.join(os.environ['HOME'], 'late', 'cache')\n"
+            "    end = time.monotonic() + 60\n"
+            "    made = 0\n"
+            "    while not stop.exists() and time.monotonic() < end:\n"
+            "        try:\n"
+            "            if not os.path.isdir(late):\n"
+            "                os.makedirs(late, exist_ok=True)\n"
+            "                made += 1\n"
+            "        except OSError:\n"
+            "            pass\n"
+            "    part = done.with_name(done.name + '.part')\n"
+            "    part.write_text(str(made))\n"
+            "    os.replace(part, done)\n"
+            "else:\n"
+            "    os.mkdir('out')\n"
+            f"    pathlib.Path('out/libhome{SHLIB_EXT}').write_bytes({SHLIB_BYTES!r})\n"
+            "    subprocess.Popen([sys.executable, __file__, '--child'], start_new_session=True,\n"
+            "        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+            "    while not os.path.isdir(os.path.join(os.environ['HOME'], 'late', 'cache')):\n"
+            "        time.sleep(0.01)\n"
+        )
+        (home_pkg / "quickpack.yaml").write_text(
+            "package:\n  name: homepkg\n  version: 0.1.0\n  license: MIT\n"
+            "entrypoints:\n  default:\n    library: out/libhome{ext}\n"
+            f"    build: \"'{sys.executable}' '{home_spawner}'\"\n"
+        )
+        proj_home = root / "proj-home-child"
+        proj_home.mkdir()
+        (proj_home / "quickpack.yaml").write_text(
+            f"package:\n  name: home-app\n  version: 0.1.0\n  license: MIT\n"
+            f"libs:\n  homepkg:\n    source: path\n    path: {home_pkg}\n"
+        )
+        run_qpk(qpk, ["lock", "--endpoint", "cpu"], proj_home, env)
+        run_qpk(qpk, ["approve", "homepkg", "--endpoint", "cpu"], proj_home, env)
+        try:
+            run_qpk(qpk, ["install", "--endpoint", "cpu"], proj_home, env)
+        finally:
+            home_stop.write_text("")
+        deadline = time.monotonic() + 30.0
+        while not home_done.exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert int(home_done.read_text()) >= 2, "the child did not make its folder again after qpk removed it"
+        run_qpk(qpk, ["verify", "--endpoint", "cpu"], proj_home, env)
+        run_qpk(qpk, ["gc"], proj_home, env)
+        left = [p.name for p in (proj_home / ".qpk-history").iterdir() if p.name != ".lock"]
+        assert left == [], f"a build child left folders that qpk gc keeps: {left}"
+        print("PASS 4b: a build child that lives on cannot put a folder into the installed packages")
+
         # ── 5. `--local` bypasses `$QUICKPACK_HOME/store/` completely ──
         local_home = root / "home-local"
         local_env = make_env(local_home)

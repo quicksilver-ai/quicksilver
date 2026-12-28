@@ -279,8 +279,8 @@ pub const rows = [_]Row{
             .{
                 .site = .{ .path = "packages/quickpack/src/main.zig", .decl = "cmdVerify" },
                 .name = "STORE_DIR",
-                .count = 3,
-                .reason = "diagnostic label and runtimeLibrariesForSectionCmd argument",
+                .count = 1,
+                .reason = "passes store root name to fetcher.verifySection",
                 .remover = "none: verify display and owner helper call",
             },
             .{
@@ -301,7 +301,7 @@ pub const rows = [_]Row{
                 .site = .{ .path = "packages/quickpack/src/main.zig", .decl = "verifyStoreTrusted" },
                 .name = "STORE_DIR",
                 .count = 1,
-                .reason = "passes store root name to fetcher.verifyGenerationEntries",
+                .reason = "passes store root name to fetcher.verifySection",
                 .remover = "none: passes store root to owner helper",
             },
             .{
