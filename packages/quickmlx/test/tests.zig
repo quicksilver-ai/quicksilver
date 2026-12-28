@@ -5644,6 +5644,12 @@ test "#1450: fallible handle constructors, closure rc, re-entrant handler, long 
         try std.testing.expectError(error.CommandBufferExecutionFailed, m.slice_a_test.runErrorUnionForTest("waitForEpoch", "gpu timeout"));
         try std.testing.expectEqual(@as(usize, 1), cap.calls);
         try std.testing.expectEqualStrings("CommandBufferExecutionFailed: gpu timeout", cap.msg());
+
+        // A cause that does not fit is cut, not dropped.
+        cap.reset();
+        const long_cause: [2000]u8 = @splat('c');
+        try std.testing.expectError(error.CommandBufferExecutionFailed, m.slice_a_test.runErrorUnionForTest("waitForEpoch", "gpu timeout " ++ long_cause));
+        try std.testing.expect(std.mem.startsWith(u8, cap.msg(), "CommandBufferExecutionFailed: gpu timeout ccc"));
     }
 
     // Item 3: mlx_closure_apply matches mlx-c: normalizes non-zero callback return to 1, frees
