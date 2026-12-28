@@ -25,7 +25,6 @@ pub const FAT_MAGIC = macho.FAT_MAGIC;
 pub const FAT_MAGIC_64 = macho.FAT_MAGIC_64;
 pub const CPU_TYPE_X86_64 = macho.CPU_TYPE_X86_64;
 pub const CPU_TYPE_ARM64 = macho.CPU_TYPE_ARM64;
-pub const LC_VERSION_MIN_MACOSX = macho.LC_VERSION_MIN_MACOSX;
 pub const LC_BUILD_VER_CMD = macho.LC_BUILD_VER_CMD;
 pub const MAX_HEADER_BYTES = macho.MAX_HEADER_BYTES;
 pub const MAX_FAT_ARCHES = macho.MAX_FAT_ARCHES;
@@ -36,7 +35,7 @@ pub const parseMacho64Header = macho.parseMacho64Header;
 pub const MachoLoadCmdIter = macho.MachoLoadCmdIter;
 const parseFatHeader = macho.parseFatHeader;
 const decodeFatSliceAt = macho.decodeFatSliceAt;
-const decodeMachoVersion = macho.decodeMachoVersion;
+pub const compareVersion = macho.compareVersion;
 
 fn mapFsErr(err: fsopen.Error) Error {
     return macho.mapFsErr(err);
@@ -357,12 +356,6 @@ pub fn parseVersion(raw: []const u8) ?VersionTriple {
     return .{ .major = parts[0], .minor = parts[1], .patch = parts[2] };
 }
 
-pub fn compareVersion(a: VersionTriple, b: VersionTriple) std.math.Order {
-    if (a.major != b.major) return std.math.order(a.major, b.major);
-    if (a.minor != b.minor) return std.math.order(a.minor, b.minor);
-    return std.math.order(a.patch, b.patch);
-}
-
 fn hasDotDotSegment(path: []const u8) bool {
     var it = std.mem.splitScalar(u8, path, '/');
     while (it.next()) |seg| {
@@ -459,29 +452,12 @@ fn inspectMachoThinSlice(
     try src.readExact(slice_off, hdr_buf);
 
     var res: InspectResult = .{};
+    var build: ?macho.BuildVersion = null;
     var iter = try MachoLoadCmdIter.init(hdr_buf, hdr);
     while (try iter.next()) |lc| {
         const off = lc.offset;
         const cmdsize = lc.size;
         switch (lc.cmd) {
-            LC_BUILD_VER_CMD => {
-                if (cmdsize < 24) return error.InvalidBinaryHeader;
-                const minos_packed = std.mem.readInt(u32, hdr_buf[off + 12 ..][0..4], hdr.endian);
-                const mv = decodeMachoVersion(minos_packed);
-                res.minos = mv;
-                if (policy.max_minos) |max_v| {
-                    if (compareVersion(mv, max_v) == .gt) return error.MinOsExceeded;
-                }
-            },
-            LC_VERSION_MIN_MACOSX => {
-                if (cmdsize < 16) return error.InvalidBinaryHeader;
-                const minos_packed = std.mem.readInt(u32, hdr_buf[off + 8 ..][0..4], hdr.endian);
-                const mv = decodeMachoVersion(minos_packed);
-                if (res.minos == null) res.minos = mv;
-                if (policy.max_minos) |max_v| {
-                    if (compareVersion(mv, max_v) == .gt) return error.MinOsExceeded;
-                }
-            },
             LC_CODE_SIGNATURE => {
                 if (cmdsize < 16) return error.InvalidBinaryHeader;
                 const dataoff = std.mem.readInt(u32, hdr_buf[off + 8 ..][0..4], hdr.endian);
@@ -511,12 +487,19 @@ fn inspectMachoThinSlice(
                 const path = extractCStringInSlice(hdr_buf[off .. off + cmdsize], path_off) orelse return error.InvalidBinaryHeader;
                 if (!isAllowedMachoRpath(path)) return error.DisallowedRpath;
             },
-            else => {},
+            else => if (try macho.decodeBuildVersion(hdr_buf, lc, hdr.endian)) |v| {
+                build = .forMacos(build, v);
+            },
         }
     }
 
-    if (policy.max_minos != null and res.minos == null) {
-        return error.MinOsExceeded;
+    if (build) |b| {
+        if (b.platform != macho.PLATFORM_MACOS) return error.WrongOsOrArch;
+        res.minos = b.minos;
+    }
+    if (policy.max_minos) |max_v| {
+        const minos = res.minos orelse return error.MinOsExceeded;
+        if (compareVersion(minos, max_v) == .gt) return error.MinOsExceeded;
     }
     if (policy.require_code_signature_on_macos_arm64 and hdr.cputype == CPU_TYPE_ARM64 and !res.has_code_signature) {
         return error.MissingCodeSignature;
@@ -1031,6 +1014,21 @@ test "binary_inspect: inspectBinaryFile accepts clean Mach-O dylib/exec and reje
     defer a.free(high_minos);
     try std.testing.expectError(error.MinOsExceeded, TestBuilders.writeAndInspect(a, dir_fd, "himinos.dylib", high_minos, dylib_pol));
 
+    // Built for another Apple platform (iOS, 2). LC_BUILD_VERSION is the first load command, at 32.
+    const ios_dylib = try a.dupe(u8, good_dylib);
+    defer a.free(ios_dylib);
+    std.mem.writeInt(u32, ios_dylib[32 + 8 ..][0..4], 2, .little);
+    try std.testing.expectError(error.WrongOsOrArch, TestBuilders.writeAndInspect(a, dir_fd, "ios.dylib", ios_dylib, dylib_pol));
+
+    // A library for macOS and Mac Catalyst (6) has two build versions; the macOS one counts, in any order.
+    const v = macho.BuildVersion.forMacos;
+    const on_macos: macho.BuildVersion = .{ .platform = macho.PLATFORM_MACOS, .minos = .{ .major = 15, .minor = 0, .patch = 0 } };
+    const on_macos_newer: macho.BuildVersion = .{ .platform = macho.PLATFORM_MACOS, .minos = .{ .major = 26, .minor = 0, .patch = 0 } };
+    const on_catalyst: macho.BuildVersion = .{ .platform = 6, .minos = .{ .major = 18, .minor = 0, .patch = 0 } };
+    try std.testing.expectEqual(on_macos, v(on_macos, on_catalyst));
+    try std.testing.expectEqual(on_macos, v(on_catalyst, on_macos));
+    try std.testing.expectEqual(on_macos_newer, v(on_macos_newer, on_macos));
+
     // Missing LC_CODE_SIGNATURE on macOS arm64
     const unsigned = try TestBuilders.buildSyntheticMachoAlloc(
         a,
@@ -1308,10 +1306,10 @@ test "error-path: parseElfHeader, inspectBinarySource, inspectBinaryBytes, inspe
             const slices = try decodeFatTableAlloc(alloc, .{ .bytes = f_bytes }, MAX_FAT_ARCHES);
             defer alloc.free(slices);
             _ = try parseMacho64Header(m_bytes, m_bytes.len);
-            const v15: VersionTriple = .{ .major = 15, .minor = 0, .patch = 0 };
-            if (@import("builtin").cpu.arch == .aarch64) try std.testing.expectEqual(v15, (try macho.readMinMacos(alloc, .{ .bytes = f_bytes })).?);
-            try std.testing.expectEqual(v15, (try macho.readMinMacos(alloc, .{ .bytes = m_bytes })).?);
-            try std.testing.expectError(error.WrongOsOrArch, macho.readMinMacos(alloc, .{ .bytes = e_bytes }));
+            const v15: macho.BuildVersion = .{ .platform = macho.PLATFORM_MACOS, .minos = .{ .major = 15, .minor = 0, .patch = 0 } };
+            if (@import("builtin").cpu.arch == .aarch64) try std.testing.expectEqual(v15, (try macho.readBuildVersion(alloc, .{ .bytes = f_bytes })).?);
+            try std.testing.expectEqual(v15, (try macho.readBuildVersion(alloc, .{ .bytes = m_bytes })).?);
+            try std.testing.expectError(error.WrongOsOrArch, macho.readBuildVersion(alloc, .{ .bytes = e_bytes }));
             _ = try parseElfHeader(e_bytes, e_bytes.len, MAX_ELF_PHDRS);
             try std.testing.expect(isValidMachoSharedLib(m_bytes, MAX_FAT_ARCHES));
             try std.testing.expect(isValidMachoSharedLib(f_bytes, MAX_FAT_ARCHES));
