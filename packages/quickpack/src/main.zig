@@ -2778,9 +2778,17 @@ fn validatePublishPackage(
     defer if (unpacked_archive_dir) |*ud| ud.close();
     var unpacked_archive_path: ?[]u8 = null;
     defer if (unpacked_archive_path) |up| allocator.free(up);
+    const tool_env = tools.EnvLookup.fromEnvironMap(env_map);
+    const origin_slug = try publish_release.resolveRemoteRepoSlugAlloc(allocator, io, worktree_top, remote, tool_env);
+    defer if (origin_slug) |s| allocator.free(s);
+    const closure_entry = if (origin_slug) |s| short_names.closureEntryAt(s, pkg_rel) else null;
+    // The automatic archive holds one package folder, not the files that an installation gets.
+    if (closure_entry) |entry| if (source_archive_path == null) {
+        std.debug.print("qpk publish: {s}: use --source-archive with the files of '{s}' in scripts/qpk-paths.tsv\n", .{ m.name, entry.closure_section.? });
+        return error.NotStandalone;
+    };
 
     const has_build_zig = if (source_archive_path) |arch_path| blk_sa: {
-        const tool_env = tools.EnvLookup.fromEnvironMap(env_map);
         try publish_release.verifySuppliedSourceArchive(
             allocator,
             io,
@@ -2790,6 +2798,7 @@ fn validatePublishPackage(
             target_ver,
             git_tag,
             is_scoped,
+            if (closure_entry) |entry| entry.closure_section else null,
             gitlinks,
             stage_dir,
             arch_path,
@@ -2806,15 +2815,7 @@ fn validatePublishPackage(
         if (m.deps.items.len == 0) {
             all_deps_bundled_in_archive = true;
         } else {
-            const remote_repo_slug = try publish_release.resolveRemoteRepoSlugAlloc(
-                allocator,
-                io,
-                worktree_top,
-                remote,
-                tool_env,
-            );
-            defer if (remote_repo_slug) |s| allocator.free(s);
-            if (remote_repo_slug) |slug| {
+            if (origin_slug) |slug| {
                 var bundled = true;
                 for (m.deps.items) |*dep| {
                     if (dep.source != .github or dep.patches.items.len > 0) {
@@ -2855,7 +2856,7 @@ fn validatePublishPackage(
             .source = .project,
             .max_bytes = 0,
         }, .file);
-        if (bz_st == null and publish_gate.manifestInvokesZigBuild(&m)) {
+        if (bz_st == null and (closure_entry != null or publish_gate.manifestInvokesZigBuild(&m))) {
             std.debug.print("qpk publish: {s}: manifest runs 'zig build' without '{s}' in --source-archive\n", .{ m.name, bz_rel });
             return error.NotStandalone;
         }
@@ -2947,9 +2948,7 @@ fn validatePublishPackage(
     }
 
     const lic_s = std.mem.trim(u8, m.license orelse "", " \t\r\n");
-    const pub_remote_slug = try publish_release.resolveRemoteRepoSlugAlloc(allocator, io, worktree_top, remote, tools.EnvLookup.fromEnvironMap(env_map));
-    defer if (pub_remote_slug) |s| allocator.free(s);
-    const is_official_repo = if (pub_remote_slug) |s| trust.isOfficialRepoSlug(s) else false;
+    const is_official_repo = if (origin_slug) |s| trust.isOfficialRepoSlug(s) else false;
     if (is_official_repo) {
         if (!std.mem.eql(u8, lic_s, "Apache-2.0")) {
             std.debug.print("qpk publish: package.license must be Apache-2.0 for official quicksilver-ai/* packages (found '{s}')\n", .{lic_s});
@@ -2980,8 +2979,15 @@ fn validatePublishPackage(
         defer allocator.free(iso_root);
         const iso_home = try activation.temporary(allocator, iso_root);
         defer allocator.free(iso_home);
-        const iso_pkg = try std.fmt.allocPrint(allocator, "{s}/pkg", .{iso_root});
+        const iso_rel = if (closure_entry) |entry|
+            try store.lockInstallPath(allocator, entry.kind, m.name)
+        else
+            try allocator.dupe(u8, "pkg");
+        defer allocator.free(iso_rel);
+        const iso_pkg = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ iso_root, iso_rel });
         defer allocator.free(iso_pkg);
+        var iso_parent = try publish_release.openTypedDir(allocator, std.fs.path.dirname(iso_pkg).?, true);
+        iso_parent.close();
 
         const iso_copy_src = unpacked_archive_path orelse validate_dir;
         var cp_res = try tools.run(allocator, io, .copy_fs, .{
@@ -2994,6 +3000,9 @@ fn validatePublishPackage(
         if (cp_res.status != .exited or cp_res.status.exited != 0) {
             std.debug.print("qpk publish: {s}: failed to stage isolated standalone build copy\n", .{m.name});
             return error.NotStandalone;
+        }
+        if (closure_entry != null) {
+            try publish_release.completeInstallLayout(allocator, io, iso_root, iso_rel, pkg_rel, m.name, tools.EnvLookup.fromEnvironMap(env_map));
         }
 
         const iso_build_dir = if (unpacked_archive_path != null and pkg_rel.len > 0 and !std.mem.eql(u8, pkg_rel, "."))

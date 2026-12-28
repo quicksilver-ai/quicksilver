@@ -11,6 +11,13 @@ bin:
   qsrv: zig-out/bin/qsrv
   qslv: zig-out/bin/qsrv
 
+licenses:
+  waive:
+    - package: quickserve
+      path: packages/quickserve/src/bench_prompts/LICENSE-PSF.txt
+      sha256: "b0e25a78cffb43f4d92de8b61ccfa1f1f98ecbc22330b54b5251e7b6ba010231"
+      reason: "the CPython licence (PSF-2.0), not GPL: its history section names the GNU General Public License, and the PSF licence is version 2"
+
 scripts:
   build: zig build -Doptimize=ReleaseFast
   test: zig build test

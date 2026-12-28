@@ -265,7 +265,7 @@ grep -Fq "$pinned" docs/QUICKPACK-SUPPORT.md || {
   exit 1
 }
 
-scripts/qpk-source-archive.sh "$dist/qpk-$version-source.tar.gz"
+scripts/qpk-source-archive.sh "$dist/quickpack-$version-source.tar.gz"
 git show HEAD:scripts/install-qpk.sh > "$dist/install-qpk.sh"
 chmod 0755 "$dist/install-qpk.sh"
 
@@ -290,7 +290,7 @@ expected_tarballs=(
   "qpk-$version-darwin-arm64.tar.gz"
   "qpk-$version-linux-arm64.tar.gz"
   "qpk-$version-linux-x86_64.tar.gz"
-  "qpk-$version-source.tar.gz"
+  "quickpack-$version-source.tar.gz"
 )
 for name in "${expected_tarballs[@]}"; do
   path="$dist/$name"
