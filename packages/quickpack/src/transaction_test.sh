@@ -444,3 +444,56 @@ fresh_global_home="$work/fresh-global-home"
     grep -Fq 'Global packages: none' "$work/fresh-status-g.log"
     test -z "$(ls -A "$fresh_global_home/global" 2>/dev/null || true)"
 )
+
+# A package or a build may hold a read-only folder. Every command that replaces or removes it must
+# still work, and nothing of a build may stay in the live store.
+printf 'MIT License\nPermission is hereby granted, free of charge, without restriction.\n' > "$work/upstream-license"
+mkdir "$work/read-only"
+cd "$work/read-only"
+for p in locked other; do
+  mkdir -p "pkgs/$p/inside"
+  cp ../upstream-license "pkgs/$p/LICENSE"
+  echo one > "pkgs/$p/inside/data"
+  printf 'package:\n  name: %s\n  version: 0.1.0\n  kind: lib\n  license: MIT\n' "$p" > "pkgs/$p/quickpack.yaml"
+done
+chmod 555 pkgs/locked/inside
+"$qpk" init read-only
+"$qpk" add path:pkgs/locked
+"$qpk" add path:pkgs/other
+test "$(cat .quickpack/libs/locked/inside/data)" = one
+read_only_bad=''
+chmod 755 pkgs/locked/inside
+echo two > pkgs/locked/inside/data
+chmod 555 pkgs/locked/inside
+"$qpk" update locked || read_only_bad+=' update'
+test "$(cat .quickpack/libs/locked/inside/data)" = two || read_only_bad+=' update-content'
+"$qpk" remove locked || read_only_bad+=' remove'
+test ! -e .quickpack/libs/locked || read_only_bad+=' remove-content'
+test -e .quickpack/libs/other/inside/data || read_only_bad+=' other-package'
+
+mkdir "$work/read-only-build"
+cd "$work/read-only-build"
+mkdir upstream
+cp ../upstream-license upstream/LICENSE
+cat > quickpack.yaml <<'YAML'
+package:
+  name: read-only-build
+  version: 0.1.0
+kernels:
+  fixture:
+    source: path
+    path: upstream
+    build: "mkdir -p $HOME/left && echo x > $HOME/left/file && chmod 555 $HOME/left && echo built > marker"
+YAML
+"$qpk" install --no-build
+"$qpk" approve fixture
+"$qpk" install --allow-builds
+test "$(cat .quickpack/kernels/fixture/marker)" = built
+if test -e .quickpack/.staging; then
+  find .quickpack/.staging
+  read_only_bad+=' build-home'
+fi
+if [[ -n "$read_only_bad" ]]; then
+  echo "read-only folders:$read_only_bad" >&2
+  exit 1
+fi
