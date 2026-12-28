@@ -135,3 +135,44 @@ test "CUDA driver: CommandBuffer lifecycle K01-K05 parity" {
         try expectError(error.FunctionNotFound, enc.launchThreadgroups(tt, .{ 1, 1, 1 }, .{ 1, 1, 1 }));
     }
 }
+
+test "CUDA driver: the completion thread frees the stream and the device after everyone let go" {
+    errdefer std.debug.print("CUDA: {s}\n", .{cuda.vtable.lastError()});
+    const source =
+        \\extern "C" __global__ void slow(float *x) {
+        \\  float v = x[threadIdx.x];
+        \\  for (int i = 0; i < 4000000; ++i) v = v * 0.999f + 1.0f;
+        \\  x[threadIdx.x] = v;
+        \\}
+    ;
+    const vt = &cuda.vtable;
+    // The next round opens the driver again after the last one closed it on the completion thread.
+    for (0..4) |_| {
+        var dev = try Device.initBackend(.cuda);
+        var stream = try dev.createStream();
+        const hc = try HoldContext.createForQueue(stream.raw, stream.vt.residencyAdd, stream.vt.residencyRemove, stream.vt.residencyCommit, try dev.ledger());
+        var pipeline = try dev.compileKernel(.cuda_c, source, "slow", .fast);
+        var buf = try Buffer.allocDomainWithHoldContext(dev, 64 * @sizeOf(f32), .device_local, hc);
+        const tt = qs.op_contract.mintTestTicket();
+        const ev = try vt.eventCreate(dev.raw);
+        for (1..5) |n| {
+            var cmd = try Command.beginWithHoldContext(stream, false, hc);
+            defer cmd.release();
+            var enc = try cmd.beginCompute();
+            try enc.bindPipeline(tt, pipeline);
+            try enc.setBufferHeld(buf.raw, buf.ownerHold().?, 0, 0);
+            try enc.launchThreads(tt, .{ 64, 1, 1 }, .{ 64, 1, 1 });
+            enc.end();
+            try vt.cmdSignalEvent(cmd.raw.?, ev, n);
+            try cmd.commitAsync();
+        }
+        const pending = vt.eventValue(ev) < 4;
+        vt.eventRelease(ev);
+        buf.deinit();
+        pipeline.deinit();
+        stream.deinit();
+        dev.deinit();
+        try expect(pending); // Otherwise this test did not test anything.
+        hc.destroy(); // Waits until every handler ran.
+    }
+}
