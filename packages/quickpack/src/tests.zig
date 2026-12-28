@@ -63,6 +63,94 @@ comptime {
     _ = user_file_mod;
 }
 
+test "one path rule for the files that a manifest names" {
+    const a = std.testing.allocator;
+    const long: [513]u8 = @splat('a');
+    const cases = [_]struct { path: []const u8, ok: bool }{
+        .{ .path = "patches/fix.patch", .ok = true },
+        .{ .path = ".github/fix.patch", .ok = true },
+        .{ .path = "../fix.patch", .ok = false },
+        .{ .path = "a:b", .ok = false },
+        .{ .path = "a/.git/b", .ok = false },
+        .{ .path = "a/GIT~1/b", .ok = false },
+        .{ .path = &long, .ok = false },
+    };
+    for (cases) |case| {
+        inline for (.{
+            "patches:\n      - \"{s}\"",
+            "patches:\n      - path: \"{s}\"",
+            "patches:\n      - path: fix.patch\n        replace: \"{s}\"",
+            "adapter: \"{s}\"",
+            "adapter:\n      shim: \"{s}\"",
+        }) |form| {
+            const field = try std.fmt.allocPrint(a, form, .{case.path});
+            defer a.free(field);
+            const yaml = try std.fmt.allocPrint(a, "package:\n  name: app\nlibs:\n  dep:\n    source: path\n    path: dep\n    {s}\n", .{field});
+            defer a.free(yaml);
+            if (manifest.Manifest.parseFromYaml(a, yaml)) |m_val| {
+                var m = m_val;
+                m.deinit();
+                if (!case.ok) std.debug.print("accepted: {s}\n", .{field});
+                try std.testing.expect(case.ok);
+            } else |err| {
+                if (case.ok) return err;
+            }
+        }
+
+        const lock = try std.fmt.allocPrint(a,
+            \\version: 5
+            \\sections:
+            \\  cpu/linux/x86_64:
+            \\    backend: cpu
+            \\    os: linux
+            \\    arch: x86_64
+            \\    build_mode: no-build
+            \\    resolution: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+            \\    packages:
+            \\      dep:
+            \\        kind: libs
+            \\        source: path
+            \\        resolved: path:dep
+            \\        base_identity_sha256: qpk-base-inputs-v1:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+            \\        patches:
+            \\          - path: "{s}"
+            \\            sha256: cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
+            \\        install_path: .quickpack/libs/dep
+            \\        prepared_sha256: sha256-tree-v2:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd
+            \\        edges:
+            \\          - from: root:app
+            \\            want: head
+            \\
+        , .{case.path});
+        defer a.free(lock);
+        if (manifest.Lockfile.decodeForReader(a, lock)) |lf_val| {
+            var lf = lf_val;
+            lf.deinit();
+            try std.testing.expect(case.ok);
+        } else |err| {
+            if (case.ok) return err;
+        }
+
+        // `qpk patch add`: an allowed path gets as far as opening the file, which does not exist.
+        var m = try manifest.Manifest.parseFromYaml(a, "package:\n  name: app\nlibs:\n  dep:\n    source: path\n    path: dep\n");
+        defer m.deinit();
+        const added = @import("patch_command.zig").run(a, std.testing.io, undefined, &m, .add, "dep", case.path, undefined);
+        if (case.ok) {
+            try std.testing.expectError(error.NotFound, added);
+        } else if (added) |_| {
+            return error.TestUnexpectedResult;
+        } else |err| {
+            try std.testing.expect(err != error.NotFound);
+        }
+
+        if (!case.ok) {
+            var fs_calls: usize = 0;
+            try std.testing.expectError(patchsrc.Error.InvalidPatchPath, patchsrc.readWithHook(a, fsopen.CWD, case.path, &fs_calls));
+            try std.testing.expectEqual(@as(usize, 0), fs_calls);
+        }
+    }
+}
+
 test "manifest bin: parse, round-trip, and fail-closed validation" {
     const a = std.testing.allocator;
     const sample =
