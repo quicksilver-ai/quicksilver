@@ -33,4 +33,10 @@ struct QsHeadPickTop4x64Params {
 };
 QS_STATIC_ASSERT(sizeof(QsHeadPickTop4x64Params) == 8, "");
 
+struct QsEmbedQ5kIdxParams {
+    qs_u32 vocab;
+    qs_u32 dim;
+};
+QS_STATIC_ASSERT(sizeof(QsEmbedQ5kIdxParams) == 8, "");
+
 #endif

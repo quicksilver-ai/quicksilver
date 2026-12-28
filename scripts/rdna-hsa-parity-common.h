@@ -266,6 +266,73 @@ static inline double dispatch_sync(HsaCtx *ctx, KernInfo ki, uint32_t grid_wg, u
     return (t1.tv_sec - t0.tv_sec) * 1e6 + (t1.tv_nsec - t0.tv_nsec) * 1e-3;
 }
 
+static inline double bench_us(HsaCtx *ctx, KernInfo ki, uint32_t grid_wgs, uint32_t wg_x, const void *ka_src, size_t ka_sz, int iters) {
+    for (int w = 0; w < 5; w++) (void)dispatch_sync(ctx, ki, grid_wgs, wg_x, ka_src, ka_sz);
+    double sum = 0.0;
+    for (int i = 0; i < iters; i++) sum += dispatch_sync(ctx, ki, grid_wgs, wg_x, ka_src, ka_sz);
+    return sum / (double)iters;
+}
+
+// Submit two back-to-back AQL kernel dispatches separated by an AQL barrier in a SINGLE
+// queue submission (one doorbell write, one completion signal wait) for fair 1-vs-2 kernel timing.
+static inline double dispatch_pair_sync(
+    HsaCtx *ctx,
+    KernInfo k1, uint32_t grid1, uint16_t wg1, const void *ka1_src, size_t ka1_len,
+    KernInfo k2, uint32_t grid2, uint16_t wg2, const void *ka2_src, size_t ka2_len
+) {
+    void *ka1 = NULL, *ka2 = NULL;
+    CHECK_HSA(hsa_amd_memory_pool_allocate(ctx->kernarg_pool, ka1_len < 64 ? 64 : ka1_len, 0, &ka1));
+    CHECK_HSA(hsa_amd_memory_pool_allocate(ctx->kernarg_pool, ka2_len < 64 ? 64 : ka2_len, 0, &ka2));
+    CHECK_HSA(hsa_amd_agents_allow_access(1, &ctx->gpu, NULL, ka1));
+    CHECK_HSA(hsa_amd_agents_allow_access(1, &ctx->gpu, NULL, ka2));
+    memcpy(ka1, ka1_src, ka1_len);
+    memcpy(ka2, ka2_src, ka2_len);
+    hsa_signal_t sig;
+    CHECK_HSA(hsa_signal_create(1, 0, NULL, &sig));
+    struct timespec t0, t1;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    uint64_t idx = hsa_queue_add_write_index_relaxed(ctx->queue, 2);
+    hsa_kernel_dispatch_packet_t *p1 = (hsa_kernel_dispatch_packet_t *)ctx->queue->base_address + (idx % ctx->queue->size);
+    hsa_kernel_dispatch_packet_t *p2 = (hsa_kernel_dispatch_packet_t *)ctx->queue->base_address + ((idx + 1) % ctx->queue->size);
+    memset((char *)p1 + 4, 0, sizeof(*p1) - 4);
+    p1->setup = 1; p1->workgroup_size_x = wg1; p1->workgroup_size_y = 1; p1->workgroup_size_z = 1;
+    p1->grid_size_x = grid1 * wg1; p1->grid_size_y = 1; p1->grid_size_z = 1;
+    p1->private_segment_size = k1.priv; p1->group_segment_size = k1.lds;
+    p1->kernel_object = k1.obj; p1->kernarg_address = ka1; p1->completion_signal.handle = 0;
+
+    memset((char *)p2 + 4, 0, sizeof(*p2) - 4);
+    p2->setup = 1; p2->workgroup_size_x = wg2; p2->workgroup_size_y = 1; p2->workgroup_size_z = 1;
+    p2->grid_size_x = grid2 * wg2; p2->grid_size_y = 1; p2->grid_size_z = 1;
+    p2->private_segment_size = k2.priv; p2->group_segment_size = k2.lds;
+    p2->kernel_object = k2.obj; p2->kernarg_address = ka2; p2->completion_signal = sig;
+
+    uint16_t hdr = (HSA_PACKET_TYPE_KERNEL_DISPATCH << HSA_PACKET_HEADER_TYPE)
+                 | (1 << HSA_PACKET_HEADER_BARRIER)
+                 | (HSA_FENCE_SCOPE_SYSTEM << HSA_PACKET_HEADER_SCACQUIRE_FENCE_SCOPE)
+                 | (HSA_FENCE_SCOPE_SYSTEM << HSA_PACKET_HEADER_SCRELEASE_FENCE_SCOPE);
+    __atomic_store_n((uint16_t *)p2, hdr, __ATOMIC_RELEASE);
+    __atomic_store_n((uint16_t *)p1, hdr, __ATOMIC_RELEASE);
+    hsa_signal_store_screlease(ctx->queue->doorbell_signal, idx + 1);
+    while (hsa_signal_wait_scacquire(sig, HSA_SIGNAL_CONDITION_EQ, 0, UINT64_MAX, HSA_WAIT_STATE_ACTIVE) != 0) {}
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    hsa_signal_destroy(sig);
+    hsa_amd_memory_pool_free(ka1);
+    hsa_amd_memory_pool_free(ka2);
+    return (t1.tv_sec - t0.tv_sec) * 1e6 + (t1.tv_nsec - t0.tv_nsec) * 1e-3;
+}
+
+static inline double bench_pair_us(
+    HsaCtx *ctx,
+    KernInfo k1, uint32_t grid1, uint16_t wg1, const void *ka1_src, size_t ka1_len,
+    KernInfo k2, uint32_t grid2, uint16_t wg2, const void *ka2_src, size_t ka2_len,
+    int iters
+) {
+    for (int w = 0; w < 5; w++) (void)dispatch_pair_sync(ctx, k1, grid1, wg1, ka1_src, ka1_len, k2, grid2, wg2, ka2_src, ka2_len);
+    double sum = 0.0;
+    for (int i = 0; i < iters; i++) sum += dispatch_pair_sync(ctx, k1, grid1, wg1, ka1_src, ka1_len, k2, grid2, wg2, ka2_src, ka2_len);
+    return sum / (double)iters;
+}
+
 typedef struct { double rms_rel, max_err; size_t bad; } ErrStats;
 
 static inline ErrStats eval_err(const float *got, const double *ref, size_t n, double rms_lim, double atol, double rtol) {

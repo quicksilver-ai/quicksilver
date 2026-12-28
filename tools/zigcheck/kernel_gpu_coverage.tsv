@@ -393,6 +393,7 @@ qs_fusion_gemv_f32_f32	qs_fusion_rdna_qwen4_aux.qk.hpp	gpu-test	any
 qs_fusion_hc_comb_norm_q8_f32	qs_fusion_rdna_decode_ops.qk.hpp	gpu-test	any
 qs_fusion_hc_norm_q8_f32	qs_fusion_rdna_qwen4_aux.qk.hpp	gpu-test	any
 qs_fusion_hc_pre_mix_q8_f32	qs_fusion_rdna_qwen4_aux.qk.hpp	gpu-test	any
+qs_fusion_embed_q5k_idx_f32	qs_fusion_head_pick.qk.hpp	gpu-test	unreached:rdna-only-gguf-embed
 qs_fusion_head_pick_top4x64_f32	qs_fusion_head_pick.qk.hpp	gpu-test	any
 qs_fusion_head_pick_toph_f32	qs_fusion_head_pick.qk.hpp	gpu-test	any
 qs_fusion_init_hc_f32	qs_fusion_rdna_qwen4_aux.qk.hpp	gpu-test	any
