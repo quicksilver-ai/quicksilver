@@ -42,7 +42,16 @@ pub const Driver = struct {
     cuLaunchKernel: *const fn (H, u32, u32, u32, u32, u32, u32, u32, H, [*]const *const anyopaque, ?H) callconv(.c) c_int,
     cuLaunchKernelEx: *const fn (*const LaunchConfig, H, [*]const *const anyopaque, ?H) callconv(.c) c_int,
     cuTensorMapEncodeTiled: *const fn (*TensorMap, c_int, u32, u64, [*]const u64, [*]const u64, [*]const u32, [*]const u32, c_int, c_int, c_int, c_int) callconv(.c) c_int,
+    cuStreamBeginCapture_v2: *const fn (H, c_int) callconv(.c) c_int,
+    cuStreamEndCapture: *const fn (H, *H) callconv(.c) c_int,
+    cuGraphInstantiateWithFlags: *const fn (*H, H, u64) callconv(.c) c_int,
+    cuGraphUpload: *const fn (H, H) callconv(.c) c_int,
+    cuGraphLaunch: *const fn (H, H) callconv(.c) c_int,
+    cuGraphDestroy: *const fn (H) callconv(.c) c_int,
+    cuGraphExecDestroy: *const fn (H) callconv(.c) c_int,
 };
+
+pub const CU_STREAM_CAPTURE_MODE_THREAD_LOCAL: c_int = 1;
 
 pub const TensorMap = extern struct {
     opaque_words: [16]u64 align(64) = @splat(0),
@@ -62,6 +71,10 @@ pub const CU_TENSOR_MAP_DATA_TYPE_TFLOAT32: c_int = 11;
 pub const CU_TENSOR_MAP_DATA_TYPE_TFLOAT32_FTZ: c_int = 12;
 pub const CU_TENSOR_MAP_INTERLEAVE_NONE: c_int = 0;
 pub const CU_TENSOR_MAP_SWIZZLE_NONE: c_int = 0;
+pub const CU_TENSOR_MAP_SWIZZLE_32B: c_int = 1;
+pub const CU_TENSOR_MAP_SWIZZLE_64B: c_int = 2;
+pub const CU_TENSOR_MAP_SWIZZLE_128B: c_int = 3;
+pub const CU_TENSOR_MAP_L2_PROMOTION_NONE: c_int = 0;
 pub const CU_TENSOR_MAP_L2_PROMOTION_L2_256B: c_int = 3;
 pub const CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE: c_int = 0;
 
