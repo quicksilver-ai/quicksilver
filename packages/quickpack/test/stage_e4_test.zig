@@ -182,10 +182,6 @@ test "E4 (#905): staged backend:metal and all manifest files: stages build from 
     //    with isolated scratch HOME, TMPDIR, and ZIG_GLOBAL_CACHE_DIR.
     for (cases.items, 0..) |*sc, idx| {
         const resolved = sc.build_cmd.resolveForOs(host_os) orelse continue;
-        var disp_w = std.Io.Writer.Allocating.init(a);
-        defer disp_w.deinit();
-        try resolved.writeDisplay(&disp_w.writer);
-        const cmd_disp = disp_w.written();
 
         const stage_dir = try std.fmt.allocPrint(a, "{s}/stage-{d}", .{ tmp_abs, idx });
         defer a.free(stage_dir);
@@ -232,11 +228,11 @@ test "E4 (#905): staged backend:metal and all manifest files: stages build from 
 
         if (res.term != .exited or res.term.exited != 0) {
             std.debug.print(
-                "E4 FAIL stage '{s}' ({d} files, cmd='{s}'):\nstdout:\n{s}\nstderr:\n{s}\n",
-                .{ sc.name, sc.files.len, cmd_disp, res.stdout, res.stderr },
+                "E4 FAIL stage '{s}' ({d} files, cmd='{f}'):\nstdout:\n{s}\nstderr:\n{s}\n",
+                .{ sc.name, sc.files.len, resolved, res.stdout, res.stderr },
             );
             return error.StagedBuildFailed;
         }
-        std.debug.print("PASS E4 stage '{s}' ({d} files, cmd='{s}')\n", .{ sc.name, sc.files.len, cmd_disp });
+        std.debug.print("PASS E4 stage '{s}' ({d} files, cmd='{f}')\n", .{ sc.name, sc.files.len, resolved });
     }
 }

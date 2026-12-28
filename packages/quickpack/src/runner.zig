@@ -79,6 +79,10 @@ fn runBuildCommand(
     }
 }
 
+fn printStep(name: []const u8, cmd: manifest.BuildCommandView) void {
+    std.debug.print("qpk> [{f}] {f}\n", .{ manifest.ScreenText{ .text = name }, cmd });
+}
+
 /// Typed environment values resolved once at CLI startup via `qsenv` and forwarded to `runner`.
 pub const RunEnv = struct {
     target: declaration.EnvInput = .{},
@@ -213,7 +217,7 @@ fn runScriptImpl(
         }) orelse return error.NoBuildDefined;
     } else blk_s: {
         const m = m_opt orelse return error.ScriptNotFound;
-        break :blk_s .{ .shell = m.findScript(script_name) orelse return error.ScriptNotFound };
+        break :blk_s m.findScript(script_name) orelse return error.ScriptNotFound;
     };
 
     // Read-only generation check (waits out any live writer under LOCK_SH, fails closed
@@ -417,16 +421,13 @@ fn runScriptImpl(
     defer allocator.free(pre_name);
     if (m_opt) |m| {
         if (m.findScript(pre_name)) |pre_cmd| {
-            std.debug.print("qpk> [{s}] {s}\n", .{ pre_name, pre_cmd });
-            const pre_rc = try runShellCommand(allocator, io, pre_cmd, &.{}, &env);
+            printStep(pre_name, pre_cmd);
+            const pre_rc = try runBuildCommand(allocator, io, pre_cmd, &.{}, &env);
             if (pre_rc != 0) return pre_rc;
         }
     }
 
-    var disp_aw: std.Io.Writer.Allocating = .init(allocator);
-    defer disp_aw.deinit();
-    try main_cmd.writeDisplay(&disp_aw.writer);
-    std.debug.print("qpk> [{s}] {s}\n", .{ script_name, disp_aw.written() });
+    printStep(script_name, main_cmd);
     const rc = try runBuildCommand(allocator, io, main_cmd, extra_args, &env);
     if (rc != 0) return rc;
 
@@ -435,8 +436,8 @@ fn runScriptImpl(
     defer allocator.free(post_name);
     if (m_opt) |m| {
         if (m.findScript(post_name)) |post_cmd| {
-            std.debug.print("qpk> [{s}] {s}\n", .{ post_name, post_cmd });
-            const post_rc = try runShellCommand(allocator, io, post_cmd, &.{}, &env);
+            printStep(post_name, post_cmd);
+            const post_rc = try runBuildCommand(allocator, io, post_cmd, &.{}, &env);
             if (post_rc != 0) return post_rc;
         }
     }

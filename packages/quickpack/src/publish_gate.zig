@@ -687,8 +687,8 @@ pub fn manifestInvokesZigBuild(m: *const manifest.Manifest) bool {
         if (entry.value_ptr.build) |*spec| if (spec.any(runsZigBuild)) return true;
     }
     if (m.build_script) |*spec| if (spec.any(runsZigBuild)) return true;
-    for (m.scripts.items) |script| {
-        if (runsZigBuild(.{ .shell = script.cmd })) return true;
+    for (m.scripts.items) |*script| {
+        if (runsZigBuild(script.command())) return true;
     }
     return false;
 }
@@ -1100,7 +1100,7 @@ test "error-path: validateStandalonePackage" {
     defer m_clean.deinit();
     try m_clean.scripts.append(gpa, .{
         .name = try gpa.dupe(u8, "build"),
-        .cmd = try gpa.dupe(u8, "zig build -Doptimize=ReleaseFast"),
+        .script_text = try gpa.dupe(u8, "zig build -Doptimize=ReleaseFast"),
     });
 
     const runs = try qsgate.run(struct {
