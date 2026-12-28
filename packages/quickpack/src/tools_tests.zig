@@ -750,18 +750,68 @@ test "a git fetch that gets no data, or gets it too slowly, ends, also its helpe
     }
 }
 
+test "a stop signal while qpk ends a silent git stops qpk, without a second try" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try makeAbsTmpPath(alloc, io, &tmp.sub_path);
+    defer alloc.free(root);
+    try tmp.dir.createDirPath(io, "bin");
+    const bin = try tmp.dir.openDir(io, "bin", .{});
+    defer bin.close(io);
+    const script = try std.fmt.allocPrint(alloc, "#!/bin/sh\ncd '{s}'\necho run >> runs\n" ++
+        "trap 'echo > asked; sleep 1; exit 143' TERM\nfor i in $(seq 100); do sleep 0.1; done\n", .{root});
+    defer alloc.free(script);
+    try writeExecScript(bin, io, "git", script);
+    const path = try std.fmt.allocPrint(alloc, "{s}/bin:/usr/bin:/bin", .{root});
+    defer alloc.free(path);
+    var env_map: std.StringHashMapUnmanaged([]const u8) = .empty;
+    defer env_map.deinit(alloc);
+    try env_map.put(alloc, "PATH", path);
+
+    const pid = std.c.fork();
+    if (pid == 0) {
+        tools.runVoid(alloc, io, .git_untrusted_fetch, .{
+            .git_dir = root,
+            .git_args = &.{ "fetch", "origin" },
+            .env_lookup = tools.EnvLookup.fromMap(&env_map),
+            .test_stall_ms = 2000,
+        }) catch std.c._exit(8);
+        std.c._exit(7);
+    }
+    try std.testing.expect(pid > 0);
+    for (0..1000) |_| {
+        if (tmp.dir.access(io, "asked", .{})) break else |_| try std.Io.sleep(io, .fromMilliseconds(10), .awake);
+    }
+    // Not INT: a shell starts background jobs with INT ignored, and qpk then ignores it too.
+    _ = std.posix.system.kill(pid, .TERM);
+    var raw_status: c_int = 0;
+    while (std.c.waitpid(pid, &raw_status, 0) != pid) {}
+    const status: u32 = @bitCast(raw_status);
+    try std.testing.expect(std.posix.W.IFSIGNALED(status));
+    try std.testing.expectEqual(std.posix.SIG.TERM, std.posix.W.TERMSIG(status));
+    const runs = try tmp.dir.readFileAlloc(io, "runs", alloc, .limited(4096));
+    defer alloc.free(runs);
+    try std.testing.expectEqualStrings("run\n", runs);
+}
+
 test "git that still moves has no limit, and git that got no data, or got it too slowly, has a second try" {
     // The shell text of a stand-in for git, how often it must run, and whether the command must fail.
-    const cases = [_]struct { body: []const u8, runs: usize, stalled: bool = false }{
+    const cases = [_]struct { body: []const u8, runs: usize, fails: ?tools.Error = null }{
         // Progress, and a pack that grows without a word.
         .{ .body = "for i in $(seq 12); do printf 'Receiving %s\\r' $i >&2; sleep 0.25; done", .runs = 1 },
         .{ .body = "for i in $(seq 12); do echo x >> .git/objects/pack/tmp_pack; sleep 0.25; done", .runs = 1 },
         .{ .body = "[ $(wc -l < runs) = 2 ] || exec sleep 20", .runs = 2 },
         // The texts of git for a fetch and for a lookup. The second try accepts a slower line.
         .{ .body = "[ $GIT_HTTP_LOW_SPEED_LIMIT = 1024 ] || { echo 'error: RPC failed; curl 28 Operation too slow. Less than 16384 bytes/sec transferred the last 60 seconds' >&2; exit 128; }", .runs = 2 },
-        .{ .body = "echo \"fatal: unable to access 'x': Operation too slow. Less than 1024 bytes/sec\" >&2; exit 128", .runs = 2, .stalled = true },
+        .{ .body = "echo \"fatal: unable to access 'x': Operation too slow. Less than 1024 bytes/sec\" >&2; exit 128", .runs = 2, .fails = error.Stalled },
+        // A helper lives on when only git ends. It is gone before the second try starts.
+        .{ .body = "if [ $(wc -l < runs) = 2 ]; then ! kill -0 $(cat helper); exit; fi; trap 'exit 143' TERM; sleep 30 & echo $! > helper; wait", .runs = 2 },
+        // The terminal stops the group of git when git asks there. That is no fault of the connection.
+        .{ .body = "kill -STOP $$", .runs = 1, .fails = error.WantsTerminal },
         // Git that had to be killed can leave a lock file: no second try.
-        .{ .body = "trap '' TERM; for i in $(seq 100); do sleep 0.2; done", .runs = 1, .stalled = true },
+        .{ .body = "trap '' TERM; for i in $(seq 100); do sleep 0.2; done", .runs = 1, .fails = error.Stalled },
     };
     const alloc = std.testing.allocator;
     const io = std.testing.io;
@@ -791,7 +841,7 @@ test "git that still moves has no limit, and git that got no data, or got it too
             .env_lookup = tools.EnvLookup.fromMap(&env_map),
             .test_stall_ms = 2000,
         });
-        if (case.stalled) try std.testing.expectError(tools.Error.Stalled, result) else try result;
+        if (case.fails) |want| try std.testing.expectError(want, result) else try result;
         const runs = try tmp.dir.readFileAlloc(io, "runs", alloc, .limited(4096));
         defer alloc.free(runs);
         try std.testing.expectEqual(case.runs, std.mem.count(u8, runs, " --literal-pathspecs fetch --progress origin\n"));

@@ -63,6 +63,7 @@ pub const FetchError = error{
     OutputTooLarge,
     TimedOut,
     Stalled,
+    WantsTerminal,
     InsecureUrl,
     InvalidSecret,
     ReservedEnvKey,
@@ -3897,6 +3898,11 @@ fn verifyCheckout(
     };
 }
 
+/// Whether another way to fetch would end in the same way.
+fn noOtherWay(err: FetchError) bool {
+    return err == error.Stalled or err == error.WantsTerminal;
+}
+
 fn unshallowAndCheckout(
     allocator: Allocator,
     io: std.Io,
@@ -3918,7 +3924,7 @@ fn unshallowAndCheckout(
             .env_lookup = tool_env,
         });
         return;
-    } else |err| if (err == error.Stalled) return err;
+    } else |err| if (noOtherWay(err)) return err;
     try tools.runVoid(allocator, io, .git_untrusted_fetch, .{
         .git_dir = stage_dir,
         .git_args = &.{ "fetch", "--unshallow", "origin" },
@@ -3963,7 +3969,7 @@ fn fetchAndDetachRef(
             .env_lookup = tool_env,
         });
     } else |err| {
-        if (err == error.Stalled) return err;
+        if (noOtherWay(err)) return err;
         try unshallowAndCheckout(allocator, io, stage_dir, stage_ceil, target_ref, tool_env);
     }
 }
@@ -4088,22 +4094,22 @@ fn fetchCheckout(
                         if (std.mem.eql(u8, target_ref, "HEAD")) {
                             if (tools.runVoid(allocator, io, .git_untrusted_fetch, .{ .git_dir = stage_dir, .git_args = &.{ "checkout", "--detach" }, .ceiling_dir = stage_ceil, .env_lookup = tool_env })) {
                                 sparse_ok = true;
-                            } else |err| if (err == error.Stalled) return err;
+                            } else |err| if (noOtherWay(err)) return err;
                         } else {
                             if (tools.runVoid(allocator, io, .git_untrusted_fetch, .{ .git_dir = stage_dir, .git_args = &.{ "fetch", "--depth", "1", "--filter=blob:none", "origin", "--", target_ref }, .ceiling_dir = stage_ceil, .env_lookup = tool_env })) {
                                 if (tools.runVoid(allocator, io, .git_untrusted_fetch, .{ .git_dir = stage_dir, .git_args = &.{ "checkout", "--detach", "FETCH_HEAD" }, .ceiling_dir = stage_ceil, .env_lookup = tool_env })) {
                                     sparse_ok = true;
-                                } else |err| if (err == error.Stalled) return err;
+                                } else |err| if (noOtherWay(err)) return err;
                             } else |err| {
-                                if (err == error.Stalled) return err;
+                                if (noOtherWay(err)) return err;
                                 if (unshallowAndCheckout(allocator, io, stage_dir, stage_ceil, target_ref, tool_env)) {
                                     sparse_ok = true;
-                                } else |unshallow_err| if (unshallow_err == error.Stalled) return unshallow_err;
+                                } else |unshallow_err| if (noOtherWay(unshallow_err)) return unshallow_err;
                             }
                         }
                     } else |_| {}
                 } else |_| {}
-            } else |err| if (err == error.Stalled) return err;
+            } else |err| if (noOtherWay(err)) return err;
 
             if (!sparse_ok) {
                 try deleteRelTreeFsopen(allocator, stage_dir);

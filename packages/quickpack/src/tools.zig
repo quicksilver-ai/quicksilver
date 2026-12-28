@@ -20,6 +20,8 @@ pub const Error = error{
     TimedOut,
     /// Git got no data, or got it too slowly, also in a second try if there was one.
     Stalled,
+    /// Git, or its ssh, wanted to ask something on the terminal.
+    WantsTerminal,
     ArchiveTooLarge,
     InsecureUrl,
     InvalidSecret,
@@ -208,6 +210,8 @@ pub const SPEC_TABLE = std.EnumArray(Purpose, PurposeSpec).init(.{
         .uses_hf_secret = false,
         .stdout_mode = .discard,
         .deadline_ms = null,
+        // Git's helper for HTTP does not end with git, and it keeps the connection open.
+        .isolate_process_group = true,
         .stall_ms = GIT_STALL_MS,
     },
     .git_untrusted_meta = .{
@@ -1165,7 +1169,7 @@ fn terminateChildGroupAndExit(
         // exit, then force-kill and reap the leader and drain any surviving descendants.
         _ = std.posix.system.kill(-p, sig);
         var waited: usize = 0;
-        while (waited < 40) : (waited += 1) {
+        while (waited < 400) : (waited += 1) {
             if (child.id) |pid| {
                 var raw_status: c_int = 0;
                 const w = std.c.waitpid(pid, &raw_status, std.posix.W.NOHANG);
@@ -1182,6 +1186,11 @@ fn terminateChildGroupAndExit(
     } else {
         killHardAndReap(child, io, false);
     }
+    exitBySignal(sig);
+}
+
+/// Ends qpk with the signal that it caught.
+fn exitBySignal(sig: std.posix.SIG) noreturn {
     g_active_pgid.store(0, .release);
     const dfl: std.posix.Sigaction = .{
         .handler = .{ .handler = std.posix.SIG.DFL },
@@ -1236,26 +1245,47 @@ fn killHardAndReap(child: *std.process.Child, io: std.Io, own_pgid: bool) void {
     }
 }
 
-/// Asks the child to end, so that git removes its lock files and ends its own helpers, and ends it
-/// hard if it does not do so in time. Returns whether the child ended without force.
-fn endAndReap(child: *std.process.Child, io: std.Io, grace_ms: u64) bool {
-    if (child.id) |pid| {
-        _ = std.posix.system.kill(pid, .TERM);
-        const end = std.Io.Timestamp.now(io, .awake).nanoseconds + @as(i96, grace_ms) * std.time.ns_per_ms;
-        while (std.Io.Timestamp.now(io, .awake).nanoseconds < end) {
-            var raw_status: c_int = 0;
-            const w = std.c.waitpid(pid, &raw_status, std.posix.W.NOHANG);
-            if (w == pid) {
-                child.id = null;
-                break;
-            }
-            if (w < 0 and std.posix.errno(w) != .INTR) break;
-            const req: std.c.timespec = .{ .sec = 0, .nsec = 5 * std.time.ns_per_ms };
-            _ = std.c.nanosleep(&req, null);
-        }
+/// Whether no process of the group is left. `CONT` does nothing to a process that runs.
+fn groupIsGone(pgid: std.posix.pid_t) bool {
+    return std.posix.errno(std.posix.system.kill(-pgid, .CONT)) == .SRCH;
+}
+
+/// Reads the rest of a pipe of the child. Returns whether every process that held its other end has
+/// closed it. In a container whose first process does not collect ended ones, they stay in the group
+/// for ever, but their pipes are closed.
+fn pipeIsClosed(fd: std.posix.fd_t) bool {
+    var buf: [4096]u8 = undefined;
+    while (true) {
+        const n = std.c.read(fd, &buf, buf.len);
+        if (n == 0) return true;
+        if (n < 0) return false;
     }
-    const ended = child.id == null;
-    killHardAndReap(child, io, false);
+}
+
+/// Asks the group of the child to end, so that git removes its lock files, and ends it hard if it does
+/// not do so in time. Git alone is not enough: its helper lives on, and holds the connection and
+/// perhaps a lock file. Returns whether the whole group ended without force.
+fn endGroupAndReap(child: *std.process.Child, pgid: std.posix.pid_t, io: std.Io, grace_ms: u64) bool {
+    _ = std.posix.system.kill(-pgid, .TERM);
+    // A process that stands still gets the first signal only when it goes on.
+    _ = std.posix.system.kill(-pgid, .CONT);
+    var ended = false;
+    const end = std.Io.Timestamp.now(io, .awake).nanoseconds + @as(i96, grace_ms) * std.time.ns_per_ms;
+    while (!ended and std.Io.Timestamp.now(io, .awake).nanoseconds < end) {
+        if (child.id != null) {
+            var raw_status: c_int = 0;
+            const w = std.c.waitpid(pgid, &raw_status, std.posix.W.NOHANG);
+            if (w == pgid) child.id = null;
+            if (w < 0 and std.posix.errno(w) != .INTR) break;
+        }
+        const out_closed = if (child.stdout) |f| pipeIsClosed(f.handle) else true;
+        const err_closed = if (child.stderr) |f| pipeIsClosed(f.handle) else true;
+        ended = child.id == null and (groupIsGone(pgid) or (out_closed and err_closed));
+        const req: std.c.timespec = .{ .sec = 0, .nsec = 5 * std.time.ns_per_ms };
+        if (!ended) _ = std.c.nanosleep(&req, null);
+    }
+    killHardAndReap(child, io, true);
+    killProcessGroupAndDrain(pgid);
     return ended;
 }
 
@@ -1308,6 +1338,14 @@ fn termToStatus(term: std.process.Child.Term) Status {
     };
 }
 
+fn rawToStatus(raw_status: c_int) Status {
+    const raw: u32 = @bitCast(raw_status);
+    if (std.posix.W.IFEXITED(raw)) return .{ .exited = std.posix.W.EXITSTATUS(raw) };
+    if (std.posix.W.IFSIGNALED(raw)) return .{ .signaled = @backingInt(std.posix.W.TERMSIG(raw)) };
+    if (std.posix.W.IFSTOPPED(raw)) return .{ .stopped = @backingInt(std.posix.W.STOPSIG(raw)) };
+    return .{ .unknown = raw };
+}
+
 fn waitWithDeadline(child: *std.process.Child, io: std.Io, deadline_ns: ?i96, own_pgid: bool) Error!Status {
     if (deadline_ns == null and !own_pgid) {
         const term = child.wait(io) catch return Error.IoFailed;
@@ -1336,11 +1374,7 @@ fn waitWithDeadline(child: *std.process.Child, io: std.Io, deadline_ns: ?i96, ow
                     child.stderr = null;
                 }
                 child.id = null;
-                const u_status: u32 = @bitCast(raw_status);
-                if (std.posix.W.IFEXITED(u_status)) return .{ .exited = std.posix.W.EXITSTATUS(u_status) };
-                if (std.posix.W.IFSIGNALED(u_status)) return .{ .signaled = @backingInt(std.posix.W.TERMSIG(u_status)) };
-                if (std.posix.W.IFSTOPPED(u_status)) return .{ .stopped = @backingInt(std.posix.W.STOPSIG(u_status)) };
-                return .{ .unknown = u_status };
+                return rawToStatus(raw_status);
             }
             if (wres < 0) {
                 if (std.posix.errno(wres) == .INTR) continue;
@@ -1371,11 +1405,7 @@ fn waitWithDeadline(child: *std.process.Child, io: std.Io, deadline_ns: ?i96, ow
                 child.stderr = null;
             }
             child.id = null;
-            const u_status: u32 = @bitCast(raw_status);
-            if (std.posix.W.IFEXITED(u_status)) return .{ .exited = std.posix.W.EXITSTATUS(u_status) };
-            if (std.posix.W.IFSIGNALED(u_status)) return .{ .signaled = @backingInt(std.posix.W.TERMSIG(u_status)) };
-            if (std.posix.W.IFSTOPPED(u_status)) return .{ .stopped = @backingInt(std.posix.W.STOPSIG(u_status)) };
-            return .{ .unknown = u_status };
+            return rawToStatus(raw_status);
         }
         if (wres < 0) {
             if (std.posix.errno(wres) == .INTR) continue;
@@ -1473,7 +1503,9 @@ fn spawnAndRun(
         null;
 
     var last_sign_ns = start_ns;
+    var last_look_ns = start_ns;
     var pack_bytes: u64 = 0;
+    var ended_status: ?Status = null;
 
     var stdout_buf: std.ArrayListUnmanaged(u8) = .empty;
     errdefer stdout_buf.deinit(allocator);
@@ -1537,10 +1569,27 @@ fn spawnAndRun(
             const now = std.Io.Timestamp.now(io, .awake).nanoseconds;
             const before = pack_bytes;
             if (ready == 0) pack_bytes = try s.packBytes(allocator);
-            if (ready > 0 or pack_bytes != before or !s.counts()) {
+            if (ready == 0) if (child.id) |pid| {
+                var raw_status: c_int = 0;
+                if (std.c.waitpid(pid, &raw_status, std.posix.W.NOHANG | std.posix.W.UNTRACED) == pid) {
+                    const seen = rawToStatus(raw_status);
+                    if (seen == .stopped) {
+                        // A group in the background that reads from the terminal is stopped as a whole.
+                        _ = endGroupAndReap(&child, child_pgid.?, io, @min(s.limit_ms, 5000));
+                        return Error.WantsTerminal;
+                    }
+                    // Git has ended, and a helper still holds the pipes.
+                    ended_status = seen;
+                    child.id = null;
+                }
+            };
+            // Much longer than one `poll`: qpk itself was stopped (Ctrl-Z), and git could not be seen.
+            const paused = now - last_look_ns > 5 * std.time.ns_per_s;
+            last_look_ns = now;
+            if (ready > 0 or pack_bytes != before or paused or !s.counts()) {
                 last_sign_ns = now;
             } else if (now - last_sign_ns >= @as(i96, s.limit_ms) * std.time.ns_per_ms) {
-                s.killed = !endAndReap(&child, io, @min(s.limit_ms, 5000));
+                s.killed = !endGroupAndReap(&child, child_pgid.?, io, @min(s.limit_ms, 5000));
                 if (out_status) |st| st.* = .timed_out;
                 return Error.Stalled;
             }
@@ -1703,7 +1752,7 @@ fn spawnAndRun(
         }
     }
 
-    const status = waitWithDeadline(&child, io, deadline_ns, own_pgid) catch |err| {
+    const status = ended_status orelse waitWithDeadline(&child, io, deadline_ns, own_pgid) catch |err| {
         if (err == Error.TimedOut) {
             if (out_status) |st| st.* = .timed_out;
             printFailureStderr(tool_label, &stderr_tail, .timed_out);
@@ -2133,6 +2182,13 @@ pub fn run(allocator: Allocator, io: std.Io, purpose: Purpose, args: Args) Error
             builtin.is_test and args.test_deadline_after_stdout and args.test_deadline_ms != null,
             args.out_status,
         )) |r| break r else |err| {
+            // The handler has passed the signal on to the group, which is gone now.
+            const caught = g_caught_signal.load(.acquire);
+            if (stall != null and caught != 0) exitBySignal(caughtSignalFromCode(caught));
+            if (err == Error.WantsTerminal) std.debug.print(
+                "qpk: git wants to ask on the terminal, for example for a passphrase or a new host key, and cannot do so here. Load the key into ssh-agent, or connect to the host once with ssh, and run the command again.\n",
+                .{},
+            );
             if (err != Error.Stalled) return err;
             const s = &stall.?;
             if (s.tries > 1 or s.killed) return err;
