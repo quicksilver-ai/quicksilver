@@ -224,11 +224,23 @@ const Buffer = struct {
     d: *Device,
     addr: u64,
     len: usize,
+    from: union(enum) {
+        /// `cuMemAlloc` or `cuMemAllocManaged`.
+        device,
+        /// `cuMemHostAlloc`.
+        pinned: H,
+        /// Memory of the caller, who keeps it mapped until the buffer is gone.
+        registered: H,
+    } = .device,
     fn destroy(b: *Buffer) void {
         defer release(b.d);
         b.d.push() catch return;
         defer b.d.pop();
-        _ = b.d.cu.cuMemFree_v2(b.addr);
+        _ = switch (b.from) {
+            .device => b.d.cu.cuMemFree_v2(b.addr),
+            .pinned => |host| b.d.cu.cuMemFreeHost(host),
+            .registered => |host| b.d.cu.cuMemHostUnregister(host),
+        };
     }
     fn range(b: *Buffer,s: *Stream,off: usize,len: usize) Error!u64 {
         if (s.d != b.d or off > b.len or len > b.len-off) return error.InvalidShape;
@@ -243,14 +255,43 @@ fn bufferAlloc(p: H,len: usize,domain: hal.MemoryDomain) Error!hal.RawBuffer {
     const b = try alloc.create(Buffer);
     errdefer alloc.destroy(b);
     var addr: u64 = 0;
+    var pinned: ?H = null;
     switch (domain) {
         .device_local => try check(d.cu.cuMemAlloc_v2(&addr,len),"cuMemAlloc",error.BufferAllocFailed),
         .unified_shared => try check(d.cu.cuMemAllocManaged(&addr,len,1),"cuMemAllocManaged",error.BufferAllocFailed),
-        .host_pinned => return error.UnsupportedOperation,
+        .host_pinned => {
+            try check(d.cu.cuMemHostAlloc(&pinned,len,host_device_map),"cuMemHostAlloc",error.BufferAllocFailed);
+            errdefer _ = d.cu.cuMemFreeHost(pinned.?);
+            try check(d.cu.cuMemHostGetDevicePointer_v2(&addr,pinned.?,0),"cuMemHostGetDevicePointer",error.BufferAllocFailed);
+        },
     }
     retain(d);
-    b.* = .{.d=d,.addr=addr,.len=len};
-    return .{.raw=b,.len=len,.domain=domain,.host_ptr=if (domain == .unified_shared) @ptrFromInt(addr) else null};
+    b.* = .{.d=d,.addr=addr,.len=len,.from=if (pinned) |host| .{.pinned=host} else .device};
+    return .{.raw=b,.len=len,.domain=domain,.host_ptr=switch (domain) {
+        .unified_shared => @ptrFromInt(addr),
+        .host_pinned => @ptrCast(pinned.?),
+        .device_local => null,
+    }};
+}
+// CU_MEMHOSTALLOC_DEVICEMAP and CU_MEMHOSTREGISTER_DEVICEMAP.
+const host_device_map = 2;
+/// Pins memory of the caller and maps it for the GPU, without a copy. On a discrete GPU every access
+/// crosses PCIe. CUDA refuses a range that overlaps memory which is pinned already,
+/// and on an RTX 5090 a read-only mapping: map a file private and writable instead.
+fn wrapHost(p: H,ptr: H,len: usize) Error!H {
+    if (len == 0) return error.InvalidShape;
+    const d = as(Device,p);
+    try d.push();
+    defer d.pop();
+    const b = try alloc.create(Buffer);
+    errdefer alloc.destroy(b);
+    try check(d.cu.cuMemHostRegister_v2(ptr,len,host_device_map),"cuMemHostRegister",error.BufferWrapFailed);
+    errdefer _ = d.cu.cuMemHostUnregister(ptr);
+    var addr: u64 = 0;
+    try check(d.cu.cuMemHostGetDevicePointer_v2(&addr,ptr,0),"cuMemHostGetDevicePointer",error.BufferWrapFailed);
+    retain(d);
+    b.* = .{.d=d,.addr=addr,.len=len,.from=.{.registered=ptr}};
+    return b;
 }
 fn bufferRetain(p: H) ?H { retain(as(Buffer,p)); return p; }
 fn bufferRelease(p: H) void { release(as(Buffer,p)); }
@@ -727,7 +768,6 @@ fn commitWait(p: H, spin_ns: u64) Error!hal.Timing {
     commit(p) catch |err| { cmdRelease(p); return err; };
     return wait(p, spin_ns);
 }
-fn unsupportedWrap(_: H,_: H,_: usize) Error!H { return error.UnsupportedOperation; }
 fn noop(_: H) void {}
 
 pub const vtable: hal.VTable = .{
@@ -735,7 +775,7 @@ pub const vtable: hal.VTable = .{
     .deviceInitDefault=init,.deviceRelease=deviceRelease,.deviceArchName=null,.captureStart=null,.captureStop=null,
     .streamCreate=streamCreate,.streamRelease=streamRelease,
     .residencyAdd=null,.residencyRemove=null,.residencyCommit=null,
-    .bufferAlloc=bufferAlloc,.bufferWrapHostNoCopy=unsupportedWrap,
+    .bufferAlloc=bufferAlloc,.bufferWrapHostNoCopy=wrapHost,
     .bufferRetain=bufferRetain,.bufferRelease=bufferRelease,
     .copyH2D=copyH2D,.copyD2H=copyD2H,
     .kernelCompile=compile,.kernelCompileFc=null,.kernelRegisterPrecompiled=null,.kernelRuntimeCompileEntry=null,.kernelRelease=kernelRelease,
