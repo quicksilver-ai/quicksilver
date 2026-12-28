@@ -147,7 +147,7 @@ fn step(s: Allocator, text: []const u8, after_text: []const u8, old: ?*const Dep
         } else {
             if (!is_new and !same(@field(theirs, field), @field(o, field))) return error.ManifestChangedMeanwhile;
             @field(want, field) = to;
-            only_settings = only_settings and comptime isSetting(field);
+            only_settings = only_settings and isSetting(field);
         }
     }
     if (!same(o.version, dep.version) or !same(o.rev, dep.rev)) want.ref_from_default = false;
@@ -313,7 +313,7 @@ const SETTINGS = [_]struct { fields: []const []const u8, keys: []const []const u
 };
 
 /// Whether `SETTINGS` has the field `name`.
-fn isSetting(comptime name: []const u8) bool {
+fn isSetting(name: []const u8) bool {
     for (SETTINGS) |setting| for (setting.fields) |f| if (std.mem.eql(u8, f, name)) return true;
     return false;
 }
@@ -372,7 +372,7 @@ const Edits = struct {
                 const span = spanOf(section.map, new.name).?;
                 const node = section.map.get(new.name).?;
                 const cols = columns(section);
-                const lines = if (spanOf(&theirs, setting.keys[0])) |own| own else null;
+                const lines = spanOf(&theirs, setting.keys[0]);
                 switch (node.*) {
                     .map => |*map| {
                         if (map.flow) return null;
