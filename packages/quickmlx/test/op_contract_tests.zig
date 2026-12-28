@@ -97,12 +97,21 @@ test "op_contract T1R: custom_kernel enforces family kernel_id and refuses non-f
         try std.testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
     }
 
-    // Invalid contract inputs: empty outputs, short shape_infos, zero grid, unsupported backend.
+    // Invalid contract inputs: empty outputs, short shape_infos, zero grid, odd byte_offset on input/output, unsupported backend.
     CountingMock.resetCounts();
     try std.testing.expectError(
         Error.InvalidShape,
         quickmlx.custom_kernel.dispatchPsoRw(dev, &cache, &enc, pso_ck, &shape_infos, &.{in0}, &.{}, .{ 16, 1, 1 }, .{ 16, 1, 1 }, null),
     );
+    try std.testing.expectError(
+        Error.InvalidShape,
+        quickmlx.custom_kernel.dispatchPsoRw(dev, &cache, &enc, pso_ck, &shape_infos, &.{makeBufTensor(0x10000, 1, &.{ 2, 8 }, .float32)}, &.{out0}, .{ 16, 1, 1 }, .{ 16, 1, 1 }, null),
+    );
+    try std.testing.expectError(
+        Error.InvalidShape,
+        quickmlx.custom_kernel.dispatchPsoRw(dev, &cache, &enc, pso_ck, &shape_infos, &.{in0}, &.{makeBufTensor(0x20000, 1, &.{ 2, 8 }, .float32)}, .{ 16, 1, 1 }, .{ 16, 1, 1 }, null),
+    );
+    try op_contract.probeContractAlignment(&quickmlx.custom_kernel.custom_kernel_contract);
     try std.testing.expectError(
         Error.InvalidShape,
         quickmlx.custom_kernel.dispatchPsoRw(dev, &cache, &enc, pso_ck, &.{}, &.{in0}, &.{out0}, .{ 16, 1, 1 }, .{ 16, 1, 1 }, null),
@@ -489,4 +498,19 @@ test "op_contract: #1358 #1374 1-to-1 MLX v0.33.0 use_split, has_fused_kernel, u
     var m1_direct = m1_call;
     m1_direct.allow_m1 = true;
     try std.testing.expectEqual(std.meta.Tag(quickmlx.mlx.stock_route.MatmulRoute).fused, std.meta.activeTag(quickmlx.mlx.stock_route.routeMatmul(m1_direct)));
+}
+
+test "op_contract: contract-table alignment probe covers every quickmlx module contract automatically" {
+    const sr = quickmlx.mlx.stock_route;
+    try std.testing.expectEqual(@as(usize, 1), try counting_mock.probeAllModuleContracts(quickmlx.custom_kernel));
+    try std.testing.expectEqual(@as(usize, 2), try counting_mock.probeAllModuleContracts(quickmlx.mlx_mxfp));
+    try std.testing.expectEqual(@as(usize, 1), try counting_mock.probeAllModuleContracts(quickmlx.mlx.stock_fft));
+    try std.testing.expectEqual(@as(usize, 1), try counting_mock.probeAllModuleContracts(quickmlx.mlx.stock_gather_qmm));
+    try std.testing.expectEqual(@as(usize, 13), try counting_mock.probeAllModuleContracts(quickmlx.mlx.stock_matmul_ext));
+    try std.testing.expectEqual(@as(usize, 6), try counting_mock.probeAllModuleContracts(quickmlx.mlx.stock_qqmm));
+    try std.testing.expectEqual(@as(usize, 21), try counting_mock.probeAllModuleContracts(sr));
+    inline for (std.enums.values(sr.FloatDType)) |fdt| {
+        try std.testing.expectEqual(@as(usize, 6), try counting_mock.probeAllModuleContracts(sr.MatmulContracts(fdt)));
+    }
+    try std.testing.expectEqual(@as(usize, 4), try counting_mock.probeAllModuleContracts(sr.Complex64MatmulContracts));
 }

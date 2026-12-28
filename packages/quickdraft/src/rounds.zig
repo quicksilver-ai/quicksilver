@@ -8,7 +8,7 @@
 //! - A request's acceptance is counted from its own verified rounds (`RoundAcceptance`,
 //!   `CopyStats`, `Calibration`) with idle fade on plain steps (no sticky disable).
 //! - `RoundController` chooses `.plain`, `.copy(k)`, or `.draft(k)` maximizing expected tokens/ms
-//!   with a 2% `ROW_TIE` preference for cheaper row counts.
+//!   with a 2% `ROW_TIE` preference for cheaper row counts (`draft_tie` sets it for `.draft`).
 //! - `DepthBounds` enforces explicit `[min, max]` / pinned MTP draft-depth limits without any
 //!   process-global mutable state.
 
@@ -47,6 +47,11 @@ pub const LadderParseError = error{
 /// The row count with the best expected tokens per ms. `p[k]` is the conditional probability
 /// that draft `k` is accepted given drafts `0..k-1` were; `costs` are the round's ms by rows.
 pub fn chooseRows(p: []const f32, costs: *const Costs) Choice {
+    return chooseRowsTie(p, costs, ROW_TIE);
+}
+
+/// `chooseRows` with its own tie: the fewest rows within `tie` of the best rate (`0` = the best rate itself).
+pub fn chooseRowsTie(p: []const f32, costs: *const Costs, tie: f32) Choice {
     const n: usize = @min(p.len, MAX_DRAFTS);
     var tokens: [MAX_ROWS + 1]f32 = undefined;
     tokens[1] = 1;
@@ -58,7 +63,7 @@ pub fn chooseRows(p: []const f32, costs: *const Costs) Choice {
     var best: f32 = 0;
     for (1..n + 2) |r| best = @max(best, tokens[r] / costs[r]);
     for (1..n + 2) |r| {
-        if (tokens[r] / costs[r] >= best * (1 - ROW_TIE)) {
+        if (tokens[r] / costs[r] >= best * (1 - tie)) {
             return .{ .rows = @intCast(r), .tokens = tokens[r], .ms = costs[r] };
         }
     }
@@ -348,6 +353,8 @@ pub const RoundController = struct {
     ladder: RoundLadder,
     acc: RoundAcceptance,
     copy: CopyStats = .{},
+    /// Tie of the draft choice only; the copy choice keeps `ROW_TIE`.
+    draft_tie: f32 = ROW_TIE,
 
     pub const Round = struct { kind: Timing.Kind, drafts: u32 = 0 };
 
@@ -355,7 +362,7 @@ pub const RoundController = struct {
         var p: [MAX_DRAFTS]f32 = undefined;
         const n = @min(cap, c.ladder.block, MAX_DRAFTS);
         c.acc.fill(p[0..n]);
-        return chooseRows(p[0..n], &c.ladder.draftCosts());
+        return chooseRowsTie(p[0..n], &c.ladder.draftCosts(), c.draft_tie);
     }
 
     pub fn copied(c: *const RoundController, suffix: u32, len: u32) Choice {

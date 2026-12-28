@@ -16,6 +16,7 @@ const metal_units = @import("metal_units");
 const op_contract = @import("op_contract");
 const ext = @import("quicksilver").ext;
 const root = @import("quicksilver");
+const catalog = @import("quickgroup_catalog");
 const stock_kernel = @import("stock_kernel.zig");
 
 pub const QuantMode = enum {
@@ -838,7 +839,7 @@ fn matmulArg(comptime Route: type, role: op_contract.OperandRole, required: bool
 }
 
 /// The contracts of one element type: the only kernels each route may launch.
-fn MatmulContracts(comptime dtype: FloatDType) type {
+pub fn MatmulContracts(comptime dtype: FloatDType) type {
     return struct {
         const t = typeName(dtype);
         const dt = dtype.toDType();
@@ -886,7 +887,7 @@ fn MatmulContracts(comptime dtype: FloatDType) type {
         const accum_name: [:0]const u8 = "steel_gemm_splitk_accum_" ++ t ++ "_float32";
         const accum_axpby_name: [:0]const u8 = accum_name ++ "_axbpy";
 
-        const steel_fused_contract: op_contract.OpContract(MatmulArg, SteelFusedRoute, MatmulDims, MatmulDims) = .{
+        pub const steel_fused_contract: op_contract.OpContract(MatmulArg, SteelFusedRoute, MatmulDims, MatmulDims) = .{
             .args = .init(.{
                 .a = matmulArg(SteelFusedRoute, .buffer_ro, true, dt),
                 .b = matmulArg(SteelFusedRoute, .buffer_ro, true, dt),
@@ -896,7 +897,7 @@ fn MatmulContracts(comptime dtype: FloatDType) type {
             .kernels = .init(.{ .fused = &fused_names, .fused_nax = &fused_nax_names }),
             .dims = matmulDims,
         };
-        const steel_thin_contract: op_contract.OpContract(MatmulArg, SteelThinRoute, MatmulDims, MatmulDims) = .{
+        pub const steel_thin_contract: op_contract.OpContract(MatmulArg, SteelThinRoute, MatmulDims, MatmulDims) = .{
             .args = .init(.{
                 .a = matmulArg(SteelThinRoute, .buffer_ro, true, dt),
                 .b = matmulArg(SteelThinRoute, .buffer_ro, true, dt),
@@ -907,7 +908,7 @@ fn MatmulContracts(comptime dtype: FloatDType) type {
             .dims = matmulDims,
         };
         /// First pass of split-K: the partial products are float32 for every element type.
-        const steel_splitk_contract: op_contract.OpContract(MatmulArg, SteelSplitKRoute, MatmulDims, MatmulDims) = .{
+        pub const steel_splitk_contract: op_contract.OpContract(MatmulArg, SteelSplitKRoute, MatmulDims, MatmulDims) = .{
             .args = .init(.{
                 .a = matmulArg(SteelSplitKRoute, .buffer_ro, true, dt),
                 .b = matmulArg(SteelSplitKRoute, .buffer_ro, true, dt),
@@ -917,7 +918,7 @@ fn MatmulContracts(comptime dtype: FloatDType) type {
             .kernels = .init(.{ .splitk = &splitk_names, .splitk_nax = &splitk_nax_names }),
             .dims = matmulDims,
         };
-        const steel_accum_contract: op_contract.OpContract(SteelAccumArg, SteelAccumRoute, SteelAccumDims, SteelAccumDims) = .{
+        pub const steel_accum_contract: op_contract.OpContract(SteelAccumArg, SteelAccumRoute, SteelAccumDims, SteelAccumDims) = .{
             .args = .init(.{
                 .partials = matmulArg(SteelAccumRoute, .buffer_ro, true, .float32),
                 .c = matmulArg(SteelAccumRoute, .buffer_ro, false, dt),
@@ -962,7 +963,7 @@ fn MatmulContracts(comptime dtype: FloatDType) type {
             }
             break :blk out;
         };
-        const gemv_contract: op_contract.OpContract(MatmulArg, GemvRoute, MatmulDims, MatmulDims) = .{
+        pub const gemv_contract: op_contract.OpContract(MatmulArg, GemvRoute, MatmulDims, MatmulDims) = .{
             .args = .init(.{
                 .a = matmulArg(GemvRoute, .buffer_ro, true, dt),
                 .b = matmulArg(GemvRoute, .buffer_ro, true, dt),
@@ -972,7 +973,7 @@ fn MatmulContracts(comptime dtype: FloatDType) type {
             .kernels = .init(.{ .gemv = &gemv_names, .gemv_wide = gemv_wide_names }),
             .dims = matmulDims,
         };
-        const dot_contract: op_contract.OpContract(DotArg, DotRoute, DotDims, DotDims) = .{
+        pub const dot_contract: op_contract.OpContract(DotArg, DotRoute, DotDims, DotDims) = .{
             .args = .init(.{
                 .a = matmulArg(DotRoute, .buffer_ro, true, dt),
                 .b = matmulArg(DotRoute, .buffer_ro, true, dt),
@@ -988,7 +989,7 @@ const Complex64FusedRoute = enum { fused };
 const Complex64SplitKRoute = enum { splitk };
 const Complex64GemvRoute = enum { gemv };
 
-const Complex64MatmulContracts = struct {
+pub const Complex64MatmulContracts = struct {
     const dt = ext.DType.uint64;
     const fused_names = steelNames("steel_gemm_fused_{s}_complex64_complex64_bm{d}_bn{d}_bk{d}_wm{d}_wn{d}", &.{
         .{ 64, 64, 16, 2, 2 }, .{ 64, 64, 16, 1, 2 }, .{ 64, 32, 32, 2, 2 }, .{ 32, 64, 16, 1, 2 }, .{ 32, 32, 16, 2, 2 }, .{ 64, 32, 8, 4, 1 },
@@ -1041,7 +1042,7 @@ const Complex64MatmulContracts = struct {
         }
         break :blk out;
     };
-    const steel_fused_contract: op_contract.OpContract(MatmulArg, Complex64FusedRoute, MatmulDims, MatmulDims) = .{
+    pub const steel_fused_contract: op_contract.OpContract(MatmulArg, Complex64FusedRoute, MatmulDims, MatmulDims) = .{
         .args = .init(.{
             .a = matmulArg(Complex64FusedRoute, .buffer_ro, true, dt),
             .b = matmulArg(Complex64FusedRoute, .buffer_ro, true, dt),
@@ -1051,7 +1052,7 @@ const Complex64MatmulContracts = struct {
         .kernels = .init(.{ .fused = &fused_names }),
         .dims = matmulDims,
     };
-    const steel_splitk_contract: op_contract.OpContract(MatmulArg, Complex64SplitKRoute, MatmulDims, MatmulDims) = .{
+    pub const steel_splitk_contract: op_contract.OpContract(MatmulArg, Complex64SplitKRoute, MatmulDims, MatmulDims) = .{
         .args = .init(.{
             .a = matmulArg(Complex64SplitKRoute, .buffer_ro, true, dt),
             .b = matmulArg(Complex64SplitKRoute, .buffer_ro, true, dt),
@@ -1061,7 +1062,7 @@ const Complex64MatmulContracts = struct {
         .kernels = .init(.{ .splitk = &splitk_names }),
         .dims = matmulDims,
     };
-    const steel_accum_contract: op_contract.OpContract(SteelAccumArg, SteelAccumRoute, SteelAccumDims, SteelAccumDims) = .{
+    pub const steel_accum_contract: op_contract.OpContract(SteelAccumArg, SteelAccumRoute, SteelAccumDims, SteelAccumDims) = .{
         .args = .init(.{
             .partials = matmulArg(SteelAccumRoute, .buffer_ro, true, dt),
             .c = matmulArg(SteelAccumRoute, .buffer_ro, false, dt),
@@ -1070,7 +1071,7 @@ const Complex64MatmulContracts = struct {
         .kernels = .init(.{ .accum = &.{accum_name}, .accum_axpby = &.{accum_axpby_name} }),
         .dims = steelAccumDims,
     };
-    const gemv_contract: op_contract.OpContract(MatmulArg, Complex64GemvRoute, MatmulDims, MatmulDims) = .{
+    pub const gemv_contract: op_contract.OpContract(MatmulArg, Complex64GemvRoute, MatmulDims, MatmulDims) = .{
         .args = .init(.{
             .a = matmulArg(Complex64GemvRoute, .buffer_ro, true, dt),
             .b = matmulArg(Complex64GemvRoute, .buffer_ro, true, dt),
@@ -1177,7 +1178,7 @@ pub fn encodeMatmul(
                 inline else => |dt| (try op_contract.validate(&MatmulContracts(dt).steel_fused_contract, if (route == .fused_nax) .fused_nax else .fused, &facts, dims)).ticket(),
             };
             const fc = plan.fnConstants();
-            const pso = try root.precompiled_catalog.compileUnitFc(&ctx.pipelines, ctx.dev, .msl, metal_units.get(plan.unit).source, plan.kernel_name.sliceZ(), plan.math_mode, &fc);
+            const pso = try catalog.precompiled_catalog.compileUnitFc(&ctx.pipelines, ctx.dev, .msl, metal_units.get(plan.unit).source, plan.kernel_name.sliceZ(), plan.math_mode, &fc);
             // The thin route leaves its batch fields zero (`matmul.cpp:1077`).
             const thin = plan.has_batch == null;
             const params: GemmParams = .{
@@ -1264,8 +1265,8 @@ pub fn encodeMatmul(
                 },
             };
             const fc = plan.fnConstants();
-            const pso = try root.precompiled_catalog.compileUnitFc(&ctx.pipelines, ctx.dev, .msl, metal_units.get(plan.unit).source, plan.kernel_name.sliceZ(), plan.math_mode, &fc);
-            const accum_pso = try root.precompiled_catalog.compileUnitFc(&ctx.pipelines, ctx.dev, .msl, metal_units.get(plan.accum_unit).source, accum_kname, plan.math_mode, &.none);
+            const pso = try catalog.precompiled_catalog.compileUnitFc(&ctx.pipelines, ctx.dev, .msl, metal_units.get(plan.unit).source, plan.kernel_name.sliceZ(), plan.math_mode, &fc);
+            const accum_pso = try catalog.precompiled_catalog.compileUnitFc(&ctx.pipelines, ctx.dev, .msl, metal_units.get(plan.accum_unit).source, accum_kname, plan.math_mode, &.none);
             const params: GemmSplitKParams = .{
                 .M = args.m,
                 .N = args.n,
@@ -1411,7 +1412,7 @@ pub fn encodeGemvWide(
     const v = try validateGemv(plan.dtype, .gemv_wide, a, b, c_opt, y_out, plan.do_axpby, args);
     const ticket = v.ticket();
     const fc = plan.fnConstants();
-    const pso = try root.precompiled_catalog.compileUnitFc(&ctx.pipelines, ctx.dev, .msl, metal_units.get(plan.unit).source, plan.kernel_name.sliceZ(), plan.math_mode, &fc);
+    const pso = try catalog.precompiled_catalog.compileUnitFc(&ctx.pipelines, ctx.dev, .msl, metal_units.get(plan.unit).source, plan.kernel_name.sliceZ(), plan.math_mode, &fc);
     const batch_ndim: i32 = @intCast(args.batch.ndim);
     try enc.bindSpecializedPipeline(ticket, pso, &fc);
     try enc.setTensorReadOnly(b, 0);
@@ -1561,7 +1562,7 @@ pub fn encodeGemv(
         });
         break :blk (try op_contract.validate(&Complex64MatmulContracts.gemv_contract, .gemv, &facts, args.dims(1, plan.do_axpby))).ticket();
     } else (try validateGemv(plan.dtype, .gemv, a, b, c_opt, y_out, plan.do_axpby, args)).ticket();
-    const pso = try root.precompiled_catalog.compileUnitFc(&ctx.pipelines, ctx.dev, .msl, metal_units.get(plan.unit).source, plan.kernel_name.sliceZ(), plan.math_mode, &.none);
+    const pso = try catalog.precompiled_catalog.compileUnitFc(&ctx.pipelines, ctx.dev, .msl, metal_units.get(plan.unit).source, plan.kernel_name.sliceZ(), plan.math_mode, &.none);
     const batch_ndim: i32 = @intCast(args.batch.ndim);
     const out_vec_len: i32 = if (plan.is_b_matrix) args.n else args.m;
     try enc.bindPipeline(ticket, pso);
@@ -1623,7 +1624,7 @@ pub fn encodeDot(ctx: *root.Context, enc: *ext.Encoder, dtype: FloatDType, a: ex
             @as([:0]const u8, "dot_product_" ++ comptime typeName(dt) ++ "_it32_tg512_sg16"),
         },
     };
-    const pso = try root.precompiled_catalog.compileUnitFc(&ctx.pipelines, ctx.dev, .msl, metal_units.get(.kg_ops_dot).source, kname, .mlx_safe, &.none);
+    const pso = try catalog.precompiled_catalog.compileUnitFc(&ctx.pipelines, ctx.dev, .msl, metal_units.get(.kg_ops_dot).source, kname, .mlx_safe, &.none);
     const n: i32 = @intCast(k);
     try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(a, 0);
@@ -3537,10 +3538,10 @@ fn qmmBf16Contract(comptime K: type, comptime kernels: []const [:0]const u8) op_
     };
 }
 
-const qmm_bf16_nax_contract = qmmBf16Contract(QmmBf16NaxKernel, &QMM_NAX_BF16_KERNELS);
-const qmm_bf16_plain_contract = qmmBf16Contract(QmmBf16PlainKernel, &QMM_BF16_KERNELS);
-const qmv_bf16_contract = qmmBf16Contract(QmvBf16Kernel, &QMV_BF16_KERNELS);
-const qmv_wide_bf16_contract = qmmBf16Contract(QmvWideBf16Kernel, &QMV_WIDE_BF16_KERNELS);
+pub const qmm_bf16_nax_contract = qmmBf16Contract(QmmBf16NaxKernel, &QMM_NAX_BF16_KERNELS);
+pub const qmm_bf16_plain_contract = qmmBf16Contract(QmmBf16PlainKernel, &QMM_BF16_KERNELS);
+pub const qmv_bf16_contract = qmmBf16Contract(QmvBf16Kernel, &QMV_BF16_KERNELS);
+pub const qmv_wide_bf16_contract = qmmBf16Contract(QmvWideBf16Kernel, &QMV_WIDE_BF16_KERNELS);
 
 fn qmmF32Contract(comptime K: type, comptime kernels: []const [:0]const u8) op_contract.OpContract(QmmArg, K, QmmDims, QmmDims) {
     return .{
@@ -3556,10 +3557,10 @@ fn qmmF32Contract(comptime K: type, comptime kernels: []const [:0]const u8) op_c
     };
 }
 
-const qmm_f32_nax_contract = qmmF32Contract(QmmF32NaxKernel, &QMM_NAX_F32_KERNELS);
-const qmm_f32_plain_contract = qmmF32Contract(QmmF32PlainKernel, &QMM_F32_KERNELS);
-const qmv_f32_contract = qmmF32Contract(QmvF32Kernel, &QMV_F32_KERNELS);
-const qmv_wide_f32_contract = qmmF32Contract(QmvWideF32Kernel, &QMV_WIDE_F32_KERNELS);
+pub const qmm_f32_nax_contract = qmmF32Contract(QmmF32NaxKernel, &QMM_NAX_F32_KERNELS);
+pub const qmm_f32_plain_contract = qmmF32Contract(QmmF32PlainKernel, &QMM_F32_KERNELS);
+pub const qmv_f32_contract = qmmF32Contract(QmvF32Kernel, &QMV_F32_KERNELS);
+pub const qmv_wide_f32_contract = qmmF32Contract(QmvWideF32Kernel, &QMV_WIDE_F32_KERNELS);
 
 fn qmmF16Contract(comptime K: type, comptime kernels: []const [:0]const u8) op_contract.OpContract(QmmArg, K, QmmDims, QmmDims) {
     return .{
@@ -3575,12 +3576,12 @@ fn qmmF16Contract(comptime K: type, comptime kernels: []const [:0]const u8) op_c
     };
 }
 
-const qmm_f16_nax_contract = qmmF16Contract(QmmF16NaxKernel, &QMM_NAX_F16_KERNELS);
-const qmm_f16_plain_contract = qmmF16Contract(QmmF16PlainKernel, &QMM_F16_KERNELS);
-const qmv_f16_contract = qmmF16Contract(QmvF16Kernel, &QMV_F16_KERNELS);
-const qmv_wide_f16_contract = qmmF16Contract(QmvWideF16Kernel, &QMV_WIDE_F16_KERNELS);
+pub const qmm_f16_nax_contract = qmmF16Contract(QmmF16NaxKernel, &QMM_NAX_F16_KERNELS);
+pub const qmm_f16_plain_contract = qmmF16Contract(QmmF16PlainKernel, &QMM_F16_KERNELS);
+pub const qmv_f16_contract = qmmF16Contract(QmvF16Kernel, &QMV_F16_KERNELS);
+pub const qmv_wide_f16_contract = qmmF16Contract(QmvWideF16Kernel, &QMV_WIDE_F16_KERNELS);
 
-const qmm_fp_contract: op_contract.OpContract(QmmArg, QmmFpRoute, QmmDims, QmmDims) = .{
+pub const qmm_fp_contract: op_contract.OpContract(QmmArg, QmmFpRoute, QmmDims, QmmDims) = .{
     .args = .init(.{
         .w = stockBatchedInputArg(QmmFpRoute, .only(.uint32)),
         .scales = stockBatchedInputArg(QmmFpRoute, .only(.uint8)),
@@ -3599,7 +3600,7 @@ const qmm_fp_contract: op_contract.OpContract(QmmArg, QmmFpRoute, QmmDims, QmmDi
     .dims = qmmBatchedDims,
 };
 
-const qmm_fp_nax_contract: op_contract.OpContract(QmmArg, QmmFpNaxRoute, QmmDims, QmmDims) = .{
+pub const qmm_fp_nax_contract: op_contract.OpContract(QmmArg, QmmFpNaxRoute, QmmDims, QmmDims) = .{
     .args = .init(.{
         .w = stockBatchedInputArg(QmmFpNaxRoute, .only(.uint32)),
         .scales = stockBatchedInputArg(QmmFpNaxRoute, .only(.uint8)),
@@ -3641,11 +3642,11 @@ fn makeQmmAllAffineContract(comptime dt: FloatDType) op_contract.OpContract(QmmA
     };
 }
 
-const qmm_all_affine_f32_contract = makeQmmAllAffineContract(.float32);
-const qmm_all_affine_f16_contract = makeQmmAllAffineContract(.float16);
-const qmm_all_affine_bf16_contract = makeQmmAllAffineContract(.bfloat16);
+pub const qmm_all_affine_f32_contract = makeQmmAllAffineContract(.float32);
+pub const qmm_all_affine_f16_contract = makeQmmAllAffineContract(.float16);
+pub const qmm_all_affine_bf16_contract = makeQmmAllAffineContract(.bfloat16);
 
-const qmm_all_affine_nax_contract: op_contract.OpContract(QmmArg, QmmAllAffineNaxRoute, QmmDims, QmmDims) = .{
+pub const qmm_all_affine_nax_contract: op_contract.OpContract(QmmArg, QmmAllAffineNaxRoute, QmmDims, QmmDims) = .{
     .args = .init(.{
         .w = stockBatchedInputArg(QmmAllAffineNaxRoute, .only(.uint32)),
         .scales = stockBatchedInputArg(QmmAllAffineNaxRoute, .fromSlice(&.{ .float16, .bfloat16, .float32 })),
@@ -3684,7 +3685,7 @@ fn splitKAccumDims(facts: *const op_contract.Facts(SplitKAccumArg), d: SplitKAcc
     return .{ .dims = d, .elems = .init(.{ .partials = try op_contract.checkedMulU64(mn, d.split_k), .y = mn }) };
 }
 
-const splitk_accum_contract: op_contract.OpContract(SplitKAccumArg, SplitKAccumRoute, SplitKAccumDims, SplitKAccumDims) = .{
+pub const splitk_accum_contract: op_contract.OpContract(SplitKAccumArg, SplitKAccumRoute, SplitKAccumDims, SplitKAccumDims) = .{
     .args = .init(.{
         .partials = stockArg(SplitKAccumRoute, .buffer_ro, .only(.float32)),
         .y = stockArg(SplitKAccumRoute, .buffer_wo, .fromSlice(&.{ .float16, .bfloat16, .float32 })),
@@ -3725,7 +3726,7 @@ const QMM_INT_QUANT_KERNELS = [_][:0]const u8{
     "affine_quantize_rows_bfloat16_t_gs_128_b_8",
 };
 
-const qmm_int_quant_contract: op_contract.OpContract(QmmIntQuantArg, QmmIntQuantRoute, QmmIntQuantDims, QmmIntQuantDims) = .{
+pub const qmm_int_quant_contract: op_contract.OpContract(QmmIntQuantArg, QmmIntQuantRoute, QmmIntQuantDims, QmmIntQuantDims) = .{
     .args = .init(.{
         .x = stockArg(QmmIntQuantRoute, .buffer_ro, .only(.bfloat16)),
         .x_q = stockArg(QmmIntQuantRoute, .buffer_wo, .only(.int8)),
@@ -3780,7 +3781,7 @@ const QMM_INT_NAX_KERNELS = [_][:0]const u8{
     "affine_qmm_t_int_nax_splitk_bfloat16_t_gs_128_b_8",
 };
 
-const qmm_int_nax_contract: op_contract.OpContract(QmmIntNaxArg, QmmIntNaxRoute, QmmIntNaxDims, QmmIntNaxDims) = .{
+pub const qmm_int_nax_contract: op_contract.OpContract(QmmIntNaxArg, QmmIntNaxRoute, QmmIntNaxDims, QmmIntNaxDims) = .{
     .args = .init(.{
         .w = stockArg(QmmIntNaxRoute, .buffer_ro, .only(.uint32)),
         .scales = stockArg(QmmIntNaxRoute, .buffer_ro, .only(.bfloat16)),
@@ -3866,10 +3867,10 @@ pub fn encodeQmmIntNax(
     // Pre-compile all pipelines before encoding Pass 1 so failures leave the encoder clean.
     const unit_src = metal_units.get(plan.unit).source;
     const q_name = plan.quantizeRowsKernelName();
-    const q_pso = try root.precompiled_catalog.compileUnitFc(&ctx.pipelines, ctx.dev, .msl, unit_src, q_name.sliceZ(), plan.math_mode, &.none);
-    const gemm_pso = try root.precompiled_catalog.compileUnitFc(&ctx.pipelines, ctx.dev, .msl, unit_src, plan.kernel_name.sliceZ(), plan.math_mode, &.none);
+    const q_pso = try catalog.precompiled_catalog.compileUnitFc(&ctx.pipelines, ctx.dev, .msl, unit_src, q_name.sliceZ(), plan.math_mode, &.none);
+    const gemm_pso = try catalog.precompiled_catalog.compileUnitFc(&ctx.pipelines, ctx.dev, .msl, unit_src, plan.kernel_name.sliceZ(), plan.math_mode, &.none);
     const accum_pso = if (needs_accum)
-        try root.precompiled_catalog.compileUnitFc(&ctx.pipelines, ctx.dev, .msl, metal_units.get(plan.accum_unit).source, plan.accumKernelName(), metal_units.get(plan.accum_unit).modes[0], &.none)
+        try catalog.precompiled_catalog.compileUnitFc(&ctx.pipelines, ctx.dev, .msl, metal_units.get(plan.accum_unit).source, plan.accumKernelName(), metal_units.get(plan.accum_unit).modes[0], &.none)
     else
         null;
 
@@ -4013,7 +4014,7 @@ pub fn encodeQmm(
         .kg_ops_mlx_all_fp_quantized_nax => (try op_contract.validate(&qmm_fp_nax_contract, fp_nax_route, &facts, dims)).ticket(),
         else => return ext.Error.InvalidShape,
     };
-    const pso = try root.precompiled_catalog.compileUnitFc(&ctx.pipelines, ctx.dev, .msl, metal_units.get(plan.unit).source, plan.kernel_name.sliceZ(), plan.math_mode, &.none);
+    const pso = try catalog.precompiled_catalog.compileUnitFc(&ctx.pipelines, ctx.dev, .msl, metal_units.get(plan.unit).source, plan.kernel_name.sliceZ(), plan.math_mode, &.none);
 
     // Pre-validate and pre-compile pass 2 for transposed split-K before encoding pass 1.
     const needs_accum = plan.transpose and plan.split_k > 1;
@@ -4033,7 +4034,7 @@ pub fn encodeQmm(
         });
     } else null;
     const accum_pso = if (needs_accum)
-        try root.precompiled_catalog.compileUnitFc(&ctx.pipelines, ctx.dev, .msl, metal_units.get(plan.accum_unit).source, plan.accumKernelName(), metal_units.get(plan.accum_unit).modes[0], &.none)
+        try catalog.precompiled_catalog.compileUnitFc(&ctx.pipelines, ctx.dev, .msl, metal_units.get(plan.accum_unit).source, plan.accumKernelName(), metal_units.get(plan.accum_unit).modes[0], &.none)
     else
         null;
 

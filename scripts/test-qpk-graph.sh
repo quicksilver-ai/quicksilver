@@ -22,7 +22,7 @@ for major in 1 2; do
     name=$parent$major
     pkg "$name" "$name" 1
     echo libs: >> "$name/quickpack.yaml"
-    edge shared v$major "$major" >> "$name/quickpack.yaml"
+    edge shared ../v$major "$major" >> "$name/quickpack.yaml"
     edge "$name" "$name" 1 >> quickpack.yaml
   done
 done
@@ -31,7 +31,7 @@ for ((i=0; i<=70; i++)); do
   pkg chain$i chain$i 1
   echo libs: >> chain$i/quickpack.yaml
   next=$(((i+1)%71))
-  edge chain$next chain$next 1 >> chain$i/quickpack.yaml
+  edge chain$next ../chain$next 1 >> chain$i/quickpack.yaml
 done
 "$qpk" install
 "$qpk" tree > graph

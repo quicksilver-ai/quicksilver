@@ -222,24 +222,66 @@ pub fn decodeMachoVersion(packed_ver: u32) VersionTriple {
     };
 }
 
-/// Reads the minimum macOS version (`LC_BUILD_VERSION`, else `LC_VERSION_MIN_MACOSX`) of a thin or
-/// Fat Mach-O file. A Fat file is read at the slice of this machine's architecture. Returns null if
-/// that slice or its version command is missing.
-pub fn readMinMacos(a: Allocator, src: Source) Error!?VersionTriple {
+pub fn compareVersion(a: VersionTriple, b: VersionTriple) std.math.Order {
+    if (a.major != b.major) return std.math.order(a.major, b.major);
+    if (a.minor != b.minor) return std.math.order(a.minor, b.minor);
+    return std.math.order(a.patch, b.patch);
+}
+
+pub const PLATFORM_MACOS: u32 = 1;
+
+/// The platform that a slice is built for, and its minimum version there.
+pub const BuildVersion = struct {
+    platform: u32,
+    minos: VersionTriple,
+
+    /// The one that counts of two build versions of a slice: macOS before another platform, then the higher version.
+    pub fn forMacos(old: ?BuildVersion, new: BuildVersion) BuildVersion {
+        const o = old orelse return new;
+        const old_is_macos = o.platform == PLATFORM_MACOS;
+        if (old_is_macos != (new.platform == PLATFORM_MACOS)) return if (old_is_macos) o else new;
+        return if (compareVersion(new.minos, o.minos) == .gt) new else o;
+    }
+};
+
+/// Decodes `LC_BUILD_VERSION` or `LC_VERSION_MIN_MACOSX`. Returns null for any other load command.
+pub fn decodeBuildVersion(cmds: []const u8, lc: MachoLoadCmd, endian: std.builtin.Endian) Error!?BuildVersion {
+    switch (lc.cmd) {
+        LC_BUILD_VER_CMD => {
+            if (lc.size < 24) return error.InvalidBinaryHeader;
+            return .{
+                .platform = std.mem.readInt(u32, cmds[lc.offset + 8 ..][0..4], endian),
+                .minos = decodeMachoVersion(std.mem.readInt(u32, cmds[lc.offset + 12 ..][0..4], endian)),
+            };
+        },
+        LC_VERSION_MIN_MACOSX => {
+            if (lc.size < 16) return error.InvalidBinaryHeader;
+            return .{
+                .platform = PLATFORM_MACOS,
+                .minos = decodeMachoVersion(std.mem.readInt(u32, cmds[lc.offset + 8 ..][0..4], endian)),
+            };
+        },
+        else => return null,
+    }
+}
+
+/// Reads the build version of a thin or Fat Mach-O file. A Fat file is read at the slice of this
+/// machine's architecture. Returns null if that slice or its version command is missing.
+pub fn readBuildVersion(a: Allocator, src: Source) Error!?BuildVersion {
     var lead: [8]u8 = undefined;
     try src.readExact(0, &lead);
-    if (parseFatHeader(&lead) == null) return readSliceMinMacos(a, src, 0, src.len());
+    if (parseFatHeader(&lead) == null) return readSliceBuildVersion(a, src, 0, src.len());
 
     const host_cpu: u32 = if (comptime builtin.cpu.arch == .aarch64) CPU_TYPE_ARM64 else CPU_TYPE_X86_64;
     const slices = try decodeFatTableAlloc(a, src, MAX_FAT_ARCHES);
     defer a.free(slices);
     for (slices) |sl| {
-        if (sl.cputype == host_cpu) return readSliceMinMacos(a, src, sl.offset, sl.size);
+        if (sl.cputype == host_cpu) return readSliceBuildVersion(a, src, sl.offset, sl.size);
     }
     return null;
 }
 
-fn readSliceMinMacos(a: Allocator, src: Source, slice_off: u64, slice_size: u64) Error!?VersionTriple {
+fn readSliceBuildVersion(a: Allocator, src: Source, slice_off: u64, slice_size: u64) Error!?BuildVersion {
     var hdr32: [32]u8 = undefined;
     try src.readExact(slice_off, &hdr32);
     const hdr = try parseMacho64Header(&hdr32, slice_size);
@@ -247,18 +289,10 @@ fn readSliceMinMacos(a: Allocator, src: Source, slice_off: u64, slice_size: u64)
     defer a.free(cmds);
     try src.readExact(slice_off, cmds);
 
-    var min: ?VersionTriple = null;
+    var found: ?BuildVersion = null;
     var iter = try MachoLoadCmdIter.init(cmds, hdr);
-    while (try iter.next()) |lc| switch (lc.cmd) {
-        LC_BUILD_VER_CMD => {
-            if (lc.size < 24) return error.InvalidBinaryHeader;
-            return decodeMachoVersion(std.mem.readInt(u32, cmds[lc.offset + 12 ..][0..4], hdr.endian));
-        },
-        LC_VERSION_MIN_MACOSX => {
-            if (lc.size < 16) return error.InvalidBinaryHeader;
-            min = decodeMachoVersion(std.mem.readInt(u32, cmds[lc.offset + 8 ..][0..4], hdr.endian));
-        },
-        else => {},
-    };
-    return min;
+    while (try iter.next()) |lc| {
+        if (try decodeBuildVersion(cmds, lc, hdr.endian)) |v| found = .forMacos(found, v);
+    }
+    return found;
 }

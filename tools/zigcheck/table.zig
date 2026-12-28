@@ -490,6 +490,13 @@ pub const computed_allow = [_]Allow{
         .remover = "none: one lookup of a function by its C API name",
     },
     .{
+        .site = .{ .path = "packages/qs_test_support/src/counting_mock.zig", .decl = "probeAllModuleContracts" },
+        .name = "@field",
+        .count = 2,
+        .reason = "comptime module decl reflection discovering every pub OpContract for alignment probing",
+        .remover = "none: test-only contract-table alignment discovery",
+    },
+    .{
         .site = .{ .path = "packages/qs_test_support/src/test_operands.zig", .decl = "Case.dimsAllow" },
         .name = "@field",
         .count = 1,

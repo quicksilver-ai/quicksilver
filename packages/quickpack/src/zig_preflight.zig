@@ -29,16 +29,6 @@ pub const FoundLocation = enum {
     in_fallback_bin_dir,
 };
 
-pub fn commandUsesZig(cmd: []const u8) bool {
-    const trimmed = std.mem.trim(u8, cmd, " \t\r\n");
-    if (std.mem.eql(u8, trimmed, "zig")) return true;
-    if (std.mem.startsWith(u8, trimmed, "zig ")) return true;
-    if (std.mem.indexOf(u8, trimmed, " zig ") != null) return true;
-    if (std.mem.indexOf(u8, trimmed, "&& zig ") != null) return true;
-    if (std.mem.indexOf(u8, trimmed, "; zig ") != null) return true;
-    return false;
-}
-
 pub fn printInstallHint(found_opt: ?[]const u8) void {
     if (found_opt) |found| {
         std.debug.print(
@@ -163,10 +153,6 @@ pub fn ensurePinnedZig(
 test "error-path: ensurePinnedZig, checkZigVersionWithEnv, dirHasExecutableZig, pathHasExecutableZig, fallbackBinDirHasZig, buildPathWithFallback" {
     const a = std.testing.allocator;
     const io = std.testing.io;
-
-    try std.testing.expect(commandUsesZig("zig build -Doptimize=ReleaseFast"));
-    try std.testing.expect(commandUsesZig("mkdir -p out && zig build"));
-    try std.testing.expect(!commandUsesZig("make -j4"));
 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();

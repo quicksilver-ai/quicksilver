@@ -3,6 +3,7 @@
 
 const std = @import("std");
 const qs = @import("quicksilver");
+const catalog = @import("quickgroup_catalog");
 const llm = @import("quickgroup_llm_host").llm;
 const llm_ref = @import("qs_test_support").llm_ref;
 const test_operands = @import("qs_test_support").test_operands;
@@ -45,7 +46,7 @@ test "fusion X1-X5: Metal GPU parity for SplitMix+FWHT256+AbsmaxQuantI8, RowPrep
         const n: usize = n_blocks * 256;
         const floor_s: f32 = 1e-6;
 
-        const pso = try qs.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, .{
+        const pso = try catalog.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, .{
             .fn_name_z = fusion_gen.x1_fwht256_quant_i8_metal_fn,
             .msl_source = fusion_gen.x1_fwht256_quant_i8_metal_msl,
             .math_mode = fusion_gen.x1_fwht256_quant_i8_metal_math_mode,
@@ -163,7 +164,7 @@ test "fusion X1-X5: Metal GPU parity for SplitMix+FWHT256+AbsmaxQuantI8, RowPrep
         const rows: usize = @intCast(d.rows);
         const row_len: usize = @intCast(d.row_len);
         const eps: f32 = 1e-6;
-        const pso = try qs.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, .{
+        const pso = try catalog.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, .{
             .fn_name_z = fusion_gen.x2_row_prepass_rmsnorm_metal_fn,
             .msl_source = fusion_gen.x2_row_prepass_rmsnorm_metal_msl,
             .math_mode = fusion_gen.x2_row_prepass_rmsnorm_metal_math_mode,
@@ -235,7 +236,7 @@ test "fusion X1-X5: Metal GPU parity for SplitMix+FWHT256+AbsmaxQuantI8, RowPrep
 
         const d = try case.dims(.{ .N = 64 });
         const n: usize = @intCast(d.N);
-        const pso = try qs.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, .{
+        const pso = try catalog.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, .{
             .fn_name_z = fusion_gen.x3_tee_store_metal_fn,
             .msl_source = fusion_gen.x3_tee_store_metal_msl,
             .math_mode = fusion_gen.x3_tee_store_metal_math_mode,
@@ -269,7 +270,7 @@ test "fusion X1-X5: Metal GPU parity for SplitMix+FWHT256+AbsmaxQuantI8, RowPrep
     // 4. X3 part 2: Horizontal sibling fusion — 1 launch, 2 disjoint runtime-partitioned TG branches sharing `x_in`.
     // Exercises sub-TG (n=1, 63), single-TG (n=64), partial multi-TG (n=65), and multi-TG (n=128) with sentinel prefill.
     {
-        const pso = try qs.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, .{
+        const pso = try catalog.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, .{
             .fn_name_z = fusion_gen.x3_horizontal_sibling_metal_fn,
             .msl_source = fusion_gen.x3_horizontal_sibling_metal_msl,
             .math_mode = fusion_gen.x3_horizontal_sibling_metal_math_mode,
@@ -335,7 +336,7 @@ test "fusion X1-X5: Metal GPU parity for SplitMix+FWHT256+AbsmaxQuantI8, RowPrep
         const d = try case.dims(.{ .N = 64 });
         const n: usize = @intCast(d.N);
         const sentinel: u16 = qs.f32ToBf16(99.0);
-        const pso = try qs.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, .{
+        const pso = try catalog.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, .{
             .fn_name_z = fusion_gen.x4_indexed_gather_scatter_metal_fn,
             .msl_source = fusion_gen.x4_indexed_gather_scatter_metal_msl,
             .math_mode = fusion_gen.x4_indexed_gather_scatter_metal_math_mode,
@@ -408,7 +409,7 @@ test "fusion X1-X5: Metal GPU parity for SplitMix+FWHT256+AbsmaxQuantI8, RowPrep
         const k_groups: usize = @intCast(d.k_groups);
         const hidden: usize = @intCast(d.hidden);
         const total_out: usize = rows * hidden;
-        const pso = try qs.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, .{
+        const pso = try catalog.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, .{
             .fn_name_z = fusion_gen.x5_grouped_combine_metal_fn,
             .msl_source = fusion_gen.x5_grouped_combine_metal_msl,
             .math_mode = fusion_gen.x5_grouped_combine_metal_math_mode,
@@ -498,7 +499,7 @@ test "fusion X8-X16: Metal GPU parity for RouteHistogram, FixedPointScatter, Mas
         const d = try case.dims(.{ .n_experts = 8, .n_routes = 18 });
         const n_experts: usize = @intCast(d.n_experts);
         const n_routes: usize = @intCast(d.n_routes);
-        const pso = try qs.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, .{
+        const pso = try catalog.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, .{
             .fn_name_z = fusion_gen.x8_route_histogram_metal_fn,
             .msl_source = fusion_gen.x8_route_histogram_metal_msl,
             .math_mode = fusion_gen.x8_route_histogram_metal_math_mode,
@@ -540,7 +541,7 @@ test "fusion X8-X16: Metal GPU parity for RouteHistogram, FixedPointScatter, Mas
         const n: usize = @intCast(d.N);
         const n_out: usize = @intCast(d.n_out);
         const buckets: usize = @intCast(d.buckets);
-        const pso = try qs.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, .{
+        const pso = try catalog.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, .{
             .fn_name_z = fusion_gen.x9_fixed_point_scatter_metal_fn,
             .msl_source = fusion_gen.x9_fixed_point_scatter_metal_msl,
             .math_mode = fusion_gen.x9_fixed_point_scatter_metal_math_mode,
@@ -646,7 +647,7 @@ test "fusion X8-X16: Metal GPU parity for RouteHistogram, FixedPointScatter, Mas
         const rows_fin: usize = @intCast(d.rows_fin);
         const rows_nan: usize = @intCast(d.rows_nan);
         const width: usize = @intCast(d.width);
-        const pso = try qs.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, .{
+        const pso = try catalog.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, .{
             .fn_name_z = fusion_gen.x11_tree_window_mask_metal_fn,
             .msl_source = fusion_gen.x11_tree_window_mask_metal_msl,
             .math_mode = fusion_gen.x11_tree_window_mask_metal_math_mode,
@@ -773,7 +774,7 @@ test "fusion X8-X16: Metal GPU parity for RouteHistogram, FixedPointScatter, Mas
 
         const d = try case.dims(.{ .C = 32, .TAPS = 4, .STATE = 3 });
         const ch: usize = @intCast(d.C);
-        const pso = try qs.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, .{
+        const pso = try catalog.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, .{
             .fn_name_z = fusion_gen.x12_causal_conv_stencil_metal_fn,
             .msl_source = fusion_gen.x12_causal_conv_stencil_metal_msl,
             .math_mode = fusion_gen.x12_causal_conv_stencil_metal_math_mode,
@@ -830,7 +831,7 @@ test "fusion X8-X16: Metal GPU parity for RouteHistogram, FixedPointScatter, Mas
 
         const d = try case.dims(.{ .N = 37 });
         const n: usize = @intCast(d.N);
-        const pso = try qs.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, .{
+        const pso = try catalog.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, .{
             .fn_name_z = fusion_gen.x13_dual_stream_loader_metal_fn,
             .msl_source = fusion_gen.x13_dual_stream_loader_metal_msl,
             .math_mode = fusion_gen.x13_dual_stream_loader_metal_math_mode,
@@ -870,7 +871,7 @@ test "fusion X8-X16: Metal GPU parity for RouteHistogram, FixedPointScatter, Mas
         const d = try case.dims(.{ .rows = 8, .width = 2047 });
         const rows: usize = @intCast(d.rows);
         const width: usize = @intCast(d.width);
-        const pso = try qs.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, .{
+        const pso = try catalog.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, .{
             .fn_name_z = fusion_gen.x14_row_argmax_metal_fn,
             .msl_source = fusion_gen.x14_row_argmax_metal_msl,
             .math_mode = fusion_gen.x14_row_argmax_metal_math_mode,
@@ -958,7 +959,7 @@ test "fusion X8-X16: Metal GPU parity for RouteHistogram, FixedPointScatter, Mas
         const cap_rows: usize = @intCast(d.cap_rows);
         const cap_width: usize = @intCast(d.cap_width);
         const cap_max_k: usize = @intCast(d.cap_max_k);
-        const pso = try qs.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, .{
+        const pso = try catalog.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, .{
             .fn_name_z = fusion_gen.x15_bounded_topk_metal_fn,
             .msl_source = fusion_gen.x15_bounded_topk_metal_msl,
             .math_mode = fusion_gen.x15_bounded_topk_metal_math_mode,
@@ -1061,7 +1062,7 @@ test "fusion X8-X16: Metal GPU parity for RouteHistogram, FixedPointScatter, Mas
         const num_heads: usize = @intCast(d.num_heads);
         const head_dim: usize = @intCast(d.head_dim);
         const n: usize = tokens * num_heads * head_dim;
-        const pso = try qs.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, .{
+        const pso = try catalog.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, .{
             .fn_name_z = fusion_gen.x16_int8_per_channel_metal_fn,
             .msl_source = fusion_gen.x16_int8_per_channel_metal_msl,
             .math_mode = fusion_gen.x16_int8_per_channel_metal_math_mode,

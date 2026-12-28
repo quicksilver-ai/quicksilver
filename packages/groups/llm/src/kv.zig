@@ -10,7 +10,8 @@ const op_contract = @import("op_contract");
 const kg_llm = @import("quickgroup_llm");
 const metal_units = @import("metal_units");
 const qs = @import("quicksilver");
-const precompiled_catalog = qs.precompiled_catalog;
+const catalog = @import("quickgroup_catalog");
+const precompiled_catalog = catalog.precompiled_catalog;
 const kv_kernels = metal_units.kv_kernels;
 const quickcache = @import("quickcache");
 const types = qs.types;
@@ -128,7 +129,7 @@ fn kvCowCopyDims(
     };
 }
 
-const kv_cow_copy_contract: op_contract.OpContract(
+pub const kv_cow_copy_contract: op_contract.OpContract(
     KvCowCopyArg,
     MetalOnlyRoute,
     KvCowCopyConfig,
@@ -270,7 +271,7 @@ fn pagedAppendDims(
     };
 }
 
-const paged_append_contract: op_contract.OpContract(
+pub const paged_append_contract: op_contract.OpContract(
     PagedAppendArg,
     MetalOnlyRoute,
     void,
@@ -453,7 +454,7 @@ fn ropePagedKvDims(
     };
 }
 
-const rope_paged_kv_contract: op_contract.OpContract(
+pub const rope_paged_kv_contract: op_contract.OpContract(
     RopePagedKvArg,
     MetalOnlyRoute,
     RopeConfig,
@@ -686,7 +687,7 @@ fn pagedGqaAttnDims(
     };
 }
 
-const paged_gqa_attn_contract: op_contract.OpContract(
+pub const paged_gqa_attn_contract: op_contract.OpContract(
     PagedGqaAttnArg,
     MetalOnlyRoute,
     PagedAttnConfig,

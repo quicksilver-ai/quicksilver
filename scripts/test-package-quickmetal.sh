@@ -115,6 +115,18 @@ cp "$ROOT/include/quicksilver_backend.h" "$SANDBOX/include/quicksilver_backend.h
 FIXTURES="$TMP/fixtures"
 mkdir -p "$FIXTURES"
 
+# The real reader of the metallib format, as the packaging build installs it.
+(cd "$ROOT" && zig build qs-kg-validate -Dprecompile-metal=false --prefix "$TMP/kg")
+
+# A small valid macOS metallib: header (88 bytes), function count 1, one record with AIR version 2.9.
+cat > "$FIXTURES/mtlb.h" <<'EOF'
+#define MTLB_FIXTURE(name, major, minor, patch)                                                      \
+    __attribute__((used)) static const uint8_t name[114] = {                                         \
+        'M', 'T', 'L', 'B', 0x01, 0x80, 2, 0, 9, 0, 0, 0x81, major, 0, minor, patch,                 \
+        [16] = 114, [24] = 88, [32] = 22, [88] = 1, [92] = 22, [96] = 'V', 'E', 'R', 'S', 8, 0,      \
+        2, 0, 9, 0, 4, 0, 0, 0, 'E', 'N', 'D', 'T'}
+EOF
+
 cat > "$FIXTURES/stub_ok.c" <<EOF
 #include <stdint.h>
 #include <string.h>
@@ -125,11 +137,8 @@ typedef struct {
     char version[32];
     uint64_t pad[4];
 } FakeBackendVTable;
-/* Minimal valid macOS 64-bit MTLB archive header (FileSize=96, fn_off=88, fn_sz=8, Platform=27.2). */
-__attribute__((used)) static const uint8_t qs_test_mtlb_27_2[96] = {
-    'M','T','L','B', 0x01,0x80, 0x02,0x00, 0x09,0x00, 0x00, 0x81, 27,0, 2,0,
-    96,0,0,0,0,0,0,0, 88,0,0,0,0,0,0,0, 8,0,0,0,0,0,0,0,
-};
+#include "mtlb.h"
+MTLB_FIXTURE(qs_test_mtlb_27_2, 27, 2, 0);
 int qs_backend_plugin_init_v3(void* out_vt, uint32_t out_cap, uint32_t* out_written, uint32_t* out_abi_version) {
     if (!out_vt || !out_written || !out_abi_version || out_cap < sizeof(FakeBackendVTable)) return -1;
     FakeBackendVTable vt;
@@ -156,10 +165,8 @@ typedef struct {
     uint64_t pad[4];
 } FakeBackendVTable;
 /* Mismatched macOS 26.2 MTLB header inside a 27.2 dylib. */
-__attribute__((used)) static const uint8_t qs_test_mtlb_26_2[96] = {
-    'M','T','L','B', 0x01,0x80, 0x02,0x00, 0x09,0x00, 0x00, 0x81, 26,0, 2,0,
-    96,0,0,0,0,0,0,0, 88,0,0,0,0,0,0,0, 8,0,0,0,0,0,0,0,
-};
+#include "mtlb.h"
+MTLB_FIXTURE(qs_test_mtlb_26_2, 26, 2, 0);
 int qs_backend_plugin_init_v3(void* out_vt, uint32_t out_cap, uint32_t* out_written, uint32_t* out_abi_version) {
     if (!out_vt || !out_written || !out_abi_version || out_cap < sizeof(FakeBackendVTable)) return -1;
     FakeBackendVTable vt;
@@ -206,10 +213,8 @@ typedef struct {
     char version[32];
     uint64_t pad[4];
 } FakeBackendVTable;
-__attribute__((used)) static const uint8_t qs_test_mtlb_27_2[96] = {
-    'M','T','L','B', 0x01,0x80, 0x02,0x00, 0x09,0x00, 0x00, 0x81, 27,0, 2,0,
-    96,0,0,0,0,0,0,0, 88,0,0,0,0,0,0,0, 8,0,0,0,0,0,0,0,
-};
+#include "mtlb.h"
+MTLB_FIXTURE(qs_test_mtlb_27_2, 27, 2, 0);
 int qs_backend_plugin_init_v3(void* out_vt, uint32_t out_cap, uint32_t* out_written, uint32_t* out_abi_version) {
     if (!out_vt || !out_written || !out_abi_version || out_cap < sizeof(FakeBackendVTable)) return -1;
     FakeBackendVTable vt;
@@ -233,10 +238,8 @@ typedef struct {
     char version[32];
     uint64_t pad[4];
 } FakeBackendVTable;
-__attribute__((used)) static const uint8_t qs_test_mtlb_27_2[96] = {
-    'M','T','L','B', 0x01,0x80, 0x02,0x00, 0x09,0x00, 0x00, 0x81, 27,0, 2,0,
-    96,0,0,0,0,0,0,0, 88,0,0,0,0,0,0,0, 8,0,0,0,0,0,0,0,
-};
+#include "mtlb.h"
+MTLB_FIXTURE(qs_test_mtlb_27_2, 27, 2, 0);
 int qs_backend_plugin_init_v3(void* out_vt, uint32_t out_cap, uint32_t* out_written, uint32_t* out_abi_version) {
     if (!out_vt || !out_written || !out_abi_version || out_cap < sizeof(FakeBackendVTable)) return -1;
     FakeBackendVTable vt;
@@ -268,6 +271,11 @@ EOF
 /usr/bin/cc -dynamiclib -target arm64-apple-macos27.2 \
   -install_name @rpath/libquickmetal.dylib \
   -o "$FIXTURES/libquickmetal_no_mtlb.dylib" "$FIXTURES/stub_no_mtlb.c"
+sed 's/MTLB_FIXTURE(qs_test_mtlb_27_2, 27, 2, 0)/MTLB_FIXTURE(qs_test_mtlb_27_2, 27, 2, 1)/' \
+  "$FIXTURES/stub_ok.c" > "$FIXTURES/stub_patch_mtlb.c"
+/usr/bin/cc -dynamiclib -target arm64-apple-macos27.2 \
+  -install_name @rpath/libquickmetal.dylib \
+  -o "$FIXTURES/libquickmetal_patch_mtlb.dylib" "$FIXTURES/stub_patch_mtlb.c"
 
 qs_run_python_block python3 - "$FIXTURES" <<'PY'
 import pathlib, sys
@@ -279,6 +287,7 @@ elf[18:20] = b"\xb7\x00"
 PY
 
 FAKE_ZIG="$TMP/fake-zig"
+export FAKE_ZIG_KG_VALIDATE="$TMP/kg/bin/qs-kg-validate"
 cat > "$FAKE_ZIG" <<'SH'
 #!/bin/sh
 set -eu
@@ -298,7 +307,8 @@ while [ "$#" -gt 0 ]; do
     shift
   fi
 done
-mkdir -p "$prefix/lib"
+mkdir -p "$prefix/lib" "$prefix/bin"
+cp "$FAKE_ZIG_KG_VALIDATE" "$prefix/bin/qs-kg-validate"
 cp "$FAKE_ZIG_DYLIB" "$prefix/lib/libquickmetal.dylib"
 chmod 755 "$prefix/lib/libquickmetal.dylib"
 SH
@@ -625,7 +635,7 @@ rc=0
 out="$(ZIG="$FAKE_ZIG" FAKE_ZIG_DYLIB="$FIXTURES/libquickmetal_bad_mtlb.dylib" \
   bash "$SANDBOX/scripts/package-quickmetal.sh" --out-dir "$OUT_Q12" darwin-arm64-metal 2>&1)" || rc=$?
 if [ "$rc" -ne 0 ] && [ ! -e "$OUT_Q12/quickmetal-${VERSION}-darwin-arm64-metal.tar.gz" ] \
-   && grep -Fq "embedded AOT MTLB kernel archive platform version mismatch: found ['26.2'], expected 27.2" <<< "$out"; then
+   && grep -Fq "macOS version 26.2, expected 27.2" <<< "$out"; then
   pass "Q12 mismatched embedded MTLB platform version (26.2 != 27.2) refused"
 else
   fail "Q12 mismatched MTLB version refusal" "rc=$rc out=$out"
@@ -637,10 +647,21 @@ rc=0
 out="$(ZIG="$FAKE_ZIG" FAKE_ZIG_DYLIB="$FIXTURES/libquickmetal_no_mtlb.dylib" \
   bash "$SANDBOX/scripts/package-quickmetal.sh" --out-dir "$OUT_Q13" darwin-arm64-metal 2>&1)" || rc=$?
 if [ "$rc" -ne 0 ] && [ ! -e "$OUT_Q13/quickmetal-${VERSION}-darwin-arm64-metal.tar.gz" ] \
-   && grep -Fq "contains 0 embedded AOT MTLB kernel archives" <<< "$out"; then
+   && grep -Fq "NoEmbeddedMetallib" <<< "$out"; then
   pass "Q13 dylib with 0 embedded MTLB archives refused"
 else
   fail "Q13 missing MTLB refusal" "rc=$rc out=$out"
+fi
+
+# Q14: an archive for a patch release (27.2.1) is accepted at macOS 27.2.
+OUT_Q14="$TMP/out-q14"
+rc=0
+out="$(ZIG="$FAKE_ZIG" FAKE_ZIG_DYLIB="$FIXTURES/libquickmetal_patch_mtlb.dylib" \
+  bash "$SANDBOX/scripts/package-quickmetal.sh" --out-dir "$OUT_Q14" darwin-arm64-metal 2>&1)" || rc=$?
+if [ "$rc" -eq 0 ] && [ -f "$OUT_Q14/quickmetal-${VERSION}-darwin-arm64-metal.tar.gz" ]; then
+  pass "Q14 embedded MTLB archive for 27.2.1 accepted"
+else
+  fail "Q14 27.2.1 archive" "rc=$rc out=$out"
 fi
 fi
 

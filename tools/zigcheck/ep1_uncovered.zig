@@ -267,7 +267,6 @@ pub const quickpack = [_]root.Site{
     .{ .path = "packages/quickpack/src/resolution.zig", .decl = "loadReader" },
     .{ .path = "packages/quickpack/src/resolution.zig", .decl = "loadReaderInDir" },
     .{ .path = "packages/quickpack/src/resolution.zig", .decl = "parseFromGeneration" },
-    .{ .path = "packages/quickpack/src/resolution.zig", .decl = "reportSection" },
     .{ .path = "packages/quickpack/src/runner.zig", .decl = "runScript" },
     .{ .path = "packages/quickpack/src/runner.zig", .decl = "runScriptWithDeclaration" },
     .{ .path = "packages/quickpack/src/runner.zig", .decl = "runScriptWithOverrides" },

@@ -7,6 +7,7 @@ const metal_units = @import("metal_units");
 const op_contract = @import("op_contract");
 const ext = @import("quicksilver").ext;
 const root = @import("quicksilver");
+const catalog = @import("quickgroup_catalog");
 const stock_reduce = @import("stock_reduce.zig");
 
 const MAX_DIMS = ext.types.MAX_DIMS;
@@ -200,7 +201,7 @@ pub fn Kernels(
             inline for (.{ .in0, .in1, .in2 }, 0..) |arg, i| if (i < ins.len) facts.set(arg, in_t[i].facts());
             inline for (.{ .out0, .out1 }, 0..) |arg, i| if (i < outs.len) facts.set(arg, out_t[i].facts());
             const v = try op_contract.validate(&contract, .stock, &facts, .{ .out = out_elems });
-            const pso = try root.precompiled_catalog.compileUnitFc(&ctx.pipelines, ctx.dev, .msl, metal_units.get(unit).source, name, .mlx_stock, &.none);
+            const pso = try catalog.precompiled_catalog.compileUnitFc(&ctx.pipelines, ctx.dev, .msl, metal_units.get(unit).source, name, .mlx_stock, &.none);
             try enc.bindPipeline(v.ticket(), pso);
             return .{ .v = v, .max_threads = pso.maxTotalThreadsPerThreadgroup() };
         }

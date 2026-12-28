@@ -3,6 +3,7 @@
 
 const std = @import("std");
 const qs = @import("quicksilver");
+const catalog = @import("quickgroup_catalog");
 const test_operands = @import("qs_test_support").test_operands;
 
 test "gpu: quickgroup-llm qs_llm_argmax_partials_f32 bit-exact parity vs llm_ref (ties, -0/+0, NaN, +/-inf, subnormals, 0xffffffff)" {
@@ -20,7 +21,7 @@ test "gpu: quickgroup-llm qs_llm_argmax_partials_f32 bit-exact parity vs llm_ref
     var ctx = try qs.Context.init(allocator);
     defer ctx.deinit();
 
-    const pso = try qs.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, .{
+    const pso = try catalog.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, .{
         .fn_name_z = "qs_llm_argmax_partials_f32",
         .msl_source = kg_llm.ARGMAX_PARTIALS_MSL,
         .math_mode = .precise,

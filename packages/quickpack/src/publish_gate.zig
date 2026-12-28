@@ -680,51 +680,15 @@ fn isAbsolutePath(path: []const u8) bool {
     return false;
 }
 
-fn commandInvokesZigBuild(cmd: []const u8) bool {
-    var it = std.mem.tokenizeAny(u8, cmd, " \t\r\n");
-    var prev_is_zig = false;
-    while (it.next()) |tok| {
-        if (prev_is_zig and std.mem.eql(u8, tok, "build")) return true;
-        prev_is_zig = std.mem.eql(u8, tok, "zig") or std.mem.endsWith(u8, tok, "/zig");
-    }
-    return false;
-}
-
-fn buildCommandInvokesZigBuild(cmd: manifest.BuildCommand) bool {
-    return switch (cmd) {
-        .shell => |s| commandInvokesZigBuild(s),
-        .exec => |args| blk: {
-            var prev_is_zig = false;
-            for (args) |tok| {
-                if (prev_is_zig and std.mem.eql(u8, tok, "build")) break :blk true;
-                prev_is_zig = std.mem.eql(u8, tok, "zig") or std.mem.endsWith(u8, tok, "/zig");
-            }
-            break :blk false;
-        },
-    };
-}
-
-fn buildSpecInvokesZigBuild(spec: manifest.BuildSpec) bool {
-    return switch (spec) {
-        .direct => |c| buildCommandInvokesZigBuild(c),
-        .by_os => |map| (if (map.macos) |c| buildCommandInvokesZigBuild(c) else false) or
-            (if (map.linux) |c| buildCommandInvokesZigBuild(c) else false) or
-            (if (map.default) |c| buildCommandInvokesZigBuild(c) else false),
-    };
-}
-
 pub fn manifestInvokesZigBuild(m: *const manifest.Manifest) bool {
+    const runsZigBuild = manifest.BuildCommandView.runsZigBuild;
     var ep_it = m.entrypoints.iterator();
     while (ep_it.next()) |entry| {
-        if (entry.value_ptr.build) |spec| {
-            if (buildSpecInvokesZigBuild(spec)) return true;
-        }
+        if (entry.value_ptr.build) |*spec| if (spec.any(runsZigBuild)) return true;
     }
-    if (m.build_script) |spec| {
-        if (buildSpecInvokesZigBuild(spec)) return true;
-    }
+    if (m.build_script) |*spec| if (spec.any(runsZigBuild)) return true;
     for (m.scripts.items) |script| {
-        if (commandInvokesZigBuild(script.cmd)) return true;
+        if (runsZigBuild(.{ .shell = script.cmd })) return true;
     }
     return false;
 }

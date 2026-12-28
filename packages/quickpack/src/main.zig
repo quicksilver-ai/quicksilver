@@ -289,7 +289,7 @@ fn cmdAdd(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
         const gh_api_off = if (ctx.cli_env.cfg.get(.qpk_github_api_url)) |u| std.mem.eql(u8, u, "off") else false;
         const is_github_candidate = (spec.short != null or spec.isBackend() or std.mem.startsWith(u8, spec.text, "github:")) and !gh_api_off;
         const needs_zig = (spec.requiresZig() or
-            (explicit_build != null and zig_preflight.commandUsesZig(explicit_build.?))) and !is_github_candidate;
+            (explicit_build != null and (manifest.BuildCommandView{ .shell = explicit_build.? }).usesZig())) and !is_github_candidate;
         if (needs_zig) {
             const fb_bin = try home_env_mod.commandBinDirOptional(allocator, ctx.cli_env.homeEnv());
             defer if (fb_bin) |b| allocator.free(b);
@@ -2843,6 +2843,17 @@ fn validatePublishPackage(
         pub_entries = sel.entries;
         pub_section_key = sel.section_key;
         try fetcher.validatePublishLockSection(allocator, &m, &lf, pub_entries);
+        // The same check as for `qpk install --frozen`, on the files of the commit.
+        if (m.deps.items.len > 0) if (sel.section_key) |key| {
+            const sec = lf.findSection(key) orelse return error.NoSectionForBackend;
+            const triple: manifest.TargetTriple = .{ .backend = sec.backend, .os = sec.os, .arch = sec.arch };
+            const fm = resolution.checkFingerprintInDir(&lf, &m, triple, null, "qpk publish", pkg_dir_h.fd) catch |err| {
+                if (err == error.ResolutionDrift)
+                    std.debug.print("qpk publish: quickpack.yaml changed after quickpack.lock was written; run `qpk lock` and commit the lock\n", .{});
+                return err;
+            };
+            try resolution.preflightProject(&lf, fm.section, &m, triple, fm.expected, pkg_dir_h.fd);
+        };
     }
 
     var opened_pst: ?store.Opened(store.Store) = if (pub_entries.len > 0)
@@ -4620,7 +4631,7 @@ fn prebuiltHostFromCtx(
 
 fn depRequiresZigPreflight(dep: *const manifest.DepSpec) bool {
     if (dep.build_cmd) |*bc| {
-        if (bc.usesZig()) return true;
+        if (bc.any(manifest.BuildCommandView.usesZig)) return true;
     }
     // For first-party Quicksilver packages whose `build:` lives inside the remote repo
     // manifest, match strictly on exact `(source == .github, repo, subdir)` — never on
