@@ -6,7 +6,7 @@ Reference page. This page lists each environment variable that `qsenv` owns, wit
 
 An image is a shipped binary that reads its own subset of this table: `libquicksilver`, `qpk`, `qsrv`, `quickdevice`, or the Python binding (`bindings/python`).
 
-Single-owner environment table (`packages/qsenv/src/qsenv.zig`). Each shipped image reads the readable variables it owns at most once into an immutable `qsenv.Config`. `libquicksilver` reads them on first configuration use, `qpk`, `qsrv`, and `quickdevice` at process start, and the `quickdevice` C ABI on first probe. The Python binding (`bindings/python`) and the Swift binding (`bindings/swift`) read `QPK_RUNTIME_LIB`, `QUICKSILVER_LIB`, `QUICKPACK_HOME`, and `HOME` from the process environment directly. `qpk run` writes the rows with direction `export` to child processes when they have a value. These rows are outputs, not settings.
+Single-owner environment table (`packages/qsenv/src/qsenv.zig`). Each shipped image reads the readable variables it owns at most once into an immutable `qsenv.Config`. `libquicksilver` reads them on first configuration use, `qpk`, `qsrv`, and `quickdevice` at process start, and the `quickdevice` C ABI on first probe. The Python binding (`bindings/python`) and the Swift binding (`bindings/swift`) read `QPK_RUNTIME_LIB`, `QUICKSILVER_LIB`, `QUICKPACK_HOME`, and `HOME` from the process environment directly. They do not check `QUICKPACK_HOME`, so they accept a path with `..`, which `qpk` refuses. `qpk run` writes the rows with direction `export` to child processes when they have a value. These rows are outputs, not settings.
 
 ## Grammar
 

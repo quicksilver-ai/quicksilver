@@ -588,7 +588,7 @@ pub const rows = [_]Row{
             .{
                 .site = .{ .path = "packages/quickpack/src/activation.zig", .decl = "Generation.publishImpl" },
                 .name = "catch",
-                .count = 35,
+                .count = 40,
                 .reason = "publishImpl returns structured PublishResult carrying outcome and err instead of raw error union",
                 .remover = "none: PublishResult state-machine return convention",
             },

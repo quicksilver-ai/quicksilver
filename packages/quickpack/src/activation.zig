@@ -9,6 +9,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const fsopen = @import("fsopen");
+const home_env_mod = @import("home_env.zig");
 const project_lock = @import("project_lock.zig");
 const store = @import("store.zig");
 
@@ -311,9 +312,45 @@ fn deleteInPlace(a: Allocator, parent_fd: fsopen.Fd, name: []const u8, what: Tra
     _ = try fsopen.removeTreeAt(a, parent_fd, name);
 }
 
-fn moveToTrash(a: Allocator, src_dir_fd: fsopen.Fd, name: [:0]const u8, history_fd: fsopen.Fd) !void {
+fn moveToTrash(a: Allocator, src_dir_fd: fsopen.Fd, name: [:0]const u8, history_fd: fsopen.Fd) ![:0]u8 {
     checkpoint("enospc:trash-move") catch return fsopen.Error.NoSpace;
-    _ = try fsopen.moveAsideAt(a, src_dir_fd, name, history_fd, ".trash-");
+    return fsopen.moveAsideAt(a, src_dir_fd, name, history_fd, ".trash-");
+}
+
+/// Refuses the folder `rel` of a project if it holds a folder that only a qpk home has.
+fn refuseHomeContents(a: Allocator, dir_fd: fsopen.Fd, rel: []const u8, shown: []const u8) !void {
+    var dir = try fsopen.openDir(a, dir_fd, rel, .{ .source = .project, .max_bytes = 0 });
+    defer dir.close();
+    for (store.HOME_NAMES) |name| {
+        if (!try fsopen.existsNoFollowAt(a, dir.fd, name)) continue;
+        std.debug.print(
+            "qpk: '{s}' holds '{s}', which only the folder of qpk itself has, so qpk does not replace or remove it; go to your project's folder, or move '{s}' out of '{s}' if you put it there\n",
+            .{ shown, name, name, shown },
+        );
+        return error.QpkHomeInProject;
+    }
+}
+
+/// Decides whether the store of a project may be replaced or removed: a folder that is a qpk home, or
+/// holds the home of this command, stays (#2036). The caller holds the exclusive project lock.
+fn refuseHomeFolder(a: Allocator, cfg: JournalConfig, shown: []const u8) !void {
+    try refuseHomeContents(a, cfg.anchor_fd, cfg.live_rel, shown);
+    const st = try fsopen.statNoFollow(a, cfg.anchor_fd, cfg.live_rel);
+    if (!try home_env_mod.homeIsIn(a, cfg.home_env, .{ .existing = st })) return;
+    std.debug.print("qpk: '{s}' is the folder of qpk itself, or holds it, so qpk does not replace or remove it; go to your project's folder\n", .{shown});
+    return error.QpkHomeInProject;
+}
+
+/// The second look at a store that was just moved to `trashed`: another qpk may have made its home there
+/// after the first look. Such a folder goes back, and nothing is deleted.
+fn putBackIfHome(a: Allocator, dir_fd: fsopen.Fd, name: [:0]const u8, history_fd: fsopen.Fd, trashed: [:0]const u8) !void {
+    refuseHomeContents(a, history_fd, trashed, name) catch |refusal| {
+        if (try fsopen.renameExclusiveAtZ(history_fd, trashed, dir_fd, name) == .already_exists) {
+            const kept = try fsopen.moveAsideAt(a, history_fd, trashed, history_fd, "kept-");
+            std.debug.print("qpk: a new '{s}' exists already, so the old folder is now '{s}' in the history folder of this project; nothing in it was deleted\n", .{ name, kept });
+        }
+        return refusal;
+    };
 }
 
 /// Moves the directory `src_name` (one name below `src_dir_fd`) into `history_fd` under a free
@@ -336,10 +373,13 @@ pub fn trashSlot(
     if (st.kind == .symlink) return error.PathEscape;
     if (st.kind != .directory) return error.InvalidSlot;
 
-    moveToTrash(a, src_dir_fd, src_z, history_fd) catch |err| switch (err) {
+    if (moveToTrash(a, src_dir_fd, src_z, history_fd)) |trashed| {
+        // A history slot always holds a folder `store`, so only the store of a project is looked at.
+        if (what == .store) try putBackIfHome(a, src_dir_fd, src_z, history_fd, trashed);
+    } else |err| switch (err) {
         error.NoSpace => try deleteInPlace(a, src_dir_fd, src_name, what),
         else => return err,
-    };
+    }
 
     _ = try fsopen.syncFd(history_fd);
     if (src_dir_fd != history_fd) {
@@ -522,6 +562,8 @@ pub const JournalConfig = struct {
     verify_fn: VerifyFn,
     /// Optional fault-injection checkpoint fired after crash recovery in `Generation.open`.
     open_checkpoint: ?[]const u8 = null,
+    /// Names the qpk home of this command, which a swap or `clean` never takes.
+    home_env: home_env_mod.HomeEnv = .{},
 
     pub fn historyPathAlloc(self: JournalConfig, a: Allocator) ![:0]u8 {
         return joinAnchorPathZ(a, self.anchor_path, self.history_rel);
@@ -1011,6 +1053,7 @@ fn recoverTransaction(
                 };
             } else null;
 
+            try refuseHomeFolder(a, cfg, live_path);
             try exchangeDurable(a, stage_z, live_path);
             if (commit_target) |ext_path| {
                 if (prior_bytes) |pb| {
@@ -1450,6 +1493,7 @@ pub const Generation = struct {
             st_opt != null
         else |err|
             return .{ .outcome = .not_started, .err = mapDirOpenErr(err) };
+        if (live_exists) refuseHomeFolder(a, cfg, live_z) catch |err| return .{ .outcome = .not_started, .err = err };
 
         // Payload-less publish (legacy runtime rollback without `.qpk-runtime`).
         if (payload == null) {
@@ -1466,6 +1510,10 @@ pub const Generation = struct {
                         .absent => .{ .outcome = .not_started, .err = err },
                         .unknown => .{ .outcome = .recovery_required, .err = err },
                     };
+                };
+                refuseHomeContents(a, hdir.fd, stage_rel, live_z) catch |err| {
+                    exchangeDurable(a, stage_dir, live_z) catch return .{ .outcome = .recovery_required, .err = err };
+                    return .{ .outcome = .not_started, .err = err };
                 };
             } else {
                 syncDir(stage_dir) catch |err| return .{ .outcome = .not_started, .err = err };
@@ -1537,6 +1585,13 @@ pub const Generation = struct {
                     .unknown => return .{ .outcome = .recovery_required, .err = err },
                     .absent => {},
                 }
+                deleteFileDurable(a, io, pending) catch {};
+                deleteFileDurable(a, io, journal) catch {};
+                return .{ .outcome = .not_started, .err = err };
+            };
+            // The second look: another qpk may have made its home there after the first one.
+            refuseHomeContents(a, hdir.fd, stage_rel, live_z) catch |err| {
+                exchangeDurable(a, stage_dir, live_z) catch return .{ .outcome = .recovery_required, .err = err };
                 deleteFileDurable(a, io, pending) catch {};
                 deleteFileDurable(a, io, journal) catch {};
                 return .{ .outcome = .not_started, .err = err };
@@ -1726,6 +1781,7 @@ pub const Generation = struct {
             return;
         }
 
+        try refuseHomeFolder(a, cfg, live_path);
         try trashSlot(a, cfg.anchor_fd, cfg.live_rel, hdir.fd, .store);
         sweepTrashBestEffort(a, hdir.fd);
     }
@@ -1831,7 +1887,7 @@ test "error-path: moveToTrash, emptyStore, deleteInPlace" {
                 try std.testing.expect(!try fsopen.existsNoFollowAt(a, dir_fd, "slot"));
             }
             try make(io_h, dir);
-            try moveToTrash(a, dir_fd, "slot", hist_fd);
+            _ = try moveToTrash(a, dir_fd, "slot", hist_fd);
             try std.testing.expect(!try fsopen.existsNoFollowAt(a, dir_fd, "slot"));
             try std.testing.expectEqual(@as(usize, 1), try sweepTrash(a, hist_fd));
         }
@@ -1839,133 +1895,202 @@ test "error-path: moveToTrash, emptyStore, deleteInPlace" {
     try std.testing.expect(runs >= 2);
 }
 
-/// A project in a temporary folder for the tests of #2036.
-const HomeGuardProject = struct {
-    tmp: std.testing.TmpDir,
-    root: []const u8,
-    root_dir: fsopen.Dir,
+// #2036: a swap, crash recovery and `clean` never take a folder that is a qpk home.
+test "error-path: refuseHomeContents, refuseHomeFolder, putBackIfHome" {
+    const HomeGuardProject = struct {
+        const Self = @This();
+        tmp: std.testing.TmpDir,
+        root: []const u8,
+        root_dir: fsopen.Dir,
 
-    fn init(a: Allocator) !HomeGuardProject {
-        var tmp = std.testing.tmpDir(.{});
-        errdefer tmp.cleanup();
-        const root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
-        try tmp.dir.createDirPath(std.testing.io, ".qpk-history");
-        return .{
-            .tmp = tmp,
-            .root = root,
-            .root_dir = try fsopen.openDir(a, fsopen.CWD, root, .{ .source = .typed, .max_bytes = 0 }),
+        fn init(a: Allocator) !Self {
+            var tmp = std.testing.tmpDir(.{});
+            errdefer tmp.cleanup();
+            const root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+            try tmp.dir.createDirPath(std.testing.io, ".qpk-history");
+            return .{
+                .tmp = tmp,
+                .root = root,
+                .root_dir = try fsopen.openDir(a, fsopen.CWD, root, .{ .source = .typed, .max_bytes = 0 }),
+            };
+        }
+
+        fn deinit(self: *Self) void {
+            self.root_dir.close();
+            self.tmp.cleanup();
+        }
+
+        fn verify(_: Allocator, _: std.Io, _: []const u8, _: []const u8) !void {}
+        fn verifyFails(_: Allocator, _: std.Io, _: []const u8, _: []const u8) !void {
+            return error.HashMismatch;
+        }
+
+        fn config(self: *const Self) JournalConfig {
+            return .{
+                .anchor_fd = self.root_dir.fd,
+                .anchor_path = self.root,
+                .history_rel = ".qpk-history",
+                .live_rel = ".quickpack",
+                .marker_name = ".marker",
+                .verify_fn = verify,
+            };
+        }
+
+        fn write(self: *Self, a: Allocator, dir: []const u8, name: []const u8) !void {
+            const io = std.testing.io;
+            try self.tmp.dir.createDirPath(io, dir);
+            try self.tmp.dir.writeFile(io, .{ .sub_path = try std.fmt.allocPrint(a, "{s}/{s}", .{ dir, name }), .data = "keep" });
+        }
+
+        fn has(self: *const Self, a: Allocator, path: []const u8) !bool {
+            return (try fsopen.statAnyOptional(a, self.root_dir.fd, path, .{ .source = .project, .max_bytes = 0 })) != null;
+        }
+
+        fn stage(self: *Self, a: Allocator) ![:0]u8 {
+            const dir = try temporary(a, try std.fmt.allocPrint(a, "{s}/.qpk-history", .{self.root}));
+            try self.write(a, dir[self.root.len + 1 ..], ".marker");
+            return dir;
+        }
+
+        fn publish(self: *Self, a: Allocator, hooks: PublishHooks) !Generation.PublishResult {
+            var gen = try Generation.openWrite(a, std.testing.io, self.config());
+            defer gen.deinit();
+            return gen.publishWithHooks(try self.stage(a), .{ .replace = .{ .bytes = "keep" } }, hooks);
+        }
+
+        fn abort() anyerror!void {
+            return error.Crash;
+        }
+    };
+
+    // A swap and clean refuse a folder that holds what only a qpk home has.
+    {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        for ([_][]const u8{ "store", "global", "approvals" }) |name| {
+            var project = try HomeGuardProject.init(a);
+            defer project.deinit();
+            const dir = try std.fmt.allocPrint(a, ".quickpack/{s}", .{name});
+            const file = try std.fmt.allocPrint(a, "{s}/token", .{dir});
+            try project.write(a, dir, "token");
+
+            const swap = try project.publish(a, .{});
+            try std.testing.expectEqual(@as(?anyerror, error.QpkHomeInProject), swap.err);
+            try std.testing.expectEqual(Generation.Outcome.not_started, swap.outcome);
+            try std.testing.expect(try project.has(a, file));
+
+            try std.testing.expectError(error.QpkHomeInProject, Generation.clearProject(a, std.testing.io, project.config()));
+            try std.testing.expect(try project.has(a, file));
+        }
+    }
+
+    // A home that appears while the store is swapped comes back.
+    {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const Late = struct {
+            fn makeHome(old: []const u8, _: []const u8) anyerror!void {
+                test_post_exchange_hook = null;
+                var buf: [512]u8 = undefined;
+                try std.Io.Dir.cwd().createDirPath(std.testing.io, try std.fmt.bufPrint(&buf, "{s}/store", .{old}));
+            }
         };
-    }
-
-    fn deinit(self: *HomeGuardProject) void {
-        self.root_dir.close();
-        self.tmp.cleanup();
-    }
-
-    fn verify(_: Allocator, _: std.Io, _: []const u8, _: []const u8) !void {}
-    fn verifyFails(_: Allocator, _: std.Io, _: []const u8, _: []const u8) !void {
-        return error.HashMismatch;
-    }
-
-    fn config(self: *const HomeGuardProject) JournalConfig {
-        return .{
-            .anchor_fd = self.root_dir.fd,
-            .anchor_path = self.root,
-            .history_rel = ".qpk-history",
-            .live_rel = ".quickpack",
-            .marker_name = ".marker",
-            .verify_fn = verify,
-        };
-    }
-
-    fn write(self: *HomeGuardProject, a: Allocator, dir: []const u8, name: []const u8) !void {
-        const io = std.testing.io;
-        try self.tmp.dir.createDirPath(io, dir);
-        try self.tmp.dir.writeFile(io, .{ .sub_path = try std.fmt.allocPrint(a, "{s}/{s}", .{ dir, name }), .data = "keep" });
-    }
-
-    fn has(self: *const HomeGuardProject, a: Allocator, path: []const u8) !bool {
-        return (try fsopen.statAnyOptional(a, self.root_dir.fd, path, .{ .source = .project, .max_bytes = 0 })) != null;
-    }
-
-    fn stage(self: *HomeGuardProject, a: Allocator) ![:0]u8 {
-        const dir = try temporary(a, try std.fmt.allocPrint(a, "{s}/.qpk-history", .{self.root}));
-        try self.write(a, dir[self.root.len + 1 ..], ".marker");
-        return dir;
-    }
-
-    fn publish(self: *HomeGuardProject, a: Allocator, hooks: PublishHooks) !Generation.PublishResult {
-        var gen = try Generation.openWrite(a, std.testing.io, self.config());
-        defer gen.deinit();
-        return gen.publishWithHooks(try self.stage(a), .{ .replace = .{ .bytes = "keep" } }, hooks);
-    }
-
-    fn abort() anyerror!void {
-        return error.Crash;
-    }
-};
-
-test "#2036: a swap and clean refuse a folder that holds what only a qpk home has" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    for ([_][]const u8{ "store", "global", "approvals" }) |name| {
         var project = try HomeGuardProject.init(a);
         defer project.deinit();
-        const dir = try std.fmt.allocPrint(a, ".quickpack/{s}", .{name});
-        const file = try std.fmt.allocPrint(a, "{s}/token", .{dir});
-        try project.write(a, dir, "token");
+        try project.write(a, ".quickpack", "old");
 
+        test_post_exchange_hook = Late.makeHome;
+        defer test_post_exchange_hook = null;
         const swap = try project.publish(a, .{});
         try std.testing.expectEqual(@as(?anyerror, error.QpkHomeInProject), swap.err);
         try std.testing.expectEqual(Generation.Outcome.not_started, swap.outcome);
-        try std.testing.expect(try project.has(a, file));
-
-        try std.testing.expectError(error.QpkHomeInProject, Generation.clearProject(a, std.testing.io, project.config()));
-        try std.testing.expect(try project.has(a, file));
+        try std.testing.expect(try project.has(a, ".quickpack/store"));
+        try std.testing.expect(try project.has(a, ".quickpack/old"));
+        try std.testing.expect(!try project.has(a, ".qpk-history/pending"));
     }
-}
 
-test "#2036: a home that appears while the store is swapped comes back" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    const Late = struct {
-        fn makeHome(old: []const u8, _: []const u8) anyerror!void {
-            test_post_exchange_hook = null;
-            var buf: [512]u8 = undefined;
-            try std.Io.Dir.cwd().createDirPath(std.testing.io, try std.fmt.bufPrint(&buf, "{s}/store", .{old}));
+    // Crash recovery does not put a home into the history.
+    {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var project = try HomeGuardProject.init(a);
+        defer project.deinit();
+        try project.write(a, ".quickpack", "old");
+        const crashed = try project.publish(a, .{ .on_crash_exchanged = HomeGuardProject.abort });
+        try std.testing.expectEqual(Generation.Outcome.recovery_required, crashed.outcome);
+
+        try project.write(a, ".quickpack/approvals", "token");
+        var cfg = project.config();
+        cfg.verify_fn = HomeGuardProject.verifyFails;
+        try std.testing.expectError(error.QpkHomeInProject, Generation.recover(a, std.testing.io, cfg));
+        try std.testing.expect(try project.has(a, ".quickpack/approvals/token"));
+    }
+
+    // Clean puts a home back that appeared after the first look, and never over a new folder.
+    {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var project = try HomeGuardProject.init(a);
+        defer project.deinit();
+        var history = try fsopen.openDir(a, project.root_dir.fd, ".qpk-history", .{ .source = .project, .max_bytes = 0 });
+        defer history.close();
+
+        // `trashSlot` alone has no first look.
+        try project.write(a, ".quickpack/global", "token");
+        try std.testing.expectError(error.QpkHomeInProject, trashSlot(a, project.root_dir.fd, ".quickpack", history.fd, .store));
+        try std.testing.expect(try project.has(a, ".quickpack/global/token"));
+
+        // The old name is taken again before the folder can go back.
+        const trashed = try moveToTrash(a, project.root_dir.fd, ".quickpack", history.fd);
+        try project.write(a, ".quickpack", "new");
+        try std.testing.expectError(error.QpkHomeInProject, putBackIfHome(a, project.root_dir.fd, ".quickpack", history.fd, trashed));
+        try std.testing.expect(try project.has(a, ".quickpack/new"));
+        _ = try sweepTrash(a, history.fd);
+        var kept: usize = 0;
+        var it = try fsopen.iterate(a, history.fd);
+        defer it.deinit();
+        while (try it.next()) |ent| {
+            if (!std.mem.startsWith(u8, ent.name, "kept-")) continue;
+            try std.testing.expect(try project.has(a, try std.fmt.allocPrint(a, ".qpk-history/{s}/global/token", .{ent.name})));
+            kept += 1;
         }
-    };
-    var project = try HomeGuardProject.init(a);
-    defer project.deinit();
-    try project.write(a, ".quickpack", "old");
+        try std.testing.expectEqual(@as(usize, 1), kept);
 
-    test_post_exchange_hook = Late.makeHome;
-    defer test_post_exchange_hook = null;
-    const swap = try project.publish(a, .{});
-    try std.testing.expectEqual(@as(?anyerror, error.QpkHomeInProject), swap.err);
-    try std.testing.expectEqual(Generation.Outcome.not_started, swap.outcome);
-    try std.testing.expect(try project.has(a, ".quickpack/store"));
-    try std.testing.expect(try project.has(a, ".quickpack/old"));
-    try std.testing.expect(!try project.has(a, ".qpk-history/pending"));
-}
+        // A history slot holds a folder `store` and may go.
+        try project.write(a, "slot/store", ".qpk-lock");
+        try trashSlot(a, project.root_dir.fd, "slot", history.fd, .slot);
+        try std.testing.expect(!try project.has(a, "slot"));
+    }
 
-test "#2036: crash recovery does not put a home into the history" {
+    // The home of this command, still empty: known by the folder itself, also from below.
+    const qsgate = @import("qsgate");
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var project = try HomeGuardProject.init(a);
     defer project.deinit();
-    try project.write(a, ".quickpack", "old");
-    const crashed = try project.publish(a, .{ .on_crash_exchanged = HomeGuardProject.abort });
-    try std.testing.expectEqual(Generation.Outcome.recovery_required, crashed.outcome);
-
-    try project.write(a, ".quickpack/approvals", "token");
-    var cfg = project.config();
-    cfg.verify_fn = HomeGuardProject.verifyFails;
-    try std.testing.expectError(error.QpkHomeInProject, Generation.recover(a, std.testing.io, cfg));
-    try std.testing.expect(try project.has(a, ".quickpack/approvals/token"));
+    try project.write(a, ".quickpack/libs", "file");
+    const cwd = (try fsopen.canonicalPathBestEffort(a, ".")).?;
+    for ([_][]const u8{ "", "/libs", "/not/made/yet" }) |below| {
+        var cfg = project.config();
+        cfg.home_env.quickpack_home = try std.fmt.allocPrint(a, "{s}/{s}/.quickpack{s}", .{ cwd, project.root, below });
+        try std.testing.expectError(error.QpkHomeInProject, refuseHomeFolder(a, cfg, ".quickpack"));
+    }
+    const runs = try qsgate.run(struct {
+        fn body(gate: Allocator, p: *HomeGuardProject) !void {
+            var scratch = std.heap.ArenaAllocator.init(gate);
+            defer scratch.deinit();
+            const s = scratch.allocator();
+            try refuseHomeFolder(s, p.config(), ".quickpack");
+            try refuseHomeContents(s, p.root_dir.fd, ".quickpack", ".quickpack");
+            try putBackIfHome(s, p.root_dir.fd, "unused", p.root_dir.fd, ".quickpack");
+        }
+    }.body, .{&project});
+    try std.testing.expect(runs >= 2);
 }
 
 test "error-path: checkSymlinkSlot, trashSlot, sweepTrash, Generation.clearProject" {
