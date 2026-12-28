@@ -641,7 +641,7 @@ test "a git fetch that gets no data ends, also its helper, after a second try" {
             }
         }
 
-        fn wait(self: *@This(),fd: std.posix.fd_t) bool {
+        fn wait(self: *@This(), fd: std.posix.fd_t) bool {
             while (!self.stop.load(.acquire)) {
                 var pfd = [_]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 }};
                 if ((std.posix.poll(&pfd, 20) catch return false) > 0) return true;
@@ -649,7 +649,7 @@ test "a git fetch that gets no data ends, also its helper, after a second try" {
             return false;
         }
 
-        fn serve(self: *@This())void {
+        fn serve(self: *@This()) void {
             while (self.wait(self.srv.socket.handle)) {
                 var stream = self.srv.accept(self.io) catch return;
                 defer stream.close(self.io);
@@ -725,7 +725,16 @@ test "a git fetch that gets no data ends, also its helper, after a second try" {
     try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, ".git/shallow.lock", .{}));
 }
 
-test "git that still moves has no limit, and the second try can succeed" {
+test "git that still moves has no limit, and git that got no data has a second try" {
+    // The shell text of a stand-in for git, how often it must run, and whether the command must fail.
+    const cases = [_]struct { body: []const u8, runs: usize, stalled: bool = false }{
+        // Progress, and a pack that grows without a word.
+        .{ .body = "for i in 1 2 3 4 5 6 7 8; do printf 'Receiving %s\\r' $i >&2; sleep 0.25; done", .runs = 1 },
+        .{ .body = "for i in 1 2 3 4 5 6 7 8; do echo x >> .git/objects/pack/tmp_pack; sleep 0.25; done", .runs = 1 },
+        .{ .body = "[ $(wc -l < runs) = 2 ] || exec sleep 20", .runs = 2 },
+        // Git that had to be killed can leave a lock file: no second try.
+        .{ .body = "trap '' TERM; for i in $(seq 100); do sleep 0.2; done", .runs = 1, .stalled = true },
+    };
     const alloc = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -742,24 +751,19 @@ test "git that still moves has no limit, and the second try can succeed" {
     defer env_map.deinit(alloc);
     try env_map.put(alloc, "PATH", path);
 
-    const cases = [_]struct { body: []const u8, runs: usize }{
-        // Progress, and a pack that grows without a word.
-        .{ .body = "for i in 1 2 3 4 5 6 7 8; do printf 'Receiving %s\\r' $i >&2; sleep 0.25; done", .runs = 1 },
-        .{ .body = "for i in 1 2 3 4 5 6 7 8; do echo x >> .git/objects/pack/tmp_pack; sleep 0.25; done", .runs = 1 },
-        .{ .body = "[ $(wc -l < runs) = 2 ] || exec sleep 20", .runs = 2 },
-    };
     for (cases) |case| {
         errdefer std.debug.print("case: {s}\n", .{case.body});
         try tmp.dir.writeFile(io, .{ .sub_path = "runs", .data = "" });
         const script = try std.fmt.allocPrint(alloc, "#!/bin/sh\ncd '{s}'\necho \"$*\" >> runs\n{s}\n", .{ root, case.body });
         defer alloc.free(script);
         try writeExecScript(bin, io, "git", script);
-        try tools.runVoid(alloc, io, .git_untrusted_fetch, .{
+        const result = tools.runVoid(alloc, io, .git_untrusted_fetch, .{
             .git_dir = root,
             .git_args = &.{ "--literal-pathspecs", "fetch", "origin" },
             .env_lookup = tools.EnvLookup.fromMap(&env_map),
             .test_stall_ms = 1000,
         });
+        if (case.stalled) try std.testing.expectError(tools.Error.Stalled, result) else try result;
         const runs = try tmp.dir.readFileAlloc(io, "runs", alloc, .limited(4096));
         defer alloc.free(runs);
         try std.testing.expectEqual(case.runs, std.mem.count(u8, runs, " --literal-pathspecs fetch --progress origin\n"));

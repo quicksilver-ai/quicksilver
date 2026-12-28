@@ -4088,12 +4088,12 @@ fn fetchCheckout(
                         if (std.mem.eql(u8, target_ref, "HEAD")) {
                             if (tools.runVoid(allocator, io, .git_untrusted_fetch, .{ .git_dir = stage_dir, .git_args = &.{ "checkout", "--detach" }, .ceiling_dir = stage_ceil, .env_lookup = tool_env })) {
                                 sparse_ok = true;
-                            } else |_| {}
+                            } else |err| if (err == error.Stalled) return err;
                         } else {
                             if (tools.runVoid(allocator, io, .git_untrusted_fetch, .{ .git_dir = stage_dir, .git_args = &.{ "fetch", "--depth", "1", "--filter=blob:none", "origin", "--", target_ref }, .ceiling_dir = stage_ceil, .env_lookup = tool_env })) {
                                 if (tools.runVoid(allocator, io, .git_untrusted_fetch, .{ .git_dir = stage_dir, .git_args = &.{ "checkout", "--detach", "FETCH_HEAD" }, .ceiling_dir = stage_ceil, .env_lookup = tool_env })) {
                                     sparse_ok = true;
-                                } else |_| {}
+                                } else |err| if (err == error.Stalled) return err;
                             } else |err| {
                                 if (err == error.Stalled) return err;
                                 if (unshallowAndCheckout(allocator, io, stage_dir, stage_ceil, target_ref, tool_env)) {
@@ -4996,7 +4996,7 @@ pub fn installDepWithOptions(
                     options.tool_env,
                 ) catch |err| {
                     if (err == error.Stalled) std.debug.print(
-                        "qpk: cannot fetch '{s}': the connection to {s} stopped, git got no data for {d} seconds, two times. Check the network and run the command again.\n",
+                        "qpk: cannot fetch '{s}': the connection to {s} stopped: git got no data for {d} seconds. Check the network and run the command again.\n",
                         .{ dep.name, urlWithoutUser(git_url), tools.GIT_STALL_MS / 1000 },
                     );
                     return err;
