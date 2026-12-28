@@ -13,6 +13,8 @@
 //!    asset and compare every SHA-256 byte-for-byte, and only then flip the draft public.
 
 const std = @import("std");
+const builtin = @import("builtin");
+const backend_catalog = @import("backend_catalog");
 const qsyaml = @import("qsyaml");
 const fsopen = @import("fsopen");
 const qsgate = @import("qsgate");
@@ -22,10 +24,12 @@ const binary_inspect = @import("binary_inspect.zig");
 const dep_manifest = @import("dep_manifest.zig");
 const fetcher = @import("fetcher.zig");
 const manifest = @import("manifest.zig");
+const manifest_schema = @import("manifest_schema.zig");
 const publish_gate = @import("publish_gate.zig");
 const publish_odb = @import("publish_odb.zig");
 const release_fetch = @import("release_fetch.zig");
 const semver = @import("semver.zig");
+const store = @import("store.zig");
 const tools = @import("tools.zig");
 const trust = @import("trust.zig");
 
@@ -1750,9 +1754,12 @@ fn verifySuppliedSourceArchiveWithLimits(
     defer required.deinit(a);
     const clean_rel = cleanOdbRel(pkg_rel);
     const own_list: ?[][]u8 = if (closure_section) |section|
-        fetcher.commitFileListAlloc(a, odb_tree_root, section, clean_rel) catch |err| switch (err) {
+        (fetcher.commitFileListAlloc(a, odb_tree_root, section, clean_rel) catch |err| switch (err) {
             fetcher.FetchError.OutOfMemory => return error.OutOfMemory,
             else => return error.InvalidAsset,
+        }) orelse {
+            std.debug.print("qpk publish: {s} at the tagged commit has no section {s}\n", .{ manifest.QPK_PATHS_FILE, section });
+            return error.InvalidAsset;
         }
     else
         null;
@@ -1826,16 +1833,133 @@ fn verifySuppliedSourceArchiveWithLimits(
         for (ref_paths.items) |rp| a.free(rp);
         ref_paths.deinit(a);
     }
-    publish_gate.validateStandaloneArchiveCollectRefs(a, unpack_dir.fd, pkg_name, &ref_paths) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.NotStandalone => return error.NotStandalone,
-        else => return error.IoFailed,
-    };
-    // A package with its own list is complete by that list, which may name single files of a neighbour.
-    if (own_list == null) for (ref_paths.items) |rp| {
+    // A package with its own list is complete by that list. Its paths are checked in `completeInstallLayout`,
+    // because its build files may name packages that an install puts beside it.
+    const paths_ok = if (own_list == null)
+        publish_gate.validateStandaloneArchiveCollectRefs(a, unpack_dir.fd, pkg_name, &ref_paths)
+    else
+        publish_gate.requireRootLicense(a, unpack_dir.fd, pkg_name);
+    paths_ok catch |err| return mapGateErr(err);
+    for (ref_paths.items) |rp| {
         try verifyOdbPathPresentInArchive(a, odb_root.fd, unpack_dir.fd, rp, gitlinks, "--source-archive");
-    };
+    }
     try verifyQpkPathsClosurePresentInArchive(a, odb_root.fd, unpack_dir.fd, pkg_rel, gitlinks);
+}
+
+fn mapGateErr(err: anyerror) Error {
+    return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.NotStandalone => error.NotStandalone,
+        else => error.IoFailed,
+    };
+}
+
+/// Makes the project `project_root` what an install of the first-party closure at `tree_rel` leaves
+/// behind: writes the generated root manifest and fetches the packages that the closure needs from
+/// elsewhere, from their pins and without a build. Then checks every path in the build files there.
+/// The build files find those packages only in this layout.
+pub fn completeInstallLayout(
+    a: Allocator,
+    io: std.Io,
+    project_root: []const u8,
+    tree_rel: []const u8,
+    pkg_rel: []const u8,
+    pkg_name: []const u8,
+    tool_env: tools.EnvLookup,
+) Error!void {
+    const tree = try std.fmt.allocPrint(a, "{s}/{s}", .{ project_root, tree_rel });
+    defer a.free(tree);
+    const origin: manifest.DepSpec = .{
+        .name = @constCast(pkg_name),
+        .kind = .lib,
+        .repo = @constCast(manifest_schema.QUICKSILVER_GITHUB_SLUG),
+        .subdir = @constCast(pkg_rel),
+    };
+    var adapted = fetcher.writeClosureManifest(a, io, tree, pkg_rel, pkg_name, &origin) catch |err| switch (err) {
+        fetcher.FetchError.OutOfMemory => return error.OutOfMemory,
+        else => return error.InvalidAsset,
+    };
+    defer adapted.deinit(a);
+
+    const store_root = try store.storeRootPath(a, project_root);
+    defer a.free(store_root);
+    const needs = if (adapted.manifest) |*m| m.deps.items else return error.InvalidAsset;
+    for (needs) |*dep| {
+        if (fetcher.releaseInputError(a, dep)) |why| {
+            std.debug.print("qpk publish: {s}: its source needs '{s}', which is refused: {s}\n", .{ pkg_name, dep.name, why });
+            return error.InvalidAsset;
+        }
+        var entry = fetcher.installDepWithOptions(a, io, dep, "cpu", .{
+            .target_triple = .{
+                .backend = "cpu",
+                .os = backend_catalog.osNameFromTag(builtin.os.tag),
+                .arch = if (builtin.cpu.arch == .aarch64) "arm64" else @tagName(builtin.cpu.arch),
+            },
+            .store_root = store_root,
+            .allow_resolution = true,
+            .tool_env = tool_env,
+        }) catch |err| switch (err) {
+            fetcher.FetchError.OutOfMemory => return error.OutOfMemory,
+            else => {
+                std.debug.print("qpk publish: {s}: cannot fetch '{s}', which its source needs ({s}); nothing was built\n", .{ pkg_name, dep.name, @errorName(err) });
+                return error.CommandFailed;
+            },
+        };
+        defer entry.deinit(a);
+        const dep_path = try store.packagePath(a, store_root, dep.kind, dep.name);
+        defer a.free(dep_path);
+        var dep_manifest_opt = dep_manifest.effectiveManifestAt(a, io, dep_path, entry.adapter) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.InvalidAsset,
+        };
+        defer if (dep_manifest_opt) |*dm| dm.deinit();
+        if (dep_manifest_opt) |*dm| if (dm.deps.items.len > 0) {
+            std.debug.print("qpk publish: {s}: its source needs '{s}', which has dependencies of its own; publish cannot check that\n", .{ pkg_name, dep.name });
+            return error.InvalidAsset;
+        };
+    }
+
+    var project = try openTypedDir(a, project_root, false);
+    defer project.close();
+    publish_gate.validateInstalledTree(a, project.fd, tree_rel, pkg_name) catch |err| return mapGateErr(err);
+}
+
+test "error-path: completeInstallLayout" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tree_rel = ".quickpack/libs/demo";
+    const pkg_dir = tree_rel ++ "/packages/demo";
+    try tmp.dir.createDirPath(io, pkg_dir);
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+    const yaml = "package:\n  name: demo\n  version: 0.1.0\n  license: Apache-2.0\n";
+    const outside = yaml ++ "libs:\n  outside:\n    source: github\n    repo: someone/outside\n    rev: ";
+    const no_tools: tools.EnvLookup = .{ .path_override = "/nonexistent" };
+
+    for ([_]struct { yaml: []const u8, build: []const u8, want: ?Error }{
+        .{ .yaml = yaml, .build = "const p = \"../demo\";\n", .want = null },
+        .{ .yaml = yaml, .build = "const p = \"../../../outside\";\n", .want = error.NotStandalone },
+        .{ .yaml = yaml, .build = "const p = \"../../../../../../elsewhere\";\n", .want = error.NotStandalone },
+        // A package that cannot be fetched stops the check before any build.
+        .{ .yaml = outside ++ "0123456789abcdef0123456789abcdef01234567\n", .build = "", .want = error.CommandFailed },
+        .{ .yaml = outside ++ "main\n", .build = "", .want = error.InvalidAsset },
+    }, 0..) |case, i| {
+        errdefer std.debug.print("case {d}\n", .{i});
+        try tmp.dir.writeFile(io, .{ .sub_path = pkg_dir ++ "/quickpack.yaml", .data = case.yaml });
+        try tmp.dir.writeFile(io, .{ .sub_path = pkg_dir ++ "/build.zig", .data = case.build });
+        const got = completeInstallLayout(a, io, root, tree_rel, "packages/demo", "demo", no_tools);
+        if (case.want) |want| try std.testing.expectError(want, got) else try got;
+    }
+
+    try tmp.dir.writeFile(io, .{ .sub_path = pkg_dir ++ "/quickpack.yaml", .data = yaml });
+    const runs = try qsgate.run(struct {
+        fn body(alloc: Allocator, io_h: std.Io, dir: []const u8, env: tools.EnvLookup) !void {
+            try completeInstallLayout(alloc, io_h, dir, tree_rel, "packages/demo", "demo", env);
+        }
+    }.body, .{ io, root, no_tools });
+    try std.testing.expect(runs >= 2);
 }
 
 const PrebuiltMeta = struct {
@@ -3455,8 +3579,8 @@ test "verifySuppliedSourceArchive compares a package that has its own list with 
         .{ .files = &.{ "LICENSE", "packages/demo", "packages/near" }, .section = null, .ok = true },
         .{ .files = &.{ "LICENSE", "packages/demo", "packages/near" }, .section = "qsrv_files", .ok = false },
         .{ .files = &.{ "LICENSE", "packages/demo/quickpack.yaml", "packages/near/src/used.zig" }, .section = "qsrv_files", .ok = false },
-        // A commit whose table has no such section keeps the rule of whole neighbours.
-        .{ .files = &.{ "LICENSE", "packages/demo", "packages/near" }, .section = "quickdevice_files", .ok = true },
+        // The commit must have the list.
+        .{ .files = &.{ "LICENSE", "packages/demo", "packages/near" }, .section = "quickdevice_files", .ok = false },
     }, 0..) |case, i| {
         const arc = try std.fmt.allocPrint(a, "{s}/demo-{d}.tar.gz", .{ root, i });
         defer a.free(arc);

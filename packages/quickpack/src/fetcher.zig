@@ -2790,7 +2790,7 @@ fn checkFileList(files: []const []u8) FetchError!void {
 
 /// Writes the generated root manifest of a closure into `tree`. `package_name` is the name that a
 /// release declares; a commit declares none. `origin` is the dependency that `tree` was fetched for.
-fn writeClosureManifest(
+pub fn writeClosureManifest(
     allocator: Allocator,
     io: std.Io,
     tree: []const u8,
