@@ -2819,14 +2819,23 @@ pub fn deleteTreeBestEffortAt(allocator: Allocator, parent_fd: Fd, name: []const
     _ = removeTreeAt(allocator, parent_fd, name) catch {};
 }
 
-/// Best-effort cleanup wrapper removing a project-relative directory tree via `removeTreeAt`.
-pub fn deleteRelTreeBestEffort(allocator: Allocator, rel_path: []const u8) void {
-    const trimmed = std.mem.trimEnd(u8, rel_path, "/");
-    if (trimmed.len == 0) return;
+/// Removes the tree at `path` via `removeTreeAt`, read-only folders included. Nothing at `path`, or
+/// no parent folder, is no error.
+pub fn deleteTreePath(allocator: Allocator, path: []const u8) Error!void {
+    const trimmed = std.mem.trimEnd(u8, path, "/");
+    if (trimmed.len == 0) return Error.PathEscape;
     const slash = std.mem.lastIndexOfScalar(u8, trimmed, '/');
     const parent = if (slash) |idx| (if (idx == 0) "/" else trimmed[0..idx]) else ".";
     const leaf = if (slash) |idx| trimmed[idx + 1 ..] else trimmed;
-    var pdir = openDir(allocator, CWD, parent, .{ .source = .typed, .max_bytes = 0 }) catch return;
+    var pdir = openDir(allocator, CWD, parent, .{ .source = .typed, .max_bytes = 0 }) catch |err| switch (err) {
+        Error.NotFound => return,
+        else => return err,
+    };
     defer pdir.close();
-    _ = removeTreeAt(allocator, pdir.fd, leaf) catch {};
+    _ = try removeTreeAt(allocator, pdir.fd, leaf);
+}
+
+/// `deleteTreePath` for cleanup in `defer`, where an error cannot change the result.
+pub fn deleteRelTreeBestEffort(allocator: Allocator, rel_path: []const u8) void {
+    deleteTreePath(allocator, rel_path) catch {};
 }

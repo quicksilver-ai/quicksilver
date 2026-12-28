@@ -797,11 +797,7 @@ fn downloadHfFileResumable(
 }
 
 fn deleteRelTreeFsopen(allocator: Allocator, rel_path: []const u8) FetchError!void {
-    const parent = parentDirOf(rel_path);
-    const leaf = std.fs.path.basename(rel_path);
-    var pdir = store.Dir.openPath(allocator, parent) catch |err| return hashMapErr(err);
-    defer pdir.close();
-    _ = fsopen.removeTreeAt(allocator, pdir.fd, leaf) catch |err| return hashMapFsErr(err);
+    fsopen.deleteTreePath(allocator, rel_path) catch |err| return hashMapFsErr(err);
 }
 
 fn movePartialTreeToInstall(allocator: Allocator, partial_dir_fd: fsopen.Fd, dst_rel: []const u8) FetchError!void {
@@ -2394,9 +2390,9 @@ pub fn makeUniqueStagingDirIn(
     staging_counter += 1;
     const dir = try std.fmt.allocPrint(allocator, "{s}/{s}-{s}-{d}", .{ staging_parent, prefix, dep_name, seq });
     errdefer allocator.free(dir);
-    cwd.deleteTree(io, dir) catch {};
+    try deleteRelTreeFsopen(allocator, dir);
     cwd.createDirPath(io, dir) catch return FetchError.IoFailed;
-    errdefer cwd.deleteTree(io, dir) catch {};
+    errdefer fsopen.deleteRelTreeBestEffort(allocator, dir);
     try restrictStagingMode(allocator, dir);
     return dir;
 }
@@ -2423,8 +2419,8 @@ pub fn extractSubdirClean(
     if (std.mem.lastIndexOfScalar(u8, install_rel, '/')) |slash| {
         cwd.createDirPath(io, install_rel[0..slash]) catch return FetchError.IoFailed;
     }
-    cwd.deleteTree(io, install_rel) catch {};
-    errdefer cwd.deleteTree(io, install_rel) catch {};
+    try deleteRelTreeFsopen(allocator, install_rel);
+    errdefer fsopen.deleteRelTreeBestEffort(allocator, install_rel);
     try tools.runVoid(allocator, io, .copy_fs, .{
         .copy_mode = .recursive_no_deref,
         .copy_src = src_sub,
@@ -2509,15 +2505,13 @@ pub fn extractArchiveSubdirInStagingWithLimits(
     if (!manifest.isSafeSubdir(subdir)) return FetchError.InvalidSubdir;
     const kind = detectArchiveKind(archive_path) orelse return FetchError.UnsupportedArchive;
 
-    const cwd = std.Io.Dir.cwd();
-
     // Validate the entire archive before any staging or extraction. A link in
     // another package may exist, but no member may write through it.
     try validateArchiveWithLimits(allocator, io, archive_path, kind == .zip, limits);
     defer pruneEmptyDir(allocator, staging_parent);
     const stage_dir = try makeUniqueStagingDirIn(allocator, io, staging_parent, "arc", dep_name);
     defer allocator.free(stage_dir);
-    defer cwd.deleteTree(io, stage_dir) catch {};
+    defer fsopen.deleteRelTreeBestEffort(allocator, stage_dir);
 
     switch (kind) {
         .tar_gz => try tools.runVoid(allocator, io, .tar_extract, .{ .archive_path = archive_path, .extract_dir = stage_dir, .tar_extract_kind = .tar_gz }),
@@ -3756,9 +3750,9 @@ pub const VerifiedCheckout = struct {
     own_files: ?[][]u8 = null,
     moved: bool = false,
 
-    pub fn deinit(self: *VerifiedCheckout, allocator: Allocator, io: std.Io) void {
+    pub fn deinit(self: *VerifiedCheckout, allocator: Allocator) void {
         if (!self.moved) {
-            std.Io.Dir.cwd().deleteTree(io, self.dir) catch {};
+            fsopen.deleteRelTreeBestEffort(allocator, self.dir);
         }
         allocator.free(self.dir);
         allocator.free(self.commit);
@@ -3983,7 +3977,6 @@ fn fetchCheckout(
     staging_parent: []const u8,
     tool_env: tools.EnvLookup,
 ) FetchError!VerifiedCheckout {
-    const cwd = std.Io.Dir.cwd();
     const prefix: []const u8 = switch (shape) {
         .files => "selected",
         .subdir, .full => "git",
@@ -3994,7 +3987,7 @@ fn fetchCheckout(
 
     const stage_dir = try makeUniqueStagingDirIn(allocator, io, staging_parent, prefix, dep_name);
     errdefer allocator.free(stage_dir);
-    errdefer cwd.deleteTree(io, stage_dir) catch {};
+    errdefer fsopen.deleteRelTreeBestEffort(allocator, stage_dir);
     const stage_ceil = parentDirOf(stage_dir);
 
     const staged: Staged = switch (shape) {
@@ -4026,7 +4019,7 @@ fn fetchCheckout(
             } else |_| {}
 
             if (!sparse_ok) {
-                cwd.deleteTree(io, stage_dir) catch {};
+                try deleteRelTreeFsopen(allocator, stage_dir);
                 try tools.runVoid(allocator, io, .git_untrusted_fetch, .{ .git_args = &.{ "clone", "--depth", "1", "--", git_url, stage_dir }, .ceiling_dir = stage_ceil, .env_lookup = tool_env });
                 try fetchAndDetachRef(allocator, io, stage_dir, stage_ceil, target_ref, tool_env);
             }
@@ -4076,7 +4069,7 @@ fn moveCheckoutInto(
     if (std.mem.lastIndexOfScalar(u8, install_rel, '/')) |slash| {
         cwd.createDirPath(io, install_rel[0..slash]) catch return FetchError.IoFailed;
     }
-    cwd.deleteTree(io, install_rel) catch {};
+    try deleteRelTreeFsopen(allocator, install_rel);
     const src_z = try allocator.dupeSentinel(u8, verified.dir, 0);
     defer allocator.free(src_z);
     const dst_z = try allocator.dupeSentinel(u8, install_rel, 0);
@@ -4089,7 +4082,7 @@ fn moveCheckoutInto(
 // relative to the root so includes still work. No command from upstream runs.
 pub fn copySelection(a: Allocator, io: std.Io, src: []const u8, dst: []const u8, paths: []const []u8) FetchError!void {
     const cwd = std.Io.Dir.cwd();
-    cwd.deleteTree(io, dst) catch return FetchError.IoFailed;
+    try deleteRelTreeFsopen(a, dst);
     cwd.createDirPath(io, dst) catch return FetchError.IoFailed;
     for (paths) |rel| {
         patcher.validateTargetContained(a, src, rel) catch return FetchError.PathEscape;
@@ -4587,7 +4580,7 @@ pub fn installDepWithOptions(
                 const parent_real = try realpathAlloc(allocator, parent_dir);
                 defer allocator.free(parent_real);
                 if (std.mem.eql(u8, source_real, parent_real) or isStrictlyInside(parent_real, source_real)) return FetchError.PathEscape;
-                cwd.deleteTree(io, install_rel) catch return FetchError.IoFailed;
+                try deleteRelTreeFsopen(allocator, install_rel);
                 if (fkind == .file) {
                     cwd.createDirPath(io, install_rel) catch return FetchError.IoFailed;
                     const dest = try childPath(allocator, install_rel, std.fs.path.basename(src_p));
@@ -4626,14 +4619,14 @@ pub fn installDepWithOptions(
                 if (detectArchiveKind(base_name) == null) return FetchError.UnsupportedArchive;
                 const dl_stage = try makeUniqueStagingDirIn(allocator, io, staging_parent, "url", dep.name);
                 defer allocator.free(dl_stage);
-                defer cwd.deleteTree(io, dl_stage) catch {};
+                defer fsopen.deleteRelTreeBestEffort(allocator, dl_stage);
 
                 const archive_file = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ dl_stage, base_name });
                 defer allocator.free(archive_file);
                 try downloadVerified(allocator, io, url, archive_file, expected, options.tool_env);
                 computed_pre_digest = try extractArchiveSubdirInStagingWithLimits(allocator, io, archive_file, subdir, install_rel, dep.name, staging_parent, archiveLimitsFor(dep));
             } else {
-                cwd.deleteTree(io, install_rel) catch {};
+                try deleteRelTreeFsopen(allocator, install_rel);
                 cwd.createDirPath(io, install_rel) catch return FetchError.IoFailed;
                 const dest_file = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ install_rel, base_name });
                 url_dest_file = dest_file;
@@ -4915,7 +4908,7 @@ pub fn installDepWithOptions(
                     staging_parent,
                     options.tool_env,
                 );
-                defer verified.deinit(allocator, io);
+                defer verified.deinit(allocator);
 
                 if (!package_only) {
                     if (verified.own_files) |own| noteDroppedFiles(dep, own);
@@ -5618,7 +5611,7 @@ pub fn installDepWithOptions(
 
                 const scratch = try makeUniqueStagingDirIn(allocator, io, staging_parent, "build", dep.name);
                 defer allocator.free(scratch);
-                defer cwd.deleteTree(io, scratch) catch {};
+                defer fsopen.deleteRelTreeBestEffort(allocator, scratch);
                 const home = try realpathAlloc(allocator, scratch);
                 defer allocator.free(home);
                 var extra_env: std.ArrayListUnmanaged(tools.ExtraEnvPair) = .empty;
@@ -6289,7 +6282,7 @@ const GraphResolver = struct {
         }
         if (self.walk_cache_receipt) |*wrec| wrec.deinit();
         if (self.staged_cache_root) |dir| {
-            std.Io.Dir.cwd().deleteTree(self.io, dir) catch {};
+            fsopen.deleteRelTreeBestEffort(a, dir);
             a.free(dir);
         }
     }
@@ -7621,7 +7614,7 @@ const GraphResolver = struct {
             defer a.free(parent_dir);
 
             cwd.createDirPath(self.io, parent_dir) catch return FetchError.IoFailed;
-            cwd.deleteTree(self.io, dst_dir) catch return FetchError.IoFailed;
+            try deleteRelTreeFsopen(a, dst_dir);
             try tools.runVoid(a, self.io, .copy_fs, .{
                 .copy_mode = .recursive_no_deref,
                 .copy_src = src_dir,
@@ -9554,15 +9547,14 @@ pub fn verifyGenerationKinds(
 
 // Compute reachability from project edges, not reference counts. An orphaned
 // cycle can still have positive inbound counts at every node.
-fn pruneStore(a: Allocator, io: std.Io, lf: *manifest.Lockfile, project: []const u8, removed: []const []const u8, stage: []const u8) !usize {
+fn pruneStore(a: Allocator, lf: *manifest.Lockfile, project: []const u8, removed: []const []const u8, stage: []const u8) !usize {
     try detachRoots(a, lf, project, removed);
-    const cwd = std.Io.Dir.cwd();
     for (lf.entries.items) |*e| {
         if (e.edges.items.len == 0) {
             if (!manifest.isSafeName(e.name)) return error.InvalidPath;
             const path = try store.packagePath(a, stage, e.kind, e.name);
             defer a.free(path);
-            try cwd.deleteTree(io, path);
+            try deleteRelTreeFsopen(a, path);
         }
     }
     const before = lf.entries.items.len;
@@ -9977,7 +9969,7 @@ pub fn resolveDeclaredWeightForInstall(
 
 fn resetStageClean(a: Allocator, io: std.Io, stage: [:0]const u8, live_runtime: []const u8) !void {
     const cwd = std.Io.Dir.cwd();
-    cwd.deleteTree(io, stage) catch return error.IoFailed;
+    try deleteRelTreeFsopen(a, stage);
     try cwd.createDirPath(io, stage);
     if (statKindNoFollow(a, live_runtime) == .symlink)
         try tools.runVoid(a, io, .copy_fs, .{
@@ -10028,8 +10020,7 @@ pub fn installTransactional(
     var scratch = std.heap.ArenaAllocator.init(allocator);
     defer scratch.deinit();
     const a = scratch.allocator();
-    const cwd = std.Io.Dir.cwd();
-    var hdir = fsopen.makeDirBeneath(a, fsopen.CWD, history, .{ .source = .project, .max_bytes = 0 }) catch |err| switch (err) {
+    var hdir =fsopen.makeDirBeneath(a, fsopen.CWD, history, .{ .source = .project, .max_bytes = 0 }) catch |err| switch (err) {
         fsopen.Error.IsSymlink, fsopen.Error.PathEscape, fsopen.Error.NotDir => return error.PathEscape,
         else => return err,
     };
@@ -10054,7 +10045,7 @@ pub fn installTransactional(
     const stage = try childPath(a, slot, "store");
     var retain = false;
     defer {
-        if (!retain) cwd.deleteTree(io, slot) catch {};
+        if (!retain) fsopen.deleteRelTreeBestEffort(a, slot);
     }
 
     const triple = options.target_triple;
@@ -10228,7 +10219,7 @@ pub fn installTransactional(
     var did_full_walk = !is_partial;
 
     const count = if (options.remove_root != null and !use_clean_remove)
-        try pruneStore(a, io, &working_lock, m.name, &.{options.remove_root.?}, stage)
+        try pruneStore(a, &working_lock, m.name, &.{options.remove_root.?}, stage)
     else if (is_weight_remove and !use_clean_remove)
         try pruneWeight(a, &working_lock, m.name, options.remove_weight.?, stage)
     else blk_run: {
@@ -10275,7 +10266,7 @@ pub fn installTransactional(
     if (did_full_walk) {
         working_lock.pruneUnvisited();
     } else if (options.remove_root == null and !is_weight_remove) {
-        _ = try pruneStore(a, io, &working_lock, m.name, &.{}, stage);
+        _ = try pruneStore(a, &working_lock, m.name, &.{}, stage);
         // The stage is a copy of the installed store. An entry that has another kind now leaves
         // its old folder there.
         if (prior_sec_opt) |ps| for (ps.entries.items) |*was| {

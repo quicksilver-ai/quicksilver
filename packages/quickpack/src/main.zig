@@ -3217,7 +3217,7 @@ fn cmdPublish(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
 
     const stage_dir = try makeTempPublishDir(allocator, io, env_map);
     defer {
-        std.Io.Dir.cwd().deleteTree(io, stage_dir) catch {};
+        fsopen.deleteRelTreeBestEffort(allocator, stage_dir);
         allocator.free(stage_dir);
     }
 
