@@ -3055,12 +3055,17 @@ fn validatePublishPackage(
                 false,
             )) |sync_res| {
                 if (sync_res.notices_written or sync_res.citations_written) {
+                    const next_step: []const u8 = if (source_archive_path != null)
+                        "commit the updated file(s), rebuild --source-archive, and re-run `qpk publish --apply`"
+                    else
+                        "commit the updated file(s) and re-run `qpk publish --apply`";
                     std.debug.print(
-                        "qpk publish: refreshed{s}{s} in '{s}'; commit the updated file(s) and re-run `qpk publish --apply`\n",
+                        "qpk publish: refreshed{s}{s} in '{s}'; {s}\n",
                         .{
                             if (sync_res.notices_written) " THIRD_PARTY_NOTICES.md" else "",
                             if (sync_res.citations_written) " CITATIONS.md" else "",
                             worktree_pkg_dir,
+                            next_step,
                         },
                     );
                 }

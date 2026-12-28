@@ -733,6 +733,20 @@ expect_blocked "SCOPE-notices-drift-publish" "$notices_dir" "qpk notices --write
 
 # publish --apply refreshes stale working-tree notices and tells the user to commit before tagging.
 expect_blocked "SCOPE-notices-apply-refresh" "$notices_dir" "refreshed THIRD_PARTY_NOTICES.md" "$qpk" publish --apply --tag-only
+if [ -n "$(git_fixture "$notices_dir" tag -l)" ]; then
+    echo "FAIL [SCOPE-notices-apply-refresh-no-tag]: unexpected tag created during refresh" >&2
+    fail_count=$((fail_count + 1))
+else
+    echo "PASS [SCOPE-notices-apply-refresh-no-tag]"
+    pass_count=$((pass_count + 1))
+fi
+if (cd "$notices_dir" && "$qpk" notices) | cmp -s - "$notices_dir/THIRD_PARTY_NOTICES.md"; then
+    echo "PASS [SCOPE-notices-apply-refresh-bytes]"
+    pass_count=$((pass_count + 1))
+else
+    echo "FAIL [SCOPE-notices-apply-refresh-bytes]: refreshed THIRD_PARTY_NOTICES.md differs from qpk notices" >&2
+    fail_count=$((fail_count + 1))
+fi
 git_fixture "$notices_dir" add THIRD_PARTY_NOTICES.md
 git_fixture "$notices_dir" commit -qm "commit refreshed notices"
 expect_pass "SCOPE-notices-after-refresh-publish" "$notices_dir" "$qpk" publish --check
@@ -743,6 +757,20 @@ git_fixture "$notices_dir" add CITATIONS.md
 git_fixture "$notices_dir" commit -qm "drift 1 byte in citations"
 expect_blocked "SCOPE-citations-drift-publish" "$notices_dir" "qpk citations --write" "$qpk" publish --check
 expect_blocked "SCOPE-citations-apply-refresh" "$notices_dir" "refreshed CITATIONS.md" "$qpk" publish --apply --tag-only
+if [ -n "$(git_fixture "$notices_dir" tag -l)" ]; then
+    echo "FAIL [SCOPE-citations-apply-refresh-no-tag]: unexpected tag created during refresh" >&2
+    fail_count=$((fail_count + 1))
+else
+    echo "PASS [SCOPE-citations-apply-refresh-no-tag]"
+    pass_count=$((pass_count + 1))
+fi
+if (cd "$notices_dir" && "$qpk" citations) | cmp -s - "$notices_dir/CITATIONS.md"; then
+    echo "PASS [SCOPE-citations-apply-refresh-bytes]"
+    pass_count=$((pass_count + 1))
+else
+    echo "FAIL [SCOPE-citations-apply-refresh-bytes]: refreshed CITATIONS.md differs from qpk citations" >&2
+    fail_count=$((fail_count + 1))
+fi
 git_fixture "$notices_dir" add CITATIONS.md
 git_fixture "$notices_dir" commit -qm "commit refreshed citations"
 expect_pass "SCOPE-citations-after-refresh-publish" "$notices_dir" "$qpk" publish --check

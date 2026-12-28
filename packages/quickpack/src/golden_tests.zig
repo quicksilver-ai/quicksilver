@@ -355,6 +355,11 @@ test "golden: CITATIONS.md output is byte-identical" {
         .data = "# Beta\n\n```bibtex\n@article{beta2026,\n  title = {Beta Library},\n  year = {2026}\n}\n```\n",
     });
     try tmp.dir.createDirPath(io, "store/backends/gamma");
+    // A dependency's own generated CITATIONS.md rollup must NEVER be re-ingested as an input.
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "store/backends/gamma/CITATIONS.md",
+        .data = "# Citations\n\nGenerated automatically by `quickpack` (`qpk`) for **gamma@1.2.3**.\n\n## transitive-nested\n",
+    });
     try tmp.dir.createDirPath(io, "store/weights/delta");
     try tmp.dir.writeFile(io, .{
         .sub_path = "store/weights/delta/quickpack.yaml",

@@ -4747,30 +4747,6 @@ pub const LockSection = struct {
         if (self.entries.items.len != 0) return error.NotInstalled;
         return license.generateNoticesEmpty(allocator, project_name, project_version);
     }
-
-    pub fn generateCitations(
-        self: *const LockSection,
-        allocator: Allocator,
-        io: std.Io,
-        st: *const store.Store,
-        project_name: []const u8,
-        project_version: ?[]const u8,
-        manifest_opt: ?*const Manifest,
-    ) ![]u8 {
-        return generateCitationsForEntries(allocator, io, st, project_name, project_version, manifest_opt, self.entries.items);
-    }
-
-    pub fn generateCitationsEmpty(
-        self: *const LockSection,
-        allocator: Allocator,
-        io: std.Io,
-        project_name: []const u8,
-        project_version: ?[]const u8,
-    ) ![]u8 {
-        _ = io;
-        if (self.entries.items.len != 0) return error.NotInstalled;
-        return license.generateCitationsEmpty(allocator, project_name, project_version);
-    }
 };
 
 pub const Lockfile = struct {
@@ -5158,27 +5134,6 @@ pub const Lockfile = struct {
         manifest_opt: ?*const Manifest,
     ) ![]u8 {
         return generateCitationsForEntries(allocator, io, st, project_name, project_version, manifest_opt, self.defaultEntries());
-    }
-
-    pub fn generateCitationsEmpty(
-        self: *const Lockfile,
-        allocator: Allocator,
-        io: std.Io,
-        project_name: []const u8,
-        project_version: ?[]const u8,
-    ) ![]u8 {
-        _ = io;
-        var has_entries = self.entries.items.len != 0;
-        if (!has_entries) {
-            for (self.sections.items) |*sec| {
-                if (sec.entries.items.len != 0) {
-                    has_entries = true;
-                    break;
-                }
-            }
-        }
-        if (has_entries) return error.NotInstalled;
-        return license.generateCitationsEmpty(allocator, project_name, project_version);
     }
 };
 
@@ -5689,6 +5644,8 @@ test "error-path: Manifest.serialize, Manifest.serializeForFingerprint, Manifest
         \\  dep:
         \\    source: path
         \\    path: ../dep
+        \\    citation: "Dep Authors (2026). Dep Lib."
+        \\    bibtex: "@misc{dep2026, title={Dep Lib}}"
         \\
     );
     defer m.deinit();
@@ -5708,6 +5665,8 @@ test "error-path: Manifest.serialize, Manifest.serializeForFingerprint, Manifest
     defer back.deinit();
     try std.testing.expect(!back.publishable and !back.standalone and back.package_kind.? == .lib);
     try std.testing.expectEqual(@as(usize, 2), back.endpoints.items.len);
+    try std.testing.expectEqualStrings("Dep Authors (2026). Dep Lib.", back.deps.items[0].citation.?);
+    try std.testing.expectEqualStrings("@misc{dep2026, title={Dep Lib}}", back.deps.items[0].bibtex.?);
     const again = try back.serialize(gpa);
     defer gpa.free(again);
     try std.testing.expectEqualStrings(file, again);
@@ -6015,7 +5974,7 @@ test "error-path: validatePublishReleaseNames" {
     try std.testing.expect(runs >= 2);
 }
 
-test "error-path: generateCitationsForEntries, LockSection.generateCitations, LockSection.generateCitationsEmpty, Lockfile.generateCitations, Lockfile.generateCitationsEmpty" {
+test "error-path: generateCitationsForEntries, Lockfile.generateCitations" {
     const qsgate = @import("qsgate");
     const gpa = std.testing.allocator;
     const io = std.testing.io;
@@ -6042,24 +6001,12 @@ test "error-path: generateCitationsForEntries, LockSection.generateCitations, Lo
         .sha256 = try gpa.dupe(u8, d0),
     });
 
-    var sec = try LockSection.initCopy(gpa, "cpu/macos/arm64", "cpu", "macos", "arm64");
-    defer sec.deinit(gpa);
-    try sec.entries.append(gpa, try lf.entries.items[0].clone(gpa));
-
-    var empty_lf = Lockfile.init(gpa);
-    defer empty_lf.deinit();
-    var empty_sec = try LockSection.initCopy(gpa, "cpu/macos/arm64", "cpu", "macos", "arm64");
-    defer empty_sec.deinit(gpa);
-
     const runs = try qsgate.run(struct {
         fn body(
             a: Allocator,
             io_h: std.Io,
             sp: []const u8,
             full_lf: *const Lockfile,
-            full_sec: *const LockSection,
-            emp_lf: *const Lockfile,
-            emp_sec: *const LockSection,
         ) !void {
             var ost = try store.Store.openRoot(a, sp);
             defer ost.deinit(a);
@@ -6067,17 +6014,11 @@ test "error-path: generateCitationsForEntries, LockSection.generateCitations, Lo
                 .ok => |*s| s,
                 else => return error.IoFailed,
             };
-            const c1 = try generateCitationsForEntries(a, io_h, st, "app", "0.1.0", null, full_sec.entries.items);
+            const c1 = try generateCitationsForEntries(a, io_h, st, "app", "0.1.0", null, full_lf.entries.items);
             a.free(c1);
-            const c2 = try LockSection.generateCitations(full_sec, a, io_h, st, "app", "0.1.0", null);
+            const c2 = try Lockfile.generateCitations(full_lf, a, io_h, st, "app", "0.1.0", null);
             a.free(c2);
-            const c3 = try Lockfile.generateCitations(full_lf, a, io_h, st, "app", "0.1.0", null);
-            a.free(c3);
-            const e1 = try LockSection.generateCitationsEmpty(emp_sec, a, io_h, "app", "0.1.0");
-            a.free(e1);
-            const e2 = try Lockfile.generateCitationsEmpty(emp_lf, a, io_h, "app", "0.1.0");
-            a.free(e2);
         }
-    }.body, .{ io, store_path, &lf, &sec, &empty_lf, &empty_sec });
+    }.body, .{ io, store_path, &lf });
     try std.testing.expect(runs >= 2);
 }

@@ -326,13 +326,6 @@ pub const rows = [_]Row{
                 .remover = "optional-read follow-up: migrate to fsopen.readOptional",
             },
             .{
-                .site = .{ .path = "packages/quickpack/src/manifest.zig", .decl = "LockSection.generateCitationsEmpty" },
-                .name = "NotInstalled",
-                .count = 1,
-                .reason = "returns error.NotInstalled when non-empty lock section has no installed store",
-                .remover = "none: citations preflight check",
-            },
-            .{
                 .site = .{ .path = "packages/quickpack/src/manifest.zig", .decl = "LockSection.generateNoticesEmpty" },
                 .name = "NotInstalled",
                 .count = 1,
@@ -345,13 +338,6 @@ pub const rows = [_]Row{
                 .count = 2,
                 .reason = "maps patchsrc.Error.NotFound to fsopen.Error.NotFound when preparing lock inputs",
                 .remover = "none: lock input error mapper",
-            },
-            .{
-                .site = .{ .path = "packages/quickpack/src/manifest.zig", .decl = "Lockfile.generateCitationsEmpty" },
-                .name = "NotInstalled",
-                .count = 1,
-                .reason = "returns error.NotInstalled when non-empty lockfile has no installed store",
-                .remover = "none: citations preflight check",
             },
             .{
                 .site = .{ .path = "packages/quickpack/src/manifest.zig", .decl = "Lockfile.generateNoticesEmpty" },

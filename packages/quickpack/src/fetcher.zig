@@ -13220,15 +13220,39 @@ test "error-path: readNoticesFileOptional, writeFileIfChanged, joinProjectRootFi
     defer gpa.free(read_back);
     try std.testing.expectEqualStrings("updated\n", read_back);
 
+    try tmp.dir.createDirPath(io, "store/libs/dep");
+    try tmp.dir.writeFile(io, .{ .sub_path = "store/libs/dep/LICENSE", .data = "MIT License\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "store/libs/dep/CITATION.cff", .data = "cff-version: 1.2.0\ntitle: Dep\n" });
+    const store_abs = try std.fmt.allocPrint(gpa, "{s}/store", .{root_abs});
+    defer gpa.free(store_abs);
+    const d0 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    var lf = manifest.Lockfile.init(gpa);
+    defer lf.deinit();
+    try lf.entries.append(gpa, .{
+        .name = try gpa.dupe(u8, "dep"),
+        .kind = .lib,
+        .source = .path,
+        .resolved = try gpa.dupe(u8, "path:../dep"),
+        .base_identity_sha256 = try gpa.dupe(u8, manifest.BASE_INPUTS_PREFIX ++ d0),
+        .sha256 = try gpa.dupe(u8, d0),
+    });
+
     const runs = try qsgate.run(struct {
-        fn body(a: Allocator, io_h: std.Io, proj_root: []const u8, file_p: []const u8) !void {
+        fn body(a: Allocator, io_h: std.Io, proj_root: []const u8, file_p: []const u8, st_abs: []const u8, ents: []const manifest.LockEntry) !void {
             const joined = try joinProjectRootFileAlloc(a, proj_root, license.CITATIONS_FILE);
             a.free(joined);
             const cur = try readNoticesFileOptional(a, file_p);
             if (cur) |c| a.free(c);
             _ = try writeFileIfChanged(a, file_p, "updated\n");
             _ = try syncProjectAttributionFiles(a, io_h, proj_root, "demo", "0.1.0", null, null, &.{}, true);
+            var ost = try store.Store.openRoot(a, st_abs);
+            defer ost.deinit(a);
+            const st = switch (ost) {
+                .ok => |*s| s,
+                else => return error.IoFailed,
+            };
+            _ = try syncProjectAttributionFiles(a, io_h, proj_root, "demo", "0.1.0", null, st, ents, false);
         }
-    }.body, .{ io, root_abs, out_file });
+    }.body, .{ io, root_abs, out_file, store_abs, lf.entries.items });
     try std.testing.expect(runs >= 2);
 }
