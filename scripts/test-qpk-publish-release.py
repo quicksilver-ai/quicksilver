@@ -26,7 +26,9 @@ import json
 import os
 from pathlib import Path
 import platform
+import pty
 import re
+import select
 import shutil
 import stat
 import struct
@@ -35,6 +37,7 @@ import sys
 import tarfile
 import tempfile
 import threading
+import time
 import urllib.parse
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -2582,11 +2585,84 @@ def main():
             before = t15l_lock_text(project)
             other = os.path.join(work, "t15l-kept-other-new")
             t15l_write(other, "local-new", t15l_edge("pkg-three", 'version: "^0.1.0"'))
-            t15l_run(project, known, "add", "--name", "local-new", other, refused=("signed release of 'pkg-three' holds other files", "`qpk update`"))
-            assert t15l_lock_text(project) == before
+            r = t15l_run(project, known, "add", "--name", "local-new", other, refused=("'pkg-three' in 'local-new' needs the signed release", three_head))
+            assert t15l_lock_text(project) == before and "archive_sha256:" not in before
             t15l_run(project, known, "install", "--frozen")
+            # The printed steps, word for word.
+            steps = [step.split() for step in re.findall(r"`(qpk [^`]+)`", r.stderr)]
+            assert steps == [["qpk", "add", "--no-install"], ["qpk", "lock"], ["qpk", "install"]], r.stderr
+            t15l_run(project, known, *steps[0][1:], "--name", "local-new", other)
+            for step in steps[1:]:
+                t15l_run(project, known, *step[1:])
+            assert "tag: pkg-three-v0.1.0" in t15l_lock_text(project) and "archive_sha256:" in t15l_lock_text(project)
+            t15l_run(project, known, "verify")
 
         t15l_case("kept package, signed release with other files", kept_package_other_files)
+
+        # The same stop in `qpk update <name>`, whose way out is another one.
+        def kept_package_update():
+            project = t15l_project("kept-update", t15l_edge("pkg-three", f"rev: {three_head}"), t15l_edge("pkg-prebuilt", 'version: "^0.1.0"'))
+            t15l_run(project, known, "lock")
+            t15l_run(project, known, "install")
+            t15l_write(os.path.join(work, "t15l-kept-update-1"), "local-1", t15l_edge("pkg-three", 'version: "^0.1.0"'))
+            r = t15l_run(project, known, "update", "local-1", refused=("'pkg-three' in 'local-1' needs the signed release", "`qpk update` without a name"))
+            assert re.findall(r"`(qpk [^`]+)`", r.stderr) == ["qpk update"], r.stderr
+            t15l_run(project, known, "update")
+            assert "tag: pkg-three-v0.1.0" in t15l_lock_text(project)
+            t15l_run(project, known, "install", "--frozen")
+
+        t15l_case("kept package in an update", kept_package_update)
+
+        # A yes at the trust prompt counts for other packages from the next command. The first package has
+        # a lock record, so nothing asks about its publisher before the prompt.
+        def on_terminal(project, env, *args):
+            master, slave = pty.openpty()
+            proc = subprocess.Popen([qpk, *args, "--endpoint", "cpu"], cwd=project, env=env, stdin=slave, stdout=slave, stderr=slave)
+            os.close(slave)
+            said, answered, deadline = b"", False, time.monotonic() + 300
+            while time.monotonic() < deadline:
+                if select.select([master], [], [], 0.2)[0]:
+                    try:
+                        chunk = os.read(master, 4096)
+                    except OSError:
+                        break
+                    if not chunk:
+                        break
+                    said += chunk
+                    if not answered and b"Trust publisher 'demo'" in said and b"[y/N]" in said:
+                        os.write(master, b"y\n")
+                        answered = True
+                elif proc.poll() is not None:
+                    break
+            else:
+                proc.kill()
+            os.close(master)
+            return proc.wait(timeout=60), said.decode("utf-8", "replace"), answered
+
+        def prompt_in_both_orders():
+            results = []
+            for order in ("signed-first", "signed-last"):
+                env = t15k_env(f"prompt-{order}")
+                signed, plain = t15l_edge("pkg-prebuilt", 'version: "^0.1.0"'), ranged
+                project = t15l_project(f"prompt-{order}", signed)
+                t15l_run(project, env, "lock")
+                plain_dir = os.path.join(work, f"t15l-prompt-{order}-plain")
+                t15l_write(plain_dir, "plain", plain)
+                path = os.path.join(project, "quickpack.yaml")
+                with open(path) as f:
+                    head, first = f.read().split("libs:\n")
+                second = f"  plain:\n    source: path\n    path: {plain_dir}\n"
+                with open(path, "w") as f:
+                    f.write(head + "libs:\n" + (second + first if order == "signed-first" else first + second))
+                rc, said, answered = on_terminal(project, env, "lock")
+                assert answered, said
+                assert rc == 0, (order, said)
+                results.append(sorted(re.findall(r"^\s+(?:commit|tag|archive_sha256): .*$", t15l_lock_text(project), re.M)))
+                # The next command knows the publisher.
+                t15l_run(project, env, "update", refused=no_signed)
+            assert results[0] == results[1], results
+
+        t15l_case("a yes at the trust prompt, both orders", prompt_in_both_orders)
 
         # `qpk approve` gives no permit for files that one of the dependencies may not have.
         def approve(order):

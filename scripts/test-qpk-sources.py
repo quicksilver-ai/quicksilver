@@ -479,7 +479,7 @@ class Inputs(unittest.TestCase):
         git = ["git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false"]
         for args in (["init", "-q", "-b", "main"], ["add", "-A", "-f"], ["commit", "-qm", "packages"]):
             subprocess.run([*git, *args], cwd=repo, check=True)
-        commit =subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo, check=True, capture_output=True, text=True).stdout.strip()
+        commit = subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo, check=True, capture_output=True, text=True).stdout.strip()
 
         env = {**os.environ, "QPK_GITHUB_API_URL": "off", "GIT_ALLOW_PROTOCOL": "file", "GIT_CONFIG_COUNT": "1",
                "GIT_CONFIG_KEY_0": f"url.file://{repo}.insteadOf",

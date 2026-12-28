@@ -373,7 +373,11 @@ pub const rows = [_]Row{
         .added_by = "known-publisher-1550",
         .scope = &.{"packages/quickpack/src/"},
         .owners = &.{
+            .{ .path = "packages/quickpack/src/global_store.zig" },
             .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "SlotFacts" },
+            .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "InstallOptions" },
+            .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "ResolvedNode" },
+            .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "CachedSlot" },
             .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "mayServe" },
             .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "installDepWithOptions" },
             .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "GraphResolver" },
@@ -384,8 +388,10 @@ pub const rows = [_]Row{
         .rule = .{
             .names_only_in_owners = .{
                 .names = &.{
+                    .{ .exact = "facts" },
                     .{ .exact = "verified_release" },
                     .{ .exact = "staged_cache" },
+                    .{ .exact = "cloneOrDropDamaged" },
                 },
             },
         },
@@ -492,9 +498,11 @@ test "QPK-REUSE-1: only mayServe compares the origin of reused files" {
     const only = [_]zc.Row{row};
     for ([_][]const u8{
         "fn mayServe(facts: anytype) bool { return facts.verified_release; }\n",
-        "fn other(facts: anytype) bool { return facts.verified_release; }\n",
+        "fn other(x: anytype) bool { return x.verified_release; }\n",
+        "fn other(node: anytype) bool { return node.facts.internal; }\n",
         "fn other(self: anytype) usize { return self.staged_cache.count(); }\n",
-    }, [_]usize{ 0, 1, 1 }) |src, want| {
+        "fn other(gs: anytype) void { gs.cloneOrDropDamaged(.src); }\n",
+    }, [_]usize{ 0, 1, 1, 1, 1 }) |src, want| {
         var st = try zc.rules.RunState.init(a, &only, NO_ALLOW);
         defer st.deinit(a);
         var rep: zc.Report = .{};
