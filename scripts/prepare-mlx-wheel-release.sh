@@ -444,7 +444,7 @@ if [[ "$do_publish" -eq 1 ]]; then
     exit 1
   fi
   view_msg="$(cat "$view_err")"
-  if ! printf '%s' "$view_msg" | grep -qiE 'release not found|HTTP 404'; then
+  if ! grep -qiE 'release not found|HTTP 404' <<<"$view_msg"; then
     echo "prepare-mlx-wheel-release: failed to query existing release state for $tag: $view_msg" >&2
     exit 1
   fi
