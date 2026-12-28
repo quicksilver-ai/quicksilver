@@ -276,7 +276,7 @@ fn emptyStore(a: Allocator, parent_fd: fsopen.Fd, name: []const u8) !void {
     var dir = try fsopen.openDirModeTolerantAt(a, parent_fd, name, true);
     defer dir.close();
     try fsopen.chmodFd(dir.fd, 0o700);
-    _ = try fsopen.unlinkOptionalAtZ(dir.fd, ".qpk-lock", false);
+    _ = try fsopen.unlinkOptionalAtZ(dir.fd, store.LOCK_NAME, false);
     _ = try fsopen.syncFd(dir.fd);
     try checkpoint("crash:delete-lock");
     try fsopen.removeTreeContentsAt(a, dir.fd);

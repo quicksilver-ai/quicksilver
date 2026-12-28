@@ -206,7 +206,7 @@ pub fn drop(gpa: Allocator, io: std.Io, name: []const u8) !usize {
         }
         const path = try child(a, live, pointer_name);
         if (stays) |id| {
-            if (!std.mem.eql(u8, id, first.?)) activation.writeFileDurable(a, io, path, id) catch |err| switch (err) {
+            if (!std.mem.eql(u8, id, first.?)) movePointerFirst(a, io, path, id) catch |err| switch (err) {
                 error.NoSpace => late_pointer = id,
                 else => return err,
             };
@@ -217,8 +217,16 @@ pub fn drop(gpa: Allocator, io: std.Io, name: []const u8) !usize {
 
     for (gone.keys()) |id| try activation.trashSlot(a, dir.fd, id, dir.fd, .slot);
     _ = try activation.sweepTrash(a, dir.fd);
-    if (late_pointer) |id| try activation.writeFileDurable(a, io, try child(a, live, pointer_name), id);
+    if (late_pointer) |id| {
+        try activation.checkpoint("crash:pointer-late");
+        try activation.writeFileDurable(a, io, try child(a, live, pointer_name), id);
+    }
     return gone.count();
+}
+
+fn movePointerFirst(a: Allocator, io: std.Io, path: [:0]const u8, id: []const u8) !void {
+    activation.checkpoint("enospc:pointer-first") catch return error.NoSpace;
+    try activation.writeFileDurable(a, io, path, id);
 }
 
 /// Marks a chain. It ends at a slot without a pointer, or at a slot that is gone.
@@ -295,8 +303,7 @@ pub fn collect(
         defer gen.deinit();
         return collectLocked(allocator, true);
     }
-    try home_env_mod.refuseQpkHomeAsProject(allocator, home_env);
-    var gen = try activation.Generation.openWrite(allocator, io, fetcher.pkg_journal_cfg);
+    var gen = try fetcher.openGenerationWriteLinksLater(allocator, io, home_env);
     defer gen.deinit();
     if (!gen.holdsWriteLock()) return error.LockRequired;
     const report = try collectLocked(allocator, false);
@@ -414,7 +421,7 @@ fn collectLocked(allocator: Allocator, dry_run: bool) !Report {
     return report;
 }
 
-test "error-path: isPublished, head, isInstalled, displaced, discardIfEmpty, next, drop, collectLocked" {
+test "error-path: isPublished, head, isInstalled, displaced, discardIfEmpty, next, drop, movePointerFirst, collectLocked" {
     const qsgate = @import("qsgate");
     const gpa = std.testing.allocator;
     const io = std.testing.io;
@@ -502,6 +509,10 @@ test "error-path: isPublished, head, isInstalled, displaced, discardIfEmpty, nex
             try discardIfEmpty(a, Project.slot);
             try std.testing.expectEqual(@as(usize, 1), try drop(a, io_in, "w"));
             try Project.expectPointer(io_in, dir, live ++ "/" ++ pointer_name, "qpk-OLD001");
+            var arena = std.heap.ArenaAllocator.init(a);
+            defer arena.deinit();
+            try movePointerFirst(arena.allocator(), io_in, live ++ "/" ++ pointer_name, "qpk-SLOT01");
+            try Project.expectPointer(io_in, dir, live ++ "/" ++ pointer_name, "qpk-SLOT01");
         }
     }.check, .{ io, cwd });
     try std.testing.expect(runs >= 2);

@@ -927,6 +927,8 @@ pub const GlobalStore = struct {
 /// Removes a store entry. The caller holds the exclusive store lock. If the volume is so full that
 /// not even the move to staging fits, or there is no staging folder (null), it deletes the entry
 /// where it is: a kill then leaves a damaged entry, which the next `store gc` removes.
+/// `activation.trashSlot` makes the same choice for a project on its own, because there the order of
+/// the deletion matters: the lock file goes first. An entry here has no such file.
 fn removeEntryLocked(a: Allocator, bucket_fd: fsopen.Fd, name: []const u8, staging_fd: ?fsopen.Fd) Error!void {
     if (staging_fd) |staging| {
         const moved = fsopen.classifyStorageResult(

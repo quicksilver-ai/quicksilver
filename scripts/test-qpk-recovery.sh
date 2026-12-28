@@ -774,6 +774,40 @@ def t15_enospc_gc_and_clean(root):
         require(not Path(".quickpack").exists(), f"clean with {fault} did not remove .quickpack")
     print("PASS t15-enospc-clean", flush=True)
 
+    # `uninstall --weight` removes the older version that holds the weight, and the pointer moves on to
+    # the one before it. On a full disk it can only be written after the removal. A kill in between
+    # leaves a pointer to nothing: no way back, but the project itself is whole.
+    manifest_file.write_text(manifest_file.read_text() +
+                             "weights:\n  w:\n    source: path\n    path: upstream2\n    optional: true\n")
+    for late_kill in (False, True):
+        if Path(".quickpack").exists():
+            run(("clean",))
+        run(("gc",))
+        run(install)
+        run(("install", "--no-build", "--weight", "w"))
+        first = Path(".quickpack/.qpk-previous").read_text()
+        fault = "enospc:pointer-first" + (",crash:pointer-late" if late_kill else "")
+        proc = start(("uninstall", "--weight", "w"), fault)
+        out, _ = proc.communicate(timeout=HANG_LIMIT_S)
+        require(proc.returncode == (86 if late_kill else 0), f"uninstall with {fault}: rc={proc.returncode}\n{out}")
+        require(not Path(".quickpack/weights/w").exists(), f"uninstall with {fault} kept the weight")
+        held = [str(p) for p in Path(".qpk-history").glob("*/store/weights/w")]
+        require(not held, f"uninstall with {fault} kept older copies: {held}")
+        now = Path(".quickpack/.qpk-previous").read_text()
+        if late_kill:
+            require(now != first and not Path(".qpk-history", now).exists(), f"no kill before the pointer: {first} -> {now}")
+        else:
+            require(now == first, f"the pointer did not move on: {first} -> {now}")
+            check_previous(True)
+        run(("verify",))
+        run(("gc",))
+        run(("verify",))
+        if not late_kill:
+            run(rollback)
+            run(("verify",))
+        run(install)
+    print("PASS t15-enospc-weight-pointer", flush=True)
+
     # The shared store is optional, so a full disk never fails the install, also not after the entry
     # got its name there.
     patch.write_text("not in the store yet\n")

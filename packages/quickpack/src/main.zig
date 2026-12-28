@@ -1896,7 +1896,7 @@ fn cmdVerify(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
         try parseOptionalManifest(allocator, &gen);
     defer if (m_opt) |*m| m.deinit();
 
-    var tc =try target_context.resolveTargetContext(
+    var tc = try target_context.resolveTargetContext(
         allocator,
         io,
         ctx.cli_env.targetEnv(),

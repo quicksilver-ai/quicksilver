@@ -9128,17 +9128,24 @@ pub fn reconcileUserScopeFromLiveStore(
     return true;
 }
 
-/// Opens the project generation for writing: acquires exclusive `LOCK_EX` on
-/// `.qpk-history/.lock`, runs crash recovery if pending, reconciles user-scope
-/// command links when recovery ran or `.qpk-bins-dirty` is set, then reads lock & manifest.
+/// The one place that opens the project generation for writing: acquires exclusive `LOCK_EX` on
+/// `.qpk-history/.lock`, runs crash recovery if pending, then reads lock & manifest. The caller
+/// repairs the command links (`reconcileUserScopeFromLiveStore`): `qpk gc` first makes space for
+/// that, every other command uses `openGenerationWrite`.
+pub fn openGenerationWriteLinksLater(a: Allocator, io: std.Io, home_env: home_env_mod.HomeEnv) !activation.Generation {
+    try home_env_mod.refuseQpkHomeAsProject(a, home_env);
+    return activation.Generation.openWrite(a, io, pkg_journal_cfg);
+}
+
+/// Opens the project generation for writing, and reconciles user-scope command links when recovery
+/// ran or `.qpk-bins-dirty` is set.
 pub fn openGenerationWrite(
     a: Allocator,
     io: std.Io,
     home_env: home_env_mod.HomeEnv,
     explicit_global_dir: ?[]const u8,
 ) !activation.Generation {
-    try home_env_mod.refuseQpkHomeAsProject(a, home_env);
-    var gen = try activation.Generation.openWrite(a, io, pkg_journal_cfg);
+    var gen = try openGenerationWriteLinksLater(a, io, home_env);
     errdefer gen.deinit();
     _ = try reconcileUserScopeFromLiveStore(a, io, home_env, explicit_global_dir, gen.recovered);
     return gen;
@@ -9159,8 +9166,7 @@ pub fn recoverProject(
     home_env: home_env_mod.HomeEnv,
     explicit_global_dir: ?[]const u8,
 ) !bool {
-    try home_env_mod.refuseQpkHomeAsProject(a, home_env);
-    var gen = try activation.Generation.openWrite(a, io, pkg_journal_cfg);
+    var gen = try openGenerationWriteLinksLater(a, io, home_env);
     defer gen.deinit();
     const bin_reconciled = try reconcileUserScopeFromLiveStore(a, io, home_env, explicit_global_dir, gen.recovered);
     if (gen.recovered) {
@@ -10091,7 +10097,7 @@ pub fn installTransactional(
     var scratch = std.heap.ArenaAllocator.init(allocator);
     defer scratch.deinit();
     const a = scratch.allocator();
-    var hdir =fsopen.makeDirBeneath(a, fsopen.CWD, history, .{ .source = .project, .max_bytes = 0 }) catch |err| switch (err) {
+    var hdir = fsopen.makeDirBeneath(a, fsopen.CWD, history, .{ .source = .project, .max_bytes = 0 }) catch |err| switch (err) {
         fsopen.Error.IsSymlink, fsopen.Error.PathEscape, fsopen.Error.NotDir => return error.PathEscape,
         else => return err,
     };
@@ -13052,7 +13058,7 @@ test "afterCommit: every error but OutOfMemory is a note (#1809)" {
     try std.testing.expectError(error.OutOfMemory, afterCommit(error.OutOfMemory, "oom", "x"));
 }
 
-test "error-path: openGenerationWrite, openGenerationRead, recoverProject, reconcileUserScopeFromLiveStore, publishGeneration, runPostPublishStoreMaintenance, discardUnusedSlot, reportRollback, extractArchiveRootInStagingWithLimits, extractVerifiedTarballToDir, validateArchiveWithLimits, validateArchiveWithLimitsAndEnv, validateMembersWithLimits, verifyFrozenSectionReleasePins" {
+test "error-path: openGenerationWriteLinksLater, openGenerationWrite, openGenerationRead, recoverProject, reconcileUserScopeFromLiveStore, publishGeneration, runPostPublishStoreMaintenance, discardUnusedSlot, reportRollback, extractArchiveRootInStagingWithLimits, extractVerifiedTarballToDir, validateArchiveWithLimits, validateArchiveWithLimitsAndEnv, validateMembersWithLimits, verifyFrozenSectionReleasePins" {
     const qsgate = @import("qsgate");
     const gpa = std.testing.allocator;
     const io = std.testing.io;
@@ -13069,6 +13075,8 @@ test "error-path: openGenerationWrite, openGenerationRead, recoverProject, recon
     const runs = try qsgate.run(struct {
         fn runAll(a: Allocator, io_h: std.Io) !void {
             {
+                var gwl = try openGenerationWriteLinksLater(a, io_h, .{});
+                gwl.deinit();
                 var gwe = try openGenerationWrite(a, io_h, .{}, null);
                 defer gwe.deinit();
                 try runPostPublishStoreMaintenance(a, a, .{}, false, &.{});
