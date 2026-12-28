@@ -1240,4 +1240,10 @@ test "nax_bf16 dispatch: op_contract validates dense and narrow contracts headle
         .weight_format = .mlx_q4_g64,
         .epilogue = .residual_add,
     }));
+
+    // Every GraphId contract rejects unaligned byte_offset before dims.
+    inline for (std.enums.values(GraphId)) |gid| {
+        const gc = comptime graphContract(gid);
+        try op_contract.probeContractAlignment(&gc);
+    }
 }

@@ -1947,7 +1947,7 @@ const FFT_KERNEL_NAMES = blk: {
 const FFT_DT_SET = op_contract.DTypeSet.fromSlice(&.{ .float32, .uint64 });
 const FFT_AUX_DT_SET = op_contract.DTypeSet.fromSlice(&.{ .uint64, .int16 });
 
-const FFT_CONTRACT: op_contract.OpContract(FftArg, StockRoute, FftDims, FftDims) = .{
+pub const FFT_CONTRACT: op_contract.OpContract(FftArg, StockRoute, FftDims, FftDims) = .{
     .args = .init(.{
         .in = .{
             .role = .buffer_ro,

@@ -371,7 +371,7 @@ const SEG_NAX_KERNELS: [36][:0]const u8 = blk: {
     break :blk out;
 };
 
-const seg_contract: op_contract.OpContract(SegArg, SegRoute, SegDims, SegDims) = .{
+pub const seg_contract: op_contract.OpContract(SegArg, SegRoute, SegDims, SegDims) = .{
     .args = .init(.{
         .a = stridedArg(SegRoute, .buffer_ro, true, FLOAT_DTYPES),
         .b = stridedArg(SegRoute, .buffer_ro, true, FLOAT_DTYPES),
@@ -748,15 +748,15 @@ fn maskedContract(comptime kernels: []const [:0]const u8) op_contract.OpContract
     };
 }
 
-const masked_gemv_f32_contract = maskedContract(&MASKED_GEMV_F32);
-const masked_gemv_f16_contract = maskedContract(&MASKED_GEMV_F16);
-const masked_gemv_bf16_contract = maskedContract(&MASKED_GEMV_BF16);
-const masked_steel32_f32_contract = maskedContract(&MASKED_STEEL32_F32);
-const masked_steel64_f32_contract = maskedContract(&MASKED_STEEL64_F32);
-const masked_steel32_f16_contract = maskedContract(&MASKED_STEEL32_F16);
-const masked_steel64_f16_contract = maskedContract(&MASKED_STEEL64_F16);
-const masked_steel32_bf16_contract = maskedContract(&MASKED_STEEL32_BF16);
-const masked_steel64_bf16_contract = maskedContract(&MASKED_STEEL64_BF16);
+pub const masked_gemv_f32_contract = maskedContract(&MASKED_GEMV_F32);
+pub const masked_gemv_f16_contract = maskedContract(&MASKED_GEMV_F16);
+pub const masked_gemv_bf16_contract = maskedContract(&MASKED_GEMV_BF16);
+pub const masked_steel32_f32_contract = maskedContract(&MASKED_STEEL32_F32);
+pub const masked_steel64_f32_contract = maskedContract(&MASKED_STEEL64_F32);
+pub const masked_steel32_f16_contract = maskedContract(&MASKED_STEEL32_F16);
+pub const masked_steel64_f16_contract = maskedContract(&MASKED_STEEL64_F16);
+pub const masked_steel32_bf16_contract = maskedContract(&MASKED_STEEL32_BF16);
+pub const masked_steel64_bf16_contract = maskedContract(&MASKED_STEEL64_BF16);
 
 pub const BlockMaskedEncodeArgs = struct {
     dtype: FloatDType,
@@ -1256,7 +1256,7 @@ fn offsetsDims(_: *const op_contract.Facts(OffsetsArg), d: OffsetsDims) op_contr
     return .{ .dims = d, .elems = .init(.{ .indices = d.m, .offsets = d.e }) };
 }
 
-const offsets_contract: op_contract.OpContract(OffsetsArg, OffsetsRoute, OffsetsDims, OffsetsDims) = .{
+pub const offsets_contract: op_contract.OpContract(OffsetsArg, OffsetsRoute, OffsetsDims, OffsetsDims) = .{
     .args = .init(.{
         .indices = contigArg(OffsetsRoute, .buffer_ro, true, op_contract.DTypeSet.only(.uint32)),
         .offsets = contigArg(OffsetsRoute, .buffer_wo, true, op_contract.DTypeSet.only(.int32)),
@@ -1313,7 +1313,7 @@ const GATHER_RHS_NAX_KERNELS: [18][:0]const u8 = blk: {
     break :blk out;
 };
 
-const gather_rhs_contract: op_contract.OpContract(GatherRhsArg, GatherRhsRoute, GatherRhsDims, GatherRhsDims) = .{
+pub const gather_rhs_contract: op_contract.OpContract(GatherRhsArg, GatherRhsRoute, GatherRhsDims, GatherRhsDims) = .{
     .args = .init(.{
         .a = stridedArg(GatherRhsRoute, .buffer_ro, true, FLOAT_DTYPES),
         .b = stridedArg(GatherRhsRoute, .buffer_ro, true, FLOAT_DTYPES),
@@ -1425,7 +1425,7 @@ const GATHER_STEEL_KERNELS: [60][:0]const u8 = blk: {
     break :blk out;
 };
 
-const gather_gen_contract: op_contract.OpContract(GatherGenArg, GatherGenRoute, GatherGenDims, GatherGenDims) = .{
+pub const gather_gen_contract: op_contract.OpContract(GatherGenArg, GatherGenRoute, GatherGenDims, GatherGenDims) = .{
     .args = .init(.{
         .a = stridedArg(GatherGenRoute, .buffer_ro, true, FLOAT_DTYPES),
         .b = stridedArg(GatherGenRoute, .buffer_ro, true, FLOAT_DTYPES),

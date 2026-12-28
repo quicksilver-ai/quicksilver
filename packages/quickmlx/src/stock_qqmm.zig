@@ -234,7 +234,7 @@ fn fpQuantArg(role: op_contract.OperandRole, required: bool, dtypes: op_contract
     };
 }
 
-const fp_quant_contract: op_contract.OpContract(FpQuantArg, FpQuantRoute, FpQuantDims, FpQuantDims) = .{
+pub const fp_quant_contract: op_contract.OpContract(FpQuantArg, FpQuantRoute, FpQuantDims, FpQuantDims) = .{
     .args = .init(.{
         .in = fpQuantArg(.buffer_ro, true, FLOATS),
         .global_scale = fpQuantArg(.buffer_ro, false, .only(.float32)),
@@ -336,7 +336,7 @@ fn fpQdqArg(role: op_contract.OperandRole, required: bool, dtypes: op_contract.D
     };
 }
 
-const fp_qdq_contract: op_contract.OpContract(FpQdqArg, FpQdqRoute, FpQuantDims, FpQuantDims) = .{
+pub const fp_qdq_contract: op_contract.OpContract(FpQdqArg, FpQdqRoute, FpQuantDims, FpQuantDims) = .{
     .args = .init(.{
         .in = fpQdqArg(.buffer_ro, true, FLOATS),
         .global_scale = fpQdqArg(.buffer_ro, false, .only(.float32)),
@@ -762,7 +762,7 @@ fn qqmmDimsCheck(facts: *const op_contract.Facts(QqmmArg), d: QqmmDims) op_contr
     };
 }
 
-const qqmm_contract: op_contract.OpContract(QqmmArg, QqmmPath, QqmmDims, QqmmDims) = .{
+pub const qqmm_contract: op_contract.OpContract(QqmmArg, QqmmPath, QqmmDims, QqmmDims) = .{
     .args = .init(.{
         .w = qqmmArg(.buffer_ro, true, .only(.uint32)),
         .scales = qqmmArg(.buffer_ro, true, .only(.uint8)),
@@ -816,7 +816,7 @@ const SplitKAccumArg = enum { partials, y };
 const SplitKAccumRoute = enum { accum };
 const SplitKAccumDims = struct { m: u32, n: u32, split_k: u32, dtype: FloatDType };
 
-const splitk_accum_contract: op_contract.OpContract(SplitKAccumArg, SplitKAccumRoute, SplitKAccumDims, SplitKAccumDims) = .{
+pub const splitk_accum_contract: op_contract.OpContract(SplitKAccumArg, SplitKAccumRoute, SplitKAccumDims, SplitKAccumDims) = .{
     .args = .init(.{
         .partials = .{
             .role = .buffer_ro,
@@ -1064,7 +1064,7 @@ fn gatherArg(role: op_contract.OperandRole, required: bool, dtypes: op_contract.
     };
 }
 
-const gather_contract: op_contract.OpContract(GatherArg, GatherPath, GatherDims, GatherDims) = .{
+pub const gather_contract: op_contract.OpContract(GatherArg, GatherPath, GatherDims, GatherDims) = .{
     .args = .init(.{
         .w = gatherArg(.buffer_ro, true, .only(.uint32), .strided),
         .scales = gatherArg(.buffer_ro, true, .only(.uint8), .strided),
@@ -1123,7 +1123,7 @@ const OffsetsArg = enum { indices, offsets };
 const OffsetsRoute = enum { offsets };
 const OffsetsDims = struct { m: u32, e: u32 };
 
-const offsets_contract: op_contract.OpContract(OffsetsArg, OffsetsRoute, OffsetsDims, OffsetsDims) = .{
+pub const offsets_contract: op_contract.OpContract(OffsetsArg, OffsetsRoute, OffsetsDims, OffsetsDims) = .{
     .args = .init(.{
         .indices = .{
             .role = .buffer_ro,

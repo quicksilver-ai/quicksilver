@@ -755,7 +755,7 @@ fn mlxQmmDimsImpl(
     var inter_off: usize = 0;
     if (needed > 0) {
         const scf = facts.get(.scratch) orelse return error.InvalidShape;
-        if (scf.buffer_id == 0 or !op_contract.isByteOffsetAligned(scf, 16)) {
+        if (scf.buffer_id == 0) {
             return error.InvalidShape;
         }
         const elem_b: u64 = @intCast(scf.dtype.byteSize());
@@ -866,6 +866,7 @@ fn makeQmmArgsContract(comptime Route: type) std.enums.EnumArray(MlxQmmArg, op_c
             .layout = rc_all,
             .extent = .at_least,
             .in_place_with = null,
+            .align_bytes = 16,
         },
     });
 }

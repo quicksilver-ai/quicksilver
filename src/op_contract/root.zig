@@ -5,8 +5,9 @@
 //!
 //! Design invariants:
 //! - Zero default field values on contract declaration structs (`ArgContract`,
-//!   `OpContract`, `Rank`, `DTypeSet`): omitting any field is a compile error. The one
-//!   exception is `OpContract.index`, whose default is the strict 32-bit limit.
+//!   `OpContract`, `Rank`, `DTypeSet`): omitting any field is a compile error. The two
+//!   exceptions are `OpContract.index` (default strict 32-bit `.unread`) and
+//!   `ArgContract.align_bytes` (default `0`, enforcing element-size byte-offset alignment).
 //! - Comptime declaration validation refuses invalid contracts (including
 //!   `in_place_with != null` on any role other than `.buffer_rw`).
 //! - `Validated(Route, Dims)` is returned by `validate` to carry the checked route,
@@ -298,6 +299,44 @@ pub const DTypeSet = struct {
     pub fn intersect(self: DTypeSet, other: DTypeSet) DTypeSet {
         return .{ .mask = self.mask & other.mask };
     }
+
+    /// Smallest element byte size across all `DType`s present in `self` (`0` iff empty).
+    pub fn minByteSize(self: DTypeSet) usize {
+        var min_sz: usize = std.math.maxInt(usize);
+        for (std.enums.values(DType)) |dt| {
+            if (self.contains(dt)) {
+                min_sz = @min(min_sz, dt.byteSize());
+            }
+        }
+        return if (min_sz == std.math.maxInt(usize)) 0 else min_sz;
+    }
+
+    /// Largest element byte size across all `DType`s present in `self` (`0` iff empty).
+    pub fn maxByteSize(self: DTypeSet) usize {
+        var max_sz: usize = 0;
+        for (std.enums.values(DType)) |dt| {
+            if (self.contains(dt)) {
+                max_sz = @max(max_sz, dt.byteSize());
+            }
+        }
+        return max_sz;
+    }
+
+    /// If every `DType` in `self` has the same `byteSize()`, returns that size; otherwise `null`.
+    pub fn uniformByteSize(self: DTypeSet) ?usize {
+        var common: ?usize = null;
+        for (std.enums.values(DType)) |dt| {
+            if (self.contains(dt)) {
+                const sz = dt.byteSize();
+                if (common) |c| {
+                    if (c != sz) return null;
+                } else {
+                    common = sz;
+                }
+            }
+        }
+        return common;
+    }
 };
 
 /// Single-owner operand role vocabulary across ops and kernel-group contracts.
@@ -391,7 +430,8 @@ pub fn LayoutCap(comptime Route: type) type {
     return std.enums.EnumArray(Route, Layout);
 }
 
-/// Per-argument contract parameterized by an op family's `Route` enum (zero defaults).
+/// Per-argument contract parameterized by an op family's `Route` enum (zero defaults except
+/// `align_bytes`, which defaults to `0` = element-size alignment).
 pub fn ArgContract(comptime Route: type) type {
     return struct {
         role: OperandRole,
@@ -402,7 +442,35 @@ pub fn ArgContract(comptime Route: type) type {
         layout: LayoutCap(Route),
         extent: Extent,
         in_place_with: ?u8,
+        /// Minimum byte-offset alignment for this argument when bound.
+        /// `0` enforces the tensor's element size (`f.dtype.byteSize()`).
+        /// Any non-zero value must be a power of two `>= dtypes.minByteSize()`, and enforces
+        /// `@max(f.dtype.byteSize(), align_bytes)` (e.g. `16` for 128-bit vector loads/stores).
+        align_bytes: u16 = 0,
     };
+}
+
+/// Required byte-offset alignment (always a power of two `>= 1`) for an argument whose dtype
+/// has already passed `dtypes.contains(actual_dtype)`.
+/// Resolves to a compile-time constant whenever `align_bytes >= dtypes.maxByteSize()` or every
+/// dtype in `dtypes` shares the same element size, so `validate` emits one immediate AND per
+/// argument (or zero instructions for 1-byte types).
+pub inline fn requiredAlignBytes(
+    comptime dtypes: DTypeSet,
+    comptime align_bytes: u16,
+    actual_dtype: DType,
+) usize {
+    const static_align: ?usize = comptime blk: {
+        @setEvalBranchQuota(10_000);
+        const req: usize = align_bytes;
+        if (req >= dtypes.maxByteSize()) break :blk req;
+        if (dtypes.uniformByteSize()) |sz| break :blk @max(sz, req);
+        break :blk null;
+    };
+    if (comptime static_align) |a| {
+        return a;
+    }
+    return @max(actual_dtype.byteSize(), @as(usize, align_bytes));
 }
 
 /// Decoupled tensor metadata snapshot built by `Tensor.facts()` so `op_contract` never imports `Tensor`.
@@ -787,6 +855,19 @@ pub fn sdpaDimsAsym(qf: ArgFacts, kf: ArgFacts, vf: ArgFacts, of: ArgFacts) Erro
     };
 }
 
+/// Refuses a bound tensor whose `byte_offset` is not a multiple of `req_align` (a power of two).
+pub inline fn checkByteOffsetAligned(f: ArgFacts, req_align: usize) Error!void {
+    if (req_align > 1 and (f.byte_offset & (req_align - 1)) != 0) {
+        return Error.InvalidShape;
+    }
+}
+
+/// Refuses a bound tensor whose `byte_offset` is not a multiple of its element size.
+/// Used by variadic `dims` callbacks (`concat`, `custom_kernel`) for slices outside fixed `Arg` slots.
+pub inline fn checkElementAligned(f: ArgFacts) Error!void {
+    return checkByteOffsetAligned(f, f.dtype.byteSize());
+}
+
 /// True iff `f.byte_offset` is a multiple of `alignment` (`alignment > 0`).
 pub fn isByteOffsetAligned(f: ArgFacts, alignment: usize) bool {
     if (alignment == 0) return false;
@@ -988,6 +1069,14 @@ pub fn assertValidDecl(comptime contract_ptr: anytype) void {
         if (spec.dtypes.isEmpty() or (spec.dtypes.mask & ~DTypeSet.valid_bits) != 0) {
             @compileError("OpContract ArgContract dtypes set must be non-empty and contain only valid DType bits");
         }
+        if (spec.align_bytes != 0) {
+            if (!std.math.isPowerOfTwo(spec.align_bytes)) {
+                @compileError("OpContract ArgContract align_bytes must be 0 (element size) or a power of two");
+            }
+            if (spec.align_bytes < spec.dtypes.minByteSize()) {
+                @compileError("OpContract ArgContract align_bytes cannot be smaller than the argument's minimum element size");
+            }
+        }
         if (spec.dtype_as) |target_idx| {
             if (target_idx >= arg_vals.len or target_idx == idx) {
                 @compileError("OpContract ArgContract dtype_as must reference a distinct valid argument index");
@@ -1065,10 +1154,12 @@ pub fn validate(
         }
     }
 
-    // Step 3: Rank and per-route layout capability.
+    // Step 3: Byte-offset alignment, rank, and per-route layout capability.
     inline for (arg_vals) |arg| {
+        const spec = comptime contract.args.get(arg);
         if (facts.get(arg)) |f| {
-            const spec = contract.args.get(arg);
+            const req_align = requiredAlignBytes(spec.dtypes, spec.align_bytes, f.dtype);
+            try checkByteOffsetAligned(f, req_align);
             if (!spec.rank.contains(f.ndim)) return Error.InvalidShape;
             const actual = try layoutOf(f);
             const cap = spec.layout.get(route);
@@ -1137,6 +1228,174 @@ pub fn validate(
             ._origin = sealValidatedTag(rk),
         },
     };
+}
+
+// ── Contract-Table Alignment Probe (Test Support) ────────────────────────────
+
+/// True iff `T` is an `OpContract(...)` instantiation.
+pub fn isOpContractType(comptime T: type) bool {
+    return switch (@typeInfo(T)) {
+        .@"struct" => @hasDecl(T, "ArgType") and
+            @hasDecl(T, "RouteType") and
+            @hasDecl(T, "ScalarsType") and
+            @hasDecl(T, "DimsType") and
+            @hasField(T, "args") and
+            @hasField(T, "kernels") and
+            @hasField(T, "dims"),
+        else => false,
+    };
+}
+
+fn makeProbeFacts(buf_id: usize, byte_offset: usize, ndim: usize, dt: DType) ArgFacts {
+    var shape: [MAX_DIMS]i32 = @splat(0);
+    var strides: [MAX_DIMS]i64 = @splat(0);
+    for (0..ndim) |d| {
+        shape[d] = 1;
+        strides[d] = 1;
+    }
+    return .{
+        .dtype = dt,
+        .ndim = @intCast(ndim),
+        .shape = shape,
+        .strides = strides,
+        .buffer_id = buf_id,
+        .byte_offset = byte_offset,
+    };
+}
+
+/// Automatically derives negative and positive byte-offset alignment tests from a contract's
+/// `ArgContract` table so any newly added argument is covered without a hand-written list.
+pub fn probeContractAlignment(comptime contract_ptr: anytype) !void {
+    comptime @setEvalBranchQuota(2_000_000);
+    const Contract = @typeInfo(@TypeOf(contract_ptr)).pointer.child;
+    const Arg = Contract.ArgType;
+    const Route = Contract.RouteType;
+    const arg_vals = std.enums.values(Arg);
+    const contract = contract_ptr.*;
+
+    const ProbeContract = OpContract(Arg, Route, *bool, void);
+    const probe_dims = struct {
+        fn call(f: *const Facts(Arg), called: *bool) Error!Need(Arg, void) {
+            called.* = true;
+            var elems: std.enums.EnumArray(Arg, u64) = undefined;
+            inline for (arg_vals) |a| {
+                elems.set(a, if (f.get(a)) |af| try checkedElemCount(af) else 0);
+            }
+            return .{ .dims = {}, .elems = elems };
+        }
+    }.call;
+
+    const probe_contract: ProbeContract = comptime .{
+        .args = contract.args,
+        .index = contract.index,
+        .kernels = contract.kernels,
+        .dims = probe_dims,
+    };
+
+    const DTypeMode = enum { widest, narrowest_gt1, narrowest_any };
+    const chooseDTypes = comptime struct {
+        fn rootIdx(idx: u8) u8 {
+            var cur = idx;
+            var steps: usize = 0;
+            while (steps < arg_vals.len) : (steps += 1) {
+                const a: Arg = @fromBackingInt(@intCast(cur));
+                const next = contract.args.get(a).dtype_as orelse return cur;
+                cur = next;
+            }
+            @compileError("OpContract dtype_as cycle detected");
+        }
+
+        fn pickForMode(mode: DTypeMode) [arg_vals.len]DType {
+            @setEvalBranchQuota(2_000_000);
+            var masks: [arg_vals.len]DTypeSet = @splat(DTypeSet.any);
+            for (arg_vals) |a| {
+                const r = rootIdx(@backingInt(a));
+                masks[r] = masks[r].intersect(contract.args.get(a).dtypes);
+            }
+            var chosen: [arg_vals.len]DType = undefined;
+            for (arg_vals, 0..) |a, i| {
+                const r = rootIdx(@backingInt(a));
+                const set = masks[r];
+                var best: ?DType = null;
+                for (std.enums.values(DType)) |dt| {
+                    if (!set.contains(dt)) continue;
+                    switch (mode) {
+                        .widest => {
+                            if (best == null or dt.byteSize() > best.?.byteSize()) best = dt;
+                        },
+                        .narrowest_gt1 => {
+                            if (dt.byteSize() > 1 and (best == null or dt.byteSize() < best.?.byteSize())) best = dt;
+                        },
+                        .narrowest_any => {
+                            if (best == null or dt.byteSize() < best.?.byteSize()) best = dt;
+                        },
+                    }
+                }
+                if (best == null) {
+                    for (std.enums.values(DType)) |dt| {
+                        if (set.contains(dt)) {
+                            best = dt;
+                            break;
+                        }
+                    }
+                }
+                chosen[i] = best orelse @compileError("OpContract empty dtype_as intersection");
+            }
+            return chosen;
+        }
+    };
+
+    inline for ([_]DTypeMode{ .widest, .narrowest_gt1, .narrowest_any }) |mode| {
+        const dtypes = comptime chooseDTypes.pickForMode(mode);
+        var base_facts: Facts(Arg) = undefined;
+        inline for (arg_vals, 0..) |arg, i| {
+            const spec = comptime contract.args.get(arg);
+            const buf_addr: usize = 0x100000 + (i + 1) * 0x10000;
+            base_facts.set(arg, makeProbeFacts(buf_addr, 0, spec.rank.min, dtypes[i]));
+        }
+
+        inline for (std.enums.values(Route)) |route| {
+            var called = false;
+            _ = try validate(&probe_contract, route, &base_facts, &called);
+            try std.testing.expect(called);
+
+            inline for (arg_vals, 0..) |arg, i| {
+                const spec = comptime contract.args.get(arg);
+                const dt = dtypes[i];
+                const req_align = requiredAlignBytes(spec.dtypes, spec.align_bytes, dt);
+                const buf_addr: usize = 0x100000 + (i + 1) * 0x10000;
+                if (req_align > 1) {
+                    var bad1 = base_facts;
+                    bad1.set(arg, makeProbeFacts(buf_addr, 1, spec.rank.min, dt));
+                    called = false;
+                    try std.testing.expectError(Error.InvalidShape, validate(&probe_contract, route, &bad1, &called));
+                    try std.testing.expect(!called);
+
+                    if (req_align > 2) {
+                        var bad_half = base_facts;
+                        bad_half.set(arg, makeProbeFacts(buf_addr, req_align / 2, spec.rank.min, dt));
+                        called = false;
+                        try std.testing.expectError(Error.InvalidShape, validate(&probe_contract, route, &bad_half, &called));
+                        try std.testing.expect(!called);
+                    }
+
+                    if (spec.align_bytes > dt.byteSize()) {
+                        var bad_elem = base_facts;
+                        bad_elem.set(arg, makeProbeFacts(buf_addr, dt.byteSize(), spec.rank.min, dt));
+                        called = false;
+                        try std.testing.expectError(Error.InvalidShape, validate(&probe_contract, route, &bad_elem, &called));
+                        try std.testing.expect(!called);
+                    }
+
+                    var ok_aligned = base_facts;
+                    ok_aligned.set(arg, makeProbeFacts(buf_addr, req_align, spec.rank.min, dt));
+                    called = false;
+                    _ = try validate(&probe_contract, route, &ok_aligned, &called);
+                    try std.testing.expect(called);
+                }
+            }
+        }
+    }
 }
 
 // ── Unit Tests ───────────────────────────────────────────────────────────────
@@ -1778,4 +2037,167 @@ test "op_contract: the size limit follows the index width of the route (#1666)" 
     try checkBind(v.ticket(), kernelId("k_uint"));
     try std.testing.expectError(DispatchError.UnvalidatedDispatch, checkBind(v.ticket(), kernelId("k_int")));
     try std.testing.expectError(DispatchError.UnvalidatedDispatch, checkBind(v.ticket(), kernelId("k_long")));
+}
+
+test "op_contract: validate enforces element-size and explicit align_bytes for every bound argument" {
+    // 1. DTypeSet byte-size introspection & compile-time constant folding of requiredAlignBytes.
+    try std.testing.expectEqual(@as(usize, 2), DTypeSet.only(.bfloat16).minByteSize());
+    try std.testing.expectEqual(@as(usize, 2), DTypeSet.only(.bfloat16).maxByteSize());
+    try std.testing.expectEqual(@as(?usize, 2), DTypeSet.only(.bfloat16).uniformByteSize());
+    try std.testing.expectEqual(@as(?usize, 2), DTypeSet.fromSlice(&.{ .float16, .bfloat16 }).uniformByteSize());
+    try std.testing.expectEqual(@as(?usize, null), DTypeSet.all_floats.uniformByteSize());
+    try std.testing.expectEqual(@as(usize, 2), DTypeSet.all_floats.minByteSize());
+    try std.testing.expectEqual(@as(usize, 4), DTypeSet.all_floats.maxByteSize());
+    try std.testing.expectEqual(@as(usize, 1), DTypeSet.any.minByteSize());
+    try std.testing.expectEqual(@as(usize, 8), DTypeSet.any.maxByteSize());
+
+    // Uniform-width and strong-align sets fold to comptime constants independent of runtime dtype.
+    comptime {
+        std.debug.assert(requiredAlignBytes(DTypeSet.only(.uint8), 0, .uint8) == 1);
+        std.debug.assert(requiredAlignBytes(DTypeSet.only(.bfloat16), 0, .bfloat16) == 2);
+        std.debug.assert(requiredAlignBytes(DTypeSet.only(.float32), 0, .float32) == 4);
+        std.debug.assert(requiredAlignBytes(DTypeSet.only(.uint64), 0, .uint64) == 8);
+        std.debug.assert(requiredAlignBytes(DTypeSet.any, 16, .uint8) == 16);
+        std.debug.assert(requiredAlignBytes(DTypeSet.all_floats, 4, .bfloat16) == 4);
+    }
+    var runtime_dt: DType = .bfloat16;
+    _ = &runtime_dt;
+    try std.testing.expectEqual(@as(usize, 2), requiredAlignBytes(DTypeSet.all_floats, 0, runtime_dt));
+    runtime_dt = .float32;
+    try std.testing.expectEqual(@as(usize, 4), requiredAlignBytes(DTypeSet.all_floats, 0, runtime_dt));
+    runtime_dt = .uint8;
+    try std.testing.expectEqual(@as(usize, 16), requiredAlignBytes(DTypeSet.any, 16, runtime_dt));
+
+    // 2. Every DType enforces its element byte size automatically on every bound arg.
+    const Arg = enum(u8) { x = 0, vec = 1, opt = 2, out = 3 };
+    const Route = enum(u8) { metal = 0 };
+    const dimsFn = struct {
+        fn call(f: *const Facts(Arg), _: void) Error!Need(Arg, void) {
+            const xf = f.get(.x) orelse return Error.InvalidShape;
+            const vf = f.get(.vec) orelse return Error.InvalidShape;
+            const of = f.get(.out) orelse return Error.InvalidShape;
+            const opt_n: u64 = if (f.get(.opt)) |pf| try checkedElemCount(pf) else 0;
+            return .{
+                .dims = {},
+                .elems = .init(.{
+                    .x = try checkedElemCount(xf),
+                    .vec = try checkedElemCount(vf),
+                    .opt = opt_n,
+                    .out = try checkedElemCount(of),
+                }),
+            };
+        }
+    }.call;
+
+    const contract: OpContract(Arg, Route, void, void) = comptime .{
+        .args = .init(.{
+            .x = .{
+                .role = .buffer_ro,
+                .required = true,
+                .rank = Rank.any,
+                .dtypes = DTypeSet.any,
+                .dtype_as = null,
+                .layout = .initFill(.row_contiguous),
+                .extent = .exact,
+                .in_place_with = null,
+            },
+            .vec = .{
+                .role = .buffer_ro,
+                .required = true,
+                .rank = Rank.any,
+                .dtypes = DTypeSet.only(.bfloat16),
+                .dtype_as = null,
+                .layout = .initFill(.row_contiguous),
+                .extent = .exact,
+                .in_place_with = null,
+                .align_bytes = 16,
+            },
+            .opt = .{
+                .role = .buffer_ro,
+                .required = false,
+                .rank = Rank.any,
+                .dtypes = DTypeSet.any,
+                .dtype_as = null,
+                .layout = .initFill(.row_contiguous),
+                .extent = .exact,
+                .in_place_with = null,
+                .align_bytes = 8,
+            },
+            .out = .{
+                .role = .buffer_wo,
+                .required = true,
+                .rank = Rank.any,
+                .dtypes = DTypeSet.only(.float32),
+                .dtype_as = null,
+                .layout = .initFill(.row_contiguous),
+                .extent = .exact,
+                .in_place_with = null,
+            },
+        }),
+        .kernels = .init(.{ .metal = &.{"k_align"} }),
+        .dims = dimsFn,
+    };
+
+    // Positive control with every arg at aligned non-zero offsets.
+    const base_ok: Facts(Arg) = .init(.{
+        .x = makeFacts(.bfloat16, &.{4}, null, 0x1000, 2),
+        .vec = makeFacts(.bfloat16, &.{8}, null, 0x2000, 16),
+        .opt = makeFacts(.uint8, &.{8}, null, 0x3000, 8),
+        .out = makeFacts(.float32, &.{4}, null, 0x4000, 4),
+    });
+    _ = try validate(&contract, .metal, &base_ok, {});
+
+    // Optional null succeeds; optional non-null with offset 4 (< align_bytes=8) refuses.
+    var opt_null = base_ok;
+    opt_null.set(.opt, null);
+    _ = try validate(&contract, .metal, &opt_null, {});
+
+    // Per-dtype element-size boundary for `x` across all 12 DTypes.
+    for (std.enums.values(DType)) |dt| {
+        const sz = dt.byteSize();
+        var ok_dt = base_ok;
+        ok_dt.set(.x, makeFacts(dt, &.{4}, null, 0x1000, sz));
+        _ = try validate(&contract, .metal, &ok_dt, {});
+        if (sz > 1) {
+            var bad_off: usize = 1;
+            while (bad_off < sz) : (bad_off += 1) {
+                var bad_dt = base_ok;
+                bad_dt.set(.x, makeFacts(dt, &.{4}, null, 0x1000, bad_off));
+                try std.testing.expectError(Error.InvalidShape, validate(&contract, .metal, &bad_dt, {}));
+            }
+        } else {
+            // 1-byte dtype with default align_bytes=0 allows odd offset 1.
+            var odd_u8 = base_ok;
+            odd_u8.set(.x, makeFacts(dt, &.{4}, null, 0x1000, 1));
+            _ = try validate(&contract, .metal, &odd_u8, {});
+        }
+    }
+
+    // Stronger align_bytes=16 on `vec` (bfloat16): element-aligned offsets 2, 4, 8 all fail; 16 succeeds.
+    for ([_]usize{ 1, 2, 4, 6, 8, 14 }) |bad_off| {
+        var bad = base_ok;
+        bad.set(.vec, makeFacts(.bfloat16, &.{8}, null, 0x2000, bad_off));
+        try std.testing.expectError(Error.InvalidShape, validate(&contract, .metal, &bad, {}));
+    }
+
+    // Stronger align_bytes=8 on optional `opt` (uint8): offsets 1, 2, 4 fail; 8 and 16 succeed.
+    for ([_]usize{ 1, 2, 4, 7 }) |bad_off| {
+        var bad = base_ok;
+        bad.set(.opt, makeFacts(.uint8, &.{8}, null, 0x3000, bad_off));
+        try std.testing.expectError(Error.InvalidShape, validate(&contract, .metal, &bad, {}));
+    }
+
+    // Zero-element bound tensor with odd byte_offset still refuses.
+    {
+        var empty_odd = base_ok;
+        empty_odd.set(.out, makeFacts(.float32, &.{0}, null, 0x4000, 1));
+        try std.testing.expectError(Error.InvalidShape, validate(&contract, .metal, &empty_odd, {}));
+    }
+
+    // Error precedence: wrong dtype + odd byte_offset still reports InvalidDType (Step 2 before Step 3).
+    {
+        var bad_dtype_and_off = base_ok;
+        bad_dtype_and_off.set(.out, makeFacts(.bfloat16, &.{4}, null, 0x4000, 1));
+        try std.testing.expectError(Error.InvalidDType, validate(&contract, .metal, &bad_dtype_and_off, {}));
+    }
 }

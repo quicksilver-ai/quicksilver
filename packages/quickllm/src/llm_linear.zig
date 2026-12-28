@@ -798,7 +798,7 @@ const KGDAG_LINEAR_ARGS: std.enums.EnumArray(KgdagLinearArg, op_contract.ArgCont
     },
 });
 
-fn kgdagLinearContract(comptime id: KgdagLinearId) op_contract.OpContract(
+pub fn kgdagLinearContract(comptime id: KgdagLinearId) op_contract.OpContract(
     KgdagLinearArg,
     KgdagLinearRoute,
     LinearKernelMeta,

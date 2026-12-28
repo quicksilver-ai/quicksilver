@@ -305,9 +305,6 @@ fn fusedGateUpDims(
         {
             return error.InvalidShape;
         }
-        if (!op_contract.isByteOffsetAligned(gf, 2) or !op_contract.isByteOffsetAligned(of, 2)) {
-            return error.InvalidShape;
-        }
     }
     return .{
         .dims = .{ .M = @intCast(M_u64), .I = I },
