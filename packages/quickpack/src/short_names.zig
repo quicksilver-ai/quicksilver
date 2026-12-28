@@ -21,7 +21,14 @@ pub const Entry = struct {
     closure_files: []const []const u8 = &.{},
     /// Section of `scripts/qpk-paths.tsv` with that list. An install reads it from its own commit.
     closure_section: ?[]const u8 = null,
+    /// For a package with its own signed releases: the versions that the short name stands for.
+    /// Without it, the short name stands for the commit that qpk was built from.
+    release_range: ?[]const u8 = null,
 };
+
+/// The version of `packages/quickserve/quickpack.yaml`. It is written here because the source archive of
+/// qpk does not hold that file. A test compares the two.
+const QUICKSERVE_RANGE = "^0.1.0";
 
 comptime {
     for (TABLE) |entry| {
@@ -41,6 +48,7 @@ pub const TABLE = [_]Entry{
         .description = "OpenAI-compatible HTTP model server CLI (`qsrv`)",
         .closure_files = &manifest.qsrv_files,
         .closure_section = "qsrv_files",
+        .release_range = QUICKSERVE_RANGE,
     },
     .{
         .short_name = "qslv",
@@ -49,6 +57,7 @@ pub const TABLE = [_]Entry{
         .kind = .lib,
         .requires_zig = true,
         .description = "Second name of `qsrv`",
+        .release_range = QUICKSERVE_RANGE,
     },
     .{
         .short_name = "quickserve",
@@ -59,6 +68,7 @@ pub const TABLE = [_]Entry{
         .description = "OpenAI-compatible HTTP model server CLI (`qsrv`)",
         .closure_files = &manifest.qsrv_files,
         .closure_section = "qsrv_files",
+        .release_range = QUICKSERVE_RANGE,
     },
     .{
         .short_name = "quickdevice",
@@ -79,13 +89,13 @@ pub fn lookup(name: []const u8) ?Entry {
     return null;
 }
 
-/// Expands a first-party short name to a pinned `github:` shorthand spec targeting
-/// the host commit compiled into this `qpk` binary (`qpk_build_opts.host_metal_backend_rev`).
+/// Expands a first-party short name to a `github:` shorthand spec: with its `release_range`, or else
+/// with the host commit compiled into this `qpk` binary (`qpk_build_opts.host_metal_backend_rev`).
 pub fn expandSpecAlloc(allocator: Allocator, entry: Entry) Allocator.Error![]u8 {
     return std.fmt.allocPrint(
         allocator,
         "github:{s}//{s}@{s}",
-        .{ manifest_schema.QUICKSILVER_GITHUB_SLUG, entry.subdir, manifest.defaultHostRev() },
+        .{ manifest_schema.QUICKSILVER_GITHUB_SLUG, entry.subdir, entry.release_range orelse manifest.defaultHostRev() },
     );
 }
 
@@ -103,6 +113,13 @@ pub fn closureEntryAt(repo: []const u8, raw_subdir: []const u8) ?*const Entry {
         if (entry.closure_section != null and std.mem.eql(u8, entry.subdir, subdir)) return entry;
     }
     return null;
+}
+
+/// The first-party package with its own releases that `dep` takes by version, or null.
+pub fn releasedEntryFor(dep: *const manifest.DepSpec) ?*const Entry {
+    if (dep.version == null) return null;
+    const entry = closureEntryFor(dep) orelse return null;
+    return if (entry.release_range != null) entry else null;
 }
 
 /// True when `dep` takes `folder` of this repository.
@@ -144,9 +161,24 @@ test "error-path: expandSpecAlloc" {
     try std.testing.expectEqualStrings(qsrv.package_name, qslv.package_name);
     try std.testing.expectEqualStrings(qsrv.subdir, qslv.subdir);
 
-    const spec = try expandSpecAlloc(a, qsrv);
-    defer a.free(spec);
-    try std.testing.expect(std.mem.startsWith(u8, spec, "github:quicksilver-ai/quicksilver//packages/quickserve@"));
+    const quickserve_yaml = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, "packages/quickserve/quickpack.yaml", a, .limited(64 * 1024));
+    defer a.free(quickserve_yaml);
+    var quickserve = try manifest.Manifest.parseFromYaml(a, quickserve_yaml);
+    defer quickserve.deinit();
+    const released = try std.fmt.allocPrint(a, "github:quicksilver-ai/quicksilver//packages/quickserve@^{s}", .{quickserve.version.?});
+    defer a.free(released);
+    const commit = "github:quicksilver-ai/quicksilver//packages/quickdevice@" ++ comptime manifest.defaultHostRev();
+    for ([_]struct { []const u8, []const u8 }{
+        .{ "qsrv", released },
+        .{ "qslv", released },
+        .{ "quickserve", released },
+        .{ "quickdevice", commit },
+    }) |row| {
+        const spec = try expandSpecAlloc(a, lookup(row[0]).?);
+        defer a.free(spec);
+        try std.testing.expectEqualStrings(row[1], spec);
+    }
+    try std.testing.expectEqual(@as(usize, 4), TABLE.len);
 
     const runs = try qsgate.run(struct {
         fn body(alloc: Allocator, entry: Entry) !void {

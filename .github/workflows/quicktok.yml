@@ -13,6 +13,7 @@ name: Quicktok
       - 'packages/quickdevice/**'
       - 'packages/fsopen/**'
       - 'scripts/quicktok/**'
+      - 'scripts/*qsrv*'
       - 'tools/zigcheck/vendored_json.zig'
       - 'scripts/ci/pins.tsv'
       - 'scripts/ci/fetch-pinned.sh'
@@ -164,6 +165,8 @@ jobs:
           && '[{"runner":"xcode-27","target":"darwin-arm64","host":"Darwin-arm64","zig":"aarch64-macos"},{"runner":"ubuntu-24.04","target":"linux-x86_64","host":"Linux-x86_64","zig":"x86_64-linux"},{"runner":"ubuntu-24.04-arm","target":"linux-arm64","host":"Linux-aarch64","zig":"aarch64-linux"}]'
           || '[{"runner":"ubuntu-24.04","target":"linux-x86_64","host":"Linux-x86_64","zig":"x86_64-linux"},{"runner":"ubuntu-24.04-arm","target":"linux-arm64","host":"Linux-aarch64","zig":"aarch64-linux"}]') }}
     runs-on: ${{ fromJSON(needs.route.outputs.routes)[matrix.target] || fromJSON(needs.route-mac.outputs.routes || '{}')[matrix.target] || matrix.runner }}
+    env:
+      QS_GATE_RECEIPT_FILE: /tmp/qs-gate-receipts-${{ github.run_id }}-${{ github.run_attempt }}-quicktok-verify-${{ matrix.target }}.tsv
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -211,6 +214,9 @@ jobs:
           bash scripts/quicktok/fetch-adapter.sh ./zig-out/bin/qpk
           zig build zigcheck-vendored-json -Dprecompile-metal=false
 
+      - name: Pack qsrv and install it with qpk, without a build
+        run: scripts/ci/run-test scripts/test-qsrv-install.py
+
       - name: Download verified HF golden bundle
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
@@ -232,3 +238,6 @@ jobs:
           zig build quicktok-golden-test -Dquicktok-golden-manifest="$GOLDEN_DIR/golden_manifest.json" --test-timeout 30m
           zig build quickserve quickserve-quicktok-test quickserve-quicktok-tsan-test --test-timeout 30m
           (cd packages/quicktok && zig build test tsan-test golden-test --cache-dir "$RUNNER_TEMP/quicktok-pkg-cache" --test-timeout 30m -Dquicktok-mlx-serve-dir=../../.quickpack/quicktok/.quickpack/libs/mlx_serve_text -Dquicktok-golden-manifest="$GOLDEN_DIR/golden_manifest.json")
+
+      - name: Verify gate-runner receipts
+        run: python3 scripts/check-gate-runners.py --verify-receipts "$QS_GATE_RECEIPT_FILE" --runner ci:quicktok.yml:verify --event "${{ github.event_name }}"

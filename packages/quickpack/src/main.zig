@@ -350,7 +350,7 @@ fn cmdAdd(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
                 "qpk add: --no-install does not download '{s}', so its kind is not known; added as '{s}' (pass --kind to change it)\n",
                 .{ dep.name, dep.kind.sectionPrefix() },
             );
-        } else try applyDeclaredKind(ctx, &m, &dep, .{
+        } else if (spec.short == null) try applyDeclaredKind(ctx, &m, &dep, .{
             .mode = .resolve_add,
             .explicit_ep = explicit_ep,
             .trust_publishers = trust_pubs,
@@ -931,6 +931,7 @@ fn runInstallWithGen(
     }
 
     // Resolve inline specs in memory and write `quickpack.yaml` only after commit.
+    var short_name_resolves = false;
     var inline_proposed: ?[]u8 = null;
     defer if (inline_proposed) |p| allocator.free(p);
     var approved_spec_dep_name: ?[]u8 = null;
@@ -947,7 +948,10 @@ fn runInstallWithGen(
                 return err;
             };
             errdefer dep.deinit(allocator);
-            try applyDeclaredKind(ctx, m, &dep, opts);
+            if (spec.short) |entry| {
+                // The table knows its kind. A version range needs a look at the releases, as in `qpk add`.
+                if (entry.release_range != null) short_name_resolves = true;
+            } else try applyDeclaredKind(ctx, m, &dep, opts);
             if ((try names.getOrPut(allocator, dep.name)).found_existing) return error.DuplicateDependency;
             try filter_names.append(allocator, dep.name);
             if (request != null and request.?.name.len == 0) {
@@ -1150,7 +1154,7 @@ fn runInstallWithGen(
         triple.backend,
         .{
             .allow_update = allow_update,
-            .allow_resolution = allow_resolution or (resolved_weight != null and !offline),
+            .allow_resolution = allow_resolution or short_name_resolves or (resolved_weight != null and !offline),
             .run_builds = effective_run_builds and resolved_weight == null,
             .lock_only = mode == .lock,
             .report_skipped_builds = no_build and mode != .lock,
