@@ -162,11 +162,14 @@ def main():
         for name, command in (("qsrv", "add"), ("qslv", "install"), ("quickserve", "install")):
             env = env_for(f"project-{name}")
             cwd = folder(f"project-{name}")
-            h.run_cmd([qpk, "init", "app"], cwd=cwd, env=env)
+            with open(f"{cwd}/quickpack.yaml", "w", encoding="utf-8") as f:
+                f.write("package:\n  name: app\n  version: 0.1.0\n  license: Apache-2.0\n")
             r = h.run_cmd([qpk, command, name], cwd=cwd, env=env)
             assert "qpk: quickserve: ready-built for " in r.stderr, r.stderr
             check_program(f"{cwd}/.quickpack/libs/quickserve/zig-out/bin/qsrv", env)
             h.run_cmd([qpk, "verify"], cwd=cwd, env=env)
+            # The licences in the archive must not stop a user's own licence check (#2030).
+            h.run_cmd([qpk, "licenses"], cwd=cwd, env=env)
             no_compiler(f"qpk {command} {name}")
         print("PASS 3: qpk add and qpk install take the ready-built release in a project")
 
