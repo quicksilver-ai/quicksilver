@@ -45,6 +45,7 @@ group_rest() {
   scripts/ci/run-test scripts/test-qpk-generation.py "$qpk"
   scripts/ci/run-test scripts/test-qpk-build-mode.py "$qpk"
   scripts/ci/run-test scripts/check-skill-docs.py
+  scripts/ci/run-test scripts/check-installer-curl-flags.py
   scripts/ci/run-test scripts/test-qpk-sources.py
   python3 packages/quickpack/src/gc_test.py "$qpk"
 }

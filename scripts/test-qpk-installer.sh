@@ -962,7 +962,12 @@ case "$mode" in
         exit 0
         ;;
       *)
-        printf '[{"tag_name":"qpk-v%s","draft":false,"prerelease":false}]' "$DL_VERSION" > "$out_file"
+        # Behind an HTTPS proxy, curl prints the answer of the proxy first, unless it gets the flag (#2109).
+        {
+          case " $* " in *" --suppress-connect-headers "*) ;; *) printf 'HTTP/1.1 200 Connection established\r\n\r\n' ;; esac
+          printf 'HTTP/1.1 200 OK\r\n\r\n'
+          printf '[{"tag_name":"qpk-v%s","draft":false,"prerelease":false}]' "$DL_VERSION"
+        } > "$out_file"
         printf '200'
         exit 0
         ;;
@@ -1023,7 +1028,8 @@ if [[ $refusal_status -ne 130 ]]; then wrong_messages+=" $case_name(status $refu
 
 # 7c. Transient HTTP 503 retries in Python and succeeds (without passing --retry to curl);
 #     stops cleanly at key fingerprint check after downloading release.pem (proving both API
-#     resolution and asset fetch retried and succeeded without --retry).
+#     resolution and asset fetch retried and succeeded without --retry). The release list also
+#     arrives behind an HTTPS proxy.
 printf '503_then_200' > "$dl_state/mode"
 rm -f "$dl_state/count"
 case_name=download-503-once
