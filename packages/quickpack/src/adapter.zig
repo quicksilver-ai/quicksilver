@@ -652,7 +652,7 @@ pub const AdapterOverlay = struct {
         return parseFromYamlAt(a, opened.bytes, overlay_path);
     }
 
-    pub fn serializeInto(self: *const AdapterOverlay, w: *std.Io.Writer, a: Allocator, base_indent: []const u8) !void {
+    pub fn serializeInto(self: *const AdapterOverlay, w: *std.Io.Writer, a: Allocator, base_indent: []const u8, use: manifest.TextUse) !void {
         if (self.kind) |s| {
             try w.print("{s}  kind: ", .{base_indent});
             try qsyaml.writeScalar(w, s);
@@ -725,7 +725,7 @@ pub const AdapterOverlay = struct {
             try w.print("{s}  entrypoints:\n", .{base_indent});
             const ep_indent = try std.fmt.allocPrint(a, "{s}  ", .{base_indent});
             defer a.free(ep_indent);
-            try manifest.writeSortedEntrypoints(w, a, &self.entrypoints, ep_indent);
+            try manifest.writeSortedEntrypoints(w, a, &self.entrypoints, ep_indent, use);
         }
         if (self.extra_deps.items.len > 0) {
             const order = try self.sortedExtraDepIndices(a);

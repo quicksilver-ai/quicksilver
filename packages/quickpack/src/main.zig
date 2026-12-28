@@ -203,7 +203,7 @@ fn cmdInit(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
             .script_text = script_cmd,
         });
     }
-    const base_yaml = try m.serialize(allocator);
+    const base_yaml = try m.fileTextAlloc(allocator);
     defer allocator.free(base_yaml);
     const full_yaml = try std.fmt.allocPrint(allocator, "{s}{s}", .{ base_yaml, INIT_ENTRYPOINTS_COMMENT });
     defer allocator.free(full_yaml);
@@ -369,7 +369,7 @@ fn cmdAdd(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     _ = m.removeDep(dep.name);
     try m.addDep(allocator, dep);
     dep_owned = false;
-    const proposed = try m.serialize(allocator);
+    const proposed = try m.fileTextAlloc(allocator);
     defer allocator.free(proposed);
     if (no_install) {
         try gen.writeManifest(proposed);
@@ -479,7 +479,7 @@ fn cmdRemove(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
         return error.NotFound;
     };
     _ = m.removeDep(effective_name);
-    const proposed = try m.serialize(allocator);
+    const proposed = try m.fileTextAlloc(allocator);
     defer allocator.free(proposed);
     const resolution = @import("resolution.zig");
     const lock_policy = lock_reader.policyFor(.remove);
@@ -973,7 +973,7 @@ fn runInstallWithGen(
             try m.addDep(allocator, dep);
         }
         if (request == null) {
-            inline_proposed = try m.serialize(allocator);
+            inline_proposed = try m.fileTextAlloc(allocator);
         }
     }
 
@@ -1533,7 +1533,7 @@ fn cmdResolve(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
         try w.writeByte('\n');
     }
     if (resolved.build) |*bc| {
-        try bc.writeYamlField(w, "", "build");
+        try bc.writeYamlField(w, "", "build", .file);
     }
     const out = try aw.toOwnedSlice();
     defer allocator.free(out);
@@ -4287,7 +4287,7 @@ fn runPatchOp(ctx: *Ctx, op: patch_command.Op, parsed: *const cli_args.Parsed) a
         errdefer if (!manifest_renamed) {
             if (res.created_path) |cp| fsopen.deleteRelTreeBestEffort(ctx.gpa, cp);
         };
-        const proposed = try project.serialize(ctx.gpa);
+        const proposed = try project.fileTextAlloc(ctx.gpa);
         defer ctx.gpa.free(proposed);
         try fetcher.checkpoint("enospc:manifest-write");
         try gen.writeManifestTracked(proposed, &manifest_renamed);

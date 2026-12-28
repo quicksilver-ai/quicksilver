@@ -1023,6 +1023,15 @@ fn scanPlain(
     return .{ .prefix = raw, .end_pos = raw.len, .hit_comment = false };
 }
 
+/// Characters that a plain scalar inside `[...]` or `{...}` may not hold. The parser and
+/// `writeFlowScalar` both ask here.
+fn isFlowIndicator(c: u8) bool {
+    return switch (c) {
+        ',', '[', ']', '{', '}', ':' => true,
+        else => false,
+    };
+}
+
 fn validatePlainScalar(s: []const u8, in_flow: bool, line: usize, col: usize, diag: ?*Diagnostic) Error!void {
     if (s.len == 0) {
         setDiag(diag, line, col, null, "empty plain scalar");
@@ -1049,14 +1058,9 @@ fn validatePlainScalar(s: []const u8, in_flow: bool, line: usize, col: usize, di
             setDiag(diag, line, col + idx, null, "': ' is forbidden inside plain scalar");
             return Error.InvalidYaml;
         }
-        if (in_flow) {
-            switch (c) {
-                ',', '[', ']', '{', '}', ':' => {
-                    setDiag(diag, line, col + idx, null, "flow indicator or ':' forbidden in flow plain scalar");
-                    return Error.InvalidYaml;
-                },
-                else => {},
-            }
+        if (in_flow and isFlowIndicator(c)) {
+            setDiag(diag, line, col + idx, null, "flow indicator or ':' forbidden in flow plain scalar");
+            return Error.InvalidYaml;
         }
     }
 }
@@ -2236,6 +2240,12 @@ pub fn writeScalar(w: anytype, s: []const u8) !void {
     } else {
         try w.writeAll(s);
     }
+}
+
+/// `writeScalar` for an item inside `[...]` or `{...}`, where a plain scalar may hold less.
+pub fn writeFlowScalar(w: anytype, s: []const u8) !void {
+    for (s) |c| if (isFlowIndicator(c)) return writeQuotedString(w, s);
+    try writeScalar(w, s);
 }
 
 test {
