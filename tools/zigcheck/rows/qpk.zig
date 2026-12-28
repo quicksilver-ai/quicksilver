@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Row family `qpk` (QPK-1, QPK-4, QPK-TARGET-1, QPK-LOCK-1, QPK-LOCK-2, QPK-LOCK-3, QPK-STORE-1, QPK-STORE-2, QPK-STORE-3, QPK-ARGV-1, QPK-CMD-1, QPK-MANIFEST-1, QPK-MANIFEST-2) and its tests.
+//! Row family `qpk` (QPK-1, QPK-4, QPK-TARGET-1, QPK-LOCK-1, QPK-LOCK-2, QPK-LOCK-3, QPK-STORE-1, QPK-STORE-2, QPK-STORE-3, QPK-ARGV-1, QPK-CMD-1, QPK-MANIFEST-1, QPK-MANIFEST-2, QPK-MANIFEST-3) and its tests.
 
 const root = @import("../root.zig");
 const Row = root.Row;
@@ -495,6 +495,37 @@ pub const rows = [_]Row{
             .{ .path = "packages/quickpack/src/manifest_edit.zig" },
         },
         .rule = .{ .names_only_in_owners = .{ .names = &.{.{ .exact = "writeManifestTracked" }} } },
+    },
+    // #2054: nobody replaces `quickpack.yaml` past `manifest_edit.write`. `createNewFile` is free: it
+    // never touches a file that exists.
+    .{
+        .id = "QPK-MANIFEST-3",
+        .added_by = "manifest-edit-2054",
+        .scope = &.{"packages/quickpack/src/"},
+        .include_tests = false,
+        .allow = &.{
+            .{
+                .site = .{ .path = "packages/quickpack/src/main.zig", .decl = "cmdInit" },
+                .name = "replaceFile",
+                .reason = "`qpk init --force`: the person asks for a new file",
+                .remover = "none: there is no text to keep",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/adapter.zig", .decl = "writeStandaloneManifest" },
+                .name = "replaceFile",
+                .reason = "`qpk adapt --write` over an old file: the person asks for a new one",
+                .remover = "none: there is no text to keep",
+            },
+        },
+        .rule = .{ .no_call_with_arg = .{
+            .callees = &.{
+                .{ .name = "replaceFile", .arg_index = 2 },
+                .{ .name = "replaceFileTracked", .arg_index = 2 },
+                .{ .name = "replaceFileChunks", .arg_index = 2 },
+                .{ .name = "appendChunks", .arg_index = 2 },
+            },
+            .arg_names = &.{ "MANIFEST_FILE", "quickpack.yaml" },
+        } },
     },
     // #2041: the raw text of a command stays in `manifest.zig`. Everybody else prints the view with `{f}`.
     .{
@@ -999,6 +1030,30 @@ test "QPK-MANIFEST-2: only manifest_edit writes a new text into quickpack.yaml" 
         var r = try zc.checkSource(a, case[0], source, &single, th.NO_ALLOW);
         defer r.deinit(a);
         try std.testing.expectEqual(case[1], r.findings.items.len);
+    }
+}
+
+test "QPK-MANIFEST-3: a direct replace of quickpack.yaml is refused in every file" {
+    const std = @import("std");
+    const zc = @import("../root.zig");
+    const th = @import("../tests.zig");
+    const a = std.testing.allocator;
+    const row = th.findLiveRow("QPK-MANIFEST-3") orelse return error.MissingRow;
+    const single = [_]zc.Row{row};
+    for ([_]struct { []const u8, usize }{
+        .{ "fn f(a: anytype, fd: i32, text: []const u8) !void { try fsopen.replaceFile(a, fd, manifest.MANIFEST_FILE, text, .{}); }\n", 1 },
+        .{ "fn f(a: anytype, fd: i32, text: []const u8) !void { try fsopen.replaceFileTracked(a, fd, \"quickpack.yaml\", text, .{}, r); }\n", 1 },
+        .{ "fn f(a: anytype, fd: i32, text: []const u8) !void { try fsopen.replaceFile(a, fd, manifest.LOCK_FILE, text, .{}); }\n", 0 },
+        .{ "fn f(a: anytype, fd: i32, text: []const u8) !void { _ = try fsopen.createNewFile(a, fd, manifest.MANIFEST_FILE, text); }\n", 0 },
+    }) |case| {
+        try th.expectCleanParse(a, case[0]);
+        for ([_][]const u8{ "patch_command.zig", "manifest_edit.zig", "main.zig" }) |file| {
+            const path = try std.fmt.allocPrint(a, "packages/quickpack/src/{s}", .{file});
+            defer a.free(path);
+            var r = try zc.checkSource(a, path, case[0], &single, th.NO_ALLOW);
+            defer r.deinit(a);
+            try std.testing.expectEqual(case[1], r.findings.items.len);
+        }
     }
 }
 
