@@ -136,6 +136,11 @@ pub const PREFILL_MATMUL_PLASM63_SPECS = [_]PrefillMatmulSingleChipSpec{
     .{ .entry = "pf_gemm_bf16_router_c2048", .k = 2048, .weight_fmt = .bf16, .n_segs = 1, .seg_n = .{ 256, 0, 0 }, .ldy_elems = 0, .epilogue = .f32_linear, .kernarg_bytes = 32, .grid_wg = 256, .max_chunk = 2048, .rel_path = "kernels/gfx1151/pf_gemm_bf16_router_c2048.s", .asm_src = @embedFile("kernels/gfx1151/pf_gemm_bf16_router_c2048.s") },
     .{ .entry = "pf_gemm_bf16_ple_c2048", .k = 2048, .weight_fmt = .bf16, .n_segs = 2, .seg_n = .{ 8192, 2048, 0 }, .ldy_elems = 0, .epilogue = .f32_linear, .kernarg_bytes = 48, .grid_wg = 10240, .max_chunk = 2048, .rel_path = "kernels/gfx1151/pf_gemm_bf16_ple_c2048.s", .asm_src = @embedFile("kernels/gfx1151/pf_gemm_bf16_ple_c2048.s") },
     .{ .entry = "pf_gemm_bf16_indexer_c2048", .k = 2048, .weight_fmt = .bf16, .n_segs = 2, .seg_n = .{ 512, 128, 0 }, .ldy_elems = 0, .epilogue = .f32_linear, .kernarg_bytes = 48, .grid_wg = 640, .max_chunk = 2048, .rel_path = "kernels/gfx1151/pf_gemm_bf16_indexer_c2048.s", .asm_src = @embedFile("kernels/gfx1151/pf_gemm_bf16_indexer_c2048.s") },
+    // Upstream blk.40 MTP Q5_K c2048 (gfx1151, Wave 2C)
+    .{ .entry = "pf_gemm_mtp_eh_c2048", .k = 4096, .weight_fmt = .gguf_q5_k, .n_segs = 1, .seg_n = .{ 2048, 0, 0 }, .ldy_elems = 0, .epilogue = .f32_linear, .kernarg_bytes = 32, .grid_wg = 1024, .max_chunk = 2048, .rel_path = "kernels/gfx1151/pf_gemm_mtp_eh_c2048.s", .asm_src = @embedFile("kernels/gfx1151/pf_gemm_mtp_eh_c2048.s") },
+    .{ .entry = "pf_gemm_mtp_hc_dn_c2048", .k = 8192, .weight_fmt = .gguf_q5_k, .n_segs = 1, .seg_n = .{ 260, 0, 0 }, .ldy_elems = 0, .epilogue = .f32_linear, .kernarg_bytes = 32, .grid_wg = 320, .max_chunk = 2048, .rel_path = "kernels/gfx1151/pf_gemm_mtp_hc_dn_c2048.s", .asm_src = @embedFile("kernels/gfx1151/pf_gemm_mtp_hc_dn_c2048.s") },
+    .{ .entry = "pf_gemm_mtp_hc_up_c2048", .k = 256, .weight_fmt = .gguf_q5_k, .n_segs = 1, .seg_n = .{ 8192, 0, 0 }, .ldy_elems = 0, .epilogue = .f32_linear, .kernarg_bytes = 32, .grid_wg = 4096, .max_chunk = 2048, .rel_path = "kernels/gfx1151/pf_gemm_mtp_hc_up_c2048.s", .asm_src = @embedFile("kernels/gfx1151/pf_gemm_mtp_hc_up_c2048.s") },
+    .{ .entry = "pf_gemm_mtp_kv_c2048", .k = 2048, .weight_fmt = .gguf_q5_k, .n_segs = 2, .seg_n = .{ 512, 512, 0 }, .ldy_elems = 0, .epilogue = .f32_linear, .kernarg_bytes = 48, .grid_wg = 512, .max_chunk = 2048, .rel_path = "kernels/gfx1151/pf_gemm_mtp_kv_c2048.s", .asm_src = @embedFile("kernels/gfx1151/pf_gemm_mtp_kv_c2048.s") },
 };
 
 pub const PrefillMatmulSpec = struct {
@@ -633,6 +638,86 @@ pub const DECODE_MATMUL_SPECS = [_]DecodeMatmulSpec{
     .{ .entry = "k_lmhead_q4_0_b1_r128", .kernarg_kind = .lmhead_r128, .kernarg_bytes = 48, .lds_bytes = 1024, .wg_size = 64, .gfx1151_rel = "kernels/gfx1151/k_lmhead_q4_0_b1_r128.s", .gfx1201_rel = "kernels/gfx1201/k_lmhead_q4_0_b1_r128.s", .gfx1151_asm = @embedFile("kernels/gfx1151/k_lmhead_q4_0_b1_r128.s"), .gfx1201_asm = @embedFile("kernels/gfx1201/k_lmhead_q4_0_b1_r128.s") },
 };
 
+/// 48-byte kernarg ABI for `k_gemv_bf16` (`ROCm/plasm` `63fd4bb`, `gfx1151`):
+/// FP32 `x` x BF16 `W [M, K]` -> FP32 `y [n_tok, M]` for arbitrary `1 <= n_tok <= 8` (`y_stride == 0` => 1 token).
+pub const DecodeGemvBf16Plasm63Kernarg = extern struct {
+    y_base: u64,
+    w_ptr: u64,
+    x_base: u64,
+    m: u32,
+    k: u32,
+    y_stride: u32,
+    x_stride: u32,
+    n_tok: u32,
+    reserved: u32 = 0,
+};
+
+/// 72-byte kernarg ABI for `k_gemv_q8_b4_k256` (`ROCm/plasm` `63fd4bb`, `gfx1151`, `B = 4` fused HC up+mix):
+/// fuses `scale_silu(lo)` + `W_up [8192, 256] Q8_0` GEMV + `0.25 * sum_c xn[c]*sig(gate[c])` + inline Q8_1 `cur_q8`.
+pub const DecodeHcUpMixB4Plasm63Kernarg = extern struct {
+    unused_y: u64 = 0,
+    w_up_q8_0: u64,
+    hc_lo_inj: u64,
+    m: u32 = 8192,
+    k: u32 = 256,
+    unused_y_stride: u32 = 0,
+    lo_stride: u32 = 2048,
+    n_tok: u32 = 4,
+    reserved: u32 = 0,
+    xn: u64,
+    cur: u64,
+    cur_q8: u64,
+};
+
+pub const DecodeMatmulSingleChipSpec = struct {
+    entry: []const u8,
+    kernarg_bytes: u32,
+    lds_bytes: u32,
+    wg_size: u16,
+    rel_path: []const u8,
+    asm_src: []const u8,
+};
+
+/// 56-byte kernarg ABI for `k_lmh_screen_b1` (`ROCm/plasm` `63fd4bb`, `gfx1151`, `B = 1` MTP 64K draft-only head screen;
+/// drafts are always verified by the exact full-vocab target LM head).
+pub const LmhScreenB1Kernarg = extern struct {
+    scores_t: u64,
+    chunk_max: u64,
+    screen_s: u64,
+    x_q8_1: u64,
+    m: u32,
+    k_rank: u32,
+    sync_buf: u64,
+    group_stride: u32,
+    pad: u32 = 0,
+};
+
+/// 64-byte kernarg ABI for `k_lmh_pick` (`ROCm/plasm` `63fd4bb`, `gfx1151`, draft-only Q4_0 candidate scorer for `k_lmh_screen_b1`).
+pub const LmhPickKernarg = extern struct {
+    partials_val: u64,
+    partials_idx: u64,
+    w_q4_0: u64,
+    x_q8_1: u64,
+    scores_t: u64,
+    chunk_max: u64,
+    m: u32,
+    n_chunks: u32,
+    sync_buf: u64,
+};
+
+/// Modern `ROCm/plasm` `63fd4bb` `gfx1151` decode GEMV & MTP 64K draft-only LM-head screen kernels (Waves 2A–2R).
+pub const DECODE_MATMUL_PLASM63_SPECS = [_]DecodeMatmulSingleChipSpec{
+    .{ .entry = "k_gemv_bf16", .kernarg_bytes = 48, .lds_bytes = 0, .wg_size = 32, .rel_path = "kernels/gfx1151/k_gemv_bf16.s", .asm_src = @embedFile("kernels/gfx1151/k_gemv_bf16.s") },
+    .{ .entry = "k_gemv_q8_b4_k256", .kernarg_bytes = 72, .lds_bytes = 3328, .wg_size = 256, .rel_path = "kernels/gfx1151/k_gemv_q8_b4_k256.s", .asm_src = @embedFile("kernels/gfx1151/k_gemv_q8_b4_k256.s") },
+    .{ .entry = "k_dec_q8hc_k8192", .kernarg_bytes = 48, .lds_bytes = 128, .wg_size = 256, .rel_path = "kernels/gfx1151/k_dec_q8hc_k8192.s", .asm_src = @embedFile("kernels/gfx1151/k_dec_q8hc_k8192.s") },
+    .{ .entry = "k_gemv_q4_0_b4_fast", .kernarg_bytes = 48, .lds_bytes = 0, .wg_size = 64, .rel_path = "kernels/gfx1151/k_gemv_q4_0_b4_fast.s", .asm_src = @embedFile("kernels/gfx1151/k_gemv_q4_0_b4_fast.s") },
+    .{ .entry = "k_lmh_screen_b1", .kernarg_bytes = 56, .lds_bytes = 128, .wg_size = 128, .rel_path = "kernels/gfx1151/k_lmh_screen_b1.s", .asm_src = @embedFile("kernels/gfx1151/k_lmh_screen_b1.s") },
+    .{ .entry = "k_lmh_pick", .kernarg_bytes = 64, .lds_bytes = 0, .wg_size = 32, .rel_path = "kernels/gfx1151/k_lmh_pick.s", .asm_src = @embedFile("kernels/gfx1151/k_lmh_pick.s") },
+    .{ .entry = "k_gemv_bf16_b4_fast", .kernarg_bytes = 48, .lds_bytes = 64, .wg_size = 128, .rel_path = "kernels/gfx1151/k_gemv_bf16_b4_fast.s", .asm_src = @embedFile("kernels/gfx1151/k_gemv_bf16_b4_fast.s") },
+    .{ .entry = "k_gemv_q5k_b4", .kernarg_bytes = 48, .lds_bytes = 0, .wg_size = 32, .rel_path = "kernels/gfx1151/k_gemv_q5k_b4.s", .asm_src = @embedFile("kernels/gfx1151/k_gemv_q5k_b4.s") },
+    .{ .entry = "k_head_pick_toph", .kernarg_bytes = 48, .lds_bytes = 8208, .wg_size = 64, .rel_path = "kernels/gfx1151/k_head_pick_toph.s", .asm_src = @embedFile("kernels/gfx1151/k_head_pick_toph.s") },
+};
+
 comptime {
     @setEvalBranchQuota(15_000_000);
     if (@sizeOf(DecodeGemvB1Kernarg) != 32) @compileError("DecodeGemvB1Kernarg must be 32 bytes");
@@ -640,6 +725,16 @@ comptime {
     if (@sizeOf(DecodeShexpGuB8Kernarg) != 48) @compileError("DecodeShexpGuB8Kernarg must be 48 bytes");
     if (@sizeOf(DecodeHcUpMixB8Kernarg) != 48) @compileError("DecodeHcUpMixB8Kernarg must be 48 bytes");
     if (@sizeOf(DecodeLmheadR128Kernarg) != 48) @compileError("DecodeLmheadR128Kernarg must be 48 bytes");
+    if (@sizeOf(DecodeGemvBf16Plasm63Kernarg) != 48) @compileError("DecodeGemvBf16Plasm63Kernarg must be 48 bytes");
+    if (@offsetOf(DecodeGemvBf16Plasm63Kernarg, "n_tok") != 0x28) @compileError("DecodeGemvBf16Plasm63Kernarg n_tok offset mismatch");
+    if (@sizeOf(DecodeHcUpMixB4Plasm63Kernarg) != 72) @compileError("DecodeHcUpMixB4Plasm63Kernarg must be 72 bytes");
+    if (@offsetOf(DecodeHcUpMixB4Plasm63Kernarg, "xn") != 0x30) @compileError("DecodeHcUpMixB4Plasm63Kernarg xn offset mismatch");
+    if (@offsetOf(DecodeHcUpMixB4Plasm63Kernarg, "cur_q8") != 0x40) @compileError("DecodeHcUpMixB4Plasm63Kernarg cur_q8 offset mismatch");
+    if (@sizeOf(LmhScreenB1Kernarg) != 56) @compileError("LmhScreenB1Kernarg must be 56 bytes");
+    if (@offsetOf(LmhScreenB1Kernarg, "sync_buf") != 0x28) @compileError("LmhScreenB1Kernarg sync_buf offset mismatch");
+    if (@offsetOf(LmhScreenB1Kernarg, "group_stride") != 0x30) @compileError("LmhScreenB1Kernarg group_stride offset mismatch");
+    if (@sizeOf(LmhPickKernarg) != 64) @compileError("LmhPickKernarg must be 64 bytes");
+    if (@offsetOf(LmhPickKernarg, "sync_buf") != 0x38) @compileError("LmhPickKernarg sync_buf offset mismatch");
     const all_contracts = hsaco.parseAsmContractsComptime(ASM_CONTRACTS_MANIFEST);
     for (PREFILL_MATMUL_SPECS) |spec| {
         const c11 = hsaco.findAsmContractComptime(all_contracts, spec.gfx1151_rel);
@@ -668,6 +763,13 @@ comptime {
         if (!std.mem.eql(u8, c.entry, spec.entry)) @compileError("plasm63 asm_contracts.tsv entry mismatch");
         if (c.kernarg_bytes != spec.kernarg_bytes) @compileError("plasm63 asm_contracts.tsv kernarg_bytes mismatch");
         if (!c.fp_mode.isPreciseCompatible()) @compileError("plasm63 asm_contracts.tsv fp_mode is not precise-compatible");
+    }
+    for (DECODE_MATMUL_PLASM63_SPECS) |spec| {
+        const c = hsaco.findAsmContractComptime(all_contracts, spec.rel_path);
+        if (!std.mem.eql(u8, c.entry, spec.entry)) @compileError("plasm63 decode asm_contracts.tsv entry mismatch");
+        if (c.kernarg_bytes != spec.kernarg_bytes) @compileError("plasm63 decode asm_contracts.tsv kernarg_bytes mismatch");
+        if (c.lds_bytes != spec.lds_bytes) @compileError("plasm63 decode asm_contracts.tsv lds_bytes mismatch");
+        if (!c.fp_mode.isPreciseCompatible()) @compileError("plasm63 decode asm_contracts.tsv fp_mode is not precise-compatible");
     }
 }
 
@@ -1207,13 +1309,14 @@ pub fn decodeLmheadR128Ref(
 
 // ── Tests: Manifest, Provenance (all 62 .s blobs + mutants), and CPU Reference Checks ──
 
-test "quickgroup-rdna-matmul: manifests, 90 contracts (74 dual-chip + 16 plasm63), and provenance + tampered mutants" {
+test "quickgroup-rdna-matmul: manifests, 103 contracts (74 dual-chip + 20 pf + 9 dec/draft-lmh plasm63), and provenance + tampered mutants" {
     const a = std.testing.allocator;
     try std.testing.expectEqual(@as(usize, 23), PREFILL_MATMUL_SPECS.len);
     try std.testing.expectEqual(@as(usize, 14), DECODE_MATMUL_SPECS.len);
-    try std.testing.expectEqual(@as(usize, 16), PREFILL_MATMUL_PLASM63_SPECS.len);
+    try std.testing.expectEqual(@as(usize, 20), PREFILL_MATMUL_PLASM63_SPECS.len);
+    try std.testing.expectEqual(@as(usize, 9), DECODE_MATMUL_PLASM63_SPECS.len);
 
-    var blobs: [(PREFILL_MATMUL_SPECS.len + DECODE_MATMUL_SPECS.len) * 2 + PREFILL_MATMUL_PLASM63_SPECS.len]hsaco.ProvenanceBlob = undefined;
+    var blobs: [(PREFILL_MATMUL_SPECS.len + DECODE_MATMUL_SPECS.len) * 2 + PREFILL_MATMUL_PLASM63_SPECS.len + DECODE_MATMUL_PLASM63_SPECS.len]hsaco.ProvenanceBlob = undefined;
     var idx: usize = 0;
     for (PREFILL_MATMUL_SPECS) |spec| {
         try std.testing.expectEqual(
@@ -1244,6 +1347,14 @@ test "quickgroup-rdna-matmul: manifests, 90 contracts (74 dual-chip + 16 plasm63
         idx += 1;
     }
     for (PREFILL_MATMUL_PLASM63_SPECS) |spec| {
+        try std.testing.expectEqual(
+            common_header.backends_tsv.UnitMathMode.precise,
+            try common_header.backends_tsv.lookupMathMode(BACKENDS_MANIFEST, spec.rel_path),
+        );
+        blobs[idx] = .{ .local_path = spec.rel_path, .bytes = spec.asm_src };
+        idx += 1;
+    }
+    for (DECODE_MATMUL_PLASM63_SPECS) |spec| {
         try std.testing.expectEqual(
             common_header.backends_tsv.UnitMathMode.precise,
             try common_header.backends_tsv.lookupMathMode(BACKENDS_MANIFEST, spec.rel_path),

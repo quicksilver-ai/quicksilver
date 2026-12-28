@@ -47,6 +47,10 @@ UP_GFX1151_MATMUL = [
     "pf_gemm_bf16_router_c2048",
     "pf_gemm_bf16_ple_c2048",
     "pf_gemm_bf16_indexer_c2048",
+    "pf_gemm_mtp_eh_c2048",
+    "pf_gemm_mtp_hc_dn_c2048",
+    "pf_gemm_mtp_hc_up_c2048",
+    "pf_gemm_mtp_kv_c2048",
 ]
 
 UP_GFX1151_MOE = [

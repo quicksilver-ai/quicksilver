@@ -798,10 +798,11 @@ int main(int argc, char **argv) {
     if (argc < 2) { fprintf(stderr, "Usage: %s <wave1a_gfx1151.hsaco>\n", argv[0]); return 2; }
     HsaCtx ctx;
     hsa_ctx_init(&ctx, argv[1]);
-    printf("=== WAVE 1A + 1.5 GFX1151 DIRECT-ROCr HSA PARITY (24 KERNELS, C=2048/2011, C=1..16384 ROUTE, ALL 3 MOE PAIRS AT C=8192) ===\n");
+    printf("=== WAVE 1A + 1.5 + 2C GFX1151 DIRECT-ROCr HSA PARITY (28 KERNELS, C=2048/2011, MTP Q5_K, C=1..16384 ROUTE, ALL 3 MOE PAIRS AT C=8192) ===\n");
 
     int n_gdn[] = { 12288 }, n_qsa[] = { 8192, 512, 512 }, n_out[] = { 2048 }, n_shgu[] = { 512, 512 };
-    int n_ba[] = { 64 }, n_hcdn[] = { 260 }, n_rtr[] = { 256 }, n_ple[] = { 8192, 2048 }, n_idx[] = { 512, 128 };
+    int n_ba[] = { 64 }, n_hcdn[] = { 260 }, n_hcup[] = { 8192 }, n_mtpkv[] = { 512, 512 };
+    int n_rtr[] = { 256 }, n_ple[] = { 8192, 2048 }, n_idx[] = { 512, 128 };
     const int cs[2] = { 2048, 2011 };
 
     // 1. Upstream Q4_0 FP16 WMMA c2048 (5 kernels, C=2048 & C=2011)
@@ -842,6 +843,15 @@ int main(int argc, char **argv) {
         test_bf16(&ctx, "pf_gemm_bf16_indexer_c2048", C, 2, n_idx, 640);
     }
 
+    // 4b. Wave 2C blk.40 MTP Q5_K c2048 (4 kernels, C=2048 & C=2011)
+    for (int ci = 0; ci < 2; ci++) {
+        int C = cs[ci];
+        test_dense(&ctx, "pf_gemm_mtp_eh_c2048",    C, 4096, FMT_Q5_K, 1, n_out,   0, 0, 0, 1024, 1.0f, 1e-4, 1e-4);
+        test_dense(&ctx, "pf_gemm_mtp_hc_dn_c2048", C, 8192, FMT_Q5_K, 1, n_hcdn,  0, 0, 0, 320,  1.0f, 1e-4, 1e-4);
+        test_dense(&ctx, "pf_gemm_mtp_hc_up_c2048", C, 256,  FMT_Q5_K, 1, n_hcup,  0, 0, 0, 4096, 1.0f, 1e-4, 1e-4);
+        test_dense(&ctx, "pf_gemm_mtp_kv_c2048",    C, 2048, FMT_Q5_K, 2, n_mtpkv, 0, 0, 0, 512,  1.0f, 1e-4, 1e-4);
+    }
+
     // 5. Wave 1.5 MoE routing kernels (pf_moe_topk + pf_moe_group, C=1..16384, ties, bit-exact, planted swap)
     test_moe_topk_and_group(&ctx);
 
@@ -856,7 +866,7 @@ int main(int argc, char **argv) {
     // 7. Mandatory planted negative checks (wrong kernel + late-row single-element tamper)
     test_planted_mutants(&ctx);
 
-    printf("ALL 24 WAVE 1A + 1.5 GFX1151 KERNELS (C=2048/2011, C=1..16384 ROUTE, ALL 3 MOE PAIRS AT C=8192) PASSED!\n");
+    printf("ALL 28 WAVE 1A + 1.5 + 2C GFX1151 KERNELS (C=2048/2011, MTP Q5_K, C=1..16384 ROUTE, ALL 3 MOE PAIRS AT C=8192) PASSED!\n");
     hsa_shut_down();
     return 0;
 }

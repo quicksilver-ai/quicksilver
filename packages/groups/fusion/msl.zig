@@ -37,6 +37,7 @@ pub const MOE_GROUP_DEDUP_ENTRIES = [_][:0]const u8{
 pub const HEAD_PICK_ENTRIES = [_][:0]const u8{
     "qs_fusion_head_pick_toph_f32",
     "qs_fusion_head_pick_top4x64_f32",
+    "qs_fusion_embed_q5k_idx_f32",
 };
 
 pub const RDNA_DECODE_OPS_ENTRIES = [_][:0]const u8{
@@ -49,7 +50,6 @@ pub const RDNA_QWEN4_AUX_MSL: []const u8 = common_header.inlineHeaderStatic(
     common_header.assembleStaticUnit(common_header.QS_KERNEL_HEADER_PATH, common_header.QS_KERNEL_HEADER, RDNA_QWEN4_AUX_SOURCE),
     .{ .marker = rdna_qwen4_aux_abi.HEADER_MARKER, .path = rdna_qwen4_aux_abi.HEADER_PATH, .source = rdna_qwen4_aux_abi.PORTABLE_HEADER },
 ).source;
-
 
 pub const RDNA_QWEN4_AUX_ENTRIES = [_][:0]const u8{
     "qs_fusion_init_hc_f32",

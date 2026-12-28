@@ -1,3 +1,5 @@
+// Copyright (C) 2026 Advanced Micro Devices, Inc.
+// SPDX-License-Identifier: MIT
 // SPDX-License-Identifier: Apache-2.0
 // Lifted from ROCm/plasm 03a86340 (arch/gfx1201/engines/qwen4/kernels/k_gemv_bf16_b8_fast.asm) for gfx1151
 // Verified via plasm_isa.py + LLVM 19.1.1 (vopd_llvm19_splits=0)
