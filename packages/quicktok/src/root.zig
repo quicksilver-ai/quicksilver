@@ -2062,9 +2062,10 @@ pub const Tokenizer = struct {
                             try pending_bytes.append(allocator, b);
                             continue;
                         }
-                        if (pending_bytes.items.len > 0) {
-                            try flushByteFallbackRun(allocator, &fused, &pending_bytes, self.meta.decoder_replace_metaspace and !self.meta.decoder_replace_before_byte_fallback);
-                        }
+                    }
+                    // Every other token ends the run of bytes, an added token too.
+                    if (pending_bytes.items.len > 0) {
+                        try flushByteFallbackRun(allocator, &fused, &pending_bytes, self.meta.decoder_replace_metaspace and !self.meta.decoder_replace_before_byte_fallback);
                     }
 
                     if (self.meta.decoder_replace_metaspace and !self.added_token_ids.contains(id)) {
