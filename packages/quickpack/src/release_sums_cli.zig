@@ -8,7 +8,6 @@
 
 const std = @import("std");
 const fsopen = @import("fsopen");
-const manifest = @import("manifest.zig");
 const publish_release = @import("publish_release.zig");
 const release_sums = @import("release_sums.zig");
 const tools = @import("tools.zig");
@@ -70,7 +69,7 @@ pub fn main(init: std.process.Init) !void {
     defer seen.deinit(gpa);
 
     for (file_names.items) |name| {
-        if (!manifest.isSafeReleaseAssetName(name)) {
+        if (!release_sums.isSafeSumsAssetName(name)) {
             std.debug.print("qpk-release-sums: unsafe asset filename '{s}'\n", .{name});
             return error.InvalidArgs;
         }
@@ -114,6 +113,7 @@ pub fn main(init: std.process.Init) !void {
             sums_path,
             sig_path,
             release_pem_path,
+            "qpk-release-sums",
             tool_env,
         );
     }

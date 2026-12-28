@@ -301,7 +301,7 @@ assert want_commit in meta_text, f"quicksilver commit {want_commit} missing from
 try:
     mlx._check_macos_min("27.1")
     raise AssertionError("expected macOS 27.1 refusal")
-except RuntimeError as exc:
+except ImportError as exc:
     assert "requires macOS 27.2 or newer" in str(exc) and "27.1" in str(exc), str(exc)
 
 a = mx.array([1.0, 2.0, 3.0], dtype=mx.float32)

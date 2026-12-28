@@ -2979,6 +2979,7 @@ pub fn publishPackageRelease(
                 sums_path_ref,
                 sig_path,
                 release_pem_path,
+                "qpk publish",
                 opts.tool_env,
             ) catch |err| return switch (err) {
                 release_sums.PemSignError.OutOfMemory => error.OutOfMemory,
@@ -4311,4 +4312,8 @@ test "error-path: validatePublishSigningKeyForRepo" {
         }
     }.call, .{pem_path});
     try std.testing.expect(runs >= 1);
+}
+
+test {
+    _ = release_sums;
 }

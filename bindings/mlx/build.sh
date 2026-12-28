@@ -212,7 +212,7 @@ def _check_macos_min(raw_version=None):
     while len(parts) < 2:
         parts.append(0)
     if (parts[0], parts[1]) < _MIN_MACOS:
-        raise RuntimeError(
+        raise ImportError(
             f"mlx ${version} requires macOS ${macos_min} or newer (this Mac has macOS {raw_version})."
         )
 

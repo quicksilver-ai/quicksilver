@@ -149,6 +149,16 @@ for pv in "${py_versions[@]}"; do
   own_files+=("$whl" "${whl}.meta.json" "${whl}.sha256")
 done
 
+# Check explicitly for wheel version/build-number mismatch against the tag before stray-file checks.
+for path in "$dist"/mlx-*.whl; do
+  [[ -e "$path" ]] || continue
+  name="${path##*/}"
+  if [[ "$name" != mlx-"${qs_version}"-* ]]; then
+    echo "prepare-mlx-wheel-release: wheel '$name' version/build number disagrees with tag '$tag' (expected mlx-${qs_version}-...)" >&2
+    exit 1
+  fi
+done
+
 # Fail closed on any stray file in dist.
 for path in "$dist"/*; do
   [[ -e "$path" ]] || continue
@@ -163,19 +173,22 @@ for path in "$dist"/*; do
 done
 
 # Verify every wheel's ZIP/PEP 427 RECORD integrity, WHEEL tag, METADATA, .meta.json receipt,
-# optional .whl.sha256 sidecar, and the mandatory omlx-suite-receipt.json.
-python3 - "$dist" "$qs_version" "$qs_build" "$plat_tag" "$macos_min" "$commit_sha" "$omlx_receipt" "${wheels[@]}" <<'PY'
+# macOS 27.2 guard, optional .whl.sha256 sidecar, and the mandatory omlx-suite-receipt.json.
+python3 - "$dist" "$repo_root" "$qs_version" "$qs_build" "$plat_tag" "$macos_min" "$commit_sha" "$omlx_receipt" "${wheels[@]}" <<'PY'
 import base64
 import hashlib
 import json
 import pathlib
+import re
 import sys
 import zipfile
 
 dist = pathlib.Path(sys.argv[1])
-qs_version, qs_build_s, plat_tag, macos_min, commit_sha, receipt_arg = sys.argv[2:8]
+repo_root = pathlib.Path(sys.argv[2])
+qs_version, qs_build_s, plat_tag, macos_min, commit_sha, receipt_arg = sys.argv[3:9]
 qs_build = int(qs_build_s)
-wheels = sys.argv[8:]
+wheels = sys.argv[9:]
+min_maj, min_mino = (int(x) for x in macos_min.split("."))
 
 common_stripped_sha = None
 common_unstripped_sha = None
@@ -248,6 +261,16 @@ for whl_name in wheels:
         if hashlib.sha256(zf.read(dylib_rel)).hexdigest() != s_sha:
             sys.exit(f"prepare-mlx-wheel-release: {whl_name} embedded libquicksilver.dylib sha256 mismatch")
 
+        init_rel = "mlx/__init__.py"
+        if init_rel not in names:
+            sys.exit(f"prepare-mlx-wheel-release: {whl_name} missing {init_rel} macOS minimum guard")
+        init_txt = zf.read(init_rel).decode("utf-8")
+        want_guard = f"_MIN_MACOS = ({min_maj}, {min_mino})"
+        if want_guard not in init_txt or "_check_macos_min()" not in init_txt:
+            sys.exit(
+                f"prepare-mlx-wheel-release: {whl_name} {init_rel} missing macOS guard ({want_guard})"
+            )
+
         rec_rows = {}
         for line in zf.read(record_rel).decode("utf-8").splitlines():
             parts = line.split(",")
@@ -289,6 +312,29 @@ if rec_whl not in wheel_shas or wheel_shas[rec_whl] != rec_sha:
         f"prepare-mlx-wheel-release: omlx suite receipt wheel ({rec_whl}, {rec_sha}) "
         f"does not match any verified wheel in {dist}"
     )
+omlx_commit = receipt.get("omlx_commit", "")
+if not isinstance(omlx_commit, str) or not re.fullmatch(r"[0-9a-f]{40}", omlx_commit):
+    sys.exit(f"prepare-mlx-wheel-release: omlx suite receipt missing valid 40-hex omlx_commit: {omlx_commit!r}")
+for sha_field, cnt_field, tsv_rel in (
+    ("skip_tsv_sha256", "skip_count", "scripts/abi/compat-suites/omlx-skip.tsv"),
+    ("expected_failures_tsv_sha256", "expected_failure_count", "scripts/abi/compat-suites/omlx-expected-failures.tsv"),
+):
+    tsv_sha = receipt.get(sha_field, "")
+    tsv_cnt = receipt.get(cnt_field)
+    if not isinstance(tsv_sha, str) or not re.fullmatch(r"[0-9a-f]{64}", tsv_sha):
+        sys.exit(f"prepare-mlx-wheel-release: omlx suite receipt missing valid {sha_field}: {tsv_sha!r}")
+    if not isinstance(tsv_cnt, int) or isinstance(tsv_cnt, bool) or tsv_cnt < 0:
+        sys.exit(f"prepare-mlx-wheel-release: omlx suite receipt missing valid {cnt_field}: {tsv_cnt!r}")
+    repo_tsv = repo_root / tsv_rel
+    if repo_tsv.is_file():
+        want_tsv_sha = hashlib.sha256(repo_tsv.read_bytes()).hexdigest()
+        if tsv_sha != want_tsv_sha:
+            sys.exit(
+                f"prepare-mlx-wheel-release: omlx suite receipt {sha_field} ({tsv_sha}) "
+                f"disagrees with {tsv_rel} ({want_tsv_sha})"
+            )
+if not isinstance(receipt.get("pytest_summary"), str) or not receipt["pytest_summary"].strip():
+    sys.exit("prepare-mlx-wheel-release: omlx suite receipt missing non-empty pytest_summary")
 
 print(f"prepare-mlx-wheel-release: verified {len(wheels)} wheel(s), PEP 427 RECORD digests, and oMLX suite receipt")
 PY
@@ -340,6 +386,10 @@ prov = {
     "libquicksilver_stripped_sha256": metas[0]["libquicksilver_stripped_sha256"],
     "libquicksilver_unstripped_sha256": metas[0]["libquicksilver_unstripped_sha256"],
     "omlx_suite": omlx_rec,
+    "verification_scope": {
+        "omlx_full_suite_python": omlx_rec["python"],
+        "selfcheck_pythons": [m["python"] for m in metas],
+    },
     "wheels": [
         {
             "name": m["name"],
@@ -382,20 +432,44 @@ if [[ -n "$summary_file" ]]; then
 fi
 
 if [[ "$do_publish" -eq 1 ]]; then
-  # Refuse ANY existing GitHub Release (draft OR published): never overwrite silently.
-  if gh release view "$tag" --repo "$repo_slug" >/dev/null 2>&1; then
+  # Refuse ANY existing GitHub Release (draft OR published) and fail closed on any gh error other than not-found.
+  view_err="$(mktemp "${TMPDIR:-/tmp}/mlx-wheel-gh-view.XXXXXX")"
+  list_json="$(mktemp "${TMPDIR:-/tmp}/mlx-wheel-gh-list.XXXXXX")"
+  notes_file="$(mktemp "${TMPDIR:-/tmp}/mlx-wheel-notes.XXXXXX")"
+  verify_dir="$(mktemp -d "${TMPDIR:-/tmp}/mlx-wheel-verify.XXXXXX")"
+  trap 'rm -rf "$view_err" "$list_json" "$notes_file" "$verify_dir"' EXIT
+
+  if gh release view "$tag" --repo "$repo_slug" >/dev/null 2>"$view_err"; then
     echo "prepare-mlx-wheel-release: refusing to overwrite existing release or draft for $tag; delete the stale draft explicitly first" >&2
     exit 1
   fi
+  view_msg="$(cat "$view_err")"
+  if ! printf '%s' "$view_msg" | grep -qiE 'release not found|HTTP 404'; then
+    echo "prepare-mlx-wheel-release: failed to query existing release state for $tag: $view_msg" >&2
+    exit 1
+  fi
 
-  notes_file="$(mktemp "${TMPDIR:-/tmp}/mlx-wheel-notes.XXXXXX")"
-  verify_dir="$(mktemp -d "${TMPDIR:-/tmp}/mlx-wheel-verify.XXXXXX")"
-  trap 'rm -rf "$notes_file" "$verify_dir"' EXIT
+  if ! gh release list --repo "$repo_slug" --limit 200 --json tagName,isDraft >"$list_json" 2>"$view_err"; then
+    echo "prepare-mlx-wheel-release: failed to list releases for $repo_slug: $(cat "$view_err")" >&2
+    exit 1
+  fi
+  python3 - "$list_json" "$tag" <<'PY'
+import json, pathlib, sys
+releases = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
+want_tag = sys.argv[2]
+for rel in releases:
+    if rel.get("tagName") == want_tag:
+        kind = "draft" if rel.get("isDraft") else "release"
+        sys.exit(
+            f"prepare-mlx-wheel-release: refusing to overwrite existing {kind} for {want_tag} "
+            f"(found in release list); delete the stale draft explicitly first"
+        )
+PY
 
   {
     echo "Prebuilt signed \`mlx ${qs_version}\` macOS arm64 (macOS ${macos_min}+, wheel tag \`${plat_tag}\`) wheels built from \`${repo_slug}@${commit_sha}\`."
     echo ""
-    echo "All wheels bundle \`libquicksilver.dylib\` (Zig \`-Dstrip=true\`), passed the whole oMLX compatibility suite (\`omlx-suite-receipt.json\`), and verify via \`SHA256SUMS\` / \`SHA256SUMS.sig\` against \`release.pem\`."
+    echo "All wheels bundle the same \`libquicksilver.dylib\` (Zig \`-Dstrip=true\`) and passed \`bindings/mlx/tests/smoke_test.py selfcheck\`. The \`cp312\` wheel passed the full oMLX compatibility suite (\`omlx-suite-receipt.json\`). Verify all assets via \`SHA256SUMS\` / \`SHA256SUMS.sig\` against \`release.pem\`."
     echo ""
   } > "$notes_file"
   qs_release_write_summary_table "Assets" "$dist" "$notes_file" "${release_assets[@]}"

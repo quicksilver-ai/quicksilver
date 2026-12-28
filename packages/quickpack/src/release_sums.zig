@@ -5,6 +5,7 @@
 //! for prebuilt MLX wheels).
 
 const std = @import("std");
+const qsgate = @import("qsgate");
 const tools = @import("tools.zig");
 
 const Allocator = std.mem.Allocator;
@@ -20,6 +21,26 @@ pub const PemSignError = error{
     SignFailed,
     VerifyFailed,
 };
+
+/// Safe single-component filename check for `qpk-release-sums` asset arguments.
+/// Permits `+` (required by PEP 440 local version identifiers such as
+/// `mlx-0.33.0+quicksilver.1-cp312-cp312-macosx_27_0_arm64.whl`), while still
+/// refusing path separators, `..`, a leading `-`, control bytes, whitespace,
+/// or any non-ASCII/punctuation byte outside `[A-Za-z0-9._+-]`.
+pub fn isSafeSumsAssetName(name: []const u8) bool {
+    if (name.len == 0 or name.len > 255) return false;
+    if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) return false;
+    if (name[0] == '-') return false;
+    if (std.mem.indexOf(u8, name, "..") != null) return false;
+    for (name) |c| {
+        const ok = (c >= 'a' and c <= 'z') or
+            (c >= 'A' and c <= 'Z') or
+            (c >= '0' and c <= '9') or
+            c == '.' or c == '-' or c == '_' or c == '+';
+        if (!ok) return false;
+    }
+    return true;
+}
 
 /// Formats entries into canonical byte-order-sorted `SHA256SUMS` lines
 /// (`<64-hex>  <name>\n`).
@@ -53,6 +74,7 @@ pub fn signAndVerifyPemSums(
     sums_path: []const u8,
     sig_path: []const u8,
     release_pem_path: ?[]const u8,
+    log_prefix: []const u8,
     tool_env: tools.EnvLookup,
 ) PemSignError!void {
     var sign_res = tools.run(a, io, .openssl_sign, .{
@@ -65,7 +87,7 @@ pub fn signAndVerifyPemSums(
     };
     defer sign_res.deinit(a);
     if (sign_res.status != .exited or sign_res.status.exited != 0) {
-        std.debug.print("release-sums: failed to sign SHA256SUMS: {s}\n", .{std.mem.trim(u8, sign_res.stderr, " \t\r\n")});
+        std.debug.print("{s}: failed to sign SHA256SUMS: {s}\n", .{ log_prefix, std.mem.trim(u8, sign_res.stderr, " \t\r\n") });
         return error.SignFailed;
     }
 
@@ -80,24 +102,69 @@ pub fn signAndVerifyPemSums(
         };
         defer ver_res.deinit(a);
         if (ver_res.status != .exited or ver_res.status.exited != 0) {
-            std.debug.print("release-sums: SHA256SUMS.sig failed verification against release.pem\n", .{});
+            std.debug.print("{s}: SHA256SUMS.sig failed verification against release.pem\n", .{log_prefix});
             return error.VerifyFailed;
         }
     }
 }
 
+test "isSafeSumsAssetName accepts PEP 440 + wheel names and rejects unsafe paths" {
+    try std.testing.expect(isSafeSumsAssetName("mlx-0.33.0+quicksilver.1-cp312-cp312-macosx_27_0_arm64.whl"));
+    try std.testing.expect(isSafeSumsAssetName("mlx-0.33.0+quicksilver.1-cp312-cp312-macosx_27_0_arm64.whl.meta.json"));
+    try std.testing.expect(isSafeSumsAssetName("provenance.json"));
+    try std.testing.expect(!isSafeSumsAssetName(""));
+    try std.testing.expect(!isSafeSumsAssetName("."));
+    try std.testing.expect(!isSafeSumsAssetName(".."));
+    try std.testing.expect(!isSafeSumsAssetName("-flag.whl"));
+    try std.testing.expect(!isSafeSumsAssetName("dir/file.whl"));
+    try std.testing.expect(!isSafeSumsAssetName("a..b.whl"));
+    try std.testing.expect(!isSafeSumsAssetName("bad\nname.whl"));
+    try std.testing.expect(!isSafeSumsAssetName("bad\x00name.whl"));
+    try std.testing.expect(!isSafeSumsAssetName("bad name.whl"));
+}
+
 test "formatSha256SumsEntriesAlloc sorts entries bytewise" {
     const a = std.testing.allocator;
-    const sha_a: [64]u8 = .{'a'} ** 64;
-    const sha_b: [64]u8 = .{'b'} ** 64;
+    const sha_a: [64]u8 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".*;
+    const sha_b: [64]u8 = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".*;
     const out = try formatSha256SumsEntriesAlloc(a, &.{
-        .{ .name = "z.whl", .sha256 = sha_b },
-        .{ .name = "a.whl", .sha256 = sha_a },
+        .{ .name = "mlx-0.33.0+quicksilver.1-cp313-cp313-macosx_27_0_arm64.whl", .sha256 = sha_b },
+        .{ .name = "mlx-0.33.0+quicksilver.1-cp311-cp311-macosx_27_0_arm64.whl", .sha256 = sha_a },
     });
     defer a.free(out);
     try std.testing.expectEqualStrings(
-        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  a.whl\n" ++
-            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb  z.whl\n",
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  mlx-0.33.0+quicksilver.1-cp311-cp311-macosx_27_0_arm64.whl\n" ++
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb  mlx-0.33.0+quicksilver.1-cp313-cp313-macosx_27_0_arm64.whl\n",
         out,
     );
+}
+
+test "error-path: formatSha256SumsEntriesAlloc, signAndVerifyPemSums" {
+    const io = std.testing.io;
+    const sha_a: [64]u8 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".*;
+    const sha_b: [64]u8 = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".*;
+    const entries = [_]SumEntry{
+        .{ .name = "z.whl", .sha256 = sha_b },
+        .{ .name = "a.whl", .sha256 = sha_a },
+    };
+
+    const runs = try qsgate.run(struct {
+        fn body(alloc: Allocator, io_h: std.Io, items: []const SumEntry) !void {
+            const out = try formatSha256SumsEntriesAlloc(alloc, items);
+            defer alloc.free(out);
+            if (signAndVerifyPemSums(
+                alloc,
+                io_h,
+                "/nonexistent/key.pem",
+                "/nonexistent/SHA256SUMS",
+                "/nonexistent/SHA256SUMS.sig",
+                "/nonexistent/release.pem",
+                "qpk-release-sums",
+                .{ .path_override = "/nonexistent" },
+            )) |_| {} else |err| {
+                if (err == error.OutOfMemory) return error.OutOfMemory;
+            }
+        }
+    }.body, .{ io, &entries });
+    try std.testing.expect(runs > 0);
 }

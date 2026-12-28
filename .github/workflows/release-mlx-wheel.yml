@@ -132,7 +132,8 @@ jobs:
           scripts/verify-mlx-wheel-omlx-suite.sh \
             --wheel "$whl" \
             --commit "$GITHUB_SHA" \
-            --out-receipt "$PWD/zig-out/packages/mlx-wheels/omlx-suite-receipt.json"
+            --out-receipt "$PWD/zig-out/packages/mlx-wheels/omlx-suite-receipt.json" \
+            --out-log "$PWD/zig-out/packages/mlx-wheels/omlx-main.log"
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
@@ -141,6 +142,12 @@ jobs:
             zig-out/packages/mlx-wheels/*.whl
             zig-out/packages/mlx-wheels/*.whl.meta.json
             zig-out/packages/mlx-wheels/omlx-suite-receipt.json
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: mlx-omlx-suite-log-darwin-arm64
+          path: zig-out/packages/mlx-wheels/omlx-main.log
           if-no-files-found: error
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02

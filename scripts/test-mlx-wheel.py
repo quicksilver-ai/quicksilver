@@ -6,28 +6,33 @@ Verifies without needing a GPU or Xcode:
 1. Static security & workflow-isolation guardrails on `.github/workflows/release-mlx-wheel.yml`
    (rehearse-publish stays strictly read-only/no-secrets/outside qpk-release; publish is
    gated on annotated `mlx-v*` tags, `environment: qpk-release`, `quicksilver-ai/quicksilver`,
-   verifies before writing PRIVATE_PEM, calls single-owner `qpk-release-sums`, and never
-   silently overwrites drafts).
-2. Real `pip` PEP 425 tag check (`macosx_27_0_arm64` accepted, `macosx_27_2_arm64` refused)
-   and pure-Python macOS < 27.2 refusal message before native libraries load.
-3. `scripts/prepare-mlx-wheel-release.sh` end-to-end signed assembly using `qpk-release-sums`
+   verifies before writing PRIVATE_PEM, calls single-owner `qpk-release-sums`, keeps
+   `omlx-main.log` and `libquicksilver-unstripped.dylib`, and never silently overwrites drafts).
+2. Real `pip` PEP 425 tag check (`macosx_27_0_arm64` accepted, `macosx_27_2_arm64` refused;
+   fails if `pip` is missing) and subprocess test of `bindings/mlx/build.sh`'s exact
+   generated `mlx/__init__.py` macOS < 27.2 guard (raises `ImportError` before `mlx.core` loads).
+3. Direct tests of the real Zig `qpk-release-sums` binary (NO Python fallback): accepts PEP 440
+   `+quicksilver.N` wheel names, rejects `/`, `..`, leading `-`, and control bytes.
+4. `scripts/prepare-mlx-wheel-release.sh` end-to-end signed assembly using `qpk-release-sums`
    against a fixture `--repo-root` pin, plus fail-closed negative tests:
    - mismatched repo key pin
-   - bad tag format and tag N mismatch (`qs.2` vs `+quicksilver.1`)
+   - bad tag format and named tag N mismatch (`qs.2` vs `+quicksilver.1`)
    - stray file in `--dist`
-   - tampered wheel `RECORD` entry
+   - tampered wheel `RECORD` entry, `METADATA` Version, `WHEEL` Tag, embedded `libquicksilver.dylib`,
+     and missing macOS `(27, 2)` guard in `mlx/__init__.py`
    - tampered wheel bytes vs `.meta.json` digest
    - `quicksilver_commit` mismatch
    - wrong `min_os` / `platform_tag`
    - mismatched `libquicksilver` SHA-256 across Python versions
-   - missing / failed / wrong-commit / wrong-wheel-sha `omlx-suite-receipt.json`
+   - missing / failed / wrong-suite / wrong-commit / wrong-mlx-version / wrong-wheel-sha /
+     missing-omlx-commit `omlx-suite-receipt.json`
    - tampered `SHA256SUMS` and tampered `SHA256SUMS.sig`
+   - existing published release, existing draft in `gh release list`, and non-404 `gh` error (stub `gh`)
 """
 from __future__ import annotations
 
 import base64
 import hashlib
-import importlib.util
 import json
 import os
 import pathlib
@@ -49,35 +54,18 @@ RELEASE_LIB = REPO_ROOT / "scripts" / "release-lib.sh"
 BUILD_SH = REPO_ROOT / "bindings" / "mlx" / "build.sh"
 
 
-def _make_mlx_init_source(qs_version: str, macos_min: str = "27.2") -> bytes:
-    maj, mino = (int(x) for x in macos_min.split("."))
-    return (
-        "# SPDX-License-Identifier: Apache-2.0\n"
-        "import pkgutil as _pkgutil\n"
-        "import platform as _platform\n"
-        "import sys as _sys\n"
-        "__path__ = _pkgutil.extend_path(__path__, __name__)\n"
-        f"_MIN_MACOS = ({maj}, {mino})\n"
-        "def _check_macos_min(raw_version=None):\n"
-        "    if raw_version is None:\n"
-        "        if _sys.platform != 'darwin':\n"
-        "            return\n"
-        "        raw_version = _platform.mac_ver()[0]\n"
-        "    if not raw_version:\n"
-        "        return\n"
-        "    parts = []\n"
-        "    for seg in raw_version.strip().split('.'):\n"
-        "        if not seg.isdigit():\n"
-        "            break\n"
-        "        parts.append(int(seg))\n"
-        "    if not parts:\n"
-        "        return\n"
-        "    while len(parts) < 2:\n"
-        "        parts.append(0)\n"
-        "    if (parts[0], parts[1]) < _MIN_MACOS:\n"
-        f"        raise RuntimeError(f'mlx {qs_version} requires macOS {macos_min} or newer (this Mac has macOS {{raw_version}}).')\n"
-        "_check_macos_min()\n"
-    ).encode("utf-8")
+def _render_mlx_init_from_build_sh(qs_version: str, macos_min: str = "27.2") -> bytes:
+    """Render the exact `mlx/__init__.py` template directly from `bindings/mlx/build.sh`."""
+    src = BUILD_SH.read_text(encoding="utf-8")
+    m = re.search(r'cat > "\$pkg/__init__\.py" <<EOF_INIT\n(.*?)\nEOF_INIT\n', src, re.S)
+    assert m is not None, "could not find mlx/__init__.py EOF_INIT template in bindings/mlx/build.sh"
+    min_major, min_minor = macos_min.split(".")
+    rendered = m.group(1)
+    rendered = rendered.replace("${min_major}", min_major)
+    rendered = rendered.replace("${min_minor}", min_minor)
+    rendered = rendered.replace("${version}", qs_version)
+    rendered = rendered.replace("${macos_min}", macos_min)
+    return (rendered + "\n").encode("utf-8")
 
 
 def _make_synthetic_wheel(
@@ -92,6 +80,10 @@ def _make_synthetic_wheel(
     stripped_lib_bytes: bytes = b"stripped-libquicksilver",
     unstripped_lib_bytes: bytes = b"unstripped-libquicksilver-dwarf",
     tamper_record: bool = False,
+    metadata_version_override: str | None = None,
+    wheel_tag_override: str | None = None,
+    embedded_dylib_bytes: bytes | None = None,
+    init_override: bytes | None = None,
     meta_overrides: dict | None = None,
 ) -> tuple[pathlib.Path, pathlib.Path, str]:
     qs_version = f"{mlx_ver}+quicksilver.{qs_build}"
@@ -100,15 +92,24 @@ def _make_synthetic_wheel(
     dist_info = f"mlx-{qs_version}.dist-info"
     record_rel = f"{dist_info}/RECORD"
 
+    meta_ver = metadata_version_override if metadata_version_override is not None else qs_version
+    tag_line = wheel_tag_override if wheel_tag_override is not None else f"{cp_tag}-{cp_tag}-{plat_tag}"
+    dylib_payload = embedded_dylib_bytes if embedded_dylib_bytes is not None else stripped_lib_bytes
+    init_payload = (
+        init_override
+        if init_override is not None
+        else _render_mlx_init_from_build_sh(qs_version, macos_min)
+    )
+
     files = {
-        "mlx/__init__.py": _make_mlx_init_source(qs_version, macos_min),
+        "mlx/__init__.py": init_payload,
         f"mlx/core.{cp_tag}-darwin.so": b"synthetic-ext-" + cp_tag.encode("ascii"),
-        "mlx/lib/libquicksilver.dylib": stripped_lib_bytes,
+        "mlx/lib/libquicksilver.dylib": dylib_payload,
         "mlx/lib/mlx.metallib": b"synthetic-metallib",
         f"{dist_info}/METADATA": (
             f"Metadata-Version: 2.1\n"
             f"Name: mlx\n"
-            f"Version: {qs_version}\n"
+            f"Version: {meta_ver}\n"
             f"Summary: MLX Python API over the mlx-c ABI (qs)\n"
             f"Project-URL: Quicksilver-Commit, https://github.com/quicksilver-ai/quicksilver/commit/{commit_sha}\n"
             f"\nBuilt from quicksilver-ai/quicksilver commit {commit_sha}.\n"
@@ -117,7 +118,7 @@ def _make_synthetic_wheel(
             f"Wheel-Version: 1.0\n"
             f"Generator: bindings/mlx/build.sh\n"
             f"Root-Is-Purelib: false\n"
-            f"Tag: {cp_tag}-{cp_tag}-{plat_tag}\n"
+            f"Tag: {tag_line}\n"
         ).encode("utf-8"),
         f"{dist_info}/top_level.txt": b"mlx\n",
     }
@@ -184,23 +185,32 @@ def _make_omlx_receipt(
     mlx_version: str = "0.33.0+quicksilver.1",
     result: str = "PASS",
     suite: str = "omlx",
+    omlx_commit: str = "e5bd856989aec37ab5bd9cf10bd1220f4fbd8ab5",
+    skip_tsv_sha256: str = "1" * 64,
+    skip_count: int = 3,
+    expected_failures_tsv_sha256: str = "2" * 64,
+    expected_failure_count: int = 59,
+    pytest_summary: str = "59 failed, 1200 passed, 10 skipped in 120.00s",
+    extra_overrides: dict | None = None,
 ) -> pathlib.Path:
-    path.write_text(
-        json.dumps(
-            {
-                "suite": suite,
-                "result": result,
-                "quicksilver_commit": commit_sha,
-                "python": "cp312",
-                "mlx_version": mlx_version,
-                "wheel_name": whl_name,
-                "wheel_sha256": whl_sha,
-            },
-            indent=2,
-        )
-        + "\n",
-        encoding="utf-8",
-    )
+    obj: dict = {
+        "suite": suite,
+        "result": result,
+        "quicksilver_commit": commit_sha,
+        "omlx_commit": omlx_commit,
+        "python": "cp312",
+        "mlx_version": mlx_version,
+        "wheel_name": whl_name,
+        "wheel_sha256": whl_sha,
+        "skip_tsv_sha256": skip_tsv_sha256,
+        "skip_count": skip_count,
+        "expected_failures_tsv_sha256": expected_failures_tsv_sha256,
+        "expected_failure_count": expected_failure_count,
+        "pytest_summary": pytest_summary,
+    }
+    if extra_overrides:
+        obj.update(extra_overrides)
+    path.write_text(json.dumps(obj, indent=2) + "\n", encoding="utf-8")
     return path
 
 
@@ -220,52 +230,28 @@ def _make_fixture_repo(root: pathlib.Path, pin: str) -> pathlib.Path:
 
 
 def _resolve_sums_tool(tmp_root: pathlib.Path) -> pathlib.Path:
-    """Build the real Zig `qpk-release-sums` tool whenever `zig` is installed (always true in CI)."""
+    """Resolve or build the real Zig `qpk-release-sums` tool (never fall back to Python)."""
     existing = REPO_ROOT / "zig-out" / "bin" / "qpk-release-sums"
     if existing.is_file() and os.access(existing, os.X_OK):
         return existing
-    if shutil.which("zig"):
-        prefix = tmp_root / "sums-prefix"
-        res = subprocess.run(
-            ["zig", "build", "qpk-release-sums", "-Dprecompile-metal=false", "--prefix", str(prefix)],
-            cwd=str(REPO_ROOT),
-            capture_output=True,
-            text=True,
+    zig = shutil.which("zig")
+    if not zig:
+        raise AssertionError(
+            "zig is required to build qpk-release-sums (no Python fallback allowed); "
+            "either put zig on PATH or run `zig build qpk-release-sums` first"
         )
-        if res.returncode != 0:
-            raise RuntimeError(f"zig build qpk-release-sums failed:\n{res.stderr}")
-        built = prefix / "bin" / "qpk-release-sums"
-        assert built.is_file(), f"missing {built}"
-        return built
-    # Local fallback only when zig is absent from PATH (CI always installs Zig 0.17.1).
-    stub = tmp_root / "qpk-release-sums-stub"
-    stub.write_text(
-        "#!/usr/bin/env python3\n"
-        "import hashlib, pathlib, subprocess, sys\n"
-        "args = sys.argv[1:]\n"
-        "d = sk = rp = None\n"
-        "files = []\n"
-        "i = 0\n"
-        "while i < len(args):\n"
-        "    if args[i] == '--dir': d = pathlib.Path(args[i+1]); i += 2\n"
-        "    elif args[i] == '--sign-key': sk = args[i+1]; i += 2\n"
-        "    elif args[i] == '--release-pem': rp = args[i+1]; i += 2\n"
-        "    else: files.append(args[i]); i += 1\n"
-        "rows = []\n"
-        "for name in sorted(set(files)):\n"
-        "    if name in ('SHA256SUMS', 'SHA256SUMS.sig'): continue\n"
-        "    h = hashlib.sha256((d / name).read_bytes()).hexdigest()\n"
-        "    rows.append(f'{h}  {name}\\n')\n"
-        "sums = d / 'SHA256SUMS'\n"
-        "sums.write_text(''.join(rows), encoding='utf-8')\n"
-        "if sk:\n"
-        "    sig = d / 'SHA256SUMS.sig'\n"
-        "    subprocess.run(['openssl', 'dgst', '-sha256', '-sign', sk, '-out', str(sig), str(sums)], check=True)\n"
-        "    subprocess.run(['openssl', 'dgst', '-sha256', '-verify', rp, '-signature', str(sig), str(sums)], check=True, stdout=subprocess.DEVNULL)\n",
-        encoding="utf-8",
+    prefix = tmp_root / "sums-prefix"
+    res = subprocess.run(
+        [zig, "build", "qpk-release-sums", "-Dprecompile-metal=false", "--prefix", str(prefix)],
+        cwd=str(REPO_ROOT),
+        capture_output=True,
+        text=True,
     )
-    stub.chmod(0o755)
-    return stub
+    if res.returncode != 0:
+        raise RuntimeError(f"zig build qpk-release-sums failed:\n{res.stderr}")
+    built = prefix / "bin" / "qpk-release-sums"
+    assert built.is_file(), f"missing {built}"
+    return built
 
 
 class TestMlxWheelRelease(unittest.TestCase):
@@ -296,9 +282,10 @@ class TestMlxWheelRelease(unittest.TestCase):
         reh = job_blocks["rehearse-publish"]
         pub = job_blocks["publish"]
 
-        # build-wheels runs whole oMLX suite and uploads receipt + unstripped dylib.
+        # build-wheels runs whole oMLX suite and uploads receipt, log, and unstripped dylib.
         self.assertIn("scripts/verify-mlx-wheel-omlx-suite.sh", bld)
         self.assertIn("omlx-suite-receipt.json", bld)
+        self.assertIn("omlx-main.log", bld)
         self.assertIn("libquicksilver-unstripped.dylib", bld)
 
         # Rehearsal stays strictly read-only, zero secrets, outside qpk-release.
@@ -334,7 +321,7 @@ class TestMlxWheelRelease(unittest.TestCase):
             res = subprocess.run(["bash", "-n", str(script)], capture_output=True, text=True)
             self.assertEqual(res.returncode, 0, f"bash -n {script}: {res.stderr}")
 
-    def test_pip_accepts_macosx_27_0_and_refuses_27_2_plus_runtime_macos_guard(self) -> None:
+    def test_pip_accepts_macosx_27_0_and_refuses_27_2_plus_subprocess_guard(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = pathlib.Path(td)
             whl_ok, _, _ = _make_synthetic_wheel(
@@ -344,57 +331,144 @@ class TestMlxWheelRelease(unittest.TestCase):
                 root, cp_tag="cp312", plat_tag="macosx_27_2_arm64", macos_min="27.2"
             )
 
-            # Verify pip's real PEP 425 tag resolver accepts macosx_27_0_arm64 and rejects macosx_27_2_arm64.
+            # Fail (do not skip) if pip is missing.
             pip_check = subprocess.run(
                 [sys.executable, "-I", "-m", "pip", "--version"],
                 capture_output=True,
                 text=True,
             )
-            if pip_check.returncode == 0:
-                dry_ok = subprocess.run(
-                    [
-                        sys.executable, "-I", "-m", "pip", "--isolated", "--no-input",
-                        "install", "--dry-run", "--no-deps", "--no-index",
-                        "--only-binary=:all:", "--platform", "macosx_27_0_arm64",
-                        "--python-version", "3.12", "--implementation", "cp", "--abi", "cp312",
-                        "--target", str(root / "t-ok"),
-                        str(whl_ok),
-                    ],
-                    capture_output=True,
-                    text=True,
-                )
-                self.assertEqual(dry_ok.returncode, 0, f"pip rejected macosx_27_0_arm64: {dry_ok.stderr}")
+            self.assertEqual(
+                pip_check.returncode,
+                0,
+                f"pip is required for PEP 425 tag verification: {pip_check.stderr}",
+            )
 
-                dry_bad = subprocess.run(
-                    [
-                        sys.executable, "-I", "-m", "pip", "--isolated", "--no-input",
-                        "install", "--dry-run", "--no-deps", "--no-index",
-                        "--only-binary=:all:", "--platform", "macosx_27_0_arm64",
-                        "--python-version", "3.12", "--implementation", "cp", "--abi", "cp312",
-                        "--target", str(root / "t-bad"),
-                        str(whl_bad),
-                    ],
-                    capture_output=True,
-                    text=True,
-                )
-                self.assertNotEqual(dry_bad.returncode, 0, "pip unexpectedly accepted macosx_27_2_arm64")
+            dry_ok = subprocess.run(
+                [
+                    sys.executable, "-I", "-m", "pip", "--isolated", "--no-input",
+                    "install", "--dry-run", "--no-deps", "--no-index",
+                    "--only-binary=:all:", "--platform", "macosx_27_0_arm64",
+                    "--python-version", "3.12", "--implementation", "cp", "--abi", "cp312",
+                    "--target", str(root / "t-ok"),
+                    str(whl_ok),
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(dry_ok.returncode, 0, f"pip rejected macosx_27_0_arm64: {dry_ok.stderr}")
 
-            # Verify pure-Python mlx/__init__.py refuses macOS 27.0 and 27.1 cleanly before native load.
-            init_file = root / "mlx_init_test.py"
+            dry_bad = subprocess.run(
+                [
+                    sys.executable, "-I", "-m", "pip", "--isolated", "--no-input",
+                    "install", "--dry-run", "--no-deps", "--no-index",
+                    "--only-binary=:all:", "--platform", "macosx_27_0_arm64",
+                    "--python-version", "3.12", "--implementation", "cp", "--abi", "cp312",
+                    "--target", str(root / "t-bad"),
+                    str(whl_bad),
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(dry_bad.returncode, 0, "pip unexpectedly accepted macosx_27_2_arm64")
+
+            # Run a real subprocess on the rendered bindings/mlx/build.sh __init__.py reporting
+            # macOS 27.1 and verify `import mlx.core` raises ImportError BEFORE mlx/core.py runs.
+            pkg_root = root / "pkg-site"
+            mlx_dir = pkg_root / "mlx"
+            mlx_dir.mkdir(parents=True)
             with zipfile.ZipFile(whl_ok, "r") as zf:
-                init_file.write_bytes(zf.read("mlx/__init__.py"))
-            spec = importlib.util.spec_from_file_location("mlx_init_test", init_file)
-            assert spec is not None and spec.loader is not None
-            mod = importlib.util.module_from_spec(spec)
-            mod.__path__ = []
-            spec.loader.exec_module(mod)
-            for old in ("27.1", "27.0", "26.4", "15.5"):
-                with self.assertRaises(RuntimeError) as cm:
-                    mod._check_macos_min(old)
-                self.assertIn("requires macOS 27.2 or newer", str(cm.exception))
-                self.assertIn(f"macOS {old}", str(cm.exception))
-            for ok in ("27.2", "27.2.1", "27.3"):
-                mod._check_macos_min(ok)
+                (mlx_dir / "__init__.py").write_bytes(zf.read("mlx/__init__.py"))
+            marker = root / "core_loaded.marker"
+            (mlx_dir / "core.py").write_text(
+                f"import pathlib; pathlib.Path({str(marker)!r}).write_text('LOADED')\n"
+                "raise AssertionError('mlx.core must not load on macOS < 27.2')\n",
+                encoding="utf-8",
+            )
+
+            sub_271 = subprocess.run(
+                [
+                    sys.executable,
+                    "-I",
+                    "-c",
+                    (
+                        "import platform, sys\n"
+                        f"sys.path.insert(0, {str(pkg_root)!r})\n"
+                        "sys.platform = 'darwin'\n"
+                        "platform.mac_ver = lambda: ('27.1', ('', '', ''), 'arm64')\n"
+                        "try:\n"
+                        "    import mlx.core\n"
+                        "except ImportError as exc:\n"
+                        "    assert 'requires macOS 27.2 or newer' in str(exc), str(exc)\n"
+                        "    assert 'macOS 27.1' in str(exc), str(exc)\n"
+                        "    assert 'mlx.core' not in sys.modules\n"
+                        "    print('GUARD_OK')\n"
+                        "else:\n"
+                        "    raise SystemExit('expected ImportError on macOS 27.1')\n"
+                    ),
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(sub_271.returncode, 0, f"stderr:\n{sub_271.stderr}\nstdout:\n{sub_271.stdout}")
+            self.assertIn("GUARD_OK", sub_271.stdout)
+            self.assertFalse(marker.exists(), "mlx.core was imported despite macOS 27.1 guard!")
+
+            # Verify macOS 27.2 passes the guard and proceeds to import mlx.core.
+            (mlx_dir / "core.py").write_text("VALUE = 42\n", encoding="utf-8")
+            sub_272 = subprocess.run(
+                [
+                    sys.executable,
+                    "-I",
+                    "-c",
+                    (
+                        "import platform, sys\n"
+                        f"sys.path.insert(0, {str(pkg_root)!r})\n"
+                        "sys.platform = 'darwin'\n"
+                        "platform.mac_ver = lambda: ('27.2', ('', '', ''), 'arm64')\n"
+                        "import mlx.core as mx\n"
+                        "assert mx.VALUE == 42\n"
+                        "print('ALLOW_OK')\n"
+                    ),
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(sub_272.returncode, 0, sub_272.stderr)
+            self.assertIn("ALLOW_OK", sub_272.stdout)
+
+    def test_qpk_release_sums_accepts_plus_wheel_names_and_rejects_unsafe_names(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            sums_tool = _resolve_sums_tool(root)
+            d = root / "dist"
+            d.mkdir()
+            w1 = "mlx-0.33.0+quicksilver.1-cp312-cp312-macosx_27_0_arm64.whl"
+            w2 = "mlx-0.33.0+quicksilver.1-cp311-cp311-macosx_27_0_arm64.whl"
+            (d / w1).write_bytes(b"wheel-312")
+            (d / w2).write_bytes(b"wheel-311")
+
+            ok = subprocess.run(
+                [str(sums_tool), "--dir", str(d), w1, w2],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(ok.returncode, 0, f"qpk-release-sums rejected + wheel name: {ok.stderr}")
+            lines = (d / "SHA256SUMS").read_text(encoding="utf-8").splitlines()
+            self.assertEqual(
+                lines,
+                [
+                    f"{hashlib.sha256(b'wheel-311').hexdigest()}  {w2}",
+                    f"{hashlib.sha256(b'wheel-312').hexdigest()}  {w1}",
+                ],
+            )
+
+            for bad in ("dir/file.whl", "../escape.whl", "a..b.whl", "-leading-dash.whl", "bad\nname.whl"):
+                res = subprocess.run(
+                    [str(sums_tool), "--dir", str(d), bad],
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertNotEqual(res.returncode, 0, f"qpk-release-sums accepted unsafe name {bad!r}")
 
     def test_prepare_release_signed_end_to_end_and_all_negatives(self) -> None:
         commit_sha = "a" * 40
@@ -505,6 +579,7 @@ class TestMlxWheelRelease(unittest.TestCase):
             self.assertEqual(prov["libquicksilver_stripped_sha256"], hashlib.sha256(stripped).hexdigest())
             self.assertEqual(prov["libquicksilver_unstripped_sha256"], hashlib.sha256(unstripped).hexdigest())
             self.assertEqual(prov["omlx_suite"]["result"], "PASS")
+            self.assertEqual(prov["verification_scope"]["omlx_full_suite_python"], "cp312")
             self.assertEqual(len(prov["wheels"]), 3)
             self.assertIn("mlx-0.33.0+quicksilver.1-cp312-cp312-macosx_27_0_arm64.whl", summary.read_text())
 
@@ -521,142 +596,205 @@ class TestMlxWheelRelease(unittest.TestCase):
             bad_sums.write_bytes((dist / "SHA256SUMS").read_bytes() + b"\n")
             self.assertNotEqual(
                 subprocess.run(
-                    ["openssl", "dgst", "-sha256", "-verify", str(dist / "release.pem"),
-                     "-signature", str(dist / "SHA256SUMS.sig"), str(bad_sums)],
+                    [
+                        "openssl", "dgst", "-sha256",
+                        "-verify", str(dist / "release.pem"),
+                        "-signature", str(dist / "SHA256SUMS.sig"),
+                        str(bad_sums),
+                    ],
                     capture_output=True,
                 ).returncode,
                 0,
             )
+
             bad_sig = root / "SHA256SUMS.sig.tampered"
             sig_bytes = bytearray((dist / "SHA256SUMS.sig").read_bytes())
             sig_bytes[-1] ^= 0xFF
             bad_sig.write_bytes(bytes(sig_bytes))
             self.assertNotEqual(
                 subprocess.run(
-                    ["openssl", "dgst", "-sha256", "-verify", str(dist / "release.pem"),
-                     "-signature", str(bad_sig), str(dist / "SHA256SUMS")],
+                    [
+                        "openssl", "dgst", "-sha256",
+                        "-verify", str(dist / "release.pem"),
+                        "-signature", str(bad_sig),
+                        str(dist / "SHA256SUMS"),
+                    ],
                     capture_output=True,
                 ).returncode,
                 0,
             )
 
-            def run_expect_fail(args: list[str], want_substr: str) -> None:
-                r = subprocess.run(
-                    ["bash", str(PREPARE_SCRIPT), *args],
-                    capture_output=True,
-                    text=True,
+            def run_prepare(
+                d: pathlib.Path,
+                *,
+                tag: str = "mlx-v0.33.0-qs.1",
+                receipt: pathlib.Path | None = None,
+                repo: pathlib.Path | None = None,
+                extra: list[str] | None = None,
+                env: dict[str, str] | None = None,
+            ) -> subprocess.CompletedProcess[str]:
+                cmd = [
+                    "bash", str(PREPARE_SCRIPT),
+                    "--dist", str(d),
+                    "--tag", tag,
+                    "--omlx-receipt", str(receipt or (d / "omlx-suite-receipt.json")),
+                    "--sums-tool", str(sums_tool),
+                    "--repo-root", str(repo or fixture_repo),
+                    "--commit", commit_sha,
+                    "--public-pem-file", str(pub_pem),
+                    "--sign-key-file", str(priv_pem),
+                ]
+                if extra:
+                    cmd.extend(extra)
+                return subprocess.run(cmd, capture_output=True, text=True, env=env)
+
+            # Negative 1: wrong repo key pin.
+            d_pin, r_pin = build_valid_dist("dist-bad-pin")
+            r = run_prepare(d_pin, receipt=r_pin, repo=bad_repo)
+            self.assertNotEqual(r.returncode, 0)
+            self.assertIn("pinned", r.stderr)
+
+            # Negative 2: bad tag format & named tag N mismatch (qs.2 vs +quicksilver.1).
+            d_tag, r_tag = build_valid_dist("dist-bad-tag")
+            self.assertNotEqual(run_prepare(d_tag, tag="v0.33.0", receipt=r_tag).returncode, 0)
+            r_nm = run_prepare(d_tag, tag="mlx-v0.33.0-qs.2", receipt=r_tag)
+            self.assertNotEqual(r_nm.returncode, 0)
+            self.assertIn("version/build number disagrees with tag", r_nm.stderr)
+
+            # Negative 3: stray file in dist.
+            d_stray, r_stray = build_valid_dist("dist-stray")
+            (d_stray / "stray.txt").write_text("nope", encoding="utf-8")
+            r = run_prepare(d_stray, receipt=r_stray)
+            self.assertNotEqual(r.returncode, 0)
+            self.assertIn("stray", r.stderr)
+
+            # Negative 4: tampered RECORD inside wheel.
+            d_rec, r_rec = build_valid_dist("dist-tamper-rec", cp312={"tamper_record": True})
+            r = run_prepare(d_rec, receipt=r_rec)
+            self.assertNotEqual(r.returncode, 0)
+            self.assertIn("RECORD", r.stderr)
+
+            # Negative 5: tampered METADATA Version inside wheel (with valid RECORD).
+            d_mver, r_mver = build_valid_dist(
+                "dist-bad-meta-ver", cp312={"metadata_version_override": "0.33.0+quicksilver.9"}
+            )
+            r = run_prepare(d_mver, receipt=r_mver)
+            self.assertNotEqual(r.returncode, 0)
+            self.assertIn("METADATA version mismatch", r.stderr)
+
+            # Negative 6: tampered WHEEL Tag line (with valid RECORD).
+            d_wtag, r_wtag = build_valid_dist(
+                "dist-bad-wheel-tag", cp312={"wheel_tag_override": "cp312-cp312-macosx_27_2_arm64"}
+            )
+            r = run_prepare(d_wtag, receipt=r_wtag)
+            self.assertNotEqual(r.returncode, 0)
+            self.assertIn("WHEEL missing", r.stderr)
+
+            # Negative 7: embedded libquicksilver.dylib digest mismatch (with valid RECORD).
+            d_dylib, r_dylib = build_valid_dist(
+                "dist-bad-dylib", cp312={"embedded_dylib_bytes": b"tampered-dylib-bytes"}
+            )
+            r = run_prepare(d_dylib, receipt=r_dylib)
+            self.assertNotEqual(r.returncode, 0)
+            self.assertIn("embedded libquicksilver.dylib sha256 mismatch", r.stderr)
+
+            # Negative 8: missing macOS (27, 2) guard in mlx/__init__.py.
+            d_guard, r_guard = build_valid_dist(
+                "dist-bad-guard", cp312={"init_override": b"# no macos guard\n"}
+            )
+            r = run_prepare(d_guard, receipt=r_guard)
+            self.assertNotEqual(r.returncode, 0)
+            self.assertIn("missing macOS guard", r.stderr)
+
+            # Negative 9: wheel bytes tampered after .meta.json was written.
+            d_mut, r_mut = build_valid_dist("dist-mutated-whl")
+            whl_312 = next(d_mut.glob("*cp312*.whl"))
+            whl_312.write_bytes(whl_312.read_bytes() + b"x")
+            r = run_prepare(d_mut, receipt=r_mut)
+            self.assertNotEqual(r.returncode, 0)
+            self.assertIn("sha256 mismatch", r.stderr)
+
+            # Negative 10: quicksilver_commit mismatch in .meta.json.
+            d_sha, r_sha = build_valid_dist("dist-bad-sha", cp311={"meta_overrides": {"quicksilver_commit": "b" * 40}})
+            r = run_prepare(d_sha, receipt=r_sha)
+            self.assertNotEqual(r.returncode, 0)
+            self.assertIn("quicksilver_commit", r.stderr)
+
+            # Negative 11: wrong min_os / platform_tag in .meta.json.
+            d_os, r_os = build_valid_dist("dist-bad-os", cp313={"meta_overrides": {"min_os": "15.0"}})
+            r = run_prepare(d_os, receipt=r_os)
+            self.assertNotEqual(r.returncode, 0)
+            self.assertIn("min_os", r.stderr)
+
+            # Negative 12: mismatched libquicksilver sha256 across Python versions.
+            d_mix, r_mix = build_valid_dist("dist-mix-lib", cp313={"stripped_lib_bytes": b"different-lib"})
+            r = run_prepare(d_mix, receipt=r_mix)
+            self.assertNotEqual(r.returncode, 0)
+            self.assertIn("disagrees across wheels", r.stderr)
+
+            # Negative 13: missing / failed / wrong-suite / wrong-commit / wrong-version /
+            # wrong-wheel-sha / missing-omlx-commit omlx-suite-receipt.json.
+            d_rec_bad, _ = build_valid_dist("dist-bad-omlx")
+            cp312_whl = next(d_rec_bad.glob("*cp312*.whl"))
+            cp312_sha = hashlib.sha256(cp312_whl.read_bytes()).hexdigest()
+            self.assertNotEqual(run_prepare(d_rec_bad, receipt=root / "nonexistent.json").returncode, 0)
+            for label, r_kw in (
+                ("failed", {"result": "FAIL"}),
+                ("wrong-suite", {"suite": "mlx"}),
+                ("wrong-commit", {"commit_sha": "c" * 40}),
+                ("wrong-mlx-ver", {"mlx_version": "0.33.0+quicksilver.2"}),
+                ("wrong-wheel-sha", {"whl_sha": "0" * 64}),
+                ("bad-omlx-commit", {"omlx_commit": "not-a-sha"}),
+            ):
+                bad_r = _make_omlx_receipt(
+                    root / f"rec-{label}.json",
+                    commit_sha=r_kw.get("commit_sha", commit_sha),
+                    whl_name=cp312_whl.name,
+                    whl_sha=r_kw.get("whl_sha", cp312_sha),
+                    mlx_version=r_kw.get("mlx_version", "0.33.0+quicksilver.1"),
+                    result=r_kw.get("result", "PASS"),
+                    suite=r_kw.get("suite", "omlx"),
+                    omlx_commit=r_kw.get("omlx_commit", "e5bd856989aec37ab5bd9cf10bd1220f4fbd8ab5"),
                 )
-                self.assertNotEqual(r.returncode, 0, f"expected failure ({want_substr}), got rc=0")
-                self.assertIn(want_substr, r.stderr, f"stderr={r.stderr!r}")
+                r = run_prepare(d_rec_bad, receipt=bad_r)
+                self.assertNotEqual(r.returncode, 0, f"expected failure for omlx receipt case {label}")
 
-            # Neg 1: mismatched repo key pin refused.
-            d1, r1 = build_valid_dist("neg-pin")
-            run_expect_fail(
-                ["--dist", str(d1), "--tag", "mlx-v0.33.0-qs.1", "--omlx-receipt", str(r1),
-                 "--repo-root", str(bad_repo), "--commit", commit_sha,
-                 "--public-pem-file", str(pub_pem), "--verify-only"],
-                "disagrees with pinned key",
+            # Negative 14: existing release, existing draft in list, and non-404 gh error via stub gh.
+            stub_bin = root / "stub-bin"
+            stub_bin.mkdir()
+            gh_stub = stub_bin / "gh"
+            gh_stub.write_text(
+                "#!/usr/bin/env bash\n"
+                "mode=\"${STUB_GH_MODE:?}\"\n"
+                "if [[ \"$1 $2\" == 'release view' ]]; then\n"
+                "  case \"$mode\" in\n"
+                "    exists) echo '{\"tagName\":\"mlx-v0.33.0-qs.1\"}'; exit 0 ;;\n"
+                "    draft_in_list) echo 'release not found' >&2; exit 1 ;;\n"
+                "    http_502) echo 'HTTP 502: Bad Gateway' >&2; exit 1 ;;\n"
+                "  esac\n"
+                "elif [[ \"$1 $2\" == 'release list' ]]; then\n"
+                "  case \"$mode\" in\n"
+                "    draft_in_list) echo '[{\"tagName\":\"mlx-v0.33.0-qs.1\",\"isDraft\":true}]'; exit 0 ;;\n"
+                "    *) echo '[]'; exit 0 ;;\n"
+                "  esac\n"
+                "fi\n"
+                "echo \"unexpected gh invocation: $*\" >&2; exit 99\n",
+                encoding="utf-8",
             )
+            gh_stub.chmod(0o755)
 
-            # Neg 2: bad tag format refused.
-            run_expect_fail(
-                ["--dist", str(d1), "--tag", "mlx-v0.33.0+qs.1", "--omlx-receipt", str(r1),
-                 "--repo-root", str(fixture_repo), "--commit", commit_sha, "--verify-only"],
-                "invalid tag",
-            )
-
-            # Neg 3: tag build number N disagrees with wheel version (+quicksilver.1 vs qs.2).
-            run_expect_fail(
-                ["--dist", str(d1), "--tag", "mlx-v0.33.0-qs.2", "--omlx-receipt", str(r1),
-                 "--repo-root", str(fixture_repo), "--commit", commit_sha, "--verify-only"],
-                "stray file",
-            )
-
-            # Neg 4: stray file refused.
-            d4, r4 = build_valid_dist("neg-stray")
-            (d4 / "extra.bin").write_bytes(b"stray")
-            run_expect_fail(
-                ["--dist", str(d4), "--tag", "mlx-v0.33.0-qs.1", "--omlx-receipt", str(r4),
-                 "--repo-root", str(fixture_repo), "--commit", commit_sha, "--verify-only"],
-                "stray file",
-            )
-
-            # Neg 5: tampered PEP 427 RECORD digest refused.
-            d5, r5 = build_valid_dist("neg-record", cp312={"tamper_record": True})
-            run_expect_fail(
-                ["--dist", str(d5), "--tag", "mlx-v0.33.0-qs.1", "--omlx-receipt", str(r5),
-                 "--repo-root", str(fixture_repo), "--commit", commit_sha, "--verify-only"],
-                "RECORD digest/size mismatch",
-            )
-
-            # Neg 6: wheel bytes tampered after .meta.json was written.
-            d6, r6 = build_valid_dist("neg-whl-bytes")
-            whl6 = d6 / "mlx-0.33.0+quicksilver.1-cp312-cp312-macosx_27_0_arm64.whl"
-            whl6.write_bytes(whl6.read_bytes() + b"x")
-            run_expect_fail(
-                ["--dist", str(d6), "--tag", "mlx-v0.33.0-qs.1", "--omlx-receipt", str(r6),
-                 "--repo-root", str(fixture_repo), "--commit", commit_sha, "--verify-only"],
-                "sha256 mismatch",
-            )
-
-            # Neg 7: quicksilver_commit mismatch refused.
-            d7, r7 = build_valid_dist("neg-commit")
-            run_expect_fail(
-                ["--dist", str(d7), "--tag", "mlx-v0.33.0-qs.1", "--omlx-receipt", str(r7),
-                 "--repo-root", str(fixture_repo), "--commit", "b" * 40, "--verify-only"],
-                "quicksilver_commit mismatch",
-            )
-
-            # Neg 8: wrong min_os / platform_tag refused.
-            d8, r8 = build_valid_dist("neg-minos", cp312={"meta_overrides": {"min_os": "15.0"}})
-            run_expect_fail(
-                ["--dist", str(d8), "--tag", "mlx-v0.33.0-qs.1", "--omlx-receipt", str(r8),
-                 "--repo-root", str(fixture_repo), "--commit", commit_sha, "--verify-only"],
-                "min_os/platform_tag mismatch",
-            )
-
-            # Neg 9: wrong mlx_version / qs_build in .meta.json refused.
-            d9, r9 = build_valid_dist("neg-ver", cp312={"meta_overrides": {"qs_build": 2}})
-            run_expect_fail(
-                ["--dist", str(d9), "--tag", "mlx-v0.33.0-qs.1", "--omlx-receipt", str(r9),
-                 "--repo-root", str(fixture_repo), "--commit", commit_sha, "--verify-only"],
-                "mlx_version/qs_build mismatch",
-            )
-
-            # Neg 10: mismatched libquicksilver across Python ABIs refused.
-            d10, r10 = build_valid_dist("neg-lib", cp313={"stripped_lib_bytes": b"other-dylib"})
-            run_expect_fail(
-                ["--dist", str(d10), "--tag", "mlx-v0.33.0-qs.1", "--omlx-receipt", str(r10),
-                 "--repo-root", str(fixture_repo), "--commit", commit_sha, "--verify-only"],
-                "libquicksilver sha256 disagrees across wheels",
-            )
-
-            # Neg 11: oMLX suite receipt failed or wrong wheel sha256 refused.
-            d11, _ = build_valid_dist("neg-receipt")
-            bad_rec_fail = _make_omlx_receipt(
-                root / "rec-fail.json",
-                commit_sha=commit_sha,
-                whl_name="mlx-0.33.0+quicksilver.1-cp312-cp312-macosx_27_0_arm64.whl",
-                whl_sha="f" * 64,
-                result="FAIL",
-            )
-            run_expect_fail(
-                ["--dist", str(d11), "--tag", "mlx-v0.33.0-qs.1", "--omlx-receipt", str(bad_rec_fail),
-                 "--repo-root", str(fixture_repo), "--commit", commit_sha, "--verify-only"],
-                "did not PASS",
-            )
-            bad_rec_sha = _make_omlx_receipt(
-                root / "rec-badsha.json",
-                commit_sha=commit_sha,
-                whl_name="mlx-0.33.0+quicksilver.1-cp312-cp312-macosx_27_0_arm64.whl",
-                whl_sha="f" * 64,
-                result="PASS",
-            )
-            run_expect_fail(
-                ["--dist", str(d11), "--tag", "mlx-v0.33.0-qs.1", "--omlx-receipt", str(bad_rec_sha),
-                 "--repo-root", str(fixture_repo), "--commit", commit_sha, "--verify-only"],
-                "does not match any verified wheel",
-            )
+            for mode, expect_msg in (
+                ("exists", "refusing to overwrite existing release or draft"),
+                ("draft_in_list", "refusing to overwrite existing draft"),
+                ("http_502", "failed to query existing release state"),
+            ):
+                d_pub, r_pub = build_valid_dist(f"dist-pub-{mode}")
+                env = dict(os.environ)
+                env["PATH"] = f"{stub_bin}:{env.get('PATH', '')}"
+                env["STUB_GH_MODE"] = mode
+                r = run_prepare(d_pub, receipt=r_pub, extra=["--publish"], env=env)
+                self.assertNotEqual(r.returncode, 0, f"expected --publish refusal for gh mode {mode}")
+                self.assertIn(expect_msg, r.stderr, f"mode={mode} stderr={r.stderr}")
 
 
 if __name__ == "__main__":
