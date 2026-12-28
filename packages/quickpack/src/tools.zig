@@ -18,7 +18,7 @@ pub const Error = error{
     Signaled,
     OutputTooLarge,
     TimedOut,
-    /// Git got no data for `GIT_STALL_MS`, also in a second try.
+    /// Git got no data for `GIT_STALL_MS`, also in a second try if there was one.
     Stalled,
     ArchiveTooLarge,
     InsecureUrl,
@@ -1226,8 +1226,8 @@ fn killHardAndReap(child: *std.process.Child, io: std.Io, own_pgid: bool) void {
 }
 
 /// Asks the child to end, so that git removes its lock files and ends its own helpers, and ends it
-/// hard if it does not do so in time.
-fn endAndReap(child: *std.process.Child, io: std.Io, grace_ms: u64) void {
+/// hard if it does not do so in time. Returns whether the child ended without force.
+fn endAndReap(child: *std.process.Child, io: std.Io, grace_ms: u64) bool {
     if (child.id) |pid| {
         _ = std.posix.system.kill(pid, .TERM);
         const end = std.Io.Timestamp.now(io, .awake).nanoseconds + @as(i96, grace_ms) * std.time.ns_per_ms;
@@ -1243,13 +1243,18 @@ fn endAndReap(child: *std.process.Child, io: std.Io, grace_ms: u64) void {
             _ = std.c.nanosleep(&req, null);
         }
     }
+    const ended = child.id == null;
     killHardAndReap(child, io, false);
+    return ended;
 }
 
 const Stall = struct {
     limit_ms: u64,
     /// The checkout that git works on.
     checkout: []const u8,
+    /// Set when git had to be killed. Its lock file or its half-made folder can still be there, so a
+    /// second try would fail with a message about them.
+    killed: bool = false,
 
     /// The size of the packs in the checkout, which grows while git receives one, also when git
     /// reports no progress.
@@ -1382,7 +1387,7 @@ fn spawnAndRun(
     stdout_mode: StdoutMode,
     listing: ListingLimits,
     deadline_ms: ?u64,
-    stall: ?Stall,
+    stall: ?*Stall,
     defer_deadline_until_stdout: bool,
     out_status: ?*Status,
 ) Error!RunResult {
@@ -1511,7 +1516,7 @@ fn spawnAndRun(
             if (ready > 0 or pack_bytes != before) {
                 last_sign_ns = now;
             } else if (now - last_sign_ns >= @as(i96, s.limit_ms) * std.time.ns_per_ms) {
-                endAndReap(&child, io, @min(s.limit_ms, 5000));
+                s.killed = !endAndReap(&child, io, @min(s.limit_ms, 5000));
                 if (out_status) |st| st.* = .timed_out;
                 return Error.Stalled;
             }
@@ -1968,7 +1973,7 @@ pub fn run(allocator: Allocator, io: std.Io, purpose: Purpose, args: Args) Error
             if (args.git_dir) |gd| {
                 try argv.appendSlice(allocator, &.{ "-C", gd });
             }
-            var watched = spec.stall_ms != null;
+            var watched = purpose == .git_untrusted_fetch;
             for (args.git_args) |arg| {
                 try argv.append(allocator, arg);
                 // The progress of clone, fetch and checkout is a sign of life (`spawnAndRun`).
@@ -2064,7 +2069,7 @@ pub fn run(allocator: Allocator, io: std.Io, purpose: Purpose, args: Args) Error
 
     const return_nonzero = spec.return_nonzero_status or (capture_download_http_code and args.out_status != null);
 
-    const stall: ?Stall = if (spec.stall_ms) |ms| .{
+    var stall: ?Stall = if (spec.stall_ms) |ms| .{
         .limit_ms = if (builtin.is_test) args.test_stall_ms orelse ms else ms,
         // `git clone` names its new folder last.
         .checkout = args.git_dir orelse if (args.git_args.len > 0) args.git_args[args.git_args.len - 1] else return Error.IoFailed,
@@ -2094,11 +2099,11 @@ pub fn run(allocator: Allocator, io: std.Io, purpose: Purpose, args: Args) Error
                 .kept_bytes = args.listing_bytes_kept,
             },
             deadline_ms,
-            stall,
+            if (stall) |*s| s else null,
             builtin.is_test and args.test_deadline_after_stdout and args.test_deadline_ms != null,
             args.out_status,
         )) |r| break r else |err| {
-            if (err != Error.Stalled or second) return err;
+            if (err != Error.Stalled or second or stall.?.killed) return err;
             second = true;
             std.debug.print("qpk: git got no data for {d} seconds; trying once more\n", .{stall.?.limit_ms / 1000});
         }
