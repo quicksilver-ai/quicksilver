@@ -277,7 +277,7 @@ test "quickpack.yaml: parse sections, nested maps, sequences, JSON flow, comment
     try std.testing.expectEqualStrings("qwen4-serve", m.name);
     try std.testing.expectEqualStrings("0.3.0", m.version.?);
     try std.testing.expectEqualStrings("Qwen4 serving stack", m.description.?);
-    try std.testing.expectEqualStrings("mlx-serve --model $QPK_WEIGHT_QWEN4_HINT4L", m.findScript("serve").?);
+    try std.testing.expectEqualStrings("mlx-serve --model $QPK_WEIGHT_QWEN4_HINT4L", m.findScript("serve").?.shell);
     try std.testing.expectEqual(@as(usize, 4), m.entrypoints.count());
     try std.testing.expectEqual(@as(usize, 3), m.deps.items.len);
 
@@ -306,7 +306,7 @@ test "quickpack.yaml: parse sections, nested maps, sequences, JSON flow, comment
     defer m2.deinit();
     try std.testing.expectEqual(m.deps.items.len, m2.deps.items.len);
     try std.testing.expectEqual(m.entrypoints.count(), m2.entrypoints.count());
-    try std.testing.expectEqualStrings(m.findScript("bench").?, m2.findScript("bench").?);
+    try std.testing.expectEqualStrings(m.findScript("bench").?.shell, m2.findScript("bench").?.shell);
     try std.testing.expectEqualStrings("qs_entry_init_rdna4", m2.resolveEntrypoint("rdna4").?.symbol.?);
 
     // Re-serializing `m2` must produce byte-for-byte identical YAML!

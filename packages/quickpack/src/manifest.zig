@@ -470,6 +470,25 @@ pub fn resolveLibraryPathAlloc(
 
 // ── Build Commands & Per-OS Build Specs (#1274) ──────────────────────────────
 
+/// Text from a manifest, for the screen: print it with `{f}`. Everything except printable ASCII is
+/// written as a visible escape.
+pub const ScreenText = struct {
+    text: []const u8,
+
+    pub fn format(self: ScreenText, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        for (self.text) |b| {
+            switch (b) {
+                '\r' => try w.writeAll("\\r"),
+                '\n' => try w.writeAll("\\n"),
+                '\t' => try w.writeAll("\\t"),
+                0x08 => try w.writeAll("\\b"),
+                0x20...0x7e => try w.writeByte(b),
+                else => try w.print("\\x{x:0>2}", .{b}),
+            }
+        }
+    }
+};
+
 /// Borrowed view of a single resolved build command: either a direct argument vector
 /// (`.exec`, preferred; executed without a shell) or a legacy `/bin/sh -c` scalar string.
 pub const BuildCommandView = union(enum) {
@@ -578,14 +597,24 @@ pub const BuildCommandView = union(enum) {
         }
     }
 
-    pub fn writeDisplay(self: BuildCommandView, w: *std.Io.Writer) !void {
+    /// The one form of a command on the screen (#2041): print the view with `{f}`.
+    pub fn format(self: BuildCommandView, w: *std.Io.Writer) std.Io.Writer.Error!void {
         switch (self) {
-            .shell => |cmd| try w.writeAll(cmd),
+            .shell => |cmd| try w.print("{f}", .{ScreenText{ .text = cmd }}),
             .exec => |args| {
                 try w.writeByte('[');
                 for (args, 0..) |arg, i| {
                     if (i > 0) try w.writeAll(", ");
-                    try qsyaml.writeScalar(w, arg);
+                    if (!qsyaml.needsQuoting(arg)) {
+                        try w.print("{f}", .{ScreenText{ .text = arg }});
+                        continue;
+                    }
+                    try w.writeByte('"');
+                    for (arg) |*c| {
+                        if (c.* == '"' or c.* == '\\') try w.writeByte('\\');
+                        try w.print("{f}", .{ScreenText{ .text = c[0..1] }});
+                    }
+                    try w.writeByte('"');
                 }
                 try w.writeByte(']');
             },
@@ -826,7 +855,19 @@ pub const BuildSpec = union(enum) {
         }
     }
 
-    pub fn hashTagged(self: *const BuildSpec, h: *std.crypto.hash.sha2.Sha256, tag: []const u8) void {
+    /// For the screen, with `{f}` right after `build:`: the command, or one line for each system.
+    pub fn format(self: *const BuildSpec, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        switch (self.*) {
+            .direct => |*c| try w.print(" {f}", .{c.view()}),
+            .by_os => |*m| {
+                if (m.default) |*c| try w.print("\n    default: {f}", .{c.view()});
+                if (m.linux) |*c| try w.print("\n    linux: {f}", .{c.view()});
+                if (m.macos) |*c| try w.print("\n    macos: {f}", .{c.view()});
+            },
+        }
+    }
+
+    pub fn hashTagged(self: *const BuildSpec, h:*std.crypto.hash.sha2.Sha256, tag: []const u8) void {
         switch (self.*) {
             .direct => |*c| c.hashTagged(h, tag),
             .by_os => |*m| {
@@ -1672,11 +1713,15 @@ fn isPlainAsciiDigits(s: []const u8) bool {
 
 pub const ScriptEntry = struct {
     name: []u8,
-    cmd: []u8,
+    script_text: []u8,
 
     pub fn deinit(self: *ScriptEntry, a: Allocator) void {
         a.free(self.name);
-        a.free(self.cmd);
+        a.free(self.script_text);
+    }
+
+    pub fn command(self: *const ScriptEntry) BuildCommandView {
+        return .{ .shell = self.script_text };
     }
 };
 
@@ -1807,9 +1852,9 @@ pub const Manifest = struct {
         return list.toOwnedSlice(a);
     }
 
-    pub fn findScript(self: *const Manifest, name: []const u8) ?[]const u8 {
-        for (self.scripts.items) |s| {
-            if (std.mem.eql(u8, s.name, name)) return s.cmd;
+    pub fn findScript(self: *const Manifest, name: []const u8) ?BuildCommandView {
+        for (self.scripts.items) |*s| {
+            if (std.mem.eql(u8, s.name, name)) return s.command();
         }
         return null;
     }
@@ -2010,7 +2055,7 @@ pub const Manifest = struct {
                 errdefer allocator.free(sn);
                 const sc_cmd = try allocator.dupe(u8, cmd);
                 errdefer allocator.free(sc_cmd);
-                try m.scripts.append(allocator, .{ .name = sn, .cmd = sc_cmd });
+                try m.scripts.append(allocator, .{ .name = sn, .script_text = sc_cmd });
             }
         }
 
@@ -2180,7 +2225,7 @@ pub const Manifest = struct {
                 try w.writeAll("  ");
                 try qsyaml.writeScalar(w, s.name);
                 try w.writeAll(": ");
-                try qsyaml.writeScalar(w, s.cmd);
+                try qsyaml.writeScalar(w, s.script_text);
                 try w.writeByte('\n');
             }
             if (!emitted_build) {
@@ -5642,6 +5687,23 @@ test "error-path: validatePackageName" {
         }
     }.runCheck, .{});
     try std.testing.expect(runs >= 2);
+}
+
+test "a command has one form on the screen" {
+    var text: [256]u8 = undefined;
+    for (&text, 0..) |*b, i| b.* = @intCast(i);
+    for ([_]BuildCommandView{ .{ .shell = &text }, .{ .exec = &.{ "make", &text } } }) |command| {
+        const shown = try std.fmt.allocPrint(std.testing.allocator, "{f}", .{command});
+        defer std.testing.allocator.free(shown);
+        for (shown) |b| try std.testing.expect(b >= 0x20 and b < 0x7f);
+    }
+    var spec: BuildSpec = .{ .by_os = .{} };
+    defer spec.deinit(std.testing.allocator);
+    spec.by_os.macos = .{ .shell = try std.testing.allocator.dupe(u8, "make a\nmake b") };
+    spec.by_os.default = .{ .shell = try std.testing.allocator.dupe(u8, "make") };
+    try std.testing.expectFmt("build:\n    default: make\n    macos: make a\\nmake b", "build:{f}", .{&spec});
+    const args: BuildCommandView = .{ .exec = &.{ "sh", "-c", "echo \"a\\b\"\tc", "" } };
+    try std.testing.expectFmt("[sh, -c, \"echo \\\"a\\\\b\\\"\\tc\", \"\"]", "{f}", .{args});
 }
 
 test "a build command that runs zig in any form gets the Zig version check" {

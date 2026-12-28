@@ -5465,12 +5465,9 @@ pub fn installDepWithOptions(
         // An install never runs `scripts.build` of a dependency. The user asked for builds, so say it.
         const own_build = if (effective_pkg_manifest) |pm| (if (pm.build_script) |*bs| bs.resolveForOs(options.target_triple.os) else null) else null;
         if (asked) if (own_build) |bcmd| {
-            var cmd_aw: std.Io.Writer.Allocating = .init(allocator);
-            defer cmd_aw.deinit();
-            bcmd.writeDisplay(&cmd_aw.writer) catch return FetchError.OutOfMemory;
             std.debug.print(
-                "qpk: note: '{s}' has no build that an install can run, so nothing was built; to build it, run `{s}` in its installed folder\n",
-                .{ slot_name, cmd_aw.written() },
+                "qpk: note: '{s}' has no build that an install can run, so nothing was built; to build it, run `{f}` in its installed folder\n",
+                .{ slot_name, bcmd },
             );
         };
     }
@@ -5493,17 +5490,12 @@ pub fn installDepWithOptions(
         const token = approval.digestCommand(options.build_path, slot_name, bcmd, &pre_digest, &prepared, &id, active_endpoint, sec_key, overlay_ptr, applied_patches.items);
         computed_build_key = token;
 
-        var cmd_disp_aw: std.Io.Writer.Allocating = .init(allocator);
-        defer cmd_disp_aw.deinit();
-        bcmd.writeDisplay(&cmd_disp_aw.writer) catch return FetchError.IoFailed;
-        const bcmd_display = cmd_disp_aw.written();
-
         if (options.request != null or (options.enforce_approval and effective_run_dep_build)) {
             const build_info: approval.PromptInfo = .{
                 .name = slot_name,
                 .section_key = sec_key,
                 .source_digest = &pre_digest,
-                .command = bcmd_display,
+                .command = bcmd,
                 .env = if (overlay_ptr) |ov| &ov.env else null,
             };
             if (options.request) |request| {
