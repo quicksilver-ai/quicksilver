@@ -206,7 +206,8 @@ pub const Open = extern struct {
     config_json: Str,
     context: u32,
     max_concurrent: u32,
-    /// Advisory remaining memory budget in bytes (`0 = none`; #1028).
+    /// Memory budget in bytes. An engine that needs more must refuse to open (#1028). 0 means "no budget"; turn it into
+    /// `quickplan`'s optional budget with `quickplan.budgetFromOpen`, where 0 means "nothing left".
     memory_budget: u64,
     /// Reserved (must be empty).
     settings_json: Str,
@@ -502,10 +503,14 @@ pub const Status = extern struct {
     prefill_tps: f64 = 0,
 };
 
+/// What a model reserves, in bytes. `quickplan.MemoryPlan.stats` gives these numbers.
 pub const Memory = extern struct {
     size: u32 = @sizeOf(Memory),
+    /// Reserved until close.
     active: u64 = 0,
+    /// Can be freed by `trim`, as long as it is allocated.
     cache: u64 = 0,
+    /// The most the model reserves. `active + cache` is below it after a `trim`.
     peak: u64 = 0,
 };
 

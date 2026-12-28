@@ -4,7 +4,9 @@ import http.server
 import io
 import os
 import random
+import re
 from pathlib import Path
+import shutil
 import subprocess
 import tarfile
 import tempfile
@@ -426,6 +428,98 @@ class Inputs(unittest.TestCase):
         call_git("verify")
         call_git("remove", "sublib")
 
+    def test_quickserve_source_install_reaches_internal_packages(self):
+        """#1784: a source install of quickserve walks this repository's real manifests, internal ones included."""
+        source = Path(__file__).resolve().parent.parent
+        repo = self.project.parent / "monorepo"
+        tags = []
+        manifests = subprocess.run(["git", "ls-files", ":(glob)packages/**/quickpack.yaml"], cwd=source, check=True,
+                                   capture_output=True, text=True).stdout.split()
+        for manifest in manifests:
+            # The external tokenizer sources need the network; every dependency inside the repository stays.
+            text = (source / manifest).read_text().split("  mlx_serve_text:\n")[0]
+            text = text.replace("quicksilver-ai/quicksilver", "fixture/monorepo")
+            package = (repo / manifest).parent
+            package.mkdir(parents=True)
+            (package / "quickpack.yaml").write_text(text)
+            (package / "LICENSE").write_bytes((source / "LICENSE").read_bytes())
+            tags.append(f"{package.name}@{re.search(r'^  version: (.+)$', text, re.M)[1]}")
+        git = ["git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+               "-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false"]
+        for args in (["init", "-q"], ["add", "-A"], ["commit", "-qm", "packages"], *(["tag", t] for t in tags)):
+            subprocess.run([*git, *args], cwd=repo, check=True)
+
+        env = {**os.environ, "QPK_GITHUB_API_URL": "off", "GIT_ALLOW_PROTOCOL": "file", "GIT_CONFIG_COUNT": "1",
+               "GIT_CONFIG_KEY_0": f"url.file://{repo}.insteadOf",
+               "GIT_CONFIG_VALUE_0": "https://github.com/fixture/monorepo.git"}
+
+        def add(name):
+            return subprocess.run([qpk, "add", f"github:fixture/monorepo//packages/{name}@^0.1.0"], cwd=self.project,
+                                  env=env, capture_output=True, text=True, timeout=HANG_LIMIT_S)
+
+        refused = add("quickformats")
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn("'quickformats' is an internal package", refused.stderr)
+        installed = add("quickserve")
+        self.assertEqual(installed.returncode, 0, installed.stderr[-800:])
+        for name in ("quickserve", "quicktok", "quickformats"):
+            self.assertTrue((self.project / ".quickpack/libs" / name / "quickpack.yaml").is_file(), name)
+
+    def test_quickserve_installs_from_one_commit_without_tags(self):
+        """#1784: a source install at a commit needs no package tag and keeps the folders that the build names."""
+        source = Path(__file__).resolve().parent.parent
+        repo = self.project.parent / "monorepo-no-tags"
+        repo.mkdir()
+        archive = subprocess.run(["git", "archive", "HEAD", "LICENSE", "THIRD-PARTY-MLX.txt", "recipes", "packages", "scripts/qpk-paths.tsv"], cwd=source, check=True,
+                                 capture_output=True).stdout
+        subprocess.run(["tar", "-xf", "-", "-C", repo], input=archive, check=True)
+        for manifest in repo.glob("packages/**/quickpack.yaml"):
+            # The external tokenizer sources need the network; every dependency inside the repository stays.
+            manifest.write_text(manifest.read_text().split("  mlx_serve_text:\n")[0])
+        git = ["git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false"]
+        for args in (["init", "-q"], ["add", "-A", "-f"], ["commit", "-qm", "packages"]):
+            subprocess.run([*git, *args], cwd=repo, check=True)
+        commit = subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo, check=True, capture_output=True, text=True).stdout.strip()
+
+        env = {**os.environ, "QPK_GITHUB_API_URL": "off", "GIT_ALLOW_PROTOCOL": "file", "GIT_CONFIG_COUNT": "1",
+               "GIT_CONFIG_KEY_0": f"url.file://{repo}.insteadOf",
+               "GIT_CONFIG_VALUE_0": "https://github.com/quicksilver-ai/quicksilver.git"}
+        for args in (["add", f"github:quicksilver-ai/quicksilver//packages/quickserve@{commit}"], ["install", "--frozen"], ["verify"]):
+            r = subprocess.run([qpk, *args], cwd=self.project, env=env, capture_output=True, text=True, timeout=HANG_LIMIT_S)
+            said = "\n".join(line for line in r.stderr.splitlines() if line.startswith(("qpk", "error:")))
+            self.assertEqual(r.returncode, 0, f"qpk {args[0]}:\n{said[-1500:]}")
+
+        packages = self.project / ".quickpack/libs/quickserve/packages"
+        seen, todo = set(), ["quickserve"]
+        while todo:
+            name = todo.pop()
+            if name in seen:
+                continue
+            seen.add(name)
+            self.assertTrue((packages / name).is_dir(), f"packages/{name} is not in the installed package")
+            for build_file in ("build.zig", "build.zig.zon"):
+                path = packages / name / build_file
+                if path.is_file():
+                    todo += re.findall(r'"\.\./([a-z0-9_]+)', path.read_text())
+        self.assertGreater(len(seen), 10)
+        # Only the files of the module that quickserve uses, so not the scanner with its attack samples.
+        self.assertTrue((packages / "quickpack/src/lookup.zig").is_file())
+        self.assertFalse((packages / "quickpack/src/scanner.zig").exists())
+        self.assertTrue((packages.parent / "recipes").is_dir(), "quickserve embeds ../../recipes")
+
+        # An install cannot run its build, and says how to build it by hand.
+        note = "'quickserve' has no build that an install can run"
+        for args, code in ((["install", "--allow-builds"], 0), (["approve", "quickserve"], 1)):
+            r = subprocess.run([qpk, *args], cwd=self.project, env=env, capture_output=True, text=True, timeout=HANG_LIMIT_S)
+            self.assertEqual(r.returncode, code, r.stderr[-1500:])
+            said = [line for line in r.stderr.splitlines() if note in line]
+            self.assertEqual(len(said), 1, r.stderr[-1500:])
+            self.assertIn("zig build -Doptimize=ReleaseFast", said[0])
+        # The build looks for the tokenizer where qpk installs it, not in a checkout. This test left it out.
+        r = subprocess.run(["zig", "build"], cwd=packages / "quickserve", env=os.environ, capture_output=True, text=True, timeout=HANG_LIMIT_S)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("mlx_serve_text is not installed; run `qpk install`", r.stderr)
+
     def test_github_api_curl_failure_prints_diagnostic(self):
         """Non-zero curl exit from .github_api prints context, URL, exit code, and stderr (never bare CommandFailed)."""
         repo_dir = self.project.parent / "diag-monorepo"
@@ -539,6 +633,194 @@ class Inputs(unittest.TestCase):
         self.assertFalse((self.project / ".quickpack/libs/inline_model").exists())
         manifest_txt = (self.project / "quickpack.yaml").read_text()
         self.assertIn("models:\n  inline_model:", manifest_txt)
+
+
+class PackageArguments(unittest.TestCase):
+    """#1891: every command gives a package argument the same meaning."""
+
+    MIT = "MIT License\nPermission is hereby granted, free of charge, without restriction.\n"
+    BUILD = ("entrypoints:\n  default:\n    library: built/out.txt\n    symbol: demo_init\n"
+             "    build: mkdir -p built && printf 'built\\n' > built/out.txt\n")
+
+    def setUp(self):
+        root = tempfile.TemporaryDirectory()
+        self.addCleanup(root.cleanup)
+        self.root = Path(root.name)
+        self.project = self.root/"project"
+        self.project.mkdir()
+        (self.root/"home").mkdir()
+        # No network: git may only read local repositories, and curl always fails.
+        poison = self.root/"poison-bin"
+        poison.mkdir()
+        (poison/"curl").write_text("#!/bin/sh\necho 'unexpected curl call' >&2\nexit 99\n")
+        (poison/"curl").chmod(0o755)
+        self.env = os.environ | {
+            "HOME": str(self.root/"home"),
+            "QUICKPACK_HOME": str(self.root/"qpk-home"),
+            "PATH": f"{poison}:{os.environ.get('PATH', '')}",
+            "QPK_GITHUB_API_URL": "off",
+            "GIT_ALLOW_PROTOCOL": "file",
+            "GIT_CONFIG_COUNT": "0",
+        }
+        self.env.pop("XDG_CONFIG_HOME", None)
+        self.call("init", "demo")
+        self.manifest = self.project/"quickpack.yaml"
+
+    def call(self, *args, reject=False):
+        r = subprocess.run([qpk, *args], cwd=self.project, env=self.env, capture_output=True, text=True, timeout=HANG_LIMIT_S)
+        self.assertEqual(r.returncode != 0, reject, f"qpk {args}: rc={r.returncode}\n{r.stderr[-1500:]}")
+        return r
+
+    def package(self, name, manifest):
+        pkg = self.root/name
+        pkg.mkdir()
+        (pkg/"LICENSE").write_text(self.MIT)
+        (pkg/"quickpack.yaml").write_text(manifest)
+        (pkg/"src.txt").write_text(name+"\n")
+        return pkg
+
+    def git_package(self, name, manifest, fake=None):
+        """Makes a git repository that `fake` redirects to, and returns its spec, pinned to a commit."""
+        pkg = self.package(name, manifest)
+        fake = fake or f"https://fixture.local/{name}.git"
+        ident = ["-c", "user.name=Test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false"]
+        for args in (["init", "-q"], ["add", "-A"], ["commit", "-qm", "v1.0.0"]):
+            subprocess.run(["git", *ident, *args], cwd=pkg, check=True)
+        commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=pkg, text=True).strip()
+        n = int(self.env["GIT_CONFIG_COUNT"])
+        self.env |= {"GIT_CONFIG_COUNT": str(n+1),
+                     f"GIT_CONFIG_KEY_{n}": f"url.file://{pkg}.insteadOf",
+                     f"GIT_CONFIG_VALUE_{n}": fake}
+        return f"git+{fake}@{commit}"
+
+    def declared(self, kind, name, extra=""):
+        return f"package:\n  name: {name}\n  version: 1.0.0\n{kind}  license: MIT\n{extra}"
+
+    def pin_quickserve(self):
+        """Declares `quickserve` as a local path, which the short name `qsrv` stands for."""
+        pkg = self.package("local-serve", self.declared("  kind: lib\n  header: serve.h\n", "quickserve", self.BUILD))
+        (pkg/"serve.h").write_text("int demo_init(void);\n")
+        self.manifest.write_text(self.manifest.read_text()+"libs:\n  quickserve:\n    source: path\n    path: ../local-serve\n")
+        self.call("lock")
+        return self.manifest.read_bytes()
+
+    def assert_installed(self, section, name, *path):
+        others = [d for d in ("libs", "kernels", "models") if (self.project/".quickpack"/d/name).exists()]
+        self.assertEqual(others, [section])
+        self.assertTrue((self.project/".quickpack"/section/name).joinpath(*(path or ("src.txt",))).is_file())
+        self.assertIn(f"{section}:\n  {name}:", self.manifest.read_text())
+
+    def test_install_reads_kind_of_git_package(self):
+        for kind, section in (("lib", "libs"), ("model", "models")):
+            with self.subTest(kind=kind):
+                name = f"git{kind}"
+                self.call("install", self.git_package(name, self.declared(f"  kind: {kind}\n", name)))
+                self.assert_installed(section, name)
+        self.call("install", "--frozen")
+
+    def test_install_reads_kind_of_github_package(self):
+        spec = self.git_package("hublib", self.declared("  kind: lib\n", "hublib"), "https://github.com/fixture/hublib.git")
+        self.call("install", "github:fixture/hublib@"+spec.rpartition("@")[2])
+        self.assert_installed("libs", "hublib")
+
+    def test_install_refuses_moving_ref_before_download(self):
+        spec = self.git_package("moving", self.declared("  kind: lib\n", "moving")).rpartition("@")[0]
+        shutil.rmtree(self.root/"moving")
+        before = self.manifest.read_bytes()
+        for ref in ("main", "v1.0.0", "^1.0.0"):
+            with self.subTest(ref=ref):
+                r = self.call("install", f"{spec}@{ref}", reject=True)
+                self.assertIn("UnboundEdge", r.stderr)
+                self.assertEqual(self.manifest.read_bytes(), before)
+
+    def test_install_keeps_kernel_without_declared_kind(self):
+        self.call("install", self.git_package("nokind", self.declared("", "nokind")))
+        self.assert_installed("kernels", "nokind")
+
+    def test_approve_reads_kind_of_git_package(self):
+        spec = self.git_package("approved", self.declared("  kind: lib\n", "approved", self.BUILD))
+        self.call("approve", spec)
+        self.call("install", spec)
+        self.assert_installed("libs", "approved", "built", "out.txt")
+
+    def test_unreadable_manifest_changes_nothing(self):
+        spec = self.git_package("broken", "package: [\n")
+        before = self.manifest.read_bytes()
+        for command in ("add", "install"):
+            with self.subTest(command=command):
+                self.call(command, spec, reject=True)
+                self.assertEqual(self.manifest.read_bytes(), before)
+                self.assertFalse((self.project/"quickpack.lock").exists())
+
+    def test_add_without_install_says_kind_is_unknown(self):
+        r = self.call("add", self.git_package("unread", self.declared("  kind: lib\n", "unread")), "--no-install")
+        self.assertIn("--kind", r.stderr)
+
+    def test_short_name_keeps_declared_pin(self):
+        for command in ("install", "add"):
+            with self.subTest(command=command):
+                self.manifest.unlink()
+                self.call("init", "demo")
+                shutil.rmtree(self.root/"local-serve", ignore_errors=True)
+                before = self.pin_quickserve()
+                self.call("approve", "quickserve")
+                self.call(command, "qsrv")
+                self.assertEqual(self.manifest.read_bytes(), before)
+                self.assert_installed("libs", "quickserve", "built", "out.txt")
+                self.call("install", "--frozen")
+
+    def test_add_says_that_the_package_is_declared(self):
+        before = self.pin_quickserve()
+        r = self.call("add", "qsrv", "--no-install")
+        self.assertIn("'quickserve' is already declared as path:../local-serve", r.stderr)
+        self.assertIn("qpk remove quickserve", r.stderr)
+        self.assertEqual(self.manifest.read_bytes(), before)
+        # A flag that would change the entry is refused, not ignored.
+        self.call("add", "qsrv", "--version", "^2.0.0", reject=True)
+        self.assertEqual(self.manifest.read_bytes(), before)
+
+    def test_add_says_what_it_replaces(self):
+        for parent in ("x", "y"):
+            (self.root/parent).mkdir()
+            self.package(f"{parent}/util", self.declared("  kind: lib\n", "util"))
+        said = "replaced 'util' (was path:../x/util); use --name to keep both"
+        self.assertNotIn("replaced", self.call("add", "../x/util").stderr)
+        self.assertNotIn("replaced", self.call("add", "../x/util").stderr)
+        self.assertIn(said, self.call("add", "../y/util").stderr)
+
+    def test_short_name_reaches_declared_package(self):
+        before = self.pin_quickserve()
+        for command in (("lock",), ("approve", "--update"), ("update",), ("why",), ("path",), ("inspect",),
+                        ("patch", "list")):
+            for name in ("quickserve", "qsrv"):
+                with self.subTest(command=command, name=name):
+                    self.call(*command, name)
+                    self.assertEqual(self.manifest.read_bytes(), before)
+
+    def test_short_name_reaches_user_package(self):
+        pkg = self.package("quickserve", self.declared("  kind: lib\n", "quickserve"))
+        self.call("install", "-g", f"path:{pkg}")
+        user = Path(self.env["QUICKPACK_HOME"])/"global/quickpack.yaml"
+        before = user.read_bytes()
+        for command in ("install", "update"):
+            for name in ("quickserve", "qsrv"):
+                with self.subTest(command=command, name=name):
+                    self.call(command, "-g", name)
+                    self.assertEqual(user.read_bytes(), before)
+
+    def test_literal_name_wins_over_short_name(self):
+        self.package("other", self.declared("  kind: lib\n", "other"))
+        self.package("local-serve", self.declared("  kind: lib\n", "quickserve"))
+        self.manifest.write_text(self.manifest.read_text()+"libs:\n  quickserve:\n    source: path\n    path: ../local-serve\n"
+                                 "  qsrv:\n    source: path\n    path: ../other\n")
+        self.call("lock")
+        self.call("install")
+        self.call("install", "qsrv")
+        self.assertTrue(self.call("path", "qsrv").stdout.strip().endswith("/libs/qsrv"))
+        self.assertEqual((self.project/".quickpack/libs/qsrv/src.txt").read_text(), "other\n")
+        self.call("remove", "qsrv")
+        self.assertFalse((self.project/".quickpack/libs/qsrv").exists())
+        self.assertEqual((self.project/".quickpack/libs/quickserve/src.txt").read_text(), "local-serve\n")
 
 
 if __name__ == "__main__":

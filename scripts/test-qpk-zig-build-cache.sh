@@ -311,4 +311,84 @@ cd "$work/z5"
 [[ ! -e .quickpack/kernels/z5_consumer/zig-pkg ]]
 kill "$z5_srv_pid" 2>/dev/null || true
 echo "PASS Z5: fetched Zig dep with relative .path sub-package builds cleanly and leaves no zig-pkg"
+
+# ── Z6 (#1928): data files install on every path, a match in one is printed once, a script is refused ──
+mkdir -p "$work/z6/upstream/mixed/data" "$work/z6/app"
+printf '%s' "$mit_license" > "$work/z6/upstream/mixed/LICENSE"
+# A container that holds text, a table with the executable bit that the build reads, and UTF-16 text.
+printf 'a.txt\0\0\0 sudo make install\n' > "$work/z6/upstream/mixed/data/notes.bin"
+{ head -c 2000 /dev/zero | tr '\0' '\237'; printf '\0\0\200\077'; } > "$work/z6/upstream/mixed/data/table"
+chmod 755 "$work/z6/upstream/mixed/data/table"
+printf '\377\376h\0i\0\n\0' > "$work/z6/upstream/mixed/data/utf16.txt"
+cat > "$work/z6/upstream/mixed/quickpack.yaml" <<'YAML'
+package:
+  name: mixed
+  version: 0.1.0
+  kind: lib
+  license: MIT
+YAML
+z6_manifest() {
+  printf 'package:\n  name: z6-app\n  version: 0.1.0\n  license: MIT\nlibs:\n  mixed:\n    source: path\n    path: ../upstream/mixed\n'
+}
+z6_install() { # <case> <findings expected once each>...
+  local name=$1 log="$work/z6-$1.log" want n
+  shift
+  "$qpk" install --endpoint cpu --allow-builds >"$log" 2>&1 || { echo "FAIL Z6 $name: install refused" >&2; cat "$log" >&2; exit 1; }
+  for want in "$@"; do
+    n=$(grep -F '[WARN]' "$log" | grep -Fc "$want" || true)
+    [[ $n == 1 ]] || { echo "FAIL Z6 $name: '$want' printed $n times, want 1" >&2; cat "$log" >&2; exit 1; }
+  done
+  "$qpk" verify --endpoint cpu
+  "$qpk" scan --endpoint cpu
+}
+notes='data/notes.bin:1 (priv-escalation)'
+utf16='data/utf16.txt (embedded-nul-in-text)'
+cd "$work/z6/app"
+export QUICKSILVER_ENDPOINT=cpu # `qpk patch edit` has no --endpoint
+z6_manifest > quickpack.yaml
+z6_install source "$notes" "$utf16"
+
+"$qpk" patch edit mixed data/table
+printf 'x\0\0 export LD_PRELOAD=/tmp/x.so\n' > patches/mixed/data/extra.bin
+cat patches/mixed/data/extra.bin >> patches/mixed/data/table
+rm patches/mixed/data/extra.bin
+# The table keeps its executable bit in the package, so the new text in it is refused there.
+if "$qpk" install --endpoint cpu >"$work/z6-patched-exec.log" 2>&1; then
+  echo "FAIL Z6: a HIGH pattern in an executable file passed" >&2
+  exit 1
+fi
+grep -Fq 'data/table' "$work/z6-patched-exec.log"
+grep -Fq 'so-injection' "$work/z6-patched-exec.log"
+rm -rf patches .quickpack quickpack.lock
+z6_manifest > quickpack.yaml
+"$qpk" install --endpoint cpu >/dev/null 2>&1
+"$qpk" patch edit mixed data/notes.bin
+printf 'x\0\0 export LD_PRELOAD=/tmp/x.so\n' >> patches/mixed/data/notes.bin
+z6_install patched "$notes" 'data/notes.bin:2 (so-injection)' "$utf16"
+
+# The build names the data that it reads and writes, and its output holds a match too.
+rm -rf patches .quickpack quickpack.lock
+z6_manifest > quickpack.yaml
+printf '    build: mkdir -p built && cat data/table data/notes.bin > built/out.bin && dd if=/dev/zero of=built/zero.bin bs=1024 count=8\n' >> quickpack.yaml
+"$qpk" approve mixed --endpoint cpu
+z6_install built "$notes" 'built/out.bin:1 (priv-escalation)' "$utf16"
+rm -rf .quickpack
+z6_install stored-build "$notes" 'built/out.bin:1 (priv-escalation)' "$utf16"
+
+rm -rf .quickpack quickpack.lock
+z6_manifest > quickpack.yaml
+printf '    adapter:\n      kind: raw_asset\n' >> quickpack.yaml
+z6_install adapted "$notes" "$utf16"
+
+# The same bytes with a script ending are refused.
+cp "$work/z6/upstream/mixed/data/notes.bin" "$work/z6/upstream/mixed/data/notes.sh"
+rm -rf .quickpack quickpack.lock
+z6_manifest > quickpack.yaml
+if "$qpk" install --endpoint cpu >"$work/z6-script.log" 2>&1; then
+  echo "FAIL Z6: a script with a HIGH pattern passed" >&2
+  exit 1
+fi
+grep -Fq 'data/notes.sh:1 (priv-escalation)' "$work/z6-script.log"
+grep -Fq "SecurityScanFailed" "$work/z6-script.log"
+echo "PASS Z6: data files install on every path, their matches are printed once, scripts are refused"
 echo "test-qpk-zig-build-cache: ALL CHECKS PASSED"

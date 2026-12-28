@@ -362,6 +362,7 @@ pub const Ledger = struct {
         }
         const total_slots = std.math.mul(u64, cfg.num_pages, cfg.page_size) catch return Error.InvalidConfig;
         if (total_slots > std.math.maxInt(i32)) return Error.InvalidConfig;
+        _ = std.math.mul(u64, cfg.num_pages, cfg.bytes_per_page) catch return Error.InvalidConfig;
 
         const slots = allocator.alloc(SeqRecord, cfg.max_slots) catch return Error.OutOfMemory;
         errdefer allocator.free(slots);
@@ -459,12 +460,15 @@ pub const Ledger = struct {
     /// Pure read-only pre-check before a `KvPool` allocates GPU buffers (`#409` K11).
     /// Verifies owner thread, open/non-faulted ledger state, queue compatibility, and that no
     /// `KvPool` has ever been bound to this ledger (live or after a prior pool's `deinit`).
-    pub fn checkBindPool(self: *const Ledger, queue_id: u64) Error!void {
+    /// `pool_bytes_per_page` is the size of one page in the pool. Another value in this ledger's config would make every
+    /// memory number of the scheduler and the prefix cache wrong, so it is refused with `InvalidConfig` (#1869).
+    pub fn checkBindPool(self: *const Ledger, queue_id: u64, pool_bytes_per_page: u64) Error!void {
         try self.checkOwnerThread();
         if (self.closed or self.faulted) return Error.InvalidState;
         if (queue_id == 0) return Error.InvalidArgument;
         if (self.queue_bound and self.bound_queue_id != queue_id) return Error.WrongQueue;
         if (self.pool_bound) return Error.InvalidState;
+        if (self.cfg.bytes_per_page != pool_bytes_per_page) return Error.InvalidConfig;
     }
 
     /// Permanently bind this ledger to a single GPU `KvPool` (`pool_id != 0`, `#409` K11).

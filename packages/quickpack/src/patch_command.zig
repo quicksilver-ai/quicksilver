@@ -75,10 +75,11 @@ fn capture(
         else => return error.ModifiedInstallation,
     };
     defer rec.deinit();
-    var digest_out = try fetcher.verifyLockedDigest(a, pkg, entry, sec.key, &rec, true);
+    var digest_out = try fetcher.verifyLockedDigest(a, pkg, entry, sec.key, &rec);
     defer digest_out.deinit(a);
     switch (digest_out) {
-        .match => {},
+        // A patch applies to the source, which is complete without a build.
+        .match, .not_built => {},
         .mismatch => return error.ModifiedInstallation,
         .wrong_type => |issue| {
             std.debug.print("qpk patch: package '{s}' {s} ({s})\n", .{ entry.name, issue.reason, issue.path });

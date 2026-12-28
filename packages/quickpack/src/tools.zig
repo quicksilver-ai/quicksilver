@@ -135,6 +135,19 @@ pub const DEFAULT_STDOUT_CAP: usize = 16 * 1024 * 1024;
 pub const PUBLISH_STDOUT_CAP: usize = 32 * 1024 * 1024;
 pub const STDERR_TAIL_CAP: usize = 8 * 1024;
 pub const MAX_ARCHIVE_LINE_BYTES: usize = 64 * 1024;
+/// The most listing text that qpk keeps for one archive, over all listings of that archive.
+/// 1,000,000 entries with ordinary names need about half of it.
+pub const MAX_ARCHIVE_LISTING_BYTES: usize = 512 * 1024 * 1024;
+
+/// Limits of one `tar_list` / `zip_list` run. `kept_bytes` is the listing text of the same
+/// archive that the caller already holds; it counts towards `max_bytes`.
+const ListingLimits = struct {
+    /// Only for the refusal message.
+    archive_path: []const u8 = "",
+    max_entries: usize = 0,
+    max_bytes: usize = MAX_ARCHIVE_LISTING_BYTES,
+    kept_bytes: usize = 0,
+};
 pub const NON_DOWNLOAD_DEADLINE_MS: u64 = 120 * 1000;
 pub const MAX_HF_TOKEN_BYTES: usize = 4096;
 /// Headroom added to HF tree JSON file sizes for curl's `--max-filesize` because `curl -L`
@@ -455,6 +468,8 @@ pub const Args = struct {
     out_status: ?*Status = null,
     /// Curl URL (`hf_api`, `hf_download`, `url_download`).
     url: ?[]const u8 = null,
+    /// Put the response headers before the body in stdout (`hf_api`).
+    include_headers: bool = false,
     /// Output file path (`hf_download`, `url_download`).
     out_path: ?[]const u8 = null,
     /// Optional file size from HF tree JSON (`hf_download` `--max-filesize`).
@@ -483,6 +498,10 @@ pub const Args = struct {
     archive_verbose: bool = false,
     /// Maximum archive entries for streaming entry cap (`tar_list`, `zip_list`).
     max_entries: usize = 1_000_000,
+    /// Maximum listing text for one archive (`tar_list`, `zip_list`), `listing_bytes_kept` included.
+    max_listing_bytes: usize = MAX_ARCHIVE_LISTING_BYTES,
+    /// Listing text of the same archive that the caller already holds.
+    listing_bytes_kept: usize = 0,
     /// Copy arguments (`copy_fs`).
     copy_mode: CopyMode = .plain,
     copy_src: ?[]const u8 = null,
@@ -1299,7 +1318,7 @@ fn spawnAndRun(
     isolate_process_group: bool,
     inherit_lock_fd: ?fsopen.Fd,
     stdout_mode: StdoutMode,
-    max_entries: usize,
+    listing: ListingLimits,
     deadline_ms: ?u64,
     defer_deadline_until_stdout: bool,
     out_status: ?*Status,
@@ -1484,14 +1503,20 @@ fn spawnAndRun(
                                 try stdout_buf.appendSlice(allocator, chunk);
                             },
                             .stream_entries => {
+                                if (listing.kept_bytes +| stdout_buf.items.len +| chunk.len > listing.max_bytes) {
+                                    killHardAndReap(&child, io, own_pgid);
+                                    std.debug.print("qpk: the listing of archive '{s}' exceeded the limit of {d} bytes\n", .{ listing.archive_path, listing.max_bytes });
+                                    stderr_tail.printTail();
+                                    return Error.ArchiveTooLarge;
+                                }
                                 for (chunk) |b| {
                                     if (b == '\n') {
                                         entry_count += 1;
                                         cur_line_len = 0;
                                         has_partial_line = false;
-                                        if (entry_count > max_entries) {
+                                        if (entry_count > listing.max_entries) {
                                             killHardAndReap(&child, io, own_pgid);
-                                            std.debug.print("qpk: {s} archive listing exceeded {d} entries\n", .{ tool_label, max_entries });
+                                            std.debug.print("qpk: {s} archive listing exceeded {d} entries\n", .{ tool_label, listing.max_entries });
                                             stderr_tail.printTail();
                                             return Error.ArchiveTooLarge;
                                         }
@@ -1512,9 +1537,9 @@ fn spawnAndRun(
                     } else if (n_rc == 0) {
                         if (stdout_mode == .stream_entries and has_partial_line) {
                             entry_count += 1;
-                            if (entry_count > max_entries) {
+                            if (entry_count > listing.max_entries) {
                                 killHardAndReap(&child, io, own_pgid);
-                                std.debug.print("qpk: {s} archive listing exceeded {d} entries\n", .{ tool_label, max_entries });
+                                std.debug.print("qpk: {s} archive listing exceeded {d} entries\n", .{ tool_label, listing.max_entries });
                                 stderr_tail.printTail();
                                 return Error.ArchiveTooLarge;
                             }
@@ -1745,6 +1770,11 @@ pub fn isSuccessfulDownloadHttpCode(raw: []const u8, allow_206: bool) bool {
     return code == 200 or (allow_206 and code == 206);
 }
 
+const CURL_FLAGS = [_][]const u8{ "-q", "-fsS", "-g", "-L", "--connect-timeout", "30", "--speed-limit", "1024", "--speed-time", "60" };
+/// For the response headers in the output. Without the second flag, the answer of an HTTPS proxy comes first and looks
+/// like the response.
+const CURL_HEADER_FLAGS = [_][]const u8{ "-i", "--suppress-connect-headers" };
+
 /// Runs an external tool according to its comptime `Purpose` policy row.
 pub fn run(allocator: Allocator, io: std.Io, purpose: Purpose, args: Args) Error!RunResult {
     if (purpose == .git_publish_batch) return Error.IoFailed;
@@ -1808,10 +1838,7 @@ pub fn run(allocator: Allocator, io: std.Io, purpose: Purpose, args: Args) Error
             // `.github_api` omits `-f` and adds `-i` so `release_fetch.zig` distinguishes HTTP 404
             // from 403/5xx (fail-closed) and follows `Link: <...>; rel="next"` pagination headers.
             const curl_base_flags: []const []const u8 = if (purpose == .github_api)
-                &.{
-                    "-q",
-                    "-sS",
-                    "-i",
+                &([_][]const u8{ "-q", "-sS" } ++ CURL_HEADER_FLAGS ++ [_][]const u8{
                     "-g",
                     "-L",
                     "-H",
@@ -1824,20 +1851,11 @@ pub fn run(allocator: Allocator, io: std.Io, purpose: Purpose, args: Args) Error
                     "1024",
                     "--speed-time",
                     "60",
-                }
+                })
+            else if (args.include_headers)
+                &(CURL_FLAGS ++ CURL_HEADER_FLAGS)
             else
-                &.{
-                    "-q",
-                    "-fsS",
-                    "-g",
-                    "-L",
-                    "--connect-timeout",
-                    "30",
-                    "--speed-limit",
-                    "1024",
-                    "--speed-time",
-                    "60",
-                };
+                &CURL_FLAGS;
             try argv.appendSlice(allocator, curl_base_flags);
             switch (proto) {
                 .https => try argv.appendSlice(allocator, &.{ "--proto", "=https", "--proto-redir", "=https" }),
@@ -1974,7 +1992,12 @@ pub fn run(allocator: Allocator, io: std.Io, purpose: Purpose, args: Args) Error
         spec.isolate_process_group,
         if (purpose == .hf_download) args.inherit_lock_fd else null,
         effective_stdout_mode,
-        effective_max_entries,
+        .{
+            .archive_path = args.archive_path orelse "",
+            .max_entries = effective_max_entries,
+            .max_bytes = args.max_listing_bytes,
+            .kept_bytes = args.listing_bytes_kept,
+        },
         deadline_ms,
         builtin.is_test and args.test_deadline_after_stdout and args.test_deadline_ms != null,
         args.out_status,
@@ -2034,7 +2057,7 @@ test "error-path: spawnAndRun" {
             false,
             null,
             .{ .bytes = 1024 },
-            0,
+            .{},
             10_000,
             false,
             null,
@@ -2061,7 +2084,7 @@ test "error-path: spawnAndRun" {
                 false,
                 null,
                 .{ .bytes = 1024 },
-                0,
+                .{},
                 10_000,
                 false,
                 null,

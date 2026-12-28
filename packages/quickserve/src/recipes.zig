@@ -347,20 +347,11 @@ pub fn loadServeRecipeSetWithEmbeddedDetail(
 
     if (warn_writer) |w| {
         if (engine_pkg_dir) |ed| {
-            if (embedded.len == 0) {
-                var has_pkg_recipe = false;
-                for (rset.recipes) |r| {
-                    if (r.source == .package) {
-                        has_pkg_recipe = true;
-                        break;
-                    }
-                }
-                if (!has_pkg_recipe) {
-                    if (rset.recipes.len == 0) {
-                        w.print("qsrv: engine package '{s}' contains no recipes; using engine defaults\n", .{ed}) catch {};
-                    } else {
-                        w.print("qsrv: engine package '{s}' contains no recipes; using project recipes\n", .{ed}) catch {};
-                    }
+            if (!rset.has_package_recipes) {
+                if (rset.recipes.len == 0) {
+                    w.print("qsrv: engine package '{s}' contains no recipes; using engine defaults\n", .{ed}) catch {};
+                } else {
+                    w.print("qsrv: engine package '{s}' contains no recipes; using project recipes\n", .{ed}) catch {};
                 }
             }
         }
@@ -883,42 +874,24 @@ fn buildInteractiveChoice(
     const total = compat_items.items.len + incompat_items.items.len;
     if (total <= 1) return null;
 
-    var default_idx: usize = 0;
-    var found_default = false;
-    for (compat_items.items, 0..) |it, i| {
-        if (it.selectable) {
-            default_idx = i;
-            found_default = true;
-            break;
-        }
-    }
-    if (!found_default) {
-        for (incompat_items.items, 0..) |it, i| {
-            if (it.selectable) {
-                default_idx = compat_items.items.len + i;
-                found_default = true;
-                break;
-            }
-        }
-    }
-    if (!found_default) return null;
+    // Only the plain match is a default: it is what a run without a terminal uses.
+    const default_idx: ?usize = if (plain_sel.chain.len > 0) 0 else null;
 
     const sections = [_]qterm.ChoiceSection{
         .{ .heading = "Compatible recipes", .items = compat_items.items },
         .{ .heading = "Incompatible recipes", .items = incompat_items.items },
     };
 
-    const chosen = qterm.readChoice(
+    const chosen = (qterm.readChoiceOrNone(
         picker.reader,
         picker.writer,
         "Choose a serving recipe",
         &sections,
         default_idx,
-        true,
     ) catch |err| switch (err) {
         error.EndOfStream => return error.EndOfStream,
         else => return null,
-    };
+    }) orelse return null;
 
     const target = if (chosen.section_index == 0)
         compat_targets.items[chosen.item_index]
@@ -1541,7 +1514,11 @@ pub fn formatStartupLine(
 ) !void {
     const chain_names = try allocator.alloc([]const u8, resolved.chain.len);
     defer allocator.free(chain_names);
-    for (resolved.chain, 0..) |c, i| chain_names[i] = c.name;
+    var from_project = false;
+    for (resolved.chain, 0..) |c, i| {
+        chain_names[i] = c.name;
+        if (c.source == .project) from_project = true;
+    }
 
     const var_names = try allocator.alloc([]const u8, resolved.available_variants.len);
     defer allocator.free(var_names);
@@ -1549,7 +1526,7 @@ pub fn formatStartupLine(
 
     const detail_str: []const u8 = if (resolved.chain.len == 0)
         "chain=none"
-    else if (resolved.chain[resolved.chain.len - 1].source == .project)
+    else if (from_project)
         "source=project"
     else
         "source=package";

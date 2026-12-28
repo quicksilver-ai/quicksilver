@@ -19,6 +19,9 @@ const createQueueHc = fake_backend.createQueueHc;
 const sharedFakeFacts = fake_backend.sharedFakeFacts;
 const StepKvTestEnv = fake_backend.StepKvTestEnv;
 
+/// For the pools with one layer, two heads of 16 values and pages of 4 tokens.
+const ONE_LAYER_PAGE_BYTES: u64 = quickllm.kv_pool.KvPool.bytesPerPage(.{ .num_layers = 1, .num_kv_heads = 2, .head_dim = 16 }, 4) catch unreachable;
+
 // ── Test 16: llm.Step checked Busy refusal (no silent mark leak) ─────────────
 
 test "residency #528: llm.Step.begin and Step.finish refuse Busy without leaking arena mark" {
@@ -944,13 +947,74 @@ test "#225 Part 3: Step KV lease terminal GPU error (!isFaulted) vs Case B delay
         FakeBackend.g_fail_wait.store(true, .release);
         FakeBackend.fireCb(cb, -2);
 
-        try step.finish();
+        try std.testing.expectError(Error.CommandBufferExecutionFailed, step.finish());
         try std.testing.expect(!step.hasKvLease());
         try std.testing.expect(ledger.isFaulted());
         try std.testing.expectEqual(@as(u32, 0), ledger.stats().active_leases);
         try std.testing.expectEqual(@as(u32, 7), ledger.stats().free_pages); // Quarantined!
         try pool.close();
         try ledger.close();
+    }
+}
+
+test "Step.finish and DoubleBufferedScheduler.finish report a failed command buffer that nobody waited for" {
+    const alloc = std.testing.allocator;
+    FakeBackend.reset();
+    defer FakeBackend.reset();
+    var env: StepKvTestEnv = undefined;
+    try env.initInPlace(alloc);
+    defer env.deinit(alloc);
+
+    // The teardown is complete although it reports the error.
+    {
+        var arena = try env.ctx.createArena(16384);
+        defer arena.deinit();
+        var step = try quickllm.llm.Step.begin(&env.ctx, &arena);
+        const cb = FakeBackend.g_last_cb.load(.acquire).?;
+        defer std.heap.c_allocator.destroy(cb);
+        _ = try arena.allocTensor(&.{8}, .float32);
+        try step.submit();
+        FakeBackend.g_fail_wait.store(true, .release);
+        FakeBackend.fireCb(cb, 5);
+
+        try std.testing.expectError(Error.CommandBufferExecutionFailed, step.finish());
+        try std.testing.expect(!env.ctx.holdContext().isFaulted());
+        try std.testing.expect(step.mark == null);
+        try std.testing.expectEqual(@as(usize, 0), arena.used());
+        try step.finish();
+    }
+
+    // wait() has reported the error already, so finish() does not report it again.
+    {
+        FakeBackend.reset();
+        var arena = try env.ctx.createArena(16384);
+        defer arena.deinit();
+        var step = try quickllm.llm.Step.begin(&env.ctx, &arena);
+        const cb = FakeBackend.g_last_cb.load(.acquire).?;
+        defer std.heap.c_allocator.destroy(cb);
+        try step.submit();
+        FakeBackend.g_fail_wait.store(true, .release);
+        FakeBackend.fireCb(cb, 5);
+        try std.testing.expectError(Error.CommandBufferExecutionFailed, step.wait());
+        try step.finish();
+    }
+
+    {
+        FakeBackend.reset();
+        var sched = try qs.ext.DoubleBufferedScheduler(quickllm.llm.Step).initWithContext(&env.ctx, 16384);
+        defer sched.deinit();
+        const round = try sched.beginRound();
+        var step = try quickllm.llm.Step.begin(&env.ctx, round.arena);
+        const cb = FakeBackend.g_last_cb.load(.acquire).?;
+        defer std.heap.c_allocator.destroy(cb);
+        defer step.deinit();
+        try sched.submitAsync(round, &step);
+        FakeBackend.g_fail_wait.store(true, .release);
+        FakeBackend.fireCb(cb, 5);
+
+        try std.testing.expectError(Error.CommandBufferExecutionFailed, sched.finish());
+        try std.testing.expect(sched.deinited);
+        try sched.finish();
     }
 }
 
@@ -1204,7 +1268,7 @@ test "#225 Lane A (D01): DoubleBufferedScheduler.submitAsync(*Step) completes KV
         .max_slots = 4,
         .num_pages = 8,
         .page_size = 4,
-        .bytes_per_page = 1024,
+        .bytes_per_page = ONE_LAYER_PAGE_BYTES,
         .state_kinds = .attention_only,
         .enforce_owner_thread = true,
     });
@@ -1345,7 +1409,7 @@ test "#225 Lane B (R01/R02/R04): Step.beginCapture, KvPool.replay padding/CoW/re
         .max_slots = 4,
         .num_pages = 8,
         .page_size = 4,
-        .bytes_per_page = 1024,
+        .bytes_per_page = ONE_LAYER_PAGE_BYTES,
         .state_kinds = .attention_only,
         .enforce_owner_thread = true,
     });
@@ -1362,7 +1426,7 @@ test "#225 Lane B (R01/R02/R04): Step.beginCapture, KvPool.replay padding/CoW/re
         .max_slots = 2,
         .num_pages = 4,
         .page_size = 4,
-        .bytes_per_page = 1024,
+        .bytes_per_page = ONE_LAYER_PAGE_BYTES,
         .state_kinds = .attention_only,
         .enforce_owner_thread = true,
     });
@@ -1697,7 +1761,7 @@ test "#225 Lane B (R01/R02/R04): Step.beginCapture, KvPool.replay padding/CoW/re
         // Find the caller `positions` patch binding (ID 1) and retarget it into reserved ID 2,
         // then above-reserved ID 5; both MUST be refused by `KvPool.replay` with 0 active leases.
         var pos_bind: ?*qs.replay.SlotBinding = null;
-        for (post_graph.bindings.items) |*b| {
+        for (post_graph.bindingsMutForTest()) |*b| {
             if (b.kind == .patch_tensor and b.patch_id == 1) {
                 pos_bind = b;
                 break;

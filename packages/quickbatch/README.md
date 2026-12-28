@@ -10,7 +10,7 @@ Do not use it if you want a finished server. [quickserve](../quickserve/README.m
 
 ## Install with qpk
 
-`qpk` cannot install this package yet: its `quickpack.yaml` asks for versions of other packages, and none are published ([#1784](https://github.com/quicksilver-ai/quicksilver/issues/1784)). Use a copy of the repository, as this page shows.
+`qpk` does not install this package on its own: it is an internal part of this repository. Use a copy of the repository, as this page shows.
 
 ## Example
 
@@ -131,7 +131,7 @@ prefill step: 1, requests: 1, tokens: 3
 
 ## How it works
 
-- A request waits until a slot and enough cache pages are free. Requests with a higher priority usually go first, and a request that waits for a long time moves up. While another prompt is being processed, a short prompt can go before both.
+- A request waits until a slot and enough cache pages are free. Requests with a higher priority usually go first. While another prompt is being processed, a short prompt can go before them. A request that has waited for a long time goes before both.
 - Prompts are processed in parts. Between two parts, the scheduler gives running requests decode steps, so they do not stall.
 - When a request ends, its full cache pages stay available until the memory is needed. A later request with the same start reuses them and has less prompt work. A model with recurrent state can reuse them only where you recorded a checkpoint.
 
@@ -141,7 +141,7 @@ The page rules come from [quickcache](../quickcache/README.md).
 
 | Error | Cause |
 | --- | --- |
-| `InvalidConfig` | `bytes_per_page` or `state_kinds` is missing, a size is 0, the batch size is above 64, or `decode_share_bps` is above 9000. |
+| `InvalidConfig` | `bytes_per_page` or `state_kinds` is missing, a size is 0, `bytes_per_page` is above 4 GiB, the batch size is above 64, or `decode_share_bps` is above 9000. |
 | `RefusedMemory` | The request does not fit, even in an empty pool. Shorten it, add pages, or raise `memory_budget_bytes` if you set it. A budget of 0 means that the weights left no memory, so every request is refused. |
 | `DuplicateRequestId` | A request with this number is waiting or running. |
 | `StaleHandle` | The plan is old: the request ended or was cancelled. |

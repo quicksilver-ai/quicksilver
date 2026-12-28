@@ -231,6 +231,13 @@ pub const rows = [_]Row{
                 .remover = "none: qsrv delegates weight installs to qpk",
             },
             .{
+                .site = .{ .path = "packages/quickserve/src/quicktok_tests.zig", .decl = "thinkSubmit" },
+                .name = "spawn",
+                .count = 1,
+                .reason = "test-only engine sends its tokens slowly from a std.Thread (not a child process)",
+                .remover = "none: test-only fake engine helper",
+            },
+            .{
                 .site = .{ .path = "packages/quickserve/src/tests.zig", .decl = "fakeOpen" },
                 .name = "spawn",
                 .count = 1,
@@ -266,7 +273,7 @@ pub const rows = [_]Row{
                 .remover = "none: test-only helper in *_tests.zig",
             },
             .{
-                .site = .{ .path = "src/c/objc_no_env_neg_check.zig", .decl = "runFixture" },
+                .site = .{ .path = "src/objc_no_env_neg_check.zig", .decl = "runFixture" },
                 .name = "argv",
                 .count = 7,
                 .reason = "negative compile-check tool invokes zig cc on Objective-C fixture",

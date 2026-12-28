@@ -22,7 +22,7 @@ Use a group directly in these cases:
 
 ## Install with qpk
 
-`qpk` cannot install the kernel groups yet, because no versions of them are published. It can download [common](common/README.md), but you cannot use that one alone. See [#1784](https://github.com/quicksilver-ai/quicksilver/issues/1784). Use a copy of the repository, as the next section shows.
+`qpk` does not install the kernel groups on their own: they are internal parts of this repository. Use a copy of the repository, as the next section shows.
 
 ## Run a kernel through the runtime
 
@@ -111,11 +111,11 @@ qs_fus__llm_kv_cow_copy_bf16
 | [fusion](fusion/README.md) | Build one kernel from several parts. | The runtime runs some of them |
 | [nax_bf16](nax_bf16/README.md) | Matrix multiply in BF16, built with fusion. | The runtime runs some of them, for `linear` of `Step` with options. |
 | [nax_int8](nax_int8/README.md) | Matrix multiply with 8-bit and 4-bit weights, built with fusion. | The runtime runs some of them, for `linear` of `Step` with weights in the formats `int8_b256f` and `hint4l_g16_h256`. |
-| [rdna_attn](rdna_attn/README.md) | Attention, and picking the blocks for it, in AMD assembly. | A test program for AMD |
+| [rdna_attn](rdna_attn/README.md) | Attention, and picking the blocks for it, in AMD assembly. | Two test programs for AMD |
 | [rdna_sampling](rdna_sampling/README.md) | Pick the 512 most likely tokens, in AMD assembly. | A test program for AMD |
-| [rdna_recurrent](rdna_recurrent/README.md) | Update a state that sums up earlier tokens, in AMD assembly. | A test program for AMD runs one of the four |
-| [rdna_matmul](rdna_matmul/README.md) | Matrix multiply for the prompt, in AMD assembly. | Nothing yet. CI only assembles and checks them. |
-| [rdna_moe](rdna_moe/README.md) | The experts of a model, for the prompt, in AMD assembly. | Nothing yet. CI only assembles and checks them. |
+| [rdna_recurrent](rdna_recurrent/README.md) | Update a state that sums up earlier tokens, and other prompt steps around it, in AMD assembly. | Two test programs for AMD run 9 of the 12 |
+| [rdna_matmul](rdna_matmul/README.md) | Matrix multiply for the prompt and for each new token, in AMD assembly. | A test program for AMD runs the 16 `c2048` kernels |
+| [rdna_moe](rdna_moe/README.md) | The experts of a model, in AMD assembly. | A test program for AMD runs the eight `63fd4bb` prefill kernels |
 | [rdna_drafter](rdna_drafter/README.md) | A small model that guesses the next tokens, in AMD assembly. | Nothing yet. CI only assembles and checks them. |
 | [common](common/README.md) | The shared header that lets one source run on several GPU types. | Most other groups |
 

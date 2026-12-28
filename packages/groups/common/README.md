@@ -10,7 +10,7 @@ Use it when you write a kernel for more than one type of GPU. For a kernel that 
 
 ## Install with qpk
 
-`qpk add` downloads this package, but its build needs files outside its folder, so you cannot use it alone. Use a copy of the repository. The [package overview](../../README.md#install-a-package-with-qpk) lists the packages that `qpk` can install.
+`qpk` does not install this package on its own: it is an internal part of this repository. Use a copy of the repository. The [package overview](../../README.md#install-a-package-with-qpk) lists the packages that `qpk` can install.
 
 ## Example
 
@@ -60,7 +60,7 @@ These commands only compile the kernel. CUDA can load the `.ptx` file. For Metal
 
 | Part | What it does |
 | --- | --- |
-| [include/qs_kernel.h](include/qs_kernel.h) | Number types, buffers, thread numbers, barriers, sums over threads, and exact conversions between number formats. |
+| [include/qs_kernel.h](include/qs_kernel.h) | Number types, buffers, thread numbers, barriers, sums over threads, and exact conversions between number formats. It also has the threadgroup reductions `qs_tg_reduce_{sum,max,argmax}_f32` and the writer of one `q8_1_f32` block (`qs_tg_store_q8_1_f32_block`) that the formats kernel and the AMD fusion kernels share. |
 | [include/qs_rope_math.h](include/qs_rope_math.h) | `sin`, `cos` and `exp2`, built only from operations that round the same way on every GPU. |
 | [header.zig](header.zig) | Joins a kernel and its headers into one source. |
 | [kernel_abi.zig](kernel_abi.zig) | Writes the parameter structs of a kernel in Metal and C++, from their declaration in Zig. |

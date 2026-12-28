@@ -3,11 +3,12 @@
 
 const qs = @import("quicksilver");
 const reg = qs.BackendRegistry;
+const plugin_export = @import("backend_plugin_export");
 
 const version = @import("version.zig");
 
-const c_vtable: reg.QsBackendVTable = reg.exportZigVTable(&qs.backend.hip.vtable, version.VERSION);
+const c_vtable: reg.QsBackendVTable = plugin_export.exportZigVTable(&qs.backend.hip.vtable, version.VERSION);
 
 comptime {
-    reg.exportPluginInit(&c_vtable);
+    plugin_export.exportPluginInit(&c_vtable);
 }

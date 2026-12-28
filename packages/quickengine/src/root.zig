@@ -16,6 +16,8 @@ pub const logits_dump = @import("logits_dump.zig");
 pub const runtime = @import("runtime.zig");
 pub const options_schema = @import("options_schema.zig");
 pub const ModelSlot = @import("model_slot.zig").ModelSlot;
+/// The memory plan of a model: `load_bytes`, `memory_stats`, the budget check and the context length.
+pub const quickplan = @import("quickplan");
 
 // Core ABI v2 re-exports
 pub const version = engine_abi.version;

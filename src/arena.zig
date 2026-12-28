@@ -2,6 +2,7 @@
 //! Works identically across Apple Metal unified memory, NVIDIA CUDA VRAM, and AMD ROCm VRAM.
 
 const std = @import("std");
+const quickplan = @import("quickplan");
 const types = @import("types.zig");
 const device = @import("device.zig");
 const buffer = @import("buffer.zig");
@@ -12,9 +13,12 @@ const DType = types.DType;
 const Hold = hold_mod.Hold;
 const HoldContext = hold_mod.HoldContext;
 
-/// 256-byte sub-allocation alignment satisfies Metal, CUDA, and HIP buffer alignment,
-/// cacheline boundaries, and 16-byte SIMD vector load requirements simultaneously.
-pub const ARENA_ALIGN: usize = 256;
+/// The rounding of an arena and the place of its slots belong to quickplan, so a memory plan and the arena have the same size.
+pub const ARENA_ALIGN: usize = quickplan.ARENA_ALIGN;
+
+comptime {
+    if (quickplan.MIN_SLOT_BYTES != types.MIN_METAL_BUFFER_LEN) @compileError("an arena slot must be as long as the smallest Metal buffer");
+}
 
 pub const ArenaMark = struct {
     offset: usize,
@@ -43,8 +47,8 @@ pub const Arena = struct {
 
     pub fn initWithHoldContext(dev: device.Device, capacity_bytes: usize, hold_ctx: *HoldContext) Error!Arena {
         const page = try dev.pageSize();
-        const cap = types.alignUpChecked(@max(capacity_bytes, page), page) orelse return Error.InvalidShape;
-        var buf = try buffer.Buffer.allocWithHoldContext(dev, cap, hold_ctx);
+        const cap = quickplan.arenaBytes(capacity_bytes, page) orelse return Error.InvalidShape;
+        var buf = try buffer.Buffer.allocWithHoldContext(dev, @intCast(cap), hold_ctx);
         errdefer buf.deinit();
         const core = std.heap.c_allocator.create(ArenaCore) catch return Error.OutOfMemory;
         core.* = .{
@@ -113,10 +117,10 @@ pub const Arena = struct {
     }
 
     pub fn allocBytes(self: *Arena, nbytes: usize) Error!struct { byte_offset: usize, host_ptr: ?[*]u8 } {
-        const start = types.alignUpChecked(self.offset, ARENA_ALIGN) orelse return Error.ArenaOutOfMemory;
-        const size = @max(nbytes, types.MIN_METAL_BUFFER_LEN);
-        const end = std.math.add(usize, start, size) catch return Error.ArenaOutOfMemory;
-        if (end > self.buf.len) return Error.ArenaOutOfMemory;
+        var layout: quickplan.Layout = .{ .end = self.offset };
+        const start: usize = @intCast(layout.place(nbytes) orelse return Error.ArenaOutOfMemory);
+        if (layout.end > self.buf.len) return Error.ArenaOutOfMemory;
+        const end: usize = @intCast(layout.end);
         self.offset = end;
         if (end > self.high_water) self.high_water = end;
         return .{

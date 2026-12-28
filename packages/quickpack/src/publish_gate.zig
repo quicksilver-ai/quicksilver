@@ -544,10 +544,14 @@ pub fn publishLicenseGate(
                     // an installed dependency while keeping `.quickpack/.qpk-lock` untouched fails
                     // closed in both `qpk publish` and `qpk licenses`.
                     if (!dep_blocked) {
-                        var digest_out = try fetcher.verifyLockedDigest(allocator, pkg, e, opts.section_key, &rec, true);
+                        var digest_out = try fetcher.verifyLockedDigest(allocator, pkg, e, opts.section_key, &rec);
                         defer digest_out.deinit(allocator);
                         switch (digest_out) {
                             .match => {},
+                            .not_built => if (opts.mode == .publish) {
+                                std.debug.print("qpk publish: {s} is not built; run `qpk install`\n", .{e.name});
+                                return error.NotBuilt;
+                            },
                             .mismatch => {
                                 const msg = if (opts.section_key) |sk|
                                     try std.fmt.allocPrint(allocator, "installed store for '{s}' does not match quickpack.lock (HashMismatch for section {s}) — run `qpk install --frozen`", .{ e.name, sk })
@@ -1038,7 +1042,7 @@ pub fn validateStandaloneArchiveCollectRefs(
         }
     }
     if (!has_license) {
-        std.debug.print("qpk publish: {s}: --source-archive is missing root LICENSE file\n", .{pkg_name});
+        std.debug.print("qpk publish: {s}: the source archive is missing root LICENSE file\n", .{pkg_name});
         return error.NotStandalone;
     }
 

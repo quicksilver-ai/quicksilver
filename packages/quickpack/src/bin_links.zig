@@ -556,7 +556,7 @@ pub fn syncPackageBins(
     return .{ .linked = linked, .unlinked = unlinked };
 }
 
-fn shSingleQuoteAlloc(a: Allocator, s: []const u8) Allocator.Error![]u8 {
+pub fn shSingleQuoteAlloc(a: Allocator, s: []const u8) Allocator.Error![]u8 {
     var out: std.ArrayListUnmanaged(u8) = .empty;
     errdefer out.deinit(a);
     try out.append(a, '\'');
@@ -687,25 +687,24 @@ fn ensureOptionalEnvFile(
     return unwrapOptionalRc(ensureOptionalEnvFileImpl(a, dir_fd, dir_path, file_name, contents));
 }
 
-fn ensureBashExtraRcFilesImpl(a: Allocator, home: []const u8, posix_cmd: []const u8) RcError!RcUpdateStatus {
-    const extra_bash = [_][]const u8{ ".bash_profile", ".bash_login", ".bashrc" };
-    const hdir_opt = fsopen.openDirOptional(a, fsopen.CWD, home, .{
-        .source = .typed,
-        .max_bytes = 0,
-    }) catch |err| return mapRcFsErr(err, home);
-    if (hdir_opt) |hd_val| {
-        var hdir = hd_val;
-        defer hdir.close();
-        for (extra_bash) |bname| {
-            const exists = fsopen.statAnyOptional(a, hdir.fd, bname, .{ .source = .entry, .max_bytes = 0 }) catch |err| return mapRcFsErr(err, home);
-            if (exists == null) continue;
-            var actual_path: ?[]u8 = null;
-            defer if (actual_path) |ap| a.free(ap);
-            const bst = try ensureLineInRcFile(a, home, bname, posix_cmd, &actual_path);
-            reportRcStatus(home, bname, actual_path, bst, posix_cmd);
-        }
-    }
-    return .unchanged;
+/// Adds `line` to `file_name` in `home` only when that file exists.
+fn ensureLineInExistingRcFileImpl(
+    a: Allocator,
+    home: []const u8,
+    file_name: []const u8,
+    line: []const u8,
+    actual_path_out: ?*?[]u8,
+) RcError!RcUpdateStatus {
+    const path = try std.fmt.allocPrint(a, "{s}/{s}", .{ std.mem.trimEnd(u8, home, "/"), file_name });
+    defer a.free(path);
+    const st = fsopen.statAnyOptional(a, fsopen.CWD, path, .{ .source = .typed, .max_bytes = 0 }) catch |err| {
+        // `home` cannot be opened: look the file up by name, so that a missing file gets no note.
+        const found = fsopen.canonicalPathOptional(a, path) catch |e| return mapRcFsErr(e, home);
+        defer if (found) |f| a.free(f);
+        return if (found == null) .unchanged else mapRcFsErr(err, home);
+    };
+    if (st == null) return .unchanged;
+    return ensureLineInRcFileImpl(a, home, file_name, line, actual_path_out);
 }
 
 fn reportRcStatus(dir_prefix: []const u8, file_name: []const u8, actual_path: ?[]const u8, st: RcUpdateStatus, manual_cmd: []const u8) void {
@@ -982,7 +981,12 @@ pub fn ensureBinDirOnPath(
                 defer if (actual_path) |ap| a.free(ap);
                 const st_prof = try ensureLineInRcFile(a, home, ".profile", posix_cmd, &actual_path);
                 reportRcStatus(home, ".profile", actual_path, st_prof, posix_cmd);
-                _ = try unwrapOptionalRc(ensureBashExtraRcFilesImpl(a, home, posix_cmd));
+                for ([_][]const u8{ ".bash_profile", ".bash_login", ".bashrc" }) |bname| {
+                    var extra_path: ?[]u8 = null;
+                    defer if (extra_path) |ep| a.free(ep);
+                    const st_extra = try unwrapOptionalRc(ensureLineInExistingRcFileImpl(a, home, bname, posix_cmd, &extra_path));
+                    reportRcStatus(home, bname, extra_path, st_extra, posix_cmd);
+                }
             } else if (active_is_fish) {
                 const xdg_base = home_env.xdg_config_home orelse blk_xdg: {
                     break :blk_xdg try std.fmt.allocPrint(a, "{s}/.config", .{std.mem.trimEnd(u8, home, "/")});
@@ -1468,6 +1472,57 @@ pub fn reconcileGlobalBins(
     return .{ .linked = linked, .unlinked = unlinked };
 }
 
+/// Updates the command links and the shell PATH after a generation is committed. Nothing here
+/// may turn the committed change into a failure (#1809): every error except `OutOfMemory`
+/// becomes a note with the repair command. When linking fails, `.qpk-bins-dirty` stays, so
+/// `qpk recover -g` or the next write command links again.
+pub fn linkAfterCommit(
+    a: Allocator,
+    io: std.Io,
+    home_env: home_env_mod.HomeEnv,
+    global_dir: []const u8,
+    root_entries: []const RootBinTarget,
+    build_path: []const u8,
+    no_modify_path: bool,
+) Allocator.Error!SyncResult {
+    var linked: ?SyncResult = null;
+    var failed: ?anyerror = null;
+    linkAfterCommitImpl(a, io, home_env, global_dir, root_entries, build_path, no_modify_path, &linked) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => failed = err,
+    };
+    const err = failed orelse return linked.?;
+    const res = linked orelse {
+        std.debug.print("qpk: note: the packages are updated, but their command links are not ({s}); to repair, run: qpk recover -g\n", .{@errorName(err)});
+        return .{};
+    };
+    if (try home_env_mod.commandBinDirOptional(a, home_env)) |dir| {
+        defer a.free(dir);
+        const quoted = try shSingleQuoteAlloc(a, dir);
+        defer a.free(quoted);
+        std.debug.print("qpk: note: skipped shell PATH setup ({s}); add manually: export PATH={s}${{PATH:+:$PATH}}\n", .{ @errorName(err), quoted });
+    }
+    return res;
+}
+
+fn linkAfterCommitImpl(
+    a: Allocator,
+    io: std.Io,
+    home_env: home_env_mod.HomeEnv,
+    global_dir: []const u8,
+    root_entries: []const RootBinTarget,
+    build_path: []const u8,
+    no_modify_path: bool,
+    linked_out: *?SyncResult,
+) anyerror!void {
+    const res = try reconcileGlobalBins(a, io, home_env, global_dir, root_entries);
+    try clearBinsDirty(a, global_dir);
+    linked_out.* = res;
+    if (res.linked > 0 and build_path.len > 0) {
+        try ensureBinDirOnPath(a, home_env, build_path, no_modify_path);
+    }
+}
+
 /// Removes only symlinks in `QPK_INSTALL_DIR` / `$HOME/.local/bin` recorded for `pkg_name`
 /// in `<global_dir>/.qpk-bin-links.tsv`. Never touches foreign files or user symlinks.
 pub fn removePackageBins(
@@ -1812,6 +1867,34 @@ test "error-path: syncPackageBins, validateStagedGlobalBins, reconcileGlobalBins
     try std.testing.expect(runs >= 1);
 }
 
+test "error-path: linkAfterCommit, linkAfterCommitImpl" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const gdir = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(gdir);
+
+    // A link error is a note, and the marker stays for `qpk recover -g`.
+    try markBinsDirty(a, gdir);
+    const bad: home_env_mod.HomeEnv = .{ .home = gdir, .install_dir = "rel/bin" };
+    var linked: ?SyncResult = null;
+    try std.testing.expectError(error.InvalidHome, linkAfterCommitImpl(a, io, bad, gdir, &.{}, "", true, &linked));
+    try std.testing.expectEqual(SyncResult{}, try linkAfterCommit(a, io, bad, gdir, &.{}, "", true));
+    try std.testing.expect(try hasBinsDirty(a, gdir));
+
+    const good: home_env_mod.HomeEnv = .{ .home = gdir };
+    const runs = try qsgate.run(struct {
+        fn body(alloc: Allocator, io_arg: std.Io, he: home_env_mod.HomeEnv, dir: []const u8) !void {
+            _ = try linkAfterCommit(alloc, io_arg, he, dir, &.{}, "", true);
+            var out: ?SyncResult = null;
+            try linkAfterCommitImpl(alloc, io_arg, he, dir, &.{}, "", true, &out);
+        }
+    }.body, .{ io, good, gdir });
+    try std.testing.expect(runs >= 1);
+    try std.testing.expect(!try hasBinsDirty(a, gdir));
+}
+
 test "error-path: ensureOptionalEnvFile, unwrapOptionalRc" {
     const a = std.testing.allocator;
     const io = std.testing.io;
@@ -1858,16 +1941,17 @@ test "error-path: ensureOptionalEnvFile, unwrapOptionalRc" {
         try std.testing.expectEqual(RcUpdateStatus.readonly, try ensureOptionalEnvFile(a, ro.fd, tmp_abs, "qpk-env", "x\n"));
     }
 
-    // OOM coverage across ensureOptionalEnvFile, ensureOptionalEnvFileImpl, ensureBashExtraRcFilesImpl, unwrapOptionalRc.
+    // OOM coverage across ensureOptionalEnvFile, ensureOptionalEnvFileImpl, ensureLineInExistingRcFileImpl, unwrapOptionalRc.
     try std.testing.expectEqual(RcUpdateStatus.readonly, try unwrapOptionalRc(error.ReadOnlyRc));
     try std.testing.expectEqual(RcUpdateStatus.no_space, try unwrapOptionalRc(error.NoSpaceRc));
     try std.testing.expectError(error.IoFailed, unwrapOptionalRc(error.IoFailed));
-    _ = try unwrapOptionalRc(ensureBashExtraRcFilesImpl(a, tmp_abs, ". \"$HOME/.local/bin/qpk-env\""));
+    try std.testing.expectEqual(RcUpdateStatus.unchanged, try unwrapOptionalRc(ensureLineInExistingRcFileImpl(a, tmp_abs, ".bashrc", "x", null)));
+    try std.testing.expect(!try fsopen.existsNoFollowAt(a, d.fd, ".bashrc"));
     const runs = try qsgate.run(struct {
         fn body(alloc: Allocator, fd: fsopen.Fd, p: []const u8) !void {
             _ = try ensureOptionalEnvFile(alloc, fd, p, "qpk-env", "x\n");
             _ = try ensureOptionalEnvFile(alloc, fd, p, "qpk-env2", "y\n");
-            _ = try unwrapOptionalRc(ensureBashExtraRcFilesImpl(alloc, p, ". \"$HOME/.local/bin/qpk-env\""));
+            _ = try unwrapOptionalRc(ensureLineInExistingRcFileImpl(alloc, p, "qpk-env", "x", null));
         }
     }.body, .{ d.fd, tmp_abs });
     try std.testing.expect(runs >= 1);
@@ -1897,16 +1981,17 @@ test "error-path: ensureOptionalEnvFileImpl" {
     try std.testing.expect(runs >= 1);
 }
 
-test "error-path: ensureBashExtraRcFilesImpl" {
+test "error-path: ensureLineInExistingRcFileImpl" {
     const a = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const tmp_abs = try tmp.dir.realPathFileAlloc(io, ".", a);
     defer a.free(tmp_abs);
+    try std.testing.expectEqual(RcUpdateStatus.updated, try ensureLineInRcFile(a, tmp_abs, ".bashrc", "x", null));
     const runs = try qsgate.run(struct {
         fn body(alloc: Allocator, p: []const u8) !void {
-            _ = try ensureBashExtraRcFilesImpl(alloc, p, ". \"$HOME/.local/bin/env\"");
+            try std.testing.expectEqual(RcUpdateStatus.unchanged, try ensureLineInExistingRcFileImpl(alloc, p, ".bashrc", "x", null));
         }
     }.body, .{tmp_abs});
     try std.testing.expect(runs >= 1);

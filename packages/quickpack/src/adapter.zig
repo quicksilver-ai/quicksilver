@@ -14,6 +14,7 @@ const std = @import("std");
 const devmatch = @import("quickdevice").devmatch;
 const fsopen = @import("fsopen");
 const qsyaml = @import("qsyaml");
+const bin_links = @import("bin_links.zig");
 const declaration = @import("declaration.zig");
 const manifest = @import("manifest.zig");
 const patchsrc = @import("patchsrc.zig");
@@ -59,6 +60,7 @@ pub const ADAPTED_MANIFEST_FILE = ".quickpack-adapted.yaml";
 
 pub const AdapterKind = enum {
     native_quickpack,
+    monorepo_closure,
     overlay,
     cargo,
     cmake,
@@ -70,6 +72,7 @@ pub const AdapterKind = enum {
     pub fn asString(self: AdapterKind) []const u8 {
         return switch (self) {
             .native_quickpack => "native_quickpack",
+            .monorepo_closure => "monorepo_closure",
             .overlay => "overlay",
             .cargo => "cargo",
             .cmake => "cmake",
@@ -82,6 +85,7 @@ pub const AdapterKind = enum {
 
     pub fn fromString(s: []const u8) ?AdapterKind {
         if (std.mem.eql(u8, s, "native_quickpack") or std.mem.eql(u8, s, "native")) return .native_quickpack;
+        if (std.mem.eql(u8, s, "monorepo_closure")) return .monorepo_closure;
         if (std.mem.eql(u8, s, "overlay") or std.mem.eql(u8, s, "custom")) return .overlay;
         if (std.mem.eql(u8, s, "cargo") or std.mem.eql(u8, s, "rust")) return .cargo;
         if (std.mem.eql(u8, s, "cmake") or std.mem.eql(u8, s, "cpp") or std.mem.eql(u8, s, "c++")) return .cmake;
@@ -1308,6 +1312,277 @@ pub fn detectAndSynthesize(
     };
 }
 
+fn wrapShellCmdForSubdirAlloc(a: Allocator, subdir: []const u8, cmd: []const u8) Allocator.Error![]u8 {
+    const quoted = try bin_links.shSingleQuoteAlloc(a, subdir);
+    defer a.free(quoted);
+    return std.fmt.allocPrint(a, "cd {s} && {s}", .{ quoted, cmd });
+}
+
+fn wrapBuildCommandForSubdirAlloc(a: Allocator, subdir: []const u8, bc: *const manifest.BuildCommand) Allocator.Error!manifest.BuildCommand {
+    switch (bc.*) {
+        .shell => |s| return .{ .shell = try wrapShellCmdForSubdirAlloc(a, subdir, s) },
+        .exec => |args| {
+            var cmd: std.ArrayListUnmanaged(u8) = .empty;
+            defer cmd.deinit(a);
+            for (args, 0..) |arg, idx| {
+                if (idx > 0) try cmd.append(a, ' ');
+                // Unquoted, so `zig_preflight.commandUsesZig` still recognizes it.
+                if (idx == 0 and std.mem.eql(u8, arg, "zig")) {
+                    try cmd.appendSlice(a, "zig");
+                    continue;
+                }
+                const quoted = try bin_links.shSingleQuoteAlloc(a, arg);
+                defer a.free(quoted);
+                try cmd.appendSlice(a, quoted);
+            }
+            return .{ .shell = try wrapShellCmdForSubdirAlloc(a, subdir, cmd.items) };
+        },
+    }
+}
+
+fn wrapBuildSpecForSubdirAlloc(a: Allocator, subdir: []const u8, bs: *const manifest.BuildSpec) Allocator.Error!manifest.BuildSpec {
+    return switch (bs.*) {
+        .direct => |*c| .{ .direct = try wrapBuildCommandForSubdirAlloc(a, subdir, c) },
+        .by_os => |*m| blk: {
+            var out: manifest.BuildSpec.OsMap = .{};
+            errdefer {
+                if (out.macos) |*c| c.deinit(a);
+                if (out.linux) |*c| c.deinit(a);
+                if (out.default) |*c| c.deinit(a);
+            }
+            if (m.macos) |*c| out.macos = try wrapBuildCommandForSubdirAlloc(a, subdir, c);
+            if (m.linux) |*c| out.linux = try wrapBuildCommandForSubdirAlloc(a, subdir, c);
+            if (m.default) |*c| out.default = try wrapBuildCommandForSubdirAlloc(a, subdir, c);
+            break :blk .{ .by_os = out };
+        },
+    };
+}
+
+fn sameRepository(x: *const manifest.DepSpec, y: *const manifest.DepSpec) bool {
+    if (x.source != y.source) return false;
+    return switch (x.source) {
+        .github => std.ascii.eqlIgnoreCase(x.repo orelse return false, y.repo orelse return false),
+        .git => std.mem.eql(
+            u8,
+            std.mem.trimEnd(u8, x.url orelse return false, "/"),
+            std.mem.trimEnd(u8, y.url orelse return false, "/"),
+        ),
+        else => false,
+    };
+}
+
+/// The manifest of the package in the closure that satisfies `dep`, or null. `dep` must ask for the
+/// repository of `origin`, for a build only, and for nothing else than a version.
+fn buildNeighbour(
+    a: Allocator,
+    io: std.Io,
+    closure_dir: []const u8,
+    dep: *const manifest.DepSpec,
+    origin: *const manifest.DepSpec,
+) !?manifest.Manifest {
+    if (!dep.source_only or !sameRepository(dep, origin)) return null;
+    if (dep.rev != null and !dep.ref_from_default) return null;
+    if (dep.sha256 != null or dep.build_cmd != null or dep.effectiveAdapter() != .none or
+        dep.patches.items.len > 0 or dep.files.items.len > 0) return null;
+
+    const subdir = manifest.normalizeRelativeSubdir(dep.subdir orelse return null) orelse return null;
+    const dir = try std.fmt.allocPrint(a, "{s}/{s}", .{ closure_dir, subdir });
+    defer a.free(dir);
+    const st = fsopen.statAnyOptional(a, fsopen.CWD, dir, .{ .source = .typed, .max_bytes = 0 }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.InvalidAdapter,
+    };
+    if (st == null) return null;
+    var found = (@import("dep_manifest.zig").loadDepManifestAt(a, io, dir) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.PathEscape => return error.PathEscape,
+        else => return error.InvalidAdapter,
+    }) orelse return null;
+    errdefer found.deinit();
+    if (dep.version) |range| {
+        const fits = if (found.version) |v| semver.satisfies(a, v, range) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.InvalidAdapter,
+        } else false;
+        if (!fits) {
+            found.deinit();
+            return null;
+        }
+    }
+    return found;
+}
+
+/// Removes from `m` the `source_only` dependencies that the closure already holds, and adds what
+/// those need from other places, also as `source_only`. A machine that takes a ready-built archive
+/// skips every `source_only` dependency, so both kinds of machine write the same lock. A dependency
+/// without `source_only` stays for the same reason. Conflicts are looked for at the end, so the
+/// order of the dependencies does not matter.
+fn dropBuildNeighbours(
+    a: Allocator,
+    io: std.Io,
+    closure_dir: []const u8,
+    package_subdir: []const u8,
+    m: *manifest.Manifest,
+    origin: *const manifest.DepSpec,
+) !void {
+    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    defer {
+        var it = seen.keyIterator();
+        while (it.next()) |k| a.free(k.*);
+        seen.deinit(a);
+    }
+    try seen.ensureUnusedCapacity(a, 1);
+    seen.putAssumeCapacity(try a.dupe(u8, package_subdir), {});
+
+    var i: usize = 0;
+    while (i < m.deps.items.len) {
+        var neighbour = (try buildNeighbour(a, io, closure_dir, &m.deps.items[i], origin)) orelse {
+            i += 1;
+            continue;
+        };
+        defer neighbour.deinit();
+        var gone = m.deps.orderedRemove(i);
+        defer gone.deinit(a);
+        const subdir = manifest.normalizeRelativeSubdir(gone.subdir.?).?;
+        if (seen.contains(subdir)) continue;
+        try seen.ensureUnusedCapacity(a, 1);
+        seen.putAssumeCapacity(try a.dupe(u8, subdir), {});
+
+        for (neighbour.deps.items) |*need| {
+            // Only libs and kernels take part in a build from source.
+            if (need.kind != .lib and need.kind != .kernel) continue;
+            var copy = try need.clone(a);
+            errdefer copy.deinit(a);
+            copy.source_only = true;
+            try m.deps.append(a, copy);
+        }
+    }
+
+    var k: usize = 0;
+    while (k < m.deps.items.len) {
+        const dep = &m.deps.items[k];
+        if (dep.source_only and sameRepository(dep, origin)) {
+            const subdir = manifest.normalizeRelativeSubdir(dep.subdir orelse "") orelse "";
+            if (seen.contains(subdir)) {
+                std.debug.print(
+                    "qpk: the closure of '{s}' holds '{s}', but a package in it asks for a different copy\n",
+                    .{ m.name, subdir },
+                );
+                return error.InvalidAdapter;
+            }
+        }
+        const first = m.findDepConst(dep.name).?;
+        if (first == dep) {
+            k += 1;
+            continue;
+        }
+        const same = std.mem.eql(u8, &try manifest.baseIdentityDigest(a, first), &try manifest.baseIdentityDigest(a, dep)) and
+            optionalEql(first.version, dep.version) and optionalEql(first.rev, dep.rev);
+        if (!same) {
+            std.debug.print("qpk: packages in the closure of '{s}' ask for different sources of '{s}'\n", .{ m.name, dep.name });
+            return error.InvalidAdapter;
+        }
+        var twice = m.deps.orderedRemove(k);
+        twice.deinit(a);
+    }
+}
+
+fn optionalEql(x: ?[]const u8, y: ?[]const u8) bool {
+    return std.mem.eql(u8, x orelse return y == null, y orelse return false);
+}
+
+/// Single owner for synthesizing a root `.quickpack-adapted.yaml` from a monorepo closure's
+/// `<source_subdir>/quickpack.yaml` so scan, `prepared_sha256`, `qpk approve`, `store/src/`,
+/// `--rebuild`, `--offline`, `bin:`, and transitive deps operate on the verified closure (#1807).
+pub fn synthesizeFromMonorepoClosure(
+    allocator: Allocator,
+    io: std.Io,
+    closure_dir: []const u8,
+    source_subdir: []const u8,
+    expected_pkg_name: ?[]const u8,
+    origin: ?*const manifest.DepSpec,
+) !AdaptedPackage {
+    const dep_manifest = @import("dep_manifest.zig");
+    const norm_sub = manifest.normalizeRelativeSubdir(source_subdir) orelse return error.InvalidAdapter;
+    const clean_dir = std.mem.trimEnd(u8, closure_dir, "/");
+    const sub_dir = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ clean_dir, norm_sub });
+    defer allocator.free(sub_dir);
+
+    var sub_m = (dep_manifest.loadDepManifestAt(allocator, io, sub_dir) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.PathEscape => return error.PathEscape,
+        else => return error.InvalidAdapter,
+    }) orelse {
+        std.debug.print(
+            "qpk: closure is missing '{s}/quickpack.yaml' for package '{s}'\n",
+            .{ norm_sub, expected_pkg_name orelse std.fs.path.basename(norm_sub) },
+        );
+        return error.InvalidAdapter;
+    };
+    errdefer sub_m.deinit();
+
+    // A release declares the package name; a commit declares none.
+    if (expected_pkg_name) |want| {
+        if (!std.mem.eql(u8, sub_m.name, want)) {
+            std.debug.print(
+                "qpk: closure manifest at '{s}/quickpack.yaml' declares package '{s}', expected '{s}'\n",
+                .{ norm_sub, sub_m.name, want },
+            );
+            return error.InvalidAdapter;
+        }
+    }
+    if (origin) |o| try dropBuildNeighbours(allocator, io, clean_dir, norm_sub, &sub_m, o);
+
+    if (sub_m.package_header) |ph| {
+        const prefixed = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ norm_sub, ph });
+        allocator.free(ph);
+        sub_m.package_header = prefixed;
+    }
+    {
+        var bit = sub_m.bin.iterator();
+        while (bit.next()) |kv| {
+            const prefixed = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ norm_sub, kv.value_ptr.* });
+            allocator.free(kv.value_ptr.*);
+            kv.value_ptr.* = prefixed;
+        }
+    }
+    {
+        var eit = sub_m.entrypoints.iterator();
+        while (eit.next()) |kv| {
+            const prefixed_lib = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ norm_sub, kv.value_ptr.library });
+            allocator.free(kv.value_ptr.library);
+            kv.value_ptr.library = prefixed_lib;
+            if (kv.value_ptr.build) |*b| {
+                const wrapped = try wrapBuildSpecForSubdirAlloc(allocator, norm_sub, b);
+                b.deinit(allocator);
+                kv.value_ptr.build = wrapped;
+            }
+        }
+    }
+    for (sub_m.scripts.items) |*sc| {
+        const wrapped = try wrapShellCmdForSubdirAlloc(allocator, norm_sub, sc.cmd);
+        allocator.free(sc.cmd);
+        sc.cmd = wrapped;
+    }
+    if (sub_m.build_script) |*bs| {
+        const wrapped = try wrapBuildSpecForSubdirAlloc(allocator, norm_sub, bs);
+        bs.deinit(allocator);
+        sub_m.build_script = wrapped;
+    }
+
+    // Paths under `security.waive:` already start at the root of the closure, as a package in a
+    // subfolder of its repository writes them for `qpk publish`.
+
+    const yaml_out = try sub_m.serialize(allocator);
+    errdefer allocator.free(yaml_out);
+
+    return .{
+        .kind = .monorepo_closure,
+        .manifest = sub_m,
+        .synthesized_yaml = yaml_out,
+    };
+}
+
 /// Persists `adapted.synthesized_yaml` to `<pkg_dir>/.quickpack-adapted.yaml`.
 pub fn writeAdaptedManifest(allocator: Allocator, io: std.Io, pkg_dir: []const u8, adapted: *const AdaptedPackage) !void {
     _ = io;
@@ -1321,17 +1596,18 @@ pub fn writeAdaptedManifest(allocator: Allocator, io: std.Io, pkg_dir: []const u
     });
 }
 
-/// Persists `adapted.synthesized_yaml` to `<pkg_dir>/quickpack.yaml` (used by `qpk adapt <dir> --write`).
-pub fn writeStandaloneManifest(allocator: Allocator, io: std.Io, pkg_dir: []const u8, adapted: *const AdaptedPackage) !void {
-    _ = io;
-    const data = adapted.synthesized_yaml orelse return;
+/// Writes `<pkg_dir>/quickpack.yaml` (used by `qpk adapt <dir> --write`). Without `replace`, it returns
+/// false and changes nothing if the file exists.
+pub fn writeStandaloneManifest(allocator: Allocator, pkg_dir: []const u8, yaml: []const u8, replace: bool) !bool {
     const clean_dir = std.mem.trimEnd(u8, pkg_dir, "/");
     var d = try fsopen.openDir(allocator, fsopen.CWD, clean_dir, .{ .source = .typed, .max_bytes = 0 });
     defer d.close();
-    try fsopen.replaceFile(allocator, d.fd, manifest.MANIFEST_FILE, data, .{
+    if (!replace) return fsopen.createNewFile(allocator, d.fd, manifest.MANIFEST_FILE, yaml);
+    try fsopen.replaceFile(allocator, d.fd, manifest.MANIFEST_FILE, yaml, .{
         .source = .project,
         .max_bytes = 0,
     });
+    return true;
 }
 
 test "external adapter rejects device recipes and malformed wrappers" {
@@ -1469,4 +1745,272 @@ fn acceptsMarker(overlay: ?*const AdapterOverlay, marker: AdapterKind) bool {
     const name = ov.kind orelse return true;
     const kind = AdapterKind.fromString(name) orelse return false;
     return kind == .overlay or kind == marker;
+}
+
+test "a closure's generated manifest keeps every dependency field" {
+    // One host reads the dependencies from the generated manifest, another from the package's own.
+    // Any field lost in between would give the two hosts different locks.
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "packages/demo");
+    const text =
+        \\package:
+        \\  name: demo
+        \\  version: 0.1.0
+        \\  kind: lib
+        \\libs:
+        \\  by_version:
+        \\    source: github
+        \\    repo: acme/tools
+        \\    subdir: packages/by_version
+        \\    version: "^1.2.0"
+        \\    source_only: true
+        \\    sha256: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+        \\    limits:
+        \\      entries: 10
+        \\      bytes: 4096
+        \\    endpoints: [cpu, metal]
+        \\  by_rev:
+        \\    source: github
+        \\    repo: acme/files
+        \\    rev: 0123456789abcdef0123456789abcdef01234567
+        \\    files: [src/a.zig, src/b.zig]
+        \\    adapter:
+        \\      kind: raw_asset
+        \\      language: zig
+        \\      include: src
+        \\  by_git:
+        \\    source: git
+        \\    url: https://example.org/x.git
+        \\    tag: v1.0.0
+        \\    build: make lib
+        \\  by_url:
+        \\    source: url
+        \\    url: https://example.org/x.tar.gz
+        \\    sha256: bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+        \\    entrypoints:
+        \\      default:
+        \\        library: lib/libx{ext}
+        \\        symbol: x_init
+        \\weights:
+        \\  w:
+        \\    source: hf://acme/w@0123456789abcdef0123456789abcdef01234567
+        \\    optional: true
+        \\    size: 16 MiB
+        \\
+    ;
+    try tmp.dir.writeFile(io, .{ .sub_path = "packages/demo/quickpack.yaml", .data = text });
+    const root_path = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer gpa.free(root_path);
+    var synth = try synthesizeFromMonorepoClosure(gpa, io, root_path, "packages/demo", "demo", null);
+    defer synth.deinit(gpa);
+
+    var own = try manifest.Manifest.parseFromYaml(gpa, text);
+    defer own.deinit();
+    var generated = try manifest.Manifest.parseFromYaml(gpa, synth.synthesized_yaml.?);
+    defer generated.deinit();
+    try std.testing.expectEqual(own.deps.items.len, generated.deps.items.len);
+    for (own.deps.items) |*want| {
+        const got = generated.findDepConst(want.name) orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqual(try manifest.baseIdentityDigest(gpa, want), try manifest.baseIdentityDigest(gpa, got));
+        var want_view: [1]manifest.DepSpec = undefined;
+        var got_view: [1]manifest.DepSpec = undefined;
+        const want_yaml = try own.requestViewForDep(gpa, want, &want_view).serialize(gpa);
+        defer gpa.free(want_yaml);
+        const got_yaml = try generated.requestViewForDep(gpa, got, &got_view).serialize(gpa);
+        defer gpa.free(got_yaml);
+        try std.testing.expectEqualStrings(want_yaml, got_yaml);
+        try std.testing.expectEqual(want.source_only, got.source_only);
+        try std.testing.expectEqual(want.optional, got.optional);
+        try std.testing.expectEqualDeep(want.version, got.version);
+        try std.testing.expectEqualDeep(want.rev, got.rev);
+        try std.testing.expectEqualDeep(want.size, got.size);
+    }
+}
+
+test "error-path: buildNeighbour, dropBuildNeighbours" {
+    const qsgate = @import("qsgate");
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const inside = "    source: github\n    repo: acme/mono\n";
+    const ext = "  ext:\n    source: github\n    repo: acme/ext\n    rev: 0123456789abcdef0123456789abcdef01234567\n";
+    const near_uses = "libs:\n  far:\n" ++ inside ++ "    subdir: packages/far\n    source_only: true\n";
+    const files = [_][2][]const u8{
+        .{
+            "demo", "package:\n  name: demo\n  version: 1.0.0\nlibs:\n" ++
+                "  near:\n" ++ inside ++ "    subdir: packages/near\n    version: \"^1.0.0\"\n    source_only: true\n" ++
+                "  runtime:\n" ++ inside ++ "    subdir: packages/runtime\n    version: \"^1.0.0\"\n" ++
+                "  too_new:\n" ++ inside ++ "    subdir: packages/runtime\n    version: \"^9.0.0\"\n    source_only: true\n" ++
+                "  not_here:\n" ++ inside ++ "    subdir: packages/not_here\n    version: \"^1.0.0\"\n    source_only: true\n",
+        },
+        .{ "near", "package:\n  name: near\n  version: 1.2.0\n" ++ near_uses ++ ext ++ "weights:\n  w:\n    source: hf://acme/w@0123456789abcdef0123456789abcdef01234567\n" },
+        // `far` asks for the package itself again, and for the same `ext`.
+        .{ "far", "package:\n  name: far\n  version: 1.0.0\nlibs:\n  demo:\n" ++ inside ++ "    subdir: packages/demo\n    source_only: true\n" ++ ext },
+        .{ "runtime", "package:\n  name: runtime\n  version: 1.0.0\n" },
+    };
+    for (files) |f| {
+        const dir = try std.fmt.allocPrint(gpa, "packages/{s}", .{f[0]});
+        defer gpa.free(dir);
+        try tmp.dir.createDirPath(io, dir);
+        const path = try std.fmt.allocPrint(gpa, "{s}/quickpack.yaml", .{dir});
+        defer gpa.free(path);
+        try tmp.dir.writeFile(io, .{ .sub_path = path, .data = f[1] });
+    }
+    const root = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer gpa.free(root);
+    const origin: manifest.DepSpec = .{ .name = @constCast("demo"), .kind = .lib, .source = .github, .repo = @constCast("Acme/Mono") };
+
+    var synth = try synthesizeFromMonorepoClosure(gpa, io, root, "packages/demo", "demo", &origin);
+    defer synth.deinit(gpa);
+    var generated = try manifest.Manifest.parseFromYaml(gpa, synth.synthesized_yaml.?);
+    defer generated.deinit();
+    // Kept: a runtime dependency, one that the closure cannot satisfy, and what neighbours need from outside.
+    try std.testing.expectEqual(@as(usize, 4), generated.deps.items.len);
+    try std.testing.expect(!generated.findDepConst("runtime").?.source_only);
+    for ([_][]const u8{ "too_new", "not_here", "ext" }) |name| {
+        const dep = generated.findDepConst(name) orelse return error.TestUnexpectedResult;
+        try std.testing.expect(dep.source_only);
+    }
+
+    // Another repository with the same folders satisfies nothing.
+    const other: manifest.DepSpec = .{ .name = @constCast("demo"), .kind = .lib, .source = .github, .repo = @constCast("acme/fork") };
+    var kept = try synthesizeFromMonorepoClosure(gpa, io, root, "packages/demo", "demo", &other);
+    defer kept.deinit(gpa);
+    try std.testing.expect(kept.manifest.?.findDepConst("near") != null);
+    try std.testing.expect(kept.manifest.?.findDepConst("ext") == null);
+
+    const runs = try qsgate.run(struct {
+        fn body(a: Allocator, io_h: std.Io, dir: []const u8, text: []const u8, from: *const manifest.DepSpec) !void {
+            var m = try manifest.Manifest.parseFromYaml(a, text);
+            defer m.deinit();
+            var near = (try buildNeighbour(a, io_h, dir, m.findDepConst("near").?, from)) orelse return error.TestUnexpectedResult;
+            near.deinit();
+            try dropBuildNeighbours(a, io_h, dir, "packages/demo", &m, from);
+            if (m.deps.items.len != 4) return error.TestUnexpectedResult;
+        }
+    }.body, .{ io, root, files[0][1], &origin });
+    try std.testing.expect(runs >= 2);
+
+    // Two packages of one closure must not ask for different sources under one name.
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "packages/far/quickpack.yaml",
+        .data = "package:\n  name: far\n  version: 1.0.0\nlibs:\n  ext:\n    source: github\n    repo: acme/ext\n    rev: 89abcdef0123456789abcdef0123456789abcdef\n",
+    });
+    try std.testing.expectError(error.InvalidAdapter, synthesizeFromMonorepoClosure(gpa, io, root, "packages/demo", "demo", &origin));
+
+    // The result is the same in both orders of the package's own dependencies.
+    try tmp.dir.writeFile(io, .{ .sub_path = "packages/far/quickpack.yaml", .data = files[3][1] });
+    const own_near = "  near:\n" ++ inside ++ "    subdir: packages/near\n    source_only: true\n";
+    const own_far = "  far:\n" ++ inside ++ "    subdir: packages/far\n    version: \"^1.0.0\"\n    source_only: true\n";
+    const cases = [_]struct { need: []const u8, ok: bool }{
+        .{ .need = "  far:\n" ++ inside ++ "    subdir: packages/far\n    version: \"^9.0.0\"\n", .ok = false },
+        .{ .need = "  demo:\n" ++ inside ++ "    subdir: packages/demo\n    version: \"^9.0.0\"\n", .ok = false },
+        // Only the name is that of a package in the closure.
+        .{ .need = "  far:\n    source: github\n    repo: acme/far\n    rev: 0123456789abcdef0123456789abcdef01234567\n", .ok = true },
+    };
+    for (cases) |case| {
+        const near_yaml = try std.fmt.allocPrint(gpa, "package:\n  name: near\n  version: 1.0.0\nlibs:\n{s}", .{case.need});
+        defer gpa.free(near_yaml);
+        try tmp.dir.writeFile(io, .{ .sub_path = "packages/near/quickpack.yaml", .data = near_yaml });
+        for ([_][]const u8{ own_near ++ own_far, own_far ++ own_near }) |own| {
+            const demo_yaml = try std.fmt.allocPrint(gpa, "package:\n  name: demo\n  version: 1.0.0\nlibs:\n{s}", .{own});
+            defer gpa.free(demo_yaml);
+            try tmp.dir.writeFile(io, .{ .sub_path = "packages/demo/quickpack.yaml", .data = demo_yaml });
+            const got = synthesizeFromMonorepoClosure(gpa, io, root, "packages/demo", "demo", &origin);
+            if (!case.ok) {
+                try std.testing.expectError(error.InvalidAdapter, got);
+                continue;
+            }
+            var closure = try got;
+            defer closure.deinit(gpa);
+            try std.testing.expectEqual(@as(usize, 1), closure.manifest.?.deps.items.len);
+            try std.testing.expectEqualStrings("acme/far", closure.manifest.?.findDepConst("far").?.repo.?);
+        }
+    }
+}
+
+test "error-path: synthesizeFromMonorepoClosure" {
+    const qsgate = @import("qsgate");
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    // Root quickpack.yaml belongs to the monorepo root, NOT the target package.
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "quickpack.yaml",
+        .data = "package:\n  name: mono-root\n  version: 0.1.0\n  license: Apache-2.0\n",
+    });
+    try tmp.dir.createDirPath(io, "packages/subpkg");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "packages/subpkg/quickpack.yaml",
+        .data =
+        \\package:
+        \\  name: subpkg
+        \\  version: 0.2.0
+        \\  kind: lib
+        \\  license: Apache-2.0
+        \\  header: include/subpkg.h
+        \\bin:
+        \\  subtool: zig-out/bin/subtool
+        \\scripts:
+        \\  build: zig build -Doptimize=ReleaseFast
+        \\entrypoints:
+        \\  default:
+        \\    library: zig-out/lib/libsubpkg{ext}
+        \\    build:
+        \\      macos: [zig, build, "-Dname=it's"]
+        \\      linux: make lib
+        \\security:
+        \\  waive:
+        \\    - path: packages/subpkg/tools/setup.sh
+        \\      sha256: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+        \\      reason: reviewed
+        \\
+        ,
+    });
+    const rel_root = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer gpa.free(rel_root);
+
+    var synth = try synthesizeFromMonorepoClosure(gpa, io, rel_root, "./packages/subpkg/", "subpkg", null);
+    defer synth.deinit(gpa);
+    try std.testing.expectEqual(AdapterKind.monorepo_closure, synth.kind);
+    try std.testing.expectEqualStrings("subpkg", synth.manifest.?.name);
+    try std.testing.expectEqualStrings("packages/subpkg/include/subpkg.h", synth.manifest.?.package_header.?);
+    try std.testing.expectEqualStrings("packages/subpkg/zig-out/bin/subtool", synth.manifest.?.bin.get("subtool").?);
+    try std.testing.expect(std.mem.indexOf(u8, synth.synthesized_yaml.?, "cd 'packages/subpkg' && zig build -Doptimize=ReleaseFast") != null);
+
+    // What a later install reads back from `.quickpack-adapted.yaml`.
+    var reread = try manifest.Manifest.parseFromYaml(gpa, synth.synthesized_yaml.?);
+    defer reread.deinit();
+    try std.testing.expectEqual(manifest.DepKind.lib, reread.package_kind.?);
+    try std.testing.expectEqualStrings("packages/subpkg/include/subpkg.h", reread.package_header.?);
+    try std.testing.expect(reread.security_policy.?.hasWaiverForPath("packages/subpkg/tools/setup.sh"));
+
+    const ep = synth.manifest.?.entrypoints.get("default").?;
+    try std.testing.expectEqualStrings("packages/subpkg/zig-out/lib/libsubpkg{ext}", ep.library);
+    try std.testing.expectEqualStrings(
+        "cd 'packages/subpkg' && zig 'build' '-Dname=it'\\''s'",
+        ep.build.?.by_os.macos.?.shell,
+    );
+    try std.testing.expectEqualStrings("cd 'packages/subpkg' && make lib", ep.build.?.by_os.linux.?.shell);
+
+    // Wrong package.name refused (never silently accepts mono-root or another package).
+    try std.testing.expectError(error.InvalidAdapter, synthesizeFromMonorepoClosure(gpa, io, rel_root, "packages/subpkg", "other-pkg", null));
+    // Missing subdir manifest refused (never falls back to root quickpack.yaml).
+    try std.testing.expectError(error.InvalidAdapter, synthesizeFromMonorepoClosure(gpa, io, rel_root, "packages/missing", "mono-root", null));
+    // Invalid traversal subdir refused.
+    try std.testing.expectError(error.InvalidAdapter, synthesizeFromMonorepoClosure(gpa, io, rel_root, "../escape", "subpkg", null));
+
+    const runs = try qsgate.run(struct {
+        fn body(a: Allocator, io_h: std.Io, root: []const u8) !void {
+            var ad = try synthesizeFromMonorepoClosure(a, io_h, root, "packages/subpkg", "subpkg", null);
+            ad.deinit(a);
+        }
+    }.body, .{ io, rel_root });
+    try std.testing.expect(runs >= 2);
 }

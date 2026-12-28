@@ -110,17 +110,22 @@ pub const KvPool = struct {
     closed: bool = false,
     freed: bool = false,
 
-    /// Total K+V device bytes per physical page across all layers (helper for `LedgerConfig.bytes_per_page`).
-    pub fn bytesPerPage(cfg: KvPoolConfig, page_size: u32) Error!u64 {
+    /// The bytes of one page in one K or V buffer.
+    fn layerPageBytes(cfg: KvPoolConfig, page_size: u32) Error!u64 {
         if (cfg.num_layers == 0 or cfg.num_kv_heads == 0 or cfg.head_dim == 0 or page_size == 0) {
             return Error.InvalidShape;
         }
-        const per_layer_k = std.math.mul(
+        return std.math.mul(
             u64,
             std.math.mul(u64, page_size, cfg.num_kv_heads) catch return Error.InvalidShape,
             std.math.mul(u64, cfg.head_dim, cfg.dtype.byteSize()) catch return Error.InvalidShape,
         ) catch return Error.InvalidShape;
-        const per_layer_kv = std.math.mul(u64, per_layer_k, 2) catch return Error.InvalidShape;
+    }
+
+    /// Total K+V device bytes per physical page across all layers. `LedgerConfig.bytes_per_page` must have this value:
+    /// `init` refuses a ledger with another one.
+    pub fn bytesPerPage(cfg: KvPoolConfig, page_size: u32) Error!u64 {
+        const per_layer_kv = std.math.mul(u64, try layerPageBytes(cfg, page_size), 2) catch return Error.InvalidShape;
         return std.math.mul(u64, per_layer_kv, cfg.num_layers) catch return Error.InvalidShape;
     }
 
@@ -158,14 +163,11 @@ pub const KvPool = struct {
             return Error.InvalidShape;
         }
 
-        // Pre-check owner thread, open/non-faulted ledger, queue affinity, and single-pool
-        // ownership BEFORE allocating GPU buffers (`#409` K11), so failed init mutates nothing.
-        try ledger.checkBindPool(ctx.queueId());
+        // Pre-check owner thread, open/non-faulted ledger, queue affinity, single-pool ownership and
+        // the page size in bytes BEFORE allocating GPU buffers (`#409` K11), so failed init mutates nothing.
+        try ledger.checkBindPool(ctx.queueId(), try bytesPerPage(cfg, st.page_size));
 
-        const slots_total = std.math.mul(u64, st.num_pages, st.page_size) catch return Error.InvalidShape;
-        const per_slot_elems = std.math.mul(u64, cfg.num_kv_heads, cfg.head_dim) catch return Error.InvalidShape;
-        const layer_elems = std.math.mul(u64, slots_total, per_slot_elems) catch return Error.InvalidShape;
-        const layer_bytes_u64 = std.math.mul(u64, layer_elems, cfg.dtype.byteSize()) catch return Error.InvalidShape;
+        const layer_bytes_u64 = std.math.mul(u64, try layerPageBytes(cfg, st.page_size), st.num_pages) catch return Error.InvalidShape;
         const layer_bytes = std.math.cast(usize, layer_bytes_u64) orelse return Error.InvalidShape;
 
         const k_layers = allocator.alloc(Buffer, cfg.num_layers) catch return Error.OutOfMemory;

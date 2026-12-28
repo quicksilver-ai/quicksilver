@@ -3,6 +3,7 @@ package:
   # ABI v4 (QD_ABI_VERSION=4) is a hard breaking bump with no v3 compatibility shims;
   # callers must call qd_check_abi(QD_ABI_VERSION) first before any other qd_* entrypoint.
   version: 0.4.0
+  standalone: false
   publish: false
   kind: lib
   license: Apache-2.0

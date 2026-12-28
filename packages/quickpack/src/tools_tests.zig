@@ -137,6 +137,7 @@ test "tools (T1, T2, #504): HF fetch passes HF_TOKEN only via -K - stdin, never 
         \\    printf '{{"sha":"{s}"}}\n'
         \\    ;;
         \\  */api/models/*/tree/*)
+        \\    printf 'HTTP/2 200 \r\n\r\n'
         \\    printf '[{{"type":"file","path":"LICENSE","size":12}},{{"type":"file","path":"weights.bin","size":9}}]\n'
         \\    ;;
         \\  */resolve/*/LICENSE)
@@ -680,6 +681,29 @@ test "tools (T6): streaming tar_list accepts 1,000,000 entries (>16 MiB) and ref
         .max_entries = 100,
         .env_lookup = tools.EnvLookup.fromMap(&env_map),
     }));
+
+    // #1881: the listing text has a total limit, and text that the caller already holds counts.
+    const len = ok_res.stdout.len;
+    var exact_res = try tools.run(alloc, io, .tar_list, .{
+        .archive_path = "exact_1m.tar",
+        .archive_verbose = true,
+        .max_listing_bytes = len + 5,
+        .listing_bytes_kept = 5,
+        .env_lookup = tools.EnvLookup.fromMap(&env_map),
+    });
+    exact_res.deinit(alloc);
+    // Not `expectError`: on a failure it prints the whole listing.
+    if (tools.run(alloc, io, .tar_list, .{
+        .archive_path = "exact_1m.tar",
+        .archive_verbose = true,
+        .max_listing_bytes = len + 5,
+        .listing_bytes_kept = 6,
+        .env_lookup = tools.EnvLookup.fromMap(&env_map),
+    })) |accepted| {
+        var res = accepted;
+        res.deinit(alloc);
+        return error.TestUnexpectedResult;
+    } else |err| try std.testing.expectEqual(tools.Error.ArchiveTooLarge, err);
 }
 
 test "tools (git-meta I2, #516): build_dep appends git hardening after user GIT_CONFIG_*, sets GIT_CEILING_DIRECTORIES, strips HF_TOKEN, and blocks bare-repo fsmonitor" {
@@ -1143,6 +1167,9 @@ test "tools (TL-2): git_publish hardening and openBatch truncated/garbled refusa
     try std.testing.expect(containsLine(mk_env, "GIT_CONFIG_GLOBAL=/dev/null"));
     try std.testing.expect(!containsKeyPrefix(mk_env, "HF_TOKEN="));
 
+    var gitlinks: std.ArrayList([]u8) = .empty;
+    defer gitlinks.deinit(alloc);
+
     // 2. Truncated batch reply -> returns error AND leaves no partial extracted tree.
     try tmp.dir.writeFile(io, .{ .sub_path = "mode.txt", .data = "truncated" });
     const trunc_dest = try std.fmt.allocPrint(alloc, "{s}/out_trunc", .{abs_root});
@@ -1154,7 +1181,7 @@ test "tools (TL-2): git_publish hardening and openBatch truncated/garbled refusa
     }
     try std.testing.expectError(
         error.EndOfStream,
-        publish_odb.extractCommitTreeFromOdb(alloc, io, tools.EnvLookup.fromMap(&env_map), abs_root, commit_sha, trunc_dest, &trunc_manifests),
+        publish_odb.extractCommitTreeFromOdb(alloc, io, tools.EnvLookup.fromMap(&env_map), abs_root, commit_sha, trunc_dest, &trunc_manifests, &gitlinks),
     );
     try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "out_trunc", .{}));
 
@@ -1169,7 +1196,7 @@ test "tools (TL-2): git_publish hardening and openBatch truncated/garbled refusa
     }
     try std.testing.expectError(
         error.CommandFailed,
-        publish_odb.extractCommitTreeFromOdb(alloc, io, tools.EnvLookup.fromMap(&env_map), abs_root, commit_sha, garb_dest, &garb_manifests),
+        publish_odb.extractCommitTreeFromOdb(alloc, io, tools.EnvLookup.fromMap(&env_map), abs_root, commit_sha, garb_dest, &garb_manifests, &gitlinks),
     );
     try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "out_garb", .{}));
 
@@ -1182,8 +1209,9 @@ test "tools (TL-2): git_publish hardening and openBatch truncated/garbled refusa
         for (ok_manifests.items) |p| alloc.free(p);
         ok_manifests.deinit(alloc);
     }
-    try publish_odb.extractCommitTreeFromOdb(alloc, io, tools.EnvLookup.fromMap(&env_map), abs_root, commit_sha, ok_dest, &ok_manifests);
+    try publish_odb.extractCommitTreeFromOdb(alloc, io, tools.EnvLookup.fromMap(&env_map), abs_root, commit_sha, ok_dest, &ok_manifests, &gitlinks);
     try std.testing.expectEqual(@as(usize, 1), ok_manifests.items.len);
+    try std.testing.expectEqual(@as(usize, 0), gitlinks.items.len);
     const st_big = try tmp.dir.statFile(io, "out_ok/big.bin", .{});
     try std.testing.expectEqual(@as(u64, 4 * 1024 * 1024), st_big.size);
     const batch_argv = try tmp.dir.readFileAlloc(io, "rec/cat-file.argv", alloc, .limited(64 * 1024));
@@ -1504,6 +1532,7 @@ test "fetcher (B2, R1 #1595): fake-curl cut-200 preserves .part and resumes with
         \\done
         \\case "$url" in
         \\  */api/models/*/tree/*)
+        \\    printf 'HTTP/2 200 \r\n\r\n'
         \\    printf '[{{"type":"file","path":"w.bin","size":20}}]\n'
         \\    exit 0
         \\    ;;
@@ -1769,6 +1798,8 @@ test "tools (#1549): github_api GH_TOKEN wins over GITHUB_TOKEN, empty GH_TOKEN 
         \\printf '%s\n' "$@" > "{s}/curl.argv"
         \\env > "{s}/curl.env"
         \\cat > "{s}/curl.stdin"
+        \\# Like curl behind an HTTPS proxy: its answer comes first, unless the flag is there.
+        \\case " $* " in *" --suppress-connect-headers "*) ;; *) printf 'HTTP/1.1 200 Connection established\r\n\r\n' ;; esac
         \\printf 'HTTP/1.1 200 OK\r\n\r\n[]'
         \\
     , .{ abs_root, abs_root, abs_root });
@@ -1793,6 +1824,7 @@ test "tools (#1549): github_api GH_TOKEN wins over GITHUB_TOKEN, empty GH_TOKEN 
             .env_lookup = lookup,
         });
         defer res.deinit(a);
+        try std.testing.expectEqualStrings("HTTP/1.1 200 OK\r\n\r\n[]", res.stdout);
 
         const stdin_txt = try tmp.dir.readFileAlloc(io, "curl.stdin", a, .limited(4096));
         defer a.free(stdin_txt);

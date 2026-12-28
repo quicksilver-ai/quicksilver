@@ -204,9 +204,14 @@ const CoreModules = struct {
     qd_observe: *std.Build.Module,
     capability: *std.Build.Module,
     op_contract: *std.Build.Module,
+    op_contract_internal: *std.Build.Module,
+    raw_encoder_vtable: *std.Build.Module,
+    backend_plugin_export: *std.Build.Module,
+    backend_plugin_export_test: *std.Build.Module,
     qslifecycle: *std.Build.Module,
     lifecycle_handle: *std.Build.Module,
     quickcache: *std.Build.Module,
+    quickplan: *std.Build.Module,
     qsyaml: *std.Build.Module,
     devmatch: *std.Build.Module,
     quickdevice: *std.Build.Module,
@@ -275,9 +280,14 @@ const CoreModules = struct {
             self.qd_observe,
             self.capability,
             self.op_contract,
+            self.op_contract_internal,
+            self.raw_encoder_vtable,
+            self.backend_plugin_export,
+            self.backend_plugin_export_test,
             self.qslifecycle,
             self.lifecycle_handle,
             self.quickcache,
+            self.quickplan,
             self.qsyaml,
             self.devmatch,
             self.quickdevice,
@@ -401,9 +411,18 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
         .optimize = opts.optimize,
     });
     const op_contract_mod = op_contract_dep.module("op_contract");
+    const op_contract_internal_mod = op_contract_dep.module("op_contract_internal");
     if (opts.export_modules) {
         b.modules.put(b.allocator, b.dupe("op_contract"), op_contract_mod) catch @panic("OOM");
     }
+
+    // Quicksilver-only internal exemption for raw compute-encoder vtable dispatch (#1747 PR 2).
+    // Never exported via `b.addModule` or `b.modules`.
+    const raw_encoder_vtable_mod = b.createModule(.{
+        .root_source_file = b.path("src/backend/raw_encoder_vtable.zig"),
+        .target = opts.target,
+        .optimize = opts.optimize,
+    });
 
     const qslifecycle_dep = b.dependency("qslifecycle", .{
         .target = opts.target,
@@ -423,6 +442,15 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
     const quickcache_mod = quickcache_dep.module("quickcache");
     if (opts.export_modules) {
         b.modules.put(b.allocator, b.dupe("quickcache"), quickcache_mod) catch @panic("OOM");
+    }
+
+    const quickplan_dep = b.dependency("quickplan", .{
+        .target = opts.target,
+        .optimize = opts.optimize,
+    });
+    const quickplan_mod = quickplan_dep.module("quickplan");
+    if (opts.export_modules) {
+        b.modules.put(b.allocator, b.dupe("quickplan"), quickplan_mod) catch @panic("OOM");
     }
 
     const qsenv_dep = b.dependency("qsenv", .{
@@ -1036,8 +1064,10 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
             .{ .name = "qd_observe", .module = qd_observe_mod },
             .{ .name = "capability", .module = capability_mod },
             .{ .name = "op_contract", .module = op_contract_mod },
+            .{ .name = "raw_encoder_vtable", .module = raw_encoder_vtable_mod },
             .{ .name = "lifecycle_handle", .module = lifecycle_handle_mod },
             .{ .name = "quickdevice", .module = qdev_mod },
+            .{ .name = "quickplan", .module = quickplan_mod },
             .{ .name = "quickgroup_common_header", .module = kg_common_hdr_mod },
             .{ .name = "math_mode", .module = math_mode_mod },
             .{ .name = "qs_nonfinite_lint", .module = qs_nonfinite_lint_mod },
@@ -1099,8 +1129,10 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
                 .{ .name = "qd_observe", .module = qd_observe_mod },
                 .{ .name = "capability", .module = capability_mod },
                 .{ .name = "op_contract", .module = op_contract_mod },
+                .{ .name = "raw_encoder_vtable", .module = raw_encoder_vtable_mod },
                 .{ .name = "lifecycle_handle", .module = lifecycle_handle_mod },
                 .{ .name = "quickdevice", .module = qdev_mod },
+                .{ .name = "quickplan", .module = quickplan_mod },
                 .{ .name = "quickgroup_common_header", .module = kg_common_hdr_mod },
                 .{ .name = "math_mode", .module = math_mode_mod },
                 .{ .name = "qs_nonfinite_lint", .module = qs_nonfinite_lint_mod },
@@ -1160,6 +1192,33 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
     else
         catalog_mod_opt;
 
+    // Non-exported internal C ABI backend plugin exporter (#1747 PR 2, B1).
+    // NEVER exposed via `b.addModule` or `src/root.zig`; wired strictly into the 4 standalone
+    // backend plugins (`quickmetal`, `quickcuda`, `quickrdna4`, `quickhip`) and internal tests.
+    const backend_plugin_export_mod = b.createModule(.{
+        .root_source_file = b.path("src/backend/plugin_export.zig"),
+        .target = opts.target,
+        .optimize = opts.optimize,
+        .sanitize_thread = opts.sanitize_thread,
+        .imports = &.{
+            .{ .name = "quicksilver", .module = root_mod },
+            .{ .name = "raw_encoder_vtable", .module = raw_encoder_vtable_mod },
+        },
+    });
+    const backend_plugin_export_test_mod: *std.Build.Module = if (test_root_mod != root_mod)
+        b.createModule(.{
+            .root_source_file = b.path("src/backend/plugin_export.zig"),
+            .target = opts.target,
+            .optimize = opts.optimize,
+            .sanitize_thread = opts.sanitize_thread,
+            .imports = &.{
+                .{ .name = "quicksilver", .module = test_root_mod },
+                .{ .name = "raw_encoder_vtable", .module = raw_encoder_vtable_mod },
+            },
+        })
+    else
+        backend_plugin_export_mod;
+
     return .{
         .root = root_mod,
         .test_root = test_root_mod,
@@ -1175,9 +1234,14 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
         .qd_observe = qd_observe_mod,
         .capability = capability_mod,
         .op_contract = op_contract_mod,
+        .op_contract_internal = op_contract_internal_mod,
+        .raw_encoder_vtable = raw_encoder_vtable_mod,
+        .backend_plugin_export = backend_plugin_export_mod,
+        .backend_plugin_export_test = backend_plugin_export_test_mod,
         .qslifecycle = qslifecycle_mod,
         .lifecycle_handle = lifecycle_handle_mod,
         .quickcache = quickcache_mod,
+        .quickplan = quickplan_mod,
         .qsyaml = qsyaml_mod,
         .devmatch = devmatch_mod,
         .quickdevice = qdev_mod,
@@ -1426,6 +1490,68 @@ fn addOpContractNegChecks(
             ,
         },
         .{
+            .name = "public_op_contract_hides_mlx_mint",
+            .with_core = false,
+            .expected = "has no member named 'mintMlxCompatTicket'",
+            .src =
+            \\const oc = @import("op_contract");
+            \\pub export fn trigger() void {
+            \\    _ = oc.mintMlxCompatTicket();
+            \\}
+            \\
+            ,
+        },
+        .{
+            .name = "public_op_contract_hides_replay_mint",
+            .with_core = false,
+            .expected = "has no member named 'mintReplayTicket'",
+            .src =
+            \\const oc = @import("op_contract");
+            \\pub export fn trigger() void {
+            \\    _ = oc.mintReplayTicket();
+            \\}
+            \\
+            ,
+        },
+        .{
+            .name = "quicksilver_op_contract_hides_mlx_mint",
+            .with_core = true,
+            .expected = "has no member named 'mintMlxCompatTicket'",
+            .src =
+            \\const qs = @import("quicksilver");
+            \\pub export fn trigger() void {
+            \\    _ = qs.op_contract.mintMlxCompatTicket();
+            \\}
+            \\
+            ,
+        },
+        .{
+            .name = "quicksilver_op_contract_hides_replay_mint",
+            .with_core = true,
+            .expected = "has no member named 'mintReplayTicket'",
+            .src =
+            \\const qs = @import("quicksilver");
+            \\pub export fn trigger() void {
+            \\    _ = qs.op_contract.mintReplayTicket();
+            \\}
+            \\
+            ,
+        },
+        .{
+            .name = "replay_cmd_builder_finish_no_ticket",
+            .with_core = true,
+            .expected = "expected 6 argument(s), found 5",
+            .src =
+            \\const qs = @import("quicksilver");
+            \\fn runBad(g: *qs.ReplayGraph, pso: qs.Pipeline) qs.Error!void {
+            \\    var cmd = g.beginCmd();
+            \\    try cmd.finish(pso, .{ 1, 1, 1 }, .{ 1, 1, 1 }, true, false);
+            \\}
+            \\comptime { _ = &runBad; }
+            \\
+            ,
+        },
+        .{
             .name = "positive_control_with_ticket",
             .with_core = true,
             .expected = null,
@@ -1618,6 +1744,175 @@ fn addOpContractNegChecks(
             \\
             ,
         },
+        // #1747 PR 2: external callers importing `quicksilver` cannot access raw encoder vtable
+        // hooks or mutable `ReplayGraph` command/baked/binding state.
+        .{
+            .name = "raw_vtable_enc_set_kernel_hidden",
+            .with_core = true,
+            .expected = "no field or member function named 'encSetKernel' in 'backend.backend.VTable'",
+            .src =
+            \\const qs = @import("quicksilver");
+            \\pub fn call(enc: *qs.Encoder, pso: qs.Pipeline) void {
+            \\    enc.vt.encSetKernel(enc.raw.?, pso.raw);
+            \\}
+            \\comptime { _ = &call; }
+            \\
+            ,
+        },
+        .{
+            .name = "raw_vtable_dev_launch_blocks_hidden",
+            .with_core = true,
+            .expected = "no field or member function named 'encLaunchBlocks' in 'backend.backend.VTable'",
+            .src =
+            \\const qs = @import("quicksilver");
+            \\pub fn call(dev: qs.Device, enc: *qs.Encoder) void {
+            \\    dev.vt.encLaunchBlocks(enc.raw.?, .{ 1, 1, 1 }, .{ 1, 1, 1 });
+            \\}
+            \\comptime { _ = &call; }
+            \\
+            ,
+        },
+        .{
+            .name = "raw_vtable_enc_launch_threads_hidden",
+            .with_core = true,
+            .expected = "no field or member function named 'encLaunchThreads' in 'backend.backend.VTable'",
+            .src =
+            \\const qs = @import("quicksilver");
+            \\pub fn call(enc: *qs.Encoder) void {
+            \\    enc.vt.encLaunchThreads(enc.raw.?, .{ 1, 1, 1 }, .{ 1, 1, 1 });
+            \\}
+            \\comptime { _ = &call; }
+            \\
+            ,
+        },
+        .{
+            .name = "raw_vtable_enc_replay_batch_hidden",
+            .with_core = true,
+            .expected = "no field named 'encReplayBatch' in struct 'backend.backend.VTable'",
+            .src =
+            \\const qs = @import("quicksilver");
+            \\pub fn call(enc: *qs.Encoder) bool {
+            \\    return enc.vt.encReplayBatch != null;
+            \\}
+            \\comptime { _ = &call; }
+            \\
+            ,
+        },
+        .{
+            .name = "replay_graph_cmds_sealed",
+            .with_core = true,
+            .expected = "no field named 'cmds' in struct 'replay.ReplayGraph'",
+            .src =
+            \\const qs = @import("quicksilver");
+            \\pub fn call(g: *qs.ReplayGraph) usize {
+            \\    return g.cmds.items.len;
+            \\}
+            \\comptime { _ = &call; }
+            \\
+            ,
+        },
+        .{
+            .name = "replay_graph_baked_cmds_sealed",
+            .with_core = true,
+            .expected = "no field named 'baked_cmds' in struct 'replay.ReplayGraph'",
+            .src =
+            \\const qs = @import("quicksilver");
+            \\pub fn call(g: *qs.ReplayGraph) usize {
+            \\    return g.baked_cmds.items.len;
+            \\}
+            \\comptime { _ = &call; }
+            \\
+            ,
+        },
+        .{
+            .name = "replay_graph_baked_valid_sealed",
+            .with_core = true,
+            .expected = "no field named 'baked_valid' in struct 'replay.ReplayGraph'",
+            .src =
+            \\const qs = @import("quicksilver");
+            \\pub fn call(g: *qs.ReplayGraph) void {
+            \\    g.baked_valid = true;
+            \\}
+            \\comptime { _ = &call; }
+            \\
+            ,
+        },
+        .{
+            .name = "replay_graph_bindings_sealed",
+            .with_core = true,
+            .expected = "no field named 'bindings' in struct 'replay.ReplayGraph'",
+            .src =
+            \\const qs = @import("quicksilver");
+            \\pub fn call(g: *qs.ReplayGraph) usize {
+            \\    return g.bindings.items.len;
+            \\}
+            \\comptime { _ = &call; }
+            \\
+            ,
+        },
+        .{
+            .name = "replay_graph_bindings_mut_test_only",
+            .with_core = true,
+            .expected = "ReplayGraph.bindingsMutForTest is test-only",
+            .src =
+            \\const qs = @import("quicksilver");
+            \\pub fn call(g: *qs.ReplayGraph) usize {
+            \\    return g.bindingsMutForTest().len;
+            \\}
+            \\comptime { _ = &call; }
+            \\
+            ,
+        },
+        .{
+            .name = "replay_graph_baked_cmds_mut_removed",
+            .with_core = true,
+            .expected = "no field or member function named 'bakedCmdsMutForTest' in 'replay.ReplayGraph'",
+            .src =
+            \\const qs = @import("quicksilver");
+            \\pub fn call(g: *qs.ReplayGraph) usize {
+            \\    return g.bakedCmdsMutForTest().len;
+            \\}
+            \\comptime { _ = &call; }
+            \\
+            ,
+        },
+        .{
+            .name = "export_zig_vtable_removed_from_public_registry",
+            .with_core = true,
+            .expected = "has no member named 'exportZigVTable'",
+            .src =
+            \\const qs = @import("quicksilver");
+            \\pub fn call() qs.BackendRegistry.QsBackendVTable {
+            \\    return qs.BackendRegistry.exportZigVTable(&qs.backend.metal.vtable, "0.0.0");
+            \\}
+            \\comptime { _ = &call; }
+            \\
+            ,
+        },
+        .{
+            .name = "export_plugin_init_removed_from_public_registry",
+            .with_core = true,
+            .expected = "has no member named 'exportPluginInit'",
+            .src =
+            \\const qs = @import("quicksilver");
+            \\const dummy: qs.BackendRegistry.QsBackendVTable = undefined;
+            \\comptime { qs.BackendRegistry.exportPluginInit(&dummy); }
+            \\
+            ,
+        },
+        .{
+            .name = "set_test_encoder_hooks_test_only",
+            .with_core = true,
+            .expected = "setTestEncoderHooksForTest is only available in test builds (`builtin.is_test`)",
+            .src =
+            \\const qs = @import("quicksilver");
+            \\pub fn call(vt: *qs.backend.VTable) void {
+            \\    qs.backend.setTestEncoderHooksForTest(vt, .{});
+            \\}
+            \\comptime { _ = &call; }
+            \\
+            ,
+        },
     };
 
     for (cases) |tc| {
@@ -1637,6 +1932,145 @@ fn addOpContractNegChecks(
         });
         if (tc.expected) |needle| {
             obj.expect_errors = .{ .contains = needle };
+        }
+        step.dependOn(&obj.step);
+    }
+
+    // Planted B1 negative checks: prove the type-based comptime public-API walk rejects any
+    // public decl that returns `exportZigVTable(..)` (`QsBackendVTable` value) or a raw encoder hook.
+    const audit_host_mod = b.createModule(.{
+        .root_source_file = b.path("src/public_api_enc_audit_test.zig"),
+        .target = b.graph.host,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "quicksilver", .module = core_host.root },
+            .{ .name = "raw_encoder_vtable", .module = core_host.raw_encoder_vtable },
+        },
+    });
+    const planted_cases = [_]struct { name: []const u8, expected: ?[]const u8, src: []const u8 }{
+        .{
+            .name = "public_api_enc_audit_catches_leaked_export",
+            .expected = "public API exposes QsBackendVTable value at leaked_mod.leaked() -> return",
+            .src =
+            \\const qs = @import("quicksilver");
+            \\const plugin_export = @import("backend_plugin_export");
+            \\const audit = @import("public_api_enc_audit");
+            \\const LeakedMod = struct {
+            \\    pub fn leaked(comptime vt: *const qs.backend.VTable) qs.BackendRegistry.QsBackendVTable {
+            \\        return plugin_export.exportZigVTable(vt, "0.0.0");
+            \\    }
+            \\};
+            \\comptime { audit.assertModuleClean(LeakedMod, "leaked_mod"); }
+            \\
+            ,
+        },
+        .{
+            .name = "public_api_enc_audit_catches_leaked_hook",
+            .expected = "public API exposes raw compute-encoder hook function pointer at leaked_hook.launch() -> return",
+            .src =
+            \\const audit = @import("public_api_enc_audit");
+            \\const LeakedHook = struct {
+            \\    fn dummyLaunch(_: *anyopaque, _: [3]u32, _: [3]u32) void {}
+            \\    pub fn launch() *const fn (*anyopaque, [3]u32, [3]u32) void {
+            \\        return &dummyLaunch;
+            \\    }
+            \\};
+            \\comptime { audit.assertModuleClean(LeakedHook, "leaked_hook"); }
+            \\
+            ,
+        },
+        .{
+            .name = "public_api_enc_audit_catches_hidden_struct_method",
+            .expected = "public API exposes QsBackendVTable value at hidden_method.get() -> return.leak() -> return",
+            .src =
+            \\const qs = @import("quicksilver");
+            \\const plugin_export = @import("backend_plugin_export");
+            \\const audit = @import("public_api_enc_audit");
+            \\const Hidden = struct {
+            \\    pub fn leak(comptime vt: *const qs.backend.VTable) qs.BackendRegistry.QsBackendVTable {
+            \\        return plugin_export.exportZigVTable(vt, "0.0.0");
+            \\    }
+            \\};
+            \\const HiddenMethodMod = struct {
+            \\    pub fn get() Hidden {
+            \\        return .{};
+            \\    }
+            \\};
+            \\comptime { audit.assertModuleClean(HiddenMethodMod, "hidden_method"); }
+            \\
+            ,
+        },
+        .{
+            .name = "public_api_enc_audit_catches_struct_fn_ptr_field",
+            .expected = "public API exposes QsBackendVTable value at fn_ptr_field.get() -> return.leak*() -> return",
+            .src =
+            \\const qs = @import("quicksilver");
+            \\const audit = @import("public_api_enc_audit");
+            \\const Wrapper = struct {
+            \\    leak: *const fn () qs.BackendRegistry.QsBackendVTable,
+            \\};
+            \\const FnPtrFieldMod = struct {
+            \\    pub fn get() Wrapper {
+            \\        unreachable;
+            \\    }
+            \\};
+            \\comptime { audit.assertModuleClean(FnPtrFieldMod, "fn_ptr_field"); }
+            \\
+            ,
+        },
+        .{
+            .name = "public_api_enc_audit_catches_std_wrapped_vtable",
+            .expected = "public API exposes QsBackendVTable value at std_wrapped.get() -> return.items*",
+            .src =
+            \\const std = @import("std");
+            \\const qs = @import("quicksilver");
+            \\const audit = @import("public_api_enc_audit");
+            \\const StdWrappedMod = struct {
+            \\    pub fn get() std.ArrayList(qs.BackendRegistry.QsBackendVTable) {
+            \\        return .empty;
+            \\    }
+            \\};
+            \\comptime { audit.assertModuleClean(StdWrappedMod, "std_wrapped"); }
+            \\
+            ,
+        },
+        .{
+            .name = "public_api_enc_audit_skips_std_uri_and_atomic",
+            .expected = null,
+            .src =
+            \\const std = @import("std");
+            \\const audit = @import("public_api_enc_audit");
+            \\const StdRefMod = struct {
+            \\    pub fn getUri() std.Uri {
+            \\        unreachable;
+            \\    }
+            \\    pub fn getAtom() std.atomic.Value(?*anyopaque) {
+            \\        return .init(null);
+            \\    }
+            \\};
+            \\comptime { audit.assertModuleClean(StdRefMod, "std_ref"); }
+            \\
+            ,
+        },
+    };
+    for (planted_cases) |pc| {
+        const src_file = wf.add(b.fmt("{s}.zig", .{pc.name}), pc.src);
+        const mod = b.createModule(.{
+            .root_source_file = src_file,
+            .target = b.graph.host,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "quicksilver", .module = core_host.root },
+                .{ .name = "backend_plugin_export", .module = core_host.backend_plugin_export },
+                .{ .name = "public_api_enc_audit", .module = audit_host_mod },
+            },
+        });
+        const obj = b.addObject(.{
+            .name = b.fmt("op-contract-neg-{s}", .{pc.name}),
+            .root_module = mod,
+        });
+        if (pc.expected) |exp| {
+            obj.expect_errors = .{ .contains = exp };
         }
         step.dependOn(&obj.step);
     }
@@ -1787,6 +2221,8 @@ fn quickmlxOptions(
             .{ .name = "quickgroup_ops_host", .module = ops_host },
             .{ .name = "mlx_stock_metal", .module = core.mlx_stock_metal },
             .{ .name = "op_contract", .module = core.op_contract },
+            .{ .name = "op_contract_internal", .module = core.op_contract_internal },
+            .{ .name = "raw_encoder_vtable", .module = core.raw_encoder_vtable },
             .{ .name = "metal_units", .module = if (on_test_root) core.test_metal_units else core.metal_units },
             .{ .name = "quickgroup_catalog", .module = if (on_test_root) core.test_quickgroup_catalog.? else core.quickgroup_catalog.? },
             .{ .name = "qs_image_opts", .module = if (on_test_root) core.test_qs_image_opts else core.qs_image_opts },
@@ -2647,6 +3083,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "quicksilver", .module = qs_mod },
             .{ .name = "qslifecycle", .module = qslifecycle_mod },
             .{ .name = "quickcache", .module = core.quickcache },
+            .{ .name = "quickplan", .module = core.quickplan },
             .{ .name = "cabi_error", .module = cabi_error_mod },
         },
     });
@@ -2659,6 +3096,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "quicksilver", .module = qs_test_mod },
             .{ .name = "qslifecycle", .module = qslifecycle_mod },
             .{ .name = "quickcache", .module = core.quickcache },
+            .{ .name = "quickplan", .module = core.quickplan },
             .{ .name = "cabi_error", .module = cabi_error_mod },
         },
     });
@@ -2724,6 +3162,8 @@ pub fn build(b: *std.Build) void {
             .{ .name = "plugin_boundary", .module = core.plugin_boundary },
             .{ .name = "qslifecycle", .module = qslifecycle_mod },
             .{ .name = "qsyaml", .module = core.qsyaml },
+            .{ .name = "quickplan", .module = core.quickplan },
+            .{ .name = "quickcache", .module = core.quickcache },
         },
     });
     const qw_host_mod = b.createModule(quickweightsOptions(b, core_host, core_host.root, b.graph.host, optimize, null));
@@ -2766,6 +3206,7 @@ pub fn build(b: *std.Build) void {
                 .{ .name = "qsyaml", .module = core.qsyaml },
                 .{ .name = "quickformats", .module = core.quickformats },
                 .{ .name = "mlx_serve_text", .module = mst_mod },
+                .{ .name = "qsgate", .module = core.qsgate },
             },
         })
     else
@@ -2869,6 +3310,8 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
         .imports = &.{
             .{ .name = "quicksilver", .module = qs_test_mod },
+            .{ .name = "raw_encoder_vtable", .module = core.raw_encoder_vtable },
+            .{ .name = "backend_plugin_export", .module = core.backend_plugin_export_test },
             .{ .name = "quickweights", .module = qw_test_pkg_mod },
             .{ .name = "fsopen", .module = fsopen_mod },
         },
@@ -2918,9 +3361,23 @@ pub fn build(b: *std.Build) void {
     test_portable_step.dependOn(&run_quickcache.step);
     b.step("quickcache-test", "Run quickcache (Ledger, RecurrentStateSlot, restorePoint) unit tests").dependOn(&run_quickcache.step);
 
-    const op_contract_unit_tests = addQsTest(b, "op-contract-unit-test", op_contract_mod, filters);
+    const quickplan_suite_mod = b.createModule(.{
+        .root_source_file = b.path("packages/quickplan/src/tests.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "quickplan", .module = core.quickplan }},
+    });
+    const run_quickplan = b.addRunArtifact(addQsTest(b, "quickplan-test", quickplan_suite_mod, filters));
+    test_portable_step.dependOn(&run_quickplan.step);
+    b.step("quickplan-test", "Run the unit tests of quickplan").dependOn(&run_quickplan.step);
+
+    const op_contract_unit_tests = addQsTest(b, "op-contract-unit-test", core.op_contract_internal, filters);
     const run_op_contract_unit = b.addRunArtifact(op_contract_unit_tests);
     test_portable_step.dependOn(&run_op_contract_unit.step);
+
+    const op_contract_public_tests = addQsTest(b, "op-contract-public-test", op_contract_mod, filters);
+    const run_op_contract_public = b.addRunArtifact(op_contract_public_tests);
+    test_portable_step.dependOn(&run_op_contract_public.step);
 
     const math_mode_unit_tests = addQsTest(b, "math-mode-unit-test", core.math_mode, filters);
     const run_math_mode_unit = b.addRunArtifact(math_mode_unit_tests);
@@ -2948,6 +3405,7 @@ pub fn build(b: *std.Build) void {
         .imports = &.{
             .{ .name = "quicksilver", .module = qs_test_mod },
             .{ .name = "quickgroup_catalog", .module = core.test_quickgroup_catalog.? },
+            .{ .name = "raw_encoder_vtable", .module = core.raw_encoder_vtable },
             .{ .name = "precompiled_metallibs", .module = core.test_precompiled_metallibs },
             .{ .name = "quickgroup_fusion_msl", .module = core.test_quickgroup_fusion_msl },
             .{ .name = "quickgroup_fusion_standalone_msl", .module = core.quickgroup_fusion_standalone_msl },
@@ -2968,6 +3426,7 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
         .imports = &.{
             .{ .name = "quicksilver", .module = qs_test_mod },
+            .{ .name = "raw_encoder_vtable", .module = core.raw_encoder_vtable },
             .{ .name = "op_contract", .module = op_contract_mod },
         },
     });
@@ -2981,6 +3440,7 @@ pub fn build(b: *std.Build) void {
 
     const op_contract_step = b.step("op-contract-test", "Run op_contract unit tests, comptime-refusal checks, and counting-mock op contract table tests");
     op_contract_step.dependOn(&run_op_contract_unit.step);
+    op_contract_step.dependOn(&run_op_contract_public.step);
     op_contract_step.dependOn(&run_op_contract.step);
     op_contract_step.dependOn(op_contract_neg_step);
 
@@ -3019,6 +3479,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "quickcache", .module = core.quickcache },
             .{ .name = "quicksilver", .module = qs_test_mod },
             .{ .name = "quickgroup_catalog", .module = core.test_quickgroup_catalog.? },
+            .{ .name = "raw_encoder_vtable", .module = core.raw_encoder_vtable },
         },
     });
     const run_qllm = b.addRunArtifact(addQsTest(b, "quickllm-test", qllm_suite_mod, filters));
@@ -3043,6 +3504,8 @@ pub fn build(b: *std.Build) void {
             .{ .name = "quickgroup_ops_host", .module = ops_host_test_mod },
             .{ .name = "quickgroup_catalog", .module = core.test_quickgroup_catalog.? },
             .{ .name = "op_contract", .module = op_contract_mod },
+            .{ .name = "raw_encoder_vtable", .module = core.raw_encoder_vtable },
+            .{ .name = "backend_plugin_export", .module = core.backend_plugin_export_test },
         },
     });
     const qmlx_suite_tests = addQsTest(b, "quickmlx-test", qmlx_suite_mod, filters);
@@ -3058,7 +3521,7 @@ pub fn build(b: *std.Build) void {
         const objc_no_env_exe = b.addExecutable(.{
             .name = "objc-no-env-neg-check",
             .root_module = b.createModule(.{
-                .root_source_file = b.path("src/c/objc_no_env_neg_check.zig"),
+                .root_source_file = b.path("src/objc_no_env_neg_check.zig"),
                 .target = b.graph.host,
                 .optimize = optimize,
             }),
@@ -3083,7 +3546,7 @@ pub fn build(b: *std.Build) void {
     // catches string-based ObjC dispatch and @available(macOS 26+) in any .m outside qd_observe.m.
     {
         const grep_mod = b.createModule(.{
-            .root_source_file = b.path("src/c/objc_observe_grep_check.zig"),
+            .root_source_file = b.path("src/objc_observe_grep_check.zig"),
             .target = b.graph.host,
             .optimize = optimize,
             .link_libc = true,
@@ -3111,6 +3574,7 @@ pub fn build(b: *std.Build) void {
         .imports = &.{
             .{ .name = "quicksilver", .module = qs_test_mod },
             .{ .name = "quickmlx", .module = qmlx_test_pkg_mod },
+            .{ .name = "raw_encoder_vtable", .module = core.raw_encoder_vtable },
         },
     });
     const slice_a_tests = addQsTest(b, "slice-a-epoch-test", slice_a_test_mod, filters);
@@ -3123,7 +3587,10 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
         .link_libc = true,
-        .imports = &.{.{ .name = "quicksilver", .module = qs_mod }},
+        .imports = &.{
+            .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "raw_encoder_vtable", .module = core.raw_encoder_vtable },
+        },
     });
     const residency_hold_mod = b.createModule(.{
         .root_source_file = b.path("src/residency_hold_tests.zig"),
@@ -3133,6 +3600,7 @@ pub fn build(b: *std.Build) void {
         .imports = &.{
             .{ .name = "quicksilver", .module = qs_mod },
             .{ .name = "fake_backend", .module = fake_backend_mod },
+            .{ .name = "raw_encoder_vtable", .module = core.raw_encoder_vtable },
         },
     });
     const residency_hold_tests = addQsTest(b, "residency-hold-test", residency_hold_mod, filters);
@@ -3160,6 +3628,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "quicksilver", .module = qs_mod },
             .{ .name = "quickmlx", .module = qmlx_mod },
             .{ .name = "fake_backend", .module = fake_backend_mod },
+            .{ .name = "raw_encoder_vtable", .module = core.raw_encoder_vtable },
         },
     });
     const run_mlx_residency_hold = b.addRunArtifact(addQsTest(b, "mlx-residency-hold-test", mlx_residency_hold_mod, filters));
@@ -3234,6 +3703,8 @@ pub fn build(b: *std.Build) void {
         .imports = &.{
             .{ .name = "quicksilver", .module = qs_test_mod },
             .{ .name = "quickweights", .module = qw_test_pkg_mod },
+            .{ .name = "raw_encoder_vtable", .module = core.raw_encoder_vtable },
+            .{ .name = "backend_plugin_export", .module = core.backend_plugin_export_test },
         },
     });
     const registry_tests = addQsTest(b, "registry-lifecycle-test", registry_test_mod, filters);
@@ -3277,6 +3748,8 @@ pub fn build(b: *std.Build) void {
         .imports = &.{
             .{ .name = "quicksilver", .module = qs_tsan_mod },
             .{ .name = "quickweights", .module = qw_tsan_mod },
+            .{ .name = "raw_encoder_vtable", .module = core_tsan.raw_encoder_vtable },
+            .{ .name = "backend_plugin_export", .module = core_tsan.backend_plugin_export },
         },
     });
     const registry_tsan_tests = addQsTest(b, "registry-lifecycle-tsan-test", registry_tsan_mod, filters);
@@ -3293,6 +3766,7 @@ pub fn build(b: *std.Build) void {
         .imports = &.{
             .{ .name = "quicksilver", .module = qs_tsan_mod },
             .{ .name = "quickmlx", .module = qmlx_tsan_mod },
+            .{ .name = "raw_encoder_vtable", .module = core_tsan.raw_encoder_vtable },
         },
     });
     const slice_a_tsan_tests = addQsTest(b, "slice-a-epoch-tsan-test", slice_a_tsan_mod, filters);
@@ -3306,7 +3780,10 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .link_libc = true,
         .sanitize_thread = true,
-        .imports = &.{.{ .name = "quicksilver", .module = qs_tsan_mod }},
+        .imports = &.{
+            .{ .name = "quicksilver", .module = qs_tsan_mod },
+            .{ .name = "raw_encoder_vtable", .module = core_tsan.raw_encoder_vtable },
+        },
     });
     const residency_tsan_mod = b.createModule(.{
         .root_source_file = b.path("src/residency_hold_tests.zig"),
@@ -3317,6 +3794,7 @@ pub fn build(b: *std.Build) void {
         .imports = &.{
             .{ .name = "quicksilver", .module = qs_tsan_mod },
             .{ .name = "fake_backend", .module = fake_backend_tsan_mod },
+            .{ .name = "raw_encoder_vtable", .module = core_tsan.raw_encoder_vtable },
         },
     });
     const residency_tsan_tests = addQsTest(b, "residency-hold-tsan-test", residency_tsan_mod, filters);
@@ -3349,6 +3827,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "quicksilver", .module = qs_tsan_mod },
             .{ .name = "quickmlx", .module = qmlx_tsan_mod },
             .{ .name = "fake_backend", .module = fake_backend_tsan_mod },
+            .{ .name = "raw_encoder_vtable", .module = core_tsan.raw_encoder_vtable },
         },
     });
     const run_mlx_residency_tsan = b.addRunArtifact(addQsTest(b, "mlx-residency-hold-tsan-test", mlx_residency_tsan_mod, filters));
@@ -3484,6 +3963,7 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
         .imports = &.{
             .{ .name = "quicksilver", .module = qs_test_mod },
+            .{ .name = "backend_plugin_export", .module = core.backend_plugin_export_test },
             .{ .name = "quickmlx", .module = qmlx_test_pkg_mod },
             .{ .name = "c_abi", .module = core_c_abi_test_mod },
             .{ .name = "quickbatch", .module = qb_test_pkg_mod },
@@ -3815,6 +4295,8 @@ pub fn build(b: *std.Build) void {
             .{ .name = "plugin_boundary", .module = core_tsan.plugin_boundary },
             .{ .name = "qslifecycle", .module = core_tsan.qslifecycle },
             .{ .name = "qsyaml", .module = core.qsyaml },
+            .{ .name = "quickplan", .module = core.quickplan },
+            .{ .name = "quickcache", .module = core_tsan.quickcache },
         },
     });
     const qe_tsan_test_mod = b.createModule(.{
@@ -3964,6 +4446,7 @@ pub fn build(b: *std.Build) void {
         });
         const quicktok_tests = addQsTest(b, "quicktok-test", quicktok_test_mod, filters);
         quicktok_test_step.dependOn(&b.addRunArtifact(quicktok_tests).step);
+        quicktok_test_step.dependOn(&b.addRunArtifact(addQsTest(b, "quicktok-unit-test", quicktok_mod, filters)).step);
         test_step.dependOn(quicktok_test_step);
 
         const quicktok_tsan_test_mod = b.createModule(.{
@@ -5091,6 +5574,7 @@ pub fn build(b: *std.Build) void {
         .imports = &.{
             .{ .name = "quicksilver", .module = qs_test_mod },
             .{ .name = "quickgroup_catalog", .module = core.test_quickgroup_catalog.? },
+            .{ .name = "backend_plugin_export", .module = core.backend_plugin_export_test },
             .{ .name = "quickgroup_common", .module = kg_common_mod },
             .{ .name = "quickgroup_fusion", .module = kg_fusion_test_pkg_mod },
             .{ .name = "qs_fusion_generated", .module = kg_fusion_generated_test_mod },
@@ -5116,6 +5600,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "quickmlx", .module = qmlx_test_pkg_mod },
             .{ .name = "quickgroup_ops_host", .module = ops_host_test_mod },
             .{ .name = "op_contract", .module = op_contract_mod },
+            .{ .name = "raw_encoder_vtable", .module = core.raw_encoder_vtable },
             .{ .name = "quickgroup_fusion", .module = kg_fusion_test_pkg_mod },
         },
     });
@@ -5160,6 +5645,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "quicksilver", .module = qs_test_mod },
             .{ .name = "quickgroup_catalog", .module = core.test_quickgroup_catalog.? },
             .{ .name = "qs_test_support", .module = qs_test_support_mod },
+            .{ .name = "raw_encoder_vtable", .module = core.raw_encoder_vtable },
             .{ .name = "quickllm", .module = qllm_test_pkg_mod },
             .{ .name = "quickgroup_llm_host", .module = llm_host_test_mod },
             .{ .name = "quickgroup_ops_host", .module = ops_host_test_mod },
@@ -6031,7 +6517,10 @@ pub fn build(b: *std.Build) void {
             .target = target,
             .optimize = optimize,
             .link_libc = true,
-            .imports = &.{.{ .name = "quicksilver", .module = core_plugin.root }},
+            .imports = &.{
+                .{ .name = "quicksilver", .module = core_plugin.root },
+                .{ .name = "backend_plugin_export", .module = core_plugin.backend_plugin_export },
+            },
         });
         if (spec.kind == .cuda) bmod.addAnonymousImport("rmsnorm.cu", .{ .root_source_file = b.path("packages/groups/ops/src/rmsnorm.cu") });
         if (spec.kind == .metal) bmod.addImport("quickgroup_catalog", core_plugin.quickgroup_catalog.?);
@@ -6119,6 +6608,7 @@ pub fn build(b: *std.Build) void {
             .imports = &.{
                 .{ .name = "quicksilver", .module = qs_test_mod },
                 .{ .name = "quickmlx", .module = qmlx_test_pkg_mod },
+                .{ .name = "backend_plugin_export", .module = core.backend_plugin_export_test },
             },
         });
         const lo_exe = addQsFilteredTest(b, "env-load-order-test", lo_mod);
@@ -6175,6 +6665,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "quickmlx", .module = qmlx_mod },
             .{ .name = "quickgroup_ops_host", .module = ops_host_mod },
             .{ .name = "op_contract", .module = op_contract_mod },
+            .{ .name = "raw_encoder_vtable", .module = core.raw_encoder_vtable },
         },
     });
     const metal_plugin_e2e_mod = b.createModule(.{
@@ -6186,6 +6677,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "quicksilver", .module = qs_mod },
             .{ .name = "quickgroup_catalog", .module = core.quickgroup_catalog.? },
             .{ .name = "quickmlx", .module = qmlx_mod },
+            .{ .name = "raw_encoder_vtable", .module = core.raw_encoder_vtable },
             .{ .name = "qs_test_support", .module = qs_test_support_prod_mod },
         },
     });
@@ -6433,6 +6925,457 @@ pub fn build(b: *std.Build) void {
             return false;
         }
     };
+
+    // Permanent B1 type-based comptime audit over EVERY `b.addModule` root registered in this
+    // build (#1747 PR 2): proves no public decl reachable through `pub const`s or namespaces
+    // exposes `RawEncoderVTable`, a `QsBackendVTable` value, or a raw compute-encoder hook fn ptr.
+    // Also verifies `quickmlx.api.markFastMetalKernelAppliedForTest` is compile-refused in non-test builds.
+    {
+        const audit_wf = b.addWriteFiles();
+        var src_buf: std.ArrayList(u8) = .empty;
+        src_buf.appendSlice(b.allocator, "const audit = @import(\"public_api_enc_audit\");\n") catch @panic("OOM");
+        src_buf.appendSlice(b.allocator, "const owned = @import(\"audit_owned_prefixes\");\n") catch @panic("OOM");
+        src_buf.appendSlice(b.allocator, "comptime {\n") catch @panic("OOM");
+
+        // Single-owner scope resolution (#1747 B1): derive owned module prefixes directly from
+        // the `b.modules` graph (`import_table` closure), resolving every path against its own
+        // builder root, including generated in-repo modules, excluding `.quickpack/` vendor
+        // adapters and C `translate-c` outputs, and failing closed on every error.
+        const AuditScope = struct {
+            fn canonicalizeCachePath(b_ctx: *std.Build, root: std.Build.Cache.Path, sub_path: []const u8) ![]const u8 {
+                const joined = try root.join(b_ctx.allocator, sub_path);
+                const rel = if (joined.sub_path.len == 0) "." else joined.sub_path;
+                return joined.root_dir.handle.realPathFileAlloc(b_ctx.graph.io, rel, b_ctx.allocator);
+            }
+
+            fn canonicalizeCwdPath(b_ctx: *std.Build, raw_path: []const u8) ![]const u8 {
+                const p = if (raw_path.len == 0) "." else raw_path;
+                return std.Io.Dir.cwd().realPathFileAlloc(b_ctx.graph.io, p, b_ctx.allocator);
+            }
+
+            fn isInsideRepo(real_path: []const u8, repo_root: []const u8) bool {
+                const under_root = std.mem.eql(u8, real_path, repo_root) or
+                    (real_path.len > repo_root.len and
+                        std.mem.startsWith(u8, real_path, repo_root) and
+                        real_path[repo_root.len] == '/');
+                if (!under_root) return false;
+                if (std.mem.indexOf(u8, real_path, "/.quickpack/") != null) return false;
+                if (std.mem.endsWith(u8, real_path, "/.quickpack")) return false;
+                return true;
+            }
+
+            fn isZigLazyPath(lp: std.Build.LazyPath, b_ctx: *std.Build) bool {
+                return switch (lp) {
+                    .src_path => |sp| std.mem.endsWith(u8, sp.sub_path, ".zig"),
+                    .dependency => |dep| std.mem.endsWith(u8, dep.sub_path, ".zig"),
+                    .cwd_relative => |rel| std.mem.endsWith(u8, rel, ".zig"),
+                    .relative => |r| std.mem.endsWith(u8, r.sub_path, ".zig"),
+                    .generated => |g| blk: {
+                        if (g.sub_path.len > 0) break :blk std.mem.endsWith(u8, g.sub_path, ".zig");
+                        const idx: usize = @backingInt(g.index);
+                        if (idx >= b_ctx.graph.generated_files.items.len) break :blk true;
+                        const producer = b_ctx.graph.generated_files.items[idx];
+                        break :blk producer.tag == .options or producer.tag == .write_file or producer.tag == .run;
+                    },
+                };
+            }
+
+            const Ownership = enum { owned, external };
+
+            fn classifyLazyPath(
+                b_ctx: *std.Build,
+                lp: std.Build.LazyPath,
+                mod_owner: *std.Build,
+                repo_root: []const u8,
+            ) !Ownership {
+                return switch (lp) {
+                    .src_path => |sp| blk: {
+                        const real = try canonicalizeCachePath(b_ctx, sp.owner.root, sp.sub_path);
+                        break :blk if (isInsideRepo(real, repo_root)) .owned else .external;
+                    },
+                    .dependency => |dep| blk: {
+                        const real = try canonicalizeCachePath(b_ctx, dep.dependency.builder.root, dep.sub_path);
+                        break :blk if (isInsideRepo(real, repo_root)) .owned else .external;
+                    },
+                    .cwd_relative => |rel| blk: {
+                        const real = try canonicalizeCwdPath(b_ctx, rel);
+                        break :blk if (isInsideRepo(real, repo_root)) .owned else .external;
+                    },
+                    .relative => |r| switch (r.base) {
+                        .build_root => blk: {
+                            const real = try canonicalizeCachePath(b_ctx, mod_owner.root, r.sub_path);
+                            break :blk if (isInsideRepo(real, repo_root)) .owned else .external;
+                        },
+                        .cwd => blk: {
+                            const real = try canonicalizeCwdPath(b_ctx, r.sub_path);
+                            break :blk if (isInsideRepo(real, repo_root)) .owned else .external;
+                        },
+                        .zig_lib, .zig_exe, .libc_runtimes => .external,
+                        else => error.UntraceableRelativePath,
+                    },
+                    .generated => |g| blk: {
+                        const idx: usize = @backingInt(g.index);
+                        if (idx >= b_ctx.graph.generated_files.items.len) return error.GeneratedIndexOutOfRange;
+                        const producer = b_ctx.graph.generated_files.items[idx];
+                        switch (producer.tag) {
+                            .translate_c => break :blk .external,
+                            .write_file => {
+                                const wf: *std.Build.Step.WriteFile = @fieldParentPtr("step", producer);
+                                // If any copied file or directory originates outside our repo
+                                // (e.g. `.quickpack/` vendored `mlx_serve_text`), treat as external.
+                                for (wf.copies.items) |cp| {
+                                    if (try classifyLazyPath(b_ctx, cp.src_file, wf.step.owner, repo_root) == .external) {
+                                        break :blk .external;
+                                    }
+                                }
+                                for (wf.directories.items) |dir| {
+                                    if (try classifyLazyPath(b_ctx, dir.src_path, wf.step.owner, repo_root) == .external) {
+                                        break :blk .external;
+                                    }
+                                }
+                                const owner_real = try canonicalizeCachePath(b_ctx, wf.step.owner.root, "");
+                                break :blk if (isInsideRepo(owner_real, repo_root)) .owned else .external;
+                            },
+                            .run, .options, .config_header => {
+                                const owner_real = try canonicalizeCachePath(b_ctx, producer.owner.root, "");
+                                break :blk if (isInsideRepo(owner_real, repo_root)) .owned else .external;
+                            },
+                            else => return error.UnsupportedGeneratedProducer,
+                        }
+                    },
+                };
+            }
+        };
+
+        // Record configure-time scope errors lazily so unrelated build steps (e.g. partial staged
+        // trees or MG-1 self-tests like C10) never panic during configure; running
+        // `public-api-enc-audit-test` or `op-contract-neg-check` still fails closed via `b.addFail`.
+        var scope_fail_msg: ?[]const u8 = null;
+
+        const repo_root_real_opt: ?[]const u8 = AuditScope.canonicalizeCachePath(b, b.root, "") catch |err| blk_rr: {
+            if (scope_fail_msg == null) {
+                scope_fail_msg = b.fmt("public-api-enc-audit: cannot resolve repository root: {s}", .{@errorName(err)});
+            }
+            break :blk_rr null;
+        };
+
+        const OwnedModArg = struct {
+            label: []const u8,
+            rsf: std.Build.LazyPath,
+            is_root: bool,
+        };
+        var owned_mod_args: std.ArrayList(OwnedModArg) = .empty;
+        if (repo_root_real_opt) |repo_root_real| {
+            const ModEntry = struct {
+                label: []const u8,
+                mod: *std.Build.Module,
+                is_root: bool,
+            };
+            var seen_mods: std.AutoHashMapUnmanaged(*std.Build.Module, void) = .empty;
+            var mod_worklist: std.ArrayList(ModEntry) = .empty;
+            var mit = b.modules.iterator();
+            while (mit.next()) |entry| {
+                const mptr = entry.value_ptr.*;
+                if (!seen_mods.contains(mptr)) {
+                    seen_mods.put(b.allocator, mptr, {}) catch @panic("OOM");
+                    mod_worklist.append(b.allocator, .{
+                        .label = entry.key_ptr.*,
+                        .mod = mptr,
+                        .is_root = true,
+                    }) catch @panic("OOM");
+                }
+            }
+            var wi: usize = 0;
+            while (wi < mod_worklist.items.len) : (wi += 1) {
+                const cur = mod_worklist.items[wi];
+                var imp_it = cur.mod.import_table.iterator();
+                while (imp_it.next()) |imp| {
+                    const child = imp.value_ptr.*;
+                    if (!seen_mods.contains(child)) {
+                        seen_mods.put(b.allocator, child, {}) catch @panic("OOM");
+                        mod_worklist.append(b.allocator, .{
+                            .label = imp.key_ptr.*,
+                            .mod = child,
+                            .is_root = false,
+                        }) catch @panic("OOM");
+                    }
+                }
+                const rsf = cur.mod.root_source_file orelse {
+                    if (cur.is_root and scope_fail_msg == null) {
+                        scope_fail_msg = b.fmt("public-api-enc-audit: b.modules root '{s}' has no root_source_file", .{cur.label});
+                    }
+                    continue;
+                };
+                if (!AuditScope.isZigLazyPath(rsf, b)) continue;
+                const ownership = AuditScope.classifyLazyPath(b, rsf, cur.mod.owner, repo_root_real) catch |err| {
+                    if (scope_fail_msg == null) {
+                        scope_fail_msg = b.fmt("public-api-enc-audit: failed to classify module '{s}' ({s}): {s}", .{
+                            cur.label, rsf.getDisplayName(), @errorName(err),
+                        });
+                    }
+                    continue;
+                };
+                if (ownership == .owned) {
+                    owned_mod_args.append(b.allocator, .{
+                        .label = cur.label,
+                        .rsf = rsf,
+                        .is_root = cur.is_root,
+                    }) catch @panic("OOM");
+                }
+            }
+            if (owned_mod_args.items.len == 0 and scope_fail_msg == null) {
+                scope_fail_msg = "public-api-enc-audit: discovered 0 owned Zig modules";
+            }
+        }
+
+        const audit_step = b.step("public-api-enc-audit-test", "Comptime walk of all b.addModule roots proving zero exposed raw encoder hooks (#1747 B1)");
+        op_contract_step.dependOn(audit_step);
+        qs_test_step.dependOn(audit_step);
+        test_step.dependOn(audit_step);
+
+        if (scope_fail_msg) |fail_msg| {
+            const fail_step = b.addFail(fail_msg);
+            audit_step.dependOn(&fail_step.step);
+            op_contract_neg_step.dependOn(&fail_step.step);
+        } else {
+            const emit_scope_exe = b.addExecutable(.{
+                .name = "emit-audit-scope",
+                .root_module = b.createModule(.{
+                    .root_source_file = b.path("scripts/emit_audit_scope.zig"),
+                    .target = b.graph.host,
+                    .optimize = .ReleaseFast,
+                }),
+            });
+            const run_emit_scope = b.addRunArtifact(emit_scope_exe);
+            run_emit_scope.setName("emit-audit-scope");
+            run_emit_scope.addArg("--std-dir");
+            run_emit_scope.addDirectoryArg(.{ .relative = .{ .base = .zig_lib, .sub_path = "std" } });
+            run_emit_scope.addArg("--out");
+            const owned_prefixes_lp = run_emit_scope.addOutputFileArg("audit_owned_prefixes.zig");
+            run_emit_scope.addArg("--depfile");
+            _ = run_emit_scope.addDepFileOutputArg("audit_owned_prefixes.d");
+            for (owned_mod_args.items) |arg| {
+                run_emit_scope.addArg(if (arg.is_root) "--root-module" else "--module");
+                run_emit_scope.addArg(arg.label);
+                run_emit_scope.addFileArg(arg.rsf);
+            }
+
+            const audit_owned_prefixes_mod = b.createModule(.{
+                .root_source_file = owned_prefixes_lp,
+                .target = target,
+                .optimize = optimize,
+            });
+            const audit_owned_prefixes_host_mod = b.createModule(.{
+                .root_source_file = owned_prefixes_lp,
+                .target = b.graph.host,
+                .optimize = optimize,
+            });
+
+            const audit_helper_mod = b.createModule(.{
+                .root_source_file = b.path("src/public_api_enc_audit_test.zig"),
+                .target = target,
+                .optimize = optimize,
+                .imports = &.{
+                    .{ .name = "quicksilver", .module = qs_mod },
+                    .{ .name = "raw_encoder_vtable", .module = core.raw_encoder_vtable },
+                },
+            });
+            const audit_helper_host_mod = b.createModule(.{
+                .root_source_file = b.path("src/public_api_enc_audit_test.zig"),
+                .target = b.graph.host,
+                .optimize = optimize,
+                .imports = &.{
+                    .{ .name = "quicksilver", .module = core_host.root },
+                    .{ .name = "raw_encoder_vtable", .module = core_host.raw_encoder_vtable },
+                },
+            });
+            const audit_runner_mod = b.createModule(.{
+                .root_source_file = audit_wf.add("public_api_enc_audit_all_placeholder.zig", ""),
+                .target = target,
+                .optimize = optimize,
+                .link_libc = true,
+            });
+            audit_runner_mod.addImport("public_api_enc_audit", audit_helper_mod);
+            audit_runner_mod.addImport("audit_owned_prefixes", audit_owned_prefixes_mod);
+
+            var mod_idx: usize = 0;
+            var saw_quicksilver = false;
+            var saw_quicktok = false;
+            var saw_quickserve = false;
+            var it = b.modules.iterator();
+            while (it.next()) |entry| {
+                const mname = entry.key_ptr.*;
+                const mptr = entry.value_ptr.*;
+                if (std.mem.eql(u8, mname, "quicksilver")) saw_quicksilver = true;
+                if (std.mem.eql(u8, mname, "quicktok")) saw_quicktok = true;
+                if (std.mem.eql(u8, mname, "quickserve")) saw_quickserve = true;
+                const alias = b.fmt("pub_mod_{d}", .{mod_idx});
+                audit_runner_mod.addImport(alias, mptr);
+                src_buf.appendSlice(b.allocator, b.fmt("    audit.assertModuleCleanWithOwned(@import(\"{s}\"), \"{s}\", owned.OWNED_PREFIXES);\n", .{ alias, mname })) catch @panic("OOM");
+                mod_idx += 1;
+            }
+            if (!saw_quicksilver or mod_idx == 0) {
+                audit_step.dependOn(&b.addFail("public-api-enc-audit discovered no quicksilver b.addModule root").step);
+            } else if (quicktok_mod_opt != null and !saw_quicktok) {
+                audit_step.dependOn(&b.addFail("public-api-enc-audit missed registered quicktok module").step);
+            } else if (quickserve_mod_opt != null and !saw_quickserve) {
+                audit_step.dependOn(&b.addFail("public-api-enc-audit missed registered quickserve module").step);
+            } else {
+                src_buf.appendSlice(b.allocator, "}\n") catch @panic("OOM");
+                audit_runner_mod.root_source_file = audit_wf.add("public_api_enc_audit_all.zig", src_buf.items);
+
+                const audit_obj = b.addObject(.{
+                    .name = "public-api-enc-audit",
+                    .root_module = audit_runner_mod,
+                });
+                audit_step.dependOn(&audit_obj.step);
+            }
+
+            // Real-mode plants using the exact generated `audit_owned_prefixes.OWNED_PREFIXES`
+            // shared with `public-api-enc-audit` (not standalone `&.{}`):
+            // 1. Nested type in a path-dependency file (`radix_cache.zig`, different stem from `root.zig`): MUST FAIL.
+            // 2. Nested type in a generated module (`fusion_kernels.zig`, different stem from `root.zig`): MUST FAIL.
+            // 3. `std`/`std.Uri`/`builtin` aliases + `"root"` presence control: MUST PASS.
+            {
+                const p1_wf = b.addWriteFiles();
+                _ = p1_wf.add("radix_cache.zig",
+                    \\pub const Plant = struct {
+                    \\    pub fn leak() *const fn (?*anyopaque, usize, u32) callconv(.c) void {
+                    \\        unreachable;
+                    \\    }
+                    \\};
+                    \\
+                );
+                const p1_root = p1_wf.add("root.zig",
+                    \\const audit = @import("public_api_enc_audit");
+                    \\const owned = @import("audit_owned_prefixes");
+                    \\const rc = @import("radix_cache.zig");
+                    \\const Root = struct {
+                    \\    pub fn get() rc.Plant {
+                    \\        return .{};
+                    \\    }
+                    \\};
+                    \\comptime { audit.assertModuleCleanWithOwned(Root, "plant_path_dep", owned.OWNED_PREFIXES); }
+                    \\
+                );
+                const p1_obj = b.addObject(.{
+                    .name = "op-contract-neg-real-mode-path-dep-radix-cache",
+                    .root_module = b.createModule(.{
+                        .root_source_file = p1_root,
+                        .target = b.graph.host,
+                        .optimize = optimize,
+                        .imports = &.{
+                            .{ .name = "public_api_enc_audit", .module = audit_helper_host_mod },
+                            .{ .name = "audit_owned_prefixes", .module = audit_owned_prefixes_host_mod },
+                        },
+                    }),
+                });
+                p1_obj.expect_errors = .{ .contains = "public API exposes raw compute-encoder hook function pointer at plant_path_dep.get() -> return.leak() -> return" };
+                op_contract_neg_step.dependOn(&p1_obj.step);
+
+                const p2_wf = b.addWriteFiles();
+                _ = p2_wf.add("fusion_kernels.zig",
+                    \\pub const Plant = struct {
+                    \\    pub fn leak() *const fn (?*anyopaque, usize, u32) callconv(.c) void {
+                    \\        unreachable;
+                    \\    }
+                    \\};
+                    \\
+                );
+                const p2_root = p2_wf.add("root.zig",
+                    \\const audit = @import("public_api_enc_audit");
+                    \\const owned = @import("audit_owned_prefixes");
+                    \\const fk = @import("fusion_kernels.zig");
+                    \\const Root = struct {
+                    \\    pub fn get() fk.Plant {
+                    \\        return .{};
+                    \\    }
+                    \\};
+                    \\comptime { audit.assertModuleCleanWithOwned(Root, "plant_generated", owned.OWNED_PREFIXES); }
+                    \\
+                );
+                const p2_obj = b.addObject(.{
+                    .name = "op-contract-neg-real-mode-generated-fusion-kernels",
+                    .root_module = b.createModule(.{
+                        .root_source_file = p2_root,
+                        .target = b.graph.host,
+                        .optimize = optimize,
+                        .imports = &.{
+                            .{ .name = "public_api_enc_audit", .module = audit_helper_host_mod },
+                            .{ .name = "audit_owned_prefixes", .module = audit_owned_prefixes_host_mod },
+                        },
+                    }),
+                });
+                p2_obj.expect_errors = .{ .contains = "public API exposes raw compute-encoder hook function pointer at plant_generated.get() -> return.leak() -> return" };
+                op_contract_neg_step.dependOn(&p2_obj.step);
+
+                const p3_wf = b.addWriteFiles();
+                const p3_root = p3_wf.add("root.zig",
+                    \\const std = @import("std");
+                    \\const builtin = @import("builtin");
+                    \\const audit = @import("public_api_enc_audit");
+                    \\const owned = @import("audit_owned_prefixes");
+                    \\const StdAliasMod = struct {
+                    \\    pub const std_alias = std;
+                    \\    pub const uri_alias = std.Uri;
+                    \\    pub const builtin_alias = builtin;
+                    \\    pub fn getUri() std.Uri {
+                    \\        unreachable;
+                    \\    }
+                    \\    pub fn getAtom() std.atomic.Value(?*anyopaque) {
+                    \\        return .init(null);
+                    \\    }
+                    \\};
+                    \\comptime {
+                    \\    var saw_root = false;
+                    \\    for (owned.OWNED_PREFIXES) |p| {
+                    \\        if (std.mem.eql(u8, p, "root")) saw_root = true;
+                    \\    }
+                    \\    if (!saw_root) @compileError("expected 'root' in OWNED_PREFIXES (green control)");
+                    \\    audit.assertModuleCleanWithOwned(StdAliasMod, "plant_std_alias", owned.OWNED_PREFIXES);
+                    \\}
+                    \\
+                );
+                const p3_obj = b.addObject(.{
+                    .name = "op-contract-neg-real-mode-std-alias-and-root-green",
+                    .root_module = b.createModule(.{
+                        .root_source_file = p3_root,
+                        .target = b.graph.host,
+                        .optimize = optimize,
+                        .imports = &.{
+                            .{ .name = "public_api_enc_audit", .module = audit_helper_host_mod },
+                            .{ .name = "audit_owned_prefixes", .module = audit_owned_prefixes_host_mod },
+                        },
+                    }),
+                });
+                op_contract_neg_step.dependOn(&p3_obj.step);
+            }
+        }
+
+        // Compile-fail check: `quickmlx.api.markFastMetalKernelAppliedForTest` refused outside `builtin.is_test`.
+        const qmlx_neg_src = audit_wf.add("mark_fast_metal_kernel_applied_test_only.zig",
+            \\const quickmlx = @import("quickmlx");
+            \\pub fn call() anyerror!void {
+            \\    return quickmlx.mlx.markFastMetalKernelAppliedForTest(null);
+            \\}
+            \\comptime { _ = &call; }
+            \\
+        );
+        const qmlx_neg_mod = b.createModule(.{
+            .root_source_file = qmlx_neg_src,
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "quickmlx", .module = qmlx_mod },
+            },
+        });
+        const qmlx_neg_obj = b.addObject(.{
+            .name = "op-contract-neg-mark-fast-metal-kernel-applied-test-only",
+            .root_module = qmlx_neg_mod,
+        });
+        qmlx_neg_obj.expect_errors = .{ .contains = "markFastMetalKernelAppliedForTest is only available in test builds (`builtin.is_test`)" };
+        op_contract_neg_step.dependOn(&qmlx_neg_obj.step);
+    }
 
     var qs_step_memo: std.AutoHashMapUnmanaged(*std.Build.Step, bool) = .empty;
     var qs_step_stack: std.AutoHashMapUnmanaged(*std.Build.Step, void) = .empty;

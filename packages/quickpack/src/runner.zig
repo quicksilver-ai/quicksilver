@@ -15,6 +15,7 @@ const lock_reader = @import("lock_reader.zig");
 const manifest = @import("manifest.zig");
 const fetcher = @import("fetcher.zig");
 const home_env_mod = @import("home_env.zig");
+const receipt_mod = @import("receipt.zig");
 const store = @import("store.zig");
 const dep_manifest = @import("dep_manifest.zig");
 const resolution = @import("resolution.zig");
@@ -22,14 +23,6 @@ const target_context = @import("target_context.zig");
 const tools = @import("tools.zig");
 
 const Allocator = std.mem.Allocator;
-
-fn toEnvIdent(allocator: Allocator, name: []const u8) ![]u8 {
-    const out = try allocator.alloc(u8, name.len);
-    for (name, 0..) |c, i| {
-        out[i] = if (std.ascii.isAlphanumeric(c)) std.ascii.toUpper(c) else '_';
-    }
-    return out;
-}
 
 fn runShellCommand(
     allocator: Allocator,
@@ -301,7 +294,7 @@ fn runScriptImpl(
         // Dependencies excluded by `endpoints:` are not installed for this backend,
         // so their env vars and entrypoints must not be exported either.
         if (!d.matchesEndpoint(active_endpoint)) continue;
-        const up = try toEnvIdent(allocator, d.name);
+        const up = try manifest.envIdent(allocator, d.name);
         defer allocator.free(up);
         const key = try std.fmt.allocPrint(allocator, "{s}{s}", .{ d.kind.envPrefix(), up });
         defer allocator.free(key);
@@ -407,6 +400,12 @@ fn runScriptImpl(
                         return error.IoFailed;
                     },
                 }
+            }
+            // This looks only for the receipts. `qpk verify` checks the files.
+            if (dep_store_opt) |s| {
+                var rec = try receipt_mod.Receipt.readOptionalFromStoreFd(allocator, s.fd);
+                defer rec.deinit();
+                if (fetcher.printNotBuilt("qpk run", fm.section.entries.items, &rec) > 0) return error.NotBuilt;
             }
         }
     }

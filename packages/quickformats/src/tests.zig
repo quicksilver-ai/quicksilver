@@ -4281,6 +4281,71 @@ test "quickformats.gguf_iq4_xs: exact llama.cpp/plasm block_iq4_xs decode, GGUF 
     try std.testing.expectEqual(@as(usize, 256), plan.width);
 }
 
+test "quickformats (#1879): a manifest override that names a companion tensor is refused" {
+    const a = std.testing.allocator;
+    const weight = "\"w.weight\": {\"format\": \"mxfp4\", \"storage\": \"split_tensors\", \"group_size\": 32, \"scale_dtype\": \"e8m0\", \"zero_point\": \"none\", \"transform\": \"none\", \"pack_order\": \"default\"";
+    const dense = "{\"format\": \"bf16\", \"storage\": \"raw_dense\"}";
+    for ([_]struct { scales: []const u8, manifest: []const u8, bad: ?[]const u8 }{
+        .{ .scales = "w.scales", .manifest = "{" ++ weight ++ "}}", .bad = null },
+        // A companion by its suffix, and one that the manifest itself names.
+        .{ .scales = "w.scales", .manifest = "{" ++ weight ++ "}, \"w.scales\": " ++ dense ++ "}", .bad = "w.scales" },
+        .{ .scales = "w.extra", .manifest = "{" ++ weight ++ ", \"scales\": \"w.extra\"}}", .bad = null },
+        .{ .scales = "w.extra", .manifest = "{" ++ weight ++ ", \"scales\": \"w.extra\"}, \"w.extra\": " ++ dense ++ "}", .bad = "w.extra" },
+        .{ .scales = "w.extra", .manifest = "{\"w.extra\": " ++ dense ++ ", " ++ weight ++ ", \"scales\": \"w.extra\"}}", .bad = "w.extra" },
+    }) |c| {
+        errdefer std.debug.print("{s}\n", .{c.manifest});
+        const header = try std.fmt.allocPrint(a, "{{\"w.weight\": {{\"dtype\": \"U8\", \"shape\": [4, 32], \"data_offsets\": [0, 128]}}, \"{s}\": {{\"dtype\": \"U8\", \"shape\": [4, 2], \"data_offsets\": [128, 136]}}}}", .{c.scales});
+        defer a.free(header);
+        var hdr = try qf.parseHeaderJson(a, header, 136);
+        defer hdr.deinit();
+        var ov = try qf.manifest.parseOverrides(a, c.manifest);
+        defer ov.deinit();
+        var res = try qf.detectSafetensorsSingle(a, &hdr, null, &ov);
+        defer res.deinit();
+        try std.testing.expectEqual(c.bad == null, res.isOk());
+        if (c.bad) |name| try std.testing.expect(hasDiag(res.diagnostics, name, "manifest"));
+    }
+}
+
+test "quickformats (#1879): F8_E8M0 scales are read like the same bytes as U8" {
+    const a = std.testing.allocator;
+    for ([_]struct { format: []const u8, dtype: []const u8, scale: []const u8, ok: bool }{
+        .{ .format = "mxfp4", .dtype = "U8", .scale = "U8", .ok = true },
+        .{ .format = "mxfp4", .dtype = "U8", .scale = "F8_E8M0", .ok = true },
+        .{ .format = "mxfp4", .dtype = "U8", .scale = "F8_E4M3", .ok = false },
+        // This format has no e8m0 scales.
+        .{ .format = "int8_sym", .dtype = "I8", .scale = "F8_E8M0", .ok = false },
+    }) |c| {
+        errdefer std.debug.print("{s} {s}\n", .{ c.format, c.scale });
+        const header = try std.fmt.allocPrint(a, "{{\"w.weight\": {{\"dtype\": \"{s}\", \"shape\": [4, 32], \"data_offsets\": [0, 128]}}, \"w.scales\": {{\"dtype\": \"{s}\", \"shape\": [4, 2], \"data_offsets\": [128, 136]}}}}", .{ c.dtype, c.scale });
+        defer a.free(header);
+        var hdr = try qf.parseHeaderJson(a, header, 136);
+        defer hdr.deinit();
+        const manifest = try std.fmt.allocPrint(a, "{{\"w.weight\": {{\"format\": \"{s}\", \"storage\": \"split_tensors\", \"group_size\": {d}, \"scale_dtype\": \"e8m0\", \"zero_point\": \"{s}\", \"transform\": \"none\", \"pack_order\": \"default\"}}}}", .{
+            c.format,
+            @as(u32, if (c.ok or c.dtype[0] == 'U') 32 else 16),
+            if (c.dtype[0] == 'U') "none" else "symmetric",
+        });
+        defer a.free(manifest);
+        var ov = try qf.manifest.parseOverrides(a, manifest);
+        defer ov.deinit();
+        var res = try qf.detectSafetensorsSingle(a, &hdr, null, &ov);
+        defer res.deinit();
+        try std.testing.expectEqual(c.ok, res.isOk());
+        if (!c.ok) try std.testing.expect(hasDiag(res.diagnostics, "w.weight", "scale_dtype"));
+        if (c.ok) try std.testing.expectEqual(qf.manifest.ScaleDType.e8m0, res.findWeight("w.weight").?.encoding.scale_dtype);
+    }
+
+    // The config of an FP8 checkpoint reaches the same scales through `observeScaleDTypeTag`.
+    var hdr = try qf.parseHeaderJson(a, "{\"w.weight\": {\"dtype\": \"F8_E4M3\", \"shape\": [32, 32], \"data_offsets\": [0, 1024]}, \"w.weight_scale_inv\": {\"dtype\": \"F8_E8M0\", \"shape\": [1, 1], \"data_offsets\": [1024, 1025]}}", 1025);
+    defer hdr.deinit();
+    var cfg = try qf.config_json.Config.parse(a, "{\"quantization_config\": {\"quant_method\": \"fp8\", \"weight_block_size\": [32, 32], \"scale_fmt\": \"ue8m0\"}}");
+    defer cfg.deinit();
+    var res = try qf.detectSafetensorsSingle(a, &hdr, &cfg, null);
+    defer res.deinit();
+    try std.testing.expect(res.isOk());
+}
+
 test "quickformats (#1816): GgufFile.openMetadata reports headerTensorCount for unknown tensor types" {
     const a = std.testing.allocator;
     const io = std.testing.io;

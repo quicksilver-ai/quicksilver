@@ -14,13 +14,16 @@ A process runs one model at a time. While one is open, the next open is refused.
 
 ## Install with qpk
 
-This package needs [fsopen](../fsopen/README.md), [qslifecycle](../qslifecycle/README.md), [qsgate](../qsgate/README.md) and [qsyaml](../qsyaml/README.md). Add them first. Run this in a [`qpk` project](../quickpack/README.md#example):
+First [install `qpk`](../quickpack/README.md#install).
+
+This package needs [fsopen](../fsopen/README.md), [qslifecycle](../qslifecycle/README.md), [qsgate](../qsgate/README.md), [qsyaml](../qsyaml/README.md) and [quickplan](../quickplan/README.md). Add them first. Run this in a [`qpk` project](../quickpack/README.md#example):
 
 ```sh
 qpk add --kind lib github:quicksilver-ai/quicksilver//packages/fsopen
 qpk add --kind lib github:quicksilver-ai/quicksilver//packages/qslifecycle
 qpk add --kind lib github:quicksilver-ai/quicksilver//packages/qsgate
 qpk add --kind lib github:quicksilver-ai/quicksilver//packages/qsyaml
+qpk add --kind lib github:quicksilver-ai/quicksilver//packages/quickplan
 qpk add --kind lib github:quicksilver-ai/quicksilver//packages/quickengine
 ```
 
@@ -229,7 +232,7 @@ export const echo_init: *const fn () callconv(.c) void linksection(init_section)
 {% for message in messages %}{{ message.content }}{% endfor %}
 ```
 
-First [build `qsrv`](../quickserve/README.md#build-it). Then run these commands in the folder that contains `build.zig`:
+First [build `qsrv`](../quickserve/README.md#build-from-source). Then run these commands in the folder that contains `build.zig`:
 
 ```sh
 zig build
@@ -313,6 +316,7 @@ If your engine uses a kind that an older `qsrv` does not know, that `qsrv` print
 | `no registered model backend claimed this model` | Every `probe` returned false without a reason. | Check the model folder, or correct `probe`. |
 | `model reported vocab_size == 0` | `open` did not fill `QsModelInfo.vocab_size`. | Set it in `open`. |
 | `model load_bytes (…) exceeds memory_budget (…)` | The model needs more memory than the server allows. | Raise `--memory-budget-mb`, or use a smaller model. |
+| `model memory after open (…) exceeds memory_budget (…)` | `memory_stats` reports more memory than the budget (`active` and `cache` together), although `load_bytes` was below it. | Correct `load_bytes`. [quickplan](../quickplan/README.md) gives both numbers from one plan. |
 | `the engine's queue is full` | Too many requests wait: four per slot, but at least 16. | Send the request again later. |
 | `invalid prefill logits`, `invalid decode logits` | The function returned `ok` but did not report the expected number of scores. | Write one score per token for each request, and store the count. |
 | `legacy qs_engine_v1 ABI is removed; …` | The library was built with an older version of quickengine. | Change your functions to the present `QsModelVtable`, and build again. |
@@ -322,10 +326,12 @@ If your engine uses a kind that an older `qsrv` does not know, that `qsrv` print
 - A process can register 64 models, and cannot remove one. Do not unload a library that registered a model.
 - `encodeName` keeps a name of up to 63 bytes. It cuts a longer name to its first 62 bytes and adds `~`. So two long names with the same first 62 bytes become equal, and the second model fails with `QS_ENGINE_ERR_ALREADY_REGISTERED`.
 - `encodeVersion` keeps a version of up to 31 bytes, and cuts a longer one to 30 bytes and `~`. `setEos` keeps the first 32 end tokens.
+- If `open` leaves `QsModelInfo.context_window` at 0, the context length is the one that the server asked for, or 32768 if it asked for none.
+- The buffers of the worker thread, a few rows of scores, are not part of `load_bytes` or `memory_stats`.
 - An engine built from a `QsModelVtable` has no options. It refuses `--engine-options`.
 
 ## Test and dependents
 
 Run `zig build quickengine-test -Dprecompile-metal=false` in the repository root.
 
-quickengine needs [qslifecycle](../qslifecycle/README.md) and [fsopen](../fsopen/README.md). [quickserve](../quickserve/README.md) uses it.
+quickengine needs [qslifecycle](../qslifecycle/README.md), [fsopen](../fsopen/README.md), [qsyaml](../qsyaml/README.md) and [quickplan](../quickplan/README.md). [quickserve](../quickserve/README.md) uses it.

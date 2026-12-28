@@ -24,6 +24,7 @@ const fsopen = @import("fsopen");
 const ext = @import("quicksilver").ext;
 const root = @import("quicksilver");
 const catalog = @import("quickgroup_catalog");
+const op_contract_internal = @import("op_contract_internal");
 const ops_host = @import("quickgroup_ops_host");
 const custom_kernel = @import("custom_kernel.zig");
 const mlx_mxfp = @import("mlx_mxfp.zig");
@@ -7102,11 +7103,7 @@ pub const NativeGraph = struct {
         defer sched.deinit(self.allocator);
         self.n_waves = sched.n_waves;
 
-        var int_barriers: u32 = 0;
-        for (self.graph.cmds.items) |cmd| {
-            if (cmd.barrier_before) int_barriers += 1;
-        }
-        self.internal_barriers = int_barriers;
+        self.internal_barriers = self.graph.barrierCount();
 
         // Direct output binding: convert eligible contiguous non-aliased `cap_raw` output
         // allocations into replay-time `.patch_tensor` slots (`in_count + k`) so the producing
@@ -7139,16 +7136,7 @@ pub const NativeGraph = struct {
             }
             if (shared_out) continue;
 
-            var has_write_binding = false;
-            for (self.graph.bindings.items) |b| {
-                if (b.kind == .buffer and b.bind_buf == cap_raw and b.is_write) {
-                    if (ext.replay.findArenaAlloc(cs.allocs.items, b.offset_or_len) == ai) {
-                        has_write_binding = true;
-                        break;
-                    }
-                }
-            }
-            if (!has_write_binding) continue;
+            if (!self.graph.hasWriteBindingInAlloc(cap_raw, cs.allocs.items, ai)) continue;
 
             const next_pid = std.math.cast(u16, self.in_count + self.direct_out_count) orelse continue;
             self.out_direct_patch_ids.items[oi] = next_pid;
@@ -7159,13 +7147,7 @@ pub const NativeGraph = struct {
                 .host_ptr = if (cs.cap_arena.buf.ptr) |p| p + al.old_off else null,
                 .off = al.old_off,
             };
-            for (self.graph.bindings.items) |*b| {
-                if (b.kind == .buffer and b.bind_buf == cap_raw) {
-                    if (ext.replay.findArenaAlloc(cs.allocs.items, b.offset_or_len) == ai) {
-                        b.toPatch(next_pid, cap_base);
-                    }
-                }
-            }
+            self.graph.convertAllocBindingsToPatch(cap_raw, cs.allocs.items, ai, next_pid, cap_base);
             os.* = os.clearBacking();
         }
 
@@ -7191,11 +7173,7 @@ pub const NativeGraph = struct {
 
         self.input_is_write.ensureTotalCapacity(self.allocator, self.in_count) catch return ext.Error.OutOfMemory;
         for (0..self.in_count) |_| self.input_is_write.appendAssumeCapacity(false);
-        for (self.graph.bindings.items) |b| {
-            if (b.kind == .patch_tensor and b.is_write and b.patch_id < self.in_count) {
-                self.input_is_write.items[b.patch_id] = true;
-            }
-        }
+        self.graph.markWrittenInputPatches(self.input_is_write.items);
 
         const gr = std.heap.c_allocator.create(GraphResources) catch return ext.Error.OutOfMemory;
         gr.* = .{
@@ -7214,11 +7192,7 @@ pub const NativeGraph = struct {
             const real_ptr = exec_ar.buf.ptr;
             const dummy_base: ext.replay.SlotBinding.Base = .{ .raw = dummy_raw, .host_ptr = null, .off = 0 };
             const real_base: ext.replay.SlotBinding.Base = .{ .raw = real_raw, .host_ptr = real_ptr, .off = 0 };
-            for (self.graph.bindings.items) |*b| {
-                if (b.kind == .buffer and b.bind_buf == dummy_raw) {
-                    b.relocate(dummy_base, real_base);
-                }
-            }
+            self.graph.relocateBufferBindings(dummy_base, real_base);
             for (self.out_specs.items) |*os| {
                 if (os.mtlBuf() == dummy_raw) {
                     os.* = try os.rebindBuffer(real_raw, real_ptr, os.byteOffset(), os.owner);
@@ -7238,24 +7212,7 @@ pub const NativeGraph = struct {
         // Collect unique external (non-exec_arena) buffers written by `.buffer` bindings so
         // `replayIntoOpenStream` enforces exact RAW/WAW/WAR barriers with surrounding stream ops.
         const exec_raw_opt: ?*anyopaque = if (gr.exec_arena) |ea| ea.buf.raw else null;
-        for (self.graph.bindings.items) |b| {
-            if (b.kind == .buffer and b.is_write) {
-                if (b.bind_buf) |mb| {
-                    if (exec_raw_opt == null or mb != exec_raw_opt.?) {
-                        var seen = false;
-                        for (self.ext_write_bufs.items) |ex| {
-                            if (ex == mb) {
-                                seen = true;
-                                break;
-                            }
-                        }
-                        if (!seen) {
-                            self.ext_write_bufs.append(self.allocator, mb) catch return ext.Error.OutOfMemory;
-                        }
-                    }
-                }
-            }
-        }
+        try self.graph.collectExternalWriteBuffers(self.allocator, exec_raw_opt, &self.ext_write_bufs);
 
         // Precompute `retained_is_write` aligned with `cs.retained` and deduplicated
         // `mutable_retained_bufs` (excluding strictly immutable `.managed_payload` weights)
@@ -7545,7 +7502,7 @@ pub const NativeGraph = struct {
             const graph_barriers: u32 = switch (barrier_mode) {
                 .none => 0,
                 .scheduled => self.internal_barriers,
-                .every_cmd => @intCast(self.graph.cmds.items.len -| 1),
+                .every_cmd => @intCast(self.graph.cmdCount() -| 1),
             };
             const copy_barriers: u32 = if (any_copy_out and bt_enabled) 1 else 0;
             waveFinishGraphReplay(
@@ -10190,7 +10147,7 @@ pub const compile_host = struct {
 
     fn encodeGenerated(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, k: *const compile_kernel.Kernel, in: []const *ArrayBox, d: *const compile_kernel.Kernel.Dispatch) ext.Error!void {
         _ = ctx;
-        const ticket = root.op_contract.mintMlxCompatTicket();
+        const ticket = op_contract_internal.mintMlxCompatTicket();
         try enc.bindPipeline(ticket, d.pipe);
         var slot: u32 = 0;
         for (in, k.inputs) |x, spec| if (spec.constant == null) {
@@ -14429,7 +14386,7 @@ fn runSliceUpdateOp(
     }
     const Runner = struct {
         fn run(ctx: *root.Context, enc: *ext.Encoder, ut: ext.Tensor, ot: ext.Tensor, off: i64, pl: stock_indexing.SliceUpdateOpPlan) ext.Error!void {
-            return stock_indexing.encodeSliceUpdateOp(ctx, enc, root.op_contract.mintMlxCompatTicket(), ut, ot, off, &pl);
+            return stock_indexing.encodeSliceUpdateOp(ctx, enc, op_contract_internal.mintMlxCompatTicket(), ut, ot, off, &pl);
         }
     };
     encodeOp(&.{upd}, &.{out}, Runner.run, .{ (upd.gpuTensor() catch |err_val| return failOpErr(op_name, err_val, &.{ src_arr, update_arr })), out.outputTensor(), out_offset, plan }) catch |e| {
@@ -14867,7 +14824,7 @@ fn runSliceUpdateOpComplex64(
         const ob = out.asGpuComplexOrDevice() catch |e| return failOpErr(op_name, e, &.{ src_arr, update_arr });
         const Runner = struct {
             fn run(ctx: *root.Context, enc: *ext.Encoder, ut: ext.Tensor, ot: ext.Tensor, off: i64, pl: stock_indexing.SliceUpdateOpPlan) ext.Error!void {
-                return stock_indexing.encodeSliceUpdateOp(ctx, enc, root.op_contract.mintMlxCompatTicket(), ut, ot, off, &pl);
+                return stock_indexing.encodeSliceUpdateOp(ctx, enc, op_contract_internal.mintMlxCompatTicket(), ut, ot, off, &pl);
             }
         };
         encodeComplexOp(&.{ub}, &.{ob}, Runner.run, .{
@@ -22748,7 +22705,7 @@ fn runGatherComplex64(
             return stock_indexing.encodeGather(
                 ctx,
                 enc,
-                root.op_contract.mintMlxCompatTicket(),
+                op_contract_internal.mintMlxCompatTicket(),
                 tensors[0],
                 tensors[1..],
                 ot,
@@ -23077,7 +23034,7 @@ pub fn mlx_gather(res: *mlx_array, a: mlx_array, indices: mlx_vector_array, axes
             return stock_indexing.encodeGather(
                 ctx,
                 enc,
-                root.op_contract.mintMlxCompatTicket(),
+                op_contract_internal.mintMlxCompatTicket(),
                 tensors[0],
                 tensors[1..],
                 outs[0].outputTensor(),
@@ -23255,7 +23212,7 @@ fn runTakeAlongAxisComplex64(res: *mlx_array, a: mlx_array, indices: mlx_array, 
             im: stock_indexing.ArrayMeta,
             pl: stock_indexing.GatherAxisPlan,
         ) ext.Error!void {
-            return stock_indexing.encodeGatherAxis(ctx, enc, root.op_contract.mintMlxCompatTicket(), st, it, ot, sm, im, &pl);
+            return stock_indexing.encodeGatherAxis(ctx, enc, op_contract_internal.mintMlxCompatTicket(), st, it, ot, sm, im, &pl);
         }
     };
     const src_gpu_b = src_gpu.asGpuComplexOrDevice() catch |err_val| return failOpErr("mlx_take_along_axis", err_val, &.{ a, indices });
@@ -23340,7 +23297,7 @@ pub fn mlx_take_along_axis(res: *mlx_array, a: mlx_array, indices: mlx_array, ax
             return stock_indexing.encodeGatherAxis(
                 ctx,
                 enc,
-                root.op_contract.mintMlxCompatTicket(),
+                op_contract_internal.mintMlxCompatTicket(),
                 st,
                 it,
                 outs[0].outputTensor(),
@@ -23493,7 +23450,7 @@ fn runScatterAxisComplex64(res: *mlx_array, a: mlx_array, indices: mlx_array, va
             out_ax_sz: i32,
             pl: stock_indexing.ScatterAxisPlan,
         ) ext.Error!void {
-            return stock_indexing.encodeScatterAxis(ctx, enc, root.op_contract.mintMlxCompatTicket(), ut, it, ot, um, im, out_ax_sz, &pl);
+            return stock_indexing.encodeScatterAxis(ctx, enc, op_contract_internal.mintMlxCompatTicket(), ut, it, ot, um, im, out_ax_sz, &pl);
         }
     };
     const upd_gpu_b = upd_gpu.asGpuComplexOrDevice() catch |err_val| return failOpErr("runStockScatterAxis", err_val, &.{ a, indices, values });
@@ -23852,7 +23809,7 @@ fn runStockScatterAxis(comptime op_name: []const u8, res: *mlx_array, a: mlx_arr
             return stock_indexing.encodeScatterAxis(
                 ctx,
                 enc,
-                root.op_contract.mintMlxCompatTicket(),
+                op_contract_internal.mintMlxCompatTicket(),
                 ut,
                 it,
                 ot,
@@ -24053,7 +24010,7 @@ fn runScatterComplex64(
             axs: []const i32,
             pl: stock_indexing.ScatterPlan,
         ) ext.Error!void {
-            return stock_indexing.encodeScatter(ctx, enc, root.op_contract.mintMlxCompatTicket(), tensors[0], tensors[1..], ot, um, om, ims, axs, &pl);
+            return stock_indexing.encodeScatter(ctx, enc, op_contract_internal.mintMlxCompatTicket(), tensors[0], tensors[1..], ot, um, om, ims, axs, &pl);
         }
     };
     encodeComplexOp(
@@ -24376,7 +24333,7 @@ fn runStockScatter(
             return stock_indexing.encodeScatter(
                 ctx,
                 enc,
-                root.op_contract.mintMlxCompatTicket(),
+                op_contract_internal.mintMlxCompatTicket(),
                 tensors[0],
                 tensors[1..],
                 ot,
@@ -25568,7 +25525,7 @@ const QuantKernel = struct {
                     .msl_source = catalog.metal_units.get(uid).source,
                     .math_mode = .mlx_stock,
                 });
-                const ticket = root.op_contract.mintMlxCompatTicket();
+                const ticket = op_contract_internal.mintMlxCompatTicket();
                 try enc.bindPipeline(ticket, pso);
                 try enc.setTensorReadOnly(wt, 0);
                 try enc.setTensor(os[0].outputTensor(), 1);
@@ -25612,7 +25569,7 @@ const QuantKernel = struct {
                     .msl_source = catalog.metal_units.get(uid).source,
                     .math_mode = .mlx_stock,
                 });
-                const ticket = root.op_contract.mintMlxCompatTicket();
+                const ticket = op_contract_internal.mintMlxCompatTicket();
                 try enc.bindPipeline(ticket, pso);
                 try enc.setTensorReadOnly(qt, 0);
                 try enc.setTensorReadOnly(st, 1);
@@ -30045,7 +30002,7 @@ pub fn mlx_fast_rms_norm(res: *mlx_array, x: mlx_array, weight: mlx_array, eps: 
                 &.none,
             );
             const plan = try chooseStockRmsNorm(out_dt, ax, pso.max_tg_threads);
-            const ticket = root.op_contract.mintMlxCompatTicket();
+            const ticket = op_contract_internal.mintMlxCompatTicket();
             try enc.bindPipeline(ticket, pso);
             const yt = outs[0].outputTensor();
             const row_bytes = std.math.mul(usize, @as(usize, ax), out_dt.byteSize()) catch return ext.Error.InvalidShape;
@@ -30486,7 +30443,7 @@ fn runRopeImpl(
                 .mlx_stock,
                 &d.fc,
             );
-            const ticket = root.op_contract.mintMlxCompatTicket();
+            const ticket = op_contract_internal.mintMlxCompatTicket();
             try enc.bindSpecializedPipeline(ticket, pso, &d.fc);
             try enc.setTensorReadOnly(d.xt, 0);
             try enc.setTensor(out_t, 1);
@@ -33731,8 +33688,13 @@ pub fn getFastMetalKernelDeclaredWriteInputs(kernel_ctx: ?*anyopaque) ext.Error!
 }
 
 /// Test-only helper: mark a `KernelBox` as applied to exercise post-apply declaration refusal
-/// without requiring a Metal GPU device.
+/// without requiring a Metal GPU device. Refused outside `builtin.is_test`.
 pub fn markFastMetalKernelAppliedForTest(kernel_ctx: ?*anyopaque) ext.Error!void {
+    comptime {
+        if (!builtin.is_test) {
+            @compileError("markFastMetalKernelAppliedForTest is only available in test builds (`builtin.is_test`)");
+        }
+    }
     const raw = kernel_ctx orelse return ext.Error.InvalidShape;
     const kb: *KernelBox = @ptrCast(@alignCast(raw));
     _ = std.c.pthread_mutex_lock(&kb.pso_mu);
@@ -34596,7 +34558,7 @@ pub fn mlx_fast_layer_norm(out: *mlx_array, a: mlx_array, weight: mlx_array, bia
                 &.none,
             );
             const plan = try chooseStockLayerNorm(out_dt, ax, pso.max_tg_threads);
-            const ticket = root.op_contract.mintMlxCompatTicket();
+            const ticket = op_contract_internal.mintMlxCompatTicket();
             try enc.bindPipeline(ticket, pso);
             const yt = outs[0].outputTensor();
             const row_bytes = std.math.mul(usize, @as(usize, ax), out_dt.byteSize()) catch return ext.Error.InvalidShape;

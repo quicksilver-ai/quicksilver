@@ -10,6 +10,8 @@ It is not a full terminal library. It has no colors, no cursor control and no pr
 
 ## Install with qpk
 
+First [install `qpk`](../quickpack/README.md#install).
+
 Run this in a [`qpk` project](../quickpack/README.md#example):
 
 ```sh
@@ -83,6 +85,7 @@ All of them are in [src/root.zig](src/root.zig).
 | --- | --- |
 | `readChoice` | Asks for one item. Enter picks the default. |
 | `readChoiceOptional` | The same, but the default may be absent. The user must then type a number. |
+| `readChoiceOrNone` | For a terminal only. The default may be absent. Enter then picks nothing, and the function returns null. |
 | `renderChoices`, `renderChoicesOptional` | Print the menu only. |
 | `stdinIsTty`, `isTty` | Tell whether a terminal is attached. |
 | `formatStatusLine` | Writes the startup line of `qpk` and `qsrv`: device, backend and recipes. |

@@ -12,7 +12,7 @@ If you build your own program with Quicksilver on a Mac, you do not need this pa
 
 ## Install with qpk
 
-You need a Mac with Apple silicon and Zig 0.17.1. The build also needs the exact Metal compiler that the repository names. Check it in the Quicksilver repository:
+You need a Mac with Apple silicon, macOS 27.2 or newer, and Zig 0.17.1. The pinned Metal compiler builds the kernels for macOS 27.2. The build also needs the exact Metal compiler that the repository names. Check it in the Quicksilver repository:
 
 ```sh
 scripts/ci/fetch-pinned.sh --verify metal-toolchain
@@ -20,7 +20,7 @@ scripts/ci/fetch-pinned.sh --verify metal-toolchain
 
 If the check fails, it prints what it expected. Install that version with Xcode. Or skip `qpk` and [build the plugin yourself](#build-it-yourself) with `-Dprecompile-metal=false`.
 
-Then build `qpk` as the [quickpack README](../../quickpack/README.md#build-it) shows. Leave the repository and make a project:
+Then [install `qpk`](../../quickpack/README.md#install), or build it as the [quickpack README](../../quickpack/README.md#build-from-source) shows. Leave the repository and make a project:
 
 ```sh
 mkdir my-app && cd my-app

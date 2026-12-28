@@ -5,6 +5,8 @@
 const std = @import("std");
 const qs = @import("quicksilver");
 const catalog = @import("quickgroup_catalog");
+const raw_enc = @import("raw_encoder_vtable");
+const RawEncVt = raw_enc.Table(qs.Error, qs.backend.ReplayCmd, qs.backend.ReplayBind, qs.backend.ReplayPatchTensor);
 
 test "metal_units: single-owner table invariants, compileOptions JIT macro parity (B-T8), and embedded metallibs" {
     const mu = catalog.metal_units;
@@ -431,16 +433,18 @@ test "precompiled_catalog (#1644): compileUnit routes through PipelineCache and 
             .cmdSignalEvent = cmdEv,
             .cmdBeginCompute = cmdEnc,
             .cmdBeginComputeConcurrent = null,
-            .encSetKernel = noop2,
-            .encSetBuffer = setBuf,
-            .encSetBuffers = null,
-            .encReplayBatch = null,
-            .encSetBytes = setBytes,
-            .encSetSharedMem = setShm,
-            .encBarrier = noop1,
-            .encLaunchBlocks = launch,
-            .encLaunchThreads = launch,
-            .encEnd = noop1,
+            ._raw_enc_vt = (&RawEncVt{
+                .encSetKernel = noop2,
+                .encSetBuffer = setBuf,
+                .encSetBuffers = null,
+                .encReplayBatch = null,
+                .encSetBytes = setBytes,
+                .encSetSharedMem = setShm,
+                .encBarrier = noop1,
+                .encLaunchBlocks = launch,
+                .encLaunchThreads = launch,
+                .encEnd = noop1,
+            }).erase(),
             .cmdAddCompletedHandler = addHandler,
             .cmdCommitAsync = commit,
             .cmdWait = wait,
@@ -561,4 +565,97 @@ test "metal_units declared subset: getDeclared/findDeclared enforce owner manife
     const summary = mu.declaredDispatchSummary();
     try std.testing.expectEqual(@as(usize, 79), summary.declared_core);
     try std.testing.expect(summary.dispatched_core >= 2);
+}
+
+test "precompiled_catalog (#1697): checkJitLogForTest counts ring-buffer overflow as miss without panicking" {
+    const MockLog = struct {
+        const CAP: usize = 4;
+        const State = struct {
+            total: u64 = 0,
+            names: [CAP][]const u8 = @splat(""),
+            fn record(self: *@This(), name: []const u8) void {
+                self.names[@intCast(self.total % CAP)] = name;
+                self.total += 1;
+            }
+        };
+
+        fn entry(dev_raw: *anyopaque, index: u64, out_total: *u64, out_name: []u8) []const u8 {
+            const st: *State = @ptrCast(@alignCast(dev_raw));
+            out_total.* = st.total;
+            if (out_name.len == 0) return "";
+            if (index < st.total and (st.total - index) <= CAP) {
+                const src = st.names[@intCast(index % CAP)];
+                const n = @min(src.len, out_name.len);
+                @memcpy(out_name[0..n], src[0..n]);
+                return out_name[0..n];
+            }
+            return "";
+        }
+
+        const vtable: qs.backend.VTable = .{
+            .kind = .metal,
+            .deviceInitDefault = undefined,
+            .deviceRelease = undefined,
+            .deviceArchName = null,
+            .captureStart = null,
+            .captureStop = null,
+            .streamCreate = undefined,
+            .streamRelease = undefined,
+            .residencyAdd = null,
+            .residencyRemove = null,
+            .residencyCommit = null,
+            .bufferAlloc = undefined,
+            .bufferWrapHostNoCopy = undefined,
+            .bufferRetain = undefined,
+            .bufferRelease = undefined,
+            .copyH2D = undefined,
+            .copyD2H = undefined,
+            .kernelCompile = undefined,
+            .kernelCompileFc = null,
+            .kernelRegisterPrecompiled = null,
+            .kernelRuntimeCompileEntry = entry,
+            .kernelRelease = undefined,
+            .eventCreate = undefined,
+            .eventRelease = undefined,
+            .eventValue = undefined,
+            .eventSignalCpu = undefined,
+            .cmdBegin = undefined,
+            .cmdWaitEvent = undefined,
+            .cmdSignalEvent = undefined,
+            .cmdBeginCompute = undefined,
+            .cmdBeginComputeConcurrent = null,
+            ._raw_enc_vt = qs.backend.stubVTable(.metal)._raw_enc_vt,
+            .cmdAddCompletedHandler = undefined,
+            .cmdCommitAsync = undefined,
+            .cmdWait = undefined,
+            .cmdCommitAndWait = undefined,
+            .cmdRelease = undefined,
+            .lastError = undefined,
+        };
+    };
+
+    var st: MockLog.State = .{};
+    const dev: qs.Device = .{
+        .vt = &MockLog.vtable,
+        .raw = @ptrCast(&st),
+        .info = std.mem.zeroes(qs.DeviceInfo),
+        .env = try qs.config.snapshot(),
+    };
+
+    st.record("earlier_kernel");
+    const mark = dev.markRuntimeCompiles();
+    st.record("bg_unrelated_1");
+    st.record("target_k");
+    st.record("bg_unrelated_2");
+    st.record("bg_overflow_3");
+    st.record("bg_overflow_4");
+
+    // The catalog counts a compile that it cannot check as a miss. It is not certain, so a debug build does not panic.
+    const cat = catalog.precompiled_catalog;
+    const source = catalog.metal_units.get(.kg_ops_copy).source;
+    const before = cat.missCount();
+    try std.testing.expect(cat.checkJitLogForTest(dev, mark, source, .precise, "target_k", true));
+    try std.testing.expectEqual(before + 1, cat.missCount());
+    try std.testing.expect(!cat.checkJitLogForTest(dev, dev.markRuntimeCompiles(), source, .precise, "target_k", true));
+    try std.testing.expectEqual(before + 1, cat.missCount());
 }

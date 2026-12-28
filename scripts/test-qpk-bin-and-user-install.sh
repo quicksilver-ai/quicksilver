@@ -231,6 +231,7 @@ rc=0
 if [ "$rc" -ne 0 ] \
     && assert_contains "unknown-short-name" "unknown package short name" \
     && assert_contains "unknown-short-name" "qsrv" \
+    && assert_contains "unknown-short-name" "qslv" \
     && assert_contains "unknown-short-name" "quickserve" \
     && assert_contains "unknown-short-name" "quickdevice"; then
     note_pass
@@ -589,6 +590,30 @@ if (cd "$empty_cwd" && env -u QPK_INSTALL_DIR -u QPK_NO_MODIFY_PATH -u XDG_CONFI
     fi
 else
     note_fail "zdot-missing" "zsh with missing ZDOTDIR failed to create $zdot_dir/.zshenv"
+fi
+
+# 19b. Nothing after the commit fails an install (#1809): with a command folder that cannot be
+#      written, qpk exits 0, records the package and names the repair command, which then works.
+pc_home="$work/post-commit-home"
+pc_bin="$work/post-commit-bin"
+pc_qh="$work/post-commit-qh"
+mkdir -p "$pc_home" "$pc_bin" "$pc_qh"
+chmod 555 "$pc_bin"
+pc_rc=0
+(cd "$empty_cwd" && env -u QPK_NO_MODIFY_PATH -u ZDOTDIR -u XDG_CONFIG_HOME \
+    HOME="$pc_home" QPK_INSTALL_DIR="$pc_bin" QUICKPACK_HOME="$pc_qh" SHELL="/bin/zsh" PATH="/usr/bin:/bin" \
+    "$qpk" add -g "path:$pkg_dir" >"$work/out.log" 2>&1) || pc_rc=$?
+chmod 755 "$pc_bin"
+if [ "$pc_rc" -eq 0 ] \
+    && grep -Fq "hello-pkg" "$pc_qh/global/quickpack.yaml" \
+    && grep -Fq "to repair, run: qpk recover -g" "$work/out.log" \
+    && [ ! -e "$pc_bin/hello-cmd" ] \
+    && (cd "$empty_cwd" && HOME="$pc_home" QPK_INSTALL_DIR="$pc_bin" QUICKPACK_HOME="$pc_qh" \
+        "$qpk" recover -g >"$work/post-commit-recover.log" 2>&1) \
+    && [ "$("$pc_bin/hello-cmd")" = "hello-from-qpk-bin" ]; then
+    note_pass
+else
+    note_fail "post-commit-links" "unwritable command folder failed a committed install or was not repaired (rc=$pc_rc)"
 fi
 
 # 20. Byte-identical parity between scripts/install-qpk.sh and qpk for qpk-env, qpk-env.fish,
@@ -1038,26 +1063,34 @@ PY
         fi
     fi
 
-    # Dangling symlink and directory at ~/.zshenv: both skip with note and never fail or create target.
-    for badrc in "dangling" "dir"; do
+    # Start files that cannot be updated: both programs skip them, exit 0 and print the same notes.
+    for badrc in "dangling" "dir" "ro-target" "env-symlink"; do
         [ "$parity_ok" -eq 1 ] || break
         b_inst="$parity_root/badrc-inst-$badrc"
         b_qpk="$parity_root/badrc-qpk-$badrc"
         b_qh="$parity_root/badrc-qh-$badrc"
-        rm -rf "$b_inst" "$b_qpk" "$b_qh"
-        mkdir -p "$b_inst/.local/bin" "$b_qpk" "$b_qh"
-        if [ "$badrc" = "dangling" ]; then
-            ln -s "$parity_root/missing-rc-inst" "$b_inst/.zshenv"
-            ln -s "$parity_root/missing-rc-qpk" "$b_qpk/.zshenv"
-        else
-            mkdir -p "$b_inst/.zshenv" "$b_qpk/.zshenv"
-        fi
-        if ! qs_run_python_block python3 - "$repo_root/scripts/install-qpk.sh" "$b_inst" <<'PY'
+        b_expect="skipped read-only shell profile $b_qpk/.zshenv"
+        mkdir -p "$b_inst" "$b_qpk" "$b_qh" "$b_inst-bin" "$b_qpk-bin"
+        for b_home in "$b_inst" "$b_qpk"; do
+            case "$badrc" in
+                dangling) ln -s "$parity_root/missing-rc" "$b_home/.zshenv" ;;
+                dir) mkdir "$b_home/.zshenv" ;;
+                ro-target)
+                    printf '# read-only dotfile\n' >"$b_home/dotfile"
+                    chmod 444 "$b_home/dotfile"
+                    ln -s "$b_home/dotfile" "$b_home/.zshenv"
+                    ;;
+                env-symlink)
+                    ln -s "$parity_root/missing-rc" "$b_home-bin/qpk-env"
+                    b_expect="refused to overwrite non-regular file $b_qpk-bin/qpk-env"
+                    ;;
+            esac
+        done
+        if ! qs_run_python_block python3 - "$repo_root/scripts/install-qpk.sh" "$b_inst" >"$work/inst-notes" <<'PY'
 import errno, os, re, secrets, stat, sys
 from pathlib import Path
 
 inst_src = Path(sys.argv[1]).read_text(encoding="utf-8")
-home_dir = Path(sys.argv[2]).resolve()
 m = re.search(r"exec python3 -I - \"\$@\" <<'PY'\n(.*)\nPY\n?$", inst_src, re.S)
 py_body = m.group(1)
 m_abs = re.search(r"(?m)^def parse_abs_env_dir\(.*?\n(?=\S)", py_body, re.S)
@@ -1065,7 +1098,7 @@ end_idx = py_body.index("\ndef check_homebrew_conflict")
 m_start = re.search(r"(?m)^def write_owned_env_file\(", py_body)
 helpers_src = m_abs.group(0) + "\n" + py_body[m_start.start():end_idx]
 
-d = (home_dir / ".local" / "bin").resolve()
+d = Path(sys.argv[2] + "-bin")
 ns = {
     "errno": errno,
     "os": os,
@@ -1077,29 +1110,48 @@ ns = {
     "sync_fd": lambda fd: None,
     "fsync_path": lambda p, is_dir=False: None,
 }
-os.environ["HOME"] = str(home_dir)
+os.environ["HOME"] = sys.argv[2]
 os.environ["SHELL"] = "/bin/zsh"
 os.environ["PATH"] = "/usr/bin:/bin"
 for k in ("QPK_INSTALL_DIR", "ZDOTDIR", "XDG_CONFIG_HOME", "QPK_NO_MODIFY_PATH"):
     os.environ.pop(k, None)
 exec(helpers_src, ns)
-posix_ok, fish_ok, _ = ns["write_env_files"]()
+posix_ok, fish_ok, env_notes = ns["write_env_files"]()
 _, _, updated, notes = ns["configure_shell_path"](posix_ok, fish_ok)
-assert updated == [] and any("read-only shell profile" in n for n in notes), f"expected skip note: {updated}, {notes}"
+assert updated == [], f"unexpected update: {updated}"
+print("\n".join(env_notes + notes))
 PY
         then
             parity_ok=0
             break
         fi
-        if ! (cd "$empty_cwd" && env -u QPK_INSTALL_DIR -u QPK_NO_MODIFY_PATH -u ZDOTDIR -u XDG_CONFIG_HOME \
-            HOME="$b_qpk" QUICKPACK_HOME="$b_qh" SHELL="/bin/zsh" PATH="/usr/bin:/bin" \
+        if ! (cd "$empty_cwd" && env -u QPK_NO_MODIFY_PATH -u ZDOTDIR -u XDG_CONFIG_HOME \
+            HOME="$b_qpk" QPK_INSTALL_DIR="$b_qpk-bin" QUICKPACK_HOME="$b_qh" SHELL="/bin/zsh" PATH="/usr/bin:/bin" \
             "$qpk" install "path:$pkg_dir" >"$work/out.log" 2>&1) \
-            || [ -e "$parity_root/missing-rc-inst" ] || [ -e "$parity_root/missing-rc-qpk" ] \
-            || ! grep -Fq "skipped read-only shell profile" "$work/out.log"; then
+            || [ -e "$parity_root/missing-rc" ] \
+            || ! grep -Fq "$b_expect" "$work/out.log" \
+            || ! diff <(sed "s|$b_inst|$b_qpk|g" "$work/inst-notes") <(grep "^qpk: note: " "$work/out.log") >&2; then
+            echo "start-file notes differ or are missing in case '$badrc'" >&2
             parity_ok=0
             break
         fi
     done
+fi
+
+# A home that can be entered but not listed: qpk names each bash start file it skips.
+if [ "$parity_ok" -eq 1 ]; then
+    nolist_home="$parity_root/nolist-home"
+    mkdir -p "$nolist_home" "$nolist_home-bin" "$nolist_home-qh"
+    printf '# bashrc\n' >"$nolist_home/.bashrc"
+    chmod 111 "$nolist_home"
+    if ! (cd "$empty_cwd" && env -u QPK_NO_MODIFY_PATH -u ZDOTDIR -u XDG_CONFIG_HOME \
+        HOME="$nolist_home" QPK_INSTALL_DIR="$nolist_home-bin" QUICKPACK_HOME="$nolist_home-qh" SHELL="/bin/bash" PATH="/usr/bin:/bin" \
+        "$qpk" install "path:$pkg_dir" >"$work/out.log" 2>&1) \
+        || ! grep -Fq "skipped read-only shell profile $nolist_home/.bashrc;" "$work/out.log" \
+        || grep -Fq "$nolist_home/.bash_" "$work/out.log"; then
+        echo "expected a note for the skipped .bashrc and none for files that do not exist" >&2
+        parity_ok=0
+    fi
 fi
 
 # 20f. Parity on relative ZDOTDIR / XDG_CONFIG_HOME: leave CWD empty on both.
@@ -1754,6 +1806,24 @@ if [ -x "$qpk_fault" ]; then
         note_fail "enospc-after-publish-1628" "full disk after publish aborted manifest write or left demo-cli unlinked (log: $(tr '\n' ' ' <"$work/enospc.log"))"
     fi
 
+    # 33a2: a failed history cleanup after an install and a failed report after a rollback are notes (#1809).
+    ac_dir="$work/after-commit"
+    mkdir -p "$ac_dir" "$work/ac-home" "$work/ac-qh"
+    printf 'package:\n  name: ac\n  version: 0.1.0\n' >"$ac_dir/quickpack.yaml"
+    ac_run() { (cd "$ac_dir" && HOME="$work/ac-home" QUICKPACK_HOME="$work/ac-qh" "$@"); }
+    if ac_run env QPK_TEST_FAILPOINT=enospc:history-cleanup "$qpk_fault" add "path:$pkg_dir" >"$work/ac1.log" 2>&1 \
+        && grep -Fq 'to repair, run: qpk gc' "$work/ac1.log" \
+        && grep -Fq 'hello-pkg' "$ac_dir/quickpack.yaml" \
+        && ac_run "$qpk" gc >"$work/out.log" 2>&1 \
+        && ac_run "$qpk" remove hello-pkg >"$work/out.log" 2>&1 \
+        && ac_run env QPK_TEST_FAILPOINT=enospc:rollback-report "$qpk_fault" rollback >"$work/ac2.log" 2>&1 \
+        && grep -Fq 'to repair, run: qpk verify' "$work/ac2.log" \
+        && [ -d "$ac_dir/.quickpack/libs/hello-pkg" ]; then
+        note_pass
+    else
+        note_fail "after-commit-notes" "a step after the commit failed the command (log: $(cat "$work"/ac[12].log | tr '\n' ' '))"
+    fi
+
     # 33b: crash between publish and reconcile leaves .qpk-bins-dirty; conflict repeats until cleared;
     #      `qpk recover` reconciles links and clears .qpk-bins-dirty.
     cr_pkg="$work/cr-bin-pkg"
@@ -1893,15 +1963,21 @@ if (cd "$bs_dir" && HOME="$bs_home" QUICKPACK_HOME="$bs_qh" "$qpk" approve proj-
             bs_ok=0; note_fail "build-state-update" "unfiltered update drifted lockfile or broke warm/cold --frozen"
         fi
     fi
-    # 34d. `rollback`: built -> `--no-build` -> `rollback` restores built slot; second `rollback` to unbuilt slot refuses.
+    # 34d. `rollback`: built -> `--no-build` -> `rollback` restores the built generation. A rollback to one that
+    #      is not built works too, says so, and the next `install` builds it (#1801).
     if [ "$bs_ok" -eq 1 ]; then
-        rb_unbuilt_rc=0
         if (cd "$bs_dir" && HOME="$bs_home" QUICKPACK_HOME="$bs_qh" "$qpk" install --no-build >"$work/out.log" 2>&1) \
             && (cd "$bs_dir" && HOME="$bs_home" QUICKPACK_HOME="$bs_qh" "$qpk" rollback >"$work/out.log" 2>&1) \
             && [ -f "$bs_dir/.quickpack/libs/proj-built-lib/built/artifact.txt" ]; then
-            (cd "$bs_dir" && HOME="$bs_home" QUICKPACK_HOME="$bs_qh" "$qpk" rollback >"$work/bs-rb2.log" 2>&1) || rb_unbuilt_rc=$?
-            if [ "$rb_unbuilt_rc" -eq 0 ]; then
-                bs_ok=0; note_fail "build-state-rollback-unbuilt" "rollback into unbuilt slot with built: true unexpectedly succeeded"
+            # shellcheck disable=SC2016  # the backticks are part of the message
+            if ! ( (cd "$bs_dir" && HOME="$bs_home" QUICKPACK_HOME="$bs_qh" "$qpk" install --no-build >"$work/out.log" 2>&1) \
+                && (cd "$bs_dir" && HOME="$bs_home" QUICKPACK_HOME="$bs_qh" "$qpk" install >"$work/out.log" 2>&1) \
+                && (cd "$bs_dir" && HOME="$bs_home" QUICKPACK_HOME="$bs_qh" "$qpk" rollback >"$work/bs-rb2.log" 2>&1) \
+                && grep -Fq 'proj-built-lib is not built; run `qpk install`' "$work/bs-rb2.log" \
+                && [ ! -e "$bs_dir/.quickpack/libs/proj-built-lib/built/artifact.txt" ] \
+                && (cd "$bs_dir" && HOME="$bs_home" QUICKPACK_HOME="$bs_qh" "$qpk" install >"$work/out.log" 2>&1) \
+                && [ -f "$bs_dir/.quickpack/libs/proj-built-lib/built/artifact.txt" ] ); then
+                bs_ok=0; note_fail "build-state-rollback-unbuilt" "rollback to a generation that is not built failed or did not say so"
             fi
         else
             bs_ok=0; note_fail "build-state-rollback" "rollback from --no-build to built generation failed"
@@ -2235,6 +2311,33 @@ EOF
     fi
 else
     note_fail "rollback-g-and-clean-g-setup" "rollback -g / clean -g test setup failed"
+fi
+
+# `qslv` is a second link to `qsrv` (#1996). The fixture takes the `bin:` map of the real
+# quickserve manifest. Both links come and go together, also by the short name `qslv`.
+qslv_home="$work/qslv-home"
+qslv_qh="$work/qslv-qh"
+qslv_bin="$work/qslv-bin"
+qslv_pkg="$work/qslv-src/quickserve" # qpk names a `path:` package after its folder.
+mkdir -p "$qslv_home" "$qslv_qh" "$qslv_bin" "$qslv_pkg/zig-out/bin"
+{
+    printf 'package:\n  name: quickserve\n  version: 0.1.0\n  kind: lib\n  license: Apache-2.0\n'
+    awk '/^bin:/ {p=1; print; next} p && /^[^ ]/ {exit} p && NF' "$repo_root/packages/quickserve/quickpack.yaml"
+} >"$qslv_pkg/quickpack.yaml"
+echo 'Apache License, Version 2.0' >"$qslv_pkg/LICENSE"
+printf '#!/bin/sh\necho "qsrv stub $*"\n' >"$qslv_pkg/zig-out/bin/qsrv"
+chmod 0755 "$qslv_pkg/zig-out/bin/qsrv"
+if (cd "$empty_cwd" && HOME="$qslv_home" QUICKPACK_HOME="$qslv_qh" QPK_INSTALL_DIR="$qslv_bin" \
+    "$qpk" install "path:$qslv_pkg" >"$work/out.log" 2>&1) \
+    && [ -L "$qslv_bin/qsrv" ] && [ -L "$qslv_bin/qslv" ] \
+    && [ "$(readlink "$qslv_bin/qsrv")" = "$(readlink "$qslv_bin/qslv")" ] \
+    && [ "$("$qslv_bin/qslv" --version)" = "qsrv stub --version" ] \
+    && (cd "$empty_cwd" && HOME="$qslv_home" QUICKPACK_HOME="$qslv_qh" QPK_INSTALL_DIR="$qslv_bin" \
+        "$qpk" uninstall qslv >"$work/out.log" 2>&1) \
+    && [ ! -L "$qslv_bin/qsrv" ] && [ ! -L "$qslv_bin/qslv" ]; then
+    note_pass
+else
+    note_fail "qslv-second-link" "qsrv and qslv were not linked to one file, or not both removed"
 fi
 
 echo "test-qpk-bin-and-user-install: $pass_count passed, $fail_count failed"

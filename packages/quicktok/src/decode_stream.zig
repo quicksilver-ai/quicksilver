@@ -27,6 +27,9 @@ pub fn DecodeStreamImpl(comptime TokenizerType: type, comptime DecodeError: type
         last_emitted_start: usize = 0,
         has_emitted: bool = false,
         last_delta: []u8 = &.{},
+        /// The last tokens have text that is not returned yet, because it ends in an incomplete character.
+        /// False for a skipped special token, which has no text.
+        holds_text: bool = false,
 
         pub fn init(allocator: Allocator, tok: *const TokenizerType, skip_special_tokens: bool) Self {
             return .{
@@ -50,6 +53,7 @@ pub fn DecodeStreamImpl(comptime TokenizerType: type, comptime DecodeError: type
             self.read_index = 0;
             self.last_emitted_start = 0;
             self.has_emitted = false;
+            self.holds_text = false;
             if (self.last_delta.len > 0) {
                 self.allocator.free(self.last_delta);
                 self.last_delta = &.{};
@@ -87,8 +91,9 @@ pub fn DecodeStreamImpl(comptime TokenizerType: type, comptime DecodeError: type
             // - If `new_text` is longer than `prefix_text` and does not end in U+FFFD, it MUST
             //   start with `prefix_text`; otherwise fail closed with `error.DecodeFailed`
             //   (`DecodeStreamError::InvalidPrefix`) instead of stalling on a stale prefix.
+            self.holds_text = new_text.len > prefix_text.len and std.mem.endsWith(u8, new_text, REPLACEMENT_CHAR);
             if (new_text.len > prefix_text.len) {
-                if (std.mem.endsWith(u8, new_text, REPLACEMENT_CHAR)) {
+                if (self.holds_text) {
                     return null;
                 }
                 if (!std.mem.startsWith(u8, new_text, prefix_text)) {
@@ -130,6 +135,7 @@ pub fn DecodeStreamImpl(comptime TokenizerType: type, comptime DecodeError: type
         /// at end-of-stream or before a channel reset (#1619). Idempotent once drained.
         /// Returned slice is owned by this stream until the next `step`/`flush`/`reset`/`deinit`.
         pub fn flush(self: *Self) (DecodeError || Allocator.Error)!?[]const u8 {
+            self.holds_text = false;
             if (self.last_delta.len > 0) {
                 self.allocator.free(self.last_delta);
                 self.last_delta = &.{};

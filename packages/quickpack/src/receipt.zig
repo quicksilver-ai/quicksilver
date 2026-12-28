@@ -49,6 +49,8 @@ pub const Entry = struct {
     build_key: [64]u8,
     prepared_sha256: [64]u8,
     built_tree_sha256: [64]u8,
+    /// `approval.inputsDigest` of the build, set by `resolution.recordBuildInputs`.
+    build_inputs_sha256: ?[64]u8 = null,
     build_mode: BuildMode = .built,
     prebuilt_asset: ?[]u8 = null,
     prebuilt_sha256: ?[64]u8 = null,
@@ -68,6 +70,7 @@ pub const Entry = struct {
             .build_key = self.build_key,
             .prepared_sha256 = self.prepared_sha256,
             .built_tree_sha256 = self.built_tree_sha256,
+            .build_inputs_sha256 = self.build_inputs_sha256,
             .build_mode = self.build_mode,
             .prebuilt_asset = pa_dup,
             .prebuilt_sha256 = self.prebuilt_sha256,
@@ -80,6 +83,7 @@ const ENTRY_KEYS = [_][]const u8{
     "build_key",
     "prepared_sha256",
     "built_tree_sha256",
+    "build_inputs_sha256",
     "build_mode",
     "prebuilt_asset",
     "prebuilt_sha256",
@@ -138,6 +142,7 @@ pub const Receipt = struct {
                 e.build_key = build_key;
                 e.prepared_sha256 = prepared_sha256;
                 e.built_tree_sha256 = built_tree_sha256;
+                e.build_inputs_sha256 = null;
                 e.build_mode = .built;
                 if (e.prebuilt_asset) |old_pa| {
                     self.allocator.free(old_pa);
@@ -175,6 +180,7 @@ pub const Receipt = struct {
                 e.build_key = build_key;
                 e.prepared_sha256 = prepared_sha256;
                 e.built_tree_sha256 = built_tree_sha256;
+                e.build_inputs_sha256 = null;
                 e.build_mode = .prebuilt;
                 if (e.prebuilt_asset) |old_pa| self.allocator.free(old_pa);
                 e.prebuilt_asset = asset_dup;
@@ -230,6 +236,8 @@ pub const Receipt = struct {
             if (!isLowerHex64(bk) or !isLowerHex64(prep) or !isLowerHex64(built)) {
                 return error.InvalidReceipt;
             }
+            const inputs = tbl.getOptionalString("build_inputs_sha256", null) catch return error.InvalidReceipt;
+            if (inputs) |s| if (!isLowerHex64(s)) return error.InvalidReceipt;
             const bm_raw = tbl.getOptionalString("build_mode", null) catch return error.InvalidReceipt;
             const build_mode: BuildMode = if (bm_raw) |s| (BuildMode.parse(s) orelse return error.InvalidReceipt) else .built;
             const pa_raw = tbl.getOptionalString("prebuilt_asset", null) catch return error.InvalidReceipt;
@@ -242,6 +250,7 @@ pub const Receipt = struct {
                     if (pa_raw != null or ps_raw != null) return error.InvalidReceipt;
                 },
                 .prebuilt => {
+                    if (inputs != null) return error.InvalidReceipt;
                     const pa = pa_raw orelse return error.InvalidReceipt;
                     const ps = ps_raw orelse return error.InvalidReceipt;
                     if (!manifest.isSafeName(pa) or !isLowerHex64(ps)) return error.InvalidReceipt;
@@ -258,6 +267,7 @@ pub const Receipt = struct {
                 .build_key = bk[0..64].*,
                 .prepared_sha256 = prep[0..64].*,
                 .built_tree_sha256 = built[0..64].*,
+                .build_inputs_sha256 = if (inputs) |s| s[0..64].* else null,
                 .build_mode = build_mode,
                 .prebuilt_asset = pa_dup,
                 .prebuilt_sha256 = ps_arr,
@@ -299,6 +309,7 @@ pub const Receipt = struct {
                 ":\n    build_key: \"{s}\"\n    prepared_sha256: \"{s}\"\n    built_tree_sha256: \"{s}\"\n",
                 .{ &e.build_key, &e.prepared_sha256, &e.built_tree_sha256 },
             );
+            if (e.build_inputs_sha256) |s| try w.print("    build_inputs_sha256: \"{s}\"\n", .{&s});
             if (e.build_mode == .prebuilt) {
                 try w.writeAll("    build_mode: prebuilt\n");
                 if (e.prebuilt_asset) |pa| {
@@ -341,6 +352,7 @@ test "receipt: round-trip serialize/parse and fail-closed validation" {
     const built: [64]u8 = "3333333333333333333333333333333333333333333333333333333333333333".*;
     try r.upsert(.kernel, "kdemo", bk, prep, built);
     try r.upsert(.backend, "quickmetal", bk, prep, built);
+    r.entries.items[0].build_inputs_sha256 = bk;
 
     const bytes = try r.serialize(a);
     defer a.free(bytes);
@@ -352,6 +364,8 @@ test "receipt: round-trip serialize/parse and fail-closed validation" {
     try std.testing.expectEqualStrings(&bk, &e.build_key);
     try std.testing.expectEqualStrings(&prep, &e.prepared_sha256);
     try std.testing.expectEqualStrings(&built, &e.built_tree_sha256);
+    try std.testing.expectEqualStrings(&bk, &e.build_inputs_sha256.?);
+    try std.testing.expect(parsed.find(.backend, "quickmetal").?.build_inputs_sha256 == null);
 
     // Malformed / unknown format / bad hex / traversal name refused.
     for ([_][]const u8{

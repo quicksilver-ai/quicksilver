@@ -26,6 +26,12 @@ pub fn build(b: *std.Build) void {
     });
     const quickcache_mod = quickcache_dep.module("quickcache");
 
+    const quickplan_dep = b.dependency("quickplan", .{
+        .target = target,
+        .optimize = optimize,
+    });
+    const quickplan_mod = quickplan_dep.module("quickplan");
+
     const qdev_dep = b.dependency("quickdevice", .{
         .target = target,
         .optimize = optimize,
@@ -40,6 +46,7 @@ pub fn build(b: *std.Build) void {
         .imports = &.{
             .{ .name = "qslifecycle", .module = qslifecycle_mod },
             .{ .name = "quickcache", .module = quickcache_mod },
+            .{ .name = "quickplan", .module = quickplan_mod },
             .{ .name = "cabi_error", .module = cabi_error_mod },
         },
     });

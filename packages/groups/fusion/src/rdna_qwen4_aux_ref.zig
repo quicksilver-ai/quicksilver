@@ -41,7 +41,7 @@ comptime {
     if (@sizeOf(PleGateParams) != 16 or @offsetOf(PleGateParams, "dim") != 4) @compileError("PleGateParams layout");
     if (@sizeOf(QsaQkRopeParams) != 16 or @offsetOf(QsaQkRopeParams, "pos0") != 4 or @offsetOf(QsaQkRopeParams, "rope_theta") != 8 or @offsetOf(QsaQkRopeParams, "eps") != 12) @compileError("QsaQkRopeParams layout");
     if (@sizeOf(QsaIprepParams) != 16 or @offsetOf(QsaIprepParams, "pos0") != 4 or @offsetOf(QsaIprepParams, "rope_theta") != 8 or @offsetOf(QsaIprepParams, "eps") != 12) @compileError("QsaIprepParams layout");
-    if (@sizeOf(QsaPoolF16Params) != 16 or @offsetOf(QsaPoolF16Params, "n_blocks") != 4) @compileError("QsaPoolF16Params layout");
+    if (@sizeOf(QsaPoolF16Params) != 16 or @offsetOf(QsaPoolF16Params, "n_blocks") != 4 or @offsetOf(QsaPoolF16Params, "rope_theta") != 8 or @offsetOf(QsaPoolF16Params, "eps") != 12) @compileError("QsaPoolF16Params layout");
     if (@sizeOf(MoeRouterParams) != 16 or @offsetOf(MoeRouterParams, "B") != 0) @compileError("MoeRouterParams layout");
     if (@sizeOf(SwigluQ8Params) != 16 or @offsetOf(SwigluQ8Params, "write_q8") != 4) @compileError("SwigluQ8Params layout");
     if (@sizeOf(RowDotParams) != 16 or @offsetOf(RowDotParams, "K") != 4 or @offsetOf(RowDotParams, "out_stride_elems") != 8) @compileError("RowDotParams layout");
@@ -374,16 +374,15 @@ pub fn qsaIprepRef(
     iq_out: []f32,
     ik_cache: []f32,
     q_norm: []const f32,
-    k_norm: []const f32,
     p: QsaIprepParams,
 ) Error!void {
-    if (p.B == 0 or q_norm.len < 128 or k_norm.len < 128) return Error.InvalidShape;
+    if (p.B == 0 or q_norm.len < 128) return Error.InvalidShape;
     const end_pos = @as(usize, p.pos0) + p.B;
     if (iqk_in.len < @as(usize, p.B) * 640 or iq_out.len < @as(usize, p.B) * 512 or ik_cache.len < end_pos * 128) return Error.InvalidShape;
     const log_theta = auxLogF32(p.rope_theta);
     for (0..p.B) |tok| {
         const pos = p.pos0 + @as(u32, @intCast(tok));
-        for (0..5) |h| {
+        for (0..4) |h| {
             var s_red: [128]f32 = undefined;
             var normed: [128]f32 = undefined;
             for (0..128) |d| {
@@ -392,9 +391,8 @@ pub fn qsaIprepRef(
                 normed[d] = x;
             }
             const inv_rms = 1.0 / @sqrt(treeSum(&s_red) * (1.0 / 128.0) + p.eps);
-            const nw = if (h < 4) q_norm else k_norm;
-            for (0..128) |d| normed[d] = (normed[d] * inv_rms) * nw[d];
-            const dst = if (h < 4) iq_out[(tok * 4 + h) * 128 ..][0..128] else ik_cache[pos * 128 ..][0..128];
+            for (0..128) |d| normed[d] = (normed[d] * inv_rms) * q_norm[d];
+            const dst = iq_out[(tok * 4 + h) * 128 ..][0..128];
             for (0..128) |d| {
                 if (d < 64) {
                     const pair = if (d < 32) d else d - 32;
@@ -408,19 +406,42 @@ pub fn qsaIprepRef(
                 }
             }
         }
+        // Head 4 is the raw (pre-norm, pre-RoPE) indexer key; norm and RoPE run once
+        // per 4-token block inside `qsaPoolF16Ref` after averaging.
+        @memcpy(ik_cache[pos * 128 ..][0..128], iqk_in[(tok * 5 + 4) * 128 ..][0..128]);
     }
 }
 
-pub fn qsaPoolF16Ref(ip_f16: []u16, ik_cache: []const f32, p: QsaPoolF16Params) Error!void {
+pub fn qsaPoolF16Ref(ip_f16: []u16, ik_cache: []const f32, k_norm: []const f32, p: QsaPoolF16Params) Error!void {
+    if (k_norm.len < 128) return Error.InvalidShape;
     const end_blk = @as(usize, p.first_block) + p.n_blocks;
     if (ip_f16.len < end_blk * 128 or ik_cache.len < end_blk * 4 * 128) return Error.InvalidShape;
+    const log_theta = auxLogF32(p.rope_theta);
     for (0..p.n_blocks) |bi| {
-        const blk = p.first_block + bi;
+        const blk = @as(usize, p.first_block) + bi;
         const t0 = blk * 4;
+        var s_red: [128]f32 = undefined;
+        var mean: [128]f32 = undefined;
         for (0..128) |d| {
             const sum = (ik_cache[(t0 + 0) * 128 + d] + ik_cache[(t0 + 1) * 128 + d]) +
                 (ik_cache[(t0 + 2) * 128 + d] + ik_cache[(t0 + 3) * 128 + d]);
-            ip_f16[blk * 128 + d] = auxF32ToF16Bits(sum * 0.25);
+            const m = sum * 0.25;
+            mean[d] = m;
+            s_red[d] = m * m;
+        }
+        const inv_rms = 1.0 / @sqrt(treeSum(&s_red) * (1.0 / 128.0) + p.eps);
+        var normed: [128]f32 = undefined;
+        for (0..128) |d| normed[d] = (mean[d] * inv_rms) * k_norm[d];
+        for (0..128) |d| {
+            const out_v: f32 = if (d < 64) blk_rope: {
+                const pair = if (d < 32) d else d - 32;
+                const freq = auxExpF32(-(@as(f32, @floatFromInt(pair)) * (2.0 / 64.0)) * log_theta);
+                const sc = auxSinCosF32(@as(f32, @floatFromInt(t0)) * freq);
+                const a = normed[pair];
+                const b = normed[pair + 32];
+                break :blk_rope if (d < 32) (a * sc.c - b * sc.s) else (a * sc.s + b * sc.c);
+            } else normed[d];
+            ip_f16[blk * 128 + d] = auxF32ToF16Bits(out_v);
         }
     }
 }
@@ -799,9 +820,9 @@ test "rdna_qwen4_aux: end-to-end CPU references for HC, conv4, PLE gate, QSA pre
     defer a.free(ik_c);
     var norm128: [128]f32 = @splat(1.0);
     for (iqk) |*v| v.* = (rng.float(f32) - 0.5) * 2.0;
-    try qsaIprepRef(iqk, iq_o, ik_c, &norm128, &norm128, .{ .B = 4, .pos0 = 0, .rope_theta = 1e7, .eps = 1e-6 });
+    try qsaIprepRef(iqk, iq_o, ik_c, &norm128, .{ .B = 4, .pos0 = 0, .rope_theta = 1e7, .eps = 1e-6 });
     var ip_blk: [128]u16 = undefined;
-    try qsaPoolF16Ref(&ip_blk, ik_c, .{ .first_block = 0, .n_blocks = 1 });
+    try qsaPoolF16Ref(&ip_blk, ik_c, &norm128, .{ .first_block = 0, .n_blocks = 1, .rope_theta = 1e7, .eps = 1e-6 });
 
     const sw_q8 = try a.alloc(u8, (D / 32) * 40);
     defer a.free(sw_q8);
@@ -916,5 +937,325 @@ test "rdna_qwen4_aux: end-to-end CPU references for HC, conv4, PLE gate, QSA pre
             try std.testing.expectEqual(tap_src[r * 64 + c], tap_dst[r * 320 + 2 * 64 + c]);
         }
         try std.testing.expectEqual(@as(f32, -999.0), tap_dst[r * 320]);
+    }
+}
+
+fn hfQsaPoolBlockF64(raw_keys: []const f32, blk: usize, k_norm: []const f32, rope_theta: f64, eps: f64) [128]f64 {
+    // Exact f64 transcription of HF transformers f49b28ca modeling_qwen4_exp.py:989-992
+    // and llama.cpp@3a4d30417d94 src/models/qwen4exp.cpp:856-866:
+    //   1. mean of 4 raw keys in block `blk` (positions 4*blk .. 4*blk+3)
+    //   2. RMSNorm once with `k_norm` and `eps`
+    //   3. partial NeoX RoPE(64) once at block's first member position `4*blk`
+    var mean: [128]f64 = undefined;
+    var sq_sum: f64 = 0.0;
+    const t0 = blk * 4;
+    for (0..128) |d| {
+        const m = (@as(f64, raw_keys[(t0 + 0) * 128 + d]) +
+            @as(f64, raw_keys[(t0 + 1) * 128 + d]) +
+            @as(f64, raw_keys[(t0 + 2) * 128 + d]) +
+            @as(f64, raw_keys[(t0 + 3) * 128 + d])) * 0.25;
+        mean[d] = m;
+        sq_sum += m * m;
+    }
+    const inv_rms = 1.0 / @sqrt(sq_sum / 128.0 + eps);
+    var normed: [128]f64 = undefined;
+    for (0..128) |d| normed[d] = mean[d] * inv_rms * @as(f64, k_norm[d]);
+    var out: [128]f64 = normed;
+    const log_theta = @log(rope_theta);
+    const pos_f: f64 = @floatFromInt(t0);
+    for (0..32) |pair| {
+        const freq = @exp(-(@as(f64, @floatFromInt(pair)) * (2.0 / 64.0)) * log_theta);
+        const angle = pos_f * freq;
+        const sv = @sin(angle);
+        const cv = @cos(angle);
+        const a = normed[pair];
+        const b = normed[pair + 32];
+        out[pair] = a * cv - b * sv;
+        out[pair + 32] = a * sv + b * cv;
+    }
+    return out;
+}
+
+fn hfQsaQueryF64(raw_q_4h: []const f32, pos: usize, q_norm: []const f32, rope_theta: f64, eps: f64) [4][128]f64 {
+    // HF modeling_qwen4_exp.py:975-976: per-token RMSNorm + partial NeoX RoPE(64) at `pos`.
+    var out: [4][128]f64 = undefined;
+    const log_theta = @log(rope_theta);
+    const pos_f: f64 = @floatFromInt(pos);
+    for (0..4) |h| {
+        var sq_sum: f64 = 0.0;
+        for (0..128) |d| {
+            const x = @as(f64, raw_q_4h[h * 128 + d]);
+            sq_sum += x * x;
+        }
+        const inv_rms = 1.0 / @sqrt(sq_sum / 128.0 + eps);
+        var normed: [128]f64 = undefined;
+        for (0..128) |d| normed[d] = @as(f64, raw_q_4h[h * 128 + d]) * inv_rms * @as(f64, q_norm[d]);
+        out[h] = normed;
+        for (0..32) |pair| {
+            const freq = @exp(-(@as(f64, @floatFromInt(pair)) * (2.0 / 64.0)) * log_theta);
+            const angle = pos_f * freq;
+            const sv = @sin(angle);
+            const cv = @cos(angle);
+            const a = normed[pair];
+            const b = normed[pair + 32];
+            out[h][pair] = a * cv - b * sv;
+            out[h][pair + 32] = a * sv + b * cv;
+        }
+    }
+    return out;
+}
+
+fn f16BitsToF64(bits: u16) f64 {
+    const h: f16 = @bitCast(bits);
+    return @floatCast(h);
+}
+
+const QsaScoreIdx = struct { score: f64, idx: u32 };
+
+fn pickTopKBlocks(scores: []const f64, items_buf: []QsaScoreIdx, out_buf: []u32) void {
+    const items = items_buf[0..scores.len];
+    for (scores, 0..) |s, i| items[i] = .{ .score = s, .idx = @intCast(i) };
+    std.mem.sort(QsaScoreIdx, items, {}, struct {
+        fn lessThan(_: void, a: QsaScoreIdx, b: QsaScoreIdx) bool {
+            if (a.score != b.score) return a.score > b.score;
+            return a.idx < b.idx;
+        }
+    }.lessThan);
+    for (0..out_buf.len) |i| out_buf[i] = items[i].idx;
+    std.mem.sort(u32, out_buf, {}, std.sort.asc(u32));
+}
+
+test "rdna_qwen4_aux (#186): QSA pooled keys and top-512 picked blocks match f64 HF reference at 2049, 2052, 4096, 8190 tokens (prefill and decode)" {
+    const a = std.testing.allocator;
+    const max_len: usize = 8190;
+    const max_blocks: usize = max_len / 4; // 2047
+    const rope_theta: f32 = 10_000_000.0;
+    const eps: f32 = 1.0e-6;
+    const inv_sqrt128: f64 = 1.0 / @sqrt(128.0);
+
+    var prng = std.Random.DefaultPrng.init(0x5153_4131_3836_0001);
+    const rng = prng.random();
+
+    const iqk_all = try a.alloc(f32, max_len * 640);
+    defer a.free(iqk_all);
+    const raw_k_all = try a.alloc(f32, max_len * 128);
+    defer a.free(raw_k_all);
+    var q_norm: [128]f32 = undefined;
+    var k_norm: [128]f32 = undefined;
+    for (&q_norm) |*v| v.* = 0.6 + rng.float(f32) * 0.8;
+    for (&k_norm) |*v| v.* = 0.6 + rng.float(f32) * 0.8;
+
+    // Synthesize non-degenerate raw indexer Q/K streams with varying per-token magnitudes and
+    // strong energy in the rotary dimensions [0..63] so post-RoPE vs pre-RoPE pooling diverges
+    // sharply and top-512 scores are cleanly separated across all 2047 blocks.
+    for (0..max_len) |t| {
+        const blk = t / 4;
+        const mag: f32 = 0.25 + @as(f32, @floatFromInt((t % 4) + 1)) * 0.75; // distinct per-token RMS scale inside each block
+        const blk_bias: f32 = @sin(@as(f32, @floatFromInt(blk)) * 0.13) * 1.5;
+        for (0..4) |h| {
+            for (0..128) |d| {
+                const base = (rng.float(f32) - 0.5) * 1.2 + (if (d < 64) blk_bias * 0.4 else 0.0);
+                iqk_all[(t * 5 + h) * 128 + d] = base;
+            }
+        }
+        for (0..128) |d| {
+            const v = ((rng.float(f32) - 0.5) * 1.5 + (if (d < 64) blk_bias else 0.0)) * mag;
+            iqk_all[(t * 5 + 4) * 128 + d] = v;
+            raw_k_all[t * 128 + d] = v;
+        }
+    }
+
+    // Build f64 HF reference pooled keys for all 2047 blocks.
+    const ref_pooled = try a.alloc([128]f64, max_blocks);
+    defer a.free(ref_pooled);
+    for (0..max_blocks) |b| {
+        ref_pooled[b] = hfQsaPoolBlockF64(raw_k_all, b, &k_norm, rope_theta, eps);
+    }
+
+    const lengths = [_]usize{ 2049, 2052, 4096, 8190 };
+    const ik_pf = try a.alloc(f32, max_len * 128);
+    defer a.free(ik_pf);
+    const iq_pf = try a.alloc(f32, max_len * 512);
+    defer a.free(iq_pf);
+    const ip_pf = try a.alloc(u16, max_blocks * 128);
+    defer a.free(ip_pf);
+
+    const ik_dec = try a.alloc(f32, max_len * 128);
+    defer a.free(ik_dec);
+    const iq_dec = try a.alloc(f32, max_len * 512);
+    defer a.free(iq_dec);
+    const ip_dec = try a.alloc(u16, max_blocks * 128);
+    defer a.free(ip_dec);
+
+    const ref_scores = try a.alloc(f64, max_blocks);
+    defer a.free(ref_scores);
+    const pf_scores = try a.alloc(f64, max_blocks);
+    defer a.free(pf_scores);
+    const sort_items = try a.alloc(QsaScoreIdx, max_blocks);
+    defer a.free(sort_items);
+    var top_ref_buf: [512]u32 = undefined;
+    var top_got_buf: [512]u32 = undefined;
+
+    for (lengths) |prompt_len| {
+        const nv = prompt_len / 4;
+        @memset(ik_pf[0 .. prompt_len * 128], 0.0);
+        @memset(ip_pf[0 .. nv * 128], 0);
+        @memset(ik_dec[0 .. prompt_len * 128], 0.0);
+        @memset(ip_dec[0 .. nv * 128], 0);
+
+        // 1. Chunked prefill (chunk = 512, matching RdnaExecutor MAX_PREFILL_CHUNK).
+        var off: usize = 0;
+        while (off < prompt_len) {
+            const c = @min(@as(usize, 512), prompt_len - off);
+            try qsaIprepRef(
+                iqk_all[off * 640 .. (off + c) * 640],
+                iq_pf[off * 512 .. (off + c) * 512],
+                ik_pf[0 .. (off + c) * 128],
+                &q_norm,
+                .{ .B = @intCast(c), .pos0 = @intCast(off), .rope_theta = rope_theta, .eps = eps },
+            );
+            const blk_start = off / 4;
+            const blk_end = (off + c) / 4;
+            if (blk_end > blk_start) {
+                try qsaPoolF16Ref(ip_pf[0 .. blk_end * 128], ik_pf[0 .. blk_end * 4 * 128], &k_norm, .{
+                    .first_block = @intCast(blk_start),
+                    .n_blocks = @intCast(blk_end - blk_start),
+                    .rope_theta = rope_theta,
+                    .eps = eps,
+                });
+            }
+            off += c;
+        }
+
+        // 2. Token-by-token decode (B = 1 per token).
+        for (0..prompt_len) |t| {
+            try qsaIprepRef(
+                iqk_all[t * 640 .. (t + 1) * 640],
+                iq_dec[t * 512 .. (t + 1) * 512],
+                ik_dec[0 .. (t + 1) * 128],
+                &q_norm,
+                .{ .B = 1, .pos0 = @intCast(t), .rope_theta = rope_theta, .eps = eps },
+            );
+            if ((t + 1) % 4 == 0) {
+                const blk = t / 4;
+                try qsaPoolF16Ref(ip_dec[0 .. (blk + 1) * 128], ik_dec[0 .. (blk + 1) * 4 * 128], &k_norm, .{
+                    .first_block = @intCast(blk),
+                    .n_blocks = 1,
+                    .rope_theta = rope_theta,
+                    .eps = eps,
+                });
+            }
+        }
+
+        // Prefill and token-by-token decode MUST be bit-identical.
+        try std.testing.expectEqualSlices(f32, iq_pf[0 .. prompt_len * 512], iq_dec[0 .. prompt_len * 512]);
+        try std.testing.expectEqualSlices(u16, ip_pf[0 .. nv * 128], ip_dec[0 .. nv * 128]);
+
+        // Pooled keys MUST match f64 HF reference within F16 rounding tolerance (<= 3e-3).
+        var max_err: f64 = 0.0;
+        for (0..nv) |b| {
+            for (0..128) |d| {
+                const got = f16BitsToF64(ip_pf[b * 128 + d]);
+                const err = @abs(got - ref_pooled[b][d]);
+                if (err > max_err) max_err = err;
+            }
+        }
+        try std.testing.expect(max_err <= 3.0e-3);
+
+        // Top-512 picked blocks for the final token `pos = prompt_len - 1` MUST match f64 HF reference.
+        const pos = prompt_len - 1;
+        const ref_q = hfQsaQueryF64(iqk_all[pos * 640 .. pos * 640 + 512], pos, &q_norm, rope_theta, eps);
+        for (0..nv) |b| {
+            var s_ref: f64 = 0.0;
+            var s_got: f64 = 0.0;
+            for (0..4) |h| {
+                var dot_ref: f64 = 0.0;
+                var dot_got: f64 = 0.0;
+                for (0..128) |d| {
+                    dot_ref += ref_q[h][d] * ref_pooled[b][d];
+                    dot_got += @as(f64, iq_pf[(pos * 4 + h) * 128 + d]) * f16BitsToF64(ip_pf[b * 128 + d]);
+                }
+                if (dot_ref > 0.0) s_ref += dot_ref * inv_sqrt128;
+                if (dot_got > 0.0) s_got += dot_got * inv_sqrt128;
+            }
+            ref_scores[b] = s_ref;
+            pf_scores[b] = s_got;
+        }
+        const keep = @min(@as(usize, 512), nv);
+        pickTopKBlocks(ref_scores[0..nv], sort_items, top_ref_buf[0..keep]);
+        pickTopKBlocks(pf_scores[0..nv], sort_items, top_got_buf[0..keep]);
+        try std.testing.expectEqualSlices(u32, top_ref_buf[0..keep], top_got_buf[0..keep]);
+    }
+
+    // 3. Rewind across a 4-token block boundary (2050 -> verify 4 tokens 2050..2053 with
+    //    poisoned speculative keys -> rewind to 2051 -> decode true tokens 2051..2055):
+    //    pooled blocks 512 and 513 MUST be bit-identical to straight prefill/decode.
+    {
+        const n_rew: usize = 2056;
+        const nv_rew: usize = n_rew / 4; // 514 blocks
+        const ik_rew = try a.alloc(f32, n_rew * 128);
+        defer a.free(ik_rew);
+        const iq_rew = try a.alloc(f32, n_rew * 512);
+        defer a.free(iq_rew);
+        const ip_rew = try a.alloc(u16, nv_rew * 128);
+        defer a.free(ip_rew);
+        @memset(ik_rew, 0.0);
+        @memset(ip_rew, 0);
+
+        // Prefill 0..2050 (block 512 has 2 real raw keys at 2048, 2049; not yet pooled).
+        try qsaIprepRef(iqk_all[0 .. 2050 * 640], iq_rew[0 .. 2050 * 512], ik_rew[0 .. 2050 * 128], &q_norm, .{
+            .B = 2050,
+            .pos0 = 0,
+            .rope_theta = rope_theta,
+            .eps = eps,
+        });
+        try qsaPoolF16Ref(ip_rew[0 .. 512 * 128], ik_rew[0 .. 512 * 4 * 128], &k_norm, .{
+            .first_block = 0,
+            .n_blocks = 512,
+            .rope_theta = rope_theta,
+            .eps = eps,
+        });
+
+        // Speculative verify of 4 tokens at pos0 = 2050..2053: token 2050 is true, 2051..2053
+        // are poisoned wrong drafts that cross block 512 boundary and overwrite ip_rew[512].
+        const spec_iqk = try a.alloc(f32, 4 * 640);
+        defer a.free(spec_iqk);
+        @memcpy(spec_iqk[0..640], iqk_all[2050 * 640 .. 2051 * 640]);
+        @memset(spec_iqk[640 .. 4 * 640], 123.456);
+        try qsaIprepRef(spec_iqk, iq_rew[2050 * 512 .. 2054 * 512], ik_rew[0 .. 2054 * 128], &q_norm, .{
+            .B = 4,
+            .pos0 = 2050,
+            .rope_theta = rope_theta,
+            .eps = eps,
+        });
+        try qsaPoolF16Ref(ip_rew[0 .. 513 * 128], ik_rew[0 .. 513 * 4 * 128], &k_norm, .{
+            .first_block = 512,
+            .n_blocks = 1,
+            .rope_theta = rope_theta,
+            .eps = eps,
+        });
+
+        // Rewind to pos = 2051 (accepted 2050, rejected 2051..2053), then decode true 2051..2055.
+        for (2051..n_rew) |t| {
+            try qsaIprepRef(iqk_all[t * 640 .. (t + 1) * 640], iq_rew[t * 512 .. (t + 1) * 512], ik_rew[0 .. (t + 1) * 128], &q_norm, .{
+                .B = 1,
+                .pos0 = @intCast(t),
+                .rope_theta = rope_theta,
+                .eps = eps,
+            });
+            if ((t + 1) % 4 == 0) {
+                const blk = t / 4;
+                try qsaPoolF16Ref(ip_rew[0 .. (blk + 1) * 128], ik_rew[0 .. (blk + 1) * 4 * 128], &k_norm, .{
+                    .first_block = @intCast(blk),
+                    .n_blocks = 1,
+                    .rope_theta = rope_theta,
+                    .eps = eps,
+                });
+            }
+        }
+
+        // Compare against straight chunked prefill of 0..2056 (already in ip_pf[0..514*128] from 8190).
+        try std.testing.expectEqualSlices(f32, iq_pf[0 .. n_rew * 512], iq_rew);
+        try std.testing.expectEqualSlices(u16, ip_pf[0 .. nv_rew * 128], ip_rew);
     }
 }

@@ -44,7 +44,6 @@ pub const Scheduler = scheduler.Scheduler;
 pub const BatchScheduler = scheduler.Scheduler;
 pub const SchedulerConfig = scheduler.SchedulerConfig;
 pub const MEMORY_BUDGET_NOT_SET = scheduler.MEMORY_BUDGET_NOT_SET;
-pub const postWeightMemoryBudget = scheduler.postWeightMemoryBudget;
 pub const Bill = scheduler.Bill;
 pub const AdmissionVerdict = scheduler.AdmissionVerdict;
 pub const Priority = scheduler.Priority;

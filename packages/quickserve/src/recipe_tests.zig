@@ -603,6 +603,62 @@ test "S4 T7 & T8: forced recipe enforces attested nax, interactive 2-section pic
     }
 }
 
+test "recipes: Enter picks no recipe when only recipes for other devices exist, and equals the run without a terminal" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "pkg/recipes/metal");
+    try tmp.dir.createDirPath(io, "pkg/recipes/cuda");
+    try tmp.dir.writeFile(io, .{ .sub_path = "pkg/recipes/metal/default.yaml", .data = METAL_DEFAULT_YAML });
+    try tmp.dir.writeFile(io, .{ .sub_path = "pkg/recipes/metal/apple10.yaml", .data = METAL_APPLE10_YAML });
+    try tmp.dir.writeFile(io, .{ .sub_path = "pkg/recipes/cuda/sm90.yaml", .data = CUDA_SM90_YAML });
+    const pkg_dir = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/pkg", .{&tmp.sub_path});
+    defer gpa.free(pkg_dir);
+    var rset = try qs.recipes.loadServeRecipeSet(gpa, io, pkg_dir, null, null);
+    defer rset.deinit(gpa);
+
+    var rdna4 = try qd.testProfile(gpa, .{
+        .name = "amd-rx9070",
+        .vendor = qd.Vendor.amd,
+        .arch = qd.Arch.x86_64,
+        .os = qd.Os.linux,
+        .gpu_family = "gfx1201",
+        .endpoints = @as([]const []const u8, &.{"rdna4"}),
+    }, .host);
+    defer rdna4.deinit(gpa);
+
+    var startup: [2][]u8 = undefined;
+    var n: usize = 0;
+    defer for (startup[0..n]) |s| gpa.free(s);
+    for ([_]bool{ false, true }) |is_tty| {
+        var r = std.Io.Reader.fixed("\n");
+        var menu: std.Io.Writer.Allocating = .init(gpa);
+        defer menu.deinit();
+        var res = try qs.recipes.resolveServeConfig(gpa, .{
+            .device = &rdna4,
+            .backend = "rdna4",
+            .set = &rset,
+            .picker = .{ .reader = &r, .writer = &menu.writer, .is_tty = is_tty },
+        }, null);
+        defer res.deinit(gpa);
+        try std.testing.expectEqual(@as(usize, 0), res.chain.len);
+        try std.testing.expect(res.chain_rule != .forced);
+        try std.testing.expectEqual(@as(u32, 0), res.context);
+        try std.testing.expectEqual(is_tty, std.mem.indexOf(u8, menu.written(), "press Enter for none") != null);
+        try std.testing.expect(std.mem.indexOf(u8, menu.written(), "(default)") == null);
+
+        var line: std.Io.Writer.Allocating = .init(gpa);
+        defer line.deinit();
+        try qs.recipes.formatStartupLine(gpa, &line.writer, &res);
+        startup[n] = try gpa.dupe(u8, line.written());
+        n += 1;
+    }
+    try std.testing.expect(std.mem.indexOf(u8, startup[0], "root recipe 'cuda/sm90' did not match:") != null);
+    try std.testing.expectEqualStrings(startup[0], startup[1]);
+}
+
 test "S4 T10: resolveProjectBackend falls back to builtin backends outside qpk project, prompts+saves on BackendChoiceNeeded, and preserves chosen device_id on 2 same-backend GPUs" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
@@ -1607,6 +1663,47 @@ test "S4 project-overrides-package: project file overrides package/embedded reci
         defer res.deinit(gpa);
         try std.testing.expectEqual(@as(u32, 99999), res.context);
         try std.testing.expectEqual(qd.RecipeSource.project, res.chain[1].source);
+    }
+
+    // 2b. Project overrides only an ancestor recipe (`default.yaml`) while the leaf (`apple10.yaml`)
+    //     remains from the package: startup line must still report `source=project` (#1875).
+    {
+        try tmp.dir.createDirPath(io, "repo_parent/recipes/metal");
+        try tmp.dir.writeFile(io, .{ .sub_path = "repo_parent/quickpack.yaml", .data = "name: test-parent\n" });
+        try tmp.dir.writeFile(io, .{
+            .sub_path = "repo_parent/recipes/metal/default.yaml",
+            .data =
+            \\recipe:
+            \\  schema: 2
+            \\target:
+            \\  endpoint: metal
+            \\serve:
+            \\  context: 8192
+            \\
+            ,
+        });
+        const parent_dir = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/repo_parent", .{&tmp.sub_path});
+        defer gpa.free(parent_dir);
+
+        var rset = try qs.recipes.loadServeRecipeSetWithEmbedded(gpa, io, &embedded, null, parent_dir, null);
+        defer rset.deinit(gpa);
+        try std.testing.expectEqual(@as(usize, 2), rset.recipes.len);
+
+        var res = try qs.recipes.resolveServeConfig(gpa, .{
+            .device = &apple10,
+            .backend = "metal",
+            .set = &rset,
+        }, null);
+        defer res.deinit(gpa);
+        try std.testing.expectEqual(@as(usize, 2), res.chain.len);
+        try std.testing.expectEqual(qd.RecipeSource.project, res.chain[0].source);
+        try std.testing.expectEqual(qd.RecipeSource.package, res.chain[1].source);
+
+        var line: std.Io.Writer.Allocating = .init(gpa);
+        defer line.deinit();
+        try qs.recipes.formatStartupLine(gpa, &line.writer, &res);
+        try std.testing.expect(std.mem.indexOf(u8, line.written(), "source=project") != null);
+        try std.testing.expect(std.mem.indexOf(u8, line.written(), "source=package") == null);
     }
 
     // 3. Intra-project duplicate (`apple10.yaml` + `apple10.yml`) STILL fails closed with DuplicateEntry.
@@ -3791,6 +3888,18 @@ test "quickserve: warns in one line when an engine package brings no recipes" {
         defer log_buf.deinit();
         var rset = try qs.recipes.loadServeRecipeSetWithEmbeddedDetail(gpa, io, &.{}, null, null, null, null, &log_buf.writer);
         defer rset.deinit(gpa);
+        try std.testing.expectEqual(@as(usize, 0), log_buf.written().len);
+    }
+
+    // 6. Engine package WITH recipes that are ALL overridden by same-name project recipes -> silent
+    //    (must not emit a false "engine package contains no recipes" notice; #1875).
+    {
+        var log_buf: std.Io.Writer.Allocating = .init(gpa);
+        defer log_buf.deinit();
+        var rset = try qs.recipes.loadServeRecipeSetWithEmbeddedDetail(gpa, io, &.{}, pkg_with_recipes, proj_with_recipes, null, null, &log_buf.writer);
+        defer rset.deinit(gpa);
+        try std.testing.expectEqual(@as(usize, 1), rset.recipes.len);
+        try std.testing.expectEqual(qd.RecipeSource.project, rset.recipes[0].source);
         try std.testing.expectEqual(@as(usize, 0), log_buf.written().len);
     }
 }

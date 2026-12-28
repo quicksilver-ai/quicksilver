@@ -174,6 +174,17 @@ pub const ChatReasoningSplitter = struct {
         self.* = undefined;
     }
 
+    /// Bytes of content that are decoded but not returned yet.
+    pub fn heldContentLen(self: *const ChatReasoningSplitter) usize {
+        return self.lead_ws_buf.items.len + self.stop_matcher.pendingLen();
+    }
+
+    /// Whether a stop sequence can still remove text of the tokens fed so far. Reasoning text has no stops.
+    pub fn stopCanRemoveText(self: *const ChatReasoningSplitter) bool {
+        if (self.stop_matcher.stops.items.len == 0 or self.phase == .reasoning) return false;
+        return self.heldContentLen() > 0 or self.utf8_buf.pendingLen() > 0 or self.decode_stream.holdsText();
+    }
+
     fn feedReasoning(self: *ChatReasoningSplitter, valid_utf8: []const u8) Allocator.Error!SplitDelta {
         const r_chunk = if (!self.reasoning_started)
             std.mem.trimStart(u8, valid_utf8, "\n ")

@@ -1610,6 +1610,11 @@ pub fn detectSafetensors(
                 }
             }
         }
+        // Only primary tensors are resolved, so an override of a companion would have no effect (#1879).
+        for (ov_map.tensors) |ov| {
+            const idx = index.get(ov.name) orelse continue;
+            if (entries[idx].is_companion) try addDiag(a, &diags, ov.name, "manifest", "manifest override names a companion tensor");
+        }
     }
 
     // 3. Resolve every primary tensor deterministically (sorted by tensor name).

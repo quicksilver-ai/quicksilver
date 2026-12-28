@@ -111,6 +111,14 @@ pub const DecodeStream = union(enum) {
         };
     }
 
+    /// Whether tokens were fed whose text is not returned yet (an incomplete character).
+    pub fn holdsText(self: *const DecodeStream) bool {
+        return switch (self.*) {
+            .quicktok => |*ds| ds.holds_text,
+            .mock => false,
+        };
+    }
+
     /// Reset rolling decode state when crossing a `<think>` / `</think>` control-token boundary.
     pub fn reset(self: *DecodeStream) void {
         switch (self.*) {
@@ -296,10 +304,13 @@ pub const cleanNonToolTextAlloc = qt.cleanNonToolTextAlloc;
 pub const freeParsedToolCalls = qt.freeParsedToolCalls;
 pub const parseToolCallsFromContentAlloc = qt.parseToolCallsFromContentAlloc;
 pub const visibleToolPreamble = qt.visibleToolPreamble;
+pub const unsentContent = qt.unsentContent;
 pub const streamShouldBufferForTools = qt.streamShouldBufferForTools;
 pub const toolCallFinishReason = qt.toolCallFinishReason;
 pub const shouldParseToolCalls = qt.shouldParseToolCalls;
 pub const forcedToolOpenerAlloc = qt.forcedToolOpenerAlloc;
+
+pub const validateTemplateKwargs = qt.validateTemplateKwargs;
 
 pub fn validateToolChoice(val: std.json.Value) TemplateRenderError!ToolChoice {
     return qt.validateToolChoice(val) catch |err| switch (err) {
@@ -392,6 +403,29 @@ pub const RenderedChat = union(enum) {
     }
 };
 
+/// The request with the role `developer` as `system`, for a template that does not name `developer`: it would drop the
+/// message or refuse the request (#1880). `arena` keeps the result. A request that is not valid stays as it is, and the
+/// render step reports it.
+fn requestForTemplateAlloc(arena: Allocator, raw_req_json: []const u8, template_source: []const u8) Allocator.Error![]const u8 {
+    if (std.mem.indexOf(u8, raw_req_json, "developer") == null) return raw_req_json;
+    for ([_][]const u8{ "'developer'", "\"developer\"" }) |name| {
+        if (std.mem.indexOf(u8, template_source, name) != null) return raw_req_json;
+    }
+    var root = qt.json.parseFromSliceLeaky(std.json.Value, arena, raw_req_json, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return raw_req_json,
+    };
+    if (root != .object) return raw_req_json;
+    const messages = root.object.getPtr("messages") orelse return raw_req_json;
+    if (messages.* != .array) return raw_req_json;
+    for (messages.array.items) |*m| {
+        if (m.* != .object) continue;
+        const role = m.object.getPtr("role") orelse continue;
+        if (role.* == .string) role.* = .{ .string = qt.canonicalRole(role.string) };
+    }
+    return std.json.Stringify.valueAlloc(arena, root, .{});
+}
+
 pub const ChatTemplate = union(enum) {
     quicktok: QuicktokTemplateSet,
     mock: MockChatTemplate,
@@ -420,7 +454,10 @@ pub const ChatTemplate = union(enum) {
         return switch (self.*) {
             .quicktok => |set| blk: {
                 const tpl = if (has_tools and set.tool_use_tpl != null) set.tool_use_tpl.? else set.default_tpl;
-                const sp = tpl.renderSpansOptionsAlloc(allocator, raw_req_json, now_unix_secs, options) catch |err| return switch (err) {
+                var arena = std.heap.ArenaAllocator.init(allocator);
+                defer arena.deinit();
+                const req_json = try requestForTemplateAlloc(arena.allocator(), raw_req_json, tpl.sourceBytes());
+                const sp = tpl.renderSpansOptionsAlloc(allocator, req_json, now_unix_secs, options) catch |err| return switch (err) {
                     error.OutOfMemory => error.OutOfMemory,
                     error.InvalidArg => error.InvalidArg,
                     error.InvalidUtf8 => error.InvalidUtf8,
@@ -478,6 +515,15 @@ fn dirHasRegularFile(allocator: Allocator, dir_path: []const u8, name: []const u
     return st_opt != null;
 }
 
+fn dirIsMissing(allocator: Allocator, dir_path: []const u8) bool {
+    var dir = fsopen.openDir(allocator, fsopen.CWD, dir_path, .{
+        .source = .typed,
+        .max_bytes = 0,
+    }) catch |err| return err == error.NotFound;
+    dir.close();
+    return false;
+}
+
 /// Formats an early, actionable startup diagnostic when `qt.Tokenizer.openModelDir` fails
 /// (runs before engine open so packs lacking `tokenizer.json` fail immediately without loading weights).
 pub fn formatOpenModelDirErrorAlloc(
@@ -486,6 +532,9 @@ pub fn formatOpenModelDirErrorAlloc(
     err: anyerror,
     detail: []const u8,
 ) Allocator.Error![]u8 {
+    if (dirIsMissing(allocator, model_dir)) {
+        return std.fmt.allocPrint(allocator, "qsrv: model directory '{s}' does not exist.", .{model_dir});
+    }
     if ((err == error.NotFound or err == error.FileNotFound) and !dirHasRegularFile(allocator, model_dir, "tokenizer.json")) {
         const alt_name: ?[]const u8 = if (dirHasRegularFile(allocator, model_dir, "tiktoken.model"))
             "tiktoken.model"

@@ -236,7 +236,7 @@ const STORE_SUBS = [_]Spec{
             .{ .name = "--dry-run", .value = .none },
             .{ .name = "--all", .value = .none },
         },
-        .summary = "Sweep staging dirs, corrupted entries, and unreferenced shared-store entries",
+        .summary = "Remove leftovers, damaged entries, and all entries that neither this project nor your user packages use",
     },
     .{
         .id = .store_path,
@@ -528,7 +528,7 @@ pub const COMMANDS = [_]Spec{
     .{
         .id = .trust_group,
         .name = "trust",
-        .summary = "Manage trusted third-party publisher SSH keys (~/.config/qpk/allowed_signers)",
+        .summary = "Manage trusted third-party publisher SSH keys (${XDG_CONFIG_HOME:-~/.config}/qpk/allowed_signers)",
         .sub = &TRUST_SUBS,
     },
     .{

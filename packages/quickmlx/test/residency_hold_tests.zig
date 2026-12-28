@@ -4,11 +4,13 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const qs = @import("quicksilver");
+const raw_enc = @import("raw_encoder_vtable");
 const quickmlx = @import("quickmlx");
 const Hold = qs.Hold;
 const HoldContext = qs.HoldContext;
 const hal = qs.backend;
 const Error = qs.Error;
+const RawEncVt = raw_enc.Table(Error, hal.ReplayCmd, hal.ReplayBind, hal.ReplayPatchTensor);
 
 extern "c" fn usleep(usec: c_uint) c_int;
 extern "c" fn pthread_create(
@@ -259,7 +261,9 @@ test "residency #528: stream 0 flushing past MAX_INFLIGHT_CBS in flight drains w
     vt.cmdWaitEvent = EventWorker.cmdWaitEvent;
     vt.cmdSignalEvent = EventWorker.cmdSignalEvent;
     vt.cmdBeginCompute = EventWorker.cmdBeginCompute;
-    vt.encEnd = EventWorker.encEnd;
+    var enc_vt = RawEncVt.unwrap(vt._raw_enc_vt).*;
+    enc_vt.encEnd = EventWorker.encEnd;
+    vt._raw_enc_vt = enc_vt.erase();
     vt.cmdAddCompletedHandler = EventWorker.cmdAddCompletedHandler;
     vt.cmdCommitAsync = EventWorker.cmdCommitAsync;
     vt.cmdWait = EventWorker.cmdWait;

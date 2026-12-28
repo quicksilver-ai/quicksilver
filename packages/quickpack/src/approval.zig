@@ -88,13 +88,30 @@ pub fn digestCommand(
         field(&hash, patch.path);
         field(&hash, patch.sha256);
     }
+    hashOverlayEnv(&hash, overlay);
+    var raw: [32]u8 = undefined;
+    hash.final(&raw);
+    return std.fmt.bytesToHex(raw, .lower);
+}
+
+fn hashOverlayEnv(hash: *Sha, overlay: anytype) void {
     if (overlay) |ov| {
         var it = ov.env.iterator();
         while (it.next()) |kv| {
-            field(&hash, kv.key_ptr.*);
-            field(&hash, kv.value_ptr.*);
+            field(hash, kv.key_ptr.*);
+            field(hash, kv.value_ptr.*);
         }
     }
+}
+
+/// The build inputs that neither the prepared files nor the machine give: the command and the
+/// variables of the adapter. The receipt keeps this digest, so that `qpk verify` finds files that an
+/// older command made. `PATH` is not in it: another `PATH` does not make installed files wrong.
+pub fn inputsDigest(command: manifest.BuildCommandView, overlay: anytype) [64]u8 {
+    var hash = Sha.init(.{});
+    field(&hash, "qpk-build-inputs-v1");
+    command.hashApprovalSlot(&hash);
+    hashOverlayEnv(&hash, overlay);
     var raw: [32]u8 = undefined;
     hash.final(&raw);
     return std.fmt.bytesToHex(raw, .lower);

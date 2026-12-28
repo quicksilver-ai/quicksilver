@@ -10,7 +10,7 @@ Do not put your own kernels here, and do not edit a file. A check compares every
 
 ## Install with qpk
 
-`qpk` cannot install this package yet. It stops with `InvalidAdapter` ([#1784](https://github.com/quicksilver-ai/quicksilver/issues/1784)). Use a copy of the repository, as the [example](#example) shows.
+`qpk` does not install this package on its own: it is an internal part of this repository. Use a copy of the repository, as the [example](#example) shows.
 
 ## Example
 

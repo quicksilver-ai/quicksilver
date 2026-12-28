@@ -26,10 +26,12 @@ PORTABLE_E1_PKGS=(
   "packages/qslifecycle"
   "packages/qsyaml"
   "packages/quickcache"
+  "packages/quickplan"
 )
 PORTABLE_E2_PKGS=(
   "packages/qsgate"
   "packages/qslifecycle"
+  "packages/quickplan"
 )
 
 RUN_E1=0

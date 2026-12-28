@@ -1087,6 +1087,33 @@ test "quickengine e2e: repetition-loop detector terminates cycling generation cl
     try std.testing.expectEqualStrings("repetition_loop", col.finishDetails());
     try std.testing.expectEqual(@as(u64, 0), col.loop_trim_start);
     try std.testing.expect(col.emittedTokens().len < 64);
+
+    // Options that the engine cannot read are refused, as in `open`, and do not run with the defaults.
+    var deep: [600]u8 = @splat('[');
+    var accepted: u32 = 0;
+    for ([_]struct { json: []const u8, why: []const u8 }{
+        .{ .json = "{\"detect_repetition_loop\":true", .why = "valid JSON" },
+        .{ .json = "[]", .why = "JSON object" },
+        .{ .json = "{\"detect_repetition_loop\":\"yes\"}", .why = "detect_repetition_loop" },
+        .{ .json = "{\"loop_min_repeats\":-1}", .why = "loop_min_repeats" },
+        .{ .json = "{\"detect_repetiton_loop\":true}", .why = "detect_repetiton_loop" },
+        .{ .json = &deep, .why = "nesting depth" },
+    }, 0..) |c, i| {
+        var bad_col: CollectedReq = .{};
+        var bad = req;
+        bad.max_tokens = 2;
+        bad.options_json = abi.Str.of(c.json);
+        const got = eng.submit.?(handle, 100 + i, &bad, bad_col.sink());
+        if (got.isOk()) {
+            bad_col.waitFinished();
+            std.debug.print("OPTIONS accepted: {s}\n", .{c.json[0..@min(c.json.len, 60)]});
+            accepted += 1;
+            continue;
+        }
+        try std.testing.expectEqual(abi.Verdict.Code.unsupported, got.code);
+        try std.testing.expect(std.mem.indexOf(u8, got.whySlice(), c.why) != null);
+    }
+    try std.testing.expectEqual(@as(u32, 0), accepted);
 }
 
 test "E07: speculative EOS mid-accept and max_tokens truncation donate only committed keep_len" {
@@ -2312,16 +2339,34 @@ test "#1028: EngineRuntime.open refuses over-budget models BEFORE calling vtable
     var v: abi.Verdict = .{};
     try std.testing.expect(eng.open.?(&o_tight, &info, &v) == null);
     try std.testing.expectEqual(abi.Verdict.Code.failed, v.code);
-    try std.testing.expect(std.mem.indexOf(u8, v.whySlice(), "load_bytes") != null);
+    try std.testing.expectEqualStrings("model load_bytes (16777216 bytes) exceeds memory_budget (8388608 bytes)", v.whySlice());
     try std.testing.expectEqual(@as(?*MockModel, null), MockModel.last_opened.load(.acquire));
 
-    // 16 MiB budget fits 16 MiB load_bytes and 16 MiB active, and opens cleanly.
-    var o_fit = o_tight;
-    o_fit.memory_budget = 16 * 1024 * 1024;
+    // 16 MiB fits load_bytes, but the open model also holds 4096 bytes of cache. It is closed again (#1869).
+    var o_cache = o_tight;
+    o_cache.memory_budget = 16 * 1024 * 1024;
     v = .{};
-    const handle = eng.open.?(&o_fit, &info, &v) orelse return error.OpenFailed;
-    try std.testing.expect(MockModel.last_opened.load(.acquire) != null);
-    eng.close.?(handle);
+    try std.testing.expect(eng.open.?(&o_cache, &info, &v) == null);
+    try std.testing.expectEqualStrings("model memory after open (16781312 bytes) exceeds memory_budget (16777216 bytes)", v.whySlice());
+    try std.testing.expectEqual(@as(?*MockModel, null), MockModel.last_opened.load(.acquire));
+
+    // With room for the cache, and with 0 ("no budget"), it opens cleanly.
+    for ([_]u64{ 16 * 1024 * 1024 + 4096, 0 }) |budget| {
+        var o_fit = o_tight;
+        o_fit.memory_budget = budget;
+        v = .{};
+        const handle = eng.open.?(&o_fit, &info, &v) orelse return error.OpenFailed;
+        try std.testing.expect(MockModel.last_opened.load(.acquire) != null);
+        eng.close.?(handle);
+    }
+
+    // Without a model, a request that names no context gets the default.
+    var o_ctx = o_tight;
+    o_ctx.model_dir = abi.Str.of("other://nope");
+    o_ctx.context = 0;
+    var ctx: u32 = 0;
+    try std.testing.expect(eng.contextFor().?(&o_ctx, &ctx).isOk());
+    try std.testing.expectEqual(qe.quickplan.DEFAULT_CONTEXT, ctx);
 }
 
 test "#409 E01: post-close calls, double close, and stale handle after slot reuse fail closed" {

@@ -315,6 +315,32 @@ test "$(readlink "$legacy_dir/.qpk-generations/current")" = "$gen_after"
 test "$(find "$legacy_dir/.qpk-generations" -maxdepth 1 -type d -name 'gen-*' | wc -l | tr -d ' ')" = 1
 check_tool_versions "$legacy_dir"
 
+# 2b. Nothing after the generation swap fails the run (#1809): neither a cleanup error nor a
+#     reader that closes the output early.
+case_name=cleanup-error-after-swap
+post_commit_bad=''
+status=0
+cleanup_out=$(QPK_INSTALL_DIR="$legacy_dir" QPK_INSTALL_FAULT=cleanup_error install_staged 2>&1) || status=$?
+if [[ $status -ne 0 ]] || ! grep -Fq 'to repair, run install-qpk.sh --recover' <<< "$cleanup_out" ||
+   [[ "$(readlink "$legacy_dir/.qpk-generations/current")" = "$gen_after" ]]; then
+  post_commit_bad="cleanup error (status $status): $cleanup_out"
+fi
+QPK_INSTALL_DIR="$legacy_dir" scripts/install-qpk.sh --recover
+test ! -e "$legacy_dir/.qpk-generations/journal.json"
+check_tool_versions "$legacy_dir"
+
+case_name=closed-output
+status=0
+QPK_INSTALL_DIR="$legacy_dir" install_staged | head -n 1 >/dev/null || status=$?
+if [[ $status -ne 0 ]]; then
+  post_commit_bad="$post_commit_bad closed output (status $status)"
+fi
+check_tool_versions "$legacy_dir"
+if [[ -n "$post_commit_bad" ]]; then
+  echo "failed after the swap: $post_commit_bad" >&2
+  exit 1
+fi
+
 # 3. Crash between tool links on a fresh install directory leaves no runnable partial pair.
 fresh_dir="$work/fresh bin with spaces"
 mkdir -p "$fresh_dir"
@@ -524,21 +550,21 @@ zsh_out1=$(
     HOME="$zsh_home" SHELL="/bin/zsh" PATH="/usr/bin:/bin" \
     sh -s -- --release-dir "$release" < "$TEST_INSTALLER"
 )
-grep -Fq "Updated shell profile: $zsh_home/.zshenv" <<< "$zsh_out1"
+grep -Fq "qpk: updated shell profile: $zsh_home/.zshenv" <<< "$zsh_out1"
 grep -Fq "$expected_posix_line" <<< "$zsh_out1"
 test "$(grep -Fxc "$expected_posix_line" "$zsh_home/.zshenv")" = 1
 if command -v zsh >/dev/null 2>&1; then
   zsh_ver=$(env HOME="$zsh_home" PATH="/usr/bin:/bin" zsh -c 'qpk --version' 2>&1)
   grep -Fq "qpk $version" <<< "$zsh_ver"
 fi
-# Second run leaves ~/.zshenv unchanged (still 1 line, no "Updated shell profile").
+# Second run leaves ~/.zshenv unchanged (still 1 line, no "qpk: updated shell profile").
 zsh_out2=$(
   env -u QPK_INSTALL_DIR -u QPK_RELEASE_KEY -u QPK_RELEASE_KEY_SHA256 -u ZDOTDIR -u XDG_CONFIG_HOME -u QPK_NO_MODIFY_PATH \
     HOME="$zsh_home" SHELL="/bin/zsh" PATH="/usr/bin:/bin" \
     sh -s -- --release-dir "$release" < "$TEST_INSTALLER"
 )
 test "$(grep -Fxc "$expected_posix_line" "$zsh_home/.zshenv")" = 1
-if grep -Fq "Updated shell profile:" <<< "$zsh_out2"; then
+if grep -Fq "qpk: updated shell profile:" <<< "$zsh_out2"; then
   echo "second zsh run unexpectedly modified profile" >&2
   exit 1
 fi
@@ -572,7 +598,7 @@ bash_out2=$(
 )
 test "$(grep -Fxc "$expected_posix_line" "$bash_home/.profile")" = 1
 test "$(grep -Fxc "$expected_posix_line" "$bash_home/.bashrc")" = 1
-if grep -Fq "Updated shell profile:" <<< "$bash_out2"; then
+if grep -Fq "qpk: updated shell profile:" <<< "$bash_out2"; then
   echo "second bash run unexpectedly modified profile" >&2
   exit 1
 fi
@@ -594,7 +620,7 @@ fish_out2=$(
     sh -s -- --release-dir "$release" < "$TEST_INSTALLER"
 )
 test "$(grep -Fxc "$expected_fish_line" "$fish_home/.config/fish/conf.d/qpk.fish")" = 1
-if grep -Fq "Updated shell profile:" <<< "$fish_out2"; then
+if grep -Fq "qpk: updated shell profile:" <<< "$fish_out2"; then
   echo "second fish run unexpectedly modified profile" >&2
   exit 1
 fi
@@ -619,7 +645,7 @@ inpath_out=$(
     sh -s -- --release-dir "$release" < "$TEST_INSTALLER"
 )
 test ! -e "$inpath_home/.zshenv"
-if grep -Fq "Updated shell profile:" <<< "$inpath_out"; then
+if grep -Fq "qpk: updated shell profile:" <<< "$inpath_out"; then
   echo "already-in-PATH run unexpectedly updated profile" >&2
   exit 1
 fi
@@ -723,7 +749,7 @@ cmp "$work/env-keep-orig" "$env_keep_home/.local/bin/env"
 cmp "$work/env-keep-orig.fish" "$env_keep_home/.local/bin/env.fish"
 test -L "$env_keep_home/.zshenv"
 grep -Fxq "$expected_posix_line" "$work/dotfiles/zshenv"
-grep -Fq "Updated shell profile: $work/dotfiles/zshenv" <<< "$sym_rc_out"
+grep -Fq "qpk: updated shell profile: $work/dotfiles/zshenv" <<< "$sym_rc_out"
 
 # Symlink at qpk-env is refused with a non-fatal note and manual export PATH command (not wired into .zshenv).
 sym_env_home="$work/sym-qpk-env-home"

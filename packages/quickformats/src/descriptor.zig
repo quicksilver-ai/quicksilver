@@ -248,7 +248,7 @@ pub fn scaleDTypeMatchesSafetensors(scale_dtype: ScaleDType, tag: DTypeTag) bool
         .f32 => tag == .float32,
         .bf16 => tag == .bfloat16,
         .f16 => tag == .float16,
-        .e8m0 => tag == .uint8,
+        .e8m0 => tag == .uint8 or tag == .f8_e8m0,
         .fp8_e4m3 => tag == .f8_e4m3,
         .u8_lut_sel => tag == .uint8,
         .u4_lut_sel => tag == .uint8,
@@ -257,14 +257,14 @@ pub fn scaleDTypeMatchesSafetensors(scale_dtype: ScaleDType, tag: DTypeTag) bool
 }
 
 /// Single-owner Safetensors scale companion `DTypeTag -> ScaleDType` observation.
-/// Maps `uint8` to `.e8m0`; the per-format `layout.Rule` observed set resolves whether
+/// Maps `uint8` and `f8_e8m0` (the SafeTensors name for the same bytes) to `.e8m0`; the per-format `layout.Rule` observed set resolves whether
 /// `.e8m0` is permitted (no observed set contains both `.e8m0` and LUT selector tags).
 pub fn observeScaleDTypeTag(tag: DTypeTag) ?ScaleDType {
     return switch (tag) {
         .float32 => .f32,
         .bfloat16 => .bf16,
         .float16 => .f16,
-        .uint8 => .e8m0,
+        .uint8, .f8_e8m0 => .e8m0,
         .f8_e4m3 => .fp8_e4m3,
         else => null,
     };

@@ -62,7 +62,7 @@ pub const TurnSnapshot = struct {
     /// because a restored request must still run one token to get logits. 0 means: copy nothing.
     pub fn capturePoint(prompt_len: u32, history_len: u32) u32 {
         if (history_len > 0 and history_len < prompt_len) return history_len;
-        return prompt_len -| 1;
+        return restore_point.maxRestoreTokens(prompt_len);
     }
 
     /// Gives the kept slot to a request that continues its conversation. Null if the prompt does not

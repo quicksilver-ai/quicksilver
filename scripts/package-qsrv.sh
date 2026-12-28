@@ -109,11 +109,13 @@ tag_prefix="$(awk '/^  tag_prefix: / {print $2; exit}' "$manifest_path")"
   echo "package-qsrv: expected tag_prefix: qsrv in $manifest_path (got '${tag_prefix:-missing}')" >&2
   exit 1
 }
-bin_rel="$(awk '/^bin:/ {in_bin=1; next} in_bin && /^[^ ]/ {in_bin=0} in_bin && /^  qsrv:[[:space:]]*/ {print $2; exit}' "$manifest_path")"
-[[ "$bin_rel" == "zig-out/bin/qsrv" ]] || {
-  echo "package-qsrv: expected bin.qsrv: zig-out/bin/qsrv in $manifest_path (got '${bin_rel:-missing}')" >&2
-  exit 1
-}
+for cmd in qsrv qslv; do
+  bin_rel="$(awk -v key="$cmd:" '/^bin:/ {in_bin=1; next} in_bin && /^[^ ]/ {in_bin=0} in_bin && $1 == key {print $2; exit}' "$manifest_path")"
+  [[ "$bin_rel" == "zig-out/bin/qsrv" ]] || {
+    echo "package-qsrv: expected bin.$cmd: zig-out/bin/qsrv in $manifest_path (got '${bin_rel:-missing}')" >&2
+    exit 1
+  }
+done
 
 # Always verify/materialize the pinned `mlx_serve_text` vendor adapter before building `qsrv`
 # (`fetch-adapter.sh` runs `qpk install --frozen && qpk verify`, catching any stale or modified tree).

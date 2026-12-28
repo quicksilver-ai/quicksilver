@@ -3,11 +3,13 @@
 
 const std = @import("std");
 const qs = @import("quicksilver");
+const raw_enc = @import("raw_encoder_vtable");
 
 const Error = qs.Error;
 const Tensor = qs.Tensor;
 const DType = qs.DType;
 const hal = qs.backend;
+const RawEncVt = raw_enc.Table(Error, hal.ReplayCmd, hal.ReplayBind, hal.ReplayPatchTensor);
 
 /// Counting mock HAL backend that records kernel compilations, bound pipeline names,
 /// and dispatch counts across all backends without touching GPU hardware.
@@ -234,6 +236,19 @@ pub const CountingMock = struct {
         return "";
     }
 
+    pub const default_raw_enc_vt: RawEncVt = .{
+        .encSetKernel = encSetKernel,
+        .encSetBuffer = encSetBuffer,
+        .encSetBuffers = null,
+        .encReplayBatch = null,
+        .encSetBytes = encSetBytes,
+        .encSetSharedMem = encSetSharedMem,
+        .encBarrier = encBarrier,
+        .encLaunchBlocks = encLaunchBlocks,
+        .encLaunchThreads = encLaunchThreads,
+        .encEnd = encEnd,
+    };
+
     pub fn makeVTable(kind: hal.BackendKind) hal.VTable {
         return .{
             .kind = kind,
@@ -267,16 +282,7 @@ pub const CountingMock = struct {
             .cmdSignalEvent = cmdSignalEvent,
             .cmdBeginCompute = cmdBeginCompute,
             .cmdBeginComputeConcurrent = null,
-            .encSetKernel = encSetKernel,
-            .encSetBuffer = encSetBuffer,
-            .encSetBuffers = null,
-            .encReplayBatch = null,
-            .encSetBytes = encSetBytes,
-            .encSetSharedMem = encSetSharedMem,
-            .encBarrier = encBarrier,
-            .encLaunchBlocks = encLaunchBlocks,
-            .encLaunchThreads = encLaunchThreads,
-            .encEnd = encEnd,
+            ._raw_enc_vt = default_raw_enc_vt.erase(),
             .cmdAddCompletedHandler = cmdAddCompletedHandler,
             .cmdCommitAsync = cmdCommitAsync,
             .cmdWait = cmdWait,
@@ -284,6 +290,12 @@ pub const CountingMock = struct {
             .cmdRelease = cmdRelease,
             .lastError = lastError,
         };
+    }
+
+    pub fn makeVTableWithEnc(kind: hal.BackendKind, enc_vt: *const hal.OpaqueEncoderVTable) hal.VTable {
+        var vt = makeVTable(kind);
+        vt._raw_enc_vt = enc_vt;
+        return vt;
     }
 };
 

@@ -47,7 +47,6 @@ pub const Error = qs.Error || error{
     RankMismatch,
     ShapeMismatch,
     InvalidAxisPermutation,
-    InvalidAlignment,
     BufferPlanOverflow,
     SlotDisabled,
     UnsupportedWeightDType,
@@ -527,18 +526,7 @@ pub const BufferSpec = struct {
         return std.math.mul(u64, elems, @intCast(self.dtype.byteSize())) catch return error.InvalidShape;
     }
 
-    /// Bytes reserved in a `qs.Arena` before bump alignment (`@max(elemBytes, MIN_METAL_BUFFER_LEN)`).
-    pub fn arenaSlotBytes(self: BufferSpec) Error!u64 {
-        if (!self.enabled or self.ndim == 0) return 0;
-        return @max(try self.elemBytes(), @as(u64, qs.types.MIN_METAL_BUFFER_LEN));
-    }
 };
-
-fn alignUpCheckedU64(v: u64, alignment: u64) Error!u64 {
-    if (alignment == 0 or !std.math.isPowerOfTwo(alignment)) return error.InvalidAlignment;
-    const bumped = std.math.add(u64, v, alignment - 1) catch return error.InvalidShape;
-    return bumped & ~(alignment - 1);
-}
 
 /// Single-owner GPU buffer slab planner built from `BufferSpec` entries.
 /// One descriptor list drives byte budgeting (`exactBytes`), startup dry-run checks
@@ -574,17 +562,15 @@ pub fn BufferPlan(comptime max_slots: usize) type {
             return self.add(name, &dims, T.layout.dtype, enabled);
         }
 
-        /// Exact total bytes across all enabled slots with `slot_align` bump alignment per slot
-        /// (pass `qs.arena.ARENA_ALIGN` for exact `qs.Arena` footprint, or `4096` for page-aligned budget).
-        pub fn exactBytes(self: *const @This(), slot_align: u64) Error!u64 {
-            if (slot_align == 0 or !std.math.isPowerOfTwo(slot_align)) return error.InvalidAlignment;
-            var total: u64 = 0;
+        /// The bytes that all enabled slots use in an empty `qs.Arena`. For the memory of the arena itself, give this number to
+        /// `quickplan.MemoryPlan.add`, which rounds it to the page size of the device.
+        pub fn exactBytes(self: *const @This()) Error!u64 {
+            var layout: qs.quickplan.Layout = .{};
             for (self.slots[0..self.len]) |s| {
                 if (!s.enabled) continue;
-                const slot_bytes = try alignUpCheckedU64(try s.arenaSlotBytes(), slot_align);
-                total = std.math.add(u64, total, slot_bytes) catch return error.InvalidShape;
+                _ = layout.place(try s.elemBytes()) orelse return error.InvalidShape;
             }
-            return total;
+            return layout.end;
         }
 
         /// Allocates every enabled slot in `arena` (`*qs.Arena` or compatible arena) into
@@ -613,12 +599,12 @@ pub fn BufferPlan(comptime max_slots: usize) type {
             return T.wrap(raw, null);
         }
 
-        /// Resets `arena`, checks `exactBytes(qs.arena.ARENA_ALIGN) <= arena.capacity()`, dry-run
-        /// allocates every enabled slot, verifies `used <= exactBytes(qs.arena.ARENA_ALIGN)` so sizing
-        /// and allocation cannot drift, and resets `arena` cleanly.
+        /// Resets `arena`, checks `exactBytes() <= arena.capacity()`, dry-run allocates every enabled
+        /// slot, verifies `used == exactBytes()` so sizing and allocation cannot drift, and resets
+        /// `arena` cleanly.
         pub fn dryRunVerify(self: *const @This(), arena: anytype) Error!usize {
             try arena.reset();
-            const budget = try self.exactBytes(qs.arena.ARENA_ALIGN);
+            const budget = try self.exactBytes();
             if (budget > arena.capacity()) return error.ArenaOutOfMemory;
             for (self.slots[0..self.len]) |s| {
                 if (!s.enabled) continue;
@@ -626,7 +612,7 @@ pub fn BufferPlan(comptime max_slots: usize) type {
             }
             const used = arena.offset;
             try arena.reset();
-            if (used > budget) return error.ArenaOutOfMemory;
+            if (used != budget) return error.ArenaOutOfMemory;
             return used;
         }
     };

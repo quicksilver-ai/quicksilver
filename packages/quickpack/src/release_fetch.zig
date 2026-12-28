@@ -228,6 +228,21 @@ pub const MetadataAsset = struct {
     /// `binaries`), unparseable versions, or unattested hardware features render the asset
     /// non-matching (fail-closed -> falls back to source build).
     pub fn matchesHost(self: *const MetadataAsset, host: PrebuiltHost) bool {
+        return self.matchesExceptOsVersion(host) and (self.min_os == null or self.compareHostOs(host) != .lt);
+    }
+
+    /// True if only the host's macOS version is too old for this asset.
+    fn needsNewerMacos(self: *const MetadataAsset, host: PrebuiltHost) bool {
+        return self.matchesExceptOsVersion(host) and self.min_os != null and self.compareHostOs(host) == .lt;
+    }
+
+    /// Compares the host's macOS version with `min_os`; `matchesExceptOsVersion` checked that both parse.
+    fn compareHostOs(self: *const MetadataAsset, host: PrebuiltHost) std.math.Order {
+        const host_v = binary_inspect.parseVersion(host.os_version).?;
+        return binary_inspect.compareVersion(host_v, binary_inspect.parseVersion(self.min_os.?).?);
+    }
+
+    fn matchesExceptOsVersion(self: *const MetadataAsset, host: PrebuiltHost) bool {
         if (!self.is_prebuilt) return false;
         if (self.has_unknown_constraint) return false;
         const os_s = self.os orelse return false;
@@ -238,9 +253,8 @@ pub const MetadataAsset = struct {
         // min_os: required on macOS, disallowed on Linux.
         if (std.mem.eql(u8, os_s, "macos")) {
             const min_os_s = self.min_os orelse return false;
-            const req_v = binary_inspect.parseVersion(min_os_s) orelse return false;
-            const host_v = binary_inspect.parseVersion(host.os_version) orelse return false;
-            if (binary_inspect.compareVersion(host_v, req_v) == .lt) return false;
+            if (binary_inspect.parseVersion(min_os_s) == null) return false;
+            if (binary_inspect.parseVersion(host.os_version) == null) return false;
         } else if (self.min_os != null) {
             return false;
         }
@@ -405,12 +419,74 @@ pub fn minVersionStr(a_opt: ?[]const u8, b_opt: ?[]const u8) ?[]const u8 {
     return a_opt orelse b_opt;
 }
 
+/// Explicit layout of a release's `source_archive` recorded in `release.json` (#1807):
+/// - `package_root`: archive root IS the package directory (`source_subdir` omitted).
+/// - `closure`: archive root is a repo-relative closure containing the package at `source_subdir`.
+pub const SourceLayout = enum {
+    package_root,
+    closure,
+
+    pub fn label(self: SourceLayout) []const u8 {
+        return switch (self) {
+            .package_root => "package_root",
+            .closure => "closure",
+        };
+    }
+
+    pub fn fromString(s: []const u8) ?SourceLayout {
+        if (std.mem.eql(u8, s, "package_root")) return .package_root;
+        if (std.mem.eql(u8, s, "closure")) return .closure;
+        return null;
+    }
+};
+
+/// Validates that a consumer dependency's `subdir` matches a `source_layout: "closure"`
+/// release's `source_subdir` using the single `manifest.normalizeRelativeSubdir` validator (#1807).
+pub fn validateDeclaredClosureSubdir(
+    tag: []const u8,
+    dep_name: []const u8,
+    dep_subdir_opt: ?[]const u8,
+    source_subdir: []const u8,
+) Error![]const u8 {
+    const norm_src = manifest.normalizeRelativeSubdir(source_subdir) orelse {
+        std.debug.print(
+            "qpk: release '{s}' has invalid source_subdir '{s}'\n",
+            .{ tag, source_subdir },
+        );
+        return error.InvalidReleaseMetadata;
+    };
+    const raw_dep = dep_subdir_opt orelse {
+        std.debug.print(
+            "qpk: release '{s}' has source_layout=closure (package at '{s}'), but dependency '{s}' has no subdir; set subdir: {s} in quickpack.yaml\n",
+            .{ tag, norm_src, dep_name, norm_src },
+        );
+        return error.InvalidReleaseMetadata;
+    };
+    const norm_dep = manifest.normalizeRelativeSubdir(raw_dep) orelse {
+        std.debug.print(
+            "qpk: release '{s}' has source_layout=closure (package at '{s}'), which does not match dependency '{s}' subdir '{s}'; update subdir: {s} in quickpack.yaml\n",
+            .{ tag, norm_src, dep_name, raw_dep, norm_src },
+        );
+        return error.InvalidReleaseMetadata;
+    };
+    if (!std.mem.eql(u8, norm_dep, norm_src)) {
+        std.debug.print(
+            "qpk: release '{s}' has source_layout=closure (package at '{s}'), which does not match dependency '{s}' subdir '{s}'; update subdir: {s} in quickpack.yaml\n",
+            .{ tag, norm_src, dep_name, raw_dep, norm_src },
+        );
+        return error.InvalidReleaseMetadata;
+    }
+    return norm_src;
+}
+
 pub const ReleaseMetadata = struct {
     package: []u8,
     version: []u8,
     tag: []u8,
     commit: []u8,
     source_archive: []u8,
+    source_layout: ?SourceLayout = null,
+    source_subdir: ?[]u8 = null,
     assets: std.ArrayListUnmanaged(MetadataAsset) = .empty,
 
     pub fn deinit(self: *ReleaseMetadata, a: Allocator) void {
@@ -419,6 +495,7 @@ pub const ReleaseMetadata = struct {
         a.free(self.tag);
         a.free(self.commit);
         a.free(self.source_archive);
+        if (self.source_subdir) |s| a.free(s);
         for (self.assets.items) |*as| as.deinit(a);
         self.assets.deinit(a);
     }
@@ -466,9 +543,16 @@ pub const ReleaseMetadata = struct {
             };
         }
         const src = self.findSourceArchive() orelse return null;
+        var needed_os: ?[]const u8 = null;
+        for (self.assets.items) |*as| {
+            if (as.needsNewerMacos(host)) needed_os = minVersionStr(needed_os, as.min_os);
+        }
         return .{
             .asset = src,
-            .selection_note = try a.dupe(u8, SOURCE_FALLBACK_NO_MATCH_NOTE),
+            .selection_note = if (needed_os) |v|
+                try std.fmt.allocPrint(a, "ready-built package needs macOS {s} or newer (this machine runs macOS {s}): building from source, needs Zig 0.17.1", .{ v, host.os_version })
+            else
+                try a.dupe(u8, SOURCE_FALLBACK_NO_MATCH_NOTE),
         };
     }
 
@@ -542,6 +626,7 @@ pub fn checkSectionArchiveFlags(section: *const manifest.LockSection, from_sourc
 }
 
 pub const SelectedReleaseArchive = struct {
+    package_name: []u8,
     tag: []u8,
     commit: []u8,
     asset_name: []u8,
@@ -552,6 +637,8 @@ pub const SelectedReleaseArchive = struct {
     source_asset_name: []u8,
     source_download_url: []u8,
     source_sha256: [64]u8,
+    source_layout: ?SourceLayout = null,
+    source_subdir: ?[]u8 = null,
     is_prebuilt: bool,
     signature_verified: bool = false,
     os: ?[]u8 = null,
@@ -562,13 +649,23 @@ pub const SelectedReleaseArchive = struct {
     binaries: []BinaryEntry = &.{},
     selection_note: []u8 = &.{},
 
+    /// Single owner of the locked `archive_sha256` rule for install replay and `--frozen`.
+    /// The lock pins the source archive, or (pre-D3) the ready-built asset that it names.
+    pub fn matchesLockedArchive(self: *const SelectedReleaseArchive, locked_name: ?[]const u8, locked_sha256: []const u8) bool {
+        if (std.ascii.eqlIgnoreCase(&self.source_sha256, locked_sha256)) return true;
+        const name = locked_name orelse return false;
+        return std.mem.eql(u8, name, self.asset_name) and std.ascii.eqlIgnoreCase(&self.sha256, locked_sha256);
+    }
+
     pub fn deinit(self: *SelectedReleaseArchive, a: Allocator) void {
+        a.free(self.package_name);
         a.free(self.tag);
         a.free(self.commit);
         a.free(self.asset_name);
         a.free(self.download_url);
         a.free(self.source_asset_name);
         a.free(self.source_download_url);
+        if (self.source_subdir) |s| a.free(s);
         if (self.os) |s| a.free(s);
         if (self.arch) |s| a.free(s);
         if (self.min_os) |s| a.free(s);
@@ -924,10 +1021,6 @@ fn runGithubApiAlloc(
     return res;
 }
 
-fn isOfficialRepoSlug(slug: []const u8) bool {
-    return std.ascii.startsWithIgnoreCase(slug, "quicksilver-ai/");
-}
-
 fn slugOwner(slug: []const u8) ?[]const u8 {
     const slash = std.mem.indexOfScalar(u8, slug, '/') orelse return null;
     if (slash == 0) return null;
@@ -983,7 +1076,7 @@ pub fn verifyReleaseSignature(
     rel_pub_bytes_opt: ?[]const u8,
     tool_env: tools.EnvLookup,
 ) Error!SignatureVerdict {
-    const is_official = isOfficialRepoSlug(repo_slug);
+    const is_official = trust.isOfficialRepoSlug(repo_slug);
     const official_pin: []const u8 = if (comptime builtin.is_test)
         (host.unit_test_official_pin orelse OFFICIAL_RELEASE_KEY_SHA256)
     else
@@ -1003,7 +1096,7 @@ pub fn verifyReleaseSignature(
         }
         if (host.release_key_path != null) {
             std.debug.print(
-                "qpk: QPK_RELEASE_KEY is disabled in release builds; official quicksilver-ai/* releases use the compiled-in fingerprint and third-party publishers use ~/.config/qpk/allowed_signers (`qpk trust add`)\n",
+                "qpk: QPK_RELEASE_KEY is disabled in release builds; official quicksilver-ai/* releases use the compiled-in fingerprint and third-party publishers use ${{XDG_CONFIG_HOME:-~/.config}}/qpk/allowed_signers (`qpk trust add`)\n",
                 .{},
             );
             return error.InvalidReleaseSignature;
@@ -1560,6 +1653,61 @@ pub fn parseReleaseMetadataJsonAlloc(a: Allocator, raw_json: []const u8) Error!R
         return error.InvalidReleaseMetadata;
     }
 
+    const source_layout: ?SourceLayout = if (obj.get("source_layout")) |slv| switch (slv) {
+        .string => |s| SourceLayout.fromString(s) orelse {
+            std.debug.print(
+                "qpk: release.json for '{s}' has unsupported source_layout '{s}' (expected 'package_root' or 'closure')\n",
+                .{ tag_s, s },
+            );
+            return error.InvalidReleaseMetadata;
+        },
+        else => return error.InvalidReleaseMetadata,
+    } else null;
+
+    const raw_source_subdir: ?[]const u8 = if (obj.get("source_subdir")) |ssv| switch (ssv) {
+        .string => |s| s,
+        else => return error.InvalidReleaseMetadata,
+    } else null;
+
+    const norm_source_subdir: ?[]const u8 = if (source_layout) |sl| switch (sl) {
+        .package_root => blk_pr: {
+            if (raw_source_subdir != null) {
+                std.debug.print(
+                    "qpk: release.json for '{s}' has source_layout=package_root with unexpected source_subdir\n",
+                    .{tag_s},
+                );
+                return error.InvalidReleaseMetadata;
+            }
+            break :blk_pr null;
+        },
+        .closure => blk_cl: {
+            const raw_sd = raw_source_subdir orelse {
+                std.debug.print(
+                    "qpk: release.json for '{s}' has source_layout=closure without required source_subdir\n",
+                    .{tag_s},
+                );
+                return error.InvalidReleaseMetadata;
+            };
+            const norm = manifest.normalizeRelativeSubdir(raw_sd) orelse {
+                std.debug.print(
+                    "qpk: release.json for '{s}' has invalid source_subdir '{s}'\n",
+                    .{ tag_s, raw_sd },
+                );
+                return error.InvalidReleaseMetadata;
+            };
+            break :blk_cl norm;
+        },
+    } else blk_leg: {
+        if (raw_source_subdir != null) {
+            std.debug.print(
+                "qpk: release.json for '{s}' sets source_subdir without source_layout\n",
+                .{tag_s},
+            );
+            return error.InvalidReleaseMetadata;
+        }
+        break :blk_leg null;
+    };
+
     const pkg_d = try a.dupe(u8, pkg_s);
     errdefer a.free(pkg_d);
     const ver_d = try a.dupe(u8, ver_s);
@@ -1570,6 +1718,8 @@ pub fn parseReleaseMetadataJsonAlloc(a: Allocator, raw_json: []const u8) Error!R
     errdefer a.free(com_d);
     const src_d = try a.dupe(u8, src_s);
     errdefer a.free(src_d);
+    const sub_d = if (norm_source_subdir) |ns| try a.dupe(u8, ns) else null;
+    errdefer if (sub_d) |s| a.free(s);
 
     var meta: ReleaseMetadata = .{
         .package = pkg_d,
@@ -1577,6 +1727,8 @@ pub fn parseReleaseMetadataJsonAlloc(a: Allocator, raw_json: []const u8) Error!R
         .tag = tag_d,
         .commit = com_d,
         .source_archive = src_d,
+        .source_layout = source_layout,
+        .source_subdir = sub_d,
     };
     errdefer {
         for (meta.assets.items) |*ma| ma.deinit(a);
@@ -1886,6 +2038,8 @@ fn buildSelectedArchiveAlloc(
     selection_note: []const u8,
     signature_verified: bool,
 ) Allocator.Error!SelectedReleaseArchive {
+    const pkg_name_d = try a.dupe(u8, meta.package);
+    errdefer a.free(pkg_name_d);
     const tag_d = try a.dupe(u8, meta.tag);
     errdefer a.free(tag_d);
     const com_d = try a.dupe(u8, meta.commit);
@@ -1898,6 +2052,8 @@ fn buildSelectedArchiveAlloc(
     errdefer a.free(src_name_d);
     const src_url_d = try a.dupe(u8, src_download_url);
     errdefer a.free(src_url_d);
+    const src_sub_d = if (meta.source_subdir) |s| try a.dupe(u8, s) else null;
+    errdefer if (src_sub_d) |s| a.free(s);
     const os_d = if (chosen.os) |s| try a.dupe(u8, s) else null;
     errdefer if (os_d) |s| a.free(s);
     const arch_d = if (chosen.arch) |s| try a.dupe(u8, s) else null;
@@ -1910,6 +2066,7 @@ fn buildSelectedArchiveAlloc(
     errdefer freeBinaryEntries(a, bins_d);
     const note_d = try a.dupe(u8, selection_note);
     return .{
+        .package_name = pkg_name_d,
         .tag = tag_d,
         .commit = com_d,
         .asset_name = name_d,
@@ -1918,6 +2075,8 @@ fn buildSelectedArchiveAlloc(
         .source_asset_name = src_name_d,
         .source_download_url = src_url_d,
         .source_sha256 = src_asset.sha256,
+        .source_layout = meta.source_layout,
+        .source_subdir = src_sub_d,
         .is_prebuilt = chosen.is_prebuilt,
         .signature_verified = signature_verified,
         .os = os_d,
@@ -2161,12 +2320,12 @@ pub fn resolveVerifiedArchiveDirect(
     defer if (pem_bytes) |b| a.free(b);
     var pub_bytes: ?[]u8 = null;
     defer if (pub_bytes) |b| a.free(b);
-    if (isOfficialRepoSlug(slug) or (comptime ALLOW_TEST_RELEASE_KEY)) {
+    if (trust.isOfficialRepoSlug(slug) or (comptime ALLOW_TEST_RELEASE_KEY)) {
         const pem_url = try std.fmt.allocPrint(a, "{s}/{s}/release.pem", .{ dl_base, tag });
         defer a.free(pem_url);
         pem_bytes = try fetchOptionalReleaseFileAlloc(a, io, "GitHub release.pem fetch", pem_url, tool_env);
     }
-    if (!isOfficialRepoSlug(slug)) {
+    if (!trust.isOfficialRepoSlug(slug)) {
         const pub_url = try std.fmt.allocPrint(a, "{s}/{s}/release.pub", .{ dl_base, tag });
         defer a.free(pub_url);
         pub_bytes = try fetchOptionalReleaseFileAlloc(a, io, "GitHub release.pub fetch", pub_url, tool_env);
@@ -2309,11 +2468,7 @@ pub fn verifyFrozenEntryReleasePin(
             return error.ArchiveDigestMismatch;
         };
         defer sel.deinit(a);
-        const matches_source = std.ascii.eqlIgnoreCase(&sel.source_sha256, expected_arch_sha);
-        const matches_legacy_named = entry.archive_name != null and
-            std.mem.eql(u8, entry.archive_name.?, sel.asset_name) and
-            std.ascii.eqlIgnoreCase(&sel.sha256, expected_arch_sha);
-        if (!matches_source and !matches_legacy_named) {
+        if (!sel.matchesLockedArchive(entry.archive_name, expected_arch_sha)) {
             std.debug.print(
                 "qpk: frozen pin failed for '{s}': release '{s}' archive digest changed (locked={s}, remote_source={s})\n",
                 .{ entry.name, tag, expected_arch_sha, sel.source_sha256 },
@@ -2426,8 +2581,8 @@ pub fn collectDeclaredPrebuiltBinariesAlloc(
 /// 2. Recomputes SHA-256 of each declared binary via `fsopen` (`O_NOFOLLOW`) and checks match.
 /// 3. Runs `binary_inspect.inspectBinaryFile` on every declared binary (OS/arch, role,
 ///    `LC_BUILD_VERSION minos <= max_minos`, `LC_CODE_SIGNATURE` on macOS arm64, system dylibs).
-/// 4. Runs `scanner.scanPathWithTrust` across the entire unpacked tree with `NativeTrust`
-///    restricted strictly to that verified set (any undeclared native binary fails closed).
+/// 4. Runs `scanArchiveTree` with only that verified set as native files (any undeclared native
+///    binary fails closed).
 pub fn verifyPrebuiltTreeAgainstManifest(
     a: Allocator,
     tree_path: []const u8,
@@ -2500,14 +2655,11 @@ pub fn verifyPrebuiltTreeAgainstManifest(
     var dir = store.Dir.openPath(a, tree_path) catch return error.IoFailed;
     defer dir.close();
 
-    var trusted_files: std.StringHashMapUnmanaged(void) = .empty;
-    defer {
-        var kit = trusted_files.keyIterator();
-        while (kit.next()) |k| a.free(k.*);
-        trusted_files.deinit(a);
-    }
+    const native_files = try a.alloc([]const u8, declared.len);
+    defer a.free(native_files);
 
-    for (declared) |d| {
+    for (declared, native_files) |d, *native_file| {
+        native_file.* = d.rel_path;
         var matched_entry: ?*const BinaryEntry = null;
         for (expected_binaries) |*eb| {
             if (std.mem.eql(u8, eb.path, d.rel_path)) {
@@ -2560,15 +2712,29 @@ pub fn verifyPrebuiltTreeAgainstManifest(
                 return error.InvalidReleaseMetadata;
             },
         };
+    }
+    try scanArchiveTree(a, tree_path, native_files, label);
+}
 
-        const joined = try std.fmt.allocPrint(a, "{s}/{s}", .{ tree_path, d.rel_path });
+/// Scans the whole tree of an unpacked release archive and refuses a HIGH finding. A native program
+/// is allowed only at one of `native_files` (paths in the tree; one that is not there is ignored).
+pub fn scanArchiveTree(a: Allocator, tree_path: []const u8, native_files: []const []const u8, label: []const u8) Error!void {
+    var trusted_files: std.StringHashMapUnmanaged(void) = .empty;
+    defer {
+        var kit = trusted_files.keyIterator();
+        while (kit.next()) |k| a.free(k.*);
+        trusted_files.deinit(a);
+    }
+    for (native_files) |rel_path| {
+        const joined = try std.fmt.allocPrint(a, "{s}/{s}", .{ tree_path, rel_path });
         defer a.free(joined);
-        const real_p = fsopen.canonicalPath(a, joined) catch |err| switch (err) {
+        const real_p = (fsopen.canonicalPathOptional(a, joined) catch |err| switch (err) {
             fsopen.Error.OutOfMemory => return error.OutOfMemory,
             else => return error.IoFailed,
-        };
+        }) orelse continue;
         errdefer a.free(real_p);
-        try trusted_files.put(a, real_p, {});
+        const slot = try trusted_files.getOrPut(a, real_p);
+        if (slot.found_existing) a.free(real_p);
     }
 
     var rep = scanner.scanPathWithTrust(a, tree_path, .package, .{ .trusted_files = &trusted_files }) catch |err| switch (err) {
@@ -2576,6 +2742,9 @@ pub fn verifyPrebuiltTreeAgainstManifest(
         else => return error.InvalidReleaseMetadata,
     };
     defer rep.deinit();
+    var warnings: scanner.WarningPrinter = .{ .allocator = a };
+    defer warnings.deinit();
+    _ = try warnings.print(&rep, label);
     if (rep.high_count > 0) {
         for (rep.findings.items) |f| {
             if (f.severity == .high) {
@@ -2584,6 +2753,46 @@ pub fn verifyPrebuiltTreeAgainstManifest(
         }
         return error.InvalidReleaseMetadata;
     }
+}
+
+test "error-path: scanArchiveTree" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+    const exe = try binary_inspect.TestBuilders.buildSyntheticMachoAlloc(
+        a,
+        binary_inspect.CPU_TYPE_ARM64,
+        binary_inspect.MH_EXECUTE,
+        .{ .major = 15, .minor = 0, .patch = 0 },
+        true,
+        null,
+        &.{"/usr/lib/libSystem.B.dylib"},
+        &.{},
+    );
+    defer a.free(exe);
+    try tmp.dir.writeFile(io, .{ .sub_path = "qpk", .data = exe });
+    // Data that holds a match is only printed (#1928), and the same bytes in a script are refused.
+    const notes = "a.txt\x00\x00 sudo make install\n";
+    try tmp.dir.writeFile(io, .{ .sub_path = "notes.bin", .data = notes });
+    const native = [_][]const u8{ "qpk", "qpk", "bin/qpk" };
+    try scanArchiveTree(a, root, &native, "demo");
+    try tmp.dir.writeFile(io, .{ .sub_path = "notes.sh", .data = notes });
+    try std.testing.expectError(error.InvalidReleaseMetadata, scanArchiveTree(a, root, &native, "demo"));
+    try tmp.dir.deleteFile(io, "notes.sh");
+    try std.testing.expectError(error.InvalidReleaseMetadata, scanArchiveTree(a, root, &.{}, "demo"));
+
+    const runs = try qsgate.run(struct {
+        fn body(alloc: Allocator, path: []const u8, files: []const []const u8) !void {
+            try scanArchiveTree(alloc, path, files, "demo");
+        }
+    }.body, .{ root, @as([]const []const u8, &native) });
+    try std.testing.expect(runs >= 2);
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "extra", .data = exe });
+    try std.testing.expectError(error.InvalidReleaseMetadata, scanArchiveTree(a, root, &native, "demo"));
 }
 
 fn isMetalLibMagic(hdr: []const u8) bool {
@@ -3212,10 +3421,31 @@ test "release_fetch (#1641): prebuilt constraint matrix (min_os, gpu_families, a
     {
         var old_os = m5_host;
         old_os.os_version = "26.1";
+        const want_note = "ready-built package needs macOS 26.2 or newer (this machine runs macOS 26.1): building from source, needs Zig 0.17.1";
         var ch = (try qmeta.selectArchiveForHost(a, old_os, false)).?;
         defer ch.deinit(a);
         try std.testing.expect(!ch.asset.is_prebuilt);
-        try std.testing.expectEqualStrings(SOURCE_FALLBACK_NO_MATCH_NOTE, ch.selection_note);
+        try std.testing.expectEqualStrings(want_note, ch.selection_note);
+
+        // A replay of the default lock, which names no archive, does the same.
+        var replay = (try qmeta.selectLockedArchiveForHost(a, null, "qwen4", old_os, false)).?;
+        defer replay.deinit(a);
+        try std.testing.expect(!replay.asset.is_prebuilt);
+        try std.testing.expectEqualStrings(want_note, replay.selection_note);
+
+        // On the wrong GPU, a newer macOS would not help, so the note does not name it.
+        old_os.gpu_family = "apple9";
+        var other_gpu = (try qmeta.selectArchiveForHost(a, old_os, false)).?;
+        defer other_gpu.deinit(a);
+        try std.testing.expectEqualStrings(SOURCE_FALLBACK_NO_MATCH_NOTE, other_gpu.selection_note);
+
+        for ([_][]const u8{ "26.2", "26.2.1", "26.10", "27.0" }) |v| {
+            var new_os = m5_host;
+            new_os.os_version = v;
+            var ok = (try qmeta.selectArchiveForHost(a, new_os, false)).?;
+            defer ok.deinit(a);
+            try std.testing.expect(ok.asset.is_prebuilt);
+        }
     }
 
     // 3. Apple9 -> source fallback.
@@ -3768,6 +3998,84 @@ test "release_fetch (#1641): install Gate 3 verifyPrebuiltTreeAgainstManifest di
     );
     // Exact matching model ABI -> passes.
     try verifyPrebuiltTreeAgainstManifest(a, root_abs, &pkg_model, "macos", "arm64", "metal", .{ .engine_abi = 2, .model_abi = 3 }, .{ .engine_abi = 2, .model_abi = 3 }, "15.0", &mod_bins, "qwen4");
+}
+
+test "source_layout parsing and validateDeclaredClosureSubdir (#1807)" {
+    const gpa = std.testing.allocator;
+
+    // 1. normalizeRelativeSubdir single owner.
+    try std.testing.expectEqualStrings("packages/qsrv", manifest.normalizeRelativeSubdir("./packages/qsrv/").?);
+    try std.testing.expectEqualStrings("packages/qsrv", manifest.normalizeRelativeSubdir("packages/qsrv").?);
+    try std.testing.expectEqual(@as(?[]const u8, null), manifest.normalizeRelativeSubdir(""));
+    try std.testing.expectEqual(@as(?[]const u8, null), manifest.normalizeRelativeSubdir("./"));
+    try std.testing.expectEqual(@as(?[]const u8, null), manifest.normalizeRelativeSubdir("/etc/passwd"));
+    try std.testing.expectEqual(@as(?[]const u8, null), manifest.normalizeRelativeSubdir("packages/../other"));
+    try std.testing.expectEqual(@as(?[]const u8, null), manifest.normalizeRelativeSubdir("packages/.git/hooks"));
+
+    // 2. parseReleaseMetadataJsonAlloc accepts package_root, closure+source_subdir, and legacy omitted.
+    {
+        var m_pr = try parseReleaseMetadataJsonAlloc(gpa,
+            \\{"schema":1,"package":"demo","version":"0.1.0","tag":"demo-v0.1.0","commit":"0123456789abcdef0123456789abcdef01234567","source_archive":"demo-0.1.0-source.tar.gz","source_layout":"package_root","assets":[{"name":"demo-0.1.0-source.tar.gz","sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","kind":"source"}]}
+        );
+        defer m_pr.deinit(gpa);
+        try std.testing.expectEqual(@as(?SourceLayout, .package_root), m_pr.source_layout);
+        try std.testing.expectEqual(@as(?[]u8, null), m_pr.source_subdir);
+    }
+    {
+        var m_cl = try parseReleaseMetadataJsonAlloc(gpa,
+            \\{"schema":1,"package":"qsrv","version":"0.1.0","tag":"qsrv-v0.1.0","commit":"0123456789abcdef0123456789abcdef01234567","source_archive":"qsrv-0.1.0-source.tar.gz","source_layout":"closure","source_subdir":"./packages/quickserve/","assets":[{"name":"qsrv-0.1.0-source.tar.gz","sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","kind":"source"}]}
+        );
+        defer m_cl.deinit(gpa);
+        try std.testing.expectEqual(@as(?SourceLayout, .closure), m_cl.source_layout);
+        try std.testing.expectEqualStrings("packages/quickserve", m_cl.source_subdir.?);
+    }
+    {
+        var m_leg = try parseReleaseMetadataJsonAlloc(gpa,
+            \\{"schema":1,"package":"demo","version":"0.1.0","tag":"demo-v0.1.0","commit":"0123456789abcdef0123456789abcdef01234567","source_archive":"demo-0.1.0-source.tar.gz","assets":[{"name":"demo-0.1.0-source.tar.gz","sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","kind":"source"}]}
+        );
+        defer m_leg.deinit(gpa);
+        try std.testing.expectEqual(@as(?SourceLayout, null), m_leg.source_layout);
+        try std.testing.expectEqual(@as(?[]u8, null), m_leg.source_subdir);
+    }
+
+    // 3. Invalid source_layout / source_subdir combinations fail closed.
+    for ([_][]const u8{
+        // Unsupported source_layout value
+        \\{"schema":1,"package":"demo","version":"0.1.0","tag":"demo-v0.1.0","commit":"0123456789abcdef0123456789abcdef01234567","source_archive":"demo-0.1.0-source.tar.gz","source_layout":"repo_root","source_subdir":"packages/demo","assets":[{"name":"demo-0.1.0-source.tar.gz","sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","kind":"source"}]}
+        ,
+        // package_root with source_subdir
+        \\{"schema":1,"package":"demo","version":"0.1.0","tag":"demo-v0.1.0","commit":"0123456789abcdef0123456789abcdef01234567","source_archive":"demo-0.1.0-source.tar.gz","source_layout":"package_root","source_subdir":"packages/demo","assets":[{"name":"demo-0.1.0-source.tar.gz","sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","kind":"source"}]}
+        ,
+        // closure missing source_subdir
+        \\{"schema":1,"package":"demo","version":"0.1.0","tag":"demo-v0.1.0","commit":"0123456789abcdef0123456789abcdef01234567","source_archive":"demo-0.1.0-source.tar.gz","source_layout":"closure","assets":[{"name":"demo-0.1.0-source.tar.gz","sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","kind":"source"}]}
+        ,
+        // closure with traversal source_subdir
+        \\{"schema":1,"package":"demo","version":"0.1.0","tag":"demo-v0.1.0","commit":"0123456789abcdef0123456789abcdef01234567","source_archive":"demo-0.1.0-source.tar.gz","source_layout":"closure","source_subdir":"../escape","assets":[{"name":"demo-0.1.0-source.tar.gz","sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","kind":"source"}]}
+        ,
+        // source_subdir without source_layout
+        \\{"schema":1,"package":"demo","version":"0.1.0","tag":"demo-v0.1.0","commit":"0123456789abcdef0123456789abcdef01234567","source_archive":"demo-0.1.0-source.tar.gz","source_subdir":"packages/demo","assets":[{"name":"demo-0.1.0-source.tar.gz","sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","kind":"source"}]}
+        ,
+    }) |bad_json| {
+        try std.testing.expectError(error.InvalidReleaseMetadata, parseReleaseMetadataJsonAlloc(gpa, bad_json));
+    }
+
+    // 4. validateDeclaredClosureSubdir enforces matching normalized subdirs.
+    try std.testing.expectEqualStrings(
+        "packages/quickserve",
+        try validateDeclaredClosureSubdir("qsrv-v0.1.0", "my-alias", "./packages/quickserve/", "packages/quickserve"),
+    );
+    try std.testing.expectError(
+        error.InvalidReleaseMetadata,
+        validateDeclaredClosureSubdir("qsrv-v0.1.0", "qsrv", null, "packages/quickserve"),
+    );
+    try std.testing.expectError(
+        error.InvalidReleaseMetadata,
+        validateDeclaredClosureSubdir("qsrv-v0.1.0", "qsrv", "packages/wrong", "packages/quickserve"),
+    );
+    try std.testing.expectError(
+        error.InvalidReleaseMetadata,
+        validateDeclaredClosureSubdir("qsrv-v0.1.0", "qsrv", "packages/quickserve", "../bad"),
+    );
 }
 
 test "parseReleaseMetadataJsonAlloc (#1810): refuses +build and >128-char version or asset names" {

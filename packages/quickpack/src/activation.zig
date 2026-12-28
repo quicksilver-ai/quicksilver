@@ -1641,19 +1641,13 @@ pub const Generation = struct {
     }
 
     /// Single owner of project store removal (`qpk clean`).
-    /// Acquires exclusive `LOCK_EX` BEFORE discarding any pending journal and holds it
-    /// until trashing live and sweeping `.trash-*` complete.
+    /// The caller holds the exclusive project lock.
     pub fn clearProject(allocator: Allocator, io: std.Io, cfg: JournalConfig) !void {
         var arena = std.heap.ArenaAllocator.init(allocator);
         defer arena.deinit();
         const a = arena.allocator();
 
-        const history_path = try cfg.historyPathAlloc(a);
         const live_path = try cfg.livePathAlloc(a);
-
-        // Acquire exclusive project lock FIRST (before touching pending/journal or live store).
-        var lock_h = try project_lock.acquireWrite(a, cfg.anchor_fd, cfg.history_rel, history_path);
-        defer lock_h.release();
 
         try discardPendingJournal(allocator, io, cfg);
 
@@ -1824,6 +1818,8 @@ test "error-path: checkSymlinkSlot, trashSlot, sweepTrash, Generation.clearProje
                     .marker_name = ".qpk-lock",
                     .verify_fn = Dummy.verify,
                 };
+                var held = try project_lock.acquireWrite(std.testing.allocator, cfg.anchor_fd, cfg.history_rel, cfg.history_rel);
+                defer held.release();
                 try Generation.clearProject(a, io_h, cfg);
             }
         }

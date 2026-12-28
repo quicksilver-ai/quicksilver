@@ -258,6 +258,14 @@ pub fn isGgufOutputPath(out_path: []const u8) bool {
     return std.mem.endsWith(u8, out_path, ".gguf");
 }
 
+/// The model name for `general.name`: the name of the input file without its folder and without `.safetensors`.
+/// A folder in it would publish a local path, and the output would depend on how the path was typed (#1879).
+pub fn modelNameFromPath(in_path: []const u8) []const u8 {
+    const base = in_path[if (std.mem.lastIndexOfAny(u8, in_path, "/\\")) |i| i + 1 else 0..];
+    const ext = ".safetensors";
+    return if (base.len > ext.len and std.mem.endsWith(u8, base, ext)) base[0 .. base.len - ext.len] else base;
+}
+
 /// Validate `qquant convert` target path and plan options.
 /// GGUF conversion emits a single uniform format and does not apply per-tensor plans,
 /// so passing `--plan` with a `.gguf` output path fails closed instead of silently
@@ -269,6 +277,17 @@ pub fn validateConvertOptions(
     if (plan != null and isGgufOutputPath(out_path)) {
         return error.PlanUnsupportedForGguf;
     }
+}
+
+/// The first format that `format` or `plan` asks for and `qquant convert` does not write.
+/// These are the HINT formats: their rows do not match what the served kernels read (#1895).
+pub fn unsupportedConvertFormat(plan: ?plans.QuantPlan, format: ?qf.QuantFormat) ?qf.QuantFormat {
+    if (format) |f| if (qf.grid.isHintFormat(f)) return f;
+    if (plan) |p| {
+        if (qf.grid.isHintFormat(p.default_format)) return p.default_format;
+        for (p.rules) |r| if (qf.grid.isHintFormat(r.format)) return r.format;
+    }
+    return null;
 }
 
 pub const ConvertReport = struct {

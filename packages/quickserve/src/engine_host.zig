@@ -14,6 +14,7 @@
 const std = @import("std");
 const pb = @import("plugin_boundary");
 const qe = @import("quickengine");
+const quickplan = qe.quickplan;
 const diag = @import("diag.zig");
 
 const Allocator = std.mem.Allocator;
@@ -23,6 +24,7 @@ pub const MAX_OPEN_WHY_BYTES: usize = qe.MAX_VERDICT_WHY_BYTES;
 pub const OpenError = error{
     InvalidEngineAbi,
     UnsupportedThreading,
+    HostOsTooOld,
     EngineLoadFailed,
     EngineSymbolNotFound,
     EngineOpenFailed,
@@ -413,12 +415,18 @@ pub const EngineLibrary = struct {
     /// Set before the first call into the library. From then on it stays loaded until the process ends.
     code_ran: bool = false,
 
+    /// Why the last `load` on this thread failed, or empty.
+    pub const lastLoadError = pb.lastOpenError;
+
     pub fn load(allocator: Allocator, lib_path: []const u8, io_opt: ?std.Io) OpenError!EngineLibrary {
         const t0: i128 = if (io_opt) |io| std.Io.Clock.awake.now(io).nanoseconds else 0;
         if (std.mem.indexOfScalar(u8, lib_path, 0) != null) return error.EngineLoadFailed;
         const path_z = try allocator.dupeSentinel(u8, lib_path, 0);
         defer allocator.free(path_z);
-        const image = pb.open(path_z) catch return error.EngineLoadFailed;
+        const image = pb.open(path_z) catch |err| return switch (err) {
+            error.HostOsTooOld => error.HostOsTooOld,
+            else => error.EngineLoadFailed,
+        };
         const t1: i128 = if (io_opt) |io| std.Io.Clock.awake.now(io).nanoseconds else 0;
         return .{ .image = image, .dlopen_ns = @max(t1 - t0, 0) };
     }
@@ -522,22 +530,10 @@ pub const EngineHost = struct {
         var verdict: qe.Verdict = .{};
 
         // Preflight check BEFORE calling `table.open` (#1028).
-        if (cfg.memory_budget > 0) {
+        if (quickplan.budgetFromOpen(cfg.memory_budget)) |budget| {
             var est_bytes: u64 = 0;
             const lbv = qe.Verdict.accept(table.load_bytes.?(&open_args, &est_bytes));
-            if (lbv.isOk() and est_bytes > cfg.memory_budget) {
-                host_state.opening.store(false, .release);
-                if (out_verdict) |ov| {
-                    var msg_buf: [256]u8 = undefined;
-                    const msg = std.fmt.bufPrint(
-                        &msg_buf,
-                        "model load_bytes ({d} bytes) exceeds memory_budget ({d} bytes)",
-                        .{ est_bytes, cfg.memory_budget },
-                    ) catch "model load_bytes exceeds memory_budget";
-                    ov.* = qe.Verdict.named(.failed, msg);
-                }
-                return error.EngineOpenFailed;
-            }
+            if (lbv.isOk()) try refuseOverBudget(.before_open, est_bytes,budget, host_state, out_verdict);
         }
 
         const handle = table.open.?(&open_args, &raw_info, &verdict) orelse {
@@ -567,6 +563,14 @@ pub const EngineHost = struct {
                 ov.* = qe.Verdict.refuse(.unsupported, "quickserve requires Threading.own_thread engine");
             }
             return error.UnsupportedThreading;
+        }
+
+        // What the engine reserved counts, not what it said before (#1869). quickengine's runtime checks this too, but an engine
+        // can bring its own runtime. A v1 plugin is not checked: it reports measured counters, not what it reserved.
+        if (quickplan.budgetFromOpen(cfg.memory_budget)) |budget| {
+            var mem: qe.Memory = .{};
+            table.memory.?(handle, &mem);
+            try refuseOverBudget(.after_open, mem.active +| mem.cache, budget, host_state, out_verdict);
         }
 
         const chosen_name: []const u8 = blk: {
@@ -599,6 +603,15 @@ pub const EngineHost = struct {
         };
     }
 
+    /// Refuses the open if the engine needs more memory than the budget. After open, the caller's `errdefer` closes the engine.
+    fn refuseOverBudget(check: quickplan.BudgetCheck, bytes: u64, budget: u64, host_state: *HostCallbackState, out_verdict: ?*qe.Verdict) OpenError!void {
+        var msg: quickplan.MessageBuffer = undefined;
+        const why = quickplan.overBudget(check, bytes, budget, &msg) orelse return;
+        host_state.opening.store(false, .release);
+        if (out_verdict) |ov| ov.* = qe.Verdict.named(.failed, why);
+        return error.EngineOpenFailed;
+    }
+
     fn openValidatedV1Compat(
         allocator: Allocator,
         v1_tbl: qe.v1.Engine,
@@ -628,22 +641,10 @@ pub const EngineHost = struct {
 
         const v1_open = V1CompatAdapter.toV1Open(cfg, &host_state.v1_host_cb);
 
-        if (cfg.memory_budget > 0) {
+        if (quickplan.budgetFromOpen(cfg.memory_budget)) |budget| {
             var est_bytes: u64 = 0;
             const lbv = V1CompatAdapter.copyVerdict(v1_tbl.load_bytes.?(&v1_open, &est_bytes));
-            if (lbv.isOk() and est_bytes > cfg.memory_budget) {
-                host_state.opening.store(false, .release);
-                if (out_verdict) |ov| {
-                    var msg_buf: [256]u8 = undefined;
-                    const msg = std.fmt.bufPrint(
-                        &msg_buf,
-                        "model load_bytes ({d} bytes) exceeds memory_budget ({d} bytes)",
-                        .{ est_bytes, cfg.memory_budget },
-                    ) catch "model load_bytes exceeds memory_budget";
-                    ov.* = qe.Verdict.named(.failed, msg);
-                }
-                return error.EngineOpenFailed;
-            }
+            if (lbv.isOk()) try refuseOverBudget(.before_open, est_bytes,budget, host_state, out_verdict);
         }
 
         var raw_v1_info: qe.v1.Info = .{};
@@ -949,23 +950,6 @@ pub const EngineHost = struct {
                     .waiting = s1.waiting,
                     .decode_tps = s1.decode_tps,
                     .prefill_tps = s1.prefill_tps,
-                };
-            },
-        }
-        return out;
-    }
-
-    pub fn memory(self: *const EngineHost) qe.Memory {
-        var out: qe.Memory = .{};
-        switch (self.dispatch) {
-            .v2 => |t| t.memory.?(self.handle, &out),
-            .v1_compat => |a| {
-                var m1: qe.v1.Memory = .{};
-                a.table.memory.?(self.handle, &m1);
-                out = .{
-                    .active = m1.active,
-                    .cache = m1.cache,
-                    .peak = m1.peak,
                 };
             },
         }

@@ -465,7 +465,13 @@ pub fn main(init: std.process.Init) !void {
             var engine_library: ?qs.EngineLibrary = null;
             if (engine_lib_path) |lib_p| {
                 engine_library = qs.EngineLibrary.load(gpa, lib_p, io) catch |err| {
-                    std.debug.print("qsrv: failed to open engine '{s}' ({s})\n", .{ lib_p, @errorName(err) });
+                    const why = qs.EngineLibrary.lastLoadError();
+                    if (err == error.HostOsTooOld) {
+                        std.debug.print("qsrv: engine '{s}' {s}\n", .{ lib_p, why });
+                    } else {
+                        std.debug.print("qsrv: failed to open engine '{s}' ({s})\n", .{ lib_p, @errorName(err) });
+                        if (why.len > 0) std.debug.print("qsrv: dlopen: {s}\n", .{why});
+                    }
                     std.process.exit(1);
                 };
                 var schema = readOptionsSchemaOrExit(gpa, &engine_library.?, lib_p);

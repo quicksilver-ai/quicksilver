@@ -123,6 +123,17 @@ pub fn fallbackBinDirHasZig(
     return dirHasExecutableZig(allocator, fb);
 }
 
+/// The `PATH` of a build if `zig` is only in `fallback_bin_dir`, else null. The path is part of each
+/// build key, so every command that computes a key must take it from here.
+pub fn buildPathWithFallback(
+    allocator: Allocator,
+    base_path: []const u8,
+    fallback_bin_dir: ?[]const u8,
+) Allocator.Error!?[]u8 {
+    if (!try fallbackBinDirHasZig(allocator, base_path, fallback_bin_dir)) return null;
+    return try std.fmt.allocPrint(allocator, "{s}:{s}", .{ fallback_bin_dir.?, base_path });
+}
+
 /// Checks `zig version` via `tools.zig` on `PATH`, falling back to `fallback_bin_dir`
 /// (`$HOME/.local/bin` / `QPK_INSTALL_DIR`) when `zig` is not yet on `PATH`.
 /// Fails closed BEFORE any download or build when `zig` is missing or has the wrong version.
@@ -149,7 +160,7 @@ pub fn ensurePinnedZig(
     return error.ZigToolchainMissing;
 }
 
-test "error-path: ensurePinnedZig, checkZigVersionWithEnv, dirHasExecutableZig, pathHasExecutableZig, fallbackBinDirHasZig" {
+test "error-path: ensurePinnedZig, checkZigVersionWithEnv, dirHasExecutableZig, pathHasExecutableZig, fallbackBinDirHasZig, buildPathWithFallback" {
     const a = std.testing.allocator;
     const io = std.testing.io;
 
@@ -193,12 +204,17 @@ test "error-path: ensurePinnedZig, checkZigVersionWithEnv, dirHasExecutableZig, 
         try ensurePinnedZig(a, io, .{ .path_override = empty_bin }, good_dir),
     );
 
+    try std.testing.expect(try buildPathWithFallback(a, good_dir, good_dir) == null);
+
     // 4. Matching zig version on PATH -> on_path (+ qsgate.run OOM coverage)
     const runs = try qsgate.run(struct {
         fn body(alloc: Allocator, io_arg: std.Io, path_dir: []const u8) !void {
             _ = try dirHasExecutableZig(alloc, path_dir);
             _ = try pathHasExecutableZig(alloc, path_dir);
             _ = try fallbackBinDirHasZig(alloc, path_dir, path_dir);
+            const build_path = try buildPathWithFallback(alloc, "/nonexistent-bin", path_dir) orelse return error.OutOfMemory;
+            defer alloc.free(build_path);
+            try std.testing.expect(std.mem.startsWith(u8, build_path, path_dir) and std.mem.endsWith(u8, build_path, ":/nonexistent-bin"));
             try checkZigVersionWithEnv(alloc, io_arg, .{ .path_override = path_dir });
             const loc = try ensurePinnedZig(alloc, io_arg, .{ .path_override = path_dir }, null);
             try std.testing.expectEqual(FoundLocation.on_path, loc);

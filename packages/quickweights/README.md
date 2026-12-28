@@ -14,7 +14,7 @@ A Safetensors file whose tensor byte ranges overlap, have gaps, start after byte
 
 ## Install with qpk
 
-`qpk` cannot install this package yet: its `quickpack.yaml` asks for versions of other packages, and none are published ([#1784](https://github.com/quicksilver-ai/quicksilver/issues/1784)). Use a copy of the repository, as this page shows.
+`qpk` does not install this package on its own: it is an internal part of this repository. Use a copy of the repository, as this page shows.
 
 ## Example: convert a weight
 
@@ -94,7 +94,7 @@ All of them are in [src/root.zig](src/root.zig).
 | `validateSafetensorsHeader` | Checks the shape and type of a tensor in the file before you read it. |
 | `materializeFromSafetensorsBytes` | Reads the bytes from the file and writes them in the described form. |
 | `materializeHostF32` | The same for numbers that are `f32` before and after. |
-| `BufferPlan(max)` | One list of GPU buffers for both the size and the allocation. `exactBytes` gives the memory that they need at most. |
+| `BufferPlan(max)` | One list of GPU buffers for both the size and the allocation. `exactBytes` gives the memory that they use in an arena. |
 
 ## Errors and limits
 

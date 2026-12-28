@@ -26,7 +26,7 @@
 
 const std = @import("std");
 
-pub const json = @import("json.zig");
+pub const json = @import("qs_json.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -2239,5 +2239,5 @@ pub fn writeScalar(w: anytype, s: []const u8) !void {
 }
 
 test {
-    _ = @import("json.zig");
+    _ = @import("qs_json.zig");
 }

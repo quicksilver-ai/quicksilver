@@ -155,7 +155,7 @@ test "op_contract T1R: ext/llm ops refuse invalid args, forbidden overlaps, and 
             .max_slots = 4,
             .num_pages = 4,
             .page_size = 4,
-            .bytes_per_page = 1024,
+            .bytes_per_page = try quickllm.kv_pool.KvPool.bytesPerPage(.{ .num_layers = 1, .num_kv_heads = 1, .head_dim = 8 }, 4),
             .state_kinds = .attention_only,
             .enforce_owner_thread = true,
         });
@@ -273,7 +273,7 @@ test "op_contract T1R: ext/llm ops refuse invalid args, forbidden overlaps, and 
             .max_slots = 2,
             .num_pages = 4,
             .page_size = 4,
-            .bytes_per_page = 1024,
+            .bytes_per_page = try quickllm.kv_pool.KvPool.bytesPerPage(.{ .num_layers = 1, .num_kv_heads = 1, .head_dim = 8 }, 4),
             .state_kinds = .attention_only,
             .enforce_owner_thread = true,
         });
@@ -286,7 +286,7 @@ test "op_contract T1R: ext/llm ops refuse invalid args, forbidden overlaps, and 
         }));
         try std.testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
         // Ledger remains cleanly unbound because KvPool.init refused before allocating or binding.
-        try cuda_ledger.checkBindPool(cuda_ctx.queueId());
+        try cuda_ledger.checkBindPool(cuda_ctx.queueId(), cuda_ledger.config().bytes_per_page);
         try cuda_ledger.close();
 
         // Direct route-level CUDA 0-dispatch checks for the 3 paged KV kernels (N5 / T1R).
@@ -565,7 +565,7 @@ test "#409 K11: Ledger refuses a second KvPool (live or after pool1.deinit)" {
         .max_slots = 4,
         .num_pages = 4,
         .page_size = 4,
-        .bytes_per_page = 1024,
+        .bytes_per_page = try quickllm.kv_pool.KvPool.bytesPerPage(.{ .num_layers = 1, .num_kv_heads = 1, .head_dim = 8 }, 4),
         .state_kinds = .attention_only,
         .enforce_owner_thread = true,
     });
@@ -588,6 +588,12 @@ test "#409 K11: Ledger refuses a second KvPool (live or after pool1.deinit)" {
         .num_kv_heads = 1,
         .head_dim = 8,
         .dtype = .float32,
+    }));
+    // The ledger counts pages of one layer, so a pool with two layers is refused (#1869).
+    try std.testing.expectError(quickcache.Error.InvalidConfig, quickllm.kv_pool.KvPool.init(alloc, &kv_ctx, &ledger, .{
+        .num_layers = 2,
+        .num_kv_heads = 1,
+        .head_dim = 8,
     }));
     try std.testing.expect(!ledger.pool_bound);
 
@@ -660,7 +666,7 @@ test "#409 K12: KvPool.close and deinitChecked refuse while live or capture Step
         .max_slots = 2,
         .num_pages = 4,
         .page_size = 4,
-        .bytes_per_page = 1024,
+        .bytes_per_page = try quickllm.kv_pool.KvPool.bytesPerPage(.{ .num_layers = 1, .num_kv_heads = 1, .head_dim = 8 }, 4),
         .state_kinds = .attention_only,
         .enforce_owner_thread = true,
     });

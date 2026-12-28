@@ -565,9 +565,9 @@ pub const TABLE = [_]VarSpec{
         .os_standard = true,
         .images = .{ .qpk = true },
         .default_path = null,
-        .grammar_hint = "absolute path (if relative, qpk skips the start-file edit and prints a note)",
+        .grammar_hint = "absolute path (if relative: config/trust dir falls back to `$HOME/.config/qpk`; fish start-file edit is skipped with a note)",
         .consumer = "packages/quickpack/src/bin_links.zig + home_env.zig",
-        .doc = "Optional XDG config directory honored by `qpk` for `$XDG_CONFIG_HOME/qpk/{config.yaml,allowed_signers}` and `$XDG_CONFIG_HOME/fish/conf.d/qpk.fish`.",
+        .doc = "Optional XDG config directory honored by `qpk` for `$XDG_CONFIG_HOME/qpk/{config.yaml,allowed_signers}` (falls back to `$HOME/.config/qpk` when unset or relative) and `$XDG_CONFIG_HOME/fish/conf.d/qpk.fish` (skipped with a note when relative).",
     },
     .{
         .id = .qpk_github_api_url,
