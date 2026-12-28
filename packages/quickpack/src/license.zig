@@ -624,6 +624,7 @@ fn classifySingleSpdx(raw: []const u8) LicenseCategory {
         "BlueOak-1.0.0",
         "NCSA",
         "PostgreSQL",
+        "PSF-2.0",
         "JSON",
     };
     for (permissive_ids) |id| {
@@ -748,7 +749,69 @@ const FingerprintFixed = struct {
     }
 };
 
+/// The licence of CPython 3.14, from "A. HISTORY OF THE SOFTWARE" to its end. Its terms for Python 1.6.1 name
+/// the GNU General Public License, and the PSF licence is "version 2", so the phrases below read it as GPL-2.0
+/// (#2030). `zig build qpk-short-names-scan` compares it with the file in packages/quickserve.
+const CPYTHON_LICENSE: KnownText = .{
+    .first = "A. HISTORY OF THE SOFTWARE",
+    .len = 13269,
+    .sha256 = "0c51d5d4bc18f7e75d1e084ee4f0d781f60f1edd3183726c2c3c8452505e12c9".*,
+};
+
+/// Whether `text` is the licence of CPython and nothing else.
+pub fn isCpythonLicense(text: []const u8) bool {
+    const known = CPYTHON_LICENSE.find(text) orelse return false;
+    return known.start == 0 and std.mem.trim(u8, text[known.end..], " \t\r\n").len == 0;
+}
+
+/// A licence that is known by its whole text: the words with one space between them, by length and SHA-256.
+const KnownText = struct {
+    /// How the text begins.
+    first: []const u8,
+    len: usize,
+    sha256: [64]u8,
+
+    /// The bytes of `text` that are this licence, whatever its line breaks and indentation.
+    fn find(self: *const KnownText, text: []const u8) ?struct { start: usize, end: usize } {
+        const at = indexOfIgnoreCase(text, self.first) orelse return null;
+        var hash = std.crypto.hash.sha2.Sha256.init(.{});
+        var n: usize = 0;
+        var words = std.mem.tokenizeAny(u8, text[at..], " \t\r\n");
+        while (words.next()) |word| {
+            if (n > 0) {
+                hash.update(" ");
+                n += 1;
+            }
+            hash.update(word);
+            n += word.len;
+            if (n >= self.len) break;
+        }
+        const digest = std.fmt.bytesToHex(hash.finalResult(), .lower);
+        if (n != self.len or !std.mem.eql(u8, &digest, &self.sha256)) return null;
+        return .{ .start = at, .end = at + words.index };
+    }
+};
+
 fn fingerprintAllLicenseTextsFixed(text: []const u8) FingerprintFixed {
+    return fingerprintAroundPsf(&CPYTHON_LICENSE, text);
+}
+
+fn fingerprintAroundPsf(psf: *const KnownText, text: []const u8) FingerprintFixed {
+    const known = psf.find(text) orelse return fingerprintPhrases(text);
+    // Everything before and after the known text counts as usual. Copyleft first, as in `fingerprintPhrases`.
+    const before = fingerprintPhrases(text[0..known.start]);
+    const after = fingerprintPhrases(text[known.end..]);
+    var out: FingerprintFixed = .{};
+    for ([_]*const FingerprintFixed{ &before, &after }) |part| {
+        for (part.items[0..part.len]) |id| if (classifySpdx(id) != .permissive) out.appendUnique(id);
+    }
+    for (before.items[0..before.len]) |id| out.appendUnique(id);
+    out.appendUnique("PSF-2.0");
+    for (after.items[0..after.len]) |id| out.appendUnique(id);
+    return out;
+}
+
+fn fingerprintPhrases(text: []const u8) FingerprintFixed {
     var out: FingerprintFixed = .{};
 
     if (containsIgnoreCase(text, "Server Side Public License")) {
@@ -3106,6 +3169,47 @@ test "error-path: checkPackageTree, declaredLicenseAt" {
         }
     }.runDecl, .{root});
     try std.testing.expect(runs_decl >= 2);
+}
+
+test "#2030: a licence that is known by its whole text is PSF-2.0, and a GPL text beside it still counts" {
+    const a = std.testing.allocator;
+    // Reads as GPL-2.0 by its phrases, like the licence of CPython. That file is not in this package.
+    const real = "A. SAMPLE TERMS\nThe GNU General Public License,\n\n  version 2, is named here, royalty-free.\n";
+    const words = "A. SAMPLE TERMS The GNU General Public License, version 2, is named here, royalty-free.";
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(words, &digest, .{});
+    const sample: KnownText = .{ .first = "A. SAMPLE", .len = words.len, .sha256 = std.fmt.bytesToHex(digest, .lower) };
+
+    const gpl = "\nGNU GENERAL PUBLIC LICENSE\nVersion 2, June 1991\n";
+    const indented = try std.mem.replaceOwned(u8, a, real, "\n", "\r\n    ");
+    defer a.free(indented);
+    const gpl_after = try std.mem.concat(a, u8, &.{ real, gpl });
+    defer a.free(gpl_after);
+    const gpl_before = try std.mem.concat(a, u8, &.{ gpl, real });
+    defer a.free(gpl_before);
+    const mit_before = try std.mem.concat(a, u8, &.{ "MIT License\n\n", real });
+    defer a.free(mit_before);
+    const changed = try std.mem.replaceOwned(u8, a, real, "royalty-free", "royalty-fine");
+    defer a.free(changed);
+    const one_sentence = "PYTHON SOFTWARE FOUNDATION LICENSE VERSION 2\nmaterial that was previously distributed under the GNU General Public License (GPL), the law\n";
+    for ([_]struct { []const u8, []const []const u8 }{
+        .{ real, &.{"PSF-2.0"} },
+        .{ indented, &.{"PSF-2.0"} },
+        .{ mit_before, &.{ "MIT", "PSF-2.0" } },
+        .{ gpl_after, &.{ "GPL-2.0", "PSF-2.0" } },
+        .{ gpl_before, &.{ "GPL-2.0", "PSF-2.0" } },
+        // One word differs at the same length, or only one sentence is there: the usual phrases decide.
+        .{ changed, &.{"GPL-2.0"} },
+        .{ one_sentence, &.{"GPL-2.0"} },
+    }, 0..) |case, i| {
+        errdefer std.debug.print("case {d}\n", .{i});
+        const got = fingerprintAroundPsf(&sample, case[0]);
+        try std.testing.expectEqual(case[1].len, got.len);
+        for (case[1], got.items[0..got.len]) |want, id| try std.testing.expectEqualStrings(want, id);
+    }
+    try std.testing.expectEqual(LicenseCategory.permissive, classifySpdx("PSF-2.0"));
+    try std.testing.expect(!isCpythonLicense(real));
+    try std.testing.expect(!isCpythonLicense(""));
 }
 
 test "cleanSpdxRest terminates string-literal SPDX headers while failing closed on unknown/nc/multi-license lines" {
