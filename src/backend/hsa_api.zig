@@ -132,6 +132,7 @@ pub const PACKET_HEADER_TYPE_SHIFT: u4 = 0;
 pub const PACKET_HEADER_BARRIER_SHIFT: u4 = 8;
 pub const PACKET_HEADER_SCACQUIRE_SHIFT: u4 = 9;
 pub const PACKET_HEADER_SCRELEASE_SHIFT: u4 = 11;
+pub const FENCE_SCOPE_AGENT: u16 = 1;
 pub const FENCE_SCOPE_SYSTEM: u16 = 2;
 pub const SETUP_DIMENSIONS_SHIFT: u4 = 0;
 
@@ -241,17 +242,24 @@ pub const HsaRuntime = struct {
     hsa_signal_wait_scacquire: *const fn (Signal, SignalCondition, i64, u64, WaitState) callconv(.c) i64,
 };
 
+/// Build the 32-bit AQL `(header | (setup << 16))` word for a kernel dispatch packet with
+/// explicit acquire/release fence scopes (`FENCE_SCOPE_AGENT` for internal dispatches,
+/// `FENCE_SCOPE_SYSTEM` at host-boundary command-buffer entry/exit).
+pub fn buildDispatchFullHeaderWithScope(dimensions: u16, barrier: bool, scacquire: u16, screlease: u16) u32 {
+    const barrier_bit: u16 = if (barrier) (@as(u16, 1) << PACKET_HEADER_BARRIER_SHIFT) else 0;
+    const hdr: u16 = (PACKET_TYPE_KERNEL_DISPATCH << PACKET_HEADER_TYPE_SHIFT) |
+        barrier_bit |
+        (scacquire << PACKET_HEADER_SCACQUIRE_SHIFT) |
+        (screlease << PACKET_HEADER_SCRELEASE_SHIFT);
+    const setup: u16 = dimensions << SETUP_DIMENSIONS_SHIFT;
+    return @as(u32, hdr) | (@as(u32, setup) << 16);
+}
+
 /// Build the 32-bit AQL `(header | (setup << 16))` word for a kernel dispatch packet.
 /// Uses system-scope acquire/release fences so host-written kernargs and buffers are visible
 /// to the GPU and GPU writes are visible to the host upon completion signal.
 pub fn buildDispatchFullHeader(dimensions: u16, barrier: bool) u32 {
-    const barrier_bit: u16 = if (barrier) (@as(u16, 1) << PACKET_HEADER_BARRIER_SHIFT) else 0;
-    const hdr: u16 = (PACKET_TYPE_KERNEL_DISPATCH << PACKET_HEADER_TYPE_SHIFT) |
-        barrier_bit |
-        (FENCE_SCOPE_SYSTEM << PACKET_HEADER_SCACQUIRE_SHIFT) |
-        (FENCE_SCOPE_SYSTEM << PACKET_HEADER_SCRELEASE_SHIFT);
-    const setup: u16 = dimensions << SETUP_DIMENSIONS_SHIFT;
-    return @as(u32, hdr) | (@as(u32, setup) << 16);
+    return buildDispatchFullHeaderWithScope(dimensions, barrier, FENCE_SCOPE_SYSTEM, FENCE_SCOPE_SYSTEM);
 }
 
 /// Build the 32-bit AQL header word for a barrier-AND packet with `barrier = 1`

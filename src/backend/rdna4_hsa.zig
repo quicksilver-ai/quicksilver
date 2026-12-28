@@ -223,7 +223,7 @@ const Device = struct {
     }
 
     fn findRegisteredArchive(d: *Device, source_sha256: [32]u8, mode: MathMode) ?*LoadedArchive {
-        const want_mode: i32 = @intFromEnum(mode);
+        const want_mode: i32 = @backingInt(mode);
         _ = std.c.pthread_mutex_lock(&d.mu);
         defer _ = std.c.pthread_mutex_unlock(&d.mu);
         for (d.entries.items) |e| {
@@ -477,7 +477,12 @@ const Stream = struct {
     refs: Ref = .init(1),
     d: *Device,
     queue: *hsa.Queue,
+    /// Guards AQL ring publication (held across a streaming command buffer from begin to commit/dispose).
     submit_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER,
+    /// Non-zero thread tag of the thread currently holding `submit_mu` for an open streaming CB (0 = none).
+    stream_owner_tid: std.atomic.Value(u64) = .init(0),
+    /// Leaf mutex guarding `free_slabs` and `free_signals` (never taken in reverse order with `submit_mu`).
+    pool_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER,
     free_slabs: std.ArrayList(KernargSlab) = .empty,
     free_signals: std.ArrayList(hsa.Signal) = .empty,
     copy_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER,
@@ -485,7 +490,14 @@ const Stream = struct {
     copy_stage_cap: usize = 0,
     copy_sig: ?hsa.Signal = null,
 
-    fn acquireKernargSlabLocked(s: *Stream, min_bytes: usize) Error!KernargSlab {
+    fn currentThreadTag() u64 {
+        const raw: u64 = @intCast(std.Thread.getCurrentId());
+        return if (raw == 0) std.math.maxInt(u64) else raw;
+    }
+
+    fn acquireKernargSlab(s: *Stream, min_bytes: usize) Error!KernargSlab {
+        _ = std.c.pthread_mutex_lock(&s.pool_mu);
+        defer _ = std.c.pthread_mutex_unlock(&s.pool_mu);
         // Best-fit reuse of an idle kernarg slab on this stream (0 ROCr allocs in steady state).
         var best_idx: ?usize = null;
         var best_cap: usize = std.math.maxInt(usize);
@@ -506,7 +518,9 @@ const Stream = struct {
         return .{ .ptr = ptr.?, .cap = cap };
     }
 
-    fn releaseKernargSlabLocked(s: *Stream, slab: KernargSlab) void {
+    fn releaseKernargSlab(s: *Stream, slab: KernargSlab) void {
+        _ = std.c.pthread_mutex_lock(&s.pool_mu);
+        defer _ = std.c.pthread_mutex_unlock(&s.pool_mu);
         if (s.free_slabs.items.len < STREAM_MAX_POOLED_SLABS) {
             s.free_slabs.append(alloc, slab) catch {
                 _ = s.d.rt.hsa_memory_free(slab.ptr);
@@ -516,7 +530,9 @@ const Stream = struct {
         }
     }
 
-    fn acquireSignalLocked(s: *Stream) Error!hsa.Signal {
+    fn acquireSignal(s: *Stream) Error!hsa.Signal {
+        _ = std.c.pthread_mutex_lock(&s.pool_mu);
+        defer _ = std.c.pthread_mutex_unlock(&s.pool_mu);
         if (s.free_signals.items.len > 0) {
             const sig = s.free_signals.pop().?;
             s.d.rt.hsa_signal_store_screlease(sig, 1);
@@ -529,7 +545,9 @@ const Stream = struct {
         return sig;
     }
 
-    fn releaseSignalLocked(s: *Stream, sig: hsa.Signal) void {
+    fn releaseSignal(s: *Stream, sig: hsa.Signal) void {
+        _ = std.c.pthread_mutex_lock(&s.pool_mu);
+        defer _ = std.c.pthread_mutex_unlock(&s.pool_mu);
         if (s.free_signals.items.len < STREAM_MAX_POOLED_SIGNALS) {
             s.free_signals.append(alloc, sig) catch {
                 _ = s.d.rt.hsa_signal_destroy(sig);
@@ -1071,10 +1089,23 @@ fn cmdWaitEvent(p: H, raw: H, value: u64) Error!void {
 // Command Buffer, Compute Encoder, AQL Packet Emission & Replay
 // ============================================================================
 
+const STREAM_KERNARG_SLAB_BYTES: usize = 512 * 1024;
+const STREAM_KICK_FIRST: u32 = 8;
+const STREAM_KICK_MASK: u32 = 31;
+
 const SlotArg = struct {
     bound: bool = false,
     is_buffer: bool = false,
-    bytes: []const u8 = &.{},
+    len: u16 = 0,
+    inline_buf: [64]u8 = undefined,
+    overflow: []const u8 = &.{},
+
+    inline fn slice(self: *const SlotArg) []const u8 {
+        return if (self.len <= self.inline_buf.len)
+            self.inline_buf[0..self.len]
+        else
+            self.overflow;
+    }
 };
 
 const Bindings = struct {
@@ -1102,6 +1133,7 @@ const Command = struct {
     signals: std.ArrayList(SignalReq) = .empty,
     launches: std.ArrayList(Launch) = .empty,
     kernarg_slab: ?KernargSlab = null,
+    extra_slabs: std.ArrayList(KernargSlab) = .empty,
     bindings: Bindings = .{},
     completion_signal: hsa.Signal = .{},
     completed_fn: ?hal.CmdCompletedFn = null,
@@ -1110,6 +1142,12 @@ const Command = struct {
     submitted: bool = false,
     completed: bool = false,
     timed_out: bool = false,
+    unretained: bool = false,
+    streaming: bool = false,
+    stream_locked: bool = false,
+    stream_slab_off: usize = 0,
+    streamed_count: u32 = 0,
+    stream_last_idx: u64 = 0,
     failure: ?Error = null,
     start_ns: i128 = 0,
     end_ns: i128 = 0,
@@ -1119,11 +1157,39 @@ const Command = struct {
             c.failure = Error.BufferSlotOverflow;
             return;
         }
+        if (bytes.len <= 64) {
+            var arg: SlotArg = .{
+                .bound = true,
+                .is_buffer = is_buffer,
+                .len = @intCast(bytes.len),
+            };
+            @memcpy(arg.inline_buf[0..bytes.len], bytes);
+            c.bindings.slots[slot] = arg;
+            return;
+        }
         const dup = c.arena.allocator().dupe(u8, bytes) catch {
             c.failure = Error.OutOfMemory;
             return;
         };
-        c.bindings.slots[slot] = .{ .bound = true, .is_buffer = is_buffer, .bytes = dup };
+        c.bindings.slots[slot] = .{ .bound = true, .is_buffer = is_buffer, .len = @intCast(bytes.len), .overflow = dup };
+    }
+
+    fn lockStreamForStreaming(c: *Command) Error!void {
+        const tid = Stream.currentThreadTag();
+        if (c.stream.stream_owner_tid.load(.acquire) == tid) {
+            return hsa.fail(Error.CommandBufferCommitFailed, "streaming command buffer already open on this thread", .{});
+        }
+        _ = std.c.pthread_mutex_lock(&c.stream.submit_mu);
+        c.stream.stream_owner_tid.store(tid, .release);
+        c.stream_locked = true;
+    }
+
+    fn unlockStreamIfHeld(c: *Command) void {
+        if (c.stream_locked) {
+            c.stream_locked = false;
+            c.stream.stream_owner_tid.store(0, .release);
+            _ = std.c.pthread_mutex_unlock(&c.stream.submit_mu);
+        }
     }
 
     fn fireCompletedOnce(c: *Command, status: c_int) void {
@@ -1134,26 +1200,63 @@ const Command = struct {
         }
     }
 
-    fn releasePooledResourcesLocked(c: *Command) void {
+    fn releasePooledResources(c: *Command) void {
         if (c.kernarg_slab) |slab| {
             c.kernarg_slab = null;
-            c.stream.releaseKernargSlabLocked(slab);
+            c.stream.releaseKernargSlab(slab);
         }
+        for (c.extra_slabs.items) |slab| {
+            c.stream.releaseKernargSlab(slab);
+        }
+        c.extra_slabs.clearRetainingCapacity();
         if (c.completion_signal.handle != 0) {
             const sig = c.completion_signal;
             c.completion_signal = .{};
-            c.stream.releaseSignalLocked(sig);
+            c.stream.releaseSignal(sig);
         }
     }
 
-    fn releasePooledResources(c: *Command) void {
-        if (c.kernarg_slab == null and c.completion_signal.handle == 0) return;
-        _ = std.c.pthread_mutex_lock(&c.stream.submit_mu);
-        defer _ = std.c.pthread_mutex_unlock(&c.stream.submit_mu);
-        c.releasePooledResourcesLocked();
+    /// Drains any packets already published by an uncommitted streaming CB while holding `submit_mu`.
+    /// On any drain failure/timeout, sets `c.timed_out = true` so slabs/buffers stay safely live.
+    fn drainUncommittedStreamLocked(c: *Command) void {
+        if (c.streamed_count == 0 or c.submitted or c.timed_out) return;
+        const s = c.stream;
+        const d = s.d;
+        const queue = s.queue;
+        const sig = s.acquireSignal() catch {
+            d.rt.hsa_signal_store_screlease(queue.doorbell_signal, @intCast(c.stream_last_idx));
+            c.timed_out = true;
+            return;
+        };
+        const idx = acquireQueueSlot(d, queue, true, c.stream_last_idx) catch {
+            d.rt.hsa_signal_store_screlease(queue.doorbell_signal, @intCast(c.stream_last_idx));
+            s.releaseSignal(sig);
+            c.timed_out = true;
+            return;
+        };
+        const barrier_base: [*]hsa.BarrierAndPacket = @ptrCast(@alignCast(queue.base_address.?));
+        const bpkt: *hsa.BarrierAndPacket = &barrier_base[@intCast(idx & (@as(u64, queue.size) - 1))];
+        const body_bytes: [*]u8 = @ptrCast(bpkt);
+        @memset(body_bytes[4..@sizeOf(hsa.BarrierAndPacket)], 0);
+        bpkt.completion_signal = sig;
+        @atomicStore(u32, &bpkt.full_header, hsa.buildBarrierAndFullHeader(), .release);
+        d.rt.hsa_signal_store_screlease(queue.doorbell_signal, @intCast(idx));
+        if (!waitSignalWithDeadline(d, sig, .active)) {
+            c.timed_out = true;
+            return;
+        }
+        s.releaseSignal(sig);
+        c.streamed_count = 0;
     }
 
     fn dispose(c: *Command) void {
+        if (c.stream_locked) {
+            // Uncommitted streaming CB (e.g. error mid-encode or abandoned without commit):
+            // drain any already-published packets before freeing slabs or releasing submit_mu.
+            c.drainUncommittedStreamLocked();
+            if (!c.timed_out) c.releasePooledResources();
+            c.unlockStreamIfHeld();
+        }
         if (!c.timed_out) {
             c.releasePooledResources();
             for (c.kernels.items) |k| release(k);
@@ -1200,17 +1303,13 @@ const Command = struct {
 
 fn slotAlign(arg: SlotArg) usize {
     if (arg.is_buffer) return 8;
-    if (arg.bytes.len >= 8) return 8;
-    if (arg.bytes.len >= 4) return 4;
-    if (arg.bytes.len >= 2) return 2;
+    if (arg.len >= 8) return 8;
+    if (arg.len >= 4) return 4;
+    if (arg.len >= 2) return 2;
     return 1;
 }
 
-/// Pack bound encoder slots into a flat HSA kernarg byte buffer.
-/// Supports both:
-///   1) Single-slot packed struct (`slot 0` raw bytes matching `plasm` `.s` / `op_contract` kernargs), and
-///   2) Multi-slot sequential binding (`encSetBuffer` / `encSetBytes` slots `0..max_slot`).
-fn packKernargs(arena: std.mem.Allocator, k: *const Kernel, bindings: *const Bindings) Error![]const u8 {
+fn measureKernargs(k: *const Kernel, bindings: *const Bindings) Error!struct { max_slot_plus1: usize, bound_count: usize, total: usize } {
     var max_slot_plus1: usize = 0;
     var bound_count: usize = 0;
     for (bindings.slots, 0..) |s, idx| {
@@ -1219,28 +1318,16 @@ fn packKernargs(arena: std.mem.Allocator, k: *const Kernel, bindings: *const Bin
             bound_count += 1;
         }
     }
-
     if (bound_count == 0) {
-        if (k.kernarg_segment_size == 0) return &.{};
-        const buf = arena.alloc(u8, k.kernarg_segment_size) catch return Error.OutOfMemory;
-        @memset(buf, 0);
-        return buf;
+        return .{ .max_slot_plus1 = 0, .bound_count = 0, .total = k.kernarg_segment_size };
     }
-
-    // Fast path: single-slot raw struct in slot 0 (exact `plasm` / `op_contract` ABI).
     if (bound_count == 1 and bindings.slots[0].bound and !bindings.slots[0].is_buffer) {
-        const raw = bindings.slots[0].bytes;
-        if (k.kernarg_segment_size > 0 and raw.len > k.kernarg_segment_size) {
-            return hsa.fail(Error.InvalidShape, "kernarg slot 0 size ({d}) exceeds kernel kernarg_segment_size ({d})", .{ raw.len, k.kernarg_segment_size });
+        const raw_len: usize = bindings.slots[0].len;
+        if (k.kernarg_segment_size > 0 and raw_len > k.kernarg_segment_size) {
+            return hsa.fail(Error.InvalidShape, "kernarg slot 0 size ({d}) exceeds kernel kernarg_segment_size ({d})", .{ raw_len, k.kernarg_segment_size });
         }
-        const total = @max(k.kernarg_segment_size, raw.len);
-        const buf = arena.alloc(u8, total) catch return Error.OutOfMemory;
-        @memset(buf, 0);
-        @memcpy(buf[0..raw.len], raw);
-        return buf;
+        return .{ .max_slot_plus1 = 1, .bound_count = 1, .total = @max(k.kernarg_segment_size, raw_len) };
     }
-
-    // Multi-slot sequential packing: require contiguous 0..max_slot_plus1-1 with natural alignment.
     var cursor: usize = 0;
     for (0..max_slot_plus1) |i| {
         const s = bindings.slots[i];
@@ -1248,36 +1335,74 @@ fn packKernargs(arena: std.mem.Allocator, k: *const Kernel, bindings: *const Bin
             return hsa.fail(Error.InvalidShape, "unbound kernarg gap at slot {d}", .{i});
         }
         cursor = std.mem.alignForward(usize, cursor, slotAlign(s));
-        cursor += s.bytes.len;
+        cursor += s.len;
     }
     if (k.kernarg_segment_size > 0 and cursor > k.kernarg_segment_size) {
         return hsa.fail(Error.InvalidShape, "packed kernarg size ({d}) exceeds kernel kernarg_segment_size ({d})", .{ cursor, k.kernarg_segment_size });
     }
-    const total = @max(k.kernarg_segment_size, cursor);
-    const buf = arena.alloc(u8, total) catch return Error.OutOfMemory;
-    @memset(buf, 0);
+    return .{ .max_slot_plus1 = max_slot_plus1, .bound_count = bound_count, .total = @max(k.kernarg_segment_size, cursor) };
+}
 
+fn writePackedKernargs(dst: []u8, bindings: *const Bindings, max_slot_plus1: usize, bound_count: usize) void {
+    @memset(dst, 0);
+    if (bound_count == 0) return;
+    if (bound_count == 1 and bindings.slots[0].bound and !bindings.slots[0].is_buffer) {
+        const raw = bindings.slots[0].slice();
+        @memcpy(dst[0..raw.len], raw);
+        return;
+    }
     var off: usize = 0;
     for (0..max_slot_plus1) |i| {
-        const s = bindings.slots[i];
-        off = std.mem.alignForward(usize, off, slotAlign(s));
-        @memcpy(buf[off .. off + s.bytes.len], s.bytes);
-        off += s.bytes.len;
+        const s = &bindings.slots[i];
+        off = std.mem.alignForward(usize, off, slotAlign(s.*));
+        const sl = s.slice();
+        @memcpy(dst[off .. off + sl.len], sl);
+        off += sl.len;
     }
+}
+
+/// Pack bound encoder slots into a flat HSA kernarg byte buffer.
+/// Supports both:
+///   1) Single-slot packed struct (`slot 0` raw bytes matching `plasm` `.s` / `op_contract` kernargs), and
+///   2) Multi-slot sequential binding (`encSetBuffer` / `encSetBytes` slots `0..max_slot`).
+fn packKernargs(arena: std.mem.Allocator, k: *const Kernel, bindings: *const Bindings) Error![]const u8 {
+    const m = try measureKernargs(k, bindings);
+    if (m.total == 0) return &.{};
+    const buf = arena.alloc(u8, m.total) catch return Error.OutOfMemory;
+    writePackedKernargs(buf, bindings, m.max_slot_plus1, m.bound_count);
     return buf;
 }
 
-fn cmdBegin(p: H, _: bool) Error!H {
+fn cmdBegin(p: H, unretained: bool) Error!H {
     const s = as(Stream, p);
     const c = alloc.create(Command) catch return Error.OutOfMemory;
     retain(s);
-    c.* = .{ .stream = s };
+    c.* = .{ .stream = s, .unretained = unretained };
+    if (unretained) {
+        c.lockStreamForStreaming() catch |err| {
+            release(s);
+            alloc.destroy(c);
+            return err;
+        };
+        c.kernarg_slab = s.acquireKernargSlab(STREAM_KERNARG_SLAB_BYTES) catch |err| {
+            c.unlockStreamIfHeld();
+            release(s);
+            alloc.destroy(c);
+            return err;
+        };
+        c.streaming = true;
+        c.start_ns = monotonicNs();
+    }
     return c;
 }
 
 fn beginComputeImpl(p: H, concurrent: bool) Error!H {
     const c = as(Command, p);
-    c.bindings = .{ .concurrent = concurrent };
+    c.bindings.kernel = null;
+    for (&c.bindings.slots) |*sl| sl.bound = false;
+    c.bindings.shared = 0;
+    c.bindings.concurrent = concurrent;
+    c.bindings.barrier_pending = false;
     return p;
 }
 
@@ -1298,11 +1423,13 @@ fn encSetKernel(p: H, raw: H) void {
         c.failure = Error.UnsupportedOperation;
         return;
     }
-    c.kernels.append(c.arena.allocator(), k) catch {
-        c.failure = Error.OutOfMemory;
-        return;
-    };
-    retain(k);
+    if (!c.unretained) {
+        c.kernels.append(c.arena.allocator(), k) catch {
+            c.failure = Error.OutOfMemory;
+            return;
+        };
+        retain(k);
+    }
     c.bindings.kernel = k;
 }
 
@@ -1313,11 +1440,13 @@ fn encSetBuffer(p: H, raw: H, off: usize, slot: u32) void {
         c.failure = err;
         return;
     };
-    c.buffers.append(c.arena.allocator(), b) catch {
-        c.failure = Error.OutOfMemory;
-        return;
-    };
-    retain(b);
+    if (!c.unretained) {
+        c.buffers.append(c.arena.allocator(), b) catch {
+            c.failure = Error.OutOfMemory;
+            return;
+        };
+        retain(b);
+    }
     c.bindSlot(slot, std.mem.asBytes(&addr), true);
 }
 
@@ -1379,16 +1508,103 @@ fn stageLaunch(c: *Command, grid_blocks: [3]u32, block: [3]u32, barrier_override
         c.failure = Error.InvalidShape;
         return;
     }
+    // Non-concurrent encoders serialize dispatches with an AQL barrier between launches;
+    // concurrent encoders only insert an AQL barrier when `encBarrier` was requested.
+    const prior_count = if (c.streaming) c.streamed_count else @as(u32, @intCast(c.launches.items.len));
+    const barrier_before = barrier_override orelse
+        (c.bindings.barrier_pending or (!c.bindings.concurrent and prior_count > 0));
+    c.bindings.barrier_pending = false;
+
+    if (c.streaming) {
+        const m = measureKernargs(k, &c.bindings) catch |err| {
+            c.failure = err;
+            return;
+        };
+        var ka_ptr: ?*anyopaque = null;
+        if (m.total > 0) {
+            const alloc_sz = std.mem.alignForward(usize, @max(m.total, KERNARG_SLAB_ALIGN), KERNARG_SLAB_ALIGN);
+            var slab = c.kernarg_slab orelse blk: {
+                const fresh = c.stream.acquireKernargSlab(@max(STREAM_KERNARG_SLAB_BYTES, alloc_sz)) catch |err| {
+                    c.failure = err;
+                    return;
+                };
+                c.kernarg_slab = fresh;
+                c.stream_slab_off = 0;
+                break :blk fresh;
+            };
+            if (c.stream_slab_off + alloc_sz > slab.cap) {
+                c.extra_slabs.append(c.arena.allocator(), slab) catch {
+                    c.failure = Error.OutOfMemory;
+                    return;
+                };
+                // Transfer ownership to extra_slabs BEFORE allocating the next slab so an alloc failure never double-pools it.
+                c.kernarg_slab = null;
+                slab = c.stream.acquireKernargSlab(@max(STREAM_KERNARG_SLAB_BYTES, alloc_sz)) catch |err| {
+                    c.failure = err;
+                    return;
+                };
+                c.kernarg_slab = slab;
+                c.stream_slab_off = 0;
+            }
+            const ka_base: [*]u8 = @ptrCast(slab.ptr);
+            const ka_dst = ka_base[c.stream_slab_off .. c.stream_slab_off + alloc_sz];
+            c.stream_slab_off += alloc_sz;
+            writePackedKernargs(ka_dst[0..m.total], &c.bindings, m.max_slot_plus1, m.bound_count);
+            if (alloc_sz > m.total) @memset(ka_dst[m.total..alloc_sz], 0);
+            ka_ptr = @ptrCast(ka_dst.ptr);
+        }
+
+        const s = c.stream;
+        const d = s.d;
+        const queue = s.queue;
+        const ring_mask: u64 = @as(u64, queue.size) - 1;
+        const idx = acquireQueueSlot(d, queue, c.streamed_count > 0, c.stream_last_idx) catch |err| {
+            if (c.streamed_count > 0) {
+                d.rt.hsa_signal_store_screlease(queue.doorbell_signal, @intCast(c.stream_last_idx));
+                c.timed_out = true;
+            }
+            c.failure = err;
+            return;
+        };
+        c.stream_last_idx = idx;
+        const pkt_base: [*]hsa.KernelDispatchPacket = @ptrCast(@alignCast(queue.base_address.?));
+        const pkt: *hsa.KernelDispatchPacket = &pkt_base[@intCast(idx & ring_mask)];
+        pkt.workgroup_size_x = block16[0];
+        pkt.workgroup_size_y = block16[1];
+        pkt.workgroup_size_z = block16[2];
+        pkt.reserved0 = 0;
+        pkt.grid_size_x = grid_threads[0];
+        pkt.grid_size_y = grid_threads[1];
+        pkt.grid_size_z = grid_threads[2];
+        pkt.private_segment_size = k.private_segment_size;
+        pkt.group_segment_size = k.group_segment_size + c.bindings.shared;
+        pkt.kernel_object = k.kernel_object;
+        pkt.kernarg_address = ka_ptr;
+        pkt.reserved2 = 0;
+        pkt.completion_signal = .{ .handle = 0 };
+
+        const dims: u16 = if (grid_threads[2] > 1 or block16[2] > 1)
+            3
+        else if (grid_threads[1] > 1 or block16[1] > 1)
+            2
+        else
+            1;
+        const is_first = (c.streamed_count == 0);
+        const pkt_barrier = is_first or barrier_before;
+        const acq_scope: u16 = if (is_first) hsa.FENCE_SCOPE_SYSTEM else hsa.FENCE_SCOPE_AGENT;
+        const full_hdr = hsa.buildDispatchFullHeaderWithScope(dims, pkt_barrier, acq_scope, hsa.FENCE_SCOPE_AGENT);
+        @atomicStore(u32, &pkt.full_header, full_hdr, .release);
+        c.streamed_count += 1;
+        if (c.streamed_count == STREAM_KICK_FIRST or (c.streamed_count & STREAM_KICK_MASK) == 0) {
+            d.rt.hsa_signal_store_screlease(queue.doorbell_signal, @intCast(idx));
+        }
+        return;
+    }
+
     const ka_bytes = packKernargs(c.arena.allocator(), k, &c.bindings) catch |err| {
         c.failure = err;
         return;
     };
-
-    // Non-concurrent encoders serialize dispatches with an AQL barrier between launches;
-    // concurrent encoders only insert an AQL barrier when `encBarrier` was requested.
-    const barrier_before = barrier_override orelse
-        (c.bindings.barrier_pending or (!c.bindings.concurrent and c.launches.items.len > 0));
-    c.bindings.barrier_pending = false;
 
     c.launches.append(c.arena.allocator(), .{
         .kernel = k,
@@ -1530,7 +1746,57 @@ fn acquireQueueSlot(
 
 fn cmdCommitAsync(p: H) Error!void {
     const c = as(Command, p);
+    if (c.streaming) {
+        defer c.unlockStreamIfHeld();
+        if (c.failure) |err| {
+            // Drain any packets already published to the ring BEFORE releasing slabs or submit_mu.
+            c.drainUncommittedStreamLocked();
+            if (!c.timed_out) c.releasePooledResources();
+            return err;
+        }
+        c.submitted = true;
+        if (c.streamed_count == 0) {
+            c.end_ns = c.start_ns;
+            c.completed = true;
+            c.releasePooledResources();
+            for (c.signals.items) |sig| eventSignalCpu(sig.event, sig.value);
+            c.fireCompletedOnce(0);
+            return;
+        }
+        const s = c.stream;
+        const d = s.d;
+        const queue = s.queue;
+        const ring_mask: u64 = @as(u64, queue.size) - 1;
+        const sig = s.acquireSignal() catch |err| {
+            d.rt.hsa_signal_store_screlease(queue.doorbell_signal, @intCast(c.stream_last_idx));
+            c.timed_out = true;
+            c.failure = err;
+            return err;
+        };
+        const idx = acquireQueueSlot(d, queue, true, c.stream_last_idx) catch |err| {
+            d.rt.hsa_signal_store_screlease(queue.doorbell_signal, @intCast(c.stream_last_idx));
+            s.releaseSignal(sig);
+            c.timed_out = true;
+            c.failure = err;
+            return err;
+        };
+        c.completion_signal = sig;
+        c.stream_last_idx = idx;
+        const barrier_base: [*]hsa.BarrierAndPacket = @ptrCast(@alignCast(queue.base_address.?));
+        const bpkt: *hsa.BarrierAndPacket = &barrier_base[@intCast(idx & ring_mask)];
+        const body_bytes: [*]u8 = @ptrCast(bpkt);
+        @memset(body_bytes[4..@sizeOf(hsa.BarrierAndPacket)], 0);
+        bpkt.completion_signal = sig;
+        @atomicStore(u32, &bpkt.full_header, hsa.buildBarrierAndFullHeader(), .release);
+        d.rt.hsa_signal_store_screlease(queue.doorbell_signal, @intCast(idx));
+        return;
+    }
     if (c.failure) |err| return err;
+    const s = c.stream;
+    if (s.stream_owner_tid.load(.acquire) == Stream.currentThreadTag()) {
+        c.failure = hsa.fail(Error.CommandBufferCommitFailed, "cannot commit normal command buffer on thread with open streaming command buffer", .{});
+        return c.failure.?;
+    }
     c.submitted = true;
     c.start_ns = monotonicNs();
 
@@ -1542,7 +1808,6 @@ fn cmdCommitAsync(p: H) Error!void {
         return;
     }
 
-    const s = c.stream;
     const d = s.d;
 
     var total_ka_bytes: usize = 0;
@@ -1559,7 +1824,7 @@ fn cmdCommitAsync(p: H) Error!void {
     _ = std.c.pthread_mutex_lock(&s.submit_mu);
     defer _ = std.c.pthread_mutex_unlock(&s.submit_mu);
 
-    const sig = s.acquireSignalLocked() catch |err| {
+    const sig = s.acquireSignal() catch |err| {
         c.failure = err;
         return err;
     };
@@ -1567,8 +1832,8 @@ fn cmdCommitAsync(p: H) Error!void {
 
     var slab_bytes: ?[*]u8 = null;
     if (total_ka_bytes > 0) {
-        const slab = s.acquireKernargSlabLocked(total_ka_bytes) catch |err| {
-            c.releasePooledResourcesLocked();
+        const slab = s.acquireKernargSlab(total_ka_bytes) catch |err| {
+            c.releasePooledResources();
             c.failure = err;
             return err;
         };
@@ -1609,7 +1874,7 @@ fn cmdCommitAsync(p: H) Error!void {
                 d.rt.hsa_signal_store_screlease(queue.doorbell_signal, @intCast(last_idx));
                 c.timed_out = true;
             } else {
-                c.releasePooledResourcesLocked();
+                c.releasePooledResources();
             }
             c.failure = err;
             return err;
@@ -1640,7 +1905,12 @@ fn cmdCommitAsync(p: H) Error!void {
         else
             1;
         const pkt_barrier = (li == 0) or launch.barrier_before;
-        const full_hdr = hsa.buildDispatchFullHeader(dims, pkt_barrier);
+        // System-scope acquire on first packet (host kernargs/H2D -> GPU L2) and system-scope
+        // release on final completion-signaling packet (GPU L2 -> host); internal dispatches use
+        // agent-scope fences matching ROCm/plasm (`0x0B02`/`0x0A02`).
+        const acq_scope: u16 = if (li == 0) hsa.FENCE_SCOPE_SYSTEM else hsa.FENCE_SCOPE_AGENT;
+        const rel_scope: u16 = if (last_launch_has_barrier and (li + 1 == n_launches)) hsa.FENCE_SCOPE_SYSTEM else hsa.FENCE_SCOPE_AGENT;
+        const full_hdr = hsa.buildDispatchFullHeaderWithScope(dims, pkt_barrier, acq_scope, rel_scope);
         @atomicStore(u32, &pkt.full_header, full_hdr, .release);
         has_published = true;
     }
@@ -1825,6 +2095,7 @@ const MockHsaState = struct {
     exe_destroys: u32 = 0,
     ka_allocs: u32 = 0,
     ka_frees: u32 = 0,
+    fail_ka_alloc_after: ?u32 = null,
     last_ka_alloc_size: usize = 0,
     sig_creates: u32 = 0,
     sig_destroys: u32 = 0,
@@ -1844,7 +2115,7 @@ const MockHsaState = struct {
     fn reset(self: *MockHsaState) void {
         @memset(std.mem.asBytes(&self.queue_packets), 0);
         self.queue = .{
-            .type = @intFromEnum(hsa.QueueType.single),
+            .type = @backingInt(hsa.QueueType.single),
             .features = 1,
             .base_address = &self.queue_packets,
             .doorbell_signal = .{ .handle = 0xD00B_E11 },
@@ -1978,6 +2249,9 @@ const MockHsaState = struct {
         return .success;
     }
     fn mMemAlloc(_: hsa.Region, size: usize, out: *?*anyopaque) callconv(.c) hsa.Status {
+        if (current.fail_ka_alloc_after) |lim| {
+            if (current.ka_allocs >= lim) return .error_out_of_resources;
+        }
         const ptr = std.c.malloc(size) orelse return .error_out_of_resources;
         current.ka_allocs += 1;
         current.last_ka_alloc_size = size;
@@ -2283,18 +2557,18 @@ test "rdna4_hsa: MockHSA Strix Halo device init, PCI BDF, buffers, precompiled H
         try std.testing.expectEqual(@as(i64, 1), mock.last_doorbell_val);
         try std.testing.expectEqual(@as(u64, 2), mock.write_index);
 
-        // Verify AQL packet 0 (barrier=1 for commit stream order, grid = 4*256 = 1024, LDS = 17920 + 1024, no completion signal)
+        // Verify AQL packet 0 (barrier=1 for commit stream order, AGENT release scope, grid = 4*256 = 1024, LDS = 17920 + 1024, no completion signal)
         const p0 = mock.queue_packets[0];
-        try std.testing.expectEqual(hsa.buildDispatchFullHeader(1, true), p0.full_header);
+        try std.testing.expectEqual(hsa.buildDispatchFullHeaderWithScope(1, true, hsa.FENCE_SCOPE_SYSTEM, hsa.FENCE_SCOPE_AGENT), p0.full_header);
         try std.testing.expectEqual(@as(u32, 1024), p0.grid_size_x);
         try std.testing.expectEqual(@as(u16, 256), p0.workgroup_size_x);
         try std.testing.expectEqual(@as(u32, 17920 + 1024), p0.group_segment_size);
         try std.testing.expectEqual(@as(u64, 0), p0.completion_signal.handle);
         try std.testing.expectEqualSlices(u8, &ka0, mock.captured_ka[0][0..32]);
 
-        // Verify AQL packet 1 (barrier set, grid = ceil(300/64)*64 = 320, completion signal attached, packed buffer+u32)
+        // Verify AQL packet 1 (barrier set, AGENT acquire / SYSTEM release on final packet, grid = ceil(300/64)*64 = 320, completion signal attached, packed buffer+u32)
         const p1 = mock.queue_packets[1];
-        try std.testing.expectEqual(hsa.buildDispatchFullHeader(1, true), p1.full_header);
+        try std.testing.expectEqual(hsa.buildDispatchFullHeaderWithScope(1, true, hsa.FENCE_SCOPE_AGENT, hsa.FENCE_SCOPE_SYSTEM), p1.full_header);
         try std.testing.expectEqual(@as(u32, 320), p1.grid_size_x);
         try std.testing.expectEqual(@as(u16, 64), p1.workgroup_size_x);
         try std.testing.expect(p1.completion_signal.handle != 0);
@@ -2451,8 +2725,8 @@ test "rdna4_hsa: MockHSA encReplayBatch patches buffer addresses and honors barr
     _ = try cmdCommitAndWait(cmd, 0);
 
     try std.testing.expectEqual(@as(u64, 2), mock.write_index);
-    try std.testing.expectEqual(hsa.buildDispatchFullHeader(1, true), mock.queue_packets[0].full_header);
-    try std.testing.expectEqual(hsa.buildDispatchFullHeader(1, true), mock.queue_packets[1].full_header);
+    try std.testing.expectEqual(hsa.buildDispatchFullHeaderWithScope(1, true, hsa.FENCE_SCOPE_SYSTEM, hsa.FENCE_SCOPE_AGENT), mock.queue_packets[0].full_header);
+    try std.testing.expectEqual(hsa.buildDispatchFullHeaderWithScope(1, true, hsa.FENCE_SCOPE_AGENT, hsa.FENCE_SCOPE_SYSTEM), mock.queue_packets[1].full_header);
     try std.testing.expectEqual(@as(u32, 128), mock.queue_packets[0].grid_size_x);
     try std.testing.expectEqual(@as(u32, 128), mock.queue_packets[1].grid_size_x);
     try std.testing.expectEqual(@as(u32, 17920 + 512), mock.queue_packets[1].group_segment_size);
@@ -2531,9 +2805,9 @@ test "rdna4_hsa: B2 concurrent 2-launch CB appends barrier-AND packet carrying c
 
     // 2 dispatches (p0 barrier=1, p1 barrier=0 concurrent) + 1 trailing barrier-AND carrying signal
     try std.testing.expectEqual(@as(u64, 3), mock.write_index);
-    try std.testing.expectEqual(hsa.buildDispatchFullHeader(1, true), mock.queue_packets[0].full_header);
+    try std.testing.expectEqual(hsa.buildDispatchFullHeaderWithScope(1, true, hsa.FENCE_SCOPE_SYSTEM, hsa.FENCE_SCOPE_AGENT), mock.queue_packets[0].full_header);
     try std.testing.expectEqual(@as(u64, 0), mock.queue_packets[0].completion_signal.handle);
-    try std.testing.expectEqual(hsa.buildDispatchFullHeader(1, false), mock.queue_packets[1].full_header);
+    try std.testing.expectEqual(hsa.buildDispatchFullHeaderWithScope(1, false, hsa.FENCE_SCOPE_AGENT, hsa.FENCE_SCOPE_AGENT), mock.queue_packets[1].full_header);
     try std.testing.expectEqual(@as(u64, 0), mock.queue_packets[1].completion_signal.handle);
 
     const bpkt: *const hsa.BarrierAndPacket = @ptrCast(@alignCast(&mock.queue_packets[2]));
@@ -2900,4 +3174,203 @@ test "rdna4_hsa: discrete VRAM copy timeout abandons stage + signal without reus
     try std.testing.expectEqual(@as(u32, 2), mock.pool_frees);
     try std.testing.expectEqual(@as(u32, 2), mock.sig_creates);
     try std.testing.expectEqual(@as(u32, 1), mock.sig_destroys);
+}
+
+test "rdna4_hsa: streaming submit B1a drains published packets on mid-encode failure and leaks slabs on drain timeout" {
+    var mock: MockHsaState = .{ .kernarg_size = 16 };
+    mock.reset();
+
+    {
+        var info: hal.DeviceInfo = .{};
+        const dev = try initWithRuntime(MockHsaState.runtime(), null, .{}, &info);
+        defer deviceRelease(dev);
+        const stream = try streamCreate(dev);
+        defer streamRelease(stream);
+        const ck = try kernelCompile(dev, .hsaco, "\x7fELF\x02\x01\x01\x40stream-b1a", "k_s", .fast);
+        defer kernelRelease(ck.raw);
+
+        // Case 1: 3 valid launches, then invalid launch (grid_x=0). cmdCommitAsync must drain via BarrierAndPacket before releasing slab!
+        const c1 = try cmdBegin(stream, true);
+        const e1 = try cmdBeginCompute(c1);
+        const v: u32 = 0x1234_5678;
+        for (0..3) |_| {
+            encSetKernel(e1, ck.raw);
+            encSetBytes(e1, &v, @sizeOf(u32), 0);
+            encLaunchBlocks(e1, .{ 1, 1, 1 }, .{ 32, 1, 1 });
+        }
+        encSetKernel(e1, ck.raw);
+        encLaunchBlocks(e1, .{ 0, 1, 1 }, .{ 32, 1, 1 }); // sets c1.failure = InvalidShape
+        encEnd(e1);
+        try std.testing.expectError(Error.InvalidShape, cmdCommitAsync(c1));
+        // Drain barrier packet was emitted (3 dispatches + 1 barrier = 4) and waited on before returning slab!
+        try std.testing.expectEqual(@as(u64, 4), mock.write_index);
+        try std.testing.expectEqual(@as(u32, 1), mock.wait_calls);
+        try std.testing.expectEqual(@as(u32, 1), mock.ka_allocs);
+        cmdRelease(c1);
+
+        // Case 2: mid-encode failure where the drain wait times out -> slab MUST stay leaked (not recycled!).
+        const d_ptr = as(Device, dev);
+        const orig_to = d_ptr.dispatch_timeout_ns;
+        d_ptr.dispatch_timeout_ns = 1;
+        mock.wait_return_val = 1;
+
+        const c2 = try cmdBegin(stream, true);
+        const e2 = try cmdBeginCompute(c2);
+        encSetKernel(e2, ck.raw);
+        encSetBytes(e2, &v, @sizeOf(u32), 0);
+        encLaunchBlocks(e2, .{ 1, 1, 1 }, .{ 32, 1, 1 });
+        encLaunchBlocks(e2, .{ 0, 1, 1 }, .{ 32, 1, 1 });
+        encEnd(e2);
+        try std.testing.expectError(Error.InvalidShape, cmdCommitAsync(c2));
+        cmdRelease(c2);
+
+        // Restore healthy waits: next streaming CB must allocate a NEW slab (ka_allocs 1 -> 2), never reuse timed-out slab 1.
+        d_ptr.dispatch_timeout_ns = orig_to;
+        mock.wait_return_val = 0;
+        const c3 = try cmdBegin(stream, true);
+        try std.testing.expectEqual(@as(u32, 2), mock.ka_allocs);
+        _ = try cmdCommitAndWait(c3, 0);
+    }
+
+    // Only slab 2 (healthy) freed on stream destroy; timed-out slab 1 stayed leaked safely.
+    try std.testing.expectEqual(@as(u32, 2), mock.ka_allocs);
+    try std.testing.expectEqual(@as(u32, 1), mock.ka_frees);
+}
+
+test "rdna4_hsa: streaming submit B1b slab-growth alloc failure never double-pools the full slab" {
+    var mock: MockHsaState = .{ .kernarg_size = 64, .fail_ka_alloc_after = 1 };
+    mock.reset();
+
+    {
+        var info: hal.DeviceInfo = .{};
+        const dev = try initWithRuntime(MockHsaState.runtime(), null, .{}, &info);
+        defer deviceRelease(dev);
+        const stream = try streamCreate(dev);
+        defer streamRelease(stream);
+        const ck = try kernelCompile(dev, .hsaco, "\x7fELF\x02\x01\x01\x40stream-b1b", "k_grow", .fast);
+        defer kernelRelease(ck.raw);
+
+        const c = try cmdBegin(stream, true);
+        const s_ptr = as(Stream, stream);
+        const cmd_ptr = as(Command, c);
+        // Fast-forward slab offset so the next 64-byte launch forces slab growth (which fails because fail_ka_alloc_after=1).
+        cmd_ptr.stream_slab_off = cmd_ptr.kernarg_slab.?.cap;
+
+        const e = try cmdBeginCompute(c);
+        const v: u32 = 42;
+        encSetKernel(e, ck.raw);
+        encSetBytes(e, &v, @sizeOf(u32), 0);
+        encLaunchBlocks(e, .{ 1, 1, 1 }, .{ 32, 1, 1 });
+        encEnd(e);
+
+        try std.testing.expectError(Error.CommandBufferCommitFailed, cmdCommitAsync(c));
+        cmdRelease(c);
+        // Exactly 1 slab in free_slabs (never 2!).
+        try std.testing.expectEqual(@as(usize, 1), s_ptr.free_slabs.items.len);
+    }
+
+    try std.testing.expectEqual(@as(u32, 1), mock.ka_allocs);
+    try std.testing.expectEqual(@as(u32, 1), mock.ka_frees);
+}
+
+test "rdna4_hsa: streaming submit B1c avoids deadlock on older CB wait/release and fails closed on same-thread reentrant submit" {
+    var mock: MockHsaState = .{ .kernarg_size = 16 };
+    mock.reset();
+
+    var info: hal.DeviceInfo = .{};
+    const dev = try initWithRuntime(MockHsaState.runtime(), null, .{}, &info);
+    defer deviceRelease(dev);
+    const stream = try streamCreate(dev);
+    defer streamRelease(stream);
+    const ck = try kernelCompile(dev, .hsaco, "\x7fELF\x02\x01\x01\x40stream-b1c", "k_reent", .fast);
+    defer kernelRelease(ck.raw);
+    const v: u32 = 7;
+
+    // 1. Submit an older async normal CB `c_old`.
+    const c_old = try cmdBegin(stream, false);
+    const e_old = try cmdBeginCompute(c_old);
+    encSetKernel(e_old, ck.raw);
+    encSetBytes(e_old, &v, @sizeOf(u32), 0);
+    encLaunchBlocks(e_old, .{ 1, 1, 1 }, .{ 32, 1, 1 });
+    encEnd(e_old);
+    try cmdCommitAsync(c_old);
+
+    // 2. Open a streaming CB `c_stream` on the same thread while `c_old` is still unreleased.
+    const c_stream = try cmdBegin(stream, true);
+
+    // 3. Waiting/releasing `c_old` while `c_stream` holds `submit_mu` must succeed (pool_mu is separate).
+    _ = try cmdWait(c_old, 0);
+
+    // 4. Opening a second streaming CB on the same thread must fail closed (no deadlock).
+    try std.testing.expectError(Error.CommandBufferCommitFailed, cmdBegin(stream, true));
+
+    // 5. Committing a normal CB on the same thread while `c_stream` is open must fail closed (no deadlock).
+    const c_norm = try cmdBegin(stream, false);
+    const e_norm = try cmdBeginCompute(c_norm);
+    encSetKernel(e_norm, ck.raw);
+    encSetBytes(e_norm, &v, @sizeOf(u32), 0);
+    encLaunchBlocks(e_norm, .{ 1, 1, 1 }, .{ 32, 1, 1 });
+    encEnd(e_norm);
+    try std.testing.expectError(Error.CommandBufferCommitFailed, cmdCommitAsync(c_norm));
+    cmdRelease(c_norm);
+
+    // 6. Now encode & commit `c_stream` cleanly.
+    const e_s = try cmdBeginCompute(c_stream);
+    encSetKernel(e_s, ck.raw);
+    encSetBytes(e_s, &v, @sizeOf(u32), 0);
+    encLaunchBlocks(e_s, .{ 1, 1, 1 }, .{ 32, 1, 1 });
+    encEnd(e_s);
+    _ = try cmdCommitAndWait(c_stream, 0);
+}
+
+test "rdna4_hsa: streaming submit handles ring wrap and multi-slab growth cleanly" {
+    var mock: MockHsaState = .{
+        .kernarg_size = 64,
+        .queue_size_override = 16,
+        .auto_retire_on_doorbell = true,
+    };
+    mock.reset();
+
+    {
+        var info: hal.DeviceInfo = .{};
+        const dev = try initWithRuntime(MockHsaState.runtime(), null, .{}, &info);
+        defer deviceRelease(dev);
+        const stream = try streamCreate(dev);
+        defer streamRelease(stream);
+        const ck = try kernelCompile(dev, .hsaco, "\x7fELF\x02\x01\x01\x40stream-wrap", "k_wrap", .fast);
+        defer kernelRelease(ck.raw);
+
+        const c = try cmdBegin(stream, true);
+        const cmd_ptr = as(Command, c);
+        const e = try cmdBeginCompute(c);
+        // Position slab near its end so dispatch #2 triggers a slab roll into extra_slabs.
+        cmd_ptr.stream_slab_off = cmd_ptr.kernarg_slab.?.cap - 64;
+
+        // Launch 36 packets across a 16-slot AQL ring (forces 2+ ring wraps, both STREAM_KICK_FIRST=8 and
+        // STREAM_KICK_MASK=31 periodic kicks, plus a slab roll into extra_slabs).
+        for (0..36) |i| {
+            const val: u32 = @intCast(i + 1);
+            encSetKernel(e, ck.raw);
+            encSetBytes(e, &val, @sizeOf(u32), 0);
+            encLaunchBlocks(e, .{ @intCast(i + 1), 1, 1 }, .{ 32, 1, 1 });
+        }
+        encEnd(e);
+        try std.testing.expectEqual(@as(usize, 1), cmd_ptr.extra_slabs.items.len);
+        try std.testing.expectEqual(@as(u32, 2), mock.ka_allocs);
+        try std.testing.expect(mock.doorbell_rings >= 2);
+
+        _ = try cmdCommitAndWait(c, 0);
+        // 36 dispatches + 1 trailing BarrierAndPacket = 37 total packets published across ring wrap.
+        try std.testing.expectEqual(@as(u64, 37), mock.write_index);
+        try std.testing.expectEqual(@as(u64, 37), mock.read_index);
+        // Packet 0 used SYSTEM acquire + AGENT release; packet 1 used AGENT acquire + AGENT release.
+        const exp_hdr0 = hsa.buildDispatchFullHeaderWithScope(1, true, hsa.FENCE_SCOPE_SYSTEM, hsa.FENCE_SCOPE_AGENT);
+        const exp_hdr1 = hsa.buildDispatchFullHeaderWithScope(1, true, hsa.FENCE_SCOPE_AGENT, hsa.FENCE_SCOPE_AGENT);
+        try std.testing.expectEqual(exp_hdr0, mock.retired_headers[0]);
+        try std.testing.expectEqual(exp_hdr1, mock.retired_headers[1]);
+    }
+
+    try std.testing.expectEqual(@as(u32, 2), mock.ka_allocs);
+    try std.testing.expectEqual(@as(u32, 2), mock.ka_frees);
+    try std.testing.expectEqual(mock.sig_creates, mock.sig_destroys);
 }
