@@ -19,7 +19,7 @@ against `build/isa/work/qwen4/k_delta128_b4_fast/k.gfx11.s` when present):
 
 Hand-modified gfx1151 derivatives (6, explicitly marked `Modified from ROCm/plasm 63fd4bb` in
 their file headers and verified on live Strix Halo hardware by `scripts/run-rdna-wave2r-hsa-parity.sh`
-and `scripts/run-rdna-wave2-hsa-parity.sh`):
+and `scripts/run-rdna-plasm63-lmh-screen-hsa-parity.sh`):
   - `packages/groups/rdna_attn/kernels/gfx1151/k_qsa_combine_q8.s`
   - `packages/groups/rdna_matmul/kernels/gfx1151/k_gemv_bf16_b4_fast.s`
   - `packages/groups/rdna_matmul/kernels/gfx1151/k_gemv_q5k_b4.s`
@@ -173,6 +173,8 @@ def main() -> int:
             if ref_body != got_body:
                 print("MISMATCH packages/groups/rdna_recurrent/kernels/gfx1151/k_delta128_b4_fast.s vs plasm_isa.py output", file=sys.stderr)
                 mismatches += 1
+        else:
+            print(f"SKIP: k_delta128_b4_fast translated artifact not present at {translated_ref}")
         # Verify all 6 hand-modified gfx1151 files carry explicit Modified provenance headers.
         for rel in HAND_MODIFIED_FILES:
             p = repo_root / rel
