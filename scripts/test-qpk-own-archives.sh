@@ -139,7 +139,8 @@ mkdir -p "$app" "$work/home" "$work/archive-tree"
   "$qpk" add --no-install "github:quicksilver-ai/quicksilver//packages/quickserve@$(git -C "$work/real" rev-parse HEAD)"
   "$qpk" lock
   "$qpk" install --no-build
-) >"$work/app.txt" 2>&1 || { cat "$work/app.txt" >&2; fail "quickserve does not install from its commit"; }
+  # Into the log at once: a run that is stopped while this hangs must show the last line.
+) 2>&1 | tee "$work/app.txt" || fail "quickserve does not install from its commit"
 installed=$(find "$app/.quickpack" -maxdepth 2 -type d -name quickserve)
 [[ -d "$installed" ]] || { cat "$work/app.txt" >&2; fail "no installed quickserve in $app/.quickpack"; }
 [[ -f "$installed/.quickpack-adapted.yaml" ]] || fail "the installed closure has no root manifest"
