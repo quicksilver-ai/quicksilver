@@ -1626,6 +1626,14 @@ pub const Generation = struct {
         return self.writeManifestTracked(bytes, &renamed);
     }
 
+    /// The manifest as it is on disk now, which can be newer than `manifest`.
+    pub fn currentManifestAlloc(self: *const Generation) !?[]u8 {
+        return fsopen.readOptional(self.allocator, self.cfg.anchor_fd, self.cfg.manifest_target orelse return null, .{
+            .source = .project,
+            .max_bytes = 4 * 1024 * 1024,
+        });
+    }
+
     pub fn writeManifestTracked(self: *const Generation, bytes: []const u8, renamed_out: *bool) !void {
         renamed_out.* = false;
         if (self.publish_state == .failed) return error.PublishNotCommitted;

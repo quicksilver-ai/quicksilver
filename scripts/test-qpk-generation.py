@@ -487,8 +487,36 @@ def rewrite_stays_readable(p: Project) -> None:
         (p.dir / "fix.patch").write_text(patch_text("first"))
         p.ok(*step)
         text = manifest.read_text()
-        assert "licenses: {}" in text and "security: {}" in text and '"echo a:b > marker"' in text, f"{step}:\n{text}"
+        assert text.startswith(REWRITE) and '    build: [sh, -c, "echo a:b > marker"]\n' in text, f"{step}:\n{text}"
         p.ok("list")
+
+
+def settings_stay_at_another_version(p: Project) -> None:
+    """`qpk add` with another version of the same package changes only the version."""
+    dep = p.package("dep")
+    depend_on_commit(p, dep)
+    git(dep, "tag", "v2")
+    manifest = p.dir / "quickpack.yaml"
+    settings = "    endpoints: [cpu]   # not on a GPU\n    patches:\n    - fix.patch\n"
+    (p.dir / "fix.patch").write_text(patch_text("first"))
+    before = manifest.read_text() + settings
+    manifest.write_text(before)
+    p.ok("add", "--no-install", "github:acme/dep@v2", "--name", "dep")
+    now = manifest.read_text()
+    assert settings in now and "v2" in now, now
+    changed = [line for line in now.splitlines() if line not in before.splitlines()]
+    assert len(changed) == 1, f"more than the version changed: {changed}"
+
+
+def edit_during_the_install_stays(p: Project) -> None:
+    """A build saves quickpack.yaml while qpk installs, as a person can in an editor."""
+    manifest = p.dir / "quickpack.yaml"
+    p.depend("a", f"echo '# saved in between' >> {manifest}; {BUILD}")
+    p.ok("approve", "a")
+    p.ok("install", f"path:{p.package('b')}")
+    text = manifest.read_text()
+    assert "# saved in between\n" in text and "pkg-b" in text, text
+    p.ok("list")
 
 
 def manifests_of_this_repository_stay_readable(p: Project) -> None:
@@ -497,10 +525,18 @@ def manifests_of_this_repository_stay_readable(p: Project) -> None:
     names = git(repo, "ls-files", "quickpack.yaml", "*/quickpack.yaml").splitlines()
     assert len(names) > 10, f"found only {names}"
     for name in names:
-        (p.dir / "quickpack.yaml").write_text((repo / name).read_text())
+        manifest = p.dir / "quickpack.yaml"
+        before = (repo / name).read_text()
+        manifest.write_text(before)
         for step in (("add", "--no-install", f"path:{other}"), ("patch", "list", "pkg-other")):
             r = p.run(*step)
             assert r.returncode == 0, f"{name}: {step[0]}: {r.stderr.strip()[-300:]}"
+        # Only new lines, and `libs:` for a file without this section.
+        added = [line for line in manifest.read_text().splitlines() if line.strip()]
+        for line in (line for line in before.splitlines() if line.strip()):
+            assert line in added, f"{name}: lost or changed: {line}"
+            added.remove(line)
+        assert len(added) <= 4, f"{name}: added {added}"
 
 
 def unusual_lock_of_an_older_qpk_stays(p: Project) -> None:
@@ -831,6 +867,8 @@ CASES = (
     unusual_lock_of_an_older_qpk_stays,
     rewrite_stays_readable,
     manifests_of_this_repository_stay_readable,
+    settings_stay_at_another_version,
+    edit_during_the_install_stays,
     closure_lock_of_an_older_qpk_stays,
     package_patch_in_an_older_lock,
     refused_path_in_a_lock,

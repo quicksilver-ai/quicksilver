@@ -455,13 +455,20 @@ pub const rows = [_]Row{
             },
         },
     },
-    // #2054: a command writes only a `quickpack.yaml` that `Manifest.fileTextAlloc` has read back.
+    // #2054: a command changes `quickpack.yaml` only through `manifest_edit.editAlloc`, which keeps the
+    // other lines and reads its text back. A whole new text is only for a file that does not exist yet.
     .{
         .id = "QPK-MANIFEST-1",
         .added_by = "manifest-reads-back-2054",
         .scope = &.{"packages/quickpack/src/main.zig"},
         .include_tests = false,
-        .rule = .{ .names_only_in_owners = .{ .names = &.{.{ .exact = "serialize" }} } },
+        .allow = &.{.{
+            .site = .{ .path = "packages/quickpack/src/main.zig", .decl = "cmdInit" },
+            .name = "fileTextAlloc",
+            .reason = "writes a new file",
+            .remover = "none: there is no text to keep",
+        }},
+        .rule = .{ .names_only_in_owners = .{ .names = &.{ .{ .exact = "serialize" }, .{ .exact = "fileTextAlloc" } } } },
     },
     // #2041: the raw text of a command stays in `manifest.zig`. Everybody else prints the view with `{f}`.
     .{
@@ -930,7 +937,7 @@ test "QPK-CMD-1: the raw text of a command is refused outside its owner" {
     try std.testing.expectEqual(@as(usize, 0), ok.findings.items.len);
 }
 
-test "QPK-MANIFEST-1: a command does not write a manifest text that nobody has read back" {
+test "QPK-MANIFEST-1: a command does not write a whole new text over a manifest" {
     const std = @import("std");
     const zc = @import("../root.zig");
     const th = @import("../tests.zig");
@@ -939,7 +946,8 @@ test "QPK-MANIFEST-1: a command does not write a manifest text that nobody has r
     const single = [_]zc.Row{row};
     for ([_]struct { []const u8, usize }{
         .{ "fn f(g: anytype, m: anytype) !void { try g.writeManifest(try m.serialize()); }\n", 1 },
-        .{ "fn f(g: anytype, m: anytype) !void { try g.writeManifest(try m.fileTextAlloc()); }\n", 0 },
+        .{ "fn f(g: anytype, m: anytype) !void { try g.writeManifest(try m.fileTextAlloc()); }\n", 1 },
+        .{ "fn f(g: anytype, m: anytype) !void { try g.writeManifest(try editedManifestAlloc(g, m)); }\n", 0 },
     }) |case| {
         try th.expectCleanParse(a, case[0]);
         var r = try zc.checkSource(a, "packages/quickpack/src/main.zig", case[0], &single, th.NO_ALLOW);

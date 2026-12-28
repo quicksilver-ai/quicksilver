@@ -11,6 +11,7 @@ const quickdevice = @import("quickdevice");
 const declaration = @import("declaration.zig");
 const lock_reader = @import("lock_reader.zig");
 const manifest = @import("manifest.zig");
+const manifest_edit = @import("manifest_edit.zig");
 const manifest_schema = @import("manifest_schema.zig");
 const home_env_mod = @import("home_env.zig");
 const fetcher = @import("fetcher.zig");
@@ -161,6 +162,38 @@ fn parseManifestFromGen(allocator: std.mem.Allocator, gen: *const activation.Gen
         std.debug.print("qpk: '{s}' not found (run `qpk init` first)\n", .{manifest.MANIFEST_FILE});
         return error.ManifestNotFound;
     };
+}
+
+/// The new text for the manifest that `gen` has read, for the changes that made `m` of it.
+fn editedManifestAlloc(a: std.mem.Allocator, gen: *const activation.Generation, m: *const manifest.Manifest) ![]u8 {
+    const text = (try gen.manifest()) orelse return error.ManifestNotFound;
+    var base = try manifest.Manifest.parseFromYaml(a, text);
+    defer base.deinit();
+    return manifest_edit.editAlloc(a, text, &base, m);
+}
+
+/// Writes `proposed` from `editedManifestAlloc`. If somebody saved the file after `gen` read it, the
+/// same change goes into that text.
+fn writeEditedManifest(a: std.mem.Allocator, gen: *const activation.Generation, proposed: []const u8, renamed: *bool) !void {
+    const before = (try gen.manifest()) orelse return error.ManifestNotFound;
+    const now = try gen.currentManifestAlloc();
+    defer if (now) |n| a.free(n);
+    const current = now orelse before;
+    if (std.mem.eql(u8, current, before)) return gen.writeManifestTracked(proposed, renamed);
+    var base = try manifest.Manifest.parseFromYaml(a, before);
+    defer base.deinit();
+    var target = try manifest.Manifest.parseFromYaml(a, proposed);
+    defer target.deinit();
+    const both = manifest_edit.editAlloc(a, current, &base, &target) catch |err| {
+        if (err != error.OutOfMemory) std.debug.print(
+            "qpk: {s} changed while this command ran, and qpk cannot put its own change into the new file; the file stays as you saved it, so run the command again\n",
+            .{manifest.MANIFEST_FILE},
+        );
+        return err;
+    };
+    defer a.free(both);
+    try gen.writeManifestTracked(both, renamed);
+    std.debug.print("qpk: {s} changed while this command ran; it has both changes now, run `qpk install`\n", .{manifest.MANIFEST_FILE});
 }
 
 fn refuseExistingManifest() error{AlreadyExists} {
@@ -345,7 +378,10 @@ fn cmdAdd(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     }
 
     if (explicit_kind == null) {
-        if (no_install and package_arg.kindNeedsFetch(&dep)) {
+        const same_package = if (m.findDepConst(dep.name)) |old| (if (sameSource(old, &dep)) old else null) else null;
+        if (no_install and same_package != null) {
+            dep.kind = same_package.?.kind;
+        } else if (no_install and package_arg.kindNeedsFetch(&dep)) {
             if (spec.short == null) std.debug.print(
                 "qpk add: --no-install does not download '{s}', so its kind is not known; added as '{s}' (pass --kind to change it)\n",
                 .{ dep.name, dep.kind.sectionPrefix() },
@@ -366,13 +402,16 @@ fn cmdAdd(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
         null;
     defer if (replaced) |r| allocator.free(r);
 
+    // Only another version of the same package: what the project set for it stays.
+    if (m.findDepConst(dep_name)) |old| if (sameSource(old, &dep)) try keepSettings(allocator, &dep, old, explicit_build != null);
     _ = m.removeDep(dep.name);
     try m.addDep(allocator, dep);
     dep_owned = false;
-    const proposed = try m.fileTextAlloc(allocator);
+    const proposed = try editedManifestAlloc(allocator, &gen, &m);
     defer allocator.free(proposed);
     if (no_install) {
-        try gen.writeManifest(proposed);
+        var renamed = false;
+        try writeEditedManifest(allocator, &gen, proposed, &renamed);
         if (ctx.auto_global) {
             std.debug.print("qpk: no project here: added for your user\n", .{});
         }
@@ -404,6 +443,18 @@ fn sameSource(a: *const manifest.DepSpec, b: *const manifest.DepSpec) bool {
         std.mem.eql(u8, a.url orelse "", b.url orelse "") and
         std.mem.eql(u8, a.path orelse "", b.path orelse "") and
         std.mem.eql(u8, a.subdir orelse "", b.subdir orelse "");
+}
+
+/// Gives `dep` the settings of `old`, except its version, its checksum and, with `own_build`, its build.
+fn keepSettings(a: std.mem.Allocator, dep: *manifest.DepSpec, old: *const manifest.DepSpec, own_build: bool) !void {
+    var kept = try old.clone(a);
+    defer kept.deinit(a);
+    inline for (.{ "archive_limits", "optional", "source_only", "size", "endpoints", "adapter_recipe", "adapter_overlay", "patches", "entrypoints" }) |field| {
+        std.mem.swap(@TypeOf(@field(dep, field)), &@field(dep, field), &@field(kept, field));
+    }
+    if (!own_build) std.mem.swap(@TypeOf(dep.build_cmd), &dep.build_cmd, &kept.build_cmd);
+    if (kept.files.items.len > 0) std.mem.swap(@TypeOf(dep.files), &dep.files, &kept.files);
+    if (kept.pinned_files.items.len > 0) std.mem.swap(@TypeOf(dep.pinned_files), &dep.pinned_files, &kept.pinned_files);
 }
 
 /// Reads the kind of a new dependency from its package, with the host and trusted publishers
@@ -479,7 +530,7 @@ fn cmdRemove(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
         return error.NotFound;
     };
     _ = m.removeDep(effective_name);
-    const proposed = try m.fileTextAlloc(allocator);
+    const proposed = try editedManifestAlloc(allocator, &gen, &m);
     defer allocator.free(proposed);
     const resolution = @import("resolution.zig");
     const lock_policy = lock_reader.policyFor(.remove);
@@ -538,7 +589,8 @@ fn cmdRemove(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
             std.debug.print("qpk: unlinked {d} command(s) for '{s}'\n", .{ unlinked, effective_name });
         }
     }
-    try gen.writeManifest(proposed);
+    var renamed = false;
+    try writeEditedManifest(allocator, &gen, proposed, &renamed);
     if (ctx.auto_global) {
         std.debug.print("qpk: no project here: removed for your user\n", .{});
     }
@@ -973,7 +1025,7 @@ fn runInstallWithGen(
             try m.addDep(allocator, dep);
         }
         if (request == null) {
-            inline_proposed = try m.fileTextAlloc(allocator);
+            inline_proposed = try editedManifestAlloc(allocator, gen, m);
         }
     }
 
@@ -1204,7 +1256,8 @@ fn runInstallWithGen(
         if (preloaded_proposed orelse inline_proposed) |proposed| {
             try fetcher.checkpoint("crash:before-manifest");
             try fetcher.checkpoint("enospc:manifest-write");
-            try gen.writeManifest(proposed);
+            var renamed = false;
+            try writeEditedManifest(allocator, gen, proposed, &renamed);
         }
     }
 
@@ -4287,10 +4340,10 @@ fn runPatchOp(ctx: *Ctx, op: patch_command.Op, parsed: *const cli_args.Parsed) a
         errdefer if (!manifest_renamed) {
             if (res.created_path) |cp| fsopen.deleteRelTreeBestEffort(ctx.gpa, cp);
         };
-        const proposed = try project.fileTextAlloc(ctx.gpa);
+        const proposed = try editedManifestAlloc(ctx.gpa, &gen, &project);
         defer ctx.gpa.free(proposed);
         try fetcher.checkpoint("enospc:manifest-write");
-        try gen.writeManifestTracked(proposed, &manifest_renamed);
+        try writeEditedManifest(ctx.gpa, &gen, proposed, &manifest_renamed);
         try fetcher.checkpoint("fail:manifest-post-rename-sync");
         std.debug.print("Updated quickpack.yaml. Reinstall {s} to refresh quickpack.lock.\n", .{dep});
     }

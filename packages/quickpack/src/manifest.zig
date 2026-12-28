@@ -2215,15 +2215,17 @@ pub const Manifest = struct {
         }
 
         if (self.license_policy) |*lp| {
-            const start = aw.written().len;
+            try w.writeAll("\nlicenses:\n");
+            const body_start = aw.written().len;
             try lp.serializeInto(w, allocator);
-            try closeBlock(&aw, start + "\nlicenses:\n".len, purpose);
+            try closeBlock(&aw, body_start, purpose);
         }
 
         if (self.security_policy) |*sp| {
-            const start = aw.written().len;
+            try w.writeAll("\nsecurity:\n");
+            const body_start = aw.written().len;
             try sp.serializeInto(w, allocator);
-            try closeBlock(&aw, start + "\nsecurity:\n".len, purpose);
+            try closeBlock(&aw, body_start, purpose);
         }
 
         if (self.entrypoints.count() > 0) {

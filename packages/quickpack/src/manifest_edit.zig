@@ -1,0 +1,533 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Changes a person's `quickpack.yaml` in place (#2054).
+//!
+//! `editAlloc` is the only way in which `qpk add`, `remove`, `patch` and `install <spec>` make the new
+//! text. It finds the dependencies that differ between two manifests and changes only their lines.
+//! Comments, the order, the quotes and the keys that qpk does not know stay as they are. It then reads
+//! its own text back: the result must be the old manifest with these changes, in every field.
+
+const std = @import("std");
+const manifest = @import("manifest.zig");
+const manifest_schema = @import("manifest_schema.zig");
+const qsyaml = @import("qsyaml");
+
+const Allocator = std.mem.Allocator;
+const DepSpec = manifest.DepSpec;
+const Manifest = manifest.Manifest;
+
+/// The text `current` with the changes that lead from the manifest `base` to `target`. `current` is
+/// the text of `base`, or a later one that somebody else changed in between.
+pub fn editAlloc(a: Allocator, current: []const u8, base: *const Manifest, target: *const Manifest) ![]u8 {
+    var arena: std.heap.ArenaAllocator = .init(a);
+    defer arena.deinit();
+    const s = arena.allocator();
+
+    // Both go through the writer once, so that they differ only where the command changed something.
+    const before = try Manifest.parseFromYaml(s, try base.fileTextAlloc(s));
+    const after_text = try target.fileTextAlloc(s);
+    const after = try Manifest.parseFromYaml(s, after_text);
+
+    var text = current;
+    for (before.deps.items) |*dep| {
+        if (after.findDepConst(dep.name) == null) text = try step(s, text, after_text, dep, null);
+    }
+    for (after.deps.items) |*dep| {
+        const old = before.findDepConst(dep.name);
+        if (old) |o| if (same(o.*, dep.*)) continue;
+        text = try step(s, text, after_text, old, dep);
+    }
+    return a.dupe(u8, text);
+}
+
+/// One dependency: `old` becomes `new`. Null means that there is none.
+fn step(s: Allocator, text: []const u8, after_text: []const u8, old: ?*const DepSpec, new: ?*const DepSpec) ![]const u8 {
+    const name = (new orelse old.?).name;
+    const was = try Manifest.parseFromYaml(s, text);
+    const made: Edits = .{ .s = s, .text = text, .after = try Text.init(s, after_text) };
+
+    // First only the settings that differ. If the entry has a form where that does not work, all of it.
+    if (new) |dep| if (old) |o| if (was.findDepConst(name)) |here| {
+        var want = here.*;
+        inline for (@typeInfo(DepSpec).@"struct".fields) |f| {
+            if (!same(@field(o, f.name), @field(dep, f.name))) @field(want, f.name) = @field(dep, f.name);
+        }
+        if (!same(o.version, dep.version) or !same(o.rev, dep.rev)) want.ref_from_default = false;
+        if (try made.settings(o, dep)) |edited| {
+            if (try isExpected(s, edited, &was, name, &want)) return edited;
+        }
+    };
+    const edited = if (new) |dep| try made.put(dep) else try made.remove(name);
+    if (edited) |result| if (try isExpected(s, result, &was, name, new)) return result;
+    std.debug.print(
+        "qpk: nothing changed: qpk cannot change '{s}' in this {s} without a change to something else; write its section over several lines, or edit it by hand\n",
+        .{ name, manifest.MANIFEST_FILE },
+    );
+    return error.ManifestNotEditable;
+}
+
+/// Whether `text` is the manifest `was` with `want` for the dependency `name`, and nothing else.
+fn isExpected(s: Allocator, text: []const u8, was: *const Manifest, name: []const u8, want: ?*const DepSpec) !bool {
+    const got = Manifest.parseFromYaml(s, text) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else false;
+    inline for (@typeInfo(Manifest).@"struct".fields) |f| {
+        if (comptime std.mem.eql(u8, f.name, "deps")) continue;
+        if (!same(@field(was, f.name), @field(got, f.name))) return false;
+    }
+    var others: usize = 0;
+    for (was.deps.items) |*dep| {
+        if (std.mem.eql(u8, dep.name, name)) continue;
+        others += 1;
+        if (!same(dep.*, (got.findDepConst(dep.name) orelse return false).*)) return false;
+    }
+    if (got.deps.items.len != others + @intFromBool(want != null)) return false;
+    const dep = want orelse return true;
+    return same(dep.*, (got.findDepConst(name) orelse return false).*);
+}
+
+/// Equal in every field. A new field of any of these types takes part without a change here.
+fn same(x: anytype, y: @TypeOf(x)) bool {
+    const T = @TypeOf(x);
+    if (T == Allocator) return true;
+    switch (@typeInfo(T)) {
+        .void => return true,
+        .optional => return if (x) |v| same(v, y orelse return false) else y == null,
+        .pointer, .array => {
+            if (x.len != y.len) return false;
+            for (x, y) |v, w| if (!same(v, w)) return false;
+            return true;
+        },
+        .@"union" => {
+            if (std.meta.activeTag(x) != std.meta.activeTag(y)) return false;
+            switch (x) {
+                inline else => |v, tag| return same(v, @field(y, @tagName(tag))),
+            }
+        },
+        .@"struct" => |info| {
+            if (@hasDecl(T, "getPtr")) {
+                if (x.count() != y.count()) return false;
+                for (x.keys(), x.values()) |k, v| if (!same(v, y.get(k) orelse return false)) return false;
+                return true;
+            }
+            // A list: its capacity does not count.
+            if (@hasField(T, "items")) return same(x.items, y.items);
+            inline for (info.fields) |f| if (!same(@field(x, f.name), @field(y, f.name))) return false;
+            return true;
+        },
+        else => return x == y,
+    }
+}
+
+/// A text and the start of each of its lines.
+const Lines = struct {
+    bytes: []const u8,
+    starts: []const usize,
+
+    fn init(s: Allocator, bytes: []const u8) Allocator.Error!Lines {
+        var starts: std.ArrayListUnmanaged(usize) = .empty;
+        // A byte order mark stays in front of the first line.
+        try starts.append(s, if (std.mem.startsWith(u8, bytes, "\xEF\xBB\xBF")) 3 else 0);
+        for (bytes, 0..) |c, i| if (c == '\n') try starts.append(s, i + 1);
+        return .{ .bytes = bytes, .starts = starts.items };
+    }
+
+    /// The bytes before line `line`, which counts from 1. A line after the last one starts at the end.
+    fn at(self: *const Lines, line: usize) usize {
+        return if (line <= self.starts.len) self.starts[line - 1] else self.bytes.len;
+    }
+
+    /// Replaces the lines from `first` up to and without `end` by `lines`, with the line ends of this text.
+    fn splice(self: *const Lines, s: Allocator, first: usize, end: usize, lines: []const u8) Allocator.Error![]const u8 {
+        const head = self.bytes[0..self.at(first)];
+        // The last line of a file can lack its line end.
+        const whole = lines.len == 0 or head.len <= self.starts[0] or head[head.len - 1] == '\n';
+        const added = try std.mem.concat(s, u8, &.{ if (whole) "" else "\n", lines });
+        const crlf = std.mem.indexOf(u8, self.bytes, "\r\n") != null;
+        const own = if (crlf) try std.mem.replaceOwned(u8, s, added, "\n", "\r\n") else added;
+        return std.mem.concat(s, u8, &.{ head, own, self.bytes[self.at(end)..] });
+    }
+};
+
+/// A manifest text with its tree.
+const Text = struct {
+    lines: Lines,
+    root: *const qsyaml.Map,
+
+    fn init(s: Allocator, bytes: []const u8) !Text {
+        const doc = try s.create(qsyaml.Document);
+        doc.* = try qsyaml.parse(s, bytes, .{ .max_bytes = manifest.manifest_max_bytes });
+        return .{ .lines = try .init(s, bytes), .root = try doc.asMap(null) };
+    }
+
+    fn section(self: *const Text, name: []const u8) ?Section {
+        for (manifest_schema.DEP_SECTION_KEYS) |key| {
+            const node = self.root.get(key) orelse continue;
+            if (node.* == .map and node.map.contains(name)) return .init(self.root, key);
+        }
+        return null;
+    }
+};
+
+const Section = struct {
+    key: []const u8,
+    span: qsyaml.Span,
+    map: *const qsyaml.Map,
+
+    fn init(root: *const qsyaml.Map, key: []const u8) Section {
+        return .{ .key = key, .span = root.keySpanAt(root.entries.getIndex(key).?), .map = &root.get(key).?.map };
+    }
+};
+
+fn spanOf(map: *const qsyaml.Map, key: []const u8) ?qsyaml.Span {
+    return map.keySpanAt(map.entries.getIndex(key) orelse return null);
+}
+
+/// The keys of an entry that hold each setting that can change on its own. The first is the one qpk writes.
+const SETTINGS = [_]struct { fields: []const []const u8, keys: []const []const u8 }{
+    .{ .fields = &.{"version"}, .keys = &.{ "version", "tag", "rev" } },
+    .{ .fields = &.{"rev"}, .keys = &.{ "rev", "version", "tag" } },
+    .{ .fields = &.{"sha256"}, .keys = &.{"sha256"} },
+    .{ .fields = &.{"build_cmd"}, .keys = &.{"build"} },
+    .{ .fields = &.{"archive_limits"}, .keys = &.{"limits"} },
+    .{ .fields = &.{"optional"}, .keys = &.{"optional"} },
+    .{ .fields = &.{"source_only"}, .keys = &.{"source_only"} },
+    .{ .fields = &.{"size"}, .keys = &.{"size"} },
+    .{ .fields = &.{"endpoints"}, .keys = &.{"endpoints"} },
+    .{ .fields = &.{ "adapter_recipe", "adapter_overlay" }, .keys = &.{"adapter"} },
+    .{ .fields = &.{"patches"}, .keys = &.{"patches"} },
+    .{ .fields = &.{ "files", "pinned_files" }, .keys = &.{"files"} },
+    .{ .fields = &.{"entrypoints"}, .keys = &.{ "entrypoints", "endpoint_overrides" } },
+};
+
+/// Whether `SETTINGS` has the field `name`.
+fn isSetting(comptime name: []const u8) bool {
+    for (SETTINGS) |setting| for (setting.fields) |f| if (std.mem.eql(u8, f, name)) return true;
+    return false;
+}
+
+/// Makes a new text from `text` by whole lines. `after` is the text of qpk's own writer, where the lines
+/// of each new entry come from. A null result means that this way does not work for the form of the file.
+const Edits = struct {
+    s: Allocator,
+    text: []const u8,
+    after: Text,
+
+    /// Lines `first` to `last` of qpk's own text, with `indent` in place of `from` spaces.
+    fn taken(self: *const Edits, first: usize, last: usize, from: usize, indent: usize) ![]const u8 {
+        var out: std.ArrayListUnmanaged(u8) = .empty;
+        const spaces = try self.s.alloc(u8, indent);
+        @memset(spaces, ' ');
+        for (first..last + 1) |line| {
+            try out.appendSlice(self.s, spaces);
+            try out.appendSlice(self.s, self.after.lines.bytes[self.after.lines.at(line) + from .. self.after.lines.at(line + 1)]);
+        }
+        return out.items;
+    }
+
+    /// The new entry of `dep`: its name at column `outer`, its keys at column `inner`.
+    fn entry(self: *const Edits, dep: *const DepSpec, outer: usize, inner: usize) ![]const u8 {
+        const span = spanOf(self.after.section(dep.name).?.map, dep.name).?;
+        return std.mem.concat(self.s, u8, &.{
+            try self.taken(span.line, span.line, 2, outer),
+            try self.taken(span.line + 1, span.end_line, 4, inner),
+        });
+    }
+
+    /// The columns of the entries of `section`, and of the keys in them.
+    fn columns(section: Section) [2]usize {
+        const outer = section.map.keySpanAt(0).col - 1;
+        for (section.map.entries.values()) |*node| {
+            if (node.* == .map and !node.map.flow and node.map.count() > 0) return .{ outer, node.map.keySpanAt(0).col - 1 };
+        }
+        return .{ outer, outer + 2 };
+    }
+
+    /// Changes only the keys of the settings that differ between `old` and `new`.
+    fn settings(self: *const Edits, old: *const DepSpec, new: *const DepSpec) !?[]const u8 {
+        inline for (@typeInfo(DepSpec).@"struct".fields) |f| {
+            if (comptime !isSetting(f.name)) if (!same(@field(old, f.name), @field(new, f.name))) return null;
+        }
+        const theirs = self.after.section(new.name).?.map.get(new.name).?.map;
+        var text = self.text;
+        inline for (SETTINGS) |setting| {
+            const changed = inline for (setting.fields) |f| {
+                if (!same(@field(old, f), @field(new, f))) break true;
+            } else false;
+            // A new `version:` takes the place of the old `rev:`, and the other way round.
+            const gone = comptime std.mem.eql(u8, setting.fields[0], "version") or std.mem.eql(u8, setting.fields[0], "rev");
+            if (changed and !(gone and @field(new, setting.fields[0]) == null)) {
+                const file = try Text.init(self.s, text);
+                const section = file.section(new.name) orelse return null;
+                if (section.map.flow) return null;
+                const span = spanOf(section.map, new.name).?;
+                const node = section.map.get(new.name).?;
+                const cols = columns(section);
+                const lines = if (spanOf(&theirs, setting.keys[0])) |own| own else null;
+                switch (node.*) {
+                    .map => |*map| {
+                        if (map.flow) return null;
+                        text = try self.setKeys(&file, map, span, setting.keys, lines);
+                    },
+                    // `name: <short form>` becomes a block that keeps the short form.
+                    .scalar => |scalar| {
+                        const own = lines orelse return null;
+                        var source: std.Io.Writer.Allocating = .init(self.s);
+                        const w = &source.writer;
+                        try w.splatByteAll(' ', cols[0]);
+                        try qsyaml.writeScalar(w, new.name);
+                        try w.writeAll(":\n");
+                        try w.splatByteAll(' ', cols[1]);
+                        try w.writeAll("source: ");
+                        try qsyaml.writeQuotedString(w, scalar.text);
+                        try w.writeAll("\n");
+                        try w.writeAll(try self.taken(own.line, own.end_line, 4, cols[1]));
+                        text = try file.lines.splice(self.s, span.line, span.end_line + 1, source.written());
+                    },
+                    else => return null,
+                }
+            }
+        }
+        return text;
+    }
+
+    /// Takes `keys` out of the entry `map` and puts `lines` of qpk's own text at the place of the first one.
+    fn setKeys(self: *const Edits, file: *const Text, map: *const qsyaml.Map, span: qsyaml.Span, keys: []const []const u8, lines: ?qsyaml.Span) ![]const u8 {
+        var text = file.lines;
+        var place = span.end_line + 1;
+        var found: std.ArrayListUnmanaged(qsyaml.Span) = .empty;
+        for (keys) |key| if (spanOf(map, key)) |at| try found.append(self.s, at);
+        std.mem.sort(qsyaml.Span, found.items, {}, struct {
+            fn later(_: void, x: qsyaml.Span, y: qsyaml.Span) bool {
+                return x.line > y.line;
+            }
+        }.later);
+        for (found.items) |at| {
+            place = at.line;
+            text = try .init(self.s, try text.splice(self.s, at.line, at.end_line + 1, ""));
+        }
+        const own = lines orelse return text.bytes;
+        return text.splice(self.s, place, place, try self.taken(own.line, own.end_line, 4, map.keySpanAt(0).col - 1));
+    }
+
+    /// Adds the entry of `dep`, or puts it in the place of the old one.
+    fn put(self: *const Edits, dep: *const DepSpec) !?[]const u8 {
+        var file = try Text.init(self.s, self.text);
+        if (file.root.flow) return null;
+        const key = sectionFor(&file, dep.kind);
+        if (file.section(dep.name)) |section| {
+            if (section.map.flow) return null;
+            if (std.mem.eql(u8, section.key, key)) {
+                const span = spanOf(section.map, dep.name).?;
+                const cols = columns(section);
+                return try file.lines.splice(self.s, span.line, span.end_line + 1, try self.entry(dep, cols[0], cols[1]));
+            }
+            // It has another kind now.
+            file = try Text.init(self.s, (try self.remove(dep.name)) orelse return null);
+        }
+        const bytes = file.lines.bytes;
+        if (file.root.get(key) == null) {
+            const end = file.lines.starts.len + 1;
+            const blank: []const u8 = if (std.mem.endsWith(u8, bytes, "\n\n") or std.mem.endsWith(u8, bytes, "\n\r\n")) "" else "\n";
+            return try file.lines.splice(self.s, end, end, try std.mem.concat(self.s, u8, &.{ blank, key, ":\n", try self.entry(dep, 2, 4) }));
+        }
+        const section: Section = .init(file.root, key);
+        if (section.map.count() == 0) {
+            // `libs: {}`
+            return try file.lines.splice(self.s, section.span.line, section.span.end_line + 1, try std.mem.concat(self.s, u8, &.{ key, ":\n", try self.entry(dep, 2, 4) }));
+        }
+        if (section.map.flow) return null;
+        const cols = columns(section);
+        return try file.lines.splice(self.s, section.span.end_line + 1, section.span.end_line + 1, try self.entry(dep, cols[0], cols[1]));
+    }
+
+    /// `dependencies:` is an older name of `assets:`; a file that has only this one keeps it.
+    fn sectionFor(file: *const Text, kind: manifest.DepKind) []const u8 {
+        const own = kind.sectionPrefix();
+        if (kind == .asset and file.root.get(own) == null and file.root.get("dependencies") != null) return "dependencies";
+        return own;
+    }
+
+    fn remove(self: *const Edits, name: []const u8) !?[]const u8 {
+        const file = try Text.init(self.s, self.text);
+        const section = file.section(name) orelse return self.text;
+        if (file.root.flow or section.map.flow) return null;
+        const span = spanOf(section.map, name).?;
+        const text = try file.lines.splice(self.s, span.line, span.end_line + 1, "");
+        if (section.map.count() > 1) return text;
+        // The parser refuses a section without a value.
+        const left = try Lines.init(self.s, text);
+        const line = text[left.at(section.span.line)..left.at(section.span.line + 1)];
+        const colon = std.mem.indexOfScalar(u8, line, ':') orelse return null;
+        return try std.mem.concat(self.s, u8, &.{ text[0 .. left.at(section.span.line) + colon + 1], " {}", text[left.at(section.span.line) + colon + 1 ..] });
+    }
+};
+
+const TEST_FILE =
+    \\# My project
+    \\package: {name: app}   # one line
+    \\
+    \\libs:
+    \\    # the first one
+    \\    one:
+    \\        repo: 'acme/one'   # quoted
+    \\        # which version
+    \\        tag: v1.0.0
+    \\        patches:
+    \\        - a.patch
+    \\    short: github:acme/short
+    \\    # after the last one
+    \\
+    \\# only assets
+    \\dependencies:
+    \\  data: ../data
+    \\entrypoints:
+    \\  cpu: {library: l.so, target: apple-silicon}
+    \\
+;
+
+/// Runs `change` on the manifest of `text` and returns the new text.
+fn editedBy(a: Allocator, text: []const u8, change: *const fn (*Manifest) anyerror!void) ![]u8 {
+    var base = try Manifest.parseFromYaml(a, text);
+    defer base.deinit();
+    var target = try Manifest.parseFromYaml(a, text);
+    defer target.deinit();
+    try change(&target);
+    return editAlloc(a, text, &base, &target);
+}
+
+const test_changes = struct {
+    fn addTo(m: *Manifest, spec: []const u8, name: []const u8, kind: manifest.DepKind) !void {
+        var dep = try manifest.parseShorthandSpec(m.allocator, spec, name, kind);
+        errdefer dep.deinit(m.allocator);
+        try m.addDep(m.allocator, dep);
+    }
+    fn addLib(m: *Manifest) !void {
+        try addTo(m, "path:../two", "two", .lib);
+    }
+    fn addAsset(m: *Manifest) !void {
+        try addTo(m, "path:../more", "more", .asset);
+    }
+    fn addWeight(m: *Manifest) !void {
+        try addTo(m, "hf://org/w@main", "w", .weight);
+    }
+    fn removeOne(m: *Manifest) !void {
+        _ = m.removeDep("one");
+    }
+    fn removeData(m: *Manifest) !void {
+        _ = m.removeDep("data");
+    }
+    fn newVersion(m: *Manifest) !void {
+        const dep = m.findDep("one").?;
+        m.allocator.free(dep.rev.?);
+        dep.rev = null;
+        dep.version = try m.allocator.dupe(u8, "^2.0.0");
+    }
+    fn patchShort(m: *Manifest) !void {
+        const path = try m.allocator.dupe(u8, "s.patch");
+        errdefer m.allocator.free(path);
+        try m.findDep("short").?.patches.append(m.allocator, .{ .path = path });
+    }
+    fn noPatch(m: *Manifest) !void {
+        var old = m.findDep("one").?.patches.orderedRemove(0);
+        old.deinit(m.allocator);
+    }
+    fn otherSource(m: *Manifest) !void {
+        _ = m.removeDep("one");
+        try addTo(m, "path:../one", "one", .lib);
+    }
+    fn otherKind(m: *Manifest) !void {
+        m.findDep("one").?.kind = .kernel;
+    }
+    fn nothing(_: *Manifest) !void {}
+};
+
+test "a change of quickpack.yaml keeps every other line" {
+    const a = std.testing.allocator;
+    const c = test_changes;
+    const one = "    one:\n        repo: 'acme/one'   # quoted\n        # which version\n        tag: v1.0.0\n        patches:\n        - a.patch\n";
+    // `old` in the file becomes `new`, and nothing else changes.
+    const cases = [_]struct { change: *const fn (*Manifest) anyerror!void, old: []const u8, new: []const u8 }{
+        .{ .change = c.nothing, .old = "", .new = "" },
+        .{ .change = c.addLib, .old = "short: github:acme/short\n", .new = "short: github:acme/short\n    two:\n        source: path\n        path: ../two\n" },
+        .{ .change = c.addAsset, .old = "  data: ../data\n", .new = "  data: ../data\n  more:\n    source: path\n    path: ../more\n" },
+        .{ .change = c.addWeight, .old = "target: apple-silicon}\n", .new = "target: apple-silicon}\n\nweights:\n  w:\n    source: hf\n    repo: org/w\n    rev: main\n" },
+        .{ .change = c.removeOne, .old = one, .new = "" },
+        .{ .change = c.removeData, .old = "dependencies:\n  data: ../data\n", .new = "dependencies: {}\n" },
+        .{ .change = c.newVersion, .old = "        tag: v1.0.0\n", .new = "        version: ^2.0.0\n" },
+        .{ .change = c.patchShort, .old = "    short: github:acme/short\n", .new = "    short:\n        source: \"github:acme/short\"\n        patches:\n          - s.patch\n" },
+        .{ .change = c.noPatch, .old = "        patches:\n        - a.patch\n", .new = "" },
+        .{ .change = c.otherSource, .old = one, .new = "    one:\n        source: path\n        path: ../one\n" },
+    };
+    for (cases, 0..) |case, i| {
+        errdefer std.debug.print("case {d}\n", .{i});
+        for ([_][]const u8{ "", "\xEF\xBB\xBF" }) |mark| for ([_]bool{ false, true }) |crlf| {
+            var text = try std.mem.concat(a, u8, &.{ mark, TEST_FILE });
+            defer a.free(text);
+            var want = if (case.old.len == 0) try a.dupe(u8, text) else try std.mem.replaceOwned(u8, a, text, case.old, case.new);
+            defer a.free(want);
+            if (crlf) for ([_]*[]u8{ &text, &want }) |s| {
+                const other = try std.mem.replaceOwned(u8, a, s.*, "\n", "\r\n");
+                a.free(s.*);
+                s.* = other;
+            };
+            const got = try editedBy(a, text, case.change);
+            defer a.free(got);
+            try std.testing.expectEqualStrings(want, got);
+        };
+    }
+    // Another kind: the entry leaves its section.
+    const moved = try editedBy(a, TEST_FILE, c.otherKind);
+    defer a.free(moved);
+    try std.testing.expect(std.mem.indexOf(u8, moved, one) == null);
+    try std.testing.expect(std.mem.indexOf(u8, moved, "\nkernels:\n  one:\n    source: github\n") != null);
+}
+
+test "forms of quickpack.yaml that need more than a new line" {
+    const a = std.testing.allocator;
+    const c = test_changes;
+    const cases = [_]struct { []const u8, *const fn (*Manifest) anyerror!void, []const u8 }{
+        // Without a line end after the last line, and an empty section.
+        .{ "libs:\n  one: ../one", c.addLib, "libs:\n  one: ../one\n  two:\n    source: path\n    path: ../two\n" },
+        .{ "libs: {}", c.addLib, "libs:\n  two:\n    source: path\n    path: ../two\n" },
+        .{ "libs:   # mine\n  one: ../one\n", c.removeOne, "libs: {}   # mine\n" },
+        // An entry on one line gets a new form, but keeps what it means.
+        .{ "libs:\n  one: {repo: acme/one, rev: v1, endpoints: [cpu]}\n", c.newVersion, "libs:\n  one:\n    source: github\n    repo: acme/one\n    version: ^2.0.0\n    endpoints:\n      - cpu\n" },
+        .{ "libs:\n  one: github:acme/one@v1\n", c.newVersion, "libs:\n  one:\n    source: github\n    repo: acme/one\n    version: ^2.0.0\n" },
+    };
+    for (cases, 0..) |case, i| {
+        errdefer std.debug.print("case {d}\n", .{i});
+        const got = try editedBy(a, case[0], case[1]);
+        defer a.free(got);
+        try std.testing.expectEqualStrings(case[2], got);
+    }
+    // More than one entry on one line: qpk does not guess.
+    for ([_][]const u8{ "libs: {one: ../one, x: ../x}\n", "{libs: {one: ../one}}\n" }) |text| {
+        try std.testing.expectError(error.ManifestNotEditable, editedBy(a, text, c.addLib));
+        try std.testing.expectError(error.ManifestNotEditable, editedBy(a, text, c.removeOne));
+    }
+}
+
+test "a file that changed in between keeps both changes" {
+    const a = std.testing.allocator;
+    var base = try Manifest.parseFromYaml(a, TEST_FILE);
+    defer base.deinit();
+    var target = try Manifest.parseFromYaml(a, TEST_FILE);
+    defer target.deinit();
+    try test_changes.addLib(&target);
+    const now = try std.mem.replaceOwned(u8, a, TEST_FILE, "  data: ../data\n", "  data: ../other   # moved\n");
+    defer a.free(now);
+    const got = try editAlloc(a, now, &base, &target);
+    defer a.free(got);
+    try std.testing.expect(std.mem.indexOf(u8, got, "  data: ../other   # moved\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, got, "    two:\n        source: path\n") != null);
+}
+
+test "error-path: editAlloc, editedBy" {
+    const qsgate = @import("qsgate");
+    for ([_]*const fn (*Manifest) anyerror!void{ test_changes.patchShort, test_changes.newVersion, test_changes.otherKind }) |change| {
+        const runs = try qsgate.run(struct {
+            fn body(a: Allocator, how: *const fn (*Manifest) anyerror!void) !void {
+                a.free(try editedBy(a, TEST_FILE, how));
+            }
+        }.body, .{change});
+        try std.testing.expect(runs >= 2);
+    }
+}

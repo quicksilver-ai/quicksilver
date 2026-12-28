@@ -16019,5 +16019,6 @@ test "declaration: round-trip property across endpoint x device x recipes with s
 
 test {
     _ = short_names_scan;
+    _ = @import("manifest_edit.zig");
     _ = @import("package_arg.zig");
 }

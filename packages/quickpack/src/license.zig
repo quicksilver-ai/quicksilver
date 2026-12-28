@@ -231,8 +231,8 @@ pub const LicensePolicy = struct {
         return pol;
     }
 
+    /// Writes what stands below `licenses:`.
     pub fn serializeInto(self: *const LicensePolicy, w: *std.Io.Writer, a: Allocator) !void {
-        try w.writeAll("\nlicenses:\n");
         if (!self.check) {
             try w.writeAll("  check: false\n");
         }
