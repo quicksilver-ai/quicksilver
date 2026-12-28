@@ -1375,6 +1375,12 @@ pub const UnusableFile = struct {
     path: []u8,
     why: anyerror,
 
+    /// Not a literal with a `try` in it: an optional field that gets one can be non-null after the `try` fails,
+    /// and `deinit` then frees a path that was never written.
+    pub fn init(a: Allocator, path: []const u8, why: anyerror) Allocator.Error!UnusableFile {
+        return .{ .path = try a.dupe(u8, path), .why = why };
+    }
+
     fn deinit(self: *UnusableFile, a: Allocator) void {
         a.free(self.path);
     }
@@ -1497,7 +1503,7 @@ pub const DepSpec = struct {
             try out.local_files.append(a, own);
         }
         if (self.files_from) |s| out.files_from = try a.dupe(u8, s);
-        if (self.unusable_file) |file| out.unusable_file = .{ .path = try a.dupe(u8, file.path), .why = file.why };
+        if (self.unusable_file) |file| out.unusable_file = try .init(a, file.path, file.why);
         var ep_it = self.entrypoints.iterator();
         while (ep_it.next()) |kv| {
             const k = try a.dupe(u8, kv.key_ptr.*);
@@ -2980,7 +2986,8 @@ pub fn parseShorthandSpec(
             errdefer a.free(symbol);
             try dep.entrypoints.put(a, ep, .{ .library = lib, .symbol = symbol });
         }
-        dep.build_cmd = .{ .direct = .{ .shell = try std.fmt.allocPrint(a, "zig build {s} -Doptimize=ReleaseFast", .{entry.lib_name}) } };
+        const build = try std.fmt.allocPrint(a, "zig build {s} -Doptimize=ReleaseFast", .{entry.lib_name});
+        dep.build_cmd = .{ .direct = .{ .shell = build } };
         dep.sha256 = if (sha_opt) |h| try a.dupe(u8, h) else null;
         return dep;
     }

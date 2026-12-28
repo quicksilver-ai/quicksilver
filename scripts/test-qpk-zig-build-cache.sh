@@ -251,12 +251,14 @@ tar -czf "$work/z5/serve/dep_parent.tar.gz" -C "$work/z5/src" dep_parent
 
 z5_port_file="$work/z5/http.port"
 python3 -c '
-import functools, http.server, os, sys
+import functools, http.server, os, socketserver, sys
 root, pf = sys.argv[1], sys.argv[2]
 class Quiet(http.server.SimpleHTTPRequestHandler):
     def log_message(self, *args): pass
 h = functools.partial(Quiet, directory=root)
-srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), h)
+# Not HTTPServer: it asks for the name of its address first, which can take many seconds on a CI Mac.
+srv = socketserver.ThreadingTCPServer(("127.0.0.1", 0), h)
+srv.daemon_threads = True
 tmp = pf + ".tmp"
 with open(tmp, "w") as f:
     f.write(str(srv.server_address[1]) + "\n")
@@ -265,10 +267,12 @@ srv.serve_forever()
 ' "$work/z5/serve" "$z5_port_file" &
 z5_srv_pid=$!
 trap 'kill "$z5_srv_pid" 2>/dev/null || true; chmod -R u+rwx "$work" 2>/dev/null || true; rm -rf "$work"' EXIT
-for _ in $(seq 1 50); do
+for _ in $(seq 1 600); do
   [[ -s "$z5_port_file" ]] && break
+  kill -0 "$z5_srv_pid" 2>/dev/null || break
   sleep 0.1
 done
+[[ -s "$z5_port_file" ]] || { echo "FAIL Z5: the local web server did not start" >&2; exit 1; }
 z5_port=$(cat "$z5_port_file")
 
 printf '%s' "$mit_license" > "$work/z5/upstream/z5_consumer/LICENSE"
