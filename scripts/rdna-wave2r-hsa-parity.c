@@ -1,11 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 // Comprehensive live Strix Halo (gfx1151) direct-ROCr HSA parity, B=1==B=b batch invariance,
-// OOB output guard, and A B B A timing runner for all 10 kept Wave 2D-2R assembly kernels:
-//   rdna_attn (4):      k_qsa_score (nrows=1,9,512), k_qsa_iprep (aligned, unaligned p0, batched),
-//                       k_qsa_combine_q8, k_qsa_attn_pf_i8_kv16 (dense + sparse crossing 2048)
+// OOB output guard, and A B B A timing runner for all 7 kept Wave 2D-2R assembly kernels:
+//   rdna_attn (2):      k_qsa_score (nrows=1,9,512), k_qsa_attn_pf_i8_kv16 (dense + sparse crossing 2048)
 //   rdna_matmul (2):    k_gemv_bf16_b4_fast, k_gemv_q5k_b4
 //   rdna_moe (1):       k_router_dedup_b8 (B=1..8 with ties & repeated experts)
-//   rdna_recurrent (3): k_dec_hc_norm, k_gdn_norm_gate_q8, k_delta128_b4_fast (all 4 checkpoints)
+//   rdna_recurrent (2): k_dec_hc_norm, k_delta128_b4_fast (all 4 checkpoints)
 #include "rdna-hsa-parity-common.h"
 
 static void rand_f32(float *p, size_t n, float lo, float hi) {
@@ -182,194 +181,9 @@ static void test_qsa_score_batched(HsaCtx *ctx) {
     hsa_amd_memory_pool_free(sc_got); hsa_amd_memory_pool_free(sc_ref);
 }
 
-// Helper for D2: verify k_qsa_iprep iq, ik (f16 bit-exact), and ip (vs qs_fusion_qsa_pool_f16)
-static void run_qsa_iprep_case(
-    HsaCtx *ctx, KernInfo k_new, KernInfo k_old, KernInfo k_pool,
-    uint32_t p0, uint32_t nr, uint32_t grid_wgs, const char *label
-) {
-    const size_t grd = 4096;
-    const uint32_t max_pos = p0 + nr + 8;
-    const uint32_t max_blk = (max_pos + 3) / 4;
-    float *iqk = gpu_alloc(ctx, (size_t)nr * 640 * 4);
-    float *qn  = gpu_alloc(ctx, 128 * 4);
-    float *kn  = gpu_alloc(ctx, 128 * 4);
-    rand_f32(iqk, (size_t)nr * 640, -1.5f, 1.5f);
-    rand_f32(qn, 128, 0.5f, 1.5f);
-    rand_f32(kn, 128, 0.5f, 1.5f);
-
-    float    *iq_n = gpu_alloc_guarded(ctx, (size_t)nr * 512 * 4, grd);
-    float    *iq_o = gpu_alloc(ctx, (size_t)nr * 512 * 4);
-    uint16_t *ik_n = gpu_alloc_guarded(ctx, (size_t)max_pos * 128 * 2, grd);
-    float    *ik_o = gpu_alloc(ctx, (size_t)max_pos * 128 * 4);
-    uint16_t *ip_n = gpu_alloc_guarded(ctx, (size_t)max_blk * 128 * 2, grd);
-    uint16_t *ip_o = gpu_alloc(ctx, (size_t)max_blk * 128 * 2);
-
-    // Pre-seed prior positions [0..p0-1] with identical FP16-exact keys so unaligned p0%4!=0
-    // reads real non-zero global IK rows from earlier launches alongside LDS rows from this launch.
-    for (size_t i = 0; i < (size_t)p0 * 128; i++) {
-        uint16_t h = f32_to_f16(rng_f(-1.5f, 1.5f));
-        ik_n[i] = h;
-        ik_o[i] = (float)f16_to_f64(h);
-    }
-
-    struct __attribute__((packed)) { uint64_t iqk, iq, ik, ip, qn, kn; uint32_t p0, nr; } ka_n = {
-        (uint64_t)iqk, (uint64_t)iq_n, (uint64_t)ik_n, (uint64_t)ip_n, (uint64_t)qn, (uint64_t)kn, p0, nr
-    };
-    struct __attribute__((packed)) { uint64_t iqk, iq, ik, qn; uint32_t B, p0; float theta, eps; } ka_o = {
-        (uint64_t)iqk, (uint64_t)iq_o, (uint64_t)ik_o, (uint64_t)qn, nr, p0, 1e7f, 1e-6f
-    };
-    dispatch_sync(ctx, k_new, grid_wgs, 256, &ka_n, k_new.karg_sz);
-    dispatch_sync(ctx, k_old, nr * 5, 128, &ka_o, k_old.karg_sz);
-    check_guard(label, iq_n, (size_t)nr * 512 * 4, grd);
-    check_guard(label, ik_n, (size_t)max_pos * 128 * 2, grd);
-    check_guard(label, ip_n, (size_t)max_blk * 128 * 2, grd);
-
-    char tag[80];
-    snprintf(tag, sizeof(tag), "k_qsa_iprep[%s] iq vs qs_fusion", label);
-    check_f32_close(tag, iq_n, iq_o, (size_t)nr * 512, 5e-5f, 2e-5f);
-
-    // Verify IK[p0..p0+nr-1] is 0-ULP bit-exact to f32_to_f16(ik_o[p0..p0+nr-1]).
-    uint16_t *ik_exp = (uint16_t *)malloc((size_t)nr * 128 * 2);
-    for (size_t i = 0; i < (size_t)nr * 128; i++) {
-        uint16_t h = f32_to_f16(ik_o[(size_t)p0 * 128 + i]);
-        ik_exp[i] = h;
-        // Round reference IK to FP16 so qs_fusion_qsa_pool_f16 sees the exact same FP16 keys as k_qsa_iprep.
-        ik_o[(size_t)p0 * 128 + i] = (float)f16_to_f64(h);
-    }
-    snprintf(tag, sizeof(tag), "k_qsa_iprep[%s] ik_f16 bit_exact", label);
-    check_bit_exact(tag, ik_n + (size_t)p0 * 128, ik_exp, (size_t)nr * 128 * 2);
-    free(ik_exp);
-
-    // Verify IP pooled blocks [first_blk..last_blk-1] vs qs_fusion_qsa_pool_f16.
-    uint32_t first_blk = p0 / 4;
-    uint32_t last_blk  = (p0 + nr) / 4;
-    uint32_t n_blocks  = (last_blk > first_blk) ? (last_blk - first_blk) : 0;
-    if (n_blocks > 0) {
-        struct __attribute__((packed)) { uint64_t ip, ik, kn; uint32_t fb, nb; float theta, eps; } ka_p = {
-            (uint64_t)ip_o, (uint64_t)ik_o, (uint64_t)kn, first_blk, n_blocks, 1e7f, 1e-6f
-        };
-        dispatch_sync(ctx, k_pool, n_blocks, 128, &ka_p, k_pool.karg_sz);
-        size_t n_ip = (size_t)n_blocks * 128;
-        float *ip_nf = (float *)malloc(n_ip * 4);
-        float *ip_of = (float *)malloc(n_ip * 4);
-        for (size_t i = 0; i < n_ip; i++) {
-            ip_nf[i] = (float)f16_to_f64(ip_n[(size_t)first_blk * 128 + i]);
-            ip_of[i] = (float)f16_to_f64(ip_o[(size_t)first_blk * 128 + i]);
-        }
-        snprintf(tag, sizeof(tag), "k_qsa_iprep[%s] ip(%u blks) vs pool_f16", label, n_blocks);
-        check_f32_close(tag, ip_nf, ip_of, n_ip, 2e-3f, 2e-3f);
-        free(ip_nf); free(ip_of);
-    }
-
-    // For single-WG cases, also verify B=1 matches row 0 bit-for-bit on iq and ik[p0].
-    if (grid_wgs == 1 && nr > 1) {
-        float    *iq_1 = gpu_alloc(ctx, 512 * 4);
-        uint16_t *ik_1 = gpu_alloc(ctx, (size_t)max_pos * 128 * 2);
-        uint16_t *ip_1 = gpu_alloc(ctx, (size_t)max_blk * 128 * 2);
-        memcpy(ik_1, ik_n, (size_t)p0 * 128 * 2);
-        struct __attribute__((packed)) { uint64_t iqk, iq, ik, ip, qn, kn; uint32_t p0, nr; } ka_1 = {
-            (uint64_t)iqk, (uint64_t)iq_1, (uint64_t)ik_1, (uint64_t)ip_1, (uint64_t)qn, (uint64_t)kn, p0, 1
-        };
-        dispatch_sync(ctx, k_new, 1, 256, &ka_1, k_new.karg_sz);
-        snprintf(tag, sizeof(tag), "k_qsa_iprep[%s] B=1==B=%u iq row0", label, nr);
-        check_bit_exact(tag, iq_1, iq_n, 512 * 4);
-        snprintf(tag, sizeof(tag), "k_qsa_iprep[%s] B=1==B=%u ik row0", label, nr);
-        check_bit_exact(tag, ik_1 + (size_t)p0 * 128, ik_n + (size_t)p0 * 128, 128 * 2);
-        hsa_amd_memory_pool_free(iq_1); hsa_amd_memory_pool_free(ik_1); hsa_amd_memory_pool_free(ip_1);
-    }
-
-    hsa_amd_memory_pool_free(iqk); hsa_amd_memory_pool_free(qn); hsa_amd_memory_pool_free(kn);
-    hsa_amd_memory_pool_free(iq_n); hsa_amd_memory_pool_free(iq_o);
-    hsa_amd_memory_pool_free(ik_n); hsa_amd_memory_pool_free(ik_o);
-    hsa_amd_memory_pool_free(ip_n); hsa_amd_memory_pool_free(ip_o);
-}
-
-// ── 2. rdna_attn: k_qsa_iprep, k_qsa_combine_q8, k_qsa_attn_pf_i8_kv16 ──
+// ── 2. rdna_attn: k_qsa_attn_pf_i8_kv16 ──
 static void test_rdna_attn_wave2(HsaCtx *ctx) {
     const size_t grd = 4096;
-    // 2a. k_qsa_iprep (D2: iq + ik + ip vs qs_fusion_qsa_iprep_f32 + qs_fusion_qsa_pool_f16;
-    //     aligned p0=20 B=8, unaligned p0=21 B=4, batched nrows=20 p0=20 grid=3; D7 single-submit pair timing)
-    {
-        KernInfo k_new  = get_kern(ctx, "k_qsa_iprep");
-        KernInfo k_old  = get_kern(ctx, "qs_fusion_qsa_iprep_f32");
-        KernInfo k_pool = get_kern(ctx, "qs_fusion_qsa_pool_f16");
-        rng_seed(0x49505250ULL);
-        run_qsa_iprep_case(ctx, k_new, k_old, k_pool, 20, 8, 1, "p0=20,B=8");
-        run_qsa_iprep_case(ctx, k_new, k_old, k_pool, 21, 4, 1, "p0=21,B=4,unaligned");
-        run_qsa_iprep_case(ctx, k_new, k_old, k_pool, 20, 20, 3, "p0=20,nr=20,grid=3");
-
-        // Timing (D7): single-submit pair (iprep_f32 + pool_f16) vs single fused k_qsa_iprep at B=4, p0=20
-        float *iqk = gpu_alloc(ctx, 4 * 640 * 4), *qn = gpu_alloc(ctx, 128 * 4), *kn = gpu_alloc(ctx, 128 * 4);
-        float *iq = gpu_alloc(ctx, 4 * 512 * 4), *ik_f = gpu_alloc(ctx, 32 * 128 * 4);
-        uint16_t *ik_h = gpu_alloc(ctx, 32 * 128 * 2), *ip_h = gpu_alloc(ctx, 8 * 128 * 2);
-        rand_f32(iqk, 4 * 640, -1.0f, 1.0f); rand_f32(qn, 128, 0.5f, 1.5f); rand_f32(kn, 128, 0.5f, 1.5f);
-        struct __attribute__((packed)) { uint64_t iqk, iq, ik, ip, qn, kn; uint32_t p0, nr; } ka_n = {
-            (uint64_t)iqk, (uint64_t)iq, (uint64_t)ik_h, (uint64_t)ip_h, (uint64_t)qn, (uint64_t)kn, 20, 4
-        };
-        struct __attribute__((packed)) { uint64_t iqk, iq, ik, qn; uint32_t B, p0; float theta, eps; } ka_o = {
-            (uint64_t)iqk, (uint64_t)iq, (uint64_t)ik_f, (uint64_t)qn, 4, 20, 1e7f, 1e-6f
-        };
-        struct __attribute__((packed)) { uint64_t ip, ik, kn; uint32_t fb, nb; float theta, eps; } ka_p = {
-            (uint64_t)ip_h, (uint64_t)ik_f, (uint64_t)kn, 5, 1, 1e7f, 1e-6f
-        };
-        double a1 = bench_pair_us(ctx, k_old, 4 * 5, 128, &ka_o, k_old.karg_sz, k_pool, 1, 128, &ka_p, k_pool.karg_sz, 200);
-        double b1 = bench_us(ctx, k_new, 1, 256, &ka_n, k_new.karg_sz, 200);
-        double b2 = bench_us(ctx, k_new, 1, 256, &ka_n, k_new.karg_sz, 200);
-        double a2 = bench_pair_us(ctx, k_old, 4 * 5, 128, &ka_o, k_old.karg_sz, k_pool, 1, 128, &ka_p, k_pool.karg_sz, 200);
-        print_abba("k_qsa_iprep vs iprep+pool pair (B=4)", a1, b1, b2, a2, 10);
-        hsa_amd_memory_pool_free(iqk); hsa_amd_memory_pool_free(qn); hsa_amd_memory_pool_free(kn);
-        hsa_amd_memory_pool_free(iq); hsa_amd_memory_pool_free(ik_f);
-        hsa_amd_memory_pool_free(ik_h); hsa_amd_memory_pool_free(ip_h);
-    }
-
-    // 2b. k_qsa_combine_q8 vs k_qsa_combine + qs_fmt_quant_q8_1_f32 (B=1,4,8; D7 single-submit pair timing)
-    {
-        KernInfo k_new = get_kern(ctx, "k_qsa_combine_q8");
-        KernInfo k_cb  = get_kern(ctx, "k_qsa_combine");
-        KernInfo k_q8  = get_kern(ctx, "qs_fmt_quant_q8_1_f32");
-        const uint32_t B = 8, pos0 = 512;
-        rng_seed(0x43425138ULL);
-        float *gate = gpu_alloc(ctx, (size_t)B * 4096 * 4);
-        float *po   = gpu_alloc(ctx, (size_t)B * 16 * 64 * 256 * 4);
-        float *pml  = gpu_alloc(ctx, (size_t)B * 16 * 64 * 2 * 4);
-        rand_f32(gate, (size_t)B * 4096, -2.0f, 2.0f);
-        rand_f32(po, (size_t)B * 16 * 64 * 256, -0.5f, 0.5f);
-        for (size_t i = 0; i < (size_t)B * 16 * 64; i++) {
-            pml[i * 2] = rng_f(-2.0f, 4.0f);
-            pml[i * 2 + 1] = rng_f(0.5f, 5.0f);
-        }
-        uint8_t *q8_n = gpu_alloc_guarded(ctx, (size_t)B * 128 * 40, grd);
-        uint8_t *q8_1 = gpu_alloc(ctx, 128 * 40);
-        float   *f32_r = gpu_alloc(ctx, (size_t)B * 4096 * 4);
-        uint8_t *q8_r = gpu_alloc(ctx, (size_t)B * 128 * 40);
-
-        struct __attribute__((packed)) { uint64_t out, gate, po, pml; uint32_t pos0, nr; } ka_n = {
-            (uint64_t)q8_n, (uint64_t)gate, (uint64_t)po, (uint64_t)pml, pos0, B
-        };
-        struct __attribute__((packed)) { uint64_t out, gate, po, pml; uint32_t pos0, nr; } ka_cb = {
-            (uint64_t)f32_r, (uint64_t)gate, (uint64_t)po, (uint64_t)pml, pos0, B
-        };
-        struct __attribute__((packed)) { uint64_t in, out; uint32_t n, pad; } ka_q8 = {
-            (uint64_t)f32_r, (uint64_t)q8_r, B * 4096, 0
-        };
-        dispatch_sync(ctx, k_new, B * 16, 32, &ka_n, k_new.karg_sz);
-        dispatch_sync(ctx, k_cb, B * 16, 32, &ka_cb, k_cb.karg_sz);
-        dispatch_sync(ctx, k_q8, (B * 4096) / 32, 32, &ka_q8, k_q8.karg_sz);
-        check_guard("k_qsa_combine_q8", q8_n, (size_t)B * 128 * 40, grd);
-        check_q8_close("k_qsa_combine_q8[B=8] vs combine+q8", q8_n, q8_r, (size_t)B * 128, 1, 1e-5f);
-        ka_n.out = (uint64_t)q8_1; ka_n.nr = 1;
-        dispatch_sync(ctx, k_new, 16, 32, &ka_n, k_new.karg_sz);
-        check_bit_exact("k_qsa_combine_q8[B=1 == B=8 row0]", q8_1, q8_n, 128 * 40);
-        ka_n.out = (uint64_t)q8_n; ka_n.nr = 4; ka_cb.nr = 4; ka_q8.n = 4 * 4096;
-        double a1 = bench_pair_us(ctx, k_cb, 4 * 16, 32, &ka_cb, k_cb.karg_sz, k_q8, (4 * 4096)/32, 32, &ka_q8, k_q8.karg_sz, 200);
-        double b1 = bench_us(ctx, k_new, 4 * 16, 32, &ka_n, k_new.karg_sz, 200);
-        double b2 = bench_us(ctx, k_new, 4 * 16, 32, &ka_n, k_new.karg_sz, 200);
-        double a2 = bench_pair_us(ctx, k_cb, 4 * 16, 32, &ka_cb, k_cb.karg_sz, k_q8, (4 * 4096)/32, 32, &ka_q8, k_q8.karg_sz, 200);
-        print_abba("k_qsa_combine_q8 vs combine+q8 pair (B=4)", a1, b1, b2, a2, 10);
-        hsa_amd_memory_pool_free(gate); hsa_amd_memory_pool_free(po); hsa_amd_memory_pool_free(pml);
-        hsa_amd_memory_pool_free(q8_n); hsa_amd_memory_pool_free(q8_1); hsa_amd_memory_pool_free(f32_r); hsa_amd_memory_pool_free(q8_r);
-    }
-
     // 2c. k_qsa_attn_pf_i8_kv16 vs pf_qsa_fattn_kv16 (D3: dense N=128 + sparse crossing 2048 odd N=19 + random timing with/without split)
     {
         KernInfo k_new = get_kern(ctx, "k_qsa_attn_pf_i8_kv16");
@@ -724,7 +538,7 @@ static void test_rdna_moe_wave2(HsaCtx *ctx) {
     hsa_amd_memory_pool_free(id_1); hsa_amd_memory_pool_free(wt_1); hsa_amd_memory_pool_free(out_cnt);
 }
 
-// ── 5. rdna_recurrent: all 3 kept Wave 2D-2R kernels (k_dec_hc_norm, k_gdn_norm_gate_q8, k_delta128_b4_fast) ──
+// ── 5. rdna_recurrent: all 2 kept Wave 2D-2R kernels (k_dec_hc_norm, k_delta128_b4_fast) ──
 static void test_rdna_recurrent_wave2(HsaCtx *ctx) {
     const size_t grd = 4096;
     const uint32_t B = 8;
@@ -761,39 +575,6 @@ static void test_rdna_recurrent_wave2(HsaCtx *ctx) {
         hsa_amd_memory_pool_free(x); hsa_amd_memory_pool_free(w);
         hsa_amd_memory_pool_free(yn); hsa_amd_memory_pool_free(yo); hsa_amd_memory_pool_free(y1);
         hsa_amd_memory_pool_free(qn); hsa_amd_memory_pool_free(qo); hsa_amd_memory_pool_free(q1);
-    }
-
-    // 5b. k_gdn_norm_gate_q8 vs qs_fusion_gdn_norm_gate_q8_f32 (B=1,4,8)
-    {
-        KernInfo kn = get_kern(ctx, "k_gdn_norm_gate_q8"), ko = get_kern(ctx, "qs_fusion_gdn_norm_gate_q8_f32");
-        float *qkv = gpu_alloc(ctx, (size_t)B * 8192 * 4);
-        float *z   = gpu_alloc(ctx, (size_t)B * 12288 * 4);
-        float *sn  = gpu_alloc(ctx, 128 * 4);
-        rand_f32(qkv, (size_t)B * 8192, -1.5f, 1.5f);
-        rand_f32(z, (size_t)B * 12288, -2.0f, 2.0f);
-        rand_f32(sn, 128, 0.5f, 1.5f);
-        uint8_t *on = gpu_alloc_guarded(ctx, (size_t)B * 128 * 40, grd);
-        uint8_t *o1 = gpu_alloc(ctx, 128 * 40);
-        uint8_t *oo = gpu_alloc(ctx, (size_t)B * 128 * 40);
-        struct __attribute__((packed)) { uint64_t p[12]; } kan = {{ (uint64_t)on, (uint64_t)qkv, (uint64_t)(z + 8192), 0,0,0,0, (uint64_t)sn, 0,0,0,0 }};
-        struct __attribute__((packed)) { uint64_t out_in, sn, z, out_q8; uint32_t B, vh, ors, ooff, zrs, qrs; float eps; uint32_t pad; } kao = {
-            (uint64_t)qkv, (uint64_t)sn, (uint64_t)(z + 8192), (uint64_t)oo, B, 32, 8192, 4096, 12288, 128 * 40, 1e-6f, 0
-        };
-        dispatch_sync(ctx, kn, B * 32, 32, &kan, kn.karg_sz);
-        dispatch_sync(ctx, ko, B * 32, 128, &kao, ko.karg_sz);
-        check_guard("k_gdn_norm_gate_q8", on, (size_t)B * 128 * 40, grd);
-        check_q8_close("k_gdn_norm_gate_q8[B=8] vs qs_fusion", on, oo, (size_t)B * 128, 1, 1e-5f);
-        kan.p[0] = (uint64_t)o1;
-        dispatch_sync(ctx, kn, 32, 32, &kan, kn.karg_sz);
-        check_bit_exact("k_gdn_norm_gate_q8[B=1 == B=8 row0]", o1, on, 128 * 40);
-        kan.p[0] = (uint64_t)on; kao.B = 4;
-        double a1 = bench_us(ctx, ko, 4 * 32, 128, &kao, ko.karg_sz, 200);
-        double b1 = bench_us(ctx, kn, 4 * 32, 32, &kan, kn.karg_sz, 200);
-        double b2 = bench_us(ctx, kn, 4 * 32, 32, &kan, kn.karg_sz, 200);
-        double a2 = bench_us(ctx, ko, 4 * 32, 128, &kao, ko.karg_sz, 200);
-        print_abba("k_gdn_norm_gate_q8 (B=4)", a1, b1, b2, a2, 30);
-        hsa_amd_memory_pool_free(qkv); hsa_amd_memory_pool_free(z); hsa_amd_memory_pool_free(sn);
-        hsa_amd_memory_pool_free(on); hsa_amd_memory_pool_free(o1); hsa_amd_memory_pool_free(oo);
     }
 
     // 5c. k_delta128_b4_fast vs k_delta128_b8_fast (D5: ALL 4 checkpoints ck0..ck3 checked & guarded + B=1 vs B=4 tok0 isolation)
@@ -878,14 +659,14 @@ int main(int argc, char **argv) {
     if (argc < 2) { fprintf(stderr, "Usage: %s <wave2r_gfx1151.hsaco>\n", argv[0]); return 2; }
     HsaCtx ctx;
     hsa_ctx_init(&ctx, argv[1]);
-    printf("=== WAVE 2D-2R GFX1151 DIRECT-ROCr HSA PARITY & A B B A SUITE (ALL 10 KEPT KERNELS) ===\n");
+    printf("=== WAVE 2D-2R GFX1151 DIRECT-ROCr HSA PARITY & A B B A SUITE (ALL 7 KEPT KERNELS) ===\n");
     test_check_f32_close_mutant();
     test_qsa_score_batched(&ctx);
     test_rdna_attn_wave2(&ctx);
     test_rdna_matmul_wave2(&ctx);
     test_rdna_moe_wave2(&ctx);
     test_rdna_recurrent_wave2(&ctx);
-    printf("ALL 10 WAVE 2D-2R GFX1151 KERNELS PASSED PARITY, B=1==B=b, GUARDS & A B B A!\n");
+    printf("ALL 7 WAVE 2D-2R GFX1151 KERNELS PASSED PARITY, B=1==B=b, GUARDS & A B B A!\n");
     hsa_shut_down();
     return 0;
 }
