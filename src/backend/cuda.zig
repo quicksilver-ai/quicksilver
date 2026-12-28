@@ -29,7 +29,8 @@ fn release(p: anytype) void {
 
 const Device = struct {
     refs: Ref = .init(1),
-    driver: H,
+    /// Null only for the fake driver of the tests.
+    driver: ?H,
     cu: api.Driver,
     ordinal: c_int,
     ctx: H,
@@ -46,7 +47,7 @@ const Device = struct {
     }
     fn destroy(d: *Device) void {
         _ = d.cu.cuDevicePrimaryCtxRelease_v2(d.ordinal);
-        api.close(d.driver);
+        if (d.driver) |lib| api.close(lib);
     }
 };
 
@@ -93,15 +94,97 @@ fn init(cfg: hal.BackendConfig, info: *hal.DeviceInfo) Error!H {
 }
 fn deviceRelease(p: H) void { release(as(Device,p)); }
 
+/// Completes the committed command buffers of one stream, in commit order, on its own thread.
+/// CUDA forbids driver calls inside `cuLaunchHostFunc` callbacks, and the completion handler
+/// releases GPU buffers, so the handler runs here and not in a CUDA callback.
+const Completer = struct {
+    mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER,
+    work: std.c.pthread_cond_t = std.c.PTHREAD_COND_INITIALIZER,
+    finished: std.c.pthread_cond_t = std.c.PTHREAD_COND_INITIALIZER,
+    head: ?*Command = null,
+    tail: ?*Command = null,
+    stop: bool = false,
+    thread: std.Thread = undefined,
+    worker_id: std.atomic.Value(std.Thread.Id) = .init(0),
+    /// Written and read on the worker only: the worker dropped the last stream reference itself.
+    owns_itself: bool = false,
+
+    fn start() Error!*Completer {
+        const q = try alloc.create(Completer);
+        errdefer alloc.destroy(q);
+        q.* = .{};
+        q.thread = std.Thread.spawn(.{}, run, .{q}) catch
+            return api.fail(error.QueueCreateFailed, "cannot start the CUDA completion thread", .{});
+        return q;
+    }
+    /// The queue is empty here: every queued command holds a reference to the stream.
+    fn shutdown(q: *Completer) void {
+        _ = std.c.pthread_mutex_lock(&q.mu);
+        q.stop = true;
+        _ = std.c.pthread_cond_signal(&q.work);
+        _ = std.c.pthread_mutex_unlock(&q.mu);
+        if (q.worker_id.load(.acquire) == std.Thread.getCurrentId()) {
+            q.owns_itself = true;
+            q.thread.detach();
+        } else {
+            q.thread.join();
+            q.free();
+        }
+    }
+    fn free(q: *Completer) void {
+        _ = std.c.pthread_cond_destroy(&q.finished);
+        _ = std.c.pthread_cond_destroy(&q.work);
+        _ = std.c.pthread_mutex_destroy(&q.mu);
+        alloc.destroy(q);
+    }
+    fn push(q: *Completer, c: *Command) void {
+        _ = std.c.pthread_mutex_lock(&q.mu);
+        defer _ = std.c.pthread_mutex_unlock(&q.mu);
+        if (q.tail) |t| t.next = c else q.head = c;
+        q.tail = c;
+        _ = std.c.pthread_cond_signal(&q.work);
+    }
+    fn pop(q: *Completer) ?*Command {
+        _ = std.c.pthread_mutex_lock(&q.mu);
+        defer _ = std.c.pthread_mutex_unlock(&q.mu);
+        while (q.head == null) {
+            if (q.stop) return null;
+            _ = std.c.pthread_cond_wait(&q.work, &q.mu);
+        }
+        const c = q.head.?;
+        q.head = c.next;
+        if (q.head == null) q.tail = null;
+        return c;
+    }
+    fn markDone(q: *Completer, c: *Command) void {
+        _ = std.c.pthread_mutex_lock(&q.mu);
+        defer _ = std.c.pthread_mutex_unlock(&q.mu);
+        c.done = true;
+        _ = std.c.pthread_cond_broadcast(&q.finished);
+    }
+    fn waitDone(q: *Completer, c: *Command) void {
+        _ = std.c.pthread_mutex_lock(&q.mu);
+        defer _ = std.c.pthread_mutex_unlock(&q.mu);
+        while (!c.done) _ = std.c.pthread_cond_wait(&q.finished, &q.mu);
+    }
+    fn run(q: *Completer) void {
+        q.worker_id.store(std.Thread.getCurrentId(), .release);
+        while (q.pop()) |c| c.complete();
+        if (q.owns_itself) q.free();
+    }
+};
+
 const Stream = struct {
     refs: Ref = .init(1),
     d: *Device,
     raw: H,
+    completer: *Completer,
     fn sync(s: *Stream) Error!void {
         try check(s.d.cu.cuStreamSynchronize(s.raw),"cuStreamSynchronize",error.CommandBufferExecutionFailed);
     }
     fn destroy(s: *Stream) void {
         defer release(s.d);
+        s.completer.shutdown();
         s.d.push() catch return;
         defer s.d.pop();
         _ = s.d.cu.cuStreamDestroy_v2(s.raw);
@@ -115,8 +198,10 @@ fn streamCreate(p: H) Error!H {
     errdefer alloc.destroy(s);
     var raw: H = undefined;
     try check(d.cu.cuStreamCreate(&raw,1),"cuStreamCreate",error.QueueCreateFailed);
+    errdefer _ = d.cu.cuStreamDestroy_v2(raw);
+    const completer = try Completer.start();
     retain(d);
-    s.* = .{.d=d,.raw=raw};
+    s.* = .{.d=d,.raw=raw,.completer=completer};
     return s;
 }
 fn streamRelease(p: H) void { release(as(Stream,p)); }
@@ -275,6 +360,8 @@ const Timeline = struct {
     d: *Device,
     producer: std.atomic.Value(?*Stream) = .init(null),
     value: std.atomic.Value(u64) = .init(0),
+    /// Highest value whose signalling command buffer is committed on the producer stream.
+    submitted: std.atomic.Value(u64) = .init(0),
     fn destroy(ev: *Timeline) void {
         if (ev.producer.load(.acquire)) |s| release(s);
         release(ev.d);
@@ -312,7 +399,9 @@ fn waitEvent(p: H,raw: H,value: u64) Error!void {
     if (ev.producer.load(.acquire)) |owner| {
         if (owner != c.stream) return error.UnsupportedOperation;
     }
-    if (eventValue(raw) < value) return error.UnsupportedOperation;
+    if (eventValue(raw) >= value) return;
+    // The stream runs its command buffers in commit order, so a committed signal needs no GPU wait.
+    if (ev.submitted.load(.acquire) < value) return error.UnsupportedOperation;
 }
 
 // All captured pointers live in the command arena or retained CUDA resources.
@@ -330,16 +419,27 @@ const Bindings = struct {
     shared: u32 = 0,
 };
 const Command = struct {
+    /// One reference for the caller, one for the completion thread from commit to completion.
+    refs: Ref = .init(1),
     stream: *Stream,
     arena: std.heap.ArenaAllocator = .init(alloc),
     kernels: std.ArrayList(*Kernel) = .empty,
     buffers: std.ArrayList(*Buffer) = .empty,
     signals: std.ArrayList(Signal) = .empty,
-    completed: bool = false,
     launches: std.ArrayList(Launch) = .empty,
     bindings: Bindings = .{},
     submitted: bool = false,
     failure: ?Error = null,
+    completed_fn: ?hal.CmdCompletedFn = null,
+    completed_ctx: ?H = null,
+    /// Recorded after the last launch.
+    marker: ?H = null,
+    /// The completion thread owns the completion from here on.
+    queued: bool = false,
+    next: ?*Command = null,
+    /// `done` is guarded by `Completer.mu`; `status` is written before it.
+    done: bool = false,
+    status: c_int = 0,
 
     fn bind(c: *Command, slot: u32, bytes: []const u8) void {
         if (slot >= slots) { c.failure = error.BufferSlotOverflow; return; }
@@ -348,21 +448,43 @@ const Command = struct {
             return;
         };
     }
-    fn dispose(c: *Command) void {
+    fn destroy(c: *Command) void {
+        if (c.marker) |ev| {
+            if (c.stream.d.push()) |_| {
+                _ = c.stream.d.cu.cuEventDestroy_v2(ev);
+                c.stream.d.pop();
+            } else |_| {}
+        }
         for (c.kernels.items) |k| release(k);
         for (c.buffers.items) |b| release(b);
         for (c.signals.items) |signal| release(signal.event);
         c.arena.deinit();
         release(c.stream);
-        alloc.destroy(c);
     }
-    fn drain(c: *Command) Error!void {
-        if (c.completed) return;
+    /// Waits for launches of a commit that failed part way. The completion thread never saw it.
+    fn drainFailedCommit(c: *Command) void {
         const s = c.stream;
-        try s.d.push();
+        s.d.push() catch return;
         defer s.d.pop();
-        try s.sync();
-        if (c.failure) |err| return err;
+        s.sync() catch {};
+    }
+    fn waitMarker(c: *Command) Error!void {
+        const d = c.stream.d;
+        try d.push();
+        defer d.pop();
+        try check(d.cu.cuEventSynchronize(c.marker.?),"cuEventSynchronize",error.CommandBufferExecutionFailed);
+    }
+    /// Completion thread only. The handler runs before `done`, so `cmdWait` returns after it.
+    fn complete(c: *Command) void {
+        // After an error CUDA refuses all further work in the context, so it cannot show that the
+        // GPU stopped. Report the context as lost; the buffers of this command stay held.
+        c.status = if (c.waitMarker()) |_| 0 else |_| hal.CMD_STATUS_NOT_TERMINAL;
+        if (c.status == 0) {
+            for (c.signals.items) |signal| signalCpu(signal.event,signal.value);
+        }
+        if (c.completed_fn) |f| f(c.completed_ctx,c.status);
+        c.stream.completer.markDone(c);
+        release(c);
     }
 };
 fn cmdBegin(p: H, _: bool) Error!H {
@@ -426,52 +548,61 @@ fn launchThreads(p: H,threads: [3]u32,block: [3]u32) void {
     }
     launch(p,grid,block);
 }
-fn commit(p: H) Error!void {
-    const c = as(Command,p);
-    if (c.failure) |err| return err;
+fn submit(c: *Command) Error!void {
     const s = c.stream;
-    s.d.push() catch |err| {
-        c.failure = err;
-        return err;
-    };
+    const cu = &s.d.cu;
+    const failed = error.CommandBufferCommitFailed;
+    try s.d.push();
     defer s.d.pop();
     c.submitted = true;
     for (c.launches.items) |*item| {
         const g = item.grid;
         const b = item.block;
-        check(s.d.cu.cuLaunchKernel(item.function,g[0],g[1],g[2],b[0],b[1],b[2],item.shared,s.raw,&item.params,null),"cuLaunchKernel",error.CommandBufferCommitFailed) catch |err| {
-            c.failure = err;
-            return err;
-        };
+        try check(cu.cuLaunchKernel(item.function,g[0],g[1],g[2],b[0],b[1],b[2],item.shared,s.raw,&item.params,null),"cuLaunchKernel",failed);
     }
-    if (c.signals.items.len != 0) {
-        s.sync() catch |err| {
-            c.failure = err;
-            return err;
-        };
-        c.completed = true;
-        for (c.signals.items) |signal| signalCpu(signal.event,signal.value);
-    }
+    var marker: H = undefined;
+    // CU_EVENT_BLOCKING_SYNC | CU_EVENT_DISABLE_TIMING: the completion thread sleeps while it waits.
+    try check(cu.cuEventCreate(&marker,1|2),"cuEventCreate",failed);
+    c.marker = marker;
+    try check(cu.cuEventRecord(marker,s.raw),"cuEventRecord",failed);
+}
+fn commit(p: H) Error!void {
+    const c = as(Command,p);
+    if (c.failure) |err| return err;
+    if (c.submitted) return error.CommandBufferCommitFailed;
+    submit(c) catch |err| {
+        c.failure = err;
+        return err;
+    };
+    for (c.signals.items) |signal| _ = signal.event.submitted.fetchMax(signal.value,.release);
+    c.queued = true;
+    retain(c);
+    c.stream.completer.push(c);
+}
+fn addCompletedHandler(p: H,fn_ptr: hal.CmdCompletedFn,ctx: ?H) Error!void {
+    const c = as(Command,p);
+    if (c.submitted) return error.CommandBufferCommitFailed;
+    c.completed_fn = fn_ptr;
+    c.completed_ctx = ctx;
 }
 fn wait(p: H, _: u64) Error!hal.Timing {
     const c = as(Command,p);
-    defer c.dispose();
-    try c.drain();
+    defer cmdRelease(p);
+    if (!c.queued) return c.failure orelse error.CommandBufferExecutionFailed;
+    c.stream.completer.waitDone(c);
+    if (c.status != 0) return api.fail(error.CommandBufferExecutionFailed,"the GPU did not finish this command buffer (status {d})",.{c.status});
     return .{};
 }
 fn cmdRelease(p: H) void {
     const c = as(Command,p);
-    if (c.submitted) c.drain() catch {};
-    c.dispose();
+    if (c.submitted and !c.queued) c.drainFailedCommit();
+    release(c);
 }
 fn commitWait(p: H, spin_ns: u64) Error!hal.Timing {
     commit(p) catch |err| { cmdRelease(p); return err; };
     return wait(p, spin_ns);
 }
 fn unsupportedWrap(_: H,_: H,_: usize) Error!H { return error.UnsupportedOperation; }
-fn noCompletionHook(_: H, _: hal.CmdCompletedFn, _: ?H) Error!void {
-    return api.fail(error.UnsupportedOperation, "no completion hook (#295)", .{});
-}
 fn noop(_: H) void {}
 
 pub const vtable: hal.VTable = .{
@@ -498,7 +629,180 @@ pub const vtable: hal.VTable = .{
         .encLaunchThreads = launchThreads,
         .encEnd = end,
     }).erase(),
-    .cmdAddCompletedHandler=noCompletionHook,
+    .cmdAddCompletedHandler=addCompletedHandler,
     .cmdCommitAsync=commit,.cmdWait=wait,.cmdCommitAndWait=commitWait,.cmdRelease=cmdRelease,
     .lastError=api.lastError,
 };
+
+// A driver without a GPU: `cuEventSynchronize` blocks until the test opens the gate.
+const FakeDriver = struct {
+    var gate: std.atomic.Value(bool) = .init(true);
+    var sync_status: c_int = 0;
+    var launch_status: c_int = 0;
+    var launches: u32 = 0;
+    var events: std.atomic.Value(i32) = .init(0);
+    var streams: std.atomic.Value(i32) = .init(0);
+    var contexts_released: std.atomic.Value(u32) = .init(0);
+    var stream_syncs: u32 = 0;
+    var token: u8 = 0;
+
+    fn reset() void {
+        gate.store(true,.release);
+        sync_status = 0;
+        launch_status = 0;
+        launches = 0;
+        stream_syncs = 0;
+        contexts_released.store(0,.release);
+    }
+    fn push(_: H) callconv(.c) c_int { return 0; }
+    fn popCtx(out: *H) callconv(.c) c_int { out.* = &token; return 0; }
+    fn ctxRelease(_: c_int) callconv(.c) c_int { _ = contexts_released.fetchAdd(1,.acq_rel); return 0; }
+    fn newStream(out: *H,_: u32) callconv(.c) c_int { out.* = &token; _ = streams.fetchAdd(1,.acq_rel); return 0; }
+    fn freeStream(_: H) callconv(.c) c_int { _ = streams.fetchSub(1,.acq_rel); return 0; }
+    fn syncStream(_: H) callconv(.c) c_int { stream_syncs += 1; return 0; }
+    fn newEvent(out: *H,_: u32) callconv(.c) c_int { out.* = &token; _ = events.fetchAdd(1,.acq_rel); return 0; }
+    fn freeEvent(_: H) callconv(.c) c_int { _ = events.fetchSub(1,.acq_rel); return 0; }
+    fn record(_: H,_: H) callconv(.c) c_int { return 0; }
+    fn syncEvent(_: H) callconv(.c) c_int {
+        while (!gate.load(.acquire)) std.Thread.yield() catch {};
+        return sync_status;
+    }
+    fn launchKernel(_: H,_: u32,_: u32,_: u32,_: u32,_: u32,_: u32,_: u32,_: H,_: [*]const *const anyopaque,_: ?H) callconv(.c) c_int {
+        launches += 1;
+        return launch_status;
+    }
+    fn device() !*Device {
+        reset();
+        var cu: api.Driver = undefined;
+        cu.cuCtxPushCurrent_v2 = push;
+        cu.cuCtxPopCurrent_v2 = popCtx;
+        cu.cuDevicePrimaryCtxRelease_v2 = ctxRelease;
+        cu.cuStreamCreate = newStream;
+        cu.cuStreamDestroy_v2 = freeStream;
+        cu.cuStreamSynchronize = syncStream;
+        cu.cuEventCreate = newEvent;
+        cu.cuEventDestroy_v2 = freeEvent;
+        cu.cuEventRecord = record;
+        cu.cuEventSynchronize = syncEvent;
+        cu.cuLaunchKernel = launchKernel;
+        const d = try alloc.create(Device);
+        d.* = .{.driver=null,.cu=cu,.ordinal=0,.ctx=&token,.major=12,.minor=1,.warp=32};
+        return d;
+    }
+    /// One launch of a kernel without arguments.
+    fn stageLaunch(c: *Command) !void {
+        try c.launches.append(c.arena.allocator(),.{.function=&token,.grid=.{1,1,1},.block=.{1,1,1},.shared=0,.params=undefined});
+    }
+    /// The completion thread drops the last references, so the test waits for them.
+    fn expectAllFreed() !void {
+        var n: u32 = 0;
+        while (contexts_released.load(.acquire) == 0) : (n += 1) {
+            if (n > 50_000_000) return error.TestUnexpectedResult;
+            std.Thread.yield() catch {};
+        }
+        try std.testing.expectEqual(@as(i32,0),events.load(.acquire));
+        try std.testing.expectEqual(@as(i32,0),streams.load(.acquire));
+    }
+};
+const HandlerLog = struct {
+    calls: std.atomic.Value(u32) = .init(0),
+    status: c_int = 999,
+    event: ?H = null,
+    event_value: u64 = 0,
+    fn cb(ctx: ?*anyopaque,status: c_int) callconv(.c) void {
+        const log = as(HandlerLog,ctx.?);
+        log.status = status;
+        if (log.event) |ev| log.event_value = eventValue(ev);
+        _ = log.calls.fetchAdd(1,.acq_rel);
+    }
+};
+
+test "cuda: commit returns before the GPU finishes, then the handler runs once and before wait returns" {
+    const d = try FakeDriver.device();
+    const s = try streamCreate(d);
+    const ev = try eventCreate(d);
+    var log: HandlerLog = .{.event=ev};
+    FakeDriver.gate.store(false,.release);
+    const c = try cmdBegin(s,false);
+    try FakeDriver.stageLaunch(as(Command,c));
+    try signalEvent(c,ev,7);
+    try addCompletedHandler(c,HandlerLog.cb,&log);
+    try commit(c);
+    try std.testing.expectEqual(@as(u32,1),FakeDriver.launches);
+    try std.testing.expectEqual(@as(u32,0),log.calls.load(.acquire));
+    try std.testing.expectEqual(@as(u64,0),eventValue(ev));
+    // The same stream may depend on the committed value; a value nobody committed is refused.
+    const later = try cmdBegin(s,false);
+    try waitEvent(later,ev,7);
+    try std.testing.expectError(error.UnsupportedOperation,waitEvent(later,ev,8));
+    cmdRelease(later);
+    try std.testing.expectError(error.CommandBufferCommitFailed,commit(c));
+    try std.testing.expectError(error.CommandBufferCommitFailed,addCompletedHandler(c,HandlerLog.cb,&log));
+    FakeDriver.gate.store(true,.release);
+    _ = try wait(c,0);
+    try std.testing.expectEqual(@as(u32,1),log.calls.load(.acquire));
+    try std.testing.expectEqual(@as(c_int,0),log.status);
+    try std.testing.expectEqual(@as(u64,7),log.event_value);
+    eventRelease(ev);
+    streamRelease(s);
+    deviceRelease(d);
+    try FakeDriver.expectAllFreed();
+}
+
+test "cuda: a released command buffer still completes, and the completion thread can free the stream" {
+    const d = try FakeDriver.device();
+    const s = try streamCreate(d);
+    var log: HandlerLog = .{};
+    FakeDriver.gate.store(false,.release);
+    for (0..12) |_| {
+        const c = try cmdBegin(s,false);
+        try FakeDriver.stageLaunch(as(Command,c));
+        try addCompletedHandler(c,HandlerLog.cb,&log);
+        try commit(c);
+        cmdRelease(c);
+    }
+    streamRelease(s);
+    deviceRelease(d);
+    try std.testing.expectEqual(@as(u32,0),log.calls.load(.acquire));
+    try std.testing.expectEqual(@as(u32,0),FakeDriver.contexts_released.load(.acquire));
+    FakeDriver.gate.store(true,.release);
+    try FakeDriver.expectAllFreed();
+    try std.testing.expectEqual(@as(u32,12),log.calls.load(.acquire));
+}
+
+test "cuda: a GPU error reaches the handler as not terminal, fails wait and signals no event" {
+    const d = try FakeDriver.device();
+    const s = try streamCreate(d);
+    const ev = try eventCreate(d);
+    var log: HandlerLog = .{};
+    FakeDriver.sync_status = 700; // CUDA_ERROR_ILLEGAL_ADDRESS
+    const c = try cmdBegin(s,false);
+    try signalEvent(c,ev,3);
+    try addCompletedHandler(c,HandlerLog.cb,&log);
+    try commit(c);
+    try std.testing.expectError(error.CommandBufferExecutionFailed,wait(c,0));
+    try std.testing.expectEqual(@as(u32,1),log.calls.load(.acquire));
+    try std.testing.expectEqual(hal.CMD_STATUS_NOT_TERMINAL,log.status);
+    try std.testing.expectEqual(@as(u64,0),eventValue(ev));
+    eventRelease(ev);
+    streamRelease(s);
+    deviceRelease(d);
+    try FakeDriver.expectAllFreed();
+}
+
+test "cuda: a failed launch refuses the commit, never runs the handler and drains the stream" {
+    const d = try FakeDriver.device();
+    const s = try streamCreate(d);
+    var log: HandlerLog = .{};
+    FakeDriver.launch_status = 1;
+    const c = try cmdBegin(s,false);
+    try FakeDriver.stageLaunch(as(Command,c));
+    try addCompletedHandler(c,HandlerLog.cb,&log);
+    try std.testing.expectError(error.CommandBufferCommitFailed,commit(c));
+    cmdRelease(c);
+    try std.testing.expectEqual(@as(u32,1),FakeDriver.stream_syncs);
+    try std.testing.expectEqual(@as(u32,0),log.calls.load(.acquire));
+    streamRelease(s);
+    deviceRelease(d);
+    try FakeDriver.expectAllFreed();
+}
