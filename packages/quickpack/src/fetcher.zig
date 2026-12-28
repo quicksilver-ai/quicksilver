@@ -4017,6 +4017,7 @@ fn stageSelection(
 }
 
 /// Holds the checkout in `stage_dir` to the names that the commit has for `paths` (all when empty).
+/// Names that differ from such a path only in case count too, so every machine refuses them.
 /// With a `subdir` only that folder counts: git may have checked out more beside it.
 fn checkCheckout(
     a: Allocator,
@@ -4027,27 +4028,37 @@ fn checkCheckout(
     subdir: []const u8,
     tool_env: tools.EnvLookup,
 ) FetchError!void {
-    var args: std.ArrayList([]const u8) = .empty;
-    defer args.deinit(a);
-    try args.appendSlice(a, &.{ "ls-tree", "-r", "-z", "--name-only", "HEAD", "--" });
-    try args.appendSlice(a, paths);
-    var names_res = try tools.run(a, io, .git_untrusted_meta, .{ .git_dir = stage_dir, .git_args = args.items, .ceiling_dir = ceil, .env_lookup = tool_env });
+    var names_res = try tools.run(a, io, .git_untrusted_meta, .{ .git_dir = stage_dir, .git_args = &.{ "ls-tree", "-r", "-z", "--name-only", "HEAD" }, .ceiling_dir = ceil, .env_lookup = tool_env });
     defer names_res.deinit(a);
     var set: one_tree.PathSet = .init(a);
     defer set.deinit();
+    var found = paths.len == 0;
+    var other_case: ?[]const u8 = null;
     var it = std.mem.tokenizeScalar(u8, names_res.stdout, 0);
     while (it.next()) |name| {
-        if (subdir.len == 0) {
-            try set.add(name);
-        } else if (name.len > subdir.len and std.mem.startsWith(u8, name, subdir) and name[subdir.len] == '/') {
-            try set.add(name[subdir.len + 1 ..]);
+        var touched = paths.len == 0;
+        for (paths) |path| {
+            if (!one_tree.touches(name, path)) continue;
+            touched = true;
+            if (isSameOrInside(name, path)) found = true else other_case = name;
         }
+        if (touched) try set.add(name);
     }
-    // The copy of the package reports a folder that the commit does not have.
+    if (!found) {
+        // The copy of the package reports a folder that the commit does not have.
+        const name = other_case orelse return;
+        std.debug.print("qpk: the commit has '{f}', but not '{f}'\n", .{ manifest.ScreenText{ .text = name }, manifest.ScreenText{ .text = subdir } });
+        return FetchError.SubdirNotFound;
+    }
     if (set.count() == 0) return;
-    const dir = if (subdir.len == 0) try a.dupe(u8, stage_dir) else try std.fmt.allocPrint(a, "{s}/{s}", .{ stage_dir, subdir });
+    if (subdir.len == 0) return one_tree.checkUnpacked(a, stage_dir, .checkout, set.count());
+    // The set also holds `subdir` itself and the folders above it.
+    const inside = set.count() - (std.mem.countScalar(u8, subdir, '/') + 1);
+    // `subdir` is a link or a file, so the commit lists nothing in it. The copy of the package decides.
+    if (inside == 0) return;
+    const dir = try std.fmt.allocPrint(a, "{s}/{s}", .{ stage_dir, subdir });
     defer a.free(dir);
-    try one_tree.checkUnpacked(a, dir, .checkout, set.count());
+    try one_tree.checkUnpacked(a, dir, .checkout, inside);
 }
 
 /// The paths that the table in the checkout `stage_dir` lists for the package in `subdir`, or null
@@ -11323,7 +11334,7 @@ test "error-path: checkCheckout" {
     const repo = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/repo", .{&tmp.sub_path});
     defer gpa.free(repo);
     const script =
-        \\git init -q "$1"; cd "$1"; mkdir -p sub/a other; echo 1 > sub/a/x; echo 2 > other/y; git add .
+        \\git init -q "$1"; cd "$1"; mkdir -p sub/a other; echo 1 > sub/a/x; echo 2 > other/y; ln -s sub link; git add .
         \\git -c user.name=t -c user.email=t@example.invalid -c commit.gpgsign=false commit -qm x
         \\echo 3 > other/more
     ;
@@ -11335,6 +11346,10 @@ test "error-path: checkCheckout" {
     // `other/more` is not in the commit.
     try std.testing.expectError(FetchError.PathEscape, checkCheckout(gpa, io, repo, parentDirOf(repo), &.{}, "", .{}));
     try checkCheckout(gpa, io, repo, parentDirOf(repo), &.{"missing"}, "missing", .{});
+    try checkCheckout(gpa, io, repo, parentDirOf(repo), &.{"sub/a"}, "sub/a", .{});
+    try checkCheckout(gpa, io, repo, parentDirOf(repo), &.{"link"}, "link", .{});
+    // A disk that ignores case would open `sub` for it.
+    try std.testing.expectError(FetchError.SubdirNotFound, checkCheckout(gpa, io, repo, parentDirOf(repo), &.{"SUB"}, "SUB", .{}));
     const runs = try qsgate.run(struct {
         fn body(a: Allocator, io_h: std.Io, dir: []const u8) !void {
             try checkCheckout(a, io_h, dir, parentDirOf(dir), &.{"sub"}, "sub", .{});

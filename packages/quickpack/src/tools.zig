@@ -133,6 +133,8 @@ pub const PurposeSpec = struct {
 
 pub const DEFAULT_STDOUT_CAP: usize = 16 * 1024 * 1024;
 pub const PUBLISH_STDOUT_CAP: usize = 32 * 1024 * 1024;
+/// Every name of a fetched commit must fit; a million files need about this much.
+pub const GIT_LISTING_STDOUT_CAP: usize = 64 * 1024 * 1024;
 pub const STDERR_TAIL_CAP: usize = 8 * 1024;
 pub const MAX_ARCHIVE_LINE_BYTES: usize = 64 * 1024;
 /// The most listing text that qpk keeps for one archive, over all listings of that archive.
@@ -199,7 +201,7 @@ pub const SPEC_TABLE = std.EnumArray(Purpose, PurposeSpec).init(.{
         .tool = "git",
         .env_policy = .git_fetch,
         .uses_hf_secret = false,
-        .stdout_mode = .{ .bytes = DEFAULT_STDOUT_CAP },
+        .stdout_mode = .{ .bytes = GIT_LISTING_STDOUT_CAP },
         .deadline_ms = NON_DOWNLOAD_DEADLINE_MS,
     },
     .git_publish = .{

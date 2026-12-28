@@ -55,6 +55,15 @@ pub const PathSet = struct {
     }
 };
 
+/// Whether a disk that ignores case can put `name` at `path`, inside it, or in place of a folder
+/// above it.
+pub fn touches(name: []const u8, path: []const u8) bool {
+    const n = @min(name.len, path.len);
+    if (!std.ascii.eqlIgnoreCase(name[0..n], path[0..n])) return false;
+    if (name.len == path.len) return true;
+    return (if (name.len > n) name[n] else path[n]) == '/';
+}
+
 /// `files`: an unpacked archive, or single downloads.
 pub const Source = enum { files, checkout };
 
@@ -85,6 +94,15 @@ pub fn checkUnpacked(a: Allocator, dir_path: []const u8, source: Source, listed:
         .{ listed, counter.paths },
     );
     return error.PathEscape;
+}
+
+test "touches: the path itself, its content and its parent folders, in any case" {
+    for ([_][]const u8{ "Lib/sub", "lib/SUB", "lib/sub/a", "Lib/Sub/b/c", "LIB" }) |name| {
+        try std.testing.expect(touches(name, "Lib/sub"));
+    }
+    for ([_][]const u8{ "Lib/subs", "Lib/su", "Lib/other", "Li", "Lib2/sub", "sub" }) |name| {
+        try std.testing.expect(!touches(name, "Lib/sub"));
+    }
 }
 
 test "error-path: PathSet.add, checkUnpacked" {

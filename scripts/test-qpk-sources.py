@@ -801,6 +801,10 @@ class PackageArguments(unittest.TestCase):
             ("whole", commit("Data", "data"), "", True),
             ("accents", commit(*accents), "", not disk_keeps(self.root, accents)),
             ("folder", commit("sub/a", *clash), "    subdir: sub\n", True),
+            ("folder-twin", commit("sub/a", "Sub/b"), "    subdir: sub\n", True),
+            ("folder-above", commit("Lib/sub/a", "lib"), "    subdir: Lib/sub\n", True),
+            ("folder-other-case", commit("Sub/a"), "    subdir: sub\n", True),
+            ("files-twin", commit("sub/a", "Sub/b"), "    files: [sub]\n", True),
             ("folder-beside", commit("sub/a", "other/X", "other/x"), "    subdir: sub\n", False),
             ("files", commit("sub/a", *clash), "    files: [sub]\n", True),
             ("files-beside", commit("sub/a", "other/X", "other/x"), "    files: [sub]\n", False),
@@ -811,8 +815,13 @@ class PackageArguments(unittest.TestCase):
                 r = self.call("lock", reject=refused)
                 if name == "accents":
                     self.assertEqual("treats some of its names as one" in r.stderr, refused)
+                elif name == "folder-other-case":
+                    self.assertIn("the commit has 'Sub/a', but not 'sub'", r.stderr)
                 elif refused:
-                    self.assertRegex(r.stderr, "holds both '(sub/)?Data' and '(sub/)?data'")
+                    both = re.search("holds both '(.*?)' and '(.*?)'", r.stderr)
+                    self.assertTrue(both, r.stderr[-1500:])
+                    self.assertNotEqual(both[1], both[2])
+                    self.assertEqual(both[1].lower(), both[2].lower())
 
     def test_install_reads_kind_of_github_package(self):
         spec = self.git_package("hublib", self.declared("  kind: lib\n", "hublib"), "https://github.com/fixture/hublib.git")
