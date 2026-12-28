@@ -3,7 +3,7 @@
 #
 #   bindings/mlx/build.sh --mlx-c <checkout> --python <python3> [--qs <libquicksilver.dylib>]
 #                         [--stock <oracle stage>] [--dtype-rules <tsv>] [--out <dir>] [--jobs N]
-#                         [--macos-min <X.Y>] [--quicksilver-commit <sha>]
+#                         [--macos-min <X.Y>] [--qs-build <N>] [--quicksilver-commit <sha>]
 #
 # --mlx-c   a clean mlx-c checkout at the commit scripts/check-mlx-abi.sh pins (headers only).
 # --python  the Python the package is for; it must have nanobind 3.1.0 installed.
@@ -23,7 +23,7 @@
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 repo=$(cd "$here/../.." && pwd)
-mlxc="" python="" qs="" stock="" out="$here/build" rules="$repo/packages/quickmlx/src/dtype_rules.tsv" jobs=$(sysctl -n hw.ncpu 2>/dev/null || echo 4) macos_min="" qs_commit=""
+mlxc="" python="" qs="" stock="" out="$here/build" rules="$repo/packages/quickmlx/src/dtype_rules.tsv" jobs=$(sysctl -n hw.ncpu 2>/dev/null || echo 4) macos_min="" qs_build="" qs_commit=""
 while [[ $# -gt 0 ]]; do
   case $1 in
     --mlx-c) mlxc=$2; shift 2 ;;
@@ -34,12 +34,16 @@ while [[ $# -gt 0 ]]; do
     --dtype-rules) rules=$2; shift 2 ;;
     --jobs) jobs=$2; shift 2 ;;
     --macos-min) macos_min=$2; shift 2 ;;
+    --qs-build) qs_build=$2; shift 2 ;;
     --quicksilver-commit) qs_commit=$2; shift 2 ;;
     *) echo "build.sh: unknown argument $1" >&2; exit 2 ;;
   esac
 done
 if [[ -n $macos_min && ! $macos_min =~ ^[0-9]+\.[0-9]+$ ]]; then
   echo "build.sh: --macos-min must match X.Y (got '$macos_min')" >&2; exit 2
+fi
+if [[ -n $qs_build && ! $qs_build =~ ^[1-9][0-9]*$ ]]; then
+  echo "build.sh: --qs-build must be a positive integer (got '$qs_build')" >&2; exit 2
 fi
 if [[ -n $qs_commit && ! $qs_commit =~ ^[0-9a-f]{40}$ ]]; then
   echo "build.sh: --quicksilver-commit must be a 40-char lowercase hex SHA (got '$qs_commit')" >&2; exit 2
@@ -80,7 +84,11 @@ mlx_version=${info#mlx_metal-}
 mlx_version=${mlx_version%.dist-info}
 [[ -d $out/wheel/mlx/include && -f $out/wheel/mlx/lib/mlx.metallib ]] || {
   echo "build.sh: the mlx-metal wheel has no mlx/include or mlx/lib/mlx.metallib" >&2; exit 1; }
-qs_version="$mlx_version+quicksilver"
+if [[ -n $qs_build ]]; then
+  qs_version="$mlx_version+quicksilver.$qs_build"
+else
+  qs_version="$mlx_version+quicksilver"
+fi
 printf '#pragma once\n#define MLX_BINDING_VERSION_QUICKSILVER "%s"\n' "$qs_version" > "$out/gen/binding_version.h.new"
 if ! cmp -s "$out/gen/binding_version.h.new" "$out/gen/binding_version.h"; then
   mv "$out/gen/binding_version.h.new" "$out/gen/binding_version.h"
@@ -172,6 +180,46 @@ package() {
     cp "$repo/THIRD-PARTY-MLX.txt" "$di/licenses/THIRD-PARTY-MLX.txt"
     cp "$repo/LICENSE" "$pkg/LICENSE"
     cp "$repo/THIRD-PARTY-MLX.txt" "$pkg/THIRD-PARTY-MLX.txt"
+    if [[ -n $macos_min ]]; then
+      local min_major="${macos_min%%.*}"
+      local min_minor="${macos_min#*.}"
+      cat > "$pkg/__init__.py" <<EOF_INIT
+# SPDX-License-Identifier: Apache-2.0
+"""Quicksilver MLX package guard (checks macOS minimum before loading native code)."""
+import pkgutil as _pkgutil
+import platform as _platform
+import sys as _sys
+
+__path__ = _pkgutil.extend_path(__path__, __name__)
+
+_MIN_MACOS = (${min_major}, ${min_minor})
+
+
+def _check_macos_min(raw_version=None):
+    if raw_version is None:
+        if _sys.platform != "darwin":
+            return
+        raw_version = _platform.mac_ver()[0]
+    if not raw_version:
+        return
+    parts = []
+    for seg in raw_version.strip().split("."):
+        if not seg.isdigit():
+            break
+        parts.append(int(seg))
+    if not parts:
+        return
+    while len(parts) < 2:
+        parts.append(0)
+    if (parts[0], parts[1]) < _MIN_MACOS:
+        raise RuntimeError(
+            f"mlx ${version} requires macOS ${macos_min} or newer (this Mac has macOS {raw_version})."
+        )
+
+
+_check_macos_min()
+EOF_INIT
+    fi
   fi
   {
     printf 'Metadata-Version: 2.1\nName: mlx\nVersion: %s\nSummary: MLX Python API over the mlx-c ABI (%s)\n' \
@@ -186,9 +234,17 @@ package() {
   # is built for this interpreter and platform, so the package is not pure Python.
   local wheel_tag
   if [[ -n $macos_min ]]; then
-    local py_tag
+    local py_tag min_major tag_minor
     py_tag=$("$python" -I -c 'import sys; print("cp%d%d" % sys.version_info[:2])')
-    wheel_tag="${py_tag}-${py_tag}-macosx_${macos_min//./_}_$(uname -m)"
+    min_major="${macos_min%%.*}"
+    # PEP 425 / packaging.tags emits only macosx_<major>_0_<arch> on macOS 11+;
+    # exact minor minimum (e.g. 27.2) is enforced by mlx/__init__.py and Mach-O minos.
+    if [[ "$min_major" -ge 11 ]]; then
+      tag_minor="0"
+    else
+      tag_minor="${macos_min#*.}"
+    fi
+    wheel_tag="${py_tag}-${py_tag}-macosx_${min_major}_${tag_minor}_$(uname -m)"
   else
     wheel_tag=$("$python" -I -c 'import sysconfig,sys; v="cp%d%d"%sys.version_info[:2]; p=sysconfig.get_platform().replace("-","_").replace(".","_"); print(f"{v}-{v}-{p}")')
   fi

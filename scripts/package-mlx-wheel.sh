@@ -3,13 +3,20 @@
 # SPDX-License-Identifier: Apache-2.0
 #
 # Build, verify, and pack deterministic PEP 427 macOS arm64 wheels for the
-# Quicksilver `mlx` Python package (`mlx-0.33.0+quicksilver-cp3{11,12,13}-cp3{11,12,13}-macosx_27_2_arm64.whl`),
-# alongside `.sha256` sidecars and `.meta.json` build receipts.
+# Quicksilver `mlx` Python package (`mlx-0.33.0+quicksilver.<N>-cp3{11,12,13}-cp3{11,12,13}-macosx_27_0_arm64.whl`),
+# alongside `.sha256` sidecars, `.meta.json` build receipts, and the matching
+# `libquicksilver-unstripped.dylib`.
+#
+# PEP 425 / packaging.tags uses `macosx_27_0_arm64` for macOS 27.x wheels; the
+# exact macOS 27.2 minimum is enforced both in Mach-O `LC_BUILD_VERSION minos`
+# (`aarch64-macos.27.2` / `-mmacosx-version-min=27.2`) and in `mlx/__init__.py`
+# before native libraries are loaded.
 #
 # Usage:
 #   scripts/package-mlx-wheel.sh \
 #     [--out-dir <dir>] \
 #     [--pythons 3.11,3.12,3.13] \
+#     [--qs-build <N>] \
 #     [--lib-unstripped <path>] \
 #     [--lib-stripped <path>] \
 #     [--mlx-c <dir>] \
@@ -26,6 +33,7 @@ source "$repo_root/scripts/package-lib.sh"
 zig="${ZIG:-zig}"
 out_dir="$repo_root/zig-out/packages/mlx-wheels"
 pythons_csv="3.11,3.12,3.13"
+qs_build="1"
 lib_unstripped=""
 lib_stripped=""
 mlx_c_dir=""
@@ -38,6 +46,7 @@ usage() {
 usage: scripts/package-mlx-wheel.sh \
   [--out-dir <dir>] \
   [--pythons 3.11,3.12,3.13] \
+  [--qs-build <N>] \
   [--lib-unstripped <path>] \
   [--lib-stripped <path>] \
   [--mlx-c <dir>] \
@@ -52,6 +61,7 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --out-dir) [[ $# -ge 2 && -n "$2" ]] || usage; out_dir="$2"; shift 2 ;;
     --pythons) [[ $# -ge 2 && -n "$2" ]] || usage; pythons_csv="$2"; shift 2 ;;
+    --qs-build) [[ $# -ge 2 && -n "$2" ]] || usage; qs_build="$2"; shift 2 ;;
     --lib-unstripped) [[ $# -ge 2 && -n "$2" ]] || usage; lib_unstripped="$2"; shift 2 ;;
     --lib-stripped) [[ $# -ge 2 && -n "$2" ]] || usage; lib_stripped="$2"; shift 2 ;;
     --mlx-c) [[ $# -ge 2 && -n "$2" ]] || usage; mlx_c_dir="$2"; shift 2 ;;
@@ -63,6 +73,11 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
+[[ "$qs_build" =~ ^[1-9][0-9]*$ ]] || {
+  echo "package-mlx-wheel: --qs-build must be a positive integer (got '$qs_build')" >&2
+  exit 2
+}
+
 host_key="$(uname -s)-$(uname -m)"
 if [[ "$host_key" != "Darwin-arm64" ]]; then
   echo "package-mlx-wheel: Darwin-arm64 host required (got $host_key)" >&2
@@ -71,7 +86,7 @@ fi
 
 macos_min="27.2"
 triple="aarch64-macos.${macos_min}"
-plat_tag="macosx_${macos_min//./_}_arm64"
+plat_tag="macosx_27_0_arm64"
 
 if [[ -z "$qs_commit" ]]; then
   qs_commit="$(git rev-parse HEAD)"
@@ -134,16 +149,18 @@ if [[ -z "$lib_stripped" ]]; then
 fi
 [[ -f "$lib_stripped" ]] || { echo "package-mlx-wheel: missing stripped lib: $lib_stripped" >&2; exit 1; }
 
-# Always copy to a normalized basename `libquicksilver.dylib` for bindings/mlx/build.sh.
+# Always copy to a normalized basename `libquicksilver.dylib` for bindings/mlx/build.sh
+# and preserve the matching unstripped binary in out_dir.
 mkdir -p "$stage/norm-lib"
 cp "$lib_stripped" "$stage/norm-lib/libquicksilver.dylib"
 norm_stripped="$stage/norm-lib/libquicksilver.dylib"
+cp "$lib_unstripped" "$out_dir/libquicksilver-unstripped.dylib"
 
 qs_pkg_verify_binary_header package-mlx-wheel "$norm_stripped" darwin-arm64-dylib
 qs_pkg_verify_macho_dylib_hygiene package-mlx-wheel libquicksilver.dylib "$norm_stripped" "@rpath/libquicksilver.dylib" le "$macos_min"
 
-unstripped_sha="$(shasum -a 256 "$lib_unstripped" | awk '{print $1}')"
-unstripped_bytes="$(wc -c < "$lib_unstripped" | tr -d ' ')"
+unstripped_sha="$(shasum -a 256 "$out_dir/libquicksilver-unstripped.dylib" | awk '{print $1}')"
+unstripped_bytes="$(wc -c < "$out_dir/libquicksilver-unstripped.dylib" | tr -d ' ')"
 stripped_sha="$(shasum -a 256 "$norm_stripped" | awk '{print $1}')"
 stripped_bytes="$(wc -c < "$norm_stripped" | tr -d ' ')"
 zig_ver="$("$zig" version 2>/dev/null || echo "unknown")"
@@ -194,6 +211,7 @@ for pv in "${py_versions[@]}"; do
     --python "$build_venv/bin/python" \
     --qs "$norm_stripped" \
     --macos-min "$macos_min" \
+    --qs-build "$qs_build" \
     --quicksilver-commit "$qs_commit" \
     --out "$bind_out"
 
@@ -258,17 +276,19 @@ with zipfile.ZipFile(whl_path, "w", compression=zipfile.ZIP_DEFLATED, compressle
     zf.writestr(zi_rec, record_bytes)
 PY
 
-  # Clean-HOME, zero-Zig, zero-Xcode install + selfcheck verification.
+  # Clean-HOME, zero-Zig, zero-Xcode real `pip install` + macOS 27.2 guard + selfcheck verification.
   install_venv="$py_stage/install-venv"
   empty_home="$py_stage/empty-home"
   mkdir -p "$empty_home"
   "$base_py" -I -m venv "$install_venv"
-  "$install_venv/bin/python" -I -m pip install -q --no-deps --no-index "$whl_path"
+  env -i PATH=/usr/bin:/bin HOME="$empty_home" DEVELOPER_DIR=/nonexistent \
+    "$install_venv/bin/python" -I -m pip install -q --no-deps --no-index "$whl_path"
 
   env -i PATH=/usr/bin:/bin HOME="$empty_home" DEVELOPER_DIR=/nonexistent \
     "$install_venv/bin/python" -I - "$qs_version" "$qs_commit" <<'PY'
 import importlib.metadata as im
 import sys
+import mlx
 import mlx.core as mx
 
 want_ver, want_commit = sys.argv[1:3]
@@ -276,6 +296,14 @@ assert mx.__version__ == want_ver, f"mx.__version__={mx.__version__!r} != {want_
 assert im.version("mlx") == want_ver, f"dist version={im.version('mlx')!r} != {want_ver!r}"
 meta_text = str(im.metadata("mlx"))
 assert want_commit in meta_text, f"quicksilver commit {want_commit} missing from METADATA"
+
+# Verify clear macOS < 27.2 refusal text before native library load.
+try:
+    mlx._check_macos_min("27.1")
+    raise AssertionError("expected macOS 27.1 refusal")
+except RuntimeError as exc:
+    assert "requires macOS 27.2 or newer" in str(exc) and "27.1" in str(exc), str(exc)
+
 a = mx.array([1.0, 2.0, 3.0], dtype=mx.float32)
 b = mx.array([4.0, 5.0, 6.0], dtype=mx.float32)
 c = a + b
@@ -298,6 +326,7 @@ PY
     "$stage/${whl_name}.meta.json" \
     "$whl_name" \
     "$qs_version" \
+    "$qs_build" \
     "$cp_tag" \
     "$plat_tag" \
     "$macos_min" \
@@ -313,10 +342,10 @@ PY
 import hashlib, json, os, sys
 
 (
-    whl_path, meta_path, whl_name, qs_version, cp_tag, plat_tag, macos_min,
+    whl_path, meta_path, whl_name, qs_version, qs_build, cp_tag, plat_tag, macos_min,
     qs_commit, stripped_sha, stripped_bytes, unstripped_sha, unstripped_bytes,
     mlx_c_pin, mlx_metal_sha, zig_ver, triple,
-) = sys.argv[1:17]
+) = sys.argv[1:18]
 
 h = hashlib.sha256()
 with open(whl_path, "rb") as f:
@@ -333,6 +362,7 @@ meta = {
     "platform_tag": plat_tag,
     "python": cp_tag,
     "mlx_version": qs_version,
+    "qs_build": int(qs_build),
     "quicksilver_commit": qs_commit,
     "libquicksilver_stripped_sha256": stripped_sha,
     "libquicksilver_stripped_bytes": int(stripped_bytes),

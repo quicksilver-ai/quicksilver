@@ -2,9 +2,13 @@
 # Copyright 2026 Quicksilver AI
 # SPDX-License-Identifier: Apache-2.0
 #
-# Single-owner release verification, checksum, signing, and summary helpers shared
-# across Quicksilver release scripts (`scripts/prepare-qpk-release.sh` and
-# `scripts/prepare-mlx-wheel-release.sh`).
+# Single-owner release key-pin verification, `release.pem` validation, and
+# summary helpers shared across Quicksilver release scripts
+# (`scripts/prepare-qpk-release.sh` and `scripts/prepare-mlx-wheel-release.sh`).
+#
+# `SHA256SUMS` formatting and OpenSSL PEM `SHA256SUMS.sig` signing live in the
+# single Zig owner `packages/quickpack/src/release_sums.zig` (used by `qpk publish`
+# and `zig build qpk-release-sums`).
 
 qs_release_sha256_file() {
   if command -v sha256sum >/dev/null 2>&1; then
@@ -67,52 +71,6 @@ qs_release_emit_verified_public_pem() {
   if [[ "$actual" != "$expected_pin" ]]; then
     echo "::error::QPK_RELEASE_PUBLIC_PEM fingerprint ($actual) disagrees with pinned key ($expected_pin)" >&2
     return 1
-  fi
-}
-
-# Compute deterministic LC_ALL=C-sorted SHA256SUMS for the listed basenames in <dist_dir>.
-# If <sign_key_pem> is non-empty, sign SHA256SUMS with OpenSSL SHA-256 (matching
-# packages/quickpack/src/publish_release.zig) into SHA256SUMS.sig and self-verify
-# against <release_pem>.
-qs_release_write_checksums_and_sign() {
-  local caller="$1" dist_dir="$2" sign_key_pem="$3" release_pem="$4"
-  shift 4
-  [[ "$#" -gt 0 ]] || {
-    echo "${caller}: no files given for SHA256SUMS" >&2
-    return 1
-  }
-  local sorted_names=()
-  while IFS= read -r name; do
-    [[ -n "$name" ]] && sorted_names+=("$name")
-  done < <(printf '%s\n' "$@" | LC_ALL=C sort -u)
-
-  local sums_path="$dist_dir/SHA256SUMS"
-  : > "$sums_path"
-  local name digest
-  for name in "${sorted_names[@]}"; do
-    [[ -s "$dist_dir/$name" ]] || {
-      echo "${caller}: missing or empty release asset for SHA256SUMS: $dist_dir/$name" >&2
-      return 1
-    }
-    digest=$(qs_release_sha256_file "$dist_dir/$name")
-    printf '%s  %s\n' "$digest" "$name" >> "$sums_path"
-  done
-
-  if [[ -n "$sign_key_pem" ]]; then
-    [[ -s "$sign_key_pem" ]] || {
-      echo "${caller}: missing or empty signing key: $sign_key_pem" >&2
-      return 1
-    }
-    [[ -s "$release_pem" ]] || {
-      echo "${caller}: signing requires verified release.pem: $release_pem" >&2
-      return 1
-    }
-    local sig_path="$dist_dir/SHA256SUMS.sig"
-    openssl dgst -sha256 -sign "$sign_key_pem" -out "$sig_path" "$sums_path"
-    openssl dgst -sha256 -verify "$release_pem" -signature "$sig_path" "$sums_path" >/dev/null || {
-      echo "${caller}: SHA256SUMS.sig failed verification against $release_pem" >&2
-      return 1
-    }
   fi
 }
 

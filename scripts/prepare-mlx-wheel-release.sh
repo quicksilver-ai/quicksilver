@@ -2,24 +2,30 @@
 # Copyright 2026 Quicksilver AI
 # SPDX-License-Identifier: Apache-2.0
 #
-# Single owner of release assembly, verification, provenance, checksums, signing,
-# and optional GitHub Release publishing for prebuilt `mlx-0.33.0+quicksilver`
-# macOS arm64 wheels (`mlx-v<ver>-qs.<N>` tags).
+# Single owner of release assembly, verification, provenance, and optional
+# GitHub Release publishing for prebuilt `mlx-0.33.0+quicksilver.<N>` macOS
+# arm64 wheels (`mlx-v<ver>-qs.<N>` tags).
 #
-# Calls shared helpers in `scripts/release-lib.sh` (the same owner used by
-# `scripts/prepare-qpk-release.sh`) so key pinning, `release.pem` validation,
-# `SHA256SUMS` / `SHA256SUMS.sig` signing, and summary tables stay unified.
+# Delegates:
+# - key-pin verification, `release.pem` emission, and summary tables to
+#   `scripts/release-lib.sh` (shared with `scripts/prepare-qpk-release.sh`);
+# - `SHA256SUMS` formatting and OpenSSL PEM `SHA256SUMS.sig` signing/verification
+#   to `qpk-release-sums` (the single Zig owner `packages/quickpack/src/release_sums.zig`
+#   shared with `qpk publish`).
 #
 # Usage:
 #   scripts/prepare-mlx-wheel-release.sh \
 #     --dist <dir> \
 #     --tag <mlx-vX.Y.Z-qs.N> \
+#     --omlx-receipt <file> \
+#     [--sums-tool <qpk-release-sums>] \
+#     [--repo-root <dir>] \
 #     [--pythons 3.11,3.12,3.13] \
 #     [--commit <40-hex>] \
 #     [--public-pem-file <file>] \
 #     [--sign-key-file <file>] \
-#     [--expected-key-pin <64-hex>] \
 #     [--summary <file>] \
+#     [--verify-only] \
 #     [--publish]
 set -euo pipefail
 
@@ -33,12 +39,15 @@ usage() {
 usage: scripts/prepare-mlx-wheel-release.sh \
   --dist <dir> \
   --tag <mlx-vX.Y.Z-qs.N> \
+  --omlx-receipt <file> \
+  [--sums-tool <qpk-release-sums>] \
+  [--repo-root <dir>] \
   [--pythons 3.11,3.12,3.13] \
   [--commit <40-hex>] \
   [--public-pem-file <file>] \
   [--sign-key-file <file>] \
-  [--expected-key-pin <64-hex>] \
   [--summary <file>] \
+  [--verify-only] \
   [--publish]
 EOF
   exit 2
@@ -46,24 +55,29 @@ EOF
 
 dist=""
 tag=""
+omlx_receipt=""
+sums_tool=""
 pythons_csv="3.11,3.12,3.13"
 commit_sha=""
 public_pem_file=""
 sign_key_file=""
-expected_key_pin=""
 summary_file=""
+verify_only=0
 do_publish=0
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --dist) dist="${2:-}"; shift 2 ;;
     --tag) tag="${2:-}"; shift 2 ;;
+    --omlx-receipt) omlx_receipt="${2:-}"; shift 2 ;;
+    --sums-tool) sums_tool="${2:-}"; shift 2 ;;
+    --repo-root) repo_root="${2:-}"; shift 2 ;;
     --pythons) pythons_csv="${2:-}"; shift 2 ;;
     --commit) commit_sha="${2:-}"; shift 2 ;;
     --public-pem-file) public_pem_file="${2:-}"; shift 2 ;;
     --sign-key-file) sign_key_file="${2:-}"; shift 2 ;;
-    --expected-key-pin) expected_key_pin="${2:-}"; shift 2 ;;
     --summary) summary_file="${2:-}"; shift 2 ;;
+    --verify-only) verify_only=1; shift ;;
     --publish) do_publish=1; shift ;;
     -h|--help) usage ;;
     *) echo "prepare-mlx-wheel-release: unknown argument: $1" >&2; usage ;;
@@ -72,15 +86,25 @@ done
 
 [[ -n "$dist" && -d "$dist" ]] || { echo "prepare-mlx-wheel-release: missing --dist dir" >&2; usage; }
 [[ -n "$tag" ]] || { echo "prepare-mlx-wheel-release: missing --tag" >&2; usage; }
+[[ -n "$omlx_receipt" && -f "$omlx_receipt" ]] || {
+  echo "prepare-mlx-wheel-release: missing required --omlx-receipt file: '${omlx_receipt:-unset}'" >&2
+  exit 1
+}
+
+if [[ "$verify_only" -eq 1 && "$do_publish" -eq 1 ]]; then
+  echo "prepare-mlx-wheel-release: --verify-only cannot be combined with --publish" >&2
+  exit 2
+fi
 
 if [[ ! "$tag" =~ ^mlx-v([0-9]+\.[0-9]+\.[0-9]+)-qs\.([1-9][0-9]*)$ ]]; then
   echo "prepare-mlx-wheel-release: invalid tag '$tag' (expected mlx-vX.Y.Z-qs.N)" >&2
   exit 1
 fi
 mlx_ver="${BASH_REMATCH[1]}"
-qs_version="${mlx_ver}+quicksilver"
+qs_build="${BASH_REMATCH[2]}"
+qs_version="${mlx_ver}+quicksilver.${qs_build}"
 macos_min="27.2"
-plat_tag="macosx_${macos_min//./_}_arm64"
+plat_tag="macosx_27_0_arm64"
 
 if [[ -z "$commit_sha" ]]; then
   commit_sha="$(git -C "$repo_root" rev-parse HEAD)"
@@ -95,21 +119,24 @@ if [[ "$do_publish" -eq 1 && ( -z "$public_pem_file" || -z "$sign_key_file" ) ]]
   exit 1
 fi
 
-pinned="$(qs_release_verify_pinned_key_consistency prepare-mlx-wheel-release "$repo_root")"
-if [[ -n "$expected_key_pin" ]]; then
-  [[ "$expected_key_pin" =~ ^[0-9a-f]{64}$ ]] || {
-    echo "prepare-mlx-wheel-release: invalid --expected-key-pin '$expected_key_pin'" >&2
+if [[ "$verify_only" -eq 0 ]]; then
+  if [[ -z "$sums_tool" ]]; then
+    sums_tool="$repo_root/zig-out/bin/qpk-release-sums"
+  fi
+  [[ -x "$sums_tool" ]] || {
+    echo "prepare-mlx-wheel-release: missing executable --sums-tool (build with 'zig build qpk-release-sums'): $sums_tool" >&2
     exit 1
   }
-  pinned="$expected_key_pin"
 fi
+
+pinned="$(qs_release_verify_pinned_key_consistency prepare-mlx-wheel-release "$repo_root")"
 
 IFS=',' read -r -a py_versions <<< "$pythons_csv"
 [[ "${#py_versions[@]}" -gt 0 ]] || { echo "prepare-mlx-wheel-release: empty --pythons" >&2; exit 2; }
 
 wheels=()
 metas=()
-own_files=(provenance.json release.pem SHA256SUMS SHA256SUMS.sig)
+own_files=(provenance.json omlx-suite-receipt.json release.pem SHA256SUMS SHA256SUMS.sig)
 for pv in "${py_versions[@]}"; do
   case "$pv" in
     3.11|3.12|3.13) ;;
@@ -135,8 +162,9 @@ for path in "$dist"/*; do
   esac
 done
 
-# Verify every wheel's ZIP/PEP 427 RECORD integrity, WHEEL tag, METADATA, and .meta.json receipt.
-python3 - "$dist" "$qs_version" "$plat_tag" "$macos_min" "$commit_sha" "${wheels[@]}" <<'PY'
+# Verify every wheel's ZIP/PEP 427 RECORD integrity, WHEEL tag, METADATA, .meta.json receipt,
+# optional .whl.sha256 sidecar, and the mandatory omlx-suite-receipt.json.
+python3 - "$dist" "$qs_version" "$qs_build" "$plat_tag" "$macos_min" "$commit_sha" "$omlx_receipt" "${wheels[@]}" <<'PY'
 import base64
 import hashlib
 import json
@@ -145,11 +173,13 @@ import sys
 import zipfile
 
 dist = pathlib.Path(sys.argv[1])
-qs_version, plat_tag, macos_min, commit_sha = sys.argv[2:6]
-wheels = sys.argv[6:]
+qs_version, qs_build_s, plat_tag, macos_min, commit_sha, receipt_arg = sys.argv[2:8]
+qs_build = int(qs_build_s)
+wheels = sys.argv[8:]
 
 common_stripped_sha = None
 common_unstripped_sha = None
+wheel_shas: dict[str, str] = {}
 
 for whl_name in wheels:
     whl_path = dist / whl_name
@@ -160,8 +190,15 @@ for whl_name in wheels:
         sys.exit(f"prepare-mlx-wheel-release: missing receipt: {meta_path}")
 
     actual_sha = hashlib.sha256(whl_path.read_bytes()).hexdigest()
-    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    wheel_shas[whl_name] = actual_sha
 
+    sidecar = dist / f"{whl_name}.sha256"
+    if sidecar.is_file():
+        sc_tokens = sidecar.read_text(encoding="utf-8").strip().split()
+        if len(sc_tokens) != 2 or sc_tokens[0] != actual_sha or sc_tokens[1] != whl_name:
+            sys.exit(f"prepare-mlx-wheel-release: {sidecar.name} does not match {whl_name}")
+
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
     if meta.get("name") != whl_name:
         sys.exit(f"prepare-mlx-wheel-release: {meta_path.name} name mismatch: {meta.get('name')!r}")
     if meta.get("sha256") != actual_sha:
@@ -172,10 +209,13 @@ for whl_name in wheels:
         sys.exit(f"prepare-mlx-wheel-release: {meta_path.name} invalid os/arch")
     if meta.get("min_os") != macos_min or meta.get("platform_tag") != plat_tag:
         sys.exit(f"prepare-mlx-wheel-release: {meta_path.name} min_os/platform_tag mismatch")
-    if meta.get("mlx_version") != qs_version:
-        sys.exit(f"prepare-mlx-wheel-release: {meta_path.name} mlx_version mismatch")
+    if meta.get("mlx_version") != qs_version or meta.get("qs_build") != qs_build:
+        sys.exit(f"prepare-mlx-wheel-release: {meta_path.name} mlx_version/qs_build mismatch")
     if meta.get("quicksilver_commit") != commit_sha:
-        sys.exit(f"prepare-mlx-wheel-release: {meta_path.name} quicksilver_commit mismatch: {meta.get('quicksilver_commit')!r} != {commit_sha!r}")
+        sys.exit(
+            f"prepare-mlx-wheel-release: {meta_path.name} quicksilver_commit mismatch: "
+            f"{meta.get('quicksilver_commit')!r} != {commit_sha!r}"
+        )
 
     s_sha = meta.get("libquicksilver_stripped_sha256", "")
     u_sha = meta.get("libquicksilver_unstripped_sha256", "")
@@ -186,7 +226,6 @@ for whl_name in wheels:
     elif s_sha != common_stripped_sha or u_sha != common_unstripped_sha:
         sys.exit(f"prepare-mlx-wheel-release: {meta_path.name} libquicksilver sha256 disagrees across wheels")
 
-    # Verify PEP 427 ZIP structure and every RECORD digest.
     dist_info = f"mlx-{qs_version}.dist-info"
     record_rel = f"{dist_info}/RECORD"
     with zipfile.ZipFile(whl_path, "r") as zf:
@@ -203,12 +242,10 @@ for whl_name in wheels:
         if commit_sha not in meta_txt:
             sys.exit(f"prepare-mlx-wheel-release: {whl_name} METADATA missing quicksilver commit {commit_sha}")
 
-        # Verify libquicksilver.dylib inside the wheel matches the stripped SHA-256 in the receipt.
         dylib_rel = "mlx/lib/libquicksilver.dylib"
         if dylib_rel not in names:
             sys.exit(f"prepare-mlx-wheel-release: {whl_name} missing {dylib_rel}")
-        got_dylib_sha = hashlib.sha256(zf.read(dylib_rel)).hexdigest()
-        if got_dylib_sha != s_sha:
+        if hashlib.sha256(zf.read(dylib_rel)).hexdigest() != s_sha:
             sys.exit(f"prepare-mlx-wheel-release: {whl_name} embedded libquicksilver.dylib sha256 mismatch")
 
         rec_rows = {}
@@ -230,8 +267,48 @@ for whl_name in wheels:
             if digest_col != f"sha256={want_b64}" or size_col != str(len(data)):
                 sys.exit(f"prepare-mlx-wheel-release: {whl_name} RECORD digest/size mismatch for {member}")
 
-print(f"prepare-mlx-wheel-release: verified {len(wheels)} wheel(s) and PEP 427 RECORD digests")
+# Verify the mandatory oMLX compatibility suite receipt matches this commit and built wheel.
+receipt_path = pathlib.Path(receipt_arg)
+receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+if receipt.get("suite") != "omlx" or receipt.get("result") != "PASS":
+    sys.exit(f"prepare-mlx-wheel-release: omlx suite receipt did not PASS: {receipt!r}")
+if receipt.get("quicksilver_commit") != commit_sha:
+    sys.exit(
+        f"prepare-mlx-wheel-release: omlx suite receipt commit {receipt.get('quicksilver_commit')!r} "
+        f"disagrees with release commit {commit_sha!r}"
+    )
+if receipt.get("mlx_version") != qs_version:
+    sys.exit(
+        f"prepare-mlx-wheel-release: omlx suite receipt mlx_version {receipt.get('mlx_version')!r} "
+        f"disagrees with {qs_version!r}"
+    )
+rec_whl = receipt.get("wheel_name")
+rec_sha = receipt.get("wheel_sha256")
+if rec_whl not in wheel_shas or wheel_shas[rec_whl] != rec_sha:
+    sys.exit(
+        f"prepare-mlx-wheel-release: omlx suite receipt wheel ({rec_whl}, {rec_sha}) "
+        f"does not match any verified wheel in {dist}"
+    )
+
+print(f"prepare-mlx-wheel-release: verified {len(wheels)} wheel(s), PEP 427 RECORD digests, and oMLX suite receipt")
 PY
+
+if [[ -n "$public_pem_file" ]]; then
+  qs_release_emit_verified_public_pem prepare-mlx-wheel-release "$public_pem_file" "$dist/release.pem" "$pinned"
+elif [[ -e "$dist/release.pem" ]]; then
+  echo "prepare-mlx-wheel-release: $dist/release.pem was not made by this script" >&2
+  exit 1
+fi
+
+if [[ "$verify_only" -eq 1 ]]; then
+  echo "prepare-mlx-wheel-release: --verify-only PASS for $tag (commit ${commit_sha:0:12})"
+  exit 0
+fi
+
+# Ensure omlx-suite-receipt.json lives inside dist for inclusion in SHA256SUMS and release assets.
+if [[ "$(cd "$(dirname "$omlx_receipt")" && pwd -P)/$(basename "$omlx_receipt")" != "$(cd "$dist" && pwd -P)/omlx-suite-receipt.json" ]]; then
+  cp "$omlx_receipt" "$dist/omlx-suite-receipt.json"
+fi
 
 repo_slug="${GITHUB_REPOSITORY:-quicksilver-ai/quicksilver}"
 if [[ -n "${GITHUB_SERVER_URL:-}" && -n "${GITHUB_RUN_ID:-}" && -n "${GITHUB_RUN_ATTEMPT:-}" ]]; then
@@ -240,26 +317,29 @@ else
   run_url="local-dry-run"
 fi
 
-# Emit provenance.json combining wheel receipts and build metadata.
-python3 - "$dist" "$repo_slug" "$tag" "$commit_sha" "$qs_version" "$macos_min" "$run_url" "${metas[@]}" <<'PY'
+python3 - "$dist" "$repo_slug" "$tag" "$commit_sha" "$qs_version" "$qs_build" "$macos_min" "$plat_tag" "$run_url" "${metas[@]}" <<'PY'
 import json
 import pathlib
 import sys
 
 dist = pathlib.Path(sys.argv[1])
-repo_slug, tag, commit_sha, qs_version, macos_min, run_url = sys.argv[2:8]
-metas = [json.loads((dist / m).read_text(encoding="utf-8")) for m in sys.argv[8:]]
+repo_slug, tag, commit_sha, qs_version, qs_build_s, macos_min, plat_tag, run_url = sys.argv[2:10]
+metas = [json.loads((dist / m).read_text(encoding="utf-8")) for m in sys.argv[10:]]
+omlx_rec = json.loads((dist / "omlx-suite-receipt.json").read_text(encoding="utf-8"))
 
 prov = {
     "repository": repo_slug,
     "tag": tag,
     "commit": commit_sha,
     "mlx_version": qs_version,
+    "qs_build": int(qs_build_s),
     "min_os": macos_min,
+    "platform_tag": plat_tag,
     "run": run_url,
     "zig": metas[0]["toolchain"]["zig"],
     "libquicksilver_stripped_sha256": metas[0]["libquicksilver_stripped_sha256"],
     "libquicksilver_unstripped_sha256": metas[0]["libquicksilver_unstripped_sha256"],
+    "omlx_suite": omlx_rec,
     "wheels": [
         {
             "name": m["name"],
@@ -274,24 +354,19 @@ prov = {
 (dist / "provenance.json").write_text(json.dumps(prov, indent=2) + "\n", encoding="utf-8")
 PY
 
-checksum_assets=("${wheels[@]}" "${metas[@]}" provenance.json)
+checksum_assets=("${wheels[@]}" "${metas[@]}" omlx-suite-receipt.json provenance.json)
 release_assets=("${checksum_assets[@]}")
-
 if [[ -n "$public_pem_file" ]]; then
-  qs_release_emit_verified_public_pem prepare-mlx-wheel-release "$public_pem_file" "$dist/release.pem" "$pinned"
   checksum_assets+=(release.pem)
   release_assets+=(release.pem)
-elif [[ -e "$dist/release.pem" ]]; then
-  echo "prepare-mlx-wheel-release: $dist/release.pem was not made by this script" >&2
-  exit 1
 fi
 
-qs_release_write_checksums_and_sign \
-  prepare-mlx-wheel-release \
-  "$dist" \
-  "$sign_key_file" \
-  "$dist/release.pem" \
-  "${checksum_assets[@]}"
+# Call the ONE single owner (`packages/quickpack/src/release_sums.zig`) for SHA256SUMS and SHA256SUMS.sig.
+sums_args=(--dir "$dist")
+if [[ -n "$sign_key_file" ]]; then
+  sums_args+=(--sign-key "$sign_key_file" --release-pem "$dist/release.pem")
+fi
+"$sums_tool" "${sums_args[@]}" "${checksum_assets[@]}"
 
 release_assets+=(SHA256SUMS)
 if [[ -n "$sign_key_file" ]]; then
@@ -307,9 +382,9 @@ if [[ -n "$summary_file" ]]; then
 fi
 
 if [[ "$do_publish" -eq 1 ]]; then
-  # Refuse to overwrite an existing published release.
-  if gh release view "$tag" --repo "$repo_slug" --json isDraft --jq '.isDraft' 2>/dev/null | grep -qx 'false'; then
-    echo "prepare-mlx-wheel-release: refusing to overwrite published release $tag" >&2
+  # Refuse ANY existing GitHub Release (draft OR published): never overwrite silently.
+  if gh release view "$tag" --repo "$repo_slug" >/dev/null 2>&1; then
+    echo "prepare-mlx-wheel-release: refusing to overwrite existing release or draft for $tag; delete the stale draft explicitly first" >&2
     exit 1
   fi
 
@@ -318,9 +393,9 @@ if [[ "$do_publish" -eq 1 ]]; then
   trap 'rm -rf "$notes_file" "$verify_dir"' EXIT
 
   {
-    echo "Prebuilt signed \`mlx ${qs_version}\` macOS arm64 (macOS ${macos_min}+) wheels built from \`${repo_slug}@${commit_sha}\`."
+    echo "Prebuilt signed \`mlx ${qs_version}\` macOS arm64 (macOS ${macos_min}+, wheel tag \`${plat_tag}\`) wheels built from \`${repo_slug}@${commit_sha}\`."
     echo ""
-    echo "All wheels bundle \`libquicksilver.dylib\` (Zig \`-Dstrip=true\`) and pass \`SHA256SUMS\` / \`SHA256SUMS.sig\` verification against \`release.pem\`."
+    echo "All wheels bundle \`libquicksilver.dylib\` (Zig \`-Dstrip=true\`), passed the whole oMLX compatibility suite (\`omlx-suite-receipt.json\`), and verify via \`SHA256SUMS\` / \`SHA256SUMS.sig\` against \`release.pem\`."
     echo ""
   } > "$notes_file"
   qs_release_write_summary_table "Assets" "$dist" "$notes_file" "${release_assets[@]}"
@@ -330,19 +405,15 @@ if [[ "$do_publish" -eq 1 ]]; then
     upload_paths+=("$dist/$name")
   done
 
-  if gh release view "$tag" --repo "$repo_slug" >/dev/null 2>&1; then
-    gh release upload "$tag" --repo "$repo_slug" --clobber "${upload_paths[@]}"
-  else
-    gh release create "$tag" \
-      --repo "$repo_slug" \
-      --draft \
-      --target "$commit_sha" \
-      --title "Quicksilver MLX ${qs_version} (${tag})" \
-      --notes-file "$notes_file" \
-      "${upload_paths[@]}"
-  fi
+  gh release create "$tag" \
+    --repo "$repo_slug" \
+    --draft \
+    --target "$commit_sha" \
+    --title "Quicksilver MLX ${qs_version} (${tag})" \
+    --notes-file "$notes_file" \
+    "${upload_paths[@]}"
 
-  # Re-download every uploaded asset and verify SHA-256 byte-for-byte before publishing.
+  # Re-download every uploaded asset and verify SHA-256 byte-for-byte before flipping public.
   gh release download "$tag" --repo "$repo_slug" --dir "$verify_dir" --clobber
   for name in "${release_assets[@]}"; do
     want_sha="$(qs_release_sha256_file "$dist/$name")"

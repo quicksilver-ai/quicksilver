@@ -28,6 +28,7 @@ const manifest_schema = @import("manifest_schema.zig");
 const publish_gate = @import("publish_gate.zig");
 const publish_odb = @import("publish_odb.zig");
 const release_fetch = @import("release_fetch.zig");
+const release_sums = @import("release_sums.zig");
 const semver = @import("semver.zig");
 const store = @import("store.zig");
 const tools = @import("tools.zig");
@@ -430,24 +431,13 @@ pub fn formatReleaseJsonAlloc(
 }
 
 pub fn formatSha256SumsAlloc(a: Allocator, assets: []const AssetSpec) Allocator.Error![]u8 {
-    const order = try a.alloc(usize, assets.len);
-    defer a.free(order);
-    for (order, 0..) |*slot, i| slot.* = i;
-    std.mem.sort(usize, order, assets, struct {
-        fn lessThan(items: []const AssetSpec, i: usize, j: usize) bool {
-            return std.mem.order(u8, items[i].name, items[j].name) == .lt;
-        }
-    }.lessThan);
-
-    var aw: std.Io.Writer.Allocating = .init(a);
-    errdefer aw.deinit();
-    const w = &aw.writer;
-    for (order) |idx| {
-        const asset = assets[idx];
+    var entries: std.ArrayListUnmanaged(release_sums.SumEntry) = .empty;
+    defer entries.deinit(a);
+    for (assets) |asset| {
         if (asset.kind == .checksums or asset.kind == .signature) continue;
-        w.print("{s}  {s}\n", .{ asset.sha256, asset.name }) catch return error.OutOfMemory;
+        try entries.append(a, .{ .name = asset.name, .sha256 = asset.sha256 });
     }
-    return aw.toOwnedSlice();
+    return release_sums.formatSha256SumsEntriesAlloc(a, entries.items);
 }
 
 fn isLowerHex64(s: []const u8) bool {
@@ -2975,30 +2965,26 @@ pub fn publishPackageRelease(
                 else => return error.CommandFailed,
             };
         } else {
-            var sign_res = tools.run(a, io, .openssl_sign, .{
-                .tool_args = &.{ "dgst", "-sha256", "-sign", key_path, "-out", sig_path, sums_path_ref },
-                .env_lookup = opts.tool_env,
-            }) catch |err| return mapToolsErr(err);
-            defer sign_res.deinit(a);
-            if (!runOk(sign_res)) {
-                std.debug.print("qpk publish: failed to sign SHA256SUMS: {s}\n", .{std.mem.trim(u8, sign_res.stderr, " \t\r\n")});
-                return error.CommandFailed;
-            }
-            // If release.pem is among the shipped assets, verify the signature against it before uploading.
+            var release_pem_path: ?[]const u8 = null;
             for (assets.items) |as| {
                 if (std.mem.eql(u8, as.name, "release.pem")) {
-                    var ver_res = tools.run(a, io, .openssl_sign, .{
-                        .tool_args = &.{ "dgst", "-sha256", "-verify", as.path, "-signature", sig_path, sums_path_ref },
-                        .env_lookup = opts.tool_env,
-                    }) catch |err| return mapToolsErr(err);
-                    defer ver_res.deinit(a);
-                    if (!runOk(ver_res)) {
-                        std.debug.print("qpk publish: SHA256SUMS.sig failed verification against release.pem\n", .{});
-                        return error.CommandFailed;
-                    }
+                    release_pem_path = as.path;
                     break;
                 }
             }
+            release_sums.signAndVerifyPemSums(
+                a,
+                io,
+                key_path,
+                sums_path_ref,
+                sig_path,
+                release_pem_path,
+                opts.tool_env,
+            ) catch |err| return switch (err) {
+                release_sums.PemSignError.OutOfMemory => error.OutOfMemory,
+                release_sums.PemSignError.ToolNotFound => error.GhNotAvailable,
+                else => error.CommandFailed,
+            };
         }
         const sig_sha = try hashFileInDir(a, dist_dir.fd, "SHA256SUMS.sig");
         const sig_name = try a.dupe(u8, "SHA256SUMS.sig");

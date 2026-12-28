@@ -2996,7 +2996,7 @@ pub fn build(b: *std.Build) void {
         .root_module = kg_fusion_gen_mod,
     });
     const export_mlx_abi = b.option(bool, "export-mlx-abi", "Export drop-in mlx_* C ABI symbols alongside qs_ext_* (default false)") orelse false;
-    const strip_lib = b.option(bool, "strip", "Strip debug symbols from libquicksilver (default false)");
+    const strip_lib = b.option(bool, "strip", "Strip debug symbols from libquicksilver (default unset)");
 
     // Production subset manifest assembled directly from each runtime owner's zero-import
     // `*_kernels.zig` file (zero copied lists in build.zig). Plain builds emit only the 32
@@ -6459,15 +6459,19 @@ pub fn build(b: *std.Build) void {
     // Quickpack (`qpk`) CLI binary (`zig build qpk` -> `zig-out/bin/qpk`), forwarded from `packages/quickpack`.
     const qpk_step = b.step("qpk", "Build the Quickpack (`qpk`) package manager & script runner CLI");
     const qpk_patch_probe_step = b.step("qpk-patch-probe", "Build the non-shipped patcher differential-test probe");
+    const qpk_release_sums_step = b.step("qpk-release-sums", "Build the non-shipped single-owner SHA256SUMS/sig helper");
     if (qpk_dep_opt) |qpk_dep| {
         const qpk_bin_name = b.fmt("qpk{s}", .{target.result.exeFileExt()});
         qpk_step.dependOn(&b.addInstallBinFile(qpk_dep.namedLazyPath("qpk-cli"), qpk_bin_name).step);
         const probe_bin_name = b.fmt("qpk-patch-probe{s}", .{target.result.exeFileExt()});
         qpk_patch_probe_step.dependOn(&b.addInstallBinFile(qpk_dep.namedLazyPath("qpk-patch-probe"), probe_bin_name).step);
+        const sums_bin_name = b.fmt("qpk-release-sums{s}", .{target.result.exeFileExt()});
+        qpk_release_sums_step.dependOn(&b.addInstallBinFile(qpk_dep.namedLazyPath("qpk-release-sums"), sums_bin_name).step);
     } else {
         const missing_qpk = b.addFail("packages/quickpack is not in this tree");
         qpk_step.dependOn(&missing_qpk.step);
         qpk_patch_probe_step.dependOn(&missing_qpk.step);
+        qpk_release_sums_step.dependOn(&missing_qpk.step);
     }
 
     // Headless Metal backend plugin ABI guard (`zig build metal-plugin-abi-guard` -> `zig-out/bin/metal-plugin-abi-guard`).
