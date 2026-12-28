@@ -4,6 +4,7 @@
 //! Reports concrete parsed facts on stdout. Never prints "OK" or any precision/bit-exact verdict.
 //! Usage:
 //!   qs-kg-validate metallib <file> <entries_csv>
+//!   qs-kg-validate embedded-metallibs <macos_version> (reads a built library from stdin, checks every metallib in it, prints how many)
 //!   qs-kg-validate parse-verify   (reads raw 6-field TSV record from stdin, emits named key=value lines)
 //!   qs-kg-validate metal-sdk <developer_dir> (resolves absolute macOS SDK path via single-owner metal_cli)
 //!   qs-kg-validate metal-compile <metal_bin> <sdk_path> <std_flag> <air|ll> <src> <out> [-- <extra_flags...>]
@@ -23,11 +24,13 @@ const hsaco = @import("hsaco_validator.zig");
 const MAX_VERIFY_STDIN_BYTES: usize = 16 * 1024;
 const MAX_CONTRACTS_STDIN_BYTES: usize = 1024 * 1024;
 const MAX_READOBJ_STDIN_BYTES: usize = 32 * 1024 * 1024;
+const MAX_LIBRARY_STDIN_BYTES: usize = 1024 * 1024 * 1024;
 
 fn usage() noreturn {
     std.debug.print(
         "usage:\n" ++
             "  qs-kg-validate metallib <file> <entries_csv>\n" ++
+            "  qs-kg-validate embedded-metallibs <macos_version>\n" ++
             "  qs-kg-validate parse-verify\n" ++
             "  qs-kg-validate metal-sdk <developer_dir>\n" ++
             "  qs-kg-validate metal-compile <metal_bin> <sdk_path> <std_flag> <air|ll> <src> <out> [-- <extra_flags...>]\n" ++
@@ -329,6 +332,27 @@ pub fn main(init: std.process.Init) !void {
         );
         defer allocator.free(out_line);
         try std.Io.File.stdout().writeStreamingAll(init.io, out_line);
+        return;
+    }
+    if (std.mem.eql(u8, mode, "embedded-metallibs")) {
+        if (args.len != 3) usage();
+        const cli = metal_verify_record.cli;
+        const bytes = readStdinBounded(allocator, init.io, MAX_LIBRARY_STDIN_BYTES) catch |err| fail(mode, err);
+        defer allocator.free(bytes);
+        var failure: cli.EmbeddedMetallibFailure = .{};
+        const found = cli.verifyEmbeddedMetallibs(bytes, args[2], &failure) catch |err| {
+            var ver_buf: [16]u8 = undefined;
+            std.debug.print("[qs-kg-validate] metallib at offset {d}: macOS version {s}, expected {s}\n", .{
+                failure.offset,
+                if (failure.platform_version) |v| v.formatBuf(&ver_buf) else "unreadable",
+                args[2],
+            });
+            fail(mode, err);
+        };
+        if (found == 0) fail(mode, error.NoEmbeddedMetallib);
+        const line = try std.fmt.allocPrint(allocator, "{d}\n", .{found});
+        defer allocator.free(line);
+        try std.Io.File.stdout().writeStreamingAll(init.io, line);
         return;
     }
     if (!std.mem.eql(u8, mode, "metallib")) {

@@ -674,6 +674,40 @@ pub fn verifyMetallibMatchesSdk(bytes: []const u8, sdk_version: []const u8) Meta
     return verifyMetallibInOsRange(bytes, sdk_version, sdk_version);
 }
 
+/// The archive that `verifyEmbeddedMetallibs` refused.
+pub const EmbeddedMetallibFailure = struct {
+    offset: usize = 0,
+    platform_version: ?SemVer3 = null,
+};
+
+/// Verify every metallib inside a built library with `verifyMetallibMatchesSdk` and return how many there are.
+/// The text `MTLB` alone (a string constant) is not an archive: a 64-bit header has the 64-bit flag and a function
+/// list directly after the header.
+pub fn verifyEmbeddedMetallibs(
+    bytes: []const u8,
+    os_version: []const u8,
+    failure: *EmbeddedMetallibFailure,
+) MetalCliError!usize {
+    var found: usize = 0;
+    var pos: usize = 0;
+    while (std.mem.indexOfPos(u8, bytes, pos, METALLIB_MAGIC)) |at| {
+        pos = at + METALLIB_MAGIC.len;
+        const lib = bytes[at..];
+        if (lib.len < METALLIB_HEADER_SIZE) break;
+        if (lib[11] & 0x80 == 0) continue;
+        if (std.mem.readInt(u64, lib[24..32], .little) != METALLIB_HEADER_SIZE) continue;
+        _ = verifyMetallibMatchesSdk(lib, os_version) catch |err| {
+            failure.* = .{
+                .offset = at,
+                .platform_version = if (parseMetallibVersionInfo(lib)) |info| info.platform_version else |_| null,
+            };
+            return err;
+        };
+        found += 1;
+    }
+    return found;
+}
+
 test "metal_cli: appendMetalCompileArgs enforces -isysroot and canonical flag order" {
     const a = std.testing.allocator;
 
@@ -1085,4 +1119,37 @@ test "metal_cli: parseSdkVersion and verifyMetallibMatchesSdk fail closed on dow
     var bad_magic: [100]u8 = @splat(0);
     @memcpy(bad_magic[0..4], "NOPE");
     try std.testing.expectError(MetalCliError.InvalidMetallib, verifyMetallibMatchesSdk(&bad_magic, "27.2"));
+}
+
+test "metal_cli: verifyEmbeddedMetallibs checks every archive in a library and skips the bare magic text" {
+    const a = std.testing.allocator;
+    const air: []const AirVersion = &.{.{ .major = 2, .minor = 9 }};
+    const lib = try buildSyntheticMetallibForTest(a, METALLIB_PLATFORM_MACOS, .{ .major = 27, .minor = 2 }, air);
+    defer a.free(lib);
+    const patch = try buildSyntheticMetallibForTest(a, METALLIB_PLATFORM_MACOS, .{ .major = 27, .minor = 2, .patch = 1 }, air);
+    defer a.free(patch);
+    const old = try buildSyntheticMetallibForTest(a, METALLIB_PLATFORM_MACOS, .{ .major = 26, .minor = 2 }, air);
+    defer a.free(old);
+    const ios = try buildSyntheticMetallibForTest(a, 2, .{ .major = 27, .minor = 2 }, air);
+    defer a.free(ios);
+    const filler_bytes = "QSMTLBC1".* ++ @as([120]u8, @splat('x'));
+    const filler: []const u8 = &filler_bytes;
+    var failure: EmbeddedMetallibFailure = .{};
+
+    const good = try std.mem.concat(a, u8, &.{ filler, lib, "code", patch, "MTLB" });
+    defer a.free(good);
+    try std.testing.expectEqual(@as(usize, 2), try verifyEmbeddedMetallibs(good, "27.2", &failure));
+    try std.testing.expectEqual(@as(usize, 0), try verifyEmbeddedMetallibs(filler, "27.2", &failure));
+
+    // One old archive after a good one is refused, and the failure names it.
+    const mixed = try std.mem.concat(a, u8, &.{ filler, lib, old });
+    defer a.free(mixed);
+    try std.testing.expectError(MetalCliError.MetallibVersionBelowSdk, verifyEmbeddedMetallibs(mixed, "27.2", &failure));
+    try std.testing.expectEqual(filler.len + lib.len, failure.offset);
+    try std.testing.expectEqual(SemVer3{ .major = 26, .minor = 2 }, failure.platform_version.?);
+
+    // An archive for another platform and a cut-off archive are refused, not skipped.
+    try std.testing.expectError(MetalCliError.UnsupportedMetallibPlatform, verifyEmbeddedMetallibs(ios, "27.2", &failure));
+    try std.testing.expectError(MetalCliError.InvalidMetallib, verifyEmbeddedMetallibs(lib[0 .. lib.len - 1], "27.2", &failure));
+    try std.testing.expectEqual(@as(?SemVer3, null), failure.platform_version);
 }
