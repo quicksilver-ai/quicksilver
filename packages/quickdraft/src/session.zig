@@ -78,6 +78,16 @@ pub const FinishReason = enum {
     context_limit,
 };
 
+/// How `RoundSession` gates prompt-lookup `.copy` rounds against model drafting.
+pub const CopyGateMode = enum {
+    /// `mlx-serve` `mtp_lookup.zig:gate` EMA + streak gate (`lookup_ema` vs `mtp_ema` using
+    /// measured `RoundLadder` costs; ordinary matches `< STRONG_SUFFIX` cap at `MAX_DRAFT=7`,
+    /// strong matches `>= STRONG_SUFFIX` cap at `MAX_DRAFT_STRONG=14`).
+    ema_gate,
+    /// `sdk/spec/rounds.zig` two-band `CopyStats` rate comparison (`RoundController.choose`).
+    copy_stats,
+};
+
 /// Authoritative per-round execution plan emitted by `RoundSession.planRound()`.
 pub const RoundPlan = union(enum) {
     plain,
@@ -134,6 +144,13 @@ pub const RoundSessionConfig = struct {
     every_round: bool = false,
     depth_bounds: rounds_mod.DepthBounds = .{},
     lookup_cfg: lookup_mod.SuffixIndexConfig = .{},
+    /// Minimum suffix agreement for prompt-lookup `.copy` rounds (`MIN_SUFFIX = 8` for MTP;
+    /// callers with whole-block drafters such as DSpark/DFlash can set `STRONG_SUFFIX = 16`).
+    copy_min_suffix: u32 = lookup_mod.MIN_SUFFIX,
+    /// Maximum copied drafts per `.copy` round, independent of `raw_block` / `native_block`.
+    copy_max_drafts: u32 = lookup_mod.MAX_DRAFT_STRONG,
+    /// Copy vs model-drafter gating rule (default `.ema_gate` matches `mlx-serve` `mtp_lookup.zig`).
+    copy_gate_mode: CopyGateMode = .ema_gate,
     /// Optional initial prompt tokens for suffix lookup / copy-ahead.
     prompt_tokens: []const u32 = &.{},
     /// Queue `prompt_tokens` lazily off the TTFT critical path when `true`.
@@ -154,6 +171,17 @@ pub const RoundSession = struct {
     max_tokens: u32,
     context_window: u32,
     native_block: u32,
+    copy_min_suffix: u32,
+    copy_max_drafts: u32,
+    copy_gate_mode: CopyGateMode,
+    /// Online EMA of accepted drafts per `.copy` round (prior = `MAX_DRAFT`, matches `mlx-serve`).
+    lookup_ema: f32 = @floatFromInt(lookup_mod.MAX_DRAFT),
+    /// Online EMA of accepted drafts per `.draft` round (prior = `0`, matches `mlx-serve`).
+    mtp_ema: f32 = 0.0,
+    /// True once at least one `.draft` round has been observed into `mtp_ema`.
+    mtp_ema_seen: bool = false,
+    /// True when the latest `.copy` round accepted every drafted token (`streak` escalates to cap).
+    lookup_streak: bool = false,
     anchor: i32,
     arm: SpecArm,
     acceptance_mode: verify_mod.AcceptanceMode,
@@ -198,6 +226,7 @@ pub const RoundSession = struct {
         }
 
         const native_block: u32 = @min(cfg.raw_block -| 1, rounds_mod.MAX_DRAFTS);
+        const copy_max_drafts: u32 = @min(cfg.copy_max_drafts, rounds_mod.MAX_DRAFTS);
 
         var s: RoundSession = .{
             .pos = cfg.prompt_len,
@@ -206,6 +235,9 @@ pub const RoundSession = struct {
             .max_tokens = cfg.max_tokens,
             .context_window = cfg.context_window,
             .native_block = native_block,
+            .copy_min_suffix = @max(cfg.copy_min_suffix, lookup_mod.NGRAM),
+            .copy_max_drafts = copy_max_drafts,
+            .copy_gate_mode = cfg.copy_gate_mode,
             .anchor = cfg.first_token,
             .arm = arm,
             .acceptance_mode = cfg.acceptance_mode,
@@ -267,8 +299,8 @@ pub const RoundSession = struct {
         return @min(tok_budget, ctx_cap);
     }
 
-    /// True when the next step should stay on the plain serial path without querying `matchBest`.
-    /// Uses committed-only `lookup.tailAgreement() >= STRONG_SUFFIX` and uncapped `native_block`.
+    /// True when the next step should stay on the plain serial path without querying `copyAfter`.
+    /// Uses committed-only `lookup.copying() or lookup.tailAgreement() >= copy_min_suffix` and uncapped `native_block`.
     pub fn staysPlain(self: *const RoundSession) bool {
         if (self.arm == .off or !self.isActive()) return true;
         if (self.roundBudget() == 0) return true;
@@ -276,7 +308,9 @@ pub const RoundSession = struct {
             .plain_only => true,
             .unconditional_draft => self.native_block == 0,
             .controlled => |*ctl| blk: {
-                if (self.lookup.tailAgreement() >= lookup_mod.STRONG_SUFFIX) break :blk false;
+                if (self.copy_max_drafts > 0 and (self.lookup.copying() or self.lookup.tailAgreement() >= self.copy_min_suffix)) {
+                    break :blk false;
+                }
                 if (self.depth_bounds.pinned() != null and self.native_block > 0) break :blk false;
                 break :blk ctl.drafted(self.native_block).rows == 1;
             },
@@ -322,44 +356,75 @@ pub const RoundSession = struct {
                 break :blk .{ .draft = .{ .cap = w, .round_ms = &.{} } };
             },
             .controlled => |*ctl| blk: {
-                const copy_cap = self.depth_bounds.lookupCap(@min(rounds_mod.MAX_DRAFTS, budget));
-                var suffix: u32 = 0;
-                var copy_slice: []const u32 = &.{};
-                if (copy_cap > 0) {
-                    if (self.lookup.matchBest(@bitCast(self.anchor), copy_cap)) |m| {
-                        if (m.suffix >= lookup_mod.STRONG_SUFFIX and m.draft.len > 0) {
-                            suffix = m.suffix;
-                            copy_slice = m.draft;
-                        }
+                const raw_copy_cap = self.depth_bounds.lookupCap(@min(self.copy_max_drafts, rounds_mod.MAX_DRAFTS, budget));
+                var copy_cap: u32 = 0;
+                for (1..raw_copy_cap + 1) |k| {
+                    if (std.math.isFinite(ctl.ladder.copies[k]) and ctl.ladder.copies[k] > 0) {
+                        copy_cap = @intCast(k);
+                    } else {
+                        break;
                     }
                 }
+                const found: ?lookup_mod.SuffixMatch = if (copy_cap > 0)
+                    self.lookup.copyAfter(@bitCast(self.anchor), copy_cap, self.copy_min_suffix)
+                else
+                    null;
 
                 const block_cap = @min(self.native_block, budget);
-                const chosen = ctl.choose(block_cap, suffix, @intCast(copy_slice.len));
-                switch (chosen.kind) {
-                    .copy => {
-                        const take: usize = @min(@as(usize, chosen.drafts), copy_slice.len);
-                        if (take == 0) break :blk .plain;
-                        var draft_i32: [rounds_mod.MAX_DRAFTS]i32 = undefined;
-                        for (copy_slice[0..take], 0..) |tok, i| draft_i32[i] = @bitCast(tok);
-                        const tree = tree_mod.TreeDraft.fromLinearDraft(self.anchor, draft_i32[0..take]) catch {
-                            return SessionError.InvalidShape;
-                        };
-                        break :blk .{ .copy = .{
-                            .drafts = @intCast(take),
-                            .suffix = suffix,
-                            .tree = tree,
-                        } };
-                    },
-                    .draft => {
-                        const w = self.depth_bounds.plannerWidth(chosen.drafts, block_cap);
-                        if (w == 0) break :blk .plain;
-                        break :blk .{ .draft = .{
-                            .cap = w,
-                            .round_ms = ctl.ladder.roundMs(),
-                        } };
-                    },
-                    .plain => {
+                switch (self.copy_gate_mode) {
+                    .ema_gate => {
+                        const drafted_choice = ctl.drafted(block_cap);
+                        const mtp_width: u32 = if (drafted_choice.rows > 1) drafted_choice.rows - 1 else 0;
+                        const mtp_ms: ?f32 = if (mtp_width > 0 and std.math.isFinite(ctl.ladder.drafts[mtp_width]) and ctl.ladder.drafts[mtp_width] > 0)
+                            ctl.ladder.drafts[mtp_width]
+                        else if (std.math.isFinite(ctl.ladder.plain) and ctl.ladder.plain > 0)
+                            ctl.ladder.plain
+                        else
+                            null;
+                        var costs: lookup_mod.LookupCosts = .{ .mtp_ms = mtp_ms };
+                        const timed_hi = @min(copy_cap, lookup_mod.MAX_DRAFT_STRONG);
+                        for (1..timed_hi + 1) |k| {
+                            const ms = ctl.ladder.copies[k];
+                            if (std.math.isFinite(ms) and ms > 0) costs.lookup_ms[k] = ms;
+                        }
+                        const effective_mtp_ema: f32 = if (mtp_width == 0)
+                            0.0
+                        else if (self.mtp_ema_seen)
+                            self.mtp_ema
+                        else
+                            @max(drafted_choice.tokens - 1.0, 0.0);
+                        const gated_k = lookup_mod.gate(
+                            found,
+                            copy_cap,
+                            self.lookup_ema,
+                            effective_mtp_ema,
+                            mtp_width,
+                            self.lookup_streak,
+                            costs,
+                        );
+                        if (gated_k > 0 and gated_k >= self.depth_bounds.floorFor(copy_cap)) {
+                            const f = found.?;
+                            const take: usize = @min(@as(usize, gated_k), f.draft.len);
+                            if (take > 0) {
+                                var draft_i32: [rounds_mod.MAX_DRAFTS]i32 = undefined;
+                                for (f.draft[0..take], 0..) |tok, i| draft_i32[i] = @bitCast(tok);
+                                const tree = tree_mod.TreeDraft.fromLinearDraft(self.anchor, draft_i32[0..take]) catch {
+                                    return SessionError.InvalidShape;
+                                };
+                                break :blk .{ .copy = .{
+                                    .drafts = @intCast(take),
+                                    .suffix = f.suffix,
+                                    .tree = tree,
+                                } };
+                            }
+                        }
+                        if (drafted_choice.rows > 1) {
+                            const w = self.depth_bounds.plannerWidth(drafted_choice.rows - 1, block_cap);
+                            if (w > 0) break :blk .{ .draft = .{
+                                .cap = w,
+                                .round_ms = ctl.ladder.roundMs(),
+                            } };
+                        }
                         if (self.depth_bounds.pinned()) |pin| {
                             const w = @min(pin, block_cap);
                             if (w > 0) break :blk .{ .draft = .{
@@ -368,6 +433,51 @@ pub const RoundSession = struct {
                             } };
                         }
                         break :blk .plain;
+                    },
+                    .copy_stats => {
+                        var suffix: u32 = 0;
+                        var copy_slice: []const u32 = &.{};
+                        if (found) |m| {
+                            if (m.suffix >= self.copy_min_suffix and m.draft.len > 0) {
+                                suffix = m.suffix;
+                                copy_slice = m.draft;
+                            }
+                        }
+                        const chosen = ctl.choose(block_cap, suffix, @intCast(copy_slice.len));
+                        switch (chosen.kind) {
+                            .copy => {
+                                const take: usize = @min(@as(usize, chosen.drafts), copy_slice.len);
+                                if (take == 0) break :blk .plain;
+                                var draft_i32: [rounds_mod.MAX_DRAFTS]i32 = undefined;
+                                for (copy_slice[0..take], 0..) |tok, i| draft_i32[i] = @bitCast(tok);
+                                const tree = tree_mod.TreeDraft.fromLinearDraft(self.anchor, draft_i32[0..take]) catch {
+                                    return SessionError.InvalidShape;
+                                };
+                                break :blk .{ .copy = .{
+                                    .drafts = @intCast(take),
+                                    .suffix = suffix,
+                                    .tree = tree,
+                                } };
+                            },
+                            .draft => {
+                                const w = self.depth_bounds.plannerWidth(chosen.drafts, block_cap);
+                                if (w == 0) break :blk .plain;
+                                break :blk .{ .draft = .{
+                                    .cap = w,
+                                    .round_ms = ctl.ladder.roundMs(),
+                                } };
+                            },
+                            .plain => {
+                                if (self.depth_bounds.pinned()) |pin| {
+                                    const w = @min(pin, block_cap);
+                                    if (w > 0) break :blk .{ .draft = .{
+                                        .cap = w,
+                                        .round_ms = ctl.ladder.roundMs(),
+                                    } };
+                                }
+                                break :blk .plain;
+                            },
+                        }
                     },
                 }
             },
@@ -468,6 +578,10 @@ pub const RoundSession = struct {
         switch (plan.*) {
             .copy => |cp| {
                 self.copy_rounds += 1;
+                if (verified_drafts > 0) {
+                    self.lookup_streak = (acc == verified_drafts);
+                    self.lookup_ema = lookup_mod.emaStep(self.lookup_ema, acc);
+                }
                 switch (self.policy) {
                     .controlled => |*ctl| {
                         if (verified_drafts > 0) ctl.copy.observe(cp.suffix, verified_drafts, acc);
@@ -476,6 +590,9 @@ pub const RoundSession = struct {
                 }
             },
             .draft => {
+                self.mtp_ema = lookup_mod.emaStep(self.mtp_ema, acc);
+                self.mtp_ema_seen = true;
+                self.lookup_ema = lookup_mod.driftStep(self.lookup_ema);
                 switch (self.policy) {
                     .controlled => |*ctl| ctl.acc.observe(@max(verified_drafts, 1), acc),
                     else => {},

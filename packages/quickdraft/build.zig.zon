@@ -8,6 +8,7 @@
         .quickdevice = .{ .path = "../quickdevice" },
     },
     .paths = .{
+        "NOTICE",
         "build.zig",
         "build.zig.zon",
         "include",
