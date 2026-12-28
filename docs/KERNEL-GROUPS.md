@@ -48,7 +48,7 @@ The number of hand-written fused kernels grows with the product of weight format
 | Precision tier | The set of kernel groups that a model would use for one compute precision of matmul: Standard BF16 or Fast 8-bit. |
 | Proof | One pair of kernels that the zero-overhead check compares. |
 | KGDAG | The implementation of fusion graphs in Quicksilver. Write "fusion graph" for the concept and "KGDAG" for this code. |
-| Fusion graph, graph | A description of one fused kernel: one root core with its slots filled, or a two-stage or horizontal composite of cores. In code it is a tree (`fusion/src/tree.zig`). |
+| Fusion graph, graph | A description of one fused kernel: one root core with its slots filled, or a horizontal composite of cores. In code it is a tree (`fusion/src/tree.zig`). |
 | Build matrix | A list of entries (graph, math order, backend, math-mode tag) that the generator turns into source at build time. |
 | Math order | The reduction order a graph must follow. `fast_lossless` is Quicksilver's own fixed order. `mlx` matches stock MLX ([math order selection](ARCHITECTURE.md#math-order-selection)). |
 | Math mode | The Metal compiler setting (`src/backend/math_mode.zig`, re-exported by `src/types.zig`). `fast` allows fast math. `precise` uses `MTLMathModeSafe` with precise FP32 functions and without floating-point contraction. `mlx_safe` uses `MTLMathModeSafe` with fast FP32 functions and contraction enabled, as stock MLX's run-time kernels do. `mlx_stock` uses `MTLMathModeSafe` with precise FP32 functions and contraction enabled, as stock MLX's `-fno-fast-math` metallib build does. Only `mlx_*` ABI calls use `mlx_stock`. `qs-fusion-gen` precompiles `mlx_stock` only for the `ops` and `nax` matmul graphs in its allowlist (`MLX_STOCK_ALLOWLIST` in `fusion_gen_main.zig`), and refuses it for every other graph. |
@@ -187,7 +187,7 @@ A fusion graph is a Zig value that the compiler checks at `comptime`. It has thr
 2. A core has named slots. GEMV and matmul cores have `act_prepass`, `act`, `weight`, `k_fold` and `store`, and of these `weight` and `store` are required. A map core has `in` and `store`. A rope core has one optional `epilogue` slot.
 3. A node fills a slot. A node can have its own `prologue` and `epilogue` nodes, so a slot can hold a chain.
 
-A graph (`tree.Graph`) is one root core (`single`), or one of two composites. A `two_stage` graph runs two dispatches in order, with a shared scratch buffer. A `horizontal` graph runs several sibling cores in one launch, and each gets its own range of threadgroups.
+A graph (`tree.Graph`) is one root core (`single`), or a `horizontal` composite. A `horizontal` graph runs several sibling cores in one launch, and each gets its own range of threadgroups.
 
 No node or contract struct has default field values. If an author leaves out a field, the Zig compile fails. A test in `fusion/src/root.zig` walks the public types to keep this true.
 
@@ -302,9 +302,9 @@ At run time, the Metal backend loads each generated fusion unit from the precomp
 
 - `fusion_gen_main.zig` joins the matrices of each kind in a fixed order: `fusion`, `nax_int8`, `nax_bf16`, `nax`, `ops`. The zero-overhead check joins the five `DEVICE_SMOKE_GRAPHS` lists in the same order to find each graph's math mode.
 - The build refuses a `Params` larger than the inline-parameter limit (`MAX_INLINE_BYTES`).
-- `--all` writes `<core_id>_<backend>.hpp` for each core in each row. A two-stage or horizontal graph gets one per core, and a horizontal graph also gets one for the composite. It also writes `all_matrix_headers.hpp`, which includes `qs_kernel.h`.
+- `--all` writes `<core_id>_<backend>.hpp` for each core in each row. A horizontal graph gets one per core, and one for the composite. It also writes `all_matrix_headers.hpp`, which includes `qs_kernel.h`.
 - Each host header holds `struct Params` with `sizeof`, `alignof` and offset assertions that match the Zig layout. It also holds the buffer bindings, a narrowed context struct for each hook, and the inline `eval_<slot>` calls.
-- `--device-msl` writes one `.metal` file per row, or one per stage for a two-stage graph. Each file is `qs_kernel.h`, the generated header body, the `.qkh.hpp` files that the graph uses, and a `qs_fus__<id>` kernel entry point.
+- `--device-msl` writes one `.metal` file per row. Each file is `qs_kernel.h`, the generated header body, the `.qkh.hpp` files that the graph uses, and a `qs_fus__<id>` kernel entry point.
 - `--device-msl` also writes `manifest.tsv`, which the cross-backend CI script reads. Zig code imports the generated `fusion_kernels.zig` as `qs_fusion_generated`.
 - The NAX split-K and fused GEMM units in `packages/quickgroup-catalog/src/metal_units.zig` are static `nax` kernels, not generated ones. The six `qs_fus__nax_*` units are generated.
 - `build.zig` passes the generator the `.qkh.hpp` files it may read from `KERNEL_GROUPS`, which names each composable group's `units.zig`. Each Metal source includes only the files that its graph's core and nodes name in `cpp_header`. If a named file is missing from the inputs, the generator fails.

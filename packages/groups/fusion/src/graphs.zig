@@ -1386,7 +1386,6 @@ pub const PHASE1_AOT_MATRIX =
 pub fn graphRootId(graph: tree.Graph) []const u8 {
     return switch (graph) {
         .single => |r| r.id(),
-        .two_stage => |ts| ts.id,
         .horizontal => |h| h.id,
     };
 }
