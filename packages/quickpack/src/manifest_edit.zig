@@ -154,7 +154,7 @@ fn step(s: Allocator, text: []const u8, after_text: []const u8, old: ?*const Dep
 
     // First only the settings that differ. If the entry has a form where that does not work, all of it.
     if (only_settings) if (try made.settings(o, dep)) |edited| {
-        if (try isExpected(s, edited, &was, name, &want)) return edited;
+        if (try firstDifference(s, edited, &was, name, &want) == null) return edited;
     };
     if (!rest_is_ours) return error.ManifestChangedMeanwhile;
     var whole = dep.*;
@@ -162,32 +162,40 @@ fn step(s: Allocator, text: []const u8, after_text: []const u8, old: ?*const Dep
     return checked(s, try made.put(dep), &was, name, &whole);
 }
 
-/// `edited`, if it is what `isExpected` asks for.
+/// `edited`, if it has no `firstDifference`.
 fn checked(s: Allocator, edited: ?[]const u8, was: *const Manifest, name: []const u8, want: ?*const DepSpec) ![]const u8 {
-    if (edited) |text| if (try isExpected(s, text, was, name, want)) return text;
+    const difference = if (edited) |text| try firstDifference(s, text, was, name, want) orelse return text else "several entries on one line";
     std.debug.print(
-        "qpk: {s} stays as it is: qpk cannot change '{s}' in it without a change to something else; write the entry and its section over several lines, or edit it by hand\n",
-        .{ manifest.MANIFEST_FILE, name },
+        "qpk: {s} stays as it is: qpk cannot change '{s}' in it without a change to something else ({s}); write the entry and its section over several lines, or edit it by hand\n",
+        .{ manifest.MANIFEST_FILE, name, difference },
     );
     return error.ManifestNotEditable;
 }
 
-/// Whether `text` is the manifest `was` with `want` for the dependency `name`, and nothing else.
-fn isExpected(s: Allocator, text: []const u8, was: *const Manifest, name: []const u8, want: ?*const DepSpec) !bool {
-    const got = Manifest.parseFromYaml(s, text) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else false;
+/// Compares `text` with the manifest `was` that has `want` for the dependency `name`. Returns the first
+/// field or the first other dependency that differs, or why qpk cannot read `text`.
+fn firstDifference(s: Allocator, text: []const u8, was: *const Manifest, name: []const u8, want: ?*const DepSpec) !?[]const u8 {
+    const got = Manifest.parseFromYaml(s, text) catch |err| {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
+        return @errorName(err);
+    };
     inline for (@typeInfo(Manifest).@"struct".fields) |f| {
         if (comptime std.mem.eql(u8, f.name, "deps")) continue;
-        if (!same(@field(was, f.name), @field(got, f.name))) return false;
+        if (!same(@field(was, f.name), @field(got, f.name))) return f.name;
     }
-    var others: usize = 0;
     for (was.deps.items) |*dep| {
         if (std.mem.eql(u8, dep.name, name)) continue;
-        others += 1;
-        if (!same(dep.*, (got.findDepConst(dep.name) orelse return false).*)) return false;
+        if (!same(dep.*, (got.findDepConst(dep.name) orelse return dep.name).*)) return dep.name;
     }
-    if (got.deps.items.len != others + @intFromBool(want != null)) return false;
-    const dep = want orelse return true;
-    return same(dep.*, (got.findDepConst(name) orelse return false).*);
+    for (got.deps.items) |*dep| {
+        if (!std.mem.eql(u8, dep.name, name) and was.findDepConst(dep.name) == null) return dep.name;
+    }
+    const found = got.findDepConst(name) orelse return if (want == null) null else name;
+    const dep = want orelse return name;
+    inline for (@typeInfo(DepSpec).@"struct".fields) |f| {
+        if (!same(@field(dep, f.name), @field(found, f.name))) return f.name;
+    }
+    return null;
 }
 
 /// Equal in every field. A new field of any of these types takes part without a change here.
@@ -579,11 +587,14 @@ test "a change of quickpack.yaml keeps every other line" {
             try std.testing.expectEqualStrings(want, got);
         };
     }
-    // Another kind: the entry leaves its section.
+    // Another kind: the entry leaves its section, and the comment above it stays.
+    const rest = try std.mem.replaceOwned(u8, a, TEST_FILE, one, "");
+    defer a.free(rest);
+    const want = try std.mem.concat(a, u8, &.{ rest, "\nkernels:\n  one:\n    source: github\n    repo: acme/one\n    rev: refs/tags/v1.0.0\n    patches:\n      - a.patch\n" });
+    defer a.free(want);
     const moved = try editedBy(a, TEST_FILE, c.otherKind);
     defer a.free(moved);
-    try std.testing.expect(std.mem.indexOf(u8, moved, one) == null);
-    try std.testing.expect(std.mem.indexOf(u8, moved, "\nkernels:\n  one:\n    source: github\n") != null);
+    try std.testing.expectEqualStrings(want, moved);
 }
 
 test "forms of quickpack.yaml that need more than a new line" {
@@ -592,6 +603,9 @@ test "forms of quickpack.yaml that need more than a new line" {
     const cases = [_]struct { []const u8, *const fn (*Manifest) anyerror!void, []const u8 }{
         // Without a line end after the last line, and an empty section.
         .{ "libs:\n  one: ../one", c.addLib, "libs:\n  one: ../one\n  two:\n    source: path\n    path: ../two\n" },
+        .{ "libs:\n  one: ../one", c.removeOne, "libs: {}\n" },
+        .{ "libs:\n  one:\n    repo: acme/one\n    rev: v1", c.newVersion, "libs:\n  one:\n    repo: acme/one\n    version: ^2.0.0\n" },
+        .{ "libs:\n  short: github:acme/short", c.patchShort, "libs:\n  short:\n    source: \"github:acme/short\"\n    patches:\n      - s.patch\n" },
         .{ "libs: {}", c.addLib, "libs:\n  two:\n    source: path\n    path: ../two\n" },
         .{ "libs:   # mine\n  one: ../one\n", c.removeOne, "libs: {}   # mine\n" },
         // An entry on one line gets a new form, but keeps what it means.
@@ -622,8 +636,10 @@ test "a file that changed in between keeps both changes" {
     defer a.free(now);
     const got = try editAlloc(a, now, &base, &target);
     defer a.free(got);
-    try std.testing.expect(std.mem.indexOf(u8, got, "  data: ../other   # moved\n") != null);
-    try std.testing.expect(std.mem.indexOf(u8, got, "    two:\n        source: path\n") != null);
+    const last = "    short: github:acme/short\n";
+    const want = try std.mem.replaceOwned(u8, a, now, last, last ++ "    two:\n        source: path\n        path: ../two\n");
+    defer a.free(want);
+    try std.testing.expectEqualStrings(want, got);
 }
 
 test "a file that changed in between in the same place is an error" {

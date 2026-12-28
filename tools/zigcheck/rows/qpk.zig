@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Row family `qpk` (QPK-1, QPK-4, QPK-TARGET-1, QPK-LOCK-1, QPK-LOCK-2, QPK-LOCK-3, QPK-STORE-1, QPK-STORE-2, QPK-STORE-3, QPK-ARGV-1, QPK-CMD-1, QPK-MANIFEST-1) and its tests.
+//! Row family `qpk` (QPK-1, QPK-4, QPK-TARGET-1, QPK-LOCK-1, QPK-LOCK-2, QPK-LOCK-3, QPK-STORE-1, QPK-STORE-2, QPK-STORE-3, QPK-ARGV-1, QPK-CMD-1, QPK-MANIFEST-1, QPK-MANIFEST-2) and its tests.
 
 const root = @import("../root.zig");
 const Row = root.Row;
@@ -484,6 +484,18 @@ pub const rows = [_]Row{
         }},
         .rule = .{ .names_only_in_owners = .{ .names = &.{ .{ .exact = "serialize" }, .{ .exact = "fileTextAlloc" } } } },
     },
+    // #2054: only `manifest_edit.write` puts a new text into a project's `quickpack.yaml`.
+    .{
+        .id = "QPK-MANIFEST-2",
+        .added_by = "manifest-edit-2054",
+        .scope = &.{"packages/quickpack/src/"},
+        .include_tests = false,
+        .owners = &.{
+            .{ .path = "packages/quickpack/src/activation.zig" },
+            .{ .path = "packages/quickpack/src/manifest_edit.zig" },
+        },
+        .rule = .{ .names_only_in_owners = .{ .names = &.{.{ .exact = "writeManifestTracked" }} } },
+    },
     // #2041: the raw text of a command stays in `manifest.zig`. Everybody else prints the view with `{f}`.
     .{
         .id = "QPK-CMD-1",
@@ -965,6 +977,26 @@ test "QPK-MANIFEST-1: a command does not write a whole new text over a manifest"
     }) |case| {
         try th.expectCleanParse(a, case[0]);
         var r = try zc.checkSource(a, "packages/quickpack/src/main.zig", case[0], &single, th.NO_ALLOW);
+        defer r.deinit(a);
+        try std.testing.expectEqual(case[1], r.findings.items.len);
+    }
+}
+
+test "QPK-MANIFEST-2: only manifest_edit writes a new text into quickpack.yaml" {
+    const std = @import("std");
+    const zc = @import("../root.zig");
+    const th = @import("../tests.zig");
+    const a = std.testing.allocator;
+    const row = th.findLiveRow("QPK-MANIFEST-2") orelse return error.MissingRow;
+    const single = [_]zc.Row{row};
+    const source = "fn f(g: anytype, text: []const u8, renamed: *bool) !void { try g.writeManifestTracked(text, renamed); }\n";
+    try th.expectCleanParse(a, source);
+    for ([_]struct { []const u8, usize }{
+        .{ "packages/quickpack/src/main.zig", 1 },
+        .{ "packages/quickpack/src/patch_command.zig", 1 },
+        .{ "packages/quickpack/src/manifest_edit.zig", 0 },
+    }) |case| {
+        var r = try zc.checkSource(a, case[0], source, &single, th.NO_ALLOW);
         defer r.deinit(a);
         try std.testing.expectEqual(case[1], r.findings.items.len);
     }
