@@ -313,8 +313,163 @@ cd "$work/z5"
 [[ -f .quickpack/kernels/z5_consumer/zig-out/share/z5.txt ]]
 [[ ! -e .quickpack/kernels/z5_consumer/.zig-cache ]]
 [[ ! -e .quickpack/kernels/z5_consumer/zig-pkg ]]
-kill "$z5_srv_pid" 2>/dev/null || true
 echo "PASS Z5: fetched Zig dep with relative .path sub-package builds cleanly and leaves no zig-pkg"
+
+# ── Z7a: what locks and approvals hold for a package in a subfolder does not change ──
+# The two pinned values are from the qpk before the build started in the subfolder.
+z7a_repo="$work/z7a/repo"
+mkdir -p "$z7a_repo/packages/part" "$work/z7a/app"
+printf '%s' "$mit_license" > "$z7a_repo/LICENSE"
+cat > "$z7a_repo/packages/part/quickpack.yaml" <<'YAML'
+package:
+  name: part
+  version: 0.1.0
+  kind: lib
+  license: MIT
+entrypoints:
+  default:
+    library: out/part.txt
+    symbol: part_init
+    build: mkdir -p out && echo built > out/part.txt
+YAML
+git -C "$z7a_repo" init -q -b main
+git -C "$z7a_repo" add -A
+GIT_AUTHOR_DATE='2026-01-01T00:00:00Z' GIT_COMMITTER_DATE='2026-01-01T00:00:00Z' \
+  git -C "$z7a_repo" -c user.email=test@example.invalid -c user.name=fixture commit -q --no-gpg-sign -m part
+z7a_commit=$(git -C "$z7a_repo" rev-parse HEAD)
+cat > "$work/z7a/app/quickpack.yaml" <<YAML
+package:
+  name: z7a-app
+  version: 0.1.0
+  license: MIT
+libs:
+  part:
+    source: git
+    url: https://example.invalid/part.git
+    rev: "$z7a_commit"
+    subdir: packages/part
+    files:
+      - LICENSE
+      - packages/part
+YAML
+cd "$work/z7a/app"
+# PATH is part of an approval.
+z7a_qpk() {
+  PATH=/usr/bin:/bin GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="url.file://$z7a_repo.insteadOf" \
+    GIT_CONFIG_VALUE_0=https://example.invalid/part.git "$qpk" "$@"
+}
+z7a_qpk lock --endpoint cpu
+z7a_approved=$(z7a_qpk approve part --endpoint cpu 2>&1)
+z7a_line="cd 'packages/part' && mkdir -p out && echo built > out/part.txt"
+grep -Fq "$z7a_line" <<<"$z7a_approved"
+z7a_permit=$(sed -n 's/.* build cd .*(\([0-9a-f]\{64\}\))$/\1/p' <<<"$z7a_approved")
+z7a_prepared=$(sed -n 's/^ *prepared_sha256: *//p' quickpack.lock)
+z7a_want_prepared=sha256-tree-v2:0bb0179c860c08239f91ac60e2a4948cac343dd36a9617c91c34c6aac47b45d4
+z7a_want_permit=ccb0f8c8a40520388c42da1231f0bbb8d63c4a4334e3985f2e3802989e849a95
+if [[ $z7a_prepared != "$z7a_want_prepared" ]]; then
+  echo "FAIL Z7a: the lock of a package in a subfolder changed: '$z7a_prepared'" >&2
+  z7a_failed=1
+fi
+# The approval also covers the system.
+if [[ $(uname -sm) == "Darwin arm64" && $z7a_permit != "$z7a_want_permit" ]]; then
+  echo "FAIL Z7a: the approval of a package in a subfolder changed: '$z7a_permit'" >&2
+  z7a_failed=1
+fi
+[[ -z ${z7a_failed:-} ]] || exit 1
+z7a_qpk install --endpoint cpu
+cp quickpack.lock before.lock
+rm -rf .quickpack
+z7a_qpk install --frozen --endpoint cpu
+cmp before.lock quickpack.lock
+z7a_qpk lock --endpoint cpu
+cmp before.lock quickpack.lock
+echo "PASS Z7a: the lock and the approval of a package in a subfolder stay the same"
+
+# ── Z7: a package in a subfolder of its repository builds in that folder and leaves no work folders ──
+z7_sub=packages/closure_lib
+z7_repo="$work/z7/repo"
+mkdir -p "$z7_repo/$z7_sub" "$work/z7/app"
+printf '%s' "$mit_license" > "$z7_repo/LICENSE"
+(cd "$z7_repo/$z7_sub" && zig init >/dev/null 2>&1)
+(cd "$z7_repo/$z7_sub" && ZIG_LOCAL_CACHE_DIR="$work/z7/init-cache" zig fetch --save=dep_parent "http://127.0.0.1:${z5_port}/dep_parent.tar.gz" >/dev/null)
+rm -rf "$z7_repo/$z7_sub/.zig-cache" "$z7_repo/$z7_sub/zig-pkg"
+cat > "$z7_repo/$z7_sub/build.zig" <<'ZIG'
+const std = @import("std");
+pub fn build(b: *std.Build) void {
+    const dep = b.dependency("dep_parent", .{});
+    const lib = b.addLibrary(.{
+        .name = "closure_lib",
+        .linkage = .dynamic,
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/root.zig"),
+            .target = b.standardTargetOptions(.{}),
+            .optimize = .ReleaseSmall,
+        }),
+    });
+    lib.root_module.addImport("dep_parent", dep.module("dep_parent"));
+    b.installArtifact(lib);
+}
+ZIG
+cat > "$z7_repo/$z7_sub/src/root.zig" <<'ZIG'
+const dep_parent = @import("dep_parent");
+export fn closure_lib_value() u32 {
+    return dep_parent.value();
+}
+ZIG
+cat > "$z7_repo/$z7_sub/quickpack.yaml" <<'YAML'
+package:
+  name: closure_lib
+  version: 0.1.0
+  kind: lib
+  license: MIT
+entrypoints:
+  default:
+    library: zig-out/lib/libclosure_lib{ext}
+    symbol: closure_lib_value
+    build: zig build
+YAML
+git -C "$z7_repo" init -q -b main
+git -C "$z7_repo" add -A
+git -C "$z7_repo" -c user.email=test@example.invalid -c user.name=fixture commit -q --no-gpg-sign -m closure
+z7_commit=$(git -C "$z7_repo" rev-parse HEAD)
+cat > "$work/z7/app/quickpack.yaml" <<YAML
+package:
+  name: z7-closure
+  version: 0.1.0
+  license: MIT
+libs:
+  closure_lib:
+    source: git
+    url: https://example.invalid/closure.git
+    rev: "$z7_commit"
+    subdir: $z7_sub
+    files:
+      - LICENSE
+      - $z7_sub
+YAML
+
+cd "$work/z7/app"
+z7_qpk() {
+  GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="url.file://$z7_repo.insteadOf" \
+    GIT_CONFIG_VALUE_0=https://example.invalid/closure.git "$qpk" "$@"
+}
+z7_qpk approve closure_lib
+# The saved text of the command is part of locks and approvals of earlier versions.
+grep -Fq "cd '$z7_sub' && zig build" .quickpack/libs/closure_lib/.quickpack-adapted.yaml 2>/dev/null ||
+  z7_qpk install --no-build
+grep -Fq "cd '$z7_sub' && zig build" .quickpack/libs/closure_lib/.quickpack-adapted.yaml
+z7_qpk install --allow-builds
+z7_qpk verify
+z7_tree=.quickpack/libs/closure_lib
+[[ -n $(find "$z7_tree/$z7_sub/zig-out/lib" -name 'libclosure_lib.*') ]]
+z7_left=$(find "$z7_tree" \( -name zig-pkg -o -name zig-local-pkg -o -name .zig-cache -o -name 'zig-local-cache' \) -print)
+if [[ -n $z7_left ]]; then
+  echo "FAIL Z7: the build left work folders of Zig in the installed package:" >&2
+  echo "$z7_left" >&2
+  exit 1
+fi
+kill "$z5_srv_pid" 2>/dev/null || true
+echo "PASS Z7: a package in a subfolder builds there and leaves no work folders of Zig"
 
 # ── Z6 (#1928): data files install on every path, a match in one is printed once, a script is refused ──
 mkdir -p "$work/z6/upstream/mixed/data" "$work/z6/app"

@@ -44,6 +44,7 @@ const publish_release = @import("publish_release.zig");
 const release_fetch = @import("release_fetch.zig");
 const config = @import("config.zig");
 const trust = @import("trust.zig");
+const project_init = @import("project_init.zig");
 
 const version = @import("version.zig");
 const SKILL_MD = @embedFile("quickpack_skill");
@@ -108,20 +109,6 @@ const Ctx = struct {
 
 const Handler = *const fn (*Ctx, *const cli_args.Parsed) anyerror!void;
 
-const INIT_ENTRYPOINTS_COMMENT =
-    \\
-    \\# Optional per-endpoint module entrypoints (`qpk resolve [--endpoint <metal|cuda|cpu>]`):
-    \\# entrypoints:
-    \\#   default:
-    \\#     library: zig-out/lib/libquickmetal.dylib
-    \\#     symbol: qs_backend_plugin_init_v3
-    \\#   metal:
-    \\#     library: zig-out/lib/libquickmetal.dylib
-    \\#     symbol: qs_backend_plugin_init_v3
-    \\#     build: zig build -Doptimize=ReleaseFast
-    \\
-;
-
 fn parseManifestText(allocator: std.mem.Allocator, text: []const u8) !manifest.Manifest {
     return manifest.Manifest.parseFromYaml(allocator, text) catch |err| {
         if (err == error.UnsupportedBackendRdna) {
@@ -173,9 +160,10 @@ fn cmdInit(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     const io = ctx.io;
     const pkg_name_opt = parsed.positional(0);
     const force = parsed.has("--force");
-    const pkg_name = pkg_name_opt orelse "quicksilver-app";
-    var m = try manifest.Manifest.initDefault(allocator, pkg_name);
-    defer m.deinit();
+    const pkg_name = try project_init.resolvePackageNameAlloc(allocator, io, pkg_name_opt);
+    defer allocator.free(pkg_name);
+    const full_yaml = try project_init.renderInitManifestAlloc(allocator, pkg_name);
+    defer allocator.free(full_yaml);
     try home_env_mod.refuseQpkHomeAsProject(allocator, ctx.cli_env.homeEnv());
     if (!force) {
         if (fsopen.statNoFollow(allocator, fsopen.CWD, manifest.MANIFEST_FILE)) |_| {
@@ -188,29 +176,18 @@ fn cmdInit(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
             },
         }
     }
-    {
-        const script_name = try allocator.dupe(u8, "info");
-        errdefer allocator.free(script_name);
-        const script_cmd = try allocator.dupe(
-            u8,
-            "echo \"" ++ declaration.QUICKPACK_ROOT_VAR ++ "=$" ++ declaration.QUICKPACK_ROOT_VAR ++
-                " " ++ declaration.OUTPUT_ENDPOINT_VAR ++ "=$" ++ declaration.OUTPUT_ENDPOINT_VAR ++
-                " " ++ declaration.QUICKSILVER_BACKEND_PATH_VAR ++ "=$" ++ declaration.QUICKSILVER_BACKEND_PATH_VAR ++ "\"",
-        );
-        errdefer allocator.free(script_cmd);
-        try m.scripts.append(allocator, .{
-            .name = script_name,
-            .script_text = script_cmd,
-        });
-    }
-    const base_yaml = try m.fileTextAlloc(allocator);
-    defer allocator.free(base_yaml);
-    const full_yaml = try std.fmt.allocPrint(allocator, "{s}{s}", .{ base_yaml, INIT_ENTRYPOINTS_COMMENT });
-    defer allocator.free(full_yaml);
-    _ = io;
+    project_init.inspectGitignore(allocator, fsopen.CWD) catch |err| {
+        std.debug.print("qpk init: failed to inspect '{s}': {s}\n", .{ project_init.GITIGNORE_FILE, @errorName(err) });
+        return err;
+    };
     try activation.checkpoint("pause:before-manifest-create");
     var proj_lock = try project_lock.acquireWrite(allocator, fsopen.CWD, fetcher.HISTORY_DIR, fetcher.HISTORY_DIR);
     defer proj_lock.release();
+    var gi_plan = project_init.prepareGitignore(allocator, fsopen.CWD) catch |err| {
+        std.debug.print("qpk init: failed to prepare '{s}': {s}\n", .{ project_init.GITIGNORE_FILE, @errorName(err) });
+        return err;
+    };
+    defer gi_plan.deinit(allocator);
     if (force) {
         try fsopen.replaceFile(allocator, fsopen.CWD, manifest.MANIFEST_FILE, full_yaml, .{
             .source = .project,
@@ -230,7 +207,13 @@ fn cmdInit(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
         });
         d.close();
     }
-    std.debug.print("qpk: initialized '{s}' and '{s}/'\n", .{ manifest.MANIFEST_FILE, manifest.STORE_DIR });
+    const gi_action = try project_init.commitGitignore(allocator, fsopen.CWD, &gi_plan);
+    const gi_note: []const u8 = switch (gi_action) {
+        .created => " and '" ++ project_init.GITIGNORE_FILE ++ "'",
+        .updated => " (updated '" ++ project_init.GITIGNORE_FILE ++ "')",
+        .unchanged => " ('" ++ project_init.GITIGNORE_FILE ++ "' already up to date)",
+    };
+    std.debug.print("qpk: initialized '{s}', '{s}/'{s}\n", .{ manifest.MANIFEST_FILE, manifest.STORE_DIR, gi_note });
 }
 
 fn cmdAdd(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {

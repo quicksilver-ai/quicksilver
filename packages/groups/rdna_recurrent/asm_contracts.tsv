@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # Single-owner AMDGPU assembly kernel descriptor contracts for `packages/groups/rdna_recurrent/`.
-# Status: Legacy 03a86340 kernels NOT VERIFIED ON HARDWARE via standalone runner; Wave 1B 63fd4bb gfx1151 kernels VERIFIED ON LIVE STRIX HALO via scripts/run-rdna-plasm63-pf-aux-hsa-parity.sh (gfx1201 is build-and-inspect only).
+# Status: Legacy 03a86340 kernels NOT VERIFIED ON HARDWARE via standalone runner; Wave 1B 63fd4bb gfx1151 kernels VERIFIED ON LIVE STRIX HALO via scripts/run-rdna-plasm63-pf-aux-hsa-parity.sh; 63fd4bb gfx1201 decode/MTP kernels VERIFIED ON LIVE R9700 via scripts/run-rdna-plasm63-gfx1201-parity.sh.
 # Checked in CI by `qs-kg-validate hsaco` against pinned `llvm-readobj` JSON output of the
 # assembled + linked HSACO code object (both standalone and combined with C++ `.qk.hpp`).
 rel_path	chip	entry	lds_bytes	kernarg_bytes	vgpr_count	sgpr_count	wave_size	fp_mode	sgpr_inputs	vgpr_inputs
@@ -29,3 +29,7 @@ kernels/gfx1151/k_dec_hc_comb_norm.s	gfx1151	k_dec_hc_comb_norm	1024	64	128	-	32
 kernels/gfx1151/pf_misc_mtp_pack.s	gfx1151	pf_misc_mtp_pack	0	24	8	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
 kernels/gfx1151/k_delta128_b4_fast.s	gfx1151	k_delta128_b4_fast	0	96	98	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
 kernels/gfx1151/k_dec_hc_norm.s	gfx1151	k_dec_hc_norm	1024	40	128	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
+kernels/gfx1201/k_delta128_b4_fast.s	gfx1201	k_delta128_b4_fast	0	96	96	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
+kernels/gfx1201/k_hc_comb_norm.s	gfx1201	k_hc_comb_norm	1024	64	40	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
+kernels/gfx1201/k_hc_norm.s	gfx1201	k_hc_norm	1024	40	24	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
+kernels/gfx1201/pf_misc_mtp_pack.s	gfx1201	pf_misc_mtp_pack	0	24	8	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x

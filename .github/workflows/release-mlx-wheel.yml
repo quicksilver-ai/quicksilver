@@ -122,18 +122,23 @@ jobs:
             --pythons 3.11,3.12,3.13 \
             --qs-build "$WHEEL_BUILD_NUM"
 
-      - name: Verify whole oMLX compatibility suite on exact built cp312 wheel
-        timeout-minutes: 45
+      - name: Verify oMLX suite (cp312) and MLX parity + oMLX model-loading (cp311, cp313)
+        timeout-minutes: 75
         env:
           MLX_VER: ${{ steps.tag-info.outputs.mlx_ver }}
           WHEEL_BUILD_NUM: ${{ steps.tag-info.outputs.qs_build }}
         run: |
-          whl="$PWD/zig-out/packages/mlx-wheels/mlx-${MLX_VER}+quicksilver.${WHEEL_BUILD_NUM}-cp312-cp312-macosx_27_0_arm64.whl"
+          whl_311="$PWD/zig-out/packages/mlx-wheels/mlx-${MLX_VER}+quicksilver.${WHEEL_BUILD_NUM}-cp311-cp311-macosx_27_0_arm64.whl"
+          whl_312="$PWD/zig-out/packages/mlx-wheels/mlx-${MLX_VER}+quicksilver.${WHEEL_BUILD_NUM}-cp312-cp312-macosx_27_0_arm64.whl"
+          whl_313="$PWD/zig-out/packages/mlx-wheels/mlx-${MLX_VER}+quicksilver.${WHEEL_BUILD_NUM}-cp313-cp313-macosx_27_0_arm64.whl"
           scripts/verify-mlx-wheel-omlx-suite.sh \
-            --wheel "$whl" \
+            --wheel "$whl_312" \
+            --extra-wheel "$whl_311" \
+            --extra-wheel "$whl_313" \
             --commit "$GITHUB_SHA" \
             --out-receipt "$PWD/zig-out/packages/mlx-wheels/omlx-suite-receipt.json" \
-            --out-log "$PWD/zig-out/packages/mlx-wheels/omlx-main.log"
+            --out-log "$PWD/zig-out/packages/mlx-wheels/omlx-main.log" \
+            --out-log-dir "$PWD/zig-out/packages/mlx-wheels/suite-logs"
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
@@ -147,7 +152,9 @@ jobs:
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: mlx-omlx-suite-log-darwin-arm64
-          path: zig-out/packages/mlx-wheels/omlx-main.log
+          path: |
+            zig-out/packages/mlx-wheels/omlx-main.log
+            zig-out/packages/mlx-wheels/suite-logs/**
           if-no-files-found: error
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02

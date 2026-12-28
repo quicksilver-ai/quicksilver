@@ -591,10 +591,10 @@ test "tools (T5, T7): Exited(3), Signaled(SIGTERM), ToolNotFound, OutputTooLarge
         .env_lookup = tools.EnvLookup.fromMap(&empty_env),
     }));
 
-    // 4. OutputTooLarge (>16 MiB stdout)
+    // 4. OutputTooLarge (>64 MiB stdout)
     try writeExecScript(fakebin_dir, io, "git",
         \\#!/bin/sh
-        \\dd if=/dev/zero bs=1048576 count=17 2>/dev/null
+        \\dd if=/dev/zero bs=1048576 count=65 2>/dev/null
         \\
     );
     try std.testing.expectError(tools.Error.OutputTooLarge, tools.run(alloc, io, .git_untrusted_meta, .{

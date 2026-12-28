@@ -491,7 +491,7 @@ If you stop signing, users who trust your key cannot install your new releases. 
 
 ### Add a package to an app
 
-For consumer apps adding a local or remote package:
+For consumer apps adding a local or remote package (`qpk init` creates a starter `quickpack.yaml`, `.gitignore` with Quickpack and Zig/OS/editor ignores, and `.quickpack/`, defaulting `package.name` to the current folder name if omitted; `--force` overwrites `quickpack.yaml` and ensures `.gitignore` has the Quickpack entries while preserving existing rules, line endings, and file mode):
 
 ```sh
 qpk init my-app

@@ -43,7 +43,7 @@ The release workflow, [release-qpk.yml](../.github/workflows/release-qpk.yml), r
 - The job then runs `qpk publish --apply` with the package of the tag, `--source-archive`, `--sign-key` and one `--asset` for each other file. The `qpk` that publishes comes from the same run. `qpk publish` writes `release.json` and `SHA256SUMS`, and signs `SHA256SUMS`. `SHA256SUMS` covers each native archive, the source archive, `provenance.json`, `release.pem`, `release.json` and, for `qpk`, `install-qpk.sh`. Before any upload, `qpk publish` checks `SHA256SUMS.sig` against `release.pem` with `openssl dgst -verify`.
 - A manual start of the workflow has the input `dry_run`, which is on by default. A dry run assembles the release files of both packages and rehearses `qpk publish` for both against a local stand-in for GitHub (`scripts/rehearse-qpk-release.py`). For `qpk` it also runs `install-qpk.sh` on the result. `scripts/test-qsrv-install.py` tests `qpk install qsrv` on each host. A dry run tags and publishes nothing. Only a pushed `qpk-v*` or `qsrv-v*` tag runs the `publish` job.
 - The release holds `SHA256SUMS`, `SHA256SUMS.sig` and every file that `SHA256SUMS` lists.
-- If the `publish` job stops after it made the draft release, rerun only that job. A new run of all jobs builds other archives, so `qpk publish` refuses the old draft. Delete the draft first, then run all jobs again.
+- If the `publish` job stops after it made the draft release, delete the draft, then run all jobs again. The `publish` job cannot run again alone, because it accepts only receipts of its own attempt. A new run builds other archives, so `qpk publish` refuses the old draft.
 - Before you cut the next release tag, change the deployment tag policy of the `qpk-release` environment from the single tag `qpk-v0.6.0` to the patterns `qpk-v*` and `qsrv-v*`, and protect both patterns with the same tag rule. These are manual repository settings.
 - CI artifacts expire under the repository retention settings.
 
@@ -140,6 +140,7 @@ qpk add "https://example.org/LICENSE#sha256=$LICENSE_SHA256" --name terms
 - For that check, qpk keeps the list of the archive's members in memory: once with the names, once with the details. If both together are larger than 512 MiB, qpk stops and fails with `ArchiveTooLarge` (`MAX_ARCHIVE_LISTING_BYTES` in `tools.zig`). `limits:` does not change this limit.
 - These failures come after the download staging directory exists, but before qpk creates any extraction staging directory.
 - When a source needs other bounds, set `limits: {entries: N, bytes: N}` on the dependency in `quickpack.yaml`. qpk validates the values and records them in `quickpack.lock`.
+- An archive, a commit or a Hugging Face repository must not hold two names that differ only in upper and lower case, such as `Data` and `data`. qpk refuses it with `PathEscape` on every machine and names both, because the default disk of a Mac treats them as one (`one_tree.zig`). For letters outside `a` to `z`, qpk refuses such a pair only on a machine whose disk treats the two as one. Of a commit, only these count: the files that the package takes, and names that differ from the selected paths only in upper and lower case.
 - qpk copies local directories, so edits to the installed copy do not change the source.
 - After `qpk install <name>`, complete the lock as step 1 of [Upgrade and recover](#upgrade-and-recover) says before a frozen replay.
 
@@ -160,7 +161,7 @@ The rehearsal and these acceptance tests do not certify arbitrary upstream build
 
 ## Signed MLX Python wheels (`mlx-v*-qs.*`)
 
-Prebuilt Apple Silicon wheels for Quicksilver's drop-in `mlx` Python package (`mlx-0.33.0+quicksilver.<N>-cp3{11,12,13}-cp3{11,12,13}-macosx_27_0_arm64.whl`) are built and published by `.github/workflows/release-mlx-wheel.yml` on annotated `mlx-v<ver>-qs.<N>` tags. Each wheel bundles Zig-stripped `libquicksilver.dylib` (`aarch64-macos.27.2`), enforces macOS 27.2+ in both Mach-O `minos` and `mlx/__init__.py` before native libraries load, and requires a passing whole-suite `omlx-suite-receipt.json` on the exact release commit and wheel SHA-256 before publish.
+Prebuilt Apple Silicon wheels for Quicksilver's drop-in `mlx` Python package (`mlx-0.33.0+quicksilver.<N>-cp3{11,12,13}-cp3{11,12,13}-macosx_27_0_arm64.whl`) are built and published by `.github/workflows/release-mlx-wheel.yml` on annotated `mlx-v<ver>-qs.<N>` tags. Each wheel bundles Zig-stripped `libquicksilver.dylib` (`aarch64-macos.27.2`), enforces macOS 27.2+ in both Mach-O `minos` and `mlx/__init__.py` before native libraries load, and requires a passing multi-ABI `omlx-suite-receipt.json` on the exact release commit and wheel SHA-256s before publish (full oMLX compatibility suite on `cp312`, full MLX Python parity suite plus oMLX model-loading tests on `cp311`/`cp313`, and `bindings/mlx/tests/smoke_test.py selfcheck` on all three).
 
 The `qpk-release` GitHub environment deployment branch/tag policy must allow `mlx-v*-qs.*` alongside `qpk-v*` and `qsrv-v*`.
 
