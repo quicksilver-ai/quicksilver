@@ -1037,6 +1037,46 @@ test "quicktok: loader refuses unsupported model, normalizer, pre_tokenizer, dec
     }
 }
 
+test "quicktok: byte tokens before an added token come out before it, as in HF ByteFallback" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    const with_letter = try std.mem.replaceOwned(u8, gpa, SYNTHETIC_METASPACE_BYTEFALLBACK_JSON, "\"<0x80>\": 24", "\"<0x80>\": 24, \"<0x61>\": 25");
+    defer gpa.free(with_letter);
+    // `<s>` as a token that skip_special_tokens keeps.
+    const not_special = try std.mem.replaceOwned(u8, gpa, with_letter, "\"content\": \"<s>\", \"single_word\": false, \"lstrip\": false, \"rstrip\": false, \"normalized\": false, \"special\": true", "\"content\": \"<s>\", \"single_word\": false, \"lstrip\": false, \"rstrip\": false, \"normalized\": false, \"special\": false");
+    defer gpa.free(not_special);
+    try std.testing.expect(!std.mem.eql(u8, with_letter, not_special));
+
+    for ([_]struct { json: []const u8, skip: bool }{
+        .{ .json = with_letter, .skip = false },
+        .{ .json = not_special, .skip = true },
+    }) |mode| {
+        var tok = try qt.Tokenizer.openJsonBytes(io, gpa, mode.json);
+        defer tok.deinit();
+        for ([_]struct { ids: []const u32, text: []const u8 }{
+            .{ .ids = &.{ 21, 1 }, .text = "\u{FFFD}<s>" },
+            .{ .ids = &.{ 21, 1, 22, 23, 24 }, .text = "\u{FFFD}<s>\u{FFFD}\u{FFFD}\u{FFFD}" },
+            .{ .ids = &.{ 25, 1 }, .text = "a<s>" },
+            .{ .ids = &.{ 21, 22, 23, 24, 1, 25 }, .text = "😀<s>a" },
+        }) |case| {
+            const decoded = try tok.decodeAlloc(gpa, case.ids, mode.skip);
+            defer gpa.free(decoded);
+            try std.testing.expectEqualStrings(case.text, decoded);
+
+            var stream = try tok.newDecodeStream(mode.skip);
+            defer stream.deinit();
+            var streamed: std.ArrayList(u8) = .empty;
+            defer streamed.deinit(gpa);
+            for (case.ids) |id| {
+                if (try stream.step(id)) |delta| try streamed.appendSlice(gpa, delta);
+            }
+            if (try stream.flush()) |delta| try streamed.appendSlice(gpa, delta);
+            try std.testing.expectEqualStrings(case.text, streamed.items);
+        }
+    }
+}
+
 test "quicktok: DecodeStream returns DecodeFailed on prefix mismatch (InvalidPrefix)" {
     const gpa = std.testing.allocator;
 

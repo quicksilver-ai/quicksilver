@@ -632,12 +632,15 @@ const ActiveLane = struct {
         return tok;
     }
 
+    /// The token that starts the forced opener, or `abi.no_token` if the lane does not wait for one.
+    fn awaitedThinkEnd(self: *const ActiveLane) u32 {
+        if (self.tool_gate_armed or self.tool_gate_pos >= self.req.tool_gate_opener.len) return abi.no_token;
+        return self.req.tool_gate_think_end;
+    }
+
     fn observeToolGateToken(self: *ActiveLane, tok: u32) void {
-        const opener = self.req.tool_gate_opener;
-        if (opener.len == 0 or self.tool_gate_armed or self.tool_gate_pos >= opener.len) return;
-        if (self.req.tool_gate_think_end != abi.no_token and tok == self.req.tool_gate_think_end) {
-            self.tool_gate_armed = true;
-        }
+        const think_end = self.awaitedThinkEnd();
+        if (think_end != abi.no_token and tok == think_end) self.tool_gate_armed = true;
     }
 
     fn deinit(self: *ActiveLane, gpa: Allocator) void {
@@ -1879,30 +1882,17 @@ pub const EngineRuntime = struct {
             &lane.rng,
             scratch,
             &out_toks,
+            lane.awaitedThinkEnd(),
         ) catch {
             self.finishLane(lanes, idx, .failed, abi.Verdict.refuse(.failed, "speculative verify failed"));
             return true;
         };
+        // An awaited `think_end` ends the round, so it can only be the last token.
+        lane.observeToolGateToken(out_toks[outcome.emitted - 1]);
 
-        // If waiting for `tool_gate_think_end` during a speculative round and the verified
-        // batch emits `think_end`, commit up through `think_end`, rewind any trailing accepted
-        // tokens, and arm the forced opener for the very next step.
-        var emit_count: usize = outcome.emitted;
-        var accepted_count: usize = outcome.accepted;
-        if (req.tool_gate_opener.len > 0 and !lane.tool_gate_armed and lane.tool_gate_pos == 0 and req.tool_gate_think_end != abi.no_token) {
-            for (out_toks[0..emit_count], 0..) |t, ti| {
-                if (t == req.tool_gate_think_end) {
-                    emit_count = ti + 1;
-                    accepted_count = @min(accepted_count, ti + 1);
-                    lane.tool_gate_armed = true;
-                    break;
-                }
-            }
-        }
-
-        // Rewind KV cache if any draft token was rejected or truncated at `think_end`.
-        const new_kv_len: u32 = lane.kv_len + @as(u32, @intCast(emit_count));
-        if (emit_count < k + 1) {
+        // Rewind KV cache if any draft token was rejected or the round ended at `think_end`.
+        const new_kv_len: u32 = lane.kv_len + @as(u32, @intCast(outcome.emitted));
+        if (outcome.emitted < k + 1) {
             const rw_v = abi.Verdict.accept(self.vtable.rewind_slot.?(self.model_handle, lane.slot, new_kv_len));
             if (!rw_v.isOk()) {
                 self.finishLane(lanes, idx, .failed, rw_v);
@@ -1914,10 +1904,10 @@ pub const EngineRuntime = struct {
 
         req.stats.rounds += 1;
         req.stats.drafted += k;
-        req.stats.accepted += accepted_count;
+        req.stats.accepted += outcome.accepted;
         req.stats.spec_mode = abi.encodeStrTrunc(abi.MAX_SPEC_MODE_BYTES, "speculative");
 
-        const maybe_reason = self.commitTokens(lane, out_toks[0..emit_count], &.{}) catch {
+        const maybe_reason = self.commitTokens(lane, out_toks[0..outcome.emitted], &.{}) catch {
             self.finishLane(lanes, idx, .failed, abi.Verdict.refuse(.failed, "out of memory"));
             return true;
         };

@@ -2312,6 +2312,53 @@ test "quickdraft.rounds (#1100 PR2): chooseRows 2% tie, Timing/Ladder/parseFixed
     try std.testing.expectError(qd.DepthBoundsError.NotADepth, qd.DepthBounds.parseDepth("0", 8));
 }
 
+test "quickdraft.session: draft_tie sets the draft choice only, default 2 %" {
+    // At 0.9 acceptance 4 drafts have 1 % more tokens per ms than 3: 4.0951 / 11.79 against 3.439 / 10.
+    const lad = try qd.RoundLadder.parseFixed("6;6/7/8/9/10.1/11/12/13/14/15/16/17/18/19/20/21;7/8/9/10/11.79");
+    const cases = [_]struct { tie: ?f32, drafts: u32 }{
+        .{ .tie = null, .drafts = 3 },
+        .{ .tie = qd.rounds.ROW_TIE, .drafts = 3 },
+        .{ .tie = 0.005, .drafts = 4 },
+        .{ .tie = 0, .drafts = 4 },
+    };
+    for ([_]qd.CopyRule{ .copy_stats, .mtp_lookup }) |rule| {
+        for (cases) |case| {
+            var cfg: qd.RoundSessionConfig = .{
+                .prompt_len = 4,
+                .max_tokens = 64,
+                .context_window = 256,
+                .raw_block = 5,
+                .first_token = 7,
+                .ladder = lad,
+                .copy_rule = rule,
+            };
+            if (case.tie) |t| cfg.draft_tie = t;
+            var sess = try qd.RoundSession.init(std.testing.allocator, cfg);
+            defer sess.deinit();
+            const plan = try sess.planRound();
+            try std.testing.expectEqual(case.drafts, plan.draft.cap);
+        }
+    }
+
+    // The copy choice keeps 2 %: 4 copied tokens at 0.9 have 1.8 % more tokens per ms than 3.
+    var copy_lad = lad;
+    copy_lad.copies[3] = 9;
+    copy_lad.copies[4] = 10.53;
+    const strict: qd.RoundController = .{ .ladder = copy_lad, .acc = .{ .prior = 0.9 }, .draft_tie = 0 };
+    try std.testing.expectEqual(@as(u32, 4), strict.copied(qd.CopyStats.STRONG, 4).rows);
+    try std.testing.expectEqual(@as(u32, 5), strict.drafted(4).rows);
+
+    for ([_]f32{ -0.01, 1, std.math.nan(f32), std.math.inf(f32) }) |bad| {
+        try std.testing.expectError(qd.SessionError.InvalidConfig, qd.RoundSession.init(std.testing.allocator, .{
+            .prompt_len = 4,
+            .max_tokens = 64,
+            .context_window = 256,
+            .ladder = lad,
+            .draft_tie = bad,
+        }));
+    }
+}
+
 // ── 9. #1100 PR 3: Acceptance Modes, Lazy Stochastic Verify & RoundSession ──
 
 test "quickdraft.verify (#1100 PR3): AcceptanceMode (exact default, opt-in typical/tokenv3, copy stays exact) and verifyTreeStochasticLazy parity" {
