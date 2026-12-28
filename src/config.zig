@@ -178,6 +178,17 @@ pub fn capacitySpinUs() types.Error!u64 {
     return memo.inner.cfg.get(.capacity_spin_us);
 }
 
+/// Pre-object getter for `QUICKSILVER_RDNA_BACKEND`, loading the memo on first use.
+pub fn rdnaBackend() types.Error!?[]const u8 {
+    const memo = try loadProcessEnv();
+    return memo.inner.cfg.get(.rdna_backend);
+}
+
+pub fn rocrVisibleDevices() types.Error!?[]const u8 {
+    const memo = try loadProcessEnv();
+    return memo.inner.cfg.get(.rocr_visible_devices);
+}
+
 /// Returns the sticky environment diagnostic after ensuring the process memo has been loaded,
 /// or `""` when the process environment is valid.
 pub fn lastEnvError() []const u8 {

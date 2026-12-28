@@ -17,12 +17,18 @@
 //!     once the HSA completion signal drains (never from a detached background thread).
 
 const std = @import("std");
+const qs_config = @import("../config.zig");
 const types = @import("../types.zig");
 const plugin_boundary = @import("../plugin_boundary.zig");
 const hal = @import("backend.zig");
 const raw_enc = @import("raw_encoder_vtable");
 const RawEncVt = raw_enc.Table(Error, hal.ReplayCmd, hal.ReplayBind, hal.ReplayPatchTensor);
 const hsa = @import("hsa_api.zig");
+const kfd_pm4 = @import("rdna_kfd_pm4.zig");
+
+comptime {
+    _ = kfd_pm4;
+}
 
 const Error = types.Error;
 const MathMode = types.MathMode;
@@ -144,15 +150,20 @@ fn formatPciBdf(out: *[32]u8, domain: u32, bdfid: u32) usize {
 const LoadedArchive = struct {
     refs: Ref = .init(1),
     d: *Device,
-    reader: hsa.CodeObjectReader,
-    executable: hsa.Executable,
+    reader: hsa.CodeObjectReader = .{},
+    executable: hsa.Executable = .{},
+    kfd_mod: ?*kfd_pm4.HsacoModule = null,
     owned_by_device: bool = false,
     source_ptr: ?[*]const u8 = null,
     source_len: usize = 0,
 
     fn destroy(a: *LoadedArchive) void {
-        _ = a.d.rt.hsa_executable_destroy(a.executable);
-        _ = a.d.rt.hsa_code_object_reader_destroy(a.reader);
+        if (a.kfd_mod) |mod| {
+            a.d.kfd.?.destroyHsaco(mod);
+        } else {
+            _ = a.d.rt.hsa_executable_destroy(a.executable);
+            _ = a.d.rt.hsa_code_object_reader_destroy(a.reader);
+        }
         if (!a.owned_by_device) {
             release(a.d);
         }
@@ -168,11 +179,13 @@ const RegisteredEntry = struct {
 const Device = struct {
     refs: Ref = .init(1),
     lib_image: ?plugin_boundary.Image = null,
-    rt: hsa.HsaRuntime,
-    gpu: hsa.Agent,
-    cpu: hsa.Agent,
-    kernarg_region: hsa.Region,
-    coarse_pool: hsa.AmdMemoryPool,
+    rt: hsa.HsaRuntime = undefined,
+    kfd: ?*kfd_pm4.Context = null,
+    kfd_submit_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER,
+    gpu: hsa.Agent = .{},
+    cpu: hsa.Agent = .{},
+    kernarg_region: hsa.Region = .{},
+    coarse_pool: hsa.AmdMemoryPool = .{},
     host_fine_pool: ?hsa.AmdMemoryPool = null,
     has_unified_memory: bool = false,
     dispatch_timeout_ns: u64 = DEFAULT_DISPATCH_TIMEOUT_NS,
@@ -190,7 +203,12 @@ const Device = struct {
             release(a);
         }
         d.archives.deinit(alloc);
-        _ = d.rt.hsa_shut_down();
+        if (d.kfd) |kfd| {
+            kfd.deinit();
+            d.kfd = null;
+        } else {
+            _ = d.rt.hsa_shut_down();
+        }
         if (d.lib_image) |img| {
             // Keep libhsa-runtime64 resident once hsa_init has run (process-lifetime shared lib).
             _ = img;
@@ -440,8 +458,80 @@ pub fn initWithRuntime(
     return d;
 }
 
+const RdnaTransport = enum { auto, pm4, aql };
+
+fn parseRdnaTransport(raw_opt: ?[]const u8) Error!RdnaTransport {
+    const raw = raw_opt orelse return .auto;
+    if (raw.len == 0 or std.mem.eql(u8, raw, "auto")) return .auto;
+    if (std.mem.eql(u8, raw, "aql")) return .aql;
+    if (std.mem.eql(u8, raw, "pm4")) return .pm4;
+    return hsa.fail(Error.InvalidEnvValue, "invalid QUICKSILVER_RDNA_BACKEND='{s}' (expected auto|pm4|aql)", .{raw});
+}
+
+fn desiredRdnaTransport() Error!RdnaTransport {
+    return parseRdnaTransport(try qs_config.rdnaBackend());
+}
+
+const ParsedVisibleOrdinal = union(enum) {
+    any,
+    ordinal: c_int,
+    non_numeric,
+};
+
+fn parseRocrVisibleOrdinal(raw_opt: ?[]const u8) ParsedVisibleOrdinal {
+    const raw = raw_opt orelse return .any;
+    const trimmed = std.mem.trim(u8, raw, " \t");
+    if (trimmed.len == 0) return .any;
+    const first_tok = std.mem.trim(u8, std.mem.sliceTo(trimmed, ','), " \t");
+    const parsed = std.fmt.parseInt(u16, first_tok, 10) catch return .non_numeric;
+    return .{ .ordinal = @intCast(parsed) };
+}
+
 fn deviceInitDefault(cfg: hal.BackendConfig, out_info: *hal.DeviceInfo) Error!H {
     try hal.validateBackendConfig(cfg);
+    const transport = try desiredRdnaTransport();
+    if (transport != .aql) {
+        const dev_ord_opt: ?c_int = switch (parseRocrVisibleOrdinal(try qs_config.rocrVisibleDevices())) {
+            .any => -1,
+            .ordinal => |ord| ord,
+            .non_numeric => blk_nonnum: {
+                if (transport == .pm4) {
+                    return hsa.fail(Error.InvalidEnvValue, "QUICKSILVER_RDNA_BACKEND=pm4 requires numeric ROCR_VISIBLE_DEVICES ordinal", .{});
+                }
+                break :blk_nonnum null;
+            },
+        };
+        if (dev_ord_opt) |dev_ord| {
+            const kfd_opt = kfd_pm4.Context.tryInitOrdinal(dev_ord, out_info) catch |err| {
+                std.log.warn("rdna4_hsa: direct KFD PM4 init failed ({s}): {s}", .{ @errorName(err), hsa.lastError() });
+                if (transport == .pm4) return err;
+                return initWithLiveHsa(cfg, out_info);
+            };
+            if (kfd_opt) |kfd| {
+                errdefer kfd.deinit();
+                const d = alloc.create(Device) catch return Error.OutOfMemory;
+                var arch_buf: [64]u8 = @splat(0);
+                const arch_len = @min(out_info.arch_name_len, arch_buf.len);
+                @memcpy(arch_buf[0..arch_len], out_info.arch_name_buf[0..arch_len]);
+                d.* = .{
+                    .kfd = kfd,
+                    .has_unified_memory = out_info.has_unified_memory,
+                    .max_threads_per_block = out_info.max_threads_per_block,
+                    .warp_size = out_info.warp_size,
+                    .arch_buf = arch_buf,
+                    .arch_len = arch_len,
+                };
+                return d;
+            }
+            if (transport == .pm4) {
+                return hsa.fail(Error.BackendUnavailable, "QUICKSILVER_RDNA_BACKEND=pm4 requested but direct /dev/kfd PM4 is unavailable on this host/GPU", .{});
+            }
+        }
+    }
+    return initWithLiveHsa(cfg, out_info);
+}
+
+fn initWithLiveHsa(cfg: hal.BackendConfig, out_info: *hal.DeviceInfo) Error!H {
     const opened = try hsa.openLiveRuntime();
     return initWithRuntime(opened.rt, opened.image, cfg, out_info) catch |err| {
         plugin_boundary.closeUnused(opened.image);
@@ -468,6 +558,7 @@ fn deviceArchName(p: H, out: []u8) []const u8 {
 const KernargSlab = struct {
     ptr: *anyopaque,
     cap: usize,
+    kfd_alloc: kfd_pm4.GpuAlloc = .{ .va = 0, .size = 0, .handle = 0, .cpu_mapped = false },
 };
 
 const Stream = struct {
@@ -476,7 +567,7 @@ const Stream = struct {
 
     refs: Ref = .init(1),
     d: *Device,
-    queue: *hsa.Queue,
+    queue: ?*hsa.Queue = null,
     /// Guards AQL ring publication (held across a streaming command buffer from begin to commit/dispose).
     submit_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER,
     /// Non-zero thread tag of the thread currently holding `submit_mu` for an open streaming CB (0 = none).
@@ -511,6 +602,10 @@ const Stream = struct {
             return s.free_slabs.swapRemove(idx);
         }
         const cap = std.mem.alignForward(usize, @max(min_bytes, KERNARG_SLAB_MIN_BYTES), KERNARG_SLAB_MIN_BYTES);
+        if (s.d.kfd) |kfd| {
+            const mem = try kfd.allocGpuMem(cap, kfd_pm4.KFD_ALLOC_GTT_COHERENT);
+            return .{ .ptr = @ptrFromInt(mem.va), .cap = mem.size, .kfd_alloc = mem };
+        }
         var ptr: ?*anyopaque = null;
         if (s.d.rt.hsa_memory_allocate(s.d.kernarg_region, cap, &ptr) != .success or ptr == null) {
             return hsa.fail(Error.CommandBufferCommitFailed, "hsa_memory_allocate(kernarg slab {d} B) failed", .{cap});
@@ -523,10 +618,10 @@ const Stream = struct {
         defer _ = std.c.pthread_mutex_unlock(&s.pool_mu);
         if (s.free_slabs.items.len < STREAM_MAX_POOLED_SLABS) {
             s.free_slabs.append(alloc, slab) catch {
-                _ = s.d.rt.hsa_memory_free(slab.ptr);
+                if (s.d.kfd) |kfd| kfd.freeGpuMem(slab.kfd_alloc) else _ = s.d.rt.hsa_memory_free(slab.ptr);
             };
         } else {
-            _ = s.d.rt.hsa_memory_free(slab.ptr);
+            if (s.d.kfd) |kfd| kfd.freeGpuMem(slab.kfd_alloc) else _ = s.d.rt.hsa_memory_free(slab.ptr);
         }
     }
 
@@ -618,14 +713,16 @@ const Stream = struct {
             _ = s.d.rt.hsa_signal_destroy(sig);
         }
         for (s.free_slabs.items) |slab| {
-            _ = s.d.rt.hsa_memory_free(slab.ptr);
+            if (s.d.kfd) |kfd| kfd.freeGpuMem(slab.kfd_alloc) else _ = s.d.rt.hsa_memory_free(slab.ptr);
         }
         s.free_slabs.deinit(alloc);
         for (s.free_signals.items) |sig| {
             _ = s.d.rt.hsa_signal_destroy(sig);
         }
         s.free_signals.deinit(alloc);
-        _ = s.d.rt.hsa_queue_destroy(s.queue);
+        if (s.queue) |q| {
+            _ = s.d.rt.hsa_queue_destroy(q);
+        }
         release(s.d);
     }
 };
@@ -639,6 +736,12 @@ fn clampedQueueSize(desired: u32, agent_max: u32) u32 {
 
 fn streamCreate(p: H) Error!H {
     const d = as(Device, p);
+    if (d.kfd != null) {
+        const s = alloc.create(Stream) catch return Error.OutOfMemory;
+        retain(d);
+        s.* = .{ .d = d, .queue = null };
+        return s;
+    }
     var agent_max_q: u32 = 0;
     _ = d.rt.hsa_agent_get_info(d.gpu, .queue_max_size, &agent_max_q);
     const req_q_size = clampedQueueSize(DEFAULT_QUEUE_SIZE, agent_max_q);
@@ -680,6 +783,7 @@ fn streamRelease(p: H) void {
 const BackingKind = enum(u8) {
     pool_alloc,
     locked_host,
+    kfd_mem,
 };
 
 const Buffer = struct {
@@ -691,11 +795,13 @@ const Buffer = struct {
     host_ptr: ?[*]u8,
     len: usize,
     domain: hal.MemoryDomain,
+    kfd_alloc: kfd_pm4.GpuAlloc = .{ .va = 0, .size = 0, .handle = 0, .cpu_mapped = false },
 
     fn destroy(b: *Buffer) void {
         switch (b.kind) {
             .pool_alloc => _ = b.d.rt.hsa_amd_memory_pool_free(b.raw_ptr),
             .locked_host => _ = b.d.rt.hsa_amd_memory_unlock(b.raw_ptr),
+            .kfd_mem => b.d.kfd.?.freeGpuMem(b.kfd_alloc),
         }
         release(b.d);
     }
@@ -709,6 +815,33 @@ const Buffer = struct {
 fn bufferAlloc(p: H, len: usize, domain: hal.MemoryDomain) Error!hal.RawBuffer {
     if (len == 0) return Error.InvalidShape;
     const d = as(Device, p);
+    if (d.kfd) |kfd| {
+        const flags: u32 = switch (domain) {
+            .host_pinned => kfd_pm4.KFD_ALLOC_GTT_COHERENT,
+            .unified_shared, .device_local => kfd_pm4.KFD_ALLOC_VRAM_PUBLIC,
+        };
+        const mem = try kfd.allocGpuMem(len, flags);
+        errdefer kfd.freeGpuMem(mem);
+        const host_ptr: [*]u8 = @ptrFromInt(mem.va);
+        const b = alloc.create(Buffer) catch return Error.OutOfMemory;
+        retain(d);
+        b.* = .{
+            .d = d,
+            .kind = .kfd_mem,
+            .raw_ptr = @ptrFromInt(mem.va),
+            .dev_addr = mem.va,
+            .host_ptr = host_ptr,
+            .len = len,
+            .domain = domain,
+            .kfd_alloc = mem,
+        };
+        return .{
+            .raw = b,
+            .host_ptr = host_ptr,
+            .len = len,
+            .domain = domain,
+        };
+    }
     const alloc_len = std.mem.alignForward(usize, @max(len, 64), 64);
 
     const pool: hsa.AmdMemoryPool = switch (domain) {
@@ -771,6 +904,7 @@ fn bufferAlloc(p: H, len: usize, domain: hal.MemoryDomain) Error!hal.RawBuffer {
 fn bufferWrapHostNoCopy(p: H, aligned_ptr: H, aligned_len: usize) Error!H {
     if (aligned_len == 0) return Error.InvalidShape;
     const d = as(Device, p);
+    if (d.kfd != null) return Error.UnsupportedOperation;
     var gpu_agents = [_]hsa.Agent{d.gpu};
     var agent_ptr_opt: ?*anyopaque = null;
     if (d.rt.hsa_amd_memory_lock(aligned_ptr, aligned_len, &gpu_agents, 1, &agent_ptr_opt) != .success or agent_ptr_opt == null) {
@@ -878,6 +1012,15 @@ const Kernel = struct {
     private_segment_size: u32,
     kernarg_segment_size: u32,
     kernarg_segment_alignment: u32,
+    kfd_desc: kfd_pm4.KernelDesc = .{
+        .desc_va = 0,
+        .entry_va_shr8 = 0,
+        .rsrc1 = 0,
+        .rsrc2_base = 0,
+        .static_lds = 0,
+        .private_seg = 0,
+        .kernarg_size = 0,
+    },
 
     fn destroy(k: *Kernel) void {
         release(k.archive);
@@ -892,21 +1035,35 @@ fn kernelRegisterPrecompiled(p: H, bytes: []const u8, entries: []const hal.Preco
         if (ent.lang_ver == 0) return Error.PipelineCompileFailed;
         if (MathMode.fromInt(ent.math_mode) == null) return Error.PipelineCompileFailed;
     }
-    const loaded = try d.loadExecutable(bytes);
-    errdefer {
-        _ = d.rt.hsa_executable_destroy(loaded.exe);
-        _ = d.rt.hsa_code_object_reader_destroy(loaded.reader);
-    }
+    var archive: *LoadedArchive = undefined;
+    if (d.kfd) |kfd| {
+        const mod = try kfd.loadHsaco(bytes);
+        errdefer kfd.destroyHsaco(mod);
+        archive = alloc.create(LoadedArchive) catch return Error.OutOfMemory;
+        archive.* = .{
+            .d = d,
+            .kfd_mod = mod,
+            .owned_by_device = true,
+            .source_ptr = bytes.ptr,
+            .source_len = bytes.len,
+        };
+    } else {
+        const loaded = try d.loadExecutable(bytes);
+        errdefer {
+            _ = d.rt.hsa_executable_destroy(loaded.exe);
+            _ = d.rt.hsa_code_object_reader_destroy(loaded.reader);
+        }
 
-    const archive = alloc.create(LoadedArchive) catch return Error.OutOfMemory;
-    archive.* = .{
-        .d = d,
-        .reader = loaded.reader,
-        .executable = loaded.exe,
-        .owned_by_device = true,
-        .source_ptr = bytes.ptr,
-        .source_len = bytes.len,
-    };
+        archive = alloc.create(LoadedArchive) catch return Error.OutOfMemory;
+        archive.* = .{
+            .d = d,
+            .reader = loaded.reader,
+            .executable = loaded.exe,
+            .owned_by_device = true,
+            .source_ptr = bytes.ptr,
+            .source_len = bytes.len,
+        };
+    }
 
     _ = std.c.pthread_mutex_lock(&d.mu);
     defer _ = std.c.pthread_mutex_unlock(&d.mu);
@@ -947,20 +1104,53 @@ fn kernelCompile(
         archive = cached;
     } else {
         if (source.len == 0) return Error.PipelineCompileFailed;
-        const loaded = try d.loadExecutable(source);
-        errdefer {
-            _ = d.rt.hsa_executable_destroy(loaded.exe);
-            _ = d.rt.hsa_code_object_reader_destroy(loaded.reader);
+        if (d.kfd) |kfd| {
+            const mod = try kfd.loadHsaco(source);
+            errdefer kfd.destroyHsaco(mod);
+            archive = alloc.create(LoadedArchive) catch return Error.OutOfMemory;
+            retain(d);
+            archive.* = .{
+                .d = d,
+                .kfd_mod = mod,
+            };
+        } else {
+            const loaded = try d.loadExecutable(source);
+            errdefer {
+                _ = d.rt.hsa_executable_destroy(loaded.exe);
+                _ = d.rt.hsa_code_object_reader_destroy(loaded.reader);
+            }
+            archive = alloc.create(LoadedArchive) catch return Error.OutOfMemory;
+            retain(d);
+            archive.* = .{
+                .d = d,
+                .reader = loaded.reader,
+                .executable = loaded.exe,
+            };
         }
-        archive = alloc.create(LoadedArchive) catch return Error.OutOfMemory;
-        retain(d);
-        archive.* = .{
-            .d = d,
-            .reader = loaded.reader,
-            .executable = loaded.exe,
-        };
     }
     errdefer release(archive);
+
+    if (d.kfd != null) {
+        const kd = try archive.kfd_mod.?.lookup(fn_name);
+        const k = alloc.create(Kernel) catch return Error.OutOfMemory;
+        retain(d);
+        k.* = .{
+            .d = d,
+            .archive = archive,
+            .kernel_object = kd.desc_va,
+            .group_segment_size = kd.static_lds,
+            .private_segment_size = kd.private_seg,
+            .kernarg_segment_size = kd.kernarg_size,
+            .kernarg_segment_alignment = 16,
+            .kfd_desc = kd,
+        };
+        return .{
+            .raw = k,
+            .max_threads_per_block = d.max_threads_per_block,
+            .warp_size = d.warp_size,
+            .static_tg_memory_bytes = kd.static_lds,
+        };
+    }
 
     var sym_buf: [256]u8 = undefined;
     const sym_z = std.fmt.bufPrintSentinel(&sym_buf, "{s}.kd", .{fn_name}, 0) catch return Error.FunctionNotFound;
@@ -1118,6 +1308,7 @@ const Bindings = struct {
 
 const Launch = struct {
     kernel: *Kernel,
+    grid_blocks: [3]u32,
     grid_threads: [3]u32,
     block: [3]u16,
     dynamic_lds: u32,
@@ -1136,6 +1327,8 @@ const Command = struct {
     extra_slabs: std.ArrayList(KernargSlab) = .empty,
     bindings: Bindings = .{},
     completion_signal: hsa.Signal = .{},
+    kfd_fence_seq: u64 = 0,
+    kfd_fence_wptr: u64 = 0,
     completed_fn: ?hal.CmdCompletedFn = null,
     completed_ctx: ?*anyopaque = null,
     completed_fired: bool = false,
@@ -1179,6 +1372,9 @@ const Command = struct {
         if (c.stream.stream_owner_tid.load(.acquire) == tid) {
             return hsa.fail(Error.CommandBufferCommitFailed, "streaming command buffer already open on this thread", .{});
         }
+        if (c.stream.d.kfd != null) {
+            _ = std.c.pthread_mutex_lock(&c.stream.d.kfd_submit_mu);
+        }
         _ = std.c.pthread_mutex_lock(&c.stream.submit_mu);
         c.stream.stream_owner_tid.store(tid, .release);
         c.stream_locked = true;
@@ -1189,6 +1385,9 @@ const Command = struct {
             c.stream_locked = false;
             c.stream.stream_owner_tid.store(0, .release);
             _ = std.c.pthread_mutex_unlock(&c.stream.submit_mu);
+            if (c.stream.d.kfd != null) {
+                _ = std.c.pthread_mutex_unlock(&c.stream.d.kfd_submit_mu);
+            }
         }
     }
 
@@ -1222,7 +1421,15 @@ const Command = struct {
         if (c.streamed_count == 0 or c.submitted or c.timed_out) return;
         const s = c.stream;
         const d = s.d;
-        const queue = s.queue;
+        if (d.kfd) |kfd| {
+            kfd.syncBlocking(d.dispatch_timeout_ns) catch {
+                c.timed_out = true;
+                return;
+            };
+            c.streamed_count = 0;
+            return;
+        }
+        const queue = s.queue.?;
         const sig = s.acquireSignal() catch {
             d.rt.hsa_signal_store_screlease(queue.doorbell_signal, @intCast(c.stream_last_idx));
             c.timed_out = true;
@@ -1271,6 +1478,23 @@ const Command = struct {
     fn drain(c: *Command, spin_ns: u64) Error!void {
         if (c.completed) {
             if (c.failure) |err| return err;
+            return;
+        }
+        if (c.kfd_fence_seq != 0) {
+            const d = c.stream.d;
+            const kfd = d.kfd.?;
+            const done = kfd.waitFence(c.kfd_fence_seq, c.kfd_fence_wptr, d.dispatch_timeout_ns, false);
+            c.end_ns = monotonicNs();
+            c.completed = true;
+            if (!done) {
+                c.timed_out = true;
+                c.failure = hsa.fail(Error.CommandBufferExecutionFailed, "KFD PM4 dispatch completion timeout (fault=0x{x})", .{kfd.last_fault_va});
+                c.fireCompletedOnce(-1);
+                return c.failure.?;
+            }
+            c.releasePooledResources();
+            for (c.signals.items) |sig| eventSignalCpu(sig.event, sig.value);
+            c.fireCompletedOnce(0);
             return;
         }
         if (c.completion_signal.handle != 0) {
@@ -1548,7 +1772,19 @@ fn stageLaunch(c: *Command, grid_blocks: [3]u32, block: [3]u32, barrier_override
 
         const s = c.stream;
         const d = s.d;
-        const queue = s.queue;
+        if (d.kfd) |kfd| {
+            const is_first = (c.streamed_count == 0);
+            const bar: kfd_pm4.BarrierKind = if (is_first) .sys else if (barrier_before) .bar else .none;
+            const ka_va: u64 = if (ka_ptr) |kp| @intFromPtr(kp) else 0;
+            kfd.enqueue(k.kfd_desc, ka_va, grid_blocks, block, c.bindings.shared, bar, true, d.dispatch_timeout_ns) catch |err| {
+                c.timed_out = true;
+                c.failure = err;
+                return;
+            };
+            c.streamed_count += 1;
+            return;
+        }
+        const queue = s.queue.?;
         const ring_mask: u64 = @as(u64, queue.size) - 1;
         const idx = acquireQueueSlot(d, queue, c.streamed_count > 0, c.stream_last_idx) catch |err| {
             if (c.streamed_count > 0) {
@@ -1600,6 +1836,7 @@ fn stageLaunch(c: *Command, grid_blocks: [3]u32, block: [3]u32, barrier_override
 
     c.launches.append(c.arena.allocator(), .{
         .kernel = k,
+        .grid_blocks = grid_blocks,
         .grid_threads = grid_threads,
         .block = block16,
         .dynamic_lds = c.bindings.shared,
@@ -1757,7 +1994,17 @@ fn cmdCommitAsync(p: H) Error!void {
         }
         const s = c.stream;
         const d = s.d;
-        const queue = s.queue;
+        if (d.kfd) |kfd| {
+            const f = kfd.pm4.emitFenceAndKick() orelse {
+                c.timed_out = true;
+                c.failure = Error.CommandBufferCommitFailed;
+                return Error.CommandBufferCommitFailed;
+            };
+            c.kfd_fence_seq = f.seq;
+            c.kfd_fence_wptr = f.end_wptr;
+            return;
+        }
+        const queue = s.queue.?;
         const ring_mask: u64 = @as(u64, queue.size) - 1;
         const sig = s.acquireSignal() catch |err| {
             d.rt.hsa_signal_store_screlease(queue.doorbell_signal, @intCast(c.stream_last_idx));
@@ -1813,6 +2060,52 @@ fn cmdCommitAsync(p: H) Error!void {
         }
     }
 
+    if (d.kfd) |kfd| {
+        _ = std.c.pthread_mutex_lock(&d.kfd_submit_mu);
+        defer _ = std.c.pthread_mutex_unlock(&d.kfd_submit_mu);
+        _ = std.c.pthread_mutex_lock(&s.submit_mu);
+        defer _ = std.c.pthread_mutex_unlock(&s.submit_mu);
+
+        var slab_bytes: ?[*]u8 = null;
+        if (total_ka_bytes > 0) {
+            const slab = s.acquireKernargSlab(total_ka_bytes) catch |err| {
+                c.releasePooledResources();
+                c.failure = err;
+                return err;
+            };
+            c.kernarg_slab = slab;
+            slab_bytes = @ptrCast(slab.ptr);
+        }
+
+        var slab_off: usize = 0;
+        for (c.launches.items, 0..) |*launch, li| {
+            var ka_va: u64 = 0;
+            if (launch.kernarg_bytes.len > 0) {
+                const alloc_sz = std.mem.alignForward(usize, @max(launch.kernarg_bytes.len, KERNARG_SLAB_ALIGN), KERNARG_SLAB_ALIGN);
+                const ka_dst: [*]u8 = slab_bytes.? + slab_off;
+                slab_off += alloc_sz;
+                @memset(ka_dst[0..alloc_sz], 0);
+                @memcpy(ka_dst[0..launch.kernarg_bytes.len], launch.kernarg_bytes);
+                ka_va = @intFromPtr(ka_dst);
+            }
+            const bar: kfd_pm4.BarrierKind = if (li == 0) .sys else if (launch.barrier_before) .bar else .none;
+            const blk = [3]u32{ launch.block[0], launch.block[1], launch.block[2] };
+            kfd.enqueue(launch.kernel.kfd_desc, ka_va, launch.grid_blocks, blk, launch.dynamic_lds, bar, true, d.dispatch_timeout_ns) catch |err| {
+                c.timed_out = true;
+                c.failure = err;
+                return err;
+            };
+        }
+        const f = kfd.pm4.emitFenceAndKick() orelse {
+            c.timed_out = true;
+            c.failure = Error.CommandBufferCommitFailed;
+            return Error.CommandBufferCommitFailed;
+        };
+        c.kfd_fence_seq = f.seq;
+        c.kfd_fence_wptr = f.end_wptr;
+        return;
+    }
+
     _ = std.c.pthread_mutex_lock(&s.submit_mu);
     defer _ = std.c.pthread_mutex_unlock(&s.submit_mu);
 
@@ -1833,7 +2126,7 @@ fn cmdCommitAsync(p: H) Error!void {
         slab_bytes = @ptrCast(slab.ptr);
     }
 
-    const queue = s.queue;
+    const queue = s.queue.?;
     const ring_mask: u64 = @as(u64, queue.size) - 1;
     const pkt_base: [*]hsa.KernelDispatchPacket = @ptrCast(@alignCast(queue.base_address.?));
     const barrier_base: [*]hsa.BarrierAndPacket = @ptrCast(@alignCast(queue.base_address.?));
@@ -3365,4 +3658,20 @@ test "rdna4_hsa: streaming submit handles ring wrap and multi-slab growth cleanl
     try std.testing.expectEqual(@as(u32, 2), mock.ka_allocs);
     try std.testing.expectEqual(@as(u32, 2), mock.ka_frees);
     try std.testing.expectEqual(mock.sig_creates, mock.sig_destroys);
+}
+
+test "rdna4_hsa: parseRdnaTransport accepts auto/pm4/aql and fails closed on unknown values" {
+    try std.testing.expectEqual(RdnaTransport.auto, try parseRdnaTransport(null));
+    try std.testing.expectEqual(RdnaTransport.auto, try parseRdnaTransport(""));
+    try std.testing.expectEqual(RdnaTransport.auto, try parseRdnaTransport("auto"));
+    try std.testing.expectEqual(RdnaTransport.pm4, try parseRdnaTransport("pm4"));
+    try std.testing.expectEqual(RdnaTransport.aql, try parseRdnaTransport("aql"));
+    try std.testing.expectError(Error.InvalidEnvValue, parseRdnaTransport("bogus"));
+    try std.testing.expectError(Error.InvalidEnvValue, parseRdnaTransport("PM4"));
+    try std.testing.expectEqual(ParsedVisibleOrdinal.any, parseRocrVisibleOrdinal(null));
+    try std.testing.expectEqual(ParsedVisibleOrdinal.any, parseRocrVisibleOrdinal(""));
+    try std.testing.expectEqual(ParsedVisibleOrdinal{ .ordinal = 1 }, parseRocrVisibleOrdinal("1"));
+    try std.testing.expectEqual(ParsedVisibleOrdinal{ .ordinal = 2 }, parseRocrVisibleOrdinal("2,0"));
+    try std.testing.expectEqual(ParsedVisibleOrdinal.non_numeric, parseRocrVisibleOrdinal("-1"));
+    try std.testing.expectEqual(ParsedVisibleOrdinal.non_numeric, parseRocrVisibleOrdinal("GPU-deadbeef"));
 }
