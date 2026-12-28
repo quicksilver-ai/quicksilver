@@ -4996,8 +4996,8 @@ pub fn installDepWithOptions(
                     options.tool_env,
                 ) catch |err| {
                     if (err == error.Stalled) std.debug.print(
-                        "qpk: cannot fetch '{s}': the connection to {s} stopped: git got no data for {d} seconds. Check the network and run the command again.\n",
-                        .{ dep.name, urlWithoutUser(git_url), tools.GIT_STALL_MS / 1000 },
+                        "qpk: cannot fetch '{s}': the connection to {s} brings no data, or is too slow. Check the network and run the command again.\n",
+                        .{ dep.name, urlWithoutUser(git_url) },
                     );
                     return err;
                 };
