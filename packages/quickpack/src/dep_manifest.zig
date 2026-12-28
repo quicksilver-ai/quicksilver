@@ -342,7 +342,7 @@ test "isReservedEnv" {
         "MAKEFILES",               "CONFIG_SITE",       "CMAKE_TOOLCHAIN_FILE", "CMAKE_PREFIX_PATH", "CMAKE_C_COMPILER_LAUNCHER", "CMAKE_CXX_COMPILER_LAUNCHER", "CARGO_HOME", "CARGO_BUILD_RUSTC", "CARGO_TARGET_DIR",   "RUSTUP_HOME",       "RUSTC",          "RUSTC_WRAPPER",
         "RUSTC_WORKSPACE_WRAPPER", "JAVA_TOOL_OPTIONS", "_JAVA_OPTIONS",        "JDK_JAVA_OPTIONS",  "GOROOT",                    "GOTOOLCHAIN",                 "GOFLAGS",    "PYTHONPATH",        "PYTHONHOME",         "PYTHONSTARTUP",     "PERL5LIB",       "PERL5OPT",
         "RUBYLIB",                 "RUBYOPT",           "NODE_PATH",            "NODE_OPTIONS",      "COMPILER_PATH",             "GCC_EXEC_PREFIX",             "CPATH",      "C_INCLUDE_PATH",    "CPLUS_INCLUDE_PATH", "OBJC_INCLUDE_PATH", "LIBRARY_PATH",   "PKG_CONFIG_PATH",
-        "PKG_CONFIG_LIBDIR",       "GIT_DIR",           "SSH_AUTH_SOCK",        "ZIG_LIB_DIR",       "LD_PRELOAD",                "DYLD_LIBRARY_PATH",           "CCACHE_DIR", "SCCACHE_DIR",
+        "PKG_CONFIG_LIBDIR",       "GIT_DIR",           "SSH_AUTH_SOCK",        "ZIG_LIB_DIR",       "LD_LIBRARY_PATH",           "DYLD_LIBRARY_PATH",           "CCACHE_DIR", "SCCACHE_DIR",
     };
     for (refused) |key| std.testing.expect(isReservedEnv(key)) catch |err| {
         std.debug.print("not refused: {s}\n", .{key});

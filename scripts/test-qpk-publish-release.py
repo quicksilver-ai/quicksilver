@@ -3251,7 +3251,7 @@ def main():
             "bin:\n  both-tool: bin/both-tool\n"
             # The files that it names for its dependency are its own on both machines.
             "libs:\n  pkg-layout-pr:\n    source: github\n    repo: demo/monorepo\n    subdir: packages/pkg-layout-pr\n"
-            "    version: \"^0.1.0\"\n    patches: [fix.patch]\n"
+            "    version: \"^0.1.0\"\n    endpoints: [cpu]\n    patches: [fix.patch]\n"
         )
         both_files = {"fix.patch": "--- a/origin.txt\n+++ b/origin.txt\n@@ -1 +1 @@\n-real-package-root\n+patched-by-both\n"}
         pdir_both = os.path.join(repo_dir, "packages/pkg-layout-both")
