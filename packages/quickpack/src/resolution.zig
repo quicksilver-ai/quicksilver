@@ -543,7 +543,7 @@ fn replayPackageEdges(
         if (dep.optional) continue;
         if (!dep.matchesEndpoint(backend)) continue;
         if (fetcher.skipsSourceOnlyChild(e.archive_kind, e.archive_sha256 != null, dep)) continue;
-        try dep_manifest.checkDeclaredByPackage(dep, dep.name);
+        try dep_manifest.checkDeclaredByPackage(dep, e.name);
         const base_id = try manifest.baseIdentitySha256(a, dep);
         defer a.free(base_id);
         var bound = try fetcher.bindEdgeReplay(a, lock, dep, base_id, e.name);
@@ -589,6 +589,22 @@ test "error-path: replayPackageEdges" {
     // The lock has the entry, but a package from GitHub may not name a local folder.
     try std.testing.expectError(error.PathEscape, replayPackageEdges(gpa, &lf, pkg, &m, "cpu"));
     m.deps.items[0].path_anchored = true;
+    // An older qpk did not put the content of a package's patch into the identity of its dependency.
+    var patched = try manifest.Manifest.parseFromYaml(gpa, "package:\n  name: pkg\nlibs:\n  near:\n    source: path\n    path: ../near\n    patches: [fix.patch]\n");
+    defer patched.deinit();
+    const near = &patched.deps.items[0];
+    near.path_anchored = true;
+    const now = lf.entries.items[1].base_identity_sha256.?;
+    const before = try manifest.baseIdentitySha256(gpa, near);
+    defer gpa.free(before);
+    lf.entries.items[1].base_identity_sha256 = before;
+    {
+        var file = try manifest.LocalFile.init(gpa, "fix.patch", "one\n");
+        errdefer file.deinit(gpa);
+        try near.local_files.append(gpa, file);
+    }
+    try std.testing.expectError(error.UnboundEdge, replayPackageEdges(gpa, &lf, pkg, &patched, "cpu"));
+    lf.entries.items[1].base_identity_sha256 = now;
     const runs = try qsgate.run(struct {
         fn body(a: Allocator, lock: *const manifest.Lockfile, project_m: *const manifest.Manifest) !void {
             try replayPackageEdges(a, lock, &lock.entries.items[0], project_m, "cpu");

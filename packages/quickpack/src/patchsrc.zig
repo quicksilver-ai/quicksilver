@@ -247,8 +247,10 @@ test "error-path: readDeclared, readOptional" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "fix.patch", .data = "one\n" });
+    const own_path = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/fix.patch", .{&tmp.sub_path});
+    defer std.testing.allocator.free(own_path);
     const runs = try qsgate.run(struct {
-        fn body(a: Allocator, dir_fd: fsopen.Fd) !void {
+        fn body(a: Allocator, dir_fd: fsopen.Fd, own: []const u8) !void {
             var found = (try readOptional(a, dir_fd, "fix.patch", 100)).?;
             defer found.deinit(a);
             try std.testing.expectEqual(@as(?Result, null), try readOptional(a, dir_fd, "none.patch", 100));
@@ -260,6 +262,10 @@ test "error-path: readDeclared, readOptional" {
                 file.deinit(a);
                 return err;
             };
+            // Of the project itself, a file is read from the current folder.
+            var mine = try readDeclared(a, &dep, own, 100, false);
+            defer mine.deinit(a);
+            try std.testing.expectEqualStrings("one\n", mine.bytes);
             var src = try readDeclared(a, &dep, "fix.patch", 100, true);
             defer src.deinit(a);
             try std.testing.expectEqualStrings("one\n", src.bytes);
@@ -268,7 +274,7 @@ test "error-path: readDeclared, readOptional" {
             // A file that is only in the current folder is not the package's.
             try std.testing.expectError(Error.InvalidPatchPath, readDeclared(a, &dep, "build.zig", 1 << 20, true));
         }
-    }.body, .{tmp.dir.handle});
+    }.body, .{ tmp.dir.handle, own_path });
     try std.testing.expect(runs >= 2);
 }
 

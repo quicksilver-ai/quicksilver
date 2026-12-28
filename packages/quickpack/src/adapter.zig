@@ -1482,8 +1482,7 @@ fn dropBuildNeighbours(
             continue;
         }
         const same = std.mem.eql(u8, &try manifest.baseIdentityDigest(a, first), &try manifest.baseIdentityDigest(a, dep)) and
-            optionalEql(first.version, dep.version) and optionalEql(first.rev, dep.rev) and
-            optionalEql(first.files_from, dep.files_from);
+            optionalEql(first.version, dep.version) and optionalEql(first.rev, dep.rev);
         if (!same) {
             std.debug.print("qpk: packages in the closure of '{s}' ask for different sources of '{s}'\n", .{ m.name, dep.name });
             return error.InvalidAdapter;
@@ -1493,16 +1492,14 @@ fn dropBuildNeighbours(
     }
 }
 
-/// Records that a package in `folder` of the closure names the files of `dep`: the synthesized
-/// manifest is at the root of the closure, the files are not. An adapter file becomes its content.
+/// `dep_manifest.bindToClosureFolder`, for a dependency from the manifest of the package in `folder`.
 fn setFilesFolder(a: Allocator, dep: *manifest.DepSpec, closure_dir: []const u8, folder: []const u8) !void {
+    // A repository may hold its own file with the name of the generated manifest.
+    if (dep.files_from != null) return error.InvalidAdapter;
     if (!dep.namesLocalFiles()) return;
-    const own_folder = try a.dupe(u8, folder);
-    if (dep.files_from) |old| a.free(old);
-    dep.files_from = own_folder;
     var closure = try @import("store.zig").Dir.openPath(a, closure_dir);
     defer closure.close();
-    try @import("dep_manifest.zig").inlineAdapterFile(a, dep, closure.fd);
+    try @import("dep_manifest.zig").bindToClosureFolder(a, dep, folder, closure.fd);
 }
 
 fn optionalEql(x: ?[]const u8, y: ?[]const u8) bool {
@@ -1984,12 +1981,13 @@ test "error-path: setFilesFolder" {
     var synth = try synthesizeFromMonorepoClosure(gpa, io, root, "packages/demo", "demo", &origin_m.deps.items[0]);
     defer synth.deinit(gpa);
 
-    var generated = try manifest.Manifest.parseFromYaml(gpa, synth.synthesized_yaml.?);
+    try std.testing.expectError(error.InvalidManifest, manifest.Manifest.parseFromYaml(gpa, synth.synthesized_yaml.?));
+    var generated = try manifest.Manifest.parseGenerated(gpa, synth.synthesized_yaml.?);
     defer generated.deinit();
     try dep_manifest.bindToPackage(gpa, &generated, .{ .source = .github, .adapter_kind = "monorepo_closure" }, tmp.dir.handle);
     const mine = generated.findDep("mine").?;
     const theirs = generated.findDep("theirs").?;
-    for ([_]*const manifest.DepSpec{ mine, theirs }) |dep| try dep_manifest.checkDeclaredByPackage(dep, dep.name);
+    for ([_]*const manifest.DepSpec{ mine, theirs }) |dep| try dep_manifest.checkDeclaredByPackage(dep, "demo");
     try std.testing.expectEqualStrings("demo", mine.findLocalFile("fix.patch").?.bytes);
     try std.testing.expectEqualStrings("near", theirs.findLocalFile("fix.patch").?.bytes);
 
@@ -2002,6 +2000,16 @@ test "error-path: setFilesFolder" {
         try manifest.baseIdentityDigest(gpa, own.findDep("mine").?),
         try manifest.baseIdentityDigest(gpa, mine),
     );
+
+    // Two packages of the closure may give one dependency files with the same content, not others.
+    const one_name = try std.mem.replaceOwned(u8, gpa, near, "theirs:", "mine:");
+    defer gpa.free(one_name);
+    try tmp.dir.writeFile(io, .{ .sub_path = "packages/near/quickpack.yaml", .data = one_name });
+    try std.testing.expectError(error.InvalidAdapter, synthesizeFromMonorepoClosure(gpa, io, root, "packages/demo", "demo", &origin_m.deps.items[0]));
+    try tmp.dir.writeFile(io, .{ .sub_path = "packages/near/fix.patch", .data = "demo" });
+    var merged = try synthesizeFromMonorepoClosure(gpa, io, root, "packages/demo", "demo", &origin_m.deps.items[0]);
+    defer merged.deinit(gpa);
+    try std.testing.expectEqual(@as(usize, 1), merged.manifest.?.deps.items.len);
 
     const runs = try qsgate.run(struct {
         fn body(a: Allocator, dir: []const u8, text: []const u8) !void {

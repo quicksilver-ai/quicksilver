@@ -5192,6 +5192,8 @@ pub fn installDepWithOptions(
         .none => null,
         .overlay => |ov| ov,
         .recipe_path => |overlay_path| blk_rec: {
+            // `dep_manifest.checkDeclaredByPackage` has refused a missing file with a message.
+            if (options.declared_by_package) return FetchError.InvalidTransitiveManifest;
             loaded_recipe_overlay = adapter.AdapterOverlay.loadOverlayFile(allocator, io, overlay_path) catch |err| switch (err) {
                 error.OutOfMemory => return FetchError.OutOfMemory,
                 error.GitMetadataPath => return FetchError.GitMetadataPath,
@@ -6811,7 +6813,7 @@ const GraphResolver = struct {
             reportUnsupportedEndpoint(dep, self.active_endpoint);
             return;
         }
-        if (is_transitive) try dep_manifest.checkDeclaredByPackage(dep, dep.name);
+        if (is_transitive) try dep_manifest.checkDeclaredByPackage(dep, requester_from);
         if (dep.subdir) |sd| {
             if (!manifest.isSafeSubdir(sd)) return FetchError.InvalidSubdir;
         }
@@ -10470,6 +10472,16 @@ pub fn installTransactional(
         if (options.expected_fingerprint) |expected| {
             if (new_section.resolution == null or !std.mem.eql(u8, &expected, &new_section.resolution.?)) {
                 if (prior_sec_opt) |ps| {
+                    for (new_section.entries.items) |*ne| {
+                        if (ne.patches.items.len == 0 or ne.projectPatches().len > 0) continue;
+                        const identity = ne.base_identity_sha256 orelse continue;
+                        for (ps.entries.items) |*oe| {
+                            if (std.mem.eql(u8, oe.base_identity_sha256 orelse continue, identity)) break;
+                        } else std.debug.print(
+                            "qpk: {s} does not have the patches that a package gives '{s}' (an older qpk does not record them); run `qpk lock`\n",
+                            .{ manifest.LOCK_FILE, ne.name },
+                        );
+                    }
                     for (new_section.entries.items) |*ne| {
                         const oe = ps.findEntry(ne.name) orelse continue;
                         const kind = ne.adapter orelse continue;

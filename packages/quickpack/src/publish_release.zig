@@ -2349,10 +2349,7 @@ fn stageAndValidateExtraAssets(
             // parsed manifest (`pkg_m`). Any non-`source_only` dependency that end users cannot
             // resolve (path/unpinned input or same-repo sibling with `publish: false`) is refused.
             // The archive must also hold every file that the manifest names for these dependencies.
-            dep_manifest.bindToPackage(a, &pkg_m, .{ .source = .github }, cdir.fd) catch |err| return switch (err) {
-                error.OutOfMemory => error.OutOfMemory,
-                else => error.InvalidAsset,
-            };
+            try dep_manifest.bindToPackage(a, &pkg_m, .{ .source = .github }, cdir.fd);
             for (pkg_m.deps.items) |*dep| {
                 if (dep.source_only) continue;
                 if (fetcher.releaseInputError(a, dep)) |why| {
@@ -2362,7 +2359,7 @@ fn stageAndValidateExtraAssets(
                     );
                     return error.InvalidAsset;
                 }
-                dep_manifest.checkDeclaredByPackage(dep, dep.name) catch {
+                dep_manifest.checkDeclaredByPackage(dep, pkg_m.name) catch {
                     std.debug.print("qpk publish: prebuilt archive '{s}' cannot be installed\n", .{base});
                     return error.InvalidAsset;
                 };

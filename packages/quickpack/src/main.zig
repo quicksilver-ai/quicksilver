@@ -2763,7 +2763,7 @@ fn validatePublishPackage(
         var as_installed = try manifest.Manifest.parseFromYaml(allocator, mtext);
         defer as_installed.deinit();
         try dep_manifest.bindToPackage(allocator, &as_installed, .{ .source = .github }, pkg_dir_h.fd);
-        for (as_installed.deps.items) |*dep| try dep_manifest.checkDeclaredByPackage(dep, dep.name);
+        for (as_installed.deps.items) |*dep| try dep_manifest.checkDeclaredByPackage(dep, m.name);
     }
 
     const is_scoped = is_subdir or is_monorepo_root;

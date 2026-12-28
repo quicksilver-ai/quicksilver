@@ -1300,6 +1300,20 @@ pub const rows = [_]Row{
                 .remover = "none: test helper in *_test.zig",
             },
             .{
+                .site = .{ .path = "packages/quickpack/src/dep_manifest.zig", .decl = "inlineAdapterFile" },
+                .name = "switch_arm",
+                .count = 1,
+                .reason = "records the error in DepSpec.unusable_file; checkDeclaredByPackage refuses the dependency if it is installed",
+                .remover = "none: an unusable file is an error of one dependency, not of its package",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/dep_manifest.zig", .decl = "readOwn" },
+                .name = "switch_arm",
+                .count = 1,
+                .reason = "records the error in DepSpec.unusable_file; checkDeclaredByPackage refuses the dependency if it is installed",
+                .remover = "none: an unusable file is an error of one dependency, not of its package",
+            },
+            .{
                 .site = .{ .path = "packages/quickpack/src/patchsrc.zig", .decl = "verifyLockedPatch" },
                 .name = "switch_arm",
                 .count = 2,

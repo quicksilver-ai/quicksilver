@@ -1226,12 +1226,16 @@ test "error-path: applyPatchBytes" {
             try applyPatchBytes(alloc, io_arg, dir, r, "new\n", "demo");
             const diff: manifest.PatchRef = .{ .path = @constCast("patches/v.patch") };
             try applyPatchBytes(alloc, io_arg, dir, &diff, "--- a/src/v.txt\n+++ b/src/v.txt\n@@ -1,1 +1,1 @@\n-new\n+newer\n", "demo");
+            const empty: manifest.PatchRef = .{ .path = @constCast("patches/empty.txt"), .replace = @constCast("src/empty.txt") };
+            try applyPatchBytes(alloc, io_arg, dir, &empty, "", "demo");
+            try applyPatchBytes(alloc, io_arg, dir, &diff, "diff --git a/src/empty.txt b/src/empty.txt\ndeleted file mode 100644\n", "demo");
         }
     }.body, .{ io, pkg_dir, &ref });
     try std.testing.expect(runs >= 2);
     const got = try tmp.dir.readFileAlloc(io, "pkg/src/v.txt", a, .limited(64));
     defer a.free(got);
     try std.testing.expectEqualStrings("newer\n", got);
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "pkg/src/empty.txt", .{}));
 
     try std.testing.expectError(
         PatchError.PatchSecurityScanFailed,
