@@ -619,6 +619,153 @@ test "tools (T5, T7): Exited(3), Signaled(SIGTERM), ToolNotFound, OutputTooLarge
     try std.testing.expectEqual(tools.Status.timed_out, st_to);
 }
 
+test "a git fetch that gets no data ends, also its helper, after a second try" {
+    // Answers as a git server of one commit, and goes silent after the first bytes of the pack.
+    const SilentGitServer = struct {
+        srv: std.Io.net.Server,
+        io: std.Io,
+        stop: std.atomic.Value(bool) = .init(false),
+        packs_begun: std.atomic.Value(u32) = .init(0),
+        /// Connections that the client ended while the server was silent.
+        ended: std.atomic.Value(u32) = .init(0),
+
+        const COMMIT = "1111111111111111111111111111111111111111";
+        const SHALLOW = "0034shallow " ++ COMMIT ++ "0000";
+
+        fn send(fd: std.posix.fd_t, data: []const u8) void {
+            var off: usize = 0;
+            while (off < data.len) {
+                const rc = std.c.write(fd, data[off..].ptr, data.len - off);
+                if (rc <= 0) return;
+                off += @intCast(rc);
+            }
+        }
+
+        fn wait(self: *@This(),fd: std.posix.fd_t) bool {
+            while (!self.stop.load(.acquire)) {
+                var pfd = [_]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 }};
+                if ((std.posix.poll(&pfd, 20) catch return false) > 0) return true;
+            }
+            return false;
+        }
+
+        fn serve(self: *@This())void {
+            while (self.wait(self.srv.socket.handle)) {
+                var stream = self.srv.accept(self.io) catch return;
+                defer stream.close(self.io);
+                const fd = stream.socket.handle;
+                var buf: [16384]u8 = undefined;
+                var len: usize = 0;
+                const get = "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/x-git-upload-pack-";
+                while (len < buf.len) {
+                    if (!self.wait(fd)) return;
+                    const rc = std.c.read(fd, buf[len..].ptr, buf.len - len);
+                    if (rc <= 0) break;
+                    len += @intCast(rc);
+                    const req = buf[0..len];
+                    if (std.mem.startsWith(u8, req, "GET ")) {
+                        if (std.mem.indexOf(u8, req, "\r\n\r\n") == null) continue;
+                        send(fd, get ++ "advertisement\r\n\r\n001e# service=git-upload-pack\n0000" ++
+                            "0052" ++ COMMIT ++ " HEAD\x00shallow side-band-64k ofs-delta\n" ++
+                            "003d" ++ COMMIT ++ " refs/heads/main\n0000");
+                        break;
+                    }
+                    if (std.mem.endsWith(u8, req, "0009done\n")) {
+                        send(fd, get ++ "result\r\n\r\n" ++ SHALLOW ++ "0008NAK\n0011\x01PACK\x00\x00\x00\x02\x00\x00\x11\xe3");
+                        _ = self.packs_begun.fetchAdd(1, .acq_rel);
+                        if (self.wait(fd) and std.c.read(fd, &buf, buf.len) <= 0) _ = self.ended.fetchAdd(1, .acq_rel);
+                        break;
+                    }
+                    if (std.mem.endsWith(u8, req, "deepen 10000")) {
+                        send(fd, get ++ "result\r\n\r\n" ++ SHALLOW);
+                        break;
+                    }
+                }
+            }
+        }
+    };
+
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try makeAbsTmpPath(alloc, io, &tmp.sub_path);
+    defer alloc.free(root);
+    try tools.runVoid(alloc, io, .git_untrusted_meta, .{ .git_args = &.{ "init", "-q", root }, .ceiling_dir = root });
+
+    const bind_addr: std.Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var server: SilentGitServer = .{ .srv = try bind_addr.listen(io, .{ .reuse_address = false }), .io = io };
+    defer server.srv.deinit(io);
+    const url = try std.fmt.allocPrint(alloc, "http://127.0.0.1:{d}/x.git", .{server.srv.socket.address.getPort()});
+    defer alloc.free(url);
+    const thread = try std.Thread.spawn(.{}, SilentGitServer.serve, .{&server});
+    {
+        defer {
+            server.stop.store(true, .release);
+            thread.join();
+        }
+        var status: tools.Status = .{ .exited = 0 };
+        try std.testing.expectError(tools.Error.Stalled, tools.run(alloc, io, .git_untrusted_fetch, .{
+            .git_dir = root,
+            .git_args = &.{ "fetch", "--depth=1", "--", url, "main" },
+            .ceiling_dir = root,
+            .out_status = &status,
+            .test_stall_ms = 1000,
+        }));
+        try std.testing.expectEqual(tools.Status.timed_out, status);
+        // The server learns a moment later that the helper is gone.
+        for (0..200) |_| {
+            if (server.ended.load(.acquire) == 2) break;
+            try std.Io.sleep(io, .fromMilliseconds(10), .awake);
+        }
+    }
+    try std.testing.expectEqual(@as(u32, 2), server.packs_begun.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 2), server.ended.load(.acquire));
+    // The next command finds no lock of the ended ones.
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, ".git/shallow.lock", .{}));
+}
+
+test "git that still moves has no limit, and the second try can succeed" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try makeAbsTmpPath(alloc, io, &tmp.sub_path);
+    defer alloc.free(root);
+    try tmp.dir.createDirPath(io, "bin");
+    try tmp.dir.createDirPath(io, ".git/objects/pack");
+    const bin = try tmp.dir.openDir(io, "bin", .{});
+    defer bin.close(io);
+    const path = try std.fmt.allocPrint(alloc, "{s}/bin:/usr/bin:/bin", .{root});
+    defer alloc.free(path);
+    var env_map: std.StringHashMapUnmanaged([]const u8) = .empty;
+    defer env_map.deinit(alloc);
+    try env_map.put(alloc, "PATH", path);
+
+    const cases = [_]struct { body: []const u8, runs: usize }{
+        // Progress, and a pack that grows without a word.
+        .{ .body = "for i in 1 2 3 4 5 6 7 8; do printf 'Receiving %s\\r' $i >&2; sleep 0.25; done", .runs = 1 },
+        .{ .body = "for i in 1 2 3 4 5 6 7 8; do echo x >> .git/objects/pack/tmp_pack; sleep 0.25; done", .runs = 1 },
+        .{ .body = "[ $(wc -l < runs) = 2 ] || exec sleep 20", .runs = 2 },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("case: {s}\n", .{case.body});
+        try tmp.dir.writeFile(io, .{ .sub_path = "runs", .data = "" });
+        const script = try std.fmt.allocPrint(alloc, "#!/bin/sh\ncd '{s}'\necho \"$*\" >> runs\n{s}\n", .{ root, case.body });
+        defer alloc.free(script);
+        try writeExecScript(bin, io, "git", script);
+        try tools.runVoid(alloc, io, .git_untrusted_fetch, .{
+            .git_dir = root,
+            .git_args = &.{ "--literal-pathspecs", "fetch", "origin" },
+            .env_lookup = tools.EnvLookup.fromMap(&env_map),
+            .test_stall_ms = 1000,
+        });
+        const runs = try tmp.dir.readFileAlloc(io, "runs", alloc, .limited(4096));
+        defer alloc.free(runs);
+        try std.testing.expectEqual(case.runs, std.mem.count(u8, runs, " --literal-pathspecs fetch --progress origin\n"));
+    }
+}
+
 test "tools (T6): streaming tar_list accepts 1,000,000 entries (>16 MiB) and refuses max_entries + 1 with ArchiveTooLarge" {
     const alloc = std.testing.allocator;
     const io = std.testing.io;
@@ -1859,4 +2006,3 @@ test "tools (#1549): github_api GH_TOKEN wins over GITHUB_TOKEN, empty GH_TOKEN 
         try std.testing.expect(std.mem.indexOf(u8, stdin_txt, "Authorization: Bearer ghp_primary_token") != null);
     }
 }
-

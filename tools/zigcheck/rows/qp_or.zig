@@ -1510,6 +1510,20 @@ pub const rows = [_]Row{
                 .remover = "none: saturating arithmetic guard",
             },
             .{
+                .site = .{ .path = "packages/quickpack/src/tools.zig", .decl = "run" },
+                .name = "else_err",
+                .count = 1,
+                .reason = "tries a git command that got no data once more, and returns the error of the second try",
+                .remover = "none: second try",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/tools.zig", .decl = "Stall.packBytes" },
+                .name = "catch",
+                .count = 1,
+                .reason = "git can remove a file while qpk reads the sizes; that is no sign of life, and never an error of the fetch",
+                .remover = "none: a reading of a folder that another program changes",
+            },
+            .{
                 .site = .{ .path = "packages/quickpack/src/tools.zig", .decl = "spawnAndRun" },
                 .name = "catch",
                 .count = 1,
