@@ -220,22 +220,35 @@ mkdir -p "$init_dir"
     grep -q '^error: InvalidArgs$' init.log
     test ! -e quickpack.yaml
     test ! -e .quickpack
+    test ! -e .gitignore
     if "$qpk" init one two >init.log 2>&1; then exit 1; fi
     grep -q '^error: InvalidArgs$' init.log
     test ! -e quickpack.yaml
     test ! -e .quickpack
+    test ! -e .gitignore
     if "$qpk" init --force --bogus >init.log 2>&1; then exit 1; fi
     grep -q '^error: InvalidArgs$' init.log
     test ! -e quickpack.yaml
     test ! -e .quickpack
+    test ! -e .gitignore
     if "$qpk" init --force one two >init.log 2>&1; then exit 1; fi
     grep -q '^error: InvalidArgs$' init.log
     test ! -e quickpack.yaml
     test ! -e .quickpack
+    test ! -e .gitignore
 
     "$qpk" init myapp
     grep -q '^  name: myapp$' quickpack.yaml
+    grep -q '^  version: 0\.1\.0$' quickpack.yaml
     test -d .quickpack/backends
+    test -f .gitignore
+    grep -Fxq '.quickpack/' .gitignore
+    grep -Fxq '.qpk-history/' .gitignore
+    grep -Fxq '.quickpack-adapted.yaml' .gitignore
+    grep -Fxq '.zig-cache/' .gitignore
+    grep -Fxq 'zig-out/' .gitignore
+    grep -Fxq '.DS_Store' .gitignore
+    if grep -q 'device\.yaml' .gitignore; then exit 1; fi
     printf 'libs:\n  keep:\n    source: path\n    path: ../upstream\n' >> quickpack.yaml
     cp quickpack.yaml saved.yaml
 
@@ -268,6 +281,40 @@ mkdir -p "$init_dir"
     test "$(cat external.yaml)" = keep-target
 )
 
+# Bare `qpk init` defaults package.name to the current folder name (like `npm init`),
+# preserves pre-existing `.gitignore` bytes, CRLF/LF line endings, and fails closed on
+# oversized `.gitignore` before writing `quickpack.yaml` or `.quickpack/`.
+init_default_dir="$work/my-starter-folder"
+mkdir -p "$init_default_dir"
+(
+    cd "$init_default_dir"
+    printf 'my-custom-output/\r\n.quickpack/\r\n' > .gitignore
+    "$qpk" init
+    grep -q '^  name: my-starter-folder$' quickpack.yaml
+    grep -q '^  version: 0\.1\.0$' quickpack.yaml
+    python3 -c '
+data = open(".gitignore", "rb").read()
+prefix = b"my-custom-output/\r\n.quickpack/\r\n"
+assert data.startswith(prefix), repr(data)
+suffix = data[len(prefix):]
+assert suffix == b"\r\n# Quickpack (added by qpk init)\r\n.qpk-history/\r\n.quickpack-adapted.yaml\r\n", repr(suffix)
+'
+    cp .gitignore gi-before.txt
+    "$qpk" init --force
+    cmp gi-before.txt .gitignore
+)
+
+init_big_gi_dir="$work/init-oversized-gitignore"
+mkdir -p "$init_big_gi_dir"
+(
+    cd "$init_big_gi_dir"
+    python3 -c 'open(".gitignore", "wb").write(b"a" * (512 * 1024 + 16))'
+    if "$qpk" init biggi >init.log 2>&1; then exit 1; fi
+    grep -q 'TooLarge' init.log
+    test ! -e quickpack.yaml
+    test ! -e .quickpack
+)
+
 # `qpk add` refuses a dependency whose variables in `qpk run` have the names of another one's.
 env_dir="$work/env-name-conflict"
 mkdir -p "$env_dir"
@@ -298,11 +345,13 @@ mkdir -p "$name_dir/r1" "$name_dir/r2" "$name_dir/r3" "$name_dir/r4"
         grep -Fq '[A-Za-z0-9._-]' init.log
         test ! -e quickpack.yaml
         test ! -e .quickpack
+        test ! -e .gitignore
     done
     if "$qpk" init --force "" >init.log 2>&1; then exit 1; fi
     grep -q '^error: InvalidName$' init.log
     test ! -e quickpack.yaml
     test ! -e .quickpack
+    test ! -e .gitignore
 
     # Row 2: hand-written name: "" makes qpk lock fail with InvalidName (not InvalidLockfile)
     # and stage nothing.

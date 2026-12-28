@@ -96,6 +96,7 @@ pub const MANIFEST_FILE = "quickpack.yaml";
 pub const ADAPTED_MANIFEST_FILE = ".quickpack-adapted.yaml";
 pub const LOCK_FILE = "quickpack.lock";
 pub const STORE_DIR = ".quickpack";
+pub const STORE_DIR_GITIGNORE = STORE_DIR ++ "/";
 pub const DEFAULT_QS_REPO = manifest_schema.DEFAULT_QS_REPO;
 pub const DepKind = manifest_schema.DepKind;
 pub const DEP_SECTION_KEYS = manifest_schema.DEP_SECTION_KEYS;
