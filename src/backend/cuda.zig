@@ -37,6 +37,9 @@ const Device = struct {
     major: u32,
     minor: u32,
     warp: u32,
+    modules_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER,
+    /// The loaded cubin files, each referenced by its kernels only. Guarded by `modules_mu`.
+    modules: std.ArrayList(*Module) = .empty,
 
     fn push(d: *Device) Error!void {
         try check(d.cu.cuCtxPushCurrent_v2(d.ctx), "cuCtxPushCurrent", error.BackendUnavailable);
@@ -46,6 +49,8 @@ const Device = struct {
         _ = d.cu.cuCtxPopCurrent_v2(&prev);
     }
     fn destroy(d: *Device) void {
+        d.modules.deinit(alloc);
+        _ = std.c.pthread_mutex_destroy(&d.modules_mu);
         _ = d.cu.cuDevicePrimaryCtxRelease_v2(d.ordinal);
         if (d.driver) |lib| api.close(lib);
     }
@@ -270,10 +275,87 @@ fn copyD2H(p: H, dst: []u8, src: H, _: ?[*]const u8, src_len: usize, off: usize)
     try s.sync();
 }
 
+const Digest = [std.crypto.hash.sha2.Sha256.digest_length]u8;
+/// One loaded image. The kernels of one cubin share it.
+const Module = struct {
+    d: *Device,
+    raw: H,
+    /// Set for a cubin, which is listed in `Device.modules`.
+    digest: ?Digest = null,
+    /// Guarded by `Device.modules_mu`.
+    users: u32 = 1,
+
+    /// The caller has pushed the context.
+    fn load(d: *Device, image: [*]const u8) Error!*Module {
+        const m = try alloc.create(Module);
+        errdefer alloc.destroy(m);
+        var raw: H = undefined;
+        try check(d.cu.cuModuleLoadData(&raw, image), "cuModuleLoadData", error.PipelineCompileFailed);
+        m.* = .{ .d = d, .raw = raw };
+        return m;
+    }
+    fn shared(d: *Device, cubin: []const u8) Error!*Module {
+        var digest: Digest = undefined;
+        std.crypto.hash.sha2.Sha256.hash(cubin, &digest, .{});
+        _ = std.c.pthread_mutex_lock(&d.modules_mu);
+        defer _ = std.c.pthread_mutex_unlock(&d.modules_mu);
+        for (d.modules.items) |m| {
+            if (std.mem.eql(u8, &m.digest.?, &digest)) {
+                m.users += 1;
+                return m;
+            }
+        }
+        try d.modules.ensureUnusedCapacity(alloc, 1);
+        const m = try load(d, cubin.ptr);
+        m.digest = digest;
+        d.modules.appendAssumeCapacity(m);
+        return m;
+    }
+    /// The caller has pushed the context.
+    fn drop(m: *Module) void {
+        const d = m.d;
+        _ = std.c.pthread_mutex_lock(&d.modules_mu);
+        defer _ = std.c.pthread_mutex_unlock(&d.modules_mu);
+        m.users -= 1;
+        if (m.users != 0) return;
+        if (m.digest != null) {
+            const i = std.mem.indexOfScalar(*Module, d.modules.items, m).?;
+            _ = d.modules.swapRemove(i);
+        }
+        _ = d.cu.cuModuleUnload(m.raw);
+        alloc.destroy(m);
+    }
+};
+
+/// The driver takes an image without its length. Refuse one whose tables or sections end past the
+/// buffer, so that a truncated file cannot make the driver read other memory.
+fn checkCubin(image: []const u8) Error!void {
+    const bad = error.PipelineCompileFailed;
+    const elf = std.elf;
+    if (image.len < @sizeOf(elf.Elf64_Ehdr) or !std.mem.eql(u8, image[0..4], "\x7fELF"))
+        return api.fail(bad, "not a cubin: no ELF header", .{});
+    const h = std.mem.bytesToValue(elf.Elf64_Ehdr, image[0..@sizeOf(elf.Elf64_Ehdr)]);
+    const em_cuda = 190;
+    if (image[elf.EI.CLASS] != elf.ELFCLASS64 or image[elf.EI.DATA] != elf.ELFDATA2LSB or @backingInt(h.e_machine) != em_cuda)
+        return api.fail(bad, "not a cubin: the ELF file is not for a CUDA GPU", .{});
+    if (h.e_shentsize != @sizeOf(elf.Elf64_Shdr) or !inside(image, h.e_shoff, @as(u64, h.e_shnum) * h.e_shentsize) or
+        !inside(image, h.e_phoff, @as(u64, h.e_phnum) * h.e_phentsize))
+        return api.fail(bad, "truncated cubin: a table ends past the file", .{});
+    for (0..h.e_shnum) |i| {
+        const at: usize = @intCast(h.e_shoff + i * h.e_shentsize);
+        const sh = std.mem.bytesToValue(elf.Elf64_Shdr, image[at..][0..@sizeOf(elf.Elf64_Shdr)]);
+        if (sh.sh_type != elf.SHT_NOBITS and !inside(image, sh.sh_offset, sh.sh_size))
+            return api.fail(bad, "truncated cubin: section {d} ends past the file", .{i});
+    }
+}
+fn inside(image: []const u8, off: u64, len: u64) bool {
+    return off <= image.len and len <= image.len - off;
+}
+
 const Kernel = struct {
     refs: Ref = .init(1),
     d: *Device,
-    module: H,
+    module: *Module,
     function: H,
     argc: usize = 0,
     sizes: [slots]usize = @splat(0),
@@ -281,7 +363,7 @@ const Kernel = struct {
         defer release(k.d);
         k.d.push() catch return;
         defer k.d.pop();
-        _ = k.d.cu.cuModuleUnload(k.module);
+        k.module.drop();
     }
 };
 pub fn nvrtcCompileFlags(mode: types.MathMode) Error![]const [*:0]const u8 {
@@ -289,15 +371,26 @@ pub fn nvrtcCompileFlags(mode: types.MathMode) Error![]const [*:0]const u8 {
 }
 
 fn kernelRelease(p: H) void { release(as(Kernel,p)); }
-fn loadPtxModule(d: *Device, ptx: [*:0]const u8, name: [:0]const u8) Error!hal.CompiledKernel {
-    const failed = error.PipelineCompileFailed;
+fn loadPtx(d: *Device, ptx: [*:0]const u8, name: [:0]const u8) Error!hal.CompiledKernel {
     try d.push();
     defer d.pop();
-    var module: H = undefined;
-    try check(d.cu.cuModuleLoadData(&module, ptx), "cuModuleLoadData", failed);
-    errdefer _ = d.cu.cuModuleUnload(module);
+    const module = try Module.load(d, ptx);
+    errdefer module.drop();
+    return kernelOf(d, module, name);
+}
+fn loadCubin(d: *Device, cubin: []const u8, name: [:0]const u8) Error!hal.CompiledKernel {
+    try checkCubin(cubin);
+    try d.push();
+    defer d.pop();
+    const module = try Module.shared(d, cubin);
+    errdefer module.drop();
+    return kernelOf(d, module, name);
+}
+/// The kernel takes over the caller's use of `module`. The caller has pushed the context.
+fn kernelOf(d: *Device, module: *Module, name: [:0]const u8) Error!hal.CompiledKernel {
+    const failed = error.PipelineCompileFailed;
     var function: H = undefined;
-    try check(d.cu.cuModuleGetFunction(&function, module, name.ptr), "cuModuleGetFunction", error.FunctionNotFound);
+    try check(d.cu.cuModuleGetFunction(&function, module.raw, name.ptr), "cuModuleGetFunction", error.FunctionNotFound);
     var max_threads: c_int = 0;
     try check(d.cu.cuFuncGetAttribute(&max_threads, 0, function), "cuFuncGetAttribute", failed);
     const k = try alloc.create(Kernel);
@@ -327,7 +420,11 @@ fn compile(p: H, lang: hal.KernelLanguage, source: []const u8, name: [:0]const u
         if (source.len == 0 or std.mem.indexOfScalar(u8, source, 0) != null) return error.PipelineCompileFailed;
         const ptx_z = try alloc.dupeSentinel(u8, source, 0);
         defer alloc.free(ptx_z);
-        return loadPtxModule(d, ptx_z.ptr, name);
+        return loadPtx(d, ptx_z.ptr, name);
+    }
+    if (lang == .cubin) {
+        if (mode.forbidsPrebuilt()) return error.PipelineCompileFailed;
+        return loadCubin(d, source, name);
     }
     if (lang != .cuda_c) return error.UnsupportedOperation;
     if (std.mem.indexOfScalar(u8,source,0) != null) return error.PipelineCompileFailed;
@@ -358,7 +455,7 @@ fn compile(p: H, lang: hal.KernelLanguage, source: []const u8, name: [:0]const u
     const ptx = try alloc.alloc(u8,size);
     defer alloc.free(ptx);
     try check(rtc.nvrtcGetPTX(prog,ptx.ptr),"nvrtcGetPTX",failed);
-    return loadPtxModule(d, @ptrCast(ptx.ptr), name);
+    return loadPtx(d, @ptrCast(ptx.ptr), name);
 }
 
 // CPU-observable timeline for MemPool. A single producer stream owns each
@@ -673,8 +770,19 @@ const FakeDriver = struct {
     var contexts_released: std.atomic.Value(u32) = .init(0);
     var stream_syncs: u32 = 0;
     var token: u8 = 0;
+    var modules: i32 = 0;
+    var module_loads: u32 = 0;
+
+    fn loadModule(out: *H,_: [*]const u8) callconv(.c) c_int { out.* = &token; modules += 1; module_loads += 1; return 0; }
+    fn unloadModule(_: H) callconv(.c) c_int { modules -= 1; return 0; }
+    /// Knows the kernels whose name starts with `k`.
+    fn getFunction(out: *H,_: H,name: [*:0]const u8) callconv(.c) c_int { out.* = &token; return if (name[0] == 'k') 0 else 500; }
+    fn functionAttribute(out: *c_int,_: c_int,_: H) callconv(.c) c_int { out.* = 1024; return 0; }
+    fn noParams(_: H,_: usize,_: *usize,_: *usize) callconv(.c) c_int { return 1; }
 
     fn reset() void {
+        modules = 0;
+        module_loads = 0;
         gate.store(true,.release);
         sync_status = 0;
         launch_status = 0;
@@ -719,6 +827,11 @@ const FakeDriver = struct {
         cu.cuEventRecord = record;
         cu.cuEventSynchronize = syncEvent;
         cu.cuLaunchKernel = launchKernel;
+        cu.cuModuleLoadData = loadModule;
+        cu.cuModuleUnload = unloadModule;
+        cu.cuModuleGetFunction = getFunction;
+        cu.cuFuncGetAttribute = functionAttribute;
+        cu.cuFuncGetParamInfo = noParams;
         const d = try alloc.create(Device);
         d.* = .{.driver=null,.cu=cu,.ordinal=0,.ctx=&token,.major=12,.minor=1,.warp=32};
         return d;
@@ -870,6 +983,62 @@ test "cuda: a completion handler cannot wait or commit on its own stream, and ha
     try std.testing.expectEqual(@as(?anyerror,error.CommandBufferExecutionFailed),h.wait_err);
     try std.testing.expectEqual(@as(?anyerror,error.CommandBufferCommitFailed),h.commit_err);
     streamRelease(s);
+    deviceRelease(d);
+    try FakeDriver.expectAllFreed();
+}
+
+/// An ELF header and one section that covers `body` bytes after the section table.
+fn fakeCubin(comptime body: usize) [@sizeOf(std.elf.Elf64_Ehdr) + @sizeOf(std.elf.Elf64_Shdr) + body]u8 {
+    const elf = std.elf;
+    var h = std.mem.zeroes(elf.Elf64_Ehdr);
+    h.e_ident[0..4].* = "\x7fELF".*;
+    h.e_ident[elf.EI.CLASS] = elf.ELFCLASS64;
+    h.e_ident[elf.EI.DATA] = elf.ELFDATA2LSB;
+    h.e_machine = @fromBackingInt(190);
+    h.e_shoff = @sizeOf(elf.Elf64_Ehdr);
+    h.e_shentsize = @sizeOf(elf.Elf64_Shdr);
+    h.e_shnum = 1;
+    var sh = std.mem.zeroes(elf.Elf64_Shdr);
+    sh.sh_type = elf.SHT_PROGBITS;
+    sh.sh_offset = @sizeOf(elf.Elf64_Ehdr) + @sizeOf(elf.Elf64_Shdr);
+    sh.sh_size = body;
+    return std.mem.toBytes(h) ++ std.mem.toBytes(sh) ++ @as([body]u8,@splat(0));
+}
+
+test "cuda: the kernels of one cubin share one module, which goes with its last kernel" {
+    const d = try FakeDriver.device();
+    const a = fakeCubin(8);
+    const b = fakeCubin(16);
+    const k1 = try compile(d,.cubin,&a,"k1",.fast);
+    const k2 = try compile(d,.cubin,&a,"k2",.fast);
+    try std.testing.expectEqual(@as(u32,1),FakeDriver.module_loads);
+    const k3 = try compile(d,.cubin,&b,"k1",.fast);
+    try std.testing.expectEqual(@as(u32,2),FakeDriver.module_loads);
+    // An unknown name gives its use of the module back.
+    try std.testing.expectError(error.FunctionNotFound,compile(d,.cubin,&a,"missing",.fast));
+    kernelRelease(k1.raw);
+    try std.testing.expectEqual(@as(i32,2),FakeDriver.modules);
+    kernelRelease(k2.raw);
+    try std.testing.expectEqual(@as(i32,1),FakeDriver.modules);
+    kernelRelease(k3.raw);
+    try std.testing.expectEqual(@as(i32,0),FakeDriver.modules);
+    try std.testing.expectEqual(@as(usize,0),d.modules.items.len);
+    deviceRelease(d);
+    try FakeDriver.expectAllFreed();
+}
+
+test "cuda: a cubin that is cut short, foreign or asked for precise maths never reaches the driver" {
+    const d = try FakeDriver.device();
+    const good = fakeCubin(8);
+    for (0..good.len) |n| try std.testing.expectError(error.PipelineCompileFailed,compile(d,.cubin,good[0..n],"k1",.fast));
+    var foreign = good;
+    foreign[@offsetOf(std.elf.Elf64_Ehdr,"e_machine")] = 62; // x86-64
+    try std.testing.expectError(error.PipelineCompileFailed,compile(d,.cubin,&foreign,"k1",.fast));
+    var huge = good;
+    @memset(huge[@offsetOf(std.elf.Elf64_Ehdr,"e_shoff")..][0..8],0xff);
+    try std.testing.expectError(error.PipelineCompileFailed,compile(d,.cubin,&huge,"k1",.fast));
+    try std.testing.expectError(error.PipelineCompileFailed,compile(d,.cubin,&good,"k1",.precise));
+    try std.testing.expectEqual(@as(u32,0),FakeDriver.module_loads);
     deviceRelease(d);
     try FakeDriver.expectAllFreed();
 }

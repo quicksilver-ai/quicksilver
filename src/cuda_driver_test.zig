@@ -176,3 +176,74 @@ test "CUDA driver: the completion thread frees the stream and the device after e
         hc.destroy(); // Waits until every handler ran.
     }
 }
+
+/// Compiles `source` to a cubin for the GPU's own architecture, as `nvcc -cubin` does at build time.
+fn cubinOf(source: [*:0]const u8, arch: [*:0]const u8) ![]u8 {
+    const Rtc = struct {
+        nvrtcCreateProgram: *const fn (*?*anyopaque, [*:0]const u8, [*:0]const u8, c_int, ?*anyopaque, ?*anyopaque) callconv(.c) c_int,
+        nvrtcCompileProgram: *const fn (?*anyopaque, c_int, [*]const [*:0]const u8) callconv(.c) c_int,
+        nvrtcGetCUBINSize: *const fn (?*anyopaque, *usize) callconv(.c) c_int,
+        nvrtcGetCUBIN: *const fn (?*anyopaque, [*]u8) callconv(.c) c_int,
+        nvrtcDestroyProgram: *const fn (*?*anyopaque) callconv(.c) c_int,
+    };
+    const lib = std.c.dlopen("libnvrtc.so", .{ .LAZY = true }) orelse return error.NoNvrtc;
+    defer _ = std.c.dlclose(lib);
+    var rtc: Rtc = undefined;
+    inline for (comptime std.meta.fieldNames(Rtc)) |name|
+        @field(rtc, name) = @ptrCast(@alignCast(std.c.dlsym(lib, name) orelse return error.NoNvrtc));
+    var prog: ?*anyopaque = null;
+    try expectEqual(0, rtc.nvrtcCreateProgram(&prog, source, "cubin.cu", 0, null, null));
+    defer _ = rtc.nvrtcDestroyProgram(&prog);
+    try expectEqual(0, rtc.nvrtcCompileProgram(prog, 1, &.{arch}));
+    var size: usize = 0;
+    try expectEqual(0, rtc.nvrtcGetCUBINSize(prog, &size));
+    const cubin = try std.testing.allocator.alloc(u8, size);
+    errdefer std.testing.allocator.free(cubin);
+    try expectEqual(0, rtc.nvrtcGetCUBIN(prog, cubin.ptr));
+    return cubin;
+}
+
+test "CUDA driver: two kernels of one cubin run, and a kernel outlives the other" {
+    errdefer std.debug.print("CUDA: {s}\n", .{cuda.vtable.lastError()});
+    var dev = try Device.initBackend(.cuda);
+    defer dev.deinit();
+    var stream = try dev.createStream();
+    defer stream.deinit();
+    const hc = try HoldContext.createForQueue(stream.raw, stream.vt.residencyAdd, stream.vt.residencyRemove, stream.vt.residencyCommit, try dev.ledger());
+    defer hc.destroy();
+    const source =
+        \\extern "C" __global__ void add_one(int *x) { x[threadIdx.x] += 1; }
+        \\extern "C" __global__ void twice(int *x) { x[threadIdx.x] *= 2; }
+    ;
+    const cubin = cubinOf(source, "--gpu-architecture=sm_120") catch |err| switch (err) {
+        error.NoNvrtc => return error.SkipZigTest,
+        else => return err,
+    };
+    defer std.testing.allocator.free(cubin);
+    var buf = try Buffer.allocDomainWithHoldContext(dev, 64 * @sizeOf(i32), .unified_shared, hc);
+    defer buf.deinit();
+    const host = buf.sliceAs(i32, 64).?;
+    for (host, 0..) |*v, i| v.* = @intCast(i);
+    var twice = try dev.compileKernel(.cubin, cubin, "twice", .fast);
+    defer twice.deinit();
+    const tt = qs.op_contract.mintTestTicket();
+    {
+        var add_one = try dev.compileKernel(.cubin, cubin, "add_one", .fast);
+        defer add_one.deinit();
+        try runOn(stream, hc, tt, add_one, buf);
+    }
+    try runOn(stream, hc, tt, twice, buf);
+    for (host, 0..) |v, i| try expectEqual(2 * (@as(i32, @intCast(i)) + 1), v);
+    try expectError(error.PipelineCompileFailed, dev.compileKernel(.cubin, cubin[0 .. cubin.len / 2], "twice", .fast));
+}
+
+fn runOn(stream: qs.Stream, hc: *HoldContext, tt: anytype, kernel: anytype, buf: Buffer) !void {
+    var cmd = try Command.beginWithHoldContext(stream, false, hc);
+    defer cmd.release();
+    var enc = try cmd.beginCompute();
+    try enc.bindPipeline(tt, kernel);
+    try enc.setBufferHeld(buf.raw, buf.ownerHold().?, 0, 0);
+    try enc.launchThreads(tt, .{ 64, 1, 1 }, .{ 64, 1, 1 });
+    enc.end();
+    _ = try cmd.commitAndWait();
+}

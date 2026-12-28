@@ -168,6 +168,7 @@ pub fn checkDescriptor(desc: KernelDescriptor, comptime ErrSlot: type) Error!voi
             desc.bundle.metallib_binary != null or
             desc.bundle.cuda_source != null or
             desc.bundle.ptx_source != null or
+            desc.bundle.cubin_binary != null or
             desc.bundle.hip_source != null or
             desc.bundle.hsaco_binary != null)
         {
@@ -242,6 +243,7 @@ pub const OwnedKernelBundle = struct {
     metallib_binary: ?[]u8 = null,
     cuda_source: ?[]u8 = null,
     ptx_source: ?[]u8 = null,
+    cubin_binary: ?[]u8 = null,
     hip_source: ?[]u8 = null,
     hsaco_binary: ?[]u8 = null,
     math_mode: types.MathMode,
@@ -257,6 +259,7 @@ pub const OwnedKernelBundle = struct {
         out.metallib_binary = try dupOptSlice(allocator, src.metallib_binary);
         out.cuda_source = try dupOptSlice(allocator, src.cuda_source);
         out.ptx_source = try dupOptSlice(allocator, src.ptx_source);
+        out.cubin_binary = try dupOptSlice(allocator, src.cubin_binary);
         out.hip_source = try dupOptSlice(allocator, src.hip_source);
         out.hsaco_binary = try dupOptSlice(allocator, src.hsaco_binary);
         return out;
@@ -268,6 +271,7 @@ pub const OwnedKernelBundle = struct {
         freeOptSlice(allocator, self.metallib_binary);
         freeOptSlice(allocator, self.cuda_source);
         freeOptSlice(allocator, self.ptx_source);
+        freeOptSlice(allocator, self.cubin_binary);
         freeOptSlice(allocator, self.hip_source);
         freeOptSlice(allocator, self.hsaco_binary);
         self.* = undefined;
@@ -280,6 +284,7 @@ pub const OwnedKernelBundle = struct {
             .metallib_binary = self.metallib_binary,
             .cuda_source = self.cuda_source,
             .ptx_source = self.ptx_source,
+            .cubin_binary = self.cubin_binary,
             .hip_source = self.hip_source,
             .hsaco_binary = self.hsaco_binary,
             .math_mode = self.math_mode,
