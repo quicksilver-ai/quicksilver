@@ -115,7 +115,7 @@ stage="$(mktemp -d "$out_dir/.build-quickmetal.XXXXXX")"
 trap 'rm -rf "$stage"' EXIT
 
 build_out="$stage/build-out"
-"$zig" build quickmetal \
+"$zig" build quickmetal qs-kg-validate \
   -Doptimize=ReleaseFast \
   -Dprecompile-metal=true \
   "-Dtarget=$triple" \
@@ -153,59 +153,8 @@ qs_pkg_verify_macho_dylib_hygiene package-quickmetal quickmetal "$staged_dylib" 
 
 # 3b. Verify embedded AOT Metal kernel archives (`MTLB`) exist and match macos_min (27.2) so
 #     dylib minos, .meta.json min_os, and embedded kernel archives cannot drift.
-python3 - "$staged_dylib" "$macos_min" <<'PY'
-import struct, sys
-
-dylib_path, want_os = sys.argv[1], sys.argv[2]
-parts = want_os.split(".")
-if len(parts) < 2:
-    print(f"package-quickmetal: invalid macos_min '{want_os}'", file=sys.stderr)
-    sys.exit(1)
-want_maj, want_min = int(parts[0]), int(parts[1])
-
-data = open(dylib_path, "rb").read()
-n = len(data)
-found = 0
-mismatches = []
-pos = 0
-while True:
-    idx = data.find(b"MTLB", pos)
-    if idx < 0:
-        break
-    pos = idx + 4
-    if idx + 88 > n:
-        continue
-    ver_hi = struct.unpack_from("<H", data, idx + 4)[0]
-    file_maj = ver_hi & 0x7fff
-    plat_byte = data[idx + 11]
-    arch64 = (plat_byte >> 7) & 1
-    platform = plat_byte & 0x7f
-    plat_maj, plat_min = struct.unpack_from("<HH", data, idx + 12)
-    file_sz, fn_off, fn_sz = struct.unpack_from("<QQQ", data, idx + 16)
-    # Match genuine macOS 64-bit MTLB headers (FunctionListOffset == 0x58, bounded FileSize).
-    if file_maj < 1 or arch64 != 1 or platform != 1 or fn_off != 88:
-        continue
-    if file_sz < 88 or idx + file_sz > n or fn_off + fn_sz > file_sz:
-        continue
-    found += 1
-    if (plat_maj, plat_min) != (want_maj, want_min):
-        mismatches.append(f"{plat_maj}.{plat_min}")
-
-if found == 0:
-    print(
-        f"package-quickmetal: {dylib_path} contains 0 embedded AOT MTLB kernel archives (expected >= 1 at macOS {want_os})",
-        file=sys.stderr,
-    )
-    sys.exit(1)
-if mismatches:
-    uniq = sorted(set(mismatches))
-    print(
-        f"package-quickmetal: embedded AOT MTLB kernel archive platform version mismatch: found {uniq}, expected {want_os}",
-        file=sys.stderr,
-    )
-    sys.exit(1)
-print(f"quickmetal: verified {found} embedded AOT MTLB kernel archive(s) at macOS {want_os}")
-PY
+found="$("$build_out/bin/qs-kg-validate" embedded-metallibs "$macos_min" < "$staged_dylib")"
+echo "quickmetal: verified $found embedded AOT MTLB kernel archive(s) at macOS $macos_min"
 
 # 4. Pack deterministic flat-root tarball (`quickmetal-<ver>-darwin-arm64-metal.tar.gz`).
 archive="quickmetal-${version}-${target}.tar.gz"
