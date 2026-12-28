@@ -10,7 +10,7 @@ licenses:
   waive:
     - package: quickpack
       path: build.zig
-      sha256: "f5f07e26a4d79065b69db1519cef683246f802bb1976d457c709845f7e9b3c8d"
+      sha256: "d1bc58f7d5c7f3e2a0f55958b425cdf202ca112040d71ed88a8ad7afd6323687"
       reason: "umbrella header SPDX generator string literal (1 line(s))"
     - package: quickpack
       path: packages/quickpack/src/git_meta_tests.zig
