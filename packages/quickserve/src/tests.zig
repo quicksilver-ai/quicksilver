@@ -7676,8 +7676,10 @@ test "http (#1822): classifyAcceptErrno keeps listener alive on transient resour
     try std.testing.expectEqual(qs.HttpServer.AcceptAction.backoff_transient, qs.HttpServer.classifyAcceptErrno(.NFILE));
     try std.testing.expectEqual(qs.HttpServer.AcceptAction.backoff_transient, qs.HttpServer.classifyAcceptErrno(.NOBUFS));
     try std.testing.expectEqual(qs.HttpServer.AcceptAction.backoff_transient, qs.HttpServer.classifyAcceptErrno(.NOMEM));
-    try std.testing.expectEqual(qs.HttpServer.AcceptAction.fatal_listener, qs.HttpServer.classifyAcceptErrno(.BADF));
-    try std.testing.expectEqual(qs.HttpServer.AcceptAction.fatal_listener, qs.HttpServer.classifyAcceptErrno(.INVAL));
+    // #1969: an errno that nobody listed is logged and tried again. Linux also reports network errors of the client here.
+    for ([_]std.posix.E{ .BADF, .INVAL, .NETDOWN, .HOSTUNREACH, .PERM }) |e| {
+        try std.testing.expectEqual(qs.HttpServer.AcceptAction.log_and_backoff, qs.HttpServer.classifyAcceptErrno(e));
+    }
 }
 
 test "diag (#1821): hashBinaryFileSha256Hex hashes OS executablePathAlloc directly" {
@@ -8873,6 +8875,47 @@ test "connection (#1969): a body that sends one byte before each pause limit end
     const raw = try client.readAll(5_000);
     defer gpa.free(raw);
     try std.testing.expect(std.mem.startsWith(u8, raw, "HTTP/1.1 408"));
+}
+
+test "connection (#1969): a log that nobody reads holds up no request and counts the lines it drops" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const BlockedLog = struct {
+        mu: std.Io.Mutex = .init,
+        buf: CaptureLogBuf,
+
+        fn write(ctx: ?*anyopaque, bytes: []const u8) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.mu.lockUncancelable(std.testing.io);
+            defer self.mu.unlock(std.testing.io);
+            CaptureLogBuf.writeCb(@ptrCast(&self.buf), bytes);
+        }
+    };
+    var log: BlockedLog = .{ .buf = .{ .gpa = gpa } };
+    defer log.buf.deinit();
+    var sink: qs.diag.LogSink = .{ .write_ctx = @ptrCast(&log), .write_fn = BlockedLog.write };
+    const queue = try gpa.create(qs.diag.LogQueue);
+    defer gpa.destroy(queue);
+    queue.* = .{ .io = io };
+    try queue.start(&sink);
+
+    const sent = 3 * qs.diag.LogQueue.MAX_LINES;
+    log.mu.lockUncancelable(io);
+    for (0..sent) |i| sink.writeNote(io, "line {d}", .{i});
+    log.mu.unlock(io);
+    queue.close(10_000);
+
+    const text = log.buf.buf.items;
+    const written = std.mem.count(u8, text, "qsrv: line ");
+    try std.testing.expect(written >= qs.diag.LogQueue.MAX_LINES and written < sent);
+    var dropped: usize = 0;
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |line| {
+        if (std.mem.indexOf(u8, line, " log lines were dropped") == null) continue;
+        const number = line["qsrv: ".len..];
+        dropped += try std.fmt.parseInt(usize, number[0..std.mem.indexOfScalar(u8, number, ' ').?], 10);
+    }
+    try std.testing.expectEqual(sent, written + dropped);
 }
 
 test "connection (#1969): stop() during the error answer to a body does not lose the answer" {

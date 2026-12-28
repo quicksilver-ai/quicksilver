@@ -210,6 +210,27 @@ pub const rows = [_]Row{
                 .remover = "none: std.Thread.spawn worker thread",
             },
             .{
+                .site = .{ .path = "packages/quickserve/src/http_server.zig", .decl = "HttpServer.refuse" },
+                .name = "spawn",
+                .count = 1,
+                .reason = "spawns a bounded thread that finishes a refused connection via std.Thread.spawn (not a child process, #1969)",
+                .remover = "none: std.Thread.spawn worker thread",
+            },
+            .{
+                .site = .{ .path = "packages/quickserve/src/diag.zig", .decl = "LogQueue.start" },
+                .name = "spawn",
+                .count = 1,
+                .reason = "spawns the one thread that writes the log via std.Thread.spawn (not a child process, #1969)",
+                .remover = "none: std.Thread.spawn worker thread",
+            },
+            .{
+                .site = .{ .path = "packages/quickserve/src/tests.zig", .decl = "ConnServer.start" },
+                .name = "spawn",
+                .count = 1,
+                .reason = "test-only server thread uses std.Thread.spawn (not a child process)",
+                .remover = "none: test-only helper",
+            },
+            .{
                 .site = .{ .path = "packages/quickserve/src/main.zig", .decl = "main" },
                 .name = "spawn",
                 .count = 1,

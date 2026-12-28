@@ -153,7 +153,7 @@ When a request fails, the body contains an `error` object with a message:
 | 401 | The API key is missing or wrong. |
 | 404 | The `model` field does not name the loaded model, or the route does not exist. |
 | 405 | The route does not accept this HTTP method. |
-| 408 | The request line and headers were not complete 30 seconds after their first byte arrived, or the body stopped for more than 60 seconds. `qsrv` closes the connection. A new connection that sends nothing for 30 seconds, or a kept-alive connection that sends no next request for 60 seconds, is closed without a response. |
+| 408 | The request line and headers were not complete 30 seconds after their first byte arrived, the body stopped for more than 60 seconds, or the whole body took more than 10 minutes. `qsrv` closes the connection. A new connection that sends nothing for 30 seconds, or a kept-alive connection that sends no next request for 60 seconds, is closed without a response. |
 | 413 | The body is larger than `--max-body-bytes`, by default 4 MiB. |
 | 417 | The `Expect` header has a value other than `100-continue`. |
 | 429 | The queue of the engine is full. Send the request again later. |
@@ -164,9 +164,11 @@ When a request fails, the body contains an `error` object with a message:
 
 If `qsrv` cannot read the whole body of a request, it sends the error and closes the connection.
 
+If a client takes none of the bytes that wait for it for 60 seconds, `qsrv` cancels the request and closes the connection. This limit does not run while the model works, and a slow client that still takes bytes is not cut. After the last answer on a connection, `qsrv` reads and discards what the client still sends, until the client closes or sends nothing for 2 seconds, but for at most 10 seconds and 64 MiB. A client that sends a large body can therefore still read the error.
+
 A stream that has nothing to send for 15 seconds, for example during a long tool call, gets the comment line `: keep-alive`, so that a proxy does not close it. Clients of server-sent events ignore comment lines. If a streamed request fails after it has started, the last event has the `finish_reason` `error` and no message, and the connection is closed. If the engine cancels a request, the reply has the `finish_reason` `cancelled`, with and without streaming. A tool call that the model had finished is still sent, and other text stays in `content`. A graceful stop of the server cancels running requests the same way, so their streams also end with `cancelled`.
 
-`qsrv` cancels an in-flight request if the client closes or half-closes (`shutdown(SHUT_WR)`) its TCP connection while waiting for generation (matching nginx). `GET` and `HEAD` requests with a non-empty body or `Transfer-Encoding: chunked` are refused and close the connection. Pressing Ctrl-C once starts a graceful drain: idle connections close at once, and running requests are cancelled and have 10 seconds to write the end of their answer. A second `SIGINT` or `SIGTERM` exits immediately (`130` / `143`).
+`qsrv` cancels an in-flight request if the client closes or half-closes (`shutdown(SHUT_WR)`) its TCP connection while waiting for generation (matching nginx). `GET` and `HEAD` requests with a non-empty body or `Transfer-Encoding: chunked` are refused and close the connection. Pressing Ctrl-C once starts a graceful drain: idle connections close at once, and running requests are cancelled and have 10 seconds to write the end of their answer. If something still hangs 15 seconds after the signal, for example the engine, `qsrv` ends with exit code 1. A second `SIGINT` or `SIGTERM` exits immediately (`130` / `143`).
 
 `qsrv` passes `tools` to the chat template, parses tool calls from recognized template dialects into OpenAI `tool_calls` (streaming and non-streaming, including `parallel_tool_calls`; Muse/Inkling channel-framed replies buffer until end-of-stream when `tools` are active), leaves unknown templates as plain text (reported in `qsrv: start tool_calls=off (unknown template)`), and supports `tool_choice: "auto" | "none" | "required"` and named functions (enforcing decode-time `tool_gate` and failing closed with `400 unsupported_capability` when the template dialect has no known tool-call opener or the engine lacks `Caps.tool_gate`).
 
