@@ -754,6 +754,13 @@ pub const rows = [_]Row{
                 .remover = "none: the folder can come back",
             },
             .{
+                .site = .{ .path = "packages/quickpack/src/bin_links.zig", .decl = "unlinkInOtherDirs" },
+                .name = "catch",
+                .count = 1,
+                .reason = "a link in an old command folder that cannot be removed is a note, and its record stays for a later command (#2029)",
+                .remover = "none: the folder can change",
+            },
+            .{
                 .site = .{ .path = "packages/quickpack/src/bin_links.zig", .decl = "linkAfterCommit" },
                 .name = "switch_arm",
                 .count = 1,

@@ -301,16 +301,17 @@ fn openRecordedDir(a: Allocator, path: []const u8) Allocator.Error!?fsopen.Dir {
         reason = @errorName(err);
         break :blk null;
     };
-    if (dir == null) std.debug.print("qpk: note: command links that qpk made in {s} can still be there; qpk cannot open this folder ({s})\n", .{ path, reason });
+    if (dir == null) std.debug.print("qpk: note: cannot open {s}, where qpk made command links ({s})\n", .{ path, reason });
     return dir;
 }
 
 /// Goes through the folders of `ledger` other than `current`, where `QPK_INSTALL_DIR` pointed before.
 /// Removes the links of the package `owner` (null: of every package), except a command that `keep`
-/// gives to the same package. Adds to `next` every record that stays: also one whose folder cannot be
-/// opened, so that a later command can try again.
+/// gives to the same package. Adds to `next` every record that stays: also one whose link or folder
+/// cannot be reached or changed, so that a later command can try again.
 fn unlinkInOtherDirs(
     a: Allocator,
+    global_dir: []const u8,
     ledger: *const Ledger,
     current: []const u8,
     owner: ?[]const u8,
@@ -328,6 +329,7 @@ fn unlinkInOtherDirs(
         var dir: ?fsopen.Dir = null;
         defer if (dir) |*d| d.close();
         var tried = false;
+        var left = false;
         var here: usize = 0;
         for (entries[i..]) |e| {
             if (!std.mem.eql(u8, e.bin_dir, first.bin_dir)) continue;
@@ -337,12 +339,21 @@ fn unlinkInOtherDirs(
                 if (!tried) dir = try openRecordedDir(a, first.bin_dir);
                 tried = true;
                 if (dir) |d| {
-                    if (try unlinkIfOurs(a, d.fd, first.bin_dir, e.cmd_name, store_prefix, canon_store_prefix)) here += 1;
-                    continue;
+                    // qpk does not use this folder any more, so a problem in it must not stop the command.
+                    const gone: ?bool = unlinkIfOurs(a, d.fd, first.bin_dir, e.cmd_name, store_prefix, canon_store_prefix) catch |err| blk: {
+                        if (err == error.OutOfMemory) return error.OutOfMemory;
+                        break :blk null;
+                    };
+                    if (gone) |was_ours| {
+                        if (was_ours) here += 1;
+                        continue;
+                    }
                 }
+                left = true;
             }
             try next.addEntry(a, e.pkg_name, e.cmd_name, e.bin_dir);
         }
+        if (left) std.debug.print("qpk: note: a later command tries again to remove the links that qpk made in {s}; if the folder is gone for good, delete its lines in {s}/{s}\n", .{ first.bin_dir, global_dir, LEDGER_FILE });
         if (here > 0) _ = fsopen.syncFd(dir.?.fd) catch |err| return mapFsErr(err, first.bin_dir);
         removed += here;
     }
@@ -370,7 +381,7 @@ fn unlinkRecorded(
 
     var next: Ledger = .{};
     defer next.deinit(a);
-    const elsewhere = try unlinkInOtherDirs(a, ledger, current, owner, null, store_prefix, canon_store_prefix, &next);
+    const elsewhere = try unlinkInOtherDirs(a, global_dir, ledger, current, owner, null, store_prefix, canon_store_prefix, &next);
     var here: usize = 0;
     for (ledger.entries.items) |e| {
         if (!std.mem.eql(u8, e.bin_dir, current)) continue;
@@ -1477,7 +1488,7 @@ pub fn reconcileGlobalBins(
     // stays while its package is installed and still has that command.
     var next_ledger: Ledger = .{};
     defer next_ledger.deinit(a);
-    unlinked += try unlinkInOtherDirs(a, &ledger, anchor.canon_bin_path, null, &desired_cmds, store_prefix, canon_store_prefix, &next_ledger);
+    unlinked += try unlinkInOtherDirs(a, global_dir, &ledger, anchor.canon_bin_path, null, &desired_cmds, store_prefix, canon_store_prefix, &next_ledger);
     for (desired.items) |d| {
         try next_ledger.addEntry(a, d.pkg_name, d.cmd_name, anchor.canon_bin_path);
     }
@@ -1954,7 +1965,7 @@ test "error-path: unlinkIfOurs, openRecordedDir, unlinkInOtherDirs, unlinkRecord
             }
             var next: Ledger = .{};
             defer next.deinit(alloc);
-            _ = try unlinkInOtherDirs(alloc, &ledger, second.install_dir.?, "two", null, dir, null, &next);
+            _ = try unlinkInOtherDirs(alloc, dir, &ledger, second.install_dir.?, "two", null, dir, null, &next);
             _ = try unlinkRecorded(alloc, second, dir, &ledger, null, null, dir, null);
         }
     }.body, .{ old_env, new_env, gdir, &manifests[1] });

@@ -2359,5 +2359,28 @@ else
     note_fail "changed-install-dir" "the link in the old folder stayed, or a link of the user went"
 fi
 
+# An old folder that qpk cannot change does not stop a command, and a later one removes the link.
+if [ "$(id -u)" -ne 0 ]; then
+    move() {
+        (cd "$empty_cwd" && HOME="$move_home" QUICKPACK_HOME="$move_qh" QPK_INSTALL_DIR="$1" "$qpk" "${@:2}" >"$work/out.log" 2>&1)
+    }
+    cp -R "$pkg_dir" "$work/later-pkg"
+    sed 's/hello-/later-/' "$pkg_dir/quickpack.yaml" >"$work/later-pkg/quickpack.yaml"
+    if move "$move_old" install "path:$pkg_dir" \
+        && chmod 0555 "$move_old" \
+        && move "$move_new" uninstall hello-pkg \
+        && [ -L "$move_old/hello-cmd" ] \
+        && assert_contains "read-only-old-dir" "a later command tries again" \
+        && assert_contains "read-only-old-dir" "$move_qh/global/.qpk-bin-links.tsv" \
+        && chmod 0755 "$move_old" \
+        && move "$move_new" install "path:$work/later-pkg" \
+        && [ ! -L "$move_old/hello-cmd" ] && [ -L "$move_new/later-cmd" ]; then
+        note_pass
+    else
+        note_fail "read-only-old-dir" "an old folder that qpk cannot change stopped the command, or its link was forgotten"
+    fi
+    chmod 0755 "$move_old"
+fi
+
 echo "test-qpk-bin-and-user-install: $pass_count passed, $fail_count failed"
 [ "$fail_count" -eq 0 ]
