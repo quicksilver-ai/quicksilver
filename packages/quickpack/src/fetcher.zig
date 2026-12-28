@@ -1583,7 +1583,7 @@ fn parallelHashWorker(ctx: *ParallelHashCtx) void {
 /// Hash a directory tree through an open directory handle. Every entry is
 /// opened relative to the handle without following symlinks (file opens use
 /// O_NOFOLLOW | O_NONBLOCK and fstat S_IFREG). Fields entering the digest are
-/// identical to the path-based walk: rel, kind, mode & 0o7757, content hash or
+/// identical to the path-based walk: rel, kind, mode (`fsopen.treeMode`), content hash or
 /// link text.
 pub fn hashTreeFd(allocator: Allocator, root_fd: std.posix.fd_t) FetchError![64]u8 {
     return hashTreeFdMode(allocator, root_fd, false, PARALLEL_HASH_MIN_BYTES);
@@ -1685,6 +1685,7 @@ fn hashTreeFdMode(
         }
     }
 
+    const mode_use: fsopen.TreeModeUse = if (restore_owner_write) .digest_of_stored else .digest;
     var h = std.crypto.hash.sha2.Sha256.init(.{});
     var file_cursor: usize = 0;
     for (entries.items) |entry| {
@@ -1695,11 +1696,8 @@ fn hashTreeFdMode(
                     file_cursor += 1;
                     break :blk r;
                 } else try hashRelFile(allocator, root_fd, entry.rel);
-                // Preserve owner/group/other/exec/world-write/special mode bits while
-                // remaining portable across umask 0022 and 0002 (group-write bit 0o020).
                 // The mode is the one fstat gives on the opened fd.
-                const eff_mode: u32 = if (restore_owner_write) (rf.mode | 0o200) else rf.mode;
-                const norm_mode: u32 = eff_mode & 0o7757;
+                const norm_mode = fsopen.treeMode(rf.mode, false, mode_use);
                 var mbuf: [16]u8 = undefined;
                 const mstr = std.fmt.bufPrint(&mbuf, "{o}", .{norm_mode}) catch unreachable;
                 h.update("F\x00");
@@ -1720,8 +1718,7 @@ fn hashTreeFdMode(
                 h.update("\n");
             },
             .dir => {
-                const eff_mode: u32 = if (restore_owner_write) (entry.mode | 0o200) else entry.mode;
-                const norm_mode: u32 = eff_mode & 0o7757;
+                const norm_mode = fsopen.treeMode(entry.mode, true, mode_use);
                 var mbuf: [16]u8 = undefined;
                 const mstr = std.fmt.bufPrint(&mbuf, "{o}", .{norm_mode}) catch unreachable;
                 h.update("D\x00");

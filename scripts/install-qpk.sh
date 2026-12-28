@@ -15,7 +15,17 @@ exec python3 -I - "$@" <<'PY'
 import argparse, contextlib, errno, fcntl, hashlib, json, os, platform, re, secrets, shutil, stat, subprocess, sys, tarfile, tempfile, time
 from pathlib import Path
 
-parser = argparse.ArgumentParser(allow_abbrev=False)
+def end_in_one_line(kind, exc, trace):
+    # Python calls this for every exception that nothing else handles, except SystemExit.
+    if issubclass(kind, KeyboardInterrupt):
+        status, text = 130, 'stopped'
+    else:
+        status, text = 1, f'unexpected error: {kind.__name__}: ' + ' '.join(str(exc).split())
+    print(f'install-qpk.sh: {text}', file=sys.stderr, flush=True)
+    os._exit(status)
+sys.excepthook = end_in_one_line
+
+parser =argparse.ArgumentParser(allow_abbrev=False)
 parser.add_argument('--version')
 parser.add_argument('--release-dir', type=Path)
 parser.add_argument('--from-source', action='store_true')
@@ -78,6 +88,21 @@ releases_json_dir_env = os.getenv('QPK_RELEASES_JSON_DIR')
 if releases_json_dir_env is not None and not args.release_dir:
     parser.error('QPK_RELEASES_JSON_DIR is only permitted with --release-dir')
 
+def run_tool(problem, cmd, check=True, **options):
+    # Every program that the installer starts goes through here: a failure ends in one line that
+    # starts with `problem`, never in a traceback.
+    name = Path(cmd[0]).name
+    try:
+        res = subprocess.run(cmd, **options)
+    except FileNotFoundError:
+        raise SystemExit(f'install-qpk.sh: {problem}: {name} was not found') from None
+    except OSError as exc:
+        raise SystemExit(f'install-qpk.sh: {problem}: cannot start {name} ({exc.strerror or exc})') from None
+    if check and res.returncode != 0:
+        how = f'exited with {res.returncode}' if res.returncode > 0 else f'was stopped by signal {-res.returncode}'
+        raise SystemExit(f'install-qpk.sh: {problem}: {name} {how}')
+    return res
+
 def select_latest_qpk_version(pages):
     best = None
     for releases in pages:
@@ -100,7 +125,9 @@ def select_latest_qpk_version(pages):
 def curl_download(url, out_path, label, headers=(), include_headers=False):
     # Do NOT pass `--retry` to curl: curl 8.14.1 (macOS 27.3) swallows non-retryable
     # transfer errors (18 truncated body, 22 HTTP 404/4xx, 33, 63) and exits 0.
-    cmd = ['curl', '-q', '-fsSL', '--proto', '=https', '-w', '%{http_code}']
+    # The time limits are those of qpk (CURL_FLAGS in tools.zig): without them a stalled server hangs the run.
+    cmd = ['curl', '-q', '-fsSL', '--proto', '=https', '-w', '%{http_code}',
+           '--connect-timeout', '30', '--speed-limit', '1024', '--speed-time', '60']
     if include_headers:
         cmd.append('-i')
     for h in headers:
@@ -112,7 +139,8 @@ def curl_download(url, out_path, label, headers=(), include_headers=False):
     for attempt in range(3):
         if out_path.exists():
             out_path.unlink()
-        res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        res = run_tool(f'cannot download {label}', cmd, check=False,
+                       stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         http_code = res.stdout.strip()
         if res.returncode == 0 and http_code == '200':
             return
@@ -259,17 +287,14 @@ if not args.recover:
 
 def verify_publisher_key(key_path):
     resolved = str(key_path.resolve())
-    try:
-        der = subprocess.check_output(
-            ['openssl', 'pkey', '-pubin', '-in', resolved, '-outform', 'DER'],
-            stderr=subprocess.PIPE,
-        )
-        pem = subprocess.check_output(
-            ['openssl', 'pkey', '-pubin', '-in', resolved, '-outform', 'PEM'],
-            stderr=subprocess.PIPE,
-        )
-    except subprocess.CalledProcessError as exc:
-        raise SystemExit('invalid publisher public key ' + str(key_path)) from exc
+    der, pem = (
+        run_tool(
+            f'cannot read the publisher public key {key_path}',
+            ['openssl', 'pkey', '-pubin', '-in', resolved, '-outform', form],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        ).stdout
+        for form in ('DER', 'PEM')
+    )
     actual = hashlib.sha256(der).hexdigest()
     if actual != expected_key_sha256:
         raise SystemExit(
@@ -329,6 +354,38 @@ def require_native(path):
                  header[18:20] == machine.to_bytes(2, 'little'))
     if not valid:
         raise SystemExit('wrong architecture for ' + path.name + ', expected ' + target)
+
+def macos_minimum(path):
+    # (major, minor) from LC_BUILD_VERSION of a thin 64-bit Mach-O file; None if it has none.
+    with path.open('rb') as stream:
+        header = stream.read(32)
+        if len(header) < 32:
+            return None
+        commands = stream.read(int.from_bytes(header[20:24], 'little'))
+    at = 0
+    while at + 16 <= len(commands):
+        size = int.from_bytes(commands[at+4:at+8], 'little')
+        if int.from_bytes(commands[at:at+4], 'little') == 0x32:
+            minos = int.from_bytes(commands[at+12:at+16], 'little')
+            return minos >> 16, (minos >> 8) & 0xff
+        if size < 8:
+            return None
+        at += size
+    return None
+
+def require_macos(path):
+    needed = macos_minimum(path)
+    if needed is None:
+        return
+    # sw_vers, because Python can report a compatibility version such as 10.16.
+    current = run_tool('cannot read the macOS version', ['sw_vers', '-productVersion'],
+                       stdout=subprocess.PIPE, text=True).stdout.strip()
+    m = re.match(r'([0-9]+)(?:\.([0-9]+))?', current)
+    if m and (int(m.group(1)), int(m.group(2) or 0)) < needed:
+        raise SystemExit(
+            f'install-qpk.sh: {path.name} {version} needs macOS {needed[0]}.{needed[1]} or newer '
+            f'(this machine runs {current})'
+        )
 
 gens_dir_name = '.qpk-generations'
 gens_dir = dest/gens_dir_name
@@ -964,8 +1021,8 @@ with stage_dir() as tmp:
     key = explicit_key if explicit_key is not None else fetch('release.pem')
     canonical_pem_sha256 = verify_publisher_key(key)
     sums = fetch('SHA256SUMS')
-    subprocess.run(['openssl','dgst','-sha256','-verify',key,'-signature',
-                    fetch('SHA256SUMS.sig'),sums], check=True)
+    run_tool('SHA256SUMS is not signed by the publisher key',
+             ['openssl','dgst','-sha256','-verify',key,'-signature',fetch('SHA256SUMS.sig'),sums])
     hashes = {}
     for line in sums.read_text().splitlines():
         digest, name = line.split('  ')
@@ -984,8 +1041,9 @@ with stage_dir() as tmp:
         if not isinstance(commit, str) or not re.fullmatch(r'[0-9a-fA-F]{40}|[0-9a-fA-F]{64}', commit):
             raise SystemExit('source install requires valid 40- or 64-hex provenance commit')
         zig = shutil.which(os.getenv('ZIG', 'zig'))
-        if not zig or subprocess.check_output([zig,'version'], text=True).strip() != zig_version:
-            raise SystemExit('source install requires Zig ' + zig_version)
+        needs_zig = 'source install requires Zig ' + zig_version
+        if not zig or run_tool(needs_zig, [zig,'version'], stdout=subprocess.PIPE, text=True).stdout.strip() != zig_version:
+            raise SystemExit(needs_zig)
         source = stage/'source'
         unpack(archive, source)
         top_entries = sorted(source.iterdir())
@@ -1002,7 +1060,8 @@ with stage_dir() as tmp:
         prefix = stage/'prefix'
         build_env = os.environ.copy()
         build_env['ZIG_GLOBAL_CACHE_DIR'] = str(stage/'zig-global-cache')
-        subprocess.run(
+        run_tool(
+            'the build from source failed',
             [
                 os.path.abspath(zig),
                 'build',
@@ -1013,7 +1072,6 @@ with stage_dir() as tmp:
             ],
             cwd=build_root,
             env=build_env,
-            check=True,
         )
         prefix_entries = sorted(
             p.relative_to(prefix).as_posix()
@@ -1037,14 +1095,19 @@ with stage_dir() as tmp:
         unpack(archive, binaries)
     for tool in tools:
         require_native(binaries/tool)
+        if target == 'darwin-arm64':
+            require_macos(binaries/tool)
     for tool in tools:
-        result = subprocess.check_output([binaries/tool,'--version'], stderr=subprocess.STDOUT, text=True)
+        result = run_tool(f'the new {tool} does not run on this machine', [binaries/tool,'--version'],
+                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True).stdout
         expected = version if tool == 'qpk' else proof['quickdevice']
         if result.split()[:2] != [tool, expected]:
             raise SystemExit('wrong version for ' + tool)
         if tool == 'qpk' and '[test-key]' in result:
             raise SystemExit('refusing test-key qpk build')
-    profile = subprocess.check_output([binaries/'quickdevice','probe','--no-overlay','--no-metal','--json'])
+    profile = run_tool('the new quickdevice cannot read this machine',
+                       [binaries/'quickdevice','probe','--no-overlay','--no-metal','--json'],
+                       stdout=subprocess.PIPE).stdout
     data = json.loads(profile)
     host_os, arch = target.split('-')
     if (not isinstance(data, dict) or data.get('schema_version') != 1 or
