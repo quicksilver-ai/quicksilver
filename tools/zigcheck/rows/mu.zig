@@ -77,12 +77,20 @@ pub const rows = [_]Row{
     .{
         .id = "MU-4",
         .added_by = "1644-pr12",
-        .scope = &.{ "src/", "tools/zigcheck/", "tests/abi_facts_tests.zig" },
+        .scope = &.{ "src/", "packages/", "tools/zigcheck/", "tests/abi_facts_tests.zig" },
         .owners = &.{
             .{ .path = "src/aot_hook.zig" },
             .{ .path = "tools/zigcheck/rows/mu.zig" },
         },
-        .allow = &.{},
+        .allow = &.{
+            .{
+                .site = .{ .path = "packages/quickgroup-catalog/src/root.zig", .decl = "precompiled_catalog" },
+                .name = "precompiled_catalog.zig",
+                .count = 1,
+                .reason = "quickgroup_catalog package root re-export of precompiled_catalog.zig (#1644 PR 12)",
+                .remover = "none: package root re-export",
+            },
+        },
         .include_tests = true,
         .rule = .{ .strings_match_only_in_owners = .{
             .exact = &.{"aot_hook_impl"},
@@ -174,6 +182,7 @@ test "live rows MU-4 and MU-5: pin aot_hook_impl to src/aot_hook.zig and forbid 
 
     var mu4 = findLiveRow("MU-4") orelse return error.MissingMu4Row;
     mu4.owners = &.{.{ .path = "src/aot_hook.zig" }};
+    mu4.allow = &.{};
     const mu5 = findLiveRow("MU-5") orelse return error.MissingMu5Row;
 
     {
@@ -186,6 +195,18 @@ test "live rows MU-4 and MU-5: pin aot_hook_impl to src/aot_hook.zig and forbid 
         try zc.rules.checkBytes(a, "src/device.zig", "const impl = @import(\"aot_hook_impl\");\n", &single, NO_ALLOW, &st, &r);
         try st.finalize(a, &single, NO_ALLOW, &r);
         try expectSingleFinding(&r, "MU-4", 1, 22, "impl");
+    }
+
+    {
+        const single = [_]zc.Row{mu4};
+        var st = try zc.rules.RunState.init(a, &single, NO_ALLOW);
+        defer st.deinit(a);
+        var r: zc.Report = .{};
+        defer r.deinit(a);
+        try zc.rules.checkBytes(a, "src/aot_hook.zig", "const impl = @import(\"aot_hook_impl\");\n", &single, NO_ALLOW, &st, &r);
+        try zc.rules.checkBytes(a, "packages/quickgroup-catalog/src/compiled_kernels.zig", "const pc = @import(\"precompiled_catalog.zig\");\n", &single, NO_ALLOW, &st, &r);
+        try st.finalize(a, &single, NO_ALLOW, &r);
+        try expectSingleFinding(&r, "MU-4", 1, 20, "pc");
     }
 
     {
