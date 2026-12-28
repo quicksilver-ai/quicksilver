@@ -255,6 +255,19 @@ pub const Context = struct {
         self.hold_ctx.waitForInflightHandlers();
     }
 
+    /// Begins a command buffer on the default queue.
+    ///
+    /// When `unretained` is `true`, the caller keeps all bound buffers and kernels alive until the
+    /// command buffer completes. On the `rdna4_hsa` backend, `unretained = true` also enables
+    /// streaming submission with the following caller contract:
+    /// - The GPU may begin executing dispatches before `commit`; all host-written inputs must be in
+    ///   place before the first launch and must not be modified until the buffer completes.
+    /// - If encoding fails mid-buffer, launches encoded before the failure have already run and any
+    ///   device state they wrote has changed.
+    /// - While the streaming buffer is open, no other buffer may be submitted on the same queue:
+    ///   the same thread fails closed with `Error.CommandBufferCommitFailed`; other threads wait.
+    /// - `beginCommandBuffer(true)` and `commit` (or `release`) must run on the same thread because
+    ///   the stream submission mutex is owned by that thread for the open window.
     pub fn beginCommandBuffer(self: *Context, unretained: bool) Error!CommandBuffer {
         return CommandBuffer.beginWithHoldContext(self.queue, unretained, self.hold_ctx);
     }
