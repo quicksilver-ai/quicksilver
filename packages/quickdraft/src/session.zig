@@ -145,6 +145,9 @@ pub const RoundSessionConfig = struct {
     /// Force drafting every round even when `ladder == null`.
     every_round: bool = false,
     depth_bounds: rounds_mod.DepthBounds = .{},
+    /// The draft choice takes the fewest drafts within this fraction of the best rate (`0 <= tie < 1`).
+    /// `0` takes the best rate: for a model whose round times follow its served rounds.
+    draft_tie: f32 = rounds_mod.ROW_TIE,
     lookup_cfg: lookup_mod.SuffixIndexConfig = .{},
     /// Prompt-copy rule (default `.copy_stats` keeps existing C ABI and whole-block drafters unchanged).
     copy_rule: CopyRule = .copy_stats,
@@ -198,6 +201,7 @@ pub const RoundSession = struct {
     pub fn init(allocator: std.mem.Allocator, cfg: RoundSessionConfig) SessionError!RoundSession {
         cfg.depth_bounds.validate() catch return SessionError.InvalidConfig;
         if (cfg.prompt_len > cfg.context_window) return SessionError.InvalidConfig;
+        if (!(cfg.draft_tie >= 0 and cfg.draft_tie < 1)) return SessionError.InvalidConfig; // refuses NaN
 
         const arm = cfg.sampling.selectArm();
         const prior: f32 = if (arm == .greedy)
@@ -210,7 +214,7 @@ pub const RoundSession = struct {
         else if (cfg.every_round)
             .unconditional_draft
         else if (cfg.ladder) |lad|
-            .{ .controlled = .{ .ladder = lad, .acc = .{ .prior = prior } } }
+            .{ .controlled = .{ .ladder = lad, .acc = .{ .prior = prior }, .draft_tie = cfg.draft_tie } }
         else
             .plain_only;
 
