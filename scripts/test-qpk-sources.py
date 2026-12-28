@@ -20,6 +20,14 @@ data = b"SPDX-License-Identifier: MIT\nsample\n"
 digest = hashlib.sha256(data).hexdigest()
 
 
+def disk_keeps(folder, names):
+    """Whether the disk of `folder` holds all `names` side by side."""
+    probe = Path(tempfile.mkdtemp(dir=folder))
+    for name in names:
+        (probe/name).touch()
+    return len(list(probe.iterdir())) == len(names)
+
+
 class Inputs(unittest.TestCase):
     def setUp(self):
         root = tempfile.TemporaryDirectory()
@@ -202,6 +210,54 @@ class Inputs(unittest.TestCase):
             self.assertEqual((self.project/self.call("path", name)/"data.txt").read_bytes(), data)
         self.call("install", "--offline")
         self.call("verify")
+
+    def test_archive_names_that_a_disk_joins(self):
+        """An archive with two names that are one on many disks is refused on every machine (#2033)."""
+        served = self.lib.parent
+        bodies = {"LICENSE": (self.lib/"LICENSE").read_text()}
+        refused = {"files": ["Data", "data"], "folders": ["Src/a", "src/b"], "mixed": ["Part", "part/a"]}
+        accents = {"accents": ["\u00c9", "\u00e9"], "forms": ["\u00e9", "e\u0301"]}
+        accepted = {"plain": ["Data", "src/data"]}
+        for name, members in (refused | accents | accepted).items():
+            with zipfile.ZipFile(served/f"{name}.zip", "w") as z, tarfile.open(served/f"{name}.tar.gz", "w:gz") as t:
+                for member, body in [*bodies.items(), *((m, m) for m in members)]:
+                    z.writestr(f"pkg/{member}", body)
+                    info = tarfile.TarInfo(f"pkg/{member}")
+                    info.size = len(body.encode())
+                    t.addfile(info, io.BytesIO(body.encode()))
+
+        def serve(*args, **kw):
+            return http.server.SimpleHTTPRequestHandler(*args, directory=served, **kw)
+
+        env = os.environ | {"LC_ALL": "en_US.UTF-8" if os.uname().sysname == "Darwin" else "C.UTF-8"}
+        with http.server.ThreadingHTTPServer(("127.0.0.1", 0), serve) as server:
+            thread = threading.Thread(target=server.serve_forever)
+            thread.start()
+            try:
+                for name, members in (refused | accents | accepted).items():
+                    # tar shows a name with an accent in an escaped form, which qpk refuses.
+                    for suffix in ("zip",) if name in accents else ("zip", "tar.gz"):
+                        archive = served/f"{name}.{suffix}"
+                        spec = f"http://127.0.0.1:{server.server_port}/{archive.name}//pkg"
+                        sha = hashlib.sha256(archive.read_bytes()).hexdigest()
+                        lib = f"{name}_{suffix.replace('.', '_')}"
+                        with self.subTest(archive=archive.name):
+                            r = subprocess.run([qpk, "add", spec, "--name", lib, "--sha256", sha], cwd=self.project,
+                                               env=env, capture_output=True, text=True, timeout=HANG_LIMIT_S)
+                            if name in refused:
+                                self.assertNotEqual(r.returncode, 0)
+                                for shown in {m.partition("/")[0] for m in members}:
+                                    self.assertIn(f"'pkg/{shown}'", r.stderr)
+                            elif name in accents:
+                                self.assertEqual(r.returncode == 0, disk_keeps(served, members), r.stderr[-1500:])
+                            else:
+                                self.assertEqual(r.returncode, 0, r.stderr[-1500:])
+                                installed = self.project/self.call("path", lib)
+                                for m in members:
+                                    self.assertEqual((installed/m).read_text(), m)
+            finally:
+                server.shutdown()
+                thread.join()
 
     def test_archive_default_limits(self):
         """Default limits admit repositories above 4096 entries."""
@@ -717,6 +773,46 @@ class PackageArguments(unittest.TestCase):
                 self.call("install", self.git_package(name, self.declared(f"  kind: {kind}\n", name)))
                 self.assert_installed(section, name)
         self.call("install", "--frozen")
+
+    def test_git_names_that_a_disk_joins(self):
+        """A commit with two names that are one on many disks is refused on every machine (#2033)."""
+        fake = "https://fixture.local/joined.git"
+        self.git_package("joined", self.declared("  kind: lib\n", "joined"), fake)
+        repo = self.root/"joined"
+
+        def git(*args, text=""):
+            return subprocess.run(["git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid", *args],
+                                  cwd=repo, check=True, capture_output=True, text=True, input=text).stdout.strip()
+
+        def commit(*names):
+            # Written to the index only, because this disk may not hold all names.
+            git("read-tree", "HEAD")
+            for name in names:
+                git("update-index", "--add", "--cacheinfo", f"100644,{git('hash-object', '-w', '--stdin', text=name)},{name}")
+            done = git("commit-tree", git("write-tree"), "-p", "HEAD", "-m", "names")
+            # A second commit with the same names in the same second is the same commit.
+            git("update-ref", f"refs/heads/t{done}", done)
+            return done
+
+        base = self.manifest.read_text()
+        clash = ("sub/Data", "sub/data")
+        accents = ("\u00c9", "\u00e9")
+        cases = (
+            ("whole", commit("Data", "data"), "", True),
+            ("accents", commit(*accents), "", not disk_keeps(self.root, accents)),
+            ("folder", commit("sub/a", *clash), "    subdir: sub\n", True),
+            ("folder-beside", commit("sub/a", "other/X", "other/x"), "    subdir: sub\n", False),
+            ("files", commit("sub/a", *clash), "    files: [sub]\n", True),
+            ("files-beside", commit("sub/a", "other/X", "other/x"), "    files: [sub]\n", False),
+        )
+        for name, sha, extra, refused in cases:
+            with self.subTest(case=name):
+                self.manifest.write_text(f"{base}libs:\n  joined:\n    source: git\n    url: {fake}\n    rev: {sha}\n{extra}")
+                r = self.call("lock", reject=refused)
+                if name == "accents":
+                    self.assertEqual("treats some of its names as one" in r.stderr, refused)
+                elif refused:
+                    self.assertRegex(r.stderr, "holds both '(sub/)?Data' and '(sub/)?data'")
 
     def test_install_reads_kind_of_github_package(self):
         spec = self.git_package("hublib", self.declared("  kind: lib\n", "hublib"), "https://github.com/fixture/hublib.git")
