@@ -301,7 +301,9 @@ qpk licenses
 #    manifest, version, pinned dependencies, lock, security scan, --asset archives,
 #    and whether Git can make the version tags. Reads the committed files, and
 #    the installed packages in .quickpack/ for the license check.
-#    Makes no tag, uploads nothing, does not sign and does not test the release key.
+#    A package with a build.zig is built in a temporary copy.
+#    Git stores the tag objects (git mktag), but no tag name points to them.
+#    Uploads nothing and does not sign. With signing on, it checks the format of the release key.
 #    It stops if publish.sign is true and publish.signing_key is not set.
 #    It checks only the --asset archives that you pass, so pass the same ones as for --apply.
 qpk publish --check
@@ -310,6 +312,8 @@ qpk publish --check
 qpk config list
 qpk publish --apply
 ```
+
+`qpk publish --apply --tag-only` does the same checks, then makes only the local version tags. It makes no GitHub release and prints the `git push` command for the new tags. `--remote <name>` names the Git remote of the GitHub repository. The default is `origin`.
 
 ### Sign your releases
 
@@ -367,7 +371,7 @@ ssh-add ~/.ssh/qpk_release_ed25519
 qpk config set publish.signing_key ~/.ssh/qpk_release_ed25519.pub
 ```
 
-Never set a private key file whose first line is not `-----BEGIN OPENSSH PRIVATE KEY-----`. `qpk` then signs with OpenSSL instead of OpenSSH. It gives no error, but users cannot check that signature.
+Never set a private key file whose first line is not `-----BEGIN OPENSSH PRIVATE KEY-----`. Outside `quicksilver-ai`, `qpk publish --check` and `qpk publish --apply` refuse such a key, because only official releases can use an OpenSSL key.
 
 In both cases, turn signing on:
 
