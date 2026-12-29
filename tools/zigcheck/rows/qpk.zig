@@ -581,12 +581,20 @@ pub const rows = [_]Row{
         .added_by = "manifest-reads-back-2054",
         .scope = &.{ "packages/quickpack/src/main.zig", "packages/quickpack/src/project_init.zig" },
         .include_tests = false,
-        .allow = &.{.{
-            .site = .{ .path = "packages/quickpack/src/project_init.zig", .decl = "renderInitManifestAlloc" },
-            .name = "fileTextAlloc",
-            .reason = "writes a new file",
-            .remover = "none: there is no text to keep",
-        }},
+        .allow = &.{
+            .{
+                .site = .{ .path = "packages/quickpack/src/project_init.zig", .decl = "renderInitManifestAlloc" },
+                .name = "fileTextAlloc",
+                .reason = "writes a new file",
+                .remover = "none: there is no text to keep",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/main.zig", .decl = "cmdAdapt" },
+                .name = "fileTextAlloc",
+                .reason = "writes a new file",
+                .remover = "none: there is no text to keep",
+            },
+        },
         .rule = .{ .names_only_in_owners = .{ .names = &.{ .{ .exact = "serialize" }, .{ .exact = "fileTextAlloc" } } } },
     },
     // #2054: only `manifest_edit.write` puts a new text into a project's `quickpack.yaml`.
@@ -613,12 +621,6 @@ pub const rows = [_]Row{
                 .site = .{ .path = "packages/quickpack/src/main.zig", .decl = "cmdInit" },
                 .name = "replaceFile",
                 .reason = "`qpk init --force`: the person asks for a new file",
-                .remover = "none: there is no text to keep",
-            },
-            .{
-                .site = .{ .path = "packages/quickpack/src/adapter.zig", .decl = "writeStandaloneManifest" },
-                .name = "replaceFile",
-                .reason = "`qpk adapt --write` over an old file: the person asks for a new one",
                 .remover = "none: there is no text to keep",
             },
         },

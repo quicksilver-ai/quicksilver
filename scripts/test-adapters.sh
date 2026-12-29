@@ -641,6 +641,13 @@ YAML
   test "$rc" -ne 0 || { echo "qpk adapt --overlay --write did not refuse an existing quickpack.yaml" >&2; cat written.log; exit 1; }
   grep -Fq "already has a 'quickpack.yaml'" written.log || { cat written.log; exit 1; }
   cmp written.before written/quickpack.yaml
+  printf 'entrypoints:\n  cpu:\n    library: l.so\n    target: linux\n    arch: arm64\n' > ../ext-overlays/target.yaml
+  "$qpk" adapt upstream --name target_ov --overlay ../ext-overlays/target.yaml > target-ov.yaml
+  if ! grep -Fq 'target: linux' target-ov.yaml || ! grep -Fq 'arch: arm64' target-ov.yaml; then
+    echo "qpk adapt left out the target and arch of an entrypoint" >&2
+    cat target-ov.yaml
+    exit 1
+  fi
   for bad_ov in \
     "$tmp/adapt-overlay/ext-overlays/sym-header.yaml" \
     "$tmp/adapt-overlay/ext-overlays/sym-include.yaml"

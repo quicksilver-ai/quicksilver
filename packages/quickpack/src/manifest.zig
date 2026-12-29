@@ -1455,6 +1455,19 @@ pub const UnusableFile = struct {
     }
 };
 
+const BACKEND_BUILD_HEAD = "zig build ";
+const BACKEND_BUILD_TAIL = " -Doptimize=ReleaseFast";
+
+test "DepSpec.hasDefaultBackendBuild" {
+    const gpa = std.testing.allocator;
+    var dep = try parseShorthandSpec(gpa, "backend:metal", null, null);
+    defer dep.deinit(gpa);
+    try std.testing.expect(dep.hasDefaultBackendBuild());
+    dep.build_cmd.?.deinit(gpa);
+    dep.build_cmd = try .fromShellAlloc(gpa, "zig build quickmetal");
+    try std.testing.expect(!dep.hasDefaultBackendBuild());
+}
+
 pub const DepSpec = struct {
     name: []u8,
     kind: DepKind = .asset,
@@ -1596,6 +1609,19 @@ pub const DepSpec = struct {
 
     pub fn resolveEntrypoint(self: *const DepSpec, endpoint: []const u8) ?EntrypointSpec {
         return resolveEntrypointFromMap(&self.entrypoints, endpoint);
+    }
+
+    /// Whether the build is the one that the short form `backend:<name>` fills in.
+    pub fn hasDefaultBackendBuild(self: *const DepSpec) bool {
+        if (self.kind != .backend) return false;
+        const command = (self.build_cmd orelse return false).legacyShell() orelse return false;
+        for (backend_catalog.ENTRIES) |entry| {
+            if (command.len == BACKEND_BUILD_HEAD.len + entry.lib_name.len + BACKEND_BUILD_TAIL.len and
+                std.mem.startsWith(u8, command, BACKEND_BUILD_HEAD) and
+                std.mem.startsWith(u8, command[BACKEND_BUILD_HEAD.len..], entry.lib_name) and
+                std.mem.endsWith(u8, command, BACKEND_BUILD_TAIL)) return true;
+        }
+        return false;
     }
 
     /// Whether the declaration names a patch, an adapter file or a shim.
@@ -3250,7 +3276,7 @@ pub fn parseShorthandSpec(
             errdefer a.free(symbol);
             try dep.entrypoints.put(a, ep, .{ .library = lib, .symbol = symbol });
         }
-        const build = try std.fmt.allocPrint(a, "zig build {s} -Doptimize=ReleaseFast", .{entry.lib_name});
+        const build = try std.mem.concat(a, u8, &.{ BACKEND_BUILD_HEAD, entry.lib_name, BACKEND_BUILD_TAIL });
         dep.build_cmd = .{ .direct = .{ .shell = build } };
         dep.sha256 = if (sha_opt) |h| try a.dupe(u8, h) else null;
         return dep;

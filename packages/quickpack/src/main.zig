@@ -1302,7 +1302,9 @@ fn cmdAdapt(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     if (adapted.language) |l| std.debug.print(", language={s}", .{l});
     std.debug.print("\n", .{});
 
-    if (adapted.synthesized_yaml) |yaml_text| {
+    if (adapted.manifest) |*m| {
+        const yaml_text = try m.fileTextAlloc(allocator);
+        defer allocator.free(yaml_text);
         if (write_manifest) {
             const clean_dir = std.mem.trimEnd(u8, dir, "/");
             try activation.checkpoint("pause:before-manifest-create");
@@ -1321,10 +1323,16 @@ fn cmdAdapt(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
                     adapt_lock = try project_lock.acquireWrite(allocator, target_d.fd, fetcher.HISTORY_DIR, hist_disp);
                 }
             }
-            // Only an overlay replaces an existing manifest.
-            if (!try adapter.writeStandaloneManifest(allocator, dir, yaml_text, loaded_ov != null)) {
-                printNativeManifest(dir);
-                return;
+            if (!try adapter.writeStandaloneManifest(allocator, dir, yaml_text)) {
+                if (loaded_ov == null) {
+                    printNativeManifest(dir);
+                    return;
+                }
+                std.debug.print(
+                    "qpk adapt: '{s}' already has a '{s}', and it is not replaced; run the command without --write to see the new one, or remove the file first\n",
+                    .{ dir, manifest.MANIFEST_FILE },
+                );
+                return error.AlreadyExists;
             }
             std.debug.print("qpk adapt: wrote '{s}/{s}' (adapter={s})\n", .{
                 clean_dir,
