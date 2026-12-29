@@ -6924,6 +6924,7 @@ pub fn build(b: *std.Build) void {
             .poison_header = qdev_dep.path("src/c/qs_no_env.h"),
             .cli_filters = filters,
             .test_gate_steps = test_gate_steps.items,
+            .gpu_program_steps = &.{ "gpu-test-build", "gpu-test" },
             .unconfigured_test_paths = unconfigured_test_paths.items,
             .unconfigured_test_filters = &.{},
             .skip_root_dir = zc_handles.skip_root_dir,
