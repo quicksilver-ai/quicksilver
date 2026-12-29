@@ -3975,6 +3975,36 @@ def main():
         assert both_hosts("legacy") == both_lock
         print("PASS T22 (#1807): a closure release with a ready-built archive gives one lock on every machine, and a different quickpack.yaml is refused")
 
+        # T23 (#2090): a release cannot follow each setting of a dependency, and qpk says which.
+        files_note = "qpk: pkg-layout-both: 'docs/extra' under files: is not installed; the archive of the release does not hold it"
+        build_note = "qpk: pkg-layout-both: its build: does not run, because the release has a ready-built archive"
+        for host in ("a", "c"):
+            env = t14_env.copy()
+            env["HOME"] = os.path.join(work, f"t22-closure-{host}-user")
+            env["QUICKPACK_HOME"] = os.path.join(work, f"t22-closure-{host}-home")
+            env.pop("XDG_CONFIG_HOME", None)
+            project = os.path.join(work, f"consumer-t23-{host}")
+            os.makedirs(project)
+            with open(os.path.join(project, "quickpack.yaml"), "w") as f:
+                f.write(
+                    "package:\n  name: c-t23\n  version: 0.1.0\n  license: Apache-2.0\n"
+                    "libs:\n  pkg-layout-both:\n    source: github\n    repo: demo/monorepo\n"
+                    "    subdir: packages/pkg-layout-both\n    version: \"^0.1.0\"\n    build: touch built-by-project\n"
+                    "    files: [packages/pkg-layout-both, packages/pkg-layout-helper, docs/extra]\n"
+                )
+            locked = run_cmd([qpk, "lock", "--endpoint", "cpu"], cwd=project, env=env)
+            assert locked.stderr.count(files_note) == 1, locked.stderr
+            assert locked.stderr.count("under files:") == 1, locked.stderr
+            if host == "a":
+                installed = run_cmd([qpk, "install", "--endpoint", "cpu"], cwd=project, env=env)
+                assert installed.stderr.count(build_note) == 1, installed.stderr
+                assert "qpk lock --from-source" in installed.stderr, installed.stderr
+                slot = os.path.join(project, ".quickpack/libs/pkg-layout-both")
+                assert not os.path.exists(os.path.join(slot, "built-by-project")), "the build ran on a ready-built archive"
+            else:
+                assert build_note not in locked.stderr, locked.stderr
+        print("PASS T23 (#2090): paths under files: that a release does not hold, and a build: that a ready-built archive does not run, are named")
+
         # ── T21 (#1844): 6-path source-archive exact-set-equality owner in --check and --apply ──
         # 21a (Finding #5): supplied --source-archive with extra empty dir refused on --check.
         empty_stage = os.path.join(work, "t21-empty-stage")
