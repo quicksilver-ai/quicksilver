@@ -89,7 +89,15 @@ pub fn parseChatRequest(
     if (tools_opt) |tv| {
         switch (tv) {
             .null => {},
-            .array => |arr| out.has_tools = arr.items.len > 0,
+            .array => |arr| {
+                for (arr.items, 0..) |tool, i| if (tool != .object) return .{ .err = .{
+                    .status = .bad_request,
+                    .message = try std.fmt.allocPrint(arena, "'tools[{d}]' must be an object", .{i}),
+                    .err_type = "invalid_request_error",
+                    .param = "tools",
+                } };
+                out.has_tools = arr.items.len > 0;
+            },
             else => return .{ .err = .{
                 .status = .bad_request,
                 .message = "'tools' must be an array",
