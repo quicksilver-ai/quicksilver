@@ -2547,6 +2547,27 @@ pub const rows = [_]Row{
                 .remover = "none: test-only process control",
             },
             .{
+                .site = .{ .path = "packages/quickserve/src/check_abi.zig", .decl = "Worker.report" },
+                .name = "std.c.alarm",
+                .count = 1,
+                .reason = "gives the next check of the qsrv check-abi child the whole time limit again (#2146)",
+                .remover = "none: child process lifecycle",
+            },
+            .{
+                .site = .{ .path = "packages/quickserve/src/check_abi.zig", .decl = "runWorker" },
+                .name = "std.c.alarm",
+                .count = 1,
+                .reason = "starts the time limit that ends the qsrv check-abi child when a plugin hangs (#2146)",
+                .remover = "none: child process lifecycle",
+            },
+            .{
+                .site = .{ .path = "packages/quickserve/src/check_abi.zig", .decl = "runWorker" },
+                .name = "std.c._exit",
+                .count = 3,
+                .reason = "ends the qsrv check-abi child without the exit handlers of the plugin (#2146)",
+                .remover = "none: child process lifecycle",
+            },
+            .{
                 .site = .{ .path = "packages/quickserve/src/bench_run.zig", .decl = "Running.stop" },
                 .name = "std.posix.kill",
                 .count = 2,

@@ -10,6 +10,7 @@ const fsopen = @import("fsopen");
 const pb = @import("plugin_boundary");
 const qe = @import("quickengine");
 const qd = @import("quickdevice");
+const qsyaml = @import("qsyaml");
 const engine_host = @import("engine_host.zig");
 const recipes = @import("recipes.zig");
 
@@ -100,7 +101,7 @@ pub fn run(io: std.Io, arena: Allocator, self_exe: []const u8, library: []const 
     var lines = std.mem.splitScalar(u8, out, '\n');
     while (checks.items.len < ids.len) {
         const text = lines.next() orelse break;
-        const line = std.json.parseFromSliceLeaky(WorkerLine, arena, text, .{}) catch |err| switch (err) {
+        const line = qsyaml.json.parseFromSliceLeaky(WorkerLine, arena, text, .{}) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => break,
         };

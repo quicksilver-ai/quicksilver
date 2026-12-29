@@ -252,6 +252,13 @@ pub const computed_allow = [_]Allow{
         .remover = "overrides PR 1 (qsyaml)",
     },
     .{
+        .site = .{ .path = "packages/quickengine/src/engine_abi.zig", .decl = "Engine.badSlot" },
+        .name = "@field",
+        .count = 2,
+        .reason = "comptime walk over Engine.required_slots and optional_slots, so that a refusal can name the slot (#2146)",
+        .remover = "none: single-source engine slot lists",
+    },
+    .{
         .site = .{ .path = "packages/quickengine/src/engine_abi.zig", .decl = "missing" },
         .name = "@field",
         .count = 2,
