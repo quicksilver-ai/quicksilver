@@ -280,3 +280,109 @@ test "CUDA driver: the GPU reads and writes pinned memory and memory of the call
     try vt.copyD2H(stream.raw, &magic, file, null, page, 0);
     try std.testing.expectEqualStrings("\x7fELF", &magic);
 }
+
+test "CUDA driver: dynamic shared memory above 48 KiB, thread-block clusters, PDL, and device address" {
+    errdefer std.debug.print("CUDA: {s}\n", .{cuda.vtable.lastError()});
+    var dev = try Device.initBackend(.cuda);
+    defer dev.deinit();
+    var stream = try dev.createStream();
+    defer stream.deinit();
+    const hc = try HoldContext.createForQueue(stream.raw, stream.vt.residencyAdd, stream.vt.residencyRemove, stream.vt.residencyCommit, try dev.ledger());
+    defer hc.destroy();
+    const tt = qs.op_contract.mintTestTicket();
+
+    // 1. Dynamic shared memory above 48 KiB (80,000 bytes) + device address embedded in a by-value struct.
+    const smem_src =
+        \\struct PtrArgs { unsigned long long dst; unsigned n; };
+        \\extern "C" __global__ void big_smem(PtrArgs a) {
+        \\  extern __shared__ unsigned int s[];
+        \\  unsigned i = threadIdx.x;
+        \\  if (i < a.n) {
+        \\    unsigned idx = 19900 + i; // byte offset >= 79600 (> 48 KiB)
+        \\    s[idx] = i * 7 + 3;
+        \\    __syncthreads();
+        \\    ((unsigned int*)a.dst)[i] = s[idx];
+        \\  }
+        \\}
+    ;
+    const smem_cubin = cubinOf(smem_src, "--gpu-architecture=sm_120") catch |err| switch (err) {
+        error.NoNvrtc => return error.SkipZigTest,
+        else => return err,
+    };
+    defer std.testing.allocator.free(smem_cubin);
+    var smem_k = try dev.compileKernel(.cubin, smem_cubin, "big_smem", .fast);
+    defer smem_k.deinit();
+
+    var out_buf = try Buffer.allocDomainWithHoldContext(dev, 64 * @sizeOf(u32), .host_pinned, hc);
+    defer out_buf.deinit();
+    const out_host = out_buf.sliceAs(u32, 64).?;
+    @memset(out_host, 0);
+    const PtrArgs = extern struct { dst: u64, n: u32, _pad: u32 = 0 };
+    const pargs: PtrArgs = .{ .dst = try cuda.bufferDeviceAddress(out_buf), .n = 64 };
+    try expect(pargs.dst != 0);
+    {
+        var cmd = try Command.beginWithHoldContext(stream, false, hc);
+        defer cmd.release();
+        var enc = try cmd.beginCompute();
+        try enc.bindPipeline(tt, smem_k);
+        try enc.setBytes(&pargs, @sizeOf(PtrArgs), 0);
+        try enc.setThreadgroupMemory(80000, 0);
+        try enc.launchThreadgroups(tt, .{ 1, 1, 1 }, .{ 64, 1, 1 });
+        enc.end();
+        _ = try cmd.commitAndWait();
+    }
+    for (out_host, 0..) |v, i| try expectEqual(@as(u32, @intCast(i * 7 + 3)), v);
+
+    // 2. Thread-block cluster (8, 1, 1) + Programmatic Dependent Launch (PDL).
+    const cluster_src =
+        \\extern "C" __global__ void pdl_prod(unsigned int *x) {
+        \\  unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+        \\  if (i < 8) x[i] = i + 100;
+        \\  asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+        \\}
+        \\extern "C" __global__ void cluster_cons(unsigned int *x, unsigned int *y) {
+        \\  asm volatile("griddepcontrol.wait;" ::: "memory");
+        \\  unsigned rank = 0;
+        \\  asm volatile("mov.u32 %0, %%cluster_ctarank;" : "=r"(rank));
+        \\  if (threadIdx.x == 0) y[rank] = x[rank] + rank * 10;
+        \\}
+    ;
+    const cl_cubin = cubinOf(cluster_src, "--gpu-architecture=sm_120") catch |err| switch (err) {
+        error.NoNvrtc => return error.SkipZigTest,
+        else => return err,
+    };
+    defer std.testing.allocator.free(cl_cubin);
+    var prod_k = try dev.compileKernel(.cubin, cl_cubin, "pdl_prod", .fast);
+    defer prod_k.deinit();
+    var cons_k = try dev.compileKernel(.cubin, cl_cubin, "cluster_cons", .fast);
+    defer cons_k.deinit();
+    try cuda.setKernelLaunchAttrs(cons_k, .{
+        .cluster_dim = .{ 8, 1, 1 },
+        .programmatic_dependent_launch = true,
+    });
+    var cl_out = try Buffer.allocDomainWithHoldContext(dev, 8 * @sizeOf(u32), .host_pinned, hc);
+    defer cl_out.deinit();
+    const cl_host = cl_out.sliceAs(u32, 8).?;
+    @memset(cl_host, 0);
+    {
+        var cmd = try Command.beginWithHoldContext(stream, false, hc);
+        defer cmd.release();
+        var enc = try cmd.beginCompute();
+        try enc.bindPipeline(tt, prod_k);
+        try enc.setBufferHeld(out_buf.raw, out_buf.ownerHold().?, 0, 0);
+        try enc.launchThreadgroups(tt, .{ 1, 1, 1 }, .{ 32, 1, 1 });
+        try enc.bindPipeline(tt, cons_k);
+        try enc.setBufferHeld(out_buf.raw, out_buf.ownerHold().?, 0, 0);
+        try enc.setBufferHeld(cl_out.raw, cl_out.ownerHold().?, 0, 1);
+        try enc.launchThreadgroups(tt, .{ 8, 1, 1 }, .{ 32, 1, 1 });
+        enc.end();
+        _ = try cmd.commitAndWait();
+    }
+    for (cl_host, 0..) |v, i| try expectEqual(@as(u32, @intCast(100 + i + i * 10)), v);
+
+    // 3. 2D TMA tensor map encoding (used by GDN mid-chain state tiles).
+    var tma_buf = try Buffer.allocDomainWithHoldContext(dev, 128 * 128 * @sizeOf(f32), .device_local, hc);
+    defer tma_buf.deinit();
+    const tmap = try cuda.encodeTensorMap2D(dev, cuda.CU_TENSOR_MAP_DATA_TYPE_FLOAT32, tma_buf, 0, 128, 128, 128 * 4, 128, 128);
+    try expect(tmap.opaque_words[0] != 0 or tmap.opaque_words[1] != 0);
+}

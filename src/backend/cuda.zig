@@ -3,6 +3,8 @@
 const std = @import("std");
 const math_mode = @import("math_mode");
 const types = @import("../types.zig");
+const device = @import("../device.zig");
+const buffer = @import("../buffer.zig");
 const hal = @import("backend.zig");
 const raw_enc = @import("raw_encoder_vtable");
 const RawEncVt = raw_enc.Table(Error, hal.ReplayCmd, hal.ReplayBind, hal.ReplayPatchTensor);
@@ -295,6 +297,103 @@ fn wrapHost(p: H,ptr: H,len: usize) Error!H {
 }
 fn bufferRetain(p: H) ?H { retain(as(Buffer,p)); return p; }
 fn bufferRelease(p: H) void { release(as(Buffer,p)); }
+fn requireCuda(vt: *const hal.VTable, comptime op: []const u8) Error!void {
+    if (vt.kind != .cuda) return api.fail(error.UnsupportedOperation, "{s} requires a CUDA backend handle", .{op});
+}
+
+fn tensorMapElementBytes(data_type: c_int) ?u64 {
+    return switch (data_type) {
+        api.CU_TENSOR_MAP_DATA_TYPE_UINT8 => 1,
+        api.CU_TENSOR_MAP_DATA_TYPE_UINT16,
+        api.CU_TENSOR_MAP_DATA_TYPE_FLOAT16,
+        api.CU_TENSOR_MAP_DATA_TYPE_BFLOAT16,
+        => 2,
+        api.CU_TENSOR_MAP_DATA_TYPE_UINT32,
+        api.CU_TENSOR_MAP_DATA_TYPE_INT32,
+        api.CU_TENSOR_MAP_DATA_TYPE_FLOAT32,
+        api.CU_TENSOR_MAP_DATA_TYPE_FLOAT32_FTZ,
+        api.CU_TENSOR_MAP_DATA_TYPE_TFLOAT32,
+        api.CU_TENSOR_MAP_DATA_TYPE_TFLOAT32_FTZ,
+        => 4,
+        api.CU_TENSOR_MAP_DATA_TYPE_UINT64,
+        api.CU_TENSOR_MAP_DATA_TYPE_INT64,
+        api.CU_TENSOR_MAP_DATA_TYPE_FLOAT64,
+        => 8,
+        else => null,
+    };
+}
+
+/// Returns the 64-bit CUDA device address of a buffer allocated or wrapped by this backend.
+/// Refuses handles from non-CUDA backends. Used by CUDA executors that embed device pointers
+/// inside by-value kernel parameter structs.
+pub fn bufferDeviceAddress(buf: buffer.Buffer) Error!u64 {
+    try requireCuda(buf.vt, "bufferDeviceAddress");
+    return as(Buffer, buf.raw).addr;
+}
+
+pub const TensorMap = api.TensorMap;
+pub const CU_TENSOR_MAP_DATA_TYPE_UINT8 = api.CU_TENSOR_MAP_DATA_TYPE_UINT8;
+pub const CU_TENSOR_MAP_DATA_TYPE_FLOAT16 = api.CU_TENSOR_MAP_DATA_TYPE_FLOAT16;
+pub const CU_TENSOR_MAP_DATA_TYPE_FLOAT32 = api.CU_TENSOR_MAP_DATA_TYPE_FLOAT32;
+pub const CU_TENSOR_MAP_DATA_TYPE_BFLOAT16 = api.CU_TENSOR_MAP_DATA_TYPE_BFLOAT16;
+
+/// Encodes a 2D Hopper/Blackwell TMA tensor map (`cuTensorMapEncodeTiled`) for a row-major
+/// `[rows][cols]` matrix at `byte_offset` inside `buf` with `row_stride_bytes` between rows
+/// and box `[box_rows][box_cols]`. Refuses non-CUDA handles, cross-device buffers, unknown
+/// data types, and out-of-bounds spans before invoking the driver.
+pub fn encodeTensorMap2D(
+    dev: device.Device,
+    data_type: c_int,
+    buf: buffer.Buffer,
+    byte_offset: usize,
+    cols: u64,
+    rows: u64,
+    row_stride_bytes: u64,
+    box_cols: u32,
+    box_rows: u32,
+) Error!TensorMap {
+    try requireCuda(dev.vt, "encodeTensorMap2D");
+    try requireCuda(buf.vt, "encodeTensorMap2D");
+    const d = as(Device, dev.raw);
+    const b = as(Buffer, buf.raw);
+    if (b.d != d) return api.fail(error.InvalidShape, "encodeTensorMap2D: buffer belongs to a different CUDA device", .{});
+    const elem_bytes = tensorMapElementBytes(data_type) orelse return error.InvalidShape;
+    if (cols == 0 or rows == 0 or box_cols == 0 or box_rows == 0) return error.InvalidShape;
+    const row_bytes = std.math.mul(u64, cols, elem_bytes) catch return error.InvalidShape;
+    if (row_stride_bytes < row_bytes) return error.InvalidShape;
+    const span_rows = std.math.mul(u64, rows - 1, row_stride_bytes) catch return error.InvalidShape;
+    const total_bytes = std.math.add(u64, span_rows, row_bytes) catch return error.InvalidShape;
+    const end_bytes = std.math.add(u64, @as(u64, byte_offset), total_bytes) catch return error.InvalidShape;
+    if (end_bytes > b.len) return error.InvalidShape;
+    const base_addr = std.math.add(u64, b.addr, @as(u64, byte_offset)) catch return error.InvalidShape;
+    if (base_addr == 0) return error.InvalidShape;
+    try d.push();
+    defer d.pop();
+    var map: TensorMap = .{};
+    const dims: [2]u64 = .{ cols, rows };
+    const strides: [1]u64 = .{row_stride_bytes};
+    const box: [2]u32 = .{ box_cols, box_rows };
+    const elem_strides: [2]u32 = .{ 1, 1 };
+    try check(
+        d.cu.cuTensorMapEncodeTiled(
+            &map,
+            data_type,
+            2,
+            base_addr,
+            &dims,
+            &strides,
+            &box,
+            &elem_strides,
+            api.CU_TENSOR_MAP_INTERLEAVE_NONE,
+            api.CU_TENSOR_MAP_SWIZZLE_NONE,
+            api.CU_TENSOR_MAP_L2_PROMOTION_L2_256B,
+            api.CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE,
+        ),
+        "cuTensorMapEncodeTiled",
+        error.InvalidShape,
+    );
+    return map;
+}
 fn copyH2D(p: H, dst: H, _: ?[*]u8, dst_len: usize, off: usize, src: []const u8) Error!void {
     if (off > dst_len or src.len > dst_len - off) return Error.InvalidShape;
     const s = as(Stream,p);
@@ -402,6 +501,21 @@ fn inside(image: []const u8, off: u64, len: u64) bool {
     return off <= image.len and len <= image.len - off;
 }
 
+/// Optional CUDA launch attributes attached to a compiled kernel (thread-block clusters and
+/// Hopper/Blackwell programmatic dependent launch). Kept inside `cuda.zig` so the shared HAL
+/// VTable does not change.
+pub const LaunchAttrs = struct {
+    /// Zero means no cluster launch. Non-zero requires all three axes >= 1 and grid % cluster == 0.
+    cluster_dim: [3]u32 = .{ 0, 0, 0 },
+    /// Sets `CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION = 1` via `cuLaunchKernelEx`.
+    /// Because dependent kernels may begin executing before the prior kernel finishes, any kernel
+    /// launched with this flag MUST execute `griddepcontrol.wait` before reading outputs of the
+    /// preceding kernel.
+    programmatic_dependent_launch: bool = false,
+};
+
+const default_dynamic_shared_limit: u32 = 48 * 1024;
+
 const Kernel = struct {
     refs: Ref = .init(1),
     d: *Device,
@@ -409,13 +523,45 @@ const Kernel = struct {
     function: H,
     argc: usize = 0,
     sizes: [slots]usize = @splat(0),
+    attrs_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER,
+    cluster_dim: [3]u32 = .{ 0, 0, 0 },
+    pdl: bool = false,
+    max_dynamic_shared: std.atomic.Value(u32) = .init(default_dynamic_shared_limit),
     fn destroy(k: *Kernel) void {
         defer release(k.d);
+        _ = std.c.pthread_mutex_destroy(&k.attrs_mu);
         k.d.push() catch return;
         defer k.d.pop();
         k.module.drop();
     }
 };
+
+/// Configures thread-block cluster dimensions and programmatic dependent launch on a compiled
+/// CUDA `Pipeline`. Refuses pipelines from non-CUDA backends.
+pub fn setKernelLaunchAttrs(pipe: device.Pipeline, attrs: LaunchAttrs) Error!void {
+    try requireCuda(pipe.vt, "setKernelLaunchAttrs");
+    const k = as(Kernel, pipe.raw);
+    const cd = attrs.cluster_dim;
+    const any_cd = cd[0] != 0 or cd[1] != 0 or cd[2] != 0;
+    if (any_cd and (cd[0] == 0 or cd[1] == 0 or cd[2] == 0)) return error.InvalidShape;
+    const total = if (any_cd)
+        std.math.mul(u64, std.math.mul(u64, cd[0], cd[1]) catch return error.InvalidShape, cd[2]) catch return error.InvalidShape
+    else
+        0;
+    _ = std.c.pthread_mutex_lock(&k.attrs_mu);
+    defer _ = std.c.pthread_mutex_unlock(&k.attrs_mu);
+    if (total > 8) {
+        try k.d.push();
+        defer k.d.pop();
+        try check(
+            k.d.cu.cuFuncSetAttribute(k.function, api.CU_FUNC_ATTRIBUTE_NON_PORTABLE_CLUSTER_SIZE_ALLOWED, 1),
+            "cuFuncSetAttribute(NON_PORTABLE_CLUSTER_SIZE_ALLOWED)",
+            error.UnsupportedOperation,
+        );
+    }
+    k.cluster_dim = cd;
+    k.pdl = attrs.programmatic_dependent_launch;
+}
 pub fn nvrtcCompileFlags(mode: types.MathMode) Error![]const [*:0]const u8 {
     return (try math_mode.spec(mode, .nvrtc)).c_flags;
 }
@@ -582,10 +728,13 @@ fn waitEvent(p: H,raw: H,value: u64) Error!void {
 // All captured pointers live in the command arena or retained CUDA resources.
 // Even unretained callers get safe lifetimes through completion.
 const Launch = struct {
+    kernel: ?*Kernel,
     function: H,
     grid: [3]u32,
     block: [3]u32,
     shared: u32,
+    cluster_dim: [3]u32 = .{ 0, 0, 0 },
+    pdl: bool = false,
     params: [slots]*const anyopaque,
 };
 const Bindings = struct {
@@ -712,7 +861,7 @@ fn setBytes(p: H,ptr: *const anyopaque,len: usize,slot: u32) void {
 }
 fn setShared(p: H,len: usize,slot: u32) void {
     const c = as(Command,p);
-    if (slot != 0 or len > 0xffffffff) { c.failure = error.UnsupportedOperation; return; }
+    if (slot != 0 or len > std.math.maxInt(c_int)) { c.failure = error.UnsupportedOperation; return; }
     c.bindings.shared = @intCast(len);
 }
 fn launch(p: H,grid: [3]u32,block: [3]u32) void {
@@ -722,7 +871,16 @@ fn launch(p: H,grid: [3]u32,block: [3]u32) void {
     for (grid,block) |g,b| {
         if (g == 0 or b == 0) { c.failure = error.InvalidShape; return; }
     }
-    var item: Launch = .{.function=k.function,.grid=grid,.block=block,.shared=c.bindings.shared,.params=undefined};
+    _ = std.c.pthread_mutex_lock(&k.attrs_mu);
+    const cd = k.cluster_dim;
+    const pdl = k.pdl;
+    _ = std.c.pthread_mutex_unlock(&k.attrs_mu);
+    if (cd[0] != 0) {
+        for (grid, cd) |g, d| {
+            if (g % d != 0) { c.failure = error.InvalidShape; return; }
+        }
+    }
+    var item: Launch = .{.kernel=k,.function=k.function,.grid=grid,.block=block,.shared=c.bindings.shared,.cluster_dim=cd,.pdl=pdl,.params=undefined};
     for (0..k.argc) |i| {
         const arg = c.bindings.args[i];
         if (arg.len != k.sizes[i]) { c.failure = error.InvalidShape; return; }
@@ -746,9 +904,48 @@ fn submit(c: *Command) Error!void {
     defer s.d.pop();
     c.submitted = true;
     for (c.launches.items) |*item| {
+        if (item.kernel) |k| {
+            if (item.shared > k.max_dynamic_shared.load(.acquire)) {
+                _ = std.c.pthread_mutex_lock(&k.attrs_mu);
+                defer _ = std.c.pthread_mutex_unlock(&k.attrs_mu);
+                if (item.shared > k.max_dynamic_shared.load(.acquire)) {
+                    try check(
+                        cu.cuFuncSetAttribute(item.function, api.CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, @intCast(item.shared)),
+                        "cuFuncSetAttribute(MAX_DYNAMIC_SHARED_SIZE_BYTES)",
+                        failed,
+                    );
+                    k.max_dynamic_shared.store(item.shared, .release);
+                }
+            }
+        }
         const g = item.grid;
         const b = item.block;
-        try check(cu.cuLaunchKernel(item.function,g[0],g[1],g[2],b[0],b[1],b[2],item.shared,s.raw,&item.params,null),"cuLaunchKernel",failed);
+        if (item.cluster_dim[0] != 0 or item.pdl) {
+            var attrs: [2]api.LaunchAttribute = .{ .{}, .{} };
+            var n_attrs: u32 = 0;
+            if (item.cluster_dim[0] != 0) {
+                attrs[n_attrs].id = api.CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION;
+                @memcpy(attrs[n_attrs].value[0..12], std.mem.asBytes(&item.cluster_dim));
+                n_attrs += 1;
+            }
+            if (item.pdl) {
+                attrs[n_attrs].id = api.CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION;
+                const one: c_int = 1;
+                @memcpy(attrs[n_attrs].value[0..4], std.mem.asBytes(&one));
+                n_attrs += 1;
+            }
+            const cfg: api.LaunchConfig = .{
+                .grid = g,
+                .block = b,
+                .shared_mem_bytes = item.shared,
+                .stream = s.raw,
+                .attrs = &attrs,
+                .num_attrs = n_attrs,
+            };
+            try check(cu.cuLaunchKernelEx(&cfg, item.function, &item.params, null), "cuLaunchKernelEx", failed);
+        } else {
+            try check(cu.cuLaunchKernel(item.function,g[0],g[1],g[2],b[0],b[1],b[2],item.shared,s.raw,&item.params,null),"cuLaunchKernel",failed);
+        }
     }
     var marker: H = undefined;
     // CU_EVENT_BLOCKING_SYNC | CU_EVENT_DISABLE_TIMING: the completion thread sleeps while it waits.
@@ -834,6 +1031,15 @@ const FakeDriver = struct {
     var sync_status: c_int = 0;
     var launch_status: c_int = 0;
     var launches: u32 = 0;
+    var launches_ex: u32 = 0;
+    var last_cluster: [3]u32 = .{ 0, 0, 0 };
+    var last_pdl: c_int = 0;
+    var last_set_attr: c_int = 0;
+    var last_set_attr_val: c_int = 0;
+    var set_attr_calls: u32 = 0;
+    var tmap_status: c_int = 0;
+    var tmap_calls: u32 = 0;
+    var last_tmap_addr: u64 = 0;
     var events: std.atomic.Value(i32) = .init(0);
     var streams: std.atomic.Value(i32) = .init(0);
     var contexts_released: std.atomic.Value(u32) = .init(0);
@@ -889,6 +1095,15 @@ const FakeDriver = struct {
         sync_status = 0;
         launch_status = 0;
         launches = 0;
+        launches_ex = 0;
+        last_cluster = .{ 0, 0, 0 };
+        last_pdl = 0;
+        last_set_attr = 0;
+        last_set_attr_val = 0;
+        set_attr_calls = 0;
+        tmap_status = 0;
+        tmap_calls = 0;
+        last_tmap_addr = 0;
         stream_syncs = 0;
         contexts_released.store(0,.release);
     }
@@ -910,9 +1125,38 @@ const FakeDriver = struct {
         while (!gate.load(.acquire)) std.Thread.yield() catch {};
         return sync_status;
     }
+    fn setFunctionAttribute(_: H, attr: c_int, value: c_int) callconv(.c) c_int {
+        set_attr_calls += 1;
+        last_set_attr = attr;
+        last_set_attr_val = value;
+        return 0;
+    }
     fn launchKernel(_: H,_: u32,_: u32,_: u32,_: u32,_: u32,_: u32,_: u32,_: H,_: [*]const *const anyopaque,_: ?H) callconv(.c) c_int {
         launches += 1;
         return launch_status;
+    }
+    fn launchKernelEx(cfg: *const api.LaunchConfig, _: H, _: [*]const *const anyopaque, _: ?H) callconv(.c) c_int {
+        launches_ex += 1;
+        last_cluster = .{ 0, 0, 0 };
+        last_pdl = 0;
+        if (cfg.attrs) |attrs| {
+            for (0..cfg.num_attrs) |i| {
+                const a = attrs[i];
+                if (a.id == api.CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION) {
+                    last_cluster = std.mem.bytesToValue([3]u32, a.value[0..12]);
+                } else if (a.id == api.CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION) {
+                    last_pdl = std.mem.bytesToValue(c_int, a.value[0..4]);
+                }
+            }
+        }
+        return launch_status;
+    }
+    fn encodeTensorMapTiled(out: *api.TensorMap, _: c_int, _: u32, addr: u64, _: [*]const u64, _: [*]const u64, _: [*]const u32, _: [*]const u32, _: c_int, _: c_int, _: c_int, _: c_int) callconv(.c) c_int {
+        tmap_calls += 1;
+        last_tmap_addr = addr;
+        if (tmap_status != 0) return tmap_status;
+        out.opaque_words[0] = addr;
+        return 0;
     }
     fn device() !*Device {
         reset();
@@ -929,10 +1173,13 @@ const FakeDriver = struct {
         cu.cuEventRecord = record;
         cu.cuEventSynchronize = syncEvent;
         cu.cuLaunchKernel = launchKernel;
+        cu.cuLaunchKernelEx = launchKernelEx;
+        cu.cuTensorMapEncodeTiled = encodeTensorMapTiled;
         cu.cuModuleLoadData = loadModule;
         cu.cuModuleUnload = unloadModule;
         cu.cuModuleGetFunction = getFunction;
         cu.cuFuncGetAttribute = functionAttribute;
+        cu.cuFuncSetAttribute = setFunctionAttribute;
         cu.cuFuncGetParamInfo = noParams;
         cu.cuMemAlloc_v2 = memAlloc;
         cu.cuMemAllocManaged = memAllocManaged;
@@ -948,7 +1195,7 @@ const FakeDriver = struct {
     }
     /// One launch of a kernel without arguments.
     fn stageLaunch(c: *Command) !void {
-        try c.launches.append(c.arena.allocator(),.{.function=&token,.grid=.{1,1,1},.block=.{1,1,1},.shared=0,.params=undefined});
+        try c.launches.append(c.arena.allocator(),.{.kernel=null,.function=&token,.grid=.{1,1,1},.block=.{1,1,1},.shared=0,.params=undefined});
     }
     /// The completion thread drops the last references, so the test waits for them.
     fn expectAllFreed() !void {
@@ -1245,5 +1492,150 @@ test "cuda: pinned and wrapped host buffers return host pointers, unwind on fail
     try std.testing.expectEqual(@as(i32, 0), FakeDriver.registered_live);
 
     deviceRelease(d);
+    try FakeDriver.expectAllFreed();
+}
+
+fn fakePipeline(vt: *const hal.VTable, raw: H) device.Pipeline {
+    return .{
+        .vt = vt,
+        .raw = raw,
+        .max_tg_threads = 1024,
+        .simd_width = 32,
+        .static_tg_memory_bytes = null,
+        .math_mode = .fast,
+    };
+}
+
+fn fakeDevice(vt: *const hal.VTable, raw: H) device.Device {
+    return .{
+        .vt = vt,
+        .raw = raw,
+        .info = .{},
+        .env = undefined,
+    };
+}
+
+fn fakeBuffer(vt: *const hal.VTable, raw: H, len: usize) buffer.Buffer {
+    return .{
+        .vt = vt,
+        .raw = raw,
+        .ptr = null,
+        .len = len,
+        .domain = .device_local,
+    };
+}
+
+test "cuda: launch attributes route through cuLaunchKernelEx, opt into non-portable clusters > 8, and raise dynamic shared memory above 48 KiB" {
+    const d = try FakeDriver.device();
+    const s = try streamCreate(d);
+    const cubin = fakeCubin(8);
+    const k = try compile(d, .cubin, &cubin, "k_attr", .fast);
+    const kp = fakePipeline(&vtable, k.raw);
+
+    // Non-CUDA pipeline is refused by name before dereferencing raw handle.
+    var non_cuda_vt = vtable;
+    non_cuda_vt.kind = .metal;
+    var dummy_non_cuda: u8 = 0;
+    try std.testing.expectError(error.UnsupportedOperation, setKernelLaunchAttrs(fakePipeline(&non_cuda_vt, &dummy_non_cuda), .{}));
+
+    // Invalid partial cluster dimension is refused.
+    try std.testing.expectError(error.InvalidShape, setKernelLaunchAttrs(kp, .{ .cluster_dim = .{ 8, 0, 1 } }));
+
+    // Portable cluster (8,1,1) + PDL must NOT set NON_PORTABLE_CLUSTER_SIZE_ALLOWED.
+    try setKernelLaunchAttrs(kp, .{ .cluster_dim = .{ 8, 1, 1 }, .programmatic_dependent_launch = true });
+    try std.testing.expectEqual(@as(u32, 0), FakeDriver.set_attr_calls);
+
+    // Non-portable cluster (16,1,1) (> 8 blocks) MUST opt in via cuFuncSetAttribute(14, 1).
+    try setKernelLaunchAttrs(kp, .{ .cluster_dim = .{ 16, 1, 1 } });
+    try std.testing.expectEqual(@as(u32, 1), FakeDriver.set_attr_calls);
+    try std.testing.expectEqual(api.CU_FUNC_ATTRIBUTE_NON_PORTABLE_CLUSTER_SIZE_ALLOWED, FakeDriver.last_set_attr);
+    try std.testing.expectEqual(@as(c_int, 1), FakeDriver.last_set_attr_val);
+
+    // Reset back to cluster (8,1,1) + PDL for launch tests.
+    FakeDriver.set_attr_calls = 0;
+    try setKernelLaunchAttrs(kp, .{ .cluster_dim = .{ 8, 1, 1 }, .programmatic_dependent_launch = true });
+    try std.testing.expectEqual(@as(u32, 0), FakeDriver.set_attr_calls);
+
+    // Grid not divisible by cluster dim is refused.
+    {
+        const c = try cmdBegin(s, false);
+        const enc = try beginCompute(c);
+        setKernel(enc, k.raw);
+        launch(enc, .{ 6, 1, 1 }, .{ 256, 1, 1 });
+        end(enc);
+        try std.testing.expectError(error.InvalidShape, commit(c));
+        cmdRelease(c);
+    }
+
+    // Valid launch raises MAX_DYNAMIC_SHARED_SIZE_BYTES once and calls cuLaunchKernelEx with both attrs.
+    for (0..2) |_| {
+        const c = try cmdBegin(s, false);
+        const enc = try beginCompute(c);
+        setKernel(enc, k.raw);
+        setShared(enc, 80000, 0);
+        launch(enc, .{ 8, 1, 1 }, .{ 256, 1, 1 });
+        end(enc);
+        _ = try commitWait(c, 0);
+    }
+    try std.testing.expectEqual(@as(u32, 0), FakeDriver.launches);
+    try std.testing.expectEqual(@as(u32, 2), FakeDriver.launches_ex);
+    try std.testing.expectEqual([3]u32{ 8, 1, 1 }, FakeDriver.last_cluster);
+    try std.testing.expectEqual(@as(c_int, 1), FakeDriver.last_pdl);
+    try std.testing.expectEqual(@as(u32, 1), FakeDriver.set_attr_calls);
+    try std.testing.expectEqual(api.CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, FakeDriver.last_set_attr);
+    try std.testing.expectEqual(@as(c_int, 80000), FakeDriver.last_set_attr_val);
+
+    kernelRelease(k.raw);
+    streamRelease(s);
+    deviceRelease(d);
+    try FakeDriver.expectAllFreed();
+}
+
+test "cuda: bufferDeviceAddress and encodeTensorMap2D validate backend, device ownership, dtype, stride, and buffer bounds" {
+    const d1 = try FakeDriver.device();
+    const dev1 = fakeDevice(&vtable, d1);
+    const rb1 = try bufferAlloc(d1, 16 * 16 * 4 + 64, .device_local);
+    const b1 = fakeBuffer(&vtable, rb1.raw, rb1.len);
+
+    // Non-CUDA handle refusals.
+    var non_cuda_vt = vtable;
+    non_cuda_vt.kind = .metal;
+    var dummy_non_cuda: u8 = 0;
+    const bad_dev = fakeDevice(&non_cuda_vt, &dummy_non_cuda);
+    const bad_buf = fakeBuffer(&non_cuda_vt, &dummy_non_cuda, 1024);
+    try std.testing.expectError(error.UnsupportedOperation, bufferDeviceAddress(bad_buf));
+    try std.testing.expectError(error.UnsupportedOperation, encodeTensorMap2D(bad_dev, CU_TENSOR_MAP_DATA_TYPE_FLOAT32, b1, 0, 16, 16, 64, 16, 16));
+    try std.testing.expectError(error.UnsupportedOperation, encodeTensorMap2D(dev1, CU_TENSOR_MAP_DATA_TYPE_FLOAT32, bad_buf, 0, 16, 16, 64, 16, 16));
+
+    // Valid device address & valid 2D TMA tensor map with non-zero byte_offset.
+    const addr = try bufferDeviceAddress(b1);
+    try std.testing.expectEqual(@as(u64, 0x1000), addr);
+    const tm = try encodeTensorMap2D(dev1, CU_TENSOR_MAP_DATA_TYPE_FLOAT32, b1, 64, 16, 16, 16 * 4, 16, 16);
+    try std.testing.expectEqual(@as(u64, 0x1040), tm.opaque_words[0]);
+    try std.testing.expectEqual(@as(u32, 1), FakeDriver.tmap_calls);
+    try std.testing.expectEqual(@as(u64, 0x1040), FakeDriver.last_tmap_addr);
+
+    // Unknown data type, zero dimension, stride < cols * elem_bytes, and out-of-bounds span are refused before calling driver.
+    try std.testing.expectError(error.InvalidShape, encodeTensorMap2D(dev1, 99, b1, 0, 16, 16, 64, 16, 16));
+    try std.testing.expectError(error.InvalidShape, encodeTensorMap2D(dev1, CU_TENSOR_MAP_DATA_TYPE_FLOAT32, b1, 0, 0, 16, 64, 16, 16));
+    try std.testing.expectError(error.InvalidShape, encodeTensorMap2D(dev1, CU_TENSOR_MAP_DATA_TYPE_FLOAT32, b1, 0, 16, 16, 60, 16, 16));
+    try std.testing.expectError(error.InvalidShape, encodeTensorMap2D(dev1, CU_TENSOR_MAP_DATA_TYPE_FLOAT32, b1, 68, 16, 16, 64, 16, 16));
+    try std.testing.expectEqual(@as(u32, 1), FakeDriver.tmap_calls);
+
+    // Cross-device buffer is refused before calling driver.
+    var d2_struct = d1.*;
+    d2_struct.refs = .init(1);
+    d2_struct.modules = .empty;
+    const dev2 = fakeDevice(&vtable, &d2_struct);
+    try std.testing.expectError(error.InvalidShape, encodeTensorMap2D(dev2, CU_TENSOR_MAP_DATA_TYPE_FLOAT32, b1, 0, 16, 16, 64, 16, 16));
+    try std.testing.expectEqual(@as(u32, 1), FakeDriver.tmap_calls);
+
+    // Driver failure maps to InvalidShape (not UnsupportedOperation).
+    FakeDriver.tmap_status = 1;
+    try std.testing.expectError(error.InvalidShape, encodeTensorMap2D(dev1, CU_TENSOR_MAP_DATA_TYPE_FLOAT32, b1, 0, 16, 16, 64, 16, 16));
+    try std.testing.expectEqual(@as(u32, 2), FakeDriver.tmap_calls);
+
+    bufferRelease(rb1.raw);
+    deviceRelease(d1);
     try FakeDriver.expectAllFreed();
 }
