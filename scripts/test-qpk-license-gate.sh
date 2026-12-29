@@ -800,6 +800,23 @@ expect_blocked "SCOPE-refresh-keeps-edit" "$notices_dir" "'CITATIONS.md' has cha
 expect_file "SCOPE-refresh-keeps-edit-bytes" "$work/edited-citations.md" "$notices_dir/CITATIONS.md"
 expect_file "SCOPE-refresh-keeps-edit-notices" "$work/committed-notices.md" "$notices_dir/THIRD_PARTY_NOTICES.md"
 
+# The same for a file that git does not have at all: an ignored one, and an untracked one that the settings hide.
+for hidden in ignored untracked; do
+    hidden_dir="$work/scope-refresh-$hidden"
+    make_pub_dep_repo "$hidden_dir" ""
+    git_fixture "$hidden_dir" rm -q --cached THIRD_PARTY_NOTICES.md
+    if [[ "$hidden" == ignored ]]; then
+        printf 'THIRD_PARTY_NOTICES.md\n' >> "$hidden_dir/.gitignore"
+    else
+        git_fixture "$hidden_dir" config status.showUntrackedFiles no
+    fi
+    git_fixture "$hidden_dir" commit -qam "notices are not committed"
+    printf 'my own notices\n' > "$hidden_dir/THIRD_PARTY_NOTICES.md"
+    cp "$hidden_dir/THIRD_PARTY_NOTICES.md" "$work/own-notices.md"
+    expect_blocked "SCOPE-refresh-keeps-$hidden" "$hidden_dir" "'THIRD_PARTY_NOTICES.md' has changes that are not committed" "$qpk" publish --apply --tag-only
+    expect_file "SCOPE-refresh-keeps-$hidden-bytes" "$work/own-notices.md" "$hidden_dir/THIRD_PARTY_NOTICES.md"
+done
+
 # A CITATIONS.md over the limit of 16 MiB cannot be read back, so neither file is written.
 cp "$work/committed-notices.md" "$notices_dir/THIRD_PARTY_NOTICES.md"
 dd if=/dev/zero of="$notices_dir/CITATIONS.md" bs=1048576 count=17 2>/dev/null
