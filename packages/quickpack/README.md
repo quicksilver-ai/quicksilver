@@ -62,12 +62,12 @@ package:
   license: MIT
 ```
 
-Then make a project next to it and add the package. `qpk init` writes into the current folder.
+Then make a project next to it and add the package. `qpk init` sets up the current folder with a starter `quickpack.yaml`, `.gitignore` (ignoring `.quickpack/`, `.qpk-history/`, `.quickpack-adapted.yaml`, and common Zig/OS/editor files; existing `.gitignore` entries, line endings, and file mode are preserved), and `.quickpack/`. Omit `[name]` to default to the current folder name. Pass `--force` to overwrite an existing `quickpack.yaml` and ensure `.gitignore` has the Quickpack entries.
 
 ```sh
 $ mkdir my-app && cd my-app
-$ qpk init my-app
-qpk: initialized 'quickpack.yaml' and '.quickpack/'
+$ qpk init
+qpk: initialized 'quickpack.yaml', '.quickpack/' and '.gitignore'
 
 $ qpk add path:../hello
 qpk: device apple10 "Apple M5 Max" (probed), backend metal; target metal/macos/arm64
@@ -105,7 +105,7 @@ In a project, `qpk add` only downloads. If a package has a build command, run `q
 
 | Command | What it does |
 | --- | --- |
-| `qpk init <name>` | Makes a project in the current folder. |
+| `qpk init [name]` | Sets up a project in the current folder (`quickpack.yaml`, `.gitignore`, `.quickpack/`); defaults `name` to the folder name. |
 | `qpk add <what>`, `qpk remove <name>` | Changes the list in `quickpack.yaml`. In a folder without this file, it changes [the packages of your user](#install-for-your-user). |
 | `qpk lock` | Writes a new lock and downloads the packages. Run it after you edit `quickpack.yaml` by hand. Run `qpk install` afterwards to build them. |
 | `qpk install` | Installs and builds what the lock names, without optional weights. A Git branch, tag or range that the lock does not name stops it with `UnboundEdge`. Run `qpk lock` first. |

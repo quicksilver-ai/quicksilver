@@ -263,6 +263,7 @@ pub const PREFILL_MOE_ROUTE_SPECS = [_]MoeRouteSingleChipSpec{
     .{ .entry = "pf_moe_topk", .kernarg_bytes = 32, .lds_bytes = 0, .workgroup_size = 256, .fixed_grid_wg = 0, .max_chunk = MAX_PREFILL_MOE_ROUTE_CHUNK, .rel_path = "kernels/gfx1151/pf_moe_topk.s", .asm_src = @embedFile("kernels/gfx1151/pf_moe_topk.s") },
     .{ .entry = "k_dec_router_dedup", .kernarg_bytes = 56, .lds_bytes = 128, .workgroup_size = 128, .fixed_grid_wg = 1, .max_chunk = 4, .rel_path = "kernels/gfx1151/k_dec_router_dedup.s", .asm_src = @embedFile("kernels/gfx1151/k_dec_router_dedup.s") },
     .{ .entry = "k_router_dedup_b8", .kernarg_bytes = 56, .lds_bytes = 256, .workgroup_size = 256, .fixed_grid_wg = 1, .max_chunk = 8, .rel_path = "kernels/gfx1151/k_router_dedup_b8.s", .asm_src = @embedFile("kernels/gfx1151/k_router_dedup_b8.s") },
+    .{ .entry = "k_router_dedup_b8", .kernarg_bytes = 56, .lds_bytes = 256, .workgroup_size = 256, .fixed_grid_wg = 1, .max_chunk = 8, .rel_path = "kernels/gfx1201/k_router_dedup_b8.s", .asm_src = @embedFile("kernels/gfx1201/k_router_dedup_b8.s") },
 };
 
 /// Maximum unique experts across a B=8, K=8 decode step (`8 * 8 = 64`).
@@ -949,12 +950,12 @@ pub fn pfMoeCombineRef(
 
 // ── Tests: Manifest, Provenance (all 30 .s blobs + mutants), Group + End-to-End MoE Oracle ──
 
-test "quickgroup-rdna-moe: manifests, 40 contracts (30 dual-chip + 6 plasm63 h16 + 4 route/dec), and provenance + tampered mutants" {
+test "quickgroup-rdna-moe: manifests, 41 contracts (30 dual-chip + 6 plasm63 h16 + 5 route/dec), and provenance + tampered mutants" {
     const a = std.testing.allocator;
     try std.testing.expectEqual(@as(usize, 7), PREFILL_MOE_SPECS.len);
     try std.testing.expectEqual(@as(usize, 8), DECODE_MOE_SPECS.len);
     try std.testing.expectEqual(@as(usize, 6), PREFILL_MOE_H16_SPECS.len);
-    try std.testing.expectEqual(@as(usize, 4), PREFILL_MOE_ROUTE_SPECS.len);
+    try std.testing.expectEqual(@as(usize, 5), PREFILL_MOE_ROUTE_SPECS.len);
 
     var blobs: [(PREFILL_MOE_SPECS.len + DECODE_MOE_SPECS.len) * 2 + PREFILL_MOE_H16_SPECS.len + PREFILL_MOE_ROUTE_SPECS.len]hsaco.ProvenanceBlob = undefined;
     var idx: usize = 0;

@@ -20,7 +20,7 @@ Load this skill whenever installing, updating, resolving, building, verifying, o
 
 | Command | Purpose |
 | --- | --- |
-| `qpk init [name] [--force]` | Initialize `quickpack.yaml` (refuses to overwrite an existing manifest unless `--force`) and `.quickpack/{backends,plugins,bin}/` |
+| `qpk init [name] [--force]` | Initialize `quickpack.yaml` (defaults `name` to the current folder name; `--force` overwrites `quickpack.yaml` and updates `.gitignore`), `.gitignore` (Quickpack + Zig/OS/editor ignores; non-destructively merges missing Quickpack entries while preserving existing bytes, line endings, and file mode), and `.quickpack/{backends,plugins,bin}/` |
 | `qpk add backend:<name>[@ref\|^range]` | Add a modular Quicksilver GPU backend extension. qpk accepts only the shorthands that the [backend status](https://github.com/quicksilver-ai/quicksilver/blob/main/docs/ARCHITECTURE.md#backend-status) table marks "Yes", and refuses the others. The [QuickMetal README](https://github.com/quicksilver-ai/quicksilver/blob/main/packages/backends/quickmetal/README.md#which-revision-qpk-installs) owns the default revision of each `backend:<name>` without `@<ref>` |
 | `qpk add hf://<org>/<repo>[//subdir][@rev][#sha256=<hex>]` | Add Hugging Face model weights (prefer Safetensors / GGUF ONLY) |
 | `qpk add github:<owner>/<repo>[//subdir][@ref\|^range] [--subdir <p>] [--version <r>]` | Add a GitHub kernel plugin, backend, or monorepo subdir (supports SemVer ranges & sparse-checkout) |

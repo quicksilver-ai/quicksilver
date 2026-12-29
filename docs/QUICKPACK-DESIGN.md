@@ -81,6 +81,8 @@ In user scope (detected from `-g`, `$QUICKPACK_HOME/global`, or `.qpk-bin-links.
 
 A build runs in an isolated disposable scratch directory as the calling user, in its own process group, without an operating-system sandbox. qpk kills the group before post-build scanning. It then copies the admitted files into a fresh directory that the build process and any detached child never saw. It scans, hashes and publishes from there. The post-build scan catches leftovers and mistakes; it is not a sandbox, because the user approved the command and it runs with the user's permissions. Its environment holds `PATH`, a few allowlisted variables, the declared adapter variables, and a disposable `HOME` and `TMPDIR` ([tools.zig](../packages/quickpack/src/tools.zig)). [QUICKPACK-SUPPORT.md](QUICKPACK-SUPPORT.md#upgrade-and-recover) gives the approval procedure.
 
+A build starts at the root of the package. A shell command in exactly the form `cd '<folder>' && <command>` starts in that folder instead, and qpk runs only `<command>`. qpk writes this form for a package in a subfolder of its repository, and treats it the same when an author writes it. The folder must be a relative path inside the package without `..`, and no part of it can be a link; if not, the build stops with an error. A leading `./` and a trailing `/` make no difference. The approval and the lock keep the whole text.
+
 **Proposed.**
 
 - Mark a required build that was skipped as incomplete, so that `qpk run` cannot load it. Today `qpk run` checks only the section fingerprint and that each locked package is present ([runner.zig](../packages/quickpack/src/runner.zig)).

@@ -419,7 +419,7 @@ pub const rows = [_]Row{
             .{
                 .site = .{ .path = "packages/quickpack/src/tools.zig", .decl = "SPEC_TABLE" },
                 .name = "minimal",
-                .count = 7,
+                .count = 5,
                 .reason = "EnvPolicy.minimal enum value in child-process tool table",
                 .remover = "none: unrelated enum tag in tools.zig",
             },
@@ -473,7 +473,7 @@ pub const rows = [_]Row{
     .{
         .id = "QPK-MANIFEST-1",
         .added_by = "manifest-reads-back-2054",
-        .scope = &.{"packages/quickpack/src/main.zig"},
+        .scope = &.{ "packages/quickpack/src/main.zig", "packages/quickpack/src/project_init.zig" },
         .include_tests = false,
         .rule = .{ .names_only_in_owners = .{ .names = &.{.{ .exact = "serialize" }} } },
     },
@@ -552,7 +552,7 @@ pub const rows = [_]Row{
                 .remover = "none: makes a view",
             },
             .{
-                .site = .{ .path = "packages/quickpack/src/main.zig", .decl = "cmdInit" },
+                .site = .{ .path = "packages/quickpack/src/project_init.zig", .decl = "renderInitManifestAlloc" },
                 .name = "script_text",
                 .reason = "writes the first script of a new manifest",
                 .remover = "none: writes a manifest",

@@ -3803,6 +3803,10 @@ pub fn build(b: *std.Build) void {
     run_registry_tsan.has_side_effects = true;
     b.step("registry-tsan-test", "Run Registry lifecycle tests under ThreadSanitizer").dependOn(&run_registry_tsan.step);
 
+    const run_core_tsan = b.addRunArtifact(addQsTest(b, "quicksilver-core-tsan-test", qs_tsan_mod, filters));
+    run_core_tsan.has_side_effects = true;
+    b.step("core-tsan-test", "Run core quicksilver unit tests (backends included) under ThreadSanitizer").dependOn(&run_core_tsan.step);
+
     const slice_a_tsan_mod = b.createModule(.{
         .root_source_file = b.path("packages/quickmlx/test/slice_a_epoch_tests.zig"),
         .target = target,

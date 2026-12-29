@@ -7,7 +7,7 @@ Quicksilver has four backends. Only Metal can run a model today:
 | Package | GPU interface | State | `qpk add` |
 | --- | --- | --- | --- |
 | [quickmetal](quickmetal/README.md) | Metal, for Apple GPUs | Works. | `backend:metal` |
-| [quickcuda](quickcuda/README.md) | CUDA, for NVIDIA GPUs | Opens the GPU and compiles kernels, but cannot run them. | `backend:cuda` |
+| [quickcuda](quickcuda/README.md) | CUDA, for NVIDIA GPUs | Opens the GPU, compiles kernels and submits them. Only two operations have a CUDA kernel, so it cannot run a model. | `backend:cuda` |
 | [quickhip](quickhip/README.md) | HIP, for AMD GPUs | Not implemented. | Not accepted |
 | [quickrdna4](quickrdna4/README.md) | HSA, for some AMD GPUs | Opens the GPU and loads compiled kernels, but no operation uses it yet. | Not accepted |
 

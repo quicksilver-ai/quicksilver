@@ -106,6 +106,7 @@ pub const EnvPolicy = enum {
     git_publish_remote,
     gh_release,
     tar_create,
+    tar_read,
     ssh_sign,
     ssh_verify,
     build,
@@ -139,6 +140,8 @@ pub const PurposeSpec = struct {
 
 pub const DEFAULT_STDOUT_CAP: usize = 16 * 1024 * 1024;
 pub const PUBLISH_STDOUT_CAP: usize = 32 * 1024 * 1024;
+/// Every name of a fetched commit must fit; a million files need about this much.
+pub const GIT_LISTING_STDOUT_CAP: usize = 64 * 1024 * 1024;
 pub const STDERR_TAIL_CAP: usize = 8 * 1024;
 pub const MAX_ARCHIVE_LINE_BYTES: usize = 64 * 1024;
 /// The most listing text that qpk keeps for one archive, over all listings of that archive.
@@ -221,7 +224,7 @@ pub const SPEC_TABLE = std.EnumArray(Purpose, PurposeSpec).init(.{
         .kind = .work,
         .env_policy = .git_fetch,
         .uses_hf_secret = false,
-        .stdout_mode = .{ .bytes = DEFAULT_STDOUT_CAP },
+        .stdout_mode = .{ .bytes = GIT_LISTING_STDOUT_CAP },
         .deadline_ms = NON_DOWNLOAD_DEADLINE_MS,
     },
     .git_publish = .{
@@ -299,7 +302,7 @@ pub const SPEC_TABLE = std.EnumArray(Purpose, PurposeSpec).init(.{
     .tar_list = .{
         .tool = "tar",
         .kind = .work,
-        .env_policy = .minimal,
+        .env_policy = .tar_read,
         .uses_hf_secret = false,
         .stdout_mode = .stream_entries,
         .deadline_ms = null,
@@ -315,7 +318,7 @@ pub const SPEC_TABLE = std.EnumArray(Purpose, PurposeSpec).init(.{
     .tar_extract = .{
         .tool = "tar",
         .kind = .work,
-        .env_policy = .minimal,
+        .env_policy = .tar_read,
         .uses_hf_secret = false,
         .stdout_mode = .discard,
         .deadline_ms = null,
@@ -900,6 +903,12 @@ fn buildChildEnv(
         .tar_create => {
             try copyAllowlistedKeys(&env, args.env_lookup, &MINIMAL_ALLOW_KEYS);
             try env.put("COPYFILE_DISABLE", "1");
+        },
+        .tar_read => {
+            try copyAllowlistedKeys(&env, args.env_lookup, &MINIMAL_ALLOW_KEYS);
+            // The tar of a Mac hides members named `._*` and applies them to the file beside them.
+            // One archive gives one tree on every machine, so they are files here as well.
+            try env.put("TAR_READER_OPTIONS", "tar:!mac-ext");
         },
         .ssh_sign => {
             try copyAllowlistedKeys(&env, args.env_lookup, &MINIMAL_ALLOW_KEYS);

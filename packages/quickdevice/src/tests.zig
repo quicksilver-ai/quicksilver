@@ -3651,6 +3651,11 @@ test "#415 (Test 1): round-trip presence over every field in Provenance" {
             var rt = try qd.parseCompleteProfile(a, y, null);
             defer rt.deinit(a);
             try std.testing.expectEqual(qd.profile.Origin.declared, rt.getOrigin(f));
+            // #2021: an overlay reads every key that quickdevice writes.
+            const empty_base: qd.DeviceProfile = .{ .standalone = true };
+            var from_overlay = try qd.yaml.mergeDeclaredYaml(a, &empty_base, y);
+            defer from_overlay.deinit(a);
+            try std.testing.expectEqual(qd.profile.Origin.declared, from_overlay.getOrigin(f));
         }
     }
 
@@ -6578,5 +6583,72 @@ test "resolveDevice (#1817): bad env endpoint and overlay path populate choice_o
         }, &prompt));
         try std.testing.expect(std.mem.indexOf(u8, prompt.message, qd.devmatch.quickdevice_file_env_name) != null);
         try std.testing.expect(std.mem.indexOf(u8, prompt.message, "/tmp/quickdevice.yaml") != null);
+    }
+}
+
+test "#2021: a key that is not read is refused in each overlay file, and the message names the file and the key" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "home/.quickdevice");
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+    const home = try std.fmt.allocPrint(a, "{s}/home", .{root});
+    defer a.free(home);
+    const env_file = try std.fmt.allocPrint(a, "{s}/env.yaml", .{root});
+    defer a.free(env_file);
+
+    // `./quickdevice.yaml` is read from the working directory.
+    const orig_cwd = try std.process.currentPathAlloc(io, a);
+    defer a.free(orig_cwd);
+    const root_z = try a.dupeSentinel(u8, root, 0);
+    defer a.free(root_z);
+    try std.testing.expectEqual(@as(c_int, 0), std.c.chdir(root_z.ptr));
+    defer _ = std.c.chdir(orig_cwd.ptr);
+
+    const Case = struct { text: []const u8, key: []const u8, says: []const u8 };
+    const cases = [_]Case{
+        .{ .text = "recommended_working_set_byte: 68719476736\n", .key = "'recommended_working_set_byte'", .says = "unknown key" },
+        .{ .text = "memory_gb: 64\n", .key = "'memory_gb'", .says = "use vram_gb" },
+        .{ .text = "device: apple-m5\n", .key = "'device'", .says = "use device_id" },
+    };
+    const files = [_]struct { sub_path: []const u8, shown: []const u8 }{
+        .{ .sub_path = "home/.quickdevice/device.yaml", .shown = "/home/.quickdevice/device.yaml'" },
+        .{ .sub_path = "quickdevice.yaml", .shown = "'./quickdevice.yaml'" },
+        .{ .sub_path = "env.yaml", .shown = "/env.yaml'" },
+    };
+    for (files) |file| {
+        for (cases) |c| {
+            try tmp.dir.writeFile(io, .{ .sub_path = file.sub_path, .data = c.text });
+            defer tmp.dir.deleteFile(io, file.sub_path) catch {};
+            var prompt: qd.BackendChoicePrompt = .{};
+            defer prompt.deinit(a);
+            const is_env = std.mem.eql(u8, file.sub_path, "env.yaml");
+            if (qd.resolveDevice(a, io, .{ .probe_options = .{
+                .query_metal = false,
+                .home = home,
+                .overlay_path = if (is_env) env_file else null,
+            } }, &prompt)) |res| {
+                var r = res;
+                r.deinit(a);
+                std.debug.print("accepted {s}: {s}", .{ file.sub_path, c.text });
+                return error.TestUnexpectedResult;
+            } else |err| try std.testing.expect(err == error.InvalidValue or err == error.InvalidYaml);
+            for ([_][]const u8{ file.shown, c.key, c.says }) |want| {
+                if (std.mem.indexOf(u8, prompt.message, want) == null) {
+                    std.debug.print("no {s} in: {s}\n", .{ want, prompt.message });
+                    return error.TestUnexpectedResult;
+                }
+            }
+        }
+    }
+
+    // The C interface gives the same text as its last error.
+    try tmp.dir.writeFile(io, .{ .sub_path = "quickdevice.yaml", .data = cases[0].text });
+    seedStaleError();
+    try std.testing.expect(qd.c_abi.qs_device_probe(qd.c_abi.PROBE_NO_METAL) == null);
+    for ([_][]const u8{ "qs_device_probe: ", "'./quickdevice.yaml'", cases[0].key, "unknown key" }) |want| {
+        try std.testing.expect(std.mem.indexOf(u8, lastErrSlice(), want) != null);
     }
 }
