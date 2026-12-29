@@ -828,6 +828,115 @@ def settings_of_a_package(p: Project) -> None:
     assert r.returncode != 0 and "may not set 'PATH'" in r.stderr, f"install says: {r.stderr.strip()[-300:]}"
 
 
+def changed_shim(p: Project, adapter: str) -> None:
+    """A shim that the project changed is refused like a patch, and a plain install takes it."""
+    p.deps["libs"]["dep"] += adapter
+    p.write()
+    shim = p.dir / "shim.c"
+    shim.write_text("int first;\n")
+    builds = "    build:" in p.deps["libs"]["dep"]
+    if builds:
+        p.ok("approve", "dep")
+    p.ok("install")
+    p.ok("install", "--frozen")
+    p.ok("verify")
+    lock = (p.dir / "quickpack.lock").read_bytes()
+
+    def refused(*args: str) -> None:
+        r = p.run(*args)
+        what = f"qpk {' '.join(args)} with a changed shim"
+        assert r.returncode != 0, f"{what} succeeds"
+        assert "'shim.c'" in r.stderr and "qpk install" in r.stderr, f"{what} says: {r.stderr.strip()[-300:]}"
+        assert (p.dir / "quickpack.lock").read_bytes() == lock, f"{what} changed the lock"
+
+    shim.write_text("int second;\n")
+    refused("verify")
+    refused("install", "--frozen")
+    refused("install", "--offline")
+    p.ok("clean")
+    refused("install", "--frozen")
+    refused("install", "--offline")
+    shim.write_text("int first;\n")
+    p.ok("install", "--offline")
+    shim.write_text("int second;\n")
+    if builds:
+        r = p.run("install")
+        assert r.returncode != 0 and "unapproved build for dep" in r.stderr, "the build of a changed shim needs no approval"
+        p.ok("approve", "dep")
+    p.ok("install")
+    installed = p.file("dep", ".quickpack-shim/shim.c").read_text()
+    assert installed == "int second;\n", f"a plain install keeps the old shim: {installed}"
+    p.ok("verify")
+    p.ok("install", "--frozen")
+
+
+def changed_shim_of_a_folder(p: Project) -> None:
+    p.depend("dep")
+    changed_shim(p, "    build: cp .quickpack-shim/shim.c built.c\n    adapter:\n      kind: overlay\n      shim: shim.c\n")
+    built = p.file("dep", "built.c").read_text()
+    assert built == "int second;\n", f"a plain install did not build again: {built}"
+
+
+def changed_shim_of_a_commit(p: Project) -> None:
+    depend_on_commit(p, p.package("dep"))
+    changed_shim(p, "    adapter:\n      kind: overlay\n      shim: shim.c\n")
+
+
+def changed_shim_in_an_adapter_file(p: Project) -> None:
+    depend_on_commit(p, p.package("dep"))
+    (p.dir / "adapter.yaml").write_text("adapter:\n  kind: overlay\n  shim: shim.c\n")
+    changed_shim(p, "    adapter: adapter.yaml\n")
+
+
+def weight_of_two_models(p: Project, first: str, second: str) -> subprocess.CompletedProcess:
+    """The models `m1` and `m2` declare the weight `w`, each with its own settings."""
+    p.package("w")
+    p.deps["models"] = {}
+    for name, settings in (("m1", first), ("m2", second)):
+        model = p.package(name)
+        with (model / "quickpack.yaml").open("a") as f:
+            f.write(f"  kind: model\nweights:\n  w:\n    source: path\n    optional: true\n{settings}")
+        p.deps["models"][name] = f"    source: path\n    path: {model}\n"
+    p.write()
+    p.ok("install")
+    r = p.run("install", "--weight", "w")
+    assert "Double free" not in r.stderr, "the message comes with a crash: " + messages(r)
+    return r
+
+
+def messages(r: subprocess.CompletedProcess) -> str:
+    """What qpk says, without the stack trace of a debug build."""
+    return " | ".join(line for line in r.stderr.splitlines() if line.startswith(("qpk", "error")))
+
+
+def weight_that_fits_the_second_model(p: Project) -> None:
+    r = weight_of_two_models(p, "    path: ../pkg-w\n    endpoints: [metal]\n", "    path: ../pkg-w\n    endpoints: [cpu]\n")
+    assert r.returncode == 0, messages(r)
+    assert (p.dir / ".quickpack/weights/w/data").exists(), "the weight is not there"
+
+
+def weight_that_fits_the_first_model(p: Project) -> None:
+    """Another path does not matter if that declaration is for another endpoint."""
+    r = weight_of_two_models(p, "    path: ../pkg-w\n    endpoints: [cpu]\n", "    path: ../pkg-m1\n    endpoints: [metal]\n")
+    assert r.returncode == 0, messages(r)
+    assert (p.dir / ".quickpack/weights/w/data").exists(), "the weight is not there"
+
+
+def weight_that_fits_both_models(p: Project) -> None:
+    r = weight_of_two_models(p, "    path: ../pkg-w\n", "    path: ../pkg-w\n    endpoints: [cpu]\n")
+    assert r.returncode == 0, messages(r)
+
+
+def weight_that_two_models_declare_differently(p: Project) -> None:
+    r = weight_of_two_models(p, "    path: ../pkg-w\n", "    path: ../pkg-m1\n")
+    assert r.returncode != 0 and "'m1'" in r.stderr and "'m2'" in r.stderr, messages(r)
+
+
+def weight_that_fits_no_model(p: Project) -> None:
+    r = weight_of_two_models(p, "    path: ../pkg-w\n    endpoints: [metal]\n", "    path: ../pkg-m1\n    endpoints: [cuda]\n")
+    assert r.returncode != 0 and "UnsupportedEndpoint" in r.stderr, messages(r)
+
+
 def publish_needs_the_locked_files(p: Project) -> None:
     depend_on_commit(p, p.package("dep"))
     p.deps["libs"]["dep"] += "    patches: [fix.patch]\n"
@@ -907,6 +1016,14 @@ CASES = (
     unusable_file_of_another_endpoint,
     project_and_package_patch_one_dependency,
     settings_of_a_package,
+    changed_shim_of_a_folder,
+    changed_shim_of_a_commit,
+    changed_shim_in_an_adapter_file,
+    weight_that_fits_the_second_model,
+    weight_that_fits_the_first_model,
+    weight_that_fits_both_models,
+    weight_that_two_models_declare_differently,
+    weight_that_fits_no_model,
     publish_needs_the_locked_files,
 )
 

@@ -28,6 +28,9 @@ import shlex
 import subprocess
 import sys
 
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "ci"))
+import repo_roots  # noqa: E402
+
 REPO_ROOT_DEFAULT = pathlib.Path(__file__).resolve().parent.parent
 EXPECTED_HEADER = "script\trunners\twhen\towner\treason"
 NON_GATE_LIBRARIES = frozenset({"scripts/ci/test-lib.sh"})
@@ -534,7 +537,7 @@ def check_no_curl_retry(repo_root: pathlib.Path, errs: list[str]) -> None:
     """Enforce that no non-test script or package passes `--retry` to `curl` (#1595).
     Apple curl 8.14.1 exits 0 on non-retryable transfer errors whenever `--retry` is set."""
     exts = frozenset({".sh", ".py", ".zig", ".rb", ".yml", ".yaml"})
-    for root_name in ("scripts", "packages", "src", ".github"):
+    for root_name in repo_roots.all_roots():
         base = repo_root / root_name
         if not base.is_dir():
             continue

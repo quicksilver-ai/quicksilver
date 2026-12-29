@@ -2199,7 +2199,10 @@ pub fn resolveVerifiedArchiveForRelease(
     tool_env: tools.EnvLookup,
 ) Error!?SelectedReleaseArchive {
     const meta_asset = release.findAsset("release.json") orelse return null;
-    const sums_asset = release.findAsset("SHA256SUMS") orelse return null;
+    const sums_asset = release.findAsset("SHA256SUMS") orelse {
+        std.debug.print("qpk: release '{s}' of '{s}' is incomplete: 'SHA256SUMS' is not uploaded, so qpk does not use this release\n", .{ release.tag, repo_slug });
+        return null;
+    };
     try validateGithubApiBase(meta_asset.download_url);
     try validateGithubApiBase(sums_asset.download_url);
 

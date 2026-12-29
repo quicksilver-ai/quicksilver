@@ -102,7 +102,7 @@ Install an engine and a weight pack into a project folder with [`qpk`](../quickp
 | `POST /tokenize` | Returns the token ids of the text in `content` as `{"tokens":[…]}`. `add_special` (default `true`) adds the special tokens of the tokenizer. |
 | `GET /health` | Returns `{"status":"ok"}`, or status 503 while the server stops. It never asks for the API key. |
 
-A chat request can name how much the model thinks: `"reasoning_effort"` (for example `"low"`, `"high"` or `"none"`) and `"enable_thinking"` (`true` or `false`). `qsrv` gives them to the chat template in the words that it knows. They win over the same names in `chat_template_kwargs`, which go to the template as they are. Without any of them, the template decides.
+A chat request can name how much the model thinks: `"reasoning_effort"` (for example `"low"`, `"high"` or `"none"`) and `"enable_thinking"` (`true` or `false`). `qsrv` gives them to the chat template in the words that it knows. They win over the same names in `chat_template_kwargs`, which go to the template as they are. Without any of them, the template decides. A request that names no effort gets the template's default, also with `"enable_thinking": true`. For Qwen3.8 and Muse 1.5 this is their highest effort, and `"reasoning_effort"` shortens it.
 
 ### Compare two models
 
@@ -139,6 +139,8 @@ flowchart LR
 
 If several of them fit, `qsrv` asks you on a terminal. In a script it stops and lists them.
 
+**Packages of your user.** In a folder without a `quickpack.yaml`, `qsrv` uses the packages that `qpk install <package>` installed for your user, and prints their folder. The folders above do not count. In a project, only its own packages count. `--engine builtin` does not use the packages of your user.
+
 **Chat template.** It turns the messages of a chat into the text that the model reads. `qsrv` uses the file in `--chat-template`. Without this option, it uses the template of the weight pack, and if the pack has none, the file `chat_template.jinja` of the engine package. The start line `chat template: …` says which one it uses. `qsrv` has no template of its own.
 
 **Recipe.** A recipe is a YAML file with settings for one kind of device, for example the context length. `qsrv` picks the recipe that fits the computer. Recipes come from the engine package and from the folder `recipes/` of your project. A command option replaces the value from a recipe. [RECIPES.md](RECIPES.md) shows how to write one and lists every setting.
@@ -162,7 +164,8 @@ When the server does not start:
 | `engine '…' needs macOS … or newer (this machine runs macOS …)` | The engine library was built for a newer macOS. `qsrv` checks this before it loads the library. Update macOS, or use an engine built for this version. |
 | `failed to open engine '…' (…)` followed by `qsrv: dlopen: …` | The system could not load the library. The second line gives the reason. |
 | `port 8080 is already in use …` | Stop the other server, or pass `--port <port>`. If you have just stopped a `qsrv`, try again after about 30 seconds. |
-| `no --model specified and no '.quickpack/' store found` | Pass `--model <dir>`, or start `qsrv` in a `qpk` project. |
+| `no --model specified and no '.quickpack/' store found` | Pass `--model <dir>`, start `qsrv` in a `qpk` project, or install a model for your user with `qpk install`. |
+| `cannot find your own packages: QUICKPACK_HOME (or HOME) must be a full path without '..'` | Set the variable to a path that begins with `/`. |
 | `weight directory '…' is missing tokenizer.json` | Add the file `tokenizer.json` of the model to the weight pack. |
 | `tiktoken.model needs …` | `tokenizer_config.json` does not say how to use `tiktoken.model`. Add the `tokenizer.json` of the model to the weight pack. |
 | `the model has no chat template …` | `qsrv` runs, but chat requests get the status 501. Start it with `--chat-template <file>`, or use `/v1/completions`. |
