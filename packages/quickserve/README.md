@@ -133,7 +133,7 @@ flowchart LR
     recipe[Recipe for this device] -->|settings| server
 ```
 
-**Engine.** `qsrv` uses the library or package in `--engine`. A value that contains `/` or ends in `.dylib` or `.so` is a library file. A file name without `/` goes to the system's library search, so write a file in the current folder as `./libengine.dylib`. Any other value is the name of a package in `.quickpack/models/`. Without this option, it uses the engine that the project itself builds, and then the one in `.quickpack/models/`. The library must export `qs_engine_plugin_init_v2`, as every library built with quickengine does. `qsrv` also accepts a library that exports only `mlx_serve_engine_v1`.
+**Engine.** `qsrv` uses the library or package in `--engine`. A value that contains `/` or ends in `.dylib` or `.so` is a library file. `qsrv` refuses a file name without `/` with `EngineLoadFailed` and never searches the system's library folders, so write a file in the current folder as `./libengine.dylib`. Any other value is the name of a package in `.quickpack/models/`. Without this option, it uses the engine that the project itself builds, and then the one in `.quickpack/models/`. The library must export `qs_engine_plugin_init_v2`, as every library built with quickengine does. `qsrv` also accepts a library that exports only `mlx_serve_engine_v1`.
 
 **Weight pack.** `qsrv` uses the folder or package in `--model`. Without this option, it uses the one that the recipe names, and then the one in `.quickpack/weights/`.
 

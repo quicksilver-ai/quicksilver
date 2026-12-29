@@ -88,7 +88,10 @@ shasum -a 256 --ignore-missing -c SHA256SUMS
 - It verifies the signature and the archive digest before it unpacks anything, and refuses any runtime `QPK_RELEASE_KEY_SHA256` override or `[test-key]` build of `qpk`.
 - `QPK_INSTALL_DIR` replaces the default install directory, `~/.local/bin`. It must be an absolute path. `qpk` links package commands into the same folder.
 - It adds a line that sources `<install directory>/qpk-env` to a shell start file, as `qpk` does for a user install ([PATH and shell start files](QUICKPACK-DESIGN.md#path-and-shell-start-files)). `--no-modify-path` stops this. So does `QPK_NO_MODIFY_PATH` set to any non-empty value except `0`, `false` or `no`.
+- `--version X.Y.Z` installs that release instead of the newest one.
+- `--release-dir DIR` reads the release files from `DIR`, an offline copy of the same signed release, instead of downloading them. The checks stay the same.
 - `--from-source` builds from `packages/quickpack` inside the unpacked source archive. It needs the Zig version that the installer names (`zig_version`).
+- `--recover` completes or undoes an install that stopped, removes its leftovers, and installs nothing. It takes no other option.
 - It needs Python 3 and OpenSSL, plus curl for remote downloads.
 - On a Mac, the ready-built `qpk` and `quickdevice` need Apple silicon and macOS 15.0 or newer. The installer reads this minimum from the programs, and on an older macOS it stops and names both versions. It also refuses a program that is built for another Apple platform, or that names no platform.
 - When Ctrl-C, Ctrl-\, SIGTERM or SIGHUP stops it, it ends the program that it runs, for example curl or a build, and removes its own staging folder, `.qpk-staging-*` in the install directory. After an end without cleanup, for example SIGKILL, the next install or `--recover` removes the folder. Neither removes the folder of an installer that still runs. Ctrl-Z also stops that program until the installer goes on.

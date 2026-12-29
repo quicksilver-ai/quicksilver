@@ -34,7 +34,7 @@ TurboNAX is the external library of Metal kernels that the Qwen4 plugin uses. It
 | defer | No demonstrated Qwen4 need. Leave unimplemented for now. Includes container helpers, additional indexing, model I/O, distributed execution and the other convolutions. Revisit by workload. |
 | outside-metal | CUDA-specific APIs stay outside the Metal plan. |
 
-Quicksilver also exports local extensions outside the upstream manifest. [check-mlx-abi.sh](../scripts/check-mlx-abi.sh#L51-L52) lists them: `mlx_slice_update_inplace` and `mlx_empty`. Protect them as you protect the `protect-qwen` rows.
+Quicksilver also exports local extensions outside the upstream manifest. [check-mlx-abi.sh](../scripts/check-mlx-abi.sh#L55-L56) lists them: `mlx_slice_update_inplace` and `mlx_empty`. Protect them as you protect the `protect-qwen` rows.
 
 ## Qualifying a model
 

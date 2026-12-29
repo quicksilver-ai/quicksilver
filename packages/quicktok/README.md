@@ -143,4 +143,4 @@ When both `tokenizer.json` and a `.gguf` file exist in `model_dir`, `tokenizer.j
 
 Download the tokenizer code first. Then run `zig build quicktok-test -Dprecompile-metal=false` in the repository root.
 
-quicktok needs [fsopen](../fsopen/README.md), [quickformats](../quickformats/README.md), and the downloaded code. [quickserve](../quickserve/README.md) uses it.
+quicktok needs [fsopen](../fsopen/README.md), [quickformats](../quickformats/README.md), [qsyaml](../qsyaml/README.md), and the downloaded code. [quickserve](../quickserve/README.md) uses it.
