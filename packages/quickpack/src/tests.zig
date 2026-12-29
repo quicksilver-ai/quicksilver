@@ -14532,12 +14532,10 @@ test "E2E Bug 1: HF README.md YAML frontmatter license detection, precedence, an
     try std.testing.expectEqualStrings("GPL-3.0-only", cfrep.block_spdx orelse "");
 }
 
-test "E2E Bug 2: allowEmptyVerifiedSection permits empty global lock while keeping local 0-dep EmptyLockfile" {
-    try std.testing.expect(resolution_mod.allowEmptyVerifiedSection(true, 0, true));
-    try std.testing.expect(!resolution_mod.allowEmptyVerifiedSection(true, 0, false));
-    try std.testing.expect(resolution_mod.allowEmptyVerifiedSection(true, 1, false));
-    try std.testing.expect(!resolution_mod.allowEmptyVerifiedSection(false, 0, true));
-    try std.testing.expect(!resolution_mod.allowEmptyVerifiedSection(false, 1, false));
+test "E2E Bug 2: allowEmptyVerifiedSection permits a resolved lock without packages if the project's file is there" {
+    try std.testing.expect(resolution_mod.allowEmptyVerifiedSection(true, true));
+    try std.testing.expect(!resolution_mod.allowEmptyVerifiedSection(true, false));
+    try std.testing.expect(!resolution_mod.allowEmptyVerifiedSection(false, true));
 }
 
 test "E2E Bug 4: publishLicenseGate skip_project_root applies only in report mode and still audits deps strictly" {
