@@ -905,7 +905,10 @@ fn buildChildEnv(
             try env.put("COPYFILE_DISABLE", "1");
         },
         .tar_read => {
-            try copyAllowlistedKeys(&env, args.env_lookup, &MINIMAL_ALLOW_KEYS);
+            try copyAllowlistedKeys(&env, args.env_lookup, &.{ "PATH", "HOME", "TMPDIR" });
+            // tar prints a non-ASCII name in an escaped form, unless the character set is UTF-8. The language
+            // settings of the user do not reach it: they also change the dates in the listing.
+            try env.put("LC_CTYPE", if (builtin.os.tag == .macos) "en_US.UTF-8" else "C.UTF-8");
             // The tar of a Mac hides members named `._*` and applies them to the file beside them.
             // One archive gives one tree on every machine, so they are files here as well.
             try env.put("TAR_READER_OPTIONS", "tar:!mac-ext");
