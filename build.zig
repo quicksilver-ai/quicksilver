@@ -6878,6 +6878,9 @@ pub fn build(b: *std.Build) void {
                 });
                 pg_extra_named.append(b.allocator, .{ .name = "quickserve", .mod = qs_audit_mod }) catch @panic("OOM");
             }
+            if (qpk_dep_opt) |qpk_dep| {
+                pg_extra_named.append(b.allocator, .{ .name = "quickpack_program", .mod = qpk_dep.module("quickpack_program") }) catch @panic("OOM");
+            }
             if (qsrv_build_opts_mod_opt) |qbo| {
                 pg_extra_named.append(b.allocator, .{ .name = "qsrv_build_opts", .mod = qbo }) catch @panic("OOM");
             }

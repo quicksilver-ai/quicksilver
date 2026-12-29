@@ -1031,6 +1031,7 @@ class CiPathRouterTests(unittest.TestCase):
             "packages/qsyaml/src/qsyaml.zig",
             "packages/qsenv/src/qsenv.zig",
             "packages/quickpack/src/lookup.zig",
+            "packages/quickpack/src/program.zig",
         ):
             with self.subTest(tsan_pkg=tsan_pkg):
                 p_tp = self._decide([tsan_pkg])

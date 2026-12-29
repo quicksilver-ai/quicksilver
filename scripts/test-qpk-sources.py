@@ -585,8 +585,9 @@ class Inputs(unittest.TestCase):
                 if path.is_file():
                     todo += re.findall(r'"\.\./([a-z0-9_]+)', path.read_text())
         self.assertGreater(len(seen), 10)
-        # Only the files of the module that quickserve uses, so not the scanner with its attack samples.
-        self.assertTrue((packages / "quickpack/src/lookup.zig").is_file())
+        # Only the files of the modules that quickserve uses, so not the scanner with its attack samples.
+        for module in ("lookup", "program"):
+            self.assertTrue((packages / f"quickpack/src/{module}.zig").is_file(), module)
         self.assertFalse((packages / "quickpack/src/scanner.zig").exists())
         self.assertTrue((packages.parent / "recipes").is_dir(), "quickserve embeds ../../recipes")
 
