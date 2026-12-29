@@ -25,7 +25,7 @@
 #
 # Hang safety (two layers):
 #   1. Inner per-dispatch timeout inside `qs-rdna-hsa-parity` (`DISPATCH_TIMEOUT_NS = 10s` in
-#      `packages/groups/rdna_hsa_parity_main.zig`): bounds each AQL wait; on timeout it skips
+#      `tools/rdna_hsa_parity_main.zig`): bounds each AQL wait; on timeout it skips
 #      freeing in-flight coarse buffers (preventing DMA use-after-free) and exits 1.
 #   2. Outer per-kernel process timeout (`timeout --signal=TERM --kill-after=5s`, default 60s,
 #      configurable via `--kernel-timeout-sec`): catches hangs in HSA init, load, or KFD wait;

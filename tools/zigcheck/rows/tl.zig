@@ -181,14 +181,14 @@ pub const rows = [_]Row{
                 .remover = "none: dev/build checker tool outside quickpack",
             },
             .{
-                .site = .{ .path = "packages/groups/fusion_zero_overhead_check.zig", .decl = "runCmd" },
+                .site = .{ .path = "tools/fusion_zero_overhead_check.zig", .decl = "runCmd" },
                 .name = "argv",
                 .count = 4,
                 .reason = "zero-overhead IR verification harness runs compiler commands",
                 .remover = "none: test harness tool outside quickpack",
             },
             .{
-                .site = .{ .path = "packages/groups/fusion_zero_overhead_check.zig", .decl = "verifyPinnedMetalToolchain" },
+                .site = .{ .path = "tools/fusion_zero_overhead_check.zig", .decl = "verifyPinnedMetalToolchain" },
                 .name = "argv",
                 .count = 1,
                 .reason = "zero-overhead harness invokes scripts/fetch-pinned.sh --verify",

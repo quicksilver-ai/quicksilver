@@ -5112,7 +5112,7 @@ pub fn build(b: *std.Build) void {
     });
 
     const kg_fusion_zo_mod = b.createModule(.{
-        .root_source_file = b.path("packages/groups/fusion_zero_overhead_check.zig"),
+        .root_source_file = b.path("tools/fusion_zero_overhead_check.zig"),
         .target = b.graph.host,
         .optimize = optimize,
         .imports = &.{
@@ -5166,7 +5166,7 @@ pub fn build(b: *std.Build) void {
     }
     kg_fusion_cpp_mod.addIncludePath(kg_umbrellas_wf.getDirectory());
     kg_fusion_cpp_mod.addCSourceFile(.{
-        .file = b.path("packages/groups/fusion_gen_verify.cpp"),
+        .file = b.path("tools/fusion_gen_verify.cpp"),
         .flags = &.{ "-std=c++14", "-Wall", "-Wextra", "-Werror" },
     });
     const run_kg_fusion_cpp = b.addRunArtifact(b.addExecutable(.{
@@ -5259,7 +5259,8 @@ pub fn build(b: *std.Build) void {
     run_kg_fusion_neg.addDirectoryArg(b.path("packages/groups/common/include"));
     run_kg_fusion_neg.addDirectoryArg(gen_hdr_dir);
     run_kg_fusion_neg.addFileArg(b.path("packages/groups/fusion/test/neg_sig_mismatch.cpp"));
-    run_kg_fusion_neg.addFileArg(b.path("packages/groups/fusion_neg_matrix_hook_mismatch.cpp"));
+    run_kg_fusion_neg.addFileArg(b.path("tools/fusion_neg_matrix_hook_mismatch.cpp"));
+    run_kg_fusion_neg.addDirectoryArg(b.path("packages/groups"));
     _ = run_kg_fusion_neg.addOutputFileArg("neg_check.ok");
 
     const kg_fusion_step = b.step("quickgroup-fusion-test", "Run quickgroup-fusion comptime tree, generated C++14 ABI, and zero-overhead IR tests");
@@ -5532,7 +5533,7 @@ pub fn build(b: *std.Build) void {
 
     // Standalone direct-ROCr HSA parity harness for AMD RDNA kernel groups (#207, #310).
     const rdna_hsa_parity_mod = b.createModule(.{
-        .root_source_file = b.path("packages/groups/rdna_hsa_parity_main.zig"),
+        .root_source_file = b.path("tools/rdna_hsa_parity_main.zig"),
         .target = target,
         .optimize = optimize,
         .link_libc = true,
@@ -5562,7 +5563,7 @@ pub fn build(b: *std.Build) void {
 
     // Standalone direct-ROCr HSA unary transcendental sweep tool for RDNA (#207, #310).
     const rdna_sweep_mod = b.createModule(.{
-        .root_source_file = b.path("packages/groups/rdna_transcendental_sweep_main.zig"),
+        .root_source_file = b.path("tools/rdna_transcendental_sweep_main.zig"),
         .target = target,
         .optimize = optimize,
         .link_libc = true,
