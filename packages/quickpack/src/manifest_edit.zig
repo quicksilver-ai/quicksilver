@@ -110,6 +110,18 @@ pub fn putDep(a: Allocator, m: *Manifest, dep: *DepSpec, own_build: bool) !void 
     try m.addDep(a, dep.*);
 }
 
+/// The fields that `keepSettings` does not simply keep: what the command asks for, and what depends on
+/// the version. A new field of `DepSpec` is kept without a change here.
+const NOT_SIMPLY_KEPT = [_][]const u8{
+    "name",    "kind", "source",           "repo",   "url",       "path",  "subdir",
+    "version", "rev",  "ref_from_default", "sha256", "build_cmd", "files", "pinned_files",
+};
+
+fn isSimplyKept(field: []const u8) bool {
+    for (NOT_SIMPLY_KEPT) |name| if (std.mem.eql(u8, name, field)) return false;
+    return true;
+}
+
 /// Gives `dep` the settings of `old`, except its version and, with `own_build`, its build. The checksum
 /// stays only with the version that it belongs to. A pinned file says also which files to download, so
 /// for another version it is an error, unless the file comes from another repository.
@@ -125,9 +137,9 @@ fn keepSettings(a: Allocator, dep: *DepSpec, old: *const DepSpec, own_build: boo
     };
     var kept = try old.clone(a);
     defer kept.deinit(a);
-    inline for (.{ "archive_limits", "optional", "source_only", "size", "endpoints", "adapter_recipe", "adapter_overlay", "patches", "entrypoints" }) |field| {
+    inline for (@typeInfo(DepSpec).@"struct".field_names) |field| {
         const own = fieldPtr(dep, field);
-        std.mem.swap(@TypeOf(own.*), own, fieldPtr(&kept, field));
+        if (isSimplyKept(field)) std.mem.swap(@TypeOf(own.*), own, fieldPtr(&kept, field));
     }
     if (same_version and dep.sha256 == null) std.mem.swap(?[]u8, &dep.sha256, &kept.sha256);
     if (!own_build) std.mem.swap(@TypeOf(dep.build_cmd), &dep.build_cmd, &kept.build_cmd);
@@ -788,7 +800,7 @@ test "an entry of `dependencies:` stays there beside `assets:`" {
 
 /// Another version of `one` in the manifest of `TEST_FILE`, with a checksum for the old one.
 fn anotherVersion(a: Allocator, spec: []const u8) !Manifest {
-    const text = try std.mem.replaceOwned(u8, a, TEST_FILE, "        tag: v1.0.0\n", "        rev: v1\n        sha256: abababababababababababababababababababababababababababababababab\n");
+    const text = try std.mem.replaceOwned(u8, a, TEST_FILE, "        tag: v1.0.0\n", "        rev: v1\n        sha256: abababababababababababababababababababababababababababababababab\n        citation: A paper\n        bibtex: \"@misc{one}\"\n");
     defer a.free(text);
     var m = try Manifest.parseFromYaml(a, text);
     errdefer m.deinit();
@@ -807,6 +819,8 @@ test "another version of a declared package keeps its settings, and its checksum
         const dep = m.findDepConst("one").?;
         try std.testing.expectEqual(manifest.DepKind.lib, dep.kind);
         try std.testing.expectEqual(@as(usize, 1), dep.patches.items.len);
+        try std.testing.expectEqualStrings("A paper", dep.citation orelse "");
+        try std.testing.expectEqualStrings("@misc{one}", dep.bibtex orelse "");
         try std.testing.expectEqual(case[1], dep.sha256 != null);
     }
 }
@@ -851,6 +865,8 @@ const FULL_FILE =
     \\  standalone: false
     \\  description: "An app: with a colon"
     \\  license: MIT
+    \\  citation: "Authors (2026): An app."
+    \\  bibtex: "@software{app, title={App}}"
     \\licenses:
     \\  check: false
     \\  allow: [MIT]
@@ -877,6 +893,8 @@ const FULL_FILE =
     \\    limits: {entries: 10, bytes: 20}
     \\    source_only: true
     \\    size: 24 GiB
+    \\    citation: "Authors (2026): One."
+    \\    bibtex: "@misc{one, title={One}}"
     \\    endpoints: [cpu, metal]
     \\    adapter:
     \\      kind: cmake
