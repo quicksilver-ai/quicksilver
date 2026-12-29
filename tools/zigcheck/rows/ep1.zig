@@ -146,7 +146,7 @@ pub const rows = [_]Row{
         .scope = &.{
             "packages/groups/fusion/src/",
             "packages/groups/fusion_gen_main.zig",
-            "packages/groups/fusion_zero_overhead_check.zig",
+            "tools/fusion_zero_overhead_check.zig",
         },
         .rule = .{
             .error_path_coverage = .{
@@ -154,7 +154,7 @@ pub const rows = [_]Row{
                 .test_roots = &.{
                     "packages/groups/fusion/src/root.zig",
                     "packages/groups/fusion_gen_main.zig",
-                    "packages/groups/fusion_zero_overhead_check.zig",
+                    "tools/fusion_zero_overhead_check.zig",
                 },
                 .test_support = &.{},
                 .uncovered = &ep1_uncovered.groups_codegen,
