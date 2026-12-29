@@ -362,9 +362,11 @@ pub const COMMANDS = [_]Spec{
         .name = "init",
         .flags = &.{
             .{ .name = "--force", .short = "-f", .value = .none },
+            .{ .name = "--template", .value = .required, .value_hint = "<name>" },
+            .{ .name = "--list-templates", .value = .none },
         },
         .positionals = .{ .names = &.{"[name]"}, .min = 0, .max = 1 },
-        .summary = "Create quickpack.yaml, .gitignore, and .quickpack/ (--force overwrites quickpack.yaml and updates .gitignore)",
+        .summary = "Create quickpack.yaml, .gitignore, and .quickpack/ (--template adds a starter package; --force overwrites the files it creates)",
     },
     .{
         .id = .add,

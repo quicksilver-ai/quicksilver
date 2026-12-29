@@ -638,20 +638,12 @@ pub const rows = [_]Row{
         .rule = .{ .names_only_in_owners = .{ .names = &.{.{ .exact = "writeManifestTracked" }} } },
     },
     // #2054: nobody replaces `quickpack.yaml` past `manifest_edit.write`. `createNewFile` is free: it
-    // never touches a file that exists.
+    // never touches a file that exists. `qpk init --force` writes whole new files with `project_init.writeProjectFile`.
     .{
         .id = "QPK-MANIFEST-3",
         .added_by = "manifest-edit-2054",
         .scope = &.{"packages/quickpack/"},
         .include_tests = false,
-        .allow = &.{
-            .{
-                .site = .{ .path = "packages/quickpack/src/main.zig", .decl = "cmdInit" },
-                .name = "replaceFile",
-                .reason = "`qpk init --force`: the person asks for a new file",
-                .remover = "none: there is no text to keep",
-            },
-        },
         .rule = .{ .no_call_with_arg = .{
             .callees = &.{
                 .{ .name = "replaceFile", .arg_index = 2 },

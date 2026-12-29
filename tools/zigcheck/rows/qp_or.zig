@@ -256,13 +256,6 @@ pub const rows = [_]Row{
                 .remover = "none: lookup package resolution",
             },
             .{
-                .site = .{ .path = "packages/quickpack/src/main.zig", .decl = "cmdInit" },
-                .name = "NotFound",
-                .count = 1,
-                .reason = "allows qpk init to create quickpack.yaml when stat returns fsopen.Error.NotFound",
-                .remover = "optional-read follow-up: migrate to fsopen.statOptional",
-            },
-            .{
                 .site = .{ .path = "packages/quickpack/src/main.zig", .decl = "cmdCitations" },
                 .name = "NotInstalled",
                 .count = 2,
@@ -1235,13 +1228,6 @@ pub const rows = [_]Row{
                 .count = 1,
                 .reason = "#692: store trust verification failure revokes native binary trust so scanner runs",
                 .remover = "none: scan trust revokes store binaries into HIGH findings (#692)",
-            },
-            .{
-                .site = .{ .path = "packages/quickpack/src/main.zig", .decl = "cmdInit" },
-                .name = "switch_arm",
-                .count = 1,
-                .reason = "allows qpk init to create quickpack.yaml when stat returns fsopen.Error.NotFound",
-                .remover = "optional-read follow-up: migrate to fsopen.statOptional",
             },
             .{
                 .site = .{ .path = "packages/quickpack/src/main.zig", .decl = "cmdList" },
