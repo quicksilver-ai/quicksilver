@@ -18,6 +18,7 @@ pub const bench_run = @import("bench_run.zig");
 pub const bench_cool = @import("bench_cool.zig");
 pub const bench_box = @import("bench_box.zig");
 pub const bench_regex = @import("bench_regex.zig");
+pub const kl_eval = @import("kl_eval.zig");
 pub const http_server = @import("http_server.zig");
 pub const recipes = @import("recipes.zig");
 pub const cli = @import("cli.zig");

@@ -108,6 +108,13 @@ fn handleSignal(sig: std.posix.SIG) callconv(.c) void {
     }
 }
 
+/// Set by SIGINT and SIGTERM during `qsrv kl-eval`, which then stops its server and removes its temporary folder.
+var g_kl_cancel: std.atomic.Value(bool) = .init(false);
+
+fn handleKlCancel(_: std.posix.SIG) callconv(.c) void {
+    g_kl_cancel.store(true, .release);
+}
+
 fn signalWatcherMain(read_fd: std.posix.fd_t, srv: *qs.HttpServer) void {
     var buf: [16]u8 = undefined;
     while (true) {
@@ -388,6 +395,42 @@ pub fn main(init: std.process.Init) !void {
                 .drafter = if (b.drafter) |d| std.meta.stringToEnum(qs.bench_run.Drafter, d).? else .none,
             }, &stdout_writer.interface, &stderr_writer.interface) catch |err| {
                 std.debug.print("qsrv bench: stopped ({s})\n", .{@errorName(err)});
+                std.process.exit(1);
+            };
+            return;
+        },
+        .kl_eval => |k| {
+            if (k.help) {
+                std.debug.print("{s}", .{qs.cli.USAGE});
+                return;
+            }
+            const self_exe = self_exe_res catch |err| {
+                std.debug.print("qsrv kl-eval: cannot find the qsrv executable ({s})\n", .{@errorName(err)});
+                std.process.exit(1);
+            };
+            const ref_argv = try k.ref.serverArgv(gpa, self_exe);
+            defer gpa.free(ref_argv);
+            const cand_argv = try k.cand.serverArgv(gpa, self_exe);
+            defer gpa.free(cand_argv);
+            const sa: std.posix.Sigaction = .{
+                .handler = .{ .handler = handleKlCancel },
+                .mask = std.posix.sigemptyset(),
+                .flags = 0,
+            };
+            std.posix.sigaction(std.posix.SIG.INT, &sa, null);
+            std.posix.sigaction(std.posix.SIG.TERM, &sa, null);
+            var why: qs.kl_eval.Refusal = .{};
+            qs.kl_eval.run(io, gpa, .{
+                .ref_argv = ref_argv,
+                .cand_argv = cand_argv,
+                .prompt_file = k.prompt_file,
+                .tokens = k.tokens orelse qs.kl_eval.DEFAULT_TOKENS,
+                .top_k = k.top_k orelse qs.kl_eval.DEFAULT_TOP_K,
+                .json = k.json,
+                .out_path = k.out_path,
+            }, &g_kl_cancel, &stdout_writer.interface, &stderr_writer.interface, &why) catch |err| {
+                const message = if (err == error.Refused) why.message() else @errorName(err);
+                std.debug.print("qsrv kl-eval: no result: {s}\n", .{message});
                 std.process.exit(1);
             };
             return;

@@ -457,6 +457,8 @@ const Watchdog = struct {
     stream: std.Io.net.Stream,
     window_ns: u64,
     deadline_ns: std.atomic.Value(u64),
+    /// Setting it shuts the socket down before the deadline.
+    cancel: ?*const std.atomic.Value(bool) = null,
     done: std.atomic.Value(bool) = .init(false),
     fired: std.atomic.Value(bool) = .init(false),
 
@@ -471,7 +473,7 @@ const Watchdog = struct {
 
     fn run(self: *Watchdog) void {
         while (!self.done.load(.acquire)) {
-            if (nowNs(self.io) >= self.deadline_ns.load(.acquire)) {
+            if (nowNs(self.io) >= self.deadline_ns.load(.acquire) or isSet(self.cancel)) {
                 self.fired.store(true, .release);
                 self.stream.shutdown(self.io, .both) catch {};
                 return;
@@ -560,6 +562,10 @@ fn fail(gpa: Allocator, comptime fmt: []const u8, args: anytype) ![]u8 {
     return std.fmt.allocPrint(gpa, fmt, args);
 }
 
+fn isSet(flag: ?*const std.atomic.Value(bool)) bool {
+    return if (flag) |f| f.load(.acquire) else false;
+}
+
 fn nowNs(io: std.Io) u64 {
     return @intCast(std.Io.Clock.awake.now(io).nanoseconds);
 }
@@ -606,6 +612,157 @@ const Running = struct {
         if (self.guard_thread) |gt| gt.join();
         self.finished = true;
     }
+
+    /// SIGTERM, at most `stop_wait_ms` for the child to close its pipes, then SIGKILL; then reap it and join the
+    /// threads.
+    fn stop(self: *Running, io: std.Io, stop_wait_ms: i64) void {
+        if (self.mem) |m| m.done.store(true, .release);
+        if (self.guard) |g| g.done.store(true, .release);
+        if (self.child.id) |pid| std.posix.kill(pid, .TERM) catch {};
+        var waited: i64 = 0;
+        while (!self.sink.isClosed() and waited < stop_wait_ms) : (waited += 50) sleepMs(io, 50);
+        if (!self.sink.isClosed()) {
+            if (self.child.id) |pid| std.posix.kill(pid, .KILL) catch {};
+        }
+        _ = self.child.wait(io) catch {};
+        for (self.threads) |th| th.join();
+        if (self.mem_thread) |mt| mt.join();
+        if (self.guard_thread) |gt| gt.join();
+        self.finished = true;
+    }
+};
+
+const Started = union(enum) {
+    ok: Running,
+    /// Why there is no child.
+    failed: []u8,
+};
+
+/// Starts the server child `argv` and the two threads that read its log into `sink`.
+fn startChild(io: std.Io, gpa: Allocator, argv: []const []const u8, sink: *LogSink) !Started {
+    var child = std.process.spawn(io, .{
+        .argv = argv,
+        .stdin = .ignore,
+        .stdout = .pipe,
+        .stderr = .pipe,
+    }) catch |err| return .{ .failed = try fail(gpa, "could not start the server ({s})", .{@errorName(err)}) };
+    // The drain threads own the pipes, so that waiting for the child does not close them under a read.
+    const pipes = [2]std.Io.File{ child.stdout.?, child.stderr.? };
+    child.stdout = null;
+    child.stderr = null;
+    sink.open_pipes = 2;
+    var run: Running = .{ .child = child, .sink = sink, .threads = undefined };
+    var started: usize = 0;
+    while (started < 2) : (started += 1) {
+        run.threads[started] = std.Thread.spawn(.{}, drainPipe, .{ io, pipes[started], sink }) catch |err| {
+            var k = started;
+            while (k < 2) : (k += 1) pipes[k].close(io);
+            sink.mu.lockUncancelable(io);
+            sink.open_pipes -= @intCast(2 - started);
+            sink.mu.unlock(io);
+            run.child.kill(io);
+            for (run.threads[0..started]) |t| t.join();
+            return .{ .failed = try fail(gpa, "could not read the server log ({s})", .{@errorName(err)}) };
+        };
+    }
+    return .{ .ok = run };
+}
+
+const Ready = union(enum) {
+    port: u16,
+    /// Why the server is not ready.
+    failed: []u8,
+};
+
+/// Readiness: the listening line, then /health, all within run1's budget counted from the spawn.
+fn waitReady(io: std.Io, gpa: Allocator, sink: *LogSink, t: Timing, t_spawn: u64, mem_phase: ?*std.atomic.Value(MemPhase), cancel: ?*const std.atomic.Value(bool)) !Ready {
+    const budget_ns: u64 = @as(u64, t.health_polls) * @as(u64, @intCast(t.health_sleep_ms + t.health_poll_ms)) * std.time.ns_per_ms;
+    var port: ?u16 = null;
+    var polls: u32 = 0;
+    var next_poll: u64 = 0;
+    while (true) {
+        if (isSet(cancel)) return .{ .failed = try fail(gpa, "interrupted", .{}) };
+        if (port == null) {
+            const snap = try sink.snapshot(gpa);
+            defer gpa.free(snap);
+            port = parseListenPort(snap);
+            if (port != null) if (mem_phase) |mp| mp.store(.prompt, .release);
+        }
+        const now = nowNs(io);
+        if (port) |p| {
+            if (now >= next_poll) {
+                polls += 1;
+                if (healthOk(io, gpa, p, t.health_poll_ms)) return .{ .port = p };
+                if (polls >= t.health_polls) return .{ .failed = try fail(gpa, "/health never answered ok ({d} polls)", .{polls}) };
+                next_poll = nowNs(io) + @as(u64, @intCast(t.health_sleep_ms)) * std.time.ns_per_ms;
+            }
+        }
+        if (now - t_spawn > budget_ns) return .{ .failed = if (port == null)
+            try fail(gpa, "the server logged no 'qsrv: start listening=' line", .{})
+        else
+            try fail(gpa, "/health never answered ok ({d} polls)", .{polls}) };
+        if (sink.isClosed()) return .{ .failed = try fail(gpa, "server died", .{}) };
+        sleepMs(io, 100);
+    }
+}
+
+/// The server flags that every child gets: its fixed model name and a free loopback port.
+const CHILD_FLAGS = [_][]const u8{ "--served-model-name", bench_stream.SERVED_MODEL, "--host", "127.0.0.1", "--port", "0" };
+
+/// A ready qsrv child for a caller that sends its own requests (`qsrv kl-eval`).
+pub const Server = struct {
+    run: Running,
+    port: u16,
+    timing: Timing,
+    cancel: *const std.atomic.Value(bool),
+
+    pub const Failure = struct { why: []u8, log: []u8 };
+    pub const Start = union(enum) { ok: Server, failed: Failure };
+
+    /// `argv` is the executable and its flags, without the flags of `CHILD_FLAGS`. Setting `cancel` ends the start and
+    /// every request.
+    pub fn start(io: std.Io, gpa: Allocator, argv: []const []const u8, timing: Timing, cancel: *const std.atomic.Value(bool)) !Start {
+        const full = try std.mem.concat(gpa, []const u8, &.{ argv, &CHILD_FLAGS });
+        defer gpa.free(full);
+        const sink = try gpa.create(LogSink);
+        sink.* = .{ .gpa = gpa, .io = io };
+        errdefer freeSink(gpa, sink);
+        const t_spawn = nowNs(io);
+        var run = switch (try startChild(io, gpa, full, sink)) {
+            .ok => |r| r,
+            .failed => |why| {
+                freeSink(gpa, sink);
+                return .{ .failed = .{ .why = why, .log = &.{} } };
+            },
+        };
+        errdefer run.abandon(io);
+        switch (try waitReady(io, gpa, sink, timing, t_spawn, null, cancel)) {
+            .port => |p| return .{ .ok = .{ .run = run, .port = p, .timing = timing, .cancel = cancel } },
+            .failed => |why| {
+                errdefer gpa.free(why);
+                run.stop(io, timing.stop_wait_ms);
+                const log = try sink.snapshot(gpa);
+                freeSink(gpa, sink);
+                return .{ .failed = .{ .why = why, .log = log } };
+            },
+        }
+    }
+
+    pub fn post(self: *const Server, io: std.Io, gpa: Allocator, path: []const u8, body: []const u8) Exchange {
+        return exchange(io, gpa, self.port, "POST", path, body, self.timing.request_idle_ms, self.cancel);
+    }
+
+    /// Stops the child and returns its whole log.
+    pub fn stop(self: *Server, io: std.Io, gpa: Allocator) ![]u8 {
+        self.run.stop(io, self.timing.stop_wait_ms);
+        defer freeSink(gpa, self.run.sink);
+        return self.run.sink.snapshot(gpa);
+    }
+
+    fn freeSink(gpa: Allocator, sink: *LogSink) void {
+        sink.buf.deinit(gpa);
+        gpa.destroy(sink);
+    }
 };
 
 /// Runs one fresh server and one request. A run that stops the cell or does not count is `stop` / `invalid`, not an
@@ -633,7 +790,7 @@ pub fn runOne(io: std.Io, gpa: Allocator, spec: RunSpec, progress: anytype) !Run
         try argv.appendSlice(gpa, &.{ "/usr/bin/env", home_word.? });
     }
     try argv.appendSlice(gpa, spec.server_argv);
-    try argv.appendSlice(gpa, &.{ "--served-model-name", bench_stream.SERVED_MODEL, "--host", "127.0.0.1", "--port", "0" });
+    try argv.appendSlice(gpa, &CHILD_FLAGS);
 
     const sink = try gpa.create(LogSink);
     defer gpa.destroy(sink);
@@ -641,35 +798,13 @@ pub fn runOne(io: std.Io, gpa: Allocator, spec: RunSpec, progress: anytype) !Run
     defer sink.buf.deinit(gpa);
 
     const t_spawn = nowNs(io);
-    var child = std.process.spawn(io, .{
-        .argv = argv.items,
-        .stdin = .ignore,
-        .stdout = .pipe,
-        .stderr = .pipe,
-    }) catch |err| {
-        out.stop = try fail(gpa, "could not start the server ({s})", .{@errorName(err)});
-        return out;
-    };
-    // The drain threads own the pipes, so that waiting for the child does not close them under a read.
-    const pipes = [2]std.Io.File{ child.stdout.?, child.stderr.? };
-    child.stdout = null;
-    child.stderr = null;
-    sink.open_pipes = 2;
-    var run: Running = .{ .child = child, .sink = sink, .threads = undefined };
-    var started: usize = 0;
-    while (started < 2) : (started += 1) {
-        run.threads[started] = std.Thread.spawn(.{}, drainPipe, .{ io, pipes[started], sink }) catch |err| {
-            var k = started;
-            while (k < 2) : (k += 1) pipes[k].close(io);
-            sink.mu.lockUncancelable(io);
-            sink.open_pipes -= @intCast(2 - started);
-            sink.mu.unlock(io);
-            run.child.kill(io);
-            for (run.threads[0..started]) |t| t.join();
-            out.stop = try fail(gpa, "could not read the server log ({s})", .{@errorName(err)});
+    var run = switch (try startChild(io, gpa, argv.items, sink)) {
+        .ok => |r| r,
+        .failed => |why| {
+            out.stop = why;
             return out;
-        };
-    }
+        },
+    };
     var mem_phase: std.atomic.Value(MemPhase) = .init(.load);
     defer if (run.mem) |m| {
         m.tsv.deinit(gpa);
@@ -698,44 +833,15 @@ pub fn runOne(io: std.Io, gpa: Allocator, spec: RunSpec, progress: anytype) !Run
         };
     }
 
-    // 2. Readiness: the listening line, then /health, all within run1's budget counted from the spawn.
+    // 2. Readiness.
     progress.state("waiting for /health");
-    const budget_ns: u64 = @as(u64, t.health_polls) * @as(u64, @intCast(t.health_sleep_ms + t.health_poll_ms)) * std.time.ns_per_ms;
-    var port: ?u16 = null;
-    var polls: u32 = 0;
-    var next_poll: u64 = 0;
-    while (true) {
-        if (port == null) {
-            const snap = try sink.snapshot(gpa);
-            defer gpa.free(snap);
-            port = parseListenPort(snap);
-            if (port != null) mem_phase.store(.prompt, .release);
-        }
-        const now = nowNs(io);
-        if (port) |p| {
-            if (now >= next_poll) {
-                polls += 1;
-                if (healthOk(io, gpa, p, t.health_poll_ms)) break;
-                if (polls >= t.health_polls) {
-                    out.stop = try fail(gpa, "/health never answered ok ({d} polls)", .{polls});
-                    return finishRun(io, gpa, &run, t, out);
-                }
-                next_poll = nowNs(io) + @as(u64, @intCast(t.health_sleep_ms)) * std.time.ns_per_ms;
-            }
-        }
-        if (now - t_spawn > budget_ns) {
-            out.stop = if (port == null)
-                try fail(gpa, "the server logged no 'qsrv: start listening=' line", .{})
-            else
-                try fail(gpa, "/health never answered ok ({d} polls)", .{polls});
+    const port = switch (try waitReady(io, gpa, sink, t, t_spawn, &mem_phase, null)) {
+        .port => |p| p,
+        .failed => |why| {
+            out.stop = why;
             return finishRun(io, gpa, &run, t, out);
-        }
-        if (sink.isClosed()) {
-            out.stop = try fail(gpa, "server died", .{});
-            return finishRun(io, gpa, &run, t, out);
-        }
-        sleepMs(io, 100);
-    }
+        },
+    };
     const load_s = @as(f64, @floatFromInt(nowNs(io) - t_spawn)) / 1e9;
 
     // 3. Cool gate (measured runs).
@@ -756,7 +862,7 @@ pub fn runOne(io: std.Io, gpa: Allocator, spec: RunSpec, progress: anytype) !Run
     progress.state("measuring");
     var stream = bench_stream.Stream.init(gpa, 0);
     defer stream.deinit();
-    const sent = sendChat(io, gpa, port.?, spec.body, &stream, t.request_idle_ms, &mem_phase);
+    const sent = sendChat(io, gpa, port, spec.body, &stream, t.request_idle_ms, &mem_phase);
     mem_phase.store(.end, .release);
     // Wall time ends with the stream's last byte, as the harness's client stops its clock when the stream ends.
     const t_end = stream.last_byte_ns orelse nowNs(io);
@@ -806,22 +912,10 @@ pub fn runOne(io: std.Io, gpa: Allocator, spec: RunSpec, progress: anytype) !Run
     return finished;
 }
 
-/// SIGTERM, at most `stop_wait_ms` for the child to close its pipes, then SIGKILL; then reap it and join the threads.
+/// Stops the child and takes its memory timeline and its log.
 fn finishRun(io: std.Io, gpa: Allocator, run: *Running, t: Timing, out: RunOutcome) !RunOutcome {
     var o = out;
-    if (run.mem) |m| m.done.store(true, .release);
-    if (run.guard) |g| g.done.store(true, .release);
-    if (run.child.id) |pid| std.posix.kill(pid, .TERM) catch {};
-    var waited: i64 = 0;
-    while (!run.sink.isClosed() and waited < t.stop_wait_ms) : (waited += 50) sleepMs(io, 50);
-    if (!run.sink.isClosed()) {
-        if (run.child.id) |pid| std.posix.kill(pid, .KILL) catch {};
-    }
-    _ = run.child.wait(io) catch {};
-    for (run.threads) |th| th.join();
-    if (run.mem_thread) |mt| mt.join();
-    if (run.guard_thread) |gt| gt.join();
-    run.finished = true;
+    run.stop(io, t.stop_wait_ms);
     if (run.mem) |m| {
         if (m.tsv.items.len > 0) {
             o.mem_summary = summarizeMemoryTsv(m.tsv.items);
@@ -834,40 +928,64 @@ fn finishRun(io: std.Io, gpa: Allocator, run: *Running, t: Timing, out: RunOutco
 
 /// One /health poll, limited to `limit_ms` (curl -m 2): ready when the body is `{"status":"ok"}`, whatever the status.
 fn healthOk(io: std.Io, gpa: Allocator, port: u16, limit_ms: i64) bool {
+    switch (exchange(io, gpa, port, "GET", "/health", null, limit_ms, null)) {
+        .ok => |reply| {
+            defer gpa.free(reply.body);
+            return healthBodyOk(gpa, reply.body);
+        },
+        .failed => return false,
+    }
+}
+
+pub const Exchange = union(enum) {
+    /// The caller frees `body`.
+    ok: struct { status: u16, body: []u8 },
+    failed: []const u8,
+};
+
+const MAX_REPLY_BYTES: usize = 64 << 20;
+
+/// One request on a connection of its own and its whole reply. It fails after `limit_ms`, or once `cancel` is set.
+fn exchange(io: std.Io, gpa: Allocator, port: u16, method: []const u8, path: []const u8, body: ?[]const u8, limit_ms: i64, cancel: ?*const std.atomic.Value(bool)) Exchange {
     const addr = std.Io.net.IpAddress{ .ip4 = .loopback(port) };
     // No connect timeout: Zig 0.17.1's threaded Io panics on one, and a loopback connect completes or fails at once.
-    // The watchdog limits the poll from here on.
-    const s = addr.connect(io, .{ .mode = .stream }) catch return false;
+    // The watchdog limits the exchange from here on.
+    const s = addr.connect(io, .{ .mode = .stream }) catch |e| return .{ .failed = @errorName(e) };
     defer s.close(io);
     var wd = Watchdog.init(io, s, limit_ms);
-    const wt = std.Thread.spawn(.{}, Watchdog.run, .{&wd}) catch return false;
+    wd.cancel = cancel;
+    const wt = std.Thread.spawn(.{}, Watchdog.run, .{&wd}) catch |e| return .{ .failed = @errorName(e) };
     defer {
         wd.done.store(true, .release);
         wt.join();
     }
-    var wbuf: [256]u8 = undefined;
+    var wbuf: [4096]u8 = undefined;
     var w = s.writer(io, &wbuf);
-    w.interface.print("GET /health HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nConnection: close\r\n\r\n", .{port}) catch return false;
-    w.interface.flush() catch return false;
-    var rbuf: [2048]u8 = undefined;
+    w.interface.print("{s} {s} HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nConnection: close\r\n", .{ method, path, port }) catch |e| return .{ .failed = @errorName(e) };
+    if (body) |b| w.interface.print("Content-Type: application/json\r\nContent-Length: {d}\r\n\r\n{s}", .{ b.len, b }) catch |e| return .{ .failed = @errorName(e) } else w.interface.writeAll("\r\n") catch |e| return .{ .failed = @errorName(e) };
+    w.interface.flush() catch |e| return .{ .failed = @errorName(e) };
+
+    var rbuf: [16384]u8 = undefined;
     var r = s.reader(io, &rbuf);
     var all: std.ArrayList(u8) = .empty;
     defer all.deinit(gpa);
-    while (all.items.len < 65536) {
-        const b = readArrived(&r.interface) orelse break;
-        all.appendSlice(gpa, b) catch return false;
+    while (readArrived(&r.interface)) |b| {
+        if (all.items.len + b.len > MAX_REPLY_BYTES) return .{ .failed = "a reply that is too long" };
+        all.appendSlice(gpa, b) catch return .{ .failed = "OutOfMemory" };
     }
-    if (wd.fired.load(.acquire)) return false;
-    const sep = std.mem.indexOf(u8, all.items, "\r\n\r\n") orelse return false;
+    if (isSet(cancel)) return .{ .failed = "interrupted" };
+    if (wd.fired.load(.acquire)) return .{ .failed = "no reply within the request's time limit" };
+    const sep = std.mem.indexOf(u8, all.items, "\r\n\r\n") orelse return .{ .failed = "the server closed the connection before its response headers" };
     const hdrs = all.items[0..sep];
-    var body_raw = all.items[sep + 4 ..];
+    if (hdrs.len < 12 or !std.mem.startsWith(u8, hdrs, "HTTP/1.")) return .{ .failed = "a malformed status line" };
+    const status = std.fmt.parseInt(u16, hdrs[9..12], 10) catch return .{ .failed = "a malformed status line" };
+    const raw = all.items[sep + 4 ..];
+    const decoded = gpa.alloc(u8, raw.len) catch return .{ .failed = "OutOfMemory" };
+    defer gpa.free(decoded);
     var dec: ChunkedDecoder = .{ .chunked = containsIgnoreCase(hdrs, "transfer-encoding: chunked") };
-    var body_buf: [4096]u8 = undefined;
-    if (dec.chunked) {
-        const step = dec.decode(body_raw, &body_buf) catch return false;
-        body_raw = body_buf[0..step.produced];
-    }
-    return healthBodyOk(gpa, body_raw);
+    const step = dec.decode(raw, decoded) catch return .{ .failed = "a malformed chunked body" };
+    const owned = gpa.dupe(u8, decoded[0..step.produced]) catch return .{ .failed = "OutOfMemory" };
+    return .{ .ok = .{ .status = status, .body = owned } };
 }
 
 pub const SendResult = union(enum) {

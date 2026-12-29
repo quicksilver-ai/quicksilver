@@ -4459,6 +4459,11 @@ pub fn build(b: *std.Build) void {
             run_qsrv_connections.addArtifactArg(qsrv_exe);
             run_qsrv_connections.has_side_effects = true;
             qs_serve_test_step.dependOn(&run_qsrv_connections.step);
+
+            const run_qsrv_kl_eval = b.addSystemCommand(&.{ "scripts/ci/run-test", "scripts/test-qsrv-kl-eval.py" });
+            run_qsrv_kl_eval.addArtifactArg(qsrv_exe);
+            run_qsrv_kl_eval.has_side_effects = true;
+            qs_serve_test_step.dependOn(&run_qsrv_kl_eval.step);
         }
         test_step.dependOn(qs_serve_test_step);
 

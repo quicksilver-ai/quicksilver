@@ -2,6 +2,7 @@
 
 const std = @import("std");
 const http_server = @import("http_server.zig");
+const kl_eval = @import("kl_eval.zig");
 
 pub const DEFAULT_ENGINE: []const u8 = "builtin";
 
@@ -11,6 +12,7 @@ pub const USAGE = std.fmt.comptimePrint(
     \\Usage:
     \\  qsrv [--model <dir|pkg>] [options]
     \\  qsrv bench [--model <dir|pkg>] [--prompts <dir>] [--json <file>] [--runs <dir>] [--sampling <json>] [--settings <json>] [server options]
+    \\  qsrv kl-eval --model <dir|pkg> --ref-model <dir|pkg> [kl-eval options]
     \\  qsrv recipe show [--json] [--recipe <name>] [--variant <name>] [--engine <{s}|pkg|path>]
     \\  qsrv recipe help [same options as recipe show]   (lists the engine's own options)
     \\
@@ -30,6 +32,19 @@ pub const USAGE = std.fmt.comptimePrint(
     \\  bench takes every option below but --host, --port, --served-model-name, --api-key, --max-connections and
     \\  --prompt-logits-dump:
     \\  each run's server listens on 127.0.0.1 and serves the model as "qsrv", the name each request gives.
+    \\
+    \\qsrv kl-eval runs a reference and then a candidate on one short prompt and prints how far the candidate's next-token
+    \\distributions are from the reference's. It is {s}.
+    \\  --model, --ref-model <dir|pkg>  The candidate's and the reference's weights
+    \\  --engine <e>                Engine of the candidate, as below
+    \\  --ref-engine <e>            Engine of the reference (default: the one of --engine)
+    \\  --variant, --ref-variant <name>  A @<variant> serving recipe for one side
+    \\  --engine-options, --ref-engine-options <json>  Engine options for one side
+    \\  --top-k <n>                 Tokens of the reference that are compared one by one (default: {d})
+    \\  --tokens <n>                Prompt tokens, {d} to {d}; n tokens give n - 1 rows (default: {d})
+    \\  --prompt-file <path>        UTF-8 text to use the start of (default: the first built-in bench prompt)
+    \\  --json                      Print JSON
+    \\  --out <path>                Write the JSON to a new file
     \\
     \\Options:
     \\  --model <dir|pkg>           Model directory or installed qpk weight pack (auto-resolved from .quickpack/weights/ if omitted)
@@ -56,6 +71,11 @@ pub const USAGE = std.fmt.comptimePrint(
     \\
 , .{
     DEFAULT_ENGINE,
+    kl_eval.NOTE,
+    kl_eval.DEFAULT_TOP_K,
+    kl_eval.MIN_TOKENS,
+    kl_eval.MAX_TOKENS,
+    kl_eval.DEFAULT_TOKENS,
     DEFAULT_ENGINE,
     DEFAULT_ENGINE,
     http_server.DEFAULT_HOST,
@@ -153,9 +173,93 @@ pub fn benchServerFlags(gpa: std.mem.Allocator, args: []const []const u8) std.me
     return out.toOwnedSlice(gpa);
 }
 
+/// What `qsrv kl-eval` passes to one side's server.
+pub const KlSide = struct {
+    model: ?[]const u8 = null,
+    engine: ?[]const u8 = null,
+    variant: ?[]const u8 = null,
+    engine_options: ?[]const u8 = null,
+
+    pub fn serverArgv(self: KlSide, gpa: std.mem.Allocator, exe: []const u8) std.mem.Allocator.Error![]const []const u8 {
+        var out: std.ArrayList([]const u8) = .empty;
+        errdefer out.deinit(gpa);
+        try out.append(gpa, exe);
+        inline for (.{ "--model", "--engine", "--variant", "--engine-options" }, .{ self.model, self.engine, self.variant, self.engine_options }) |flag, value| {
+            if (value) |v| try out.appendSlice(gpa, &.{ flag, v });
+        }
+        return out.toOwnedSlice(gpa);
+    }
+};
+
+pub const KlEvalArgs = struct {
+    cand: KlSide = .{},
+    ref: KlSide = .{},
+    top_k: ?u32 = null,
+    tokens: ?u32 = null,
+    prompt_file: ?[]const u8 = null,
+    out_path: ?[]const u8 = null,
+    json: bool = false,
+    help: bool = false,
+};
+
+pub fn parseKlEvalArgs(args: []const []const u8) ParseError!KlEvalArgs {
+    var out: KlEvalArgs = .{};
+    const texts = [_]struct { flag: []const u8, slot: *?[]const u8 }{
+        .{ .flag = "--model", .slot = &out.cand.model },
+        .{ .flag = "--engine", .slot = &out.cand.engine },
+        .{ .flag = "--variant", .slot = &out.cand.variant },
+        .{ .flag = "--engine-options", .slot = &out.cand.engine_options },
+        .{ .flag = "--ref-model", .slot = &out.ref.model },
+        .{ .flag = "--ref-engine", .slot = &out.ref.engine },
+        .{ .flag = "--ref-variant", .slot = &out.ref.variant },
+        .{ .flag = "--ref-engine-options", .slot = &out.ref.engine_options },
+        .{ .flag = "--prompt-file", .slot = &out.prompt_file },
+        .{ .flag = "--out", .slot = &out.out_path },
+    };
+    const numbers = [_]struct { flag: []const u8, slot: *?u32, min: u32, max: u32 }{
+        .{ .flag = "--top-k", .slot = &out.top_k, .min = 1, .max = std.math.maxInt(u32) },
+        .{ .flag = "--tokens", .slot = &out.tokens, .min = kl_eval.MIN_TOKENS, .max = kl_eval.MAX_TOKENS },
+    };
+    var i: usize = 0;
+    next: while (i < args.len) : (i += 1) {
+        const arg = args[i];
+        if (std.mem.eql(u8, arg, "-h") or std.mem.eql(u8, arg, "--help")) return .{ .help = true };
+        if (std.mem.eql(u8, arg, "--json")) {
+            if (out.json) return error.DuplicateFlag;
+            out.json = true;
+            continue;
+        }
+        if (!std.mem.startsWith(u8, arg, "--")) return error.UnexpectedPositional;
+        for (texts) |t| {
+            if (!std.mem.eql(u8, arg, t.flag)) continue;
+            if (t.slot.* != null) return error.DuplicateFlag;
+            i += 1;
+            if (i >= args.len) return error.MissingValue;
+            if (args[i].len == 0) return error.InvalidValue;
+            t.slot.* = args[i];
+            continue :next;
+        }
+        for (numbers) |n| {
+            if (!std.mem.eql(u8, arg, n.flag)) continue;
+            if (n.slot.* != null) return error.DuplicateFlag;
+            i += 1;
+            if (i >= args.len) return error.MissingValue;
+            const v = std.fmt.parseInt(u32, args[i], 10) catch return error.InvalidValue;
+            if (v < n.min or v > n.max) return error.InvalidValue;
+            n.slot.* = v;
+            continue :next;
+        }
+        return error.UnknownFlag;
+    }
+    if (out.cand.model == null or out.ref.model == null) return error.MissingModel;
+    if (out.ref.engine == null) out.ref.engine = out.cand.engine;
+    return out;
+}
+
 pub const Command = union(enum) {
     serve: CliArgs,
     bench: BenchArgs,
+    kl_eval: KlEvalArgs,
     recipe_show: RecipeShowArgs,
     recipe_help: RecipeShowArgs,
     version,
@@ -177,7 +281,7 @@ pub fn formatVersionLine(buf: []u8, version: []const u8, git_commit: []const u8)
     return std.fmt.bufPrint(buf, "qsrv {s} ({s})\n", .{ version, git_commit });
 }
 
-/// Dispatch `qsrv --version`, `qsrv recipe show`, `qsrv recipe help` and `qsrv bench` BEFORE regular serve flag parsing (#824).
+/// Dispatch `qsrv --version`, `qsrv recipe show`, `qsrv recipe help`, `qsrv bench` and `qsrv kl-eval` BEFORE regular serve flag parsing (#824).
 pub fn parseCommand(args: []const []const u8) ParseError!Command {
     if (args.len >= 1 and (std.mem.eql(u8, args[0], "--version") or std.mem.eql(u8, args[0], "-V") or std.mem.eql(u8, args[0], "version"))) {
         if (args.len != 1) return error.UnexpectedPositional;
@@ -194,6 +298,9 @@ pub fn parseCommand(args: []const []const u8) ParseError!Command {
     }
     if (args.len >= 1 and std.mem.eql(u8, args[0], "bench")) {
         return .{ .bench = try parseBenchArgs(args[1..]) };
+    }
+    if (args.len >= 1 and std.mem.eql(u8, args[0], "kl-eval")) {
+        return .{ .kl_eval = try parseKlEvalArgs(args[1..]) };
     }
     return .{ .serve = try parseArgs(args) };
 }

@@ -90,6 +90,7 @@ Install an engine and a weight pack into a project folder with [`qpk`](../quickp
 | `qsrv recipe show` | Prints the detected device and every setting with its source. It loads no model. `--json` prints JSON. |
 | `qsrv recipe help` | Lists the engine's own options, with the value that each one has now. It loads the engine library, but no model. `--json` prints JSON. |
 | `qsrv bench [--prompts <dir>] [--json <file>]` | Runs the shared test harness's standard cell on the model, by the harness's method: a fresh server for each run, one unmeasured run per prompt, then each prompt twice after the machine cools to 40 °C. It prints prefill, decode, TTFT, wall time, hit rate and peak memory for each prompt and their average, and writes every run to `bench.json`. The built-in prompts are the harness's three standard prompts (`src/bench_prompts/`). A folder of your own needs `order.txt`, `SHA256SUMS` and one JSON chat request per file. macOS only for now. Compare `qsrv bench` numbers only with each other: on the same build its first token came about 22 ms later than under the shared harness, so prefill reads about 2.4 % lower for a prompt of about 17.7K tokens (#1763); speed decisions use the harness. |
+| `qsrv kl-eval --model <dir> --ref-model <dir>` | Shows how far a changed engine or weight pack moves the next-token probabilities. See [Compare two models](#compare-two-models). |
 | `qsrv --help` | Lists every option. |
 
 | Route | What it does |
@@ -100,6 +101,24 @@ Install an engine and a weight pack into a project folder with [`qpk`](../quickp
 | `GET /v1/models/{id}` | Describes the loaded model, if `{id}` is its name. Another name gets status 404. |
 | `POST /tokenize` | Returns the token ids of the text in `content` as `{"tokens":[…]}`. `add_special` (default `true`) adds the special tokens of the tokenizer. |
 | `GET /health` | Returns `{"status":"ok"}`, or status 503 while the server stops. It never asks for the API key. |
+
+### Compare two models
+
+`qsrv kl-eval` is a quick check for authors of engines, kernels and weight packs. It runs a reference and then a candidate on the same short prompt and compares their next-token probabilities at every position.
+
+```sh
+qsrv kl-eval --engine ./libnew.dylib --model ./model --ref-engine ./libold.dylib --ref-model ./model
+```
+
+**The result is not the KLD that is published for weight packs. Do not quote it next to that number.** The published number covers a whole test text and the full vocabulary. `kl-eval` reads 256 tokens (`--tokens`, at most 1024) and compares the reference's 64 most probable tokens (`--top-k`) one by one and all others as one group. Its KL divergence is therefore a lower bound: the full one can be higher, never lower.
+
+- Without `--ref-engine`, the reference uses the engine of `--engine`. `--variant` and `--engine-options` apply to the candidate, `--ref-variant` and `--ref-engine-options` to the reference.
+- The two servers run one after the other, so only one model is in memory at a time.
+- The prompt is the start of the first built-in `qsrv bench` prompt, or of your `--prompt-file`.
+- `--json` prints JSON. `--out <file>` writes it to a new file.
+- Exit code 0 means that the comparison ran, not that the candidate is good. There is no pass limit. If the two sides cannot be compared, for example because of a NaN or different token ids, `kl-eval` prints the reason and no numbers, and ends with exit code 1.
+- The engine must return the logits of every prompt position. One that returns only the last position is refused.
+- The logits are written to a private folder in `/tmp`, up to about 1 GB for each side with 1024 tokens and a vocabulary of 262,144. The folder is removed at the end, also after an error or Ctrl-C.
 
 ## How it works
 
