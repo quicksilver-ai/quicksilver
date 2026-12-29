@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Repo-wide package-graph static checker (A1 + A2, #905 rev 5).
 //!
-//! Invoked by `packages/groups/kernel_groups_check.zig` (`zig build package-deps-check`)
+//! Invoked by `tools/kernel_groups_check.zig` (`zig build package-deps-check`)
 //! with the configured build-graph import map (`--imports <imports.tsv>` produced by
 //! `scripts/build_graph_audit.zig` `package-graph-imports`).
 //!

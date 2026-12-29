@@ -4979,7 +4979,7 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
         });
         const kg_check_opts: std.Build.Module.CreateOptions = .{
-            .root_source_file = b.path("packages/groups/kernel_groups_check.zig"),
+            .root_source_file = b.path("tools/kernel_groups_check.zig"),
             .target = b.graph.host,
             .optimize = optimize,
             .link_libc = true,

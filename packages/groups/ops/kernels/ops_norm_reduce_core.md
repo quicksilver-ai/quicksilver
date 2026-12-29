@@ -55,5 +55,5 @@ Every unit is precompiled at build time in both `.mlx_safe` (native default) and
 
 ## Determinism & AIR Gates
 - Zero floating-point atomics; deterministic ascending thread and simdgroup reduction orders.
-- Hardware `sin`/`cos`/`exp2` calls are restricted to `OpsRopeMlxHelpers` (6 `sin`/`cos`, 3 `exp2`) and pinned in `packages/groups/kernel_groups_check.zig` (`HW_TRIG_ALLOWLIST`).
+- Hardware `sin`/`cos`/`exp2` calls are restricted to `OpsRopeMlxHelpers` (6 `sin`/`cos`, 3 `exp2`) and pinned in `tools/kernel_groups_check.zig` (`HW_TRIG_ALLOWLIST`).
 - `qs_fus__ops_reduce_axis_small_minmax_bf16` and `qs_fus__ops_reduce_axis_minmax_bf16` preserve the `#1190` AIR invariant (zero `fptrunc ... to bfloat`, `>= 2` canonical `0x7FC0` NaN stores) verified by `scripts/check-kernel-groups-aot.sh`.
