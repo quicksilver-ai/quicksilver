@@ -3079,6 +3079,10 @@ pub fn publishPackageRelease(
     defer rel_state.deinit(a);
     if (runOk(view_res)) {
         rel_state = try parseRemoteReleaseJson(a, view_res.stdout);
+    } else if (std.mem.indexOf(u8, view_res.stderr, "release not found") == null) {
+        // Any other failure, such as a lost connection, does not say that there is no draft.
+        std.debug.print("qpk publish: cannot tell whether release '{s}' exists: {s}\n", .{ plan.tag, std.mem.trim(u8, view_res.stderr, " \t\r\n") });
+        return error.CommandFailed;
     }
 
     var resumed_draft = false;
