@@ -120,33 +120,32 @@ test "registry (#1997): baseUrlAlloc takes only a scheme, a host and a port" {
     }
 }
 
-/// Gives one answer for each connection, in order, and then ends.
-const StandIn = struct {
-    srv: std.Io.net.Server,
-    io: std.Io,
-    answers: []const []const u8,
-
-    fn serve(self: *StandIn) void {
-        for (self.answers) |answer| {
-            var pfd = [_]std.posix.pollfd{.{ .fd = self.srv.socket.handle, .events = std.posix.POLL.IN, .revents = 0 }};
-            const ready = std.posix.poll(&pfd, 20_000) catch return;
-            if (ready == 0) return;
-            var stream = self.srv.accept(self.io) catch return;
-            defer stream.close(self.io);
-            const fd = stream.socket.handle;
-            var buf: [4096]u8 = undefined;
-            var len: usize = 0;
-            while (std.mem.indexOf(u8, buf[0..len], "\r\n\r\n") == null) {
-                const n = std.c.read(fd, buf[len..].ptr, buf.len - len);
-                if (n <= 0) return;
-                len += @intCast(n);
-            }
-            if (std.c.write(fd, answer.ptr, answer.len) != answer.len) return;
-        }
-    }
-};
-
 test "registry (#1997): get returns every status, follows no redirect and does not wait for a silent server" {
+    // Gives one answer for each connection, in order, and then ends.
+    const StandIn = struct {
+        srv: std.Io.net.Server,
+        io: std.Io,
+        answers: []const []const u8,
+
+        fn serve(self: *@This()) void {
+            for (self.answers) |answer| {
+                var pfd = [_]std.posix.pollfd{.{ .fd = self.srv.socket.handle, .events = std.posix.POLL.IN, .revents = 0 }};
+                const ready = std.posix.poll(&pfd, 20_000) catch return;
+                if (ready == 0) return;
+                var stream = self.srv.accept(self.io) catch return;
+                defer stream.close(self.io);
+                const fd = stream.socket.handle;
+                var buf: [4096]u8 = undefined;
+                var len: usize = 0;
+                while (std.mem.indexOf(u8, buf[0..len], "\r\n\r\n") == null) {
+                    const n = std.c.read(fd, buf[len..].ptr, buf.len - len);
+                    if (n <= 0) return;
+                    len += @intCast(n);
+                }
+                if (std.c.write(fd, answer.ptr, answer.len) != answer.len) return;
+            }
+        }
+    };
     const a = std.testing.allocator;
     const io = std.testing.io;
     const env: tools.EnvLookup = .{ .path_override = "/usr/bin:/bin" };
