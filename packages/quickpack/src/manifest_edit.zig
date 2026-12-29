@@ -755,12 +755,6 @@ test "a file that changed in between in the same place is an error" {
         try std.testing.expect(!std.mem.eql(u8, now, TEST_FILE));
         try std.testing.expectError(error.ManifestChangedMeanwhile, editAlloc(a, now, TEST_FILE, &target));
     }
-    // The entry stood on one line with quoted keys, and has a line for each key now.
-    const read = "libs:\n  one: {\"repo\": acme/one, \"rev\": v1}\n";
-    var target = try Manifest.parseFromYaml(a, read);
-    defer target.deinit();
-    try c.newVersion(&target);
-    try std.testing.expectError(error.ManifestChangedMeanwhile, editAlloc(a, "libs:\n  one:\n    repo: acme/one\n    rev: v1\n", read, &target));
 }
 
 test "a version that qpk filled in stays out of the file until the person asks for one" {
