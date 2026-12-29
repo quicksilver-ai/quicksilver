@@ -1304,6 +1304,15 @@ pub const ActiveGeneration = struct {
         self.final_terminal = term;
     }
 
+    /// The answer to `req` stays incomplete, so nothing may follow it on the connection. If the client is gone, its
+    /// `Connection` knows and decides alone. `keep_alive` is for a client that is still there, after a cancelled wait.
+    pub fn leaveIncomplete(self: *const ActiveGeneration, req: *std.http.Server.Request) void {
+        if (self.bridge.client) |client| {
+            if (client.client_gone) return;
+        }
+        req.head.keep_alive = false;
+    }
+
     pub fn cancelAndDrain(self: *ActiveGeneration) stream_bridge.TerminalState {
         self.host.cancel(self.req_id);
         return self.bridge.waitFinished();
@@ -1684,7 +1693,7 @@ pub const SseStream = struct {
                 },
             },
         }) catch {
-            req.head.keep_alive = false;
+            gen.leaveIncomplete(req);
             gen.finish = .disconnected;
             return null;
         };
@@ -1749,24 +1758,24 @@ pub const SseStream = struct {
             .completed => |c| {
                 self.gen.setFinish(c.diag_kind, c.terminal);
                 writeTerminalChunkDirect(&self.bw, self.kind, self.id, self.created, self.model, c.finish_reason) catch {
-                    self.req.head.keep_alive = false;
+                    self.gen.leaveIncomplete(self.req);
                     self.gen.setFinish(.disconnected, c.terminal);
                     return;
                 };
                 if (self.include_usage) {
                     writeUsageChunkDirect(&self.bw, self.kind, self.id, self.created, self.model, c.prompt_tokens, c.completion_tokens) catch {
-                        self.req.head.keep_alive = false;
+                        self.gen.leaveIncomplete(self.req);
                         self.gen.setFinish(.disconnected, c.terminal);
                         return;
                     };
                 }
                 self.bw.writer.writeAll("data: [DONE]\n\n") catch {
-                    self.req.head.keep_alive = false;
+                    self.gen.leaveIncomplete(self.req);
                     self.gen.setFinish(.disconnected, c.terminal);
                     return;
                 };
                 self.bw.end() catch {
-                    self.req.head.keep_alive = false;
+                    self.gen.leaveIncomplete(self.req);
                     self.gen.setFinish(.disconnected, c.terminal);
                     return;
                 };
@@ -1797,7 +1806,7 @@ pub const SseStream = struct {
                 };
             },
             .disconnected => |term_opt| {
-                self.req.head.keep_alive = false;
+                self.gen.leaveIncomplete(self.req);
                 if (term_opt) |term| {
                     self.gen.setFinish(.disconnected, term);
                 } else {
@@ -2530,7 +2539,7 @@ pub fn handleCompletions(
             return;
         },
         .disconnected => {
-            req.head.keep_alive = false;
+            gen.leaveIncomplete(req);
             return;
         },
     };

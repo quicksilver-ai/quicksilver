@@ -208,6 +208,16 @@ const FakeEngineState = struct {
         return self.order.active_mode;
     }
 
+    /// Waits until the worker runs a request. One that is only in the queue ends in another way when it is cancelled.
+    fn waitRunning(self: *FakeEngineState) !void {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        const deadline = self.makeDeadline();
+        while (self.running_job_id == null) {
+            if (!self.waitCondLocked(deadline, "waitRunning: wait for the worker")) return error.FakeEngineWaitTimeout;
+        }
+    }
+
     fn waitFinishedCount(self: *FakeEngineState, target: u32) !void {
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
@@ -8795,25 +8805,25 @@ test "connection (#1969): a client that does not read loses its slot at the writ
 }
 
 test "connection (#1969): the next request in the buffer does not run when its client is gone" {
-    var server: ConnServer = undefined;
-    try server.start(.hold_prefill_until_cancel, .{ .shutdown_drain_ms = 200 });
-    defer server.stop();
-    const client = try ConnClient.open(server.port());
-    defer client.close();
-    try server.waitForConnections(1);
-    const body = "{\"model\":\"conn-model\",\"prompt\":\"go\",\"stream\":true}";
-    const one = std.fmt.comptimePrint("POST /v1/completions HTTP/1.1\r\nHost: x\r\nContent-Length: {d}\r\n\r\n{s}", .{ body.len, body });
-    // One send, so that the server reads the second request together with the first one.
-    try client.sendAll(one ++ one);
-    const deadline_ms = testNowMs() + 10_000;
-    while (server.fake.submit_count.load(.acquire) == 0) : (testSleepMs(2)) {
-        if (testNowMs() >= deadline_ms) return error.TestUnexpectedResult;
+    inline for (.{ "true", "false" }) |stream| {
+        errdefer std.debug.print("stream={s}\n", .{stream});
+        var server: ConnServer = undefined;
+        try server.start(.hold_prefill_until_cancel, .{ .shutdown_drain_ms = 200 });
+        defer server.stop();
+        const client = try ConnClient.open(server.port());
+        defer client.close();
+        try server.waitForConnections(1);
+        const body = "{\"model\":\"conn-model\",\"prompt\":\"go\",\"stream\":" ++ stream ++ "}";
+        const one = std.fmt.comptimePrint("POST /v1/completions HTTP/1.1\r\nHost: x\r\nContent-Length: {d}\r\n\r\n{s}", .{ body.len, body });
+        // One send, so that the server reads the second request together with the first one.
+        try client.sendAll(one ++ one);
+        try server.fake.waitRunning();
+        try std.testing.expectEqual(@as(c_int, 0), std.c.shutdown(client.fd, std.posix.SHUT.WR));
+        try server.waitForConnections(0);
+        try std.testing.expectEqual(@as(u32, 1), server.fake.submit_count.load(.acquire));
+        try std.testing.expectEqual(@as(u32, 1), server.fake.running_cancel_observed.load(.acquire));
+        try server.fake.expectNoWaitTimeout();
     }
-    try std.testing.expectEqual(@as(c_int, 0), std.c.shutdown(client.fd, std.posix.SHUT.WR));
-    try server.waitForConnections(0);
-    try std.testing.expectEqual(@as(u32, 1), server.fake.submit_count.load(.acquire));
-    try std.testing.expectEqual(@as(u32, 1), server.fake.running_cancel_observed.load(.acquire));
-    try server.fake.expectNoWaitTimeout();
 }
 
 /// A `Connection` without a server. Every limit is far longer than a test may take, except the one that it names.
