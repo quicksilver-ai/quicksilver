@@ -1335,6 +1335,38 @@ test "quicktok (#2102): ByteLevel returns bytes that can not change at once" {
     try std.testing.expectEqualStrings(bad, (try ds.step(b + 0x97)) orelse "");
 }
 
+test "quicktok (#2102): any ByteLevel bytes, cut anywhere, give the text of decodeAlloc" {
+    const gpa = std.testing.allocator;
+    const words = [_][]const u8{ "hi\xF0", "\x9F\x98", "\x80x", "\xE6\x97", "\xA5\xED", "\xA0\xFF", "\u{FFFD}", " a" };
+    const json = try byteLevelJson(gpa, &words);
+    defer gpa.free(json);
+    var tok = try qt.Tokenizer.openJsonBytes(std.testing.io, gpa, json);
+    defer tok.deinit();
+
+    var prng = std.Random.DefaultPrng.init(0x2102);
+    const rand = prng.random();
+    for (0..300) |_| {
+        var ids: [16]u32 = undefined;
+        for (&ids) |*id| id.* = switch (rand.uintLessThan(u8, 8)) {
+            0 => 1,
+            1 => UNKNOWN_ID,
+            2, 3 => BYTE_ID + @as(u32, rand.int(u8)),
+            else => BYTE_ID + 256 + rand.uintLessThan(u32, words.len),
+        };
+        for (0..ids.len + 1) |cut| {
+            var ds = try tok.newDecodeStream(true);
+            defer ds.deinit();
+            var sent: std.ArrayList(u8) = .empty;
+            defer sent.deinit(gpa);
+            for (ids[0..cut]) |id| if (try ds.step(id)) |s| try sent.appendSlice(gpa, s);
+            if (try ds.flush()) |s| try sent.appendSlice(gpa, s);
+            const whole = try tok.decodeAlloc(gpa, ids[0..cut], true);
+            defer gpa.free(whole);
+            try std.testing.expectEqualStrings(whole, sent.items);
+        }
+    }
+}
+
 test "quicktok (#2102): ByteLevel returns correct text in the same pieces as before" {
     const gpa = std.testing.allocator;
     const text = "Hi, 日本語のテキスト: 😀👩‍👧 naïve été\nдом x\u{10FFFF}y";
