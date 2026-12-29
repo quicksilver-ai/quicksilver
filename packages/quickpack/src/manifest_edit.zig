@@ -811,6 +811,19 @@ test "another version of a declared package keeps its settings, and its checksum
     }
 }
 
+test "another version of a declared package changes only the line of the version" {
+    const a = std.testing.allocator;
+    const text = "libs:\n  one:   # mine\n    repo: acme/one\n    rev: v1\n    citation: A paper   # why\n    bibtex: \"@misc{one}\"\n";
+    var m = try Manifest.parseFromYaml(a, text);
+    defer m.deinit();
+    var dep = try manifest.parseShorthandSpec(a, "github:acme/one@v2", "one", .asset);
+    try std.testing.expect(startFromDeclaredKind(&m, &dep));
+    try putDep(a, &m, &dep, false);
+    const got = try editAlloc(a, text, text, &m);
+    defer a.free(got);
+    try std.testing.expectEqualStrings("libs:\n  one:   # mine\n    repo: acme/one\n    rev: v2\n    citation: A paper   # why\n    bibtex: \"@misc{one}\"\n", got);
+}
+
 test "the checksums of pinned files stay only for the same version" {
     const a = std.testing.allocator;
     const sha = "abababababababababababababababababababababababababababababababab";
