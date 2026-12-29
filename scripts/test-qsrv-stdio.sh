@@ -601,4 +601,13 @@ t9_run "$tmp/t9-project" recipe show --json || t9_fail "recipe show fails in a p
 if grep -Fq "using your packages" "$tmp/t9.err"; then
   t9_fail "the user's packages are used in a project"
 fi
+t9_rc=0
+(
+  cd "$tmp/empty"
+  env -u QPK_DEVICE -u QSRV_RECIPE HOME="$t9_home" QUICKPACK_HOME=relative/home \
+    QUICKDEVICE_FILE="$tmp/device.yaml" QUICKSILVER_ENDPOINT=metal \
+    "$qsrv_bin" recipe show
+) >"$tmp/t9.out" 2>"$tmp/t9.err" || t9_rc=$?
+[ "$t9_rc" -eq 1 ] || t9_fail "a relative QUICKPACK_HOME gives rc=$t9_rc, not 1"
+grep -Fq "cannot find your own packages" "$tmp/t9.err" || t9_fail "a relative QUICKPACK_HOME has no message"
 echo "PASS test 9: outside a project, qsrv uses the user's packages and names their folder"

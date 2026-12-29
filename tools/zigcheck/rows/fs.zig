@@ -987,6 +987,13 @@ pub const rows = [_]Row{
                 .remover = "none: audited output source",
             },
             .{
+                .site = .{ .path = "packages/quickpack/src/home_env.zig", .decl = "hasManifest" },
+                .name = "typed",
+                .count = 1,
+                .reason = "the current folder, or the folder below QUICKPACK_HOME or HOME; the user may reach either through a link (#2168)",
+                .remover = "none: audited typed source",
+            },
+            .{
                 .site = .{ .path = "packages/quickdevice/src/main.zig", .decl = "cmdDeclare" },
                 .name = "output",
                 .count = 1,

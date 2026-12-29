@@ -4167,7 +4167,7 @@ test "recipes.resolveProjectBackend (#2168): user-global fallback outside a loca
             .synthetic_host = &host,
             .diag = &diag,
         }));
-        try std.testing.expect(std.mem.indexOf(u8, diag.message(), "QUICKPACK_HOME") != null);
+        try std.testing.expect(std.mem.indexOf(u8, diag.message(), "cannot find your own packages") != null);
     }
 
     // 5b. The home folder itself, and a folder with only a lock, are no projects. The line names the folder.
