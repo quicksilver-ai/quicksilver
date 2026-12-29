@@ -61,6 +61,12 @@ NON_TABLE_EXACT = {
     # QsVerdictCode enum constants in packages/quickengine/include/quickengine.h
     "QS_VERDICT_OK",
     "QS_VERDICT_UNSUPPORTED",
+    # QsEventKind and QsReason enum constants in packages/quickengine/include/quickengine.h
+    "QS_EVENT_FINISHED",
+    "QS_EVENT_PREFILLED",
+    "QS_EVENT_TOKENS",
+    "QS_REASON_CANCELLED",
+    "QS_REASON_LENGTH",
     # Standalone installer & release-qpk.yml packaging variables
     "QPK_ARCHIVE",
     "QPK_INSTALL_DIR",
