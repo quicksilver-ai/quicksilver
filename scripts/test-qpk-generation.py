@@ -334,6 +334,109 @@ def path_change_keeps_builds_valid(p: Project) -> None:
     p.ok("verify")
 
 
+def set_zig(p: Project, text: str) -> None:
+    zig = p.root / "bin/zig"
+    zig.write_text(f"#!/bin/sh\n# {text}\necho 0.0.0\n")
+    zig.chmod(0o755)
+
+
+def set_xcode(p: Project, build: str) -> None:
+    plist = p.root / "X.app/Contents/version.plist"
+    plist.write_text(f"<dict>\n\t<key>ProductBuildVersion</key>\n\t<string>{build}</string>\n</dict>\n")
+
+
+def set_git(p: Project, password: str, host: str) -> None:
+    p.env.update({
+        "GIT_CONFIG_COUNT": "2",
+        "GIT_CONFIG_KEY_0": f"url.https://me:{password}@{host}/.insteadOf",
+        "GIT_CONFIG_VALUE_0": "https://unused.invalid/",
+        "GIT_CONFIG_KEY_1": "http.extraHeader",
+        "GIT_CONFIG_VALUE_1": f"Authorization: {password}",
+    })
+
+
+def built_with_known_tools(p: Project) -> None:
+    (p.root / "bin").mkdir()
+    (p.root / "X.app/Contents/Developer").mkdir(parents=True)
+    p.env["PATH"] = f"{p.root}/bin:{p.env['PATH']}"
+    p.env["DEVELOPER_DIR"] = str(p.root / "X.app/Contents/Developer")
+    set_zig(p, "one")
+    set_xcode(p, "17A1")
+    set_git(p, "SECRET1", "one.invalid")
+    p.depend("a", BUILD)
+    p.install_built("a")
+    expect_note(p, None)
+
+
+def expect_note(p: Project, note: "str | None") -> None:
+    """The installed files stay valid. `verify` and an offline install say what changed."""
+    for args in (("verify",), ("install", "--offline")):
+        r = p.run(*args)
+        said = (r.stdout + r.stderr).strip()
+        assert r.returncode == 0, f"{' '.join(args)}: rc {r.returncode}: {said[-300:]}"
+        assert "SECRET" not in said, f"{' '.join(args)} shows a password"
+        if note is None:
+            assert "note: 'a'" not in said, f"{' '.join(args)} says: {said[-300:]}"
+        else:
+            assert note in said and "qpk install" in said, f"{' '.join(args)} says: {said[-300:]}"
+    assert "SECRET" not in (p.dir / ".quickpack/.qpk-receipt").read_text(), "the receipt holds a password"
+
+
+def expect_new_build(p: Project, note: str) -> None:
+    expect_note(p, note)
+    for args in (("install",), ("install", "--frozen")):
+        r = p.run(*args)
+        assert r.returncode != 0 and "unapproved build" in r.stderr, f"{' '.join(args)} asks nothing: {r.stderr.strip()[-300:]}"
+    p.ok("approve", "a")
+    p.ok("install", "--frozen")
+    expect_note(p, None)
+
+
+def another_zig_builds_again(p: Project) -> None:
+    built_with_known_tools(p)
+    set_zig(p, "two")
+    expect_new_build(p, "another Zig (then: ")
+
+
+def another_xcode_builds_again(p: Project) -> None:
+    built_with_known_tools(p)
+    if sys.platform != "darwin":
+        return
+    set_xcode(p, "17B2")
+    expect_new_build(p, f"another Xcode (then: 17A1 {p.env['DEVELOPER_DIR']}, now: 17B2 ")
+
+
+def another_git_setting_builds_again(p: Project) -> None:
+    built_with_known_tools(p)
+    set_git(p, "SECRET2", "one.invalid")
+    expect_note(p, None)
+    p.ok("install", "--frozen")
+    set_git(p, "SECRET2", "two.invalid")
+    expect_new_build(p, "another setting 'git url.https://two.invalid/.insteadOf'")
+
+
+def missing_tools_keep_the_build(p: Project) -> None:
+    built_with_known_tools(p)
+    (p.root / "bin/zig").unlink()
+    p.env["PATH"] = "/usr/bin:/bin"
+    (p.root / "X.app").rename(p.root / "gone")
+    expect_note(p, None)
+    p.ok("install", "--frozen")
+
+
+def receipt_of_an_older_qpk(p: Project) -> None:
+    built_with_known_tools(p)
+    receipt = p.dir / ".quickpack/.qpk-receipt"
+    old = [line for line in receipt.read_text().splitlines(True) if not line.startswith(("    machine:", "      "))]
+    receipt.chmod(0o644)
+    receipt.write_text("".join(old))
+    set_zig(p, "two")
+    expect_note(p, None)
+    p.ok("approve", "a")
+    p.ok("install", "--frozen")
+    assert "    machine:\n" in receipt.read_text(), "the next install did not write what the machine gave"
+
+
 def git(folder: Path, *args: str) -> str:
     ident = ("-c", "user.name=fixture", "-c", "user.email=fixture@example.invalid", "-c", "commit.gpgsign=false")
     when = "2026-01-01T00:00:00Z"
@@ -997,6 +1100,11 @@ CASES = (
     verify_after_changed_build,
     install_after_changed_build,
     path_change_keeps_builds_valid,
+    another_zig_builds_again,
+    another_xcode_builds_again,
+    another_git_setting_builds_again,
+    missing_tools_keep_the_build,
+    receipt_of_an_older_qpk,
     local_folder_of_a_package,
     local_folder_of_a_fetched_package,
     shared_local_folder_of_a_fetched_package,
