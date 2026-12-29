@@ -2263,7 +2263,9 @@ fn setDiag(diag: ?*Diagnostic, comptime fmt: []const u8, args: anytype) void {
 fn setPickDiag(diag: ?*Diagnostic, err: qterm.ReadChoiceError) void {
     switch (err) {
         error.EndOfStream => setDiag(diag, "selection cancelled", .{}),
-        else => setDiag(diag, "could not read a selection from the terminal ({s})", .{@errorName(err)}),
+        error.ReadFailed => setDiag(diag, "could not read a selection from the terminal ({s})", .{@errorName(err)}),
+        error.WriteFailed => setDiag(diag, "could not show the choices on the terminal ({s})", .{@errorName(err)}),
+        error.NoSelectableChoices, error.InvalidDefault => setDiag(diag, "there is no valid choice to offer ({s})", .{@errorName(err)}),
     }
 }
 
