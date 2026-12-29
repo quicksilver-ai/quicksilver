@@ -6,17 +6,12 @@ tests/test_affine4_integration.py::test_a_leave_peaks_at_one_packed_layer[leaver
 tests/test_affine4_integration.py::test_a_leave_peaks_at_one_packed_layer[leavers1]	< (1.25 * 3343968)	checks memory to the byte; the buffer pool rounds arrays below 1 MiB
 tests/test_affine4_integration.py::test_a_leave_peaks_at_one_packed_layer[leavers2]	< (1.25 * 3343968)	checks memory to the byte; the buffer pool rounds arrays below 1 MiB
 tests/test_affine4_integration.py::test_a_leave_peaks_at_one_packed_layer[leavers3]	< (1.25 * 3343968)	checks memory to the byte; the buffer pool rounds arrays below 1 MiB
-tests/test_affine4_integration.py::test_a_row_leaving_a_packed_batch_changes_no_row[0]	assert False	needs MLX's CPU backend; our bits equal those of MLX on the GPU
-tests/test_affine4_integration.py::test_a_row_leaving_a_packed_batch_changes_no_row[1]	assert False	needs MLX's CPU backend; our bits equal those of MLX on the GPU
-tests/test_affine4_integration.py::test_a_row_leaving_a_packed_batch_changes_no_row[2]	assert False	needs MLX's CPU backend; our bits equal those of MLX on the GPU
 tests/test_cluster_telemetry.py::test_sequential_distributed_cancellation_exits_all_ranks_without_upstream_error	Distributed communication is not available	gradients, vmap and distributed calls are not supported
 tests/test_deepseek_v41.py::test_sensitivity_backward_runs_through_the_v41_kernels	Function transformations (grad, vjp, jvp, vmap, checkpoint) is not available	gradients, vmap and distributed calls are not supported
 tests/test_hy_v4.py::test_bf16_sensitivity_at_release_head_widths[flash]	Function transformations (grad, vjp, jvp, vmap, checkpoint) is not available	gradients, vmap and distributed calls are not supported
 tests/test_hy_v4.py::test_bf16_sensitivity_at_release_head_widths[hy4]	Function transformations (grad, vjp, jvp, vmap, checkpoint) is not available	gradients, vmap and distributed calls are not supported
 tests/test_hy_v4.py::test_streamed_sensitivity_matches_resident[flash]	Function transformations (grad, vjp, jvp, vmap, checkpoint) is not available	gradients, vmap and distributed calls are not supported
 tests/test_hy_v4.py::test_streamed_sensitivity_matches_resident[hy4]	Function transformations (grad, vjp, jvp, vmap, checkpoint) is not available	gradients, vmap and distributed calls are not supported
-tests/test_inkling_vlm_mtp.py::test_inkling2_loop_projection_slices_match_the_stacked_call[affine4]	assert array(0.00195312, dtype=float32) < 1e-05	needs MLX's CPU backend; our bits equal those of MLX on the GPU
-tests/test_inkling_vlm_mtp.py::test_inkling2_loop_projection_slices_match_the_stacked_call[affine8]	assert array(0.00195312, dtype=float32) < 1e-05	needs MLX's CPU backend; our bits equal those of MLX on the GPU
 tests/test_m5_gather_qmm_nax.py::test_deepseek_v4_switch_glu_row_map	Graph export is not available	our graphs differ from MLX's: graph export is not supported
 tests/test_m5_gather_qmm_nax.py::test_glm_dsa_switch_glu_row_map[quant0]	Graph export is not available	our graphs differ from MLX's: graph export is not supported
 tests/test_m5_gather_qmm_nax.py::test_glm_dsa_switch_glu_row_map[quant1]	Graph export is not available	our graphs differ from MLX's: graph export is not supported
