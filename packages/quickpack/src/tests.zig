@@ -13200,6 +13200,132 @@ test "quickpack (#1456): optional weights skipped by default, selective install 
     try std.testing.expect(lf_only.sectionFor(triple).?.resolution != null);
 }
 
+test "two weight packs from Hugging Face share one table: one download, and it goes with the last pack" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+
+    const commit = "abababababababababababababababababababab";
+    const table_bytes = "\x02\x00\x00\x00\x00\x00\x00\x00{}table rows";
+    var table_digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(table_bytes, &table_digest, .{});
+    try tmp.dir.createDirPath(io, "repos/org/NGRAM-TABLE");
+    try tmp.dir.writeFile(io, .{ .sub_path = "repos/org/NGRAM-TABLE/rows.safetensors", .data = table_bytes });
+    const pack_yaml = try std.fmt.allocPrint(a,
+        \\package:
+        \\  name: pack
+        \\  version: 0.1.0
+        \\  kind: weight
+        \\weights:
+        \\  NGRAM-TABLE:
+        \\    source: hf://org/NGRAM-TABLE@{s}
+        \\    files:
+        \\      rows.safetensors: {s}
+        \\
+    , .{ commit, std.fmt.bytesToHex(table_digest, .lower) });
+    for ([_][]const u8{ "pack-a", "pack-b" }) |name| {
+        const dir = try std.fmt.allocPrint(a, "repos/org/{s}", .{name});
+        try tmp.dir.createDirPath(io, dir);
+        try tmp.dir.writeFile(io, .{ .sub_path = try std.fmt.allocPrint(a, "{s}/quickpack.yaml", .{dir}), .data = pack_yaml });
+        try tmp.dir.writeFile(io, .{ .sub_path = try std.fmt.allocPrint(a, "{s}/config.json", .{dir}), .data = try std.fmt.allocPrint(a, "{{\"name\":\"{s}\"}}\n", .{name}) });
+    }
+
+    // Serves the folders below `repos/` like Hugging Face, and writes each request into a file.
+    try tmp.dir.writeFile(io, .{ .sub_path = "server.py", .data =
+        \\import http.server, json, os, sys
+        \\from pathlib import Path
+        \\root = Path(sys.argv[2])
+        \\class H(http.server.BaseHTTPRequestHandler):
+        \\    def log_message(self, *args): pass
+        \\    def do_GET(self):
+        \\        with (root / "requests").open("a") as f: f.write(self.path + "\n")
+        \\        parts = self.path.split("?")[0].strip("/").split("/")
+        \\        body = None
+        \\        if parts[:2] == ["api", "models"]:
+        \\            repo = root / "repos" / parts[2] / parts[3]
+        \\            body = json.dumps([{"type": "file", "path": p.name, "size": p.stat().st_size} for p in repo.iterdir()]).encode()
+        \\        elif len(parts) == 5 and parts[2] == "resolve":
+        \\            body = (root / "repos" / parts[0] / parts[1] / parts[4]).read_bytes()
+        \\        self.send_response(404 if body is None else 200)
+        \\        self.send_header("Content-Length", str(len(body or b"")))
+        \\        self.end_headers()
+        \\        self.wfile.write(body or b"")
+        \\srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+        \\with open(sys.argv[1] + ".tmp", "w") as f: f.write(str(srv.server_address[1]) + "\n")
+        \\os.replace(sys.argv[1] + ".tmp", sys.argv[1])
+        \\srv.serve_forever()
+        \\
+    });
+    const port_file = try std.fmt.allocPrint(a, "{s}/port", .{root});
+    var server = try std.process.spawn(io, .{
+        .argv = &.{ "python3", try std.fmt.allocPrint(a, "{s}/server.py", .{root}), port_file, root },
+        .stdout = .ignore,
+        .stderr = .ignore,
+    });
+    defer server.kill(io);
+    const base_url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}", .{try test_port.waitForPortFile(a, io, port_file)});
+
+    const home_env: home_env_mod.HomeEnv = .{ .quickpack_home = try std.fmt.allocPrint(a, "{s}/home", .{root}) };
+    const triple: manifest.TargetTriple = .{ .backend = "cpu", .os = "macos", .arch = "arm64" };
+    try tmp.dir.createDirPath(io, "proj");
+    const orig_cwd = try std.process.currentPathAlloc(io, a);
+    try fsopen.changeDirPath(a, try std.fmt.allocPrint(a, "{s}/proj", .{root}));
+    defer fsopen.changeDirPath(gpa, orig_cwd) catch {};
+
+    const only_a = "package:\n  name: app\n  version: 0.1.0\nweights:\n  pack-a:\n    source: hf://org/pack-a@" ++ commit ++ "\n";
+    const pack_b = "  pack-b:\n    source: hf://org/pack-b@" ++ commit ++ "\n";
+    const only_b = "package:\n  name: app\n  version: 0.1.0\nweights:\n" ++ pack_b;
+    const none = "package:\n  name: app\n  version: 0.1.0\n";
+    const steps = [_]struct { yaml: []const u8, add: ?[]const u8 = null, remove: ?[]const u8 = null, installed: []const []const u8 }{
+        .{ .yaml = only_a, .add = "pack-a", .installed = &.{ "NGRAM-TABLE", "pack-a" } },
+        .{ .yaml = only_a ++ pack_b, .add = "pack-b", .installed = &.{ "NGRAM-TABLE", "pack-a", "pack-b" } },
+        .{ .yaml = only_b, .remove = "pack-a", .installed = &.{ "NGRAM-TABLE", "pack-b" } },
+        .{ .yaml = none, .remove = "pack-b", .installed = &.{} },
+    };
+    var lf = manifest.Lockfile.init(gpa);
+    defer lf.deinit();
+    for (steps) |step| {
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = manifest.MANIFEST_FILE, .data = step.yaml });
+        var m = try manifest.Manifest.parseFromYaml(gpa, step.yaml);
+        defer m.deinit();
+        const filter: []const []const u8 = if (step.add) |name| &.{name} else &.{};
+        _ = try fetcher.installTransactional(gpa, io, &m, &lf, filter, "cpu", .{
+            .allow_resolution = step.add != null,
+            .remove_root = step.remove,
+            .target_triple = triple,
+            .use_shared_store = true,
+            .inputs_digest = try resolution_mod.prepare(&m),
+            .home_env = home_env,
+            .hf_api_base = base_url,
+        });
+        const sec = lf.sectionFor(triple).?;
+        try std.testing.expectEqual(step.installed.len, sec.entries.items.len);
+        for ([_][]const u8{ "NGRAM-TABLE", "pack-a", "pack-b" }) |name| {
+            const file = if (std.mem.eql(u8, name, "NGRAM-TABLE")) "rows.safetensors" else "config.json";
+            const path = try std.fmt.allocPrint(a, ".quickpack/weights/{s}/{s}", .{ name, file });
+            const wanted = for (step.installed) |i| {
+                if (std.mem.eql(u8, i, name)) break true;
+            } else false;
+            try std.testing.expectEqual(wanted, sec.findEntry(name) != null);
+            if (std.Io.Dir.cwd().statFile(io, path, .{})) |_| try std.testing.expect(wanted) else |err| {
+                if (wanted or err != error.FileNotFound) return err;
+            }
+        }
+        const needs_table = sec.weightPackThatNeeds("NGRAM-TABLE");
+        try std.testing.expectEqual(step.installed.len > 0, needs_table != null);
+        try std.testing.expect(sec.weightPackThatNeeds("pack-a") == null);
+    }
+
+    const requests = try tmp.dir.readFileAlloc(io, "requests", a, .limited(1 << 16));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, requests, "/org/NGRAM-TABLE/resolve/"));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, requests, "/org/pack-a/resolve/" ++ commit ++ "/config.json"));
+}
+
 test "quickpack.manifest: unified files map pins main-repo SHA-256 and extra HF files, round-trips, hashes base identity, and fails closed" {
     const a = std.testing.allocator;
     const sha_cfg = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
