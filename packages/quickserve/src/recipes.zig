@@ -775,6 +775,7 @@ fn buildInteractiveChoice(
     plain_sel: *const qd.Selection,
     variants: []const []u8,
     picker: PickerIo,
+    diag: ?*Diagnostic,
 ) !?struct { forced_name: ?[]const u8, variant_name: ?[]const u8 } {
     if (!picker.is_tty or set.recipes.len <= 1) return null;
 
@@ -889,7 +890,10 @@ fn buildInteractiveChoice(
         &sections,
         default_idx,
     ) catch |err| switch (err) {
-        error.EndOfStream => return error.EndOfStream,
+        error.EndOfStream => {
+            setPickDiag(diag, err);
+            return error.EndOfStream;
+        },
         else => return null,
     }) orelse return null;
 
@@ -951,13 +955,7 @@ pub fn resolveServeConfig(
             };
             defer plain_probe.deinit(allocator);
 
-            const picked_opt = buildInteractiveChoice(allocator, input.set, input.device, input.backend, &plain_probe, all_variants, pk) catch |err| switch (err) {
-                error.EndOfStream => {
-                    if (diag) |d| d.set("recipe selection cancelled", .{});
-                    return error.EndOfStream;
-                },
-                error.OutOfMemory => return error.OutOfMemory,
-            };
+            const picked_opt = try buildInteractiveChoice(allocator, input.set, input.device, input.backend, &plain_probe, all_variants, pk, diag);
             if (picked_opt) |picked| {
                 owned_picked_forced = if (picked.forced_name) |s| @constCast(s) else null;
                 owned_picked_variant = if (picked.variant_name) |s| @constCast(s) else null;
@@ -2261,6 +2259,28 @@ fn setDiag(diag: ?*Diagnostic, comptime fmt: []const u8, args: anytype) void {
     if (diag) |d| d.set(fmt, args);
 }
 
+/// The one owner of the message for a picker that ends without a choice.
+fn setPickDiag(diag: ?*Diagnostic, err: qterm.ReadChoiceError) void {
+    switch (err) {
+        error.EndOfStream => setDiag(diag, "selection cancelled", .{}),
+        else => setDiag(diag, "could not read a selection from the terminal ({s})", .{@errorName(err)}),
+    }
+}
+
+/// Asks for one row on the terminal. Enter takes `default_index`; if it is null, Enter asks again.
+fn readPick(
+    pk: PickerIo,
+    title: []const u8,
+    sections: []const qterm.ChoiceSection,
+    default_index: ?usize,
+    diag: ?*Diagnostic,
+) qterm.ReadChoiceError!qterm.ChoiceSelection {
+    return qterm.readChoiceOptional(pk.reader, pk.writer, title, sections, default_index, true) catch |err| {
+        setPickDiag(diag, err);
+        return err;
+    };
+}
+
 fn formatLockDisplay(buf: []u8, project_dir: []const u8) []const u8 {
     if (project_dir.len == 0 or std.mem.eql(u8, project_dir, ".")) return "quickpack.lock";
     const trimmed = std.mem.trimEnd(u8, project_dir, "/");
@@ -2462,7 +2482,7 @@ pub fn resolveProjectBackend(
             const sections = [_]qterm.ChoiceSection{
                 .{ .heading = "Available backends", .items = items.items },
             };
-            const picked = try qterm.readChoice(pk.reader, pk.writer, "Choose a device and backend", &sections, 0, true);
+            const picked = try readPick(pk, "Choose a device and backend", &sections, 0, opts.diag);
             const chosen = pairs.items[picked.item_index];
             if (opts.home_dir) |hd| {
                 if (hd.len > 0) {
@@ -2596,7 +2616,7 @@ pub fn resolveProjectBackend(
                         .{ .heading = "Installed model engines", .items = items },
                     };
                     // Picker saves nothing; asks each time (#1455).
-                    const picked = try qterm.readChoice(pk.reader, pk.writer, "Choose a model engine", &sections, 0, true);
+                    const picked = try readPick(pk, "Choose a model engine", &sections, 0, opts.diag);
                     break :blk_pick candidates[picked.item_index];
                 } else null;
 
@@ -2820,7 +2840,7 @@ pub fn resolveProjectModel(
                 .{ .heading = "Available optional weight packs (not installed)", .items = items },
             };
             // No default on Enter so pressing Enter never triggers a multi-GB download (#1456).
-            const picked = try qterm.readChoiceOptional(pk.reader, pk.writer, "Choose a weight pack to install", &sections, null, true);
+            const picked = try readPick(pk, "Choose a weight pack to install", &sections, null, diag);
             return promptAndInstallDeclaredWeight(allocator, io, opts, &declared[picked.item_index], "", diag);
         }
 
@@ -2856,7 +2876,7 @@ pub fn resolveProjectModel(
             .{ .heading = "Installed weight packages", .items = items },
         };
         // Picker saves nothing; asks each time (#1455).
-        const picked = try qterm.readChoice(pk.reader, pk.writer, "Choose a weight package", &sections, 0, true);
+        const picked = try readPick(pk, "Choose a weight package", &sections, 0, diag);
         break :blk weights[picked.item_index];
     };
 
