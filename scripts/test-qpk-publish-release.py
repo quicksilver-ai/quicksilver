@@ -2748,17 +2748,18 @@ def main():
         t15l_case("kept package", kept_package)
 
         # The signed release holds the same files as the kept package, so it can serve the new edge.
-        def kept_package_signed():
-            project = t15l_project("kept-signed", t15l_edge("pkg-prebuilt", f"rev: {signed_head}"))
+        def kept_package_signed(command):
+            project = t15l_project(f"kept-signed-{command}", t15l_edge("pkg-prebuilt", f"rev: {signed_head}"))
             t15l_run(project, known, "install")
             before = t15l_lock_text(project)
-            other = os.path.join(work, "t15l-kept-signed-new")
+            other = os.path.join(work, f"t15l-kept-signed-{command}", "local-new")
             t15l_write(other, "local-new", t15l_edge("pkg-prebuilt", 'version: "^0.1.0"'))
-            r = t15l_run(project, known, "add", "--name", "local-new", other)
+            r = t15l_run(project, known, command, other)
             assert "pkg-prebuilt" in before and "local-new" in t15l_lock_text(project), r.stderr
             t15l_run(project, known, "install", "--frozen")
 
-        t15l_case("kept package with a signed release", kept_package_signed)
+        for command in ("add", "install"):
+            t15l_case(f"kept package with a signed release, {command}", lambda c=command: kept_package_signed(c))
 
         # The same, but the signed release is a closure, so it holds other files than the package folder.
         pdir_three = os.path.join(repo_dir, "packages/pkg-three")

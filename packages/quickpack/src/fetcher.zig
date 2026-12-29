@@ -7433,6 +7433,12 @@ const GraphResolver = struct {
         return peers;
     }
 
+    /// True if a resolving walk puts new packages into the cache folder first. Otherwise they go straight
+    /// into the stage, and the folder holds at most a signed release that a kept package is compared with.
+    fn stagesInCache(self: *const GraphResolver) bool {
+        return !self.options.run_builds and self.options.request == null and self.options.install_weight == null;
+    }
+
     fn ensureStagedCacheRoot(self: *GraphResolver) FetchError![]const u8 {
         if (self.staged_cache_root) |dir| return dir;
         const staging_parent = try store.storeSubPath(self.allocator, self.options.store_root, ".staging");
@@ -7763,7 +7769,7 @@ const GraphResolver = struct {
             });
         }
 
-        const use_walk_cache = allow_res and !self.options.run_builds and self.options.request == null and self.options.install_weight == null;
+        const use_walk_cache = allow_res and self.stagesInCache();
 
         // Extract locked `prepared_sha256` / `source_sha256` from the snapshot for the exact
         // same `(slot_key, kind, source)` so `installDepWithOptions` can reuse `store/src/`
@@ -8340,6 +8346,7 @@ const GraphResolver = struct {
     /// Materializes newly-installed slots from `staged_cache_root` into `options.store_root`
     /// after the winning resolution walk finishes cleanly.
     fn materializeWinningWalk(self: *GraphResolver) FetchError!void {
+        if (!self.stagesInCache()) return;
         const cache_root = self.staged_cache_root orelse return;
         const a = self.allocator;
         const cwd = std.Io.Dir.cwd();
