@@ -2,11 +2,12 @@
 //! `ZC-ZON-PATHS`: Verifies every `build.zig.zon` `.paths` manifest across the repository.
 //!
 //! Fails closed when:
-//! - `packages/` exists without a root `build.zig.zon` (unless reading `build.zig.zon` already failed).
+//! - A package root of `roots.tsv` (`packages/`) exists without a root `build.zig.zon` (unless reading
+//!   `build.zig.zon` already failed).
 //! - Any `build.zig.zon` has invalid UTF-8 / NUL bytes (`ZC-BYTES`) or fails ZON parsing (`ZC-PARSE`).
 //! - Any `build.zig.zon` is not a struct literal, lacks `.paths`, or has non-string, duplicate,
 //!   non-canonical, or non-existent `.paths` entries.
-//! - Root `build.zig.zon` `.paths` disagrees with direct subfolders under `packages/` in either
+//! - Root `build.zig.zon` `.paths` disagrees with direct subfolders under a package root in either
 //!   direction (or uses bare `"packages"`, `"./packages/..."`, `"packages/a/b"`, etc.).
 //! - Any legal/third-party notice file (`LICENSE*`, `THIRD-PARTY*`, `THIRD_PARTY*`, `NOTICE*`,
 //!   `COPYING*`) directly in a package directory is missing from that package's `.paths`.
@@ -19,10 +20,10 @@ const Ast = std.zig.Ast;
 const zc_ast = @import("ast.zig");
 const root = @import("root.zig");
 const walk = @import("walk.zig");
+const roots = @import("roots.zig");
 
 pub const ZON_PATH = "build.zig.zon";
 pub const ROW_ID = "ZC-ZON-PATHS";
-const PACKAGES_PREFIX = "packages/";
 
 const LineCol = struct {
     line: u32,
@@ -281,32 +282,30 @@ fn parseZonFile(
         defer allocator.free(decoded);
 
         if (is_root) {
-            if (std.mem.eql(u8, decoded, "packages")) {
-                try report.addFinding(
-                    allocator,
-                    zon_rel,
-                    elem_lc.line,
-                    elem_lc.col,
-                    ROW_ID,
-                    "list each folder under packages/ explicitly in .paths instead of bare 'packages'",
-                    "",
-                );
-                continue;
-            }
-            if (std.mem.eql(u8, decoded, "./packages") or std.mem.startsWith(u8, decoded, "./packages/")) {
-                const msg = try std.fmt.allocPrint(allocator, "non-canonical packages/ entry '{s}' in .paths (expected 'packages/<folder>')", .{decoded});
+            if (roots.kindOf(decoded) == .package) {
+                const msg = try std.fmt.allocPrint(allocator, "list each folder under {s}/ explicitly in .paths instead of bare '{s}'", .{ decoded, decoded });
                 defer allocator.free(msg);
                 try report.addFinding(allocator, zon_rel, elem_lc.line, elem_lc.col, ROW_ID, msg, "");
                 continue;
             }
-            if (std.mem.startsWith(u8, decoded, PACKAGES_PREFIX)) {
-                const rest = decoded[PACKAGES_PREFIX.len..];
+            if (std.mem.startsWith(u8, decoded, "./")) {
+                const after_dot = decoded[2..];
+                if (roots.kindOf(after_dot) == .package or roots.packageRootOf(after_dot) != null) {
+                    const r = roots.packageRootOf(after_dot) orelse after_dot;
+                    const msg = try std.fmt.allocPrint(allocator, "non-canonical {s}/ entry '{s}' in .paths (expected '{s}/<folder>')", .{ r, decoded, r });
+                    defer allocator.free(msg);
+                    try report.addFinding(allocator, zon_rel, elem_lc.line, elem_lc.col, ROW_ID, msg, "");
+                    continue;
+                }
+            }
+            if (roots.packageRootOf(decoded)) |r| {
+                const rest = decoded[r.len + 1 ..];
                 if (rest.len == 0 or
                     std.mem.indexOfScalar(u8, rest, '/') != null or
                     std.mem.eql(u8, rest, ".") or
                     std.mem.eql(u8, rest, ".."))
                 {
-                    const msg = try std.fmt.allocPrint(allocator, "invalid packages/ entry '{s}' in .paths (expected 'packages/<folder>')", .{decoded});
+                    const msg = try std.fmt.allocPrint(allocator, "invalid {s}/ entry '{s}' in .paths (expected '{s}/<folder>')", .{ r, decoded, r });
                     defer allocator.free(msg);
                     try report.addFinding(allocator, zon_rel, elem_lc.line, elem_lc.col, ROW_ID, msg, "");
                     continue;
@@ -336,12 +335,11 @@ fn parseZonFile(
         };
         try seen_entries.put(allocator, owned, {});
 
-        if (is_root and std.mem.startsWith(u8, owned, PACKAGES_PREFIX)) {
+        if (is_root and roots.packageRootOf(owned) != null) {
             if (disk_pkg_dirs) |dd| {
-                const rest = owned[PACKAGES_PREFIX.len..];
-                const has_file = if (disk_pkg_files) |df| df.contains(rest) else false;
-                if (!dd.contains(rest) and !has_file) {
-                    const msg = try std.fmt.allocPrint(allocator, ".paths entry 'packages/{s}' has no matching folder under packages/", .{rest});
+                const has_file = if (disk_pkg_files) |df| df.contains(owned) else false;
+                if (!dd.contains(owned) and !has_file) {
+                    const msg = try std.fmt.allocPrint(allocator, ".paths entry '{s}' has no matching folder under {s}/", .{ owned, roots.packageRootOf(owned).? });
                     defer allocator.free(msg);
                     try report.addFinding(allocator, zon_rel, elem_lc.line, elem_lc.col, ROW_ID, msg, "");
                 }
@@ -649,16 +647,8 @@ pub fn checkTreeMetadata(
             break;
         }
     }
-    if (!has_root_zon and tree.has_packages_dir and !tree.root_zon_read_failed) {
-        try report.addFinding(
-            allocator,
-            ZON_PATH,
-            1,
-            1,
-            ROW_ID,
-            "packages/ directory exists but root build.zig.zon is missing",
-            "",
-        );
+    if (!has_root_zon and tree.has_package_root and !tree.root_zon_read_failed) {
+        try report.addFinding(allocator, ZON_PATH, 1, 1, ROW_ID, "a package root folder exists but root build.zig.zon is missing", "");
     }
     if (tree.zon_files.items.len == 0) return;
 
@@ -699,8 +689,8 @@ pub fn checkTreeMetadata(
             try all_dirs_set.put(allocator, cur, {});
         }
     }
-    if (tree.has_packages_dir or tree.package_dirs.items.len > 0) {
-        try all_dirs_set.put(allocator, "packages", {});
+    for (tree.package_dirs.items) |d| {
+        try all_dirs_set.put(allocator, dirName(d), {});
     }
 
     var parsed_zons: std.ArrayListUnmanaged(ParsedZon) = .empty;
@@ -747,25 +737,8 @@ pub fn checkTreeMetadata(
 
         const is_root = std.mem.eql(u8, pz.zon_rel, ZON_PATH);
 
-        // 1. Root `packages/` disk -> `.paths` check.
-        if (is_root) {
-            for (sorted_pkg_dirs) |dir_name| {
-                const expected = try std.fmt.allocPrint(allocator, "{s}{s}", .{ PACKAGES_PREFIX, dir_name });
-                defer allocator.free(expected);
-                var found = false;
-                for (pz.paths.items) |p| {
-                    if (std.mem.eql(u8, p, expected)) {
-                        found = true;
-                        break;
-                    }
-                }
-                if (!found) {
-                    const msg = try std.fmt.allocPrint(allocator, "folder 'packages/{s}' is missing from .paths in build.zig.zon", .{dir_name});
-                    defer allocator.free(msg);
-                    try report.addFinding(allocator, pz.zon_rel, pz.paths_lc.line, pz.paths_lc.col, ROW_ID, msg, "");
-                }
-            }
-        }
+        // 1. Every folder under a package root is in the root `.paths`.
+        if (is_root) try checkPackageDirsListed(allocator, pz, sorted_pkg_dirs, report);
 
         // 2. Legal and third-party notice files directly in this package directory (#1555).
         for (tree.all_files.items) |f_rel| {
@@ -853,9 +826,9 @@ pub fn checkTreeMetadata(
     }
 }
 
-/// Pure testable checker comparing direct subdirectories under `packages/` with `.paths` in root `build.zig.zon`.
-/// Regular files directly under `packages/` (e.g. `packages/README.md`) are not required in `.paths`,
-/// but are accepted if explicitly listed in `.paths`.
+/// Pure testable checker comparing the direct subfolders of package roots (repo-relative, e.g. `packages/alpha`)
+/// with `.paths` in root `build.zig.zon`. Regular files directly under a package root (e.g. `packages/README.md`)
+/// are not required in `.paths`, but are accepted if explicitly listed in `.paths`.
 pub fn checkZonAndPackages(
     allocator: std.mem.Allocator,
     zon_bytes: []const u8,
@@ -892,21 +865,17 @@ pub fn checkZonAndPackages(
     const sorted_dirs = try allocator.dupe([]const u8, package_dirs);
     defer allocator.free(sorted_dirs);
     std.mem.sort([]const u8, sorted_dirs, {}, lessThanSlice);
+    try checkPackageDirsListed(allocator, &pz, sorted_dirs, report);
+}
 
-    for (sorted_dirs) |dir_name| {
-        const expected = try std.fmt.allocPrint(allocator, "{s}{s}", .{ PACKAGES_PREFIX, dir_name });
-        defer allocator.free(expected);
-        var found = false;
+fn checkPackageDirsListed(allocator: std.mem.Allocator, pz: *const ParsedZon, sorted_pkg_dirs: []const []const u8, report: *root.Report) !void {
+    for (sorted_pkg_dirs) |dir| {
         for (pz.paths.items) |p| {
-            if (std.mem.eql(u8, p, expected)) {
-                found = true;
-                break;
-            }
-        }
-        if (!found) {
-            const msg = try std.fmt.allocPrint(allocator, "folder 'packages/{s}' is missing from .paths in build.zig.zon", .{dir_name});
+            if (std.mem.eql(u8, p, dir)) break;
+        } else {
+            const msg = try std.fmt.allocPrint(allocator, "folder '{s}' is missing from .paths in build.zig.zon", .{dir});
             defer allocator.free(msg);
-            try report.addFinding(allocator, ZON_PATH, pz.paths_lc.line, pz.paths_lc.col, ROW_ID, msg, "");
+            try report.addFinding(allocator, pz.zon_rel, pz.paths_lc.line, pz.paths_lc.col, ROW_ID, msg, "");
         }
     }
 }
@@ -932,7 +901,7 @@ test "ZC-ZON-PATHS: matching folders pass and regular files under packages/ are 
     {
         var rep: root.Report = .{};
         defer rep.deinit(a);
-        try checkZonAndPackages(a, zon, &.{ "beta", "alpha" }, &.{"README.md"}, &rep);
+        try checkZonAndPackages(a, zon, &.{ "packages/beta", "packages/alpha" }, &.{"packages/README.md"}, &rep);
         try std.testing.expectEqual(@as(usize, 0), rep.findings.items.len);
     }
 
@@ -951,7 +920,7 @@ test "ZC-ZON-PATHS: matching folders pass and regular files under packages/ are 
     {
         var rep: root.Report = .{};
         defer rep.deinit(a);
-        try checkZonAndPackages(a, zon_with_readme, &.{"alpha"}, &.{"README.md"}, &rep);
+        try checkZonAndPackages(a, zon_with_readme, &.{"packages/alpha"}, &.{"packages/README.md"}, &rep);
         try std.testing.expectEqual(@as(usize, 0), rep.findings.items.len);
     }
 }
@@ -973,7 +942,7 @@ test "ZC-ZON-PATHS: catches missing folder from .paths, stale .paths entry, dupl
         ;
         var rep: root.Report = .{};
         defer rep.deinit(a);
-        try checkZonAndPackages(a, zon, &.{ "alpha", "quickweights" }, &.{}, &rep);
+        try checkZonAndPackages(a, zon, &.{ "packages/alpha", "packages/quickweights" }, &.{}, &rep);
         try std.testing.expectEqual(@as(usize, 1), rep.findings.items.len);
         const f = rep.findings.items[0];
         try std.testing.expectEqualStrings(ZON_PATH, f.path);
@@ -996,7 +965,7 @@ test "ZC-ZON-PATHS: catches missing folder from .paths, stale .paths entry, dupl
         ;
         var rep: root.Report = .{};
         defer rep.deinit(a);
-        try checkZonAndPackages(a, zon, &.{"alpha"}, &.{}, &rep);
+        try checkZonAndPackages(a, zon, &.{"packages/alpha"}, &.{}, &rep);
         try std.testing.expectEqual(@as(usize, 1), rep.findings.items.len);
         const f = rep.findings.items[0];
         try std.testing.expectEqualStrings(ROW_ID, f.row_id);
@@ -1021,7 +990,7 @@ test "ZC-ZON-PATHS: catches missing folder from .paths, stale .paths entry, dupl
         ;
         var rep: root.Report = .{};
         defer rep.deinit(a);
-        try checkZonAndPackages(a, zon, &.{"alpha"}, &.{}, &rep);
+        try checkZonAndPackages(a, zon, &.{"packages/alpha"}, &.{}, &rep);
         try std.testing.expectEqual(@as(usize, 4), rep.findings.items.len);
         for (rep.findings.items) |f| {
             try std.testing.expectEqualStrings(ROW_ID, f.row_id);
@@ -1053,7 +1022,7 @@ test "ZC-ZON-PATHS: catches missing folder from .paths, stale .paths entry, dupl
     {
         var rep: root.Report = .{};
         defer rep.deinit(a);
-        try checkZonAndPackages(a, ".{ .name = .demo }\n", &.{"alpha"}, &.{}, &rep);
+        try checkZonAndPackages(a, ".{ .name = .demo }\n", &.{"packages/alpha"}, &.{}, &rep);
         try std.testing.expectEqual(@as(usize, 1), rep.findings.items.len);
         try std.testing.expectEqualStrings(ROW_ID, rep.findings.items[0].row_id);
     }
@@ -1078,7 +1047,7 @@ test "ZC-ZON-PATHS: end-to-end checkTree catches both directions, ignores packag
 
     // 1. packages/ exists without root build.zig.zon -> ZC-ZON-PATHS.
     {
-        var rep = try root.checkTreeWithOptions(a, io, tree_path, .{ .whole_repo = false },empty_rows, &.{});
+        var rep = try root.checkTreeWithOptions(a, io, tree_path, .{ .whole_repo = false }, empty_rows, &.{});
         defer rep.deinit(a);
         try std.testing.expectEqual(@as(usize, 1), rep.findings.items.len);
         try std.testing.expectEqualStrings(ROW_ID, rep.findings.items[0].row_id);
@@ -1099,7 +1068,7 @@ test "ZC-ZON-PATHS: end-to-end checkTree catches both directions, ignores packag
         ,
     });
     {
-        var rep = try root.checkTreeWithOptions(a, io, tree_path, .{ .whole_repo = false },empty_rows, &.{});
+        var rep = try root.checkTreeWithOptions(a, io, tree_path, .{ .whole_repo = false }, empty_rows, &.{});
         defer rep.deinit(a);
         try std.testing.expectEqual(@as(usize, 0), rep.findings.items.len);
     }
@@ -1108,7 +1077,7 @@ test "ZC-ZON-PATHS: end-to-end checkTree catches both directions, ignores packag
     try tmp.dir.createDirPath(io, "tree/packages/pkg_b");
     try tmp.dir.writeFile(io, .{ .sub_path = "tree/packages/pkg_b/root.zig", .data = "pub const b: u32 = 2;\n" });
     {
-        var rep = try root.checkTreeWithOptions(a, io, tree_path, .{ .whole_repo = false },empty_rows, &.{});
+        var rep = try root.checkTreeWithOptions(a, io, tree_path, .{ .whole_repo = false }, empty_rows, &.{});
         defer rep.deinit(a);
         try std.testing.expectEqual(@as(usize, 1), rep.findings.items.len);
         try std.testing.expectEqualStrings(ROW_ID, rep.findings.items[0].row_id);
@@ -1119,7 +1088,7 @@ test "ZC-ZON-PATHS: end-to-end checkTree catches both directions, ignores packag
     try tmp.dir.deleteTree(io, "tree/packages/pkg_a");
     try tmp.dir.deleteTree(io, "tree/packages/pkg_b");
     {
-        var rep = try root.checkTreeWithOptions(a, io, tree_path, .{ .whole_repo = false },empty_rows, &.{});
+        var rep = try root.checkTreeWithOptions(a, io, tree_path, .{ .whole_repo = false }, empty_rows, &.{});
         defer rep.deinit(a);
         try std.testing.expectEqual(@as(usize, 1), rep.findings.items.len);
         try std.testing.expectEqualStrings(ROW_ID, rep.findings.items[0].row_id);
@@ -1131,7 +1100,7 @@ test "ZC-ZON-PATHS: end-to-end checkTree catches both directions, ignores packag
     try tmp.dir.writeFile(io, .{ .sub_path = "tree/real.zon", .data = ".{ .paths = .{} }\n" });
     try tmp.dir.symLink(io, "real.zon", "tree/build.zig.zon", .{});
     {
-        var rep = try root.checkTreeWithOptions(a, io, tree_path, .{ .whole_repo = false },empty_rows, &.{});
+        var rep = try root.checkTreeWithOptions(a, io, tree_path, .{ .whole_repo = false }, empty_rows, &.{});
         defer rep.deinit(a);
         try std.testing.expectEqual(@as(usize, 1), rep.findings.items.len);
         try std.testing.expectEqualStrings("ZC-SYMLINK", rep.findings.items[0].row_id);
@@ -1278,7 +1247,7 @@ test "ZC-ZON-PATHS: checks every sub-package build.zig.zon, referenced files, le
     // 1. Fails on: root LICENSE, root THIRD-PARTY-MLX.txt, common/kernel_abi.zig, consumer/test/e4.zig.
     //    Does NOT falsely fail on root quickpack.yaml, dep.path("extra.zig"), or consumer's ../../scripts/data.tsv.
     {
-        var rep = try root.checkTreeWithOptions(a, io, repo_path, .{ .whole_repo = false },empty_rows, &.{});
+        var rep = try root.checkTreeWithOptions(a, io, repo_path, .{ .whole_repo = false }, empty_rows, &.{});
         defer rep.deinit(a);
         try std.testing.expectEqual(@as(usize, 4), rep.findings.items.len);
 
@@ -1354,7 +1323,7 @@ test "ZC-ZON-PATHS: checks every sub-package build.zig.zon, referenced files, le
         ,
     });
     {
-        var rep = try root.checkTreeWithOptions(a, io, repo_path, .{ .whole_repo = false },empty_rows, &.{});
+        var rep = try root.checkTreeWithOptions(a, io, repo_path, .{ .whole_repo = false }, empty_rows, &.{});
         defer rep.deinit(a);
         try std.testing.expectEqual(@as(usize, 0), rep.findings.items.len);
     }
@@ -1377,7 +1346,7 @@ test "ZC-ZON-PATHS: checks every sub-package build.zig.zon, referenced files, le
         ,
     });
     {
-        var rep = try root.checkTreeWithOptions(a, io, repo_path, .{ .whole_repo = false },empty_rows, &.{});
+        var rep = try root.checkTreeWithOptions(a, io, repo_path, .{ .whole_repo = false }, empty_rows, &.{});
         defer rep.deinit(a);
         try std.testing.expectEqual(@as(usize, 1), rep.findings.items.len);
         try std.testing.expectEqualStrings("packages/common/build.zig.zon", rep.findings.items[0].path);
@@ -1412,13 +1381,13 @@ test "error-path: checkZonAndPackages, checkTreeMetadata, parseZonFile, extractZ
             ;
             var rep: root.Report = .{};
             defer rep.deinit(a);
-            try checkZonAndPackages(a, zon, &.{ "alpha", "missing_pkg" }, &.{"README.md"}, &rep);
+            try checkZonAndPackages(a, zon, &.{ "packages/alpha", "packages/missing_pkg" }, &.{"packages/README.md"}, &rep);
 
-            var empty_tree: walk.WalkResult = .{ .has_packages_dir = true };
+            var empty_tree: walk.WalkResult = .{ .has_package_root = true };
             defer empty_tree.deinit(a);
             try checkTreeMetadata(a, &empty_tree, &rep);
 
-            var tree_with_zon: walk.WalkResult = .{ .has_packages_dir = true };
+            var tree_with_zon: walk.WalkResult = .{ .has_package_root = true };
             defer tree_with_zon.deinit(a);
             {
                 const z_rel = try a.dupe(u8, "build.zig.zon");
@@ -1461,7 +1430,7 @@ test "error-path: checkZonAndPackages, checkTreeMetadata, parseZonFile, extractZ
                 try tree_with_zon.all_dirs.append(a, dup);
             }
             {
-                const alpha_dup = try a.dupe(u8, "alpha");
+                const alpha_dup = try a.dupe(u8, "packages/alpha");
                 errdefer a.free(alpha_dup);
                 try tree_with_zon.package_dirs.append(a, alpha_dup);
             }
