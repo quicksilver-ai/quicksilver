@@ -100,13 +100,21 @@ pub fn digestCommand(
     return std.fmt.bytesToHex(raw, .lower);
 }
 
+/// Hashes the variables of the adapter sorted by name, so that their order in the file does not count.
 fn hashOverlayEnv(hash: *Sha, overlay: anytype) void {
-    if (overlay) |ov| {
-        var it = ov.env.iterator();
-        while (it.next()) |kv| {
-            field(hash, kv.key_ptr.*);
-            field(hash, kv.value_ptr.*);
+    const ov = overlay orelse return;
+    var last: ?[]const u8 = null;
+    for (0..ov.env.count()) |_| {
+        var next: ?[]const u8 = null;
+        for (ov.env.keys()) |name| {
+            if (last) |l| if (!std.mem.lessThan(u8, l, name)) continue;
+            if (next) |n| if (!std.mem.lessThan(u8, name, n)) continue;
+            next = name;
         }
+        const name = next orelse return;
+        field(hash, name);
+        field(hash, ov.env.get(name).?);
+        last = name;
     }
 }
 
