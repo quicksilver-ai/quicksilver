@@ -313,6 +313,33 @@ print(f"wheel smoke PASS: {mx.__version__} ({mx.__file__})")
 PY
 
   if [[ "$skip_selfcheck" -eq 0 ]]; then
+    # bindings/mlx/tests/smoke_test.py selfcheck imports numpy; install the hash-pinned
+    # numpy wheel for this Python ABI from scripts/ci/compat-suites.requirements.txt
+    # AFTER the zero-dependency wheel smoke check above has already passed.
+    numpy_req="$py_stage/numpy.req"
+    "$base_py" -I - "$repo_root/scripts/ci/compat-suites.requirements.txt" "$numpy_req" <<'PY'
+import pathlib, sys
+src, dst = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
+lines = src.read_text(encoding="utf-8").splitlines()
+out = []
+capture = False
+for line in lines:
+    stripped = line.strip()
+    if not capture:
+        if stripped.startswith("numpy=="):
+            capture = True
+            out.append(line)
+            if not stripped.endswith("\\"):
+                break
+    else:
+        out.append(line)
+        if not stripped.endswith("\\"):
+            break
+if not out or not any("--hash=sha256:" in ln for ln in out):
+    sys.exit(f"package-mlx-wheel: could not find hash-pinned numpy entry in {src}")
+dst.write_text("\n".join(out) + "\n", encoding="utf-8")
+PY
+    "$install_venv/bin/python" -I -m pip install -q --no-deps --only-binary=:all: --require-hashes -r "$numpy_req"
     site_dir="$("$install_venv/bin/python" -I -c 'import site; print(site.getsitepackages()[0])')"
     env -i PATH=/usr/bin:/bin HOME="$empty_home" DEVELOPER_DIR=/nonexistent \
       "$install_venv/bin/python" -I "$repo_root/bindings/mlx/tests/smoke_test.py" selfcheck "$site_dir"
