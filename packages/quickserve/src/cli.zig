@@ -2,6 +2,7 @@
 
 const std = @import("std");
 const http_server = @import("http_server.zig");
+const check_abi = @import("check_abi.zig");
 
 pub const DEFAULT_ENGINE: []const u8 = "builtin";
 
@@ -13,6 +14,13 @@ pub const USAGE = std.fmt.comptimePrint(
     \\  qsrv bench [--model <dir|pkg>] [--prompts <dir>] [--json <file>] [--runs <dir>] [--sampling <json>] [--settings <json>] [server options]
     \\  qsrv recipe show [--json] [--recipe <name>] [--variant <name>] [--engine <{s}|pkg|path>]
     \\  qsrv recipe help [same options as recipe show]   (lists the engine's own options)
+    \\  qsrv check-abi [--engine <pkg|path>] [--json] [--timeout-s <n>]
+    \\
+    \\qsrv check-abi checks that qsrv can use an engine library: its functions, option list, recipes and how it refuses
+    \\a model folder without a model. It needs no weights and starts no server. Without --engine it checks the model
+    \\package of this folder. It ends with 0 if no check failed, 1 if one failed, 2 for wrong usage.
+    \\  --json                      Print the report as one JSON object
+    \\  --timeout-s <n>             Limit for each check in seconds (default: 60)
     \\
     \\qsrv bench runs the standard benchmark cell (macOS): a fresh server per run, one unmeasured pre-warm per prompt,
     \\then each prompt twice, measured, after the machine cools to 40 C. It prints the six columns per run, per prompt
@@ -153,9 +161,19 @@ pub fn benchServerFlags(gpa: std.mem.Allocator, args: []const []const u8) std.me
     return out.toOwnedSlice(gpa);
 }
 
+pub const CheckAbiArgs = struct {
+    engine: ?[]const u8 = null,
+    json: bool = false,
+    timeout_s: u32 = 60,
+    help: bool = false,
+};
+
 pub const Command = union(enum) {
     serve: CliArgs,
     bench: BenchArgs,
+    check_abi: CheckAbiArgs,
+    /// Started only by `qsrv check-abi` itself.
+    check_abi_worker: check_abi.WorkerArgs,
     recipe_show: RecipeShowArgs,
     recipe_help: RecipeShowArgs,
     version,
@@ -195,11 +213,60 @@ pub fn parseCommand(args: []const []const u8) ParseError!Command {
     if (args.len >= 1 and std.mem.eql(u8, args[0], "bench")) {
         return .{ .bench = try parseBenchArgs(args[1..]) };
     }
+    if (args.len >= 1 and std.mem.eql(u8, args[0], "check-abi")) {
+        return .{ .check_abi = try parseCheckAbiArgs(args[1..]) };
+    }
+    if (args.len == 6 and std.mem.eql(u8, args[0], check_abi.WORKER_COMMAND)) {
+        return .{ .check_abi_worker = .{
+            .library = args[1],
+            .package_dir = args[2],
+            .backend = args[3],
+            .empty_dir = args[4],
+            .timeout_s = try parseTimeout(args[5]),
+        } };
+    }
     return .{ .serve = try parseArgs(args) };
 }
 
 pub fn parseBenchArgs(args: []const []const u8) ParseError!BenchArgs {
     return parseServeOrBench(args, .bench);
+}
+
+/// Seconds for `alarm(2)`, where 0 means no limit.
+fn parseTimeout(text: []const u8) ParseError!u32 {
+    const n = std.fmt.parseInt(u32, text, 10) catch return error.InvalidValue;
+    return if (n == 0) error.InvalidValue else n;
+}
+
+fn parseCheckAbiArgs(args: []const []const u8) ParseError!CheckAbiArgs {
+    var out: CheckAbiArgs = .{};
+    var seen_timeout = false;
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const arg = args[i];
+        if (std.mem.eql(u8, arg, "-h") or std.mem.eql(u8, arg, "--help")) return .{ .help = true };
+        if (std.mem.eql(u8, arg, "--json")) {
+            if (out.json) return error.DuplicateFlag;
+            out.json = true;
+            continue;
+        }
+        if (!std.mem.startsWith(u8, arg, "--")) return error.UnexpectedPositional;
+        const is_engine = std.mem.eql(u8, arg, "--engine");
+        if (!is_engine and !std.mem.eql(u8, arg, "--timeout-s")) return error.UnknownFlag;
+        i += 1;
+        if (i >= args.len) return error.MissingValue;
+        if (is_engine) {
+            if (out.engine != null) return error.DuplicateFlag;
+            // The built-in engine is not a library.
+            if (args[i].len == 0 or std.mem.eql(u8, args[i], DEFAULT_ENGINE)) return error.InvalidValue;
+            out.engine = args[i];
+        } else {
+            if (seen_timeout) return error.DuplicateFlag;
+            seen_timeout = true;
+            out.timeout_s = try parseTimeout(args[i]);
+        }
+    }
+    return out;
 }
 
 pub fn parseRecipeShowArgs(args: []const []const u8) ParseError!RecipeShowArgs {

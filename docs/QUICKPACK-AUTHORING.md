@@ -156,6 +156,10 @@ Contract rules:
 - **Host behavior:** `qsrv recipe help` queries `qs_engine_options_schema_v1` without loading weights and prints each option's effective value, provenance (`from <recipe|flag>` vs `default`), choices, bounds, `applies_to`, and help text. `qsrv` (the server) and `qsrv bench` validate merged `serve.engine_options` + `--engine-options` pre-load on the same loaded library handle before loading the tokenizer or weights (unknown schema versions or unknown option kinds skip the early check with a note and defer to `open()`).
 - **Discovery:** `qpk inspect` recognizes `qs_engine_options_schema_v1` as a built-in Quicksilver contract without requiring a custom header and surfaces it in `entrypoint.options_schema_symbol`. See [packages/quickengine/README.md](../packages/quickengine/README.md#engine-options) and [packages/quickserve/README.md](../packages/quickserve/README.md#commands) for usage examples.
 
+#### Check the engine
+
+After `qpk build`, run `qsrv check-abi` in the package folder. It loads the engine the way the server does, without weights, and names each check that fails. The exit code is 0 if no check failed, so CI can use it. `--json` prints the report as JSON (`qsrv.check_abi.v1`). See [what it does not test](../packages/quickserve/README.md#commands).
+
 ### GPU Backend Plugin (`kind: backend`)
 
 ```yaml

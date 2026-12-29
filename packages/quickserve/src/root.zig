@@ -20,6 +20,7 @@ pub const bench_box = @import("bench_box.zig");
 pub const bench_regex = @import("bench_regex.zig");
 pub const http_server = @import("http_server.zig");
 pub const recipes = @import("recipes.zig");
+pub const check_abi = @import("check_abi.zig");
 pub const cli = @import("cli.zig");
 
 pub const EngineHost = engine_host.EngineHost;

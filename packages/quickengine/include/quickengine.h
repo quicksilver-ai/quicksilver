@@ -489,6 +489,8 @@ typedef struct QsModelVtable {
 #define QS_ENGINE_ERR_ALREADY_REGISTERED (-2)
 #define QS_ENGINE_ERR_REGISTRY_FULL     (-3)
 
+/* Copies the engine's table to `out_table`, sets `*out_written` to its size and returns QS_ENGINE_OK. If `cap` is less
+   than sizeof(QsEngine), it returns another value and writes nothing past `cap`; `*out_written` is then not defined. */
 int qs_engine_plugin_init_v2(QsEngine* out_table, uint32_t cap, uint32_t* out_written);
 int qs_engine_register_model(const QsModelVtable* vtable);
 size_t qs_engine_registered_model_count(void);

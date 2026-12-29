@@ -1806,7 +1806,7 @@ fn displayJsonValue(aa: Allocator, json: []const u8) Allocator.Error![]const u8 
 }
 
 /// Writes characters that can control a terminal as `\uXXXX`.
-fn escapeTerminalControls(aa: Allocator, text: []const u8) Allocator.Error![]const u8 {
+pub fn escapeTerminalControls(aa: Allocator, text: []const u8) Allocator.Error![]const u8 {
     if (qe.isOneLineText(text)) return text;
     const view = std.unicode.Utf8View.init(text) catch return "(not valid UTF-8)";
     var out: std.ArrayListUnmanaged(u8) = .empty;
@@ -2244,7 +2244,7 @@ fn formatPackageList(buf: []u8, names: []const []u8) []const u8 {
     return buf[0..pos];
 }
 
-fn isDirectLibraryPath(arg: []const u8) bool {
+pub fn isDirectLibraryPath(arg: []const u8) bool {
     return std.mem.indexOfScalar(u8, arg, '/') != null or
         std.mem.endsWith(u8, arg, ".dylib") or
         std.mem.endsWith(u8, arg, ".so");
