@@ -450,7 +450,11 @@ pub fn main(init: std.process.Init) !void {
                 },
                 .picker = picker_io,
             }, &rdiag) catch |err| {
-                std.debug.print("qsrv: recipe resolution failed ({s}): {s}\n", .{ @errorName(err), rdiag.message() });
+                if (err == error.EndOfStream) {
+                    std.debug.print("qsrv: {s}\n", .{rdiag.message()});
+                } else {
+                    std.debug.print("qsrv: recipe resolution failed ({s}): {s}\n", .{ @errorName(err), rdiag.message() });
+                }
                 std.process.exit(1);
             };
             defer resolved.deinit(gpa);
