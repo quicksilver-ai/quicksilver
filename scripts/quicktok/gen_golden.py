@@ -374,6 +374,8 @@ TIKTOKEN_TEXTS = [
     "Vie\u0323\u0302t Nam, Zu\u0308rich, nai\u0308ve cafe\u0301, \u1112\u1161\u11ab\u1100\u116e\u11a8, \u212b, \ufb01",
     "\"])\u064e\u0628 ();\u0e31\u0e19 //\u0bbe\u0b95",
     "😀👍🏽👨‍👩‍👧‍👦 🇯🇵 ﷽ \u200b\u00a0\u3000|",
+    # U+FE0F, the emoji selector, is a combining mark too.
+    "Note \u26a0\ufe0f: we \u2764\ufe0f tests!!\u2600\ufe0f (\u2714\ufe0f)\n\u2139\ufe0f 1\ufe0f\u20e3",
     "<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n<think>\nplan\n</think>\n\nok<|im_end|>",
     "<tool_call>\n<function=get>\n<parameter=q>\nx\n</parameter>\n</function>\n</tool_call>",
     "{\"key\": [1, 2.5, null, true], \"path\": \"C:\\\\dir\\\\file.txt\", \"url\": \"https://example.com/a?b=c&d=%20\"}",
@@ -988,8 +990,6 @@ def main() -> int:
                 "<s>[INST] hello [/INST]</s>",
                 "<think>reasoning</think> answer",
                 "plain text with emoji 😀👍🏽 and Việt Nam 日本語",
-                # Combining marks after two or more punctuation characters start a new word.
-                "\"])\u064e\u0628 ();\u0e31\u0e19 //\u0bbe\u0b95",
             ]
             for add_sp in (False, True):
                 for enc_sp in (False, True):
