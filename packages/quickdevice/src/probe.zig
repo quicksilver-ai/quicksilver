@@ -499,9 +499,26 @@ pub const CATALOG = [_]CatalogEntry{
         .vendor = .amd,
         .gpu_family = "gfx1201",
         .pci_vendor = 0x1002,
-        .pci_device = 0x7551,
+        .pci_device = 0x7550,
         .default_gpu_cores = 56,
         .default_vram_gb = 16,
+        .unified_memory = false,
+        .memory_bandwidth_gbs = 640,
+        .shared_mem_kb = 64,
+        .max_threads_per_group = 1024,
+        .endpoints = &EP_AMD_RDNA4,
+        .features = &FEAT_AMD_RDNA4,
+    },
+    .{
+        .match_substring = "R9700",
+        .device_id = "amd-r9700-rdna4",
+        .chip = "AMD Radeon AI PRO R9700",
+        .vendor = .amd,
+        .gpu_family = "gfx1201",
+        .pci_vendor = 0x1002,
+        .pci_device = 0x7551,
+        .default_gpu_cores = 64,
+        .default_vram_gb = 32,
         .unified_memory = false,
         .memory_bandwidth_gbs = 640,
         .shared_mem_kb = 64,
@@ -632,12 +649,33 @@ pub const CATALOG = [_]CatalogEntry{
 };
 
 comptime {
+    @setEvalBranchQuota(100_000);
     // Every feature referenced by a hardware CATALOG entry must exist in `profile.FEATURE_CATALOG`
     // so attested vs non-attested gating has a single source of truth (#826).
     for (CATALOG) |entry| {
         for (entry.features) |feat| {
             if (prof.lookupFeatureSpec(feat) == null) {
                 @compileError("CATALOG feature '" ++ feat ++ "' missing from profile.FEATURE_CATALOG");
+            }
+        }
+    }
+    // `applyFamilyFacts` reads the first entry of a family for all its cards, and `matchCard` takes
+    // the family of a PCI ID from any entry with that ID.
+    for (CATALOG, 0..) |a, i| {
+        if (a.vendor != .amd) continue;
+        for (CATALOG[i + 1 ..]) |b| {
+            if (b.vendor != .amd) continue;
+            const same_family = std.mem.eql(u8, a.gpu_family, b.gpu_family);
+            if (a.pci_device == b.pci_device and !same_family) {
+                @compileError("CATALOG: '" ++ a.device_id ++ "' and '" ++ b.device_id ++ "' share a PCI ID but not the gpu_family");
+            }
+            if (same_family and (a.unified_memory != b.unified_memory or
+                a.shared_mem_kb != b.shared_mem_kb or
+                a.max_threads_per_group != b.max_threads_per_group or
+                a.endpoints.ptr != b.endpoints.ptr or
+                a.features.ptr != b.features.ptr))
+            {
+                @compileError("CATALOG: '" ++ a.device_id ++ "' and '" ++ b.device_id ++ "' disagree about their gpu_family");
             }
         }
     }
@@ -732,20 +770,71 @@ pub fn lookupCatalogByChip(chip: []const u8) ?*const CatalogEntry {
     return null;
 }
 
-pub fn lookupCatalogByPci(pci_vendor: u16, pci_device: u16) ?*const CatalogEntry {
-    if (pci_vendor == 0 or pci_device == 0) return null;
-    for (&CATALOG) |*entry| {
-        if (entry.pci_vendor == pci_vendor and entry.pci_device == pci_device) return entry;
+/// Which catalog entry a PCI card is.
+pub const CardMatch = struct {
+    /// The one entry that fits, or null: then the card has no model name.
+    entry: ?*const CatalogEntry = null,
+    /// The entries that fit. More than one means that the measured data cannot tell them apart.
+    fitting_buf: [CATALOG.len]*const CatalogEntry = undefined,
+    fitting_len: usize = 0,
+    /// Chip family of the PCI ID, also when no single entry fits. Empty if the ID is not in the catalog.
+    gpu_family: []const u8 = "",
+
+    pub fn fitting(self: *const CardMatch) []const *const CatalogEntry {
+        return self.fitting_buf[0..self.fitting_len];
     }
-    return null;
+};
+
+/// Matches a card by its PCI ID and, if they were measured (not 0), its compute units: several
+/// models share a PCI ID. The chip family never names a card, because it does not belong to one model.
+pub fn matchCard(pci_vendor: u16, pci_device: u16, compute_units: u32) CardMatch {
+    var out: CardMatch = .{};
+    if (pci_vendor == 0 or pci_device == 0) return out;
+    for (&CATALOG) |*entry| {
+        if (entry.pci_vendor != pci_vendor or entry.pci_device != pci_device) continue;
+        out.gpu_family = entry.gpu_family;
+        if (compute_units != 0 and entry.default_gpu_cores != compute_units) continue;
+        out.fitting_buf[out.fitting_len] = entry;
+        out.fitting_len += 1;
+    }
+    if (out.fitting_len == 1) out.entry = out.fitting_buf[0];
+    return out;
 }
 
-pub fn lookupCatalogByGfxFamily(gfx_family: []const u8) ?*const CatalogEntry {
-    if (gfx_family.len == 0) return null;
+/// Fills what the catalog knows about the chip family of `profile`, for a card without a model name.
+/// Nothing here belongs to one model: no name, no bandwidth.
+fn applyFamilyFacts(allocator: Allocator, profile: *DeviceProfile) !void {
     for (&CATALOG) |*entry| {
-        if (std.ascii.eqlIgnoreCase(entry.gpu_family, gfx_family)) return entry;
+        if (entry.vendor != .amd or !std.ascii.eqlIgnoreCase(entry.gpu_family, profile.gpu_family)) continue;
+        return applyChipFacts(allocator, profile, entry);
     }
-    return null;
+}
+
+/// Gives a card that no single catalog entry fits a neutral name, and returns the note that says why.
+fn nameUnlistedCard(allocator: Allocator, profile: *DeviceProfile, card: LinuxDrmCard, match: *const CardMatch) ![]u8 {
+    const chip = if (prof.isUnsetString(profile.gpu_family))
+        try std.fmt.allocPrint(allocator, "{s} GPU", .{if (card.pci_vendor == 0x1002) "AMD" else "NVIDIA"})
+    else
+        try std.fmt.allocPrint(allocator, "AMD {s} GPU", .{profile.gpu_family});
+    defer allocator.free(chip);
+    // The profile starts as a copy of the host profile, so `chip` holds the name of the CPU.
+    try profile.setField(allocator, .chip, chip, .derived);
+
+    var note: std.ArrayListUnmanaged(u8) = .empty;
+    errdefer note.deinit(allocator);
+    try note.print(allocator, "the card {x:0>4}:{x:0>4}", .{ card.pci_vendor, card.pci_device });
+    if (profile.gpu_cores > 0) try note.print(allocator, " with {d} compute units", .{profile.gpu_cores});
+    if (match.fitting_len == 0) {
+        try note.print(allocator, " is not in the device catalog; it is used as '{s}'", .{chip});
+    } else {
+        try note.appendSlice(allocator, " can be one of these: ");
+        for (match.fitting(), 0..) |entry, i| {
+            if (i > 0) try note.appendSlice(allocator, ", ");
+            try note.appendSlice(allocator, entry.device_id);
+        }
+        try note.print(allocator, "; it is used as '{s}'. To name it, set device_id in ~/.quickdevice/device.yaml", .{chip});
+    }
+    return note.toOwnedSlice(allocator);
 }
 
 /// Fills missing fields on `profile` from a matched `CatalogEntry` without clobbering
@@ -759,18 +848,28 @@ pub fn applyCatalogEntry(allocator: Allocator, profile: *DeviceProfile, entry: *
     if (!profile.present(.chip)) try profile.setField(allocator, .chip, entry.chip, .catalog);
     if (!profile.present(.vendor)) try profile.setField(allocator, .vendor, entry.vendor, .catalog);
     if (!profile.present(.gpu_family)) try profile.setField(allocator, .gpu_family, entry.gpu_family, .catalog);
-    if (!profile.present(.unified_memory)) try profile.setField(allocator, .unified_memory, entry.unified_memory, .catalog);
-    inline for (.{ prof.ScalarField.memory_bandwidth_gbs, prof.ScalarField.shared_mem_kb, prof.ScalarField.max_threads_per_group }) |f| {
+    if (!profile.present(.memory_bandwidth_gbs)) try profile.setField(allocator, .memory_bandwidth_gbs, entry.memory_bandwidth_gbs, .catalog);
+    try applyChipFacts(allocator, profile, entry);
+}
+
+/// The part of `applyCatalogEntry` that is the same for every card with this chip.
+fn applyChipFacts(allocator: Allocator, profile: *DeviceProfile, entry: *const CatalogEntry) !void {
+    const prior = profile.source;
+    profile.source = .catalog;
+    defer profile.source = prior;
+    inline for (.{ prof.ScalarField.unified_memory, prof.ScalarField.shared_mem_kb, prof.ScalarField.max_threads_per_group }) |f| {
         if (!profile.present(f)) {
             try profile.setField(allocator, f, @field(entry, @tagName(f)), .catalog);
         }
     }
+    const wave_known = profile.hasFeature("wave32") or profile.hasFeature("wave64");
     // Configurable capacities and attested hardware features require live probe observations (#826).
     for (entry.endpoints) |ep| {
         if (!prof.isAttestedFeature(ep)) try profile.addEndpoint(allocator, ep);
     }
     for (entry.features) |feat| {
         if (prof.isAttestedFeature(feat)) continue;
+        if (wave_known and std.mem.startsWith(u8, feat, "wave")) continue;
         try profile.addFeature(allocator, feat);
     }
 }
@@ -1011,6 +1110,15 @@ pub const KfdNodeProps = struct {
         if (self.simd_count == 0) return 0;
         const div: u32 = if (self.simd_per_cu > 0) self.simd_per_cu else 4;
         return self.simd_count / div;
+    }
+
+    /// The profile feature for the measured wave size, or null if the driver reports none.
+    pub fn waveFeature(self: KfdNodeProps) ?[]const u8 {
+        return switch (self.wave_front_size) {
+            32 => "wave32",
+            64 => "wave64",
+            else => null,
+        };
     }
 
     /// True when the KFD topology node also exposes host CPU cores (unified-memory APU).
@@ -1515,9 +1623,12 @@ pub const ProbedGpu = struct {
     profile: DeviceProfile = .{},
     /// Ordered GPU backend endpoints (filtered through `backend_catalog`, excluding `"cpu"`).
     endpoints: []const []const u8 = &.{},
+    /// Why the card has no model name (`matchCard`), and which entries it can be. Empty if it has one.
+    catalog_note: []const u8 = "",
 
     pub fn deinit(self: *ProbedGpu, allocator: Allocator) void {
         prof.freeStr(allocator, self.id);
+        prof.freeStr(allocator, self.catalog_note);
         self.profile.deinit(allocator);
         prof.freeStrList(allocator, self.endpoints);
         self.* = .{};
@@ -1527,6 +1638,7 @@ pub const ProbedGpu = struct {
         var out: ProbedGpu = .{};
         errdefer out.deinit(allocator);
         out.id = try prof.dupStr(allocator, self.id);
+        out.catalog_note = try prof.dupStr(allocator, self.catalog_note);
         out.profile = try self.profile.clone(allocator);
         out.endpoints = try prof.cloneStrList(allocator, self.endpoints);
         return out;
@@ -1857,28 +1969,36 @@ pub fn buildLinuxHostProbeWithMem(
                     try p.addFeature(allocator, "wmma_bf16");
                     try p.addFeature(allocator, "wmma_fp8");
                     try p.addFeature(allocator, "wmma_int8");
-                    try p.addFeature(allocator, "wave32");
+                    try p.addFeature(allocator, kfd.waveFeature() orelse "wave32");
                 } else if (std.mem.eql(u8, fam, "gfx1151")) {
                     try p.addEndpoint(allocator, "rdna4");
                     try p.addFeature(allocator, "rdna35");
                     try p.addFeature(allocator, "wmma_bf16");
                     try p.addFeature(allocator, "wmma_int8");
-                    try p.addFeature(allocator, "wave32");
+                    try p.addFeature(allocator, kfd.waveFeature() orelse "wave32");
+                } else if (kfd.waveFeature()) |wave| {
+                    try p.addFeature(allocator, wave);
                 }
                 try p.addEndpoint(allocator, "hip");
             }
         }
 
+        const match = matchCard(card.pci_vendor, card.pci_device, if (card.kfd) |kfd| kfd.computeUnits() else 0);
+        var catalog_note: []const u8 = "";
+        errdefer prof.freeStr(allocator, catalog_note);
+
         if (card.pci_vendor == 0x1002) {
             try p.setField(allocator, .vendor, .amd, .host);
-            if (lookupCatalogByPci(card.pci_vendor, card.pci_device)) |entry| {
-                try p.setField(allocator, .chip, entry.chip, .catalog);
-                try applyCatalogEntry(allocator, &p, entry);
-            } else if (lookupCatalogByGfxFamily(p.gpu_family)) |entry| {
+            if (match.entry) |entry| {
                 try p.setField(allocator, .chip, entry.chip, .catalog);
                 try applyCatalogEntry(allocator, &p, entry);
             } else {
+                if (!p.present(.gpu_family) and match.gpu_family.len > 0) {
+                    try p.setField(allocator, .gpu_family, match.gpu_family, .catalog);
+                }
+                try applyFamilyFacts(allocator, &p);
                 try p.addEndpoint(allocator, "hip");
+                catalog_note = try nameUnlistedCard(allocator, &p, card, &match);
             }
             const is_apu = p.present(.unified_memory) and p.unified_memory;
             const total_mem: u64 = if (is_apu) host_mem_bytes else card.vram_bytes;
@@ -1894,7 +2014,7 @@ pub fn buildLinuxHostProbeWithMem(
             if (!prof.isUnsetString(nvidia_driver)) {
                 try p.setField(allocator, .driver_version, nvidia_driver, .host);
             }
-            if (lookupCatalogByPci(card.pci_vendor, card.pci_device)) |entry| {
+            if (match.entry) |entry| {
                 try p.setField(allocator, .chip, entry.chip, .catalog);
                 try applyCatalogEntry(allocator, &p, entry);
             } else {
@@ -1902,6 +2022,7 @@ pub fn buildLinuxHostProbeWithMem(
                 try p.addFeature(allocator, "bf16");
                 try p.addFeature(allocator, "fp16");
                 try p.addFeature(allocator, "int8");
+                catalog_note = try nameUnlistedCard(allocator, &p, card, &match);
             }
             if (card.vram_bytes > 0) {
                 try p.setField(allocator, .total_memory_bytes, card.vram_bytes, .host);
@@ -1923,6 +2044,7 @@ pub fn buildLinuxHostProbeWithMem(
         errdefer prof.freeStrList(allocator, eps);
         if (eps.len == 0) {
             prof.freeStrList(allocator, eps);
+            prof.freeStr(allocator, catalog_note);
             p.deinit(allocator);
             continue;
         }
@@ -1940,6 +2062,7 @@ pub fn buildLinuxHostProbeWithMem(
             .id = id,
             .profile = p,
             .endpoints = eps,
+            .catalog_note = catalog_note,
         });
     }
 
@@ -2245,5 +2368,45 @@ pub fn probeHostDevices(allocator: Allocator, options: ProbeOptions) !HostProbe 
         prof.freeStrList(allocator, g.endpoints);
         g.endpoints = updated_eps;
     }
+    logUnlistedCards(result.gpus);
     return result;
+}
+
+var unlisted_cards_logged: std.atomic.Value(bool) = .init(false);
+
+/// Logs the cards without a model name, once per process: one command can probe more than once.
+fn logUnlistedCards(gpus: []const ProbedGpu) void {
+    for (gpus) |*g| {
+        if (needsCatalogNote(g)) break;
+    } else return;
+    if (unlisted_cards_logged.swap(true, .monotonic)) return;
+    for (gpus) |*g| {
+        if (needsCatalogNote(g)) std.log.warn("quickdevice: {s}", .{g.catalog_note});
+    }
+}
+
+/// False if the card has a model name, or if the user named it in a device file.
+pub fn needsCatalogNote(gpu: *const ProbedGpu) bool {
+    return gpu.catalog_note.len > 0 and gpu.profile.provenance.device_id == .derived;
+}
+
+test "error-path: applyFamilyFacts, applyChipFacts, nameUnlistedCard" {
+    const qsgate = @import("qsgate");
+    const runs = try qsgate.run(struct {
+        fn runCheck(allocator: Allocator) !void {
+            var p: DeviceProfile = .{ .source = .host };
+            defer p.deinit(allocator);
+            try p.setField(allocator, .chip, "a processor", .host);
+            try p.setField(allocator, .gpu_family, "gfx1201", .host);
+            try applyFamilyFacts(allocator, &p);
+            try applyChipFacts(allocator, &p, findCatalogEntryById("amd-r9700-rdna4").?);
+            const card: LinuxDrmCard = .{ .card_index = 0, .pci_vendor = 0x1002, .pci_device = 0x7550 };
+            const match = matchCard(card.pci_vendor, card.pci_device, 0);
+            const note = try nameUnlistedCard(allocator, &p, card, &match);
+            defer allocator.free(note);
+            try std.testing.expectEqualStrings("AMD gfx1201 GPU", p.chip);
+            try std.testing.expect(std.mem.indexOf(u8, note, "amd-rx-9070-rdna4") != null);
+        }
+    }.runCheck, .{});
+    try std.testing.expect(runs >= 2);
 }
