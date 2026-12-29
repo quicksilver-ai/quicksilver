@@ -562,7 +562,7 @@ pub const rows = [_]Row{
     .{
         .id = "QPK-MANIFEST-2",
         .added_by = "manifest-edit-2054",
-        .scope = &.{"packages/quickpack/src/"},
+        .scope = &.{"packages/quickpack/"},
         .include_tests = false,
         .owners = &.{
             .{ .path = "packages/quickpack/src/activation.zig" },
@@ -575,7 +575,7 @@ pub const rows = [_]Row{
     .{
         .id = "QPK-MANIFEST-3",
         .added_by = "manifest-edit-2054",
-        .scope = &.{"packages/quickpack/src/"},
+        .scope = &.{"packages/quickpack/"},
         .include_tests = false,
         .allow = &.{
             .{

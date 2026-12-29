@@ -2270,29 +2270,93 @@ test "an exception covers its names in its file, and nothing else" {
     }
 }
 
-test "live rows still check a file that moved, and an excepted file for its other names" {
+test "MO-1 finds the process default in a file that may use only the field" {
     const a = std.testing.allocator;
-    const cases = [_]struct { id: []const u8, path: []const u8, src: []const u8 }{
-        .{ .id = "MO-1", .path = "new_folder/a.zig", .src = "const x = q.defaultOrder();\n" },
-        .{
-            .id = "MO-1",
-            .path = "packages/groups/fusion/src/gen_table.zig",
-            .src = "const f = q.math_order;\nconst x = q.defaultOrder();\n",
-        },
-        .{ .id = "LG-1", .path = "packages/quickpack/test/a.zig", .src = "const x = q.publishLicenseGate();\n" },
-    };
-    for (cases) |case| {
-        const live = for (zc.table.rows) |row| {
-            if (std.mem.eql(u8, row.id, case.id)) break row;
-        } else return error.MissingRow;
-        var r = try zc.checkSource(a, case.path, case.src, &.{live}, NO_ALLOW);
-        defer r.deinit(a);
-        var hits: usize = 0;
-        for (r.findings.items) |f| {
-            if (std.mem.eql(u8, f.row_id, case.id)) hits += 1;
-        }
-        try std.testing.expectEqual(@as(usize, 1), hits);
+    const live = for (zc.table.rows) |row| {
+        if (std.mem.eql(u8, row.id, "MO-1")) break row;
+    } else return error.MissingRow;
+    const src = "const f = q.math_order;\nconst x = q.defaultOrder();\n";
+    var r = try zc.checkSource(a, "packages/groups/fusion/src/gen_table.zig", src, &.{live}, NO_ALLOW);
+    defer r.deinit(a);
+    var hits: usize = 0;
+    for (r.findings.items) |f| {
+        if (std.mem.eql(u8, f.row_id, "MO-1")) hits += 1;
     }
+    try std.testing.expectEqual(@as(usize, 1), hits);
+}
+
+/// A statement that breaks `rule`, or null for the kinds that name functions or tests of certain files.
+fn plantedStatement(a: std.mem.Allocator, rule: zc.Rule) !?[]u8 {
+    const p = std.fmt.allocPrint;
+    return switch (rule) {
+        .forbid_names_in_decls, .no_self_after_rmw, .error_path_coverage => null,
+        .no_builtin => |names| try p(a, "_ = {s}(q);", .{names[0]}),
+        .no_embed_suffixes => |suffixes| try p(a, "_ = @embedFile(\"a{s}\");", .{suffixes[0]}),
+        .names_only_in_owners => |spec| if (spec.names.len == 0)
+            try p(a, "_ = q.{s}(1);", .{spec.method_calls[0]})
+        else switch (spec.names[0]) {
+            .exact => |s| try p(a, "_ = q.{s}; }}\nfn {s}() void {{", .{ s, s }),
+            .prefix => |s| try p(a, "_ = q.{s}x; }}\nfn {s}x() void {{", .{ s, s }),
+            .camel_prefix => |s| try p(a, "_ = q.{s}Xx; }}\nfn {s}Xx() void {{", .{ s, s }),
+            .suffix => |s| try p(a, "_ = q.@\"x{s}\"; }}\nfn @\"x{s}\"() void {{", .{ s, s }),
+        },
+        .align_only_names => |names| try p(a, "_ = q.{s} + 1;", .{names[0]}),
+        .strings_only_in_owners => |strings| try p(a, "_ = \"{s}\";", .{strings[0]}),
+        .strings_match_only_in_owners => |spec| if (spec.exact.len > 0)
+            try p(a, "_ = \"{s}\";", .{spec.exact[0]})
+        else if (spec.prefixes.len > 0)
+            try p(a, "_ = \"{s}\";", .{spec.prefixes[0]})
+        else
+            try p(a, "_ = \"{s}\";", .{spec.suffixes[0]}),
+        .no_binop_on_field => |spec| try p(a, "q.{s} += 1;", .{spec.fields[0]}),
+        .untrusted_git_subcommands => |spec| try p(a, "q.run(.{s}, .{{ .git_args = &.{{\"push\"}} }});", .{spec.tool_rows[0]}),
+        .receiver_aware_calls => |spec| try p(a, "_ = q.{s}(1);", .{spec.owner_module_methods[0]}),
+        .literal_arg => |spec| try p(a, "_ = @import(\"{s}\").{s}(q, q, q, q, q);", .{ spec.import_module, spec.callees[0].name }),
+        .std_path_gate => try p(a, "_ = @import(\"std\").fs.cwd();", .{}),
+        .extern_gate => |spec| try p(a, "}}\nextern \"c\" fn {s}planted() void;\nfn g() void {{", .{
+            if (spec.match_prefixes.len > 0) spec.match_prefixes[0] else "",
+        }),
+        .import_member_gate => |spec| try p(a, "_ = @import(\"{s}\").planted();", .{spec.import_modules[0]}),
+        .no_inline_asm => try p(a, "asm volatile (\"nop\");", .{}),
+        .no_error_dropping_handlers => try p(a, "q.f() catch {{}};", .{}),
+        .no_method_on_call_result => |spec| try p(a, "_ = q.{s}().{s}(1);", .{ spec.factory_callees[0], spec.forbidden_methods[0] }),
+        .no_ptr_field_access_on_abi_types => |spec| try p(a, "}}\nfn g(e: *const q.{s}) void {{ _ = e.x;", .{spec.abi_type_names[0]}),
+        .no_raw_mul_in_len_guard => try p(a, "if (q.len < q.a * q.b) return;", .{}),
+        .no_literal_launch_size => |spec| try p(a, "q.launchThreads(q, .{{ 1, 1, 1 }}, .{{ {d}, 1, 1 }});", .{spec.forbidden_value}),
+        .no_call_with_arg => |spec| try p(a, "q.{s}(q, q, q.{s});", .{ spec.callees[0].name, spec.arg_names[0] }),
+        .no_unrecorded_neg_one_return => try p(a, "_ = @import(\"../packages/quickmlx/src/mlx.zig\");", .{}),
+        .no_offset_to_unsigned_index => try p(a, "_ = @as(usize, @intCast(q.offset));", .{}),
+        .no_try_in_assigned_literal => try p(a, "q.x = .{{ .p = try q.d() }};", .{}),
+    };
+}
+
+test "every live row checks a file in a new folder of its scope" {
+    const a = std.testing.allocator;
+    var missed: std.ArrayListUnmanaged(u8) = .empty;
+    defer missed.deinit(a);
+    var rows_checked: usize = 0;
+    for (zc.table.rows) |row| {
+        const stmt = try plantedStatement(a, row.rule) orelse continue;
+        defer a.free(stmt);
+        const src = try std.fmt.allocPrint(a, "pub fn f(q: anytype) !void {{ {s} }}\n", .{stmt});
+        defer a.free(src);
+        var folders: usize = 0;
+        for (row.scope) |scope| {
+            if (scope.len > 0 and scope[scope.len - 1] != '/') continue; // one file
+            folders += 1;
+            const path = try std.fmt.allocPrint(a, "{s}new_folder/a.zig", .{scope});
+            defer a.free(path);
+            var r = try zc.checkSource(a, path, src, &.{row}, NO_ALLOW);
+            defer r.deinit(a);
+            for (r.findings.items) |f| {
+                if (std.mem.eql(u8, f.row_id, row.id) and std.mem.eql(u8, f.path, path)) break;
+            } else try missed.print(a, "{s} in {s}: {s}", .{ row.id, path, src });
+            if (hasFindingId(&r, "ZC-PARSE")) try missed.print(a, "does not parse: {s}: {s}", .{ row.id, src });
+        }
+        if (folders > 0) rows_checked += 1;
+    }
+    try std.testing.expectEqualStrings("", missed.items);
+    try std.testing.expect(rows_checked >= 80);
 }
 
 test {

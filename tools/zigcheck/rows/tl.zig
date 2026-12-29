@@ -380,7 +380,7 @@ pub const rows = [_]Row{
     .{
         .id = "TL-2",
         .added_by = "#2028",
-        .scope = &.{ "packages/quickpack/src/", "packages/quickserve/src/" },
+        .scope = &.{ "packages/quickpack/", "packages/quickserve/" },
         .owners = &.{
             .{ .path = "packages/quickpack/src/program.zig" },
         },
