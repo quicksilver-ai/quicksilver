@@ -2777,7 +2777,8 @@ pub fn resolveProjectBackend(
 ///    - Installed -> returns `.quickpack/weights/<name>` (disambiguates multiple installed packs).
 ///    - Uninstalled & declared -> on TTY shows size + source and prompts `[y/N]` before calling
 ///      `install_weight_fn`; off TTY fails closed naming the exact `qpk install --weight <name>` command.
-/// 3. Project `.quickpack/weights/` auto-lookup via `quickpack_lookup.listPackages`:
+/// 3. Project `.quickpack/weights/` auto-lookup via `quickpack_lookup.listModelWeights`, which leaves
+///    out the weights that belong to another installed pack:
 ///    - 1 installed -> auto-select.
 ///    - >1 installed -> interactive `quickterm` picker on a TTY (saves nothing, asks each time),
 ///      or `error.ModelChoiceNeeded` listing all found packages on non-TTY.
@@ -2904,7 +2905,7 @@ pub fn resolveProjectModel(
         };
     }
 
-    const weights_opt: ?[][]u8 = qpl.listPackages(allocator, io, opts.project_dir, .weight) catch |err| switch (err) {
+    const weights_opt: ?[][]u8 = qpl.listModelWeights(allocator, opts.project_dir) catch |err| switch (err) {
         error.StoreMissing => null,
         else => {
             setDiag(diag, "failed to list .quickpack/weights/ ({s}): {s}", .{ @errorName(err), qpl.errorHintFor(err, opts.user_packages) });

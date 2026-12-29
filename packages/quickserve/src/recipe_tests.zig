@@ -2469,6 +2469,37 @@ test "qpk weight lookup (#1455): 0, 1, and >1 weight packages on and off a termi
         try std.testing.expectEqualStrings("alpha_w", res2.package_name.?);
     }
 
+    // `alpha_w` belongs to the pack `qwen4_hint8`, for example as its table: no choice is left.
+    {
+        const entry =
+            \\        kind: weights
+            \\        source: path
+            \\        resolved: path:x
+            \\        base_identity_sha256: "qpk-base-inputs-v1:1111111111111111111111111111111111111111111111111111111111111111"
+            \\        prepared_sha256: "sha256-tree-v2:2222222222222222222222222222222222222222222222222222222222222222"
+            \\        edges:
+            \\          - want: head
+            \\            from:
+        ;
+        try tmp.dir.writeFile(io, .{
+            .sub_path = "proj/quickpack.lock",
+            .data = "version: 5\nsections:\n  cpu/macos/arm64:\n    backend: cpu\n    os: macos\n    arch: arm64\n    build_mode: no-build\n    resolution: null\n    packages:\n" ++
+                "      alpha_w:\n        install_path: .quickpack/weights/alpha_w\n" ++ entry ++ " qwen4_hint8\n" ++
+                "      qwen4_hint8:\n        install_path: .quickpack/weights/qwen4_hint8\n" ++ entry ++ " \"root:app\"\n",
+        });
+        var diag: qs.recipes.Diagnostic = .{};
+        var res = qs.recipes.resolveProjectModel(gpa, io, .{
+            .project_dir = proj_dir,
+            .model_arg = null,
+            .picker = null,
+        }, &diag) catch |err| {
+            std.debug.print("{s}\n", .{diag.message()});
+            return err;
+        };
+        defer res.deinit(gpa);
+        try std.testing.expectEqualStrings("qwen4_hint8", res.package_name.?);
+    }
+
     // Explicit bare package name resolves from .quickpack/weights/; unknown bare name fails closed naming found packs.
     {
         var res = try qs.recipes.resolveProjectModel(gpa, io, .{

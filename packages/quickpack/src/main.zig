@@ -618,6 +618,13 @@ fn cmdUninstallWeight(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
         );
         return error.InvalidArgs;
     }
+    if (sec.weightPackThatNeeds(weight_name)) |pack| {
+        std.debug.print(
+            "qpk {s} --weight: the installed weight pack '{s}' needs '{s}'; qpk removes '{s}' together with the last pack that needs it\n",
+            .{ cmd, pack, weight_name, weight_name },
+        );
+        return error.InvalidArgs;
+    }
 
     var prepared_hex_opt: ?[64]u8 = null;
     const raw_digest = existing_entry.prepared_sha256 orelse existing_entry.sha256;

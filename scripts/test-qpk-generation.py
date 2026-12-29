@@ -937,6 +937,29 @@ def weight_that_fits_no_model(p: Project) -> None:
     assert r.returncode != 0 and "UnsupportedEndpoint" in r.stderr, messages(r)
 
 
+def table_of_two_weight_packs(p: Project) -> None:
+    """The weight packs `a` and `b` share the weight `table`, which the project does not name."""
+    p.package("table")
+    for name in ("a", "b"):
+        with (p.depend(name, kind="weights") / "quickpack.yaml").open("a") as f:
+            f.write("  kind: weight\nweights:\n  table:\n    source: path\n    path: ../pkg-table\n")
+    table = p.dir / ".quickpack/weights/table/data"
+    p.ok("install")
+    assert not table.exists(), "the table is there without a pack"
+    p.ok("install", "--weight", "a")
+    assert table.exists(), "the table did not come with the pack"
+    p.ok("install", "--weight", "b")
+
+    r = p.run("uninstall", "--weight", "table")
+    assert r.returncode != 0 and "needs 'table'" in r.stderr, f"the table of a pack was removed: {messages(r)}"
+    p.ok("verify")
+    p.ok("uninstall", "--weight", "a")
+    assert table.exists(), "the table is gone, and b needs it"
+    p.ok("verify")
+    p.ok("uninstall", "--weight", "b")
+    assert not table.exists(), "the table stays without a pack"
+
+
 def publish_needs_the_locked_files(p: Project) -> None:
     depend_on_commit(p, p.package("dep"))
     p.deps["libs"]["dep"] += "    patches: [fix.patch]\n"
@@ -1024,6 +1047,7 @@ CASES = (
     weight_that_fits_both_models,
     weight_that_two_models_declare_differently,
     weight_that_fits_no_model,
+    table_of_two_weight_packs,
     publish_needs_the_locked_files,
 )
 
