@@ -185,6 +185,13 @@ pub fn build(b: *std.Build) void {
     qpk_lookup_mod.addAnonymousImport("qpk_paths_tsv", .{
         .root_source_file = b.path("../../scripts/qpk-paths.tsv"),
     });
+    // For `qsrv`, which starts `qpk install`.
+    _ = b.addModule("quickpack_program", .{
+        .root_source_file = b.path("src/program.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
     const qpk_lookup_tests = b.addTest(.{
         .name = "quickpack-lookup-test",
         .root_module = qpk_lookup_mod,

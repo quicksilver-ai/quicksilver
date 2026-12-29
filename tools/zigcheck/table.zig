@@ -168,7 +168,7 @@ pub const computed_allow = [_]Allow{
         .remover = "Class B cabi_error PR",
     },
     .{
-        .site = .{ .path = "packages/quickdevice/src/probe.zig", .decl = "applyCatalogEntry" },
+        .site = .{ .path = "packages/quickdevice/src/probe.zig", .decl = "applyChipFacts" },
         .name = "@field",
         .count = 1,
         .reason = "comptime field-table copy from catalog entry into DeviceProfile via setField",
@@ -306,6 +306,13 @@ pub const computed_allow = [_]Allow{
         .count = 2,
         .reason = "reflective fixed-field verification for Encoding.canDecodeCpu",
         .remover = "none: quickformats single-owner layout verification (#710)",
+    },
+    .{
+        .site = .{ .path = "packages/quickpack/src/manifest_edit.zig", .decl = "fieldPtr" },
+        .name = "@field",
+        .count = 2,
+        .reason = "field-by-field comparison of two manifests, so that a new field cannot be forgotten",
+        .remover = "none: single field walk of manifest_edit (#2054)",
     },
     .{
         .site = .{ .path = "src/backend/cuda_api.zig", .decl = "bind" },

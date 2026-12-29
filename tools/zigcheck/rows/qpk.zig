@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Row family `qpk` (QPK-1, QPK-4, QPK-TARGET-1, QPK-LOCK-1, QPK-LOCK-2, QPK-LOCK-3, QPK-STORE-1, QPK-STORE-2, QPK-STORE-3, QPK-ARGV-1, QPK-CMD-1, QPK-MANIFEST-1, QPK-PKG-MANIFEST-1, QPK-PKG-MANIFEST-2) and its tests.
+//! Row family `qpk` (QPK-1, QPK-4, QPK-TARGET-1, QPK-LOCK-1, QPK-LOCK-2, QPK-LOCK-3, QPK-STORE-1, QPK-STORE-2, QPK-STORE-3, QPK-REUSE-1, QPK-ARGV-1, QPK-CMD-1, QPK-MANIFEST-1, QPK-MANIFEST-2, QPK-MANIFEST-3, QPK-PKG-MANIFEST-1, QPK-PKG-MANIFEST-2) and its tests.
 
 const root = @import("../root.zig");
 const Row = root.Row;
@@ -410,6 +410,36 @@ pub const rows = [_]Row{
             },
         },
     },
+    // #1550: `mayServe` alone decides whether files that are already there serve a dependency.
+    // The fetch sets their origin; the resolver's cache is read only beside that question.
+    .{
+        .id = "QPK-REUSE-1",
+        .added_by = "known-publisher-1550",
+        .scope = &.{"packages/quickpack/src/"},
+        .owners = &.{
+            .{ .path = "packages/quickpack/src/global_store.zig" },
+            .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "SlotFacts" },
+            .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "InstallOptions" },
+            .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "ResolvedNode" },
+            .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "CachedSlot" },
+            .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "mayServe" },
+            .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "installDepWithOptions" },
+            .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "GraphResolver" },
+            .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "GraphResolver.deinit" },
+            .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "GraphResolver.visitDep" },
+        },
+        .include_tests = false,
+        .rule = .{
+            .names_only_in_owners = .{
+                .names = &.{
+                    .{ .exact = "facts" },
+                    .{ .exact = "verified_release" },
+                    .{ .exact = "staged_cache" },
+                    .{ .exact = "cloneOrDropDamaged" },
+                },
+            },
+        },
+    },
     .{
         .id = "QPK-ARGV-1",
         .added_by = "qpk-argv",
@@ -513,13 +543,63 @@ pub const rows = [_]Row{
             },
         },
     },
-    // #2054: a command writes only a `quickpack.yaml` that `Manifest.fileTextAlloc` has read back.
+    // #2054: a command changes `quickpack.yaml` only through `manifest_edit.editAlloc`, which keeps the
+    // other lines and reads its text back. A whole new text is only for a file that does not exist yet.
     .{
         .id = "QPK-MANIFEST-1",
         .added_by = "manifest-reads-back-2054",
         .scope = &.{ "packages/quickpack/src/main.zig", "packages/quickpack/src/project_init.zig" },
         .include_tests = false,
-        .rule = .{ .names_only_in_owners = .{ .names = &.{.{ .exact = "serialize" }} } },
+        .allow = &.{.{
+            .site = .{ .path = "packages/quickpack/src/project_init.zig", .decl = "renderInitManifestAlloc" },
+            .name = "fileTextAlloc",
+            .reason = "writes a new file",
+            .remover = "none: there is no text to keep",
+        }},
+        .rule = .{ .names_only_in_owners = .{ .names = &.{ .{ .exact = "serialize" }, .{ .exact = "fileTextAlloc" } } } },
+    },
+    // #2054: only `manifest_edit.write` puts a new text into a project's `quickpack.yaml`.
+    .{
+        .id = "QPK-MANIFEST-2",
+        .added_by = "manifest-edit-2054",
+        .scope = &.{"packages/quickpack/src/"},
+        .include_tests = false,
+        .owners = &.{
+            .{ .path = "packages/quickpack/src/activation.zig" },
+            .{ .path = "packages/quickpack/src/manifest_edit.zig" },
+        },
+        .rule = .{ .names_only_in_owners = .{ .names = &.{.{ .exact = "writeManifestTracked" }} } },
+    },
+    // #2054: nobody replaces `quickpack.yaml` past `manifest_edit.write`. `createNewFile` is free: it
+    // never touches a file that exists.
+    .{
+        .id = "QPK-MANIFEST-3",
+        .added_by = "manifest-edit-2054",
+        .scope = &.{"packages/quickpack/src/"},
+        .include_tests = false,
+        .allow = &.{
+            .{
+                .site = .{ .path = "packages/quickpack/src/main.zig", .decl = "cmdInit" },
+                .name = "replaceFile",
+                .reason = "`qpk init --force`: the person asks for a new file",
+                .remover = "none: there is no text to keep",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/adapter.zig", .decl = "writeStandaloneManifest" },
+                .name = "replaceFile",
+                .reason = "`qpk adapt --write` over an old file: the person asks for a new one",
+                .remover = "none: there is no text to keep",
+            },
+        },
+        .rule = .{ .no_call_with_arg = .{
+            .callees = &.{
+                .{ .name = "replaceFile", .arg_index = 2 },
+                .{ .name = "replaceFileTracked", .arg_index = 2 },
+                .{ .name = "replaceFileChunks", .arg_index = 2 },
+                .{ .name = "appendChunks", .arg_index = 2 },
+            },
+            .arg_names = &.{ "MANIFEST_FILE", "quickpack.yaml" },
+        } },
     },
     // #2041: the raw text of a command stays in `manifest.zig`. Everybody else prints the view with `{f}`.
     .{
@@ -642,6 +722,31 @@ pub const rows = [_]Row{
         },
     },
 };
+
+test "QPK-REUSE-1: only mayServe compares the origin of reused files" {
+    const std = @import("std");
+    const zc = @import("../root.zig");
+    const NO_ALLOW = @import("../tests.zig").NO_ALLOW;
+    const a = std.testing.allocator;
+    const row = for (zc.table.rows) |r| {
+        if (std.mem.eql(u8, r.id, "QPK-REUSE-1")) break r;
+    } else return error.MissingRow;
+    const only = [_]zc.Row{row};
+    for ([_][]const u8{
+        "fn mayServe(facts: anytype) bool { return facts.verified_release; }\n",
+        "fn other(x: anytype) bool { return x.verified_release; }\n",
+        "fn other(node: anytype) bool { return node.facts.internal; }\n",
+        "fn other(self: anytype) usize { return self.staged_cache.count(); }\n",
+        "fn other(gs: anytype) void { gs.cloneOrDropDamaged(.src); }\n",
+    }, [_]usize{ 0, 1, 1, 1, 1 }) |src, want| {
+        var st = try zc.rules.RunState.init(a, &only, NO_ALLOW);
+        defer st.deinit(a);
+        var rep: zc.Report = .{};
+        defer rep.deinit(a);
+        try zc.rules.checkBytes(a, "packages/quickpack/src/fetcher.zig", src, &only, NO_ALLOW, &st, &rep);
+        try std.testing.expectEqual(want, rep.findings.items.len);
+    }
+}
 
 test "QPK-1: untrusted-git subcommand allowlist enforces single commit reader, listing owner, and staging clone" {
     const std = @import("std");
@@ -1019,7 +1124,7 @@ test "QPK-CMD-1: the raw text of a command is refused outside its owner" {
     try std.testing.expectEqual(@as(usize, 0), ok.findings.items.len);
 }
 
-test "QPK-MANIFEST-1: a command does not write a manifest text that nobody has read back" {
+test "QPK-MANIFEST-1: a command does not write a whole new text over a manifest" {
     const std = @import("std");
     const zc = @import("../root.zig");
     const th = @import("../tests.zig");
@@ -1028,12 +1133,57 @@ test "QPK-MANIFEST-1: a command does not write a manifest text that nobody has r
     const single = [_]zc.Row{row};
     for ([_]struct { []const u8, usize }{
         .{ "fn f(g: anytype, m: anytype) !void { try g.writeManifest(try m.serialize()); }\n", 1 },
-        .{ "fn f(g: anytype, m: anytype) !void { try g.writeManifest(try m.fileTextAlloc()); }\n", 0 },
+        .{ "fn f(g: anytype, m: anytype) !void { try g.writeManifest(try m.fileTextAlloc()); }\n", 1 },
+        .{ "fn f(g: anytype, m: anytype) !void { try g.writeManifest(try manifest_edit.proposeAlloc(g, m)); }\n", 0 },
     }) |case| {
         try th.expectCleanParse(a, case[0]);
         var r = try zc.checkSource(a, "packages/quickpack/src/main.zig", case[0], &single, th.NO_ALLOW);
         defer r.deinit(a);
-        try std.testing.expectEqual(case[1], r.findings.items.len);
+        try std.testing.expectEqual(case[1], th.countFindings(&r, row.id));
+    }
+}
+
+test "QPK-MANIFEST-2: only manifest_edit writes a new text into quickpack.yaml" {
+    const std = @import("std");
+    const zc = @import("../root.zig");
+    const th = @import("../tests.zig");
+    const a = std.testing.allocator;
+    const row = th.findLiveRow("QPK-MANIFEST-2") orelse return error.MissingRow;
+    const single = [_]zc.Row{row};
+    const source = "fn f(g: anytype, text: []const u8, renamed: *bool) !void { try g.writeManifestTracked(text, renamed); }\n";
+    try th.expectCleanParse(a, source);
+    for ([_]struct { []const u8, usize }{
+        .{ "packages/quickpack/src/main.zig", 1 },
+        .{ "packages/quickpack/src/patch_command.zig", 1 },
+        .{ "packages/quickpack/src/manifest_edit.zig", 0 },
+    }) |case| {
+        var r = try zc.checkSource(a, case[0], source, &single, th.NO_ALLOW);
+        defer r.deinit(a);
+        try std.testing.expectEqual(case[1], th.countFindings(&r, row.id));
+    }
+}
+
+test "QPK-MANIFEST-3: a direct replace of quickpack.yaml is refused in every file" {
+    const std = @import("std");
+    const zc = @import("../root.zig");
+    const th = @import("../tests.zig");
+    const a = std.testing.allocator;
+    const row = th.findLiveRow("QPK-MANIFEST-3") orelse return error.MissingRow;
+    const single = [_]zc.Row{row};
+    for ([_]struct { []const u8, usize }{
+        .{ "fn f(a: anytype, fd: i32, text: []const u8) !void { try fsopen.replaceFile(a, fd, manifest.MANIFEST_FILE, text, .{}); }\n", 1 },
+        .{ "fn f(a: anytype, fd: i32, text: []const u8) !void { try fsopen.replaceFileTracked(a, fd, \"quickpack.yaml\", text, .{}, r); }\n", 1 },
+        .{ "fn f(a: anytype, fd: i32, text: []const u8) !void { try fsopen.replaceFile(a, fd, manifest.LOCK_FILE, text, .{}); }\n", 0 },
+        .{ "fn f(a: anytype, fd: i32, text: []const u8) !void { _ = try fsopen.createNewFile(a, fd, manifest.MANIFEST_FILE, text); }\n", 0 },
+    }) |case| {
+        try th.expectCleanParse(a, case[0]);
+        for ([_][]const u8{ "patch_command.zig", "manifest_edit.zig", "main.zig" }) |file| {
+            const path = try std.fmt.allocPrint(a, "packages/quickpack/src/{s}", .{file});
+            defer a.free(path);
+            var r = try zc.checkSource(a, path, case[0], &single, th.NO_ALLOW);
+            defer r.deinit(a);
+            try std.testing.expectEqual(case[1], th.countFindings(&r, row.id));
+        }
     }
 }
 

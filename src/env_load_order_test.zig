@@ -73,17 +73,19 @@ test "ENV-O L5: invalid env fails Context.init then defaultOrder returns Invalid
 
 test "ENV-O L6: Device.initDefault twice succeeds with zero backend config flags" {
     const reg = qs.BackendRegistry;
-    const default_kind: qs.BackendKind = if (comptime builtin.os.tag == .macos) .metal else .cuda;
+    const default_vt = try qs.backend.defaultVTableChecked();
+    const default_kind = default_vt.kind;
     const MockC = struct {
         var init_calls: usize = 0;
         var last_flags: u32 = 0;
         var fake_dev: u8 = 0;
+        var kind_val: qs.BackendKind = .metal;
         fn devInit(cfg: ?*const reg.QsBackendConfig, out_info: ?*reg.QsBackendDeviceInfo, out_dev: ?*?*anyopaque) callconv(.c) c_int {
             init_calls += 1;
             const c = cfg orelse return reg.QS_BACKEND_INIT_ERR_CONFIG;
             last_flags = c.flags;
             if (out_info) |info| {
-                info.backend = @intFromEnum(default_kind);
+                info.backend = @backingInt(kind_val);
                 if (c.metal_language_version >= ((4 << 16) | 1)) {
                     info.os_at_least_macos_27 = 1;
                     info.os_at_least_macos_26 = 1;
@@ -100,8 +102,13 @@ test "ENV-O L6: Device.initDefault twice succeeds with zero backend config flags
         }
         fn devRel(_: ?*anyopaque) callconv(.c) void {}
     };
-    const base_vt = if (comptime builtin.os.tag == .macos) &qs.backend.metal.vtable else &qs.backend.cuda.vtable;
-    var c_vt = plugin_export.exportZigVTable(base_vt, "0.1.0");
+    MockC.kind_val = default_kind;
+    var c_vt = switch (default_kind) {
+        .metal => plugin_export.exportZigVTable(&qs.backend.metal.vtable, "0.1.0"),
+        .cuda => plugin_export.exportZigVTable(&qs.backend.cuda.vtable, "0.1.0"),
+        .hip => plugin_export.exportZigVTable(&qs.backend.hip.vtable, "0.1.0"),
+        .rdna4_hsa => plugin_export.exportZigVTable(&qs.backend.rdna4_hsa.vtable, "0.1.0"),
+    };
     c_vt.device_init_default = MockC.devInit;
     c_vt.device_release = MockC.devRel;
     reg.registerCBridgeForTest(default_kind, &c_vt);
@@ -112,8 +119,9 @@ test "ENV-O L6: Device.initDefault twice succeeds with zero backend config flags
     var d2 = try qs.Device.initDefault();
     defer d2.deinit();
 
+    const expected_flags: u32 = if (default_kind == .rdna4_hsa) qs.backend.BACKEND_CONFIG_RDNA_TRANSPORT_AUTO else 0;
     try std.testing.expectEqual(@as(usize, 2), MockC.init_calls);
-    try std.testing.expectEqual(@as(u32, 0), MockC.last_flags);
+    try std.testing.expectEqual(expected_flags, MockC.last_flags);
     try std.testing.expect(d1.env.trace_cuda);
     try std.testing.expect(d2.env.trace_cuda);
 }
@@ -124,4 +132,57 @@ test "ENV-O #740 fresh-process Device.initBackend scans QUICKSILVER_BACKEND_PATH
     // resolveVTable() discovery, surfacing PluginLoadFailed naming the bogus libquickcuda.
     try std.testing.expectError(qs.Error.PluginLoadFailed, qs.Device.initBackend(.cuda));
     try std.testing.expect(std.mem.indexOf(u8, qs.BackendRegistry.lastDiscoveryError(), "libquickcuda") != null);
+}
+
+test "ENV-O RDNA1: invalid rdna backend env is refused in host with var name and value" {
+    try std.testing.expectError(qs.Error.InvalidEnvValue, qs.Device.initBackend(.rdna4_hsa));
+    const diag = qs.lastError();
+    try std.testing.expect(std.mem.indexOf(u8, diag, qs.config.envName(.rdna_backend)) != null);
+    try std.testing.expect(std.mem.indexOf(u8, diag, "bogus") != null);
+}
+
+test "ENV-O RDNA2: quickrdna4 plugin receives pm4 + non-numeric visible ordinal and refuses with diagnostic" {
+    const vt = try qs.backend.getVTableChecked(.rdna4_hsa);
+    try std.testing.expectEqual(qs.BackendKind.rdna4_hsa, vt.kind);
+    try std.testing.expect(qs.BackendRegistry.loadedBackendName(.rdna4_hsa) != null);
+    try std.testing.expectEqual(@as(usize, 0), qs.BackendRegistry.discoveryFailureCount());
+
+    try std.testing.expectError(qs.Error.InvalidEnvValue, qs.Device.initBackend(.rdna4_hsa));
+    const diag = vt.lastError();
+    try std.testing.expect(std.mem.indexOf(u8, diag, "numeric") != null);
+    try std.testing.expect(std.mem.indexOf(u8, diag, qs.config.envName(.rocr_visible_devices)) != null);
+}
+
+test "ENV-O RDNA3: quickrdna4 plugin receives pm4 + ordinal 0 (never InvalidEnvValue; reports PM4 unavailable without GPU)" {
+    const vt = try qs.backend.getVTableChecked(.rdna4_hsa);
+    try std.testing.expectEqual(qs.BackendKind.rdna4_hsa, vt.kind);
+    try std.testing.expect(qs.BackendRegistry.loadedBackendName(.rdna4_hsa) != null);
+    try std.testing.expectEqual(@as(usize, 0), qs.BackendRegistry.discoveryFailureCount());
+
+    if (qs.Device.initBackend(.rdna4_hsa)) |dev_val| {
+        // Real AMD host with /dev/kfd + GPU 0: PM4 init succeeded through the plugin!
+        var dev = dev_val;
+        defer dev.deinit();
+        try std.testing.expectEqual(qs.BackendKind.rdna4_hsa, dev.info.backend);
+    } else |err| {
+        try std.testing.expect(err != qs.Error.InvalidEnvValue);
+        const diag = vt.lastError();
+        try std.testing.expect(std.mem.indexOf(u8, diag, "direct /dev/kfd PM4 is unavailable") != null);
+    }
+}
+
+test "ENV-O RDNA4: quickrdna4 plugin refuses direct flags=0 (update host) and reserved flag bits" {
+    const vt = try qs.backend.getVTableChecked(.rdna4_hsa);
+    try std.testing.expectEqual(qs.BackendKind.rdna4_hsa, vt.kind);
+    try std.testing.expect(qs.BackendRegistry.loadedBackendName(.rdna4_hsa) != null);
+    try std.testing.expectEqual(@as(usize, 0), qs.BackendRegistry.discoveryFailureCount());
+
+    var di: qs.DeviceInfo = .{};
+    try std.testing.expectError(qs.Error.InvalidEnvValue, vt.deviceInitDefault(.{ .flags = 0 }, &di));
+    try std.testing.expect(std.mem.indexOf(u8, vt.lastError(), "update host") != null);
+
+    try std.testing.expectError(qs.Error.InvalidEnvValue, vt.deviceInitDefault(.{
+        .flags = qs.backend.BACKEND_CONFIG_RDNA_TRANSPORT_AUTO | (1 << 5),
+    }, &di));
+    try std.testing.expect(std.mem.indexOf(u8, vt.lastError(), "reserved") != null);
 }

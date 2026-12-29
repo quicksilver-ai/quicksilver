@@ -405,6 +405,8 @@ qpk publish --apply
 
 Without `--asset`, the release has only your source archive. `qpk` still signs it, but users build it from source. In a script, add `--yes`. A published version cannot change, so raise the version to correct a mistake.
 
+If your package is in a subfolder of the repository, its release does not get the `CITATIONS.md` of the top folder. If you want one in the release, put a `CITATIONS.md` in the package's own folder.
+
 To add ready-built archives, pass each one with `--asset`:
 
 ```sh

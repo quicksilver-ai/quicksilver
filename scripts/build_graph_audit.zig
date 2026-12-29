@@ -2128,17 +2128,17 @@ fn collapsePackageClosureEntry(col: *QpkPathsCollector, rel: []const u8) ?[]cons
     return null;
 }
 
-/// A neighbour from which the package uses one module. The closure takes the files of this module and
-/// `fixed`, not the folder, so that a user does not get sources that nothing builds.
+/// A neighbour from which the package uses some modules. The closure takes the files of these modules
+/// and `fixed`, not the folder, so that a user does not get sources that nothing builds.
 const PartialNeighbour = struct {
     dir: []const u8,
-    module_root: []const u8,
+    module_roots: []const []const u8,
     fixed: []const []const u8,
 };
 
-const QUICKPACK_LOOKUP: PartialNeighbour = .{
+const QSRV_QUICKPACK: PartialNeighbour = .{
     .dir = "packages/quickpack",
-    .module_root = "packages/quickpack/src/lookup.zig",
+    .module_roots = &.{ "packages/quickpack/src/lookup.zig", "packages/quickpack/src/program.zig" },
     .fixed = &.{
         "packages/quickpack/build.zig",
         "packages/quickpack/build.zig.zon",
@@ -2277,7 +2277,7 @@ fn collectPackageClosureFiles(
             col.failf("qpk-paths: '{s}' does not use '{s}' any more", .{ start_zon_rel, neighbour.dir });
             continue;
         }
-        addModuleFiles(col, neighbour.module_root, &set);
+        for (neighbour.module_roots) |module_root| addModuleFiles(col, module_root, &set);
         for (neighbour.fixed) |rel| {
             if (col.canonicalizeCachePath(col.b.root, rel) == null) col.failf("qpk-paths: missing file '{s}'", .{rel});
             set.put(col.arena, rel, {}) catch @panic("OOM");
@@ -2547,7 +2547,7 @@ pub fn addQpkPathsSteps(b: *std.Build, opts: QpkPathsOptions) void {
     // Files that a source install of a package needs beside its own folder, at one commit (#1784).
     const package_sections = [_]RenderedBackendSection{
         .{ .section = "quickdevice_files", .paths = collectPackageClosureFiles(&col, "packages/quickdevice/build.zig.zon", &.{}) },
-        .{ .section = "qsrv_files", .paths = collectPackageClosureFiles(&col, "packages/quickserve/build.zig.zon", &.{QUICKPACK_LOOKUP}) },
+        .{ .section = "qsrv_files", .paths = collectPackageClosureFiles(&col, "packages/quickserve/build.zig.zon", &.{QSRV_QUICKPACK}) },
     };
 
     if (col.errors.items.len > 0) {

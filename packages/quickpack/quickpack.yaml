@@ -28,7 +28,7 @@ licenses:
 security:
   waive:
     - path: packages/quickpack/skills/quickpack/SKILL.md
-      sha256: "9e1c03404334ea1a3bab13aba64227a1344484c3a0a3320e625005a32542b2b7"
+      sha256: "568ef1a74a1e93fb2415fc5f4f909ff1f39f5dc1a12bccee83a0dbc028fa74a3"
       reason: "self-hosted scanner rules/docs/negative test fixtures (8 text finding(s))"
     - path: packages/quickpack/src/config.zig
       sha256: "20a8e5a0f67a73f608479254d63a2fea198d769c6e98050494511ca8fa0e7f8d"

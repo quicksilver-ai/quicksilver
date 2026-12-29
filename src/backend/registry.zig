@@ -35,7 +35,6 @@ const VTable = hal.VTable;
 
 pub const QS_BACKEND_ABI_VERSION: u32 = 8;
 
-
 pub const QS_BACKEND_INIT_OK: c_int = 0;
 pub const QS_BACKEND_INIT_ERR_NO_DEVICE: c_int = -1;
 pub const QS_BACKEND_INIT_ERR_DEVICE_INFO: c_int = -2;
@@ -50,6 +49,17 @@ pub const QS_BACKEND_RC_BAD_SHAPE: c_int = -3;
 pub const QS_BACKEND_BARRIER_SCHEDULED: u8 = 0;
 pub const QS_BACKEND_BARRIER_NONE: u8 = 1;
 pub const QS_BACKEND_BARRIER_ALL: u8 = 2;
+
+pub const QS_BACKEND_CONFIG_RDNA_TRANSPORT_MASK: u32 = hal.BACKEND_CONFIG_RDNA_TRANSPORT_MASK;
+pub const QS_BACKEND_CONFIG_RDNA_TRANSPORT_UNSPECIFIED: u32 = hal.BACKEND_CONFIG_RDNA_TRANSPORT_UNSPECIFIED;
+pub const QS_BACKEND_CONFIG_RDNA_TRANSPORT_AUTO: u32 = hal.BACKEND_CONFIG_RDNA_TRANSPORT_AUTO;
+pub const QS_BACKEND_CONFIG_RDNA_TRANSPORT_PM4: u32 = hal.BACKEND_CONFIG_RDNA_TRANSPORT_PM4;
+pub const QS_BACKEND_CONFIG_RDNA_TRANSPORT_AQL: u32 = hal.BACKEND_CONFIG_RDNA_TRANSPORT_AQL;
+pub const QS_BACKEND_CONFIG_FLAG_RDNA_ORDINAL_SET: u32 = hal.BACKEND_CONFIG_FLAG_RDNA_ORDINAL_SET;
+pub const QS_BACKEND_CONFIG_FLAG_RDNA_ORDINAL_NON_NUMERIC: u32 = hal.BACKEND_CONFIG_FLAG_RDNA_ORDINAL_NON_NUMERIC;
+pub const QS_BACKEND_CONFIG_RDNA_ORDINAL_SHIFT: u5 = hal.BACKEND_CONFIG_RDNA_ORDINAL_SHIFT;
+pub const QS_BACKEND_CONFIG_RDNA_ORDINAL_MASK: u32 = hal.BACKEND_CONFIG_RDNA_ORDINAL_MASK;
+pub const QS_BACKEND_CONFIG_RDNA_RESERVED_MASK: u32 = hal.BACKEND_CONFIG_RDNA_RESERVED_MASK;
 
 pub const QsBackendConfig = extern struct {
     flags: u32 = 0,
@@ -757,6 +767,9 @@ pub fn mapReplayErr(err: Error) c_int {
     };
 }
 
+threadlocal var tl_init_fallback_err: [4][256]u8 = @splat(@splat(0));
+threadlocal var tl_init_fallback_len: [4]usize = @splat(0);
+
 /// Generates the single Zig `hal.VTable` trampoline function for `row`, bound exclusively
 /// to `QsBackendVTable.<row.c_name>` so cross-wiring same-signature slots is impossible.
 fn dynSlotAdapter(comptime kind: BackendKind, comptime row: SlotMapping) HalSlotType(row) {
@@ -779,6 +792,7 @@ fn dynSlotAdapter(comptime kind: BackendKind, comptime row: SlotMapping) HalSlot
             return Error.UnsupportedOperation;
         }
         fn callDeviceInitDefault(cfg: BackendConfig, out_info: *DeviceInfo) Error!*anyopaque {
+            tl_init_fallback_len[idx] = 0;
             const c = try requireC();
             const f = slotFn(c) orelse return missing_err;
             const lang_ver: u32 = if (cfg.metal_language_version != 0)
@@ -794,7 +808,23 @@ fn dynSlotAdapter(comptime kind: BackendKind, comptime row: SlotMapping) HalSlot
             var ci: QsBackendDeviceInfo = .{};
             var raw: ?*anyopaque = null;
             const rc = f(&c_cfg, &ci, &raw);
-            if (rc != QS_BACKEND_INIT_OK) return mapInitRc(rc);
+            if (rc != QS_BACKEND_INIT_OK) {
+                if (kind == .rdna4_hsa and rc == QS_BACKEND_INIT_ERR_CONFIG) {
+                    var probe: [16]u8 = @splat(0);
+                    const plugin_len: usize = if (c.last_error) |le| blk_le: {
+                        const written = le(&probe, probe.len);
+                        const clamped = @min(written, probe.len - 1);
+                        break :blk_le std.mem.indexOfScalar(u8, probe[0..clamped], 0) orelse clamped;
+                    } else 0;
+                    if (plugin_len == 0) {
+                        const fallback = "quickrdna4 backend plugin rejected host BackendConfig flags without a diagnostic; rebuild quickrdna4 from the same Quicksilver version";
+                        @memcpy(tl_init_fallback_err[idx][0..fallback.len], fallback);
+                        tl_init_fallback_err[idx][fallback.len] = 0;
+                        tl_init_fallback_len[idx] = fallback.len;
+                    }
+                }
+                return mapInitRc(rc);
+            }
             // §8.1: OK with a null device handle is an ABI violation (never silently report NoMetalDevice).
             const dev_handle = raw orelse {
                 _ = setLastLoadDiag("backend plugin device_init_default returned OK with null handle (PluginAbiMismatch)", "");
@@ -1105,9 +1135,12 @@ fn dynSlotAdapter(comptime kind: BackendKind, comptime row: SlotMapping) HalSlot
                     const clamped = @min(written, tl_plugin_last_err.len - 1);
                     tl_plugin_last_err[clamped] = 0;
                     const nul = std.mem.indexOfScalar(u8, tl_plugin_last_err[0..clamped], 0) orelse clamped;
-                    return tl_plugin_last_err[0..nul];
+                    if (nul > 0) return tl_plugin_last_err[0..nul];
+                    if (tl_init_fallback_len[idx] > 0) return tl_init_fallback_err[idx][0..tl_init_fallback_len[idx]];
+                    return "";
                 }
             }
+            if (tl_init_fallback_len[idx] > 0) return tl_init_fallback_err[idx][0..tl_init_fallback_len[idx]];
             if (kindFailureDiag(idx)) |d| return d;
             return "quicksilver backend extension not loaded";
         }

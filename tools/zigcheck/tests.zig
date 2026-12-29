@@ -36,6 +36,13 @@ pub fn expectCleanParse(allocator: std.mem.Allocator, src: []const u8) !void {
     try std.testing.expectEqual(@as(usize, 0), parsed.errors.len);
 }
 
+/// The findings of row `id`, without those for its owners and exceptions that a single file does not have.
+pub fn countFindings(report: *const zc.Report, id: []const u8) usize {
+    var n: usize = 0;
+    for (report.findings.items) |f| n += @intFromBool(std.mem.eql(u8, f.row_id, id));
+    return n;
+}
+
 pub fn hasFindingId(report: *const zc.Report, want_id: []const u8) bool {
     for (report.findings.items) |f| {
         if (std.mem.eql(u8, f.row_id, want_id)) return true;

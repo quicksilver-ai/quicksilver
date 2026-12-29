@@ -202,8 +202,43 @@ fn mapReadError(
     };
 }
 
+/// The line of the first conflict marker of Git in `bytes`, or null.
+fn conflictLine(bytes: []const u8) ?usize {
+    var lines = std.mem.splitScalar(u8, bytes, '\n');
+    var number: usize = 1;
+    while (lines.next()) |line| : (number += 1) {
+        if (std.mem.startsWith(u8, line, "<<<<<<< ")) return number;
+    }
+    return null;
+}
+
+/// The end of the message about a lock that qpk cannot read: the place, and what to do.
+const Malformed = struct {
+    where: *const manifest.LockDiagnostic,
+    bytes: []const u8,
+
+    pub fn format(self: Malformed, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        if (self.where.newer) return;
+        if (conflictLine(self.bytes)) |line| {
+            return w.print(": line {d} is a conflict marker of Git; resolve the conflict and try again", .{line});
+        }
+        const at = &self.where.at;
+        if (at.line > 0) {
+            try w.print(": line {d}", .{at.line});
+        } else if (self.where.entry_line > 0) {
+            try w.print(": in the entry at line {d}", .{self.where.entry_line});
+        }
+        if (at.line > 0) if (at.keyName()) |key| try w.print(", key '{f}'", .{manifest.ScreenText{ .text = key }});
+        if (self.where.package()) |name| try w.print(", package '{f}'", .{manifest.ScreenText{ .text = name }});
+        if (at.detail.len > 0) try w.print(": {s}", .{at.detail});
+        // Every command stops at such a lock, `qpk lock` too.
+        try w.print("; restore an earlier version of the file, or remove it and run `qpk lock`, which selects all versions again", .{});
+    }
+};
+
 fn parseBytesWithDisplay(a: Allocator, bytes: []const u8, display: []const u8, p: Policy) Error!manifest.Lockfile {
-    var lf = manifest.Lockfile.decodeForReaderPolicy(a, bytes, p.earlier_v4 == .rewrite) catch |err| {
+    var where: manifest.LockDiagnostic = .{};
+    var lf = manifest.Lockfile.decodeForReaderPolicy(a, bytes, p.earlier_v4 == .rewrite, &where) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
         if (err == error.LegacyLockfile) {
             if (p.command.len > 0) {
@@ -222,7 +257,7 @@ fn parseBytesWithDisplay(a: Allocator, bytes: []const u8, display: []const u8, p
             return error.LockFromEarlierQpk;
         }
         if (p.command.len > 0) {
-            std.debug.print("{s}: malformed {s} ({s})\n", .{ p.command, display, @errorName(err) });
+            std.debug.print("{s}: malformed {s} ({s}){f}\n", .{ p.command, display, @errorName(err), Malformed{ .where = &where, .bytes = bytes } });
         }
         return error.LockfileMalformed;
     };
@@ -319,6 +354,27 @@ pub fn readFromGenerationWithBytes(a: Allocator, source: anytype, p: Policy) Err
 pub fn readFromGeneration(a: Allocator, source: anytype, p: Policy) Error!manifest.Lockfile {
     const res = try readFromGenerationWithBytes(a, source, p);
     return res.lock;
+}
+
+test "lock_reader: a malformed lock names the place" {
+    const a = std.testing.allocator;
+    const remedy = "; restore an earlier version of the file, or remove it and run `qpk lock`, which selects all versions again";
+    const head = "version: 5\nsections:\n  cpu/linux/x86_64:\n    backend: cpu\n    os: linux\n    arch: x86_64\n";
+    for ([_][2][]const u8{
+        .{ "version: 5\nsections: {}\nextra: 1\n", ": line 3, key 'extra': unknown key" ++ remedy },
+        .{ head ++ "    build_mode: wrong\n", ": line 7, key 'build_mode': this value is not allowed" ++ remedy },
+        .{ head ++ "    build_mode: build\n    resolution: null\n    packages:\n      a: {}\n", ": line 10, key 'kind', package 'a': missing required key" ++ remedy },
+        .{ "version: 5\n<<<<<<< HEAD\nsections: {}\n", ": line 2 is a conflict marker of Git; resolve the conflict and try again" },
+        .{ "version: 99\n", "" },
+    }) |case| {
+        var where: manifest.LockDiagnostic = .{};
+        if (manifest.Lockfile.decodeForReaderPolicy(a, case[0], false, &where)) |lf| {
+            var got = lf;
+            got.deinit();
+            return error.TestUnexpectedResult;
+        } else |_| {}
+        try std.testing.expectFmt(case[1], "{f}", .{Malformed{ .where = &where, .bytes = case[0] }});
+    }
 }
 
 test "lock_reader: parseBytes respects legacy_v1 policy and silent command" {
