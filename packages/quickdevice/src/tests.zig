@@ -274,7 +274,7 @@ test "quickdevice.probe: Linux /proc + AMD KFD RDNA4 parsers, catalog lookup, an
     try std.testing.expectEqualStrings("apple10", m5u.gpu_family);
     try std.testing.expectEqual(@as(u32, 80), m5u.default_gpu_cores);
 
-    const rx9070xt = qd.probe.lookupCatalogByPci(0x1002, 0x7550).?;
+    const rx9070xt = qd.probe.matchCard(0x1002, 0x7550, 64).entry.?;
     try std.testing.expectEqualStrings("amd-rx-9070-xt-rdna4", rx9070xt.device_id);
     try std.testing.expectEqualStrings("gfx1201", rx9070xt.gpu_family);
 
@@ -6308,7 +6308,7 @@ test "quickdevice: Strix Halo gfx1151 KFD topology, catalog entry, and fixture" 
     defer a.free(fam);
     try std.testing.expectEqualStrings("gfx1151", fam);
 
-    const entry = qd.probe.lookupCatalogByGfxFamily("gfx1151") orelse return error.TestUnexpectedResult;
+    const entry = qd.probe.matchCard(0x1002, 0x1586, kfd.computeUnits()).entry orelse return error.TestUnexpectedResult;
     try std.testing.expectEqualStrings("amd-strix-halo-gfx1151", entry.device_id);
     try std.testing.expect(entry.unified_memory);
     try std.testing.expectEqual(@as(u32, 40), entry.default_gpu_cores);
@@ -6449,6 +6449,7 @@ test "quickdevice (#1741): RDNA 4 gfx12 catalog and KFD probe report wmma_int8" 
     for ([_][]const u8{
         "amd-rx-9070-xt-rdna4",
         "amd-rx-9070-rdna4",
+        "amd-r9700-rdna4",
         "amd-rx-9060-xt-rdna4",
     }) |dev_id| {
         const entry = qd.probe.findCatalogEntryById(dev_id) orelse return error.TestUnexpectedResult;
@@ -6531,6 +6532,134 @@ test "quickdevice (#1741): RDNA 4 gfx12 catalog and KFD probe report wmma_int8" 
     try std.testing.expect(hp_uncat.gpus[0].profile.hasFeature("wmma_fp8"));
     try std.testing.expect(hp_uncat.gpus[0].profile.hasFeature("wmma_int8"));
     try std.testing.expect(hp_uncat.gpus[0].profile.hasFeature("wave32"));
+}
+
+/// What KFD reports for a real Radeon AI PRO R9700, without the values that belong to one machine.
+const r9700_kfd =
+    \\gfx_target_version 120001
+    \\vendor_id 4098
+    \\device_id 30033
+    \\simd_count 128
+    \\array_count 8
+    \\simd_arrays_per_engine 2
+    \\cu_per_simd_array 8
+    \\simd_per_cu 2
+    \\wave_front_size 32
+    \\lds_size_in_kb 64
+    \\max_waves_per_simd 16
+    \\
+;
+
+fn probeOneCard(a: std.mem.Allocator, pci_vendor: u16, pci_device: u16, vram_bytes: u64, kfd_text: ?[]const u8) !qd.probe.HostProbe {
+    const cpu: qd.probe.CpuInfoParsed = .{ .cpu_cores = 16, .model_name = "AMD Ryzen 9 9950X" };
+    return qd.probe.buildLinuxHostProbeWithMem(a, cpu, "6.12", "", .x86_64, 64 << 30, &.{.{
+        .card_index = 0,
+        .pci_slot = "0000:03:00.0",
+        .pci_vendor = pci_vendor,
+        .pci_device = pci_device,
+        .vram_bytes = vram_bytes,
+        .kfd = if (kfd_text) |t| qd.probe.parseKfdProperties(t) else null,
+    }});
+}
+
+test "probe: a card gets a model name only from its PCI ID and its compute units" {
+    const a = std.testing.allocator;
+    const gfx1201 = "gfx_target_version 120001\nsimd_per_cu 2\nsimd_count ";
+    const gfx1200 = "gfx_target_version 120000\nsimd_per_cu 2\nsimd_count ";
+    const Row = struct {
+        vendor: u16 = 0x1002,
+        device: u16,
+        kfd: ?[]const u8,
+        chip: []const u8,
+        device_id: []const u8,
+        bandwidth: u32 = 0,
+        endpoint: []const u8 = "rdna4",
+        note: []const u8 = "",
+    };
+    for ([_]Row{
+        .{ .device = 0x7551, .kfd = r9700_kfd, .chip = "AMD Radeon AI PRO R9700", .device_id = "amd-r9700-rdna4", .bandwidth = 640 },
+        .{ .device = 0x7550, .kfd = gfx1201 ++ "128\n", .chip = "AMD Radeon RX 9070 XT", .device_id = "amd-rx-9070-xt-rdna4", .bandwidth = 640 },
+        .{ .device = 0x7550, .kfd = gfx1201 ++ "112\n", .chip = "AMD Radeon RX 9070", .device_id = "amd-rx-9070-rdna4", .bandwidth = 640 },
+        .{ .device = 0x7590, .kfd = gfx1200 ++ "64\n", .chip = "AMD Radeon RX 9060 XT", .device_id = "amd-rx-9060-xt-rdna4", .bandwidth = 320 },
+        // The PCI ID is in the catalog, but no entry has this number of compute units.
+        .{ .device = 0x7550, .kfd = gfx1201 ++ "96\n", .chip = "AMD gfx1201 GPU", .device_id = "amd-gfx1201-gpu", .note = "the card 1002:7550 with 48 compute units is not in the device catalog; it is used as 'AMD gfx1201 GPU'" },
+        .{ .device = 0x7590, .kfd = gfx1200 ++ "56\n", .chip = "AMD gfx1200 GPU", .device_id = "amd-gfx1200-gpu", .note = "the card 1002:7590 with 28 compute units is not in the device catalog; it is used as 'AMD gfx1200 GPU'" },
+        // The PCI ID is not in the catalog. gfx1202 is in no entry at all.
+        .{ .device = 0xfffe, .kfd = gfx1201 ++ "128\n", .chip = "AMD gfx1201 GPU", .device_id = "amd-gfx1201-gpu", .note = "the card 1002:fffe with 64 compute units is not in the device catalog; it is used as 'AMD gfx1201 GPU'" },
+        .{ .device = 0xfffe, .kfd = gfx1200 ++ "64\n", .chip = "AMD gfx1200 GPU", .device_id = "amd-gfx1200-gpu", .note = "the card 1002:fffe with 32 compute units is not in the device catalog; it is used as 'AMD gfx1200 GPU'" },
+        .{ .device = 0xfffe, .kfd = "gfx_target_version 120002\n", .chip = "AMD gfx1202 GPU", .device_id = "amd-gfx1202-gpu", .note = "the card 1002:fffe is not in the device catalog; it is used as 'AMD gfx1202 GPU'" },
+        // Without KFD data the compute units are unknown: two entries fit 0x7550, and one fits 0x7551.
+        .{ .device = 0x7550, .kfd = null, .chip = "AMD gfx1201 GPU", .device_id = "amd-gfx1201-gpu", .note = "the card 1002:7550 can be one of these: amd-rx-9070-xt-rdna4, amd-rx-9070-rdna4; it is used as 'AMD gfx1201 GPU'. To name it, set device_id in ~/.quickdevice/device.yaml" },
+        .{ .device = 0x7551, .kfd = null, .chip = "AMD Radeon AI PRO R9700", .device_id = "amd-r9700-rdna4", .bandwidth = 640 },
+        .{ .device = 0xfffe, .kfd = null, .chip = "AMD GPU", .device_id = "amd-gpu", .endpoint = "hip", .note = "the card 1002:fffe is not in the device catalog; it is used as 'AMD GPU'" },
+        .{ .vendor = 0x10de, .device = 0xfffe, .kfd = null, .chip = "NVIDIA GPU", .device_id = "nvidia-gpu", .endpoint = "cuda", .note = "the card 10de:fffe is not in the device catalog; it is used as 'NVIDIA GPU'" },
+    }) |row| {
+        var host = try probeOneCard(a, row.vendor, row.device, 32 << 30, row.kfd);
+        defer host.deinit(a);
+        const gpu = &host.gpus[0];
+        const p = &gpu.profile;
+        try std.testing.expectEqualStrings(row.chip, p.chip);
+        try std.testing.expectEqualStrings(row.device_id, p.device_id);
+        try std.testing.expectEqualStrings(row.device_id, p.name);
+        try std.testing.expectEqual(row.bandwidth, p.memory_bandwidth_gbs);
+        try std.testing.expectEqual(row.bandwidth > 0, p.present(.memory_bandwidth_gbs));
+        try std.testing.expectEqual(@as(u32, 32), p.vram_gb);
+        try std.testing.expectEqualStrings(row.endpoint, gpu.endpoints[0]);
+        if (std.mem.eql(u8, row.endpoint, "rdna4")) try std.testing.expect(p.hasFeature("wmma_bf16"));
+        try std.testing.expectEqualStrings(row.note, gpu.catalog_note);
+        try std.testing.expectEqual(row.note.len > 0, qd.probe.needsCatalogNote(gpu));
+
+        // A device file that names the card ends the note.
+        try p.setField(a, .device_id, "amd-rx-9070-rdna4", .user);
+        try std.testing.expect(!qd.probe.needsCatalogNote(gpu));
+    }
+}
+
+test "probe: the R9700 has its own memory size, and the gfx1201 recipe still fits a 16 GB card" {
+    const a = std.testing.allocator;
+    const recipe: qd.TargetSpec = .{ .vendor = .amd, .os = .linux, .gpu_family = "gfx1201", .memory_gb = 16, .features = &.{"wmma_bf16"} };
+
+    var r9700 = try probeOneCard(a, 0x1002, 0x7551, 34208743424, r9700_kfd);
+    defer r9700.deinit(a);
+    try std.testing.expectEqual(@as(u32, 32), r9700.gpus[0].profile.vram_gb);
+    try std.testing.expectEqual(@as(u32, 64), r9700.gpus[0].profile.gpu_cores);
+    try std.testing.expect(!qd.match(&r9700.gpus[0].profile, &recipe).matched);
+
+    // The recipe asks for the chip and not for a model, so it also fits a card without a model name.
+    for ([_]u16{ 0x7550, 0xfffe }) |device| {
+        var host = try probeOneCard(a, 0x1002, device, 16 << 30, r9700_kfd);
+        defer host.deinit(a);
+        try std.testing.expect(qd.match(&host.gpus[0].profile, &recipe).matched);
+    }
+}
+
+test "probe: wave32 or wave64 is what the driver reports" {
+    const a = std.testing.allocator;
+    // 0x7550 is in the catalog with wave32, 0xfffe is not in the catalog.
+    for ([_]u16{ 0x7550, 0xfffe }) |device| {
+        inline for (.{ .{ "wave_front_size 32\n", true }, .{ "wave_front_size 64\n", false }, .{ "", true } }) |row| {
+            var host = try probeOneCard(a, 0x1002, device, 16 << 30, row[0] ++ "simd_count 128\nsimd_per_cu 2\ngfx_target_version 120001\n");
+            defer host.deinit(a);
+            const p = &host.gpus[0].profile;
+            try std.testing.expectEqual(row[1], p.hasFeature("wave32"));
+            try std.testing.expectEqual(!row[1], p.hasFeature("wave64"));
+        }
+    }
+}
+
+test "probe: a card without a model name survives every failed allocation" {
+    const Scenario = struct {
+        fn run(alloc: std.mem.Allocator, kfd_text: ?[]const u8) !void {
+            var host = try probeOneCard(alloc, 0x1002, 0x7550, 16 << 30, kfd_text);
+            defer host.deinit(alloc);
+            var copy = try host.gpus[0].clone(alloc);
+            defer copy.deinit(alloc);
+            try std.testing.expectEqualStrings(host.gpus[0].catalog_note, copy.catalog_note);
+        }
+    };
+    for ([_]?[]const u8{ null, "simd_count 96\nsimd_per_cu 2\ngfx_target_version 120001\n" }) |kfd_text| {
+        try std.testing.checkAllAllocationFailures(std.testing.allocator, Scenario.run, .{kfd_text});
+    }
 }
 
 test "resolveDevice (#1817): bad env endpoint and overlay path populate choice_out.message" {

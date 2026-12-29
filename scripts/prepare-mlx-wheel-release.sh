@@ -22,11 +22,17 @@
 #     [--repo-root <dir>] \
 #     [--pythons 3.11,3.12,3.13] \
 #     [--commit <40-hex>] \
+#     [--expected-build-run-id <github-actions-run-id>] \
 #     [--public-pem-file <file>] \
 #     [--sign-key-file <file>] \
 #     [--summary <file>] \
 #     [--verify-only] \
 #     [--publish]
+#
+#   scripts/prepare-mlx-wheel-release.sh \
+#     --extract-tag-receipt <mlx-vX.Y.Z-qs.N> \
+#     --out-receipt <file> \
+#     [--repo-root <dir>]
 set -euo pipefail
 
 script_dir="$(cd "$(dirname "$0")" && pwd)"
@@ -44,11 +50,17 @@ usage: scripts/prepare-mlx-wheel-release.sh \
   [--repo-root <dir>] \
   [--pythons 3.11,3.12,3.13] \
   [--commit <40-hex>] \
+  [--expected-build-run-id <github-actions-run-id>] \
   [--public-pem-file <file>] \
   [--sign-key-file <file>] \
   [--summary <file>] \
   [--verify-only] \
   [--publish]
+
+   or: scripts/prepare-mlx-wheel-release.sh \
+  --extract-tag-receipt <mlx-vX.Y.Z-qs.N> \
+  --out-receipt <file> \
+  [--repo-root <dir>]
 EOF
   exit 2
 }
@@ -56,6 +68,9 @@ EOF
 dist=""
 tag=""
 omlx_receipt=""
+extract_tag_receipt=""
+out_receipt=""
+expected_build_run_id=""
 sums_tool=""
 pythons_csv="3.11,3.12,3.13"
 commit_sha=""
@@ -70,6 +85,9 @@ while [[ $# -gt 0 ]]; do
     --dist) dist="${2:-}"; shift 2 ;;
     --tag) tag="${2:-}"; shift 2 ;;
     --omlx-receipt) omlx_receipt="${2:-}"; shift 2 ;;
+    --extract-tag-receipt) extract_tag_receipt="${2:-}"; shift 2 ;;
+    --out-receipt) out_receipt="${2:-}"; shift 2 ;;
+    --expected-build-run-id) expected_build_run_id="${2:-}"; shift 2 ;;
     --sums-tool) sums_tool="${2:-}"; shift 2 ;;
     --repo-root) repo_root="${2:-}"; shift 2 ;;
     --pythons) pythons_csv="${2:-}"; shift 2 ;;
@@ -83,6 +101,43 @@ while [[ $# -gt 0 ]]; do
     *) echo "prepare-mlx-wheel-release: unknown argument: $1" >&2; usage ;;
   esac
 done
+
+if [[ -n "$extract_tag_receipt" ]]; then
+  [[ -n "$out_receipt" ]] || { echo "prepare-mlx-wheel-release: --extract-tag-receipt requires --out-receipt" >&2; usage; }
+  tag_type="$(git -C "$repo_root" cat-file -t "refs/tags/$extract_tag_receipt" 2>/dev/null || true)"
+  if [[ "$tag_type" != "tag" ]]; then
+    echo "prepare-mlx-wheel-release: refs/tags/$extract_tag_receipt must be an annotated tag (got '${tag_type:-missing}')" >&2
+    exit 1
+  fi
+  tag_body="$(git -C "$repo_root" for-each-ref --format='%(contents)' "refs/tags/$extract_tag_receipt")"
+  mkdir -p "$(dirname "$out_receipt")"
+  TAG_BODY="$tag_body" python3 - "$out_receipt" <<'PY'
+import json, os, pathlib, sys
+
+out_path = pathlib.Path(sys.argv[1])
+text = os.environ["TAG_BODY"]
+begin = "---BEGIN OMLX-SUITE-RECEIPT---"
+end = "---END OMLX-SUITE-RECEIPT---"
+i = text.find(begin)
+j = text.find(end, i + len(begin)) if i >= 0 else -1
+if i < 0 or j < 0:
+    sys.exit("prepare-mlx-wheel-release: annotated tag missing ---BEGIN OMLX-SUITE-RECEIPT--- / ---END OMLX-SUITE-RECEIPT--- block")
+raw_json = text[i + len(begin) : j].strip()
+try:
+    obj = json.loads(raw_json)
+except json.JSONDecodeError as exc:
+    sys.exit(f"prepare-mlx-wheel-release: malformed receipt JSON in annotated tag: {exc}")
+if not isinstance(obj, dict):
+    sys.exit("prepare-mlx-wheel-release: receipt in annotated tag must be a JSON object")
+out_path.write_text(json.dumps(obj, indent=2) + "\n", encoding="utf-8")
+PY
+  exit 0
+fi
+
+if [[ -n "$expected_build_run_id" && ! "$expected_build_run_id" =~ ^[1-9][0-9]*$ ]]; then
+  echo "prepare-mlx-wheel-release: invalid --expected-build-run-id '$expected_build_run_id'" >&2
+  exit 2
+fi
 
 [[ -n "$dist" && -d "$dist" ]] || { echo "prepare-mlx-wheel-release: missing --dist dir" >&2; usage; }
 [[ -n "$tag" ]] || { echo "prepare-mlx-wheel-release: missing --tag" >&2; usage; }
@@ -174,7 +229,7 @@ done
 
 # Verify every wheel's ZIP/PEP 427 RECORD integrity, WHEEL tag, METADATA, .meta.json receipt,
 # macOS 27.2 guard, optional .whl.sha256 sidecar, and the mandatory omlx-suite-receipt.json.
-python3 - "$dist" "$repo_root" "$qs_version" "$qs_build" "$plat_tag" "$macos_min" "$commit_sha" "$omlx_receipt" "${wheels[@]}" <<'PY'
+python3 - "$dist" "$repo_root" "$qs_version" "$qs_build" "$plat_tag" "$macos_min" "$commit_sha" "$omlx_receipt" "$expected_build_run_id" "${wheels[@]}" <<'PY'
 import base64
 import hashlib
 import json
@@ -185,9 +240,9 @@ import zipfile
 
 dist = pathlib.Path(sys.argv[1])
 repo_root = pathlib.Path(sys.argv[2])
-qs_version, qs_build_s, plat_tag, macos_min, commit_sha, receipt_arg = sys.argv[3:9]
+qs_version, qs_build_s, plat_tag, macos_min, commit_sha, receipt_arg, expected_run_id_s = sys.argv[3:10]
 qs_build = int(qs_build_s)
-wheels = sys.argv[9:]
+wheels = sys.argv[10:]
 min_maj, min_mino = (int(x) for x in macos_min.split("."))
 
 common_stripped_sha = None
@@ -290,11 +345,31 @@ for whl_name in wheels:
             if digest_col != f"sha256={want_b64}" or size_col != str(len(data)):
                 sys.exit(f"prepare-mlx-wheel-release: {whl_name} RECORD digest/size mismatch for {member}")
 
-# Verify the mandatory oMLX compatibility suite receipt matches this commit and built wheel.
+# Verify the mandatory GPU oMLX compatibility suite receipt matches this commit and ALL built wheels.
 receipt_path = pathlib.Path(receipt_arg)
-receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+try:
+    receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+except (OSError, json.JSONDecodeError) as exc:
+    sys.exit(f"prepare-mlx-wheel-release: invalid omlx suite receipt {receipt_path}: {exc}")
+if not isinstance(receipt, dict):
+    sys.exit("prepare-mlx-wheel-release: omlx suite receipt must be a JSON object")
+if receipt.get("verified") is not True:
+    sys.exit(f"prepare-mlx-wheel-release: omlx suite receipt is not verified (verified={receipt.get('verified')!r})")
 if receipt.get("suite") != "omlx" or receipt.get("result") != "PASS":
     sys.exit(f"prepare-mlx-wheel-release: omlx suite receipt did not PASS: {receipt!r}")
+if receipt.get("empty_home_install") != "PASS" or receipt.get("selfcheck") != "PASS":
+    sys.exit(
+        "prepare-mlx-wheel-release: omlx suite receipt missing empty_home_install/selfcheck PASS "
+        f"(empty_home_install={receipt.get('empty_home_install')!r}, selfcheck={receipt.get('selfcheck')!r})"
+    )
+if expected_run_id_s:
+    want_run_id = int(expected_run_id_s)
+    got_run_id = receipt.get("build_run_id")
+    if isinstance(got_run_id, bool) or got_run_id != want_run_id:
+        sys.exit(
+            f"prepare-mlx-wheel-release: omlx suite receipt build_run_id {got_run_id!r} "
+            f"disagrees with expected {want_run_id}"
+        )
 if receipt.get("quicksilver_commit") != commit_sha:
     sys.exit(
         f"prepare-mlx-wheel-release: omlx suite receipt commit {receipt.get('quicksilver_commit')!r} "
@@ -364,6 +439,11 @@ if extra_expected_whls:
             sys.exit(
                 f"prepare-mlx-wheel-release: extra_wheels[{epy}] mlx_version "
                 f"{entry.get('mlx_version')!r} != {qs_version!r}"
+            )
+        if entry.get("empty_home_install") != "PASS" or entry.get("selfcheck") != "PASS":
+            sys.exit(
+                f"prepare-mlx-wheel-release: extra_wheels[{epy}] missing empty_home_install/selfcheck PASS "
+                f"(empty_home_install={entry.get('empty_home_install')!r}, selfcheck={entry.get('selfcheck')!r})"
             )
         ms = entry.get("mlx_suite")
         if not isinstance(ms, dict) or ms.get("result") != "PASS":
@@ -444,6 +524,7 @@ prov = {
     "platform_tag": plat_tag,
     "run": run_url,
     "zig": metas[0]["toolchain"]["zig"],
+    "verification_status": "verified",
     "libquicksilver_stripped_sha256": metas[0]["libquicksilver_stripped_sha256"],
     "libquicksilver_unstripped_sha256": metas[0]["libquicksilver_unstripped_sha256"],
     "omlx_suite": omlx_rec,
@@ -452,7 +533,9 @@ prov = {
         "mlx_parity_and_model_loading_pythons": sorted(
             e["python"] for e in omlx_rec.get("extra_wheels", [])
         ),
-        "selfcheck_pythons": [m["python"] for m in metas],
+        "empty_home_and_selfcheck_pythons": sorted(
+            [omlx_rec["python"], *(e["python"] for e in omlx_rec.get("extra_wheels", []))]
+        ),
     },
     "wheels": [
         {
@@ -508,7 +591,7 @@ if [[ "$do_publish" -eq 1 ]]; then
     exit 1
   fi
   view_msg="$(cat "$view_err")"
-  if ! grep -qiE 'release not found|HTTP 404' <<<"$view_msg"; then
+  if ! grep -qi 'release not found' <<<"$view_msg"; then
     echo "prepare-mlx-wheel-release: failed to query existing release state for $tag: $view_msg" >&2
     exit 1
   fi

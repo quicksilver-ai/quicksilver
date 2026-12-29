@@ -106,9 +106,9 @@ pub const SecurityPolicy = struct {
         return pol;
     }
 
+    /// Writes what stands below `security:`.
     pub fn serializeInto(self: *const SecurityPolicy, w: *std.Io.Writer, a: Allocator) !void {
         _ = a;
-        try w.writeAll("\nsecurity:\n");
         if (self.waive.items.len > 0) {
             try w.writeAll("  waive:\n");
             for (self.waive.items) |*wv| {
@@ -147,7 +147,7 @@ test "error-path: SecurityPolicy.parseFromMap, SecurityPolicy.serializeInto" {
     var out: std.Io.Writer.Allocating = .init(gpa);
     defer out.deinit();
     try pol.serializeInto(&out.writer, gpa);
-    try std.testing.expect(std.mem.indexOf(u8, out.written(), "security:\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "  waive:\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, out.written(), "src/scanner.zig") != null);
 
     const bad_yamls = [_][]const u8{

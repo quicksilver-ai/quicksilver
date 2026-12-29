@@ -1814,6 +1814,7 @@ LINUX_TSAN_GLOBS: tuple[str, ...] = (
     "packages/qsyaml/**",
     "packages/qsenv/**",
     "packages/quickpack/src/lookup.zig",
+    "packages/quickpack/src/program.zig",
 )
 
 LINUX_QPK_GLOBS: tuple[str, ...] = (

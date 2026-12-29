@@ -1031,6 +1031,7 @@ class CiPathRouterTests(unittest.TestCase):
             "packages/qsyaml/src/qsyaml.zig",
             "packages/qsenv/src/qsenv.zig",
             "packages/quickpack/src/lookup.zig",
+            "packages/quickpack/src/program.zig",
         ):
             with self.subTest(tsan_pkg=tsan_pkg):
                 p_tp = self._decide([tsan_pkg])
@@ -1164,7 +1165,10 @@ class CiPathRouterTests(unittest.TestCase):
         self.assertIn("    if: ${{ " + release + " }}\n", job("release-qpk.yml", "route-mac"))
         self.assertIn("fromJSON((" + release + ")\n", job("release-qpk.yml", "stage"))
         self.assertIn("(" + release + ") }}\n", job("release-qpk.yml", "qualify"))
-        self.assertIn("    if: ${{ " + release + " }}\n", job("release-mlx-wheel.yml", "route-mac"))
+        self.assertIn(
+            "    if: ${{ github.event_name == 'workflow_dispatch' && inputs.build_run_id == '' }}\n",
+            job("release-mlx-wheel.yml", "route-mac"),
+        )
         self.assertNotIn("branches:", texts["release-mlx-wheel.yml"])
 
     def test_24_release_workflows_and_dist_scripts_never_enable_aot_cache(self):

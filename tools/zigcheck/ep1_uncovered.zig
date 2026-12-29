@@ -7,7 +7,6 @@ pub const quickpack = [_]root.Site{
     .{ .path = "packages/quickpack/src/activation.zig", .decl = "Generation.lock" },
     .{ .path = "packages/quickpack/src/activation.zig", .decl = "Generation.manifest" },
     .{ .path = "packages/quickpack/src/activation.zig", .decl = "Generation.openScanView" },
-    .{ .path = "packages/quickpack/src/activation.zig", .decl = "Generation.writeManifest" },
     .{ .path = "packages/quickpack/src/activation.zig", .decl = "ScanView.lock" },
     .{ .path = "packages/quickpack/src/activation.zig", .decl = "ScanView.manifest" },
     .{ .path = "packages/quickpack/src/activation.zig", .decl = "formatJournalMeta" },

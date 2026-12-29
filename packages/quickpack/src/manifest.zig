@@ -1701,6 +1701,81 @@ pub const DepSpec = struct {
     }
 };
 
+pub const DepField = std.meta.FieldEnum(DepSpec);
+
+/// What a field of an entry is for. It decides what happens to it when a command changes the entry.
+pub const DepGroup = enum {
+    /// Where the entry stands in the file: its name and its section.
+    place,
+    /// Which package it is.
+    identity,
+    /// Which version of it.
+    version,
+    /// Belongs to one version of the package.
+    checksum,
+    build,
+    /// Which files to download. A checksum in it belongs to one version, if the file is the package's own.
+    files,
+    /// The project's choice for this package, whatever its version is.
+    setting,
+    /// Set by qpk, never by the entry of a project's file.
+    derived,
+};
+
+/// Every field of `DepSpec`, with the keys of the entry that hold it; the first is the one qpk writes.
+/// A field that is missing here does not compile.
+pub const DEP_FIELDS: std.enums.EnumArray(DepField, struct { group: DepGroup, keys: []const []const u8 = &.{} }) = .init(.{
+    .name = .{ .group = .place },
+    .kind = .{ .group = .place, .keys = &.{"kind"} },
+    .source = .{ .group = .identity, .keys = &.{"source"} },
+    .repo = .{ .group = .identity, .keys = &.{"repo"} },
+    .url = .{ .group = .identity, .keys = &.{"url"} },
+    .path = .{ .group = .identity, .keys = &.{"path"} },
+    .subdir = .{ .group = .identity, .keys = &.{"subdir"} },
+    .version = .{ .group = .version, .keys = &.{ "version", "tag", "rev" } },
+    .rev = .{ .group = .version, .keys = &.{ "rev", "version", "tag" } },
+    // qpk filled the commit in.
+    .ref_from_default = .{ .group = .derived },
+    .sha256 = .{ .group = .checksum, .keys = &.{"sha256"} },
+    .build_cmd = .{ .group = .build, .keys = &.{"build"} },
+    .archive_limits = .{ .group = .setting, .keys = &.{"limits"} },
+    .optional = .{ .group = .setting, .keys = &.{"optional"} },
+    .source_only = .{ .group = .setting, .keys = &.{"source_only"} },
+    .path_anchored = .{ .group = .derived },
+    .local_files = .{ .group = .derived },
+    .files_from = .{ .group = .derived, .keys = &.{"files_from"} },
+    .unusable_file = .{ .group = .derived },
+    .size = .{ .group = .setting, .keys = &.{"size"} },
+    .citation = .{ .group = .setting, .keys = &.{"citation"} },
+    .bibtex = .{ .group = .setting, .keys = &.{"bibtex"} },
+    .endpoints = .{ .group = .setting, .keys = &.{"endpoints"} },
+    .adapter_recipe = .{ .group = .setting, .keys = &.{"adapter"} },
+    .adapter_overlay = .{ .group = .setting, .keys = &.{"adapter"} },
+    .patches = .{ .group = .setting, .keys = &.{"patches"} },
+    .files = .{ .group = .files, .keys = &.{"files"} },
+    .pinned_files = .{ .group = .files, .keys = &.{"files"} },
+    .entrypoints = .{ .group = .setting, .keys = &.{ "entrypoints", "endpoint_overrides" } },
+});
+
+test "DEP_FIELDS and the parser know the same keys" {
+    var used: [GENERATED_DEP_KEYS.len]bool = @splat(false);
+    for (DEP_FIELDS.values) |field| {
+        for (field.keys) |key| {
+            errdefer std.debug.print("key '{s}'\n", .{key});
+            for (GENERATED_DEP_KEYS, 0..) |known, i| {
+                if (!std.mem.eql(u8, known, key)) continue;
+                used[i] = true;
+                break;
+            } else return error.TestUnexpectedResult;
+        }
+    }
+    for (GENERATED_DEP_KEYS, used) |key, is_used| {
+        errdefer std.debug.print("key '{s}'\n", .{key});
+        // The parser knows `target` only to refuse it with a reason.
+        try std.testing.expectEqual(!std.mem.eql(u8, key, "target"), is_used);
+    }
+}
+
 /// Formats a byte count into a human-readable IEC size string (e.g. `24 GiB`, `1.5 GiB`, `512 MiB`, `64 B`).
 pub fn formatHumanSizeAlloc(a: Allocator, bytes: u64) Allocator.Error![]u8 {
     const units = [_]struct { scale: u64, label: []const u8 }{
@@ -2236,15 +2311,17 @@ pub const Manifest = struct {
         }
 
         if (self.license_policy) |*lp| {
-            const start = aw.written().len;
+            try w.writeAll("\nlicenses:\n");
+            const body_start = aw.written().len;
             try lp.serializeInto(w, allocator);
-            try closeBlock(&aw, start + "\nlicenses:\n".len, purpose);
+            try closeBlock(&aw, body_start, purpose);
         }
 
         if (self.security_policy) |*sp| {
-            const start = aw.written().len;
+            try w.writeAll("\nsecurity:\n");
+            const body_start = aw.written().len;
             try sp.serializeInto(w, allocator);
-            try closeBlock(&aw, start + "\nsecurity:\n".len, purpose);
+            try closeBlock(&aw, body_start, purpose);
         }
 
         if (self.entrypoints.count() > 0) {
