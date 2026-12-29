@@ -5,6 +5,7 @@ const ep1_uncovered = @import("../ep1_uncovered.zig");
 const root = @import("../root.zig");
 const Row = root.Row;
 
+// Only the folders that `test_roots` compile: this rule asks whether those tests reach each error path.
 pub const rows = [_]Row{
     .{
         .id = "EP-1-quickpack",

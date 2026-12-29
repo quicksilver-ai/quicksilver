@@ -5,6 +5,7 @@ const root = @import("../root.zig");
 const Row = root.Row;
 
 pub const rows = [_]Row{
+    // Only the files that build or walk fusion trees: names like `prologue` have other meanings elsewhere.
     .{
         .id = "FUS-1",
         .added_by = "ZC1b",

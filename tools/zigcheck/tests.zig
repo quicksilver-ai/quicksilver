@@ -1976,8 +1976,11 @@ pub fn containsIgnoreCase(haystack: []const u8, needle: []const u8) bool {
     return false;
 }
 
+/// The row without its exceptions: a fixture has none of the files that they name.
 pub fn findLiveRow(id: []const u8) ?zc.Row {
-    for (zc.table.rows) |row| {
+    for (zc.table.rows) |live| {
+        var row = live;
+        row.except = &.{};
         if (std.mem.eql(u8, row.id, id)) return row;
     }
     return null;
@@ -2190,6 +2193,14 @@ test "live table invariants: unique row ids, sorted families, non-empty allow .n
         try std.testing.expect(al.name != null and al.name.?.len > 0);
     }
 
+    // An exception names one Zig file, at least one name, and a reason.
+    for (zc.table.rows) |row| {
+        for (row.except) |e| {
+            try std.testing.expect(std.mem.endsWith(u8, e.path, ".zig"));
+            try std.testing.expect(e.names.len > 0 and e.reason.len > 0);
+        }
+    }
+
     // 3. Every `tools/zigcheck/rows/<family>.zig` file on disk is registered in `table.families`.
     if (zc_test_opts.repo_root) |repo_root| {
         const rows_dir_path = try std.fs.path.join(a, &.{ repo_root, "tools/zigcheck/rows" });
@@ -2213,6 +2224,139 @@ test "live table invariants: unique row ids, sorted families, non-empty allow .n
         }
         try std.testing.expectEqual(zc.table.families.len, disk_count);
     }
+}
+
+test "an exception covers its names in its file, and nothing else" {
+    const a = std.testing.allocator;
+    const row: zc.Row = .{
+        .id = "R-EXCEPT",
+        .added_by = "test",
+        .scope = &.{""},
+        .except = &.{.{ .path = "tools/gen.zig", .names = &.{"alpha"}, .reason = "test" }},
+        .rule = .{ .names_only_in_owners = .{ .names = &.{ .{ .exact = "alpha" }, .{ .exact = "beta" } } } },
+    };
+
+    // However often the name occurs.
+    {
+        var r = try zc.checkSource(a, "tools/gen.zig", "const x = q.alpha;\nconst y = q.alpha;\n", &.{row}, NO_ALLOW);
+        defer r.deinit(a);
+        try std.testing.expectEqual(@as(usize, 0), r.findings.items.len);
+    }
+    // Another name in the same file.
+    {
+        var r = try zc.checkSource(a, "tools/gen.zig", "const x = q.alpha;\nconst y = q.beta;\n", &.{row}, NO_ALLOW);
+        defer r.deinit(a);
+        try std.testing.expectEqual(@as(usize, 1), r.findings.items.len);
+        try std.testing.expectEqualStrings("R-EXCEPT", r.findings.items[0].row_id);
+        try std.testing.expectEqual(@as(u32, 2), r.findings.items[0].line);
+    }
+    // The same file name in another folder. The exception itself has no hit then.
+    {
+        var r = try zc.checkSource(a, "tools/moved/gen.zig", "const x = q.alpha;\n", &.{row}, NO_ALLOW);
+        defer r.deinit(a);
+        try std.testing.expectEqual(@as(usize, 2), r.findings.items.len);
+        try std.testing.expect(hasFindingId(&r, "R-EXCEPT"));
+        try std.testing.expect(hasFindingId(&r, "ZC-STALE"));
+    }
+    // One name that is needed does not hide one that is not.
+    {
+        var two = row;
+        two.except = &.{.{ .path = "tools/gen.zig", .names = &.{ "alpha", "beta" }, .reason = "test" }};
+        var r = try zc.checkSource(a, "tools/gen.zig", "const x = q.alpha;\n", &.{two}, NO_ALLOW);
+        defer r.deinit(a);
+        try std.testing.expectEqual(@as(usize, 1), r.findings.items.len);
+        try std.testing.expectEqualStrings("ZC-STALE", r.findings.items[0].row_id);
+        try std.testing.expect(std.mem.indexOf(u8, r.findings.items[0].message, "'beta'") != null);
+    }
+}
+
+test "MO-1 finds the process default in a file that may use only the field" {
+    const a = std.testing.allocator;
+    const live = for (zc.table.rows) |row| {
+        if (std.mem.eql(u8, row.id, "MO-1")) break row;
+    } else return error.MissingRow;
+    const src = "const f = q.math_order;\nconst x = q.defaultOrder();\n";
+    var r = try zc.checkSource(a, "packages/groups/fusion/src/gen_table.zig", src, &.{live}, NO_ALLOW);
+    defer r.deinit(a);
+    var hits: usize = 0;
+    for (r.findings.items) |f| {
+        if (std.mem.eql(u8, f.row_id, "MO-1")) hits += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 1), hits);
+}
+
+/// A statement that breaks `rule`, or null for the kinds that name functions or tests of certain files.
+fn plantedStatement(a: std.mem.Allocator, rule: zc.Rule) !?[]u8 {
+    const p = std.fmt.allocPrint;
+    return switch (rule) {
+        .forbid_names_in_decls, .no_self_after_rmw, .error_path_coverage => null,
+        .no_builtin => |names| try p(a, "_ = {s}(q);", .{names[0]}),
+        .no_embed_suffixes => |suffixes| try p(a, "_ = @embedFile(\"a{s}\");", .{suffixes[0]}),
+        .names_only_in_owners => |spec| if (spec.names.len == 0)
+            try p(a, "_ = q.{s}(1);", .{spec.method_calls[0]})
+        else switch (spec.names[0]) {
+            .exact => |s| try p(a, "_ = q.{s}; }}\nfn {s}() void {{", .{ s, s }),
+            .prefix => |s| try p(a, "_ = q.{s}x; }}\nfn {s}x() void {{", .{ s, s }),
+            .camel_prefix => |s| try p(a, "_ = q.{s}Xx; }}\nfn {s}Xx() void {{", .{ s, s }),
+            .suffix => |s| try p(a, "_ = q.@\"x{s}\"; }}\nfn @\"x{s}\"() void {{", .{ s, s }),
+        },
+        .align_only_names => |names| try p(a, "_ = q.{s} + 1;", .{names[0]}),
+        .strings_only_in_owners => |strings| try p(a, "_ = \"{s}\";", .{strings[0]}),
+        .strings_match_only_in_owners => |spec| if (spec.exact.len > 0)
+            try p(a, "_ = \"{s}\";", .{spec.exact[0]})
+        else if (spec.prefixes.len > 0)
+            try p(a, "_ = \"{s}\";", .{spec.prefixes[0]})
+        else
+            try p(a, "_ = \"{s}\";", .{spec.suffixes[0]}),
+        .no_binop_on_field => |spec| try p(a, "q.{s} += 1;", .{spec.fields[0]}),
+        .untrusted_git_subcommands => |spec| try p(a, "q.run(.{s}, .{{ .git_args = &.{{\"push\"}} }});", .{spec.tool_rows[0]}),
+        .receiver_aware_calls => |spec| try p(a, "_ = q.{s}(1);", .{spec.owner_module_methods[0]}),
+        .literal_arg => |spec| try p(a, "_ = @import(\"{s}\").{s}(q, q, q, q, q);", .{ spec.import_module, spec.callees[0].name }),
+        .std_path_gate => try p(a, "_ = @import(\"std\").fs.cwd();", .{}),
+        .extern_gate => |spec| try p(a, "}}\nextern \"c\" fn {s}planted() void;\nfn g() void {{", .{
+            if (spec.match_prefixes.len > 0) spec.match_prefixes[0] else "",
+        }),
+        .import_member_gate => |spec| try p(a, "_ = @import(\"{s}\").planted();", .{spec.import_modules[0]}),
+        .no_inline_asm => try p(a, "asm volatile (\"nop\");", .{}),
+        .no_error_dropping_handlers => try p(a, "q.f() catch {{}};", .{}),
+        .no_method_on_call_result => |spec| try p(a, "_ = q.{s}().{s}(1);", .{ spec.factory_callees[0], spec.forbidden_methods[0] }),
+        .no_ptr_field_access_on_abi_types => |spec| try p(a, "}}\nfn g(e: *const q.{s}) void {{ _ = e.x;", .{spec.abi_type_names[0]}),
+        .no_raw_mul_in_len_guard => try p(a, "if (q.len < q.a * q.b) return;", .{}),
+        .no_literal_launch_size => |spec| try p(a, "q.launchThreads(q, .{{ 1, 1, 1 }}, .{{ {d}, 1, 1 }});", .{spec.forbidden_value}),
+        .no_call_with_arg => |spec| try p(a, "q.{s}(q, q, q.{s});", .{ spec.callees[0].name, spec.arg_names[0] }),
+        .no_unrecorded_neg_one_return => try p(a, "_ = @import(\"../packages/quickmlx/src/mlx.zig\");", .{}),
+        .no_offset_to_unsigned_index => try p(a, "_ = @as(usize, @intCast(q.offset));", .{}),
+        .no_try_in_assigned_literal => try p(a, "q.x = .{{ .p = try q.d() }};", .{}),
+    };
+}
+
+test "every live row checks a file in a new folder of its scope" {
+    const a = std.testing.allocator;
+    var missed: std.ArrayListUnmanaged(u8) = .empty;
+    defer missed.deinit(a);
+    var rows_checked: usize = 0;
+    for (zc.table.rows) |row| {
+        const stmt = try plantedStatement(a, row.rule) orelse continue;
+        defer a.free(stmt);
+        const src = try std.fmt.allocPrint(a, "pub fn f(q: anytype) !void {{ {s} }}\n", .{stmt});
+        defer a.free(src);
+        var folders: usize = 0;
+        for (row.scope) |scope| {
+            if (scope.len > 0 and scope[scope.len - 1] != '/') continue; // one file
+            folders += 1;
+            const path = try std.fmt.allocPrint(a, "{s}new_folder/a.zig", .{scope});
+            defer a.free(path);
+            var r = try zc.checkSource(a, path, src, &.{row}, NO_ALLOW);
+            defer r.deinit(a);
+            for (r.findings.items) |f| {
+                if (std.mem.eql(u8, f.row_id, row.id) and std.mem.eql(u8, f.path, path)) break;
+            } else try missed.print(a, "{s} in {s}: {s}", .{ row.id, path, src });
+            if (hasFindingId(&r, "ZC-PARSE")) try missed.print(a, "does not parse: {s}: {s}", .{ row.id, src });
+        }
+        if (folders > 0) rows_checked += 1;
+    }
+    try std.testing.expectEqualStrings("", missed.items);
+    try std.testing.expect(rows_checked >= 80);
 }
 
 test {

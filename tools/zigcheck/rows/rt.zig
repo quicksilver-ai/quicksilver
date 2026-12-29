@@ -8,7 +8,7 @@ pub const rows = [_]Row{
     .{
         .id = "RT-1",
         .added_by = "runtime-lifetime-777",
-        .scope = &.{"packages/quickmlx/src/mlx.zig"},
+        .scope = &.{"packages/quickmlx/"},
         .owners = &.{
             .{ .path = "packages/quickmlx/src/mlx.zig", .decl = "RuntimeOwner" },
         },
@@ -29,7 +29,7 @@ pub const rows = [_]Row{
     .{
         .id = "RT-2",
         .added_by = "runtime-epoch-id-1317",
-        .scope = &.{ "src/", "packages/", "tools/zigcheck/", "tests/abi_facts_tests.zig" },
+        .scope = &.{""},
         .owners = &.{
             .{ .path = "packages/quickmlx/src/mlx.zig", .decl = "RuntimeEpoch" },
             .{ .path = "packages/quickmlx/src/mlx.zig", .decl = "AtomicRuntimeEpoch" },

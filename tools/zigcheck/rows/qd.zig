@@ -12,7 +12,7 @@ pub const rows = [_]Row{
     .{
         .id = "QD-OVERLAY-1",
         .added_by = "recipes-s1-366-gate",
-        .scope = &.{ "src/", "packages/", "tools/zigcheck/", "tests/abi_facts_tests.zig" },
+        .scope = &.{""},
         .owners = &.{
             .{ .path = "packages/quickdevice/src/probe.zig", .decl = "project_overlay_name" },
         },
@@ -29,7 +29,7 @@ pub const rows = [_]Row{
     .{
         .id = "QD-PROBE-1",
         .added_by = "recipes-s1b",
-        .scope = &.{ "src/", "packages/", "tools/zigcheck/", "tests/abi_facts_tests.zig" },
+        .scope = &.{""},
         .owners = &.{
             .{ .path = "packages/quickdevice/src/probe.zig" },
             .{ .path = "packages/quickdevice/src/observe.zig" },
@@ -56,7 +56,10 @@ pub const rows = [_]Row{
     .{
         .id = "QD-RECIPE-1",
         .added_by = "recipes-s1cd",
-        .scope = &.{ "src/", "packages/", "tools/zigcheck/", "tests/abi_facts_tests.zig" },
+        .scope = &.{""},
+        .except = &.{
+            .{ .path = "tests/consumer/main.zig", .names = &.{"parseTargetYaml"}, .reason = root.Except.consumer_test },
+        },
         .owners = &.{
             .{ .path = "packages/quickdevice/src/recipes.zig" },
             .{ .path = "packages/quickdevice/src/devmatch.zig" },
@@ -89,7 +92,7 @@ pub const rows = [_]Row{
     .{
         .id = "QD-RECIPE-2",
         .added_by = "recipes-s1cd",
-        .scope = &.{ "src/", "packages/", "tools/zigcheck/", "tests/abi_facts_tests.zig" },
+        .scope = &.{""},
         .owners = &.{
             .{ .path = "packages/quickdevice/src/recipes.zig" },
         },

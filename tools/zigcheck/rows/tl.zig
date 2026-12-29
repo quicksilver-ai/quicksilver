@@ -8,7 +8,12 @@ pub const rows = [_]Row{
     .{
         .id = "TL-1",
         .added_by = "TL-Z",
-        .scope = &.{ "packages/", "src/", "tools/zigcheck/", "tests/abi_facts_tests.zig" },
+        .scope = &.{""},
+        .except = &.{
+            .{ .path = "build.zig", .names = &.{"argv"}, .reason = root.Except.build_program },
+            .{ .path = "scripts/build_graph_audit.zig", .names = &.{"argv"}, .reason = root.Except.build_program },
+            .{ .path = "scripts/qs_aot.zig", .names = &.{ "argv", "spawn" }, .reason = root.Except.build_program },
+        },
         .owners = &.{
             .{ .path = "packages/quickpack/src/tools.zig" },
             .{ .path = "packages/quickpack/src/program.zig" },
@@ -375,7 +380,7 @@ pub const rows = [_]Row{
     .{
         .id = "TL-2",
         .added_by = "#2028",
-        .scope = &.{ "packages/quickpack/src/", "packages/quickserve/src/" },
+        .scope = &.{ "packages/quickpack/", "packages/quickserve/" },
         .owners = &.{
             .{ .path = "packages/quickpack/src/program.zig" },
         },
@@ -446,11 +451,7 @@ test "live row TL-1: kill unauthorized process-spawn entry points" {
         try std.testing.expectEqualStrings("packages/quickpack/src/tools.zig", tl.owners[0].path);
         try std.testing.expectEqualStrings("packages/quickpack/src/program.zig", tl.owners[1].path);
         for (tl.owners) |owner| try std.testing.expect(owner.decl == null);
-        try std.testing.expectEqual(@as(usize, 4), tl.scope.len);
-        try std.testing.expectEqualStrings("packages/", tl.scope[0]);
-        try std.testing.expectEqualStrings("src/", tl.scope[1]);
-        try std.testing.expectEqualStrings("tools/zigcheck/", tl.scope[2]);
-        try std.testing.expectEqualStrings("tests/abi_facts_tests.zig", tl.scope[3]);
+        try std.testing.expectEqualDeep(@as([]const []const u8, &.{""}), tl.scope);
         const tl_rows = [_]zc.Row{tl};
 
         const bad_spawns = [_][]const u8{

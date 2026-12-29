@@ -8,7 +8,7 @@ pub const rows = [_]Row{
     .{
         .id = "QP-OR-1",
         .added_by = "qpk-optional-read",
-        .scope = &.{"packages/quickpack/src/"},
+        .scope = &.{"packages/quickpack/"},
         .allow = &.{
             .{
                 .site = .{ .path = "packages/quickpack/src/activation.zig", .decl = "Generation.publishImpl" },
@@ -552,7 +552,7 @@ pub const rows = [_]Row{
     .{
         .id = "QP-OR-1S",
         .added_by = "qpk-optional-read",
-        .scope = &.{"packages/quickpack/src/"},
+        .scope = &.{"packages/quickpack/"},
         .owners = &.{},
         .allow = &.{},
         .include_tests = false,
@@ -576,7 +576,7 @@ pub const rows = [_]Row{
     .{
         .id = "QP-OR-2",
         .added_by = "qpk-optional-read",
-        .scope = &.{"packages/quickpack/src/"},
+        .scope = &.{"packages/quickpack/"},
         .allow = &.{
             .{
                 .site = .{ .path = "packages/quickpack/src/activation.zig", .decl = "Generation.publishImpl" },
@@ -1598,7 +1598,7 @@ pub const rows = [_]Row{
         // out. Tests with a failing allocator passed on arm64 and crashed on x86_64.
         .id = "QP-LIT-1",
         .added_by = "#2011",
-        .scope = &.{ "packages/quickpack/src/", "packages/quickserve/src/", "packages/quickdevice/src/" },
+        .scope = &.{ "packages/quickpack/", "packages/quickserve/", "packages/quickdevice/" },
         .rule = .no_try_in_assigned_literal,
     },
 };
@@ -1653,7 +1653,7 @@ test "QP-OR-1: catches every errno-level and domain absent marker in packages/qu
     const a = std.testing.allocator;
     var qpor1 = findLiveRow("QP-OR-1") orelse return error.MissingQpOr1Row;
     try std.testing.expectEqual(@as(usize, 1), qpor1.scope.len);
-    try std.testing.expectEqualStrings("packages/quickpack/src/", qpor1.scope[0]);
+    try std.testing.expectEqualStrings("packages/quickpack/", qpor1.scope[0]);
     try std.testing.expect(!qpor1.include_tests);
     qpor1.allow = &.{};
     const single = [_]zc.Row{qpor1};
@@ -1707,7 +1707,7 @@ test "QP-OR-1: catches every errno-level and domain absent marker in packages/qu
     {
         const qpor1s = findLiveRow("QP-OR-1S") orelse return error.MissingQpOr1SRow;
         try std.testing.expectEqual(@as(usize, 1), qpor1s.scope.len);
-        try std.testing.expectEqualStrings("packages/quickpack/src/", qpor1s.scope[0]);
+        try std.testing.expectEqualStrings("packages/quickpack/", qpor1s.scope[0]);
         try std.testing.expect(!qpor1s.include_tests);
         try std.testing.expectEqual(@as(usize, 0), qpor1s.allow.len);
         const s_single = [_]zc.Row{qpor1s};
@@ -1815,7 +1815,7 @@ test "QP-OR-2: catches every error-dropping handler form at exact line:col and a
     const a = std.testing.allocator;
     var qpor2 = findLiveRow("QP-OR-2") orelse return error.MissingQpOr2Row;
     try std.testing.expectEqual(@as(usize, 1), qpor2.scope.len);
-    try std.testing.expectEqualStrings("packages/quickpack/src/", qpor2.scope[0]);
+    try std.testing.expectEqualStrings("packages/quickpack/", qpor2.scope[0]);
     try std.testing.expect(!qpor2.include_tests);
     switch (qpor2.rule) {
         .no_error_dropping_handlers => |spec| {

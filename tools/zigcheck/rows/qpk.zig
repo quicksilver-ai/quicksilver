@@ -8,7 +8,7 @@ pub const rows = [_]Row{
     .{
         .id = "QPK-1",
         .added_by = "qpk-tag-verify",
-        .scope = &.{"packages/quickpack/src/"},
+        .scope = &.{"packages/quickpack/"},
         .include_tests = false,
         .rule = .{
             .untrusted_git_subcommands = .{
@@ -43,7 +43,7 @@ pub const rows = [_]Row{
     .{
         .id = "QPK-4",
         .added_by = "lockreader-class",
-        .scope = &.{ "src/", "packages/", "tools/zigcheck/", "tests/abi_facts_tests.zig" },
+        .scope = &.{""},
         .owners = &.{
             .{ .path = "packages/quickpack/src/lock_reader.zig" },
             .{ .path = "packages/quickpack/src/manifest.zig", .decl = "Lockfile.decodeForReader" },
@@ -64,7 +64,7 @@ pub const rows = [_]Row{
     .{
         .id = "QPK-PKG-MANIFEST-1",
         .added_by = "installed-manifest-reader-2061",
-        .scope = &.{"packages/quickpack/src/"},
+        .scope = &.{"packages/quickpack/"},
         .owners = &.{
             .{ .path = "packages/quickpack/src/dep_manifest.zig" },
         },
@@ -83,7 +83,7 @@ pub const rows = [_]Row{
     .{
         .id = "QPK-PKG-MANIFEST-2",
         .added_by = "installed-manifest-reader-2061",
-        .scope = &.{"packages/quickpack/src/"},
+        .scope = &.{"packages/quickpack/"},
         .owners = &.{
             .{ .path = "packages/quickpack/src/dep_manifest.zig" },
             .{ .path = "packages/quickpack/src/adapter.zig" },
@@ -109,7 +109,7 @@ pub const rows = [_]Row{
     .{
         .id = "QPK-TARGET-1",
         .added_by = "lock-section-select-953",
-        .scope = &.{"packages/quickpack/src/"},
+        .scope = &.{"packages/quickpack/"},
         .owners = &.{
             .{ .path = "packages/quickpack/src/target_context.zig" },
             .{ .path = "packages/quickpack/src/target_triple.zig" },
@@ -237,7 +237,7 @@ pub const rows = [_]Row{
     .{
         .id = "QPK-STORE-1",
         .added_by = "store-read-owner-976",
-        .scope = &.{"packages/quickpack/src/"},
+        .scope = &.{"packages/quickpack/"},
         .owners = &.{
             .{ .path = "packages/quickpack/src/store.zig" },
             .{ .path = "packages/quickpack/src/manifest.zig" },
@@ -371,7 +371,7 @@ pub const rows = [_]Row{
     .{
         .id = "QPK-STORE-2",
         .added_by = "store-read-owner-976",
-        .scope = &.{"packages/quickpack/src/"},
+        .scope = &.{"packages/quickpack/"},
         .owners = &.{
             .{ .path = "packages/quickpack/src/store.zig" },
             .{ .path = "packages/quickpack/src/manifest.zig" },
@@ -398,7 +398,7 @@ pub const rows = [_]Row{
     .{
         .id = "QPK-STORE-3",
         .added_by = "store-read-owner-976",
-        .scope = &.{"packages/quickpack/src/"},
+        .scope = &.{"packages/quickpack/"},
         .owners = &.{},
         .include_tests = false,
         .rule = .{
@@ -446,7 +446,7 @@ pub const rows = [_]Row{
     .{
         .id = "QPK-REUSE-1",
         .added_by = "known-publisher-1550",
-        .scope = &.{"packages/quickpack/src/"},
+        .scope = &.{"packages/quickpack/"},
         .owners = &.{
             .{ .path = "packages/quickpack/src/global_store.zig" },
             .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "SlotFacts" },
@@ -474,7 +474,7 @@ pub const rows = [_]Row{
     .{
         .id = "QPK-ARGV-1",
         .added_by = "qpk-argv",
-        .scope = &.{"packages/quickpack/src/"},
+        .scope = &.{"packages/quickpack/"},
         .owners = &.{
             .{ .path = "packages/quickpack/src/main.zig", .decl = "main" },
         },
@@ -593,7 +593,7 @@ pub const rows = [_]Row{
     .{
         .id = "QPK-MANIFEST-2",
         .added_by = "manifest-edit-2054",
-        .scope = &.{"packages/quickpack/src/"},
+        .scope = &.{"packages/quickpack/"},
         .include_tests = false,
         .owners = &.{
             .{ .path = "packages/quickpack/src/activation.zig" },
@@ -606,7 +606,7 @@ pub const rows = [_]Row{
     .{
         .id = "QPK-MANIFEST-3",
         .added_by = "manifest-edit-2054",
-        .scope = &.{"packages/quickpack/src/"},
+        .scope = &.{"packages/quickpack/"},
         .include_tests = false,
         .allow = &.{
             .{
@@ -636,7 +636,7 @@ pub const rows = [_]Row{
     .{
         .id = "QPK-CMD-1",
         .added_by = "command-display-2041",
-        .scope = &.{"packages/quickpack/src/"},
+        .scope = &.{"packages/quickpack/"},
         .owners = &.{
             .{ .path = "packages/quickpack/src/manifest.zig" },
             // `exec` is the executable bit of a test file here.
