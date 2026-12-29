@@ -9531,16 +9531,6 @@ test "#953: dep target: refused, triple-only Lock v4 sections, earlier-v4 policy
     defer lf_rt.deinit();
     try std.testing.expectEqual(@as(usize, 2), lf_rt.sections.items.len);
 
-    // providedBackendsUnionAlloc returns deduplicated sorted union across sections.
-    const pb_union = try lf_rt.providedBackendsUnionAlloc(alloc);
-    defer {
-        for (pb_union) |s| alloc.free(s);
-        alloc.free(pb_union);
-    }
-    try std.testing.expectEqual(@as(usize, 2), pb_union.len);
-    try std.testing.expectEqualStrings("cuda", pb_union[0]);
-    try std.testing.expectEqualStrings("metal", pb_union[1]);
-
     // Check fingerprint on metal and cuda triples; missing cpu triple fails with NoSectionForBackend.
     const fm_m = try resolution.checkFingerprint(&lf_rt, &m, metal_triple, false, "qpk verify");
     try std.testing.expectEqual(@as(usize, 4), fm_m.section.entries.items.len);
@@ -14850,8 +14840,10 @@ test "#1522: mid-read lock creation retries unlocked openRead and lookup under L
         try std.testing.expectEqualStrings(lock_v2, (try gen.lock()).?);
     }
 
-    // Case B: `lookup.lockProvidedBackends` starts unlocked (ok result on attempt 0),
-    // writer creates `.lock` and publishes `lock_v2` mid-read -> must retry and return `["cuda", "metal"]`.
+    const yaml_two_backends = "package:\n  name: v2\nentrypoints:\n  cuda: {library: l.so}\n  metal: {library: l.dylib}\n";
+
+    // Case B: `lookup.projectBackends` starts unlocked (ok result on attempt 0),
+    // writer creates `.lock` and publishes both files mid-read -> must retry and return `["cuda", "metal"]`.
     {
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
@@ -14860,6 +14852,9 @@ test "#1522: mid-read lock creation retries unlocked openRead and lookup under L
         const lock_p = try std.fmt.allocPrint(a, "{s}/quickpack.lock", .{root_abs});
         defer a.free(lock_p);
         try cwd.writeFile(io, .{ .sub_path = lock_p, .data = lock_v1 });
+        const yaml_p = try std.fmt.allocPrint(a, "{s}/quickpack.yaml", .{root_abs});
+        defer a.free(yaml_p);
+        try cwd.writeFile(io, .{ .sub_path = yaml_p, .data = "package:\n  name: v1\nentrypoints:\n  metal: {library: l.dylib}\n" });
 
         var root_dir = try fsopen.openDir(a, fsopen.CWD, root_abs, .{ .source = .typed, .max_bytes = 0 });
         defer root_dir.close();
@@ -14868,6 +14863,8 @@ test "#1522: mid-read lock creation retries unlocked openRead and lookup under L
             .alloc = a,
             .io = io,
             .root_fd = root_dir.fd,
+            .yaml_path = yaml_p,
+            .yaml_v2 = yaml_two_backends,
             .lock_path = lock_p,
             .lock_v2 = lock_v2,
         };
@@ -14878,7 +14875,7 @@ test "#1522: mid-read lock creation retries unlocked openRead and lookup under L
             project_lock.test_after_unlocked_read_ctx = null;
         }
 
-        const backends = try lookup.lockProvidedBackends(a, io, root_abs);
+        const backends = try lookup.projectBackends(a, io, root_abs);
         defer lookup.freeStringSlice(a, backends);
         try std.testing.expectEqual(@as(usize, 1), hstate.fired);
         try std.testing.expectEqual(@as(usize, 2), backends.len);
@@ -14886,7 +14883,7 @@ test "#1522: mid-read lock creation retries unlocked openRead and lookup under L
         try std.testing.expectEqualStrings("metal", backends[1]);
     }
 
-    // Case C: `lookup.lockProvidedBackends` starts unlocked on a torn project (no `quickpack.lock` yet,
+    // Case C: `lookup.projectBackends` starts unlocked on a torn project (no `quickpack.lock` yet,
     // so attempt 0 returns `error.LockfileMissing`), writer creates `.lock` and publishes `lock_v2` mid-read
     // -> error path must ALSO re-check `lockAppeared` and retry under LOCK_SH, returning `["cuda", "metal"]`.
     {
@@ -14896,6 +14893,8 @@ test "#1522: mid-read lock creation retries unlocked openRead and lookup under L
         defer a.free(root_abs);
         const lock_p = try std.fmt.allocPrint(a, "{s}/quickpack.lock", .{root_abs});
         defer a.free(lock_p);
+        const yaml_p = try std.fmt.allocPrint(a, "{s}/quickpack.yaml", .{root_abs});
+        defer a.free(yaml_p);
 
         var root_dir = try fsopen.openDir(a, fsopen.CWD, root_abs, .{ .source = .typed, .max_bytes = 0 });
         defer root_dir.close();
@@ -14904,6 +14903,8 @@ test "#1522: mid-read lock creation retries unlocked openRead and lookup under L
             .alloc = a,
             .io = io,
             .root_fd = root_dir.fd,
+            .yaml_path = yaml_p,
+            .yaml_v2 = yaml_two_backends,
             .lock_path = lock_p,
             .lock_v2 = lock_v2,
         };
@@ -14914,7 +14915,7 @@ test "#1522: mid-read lock creation retries unlocked openRead and lookup under L
             project_lock.test_after_unlocked_read_ctx = null;
         }
 
-        const backends = try lookup.lockProvidedBackends(a, io, root_abs);
+        const backends = try lookup.projectBackends(a, io, root_abs);
         defer lookup.freeStringSlice(a, backends);
         try std.testing.expectEqual(@as(usize, 1), hstate.fired);
         try std.testing.expectEqual(@as(usize, 2), backends.len);
