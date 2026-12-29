@@ -4,7 +4,7 @@
 
 Runs once for each merge batch on a Mac with a GPU, against Quicksilver's `mlx` Python package, and compares failing tests strictly against committed expected-failure lists:
   - Any failing test NOT in expected-failures (after excluding named skip list) -> FAIL.
-  - Any test in expected-failures that fails with another error than the listed one -> FAIL.
+  - Any test in expected-failures or on the skip list that fails with another error than the listed one -> FAIL.
   - Any test in expected-failures that now PASSES -> FAIL ("delete its line").
   - Missing pytest summary, worker crash, or timeout -> FAIL (fail-closed).
 
@@ -16,6 +16,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import pathlib
 import re
@@ -28,7 +29,7 @@ from typing import NamedTuple
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 SUITES_DIR = REPO_ROOT / "scripts" / "abi" / "compat-suites"
 
-SKIP_HEADER = ["test_id", "reason"]
+SKIP_HEADER = ["test_id", "failure", "reason"]
 EXPECTED_HEADER = ["test_id", "issue", "failure", "reason"]
 ISSUE_RE = re.compile(r"^#[1-9][0-9]*$")
 # pytest adds this line for a test whose subtests failed; each subtest has its own line.
@@ -41,6 +42,13 @@ class Expected(NamedTuple):
     # Text that the error of every failure of this test (and of its subtests) contains; "*" for any.
     failure: str
     reason: str
+
+
+class Skip(NamedTuple):
+    # As in Expected, but never "*": a listed test with a wrong value must be red.
+    failure: str
+    reason: str
+
 
 # Matches pytest -rfE / -vv summary lines for FAILED, ERROR, and subtests SUBFAILED(...).
 PYTEST_SUMMARY_RE = re.compile(r"\b\d+\s+(?:passed|failed|error|errors|skipped|xfailed)\b.*\bin\s+\d+(?:\.\d+)?s\b")
@@ -135,11 +143,14 @@ def _load_tsv(path: pathlib.Path, expected_header: list[str], *, check_issue: bo
     return out
 
 
-def load_suite_lists(suite: str, suites_dir: pathlib.Path = SUITES_DIR) -> tuple[dict[str, str], dict[str, Expected]]:
+def load_suite_lists(suite: str, suites_dir: pathlib.Path = SUITES_DIR) -> tuple[dict[str, Skip], dict[str, Expected]]:
     """Load and cross-check (<suite>-skip.tsv, <suite>-expected-failures.tsv)."""
     if suite not in ("mlx", "omlx"):
         raise ValueError(f"unknown suite {suite!r} (expected 'mlx' or 'omlx')")
-    skips = {t: c[0] for t, c in _load_tsv(suites_dir / f"{suite}-skip.tsv", SKIP_HEADER).items()}
+    skips = {t: Skip(*c) for t, c in _load_tsv(suites_dir / f"{suite}-skip.tsv", SKIP_HEADER).items()}
+    unnamed = [t for t, s in skips.items() if s.failure == ANY_FAILURE]
+    if unnamed:
+        raise ValueError(f"{suite}: a skip row must name its error, not {ANY_FAILURE!r}: {unnamed[:10]}")
     listed = _load_tsv(suites_dir / f"{suite}-expected-failures.tsv", EXPECTED_HEADER, check_issue=True)
     expected = {t: Expected(*c) for t, c in listed.items()}
     overlap = sorted(set(skips) & set(expected))
@@ -174,7 +185,7 @@ def parse_pytest_failures(output_text: str, suite: str) -> tuple[dict[str, set[s
 def compare_suite_results(
     actual_failures: dict[str, set[str]],
     expected_failures: dict[str, Expected],
-    skips: dict[str, str],
+    skips: dict[str, Skip],
     *,
     missing_summary: list[str] | None = None,
     timed_out: list[str] | None = None,
@@ -182,8 +193,9 @@ def compare_suite_results(
     crashed: list[str] | None = None,
 ) -> tuple[bool, list[str]]:
     """Strict exact-set comparison against expected failures after excluding named skips.
-    Returns (passed, report_lines). Fail-closed on any unexpected failure, any listed failure
-    that now passes, any missing pytest summary, any timeout, or any pytest exit code outside {0, 1}."""
+    Returns (passed, report_lines). Fail-closed on any unexpected failure, any expected failure or skipped
+    test with another error than the listed one, any expected failure that now passes, any missing
+    pytest summary, any timeout, or any pytest exit code outside {0, 1}."""
     missing_summary = list(missing_summary or [])
     timed_out = list(timed_out or [])
     bad_exit_codes = list(bad_exit_codes or [])
@@ -194,11 +206,12 @@ def compare_suite_results(
     unexpected = sorted(filtered_actual - expected_set)
     now_passing = sorted(expected_set - filtered_actual)
     matched = sorted(filtered_actual & expected_set)
+    listed = {t: row.failure for rows in (expected_failures, skips) for t, row in rows.items()}
     other_error = [
         (t, e)
-        for t in matched
+        for t in sorted(actual_failures.keys() & listed.keys())
         for e in sorted(actual_failures[t] or {""})
-        if expected_failures[t].failure != ANY_FAILURE and expected_failures[t].failure not in e
+        if listed[t] != ANY_FAILURE and listed[t] not in e
     ]
 
     lines: list[str] = []
@@ -218,12 +231,19 @@ def compare_suite_results(
     for tid in unexpected:
         lines.append(f"UNEXPECTED FAILURE (not in expected-failures): {tid}")
     for tid, error in other_error:
-        lines.append(f"ANOTHER ERROR than the listed {expected_failures[tid].failure!r}: {tid}: {error[:300]}")
+        lines.append(f"ANOTHER ERROR than the listed {listed[tid]!r}: {tid}: {error[:300]}")
     for tid in now_passing:
         lines.append(f"NOW PASSING (delete its line from expected-failures, {expected_failures[tid].issue}): {tid}")
 
     ok = not (missing_summary or timed_out or bad_exit_codes or unexpected or other_error or now_passing)
     return ok, lines
+
+
+def _write_failures(out_dir: pathlib.Path, failures: dict[str, set[str]], skips: dict[str, Skip]) -> None:
+    """Write failures.txt (failing tests that are not skipped) and skip-failures.json ({skipped test that failed: its errors})."""
+    (out_dir / "failures.txt").write_text("".join(f"{t}\n" for t in sorted(failures.keys() - skips.keys())), encoding="utf-8")
+    skipped = {t: sorted(failures[t]) for t in sorted(failures.keys() & skips.keys())}
+    (out_dir / "skip-failures.json").write_text(json.dumps(skipped, indent=2) + "\n", encoding="utf-8")
 
 
 def _verify_quicksilver_mlx(python_bin: pathlib.Path, env: dict[str, str]) -> str:
@@ -265,7 +285,7 @@ def run_mlx_suite(
     python_bin: pathlib.Path,
     tests_dir: pathlib.Path,
     out_dir: pathlib.Path,
-    skips: dict[str, str],
+    skips: dict[str, Skip],
     expected: dict[str, Expected],
     *,
     file_timeout: int = 300,
@@ -333,11 +353,7 @@ def run_mlx_suite(
         print(f"mlx-suite [{tf.name}] rc={rc} ({dt:.1f}s) fails={len(fails)} | {last_line[:120]}", flush=True)
 
     print(f"mlx-suite: completed {len(test_files)} files in {time.monotonic() - t0:.1f}s", flush=True)
-    filtered_actual = sorted(t for t in all_failures if t not in skips)
-    (out_dir / "failures.txt").write_text(
-        ("\n".join(filtered_actual) + "\n") if filtered_actual else "",
-        encoding="utf-8",
-    )
+    _write_failures(out_dir, all_failures, skips)
     ok, report = compare_suite_results(
         all_failures, expected, skips,
         missing_summary=missing_summary, timed_out=timed_out,
@@ -352,7 +368,7 @@ def run_omlx_suite(
     python_bin: pathlib.Path,
     omlx_dir: pathlib.Path,
     out_dir: pathlib.Path,
-    skips: dict[str, str],
+    skips: dict[str, Skip],
     expected: dict[str, Expected],
     *,
     workers: int = 3,
@@ -438,11 +454,7 @@ def run_omlx_suite(
             flaky = sorted(set(unexpected_pass1) - set(rfails))
             fails = {t: e for t, e in fails.items() if t not in flaky} | rfails
 
-    filtered_actual = sorted(t for t in fails if t not in skips)
-    (out_dir / "failures.txt").write_text(
-        ("\n".join(filtered_actual) + "\n") if filtered_actual else "",
-        encoding="utf-8",
-    )
+    _write_failures(out_dir, fails, skips)
     ok, report = compare_suite_results(
         fails, expected, skips,
         missing_summary=missing_summary, timed_out=timed_out,
