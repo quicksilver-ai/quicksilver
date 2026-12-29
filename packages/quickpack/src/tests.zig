@@ -3846,7 +3846,7 @@ test "quickpack.generation: P04 and P05 retain displaced history slot after post
     defer alloc.free(frozen_data);
     try std.testing.expectEqualStrings("v1\n", frozen_data);
 
-    // #690 r2: if exchangeDurable fails AND lstat of live_dir returns .unknown (e.g. EIO),
+    // #690 r2: if the swap of the stores fails AND lstat of live_dir returns .unknown (e.g. EIO),
     // publish MUST fail closed as .recovery_required and keep pending/journal + the history slot.
     try cwd.writeFile(io, .{ .sub_path = "upstream/data", .data = "v3-stat-unknown\n" });
     {

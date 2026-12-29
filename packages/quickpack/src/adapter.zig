@@ -1574,18 +1574,13 @@ pub fn writeAdaptedManifest(allocator: Allocator, io: std.Io, pkg_dir: []const u
     });
 }
 
-/// Writes `<pkg_dir>/quickpack.yaml` (used by `qpk adapt <dir> --write`). Without `replace`, it returns
-/// false and changes nothing if the file exists.
-pub fn writeStandaloneManifest(allocator: Allocator, pkg_dir: []const u8, yaml: []const u8, replace: bool) !bool {
+/// Writes `<pkg_dir>/quickpack.yaml` (used by `qpk adapt <dir> --write`). Returns false and changes
+/// nothing if the file exists.
+pub fn writeStandaloneManifest(allocator: Allocator, pkg_dir: []const u8, yaml: []const u8) !bool {
     const clean_dir = std.mem.trimEnd(u8, pkg_dir, "/");
     var d = try fsopen.openDir(allocator, fsopen.CWD, clean_dir, .{ .source = .typed, .max_bytes = 0 });
     defer d.close();
-    if (!replace) return fsopen.createNewFile(allocator, d.fd, manifest.MANIFEST_FILE, yaml);
-    try fsopen.replaceFile(allocator, d.fd, manifest.MANIFEST_FILE, yaml, .{
-        .source = .project,
-        .max_bytes = 0,
-    });
-    return true;
+    return fsopen.createNewFile(allocator, d.fd, manifest.MANIFEST_FILE, yaml);
 }
 
 test "external adapter rejects device recipes and malformed wrappers" {

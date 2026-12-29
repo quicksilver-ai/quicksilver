@@ -2925,6 +2925,39 @@ fn noteDroppedFiles(dep: *const manifest.DepSpec, own: []const []u8) void {
     }
 }
 
+/// Names the paths under `files:` that a release does not hold. `tree` is its unpacked source archive.
+fn noteFilesNotInRelease(a: Allocator, dep: *const manifest.DepSpec, tree: []const u8) FetchError!void {
+    const package = closureSubdir(dep) orelse return;
+    const known: []const []const u8 = if (short_names.closureEntryFor(dep)) |entry| entry.closure_files else &.{};
+    var dir = store.Dir.openPath(a, tree) catch |err| return hashMapErr(err);
+    defer dir.close();
+    next: for (dep.files.items) |rel| {
+        const path = manifest.normalizeRelativeSubdir(rel) orelse continue;
+        if (isSameOrInside(package, path)) continue;
+        for (known) |file| if (std.mem.eql(u8, file, path)) continue :next;
+        const held = fsopen.statAnyOptional(a, dir.fd, path, .{ .source = .project, .max_bytes = 0 }) catch |err| return hashMapFsErr(err);
+        if (held == null) std.debug.print("qpk: {s}: '{s}' under files: is not installed; the archive of the release does not hold it\n", .{ dep.name, path });
+    }
+}
+
+test "error-path: noteFilesNotInRelease" {
+    const qsgate = @import("qsgate");
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, "src");
+    const tree = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer gpa.free(tree);
+    var m = try manifest.Manifest.parseFromYaml(gpa, "package:\n  name: app\nlibs:\n  x:\n    repo: acme/mono\n    subdir: packages/x\n    files: [packages/x, src, docs/extra]\n");
+    defer m.deinit();
+    const runs = try qsgate.run(struct {
+        fn body(a: Allocator, dep: *const manifest.DepSpec, dir: []const u8) !void {
+            try noteFilesNotInRelease(a, dep, dir);
+        }
+    }.body, .{ &m.deps.items[0], tree });
+    try std.testing.expect(runs >= 2);
+}
+
 const BadPath = struct { path: []const u8, err: FetchError };
 
 fn firstBadPath(files: []const []u8) ?BadPath {
@@ -5402,10 +5435,12 @@ pub fn installDepWithOptions(
                                         options.tool_env,
                                         null,
                                     );
+                                    try noteFilesNotInRelease(allocator, dep, src_extract);
                                     identity_opt = try readyBuiltSourceIdentity(allocator, io, src_extract, src_digest, install_rel, dep, sel);
                                 }
                                 computed_pre_digest = identity_opt.?.source();
                             } else {
+                                try noteFilesNotInRelease(allocator, dep, install_rel);
                                 var src_layout_res = try verifyExtractedReleaseSourceLayout(allocator, io, install_rel, dep, sel);
                                 errdefer src_layout_res.deinit(allocator);
                                 release_fetch.verifySourceReleaseTreeHasNoBinaries(allocator, install_rel, dep.name) catch |err| return switch (err) {
@@ -6071,6 +6106,19 @@ pub fn installDepWithOptions(
     }
     if (effective_build) |bcmd| {
         const slot_name = options.build_name orelse options.store_name orelse dep.name;
+        if (skip_build_prebuilt and options.run_builds and !dep.hasDefaultBackendBuild()) {
+            const package_build = manifest.resolveBuildCommand(.{
+                .mode = .install,
+                .pkg = effective_pkg_manifest,
+                .endpoint = active_endpoint,
+                .target_os = options.target_triple.os,
+            });
+            // Both are views, so they are equal only if the package's own command is the one in use.
+            if (!std.meta.eql(package_build, effective_build)) std.debug.print(
+                "qpk: {s}: its build: does not run, because the release has a ready-built archive; to build it from source, run `qpk lock --from-source`\n",
+                .{dep.name},
+            );
+        }
         if (!effective_run_dep_build and !skip_build_prebuilt and options.report_skipped_builds and options.request == null) {
             std.debug.print("qpk: note: skipped build for '{s}' (--no-build); run `qpk install` to build\n", .{dep.name});
         }
