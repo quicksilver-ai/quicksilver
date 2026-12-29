@@ -916,23 +916,31 @@ def main() -> int:
             stream_ids = [(repr(s), py_tok.encode(s, add_special_tokens=True).ids) for s in stream_samples]
             # Byte tokens on both sides of an added token (SentencePiece vocabularies only).
             byte_ids = [py_tok.token_to_id(t) for t in ("<0xE4>", "<0x61>")]
+            around_added = "byte tokens around an added token"
             if None not in byte_ids:
-                stream_ids.append(("byte tokens around an added token", [byte_ids[0], m["injection_token_id"], byte_ids[1]]))
+                stream_ids.append((around_added, [byte_ids[0], m["injection_token_id"], byte_ids[1]]))
             for skip_sp in (True, False):
                 for sample, ids in stream_ids:
                     py_ds = tokenizers.decoders.DecodeStream(skip_special_tokens=skip_sp)
                     py_deltas = [(py_ds.step(py_tok, tid) or "") for tid in ids]
                     qt_deltas = qt.decode_stream_steps(ids, skip_sp)
-                    if py_deltas != qt_deltas:
+                    want_deltas = py_deltas
+                    if skip_sp and sample == around_added:
+                        # The skipped token leaves one row of byte tokens, E4 61. HF replaces the whole row and holds it.
+                        # quicktok keeps the complete character "a" of the row, so that sent text never changes (#2102).
+                        if py_deltas != ["", "", ""]:
+                            raise AssertionError(f"{m['name']}: HF DecodeStream changed on {sample}: py={py_deltas}")
+                        want_deltas = ["", "", "\ufffda"]
+                    if want_deltas != qt_deltas:
                         raise AssertionError(
-                            f"{m['name']} DecodeStream(skip={skip_sp}) mismatch on {sample}:\n  py={py_deltas}\n  qt={qt_deltas}"
+                            f"{m['name']} DecodeStream(skip={skip_sp}) mismatch on {sample}:\n  want={want_deltas}\n  qt={qt_deltas}"
                         )
                     stream_goldens.append({
                         "skip_special_tokens": skip_sp,
                         "ids": ids,
                         "deltas": qt_deltas,
                     })
-            print("  [PASS] DecodeStream step-by-step parity (skip_special=True/False, 0 diffs)")
+            print("  [PASS] DecodeStream step-by-step (skip_special=True/False, equal to HF except for the row of #2102)")
 
             # 4. Chat template transformers parity, double-BOS check, and 100% branch coverage
             if m["template_file"]:
