@@ -365,6 +365,37 @@ test "approval: qpk-build-v4 digest is stable across projects and revokes on any
     }
 }
 
+test "approval: the order of an adapter's variables changes neither the build key nor the build inputs" {
+    const a = std.testing.allocator;
+    const Overlay = struct { env: std.StringArrayHashMapUnmanaged([]u8) = .empty };
+    const Keys = struct {
+        fn key(ov: *const Overlay) [64]u8 {
+            const no_patches: []const manifest.LockedPatch = &.{};
+            return digest("/usr/bin:/bin", "p", "make", "s", "p", "i", "cpu", "cpu/linux/x86_64", @as(?*const Overlay, ov), no_patches);
+        }
+        fn inputs(ov: *const Overlay) [64]u8 {
+            return inputsDigest(.{ .shell = "make" }, @as(?*const Overlay, ov));
+        }
+    };
+    var one: Overlay = .{};
+    defer one.env.deinit(a);
+    try one.env.put(a, "MODE", @constCast("fast"));
+    try one.env.put(a, "ARCH", @constCast("arm64"));
+    var other: Overlay = .{};
+    defer other.env.deinit(a);
+    try other.env.put(a, "ARCH", @constCast("arm64"));
+    try other.env.put(a, "MODE", @constCast("fast"));
+    var changed: Overlay = .{};
+    defer changed.env.deinit(a);
+    try changed.env.put(a, "ARCH", @constCast("arm64"));
+    try changed.env.put(a, "MODE", @constCast("slow"));
+
+    try std.testing.expect(!std.mem.eql(u8, &Keys.key(&one), &Keys.key(&changed)));
+    try std.testing.expect(!std.mem.eql(u8, &Keys.inputs(&one), &Keys.inputs(&changed)));
+    try std.testing.expectEqualStrings(&Keys.key(&one), &Keys.key(&other));
+    try std.testing.expectEqualStrings(&Keys.inputs(&one), &Keys.inputs(&other));
+}
+
 test "error-path: ensureApproved" {
     const qsgate = @import("qsgate");
     const gpa = std.testing.allocator;
