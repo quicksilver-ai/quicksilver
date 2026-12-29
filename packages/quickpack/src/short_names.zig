@@ -5,6 +5,7 @@
 //! Any unknown short name lists every entry in `TABLE`.
 
 const std = @import("std");
+const backend_catalog = @import("backend_catalog");
 const manifest = @import("manifest.zig");
 const manifest_schema = @import("manifest_schema.zig");
 
@@ -94,6 +95,84 @@ pub fn closureEntryAt(repo: []const u8, raw_subdir: []const u8) ?*const Entry {
         if (entry.closure_section != null and std.mem.eql(u8, entry.subdir, subdir)) return entry;
     }
     return null;
+}
+
+/// The list of paths that a commit of this repository has for one package.
+pub const OwnList = struct {
+    /// Section of `scripts/qpk-paths.tsv`.
+    section: []const u8,
+    /// The same list in the commit that qpk was built from.
+    compiled: []const []const u8,
+    /// Paths that the list must hold.
+    required: []const []const u8,
+    /// Set for a backend, whose folder may differ between commits: the package that one of the listed
+    /// folders must declare.
+    package: ?[]const u8 = null,
+};
+
+/// The one rule for which dependencies take their paths from the fetched commit, or null.
+/// `--name` can rename a backend, so the entrypoint that `backend:<name>` writes decides.
+pub fn ownListFor(dep: *const manifest.DepSpec) ?OwnList {
+    if (closureEntryFor(dep)) |entry| return .{
+        .section = entry.closure_section.?,
+        .compiled = entry.closure_files,
+        .required = (&entry.subdir)[0..1],
+    };
+    if (dep.source != .github or dep.kind != .backend or dep.subdir != null) return null;
+    if (!std.ascii.eqlIgnoreCase(dep.repo orelse return null, manifest_schema.QUICKSILVER_GITHUB_SLUG)) return null;
+    if (dep.entrypoints.count() != 1) return null;
+    const entry = backend_catalog.byShorthand(dep.entrypoints.keys()[0]) orelse return null;
+    if (!std.mem.eql(u8, dep.entrypoints.values()[0].library, entry.built_library)) return null;
+    return .{
+        .section = entry.paths_section,
+        .compiled = manifest.backendFilesForKind(entry.kind),
+        .required = &.{ "build.zig", "build.zig.zon" },
+        .package = entry.lib_name,
+    };
+}
+
+test "ownListFor" {
+    const a = std.testing.allocator;
+    for (backend_catalog.ENTRIES) |entry| {
+        if (!entry.qpk_shorthand_supported) continue;
+        const spec = try std.fmt.allocPrint(a, "backend:{s}@v1.0.0", .{entry.shorthand});
+        defer a.free(spec);
+        var dep = try manifest.parseShorthandSpec(a, spec, "renamed", null);
+        defer dep.deinit(a);
+        const own = ownListFor(&dep).?;
+        try std.testing.expectEqualStrings(entry.paths_section, own.section);
+        try std.testing.expectEqualStrings(entry.lib_name, own.package.?);
+        try std.testing.expectEqual(dep.files.items.len, own.compiled.len);
+    }
+
+    const Change = enum { none, library, subdir, kind, repo, source };
+    for (std.enums.values(Change)) |change| {
+        var dep = try manifest.parseShorthandSpec(a, "backend:cuda@v1.0.0", null, null);
+        defer dep.deinit(a);
+        const entrypoint = &dep.entrypoints.values()[0];
+        const library = entrypoint.library;
+        defer entrypoint.library = library;
+        var other = dep;
+        switch (change) {
+            .none => {},
+            .library => entrypoint.library = @constCast("zig-out/lib/libother{ext}"),
+            .subdir => other.subdir = @constCast("packages/x"),
+            .kind => other.kind = .lib,
+            .repo => other.repo = @constCast("someone/quicksilver"),
+            .source => other.source = .git,
+        }
+        try std.testing.expectEqual(change == .none, ownListFor(&other) != null);
+    }
+
+    const closure: manifest.DepSpec = .{
+        .name = @constCast("q"),
+        .repo = @constCast(manifest_schema.QUICKSILVER_GITHUB_SLUG),
+        .subdir = @constCast("packages/quickserve"),
+    };
+    const own = ownListFor(&closure).?;
+    try std.testing.expectEqualStrings("qsrv_files", own.section);
+    try std.testing.expectEqualStrings("packages/quickserve", own.required[0]);
+    try std.testing.expect(own.package == null);
 }
 
 /// The first-party package with its own releases that `dep` takes by version, or null.

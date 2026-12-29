@@ -2976,7 +2976,7 @@ fn defaultRefFor(repo: []const u8, other: []const u8) []const u8 {
 
 fn isBackendFilesSection(section: []const u8) bool {
     inline for (backend_catalog.ENTRIES) |e| {
-        if (std.mem.eql(u8, section, e.shorthand ++ "_files")) return true;
+        if (std.mem.eql(u8, section, e.paths_section)) return true;
     }
     return false;
 }
@@ -3194,7 +3194,7 @@ pub fn parseShorthandSpec(
         {
             const ep = try a.dupe(u8, entry.shorthand);
             errdefer a.free(ep);
-            const lib = try std.fmt.allocPrint(a, "zig-out/lib/{s}{s}", .{ entry.lib_stem, backend_catalog.LIB_EXT_PLACEHOLDER });
+            const lib = try a.dupe(u8, entry.built_library);
             errdefer a.free(lib);
             const symbol = try a.dupe(u8, backend_catalog.PLUGIN_INIT_SYMBOL);
             errdefer a.free(symbol);
