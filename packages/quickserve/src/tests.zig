@@ -6157,8 +6157,10 @@ test "http (#1618 point 2): unauthenticated GET /health with huge Content-Length
         try std.testing.expect(std.mem.startsWith(u8, r3, "HTTP/1.1 400"));
         try std.testing.expect(containsIgnoreCase(r3, "connection: close"));
     }
+    // s3 gives its slot back too. Below, a request that has its answer can still hold one slot for a moment.
+    try waitForConnectionCount(&srv, 0);
 
-    // With s1 and s2 still open locally, an authenticated client succeeds.
+    // With s1, s2 and s3 still open locally, an authenticated client succeeds.
     {
         var r_auth = try sendRawHttp(gpa, io, port, "GET", "/v1/models", null, "secret-key");
         defer r_auth.deinit(gpa);
