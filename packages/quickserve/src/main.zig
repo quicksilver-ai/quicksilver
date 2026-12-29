@@ -354,7 +354,7 @@ pub fn main(init: std.process.Init) !void {
         .check_abi_worker => |w| {
             var arena = std.heap.ArenaAllocator.init(gpa);
             defer arena.deinit();
-            try qs.check_abi.runWorker(io, arena.allocator(), w);
+            qs.check_abi.runWorker(io, arena.allocator(), w);
         },
         .check_abi => |c| {
             if (c.help) {

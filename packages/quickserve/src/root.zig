@@ -41,6 +41,7 @@ pub const CliArgs = cli.CliArgs;
 
 test {
     _ = bench_run;
+    _ = check_abi;
     _ = cli;
     _ = engine_host;
     _ = kl_eval;
