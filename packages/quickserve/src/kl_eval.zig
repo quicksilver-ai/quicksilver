@@ -376,7 +376,8 @@ pub fn run(io: std.Io, gpa: Allocator, opts: Options, cancel: *const std.atomic.
 
     const dir = fsopen.makeTempDir(gpa, opts.tmp_parent, "qsrv-kl-eval-") catch |err| return why.refuse("cannot make a temporary folder in {s} ({s})", .{ opts.tmp_parent, @errorName(err) });
     defer gpa.free(dir);
-    defer fsopen.deleteTreePath(gpa, dir) catch |err| {
+    // Not with `gpa`: the logits must also go when that has no memory left.
+    defer fsopen.deleteTreePath(std.heap.page_allocator, dir) catch |err| {
         err_w.print("qsrv kl-eval: could not remove {s} ({s}); it holds the logits of the prompt\n", .{ dir, @errorName(err) }) catch {};
         err_w.flush() catch {};
     };
@@ -524,4 +525,114 @@ fn post(io: std.Io, gpa: Allocator, server: *const bench_run.Server, side: Side,
             return why.refuse("the {t}'s {s} request got status {d}: {s}", .{ side, path, r.status, shown[0..@min(shown.len, 600)] });
         },
     }
+}
+
+test "error-path: Scorer.init, compareDumps, writeNewFile, loadText" {
+    const qsgate = @import("qsgate");
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "prompt.txt", .data = "abc" });
+    const dump = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/dump.bin", .{&tmp.sub_path});
+    defer gpa.free(dump);
+    try qe.logits_dump.appendRows(gpa, dump, 2, 4, &.{ 1, 2, 3, 4, 4, 3, 2, 1 });
+    const prompt = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/prompt.txt", .{&tmp.sub_path});
+    defer gpa.free(prompt);
+    const out = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/report.json", .{&tmp.sub_path});
+    defer gpa.free(out);
+    _ = try qsgate.run(struct {
+        fn go(a: Allocator, dump_path: []const u8, prompt_path: []const u8, out_path: []const u8) !void {
+            const never: std.atomic.Value(bool) = .init(false);
+            var why: Refusal = .{};
+            var scorer = try Scorer.init(a, 4, 2);
+            scorer.deinit(a);
+            var report = try compareDumps(a, dump_path, dump_path, &.{ 1, 2, 3 }, 2, &never, &why);
+            defer report.deinit(a);
+            try std.testing.expectEqual(@as(usize, 2), report.rows.len);
+            for ([_]?[]const u8{ null, prompt_path }) |path| a.free(try loadText(a, path, &why));
+            defer fsopen.deleteRelTreeBestEffort(std.testing.allocator, out_path);
+            try writeNewFile(a, out_path, "{}", &why);
+        }
+    }.go, .{ dump, prompt, out });
+}
+
+test "error-path: askPrompt" {
+    const qsgate = @import("qsgate");
+    const io = std.testing.io;
+    const Stub = struct {
+        server: std.Io.net.Server,
+        done: std.atomic.Value(bool) = .init(false),
+
+        fn serve(self: *@This()) void {
+            while (!self.done.load(.acquire)) {
+                const conn = self.server.accept(std.testing.io) catch return;
+                defer conn.close(std.testing.io);
+                answer(conn) catch {};
+            }
+        }
+
+        fn answer(conn: std.Io.net.Stream) !void {
+            var rbuf: [4096]u8 = undefined;
+            var r = conn.reader(std.testing.io, &rbuf);
+            // Both requests are JSON objects that fit in the buffer.
+            while (!std.mem.endsWith(u8, r.interface.buffered(), "}")) try r.interface.fillMore();
+            const body = "{\"tokens\":[1,3,5,7]}";
+            var wbuf: [256]u8 = undefined;
+            var w = conn.writer(std.testing.io, &wbuf);
+            try w.interface.print("HTTP/1.1 200 OK\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ body.len, body });
+            try w.interface.flush();
+        }
+    };
+    var addr: std.Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var stub: Stub = .{ .server = try addr.listen(io, .{}) };
+    defer stub.server.deinit(io);
+    const port = stub.server.socket.address.getPort();
+    const th = try std.Thread.spawn(.{}, Stub.serve, .{&stub});
+    defer {
+        stub.done.store(true, .release);
+        // One connection wakes the accept.
+        const wake: std.Io.net.IpAddress = .{ .ip4 = .loopback(port) };
+        if (wake.connect(io, .{ .mode = .stream })) |c| c.close(io) else |_| {}
+        th.join();
+    }
+    _ = try qsgate.run(struct {
+        fn go(a: Allocator, at: u16) !void {
+            const never: std.atomic.Value(bool) = .init(false);
+            var why: Refusal = .{};
+            // `run` belongs to a child process, which a request does not touch.
+            const server: bench_run.Server = .{ .run = undefined, .port = at, .timing = .{ .request_idle_ms = 10_000 }, .cancel = &never };
+            const ids = try askPrompt(std.testing.io, a, &server, .reference, "text", 3, null, &why);
+            defer a.free(ids);
+            try std.testing.expectEqualSlices(u32, &.{ 1, 3, 5, 7 }, ids);
+        }
+    }.go, .{port});
+}
+
+test "error-path: run" {
+    const qsgate = @import("qsgate");
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const parent = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer gpa.free(parent);
+    var why: Refusal = .{};
+    _ = try qsgate.run(struct {
+        fn go(a: Allocator, tmp_parent: []const u8, out: *Refusal) !void {
+            const never: std.atomic.Value(bool) = .init(false);
+            const missing = [_][]const u8{"/nonexistent/qsrv"};
+            var buf: [4096]u8 = undefined;
+            var w = std.Io.Writer.fixed(&buf);
+            run(std.testing.io, a, .{ .ref_argv = &missing, .cand_argv = &missing, .tmp_parent = tmp_parent }, &never, &w, &w, out) catch |err| switch (err) {
+                error.Refused => return,
+                else => return err,
+            };
+            return error.TestUnexpectedResult;
+        }
+    }.go, .{ parent, &why });
+    // The last run has no failed allocation: it gets as far as starting the reference.
+    try std.testing.expect(std.mem.startsWith(u8, why.message(), "the reference: could not start the server"));
+    // No run leaves its folder behind.
+    var it = tmp.dir.iterate();
+    try std.testing.expect(try it.next(io) == null);
 }

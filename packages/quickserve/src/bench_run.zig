@@ -726,12 +726,12 @@ pub const Server = struct {
         defer gpa.free(full);
         const sink = try gpa.create(LogSink);
         sink.* = .{ .gpa = gpa, .io = io };
-        errdefer freeSink(gpa, sink);
+        errdefer freeSink(sink);
         const t_spawn = nowNs(io);
         var run = switch (try startChild(io, gpa, full, sink)) {
             .ok => |r| r,
             .failed => |why| {
-                freeSink(gpa, sink);
+                freeSink(sink);
                 return .{ .failed = .{ .why = why, .log = &.{} } };
             },
         };
@@ -742,7 +742,7 @@ pub const Server = struct {
                 errdefer gpa.free(why);
                 run.stop(io, timing.stop_wait_ms);
                 const log = try sink.snapshot(gpa);
-                freeSink(gpa, sink);
+                freeSink(sink);
                 return .{ .failed = .{ .why = why, .log = log } };
             },
         }
@@ -755,15 +755,67 @@ pub const Server = struct {
     /// Stops the child and returns its whole log.
     pub fn stop(self: *Server, io: std.Io, gpa: Allocator) ![]u8 {
         self.run.stop(io, self.timing.stop_wait_ms);
-        defer freeSink(gpa, self.run.sink);
+        defer freeSink(self.run.sink);
         return self.run.sink.snapshot(gpa);
     }
 
-    fn freeSink(gpa: Allocator, sink: *LogSink) void {
+    fn freeSink(sink: *LogSink) void {
+        const gpa = sink.gpa;
         sink.buf.deinit(gpa);
         gpa.destroy(sink);
     }
 };
+
+test "error-path: startChild, waitReady, Server.start, Server.stop" {
+    const qsgate = @import("qsgate");
+    const io = std.testing.io;
+    // The log of a child that has written a line and exited.
+    var ended: LogSink = .{ .gpa = std.testing.allocator, .io = io };
+    defer ended.buf.deinit(std.testing.allocator);
+    ended.append("starting\n");
+    _ = try qsgate.run(struct {
+        const missing = [_][]const u8{"/nonexistent/qsrv"};
+        const never: std.atomic.Value(bool) = .init(false);
+
+        fn go(a: Allocator, sink: *LogSink) !void {
+            switch (try startChild(std.testing.io, a, &missing, sink)) {
+                .ok => return error.TestUnexpectedResult,
+                .failed => |why| a.free(why),
+            }
+            switch (try waitReady(std.testing.io, a, sink, .{}, nowNs(std.testing.io), null, &never)) {
+                .port => return error.TestUnexpectedResult,
+                .failed => |why| a.free(why),
+            }
+            switch (try Server.start(std.testing.io, a, &missing, .{}, &never)) {
+                .ok => return error.TestUnexpectedResult,
+                .failed => |f| {
+                    a.free(f.why);
+                    a.free(f.log);
+                },
+            }
+        }
+    }.go, .{&ended});
+
+    // The child's log threads allocate at any time, so the child gets an allocator that does not fail.
+    _ = try qsgate.run(struct {
+        const never: std.atomic.Value(bool) = .init(false);
+
+        fn go(a: Allocator) !void {
+            const steady = std.testing.allocator;
+            const sink = try steady.create(LogSink);
+            sink.* = .{ .gpa = steady, .io = std.testing.io };
+            sink.append("starting\n");
+            const run = switch (try startChild(std.testing.io, steady, &.{ "/bin/sh", "-c", "exec sleep 60" }, sink)) {
+                .ok => |r| r,
+                .failed => return error.TestUnexpectedResult,
+            };
+            var server: Server = .{ .run = run, .port = 0, .timing = .{ .stop_wait_ms = 5000 }, .cancel = &never };
+            const log = try Server.stop(&server, std.testing.io, a);
+            defer a.free(log);
+            try std.testing.expectEqualStrings("starting\n", log);
+        }
+    }.go, .{});
+}
 
 /// Runs one fresh server and one request. A run that stops the cell or does not count is `stop` / `invalid`, not an
 /// error; errors are the bench's own (out of memory).

@@ -191,6 +191,15 @@ pub const KlSide = struct {
     }
 };
 
+test "error-path: KlSide.serverArgv" {
+    _ = try @import("qsgate").run(struct {
+        fn go(a: std.mem.Allocator) !void {
+            const side: KlSide = .{ .model = "m", .engine = "e", .variant = "v", .engine_options = "{}" };
+            a.free(try side.serverArgv(a, "qsrv"));
+        }
+    }.go, .{});
+}
+
 pub const KlEvalArgs = struct {
     cand: KlSide = .{},
     ref: KlSide = .{},

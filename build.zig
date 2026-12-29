@@ -3336,6 +3336,7 @@ pub fn build(b: *std.Build) void {
                 .{ .name = "plugin_boundary", .module = core.plugin_boundary },
                 .{ .name = "qsyaml", .module = core.qsyaml },
                 .{ .name = "qsenv", .module = core.qsenv },
+                .{ .name = "qsgate", .module = core.qsgate },
                 .{ .name = "quickengine", .module = qe_mod },
                 .{ .name = "quickstream", .module = qst_serve_mod },
                 .{ .name = "quicktok", .module = quicktok_mod },

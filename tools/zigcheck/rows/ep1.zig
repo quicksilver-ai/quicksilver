@@ -133,6 +133,7 @@ pub const rows = [_]Row{
                     "packages/quickserve/src/recipe_tests.zig",
                     "packages/quickserve/src/bench_tests.zig",
                     "packages/quickserve/src/engine_options_tests.zig",
+                    "packages/quickserve/src/kl_eval_tests.zig",
                 },
                 .uncovered = &ep1_uncovered.quickserve,
             },
@@ -629,7 +630,7 @@ test "EP-1 live rows: shrink-only exact uncovered length pins" {
     try std.testing.expectEqual(@as(usize, 120), ep1_uncovered.quickdevice.len);
     try std.testing.expectEqual(@as(usize, 52), ep1_uncovered.quickformats.len);
     try std.testing.expectEqual(@as(usize, 73), ep1_uncovered.quicktok.len);
-    try std.testing.expectEqual(@as(usize, 117), ep1_uncovered.quickserve.len);
+    try std.testing.expectEqual(@as(usize, 115), ep1_uncovered.quickserve.len);
     try std.testing.expectEqual(@as(usize, 30), ep1_uncovered.groups_codegen.len);
     try std.testing.expectEqual(@as(usize, 60), ep1_uncovered.zigcheck.len);
 }
