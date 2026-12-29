@@ -106,7 +106,7 @@ scripts/test-qsrv-connections.py	ci:ci.yml:macos-ci:cpu	always	quickserve	-
 scripts/test-qsrv-install.py	ci:quicktok.yml:verify,ci:release-qpk.yml:stage	always	quickserve	-
 scripts/test-qsrv-kl-eval.py	ci:ci.yml:macos-ci:cpu	always	quickserve	-
 scripts/test-qsrv-stdio.sh	ci:ci.yml:macos-ci:cpu	always	quickserve	-
-scripts/test-readme-quickstart.sh	manual	-	quickpack	README quickstart end to end; needs network, a commit on GitHub and the pinned Metal compiler; runs before a release and for batches that touch qpk, until the Mac test run gets its step
+scripts/test-readme-quickstart.sh	ci:release-qpk.yml:quickstart	always	quickpack	-
 scripts/test-tag-qpk-packages.sh	ci:ci.yml:quickpack-projects-linux,ci:release-qpk.yml:stage	always	quickpack	-
 scripts/test-toolchain-identity.sh	ci:ci.yml:macos-ci:gpu	always	ci	-
 scripts/test-vl-d-c-gates.sh	ci:ci.yml:macos-ci:gpu	always	ci	-

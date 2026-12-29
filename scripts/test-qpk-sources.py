@@ -8,6 +8,7 @@ import re
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tarfile
 import tempfile
 import threading
@@ -840,6 +841,50 @@ class PackageArguments(unittest.TestCase):
                 self.call("install", self.git_package(name, self.declared(f"  kind: {kind}\n", name)))
                 self.assert_installed(section, name)
         self.call("install", "--frozen")
+
+    def leave_process_after_fetch(self):
+        """Makes git leave a process in a session of its own, as `git maintenance --detach` does, but whatever the
+        settings are. It writes `.git` again after its removal."""
+        git = self.root/"poison-bin/git"
+        late = ("import os, time\n"
+                "for _ in range(30000):\n"
+                "    if not os.path.lexists('.git'): break\n"
+                "    time.sleep(0.001)\n"
+                "os.mkdir('.git'); open('.git/late', 'w').close()\n")
+        git.write_text(f"""#!{sys.executable}
+import subprocess, sys
+args = sys.argv[1:]
+rc = subprocess.call([{shutil.which("git")!r}, *args])
+if "fetch" in args and "-C" in args:
+    open({str(self.root/"left")!r}, "w").close()
+    subprocess.Popen([sys.executable, "-c", {late!r}], cwd=args[args.index("-C") + 1], start_new_session=True,
+                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+sys.exit(rc)
+""")
+        git.chmod(0o755)
+
+    def test_process_that_git_leaves_cannot_write_into_a_package(self):
+        url = "https://fixture.local/late.git"
+        self.git_package("late", self.declared("  kind: lib\n", "late"), url)
+        repo = self.root/"late"
+        (repo/"sub").mkdir()
+        for name in ("LICENSE", "quickpack.yaml", "src.txt"):
+            shutil.copy(repo/name, repo/"sub")
+        subprocess.run(["git", "add", "-A"], cwd=repo, check=True)
+        subprocess.run(["git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false",
+                        "commit", "-qm", "sub"], cwd=repo, check=True)
+        commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+        self.leave_process_after_fetch()
+        base = self.manifest.read_text()
+        for shape in ("", "    subdir: sub\n", "    files: [src.txt, LICENSE, quickpack.yaml]\n"):
+            with self.subTest(shape=shape):
+                self.manifest.write_text(f"{base}libs:\n  late:\n    source: git\n    url: {url}\n    rev: {commit}\n{shape}")
+                self.call("lock")
+                self.call("install")
+                self.assertTrue((self.project/".quickpack/libs/late/src.txt").is_file())
+                self.assertFalse((self.project/".quickpack/libs/late/.git").exists())
+                self.call("verify")
+        self.assertTrue((self.root/"left").exists(), "the stand-in left no process")
 
     def test_git_names_that_a_disk_joins(self):
         """A commit with two names that are one on many disks is refused on every machine (#2033)."""
