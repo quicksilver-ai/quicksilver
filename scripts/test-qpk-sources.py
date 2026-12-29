@@ -92,7 +92,15 @@ class Inputs(unittest.TestCase):
         self.call("install", "--offline")
         self.call("verify")
         self.call("remove", "second")
+        # The last package is gone, also from the store. An empty project is not an error (#2090), but a
+        # package that the lock does not name is.
+        second = self.project/".quickpack/libs/second"
+        self.assertFalse(second.exists())
+        self.call("verify")
+        second.mkdir(parents=True)
+        (second/"left").write_text("x")
         self.call("verify", reject=True)
+        shutil.rmtree(second)
         self.call("install", "--offline")
 
     def test_batch(self):
