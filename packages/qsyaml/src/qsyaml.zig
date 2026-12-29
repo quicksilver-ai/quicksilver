@@ -1408,7 +1408,7 @@ const FlowParser = struct {
             setDiag(self.diag, self.line, kcol, slice, "typed plain key must be quoted (N2)");
             return Error.InvalidYaml;
         }
-        return .{ .text = try self.allocator.dupe(u8, slice), .quoted = false, .span = .{ .line = self.line, .col = kcol, .end_line = self.line } };
+        return .{ .text = try self.allocator.dupe(u8, slice), .quoted = false, .span = .{ .line = self.line, .col = kcol } };
     }
 
     fn parseFlowMap(self: *FlowParser, depth: usize) Error!Node {
@@ -1476,7 +1476,7 @@ const FlowParser = struct {
                 }
                 errdefer val.deinit(self.allocator);
 
-                try map.putOwnedUnique(self.allocator, fk.text, fk.span, val);
+                try map.putOwnedUnique(self.allocator, fk.text, .{ .line = fk.span.line, .col = fk.span.col, .end_line = self.line }, val);
             }
 
             try self.skipSpaces();

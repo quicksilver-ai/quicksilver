@@ -491,6 +491,11 @@ test "a key knows the last line of its value" {
     try std.testing.expectEqual(@as(usize, 10), c.keySpanAt(0).end_line);
     try std.testing.expectEqual(@as(usize, 14), c.keySpanAt(1).end_line);
     try std.testing.expect(!c.flow and (try c.getMap("d", null)).flow);
+
+    var one_line = try qsyaml.parse(alloc, "# first\nm: {k: 1, \"l\": 2, 'm': 3}\n", .{});
+    defer one_line.deinit();
+    const m = try (try one_line.asMap(null)).getMap("m", null);
+    for (0..3) |i| try std.testing.expectEqual(@as(usize, 2), m.keySpanAt(i).end_line);
 }
 
 fn checkWriteParseRoundTrip(s: []const u8) !bool {
