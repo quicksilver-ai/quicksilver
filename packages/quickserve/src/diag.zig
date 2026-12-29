@@ -628,11 +628,103 @@ pub fn hashBinaryFileSha256Hex(allocator: Allocator, path: []const u8) ?[64]u8 {
     return fsopen.sha256StreamHex(&file) catch null;
 }
 
+/// Lines on their way to a sink's writer. One thread writes them, so a writer that blocks (nobody reads stderr) never
+/// holds up the thread that logs. When the queue is full, lines are dropped, and the log says how many (#1969).
+pub const LogQueue = struct {
+    pub const MAX_LINES: usize = 256;
+    pub const MAX_LINE_BYTES: usize = 1024;
+
+    const Line = struct { len: usize = 0, bytes: [MAX_LINE_BYTES]u8 = undefined };
+
+    io: std.Io,
+    /// The writer of the sink. A copy, because the thread can outlive the sink.
+    write_ctx: ?*anyopaque = null,
+    write_fn: *const fn (ctx: ?*anyopaque, bytes: []const u8) void = LogSink.defaultStderrWrite,
+    thread: std.Thread = undefined,
+    mu: std.Io.Mutex = .init,
+    cond: std.Io.Condition = .init,
+    lines: [MAX_LINES]Line = @splat(.{}),
+    head: usize = 0,
+    count: usize = 0,
+    dropped: u64 = 0,
+    closing: bool = false,
+    ended: bool = false,
+
+    /// Starts the thread and sends every later line of `sink` through this queue. The queue must outlive the thread,
+    /// which runs on after `close` when the writer blocks.
+    pub fn start(self: *LogQueue, sink: *LogSink) std.Thread.SpawnError!void {
+        self.write_ctx = sink.write_ctx;
+        self.write_fn = sink.write_fn;
+        self.thread = try std.Thread.spawn(.{}, run, .{self});
+        sink.queue = self;
+    }
+
+    /// Writes the lines that are left, but waits at most `timeout_ms` for them.
+    pub fn close(self: *LogQueue, timeout_ms: i64) void {
+        self.mu.lockUncancelable(self.io);
+        self.closing = true;
+        self.cond.broadcast(self.io);
+        const deadline = std.Io.Clock.Timestamp.fromNow(self.io, .{ .raw = std.Io.Duration.fromMilliseconds(timeout_ms), .clock = .awake });
+        while (!self.ended) {
+            self.cond.waitTimeout(self.io, &self.mu, .{ .deadline = deadline }) catch break;
+        }
+        const ended = self.ended;
+        self.mu.unlock(self.io);
+        if (ended) self.thread.join() else self.thread.detach();
+    }
+
+    fn push(self: *LogQueue, bytes: []const u8) void {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        if (self.count == MAX_LINES) {
+            self.dropped += 1;
+            return;
+        }
+        const line = &self.lines[(self.head + self.count) % MAX_LINES];
+        line.len = @min(bytes.len, MAX_LINE_BYTES);
+        @memcpy(line.bytes[0..line.len], bytes[0..line.len]);
+        if (line.len < bytes.len) @memcpy(line.bytes[MAX_LINE_BYTES - 2 ..], "~\n");
+        self.count += 1;
+        self.cond.broadcast(self.io);
+    }
+
+    fn run(self: *LogQueue) void {
+        while (true) {
+            self.mu.lockUncancelable(self.io);
+            while (self.count == 0 and self.dropped == 0 and !self.closing) self.cond.waitUncancelable(self.io, &self.mu);
+            if (self.count == 0 and self.dropped == 0) {
+                self.ended = true;
+                self.cond.broadcast(self.io);
+                self.mu.unlock(self.io);
+                return;
+            }
+            var line: Line = .{};
+            if (self.count > 0) {
+                line = self.lines[self.head];
+                self.head = (self.head + 1) % MAX_LINES;
+                self.count -= 1;
+            }
+            const dropped = self.dropped;
+            self.dropped = 0;
+            self.mu.unlock(self.io);
+
+            if (line.len > 0) self.write_fn(self.write_ctx, line.bytes[0..line.len]);
+            if (dropped > 0) {
+                var buf: [96]u8 = undefined;
+                const note = std.fmt.bufPrint(&buf, "qsrv: {d} log lines were dropped because the log was not read in time\n", .{dropped}) catch unreachable;
+                self.write_fn(self.write_ctx, note);
+            }
+        }
+    }
+};
+
 /// Thread-safe, single-write diagnostic line sink (defaults to `STDERR_FILENO`).
 pub const LogSink = struct {
     mu: std.Io.Mutex = .init,
     write_ctx: ?*anyopaque = null,
     write_fn: *const fn (ctx: ?*anyopaque, bytes: []const u8) void = defaultStderrWrite,
+    /// Set by `LogQueue.start`. Without a queue, a line is written by the thread that logs it.
+    queue: ?*LogQueue = null,
 
     pub fn stderr() LogSink {
         return .{};
@@ -646,9 +738,21 @@ pub const LogSink = struct {
     fn noopWrite(_: ?*anyopaque, _: []const u8) void {}
 
     pub fn writeAllLocked(self: *LogSink, io: std.Io, bytes: []const u8) void {
+        if (self.queue) |queue| return queue.push(bytes);
         self.mu.lockUncancelable(io);
         defer self.mu.unlock(io);
         self.write_fn(self.write_ctx, bytes);
+    }
+
+    /// Logs one line `qsrv: <text>` about the server itself.
+    pub fn writeNote(self: *LogSink, io: std.Io, comptime fmt: []const u8, args: anytype) void {
+        var buf: [512]u8 = undefined;
+        var w = std.Io.Writer.fixed(&buf);
+        const bytes = if (w.print("qsrv: " ++ fmt ++ "\n", args))
+            w.buffered()
+        else |_|
+            finishTruncated(&buf, w.buffered().len);
+        self.writeAllLocked(io, bytes);
     }
 
     fn finishTruncated(buf: []u8, written_len: usize) []const u8 {
