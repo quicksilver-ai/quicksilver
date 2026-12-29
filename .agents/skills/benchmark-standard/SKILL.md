@@ -41,6 +41,7 @@ Published benchmarks and sweeps MUST measure and report **both** sampling modes,
 | **Model-card sampling** | Official `temperature`, `top_p`, `top_k` (and any card-specified penalties/`min_p`) passed **explicitly** in every request JSON body | Published user-facing performance and realistic speculative-acceptance rate |
 
 - **Never leak defaults**: always set the model card's sampling fields explicitly on every request so harness, workload, or server defaults cannot silently override them.
+- **Verify real stochastic sampling**: confirm that model-card (`temperature > 0`) output differs from greedy (`temperature: 0`) on the same prompt (catching silent argmax fallback), and that fixed-seed model-card runs repeat identically across runs and match plain non-speculative output for the same seed.
 - **Never report greedy-only sweeps as complete**: both greedy and model-card rows are required before a sweep is publishable.
 - **Keep speculative decoding on as served**: do not disable MTP/drafter in one mode to simplify comparison unless an explicit no-speculative ablation arm is labeled separately.
 - **Interleaved A/B order**: when comparing two builds or configs (`A` vs `B`), interleave trials (for example `A B B A A B`) on identical hardware state to cancel thermal or clock drift; decide engineering wins on greedy and publish both greedy and card numbers.
@@ -59,8 +60,8 @@ Published benchmarks and sweeps MUST measure and report **both** sampling modes,
 
 ### 3.2 Concurrency Sweep & Post-Batch Recovery
 
-- Sweep concurrent request batch sizes by doubling: `B = 1, 2, 4, 8, 16` up to the device or route maximum concurrent slots.
-- **Greedy cross-slot parity**: verify deterministic greedy output parity across concurrent slots and against the solo `B = 1` output (no cross-slot contamination or batch divergence).
+- Sweep concurrent request batch sizes by doubling: `B = 1, 2, 4, 8, 16` up to the device or route maximum concurrent slots, in **both** greedy and model-card sampling modes.
+- **Greedy and seeded cross-slot parity**: verify deterministic greedy (and fixed-seed model-card) output parity across concurrent slots and against the solo `B = 1` output (no cross-slot contamination or batch divergence).
 - **Post-max-batch solo `B = 1` recovery check**: immediately after the highest concurrency step finishes, run a solo `B = 1` request and verify that speculative decoding resumes at normal hit rate and throughput (no sticky downgrade or leaked batch state).
 
 ---
@@ -91,9 +92,10 @@ Every benchmark result table MUST include all six columns below. Add extra colum
 
 Every published benchmark chart MUST follow these visual and hygiene rules:
 
-- **Light theme**: `#fcfcfb` canvas surface, `#ffffff` plot/card panels, `#0b0b0b` primary ink.
+- **Light theme & typography**: `#fcfcfb` canvas surface, `#ffffff` plot/card panels, `#0b0b0b` primary ink, clean sans-serif in **Regular (400) and Bold (700) only** (for example Helvetica Neue / Arial — never Light or Medium weights).
+- **Full 6-column coverage**: chart **every one** of the six measured columns across the chart set (prefill, decode, TTFT, wall time, spec-decode hit rate, peak memory) — never drop latency, hit rate, or memory.
 - **Resolution & visual check**: render at 16:9 `3840x2160` PNG and visually inspect the rendered image at `1200 px` wide before publishing to verify legibility and zero label collisions.
-- **Panel & legend discipline**: at most **2 panels per chart** and **one legend per panel**. Never merge separate series into a single legend entry.
+- **Panel, legend & overlap discipline**: at most **2 panels per chart** and **one legend per panel**. Never merge separate series into a single legend entry. Keep close or nearly overlapping curves legible (split curves within a few percent onto a separate `% vs reference` chart with a `0%` baseline when needed).
 - **Peak markers**: plot a **hollow peak ring** on **every** curve and include each curve's peak value directly inside its legend entry. Do **not** draw floating peak leader lines or per-line end labels.
 - **Axis scaling**:
   - **Throughput (`tok/s`) and latency (`s`)**: log y-axis with plain human-readable tick labels (for example `10`, `50`, `100`, `500`, `1,000` — never `10^x` scientific notation).
