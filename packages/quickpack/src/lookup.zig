@@ -15,6 +15,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const backend_catalog = @import("backend_catalog");
 const fsopen = @import("fsopen");
+const declaration = @import("declaration.zig");
 const home_env = @import("home_env.zig");
 const lock_reader = @import("lock_reader.zig");
 const manifest = @import("manifest.zig");
@@ -27,6 +28,10 @@ const Allocator = std.mem.Allocator;
 
 /// Which packages apply in a folder: the answer that `qpk` uses too (#2168).
 pub const projectFolder = home_env.projectFolder;
+pub const HomeEnv = home_env.HomeEnv;
+pub const quickpackHomeOptional = home_env.quickpackHomeOptional;
+pub const HOME_VAR = declaration.HOME_VAR;
+pub const QUICKPACK_HOME_VAR = declaration.QUICKPACK_HOME_VAR;
 pub const hasManifest = home_env.hasManifest;
 
 pub const DepKind = manifest.DepKind;

@@ -111,10 +111,17 @@ pub const rows = [_]Row{
                 .remover = "none: benchmark harness port outside quickpack",
             },
             .{
-                .site = .{ .path = "packages/quickserve/src/bench_tests.zig", .decl = "stubRun" },
+                .site = .{ .path = "packages/quickserve/src/bench_tests.zig", .decl = "Stub.start" },
                 .name = "spawn",
-                .count = 2,
-                .reason = "test: the loopback stub server that stands in for a qsrv child's HTTP side, and the time limit on it",
+                .count = 1,
+                .reason = "test: the loopback stub server that stands in for a qsrv child's HTTP side",
+                .remover = "none: benchmark harness port tests",
+            },
+            .{
+                .site = .{ .path = "packages/quickserve/src/bench_tests.zig", .decl = "Stub.end" },
+                .name = "spawn",
+                .count = 1,
+                .reason = "test: the time limit on the loopback stub server",
                 .remover = "none: benchmark harness port tests",
             },
             .{
