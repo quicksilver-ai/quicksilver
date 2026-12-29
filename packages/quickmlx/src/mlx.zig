@@ -317,8 +317,12 @@ fn setFrameCause(err: ?anyerror, msg: []const u8) void {
 fn setZigErrorWithCause(e: anyerror, cause: []const u8) void {
     if (cause.len > 0) {
         var buf: [1024]u8 = undefined;
-        const msg = std.fmt.bufPrint(&buf, "{s}: {s}", .{ @errorName(e), cause }) catch @errorName(e);
-        setFrameCause(e, msg);
+        var pos: usize = 0;
+        // A cause that is too long loses its end, never all of it.
+        appendErrStr(&buf, &pos, @errorName(e));
+        appendErrStr(&buf, &pos, ": ");
+        appendErrStr(&buf, &pos, cause);
+        setFrameCause(e, buf[0..pos]);
         return;
     }
     setFrameCause(e, @errorName(e));
