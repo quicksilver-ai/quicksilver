@@ -10817,10 +10817,6 @@ pub fn resolveDeclaredWeightForInstall(
     errdefer if (matched_dep) |*d| d.deinit(a);
     var matched_model: ?[]u8 = null;
     errdefer if (matched_model) |s| a.free(s);
-    var matched_base_id: ?[]u8 = null;
-    defer if (matched_base_id) |s| a.free(s);
-    var matched_want: ?[]u8 = null;
-    defer if (matched_want) |s| a.free(s);
 
     var opened_st = try store.Store.openOptional(a, ".", .live);
     defer opened_st.deinit(a);
@@ -10860,20 +10856,19 @@ pub fn resolveDeclaredWeightForInstall(
                 }
                 if (mm.findDepConst(weight_name)) |cd| {
                     if (cd.kind != .weight) continue;
-                    const base_id = try manifest.baseIdentitySha256(a, cd);
-                    errdefer a.free(base_id);
-                    const want = try manifest.formatEdgeWantAlloc(a, cd);
-                    errdefer a.free(want);
-                    if (matched_dep == null) {
-                        matched_dep = try cd.clone(a);
-                        matched_model = try a.dupe(u8, slot_name);
-                        matched_base_id = base_id;
-                        matched_want = want;
-                    } else {
-                        const same = std.mem.eql(u8, matched_base_id.?, base_id) and std.mem.eql(u8, matched_want.?, want);
-                        a.free(base_id);
-                        a.free(want);
-                        if (!same) {
+                    if (matched_dep) |*kept| {
+                        // A declaration for another endpoint counts only if no other one fits.
+                        if (!cd.matchesEndpoint(triple.backend)) continue;
+                        if (kept.matchesEndpoint(triple.backend)) {
+                            const kept_id = try manifest.baseIdentitySha256(a, kept);
+                            defer a.free(kept_id);
+                            const id = try manifest.baseIdentitySha256(a, cd);
+                            defer a.free(id);
+                            const kept_want = try manifest.formatEdgeWantAlloc(a, kept);
+                            defer a.free(kept_want);
+                            const want = try manifest.formatEdgeWantAlloc(a, cd);
+                            defer a.free(want);
+                            if (std.mem.eql(u8, kept_id, id) and std.mem.eql(u8, kept_want, want)) continue;
                             std.debug.print(
                                 "qpk install --weight: weight '{s}' is declared with conflicting specs by installed models '{s}' and '{s}'\n",
                                 .{ weight_name, matched_model.?, slot_name },
@@ -10881,6 +10876,13 @@ pub fn resolveDeclaredWeightForInstall(
                             return error.DuplicateDependency;
                         }
                     }
+                    var found = try cd.clone(a);
+                    errdefer found.deinit(a);
+                    const model = try a.dupe(u8, slot_name);
+                    if (matched_dep) |*kept| kept.deinit(a);
+                    if (matched_model) |old| a.free(old);
+                    matched_dep = found;
+                    matched_model = model;
                 }
             }
         }

@@ -888,6 +888,55 @@ def changed_shim_in_an_adapter_file(p: Project) -> None:
     changed_shim(p, "    adapter: adapter.yaml\n")
 
 
+def weight_of_two_models(p: Project, first: str, second: str) -> subprocess.CompletedProcess:
+    """The models `m1` and `m2` declare the weight `w`, each with its own settings."""
+    p.package("w")
+    p.deps["models"] = {}
+    for name, settings in (("m1", first), ("m2", second)):
+        model = p.package(name)
+        with (model / "quickpack.yaml").open("a") as f:
+            f.write(f"  kind: model\nweights:\n  w:\n    source: path\n    optional: true\n{settings}")
+        p.deps["models"][name] = f"    source: path\n    path: {model}\n"
+    p.write()
+    p.ok("install")
+    r = p.run("install", "--weight", "w")
+    assert "Double free" not in r.stderr, "the message comes with a crash: " + messages(r)
+    return r
+
+
+def messages(r: subprocess.CompletedProcess) -> str:
+    """What qpk says, without the stack trace of a debug build."""
+    return " | ".join(line for line in r.stderr.splitlines() if line.startswith(("qpk", "error")))
+
+
+def weight_that_fits_the_second_model(p: Project) -> None:
+    r = weight_of_two_models(p, "    path: ../pkg-w\n    endpoints: [metal]\n", "    path: ../pkg-w\n    endpoints: [cpu]\n")
+    assert r.returncode == 0, messages(r)
+    assert (p.dir / ".quickpack/weights/w/data").exists(), "the weight is not there"
+
+
+def weight_that_fits_the_first_model(p: Project) -> None:
+    """Another path does not matter if that declaration is for another endpoint."""
+    r = weight_of_two_models(p, "    path: ../pkg-w\n    endpoints: [cpu]\n", "    path: ../pkg-m1\n    endpoints: [metal]\n")
+    assert r.returncode == 0, messages(r)
+    assert (p.dir / ".quickpack/weights/w/data").exists(), "the weight is not there"
+
+
+def weight_that_fits_both_models(p: Project) -> None:
+    r = weight_of_two_models(p, "    path: ../pkg-w\n", "    path: ../pkg-w\n    endpoints: [cpu]\n")
+    assert r.returncode == 0, messages(r)
+
+
+def weight_that_two_models_declare_differently(p: Project) -> None:
+    r = weight_of_two_models(p, "    path: ../pkg-w\n", "    path: ../pkg-m1\n")
+    assert r.returncode != 0 and "'m1'" in r.stderr and "'m2'" in r.stderr, messages(r)
+
+
+def weight_that_fits_no_model(p: Project) -> None:
+    r = weight_of_two_models(p, "    path: ../pkg-w\n    endpoints: [metal]\n", "    path: ../pkg-m1\n    endpoints: [cuda]\n")
+    assert r.returncode != 0 and "UnsupportedEndpoint" in r.stderr, messages(r)
+
+
 def publish_needs_the_locked_files(p: Project) -> None:
     depend_on_commit(p, p.package("dep"))
     p.deps["libs"]["dep"] += "    patches: [fix.patch]\n"
@@ -970,6 +1019,11 @@ CASES = (
     changed_shim_of_a_folder,
     changed_shim_of_a_commit,
     changed_shim_in_an_adapter_file,
+    weight_that_fits_the_second_model,
+    weight_that_fits_the_first_model,
+    weight_that_fits_both_models,
+    weight_that_two_models_declare_differently,
+    weight_that_fits_no_model,
     publish_needs_the_locked_files,
 )
 
