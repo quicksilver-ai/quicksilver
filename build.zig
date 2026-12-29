@@ -4459,6 +4459,11 @@ pub fn build(b: *std.Build) void {
             run_qsrv_connections.addArtifactArg(qsrv_exe);
             run_qsrv_connections.has_side_effects = true;
             qs_serve_test_step.dependOn(&run_qsrv_connections.step);
+
+            const run_check_abi = b.addSystemCommand(&.{ "scripts/ci/run-test", "scripts/test-qsrv-check-abi.py" });
+            run_check_abi.addArtifactArg(qsrv_exe);
+            run_check_abi.has_side_effects = true;
+            qs_serve_test_step.dependOn(&run_check_abi.step);
         }
         test_step.dependOn(qs_serve_test_step);
 
