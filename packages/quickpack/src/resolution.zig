@@ -617,12 +617,11 @@ test "error-path: replayPackageEdges" {
     try std.testing.expect(runs >= 2);
 }
 
-/// Decides whether `qpk verify` permits a resolved lock section with 0 entries.
-/// - Local projects allow 0 entries only when the manifest declares deps (all filtered out for this target);
-///   0-dep local projects keep returning `EmptyLockfile`.
-/// - Global installs (`-g`) allow a resolved 0-entry section (e.g. right after `qpk remove -g <last>`).
-pub fn allowEmptyVerifiedSection(has_resolution: bool, manifest_dep_count: usize, is_global: bool) bool {
-    return has_resolution and (manifest_dep_count > 0 or is_global);
+/// Decides whether `qpk verify` permits a lock section without packages. The project's file, whose
+/// fingerprint is the `resolution` of the section, must say that there are none: a project without
+/// dependencies, or one whose dependencies are all for other targets.
+pub fn allowEmptyVerifiedSection(has_resolution: bool, has_manifest: bool) bool {
+    return has_resolution and has_manifest;
 }
 
 /// Formats the actionable diagnostic printed when `preflight` detects on-disk store drift.
