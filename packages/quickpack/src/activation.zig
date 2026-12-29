@@ -1422,7 +1422,11 @@ pub const Generation = struct {
         defer a.free(name);
         const slot = try joinPathZ(a, parentDir(tmp), name);
         errdefer a.free(slot);
+        // A rename would replace an empty folder. The lock is held, so nobody makes one after this look.
+        if (try fsopen.existsNoFollowAt(a, fsopen.CWD, slot)) return error.StagingFailed;
         try fsopen.renameAtZ(fsopen.CWD, tmp, fsopen.CWD, slot);
+        // The caller knows only the old name if this fails.
+        errdefer self.discardTemp(a, slot);
         try syncParent(a, slot);
         return slot;
     }
@@ -1979,6 +1983,16 @@ test "error-path: temporary, makeTempDir, finishedName, Generation.makeTemp, Gen
         while (try it.next()) |_| left += 1;
         try std.testing.expectEqual(@as(usize, 3), left); // .lock, qpk-cccccc, mine
         try std.testing.expectError(error.InvalidSlot, finishedName(gpa, "hist/qpk-cccccc"));
+
+        // The slot has its name already, also if it is empty: nothing is replaced.
+        const again = try gen.makeTemp(gpa);
+        defer gpa.free(again);
+        defer gen.discardTemp(gpa, again);
+        const taken = try std.fmt.allocPrint(gpa, "hist/qpk-{s}", .{std.fs.path.basename(again)[".tmp-".len..]});
+        defer gpa.free(taken);
+        try tmp.dir.createDirPath(io, taken);
+        try std.testing.expectError(error.StagingFailed, gen.finishTemp(gpa, again));
+        try tmp.dir.deleteDir(io, taken);
     }
 
     // Without the exclusive lock another command may sweep the folder.

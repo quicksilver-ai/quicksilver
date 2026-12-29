@@ -293,6 +293,12 @@ fn unlinkIfOurs(
     return fsopen.unlinkOptionalAtZ(dir_fd, name_z, false) catch |err| return mapFsErr(err, dir_path);
 }
 
+/// Kill point for tests. This file ships with `qsrv`, which has no `activation.zig`.
+fn checkpoint(comptime point: []const u8) !void {
+    const root = @import("root");
+    if (@hasDecl(root, "inject")) try root.inject(point);
+}
+
 /// Removes the links into this store that a killed command made but did not rename to a command yet.
 /// The caller holds the lock of this store, so no other command is making one now.
 fn unlinkUnfinished(
@@ -1493,7 +1499,7 @@ pub fn reconcileGlobalBins(
     for (desired.items) |d| {
         const tmp_link = fsopen.createUniqueSymlinkAt(a, anchor.dir.fd, TMP_LINK_PREFIX, d.target_path) catch |err| return mapFsErr(err, anchor.bin_path);
         defer a.free(tmp_link);
-        try @import("activation.zig").checkpoint("crash:link-made");
+        try checkpoint("crash:link-made");
         const cmd_name_z = try a.dupeSentinel(u8, d.cmd_name, 0);
         defer a.free(cmd_name_z);
         fsopen.renameAtZ(anchor.dir.fd, tmp_link, anchor.dir.fd, cmd_name_z) catch |err| {
