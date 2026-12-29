@@ -57,14 +57,15 @@ moved=$(commit_all "moved backends")
 broken_commit() {
   git -C "$source_repo" checkout -q --detach "$no_table"
   mkdir -p "$source_repo/scripts"
-  cat > "$source_repo/$table"
-  commit_all "$1"
+  printf 'cuda_files\t%s\n' "$@" > "$source_repo/$table"
+  commit_all "$*"
 }
-no_build_file=$(printf 'cuda_files\tbuild.zig.zon\ncuda_files\tsrc\n' | broken_commit "no build.zig")
-no_zon_file=$(printf 'cuda_files\tbuild.zig\ncuda_files\tsrc\n' | broken_commit "no build.zig.zon")
-only_build_files=$(printf 'cuda_files\tbuild.zig\ncuda_files\tbuild.zig.zon\n' | broken_commit "only the build files")
-unsafe_path=$(printf 'cuda_files\t../x\ncuda_files\tbuild.zig\ncuda_files\tbuild.zig.zon\ncuda_files\tsrc\n' | broken_commit "unsafe path")
-bad_row=$(printf 'cuda_files build.zig\ncuda_files\tbuild.zig.zon\n' | broken_commit "malformed row")
+backend_dir=packages/backends/quickcuda
+no_build_file=$(broken_commit build.zig.zon "$backend_dir" src)
+no_zon_file=$(broken_commit build.zig "$backend_dir" src)
+no_backend=$(broken_commit build.zig build.zig.zon packages/backends/quickmetal src)
+unsafe_path=$(broken_commit ../x build.zig build.zig.zon "$backend_dir" src)
+bad_row=$(broken_commit build.zig build.zig.zon "$backend_dir" $'src\ncuda_files packages/groups')
 
 export HOME=$work/home QUICKPACK_HOME=$work/qpk QPK_NO_MODIFY_PATH=1 QPK_GITHUB_API_URL=off
 mkdir -p "$HOME" "$QUICKPACK_HOME"
@@ -98,6 +99,7 @@ install_cuda() {
   "$qpk" install --no-build --endpoint cuda
 }
 
+# Expects a refusal of commit $1 with a message that names the table and the reason $2.
 refuse_cuda() {
   use_cuda
   if "$qpk" add "backend:cuda@$1" --endpoint cuda > log 2>&1; then
@@ -105,8 +107,9 @@ refuse_cuda() {
     return 1
   fi
   cat log
-  # Another error must not count as the refusal of the table.
-  grep -Fq "$table" log
+  local line
+  line=$(grep -F "$table" log)
+  [[ "$line" == *"$2"* ]]
   test ! -e .quickpack/backends/quickcuda
 }
 
@@ -196,11 +199,11 @@ YAML
   test ! -e .quickpack/backends/quickcuda/packages
 }
 
-without_build_file() { new_project no-build-file; refuse_cuda "$no_build_file"; }
-without_zon_file() { new_project no-zon-file; refuse_cuda "$no_zon_file"; }
-with_only_build_files() { new_project only-build-files; refuse_cuda "$only_build_files"; }
-with_unsafe_path() { new_project unsafe-path; refuse_cuda "$unsafe_path"; }
-with_bad_row() { new_project bad-row; refuse_cuda "$bad_row"; }
+without_build_file() { new_project no-build-file; refuse_cuda "$no_build_file" "'build.zig'"; }
+without_zon_file() { new_project no-zon-file; refuse_cuda "$no_zon_file" "'build.zig.zon'"; }
+without_backend() { new_project no-backend; refuse_cuda "$no_backend" "'quickcuda'"; }
+with_unsafe_path() { new_project unsafe-path; refuse_cuda "$unsafe_path" "'../x'"; }
+with_bad_row() { new_project bad-row; refuse_cuda "$bad_row" "is not valid"; }
 
 failed=0
 check() {
@@ -225,7 +228,7 @@ check second_machine "a second machine installs the same files from the lock"
 check old_project "an old list in quickpack.yaml does not matter, and a path of the user gets a note"
 check without_build_file "a list without build.zig is refused"
 check without_zon_file "a list without build.zig.zon is refused"
-check with_only_build_files "a list with nothing but the build files is refused"
+check without_backend "a list without the folder of the backend itself is refused"
 check with_unsafe_path "a list with an unsafe path is refused"
 check with_bad_row "a malformed list is refused"
 check no_table_in_commit "a commit without the table installs the paths under files:"
