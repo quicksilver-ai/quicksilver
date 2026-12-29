@@ -999,6 +999,13 @@ pub const rows = [_]Row{
                 .remover = "none: note after rollback",
             },
             .{
+                .site = .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "requireListedPackage" },
+                .name = "switch_arm",
+                .count = 1,
+                .reason = "a manifest that this qpk cannot read is not the package it looks for; without another match the list is refused",
+                .remover = "none: search that ends in a refusal",
+            },
+            .{
                 .site = .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "storeHasExtraPackages" },
                 .name = "catch",
                 .count = 2,
