@@ -897,6 +897,19 @@ class PackageArguments(unittest.TestCase):
         r = self.call("add", self.git_package("unread", self.declared("  kind: lib\n", "unread")), "--no-install")
         self.assertIn("--kind", r.stderr)
 
+    def test_short_name_with_another_folder(self):
+        """The table knows the kind of `quickdevice`, not of another folder; a declared kind stays."""
+        base = self.manifest.read_text()
+        add = ("add", "quickdevice", "--subdir", "packages/fsopen", "--name", "part", "--no-install")
+        self.assertIn("its kind is not known", self.call(*add).stderr)
+        self.manifest.write_text(base+"kernels:\n  part:\n    repo: quicksilver-ai/quicksilver\n"
+                                 "    subdir: packages/fsopen\n    rev: old\n    size: 1 KiB   # mine\n")
+        self.assertNotIn("its kind is not known", self.call(*add).stderr)
+        text = self.manifest.read_text()
+        self.assertIn("kernels:\n  part:\n", text)
+        self.assertIn("    size: 1 KiB   # mine\n", text)
+        self.assertNotIn("rev: old", text)
+
     def test_short_name_keeps_declared_pin(self):
         for command in ("install", "add"):
             with self.subTest(command=command):

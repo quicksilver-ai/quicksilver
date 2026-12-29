@@ -270,6 +270,13 @@ pub const NoLiteralLaunchSize = struct {
     forbidden_value: u64 = 1024,
 };
 
+/// Forbids a call of a listed callee whose argument at `arg_index` names one of `arg_names`, as an
+/// identifier (`m.MANIFEST_FILE`) or as a whole string literal. It does not follow a local alias.
+pub const NoCallWithArg = struct {
+    callees: []const LiteralArgCallee,
+    arg_names: []const []const u8,
+};
+
 /// One module declaring a `pub const <twin_namespace> = struct { pub fn ... }` wrapper table.
 pub const TwinModule = struct {
     path: []const u8,
@@ -317,6 +324,7 @@ pub const Rule = union(enum) {
     /// outside owners so shape-product guards go through a checked helper (#1140).
     no_raw_mul_in_len_guard: void,
     no_literal_launch_size: NoLiteralLaunchSize,
+    no_call_with_arg: NoCallWithArg,
     no_unrecorded_neg_one_return: void,
     /// Forbids `@intCast` / `@bitCast` of an offset- or stride-named operand into a slice index,
     /// `@as(usize, ...)`, a `usize` local or a `usize` call argument outside owners (HV-1, #1457).

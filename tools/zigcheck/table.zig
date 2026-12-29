@@ -308,6 +308,13 @@ pub const computed_allow = [_]Allow{
         .remover = "none: quickformats single-owner layout verification (#710)",
     },
     .{
+        .site = .{ .path = "packages/quickpack/src/manifest_edit.zig", .decl = "fieldPtr" },
+        .name = "@field",
+        .count = 2,
+        .reason = "field-by-field comparison of two manifests, so that a new field cannot be forgotten",
+        .remover = "none: single field walk of manifest_edit (#2054)",
+    },
+    .{
         .site = .{ .path = "src/backend/cuda_api.zig", .decl = "bind" },
         .name = "@field",
         .count = 1,
