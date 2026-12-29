@@ -629,6 +629,18 @@ YAML
     "$qpk" adapt upstream --name typed_ov --overlay "$ovspec" > typed-ov.yaml
     grep -q 'include=include, header=include/ok.h' typed-ov.yaml
   done
+  # An overlay does not replace a manifest, which may have entries that the overlay does not (#2090).
+  mkdir written
+  cp upstream/LICENSE written/
+  cp -R upstream/include written/
+  rm written/include/sym.h
+  "$qpk" adapt written --name written --overlay ../ext-overlays/good.yaml --write
+  cp written/quickpack.yaml written.before
+  rc=0
+  "$qpk" adapt written --name again --overlay ../ext-overlays/good.yaml --write > written.log 2>&1 || rc=$?
+  test "$rc" -ne 0 || { echo "qpk adapt --overlay --write did not refuse an existing quickpack.yaml" >&2; cat written.log; exit 1; }
+  grep -Fq "already has a 'quickpack.yaml'" written.log || { cat written.log; exit 1; }
+  cmp written.before written/quickpack.yaml
   for bad_ov in \
     "$tmp/adapt-overlay/ext-overlays/sym-header.yaml" \
     "$tmp/adapt-overlay/ext-overlays/sym-include.yaml"
