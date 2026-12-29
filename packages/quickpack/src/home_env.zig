@@ -238,6 +238,17 @@ test "error-path: cleanHomePath, realPathOfMaybeNew, homeIsIn, statFolder, refus
     try std.testing.expect(runs >= 2);
 }
 
+test "home: a missing folder in the root folder is not looked up in the current folder (#2036)" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // The current folder has a `.zig-cache`, the root folder has none.
+    const here = (try statFolder(a, ".zig-cache")).?;
+    try std.testing.expect(try statFolder(a, "/.zig-cache") == null);
+    try std.testing.expect(!try homeIsIn(a, .{ .quickpack_home = "/.zig-cache" }, .{ .existing = here }));
+    try std.testing.expect(!try homeIsIn(a, .{ .quickpack_home = "/.zig-cache/sub" }, .{ .existing = here }));
+}
+
 test "error-path: quickpackHomeOptional, quickpackHome, commandBinDirOptional, commandBinDir, qpkConfigDirOptional, qpkConfigDir" {
     const a = std.testing.allocator;
     {
