@@ -19,6 +19,7 @@ Source: arch/gfx1151/engines/qwen4ctx/pf_gemm/gen/pfgen.py
 Files:  kernels/gfx1151/pf_gemm_{h16o_gdn_in,h16_qsa_in,h16_out,h16_shexp_gu,h16a_shexp_dn}_c2048.s
         kernels/gfx1151/pf_gemm_{h16o_gdn_in_q8,h16_qsa_in_q8,h16_out_q8,h16_shexp_gu_q8,h16a_shexp_dn_q8}_c2048.s (derived from build_dense16 with native Q8_0 decode)
         kernels/gfx1151/pf_gemm_{ba,hc_dn,hc_upmix,bf16_router,bf16_ple,bf16_indexer}_c2048.s
+        kernels/gfx1151/k_{gemv_q8_b4_fast,lmhead_q4_0_b4_r128}.s (verbatim translated via plasm_isa.py for gfx1151)
         kernels/gfx1201/k_{gemv_q4_0_b4_fast,gemv_q8_b4_fast,gemv_q8_b4_k8192,lmhead_q4_0_b4_r128}.s (byte-exact lifted for gfx1201)
 Copyright (C) 2026 Advanced Micro Devices, Inc.
 Licensed under the MIT License (same terms below).

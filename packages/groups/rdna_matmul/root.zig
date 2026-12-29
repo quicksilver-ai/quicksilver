@@ -716,6 +716,8 @@ pub const DECODE_MATMUL_PLASM63_SPECS = [_]DecodeMatmulSingleChipSpec{
     .{ .entry = "k_gemv_bf16_b4_fast", .kernarg_bytes = 48, .lds_bytes = 64, .wg_size = 128, .rel_path = "kernels/gfx1151/k_gemv_bf16_b4_fast.s", .asm_src = @embedFile("kernels/gfx1151/k_gemv_bf16_b4_fast.s") },
     .{ .entry = "k_gemv_q5k_b4", .kernarg_bytes = 48, .lds_bytes = 0, .wg_size = 32, .rel_path = "kernels/gfx1151/k_gemv_q5k_b4.s", .asm_src = @embedFile("kernels/gfx1151/k_gemv_q5k_b4.s") },
     .{ .entry = "k_head_pick_toph", .kernarg_bytes = 48, .lds_bytes = 8208, .wg_size = 64, .rel_path = "kernels/gfx1151/k_head_pick_toph.s", .asm_src = @embedFile("kernels/gfx1151/k_head_pick_toph.s") },
+    .{ .entry = "k_lmhead_q4_0_b4_r128", .kernarg_bytes = 48, .lds_bytes = 4096, .wg_size = 64, .rel_path = "kernels/gfx1151/k_lmhead_q4_0_b4_r128.s", .asm_src = @embedFile("kernels/gfx1151/k_lmhead_q4_0_b4_r128.s") },
+    .{ .entry = "k_gemv_q8_b4_fast", .kernarg_bytes = 48, .lds_bytes = 32, .wg_size = 64, .rel_path = "kernels/gfx1151/k_gemv_q8_b4_fast.s", .asm_src = @embedFile("kernels/gfx1151/k_gemv_q8_b4_fast.s") },
     // Modern `ROCm/plasm` `63fd4bb` `gfx1201` decode GEMV & LM-head kernels (R9700 parity).
     // IMPORTANT (4-row contract): every `*_b4*` kernel below ALWAYS reads 4 input rows and writes
     // 4 output rows at `0..3 * stride` regardless of active `B <= 4`; callers MUST size input and
@@ -1325,7 +1327,7 @@ test "quickgroup-rdna-matmul: manifests, 107 contracts (74 dual-chip + 20 pf + 1
     try std.testing.expectEqual(@as(usize, 23), PREFILL_MATMUL_SPECS.len);
     try std.testing.expectEqual(@as(usize, 14), DECODE_MATMUL_SPECS.len);
     try std.testing.expectEqual(@as(usize, 20), PREFILL_MATMUL_PLASM63_SPECS.len);
-    try std.testing.expectEqual(@as(usize, 13), DECODE_MATMUL_PLASM63_SPECS.len);
+    try std.testing.expectEqual(@as(usize, 15), DECODE_MATMUL_PLASM63_SPECS.len);
 
     var blobs: [(PREFILL_MATMUL_SPECS.len + DECODE_MATMUL_SPECS.len) * 2 + PREFILL_MATMUL_PLASM63_SPECS.len + DECODE_MATMUL_PLASM63_SPECS.len]hsaco.ProvenanceBlob = undefined;
     var idx: usize = 0;
