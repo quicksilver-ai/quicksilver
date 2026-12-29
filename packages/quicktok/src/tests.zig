@@ -2567,15 +2567,21 @@ test "quicktok (#1661): GGUF ByteLevel (qwen2/qwen35/smollm/gpt-2) matches token
     try w.addMetadataString("tokenizer.ggml.model", "gpt2");
     try w.addMetadataString("tokenizer.ggml.pre", "qwen2");
     try w.addMetadataStringArray("tokenizer.ggml.tokens", &.{
-        "h", "i", "hi", "Ġ", "Ġh", "Ġhi",
-        "<", "|", "m", "_", "e", "n", "d", ">",
-        "t", "k", "1", "2",
-        "<|im_start|>", "<|im_end|>", "<think>", "[PAD_UNUSED]",
+        "h",            "i",          "hi",
+        "Ġ",
+        "Ġh",
+        "Ġhi",
+        "<",            "|",          "m",
+        "_",            "e",          "n",
+        "d",            ">",          "t",
+        "k",            "1",          "2",
+        "<|im_start|>", "<|im_end|>", "<think>",
+        "[PAD_UNUSED]",
     });
     try w.addMetadataI32Array("tokenizer.ggml.token_type", &.{
         1, 1, 1, 1, 1, 1,
-        1, 1, 1, 1, 1, 1, 1, 1,
-        1, 1, 1, 1,
+        1, 1, 1, 1, 1, 1,
+        1, 1, 1, 1, 1, 1,
         3, 3, 4, 5,
     });
     try w.addMetadataStringArray("tokenizer.ggml.merges", &.{ "h i", "Ġ h", "Ġh i" });
@@ -2771,22 +2777,25 @@ test "quicktok (#1661): SentencePiece (llama) scores-only GGUF matches tokenizer
     defer w.deinit();
     try w.addMetadataString("tokenizer.ggml.model", "llama");
     try w.addMetadataStringArray("tokenizer.ggml.tokens", &.{
-        "<unk>", "<s>", "</s>",
+        "<unk>",  "<s>", "</s>",
         "<0x7A>",
-        "▁", "a", "b", "c",
-        "ab", "bc", "▁a", "▁ab",
+        "▁",
+        "a",      "b",   "c",
+        "ab",     "bc",
+        "▁a",
+        "▁ab",
     });
     try w.addMetadataI32Array("tokenizer.ggml.token_type", &.{
         2, 3, 3,
-        6,
-        1, 1, 1, 1,
-        1, 1, 1, 1,
+        6, 1, 1,
+        1, 1, 1,
+        1, 1, 1,
     });
     try w.addMetadataF32Array("tokenizer.ggml.scores", &.{
-        0.0, 0.0, 0.0,
-        0.0,
-        -10.0, -10.0, -10.0, -10.0,
-        -1.0, -2.0, -3.0, -4.0,
+        0.0,   0.0,   0.0,
+        0.0,   -10.0, -10.0,
+        -10.0, -10.0, -1.0,
+        -2.0,  -3.0,  -4.0,
     });
     try w.addMetadataU32("tokenizer.ggml.unknown_token_id", 0);
     try w.addMetadataU32("tokenizer.ggml.bos_token_id", 1);
@@ -3445,7 +3454,7 @@ test "quicktok (#1661): openModelDir GGUF discovery, HF precedence, and fail-clo
                 std.mem.writeInt(u64, &u64b, pair[0].len, .little);
                 try huge_toks.appendSlice(gpa, &u64b);
                 try huge_toks.appendSlice(gpa, pair[0]);
-                std.mem.writeInt(u32, &u32b, @intFromEnum(quickformats.GgufType.string), .little);
+                std.mem.writeInt(u32, &u32b, @backingInt(quickformats.GgufType.string), .little);
                 try huge_toks.appendSlice(gpa, &u32b);
                 std.mem.writeInt(u64, &u64b, pair[1].len, .little);
                 try huge_toks.appendSlice(gpa, &u64b);
@@ -3455,9 +3464,9 @@ test "quicktok (#1661): openModelDir GGUF discovery, HF precedence, and fail-clo
             std.mem.writeInt(u64, &u64b, tkey.len, .little);
             try huge_toks.appendSlice(gpa, &u64b);
             try huge_toks.appendSlice(gpa, tkey);
-            std.mem.writeInt(u32, &u32b, @intFromEnum(quickformats.GgufType.array), .little);
+            std.mem.writeInt(u32, &u32b, @backingInt(quickformats.GgufType.array), .little);
             try huge_toks.appendSlice(gpa, &u32b);
-            std.mem.writeInt(u32, &u32b, @intFromEnum(quickformats.GgufType.string), .little);
+            std.mem.writeInt(u32, &u32b, @backingInt(quickformats.GgufType.string), .little);
             try huge_toks.appendSlice(gpa, &u32b);
             std.mem.writeInt(u64, &u64b, @as(u64, over_vocab), .little);
             try huge_toks.appendSlice(gpa, &u64b);
@@ -3488,15 +3497,14 @@ test "quicktok (#1661): openModelDir GGUF discovery, HF precedence, and fail-clo
         //    changes NFC encoding of NFD "e\u{0301}" vs NFC "\u{00E9}" in both directions.
         {
             const nfc_tokens = [_][]const u8{
-                "<", "|", "f", "i", "m", ">", "h", "e",
+                "<",              "|",       "f",        "i",        "m",        ">",        "h", "e",
                 "<|fim_prefix|>", "<think>",
                 // ByteLevel single-byte tokens for UTF-8 of U+00E9 (0xC3 0xA9) and U+0301 (0xCC 0x81).
                 "\u{00C3}", "\u{00A9}", "\u{00CC}", "\u{0123}",
             };
             const nfc_types = [_]i32{
                 1, 1, 1, 1, 1, 1, 1, 1,
-                3, 4,
-                1, 1, 1, 1,
+                3, 4, 1, 1, 1, 1,
             };
             const buildNfcGguf = struct {
                 fn run(a: std.mem.Allocator, pre: []const u8, nfc_opt: ?bool) ![]u8 {
