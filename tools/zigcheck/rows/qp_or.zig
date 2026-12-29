@@ -677,6 +677,13 @@ pub const rows = [_]Row{
                 .remover = "none: PublishResult state-machine return convention",
             },
             .{
+                .site = .{ .path = "packages/quickpack/src/activation.zig", .decl = "Generation.discardTemp" },
+                .name = "catch",
+                .count = 2,
+                .reason = "cleanup in a defer after a failure or a lookup: what cannot be removed keeps a leftover name, and the next command sweeps it",
+                .remover = "none: best-effort cleanup",
+            },
+            .{
                 .site = .{ .path = "packages/quickpack/src/activation.zig", .decl = "sweepTrash" },
                 .name = "catch",
                 .count = 2,
@@ -687,7 +694,7 @@ pub const rows = [_]Row{
                 .site = .{ .path = "packages/quickpack/src/activation.zig", .decl = "sweepTrashBestEffort" },
                 .name = "catch",
                 .count = 1,
-                .reason = "best-effort trash sweep called by setPin and clearProject",
+                .reason = "best-effort sweep of leftovers when a command takes the lock, in discardTemp, setPin and clearProject; the next command tries again",
                 .remover = "none: best-effort trash sweep",
             },
             .{

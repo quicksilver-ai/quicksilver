@@ -416,6 +416,11 @@ test "fsopen: replaceFile preserves mode, refuses project symlinks/FIFOs/dirs, f
     try std.testing.expectEqual(@as(usize, 1), removed);
     try std.testing.expectError(fsopen.Error.NotFound, fsopen.statNoFollow(a, proj.fd, ".quickpack.yaml.fsopen-123456"));
     _ = try fsopen.statNoFollow(a, proj.fd, ".other.fsopen-123456");
+
+    try std.testing.expect(fsopen.isStaleTempOf(".lock.fsopen-00000a", "lock"));
+    for ([_][]const u8{ "", "lock", ".lock", ".lock.fsopen", "xlock.fsopen-00000a", ".lock2.fsopen-00000a", ".digest.fsopen-00000a" }) |other| {
+        try std.testing.expect(!fsopen.isStaleTempOf(other, "lock"));
+    }
 }
 
 test "fsopen: iterate does not consume dir_fd and reports no-follow kinds" {
