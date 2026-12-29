@@ -563,8 +563,8 @@ fn listEntrypointPackagesInScope(
         defer pkg_dir.close();
 
         const dep_opt: ?*const manifest.DepSpec = if (proj_manifest_opt) |*pm| pm.findDepConst(name) else null;
-        const adapter_kind = dep_manifest.adapterKindForEntry(lf_ptr, null, dep_opt, name);
-        var ep_opt = dep_manifest.loadDepEntrypoint(a, io, dep_opt, &pkg_dir, endpoint, os_name, adapter_kind) catch |err| switch (err) {
+        const ref = dep_manifest.findPackageRef(lf_ptr, dep_manifest.sectionKeyForBackend(lf_ptr, endpoint, os_name), dep_opt, name);
+        var ep_opt = dep_manifest.loadDepEntrypoint(a, io, dep_opt, &pkg_dir, endpoint, os_name, ref) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.FileTooBig => return error.FileTooBig,
             error.PathEscape => return error.PathEscape,
@@ -793,8 +793,9 @@ pub fn resolveEntrypoint(
                 defer lf_read.deinit(alloc);
                 const lf_ptr: ?*const manifest.Lockfile = if (lf_read.wasPresent()) &lf_read.lock else null;
 
-                const adapter_kind = dep_manifest.adapterKindForEntry(lf_ptr, null, dep_opt, ctx.name);
-                var ep = (dep_manifest.loadDepEntrypoint(alloc, ctx.io, dep_opt, &pkg_dir, ctx.endpoint, backend_catalog.osNameFromTag(builtin.os.tag), adapter_kind) catch |err| switch (err) {
+                const os_name = backend_catalog.osNameFromTag(builtin.os.tag);
+                const ref = dep_manifest.findPackageRef(lf_ptr, dep_manifest.sectionKeyForBackend(lf_ptr, ctx.endpoint, os_name), dep_opt, ctx.name);
+                var ep = (dep_manifest.loadDepEntrypoint(alloc, ctx.io, dep_opt, &pkg_dir, ctx.endpoint, os_name, ref) catch |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
                     error.FileTooBig => return error.FileTooBig,
                     error.PathEscape => return error.PathEscape,
@@ -1803,6 +1804,75 @@ test "quickpack_lookup: resolveEntrypoint #466 P20 honors lock adapter overlay f
     defer ep.deinit(a);
     try std.testing.expect(std.mem.endsWith(u8, ep.library_path, "/.quickpack/libs/trans_pkg/liboverlay.so"));
     try std.testing.expectEqualStrings("overlay_init", ep.symbol.?);
+}
+
+test "quickpack_lookup: the lock section of the endpoint says which manifest of a package counts (#2061)" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const proj = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/proj", .{&tmp.sub_path});
+    defer a.free(proj);
+    try tmp.dir.createDirPath(io, "proj/.quickpack/libs/two");
+    try tmp.dir.writeFile(io, .{ .sub_path = "proj/quickpack.yaml", .data = "package:\n  name: app\n  version: 0.1.0\n" });
+
+    // Only the CUDA section uses an adapter for the package.
+    const os = backend_catalog.osNameFromTag(builtin.os.tag);
+    const arch = if (builtin.cpu.arch == .aarch64) "arm64" else @tagName(builtin.cpu.arch);
+    const sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const entry =
+        \\      two:
+        \\        kind: libs
+        \\        source: path
+        \\        resolved: path:upstream
+        \\        base_identity_sha256: "qpk-base-inputs-v1:
+    ++ sha ++
+        \\"
+        \\        install_path: .quickpack/libs/two
+        \\        prepared_sha256: "sha256-tree-v2:
+    ++ sha ++
+        \\"
+        \\        edges:
+        \\          - from: "root:app"
+        \\            want: head
+        \\
+    ;
+    const lock = try std.fmt.allocPrint(a,
+        \\version: 5
+        \\sections:
+        \\  cpu/{s}/{s}:
+        \\    backend: cpu
+        \\    os: {s}
+        \\    arch: {s}
+        \\    build_mode: no-build
+        \\    resolution: null
+        \\    packages:
+        \\{s}  cuda/linux/x86_64:
+        \\    backend: cuda
+        \\    os: linux
+        \\    arch: x86_64
+        \\    build_mode: no-build
+        \\    resolution: null
+        \\    packages:
+        \\{s}        adapter: overlay
+        \\
+    , .{ os, arch, os, arch, entry, entry });
+    defer a.free(lock);
+    try tmp.dir.writeFile(io, .{ .sub_path = "proj/quickpack.lock", .data = lock });
+    for ([_][2][]const u8{ .{ "quickpack.yaml", "native" }, .{ ".quickpack-adapted.yaml", "overlay" } }) |row| {
+        const path = try std.fmt.allocPrint(a, "proj/.quickpack/libs/two/{s}", .{row[0]});
+        defer a.free(path);
+        const text = try std.fmt.allocPrint(a, "package:\n  name: two\n  version: 1.0.0\nentrypoints:\n  default:\n    library: lib{s}.so\n    symbol: {s}_init\n", .{ row[1], row[1] });
+        defer a.free(text);
+        try tmp.dir.writeFile(io, .{ .sub_path = path, .data = text });
+        const lib = try std.fmt.allocPrint(a, "proj/.quickpack/libs/two/lib{s}.so", .{row[1]});
+        defer a.free(lib);
+        try tmp.dir.writeFile(io, .{ .sub_path = lib, .data = "x" });
+    }
+
+    var ep = try resolveEntrypoint(a, io, proj, "two", "cpu");
+    defer ep.deinit(a);
+    try std.testing.expectEqualStrings("native_init", ep.symbol.?);
 }
 
 test "quickpack_lookup: listOptionalWeights and findDeclaredWeight (#1456)" {

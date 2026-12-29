@@ -376,6 +376,7 @@ fn cLangOrdinal(lang: qs.KernelLanguage) u32 {
         .hip_c => @intCast(c_backend.QS_LANG_HIP_C),
         .hsaco => @intCast(c_backend.QS_LANG_HSACO),
         .metallib => @intCast(c_backend.QS_LANG_METALLIB),
+        .cubin => @intCast(c_backend.QS_LANG_CUBIN),
     };
 }
 

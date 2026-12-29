@@ -1,9 +1,9 @@
 //! Bounded HTTP/1.1 server for `quickserve` over Zig stdlib (`std.Io.net` + `std.http.Server`).
 //!
 //! Guarantees:
-//! - Bounded active connections (`max_connections`); excess connections receive `503` and close immediately.
-//! - Bounded request body reads (`max_body_bytes`); oversized payloads receive `413 Payload Too Large`
-//!   with `keep_alive = false` so oversized bodies are never drained.
+//! - Bounded active connections (`max_connections`); excess connections receive `503`.
+//! - One owner for the socket of a connection, with a limit for every wait on the client (`connection.zig`, #1969).
+//! - Bounded request body reads (`max_body_bytes`); oversized payloads receive `413 Payload Too Large`.
 //! - Optional constant-time Bearer API key authentication (`--api-key`) on `/v1/*` routes.
 //! - Graceful shutdown drain: stops accepting new connections, closes at once the connections
 //!   that wait for client bytes, cancels every in-flight engine request, lets the others write the
@@ -18,7 +18,9 @@ const diag = @import("diag.zig");
 const tokenizer = @import("tokenizer.zig");
 const openai = @import("openai.zig");
 const chat_completions = @import("chat_completions.zig");
+const connection = @import("connection.zig");
 
+const Connection = connection.Connection;
 const Allocator = std.mem.Allocator;
 
 pub const DEFAULT_HOST: []const u8 = "127.0.0.1";
@@ -27,9 +29,19 @@ pub const DEFAULT_MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
 pub const DEFAULT_MAX_CONNECTIONS: u32 = 32;
 pub const DEFAULT_HEAD_READ_TIMEOUT_MS: u32 = 30_000;
 pub const DEFAULT_BODY_IDLE_TIMEOUT_MS: u32 = 60_000;
+/// Time for a whole request body, also if the client never pauses for `DEFAULT_BODY_IDLE_TIMEOUT_MS`.
+pub const DEFAULT_BODY_TOTAL_TIMEOUT_MS: u32 = 600_000;
 pub const DEFAULT_KEEP_ALIVE_IDLE_TIMEOUT_MS: u32 = 60_000;
+/// Time that a client may take none of the bytes that wait for it.
+pub const DEFAULT_WRITE_STALL_TIMEOUT_MS: u32 = 60_000;
+/// After the last answer, the socket closes when the client has sent nothing for this time.
+pub const DEFAULT_FINISH_IDLE_TIMEOUT_MS: u32 = 2_000;
+pub const DEFAULT_FINISH_TOTAL_TIMEOUT_MS: u32 = 10_000;
+pub const DEFAULT_FINISH_MAX_BYTES: usize = 64 * 1024 * 1024;
 /// Time that a running request has after `stop()` to write the end of its answer.
 pub const DEFAULT_SHUTDOWN_DRAIN_MS: u32 = 10_000;
+/// Refused connections that may finish at the same time. Beyond that, a refused connection closes at once.
+const MAX_FINISHING_REFUSALS: u32 = 8;
 pub const READ_HEADER_BUF_BYTES: usize = 16 * 1024;
 const MAX_CHUNK_LINE_BYTES: usize = 4096;
 const MAX_CHUNK_TRAILER_BYTES: usize = READ_HEADER_BUF_BYTES;
@@ -41,7 +53,12 @@ pub const ServerConfig = struct {
     max_body_bytes: usize = DEFAULT_MAX_BODY_BYTES,
     head_read_timeout_ms: u32 = DEFAULT_HEAD_READ_TIMEOUT_MS,
     body_idle_timeout_ms: u32 = DEFAULT_BODY_IDLE_TIMEOUT_MS,
+    body_total_timeout_ms: u32 = DEFAULT_BODY_TOTAL_TIMEOUT_MS,
     keep_alive_idle_timeout_ms: u32 = DEFAULT_KEEP_ALIVE_IDLE_TIMEOUT_MS,
+    write_stall_timeout_ms: u32 = DEFAULT_WRITE_STALL_TIMEOUT_MS,
+    finish_idle_timeout_ms: u32 = DEFAULT_FINISH_IDLE_TIMEOUT_MS,
+    finish_total_timeout_ms: u32 = DEFAULT_FINISH_TOTAL_TIMEOUT_MS,
+    finish_max_bytes: usize = DEFAULT_FINISH_MAX_BYTES,
     sse_keep_alive_ms: u32 = openai.DEFAULT_SSE_KEEP_ALIVE_MS,
     shutdown_drain_ms: u32 = DEFAULT_SHUTDOWN_DRAIN_MS,
     api_key: ?[]const u8 = null,
@@ -51,6 +68,19 @@ pub const ServerConfig = struct {
     diag_footprint: diag.FootprintReader = diag.FootprintReader.system(),
     diag_sink: ?*diag.LogSink = null,
     prompt_logits_dump_enabled: bool = false,
+
+    fn connectionLimits(self: *const ServerConfig) connection.Limits {
+        return .{
+            .head_ms = self.head_read_timeout_ms,
+            .keep_alive_idle_ms = self.keep_alive_idle_timeout_ms,
+            .body_idle_ms = self.body_idle_timeout_ms,
+            .body_total_ms = self.body_total_timeout_ms,
+            .write_stall_ms = self.write_stall_timeout_ms,
+            .finish_idle_ms = self.finish_idle_timeout_ms,
+            .finish_total_ms = self.finish_total_timeout_ms,
+            .finish_max_bytes = self.finish_max_bytes,
+        };
+    }
 };
 
 const LiveConnection = struct {
@@ -76,6 +106,8 @@ pub const HttpServer = struct {
     mu: std.Io.Mutex = .init,
     cond: std.Io.Condition = .init,
     active_connections: u32 = 0,
+    /// Refused connections whose thread still sends the refusal or finishes.
+    active_refusals: u32 = 0,
     live_sockets: std.ArrayList(LiveConnection) = .empty,
     /// Set by `stop()`: when it passes, the sockets that are still open are shut down (`awake` clock).
     drain_deadline_ns: ?i128 = null,
@@ -143,66 +175,50 @@ pub const HttpServer = struct {
         retry_immediate,
         ignore_connection,
         backoff_transient,
-        fatal_listener,
+        log_and_backoff,
     };
 
-    /// Pure classifier for `accept(2)` errnos (#1822): distinguishes transient resource
-    /// exhaustion (`EMFILE`/`ENFILE`/`ENOBUFS`/`ENOMEM`) and per-connection aborts from
-    /// fatal listener errors so the accept loop never terminates permanently on FD exhaustion.
+    /// Pure classifier for `accept(2)` errnos (#1822, #1969). No errno ends the accept loop: only `stop()` does.
     pub fn classifyAcceptErrno(e: anytype) AcceptAction {
         return switch (e) {
             .INTR => .retry_immediate,
             .AGAIN, .CONNABORTED, .PROTO => .ignore_connection,
             .MFILE, .NFILE, .NOBUFS, .NOMEM => .backoff_transient,
-            else => .fatal_listener,
+            else => .log_and_backoff,
         };
     }
 
     const ACCEPT_BACKOFF_MS: i32 = 50;
+    /// The same error of the accept loop is logged again only after this time.
+    const ACCEPT_LOG_INTERVAL_NS: i128 = 60 * std.time.ns_per_s;
 
-    fn acceptNonBlocking(listen_fd: std.posix.fd_t) error{ TransientResourceExhausted, AcceptFailed }!?std.Io.net.Stream {
+    const Accepted = union(enum) {
+        client: std.posix.fd_t,
+        /// The client left, or another thread took it.
+        none,
+        /// The error to log, or null if the process is only short of resources.
+        failed: ?[]const u8,
+    };
+
+    /// The returned client socket is non-blocking, as `Connection` needs it.
+    fn acceptNonBlocking(listen_fd: std.posix.fd_t) Accepted {
         while (true) {
-            var storage: std.c.sockaddr.storage = std.mem.zeroes(std.c.sockaddr.storage);
-            var sa_len: std.c.socklen_t = @sizeOf(std.c.sockaddr.storage);
-            const rc = std.c.accept(listen_fd, @ptrCast(&storage), &sa_len);
+            const rc = std.c.accept(listen_fd, null, null);
             if (rc >= 0) {
                 const fd: std.posix.fd_t = @intCast(rc);
                 setFdCloexec(fd);
-                // macOS/BSD inherit O_NONBLOCK from the listening socket; restore blocking mode
-                // on the accepted client socket for `std.Io.net.Stream.reader/writer`.
-                setFdNonBlocking(fd, false) catch {
+                setFdNonBlocking(fd, true) catch {
                     _ = std.c.close(fd);
-                    return null;
+                    return .none;
                 };
-                const peer_addr: std.Io.net.IpAddress = switch (storage.family) {
-                    std.c.AF.INET => blk: {
-                        const sa_in: *const std.c.sockaddr.in = @ptrCast(&storage);
-                        break :blk .{ .ip4 = .{
-                            .bytes = @bitCast(sa_in.addr),
-                            .port = std.mem.bigToNative(u16, sa_in.port),
-                        } };
-                    },
-                    std.c.AF.INET6 => blk: {
-                        const sa_in6: *const std.c.sockaddr.in6 = @ptrCast(&storage);
-                        break :blk .{ .ip6 = .{
-                            .bytes = sa_in6.addr,
-                            .port = std.mem.bigToNative(u16, sa_in6.port),
-                            .flow = std.mem.bigToNative(u32, sa_in6.flowinfo),
-                            .interface = .{ .index = sa_in6.scope_id },
-                        } };
-                    },
-                    else => .{ .ip4 = .loopback(0) },
-                };
-                return .{ .socket = .{
-                    .handle = fd,
-                    .address = peer_addr,
-                } };
+                return .{ .client = fd };
             }
-            switch (classifyAcceptErrno(std.posix.errno(rc))) {
+            const e = std.posix.errno(rc);
+            switch (classifyAcceptErrno(e)) {
                 .retry_immediate => continue,
-                .ignore_connection => return null,
-                .backoff_transient => return error.TransientResourceExhausted,
-                .fatal_listener => return error.AcceptFailed,
+                .ignore_connection => return .none,
+                .backoff_transient => return .{ .failed = null },
+                .log_and_backoff => return .{ .failed = std.enums.tagName(@TypeOf(e), e) orelse "unknown error" },
             }
         }
     }
@@ -372,7 +388,7 @@ pub const HttpServer = struct {
     pub fn waitConnectionsDrained(self: *HttpServer) void {
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
-        while (self.active_connections > 0) {
+        while (self.active_connections + self.active_refusals > 0) {
             const deadline_ns = self.drain_deadline_ns orelse {
                 self.cond.waitUncancelable(self.io, &self.mu);
                 continue;
@@ -399,26 +415,35 @@ pub const HttpServer = struct {
     pub fn serve(self: *HttpServer) void {
         const listen_fd = self.listener.socket.handle;
         const wake_rfd = self.wake_fds[0];
+        var logged_error: []const u8 = "";
+        var logged_ns: i128 = 0;
 
         while (!self.shutting_down.load(.acquire)) {
             var pfds = [_]std.posix.pollfd{
                 .{ .fd = listen_fd, .events = std.posix.POLL.IN, .revents = 0 },
                 .{ .fd = wake_rfd, .events = std.posix.POLL.IN, .revents = 0 },
             };
-            const ready = std.posix.poll(&pfds, -1) catch |err| switch (err) {
-                error.SystemResources => continue,
-                else => break,
-            };
-            if (self.shutting_down.load(.acquire)) break;
-            if (ready <= 0) continue;
-            if ((pfds[1].revents & (std.posix.POLL.IN | std.posix.POLL.HUP | std.posix.POLL.ERR)) != 0) {
+            const accepted: Accepted = if (std.posix.poll(&pfds, -1)) |_| blk: {
                 if (self.shutting_down.load(.acquire)) break;
-            }
-            if ((pfds[0].revents & (std.posix.POLL.ERR | std.posix.POLL.NVAL)) != 0) break;
-            if ((pfds[0].revents & std.posix.POLL.IN) == 0) continue;
+                if (pfds[0].revents == 0) continue;
+                const got = acceptNonBlocking(listen_fd);
+                // The listener reports an error and `accept` does not name it.
+                if (got == .none and (pfds[0].revents & std.posix.POLL.IN) == 0) break :blk .{ .failed = "listener error" };
+                break :blk got;
+            } else |err| .{ .failed = if (err == error.SystemResources) null else @errorName(err) };
 
-            const stream = (acceptNonBlocking(listen_fd) catch |err| switch (err) {
-                error.TransientResourceExhausted => {
+            const fd = switch (accepted) {
+                .client => |fd| fd,
+                .none => continue,
+                .failed => |name_opt| {
+                    if (name_opt) |name| {
+                        const now_ns = std.Io.Clock.awake.now(self.io).nanoseconds;
+                        if (!std.mem.eql(u8, name, logged_error) or now_ns - logged_ns >= ACCEPT_LOG_INTERVAL_NS) {
+                            logged_error = name;
+                            logged_ns = now_ns;
+                            self.logSink().writeNote(self.io, "cannot accept a connection ({s}); trying again", .{name});
+                        }
+                    }
                     // Back off briefly while polling only `wake_rfd` so the accept loop does not
                     // busy-spin on the readable listener socket while still reacting immediately to `stop()`.
                     var wake_pfd = [_]std.posix.pollfd{
@@ -427,41 +452,76 @@ pub const HttpServer = struct {
                     _ = std.posix.poll(&wake_pfd, ACCEPT_BACKOFF_MS) catch {};
                     continue;
                 },
-                error.AcceptFailed => break,
-            }) orelse continue;
-
-            const max_conn = @max(self.config.max_connections, 1);
-            const fd = stream.socket.handle;
-
-            self.mu.lockUncancelable(self.io);
-            if (self.shutting_down.load(.acquire)) {
-                self.mu.unlock(self.io);
-                sendQuick503AndClose(self.io, stream, "server is shutting down");
-                continue;
-            }
-            if (self.active_connections >= max_conn) {
-                self.mu.unlock(self.io);
-                sendQuick503AndClose(self.io, stream, "too many concurrent connections");
-                continue;
-            }
-            self.live_sockets.append(self.allocator, .{ .fd = fd }) catch {
-                self.mu.unlock(self.io);
-                sendQuick503AndClose(self.io, stream, "out of memory tracking connection");
-                continue;
             };
-            self.active_connections += 1;
-            self.mu.unlock(self.io);
 
-            const t = std.Thread.spawn(.{}, connectionThreadMain, .{ self, stream }) catch {
+            if (self.admit(fd)) |reason| {
+                self.refuse(fd, reason);
+                continue;
+            }
+            const t = std.Thread.spawn(.{}, connectionThreadMain, .{ self, fd }) catch {
                 self.unregisterSocket(fd);
-                stream.close(self.io);
                 self.releaseConnection();
+                self.refuse(fd, "cannot start a thread for the connection");
                 continue;
             };
             t.detach();
         }
         self.closeListenerOnce();
         self.waitConnectionsDrained();
+    }
+
+    fn logSink(self: *HttpServer) *diag.LogSink {
+        return self.config.diag_sink orelse &self.default_diag_sink;
+    }
+
+    /// Takes a slot for the connection, or returns the reason to refuse it.
+    fn admit(self: *HttpServer, fd: std.posix.fd_t) ?[]const u8 {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        if (self.shutting_down.load(.acquire)) return "server is shutting down";
+        if (self.active_connections >= @max(self.config.max_connections, 1)) return "too many concurrent connections";
+        self.live_sockets.append(self.allocator, .{ .fd = fd }) catch return "out of memory tracking connection";
+        self.active_connections += 1;
+        return null;
+    }
+
+    /// Answers a connection that has no slot. A thread of its own finishes it, so the accept loop never waits for the
+    /// client. Beyond `MAX_FINISHING_REFUSALS` the connection closes right after the answer, as an overload limit.
+    fn refuse(self: *HttpServer, fd: std.posix.fd_t, reason: []const u8) void {
+        if (self.admitRefusal(fd)) {
+            if (std.Thread.spawn(.{}, refusalThreadMain, .{ self, fd, reason })) |t| {
+                t.detach();
+                return;
+            } else |_| {
+                self.unregisterSocket(fd);
+                self.releaseRefusal();
+            }
+        }
+        var limits = self.config.connectionLimits();
+        limits.write_stall_ms = 0;
+        var write_buf: [512]u8 = undefined;
+        var conn = Connection.init(fd, self.io, limits, null, &.{}, &write_buf);
+        writeErrorAnswer(&conn.writer, "503 Service Unavailable", reason, "server_error", "\"server_busy\"");
+        conn.close();
+    }
+
+    fn admitRefusal(self: *HttpServer, fd: std.posix.fd_t) bool {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        if (self.active_refusals >= MAX_FINISHING_REFUSALS) return false;
+        self.live_sockets.append(self.allocator, .{ .fd = fd, .reading = false }) catch return false;
+        self.active_refusals += 1;
+        return true;
+    }
+
+    fn refusalThreadMain(self: *HttpServer, fd: std.posix.fd_t, reason: []const u8) void {
+        var write_buf: [512]u8 = undefined;
+        var conn = Connection.init(fd, self.io, self.config.connectionLimits(), null, &.{}, &write_buf);
+        writeErrorAnswer(&conn.writer, "503 Service Unavailable", reason, "server_error", "\"server_busy\"");
+        conn.finish();
+        self.unregisterSocket(fd);
+        conn.close();
+        self.releaseRefusal();
     }
 
     fn unregisterSocket(self: *HttpServer, fd: std.posix.fd_t) void {
@@ -476,7 +536,8 @@ pub const HttpServer = struct {
     }
 
     /// Says whether the connection waits for request bytes. A wait that starts after `stop()` ends at once.
-    fn setReading(self: *HttpServer, fd: std.posix.fd_t, reading: bool) void {
+    fn setReading(ctx: *anyopaque, fd: std.posix.fd_t, reading: bool) void {
+        const self: *HttpServer = @ptrCast(@alignCast(ctx));
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
         for (self.live_sockets.items) |*conn| {
@@ -491,7 +552,18 @@ pub const HttpServer = struct {
         const io = self.io;
         self.mu.lockUncancelable(io);
         self.active_connections -= 1;
-        if (self.active_connections == 0) {
+        if (self.active_connections + self.active_refusals == 0) {
+            self.cond.broadcast(io);
+        }
+        self.mu.unlock(io);
+    }
+
+    /// Like `releaseConnection`, for a refused connection.
+    fn releaseRefusal(self: *HttpServer) void {
+        const io = self.io;
+        self.mu.lockUncancelable(io);
+        self.active_refusals -= 1;
+        if (self.active_connections + self.active_refusals == 0) {
             self.cond.broadcast(io);
         }
         self.mu.unlock(io);
@@ -541,67 +613,59 @@ pub const HttpServer = struct {
         };
     }
 
-    fn connectionThreadMain(self: *HttpServer, stream: std.Io.net.Stream) void {
-        const fd = stream.socket.handle;
-        defer {
-            self.unregisterSocket(fd);
-            stream.close(self.io);
-            self.releaseConnection();
-        }
-
+    fn connectionThreadMain(self: *HttpServer, fd: std.posix.fd_t) void {
         var read_buf: [READ_HEADER_BUF_BYTES]u8 = undefined;
         var write_buf: [16 * 1024]u8 = undefined;
-        var deadline_reader = ConnectionReadDeadline.init(
-            self,
-            fd,
-            self.io,
-            &read_buf,
-            self.config.head_read_timeout_ms,
-            self.config.body_idle_timeout_ms,
-            self.config.keep_alive_idle_timeout_ms,
-        );
-        var sw = stream.writer(self.io, &write_buf);
-        var http_srv = std.http.Server.init(&deadline_reader.interface, &sw.interface);
-
-        var is_keep_alive = false;
-        while (!self.shutting_down.load(.acquire)) {
-            deadline_reader.beginRequestHead(is_keep_alive);
-            var req = http_srv.receiveHead() catch |err| {
-                deadline_reader.endRequestRead();
-                switch (err) {
-                    error.HttpConnectionClosing => return,
-                    error.HttpHeadersOversize => {
-                        sendHeadErrorAndClose(&sw.interface, fd, "431 Request Header Fields Too Large", "headers too large");
-                        return;
-                    },
-                    error.HttpHeadersInvalid => {
-                        sendHeadErrorAndClose(&sw.interface, fd, "400 Bad Request", "malformed HTTP request");
-                        return;
-                    },
-                    else => {
-                        if (deadline_reader.timeout_kind == .head) {
-                            sendHeadErrorAndClose(&sw.interface, fd, "408 Request Timeout", "request header read timed out");
-                        }
-                        return;
-                    },
-                }
-            };
-            // Head complete: disarm the head deadline immediately so bodyless requests
-            // and downstream prefill/decode/streaming run without a read timeout.
-            deadline_reader.endRequestRead();
-
-            self.handleRequest(&req, &deadline_reader, fd);
-            if (!req.head.keep_alive) return;
-            is_keep_alive = true;
+        const hook: connection.WaitHook = .{ .ctx = @ptrCast(self), .set_waiting_fn = setReading };
+        var conn = Connection.init(fd, self.io, self.config.connectionLimits(), hook, &read_buf, &write_buf);
+        switch (self.serveRequests(&conn)) {
+            .after_last_answer => conn.finish(),
+            .without_answer => {},
         }
+        self.unregisterSocket(fd);
+        conn.close();
+        self.releaseConnection();
     }
 
-    fn handleRequest(
-        self: *HttpServer,
-        req: *std.http.Server.Request,
-        deadline_reader: *ConnectionReadDeadline,
-        client_fd: std.posix.fd_t,
-    ) void {
+    const ConnectionEnd = enum {
+        /// The last thing on the connection is an answer, which the client must be able to take.
+        after_last_answer,
+        /// The client left or sent no request in time, so there is nothing to finish.
+        without_answer,
+    };
+
+    /// Serves the requests of one connection, one after the other. Only says how the connection ends: `finish()` and
+    /// the close follow in `connectionThreadMain` for every path.
+    fn serveRequests(self: *HttpServer, conn: *Connection) ConnectionEnd {
+        var http_srv = std.http.Server.init(&conn.reader, &conn.writer);
+        var is_keep_alive = false;
+        while (!self.shutting_down.load(.acquire)) {
+            conn.beginRequestHead(is_keep_alive);
+            const head_result = http_srv.receiveHead();
+            // The head is complete or failed: from here a long prefill or stream runs without a read limit.
+            conn.beginAnswer();
+            var req = head_result catch |err| {
+                const status_line: []const u8, const message: []const u8 = switch (err) {
+                    error.HttpConnectionClosing => return .without_answer,
+                    error.HttpHeadersOversize => .{ "431 Request Header Fields Too Large", "headers too large" },
+                    error.HttpHeadersInvalid => .{ "400 Bad Request", "malformed HTTP request" },
+                    else => blk: {
+                        if (conn.timeout_kind != .head) return .without_answer;
+                        break :blk .{ "408 Request Timeout", "request header read timed out" };
+                    },
+                };
+                writeErrorAnswer(&conn.writer, status_line, message, "invalid_request_error", "null");
+                return .after_last_answer;
+            };
+
+            self.handleRequest(&req, conn);
+            if (!req.head.keep_alive) return .after_last_answer;
+            is_keep_alive = true;
+        }
+        return if (is_keep_alive) .after_last_answer else .without_answer;
+    }
+
+    fn handleRequest(self: *HttpServer, req: *std.http.Server.Request, conn: *Connection) void {
         const t_start_ns = self.config.diag_clock.nowNs(self.io);
         const t_start_wall_ns = std.Io.Clock.awake.now(self.io).nanoseconds;
         var arena_impl = std.heap.ArenaAllocator.init(self.allocator);
@@ -756,7 +820,7 @@ pub const HttpServer = struct {
             .t_start_wall_ns = t_start_wall_ns,
             .clock = self.config.diag_clock,
             .footprint = self.config.diag_footprint,
-            .sink = self.config.diag_sink orelse &self.default_diag_sink,
+            .sink = self.logSink(),
             .sse_keep_alive_ms = self.config.sse_keep_alive_ms,
         };
 
@@ -770,7 +834,7 @@ pub const HttpServer = struct {
                 });
                 return;
             }
-            const body = readBodyOrRespond(req, deadline_reader, arena, request_body, self.config.max_body_bytes, client_fd) orelse return;
+            const body = readBodyOrRespond(req, conn, arena, request_body, self.config.max_body_bytes) orelse return;
             openai.handleTokenize(req, arena, self.tok, body);
             return;
         }
@@ -785,10 +849,10 @@ pub const HttpServer = struct {
                 });
                 return;
             }
-            const body = readBodyOrRespond(req, deadline_reader, arena, request_body, self.config.max_body_bytes, client_fd) orelse return;
+            const body = readBodyOrRespond(req, conn, arena, request_body, self.config.max_body_bytes) orelse return;
             var comp_diag = diag_ctx;
             comp_diag.t_after_body_wall_ns = std.Io.Clock.awake.now(self.io).nanoseconds;
-            openai.handleCompletions(req, self.io, arena, self.allocator, self.host, self.tok, body, self.config.sampling_defaults, self.tracker(client_fd), comp_diag, self.config.prompt_logits_dump_enabled);
+            openai.handleCompletions(req, self.io, arena, self.allocator, self.host, self.tok, body, self.config.sampling_defaults, self.tracker(conn.fd), comp_diag, self.config.prompt_logits_dump_enabled);
             return;
         }
 
@@ -814,10 +878,10 @@ pub const HttpServer = struct {
                     return;
                 },
             };
-            const body = readBodyOrRespond(req, deadline_reader, arena, request_body, self.config.max_body_bytes, client_fd) orelse return;
+            const body = readBodyOrRespond(req, conn, arena, request_body, self.config.max_body_bytes) orelse return;
             var chat_diag = diag_ctx;
             chat_diag.t_after_body_wall_ns = std.Io.Clock.awake.now(self.io).nanoseconds;
-            chat_completions.handleChatCompletions(req, self.io, arena, self.allocator, self.host, self.tok, chat_tpl, body, self.config.sampling_defaults, self.tracker(client_fd), chat_diag);
+            chat_completions.handleChatCompletions(req, self.io, arena, self.allocator, self.host, self.tok, chat_tpl, body, self.config.sampling_defaults, self.tracker(conn.fd), chat_diag);
             return;
         }
 
@@ -859,159 +923,20 @@ const BodyReadError = error{
     OutOfMemory,
 };
 
-fn sendHeadErrorAndClose(w: *std.Io.Writer, fd: std.posix.fd_t, status_line: []const u8, message: []const u8) void {
-    var body_buf: [256]u8 = undefined;
-    const body = std.fmt.bufPrint(
-        &body_buf,
-        "{{\"error\":{{\"message\":\"{s}\",\"type\":\"invalid_request_error\",\"param\":null,\"code\":null}}}}\n",
-        .{message},
-    ) catch return;
+/// Writes an error answer for a connection that has no parsed request. `code_json` is a JSON value.
+/// A client that does not take it is the business of `Connection`, which remembers the failed write.
+fn writeErrorAnswer(w: *std.Io.Writer, status_line: []const u8, message: []const u8, err_type: []const u8, code_json: []const u8) void {
+    const body_fmt = "{{\"error\":{{\"message\":\"{s}\",\"type\":\"{s}\",\"param\":null,\"code\":{s}}}}}\n";
+    const body_args = .{ message, err_type, code_json };
     w.print(
         "HTTP/1.1 {s}\r\n" ++
             "content-type: application/json\r\n" ++
             "connection: close\r\n" ++
-            "content-length: {d}\r\n\r\n{s}",
-        .{ status_line, body.len, body },
-    ) catch {};
-    w.flush() catch {};
-    gracefulHalfClose(fd);
+            "content-length: {d}\r\n\r\n" ++ body_fmt,
+        .{ status_line, std.fmt.count(body_fmt, body_args) } ++ body_args,
+    ) catch return;
+    w.flush() catch return;
 }
-
-const ReaderLimit = @FieldType(std.Io.Reader.Limited, "remaining");
-
-/// Single owner for per-connection HTTP read time limits (#1839):
-/// - `awaiting_first_byte`: waits for the first byte of a fresh or idle keep-alive request;
-///   timing out before any byte arrives closes silently (`timeout_kind = .idle`).
-/// - `head_total`: once >= 1 byte of a request arrives, bounds total time to finish the
-///   request head (`DEFAULT_HEAD_READ_TIMEOUT_MS`); timing out sends `408` and closes.
-/// - `body_idle`: bounds idle pauses between body bytes (`DEFAULT_BODY_IDLE_TIMEOUT_MS`)
-///   for both chunked and `Content-Length` bodies; timing out sends `408` and closes.
-/// - `unlimited`: active once the request is completely read so long prefills or slow
-///   streaming responses are never interrupted.
-/// It also tells the server when the connection waits for request bytes, so that `stop()` closes
-/// only those connections at once (#1913).
-const ConnectionReadDeadline = struct {
-    const Phase = union(enum) {
-        awaiting_first_byte: u32,
-        head_total: i128,
-        body_idle: u32,
-        unlimited,
-    };
-
-    const TimeoutKind = enum { none, idle, head, body };
-
-    server: *HttpServer,
-    fd: std.posix.fd_t,
-    io: std.Io,
-    head_timeout_ms: u32,
-    body_idle_timeout_ms: u32,
-    keep_alive_idle_timeout_ms: u32,
-    phase: Phase = .unlimited,
-    timeout_kind: TimeoutKind = .none,
-    interface: std.Io.Reader,
-
-    fn init(
-        server: *HttpServer,
-        fd: std.posix.fd_t,
-        io: std.Io,
-        buffer: []u8,
-        head_timeout_ms: u32,
-        body_idle_timeout_ms: u32,
-        keep_alive_idle_timeout_ms: u32,
-    ) ConnectionReadDeadline {
-        return .{
-            .server = server,
-            .fd = fd,
-            .io = io,
-            .head_timeout_ms = head_timeout_ms,
-            .body_idle_timeout_ms = body_idle_timeout_ms,
-            .keep_alive_idle_timeout_ms = keep_alive_idle_timeout_ms,
-            .phase = .unlimited,
-            .timeout_kind = .none,
-            .interface = .{
-                .vtable = &.{ .stream = stream },
-                .buffer = buffer,
-                .seek = 0,
-                .end = 0,
-            },
-        };
-    }
-
-    fn nowNs(self: *const ConnectionReadDeadline) i128 {
-        return std.Io.Clock.awake.now(self.io).nanoseconds;
-    }
-
-    fn beginRequestHead(self: *ConnectionReadDeadline, is_keep_alive: bool) void {
-        self.server.setReading(self.fd, true);
-        self.timeout_kind = .none;
-        if (self.interface.bufferedLen() > 0) {
-            self.phase = .{ .head_total = self.nowNs() + @as(i128, self.head_timeout_ms) * std.time.ns_per_ms };
-        } else {
-            self.phase = .{ .awaiting_first_byte = if (is_keep_alive) self.keep_alive_idle_timeout_ms else self.head_timeout_ms };
-        }
-    }
-
-    fn beginRequestBody(self: *ConnectionReadDeadline) void {
-        self.server.setReading(self.fd, true);
-        self.timeout_kind = .none;
-        self.phase = .{ .body_idle = self.body_idle_timeout_ms };
-    }
-
-    fn endRequestRead(self: *ConnectionReadDeadline) void {
-        self.server.setReading(self.fd, false);
-        self.phase = .unlimited;
-    }
-
-    fn stream(r: *std.Io.Reader, w: *std.Io.Writer, limit: ReaderLimit) std.Io.Reader.StreamError!usize {
-        const self: *ConnectionReadDeadline = @alignCast(@fieldParentPtr("interface", r));
-        const dst = limit.slice(try w.writableSliceGreedy(1));
-        if (dst.len == 0) return 0;
-
-        while (true) {
-            const poll_ms: i32 = switch (self.phase) {
-                .unlimited => -1,
-                .awaiting_first_byte => |ms| @intCast(@min(ms, @as(u32, std.math.maxInt(i32)))),
-                .body_idle => |ms| @intCast(@min(ms, @as(u32, std.math.maxInt(i32)))),
-                .head_total => |deadline_ns| blk: {
-                    const rem_ns = deadline_ns - self.nowNs();
-                    if (rem_ns <= 0) {
-                        self.timeout_kind = .head;
-                        return error.ReadFailed;
-                    }
-                    const rem_ms = @divFloor(rem_ns + std.time.ns_per_ms - 1, std.time.ns_per_ms);
-                    break :blk @intCast(@min(rem_ms, @as(i128, std.math.maxInt(i32))));
-                },
-            };
-
-            var pfd = [_]std.posix.pollfd{
-                .{ .fd = self.fd, .events = std.posix.POLL.IN, .revents = 0 },
-            };
-            const ready = std.posix.poll(&pfd, poll_ms) catch return error.ReadFailed;
-            if (ready == 0) {
-                self.timeout_kind = switch (self.phase) {
-                    .awaiting_first_byte => .idle,
-                    .head_total => .head,
-                    .body_idle => .body,
-                    .unlimited => continue,
-                };
-                return error.ReadFailed;
-            }
-
-            const rc = std.c.read(self.fd, dst.ptr, dst.len);
-            if (rc > 0) {
-                const n: usize = @intCast(rc);
-                w.advance(n);
-                if (self.phase == .awaiting_first_byte) {
-                    self.phase = .{ .head_total = self.nowNs() + @as(i128, self.head_timeout_ms) * std.time.ns_per_ms };
-                }
-                return n;
-            }
-            if (rc == 0) return error.EndOfStream;
-            if (std.posix.errno(rc) == .INTR) continue;
-            return error.ReadFailed;
-        }
-    }
-};
 
 const RequestBody = union(enum) {
     none,
@@ -1036,22 +961,21 @@ fn takeRequestBody(req: *std.http.Server.Request) RequestBody {
 
 fn readBodyOrRespond(
     req: *std.http.Server.Request,
-    deadline_reader: *ConnectionReadDeadline,
+    conn: *Connection,
     arena: Allocator,
     request_body: RequestBody,
     max_body_bytes: usize,
-    client_fd: std.posix.fd_t,
 ) ?[]u8 {
-    deadline_reader.beginRequestBody();
-    defer deadline_reader.endRequestRead();
-    return readBodyBounded(req, arena, request_body, max_body_bytes) catch |err| {
-        if (err == error.ReadFailed and deadline_reader.timeout_kind == .body) {
+    conn.beginRequestBody();
+    const body_result = readBodyBounded(req, arena, request_body, max_body_bytes);
+    conn.beginAnswer();
+    return body_result catch |err| {
+        if (err == error.ReadFailed and conn.timeout_kind == .body) {
             openai.respondError(req, arena, .{
                 .status = .request_timeout,
                 .message = "request body read timed out",
                 .err_type = "invalid_request_error",
             });
-            gracefulHalfClose(client_fd);
             return null;
         }
         switch (err) {
@@ -1081,7 +1005,6 @@ fn readBodyOrRespond(
                 .err_type = "invalid_request_error",
             }),
         }
-        gracefulHalfClose(client_fd);
         return null;
     };
 }
@@ -1294,37 +1217,4 @@ fn readBodyBounded(
         return error.ReadFailed;
     }
     return out.items;
-}
-
-fn gracefulHalfClose(fd: std.posix.fd_t) void {
-    // Half-close write side (FIN) and briefly drain buffered client bytes so the kernel
-    // does not emit TCP RST on close() and discard an in-flight 431/503 response.
-    _ = std.c.shutdown(fd, std.posix.SHUT.WR);
-    var drain: [4096]u8 = undefined;
-    var rounds: usize = 0;
-    while (rounds < 8) : (rounds += 1) {
-        var pfd = [_]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 }};
-        const ready = std.posix.poll(&pfd, 10) catch break;
-        if (ready <= 0) break;
-        const n = std.c.read(fd, &drain, drain.len);
-        if (n <= 0) break;
-    }
-}
-
-fn sendQuick503AndClose(io: std.Io, stream: std.Io.net.Stream, reason: []const u8) void {
-    defer stream.close(io);
-    var wbuf: [512]u8 = undefined;
-    var sw = stream.writer(io, &wbuf);
-    var body_buf: [256]u8 = undefined;
-    const body = std.fmt.bufPrint(
-        &body_buf,
-        "{{\"error\":{{\"message\":\"{s}\",\"type\":\"server_error\",\"param\":null,\"code\":\"server_busy\"}}}}\n",
-        .{reason},
-    ) catch return;
-    sw.interface.print(
-        "HTTP/1.1 503 Service Unavailable\r\ncontent-type: application/json\r\nconnection: close\r\ncontent-length: {d}\r\n\r\n{s}",
-        .{ body.len, body },
-    ) catch return;
-    sw.interface.flush() catch {};
-    gracefulHalfClose(stream.socket.handle);
 }
