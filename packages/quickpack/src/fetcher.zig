@@ -2423,22 +2423,11 @@ fn readNoticesFileOptional(allocator: Allocator, path: []const u8) fsopen.Error!
     });
 }
 
-/// Writes `data` to `path` via `writeNoticesFile` only when the existing regular file is
-/// missing or differs byte-for-byte (preserving mtime on no-op refreshes). Symlinks and
-/// non-regular files fail closed without touching the target.
-pub fn writeFileIfChanged(allocator: Allocator, path: []const u8, data: []const u8) fsopen.Error!bool {
-    const existing = try readNoticesFileOptional(allocator, path);
-    defer if (existing) |e| allocator.free(e);
-    if (existing) |cur| {
-        if (std.mem.eql(u8, cur, data)) return false;
-    }
-    try writeNoticesFile(allocator, path, data);
-    return true;
-}
-
 pub const AttributionSyncResult = struct {
     notices_written: bool = false,
     citations_written: bool = false,
+    /// The file that the sync works on, so the one that a returned error is about.
+    file: []const u8 = license.NOTICES_FILE,
 };
 
 fn joinProjectRootFileAlloc(allocator: Allocator, project_root: []const u8, fname: []const u8) Allocator.Error![]u8 {
@@ -2452,6 +2441,7 @@ fn joinProjectRootFileAlloc(allocator: Allocator, project_root: []const u8, fnam
 /// - When `entries.len > 0`, generates both files deterministically and writes each only when changed.
 /// - When `entries.len == 0`, updates an existing regular file to the canonical empty form
 ///   (and leaves absent files absent unless `create_if_empty` is true).
+/// Both texts are made and both files are read before the first write. After an error, `res` tells what was written.
 pub fn syncProjectAttributionFiles(
     allocator: Allocator,
     io: std.Io,
@@ -2462,63 +2452,45 @@ pub fn syncProjectAttributionFiles(
     st_opt: ?*const store.Store,
     entries: []const manifest.LockEntry,
     create_if_empty: bool,
-) !AttributionSyncResult {
+    res: *AttributionSyncResult,
+) !void {
+    res.* = .{};
     const notices_path = try joinProjectRootFileAlloc(allocator, project_root, license.NOTICES_FILE);
     defer allocator.free(notices_path);
     const citations_path = try joinProjectRootFileAlloc(allocator, project_root, license.CITATIONS_FILE);
     defer allocator.free(citations_path);
 
-    var res: AttributionSyncResult = .{};
+    const old_notices = try readNoticesFileOptional(allocator, notices_path);
+    defer if (old_notices) |old| allocator.free(old);
+    const new_notices: ?[]u8 = if (entries.len > 0)
+        try manifest.generateNoticesForEntries(allocator, io, st_opt orelse return error.NotInstalled, project_name, project_version, entries)
+    else if (old_notices != null or create_if_empty)
+        try license.generateNoticesEmpty(allocator, project_name, project_version)
+    else
+        null;
+    defer if (new_notices) |new| allocator.free(new);
 
-    if (entries.len == 0) {
-        const existing_notices = try readNoticesFileOptional(allocator, notices_path);
-        defer if (existing_notices) |e| allocator.free(e);
-        if (existing_notices != null or create_if_empty) {
-            const expected = try license.generateNoticesEmpty(allocator, project_name, project_version);
-            defer allocator.free(expected);
-            if (existing_notices == null or !std.mem.eql(u8, existing_notices.?, expected)) {
-                try writeNoticesFile(allocator, notices_path, expected);
-                res.notices_written = true;
-            }
-        }
+    res.file = license.CITATIONS_FILE;
+    const old_citations = try readNoticesFileOptional(allocator, citations_path);
+    defer if (old_citations) |old| allocator.free(old);
+    const new_citations: ?[]u8 = if (entries.len > 0)
+        try manifest.generateCitationsForEntries(allocator, io, st_opt.?, project_name, project_version, manifest_opt, entries)
+    else if (old_citations != null or create_if_empty)
+        try license.generateCitationsEmpty(allocator, project_name, project_version)
+    else
+        null;
+    defer if (new_citations) |new| allocator.free(new);
 
-        const existing_citations = try readNoticesFileOptional(allocator, citations_path);
-        defer if (existing_citations) |e| allocator.free(e);
-        if (existing_citations != null or create_if_empty) {
-            const expected = try license.generateCitationsEmpty(allocator, project_name, project_version);
-            defer allocator.free(expected);
-            if (existing_citations == null or !std.mem.eql(u8, existing_citations.?, expected)) {
-                try writeNoticesFile(allocator, citations_path, expected);
-                res.citations_written = true;
-            }
-        }
-        return res;
-    }
-
-    const st = st_opt orelse return error.NotInstalled;
-    const notices_md = try manifest.generateNoticesForEntries(
-        allocator,
-        io,
-        st,
-        project_name,
-        project_version,
-        entries,
-    );
-    defer allocator.free(notices_md);
-    const citations_md = try manifest.generateCitationsForEntries(
-        allocator,
-        io,
-        st,
-        project_name,
-        project_version,
-        manifest_opt,
-        entries,
-    );
-    defer allocator.free(citations_md);
-
-    res.notices_written = try writeFileIfChanged(allocator, notices_path, notices_md);
-    res.citations_written = try writeFileIfChanged(allocator, citations_path, citations_md);
-    return res;
+    if (new_notices) |new| if (old_notices == null or !std.mem.eql(u8, old_notices.?, new)) {
+        res.file = license.NOTICES_FILE;
+        try writeNoticesFile(allocator, notices_path, new);
+        res.notices_written = true;
+    };
+    if (new_citations) |new| if (old_citations == null or !std.mem.eql(u8, old_citations.?, new)) {
+        res.file = license.CITATIONS_FILE;
+        try writeNoticesFile(allocator, citations_path, new);
+        res.citations_written = true;
+    };
 }
 
 pub fn makeUniqueStagingDirIn(
@@ -14564,7 +14536,7 @@ test "error-path: openGenerationWriteLinksLater, openGenerationWrite, openGenera
     try std.testing.expect(runs >= 2);
 }
 
-test "error-path: readNoticesFileOptional, writeFileIfChanged, joinProjectRootFileAlloc, syncProjectAttributionFiles" {
+test "error-path: readNoticesFileOptional, joinProjectRootFileAlloc, syncProjectAttributionFiles" {
     const qsgate = @import("qsgate");
     const gpa = std.testing.allocator;
     const io = std.testing.io;
@@ -14576,9 +14548,7 @@ test "error-path: readNoticesFileOptional, writeFileIfChanged, joinProjectRootFi
     const out_file = try std.fmt.allocPrint(gpa, "{s}/sample.md", .{root_abs});
     defer gpa.free(out_file);
 
-    try std.testing.expect(try writeFileIfChanged(gpa, out_file, "hello\n"));
-    try std.testing.expect(!(try writeFileIfChanged(gpa, out_file, "hello\n")));
-    try std.testing.expect(try writeFileIfChanged(gpa, out_file, "updated\n"));
+    try writeNoticesFile(gpa, out_file, "updated\n");
     const read_back = (try readNoticesFileOptional(gpa, out_file)).?;
     defer gpa.free(read_back);
     try std.testing.expectEqualStrings("updated\n", read_back);
@@ -14606,16 +14576,34 @@ test "error-path: readNoticesFileOptional, writeFileIfChanged, joinProjectRootFi
             a.free(joined);
             const cur = try readNoticesFileOptional(a, file_p);
             if (cur) |c| a.free(c);
-            _ = try writeFileIfChanged(a, file_p, "updated\n");
-            _ = try syncProjectAttributionFiles(a, io_h, proj_root, "demo", "0.1.0", null, null, &.{}, true);
+            var res: AttributionSyncResult = .{};
+            try syncProjectAttributionFiles(a, io_h, proj_root, "demo", "0.1.0", null, null, &.{}, true, &res);
             var ost = try store.Store.openRoot(a, st_abs);
             defer ost.deinit(a);
             const st = switch (ost) {
                 .ok => |*s| s,
                 else => return error.IoFailed,
             };
-            _ = try syncProjectAttributionFiles(a, io_h, proj_root, "demo", "0.1.0", null, st, ents, false);
+            try syncProjectAttributionFiles(a, io_h, proj_root, "demo", "0.1.0", null, st, ents, false, &res);
         }
     }.body, .{ io, root_abs, out_file, store_abs, lf.entries.items });
     try std.testing.expect(runs >= 2);
+
+    // Files that are right already are not written again.
+    var opened_store = try store.Store.openRoot(gpa, store_abs);
+    defer opened_store.deinit(gpa);
+    var res: AttributionSyncResult = .{};
+    try syncProjectAttributionFiles(gpa, io, root_abs, "demo", "0.1.0", null, &opened_store.ok, lf.entries.items, false, &res);
+    try std.testing.expect(!res.notices_written and !res.citations_written);
+
+    // A file that cannot be read stops the sync before the other one is written, and is named.
+    try tmp.dir.writeFile(io, .{ .sub_path = license.NOTICES_FILE, .data = "old\n" });
+    try tmp.dir.deleteFile(io, license.CITATIONS_FILE);
+    try tmp.dir.symLink(io, "sample.md", license.CITATIONS_FILE, .{});
+    try std.testing.expectError(fsopen.Error.IsSymlink, syncProjectAttributionFiles(gpa, io, root_abs, "demo", "0.1.0", null, &opened_store.ok, lf.entries.items, false, &res));
+    try std.testing.expectEqualStrings(license.CITATIONS_FILE, res.file);
+    try std.testing.expect(!res.notices_written);
+    const kept = try tmp.dir.readFileAlloc(io, license.NOTICES_FILE, gpa, .limited(1024));
+    defer gpa.free(kept);
+    try std.testing.expectEqualStrings("old\n", kept);
 }

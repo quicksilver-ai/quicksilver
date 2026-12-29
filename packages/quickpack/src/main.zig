@@ -3038,7 +3038,9 @@ fn validatePublishPackage(
         if (!check_only and gate.blocked_count == 0 and gate.missing_count == 0 and !gate.store_mismatch and
             (gate.notices_mismatch or gate.citations_mismatch))
         {
-            if (fetcher.syncProjectAttributionFiles(
+            try publish_release.checkAttributionFilesCommitted(allocator, io, worktree_pkg_dir, tool_env);
+            var sync_res: fetcher.AttributionSyncResult = .{};
+            fetcher.syncProjectAttributionFiles(
                 allocator,
                 io,
                 worktree_pkg_dir,
@@ -3048,28 +3050,33 @@ fn validatePublishPackage(
                 pst,
                 pub_entries,
                 false,
-            )) |sync_res| {
-                if (sync_res.notices_written or sync_res.citations_written) {
-                    const next_step: []const u8 = if (source_archive_path != null)
-                        "commit the updated file(s), rebuild --source-archive, and re-run `qpk publish --apply`"
-                    else
-                        "commit the updated file(s) and re-run `qpk publish --apply`";
-                    std.debug.print(
-                        "qpk publish: refreshed{s}{s} in '{s}'; {s}\n",
-                        .{
-                            if (sync_res.notices_written) " THIRD_PARTY_NOTICES.md" else "",
-                            if (sync_res.citations_written) " CITATIONS.md" else "",
-                            worktree_pkg_dir,
-                            next_step,
-                        },
-                    );
-                }
-            } else |sync_err| {
+                &sync_res,
+            ) catch |sync_err| {
                 std.debug.print(
-                    "qpk publish: could not auto-refresh attribution files in '{s}' ({s})\n",
-                    .{ worktree_pkg_dir, @errorName(sync_err) },
+                    "qpk publish: could not refresh '{s}' in '{s}' ({s}){s}\n",
+                    .{
+                        sync_res.file,
+                        worktree_pkg_dir,
+                        @errorName(sync_err),
+                        if (sync_res.notices_written) "; THIRD_PARTY_NOTICES.md is refreshed already" else "",
+                    },
                 );
                 return error.LicenseCheckFailed;
+            };
+            if (sync_res.notices_written or sync_res.citations_written) {
+                const next_step: []const u8 = if (source_archive_path != null)
+                    "commit the updated file(s), rebuild --source-archive, and re-run `qpk publish --apply`"
+                else
+                    "commit the updated file(s) and re-run `qpk publish --apply`";
+                std.debug.print(
+                    "qpk publish: refreshed{s}{s} in '{s}'; {s}\n",
+                    .{
+                        if (sync_res.notices_written) " THIRD_PARTY_NOTICES.md" else "",
+                        if (sync_res.citations_written) " CITATIONS.md" else "",
+                        worktree_pkg_dir,
+                        next_step,
+                    },
+                );
             }
         }
         return error.LicenseCheckFailed;
@@ -3351,6 +3358,19 @@ fn cmdPublish(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     }
     const sign_key: ?[]const u8 = effective_sign_key_owned;
 
+    // Before the checks of the packages, because those refresh stale attribution files.
+    if (!check_only and !tag_only) {
+        try publish_release.ensurePublishPreflight(
+            allocator,
+            io,
+            wt.top,
+            wt.head,
+            remote,
+            assume_yes,
+            ctx.cli_env.toolEnv(),
+        );
+    }
+
     const is_monorepo = try commitHasMonorepoPackages(allocator, io, env_map, wt.top, wt.head);
 
     var discovered: std.ArrayList([]u8) = .empty;
@@ -3606,15 +3626,6 @@ fn cmdPublish(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     }
 
     if (!check_only and !tag_only) {
-        try publish_release.ensurePublishPreflight(
-            allocator,
-            io,
-            wt.top,
-            wt.head,
-            remote,
-            assume_yes,
-            ctx.cli_env.toolEnv(),
-        );
         for (skipped.items) |s| try writeStdoutFmt(allocator, io, "skip {s} (publish: false)\n", .{s});
         var publish_failed = false;
         for (packages.items) |p| {
