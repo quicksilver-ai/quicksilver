@@ -471,6 +471,33 @@ test "qsyaml: Psych ScalarScanner separator-stripped ints, symbols, and timestam
     }
 }
 
+test "a key knows the last line of its value" {
+    const text = "a: 1  # c\n" ++ // 1
+        "b:\n- x\n- w: 1\n  z: 2\n\n# after b\n" ++ // 2 to 7
+        "c:\n  # first\n  d: {k: [1, 2]}\n  e: |\n    # text\n\n    more\n\n  # after e\n" ++ // 8 to 16
+        "f: |+\n  x\n\n" ++ // 17 to 19
+        "g:\n  - |-\n    x\n\n  -\n    h: 1\n" ++ // 20 to 25
+        "i:\n"; // 26
+    var doc = try qsyaml.parse(alloc, text, .{});
+    defer doc.deinit();
+    const root = try doc.asMap(null);
+    const want = [_][2]usize{ .{ 1, 1 }, .{ 2, 5 }, .{ 8, 14 }, .{ 17, 19 }, .{ 20, 25 }, .{ 26, 26 } };
+    for (want, 0..) |lines, i| {
+        errdefer std.debug.print("key '{s}'\n", .{root.entries.keys()[i]});
+        try std.testing.expectEqual(lines[0], root.keySpanAt(i).line);
+        try std.testing.expectEqual(lines[1], root.keySpanAt(i).end_line);
+    }
+    const c = try root.getMap("c", null);
+    try std.testing.expectEqual(@as(usize, 10), c.keySpanAt(0).end_line);
+    try std.testing.expectEqual(@as(usize, 14), c.keySpanAt(1).end_line);
+    try std.testing.expect(!c.flow and (try c.getMap("d", null)).flow);
+
+    var one_line = try qsyaml.parse(alloc, "# first\nm: {k: 1, \"l\": 2, 'm': 3}\n", .{});
+    defer one_line.deinit();
+    const m = try (try one_line.asMap(null)).getMap("m", null);
+    for (0..3) |i| try std.testing.expectEqual(@as(usize, 2), m.keySpanAt(i).end_line);
+}
+
 fn checkWriteParseRoundTrip(s: []const u8) !bool {
     var aw: std.Io.Writer.Allocating = .init(alloc);
     defer aw.deinit();

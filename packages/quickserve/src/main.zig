@@ -7,6 +7,7 @@ const qe = @import("quickengine");
 const qt = @import("quicktok");
 const qd = @import("quickdevice");
 const qpl = @import("quickpack_lookup");
+const Program = @import("quickpack_program").Program;
 const qterm = @import("quickterm");
 const qsenv = @import("qsenv");
 const qs = @import("quickserve");
@@ -45,15 +46,15 @@ fn runQpkInstallWeight(
         }
     }
 
-    var child = try std.process.spawn(io, .{
+    var qpk = try Program.start(io, .user, .{
         .argv = argv_buf[0..argc],
         .cwd = .{ .path = project_dir },
         .stdin = .inherit,
         .stdout = .inherit,
         .stderr = .inherit,
     });
-    const term = try child.wait(io);
-    switch (term) {
+    defer qpk.deinit();
+    switch (try qpk.wait(null)) {
         .exited => |code| if (code != 0) return error.WeightInstallFailed,
         else => return error.WeightInstallFailed,
     }
@@ -470,7 +471,11 @@ pub fn main(init: std.process.Init) !void {
                 },
                 .picker = picker_io,
             }, &rdiag) catch |err| {
-                std.debug.print("qsrv: recipe resolution failed ({s}): {s}\n", .{ @errorName(err), rdiag.message() });
+                if (err == error.EndOfStream) {
+                    std.debug.print("qsrv: {s}\n", .{rdiag.message()});
+                } else {
+                    std.debug.print("qsrv: recipe resolution failed ({s}): {s}\n", .{ @errorName(err), rdiag.message() });
+                }
                 std.process.exit(1);
             };
             defer resolved.deinit(gpa);

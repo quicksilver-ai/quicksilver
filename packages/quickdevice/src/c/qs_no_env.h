@@ -7,8 +7,13 @@
 #define QS_NO_ENV_H
 
 #include <stdlib.h>
+#ifdef __linux__
+#include <unistd.h>
+#endif
+#ifdef __OBJC__
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#endif
 
 #pragma GCC poison getenv secure_getenv environ NSProcessInfo _NSGetEnviron
 

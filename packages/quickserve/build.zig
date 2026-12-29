@@ -157,6 +157,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "quicktok", .module = qt_mod },
             .{ .name = "quickdevice", .module = qdev_mod },
             .{ .name = "quickpack_lookup", .module = qpl_mod },
+            .{ .name = "quickpack_program", .module = qpk_dep.module("quickpack_program") },
             .{ .name = "quickterm", .module = qterm_mod },
             .{ .name = "qsenv", .module = qsenv_mod },
             .{ .name = "qsrv_build_opts", .module = qsrv_build_opts_mod },

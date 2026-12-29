@@ -2,10 +2,16 @@
 # Copyright 2026 Quicksilver AI
 # SPDX-License-Identifier: Apache-2.0
 #
-# Build, verify, and pack deterministic PEP 427 macOS arm64 wheels for the
+# Build, statically verify, and pack deterministic PEP 427 macOS arm64 wheels for the
 # Quicksilver `mlx` Python package (`mlx-0.33.0+quicksilver.<N>-cp3{11,12,13}-cp3{11,12,13}-macosx_27_0_arm64.whl`),
 # alongside `.sha256` sidecars, `.meta.json` build receipts, and the matching
 # `libquicksilver-unstripped.dylib`.
+#
+# This build step checks Mach-O headers, `LC_ID_DYLIB`, `otool -L`, `minos 27.2`,
+# ad-hoc code signatures, and PEP 427 archive/RECORD integrity WITHOUT importing
+# the wheels (so it runs on hosted macOS 27.0.1 Xcode 27.2 builders). Output wheels
+# are explicitly marked `not verified, needs a receipt` until verified on macOS 27.2+
+# Apple Silicon GPU hardware via `scripts/verify-mlx-wheel-omlx-suite.sh`.
 #
 # PEP 425 / packaging.tags uses `macosx_27_0_arm64` for macOS 27.x wheels; the
 # exact macOS 27.2 minimum is enforced both in Mach-O `LC_BUILD_VERSION minos`
@@ -21,7 +27,6 @@
 #     [--lib-stripped <path>] \
 #     [--mlx-c <dir>] \
 #     [--quicksilver-commit <sha>] \
-#     [--skip-selfcheck] \
 #     [--offline]
 set -euo pipefail
 
@@ -38,7 +43,6 @@ lib_unstripped=""
 lib_stripped=""
 mlx_c_dir=""
 qs_commit=""
-skip_selfcheck=0
 offline=0
 
 usage() {
@@ -51,7 +55,6 @@ usage: scripts/package-mlx-wheel.sh \
   [--lib-stripped <path>] \
   [--mlx-c <dir>] \
   [--quicksilver-commit <sha>] \
-  [--skip-selfcheck] \
   [--offline]
 EOF
   exit 2
@@ -66,7 +69,6 @@ while [[ $# -gt 0 ]]; do
     --lib-stripped) [[ $# -ge 2 && -n "$2" ]] || usage; lib_stripped="$2"; shift 2 ;;
     --mlx-c) [[ $# -ge 2 && -n "$2" ]] || usage; mlx_c_dir="$2"; shift 2 ;;
     --quicksilver-commit) [[ $# -ge 2 && -n "$2" ]] || usage; qs_commit="$2"; shift 2 ;;
-    --skip-selfcheck) skip_selfcheck=1; shift ;;
     --offline) offline=1; shift ;;
     -h|--help) usage ;;
     *) echo "package-mlx-wheel: unknown argument: $1" >&2; usage ;;
@@ -276,77 +278,80 @@ with zipfile.ZipFile(whl_path, "w", compression=zipfile.ZIP_DEFLATED, compressle
     zf.writestr(zi_rec, record_bytes)
 PY
 
-  # Clean-HOME, zero-Zig, zero-Xcode real `pip install` + macOS 27.2 guard + selfcheck verification.
-  install_venv="$py_stage/install-venv"
-  empty_home="$py_stage/empty-home"
-  mkdir -p "$empty_home"
-  "$base_py" -I -m venv "$install_venv"
-  env -i PATH=/usr/bin:/bin HOME="$empty_home" DEVELOPER_DIR=/nonexistent \
-    "$install_venv/bin/python" -I -m pip install -q --no-deps --no-index "$whl_path"
-
-  env -i PATH=/usr/bin:/bin HOME="$empty_home" DEVELOPER_DIR=/nonexistent \
-    "$install_venv/bin/python" -I - "$qs_version" "$qs_commit" <<'PY'
-import importlib.metadata as im
+  # Static PEP 427 archive & metadata verification (does NOT import mlx or require a GPU).
+  # Runtime import, empty-HOME install, selfcheck, and oMLX/MLX suites run on macOS 27.2+
+  # Apple Silicon GPU hardware via scripts/verify-mlx-wheel-omlx-suite.sh.
+  "$base_py" -I - \
+    "$whl_path" \
+    "$qs_version" \
+    "$cp_tag" \
+    "$plat_tag" \
+    "$macos_min" \
+    "$qs_commit" \
+    "$stripped_sha" <<'PY'
+import base64
+import hashlib
 import sys
-import mlx
-import mlx.core as mx
+import zipfile
 
-want_ver, want_commit = sys.argv[1:3]
-assert mx.__version__ == want_ver, f"mx.__version__={mx.__version__!r} != {want_ver!r}"
-assert im.version("mlx") == want_ver, f"dist version={im.version('mlx')!r} != {want_ver!r}"
-meta_text = str(im.metadata("mlx"))
-assert want_commit in meta_text, f"quicksilver commit {want_commit} missing from METADATA"
+whl_path, qs_version, cp_tag, plat_tag, macos_min, qs_commit, want_dylib_sha = sys.argv[1:8]
+min_maj, min_mino = (int(x) for x in macos_min.split("."))
+dist_info = f"mlx-{qs_version}.dist-info"
+record_rel = f"{dist_info}/RECORD"
 
-# Verify clear macOS < 27.2 refusal text before native library load.
-try:
-    mlx._check_macos_min("27.1")
-    raise AssertionError("expected macOS 27.1 refusal")
-except ImportError as exc:
-    assert "requires macOS 27.2 or newer" in str(exc) and "27.1" in str(exc), str(exc)
+with zipfile.ZipFile(whl_path, "r") as zf:
+    bad_member = zf.testzip()
+    if bad_member is not None:
+        sys.exit(f"package-mlx-wheel: corrupt zip member in {whl_path}: {bad_member}")
+    names = zf.namelist()
+    if record_rel not in names:
+        sys.exit(f"package-mlx-wheel: {whl_path} missing {record_rel}")
 
-a = mx.array([1.0, 2.0, 3.0], dtype=mx.float32)
-b = mx.array([4.0, 5.0, 6.0], dtype=mx.float32)
-c = a + b
-mx.eval(c)
-assert c.tolist() == [5.0, 7.0, 9.0], c.tolist()
-print(f"wheel smoke PASS: {mx.__version__} ({mx.__file__})")
+    wheel_txt = zf.read(f"{dist_info}/WHEEL").decode("utf-8")
+    want_tag = f"Tag: {cp_tag}-{cp_tag}-{plat_tag}"
+    if want_tag not in wheel_txt.splitlines():
+        sys.exit(f"package-mlx-wheel: {whl_path} WHEEL missing {want_tag!r}")
+
+    meta_txt = zf.read(f"{dist_info}/METADATA").decode("utf-8")
+    if f"Version: {qs_version}" not in meta_txt.splitlines():
+        sys.exit(f"package-mlx-wheel: {whl_path} METADATA version mismatch")
+    if qs_commit not in meta_txt:
+        sys.exit(f"package-mlx-wheel: {whl_path} METADATA missing quicksilver commit {qs_commit}")
+
+    dylib_rel = "mlx/lib/libquicksilver.dylib"
+    if dylib_rel not in names:
+        sys.exit(f"package-mlx-wheel: {whl_path} missing {dylib_rel}")
+    if hashlib.sha256(zf.read(dylib_rel)).hexdigest() != want_dylib_sha:
+        sys.exit(f"package-mlx-wheel: {whl_path} embedded libquicksilver.dylib sha256 mismatch")
+
+    init_rel = "mlx/__init__.py"
+    if init_rel not in names:
+        sys.exit(f"package-mlx-wheel: {whl_path} missing {init_rel}")
+    init_txt = zf.read(init_rel).decode("utf-8")
+    want_guard = f"_MIN_MACOS = ({min_maj}, {min_mino})"
+    if want_guard not in init_txt or "_check_macos_min()" not in init_txt:
+        sys.exit(f"package-mlx-wheel: {whl_path} {init_rel} missing macOS guard ({want_guard})")
+
+    rec_rows = {}
+    for line in zf.read(record_rel).decode("utf-8").splitlines():
+        parts = line.split(",")
+        if len(parts) != 3:
+            sys.exit(f"package-mlx-wheel: {whl_path} malformed RECORD row: {line!r}")
+        rec_rows[parts[0]] = (parts[1], parts[2])
+    if set(rec_rows.keys()) != set(names):
+        sys.exit(f"package-mlx-wheel: {whl_path} RECORD file set disagrees with archive")
+    for member in names:
+        if member == record_rel:
+            continue
+        digest_col, size_col = rec_rows[member]
+        data = zf.read(member)
+        want_b64 = base64.urlsafe_b64encode(hashlib.sha256(data).digest()).rstrip(b"=").decode("ascii")
+        if digest_col != f"sha256={want_b64}" or size_col != str(len(data)):
+            sys.exit(f"package-mlx-wheel: {whl_path} RECORD digest/size mismatch for {member}")
 PY
+  echo "package-mlx-wheel: static wheel format check PASS ($cp_tag, not imported)" >&2
 
-  if [[ "$skip_selfcheck" -eq 0 ]]; then
-    # bindings/mlx/tests/smoke_test.py selfcheck imports numpy; install the hash-pinned
-    # numpy wheel for this Python ABI from scripts/ci/compat-suites.requirements.txt
-    # AFTER the zero-dependency wheel smoke check above has already passed.
-    numpy_req="$py_stage/numpy.req"
-    "$base_py" -I - "$repo_root/scripts/ci/compat-suites.requirements.txt" "$numpy_req" <<'PY'
-import pathlib, sys
-src, dst = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
-lines = src.read_text(encoding="utf-8").splitlines()
-out = []
-capture = False
-for line in lines:
-    stripped = line.strip()
-    if not capture:
-        if stripped.startswith("numpy=="):
-            capture = True
-            out.append(line)
-            if not stripped.endswith("\\"):
-                break
-    else:
-        out.append(line)
-        if not stripped.endswith("\\"):
-            break
-if not out or not any("--hash=sha256:" in ln for ln in out):
-    sys.exit(f"package-mlx-wheel: could not find hash-pinned numpy entry in {src}")
-dst.write_text("\n".join(out) + "\n", encoding="utf-8")
-PY
-    "$install_venv/bin/python" -I -m pip install -q --no-deps --only-binary=:all: --require-hashes -r "$numpy_req"
-    site_dir="$("$install_venv/bin/python" -I -c 'import site; print(site.getsitepackages()[0])')"
-    env -i PATH=/usr/bin:/bin HOME="$empty_home" DEVELOPER_DIR=/nonexistent \
-      "$install_venv/bin/python" -I "$repo_root/bindings/mlx/tests/smoke_test.py" selfcheck "$site_dir"
-    echo "package-mlx-wheel: selfcheck PASS ($cp_tag)" >&2
-  fi
-
-  # Emit .sha256 sidecar and .meta.json build receipt.
+  # Emit .sha256 sidecar and .meta.json build receipt (explicitly unverified until GPU receipt).
   qs_pkg_write_sha256_sidecar "$stage" "$whl_name"
   "$base_py" -I - \
     "$whl_path" \
@@ -391,6 +396,7 @@ meta = {
     "mlx_version": qs_version,
     "qs_build": int(qs_build),
     "quicksilver_commit": qs_commit,
+    "verification_status": "not verified, needs a receipt",
     "libquicksilver_stripped_sha256": stripped_sha,
     "libquicksilver_stripped_bytes": int(stripped_bytes),
     "libquicksilver_unstripped_sha256": unstripped_sha,
@@ -410,5 +416,7 @@ PY
   mv "$whl_path" "$out_dir/$whl_name"
   mv "$stage/${whl_name}.sha256" "$out_dir/${whl_name}.sha256"
   mv "$stage/${whl_name}.meta.json" "$out_dir/${whl_name}.meta.json"
-  echo "package-mlx-wheel: wrote $out_dir/$whl_name (+ .sha256, .meta.json)" >&2
+  echo "package-mlx-wheel: wrote $out_dir/$whl_name (+ .sha256, .meta.json) [not verified, needs a receipt]" >&2
 done
+
+echo "package-mlx-wheel: status: not verified, needs a receipt (run scripts/verify-mlx-wheel-omlx-suite.sh on macOS ${macos_min}+ Apple Silicon GPU against these exact wheels)"

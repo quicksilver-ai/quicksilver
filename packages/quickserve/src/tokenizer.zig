@@ -78,10 +78,7 @@ pub const DecodeStream = union(enum) {
     /// skipped special token), or a borrowed UTF-8 slice valid until the next `step()` / `deinit()`.
     pub fn step(self: *DecodeStream, id: u32) TokenizerError!?[]const u8 {
         return switch (self.*) {
-            .quicktok => |*ds| ds.step(id) catch |err| switch (err) {
-                error.OutOfMemory => error.OutOfMemory,
-                else => |e| mapQuicktokErr(e),
-            },
+            .quicktok => |*ds| try ds.step(id),
             .mock => |m| blk: {
                 if (m.decode_step_fn) |step_fn| {
                     const s = (try step_fn(m.ctx, id)) orelse break :blk null;
@@ -93,14 +90,11 @@ pub const DecodeStream = union(enum) {
         };
     }
 
-    /// Flush any trailing buffered bytes (partial UTF-8 / ByteFallback / literal U+FFFD)
+    /// Flush any trailing buffered bytes (the start of a character that has no end)
     /// at EOS or before a channel reset (#1619).
     pub fn flush(self: *DecodeStream) TokenizerError!?[]const u8 {
         return switch (self.*) {
-            .quicktok => |*ds| ds.flush() catch |err| switch (err) {
-                error.OutOfMemory => error.OutOfMemory,
-                else => |e| mapQuicktokErr(e),
-            },
+            .quicktok => |*ds| try ds.flush(),
             .mock => |m| blk: {
                 if (m.decode_flush_fn) |flush_fn| {
                     const s = (try flush_fn(m.ctx)) orelse break :blk null;

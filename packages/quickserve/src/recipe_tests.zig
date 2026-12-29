@@ -702,6 +702,32 @@ test "S4 T10: resolveProjectBackend falls back to builtin backends outside qpk p
         .synthetic_host = &host,
     }));
 
+    // End of input at the backend picker cancels and saves nothing: a run without a terminal still needs the choice.
+    {
+        var r = std.Io.Reader.fixed("");
+        var aw: std.Io.Writer.Allocating = .init(gpa);
+        defer aw.deinit();
+        var diag: qs.recipes.Diagnostic = .{};
+        try std.testing.expectError(error.EndOfStream, qs.recipes.resolveProjectBackend(gpa, io, .{
+            .project_dir = proj_dir,
+            .home_dir = home_dir,
+            .engine_arg = "builtin",
+            .builtin_backends = &.{ "cuda", "rdna4" },
+            .synthetic_host = &host,
+            .picker = .{ .reader = &r, .writer = &aw.writer, .is_tty = true },
+            .diag = &diag,
+        }));
+        try std.testing.expect(std.mem.indexOf(u8, aw.written(), "Available backends:") != null);
+        try std.testing.expectEqualStrings("selection cancelled", diag.message());
+        try std.testing.expectError(error.BackendChoiceNeeded, qs.recipes.resolveProjectBackend(gpa, io, .{
+            .project_dir = proj_dir,
+            .home_dir = home_dir,
+            .engine_arg = "builtin",
+            .builtin_backends = &.{ "cuda", "rdna4" },
+            .synthetic_host = &host,
+        }));
+    }
+
     // TTY prompts via quickterm, picks choice 2 (rdna4), saves via quickdevice.saveBackendChoice,
     // and subsequent non-TTY call reuses the saved choice automatically!
     {
@@ -2377,6 +2403,20 @@ test "qpk weight lookup (#1455): 0, 1, and >1 weight packages on and off a termi
         try std.testing.expect(std.mem.indexOf(u8, diag.message(), "qwen4_hint8") != null);
         try std.testing.expect(std.mem.indexOf(u8, diag.message(), "--model") != null);
     }
+    // End of input at the installed weight picker cancels.
+    {
+        var r = std.Io.Reader.fixed("");
+        var aw: std.Io.Writer.Allocating = .init(gpa);
+        defer aw.deinit();
+        var diag: qs.recipes.Diagnostic = .{};
+        try std.testing.expectError(error.EndOfStream, qs.recipes.resolveProjectModel(gpa, io, .{
+            .project_dir = proj_dir,
+            .model_arg = null,
+            .picker = .{ .reader = &r, .writer = &aw.writer, .is_tty = true },
+        }, &diag));
+        try std.testing.expect(std.mem.indexOf(u8, aw.written(), "Installed weight packages:") != null);
+        try std.testing.expectEqualStrings("selection cancelled", diag.message());
+    }
     {
         var r1 = std.Io.Reader.fixed("2\n");
         var aw1: std.Io.Writer.Allocating = .init(gpa);
@@ -2568,6 +2608,27 @@ test "qpk model engine lookup (#1455): 0, 1, >1 models on and off a terminal, ro
         try std.testing.expect(std.mem.indexOf(u8, diag.message(), "alpha_model") != null);
         try std.testing.expect(std.mem.indexOf(u8, diag.message(), "qwen4") != null);
         try std.testing.expect(std.mem.indexOf(u8, diag.message(), "--engine") != null);
+    }
+    // End of input at the engine picker cancels. A terminal that cannot be read is not a cancel, and is named.
+    for ([_]struct { reader: std.Io.Reader, err: anyerror, message: []const u8 }{
+        .{ .reader = .fixed(""), .err = error.EndOfStream, .message = "selection cancelled" },
+        .{ .reader = .failing, .err = error.ReadFailed, .message = "could not read a selection from the terminal (ReadFailed)" },
+    }) |case| {
+        var r = case.reader;
+        var aw: std.Io.Writer.Allocating = .init(gpa);
+        defer aw.deinit();
+        var diag: qs.recipes.Diagnostic = .{};
+        try std.testing.expectError(case.err, qs.recipes.resolveProjectBackend(gpa, io, .{
+            .project_dir = proj_dir,
+            .engine_arg = "builtin",
+            .engine_explicit = false,
+            .builtin_backends = &.{"metal"},
+            .synthetic_host = &host,
+            .picker = .{ .reader = &r, .writer = &aw.writer, .is_tty = true },
+            .diag = &diag,
+        }));
+        try std.testing.expect(std.mem.indexOf(u8, aw.written(), "Installed model engines:") != null);
+        try std.testing.expectEqualStrings(case.message, diag.message());
     }
     {
         var r1 = std.Io.Reader.fixed("2\n");
@@ -2876,6 +2937,23 @@ test "optional weight prompt (#1456): recipe serve.weight disambiguates, prompts
         try std.testing.expect(std.mem.indexOf(u8, diag.message(), "qwen4-hint8 (24 GiB)") != null);
         try std.testing.expect(std.mem.indexOf(u8, diag.message(), "qwen4-oq4e (16 GiB)") != null);
         try std.testing.expect(std.mem.indexOf(u8, diag.message(), "qpk install --weight <name>") != null);
+    }
+    // End of input at the optional weight picker cancels and installs nothing.
+    {
+        var r = std.Io.Reader.fixed("");
+        var aw: std.Io.Writer.Allocating = .init(gpa);
+        defer aw.deinit();
+        var diag: qs.recipes.Diagnostic = .{};
+        try std.testing.expectError(error.EndOfStream, qs.recipes.resolveProjectModel(gpa, io, .{
+            .project_dir = proj_dir,
+            .engine_package_dir = eng_dir,
+            .endpoint = "metal",
+            .picker = .{ .reader = &r, .writer = &aw.writer, .is_tty = true },
+            .install_weight_fn = FakeInstaller.install,
+        }, &diag));
+        try std.testing.expect(std.mem.indexOf(u8, aw.written(), "Available optional weight packs") != null);
+        try std.testing.expectEqualStrings("selection cancelled", diag.message());
+        try std.testing.expectEqual(@as(usize, 0), FakeInstaller.call_count);
     }
     {
         var r = std.Io.Reader.fixed("2\ny\n");
@@ -3240,7 +3318,7 @@ test "recipes: interactive recipe picker cancels on EOF and shows inherited serv
             .set = &rset,
             .picker = .{ .reader = &eof_r, .writer = &aw.writer, .is_tty = true },
         }, &diag));
-        try std.testing.expect(std.mem.indexOf(u8, diag.message(), "cancelled") != null);
+        try std.testing.expectEqualStrings("selection cancelled", diag.message());
     }
 
     // 2. Picking item 2 (`apple10-ultra@hint8`) displays inherited weight `Qwen4-35B-A3B-HINT4L`

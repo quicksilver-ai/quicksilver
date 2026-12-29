@@ -1077,44 +1077,344 @@ test "quicktok: byte tokens before an added token come out before it, as in HF B
     }
 }
 
-test "quicktok: DecodeStream returns DecodeFailed on prefix mismatch (InvalidPrefix)" {
+// #2102: text that a DecodeStream returned never changes when more tokens follow.
+
+/// Byte token `<0xNN>` has the id `BYTE_ID + 0xNN` in `byteTokenJson` and in `byteLevelJson`.
+const BYTE_ID = 100;
+const REAL_FFFD_ID = 90;
+const UNKNOWN_ID = 9999;
+
+/// The SentencePiece tokenizer above with all 256 byte tokens and a real U+FFFD token.
+fn byteTokenJson(gpa: Allocator, special: bool) ![]u8 {
+    var vocab: std.ArrayList(u8) = .empty;
+    defer vocab.deinit(gpa);
+    try vocab.print(gpa, "\"\u{FFFD}\": {d}", .{REAL_FFFD_ID});
+    for (0..256) |b| try vocab.print(gpa, ", \"<0x{X:0>2}>\": {d}", .{ b, BYTE_ID + b });
+    const all = try std.mem.replaceOwned(u8, gpa, SYNTHETIC_METASPACE_BYTEFALLBACK_JSON, "\"<0xF0>\": 21, \"<0x9F>\": 22, \"<0x98>\": 23, \"<0x80>\": 24", vocab.items);
+    if (special) return all;
+    defer gpa.free(all);
+    return std.mem.replaceOwned(u8, gpa, all, "\"content\": \"<s>\", \"single_word\": false, \"lstrip\": false, \"rstrip\": false, \"normalized\": false, \"special\": true", "\"content\": \"<s>\", \"single_word\": false, \"lstrip\": false, \"rstrip\": false, \"normalized\": false, \"special\": false");
+}
+
+/// A ByteLevel tokenizer: 256 tokens of one byte, then one token for each of `words` (ids from `BYTE_ID + 256`).
+/// Id 1 is the special token `<s>`.
+fn byteLevelJson(gpa: Allocator, words: []const []const u8) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(gpa);
+    try out.appendSlice(gpa,
+        \\{"version":"1.0",
+        \\ "added_tokens":[{"id":1,"content":"<s>","single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":true}],
+        \\ "normalizer":null,
+        \\ "pre_tokenizer":{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":true,"use_regex":true},
+        \\ "post_processor":null,
+        \\ "decoder":{"type":"ByteLevel","add_prefix_space":true,"trim_offsets":true,"use_regex":true},
+        \\ "model":{"type":"BPE","merges":[],"vocab":{"<s>":1
+    );
+    var name: std.ArrayList(u8) = .empty;
+    defer name.deinit(gpa);
+    for (0..256 + words.len) |i| {
+        name.clearRetainingCapacity();
+        const one = [1]u8{@truncate(i)};
+        for (if (i < 256) one[0..] else words[i - 256]) |b| {
+            var buf: [4]u8 = undefined;
+            const n = try std.unicode.utf8Encode(byteLevelChar(b), &buf);
+            try name.appendSlice(gpa, buf[0..n]);
+        }
+        try out.print(gpa, ",{f}:{d}", .{ std.json.fmt(name.items, .{}), BYTE_ID + i });
+    }
+    try out.appendSlice(gpa, "}}}");
+    return out.toOwnedSlice(gpa);
+}
+
+/// The character that stands for byte `b` in a ByteLevel vocabulary (GPT-2 `bytes_to_unicode`).
+fn byteLevelChar(b: u8) u21 {
+    var next: u21 = 256;
+    for (0..256) |i| {
+        const plain = (i >= 33 and i <= 126) or (i >= 161 and i <= 172) or (i >= 174);
+        if (i == b) return if (plain) b else next;
+        if (!plain) next += 1;
+    }
+    unreachable;
+}
+
+/// The text that the stream must give for `ids` of `byteTokenJson`, made from the rule alone: in a row of byte
+/// tokens each complete character is kept, and every other byte is one U+FFFD. `mixed` is set if a row has both.
+fn byteTokenText(gpa: Allocator, ids: []const u32, mixed: *bool) ![]u8 {
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(gpa);
+    var row: std.ArrayList(u8) = .empty;
+    defer row.deinit(gpa);
+    mixed.* = false;
+    for (0..ids.len + 1) |k| {
+        const word: []const u8 = if (k == ids.len) "" else switch (ids[k]) {
+            1, UNKNOWN_ID => continue,
+            2 => " ",
+            10 => "!",
+            15 => " Hello",
+            20 => " world",
+            REAL_FFFD_ID => "\u{FFFD}",
+            else => |id| {
+                try row.append(gpa, @intCast(id - BYTE_ID));
+                continue;
+            },
+        };
+        var kept = false;
+        var broken = false;
+        var i: usize = 0;
+        while (i < row.items.len) {
+            const n = std.unicode.utf8ByteSequenceLength(row.items[i]) catch 1;
+            const end = @min(i + n, row.items.len);
+            if (std.unicode.utf8ValidateSlice(row.items[i..end])) {
+                try text.appendSlice(gpa, row.items[i..end]);
+                kept = true;
+                i = end;
+            } else {
+                try text.appendSlice(gpa, "\u{FFFD}");
+                broken = true;
+                i += 1;
+            }
+        }
+        if (kept and broken) mixed.* = true;
+        row.clearRetainingCapacity();
+        try text.appendSlice(gpa, word);
+    }
+    const start: usize = if (std.mem.startsWith(u8, text.items, " ")) 1 else 0;
+    return gpa.dupe(u8, text.items[start..]);
+}
+
+const StreamCase = struct {
+    name: []const u8,
+    ids: []const u32,
+    /// What each step returns ("" for null), then what `flush` returns.
+    sent: []const []const u8,
+};
+
+/// Runs all cases, prints each one that differs, and gives their number.
+fn wrongStreamCases(tok: *const qt.Tokenizer, cases: []const StreamCase) !usize {
+    var wrong: usize = 0;
+    cases: for (cases) |c| {
+        try std.testing.expectEqual(c.ids.len + 1, c.sent.len);
+        var ds = try tok.newDecodeStream(true);
+        defer ds.deinit();
+        for (c.sent, 0..) |want, i| {
+            const got = (if (i < c.ids.len) ds.step(c.ids[i]) else ds.flush()) catch |err| {
+                if (err == error.OutOfMemory) return error.OutOfMemory;
+                std.debug.print("{s}: part {d}: {s}\n", .{ c.name, i, @errorName(err) });
+                wrong += 1;
+                continue :cases;
+            } orelse "";
+            if (!std.mem.eql(u8, want, got)) {
+                std.debug.print("{s}: part {d}: want {f}, got {f}\n", .{ c.name, i, std.json.fmt(want, .{}), std.json.fmt(got, .{}) });
+                wrong += 1;
+                continue :cases;
+            }
+        }
+        if (try ds.flush()) |again| try std.testing.expectEqualStrings("", again);
+    }
+    return wrong;
+}
+
+test "quicktok (#2102): a broken byte token does not change text that was sent" {
     const gpa = std.testing.allocator;
+    const json = try byteTokenJson(gpa, true);
+    defer gpa.free(json);
+    var tok = try qt.Tokenizer.openJsonBytes(std.testing.io, gpa, json);
+    defer tok.deinit();
 
-    const MismatchTok = struct {
-        pub fn decodeAlloc(_: *const @This(), allocator: Allocator, ids: []const u32, _: bool) (qt.Error || Allocator.Error)![]u8 {
-            if (ids.len == 0) return allocator.dupe(u8, "");
-            if (ids.len == 1 and ids[0] == 1) return allocator.dupe(u8, "hello");
-            if (ids.len == 2 and ids[0] == 1 and ids[1] == 2) return allocator.dupe(u8, "world!");
-            return allocator.dupe(u8, "world!!");
+    const b = BYTE_ID;
+    const bad = "\u{FFFD}";
+    try std.testing.expectEqual(0, try wrongStreamCases(&tok, &.{
+        .{ .name = "newline, cut character", .ids = &.{ b + 0x0A, b + 0xF0 }, .sent = &.{ "\n", "", bad } },
+        .{ .name = "letter, cut character", .ids = &.{ b + 0x61, b + 0xF0 }, .sent = &.{ "a", "", bad } },
+        .{ .name = "newline, two of four bytes", .ids = &.{ b + 0x0A, b + 0xF0, b + 0x9F }, .sent = &.{ "\n", "", "", bad ++ bad } },
+        .{ .name = "emoji, cut character", .ids = &.{ b + 0xF0, b + 0x9F, b + 0x98, b + 0x80, b + 0xF0 }, .sent = &.{ "", "", "", "😀", "", bad } },
+        .{ .name = "broken in the middle of the answer", .ids = &.{ b + 0x0A, b + 0xF0, 15 }, .sent = &.{ "\n", "", bad ++ " Hello", "" } },
+        .{ .name = "more than 16 byte tokens", .ids = &(@as([17]u32, @splat(b + 0x61)) ++ [_]u32{b + 0xF0}), .sent = &(@as([17][]const u8, @splat("a")) ++ [_][]const u8{ "", bad }) },
+        .{ .name = "a skipped token ends nothing", .ids = &.{ b + 0x0A, b + 0xF0, 1 }, .sent = &.{ "\n", "", "", bad } },
+        .{ .name = "skipped and unknown tokens inside a character", .ids = &.{ b + 0xF0, 1, b + 0x9F, UNKNOWN_ID, b + 0x98, b + 0x80 }, .sent = &.{ "", "", "", "", "", "😀", "" } },
+        .{ .name = "a byte that starts nothing", .ids = &.{ b + 0xFF, b + 0x61, 15 }, .sent = &.{ bad, "a", " Hello", "" } },
+        .{ .name = "a second byte that can not follow E0", .ids = &.{ b + 0xE0, b + 0x80 }, .sent = &.{ "", bad ++ bad, "" } },
+        .{ .name = "a second byte that can not follow F4", .ids = &.{ b + 0xF4, b + 0x90 }, .sent = &.{ "", bad ++ bad, "" } },
+        .{ .name = "a new start after a cut one", .ids = &.{ b + 0xE6, b + 0x97, b + 0xF0 }, .sent = &.{ "", "", bad ++ bad, bad } },
+        .{ .name = "a real U+FFFD", .ids = &.{ REAL_FFFD_ID, 10 }, .sent = &.{ bad, "!", "" } },
+        .{ .name = "the first space, as a byte", .ids = &.{ b + 0x20, b + 0xF0 }, .sent = &.{ "", "", bad } },
+        .{ .name = "the first space, as a token", .ids = &.{ 2, 15 }, .sent = &.{ "", " Hello", "" } },
+    }));
+
+    // After a flush the next byte starts a new character.
+    var ds = try tok.newDecodeStream(true);
+    defer ds.deinit();
+    try std.testing.expectEqual(null, try ds.step(b + 0xF0));
+    try std.testing.expectEqualStrings(bad, (try ds.flush()) orelse "");
+    try std.testing.expectEqualStrings(bad, (try ds.step(b + 0x9F)) orelse "");
+    try std.testing.expectEqualStrings("a", (try ds.step(b + 0x61)) orelse "");
+}
+
+test "quicktok (#2102): an added token that is not skipped ends a broken row of byte tokens" {
+    const gpa = std.testing.allocator;
+    const json = try byteTokenJson(gpa, false);
+    defer gpa.free(json);
+    var tok = try qt.Tokenizer.openJsonBytes(std.testing.io, gpa, json);
+    defer tok.deinit();
+    try std.testing.expectEqual(0, try wrongStreamCases(&tok, &.{
+        .{ .name = "newline, cut character, <s>", .ids = &.{ BYTE_ID + 0x0A, BYTE_ID + 0xF0, 1 }, .sent = &.{ "\n", "", "\u{FFFD}<s>", "" } },
+    }));
+}
+
+test "quicktok (#2102): any byte tokens, cut anywhere, give the text of the rule" {
+    const gpa = std.testing.allocator;
+    const json = try byteTokenJson(gpa, true);
+    defer gpa.free(json);
+    var tok = try qt.Tokenizer.openJsonBytes(std.testing.io, gpa, json);
+    defer tok.deinit();
+
+    var prng = std.Random.DefaultPrng.init(0x2102);
+    const rand = prng.random();
+    const words = [_]u32{ 1, 2, 10, 15, 20, REAL_FFFD_ID, UNKNOWN_ID };
+    // Bytes at the edges of the UTF-8 ranges.
+    const bytes = [_]u8{ 0x0A, 0x20, 0x61, 0x7F, 0x80, 0x8F, 0x90, 0x9F, 0xA0, 0xBF, 0xC1, 0xC2, 0xE0, 0xE6, 0xED, 0xEF, 0xF0, 0xF1, 0xF4, 0xF5, 0xFF };
+    const chars = [_][]const u8{ "é", "日", "\u{800}", "\u{D7FF}", "😀", "\u{10FFFF}" };
+    var equal_to_decode: usize = 0;
+    for (0..300) |_| {
+        var ids: std.ArrayList(u32) = .empty;
+        defer ids.deinit(gpa);
+        while (ids.items.len < 24) switch (rand.uintLessThan(u8, 4)) {
+            0 => try ids.append(gpa, words[rand.uintLessThan(usize, words.len)]),
+            1 => try ids.append(gpa, BYTE_ID + @as(u32, bytes[rand.uintLessThan(usize, bytes.len)])),
+            2 => try ids.append(gpa, BYTE_ID + @as(u32, rand.int(u8))),
+            else => for (chars[rand.uintLessThan(usize, chars.len)]) |c| try ids.append(gpa, BYTE_ID + @as(u32, c)),
+        };
+        for (0..ids.items.len + 1) |cut| {
+            var mixed = false;
+            const want = try byteTokenText(gpa, ids.items[0..cut], &mixed);
+            defer gpa.free(want);
+
+            var ds = try tok.newDecodeStream(true);
+            defer ds.deinit();
+            var sent: std.ArrayList(u8) = .empty;
+            defer sent.deinit(gpa);
+            for (ids.items[0..cut]) |id| if (try ds.step(id)) |s| {
+                try std.testing.expect(s.len > 0);
+                try sent.appendSlice(gpa, s);
+            };
+            // Only the start of a character waits: at most 3 bytes, each of them one U+FFFD at the end.
+            const tail = (try ds.flush()) orelse "";
+            try std.testing.expect(tail.len <= 3 * "\u{FFFD}".len);
+            try std.testing.expectEqual(tail.len, 3 * std.mem.count(u8, tail, "\u{FFFD}"));
+            try sent.appendSlice(gpa, tail);
+            try std.testing.expectEqualStrings(want, sent.items);
+
+            if (mixed) continue;
+            equal_to_decode += 1;
+            const whole = try tok.decodeAlloc(gpa, ids.items[0..cut], true);
+            defer gpa.free(whole);
+            try std.testing.expectEqualStrings(whole, sent.items);
         }
-    };
-    const tok: MismatchTok = .{};
-    var stream = qt.DecodeStreamImpl(MismatchTok, qt.Error).init(gpa, &tok, true);
-    defer stream.deinit();
+    }
+    try std.testing.expect(equal_to_decode > 300);
+}
 
-    const first = (try stream.step(1)) orelse return error.TestUnexpectedResult;
-    try std.testing.expectEqualStrings("hello", first);
-    try std.testing.expectError(error.DecodeFailed, stream.step(2));
-    const msg = try qt.lastErrorAlloc(gpa);
-    defer gpa.free(msg);
-    try std.testing.expect(std.mem.indexOf(u8, msg, "InvalidPrefix") != null);
+test "quicktok (#2102): ByteLevel returns bytes that can not change at once" {
+    const gpa = std.testing.allocator;
+    const json = try byteLevelJson(gpa, &.{ "\u{FFFD}", "hi\xF0", "x\xFF" });
+    defer gpa.free(json);
+    var tok = try qt.Tokenizer.openJsonBytes(std.testing.io, gpa, json);
+    defer tok.deinit();
+    const b = BYTE_ID;
+    const bad = "\u{FFFD}";
+    try std.testing.expectEqual(0, try wrongStreamCases(&tok, &.{
+        .{ .name = "a real U+FFFD", .ids = &.{ b + 256, b + 0x61 }, .sent = &.{ bad, "a", "" } },
+        .{ .name = "bytes that start nothing", .ids = &.{ b + 0xFF, b + 0x80, b + 258 }, .sent = &.{ bad, bad, "x" ++ bad, "" } },
+        .{ .name = "a second byte that can not follow E0", .ids = &.{ b + 0xE0, b + 0x80 }, .sent = &.{ "", bad ++ bad, "" } },
+        .{ .name = "after a flush a new character starts", .ids = &.{ b + 0xE6, b + 0x97 }, .sent = &.{ "", "", bad } },
+    }));
+    var ds = try tok.newDecodeStream(true);
+    defer ds.deinit();
+    try std.testing.expectEqual(null, try ds.step(b + 0xE6));
+    try std.testing.expectEqualStrings(bad, (try ds.flush()) orelse "");
+    try std.testing.expectEqualStrings(bad, (try ds.step(b + 0x97)) orelse "");
+}
 
-    // Positive control: incomplete UTF-8 ending in U+FFFD still buffers (`null`) until completed.
-    const BufferingTok = struct {
-        pub fn decodeAlloc(_: *const @This(), allocator: Allocator, ids: []const u32, _: bool) (qt.Error || Allocator.Error)![]u8 {
-            if (ids.len == 0) return allocator.dupe(u8, "");
-            if (ids.len == 1) return allocator.dupe(u8, "a");
-            if (ids.len == 2) return allocator.dupe(u8, "a\u{FFFD}");
-            return allocator.dupe(u8, "a😀");
+test "quicktok (#2102): any ByteLevel bytes, cut anywhere, give the text of decodeAlloc" {
+    const gpa = std.testing.allocator;
+    const words = [_][]const u8{ "hi\xF0", "\x9F\x98", "\x80x", "\xE6\x97", "\xA5\xED", "\xA0\xFF", "\u{FFFD}", " a" };
+    const json = try byteLevelJson(gpa, &words);
+    defer gpa.free(json);
+    var tok = try qt.Tokenizer.openJsonBytes(std.testing.io, gpa, json);
+    defer tok.deinit();
+
+    var prng = std.Random.DefaultPrng.init(0x2102);
+    const rand = prng.random();
+    for (0..300) |_| {
+        var ids: [16]u32 = undefined;
+        for (&ids) |*id| id.* = switch (rand.uintLessThan(u8, 8)) {
+            0 => 1,
+            1 => UNKNOWN_ID,
+            2, 3 => BYTE_ID + @as(u32, rand.int(u8)),
+            else => BYTE_ID + 256 + rand.uintLessThan(u32, words.len),
+        };
+        for (0..ids.len + 1) |cut| {
+            var ds = try tok.newDecodeStream(true);
+            defer ds.deinit();
+            var sent: std.ArrayList(u8) = .empty;
+            defer sent.deinit(gpa);
+            for (ids[0..cut]) |id| if (try ds.step(id)) |s| try sent.appendSlice(gpa, s);
+            if (try ds.flush()) |s| try sent.appendSlice(gpa, s);
+            const whole = try tok.decodeAlloc(gpa, ids[0..cut], true);
+            defer gpa.free(whole);
+            try std.testing.expectEqualStrings(whole, sent.items);
         }
-    };
-    const btok: BufferingTok = .{};
-    var bstream = qt.DecodeStreamImpl(BufferingTok, qt.Error).init(gpa, &btok, true);
-    defer bstream.deinit();
+    }
+}
 
-    try std.testing.expectEqualStrings("a", (try bstream.step(1)) orelse return error.TestUnexpectedResult);
-    try std.testing.expect((try bstream.step(2)) == null);
-    try std.testing.expectEqualStrings("😀", (try bstream.step(3)) orelse return error.TestUnexpectedResult);
+test "quicktok (#2102): ByteLevel returns correct text in the same pieces as before" {
+    const gpa = std.testing.allocator;
+    const text = "Hi, 日本語のテキスト: 😀👩‍👧 naïve été\nдом x\u{10FFFF}y";
+    // One token for each piece of 2, 3 and 5 bytes, so that tokens end inside characters.
+    var words: std.StringArrayHashMapUnmanaged(void) = .empty;
+    defer words.deinit(gpa);
+    for ([_]usize{ 2, 3, 5 }) |n| {
+        for (0..text.len - n + 1) |i| try words.put(gpa, text[i .. i + n], {});
+    }
+    const json = try byteLevelJson(gpa, words.keys());
+    defer gpa.free(json);
+    var tok = try qt.Tokenizer.openJsonBytes(std.testing.io, gpa, json);
+    defer tok.deinit();
+
+    var prng = std.Random.DefaultPrng.init(0x1619);
+    const rand = prng.random();
+    for (0..200) |_| {
+        var ids: std.ArrayList(u32) = .empty;
+        defer ids.deinit(gpa);
+        var at: usize = 0;
+        while (at < text.len) {
+            // Skipped and unknown tokens end nothing.
+            if (rand.uintLessThan(u8, 8) == 0) try ids.append(gpa, if (rand.boolean()) 1 else UNKNOWN_ID);
+            const n = ([_]usize{ 1, 2, 3, 5 })[rand.uintLessThan(usize, 4)];
+            if (at + n > text.len) continue;
+            const word = text[at .. at + n];
+            try ids.append(gpa, BYTE_ID + if (n == 1) @as(u32, word[0]) else 256 + @as(u32, @intCast(words.getIndex(word).?)));
+            at += n;
+        }
+        // The rule until now: a piece is all new text, as soon as the text does not end in U+FFFD.
+        var ds = try tok.newDecodeStream(true);
+        defer ds.deinit();
+        var sent: usize = 0;
+        for (ids.items, 1..) |id, count| {
+            const whole = try tok.decodeAlloc(gpa, ids.items[0..count], true);
+            defer gpa.free(whole);
+            const got = (try ds.step(id)) orelse "";
+            if (std.mem.endsWith(u8, whole, "\u{FFFD}")) {
+                try std.testing.expectEqualStrings("", got);
+                try std.testing.expect(ds.holds_text);
+            } else {
+                try std.testing.expectEqualStrings(whole[sent..], got);
+                sent = whole.len;
+            }
+        }
+        try std.testing.expectEqual(null, try ds.flush());
+        try std.testing.expectEqual(text.len, sent);
+    }
 }
 
 /// Self-contained synthetic template exercising the same Jinja2 constructs used by modern
@@ -1828,6 +2128,99 @@ test "quicktok (#1796): a reply cut at any byte gives the full call or no call" 
     }
 }
 
+test "quicktok (#2057): a value keeps its text and its declared type, and no call is lost" {
+    const gpa = std.testing.allocator;
+    const tools_json =
+        \\[{"type":"function","function":{"name":"write_file","parameters":{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"},"note":{"type":["string","null"]},"lines":{"type":"array"},"mode":{"type":"integer"},"force":{"type":"boolean"},"size":{"type":["string","integer"]}}}}},
+        \\{"type":"function","function":{"name":"get_weather","parameters":{"type":"object","properties":{"city":{"type":"string"}}}}}]
+    ;
+    const paris = "\n<tool_call>{\"name\":\"get_weather\",\"arguments\":{\"city\":\"Paris\"}}</tool_call>";
+    const xml = "<tool_call>\n<function=write_file>\n<parameter=content>\n";
+    const xml_end = "\n</parameter>\n</function>\n</tool_call>";
+    const dsml = "<｜DSML｜function_calls><｜DSML｜invoke name=\"write_file\"><｜DSML｜parameter name=\"content\" string=\"true\">";
+    const dsml_end = "</｜DSML｜parameter></｜DSML｜invoke></｜DSML｜function_calls>";
+    const atem = "<|start|>assistant to=write_file<|message|><atem:function_calls><atem:invoke name=\"write_file\"><atem:parameter name=\"";
+    const atem_end = "</atem:parameter></atem:invoke></atem:function_calls><|eot|>";
+    const cases = [_]struct { label: []const u8, reply: []const u8, args: ?[]const u8 = null, weather: bool = false, content: []const u8 = "" }{
+        .{
+            .label = "JSON, close tag in a string",
+            .reply = "<tool_call>{\"name\":\"write_file\",\"arguments\":{\"path\":\"a.html\",\"content\":\"see </tool_call> here\"}}</tool_call>" ++ paris,
+            .args = "{\"path\":\"a.html\",\"content\":\"see </tool_call> here\"}",
+            .weather = true,
+        },
+        .{
+            .label = "name as attribute, close tag in a string",
+            .reply = "<tool_call name=\"write_file\">{\"path\":\"a.html\",\"content\":\"see </tool_call> here\"}</tool_call>" ++ paris,
+            .args = "{\"path\":\"a.html\",\"content\":\"see </tool_call> here\"}",
+            .weather = true,
+        },
+        .{
+            .label = "Qwen XML, close tag in a value",
+            .reply = xml ++ "see </parameter> here" ++ xml_end ++ paris,
+            .args = "{\"content\":\"see </parameter> here\"}",
+            .weather = true,
+        },
+        .{ .label = "DSML, close tag in a value", .reply = dsml ++ "see </｜DSML｜parameter> here" ++ dsml_end, .args = "{\"content\":\"see </｜DSML｜parameter> here\"}" },
+        .{
+            .label = "a block that cannot be read",
+            .reply = "Hi.\n<tool_call>{\"path\":\"a\"}</tool_call>" ++ paris,
+            .weather = true,
+            .content = "Hi.\n<tool_call>{\"path\":\"a\"}</tool_call>",
+        },
+        .{ .label = "a string null", .reply = xml ++ "null" ++ xml_end, .args = "{\"content\":\"null\"}" },
+        .{ .label = "a string [1]", .reply = xml ++ "[1]" ++ xml_end, .args = "{\"content\":\"[1]\"}" },
+        .{ .label = "a string 0.30", .reply = xml ++ "0.30" ++ xml_end, .args = "{\"content\":\"0.30\"}" },
+        .{
+            .label = "null where the schema allows it",
+            .reply = "<tool_call>\n<function=write_file>\n<parameter=note>\nnull" ++ xml_end,
+            .args = "{\"note\":null}",
+        },
+        .{
+            .label = "a quoted null where the schema allows null",
+            .reply = "<tool_call>{\"name\":\"write_file\",\"arguments\":{\"note\":\"null\"}}</tool_call>",
+            .args = "{\"note\":\"null\"}",
+        },
+        .{ .label = "Muse, a quoted list", .reply = atem ++ "lines\">\"[1]\"" ++ atem_end, .args = "{\"lines\":[1]}" },
+        .{ .label = "Muse, a quoted integer", .reply = atem ++ "mode\">\"3\"" ++ atem_end, .args = "{\"mode\":3}" },
+        .{ .label = "Muse, a quoted boolean", .reply = atem ++ "force\">\"true\"" ++ atem_end, .args = "{\"force\":true}" },
+        .{ .label = "Muse, 3 where text is allowed", .reply = atem ++ "size\">3" ++ atem_end, .args = "{\"size\":\"3\"}" },
+        .{
+            .label = "Qwen XML, 3 where text is allowed",
+            .reply = "<tool_call>\n<function=write_file>\n<parameter=size>\n3" ++ xml_end,
+            .args = "{\"size\":\"3\"}",
+        },
+    };
+    var failed: usize = 0;
+    for (cases) |c| {
+        var res = (try qt.parseToolCallsFromContentAlloc(gpa, c.reply, tools_json, true, .model_stop)) orelse {
+            std.debug.print("[{s}] no call\n", .{c.label});
+            failed += 1;
+            continue;
+        };
+        defer res.deinit(gpa);
+        var want: [2]struct { name: []const u8, args: []const u8 } = undefined;
+        var n: usize = 0;
+        if (c.args) |args| {
+            want[n] = .{ .name = "write_file", .args = args };
+            n += 1;
+        }
+        if (c.weather) {
+            want[n] = .{ .name = "get_weather", .args = "{\"city\":\"Paris\"}" };
+            n += 1;
+        }
+        var ok = res.calls.len == n and std.mem.eql(u8, c.content, res.content);
+        if (ok) for (want[0..n], res.calls) |w, got| {
+            if (!std.mem.eql(u8, w.name, got.name) or !std.mem.eql(u8, w.args, got.arguments)) ok = false;
+        };
+        if (ok) continue;
+        failed += 1;
+        std.debug.print("[{s}] content \"{s}\"", .{ c.label, res.content });
+        for (res.calls) |got| std.debug.print(", {s} {s}", .{ got.name, got.arguments });
+        std.debug.print("\n", .{});
+    }
+    try std.testing.expectEqual(@as(usize, 0), failed);
+}
+
 test "quicktok (#1796): channel markers inside the arguments of a cut call stay in the text" {
     const gpa = std.testing.allocator;
     const tools_json =
@@ -2161,9 +2554,8 @@ test "quicktok (#1619): DecodeStream.flush and decodeTokenRawBytesAlloc on ByteL
     {
         var ds = try bl_tok.newDecodeStream(true);
         defer ds.deinit();
-        try std.testing.expectEqual(@as(?[]const u8, null), try ds.step(3)); // literal U+FFFD
-        const f1 = (try ds.flush()).?;
-        try std.testing.expectEqualStrings("\u{FFFD}", f1);
+        // A literal U+FFFD is a complete character, so it does not wait (#2102).
+        try std.testing.expectEqualStrings("\u{FFFD}", (try ds.step(3)).?);
         try std.testing.expectEqual(@as(?[]const u8, null), try ds.flush());
     }
     {

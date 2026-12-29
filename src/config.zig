@@ -19,8 +19,8 @@ const types = @import("types.zig");
 // `qsenv.MathOrder` and `types.MathOrder` are kept as separate enums so `types.zig` stays
 // free of `qsenv` imports (`ENV-2`); this comptime check pins their integer representation.
 comptime {
-    if (@intFromEnum(qsenv.MathOrder.fast_lossless) != @intFromEnum(types.MathOrder.fast_lossless) or
-        @intFromEnum(qsenv.MathOrder.mlx) != @intFromEnum(types.MathOrder.mlx))
+    if (@backingInt(qsenv.MathOrder.fast_lossless) != @backingInt(types.MathOrder.fast_lossless) or
+        @backingInt(qsenv.MathOrder.mlx) != @backingInt(types.MathOrder.mlx))
     {
         @compileError("qsenv.MathOrder must match types.MathOrder");
     }
@@ -178,6 +178,17 @@ pub fn capacitySpinUs() types.Error!u64 {
     return memo.inner.cfg.get(.capacity_spin_us);
 }
 
+/// Pre-object getter for `QUICKSILVER_RDNA_BACKEND`, loading the memo on first use.
+pub fn rdnaBackend() types.Error!?[]const u8 {
+    const memo = try loadProcessEnv();
+    return memo.inner.cfg.get(.rdna_backend);
+}
+
+pub fn rocrVisibleDevices() types.Error!?[]const u8 {
+    const memo = try loadProcessEnv();
+    return memo.inner.cfg.get(.rocr_visible_devices);
+}
+
 /// Returns the sticky environment diagnostic after ensuring the process memo has been loaded,
 /// or `""` when the process environment is valid.
 pub fn lastEnvError() []const u8 {
@@ -188,6 +199,16 @@ pub fn lastEnvError() []const u8 {
 /// Test-only seam: installs an explicit `qsenv.Config` into the process memo without touching OS env.
 pub fn setForTest(cfg: qsenv.Config) types.Error!void {
     if (comptime !@import("builtin").is_test) @compileError("config.setForTest is test-only");
+    try g_memo.setForTest(cfg);
+}
+
+/// Test-only seam: sets RDNA backend/visible-device overrides into the process memo without
+/// naming `qsenv` outside `config.zig`.
+pub fn setRdnaForTest(rdna_backend: ?[]const u8, rocr_visible_devices: ?[]const u8) types.Error!void {
+    if (comptime !@import("builtin").is_test) @compileError("config.setRdnaForTest is test-only");
+    var cfg = qsenv.Config.defaults;
+    cfg.rdna_backend = rdna_backend;
+    cfg.rocr_visible_devices = rocr_visible_devices;
     try g_memo.setForTest(cfg);
 }
 

@@ -119,7 +119,7 @@ pub const rows = [_]Row{
         // routes strictly to Stock MLX kernels or fails closed naming the missing kernel.
         .id = "MLX-FALLBACK-1",
         .added_by = "no-silent-fallback-1484",
-        .scope = &.{ "packages/quickmlx/src/", "packages/groups/ops/src/mlx_sdpa_stock.zig", "packages/groups/ops/src/ops.zig" },
+        .scope = &.{ "packages/quickmlx/src/", "packages/groups/ops/src/mlx_abi.zig", "packages/groups/ops/src/mlx_sdpa_stock.zig", "packages/groups/ops/src/ops.zig" },
         .owners = &.{
             .{ .path = "packages/groups/ops/src/ops.zig", .decl = "Bf16GemmNtRoute" },
             .{ .path = "packages/groups/ops/src/ops.zig", .decl = "bf16_gemm_nt_contract" },

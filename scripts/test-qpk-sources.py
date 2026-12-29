@@ -560,7 +560,7 @@ class Inputs(unittest.TestCase):
             # The external tokenizer sources need the network; every dependency inside the repository stays.
             manifest.write_text(manifest.read_text().split("  mlx_serve_text:\n")[0])
         git = ["git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false"]
-        for args in (["init", "-q"], ["add", "-A", "-f"], ["commit", "-qm", "packages"]):
+        for args in (["init", "-q", "-b", "main"], ["add", "-A", "-f"], ["commit", "-qm", "packages"]):
             subprocess.run([*git, *args], cwd=repo, check=True)
         commit = subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo, check=True, capture_output=True, text=True).stdout.strip()
 
@@ -571,6 +571,15 @@ class Inputs(unittest.TestCase):
             r = subprocess.run([qpk, *args], cwd=self.project, env=env, capture_output=True, text=True, timeout=HANG_LIMIT_S)
             said = "\n".join(line for line in r.stderr.splitlines() if line.startswith(("qpk", "error:")))
             self.assertEqual(r.returncode, 0, f"qpk {args[0]}:\n{said[-1500:]}")
+
+        # The commit must be named: a branch of a known publisher is refused, also for such a package.
+        manifest = (self.project / "quickpack.yaml").read_bytes()
+        r = subprocess.run([qpk, "add", "github:quicksilver-ai/quicksilver//packages/quickdevice@main"], cwd=self.project,
+                           env=env, capture_output=True, text=True, timeout=HANG_LIMIT_S)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("'main' is not a signed release", r.stderr)
+        self.assertIn(f"rev: {commit}", r.stderr)
+        self.assertEqual((self.project / "quickpack.yaml").read_bytes(), manifest)
 
         packages = self.project / ".quickpack/libs/quickserve/packages"
         seen, todo = set(), ["quickserve"]
@@ -585,8 +594,9 @@ class Inputs(unittest.TestCase):
                 if path.is_file():
                     todo += re.findall(r'"\.\./([a-z0-9_]+)', path.read_text())
         self.assertGreater(len(seen), 10)
-        # Only the files of the module that quickserve uses, so not the scanner with its attack samples.
-        self.assertTrue((packages / "quickpack/src/lookup.zig").is_file())
+        # Only the files of the modules that quickserve uses, so not the scanner with its attack samples.
+        for module in ("lookup", "program"):
+            self.assertTrue((packages / f"quickpack/src/{module}.zig").is_file(), module)
         self.assertFalse((packages / "quickpack/src/scanner.zig").exists())
         self.assertTrue((packages.parent / "recipes").is_dir(), "quickserve embeds ../../recipes")
 
@@ -888,6 +898,19 @@ class PackageArguments(unittest.TestCase):
         r = self.call("add", self.git_package("unread", self.declared("  kind: lib\n", "unread")), "--no-install")
         self.assertIn("--kind", r.stderr)
 
+    def test_short_name_with_another_folder(self):
+        """The table knows the kind of `quickdevice`, not of another folder; a declared kind stays."""
+        base = self.manifest.read_text()
+        add = ("add", "quickdevice", "--subdir", "packages/fsopen", "--name", "part", "--no-install")
+        self.assertIn("its kind is not known", self.call(*add).stderr)
+        self.manifest.write_text(base+"kernels:\n  part:\n    repo: quicksilver-ai/quicksilver\n"
+                                 "    subdir: packages/fsopen\n    rev: old\n    size: 1 KiB   # mine\n")
+        self.assertNotIn("its kind is not known", self.call(*add).stderr)
+        text = self.manifest.read_text()
+        self.assertIn("kernels:\n  part:\n", text)
+        self.assertIn("    size: 1 KiB   # mine\n", text)
+        self.assertNotIn("rev: old", text)
+
     def test_short_name_keeps_declared_pin(self):
         for command in ("install", "add"):
             with self.subTest(command=command):
@@ -904,7 +927,7 @@ class PackageArguments(unittest.TestCase):
     def test_add_says_that_the_package_is_declared(self):
         before = self.pin_quickserve()
         r = self.call("add", "qsrv", "--no-install")
-        self.assertIn("'quickserve' is already declared as path:../local-serve", r.stderr)
+        self.assertIn("'quickserve', already declared as path:../local-serve", r.stderr)
         self.assertIn("qpk remove quickserve", r.stderr)
         self.assertEqual(self.manifest.read_bytes(), before)
         # A flag that would change the entry is refused, not ignored.

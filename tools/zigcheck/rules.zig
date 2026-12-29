@@ -14,7 +14,6 @@ const root = @import("root.zig");
 const walk = @import("walk.zig");
 const ast = @import("ast.zig");
 const ep1 = @import("ep1.zig");
-const twin_ns = @import("twin_ns.zig");
 
 pub const decodeIdent = ast.decodeIdent;
 pub const decodeStringNode = ast.decodeStringNode;
@@ -136,7 +135,6 @@ pub const RunState = struct {
     allow_hits: [][]u32,
     computed_hits: []u32,
     ep1_state: ep1.State,
-    twin_ns_state: twin_ns.State,
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -209,9 +207,6 @@ pub const RunState = struct {
         var ep1_state = try ep1.State.init(allocator, rows.len);
         errdefer ep1_state.deinit(allocator);
 
-        var twin_ns_state = try twin_ns.State.init(allocator, rows);
-        errdefer twin_ns_state.deinit(allocator);
-
         return .{
             .row_file_hits = row_file_hits,
             .owner_seen = owner_seen,
@@ -221,7 +216,6 @@ pub const RunState = struct {
             .allow_hits = allow_hits,
             .computed_hits = computed_hits,
             .ep1_state = ep1_state,
-            .twin_ns_state = twin_ns_state,
         };
     }
 
@@ -239,7 +233,6 @@ pub const RunState = struct {
         allocator.free(self.allow_hits);
         allocator.free(self.computed_hits);
         self.ep1_state.deinit(allocator);
-        self.twin_ns_state.deinit(allocator);
     }
 
     /// Emits `ZC-SCOPE` for empty scopes, unseen owners, or unseen rule target decls
@@ -372,7 +365,6 @@ pub const RunState = struct {
             }
         }
         try ep1.finalize(allocator, rows, &self.ep1_state, report, null);
-        try twin_ns.finalize(allocator, rows, &self.twin_ns_state, report);
     }
 };
 
@@ -513,6 +505,7 @@ const Walker = struct {
     has_no_ptr_field_access_on_abi_types_rule: bool = false,
     has_no_raw_mul_in_len_guard_rule: bool = false,
     has_no_literal_launch_size_rule: bool = false,
+    has_no_call_with_arg_rule: bool = false,
     has_no_unrecorded_neg_one_return_rule: bool = false,
     has_no_offset_to_unsigned_index_rule: bool = false,
     has_no_try_in_assigned_literal_rule: bool = false,
@@ -528,7 +521,7 @@ const Walker = struct {
     all_fns: std.ArrayListUnmanaged(PubFnDecl) = .empty,
 
     fn needsTokenTables(self: *const Walker) bool {
-        return self.has_name_rule or self.has_untrusted_git_rule or self.has_receiver_calls_rule or self.has_literal_arg_rule or self.has_std_path_gate_rule or self.has_extern_gate_rule or self.has_import_member_gate_rule or self.has_no_inline_asm_rule or self.has_no_error_dropping_handlers_rule or self.has_no_method_on_call_result_rule or self.has_no_ptr_field_access_on_abi_types_rule or self.has_no_raw_mul_in_len_guard_rule or self.has_no_literal_launch_size_rule or self.has_no_unrecorded_neg_one_return_rule or self.has_no_offset_to_unsigned_index_rule or self.has_no_try_in_assigned_literal_rule;
+        return self.has_name_rule or self.has_untrusted_git_rule or self.has_receiver_calls_rule or self.has_literal_arg_rule or self.has_std_path_gate_rule or self.has_extern_gate_rule or self.has_import_member_gate_rule or self.has_no_inline_asm_rule or self.has_no_error_dropping_handlers_rule or self.has_no_method_on_call_result_rule or self.has_no_ptr_field_access_on_abi_types_rule or self.has_no_raw_mul_in_len_guard_rule or self.has_no_literal_launch_size_rule or self.has_no_call_with_arg_rule or self.has_no_unrecorded_neg_one_return_rule or self.has_no_offset_to_unsigned_index_rule or self.has_no_try_in_assigned_literal_rule;
     }
 
     fn tokInTest(self: *const Walker, tok: Ast.TokenIndex) bool {
@@ -2784,6 +2777,64 @@ const Walker = struct {
                 .include_tests = row.include_tests,
                 .forbidden = cfg.forbidden_value,
             };
+            try ast.walk(self.scratch, self.tree, &cctx, Hooks);
+        }
+    }
+
+    fn evalNoCallWithArgRules(self: *Walker) !void {
+        if (!self.has_no_call_with_arg_rule) return;
+
+        for (self.rows, 0..) |row, ri| {
+            const cfg = switch (row.rule) {
+                .no_call_with_arg => |c| c,
+                else => continue,
+            };
+            if (!pathInScope(self.rel_path, row.scope)) continue;
+
+            const Ctx = struct {
+                walker: *Walker,
+                row_i: usize,
+                include_tests: bool,
+                cfg: root.NoCallWithArg,
+
+                fn namesListed(ctx: *const @This(), arg: Ast.Node.Index) bool {
+                    const tree = ctx.walker.tree;
+                    var tok = tree.firstToken(arg);
+                    while (tok <= tree.lastToken(arg)) : (tok += 1) {
+                        const text = switch (tree.tokenTag(tok)) {
+                            .identifier => tree.tokenSlice(tok),
+                            .string_literal => std.mem.trim(u8, tree.tokenSlice(tok), "\""),
+                            else => continue,
+                        };
+                        for (ctx.cfg.arg_names) |name| if (std.mem.eql(u8, text, name)) return true;
+                    }
+                    return false;
+                }
+            };
+            const Hooks = struct {
+                pub fn enter(ctx: *Ctx, node: Ast.Node.Index) !bool {
+                    const tree = ctx.walker.tree;
+                    var buf: [1]Ast.Node.Index = undefined;
+                    const full = tree.fullCall(&buf, node) orelse return true;
+                    const callee_tok = tree.lastToken(full.ast.fn_expr);
+                    if (tree.tokenTag(callee_tok) != .identifier) return true;
+                    if (!ctx.include_tests and ctx.walker.tokInTest(callee_tok)) return true;
+                    const callee = tree.tokenSlice(callee_tok);
+                    for (ctx.cfg.callees) |listed| {
+                        if (!std.mem.eql(u8, callee, listed.name) or listed.arg_index >= full.ast.params.len) continue;
+                        if (ctx.namesListed(full.ast.params[listed.arg_index])) try ctx.walker.emitRowHitAtDecl(
+                            ctx.row_i,
+                            callee_tok,
+                            ctx.walker.tokDecl(callee_tok),
+                            callee,
+                            "this function must not be called with this argument here",
+                        );
+                    }
+                    return true;
+                }
+            };
+
+            var cctx: Ctx = .{ .walker = self, .row_i = ri, .include_tests = row.include_tests, .cfg = cfg };
             try ast.walk(self.scratch, self.tree, &cctx, Hooks);
         }
     }
@@ -5446,6 +5497,7 @@ pub fn checkBytes(
     var has_no_ptr_field_access_on_abi_types_rule = false;
     var has_no_raw_mul_in_len_guard_rule = false;
     var has_no_literal_launch_size_rule = false;
+    var has_no_call_with_arg_rule = false;
     var has_no_unrecorded_neg_one_return_rule = false;
     var has_no_offset_to_unsigned_index_rule = false;
     var has_no_try_in_assigned_literal_rule = false;
@@ -5491,10 +5543,10 @@ pub fn checkBytes(
             .no_ptr_field_access_on_abi_types => has_no_ptr_field_access_on_abi_types_rule = true,
             .no_raw_mul_in_len_guard => has_no_raw_mul_in_len_guard_rule = true,
             .no_literal_launch_size => has_no_literal_launch_size_rule = true,
+            .no_call_with_arg => has_no_call_with_arg_rule = true,
             .no_unrecorded_neg_one_return => has_no_unrecorded_neg_one_return_rule = true,
             .no_offset_to_unsigned_index => has_no_offset_to_unsigned_index_rule = true,
             .no_try_in_assigned_literal => has_no_try_in_assigned_literal_rule = true,
-            .require_twin_namespace => {},
             .error_path_coverage => has_ep1_rule = true,
         }
     }
@@ -5526,6 +5578,7 @@ pub fn checkBytes(
         .has_no_ptr_field_access_on_abi_types_rule = has_no_ptr_field_access_on_abi_types_rule,
         .has_no_raw_mul_in_len_guard_rule = has_no_raw_mul_in_len_guard_rule,
         .has_no_literal_launch_size_rule = has_no_literal_launch_size_rule,
+        .has_no_call_with_arg_rule = has_no_call_with_arg_rule,
         .has_no_unrecorded_neg_one_return_rule = has_no_unrecorded_neg_one_return_rule,
         .has_no_offset_to_unsigned_index_rule = has_no_offset_to_unsigned_index_rule,
         .has_no_try_in_assigned_literal_rule = has_no_try_in_assigned_literal_rule,
@@ -5555,6 +5608,7 @@ pub fn checkBytes(
     try walker.evalNoTryInAssignedLiteralRules();
     try walker.evalNoUnrecordedNegOneReturnRules();
     try walker.evalNoLiteralLaunchSizeRules();
+    try walker.evalNoCallWithArgRules();
     try walker.evalNoRawMulInLenGuardRules();
     try walker.evalNoOffsetToUnsignedIndexRules();
     try walker.evalNoMethodOnCallResultRules();
@@ -5564,7 +5618,6 @@ pub fn checkBytes(
     if (has_ep1_rule) {
         try ep1.checkFile(allocator, scratch, rel_path, &tree, rows, &state.ep1_state, report);
     }
-    try twin_ns.checkFile(allocator, scratch, rel_path, &tree, rows, &state.twin_ns_state);
 }
 
 fn subtreeContainsMethodAccess(tree: *const Ast, node: Ast.Node.Index, method_name: []const u8) bool {
@@ -6489,6 +6542,53 @@ test "error-path: Walker.evalNoLiteralLaunchSizeRules" {
         }
     }.runCheck, .{ &tree, &rows, &st });
     try std.testing.expect(runs >= 3);
+}
+
+test "error-path: Walker.evalNoCallWithArgRules" {
+    const qsgate = @import("qsgate");
+    const src_z: [:0]const u8 =
+        \\fn f(io: anytype, m: anytype) !void {
+        \\    try io.replace(m.NAME, "text");
+        \\    try io.replace("name", "text");
+        \\    try io.replace("other", m.NAME);
+        \\    try io.read(m.NAME);
+        \\}
+        \\
+    ;
+    const rows = [_]root.Row{.{
+        .id = "ARG-1",
+        .added_by = "#2054",
+        .scope = &.{"a.zig"},
+        .rule = .{ .no_call_with_arg = .{ .callees = &.{.{ .name = "replace", .arg_index = 0 }}, .arg_names = &.{ "NAME", "name" } } },
+    }};
+    var tree = try Ast.parse(std.testing.allocator, src_z, .{ .mode = .zig });
+    defer tree.deinit(std.testing.allocator);
+    var st = try RunState.init(std.testing.allocator, &rows, &.{});
+    defer st.deinit(std.testing.allocator);
+
+    const runs = try qsgate.run(struct {
+        fn runCheck(a: std.mem.Allocator, t: *const Ast, rs: []const root.Row, s: *RunState) !void {
+            var scratch_arena = std.heap.ArenaAllocator.init(a);
+            defer scratch_arena.deinit();
+            var rep: root.Report = .{};
+            defer rep.deinit(a);
+            var walker: Walker = .{
+                .allocator = a,
+                .scratch = scratch_arena.allocator(),
+                .rel_path = "a.zig",
+                .tree = t,
+                .rows = rs,
+                .computed_allow = &.{},
+                .state = s,
+                .report = &rep,
+                .has_no_call_with_arg_rule = true,
+            };
+            defer walker.deinit();
+            try walker.evalNoCallWithArgRules();
+            try std.testing.expectEqual(@as(usize, 2), rep.findings.items.len);
+        }
+    }.runCheck, .{ &tree, &rows, &st });
+    try std.testing.expect(runs >= 2);
 }
 
 test "error-path: Walker.evalNoTryInAssignedLiteralRules" {

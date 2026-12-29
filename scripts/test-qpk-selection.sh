@@ -457,7 +457,15 @@ export PATH="$tmp/fakebin:$PATH" QUICKPACK_HOME="$tmp/home"
 mkdir "$tmp/backend-metal"
 cd "$tmp/backend-metal"
 "$qpk" init consumer
-QPK_DEVICE=apple-m4 "$qpk" add backend:metal@main --endpoint metal
+qs_sha=$(git -C "$tmp/qs" rev-parse HEAD)
+# A branch of Quicksilver's own repository is not signed (#1550).
+if QPK_DEVICE=apple-m4 "$qpk" add backend:metal@main --endpoint metal > log 2>&1; then
+  echo "backend:metal@main was added from an unsigned branch" >&2
+  exit 1
+fi
+grep -Fq "'main' is not a signed release" log
+grep -Fq "rev: $qs_sha" log
+QPK_DEVICE=apple-m4 "$qpk" add "backend:metal@$qs_sha" --endpoint metal
 "$qpk" resolve quickmetal --endpoint metal --device apple-m4 > plan 2>&1
 grep -Fq libquickmetal.dylib plan
 if "$qpk" install --endpoint metal --device apple-m4 --allow-builds > log 2>&1; then
@@ -492,7 +500,7 @@ YAML
 mkdir "$tmp/backend-cuda"
 cd "$tmp/backend-cuda"
 "$qpk" init consumer
-QPK_DEVICE="$tmp/cuda-device.yaml" "$qpk" add backend:cuda@main --endpoint cuda
+QPK_DEVICE="$tmp/cuda-device.yaml" "$qpk" add "backend:cuda@$qs_sha" --endpoint cuda
 QPK_DEVICE="$tmp/cuda-device.yaml" "$qpk" resolve quickcuda --endpoint cuda > plan 2>&1
 grep -Fq libquickcuda.so plan
 if QPK_DEVICE="$tmp/cuda-device.yaml" "$qpk" install --endpoint cuda --allow-builds > log 2>&1; then

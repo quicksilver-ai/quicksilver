@@ -10,7 +10,7 @@ const types = @import("quicksilver").types;
 const device = @import("quicksilver").device;
 const encoder = @import("quicksilver").encoder;
 const verify_readonly = @import("quicksilver").verify_readonly;
-const ops_mod = @import("quickgroup_ops_host").ops;
+const ops_mlx_abi = @import("quickgroup_ops_mlx_abi");
 const Error = types.Error;
 const DType = types.DType;
 const MathMode = types.MathMode;
@@ -1450,7 +1450,7 @@ const FillAnyCtx = struct {
 fn fillAnyInit(fc: FillAnyCtx, e: *Encoder, outs: []const Tensor) Error!bool {
     const iv = fc.init_value orelse return false;
     for (outs) |out_t| {
-        try ops_mod.fillAny(fc.dev, fc.cache, e, out_t, iv);
+        try ops_mlx_abi.ops.fillAny(fc.dev, fc.cache, e, out_t, iv);
     }
     return true;
 }

@@ -41,6 +41,8 @@ pub const Limits = struct {
 pub const Span = struct {
     line: usize = 1,
     col: usize = 1,
+    /// For a key: the last line of its value, without the comments and blank lines after it.
+    end_line: usize = 0,
 };
 
 pub const Diagnostic = struct {
@@ -120,6 +122,8 @@ pub const Map = struct {
     key_spans: std.ArrayListUnmanaged(Span) = .empty,
     line: usize = 1,
     col: usize = 1,
+    /// Written as `{...}` on one line.
+    flow: bool = false,
 
     pub fn deinit(self: *Map, a: Allocator) void {
         var it = self.entries.iterator();
@@ -1414,7 +1418,7 @@ const FlowParser = struct {
         }
         const start_col = self.col();
         self.pos += 1; // skip '{'
-        var map: Map = .{ .line = self.line, .col = start_col };
+        var map: Map = .{ .line = self.line, .col = start_col, .flow = true };
         errdefer map.deinit(self.allocator);
 
         try self.skipSpaces();
@@ -1472,7 +1476,7 @@ const FlowParser = struct {
                 }
                 errdefer val.deinit(self.allocator);
 
-                try map.putOwnedUnique(self.allocator, fk.text, fk.span, val);
+                try map.putOwnedUnique(self.allocator, fk.text, .{ .line = fk.span.line, .col = fk.span.col, .end_line = self.line }, val);
             }
 
             try self.skipSpaces();
@@ -1532,6 +1536,8 @@ const Parser = struct {
     src: []const u8,
     lines: []const LineInfo,
     line_idx: usize = 0,
+    /// The last line that belongs to a value read so far.
+    last_line: usize = 0,
     max_depth: usize,
     diag: ?*Diagnostic,
 
@@ -1578,6 +1584,7 @@ const Parser = struct {
 
         try validateTrailingLine(line_slice[fp.pos..], line_num, start_col + fp.pos, self.diag);
         self.line_idx += 1;
+        self.last_line = line_num;
         return val;
     }
 
@@ -1624,6 +1631,8 @@ const Parser = struct {
         }
         const body_end_idx = scan_idx;
         self.line_idx = body_end_idx;
+        // With `+`, the blank lines at the end are content.
+        self.last_line = if (hdr.chomp == .keep and body_end_idx > body_start_idx) self.lines[body_end_idx - 1].line_num else hdr_line;
 
         var out: std.ArrayListUnmanaged(u8) = .empty;
         errdefer out.deinit(self.allocator);
@@ -1664,6 +1673,7 @@ const Parser = struct {
                     last_content_idx = idx;
                 }
             }
+            self.last_line = @max(self.last_line, self.lines[last_content_idx].line_num);
             var tidx = last_content_idx + 1;
             while (tidx < body_end_idx) : (tidx += 1) {
                 if (tidx + 1 == self.lines.len and self.lines[tidx].start == self.lines[tidx].end and
@@ -1782,6 +1792,7 @@ const Parser = struct {
 
         const val = try parseScalarInline(self.allocator, raw, ln.line_num, col, self.diag);
         self.line_idx += 1;
+        self.last_line = ln.line_num;
         return val;
     }
 
@@ -1833,9 +1844,11 @@ const Parser = struct {
             } else {
                 val = try parseScalarInline(self.allocator, val_raw, entry_line, val_col, self.diag);
                 self.line_idx += 1;
+                self.last_line = entry_line;
             }
         } else {
             self.line_idx += 1;
+            self.last_line = entry_line;
             try self.skipBlanks();
             if (self.isEof()) {
                 val = .{ .null_ = .{ .line = entry_line, .col = entry_col + colon_pos + 1 } };
@@ -1852,7 +1865,7 @@ const Parser = struct {
             }
         }
         errdefer val.deinit(self.allocator);
-        try map.putOwnedUnique(self.allocator, key, .{ .line = entry_line, .col = entry_col }, val);
+        try map.putOwnedUnique(self.allocator, key, .{ .line = entry_line, .col = entry_col, .end_line = self.last_line }, val);
     }
 
     fn parseBlockMapTail(self: *Parser, map: *Map, map_indent: usize, depth: usize) Error!void {
@@ -1931,6 +1944,7 @@ const Parser = struct {
 
         if (after_dash.len == 0 or is_comment_only) {
             self.line_idx += 1;
+            self.last_line = dash_line;
             try self.skipBlanks();
             if (self.isEof() or self.lines[self.line_idx].indent <= seq_indent) {
                 return .{ .null_ = .{ .line = dash_line, .col = seq_indent + 1 } };
@@ -1965,6 +1979,7 @@ const Parser = struct {
 
         const val = try parseScalarInline(self.allocator, after_dash, dash_line, payload_col1, self.diag);
         self.line_idx += 1;
+        self.last_line = dash_line;
         return val;
     }
 

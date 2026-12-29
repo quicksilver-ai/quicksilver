@@ -13,7 +13,6 @@ pub const walk = @import("walk.zig");
 pub const ast = @import("ast.zig");
 pub const rules = @import("rules.zig");
 pub const ep1 = @import("ep1.zig");
-pub const twin_ns = @import("twin_ns.zig");
 pub const table = @import("table.zig");
 pub const resolved_graph = @import("resolved_graph.zig");
 pub const kernel_coverage = @import("kernel_coverage.zig");
@@ -270,17 +269,11 @@ pub const NoLiteralLaunchSize = struct {
     forbidden_value: u64 = 1024,
 };
 
-/// One module declaring a `pub const <twin_namespace> = struct { pub fn ... }` wrapper table.
-pub const TwinModule = struct {
-    path: []const u8,
-    receivers: []const []const u8,
-};
-
-/// Refuses direct references in scoped files to `<receiver>.<fn>` (or `@field(<receiver>, "<fn>")`)
-/// when `<receiver>.<twin_namespace>.<fn>` exists in the corresponding module's AST (`MO-3`, #919).
-pub const RequireTwinNamespace = struct {
-    twin_namespace: []const u8 = "mlx_abi",
-    modules: []const TwinModule,
+/// Forbids a call of a listed callee whose argument at `arg_index` names one of `arg_names`, as an
+/// identifier (`m.MANIFEST_FILE`) or as a whole string literal. It does not follow a local alias.
+pub const NoCallWithArg = struct {
+    callees: []const LiteralArgCallee,
+    arg_names: []const []const u8,
 };
 
 /// Enforces Rule EP-1 (error-path test coverage, test-root listing, and shrink-only uncovered
@@ -317,6 +310,7 @@ pub const Rule = union(enum) {
     /// outside owners so shape-product guards go through a checked helper (#1140).
     no_raw_mul_in_len_guard: void,
     no_literal_launch_size: NoLiteralLaunchSize,
+    no_call_with_arg: NoCallWithArg,
     no_unrecorded_neg_one_return: void,
     /// Forbids `@intCast` / `@bitCast` of an offset- or stride-named operand into a slice index,
     /// `@as(usize, ...)`, a `usize` local or a `usize` call argument outside owners (HV-1, #1457).
@@ -324,7 +318,6 @@ pub const Rule = union(enum) {
     /// Forbids `x.field = .{ ... try ... }` and `x.* = .{ ... try ... }`. The literal is written in place, so an
     /// optional or a union can already be set when the `try` fails, and a cleanup then frees garbage (QP-LIT-1).
     no_try_in_assigned_literal: void,
-    require_twin_namespace: RequireTwinNamespace,
     error_path_coverage: ErrorPathCoverage,
 };
 
