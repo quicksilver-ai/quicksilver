@@ -1202,7 +1202,9 @@ pub const InstallOptions = struct {
     target_triple: manifest.TargetTriple,
     /// Canonical sorted backends declared by `quickpack.yaml` (written to Lock v4 `provided_backends`).
     provided_backends: []const []const u8 = &.{},
-    /// Active Lock v4 section key bound into `qpk-build-v4` permits.
+    /// What the machine gives a build. `installTransactional` reads it once for all packages.
+    machine: *const approval.Machine = &.{},
+    /// Active Lock v4 section key bound into the build permits.
     section_key: ?[]const u8 = null,
     /// Expected Lock v4 section key enforced on frozen installs.
     expected_section_key: ?[]const u8 = null,
@@ -6117,8 +6119,8 @@ pub fn installDepWithOptions(
         );
         defer allocator.free(fallback_sec);
         const sec_key = options.section_key orelse fallback_sec;
-        // Single build-key owner (#1271 + #1272 + #1274): exact `qpk-build-v4` digest.
-        const token = approval.digestCommand(options.build_path, slot_name, bcmd, &pre_digest, &prepared, &id, active_endpoint, sec_key, overlay_ptr, applied_patches.items);
+        // Single build-key owner (#1271 + #1272 + #1274).
+        const token = approval.digestCommand(options.build_path, slot_name, bcmd, &pre_digest, &prepared, &id, active_endpoint, sec_key, overlay_ptr, applied_patches.items, options.machine);
         computed_build_key = token;
 
         if (options.request != null or (options.enforce_approval and effective_run_dep_build)) {
@@ -6367,7 +6369,7 @@ pub fn installDepWithOptions(
             break :blk_pub local_digest;
         };
         if (options.stage_receipt) |rec| {
-            try rec.upsert(dep.kind, slot_name, bkey, prepared, built_digest);
+            try rec.upsert(dep.kind, slot_name, bkey, prepared, built_digest, options.machine);
         }
     } else if (skip_build_prebuilt and prebuilt_asset_name != null and prebuilt_asset_sha256 != null) {
         if (options.stage_receipt) |rec| {
@@ -7521,6 +7523,7 @@ const GraphResolver = struct {
             .tool_env = self.options.tool_env,
             .home_env = self.options.home_env,
             .build_path = self.options.build_path,
+            .machine = self.options.machine,
             .git_listings = self.gitListings(),
             .hf_revisions = self.hfRevisions(),
             .release_listings = self.releaseListings(),
@@ -7962,6 +7965,7 @@ const GraphResolver = struct {
                     .tool_env = self.options.tool_env,
                     .home_env = self.options.home_env,
                     .build_path = self.options.build_path,
+                    .machine = self.options.machine,
                     .git_listings = self.gitListings(),
                     .hf_revisions = self.hfRevisions(),
                     .release_listings = self.releaseListings(),
@@ -8380,7 +8384,7 @@ const GraphResolver = struct {
                                 re.prebuilt_sha256.?,
                             );
                         } else if (re.build_mode != .prebuilt) {
-                            try dst_rec.upsert(node.kind, slot_name, re.build_key, re.prepared_sha256, re.built_tree_sha256);
+                            try dst_rec.upsert(node.kind, slot_name, re.build_key, re.prepared_sha256, re.built_tree_sha256, if (re.machine) |*own| own else null);
                         }
                     }
                 }
@@ -11155,6 +11159,17 @@ pub fn installTransactional(
     opts.reuse_builds = !options.lock_only and options.request == null and !options.report_skipped_builds;
     opts.global_store = if (gs_opt) |*gs| gs else null;
     opts.stage_receipt = &stage_receipt;
+    var machine: approval.Machine = .{};
+    defer machine.deinit(allocator);
+    // `qpk lock` builds nothing and looks up no build.
+    if (!options.lock_only) {
+        var opened_live = try store.Store.openOptional(a, ".", .live);
+        defer opened_live.deinit(a);
+        var live_receipt = if (opened_live == .ok) try receipt_mod.Receipt.readOptionalFromStoreFd(a, opened_live.ok.fd) else receipt_mod.Receipt.init(a);
+        defer live_receipt.deinit();
+        machine = try @import("resolution.zig").machineNow(allocator, io, options.tool_env, options.home_env, &live_receipt);
+    }
+    opts.machine = &machine;
     opts.clone_mode_reported = &clone_mode_reported;
     opts.rebuilt_refreshes = &rebuilt_refreshes;
     if (shared_publishers) |*p| opts.publishers = p;
@@ -13826,7 +13841,7 @@ test "error-path: acceptedBuiltLibraryAlloc, trustAcceptedNativeFiles" {
     {
         var rec = receipt_mod.Receipt.init(gpa);
         defer rec.deinit();
-        try rec.upsert(.lib, "made", @splat('b'), prepared, try sha256Path(gpa, made_path));
+        try rec.upsert(.lib, "made", @splat('b'), prepared, try sha256Path(gpa, made_path), &.{});
         try rec.upsertPrebuilt(.lib, "ready", @splat('b'), prepared, try sha256Path(gpa, ready_path), "ready.tar.gz", @splat('c'));
         const text = try rec.serialize(gpa);
         defer gpa.free(text);
