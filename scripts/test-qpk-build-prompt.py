@@ -8,7 +8,7 @@ Verifies:
   3. `qpk install` without a TTY and without a permit fails closed (`BuildApprovalRequired`).
   4. Real PTY `qpk install`:
      - empty Enter and `n` decline cleanly without saving a permit or running the build;
-     - `y` saves a user-global `qpk-build-v4` permit under `$QUICKPACK_HOME/approvals/`
+     - `y` saves a user-global `qpk-build-v5` permit under `$QUICKPACK_HOME/approvals/`
        and runs the build directly without `--allow-builds`.
   5. A second project referencing the exact same pinned package + build command + target
      reuses the user-global permit on non-TTY with zero prompt.
@@ -317,7 +317,7 @@ def main():
         r = run_no_tty([qpk, "install", "--frozen", "--no-build", "--endpoint", "cpu", "--device", "apple-m4"], proj_a, env)
         assert r.returncode != 0 and "ResolutionDrift" in r.stderr, f"expected ResolutionDrift on --frozen --no-build: {r.stderr}"
 
-        # 5. Second project reuses the user-global qpk-build-v4 permit on non-TTY with ZERO prompt.
+        # 5. Second project reuses the user-global qpk-build-v5 permit on non-TTY with ZERO prompt.
         proj_b = work / "proj_b"
         proj_b.mkdir()
         r = run_no_tty([qpk, "init", "proj_b"], proj_b, env)
