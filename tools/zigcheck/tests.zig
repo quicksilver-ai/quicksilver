@@ -2439,6 +2439,7 @@ test {
     _ = @import("mlx_attribution.zig");
     _ = @import("resolved_graph.zig");
     _ = @import("root.zig");
+    _ = @import("roots.zig");
     _ = @import("rules.zig");
     _ = @import("table.zig");
     _ = @import("walk.zig");

@@ -19,6 +19,7 @@ pub const kernel_coverage = @import("kernel_coverage.zig");
 pub const zon_paths = @import("zon_paths.zig");
 pub const mlx_attribution = @import("mlx_attribution.zig");
 pub const vendored_json = @import("vendored_json.zig");
+pub const roots = @import("roots.zig");
 
 /// Identifies a file and optional dotted declaration path (e.g. `"Ledger.complete"`).
 pub const Site = struct {
@@ -494,8 +495,64 @@ pub fn checkTreeWithOptions(
     if (opts.whole_repo) try kernel_coverage.checkRepoFiles(allocator, tree.files.items, &report);
     try zon_paths.checkTreeMetadata(allocator, &tree, &report);
     if (opts.whole_repo) try mlx_attribution.checkRepoTree(allocator, tree.attr_files.items, tree.mlx_kernel_names.items, tree.all_dirs.items, &report);
+    if (opts.whole_repo) try checkRoots(allocator, tree.all_dirs.items, &report);
     try vendored_json.checkMaterializedMlxServe(allocator, io, root_dir, &report);
     return report;
+}
+
+const ROOTS_TSV = "tools/zigcheck/roots.tsv";
+
+/// `ZC-ROOT`: every top-level folder that holds a walked file is a row of `roots.tsv`, and every row is such a folder.
+fn checkRoots(allocator: std.mem.Allocator, all_dirs: []const []const u8, report: *Report) !void {
+    for (all_dirs) |d| {
+        if (std.mem.indexOfScalar(u8, d, '/') != null or roots.kindOf(d) != null) continue;
+        const msg = try std.fmt.allocPrint(allocator, "top-level folder '{s}' is not in " ++ ROOTS_TSV ++ "; add it with its kind", .{d});
+        defer allocator.free(msg);
+        try report.addFinding(allocator, d, 1, 1, "ZC-ROOT", msg, "");
+    }
+    for (roots.all) |r| {
+        for (all_dirs) |d| {
+            if (std.mem.eql(u8, d, r.name)) break;
+        } else {
+            const msg = try std.fmt.allocPrint(allocator, ROOTS_TSV ++ " lists '{s}', which holds no file", .{r.name});
+            defer allocator.free(msg);
+            try report.addFinding(allocator, ROOTS_TSV, 1, 1, "ZC-ROOT", msg, "");
+        }
+    }
+}
+
+test "ZC-ROOT: an unlisted top-level folder and a row without a folder are findings" {
+    const a = std.testing.allocator;
+    var dirs: std.ArrayListUnmanaged([]const u8) = .empty;
+    defer dirs.deinit(a);
+    for (roots.all) |r| try dirs.append(a, r.name);
+    try dirs.append(a, "packages/quickpack");
+    {
+        var rep: Report = .{};
+        defer rep.deinit(a);
+        try checkRoots(a, dirs.items, &rep);
+        try std.testing.expectEqual(@as(usize, 0), rep.findings.items.len);
+    }
+    try dirs.append(a, "zz unlisted");
+    _ = dirs.orderedRemove(0);
+    var rep: Report = .{};
+    defer rep.deinit(a);
+    try checkRoots(a, dirs.items, &rep);
+    try std.testing.expectEqual(@as(usize, 2), rep.findings.items.len);
+    try std.testing.expectEqualStrings("zz unlisted", rep.findings.items[0].path);
+    try std.testing.expectEqualStrings(ROOTS_TSV, rep.findings.items[1].path);
+}
+
+test "error-path: checkRoots" {
+    const qsgate = @import("qsgate");
+    const runs = try qsgate.run(struct {
+        fn f(a: std.mem.Allocator) !void {
+            var rep: Report = .{};
+            defer rep.deinit(a);
+            try checkRoots(a, &.{ "zz unlisted", "src" }, &rep);
+        }
+    }.f, .{});
+    try std.testing.expect(runs >= 2);
 }
 
 pub const PackageUncovered = struct {
