@@ -22,7 +22,7 @@ const builtin = @import("builtin");
 const metal_units = @import("metal_units");
 const precompiled_metallibs = @import("precompiled_metallibs");
 const root = @import("quicksilver");
-const mlx_sdpa_stock = @import("quickgroup_ops_host").mlx_sdpa_stock;
+const mlx_sdpa_stock = @import("quickgroup_ops_mlx_abi").mlx_sdpa_stock;
 
 const QOS_CLASS_UTILITY: c_uint = 0x11;
 

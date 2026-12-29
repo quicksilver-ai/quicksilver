@@ -447,7 +447,6 @@ fn runQuantCase(
         null,
         ROWS,
         K,
-        .mlx,
     );
     enc.end();
     _ = try cb.commitAndWait();
@@ -530,7 +529,6 @@ fn runDequantCase(
         out_op.tensor,
         ROWS,
         K,
-        .mlx,
     );
     enc.end();
     _ = try cb.commitAndWait();
