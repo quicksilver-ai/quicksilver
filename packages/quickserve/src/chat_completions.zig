@@ -87,24 +87,16 @@ pub fn parseChatRequest(
 
     const tools_opt = root.get("tools");
     if (tools_opt) |tv| {
-        switch (tv) {
-            .null => {},
-            .array => |arr| {
-                for (arr.items, 0..) |tool, i| if (tool != .object) return .{ .err = .{
-                    .status = .bad_request,
-                    .message = try std.fmt.allocPrint(arena, "'tools[{d}]' must be an object", .{i}),
-                    .err_type = "invalid_request_error",
-                    .param = "tools",
-                } };
-                out.has_tools = arr.items.len > 0;
-            },
-            else => return .{ .err = .{
+        tokenizer.validateTools(tv) catch {
+            const detail = try tokenizer.lastQuicktokErrorAlloc(arena);
+            return .{ .err = .{
                 .status = .bad_request,
-                .message = "'tools' must be an array",
+                .message = detail orelse "invalid 'tools'",
                 .err_type = "invalid_request_error",
                 .param = "tools",
-            } },
-        }
+            } };
+        };
+        out.has_tools = tv == .array and tv.array.items.len > 0;
     }
 
     if (root.get("tool_choice")) |tc| {

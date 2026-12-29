@@ -198,34 +198,17 @@ pub const ResolvedServe = struct {
         return std.math.mul(u64, self.memory_budget_mb, 1024 * 1024) catch std.math.maxInt(u64);
     }
 
-    /// For a model that does not fit: where the budget comes from, and what helps. The caller frees the text.
-    pub fn memoryBudgetHintAlloc(self: *const ResolvedServe, allocator: Allocator) Allocator.Error![]u8 {
-        const smaller = "a smaller model or a smaller --context";
+    /// For a model that does not fit: what set the budget, and what helps. `formatStartupLine` names the recipe.
+    pub fn memoryBudgetHint(self: *const ResolvedServe) []const u8 {
+        const smaller = "a smaller model or a smaller --context.";
         const src = self.memory_budget_source;
         if (self.memory_budget_clamped_from_mb != null or std.mem.eql(u8, src, "device-alloc-ceiling"))
-            return allocator.dupe(u8, "This is the most that this machine can give a model. Use " ++ smaller ++ ".");
-        if (std.mem.eql(u8, src, "flag"))
-            return allocator.dupe(u8, "--memory-budget-mb set this limit. Raise it, or use " ++ smaller ++ ".");
-        if (std.mem.eql(u8, src, "env"))
-            return allocator.dupe(u8, "QSRV_MEMORY_BUDGET_MB set this limit. Raise it, or use " ++ smaller ++ ".");
-        return std.fmt.allocPrint(allocator, "The recipe '{s}' set this limit. Use " ++ smaller ++ ".", .{src});
+            return "This is the most that this machine can give a model. Use " ++ smaller;
+        if (std.mem.eql(u8, src, "flag")) return "--memory-budget-mb set this limit. Raise it, or use " ++ smaller;
+        if (std.mem.eql(u8, src, "env")) return "QSRV_MEMORY_BUDGET_MB set this limit. Raise it, or use " ++ smaller;
+        return "The recipe set this limit. Use " ++ smaller;
     }
 };
-
-test "error-path: ResolvedServe.memoryBudgetHintAlloc" {
-    const qsgate = @import("qsgate");
-    const runs = try qsgate.run(struct {
-        fn body(a: Allocator) !void {
-            for ([_][]const u8{ "device-alloc-ceiling", "flag", "env", "metal/apple10" }) |source| {
-                var resolved: ResolvedServe = undefined;
-                resolved.memory_budget_source = @constCast(source);
-                resolved.memory_budget_clamped_from_mb = null;
-                a.free(try ResolvedServe.memoryBudgetHintAlloc(&resolved, a));
-            }
-        }
-    }.body, .{});
-    try std.testing.expect(runs >= 5);
-}
 
 pub const Diagnostic = struct {
     buf: [1024]u8 = undefined,

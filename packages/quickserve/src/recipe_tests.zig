@@ -2319,7 +2319,7 @@ test "#1028: qsrv memory budget precedence, narrow-only device alloc_ceiling cla
         .{ .set = &rset, .flag_mb = 500000, .hint = machine },
         .{ .set = &rset, .env_mb = 32768, .flag_mb = 16384, .hint = "--memory-budget-mb set this limit. Raise it, or use a smaller model or a smaller --context." },
         .{ .set = &rset, .env_mb = 32768, .hint = "QSRV_MEMORY_BUDGET_MB set this limit. Raise it, or use a smaller model or a smaller --context." },
-        .{ .set = &rset, .hint = "The recipe 'metal/apple10' set this limit. Use a smaller model or a smaller --context." },
+        .{ .set = &rset, .hint = "The recipe set this limit. Use a smaller model or a smaller --context." },
     }) |case| {
         var res = try qs.recipes.resolveServeConfig(gpa, .{
             .device = &mac512,
@@ -2329,9 +2329,7 @@ test "#1028: qsrv memory budget precedence, narrow-only device alloc_ceiling cla
             .flags = .{ .memory_budget_mb = case.flag_mb },
         }, null);
         defer res.deinit(gpa);
-        const hint = try res.memoryBudgetHintAlloc(gpa);
-        defer gpa.free(hint);
-        try std.testing.expectEqualStrings(case.hint, hint);
+        try std.testing.expectEqualStrings(case.hint, res.memoryBudgetHint());
     }
 }
 

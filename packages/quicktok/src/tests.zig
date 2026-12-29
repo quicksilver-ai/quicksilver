@@ -1835,6 +1835,27 @@ test "quicktok (#1626): empty added_tokens content fails closed at load" {
     try std.testing.expectEqualSlices(u32, &.{5}, ids);
 }
 
+test "quicktok (#2090): normalizeChatRequestAlloc names an entry of tools that is not an object" {
+    const gpa = std.testing.allocator;
+    for ([_][2][]const u8{
+        .{ "\"tools\":[\"x\"]", "'tools[0]' must be an object" },
+        .{ "\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"f\"}},null]", "'tools[1]' must be an object" },
+        .{ "\"tools\":[[]],\"tool_choice\":\"none\"", "'tools[0]' must be an object" },
+        .{ "\"tools\":[1],\"tool_choice\":\"required\"", "'tools[0]' must be an object" },
+        .{ "\"tools\":{}", "'tools' must be an array" },
+    }) |case| {
+        const body = try std.fmt.allocPrint(gpa, "{{\"messages\":[{{\"role\":\"user\",\"content\":\"hi\"}}],{s}}}", .{case[0]});
+        defer gpa.free(body);
+        if (qt.normalizeChatRequestAlloc(gpa, body)) |norm| {
+            gpa.free(norm);
+            return error.TestUnexpectedResult;
+        } else |err| try std.testing.expectEqual(error.InvalidArg, err);
+        const why = try qt.lastErrorAlloc(gpa);
+        defer gpa.free(why);
+        try std.testing.expectEqualStrings(case[1], why);
+    }
+}
+
 test "quicktok (#1619): normalizeChatRequestAlloc validates tool_choice and strips tools when none" {
     const gpa = std.testing.allocator;
 
