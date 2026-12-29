@@ -39,9 +39,10 @@ pub fn checkpoint(point: []const u8) !void {
 // - `.tmp-XXXXXX`: unfinished. Every install and every lookup starts here (`Generation.makeTemp`).
 // - `.trash-XXXXXX`: being removed (`trashSlot`).
 // - `qpk-XXXXXX`: a finished generation (`Generation.finishTemp`). Only `history.zig` removes it.
-// - `kept-XXXXXX`: nothing deletes it. A store has this name until `StorePlace.remove` has looked at it a
-//   second time, because it can be a qpk home. A home that cannot go back keeps it.
-// The next command that takes the exclusive project lock removes the first two (`sweepTrash`).
+// - `kept-XXXXXX`: a store has this name until `StorePlace.remove` has looked at it a second time, because
+//   it can be a qpk home. A home that cannot go back keeps it.
+// The next command that takes the exclusive project lock removes the first two, and a `kept-` folder
+// without a home (`sweepTrash`).
 const TMP_PREFIX = ".tmp-";
 const TRASH_PREFIX = ".trash-";
 const SLOT_PREFIX = "qpk-";
@@ -288,8 +289,8 @@ pub fn setCurrent(allocator: Allocator, home: []const u8, target: []const u8) Ge
     );
 }
 
-/// What `trashSlot` removes: a store folder, or a history slot, which holds a store and its own files.
-pub const TrashKind = enum { store, slot };
+/// What `intoTrash` removes: a store folder, or a history slot, which holds a store and its own files.
+const TrashKind = enum { store, slot };
 
 /// Removes everything in the store folder `name`, its lock file first: without it the store counts as
 /// not installed, or its slot as unfinished, also if qpk is killed right after.
@@ -345,16 +346,28 @@ fn refuseHomeContents(a: Allocator, dir_fd: fsopen.Fd, rel: []const u8, shown: [
         test_look_error = null;
         return err;
     };
+    const name = try homeNameIn(a, dir_fd, rel) orelse return;
+    std.debug.print(
+        "qpk: '{s}' holds '{s}', which only the folder of qpk itself has, so qpk does not replace or remove it; go to your project's folder, or move '{s}' out of '{s}' if you put it there\n",
+        .{ shown, name, name, shown },
+    );
+    return error.QpkHomeInProject;
+}
+
+/// The first name in the folder `rel` that only a qpk home has.
+fn homeNameIn(a: Allocator, dir_fd: fsopen.Fd, rel: []const u8) !?[]const u8 {
     var dir = try fsopen.openDir(a, dir_fd, rel, .{ .source = .project, .max_bytes = 0 });
     defer dir.close();
     for (store.HOME_NAMES) |name| {
-        if (!try fsopen.existsNoFollowAt(a, dir.fd, name)) continue;
-        std.debug.print(
-            "qpk: '{s}' holds '{s}', which only the folder of qpk itself has, so qpk does not replace or remove it; go to your project's folder, or move '{s}' out of '{s}' if you put it there\n",
-            .{ shown, name, name, shown },
-        );
-        return error.QpkHomeInProject;
+        if (try fsopen.existsNoFollowAt(a, dir.fd, name)) return name;
     }
+    return null;
+}
+
+/// Whether the entry `name` of `.qpk-history` is a store that a killed `StorePlace.remove` left, without a
+/// qpk home in it.
+pub fn isForgottenStore(a: Allocator, history_fd: fsopen.Fd, name: []const u8) !bool {
+    return std.mem.startsWith(u8, name, KEPT_PREFIX) and try homeNameIn(a, history_fd, name) == null;
 }
 
 /// Decides whether the store of a project may be replaced or removed: a folder that is a qpk home, or
@@ -434,6 +447,7 @@ const StorePlace = struct {
     fn trade(self: StorePlace, how: Trade) Result {
         if (how != .put) refuseHomeFolder(self.a, self.cfg, self.live) catch |refusal| return .{ .not_done = refusal };
         const before = self.storeNow();
+        const wanted: DirInodeState = if (how == .take) .absent else self.stageNow();
         var after_move: ?anyerror = null;
         (if (how == .swap)
             swapStoreFolders(self.a, self.stage, self.live)
@@ -444,28 +458,40 @@ const StorePlace = struct {
             const now = self.storeNow();
             if (now == .unknown) return .{ .unknown = err };
             if (std.meta.eql(now, before)) return .{ .not_done = err };
+            // Neither the old store nor the new one: somebody else changed the project.
+            if (!std.meta.eql(now, wanted)) return .{ .unknown = err };
             after_move = err;
         };
-        if (how != .put) self.look() catch |err| {
-            return if (err == error.RecoveryRequired) .{ .unknown = err } else .{ .not_done = err };
+        if (how != .put) self.look() catch |err| switch (err) {
+            error.QpkHomeInProject => return .{ .not_done = err },
+            error.RecoveryRequired => return .{ .unknown = err },
+            else => {
+                // Nobody knows if a home is in there, and there may be no journal, so undo the trade now.
+                self.goBack() catch return .{ .unknown = err };
+                return .{ .not_done = err };
+            },
         };
         return if (after_move) |err| .{ .not_durable = err } else .done;
     }
 
     /// The second look at a store that is now `stage`. Recovery calls it too: qpk may have been stopped after a
     /// trade and before its look. A home goes back into its place. `RecoveryRequired`: it could not go back.
+    /// With every other error nothing moved, and the caller decides.
     fn look(self: StorePlace) !void {
-        const stage_now = dirInodeState(self.a, self.history_fd, self.stage_rel, .{ .source = .field, .max_bytes = 0 }, self.stage);
-        if (stage_now == .absent) return;
-        refuseHomeContents(self.a, self.history_fd, self.stage_rel, self.live) catch |refusal| {
-            const back = switch (self.storeNow()) {
-                .present => swapStoreFolders(self.a, self.stage, self.live),
-                .absent => moveStoreFolder(self.a, self.stage, self.live),
-                .unknown => error.RecoveryRequired,
-            };
-            back catch return error.RecoveryRequired;
-            return refusal;
+        if (self.stageNow() == .absent) return;
+        refuseHomeContents(self.a, self.history_fd, self.stage_rel, self.live) catch |err| {
+            if (err == error.QpkHomeInProject) self.goBack() catch return error.RecoveryRequired;
+            return err;
         };
+    }
+
+    /// Puts `stage` back into the place of the store.
+    fn goBack(self: StorePlace) !void {
+        switch (self.storeNow()) {
+            .present => try swapStoreFolders(self.a, self.stage, self.live),
+            .absent => try moveStoreFolder(self.a, self.stage, self.live),
+            .unknown => return error.RecoveryRequired,
+        }
     }
 
     /// Removes the store. It goes aside first, and becomes trash only after the second look, so a kill at any
@@ -475,7 +501,8 @@ const StorePlace = struct {
         const live_z = try a.dupeSentinel(u8, cfg.live_rel, 0);
         if (moveIntoHistory(a, cfg.anchor_fd, live_z, history_fd, KEPT_PREFIX)) |kept| {
             try putBackIfHome(a, cfg.anchor_fd, live_z, history_fd, kept);
-            try trashSlot(a, history_fd, kept, history_fd, .store);
+            try checkpoint("crash:clean-kept");
+            try intoTrash(a, history_fd, kept, history_fd, .store);
         } else |err| switch (err) {
             error.NoSpace => try deleteInPlace(a, cfg.anchor_fd, cfg.live_rel, .store),
             else => return err,
@@ -483,16 +510,26 @@ const StorePlace = struct {
         _ = if (cfg.anchor_fd == fsopen.CWD) try fsopen.syncDirZ(".") else try fsopen.syncFd(cfg.anchor_fd);
     }
 
+    fn stageNow(self: StorePlace) DirInodeState {
+        return dirInodeState(self.a, self.history_fd, self.stage_rel, .{ .source = .field, .max_bytes = 0 }, self.stage);
+    }
+
     fn storeNow(self: StorePlace) DirInodeState {
         return dirInodeState(self.a, self.cfg.anchor_fd, self.cfg.live_rel, .{ .source = .project, .max_bytes = 0 }, self.live);
     }
 };
 
+/// Removes the history slot `src_name` (one name below `src_dir_fd`). A project's store is no slot: only
+/// `StorePlace.remove` removes it, because it looks for a qpk home first.
+pub fn trashSlot(allocator: Allocator, src_dir_fd: fsopen.Fd, src_name: []const u8, history_fd: fsopen.Fd) !void {
+    return intoTrash(allocator, src_dir_fd, src_name, history_fd, .slot);
+}
+
 /// Moves the directory `src_name` (one name below `src_dir_fd`) into `history_fd` under a free
 /// `.trash-XXXXXX` name and fsyncs both parents. It creates nothing, and if the volume is so full
 /// that the rename fails too, it deletes the directory where it is.
-/// It removes history slots, and a store that `StorePlace.remove` already moved aside.
-pub fn trashSlot(
+/// The caller of `.store` has looked for a qpk home in it.
+fn intoTrash(
     allocator: Allocator,
     src_dir_fd: fsopen.Fd,
     src_name: []const u8,
@@ -573,12 +610,43 @@ fn removeEntryRecursiveNoFollow(allocator: Allocator, parent_fd: fsopen.Fd, name
     _ = try fsopen.unlinkOptionalAtZ(parent_fd, name_z, true);
 }
 
+/// One command can sweep more than once.
+var said_kept_home = false;
+
+/// Makes trash of each store that a killed `StorePlace.remove` left. A qpk home stays, and qpk says where it is.
+fn trashForgottenStores(allocator: Allocator, history_fd: fsopen.Fd) !void {
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var kept: std.ArrayListUnmanaged([]const u8) = .empty;
+    {
+        var it = try fsopen.iterate(a, history_fd);
+        defer it.deinit();
+        while (try it.next()) |ent| {
+            if (std.mem.startsWith(u8, ent.name, KEPT_PREFIX)) try kept.append(a, try a.dupe(u8, ent.name));
+        }
+    }
+    for (kept.items) |name| {
+        if (try isForgottenStore(a, history_fd, name)) {
+            try intoTrash(a, history_fd, name, history_fd, .store);
+        } else if (!said_kept_home) {
+            said_kept_home = true;
+            std.debug.print("qpk: note: '{s}' in the history folder of this project holds the folder of a qpk home, so qpk never deletes it; move it out if you need it, or delete it yourself\n", .{name});
+        }
+    }
+}
+
 /// Deletes ONLY the entries of `history_fd` that `isLeftover` names (opened without following
 /// symlinks by the caller, who holds the exclusive project lock: another command may be using a
 /// `.tmp-*` folder otherwise). Before deleting a directory, runs recursive no-follow
 /// `chmod u+rwx` on directories inside it so mode-0500/000 subtrees are cleanly removed
 /// without ever following or modifying symlink targets.
+/// A `kept-*` folder goes too, unless it holds a qpk home.
 pub fn sweepTrash(allocator: Allocator, history_fd: fsopen.Fd) !usize {
+    var first_err: ?anyerror = null;
+    trashForgottenStores(allocator, history_fd) catch |err| {
+        first_err = err;
+    };
     var trash_names: std.ArrayListUnmanaged([]u8) = .empty;
     defer {
         for (trash_names.items) |n| allocator.free(n);
@@ -596,7 +664,6 @@ pub fn sweepTrash(allocator: Allocator, history_fd: fsopen.Fd) !usize {
     }
 
     var removed: usize = 0;
-    var first_err: ?anyerror = null;
     for (trash_names.items) |name| {
         removeEntryRecursiveNoFollow(allocator, history_fd, name) catch |err| {
             if (first_err == null) first_err = err;
@@ -1171,7 +1238,8 @@ fn recoverTransaction(
         if (exchanged and live_valid) {
             // qpk may have been killed between the swap and its second look.
             place.look() catch |err| {
-                if (err == error.RecoveryRequired) return err;
+                // Only a home went back. After every other error the next recovery looks again.
+                if (err != error.QpkHomeInProject) return err;
                 try deleteFileDurable(a, io, pending);
                 try deleteFileDurable(a, io, journal);
                 return err;
@@ -1595,7 +1663,7 @@ pub const Generation = struct {
         const cfg = self.cfg;
         var hdir = fsopen.openDir(allocator, cfg.anchor_fd, cfg.history_rel, .{ .source = .project, .max_bytes = 0 }) catch return;
         defer hdir.close();
-        trashSlot(allocator, hdir.fd, std.fs.path.basename(path), hdir.fd, .slot) catch {};
+        trashSlot(allocator, hdir.fd, std.fs.path.basename(path), hdir.fd) catch {};
         _ = sweepTrashBestEffort(allocator, hdir.fd);
     }
 
@@ -2149,7 +2217,7 @@ test "error-path: temporary, makeTempDir, finishedName, Generation.makeTemp, Gen
 }
 
 // #2036: a swap, crash recovery and `clean` never take a folder that is a qpk home.
-test "error-path: refuseHomeContents, refuseHomeFolder, putBackIfHome, StorePlace.look" {
+test "error-path: refuseHomeContents, refuseHomeFolder, putBackIfHome, StorePlace.look, StorePlace.goBack" {
     const HomeGuardProject = struct {
         const Self = @This();
         tmp: std.testing.TmpDir,
@@ -2531,7 +2599,7 @@ test "error-path: refuseHomeContents, refuseHomeFolder, putBackIfHome, StorePlac
 
         // A history slot holds a folder `store` and may go.
         try project.write(a, "slot/store", ".qpk-lock");
-        try trashSlot(a, project.root_dir.fd, "slot", history.fd, .slot);
+        try trashSlot(a, project.root_dir.fd, "slot", history.fd);
         try std.testing.expect(!try project.has(a, "slot"));
     }
 
@@ -2549,6 +2617,7 @@ test "error-path: refuseHomeContents, refuseHomeFolder, putBackIfHome, StorePlac
         cfg.home_env.quickpack_home = try std.fmt.allocPrint(a, "{s}/{s}/.quickpack{s}", .{ cwd, project.root, below });
         try std.testing.expectError(error.QpkHomeInProject, refuseHomeFolder(a, cfg, ".quickpack"));
     }
+    try project.write(a, "other/libs", "file");
     const runs = try qsgate.run(struct {
         fn body(gate: Allocator, p: *HomeGuardProject) !void {
             var scratch = std.heap.ArenaAllocator.init(gate);
@@ -2559,12 +2628,23 @@ test "error-path: refuseHomeContents, refuseHomeFolder, putBackIfHome, StorePlac
             try putBackIfHome(s, p.root_dir.fd, "unused", p.root_dir.fd, ".quickpack");
             const place: StorePlace = .{ .a = s, .cfg = p.config(), .history_fd = p.root_dir.fd, .stage_rel = ".quickpack", .stage = "unused", .live = "unused" };
             try place.look();
+
+            const swapped: StorePlace = .{
+                .a = s,
+                .cfg = p.config(),
+                .history_fd = p.root_dir.fd,
+                .stage_rel = "other",
+                .stage = try std.fmt.allocPrintSentinel(s, "{s}/other", .{p.root}, 0),
+                .live = try std.fmt.allocPrintSentinel(s, "{s}/.quickpack", .{p.root}, 0),
+            };
+            // Without memory it does not know where the store is.
+            swapped.goBack() catch return error.OutOfMemory;
         }
     }.body, .{&project});
     try std.testing.expect(runs >= 2);
 }
 
-test "error-path: checkSymlinkSlot, trashSlot, sweepTrash, Generation.clearProject" {
+test "error-path: checkSymlinkSlot, trashSlot, intoTrash, homeNameIn, isForgottenStore, trashForgottenStores, sweepTrash, Generation.clearProject" {
     const qsgate = @import("qsgate");
     const gpa = std.testing.allocator;
     const io = std.testing.io;
@@ -2584,7 +2664,7 @@ test "error-path: checkSymlinkSlot, trashSlot, sweepTrash, Generation.clearProje
     try tmp.dir.createDirPath(io, "hist");
     var hist_dir = try fsopen.openDir(gpa, root_dir.fd, "hist", .{ .source = .project, .max_bytes = 0 });
     defer hist_dir.close();
-    try std.testing.expectError(error.PathEscape, trashSlot(gpa, root_dir.fd, "sym-slot", hist_dir.fd, .slot));
+    try std.testing.expectError(error.PathEscape, trashSlot(gpa, root_dir.fd, "sym-slot", hist_dir.fd));
 
     // EP-1 OOM sweep across checkSymlinkSlot, trashSlot, sweepTrash (and removeEntryRecursiveNoFollow), clearProject.
     const runs = try qsgate.run(struct {
@@ -2603,12 +2683,22 @@ test "error-path: checkSymlinkSlot, trashSlot, sweepTrash, Generation.clearProje
                 defer {
                     _ = sweepTrash(std.testing.allocator, hdir_fd) catch {};
                     if (fsopen.statOptional(std.testing.allocator, rdir_fd, slot_rel, .{ .source = .project, .max_bytes = 0 }, .directory) catch null != null) {
-                        trashSlot(std.testing.allocator, rdir_fd, slot_rel, hdir_fd, .slot) catch {};
+                        trashSlot(std.testing.allocator, rdir_fd, slot_rel, hdir_fd) catch {};
                         _ = sweepTrash(std.testing.allocator, hdir_fd) catch {};
                     }
                 }
-                try trashSlot(a, rdir_fd, slot_rel, hdir_fd, .slot);
+                try trashSlot(a, rdir_fd, slot_rel, hdir_fd);
                 _ = try sweepTrash(a, hdir_fd);
+
+                // A store that a killed clean left. The rest of the sweep after an error is best effort.
+                var kept_d = try fsopen.makeDirBeneath(std.testing.allocator, hdir_fd, "kept-aaaaaa/libs", .{ .source = .project, .max_bytes = 0 });
+                kept_d.close();
+                try std.testing.expect(try homeNameIn(a, hdir_fd, "kept-aaaaaa") == null);
+                try std.testing.expect(try isForgottenStore(a, hdir_fd, "kept-aaaaaa"));
+                try trashForgottenStores(a, hdir_fd);
+                var more_d = try fsopen.makeDirBeneath(std.testing.allocator, hdir_fd, "kept-bbbbbb/libs", .{ .source = .project, .max_bytes = 0 });
+                more_d.close();
+                try intoTrash(a, hdir_fd, "kept-bbbbbb", hdir_fd, .store);
             }
 
             // 3. Generation.clearProject on a tiny project live dir
