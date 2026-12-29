@@ -2,8 +2,15 @@
 # Copyright 2026 Quicksilver AI
 # SPDX-License-Identifier: Apache-2.0
 #
-# Verify built `mlx-0.33.0+quicksilver.<N>` macOS arm64 wheels and emit the
-# `omlx-suite-receipt.json` required by `scripts/prepare-mlx-wheel-release.sh`:
+# Single GPU verification owner for built `mlx-0.33.0+quicksilver.<N>` macOS 27.2+
+# arm64 wheels (runs on bare-metal Apple Silicon macOS 27.2+ hardware against the
+# exact wheel files produced by `scripts/package-mlx-wheel.sh`):
+#   - For EVERY wheel (`cp312` plus each `--extra-wheel` `cp311`/`cp313`):
+#     1. Clean empty-HOME, zero-Zig, zero-Xcode `pip install --no-deps --no-index`,
+#        zero-dependency `import mlx` + `METADATA` commit check + macOS < 27.2
+#        refusal test + live GPU Metal op.
+#     2. Hash-pinned `numpy==2.3.5` install (from `scripts/ci/compat-suites.requirements.txt`)
+#        followed by `bindings/mlx/tests/smoke_test.py selfcheck` in the same empty HOME.
 #   - `--wheel <cp312.whl>`: runs the whole oMLX compatibility pytest suite via
 #     `scripts/ci/check-compat-suites.py --suite omlx`.
 #   - `--extra-wheel <cp311.whl|cp313.whl>` (repeatable): for each additional
@@ -11,9 +18,10 @@
 #     oMLX's model-loading tests (`tests/test_model_loading.py`,
 #     `tests/test_mlx_lm_sharded_load.py`).
 #
-# Reuses `scripts/ci/compat-suites.sh prepare [--python 3.11|3.12|3.13]` and
-# `scripts/ci/check-compat-suites.py` so every ABI uses the single pinned
-# compat-suite owner.
+# Emits `omlx-suite-receipt.json` (and optionally an annotated tag message via
+# `--out-tag-message`) naming the Quicksilver commit, optional `--build-run-id`,
+# and the exact SHA-256 of every verified wheel. `scripts/prepare-mlx-wheel-release.sh`
+# refuses to publish without a matching receipt covering all three ABIs.
 #
 # Usage:
 #   scripts/verify-mlx-wheel-omlx-suite.sh \
@@ -21,6 +29,8 @@
 #     --commit <40-hex> \
 #     --out-receipt <path/to/omlx-suite-receipt.json> \
 #     [--extra-wheel <path/to/cp311.whl>]... \
+#     [--build-run-id <github-actions-run-id>] \
+#     [--out-tag-message <path/to/tag-msg.txt>] \
 #     [--out-log <path/to/omlx-main.log>] \
 #     [--out-log-dir <dir>] \
 #     [--work-dir <dir>]
@@ -30,6 +40,8 @@ repo_root="$(cd "$(dirname "$0")/.." && pwd)"
 wheel=""
 commit_sha=""
 out_receipt=""
+out_tag_message=""
+build_run_id=""
 out_log=""
 out_log_dir=""
 work_dir=""
@@ -42,6 +54,8 @@ usage: scripts/verify-mlx-wheel-omlx-suite.sh \
   --commit <40-hex> \
   --out-receipt <path/to/omlx-suite-receipt.json> \
   [--extra-wheel <path/to/cp311.whl>]... \
+  [--build-run-id <github-actions-run-id>] \
+  [--out-tag-message <path/to/tag-msg.txt>] \
   [--out-log <path/to/omlx-main.log>] \
   [--out-log-dir <dir>] \
   [--work-dir <dir>]
@@ -54,7 +68,9 @@ while [[ $# -gt 0 ]]; do
     --wheel) wheel="${2:-}"; shift 2 ;;
     --extra-wheel) extra_wheels+=("${2:-}"); shift 2 ;;
     --commit) commit_sha="${2:-}"; shift 2 ;;
+    --build-run-id) build_run_id="${2:-}"; shift 2 ;;
     --out-receipt) out_receipt="${2:-}"; shift 2 ;;
+    --out-tag-message) out_tag_message="${2:-}"; shift 2 ;;
     --out-log) out_log="${2:-}"; shift 2 ;;
     --out-log-dir) out_log_dir="${2:-}"; shift 2 ;;
     --work-dir) work_dir="${2:-}"; shift 2 ;;
@@ -66,6 +82,10 @@ done
 [[ -f "$wheel" ]] || { echo "verify-mlx-wheel-omlx-suite: missing --wheel: $wheel" >&2; exit 1; }
 [[ "$commit_sha" =~ ^[0-9a-f]{40}$ ]] || { echo "verify-mlx-wheel-omlx-suite: invalid --commit: '$commit_sha'" >&2; exit 1; }
 [[ -n "$out_receipt" ]] || { echo "verify-mlx-wheel-omlx-suite: missing --out-receipt" >&2; usage; }
+if [[ -n "$build_run_id" && ! "$build_run_id" =~ ^[1-9][0-9]*$ ]]; then
+  echo "verify-mlx-wheel-omlx-suite: invalid --build-run-id: '$build_run_id' (expected positive integer)" >&2
+  exit 2
+fi
 
 wheel="$(cd "$(dirname "$wheel")" && pwd -P)/$(basename "$wheel")"
 whl_name="$(basename "$wheel")"
@@ -73,6 +93,78 @@ whl_sha="$(shasum -a 256 "$wheel" | awk '{print $1}')"
 
 unset PYTHONPATH PYTHONHOME PIP_TARGET PIP_PREFIX PIP_USER PIP_REQUIRE_VIRTUALENV
 export PIP_CONFIG_FILE=/dev/null PIP_DISABLE_PIP_VERSION_CHECK=1 PIP_NO_INPUT=1
+
+# Run clean empty-HOME, zero-Zig, zero-Xcode pip install, zero-dep wheel smoke + macOS < 27.2
+# guard check + hash-pinned numpy install + smoke_test.py selfcheck on one exact wheel file.
+verify_empty_home_and_selfcheck() {
+  local cp_tag="$1" base_py="$2" whl_path="$3" want_ver="$4" want_commit="$5" stage_dir="$6"
+  local install_venv="$stage_dir/install-venv"
+  local empty_home="$stage_dir/empty-home"
+  local numpy_req="$stage_dir/numpy.req"
+  local site_dir=""
+
+  mkdir -p "$empty_home"
+  "$base_py" -I -m venv "$install_venv"
+  env -i PATH=/usr/bin:/bin HOME="$empty_home" DEVELOPER_DIR=/nonexistent \
+    "$install_venv/bin/python" -I -m pip install -q --no-deps --no-index "$whl_path"
+
+  env -i PATH=/usr/bin:/bin HOME="$empty_home" DEVELOPER_DIR=/nonexistent \
+    "$install_venv/bin/python" -I - "$want_ver" "$want_commit" <<'PY'
+import importlib.metadata as im
+import sys
+import mlx
+import mlx.core as mx
+
+want_ver, want_commit = sys.argv[1:3]
+assert mx.__version__ == want_ver, f"mx.__version__={mx.__version__!r} != {want_ver!r}"
+assert im.version("mlx") == want_ver, f"dist version={im.version('mlx')!r} != {want_ver!r}"
+meta_text = str(im.metadata("mlx"))
+assert want_commit in meta_text, f"quicksilver commit {want_commit} missing from METADATA"
+
+try:
+    mlx._check_macos_min("27.1")
+    raise AssertionError("expected macOS 27.1 refusal")
+except ImportError as exc:
+    assert "requires macOS 27.2 or newer" in str(exc) and "27.1" in str(exc), str(exc)
+
+a = mx.array([1.0, 2.0, 3.0], dtype=mx.float32)
+b = mx.array([4.0, 5.0, 6.0], dtype=mx.float32)
+c = a + b
+mx.eval(c)
+assert c.tolist() == [5.0, 7.0, 9.0], c.tolist()
+print(f"empty-HOME zero-dep smoke PASS: {mx.__version__} ({mx.__file__})")
+PY
+
+  # Install hash-pinned numpy==2.3.5 from compat-suites.requirements.txt AFTER zero-dep smoke passes.
+  "$base_py" -I - "$repo_root/scripts/ci/compat-suites.requirements.txt" "$numpy_req" <<'PY'
+import pathlib, sys
+src, dst = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
+lines = src.read_text(encoding="utf-8").splitlines()
+out = []
+capture = False
+for line in lines:
+    stripped = line.strip()
+    if not capture:
+        if stripped.startswith("numpy=="):
+            capture = True
+            out.append(line)
+            if not stripped.endswith("\\"):
+                break
+    else:
+        out.append(line)
+        if not stripped.endswith("\\"):
+            break
+if not out or not any("--hash=sha256:" in ln for ln in out):
+    sys.exit(f"verify-mlx-wheel-omlx-suite: could not find hash-pinned numpy entry in {src}")
+dst.write_text("\n".join(out) + "\n", encoding="utf-8")
+PY
+
+  "$install_venv/bin/python" -I -m pip install -q --no-deps --only-binary=:all: --require-hashes -r "$numpy_req"
+  site_dir="$("$install_venv/bin/python" -I -c 'import site; print(site.getsitepackages()[0])')"
+  env -i PATH=/usr/bin:/bin HOME="$empty_home" DEVELOPER_DIR=/nonexistent \
+    "$install_venv/bin/python" -I "$repo_root/bindings/mlx/tests/smoke_test.py" selfcheck "$site_dir"
+  echo "verify-mlx-wheel-omlx-suite: empty-HOME install + selfcheck PASS ($cp_tag)" >&2
+}
 
 inputs="$(bash "$repo_root/scripts/ci/compat-suites.sh" prepare --python 3.12)"
 [[ -d "$inputs/python" && -d "$inputs/omlx" ]] || {
@@ -105,6 +197,9 @@ case "$ver_out" in
   *+quicksilver*" $site/mlx/"*) echo "verify-mlx-wheel-omlx-suite: installed $ver_out" >&2 ;;
   *) echo "verify-mlx-wheel-omlx-suite: unexpected mlx runtime: $ver_out" >&2; exit 1 ;;
 esac
+
+# Clean empty-HOME install + zero-dep smoke + selfcheck on the exact cp312 wheel.
+verify_empty_home_and_selfcheck "cp312" "$inputs/python/bin/python3.12" "$wheel" "$mlx_ver" "$commit_sha" "$work_dir/empty-home-cp312"
 
 export TIKTOKEN_ENCODINGS_BASE="$inputs/vocab"
 "$py" "$repo_root/scripts/ci/check-compat-suites.py" \
@@ -173,7 +268,10 @@ for extra_whl in "${extra_wheels[@]+"${extra_wheels[@]}"}"; do
     *) echo "verify-mlx-wheel-omlx-suite: unexpected $extra_cp mlx runtime: $ever_out" >&2; exit 1 ;;
   esac
 
-  # 1. Full MLX Python parity suite on this exact wheel.
+  # 1. Clean empty-HOME install + zero-dep smoke + selfcheck on this exact wheel.
+  verify_empty_home_and_selfcheck "$extra_cp" "$extra_inputs/python/bin/python${extra_py_ver}" "$extra_whl" "$emlx_ver" "$commit_sha" "$ework/empty-home"
+
+  # 2. Full MLX Python parity suite on this exact wheel.
   TIKTOKEN_ENCODINGS_BASE="$extra_inputs/vocab" \
     "$epy" "$repo_root/scripts/ci/check-compat-suites.py" \
       --suite mlx \
@@ -181,7 +279,7 @@ for extra_whl in "${extra_wheels[@]+"${extra_wheels[@]}"}"; do
       --tests-dir "$ework/mlx-tests" \
       --out-dir "$ework/mlx-out"
 
-  # 2. oMLX model-loading tests on this exact wheel (0 expected failures / skips).
+  # 3. oMLX model-loading tests on this exact wheel (0 expected failures / skips).
   ml_log="$ework/omlx-model-loading.log"
   (
     cd "$ework/omlx-src"
@@ -239,6 +337,8 @@ rec = {
     "mlx_version": mlx_ver,
     "wheel_name": whl_name,
     "wheel_sha256": whl_sha,
+    "empty_home_install": "PASS",
+    "selfcheck": "PASS",
     "mlx_suite": {
         "result": "PASS",
         "skip_tsv_sha256": skip_sha,
@@ -254,7 +354,7 @@ rec = {
 }
 pathlib.Path(out_path).write_text(json.dumps(rec, indent=2) + "\n", encoding="utf-8")
 PY
-  echo "verify-mlx-wheel-omlx-suite: $extra_cp MLX parity + oMLX model-loading PASS" >&2
+  echo "verify-mlx-wheel-omlx-suite: $extra_cp empty-HOME + selfcheck + MLX parity + oMLX model-loading PASS" >&2
 done
 
 omlx_commit="$(git -C "$work_dir/omlx-src" rev-parse HEAD)"
@@ -272,13 +372,16 @@ mkdir -p "$(dirname "$out_receipt")"
   "$skip_tsv" \
   "$exp_tsv" \
   "$main_log" \
-  "$extra_records_dir" <<'PY'
+  "$extra_records_dir" \
+  "$build_run_id" \
+  "$out_tag_message" <<'PY'
 import hashlib, json, pathlib, re, sys
 
 (
     out_path, commit_sha, whl_name, whl_sha, mlx_ver,
     omlx_commit, skip_tsv_s, exp_tsv_s, main_log_s, extra_dir_s,
-) = sys.argv[1:11]
+    build_run_id_s, out_tag_msg_s,
+) = sys.argv[1:13]
 
 def tsv_stats(p: pathlib.Path) -> tuple[str, int]:
     raw = p.read_bytes()
@@ -307,21 +410,38 @@ extra_records = [
 receipt = {
     "suite": "omlx",
     "result": "PASS",
+    "verified": True,
     "quicksilver_commit": commit_sha,
     "omlx_commit": omlx_commit,
     "python": "cp312",
     "mlx_version": mlx_ver,
     "wheel_name": whl_name,
     "wheel_sha256": whl_sha,
+    "empty_home_install": "PASS",
+    "selfcheck": "PASS",
     "skip_tsv_sha256": skip_sha,
     "skip_count": skip_count,
     "expected_failures_tsv_sha256": exp_sha,
     "expected_failure_count": exp_count,
     "pytest_summary": summary_line,
 }
+if build_run_id_s:
+    receipt["build_run_id"] = int(build_run_id_s)
 if extra_records:
     receipt["extra_wheels"] = extra_records
 
-pathlib.Path(out_path).write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
+receipt_text = json.dumps(receipt, indent=2) + "\n"
+pathlib.Path(out_path).write_text(receipt_text, encoding="utf-8")
+
+if out_tag_msg_s:
+    tag_msg_path = pathlib.Path(out_tag_msg_s)
+    tag_msg_path.parent.mkdir(parents=True, exist_ok=True)
+    tag_msg = (
+        f"Release mlx {mlx_ver} (quicksilver {commit_sha[:12]})\n\n"
+        "---BEGIN OMLX-SUITE-RECEIPT---\n"
+        f"{receipt_text}"
+        "---END OMLX-SUITE-RECEIPT---\n"
+    )
+    tag_msg_path.write_text(tag_msg, encoding="utf-8")
 PY
-echo "verify-mlx-wheel-omlx-suite: PASS receipt written to $out_receipt" >&2
+echo "verify-mlx-wheel-omlx-suite: PASS verified receipt written to $out_receipt" >&2
