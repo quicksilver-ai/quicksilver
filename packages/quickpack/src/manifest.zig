@@ -5434,36 +5434,9 @@ test "Q1 rejects unsupported schemas and incomplete locks" {
     try std.testing.expectError(error.InvalidManifest, Manifest.parseFromYaml(a, "schema: 9\n"));
 }
 
-/// A version 5 lock with one package, whose location, own fields and edge fields the caller writes.
-fn testOneEntryLock(a: Allocator, source: []const u8, resolved: []const u8, fields: []const u8, edge: []const u8) ![]u8 {
-    const sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-    return std.fmt.allocPrint(a,
-        \\version: 5
-        \\sections:
-        \\  cpu/linux/x86_64:
-        \\    backend: cpu
-        \\    os: linux
-        \\    arch: x86_64
-        \\    build_mode: no-build
-        \\    resolution: null
-        \\    packages:
-        \\      demo:
-        \\        kind: libs
-        \\        install_path: .quickpack/libs/demo
-        \\        base_identity_sha256: "qpk-base-inputs-v1:{s}"
-        \\        prepared_sha256: "sha256-tree-v2:{s}"
-        \\        source: {s}
-        \\        resolved: "{s}"
-        \\        {s}
-        \\        edges:
-        \\          - from: "root:app"
-        \\            {s}
-        \\
-    , .{ sha, sha, source, resolved, fields, edge });
-}
-
 test "a lock entry whose fields do not belong together is refused (#2077)" {
     const a = std.testing.allocator;
+    const sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     const git = "git+https://github.com/acme/demo.git";
     const other_host = "git+ssh://git@example.org/demo.git";
     const commit = "commit: \"abababababababababababababababababababab\"";
@@ -5520,7 +5493,29 @@ test "a lock entry whose fields do not belong together is refused (#2077)" {
         .{ .source = "github", .resolved = git, .fields = commit, .edge = other_rev, .bad = "commit" },
         .{ .source = "hf", .resolved = "hf://acme/demo", .fields = commit, .edge = other_rev, .bad = "commit" },
     }) |row| {
-        const text = try testOneEntryLock(a, row.source, row.resolved, row.fields, row.edge);
+        const text = try std.fmt.allocPrint(a,
+            \\version: 5
+            \\sections:
+            \\  cpu/linux/x86_64:
+            \\    backend: cpu
+            \\    os: linux
+            \\    arch: x86_64
+            \\    build_mode: no-build
+            \\    resolution: null
+            \\    packages:
+            \\      demo:
+            \\        kind: libs
+            \\        install_path: .quickpack/libs/demo
+            \\        base_identity_sha256: "qpk-base-inputs-v1:{s}"
+            \\        prepared_sha256: "sha256-tree-v2:{s}"
+            \\        source: {s}
+            \\        resolved: "{s}"
+            \\        {s}
+            \\        edges:
+            \\          - from: "root:app"
+            \\            {s}
+            \\
+        , .{ sha, sha, row.source, row.resolved, row.fields, row.edge });
         defer a.free(text);
         errdefer std.debug.print("lock:\n{s}", .{text});
         const bad = row.bad orelse {

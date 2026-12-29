@@ -124,7 +124,6 @@ pub const quickpack = [_]root.Site{
     .{ .path = "packages/quickpack/src/lookup.zig", .decl = "backendSearchDir" },
     .{ .path = "packages/quickpack/src/lookup.zig", .decl = "checkLock" },
     .{ .path = "packages/quickpack/src/lookup.zig", .decl = "normalizedStoreRoot" },
-    .{ .path = "packages/quickpack/src/lookup.zig", .decl = "readLockfileV5" },
     .{ .path = "packages/quickpack/src/lookup.zig", .decl = "resolveEntrypoint" },
     .{ .path = "packages/quickpack/src/lookup.zig", .decl = "resolvePackage" },
     .{ .path = "packages/quickpack/src/lookup.zig", .decl = "testMakePathEntry" },

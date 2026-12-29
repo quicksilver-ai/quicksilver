@@ -2324,6 +2324,11 @@ fn setLockDiag(diag: ?*Diagnostic, project_dir: []const u8, err: anyerror, tripl
             "'{s}' is unreadable or malformed ({s}): {s}",
             .{ lock_path, @errorName(err), qpl.errorHint(err) },
         ),
+        error.ManifestMalformed => setDiag(
+            diag,
+            "the quickpack.yaml beside '{s}' is missing or malformed ({s}): {s}",
+            .{ lock_path, @errorName(err), qpl.errorHint(err) },
+        ),
         else => {},
     }
 }

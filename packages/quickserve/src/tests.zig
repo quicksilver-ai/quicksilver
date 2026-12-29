@@ -4907,6 +4907,27 @@ test "recipes.resolveProjectBackend: LegacyLockfile diagnostic names quickpack.l
     try std.testing.expect(std.mem.indexOf(u8, msg, "qpk lock") != null);
 }
 
+test "recipes.resolveProjectBackend: ManifestMalformed diagnostic names quickpack.yaml (#2077)" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "quickpack.lock", .data = "version: 5\nsections: {}\n" });
+    const proj_path = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(proj_path);
+
+    for ([_]?[]const u8{ null, "schema: 9\n" }) |yaml| {
+        if (yaml) |data| try tmp.dir.writeFile(io, .{ .sub_path = "quickpack.yaml", .data = data });
+        var diag_out: qs.recipes.Diagnostic = .{};
+        try std.testing.expectError(
+            error.ManifestMalformed,
+            qs.recipes.resolveProjectBackend(gpa, io, .{ .project_dir = proj_path, .diag = &diag_out }),
+        );
+        try std.testing.expect(std.mem.indexOf(u8, diag_out.message(), "quickpack.yaml") != null);
+    }
+}
+
 test "recipes.resolveProjectBackend: bad env endpoint and overlay file name variable and value (#1817)" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
