@@ -4,6 +4,7 @@
 const root = @import("../root.zig");
 const Row = root.Row;
 
+/// Only the files that encode operations: `same`, `dense` and `byte_offset` are normal names elsewhere.
 const op_args_scope = [_][]const u8{
     "packages/groups/ops/src/ops.zig",
     "packages/groups/llm/src/llm.zig",

@@ -18,6 +18,7 @@ const stream_bridge = @import("stream_bridge.zig");
 const diag = @import("diag.zig");
 const tokenizer = @import("tokenizer.zig");
 const reasoning_mod = @import("reasoning.zig");
+const Connection = @import("connection.zig").Connection;
 
 const Allocator = std.mem.Allocator;
 
@@ -76,7 +77,7 @@ pub const InflightTracker = struct {
     register_fn: *const fn (ctx: *anyopaque, req_id: u64) RegisterError!void,
     confirm_submitted_fn: ?*const fn (ctx: *anyopaque, req_id: u64) void = null,
     unregister_fn: *const fn (ctx: *anyopaque, req_id: u64) void,
-    client_fd: ?std.posix.fd_t = null,
+    client: ?*Connection = null,
 
     pub fn register(self: InflightTracker, req_id: u64) RegisterError!void {
         return self.register_fn(self.ctx, req_id);
@@ -1234,9 +1235,7 @@ pub const ActiveGeneration = struct {
             } };
         };
         bridge.* = stream_bridge.RequestBridge.init(io, lp_ring_opt);
-        if (tracker) |t| {
-            bridge.setClientFd(t.client_fd);
-        }
+        if (tracker) |t| bridge.client = t.client;
 
         const req_id = host.allocRequestId();
         if (tracker) |t| {
@@ -1303,6 +1302,15 @@ pub const ActiveGeneration = struct {
     pub fn setFinish(self: *ActiveGeneration, kind: diag.FinishKind, term: stream_bridge.TerminalState) void {
         self.finish = kind;
         self.final_terminal = term;
+    }
+
+    /// The answer to `req` stays incomplete, so nothing may follow it on the connection. If the client is gone, its
+    /// `Connection` knows and decides alone. `keep_alive` is for a client that is still there, after a cancelled wait.
+    pub fn leaveIncomplete(self: *const ActiveGeneration, req: *std.http.Server.Request) void {
+        if (self.bridge.client) |client| {
+            if (client.client_gone) return;
+        }
+        req.head.keep_alive = false;
     }
 
     pub fn cancelAndDrain(self: *ActiveGeneration) stream_bridge.TerminalState {
@@ -1685,7 +1693,7 @@ pub const SseStream = struct {
                 },
             },
         }) catch {
-            req.head.keep_alive = false;
+            gen.leaveIncomplete(req);
             gen.finish = .disconnected;
             return null;
         };
@@ -1750,24 +1758,24 @@ pub const SseStream = struct {
             .completed => |c| {
                 self.gen.setFinish(c.diag_kind, c.terminal);
                 writeTerminalChunkDirect(&self.bw, self.kind, self.id, self.created, self.model, c.finish_reason) catch {
-                    self.req.head.keep_alive = false;
+                    self.gen.leaveIncomplete(self.req);
                     self.gen.setFinish(.disconnected, c.terminal);
                     return;
                 };
                 if (self.include_usage) {
                     writeUsageChunkDirect(&self.bw, self.kind, self.id, self.created, self.model, c.prompt_tokens, c.completion_tokens) catch {
-                        self.req.head.keep_alive = false;
+                        self.gen.leaveIncomplete(self.req);
                         self.gen.setFinish(.disconnected, c.terminal);
                         return;
                     };
                 }
                 self.bw.writer.writeAll("data: [DONE]\n\n") catch {
-                    self.req.head.keep_alive = false;
+                    self.gen.leaveIncomplete(self.req);
                     self.gen.setFinish(.disconnected, c.terminal);
                     return;
                 };
                 self.bw.end() catch {
-                    self.req.head.keep_alive = false;
+                    self.gen.leaveIncomplete(self.req);
                     self.gen.setFinish(.disconnected, c.terminal);
                     return;
                 };
@@ -1798,7 +1806,7 @@ pub const SseStream = struct {
                 };
             },
             .disconnected => |term_opt| {
-                self.req.head.keep_alive = false;
+                self.gen.leaveIncomplete(self.req);
                 if (term_opt) |term| {
                     self.gen.setFinish(.disconnected, term);
                 } else {
@@ -2531,7 +2539,7 @@ pub fn handleCompletions(
             return;
         },
         .disconnected => {
-            req.head.keep_alive = false;
+            gen.leaveIncomplete(req);
             return;
         },
     };

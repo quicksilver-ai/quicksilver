@@ -36,7 +36,11 @@ pub const rows = [_]Row{
     .{
         .id = "ENV-1a",
         .added_by = "ENV-Z",
-        .scope = &.{ "src/", "packages/", "tools/zigcheck/", "tests/abi_facts_tests.zig" },
+        .scope = &.{""},
+        .except = &.{
+            .{ .path = "scripts/ci/filtered_test_runner.zig", .names = &.{"env" ++ "iron"}, .reason = root.Except.build_program },
+            .{ .path = "scripts/ci/gpu_test_runner.zig", .names = &.{"env" ++ "iron"}, .reason = root.Except.build_program },
+        },
         .owners = &.{
             .{ .path = "packages/qsenv/src/qsenv.zig" },
             .{ .path = "packages/qsenv/src/tests.zig" },
@@ -89,7 +93,10 @@ pub const rows = [_]Row{
     .{
         .id = "ENV-1b",
         .added_by = "ENV-Z",
-        .scope = &.{ "src/", "packages/", "tools/zigcheck/", "tests/abi_facts_tests.zig" },
+        .scope = &.{""},
+        .except = &.{
+            .{ .path = "scripts/qs_aot.zig", .names = &.{ "Environ", "environ_map" }, .reason = root.Except.build_program },
+        },
         .owners = &.{
             .{ .path = "packages/qsenv/src/qsenv.zig" },
             .{ .path = "packages/qsenv/src/tests.zig" },
@@ -266,7 +273,11 @@ pub const rows = [_]Row{
     .{
         .id = "ENV-2",
         .added_by = "ENV-Z",
-        .scope = &.{ "src/", "packages/", "tools/zigcheck/", "tests/abi_facts_tests.zig" },
+        .scope = &.{""},
+        .except = &.{
+            .{ .path = "build.zig", .names = &.{"qsenv"}, .reason = "it creates the module" },
+            .{ .path = "tests/consumer/main.zig", .names = &.{"qsenv"}, .reason = root.Except.consumer_test },
+        },
         .owners = &.{
             .{ .path = "packages/qsenv/src/qsenv.zig" },
             .{ .path = "packages/qsenv/src/tests.zig" },
@@ -317,7 +328,21 @@ pub const rows = [_]Row{
     .{
         .id = "ENV-3",
         .added_by = "ENV-Z",
-        .scope = &.{ "src/", "packages/", "tools/zigcheck/", "tests/abi_facts_tests.zig" },
+        .scope = &.{""},
+        .except = &.{
+            .{
+                .path = "build.zig",
+                .names = &.{
+                    "QS_" ++ "TRACE_CUDA",
+                    "QUICKSILVER_" ++ "BACKEND_PATH",
+                    "QUICKSILVER_" ++ "ENDPOINT",
+                    "QUICKSILVER_" ++ "MATH_ORDER",
+                    "QUICKSILVER_" ++ "RDNA_BACKEND",
+                    "ROCR_" ++ "VISIBLE_DEVICES",
+                },
+                .reason = "it sets these variables for the test programs that it runs",
+            },
+        },
         .owners = &.{
             .{ .path = "packages/qsenv/src/qsenv.zig" },
             .{ .path = "packages/qsenv/src/tests.zig" },
@@ -346,7 +371,7 @@ pub const rows = [_]Row{
     .{
         .id = "ENV-4",
         .added_by = "ENV-Z",
-        .scope = &.{ "src/", "packages/quickgroup-catalog/", "packages/quickllm/", "packages/quickmlx/", "packages/groups/", "packages/qs_test_support/", "tools/zigcheck/", "tests/abi_facts_tests.zig" },
+        .scope = &.{""},
         .owners = &.{},
         .include_tests = true,
         .rule = .{

@@ -23,10 +23,12 @@ const quickformats = @import("quickformats");
 const mlx_serve_text = @import("mlx_serve_text");
 
 pub const normalize = @import("normalize.zig");
+pub const template_family = @import("template_family.zig");
 pub const diag = @import("diag.zig");
 pub const tools = @import("tools.zig");
 const decode_stream = @import("decode_stream.zig");
 const gguf_loader = @import("gguf_loader.zig");
+const tiktoken_loader = @import("tiktoken_loader.zig");
 
 const Allocator = std.mem.Allocator;
 const UpstreamTok = mlx_serve_text.tokenizer.Tokenizer;
@@ -1655,14 +1657,21 @@ pub const Tokenizer = struct {
 
     /// Open `<model_dir>/tokenizer.json` via `fsopen` (`.typed` dir anchor + `.entry` read,
     /// supporting HF Hub snapshot blob symlinks while enforcing `MAX_TOKENIZER_JSON_BYTES`).
-    /// When `tokenizer.json` is absent, falls back to loading tokenizer metadata directly from
-    /// the `.gguf` file in `<model_dir>` via `quickformats.GgufFile` (#1661).
+    /// Without `tokenizer.json` it reads `tiktoken.model` with `tokenizer_config.json` (#2079), and without that the
+    /// tokenizer metadata of the `.gguf` file in `<model_dir>` via `quickformats.GgufFile` (#1661).
     pub fn openModelDir(io: std.Io, allocator: Allocator, model_dir: []const u8) !Tokenizer {
         var md = try ModelDir.open(allocator, model_dir);
         defer md.deinit();
         if (try readOptionalEntry(allocator, md.dir.fd, "tokenizer.json", MAX_TOKENIZER_JSON_BYTES)) |raw| {
             defer allocator.free(raw);
             return openJsonBytes(io, allocator, raw);
+        }
+        if (try readOptionalEntry(allocator, md.dir.fd, "tiktoken.model", tiktoken_loader.MAX_TIKTOKEN_BYTES)) |ranks| {
+            defer allocator.free(ranks);
+            try md.readJson();
+            const json_bytes = try tiktoken_loader.tokenizerJsonAlloc(allocator, ranks, md.config);
+            defer allocator.free(json_bytes);
+            return openJsonBytes(io, allocator, json_bytes);
         }
         return openFromParsedGguf(io, allocator, (try md.openGguf()) orelse return error.NotFound);
     }
@@ -2312,7 +2321,7 @@ fn parseSpecialTokensJson(
 }
 
 /// The one place that decides whether a fact about a model comes from its Hugging Face files or from its GGUF (#1799).
-/// - Tokenizer: `tokenizer.json`, else the GGUF.
+/// - Tokenizer: `tokenizer.json`, else `tiktoken.model`, else the GGUF.
 /// - Chat templates: all from the Hugging Face files if they have any, else all from the GGUF.
 /// - Special tokens: from the JSON files. The GGUF fills in what is missing if the template came from it, or if the
 ///   JSON files give none.
@@ -2776,7 +2785,8 @@ pub const Template = struct {
             diag.set("render input must be a JSON object");
             return error.InvalidArg;
         }
-        const req_obj = req_val.object;
+        var req_obj = req_val.object;
+        try normalize.fitTemplate(aa, &req_obj, self.source_bytes);
 
         const messages_val = req_obj.get("messages") orelse {
             diag.set("normalized request missing 'messages'");
@@ -2903,7 +2913,9 @@ pub const Template = struct {
 
 test {
     _ = tools;
+    _ = tiktoken_loader;
     _ = decode_stream;
+    _ = normalize;
 }
 
 test "error-path: Tokenizer.appendTokenText, appendUtf8Lossy" {

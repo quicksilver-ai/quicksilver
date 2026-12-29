@@ -1944,12 +1944,134 @@ test "quickserve+quicktok: non-assistant reasoning_content and reasoning are dro
     }
 }
 
+test "quickserve (#2079): the chat template of the engine package is for a model directory without one" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const Open = qs.tokenizer.ChatTemplates;
+    var model = std.testing.tmpDir(.{});
+    defer model.cleanup();
+    var engine = std.testing.tmpDir(.{});
+    defer engine.cleanup();
+    const model_dir = try model.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(model_dir);
+    const engine_dir = try engine.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(engine_dir);
+    const places: Open.Places = .{ .model_dir = model_dir, .engine_dir = engine_dir };
+    var buf: [2048]u8 = undefined;
+
+    {
+        var none = Open.open(gpa, places).ok;
+        defer none.deinit();
+        try std.testing.expect(none.chatTemplate() == null);
+        try std.testing.expectEqualStrings(qs.tokenizer.NO_CHAT_TEMPLATE, none.startLine(&buf, places));
+    }
+
+    try engine.dir.writeFile(io, .{ .sub_path = "chat_template.jinja", .data = "ENGINE" });
+    {
+        var templates = Open.open(gpa, places).ok;
+        defer templates.deinit();
+        const tpl = templates.chatTemplate() orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqualStrings("ENGINE", tpl.sourceBytes(false).?);
+        try std.testing.expectEqualStrings("ENGINE", tpl.sourceBytes(true).?);
+        const line = templates.startLine(&buf, places);
+        try std.testing.expect(std.mem.indexOf(u8, line, "of the engine package") != null);
+        try std.testing.expect(std.mem.indexOf(u8, line, engine_dir) != null);
+    }
+    {
+        // Without memory it fails. It never says that there is no template.
+        var fail_index: usize = 0;
+        while (true) : (fail_index += 1) {
+            var failing = std.testing.FailingAllocator.init(gpa, .{ .fail_index = fail_index });
+            switch (Open.open(failing.allocator(), places)) {
+                .ok => |t| {
+                    var templates = t;
+                    defer templates.deinit();
+                    try std.testing.expectEqual(Open.Source.engine_package, templates.source);
+                    if (!failing.has_induced_failure) break;
+                },
+                .failed => {},
+            }
+            try std.testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
+        }
+        try std.testing.expect(fail_index > 0);
+    }
+
+    // A file that is there and does not work is not the same as no file.
+    try engine.dir.writeFile(io, .{ .sub_path = "chat_template.jinja", .data = "{% if %}" });
+    const broken = Open.open(gpa, places).failed;
+    try std.testing.expect(std.mem.indexOf(u8, broken.message(), "of the engine package") != null);
+
+    // The model directory has one: the file of the package is not even read.
+    try model.dir.writeFile(io, .{ .sub_path = "chat_template.jinja", .data = "PACK" });
+    var own = Open.open(gpa, places).ok;
+    defer own.deinit();
+    try std.testing.expectEqualStrings("PACK", own.chatTemplate().?.sourceBytes(false).?);
+    try std.testing.expectEqualStrings("chat template: from the model folder", own.startLine(&buf, places));
+}
+
+test "quickserve (#2079): the chat template comes from the option, else from the model directory, else there is none" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const Open = qs.tokenizer.ChatTemplates;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir_path = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(dir_path);
+    const custom = try std.fs.path.join(gpa, &.{ dir_path, "custom.jinja" });
+    defer gpa.free(custom);
+
+    {
+        var none = Open.open(gpa, .{ .model_dir = dir_path }).ok;
+        defer none.deinit();
+        try std.testing.expect(none.chatTemplate() == null);
+    }
+    {
+        const missing = Open.open(gpa, .{ .model_dir = dir_path, .file = custom }).failed;
+        try std.testing.expect(std.mem.startsWith(u8, missing.message(), "failed to open --chat-template '"));
+        try std.testing.expect(std.mem.indexOf(u8, missing.message(), "custom.jinja") != null);
+    }
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "custom.jinja", .data = "CUSTOM" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "chat_template.jinja", .data = "PACK" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "tokenizer_config.json", .data = "{\"chat_template\":[{\"name\":\"tool_use\",\"template\":\"TOOLS\"}]}" });
+    for ([_]struct { file: ?[]const u8 = null, variant: ?[]const u8 = null, plain: []const u8, tools: []const u8 }{
+        .{ .plain = "PACK", .tools = "TOOLS" },
+        .{ .file = custom, .plain = "CUSTOM", .tools = "CUSTOM" },
+        .{ .variant = "tool_use", .plain = "TOOLS", .tools = "TOOLS" },
+    }) |c| {
+        var templates = Open.open(gpa, .{ .model_dir = dir_path, .file = c.file, .variant = c.variant }).ok;
+        defer templates.deinit();
+        const tpl = templates.chatTemplate() orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqualStrings(c.plain, tpl.sourceBytes(false).?);
+        try std.testing.expectEqualStrings(c.tools, tpl.sourceBytes(true).?);
+    }
+
+    const bad_variant = Open.open(gpa, .{ .model_dir = dir_path, .variant = "rag" }).failed;
+    try std.testing.expect(std.mem.indexOf(u8, bad_variant.message(), "variant 'rag'") != null);
+
+    // Without memory it fails at every allocation. It never gives a server with no template or with only one of the two.
+    var fail_index: usize = 0;
+    while (true) : (fail_index += 1) {
+        var failing = std.testing.FailingAllocator.init(gpa, .{ .fail_index = fail_index });
+        switch (Open.open(failing.allocator(), .{ .model_dir = dir_path })) {
+            .ok => |t| {
+                var templates = t;
+                defer templates.deinit();
+                try std.testing.expect(templates.default != null and templates.tool_use != null);
+                if (!failing.has_induced_failure) break;
+            },
+            .failed => |f| try std.testing.expect(f.message().len > 0),
+        }
+        try std.testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
+    }
+    try std.testing.expect(fail_index > 0);
+}
+
 test "quickserve tokenizer: clear early diagnostic when weight directory lacks tokenizer.json" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
 
-    // 1. Directory with `tiktoken.model` only (no `tokenizer.json`): openModelDir returns FileNotFound,
-    //    and formatOpenModelDirErrorAlloc explains clearly that tiktoken.model is not loaded directly.
+    // 1. Directory with `tiktoken.model` only (no `tokenizer.json`): it is refused, and the message names what is missing.
     {
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
@@ -1962,12 +2084,12 @@ test "quickserve tokenizer: clear early diagnostic when weight directory lacks t
             mut_t.deinit();
             return error.TestUnexpectedResult;
         } else |e| e;
-        try std.testing.expectEqual(error.NotFound, open_err);
-        const msg = try qs.tokenizer.formatOpenModelDirErrorAlloc(gpa, dir_path, open_err, "");
+        try std.testing.expectEqual(error.UnsupportedFeature, open_err);
+        const detail = try qt.lastErrorAlloc(gpa);
+        defer gpa.free(detail);
+        const msg = try qs.tokenizer.formatOpenModelDirErrorAlloc(gpa, dir_path, open_err, detail);
         defer gpa.free(msg);
-        try std.testing.expect(std.mem.indexOf(u8, msg, "missing tokenizer.json") != null);
-        try std.testing.expect(std.mem.indexOf(u8, msg, "tiktoken.model") != null);
-        try std.testing.expect(std.mem.indexOf(u8, msg, "quickpack.yaml") != null);
+        try std.testing.expect(std.mem.indexOf(u8, msg, "tiktoken.model needs the split regex 'pretokenize_regex' in tokenizer_config.json") != null);
     }
 
     // 2. Directory with `tokenizer.model` only (SentencePiece, no `tokenizer.json`).

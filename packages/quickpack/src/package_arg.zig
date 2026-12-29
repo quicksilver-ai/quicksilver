@@ -6,7 +6,6 @@
 //! answer and never look at short names or shorthand specs themselves.
 
 const std = @import("std");
-const fsopen = @import("fsopen");
 const qsgate = @import("qsgate");
 const activation = @import("activation.zig");
 const dep_manifest = @import("dep_manifest.zig");
@@ -130,19 +129,22 @@ fn applyDeclaredPathKind(a: Allocator, io: std.Io, dep: *manifest.DepSpec) !void
 }
 
 /// Sets `dep.kind` to the `package.kind` that the package declares, and keeps it when the package
-/// declares none. A git package is fetched into a temporary folder with `fetch_options`, which are
+/// declares none. A git package is fetched into an unfinished folder of `gen` with `fetch_options`, which are
 /// those of the install that follows; null means no download, so its kind stays as it is.
 /// A package manifest that cannot be read is an error.
-pub fn applyDeclaredKind(a: Allocator, io: std.Io, dep: *manifest.DepSpec, fetch_options: ?fetcher.InstallOptions) !void {
+pub fn applyDeclaredKind(
+    a: Allocator,
+    io: std.Io,
+    gen: *const activation.Generation,
+    dep: *manifest.DepSpec,
+    fetch_options: ?fetcher.InstallOptions,
+) !void {
     if (!kindNeedsFetch(dep)) return applyDeclaredPathKind(a, io, dep);
     const options = fetch_options orelse return;
 
-    const hist = fetcher.pkg_journal_cfg.history_rel;
-    var hdir = try fsopen.makeDirBeneath(a, fsopen.CWD, hist, .{ .source = .project, .max_bytes = 0 });
-    hdir.close();
-    const probe_root = try activation.temporary(a, hist);
+    const probe_root = try gen.makeTemp(a);
     defer a.free(probe_root);
-    defer fsopen.deleteRelTreeBestEffort(a, probe_root);
+    defer gen.discardTemp(a, probe_root);
 
     var probe = options;
     probe.store_root = probe_root;
@@ -150,6 +152,7 @@ pub fn applyDeclaredKind(a: Allocator, io: std.Io, dep: *manifest.DepSpec, fetch
     probe.enforce_approval = false;
     var entry = try fetcher.installDepWithOptions(a, io, dep, options.target_triple.backend, probe);
     defer entry.deinit(a);
+    try activation.checkpoint("crash:lookup");
     const pkg_path = try store.packagePath(a, probe_root, dep.kind, dep.name);
     defer a.free(pkg_path);
     // An adapted package (a closure of this repository, for example) declares its kind in the
@@ -244,7 +247,9 @@ test "error-path: parseSpec, applyDeclaredKind" {
             if (short.kind != .lib or !kindNeedsFetch(&short)) return error.TestUnexpectedResult;
             var local = try parseSpec(alloc, .{ .text = path_spec }, "demo", null, null);
             defer local.deinit(alloc);
-            try applyDeclaredKind(alloc, io_h, &local, null);
+            // A path package needs no folder of the generation.
+            const gen: activation.Generation = .{ .allocator = alloc, .io = io_h, .cfg = fetcher.pkg_journal_cfg };
+            try applyDeclaredKind(alloc, io_h, &gen, &local, null);
             if (local.kind != .model) return error.TestUnexpectedResult;
         }
     }.body, .{ io, text });

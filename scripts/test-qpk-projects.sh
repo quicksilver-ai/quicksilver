@@ -28,6 +28,7 @@ group_rest() {
   scripts/ci/run-test scripts/test-qpk-licenses.sh
   scripts/ci/run-test scripts/test-qpk-license-gate.sh "$qpk"
   scripts/ci/run-test scripts/test-qpk-selection.sh
+  scripts/ci/run-test scripts/test-qpk-backend-list.sh "$qpk"
   scripts/ci/run-test scripts/test-qpk-metal.sh
   scripts/ci/run-test scripts/test-qpk-target-lock-v4.sh "$qpk"
   scripts/ci/run-test scripts/test-qpk-s3-no-recipes.sh "$qpk"

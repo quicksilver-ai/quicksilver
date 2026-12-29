@@ -1,6 +1,6 @@
 // Copyright (C) 2026 Advanced Micro Devices, Inc.
 // SPDX-License-Identifier: MIT
-// Lifted verbatim from ROCm/plasm 63fd4bb (arch/gfx1201/engines/qwen4/kernels/k_lmhead_q4_0_b4_r128.asm via arch/gfx1151/translate/plasm_isa.py)
+// Modified from ROCm/plasm 63fd4bb (gfx1151 k_lmhead_q4_0_b4_r128): strict lowest-index-wins tie-break in reduction
 .amdgcn_target "amdgcn-amd-amdhsa--gfx1151"
 .text
 .globl k_lmhead_q4_0_b4_r128
@@ -241,15 +241,31 @@ k_lmhead_q4_0_b4_r128:
   ds_load_b32 v19, v8 offset:1792
   s_waitcnt lgkmcnt(0)
   v_cmp_gt_f32_e32 vcc_lo, v12, v4
+  v_cmp_eq_f32_e64 s29, v12, v4
+  v_cmp_lt_u32_e64 s30, v16, v22
+  s_and_b32 s29, s29, s30
+  s_or_b32 vcc_lo, vcc_lo, s29
   v_cndmask_b32_e32 v4, v4, v12, vcc_lo
   v_cndmask_b32_e32 v22, v22, v16, vcc_lo
   v_cmp_gt_f32_e32 vcc_lo, v13, v5
+  v_cmp_eq_f32_e64 s29, v13, v5
+  v_cmp_lt_u32_e64 s30, v17, v23
+  s_and_b32 s29, s29, s30
+  s_or_b32 vcc_lo, vcc_lo, s29
   v_cndmask_b32_e32 v5, v5, v13, vcc_lo
   v_cndmask_b32_e32 v23, v23, v17, vcc_lo
   v_cmp_gt_f32_e32 vcc_lo, v14, v6
+  v_cmp_eq_f32_e64 s29, v14, v6
+  v_cmp_lt_u32_e64 s30, v18, v24
+  s_and_b32 s29, s29, s30
+  s_or_b32 vcc_lo, vcc_lo, s29
   v_cndmask_b32_e32 v6, v6, v14, vcc_lo
   v_cndmask_b32_e32 v24, v24, v18, vcc_lo
   v_cmp_gt_f32_e32 vcc_lo, v15, v7
+  v_cmp_eq_f32_e64 s29, v15, v7
+  v_cmp_lt_u32_e64 s30, v19, v25
+  s_and_b32 s29, s29, s30
+  s_or_b32 vcc_lo, vcc_lo, s29
   v_cndmask_b32_e32 v7, v7, v15, vcc_lo
   v_cndmask_b32_e32 v25, v25, v19, vcc_lo
   ds_store_b32 v3, v4

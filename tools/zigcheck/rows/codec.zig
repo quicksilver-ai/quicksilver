@@ -8,7 +8,7 @@ pub const rows = [_]Row{
     .{
         .id = "CODEC-1",
         .added_by = "device-codec-pr0",
-        .scope = &.{ "src/", "packages/", "tools/zigcheck/", "tests/abi_facts_tests.zig" },
+        .scope = &.{""},
         .owners = &.{
             .{ .path = "packages/quickmlx/src/mlx.zig" },
             .{ .path = "packages/quickformats/src/codecs/ocp_mx.zig" },

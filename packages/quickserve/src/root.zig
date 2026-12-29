@@ -12,12 +12,14 @@ pub const tokenizer = @import("tokenizer.zig");
 pub const reasoning = @import("reasoning.zig");
 pub const openai = @import("openai.zig");
 pub const chat_completions = @import("chat_completions.zig");
+pub const kl_eval = @import("kl_eval.zig");
 pub const bench = @import("bench.zig");
 pub const bench_stream = @import("bench_stream.zig");
 pub const bench_run = @import("bench_run.zig");
 pub const bench_cool = @import("bench_cool.zig");
 pub const bench_box = @import("bench_box.zig");
 pub const bench_regex = @import("bench_regex.zig");
+pub const connection = @import("connection.zig");
 pub const http_server = @import("http_server.zig");
 pub const recipes = @import("recipes.zig");
 pub const check_abi = @import("check_abi.zig");
@@ -38,5 +40,8 @@ pub const ServerConfig = http_server.ServerConfig;
 pub const CliArgs = cli.CliArgs;
 
 test {
+    _ = bench_run;
+    _ = cli;
     _ = engine_host;
+    _ = kl_eval;
 }

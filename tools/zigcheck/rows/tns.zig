@@ -13,7 +13,7 @@ pub const rows = [_]Row{
         // `resolvePatchView`, `reinterpretDType`, `fromExternalView`, `reconcileExternalOp`).
         .id = "TNS-LOC-1",
         .added_by = "tensor-loc-owner-1155",
-        .scope = &.{ "src/", "packages/", "tools/zigcheck/", "tests/abi_facts_tests.zig" },
+        .scope = &.{""},
         .owners = &.{
             .{ .path = "src/types.zig" },
         },
@@ -37,7 +37,7 @@ pub const rows = [_]Row{
         // by `host_f64_ops.tsv`).
         .id = "MLX-BOX-1",
         .added_by = "host-float64-box-boundary-547",
-        .scope = &.{ "src/", "packages/", "tools/zigcheck/", "tests/abi_facts_tests.zig" },
+        .scope = &.{""},
         .owners = &.{
             .{ .path = "packages/quickmlx/src/mlx.zig", .decl = "ArrayBox" },
             .{ .path = "packages/quickmlx/src/mlx.zig", .decl = "LogicalBox" },
@@ -119,7 +119,7 @@ pub const rows = [_]Row{
         // routes strictly to Stock MLX kernels or fails closed naming the missing kernel.
         .id = "MLX-FALLBACK-1",
         .added_by = "no-silent-fallback-1484",
-        .scope = &.{ "packages/quickmlx/src/", "packages/groups/ops/src/mlx_abi.zig", "packages/groups/ops/src/mlx_sdpa_stock.zig", "packages/groups/ops/src/ops.zig" },
+        .scope = &.{ "packages/quickmlx/", "packages/groups/ops/src/mlx_abi.zig", "packages/groups/ops/src/mlx_sdpa_stock.zig", "packages/groups/ops/src/ops.zig" },
         .owners = &.{
             .{ .path = "packages/groups/ops/src/ops.zig", .decl = "Bf16GemmNtRoute" },
             .{ .path = "packages/groups/ops/src/ops.zig", .decl = "bf16_gemm_nt_contract" },
@@ -164,7 +164,7 @@ pub const rows = [_]Row{
         // `mlx_sdpa_stock.scratch`, and `mlx_sdpa_stock.dispatchFused`.
         .id = "SDPA-CHOOSER-1",
         .added_by = "sdpa-single-chooser-1302",
-        .scope = &.{ "src/", "packages/", "tools/zigcheck/", "tests/abi_facts_tests.zig" },
+        .scope = &.{""},
         .owners = &.{
             .{ .path = "packages/groups/ops/src/mlx_sdpa_stock.zig" },
         },
@@ -222,7 +222,14 @@ pub const rows = [_]Row{
         // bind to Zig's compiler_rt math instead of Apple libSystem.
         .id = "MLX-MATH-1",
         .added_by = "host-libm-owner-1484",
-        .scope = &.{"packages/quickmlx/src/"},
+        .scope = &.{"packages/quickmlx/"},
+        .except = &.{
+            .{
+                .path = "packages/quickmlx/test/gpu/sdpa.zig",
+                .names = &.{"@exp"},
+                .reason = "an f64 test reference: it must not use the code under test",
+            },
+        },
         .owners = &.{
             .{ .path = "packages/quickmlx/src/host_libm.zig" },
         },
@@ -241,7 +248,7 @@ pub const rows = [_]Row{
         // anywhere in `packages/quickmlx/src/` outside `packages/quickmlx/src/host_libm.zig`.
         .id = "MLX-MATH-2",
         .added_by = "host-libm-owner-1484",
-        .scope = &.{"packages/quickmlx/src/"},
+        .scope = &.{"packages/quickmlx/"},
         .owners = &.{
             .{ .path = "packages/quickmlx/src/host_libm.zig" },
         },

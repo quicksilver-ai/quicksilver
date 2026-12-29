@@ -100,18 +100,7 @@ pub const State = struct {
     }
 };
 
-pub fn pathInScope(rel_path: []const u8, scope: []const []const u8) bool {
-    for (scope) |prefix| {
-        if (prefix.len == 0) return true;
-        if (std.mem.eql(u8, rel_path, prefix)) return true;
-        if (std.mem.endsWith(u8, prefix, "/")) {
-            if (std.mem.startsWith(u8, rel_path, prefix)) return true;
-        } else if (std.mem.startsWith(u8, rel_path, prefix) and rel_path.len > prefix.len and rel_path[prefix.len] == '/') {
-            return true;
-        }
-    }
-    return false;
-}
+const pathInScope = root.pathInScope;
 
 fn isInList(path: []const u8, list: []const []const u8) bool {
     for (list) |item| {

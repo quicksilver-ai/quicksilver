@@ -1078,7 +1078,7 @@ test "ZC-ZON-PATHS: end-to-end checkTree catches both directions, ignores packag
 
     // 1. packages/ exists without root build.zig.zon -> ZC-ZON-PATHS.
     {
-        var rep = try root.checkTree(a, io, tree_path, empty_rows, &.{});
+        var rep = try root.checkTreeWithOptions(a, io, tree_path, .{ .whole_repo = false },empty_rows, &.{});
         defer rep.deinit(a);
         try std.testing.expectEqual(@as(usize, 1), rep.findings.items.len);
         try std.testing.expectEqualStrings(ROW_ID, rep.findings.items[0].row_id);
@@ -1099,7 +1099,7 @@ test "ZC-ZON-PATHS: end-to-end checkTree catches both directions, ignores packag
         ,
     });
     {
-        var rep = try root.checkTree(a, io, tree_path, empty_rows, &.{});
+        var rep = try root.checkTreeWithOptions(a, io, tree_path, .{ .whole_repo = false },empty_rows, &.{});
         defer rep.deinit(a);
         try std.testing.expectEqual(@as(usize, 0), rep.findings.items.len);
     }
@@ -1108,7 +1108,7 @@ test "ZC-ZON-PATHS: end-to-end checkTree catches both directions, ignores packag
     try tmp.dir.createDirPath(io, "tree/packages/pkg_b");
     try tmp.dir.writeFile(io, .{ .sub_path = "tree/packages/pkg_b/root.zig", .data = "pub const b: u32 = 2;\n" });
     {
-        var rep = try root.checkTree(a, io, tree_path, empty_rows, &.{});
+        var rep = try root.checkTreeWithOptions(a, io, tree_path, .{ .whole_repo = false },empty_rows, &.{});
         defer rep.deinit(a);
         try std.testing.expectEqual(@as(usize, 1), rep.findings.items.len);
         try std.testing.expectEqualStrings(ROW_ID, rep.findings.items[0].row_id);
@@ -1119,7 +1119,7 @@ test "ZC-ZON-PATHS: end-to-end checkTree catches both directions, ignores packag
     try tmp.dir.deleteTree(io, "tree/packages/pkg_a");
     try tmp.dir.deleteTree(io, "tree/packages/pkg_b");
     {
-        var rep = try root.checkTree(a, io, tree_path, empty_rows, &.{});
+        var rep = try root.checkTreeWithOptions(a, io, tree_path, .{ .whole_repo = false },empty_rows, &.{});
         defer rep.deinit(a);
         try std.testing.expectEqual(@as(usize, 1), rep.findings.items.len);
         try std.testing.expectEqualStrings(ROW_ID, rep.findings.items[0].row_id);
@@ -1131,7 +1131,7 @@ test "ZC-ZON-PATHS: end-to-end checkTree catches both directions, ignores packag
     try tmp.dir.writeFile(io, .{ .sub_path = "tree/real.zon", .data = ".{ .paths = .{} }\n" });
     try tmp.dir.symLink(io, "real.zon", "tree/build.zig.zon", .{});
     {
-        var rep = try root.checkTree(a, io, tree_path, empty_rows, &.{});
+        var rep = try root.checkTreeWithOptions(a, io, tree_path, .{ .whole_repo = false },empty_rows, &.{});
         defer rep.deinit(a);
         try std.testing.expectEqual(@as(usize, 1), rep.findings.items.len);
         try std.testing.expectEqualStrings("ZC-SYMLINK", rep.findings.items[0].row_id);
@@ -1278,7 +1278,7 @@ test "ZC-ZON-PATHS: checks every sub-package build.zig.zon, referenced files, le
     // 1. Fails on: root LICENSE, root THIRD-PARTY-MLX.txt, common/kernel_abi.zig, consumer/test/e4.zig.
     //    Does NOT falsely fail on root quickpack.yaml, dep.path("extra.zig"), or consumer's ../../scripts/data.tsv.
     {
-        var rep = try root.checkTree(a, io, repo_path, empty_rows, &.{});
+        var rep = try root.checkTreeWithOptions(a, io, repo_path, .{ .whole_repo = false },empty_rows, &.{});
         defer rep.deinit(a);
         try std.testing.expectEqual(@as(usize, 4), rep.findings.items.len);
 
@@ -1354,7 +1354,7 @@ test "ZC-ZON-PATHS: checks every sub-package build.zig.zon, referenced files, le
         ,
     });
     {
-        var rep = try root.checkTree(a, io, repo_path, empty_rows, &.{});
+        var rep = try root.checkTreeWithOptions(a, io, repo_path, .{ .whole_repo = false },empty_rows, &.{});
         defer rep.deinit(a);
         try std.testing.expectEqual(@as(usize, 0), rep.findings.items.len);
     }
@@ -1377,7 +1377,7 @@ test "ZC-ZON-PATHS: checks every sub-package build.zig.zon, referenced files, le
         ,
     });
     {
-        var rep = try root.checkTree(a, io, repo_path, empty_rows, &.{});
+        var rep = try root.checkTreeWithOptions(a, io, repo_path, .{ .whole_repo = false },empty_rows, &.{});
         defer rep.deinit(a);
         try std.testing.expectEqual(@as(usize, 1), rep.findings.items.len);
         try std.testing.expectEqualStrings("packages/common/build.zig.zon", rep.findings.items[0].path);

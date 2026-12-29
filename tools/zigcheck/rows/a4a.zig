@@ -8,7 +8,7 @@ pub const rows = [_]Row{
     .{
         .id = "A4A-7",
         .added_by = "area4-slice-a",
-        .scope = &.{"packages/quickmlx/src/mlx.zig"},
+        .scope = &.{"packages/quickmlx/"},
         .owners = &.{
             .{ .path = "packages/quickmlx/src/mlx.zig", .decl = "ActiveStream.initInPlace" },
             .{ .path = "packages/quickmlx/src/mlx.zig", .decl = "ActiveStream.nextEpoch" },
@@ -54,6 +54,7 @@ pub const rows = [_]Row{
             },
         },
     },
+    // Only mlx.zig: `open` is a normal name elsewhere. A4A-7 covers the whole package.
     .{
         .id = "A4A-8",
         .added_by = "area4-slice-a",

@@ -25,6 +25,7 @@ pub const rows = [_]Row{
             },
         } },
     },
+    // One file: the rule names functions of it, and fails if one of them is gone. OG-4 is the same.
     .{
         .id = "OG-1b",
         .added_by = "teardown-rev3",

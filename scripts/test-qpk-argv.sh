@@ -225,6 +225,80 @@ cd "$work/no-project"
 expect_refused "Cl12" "no quickpack.yaml" "$qpk" clean || true
 [ -f .quickpack/file ] || note_fail "Cl12" "qpk clean removed .quickpack of a folder without quickpack.yaml"
 
+# Cl14: the home does not exist yet, and QUICKPACK_HOME spells .quickpack of this folder in another way (#2036).
+spelled="$work/spelled"
+mkdir -p "$spelled"
+ln -s "$spelled/.quickpack" "$work/link-to-nothing"
+spelling_refused() {
+    local id=$1 needle=$2 home=$3 cmd
+    for cmd in "install --endpoint cpu" clean init; do
+        rm -rf "$spelled/quickpack.yaml"
+        [ "$cmd" = init ] || cp "$work/app.yaml" "$spelled/quickpack.yaml"
+        cd "$spelled"
+        # shellcheck disable=SC2086 # the words of the command
+        expect_refused "$id" "$needle" env QUICKPACK_HOME="$home" "$qpk" $cmd || true
+        if [ -e .quickpack ] || [ -e .Quickpack ] || [ -e .QUICKPACK ] || [ -e missing ]; then
+            note_fail "$id" "the refused qpk $cmd made a folder"
+            rm -rf .quickpack .Quickpack .QUICKPACK missing
+        fi
+        rm -rf .qpk-history quickpack.lock
+    done
+}
+spelling_refused "Cl14a" "the folder of qpk itself" "$spelled//.quickpack"
+spelling_refused "Cl14b" "without '..'" "$spelled/missing/../.quickpack"
+spelling_refused "Cl14c" "the folder of qpk itself" "$work/link-to-nothing"
+if [ "$(uname -s)" = Darwin ]; then
+    spelling_refused "Cl14d" "the folder of qpk itself" "$spelled/.Quickpack"
+    spelling_refused "Cl14e" "the folder of qpk itself" "$spelled/.QUICKPACK/sub"
+fi
+
+# Cl15: .quickpack of this folder is a home, but not the one of this command (#2036).
+home_survives "Cl15a" "$user_home" "$user_home" "$work/other-home" "$user_home/.quickpack" clean
+home_survives "Cl15b" "$user_home" "$user_home" "$work/other-home" "$user_home/.quickpack" install --endpoint cpu
+cd "$user_home"
+for cmd in clean "install --endpoint cpu"; do
+    # shellcheck disable=SC2086 # the words of the command
+    expect_refused "Cl15c" "the folder of qpk itself" env -u HOME QUICKPACK_HOME="$work/other-home" "$qpk" $cmd || true
+    if [ ! -f .quickpack/store/src/entry ] || [ ! -f .quickpack/approvals/token ]; then
+        note_fail "Cl15c" "qpk $cmd without HOME lost the qpk home"
+        rm -rf .quickpack
+        make_qpk_home .quickpack
+    fi
+done
+
+# Cl16: another qpk makes its home here while this command waits for the project lock (#2036).
+waited="$work/waited"
+for cmd in clean "install --endpoint cpu"; do
+    rm -rf "$waited"
+    mkdir -p "$waited/.qpk-history"
+    cp "$work/app.yaml" "$waited/quickpack.yaml"
+    cd "$waited"
+    python3 -c '
+import fcntl, pathlib, sys, time
+with open(".qpk-history/.lock", "w") as lock:
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    pathlib.Path("held").touch()
+    while not pathlib.Path("home-made").exists():
+        time.sleep(0.05)
+' &
+    holder=$!
+    until [ -e held ]; do sleep 0.05; done
+    # shellcheck disable=SC2086 # the words of the command
+    env QUICKPACK_HOME="$work/other-home" "$qpk" $cmd >"$work/out.log" 2>&1 &
+    waiting=$!
+    sleep 1
+    make_qpk_home "$waited/.quickpack"
+    touch home-made
+    wait "$holder"
+    rc=0
+    wait "$waiting" || rc=$?
+    if [ "$rc" -eq 1 ] && grep -Fq "the folder of qpk itself" "$work/out.log" && [ -f .quickpack/store/src/entry ] && [ -f .quickpack/approvals/token ]; then
+        note_pass
+    else
+        note_fail "Cl16" "qpk $cmd did not keep the home that appeared while it waited (exit $rc)"
+    fi
+done
+
 # Cl13 positive control: the global project, whose store is inside the home.
 if run_expect_code "Cl13" 0 "$qpk" install -g --endpoint cpu --no-build "path:$clean_proj/pkg_foo" &&
     run_expect_code "Cl13" 0 "$qpk" clean -g && [ ! -e "$QUICKPACK_HOME/global/.quickpack" ] && [ -d "$QUICKPACK_HOME/store" ]; then

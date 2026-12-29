@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # scripts/ci/run-test scripts/test-qpk-recovery.sh /absolute/path/to/test-qpk
 # Requires Python 3.9+ and a test build implementing QPK_TEST_FAILPOINT.
-# crash:locked (in Generation.open after recover), staged, draft, pending,
-# exchanged, published, before-manifest, delete-* exit immediately with status 86.
+# crash:locked (in Generation.open after recover), lookup, slot-made, slot-written, staged, draft,
+# pending, exchanged, restore-*, published, link-made, before-manifest, delete-* exit immediately
+# with status 86.
 # enospc:trash-move: the rename into the trash finds no space.
 # enospc:stage, draft, publish return NoSpaceLeft. fail:after-exchange and
 # fail:after-commit return SyncFailed between rename/unlink and trailing fsync.
@@ -159,6 +160,12 @@ def check_previous(expected=None):
     if prev_path.is_file():
         slot_dir = Path(".qpk-history") / prev_path.read_text() / "store"
         require((slot_dir / ".qpk-lock").is_file(), f"history slot {slot_dir} holds no generation")
+
+
+def leftovers():
+    """What a killed command leaves in `.qpk-history`; the next command that takes the lock removes it."""
+    return sorted(p.name for p in Path(".qpk-history").iterdir()
+                  if p.name.startswith((".tmp-", ".trash-", "restore.tmp", ".restore.tmp")))
 
 
 def seed(root, name):
@@ -449,7 +456,7 @@ def property_single_process(root):
     import shutil
 
     common_install_faults = (
-        "crash:locked", "crash:staged", "crash:draft", "crash:pending",
+        "crash:locked", "crash:slot-made", "crash:slot-written", "crash:staged", "crash:draft", "crash:pending",
         "crash:exchanged", "crash:published",
         "enospc:stage", "enospc:draft", "enospc:publish",
         "fail:after-exchange", "fail:after-commit",
@@ -473,6 +480,7 @@ def property_single_process(root):
         require(not pending.exists(), f"{case_id}: pending survived recovery")
         require(not journal_meta.exists(), f"{case_id}: journal survived recovery")
         require(not epoch_file.exists(), f"{case_id}: epoch file written")
+        require(not leftovers(), f"{case_id}: the next command left {leftovers()}")
         cur_lock = lock.read_bytes()
         store_lock = Path(".quickpack/.qpk-lock").read_bytes()
         require(cur_lock == store_lock, f"{case_id}: quickpack.lock != .quickpack/.qpk-lock")
@@ -1052,6 +1060,124 @@ def t19_two_commands_at_once_lose_nothing(root):
     print("PASS t19d-clean", flush=True)
 
 
+# t20: a folder of `.qpk-history` that is not finished has a name of its own, so no later command keeps it.
+def slots():
+    return sorted(p.name for p in Path(".qpk-history").iterdir() if p.name.startswith("qpk-"))
+
+
+def t20a_killed_install(root):
+    # An install that is killed before it is finished leaves no slot, and `gc` counts what it left.
+    for point in ("crash:slot-made", "crash:slot-written"):
+        old = seed(root, f"t20-{point.replace(':', '-')}")
+        before = slots()
+        run(install, point)
+        require(len(leftovers()) == 1 and slots() == before, f"{point}: {leftovers()}, slots {before} -> {slots()}")
+        log = run(("gc", "--dry-run"))
+        require("would remove 1 leftover(s)" in log and len(leftovers()) == 1, f"{point}: gc --dry-run:\n{log}")
+        log = run(("gc",))
+        require("removed 1 leftover(s)" in log and not leftovers() and slots() == before, f"{point}: gc:\n{log}")
+        consistent(old)
+    print("PASS t20a-install", flush=True)
+
+
+def t20b_killed_lookup(root):
+    # `qpk add` downloads a git package to find its kind. A kill there leaves no slot either.
+    seed(root, "t20-lookup")
+    repo = Path("repo").resolve()
+    repo.mkdir()
+    (repo / "quickpack.yaml").write_text("package:\n  name: looked\n  version: 1.0.0\n  kind: lib\n  license: MIT\n")
+    (repo / "LICENSE").write_text("MIT License\nPermission is hereby granted, free of charge, without restriction.\n")
+    git = ["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false"]
+    for args in (["init", "-q", "-b", "main"], ["add", "-A"], ["commit", "-q", "-m", "one"]):
+        subprocess.run([*git, *args], check=True)
+    url = "https://example.invalid/looked.git"
+    add = ("add", f"git+{url}@main", "--name", "looked")
+    env = {"GIT_ALLOW_PROTOCOL": "file:https", "GIT_CONFIG_COUNT": "1",
+           "GIT_CONFIG_KEY_0": f"url.file://{repo}.insteadOf", "GIT_CONFIG_VALUE_0": url}
+    before = slots()
+    proc = start(add, "crash:lookup", env)
+    log, _ = proc.communicate(timeout=HANG_LIMIT_S)
+    require(proc.returncode == 86, f"the lookup was not reached (exit {proc.returncode}):\n{log}")
+    require(len(leftovers()) == 1 and slots() == before, f"a killed lookup: {leftovers()}, slots {before} -> {slots()}")
+    finish(start(add, extra_env=env))
+    require(not leftovers() and Path(".quickpack/libs/looked/LICENSE").exists(), f"add after a killed lookup left {leftovers()}")
+    print("PASS t20b-lookup", flush=True)
+
+
+def t20c_killed_recovery(root):
+    # Recovery puts the earlier `quickpack.lock` back too, also if it is killed on the way.
+    for point in ("crash:restore-written", "crash:restore-exchanged"):
+        old = seed(root, f"t20-{point.replace(':', '-')}")
+        run(install, "crash:exchanged")
+        (Path(".quickpack") / data).write_bytes(b"corrupted\n")
+        lock.write_bytes(b"# edited after the kill\n" + old[1])
+        run(("recover",), point)
+        require(lock.read_bytes() != old[1] and "restore.tmp" in leftovers(), f"{point}: the kill came at another step")
+        run(("recover",))
+        consistent(old)
+        require(not leftovers(), f"{point}: recovery left {leftovers()}")
+    print("PASS t20c-restore", flush=True)
+
+
+def t20d_unfinished_link(root):
+    # The repair of the command links removes a link that got no command name.
+    seed(root, "t20-link")
+    pkg = Path("tool").resolve()
+    (pkg / "bin").mkdir(parents=True)
+    (pkg / "LICENSE").write_text("MIT License\nPermission is hereby granted, free of charge, without restriction.\n")
+    (pkg / "bin/tool").write_text("#!/bin/sh\necho tool\n")
+    (pkg / "bin/tool").chmod(0o755)
+    (pkg / "quickpack.yaml").write_text("package:\n  name: tool\n  version: 1.0.0\n  kind: lib\n  license: MIT\nbin:\n  tool: bin/tool\n")
+    links = {"QPK_INSTALL_DIR": str(Path("links").resolve())}
+    proc = start(("install", "-g", "--no-modify-path", f"path:{pkg}"), "crash:link-made", links)
+    log, _ = proc.communicate(timeout=HANG_LIMIT_S)
+    require(proc.returncode == 86 and [p.name[:9] for p in Path("links").iterdir()] == [".qpk-bin-"], f"no unfinished link:\n{log}")
+    finish(start(("recover", "-g"), extra_env=links))
+    require([p.name for p in Path("links").iterdir()] == ["tool"], f"links after the repair: {list(Path('links').iterdir())}")
+    print("PASS t20d-link", flush=True)
+
+
+def t20e_build_lives_on(root):
+    import time
+
+    # The build of a killed qpk may still write. That stops no later command, and in the end nothing is left.
+    old = seed(root, "t20-build-lives-on")
+    home = Path("home").resolve()
+    os.mkfifo(home / "gate")
+    build = f'echo ready > {home}/ready; read token < {home}/gate; mkdir -p "$HOME/late" sub; echo x > "$HOME/late/f"; echo x > sub/f; echo done > {home}/done'
+    text = manifest_file.read_text()
+    old_build = next(line for line in text.splitlines() if line.startswith("    build: "))
+    manifest_file.write_text(text.replace(old_build, f"    build: {json.dumps(build)}"))
+    run(("approve", "fixture"))
+    proc = start(("install", "--allow-builds"))
+    end = time.monotonic() + HANG_LIMIT_S
+    while not (home / "ready").exists():
+        if proc.poll() is not None or time.monotonic() > end:
+            stop(proc)
+            require(False, "the build did not start")
+        time.sleep(0.02)
+    os.kill(proc.pid, signal.SIGKILL)
+    proc.wait(timeout=HANG_LIMIT_S)
+    require(leftovers(), "the killed install left nothing")
+    run(("gc",))
+    try:
+        gate = os.open(home / "gate", os.O_WRONLY | os.O_NONBLOCK)
+    except OSError:
+        gate = None  # The build ended together with qpk.
+    if gate is not None:
+        os.write(gate, b"go\n")
+        os.close(gate)
+        end = time.monotonic() + 30
+        while not (home / "done").exists() and time.monotonic() < end:
+            run(("gc",))
+            time.sleep(0.02)
+    proc.stdout.close()
+    run(("gc",))
+    require(not leftovers(), f"after the build ended, gc left {leftovers()}")
+    consistent(old)
+    print("PASS t20e-build-lives-on", flush=True)
+
+
 original = Path.cwd()
 with tempfile.TemporaryDirectory(prefix="qpk-recovery-") as tmp:
     root = Path(tmp).resolve()
@@ -1077,6 +1203,11 @@ with tempfile.TemporaryDirectory(prefix="qpk-recovery-") as tmp:
         t17_patch_edit_post_rename_sync_preserves_overlay(root)
         t18_project_lock_concurrency_and_reclaim(root)
         t19_two_commands_at_once_lose_nothing(root)
+        t20a_killed_install(root)
+        t20b_killed_lookup(root)
+        t20c_killed_recovery(root)
+        t20d_unfinished_link(root)
+        t20e_build_lives_on(root)
     finally:
         os.chdir(original)
         for cur, dirs, files in os.walk(root):

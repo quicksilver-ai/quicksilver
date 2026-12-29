@@ -666,6 +666,8 @@ test "forms of quickpack.yaml that need more than a new line" {
         .{ "libs: {}   # mine\n", c.addLib, "libs:   # mine\n  two:\n    source: path\n    path: ../two\n" },
         // An entry on one line gets a new form, but keeps what it means.
         .{ "libs:\n  one: {repo: acme/one, rev: v1, endpoints: [cpu]}\n", c.newVersion, "libs:\n  one:\n    source: github\n    repo: acme/one\n    version: ^2.0.0\n    endpoints:\n      - cpu\n" },
+        .{ "libs:\n  one: {repo: acme/one, rev: v1, entrypoints: {cpu: {library: l.so, target: apple-silicon, arch: arm64}}}\n", c.newVersion, "libs:\n  one:\n    source: github\n    repo: acme/one\n    version: ^2.0.0\n    entrypoints:\n      cpu:\n        library: l.so\n        target: apple-silicon\n        arch: arm64\n" },
+        .{ "libs:\n  one: {repo: acme/one, rev: v1, size: 1234567}\n", c.newVersion, "libs:\n  one:\n    source: github\n    repo: acme/one\n    version: ^2.0.0\n    size: 1234567\n" },
         .{ "libs:\n  one: github:acme/one@v1\n", c.newVersion, "libs:\n  one:\n    source: github\n    repo: acme/one\n    version: ^2.0.0\n" },
     };
     for (cases, 0..) |case, i| {
@@ -884,7 +886,7 @@ const FULL_FILE =
     \\  waive: [{path: bin/x, sha256: abababababababababababababababababababababababababababababababab, reason: read}]
     \\endpoints: [cpu, metal]
     \\entrypoints:
-    \\  cpu: {library: l.so, symbol: l_init, shutdown_symbol: l_end, build: [cc, "a:b"]}
+    \\  cpu: {library: l.so, symbol: l_init, shutdown_symbol: l_end, build: [cc, "a:b"], target: linux, arch: arm64}
     \\bin: {tool: bin/tool}
     \\scripts: {build: make, test: make test}
     \\libs:
@@ -926,6 +928,7 @@ const FULL_FILE =
     \\    repo: org/w
     \\    rev: main
     \\    optional: true
+    \\    size: 1234567
     \\    files:
     \\      a.json: abababababababababababababababababababababababababababababababab
     \\      b.json: {source: "hf://org/x@abababababababababababababababababababab", sha256: abababababababababababababababababababababababababababababababab, path: c.json}
@@ -968,6 +971,21 @@ test "every field of a manifest survives qpk's own writer, and a copy of the dep
         // Without a value in `FULL_FILE`, a field that gets lost would not show.
         try std.testing.expectEqual(DEP_FIELDS.get(f).group != .derived, set);
     }
+}
+
+test "a manifest that qpk writes into a package lacks only target, arch and an exact size" {
+    const a = std.testing.allocator;
+    const no_notes = try std.mem.replaceOwned(u8, a, FULL_FILE, ", target: linux, arch: arm64", "");
+    defer a.free(no_notes);
+    const plain = try std.mem.replaceOwned(u8, a, no_notes, "size: 1234567", "size: 1.2 MiB");
+    defer a.free(plain);
+    var m = try Manifest.parseFromYaml(a, plain);
+    defer m.deinit();
+    const file = try m.fileTextAlloc(a);
+    defer a.free(file);
+    const generated = try m.serialize(a);
+    defer a.free(generated);
+    try std.testing.expectEqualStrings(file, generated);
 }
 
 test "error-path: anotherVersion" {

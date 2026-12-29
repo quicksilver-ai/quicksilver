@@ -54,6 +54,8 @@ const EXTRA_DEP_KEYS = [_][]const u8{
     "rev",
     "sha256",
     "build",
+    "files",
+    "entrypoints",
 };
 
 pub const ADAPTED_MANIFEST_FILE = ".quickpack-adapted.yaml";
@@ -132,171 +134,14 @@ fn hasRegularMarker(allocator: Allocator, dir_fd: fsopen.Fd, dir_display: []cons
 
 // ── Extra Synthetic Transitive Dependencies ──────────────────────────────────
 
-pub const ExtraDep = struct {
-    name: []u8,
-    kind: manifest.DepKind = .lib,
-    source: manifest.SourceKind = .github,
-    repo: ?[]u8 = null,
-    url: ?[]u8 = null,
-    path: ?[]u8 = null,
-    subdir: ?[]u8 = null,
-    version: ?[]u8 = null,
-    rev: ?[]u8 = null,
-    sha256: ?[]u8 = null,
-    build_cmd: ?[]u8 = null,
-
-    pub fn deinit(self: *ExtraDep, a: Allocator) void {
-        a.free(self.name);
-        if (self.repo) |s| a.free(s);
-        if (self.url) |s| a.free(s);
-        if (self.path) |s| a.free(s);
-        if (self.subdir) |s| a.free(s);
-        if (self.version) |s| a.free(s);
-        if (self.rev) |s| a.free(s);
-        if (self.sha256) |s| a.free(s);
-        if (self.build_cmd) |s| a.free(s);
-    }
-
-    fn orderOptSlice(x: ?[]const u8, y: ?[]const u8) std.math.Order {
-        if (x == null and y == null) return .eq;
-        if (x == null) return .lt;
-        if (y == null) return .gt;
-        return std.mem.order(u8, x.?, y.?);
-    }
-
-    /// Total order over every serialized/hashed field of `ExtraDep` so sorting
-    /// same-name entries appended across a recipe chain is completely order-independent.
-    pub fn order(x: *const ExtraDep, y: *const ExtraDep) std.math.Order {
-        var o = std.mem.order(u8, x.name, y.name);
-        if (o != .eq) return o;
-        if (x.kind != y.kind) return std.math.order(@backingInt(x.kind), @backingInt(y.kind));
-        if (x.source != y.source) return std.math.order(@backingInt(x.source), @backingInt(y.source));
-        o = orderOptSlice(x.repo, y.repo);
-        if (o != .eq) return o;
-        o = orderOptSlice(x.url, y.url);
-        if (o != .eq) return o;
-        o = orderOptSlice(x.path, y.path);
-        if (o != .eq) return o;
-        o = orderOptSlice(x.subdir, y.subdir);
-        if (o != .eq) return o;
-        o = orderOptSlice(x.version, y.version);
-        if (o != .eq) return o;
-        o = orderOptSlice(x.rev, y.rev);
-        if (o != .eq) return o;
-        o = orderOptSlice(x.sha256, y.sha256);
-        if (o != .eq) return o;
-        return orderOptSlice(x.build_cmd, y.build_cmd);
-    }
-
-    pub fn clone(self: *const ExtraDep, a: Allocator) Allocator.Error!ExtraDep {
-        const name_d = try a.dupe(u8, self.name);
-        errdefer a.free(name_d);
-        const repo_d = if (self.repo) |s| try a.dupe(u8, s) else null;
-        errdefer if (repo_d) |s| a.free(s);
-        const url_d = if (self.url) |s| try a.dupe(u8, s) else null;
-        errdefer if (url_d) |s| a.free(s);
-        const path_d = if (self.path) |s| try a.dupe(u8, s) else null;
-        errdefer if (path_d) |s| a.free(s);
-        const sub_d = if (self.subdir) |s| try a.dupe(u8, s) else null;
-        errdefer if (sub_d) |s| a.free(s);
-        const ver_d = if (self.version) |s| try a.dupe(u8, s) else null;
-        errdefer if (ver_d) |s| a.free(s);
-        const rev_d = if (self.rev) |s| try a.dupe(u8, s) else null;
-        errdefer if (rev_d) |s| a.free(s);
-        const sha_d = if (self.sha256) |s| try a.dupe(u8, s) else null;
-        errdefer if (sha_d) |s| a.free(s);
-        const build_d = if (self.build_cmd) |s| try a.dupe(u8, s) else null;
-        return .{
-            .name = name_d,
-            .kind = self.kind,
-            .source = self.source,
-            .repo = repo_d,
-            .url = url_d,
-            .path = path_d,
-            .subdir = sub_d,
-            .version = ver_d,
-            .rev = rev_d,
-            .sha256 = sha_d,
-            .build_cmd = build_d,
-        };
-    }
-
-    pub fn toDepSpec(self: *const ExtraDep, a: Allocator) Allocator.Error!manifest.DepSpec {
-        const name_d = try a.dupe(u8, self.name);
-        errdefer a.free(name_d);
-        const repo_d = if (self.repo) |s| try a.dupe(u8, s) else null;
-        errdefer if (repo_d) |s| a.free(s);
-        const url_d = if (self.url) |s| try a.dupe(u8, s) else null;
-        errdefer if (url_d) |s| a.free(s);
-        const path_d = if (self.path) |s| try a.dupe(u8, s) else null;
-        errdefer if (path_d) |s| a.free(s);
-        const sub_d = if (self.subdir) |s| try a.dupe(u8, s) else null;
-        errdefer if (sub_d) |s| a.free(s);
-        const ver_d = if (self.version) |s| try a.dupe(u8, s) else null;
-        errdefer if (ver_d) |s| a.free(s);
-        const rev_d = if (self.rev) |s| try a.dupe(u8, s) else null;
-        errdefer if (rev_d) |s| a.free(s);
-        const sha_d = if (self.sha256) |s| try a.dupe(u8, s) else null;
-        errdefer if (sha_d) |s| a.free(s);
-        const build_d = if (self.build_cmd) |s| try manifest.BuildSpec.fromShellAlloc(a, s) else null;
-        return .{
-            .name = name_d,
-            .kind = self.kind,
-            .source = self.source,
-            .repo = repo_d,
-            .url = url_d,
-            .path = path_d,
-            .subdir = sub_d,
-            .version = ver_d,
-            .rev = rev_d,
-            .sha256 = sha_d,
-            .build_cmd = build_d,
-        };
-    }
-
-    fn fromDepSpec(a: Allocator, d: *const manifest.DepSpec) Allocator.Error!ExtraDep {
-        const name_d = try a.dupe(u8, d.name);
-        errdefer a.free(name_d);
-        const repo_d = if (d.repo) |s| try a.dupe(u8, s) else null;
-        errdefer if (repo_d) |s| a.free(s);
-        const url_d = if (d.url) |s| try a.dupe(u8, s) else null;
-        errdefer if (url_d) |s| a.free(s);
-        const path_d = if (d.path) |s| try a.dupe(u8, s) else null;
-        errdefer if (path_d) |s| a.free(s);
-        const sub_d = if (d.subdir) |s| try a.dupe(u8, s) else null;
-        errdefer if (sub_d) |s| a.free(s);
-        const ver_d = if (d.version) |s| try a.dupe(u8, s) else null;
-        errdefer if (ver_d) |s| a.free(s);
-        const rev_d = if (d.rev) |s| try a.dupe(u8, s) else null;
-        errdefer if (rev_d) |s| a.free(s);
-        const sha_d = if (d.sha256) |s| try a.dupe(u8, s) else null;
-        errdefer if (sha_d) |s| a.free(s);
-        const build_d = if (d.build_cmd) |*b| if (b.legacyShell()) |s| try a.dupe(u8, s) else null else null;
-        return .{
-            .name = name_d,
-            .kind = d.kind,
-            .source = d.source,
-            .repo = repo_d,
-            .url = url_d,
-            .path = path_d,
-            .subdir = sub_d,
-            .version = ver_d,
-            .rev = rev_d,
-            .sha256 = sha_d,
-            .build_cmd = build_d,
-        };
-    }
-};
-
-fn parseExtraDepFromMap(a: Allocator, dep_name: []const u8, dmap: *const qsyaml.Map) !ExtraDep {
+fn parseExtraDepFromMap(a: Allocator, dep_name: []const u8, dmap: *const qsyaml.Map) !manifest.DepSpec {
     dmap.expectOnly(&EXTRA_DEP_KEYS, null) catch return error.InvalidAdapter;
     var kind: manifest.DepKind = .lib;
     if (dmap.getOptionalString("kind", null) catch return error.InvalidAdapter) |ks| {
         kind = manifest.DepKind.fromString(ks) orelse return error.InvalidAdapter;
     }
 
-    var ed_ref_from_default = false;
-    var ed: ExtraDep = blk_ed: {
+    var ed: manifest.DepSpec = blk_ed: {
         if (dmap.getOptionalString("source", null) catch return error.InvalidSource) |ss| {
             if (manifest.SourceKind.fromString(ss)) |sk| {
                 break :blk_ed .{
@@ -306,10 +151,7 @@ fn parseExtraDepFromMap(a: Allocator, dep_name: []const u8, dmap: *const qsyaml.
                 };
             }
             if (manifest.looksLikeShorthandSpec(ss)) {
-                var ds = try manifest.parseShorthandSpec(a, ss, dep_name, kind);
-                defer ds.deinit(a);
-                ed_ref_from_default = ds.ref_from_default;
-                break :blk_ed try ExtraDep.fromDepSpec(a, &ds);
+                break :blk_ed try manifest.parseShorthandSpec(a, ss, dep_name, kind);
             }
             return error.InvalidSource;
         } else if (dmap.get("path") != null) {
@@ -345,17 +187,19 @@ fn parseExtraDepFromMap(a: Allocator, dep_name: []const u8, dmap: *const qsyaml.
     }
     const explicit_version = dmap.getOptionalNullableString("version", null) catch return error.InvalidVersion;
     const explicit_rev = dmap.getOptionalString("rev", null) catch return error.InvalidAdapter;
-    try manifest.applyExplicitSelectors(a, &ed.version, &ed.rev, &ed_ref_from_default, explicit_version, null, explicit_rev);
+    try manifest.applyExplicitSelectors(a, &ed.version, &ed.rev, &ed.ref_from_default, explicit_version, null, explicit_rev);
     if (dmap.getOptionalString("sha256", null) catch return error.InvalidAdapter) |s| {
         const d = try a.dupe(u8, s);
         if (ed.sha256) |old| a.free(old);
         ed.sha256 = d;
     }
     if (dmap.getOptionalString("build", null) catch return error.InvalidAdapter) |s| {
-        const d = try a.dupe(u8, s);
-        if (ed.build_cmd) |old| a.free(old);
+        const d = try manifest.BuildSpec.fromShellAlloc(a, s);
+        if (ed.build_cmd) |*old| old.deinit(a);
         ed.build_cmd = d;
     }
+    if (dmap.getOptionalList("files", null) catch return error.InvalidAdapter) |list| try manifest.replaceFiles(a, list, &ed.files);
+    if (dmap.getOptionalMap("entrypoints", null) catch return error.InvalidEntrypoint) |map| try manifest.replaceEntrypoints(a, map, &ed.entrypoints);
     return ed;
 }
 
@@ -373,7 +217,7 @@ pub const AdapterOverlay = struct {
     shim: ?[]u8 = null,
     env: std.StringArrayHashMapUnmanaged([]u8) = .empty,
     entrypoints: manifest.EntrypointMap = .empty,
-    extra_deps: std.ArrayListUnmanaged(ExtraDep) = .empty,
+    extra_deps: std.ArrayListUnmanaged(manifest.DepSpec) = .empty,
 
     pub fn deinit(self: *AdapterOverlay, a: Allocator) void {
         if (self.kind) |s| a.free(s);
@@ -401,14 +245,14 @@ pub const AdapterOverlay = struct {
         return false;
     }
 
-    /// Returns indices into `self.extra_deps` sorted by `ExtraDep.order` (total order
-    /// over all fields). Shared by serialization, synthesis, and `baseIdentityDigest`.
+    /// Returns indices into `self.extra_deps` sorted by name. The names are the
+    /// keys of one map, so each is there once. Shared by serialization, synthesis, and `baseIdentityDigest`.
     pub fn sortedExtraDepIndices(self: *const AdapterOverlay, a: Allocator) Allocator.Error![]usize {
         const order = try a.alloc(usize, self.extra_deps.items.len);
         for (order, 0..) |*slot, i| slot.* = i;
         std.mem.sort(usize, order, self.extra_deps.items, struct {
-            fn lessThan(items: []const ExtraDep, x: usize, y: usize) bool {
-                return ExtraDep.order(&items[x], &items[y]) == .lt;
+            fn lessThan(items: []const manifest.DepSpec, x: usize, y: usize) bool {
+                return std.mem.lessThan(u8, items[x].name, items[y].name);
             }
         }.lessThan);
         return order;
@@ -541,9 +385,7 @@ pub const AdapterOverlay = struct {
                     switch (kv.value_ptr.*) {
                         .scalar => {
                             const shorthand = kv.value_ptr.asString(dep_name, null) catch return error.InvalidAdapter;
-                            var ds = try manifest.parseShorthandSpec(a, shorthand, dep_name, .lib);
-                            defer ds.deinit(a);
-                            var ed = try ExtraDep.fromDepSpec(a, &ds);
+                            var ed = try manifest.parseShorthandSpec(a, shorthand, dep_name, .lib);
                             errdefer ed.deinit(a);
                             try ov.extra_deps.append(a, ed);
                         },
@@ -776,10 +618,16 @@ pub const AdapterOverlay = struct {
                     try qsyaml.writeScalar(w, sh);
                     try w.writeByte('\n');
                 }
-                if (ed.build_cmd) |bc| {
-                    try w.print("{s}      build: ", .{base_indent});
-                    try qsyaml.writeScalar(w, bc);
-                    try w.writeByte('\n');
+                const indent = try std.fmt.allocPrint(a, "{s}      ", .{base_indent});
+                defer a.free(indent);
+                if (ed.build_cmd) |*bc| try bc.writeYamlField(w, indent, "build", use);
+                if (ed.files.items.len > 0) {
+                    try w.print("{s}files:\n", .{indent});
+                    try manifest.writeConstStringListSorted(w, a, ed.files.items, indent);
+                }
+                if (ed.entrypoints.count() > 0) {
+                    try w.print("{s}entrypoints:\n", .{indent});
+                    try manifest.writeSortedEntrypoints(w, a, &ed.entrypoints, indent, use);
                 }
             }
         }
@@ -1277,7 +1125,9 @@ pub fn detectAndSynthesize(
             defer allocator.free(ed_order);
             for (ed_order) |idx| {
                 const ed = &ov.extra_deps.items[idx];
-                var ds = try ed.toDepSpec(allocator);
+                var ds = try ed.clone(allocator);
+                // As it reads back from the generated manifest.
+                ds.ref_from_default = false;
                 errdefer ds.deinit(allocator);
                 try synth.deps.append(allocator, ds);
             }
@@ -1449,7 +1299,7 @@ fn sameRepository(x: *const manifest.DepSpec, y: *const manifest.DepSpec) bool {
 }
 
 /// The manifest of the package in the closure that satisfies `dep`, or null. `dep` must ask for the
-/// repository of `origin`, for a build only, and for nothing else than a version.
+/// repository of `origin`, for a build only, and for nothing else than a version and endpoints.
 fn buildNeighbour(
     a: Allocator,
     _: std.Io,
@@ -1460,7 +1310,7 @@ fn buildNeighbour(
     if (!dep.source_only or !sameRepository(dep, origin)) return null;
     if (dep.rev != null and !dep.ref_from_default) return null;
     if (dep.sha256 != null or dep.build_cmd != null or dep.effectiveAdapter() != .none or
-        dep.patches.items.len > 0 or dep.files.items.len > 0) return null;
+        dep.patches.items.len > 0 or dep.files.items.len > 0 or dep.entrypoints.count() > 0) return null;
 
     const subdir = manifest.normalizeRelativeSubdir(dep.subdir orelse return null) orelse return null;
     const dir = try std.fmt.allocPrint(a, "{s}/{s}", .{ closure_dir, subdir });
@@ -1513,6 +1363,11 @@ fn dropBuildNeighbours(
 
     var i: usize = 0;
     while (i < m.deps.items.len) {
+        // It stays a package of its own, because what it needs would be installed for every endpoint.
+        if (m.deps.items[i].endpoints.items.len > 0) {
+            i += 1;
+            continue;
+        }
         var neighbour = (try buildNeighbour(a, io, closure_dir, &m.deps.items[i], origin)) orelse {
             i += 1;
             continue;
@@ -1542,6 +1397,14 @@ fn dropBuildNeighbours(
         if (dep.source_only and sameRepository(dep, origin)) {
             const subdir = manifest.normalizeRelativeSubdir(dep.subdir orelse "") orelse "";
             if (seen.contains(subdir)) {
+                // Another package needs it for every endpoint.
+                if (dep.endpoints.items.len > 0) if (try buildNeighbour(a, io, closure_dir, dep, origin)) |found| {
+                    var neighbour = found;
+                    neighbour.deinit();
+                    var gone = m.deps.orderedRemove(k);
+                    gone.deinit(a);
+                    continue;
+                };
                 std.debug.print(
                     "qpk: the closure of '{s}' holds '{s}', but a package in it asks for a different copy\n",
                     .{ m.name, subdir },
@@ -1549,7 +1412,7 @@ fn dropBuildNeighbours(
                 return error.InvalidAdapter;
             }
         }
-        const first = m.findDepConst(dep.name).?;
+        const first = m.findDep(dep.name).?;
         if (first == dep) {
             k += 1;
             continue;
@@ -1560,8 +1423,34 @@ fn dropBuildNeighbours(
             std.debug.print("qpk: packages in the closure of '{s}' ask for different sources of '{s}'\n", .{ m.name, dep.name });
             return error.InvalidAdapter;
         }
+        if (!first.coversEndpoints(dep)) {
+            // A machine with the ready-built archive has the package's own endpoints in its lock.
+            if (!first.source_only) {
+                std.debug.print(
+                    "qpk: the package '{s}' limits '{s}' to some endpoints, but a package in its closure needs it for others too; the package must list them all\n",
+                    .{ m.name, dep.name },
+                );
+                return error.InvalidAdapter;
+            }
+            try addEndpoints(a, first, dep);
+        }
         var twice = m.deps.orderedRemove(k);
         twice.deinit(a);
+    }
+}
+
+/// Makes `dep` cover the endpoints of `other` too.
+fn addEndpoints(a: Allocator, dep: *manifest.DepSpec, other: *const manifest.DepSpec) Allocator.Error!void {
+    if (other.endpoints.items.len == 0) {
+        for (dep.endpoints.items) |ep| a.free(ep);
+        dep.endpoints.clearRetainingCapacity();
+        return;
+    }
+    for (other.endpoints.items) |ep| {
+        if (dep.matchesEndpoint(ep)) continue;
+        const own = try a.dupe(u8, ep);
+        errdefer a.free(own);
+        try dep.endpoints.append(a, own);
     }
 }
 
@@ -2019,6 +1908,158 @@ test "error-path: buildNeighbour, dropBuildNeighbours" {
             try std.testing.expectEqual(@as(usize, 1), closure.manifest.?.deps.items.len);
             try std.testing.expectEqualStrings("acme/far", closure.manifest.?.findDepConst("far").?.repo.?);
         }
+    }
+}
+
+test "a backend under extra_deps keeps the files and the entrypoint of its short form (#2090)" {
+    const gpa = std.testing.allocator;
+    var ov = try AdapterOverlay.parseFromYaml(gpa, "extra_deps:\n  metal:\n    kind: backend\n    source: backend:metal\n");
+    defer ov.deinit(gpa);
+    const got = &ov.extra_deps.items[0];
+    var want = try manifest.parseShorthandSpec(gpa, "backend:metal", "metal", .backend);
+    defer want.deinit(gpa);
+    try std.testing.expect(want.files.items.len > 0);
+    try std.testing.expectEqualDeep(want.files.items, got.files.items);
+    const spec = got.entrypoints.get("metal") orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings(want.entrypoints.get("metal").?.library, spec.library);
+}
+
+test "error-path: parseExtraDepFromMap" {
+    const qsgate = @import("qsgate");
+    const gpa = std.testing.allocator;
+    var doc = try qsyaml.parse(gpa, "kind: backend\nsource: backend:metal\nbuild: make\nfiles: [b.zig, a.zig]\n" ++
+        "entrypoints:\n  metal:\n    library: own.dylib\n  cpu:\n    library: cpu.dylib\n", .{});
+    defer doc.deinit();
+    const runs = try qsgate.run(struct {
+        fn body(a: Allocator, map: *const qsyaml.Map) !void {
+            var dep = try parseExtraDepFromMap(a, "metal", map);
+            defer dep.deinit(a);
+            try std.testing.expectEqualStrings("make", dep.build_cmd.?.direct.shell);
+            // They replace those of the short form.
+            try std.testing.expectEqual(2, dep.files.items.len);
+            try std.testing.expectEqualStrings("b.zig", dep.files.items[0]);
+            try std.testing.expectEqual(2, dep.entrypoints.count());
+            try std.testing.expectEqualStrings("own.dylib", dep.entrypoints.get("metal").?.library);
+        }
+    }.body, .{try doc.asMap(null)});
+    try std.testing.expect(runs >= 2);
+}
+
+test "qpk writes and hashes the files and entrypoints of an extra dependency (#2090)" {
+    const gpa = std.testing.allocator;
+    const head = "package:\n  name: app\nlibs:\n  up:\n    source: github\n    repo: acme/up\n    adapter:\n      kind: overlay\n      extra_deps:\n" ++
+        "        metal:\n          kind: backend\n          source: backend:metal\n";
+    {
+        const own = "          files: [b.zig, a.zig]\n          entrypoints:\n            cpu:\n              library: cpu.dylib\n              build: make cpu\n";
+        var m = try manifest.Manifest.parseFromYaml(gpa, head ++ own);
+        defer m.deinit();
+        const text = try m.serialize(gpa);
+        defer gpa.free(text);
+        var back = try manifest.Manifest.parseFromYaml(gpa, text);
+        defer back.deinit();
+        const digest = try manifest.baseIdentityDigest(gpa, &m.deps.items[0]);
+        try std.testing.expectEqual(digest, try manifest.baseIdentityDigest(gpa, &back.deps.items[0]));
+    }
+
+    // The lock sees each of the two settings.
+    var seen: [3][32]u8 = undefined;
+    for ([_][]const u8{ "", "          files: [a.zig]\n", "          entrypoints:\n            metal:\n              library: own.dylib\n" }, 0..) |settings, i| {
+        const text = try std.mem.concat(gpa, u8, &.{ head, settings });
+        defer gpa.free(text);
+        var m = try manifest.Manifest.parseFromYaml(gpa, text);
+        defer m.deinit();
+        seen[i] = try manifest.baseIdentityDigest(gpa, &m.deps.items[0]);
+        for (seen[0..i]) |other| try std.testing.expect(!std.mem.eql(u8, &other, &seen[i]));
+    }
+}
+
+test "an extra dependency without files and entrypoints keeps the identity it has in older locks (#2090)" {
+    const gpa = std.testing.allocator;
+    var m = try manifest.Manifest.parseFromYaml(gpa, "package:\n  name: app\nlibs:\n  up:\n    source: github\n    repo: acme/up\n    adapter:\n      kind: overlay\n" ++
+        "      extra_deps:\n        z:\n          source: github\n          repo: acme/z\n          version: ^1.0\n          build: make z\n        a: \"github:acme/a@v1\"\n");
+    defer m.deinit();
+    const id = try manifest.baseIdentitySha256(gpa, &m.deps.items[0]);
+    defer gpa.free(id);
+    try std.testing.expectEqualStrings("qpk-base-inputs-v1:d034f99af1afb3dc1095e14ab54de92422dc189d9c238fa858c18b468b709414", id);
+}
+
+test "error-path: addEndpoints" {
+    const qsgate = @import("qsgate");
+    const cases = [_]struct { first: []const u8, second: []const u8, covered: bool, count: usize }{
+        .{ .first = "[metal]", .second = "[metal]", .covered = true, .count = 1 },
+        .{ .first = "[metal]", .second = "[cuda, metal, hip]", .covered = false, .count = 3 },
+        .{ .first = "[rdna4]", .second = "[rdna4-gfx1201]", .covered = true, .count = 1 },
+        .{ .first = "[rdna4-gfx1201]", .second = "[rdna4]", .covered = false, .count = 2 },
+        .{ .first = "[metal]", .second = "[]", .covered = false, .count = 0 },
+        .{ .first = "[default]", .second = "[]", .covered = true, .count = 1 },
+        .{ .first = "[]", .second = "[cuda]", .covered = true, .count = 0 },
+    };
+    const runs = try qsgate.run(struct {
+        fn body(a: Allocator) !void {
+            for (cases) |case| {
+                const text = try std.fmt.allocPrint(a, "package:\n  name: app\nlibs:\n  first:\n    repo: acme/x\n    endpoints: {s}\n  second:\n    repo: acme/x\n    endpoints: {s}\n", .{ case.first, case.second });
+                defer a.free(text);
+                var m = try manifest.Manifest.parseFromYaml(a, text);
+                defer m.deinit();
+                const first = &m.deps.items[0];
+                try std.testing.expectEqual(case.covered, first.coversEndpoints(&m.deps.items[1]));
+                if (!case.covered) try addEndpoints(a, first, &m.deps.items[1]);
+                try std.testing.expectEqual(case.count, first.endpoints.items.len);
+                try std.testing.expect(first.coversEndpoints(&m.deps.items[1]));
+            }
+        }
+    }.body, .{});
+    try std.testing.expect(runs >= 2);
+}
+
+test "the endpoints and entrypoints of a source_only dependency count in a closure (#2090)" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const near = "  near:\n    source: github\n    repo: acme/mono\n    subdir: packages/near\n    source_only: true\n";
+    const far = "  far:\n    source: github\n    repo: acme/mono\n    subdir: packages/far\n    source_only: true\n";
+    const ext = "  ext:\n    source: github\n    repo: acme/ext\n    rev: 0123456789abcdef0123456789abcdef01234567\n";
+    const metal = "    endpoints: [metal]\n";
+    const cuda = "    endpoints: [cuda]\n";
+    // The number of endpoints that `near` and `ext` have in the closure of `demo`; null: not there.
+    const Kept = struct { near: ?usize = null, ext: ?usize = null };
+    const cases = [_]struct { demo: []const u8, near: []const u8, far: []const u8, kept: ?Kept }{
+        // The needs of `near` would have no endpoints, so it stays a package of its own.
+        .{ .demo = near ++ metal, .near = ext, .far = ext, .kept = .{ .near = 1 } },
+        .{ .demo = near ++ "    entrypoints:\n      default:\n        library: lib/libnear{ext}\n", .near = ext, .far = ext, .kept = .{ .near = 0 } },
+        // `far` needs `near` for every endpoint, and the closure holds it.
+        .{ .demo = near ++ metal ++ far, .near = ext, .far = near, .kept = .{ .ext = 0 } },
+        // Two packages need `ext`.
+        .{ .demo = near ++ far, .near = ext ++ metal, .far = ext ++ cuda, .kept = .{ .ext = 2 } },
+        .{ .demo = near ++ far, .near = ext ++ metal, .far = ext, .kept = .{ .ext = 0 } },
+        // A machine with the ready-built archive has the package's own `ext` in its lock, so it cannot grow.
+        .{ .demo = near ++ ext ++ metal, .near = ext ++ cuda, .far = ext, .kept = null },
+    };
+    for (cases) |case| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        for ([_][2][]const u8{ .{ "demo", case.demo }, .{ "near", case.near }, .{ "far", case.far } }) |pkg| {
+            const folder = try std.fmt.allocPrint(gpa, "packages/{s}", .{pkg[0]});
+            defer gpa.free(folder);
+            try tmp.dir.createDirPath(io, folder);
+            const path = try std.fmt.allocPrint(gpa, "{s}/quickpack.yaml", .{folder});
+            defer gpa.free(path);
+            const text = try std.fmt.allocPrint(gpa, "package:\n  name: {s}\n  version: 1.0.0\nlibs:\n{s}", .{ pkg[0], pkg[1] });
+            defer gpa.free(text);
+            try tmp.dir.writeFile(io, .{ .sub_path = path, .data = text });
+        }
+        const root = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+        defer gpa.free(root);
+        const origin: manifest.DepSpec = .{ .name = @constCast("demo"), .kind = .lib, .source = .github, .repo = @constCast("acme/mono") };
+        const got = synthesizeFromMonorepoClosure(gpa, io, root, "packages/demo", "demo", &origin);
+        const kept = case.kept orelse {
+            try std.testing.expectError(error.InvalidAdapter, got);
+            continue;
+        };
+        var closure = try got;
+        defer closure.deinit(gpa);
+        const m = &closure.manifest.?;
+        try std.testing.expectEqual(kept.near, if (m.findDepConst("near")) |dep| dep.endpoints.items.len else null);
+        try std.testing.expectEqual(kept.ext, if (m.findDepConst("ext")) |dep| dep.endpoints.items.len else null);
     }
 }
 

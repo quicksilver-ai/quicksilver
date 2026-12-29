@@ -12,7 +12,7 @@ pub const rows = [_]Row{
     .{
         .id = "JSON-1",
         .added_by = "#1708",
-        .scope = &.{ "src/", "packages/", "tools/zigcheck/", "tests/abi_facts_tests.zig" },
+        .scope = &.{""},
         .owners = &.{
             .{ .path = "packages/qsyaml/src/qs_json.zig" },
         },

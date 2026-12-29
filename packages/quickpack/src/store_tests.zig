@@ -34,7 +34,7 @@ fn lockWithInstallPath(a: std.mem.Allocator, kind: []const u8, name: []const u8,
         \\      {s}:
         \\        kind: {s}
         \\        source: path
-        \\        resolved: upstream
+        \\        resolved: path:upstream
         \\        base_identity_sha256: "qpk-base-inputs-v1:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
         \\        install_path: "{s}"
         \\        sha256: "sha256-tree-v2:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"

@@ -28,6 +28,8 @@ const store = @import("store.zig");
 const Allocator = std.mem.Allocator;
 
 pub const LEDGER_FILE: []const u8 = ".qpk-bin-links.tsv";
+/// A command link under this name is not finished; the rename to the command finishes it.
+const TMP_LINK_PREFIX = ".qpk-bin-";
 pub const DIRTY_MARKER_FILE: []const u8 = ".qpk-bins-dirty";
 const LEDGER_MAX_BYTES: usize = 2 * 1024 * 1024;
 
@@ -289,6 +291,38 @@ fn unlinkIfOurs(
     const name_z = try a.dupeSentinel(u8, cmd_name, 0);
     defer a.free(name_z);
     return fsopen.unlinkOptionalAtZ(dir_fd, name_z, false) catch |err| return mapFsErr(err, dir_path);
+}
+
+/// Kill point for tests. This file ships with `qsrv`, which has no `activation.zig`.
+fn checkpoint(comptime point: []const u8) !void {
+    const root = @import("root");
+    if (@hasDecl(root, "inject")) try root.inject(point);
+}
+
+/// Removes the links into this store that a killed command made but did not rename to a command yet.
+/// The caller holds the lock of this store, so no other command is making one now.
+fn unlinkUnfinished(
+    a: Allocator,
+    dir_fd: fsopen.Fd,
+    dir_path: []const u8,
+    store_prefix: []const u8,
+    canon_store_prefix: ?[]const u8,
+) Error!void {
+    var names: std.ArrayListUnmanaged([]u8) = .empty;
+    defer {
+        for (names.items) |n| a.free(n);
+        names.deinit(a);
+    }
+    {
+        var it = fsopen.iterate(a, dir_fd) catch |err| return mapFsErr(err, dir_path);
+        defer it.deinit();
+        while (it.next() catch |err| return mapFsErr(err, dir_path)) |entry| {
+            if (!std.mem.startsWith(u8, entry.name, TMP_LINK_PREFIX)) continue;
+            try names.ensureUnusedCapacity(a, 1);
+            names.appendAssumeCapacity(try a.dupe(u8, entry.name));
+        }
+    }
+    for (names.items) |name| _ = try unlinkIfOurs(a, dir_fd, dir_path, name, store_prefix, canon_store_prefix);
 }
 
 /// Opens a command folder that the ledger names. Null, with a note, if it is gone or cannot be opened.
@@ -603,7 +637,7 @@ pub fn syncPackageBins(
         const target_path = try std.fmt.allocPrint(a, "{s}{s}", .{ pkg_prefix, rel_target });
         defer a.free(target_path);
 
-        const tmp_link = fsopen.createUniqueSymlinkAt(a, anchor.dir.fd, ".qpk-bin-", target_path) catch |err| return mapFsErr(err, anchor.bin_path);
+        const tmp_link = fsopen.createUniqueSymlinkAt(a, anchor.dir.fd, TMP_LINK_PREFIX, target_path) catch |err| return mapFsErr(err, anchor.bin_path);
         defer a.free(tmp_link);
 
         const cmd_name_z = try a.dupeSentinel(u8, cmd_name, 0);
@@ -1385,6 +1419,7 @@ pub fn reconcileGlobalBins(
     const has_desired = loaded_manifests.items.len > 0;
     var anchor_opt = try openBinDir(a, home_env, has_desired);
     defer if (anchor_opt) |*anc| anc.deinit(a);
+    if (anchor_opt) |*anc| try unlinkUnfinished(a, anc.dir.fd, anc.bin_path, store_prefix, canon_store_prefix);
 
     if (!has_desired) {
         const here = if (anchor_opt) |*anc| anc else null;
@@ -1462,8 +1497,9 @@ pub fn reconcileGlobalBins(
     // Phase 3: Atomically create/replace every desired command symlink.
     var linked: usize = 0;
     for (desired.items) |d| {
-        const tmp_link = fsopen.createUniqueSymlinkAt(a, anchor.dir.fd, ".qpk-bin-", d.target_path) catch |err| return mapFsErr(err, anchor.bin_path);
+        const tmp_link = fsopen.createUniqueSymlinkAt(a, anchor.dir.fd, TMP_LINK_PREFIX, d.target_path) catch |err| return mapFsErr(err, anchor.bin_path);
         defer a.free(tmp_link);
+        try checkpoint("crash:link-made");
         const cmd_name_z = try a.dupeSentinel(u8, d.cmd_name, 0);
         defer a.free(cmd_name_z);
         fsopen.renameAtZ(anchor.dir.fd, tmp_link, anchor.dir.fd, cmd_name_z) catch |err| {
@@ -1893,7 +1929,7 @@ test "error-path: syncPackageBins, validateStagedGlobalBins, reconcileGlobalBins
     try std.testing.expect(runs >= 1);
 }
 
-test "error-path: unlinkIfOurs, openRecordedDir, unlinkInOtherDirs, unlinkRecorded" {
+test "error-path: unlinkIfOurs, unlinkUnfinished, openRecordedDir, unlinkInOtherDirs, unlinkRecorded" {
     const a = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -1951,6 +1987,15 @@ test "error-path: unlinkIfOurs, openRecordedDir, unlinkInOtherDirs, unlinkRecord
     try std.testing.expectEqual(@as(usize, 2), (try reconcileGlobalBins(a, io, new_env, gdir, &.{})).unlinked);
     try std.testing.expect(!try there(a, old_dir, "two-cmd"));
 
+    // A killed command left a link into this store. A link of another user of the folder stays.
+    try tmp.dir.symLink(io, "../global/.quickpack/libs/two/cmd", "old/.qpk-bin-000001", .{});
+    const ours = try std.fmt.allocPrint(a, "{s}/.quickpack/libs/two/cmd", .{gdir});
+    defer a.free(ours);
+    try tmp.dir.symLink(io, ours, "old/.qpk-bin-000002", .{});
+    _ = try reconcileGlobalBins(a, io, old_env, gdir, &.{});
+    try std.testing.expect(try there(a, old_dir, ".qpk-bin-000001"));
+    try std.testing.expect(!try there(a, old_dir, ".qpk-bin-000002"));
+
     const runs = try qsgate.run(struct {
         fn body(alloc: Allocator, first: home_env_mod.HomeEnv, second: home_env_mod.HomeEnv, dir: []const u8, m: *const manifest.Manifest) !void {
             _ = try syncPackageBins(alloc, first, dir, .lib, "two", m);
@@ -1960,6 +2005,7 @@ test "error-path: unlinkIfOurs, openRecordedDir, unlinkInOtherDirs, unlinkRecord
                 var opened = d;
                 defer opened.close();
                 _ = try unlinkIfOurs(alloc, opened.fd, first.install_dir.?, "two-other", dir, null);
+                try unlinkUnfinished(alloc, opened.fd, first.install_dir.?, dir, null);
             }
             var next: Ledger = .{};
             defer next.deinit(alloc);

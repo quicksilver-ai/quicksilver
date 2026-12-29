@@ -98,6 +98,10 @@ const TOP_NAMES = [_][]const u8{
     RECEIPT_NAME,
 };
 
+/// The folders that only the qpk home has. A project's store never has one of these names, so qpk knows
+/// a home by them (`activation.refuseHomeFolder`).
+pub const HOME_NAMES = [_][]const u8{ "store", "global", "approvals" };
+
 pub fn isTopName(name: []const u8) bool {
     for (manifest.DepKind.ALL) |kind| {
         if (std.mem.eql(u8, name, kind.sectionPrefix())) return true;
@@ -115,10 +119,10 @@ pub fn isFinderFile(name: []const u8, kind: fsopen.Kind) bool {
 
 test "store: isTopName knows every name that qpk writes, and no work folder" {
     for ([_][]const u8{
-        "backends", "weights",       "kernels",      "models",        "libs", "assets", "plugins", "bin",
-        "runtime",  ".qpk-lock",     ".qpk-receipt", ".qpk-previous",
+        "backends", "weights",   "kernels",      "models",        "libs", "assets", "plugins", "bin",
+        "runtime",  ".qpk-lock", ".qpk-receipt", ".qpk-previous",
     }) |name| try std.testing.expect(isTopName(name));
-    for ([_][]const u8{ ".staging", ".partial", ".DS_Store", "lib", "Bin", "" }) |name| try std.testing.expect(!isTopName(name));
+    for ([_][]const u8{ ".staging", ".partial", ".DS_Store", "lib", "Bin", "" } ++ HOME_NAMES) |name| try std.testing.expect(!isTopName(name));
     try std.testing.expect(isFinderFile(".DS_Store", .file));
     try std.testing.expect(!isFinderFile(".DS_Store", .directory));
     try std.testing.expect(!isFinderFile(".DS_Store", .symlink));

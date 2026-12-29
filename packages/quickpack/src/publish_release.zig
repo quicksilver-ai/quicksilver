@@ -1763,7 +1763,7 @@ fn verifySuppliedSourceArchiveWithLimits(
     defer required.deinit(a);
     const clean_rel = cleanOdbRel(pkg_rel);
     const own_list: ?[][]u8 = if (closure_section) |section|
-        (fetcher.commitFileListAlloc(a, odb_tree_root, section, clean_rel) catch |err| switch (err) {
+        (fetcher.commitFileListAlloc(a, odb_tree_root, section, &.{clean_rel}) catch |err| switch (err) {
             fetcher.FetchError.OutOfMemory => return error.OutOfMemory,
             else => return error.InvalidAsset,
         }) orelse {

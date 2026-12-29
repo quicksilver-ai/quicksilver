@@ -12,7 +12,7 @@ pub const rows = [_]Row{
         // callers outside owner files; deliberate aliases/wrappers inside an owner file are for review.
         .id = "LG-1",
         .added_by = "license-gate-r3",
-        .scope = &.{"packages/quickpack/src/"},
+        .scope = &.{"packages/quickpack/"},
         .owners = &.{
             .{ .path = "packages/quickpack/src/publish_gate.zig" },
             .{ .path = "packages/quickpack/src/main.zig", .decl = "validatePublishPackage" },
@@ -34,7 +34,7 @@ pub const rows = [_]Row{
         // and `publish_gate.zig` (zero allow entries; tests excluded).
         .id = "LG-2",
         .added_by = "license-gate-r3",
-        .scope = &.{"packages/quickpack/src/"},
+        .scope = &.{"packages/quickpack/"},
         .owners = &.{
             .{ .path = "packages/quickpack/src/license.zig" },
             .{ .path = "packages/quickpack/src/publish_gate.zig" },
@@ -57,7 +57,7 @@ pub const rows = [_]Row{
         // and `cmdLicenses` (`install`/`adapt`/`scan` never read it).
         .id = "LG-3",
         .added_by = "license-gate-r3",
-        .scope = &.{"packages/quickpack/src/"},
+        .scope = &.{"packages/quickpack/"},
         .owners = &.{
             .{ .path = "packages/quickpack/src/manifest.zig" },
             .{ .path = "packages/quickpack/src/main.zig", .decl = "validatePublishPackage" },
