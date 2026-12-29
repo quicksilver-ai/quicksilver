@@ -77,7 +77,9 @@ fn realPathOfMaybeNew(a: Allocator, path: []const u8) ![]const u8 {
     while (head.len > 0) {
         const parent = std.fs.path.dirname(head) orelse "";
         if (try fsopen.canonicalPathBestEffort(a, head)) |real| {
-            return std.fmt.allocPrint(a, "{s}{s}", .{ std.mem.trimEnd(u8, real, "/"), whole[head.len..] });
+            const rest = std.mem.trimStart(u8, whole[head.len..], "/");
+            if (rest.len == 0) return real;
+            return std.fmt.allocPrint(a, "{s}/{s}", .{ std.mem.trimEnd(u8, real, "/"), rest });
         }
         const st = try fsopen.statAnyOptional(a, fsopen.CWD, head, .{ .source = .typed, .max_bytes = 0 });
         if (st == null or st.?.kind != .symlink) {

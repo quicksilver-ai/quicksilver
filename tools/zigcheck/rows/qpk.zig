@@ -418,6 +418,7 @@ pub const rows = [_]Row{
         .owners = &.{
             .{ .path = "packages/quickpack/src/activation.zig", .decl = "exchange" },
             .{ .path = "packages/quickpack/src/activation.zig", .decl = "exchangeDurable" },
+            .{ .path = "packages/quickpack/src/activation.zig", .decl = "swapBackIfHome" },
             .{ .path = "packages/quickpack/src/activation.zig", .decl = "recoverTransaction" },
             .{ .path = "packages/quickpack/src/activation.zig", .decl = "Generation.publishImpl" },
         },

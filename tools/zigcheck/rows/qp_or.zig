@@ -588,7 +588,7 @@ pub const rows = [_]Row{
             .{
                 .site = .{ .path = "packages/quickpack/src/activation.zig", .decl = "Generation.publishImpl" },
                 .name = "catch",
-                .count = 40,
+                .count = 46,
                 .reason = "publishImpl returns structured PublishResult carrying outcome and err instead of raw error union",
                 .remover = "none: PublishResult state-machine return convention",
             },
@@ -602,7 +602,7 @@ pub const rows = [_]Row{
             .{
                 .site = .{ .path = "packages/quickpack/src/activation.zig", .decl = "Generation.publishImpl" },
                 .name = "switch_arm",
-                .count = 6,
+                .count = 3,
                 .reason = "publishImpl maps post-rename inode states into PublishResult(.not_started/.committed/.recovery_required)",
                 .remover = "none: PublishResult state-machine return convention",
             },
@@ -705,9 +705,16 @@ pub const rows = [_]Row{
                 .remover = "none: PublishResult state-machine return convention",
             },
             .{
+                .site = .{ .path = "packages/quickpack/src/activation.zig", .decl = "putBackIfHome" },
+                .name = "else_err",
+                .count = 1,
+                .reason = "the error of the move back goes into the message; the refusal of the home is returned",
+                .remover = "none: the folder stays in the history, where nothing deletes it",
+            },
+            .{
                 .site = .{ .path = "packages/quickpack/src/activation.zig", .decl = "trashSlot" },
                 .name = "switch_arm",
-                .count = 1,
+                .count = 2,
                 .reason = "if the rename finds no space, the directory is deleted where it is",
                 .remover = "none: removal on a full volume",
             },
