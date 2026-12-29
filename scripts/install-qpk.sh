@@ -16,7 +16,7 @@ import argparse, contextlib, errno, fcntl, hashlib, json, os, platform, re, secr
 from pathlib import Path
 
 class Stopped(KeyboardInterrupt):
-    # SIGTERM or SIGHUP. As Ctrl-C, it is no Exception, so only the cleanup handles it.
+    # As Python's own Ctrl-C, it is no Exception, so only the cleanup handles it.
     def __init__(self, number):
         super().__init__()
         self.number = number
@@ -24,15 +24,34 @@ class Stopped(KeyboardInterrupt):
 def stop(number, frame):
     raise Stopped(number)
 
-for number in (signal.SIGTERM, signal.SIGHUP):
+running = None  # The last program that run_tool started.
+
+def pause(number, frame):
+    # Ctrl-Z reaches only the group of the installer: the program stops with it, and goes on with it.
+    def pass_on(to_program):
+        if running and running.returncode is None:
+            with contextlib.suppress(OSError):
+                os.killpg(running.pid, to_program)
+    pass_on(signal.SIGSTOP)
+    signal.signal(number, signal.SIG_DFL)
+    os.kill(os.getpid(), number)
+    signal.signal(number, pause)
+    pass_on(signal.SIGCONT)
+
+handlers = {
+    number: handler
+    for number, handler in ((signal.SIGTERM, stop), (signal.SIGHUP, stop), (signal.SIGINT, stop),
+                            (signal.SIGQUIT, stop), (signal.SIGTSTP, pause))
     # Ignored by the caller, for example nohup: that stays so.
-    if signal.getsignal(number) != signal.SIG_IGN:
-        signal.signal(number, stop)
+    if signal.getsignal(number) != signal.SIG_IGN
+}
+for number, handler in handlers.items():
+    signal.signal(number, handler)
 
 def end_in_one_line(kind, exc, trace):
     # Python calls this for every exception that nothing else handles, except SystemExit.
-    if issubclass(kind, KeyboardInterrupt):
-        status, text = 128 + getattr(exc, 'number', signal.SIGINT), 'stopped'
+    if issubclass(kind, Stopped):
+        status, text = 128 + exc.number, 'stopped'
     else:
         status, text = 1, f'unexpected error: {kind.__name__}: ' + ' '.join(str(exc).split())
     print(f'install-qpk.sh: {text}', file=sys.stderr, flush=True)
@@ -102,21 +121,37 @@ releases_json_dir_env = os.getenv('QPK_RELEASES_JSON_DIR')
 if releases_json_dir_env is not None and not args.release_dir:
     parser.error('QPK_RELEASES_JSON_DIR is only permitted with --release-dir')
 
+def own_group():
+    # In the new process, before it becomes the program.
+    os.setpgrp()
+    for number in handlers:
+        # Drops a signal that came before setpgrp: the installer has it too, and passes it on.
+        signal.signal(number, signal.SIG_IGN)
+        signal.signal(number, signal.SIG_DFL)
+    signal.pthread_sigmask(signal.SIG_UNBLOCK, handlers)
+
 def run_tool(problem, cmd, check=True, **options):
     # Every program that the installer starts goes through here: a failure ends in one line that
     # starts with `problem`, never in a traceback. A stopped installer leaves none of them running:
     # each has a process group of its own, which ends with it (packages/quickpack/src/program.zig).
+    global running
     name = Path(cmd[0]).name
     try:
-        with subprocess.Popen(cmd, preexec_fn=os.setpgrp, **options) as proc:
-            try:
-                out, err = proc.communicate()
-            except BaseException:
-                # It can have ended at the same moment; the stop goes on in any case.
-                with contextlib.suppress(OSError):
-                    os.killpg(proc.pid, signal.SIGKILL)
-                raise
-        res = subprocess.CompletedProcess(cmd, proc.returncode, out, err)
+        # Until `running` names the new program, a signal could not be passed on to it, so it waits.
+        signal.pthread_sigmask(signal.SIG_BLOCK, handlers)
+        try:
+            with subprocess.Popen(cmd, preexec_fn=own_group, **options) as running:
+                try:
+                    signal.pthread_sigmask(signal.SIG_UNBLOCK, handlers)
+                    out, err = running.communicate()
+                except BaseException:
+                    # It can have ended at the same moment; the stop goes on in any case.
+                    with contextlib.suppress(OSError):
+                        os.killpg(running.pid, signal.SIGKILL)
+                    raise
+        finally:
+            signal.pthread_sigmask(signal.SIG_UNBLOCK, handlers)
+        res = subprocess.CompletedProcess(cmd, running.returncode, out, err)
     except FileNotFoundError:
         raise SystemExit(f'install-qpk.sh: {problem}: {name} was not found') from None
     except OSError as exc:
