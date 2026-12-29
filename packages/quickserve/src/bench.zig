@@ -731,7 +731,7 @@ fn printReading(w: *std.Io.Writer, r: ?bench_cool.Reading) void {
     w.print("[max={d:.1}C mean={d:.1}C n={d} ({s})]", .{ x.max_c, x.mean_c, x.count, x.kind }) catch {};
 }
 
-fn printLogTail(w: *std.Io.Writer, log: []const u8) void {
+pub fn printLogTail(w: *std.Io.Writer, log: []const u8) void {
     const tail = if (log.len > 2000) log[log.len - 2000 ..] else log;
     w.print("--- end of the server log ---\n{s}\n---\n", .{tail}) catch {};
     w.flush() catch {};

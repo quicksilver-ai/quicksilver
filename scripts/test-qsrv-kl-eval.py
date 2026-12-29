@@ -1,0 +1,241 @@
+#!/usr/bin/env python3
+# Copyright 2026 Quicksilver AI
+# SPDX-License-Identifier: Apache-2.0
+"""`qsrv kl-eval` with the real qsrv, its tokenizer and a small engine library (#2144).
+
+- Two equal sides give a KL divergence of exactly 0.
+- A changed logit is found at its row, and a NaN is refused without numbers.
+- SIGTERM to kl-eval alone also ends its server and removes the folder with the logits.
+
+Usage: scripts/test-qsrv-kl-eval.py <path-to-qsrv>
+"""
+
+import json
+import math
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+
+ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+TOKENS = 12
+
+DEVICE = """device_id: apple-m4
+name: Apple M4
+vendor: apple
+os: macos
+arch: arm64
+gpu_family: apple9
+endpoints: [metal, cpu]
+"""
+
+TOKENIZER = {
+    "version": "1.0",
+    "added_tokens": [],
+    "normalizer": None,
+    "pre_tokenizer": {"type": "ByteLevel", "add_prefix_space": False, "trim_offsets": True, "use_regex": True},
+    "post_processor": None,
+    "decoder": {"type": "ByteLevel", "add_prefix_space": True, "trim_offsets": True, "use_regex": True},
+    "model": {"type": "BPE", "vocab": {"a": 0, "b": 1, "c": 2}, "merges": []},
+}
+
+# Writes the logits of the whole prompt, then answers with token 0. The options "bump" and "nan" change row 2. With
+# "hang" a request ends only when it is cancelled, and the file KL_TEST_STATE gets the process id and the dump's path.
+ENGINE = r"""
+#include <math.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include "quickengine.h"
+enum { VOCAB = 16 };
+static char g_options[4096], g_dump[4096];
+static QsSink g_sink;
+static QsVerdict ok(void) { QsVerdict v; memset(&v, 0, sizeof(v)); return v; }
+static bool probe(QsStr dir, QsStr config, QsVerdict* out) { (void)dir; (void)config; *out = ok(); return true; }
+static QsVerdict load_bytes(const QsOpen* o, uint64_t* bytes) { (void)o; *bytes = 64; return ok(); }
+static void* open_engine(const QsOpen* o, QsInfo* info, QsVerdict* out) {
+  static const char key[] = "\"prompt_logits_dump\":\"";
+  memcpy(g_options, o->options_json.ptr, o->options_json.len);
+  const char* at = strstr(g_options, key);
+  if (at) sscanf(at + sizeof(key) - 1, "%4095[^\"]", g_dump);
+  memset(info, 0, sizeof(*info));
+  info->size = sizeof(QsInfo);
+  info->vocab_size = VOCAB;
+  info->caps = QS_CAP_LOGPROBS | QS_CAP_PROMPT_LOGPROBS;
+  info->threading = QS_THREADING_OWN_THREAD;
+  info->context_window = 64;
+  info->max_concurrent = 1;
+  memcpy(info->name, "kl-test", 8);
+  memcpy(info->version, "0.1", 4);
+  *out = ok();
+  return g_options;
+}
+static void close_engine(void* e) { (void)e; }
+static void send_event(uint64_t id, uint8_t kind, uint8_t reason, uint32_t prompt_tokens) {
+  QsEvent* ev = calloc(1, sizeof(QsEvent));
+  ev->size = sizeof(QsEvent);
+  ev->kind = kind;
+  ev->reason = reason;
+  ev->prompt_tokens = prompt_tokens;
+  if (kind == QS_EVENT_TOKENS) ev->tokens_len = ev->logprobs_len = ev->logprobs[0].top_len = 1;
+  ev->stats.size = sizeof(QsStats);
+  g_sink.event(g_sink.ctx, id, ev);
+  free(ev);
+}
+static QsVerdict submit(void* e, uint64_t id, const QsRequest* r, QsSink sink) {
+  (void)e;
+  g_sink = sink;
+  if (strstr(g_options, "\"hang\"")) {
+    char part[4096];
+    const char* state = getenv("KL_TEST_STATE");
+    snprintf(part, sizeof(part), "%s.part", state);
+    FILE* f = fopen(part, "w");
+    fprintf(f, "%d\n%s\n", (int)getpid(), g_dump);
+    fclose(f);
+    rename(part, state);
+    return ok();
+  }
+  uint32_t shape[2] = {(uint32_t)r->prompt.len - 1, VOCAB};
+  FILE* f = fopen(g_dump, "ab");
+  fwrite("MSLGT001", 1, 8, f);
+  fwrite(shape, 4, 2, f);
+  for (uint32_t row = 0; row < shape[0]; row++) {
+    float logits[VOCAB];
+    for (uint32_t t = 0; t < VOCAB; t++) logits[t] = (float)((row * 7 + t * 3 + r->prompt.ptr[row]) % 5);
+    if (row == 2 && strstr(g_options, "\"bump\"")) logits[5] += 1;
+    if (row == 2 && strstr(g_options, "\"nan\"")) logits[5] = NAN;
+    fwrite(logits, 4, VOCAB, f);
+  }
+  fclose(f);
+  send_event(id, QS_EVENT_PREFILLED, 0, (uint32_t)r->prompt.len);
+  send_event(id, QS_EVENT_TOKENS, 0, (uint32_t)r->prompt.len);
+  send_event(id, QS_EVENT_FINISHED, QS_REASON_LENGTH, (uint32_t)r->prompt.len);
+  return ok();
+}
+static void cancel(void* e, uint64_t id) { (void)e; send_event(id, QS_EVENT_FINISHED, QS_REASON_CANCELLED, 0); }
+static void status(void* e, QsStatus* out) { (void)e; memset(out, 0, sizeof(*out)); out->size = sizeof(*out); }
+static void memory(void* e, QsMemory* out) { (void)e; memset(out, 0, sizeof(*out)); out->size = sizeof(*out); }
+int qs_engine_plugin_init_v2(QsEngine* out, uint32_t cap, uint32_t* written) {
+  if (!out || !written || cap < sizeof(QsEngine)) return -1;
+  memset(out, 0, sizeof(*out));
+  out->size = sizeof(QsEngine);
+  out->version = QS_ENGINE_ABI_VERSION;
+  out->probe = probe;
+  out->load_bytes = load_bytes;
+  out->open = open_engine;
+  out->close = close_engine;
+  out->submit = submit;
+  out->cancel = cancel;
+  out->status = status;
+  out->memory = memory;
+  *written = sizeof(QsEngine);
+  return 0;
+}
+"""
+
+
+def start(qsrv, work, *flags):
+    env = {k: v for k, v in os.environ.items() if k not in ("QPK_DEVICE", "QSRV_RECIPE", "QSRV_MEMORY_BUDGET_MB")}
+    env.update(QUICKDEVICE_FILE=os.path.join(work, "device.yaml"), QUICKSILVER_ENDPOINT="metal", KL_TEST_STATE=os.path.join(work, "state"))
+    model = os.path.join(work, "model")
+    return subprocess.Popen(
+        [qsrv, "kl-eval", "--engine", os.path.join(work, "engine.so"), "--model", model, "--ref-model", model,
+         "--prompt-file", os.path.join(work, "prompt.txt"), "--tokens", str(TOKENS), "--top-k", "4", "--json", *flags],
+        cwd=os.path.join(work, "empty"), env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+
+
+def finish(process, code):
+    out, err = process.communicate(timeout=60)
+    assert process.returncode == code, f"expected exit code {code}, got {process.returncode}:\n{out}\n{err}"
+    return out, err
+
+
+def case_equal(qsrv, work):
+    report = json.loads(finish(start(qsrv, work), 0)[0])
+    assert report["mean_kl"] == 0 and report["peak_kl"] == 0 and report["top1_match_rate"] == 1, report
+    assert report["tokens_compared"] == TOKENS - 1 and report["prompt_tokens"] == TOKENS, report
+    assert report["vocab_size"] == 16 and report["full_vocabulary_kld"] is False, report
+
+
+def case_changed_logit(qsrv, work):
+    report = json.loads(finish(start(qsrv, work, "--engine-options", '{"bump":1}'), 0)[0])
+    # Row 2 of the engine: the prompt "abc..." has token 2 there. Token 5 is outside the top 4, so only the tail changes.
+    weights = [math.exp((2 * 7 + t * 3 + 2) % 5) for t in range(16)]
+    total, tail = sum(weights), sum(sorted(weights)[:-4])
+    more = math.exp(2) - weights[5]
+    want = math.log((total + more) / total) - tail / total * math.log((tail + more) / tail)
+    assert report["worst"][0]["row"] == 2 and abs(report["peak_kl"] - want) < 1e-12, (want, report)
+    assert abs(report["mean_kl"] * (TOKENS - 1) - report["peak_kl"]) < 1e-12, report
+
+
+def case_nan(qsrv, work):
+    out, err = finish(start(qsrv, work, "--engine-options", '{"nan":1}'), 1)
+    assert out == "" and "no result: the candidate's logit of token 5 in row 2 is nan" in err, (out, err)
+
+
+def case_signal(qsrv, work):
+    state = os.path.join(work, "state")
+    process = start(qsrv, work, "--ref-engine-options", '{"hang":1}')
+    server_pid = None
+    try:
+        end = time.monotonic() + 30
+        while not os.path.exists(state):
+            assert process.poll() is None and time.monotonic() < end, "the request did not reach the engine"
+            time.sleep(0.05)
+        with open(state, encoding="utf-8") as f:
+            server_pid, dump = f.read().split()
+        assert os.path.isdir(os.path.dirname(dump)), dump
+        process.send_signal(signal.SIGTERM)
+        out, err = finish(process, 1)
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait()
+            if server_pid:
+                os.kill(int(server_pid), signal.SIGKILL)
+    assert out == "" and "interrupted" in err, (out, err)
+    assert not os.path.exists(os.path.dirname(dump)), f"{dump} is still there"
+    try:
+        os.kill(int(server_pid), 0)
+    except ProcessLookupError:
+        return
+    raise AssertionError("the server still runs")
+
+
+def main():
+    if len(sys.argv) != 2:
+        sys.exit(__doc__)
+    qsrv = os.path.abspath(sys.argv[1])
+    work = os.path.realpath(tempfile.mkdtemp(prefix="test-qsrv-kl-eval."))
+    try:
+        for name in ("empty", "model"):
+            os.mkdir(os.path.join(work, name))
+        for name, text in {
+            "device.yaml": DEVICE,
+            "model/tokenizer.json": json.dumps(TOKENIZER),
+            "prompt.txt": "abcacbbca" * 3,
+            "engine.c": ENGINE,
+        }.items():
+            with open(os.path.join(work, name), "w", encoding="utf-8") as f:
+                f.write(text)
+        subprocess.run(
+            [os.environ.get("CC", "cc"), "-shared", "-fPIC", "-I", os.path.join(ROOT, "packages/quickengine/include"),
+             "-o", os.path.join(work, "engine.so"), os.path.join(work, "engine.c")],
+            check=True,
+        )
+        for case in (case_equal, case_changed_logit, case_nan, case_signal):
+            case(qsrv, work)
+            print(f"PASS {case.__name__}", flush=True)
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    main()

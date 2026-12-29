@@ -43,6 +43,7 @@ pub fn build(b: *std.Build) void {
     const fsopen_dep = b.dependency("fsopen", .{ .target = target, .optimize = optimize });
     const qsyaml_dep = b.dependency("qsyaml", .{ .target = target, .optimize = optimize });
     const qsenv_dep = b.dependency("qsenv", .{ .target = target, .optimize = optimize });
+    const qsgate_dep = b.dependency("qsgate", .{ .target = target, .optimize = optimize });
     const qslifecycle_dep = b.dependency("qslifecycle", .{ .target = target, .optimize = optimize });
     const quickcache_dep = b.dependency("quickcache", .{ .target = target, .optimize = optimize });
     const qdev_dep = b.dependency("quickdevice", .{ .target = target, .optimize = optimize });
@@ -119,6 +120,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "plugin_boundary", .module = plugin_boundary_mod },
             .{ .name = "qsyaml", .module = qsyaml_mod },
             .{ .name = "qsenv", .module = qsenv_mod },
+            .{ .name = "qsgate", .module = qsgate_dep.module("qsgate") },
             .{ .name = "quickengine", .module = qe_mod },
             .{ .name = "quickstream", .module = qst_mod },
             .{ .name = "quicktok", .module = qt_mod },
