@@ -8794,6 +8794,129 @@ test "connection (#1969): a client that does not read loses its slot at the writ
     }
 }
 
+test "connection (#1969): the next request in the buffer does not run when its client is gone" {
+    var server: ConnServer = undefined;
+    try server.start(.hold_prefill_until_cancel, .{ .shutdown_drain_ms = 200 });
+    defer server.stop();
+    const client = try ConnClient.open(server.port());
+    defer client.close();
+    try server.waitForConnections(1);
+    const body = "{\"model\":\"conn-model\",\"prompt\":\"go\",\"stream\":true}";
+    const one = std.fmt.comptimePrint("POST /v1/completions HTTP/1.1\r\nHost: x\r\nContent-Length: {d}\r\n\r\n{s}", .{ body.len, body });
+    // One send, so that the server reads the second request together with the first one.
+    try client.sendAll(one ++ one);
+    const deadline_ms = testNowMs() + 10_000;
+    while (server.fake.submit_count.load(.acquire) == 0) : (testSleepMs(2)) {
+        if (testNowMs() >= deadline_ms) return error.TestUnexpectedResult;
+    }
+    try std.testing.expectEqual(@as(c_int, 0), std.c.shutdown(client.fd, std.posix.SHUT.WR));
+    try server.waitForConnections(0);
+    try std.testing.expectEqual(@as(u32, 1), server.fake.submit_count.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 1), server.fake.running_cancel_observed.load(.acquire));
+    try server.fake.expectNoWaitTimeout();
+}
+
+/// A `Connection` without a server. Every limit is far longer than a test may take, except the one that it names.
+const ConnPair = struct {
+    const LONG_MS = 30_000;
+    const long_limits: qs.connection.Limits = .{
+        .head_ms = LONG_MS,
+        .keep_alive_idle_ms = LONG_MS,
+        .body_idle_ms = LONG_MS,
+        .body_total_ms = LONG_MS,
+        .write_stall_ms = LONG_MS,
+        .finish_idle_ms = LONG_MS,
+        .finish_total_ms = LONG_MS,
+        .finish_max_bytes = 1024 * 1024,
+    };
+
+    server_fd: std.c.fd_t,
+    client_fd: std.c.fd_t,
+    read_buf: [256]u8 = undefined,
+    write_buf: [256]u8 = undefined,
+
+    fn open() !ConnPair {
+        var fds: [2]std.c.fd_t = undefined;
+        if (std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &fds) != 0) return error.TestUnexpectedResult;
+        // As `Connection` needs it.
+        try qs.HttpServer.setFdNonBlocking(fds[0], true);
+        return .{ .server_fd = fds[0], .client_fd = fds[1] };
+    }
+
+    fn connection(self: *ConnPair, limits: qs.connection.Limits) qs.connection.Connection {
+        return .init(self.server_fd, std.testing.io, limits, null, &self.read_buf, &self.write_buf);
+    }
+
+    /// Sends to the client until its socket takes no more.
+    fn fill(self: *const ConnPair) !void {
+        const chunk: [4096]u8 = @splat('x');
+        var len: usize = chunk.len;
+        while (true) {
+            const rc = std.c.send(self.server_fd, &chunk, len, std.posix.MSG.NOSIGNAL);
+            if (rc > 0) continue;
+            switch (std.posix.errno(rc)) {
+                .INTR => continue,
+                .AGAIN, .NOBUFS => {},
+                else => return error.TestUnexpectedResult,
+            }
+            // A little room can be left that is too small for a whole chunk.
+            if (len == 1) return;
+            len = 1;
+        }
+    }
+};
+
+test "connection (#1969): nothing waits for a client that is gone, however the connection learned of it" {
+    const Trigger = enum { write_at_its_limit, look_of_the_request };
+    for ([_]Trigger{ .write_at_its_limit, .look_of_the_request }) |trigger| {
+        errdefer std.debug.print("trigger: {s}\n", .{@tagName(trigger)});
+        var pair = try ConnPair.open();
+        defer _ = std.c.close(pair.client_fd);
+        var limits = ConnPair.long_limits;
+        if (trigger == .write_at_its_limit) limits.write_stall_ms = 50;
+        var conn = pair.connection(limits);
+        defer conn.close();
+        try pair.fill();
+        // As in a stream: the header waits in the buffer for the first token.
+        try conn.writer.writeAll("HTTP/1.1 200 OK\r\n\r\n");
+        const t0_ms = testNowMs();
+        switch (trigger) {
+            .write_at_its_limit => try std.testing.expectError(error.WriteFailed, conn.writer.flush()),
+            .look_of_the_request => {
+                try std.testing.expect(!conn.isClientGone());
+                try std.testing.expectEqual(@as(c_int, 0), std.c.shutdown(pair.client_fd, std.posix.SHUT.WR));
+                var bridge: qs.stream_bridge.RequestBridge = .init(std.testing.io, null);
+                bridge.client = &conn;
+                try std.testing.expect(bridge.next() == .client_disconnected);
+            },
+        }
+        try std.testing.expect(conn.client_gone);
+        try std.testing.expectError(error.WriteFailed, conn.writer.flush());
+        conn.beginRequestHead(true);
+        try std.testing.expectError(error.ReadFailed, conn.reader.takeByte());
+        // Not a timeout, which would get a 408.
+        try std.testing.expectEqual(qs.connection.Connection.TimeoutKind.none, conn.timeout_kind);
+        conn.beginAnswer();
+        conn.finish();
+        try std.testing.expect(testNowMs() - t0_ms < ConnPair.LONG_MS / 2);
+    }
+}
+
+test "connection (#1969): a client that never stops sending does not outlast the limit of a request body" {
+    var pair = try ConnPair.open();
+    defer _ = std.c.close(pair.client_fd);
+    var limits = ConnPair.long_limits;
+    limits.body_total_ms = 1;
+    var conn = pair.connection(limits);
+    defer conn.close();
+    const more: [64]u8 = @splat('x');
+    try std.testing.expectEqual(@as(isize, more.len), std.c.write(pair.client_fd, &more, more.len));
+    conn.beginRequestBody();
+    testSleepMs(20);
+    try std.testing.expectError(error.ReadFailed, conn.reader.takeByte());
+    try std.testing.expectEqual(qs.connection.Connection.TimeoutKind.body, conn.timeout_kind);
+}
+
 test "connection (#1969): a stream that its client does not read is cancelled after the write limit" {
     var log_buf: CaptureLogBuf = .{ .gpa = std.testing.allocator };
     defer log_buf.deinit();

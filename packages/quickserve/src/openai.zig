@@ -18,6 +18,7 @@ const stream_bridge = @import("stream_bridge.zig");
 const diag = @import("diag.zig");
 const tokenizer = @import("tokenizer.zig");
 const reasoning_mod = @import("reasoning.zig");
+const Connection = @import("connection.zig").Connection;
 
 const Allocator = std.mem.Allocator;
 
@@ -76,7 +77,7 @@ pub const InflightTracker = struct {
     register_fn: *const fn (ctx: *anyopaque, req_id: u64) RegisterError!void,
     confirm_submitted_fn: ?*const fn (ctx: *anyopaque, req_id: u64) void = null,
     unregister_fn: *const fn (ctx: *anyopaque, req_id: u64) void,
-    client_fd: ?std.posix.fd_t = null,
+    client: ?*Connection = null,
 
     pub fn register(self: InflightTracker, req_id: u64) RegisterError!void {
         return self.register_fn(self.ctx, req_id);
@@ -1234,9 +1235,7 @@ pub const ActiveGeneration = struct {
             } };
         };
         bridge.* = stream_bridge.RequestBridge.init(io, lp_ring_opt);
-        if (tracker) |t| {
-            bridge.setClientFd(t.client_fd);
-        }
+        if (tracker) |t| bridge.client = t.client;
 
         const req_id = host.allocRequestId();
         if (tracker) |t| {
