@@ -158,6 +158,7 @@ qsrv_files	packages/quickpack/src/lookup.zig
 qsrv_files	packages/quickpack/src/manifest.zig
 qsrv_files	packages/quickpack/src/manifest_schema.zig
 qsrv_files	packages/quickpack/src/patchsrc.zig
+qsrv_files	packages/quickpack/src/program.zig
 qsrv_files	packages/quickpack/src/project_lock.zig
 qsrv_files	packages/quickpack/src/security_policy.zig
 qsrv_files	packages/quickpack/src/semver.zig

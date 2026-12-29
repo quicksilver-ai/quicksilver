@@ -3346,6 +3346,7 @@ pub fn build(b: *std.Build) void {
                 .{ .name = "quicktok", .module = quicktok_mod },
                 .{ .name = "quickdevice", .module = qdev_mod },
                 .{ .name = "quickpack_lookup", .module = qpl_mod },
+                .{ .name = "quickpack_program", .module = qpk_dep_opt.?.module("quickpack_program") },
                 .{ .name = "quickterm", .module = quickterm_mod },
                 .{ .name = "qsenv", .module = core.qsenv },
                 .{ .name = "qsrv_build_opts", .module = qsrv_build_opts_mod },
@@ -6954,6 +6955,9 @@ pub fn build(b: *std.Build) void {
                     },
                 });
                 pg_extra_named.append(b.allocator, .{ .name = "quickserve", .mod = qs_audit_mod }) catch @panic("OOM");
+            }
+            if (qpk_dep_opt) |qpk_dep| {
+                pg_extra_named.append(b.allocator, .{ .name = "quickpack_program", .mod = qpk_dep.module("quickpack_program") }) catch @panic("OOM");
             }
             if (qsrv_build_opts_mod_opt) |qbo| {
                 pg_extra_named.append(b.allocator, .{ .name = "qsrv_build_opts", .mod = qbo }) catch @panic("OOM");

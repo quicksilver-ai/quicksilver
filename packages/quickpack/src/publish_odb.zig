@@ -125,6 +125,7 @@ pub fn extractCommitTreeFromOdb(
     for (blobs.items) |b| {
         try batch.writeStdinAll(b.oid);
         try batch.writeStdinAll("\n");
+        try batch.awaitReply();
 
         const hdr = (try stdout_r.interface.takeDelimiter('\n')) orelse return error.CommandFailed;
         var hdr_it = std.mem.splitScalar(u8, hdr, ' ');

@@ -104,10 +104,19 @@ if releases_json_dir_env is not None and not args.release_dir:
 
 def run_tool(problem, cmd, check=True, **options):
     # Every program that the installer starts goes through here: a failure ends in one line that
-    # starts with `problem`, never in a traceback.
+    # starts with `problem`, never in a traceback. A stopped installer leaves none of them running:
+    # each has a process group of its own, which ends with it (packages/quickpack/src/program.zig).
     name = Path(cmd[0]).name
     try:
-        res = subprocess.run(cmd, **options)
+        with subprocess.Popen(cmd, preexec_fn=os.setpgrp, **options) as proc:
+            try:
+                out, err = proc.communicate()
+            except BaseException:
+                # It can have ended at the same moment; the stop goes on in any case.
+                with contextlib.suppress(OSError):
+                    os.killpg(proc.pid, signal.SIGKILL)
+                raise
+        res = subprocess.CompletedProcess(cmd, proc.returncode, out, err)
     except FileNotFoundError:
         raise SystemExit(f'install-qpk.sh: {problem}: {name} was not found') from None
     except OSError as exc:

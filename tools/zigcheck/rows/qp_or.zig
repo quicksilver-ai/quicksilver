@@ -515,28 +515,14 @@ pub const rows = [_]Row{
                 .remover = "none: store.mapFsOutcome owner",
             },
             .{
-                .site = .{ .path = "packages/quickpack/src/tools.zig", .decl = "openBatch" },
+                .site = .{ .path = "packages/quickpack/src/tools.zig", .decl = "startError" },
                 .name = "FileNotFound",
                 .count = 1,
                 .reason = "maps subprocess spawn FileNotFound to tools.Error.ToolNotFound",
                 .remover = "none: subprocess spawn error mapping",
             },
             .{
-                .site = .{ .path = "packages/quickpack/src/tools.zig", .decl = "openBatch" },
-                .name = "NotDir",
-                .count = 1,
-                .reason = "maps subprocess spawn NotDir to tools.Error.ToolNotFound",
-                .remover = "none: subprocess spawn error mapping",
-            },
-            .{
-                .site = .{ .path = "packages/quickpack/src/tools.zig", .decl = "spawnAndRun" },
-                .name = "FileNotFound",
-                .count = 1,
-                .reason = "maps subprocess spawn FileNotFound to tools.Error.ToolNotFound",
-                .remover = "none: subprocess spawn error mapping",
-            },
-            .{
-                .site = .{ .path = "packages/quickpack/src/tools.zig", .decl = "spawnAndRun" },
+                .site = .{ .path = "packages/quickpack/src/tools.zig", .decl = "startError" },
                 .name = "NotDir",
                 .count = 1,
                 .reason = "maps subprocess spawn NotDir to tools.Error.ToolNotFound",
@@ -1573,10 +1559,10 @@ pub const rows = [_]Row{
                 .remover = "none: a reading of a folder that another program changes",
             },
             .{
-                .site = .{ .path = "packages/quickpack/src/tools.zig", .decl = "spawnAndRun" },
+                .site = .{ .path = "packages/quickpack/src/program.zig", .decl = "Program.poll" },
                 .name = "catch",
                 .count = 1,
-                .reason = "retries std.posix.poll loop on EINTR/transient poll error",
+                .reason = "a failed std.posix.poll (only without kernel memory: the arguments are fixed) reports nothing ready; every caller polls again in its loop, without a pause",
                 .remover = "none: poll retry loop",
             },
             .{
