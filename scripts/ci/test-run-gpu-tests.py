@@ -427,6 +427,22 @@ class RunGpuTestsUnit(unittest.TestCase):
             f"NAX-skipping GPU tests missing from src/gpu_tests_skip_allowlist.txt: {unlisted_nax_skips}",
         )
 
+    def test_no_skips_names_the_skipped_test_and_excludes_the_lists(self) -> None:
+        allow = self.td / "allow.txt"
+        allow.write_text("gpu_tests.test.b\n", encoding="utf-8")
+        skips = write_mock_binary(self.td, "mock-skips", ["gpu_tests.test.a", "gpu_tests.test.b"], [(0, 0, 0), (2, 0, 0)])
+        self.assertEqual(self._run("--binary", str(skips), "--allowlist", str(allow)).returncode, 0)
+        res = self._run("--binary", str(skips), "--no-skips")
+        self.assertEqual(res.returncode, 1, res.stderr + res.stdout)
+        self.assertIn("SKIP (DISALLOWED): gpu_tests.test.b", res.stdout)
+
+        clean = write_mock_binary(self.td, "mock-clean", ["gpu_tests.test.a"], [(0, 0, 0)])
+        self.assertEqual(self._run("--binary", str(clean), "--no-skips").returncode, 0)
+        for more in (["--allowlist", str(allow)], ["--host-dependent-tsv", str(allow)], ["--probe-mode"]):
+            res = self._run("--binary", str(clean), "--no-skips", *more)
+            self.assertEqual(res.returncode, 2, res.stderr + res.stdout)
+            self.assertIn("--no-skips excludes", res.stderr)
+
     def test_require_test_passes_when_required_tests_pass(self) -> None:
         mock = write_mock_binary(
             self.td,
@@ -546,8 +562,7 @@ class RunGpuTestsUnit(unittest.TestCase):
             f"expected one verify-readonly-inputs run-gpu-tests.py invocation with --require-test, found {verify_runner_lines}",
         )
         tokens = shlex.split(verify_runner_lines[0])
-        self.assertIn("--allowlist", tokens)
-        self.assertIn("--host-dependent-tsv", tokens)
+        self.assertIn("--no-skips", tokens)
         req_tests: list[str] = []
         for idx, tok in enumerate(tokens):
             if tok == "--require-test" and idx + 1 < len(tokens):
@@ -558,11 +573,22 @@ class RunGpuTestsUnit(unittest.TestCase):
             for line in joined.splitlines()
             if "scripts/ci/run-gpu-tests.py" in line and "--require-test" not in line
         ]
-        # The whole suite runs twice: as it is, and with NAX hidden. Only the output files may differ.
-        self.assertEqual(len(lane_a_runner_lines), 2, f"expected two Lane A run-gpu-tests.py lines, found {lane_a_runner_lines}")
-        normal, hidden = (shlex.split(line) for line in lane_a_runner_lines)
-        self.assertIn("--host-dependent-tsv", normal)
-        self.assertEqual(normal[: normal.index("--summary-out")], hidden[: hidden.index("--summary-out")])
+        # The whole suite runs twice: as it is, where nothing may skip, and with NAX hidden. The pool test has a program for each Metal layer.
+        runs = [shlex.split(line) for line in lane_a_runner_lines]
+        self.assertEqual(
+            [(pathlib.Path(r[r.index("--binary") + 1]).name, "--no-skips" in r, "--host-dependent-tsv" in r) for r in runs],
+            [
+                ("quicksilver-gpu-test", True, False),
+                ("objc-pool-gpu-test", True, False),
+                ("objc-pool-gpu-test-dbg", True, False),
+                ("quicksilver-gpu-test", False, True),
+            ],
+        )
+        self.assertEqual(runs[2][0], "MTL_DEBUG_LAYER=1")
+        gpu_step = mac_body[mac_body.index("- name: Run Metal GPU test binary with skip allow-list") :].split("- name:", 2)[1]
+        self.assertIn("          ./zig-out/bin/qs-quant-admit-rows || failed=1\n", gpu_step)
+        self.assertEqual(gpu_step.count("|| failed=1\n"), 4)
+        self.assertIn('          [ -z "${failed:-}" ]\n', gpu_step)
         hidden_step = mac_body[mac_body.index("- name: Run Metal GPU test binary with NAX hidden") :].split("- name:", 2)[1]
         self.assertIn('          QS_TEST_HIDE_NAX: "1"\n', hidden_step)
         self.assertEqual(mac_body.count("QS_TEST_HIDE_NAX"), 1)

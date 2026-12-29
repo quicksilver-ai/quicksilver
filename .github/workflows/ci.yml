@@ -524,6 +524,8 @@ jobs:
           fi
           zig build gpu-test-build -Doptimize=ReleaseFast -Dprecompile-metal=true "${filter_args[@]+"${filter_args[@]}"}"
 
+      # Every program that `zig build gpu-test` starts. Each one runs, also after a failure of another. Our Macs are all M5, where no test
+      # has a reason to skip.
       - name: Run Metal GPU test binary with skip allow-list (Lane A)
         timeout-minutes: 15
         if: ${{ !cancelled() && steps.build-gpu-tests.outcome == 'success' }}
@@ -534,10 +536,14 @@ jobs:
           QS_GPU_RUNNER_FIXTURE_BIN="$RUNNER_TEMP/gpu-runner-fixture" scripts/ci/run-test --isolated scripts/ci/test-run-gpu-tests.py -v
           python3 -I scripts/ci/run-gpu-tests.py \
             --binary ./zig-out/bin/quicksilver-gpu-test \
-            --allowlist src/gpu_tests_skip_allowlist.txt \
-            --host-dependent-tsv scripts/abi/parity-host-dependent.tsv \
+            --no-skips \
             --summary-out "$RUNNER_TEMP/gpu-test-summary.txt" \
-            --log-out "$RUNNER_TEMP/gpu-test.log"
+            --log-out "$RUNNER_TEMP/gpu-test.log" || failed=1
+          export OBJC_DISABLE_AUTORELEASE_COALESCING=YES OBJC_DISABLE_AUTORELEASE_COALESCING_LRU=YES
+          python3 -I scripts/ci/run-gpu-tests.py --binary ./zig-out/bin/objc-pool-gpu-test --no-skips || failed=1
+          MTL_DEBUG_LAYER=1 python3 -I scripts/ci/run-gpu-tests.py --binary ./zig-out/bin/objc-pool-gpu-test-dbg --no-skips || failed=1
+          ./zig-out/bin/qs-quant-admit-rows || failed=1
+          [ -z "${failed:-}" ]
 
       # Our Macs all have NAX. This run hides it (test builds only), so the paths of older chips are tested too.
       - name: Run Metal GPU test binary with NAX hidden
@@ -568,8 +574,7 @@ jobs:
             -Dqs-filter="NativeGraph"
           python3 -I scripts/ci/run-gpu-tests.py \
             --binary ./zig-out/bin/quicksilver-gpu-test \
-            --allowlist src/gpu_tests_skip_allowlist.txt \
-            --host-dependent-tsv scripts/abi/parity-host-dependent.tsv \
+            --no-skips \
             --require-test "packages.quickmlx.test.gpu.runtime.test.gpu: CustomKernel (MLX-compatible body + template + shape_infos) & ReplayGraph + SharedEvent" \
             --require-test "packages.quickmlx.test.gpu.runtime.test.gpu: Wave 3B NativeGraph multi-round output lifetime & self-feedback 0-ULP vs PG=0" \
             --require-test "src.gpu_tests.runtime.test.gpu: #1022 WrapCache overlapping unequal spans (whole<->slice, reverse convergence, raw dual-handle refusal)" \
@@ -616,12 +621,12 @@ jobs:
           # --test-timeout: on macOS, Zig 0.17.1 can hand a pipe of one test program to a program started at the same moment. Zig sees the
           # end of the tests only when that other program ends, and by default gives up after 60 s although every test passed. So the limit
           # is longer than this step. The same holds for every `zig build` that runs tests on a Mac.
-          zig build test-macos -Dprecompile-metal=false --test-timeout 30m
+          zig build test-macos -Dprecompile-metal=false --test-timeout 30m --summary all
 
       - name: Core headless read-only input verification tests (`verify-readonly-headless-test`, `-Dverify-readonly-inputs=true`, #1066)
         timeout-minutes: 15
         if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
-        run: zig build verify-readonly-headless-test -Dprecompile-metal=false -Dverify-readonly-inputs=true --test-timeout 30m
+        run: zig build verify-readonly-headless-test -Dprecompile-metal=false -Dverify-readonly-inputs=true --test-timeout 30m --summary all
 
       - name: MG-1 macOS-only checker self-tests (C4b/C9; full suites run in mg1-selftests on Linux)
         timeout-minutes: 10
@@ -824,6 +829,7 @@ jobs:
       - name: Run ThreadSanitizer and ReleaseSafe concurrency tests (Linux)
         run: |
           test "$(zig version)" = 0.17.1
+          setarch "$(uname -m)" -R zig build core-tsan-test -Dprecompile-metal=false --summary all
           setarch "$(uname -m)" -R zig build registry-tsan-test -Dprecompile-metal=false
           setarch "$(uname -m)" -R zig build slice-a-tsan-test -Dprecompile-metal=false
           setarch "$(uname -m)" -R zig build residency-tsan-test -Dprecompile-metal=false
