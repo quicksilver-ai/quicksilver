@@ -288,23 +288,14 @@ pub fn checkFiles(
     }
 }
 
-/// Runs `MLX-ATTR` when checking the full Quicksilver repository tree.
+/// Runs `MLX-ATTR`. Only a run over the whole Quicksilver repository calls it.
 pub fn checkRepoTree(
     allocator: std.mem.Allocator,
-    zig_files: []const walk.WalkedFile,
     extra_files: []const walk.WalkedFile,
     mlx_kernel_names: []const []const u8,
     all_dirs: []const []u8,
     report: *root.Report,
 ) !void {
-    var has_metal_units = false;
-    for (zig_files) |f| {
-        if (std.mem.eql(u8, f.rel_path, "packages/quickgroup-catalog/src/metal_units.zig")) {
-            has_metal_units = true;
-            break;
-        }
-    }
-    if (!has_metal_units) return;
     var has_bindings_python = false;
     for (all_dirs) |d| {
         if (std.mem.eql(u8, d, "bindings/python")) {
@@ -482,14 +473,10 @@ test "error-path: checkRepoTree" {
                 .rel_path = @constCast("packages/groups/ops/kernels/qs_ops_sdpa.qk.hpp"),
                 .bytes = @constCast("// Matches sdpa_vector.h\n"),
             });
-            const zig_files = [_]walk.WalkedFile{.{
-                .rel_path = @constCast("packages/quickgroup-catalog/src/metal_units.zig"),
-                .bytes = @constCast(""),
-            }};
             var dirs = [_][]u8{@constCast("bindings/python")};
             var rep: root.Report = .{};
             defer rep.deinit(a);
-            try checkRepoTree(a, &zig_files, files.items, &names, &dirs, &rep);
+            try checkRepoTree(a, files.items, &names, &dirs, &rep);
         }
     }.f, .{});
     try std.testing.expect(runs >= 4);

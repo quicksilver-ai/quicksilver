@@ -204,7 +204,7 @@ test "ZC1 test 4: violation after a test block fails; *_test.zig and *_tests.zig
     const tree_path = try tmp.dir.realPathFileAlloc(io, "tree", a);
     defer a.free(tree_path);
 
-    var r_test = try zc.checkTree(a, io, tree_path, &rows, NO_ALLOW);
+    var r_test = try zc.checkTreeWithOptions(a, io, tree_path, .{ .whole_repo = false },&rows, NO_ALLOW);
     defer r_test.deinit(a);
     try expectSingleFinding(&r_test, "POST-TEST", 5, 9, "afterTest");
 
@@ -354,7 +354,7 @@ test "ZC1 test 5: fail-closed self-test across parse, bytes, symlinks, reads, sc
         defer a.free(tree_path);
 
         {
-            var r_clean = try zc.checkTree(a, io, tree_path, empty_rows, NO_ALLOW);
+            var r_clean = try zc.checkTreeWithOptions(a, io, tree_path, .{ .whole_repo = false },empty_rows, NO_ALLOW);
             defer r_clean.deinit(a);
             try std.testing.expectEqual(@as(usize, 1), r_clean.files_checked);
             try std.testing.expectEqual(@as(usize, 0), r_clean.findings.items.len);
@@ -383,7 +383,7 @@ test "ZC1 test 5: fail-closed self-test across parse, bytes, symlinks, reads, sc
         try tmp.dir.createDirPath(io, "tree/zig-out");
         try tmp.dir.writeFile(io, .{ .sub_path = "tree/zig-out/ok.zig", .data = "const c = @" ++ "cImport({});\n" });
         {
-            var r_root_skip = try zc.checkTree(a, io, tree_path, &whole_tree_cimport, NO_ALLOW);
+            var r_root_skip = try zc.checkTreeWithOptions(a, io, tree_path, .{ .whole_repo = false },&whole_tree_cimport, NO_ALLOW);
             defer r_root_skip.deinit(a);
             try std.testing.expectEqual(@as(usize, 1), r_root_skip.files_checked);
             try std.testing.expectEqual(@as(usize, 0), r_root_skip.findings.items.len);
@@ -391,7 +391,7 @@ test "ZC1 test 5: fail-closed self-test across parse, bytes, symlinks, reads, sc
         try tmp.dir.createDirPath(io, "tree/sub/zig-out");
         try tmp.dir.writeFile(io, .{ .sub_path = "tree/sub/zig-out/evil.zig", .data = "const c = @" ++ "cImport({});\n" });
         {
-            var r_nested = try zc.checkTree(a, io, tree_path, &whole_tree_cimport, NO_ALLOW);
+            var r_nested = try zc.checkTreeWithOptions(a, io, tree_path, .{ .whole_repo = false },&whole_tree_cimport, NO_ALLOW);
             defer r_nested.deinit(a);
             try expectSingleFinding(&r_nested, "C1", 1, 11, "c");
         }
@@ -425,7 +425,7 @@ test "ZC1 test 5: fail-closed self-test across parse, bytes, symlinks, reads, sc
             }.run;
             try git(io, repo_path, &.{ "init", "-q" });
             {
-                var rep = try zc.checkTree(a, io, repo_path, &whole_tree_cimport, NO_ALLOW);
+                var rep = try zc.checkTreeWithOptions(a, io, repo_path, .{ .whole_repo = false },&whole_tree_cimport, NO_ALLOW);
                 defer rep.deinit(a);
                 try std.testing.expectEqual(@as(usize, 1), rep.files_checked);
                 try std.testing.expectEqual(@as(usize, 0), rep.findings.items.len);
@@ -433,7 +433,7 @@ test "ZC1 test 5: fail-closed self-test across parse, bytes, symlinks, reads, sc
             // New, untracked file.
             try repo.dir.writeFile(io, .{ .sub_path = "pkg/New.zig", .data = evil });
             {
-                var rep = try zc.checkTree(a, io, repo_path, &whole_tree_cimport, NO_ALLOW);
+                var rep = try zc.checkTreeWithOptions(a, io, repo_path, .{ .whole_repo = false },&whole_tree_cimport, NO_ALLOW);
                 defer rep.deinit(a);
                 try expectSingleFinding(&rep, "C1", 1, 11, "c");
             }
@@ -442,7 +442,7 @@ test "ZC1 test 5: fail-closed self-test across parse, bytes, symlinks, reads, sc
             try repo.dir.deleteFile(io, "pkg/New.zig");
             try repo.dir.writeFile(io, .{ .sub_path = "pkg/NEW.zig", .data = evil });
             {
-                var rep = try zc.checkTree(a, io, repo_path, &whole_tree_cimport, NO_ALLOW);
+                var rep = try zc.checkTreeWithOptions(a, io, repo_path, .{ .whole_repo = false },&whole_tree_cimport, NO_ALLOW);
                 defer rep.deinit(a);
                 try expectSingleFinding(&rep, "C1", 1, 11, "c");
             }
@@ -454,7 +454,7 @@ test "ZC1 test 5: fail-closed self-test across parse, bytes, symlinks, reads, sc
                 try repo.dir.createDirPath(io, dir_name);
                 try repo.dir.writeFile(io, .{ .sub_path = evil_path, .data = evil });
                 try git(io, repo_path, &.{ "add", "-f", evil_path });
-                var rep = try zc.checkTree(a, io, repo_path, &whole_tree_cimport, NO_ALLOW);
+                var rep = try zc.checkTreeWithOptions(a, io, repo_path, .{ .whole_repo = false },&whole_tree_cimport, NO_ALLOW);
                 defer rep.deinit(a);
                 try expectSingleFinding(&rep, "C1", 1, 11, "c");
                 try repo.dir.deleteFile(io, evil_path);
@@ -463,7 +463,7 @@ test "ZC1 test 5: fail-closed self-test across parse, bytes, symlinks, reads, sc
             try repo.dir.deleteTree(io, ".git");
             try repo.dir.writeFile(io, .{ .sub_path = ".git", .data = "gitdir: /nonexistent\n" });
             {
-                var rep = try zc.checkTree(a, io, repo_path, empty_rows, NO_ALLOW);
+                var rep = try zc.checkTreeWithOptions(a, io, repo_path, .{ .whole_repo = false },empty_rows, NO_ALLOW);
                 defer rep.deinit(a);
                 try std.testing.expect(hasFindingId(&rep, "ZC-READ"));
             }
@@ -475,12 +475,12 @@ test "ZC1 test 5: fail-closed self-test across parse, bytes, symlinks, reads, sc
         try tmp.dir.createDirPath(io, "tree/zig-toolchain/lib");
         try tmp.dir.writeFile(io, .{ .sub_path = "tree/zig-toolchain/lib/std.zig", .data = "const c = @" ++ "cImport({});\n" });
         {
-            var r_tc_noskip = try zc.checkTree(a, io, tree_path, &whole_tree_cimport, NO_ALLOW);
+            var r_tc_noskip = try zc.checkTreeWithOptions(a, io, tree_path, .{ .whole_repo = false },&whole_tree_cimport, NO_ALLOW);
             defer r_tc_noskip.deinit(a);
             try expectSingleFinding(&r_tc_noskip, "C1", 1, 11, "c");
         }
         {
-            var r_tc = try zc.checkTreeWithOptions(a, io, tree_path, .{ .extra_skip_root_dir = "zig-toolchain" }, &whole_tree_cimport, NO_ALLOW);
+            var r_tc = try zc.checkTreeWithOptions(a, io, tree_path, .{ .walk = .{ .extra_skip_root_dir = "zig-toolchain" }, .whole_repo = false },&whole_tree_cimport, NO_ALLOW);
             defer r_tc.deinit(a);
             try std.testing.expectEqual(@as(usize, 1), r_tc.files_checked);
             try std.testing.expectEqual(@as(usize, 0), r_tc.findings.items.len);
@@ -488,7 +488,7 @@ test "ZC1 test 5: fail-closed self-test across parse, bytes, symlinks, reads, sc
         try tmp.dir.createDirPath(io, "tree/sub/zig-toolchain");
         try tmp.dir.writeFile(io, .{ .sub_path = "tree/sub/zig-toolchain/evil.zig", .data = "const c = @" ++ "cImport({});\n" });
         {
-            var r_tc_nested = try zc.checkTreeWithOptions(a, io, tree_path, .{ .extra_skip_root_dir = "zig-toolchain" }, &whole_tree_cimport, NO_ALLOW);
+            var r_tc_nested = try zc.checkTreeWithOptions(a, io, tree_path, .{ .walk = .{ .extra_skip_root_dir = "zig-toolchain" }, .whole_repo = false },&whole_tree_cimport, NO_ALLOW);
             defer r_tc_nested.deinit(a);
             try expectSingleFinding(&r_tc_nested, "C1", 1, 11, "c");
         }
@@ -498,7 +498,7 @@ test "ZC1 test 5: fail-closed self-test across parse, bytes, symlinks, reads, sc
         // F9 (case-insensitive APFS bypass): `sub/Evil.ZIG` MUST be walked and caught.
         try tmp.dir.writeFile(io, .{ .sub_path = "tree/sub/Evil.ZIG", .data = "const c = @" ++ "cImport({});\n" });
         {
-            var r_upper = try zc.checkTree(a, io, tree_path, &whole_tree_cimport, NO_ALLOW);
+            var r_upper = try zc.checkTreeWithOptions(a, io, tree_path, .{ .whole_repo = false },&whole_tree_cimport, NO_ALLOW);
             defer r_upper.deinit(a);
             try expectSingleFinding(&r_upper, "C1", 1, 11, "c");
         }
@@ -507,7 +507,7 @@ test "ZC1 test 5: fail-closed self-test across parse, bytes, symlinks, reads, sc
         // Add symlinked .zig file -> ZC-SYMLINK
         try tmp.dir.symLink(io, "sub/a.zig", "tree/link.zig", .{});
         {
-            var r_zlink = try zc.checkTree(a, io, tree_path, empty_rows, NO_ALLOW);
+            var r_zlink = try zc.checkTreeWithOptions(a, io, tree_path, .{ .whole_repo = false },empty_rows, NO_ALLOW);
             defer r_zlink.deinit(a);
             try std.testing.expect(hasFindingId(&r_zlink, "ZC-SYMLINK"));
         }
@@ -516,7 +516,7 @@ test "ZC1 test 5: fail-closed self-test across parse, bytes, symlinks, reads, sc
         // Add symlinked directory -> ZC-SYMLINK
         try tmp.dir.symLink(io, "sub", "tree/dir_link", .{});
         {
-            var r_dlink = try zc.checkTree(a, io, tree_path, empty_rows, NO_ALLOW);
+            var r_dlink = try zc.checkTreeWithOptions(a, io, tree_path, .{ .whole_repo = false },empty_rows, NO_ALLOW);
             defer r_dlink.deinit(a);
             try std.testing.expect(hasFindingId(&r_dlink, "ZC-SYMLINK"));
         }
@@ -532,7 +532,7 @@ test "ZC1 test 5: fail-closed self-test across parse, bytes, symlinks, reads, sc
                 // Running as root: chmod 000 stays readable; skip assertion.
                 opened.close(io);
             } else |_| {
-                var r_unread = try zc.checkTree(a, io, tree_path, empty_rows, NO_ALLOW);
+                var r_unread = try zc.checkTreeWithOptions(a, io, tree_path, .{ .whole_repo = false },empty_rows, NO_ALLOW);
                 defer r_unread.deinit(a);
                 try std.testing.expect(hasFindingId(&r_unread, "ZC-READ"));
             }
@@ -551,7 +551,7 @@ test "ZC1 test 5: fail-closed self-test across parse, bytes, symlinks, reads, sc
                 var od = opened_dir;
                 od.close(io);
             } else |_| {
-                var r_ldir = try zc.checkTree(a, io, tree_path, empty_rows, NO_ALLOW);
+                var r_ldir = try zc.checkTreeWithOptions(a, io, tree_path, .{ .whole_repo = false },empty_rows, NO_ALLOW);
                 defer r_ldir.deinit(a);
                 try std.testing.expect(hasFindingId(&r_ldir, "ZC-READ"));
             }
@@ -1294,14 +1294,14 @@ test "robustness: iterative walk on deep nesting, single ZC-PARSE finding per fi
 
         const exact_path = try tmp.dir.realPathFileAlloc(io, "exact", a);
         defer a.free(exact_path);
-        var r_exact = try zc.checkTree(a, io, exact_path, empty_rows, NO_ALLOW);
+        var r_exact = try zc.checkTreeWithOptions(a, io, exact_path, .{ .whole_repo = false },empty_rows, NO_ALLOW);
         defer r_exact.deinit(a);
         try std.testing.expectEqual(@as(usize, 1), r_exact.files_checked);
         try std.testing.expectEqual(@as(usize, 0), r_exact.findings.items.len);
 
         const over_path = try tmp.dir.realPathFileAlloc(io, "over", a);
         defer a.free(over_path);
-        var r_over = try zc.checkTree(a, io, over_path, empty_rows, NO_ALLOW);
+        var r_over = try zc.checkTreeWithOptions(a, io, over_path, .{ .whole_repo = false },empty_rows, NO_ALLOW);
         defer r_over.deinit(a);
         try expectSingleFinding(&r_over, "ZC-BYTES", 1, 1, "");
     }
@@ -2224,6 +2224,80 @@ test "live table invariants: unique row ids, sorted families, non-empty allow .n
         }
         try std.testing.expectEqual(zc.table.families.len, disk_count);
     }
+}
+
+test "pathInScope: an entry ending in / matches below it; any other entry matches itself or below, not a longer name" {
+    const cases = [_]struct { path: []const u8, entry: []const u8, want: bool }{
+        .{ .path = "src/a.zig", .entry = "", .want = true },
+        .{ .path = "src/a.zig", .entry = "src/", .want = true },
+        .{ .path = "src/x/a.zig", .entry = "src/", .want = true },
+        .{ .path = "srcx/a.zig", .entry = "src/", .want = false },
+        .{ .path = "src/foo.zig", .entry = "src/foo.zig", .want = true },
+        .{ .path = "src/foo/a.zig", .entry = "src/foo", .want = true },
+        .{ .path = "src/foobar.zig", .entry = "src/foo", .want = false },
+        .{ .path = "packages/quickgroup-x/a.zig", .entry = "packages/quickgroup-", .want = false },
+        .{ .path = "src/foo.zig", .entry = "src/foo.zig/", .want = false },
+    };
+    for (cases) |c| {
+        try std.testing.expectEqual(c.want, zc.pathInScope(c.path, &.{c.entry}));
+    }
+    try std.testing.expect(!zc.pathInScope("src/a.zig", &.{}));
+}
+
+test "a path entry that matches no file is ZC-SCOPE, also beside one that matches" {
+    const a = std.testing.allocator;
+    const scoped: zc.Row = .{
+        .id = "R-DEAD-SCOPE",
+        .added_by = "test",
+        .scope = &.{ "src/", "src/moved_away.zig" },
+        .rule = .{ .no_builtin = &.{"@cImport"} },
+    };
+    const exempt: zc.Row = .{
+        .id = "R-DEAD-EXEMPT",
+        .added_by = "test",
+        .scope = &.{""},
+        .rule = .{ .extern_gate = .{ .exempt_prefixes = &.{ "src/live.zig", "src/gone.zig" } } },
+    };
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "tree/src");
+    try tmp.dir.writeFile(io, .{ .sub_path = "tree/src/live.zig", .data = "pub const x: u32 = 1;\n" });
+    const tree_path = try tmp.dir.realPathFileAlloc(io, "tree", a);
+    defer a.free(tree_path);
+    var r = try zc.checkTreeWithOptions(a, io, tree_path, .{ .whole_repo = false }, &.{ scoped, exempt }, NO_ALLOW);
+    defer r.deinit(a);
+    var dead: [2][]const u8 = undefined;
+    var n: usize = 0;
+    for (r.findings.items) |f| {
+        if (!std.mem.eql(u8, f.row_id, "ZC-SCOPE")) continue;
+        try std.testing.expect(n < dead.len);
+        dead[n] = f.path;
+        n += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 2), n);
+    try std.testing.expectEqualStrings("src/moved_away.zig", dead[0]);
+    try std.testing.expectEqualStrings("src/gone.zig", dead[1]);
+}
+
+test "a whole-repository run whose metal_units.zig moved reports MU-2 instead of skipping it" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "tree/packages/quickgroup-catalog");
+    try tmp.dir.writeFile(io, .{ .sub_path = "tree/packages/quickgroup-catalog/metal_units.zig", .data = "pub const units = .{};\n" });
+    const tree_path = try tmp.dir.realPathFileAlloc(io, "tree", a);
+    defer a.free(tree_path);
+
+    const no_rows: []const zc.Row = &.{};
+    var whole = try zc.checkTreeWithOptions(a, io, tree_path, .{}, no_rows, NO_ALLOW);
+    defer whole.deinit(a);
+    try std.testing.expect(hasFindingId(&whole, "MU-2"));
+
+    var fixture = try zc.checkTreeWithOptions(a, io, tree_path, .{ .whole_repo = false }, no_rows, NO_ALLOW);
+    defer fixture.deinit(a);
+    try std.testing.expect(!hasFindingId(&fixture, "MU-2"));
 }
 
 test "an exception covers its names in its file, and nothing else" {

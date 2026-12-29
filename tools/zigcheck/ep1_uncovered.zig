@@ -770,7 +770,6 @@ pub const zigcheck = [_]root.Site{
     .{ .path = "tools/zigcheck/root.zig", .decl = "Finding.formatLine" },
     .{ .path = "tools/zigcheck/root.zig", .decl = "Report.addFinding" },
     .{ .path = "tools/zigcheck/root.zig", .decl = "checkSource" },
-    .{ .path = "tools/zigcheck/root.zig", .decl = "checkTree" },
     .{ .path = "tools/zigcheck/root.zig", .decl = "checkTreeWithOptions" },
     .{ .path = "tools/zigcheck/rules.zig", .decl = "RunState.finalize" },
     .{ .path = "tools/zigcheck/rules.zig", .decl = "RunState.init" },
