@@ -31,9 +31,13 @@ SOURCES=(
   "packages/groups/rdna_matmul/kernels/gfx1201/k_gemv_q4_0_b8_fast.s"
   "packages/groups/rdna_matmul/kernels/gfx1201/k_gemv_q8_b8_fast.s"
   "packages/groups/rdna_matmul/kernels/gfx1201/k_gemv_q8_b8_k8192.s"
+  "packages/groups/rdna_matmul/kernels/gfx1201/k_lmhead_q4_0_b1_r128.s"
   "packages/groups/rdna_matmul/kernels/gfx1201/k_lmhead_q4_0_b8_r128.s"
   "packages/groups/rdna_matmul/kernels/gfx1201/k_gemv_bf16_b8_fast.s"
   "packages/groups/rdna_recurrent/kernels/gfx1201/k_delta128_b8_fast.s"
+  # Drafter top-16 LM-head + stage-2 reduction kernels (exact lowest-index tie-break)
+  "packages/groups/rdna_drafter/kernels/gfx1201/k_df_lmhead_q4_0_b7_topk16_r128.s"
+  "packages/groups/rdna_drafter/kernels/gfx1201/k_df_topk16_s2_r128.s"
 )
 
 OBJS=()

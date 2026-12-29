@@ -106,6 +106,27 @@ sections:
           - from: root:quicktok
             want: rev:e45223b83778aacd67d76ff76902c55cf9a2e864
             request_sha256: e0170d7941b57151cbf434ace59860936bca7aa8ed1ef9761d0b99364187cd39
+  hip/linux/x86_64:
+    backend: hip
+    os: linux
+    arch: x86_64
+    build_mode: no-build
+    resolution: "d3af79f528e67f1fdefbab4ab870c4632a448b727db3209e72d2e1b71601f406"
+    packages:
+      mlx_serve_text:
+        kind: libs
+        source: github
+        resolved: git+https://github.com/davidtai/mlx-serve.git
+        base_identity_sha256: qpk-base-inputs-v1:91fb860ec02e3c0345daee420b4560357435d20a7aaca37dffadfe448574dc11
+        commit: e45223b83778aacd67d76ff76902c55cf9a2e864
+        adapter: raw_asset
+        install_path: .quickpack/libs/mlx_serve_text
+        source_sha256: sha256-tree-v2:f20fdda371eba6985734968d19c99802045fda91e44798bc09023fa830ab1f89
+        prepared_sha256: sha256-tree-v2:2c4ec39d514332331df40829205931e867b0ad69720ec63f50d3a0cb2d54672d
+        edges:
+          - from: root:quicktok
+            want: rev:e45223b83778aacd67d76ff76902c55cf9a2e864
+            request_sha256: c820bc7bd4f990a20e09c79284b6735f372273606e0801ab9fa4206921e3a3f3
   metal/macos/arm64:
     backend: metal
     os: macos
@@ -127,3 +148,24 @@ sections:
           - from: root:quicktok
             want: rev:e45223b83778aacd67d76ff76902c55cf9a2e864
             request_sha256: f276727e1fb9efe7ef4c4cede2bc253e108165ec36de05451ce07d9004bae271
+  rdna4/linux/x86_64:
+    backend: rdna4
+    os: linux
+    arch: x86_64
+    build_mode: no-build
+    resolution: "5395014e8dc7f065c97125dfb0ed7ca45f3fd514e1ae56a0d949bb40effbf3a4"
+    packages:
+      mlx_serve_text:
+        kind: libs
+        source: github
+        resolved: git+https://github.com/davidtai/mlx-serve.git
+        base_identity_sha256: qpk-base-inputs-v1:91fb860ec02e3c0345daee420b4560357435d20a7aaca37dffadfe448574dc11
+        commit: e45223b83778aacd67d76ff76902c55cf9a2e864
+        adapter: raw_asset
+        install_path: .quickpack/libs/mlx_serve_text
+        source_sha256: sha256-tree-v2:f20fdda371eba6985734968d19c99802045fda91e44798bc09023fa830ab1f89
+        prepared_sha256: sha256-tree-v2:2c4ec39d514332331df40829205931e867b0ad69720ec63f50d3a0cb2d54672d
+        edges:
+          - from: root:quicktok
+            want: rev:e45223b83778aacd67d76ff76902c55cf9a2e864
+            request_sha256: 6d67efc8234b6933c5bf63edcc086464226ead963761c8daefe60a6737b72917
