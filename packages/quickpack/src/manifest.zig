@@ -5301,7 +5301,7 @@ test "Q1 rejects unsupported schemas and incomplete locks" {
 
 /// A version 5 lock with one package, whose location, own fields and edge fields the caller writes.
 fn testOneEntryLock(a: Allocator, source: []const u8, resolved: []const u8, fields: []const u8, edge: []const u8) ![]u8 {
-    const sha = "a" ** 64;
+    const sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     return std.fmt.allocPrint(a,
         \\version: 5
         \\sections:
@@ -5330,9 +5330,10 @@ fn testOneEntryLock(a: Allocator, source: []const u8, resolved: []const u8, fiel
 test "a lock entry whose fields do not belong together is refused (#2077)" {
     const a = std.testing.allocator;
     const git = "git+https://github.com/acme/demo.git";
-    const commit = "commit: \"" ++ "ab" ** 20 ++ "\"";
+    const commit = "commit: \"abababababababababababababababababababab\"";
+    const other_rev = "want: \"rev:cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd\"";
     const nl = "\n        ";
-    const digest = nl ++ "archive_sha256: \"" ++ "c" ** 64 ++ "\"";
+    const digest = nl ++ "archive_sha256: \"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc\"";
     const name = nl ++ "archive_name: demo-1.0.0-source.tar.gz";
     const tag = nl ++ "tag: v1.0.0";
     const range = "want: \"^1.0\"";
@@ -5351,8 +5352,8 @@ test "a lock entry whose fields do not belong together is refused (#2077)" {
         .{ .source = "github", .resolved = git, .fields = commit ++ tag ++ digest ++ nl ++ "archive_kind: prebuilt", .edge = range_tag },
         .{ .source = "github", .resolved = git, .fields = commit ++ tag ++ digest ++ nl ++ "archive_kind: prebuilt" ++ nl ++ "archive_name: demo-1.0.0-macos-arm64.tar.gz", .edge = range_tag },
         .{ .source = "github", .resolved = git, .fields = commit ++ tag ++ digest ++ nl ++ "archive_kind: source" ++ name, .edge = range_tag },
-        .{ .source = "github", .resolved = git, .fields = commit, .edge = "want: \"rev:" ++ "ab" ** 20 ++ "\"" },
-        .{ .source = "github", .resolved = git, .fields = commit, .edge = "want: \"rev:" ++ "AB" ** 20 ++ "\"" },
+        .{ .source = "github", .resolved = git, .fields = commit, .edge = "want: \"rev:abababababababababababababababababababab\"" },
+        .{ .source = "github", .resolved = git, .fields = commit, .edge = "want: \"rev:ABABABABABABABABABABABABABABABABABABABAB\"" },
         .{ .source = "github", .resolved = git, .fields = commit, .edge = "want: \"rev:main\"" },
         .{ .source = "git", .resolved = "git+ssh://git@example.org/demo.git", .fields = commit, .edge = range_tag },
         .{ .source = "hf", .resolved = "hf://acme/demo", .fields = commit },
@@ -5378,8 +5379,8 @@ test "a lock entry whose fields do not belong together is refused (#2077)" {
         .{ .source = "url", .resolved = git, .bad = "resolved" },
         .{ .source = "path", .resolved = "https://example.org/demo.tar.gz", .bad = "resolved" },
         // A request for one commit is locked to that commit.
-        .{ .source = "github", .resolved = git, .fields = commit, .edge = "want: \"rev:" ++ "cd" ** 20 ++ "\"", .bad = "commit" },
-        .{ .source = "hf", .resolved = "hf://acme/demo", .fields = commit, .edge = "want: \"rev:" ++ "cd" ** 20 ++ "\"", .bad = "commit" },
+        .{ .source = "github", .resolved = git, .fields = commit, .edge = other_rev, .bad = "commit" },
+        .{ .source = "hf", .resolved = "hf://acme/demo", .fields = commit, .edge = other_rev, .bad = "commit" },
     }) |row| {
         const text = try testOneEntryLock(a, row.source, row.resolved, row.fields, row.edge);
         defer a.free(text);
