@@ -998,7 +998,11 @@ fn verifyRemoteTagOnGithub(
     }
 }
 
-const INJECTED_ROOT_NOTICE_FILES = [_][]const u8{ "LICENSE", "NOTICE", "THIRD_PARTY_NOTICES.md", "CITATIONS.md" };
+/// Files at the top of the repository that a package in a subfolder gets in its archive. A git
+/// install of the same commit must give the same files (`license.preserveMonorepoAttribution`),
+/// or an installed package cannot take over the signed release. It does not copy the generated
+/// `CITATIONS.md`, so that file is not here.
+const INJECTED_ROOT_NOTICE_FILES = [_][]const u8{ "LICENSE", "NOTICE", "THIRD_PARTY_NOTICES.md" };
 
 fn isInjectedRootNoticeFile(name: []const u8) bool {
     for (INJECTED_ROOT_NOTICE_FILES) |fname| {
@@ -1009,7 +1013,7 @@ fn isInjectedRootNoticeFile(name: []const u8) bool {
 
 /// Builds a deterministic `.tar.gz` directly from the committed ODB tree `<commit>[:<rel>]`
 /// under `.git_publish` isolation (`HOME=""`, `GIT_CONFIG_GLOBAL=/dev/null`,
-/// `GIT_CONFIG_NOSYSTEM=1`), injecting root `LICENSE`/`NOTICE`/`THIRD_PARTY_NOTICES.md`/`CITATIONS.md`
+/// `GIT_CONFIG_NOSYSTEM=1`), injecting root `LICENSE`/`NOTICE`/`THIRD_PARTY_NOTICES.md`
 /// blobs from `<commit>` if absent, using a disposable `GIT_OBJECT_DIRECTORY` +
 /// `GIT_INDEX_FILE` so the user's `.git` directory is never modified (#1549).
 fn buildDeterministicSourceArchive(
