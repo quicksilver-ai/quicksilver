@@ -875,6 +875,9 @@ def main() -> int:
                 "<s>[INST] hello [/INST]</s>",
                 "<think>reasoning</think> answer",
                 "plain text with emoji 😀👍🏽 and Việt Nam 日本語",
+                # Combining marks after punctuation: vowel signs, and the emoji selector U+FE0F.
+                "\"])\u064e\u0628 ();\u0e31\u0e19 //\u0bbe\u0b95",
+                "Note \u26a0\ufe0f: we \u2764\ufe0f tests!!\u2600\ufe0f (\u2714\ufe0f)\n\u2139\ufe0f 1\ufe0f\u20e3",
             ]
             for add_sp in (False, True):
                 for enc_sp in (False, True):

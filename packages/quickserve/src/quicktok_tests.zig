@@ -3052,6 +3052,27 @@ test "quickserve+quicktok (#1907): a stream does not repeat or mix the text it s
     try std.testing.expectEqual(@as(usize, 0), failed);
 }
 
+test "quickserve+quicktok (#2057): a closing tag inside a value loses no call, with and without streaming" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const tools = "\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"parameters\":{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"}},\"required\":[\"city\"]}}}]";
+    const paris = "<tool_call>{\"name\":\"get_weather\",\"arguments\":{\"city\":\"Paris\"}}</tool_call>";
+    const unreadable = "<tool_call>{\"town\":\"Rome\"}</tool_call>";
+    var s: HistoryServer = undefined;
+    try s.openWith(gpa, io, QWEN_NOTHINK_TOOL_TEMPLATE, false, TOOL_CALLS_TOKENIZER_JSON, qs.openai.DEFAULT_SSE_KEEP_ALIVE_MS);
+    s.thread = try std.Thread.spawn(.{}, qs.HttpServer.serve, .{&s.srv});
+    defer s.stop();
+
+    var failed: usize = 0;
+    for ([_]struct { reply: []const u8, calls: usize, content: []const u8 }{
+        .{ .reply = "<tool_call>{\"name\":\"get_weather\",\"arguments\":{\"city\":\"see </tool_call> here\"}}</tool_call>\n" ++ paris, .calls = 2, .content = "" },
+        .{ .reply = unreadable ++ "\n" ++ paris, .calls = 1, .content = unreadable },
+    }) |c| {
+        if (!try sameToolAnswer(&s, tools, "", c.reply, .stop, c.calls, "tool_calls", c.content, c.content)) failed += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 0), failed);
+}
+
 test "quickserve+quicktok (#1668): structured tool_calls (non-stream + SSE parity), schema coercion, parallel_tool_calls, finish_reason, and zero-overhead no-tools fast path" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;

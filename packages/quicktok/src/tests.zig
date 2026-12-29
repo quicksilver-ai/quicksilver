@@ -1828,6 +1828,99 @@ test "quicktok (#1796): a reply cut at any byte gives the full call or no call" 
     }
 }
 
+test "quicktok (#2057): a value keeps its text and its declared type, and no call is lost" {
+    const gpa = std.testing.allocator;
+    const tools_json =
+        \\[{"type":"function","function":{"name":"write_file","parameters":{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"},"note":{"type":["string","null"]},"lines":{"type":"array"},"mode":{"type":"integer"},"force":{"type":"boolean"},"size":{"type":["string","integer"]}}}}},
+        \\{"type":"function","function":{"name":"get_weather","parameters":{"type":"object","properties":{"city":{"type":"string"}}}}}]
+    ;
+    const paris = "\n<tool_call>{\"name\":\"get_weather\",\"arguments\":{\"city\":\"Paris\"}}</tool_call>";
+    const xml = "<tool_call>\n<function=write_file>\n<parameter=content>\n";
+    const xml_end = "\n</parameter>\n</function>\n</tool_call>";
+    const dsml = "<｜DSML｜function_calls><｜DSML｜invoke name=\"write_file\"><｜DSML｜parameter name=\"content\" string=\"true\">";
+    const dsml_end = "</｜DSML｜parameter></｜DSML｜invoke></｜DSML｜function_calls>";
+    const atem = "<|start|>assistant to=write_file<|message|><atem:function_calls><atem:invoke name=\"write_file\"><atem:parameter name=\"";
+    const atem_end = "</atem:parameter></atem:invoke></atem:function_calls><|eot|>";
+    const cases = [_]struct { label: []const u8, reply: []const u8, args: ?[]const u8 = null, weather: bool = false, content: []const u8 = "" }{
+        .{
+            .label = "JSON, close tag in a string",
+            .reply = "<tool_call>{\"name\":\"write_file\",\"arguments\":{\"path\":\"a.html\",\"content\":\"see </tool_call> here\"}}</tool_call>" ++ paris,
+            .args = "{\"path\":\"a.html\",\"content\":\"see </tool_call> here\"}",
+            .weather = true,
+        },
+        .{
+            .label = "name as attribute, close tag in a string",
+            .reply = "<tool_call name=\"write_file\">{\"path\":\"a.html\",\"content\":\"see </tool_call> here\"}</tool_call>" ++ paris,
+            .args = "{\"path\":\"a.html\",\"content\":\"see </tool_call> here\"}",
+            .weather = true,
+        },
+        .{
+            .label = "Qwen XML, close tag in a value",
+            .reply = xml ++ "see </parameter> here" ++ xml_end ++ paris,
+            .args = "{\"content\":\"see </parameter> here\"}",
+            .weather = true,
+        },
+        .{ .label = "DSML, close tag in a value", .reply = dsml ++ "see </｜DSML｜parameter> here" ++ dsml_end, .args = "{\"content\":\"see </｜DSML｜parameter> here\"}" },
+        .{
+            .label = "a block that cannot be read",
+            .reply = "Hi.\n<tool_call>{\"path\":\"a\"}</tool_call>" ++ paris,
+            .weather = true,
+            .content = "Hi.\n<tool_call>{\"path\":\"a\"}</tool_call>",
+        },
+        .{ .label = "a string null", .reply = xml ++ "null" ++ xml_end, .args = "{\"content\":\"null\"}" },
+        .{ .label = "a string [1]", .reply = xml ++ "[1]" ++ xml_end, .args = "{\"content\":\"[1]\"}" },
+        .{ .label = "a string 0.30", .reply = xml ++ "0.30" ++ xml_end, .args = "{\"content\":\"0.30\"}" },
+        .{
+            .label = "null where the schema allows it",
+            .reply = "<tool_call>\n<function=write_file>\n<parameter=note>\nnull" ++ xml_end,
+            .args = "{\"note\":null}",
+        },
+        .{
+            .label = "a quoted null where the schema allows null",
+            .reply = "<tool_call>{\"name\":\"write_file\",\"arguments\":{\"note\":\"null\"}}</tool_call>",
+            .args = "{\"note\":\"null\"}",
+        },
+        .{ .label = "Muse, a quoted list", .reply = atem ++ "lines\">\"[1]\"" ++ atem_end, .args = "{\"lines\":[1]}" },
+        .{ .label = "Muse, a quoted integer", .reply = atem ++ "mode\">\"3\"" ++ atem_end, .args = "{\"mode\":3}" },
+        .{ .label = "Muse, a quoted boolean", .reply = atem ++ "force\">\"true\"" ++ atem_end, .args = "{\"force\":true}" },
+        .{ .label = "Muse, 3 where text is allowed", .reply = atem ++ "size\">3" ++ atem_end, .args = "{\"size\":\"3\"}" },
+        .{
+            .label = "Qwen XML, 3 where text is allowed",
+            .reply = "<tool_call>\n<function=write_file>\n<parameter=size>\n3" ++ xml_end,
+            .args = "{\"size\":\"3\"}",
+        },
+    };
+    var failed: usize = 0;
+    for (cases) |c| {
+        var res = (try qt.parseToolCallsFromContentAlloc(gpa, c.reply, tools_json, true, .model_stop)) orelse {
+            std.debug.print("[{s}] no call\n", .{c.label});
+            failed += 1;
+            continue;
+        };
+        defer res.deinit(gpa);
+        var want: [2]struct { name: []const u8, args: []const u8 } = undefined;
+        var n: usize = 0;
+        if (c.args) |args| {
+            want[n] = .{ .name = "write_file", .args = args };
+            n += 1;
+        }
+        if (c.weather) {
+            want[n] = .{ .name = "get_weather", .args = "{\"city\":\"Paris\"}" };
+            n += 1;
+        }
+        var ok = res.calls.len == n and std.mem.eql(u8, c.content, res.content);
+        if (ok) for (want[0..n], res.calls) |w, got| {
+            if (!std.mem.eql(u8, w.name, got.name) or !std.mem.eql(u8, w.args, got.arguments)) ok = false;
+        };
+        if (ok) continue;
+        failed += 1;
+        std.debug.print("[{s}] content \"{s}\"", .{ c.label, res.content });
+        for (res.calls) |got| std.debug.print(", {s} {s}", .{ got.name, got.arguments });
+        std.debug.print("\n", .{});
+    }
+    try std.testing.expectEqual(@as(usize, 0), failed);
+}
+
 test "quicktok (#1796): channel markers inside the arguments of a cut call stay in the text" {
     const gpa = std.testing.allocator;
     const tools_json =
