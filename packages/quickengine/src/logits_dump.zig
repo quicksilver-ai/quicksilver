@@ -159,47 +159,78 @@ pub const LoadedDump = struct {
     }
 };
 
+/// Reads a dump file one row at a time, across its records, so a caller holds one row and not the whole file.
+pub const RowReader = struct {
+    allocator: Allocator,
+    file: fsopen.File,
+    off: u64 = 0,
+    /// Rows of the current record that are still to be read.
+    left: u32 = 0,
+    /// The vocabulary size of every record; 0 until the first record is read.
+    vocab: u32 = 0,
+    row: []f32 = &.{},
+
+    pub fn open(allocator: Allocator, path: []const u8, max_bytes: usize) Error!RowReader {
+        const file = try fsopen.openFile(allocator, fsopen.CWD, path, .{ .source = .output, .max_bytes = max_bytes });
+        return .{ .allocator = allocator, .file = file };
+    }
+
+    pub fn close(self: *RowReader) void {
+        self.allocator.free(self.row);
+        self.file.close();
+        self.* = undefined;
+    }
+
+    /// The next row, valid until the next call; null at the end of the file.
+    pub fn next(self: *RowReader) Error!?[]const f32 {
+        while (self.left == 0) {
+            if (self.off == self.file.size) return null;
+            try self.readHeader();
+        }
+        const bytes = std.mem.sliceAsBytes(self.row);
+        try fsopen.preadExact(self.file.fd, self.off, bytes);
+        if (comptime builtin.cpu.arch.endian() != .little) {
+            for (self.row) |*v| v.* = @bitCast(@byteSwap(@as(u32, @bitCast(v.*))));
+        }
+        self.off += bytes.len;
+        self.left -= 1;
+        return self.row;
+    }
+
+    fn readHeader(self: *RowReader) Error!void {
+        if (self.file.size - self.off < HEADER_BYTES) return error.InvalidFormat;
+        var header: [HEADER_BYTES]u8 = undefined;
+        try fsopen.preadExact(self.file.fd, self.off, &header);
+        if (!std.mem.eql(u8, header[0..8], MAGIC)) return error.InvalidFormat;
+        const rows = std.mem.readInt(u32, header[8..12], .little);
+        const vocab = std.mem.readInt(u32, header[12..16], .little);
+        if (vocab == 0 or (self.vocab != 0 and self.vocab != vocab)) return error.InvalidFormat;
+        self.off += HEADER_BYTES;
+        const elems = std.math.mul(u64, rows, vocab) catch return error.InvalidFormat;
+        const payload_bytes = std.math.mul(u64, elems, @sizeOf(f32)) catch return error.InvalidFormat;
+        if (self.file.size - self.off < payload_bytes) return error.InvalidFormat;
+        if (self.vocab == 0) {
+            self.row = try self.allocator.alloc(f32, vocab);
+            self.vocab = vocab;
+        }
+        self.left = rows;
+    }
+};
+
 /// Reads and concatenates all `MSLGT001` records from a dump file (used for parity & contract tests).
 pub fn readAllAlloc(allocator: Allocator, path: []const u8, max_bytes: usize) Error!LoadedDump {
-    const raw = try fsopen.readAlloc(allocator, fsopen.CWD, path, .{
-        .source = .output,
-        .max_bytes = max_bytes,
-    });
-    defer allocator.free(raw);
-
-    var off: usize = 0;
-    var vocab: u32 = 0;
+    var reader = try RowReader.open(allocator, path, max_bytes);
+    defer reader.close();
     var total_rows: u32 = 0;
     var out: std.ArrayList(f32) = .empty;
     errdefer out.deinit(allocator);
-
-    while (off < raw.len) {
-        if (raw.len - off < HEADER_BYTES) return error.InvalidFormat;
-        if (!std.mem.eql(u8, raw[off .. off + 8], MAGIC)) return error.InvalidFormat;
-        const n = std.mem.readInt(u32, raw[off + 8 ..][0..4], .little);
-        const v = std.mem.readInt(u32, raw[off + 12 ..][0..4], .little);
-        off += HEADER_BYTES;
-        if (v == 0) return error.InvalidFormat;
-        if (vocab == 0) {
-            vocab = v;
-        } else if (vocab != v) {
-            return error.InvalidFormat;
-        }
-        const elems = std.math.mul(usize, @as(usize, n), @as(usize, v)) catch return error.InvalidFormat;
-        const payload_bytes = std.math.mul(usize, elems, @sizeOf(f32)) catch return error.InvalidFormat;
-        if (raw.len - off < payload_bytes) return error.InvalidFormat;
-        try out.ensureUnusedCapacity(allocator, elems);
-        for (0..elems) |i| {
-            const bits = std.mem.readInt(u32, raw[off + i * 4 ..][0..4], .little);
-            out.appendAssumeCapacity(@bitCast(bits));
-        }
-        off += payload_bytes;
-        total_rows = std.math.add(u32, total_rows, n) catch return error.InvalidFormat;
+    while (try reader.next()) |row| {
+        try out.appendSlice(allocator, row);
+        total_rows = std.math.add(u32, total_rows, 1) catch return error.InvalidFormat;
     }
-
     return .{
         .rows = total_rows,
-        .vocab = vocab,
+        .vocab = reader.vocab,
         .logits = try out.toOwnedSlice(allocator),
     };
 }

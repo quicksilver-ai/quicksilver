@@ -626,8 +626,6 @@ pub const quickserve = [_]root.Site{
     .{ .path = "packages/quickserve/src/bench_regex.zig", .decl = "Regex.run" },
     .{ .path = "packages/quickserve/src/bench_regex.zig", .decl = "Regex.search" },
     .{ .path = "packages/quickserve/src/bench_regex.zig", .decl = "compile" },
-    .{ .path = "packages/quickserve/src/bench_run.zig", .decl = "LogSink.snapshot" },
-    .{ .path = "packages/quickserve/src/bench_run.zig", .decl = "fail" },
     .{ .path = "packages/quickserve/src/bench_run.zig", .decl = "finishRun" },
     .{ .path = "packages/quickserve/src/bench_run.zig", .decl = "logLinesWhy" },
     .{ .path = "packages/quickserve/src/bench_run.zig", .decl = "runOne" },

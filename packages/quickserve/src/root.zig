@@ -12,6 +12,7 @@ pub const tokenizer = @import("tokenizer.zig");
 pub const reasoning = @import("reasoning.zig");
 pub const openai = @import("openai.zig");
 pub const chat_completions = @import("chat_completions.zig");
+pub const kl_eval = @import("kl_eval.zig");
 pub const bench = @import("bench.zig");
 pub const bench_stream = @import("bench_stream.zig");
 pub const bench_run = @import("bench_run.zig");
@@ -38,5 +39,8 @@ pub const ServerConfig = http_server.ServerConfig;
 pub const CliArgs = cli.CliArgs;
 
 test {
+    _ = bench_run;
+    _ = cli;
     _ = engine_host;
+    _ = kl_eval;
 }

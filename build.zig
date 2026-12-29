@@ -3343,6 +3343,7 @@ pub fn build(b: *std.Build) void {
                 .{ .name = "plugin_boundary", .module = core.plugin_boundary },
                 .{ .name = "qsyaml", .module = core.qsyaml },
                 .{ .name = "qsenv", .module = core.qsenv },
+                .{ .name = "qsgate", .module = core.qsgate },
                 .{ .name = "quickengine", .module = qe_mod },
                 .{ .name = "quickstream", .module = qst_serve_mod },
                 .{ .name = "quicktok", .module = quicktok_mod },
@@ -4468,6 +4469,11 @@ pub fn build(b: *std.Build) void {
             run_qsrv_connections.addArtifactArg(qsrv_exe);
             run_qsrv_connections.has_side_effects = true;
             qs_serve_test_step.dependOn(&run_qsrv_connections.step);
+
+            const run_qsrv_kl_eval = b.addSystemCommand(&.{ "scripts/ci/run-test", "scripts/test-qsrv-kl-eval.py" });
+            run_qsrv_kl_eval.addArtifactArg(qsrv_exe);
+            run_qsrv_kl_eval.has_side_effects = true;
+            qs_serve_test_step.dependOn(&run_qsrv_kl_eval.step);
         }
         test_step.dependOn(qs_serve_test_step);
 

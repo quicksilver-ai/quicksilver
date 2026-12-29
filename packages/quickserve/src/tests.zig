@@ -3257,6 +3257,7 @@ test "http: /v1/chat/completions maps tools presence to ChatTemplate has_tools" 
 comptime {
     _ = @import("recipe_tests.zig");
     _ = @import("bench_tests.zig");
+    _ = @import("kl_eval_tests.zig");
     _ = @import("engine_options_tests.zig");
 }
 
@@ -7096,9 +7097,11 @@ test "http: end-to-end /v1/completions echo+logprobs writes MSLGT001 prompt logi
     try std.testing.expectEqual(@as(u32, 1), host.info.max_concurrent);
 
     const SmallTok = struct {
+        /// Adds token 14 at the start of every text, as a tokenizer with a BOS token does.
         fn enc(_: ?*anyopaque, a: Allocator, text: []const u8, _: qs.EncodeOptions) qs.TokenizerError![]u32 {
-            const out = try a.alloc(u32, text.len);
-            for (text, 0..) |c, i| out[i] = c % 15;
+            const out = try a.alloc(u32, text.len + 1);
+            out[0] = 14;
+            for (text, out[1..]) |c, *id| id.* = c % 15;
             return out;
         }
         fn bytes(_: ?*anyopaque, id: u32) ?[]const u8 {
@@ -7147,6 +7150,13 @@ test "http: end-to-end /v1/completions echo+logprobs writes MSLGT001 prompt logi
 
         // Dump file stays empty after refused requests.
         try std.testing.expectEqual(@as(u64, 0), try qe.logits_dump.currentSize(gpa, dump_path));
+    }
+
+    // The tokenizer adds a BOS token to a text. A prompt of ids gets none: 6 ids give 5 rows below.
+    {
+        var r_tok = try sendRawHttp(gpa, io, port, "POST", "/tokenize", "{\"content\":\"a\"}", null);
+        defer r_tok.deinit(gpa);
+        try std.testing.expectEqualStrings("{\"tokens\":[14,7]}", std.mem.trim(u8, r_tok.body, " \r\n"));
     }
 
     // Send 6-token integer-array prompt across chunk_size=4 -> expect 6+1=7 logprob tokens and 5 dumped rows.
