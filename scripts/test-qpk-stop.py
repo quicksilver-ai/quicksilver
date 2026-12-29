@@ -8,6 +8,7 @@ The cases run side by side, each in a process of its own. `Shell` runs a job on 
 interactive shell does: own process group, in front of the terminal, reports a stop, continues it.
 """
 
+import ctypes
 import errno
 import os
 import pty
@@ -72,7 +73,10 @@ def until(what, condition, limit=LIMIT_S):
 def runs(pid):
     try:
         os.kill(pid, 0)
-    except ProcessLookupError:
+        # In a container without an init nobody collects an orphan that has ended.
+        if sys.platform == "linux":
+            return Path(f"/proc/{pid}/stat").read_text().rpartition(")")[2].split()[0] not in ("Z", "X")
+    except (ProcessLookupError, FileNotFoundError):
         return False
     return True
 
@@ -174,8 +178,8 @@ class Shell:
                 os.read(control, 1)
                 os._exit(0)
             os.write(1, b"[stopped %d]" % os.WSTOPSIG(status))
-            os.read(control, 1)
-            os.tcsetpgrp(0, job)
+            if os.read(control, 1) == b"f":
+                os.tcsetpgrp(0, job)
             os.killpg(job, signal.SIGCONT)
 
     def expect(self, start, end=b"", limit=LIMIT_S):
@@ -202,6 +206,9 @@ class Shell:
 
     def fg(self):
         os.write(self.control, b"f")
+
+    def bg(self):
+        os.write(self.control, b"b")
 
     def ended_by(self, sig):
         status = int(self.expect(b"[ended ", b"]"))
@@ -256,6 +263,20 @@ def case_server_has_time_to_save(p):
     assert (p.work / "saved").exists(), "qpk ended before the server had saved"
 
 
+if sys.platform == "linux":
+
+    def case_first_process_that_never_collects(p):
+        # As in a container without an init: what qpk's programs leave behind comes to this test, which
+        # never collects it. The worker is such a process, because its shell ends first.
+        set_child_subreaper = 36
+        assert ctypes.CDLL(None, use_errno=True).prctl(set_child_subreaper, 1, 0, 0, 0) == 0, os.strerror(ctypes.get_errno())
+        p.scripts(server=p.worker("plain"))
+        qpk = p.start([p.qpk, "run", "server"])
+        p.pids(qpk)
+        qpk.terminate()
+        assert qpk.wait(20) == -signal.SIGTERM, p.output()
+
+
 def case_dependency_build_that_does_not_listen(p):
     args = p.dependency_build(p.worker("deaf"))
     began = time.monotonic()
@@ -293,10 +314,21 @@ def case_terminal_ctrl_c_once(p):
     shell = Shell([p.qpk, "run", "server"], p.dir, p.env)
     pids = p.pids()
     shell.type(b"\x03")
-    shell.ended_by(signal.SIGINT)
+    shell.ended_ok()
     p.gone(pids)
     assert (p.work / "saved").exists(), "qpk ended before the server had saved"
     assert (p.work / "signals").read_text() == "SIGINT\n", "the server got Ctrl-C more than once"
+
+
+def case_terminal_prompt_goes_on_after_ctrl_c(p):
+    p.scripts(prompt="trap 'echo dropped' INT; echo ready; until read x; do :; done; echo got-$x")
+    shell = Shell([p.qpk, "run", "prompt"], p.dir, p.env)
+    shell.expect(b"\nready")
+    shell.type(b"\x03")
+    shell.expect(b"^Cdropped")
+    shell.type(b"hello\n")
+    shell.expect(b"got-hello")
+    shell.ended_ok()
 
 
 def case_terminal_kill(p):
@@ -362,6 +394,8 @@ def case_terminal_pager_beside_qpk(p):
 def case_terminal_background_then_fg(p):
     p.scripts(ask="read x; echo got-$x; read y; echo and-$y")
     shell = Shell([p.qpk, "run", "ask"], p.dir, p.env, front=False)
+    assert int(shell.expect(b"[stopped ", b"]")) == signal.SIGTTIN
+    shell.bg()
     assert int(shell.expect(b"[stopped ", b"]")) == signal.SIGTTIN
     shell.fg()
     shell.type(b"hello\n")

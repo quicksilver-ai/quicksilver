@@ -10,6 +10,7 @@
 //! for its turn; one thread must not start a program while another of its programs runs.
 
 const std = @import("std");
+const builtin = @import("builtin");
 
 const SIG = std.posix.SIG;
 const W = std.posix.W;
@@ -35,7 +36,7 @@ pub const STOP_GRACE_MS = 2000;
 
 /// The signals that stop a command. When several came at once, the command ends by the first one here.
 const STOPS = [_]SIG{ .TERM, .HUP, .INT, .QUIT };
-const WATCHED = STOPS ++ [_]SIG{ .TSTP, .CHLD };
+const WATCHED = STOPS ++ [_]SIG{ .TSTP, .CONT, .CHLD };
 
 /// Held from `Program.start` to `Program.deinit`.
 var g_turn: std.Io.Mutex = .init;
@@ -85,8 +86,8 @@ const Signals = struct {
         };
         for (WATCHED, &self.before) |sig, *before| {
             std.posix.sigaction(sig, &note, before);
-            // A signal that our caller ignores stays ignored (`nohup`). Without CHLD we never wake.
-            if (sig != .CHLD and before.handler.handler == SIG.IGN) std.posix.sigaction(sig, before, null);
+            // A signal that our caller ignores stays ignored (`nohup`). We need the note of the last two.
+            if (sig != .CHLD and sig != .CONT and before.handler.handler == SIG.IGN) std.posix.sigaction(sig, before, null);
         }
         return self;
     }
@@ -134,7 +135,14 @@ pub const Program = struct {
         errdefer if (firstStop(signals.restore())) |sig| endBy(sig);
         var with_group = options;
         with_group.pgid = if (own_group) 0 else null;
+        adoptOrphans(true);
+        errdefer adoptOrphans(false);
         const process = try std.process.spawn(io, with_group);
+        // `spawn` returns after the exec, so the group exists. A Ctrl-C before the exec reached only
+        // the copy of our handler in the child.
+        if (!own_group) for ([_]SIG{ .INT, .QUIT }) |sig| {
+            if (g_came.load(.acquire) & bit(sig) != 0) _ = std.posix.system.kill(process.id.?, sig);
+        };
         return .{
             .io = io,
             .process = process,
@@ -173,7 +181,7 @@ pub const Program = struct {
         const came = g_came.swap(0, .acq_rel);
         for (STOPS) |sig| {
             if (came & bit(sig) == 0) continue;
-            if (self.stopped_by == null) {
+            if (self.stopped_by == null or self.programDecides()) {
                 self.stopped_by = sig;
                 if (self.kind == .work) self.kill_at_ns = self.now() + STOP_GRACE_MS * std.time.ns_per_ms;
             }
@@ -202,7 +210,7 @@ pub const Program = struct {
             var fds: [1]std.posix.pollfd = undefined;
             _ = self.poll(&fds, left_ms);
         }
-        if (self.stopped_by != null) self.deinit();
+        if (self.endsBy() != null) self.deinit();
         if (self.asked_for_input) return error.AskedForInput;
         return self.term.?;
     }
@@ -253,9 +261,23 @@ pub const Program = struct {
             if (self.kind == .work) self.killGroup();
         }
         if (self.has_terminal) giveTerminalTo(c.getpgrp());
+        adoptOrphans(false);
         const unseen = self.signals.restore();
-        if (self.stopped_by orelse firstStop(unseen)) |sig| endBy(sig);
+        if (self.endsBy() orelse firstStop(unseen)) |sig| endBy(sig);
         g_turn.unlock(self.io);
+    }
+
+    /// Ctrl-C in front of a terminal goes to the program as well, and may be no stop for it: a prompt
+    /// for commands only drops the line.
+    fn programDecides(self: *const Program) bool {
+        return !self.own_group and (self.stopped_by == .INT or self.stopped_by == .QUIT);
+    }
+
+    /// The signal by which we end after the program.
+    fn endsBy(self: *const Program) ?SIG {
+        if (!self.programDecides()) return self.stopped_by;
+        const term = self.term orelse return null;
+        return if (term == .signal and term.signal == self.stopped_by.?) term.signal else null;
     }
 
     fn passOn(self: *Program, sig: SIG) void {
@@ -303,14 +325,11 @@ pub const Program = struct {
             if (self.has_terminal) return self.pause();
             if (!wants_terminal) return;
             // `qpk run x &`: stop as the program did, so that the shell says so. After `fg` we are in
-            // front, and the program gets the terminal.
-            if (!inFrontOfTerminal()) self.stopSelf(.TTIN);
-            if (inFrontOfTerminal()) {
-                giveTerminalTo(self.pid);
-                self.has_terminal = true;
-                self.send(.CONT);
-                return;
-            }
+            // front, and the program gets the terminal. After `bg` it asks again, and stops again.
+            const continued = !inFrontOfTerminal() and self.stopSelf(.TTIN);
+            self.has_terminal = inFrontOfTerminal();
+            if (self.has_terminal) giveTerminalTo(self.pid);
+            if (self.has_terminal or continued) return self.send(.CONT);
         }
         if (!wants_terminal) return;
         self.asked_for_input = true;
@@ -321,7 +340,7 @@ pub const Program = struct {
     fn pause(self: *Program) void {
         if (self.has_terminal) giveTerminalTo(c.getpgrp());
         if (self.own_group) self.send(.STOP);
-        self.stopSelf(.TSTP);
+        _ = self.stopSelf(.TSTP);
         if (self.has_terminal) {
             self.has_terminal = inFrontOfTerminal();
             if (self.has_terminal) giveTerminalTo(self.pid);
@@ -329,18 +348,21 @@ pub const Program = struct {
         if (self.own_group) self.send(.CONT);
     }
 
-    /// Returns when somebody continues us.
-    fn stopSelf(self: *Program, sig: SIG) void {
+    /// Returns when somebody continues us. Returns false when we did not stop: the kernel does not
+    /// stop a group that has no shell to continue it.
+    fn stopSelf(self: *Program, sig: SIG) bool {
         const since = awakeNs(self.io);
+        _ = g_came.fetchAnd(~bit(.CONT), .acq_rel);
         var before: std.posix.Sigaction = undefined;
         setDefault(sig, &before);
         _ = std.c.pthread_kill(std.c.pthread_self(), sig);
         std.posix.sigaction(sig, &before, null);
         self.paused_ns += awakeNs(self.io) - since;
+        return g_came.load(.acquire) & bit(.CONT) != 0;
     }
 
     fn groupRuns(self: *const Program) bool {
-        // As the first process of a container we inherit what the program leaves behind.
+        // An ended process stays in the group until its parent collects it (`adoptOrphans`).
         while (std.c.waitpid(-self.pid, null, W.NOHANG) > 0) {}
         const rc = std.posix.system.kill(-self.pid, @fromBackingInt(0));
         return std.posix.errno(rc) != .SRCH;
@@ -357,6 +379,14 @@ pub const Program = struct {
         }
     }
 };
+
+/// While a program runs, what it leaves behind becomes our child and not that of the first process of
+/// the system. In many containers that one never collects an ended process, and the group of the
+/// program would seem to run for ever. macOS always collects them.
+fn adoptOrphans(on: bool) void {
+    if (builtin.os.tag != .linux) return;
+    _ = std.os.linux.prctl(@backingInt(std.os.linux.PR.SET_CHILD_SUBREAPER), @intFromBool(on), 0, 0, 0);
+}
 
 /// Reads the rest of a pipe that does not block. Returns whether every process that held its other end
 /// has closed it.

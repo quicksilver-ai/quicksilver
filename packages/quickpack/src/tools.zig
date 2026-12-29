@@ -1210,6 +1210,7 @@ fn spawnAndRun(
         null;
 
     var last_sign_ns = start_ns;
+    var last_look_ns = start_ns;
     var pack_bytes: u64 = 0;
 
     var stdout_buf: std.ArrayListUnmanaged(u8) = .empty;
@@ -1270,7 +1271,10 @@ fn spawnAndRun(
             const now = running.now();
             const before = pack_bytes;
             if (ready == 0) pack_bytes = try s.packBytes(allocator);
-            if (ready > 0 or pack_bytes != before or !s.counts()) {
+            // Much longer than one `poll`: qpk itself stood still (SIGSTOP, a paused container).
+            const paused = now - last_look_ns > 5 * std.time.ns_per_s;
+            last_look_ns = now;
+            if (ready > 0 or pack_bytes != before or paused or !s.counts()) {
                 last_sign_ns = now;
             } else if (now - last_sign_ns >= @as(i96, s.limit_ms) * std.time.ns_per_ms) {
                 s.killed = !running.endWithin(@min(s.limit_ms, 5000));
@@ -1517,7 +1521,8 @@ pub const BatchPipe = struct {
         return self.running.process.stdout orelse Error.IoFailed;
     }
 
-    /// Waits until git answers or ends. A read of `stdoutFile` alone does not see a stop signal.
+    /// Waits until git answers or ends, and acts on a stop signal. The reads of `stdoutFile` do not, so
+    /// a stop during one file takes effect at the next call.
     pub fn awaitReply(self: *BatchPipe) Error!void {
         const out = try self.stdoutFile();
         var fds: [2]std.posix.pollfd = undefined;

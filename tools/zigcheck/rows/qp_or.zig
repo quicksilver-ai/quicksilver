@@ -1513,7 +1513,7 @@ pub const rows = [_]Row{
                 .site = .{ .path = "packages/quickpack/src/program.zig", .decl = "Program.poll" },
                 .name = "catch",
                 .count = 1,
-                .reason = "a failed std.posix.poll reports nothing ready; every caller polls in a loop",
+                .reason = "a failed std.posix.poll (only without kernel memory: the arguments are fixed) reports nothing ready; every caller polls again in its loop, without a pause",
                 .remover = "none: poll retry loop",
             },
             .{

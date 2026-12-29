@@ -209,6 +209,7 @@ pub const ALLOWED_STD_PATHS = [_]root.StdPathEntry{
     // std.os (constants only; syscalls stay denied).
     .{ .path = "os.linux.AT", .kind = .constant },
     .{ .path = "os.linux.SYS", .kind = .constant },
+    .{ .path = "os.linux.PR", .kind = .constant },
 
     // Dynamic loader paths governed by PLG-DLOPEN (owners + allow rows).
     .{ .path = "DynLib", .kind = .owned, .owner_row_id = "PLG-DLOPEN", .type_only = true },
@@ -2274,6 +2275,13 @@ pub const rows = [_]Row{
                 .count = 2,
                 .reason = "a signal handler keeps the errno of the code that it interrupts",
                 .remover = "none: signal handler",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/program.zig", .decl = "adoptOrphans" },
+                .name = "std.os.linux.prctl",
+                .count = 1,
+                .reason = "Linux: collects what a program leaves behind, also where the first process does not (#2028)",
+                .remover = "none: no call in std.posix does this",
             },
             .{
                 .site = .{ .path = "packages/quickpack/src/program.zig", .decl = "openTerminal" },
